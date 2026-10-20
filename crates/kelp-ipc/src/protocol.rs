@@ -1,0 +1,234 @@
+//! 消息格式。字段名和设计草案 §6.2 一致。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+pub const METHOD_AGENT_EVENT: &str = "agent.event";
+pub const METHOD_AGENT_REPORT: &str = "agent.report";
+pub const METHOD_SESSION_LIST: &str = "session.list";
+
+/// 每条上报都带上，app 用 token 确认消息确实来自这个 pane 里的进程。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Auth {
+    pub pane_id: String,
+    pub token: String,
+}
+
+/// hook 原样转发的事件。`payload` 是 hook 从 stdin 收到的 JSON，由 kelp-agents 解析，
+/// 这样 Codex 的 hook 信任不会因为 Kelp 升级而失效（调研 §6.6）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentEvent {
+    pub v: u32,
+    #[serde(flatten)]
+    pub auth: Auth,
+    /// `claude` / `codex`
+    pub agent: String,
+    /// hook 的事件名，比如 `Stop`、`PermissionRequest`。
+    pub event: String,
+    /// hook 进程的父进程，也就是 agent 本身。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_pid: Option<u32>,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+/// 直接上报状态（`kelp agent report`），给不装 hook 的脚本用。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReport {
+    pub v: u32,
+    #[serde(flatten)]
+    pub auth: Auth,
+    /// `idle` / `working` / `blocked` / `done` / `error`
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
+}
+
+/// `session.list` 的结果里的一项。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub pane_id: String,
+    /// 在 tab 栏里的位置，0 起。
+    pub tab_index: usize,
+    pub active: bool,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub pid: u32,
+    pub exited: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Request {
+    AgentEvent(AgentEvent),
+    AgentReport(AgentReport),
+    SessionList,
+}
+
+/// 收到的一条消息。`id` 为 `None` 时是 notification，不回复。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Incoming {
+    pub id: Option<Value>,
+    pub request: Request,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    jsonrpc: String,
+    method: String,
+    #[serde(default)]
+    params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<Value>,
+}
+
+/// 解析一行。不认识的方法、版本不对、字段不全都返回错误，由调用方决定是否回复。
+pub fn decode(line: &[u8]) -> Result<Incoming, String> {
+    let env: Envelope =
+        serde_json::from_slice(line).map_err(|e| format!("invalid JSON-RPC: {e}"))?;
+    if env.jsonrpc != "2.0" {
+        return Err(format!("unsupported jsonrpc version {:?}", env.jsonrpc));
+    }
+    let version = env.params.get("v").and_then(Value::as_u64);
+    let request = match env.method.as_str() {
+        METHOD_SESSION_LIST => Request::SessionList,
+        method => {
+            if version != Some(u64::from(PROTOCOL_VERSION)) {
+                return Err(format!(
+                    "unsupported protocol version {version:?} for {method}"
+                ));
+            }
+            match method {
+                METHOD_AGENT_EVENT => Request::AgentEvent(params(env.params)?),
+                METHOD_AGENT_REPORT => Request::AgentReport(params(env.params)?),
+                other => return Err(format!("unknown method {other:?}")),
+            }
+        }
+    };
+    Ok(Incoming {
+        id: env.id,
+        request,
+    })
+}
+
+fn params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
+    serde_json::from_value(params).map_err(|e| format!("invalid params: {e}"))
+}
+
+/// 一行 notification（含结尾的 `\n`）。
+pub fn encode_notification(method: &str, params: &impl Serialize) -> Vec<u8> {
+    line(&Envelope {
+        jsonrpc: "2.0".into(),
+        method: method.into(),
+        params: serde_json::to_value(params).expect("params serialize"),
+        id: None,
+    })
+}
+
+pub fn encode_request(method: &str, params: &impl Serialize, id: u64) -> Vec<u8> {
+    line(&Envelope {
+        jsonrpc: "2.0".into(),
+        method: method.into(),
+        params: serde_json::to_value(params).expect("params serialize"),
+        id: Some(id.into()),
+    })
+}
+
+/// 回复：`Ok` 是 result，`Err` 是 JSON-RPC 错误（code 用 -32000 一类的服务端错误）。
+pub fn encode_response(id: &Value, result: Result<Value, String>) -> Vec<u8> {
+    let body = match result {
+        Ok(result) => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(message) => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32000, "message": message},
+        }),
+    };
+    line(&body)
+}
+
+fn line(value: &impl Serialize) -> Vec<u8> {
+    let mut out = serde_json::to_vec(value).expect("serialize");
+    out.push(b'\n');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auth() -> Auth {
+        Auth {
+            pane_id: "pane".into(),
+            token: "tok".into(),
+        }
+    }
+
+    #[test]
+    fn agent_event_round_trips() {
+        let event = AgentEvent {
+            v: PROTOCOL_VERSION,
+            auth: auth(),
+            agent: "claude".into(),
+            event: "Stop".into(),
+            agent_pid: Some(42),
+            payload: serde_json::json!({"session_id": "abc"}),
+        };
+        let bytes = encode_notification(METHOD_AGENT_EVENT, &event);
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        let text = std::str::from_utf8(&bytes).unwrap();
+        // pane_id 和 token 平铺在 params 里，和设计草案的格式一致。
+        assert!(text.contains(r#""pane_id":"pane""#), "{text}");
+        let incoming = decode(&bytes).unwrap();
+        assert_eq!(
+            incoming,
+            Incoming {
+                id: None,
+                request: Request::AgentEvent(event)
+            }
+        );
+    }
+
+    #[test]
+    fn request_keeps_id() {
+        let bytes = encode_request(METHOD_SESSION_LIST, &serde_json::json!({}), 7);
+        assert_eq!(
+            decode(&bytes).unwrap(),
+            Incoming {
+                id: Some(7.into()),
+                request: Request::SessionList
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_bad_messages() {
+        assert!(decode(b"not json").is_err());
+        assert!(decode(br#"{"jsonrpc":"1.0","method":"session.list"}"#).is_err());
+        assert!(decode(br#"{"jsonrpc":"2.0","method":"nope","params":{"v":1}}"#).is_err());
+        // 版本不对的上报整条拒收。
+        let v2 = br#"{"jsonrpc":"2.0","method":"agent.report","params":{"v":2,"pane_id":"p","token":"t","state":"idle"}}"#;
+        assert!(decode(v2).is_err());
+        // 缺 token。
+        let no_token = br#"{"jsonrpc":"2.0","method":"agent.report","params":{"v":1,"pane_id":"p","state":"idle"}}"#;
+        assert!(decode(no_token).is_err());
+    }
+
+    #[test]
+    fn response_shapes() {
+        let ok: Value =
+            serde_json::from_slice(&encode_response(&1.into(), Ok(serde_json::json!([])))).unwrap();
+        assert_eq!(ok["result"], serde_json::json!([]));
+        let err: Value =
+            serde_json::from_slice(&encode_response(&1.into(), Err("boom".into()))).unwrap();
+        assert_eq!(err["error"]["message"], "boom");
+    }
+}
