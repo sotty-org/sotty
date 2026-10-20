@@ -14,7 +14,7 @@ use crate::otty::{self, OttyTheme};
 use crate::report::clean_middle;
 
 /// macOS 上 Ghostty 的第二个配置目录（在 `~` 下）。
-const GHOSTTY_APP_SUPPORT: &str = "Library/Application Support/com.mitchellh.ghostty";
+pub(crate) const GHOSTTY_APP_SUPPORT: &str = "Library/Application Support/com.mitchellh.ghostty";
 
 /// 用到的环境。
 #[derive(Clone, Debug, Default)]
@@ -32,14 +32,18 @@ impl Env {
     }
 }
 
+/// Otty 的配置文件：`~/.config/otty/config.toml`。没有 HOME 时为 None。
+pub(crate) fn otty_default(env: &Env) -> Option<PathBuf> {
+    env.home
+        .as_ref()
+        .map(|h| Path::new(h).join(".config/otty/config.toml"))
+}
+
 /// `kelp import otty [PATH]`：PATH 是 `.ottytheme` 时只导入这一个主题。
 pub(crate) fn otty(path: Option<PathBuf>, env: &Env) -> Result<Import, String> {
     let path = match path {
         Some(p) => p,
-        None => env
-            .home
-            .as_ref()
-            .map(|h| Path::new(h).join(".config/otty/config.toml"))
+        None => otty_default(env)
             .ok_or_else(|| "HOME is not set; give the path to Otty's config.toml".to_owned())?,
     };
     let text = read(&path)?;
@@ -84,6 +88,24 @@ pub(crate) fn ghostty_dir(env: &Env) -> Option<PathBuf> {
     Some(base.join("ghostty"))
 }
 
+/// Ghostty 自己会读的默认配置文件，按它读的顺序：XDG 目录下的，再是 macOS 的 Application
+/// Support 下的。只列路径，不看存不存在。
+pub(crate) fn ghostty_defaults(env: &Env) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = ghostty_dir(env) {
+        candidates.push(dir.join("config"));
+        candidates.push(dir.join("config.ghostty"));
+    }
+    if cfg!(target_os = "macos")
+        && let Some(home) = &env.home
+    {
+        let app = Path::new(home).join(GHOSTTY_APP_SUPPORT);
+        candidates.push(app.join("config"));
+        candidates.push(app.join("config.ghostty"));
+    }
+    candidates
+}
+
 /// `kelp import ghostty [PATH]`。没给 PATH 时读 Ghostty 自己会读的默认文件，一个都没有时报错。
 /// 读过的文件记进 `read_from`。
 pub(crate) fn ghostty(
@@ -104,18 +126,7 @@ pub(crate) fn ghostty(
             }]
         }
         None => {
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            if let Some(dir) = &dir {
-                candidates.push(dir.join("config"));
-                candidates.push(dir.join("config.ghostty"));
-            }
-            if cfg!(target_os = "macos")
-                && let Some(home) = home
-            {
-                let app = home.join(GHOSTTY_APP_SUPPORT);
-                candidates.push(app.join("config"));
-                candidates.push(app.join("config.ghostty"));
-            }
+            let candidates = ghostty_defaults(env);
             let mut roots = Vec::new();
             for c in &candidates {
                 match lookup(c, home) {

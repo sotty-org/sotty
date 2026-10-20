@@ -3,10 +3,12 @@
 //! - [`otty`]、[`ghostty`]、[`itermcolors`]：纯函数，输入文件内容，输出 [`Import`]（配置片段、主题文件、报告）；
 //! - [`write`]：按 [`Import`] 写文件，不覆盖任何已有的文件；
 //! - `load`：读来源的文件、跟随 Ghostty 的 config-file，转成 [`Import`]，下面两个共用；
-//! - [`cli`]：`kelp import …` 的参数和流程，`kelp` 命令只把参数交过来。
+//! - [`cli`]：`kelp import …` 的参数和流程，`kelp` 命令只把参数交过来；
+//! - `session`（feature `session`）：设置窗口的 Import 页用，确认后把设置合并进已有的 `config.toml`。
 //!
-//! 这个 crate 链接进 `kelp` 命令（hook 每个事件都会启动一次），只依赖 toml 和 libc，不依赖
-//! kelp-render。自带主题的名单和配置目录的取法因此在这里各留一份，kelp-app 有测试保证一致。
+//! 这个 crate 链接进 `kelp` 命令（hook 每个事件都会启动一次），只依赖 toml 和 libc（`session`
+//! 另加 toml_edit，`kelp` 命令不打开），不依赖 kelp-render。自带主题的名单和配置目录的取法因此
+//! 在这里各留一份，kelp-app 有测试保证一致。
 
 pub mod cli;
 mod color;
@@ -19,6 +21,8 @@ mod load;
 pub mod otty;
 mod plist;
 mod report;
+#[cfg(feature = "session")]
+pub mod session;
 mod toml_out;
 pub mod write;
 

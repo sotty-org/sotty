@@ -138,7 +138,7 @@ pub fn write(import: &Import, config_dir: &Path) -> Written {
 
 /// 在 `dir` 里放 `<stem>.toml`：用 `create_new` 打开，已经存在时内容相同就用它，不同就换名。
 /// 返回最终的名字。
-fn place(dir: &Path, stem: &str, content: &[u8]) -> io::Result<(String, Placed)> {
+pub(crate) fn place(dir: &Path, stem: &str, content: &[u8]) -> io::Result<(String, Placed)> {
     for n in 1..=MAX_SUFFIX {
         let name = candidate(stem, n);
         let path = dir.join(format!("{name}.toml"));
@@ -163,7 +163,7 @@ fn place(dir: &Path, stem: &str, content: &[u8]) -> io::Result<(String, Placed)>
 }
 
 /// [`place`] 的只读版本：会用哪个名字，那个文件是不是已经存在（内容相同）。
-fn free_name(dir: &Path, stem: &str, content: &[u8]) -> io::Result<(String, bool)> {
+pub(crate) fn free_name(dir: &Path, stem: &str, content: &[u8]) -> io::Result<(String, bool)> {
     for n in 1..=MAX_SUFFIX {
         let name = candidate(stem, n);
         let path = dir.join(format!("{name}.toml"));
@@ -191,14 +191,14 @@ fn no_free_name(stem: &str) -> io::Error {
     ))
 }
 
-fn fill(mut file: File, content: &[u8]) -> io::Result<()> {
+pub(crate) fn fill(mut file: File, content: &[u8]) -> io::Result<()> {
     file.write_all(content)?;
     file.sync_all()
 }
 
 /// 已有的文件和 `content` 逐字节相同。最多读 `content` 的长度加一个字节；读不了（比如是目录、
 /// FIFO、断掉的链接）算不同。
-fn same_content(path: &Path, content: &[u8]) -> io::Result<bool> {
+pub(crate) fn same_content(path: &Path, content: &[u8]) -> io::Result<bool> {
     // 不是普通文件（FIFO 打开时会一直等写端）也算不同。
     let Ok(file) = crate::input::open_regular(path) else {
         return Ok(false);
@@ -211,7 +211,7 @@ fn same_content(path: &Path, content: &[u8]) -> io::Result<bool> {
 }
 
 /// 只在 `dest` 不存在时写它，写完才出现（不会被读到一半）。已经存在时返回 `AlreadyExists`。
-fn install_new(dest: &Path, content: &[u8]) -> io::Result<()> {
+pub(crate) fn install_new(dest: &Path, content: &[u8]) -> io::Result<()> {
     let dir = dest.parent().unwrap_or(Path::new("."));
     let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = dir.join(format!(".{name}.kelp-import-{}", std::process::id()));

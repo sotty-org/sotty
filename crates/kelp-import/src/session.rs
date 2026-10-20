@@ -1,0 +1,887 @@
+//! 设置窗口 Import 页用的接口（`docs/design/settings-window.md` §3）：探测来源、预览、确认后
+//! 写入。和 `kelp import` 命令读同样的文件、做同样的转换（[`crate::load`]），区别在写入：
+//! 命令不碰已有的 `config.toml`，这里在用户确认之后把设置合并进去。
+//!
+//! - [`preview`] 只读，不写任何文件；
+//! - [`apply`] 先确认 `config.toml` 和预览时一样，再写主题、备份 `config.toml`、合并写回。合并用
+//!   `toml_edit`，只改导入的键，注释、空行、顺序和用户自己的键都原样保留；
+//! - 写回先写同目录的临时文件再 rename，热重载不会读到写了一半的文件。`config.toml` 是符号链接
+//!   时写到它指向的文件，链接本身不动。
+
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use toml_edit::{DocumentMut, Item, TableLike, Value};
+
+use crate::input::{self, ReadError};
+use crate::load::{self, Env};
+use crate::write::{self, Placed};
+use crate::{Import, Report};
+
+/// 备份文件名的序号最多试到这么多（同一秒里导入好几次）。
+const MAX_BACKUPS_PER_SECOND: u32 = 99;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    Otty,
+    Ghostty,
+    ItermColors,
+}
+
+/// 一个可以导入的来源。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub kind: SourceKind,
+    /// 从哪个文件读。None：按来源自己的规则找默认的文件（Ghostty 会读好几个，还会跟随
+    /// config-file）。
+    path: Option<PathBuf>,
+    /// 找到的文件，给用户看；空的表示没找到。
+    pub files: Vec<PathBuf>,
+}
+
+impl Source {
+    pub fn found(&self) -> bool {
+        !self.files.is_empty()
+    }
+}
+
+/// 探测 Otty 和 Ghostty 的默认配置，各返回一项（没找到的 `files` 为空）。只看文件在不在，
+/// 不读内容。iTerm2 的配色文件没有固定位置，用 [`itermcolors_source`]。
+pub fn detect(env: &Env) -> Vec<Source> {
+    let exists = |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file());
+    let otty = load::otty_default(env).filter(|p| exists(p));
+    vec![
+        Source {
+            kind: SourceKind::Otty,
+            path: otty.clone(),
+            files: otty.into_iter().collect(),
+        },
+        Source {
+            kind: SourceKind::Ghostty,
+            path: None,
+            files: load::ghostty_defaults(env)
+                .into_iter()
+                .filter(|p| exists(p))
+                .collect(),
+        },
+    ]
+}
+
+/// 用户选的 `.itermcolors` 文件。
+pub fn itermcolors_source(path: &Path) -> Source {
+    Source {
+        kind: SourceKind::ItermColors,
+        path: Some(path.to_owned()),
+        files: vec![path.to_owned()],
+    }
+}
+
+/// 给用户看的路径：家目录换成 `~`。
+pub fn display_path(path: &Path, env: &Env) -> String {
+    let home = env.home.as_ref().map(PathBuf::from);
+    load::label(path, home.as_deref())
+}
+
+/// 一个主题文件会写到哪里。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemePlan {
+    pub path: PathBuf,
+    /// 已经有内容相同的文件，直接用它。
+    pub reused: bool,
+    /// 想用的名字被内容不同的文件占了，换了名字（`-2`、`-3`……）。
+    pub renamed: bool,
+}
+
+/// 对 `config.toml` 会做什么。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigPlan {
+    /// 只导入主题，配置不动。
+    Nothing,
+    /// 还没有 `config.toml`：新建。
+    Create { path: PathBuf },
+    /// 合并进已有的 `config.toml`。`changes` 为空表示值都已经一样。
+    Merge {
+        path: PathBuf,
+        changes: Vec<KeyChange>,
+    },
+    /// 已有的 `config.toml` 读不了或者有语法错误：不能合并，[`apply`] 什么也不写。
+    Blocked { path: PathBuf, reason: String },
+}
+
+/// 一个键的改动。`key` 是点分的全名（`font.family`），值是 TOML 的写法（字符串带引号）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyChange {
+    pub key: String,
+    /// None：新加的键。
+    pub old: Option<String>,
+    pub new: String,
+}
+
+/// 预览的结果，[`apply`] 照它写。
+#[derive(Clone, Debug)]
+pub struct Preview {
+    pub report: Report,
+    /// 读过的文件（给用户看的写法）。
+    pub read_from: Vec<String>,
+    pub themes: Vec<ThemePlan>,
+    pub config: ConfigPlan,
+    import: Import,
+    /// 预览时 `config.toml` 的内容（`Merge` 时）。
+    base: Option<Vec<u8>>,
+}
+
+impl Preview {
+    /// 有没有要写的东西。没有时 UI 的 Import 按钮灰着。
+    pub fn has_changes(&self) -> bool {
+        let config = match &self.config {
+            ConfigPlan::Nothing | ConfigPlan::Blocked { .. } => false,
+            ConfigPlan::Create { .. } => true,
+            ConfigPlan::Merge { changes, .. } => !changes.is_empty(),
+        };
+        config || self.themes.iter().any(|t| !t.reused)
+    }
+}
+
+/// 读来源、转换，再和配置目录里现有的文件比较。只读，不写任何文件。出错时是给用户看的说明。
+pub fn preview(source: &Source, env: &Env, config_dir: &Path) -> Result<Preview, String> {
+    let mut read_from = Vec::new();
+    let import = match source.kind {
+        SourceKind::Otty => load::otty(source.path.clone(), env)?,
+        SourceKind::Ghostty => load::ghostty(source.path.clone(), env, &mut read_from)?,
+        SourceKind::ItermColors => {
+            let path = source
+                .path
+                .as_deref()
+                .ok_or("no .itermcolors file chosen")?;
+            load::itermcolors(path)?
+        }
+    };
+    let (stems, _) = write::plan(&import, config_dir);
+    let themes_dir = config_dir.join("themes");
+    let themes = import
+        .themes
+        .iter()
+        .zip(&stems)
+        .map(|(t, stem)| {
+            let reused = write::free_name(&themes_dir, stem, t.text.as_bytes())
+                .is_ok_and(|(name, same)| same && &name == stem);
+            ThemePlan {
+                path: themes_dir.join(format!("{stem}.toml")),
+                reused,
+                renamed: stem != &t.stem,
+            }
+        })
+        .collect();
+    let main = config_dir.join("config.toml");
+    let (config, base) = match import.config_text(&stems) {
+        None => (ConfigPlan::Nothing, None),
+        Some(text) => match read_config(&main) {
+            Ok(None) => (ConfigPlan::Create { path: main }, None),
+            Ok(Some(bytes)) => match merged(&bytes, &text) {
+                Ok((_, changes)) => (
+                    ConfigPlan::Merge {
+                        path: main,
+                        changes,
+                    },
+                    Some(bytes),
+                ),
+                Err(reason) => (ConfigPlan::Blocked { path: main, reason }, None),
+            },
+            Err(reason) => (ConfigPlan::Blocked { path: main, reason }, None),
+        },
+    };
+    Ok(Preview {
+        report: import.report.clone(),
+        read_from,
+        themes,
+        config,
+        import,
+        base,
+    })
+}
+
+/// [`apply`] 写了什么。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Applied {
+    pub themes: Vec<Placed>,
+    /// 新建或改写的配置文件（符号链接时是它指向的文件）。值都已经一样、没有改写时为 None。
+    pub config: Option<PathBuf>,
+    /// 改写前的备份。
+    pub backup: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub enum ApplyError {
+    /// 预览之后 `config.toml` 被改过（或者被建出来了）：什么也没写，要重新预览。
+    ChangedSincePreview,
+    /// `config.toml` 不能合并（[`ConfigPlan::Blocked`]）：什么也没写。
+    Blocked(String),
+    /// 写的时候失败。`config.toml` 没有被改，主题文件可能已经写了一部分。
+    Failed(String),
+}
+
+impl fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApplyError::ChangedSincePreview => {
+                f.write_str("config.toml changed since the preview; preview again")
+            }
+            ApplyError::Blocked(reason) | ApplyError::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// 按预览写入：先确认 `config.toml` 没变，再写主题，备份 `config.toml`，合并写回。`now` 用来
+/// 给备份起名。
+pub fn apply(preview: &Preview, config_dir: &Path, now: SystemTime) -> Result<Applied, ApplyError> {
+    let main = config_dir.join("config.toml");
+    match &preview.config {
+        ConfigPlan::Blocked { reason, .. } => return Err(ApplyError::Blocked(reason.clone())),
+        ConfigPlan::Create { .. } if fs::symlink_metadata(&main).is_ok() => {
+            return Err(ApplyError::ChangedSincePreview);
+        }
+        ConfigPlan::Merge { .. } => {
+            let now_bytes = read_config(&main).map_err(ApplyError::Failed)?;
+            if now_bytes.as_deref() != preview.base.as_deref() {
+                return Err(ApplyError::ChangedSincePreview);
+            }
+        }
+        _ => {}
+    }
+
+    let import = &preview.import;
+    let mut applied = Applied {
+        themes: Vec::new(),
+        config: None,
+        backup: None,
+    };
+    let themes_dir = config_dir.join("themes");
+    if !import.themes.is_empty() {
+        fs::create_dir_all(&themes_dir).map_err(|e| failed(&themes_dir, e))?;
+    }
+    let mut stems = Vec::new();
+    for t in &import.themes {
+        let (stem, placed) = write::place(&themes_dir, &t.stem, t.text.as_bytes())
+            .map_err(|e| failed(&themes_dir.join(format!("{}.toml", t.stem)), e))?;
+        stems.push(stem);
+        applied.themes.push(placed);
+    }
+    let Some(text) = import.config_text(&stems) else {
+        return Ok(applied);
+    };
+    match &preview.config {
+        ConfigPlan::Create { .. } => {
+            fs::create_dir_all(config_dir).map_err(|e| failed(config_dir, e))?;
+            match write::install_new(&main, text.as_bytes()) {
+                Ok(()) => applied.config = Some(main),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(ApplyError::ChangedSincePreview);
+                }
+                Err(e) => return Err(failed(&main, e)),
+            }
+        }
+        ConfigPlan::Merge { .. } => {
+            let base = preview.base.as_deref().unwrap_or_default();
+            // 主题的名字可能和预览时不同（这期间有别的文件占了名字），按实际的名字重新合并。
+            let (doc, _) = merged(base, &text).map_err(ApplyError::Failed)?;
+            let doc = doc.to_string();
+            // 值都已经一样：不备份，不改写。
+            if doc.as_bytes() == base {
+                return Ok(applied);
+            }
+            let target = fs::canonicalize(&main).map_err(|e| failed(&main, e))?;
+            applied.backup =
+                Some(backup(config_dir, base, now).map_err(|e| failed(config_dir, e))?);
+            replace(&target, doc.as_bytes()).map_err(|e| failed(&target, e))?;
+            applied.config = Some(target);
+        }
+        ConfigPlan::Nothing | ConfigPlan::Blocked { .. } => {}
+    }
+    Ok(applied)
+}
+
+fn failed(path: &Path, err: io::Error) -> ApplyError {
+    ApplyError::Failed(format!("could not write {}: {err}", load::shown(path)))
+}
+
+/// 读 `config.toml`（跟随符号链接）。不存在时 Ok(None)；断掉的链接、目录、读不了都是 Err。
+fn read_config(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read config.toml: {e}")),
+        Ok(_) => {}
+    }
+    input::read_limited(path).map(Some).map_err(|e| match e {
+        ReadError::NotRegular => "config.toml is not a regular file".to_owned(),
+        ReadError::TooLarge => "config.toml is too large".to_owned(),
+        ReadError::Io(e) => format!("cannot read config.toml: {e}"),
+    })
+}
+
+/// 把导入的配置片段合并进用户的 `config.toml`，返回合并后的文档和改动。
+fn merged(base: &[u8], imported: &str) -> Result<(DocumentMut, Vec<KeyChange>), String> {
+    let text = std::str::from_utf8(base).map_err(|_| "config.toml is not UTF-8 text".to_owned())?;
+    let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+        let first = e.to_string();
+        let first = first.lines().next().unwrap_or("").trim().to_owned();
+        format!("config.toml has a syntax error ({first}); fix it before importing")
+    })?;
+    let imported: DocumentMut = imported
+        .parse()
+        .map_err(|e| format!("internal error: the imported settings do not parse: {e}"))?;
+    let mut changes = Vec::new();
+    merge(doc.as_table_mut(), imported.as_table(), "", &mut changes);
+    Ok((doc, changes))
+}
+
+/// 把 `src` 的键并进 `dst`：两边都是表的递归进去，其余的按值替换。替换已有的值时保留它的
+/// 前后空白和行尾注释。值相同的不算改动。
+fn merge(dst: &mut dyn TableLike, src: &dyn TableLike, prefix: &str, changes: &mut Vec<KeyChange>) {
+    for (key, item) in src.iter() {
+        let full = if prefix.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match dst.get_mut(key) {
+            Some(existing) if existing.is_table_like() && item.is_table_like() => {
+                let existing = existing.as_table_like_mut().expect("checked");
+                merge(
+                    existing,
+                    item.as_table_like().expect("checked"),
+                    &full,
+                    changes,
+                );
+            }
+            Some(existing) => {
+                let old = shown(existing);
+                if same(existing, item) {
+                    continue;
+                }
+                let mut new = item.clone();
+                if let (Some(old_value), Some(new_value)) =
+                    (existing.as_value(), new.as_value_mut())
+                {
+                    *new_value.decor_mut() = old_value.decor().clone();
+                }
+                *existing = new;
+                changes.push(KeyChange {
+                    key: full,
+                    old: Some(old),
+                    new: shown(item),
+                });
+            }
+            None => {
+                added(item, &full, changes);
+                let mut new = item.clone();
+                unposition(&mut new);
+                dst.insert(key, new);
+            }
+        }
+    }
+}
+
+/// 新加的键：表里的每个值各记一条。
+fn added(item: &Item, key: &str, changes: &mut Vec<KeyChange>) {
+    match item.as_table_like() {
+        Some(table) if !item.is_inline_table() => {
+            for (k, v) in table.iter() {
+                added(v, &format!("{key}.{k}"), changes);
+            }
+        }
+        _ => changes.push(KeyChange {
+            key: key.to_owned(),
+            old: None,
+            new: shown(item),
+        }),
+    }
+}
+
+/// 从另一个文档拿来的表带着它在那个文档里的位置，清掉，让它排在用户文档里前一个表的后面。
+fn unposition(item: &mut Item) {
+    if let Some(table) = item.as_table_mut() {
+        table.set_position(None);
+        for (_, child) in table.iter_mut() {
+            unposition(child);
+        }
+    }
+}
+
+/// 值的 TOML 写法，不带前后空白和注释。
+fn shown(item: &Item) -> String {
+    match item.as_value() {
+        Some(v) => bare(v),
+        None => item.to_string().trim().to_owned(),
+    }
+}
+
+fn bare(v: &Value) -> String {
+    let mut v = v.clone();
+    v.decor_mut().clear();
+    v.to_string()
+}
+
+/// 两个值是不是一样：按 TOML 的值比，写法不同（空格、引号）不算。
+fn same(a: &Item, b: &Item) -> bool {
+    let parse = |item: &Item| {
+        format!("v = {}", shown(item))
+            .parse::<toml::Table>()
+            .ok()
+            .and_then(|mut t| t.remove("v"))
+    };
+    match (parse(a), parse(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// 把 `content`（原来的 `config.toml`）存成 `config.backup-<本地时间>.toml`，不覆盖已有的文件。
+fn backup(dir: &Path, content: &[u8], now: SystemTime) -> io::Result<PathBuf> {
+    let stamp = local_stamp(now);
+    for n in 1..=MAX_BACKUPS_PER_SECOND {
+        let name = if n == 1 {
+            format!("config.backup-{stamp}.toml")
+        } else {
+            format!("config.backup-{stamp}-{n}.toml")
+        };
+        let path = dir.join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => {
+                if let Err(err) = write::fill(file, content) {
+                    let _ = fs::remove_file(&path);
+                    return Err(err);
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other(format!(
+        "config.backup-{stamp}.toml through -{MAX_BACKUPS_PER_SECOND} all exist"
+    )))
+}
+
+/// `YYYYMMDD-HHMMSS`，本地时间。
+fn local_stamp(now: SystemTime) -> String {
+    let secs = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let t = secs as libc::time_t;
+    // SAFETY: tm 是全零初始化的普通结构体，localtime_r 只写它，两个指针在调用期间都有效。
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return secs.to_string();
+    }
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+/// 用 `content` 替换 `target`：先写同目录的临时文件（权限和原文件相同），再 rename 过去。
+fn replace(target: &Path, content: &[u8]) -> io::Result<()> {
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let tmp = dir.join(format!(".{name}.kelp-import-{}", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        file.set_permissions(fs::metadata(target)?.permissions())?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        fs::rename(&tmp, target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// 一个临时的家目录，里面放 Ghostty 的配置 `ghostty`；Kelp 的配置目录在它的 `.config/kelp`。
+    fn home(ghostty: &str) -> (TempDir, Env, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".config/ghostty");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config"), ghostty).unwrap();
+        let env = Env {
+            home: Some(tmp.path().into()),
+            xdg_config_home: None,
+        };
+        let kelp = tmp.path().join(".config/kelp");
+        (tmp, env, kelp)
+    }
+
+    fn ghostty(env: &Env) -> Source {
+        detect(env)
+            .into_iter()
+            .find(|s| s.kind == SourceKind::Ghostty)
+            .unwrap()
+    }
+
+    /// 配置目录：写好 `config.toml`。
+    fn with_config(kelp: &Path, text: &str) {
+        fs::create_dir_all(kelp).unwrap();
+        fs::write(kelp.join("config.toml"), text).unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn change(key: &str, old: Option<&str>, new: &str) -> KeyChange {
+        KeyChange {
+            key: key.into(),
+            old: old.map(Into::into),
+            new: new.into(),
+        }
+    }
+
+    /// 某个时刻（本地时间的备份名由它算出）。
+    fn noon() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000)
+    }
+
+    #[test]
+    fn detect_lists_otty_and_ghostty_and_what_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env {
+            home: Some(tmp.path().into()),
+            xdg_config_home: None,
+        };
+        let found: Vec<_> = detect(&env).iter().map(|s| (s.kind, s.found())).collect();
+        assert_eq!(
+            found,
+            [(SourceKind::Otty, false), (SourceKind::Ghostty, false)]
+        );
+
+        let otty = tmp.path().join(".config/otty/config.toml");
+        let ghostty = tmp.path().join(".config/ghostty/config.ghostty");
+        let app = tmp.path().join(load::GHOSTTY_APP_SUPPORT).join("config");
+        for p in [&otty, &ghostty, &app] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "").unwrap();
+        }
+        // 目录不算。
+        fs::create_dir(tmp.path().join(".config/ghostty/config")).unwrap();
+        let sources = detect(&env);
+        assert_eq!(sources[0].files, [otty]);
+        let mut ghostty_files = vec![ghostty];
+        if cfg!(target_os = "macos") {
+            ghostty_files.push(app);
+        }
+        assert_eq!(sources[1].files, ghostty_files);
+        assert_eq!(
+            display_path(&sources[0].files[0], &env),
+            "~/.config/otty/config.toml"
+        );
+    }
+
+    #[test]
+    fn preview_writes_nothing() {
+        let (tmp, env, kelp) = home("font-family = Menlo\n");
+        let before = names(&tmp.path().join(".config"));
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        assert_eq!(
+            p.config,
+            ConfigPlan::Create {
+                path: kelp.join("config.toml")
+            }
+        );
+        assert!(p.has_changes());
+        assert_eq!(p.read_from, ["~/.config/ghostty/config"]);
+        assert_eq!(names(&tmp.path().join(".config")), before);
+
+        with_config(&kelp, "[font]\nfamily = \"Monaco\"\n");
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        assert!(matches!(p.config, ConfigPlan::Merge { .. }));
+        assert_eq!(names(&kelp), ["config.toml"]);
+    }
+
+    #[test]
+    fn create_writes_a_new_config() {
+        let (_tmp, env, kelp) = home("font-family = Menlo\n");
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let applied = apply(&p, &kelp, noon()).unwrap();
+        assert_eq!(applied.config, Some(kelp.join("config.toml")));
+        assert_eq!(applied.backup, None);
+        let text = fs::read_to_string(kelp.join("config.toml")).unwrap();
+        assert!(text.contains("family = \"Menlo\""), "{text}");
+    }
+
+    #[test]
+    fn merge_changes_only_the_imported_keys() {
+        let (_tmp, env, kelp) = home("font-family = Menlo\nfont-size = 14\n");
+        let original = "\
+# My settings
+theme = \"Nord\" # dark
+
+[font]
+# the font I like
+family = \"Monaco\"  # was Menlo once
+size = 14
+
+[window]
+padding = 4 # tight
+";
+        with_config(&kelp, original);
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let ConfigPlan::Merge { changes, .. } = &p.config else {
+            panic!("{:?}", p.config);
+        };
+        // size 一样，不算改动。
+        assert_eq!(
+            changes,
+            &[change("font.family", Some("\"Monaco\""), "\"Menlo\"")]
+        );
+        apply(&p, &kelp, noon()).unwrap();
+        assert_eq!(
+            fs::read_to_string(kelp.join("config.toml")).unwrap(),
+            original.replace("\"Monaco\"", "\"Menlo\"")
+        );
+    }
+
+    #[test]
+    fn new_keys_go_to_the_end_of_their_section_and_new_sections_to_the_end() {
+        let (_tmp, env, kelp) =
+            home("font-family = Menlo\nfont-size = 15\nbold-is-bright = true\n");
+        with_config(
+            &kelp,
+            "theme = \"Nord\"\n\n[font]\nfamily = \"Monaco\"\n\n[window]\npadding = 4\n",
+        );
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let ConfigPlan::Merge { changes, .. } = &p.config else {
+            panic!("{:?}", p.config);
+        };
+        assert_eq!(
+            changes,
+            &[
+                change("font.family", Some("\"Monaco\""), "\"Menlo\""),
+                change("font.size", None, "15"),
+                change("text.bold_is_bright", None, "true"),
+            ]
+        );
+        apply(&p, &kelp, noon()).unwrap();
+        assert_eq!(
+            fs::read_to_string(kelp.join("config.toml")).unwrap(),
+            "theme = \"Nord\"\n\n[font]\nfamily = \"Menlo\"\nsize = 15\n\n[window]\npadding = 4\n\n[text]\nbold_is_bright = true\n"
+        );
+    }
+
+    #[test]
+    fn the_same_values_written_differently_are_no_change() {
+        let (_tmp, env, kelp) = home("font-family = Menlo\nfont-size = 14\n");
+        with_config(&kelp, "[font]\nfamily = 'Menlo'\nsize   =   14\n");
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        assert_eq!(
+            p.config,
+            ConfigPlan::Merge {
+                path: kelp.join("config.toml"),
+                changes: vec![]
+            }
+        );
+        assert!(!p.has_changes());
+        let applied = apply(&p, &kelp, noon()).unwrap();
+        assert_eq!((applied.config, applied.backup), (None, None));
+        assert_eq!(names(&kelp), ["config.toml"]);
+    }
+
+    #[test]
+    fn the_backup_is_the_old_file_byte_for_byte() {
+        let (_tmp, env, kelp) = home("font-family = Menlo\n");
+        let original = "# odd spacing kept\r\n[font]\r\nfamily = \"Monaco\"\r\n";
+        with_config(&kelp, original);
+        let stamp = local_stamp(noon());
+        assert_eq!(stamp.len(), "YYYYMMDD-HHMMSS".len(), "{stamp}");
+        // 同一秒里已经有一份备份：换名，不覆盖。
+        let taken = kelp.join(format!("config.backup-{stamp}.toml"));
+        fs::write(&taken, "older").unwrap();
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let applied = apply(&p, &kelp, noon()).unwrap();
+        let backup = kelp.join(format!("config.backup-{stamp}-2.toml"));
+        assert_eq!(applied.backup.as_deref(), Some(backup.as_path()));
+        assert_eq!(fs::read(&backup).unwrap(), original.as_bytes());
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "older");
+    }
+
+    #[test]
+    fn a_config_changed_after_the_preview_is_left_alone() {
+        let (_tmp, env, kelp) = home("font-family = Menlo\n");
+        with_config(&kelp, "[font]\nfamily = \"Monaco\"\n");
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        fs::write(kelp.join("config.toml"), "[font]\nfamily = \"Courier\"\n").unwrap();
+        assert!(matches!(
+            apply(&p, &kelp, noon()),
+            Err(ApplyError::ChangedSincePreview)
+        ));
+        assert_eq!(
+            fs::read_to_string(kelp.join("config.toml")).unwrap(),
+            "[font]\nfamily = \"Courier\"\n"
+        );
+        assert_eq!(names(&kelp), ["config.toml"]);
+
+        // 预览时没有，之后建出来了。
+        let (_tmp, env, kelp) = home("font-family = Menlo\n");
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        with_config(&kelp, "# mine\n");
+        assert!(matches!(
+            apply(&p, &kelp, noon()),
+            Err(ApplyError::ChangedSincePreview)
+        ));
+        assert_eq!(
+            fs::read_to_string(kelp.join("config.toml")).unwrap(),
+            "# mine\n"
+        );
+    }
+
+    #[test]
+    fn a_linked_config_is_written_through_the_link() {
+        let (tmp, env, kelp) = home("font-family = Menlo\n");
+        let dotfiles = tmp.path().join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::create_dir_all(&kelp).unwrap();
+        let target = dotfiles.join("kelp.toml");
+        fs::write(&target, "[font]\nfamily = \"Monaco\"\n").unwrap();
+        symlink(&target, kelp.join("config.toml")).unwrap();
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let applied = apply(&p, &kelp, noon()).unwrap();
+        assert_eq!(applied.config, Some(fs::canonicalize(&target).unwrap()));
+        assert!(
+            fs::symlink_metadata(kelp.join("config.toml"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "[font]\nfamily = \"Menlo\"\n"
+        );
+        // 临时文件写在链接指向的目录，用完不留。
+        assert_eq!(names(&dotfiles), ["kelp.toml"]);
+    }
+
+    #[test]
+    fn permissions_are_kept_and_no_temporary_file_is_left() {
+        let (_tmp, env, kelp) = home("font-family = Menlo\n");
+        with_config(&kelp, "[font]\nfamily = \"Monaco\"\n");
+        let main = kelp.join("config.toml");
+        fs::set_permissions(&main, fs::Permissions::from_mode(0o600)).unwrap();
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        apply(&p, &kelp, noon()).unwrap();
+        assert_eq!(
+            fs::metadata(&main).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let stamp = local_stamp(noon());
+        assert_eq!(
+            names(&kelp),
+            [format!("config.backup-{stamp}.toml"), "config.toml".into()]
+        );
+    }
+
+    #[test]
+    fn a_broken_config_blocks_the_import() {
+        let (_tmp, env, kelp) = home("font-family = Menlo\n");
+        with_config(&kelp, "[font\nfamily = 1\n");
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let ConfigPlan::Blocked { reason, .. } = &p.config else {
+            panic!("{:?}", p.config);
+        };
+        assert!(
+            reason.starts_with("config.toml has a syntax error"),
+            "{reason}"
+        );
+        assert!(!p.has_changes());
+        assert!(matches!(
+            apply(&p, &kelp, noon()),
+            Err(ApplyError::Blocked(_))
+        ));
+        assert_eq!(names(&kelp), ["config.toml"]);
+
+        let (_tmp, env, kelp) = home("font-family = Menlo\n");
+        fs::create_dir_all(kelp.join("config.toml")).unwrap();
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        assert_eq!(
+            p.config,
+            ConfigPlan::Blocked {
+                path: kelp.join("config.toml"),
+                reason: "config.toml is not a regular file".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_renamed_theme_is_what_the_config_refers_to() {
+        let (tmp, env, kelp) = home("theme = Harbor Night\n");
+        let themes = tmp.path().join(".config/ghostty/themes");
+        fs::create_dir_all(&themes).unwrap();
+        fs::write(
+            themes.join("Harbor Night"),
+            include_str!("../tests/fixtures/ghostty/home/.config/ghostty/themes/Harbor Night"),
+        )
+        .unwrap();
+        with_config(&kelp, "# mine\ntheme = \"Nord\"\n");
+
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let wanted = p.themes[0].path.clone();
+        // 想用的名字被一个内容不同的文件占了。
+        fs::create_dir_all(wanted.parent().unwrap()).unwrap();
+        fs::write(&wanted, "someone else's\n").unwrap();
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let plan = &p.themes[0];
+        assert!(plan.renamed && !plan.reused, "{plan:?}");
+        let stem = plan.path.file_stem().unwrap().to_str().unwrap().to_owned();
+        assert!(stem.ends_with("-2"), "{stem}");
+
+        let applied = apply(&p, &kelp, noon()).unwrap();
+        assert_eq!(applied.themes, [Placed::Wrote(plan.path.clone())]);
+        assert_eq!(
+            fs::read_to_string(kelp.join("config.toml")).unwrap(),
+            format!("# mine\ntheme = \"{stem}\"\n")
+        );
+
+        // 再导入一次：主题直接复用，配置已经一样。
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        assert!(p.themes[0].reused);
+        assert!(!p.has_changes(), "{:?}", p.config);
+    }
+
+    #[test]
+    fn an_itermcolors_file_imports_only_a_theme() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/itermcolors/Tidepool.itermcolors");
+        let tmp = tempfile::tempdir().unwrap();
+        let kelp = tmp.path().join("kelp");
+        let p = preview(&itermcolors_source(&fixture), &Env::default(), &kelp).unwrap();
+        assert_eq!(p.config, ConfigPlan::Nothing);
+        assert_eq!(p.themes.len(), 1);
+        let applied = apply(&p, &kelp, noon()).unwrap();
+        assert_eq!(applied.config, None);
+        assert_eq!(names(&kelp), ["themes"]);
+    }
+}

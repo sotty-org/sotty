@@ -44,59 +44,66 @@ UI 文案用英文、sentence case，不用感叹号，不用 sparkles 图标。
 
 ## 3. kelp-import 给 UI 用的 API
 
-现在 `cli.rs` 里的探测、读取、预览、写入都是给命令行写的：直接往 stdout/stderr 打印，写文件时不碰已有的 `config.toml`，而是另写一份 `config.imported.toml`。UI 需要结构化的数据，还需要把设置合并进已有的 `config.toml`。新增模块 `kelp_import::session`，命令行也改成调用它，保证两条路径行为一致：
+`cli.rs` 是给命令行写的：结果直接打印到 stdout/stderr；写文件时不碰已有的 `config.toml`，另写一份 `config.imported.toml`。UI 需要结构化的数据，还要把设置合并进已有的 `config.toml`。读文件和转换挪到了 `load`，命令行和 UI 共用这一份，两条路径读到的内容一致。UI 用的接口放在 `kelp_import::session`，在 feature `session` 后面，只有 kelp-app 打开（`kelp` 命令不链接 toml_edit）。下面是已实现的接口（`crates/kelp-import/src/session.rs`）：
 
 ```rust
-/// 探测用的环境（从 cli.rs 挪过来）：HOME、XDG_CONFIG_HOME。测试里注入临时目录。
+/// 探测用的环境：HOME、XDG_CONFIG_HOME。测试里注入临时目录。
 pub struct Env { pub home: Option<OsString>, pub xdg_config_home: Option<OsString> }
 
 pub enum SourceKind { Otty, Ghostty, ItermColors }
 
-/// 一个可以导入的来源。label 是给用户看的（"Otty"、"Ghostty"、文件名），
-/// files 是会读的文件（Ghostty 可能有多个，含 config-file 引用的）。
-pub struct Source { pub kind: SourceKind, pub label: String, pub files: Vec<PathBuf> }
+/// 一个可以导入的来源。files 是探测到的文件，给用户看；空的表示没找到。
+pub struct Source { pub kind: SourceKind, pub files: Vec<PathBuf>, /* 内部：读哪个文件 */ }
+impl Source { pub fn found(&self) -> bool; }
 
-/// 探测 Otty、Ghostty 的默认配置。只看文件是否存在，不解析。
+/// 探测 Otty、Ghostty 的默认配置，各返回一项。只看文件在不在，不解析。
 pub fn detect(env: &Env) -> Vec<Source>;
 /// 用户选的 .itermcolors。
 pub fn itermcolors_source(path: &Path) -> Source;
+/// 给用户看的路径，家目录写成 ~。
+pub fn display_path(path: &Path, env: &Env) -> String;
 
-/// 读来源并转换，再和现有的配置目录比较，算出会发生什么。只读，不写任何文件。
-pub fn preview(source: &Source, env: &Env, config_dir: &Path) -> Result<Preview, LoadError>;
+/// 读来源并转换，再和配置目录里现有的文件比较。只读，不写任何文件。Err 是给用户看的说明。
+pub fn preview(source: &Source, env: &Env, config_dir: &Path) -> Result<Preview, String>;
 
 pub struct Preview {
     pub report: Report,                 // 现有的：mapped / approximate / skipped + 原因
-    pub themes: Vec<ThemePlan>,         // 每个主题写到哪个文件，重名时换的名字
-    pub config: ConfigPlan,             // 对 config.toml 的改动
+    pub read_from: Vec<String>,         // 读过的文件（Ghostty 含 config-file 引用的）
+    pub themes: Vec<ThemePlan>,         // { path, reused, renamed }
+    pub config: ConfigPlan,
     // 内部：导入结果、预览时 config.toml 的内容（apply 时用来检查有没有被改过）
 }
+impl Preview { pub fn has_changes(&self) -> bool; }   // false 时 Import 按钮灰着
 
 pub enum ConfigPlan {
-    Nothing,                            // 只导入主题
-    Create { path: PathBuf },           // 没有 config.toml：新建
-    Merge { path: PathBuf, changes: Vec<KeyChange> },
+    Nothing,                                          // 只导入主题
+    Create { path: PathBuf },                         // 没有 config.toml：新建
+    Merge { path: PathBuf, changes: Vec<KeyChange> }, // changes 为空：值都已经一样
+    Blocked { path: PathBuf, reason: String },        // 语法错误、不是普通文件、读不了：不写
 }
 
-/// 一个键的改动：key 是点分的全名（"font.family"），old 为 None 表示新加的键。
+/// 一个键的改动：key 是点分的全名（"font.family"），值是 TOML 写法；old 为 None 表示新加的键。
 pub struct KeyChange { pub key: String, pub old: Option<String>, pub new: String }
 
-/// 按预览写入：主题文件 → 备份 config.toml → 合并写回。
+/// 按预览写入：检查 config.toml 没变 → 主题文件 → 备份 → 合并写回。
 pub fn apply(preview: &Preview, config_dir: &Path, now: SystemTime) -> Result<Applied, ApplyError>;
 pub struct Applied { pub themes: Vec<Placed>, pub config: Option<PathBuf>, pub backup: Option<PathBuf> }
+pub enum ApplyError { ChangedSincePreview, Blocked(String), Failed(String) }
 ```
 
 写入规则：
 
 - **主题文件**：和现在一样，用 `create_new` 新建；重名但内容不同时换名（`-2`、`-3`……），内容相同时直接复用。
 - **预览之后配置被改过**：`apply` 重新读一遍 `config.toml`，和预览时读到的不同（用户在编辑器里改过、热重载写过），就报 `ApplyError::ChangedSincePreview`，什么也不写。UI 提示用户重新预览。
-- **备份**：合并前把原文件拷成同目录的 `config.backup-<YYYYMMDD-HHMMSS>.toml`。用 `create_new`，同一秒里重名时加 `-2`。备份写失败就不往下写。
-- **保留注释**：用 `toml_edit` 改文档，只动要改的键，其他内容原样保留：注释、空行、键的顺序、用户自己加的键。改已有的键时，保留它行尾的注释。新加的键追加到对应节的末尾，节不存在就在文件末尾新建。
-  - `toml_edit`（0.25.17，`MIT OR Apache-2.0`）已经在 Cargo.lock 里。【实测】`cargo tree -i` 显示，它是 winit 在 Android 目标上的依赖链（android-activity → num_enum → proc-macro-crate）带进来的构建期依赖，macOS 构建现在不编译它。kelp-import 直接依赖它（features `parse`、`display`）后会新编进来，加的时候要跑一次 `cargo deny check licenses`。
+- **备份**：合并前把原文件拷成配置目录里的 `config.backup-<YYYYMMDD-HHMMSS>.toml`（本地时间）。用 `create_new`，同一秒里重名时加 `-2`。备份写失败就不往下写。值都已经一样时不备份、不改写。
+- **保留注释**：用 `toml_edit` 改文档，只动要改的键，其他内容原样保留：注释、空行、键的顺序、用户自己加的键。改已有的键时，保留它行尾的注释。新加的键追加到对应节的末尾，节不存在就在文件末尾新建。值相同但写法不同（单引号、空格）不算改动。
+  - `toml_edit`（0.25.17，`MIT OR Apache-2.0`）已经在 Cargo.lock 里。【实测】`cargo tree -i` 显示，它是 winit 在 Android 目标上的依赖链（android-activity → num_enum → proc-macro-crate）带进来的构建期依赖，macOS 构建现在不编译它。现在 kelp-import 把它作为可选依赖（feature `session`，toml_edit 的 features 只开 `parse`、`display`）；打开后 kelp-import 还会多依赖 toml_writer 和 indexmap（以及 indexmap 依赖的 equivalent、hashbrown）。【实测】`cargo deny check licenses` 通过。
 - **原子替换**：先写到同目录的临时文件，再 `rename` 覆盖。热重载不会读到写了一半的文件。
-  - `config.toml` 是符号链接时（dotfiles 仓库常见），写到链接指向的文件，不把链接本身换成普通文件。
+  - `config.toml` 是符号链接时（dotfiles 仓库常见），写到链接指向的文件，不把链接本身换成普通文件。临时文件放在链接指向的目录，备份放在配置目录。
+  - 新文件沿用原文件的权限。
 - **命令行**：`kelp import … --write` 保持现在"不碰已有 config.toml"的规则，还是另写 `config.imported.toml`。合并只由 UI 的"确认"触发：命令行没有交互确认这一步，悄悄改用户的配置不合适。【待定】要不要给命令行加 `--merge`。
 
-测试（都用临时目录，不读用户真实的配置）：探测（有、没有、Ghostty 的两个目录）；预览不写文件；合并后注释、空行、未知键、行尾注释都还在；新键追加到节末；新建节；备份内容和原文件逐字节相同；预览后文件被改过时报错且不写；符号链接写到目标；临时文件不残留；重名主题换名。
+测试（`session.rs` 里，都用临时目录，不读用户真实的配置）：探测（有、没有、Ghostty 的两个目录、目录不算）；预览不写文件；新建；合并后注释、空行、未知键、行尾注释都还在；新键追加到节末，新节在文件末尾；写法不同的相同值不算改动、不写；备份逐字节相同、同一秒重名换名；预览后被改过（包括被建出来）时报错且不写；符号链接写到目标；权限保留、临时文件不残留；语法错误和目录报 Blocked；重名主题换名后配置引用新名字，再导入一次时复用；.itermcolors 只写主题。
 
 ## 4. 窗口和交互（原型对应的内容）
 
