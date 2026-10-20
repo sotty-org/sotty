@@ -106,17 +106,18 @@ fn p3_and_calibrated_colors_are_converted() {
     let palette = palette["terminal"]["palette"].as_array().unwrap();
     assert_eq!(palette[1].as_str(), Some("#ed6320"), "Calibrated");
     assert_eq!(palette[9].as_str(), Some("#f93b00"), "P3, clipped");
+    // 没写 Color Space：和 iTerm2 一样按 Calibrated 读，0.8 灰不是 #cccccc。
     assert_eq!(
         palette[7].as_str(),
-        Some("#cccccc"),
-        "no Color Space: as sRGB"
+        Some("#d6d6d6"),
+        "no Color Space: as Calibrated"
     );
     for needle in [
         "Tidepool.itermcolors: Display P3 colors → converted to sRGB",
         "Tidepool.itermcolors: Calibrated (Generic RGB) colors → converted to sRGB",
         // 0x00798c 之类饱和的颜色当成 P3 时也超出 sRGB。
         "Tidepool.itermcolors: Ansi 4 Color, Ansi 6 Color, Ansi 9 Color, Ansi 12 Color → theme [terminal] (outside sRGB",
-        "Tidepool.itermcolors: colors → theme [terminal] (the file does not say which color space",
+        "Tidepool.itermcolors: colors without a Color Space → read as Calibrated like iTerm2, converted to sRGB",
     ] {
         assert!(err.contains(needle), "missing {needle:?} in\n{err}");
     }

@@ -385,7 +385,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 主题用的是 Ghostty 自带的主题时，报告里应该是 Approximate（Kelp 有同名主题）或 Not imported，不会读 Ghostty.app 里的主题库。
 14. `kelp import itermcolors`（§9.3）：自动测试只用 fixture，下面两步需要人眼看。
    - 找一个 `Color Space` 是 P3 的预设（iTerm2-Color-Schemes 里有几百个），`XDG_CONFIG_HOME=$(mktemp -d) cargo run -q -p kelp-cli -- import itermcolors <文件> --write`，用写出的主题启动 Kelp，和 iTerm2 里同一个预设并排比较，颜色应该看不出差别（超出 sRGB 的几种颜色在广色域屏幕上 iTerm2 会更艳）。
-   - 装了 iTerm2 的话：把一个没写 `Color Space` 的预设导入 iTerm2，和 Kelp 按 sRGB 读出来的比较，确认【待验证】的那一条。
+   - 装了 iTerm2 的话：把一个没写 `Color Space` 的预设导入 iTerm2，和 Kelp 导入的并排比较，颜色应该看不出差别（两边都按 Calibrated 读）。
 15. Dock 角标和跳动（规则见 `crates/kelp-app/src/attention.rs`；自动测试只覆盖纯逻辑和角标读回，跳动没法自动查）。用打包好的 Kelp 或 `cargo run`，开 3 个 tab，第 2、3 个各跑一个 Claude Code：
    - 停在第 1 个 tab，让第 2 个 tab 的 Claude Code 弹出权限确认（Blocked）：Dock 图标出现角标 1，图标不跳（Kelp 在前台）。
    - 切到别的 app：不跳（第 2 个 tab 是在前台时 Blocked 的）。再让第 3 个 tab 进入 Blocked：角标变 2，Dock 图标跳一次就停。第 3 个 tab 回答完、又进入 Blocked：不再跳。
@@ -702,7 +702,11 @@ kelp import itermcolors PATH [--write]
 - 转换的做法：先解码成线性值（P3 用 sRGB 曲线，Generic RGB 用 γ = 1.80078125），乘矩阵，按通道截断，再编码成 sRGB。超出 sRGB 的颜色算"近似"。
   - 矩阵的出处：用 macOS 自带的 `/System/Library/ColorSync/Profiles/` 里 `Display P3.icc`、`Generic RGB Profile.icc`、`sRGB Profile.icc` 的 rXYZ、gXYZ、bXYZ 标签算出 `inv(sRGB) × 源`，γ 取 Generic RGB 的 `rTRC`。
   - 和 AppKit 的实测结果相差不到 2e-4，换成 8 位全部一致（单元测试 `conversions_match_appkit`）。P3 的矩阵和 iTerm2-Color-Schemes `tools/gen.py`（MIT，86a776d）里的相差不到 3e-4，那边的 Calibrated 不做换算。
-- 没写 `Color Space` 时按 sRGB 读，和 iTerm2-Color-Schemes 的 `gen.py` 一样，报告里算"近似"。【待验证】iTerm2 自己怎么解释没写这个键的旧文件（iTerm2 是 GPL，不看它的代码）。不认识的写法同样按 sRGB 读，算"近似"。
+- 没写 `Color Space`、或者写法不认识时，和 iTerm2 一样按 Calibrated（Generic RGB）读，再换算成 sRGB。
+  - 【事实】iTerm2 读颜色字典时，`sRGB` 按 sRGB、`P3` 按 Display P3，其余（包括没写）一律用 `colorWithCalibratedRed:`；头文件里这个键的注释是 "Optional, defaults to calibrated"（iTerm2 master beb7cfb，`sources/Categories/NSDictionary+iTerm.m` 的 `colorValueForKey:`、`NSColor+iTerm.h`）。iTerm2 是 GPL，只读了代码弄清格式的语义（kelp-f1 同意），没有照着翻译。
+  - iTerm2-Color-Schemes 的 `gen.py` 把没写的当 sRGB，和 iTerm2 的显示不一致。Kelp 跟 iTerm2：用户在 iTerm2 里看到的就是这个颜色。
+  - 没写时报告里算"已映射"（"read as Calibrated like iTerm2"）；写法不认识时算"近似"，因为不知道写文件的程序本来想要什么。
+  - 差别不小：0.8 灰按 sRGB 是 `#cccccc`，按 Calibrated 是 `#d6d6d6`。
 - 【事实】iTerm2 "浅色、深色模式分开设置"的预设里，每个键有三份：不带后缀、`(Light)`、`(Dark)`（iTerm2-Color-Schemes 的 Heeler 就是这样，不带后缀的和 `(Dark)` 相同）。`(Light)`、`(Dark)` 两套不同时导入成两个主题 `<名字> Light`、`<名字> Dark`，提示 `theme = { light, dark }`；两套相同时只导入一个。
 - 主题文件不写明暗，按背景亮度猜，算"近似"。和 Kelp 自带主题重名时加 ` iTerm2`。
 

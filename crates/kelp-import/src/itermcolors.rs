@@ -2,7 +2,8 @@
 //!
 //! 每个颜色是一个 dict：`Red Component`、`Green Component`、`Blue Component`（0–1）、
 //! `Alpha Component`，以及 `Color Space`（`sRGB`、`P3`、`Calibrated`）。P3 和 Calibrated 换算成
-//! sRGB；超出 sRGB 的颜色按通道截断，算"近似"。
+//! sRGB；超出 sRGB 的颜色按通道截断，算"近似"。没写 `Color Space` 或者写法不认识时，和 iTerm2
+//! 一样当作 Calibrated（`docs/design/kelp-shell.md` §9.3）。
 //!
 //! 文件里有 `… (Light)`、`… (Dark)` 两套颜色（iTerm2 的"浅色、深色模式分开设置"）且两套不同时，
 //! 导入成两个主题。
@@ -52,9 +53,9 @@ enum Space {
     Srgb,
     P3,
     Calibrated,
-    /// 没写 `Color Space`。
+    /// 没写 `Color Space`，按 Calibrated 读。
     Missing,
-    /// 不认识的写法，按 sRGB 读。
+    /// 不认识的写法，按 Calibrated 读。
     Unknown,
 }
 
@@ -268,8 +269,14 @@ fn theme(
                 );
                 continue;
             }
-            Space::Missing => "the file does not say which color space; read as sRGB",
-            Space::Unknown => "unknown Color Space; read as sRGB",
+            Space::Missing => {
+                report.mapped(
+                    format!("{shown}: colors without a Color Space"),
+                    "read as Calibrated like iTerm2, converted to sRGB",
+                );
+                continue;
+            }
+            Space::Unknown => "unknown Color Space; read as Calibrated like iTerm2",
         };
         report.approximate(format!("{shown}: colors"), "theme [terminal]", note);
     }
@@ -346,13 +353,14 @@ fn read_color(v: &Value) -> Option<Read> {
 
 /// 换算到 sRGB（编码后的值，0–1）。返回值和是否截断过。
 fn to_srgb(rgb: [f64; 3], space: Space) -> ([f64; 3], bool) {
+    let generic = matches!(space, Space::Calibrated | Space::Missing | Space::Unknown);
     let matrix = match space {
+        Space::Srgb => return (rgb, false),
         Space::P3 => &P3_TO_SRGB,
-        Space::Calibrated => &GENERIC_TO_SRGB,
-        Space::Srgb | Space::Missing | Space::Unknown => return (rgb, false),
+        Space::Calibrated | Space::Missing | Space::Unknown => &GENERIC_TO_SRGB,
     };
     let lin = rgb.map(|c| {
-        if space == Space::Calibrated {
+        if generic {
             c.powf(GENERIC_GAMMA)
         } else {
             srgb_decode(c)
@@ -418,6 +426,10 @@ mod tests {
             ([1.0, 1.0, 1.0], Space::P3, "#ffffff", false),
             ([1.0, 1.0, 1.0], Space::Calibrated, "#ffffff", false),
             ([0.0, 0.0, 0.0], Space::Calibrated, "#000000", false),
+            // 没写、写法不认识：和 Calibrated 一样。
+            ([0.5, 0.5, 0.5], Space::Missing, "#929292", false),
+            ([0.9, 0.3, 0.1], Space::Unknown, "#ed6320", false),
+            ([0.5, 0.5, 0.5], Space::Srgb, "#808080", false),
         ] {
             assert_eq!(
                 hex(rgb, space),
