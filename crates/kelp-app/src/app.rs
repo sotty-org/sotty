@@ -340,6 +340,18 @@ impl App {
     fn tab_switched(&mut self, previous: Option<TabId>) {
         let current = self.tabs.active();
         if previous != current {
+            // 正在组字时切走：预编辑属于原来那个 tab，清掉它；再把 IME 关一下再开，让输入法
+            // 放弃这一次组字，免得候选窗跟到新 tab、提交的字落到新 tab 里。
+            if let Some(pane) = previous.and_then(|id| self.panes.get_mut(&id))
+                && pane.composing
+            {
+                pane.view.set_preedit(None);
+                pane.composing = false;
+                if let Some(w) = &self.window {
+                    w.window.set_ime_allowed(false);
+                    w.window.set_ime_allowed(true);
+                }
+            }
             let focused = self.window.as_ref().is_some_and(|w| w.focused);
             if let Some(pane) = previous.and_then(|id| self.panes.get(&id)) {
                 pane.focus(false);
@@ -609,6 +621,7 @@ impl App {
 
     fn set_preedit(&mut self, preedit: Option<Preedit>) {
         if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id)) {
+            pane.composing = preedit.is_some();
             pane.view.set_preedit(preedit);
             self.redraw();
         }

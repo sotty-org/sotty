@@ -66,6 +66,8 @@ pub struct Pane {
     pub title_generation: u64,
     /// tab 上显示的 agent 状态，来自 `kelp agent report`（以后还有 kelp-agents 的融合结果）。
     pub agent_status: Option<crate::tabbar::TabStatus>,
+    /// 输入法正在这个 pane 上组字（有预编辑）。切走时要取消。
+    pub composing: bool,
 }
 
 impl Pane {
@@ -121,6 +123,7 @@ impl Pane {
             title: String::new(),
             title_generation: 0,
             agent_status: None,
+            composing: false,
         })
     }
 
