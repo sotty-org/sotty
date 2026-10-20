@@ -20,6 +20,7 @@ mod unix;
 #[cfg(not(windows))]
 pub use self::unix::*;
 
+// TODO(windows): 未编译验证。Kelp 的改动在 Windows 上只做了机械替换，没有跑过 cargo check。
 #[cfg(windows)]
 pub mod windows;
 #[cfg(windows)]

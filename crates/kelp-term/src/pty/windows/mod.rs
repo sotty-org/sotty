@@ -2,6 +2,8 @@
 // Copyright Alacritty contributors. Licensed under the Apache License, Version 2.0;
 // see LICENSE-APACHE in this directory. Modified for Kelp; changes are marked "Kelp:".
 
+// TODO(windows): 未编译验证。
+
 use std::ffi::OsStr;
 use std::io::{self, Result};
 use std::iter::once;
