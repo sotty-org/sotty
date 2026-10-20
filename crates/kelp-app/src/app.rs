@@ -20,9 +20,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowAttributes, WindowId};
 
+use crate::commands::{self, Action, Platform};
 use crate::keymap;
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
-use crate::shortcuts::{self, Action, Platform};
 use crate::tabs::{TabId, TabList};
 
 /// 按配置创建一个内核。联调期是 kelp-term 的 alacritty 后端，之后是 kelp-vt。
@@ -43,6 +43,8 @@ pub enum UserEvent {
     /// 一批内核事件（不含 Damage），PTY 线程放锁后发出。
     CoreEvents(TabId, Vec<TermEvent>),
     ChildExit(TabId, Option<ExitStatus>),
+    /// 原生菜单项被选中，编号是命令表下标。
+    Command(kelp_platform::CommandId),
 }
 
 /// PTY 线程 → 主线程。
@@ -89,6 +91,8 @@ pub struct App {
     consumed_keys: HashSet<PhysicalKey>,
     clipboard: Option<arboard::Clipboard>,
     clipboard_policy: ClipboardPolicy,
+    #[cfg(target_os = "macos")]
+    menu_bar: Option<kelp_platform::MenuBar>,
 }
 
 impl App {
@@ -104,6 +108,8 @@ impl App {
             consumed_keys: HashSet::new(),
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
+            #[cfg(target_os = "macos")]
+            menu_bar: None,
         }
     }
 
@@ -326,11 +332,21 @@ impl App {
     }
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
-        if event.state == ElementState::Released && self.consumed_keys.remove(&event.physical_key) {
-            return;
+        // 快捷键的松开事件也不交给内核。按下可能是被原生菜单吃掉的，app 没见过，所以
+        // 除了 consumed_keys 还要再查一次命令表。
+        if event.state == ElementState::Released {
+            let consumed = self.consumed_keys.remove(&event.physical_key);
+            let shortcut = commands::lookup(
+                Platform::current(),
+                &event.logical_key,
+                self.modifiers.state(),
+            );
+            if consumed || shortcut.is_some() {
+                return;
+            }
         }
         if event.state == ElementState::Pressed
-            && let Some(action) = shortcuts::lookup(
+            && let Some(action) = commands::lookup(
                 Platform::current(),
                 &event.logical_key,
                 self.modifiers.state(),
@@ -392,14 +408,23 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         event_loop.set_control_flow(ControlFlow::Wait);
+        #[cfg(target_os = "macos")]
+        kelp_platform::disable_automatic_window_tabbing();
         self.create_window(event_loop);
+        #[cfg(target_os = "macos")]
+        {
+            let proxy = self.proxy.clone();
+            self.menu_bar = kelp_platform::MenuBar::install(&commands::menu_bar(), move |id| {
+                let _ = proxy.send_event(UserEvent::Command(id));
+            });
+        }
         if self.core_factory.is_none() {
             warn!("no terminal backend available, tabs will not run a shell");
         }
         self.open_tab(event_loop);
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Wakeup(tab) => {
                 if let Some(pane) = self.panes.get(&tab) {
@@ -417,6 +442,11 @@ impl ApplicationHandler<UserEvent> for App {
                     pane.exited = Some(status);
                 }
                 self.redraw();
+            }
+            UserEvent::Command(id) => {
+                if let Some(action) = commands::action(id) {
+                    self.perform(event_loop, action);
+                }
             }
         }
     }
