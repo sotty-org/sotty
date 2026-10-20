@@ -1,5 +1,7 @@
 # 第三方依赖的许可白名单，规则见 AGENTS.md「许可」一节。用 `cargo deny check licenses` 检查。
 [licenses]
+# 白名单里有些许可眼下还没有依赖用到，先保留，不报警告
+unused-allowed-license = "allow"
 allow = [
     "MIT",
     "MIT-0",
