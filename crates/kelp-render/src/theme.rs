@@ -75,11 +75,16 @@ const fn rgb(r: u8, g: u8, b: u8) -> Rgb {
 }
 
 impl Theme {
-    /// 第一版的默认主题：终端是 xterm 默认调色板，UI 是 kelp-app 之前写死的颜色
+    /// 第一版的默认主题：终端是 xterm 默认调色板，UI 是 kelp-app 之前写死的颜色。
+    /// 例外是蓝色：xterm 的 4 号蓝 #0000EE 在黑底上对比度只有 2.2:1，换成 #4466FF（4.6:1，
+    /// 白字压在它上面也有 4.6:1）；12 号亮蓝原来是 #5C5CFF，比新的 4 号还暗，跟着换成同色相更亮的 #7F95FF。
+    /// 以后做主题系统时整体重新设计。
     pub fn dark() -> Theme {
         let xterm = Palette::xterm();
         let mut ansi = [Rgb::default(); 16];
         ansi.copy_from_slice(&xterm.indexed[..16]);
+        ansi[4] = rgb(0x44, 0x66, 0xff);
+        ansi[12] = rgb(0x7f, 0x95, 0xff);
         Theme {
             name: "Kelp Dark".into(),
             appearance: Appearance::Dark,
@@ -178,11 +183,47 @@ impl Theme {
 mod tests {
     use super::*;
 
+    fn lum(c: Rgb) -> f64 {
+        let f = |v: u8| {
+            let v = v as f64 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+    }
+
+    /// WCAG 相对亮度对比度
+    fn contrast(a: Rgb, b: Rgb) -> f64 {
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
     #[test]
     fn dark_theme_matches_previous_defaults() {
-        // 第一版的画面不能因为引入主题而变化
-        assert_eq!(Theme::dark().palette(), Palette::xterm());
+        // 第一版的画面不能因为引入主题而变化，只有 4 号蓝和 12 号亮蓝调亮了
+        let mut p = Theme::dark().palette();
+        let x = Palette::xterm();
+        assert_ne!(p.indexed[4], x.indexed[4]);
+        assert_ne!(p.indexed[12], x.indexed[12]);
+        p.indexed[4] = x.indexed[4];
+        p.indexed[12] = x.indexed[12];
+        assert_eq!(p, x);
         assert_eq!(Theme::default(), Theme::dark());
+    }
+
+    #[test]
+    fn dark_theme_blue_is_readable() {
+        let t = Theme::dark().terminal;
+        let (blue, bright) = (t.ansi[4], t.ansi[12]);
+        assert!(contrast(blue, t.bg) >= 4.5, "4 号蓝在背景上不够 4.5:1");
+        assert!(lum(bright) > lum(blue), "12 号亮蓝要比 4 号蓝亮");
+        // 白字压在蓝底上（mc、状态栏）
+        assert!(contrast(t.ansi[15], blue) >= 4.5);
+        // 仍然是蓝色：蓝分量最大，红绿都明显更低
+        assert!(blue.b == 255 && blue.r < 0x80 && blue.g < 0x80);
     }
 
     #[test]
@@ -196,21 +237,6 @@ mod tests {
     /// 浅色主题里前景、ANSI 色和背景的对比度都要够（WCAG 相对亮度对比度，7 号白色和 15 号亮白除外）
     #[test]
     fn light_theme_text_is_readable() {
-        fn lum(c: Rgb) -> f64 {
-            let f = |v: u8| {
-                let v = v as f64 / 255.0;
-                if v <= 0.03928 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
-        }
-        let contrast = |a: Rgb, b: Rgb| {
-            let (x, y) = (lum(a), lum(b));
-            (x.max(y) + 0.05) / (x.min(y) + 0.05)
-        };
         let t = Theme::light().terminal;
         assert!(contrast(t.fg, t.bg) >= 7.0);
         for (i, &c) in t.ansi.iter().enumerate() {

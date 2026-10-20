@@ -529,8 +529,8 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 - `terminal`：默认前景、背景、光标、光标下文字、选区、16 个 ANSI 色。通过 `theme.palette()` 交给内核（`TerminalCore::set_palette`），因为 OSC 4/10/11/12 的查询由内核应答；256 色里 16–255 仍是 xterm 的色立方和灰阶。
 - `ui`：tab 栏、分隔线、文字、agent 状态色（blocked、done、error）、浮层状态条。app 画 UiList 时从 `renderer.theme().ui` 取。
 - `RenderConfig::theme` 设初始主题，`renderer.set_theme(theme)` 运行中切换；切换时 app 还要对每个终端调用 `set_palette(&theme.palette())`，并重建 UiList。
-- `Theme::dark()` 是第一版默认值，和之前写死的颜色逐个相同（有测试保证 `dark().palette() == Palette::xterm()`）。`Theme::light()` 是草案，前景对背景的对比度 ≥ 7，ANSI 色（7、15 除外）≥ 3，等用户决定第一版是否跟随系统外观。
-- 【观察】深色主题沿用 xterm 默认的 ANSI 蓝 `#0000EE`，在黑底上很暗（`ls` 的目录名不好认），定主题时可以一起调。
+- `Theme::dark()` 是第一版默认值，除 4 号蓝和 12 号亮蓝外和 xterm 默认调色板逐个相同（有测试保证）。`Theme::light()` 是草案，前景对背景的对比度 ≥ 7，ANSI 色（7、15 除外）≥ 3，等用户决定第一版是否跟随系统外观。
+- 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。
 
 ## 8. 第一版验收指标
 
