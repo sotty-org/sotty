@@ -209,7 +209,7 @@ impl State {
                 }
                 let screen = self.screen_mut();
                 let y = screen.cursor.y;
-                screen.cursor.semantic = Semantic::Prompt;
+                screen.cursor.set_semantic(Semantic::Prompt);
                 screen.row_mut(y).row.flags.insert(RowFlags::PROMPT);
                 self.events.push(TermEvent::PromptStart);
                 // 回到提示符说明前一个程序已经结束（OSC 7501 规范的生命周期规则）。
@@ -217,10 +217,18 @@ impl State {
                     self.events.push(TermEvent::ProgramStatus(change));
                 }
             }
-            b'B' => self.screen_mut().cursor.semantic = Semantic::Input,
+            b'B' => self.screen_mut().cursor.set_semantic(Semantic::Input),
+            // 输入区，到行尾就结束：不发 133;C 的 shell 用它，回车换行后光标回到输出区（libghostty 的
+            // end_prompt_start_input_terminate_eol）。不认的话，命令运行时 ⌘K 会当成在提示符上，宿主往
+            // 正在跑的命令里写 ^L。
+            b'I' => {
+                let cursor = &mut self.screen_mut().cursor;
+                cursor.set_semantic(Semantic::Input);
+                cursor.input_ends_at_eol = true;
+            }
             b'C' => {
                 let screen = self.screen_mut();
-                screen.cursor.semantic = Semantic::Output;
+                screen.cursor.set_semantic(Semantic::Output);
                 // 133;C 落在第 0 列：这一行是命令输出的开头，不再算提示符。fish 没有 PS2，换行后才
                 // 发 133;C，那一行先被 index 标成了续行（libghostty 的同一个启发式）。不清的话光标停在
                 // 这一行时 ⌘K 会当成在提示符上，宿主往正在跑的命令里写 ^L。
@@ -232,7 +240,7 @@ impl State {
                 self.events.push(TermEvent::CommandStart);
             }
             b'D' => {
-                self.screen_mut().cursor.semantic = Semantic::Output;
+                self.screen_mut().cursor.set_semantic(Semantic::Output);
                 let exit_code = params
                     .get(2)
                     .and_then(|p| std::str::from_utf8(p).ok()?.parse().ok());

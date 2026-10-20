@@ -2095,6 +2095,39 @@ fn prompt_rows_follow_libghostty() {
     assert!(!s.rows[1].flags.contains(kelp_core::RowFlags::PROMPT));
 }
 
+/// 133;I 开始的输入区到行尾就结束：回车换行后光标回到输出区，⌘K 不再当成在提示符上；输入长到
+/// 软折行不算行尾。
+#[test]
+fn input_ending_at_eol_returns_to_output() {
+    use kelp_core::ClearOutcome;
+    let long = "x".repeat(25);
+    for (input, at_prompt) in [
+        ("\x1b]133;A\x07$ \x1b]133;I\x07ls".to_string(), true),
+        ("\x1b]133;A\x07$ \x1b]133;I\x07ls\r\n".to_string(), false),
+        (
+            "\x1b]133;A\x07$ \x1b]133;I\x07ls\r\nout\r\n".to_string(),
+            false,
+        ),
+        (format!("\x1b]133;A\x07$ \x1b]133;I\x07{long}"), true),
+        (format!("\x1b]133;A\x07$ \x1b]133;I\x07{long}\r\n"), false),
+        // B 换成到 133;C 才结束的输入区。
+        (
+            "\x1b]133;A\x07$ \x1b]133;I\x07\x1b]133;B\x07ls\r\n".to_string(),
+            true,
+        ),
+    ] {
+        let mut t = term();
+        t.advance(input.as_bytes(), Instant::now());
+        assert_eq!(t.cursor_at_prompt(), at_prompt, "{input:?}");
+        let expect = if at_prompt {
+            ClearOutcome::ClearedAtPrompt
+        } else {
+            ClearOutcome::Cleared
+        };
+        assert_eq!(t.clear_to_start(), expect, "{input:?}");
+    }
+}
+
 /// 133;A 先 fresh-line：光标不在第 0 列就回车换行，提示符从新的一行开始；pending wrap 时是硬换行。
 #[test]
 fn prompt_start_begins_a_fresh_line() {

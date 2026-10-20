@@ -19,6 +19,7 @@ const A: &str = "\x1b]133;A\x07";
 const B: &str = "\x1b]133;B\x07";
 const C: &str = "\x1b]133;C\x07";
 const D: &str = "\x1b]133;D;0\x07";
+const I: &str = "\x1b]133;I\x07";
 
 enum Step {
     Feed(String),
@@ -207,6 +208,34 @@ fn prompt_marks_match_libghostty() {
                 f(format!("\x1b]133;P;k=s\x07> {B}do")),
                 f("\r\n"),
                 f(C),
+            ],
+        ),
+        // 133;I：输入区到行尾就结束，换行后回到输出，不标续行；软折行不算行尾。
+        (
+            "133;I 回车后命令在跑",
+            vec![f(format!("{A}$ {I}ls")), f("\r\n"), f("out\r\n")],
+        ),
+        (
+            "133;I 回车后还没有输出",
+            vec![f(format!("{A}$ {I}sleep 9")), f("\r\n")],
+        ),
+        (
+            "133;I 输入折行",
+            vec![f(format!("{A}$ {I}{x25}")), f("\r\n")],
+        ),
+        ("133;I 后 IND", vec![f(format!("{A}$ {I}a\x1bDb"))]),
+        ("133;I 后 NEL", vec![f(format!("{A}$ {I}a\x1bEb"))]),
+        (
+            "133;I 再 B：换回到 C 才结束的输入区",
+            vec![f(format!("{A}$ {I}{B}ls")), f("\r\n"), f(C)],
+        ),
+        (
+            "133;I 屏幕底部回车滚屏",
+            vec![
+                f(fill.clone()),
+                f(format!("{A}$ {I}ls")),
+                f("\r\n"),
+                f("o\r\n"),
             ],
         ),
         // 133;A 先 fresh-line，提示符标在新的一行上。
