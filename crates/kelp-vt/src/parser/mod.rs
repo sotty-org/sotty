@@ -40,10 +40,12 @@ const MAX_OSC_PARAMS: usize = 16;
 #[cfg(test)]
 const MAX_OSC_RAW: usize = 1024;
 
+/// Default limit for the body of a single OSC string, in bytes.
+pub const DEFAULT_OSC_LIMIT: usize = 1 << 20;
+
 /// Parser for raw _VTE_ protocol which delegates actions to a [`Perform`]
 ///
 /// [`Perform`]: trait.Perform.html
-#[derive(Default)]
 pub struct Parser {
     state: State,
     intermediates: [u8; MAX_INTERMEDIATES],
@@ -56,12 +58,43 @@ pub struct Parser {
     ignoring: bool,
     partial_utf8: [u8; 4],
     partial_utf8_len: usize,
+    osc_limit: usize,
+    osc_overflow: bool,
+}
+
+impl Default for Parser {
+    fn default() -> Self {
+        Self {
+            state: State::default(),
+            intermediates: [0; MAX_INTERMEDIATES],
+            intermediate_idx: 0,
+            params: Params::default(),
+            param: 0,
+            osc_raw: Vec::new(),
+            osc_params: [(0, 0); MAX_OSC_PARAMS],
+            osc_num_params: 0,
+            ignoring: false,
+            partial_utf8: [0; 4],
+            partial_utf8_len: 0,
+            osc_limit: DEFAULT_OSC_LIMIT,
+            osc_overflow: false,
+        }
+    }
 }
 
 impl Parser {
     /// Create a new Parser
     pub fn new() -> Parser {
         Default::default()
+    }
+
+    /// Limit the body of a single OSC string to `bytes`.
+    ///
+    /// An OSC string that grows past the limit is dropped entirely when it
+    /// terminates instead of being dispatched truncated, and the parser stops
+    /// buffering it, so an unterminated OSC can't grow memory without bound.
+    pub fn set_osc_limit(&mut self, bytes: usize) {
+        self.osc_limit = bytes;
     }
 }
 
@@ -368,6 +401,7 @@ impl Parser {
             0x5D => {
                 self.osc_raw.clear();
                 self.osc_num_params = 0;
+                self.osc_overflow = false;
                 self.state = State::OscString
             },
             0x5E => self.state = State::SosPmString,
@@ -421,9 +455,10 @@ impl Parser {
                 self.reset_params();
                 self.state = State::Escape
             },
-            0x3B => {
-                self.action_osc_put_param()
-            },
+            // The last param keeps any further semicolons as content, so
+            // payloads such as OSC 8 URIs aren't cut off.
+            0x3B if self.osc_num_params == MAX_OSC_PARAMS - 1 => self.action_osc_put(byte),
+            0x3B => self.action_osc_put_param(),
             _ => self.action_osc_put(byte),
         }
     }
@@ -536,14 +571,21 @@ impl Parser {
 
     #[inline(always)]
     fn action_osc_put(&mut self, byte: u8) {
+        if self.osc_raw.len() >= self.osc_limit {
+            self.osc_overflow = true;
+            return;
+        }
         self.osc_raw.push(byte);
     }
 
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         self.action_osc_put_param();
-        self.osc_dispatch(performer, byte);
+        if !self.osc_overflow {
+            self.osc_dispatch(performer, byte);
+        }
         self.osc_raw.clear();
         self.osc_num_params = 0;
+        self.osc_overflow = false;
     }
 
     /// Reset escape sequence parameters and intermediates.
@@ -994,7 +1036,9 @@ mod tests {
         match &dispatcher.dispatched[0] {
             Sequence::Osc(params, _) => {
                 assert_eq!(params.len(), MAX_OSC_PARAMS);
-                assert!(params.iter().all(Vec::is_empty));
+                assert!(params[..MAX_OSC_PARAMS - 1].iter().all(Vec::is_empty));
+                // 33 semicolons: 15 separate the first 16 params, the rest are content.
+                assert_eq!(params[MAX_OSC_PARAMS - 1], b";".repeat(params::MAX_PARAMS + 1 - 15));
             },
             _ => panic!("expected osc sequence"),
         }
@@ -1595,6 +1639,63 @@ mod tests {
             Sequence::Esc(vec![], false, b'\\'),
             Sequence::Esc(vec![], false, b'\\'),
         ]);
+    }
+
+    #[test]
+    fn osc_last_param_keeps_semicolons() {
+        let fields: Vec<String> = (0..20).map(|i| i.to_string()).collect();
+        let input = format!("\x1b]{}\x07", fields.join(";")).into_bytes();
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, &input);
+
+        match &dispatcher.dispatched[..] {
+            [Sequence::Osc(params, true)] => {
+                assert_eq!(params.len(), MAX_OSC_PARAMS);
+                assert_eq!(params[14], b"14");
+                assert_eq!(params[15], b"15;16;17;18;19");
+            },
+            other => panic!("expected one osc sequence, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn osc_over_limit_is_dropped() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+        parser.set_osc_limit(8);
+
+        parser.advance(&mut dispatcher, b"\x1b]2;12345678\x07");
+        parser.advance(&mut dispatcher, b"\x1b]2;1234\x07x");
+
+        // Separators aren't buffered, so the first body is 9 bytes ("2" + "12345678")
+        // and overflows; the second is 5 bytes and fits.
+        match &dispatcher.dispatched[..] {
+            [Sequence::Osc(params, true), Sequence::Print('x')] => {
+                assert_eq!(params, &[b"2".to_vec(), b"1234".to_vec()]);
+            },
+            other => panic!("unexpected dispatch {other:?}"),
+        }
+    }
+
+    #[test]
+    fn osc_unterminated_stays_bounded() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+        parser.set_osc_limit(64);
+
+        parser.advance(&mut dispatcher, b"\x1b]52;c;");
+        for _ in 0..1000 {
+            parser.advance(&mut dispatcher, &[b'A'; 1024]);
+        }
+        assert!(parser.osc_raw.capacity() <= 128);
+
+        parser.advance(&mut dispatcher, b"\x07\x1b]0;ok\x07");
+        match &dispatcher.dispatched[..] {
+            [Sequence::Osc(params, true)] => assert_eq!(params, &[b"0".to_vec(), b"ok".to_vec()]),
+            other => panic!("unexpected dispatch {other:?}"),
+        }
     }
 
     #[test]
