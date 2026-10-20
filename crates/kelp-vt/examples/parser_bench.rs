@@ -25,7 +25,13 @@ struct Counter {
 
 impl Counter {
     fn total(&self) -> u64 {
-        self.print_chars + self.print_bytes + self.runs + self.execute + self.csi + self.osc + self.other
+        self.print_chars
+            + self.print_bytes
+            + self.runs
+            + self.execute
+            + self.csi
+            + self.osc
+            + self.other
     }
 }
 
@@ -101,7 +107,11 @@ fn time_iters(iters: usize, mut once: impl FnMut() -> u64) -> Vec<f64> {
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     let n = v.len();
-    if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
 }
 
 fn main() {
@@ -115,30 +125,53 @@ fn main() {
             files.push(a);
         }
     }
-    assert!(!files.is_empty(), "usage: parser_bench [--iters N] <workload.vt>...");
+    assert!(
+        !files.is_empty(),
+        "usage: parser_bench [--iters N] <workload.vt>..."
+    );
 
     println!("workload\tengine\tMB/s\tcallbacks");
     for path in files {
         let data = std::fs::read(&path).expect("read workload");
-        let name = std::path::Path::new(&path).file_stem().unwrap().to_string_lossy().into_owned();
+        let name = std::path::Path::new(&path)
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let mb = data.len() as f64 / 1e6;
 
         let engines: [(&str, Run); 3] = [
-            ("vte-upstream", Box::new(|| {
-                let (mut p, mut perf) = (vte::Parser::new(), Upstream(Counter::default()));
-                data.chunks(CHUNK).for_each(|c| p.advance(&mut perf, black_box(c)));
-                perf.0.total()
-            })),
-            ("fork-chars", Box::new(|| {
-                let (mut p, mut perf) = (kelp_vt::parser::Parser::new(), ForkChars(Counter::default()));
-                data.chunks(CHUNK).for_each(|c| p.advance(&mut perf, black_box(c)));
-                perf.0.total()
-            })),
-            ("fork-runs", Box::new(|| {
-                let (mut p, mut perf) = (kelp_vt::parser::Parser::new(), ForkRuns(Counter::default()));
-                data.chunks(CHUNK).for_each(|c| p.advance(&mut perf, black_box(c)));
-                perf.0.total()
-            })),
+            (
+                "vte-upstream",
+                Box::new(|| {
+                    let (mut p, mut perf) = (vte::Parser::new(), Upstream(Counter::default()));
+                    data.chunks(CHUNK)
+                        .for_each(|c| p.advance(&mut perf, black_box(c)));
+                    perf.0.total()
+                }),
+            ),
+            (
+                "fork-chars",
+                Box::new(|| {
+                    let (mut p, mut perf) = (
+                        kelp_vt::parser::Parser::new(),
+                        ForkChars(Counter::default()),
+                    );
+                    data.chunks(CHUNK)
+                        .for_each(|c| p.advance(&mut perf, black_box(c)));
+                    perf.0.total()
+                }),
+            ),
+            (
+                "fork-runs",
+                Box::new(|| {
+                    let (mut p, mut perf) =
+                        (kelp_vt::parser::Parser::new(), ForkRuns(Counter::default()));
+                    data.chunks(CHUNK)
+                        .for_each(|c| p.advance(&mut perf, black_box(c)));
+                    perf.0.total()
+                }),
+            ),
         ];
         for (engine, run) in &engines {
             let callbacks = run();
