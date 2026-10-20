@@ -86,6 +86,34 @@ pub struct Palette {
     pub cursor_text: Option<Rgb>,
     pub selection_bg: Option<Rgb>,
     pub selection_fg: Option<Rgb>,
+    /// 主题是浅色还是深色，用来应答 DSR 996 和推送 mode 2031 的通知。它描述的是当前生效的主题，
+    /// 不是系统外观；和颜色放在一起，一次 `set_palette` 就原子地换掉，不会出现颜色和明暗不一致的
+    /// 中间状态。OSC 4/10/11/12 不改它。
+    pub appearance: Appearance,
+}
+
+/// 主题的明暗。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Appearance {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl Appearance {
+    /// 主题没写明暗时按背景色推断：WCAG 相对亮度超过 0.5 算浅色。
+    pub fn from_background(bg: Rgb) -> Self {
+        fn linear(c: u8) -> f64 {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let l = 0.2126 * linear(bg.r) + 0.7152 * linear(bg.g) + 0.0722 * linear(bg.b);
+        if l > 0.5 { Self::Light } else { Self::Dark }
+    }
 }
 
 impl Palette {
@@ -127,6 +155,7 @@ impl Palette {
             cursor_text: None,
             selection_bg: None,
             selection_fg: None,
+            appearance: Appearance::Dark,
         }
     }
 }
@@ -148,6 +177,27 @@ mod tests {
         assert!(Color::DEFAULT.is_default());
         assert!(!Color::indexed(0).is_default());
         assert!(!Color::rgb(Rgb::new(0, 0, 0)).is_default());
+    }
+
+    #[test]
+    fn appearance_from_background() {
+        assert_eq!(
+            Appearance::from_background(Rgb::new(0, 0, 0)),
+            Appearance::Dark
+        );
+        assert_eq!(
+            Appearance::from_background(Rgb::new(0x1e, 0x1e, 0x2e)),
+            Appearance::Dark
+        );
+        assert_eq!(
+            Appearance::from_background(Rgb::new(0xff, 0xff, 0xff)),
+            Appearance::Light
+        );
+        assert_eq!(
+            Appearance::from_background(Rgb::new(0xfd, 0xf6, 0xe3)),
+            Appearance::Light
+        );
+        assert_eq!(Palette::xterm().appearance, Appearance::Dark);
     }
 
     #[test]

@@ -25,3 +25,27 @@ pub fn confirm(message: &str, detail: &str, confirm_label: &str, cancel_label: &
     cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
     alert.runModal() == NSAlertFirstButtonReturn
 }
+
+/// 在 view 所在的窗口上挂一个提示 sheet，只有一个 "OK" 按钮。不阻塞：马上返回，用户点了
+/// 按钮 sheet 自己关掉。用于告诉用户发生了什么（比如配置文件有错，已经用默认值启动），不需要
+/// 用户做选择。view 还不在窗口里、或者不在主线程上时什么也不做。
+///
+/// # Safety
+///
+/// `ns_view` 必须指向一个活着的 NSView。
+pub unsafe fn notice(ns_view: std::ptr::NonNull<std::ffi::c_void>, message: &str, detail: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    // SAFETY: 调用方保证这是一个活着的 NSView。
+    let view: &objc2_app_kit::NSView = unsafe { ns_view.cast().as_ref() };
+    let Some(window) = view.window() else {
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.setInformativeText(&NSString::from_str(detail));
+    alert.addButtonWithTitle(&NSString::from_str("OK"));
+    alert.beginSheetModalForWindow_completionHandler(&window, None);
+}

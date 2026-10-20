@@ -5,8 +5,10 @@
 //! 这里只接收平台无关的描述（比如 [`MenuBarSpec`]），内容由 app 的命令表生成。
 
 mod menu;
+mod window;
 
 pub use menu::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec};
+pub use window::{DoubleClickAction, Rect, TitlebarMetrics, parse_double_click_action};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -14,5 +16,6 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
     MenuBar, ViewContent, confirm, disable_automatic_window_tabbing, discard_marked_text,
-    extend_view, forget_view,
+    double_click_action, extend_view, forget_view, notice, set_tooltip, set_window_background,
+    titlebar_metrics, titlebar_mouse_down,
 };

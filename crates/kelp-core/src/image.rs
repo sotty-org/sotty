@@ -64,12 +64,18 @@ pub struct ImagePlacement {
     pub row: i32,
     pub col: i32,
     /// 图片左上角相对 (`row`, `col`) 这一格左上角的偏移（kitty 的 X、Y），单位和 `size_px` 相同。
+    /// 内核把它夹到格子尺寸减 1 以内。
     pub offset_px: (u16, u16),
     /// 实际画多大，单位是 `GridSize::cell_width_px` / `cell_height_px` 所用的物理像素。由内核按
-    /// kitty 的规则算好：给了 c 和 r 就是 c×格宽、r×格高；只给一个就按 `src` 的宽高比推出另一个；
-    /// 都没给就等于 `src` 的宽高。渲染端把 `src` 缩放到这个尺寸，不再自己推算。
+    /// kitty 的规则算好（和 libghostty 差分对过）：
+    /// - 给了 c 和 r：从偏移处开始画满 c×r 格，即 (c×格宽 − X, r×格高 − Y)；
+    /// - 只给一个：给的那一边同上，另一边按 `src` 的宽高比推出，四舍五入；
+    /// - 都没给：等于 `src` 的宽高。
+    ///
+    /// 格子像素尺寸变了内核会重算。渲染端把 `src` 缩放到这个尺寸，不再自己推算。
     pub size_px: (u32, u32),
-    /// 覆盖了多少格（含偏移，向上取整），用于裁剪、命中测试和 placeholder 换算。
+    /// 覆盖了多少格，即 ceil((偏移 + `size_px`) / 格子尺寸)；给了 c/r 时正好是 c、r。
+    /// 用于裁剪、命中测试和 placeholder 换算。
     pub cols: u16,
     pub rows: u16,
     /// 取图片的哪一块。

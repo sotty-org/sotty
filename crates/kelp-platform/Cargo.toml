@@ -20,3 +20,8 @@ winit = "0.30.13"
 [[test]]
 name = "macos_menu"
 harness = false
+
+# 用不显示的窗口量标题栏，AppKit 要在主线程上用，同样自己写 main。
+[[test]]
+name = "macos_titlebar"
+harness = false
