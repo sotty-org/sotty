@@ -5,7 +5,7 @@ mod menu;
 mod view;
 mod window;
 
-pub use dialog::{confirm, notice};
+pub use dialog::{confirm, confirm_sheet, notice};
 
 pub use menu::MenuBar;
 pub use view::{ViewContent, discard_marked_text, extend_view, forget_view, set_tooltip};

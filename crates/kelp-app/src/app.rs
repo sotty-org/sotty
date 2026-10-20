@@ -86,6 +86,41 @@ pub enum UserEvent {
     SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>),
     /// 配置文件或者主题文件变了（notify 的线程发来，还没去抖）。
     ConfigChanged,
+    /// 粘贴确认 sheet 的结果。`id` 对不上当前等待的那次粘贴时作废。
+    PasteDecision {
+        id: u64,
+        paste: bool,
+    },
+}
+
+/// 等用户确认的一次粘贴：确认之前切走或关掉了 tab，就作废，不会粘到别的 tab 里。
+#[derive(Debug)]
+struct PendingPaste {
+    id: u64,
+    tab: TabId,
+    text: String,
+}
+
+impl PendingPaste {
+    /// sheet 的结果 `id`、`paste` 到来时，这次粘贴要不要发出去：编号对得上、用户选了粘贴、
+    /// 而且它的 tab 还是活动 tab。
+    fn applies(&self, id: u64, paste: bool, active: Option<TabId>) -> bool {
+        self.id == id && paste && active == Some(self.tab)
+    }
+}
+
+/// 有风险的粘贴要问的话（标题、正文）。
+fn paste_prompt(risk: kelp_core::PasteRisk) -> (&'static str, &'static str) {
+    match risk {
+        kelp_core::PasteRisk::MultipleLines => (
+            "Paste multiple lines?",
+            "The shell may run each line as a command.",
+        ),
+        kelp_core::PasteRisk::ControlCharacters => (
+            "Paste text with control characters?",
+            "The text contains characters a program could treat as commands.",
+        ),
+    }
 }
 
 /// IPC 线程 → 主线程。EventLoopProxy 放在锁里，保证 Sync。
@@ -209,6 +244,9 @@ pub struct App {
     mouse: crate::mouse::Pointer,
     /// 拖选区到网格外时，下一次自动滚动的时间。
     autoscroll_at: Option<Instant>,
+    /// 在等确认的那次粘贴，和给下一次编的号。
+    pending_paste: Option<PendingPaste>,
+    next_paste_id: u64,
     /// 为 agent 定的下一次醒来（融合窗口结束、补探测）。到点后在 about_to_wait 里处理。
     agent_wake_at: Option<Instant>,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
@@ -291,6 +329,8 @@ impl App {
             pixel_scroll: Default::default(),
             mouse: Default::default(),
             autoscroll_at: None,
+            pending_paste: None,
+            next_paste_id: 0,
             tokens: Tokens::default(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
@@ -450,6 +490,13 @@ impl App {
         // Cmd+W 关掉正在组字的 tab：之后走的是 tab_switched(None)，那里不会再取消它。
         self.cancel_composition(id);
         let previous = self.tabs.active();
+        // 拖动中关掉活动 tab：手势属于它，结束掉，后续的移动和松开不能落到下一个 pane 上。
+        if previous == Some(id) {
+            self.end_mouse_gesture(None);
+        }
+        if self.pending_paste.as_ref().is_some_and(|p| p.tab == id) {
+            self.pending_paste = None;
+        }
         self.tabs.close(id);
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
         if let Some(pane) = self.panes.remove(&id) {
@@ -474,6 +521,9 @@ impl App {
             if let Some(id) = previous {
                 self.cancel_composition(id);
             }
+            // 拖动中切走：手势也属于原来那个 tab。等确认的粘贴同理，作废。
+            self.end_mouse_gesture(previous);
+            self.pending_paste = None;
             let focused = self.window.as_ref().is_some_and(|w| w.focused);
             if let Some(pane) = previous.and_then(|id| self.panes.get(&id)) {
                 pane.focus(false);
@@ -862,7 +912,13 @@ impl App {
         }
     }
 
+    /// 粘贴。程序没开 bracketed paste、内容又可能被当成命令执行时（见
+    /// `kelp_core::paste_risk`），先挂一个确认 sheet，用户选了 Paste 才发出去。
     fn paste(&mut self) {
+        // 已经有一次在等确认：sheet 挡着窗口，不再叠一个。
+        if self.pending_paste.is_some() {
+            return;
+        }
         let text = match self.clipboard().map(|c| c.get_text()) {
             Some(Ok(text)) => text,
             Some(Err(err)) => {
@@ -871,10 +927,66 @@ impl App {
             }
             None => return,
         };
-        if let Some(pane) = self.active_pane() {
+        let Some(tab) = self.tabs.active() else {
+            return;
+        };
+        let Some(pane) = self.panes.get(&tab) else {
+            return;
+        };
+        let bracketed = pane.core().lock().modes().bracketed_paste;
+        match kelp_core::paste_risk(&text, bracketed) {
+            None => self.send_paste(tab, &text),
+            Some(risk) => self.ask_paste(tab, text, risk),
+        }
+    }
+
+    fn send_paste(&self, tab: TabId, text: &str) {
+        if let Some(pane) = self.panes.get(&tab)
+            && pane.exited.is_none()
+        {
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
-            pane.paste(&text);
+            pane.paste(text);
             self.redraw();
+        }
+    }
+
+    fn ask_paste(&mut self, tab: TabId, text: String, risk: kelp_core::PasteRisk) {
+        self.next_paste_id += 1;
+        let id = self.next_paste_id;
+        self.pending_paste = Some(PendingPaste { id, tab, text });
+        let (title, body) = paste_prompt(risk);
+        let proxy = self.proxy.clone();
+        let on_done = move |paste: bool| {
+            let _ = proxy.send_event(UserEvent::PasteDecision { id, paste });
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &self.window
+            && let Ok(handle) = w.window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe {
+                kelp_platform::confirm_sheet(
+                    handle.ns_view,
+                    title,
+                    body,
+                    "Paste",
+                    "Cancel",
+                    on_done,
+                )
+            };
+            return;
+        }
+        // 没有原生 sheet（还没有窗口、或者别的平台）：当作取消，宁可不粘。
+        on_done(false);
+    }
+
+    fn paste_decided(&mut self, id: u64, paste: bool) {
+        let Some(pending) = self.pending_paste.take_if(|p| p.id == id) else {
+            return;
+        };
+        if pending.applies(id, paste, self.tabs.active()) {
+            self.send_paste(pending.tab, &pending.text);
         }
     }
 
@@ -1305,11 +1417,17 @@ impl App {
     /// 滚轮和触控板：换成行数交给活动 pane（发给程序、方向键或滚视口，见 `Pane::wheel`）。
     /// 惯性滚动（Momentum）照常处理；视口到顶或到底以后 `Pane::wheel` 不再要求重画。
     fn wheel(&mut self, delta: winit::event::MouseScrollDelta) {
-        let Some(pos) = self.pointer else { return };
-        if self.in_tab_bar(pos) {
-            return;
-        }
         let Some(w) = &self.window else { return };
+        // 指针还没动过（刚启动、刚切回窗口）时没有位置：当作在网格中间，不丢掉这一下。
+        let pos = match self.pointer {
+            Some(pos) if self.in_tab_bar(pos) => return,
+            Some(pos) => pos,
+            None => {
+                let m = w.renderer.cell_metrics();
+                let origin = grid_origin_px(w.chrome.grid, w.window.scale_factor());
+                grid_center_px(origin, (m.cell_w, m.cell_h), w.grid.current())
+            }
+        };
         let shift = self.modifiers.state().shift_key();
         let m = w.renderer.cell_metrics();
         let lines = crate::mouse::wheel_lines(
@@ -1430,10 +1548,42 @@ impl App {
     fn grid_release(&mut self, button: kelp_core::MouseButton) {
         let outs = self.mouse.release(button);
         self.autoscroll_at = None;
-        let Some((point, pixel, _, _)) = self.pointer.and_then(|pos| self.grid_point(pos)) else {
+        // 先 CursorLeft 再松开时没有指针位置：报在最后按下或移动到的格子上。
+        let at = match self.pointer.and_then(|pos| self.grid_point(pos)) {
+            Some((point, pixel, _, _)) => Some((point, pixel)),
+            None => self.last_mouse_cell(),
+        };
+        if let Some((point, pixel)) = at {
+            self.apply_mouse(&outs, point, pixel);
+        }
+    }
+
+    /// `mouse::Pointer` 记下的最后一个格子，和它左上角相对网格的物理像素。
+    fn last_mouse_cell(&self) -> Option<(ViewPoint, (u32, u32))> {
+        let point = self.mouse.last_point()?;
+        let m = self.window.as_ref()?.renderer.cell_metrics();
+        let pixel = (
+            u32::from(point.col) * u32::from(m.cell_w),
+            u32::from(point.row) * u32::from(m.cell_h),
+        );
+        Some((point, pixel))
+    }
+
+    /// 手势被打断（切 tab、关 tab、失焦）：结束它，停掉自动滚动。正在上报时给 `tab` 的程序
+    /// 补发还按着的键的 Release（`tab` 是 None 时那个 pane 已经不在了，不用发）。
+    fn end_mouse_gesture(&mut self, tab: Option<TabId>) {
+        self.autoscroll_at = None;
+        let outs = self.mouse.cancel();
+        if outs.is_empty() {
+            return;
+        }
+        let Some((point, pixel)) = self.last_mouse_cell() else {
             return;
         };
-        self.apply_mouse(&outs, point, pixel);
+        let mods = keymap::modifiers(self.modifiers.state());
+        if let Some(pane) = tab.and_then(|id| self.panes.get(&id)) {
+            pane.apply_mouse(&outs, point, pixel, mods);
+        }
     }
 
     /// 指针移动（在网格上，或者正拖着选区出了网格）。
@@ -1476,13 +1626,17 @@ impl App {
         if lines == 0 {
             return;
         }
-        if let Some(pane) = self.active_pane()
-            && crate::mouse::viewport_can_move(pane.snapshot.viewport, lines)
-        {
-            pane.core()
-                .lock()
-                .scroll_viewport(ViewportScroll::Lines(lines));
+        // 视口已经到顶或到底：不滚、不改选区、不重画，也不再定时（指针再动时 grid_move
+        // 会重新开始）。
+        let Some(pane) = self.active_pane() else {
+            return;
+        };
+        if !crate::mouse::viewport_can_move(pane.snapshot.viewport, lines) {
+            return;
         }
+        pane.core()
+            .lock()
+            .scroll_viewport(ViewportScroll::Lines(lines));
         if let Some(out) = self.mouse.edge_update(rows, lines) {
             let point = match out {
                 crate::mouse::Out::Select(kelp_core::SelectOp::Update { point }) => point,
@@ -1629,6 +1783,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.agent_changed(tab);
                 }
             }
+            UserEvent::PasteDecision { id, paste } => self.paste_decided(id, paste),
             UserEvent::SessionList(reply) => {
                 let _ = reply.send(self.session_list());
             }
@@ -1693,6 +1848,9 @@ impl ApplicationHandler<UserEvent> for App {
                 // 失焦期间松开的键收不到事件。给每个还按着的键补发一次松开，否则开了 kitty
                 // 事件上报的程序（按 Cmd+Tab 切走时）会一直以为 Super 还按着。
                 if !focused {
+                    // 按着鼠标切走应用时可能收不到松开：结束手势，免得之后不按键移动也在
+                    // 扩展选区、或者自动滚动一直重画。
+                    self.end_mouse_gesture(self.tabs.active());
                     for (tab, release) in self.held_keys.release_all() {
                         if let Some(pane) = self.panes.get(&tab)
                             && pane.exited.is_none()
@@ -1809,7 +1967,8 @@ pub(crate) fn term_config(
     palette: Palette,
 ) -> TermConfig {
     TermConfig {
-        size,
+        // 和 Pane 交给 PTY 的一样夹过：TerminalCore::resize 的约定是内核按原样使用。
+        size: size.clamped(),
         // libghostty 的经验：按字节限制才快（handoff §4）。默认 10 MiB，和 kelp-vt 再对。
         scrollback_bytes: 10 << 20,
         palette,
@@ -1874,11 +2033,16 @@ fn startup_problems(config: Vec<String>, missing_fonts: &[String], family: &str)
 
 /// 渲染器装不上的字体（主字体和回退列表里的）→ 给用户看的说明。主字体装不上时渲染器已经
 /// 改用 Menlo；回退列表里的直接跳过。
+///
+/// 同一个字体既是 family 又在回退列表里时，渲染器会报两次：第一次按主字体说，之后的按
+/// 回退字体说（复查发现两条都说 "using Menlo"）。
 fn font_problems(missing: &[String], family: &str) -> Vec<String> {
+    let mut family_reported = false;
     missing
         .iter()
         .map(|name| {
-            if name.eq_ignore_ascii_case(family) {
+            if !family_reported && name.eq_ignore_ascii_case(family) {
+                family_reported = true;
                 format!("Font not found: {name}, using Menlo")
             } else {
                 format!("Fallback font not found: {name}, skipped")
@@ -2184,6 +2348,14 @@ fn cell_at(
     })
 }
 
+/// 网格中心的物理像素坐标（窗口坐标）：没有指针位置时的滚轮事件当作发生在这里。
+fn grid_center_px(origin: (u32, u32), cell: (u16, u16), grid: GridSize) -> (f64, f64) {
+    (
+        f64::from(origin.0) + f64::from(cell.0) * f64::from(grid.cols) / 2.0,
+        f64::from(origin.1) + f64::from(cell.1) * f64::from(grid.rows) / 2.0,
+    )
+}
+
 /// 和 [`cell_at`] 一样，但指针在网格外（留白、窗口边上）时贴到最近的格子上；同时给出相对
 /// 网格原点的物理像素（SGR-Pixels 用）。滚轮上报和拖动选区要一个落在网格里的点。
 fn cell_clamped(
@@ -2441,6 +2613,23 @@ mod tests {
         assert_eq!(cell_at((100.0, 40.0), origin, (16, 32), GRID), None);
     }
 
+    /// 复查发现：指针没动过时第一下滚动被丢掉；现在按网格中心算。
+    #[test]
+    fn wheel_without_a_pointer_lands_mid_grid() {
+        let grid = GridSize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 10,
+            cell_height_px: 20,
+        };
+        let center = grid_center_px((12, 80), (10, 20), grid);
+        assert_eq!(center, (412.0, 320.0));
+        assert_eq!(
+            cell_clamped(center, (12, 80), (10, 20), grid).0,
+            ViewPoint { row: 12, col: 40 }
+        );
+    }
+
     #[test]
     fn cell_clamped_snaps_to_the_grid_edges() {
         let grid = GridSize {
@@ -2532,12 +2721,57 @@ mod tests {
             ["bad", "Fallback font not found: No Such Symbols, skipped"]
         );
         assert!(startup_problems(Vec::new(), &[], "Menlo").is_empty());
+        // 复查发现：同一个字体既是 family 又在回退列表里，只有第一条说改用 Menlo。
+        let twice = ["Maple".to_owned(), "maple".to_owned()];
+        assert_eq!(
+            font_problems(&twice, "Maple"),
+            [
+                "Font not found: Maple, using Menlo",
+                "Fallback font not found: maple, skipped"
+            ]
+        );
         // 只缺字体时也有内容可显示。
         let detail = config_problem_detail(&font_problems(&missing[1..], "Menlo"), STARTUP_CLOSING);
         assert!(
             detail.starts_with("Fallback font not found: No Such Symbols"),
             "{detail}"
         );
+    }
+
+    #[test]
+    fn paste_prompts_use_the_agreed_copy() {
+        use kelp_core::PasteRisk;
+        assert_eq!(
+            paste_prompt(PasteRisk::MultipleLines),
+            (
+                "Paste multiple lines?",
+                "The shell may run each line as a command."
+            )
+        );
+        assert_eq!(
+            paste_prompt(PasteRisk::ControlCharacters),
+            (
+                "Paste text with control characters?",
+                "The text contains characters a program could treat as commands."
+            )
+        );
+    }
+
+    /// 确认期间切走或关掉了 tab、或者是上一次 sheet 迟到的结果：都不粘。
+    #[test]
+    fn a_confirmed_paste_only_goes_to_the_tab_it_was_for() {
+        let mut tabs = TabList::default();
+        let (a, b) = (tabs.open(), tabs.open());
+        let pending = PendingPaste {
+            id: 7,
+            tab: a,
+            text: "ls\nrm x".into(),
+        };
+        assert!(pending.applies(7, true, Some(a)));
+        assert!(!pending.applies(7, false, Some(a)), "cancelled");
+        assert!(!pending.applies(7, true, Some(b)), "switched away");
+        assert!(!pending.applies(7, true, None), "closed");
+        assert!(!pending.applies(6, true, Some(a)), "stale sheet");
     }
 
     #[test]

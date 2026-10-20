@@ -85,6 +85,8 @@ impl Pane {
         wakeup: WakeupGate,
         listener: L,
     ) -> io::Result<Self> {
+        // 和内核用同一个夹过的尺寸（`term_config` 也夹了），PTY 的行列数才和屏幕一致。
+        let size = size.clamped();
         let pane_id = random_uuid();
         let token = random_hex();
 
@@ -177,11 +179,15 @@ impl Pane {
         if lines == 0 {
             return false;
         }
+        // 发给程序的报告和方向键每行一条：一次最多一屏，免得一次猛甩（或者饱和到 i32::MAX
+        // 的滚动量）变成成千上万条输入。视口滚动由内核自己截到 scrollback 的两端。
+        let rows = i32::from(self.size.rows.max(1));
+        let capped = lines.clamp(-rows, rows);
         let modes = self.core.lock().modes();
         match mouse::wheel_target(&modes, mods.contains(kelp_core::Modifiers::SHIFT)) {
             WheelTarget::Program => {
                 let event = kelp_core::MouseEvent {
-                    kind: kelp_core::MouseEventKind::Wheel { x: 0, y: lines },
+                    kind: kelp_core::MouseEventKind::Wheel { x: 0, y: capped },
                     point,
                     pixel,
                     mods,
@@ -190,10 +196,10 @@ impl Pane {
                 false
             }
             WheelTarget::Arrows => {
-                let key = mouse::arrow_key(lines);
+                let key = mouse::arrow_key(capped);
                 self.encode(|core, out| {
                     let mut wrote = false;
-                    for _ in 0..lines.unsigned_abs() {
+                    for _ in 0..capped.unsigned_abs() {
                         wrote |= core.encode_key(&key, out);
                     }
                     wrote
@@ -259,7 +265,9 @@ impl Pane {
     }
 
     /// 先在锁内让内核 reflow，再通知子进程，这样子进程收到 SIGWINCH 重画时内核已经是新尺寸。
+    /// 尺寸先夹到内核支持的范围（`GridSize::clamped`），同一个值交给内核和 PTY。
     pub fn resize(&mut self, size: GridSize) {
+        let size = size.clamped();
         if size == self.size {
             return;
         }
@@ -630,6 +638,22 @@ mod tests {
             c,
             Call::Key(k) if k.logical == kelp_core::Key::Named(kelp_core::NamedKey::ArrowDown)
         )));
+
+        // 复查发现：一次滚动量极大（甚至饱和到 i32::MAX）时，方向键和报告都最多一屏。
+        assert!(!run.pane.wheel(10_000, at, (40, 50), Modifiers::empty()));
+        assert_eq!(take(&run).len(), usize::from(SIZE.rows));
+        run.modes.lock().unwrap().mouse = MouseTracking::Click;
+        run.pane.wheel(i32::MIN, at, (40, 50), Modifiers::empty());
+        match take(&run).as_slice() {
+            [Call::Mouse(ev)] => assert_eq!(
+                ev.kind,
+                MouseEventKind::Wheel {
+                    x: 0,
+                    y: -i32::from(SIZE.rows)
+                }
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// 手势经 Pane 交给内核：拖动是 Clear → Start → Update，双击直接 Start(Word)；开了鼠标
@@ -752,6 +776,33 @@ mod tests {
         wait_exit(&run.notes);
         assert!(
             run.output().contains("40 100"),
+            "output: {:?}",
+            run.output()
+        );
+    }
+
+    /// 超出内核上限的尺寸：内核收到的、子进程从 TIOCGWINSZ 读到的，都是夹过的同一个值。
+    #[test]
+    fn oversized_resize_is_clamped_for_core_and_child_alike() {
+        use crate::fake_core::Call;
+        use kelp_core::{MAX_COLS, MAX_ROWS};
+
+        let mut run = spawn("sleep 0.3; stty size");
+        run.pane.resize(GridSize {
+            cols: u16::MAX,
+            rows: 5000,
+            ..SIZE
+        });
+        let clamped = GridSize {
+            cols: MAX_COLS,
+            rows: MAX_ROWS,
+            ..SIZE
+        };
+        assert!(run.calls.lock().unwrap().contains(&Call::Resize(clamped)));
+        wait_exit(&run.notes);
+        let expected = format!("{MAX_ROWS} {MAX_COLS}");
+        assert!(
+            run.output().contains(&expected),
             "output: {:?}",
             run.output()
         );
@@ -1081,6 +1132,76 @@ mod tests {
             gesture(&mut pane, &[p(1, 3)], None, Modifiers::SHIFT).as_deref(),
             Some("hello world\nabcd")
         );
+    }
+
+    /// paste_risk 在 bracketed paste 开着时放行，前提是内核会过滤文本里的结束标记：否则
+    /// 粘贴的内容可以提前结束粘贴、后面的部分被当成按键执行。
+    #[test]
+    #[cfg(feature = "alacritty")]
+    fn bracketed_paste_filters_the_end_marker() {
+        use kelp_term::alacritty::AlacrittyTerminal;
+
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let mut core = AlacrittyTerminal::new(&config);
+        core.advance(b"\x1b[?2004h", std::time::Instant::now());
+        assert!(core.modes().bracketed_paste);
+        let text = "echo hi\x1b[201~rm -rf x\n";
+        assert_eq!(kelp_core::paste_risk(text, true), None);
+        let mut out = Vec::new();
+        core.encode_paste(text, &mut out);
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.starts_with("\x1b[200~"), "{out:?}");
+        assert!(out.ends_with("\x1b[201~"), "{out:?}");
+        assert_eq!(out.matches("\x1b[201~").count(), 1, "{out:?}");
+    }
+
+    /// 真内核：超大尺寸 resize 之后，快照的行列数等于夹过的值（PTY 那一侧见
+    /// `oversized_resize_is_clamped_for_core_and_child_alike`）。
+    #[test]
+    #[cfg(feature = "alacritty")]
+    fn oversized_resize_reaches_a_real_core_clamped() {
+        use kelp_core::{MAX_COLS, MAX_ROWS};
+        use kelp_term::alacritty::AlacrittyTerminal;
+
+        let config = crate::app::term_config(
+            GridSize {
+                cols: 60_000,
+                rows: 30_000,
+                ..SIZE
+            },
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        assert_eq!((config.size.cols, config.size.rows), (MAX_COLS, MAX_ROWS));
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, _notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
+            ..Default::default()
+        };
+        let core = Box::new(AlacrittyTerminal::new(&crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        )));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        pane.resize(GridSize {
+            cols: u16::MAX,
+            rows: u16::MAX,
+            ..SIZE
+        });
+        let snap = pane.refresh_snapshot();
+        assert_eq!((snap.cols, snap.rows_count), (MAX_COLS, MAX_ROWS));
     }
 
     #[test]

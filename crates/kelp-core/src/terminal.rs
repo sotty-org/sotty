@@ -24,6 +24,23 @@ pub struct GridSize {
     pub cell_height_px: u16,
 }
 
+/// 网格尺寸的上限。8K 屏、很小的字号大约是 1900 列；再大没有意义，只会让一页的分配失控
+/// （65535×65535 要约 34 GB）。
+pub const MAX_COLS: u16 = 2048;
+pub const MAX_ROWS: u16 = 1024;
+
+impl GridSize {
+    /// 夹到内核支持的范围里：列 2..=[`MAX_COLS`]，行 1..=[`MAX_ROWS`]。app 交给内核的
+    /// `resize`、交给 PTY 的 TIOCSWINSZ 都用这个结果，两边的行列数才一致。
+    pub fn clamped(self) -> GridSize {
+        GridSize {
+            cols: self.cols.clamp(2, MAX_COLS),
+            rows: self.rows.clamp(1, MAX_ROWS),
+            ..self
+        }
+    }
+}
+
 /// 内核在 DA2、XTVERSION 里报告的身份。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -161,6 +178,8 @@ pub trait TerminalCore: Send {
     /// 子进程退出：清理 OSC 7501 里 working / blocked 的记录、重置 kitty 键盘栈等。
     fn on_child_exit(&mut self);
 
+    /// 收到的尺寸已经由 app 用 [`GridSize::clamped`] 夹过，内核按原样使用，不得再改行列数：
+    /// app 交给 PTY 的 TIOCSWINSZ 用的是同一个值，程序以为的尺寸要和屏幕一致。
     fn resize(&mut self, size: GridSize);
     /// 把变化写进快照，规则见 `snapshot` 模块的文档。
     fn snapshot(&mut self, snap: &mut RenderSnapshot);
@@ -196,4 +215,23 @@ pub trait TerminalCore: Send {
     fn program_status(&self) -> &[ProgramStatus];
     fn cwd(&self) -> Option<&str>;
     fn title(&self) -> &str;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_size_is_clamped_to_what_kernels_support() {
+        let size = |cols, rows| GridSize {
+            cols,
+            rows,
+            cell_width_px: 9,
+            cell_height_px: 18,
+        };
+        assert_eq!(size(80, 24).clamped(), size(80, 24));
+        assert_eq!(size(u16::MAX, u16::MAX).clamped(), size(MAX_COLS, MAX_ROWS));
+        assert_eq!(size(0, 0).clamped(), size(2, 1));
+        assert_eq!(size(1, 5).clamped(), size(2, 5));
+    }
 }

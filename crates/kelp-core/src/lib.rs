@@ -23,13 +23,14 @@ pub use image::{
 };
 pub use input::{
     Key, KeyEvent, KeyLocation, KeyState, Modifiers, MouseButton, MouseEvent, MouseEventKind,
-    NamedKey,
+    NamedKey, PasteRisk, paste_risk,
 };
 pub use snapshot::{
     CursorShape, CursorSnapshot, Damage, RenderSnapshot, RowBits, Screen, SelectionSpan, ViewPoint,
     Viewport,
 };
 pub use terminal::{
-    ClipboardPolicy, GridSize, HitInfo, Hyperlink, Identity, Modes, MouseTracking, SelectOp,
-    SelectionKind, SemanticZone, TermConfig, TerminalCore, ViewportScroll, new_terminal_id,
+    ClipboardPolicy, GridSize, HitInfo, Hyperlink, Identity, MAX_COLS, MAX_ROWS, Modes,
+    MouseTracking, SelectOp, SelectionKind, SemanticZone, TermConfig, TerminalCore, ViewportScroll,
+    new_terminal_id,
 };
