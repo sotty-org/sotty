@@ -7,6 +7,23 @@ pub const ROWS: u16 = 6;
 
 /// 手写的小用例：(名字, 字节)。
 pub const CASES: &[(&str, &[u8])] = &[
+    // DCH 的边界照 libghostty 的 splitCellBoundary：只拆开被切成两半的宽字符（复查发现，原先删掉
+    // 宽字符前面的字符时宽字符跟着没了）。
+    ("dch_before_cjk", "a中\r\x1b[P".as_bytes()),
+    ("dch_before_cjk_cup", "a中x\x1b[H\x1b[P".as_bytes()),
+    ("dch_two_before_cjk", "ab中\x1b[H\x1b[2P".as_bytes()),
+    ("dch_before_emoji", "a\u{1f600}\x1b[H\x1b[P".as_bytes()),
+    ("dch_end_on_tail", "a中b\r\x1b[2P".as_bytes()),
+    ("dch_wide_head_one", "中a\r\x1b[P".as_bytes()),
+    ("dch_on_tail", "中ab\r\x1b[C\x1b[P".as_bytes()),
+    ("dch_several_wide", "中中中x\r\x1b[3P".as_bytes()),
+    ("dch_with_bg", "\x1b[41ma中b\r\x1b[2P".as_bytes()),
+    ("dch_wrapped_row_head", "\t\t\t叠\x1b[1;1H\x1b[P".as_bytes()),
+    ("dch_row_after_head", "\t\t\t叠\x1b[2;1H\x1b[P".as_bytes()),
+    (
+        "dch_row_after_head_col1",
+        "\t\t\t叠\x1b[2;2H\x1b[P".as_bytes(),
+    ),
     ("plain", b"hello\r\nworld"),
     ("autowrap", b"0123456789abcdefghijKLM"),
     ("pending_wrap", b"0123456789abcdefghij"),
@@ -99,6 +116,20 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         b"x",
     ),
     ("grow_rows_no_history", b"1\r\n2", &[(20, 9)], b"x"),
+    // DCH 在第 0 行、行首是从 scrollback 最后一行折下来的宽字符：libghostty 把那一行行尾的
+    // spacer head 也清掉。之后光标放到最后一行再加高，把那一行拉回活动区来比较。
+    (
+        "dch_row0_after_history_head",
+        "1\r\n2\r\n3\r\n4\r\n5\r\n\t\tabc叠\r\n\r\n\r\n\r\n\r\n\x1b[H\x1b[P\x1b[6;1H".as_bytes(),
+        &[(20, 7)],
+        b"",
+    ),
+    (
+        "dch_row0_after_history_head_col1",
+        "1\r\n2\r\n3\r\n4\r\n5\r\n\t\tabc叠\r\n\r\n\r\n\r\n\r\n\x1b[1;2H\x1b[P\x1b[6;1H".as_bytes(),
+        &[(20, 7)],
+        b"",
+    ),
     (
         "grow_rows_cursor_mid",
         b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\x1b[3;1H",

@@ -179,3 +179,13 @@ kelp = "own"
 reason = "一条最多应答 256 项（够把整个调色板查一遍），后面的查询不应答，设置照常生效。不设上限时，一条接近 OSC 长度上限的 OSC 4 一次写出 8.3 MiB 应答、占锁 0.1–0.25 s（M2 复查）"
 status = "decided"
 found_by = "M2 复查（oscflood probe）"
+
+[[divergence]]
+id = "dch-spacer-head-after-il"
+sequence = '7 列：\t中中\e[L中\r\e[4P'
+ghostty = "第 0 行行尾的 spacer head 保留：IL 插进来的第 1 行不是续行（wrap_continuation 为 false），splitCellBoundary 不碰上一行"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp 的行没有 wrap_continuation 标记，用“上一行 WRAPPED”代替；IL / DL 把行挪开以后两者不再等价，kelp 会把第 0 行的 spacer head 清掉。spacer head 显示为空格，屏幕上看不出区别"
+status = "decided"
+found_by = "dev/kelp-vt-dch 复查（随机差分）"

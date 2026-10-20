@@ -134,6 +134,16 @@ impl Screen {
         r
     }
 
+    /// 活动区第 `y` 行的上一行，`y` 是 0 时取 scrollback 的最后一行；顺带标脏。
+    pub(crate) fn row_above_mut(&mut self, y: u16) -> Option<RowMut<'_>> {
+        if y > 0 {
+            return Some(self.row_mut(y - 1));
+        }
+        let r = self.pages.row_above_active_mut()?;
+        r.row.flags.insert(RowFlags::DIRTY);
+        Some(r)
+    }
+
     /// 这一行有没有提示符区的格子（OSC 133;A 之后、B / C 之前写的，含提示符的续行）。
     pub(crate) fn row_has_prompt_cells(&self, y: u16) -> bool {
         let tail = self.pages.tail();
