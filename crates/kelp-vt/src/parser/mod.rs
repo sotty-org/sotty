@@ -714,6 +714,18 @@ impl Parser {
         }
     }
 
+    // Kelp: a UTF-8 encoded C1 control completed across two `advance` calls is executed,
+    // the same as when it arrives in one piece (`ground_dispatch`); upstream printed it
+    // (P-5, also a bug in upstream vte 0.15.0).
+    #[inline]
+    fn print_or_c1<P: Perform>(performer: &mut P, c: char) {
+        if ('\u{80}'..='\u{9f}').contains(&c) {
+            performer.execute(c as u8);
+        } else {
+            performer.print(c);
+        }
+    }
+
     /// Advance the parser while processing a partial utf8 codepoint.
     #[inline]
     fn advance_partial_utf8<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
@@ -728,7 +740,7 @@ impl Parser {
             // If the entire buffer is valid, use the first character and continue parsing.
             Ok(parsed) => {
                 let c = unsafe { parsed.chars().next().unwrap_unchecked() };
-                performer.print(c);
+                Self::print_or_c1(performer, c);
 
                 self.partial_utf8_len = 0;
                 c.len_utf8() - old_bytes
@@ -744,10 +756,13 @@ impl Parser {
                         parsed.chars().next().unwrap_unchecked()
                     };
 
-                    performer.print(c);
+                    Self::print_or_c1(performer, c);
 
                     self.partial_utf8_len = 0;
-                    return valid_bytes - old_bytes;
+                    // Kelp: only the first character was printed, so only its bytes are
+                    // consumed; upstream returned `valid_bytes - old_bytes` and dropped the
+                    // rest of the valid bytes (P-5, also a bug in upstream vte 0.15.0).
+                    return c.len_utf8() - old_bytes;
                 }
 
                 match err.error_len() {
