@@ -1,13 +1,17 @@
 //! 自绘 tab 栏（设计草案 §5、§6.4；UI 决定见 `docs/design/kelp-core.md` 末尾）。
 //!
 //! 横排在窗口顶部，和透明标题栏同一行（`docs/design/kelp-shell.md` §2–§4）：栏的矩形和
-//! 给红绿灯让出的起点由 [`crate::chrome`] 给出，栏高等于系统标题栏的高度。布局和命中测试
-//! 是纯函数，画图只往 `UiList` 里写命令；只有模型或布局变化时才重建。
+//! 给红绿灯让出的起点由 [`crate::chrome`] 给出，栏高等于系统标题栏的高度。竖排时是左边或
+//! 右边的侧栏：顶部一条和标题栏一样高的头部放加号（左侧时还有红绿灯），下面一行一个 tab；
+//! 网格上方的标题条显示当前 tab 的标题。布局和命中测试是纯函数，画图只往 `UiList` 里写
+//! 命令；只有模型或布局变化时才重建。
 //!
 //! tab 宽度按可用宽度均分再夹在上下限之间，不依赖 `measure_text` 的结果（它目前量出的
 //! 宽度和实际画出的对不上）；标题超长时交给渲染器用省略号截断。
 
 use kelp_render::theme::UiColors;
+
+use crate::chrome::{Chrome, TabPlacement};
 use kelp_render::ui::{
     Icon, Overflow, Rect, RectStyle, TextLayout, TextStyle, UiFont, UiList, Weight,
 };
@@ -21,7 +25,15 @@ const PAD_X: f32 = 10.0;
 const ICON: f32 = 12.0;
 const CLOSE: f32 = 16.0;
 const GAP: f32 = 6.0;
+/// bypass 标记和关闭按钮方框之间的距离。× 的悬停方框比图标大，用 `GAP` 会显得挤。
+const BADGE_GAP: f32 = 8.0;
 const TITLE_PT: f32 = 12.0;
+/// 竖排时一行的高度。
+pub const ROW_HEIGHT: f32 = 30.0;
+/// 竖排时 tab 背景离侧栏两边的距离。
+const SIDE_INSET: f32 = 6.0;
+/// 标题条里的文字离左边的距离（没有红绿灯要让时）。
+const TITLE_STRIP_PAD: f32 = 12.0;
 
 /// agent 带着绕过权限确认的参数时，标题右边的标记。
 /// 开着锁扣的挂锁：权限确认关掉了。
@@ -91,11 +103,41 @@ impl TabRects {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
+    /// 整条 tab 栏，或者整条侧栏（含头部）。
     pub bar: Rect,
-    /// 第一个 tab 的左边界：左边让给红绿灯，这一段只是栏的底色和拖动区。
-    pub start: f32,
+    /// tab 露出来、点得到的区域：横排时从红绿灯右边到加号，竖排时是头部以下。平移出去的
+    /// 部分被裁掉。
+    pub area: Rect,
+    pub vertical: bool,
     pub tabs: Vec<TabRects>,
     pub plus: Rect,
+    /// 栏和网格之间的那条线：横排在栏底，竖排在侧栏靠网格的一边。
+    pub border: Rect,
+    /// 竖排时网格上方的标题条，和标题文字开始的 x（右侧布局时要让开红绿灯）。
+    pub title_strip: Option<(Rect, f32)>,
+}
+
+/// 按 [`Chrome`] 给出的区域排 tab。
+pub fn layout_for(chrome: &Chrome, count: usize, active: usize) -> Layout {
+    let bar = chrome.tab_strip;
+    match chrome.placement {
+        TabPlacement::Top => layout(bar, chrome.reserve_x, count, active),
+        TabPlacement::Left => {
+            let mut l = layout_vertical(bar, chrome.strip_height, chrome.reserve_x, count, active);
+            l.border = Rect::new(bar.x + bar.w - 1.0, bar.y, 1.0, bar.h);
+            l.title_strip = chrome.title_strip.map(|t| (t, t.x + TITLE_STRIP_PAD));
+            l
+        }
+        TabPlacement::Right => {
+            // 红绿灯在窗口左上角，压在标题条上，不在侧栏里。
+            let mut l = layout_vertical(bar, chrome.strip_height, 0.0, count, active);
+            l.border = Rect::new(bar.x, bar.y, 1.0, bar.h);
+            l.title_strip = chrome
+                .title_strip
+                .map(|t| (t, (t.x + TITLE_STRIP_PAD).max(chrome.reserve_x)));
+            l
+        }
+    }
 }
 
 /// `bar` 是整条 tab 栏（逻辑 pt），`start` 是 tab 可以开始的 x（`Chrome::reserve_x`），
@@ -115,26 +157,12 @@ pub fn layout(bar: Rect, start: f32, count: usize, active: usize) -> Layout {
     let offset = (active_right - avail).clamp(0.0, (total - avail).max(0.0));
     let tabs = (0..count)
         .map(|i| {
-            let x = start + i as f32 * tab_w - offset;
-            let tab = Rect::new(x, bar.y, tab_w, height);
-            let mid = bar.y + height / 2.0;
-            let icon = Rect::new(x + PAD_X, mid - ICON / 2.0, ICON, ICON);
-            let close = Rect::new(
-                x + tab_w - PAD_X - CLOSE + 4.0,
-                mid - CLOSE / 2.0,
-                CLOSE,
-                CLOSE,
-            );
-            let title_x = icon.x + ICON + GAP;
-            let title = Rect::new(title_x, bar.y, (close.x - GAP - title_x).max(0.0), height);
-            let badge = Rect::new(close.x - GAP - ICON, mid - ICON / 2.0, ICON, ICON);
-            TabRects {
-                tab,
-                icon,
-                title,
-                badge,
-                close,
-            }
+            tab_rects(Rect::new(
+                start + i as f32 * tab_w - offset,
+                bar.y,
+                tab_w,
+                height,
+            ))
         })
         .collect();
     // 加号跟在最后一个 tab 后面，tab 太多时贴着右边。窗口窄到 `start` 右边放不下加号时
@@ -148,24 +176,78 @@ pub fn layout(bar: Rect, start: f32, count: usize, active: usize) -> Layout {
     let plus = Rect::new(plus_x, bar.y, plus_w, height);
     Layout {
         bar,
-        start,
+        area: Rect::new(start, bar.y, (plus.x - start).max(0.0), bar.h),
+        vertical: false,
         tabs,
         plus,
+        border: Rect::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0),
+        title_strip: None,
+    }
+}
+
+/// 竖排：`bar` 是整条侧栏，顶部 `header` 高的一条放加号，`reserve` 是头部里给红绿灯让出的
+/// 宽度（从侧栏左边算）。tab 太多放不下时整列向上平移，保证活动 tab 完整露出来。
+pub fn layout_vertical(
+    bar: Rect,
+    header: f32,
+    reserve: f32,
+    count: usize,
+    active: usize,
+) -> Layout {
+    let header = header.clamp(0.0, bar.h);
+    let area = Rect::new(bar.x, bar.y + header, bar.w, bar.h - header);
+    let total = count as f32 * ROW_HEIGHT;
+    let active_bottom = (active.min(count.saturating_sub(1)) + 1) as f32 * ROW_HEIGHT;
+    let offset = (active_bottom - area.h).clamp(0.0, (total - area.h).max(0.0));
+    let tabs = (0..count)
+        .map(|i| {
+            let y = area.y + i as f32 * ROW_HEIGHT - offset;
+            tab_rects(Rect::new(bar.x, y, bar.w, ROW_HEIGHT))
+        })
+        .collect();
+    // 加号在头部右端；放不下（侧栏窄到红绿灯右边没地方）时宽度为 0，不画、点不到。
+    let plus_x = bar.x + bar.w - PLUS_WIDTH;
+    let plus_w = if plus_x >= bar.x + reserve.max(0.0) {
+        PLUS_WIDTH
+    } else {
+        0.0
+    };
+    Layout {
+        bar,
+        area,
+        vertical: true,
+        tabs,
+        plus: Rect::new(plus_x.max(bar.x), bar.y, plus_w, header),
+        border: Rect::new(bar.x + bar.w - 1.0, bar.y, 1.0, bar.h),
+        title_strip: None,
+    }
+}
+
+/// 一个 tab 里各部分的位置：左边状态图标，右边关闭按钮，bypass 标记在关闭按钮左边，
+/// 中间是标题。横排和竖排一样。
+fn tab_rects(tab: Rect) -> TabRects {
+    let mid = tab.y + tab.h / 2.0;
+    let icon = Rect::new(tab.x + PAD_X, mid - ICON / 2.0, ICON, ICON);
+    let close = Rect::new(
+        tab.x + tab.w - PAD_X - CLOSE,
+        mid - CLOSE / 2.0,
+        CLOSE,
+        CLOSE,
+    );
+    let title_x = icon.x + ICON + GAP;
+    let title = Rect::new(title_x, tab.y, (close.x - GAP - title_x).max(0.0), tab.h);
+    let badge = Rect::new(close.x - BADGE_GAP - ICON, mid - ICON / 2.0, ICON, ICON);
+    TabRects {
+        tab,
+        icon,
+        title,
+        badge,
+        close,
     }
 }
 
 fn contains(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
-}
-
-/// tab 实际露出来的区域：从 `start` 到加号。平移出去、被裁掉的部分点不到。
-fn tab_area(layout: &Layout) -> Rect {
-    Rect::new(
-        layout.start,
-        layout.bar.y,
-        (layout.plus.x - layout.start).max(0.0),
-        layout.bar.h,
-    )
 }
 
 /// 逻辑像素坐标落在 tab 栏的哪里。加号优先：tab 太多时它盖在最后几个 tab 上面。
@@ -177,7 +259,7 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
     if contains(layout.plus, x, y) {
         return Some(Hit::Plus);
     }
-    if !contains(tab_area(layout), x, y) {
+    if !contains(layout.area, x, y) {
         return None;
     }
     let (i, rects) = layout
@@ -200,7 +282,7 @@ pub fn tooltip_at(
     pointer: Option<(f32, f32)>,
 ) -> Option<&'static str> {
     let (x, y) = pointer?;
-    if !contains(tab_area(layout), x, y) {
+    if !contains(layout.area, x, y) {
         return None;
     }
     layout
@@ -240,22 +322,31 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             ..Default::default()
         },
     );
-    let bar = layout.bar;
-    ui.hairline(
-        Rect::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0),
-        colors.separator,
-    );
+    ui.hairline(layout.border, colors.separator);
+    if let Some((strip, start)) = layout.title_strip {
+        title_strip(ui, model, strip, start, colors);
+    }
 
-    ui.push_clip(tab_area(layout));
+    ui.push_clip(layout.area);
     for (i, (item, rects)) in model.tabs.iter().zip(&layout.tabs).enumerate() {
         let active = i == model.active;
         let hovered = matches!(model.hovered, Some(Hit::Tab(h) | Hit::Close(h)) if h == i);
-        let bg = Rect::new(
-            rects.tab.x + 2.0,
-            bar.y + TAB_INSET_Y,
-            rects.tab.w - 4.0,
-            bar.h - 2.0 * TAB_INSET_Y,
-        );
+        let t = rects.tab;
+        let bg = if layout.vertical {
+            Rect::new(
+                t.x + SIDE_INSET,
+                t.y + 2.0,
+                t.w - 2.0 * SIDE_INSET,
+                t.h - 4.0,
+            )
+        } else {
+            Rect::new(
+                t.x + 2.0,
+                t.y + TAB_INSET_Y,
+                t.w - 4.0,
+                t.h - 2.0 * TAB_INSET_Y,
+            )
+        };
         if active || hovered {
             let fill = if active {
                 colors.tab_active_bg
@@ -271,12 +362,11 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
                 },
             );
         }
-        // 相邻两个都不是活动 tab 时，中间画一条竖线隔开。
+        // 横排时相邻两个都不是活动 tab，中间画一条竖线隔开。竖排靠行距就分得开。
         let next_active = i + 1 == model.active;
-        if !active && !next_active && i + 1 < model.tabs.len() {
-            let x = rects.tab.x + rects.tab.w;
+        if !layout.vertical && !active && !next_active && i + 1 < model.tabs.len() {
             ui.hairline(
-                Rect::new(x, bar.y + 10.0, 1.0, bar.h - 20.0),
+                Rect::new(t.x + t.w, t.y + 10.0, 1.0, t.h - 20.0),
                 colors.separator,
             );
         }
@@ -312,8 +402,7 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
                 colors.text_dim
             },
         };
-        // 基线大致在垂直居中偏下，不依赖 measure_text 的 ascent。
-        let baseline = bar.y + bar.h / 2.0 + TITLE_PT * 0.36;
+        let baseline = baseline(t);
         let title = if item.exited {
             "Process exited"
         } else {
@@ -353,12 +442,13 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
     if layout.plus.w == 0.0 {
         return;
     }
+    let p = layout.plus;
     if model.hovered == Some(Hit::Plus) {
         let bg = Rect::new(
-            layout.plus.x + 4.0,
-            bar.y + TAB_INSET_Y,
+            p.x + 4.0,
+            p.y + TAB_INSET_Y,
             PLUS_WIDTH - 8.0,
-            bar.h - 2.0 * TAB_INSET_Y,
+            p.h - 2.0 * TAB_INSET_Y,
         );
         ui.rect(
             bg,
@@ -370,12 +460,63 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         );
     }
     let plus = Rect::new(
-        layout.plus.x + (PLUS_WIDTH - ICON) / 2.0,
-        bar.y + (bar.h - ICON) / 2.0,
+        p.x + (PLUS_WIDTH - ICON) / 2.0,
+        p.y + (p.h - ICON) / 2.0,
         ICON,
         ICON,
     );
     ui.icon(plus, Icon::Plus, colors.text_dim);
+}
+
+/// 文字基线大致在垂直居中偏下，不依赖 measure_text 的 ascent。
+fn baseline(r: Rect) -> f32 {
+    r.y + r.h / 2.0 + TITLE_PT * 0.36
+}
+
+/// 竖排时网格上方的标题条：底色和 tab 栏一样，显示当前 tab 的标题。
+fn title_strip(ui: &mut UiList, model: &TabBarModel, strip: Rect, start: f32, colors: &UiColors) {
+    ui.rect(
+        strip,
+        RectStyle {
+            fill: Some(colors.tab_bar_bg),
+            ..Default::default()
+        },
+    );
+    ui.hairline(
+        Rect::new(strip.x, strip.y + strip.h - 1.0, strip.w, 1.0),
+        colors.separator,
+    );
+    let Some(item) = model.tabs.get(model.active) else {
+        return;
+    };
+    let title = if item.exited {
+        "Process exited"
+    } else {
+        &item.title
+    };
+    let text = Rect::new(
+        start,
+        strip.y,
+        (strip.x + strip.w - TITLE_STRIP_PAD - start).max(0.0),
+        strip.h,
+    );
+    let style = TextStyle {
+        font: UiFont::System,
+        size_pt: TITLE_PT,
+        weight: Weight::Medium,
+        color: colors.text,
+    };
+    ui.push_clip(text);
+    ui.text(
+        [text.x, baseline(strip)],
+        title,
+        &style,
+        TextLayout {
+            max_width: Some(text.w),
+            overflow: Overflow::Ellipsis,
+        },
+    );
+    ui.pop_clip();
 }
 
 #[cfg(test)]
@@ -515,7 +656,7 @@ mod tests {
         let bar = Rect::new(0.0, 0.0, 900.0, H);
         let start = 77.0;
         let l = super::layout(bar, start, 3, 0);
-        assert_eq!(l.start, start);
+        assert_eq!(l.area.x, start);
         assert_eq!(l.tabs[0].tab.x, start);
         assert_eq!(
             hit(&l, 30.0, H / 2.0),
@@ -562,6 +703,168 @@ mod tests {
     }
 
     /// 离屏画一次 tab 栏（不开窗口），检查活动 tab 的底色、栏的底色，以及状态图标真的画出来了。
+    /// 窗口 1000×640、macOS 的标题栏和红绿灯，按 `placement` 排出来的 chrome。
+    fn chrome(placement: TabPlacement, width: f32, height: f32) -> Chrome {
+        crate::chrome::layout(&crate::chrome::ChromeInput {
+            width,
+            height,
+            placement,
+            titlebar_height: H,
+            buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
+            sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
+            title_strip: true,
+        })
+    }
+
+    #[test]
+    fn vertical_rows_and_hits() {
+        let bar = Rect::new(0.0, 0.0, 220.0, 640.0);
+        let l = layout_vertical(bar, H, 77.0, 3, 1);
+        assert!(l.vertical);
+        assert_eq!(l.area, Rect::new(0.0, H, 220.0, 640.0 - H));
+        for (i, t) in l.tabs.iter().enumerate() {
+            assert_eq!(
+                t.tab,
+                Rect::new(0.0, H + i as f32 * ROW_HEIGHT, 220.0, ROW_HEIGHT)
+            );
+            let mid = t.tab.y + ROW_HEIGHT / 2.0;
+            assert_eq!(hit(&l, 100.0, mid), Some(Hit::Tab(i)));
+            assert_eq!(
+                hit(&l, t.close.x + 2.0, t.close.y + 2.0),
+                Some(Hit::Close(i))
+            );
+        }
+        // 加号在头部右端，红绿灯右边；头部其余地方和最后一行下面的空白都是拖动区或空白
+        assert_eq!(l.plus, Rect::new(220.0 - PLUS_WIDTH, 0.0, PLUS_WIDTH, H));
+        assert_eq!(hit(&l, 210.0, H / 2.0), Some(Hit::Plus));
+        assert_eq!(hit(&l, 100.0, H / 2.0), None);
+        assert_eq!(hit(&l, 100.0, H + 3.0 * ROW_HEIGHT + 5.0), None);
+        // 侧栏外面不算
+        assert_eq!(hit(&l, 230.0, H + 5.0), None);
+    }
+
+    #[test]
+    fn vertical_overflow_keeps_the_active_row_visible() {
+        let bar = Rect::new(0.0, 0.0, 220.0, 300.0);
+        let n = 30;
+        for active in [0, 12, n - 1] {
+            let l = layout_vertical(bar, H, 0.0, n, active);
+            let t = l.tabs[active].tab;
+            assert!(
+                t.y >= l.area.y && t.y + t.h <= l.area.y + l.area.h + 0.01,
+                "active {active} at {t:?}"
+            );
+            assert_eq!(hit(&l, 100.0, t.y + 1.0), Some(Hit::Tab(active)));
+        }
+        // 放得下时不平移；平移出头部的行点不到（落在头部，是拖动区）
+        assert_eq!(layout_vertical(bar, H, 0.0, 3, 2).tabs[0].tab.y, H);
+        let l = layout_vertical(bar, H, 0.0, n, n - 1);
+        assert!(l.tabs[0].tab.y < H);
+        assert_eq!(hit(&l, 100.0, H / 2.0), None);
+    }
+
+    #[test]
+    fn narrow_sidebar_hides_the_plus_instead_of_covering_the_traffic_lights() {
+        let l = layout_vertical(Rect::new(0.0, 0.0, 90.0, 640.0), H, 77.0, 2, 0);
+        assert_eq!(l.plus.w, 0.0);
+        assert_ne!(hit(&l, 80.0, H / 2.0), Some(Hit::Plus));
+    }
+
+    #[test]
+    fn side_layouts_from_chrome() {
+        let left = layout_for(&chrome(TabPlacement::Left, 1000.0, 640.0), 2, 0);
+        assert!(left.vertical);
+        assert_eq!(left.bar, Rect::new(0.0, 0.0, 220.0, 640.0));
+        // 分隔线在侧栏右边，挨着网格
+        assert_eq!(left.border, Rect::new(219.0, 0.0, 1.0, 640.0));
+        let (strip, start) = left.title_strip.expect("title strip");
+        assert_eq!(strip, Rect::new(220.0, 0.0, 780.0, H));
+        assert_eq!(start, 220.0 + TITLE_STRIP_PAD);
+        // 加号在红绿灯右边
+        assert!(left.plus.x >= 69.0 + crate::chrome::BUTTONS_GAP);
+
+        let right = layout_for(&chrome(TabPlacement::Right, 1000.0, 640.0), 2, 0);
+        assert_eq!(right.bar, Rect::new(780.0, 0.0, 220.0, 640.0));
+        assert_eq!(right.border, Rect::new(780.0, 0.0, 1.0, 640.0));
+        // 标题文字让开左上角的红绿灯
+        let (_, start) = right.title_strip.expect("title strip");
+        assert_eq!(start, 69.0 + crate::chrome::BUTTONS_GAP);
+        assert_eq!(right.plus.w, PLUS_WIDTH);
+
+        let top = layout_for(&chrome(TabPlacement::Top, 1000.0, 640.0), 2, 0);
+        assert!(!top.vertical && top.title_strip.is_none());
+        assert_eq!(top.area.x, 69.0 + crate::chrome::BUTTONS_GAP);
+    }
+
+    #[test]
+    fn sidebar_renders_offscreen() {
+        use std::sync::Arc;
+
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        let scale = 2.0;
+        let (w, h) = (640.0_f32, 240.0_f32);
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (h * scale) as u32),
+            f64::from(scale),
+            crate::app::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let item = |title: &str| TabItem {
+            title: title.into(),
+            status: None,
+            exited: false,
+            bypass: false,
+        };
+        let model = TabBarModel {
+            tabs: vec![item("~/src/kelp"), item("claude"), item("build")],
+            active: 1,
+            hovered: None,
+        };
+        let l = layout_for(&chrome(TabPlacement::Left, w, h), model.tabs.len(), 1);
+        let colors = kelp_render::theme::Theme::dark().ui;
+        let mut ui = UiList::new(renderer.text_measurer());
+        build(&mut ui, &model, &l, &colors);
+
+        let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+        for _ in 0..200 {
+            let mut frame = renderer.begin_frame();
+            frame.ui(&mut ui);
+            outcome = frame.present();
+            if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+        let (pw, _, px) = renderer.read_offscreen().unwrap();
+        let at = |x: f32, y: f32| {
+            let i = (((y * scale) as u32 * pw + (x * scale) as u32) * 4) as usize;
+            Rgba::rgb(px[i], px[i + 1], px[i + 2])
+        };
+        // 活动行的底色（在行的左上角附近、文字之外）
+        let active = l.tabs[1].tab;
+        assert_eq!(
+            at(active.x + SIDE_INSET + 4.0, active.y + 4.0),
+            colors.tab_active_bg
+        );
+        // 非活动行和标题条都是栏的底色
+        let other = l.tabs[0].tab;
+        assert_eq!(
+            at(other.x + SIDE_INSET + 4.0, other.y + 4.0),
+            colors.tab_bar_bg
+        );
+        let (strip, _) = l.title_strip.unwrap();
+        assert_eq!(
+            at(strip.x + strip.w - 4.0, strip.y + 4.0),
+            colors.tab_bar_bg
+        );
+        // 侧栏和网格之间的分隔线
+        assert_eq!(at(l.border.x + 0.25, 150.0), colors.separator);
+    }
+
     #[test]
     fn tab_bar_renders_offscreen() {
         use std::sync::Arc;
@@ -745,5 +1048,16 @@ mod tests {
             display_title(&"x".repeat(1000)).chars().count(),
             MAX_TITLE_CHARS
         );
+    }
+
+    #[test]
+    fn close_button_mirrors_the_status_icon() {
+        let r = tab_rects(Rect::new(100.0, 0.0, 200.0, 32.0));
+        // × 的方框离 tab 右缘和状态图标离左缘一样远。
+        assert_eq!(
+            r.tab.x + r.tab.w - (r.close.x + r.close.w),
+            r.icon.x - r.tab.x
+        );
+        assert_eq!(r.close.x - (r.badge.x + r.badge.w), BADGE_GAP);
     }
 }

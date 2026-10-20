@@ -37,7 +37,7 @@ use kelp_render::{
 
 use crate::chrome::{self, Chrome, ChromeInput, TabPlacement};
 use crate::commands::{self, Action, CommandState, Dispatch, Platform};
-use crate::config::{self, Config, ThemeSpec};
+use crate::config::{self, Config, ThemeSpec, WindowConfig};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
 use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
@@ -382,7 +382,11 @@ impl App {
         // 先显示再读标题栏几何：显示前读到的可能还是旧的（之后有变化由
         // `relayout_if_changed` 兜底）。
         window.set_visible(true);
-        let chrome = chrome::layout(&chrome_input(&window, renderer.window_rect()));
+        let chrome = chrome::layout(&chrome_input(
+            &window,
+            renderer.window_rect(),
+            &self.config.window,
+        ));
         let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
@@ -853,6 +857,8 @@ impl App {
                     .to_owned(),
             );
         }
+        // tab_position、sidebar_width 变了要重新划分窗口。
+        self.relayout_if_changed();
         notes
     }
 
@@ -1166,7 +1172,7 @@ impl App {
             w.tab_bar = Some(key);
         }
         let Some(w) = &mut self.window else { return };
-        let window_rect = w.renderer.window_rect();
+        let grid_rect = w.chrome.grid;
 
         let mut pane = self.tabs.active().and_then(|id| self.panes.get_mut(&id));
         // 悬停在链接上时，左下角显示它真实指向哪里（显示的文字可能是假的）。
@@ -1174,14 +1180,9 @@ impl App {
             .as_deref()
             .and_then(|p| p.hovered_link.as_ref())
             .map(|link| display_uri(&link.uri, 300));
-        let status = (status_text, window_rect, w.renderer.theme().ui.clone());
+        let status = (status_text, grid_rect, w.renderer.theme().ui.clone());
         if w.status.as_ref() != Some(&status) {
-            status::build(
-                &mut w.status_ui,
-                status.0.as_deref(),
-                window_rect,
-                &status.2,
-            );
+            status::build(&mut w.status_ui, status.0.as_deref(), grid_rect, &status.2);
             w.status = Some(status);
         }
 
@@ -1239,10 +1240,10 @@ impl App {
                 .collect(),
             active: self.tabs.active_index(),
             hovered: self.window.as_ref().and_then(|w| w.tab_hover),
-            bar: self
-                .window
-                .as_ref()
-                .map(|w| (w.chrome.tab_strip, w.chrome.reserve_x)),
+            bar: self.window.as_ref().map(|w| {
+                let c = &w.chrome;
+                (c.placement, c.tab_strip, c.reserve_x, c.title_strip)
+            }),
             colors: self
                 .window
                 .as_ref()
@@ -1287,7 +1288,7 @@ impl App {
             w.tab_hover = tab_hit;
             self.redraw();
         }
-        let in_bar = self.in_tab_bar(pos);
+        let in_bar = self.in_chrome(pos);
         let link = if in_bar { None } else { self.link_under(pos) };
         self.set_hover(link);
         // 正在拖选区时，指针跑到 tab 栏上也要跟着（往上自动滚动）。
@@ -1354,10 +1355,11 @@ impl App {
         ((pos.0 / w.scale) as f32, (pos.1 / w.scale) as f32)
     }
 
-    fn in_tab_bar(&self, pos: (f64, f64)) -> bool {
+    /// 物理像素坐标是否落在网格以外、归外壳的区域（tab 栏、侧栏、竖排时的标题条）。
+    fn in_chrome(&self, pos: (f64, f64)) -> bool {
         self.window.as_ref().is_some_and(|w| {
             let (x, y) = Self::logical(w, pos);
-            chrome::contains(w.chrome.tab_strip, x, y)
+            w.chrome.in_chrome(x, y)
         })
     }
 
@@ -1372,7 +1374,11 @@ impl App {
     /// 窗口尺寸、全屏状态或 scale 变了：重读标题栏几何，重算各区域，tab 栏要重建。
     fn relayout(&mut self) {
         if let Some(w) = &mut self.window {
-            w.chrome = chrome::layout(&chrome_input(&w.window, w.renderer.window_rect()));
+            w.chrome = chrome::layout(&chrome_input(
+                &w.window,
+                w.renderer.window_rect(),
+                &self.config.window,
+            ));
             w.tab_bar = None;
         }
     }
@@ -1381,7 +1387,11 @@ impl App {
     /// 每轮事件之后重读一次（几次 objc 调用），变了才重排、重算网格。
     fn relayout_if_changed(&mut self) {
         let Some(w) = &mut self.window else { return };
-        let chrome = chrome::layout(&chrome_input(&w.window, w.renderer.window_rect()));
+        let chrome = chrome::layout(&chrome_input(
+            &w.window,
+            w.renderer.window_rect(),
+            &self.config.window,
+        ));
         if chrome == w.chrome {
             return;
         }
@@ -1420,7 +1430,7 @@ impl App {
         let Some(w) = &self.window else { return };
         // 指针还没动过（刚启动、刚切回窗口）时没有位置：当作在网格中间，不丢掉这一下。
         let pos = match self.pointer {
-            Some(pos) if self.in_tab_bar(pos) => return,
+            Some(pos) if self.in_chrome(pos) => return,
             Some(pos) => pos,
             None => {
                 let m = w.renderer.cell_metrics();
@@ -1435,7 +1445,7 @@ impl App {
             f64::from(m.cell_h),
             &mut self.pixel_scroll,
         );
-        let origin = grid_origin_px(w.chrome.grid, w.window.scale_factor());
+        let origin = grid_origin_px(w.chrome.grid, w.scale);
         let (point, pixel) = cell_clamped(pos, origin, (m.cell_w, m.cell_h), w.grid.current());
         let mods = keymap::modifiers(self.modifiers.state());
         if self
@@ -1480,7 +1490,7 @@ impl App {
     /// 不带修饰键的点击留给以后的选区和鼠标上报。
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         let Some(pos) = self.pointer else { return };
-        if self.in_tab_bar(pos) {
+        if self.in_chrome(pos) {
             let previous = self.tabs.active();
             match self.tab_bar_hit(pos) {
                 Some(Hit::Tab(i)) => {
@@ -1517,7 +1527,7 @@ impl App {
         let w = self.window.as_ref()?;
         let m = w.renderer.cell_metrics();
         let grid = w.grid.current();
-        let origin = grid_origin_px(w.chrome.grid, w.window.scale_factor());
+        let origin = grid_origin_px(w.chrome.grid, w.scale);
         let (point, pixel) = cell_clamped(pos, origin, (m.cell_w, m.cell_h), grid);
         let y = pos.1 - f64::from(origin.1);
         let height = f64::from(grid.rows) * f64::from(m.cell_h);
@@ -1527,7 +1537,7 @@ impl App {
     /// 网格上按下鼠标键：交给 `mouse::Pointer` 决定是上报给程序还是选区。
     fn grid_press(&mut self, button: kelp_core::MouseButton) {
         let Some(pos) = self.pointer else { return };
-        if self.in_tab_bar(pos) {
+        if self.in_chrome(pos) {
             return;
         }
         let Some((point, pixel, _, _)) = self.grid_point(pos) else {
@@ -2166,7 +2176,7 @@ struct TabBarKey {
     active: usize,
     hovered: Option<Hit>,
     /// tab 栏的矩形和给红绿灯让出的起点。
-    bar: Option<(Rect, f32)>,
+    bar: Option<(TabPlacement, Rect, f32, Option<Rect>)>,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
     colors: UiColors,
 }
@@ -2262,15 +2272,15 @@ fn closes_exited_tab(key: &Key, mods: ModifiersState) -> bool {
 }
 
 /// 读标题栏几何，拼出 [`chrome::layout`] 的输入。第一版只有顶部 tab 栏。
-fn chrome_input(window: &Window, window_rect: Rect) -> ChromeInput {
+fn chrome_input(window: &Window, window_rect: Rect, config: &WindowConfig) -> ChromeInput {
     let (titlebar_height, buttons) = titlebar(window);
     ChromeInput {
         width: window_rect.w,
         height: window_rect.h,
-        placement: TabPlacement::Top,
+        placement: config.tab_position,
         titlebar_height,
         buttons,
-        sidebar_width: chrome::DEFAULT_SIDEBAR,
+        sidebar_width: config.sidebar_width,
         title_strip: true,
     }
 }
@@ -2314,7 +2324,7 @@ fn set_window_background(window: &Window, theme: &Theme) {
 }
 
 fn tab_layout(chrome: &Chrome, count: usize, active: usize) -> tabbar::Layout {
-    tabbar::layout(chrome.tab_strip, chrome.reserve_x, count, active)
+    tabbar::layout_for(chrome, count, active)
 }
 
 /// 第一个格子左上角在窗口里的物理像素坐标：网格区域的原点加上留白，算法和渲染器的
