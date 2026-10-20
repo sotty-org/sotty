@@ -155,17 +155,16 @@ impl PageList {
             }
         }
         if self.max_history_bytes == 0 {
-            // alt screen：最后一页里活动区以上的行也不要。
+            // 没有 scrollback（alt screen）：活动区以上的行马上删掉，`history()` 始终是 0。原先要等
+            // 最后一页满了才删，最多留着一页看不见的行，`Terminal::history()` 在 alt 下返回 0 把它
+            // 遮住了（复查发现）。格子槽位回到空闲表，最后一页因此不会再满，也不用换页。
             let base = self.active_base();
-            if base > 0 && self.tail().is_full() {
+            if base > 0 {
                 let tail = self.tail_mut();
-                let rows: Vec<Row> = tail.rows.drain(..base).collect();
-                for row in rows {
-                    // 借用 truncate 的清理逻辑：先放回末尾再截掉。
-                    tail.rows.push(row);
-                    let n = tail.rows.len();
-                    tail.truncate(n - 1);
-                }
+                // 借用 truncate 的清理逻辑：先挪到末尾再截掉。
+                tail.rows.rotate_left(base);
+                let n = tail.rows.len();
+                tail.truncate(n - base);
                 self.total_rows -= base;
                 self.pruned += base as u64;
             }
@@ -450,10 +449,18 @@ mod tests {
         for i in 0..5000 {
             write_line(&mut l, 2, &format!("{i}"));
             l.push_row();
+            // 每滚一行，离开活动区的那行马上删掉，不等最后一页满（复查发现原先最多留着一页）。
+            assert_eq!(l.history(), 0, "第 {i} 行之后");
         }
         l.check();
         assert_eq!(active(&l), ["4998", "4999", ""]);
-        assert!(l.history() < l.page_cap as usize);
+        assert_eq!(l.pages.len(), 1);
+        assert_eq!(l.first_stable(), 5000);
+        // 缩小行数时推出活动区的行也不留。
+        l.resize(10, 2, 2);
+        l.check();
+        assert_eq!(l.history(), 0);
+        assert_eq!(active(&l), ["4999", ""]);
     }
 
     #[test]
