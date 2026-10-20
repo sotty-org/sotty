@@ -516,6 +516,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | `[colors.terminal]`、`[colors.ui]` | 和主题文件相同 | 空 | 由 `ThemeOverrides::from_table` 逐项报问题 |
 | `[text] minimum_contrast` | 浮点数，1–21 | 1.1 | 换成默认值 |
 | `[text] bold_is_bright` | 布尔 | false | 换成默认值 |
+| `[cursor] blink` | 布尔 | true | 换成默认值（重载时保留旧值） |
 | `[window] tab_position` | `"top"` / `"left"` / `"right"` | `"top"` | 换成默认值 |
 | `[window] sidebar_width` | 数字，160–400（pt） | 220 | 超出范围时夹到范围内，并报问题 |
 | `[font] cell_height` | 浮点倍数，0.8–2.0，乘在字体的自然行高上 | 1.0 | 换成默认值 |
@@ -548,6 +549,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   | `cell_height` | 和字体族一起走 `renderer.set_font`（只改行高时也是），重算网格；换不上时改回渲染器在用的值 |
   | 主题（选择、覆盖项、主题文件的内容） | **每次重载都重新选**，和当前的 `Theme` 不同时调 `apply_theme`（§8.4），相同时什么也不做 |
   | `minimum_contrast`、`bold_is_bright` | `renderer.set_minimum_contrast`、`set_bold_is_bright`，重画一帧 |
+  | `[cursor] blink` | `Changes::cursor` 为真。光标闪烁的接线归 kelp-aa，现在只记一条 debug 日志 |
   | `tab_position`、`sidebar_width` | `relayout` |
   | 都没变 | 什么也不做 |
 

@@ -168,6 +168,8 @@ pub struct Changes {
     pub cell_height: bool,
     pub theme: bool,
     pub text: bool,
+    /// `[cursor]`（光标闪烁）。
+    pub cursor: bool,
     pub window: bool,
 }
 
@@ -179,6 +181,7 @@ impl Changes {
             cell_height: old.font.cell_height != new.font.cell_height,
             theme: old.theme != new.theme || old.colors != new.colors,
             text: old.text != new.text,
+            cursor: old.cursor != new.cursor,
             window: old.window != new.window,
         }
     }
@@ -387,6 +390,15 @@ mod tests {
         let mut new = old.clone();
         new.text.bold_is_bright = true;
         assert!(Changes::between(&old, &new).text);
+        let mut new = old.clone();
+        new.cursor.blink = false;
+        assert_eq!(
+            Changes::between(&old, &new),
+            Changes {
+                cursor: true,
+                ..Changes::default()
+            }
+        );
         let mut new = old.clone();
         new.font.cell_height = 1.2;
         assert_eq!(

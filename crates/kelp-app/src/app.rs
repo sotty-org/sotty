@@ -995,6 +995,10 @@ impl App {
                 .set_bold_is_bright(self.config.text.bold_is_bright);
             self.redraw();
         }
+        // 光标闪烁的接线归 kelp-aa（光标逻辑在他那边），这里只记下变化。
+        if changes.cursor {
+            debug!("cursor.blink is now {}", self.config.cursor.blink);
+        }
         // 主题每次都重新选：配置里的名字没变，主题文件的内容也可能变了。没变时 apply_theme
         // 什么也不做。
         if let Some(w) = &self.window {
