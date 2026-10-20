@@ -483,6 +483,19 @@ title_lines = 2           # 竖排时标题最多几行，超出部分在最后�
 
 ### 10.10 需要用户决定的问题
 
+> **2026-10-20 用户决定：全部按建议。**
+> 1. Nerd Font：自动探测本机已安装的 Nerd Font，不打包；找不到时提示一次。
+> 2. 默认主题：跟随系统，`{ light = "Kelp Light", dark = "Kelp Dark" }`。
+> 3. 只自带约 20 个 MIT/Apache 主题，不打包整套 iTerm2-Color-Schemes。
+> 4. Ghostty 主题文件必须先导入，Kelp 只认自己的格式。
+> 5. v1 做 Otty、Ghostty、`.itermcolors` 三个导入器，先做 Otty。
+> 6. `minimum_contrast` 默认 1.1。
+> 7. 窗口背景色用终端背景色。
+> 8. 加 `[font] cell_height`。
+> 9. 切换主题时清掉程序用 OSC 设的动态颜色，再推送 997。
+> 另外：配置键名保持 TOML 分节加 snake_case（§9.5）。
+
+
 1. **开箱时的 Nerd Font 方案**：(a) 自动探测已安装字体，不打包；还是 (b) 打包 Symbols Nerd Font（需要审批 OFL-1.1、CC BY 4.0、Unlicense）？
 2. **默认主题**：默认值是 `{ light = "Kelp Light", dark = "Kelp Dark" }` 跟随系统，还是固定深色？用户的电脑是浅色模式。
 3. **自带主题的范围**：§10.4 那约 20 个够不够？要不要申请整套 iTerm2-Color-Schemes？
