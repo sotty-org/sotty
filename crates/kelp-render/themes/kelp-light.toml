@@ -1,4 +1,15 @@
-# Kelp 自带的浅色主题。ANSI 色在白底上调暗过，保证可读（对比度 ≥ 3，7、15 号除外）。
+# Kelp 自带的浅色主题。ANSI 色在白底上要可读（对比度 ≥ 3，7、15 号除外，有测试）。
+#
+# [terminal] 的颜色取自 Primer Primitives v7.17.1（https://github.com/primer/primitives）的
+# dist/json/colors/light.json：fg.default、canvas.default、ansi.*、attention.fg。
+# Copyright (c) 2018 GitHub Inc.，MIT 许可，全文见同目录的 LICENSE-primer。
+#
+# Kelp: 和 Primer 不同的地方：
+#   - 0 号用 #000000（Primer ansi.black 是 #24292f）；
+#   - 1 号用 #b31d28（不在 Primer 里），Primer 的 ansi.red #cf222e 放在 9 号（ansi.redBright #a40e26 没用）；
+#   - 2、10 号互换：2 号用 ansi.greenBright #1a7f37，10 号用 ansi.green #116329；
+#   - 3 号用 #8a6a00（不在 Primer 里），11 号用 attention.fg #9a6700（ansi.yellow、yellowBright 没用）；
+#   - cursor 用 fg.default；selection_background 和 [ui] 是 Kelp 自己的。
 [meta]
 name = "Kelp Light"
 appearance = "light"
