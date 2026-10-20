@@ -14,6 +14,9 @@ polling = "3.11.0"
 
 [features]
 alacritty = ["dep:alacritty_terminal"]
+# 记录 PTY 线程每次持有内核锁的时长、CPU 时间和字节数（见 src/lock_stats.rs），基准程序用。
+# 默认不开：不开时计时代码完全不编译。
+lock-stats = []
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -3,6 +3,8 @@
 //! 内核本身（kelp-vt）不在这里；它实现 `kelp_core::TerminalCore`，经 [`io::PtyHandler`] 接入。
 
 pub mod io;
+#[cfg(feature = "lock-stats")]
+pub mod lock_stats;
 // 下面两个模块从 alacritty_terminal vendor 而来，保持上游格式，方便以后对比上游改动。
 #[rustfmt::skip]
 #[allow(clippy::question_mark)]
