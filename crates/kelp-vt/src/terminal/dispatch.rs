@@ -523,6 +523,7 @@ impl State {
             self.events.push(TermEvent::ProgramStatus(change));
         }
         self.status_seen = false;
+        self.clipboard_reads.clear();
         self.graphics.reset();
         self.apc = None;
         self.selection = None;

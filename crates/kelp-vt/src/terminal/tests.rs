@@ -403,6 +403,28 @@ fn clipboard_policy() {
     let mut out = Vec::new();
     t.take_replies(&mut out);
     assert_eq!(out, b"\x1b]52;p;aGk=\x1b\\");
+
+    // 回归（M2 审查问题 7）：没有挂着的请求就不应答；每个请求只应答一次，用它自己的终止符；
+    // 种类要对得上；挂着的请求有上限；RIS 清掉。
+    let take = |t: &mut Terminal| {
+        let mut out = Vec::new();
+        t.take_replies(&mut out);
+        String::from_utf8(out).unwrap()
+    };
+    t.reply_clipboard(ClipboardKind::Primary, b"hi");
+    assert_eq!(take(&mut t), "", "没人问过");
+    events(&mut t, b"\x1b]52;c;?\x07\x1b]52;p;?\x1b\\\x1b]52;c;?\x1b\\");
+    t.reply_clipboard(ClipboardKind::Clipboard, b"a");
+    t.reply_clipboard(ClipboardKind::Clipboard, b"b");
+    t.reply_clipboard(ClipboardKind::Clipboard, b"c");
+    assert_eq!(take(&mut t), "\x1b]52;c;YQ==\x07\x1b]52;c;Yg==\x1b\\");
+    t.reply_clipboard(ClipboardKind::Primary, b"p");
+    assert_eq!(take(&mut t), "\x1b]52;p;cA==\x1b\\");
+    let many = "\x1b]52;c;?\x07".repeat(10);
+    assert_eq!(events(&mut t, many.as_bytes()).len(), 4, "最多挂 4 个");
+    t.advance(b"\x1bc", Instant::now());
+    t.reply_clipboard(ClipboardKind::Clipboard, b"x");
+    assert_eq!(take(&mut t), "", "RIS 清掉挂着的请求");
 }
 
 #[test]

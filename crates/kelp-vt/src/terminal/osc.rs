@@ -37,6 +37,9 @@ fn clean_text(b: &[u8], max: usize) -> String {
     out
 }
 
+/// 同时挂着的 OSC 52 读取请求最多几个，再多的直接忽略。
+const MAX_CLIPBOARD_READS: usize = 4;
+
 /// `params[from..]` 用 `;` 拼回去（解析器按 `;` 切过，但载荷里可能本来就有 `;`）。
 fn rest(params: &[&[u8]], from: usize) -> Vec<u8> {
     params
@@ -197,8 +200,10 @@ impl State {
             ClipboardKind::Clipboard
         };
         if *data == b"?" {
-            if self.clipboard.allow_read {
-                self.clipboard_reply_st = st.to_vec();
+            // 同时挂着的读取请求有上限：app 那边每个请求都要用户授权，堆太多没有意义。
+            if self.clipboard.allow_read && self.clipboard_reads.len() < MAX_CLIPBOARD_READS {
+                let st: &'static [u8] = if st == b"\x07" { b"\x07" } else { b"\x1b\\" };
+                self.clipboard_reads.push((kind, st));
                 self.events.push(TermEvent::ClipboardLoad { kind });
             }
             return;
@@ -216,15 +221,19 @@ impl State {
             .push(TermEvent::ClipboardStore { kind, data: bytes });
     }
 
+    /// 应答最早一个还没应答的同种读取请求；没有就什么也不发。
     pub(crate) fn clipboard_reply(&mut self, kind: ClipboardKind, data: &[u8]) {
+        let Some(i) = self.clipboard_reads.iter().position(|(k, _)| *k == kind) else {
+            return;
+        };
+        let (_, st) = self.clipboard_reads.remove(i);
         let sel = match kind {
             ClipboardKind::Clipboard => "c",
             ClipboardKind::Primary => "p",
         };
-        let st = std::mem::replace(&mut self.clipboard_reply_st, b"\x07".to_vec());
         let reply = format!("\x1b]52;{sel};{}", base64::encode(data));
         self.reply(reply.as_bytes());
-        self.reply(&st);
+        self.reply(st);
     }
 
     // ---------------------------------------------------------------- OSC 9

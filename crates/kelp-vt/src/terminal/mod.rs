@@ -67,8 +67,10 @@ pub(crate) struct State {
     /// 收到过 OSC 7501：之后忽略 OSC 9;4 进度（规范要求 7501 优先）。
     status_seen: bool,
     clipboard: kelp_core::ClipboardPolicy,
-    /// OSC 52 读取请求用的终止符，应答时照用。
-    clipboard_reply_st: Vec<u8>,
+    /// 还没应答的 OSC 52 读取请求（剪贴板种类、请求用的终止符），按到达顺序。
+    /// app 的 `reply_clipboard` 只应答其中最早的同种请求；没有请求时不应答，
+    /// 免得把剪贴板内容塞给没问过的程序。
+    clipboard_reads: Vec<(ClipboardKind, &'static [u8])>,
     /// xterm modifyOtherKeys 的级别（0、1、2）。
     modify_other_keys: u8,
     /// DECKPAM（ESC =）：小键盘发应用模式序列。
@@ -181,7 +183,7 @@ impl Terminal {
                 status: Default::default(),
                 status_seen: false,
                 clipboard: config.clipboard,
-                clipboard_reply_st: b"\x07".to_vec(),
+                clipboard_reads: Vec::new(),
                 modify_other_keys: 0,
                 keypad_app: false,
                 mouse_format: mouse::Format::X10,
