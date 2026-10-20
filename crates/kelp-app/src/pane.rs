@@ -53,6 +53,8 @@ pub struct Pane {
     pub wakeup: WakeupGate,
     /// 每个 pane 一份可复用的快照，渲染端吸收完自己清 damage。
     pub snapshot: RenderSnapshot,
+    /// 渲染端为这个 pane 保存的实例缓存。切 tab 时把它和快照一起交给渲染器。
+    pub view: kelp_render::PaneView,
     /// 子进程退出后 tab 保留，显示 "Process exited"（设计草案 §4.5）。
     pub exited: Option<Option<ExitStatus>>,
 }
@@ -97,6 +99,7 @@ impl Pane {
             size,
             wakeup,
             snapshot: RenderSnapshot::default(),
+            view: kelp_render::PaneView::default(),
             exited: None,
         })
     }
@@ -142,10 +145,6 @@ impl Pane {
     }
 
     /// 先在锁内让内核 reflow，再通知子进程，这样子进程收到 SIGWINCH 重画时内核已经是新尺寸。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "渲染器给出字体度量后由 resize 流程调用")
-    )]
     pub fn resize(&mut self, size: GridSize) {
         if size == self.size {
             return;
@@ -159,6 +158,12 @@ impl Pane {
     pub fn refresh_snapshot(&mut self) -> &RenderSnapshot {
         self.core.lock().snapshot(&mut self.snapshot);
         &self.snapshot
+    }
+
+    /// 取快照（持锁只做这一件事），放锁后交给渲染器画。
+    pub fn render(&mut self, renderer: &mut kelp_render::Renderer) -> kelp_render::FrameOutcome {
+        self.refresh_snapshot();
+        renderer.render(&mut self.view, &mut self.snapshot)
     }
 
     fn encode(&self, f: impl FnOnce(&dyn TerminalCore, &mut Vec<u8>) -> bool) -> bool {
@@ -458,6 +463,42 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("[h") && line.contains("中")),
             "screen: {screen:#?}"
+        );
+
+        // app 侧的渲染接法：离屏画一帧（不开窗口），确认能出帧、damage 被渲染端清掉、
+        // 画面不是纯色。像素细节由 kelp-render 自己的离屏测试覆盖。
+        let ctx = kelp_render::GpuContext::new().unwrap();
+        let mut renderer = kelp_render::Renderer::new_offscreen(
+            ctx,
+            (800, 400),
+            2.0,
+            crate::app::render_config(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut presented = false;
+        for _ in 0..200 {
+            match pane.render(&mut renderer) {
+                kelp_render::FrameOutcome::Presented(_) => {
+                    presented = true;
+                    break;
+                }
+                // 字形还在 worker 里，等一下再画。
+                kelp_render::FrameOutcome::NeedsRedraw(_) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                kelp_render::FrameOutcome::Skipped(reason) => panic!("frame skipped: {reason:?}"),
+            }
+        }
+        assert!(presented, "renderer never presented");
+        assert!(pane.snapshot.damage.is_empty());
+        let (_, _, pixels) = renderer.read_offscreen().unwrap();
+        let colors: std::collections::HashSet<_> =
+            pixels.chunks(4).map(|p| [p[0], p[1], p[2]]).collect();
+        assert!(
+            colors.len() > 2,
+            "frame looks blank: {} colors",
+            colors.len()
         );
     }
 

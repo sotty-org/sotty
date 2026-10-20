@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::process::ExitStatus;
+use std::sync::Arc;
 use std::time::Duration;
 
 use kelp_core::{
@@ -14,11 +15,14 @@ use kelp_core::{
 use kelp_term::io::PtyListener;
 use log::{debug, info, warn};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowAttributes, WindowId};
+
+use kelp_core::ViewPoint;
+use kelp_render::{FontConfig, FrameOutcome, GpuContext, RenderConfig, Renderer};
 
 use crate::commands::{self, Action, Platform};
 use crate::keymap;
@@ -28,13 +32,18 @@ use crate::tabs::{TabId, TabList};
 /// 按配置创建一个内核。联调期是 kelp-term 的 alacritty 后端，之后是 kelp-vt。
 pub type CoreFactory = Box<dyn Fn(&TermConfig) -> Box<dyn TerminalCore>>;
 
-/// 渲染器给出字体度量之前先用的网格尺寸。
-const INITIAL_GRID: GridSize = GridSize {
-    cols: 80,
-    rows: 24,
-    cell_width_px: 0,
-    cell_height_px: 0,
-};
+/// 终端字体和留白。v1 写死，之后从配置文件读。
+pub(crate) fn render_config() -> RenderConfig {
+    RenderConfig {
+        font: FontConfig {
+            family: "Menlo".to_owned(),
+            size_pt: 13.0,
+            language: None,
+            thicken: false,
+        },
+        ..Default::default()
+    }
+}
 
 #[derive(Debug)]
 pub enum UserEvent {
@@ -45,6 +54,8 @@ pub enum UserEvent {
     ChildExit(TabId, Option<ExitStatus>),
     /// 原生菜单项被选中，编号是命令表下标。
     Command(kelp_platform::CommandId),
+    /// 渲染器的字形 worker 光栅化完了，再画一帧。
+    RenderWake,
 }
 
 /// PTY 线程 → 主线程。
@@ -75,9 +86,17 @@ impl PtyListener for ProxyListener {
 }
 
 struct WindowState {
-    window: Window,
+    window: Arc<Window>,
+    renderer: Renderer,
+    /// 渲染器按窗口尺寸和字体度量算出的网格，所有 pane 共用。
+    grid: GridSize,
+    /// Resized、ScaleFactorChanged 改了网格之后置位，在 about_to_wait 里统一 resize pane，
+    /// 拖动窗口时一轮事件里的多次 Resized 只 reflow 一次（§4.2）。
+    grid_dirty: bool,
     focused: bool,
     occluded: bool,
+    /// 上次交给 `set_ime_cursor_area` 的矩形，只在变化时再调（§3.2）。
+    ime_area: Option<(PhysicalPosition<u32>, PhysicalSize<u32>)>,
 }
 
 pub struct App {
@@ -113,15 +132,13 @@ impl App {
         }
     }
 
-    fn create_window(&mut self, event_loop: &ActiveEventLoop) {
+    fn create_window(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
         // 先隐藏创建，等尺寸定下来再显示，避免第一帧闪一下默认尺寸（render-proto 的经验）。
         let attrs = WindowAttributes::default()
             .with_title("Kelp")
             .with_inner_size(LogicalSize::new(1000.0, 640.0))
             .with_visible(false);
-        let window = event_loop
-            .create_window(attrs)
-            .expect("failed to create window");
+        let window = Arc::new(event_loop.create_window(attrs)?);
 
         // 一直开着 IME：macOS 上 dead key 组合也要靠它（§3.2）。
         window.set_ime_allowed(true);
@@ -130,28 +147,68 @@ impl App {
             use winit::platform::macos::{OptionAsAlt, WindowExtMacOS};
             window.set_option_as_alt(OptionAsAlt::OnlyLeft);
         }
+
+        let size = window.inner_size();
+        let proxy = self.proxy.clone();
+        let renderer = Renderer::new(
+            GpuContext::new()?,
+            window.clone(),
+            (size.width, size.height),
+            window.scale_factor(),
+            render_config(),
+            Arc::new(move || {
+                let _ = proxy.send_event(UserEvent::RenderWake);
+            }),
+        )?;
+        let grid = renderer.grid_size();
         window.set_visible(true);
 
-        info!("window created, scale factor {}", window.scale_factor());
+        info!(
+            "window created, scale factor {}, grid {}x{}",
+            window.scale_factor(),
+            grid.cols,
+            grid.rows
+        );
         self.window = Some(WindowState {
             window,
+            renderer,
+            grid,
+            grid_dirty: false,
             focused: true,
             occluded: false,
+            ime_area: None,
         });
+        Ok(())
+    }
+
+    /// 渲染器报告了新网格（窗口尺寸或 scale factor 变了）。
+    fn grid_changed(&mut self, grid: GridSize) {
+        if let Some(w) = &mut self.window
+            && grid != w.grid
+        {
+            w.grid = grid;
+            w.grid_dirty = true;
+        }
+        self.redraw();
     }
 
     fn open_tab(&mut self, event_loop: &ActiveEventLoop) {
         let previous = self.tabs.active();
         let id = self.tabs.open();
+        let grid = self
+            .window
+            .as_ref()
+            .map(|w| w.grid)
+            .expect("window before tabs");
         if let Some(factory) = &self.core_factory {
-            let core = factory(&term_config(INITIAL_GRID, self.clipboard_policy));
+            let core = factory(&term_config(grid, self.clipboard_policy));
             let gate = WakeupGate::default();
             let listener = ProxyListener {
                 tab: id,
                 proxy: self.proxy.clone(),
                 gate: gate.clone(),
             };
-            match Pane::spawn(core, INITIAL_GRID, SpawnOptions::default(), gate, listener) {
+            match Pane::spawn(core, grid, SpawnOptions::default(), gate, listener) {
                 Ok(pane) => {
                     info!("pane {} started, pid {}", pane.pane_id, pane.child_pid());
                     self.panes.insert(id, pane);
@@ -392,6 +449,27 @@ impl App {
         }
     }
 
+    fn render(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id)) else {
+            return;
+        };
+        match pane.render(&mut w.renderer) {
+            // 还有字形在 worker 里。worker 完成时也会经 RenderWake 唤醒，两边都只是请求重画。
+            FrameOutcome::NeedsRedraw(_) => w.window.request_redraw(),
+            FrameOutcome::Skipped(reason) => debug!("frame skipped: {reason:?}"),
+            FrameOutcome::Presented(_) => {}
+        }
+        let cursor = pane.snapshot.cursor;
+        if cursor.visible {
+            let area = ime_cursor_area(&w.renderer, w.window.scale_factor(), cursor.point);
+            if w.ime_area != Some(area) {
+                w.ime_area = Some(area);
+                w.window.set_ime_cursor_area(area.0, area.1);
+            }
+        }
+    }
+
     /// 按需渲染：只有窗口可见时才请求重画（§1.3）。
     fn redraw(&self) {
         if let Some(w) = &self.window
@@ -410,7 +488,11 @@ impl ApplicationHandler<UserEvent> for App {
         event_loop.set_control_flow(ControlFlow::Wait);
         #[cfg(target_os = "macos")]
         kelp_platform::disable_automatic_window_tabbing();
-        self.create_window(event_loop);
+        if let Err(err) = self.create_window(event_loop) {
+            log::error!("failed to create window: {err:#}");
+            event_loop.exit();
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             let proxy = self.proxy.clone();
@@ -448,6 +530,21 @@ impl ApplicationHandler<UserEvent> for App {
                     self.perform(event_loop, action);
                 }
             }
+            UserEvent::RenderWake => self.redraw(),
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        // 一轮事件里的多次 resize 合并成一次：先在锁内 reflow 内核，再通知子进程（§4.2）。
+        // 后台 tab 也立即 resize，否则切过去时会先看到按旧尺寸画的一帧。
+        if let Some(w) = &mut self.window
+            && std::mem::take(&mut w.grid_dirty)
+        {
+            let grid = w.grid;
+            debug!("grid resized to {}x{}", grid.cols, grid.rows);
+            for pane in self.panes.values_mut() {
+                pane.resize(grid);
+            }
         }
     }
 
@@ -457,7 +554,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Focused(focused) => {
                 if let Some(w) = &mut self.window {
                     w.focused = focused;
+                    // 失焦时渲染器画空心光标。
+                    w.renderer.set_focused(focused);
                 }
+                self.redraw();
                 if let Some(pane) = self.active_pane() {
                     pane.focus(focused);
                 }
@@ -478,18 +578,23 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => self.handle_key(event_loop, event),
             WindowEvent::Ime(ime) => self.handle_ime(ime),
-            WindowEvent::Resized(size) => debug!("resized to {}x{}", size.width, size.height),
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                info!("scale factor changed to {scale_factor}");
-            }
-            WindowEvent::RedrawRequested => {
-                // 锁内只取快照，放锁后交给渲染器（渲染器还没接入）。
-                if let Some(id) = self.tabs.active()
-                    && let Some(pane) = self.panes.get_mut(&id)
-                {
-                    pane.refresh_snapshot();
+            WindowEvent::Resized(size) => {
+                if let Some(w) = &mut self.window {
+                    let grid = w.renderer.resize((size.width, size.height));
+                    self.grid_changed(grid);
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                info!("scale factor changed to {scale_factor}");
+                // winit 保持逻辑尺寸，随后还会来一次 Resized（§4.3）。
+                if let Some(w) = &mut self.window {
+                    match w.renderer.set_scale_factor(scale_factor) {
+                        Ok(grid) => self.grid_changed(grid),
+                        Err(err) => warn!("failed to apply scale factor {scale_factor}: {err:#}"),
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => self.render(),
             _ => {}
         }
     }
@@ -517,4 +622,21 @@ pub(crate) fn term_config(size: GridSize, clipboard: ClipboardPolicy) -> TermCon
         // 和 alacritty 一样用 150 ms。
         sync_timeout: Duration::from_millis(150),
     }
+}
+
+/// 光标格子的物理像素矩形，给输入法定位候选窗（§3.2）。留白的算法和渲染器的 `padding_px`
+/// 一致；渲染端提供 `ime_cursor_area` 之后改用它（那时还会算上预编辑文字的宽度）。
+fn ime_cursor_area(
+    renderer: &Renderer,
+    scale_factor: f64,
+    point: ViewPoint,
+) -> (PhysicalPosition<u32>, PhysicalSize<u32>) {
+    let m = renderer.cell_metrics();
+    let pad = (render_config().padding as f64 * scale_factor).round() as u32;
+    let x = pad + u32::from(point.col) * u32::from(m.cell_w);
+    let y = pad + u32::from(point.row) * u32::from(m.cell_h);
+    (
+        PhysicalPosition::new(x, y),
+        PhysicalSize::new(u32::from(m.cell_w), u32::from(m.cell_h)),
+    )
 }
