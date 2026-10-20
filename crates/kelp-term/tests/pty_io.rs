@@ -257,3 +257,54 @@ fn shutdown_hangs_up_child_and_joins() {
             .is_err()
     );
 }
+
+/// 经 `/usr/bin/login` 起用户的登录 shell（`shell: None` 的默认路径），确认注入的环境变量
+/// 没有被 login 丢掉。login 是 setuid 程序，`ps eww` 读不到它后代的环境，所以让 shell
+/// 自己把环境写进临时文件。会加载用户的 shell 配置，所以默认不跑：
+/// `cargo test -p kelp-term --test pty_io -- --ignored login_shell`
+#[test]
+#[ignore = "启动用户的登录 shell，依赖本机配置"]
+fn login_shell_keeps_injected_env() {
+    let out = std::env::temp_dir().join(format!("kelp-login-env-{}", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let options = Options {
+        shell: None,
+        drain_on_exit: true,
+        env: HashMap::from([
+            ("KELP_PANE_ID".to_owned(), "pane-login".to_owned()),
+            ("KELP_TOKEN".to_owned(), "token-login".to_owned()),
+            ("TERM_PROGRAM".to_owned(), "Kelp".to_owned()),
+        ]),
+        ..Default::default()
+    };
+    let pty = pty::new(&options, SIZE).expect("spawn login shell");
+    let handler = Arc::new(FairMutex::new(Recorder::default()));
+    let (tx, notes) = mpsc::channel();
+    let (sender, thread) = io::spawn(pty, handler.clone(), Listener(tx), true).unwrap();
+    let command = format!(
+        // macOS 的 printenv 只认一个变量名，所以用 printf。
+        "printf '%s\\n' \"${{KELP_PANE_ID-<unset>}}\" \"${{KELP_TOKEN-<unset>}}\" \"${{TERM_PROGRAM-<unset>}}\" > '{}'; exit\n",
+        out.display()
+    );
+    sender
+        .send(PtyMsg::Input(command.into_bytes().into()))
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Note::Exit(_) = notes.recv_timeout(left).expect("login shell did not exit") {
+            break;
+        }
+    }
+    thread.join().unwrap();
+    let env = std::fs::read_to_string(&out).unwrap_or_else(|err| {
+        let output = String::from_utf8_lossy(&handler.lock().output).into_owned();
+        panic!("no env file ({err}); shell output: {output:?}")
+    });
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(
+        env.lines().collect::<Vec<_>>(),
+        ["pane-login", "token-login", "Kelp"]
+    );
+}
