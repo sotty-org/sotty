@@ -11,7 +11,7 @@ background = "#0f1720"
 palette = [
     "#1b2430", "#d8616b", "#8fbf73", "#dcb86a",
     "#5aa2e0", "#bb80d6", "#4fb0bb", "#b8bec8",
-    "#56606c", "#ff7a85", "#b5e890", "#ffd68a",
+    "#56606c", "#ff7a85", "#b5e890", "#f7d27e",
     "#7cc4ff", "#de95f0", "#6fd3df", "#ffffff",
 ]
 cursor = "#ffcc00"
