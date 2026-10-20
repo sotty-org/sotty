@@ -1166,6 +1166,7 @@ dependencies = [
  "arboard",
  "env_logger",
  "getrandom 0.3.4",
+ "kelp-agents",
  "kelp-core",
  "kelp-ipc",
  "kelp-platform",

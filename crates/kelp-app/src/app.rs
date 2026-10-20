@@ -34,6 +34,7 @@ use crate::commands::{self, Action, Platform};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
+use crate::probe;
 use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabs::{TabId, TabList};
@@ -70,6 +71,8 @@ pub enum UserEvent {
     AgentEvent(kelp_ipc::AgentEvent),
     /// 校验过 token 的状态上报。
     AgentReport(kelp_ipc::AgentReport),
+    /// 进程探测线程的结果。
+    AgentProbe(probe::ProbeResult),
     /// `session.list`：主线程把会话列表发回给 IPC 线程。
     SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>),
 }
@@ -170,6 +173,8 @@ pub struct App {
     ime_suppressed: bool,
     clipboard: Option<arboard::Clipboard>,
     clipboard_policy: ClipboardPolicy,
+    /// 后台的 agent 进程探测；起不来时为 None，只靠 hook 和 OSC 7501。
+    prober: Option<probe::Prober>,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
     ipc: Option<kelp_ipc::ServerHandle>,
     tokens: Tokens,
@@ -194,6 +199,7 @@ impl App {
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
+            prober: None,
             tokens: Tokens::default(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
@@ -376,9 +382,64 @@ impl App {
         let focused = self.window.as_ref().is_some_and(|w| w.focused);
         if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id))
             && focused
-            && pane.agent_status == Some(TabStatus::Done)
         {
-            pane.agent_status = None;
+            pane.mark_seen();
+        }
+    }
+
+    fn tab_of_pane(&self, pane_id: &str) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|id| self.panes.get(id).is_some_and(|p| p.pane_id == pane_id))
+    }
+
+    /// agent 状态变了之后：用户正看着这个 tab 时，done 直接算已读；然后重画 tab 栏。
+    fn agent_changed(&mut self, tab: TabId) {
+        if self.tabs.active() == Some(tab) {
+            self.mark_active_seen();
+        }
+        self.redraw();
+    }
+
+    fn handle_agent_event(&mut self, event: kelp_ipc::AgentEvent) {
+        let Some(tab) = self.tab_of_pane(&event.auth.pane_id) else {
+            return;
+        };
+        let kind = kelp_agents::AgentKind::from_app(&event.agent);
+        let outcome = kelp_agents::hooks::interpret(&kind, &event.event, &event.payload);
+        let Some(pane) = self.panes.get_mut(&tab) else {
+            return;
+        };
+        let accepted = pane
+            .agent
+            .on_hook(kind, outcome, event.agent_pid, Instant::now());
+        debug!(
+            "agent.event {} {} from pane {}{}",
+            event.agent,
+            event.event,
+            pane.pane_id,
+            if accepted {
+                ""
+            } else {
+                " (ignored: nested agent)"
+            }
+        );
+        self.agent_changed(tab);
+    }
+
+    /// 有输出、或者 shell 开始/结束一条命令时，请求一次进程探测（每个 pane 每秒最多一次）。
+    fn maybe_probe(&mut self, tab: TabId) {
+        let Some(prober) = &self.prober else { return };
+        let Some(pane) = self.panes.get_mut(&tab) else {
+            return;
+        };
+        let now = Instant::now();
+        if pane.exited.is_some() || !probe::due(pane.last_probe, now) {
+            return;
+        }
+        if let Some(pgid) = pane.foreground_pgid() {
+            pane.last_probe = Some(now);
+            prober.request(tab, pgid);
         }
     }
 
@@ -390,13 +451,18 @@ impl App {
         }) else {
             return;
         };
-        let viewed =
-            self.tabs.active() == Some(tab) && self.window.as_ref().is_some_and(|w| w.focused);
+        let Some(state) =
+            ipc::report_state(&report.state, report.kind.as_deref(), report.msg.as_deref())
+        else {
+            debug!("ignored agent.report with unknown state {:?}", report.state);
+            return;
+        };
         if let Some(pane) = self.panes.get_mut(&tab) {
             debug!("agent.report {} from pane {}", report.state, pane.pane_id);
-            pane.agent_status = ipc::report_status(&report.state, viewed);
+            pane.agent
+                .on_report(state, report.agent_pid, Instant::now());
         }
-        self.redraw();
+        self.agent_changed(tab);
     }
 
     fn session_list(&self) -> Vec<kelp_ipc::SessionInfo> {
@@ -579,6 +645,29 @@ impl App {
                 // 读取默认拒绝，不应答（§3.5）。
                 TermEvent::ClipboardLoad { kind } => {
                     debug!("denied OSC 52 read of {kind:?} from {tab:?}");
+                }
+                TermEvent::ProgramStatus(change) => {
+                    if let Some(outcome) = kelp_agents::osc::interpret(&change)
+                        && let Some(pane) = self.panes.get_mut(&tab)
+                    {
+                        pane.agent.on_osc(outcome, Instant::now());
+                        self.agent_changed(tab);
+                    }
+                }
+                // shell 重新显示提示符：前台的 agent 结束了。
+                TermEvent::PromptStart => {
+                    if let Some(pane) = self.panes.get_mut(&tab) {
+                        pane.agent.on_prompt_start();
+                        pane.last_probe = None;
+                    }
+                    self.agent_changed(tab);
+                }
+                // 开始跑一条命令：可能就是 claude / codex，马上探测一次。
+                TermEvent::CommandStart => {
+                    if let Some(pane) = self.panes.get_mut(&tab) {
+                        pane.last_probe = None;
+                    }
+                    self.maybe_probe(tab);
                 }
                 other => debug!("{tab:?}: {other:?}"),
             }
@@ -778,7 +867,7 @@ impl App {
                         id,
                         pane.map_or(0, |p| p.title_generation),
                         pane.is_some_and(|p| p.exited.is_some()),
-                        pane.and_then(|p| p.agent_status),
+                        pane.and_then(|p| p.tab_status()),
                     )
                 })
                 .collect(),
@@ -808,7 +897,7 @@ impl App {
                     .unwrap_or_else(|| "Shell".to_owned());
                 TabItem {
                     title,
-                    status: pane.and_then(|p| p.agent_status),
+                    status: pane.and_then(|p| p.tab_status()),
                     exited: pane.is_some_and(|p| p.exited.is_some()),
                 }
             })
@@ -975,6 +1064,13 @@ impl ApplicationHandler<UserEvent> for App {
                     let _ = proxy.send_event(UserEvent::Command(id, repeat));
                 });
         }
+        let proxy = Mutex::new(self.proxy.clone());
+        self.prober = probe::Prober::spawn(move |result| {
+            let _ = proxy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send_event(UserEvent::AgentProbe(result));
+        });
         match ipc::start(
             self.tokens.clone(),
             ProxySink(Mutex::new(self.proxy.clone())),
@@ -997,6 +1093,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(pane) = self.panes.get(&tab) {
                     pane.wakeup.reset();
                 }
+                // agent 在输出：顺便确认一下前台跑的是谁（限频）。
+                self.maybe_probe(tab);
                 // 后台 tab 照常解析，但不画。
                 if self.tabs.active() == Some(tab) {
                     self.redraw();
@@ -1007,6 +1105,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(pane) = self.panes.get_mut(&tab) {
                     info!("pane {} exited: {status:?}", pane.pane_id);
                     pane.exited = Some(status);
+                    pane.agent.on_child_exit();
                 }
                 self.redraw();
             }
@@ -1021,10 +1120,13 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::RenderWake => self.redraw(),
             UserEvent::AgentReport(report) => self.handle_agent_report(report),
             // 原始 hook 事件的解析和状态融合是 kelp-agents 的事，接进来之前只记日志。
-            UserEvent::AgentEvent(event) => debug!(
-                "agent.event {} {} from pane {}",
-                event.agent, event.event, event.auth.pane_id
-            ),
+            UserEvent::AgentEvent(event) => self.handle_agent_event(event),
+            UserEvent::AgentProbe((tab, detected, session)) => {
+                if let Some(pane) = self.panes.get_mut(&tab) {
+                    pane.agent.on_detected(detected, session, Instant::now());
+                    self.agent_changed(tab);
+                }
+            }
             UserEvent::SessionList(reply) => {
                 let _ = reply.send(self.session_list());
             }

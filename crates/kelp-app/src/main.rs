@@ -5,6 +5,7 @@ mod fake_core;
 mod ipc;
 mod keymap;
 mod pane;
+mod probe;
 mod sanitize;
 mod status;
 mod tabbar;

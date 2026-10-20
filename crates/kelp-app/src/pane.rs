@@ -64,8 +64,12 @@ pub struct Pane {
     pub title: String,
     /// `title` 每改一次加 1，tab 栏据此判断要不要重建。
     pub title_generation: u64,
-    /// tab 上显示的 agent 状态，来自 `kelp agent report`（以后还有 kelp-agents 的融合结果）。
-    pub agent_status: Option<crate::tabbar::TabStatus>,
+    /// 这个 pane 里的 agent：hook、OSC 7501、进程探测三路信号的融合结果。
+    pub agent: kelp_agents::PaneAgent,
+    /// 用户看过的那次 done（按它开始的时间认）。同一次 done 看过之后不再算未读。
+    done_seen: Option<std::time::Instant>,
+    /// 上次请求进程探测的时间，用来限频。
+    pub last_probe: Option<std::time::Instant>,
     /// 输入法正在这个 pane 上组字（有预编辑）。切走时要取消。
     pub composing: bool,
 }
@@ -122,7 +126,9 @@ impl Pane {
             hovered_link: None,
             title: String::new(),
             title_generation: 0,
-            agent_status: None,
+            agent: kelp_agents::PaneAgent::default(),
+            done_seen: None,
+            last_probe: None,
             composing: false,
         })
     }
@@ -136,7 +142,6 @@ impl Pane {
     }
 
     /// 前台进程组，用于识别 agent（设计草案 §6.3）。
-    #[expect(dead_code, reason = "agent 进程探测时用")]
     pub fn foreground_pgid(&self) -> Option<i32> {
         self.probe.pgid()
     }
@@ -180,6 +185,30 @@ impl Pane {
     pub fn refresh_snapshot(&mut self) -> &RenderSnapshot {
         self.core.lock().snapshot(&mut self.snapshot);
         &self.snapshot
+    }
+
+    /// tab 上的状态图标。idle 不显示；done 被看过以后不再显示。
+    pub fn tab_status(&self) -> Option<crate::tabbar::TabStatus> {
+        use crate::tabbar::TabStatus;
+        use kelp_agents::AgentState;
+        let status = self.agent.status()?;
+        match status.state {
+            AgentState::Working => Some(TabStatus::Working),
+            AgentState::Blocked(_) => Some(TabStatus::Blocked),
+            AgentState::Done if self.done_seen == Some(status.since) => None,
+            AgentState::Done => Some(TabStatus::Done),
+            AgentState::Error(_) => Some(TabStatus::Error),
+            AgentState::Idle => None,
+        }
+    }
+
+    /// 用户看到了这个 pane：当前这次 done 算已读。
+    pub fn mark_seen(&mut self) {
+        if let Some(status) = self.agent.status()
+            && status.state == kelp_agents::AgentState::Done
+        {
+            self.done_seen = Some(status.since);
+        }
     }
 
     pub fn set_title(&mut self, raw: &str) {
@@ -624,6 +653,37 @@ mod tests {
         assert!(pane.commit_text("\n"));
         wait_exit(&notes);
         assert_eq!(pane.link_at(origin), None, "link scrolled away");
+    }
+
+    #[test]
+    fn tab_badge_follows_the_fused_agent_state_and_done_is_read_once() {
+        use kelp_agents::AgentState;
+
+        use crate::tabbar::TabStatus;
+
+        let mut run = spawn("sleep 1");
+        let t0 = std::time::Instant::now();
+        assert_eq!(run.pane.tab_status(), None);
+        run.pane
+            .agent
+            .on_report(Some(AgentState::Working), None, t0);
+        assert_eq!(run.pane.tab_status(), Some(TabStatus::Working));
+        run.pane
+            .agent
+            .on_report(Some(AgentState::Blocked(None)), None, t0);
+        assert_eq!(run.pane.tab_status(), Some(TabStatus::Blocked));
+        run.pane.agent.on_report(Some(AgentState::Idle), None, t0);
+        assert_eq!(run.pane.tab_status(), None, "idle shows nothing");
+
+        run.pane.agent.on_report(Some(AgentState::Done), None, t0);
+        assert_eq!(run.pane.tab_status(), Some(TabStatus::Done));
+        run.pane.mark_seen();
+        assert_eq!(run.pane.tab_status(), None, "seen");
+        // 下一轮又做完了：新的一次 done 要重新提醒。
+        run.pane
+            .agent
+            .on_report(Some(AgentState::Done), None, t0 + Duration::from_secs(5));
+        assert_eq!(run.pane.tab_status(), Some(TabStatus::Done));
     }
 
     #[test]

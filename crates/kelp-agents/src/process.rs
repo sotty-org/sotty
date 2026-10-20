@@ -255,4 +255,31 @@ mod tests {
         assert_eq!(me.argv, args(&["/bin/sleep", "5"]));
         assert!(foreground_agent(pgid).is_none(), "sleep is not an agent");
     }
+
+    /// 装在 `…/claude/versions/<ver>` 下的程序会被认成 Claude，版本号取自路径。
+    /// 用一份 `/bin/sleep` 的拷贝冒充，前台进程组里第一个就是它。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn detects_an_agent_by_its_install_path() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("claude/versions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("9.9.9");
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args(["5", "--dangerously-skip-permissions"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id() as i32;
+        let found = foreground_agent(pgid);
+        child.kill().unwrap();
+        let _ = child.wait();
+        let found = found.expect("claude detected");
+        assert_eq!(found.kind, AgentKind::Claude);
+        assert_eq!(found.pid, pgid as u32);
+        assert_eq!(found.version.as_deref(), Some("9.9.9"));
+        assert!(found.bypass);
+    }
 }
