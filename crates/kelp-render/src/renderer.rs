@@ -121,7 +121,7 @@ const UI_CACHE_TTL: u64 = 600;
 enum Draw {
     Grid {
         buffer: wgpu::Buffer,
-        count: u32,
+        ranges: Vec<std::ops::Range<u32>>,
         scissor: [u32; 4],
     },
     Ui {
@@ -663,7 +663,7 @@ impl Frame<'_> {
             };
             stats = pane.update(snap, &mut build);
             snap.damage.clear();
-            pane.upload(&r.ctx.device, &r.ctx.queue);
+            stats.upload_bytes = pane.upload(&r.ctx.device, &r.ctx.queue);
         }
         // 这个 pane 本帧要画，它引用的页本帧不能被后面的 pane 或 UI 淘汰（审查 #1）
         r.glyphs.touch_pages(pane.page_mask());
@@ -676,10 +676,10 @@ impl Frame<'_> {
                 .default_bg(),
             );
         }
-        if let Some((buffer, count)) = pane.draw_info() {
+        if let Some((buffer, ranges)) = pane.draw_info() {
             self.draws.push(Draw::Grid {
                 buffer,
-                count,
+                ranges,
                 scissor,
             });
         }
@@ -838,7 +838,7 @@ impl Frame<'_> {
                 match draw {
                     Draw::Grid {
                         buffer,
-                        count,
+                        ranges,
                         scissor,
                     } => {
                         if scissor[2] == 0 || scissor[3] == 0 {
@@ -847,7 +847,9 @@ impl Frame<'_> {
                         pass.set_pipeline(&r.pipeline);
                         pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
                         pass.set_vertex_buffer(0, buffer.slice(..));
-                        pass.draw(0..4, 0..*count);
+                        for range in ranges {
+                            pass.draw(0..4, range.clone());
+                        }
                     }
                     Draw::Ui { buffer, count } => {
                         pass.set_pipeline(&r.ui_pipeline);

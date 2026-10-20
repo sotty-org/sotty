@@ -164,6 +164,8 @@ pub struct PaneStats {
     pub rows_rebuilt: usize,
     pub pending_rows: usize,
     pub full: bool,
+    /// 本帧写进 GPU 实例缓冲的字节数
+    pub upload_bytes: usize,
 }
 
 /// 一个 pane 的 GPU 数据：实例缓冲、脏行、上次画的光标和选区。切 tab 时换一个 PaneView。
@@ -418,8 +420,8 @@ impl PaneView {
         let default_bg = theme.default_bg();
         let mut pending = false;
         let mut pages = 0u16;
+        let had_deco = self.deco_gpu[r];
         let mut deco = [false; 2];
-        let mut buf = [0u8; 4];
         for (c, cell) in row.cells.iter().enumerate().take(self.cols) {
             let i = r * self.cols + c;
             let x = ctx.origin[0] + c as f32 * cw;
@@ -460,9 +462,6 @@ impl PaneView {
             self.instances[FG * n + i] = if skip {
                 CellInstance::default()
             } else {
-                let text = row
-                    .grapheme(cell)
-                    .unwrap_or_else(|| cell.ch.encode_utf8(&mut buf));
                 let style = Style::new(
                     cell.flags.contains(CellFlags::BOLD),
                     cell.flags.contains(CellFlags::ITALIC),
@@ -472,7 +471,11 @@ impl PaneView {
                 } else {
                     1
                 };
-                let key = ctx.glyphs.key(text, style, span);
+                // 绝大多数格子是单个码点：直接用 char 做键，不经过字符串
+                let key = match row.grapheme(cell) {
+                    Some(text) => ctx.glyphs.key(text, style, span),
+                    None => ctx.glyphs.key_char(cell.ch, style, span),
+                };
                 match ctx.glyphs.get(key) {
                     Lookup::Ready(g) => {
                         pages |= page_bit(&g);
@@ -498,52 +501,57 @@ impl PaneView {
             let hovered =
                 self.hovered.is_some() && extra.is_some_and(|e| e.hyperlink == self.hovered);
             let underline = cell.flags.underline();
-            self.instances[UNDER * n + i] = if (underline == UnderlineStyle::None && !hovered)
-                || cell.flags.contains(CellFlags::HIDDEN)
-            {
-                CellInstance::default()
+            let want_under = (underline != UnderlineStyle::None || hovered)
+                && !cell.flags.contains(CellFlags::HIDDEN);
+            // 这一行在 GPU 上没有装饰、这一格也不要：CPU 侧的槽本来就是空的，不必再写（整屏重绘时省一半写入）
+            if !want_under && !had_deco[0] {
+                // 跳过
+            } else if !want_under {
+                self.instances[UNDER * n + i] = CellInstance::default();
             } else {
-                deco[0] = true;
-                let color = extra
-                    .map(|e| e.underline_color)
-                    .filter(|c| !c.is_default())
-                    .map(|c| theme.color(c, fg))
-                    .unwrap_or(fg);
-                // 五种样式都是一格宽的 sprite，相邻格子首尾相接（§5.7）；悬停的链接画单线
-                let style = if underline == UnderlineStyle::None {
-                    UnderlineStyle::Single
-                } else {
-                    underline
-                };
-                let k = ctx.glyphs.special_key(Special::Underline(style), 1);
-                match ctx.glyphs.get(k) {
-                    Lookup::Ready(g) => {
-                        pages |= page_bit(&g);
-                        glyph_instance(&g, x, y, color)
+                self.instances[UNDER * n + i] = {
+                    deco[0] = true;
+                    let color = extra
+                        .map(|e| e.underline_color)
+                        .filter(|c| !c.is_default())
+                        .map(|c| theme.color(c, fg))
+                        .unwrap_or(fg);
+                    // 五种样式都是一格宽的 sprite，相邻格子首尾相接（§5.7）；悬停的链接画单线
+                    let style = if underline == UnderlineStyle::None {
+                        UnderlineStyle::Single
+                    } else {
+                        underline
+                    };
+                    let k = ctx.glyphs.special_key(Special::Underline(style), 1);
+                    match ctx.glyphs.get(k) {
+                        Lookup::Ready(g) => {
+                            pages |= page_bit(&g);
+                            glyph_instance(&g, x, y, color)
+                        }
+                        _ => solid(
+                            x,
+                            y + m.underline_pos as f32,
+                            cw,
+                            m.underline_thickness as f32,
+                            color,
+                        ),
                     }
-                    _ => solid(
-                        x,
-                        y + m.underline_pos as f32,
-                        cw,
-                        m.underline_thickness as f32,
-                        color,
-                    ),
-                }
-            };
-            self.instances[OVER * n + i] = if cell.flags.contains(CellFlags::STRIKE)
-                && !cell.flags.contains(CellFlags::HIDDEN)
-            {
+                };
+            }
+            let want_strike =
+                cell.flags.contains(CellFlags::STRIKE) && !cell.flags.contains(CellFlags::HIDDEN);
+            if want_strike {
                 deco[1] = true;
-                solid(
+                self.instances[OVER * n + i] = solid(
                     x,
                     y + m.strike_pos as f32,
                     cw,
                     m.strike_thickness as f32,
                     fg,
-                )
-            } else {
-                CellInstance::default()
-            };
+                );
+            } else if had_deco[1] {
+                self.instances[OVER * n + i] = CellInstance::default();
+            }
         }
         self.pending[r] = pending;
         self.row_pages[r] = pages;
@@ -616,7 +624,8 @@ impl PaneView {
     }
 
     /// 把重建过的行写进 GPU 缓冲；连续的脏行合并成一次 write_buffer
-    pub(crate) fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    /// 返回写入的字节数
+    pub(crate) fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> usize {
         let len = self.instances.len();
         if self.buffer.is_none() || self.buffer_len != len {
             self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -630,7 +639,9 @@ impl PaneView {
         }
         let buffer = self.buffer.as_ref().unwrap();
         let stride = std::mem::size_of::<CellInstance>();
+        let bytes = std::cell::Cell::new(0);
         let write = |range: std::ops::Range<usize>| {
+            bytes.set(bytes.get() + range.len() * stride);
             queue.write_buffer(
                 buffer,
                 (range.start * stride) as u64,
@@ -667,6 +678,7 @@ impl PaneView {
         self.deco_gpu.copy_from_slice(&self.deco_new);
         self.upload_all = false;
         self.dirty.iter_mut().for_each(|d| *d = false);
+        bytes.get()
     }
 
     /// 所有行引用的图集页，Frame 每帧 touch 它们
@@ -674,9 +686,24 @@ impl PaneView {
         self.row_pages.iter().fold(0, |a, &p| a | p)
     }
 
-    /// 实例缓冲和实例数，Frame 在 present 时用它画
-    pub(crate) fn draw_info(&self) -> Option<(wgpu::Buffer, u32)> {
-        self.buffer.clone().map(|b| (b, self.buffer_len as u32))
+    /// 实例缓冲和要画的实例区间，Frame 在 present 时用它画。下划线段、删除线段整段为空时跳过：
+    /// 空槽也要走顶点着色器，四段全画时 5K 整屏的 GPU 时间是原型的 1.8 倍（§8 实测）。
+    /// 按段的顺序给出，仍然是 背景 → 下划线 → 字形 → 删除线 → 浮层。
+    pub(crate) fn draw_info(&self) -> Option<(wgpu::Buffer, Vec<std::ops::Range<u32>>)> {
+        let buffer = self.buffer.clone()?;
+        let n = self.n() as u32;
+        let any = |k: usize| self.deco_gpu.iter().any(|d| d[k]);
+        let mut ranges = Vec::with_capacity(5);
+        ranges.push(BG as u32 * n..(BG as u32 + 1) * n);
+        if any(0) {
+            ranges.push(UNDER as u32 * n..(UNDER as u32 + 1) * n);
+        }
+        ranges.push(FG as u32 * n..(FG as u32 + 1) * n);
+        if any(1) {
+            ranges.push(OVER as u32 * n..(OVER as u32 + 1) * n);
+        }
+        ranges.push(SEGMENTS as u32 * n..self.buffer_len as u32);
+        Some((buffer, ranges))
     }
 }
 

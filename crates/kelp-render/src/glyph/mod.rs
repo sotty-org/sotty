@@ -236,6 +236,14 @@ impl<B: FontBackend> Glyphs<B> {
         self.color_tex.view()
     }
 
+    pub fn key_char(&self, c: char, style: Style, span: u8) -> GlyphKey {
+        GlyphKey {
+            text: c as u32,
+            style,
+            span: span.max(1),
+        }
+    }
+
     pub fn key(&mut self, text: &str, style: Style, span: u8) -> GlyphKey {
         let mut chars = text.chars();
         let id = match (chars.next(), chars.next()) {
