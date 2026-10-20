@@ -353,6 +353,9 @@ where
             // 先占住下一次加锁的机会，主线程这时要锁会排在我们后面。
             let _lease = self.handler.lease();
             let mut handler = None;
+            // Kelp: feature `lock-stats` 下记录每次持锁的时长和字节数（见 lock_stats）。
+            #[cfg(feature = "lock-stats")]
+            let mut hold_timer = None;
 
             loop {
                 match self.pty.reader().read(&mut buf[unprocessed..]) {
@@ -371,12 +374,19 @@ where
 
                 let handler = match &mut handler {
                     Some(handler) => handler,
-                    None => handler.insert(match self.handler.try_lock_unfair() {
-                        // 积压到上限了，强制加锁。
-                        None if unprocessed >= READ_BUFFER_SIZE => self.handler.lock_unfair(),
-                        None => continue,
-                        Some(handler) => handler,
-                    }),
+                    None => {
+                        let locked = match self.handler.try_lock_unfair() {
+                            // 积压到上限了，强制加锁。
+                            None if unprocessed >= READ_BUFFER_SIZE => self.handler.lock_unfair(),
+                            None => continue,
+                            Some(handler) => handler,
+                        };
+                        #[cfg(feature = "lock-stats")]
+                        {
+                            hold_timer = Some(crate::lock_stats::Timer::start());
+                        }
+                        handler.insert(locked)
+                    }
                 };
 
                 handler.advance(&buf[..unprocessed], Instant::now());
@@ -391,6 +401,11 @@ where
 
             if let Some(handler) = &mut handler {
                 state.next_tick = collect(&mut **handler, Instant::now(), &mut out);
+            }
+            // 锁在这个块结束时放掉，计时到这里为止。
+            #[cfg(feature = "lock-stats")]
+            if let Some(timer) = hold_timer {
+                timer.finish(processed);
             }
         }
 

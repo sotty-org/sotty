@@ -82,6 +82,7 @@ mod tests {
     #[test]
     fn renders_offscreen_only_when_there_is_text() {
         crate::test_util::with_deadline(
+            "renders_offscreen_only_when_there_is_text_body",
             crate::test_util::GPU_DEADLINE,
             renders_offscreen_only_when_there_is_text_body,
         );

@@ -930,6 +930,7 @@ mod tests {
     #[test]
     fn sidebar_renders_offscreen() {
         crate::test_util::with_deadline(
+            "sidebar_renders_offscreen_body",
             crate::test_util::GPU_DEADLINE,
             sidebar_renders_offscreen_body,
         );
@@ -1008,6 +1009,7 @@ mod tests {
     #[test]
     fn tab_bar_renders_offscreen() {
         crate::test_util::with_deadline(
+            "tab_bar_renders_offscreen_body",
             crate::test_util::GPU_DEADLINE,
             tab_bar_renders_offscreen_body,
         );
@@ -1105,6 +1107,7 @@ mod tests {
     #[test]
     fn working_spinner_keeps_advancing_for_seconds() {
         crate::test_util::with_deadline(
+            "working_spinner_keeps_advancing_for_seconds_body",
             crate::test_util::GPU_DEADLINE,
             working_spinner_keeps_advancing_for_seconds_body,
         );

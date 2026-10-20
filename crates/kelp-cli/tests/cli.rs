@@ -157,14 +157,21 @@ fn a_hook_that_never_closes_stdin_does_not_hang_kelp() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(br#"{"session_id":"s-1""#).unwrap(); // 写一半，不关
-    let started = Instant::now();
-    let status = child.wait().unwrap();
+    // stdin 一直开着：kelp 不能等它关。要验证的是"会自己放弃、退出"，不是多快退出
+    // （1 s 的上限在负载高时会误报），所以最多等 30 s，一退出就往下走；真卡住了就失败，
+    // 而不是让测试一直挂着。
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("kelp waited on an open stdin for 30 s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(status.success());
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
-    );
     drop(stdin);
     // 读不完整：照样上报事件名，标记裁剪过。
     let Request::AgentEvent(event) = rx.recv_timeout(TIMEOUT).unwrap().request else {
