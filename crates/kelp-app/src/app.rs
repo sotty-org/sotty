@@ -1867,7 +1867,8 @@ impl App {
     ) -> Option<(Rect, (f32, f32), kelp_core::Viewport, u16)> {
         let w = self.window.as_ref()?;
         let pane = self.active_pane()?;
-        let reporting = pane.core().lock().modes().mouse != kelp_core::MouseTracking::Off;
+        // 用上一帧的模式，不为每次鼠标移动锁一次内核。
+        let reporting = pane.modes.mouse != kelp_core::MouseTracking::Off;
         if !crate::scrollbar::claims(reporting, self.scrollbar.scrolling(Instant::now())) {
             return None;
         }

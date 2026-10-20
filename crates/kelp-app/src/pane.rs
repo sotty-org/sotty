@@ -56,6 +56,9 @@ pub struct Pane {
     pub wakeup: WakeupGate,
     /// 每个 pane 一份可复用的快照，渲染端吸收完自己清 damage。
     pub snapshot: RenderSnapshot,
+    /// 上次取快照时内核的模式，和快照一起更新。鼠标移动这类高频、允许稍旧的判断用它，不用
+    /// 每次都锁内核。
+    pub modes: kelp_core::Modes,
     /// 渲染端为这个 pane 保存的实例缓存。切 tab 时把它和快照一起交给渲染器。
     pub view: kelp_render::PaneView,
     /// 子进程退出后 tab 保留，显示 "Process exited"（设计草案 §4.5）。
@@ -131,6 +134,7 @@ impl Pane {
             size,
             wakeup,
             snapshot: RenderSnapshot::default(),
+            modes: kelp_core::Modes::default(),
             view: kelp_render::PaneView::default(),
             exited: None,
             hovered_link: None,
@@ -320,7 +324,9 @@ impl Pane {
 
     /// 锁内把变化写进快照，放锁后由调用方交给渲染端。
     pub fn refresh_snapshot(&mut self) -> &RenderSnapshot {
-        self.core.lock().snapshot(&mut self.snapshot);
+        let mut core = self.core.lock();
+        core.snapshot(&mut self.snapshot);
+        self.modes = core.modes();
         &self.snapshot
     }
 
@@ -902,14 +908,17 @@ mod tests {
         };
         let core = FakeCore::default();
         let output = core.output.clone();
-        let pane = Pane::spawn(
-            Box::new(core),
-            SIZE,
-            SpawnOptions::default(),
-            gate,
-            listener,
-        )
-        .unwrap();
+        // 不读用户的 rc：rc 在第一次输出之后可能还在跑命令（p10k instant prompt、自动启动
+        // tmux），会让判断出错；测试敲的命令也不会进用户的历史。login 带 -p，环境变量会
+        // 保留，所以仍然走 login 包装那条路径。
+        let zdotdir = tempfile::tempdir().unwrap();
+        // 读的是这里的 rc（只打印一个标记），说明没读用户的。
+        std::fs::write(zdotdir.path().join(".zshrc"), "print kelp-zdotdir-rc\n").unwrap();
+        let options = SpawnOptions {
+            env: vec![("ZDOTDIR".to_owned(), zdotdir.path().display().to_string())],
+            ..SpawnOptions::default()
+        };
+        let pane = Pane::spawn(Box::new(core), SIZE, options, gate, listener).unwrap();
         let wait_for = |what: &str, ok: &dyn Fn() -> bool| {
             let deadline = std::time::Instant::now() + Duration::from_secs(15);
             while !ok() {
@@ -920,9 +929,17 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
         };
-        // 等 shell 起来、拿到前台、输出了提示符（有输出）。
+        // 等 shell 起来、读完这里的 rc、拿到前台。用户的登录 shell 不是 zsh 时（ZDOTDIR 不
+        // 管用）只等有输出。
+        let zsh = std::env::var("SHELL").is_ok_and(|s| s.ends_with("/zsh"));
         wait_for("the shell's prompt", &|| {
-            !output.lock().unwrap().is_empty() && pane.foreground_pgid().is_some()
+            let out = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+            let ready = if zsh {
+                out.contains("kelp-zdotdir-rc")
+            } else {
+                !out.is_empty()
+            };
+            ready && pane.foreground_pgid().is_some()
         });
         std::thread::sleep(Duration::from_millis(500));
         assert!(
