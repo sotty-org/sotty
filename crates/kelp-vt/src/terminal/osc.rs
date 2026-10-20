@@ -15,6 +15,28 @@ fn utf8(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// 标题的长度上限（字节）。
+const MAX_TITLE: usize = 1024;
+/// 通知标题和正文的长度上限（字节）。
+const MAX_NOTIFY: usize = 4096;
+
+/// 要交给 app 显示的文本（标题、通知）：去掉控制字符（C0、DEL、C1）和 bidi 控制字符，
+/// 截到 `max` 字节以内（按字符边界）。和 OSC 7501 的 msg/title 同样处理：这些文本会出现在
+/// tab、窗口标题和系统通知里，bidi 字符能把 `txt.exe` 显示成别的样子。
+fn clean_text(b: &[u8], max: usize) -> String {
+    let mut out = String::new();
+    for c in String::from_utf8_lossy(b).chars() {
+        if c.is_control() || super::status::is_bidi_control(c) {
+            continue;
+        }
+        if out.len() + c.len_utf8() > max {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// `params[from..]` 用 `;` 拼回去（解析器按 `;` 切过，但载荷里可能本来就有 `;`）。
 fn rest(params: &[&[u8]], from: usize) -> Vec<u8> {
     params
@@ -29,7 +51,7 @@ impl State {
         let st: &[u8] = if bell { b"\x07" } else { b"\x1b\\" };
         match cmd {
             b"0" | b"1" | b"2" => {
-                let text = utf8(&rest(params, 1));
+                let text = clean_text(&rest(params, 1), MAX_TITLE);
                 if cmd != b"2" {
                     self.icon_title = text.clone();
                     self.events.push(TermEvent::IconTitle(text.clone()));
@@ -57,8 +79,11 @@ impl State {
             b"133" => self.osc_semantic(params),
             b"777" => {
                 if params.get(1) == Some(&&b"notify"[..]) {
-                    let title = params.get(2).map(|t| utf8(t)).filter(|t| !t.is_empty());
-                    let body = utf8(&rest(params, 3));
+                    let title = params
+                        .get(2)
+                        .map(|t| clean_text(t, MAX_NOTIFY))
+                        .filter(|t| !t.is_empty());
+                    let body = clean_text(&rest(params, 3), MAX_NOTIFY);
                     self.events.push(TermEvent::Notify {
                         title,
                         body,
@@ -224,7 +249,7 @@ impl State {
             };
             self.events.push(TermEvent::Progress(state));
         } else {
-            let body = utf8(&rest(params, 1));
+            let body = clean_text(&rest(params, 1), MAX_NOTIFY);
             self.events.push(TermEvent::Notify {
                 title: None,
                 body,

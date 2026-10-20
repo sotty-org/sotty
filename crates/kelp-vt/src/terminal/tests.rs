@@ -782,3 +782,39 @@ fn hyperlink_table_is_bounded_and_gc_is_amortised() {
         t.st.links.collections
     );
 }
+
+/// 回归（M2 审查问题 3）：标题和通知去掉控制字符和 bidi 字符，并限制长度。
+#[test]
+fn titles_and_notifications_are_sanitised() {
+    use kelp_core::NotifySource;
+    let mut t = term();
+    assert_eq!(
+        events(&mut t, "\x1b]9;safe\u{202e}txt.exe\u{85}\x07".as_bytes()),
+        [TermEvent::Notify {
+            title: None,
+            body: "safetxt.exe".into(),
+            source: NotifySource::Osc9
+        }]
+    );
+    let long = "标".repeat(1000);
+    let ev = events(
+        &mut t,
+        format!("\x1b]2;a\u{2066}b\u{9b}{long}\x07").as_bytes(),
+    );
+    let [TermEvent::Title(title)] = &ev[..] else {
+        panic!("{ev:?}")
+    };
+    assert!(title.starts_with("ab标") && title.len() <= 1024);
+    let ev = events(
+        &mut t,
+        "\x1b]777;notify;\u{202e}T;b\u{7f}ody\x07".as_bytes(),
+    );
+    assert_eq!(
+        ev,
+        [TermEvent::Notify {
+            title: Some("T".into()),
+            body: "body".into(),
+            source: NotifySource::Osc777
+        }]
+    );
+}
