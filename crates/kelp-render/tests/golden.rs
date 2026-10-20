@@ -286,10 +286,11 @@ fn line(row: &mut Row, items: &[(&str, bool)]) {
 }
 
 /// 组合字符、ZWJ、肤色、VS16、国旗都各画成一个字形，竖线检查对齐。kelp-vt 还没有 mode 2027
-/// （ZWJ 序列和肤色会被拆成几格），这里直接写快照，测的是渲染端拿到一个簇时画成一个字形
+/// （ZWJ 序列和肤色会被拆成几格），这里直接写快照，测的是渲染端拿到一个簇时画成一个字形。
+/// 最后一行是没配成对的区域指示符（2027 之前国旗就是这样两格），要看得见
 #[test]
 fn graphemes() {
-    let mut shot = Shot::new(16, 4, "");
+    let mut shot = Shot::new(16, 5, "");
     shot.cells = Some(|s| {
         let bar = ("|", false);
         line(
@@ -342,6 +343,17 @@ fn graphemes() {
                 bar,
                 ("a", false),
                 ("b", false),
+                bar,
+            ],
+        );
+        line(
+            &mut s.rows[4],
+            &[
+                bar,
+                ("\u{1f1e8}", false),
+                bar,
+                ("\u{1f1e8}", false),
+                ("\u{1f1f3}", false),
                 bar,
             ],
         );
