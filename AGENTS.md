@@ -7,6 +7,7 @@ Kelp 是 AI native 终端：Rust 宿主，渲染用自研 wgpu，内核是自研
 - 回复和文档都用中文。事实和推断分开标注，没验证过的不写成结论。
 - orchestrator 负责分工、接口 crate 和合并。每位开发人员在自己的 worktree 和分支上开发，不要直接改 `main`。
 - 跨 crate 的接口改动，要先和 orchestrator 对齐。
+- **禁止往系统里注入合成的键鼠事件**：不准用 System Events、osascript keystroke、CGEvent 之类的手段，自动点菜单也不行。用户随时可能在用这台机器，合成事件会发到别的应用、截走用户正在敲的键。要验证 UI，用进程内的测试（例如合成 NSEvent 交给自己的 view），或者把手动验证步骤写下来交给用户。
 
 ## UI conventions（沿用 Keel）
 
