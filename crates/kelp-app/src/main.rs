@@ -13,6 +13,7 @@ mod reload;
 mod sanitize;
 mod status;
 mod tabbar;
+mod tabdrag;
 mod tabs;
 mod themes;
 

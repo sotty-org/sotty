@@ -45,6 +45,7 @@ use crate::probe;
 use crate::reload;
 use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
+use crate::tabdrag::{Release, TabDrag};
 use crate::tabs::{TabId, TabList};
 use crate::themes;
 
@@ -241,6 +242,9 @@ pub struct App {
     pointer: Option<(f64, f64)>,
     /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
     pressed_close: Option<TabId>,
+    /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
+    /// 确认那个位置上还是同一个 tab（期间可能有 tab 退出关掉了）。
+    tab_drag: Option<(TabDrag, TabId)>,
     /// 刚取消了一次组字，正在丢弃它残留的 IME 事件（见 `cancel_composition`）。
     ime_suppressed: bool,
     clipboard: Option<arboard::Clipboard>,
@@ -329,6 +333,7 @@ impl App {
             held_keys: HeldKeys::default(),
             pointer: None,
             pressed_close: None,
+            tab_drag: None,
             ime_suppressed: false,
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
@@ -1299,8 +1304,8 @@ impl App {
             .is_some_and(|w| w.tab_bar.as_ref() != Some(&key))
         {
             let model = self.tab_bar_model();
+            let layout = self.arranged_tab_layout(self.window.as_ref().expect("checked above"));
             let w = self.window.as_mut().expect("checked above");
-            let layout = tab_layout(w, model.tabs.len(), model.active);
             tabbar::build(&mut w.tab_ui, &model, &layout, &key.colors);
             w.tab_bar = Some(key);
         }
@@ -1380,6 +1385,14 @@ impl App {
             scroll: self.window.as_ref().map_or(0.0, |w| {
                 tab_scroll(w, self.tabs.len(), self.tabs.active_index())
             }),
+            // 只有拖动时才算一次布局。
+            drag: self
+                .dragged_tab()
+                .zip(self.window.as_ref())
+                .map(|(from, w)| {
+                    let layout = self.arranged_tab_layout(w);
+                    (from, layout.tabs.get(from).map(|t| t.tab))
+                }),
             colors: self.window.as_ref().map_or_else(
                 || Theme::dark().ui,
                 |w| chrome_colors(&w.renderer.theme().ui, w.focused),
@@ -1411,12 +1424,39 @@ impl App {
             tabs,
             active: self.tabs.active_index(),
             hovered: self.window.as_ref().and_then(|w| w.tab_hover),
+            dragging: self.dragged_tab(),
+        }
+    }
+
+    /// 正在拖动（已经过了阈值）的 tab 的位置。
+    fn dragged_tab(&self) -> Option<usize> {
+        self.tab_drag
+            .as_ref()
+            .filter(|(drag, _)| drag.dragging())
+            .map(|(drag, _)| drag.from())
+    }
+
+    /// 要画的 tab 栏布局：拖动中其他 tab 让位、被拖的跟着指针；没在拖时就是普通布局。
+    fn arranged_tab_layout(&self, w: &WindowState) -> tabbar::Layout {
+        let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
+        match &self.tab_drag {
+            Some((drag, _)) if drag.dragging() => drag.arrange(&layout),
+            _ => layout,
         }
     }
 
     /// 鼠标移动：在 tab 栏上就更新 tab 的悬停状态；在网格上就查格子下面的超链接。
     fn hover(&mut self, pos: (f64, f64)) {
         self.pointer = Some(pos);
+        // 拖 tab 时只管拖：不更新悬停、不查链接。
+        if let (Some((drag, _)), Some(w)) = (&mut self.tab_drag, &mut self.window) {
+            let (x, y) = Self::logical(w, pos);
+            if drag.moved(x, y) {
+                w.tab_hover = None;
+                self.redraw();
+                return;
+            }
+        }
         let tab_hit = self.tab_bar_hit(pos);
         if let Some(w) = &mut self.window
             && w.tab_hover != tab_hit
@@ -1679,6 +1719,12 @@ impl App {
                 Some(Hit::Tab(i)) => {
                     self.tabs.select_index(i);
                     self.tab_switched(previous);
+                    // 按下就切换；同时记下来，移动过了阈值就是拖动排序。
+                    if let (Some(w), Some(id)) = (&self.window, self.tabs.get(i)) {
+                        let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
+                        let (x, y) = Self::logical(w, pos);
+                        self.tab_drag = Some((TabDrag::press(&layout, i, x, y), id));
+                    }
                 }
                 // 关闭在松开时才执行（见 `release_click`），按下只记下是哪个 ×。
                 Some(Hit::Close(i)) => self.pressed_close = self.tabs.get(i),
@@ -1857,6 +1903,7 @@ impl App {
     /// 鼠标松开：按下和松开落在同一个 × 上才关 tab。双击 × 时第二次按下落在的是下一个 tab
     /// 的 ×，松开时对不上，不会连关两个；按下后拖出去再松开也算取消。
     fn release_click(&mut self, event_loop: &ActiveEventLoop) {
+        self.end_tab_drag();
         // 记的是 TabId 不是下标：按下和松开之间 tab 列表可能变了（比如别的 tab 退出关掉了），
         // 下标会指到另一个 tab 上。
         let released = match self.pointer.and_then(|pos| self.tab_bar_hit(pos)) {
@@ -1866,6 +1913,30 @@ impl App {
         if let Some(id) = close_on_release(self.pressed_close.take(), released) {
             self.close_tab(event_loop, id);
         }
+    }
+
+    /// 松开鼠标，结束 tab 上的按下：拖过阈值、落在 tab 栏里别的位置就挪过去；拖到外面或者
+    /// 放回原位什么也不做。
+    fn end_tab_drag(&mut self) {
+        let Some((drag, id)) = self.tab_drag.take() else {
+            return;
+        };
+        if !drag.dragging() {
+            return;
+        }
+        if let Some(w) = &self.window {
+            let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
+            if let Release::Move { from, to } = drag.release(&layout)
+                && self.tabs.get(from) == Some(id)
+            {
+                self.tabs.move_tab(from, to);
+            }
+        }
+        // 松开的地方可能悬停在另一个 tab 上。
+        if let Some(pos) = self.pointer {
+            self.hover(pos);
+        }
+        self.redraw();
     }
 
     /// 失败帧的定时重试到点了就清掉它并请求一帧。
@@ -2044,8 +2115,9 @@ impl ApplicationHandler<UserEvent> for App {
                 // 事件上报的程序（按 Cmd+Tab 切走时）会一直以为 Super 还按着。
                 if !focused {
                     // 按着鼠标切走应用时可能收不到松开：结束手势，免得之后不按键移动也在
-                    // 扩展选区、或者自动滚动一直重画。
+                    // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
                     self.end_mouse_gesture(self.tabs.active());
+                    self.tab_drag = None;
                     for (tab, release) in self.held_keys.release_all() {
                         if let Some(pane) = self.panes.get(&tab)
                             && pane.exited.is_none()
@@ -2375,6 +2447,8 @@ struct TabBarKey {
     /// tab 栏的矩形和给红绿灯让出的起点。
     bar: Option<(TabPlacement, Rect, f32, Option<Rect>)>,
     scroll: f32,
+    /// 拖动中的 tab 和它现在画在哪里（其他 tab 的位置由它推出来）。
+    drag: Option<(usize, Option<Rect>)>,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
     colors: UiColors,
 }

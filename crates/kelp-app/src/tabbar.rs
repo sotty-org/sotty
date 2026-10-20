@@ -73,6 +73,8 @@ pub struct TabBarModel {
     pub tabs: Vec<TabItem>,
     pub active: usize,
     pub hovered: Option<Hit>,
+    /// 正在拖动的 tab（`tabdrag`）：最后画，盖在让位的 tab 上面。
+    pub dragging: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -361,7 +363,12 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
     }
 
     ui.push_clip(layout.area);
-    for (i, (item, rects)) in model.tabs.iter().zip(&layout.tabs).enumerate() {
+    let count = model.tabs.len().min(layout.tabs.len());
+    let order = (0..count)
+        .filter(|&i| Some(i) != model.dragging)
+        .chain(model.dragging.filter(|&i| i < count));
+    for i in order {
+        let (item, rects) = (&model.tabs[i], &layout.tabs[i]);
         let active = i == model.active;
         let hovered = matches!(model.hovered, Some(Hit::Tab(h) | Hit::Close(h)) if h == i);
         let t = rects.tab;
@@ -397,7 +404,13 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         }
         // 横排时相邻两个都不是活动 tab，中间画一条竖线隔开。竖排靠行距就分得开。
         let next_active = i + 1 == model.active;
-        if !layout.vertical && !active && !next_active && i + 1 < model.tabs.len() {
+        // 拖动时 tab 不在原来的位置上，不画。
+        if !layout.vertical
+            && model.dragging.is_none()
+            && !active
+            && !next_active
+            && i + 1 < model.tabs.len()
+        {
             ui.hairline(
                 Rect::new(t.x + t.w, t.y + 10.0, 1.0, t.h - 20.0),
                 colors.separator,
@@ -939,6 +952,7 @@ mod tests {
             tabs: vec![item("~/src/kelp"), item("claude"), item("build")],
             active: 1,
             hovered: None,
+            dragging: None,
         };
         let l = layout_for(&chrome(TabPlacement::Left, w, h), model.tabs.len(), 0.0);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -1018,6 +1032,7 @@ mod tests {
             ],
             active: 0,
             hovered: Some(Hit::Close(0)),
+            dragging: None,
         };
         let l = layout(model.tabs.len(), w, model.active);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -1106,6 +1121,7 @@ mod tests {
             ],
             active: 0,
             hovered: None,
+            dragging: None,
         };
         let l = layout(model.tabs.len(), w, model.active);
         let colors = kelp_render::theme::Theme::dark().ui;

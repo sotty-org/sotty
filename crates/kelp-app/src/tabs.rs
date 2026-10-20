@@ -65,6 +65,22 @@ impl TabList {
         }
     }
 
+    /// 把 `from` 位置的 tab 挪到 `to`（挪完它就在 `to`），其余 tab 保持相对顺序。活动 tab
+    /// 不变（跟着 TabId 走）。任一下标越界或者 `from == to` 时不动，返回 false。
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        let len = self.order.len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        let active = self.order[self.active];
+        let id = self.order.remove(from);
+        self.order.insert(to, id);
+        self.active = self
+            .index_of(active)
+            .expect("active tab is still in the list");
+        true
+    }
+
     pub fn active(&self) -> Option<TabId> {
         self.order.get(self.active).copied()
     }
@@ -112,6 +128,31 @@ mod tests {
         let new = tabs.open();
         assert_eq!(tabs.order, vec![ids[0], new, ids[1], ids[2]]);
         assert_eq!(tabs.active(), Some(new));
+    }
+
+    #[test]
+    fn move_tab_keeps_the_active_tab() {
+        let (mut tabs, ids) = list(4);
+        // 拖的就是活动 tab
+        tabs.select_index(1);
+        assert!(tabs.move_tab(1, 3));
+        assert_eq!(tabs.order, vec![ids[0], ids[2], ids[3], ids[1]]);
+        assert_eq!(tabs.active_index(), 3);
+        // 别的 tab 从左边跨过活动 tab：活动下标减一
+        tabs.select_index(2);
+        let active = tabs.active();
+        assert!(tabs.move_tab(0, 3));
+        assert_eq!(tabs.active(), active);
+        assert_eq!(tabs.active_index(), 1);
+        // 从右边跨过来：加一
+        assert!(tabs.move_tab(3, 0));
+        assert_eq!(tabs.active(), active);
+        assert_eq!(tabs.active_index(), 2);
+        // 越界、原地不动
+        assert!(!tabs.move_tab(0, 4));
+        assert!(!tabs.move_tab(4, 0));
+        assert!(!tabs.move_tab(2, 2));
+        assert!(!TabList::default().move_tab(0, 0));
     }
 
     #[test]
