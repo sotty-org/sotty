@@ -10,15 +10,30 @@ use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
-use objc2_core_foundation::{CFAttributedString, CFDictionary, CFIndex, CFRange, CFRetained, CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, Type};
-use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGGlyph, CGImageAlphaInfo, CGRectIsNull, CGTextDrawingMode};
-use objc2_core_text::{CTFont, CTFontOrientation, CTFontSymbolicTraits, CTLine, kCTFontAttributeName};
+use objc2_core_foundation::{
+    CFAttributedString, CFDictionary, CFIndex, CFRange, CFRetained, CFString, CFType,
+    CGAffineTransform, CGFloat, CGPoint, CGRect, Type,
+};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGGlyph, CGImageAlphaInfo, CGRectIsNull,
+    CGTextDrawingMode,
+};
+use objc2_core_text::{
+    CTFont, CTFontOrientation, CTFontSymbolicTraits, CTLine, kCTFontAttributeName,
+};
 use unicode_script::{Script, UnicodeScript};
 
 use super::{CellMetrics, FontBackend, FontConfig, GlyphKind, RasterOutput, Resolved, Style};
 
 /// 合成斜体的错切：x' = x + tan(12°) * y
-const ITALIC_SKEW: CGAffineTransform = CGAffineTransform { a: 1.0, b: 0.0, c: 0.2126, d: 1.0, tx: 0.0, ty: 0.0 };
+const ITALIC_SKEW: CGAffineTransform = CGAffineTransform {
+    a: 1.0,
+    b: 0.0,
+    c: 0.2126,
+    d: 1.0,
+    tx: 0.0,
+    ty: 0.0,
+};
 /// 彩色字形缩放后占目标框的比例（与 render-proto 一致）
 const COLOR_FILL: f64 = 0.96;
 
@@ -57,8 +72,15 @@ impl fmt::Debug for Face {
 impl Face {
     fn new(font: CFRetained<CTFont>, synthetic_bold: bool, synthetic_italic: bool) -> Face {
         let name = unsafe { font.post_script_name() }.to_string();
-        let color = unsafe { font.symbolic_traits() }.contains(CTFontSymbolicTraits::TraitColorGlyphs);
-        Face(Arc::new(FaceInner { font, name, synthetic_bold, synthetic_italic, color }))
+        let color =
+            unsafe { font.symbolic_traits() }.contains(CTFontSymbolicTraits::TraitColorGlyphs);
+        Face(Arc::new(FaceInner {
+            font,
+            name,
+            synthetic_bold,
+            synthetic_italic,
+            color,
+        }))
     }
 
     /// 按样式取字体族里的真实字重和斜体，没有就合成
@@ -114,20 +136,41 @@ impl CoreTextFonts {
         if !(font_px.is_finite() && font_px > 0.0) {
             bail!("字号无效: {} pt × {scale_factor}", cfg.size_pt);
         }
-        let base = unsafe { CTFont::with_name(&CFString::from_str(&cfg.family), font_px as CGFloat, ptr::null()) };
+        let base = unsafe {
+            CTFont::with_name(
+                &CFString::from_str(&cfg.family),
+                font_px as CGFloat,
+                ptr::null(),
+            )
+        };
         let family = unsafe { base.family_name() }.to_string();
         if !family.eq_ignore_ascii_case(&cfg.family) {
             // CoreText 找不到字体时会静默换成别的字体
             log::warn!("没有找到字体 {:?}，CoreText 换成了 {family:?}", cfg.family);
         }
-        let primary = [Style::REGULAR, Style::BOLD, Style::ITALIC, Style::BOLD_ITALIC].map(|s| Face::styled(&base, s));
+        let primary = [
+            Style::REGULAR,
+            Style::BOLD,
+            Style::ITALIC,
+            Style::BOLD_ITALIC,
+        ]
+        .map(|s| Face::styled(&base, s));
         let metrics = compute_metrics(&base, font_px).context("计算主字体度量")?;
-        log::info!("主字体 {} {font_px}px → cell {}x{} baseline {}", primary[0].name(), metrics.cell_w, metrics.cell_h, metrics.baseline);
+        log::info!(
+            "主字体 {} {font_px}px → cell {}x{} baseline {}",
+            primary[0].name(),
+            metrics.cell_w,
+            metrics.cell_h,
+            metrics.baseline
+        );
         Ok(CoreTextFonts {
             primary,
             metrics,
             thicken: cfg.thicken,
-            state: Mutex::new(ResolveState { language: cfg.language.as_deref().map(CFString::from_str), by_script: HashMap::new() }),
+            state: Mutex::new(ResolveState {
+                language: cfg.language.as_deref().map(CFString::from_str),
+                by_script: HashMap::new(),
+            }),
         })
     }
 }
@@ -144,7 +187,10 @@ impl FontBackend for CoreTextFonts {
         if has_glyphs(&primary.0.font, text) {
             return resolved(primary.clone());
         }
-        let script = text.chars().map(|c| c.script()).find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown));
+        let script = text
+            .chars()
+            .map(|c| c.script())
+            .find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown));
         let mut st = self.state.lock().unwrap();
         if let Some(script) = script
             && let Some(face) = st.by_script.get(&(script, style))
@@ -154,8 +200,16 @@ impl FontBackend for CoreTextFonts {
         }
         // 用常规样式的主字体做回退，让 cascade 按常规字重选，再按样式取字重或合成
         let s = CFString::from_str(text);
-        let range = CFRange { location: 0, length: utf16_len(text) as CFIndex };
-        let fallback = unsafe { self.primary[0].0.font.for_string_with_language(&s, range, st.language.as_deref()) };
+        let range = CFRange {
+            location: 0,
+            length: utf16_len(text) as CFIndex,
+        };
+        let fallback = unsafe {
+            self.primary[0]
+                .0
+                .font
+                .for_string_with_language(&s, range, st.language.as_deref())
+        };
         let face = Face::styled(&fallback, style);
         if let Some(script) = script {
             st.by_script.insert((script, style), face.clone());
@@ -174,18 +228,40 @@ impl FontBackend for CoreTextFonts {
 }
 
 fn resolved(face: Face) -> Resolved<Face> {
-    let kind = if face.0.color { GlyphKind::Color } else { GlyphKind::Mask };
+    let kind = if face.0.color {
+        GlyphKind::Color
+    } else {
+        GlyphKind::Mask
+    };
     Resolved { face, kind }
 }
 
 impl CoreTextFonts {
     fn raster_mask(&self, face: &FaceInner, text: &str, span_px: f64) -> RasterOutput {
-        let Some(shape) = Shape::new(&face.font, text) else { return RasterOutput::default() };
-        let stroke = if face.synthetic_bold { (self.metrics.font_px as f64 / 24.0).max(1.0) } else { 0.0 };
-        let Some(bx) = PixelBox::around(shape.bounds(&face.font), 1.0 + stroke) else { return RasterOutput::default() };
+        let Some(shape) = Shape::new(&face.font, text) else {
+            return RasterOutput::default();
+        };
+        let stroke = if face.synthetic_bold {
+            (self.metrics.font_px as f64 / 24.0).max(1.0)
+        } else {
+            0.0
+        };
+        let Some(bx) = PixelBox::around(shape.bounds(&face.font), 1.0 + stroke) else {
+            return RasterOutput::default();
+        };
         let mut pixels = vec![0u8; bx.w * bx.h];
         let info = CGImageAlphaInfo::Only.0;
-        let Some(ctx) = (unsafe { CGBitmapContextCreate(pixels.as_mut_ptr() as *mut c_void, bx.w, bx.h, 8, bx.w, None, info) }) else {
+        let Some(ctx) = (unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr() as *mut c_void,
+                bx.w,
+                bx.h,
+                8,
+                bx.w,
+                None,
+                info,
+            )
+        }) else {
             log::warn!("CGBitmapContextCreate 失败: {}x{}", bx.w, bx.h);
             return RasterOutput::default();
         };
@@ -197,22 +273,38 @@ impl CoreTextFonts {
             CGContext::set_text_drawing_mode(Some(&ctx), CGTextDrawingMode::FillStroke);
             CGContext::set_line_width(Some(&ctx), stroke);
         }
-        shape.draw(&face.font, &ctx, CGPoint { x: -bx.x0, y: -bx.y0 });
+        shape.draw(
+            &face.font,
+            &ctx,
+            CGPoint {
+                x: -bx.x0,
+                y: -bx.y0,
+            },
+        );
         drop(ctx);
         // 回退字体的 advance 与格宽不一致时（例如 CJK 字体 1em < 2 格）水平居中
         let advance = shape.advance(&face.font);
-        let pen_x = if (advance - span_px).abs() > 0.5 { ((span_px - advance) / 2.0).round() } else { 0.0 };
+        let pen_x = if (advance - span_px).abs() > 0.5 {
+            ((span_px - advance) / 2.0).round()
+        } else {
+            0.0
+        };
         RasterOutput {
             kind: Some(GlyphKind::Mask),
             width: bx.w as u16,
             height: bx.h as u16,
-            offset: [(pen_x + bx.x0) as i16, (self.metrics.baseline as f64 - bx.y1) as i16],
+            offset: [
+                (pen_x + bx.x0) as i16,
+                (self.metrics.baseline as f64 - bx.y1) as i16,
+            ],
             pixels,
         }
     }
 
     fn raster_color(&self, face: &FaceInner, text: &str, span_px: f64) -> RasterOutput {
-        let Some(shape) = Shape::new(&face.font, text) else { return RasterOutput::default() };
+        let Some(shape) = Shape::new(&face.font, text) else {
+            return RasterOutput::default();
+        };
         let b = shape.bounds(&face.font);
         if CGRectIsNull(b) || b.size.width <= 0.0 || b.size.height <= 0.0 {
             return RasterOutput::default();
@@ -222,24 +314,48 @@ impl CoreTextFonts {
         let k = (span_px / b.size.width).min(cell_h / b.size.height) * COLOR_FILL;
         let size = unsafe { face.font.size() } * k;
         let font = unsafe { face.font.copy_with_attributes(size, ptr::null(), None) };
-        let Some(shape) = Shape::new(&font, text) else { return RasterOutput::default() };
-        let Some(bx) = PixelBox::around(shape.bounds(&font), 1.0) else { return RasterOutput::default() };
+        let Some(shape) = Shape::new(&font, text) else {
+            return RasterOutput::default();
+        };
+        let Some(bx) = PixelBox::around(shape.bounds(&font), 1.0) else {
+            return RasterOutput::default();
+        };
         let mut pixels = vec![0u8; bx.w * bx.h * 4];
         let space = CGColorSpace::new_device_rgb();
         // PremultipliedLast + 默认字节序 = 内存里依次是 R G B A，已预乘
         let info = CGImageAlphaInfo::PremultipliedLast.0;
-        let Some(ctx) = (unsafe { CGBitmapContextCreate(pixels.as_mut_ptr() as *mut c_void, bx.w, bx.h, 8, bx.w * 4, space.as_deref(), info) }) else {
+        let Some(ctx) = (unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr() as *mut c_void,
+                bx.w,
+                bx.h,
+                8,
+                bx.w * 4,
+                space.as_deref(),
+                info,
+            )
+        }) else {
             log::warn!("CGBitmapContextCreate(RGBA) 失败: {}x{}", bx.w, bx.h);
             return RasterOutput::default();
         };
         CGContext::set_should_antialias(Some(&ctx), true);
-        shape.draw(&font, &ctx, CGPoint { x: -bx.x0, y: -bx.y0 });
+        shape.draw(
+            &font,
+            &ctx,
+            CGPoint {
+                x: -bx.x0,
+                y: -bx.y0,
+            },
+        );
         drop(ctx);
         RasterOutput {
             kind: Some(GlyphKind::Color),
             width: bx.w as u16,
             height: bx.h as u16,
-            offset: [((span_px - bx.w as f64) / 2.0).round() as i16, ((cell_h - bx.h as f64) / 2.0).round() as i16],
+            offset: [
+                ((span_px - bx.w as f64) / 2.0).round() as i16,
+                ((cell_h - bx.h as f64) / 2.0).round() as i16,
+            ],
             pixels,
         }
     }
@@ -259,7 +375,13 @@ impl Shape {
         }
         if text.chars().nth(1).is_none() {
             let mut glyphs = [0 as CGGlyph; 2];
-            let ok = unsafe { font.glyphs_for_characters(NonNull::new(chars.as_mut_ptr())?, NonNull::new(glyphs.as_mut_ptr())?, chars.len() as CFIndex) };
+            let ok = unsafe {
+                font.glyphs_for_characters(
+                    NonNull::new(chars.as_mut_ptr())?,
+                    NonNull::new(glyphs.as_mut_ptr())?,
+                    chars.len() as CFIndex,
+                )
+            };
             if ok {
                 return Some(Shape::Glyph(glyphs[0]));
             }
@@ -268,27 +390,47 @@ impl Shape {
         let key: &CFString = unsafe { kCTFontAttributeName };
         let attrs = CFDictionary::<CFString, CFType>::from_slices(&[key], &[font.as_ref()]);
         let attributed = unsafe { CFAttributedString::new(None, Some(&s), Some(attrs.as_ref())) }?;
-        Some(Shape::Line(unsafe { CTLine::with_attributed_string(&attributed) }))
+        Some(Shape::Line(unsafe {
+            CTLine::with_attributed_string(&attributed)
+        }))
     }
 
     /// 字形图像的包围盒，坐标系原点在笔位置、y 向上
     fn bounds(&self, font: &CTFont) -> CGRect {
         match self {
-            Shape::Glyph(g) => unsafe { font.bounding_rects_for_glyphs(CTFontOrientation::Horizontal, NonNull::from(g), ptr::null_mut(), 1) },
+            Shape::Glyph(g) => unsafe {
+                font.bounding_rects_for_glyphs(
+                    CTFontOrientation::Horizontal,
+                    NonNull::from(g),
+                    ptr::null_mut(),
+                    1,
+                )
+            },
             Shape::Line(line) => unsafe { line.image_bounds(None) },
         }
     }
 
     fn advance(&self, font: &CTFont) -> f64 {
         match self {
-            Shape::Glyph(g) => unsafe { font.advances_for_glyphs(CTFontOrientation::Horizontal, NonNull::from(g), ptr::null_mut(), 1) },
-            Shape::Line(line) => unsafe { line.typographic_bounds(ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) },
+            Shape::Glyph(g) => unsafe {
+                font.advances_for_glyphs(
+                    CTFontOrientation::Horizontal,
+                    NonNull::from(g),
+                    ptr::null_mut(),
+                    1,
+                )
+            },
+            Shape::Line(line) => unsafe {
+                line.typographic_bounds(ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
+            },
         }
     }
 
     fn draw(&self, font: &CTFont, ctx: &CGContext, origin: CGPoint) {
         match self {
-            Shape::Glyph(g) => unsafe { font.draw_glyphs(NonNull::from(g), NonNull::from(&origin), 1, ctx) },
+            Shape::Glyph(g) => unsafe {
+                font.draw_glyphs(NonNull::from(g), NonNull::from(&origin), 1, ctx)
+            },
             Shape::Line(line) => {
                 CGContext::set_text_position(Some(ctx), origin.x, origin.y);
                 unsafe { line.draw(ctx) };
@@ -315,7 +457,13 @@ impl PixelBox {
         let y0 = (b.origin.y - pad).floor();
         let x1 = (b.origin.x + b.size.width + pad).ceil();
         let y1 = (b.origin.y + b.size.height + pad).ceil();
-        Some(PixelBox { x0, y0, y1, w: (x1 - x0) as usize, h: (y1 - y0) as usize })
+        Some(PixelBox {
+            x0,
+            y0,
+            y1,
+            w: (x1 - x0) as usize,
+            h: (y1 - y0) as usize,
+        })
     }
 }
 
@@ -327,13 +475,27 @@ fn utf16_len(text: &str) -> usize {
 fn has_glyphs(font: &CTFont, text: &str) -> bool {
     let mut chars: Vec<u16> = text.encode_utf16().collect();
     let mut glyphs = vec![0 as CGGlyph; chars.len()];
-    let (Some(c), Some(g)) = (NonNull::new(chars.as_mut_ptr()), NonNull::new(glyphs.as_mut_ptr())) else { return false };
+    let (Some(c), Some(g)) = (
+        NonNull::new(chars.as_mut_ptr()),
+        NonNull::new(glyphs.as_mut_ptr()),
+    ) else {
+        return false;
+    };
     unsafe { font.glyphs_for_characters(c, g, chars.len() as CFIndex) }
 }
 
 fn compute_metrics(font: &CTFont, font_px: f32) -> anyhow::Result<CellMetrics> {
-    let Some(Shape::Glyph(m)) = Shape::new(font, "M") else { bail!("主字体没有 'M'") };
-    let advance = unsafe { font.advances_for_glyphs(CTFontOrientation::Horizontal, NonNull::from(&m), ptr::null_mut(), 1) };
+    let Some(Shape::Glyph(m)) = Shape::new(font, "M") else {
+        bail!("主字体没有 'M'")
+    };
+    let advance = unsafe {
+        font.advances_for_glyphs(
+            CTFontOrientation::Horizontal,
+            NonNull::from(&m),
+            ptr::null_mut(),
+            1,
+        )
+    };
     unsafe {
         Ok(CellMetrics::from_font(
             font_px,
@@ -354,11 +516,21 @@ mod tests {
     use super::*;
 
     fn fonts(thicken: bool) -> CoreTextFonts {
-        let cfg = FontConfig { family: "Menlo".into(), size_pt: 14.0, language: Some("zh-Hans".into()), thicken };
+        let cfg = FontConfig {
+            family: "Menlo".into(),
+            size_pt: 14.0,
+            language: Some("zh-Hans".into()),
+            thicken,
+        };
         CoreTextFonts::new(&cfg, 2.0).unwrap()
     }
 
-    fn raster(f: &CoreTextFonts, text: &str, style: Style, span: u8) -> (Resolved<Face>, RasterOutput) {
+    fn raster(
+        f: &CoreTextFonts,
+        text: &str,
+        style: Style,
+        span: u8,
+    ) -> (Resolved<Face>, RasterOutput) {
         let r = f.resolve(text, style);
         let out = f.rasterize(text, &r, span);
         (r, out)
@@ -374,7 +546,9 @@ mod tests {
         let m = fonts(false).metrics();
         assert_eq!((m.cell_w, m.cell_h), (17, 33));
         assert!(m.baseline > 0 && m.baseline < m.cell_h);
-        assert!(m.underline_pos >= m.baseline && m.underline_pos + m.underline_thickness <= m.cell_h);
+        assert!(
+            m.underline_pos >= m.baseline && m.underline_pos + m.underline_thickness <= m.cell_h
+        );
     }
 
     #[test]
@@ -412,7 +586,10 @@ mod tests {
     #[test]
     fn han_bold_uses_real_weight_and_italic_is_synthetic() {
         let f = fonts(false);
-        assert_eq!(f.resolve("中", Style::BOLD).face.name(), "PingFangSC-Semibold");
+        assert_eq!(
+            f.resolve("中", Style::BOLD).face.name(),
+            "PingFangSC-Semibold"
+        );
         let it = f.resolve("中", Style::ITALIC).face;
         assert!(it.0.synthetic_italic, "PingFang 没有斜体，应当合成: {it:?}");
         let (_, regular) = raster(&f, "中", Style::REGULAR, 2);
@@ -435,7 +612,12 @@ mod tests {
         let (r, out) = raster(&f, "👨\u{200d}👩\u{200d}👧", Style::REGULAR, 2);
         assert_eq!(r.kind, GlyphKind::Color);
         assert_eq!(out.kind, Some(GlyphKind::Color));
-        assert!(out.width as u32 <= 2 * m.cell_w as u32 + 2 && out.height <= m.cell_h + 2, "{}x{}", out.width, out.height);
+        assert!(
+            out.width as u32 <= 2 * m.cell_w as u32 + 2 && out.height <= m.cell_h + 2,
+            "{}x{}",
+            out.width,
+            out.height
+        );
         // 一家三口要占满大部分宽度；如果被拆成三个字形分别画，会是一个人那么窄或者超出
         assert!(out.width as u32 >= m.cell_w as u32, "宽度 {}", out.width);
     }
@@ -470,16 +652,26 @@ mod tests {
     #[test]
     fn concurrent_rasterize_matches_single_thread() {
         let f = Arc::new(fonts(false));
-        let texts: Vec<String> = (0x4E00u32..0x4E00 + 400).filter_map(char::from_u32).map(String::from).collect();
+        let texts: Vec<String> = (0x4E00u32..0x4E00 + 400)
+            .filter_map(char::from_u32)
+            .map(String::from)
+            .collect();
         let resolved: Vec<_> = texts.iter().map(|t| f.resolve(t, Style::REGULAR)).collect();
-        let expected: Vec<Vec<u8>> = texts.iter().zip(&resolved).map(|(t, r)| f.rasterize(t, r, 2).pixels).collect();
+        let expected: Vec<Vec<u8>> = texts
+            .iter()
+            .zip(&resolved)
+            .map(|(t, r)| f.rasterize(t, r, 2).pixels)
+            .collect();
         let jobs = Arc::new((texts, resolved));
         let handles: Vec<_> = (0..4)
             .map(|k| {
                 let (f, jobs) = (f.clone(), jobs.clone());
                 std::thread::spawn(move || {
                     let (texts, resolved) = &*jobs;
-                    (k..texts.len()).step_by(4).map(|i| (i, f.rasterize(&texts[i], &resolved[i], 2).pixels)).collect::<Vec<_>>()
+                    (k..texts.len())
+                        .step_by(4)
+                        .map(|i| (i, f.rasterize(&texts[i], &resolved[i], 2).pixels))
+                        .collect::<Vec<_>>()
                 })
             })
             .collect();

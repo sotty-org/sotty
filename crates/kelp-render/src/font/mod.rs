@@ -23,7 +23,12 @@ pub struct FontConfig {
 
 impl Default for FontConfig {
     fn default() -> Self {
-        FontConfig { family: "Menlo".into(), size_pt: 13.0, language: None, thicken: false }
+        FontConfig {
+            family: "Menlo".into(),
+            size_pt: 13.0,
+            language: None,
+            thicken: false,
+        }
     }
 }
 
