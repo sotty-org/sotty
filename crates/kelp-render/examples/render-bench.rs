@@ -4,6 +4,11 @@
 //!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line|scroll [--secs 4]
 //!   render-bench cold --kind cjk|emoji|sym [--cols 200 --rows 50 --font-size 12 --offscreen 2800x1400]
 //!   render-bench startup
+//!   render-bench lock [--cols 200 --rows 50 --offscreen 2800x1400] [--mb 64]
+//!
+//! `lock`：真实的 PTY 线程（kelp-term）+ kelp-vt 内核，子进程 `cat` 一个带颜色的大文件；主线程按
+//! 120 Hz 拿内核锁、取快照、离屏画一帧，记录拿锁的等待时间（§9 内核锁争用）。同一次运行里先跑一轮
+//! 主线程不取快照的基线，比较两轮的吞吐量。
 //!
 //! 内容生成与原型相同：xorshift64* 同一个种子，ASCII 随机字符、随机 truecolor 前景、背景取 1/3 亮度、随机粗斜体。
 
@@ -24,6 +29,7 @@ struct Args {
     mode: String,
     kind: String,
     secs: f32,
+    mb: usize,
 }
 
 fn args() -> Args {
@@ -36,6 +42,7 @@ fn args() -> Args {
         mode: "full".into(),
         kind: "cjk".into(),
         secs: 4.0,
+        mb: 64,
     };
     let mut it = std::env::args().skip(1);
     a.cmd = it.next().unwrap_or_else(|| "steady".into());
@@ -48,6 +55,7 @@ fn args() -> Args {
             "--secs" => a.secs = v().parse().unwrap(),
             "--mode" => a.mode = v(),
             "--kind" => a.kind = v(),
+            "--mb" => a.mb = v().parse().unwrap(),
             "--offscreen" => {
                 let s = v();
                 let (w, h) = s.split_once('x').expect("--offscreen WxH");
@@ -342,6 +350,156 @@ fn main() {
         "steady" => steady(&a),
         "cold" => cold(&a),
         "startup" => startup(&a, t_main),
+        "lock" => lock(&a),
         other => panic!("未知命令 {other}"),
     }
+}
+
+/// 带颜色的日志式文本，大约 `mb` MB：每行一个序号、一段彩色的级别、一段 ASCII 和一点中文
+fn write_log(path: &std::path::Path, mb: usize) {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let words = [
+        "render", "kernel", "glyph", "atlas", "snapshot", "damage", "pty", "中文", "日志",
+    ];
+    let mut written = 0;
+    let mut n = 0u64;
+    while written < mb << 20 {
+        n += 1;
+        let color = 31 + (rng.next() % 6);
+        let mut line = format!("{n:>8} \x1b[{color}mINFO\x1b[0m ");
+        for _ in 0..12 {
+            line.push_str(words[(rng.next() % words.len() as u64) as usize]);
+            line.push(' ');
+        }
+        line.push('\n');
+        written += line.len();
+        f.write_all(line.as_bytes()).unwrap();
+    }
+}
+
+struct LockListener(Arc<std::sync::atomic::AtomicBool>);
+
+impl kelp_term::io::PtyListener for LockListener {
+    fn wakeup(&self) {}
+    fn events(&self, _: Vec<kelp_core::TermEvent>) {}
+    fn child_exit(&self, _: Option<std::process::ExitStatus>) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+type Shared = Arc<kelp_term::sync::FairMutex<Box<dyn kelp_core::TerminalCore>>>;
+
+/// 起一个 kelp-vt 内核和 PTY 线程，子进程 `cat path`
+fn spawn_cat(
+    grid: kelp_core::GridSize,
+    path: &std::path::Path,
+) -> (Shared, Arc<std::sync::atomic::AtomicBool>) {
+    use kelp_term::pty;
+    let config = kelp_core::TermConfig {
+        size: grid,
+        scrollback_bytes: 8 << 20,
+        palette: kelp_core::Palette::xterm(),
+        identity: kelp_core::Identity {
+            name: "Kelp".into(),
+            version: "0.1.0".into(),
+        },
+        clipboard: kelp_core::ClipboardPolicy::default(),
+        sync_timeout: Duration::from_millis(150),
+    };
+    let core: Box<dyn kelp_core::TerminalCore> = Box::new(kelp_vt::Terminal::new(config));
+    let shared: Shared = Arc::new(kelp_term::sync::FairMutex::new(core));
+    let options = pty::Options {
+        shell: Some(pty::Shell::new(
+            "/bin/cat".into(),
+            vec![path.display().to_string()],
+        )),
+        working_directory: None,
+        drain_on_exit: true,
+        env: Default::default(),
+    };
+    let size = pty::PtySize {
+        num_lines: grid.rows,
+        num_cols: grid.cols,
+        cell_width: grid.cell_width_px,
+        cell_height: grid.cell_height_px,
+    };
+    let p = pty::new(&options, size).expect("pty");
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (_sender, _thread) =
+        kelp_term::io::spawn(p, shared.clone(), LockListener(done.clone()), true)
+            .expect("pty 线程");
+    (shared, done)
+}
+
+fn lock(a: &Args) {
+    use std::sync::atomic::Ordering;
+    let path = std::env::temp_dir().join(format!("kelp-lock-bench-{}mb.log", a.mb));
+    if std::fs::metadata(&path)
+        .map(|m| m.len() < (a.mb as u64) << 20)
+        .unwrap_or(true)
+    {
+        write_log(&path, a.mb);
+    }
+    let bytes = std::fs::metadata(&path).unwrap().len() as f64;
+    let ctx = GpuContext::new().expect("gpu");
+    let mut r = renderer(a, ctx);
+    let mut grid = r.grid_size();
+    grid.cols = a.cols;
+    grid.rows = a.rows;
+
+    // 基线：主线程不碰内核，只等 cat 结束
+    let t = Instant::now();
+    let (_core, done) = spawn_cat(grid, &path);
+    while !done.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let base_secs = t.elapsed().as_secs_f64();
+
+    // 正常出帧：120 Hz 拿锁、取快照、画一帧
+    let (core, done) = spawn_cat(grid, &path);
+    let mut snap = RenderSnapshot::default();
+    let mut pane = PaneView::default();
+    let period = Duration::from_micros(8333);
+    let (mut wait, mut snapshot, mut draw) = (Vec::new(), Vec::new(), Vec::new());
+    let t = Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        let tick = Instant::now();
+        let t0 = Instant::now();
+        {
+            let mut k = core.lock();
+            wait.push(ms(t0.elapsed()));
+            let t1 = Instant::now();
+            k.snapshot(&mut snap);
+            snapshot.push(ms(t1.elapsed()));
+        }
+        let t2 = Instant::now();
+        let _ = r.render(&mut pane, &mut snap);
+        snap.damage.clear();
+        draw.push(ms(t2.elapsed()));
+        if let Some(rest) = period.checked_sub(tick.elapsed()) {
+            std::thread::sleep(rest);
+        }
+    }
+    let run_secs = t.elapsed().as_secs_f64();
+    let frames = wait.len();
+    let max = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max);
+    let wait_max = max(&wait);
+    println!(
+        "JSON {{\"cmd\":\"lock\",\"cols\":{},\"rows\":{},\"mb\":{:.1},\"frames\":{},\"lock_wait_p50\":{:.3},\"lock_wait_p99\":{:.3},\"lock_wait_max\":{:.3},\"snapshot_p50\":{:.3},\"snapshot_p99\":{:.3},\"draw_p50\":{:.3},\"draw_p99\":{:.3},\"base_mb_s\":{:.1},\"run_mb_s\":{:.1}}}",
+        a.cols,
+        a.rows,
+        bytes / 1048576.0,
+        frames,
+        pct(&mut wait, 0.5),
+        pct(&mut wait, 0.99),
+        wait_max,
+        pct(&mut snapshot, 0.5),
+        pct(&mut snapshot, 0.99),
+        pct(&mut draw, 0.5),
+        pct(&mut draw, 0.99),
+        bytes / 1048576.0 / base_secs,
+        bytes / 1048576.0 / run_secs,
+    );
 }
