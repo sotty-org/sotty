@@ -208,6 +208,8 @@ titlebar = "native"         # native（§2.3 的 A）| compact（B，40 pt）—
 
 键名风格：【事实】kelp-aa 现有的键（`[font]` 下的 `family`、`size`、`fallback`）都是单个单词，还没有多词键的先例；`RawConfig` 直接用 serde 按字段名反序列化，没有 `rename_all`。所以多词键用 **snake_case**（`tab_position`），和 Rust 字段名一致，不用加 rename。全文件统一用这一种。枚举值用小写单词。
 
+【待定】键名风格还没最终确定。【事实】Otty 的 config.toml 用的是 Ghostty 那套扁平的 kebab-case 键名（`font-family`、`palette-0`），用户问过能不能从 Otty、Ghostty 导入配置。最终风格等调研的"配置导入和互通"一节出来，由 orchestrator 和用户确认；在那之前，新键照现有的 snake_case 写。
+
 ## 6. kelp-platform 新增的 API
 
 都放在新文件 `src/macos/window.rs` 里，入参和现有函数一样，是 winit 给的 `ns_view`，内部用 `view.window()` 取 NSWindow。平台无关的类型放在 `src/window.rs`，以后 Windows/Linux 实现同一组函数。
@@ -291,3 +293,10 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 - UI 颜色 token 的增减要先找 kelp-31。
 
 ## 9. 配置文件扩展和热重载（待补）
+
+已知要写进来的事：
+
+- 【事实】字体现在只在创建 Renderer、改字号或改 scale 时重建。热重载要换 family 或 fallback，需要 kelp-31 加 `set_font` 接口（kelp-aa 交接）。字体回退已在 main 9fe19ac。
+- 【事实】`reload_fonts` 不重建 `UiTextSystem`，所以热重载后 UI 文字不会更新。kelp-31 会在对齐 `set_font` 时一起解决（orchestrator 2026-10-20）。
+- `Config` 实现了 `PartialEq`。热重载的流程是：文件变化 → 重新 `load` → 发 `UserEvent` → 比较新旧配置，按差异重建字体、换调色板或者重算 chrome。
+- 配置导入和互通（Otty、Ghostty）：等调研出来。
