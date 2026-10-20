@@ -5,6 +5,7 @@
 //!
 //! **同一个目录里的 `<pid>.<hash>.key` 是凭据，绝不读取**：这里只会打开 `<pid>.json`。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::AgentState;
@@ -35,13 +36,27 @@ pub fn default_dir() -> Option<PathBuf> {
 /// 文件很小（几百字节）。超过 64 KiB 就不是我们认识的格式，不读。
 const MAX_BYTES: u64 = 64 * 1024;
 
+/// 只打开一次，检查和读取都对着同一个 fd：
+/// - `O_NOFOLLOW`：`<pid>.json` 是符号链接（比如指向旁边的 `.key`）时打开失败；
+/// - `O_NONBLOCK`：它是 FIFO 时 open 不会卡住探测线程；
+/// - 对 fd 做 fstat，不是普通文件就不读；读的时候最多读上限加一个字节，读到超限就不认，
+///   检查和读取之间文件被换掉、变大都不怕。
 pub fn read(sessions_dir: &Path, pid: u32) -> Option<ClaudeSession> {
-    let path = path_for(sessions_dir, pid);
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path_for(sessions_dir, pid))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
-    parse(&std::fs::read(&path).ok()?, pid)
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    parse(&bytes, pid)
 }
 
 /// 解析文件内容。`pid` 字段和请求的 pid 对不上时（文件是别的进程的）不认。
@@ -113,5 +128,39 @@ mod tests {
         )
         .unwrap();
         assert!(read(tmp.path(), 7).is_none());
+    }
+
+    /// 审查发现的 bug：之前 metadata 和 read 都跟随符号链接，把 `<pid>.json` 做成指向
+    /// `.key` 的链接，key 文件就会被读进来。
+    #[test]
+    fn a_symlink_to_the_key_file_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("4242.abcdef.key");
+        // 内容故意写成能解析的 JSON：只要被读到，read 就会返回 Some。
+        std::fs::write(
+            &key,
+            br#"{"pid":4242,"status":"idle","peerToken":"secret"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&key, tmp.path().join("4242.json")).unwrap();
+        assert!(read(tmp.path(), 4242).is_none());
+    }
+
+    /// 审查发现的 bug：`<pid>.json` 是 FIFO 时，之前的 fs::read 会在 open 上永久阻塞探测线程。
+    #[test]
+    fn a_fifo_does_not_block_the_probe_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("4242.json");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let dir = tmp.path().to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read(&dir, 4242));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("read returned instead of blocking on the FIFO");
+        assert!(got.is_none());
     }
 }

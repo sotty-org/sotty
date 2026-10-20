@@ -76,18 +76,30 @@ fn notification(payload: &Value) -> Option<Option<AgentState>> {
     Some(Some(state))
 }
 
-/// Stop 的 `background_tasks` 里还有没结束的任务。字段格式没有文档，宽松地判断：
-/// 列表非空，并且有任务没标明已结束（completed / done / failed / stopped）。
+/// Stop 的 `background_tasks` 里还有没结束的 **subagent**。只算 subagent：后台的 Bash 任务
+/// （dev server 之类）可以一直跑下去，算上它这一轮就永远到不了 done。
+///
+/// 字段格式没有文档【推断，待录制核实】：任务类型看 `type`、`kind`、`task_type` 里有没有
+/// "agent"；认不出类型的不算。subagent 没标明已结束（completed / done / failed / stopped /
+/// cancelled），包括没有 status 字段的，都算还在跑。
 fn background_work_running(payload: &Value) -> bool {
     let Some(tasks) = payload.get("background_tasks").and_then(Value::as_array) else {
         return false;
     };
-    tasks.iter().any(|task| {
+    tasks.iter().filter(|task| is_subagent(task)).any(|task| {
         let status = task.get("status").and_then(Value::as_str);
         !matches!(
             status,
             Some("completed" | "done" | "failed" | "stopped" | "cancelled")
         )
+    })
+}
+
+fn is_subagent(task: &Value) -> bool {
+    ["type", "kind", "task_type"].iter().any(|key| {
+        task.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.to_ascii_lowercase().contains("agent"))
     })
 }
 
@@ -145,15 +157,17 @@ mod tests {
 
     #[test]
     fn stop_with_running_subagents_is_not_done() {
-        let running = json!({"background_tasks": [{"id": "a", "status": "running"}]});
+        let running =
+            json!({"background_tasks": [{"id": "a", "type": "subagent", "status": "running"}]});
         assert_eq!(
             claude_state("Stop", running),
             Some(Some(AgentState::Working))
         );
-        let finished = json!({"background_tasks": [{"id": "a", "status": "completed"}]});
+        let finished =
+            json!({"background_tasks": [{"id": "a", "type": "subagent", "status": "completed"}]});
         assert_eq!(claude_state("Stop", finished), Some(Some(AgentState::Done)));
-        // 没有 status 字段时保守地当作还在跑。
-        let unknown = json!({"background_tasks": [{"id": "a"}]});
+        // subagent 没有 status 字段时保守地当作还在跑。
+        let unknown = json!({"background_tasks": [{"id": "a", "kind": "local_agent"}]});
         assert_eq!(
             claude_state("Stop", unknown),
             Some(Some(AgentState::Working))
@@ -162,6 +176,29 @@ mod tests {
             claude_state("Stop", json!({"background_tasks": []})),
             Some(Some(AgentState::Done))
         );
+    }
+
+    /// 审查发现的 bug：后台跑着 dev server 这类 Bash 任务（没有 status 字段，或者一直
+    /// running），之前 Stop 一律判成 working，这一轮永远出不了 done。
+    #[test]
+    fn background_shell_tasks_do_not_hold_off_done() {
+        for tasks in [
+            json!([{"id": "b1", "type": "bash", "command": "npm run dev"}]),
+            json!([{"id": "b1", "type": "shell", "status": "running"}]),
+            json!([{"id": "b1"}]),
+        ] {
+            assert_eq!(
+                claude_state("Stop", json!({ "background_tasks": tasks })),
+                Some(Some(AgentState::Done)),
+                "{tasks}"
+            );
+        }
+        // 和一个还在跑的 subagent 混在一起：subagent 说了算。
+        let mixed = json!({"background_tasks": [
+            {"id": "b1", "type": "bash", "status": "running"},
+            {"id": "a1", "type": "subagent", "status": "running"},
+        ]});
+        assert_eq!(claude_state("Stop", mixed), Some(Some(AgentState::Working)));
     }
 
     #[test]

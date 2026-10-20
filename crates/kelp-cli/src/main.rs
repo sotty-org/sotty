@@ -86,11 +86,73 @@ fn pane() -> Result<(PathBuf, Auth), String> {
     ))
 }
 
-/// hook 进程的父进程就是调用它的 agent（Claude Code、Codex）。
-fn parent_pid() -> Option<u32> {
-    u32::try_from(unsafe { libc::getppid() })
-        .ok()
-        .filter(|&pid| pid > 1)
+/// 调用这个 hook 的 agent（Claude Code、Codex）的 pid。
+///
+/// hook 命令是一条简单命令时，shell 直接 exec，父进程就是 agent；不是简单命令时
+/// （`kelp agent event … || true`），中间隔着 agent 每次新起的 sh。所以从父进程往上跳过
+/// shell，最多跳 [`MAX_SHELL_HOPS`] 层。只用父进程的话，这类 hook 的 pid 每次都不同，
+/// 全会被当成嵌套的 `claude -p` 丢掉。
+fn agent_pid() -> Option<u32> {
+    let parent = u32::try_from(unsafe { libc::getppid() }).ok()?;
+    agent_ancestor(parent, proc_parent_and_name).filter(|&pid| pid > 1)
+}
+
+const MAX_SHELL_HOPS: usize = 4;
+
+/// 从 `start` 往上找第一个不是 shell 的进程。`info` 给出一个进程的父进程和名字；查不到时
+/// 停在当前这一层。
+fn agent_ancestor(start: u32, info: impl Fn(u32) -> Option<(u32, String)>) -> Option<u32> {
+    let mut pid = start;
+    for _ in 0..MAX_SHELL_HOPS {
+        match info(pid) {
+            Some((parent, name)) if is_shell(&name) && parent > 1 => pid = parent,
+            _ => break,
+        }
+    }
+    Some(pid)
+}
+
+/// 登录 shell 的名字带 `-` 前缀（`-zsh`）。
+fn is_shell(name: &str) -> bool {
+    matches!(
+        name.trim_start_matches('-'),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn proc_parent_and_name(pid: u32) -> Option<(u32, String)> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            libc::c_int::try_from(pid).ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if got != size {
+        return None;
+    }
+    let comm: Vec<u8> = info
+        .pbi_comm
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    Some((info.pbi_ppid, String::from_utf8_lossy(&comm).into_owned()))
+}
+
+/// `/proc/<pid>/stat`：`pid (comm) state ppid …`，comm 里可能有空格和括号，按最后一个 `)` 切。
+#[cfg(not(target_os = "macos"))]
+fn proc_parent_and_name(pid: u32) -> Option<(u32, String)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (head, tail) = stat.rsplit_once(')')?;
+    let name = head.split_once('(')?.1.to_owned();
+    let ppid = tail.split_whitespace().nth(1)?.parse().ok()?;
+    Some((ppid, name))
 }
 
 fn agent_event(rest: &[&str]) -> Result<(), String> {
@@ -111,7 +173,7 @@ fn agent_event(rest: &[&str]) -> Result<(), String> {
         auth,
         agent: agent.to_owned(),
         event: event.to_owned(),
-        agent_pid: parent_pid(),
+        agent_pid: agent_pid(),
         payload,
     };
     kelp_ipc::notify(&socket, METHOD_AGENT_EVENT, &message)
@@ -127,7 +189,7 @@ fn agent_report(rest: &[&str]) -> Result<(), String> {
         state: state.to_owned(),
         kind: flag(rest, "--kind").map(str::to_owned),
         session_id: flag(rest, "--session-id").map(str::to_owned),
-        agent_pid: parent_pid(),
+        agent_pid: agent_pid(),
         msg: flag(rest, "--msg").map(str::to_owned),
     };
     kelp_ipc::notify(&socket, METHOD_AGENT_REPORT, &message)
@@ -217,4 +279,42 @@ fn read_stdin(limit: usize, deadline: Duration) -> Vec<u8> {
         }
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_shells_between_the_hook_and_the_agent() {
+        // 10 = claude，20 = 它为 hook 起的 sh，30 = 套了一层的 bash。
+        let table = |pid: u32| match pid {
+            10 => Some((1, "2.1.304".to_owned())),
+            20 => Some((10, "sh".to_owned())),
+            30 => Some((20, "-bash".to_owned())),
+            _ => None,
+        };
+        assert_eq!(
+            agent_ancestor(10, table),
+            Some(10),
+            "simple command: exec'd"
+        );
+        assert_eq!(agent_ancestor(20, table), Some(10));
+        assert_eq!(agent_ancestor(30, table), Some(10));
+        // 查不到父进程信息时停在当前这一层。
+        assert_eq!(agent_ancestor(99, table), Some(99));
+        // 一路都是 shell 时最多跳 MAX_SHELL_HOPS 层。
+        let shells = |pid: u32| Some((pid + 1, "zsh".to_owned()));
+        assert_eq!(
+            agent_ancestor(100, shells),
+            Some(100 + MAX_SHELL_HOPS as u32)
+        );
+    }
+
+    #[test]
+    fn reads_this_process_name_and_parent() {
+        let (parent, name) = proc_parent_and_name(std::process::id()).unwrap();
+        assert_eq!(parent, u32::try_from(unsafe { libc::getppid() }).unwrap());
+        assert!(!name.is_empty() && !is_shell(&name), "{name}");
+    }
 }

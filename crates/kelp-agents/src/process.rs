@@ -30,7 +30,8 @@ pub struct DetectedAgent {
 }
 
 /// 认出 agent。Claude：路径在 `…/claude/versions/<ver>` 下，或者文件名就是 `claude`。
-/// Codex：原生二进制文件名是 `codex`；也认 node 包装（argv 里有 `@openai/codex`）。
+/// Codex：原生二进制文件名是 `codex`；也认 node 包装（可执行文件是 node，argv 里有
+/// `@openai/codex`）。只看 argv 会把 `less …/@openai/codex/README.md` 也认成 Codex。
 pub fn classify(exe: &Path, argv: &[String]) -> Option<DetectedAgent> {
     let name = exe.file_name()?.to_str()?;
     let components: Vec<&str> = exe.iter().filter_map(|c| c.to_str()).collect();
@@ -40,7 +41,9 @@ pub fn classify(exe: &Path, argv: &[String]) -> Option<DetectedAgent> {
         .map(|w| w[2].to_owned());
     let kind = if claude_version.is_some() || name == "claude" {
         AgentKind::Claude
-    } else if name == "codex" || argv.iter().any(|a| a.contains("@openai/codex")) {
+    } else if name == "codex"
+        || (name == "node" && argv.iter().any(|a| a.contains("@openai/codex")))
+    {
         AgentKind::Codex
     } else {
         return None;
@@ -203,6 +206,16 @@ mod tests {
             &args(&["node", "/x/@openai/codex/bin/codex.js"]),
         );
         assert_eq!(wrapped.unwrap().kind, AgentKind::Codex);
+        // 审查发现的 bug：别的程序的参数里出现 @openai/codex 路径，不是 Codex。
+        for (exe, argv) in [
+            (
+                "/usr/bin/less",
+                ["less", "/x/node_modules/@openai/codex/README.md"],
+            ),
+            ("/usr/bin/vim", ["vim", "/x/@openai/codex/bin/codex.js"]),
+        ] {
+            assert!(classify(Path::new(exe), &args(&argv)).is_none(), "{exe}");
+        }
 
         // 敲的命令叫 claude 但实际是别的程序（alias 的反面）：只认路径。
         assert!(classify(Path::new("/bin/zsh"), &args(&["-zsh"])).is_none());

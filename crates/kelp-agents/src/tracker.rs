@@ -2,7 +2,11 @@
 //!
 //! 规则：
 //! - hook 和 OSC 7501 之间以**最近**的为准，这样 Claude 被 Esc 中断后（没有 hook，只有
-//!   OSC 的 idle）能回到空闲；但两者在 [`CONFLICT_WINDOW`] 之内先后到达时，以可信度高的 hook 为准。
+//!   OSC 的 idle）能回到空闲。OSC 紧跟在 hook 后面（[`CONFLICT_WINDOW`] 之内）到达时，先显示
+//!   hook 的，窗口过去以后 OSC 才生效，所以 [`PaneAgent::status`] 要传入当前时间，调用方在
+//!   [`PaneAgent::next_change`] 那一刻重画。
+//! - 一轮结束：hook 说 done 或 error，之后的 OSC idle/done/error 说的是同一件事，不覆盖它
+//!   （否则 done 的未读提醒和 error 的原因会丢）。
 //! - 进程表和会话文件只说 busy/idle，只在这个会话还没有任何 hook 或 OSC 信号时才用。
 //! - agent 退出、shell 重新显示提示符（OSC 133;A）时，丢掉 working、blocked 和 idle，保留 done
 //!   和 error（OSC 7501 规范的要求）。
@@ -17,7 +21,7 @@ use crate::process::DetectedAgent;
 use crate::sessions_file::ClaudeSession;
 use crate::{AgentKind, AgentState, Signal, Source};
 
-/// 两路信号先后到达的间隔小于它时，算同一次状态变化，以可信度高的为准。
+/// OSC 在 hook 之后这么久之内到达时，算同一次状态变化，先以可信度高的 hook 为准。
 pub const CONFLICT_WINDOW: Duration = Duration::from_secs(1);
 
 /// tab 上要显示的东西。
@@ -142,9 +146,9 @@ impl PaneAgent {
         self.agent_exited();
     }
 
-    /// 现在该显示什么；没有 agent 或没有状态时是 `None`。
-    pub fn status(&self) -> Option<Status> {
-        let signal = self.chosen()?;
+    /// `now` 时该显示什么；没有 agent 或没有状态时是 `None`。
+    pub fn status(&self, now: Instant) -> Option<Status> {
+        let signal = self.chosen(now)?;
         Some(Status {
             agent: self.agent.clone(),
             state: signal.state.clone()?,
@@ -156,19 +160,32 @@ impl PaneAgent {
         })
     }
 
-    fn chosen(&self) -> Option<&Signal> {
-        let live = |source: Source| {
-            self.signals[source as usize]
-                .as_ref()
-                .filter(|s| s.state.is_some())
-        };
-        let hook = live(Source::Hook);
-        let osc = live(Source::Osc);
-        match (hook, osc) {
-            (None, None) => live(Source::Process),
+    /// 不来新信号、只是时间往前走，[`status`](Self::status) 的结果也会变的那个时刻：
+    /// 紧跟在 hook 后面的 OSC 在窗口结束时生效。调用方到时重画。
+    pub fn next_change(&self, now: Instant) -> Option<Instant> {
+        let (hook, osc) = (self.live(Source::Hook)?, self.live(Source::Osc)?);
+        let at = hook.at + CONFLICT_WINDOW;
+        (osc.at > hook.at && !same_turn_end(hook, osc) && at > now).then_some(at)
+    }
+
+    fn live(&self, source: Source) -> Option<&Signal> {
+        self.signals[source as usize]
+            .as_ref()
+            .filter(|s| s.state.is_some())
+    }
+
+    fn chosen(&self, now: Instant) -> Option<&Signal> {
+        match (self.live(Source::Hook), self.live(Source::Osc)) {
+            (None, None) => self.live(Source::Process),
             (Some(s), None) | (None, Some(s)) => Some(s),
-            // 两路都有：OSC 明显更新时用 OSC，否则用 hook。
-            (Some(h), Some(o)) => Some(if o.at > h.at + CONFLICT_WINDOW { o } else { h }),
+            // 两路都有：OSC 更新、并且 hook 之后的窗口已经过去，才用 OSC。
+            (Some(h), Some(o)) => Some(
+                if o.at > h.at && !same_turn_end(h, o) && now >= h.at + CONFLICT_WINDOW {
+                    o
+                } else {
+                    h
+                },
+            ),
         }
     }
 
@@ -200,9 +217,12 @@ impl PaneAgent {
     }
 
     /// agent 不在了：working、blocked、idle 不再成立，done 和 error 留着给用户看。
+    /// session id 一定清掉：下一个 agent 是新会话，没配 SessionStart hook 时，留着旧 id
+    /// 会让它的 hook 全被当成嵌套调用。
     fn agent_exited(&mut self) {
         self.pid = None;
         self.bypass = false;
+        self.session_id = None;
         for signal in self.signals.iter_mut().flatten() {
             if matches!(
                 signal.state,
@@ -213,9 +233,17 @@ impl PaneAgent {
         }
         if self.signals.iter().flatten().all(|s| s.state.is_none()) {
             self.agent = None;
-            self.session_id = None;
         }
     }
+}
+
+/// hook 已经说这一轮结束了（done、error），OSC 随后的 idle/done/error 说的是同一件事。
+fn same_turn_end(hook: &Signal, osc: &Signal) -> bool {
+    matches!(hook.state, Some(AgentState::Done | AgentState::Error(_)))
+        && matches!(
+            osc.state,
+            Some(AgentState::Idle | AgentState::Done | AgentState::Error(_))
+        )
 }
 
 #[cfg(test)]
@@ -237,8 +265,17 @@ mod tests {
         }
     }
 
+    /// 不涉及时间窗口的测试：看很久以后的结果。
     fn state(agent: &PaneAgent) -> Option<AgentState> {
-        agent.status().map(|s| s.state)
+        state_at(agent, Instant::now() + Duration::from_secs(3600))
+    }
+
+    fn state_at(agent: &PaneAgent, now: Instant) -> Option<AgentState> {
+        agent.status(now).map(|s| s.state)
+    }
+
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
     }
 
     #[test]
@@ -276,7 +313,7 @@ mod tests {
             t0,
         );
         assert_eq!(state(&a), Some(AgentState::Done));
-        assert_eq!(a.status().unwrap().session_id.as_deref(), Some("s"));
+        assert_eq!(a.status(later()).unwrap().session_id.as_deref(), Some("s"));
         a.on_hook(
             AgentKind::Claude,
             hook("SessionEnd", json!({"session_id": "s"})),
@@ -318,7 +355,10 @@ mod tests {
             Some(10),
             t0
         ));
-        assert_eq!(a.status().unwrap().session_id.as_deref(), Some("next"));
+        assert_eq!(
+            a.status(later()).unwrap().session_id.as_deref(),
+            Some("next")
+        );
     }
 
     #[test]
@@ -331,12 +371,120 @@ mod tests {
             Some(10),
             t0,
         );
-        // 几乎同时到的 OSC 说 idle：以 hook 为准。
-        a.on_osc(osc(Some(AgentState::Idle)), t0 + Duration::from_millis(300));
-        assert_eq!(state(&a), Some(AgentState::Working));
-        // 用户按 Esc 中断：Claude 没有对应的 hook，只发 OSC idle，过了窗口以后它生效。
+        // 用户按 Esc 中断：Claude 没有对应的 hook，只发 OSC idle。
         a.on_osc(osc(Some(AgentState::Idle)), t0 + Duration::from_secs(5));
         assert_eq!(state(&a), Some(AgentState::Idle));
+        assert_eq!(a.next_change(t0 + Duration::from_secs(5)), None);
+    }
+
+    /// 审查复现的 bug：hook 之后 1 s 内按 Esc，唯一的 OSC idle 落在窗口里。之前它被 hook
+    /// 永远压住，tab 一直停在 working。现在窗口内先显示 hook 的，窗口一过 OSC 就生效。
+    #[test]
+    fn osc_inside_the_window_takes_effect_when_the_window_ends() {
+        let t0 = Instant::now();
+        for (event, before) in [
+            ("UserPromptSubmit", AgentState::Working),
+            (
+                "PermissionRequest",
+                AgentState::Blocked(Some(BlockedReason::Permission)),
+            ),
+        ] {
+            let mut a = PaneAgent::default();
+            a.on_hook(AgentKind::Claude, hook(event, json!({})), Some(10), t0);
+            let esc = t0 + Duration::from_millis(400);
+            a.on_osc(osc(Some(AgentState::Idle)), esc);
+            assert_eq!(state_at(&a, esc), Some(before.clone()), "{event}");
+            // app 在窗口结束时重画。
+            let end = t0 + CONFLICT_WINDOW;
+            assert_eq!(a.next_change(esc), Some(end), "{event}");
+            assert_eq!(state_at(&a, end), Some(AgentState::Idle), "{event}");
+            assert_eq!(
+                state_at(&a, t0 + Duration::from_secs(60)),
+                Some(AgentState::Idle),
+                "{event}"
+            );
+            assert_eq!(a.next_change(end), None, "{event}");
+        }
+    }
+
+    /// 一轮结束时两路都会报：hook 的 Done 不被随后的 OSC idle/done 盖掉（done 的 since 不变，
+    /// 已读判断才对）；hook 的 Error 也一样，原因留着。
+    #[test]
+    fn turn_end_from_both_sources_keeps_the_hook_result() {
+        let t0 = Instant::now();
+        for osc_state in [AgentState::Idle, AgentState::Done] {
+            let mut a = PaneAgent::default();
+            a.on_hook(AgentKind::Claude, hook("Stop", json!({})), Some(10), t0);
+            a.on_osc(
+                osc(Some(osc_state.clone())),
+                t0 + Duration::from_millis(200),
+            );
+            let s = a.status(t0 + Duration::from_secs(60)).unwrap();
+            assert_eq!((s.state, s.since), (AgentState::Done, t0), "{osc_state:?}");
+            assert_eq!(a.next_change(t0), None);
+        }
+        let mut a = PaneAgent::default();
+        a.on_hook(
+            AgentKind::Claude,
+            hook("StopFailure", json!({"error": "rate_limit"})),
+            Some(10),
+            t0,
+        );
+        a.on_osc(osc(Some(AgentState::Idle)), t0 + Duration::from_millis(200));
+        assert_eq!(
+            state(&a),
+            Some(AgentState::Error(Some("rate_limit".into())))
+        );
+        // 但新的一轮开始（OSC working）照常生效。
+        a.on_osc(osc(Some(AgentState::Working)), t0 + Duration::from_secs(5));
+        assert_eq!(state(&a), Some(AgentState::Working));
+    }
+
+    /// Stop 时后台还有任务（hook 说 working），随后 OSC 说 done：过了窗口以 OSC 为准，
+    /// 这一轮不会卡在 working。
+    #[test]
+    fn osc_done_after_a_stop_with_background_tasks_lands() {
+        let t0 = Instant::now();
+        let mut a = PaneAgent::default();
+        a.on_hook(
+            AgentKind::Claude,
+            hook(
+                "Stop",
+                json!({"background_tasks": [{"type": "subagent", "status": "running"}]}),
+            ),
+            Some(10),
+            t0,
+        );
+        assert_eq!(state_at(&a, t0), Some(AgentState::Working));
+        a.on_osc(osc(Some(AgentState::Done)), t0 + Duration::from_millis(100));
+        assert_eq!(state(&a), Some(AgentState::Done));
+    }
+
+    /// 上一个 agent 做完退出（done 留着），新起的 claude 没配 SessionStart hook，直接报了
+    /// 别的事件：不能因为旧的 session id 还绑着就被当成嵌套调用丢掉。
+    #[test]
+    fn a_new_agent_without_session_start_is_not_taken_for_nested() {
+        let t0 = Instant::now();
+        let mut a = PaneAgent::default();
+        a.on_hook(
+            AgentKind::Claude,
+            hook("Stop", json!({"session_id": "old"})),
+            Some(10),
+            t0,
+        );
+        a.on_prompt_start();
+        assert_eq!(state(&a), Some(AgentState::Done), "done stays until seen");
+        assert!(a.on_hook(
+            AgentKind::Claude,
+            hook("UserPromptSubmit", json!({"session_id": "new"})),
+            Some(40),
+            t0 + Duration::from_secs(5)
+        ));
+        assert_eq!(state(&a), Some(AgentState::Working));
+        assert_eq!(
+            a.status(later()).unwrap().session_id.as_deref(),
+            Some("new")
+        );
     }
 
     #[test]
@@ -351,7 +499,7 @@ mod tests {
             },
             t0,
         );
-        let s = a.status().unwrap();
+        let s = a.status(later()).unwrap();
         assert_eq!(s.agent, Some(AgentKind::Claude));
         assert_eq!(s.detail.as_deref(), Some("approve Bash: ls"));
         // state=clear：没有状态了。
@@ -376,7 +524,7 @@ mod tests {
         };
         let mut a = PaneAgent::default();
         a.on_detected(Some(detected.clone()), Some(busy), t0);
-        let s = a.status().unwrap();
+        let s = a.status(later()).unwrap();
         assert_eq!(
             (s.state, s.bypass, s.name.as_deref()),
             (AgentState::Working, true, Some("my-app"))
@@ -405,7 +553,7 @@ mod tests {
         a.on_osc(osc(Some(AgentState::Working)), t0);
         a.on_detected(None, None, t0);
         assert_eq!(state(&a), None, "working is gone with the agent");
-        assert_eq!(a.status(), None);
+        assert_eq!(a.status(later()), None);
 
         a.on_detected(Some(detected), None, t0);
         a.on_osc(osc(Some(AgentState::Done)), t0);

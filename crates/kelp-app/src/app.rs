@@ -175,6 +175,8 @@ pub struct App {
     clipboard_policy: ClipboardPolicy,
     /// 后台的 agent 进程探测；起不来时为 None，只靠 hook 和 OSC 7501。
     prober: Option<probe::Prober>,
+    /// 为 agent 定的下一次醒来（融合窗口结束、补探测）。到点后在 about_to_wait 里处理。
+    agent_wake_at: Option<Instant>,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
     ipc: Option<kelp_ipc::ServerHandle>,
     tokens: Tokens,
@@ -200,6 +202,7 @@ impl App {
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
             prober: None,
+            agent_wake_at: None,
             tokens: Tokens::default(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
@@ -383,7 +386,7 @@ impl App {
         if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id))
             && focused
         {
-            pane.mark_seen();
+            pane.mark_seen(Instant::now());
         }
     }
 
@@ -427,20 +430,34 @@ impl App {
         self.agent_changed(tab);
     }
 
-    /// 有输出、或者 shell 开始/结束一条命令时，请求一次进程探测（每个 pane 每秒最多一次）。
+    /// 有输出、或者 shell 开始一条命令时，请求一次进程探测（每个 pane 每秒最多一次）。
     fn maybe_probe(&mut self, tab: TabId) {
         let Some(prober) = &self.prober else { return };
         let Some(pane) = self.panes.get_mut(&tab) else {
             return;
         };
-        let now = Instant::now();
-        if pane.exited.is_some() || !probe::due(pane.last_probe, now) {
-            return;
-        }
-        if let Some(pgid) = pane.foreground_pgid() {
-            pane.last_probe = Some(now);
+        // 限频时 Pane 记下推迟的这一次，间隔一到由 about_to_wait 补上（见 `agent_timers`）。
+        if pane.want_probe(Instant::now())
+            && let Some(pgid) = pane.foreground_pgid()
+        {
             prober.request(tab, pgid);
         }
+    }
+
+    /// agent 的定时事情到点了：补上被推迟的探测；融合窗口结束让 tab 图标变了，重画
+    /// （tab 栏按状态缓存，状态变了才重建），用户正看着的那次 done 记为已读。
+    fn agent_timers(&mut self, now: Instant) {
+        let due: Vec<TabId> = self
+            .panes
+            .iter()
+            .filter(|(_, p)| p.probe_pending && probe::due(p.last_probe, now))
+            .map(|(&tab, _)| tab)
+            .collect();
+        for tab in due {
+            self.maybe_probe(tab);
+        }
+        self.mark_active_seen();
+        self.redraw();
     }
 
     fn handle_agent_report(&mut self, report: kelp_ipc::AgentReport) {
@@ -857,6 +874,7 @@ impl App {
     }
 
     fn tab_bar_key(&self) -> TabBarKey {
+        let now = Instant::now();
         TabBarKey {
             tabs: self
                 .tabs
@@ -867,7 +885,7 @@ impl App {
                         id,
                         pane.map_or(0, |p| p.title_generation),
                         pane.is_some_and(|p| p.exited.is_some()),
-                        pane.and_then(|p| p.tab_status()),
+                        pane.and_then(|p| p.tab_status(now)),
                     )
                 })
                 .collect(),
@@ -886,6 +904,7 @@ impl App {
 
     /// tab 栏要显示的内容。标题用 Pane 里缓存的 OSC 0/2 标题（已经去掉了 agent 的状态字形）。
     fn tab_bar_model(&self) -> TabBarModel {
+        let now = Instant::now();
         let tabs = self
             .tabs
             .iter()
@@ -897,7 +916,7 @@ impl App {
                     .unwrap_or_else(|| "Shell".to_owned());
                 TabItem {
                     title,
-                    status: pane.and_then(|p| p.tab_status()),
+                    status: pane.and_then(|p| p.tab_status(now)),
                     exited: pane.is_some_and(|p| p.exited.is_some()),
                 }
             })
@@ -1134,6 +1153,12 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // agent 的定时事情（融合窗口结束、补探测）不受窗口遮挡影响，单独排。
+        let now = Instant::now();
+        if self.agent_wake_at.is_some_and(|t| t <= now) {
+            self.agent_timers(now);
+        }
+        self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
         // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
         if self.apply_pending_grid() {
             self.redraw();
@@ -1150,13 +1175,13 @@ impl ApplicationHandler<UserEvent> for App {
             )
         });
         match plan {
-            Wake::At(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
+            Wake::At(t) => event_loop.set_control_flow(wait_until(Some(t), self.agent_wake_at)),
             Wake::Now => {
                 self.redraw_if_due();
                 self.redraw();
-                event_loop.set_control_flow(ControlFlow::Wait);
+                event_loop.set_control_flow(wait_until(None, self.agent_wake_at));
             }
-            Wake::Wait => event_loop.set_control_flow(ControlFlow::Wait),
+            Wake::Wait => event_loop.set_control_flow(wait_until(None, self.agent_wake_at)),
         }
     }
 
@@ -1322,6 +1347,14 @@ pub(crate) fn wake_plan(
         Some(t) if t > now => Wake::At(t),
         Some(_) => Wake::Now,
         None => Wake::Wait,
+    }
+}
+
+/// 渲染要的醒来时间和 agent 要的取早的那个；都没有就只等事件。
+pub(crate) fn wait_until(render: Option<Instant>, agent: Option<Instant>) -> ControlFlow {
+    match render.into_iter().chain(agent).min() {
+        Some(t) => ControlFlow::WaitUntil(t),
+        None => ControlFlow::Wait,
     }
 }
 
@@ -1771,6 +1804,23 @@ mod tests {
         assert_eq!(
             cell_at((50.0, 12.0 + 32.0 * 24.0), (12, 12), (16, 32), GRID),
             None
+        );
+    }
+
+    #[test]
+    fn agent_wakes_are_kept_even_without_animation() {
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(300);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(wait_until(None, None), ControlFlow::Wait);
+        assert_eq!(wait_until(None, Some(soon)), ControlFlow::WaitUntil(soon));
+        assert_eq!(
+            wait_until(Some(later), Some(soon)),
+            ControlFlow::WaitUntil(soon)
+        );
+        assert_eq!(
+            wait_until(Some(soon), Some(later)),
+            ControlFlow::WaitUntil(soon)
         );
     }
 
