@@ -2,6 +2,7 @@
 //!
 //! - [`otty`]、[`ghostty`]、[`itermcolors`]：纯函数，输入文件内容，输出 [`Import`]（配置片段、主题文件、报告）；
 //! - [`write`]：按 [`Import`] 写文件，不覆盖任何已有的文件；
+//! - `load`：读来源的文件、跟随 Ghostty 的 config-file，转成 [`Import`]，下面两个共用；
 //! - [`cli`]：`kelp import …` 的参数和流程，`kelp` 命令只把参数交过来。
 //!
 //! 这个 crate 链接进 `kelp` 命令（hook 每个事件都会启动一次），只依赖 toml 和 libc，不依赖
@@ -14,6 +15,7 @@ pub mod ghostty;
 mod input;
 pub mod itermcolors;
 mod lenient;
+mod load;
 pub mod otty;
 mod plist;
 mod report;
@@ -23,6 +25,7 @@ pub mod write;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
+pub use load::Env;
 pub use report::{Entry, Kind, Report, is_bidi_control};
 
 /// Kelp 认的字号（pt），和 kelp-app 的 `config::MIN_FONT_SIZE..=MAX_FONT_SIZE` 相同。超出的值
