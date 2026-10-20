@@ -341,6 +341,20 @@ impl State {
             }
             Mode::ReverseVideo => self.full_damage = true,
             Mode::SyncOutput => self.sync_since = on.then_some(self.now),
+            Mode::MouseUtf8 | Mode::MouseSgr | Mode::MouseUrxvt | Mode::MouseSgrPixels => {
+                use super::mouse::Format;
+                let format = match mode {
+                    Mode::MouseUtf8 => Format::Utf8,
+                    Mode::MouseSgr => Format::Sgr,
+                    Mode::MouseUrxvt => Format::Urxvt,
+                    _ => Format::SgrPixels,
+                };
+                if on {
+                    self.mouse_format = format;
+                } else if self.mouse_format == format {
+                    self.mouse_format = Format::X10;
+                }
+            }
             Mode::MouseX10 | Mode::MouseClick | Mode::MouseDrag | Mode::MouseMotion => {
                 // 同一时刻只有一种跟踪模式生效。
                 for m in [
@@ -440,6 +454,7 @@ impl State {
         self.preceding = None;
         self.modify_other_keys = 0;
         self.keypad_app = false;
+        self.mouse_format = super::mouse::Format::X10;
         self.links.clear();
         if let Some(change) = self.status.clear() {
             self.events.push(TermEvent::ProgramStatus(change));

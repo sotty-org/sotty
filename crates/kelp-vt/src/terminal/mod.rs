@@ -5,6 +5,7 @@
 mod dispatch;
 mod keys;
 mod links;
+mod mouse;
 mod ops;
 mod osc;
 mod screen;
@@ -71,6 +72,8 @@ pub(crate) struct State {
     modify_other_keys: u8,
     /// DECKPAM（ESC =）：小键盘发应用模式序列。
     keypad_app: bool,
+    /// 鼠标上报的坐标格式：最后打开的那个生效。
+    mouse_format: mouse::Format,
     /// 收到过 OSC 133，hit_test 才报告语义区。
     semantic_seen: bool,
 }
@@ -165,6 +168,7 @@ impl Terminal {
                 clipboard_reply_st: b"\x07".to_vec(),
                 modify_other_keys: 0,
                 keypad_app: false,
+                mouse_format: mouse::Format::X10,
                 semantic_seen: false,
             },
         }
@@ -292,8 +296,20 @@ impl TerminalCore for Terminal {
         !text.is_empty()
     }
 
-    fn encode_mouse(&self, _event: &MouseEvent, _out: &mut Vec<u8>) -> bool {
-        false // M2
+    fn encode_mouse(&self, event: &MouseEvent, out: &mut Vec<u8>) -> bool {
+        let m = self.st.modes;
+        let tracking = if m.get(Mode::MouseMotion) {
+            mouse::Tracking::Any
+        } else if m.get(Mode::MouseDrag) {
+            mouse::Tracking::Button
+        } else if m.get(Mode::MouseClick) {
+            mouse::Tracking::Normal
+        } else if m.get(Mode::MouseX10) {
+            mouse::Tracking::X10
+        } else {
+            mouse::Tracking::Off
+        };
+        mouse::encode(event, tracking, self.st.mouse_format, out)
     }
 
     fn encode_focus(&self, focused: bool, out: &mut Vec<u8>) -> bool {

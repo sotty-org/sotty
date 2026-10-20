@@ -460,3 +460,146 @@ fn physical_key(ev: &kelp_core::KeyEvent) -> Option<GhosttyKey> {
         }
     })
 }
+
+/// libghostty 鼠标编码器的选项。格子 10×20 像素、没有内边距，`screen` 是整屏像素尺寸。
+#[derive(Clone, Copy, Debug)]
+pub struct MouseOptions {
+    pub tracking: GhosttyMouseTrackingMode,
+    pub format: GhosttyMouseFormat,
+    pub any_button_pressed: bool,
+    pub screen: (u32, u32),
+}
+
+pub const CELL_PX: (u32, u32) = (10, 20);
+
+pub use sys::{
+    GHOSTTY_MOUSE_FORMAT_SGR, GHOSTTY_MOUSE_FORMAT_SGR_PIXELS, GHOSTTY_MOUSE_FORMAT_URXVT,
+    GHOSTTY_MOUSE_FORMAT_UTF8, GHOSTTY_MOUSE_FORMAT_X10, GHOSTTY_MOUSE_TRACKING_ANY,
+    GHOSTTY_MOUSE_TRACKING_BUTTON, GHOSTTY_MOUSE_TRACKING_NORMAL, GHOSTTY_MOUSE_TRACKING_X10,
+    GhosttyMouseFormat, GhosttyMouseTrackingMode,
+};
+
+/// 用 libghostty 的编码器编码一次鼠标事件（滚轮每格一个事件）。位置用 `ev.pixel`。
+pub fn encode_mouse(ev: &kelp_core::MouseEvent, opts: MouseOptions) -> Vec<u8> {
+    use kelp_core::{Modifiers, MouseButton as B, MouseEventKind as K};
+    let button = |b: B| match b {
+        B::Left => GHOSTTY_MOUSE_BUTTON_LEFT,
+        B::Right => GHOSTTY_MOUSE_BUTTON_RIGHT,
+        B::Middle => GHOSTTY_MOUSE_BUTTON_MIDDLE,
+        B::Back => GHOSTTY_MOUSE_BUTTON_EIGHT,
+        B::Forward => GHOSTTY_MOUSE_BUTTON_NINE,
+    };
+    // (动作, 按键)
+    let mut actions: Vec<(GhosttyMouseAction, Option<GhosttyMouseButton>)> = Vec::new();
+    match ev.kind {
+        K::Press(b) => actions.push((GHOSTTY_MOUSE_ACTION_PRESS, Some(button(b)))),
+        K::Release(b) => actions.push((GHOSTTY_MOUSE_ACTION_RELEASE, Some(button(b)))),
+        K::Move { button: b } => actions.push((GHOSTTY_MOUSE_ACTION_MOTION, b.map(button))),
+        K::Wheel { x, y } => {
+            let v = if y > 0 {
+                GHOSTTY_MOUSE_BUTTON_FOUR
+            } else {
+                GHOSTTY_MOUSE_BUTTON_FIVE
+            };
+            let h = if x > 0 {
+                GHOSTTY_MOUSE_BUTTON_SEVEN
+            } else {
+                GHOSTTY_MOUSE_BUTTON_SIX
+            };
+            actions.extend((0..y.unsigned_abs()).map(|_| (GHOSTTY_MOUSE_ACTION_PRESS, Some(v))));
+            actions.extend((0..x.unsigned_abs()).map(|_| (GHOSTTY_MOUSE_ACTION_PRESS, Some(h))));
+        }
+    }
+    let mut out = Vec::new();
+    // SAFETY: 编码器和事件都在本函数里创建和释放；setopt 的值类型按头文件说明。
+    unsafe {
+        let mut enc: GhosttyMouseEncoder = ptr::null_mut();
+        check(
+            ghostty_mouse_encoder_new(ptr::null(), &mut enc),
+            "ghostty_mouse_encoder_new",
+        );
+        ghostty_mouse_encoder_setopt(
+            enc,
+            GHOSTTY_MOUSE_ENCODER_OPT_EVENT,
+            &opts.tracking as *const _ as *const c_void,
+        );
+        ghostty_mouse_encoder_setopt(
+            enc,
+            GHOSTTY_MOUSE_ENCODER_OPT_FORMAT,
+            &opts.format as *const _ as *const c_void,
+        );
+        let size = GhosttyMouseEncoderSize {
+            size: size_of::<GhosttyMouseEncoderSize>(),
+            screen_width: opts.screen.0,
+            screen_height: opts.screen.1,
+            cell_width: CELL_PX.0,
+            cell_height: CELL_PX.1,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        };
+        ghostty_mouse_encoder_setopt(
+            enc,
+            GHOSTTY_MOUSE_ENCODER_OPT_SIZE,
+            &size as *const _ as *const c_void,
+        );
+        let pressed = opts.any_button_pressed;
+        ghostty_mouse_encoder_setopt(
+            enc,
+            GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
+            &pressed as *const bool as *const c_void,
+        );
+        let track = false;
+        ghostty_mouse_encoder_setopt(
+            enc,
+            GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL,
+            &track as *const bool as *const c_void,
+        );
+        for (action, b) in actions {
+            let mut event: GhosttyMouseEvent = ptr::null_mut();
+            check(
+                ghostty_mouse_event_new(ptr::null(), &mut event),
+                "ghostty_mouse_event_new",
+            );
+            ghostty_mouse_event_set_action(event, action);
+            match b {
+                Some(b) => ghostty_mouse_event_set_button(event, b),
+                None => ghostty_mouse_event_clear_button(event),
+            }
+            let mut mods: u16 = 0;
+            for (flag, bit) in [
+                (Modifiers::SHIFT, GHOSTTY_MODS_SHIFT),
+                (Modifiers::CTRL, GHOSTTY_MODS_CTRL),
+                (Modifiers::ALT, GHOSTTY_MODS_ALT),
+                (Modifiers::SUPER, GHOSTTY_MODS_SUPER),
+            ] {
+                if ev.mods.contains(flag) {
+                    mods |= bit as u16;
+                }
+            }
+            ghostty_mouse_event_set_mods(event, mods);
+            ghostty_mouse_event_set_position(
+                event,
+                GhosttyMousePosition {
+                    x: ev.pixel.0 as f32,
+                    y: ev.pixel.1 as f32,
+                },
+            );
+            let mut buf = [0u8; 64];
+            let mut n = 0usize;
+            let rc = ghostty_mouse_encoder_encode(
+                enc,
+                event,
+                buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                buf.len(),
+                &mut n,
+            );
+            ghostty_mouse_event_free(event);
+            check(rc, "ghostty_mouse_encoder_encode");
+            out.extend_from_slice(&buf[..n]);
+        }
+        ghostty_mouse_encoder_free(enc);
+    }
+    out
+}
