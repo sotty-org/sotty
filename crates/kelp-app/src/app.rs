@@ -3,7 +3,7 @@
 //! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，通过 [`EventLoopProxy`] 把唤醒和内核事件送回来。
 //! 渲染器还没接入，`RedrawRequested` 里只刷新快照。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Duration;
@@ -104,8 +104,8 @@ pub struct App {
     tabs: TabList,
     panes: HashMap<TabId, Pane>,
     modifiers: Modifiers,
-    /// 被快捷键吃掉的按键。它们的松开事件也不交给内核，否则 kitty 协议会收到没有按下的松开。
-    consumed_keys: HashSet<PhysicalKey>,
+    /// 按下已经交给内核、还没松开的键，以及收到按下的 tab。
+    held_keys: HeldKeys,
     clipboard: Option<arboard::Clipboard>,
     clipboard_policy: ClipboardPolicy,
     #[cfg(target_os = "macos")]
@@ -122,7 +122,7 @@ impl App {
             tabs: TabList::default(),
             panes: HashMap::new(),
             modifiers: Modifiers::default(),
-            consumed_keys: HashSet::new(),
+            held_keys: HeldKeys::default(),
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
             #[cfg(target_os = "macos")]
@@ -396,27 +396,24 @@ impl App {
     }
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
-        // 快捷键的松开事件也不交给内核。按下可能是被原生菜单吃掉的，app 没见过，所以
-        // 除了 consumed_keys 还要再查一次命令表。
+        // 松开：只有按下交给过内核的键才把松开交给它，并且交给当时收到按下的 pane。
+        // 被快捷键或原生菜单吃掉的按下从没交给内核，它们的松开也就不会发出去（review #7）。
         if event.state == ElementState::Released {
-            let consumed = self.consumed_keys.remove(&event.physical_key);
-            let shortcut = commands::lookup(
-                Platform::current(),
-                &event.logical_key,
-                self.modifiers.state(),
-            );
-            if consumed || shortcut.is_some() {
+            let Some(tab) = self.held_keys.release(event.physical_key) else {
                 return;
+            };
+            if let Some(pane) = self.panes.get(&tab)
+                && pane.exited.is_none()
+            {
+                pane.key(&keymap::from_winit(&event, &self.modifiers));
             }
+            return;
         }
-        if event.state == ElementState::Pressed
-            && let Some(action) = commands::lookup(
-                Platform::current(),
-                &event.logical_key,
-                self.modifiers.state(),
-            )
-        {
-            self.consumed_keys.insert(event.physical_key);
+        if let Some(action) = commands::lookup(
+            Platform::current(),
+            &event.logical_key,
+            self.modifiers.state(),
+        ) {
             if commands::runs_on(action, event.repeat) {
                 self.perform(event_loop, action);
             }
@@ -429,15 +426,14 @@ impl App {
         };
         // 子进程退出后，按一个普通键关闭这个 tab。
         if pane.exited.is_some() {
-            if event.state == ElementState::Pressed
-                && closes_exited_tab(&event.logical_key, self.modifiers.state())
-            {
+            if closes_exited_tab(&event.logical_key, self.modifiers.state()) {
                 self.close_tab(event_loop, id);
             }
             return;
         }
+        self.held_keys.press(event.physical_key, id);
         let key = keymap::from_winit(&event, &self.modifiers);
-        if pane.key(&key) && event.state == ElementState::Pressed {
+        if pane.key(&key) {
             // 内核不为主线程的调用发 Damage，滚回底部后要自己请求重画。
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
             self.redraw();
@@ -612,6 +608,10 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(focused) => {
+                // 失焦期间松开的键收不到事件，记录作废，免得之后把一个早已松开的键当成还按着。
+                if !focused {
+                    self.held_keys.clear();
+                }
                 if let Some(w) = &mut self.window {
                     w.focused = focused;
                     // 失焦时渲染器画空心光标。
@@ -693,6 +693,26 @@ fn needs_another_frame(outcome: FrameOutcome) -> bool {
         FrameOutcome::NeedsRedraw(_)
             | FrameOutcome::Skipped(SkipReason::Reconfigured | SkipReason::Timeout)
     )
+}
+
+/// 按下已经交给内核的键。kitty 键盘协议要求按下和松开成对：只有按下发过的键才发松开，
+/// 而且发给当时收到按下的 tab。修饰键在松开时是什么状态无关紧要。
+#[derive(Debug, Default)]
+struct HeldKeys(HashMap<PhysicalKey, TabId>);
+
+impl HeldKeys {
+    fn press(&mut self, key: PhysicalKey, tab: TabId) {
+        self.0.insert(key, tab);
+    }
+
+    /// 这个键的按下发给过哪个 tab；没发过（被快捷键、菜单吃掉，或者失焦时清掉了）就是 `None`。
+    fn release(&mut self, key: PhysicalKey) -> Option<TabId> {
+        self.0.remove(&key)
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 /// 当前网格和是否有还没应用到 pane 的变化。拖动窗口时一轮事件里会来很多次 Resized，
@@ -850,6 +870,34 @@ mod tests {
             cell_at((50.0, 12.0 + 32.0 * 24.0), 12, (16, 32), GRID),
             None
         );
+    }
+
+    #[test]
+    fn key_releases_pair_with_forwarded_presses() {
+        use winit::keyboard::KeyCode;
+        let mut tabs = TabList::default();
+        let (a, b) = (tabs.open(), tabs.open());
+        let t = PhysicalKey::Code(KeyCode::KeyT);
+        let w = PhysicalKey::Code(KeyCode::KeyW);
+        let mut held = HeldKeys::default();
+
+        // 先按 t（交给内核），再按 Cmd，然后松开 t：松开照样要发，发给收到按下的 tab。
+        held.press(t, a);
+        assert_eq!(held.release(t), Some(a));
+        assert_eq!(held.release(t), None, "only once");
+
+        // Cmd+W 的按下被快捷键或菜单吃掉，从没 press 过，松开也不发。
+        assert_eq!(held.release(w), None);
+
+        // 按下发给 a，切到 b 之后才松开：松开仍然属于 a。
+        held.press(t, a);
+        let _ = b;
+        assert_eq!(held.release(t), Some(a));
+
+        // 失焦清空。
+        held.press(t, b);
+        held.clear();
+        assert_eq!(held.release(t), None);
     }
 
     #[test]
