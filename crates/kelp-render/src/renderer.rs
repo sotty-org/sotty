@@ -321,7 +321,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&layout), Some(&row_layout)],
             immediate_size: 0,
         });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Uint16x2, 3 => Unorm8x4, 4 => Uint16x2];
+        let attrs = wgpu::vertex_attr_array![0 => Sint16x2, 1 => Uint16x2, 2 => Uint16x2, 3 => Unorm8x4, 4 => Uint16x2];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("grid pipeline"),
             layout: Some(&pipeline_layout),

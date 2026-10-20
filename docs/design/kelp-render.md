@@ -39,7 +39,7 @@ crates/kelp-render/src/
 │   ├── cache.rs        GlyphKey → Slot{Ready | Pending | Empty}，ASCII 快速路径
 │   └── worker.rs       异步光栅化线程池
 ├── grid/
-│   ├── instance.rs     CellInstance（24 B）与分段布局
+│   ├── instance.rs     CellInstance（20 B）与分段布局
 │   ├── builder.rs      脏行 → 实例；颜色解析、反显、Dim、选区、光标着色
 │   ├── damage.rs       合并内核 damage 和渲染端自己的 damage（光标、选区、预编辑、字形就绪）
 │   ├── row_map.rs      行槽环形映射（滚动时只建新露出的行）
@@ -56,7 +56,7 @@ examples/render-bench.rs  压测与截图（移植原型 main.rs 的 bench / sho
 | 原型文件 | 去向 | 改动 |
 |---|---|---|
 | `renderer.rs` 中的 `Gpu` | `gpu/context.rs` | 基本照搬；`expect` 改成 `Result` |
-| `renderer.rs` 中的 `Renderer`（pipeline、encode） | `grid/pipeline.rs` | 实例从 32 B 压到 24 B；图集改成 texture array；实例缓冲从两段扩成四段（§5.1） |
+| `renderer.rs` 中的 `Renderer`（pipeline、encode） | `grid/pipeline.rs` | 实例从 32 B 压到 20 B；图集改成 texture array；实例缓冲从两段扩成四段（§5.1） |
 | `renderer.rs` 中的 `prepare` / `build_row` | `grid/builder.rs`、`grid/damage.rs` | 加行槽环形映射；颜色解析从适配层挪到渲染端 |
 | `renderer.rs` 中的 `Offscreen` | `gpu/offscreen.rs` | 照搬 |
 | `shader.wgsl` | `grid/shader.wgsl` | 采样 texture array；彩色字形改为图集里已经预乘（§3.4）；加行槽映射 |
@@ -254,13 +254,13 @@ enum Slot {
 
 ```rust
 #[repr(C)] #[derive(Pod, Zeroable, Clone, Copy, Default)]
-pub struct CellInstance {      // 24 B（原型 32 B）
-    pub col: u16, pub slot: u16,          // 列号、行槽号；y 由行槽映射表查出
-    pub offset: [i16; 2],                 // 相对 cell 左上角（物理像素）
+pub struct CellInstance {      // 20 B（原型 32 B）
+    pub pos: [i16; 2],                    // 物理像素；行内实例的 y 相对行顶，屏幕 y 由行槽映射表查出
     pub size: [u16; 2],                   // quad 尺寸；0 表示空槽
     pub uv: [u16; 2],                     // 图集内左上角；采样尺寸 = size（CoreText 按目标尺寸光栅化，不再缩放）
     pub color: [u8; 4],                   // sRGB unorm
-    pub page: u8, pub kind: u8, pub _pad: u16,   // kind: 0 纯色 / 1 mask / 2 color
+    pub kind_page: u16,                   // 低 8 位 kind（0 纯色 / 1 mask / 2 color），高 8 位图集页
+    pub slot: u16,                        // 行槽号；u16::MAX 表示 pos 已是屏幕坐标（光标浮层）
 }
 ```
 
@@ -275,7 +275,8 @@ pub struct CellInstance {      // 24 B（原型 32 B）
 
 - 仍然是一个 pipeline、一次 `draw(0..4, 0..4N)`。
 - 段优先（先全部背景、再全部前景），而不是行优先，这样字形向上下溢出时不会被相邻行的背景盖住（原型同样的理由）。
-- 上传：对每个脏行，只有本行在这一段"原来有内容或现在有内容"时才上传这一段。打字时通常只传 bg + fg：200 列约 9.6 KB/行（原型 12.8 KB）。
+- 上传：对每个脏行，只有本行在这一段"原来有内容或现在有内容"时才上传这一段。打字时通常只传 bg + fg：200 列约 8 KB/行（原型 12.8 KB）。
+- 坐标和尺寸都是整数像素（origin、cell 尺寸、字形偏移都已取整），所以用 16 位整数存，画面和 f32 时逐像素一致；x 上限 32767 物理像素。
 - 还有一个小的**动态段**（容量 1024），放 IME 预编辑之外的浮层，例如以后的搜索高亮。第一版可以不启用。
 
 ### 5.2 行槽环形映射（滚动优化，P1）
@@ -572,7 +573,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 | 1 | 5K 400x120 整屏随机，串行帧时间 p50 / p99 | ≤ 2.0 / 3.5 ms | 2.10 / 3.28 ms | 1.83 / 2.25 ms | 1.14 / 1.46 | p50 略超 |
 | 1 | 其中 GPU 等待 p50 | — | 1.30 ms | 1.22 ms | 1.06 | 持平 |
 | 2 | 400x120 整屏随机，构建+上传 p50 | 构建 ≤ 0.35 ms | 0.56 ms | 0.37 ms | 1.52 | 未达标（见下） |
-| 3 | 200x50 单行变化，构建+上传 p50 / 每帧上传 | ≤ 0.02 ms / ≤ 10 KB | 0.020 ms / 11.1 KB | 0.016 ms / 13.3 KB | 1.24 / 0.83 | 上传略超 |
+| 3 | 200x50 单行变化，构建+上传 p50 / 每帧上传 | ≤ 0.02 ms / ≤ 10 KB | 0.021 ms / 7.9 KB | 0.016 ms / 13.3 KB | 1.31 / 0.59 | 上传达标；构建+上传比目标多 5%，在噪声范围内 |
 | 6 | 一帧 5000 个新汉字：首帧主线程 / 全部画好 | ≤ 16 ms / ≤ 150 ms | 2.0 ms / 100 ms | 一帧 86 ms（报告） | — | 达标 |
 | 7 | 20901 个新汉字（400x120，12 px）：最长一帧 / 全部画好 | ≤ 16 ms / ≤ 400 ms（15000 个） | 3.1 ms / 341 ms | 一帧 221 ms（报告） | — | 达标 |
 | — | 767 个新 emoji：首帧 / 全部画好 | — | 5.7 ms / 28 ms | 无此场景 | — | — |
@@ -585,7 +586,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 
 - 原型的离屏模式会丢掉前 30 帧预热，测不到冷帧，也没有 emoji、符号场景，所以第 6、7 项的原型数字取自原型报告（swash、窗口模式），只作参照。
 - 第 2 项：原型的"构建"不含上传，这里两边都按构建+上传算。整屏随机是最坏情况（每格换字、换色、换粗斜体），5K 下一帧仍只占 120 Hz 预算的 1/4。和原型的差距主要在每格多做的事：颜色解析、选区和光标判断、页位掩码、下划线和删除线两段。【推断】还能再压，但收益只在整屏刷新时体现，排在滚动优化之后。
-- 第 3 项：每格实例 28 B（原型 32 B），打字时每帧上传比原型少 17%，但离 10 KB 的目标差一点；改成 24 B（§5.1 的设计）就能达到。
+- 第 3 项：每格实例从 28 B 压到 20 B（原型 32 B）后，打字时每帧上传从 11.05 KB 降到 7.89 KB。这一行是改动前后两个二进制交错跑 3 轮的中位数，原型数字沿用上表同一轮。【实测】同一组对比里，5K 整屏每帧上传 2625 → 1875 KB，构建+上传 p50 是改动前的 0.83–0.93 倍；GPU 等待 p50 交替先后跑 6 轮，比值 1.01，没有变慢。负载 12–23，噪声比上表大。
 - 这一轮做的三处优化（对比上一轮同样口径的数据）：
   - 字形上传改成"书架式"共用暂存图：5000 个汉字从 337 ms 降到 100 ms；
   - 下划线段、删除线段整段为空时不画：5K 整屏的 GPU 时间从原型的 1.8 倍降到 1.06 倍；

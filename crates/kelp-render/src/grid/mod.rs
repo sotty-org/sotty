@@ -21,8 +21,10 @@ pub use preedit::Preedit;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default, Debug, PartialEq)]
 pub(crate) struct CellInstance {
-    pub pos: [f32; 2],
-    pub size: [f32; 2],
+    /// 物理像素，左上角；行内实例的 y 相对行顶。坐标和尺寸都是整数像素（origin、cell 尺寸、
+    /// 字形偏移都取整过），用 16 位存，每格 20 B（原型 32 B），打字时少传 30%（§8.1 第 3 项）
+    pub pos: [i16; 2],
+    pub size: [u16; 2],
     pub uv: [u16; 2],
     pub color: [u8; 4],
     /// 低 8 位 kind，高 8 位图集页
@@ -30,6 +32,8 @@ pub(crate) struct CellInstance {
     /// 行槽号；`ABS_SLOT` 表示 pos 已经是屏幕坐标（光标浮层）
     pub slot: u16,
 }
+
+const _: () = assert!(std::mem::size_of::<CellInstance>() == 20);
 
 pub(crate) const ABS_SLOT: u16 = u16::MAX;
 
@@ -72,13 +76,18 @@ fn glyph_instance(
         KIND_MASK
     };
     CellInstance {
-        pos: [x + g.offset[0] as f32, y + g.offset[1] as f32],
-        size: [g.width as f32, g.height as f32],
+        pos: [px(x + g.offset[0] as f32), px(y + g.offset[1] as f32)],
+        size: [g.width, g.height],
         uv: [g.placement.x, g.placement.y],
         color: rgba(color),
         kind_page: kind_page(kind, g.placement.page),
         slot,
     }
+}
+
+/// 像素坐标转成实例里的 16 位整数（越界时饱和）
+fn px(v: f32) -> i16 {
+    v as i16
 }
 
 fn rgba(c: Rgb) -> [u8; 4] {
@@ -530,8 +539,8 @@ impl PaneView {
                 fg = theme.palette.cursor_text.unwrap_or(theme.default_bg());
             }
             let solid = |x: f32, y: f32, w: f32, h: f32, color: Rgb| CellInstance {
-                pos: [x, y],
-                size: [w, h],
+                pos: [px(x), px(y)],
+                size: [w as u16, h as u16],
                 uv: [0; 2],
                 color: rgba(color),
                 kind_page: kind_page(KIND_SOLID, 0),
@@ -668,10 +677,10 @@ impl PaneView {
             let t = (m.box_thickness as f32).max(1.0);
             slots[0] = CellInstance {
                 pos: [
-                    ctx.origin[0] + col as f32 * m.cell_w as f32,
-                    ctx.origin[1] + row as f32 * m.cell_h as f32,
+                    px(ctx.origin[0] + col as f32 * m.cell_w as f32),
+                    px(ctx.origin[1] + row as f32 * m.cell_h as f32),
                 ],
-                size: [(2.0 * t).max(2.0), m.cell_h as f32],
+                size: [(2.0 * t).max(2.0) as u16, m.cell_h],
                 uv: [0; 2],
                 color: rgba(theme.cursor()),
                 kind_page: kind_page(KIND_SOLID, 0),
@@ -694,8 +703,8 @@ impl PaneView {
         let t = (m.box_thickness as f32).max(1.0);
         let color = rgba(theme.cursor());
         let q = |x: f32, y: f32, w: f32, h: f32| CellInstance {
-            pos: [x, y],
-            size: [w, h],
+            pos: [px(x), px(y)],
+            size: [w as u16, h as u16],
             uv: [0; 2],
             color,
             kind_page: kind_page(KIND_SOLID, 0),
