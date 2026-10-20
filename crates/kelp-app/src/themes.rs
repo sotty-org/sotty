@@ -289,6 +289,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn broken_links_are_reported_not_skipped() {
         let tmp = tempfile::tempdir().unwrap();
         let link = tmp.path().join("nord.toml");

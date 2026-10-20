@@ -486,6 +486,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   | Solarized ×2 | altercation/solarized 62f656a | `xresources/solarized`（浅色按文件里注释掉的 Light 一段换 base 色） | `LICENSE-solarized` |
 
   - Gruvbox：原作者的仓库 morhetz/gruvbox 没有 LICENSE 文件，只在 README 里写了 "License: MIT/X11"；gruvbox-community 的 LICENSE.md 是社区维护者 2018 年加的，版权人写的是原作者。这一点写在主题文件头里。
+  - Gruvbox 的选区背景取 `Visual` 的 bg3，是近似值：上游默认 `g:gruvbox_invert_selection` 开着，选区是反色显示的，bg3 只在关掉它时才是选区的颜色。Kelp 的选区是固定的背景色，没有反色这种画法。
 - 一个主题一个文件，文件名就是规范化后的名字。文件头写上游仓库、提交、取值的文件和版权行，`Kelp:` 开头的行说明做了哪些转换。许可全文放在同目录的 `LICENSE-*`（一个上游一份），并在 `scripts/third-party-licenses.sh` 的 `vendored` 列表里登记，登记和加文件在同一个提交里。
 - 只取终端颜色（前景、背景、光标、选区、16 色），`[ui]` 一律留空让它推导。上游没有给光标或选区颜色时不写，用推导值。
 - 规范化时常见的带重音的拉丁字母换成不带的（`themes::normalize`），所以写 `"Rose Pine"` 或 `"catppuccin-frappe"` 也能找到。

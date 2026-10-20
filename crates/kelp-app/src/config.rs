@@ -1024,6 +1024,7 @@ mod tests {
 
     /// dotfiles 管理工具常把配置放成符号链接，要照常读。
     #[test]
+    #[cfg(unix)]
     fn a_symlinked_config_is_followed() {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("dotfiles.toml");

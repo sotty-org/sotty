@@ -232,8 +232,8 @@ pub struct App {
     config: Config,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
     config_problems: Vec<String>,
-    /// 上次告诉过用户的配置和主题问题，按 [`config::problem_keys`] 的口径（去掉结尾说明，
-    /// 不含字体缺失）。重载后问题没变就不再弹提示。
+    /// 上次告诉过用户的配置、主题和字体问题，按 [`config::problem_keys`] 的口径（去掉结尾
+    /// 说明）。重载后问题没变就不再弹提示。
     reported_problems: Vec<String>,
     /// 上次选主题时的问题（已经算在 `reported_problems` 里）。系统换明暗时只换掉这一部分。
     theme_problems: Vec<String>,
@@ -957,13 +957,12 @@ impl App {
                 (problems, font, None)
             }
         };
-        // 只比配置和主题的问题，去掉结尾说明：同一个问题启动时说 "using the default"，重载时
-        // 说 "keeping the previous value"，不能算新问题。字体问题只在字体设置变了时才有，
-        // 有就要提示。
-        let keys = config::problem_keys(&problems);
-        let report =
-            reload::should_report(&keys, &self.reported_problems, manual) || !font.is_empty();
+        // 去掉结尾说明再比：同一个问题启动时说 "using the default"，重载时说 "keeping the
+        // previous value"，不能算新问题。字体问题也算进来：字体换不上时配置会改回旧字体，
+        // 之后每次保存都会再试一次、再报一次，和上次一样就不弹。
         problems.extend(font);
+        let keys = config::problem_keys(&problems);
+        let report = reload::should_report(&keys, &self.reported_problems, manual);
         config::cap(&mut problems);
         for problem in &problems {
             warn!("config: {}", crate::sanitize::clean(problem, 300));
@@ -1578,10 +1577,9 @@ impl App {
     /// 原生提示，只提示一次。只缺字体、配置本身没问题时也提示。
     fn report_config_problems(&mut self, window: &Window, missing_fonts: &[String]) {
         let config_problems = std::mem::take(&mut self.config_problems);
-        // 重载时比较的是配置和主题的问题（字体缺失只在字体设置变了时才出现），口径要一样，
-        // 否则下次保存会把同样的问题再弹一次。
-        self.reported_problems = config::problem_keys(&config_problems);
         let problems = startup_problems(config_problems, missing_fonts, &self.config.font.family);
+        // 和重载时的口径一样，否则下次保存会把同样的问题再弹一次。
+        self.reported_problems = config::problem_keys(&problems);
         if problems.is_empty() {
             return;
         }

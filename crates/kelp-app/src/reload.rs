@@ -187,10 +187,11 @@ impl Changes {
     }
 }
 
-/// 要不要再弹一次问题提示：和上次一样的问题不重复弹，免得每保存一次就弹一次。手动重载
-/// 时总要有回应，有问题就弹。
+/// 要不要再弹一次问题提示：有上次没提示过的问题才弹，免得每保存一次就弹一次。只是少了
+/// 几条（比如启动时报过的缺字体，字体设置没变时重载不会再报）不算新问题。手动重载时总要
+/// 有回应，有问题就弹。
 pub fn should_report(problems: &[String], last: &[String], manual: bool) -> bool {
-    !problems.is_empty() && (manual || problems != last)
+    !problems.is_empty() && (manual || problems.iter().any(|p| !last.contains(p)))
 }
 
 /// 系统换了明暗、主题重新选过之后，上次提示过的问题应该是什么样：去掉旧主题的问题，接上
@@ -252,6 +253,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlinked_config_watches_the_real_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
@@ -419,6 +421,18 @@ mod tests {
             "same problems after another save"
         );
         assert!(should_report(&a, &a, true), "manual reload always answers");
+        // 启动时还报了缺字体；重载时字体没变，只剩配置的问题，不是新问题。
+        let font = "Font not found: Foo, using Menlo".to_owned();
+        let startup = [a.clone(), vec![font.clone()]].concat();
+        assert!(!should_report(&a, &startup, false), "fewer problems");
+        // 字体换不上时每次保存都会再报一次同样的问题。
+        let font = vec![font];
+        assert!(!should_report(&font, &font, false));
+        let b = vec!["theme: no theme named \"x\"".to_owned()];
+        assert!(
+            should_report(&[a.clone(), b].concat(), &a, false),
+            "one new problem"
+        );
         assert!(!should_report(&[], &a, true), "nothing to report");
     }
 }
