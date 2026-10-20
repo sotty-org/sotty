@@ -6,6 +6,7 @@ mod commands;
 mod config;
 #[cfg(test)]
 mod fake_core;
+mod gpu_loss;
 mod ipc;
 mod keymap;
 mod mouse;

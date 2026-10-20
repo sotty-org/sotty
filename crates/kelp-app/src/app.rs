@@ -18,7 +18,7 @@ use kelp_core::{
     TerminalCore, ViewportScroll,
 };
 use kelp_term::io::PtyListener;
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, Modifiers, MouseButton, StartCause, WindowEvent};
@@ -224,6 +224,8 @@ struct WindowState {
     status: Option<(Option<String>, Rect, UiColors)>,
     /// 浮层滚动条的绘制命令（每帧按状态重建，命令只有一两条）。
     scroll_ui: UiList,
+    /// GPU 设备丢了：提示过一次，之后不再画帧。
+    gpu: crate::gpu_loss::GpuLoss,
 }
 
 pub struct App {
@@ -478,6 +480,7 @@ impl App {
             status_ui,
             status: None,
             scroll_ui,
+            gpu: Default::default(),
         });
         Ok(())
     }
@@ -1372,6 +1375,25 @@ impl App {
         // RedrawRequested 比 about_to_wait 先到。先应用新网格再取快照，这一帧就是新尺寸，
         // 不用等子进程下一次输出（前台跑着 sleep、tail -f 时它可能一直不输出）。
         self.apply_pending_grid();
+        // 每一帧先过 GPU 这一关：设备丢了就不再画（网格照样应用，子进程照样拿到新尺寸）。
+        // kelp-render 在设备丢失后上传字形会 panic，所以碰 GPU 的事都在 paint 里。
+        let Some(w) = &mut self.window else { return };
+        match w.gpu.gate(w.renderer.gpu_device_lost()) {
+            crate::gpu_loss::Gate::Draw => self.paint(),
+            crate::gpu_loss::Gate::Skip { newly_lost } => {
+                if let Some(reason) = newly_lost {
+                    Self::announce_gpu_loss(w, &reason);
+                }
+            }
+        }
+    }
+
+    /// 画一帧。只能经 `render` 调（过了 GPU 那一关之后）。
+    fn paint(&mut self) {
+        debug_assert!(
+            !self.window.as_ref().is_some_and(|w| w.gpu.lost()),
+            "paint after the GPU device was lost"
+        );
         // 先比一个便宜的 key（tab、标题版本、退出状态、活动 tab、悬停、宽度），没变就不构建
         // 模型、不克隆标题，也不碰任何 pane 的锁。
         let key = self.tab_bar_key();
@@ -1443,13 +1465,20 @@ impl App {
         if let FrameOutcome::Skipped(reason) = outcome {
             debug!("frame skipped: {reason:?}");
         }
+        // 画帧失败时兜底查一次设备丢失（万一哪个后端的 lost 回调没来）。
+        if !matches!(outcome, FrameOutcome::Presented(_)) {
+            Self::check_gpu_of(w);
+        }
         match outcome {
             FrameOutcome::Presented(_) => w.retry.succeeded(),
             // NeedsRedraw 有两种来源：字形还在 worker 里，或者 present 超时、surface 失效后重试
             // 仍然失败，渲染器对外不区分。前几次马上重试，之后退避（等 about_to_wait 按
             // retry.at 唤醒），免得一直失败时按刷新率空转；字形画好时 worker 会另外经
             // RenderWake 唤醒，所以退避不会拖慢字形出现。
-            _ if needs_another_frame(outcome) && w.retry.failed(Instant::now()) => {
+            _ if needs_another_frame(outcome)
+                && !w.gpu.lost()
+                && w.retry.failed(Instant::now()) =>
+            {
                 w.window.request_redraw();
             }
             _ => {}
@@ -2214,8 +2243,41 @@ impl App {
     fn redraw(&self) {
         if let Some(w) = &self.window
             && !w.occluded
+            && !w.gpu.lost()
         {
             w.window.request_redraw();
+        }
+    }
+
+    /// GPU 设备丢了没有。第一次发现时记日志（原因只写日志），在窗口上挂一个不阻塞的提示，
+    /// 之后不再画帧。终端照常运行。
+    fn check_gpu(&mut self) {
+        if let Some(w) = &mut self.window {
+            Self::check_gpu_of(w);
+        }
+    }
+
+    fn check_gpu_of(w: &mut WindowState) {
+        if let Some(reason) = w.gpu.observe(w.renderer.gpu_device_lost()) {
+            Self::announce_gpu_loss(w, &reason);
+        }
+    }
+
+    /// 第一次发现设备丢失：记日志（原因只写日志），在窗口上挂一个不阻塞的提示。
+    fn announce_gpu_loss(w: &WindowState, reason: &str) {
+        error!("GPU device lost, rendering stopped: {reason}");
+        #[cfg(target_os = "macos")]
+        if let Ok(handle) = w.window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe {
+                kelp_platform::notice(
+                    handle.ns_view,
+                    crate::gpu_loss::TITLE,
+                    crate::gpu_loss::BODY,
+                )
+            };
         }
     }
 }
@@ -2300,7 +2362,11 @@ impl ApplicationHandler<UserEvent> for App {
                     self.perform(event_loop, action);
                 }
             }
-            UserEvent::RenderWake => self.redraw(),
+            // 字形、图片就绪会唤醒，GPU 设备丢失也会：先查一下是不是后者。
+            UserEvent::RenderWake => {
+                self.check_gpu();
+                self.redraw();
+            }
             UserEvent::AgentReport(report) => self.handle_agent_report(report),
             // 原始 hook 事件的解析和状态融合是 kelp-agents 的事，接进来之前只记日志。
             UserEvent::AgentEvent(event) => self.handle_agent_event(event),
@@ -2358,8 +2424,9 @@ impl ApplicationHandler<UserEvent> for App {
         // 窗口被遮挡时不画，渲染器给的动画时间也就不会往前走，照着 WaitUntil 会空转、
         // CPU 跑满。这时只等事件，Occluded(false) 会触发重画。
         let plan = self.window.as_ref().map_or(Wake::Wait, |w| {
+            // GPU 设备丢了以后和被遮挡一样：不画，动画、重试都不定时。
             wake_plan(
-                w.occluded,
+                w.occluded || w.gpu.lost(),
                 w.renderer.next_wakeup(),
                 w.retry.at(),
                 Instant::now(),
