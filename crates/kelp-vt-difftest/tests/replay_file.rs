@@ -1,6 +1,7 @@
 //! 回放本地的录制文件（不进 git），比较 alacritty 和 libghostty：
 //!   KELP_REC_FILE=/path/to/x.kelprec cargo test -p kelp-vt-difftest --features ghostty \
 //!       --test replay_file -- --ignored --nocapture
+//! KELP_REC_PAIR=kelp 时比较 kelp-vt 和 libghostty。
 
 #![cfg(feature = "ghostty")]
 
@@ -30,9 +31,14 @@ fn replay_local_recording() {
         .collect();
     println!("{} 个事件，初始 {c}x{r}，resize：{resizes:?}", rec.events.len());
 
-    let mut a = Alacritty::new(c, r, 100_000);
+    let which = std::env::var("KELP_REC_PAIR").unwrap_or_else(|_| "alacritty".into());
+    let mut a: Box<dyn Reference> = match which.as_str() {
+        "kelp" => Box::new(kelp_vt_difftest::kelp::Kelp::new(c, r, 64 << 20)),
+        _ => Box::new(Alacritty::new(c, r, 100_000)),
+    };
     let mut g = Ghostty::new(c, r, Scrollback::Lines(100_000));
-    let report = replay(&rec, &mut a, &mut g, Compare::default(), 20);
+    let report = replay(&rec, a.as_mut(), &mut g, Compare::default(), 20);
+    println!("{} vs ghostty", a.name());
     println!(
         "{} 个检查点，{} 个对不上；输出 {} 字节，{} 次 resize",
         report.checkpoints, report.mismatch_count, report.output_bytes, report.resizes
@@ -43,5 +49,4 @@ fn replay_local_recording() {
             println!("  {d}");
         }
     }
-    let _ = a.name();
 }

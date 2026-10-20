@@ -4,6 +4,7 @@
 //! 归一化规则见 README。
 
 pub mod alacritty;
+pub mod kelp;
 #[cfg(feature = "ghostty")]
 pub mod ghostty;
 pub mod replay;
@@ -147,7 +148,8 @@ pub trait Reference {
     /// 解析器里，ESU 之前屏幕不变；libghostty 和 kelp-vt 是边解析边更新、只挡渲染。
     fn settle(&mut self) {}
     fn resize(&mut self, cols: u16, rows: u16);
-    fn dump(&self) -> Dump;
+    /// 当前屏幕。可变借用是因为 kelp-vt 要先写一次快照。
+    fn dump(&mut self) -> Dump;
     /// 这个内核会记录的 `attr::*`。不记录的属性在比较时去掉。
     fn style_mask(&self) -> u16 {
         attr::ALL

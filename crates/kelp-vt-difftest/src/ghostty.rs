@@ -205,7 +205,7 @@ impl Reference for Ghostty {
         unsafe { check(ghostty_terminal_resize(self.t, cols, rows, 8, 16), "ghostty_terminal_resize") }
     }
 
-    fn dump(&self) -> Dump {
+    fn dump(&mut self) -> Dump {
         // SAFETY: 每一项的输出类型都按头文件的 `Output type` 说明。
         let (cols, rows, x, y, pending_wrap, visible, screen, history) = unsafe {
             (

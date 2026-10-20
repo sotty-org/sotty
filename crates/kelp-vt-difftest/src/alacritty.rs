@@ -125,7 +125,7 @@ impl Reference for Alacritty {
         self.term.resize(Size { cols: cols as usize, rows: rows as usize });
     }
 
-    fn dump(&self) -> Dump {
+    fn dump(&mut self) -> Dump {
         let grid = self.term.grid();
         let (rows, cols) = (grid.screen_lines(), grid.columns());
         let lines = (0..rows as i32)

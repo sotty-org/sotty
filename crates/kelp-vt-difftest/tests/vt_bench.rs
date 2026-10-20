@@ -23,7 +23,7 @@ fn data_dir() -> Option<PathBuf> {
     dir.join("a_ascii.vt").exists().then_some(dir)
 }
 
-fn run(make_b: impl Fn() -> Box<dyn Reference>) {
+fn run(make_a: impl Fn() -> Box<dyn Reference>, make_b: impl Fn() -> Box<dyn Reference>) {
     let Some(dir) = data_dir() else {
         eprintln!("跳过：找不到 vt-bench 负载（设置 KELP_VT_BENCH_DATA，或先生成 experiments/vt-bench/data）");
         return;
@@ -31,12 +31,12 @@ fn run(make_b: impl Fn() -> Box<dyn Reference>) {
     let mut failed = Vec::new();
     for w in WORKLOADS {
         let data = std::fs::read(dir.join(format!("{w}.vt"))).unwrap();
-        let mut a = Alacritty::new(COLS, ROWS, 10_000);
+        let mut a = make_a();
         let mut b = make_b();
-        feed_chunked(&mut a, &data, CHUNK);
+        feed_chunked(a.as_mut(), &data, CHUNK);
         feed_chunked(b.as_mut(), &data, CHUNK);
-        // scrollback 的修剪粒度不同（alacritty 按行，libghostty 按页），行数不比。
-        let d = diff(&mut a, b.as_mut(), Compare { history: false, ..Compare::default() });
+        // scrollback 的修剪粒度不同（alacritty 按行，libghostty 和 kelp 按页），行数不比。
+        let d = diff(a.as_mut(), b.as_mut(), Compare { history: false, ..Compare::default() });
         println!("{w}: {} 处差异", d.len());
         for x in d.iter().take(5) {
             println!("  {x}");
@@ -52,5 +52,19 @@ fn run(make_b: impl Fn() -> Box<dyn Reference>) {
 #[ignore = "64 MiB 负载，用 --release 跑"]
 fn workloads_alacritty_vs_ghostty() {
     use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
-    run(|| Box::new(Ghostty::new(COLS, ROWS, Scrollback::Bytes(20_000_000))));
+    run(
+        || Box::new(Alacritty::new(COLS, ROWS, 10_000)),
+        || Box::new(Ghostty::new(COLS, ROWS, Scrollback::Bytes(20_000_000))),
+    );
+}
+
+#[test]
+#[ignore = "64 MiB 负载，用 --release 跑"]
+fn workloads_kelp_vs_ghostty() {
+    use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
+    use kelp_vt_difftest::kelp::Kelp;
+    run(
+        || Box::new(Kelp::new(COLS, ROWS, 20_000_000)),
+        || Box::new(Ghostty::new(COLS, ROWS, Scrollback::Bytes(20_000_000))),
+    );
 }

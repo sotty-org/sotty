@@ -1257,7 +1257,9 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "bindgen",
+ "kelp-core",
  "kelp-rec",
+ "kelp-vt",
 ]
 
 [[package]]
