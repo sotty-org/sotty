@@ -6,9 +6,12 @@
 //! - 跳一下：Kelp 在后台、有 tab 新变成 Blocked 时，用 informational 模式跳一次，Done 不跳。Kelp
 //!   在前台时变成的 Blocked，之后转到后台也不补跳。同一个 tab 跳过之后，要等用户看过它，再变成
 //!   Blocked 才算新的一次。
+//! - "新的一次 Blocked"按状态转换算：上一轮不是 Blocked、这一轮是。不能看 agent 状态的 `since`：
+//!   它是最近一条信号的时间，同一次 Blocked 里再来一条信号（比如权限确认之后 60 秒的
+//!   idle_prompt）也会变。两轮之间 Blocked → Working → Blocked 来回一趟时看不出来，算同一次；
+//!   每轮事件之后都会更新，这种情况只在一批事件里同时发生时才会出现。
 
 use std::collections::HashMap;
-use std::time::Instant;
 
 use crate::tabbar::TabStatus;
 use crate::tabs::TabId;
@@ -19,8 +22,6 @@ pub struct TabView {
     pub tab: TabId,
     /// tab 上显示的状态（Done 已读时是 None，见 `Pane::tab_status`）。
     pub status: Option<TabStatus>,
-    /// 状态是 Blocked 时，这次 Blocked 从什么时候开始（区分是不是新的一次）。
-    pub blocked_since: Option<Instant>,
     /// 用户正看着它：活动 tab，并且窗口有焦点。
     pub visible: bool,
 }
@@ -47,15 +48,18 @@ pub struct Attention {
 struct Mark {
     /// 跳过之后、用户看到它之前为 false：这期间再变成 Blocked 也不跳。
     armed: bool,
-    /// 已经处理过（跳过、在前台时出现，或者用户看到过）的那次 Blocked。
-    handled: Option<Instant>,
+    /// 上一轮是不是 Blocked（判断是不是新的一次）。
+    blocked: bool,
+    /// 这一次 Blocked 已经处理过（跳过、在前台时出现，或者用户看到过）。
+    handled: bool,
 }
 
 impl Default for Mark {
     fn default() -> Self {
         Mark {
             armed: true,
-            handled: None,
+            blocked: false,
+            handled: false,
         }
     }
 }
@@ -67,22 +71,22 @@ impl Attention {
         let mut bounce = false;
         for t in tabs {
             let mark = self.tabs.entry(t.tab).or_default();
+            let blocked = t.status == Some(TabStatus::Blocked);
+            if blocked && !mark.blocked {
+                mark.handled = false;
+            }
+            mark.blocked = blocked;
             if t.visible {
                 // 用户看到了：下一次 Blocked 可以再跳；正在 Blocked 的这一次算处理过。
                 mark.armed = true;
-                if t.blocked_since.is_some() {
-                    mark.handled = t.blocked_since;
-                }
+                mark.handled |= blocked;
                 continue;
             }
-            let Some(since) = t.blocked_since else {
-                continue;
-            };
-            if mark.handled == Some(since) {
+            if !blocked || mark.handled {
                 continue;
             }
             // Kelp 在前台时变成的 Blocked：角标已经能看到，之后转到后台也不补跳。
-            mark.handled = Some(since);
+            mark.handled = true;
             if !app_active && mark.armed {
                 bounce = true;
                 mark.armed = false;
@@ -94,17 +98,14 @@ impl Attention {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::tabs::TabList;
 
     struct World {
         ids: Vec<TabId>,
-        status: Vec<(Option<TabStatus>, Option<Instant>)>,
+        status: Vec<Option<TabStatus>>,
         active: usize,
         focused: bool,
-        t0: Instant,
     }
 
     impl World {
@@ -113,22 +114,18 @@ mod tests {
             let ids = (0..n).map(|_| tabs.open()).collect();
             World {
                 ids,
-                status: vec![(None, None); n],
+                status: vec![None; n],
                 active: 0,
                 focused: true,
-                t0: Instant::now(),
             }
         }
 
-        fn blocked(&mut self, i: usize, at: u64) {
-            self.status[i] = (
-                Some(TabStatus::Blocked),
-                Some(self.t0 + Duration::from_secs(at)),
-            );
+        fn blocked(&mut self, i: usize) {
+            self.set(i, Some(TabStatus::Blocked));
         }
 
         fn set(&mut self, i: usize, s: Option<TabStatus>) {
-            self.status[i] = (s, None);
+            self.status[i] = s;
         }
 
         fn views(&self) -> Vec<TabView> {
@@ -136,10 +133,9 @@ mod tests {
                 .iter()
                 .zip(&self.status)
                 .enumerate()
-                .map(|(i, (&tab, &(status, blocked_since)))| TabView {
+                .map(|(i, (&tab, &status))| TabView {
                     tab,
                     status,
-                    blocked_since,
                     visible: self.focused && i == self.active,
                 })
                 .collect()
@@ -162,12 +158,12 @@ mod tests {
     #[test]
     fn badge_counts_blocked_and_unread_done_outside_the_visible_tab() {
         let mut w = World::new(4);
-        w.blocked(1, 1);
+        w.blocked(1);
         w.set(2, Some(TabStatus::Done));
         w.set(3, Some(TabStatus::Working));
         assert_eq!(w.count(), 2);
         // 正看着的 tab 不算。
-        w.blocked(0, 1);
+        w.blocked(0);
         assert_eq!(w.count(), 2);
         // 切过去：那个 tab 不算了（Done 由 app 标成已读，状态变 None）。
         w.active = 2;
@@ -175,7 +171,7 @@ mod tests {
         assert_eq!(w.count(), 2, "tab 0 is now out of sight");
         // 窗口失焦：活动 tab 也算没在看。
         w.focused = false;
-        w.blocked(2, 5);
+        w.blocked(2);
         assert_eq!(w.count(), 3);
         // 回来。
         w.focused = true;
@@ -192,19 +188,23 @@ mod tests {
         let mut w = World::new(2);
         let mut a = Attention::default();
         // Kelp 在前台：后台 tab 变 Blocked，不跳。
-        w.blocked(1, 1);
+        w.blocked(1);
         assert!(!a.update(&w.views(), true));
-        // 转到后台：前台时就有的那次 Blocked 不补跳。
+        // 转到后台：前台时就有的那次 Blocked 不补跳。同一次 Blocked 里再来信号（agent 的
+        // since 会变，状态还是 Blocked）也不算新的一次。
         w.focused = false;
+        assert!(!a.update(&w.views(), false));
         assert!(!a.update(&w.views(), false));
         // 在后台新进入 Blocked：跳一次，之后不再跳。
         w.set(1, Some(TabStatus::Working));
         assert!(!a.update(&w.views(), false));
-        w.blocked(1, 2);
+        w.blocked(1);
         assert!(a.update(&w.views(), false));
         assert!(!a.update(&w.views(), false));
         // 没看过之前又进了一次 Blocked：不跳。
-        w.blocked(1, 3);
+        w.set(1, Some(TabStatus::Working));
+        assert!(!a.update(&w.views(), false));
+        w.blocked(1);
         assert!(!a.update(&w.views(), false));
         // 回来看了这个 tab，再切走、转后台：还是同一次 Blocked，不跳。
         w.focused = true;
@@ -214,7 +214,9 @@ mod tests {
         w.focused = false;
         assert!(!a.update(&w.views(), false));
         // 看过之后新的一次 Blocked：跳。
-        w.blocked(1, 4);
+        w.set(1, None);
+        assert!(!a.update(&w.views(), false));
+        w.blocked(1);
         assert!(a.update(&w.views(), false));
         // Done 不跳。
         w.set(0, Some(TabStatus::Done));
@@ -226,7 +228,7 @@ mod tests {
         let mut w = World::new(1);
         let mut a = Attention::default();
         w.focused = false;
-        w.blocked(0, 1);
+        w.blocked(0);
         assert_eq!(w.count(), 1);
         assert!(a.update(&w.views(), false));
         // 关掉 tab 后记录也清掉；同一个 id 不会复用，所以只是不留垃圾。

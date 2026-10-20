@@ -1154,13 +1154,9 @@ impl App {
             .iter()
             .filter_map(|tab| {
                 let pane = self.panes.get(&tab)?;
-                let blocked_since = pane.agent.status(now).and_then(|s| {
-                    matches!(s.state, kelp_agents::AgentState::Blocked(_)).then_some(s.since)
-                });
                 Some(TabView {
                     tab,
                     status: pane.tab_status(now),
-                    blocked_since,
                     visible: focused && active == Some(tab),
                 })
             })
