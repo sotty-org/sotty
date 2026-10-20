@@ -55,8 +55,8 @@ pub unsafe fn notice(ns_view: std::ptr::NonNull<std::ffi::c_void>, message: &str
 /// 在 view 所在的窗口上挂一个确认 sheet，不阻塞：马上返回，用户选完后在主线程上调用
 /// `on_done(true)`（点了确认按钮）或 `on_done(false)`（取消）。
 ///
-/// 取消是默认按钮：回车选的是取消，确认要用鼠标点（或者 Tab 过去按空格）。view 还不在
-/// 窗口里、或者不在主线程上时，直接当作取消。
+/// 按键：Esc 取消；Return 不触发任何按钮（确认要用鼠标点，或者 Tab 过去按空格）。view
+/// 还不在窗口里、或者不在主线程上时，直接当作取消。
 ///
 /// # Safety
 ///
@@ -83,8 +83,11 @@ pub unsafe fn confirm_sheet(
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&NSString::from_str(message));
     alert.setInformativeText(&NSString::from_str(detail));
-    // 先加的按钮是默认按钮（回车）、排在最右边：取消先加。
-    alert.addButtonWithTitle(&NSString::from_str(cancel_label));
+    // 取消先加，排在最右边。AppKit 只按标题 "Cancel" 自动给 Esc，Return 并不会绑到第一个
+    // 按钮上（复查时在进程里建 NSAlert 实测过）：两个按钮的快捷键都显式写，标题不是
+    // "Cancel" 时 Esc 也有效，确认按钮不绑任何键。
+    let cancel = alert.addButtonWithTitle(&NSString::from_str(cancel_label));
+    cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
     let confirm = alert.addButtonWithTitle(&NSString::from_str(confirm_label));
     confirm.setKeyEquivalent(&NSString::from_str(""));
     // block 是 Fn，回调只会调一次：放进 Cell 里取出来。

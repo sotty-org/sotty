@@ -193,7 +193,8 @@ impl Pane {
             return false;
         }
         // 发给程序的报告和方向键每行一条：一次最多一屏，免得一次猛甩（或者饱和到 i32::MAX
-        // 的滚动量）变成成千上万条输入。视口滚动由内核自己截到 scrollback 的两端。
+        // 的滚动量）变成成千上万条输入。视口滚动交给内核：kelp-vt 用 i64 算再夹到
+        // [0, history]，alacritty 后端在 scroll_viewport 里先把行数夹到 ±history。
         let rows = i32::from(self.size.rows.max(1));
         let capped = lines.clamp(-rows, rows);
         let modes = self.core.lock().modes();

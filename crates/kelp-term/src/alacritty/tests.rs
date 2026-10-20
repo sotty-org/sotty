@@ -406,3 +406,34 @@ fn mouse_focus_and_paste_follow_modes() {
     t.encode_paste("x\x1b[201~y", &mut out);
     assert_eq!(out, b"\x1b[200~x[201~y\x1b[201~");
 }
+
+/// 复查发现：视口不在底部时 Lines(i32::MAX) 在 debug 构建下让 alacritty 的加法溢出 panic；
+/// Pages(i32::MAX) 会逐页循环二十多亿次。现在都夹到 history 以内。
+#[test]
+fn huge_viewport_scrolls_are_clamped() {
+    let mut t = term(10, 4);
+    for i in 0..30 {
+        feed(&mut t, &format!("line {i}\r\n"));
+    }
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    let history = snap.viewport.history;
+    assert!(history > 20, "{history}");
+    t.scroll_viewport(ViewportScroll::Lines(3));
+    t.scroll_viewport(ViewportScroll::Lines(i32::MAX));
+    t.snapshot(&mut snap);
+    assert_eq!(snap.viewport.display_offset, history);
+    t.scroll_viewport(ViewportScroll::Lines(i32::MIN));
+    t.snapshot(&mut snap);
+    assert_eq!(snap.viewport.display_offset, 0);
+    let started = Instant::now();
+    t.scroll_viewport(ViewportScroll::Pages(i32::MAX));
+    t.scroll_viewport(ViewportScroll::Pages(i32::MIN));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    t.snapshot(&mut snap);
+    assert_eq!(snap.viewport.display_offset, 0);
+}

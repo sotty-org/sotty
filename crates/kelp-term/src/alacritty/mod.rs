@@ -435,9 +435,18 @@ impl TerminalCore for AlacrittyTerminal {
     }
 
     fn scroll_viewport(&mut self, scroll: ViewportScroll) {
+        // Kelp: alacritty 用 i32 加 display_offset（grid/mod.rs:166），n 极大时 debug 构建下
+        // 加法溢出 panic；翻页是逐页循环。先把行数夹到 ±history、页数夹到滚满 history 为止。
+        let history = self.term.grid().history_size();
+        let max_lines = i32::try_from(history).unwrap_or(i32::MAX);
+        let rows = self.term.screen_lines().max(1);
+        let max_pages = i32::try_from(history / rows + 1).unwrap_or(i32::MAX);
         match scroll {
-            ViewportScroll::Lines(n) => self.term.scroll_display(Scroll::Delta(n)),
+            ViewportScroll::Lines(n) => self
+                .term
+                .scroll_display(Scroll::Delta(n.clamp(-max_lines, max_lines))),
             ViewportScroll::Pages(n) => {
+                let n = n.clamp(-max_pages, max_pages);
                 for _ in 0..n.unsigned_abs() {
                     self.term.scroll_display(if n > 0 {
                         Scroll::PageUp
