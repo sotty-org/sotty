@@ -39,16 +39,18 @@ const MAX_BYTES: u64 = 64 * 1024;
 /// 只打开一次，检查和读取都对着同一个 fd：
 /// - `O_NOFOLLOW`：`<pid>.json` 是符号链接（比如指向旁边的 `.key`）时打开失败；
 /// - `O_NONBLOCK`：它是 FIFO 时 open 不会卡住探测线程；
-/// - 对 fd 做 fstat，不是普通文件就不读；读的时候最多读上限加一个字节，读到超限就不认，
+/// - 对 fd 做 fstat，不是普通文件、或者链接数不是 1（硬链接到 `.key` 也能绕过
+///   `O_NOFOLLOW`）就不读；读的时候最多读上限加一个字节，读到超限就不认，
 ///   检查和读取之间文件被换掉、变大都不怕。
 pub fn read(sessions_dir: &Path, pid: u32) -> Option<ClaudeSession> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path_for(sessions_dir, pid))
         .ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 {
         return None;
     }
     let mut bytes = Vec::new();
@@ -143,6 +145,21 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink(&key, tmp.path().join("4242.json")).unwrap();
+        assert!(read(tmp.path(), 4242).is_none());
+    }
+
+    /// 复查发现：硬链接不是符号链接，`O_NOFOLLOW` 拦不住。`<pid>.json` 硬链接到 `.key`
+    /// 时链接数是 2，不读。
+    #[test]
+    fn a_hard_link_to_the_key_file_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("4242.abcdef.key");
+        std::fs::write(
+            &key,
+            br#"{"pid":4242,"status":"idle","peerToken":"secret"}"#,
+        )
+        .unwrap();
+        std::fs::hard_link(&key, tmp.path().join("4242.json")).unwrap();
         assert!(read(tmp.path(), 4242).is_none());
     }
 

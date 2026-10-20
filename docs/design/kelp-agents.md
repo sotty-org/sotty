@@ -16,6 +16,8 @@ tab 上的图标和以后的通知、会话面板都从这里派生，所以 age
 
 ## 2. 三路信号
 
+> **第一版只用 OSC 7501 和进程探测（用户决定，2026-10-20）。** 不做 hook 安装器，也不引导用户装 hook。hook 的解析（`hooks.rs`）、融合规则里和 hook 有关的部分、`kelp agent event` 都保留，用户自己配了 hook 时照常生效，但不在第一版的验收范围里。下文写 hook 的部分是为以后留的设计。
+
 | 来源 | 怎么拿到 | 能说明什么 | 缺点 |
 |---|---|---|---|
 | hook 上报 | agent 的 hook 调用 `kelp agent event`，经 kelp-ipc 送到 app | 信息最全：每个事件、session id、权限请求、错误原因 | 要用户装 hook，Codex 还要 `/hooks` 信任【事实，调研 §3.4】；会漏掉一些转换，比如 Claude 被 Esc 中断没有对应的 hook【事实，调研 §4 引 Herdr】 |
@@ -105,7 +107,7 @@ tab 上的图标和以后的通知、会话面板都从这里派生，所以 age
 
 | 项 | 原因或等什么 |
 |---|---|
-| hook 安装器（写 `~/.claude`、`~/.codex` 的配置） | 改用户配置，属于对外写操作，等 orchestrator 和用户确认方案 |
+| hook 安装器（写 `~/.claude`、`~/.codex` 的配置） | 用户决定第一版不用 hook，不做 |
 | 系统通知、同一轮 2 s 内的去重 | 要签名的 .app 和权限申请，排在后面 |
 | 子任务树（OSC 7501 子记录、SubagentStart/Stop） | 等会话面板 |
 | Linux 进程探测（`/proc`） | v1 只做 macOS |

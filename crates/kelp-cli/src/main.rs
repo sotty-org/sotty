@@ -90,7 +90,8 @@ fn pane() -> Result<(PathBuf, Auth), String> {
 ///
 /// hook 命令是一条简单命令时，shell 直接 exec，父进程就是 agent；不是简单命令时
 /// （`kelp agent event … || true`），中间隔着 agent 每次新起的 sh。所以从父进程往上跳过
-/// shell，最多跳 [`MAX_SHELL_HOPS`] 层。只用父进程的话，这类 hook 的 pid 每次都不同，
+/// shell 和会 fork 的包装命令（`time`、`timeout`、`caffeinate`），最多跳 [`MAX_SHELL_HOPS`] 层。
+/// `env`、`nohup`、`nice` 是 exec 进去的，不会出现在父进程链上。只用父进程的话，这类 hook 的 pid 每次都不同，
 /// 全会被当成嵌套的 `claude -p` 丢掉。
 fn agent_pid() -> Option<u32> {
     let parent = u32::try_from(unsafe { libc::getppid() }).ok()?;
@@ -99,24 +100,32 @@ fn agent_pid() -> Option<u32> {
 
 const MAX_SHELL_HOPS: usize = 4;
 
-/// 从 `start` 往上找第一个不是 shell 的进程。`info` 给出一个进程的父进程和名字；查不到时
+/// 从 `start` 往上找第一个不是 shell 或包装命令的进程。`info` 给出一个进程的父进程和名字；查不到时
 /// 停在当前这一层。
 fn agent_ancestor(start: u32, info: impl Fn(u32) -> Option<(u32, String)>) -> Option<u32> {
     let mut pid = start;
     for _ in 0..MAX_SHELL_HOPS {
         match info(pid) {
-            Some((parent, name)) if is_shell(&name) && parent > 1 => pid = parent,
+            Some((parent, name)) if is_intermediary(&name) && parent > 1 => pid = parent,
             _ => break,
         }
     }
     Some(pid)
 }
 
-/// 登录 shell 的名字带 `-` 前缀（`-zsh`）。
-fn is_shell(name: &str) -> bool {
+/// shell 和会 fork 子进程、自己留在中间的包装命令。登录 shell 的名字带 `-` 前缀（`-zsh`）。
+fn is_intermediary(name: &str) -> bool {
     matches!(
         name.trim_start_matches('-'),
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "fish"
+            | "time"
+            | "timeout"
+            | "gtimeout"
+            | "caffeinate"
     )
 }
 
@@ -301,6 +310,16 @@ mod tests {
         );
         assert_eq!(agent_ancestor(20, table), Some(10));
         assert_eq!(agent_ancestor(30, table), Some(10));
+        // 复查发现：hook 命令套了 timeout、time、caffeinate，它们 fork 后留在中间。
+        let wrapped = |pid: u32| match pid {
+            10 => Some((1, "2.1.304".to_owned())),
+            20 => Some((10, "sh".to_owned())),
+            30 => Some((20, "timeout".to_owned())),
+            40 => Some((30, "time".to_owned())),
+            50 => Some((40, "caffeinate".to_owned())),
+            _ => None,
+        };
+        assert_eq!(agent_ancestor(50, wrapped), Some(10));
         // 查不到父进程信息时停在当前这一层。
         assert_eq!(agent_ancestor(99, table), Some(99));
         // 一路都是 shell 时最多跳 MAX_SHELL_HOPS 层。
@@ -315,6 +334,6 @@ mod tests {
     fn reads_this_process_name_and_parent() {
         let (parent, name) = proc_parent_and_name(std::process::id()).unwrap();
         assert_eq!(parent, u32::try_from(unsafe { libc::getppid() }).unwrap());
-        assert!(!name.is_empty() && !is_shell(&name), "{name}");
+        assert!(!name.is_empty() && !is_intermediary(&name), "{name}");
     }
 }
