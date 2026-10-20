@@ -22,7 +22,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use kelp_core::ViewPoint;
-use kelp_render::{FontConfig, FrameOutcome, GpuContext, RenderConfig, Renderer};
+use kelp_render::{FontConfig, FrameOutcome, GpuContext, RenderConfig, Renderer, SkipReason};
 
 use crate::commands::{self, Action, Platform};
 use crate::keymap;
@@ -466,11 +466,12 @@ impl App {
         let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id)) else {
             return;
         };
-        match pane.render(&mut w.renderer) {
-            // 还有字形在 worker 里。worker 完成时也会经 RenderWake 唤醒，两边都只是请求重画。
-            FrameOutcome::NeedsRedraw(_) => w.window.request_redraw(),
-            FrameOutcome::Skipped(reason) => debug!("frame skipped: {reason:?}"),
-            FrameOutcome::Presented(_) => {}
+        let outcome = pane.render(&mut w.renderer);
+        if let FrameOutcome::Skipped(reason) = outcome {
+            debug!("frame skipped: {reason:?}");
+        }
+        if needs_another_frame(outcome) {
+            w.window.request_redraw();
         }
         let cursor = pane.snapshot.cursor;
         if cursor.visible {
@@ -682,6 +683,18 @@ pub(crate) fn term_config(size: GridSize, clipboard: ClipboardPolicy) -> TermCon
     }
 }
 
+/// 这一帧之后要不要马上再画一帧。
+/// - NeedsRedraw：还有字形在 worker 里（worker 完成时也会经 RenderWake 唤醒）；
+/// - Reconfigured、Timeout：这一帧没 present，不重试的话画面会停在旧内容上（review #5）；
+/// - Occluded：等 `Occluded(false)` 再画；SyncHeld：内核同步输出结束时会发 Damage。
+fn needs_another_frame(outcome: FrameOutcome) -> bool {
+    matches!(
+        outcome,
+        FrameOutcome::NeedsRedraw(_)
+            | FrameOutcome::Skipped(SkipReason::Reconfigured | SkipReason::Timeout)
+    )
+}
+
 /// 当前网格和是否有还没应用到 pane 的变化。拖动窗口时一轮事件里会来很多次 Resized，
 /// 只记下最后一个，统一应用一次。
 #[derive(Debug)]
@@ -837,6 +850,25 @@ mod tests {
             cell_at((50.0, 12.0 + 32.0 * 24.0), 12, (16, 32), GRID),
             None
         );
+    }
+
+    #[test]
+    fn skipped_frames_that_lost_their_present_are_retried() {
+        let stats = kelp_render::PaneStats::default();
+        assert!(needs_another_frame(FrameOutcome::NeedsRedraw(stats)));
+        assert!(needs_another_frame(FrameOutcome::Skipped(
+            SkipReason::Reconfigured
+        )));
+        assert!(needs_another_frame(FrameOutcome::Skipped(
+            SkipReason::Timeout
+        )));
+        assert!(!needs_another_frame(FrameOutcome::Skipped(
+            SkipReason::Occluded
+        )));
+        assert!(!needs_another_frame(FrameOutcome::Skipped(
+            SkipReason::SyncHeld
+        )));
+        assert!(!needs_another_frame(FrameOutcome::Presented(stats)));
     }
 
     #[test]
