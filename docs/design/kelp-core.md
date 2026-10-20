@@ -15,10 +15,11 @@
 | kelp-render | 快照 → 像素，不依赖 winit | kelp-31 |
 | kelp-app、kelp-ipc、kelp-cli、kelp-agents | 窗口、输入、tab、socket、CLI、agent 识别 | kelp-aa |
 | kelp-rec | PTY 录制器（应答 `OSC 7501;?`） | orchestrator 派 subagent |
+| kelp-platform | 原生外壳：菜单栏、右键菜单、确认框、通知、Services、无障碍；平台差异都收在这里 | kelp-aa |
 
 ## 取舍
 
-1. **Cell 16 B（采用 kelp-render 方案，没有采用 kelp-vt 的 24 B）**。下划线颜色和超链接很少用到，所以和多码点 grapheme 一起放进行内的 `extras` 表。grapheme 存成 `Row::text` 里的一段 `TextRange`，稳态下不分配内存。
+1. **Cell 16 B（采用 kelp-render 方案，没有采用 kelp-vt 的 24 B）**。下划线颜色和超链接在一屏格子里的占比很小（超链接本身很常用，Claude Code 的文件路径和 URL 都走 OSC 8），所以和多码点 grapheme 一起放进行内的 `extras` 表；同一个链接的连续格子共用一条记录（`Row::push_extra` 会自动合并）。grapheme 存成 `Row::text` 里的一段 `TextRange`，稳态下不分配内存。
 2. **快照是视口的完整镜像，按行存储（采用 kelp-vt 方案）**。没有采用 kelp-render 后来改的"扁平存储 + 只放脏行"，理由有两个：
    - 渲染端自己也要重建行（选区、光标闪烁、悬停），所以手里必须有所有行的数据；
    - 整屏滚动时，镜像只要 `Vec<Row>::rotate_left`，不用搬动格子数据。
@@ -38,3 +39,12 @@
 
 - g：除 `parser/` 以外不写 `unsafe`。采纳。
 - h：用录制器确认 Claude Code 和 Codex 运行时没有宽度错位或闪烁。采纳，等 kelp-rec 好了再做。
+
+## UI 方案（2026-10-20 用户拍板：混合模式）
+
+依据是 `docs/research/ui-approaches.md`。
+
+- **原生**：窗口、菜单栏、右键菜单、确认框、通知、输入法、无障碍，放在 kelp-platform。
+- **wgpu 自绘**：tab 栏、侧栏、会话面板、命令面板。kelp-render 提供 UI 图层 API（矩形加文字 run，和网格共用同一个图集），没有采用"迷你快照"方案，因为 agent 状态图标、角标、关闭按钮都不是按格子排的。
+- 菜单栏、右键菜单、命令面板和快捷键共用一份命令表。
+- 第一版不做图形设置页，只用配置文件。
