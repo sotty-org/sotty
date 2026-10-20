@@ -290,8 +290,10 @@ pub struct App {
     scrollbar: crate::scrollbar::Scrollbar,
     /// 光标闪烁（跟着程序的 blinking；失焦、10 s 没有输入输出时常亮）。
     blink: crate::blink::Blink,
-    /// 为光标闪烁定的下一次醒来，到点重画。
+    /// 为光标和文字闪烁定的下一次醒来（两者较早的那个），到点重画。
     blink_wake_at: Option<Instant>,
+    /// 上一帧画出来的活动 pane 里有没有闪烁的字（SGR 5）：有才为文字闪烁定时醒来。
+    text_blinking: bool,
     /// 上一帧画的是哪个 tab、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
     scroll_seen: Option<(TabId, usize)>,
     /// 在等确认的那次粘贴，和给下一次编的号。
@@ -392,6 +394,7 @@ impl App {
             autoscroll_at: None,
             scrollbar: Default::default(),
             blink_wake_at: None,
+            text_blinking: false,
             scroll_seen: None,
             pending_paste: None,
             next_paste_id: 0,
@@ -1609,9 +1612,16 @@ impl App {
         let active = self.tabs.active();
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
+        self.text_blinking = false;
         if let Some(pane) = pane.as_deref_mut() {
             let blink = &self.blink;
-            pane.draw(&mut frame, w.chrome.grid, |b| blink.on(b, now));
+            pane.draw(
+                &mut frame,
+                w.chrome.grid,
+                |b| blink.on(b, now),
+                blink.text_on(now),
+            );
+            self.text_blinking = pane.view.has_blinking_text();
         }
         // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
         let scrollbar = pane.as_deref().and_then(|pane| {
@@ -2810,7 +2820,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.scrollbar.expire(now) {
             self.redraw();
         }
-        // 光标亮灭到了切换的时刻：重画（只改光标那一格，见 PaneView::set_cursor_blink_on）。
+        // 光标或闪烁的字亮灭到了切换的时刻：重画（只改光标那一格、有闪烁字的那几行）。
         if self.blink_wake_at.is_some_and(|t| t <= now) {
             self.redraw();
         }
@@ -2819,7 +2829,7 @@ impl ApplicationHandler<UserEvent> for App {
             .window
             .as_ref()
             .is_some_and(|w| w.occluded || w.gpu.lost());
-        self.blink_wake_at = blink_wake(&self.blink, blinking, paused, now);
+        self.blink_wake_at = blink_wake(&self.blink, blinking, self.text_blinking, paused, now);
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
         if self.reload_debounce.take_due(now) {
             self.reload_config(false);
@@ -3186,18 +3196,22 @@ fn cwd_source(after: Option<TabId>, active: Option<TabId>) -> Option<TabId> {
     after.or(active)
 }
 
-/// 光标闪烁下一次要醒来的时刻。`paused`：窗口被遮挡（看不见，也不画）或者 GPU 设备丢了
-/// （不再画）时不定时醒来；重新可见时那一帧会按当时的相位画，之后接着排。
+/// 闪烁下一次要醒来的时刻：光标（`blinking`）和闪烁的字（`has_text`，上一帧画出来的）
+/// 两个翻转时刻里较早的那个，只占一个定时器。`paused`：窗口被遮挡（看不见，也不画）或者
+/// GPU 设备丢了（不再画）时不定时醒来；重新可见时那一帧会按当时的相位画，之后接着排。
 fn blink_wake(
     blink: &crate::blink::Blink,
     blinking: bool,
+    has_text: bool,
     paused: bool,
     now: Instant,
 ) -> Option<Instant> {
     if paused {
         return None;
     }
-    blink.next_change(blinking, now)
+    let cursor = blink.next_change(blinking, now);
+    let text = blink.next_text_change(has_text, now);
+    cursor.into_iter().chain(text).min()
 }
 
 /// 新 tab（⌘T、New tab、Duplicate tab）的工作目录，按顺序取第一个还存在的目录：
@@ -4058,9 +4072,9 @@ mod tests {
     fn blinking_does_not_wake_a_paused_window() {
         let now = Instant::now();
         let blink = crate::blink::Blink::new(true, now);
-        assert!(blink_wake(&blink, true, false, now).is_some());
-        assert_eq!(blink_wake(&blink, true, true, now), None, "occluded");
-        assert_eq!(blink_wake(&blink, false, false, now), None, "steady");
+        assert!(blink_wake(&blink, true, false, false, now).is_some());
+        assert_eq!(blink_wake(&blink, true, true, true, now), None, "occluded");
+        assert_eq!(blink_wake(&blink, false, false, false, now), None, "steady");
     }
 
     #[test]
@@ -4076,6 +4090,46 @@ mod tests {
         assert_eq!(cwd_source(None, tabs.active()), Some(a));
         // 第一个 tab：没有来源。
         assert_eq!(cwd_source(None, None), None);
+    }
+
+    /// SGR 5：光标和文字共用一个醒来时间，取两个翻转时刻里较早的那个。光标的相位随输入
+    /// 归零，文字的按固定时钟走，所以两者错开时一个周期醒两次。
+    #[test]
+    fn blinking_text_and_cursor_share_the_earlier_wake() {
+        let t = Instant::now();
+        let mut blink = crate::blink::Blink::new(true, t);
+        let ms = Duration::from_millis;
+        // 300 ms 时有输入：光标下次在 800 ms 翻转，文字在 500 ms。
+        blink.activity(t + ms(300));
+        let now = t + ms(300);
+        assert_eq!(
+            blink_wake(&blink, true, true, false, now),
+            Some(t + ms(500))
+        );
+        assert_eq!(
+            blink_wake(&blink, true, false, false, now),
+            Some(t + ms(800)),
+            "cursor only"
+        );
+        assert_eq!(
+            blink_wake(&blink, false, true, false, now),
+            Some(t + ms(500)),
+            "text only"
+        );
+        let now = t + ms(600);
+        assert_eq!(
+            blink_wake(&blink, true, true, false, now),
+            Some(t + ms(800))
+        );
+        // 只有闪烁的字：光标不闪也照样醒；被遮挡、GPU 丢了时不醒。
+        assert_eq!(blink_wake(&blink, false, true, true, now), None, "paused");
+        // 失焦：文字停在亮，不为它醒来。
+        blink.set_focused(false, now);
+        assert_eq!(
+            blink_wake(&blink, false, true, false, now),
+            None,
+            "unfocused"
+        );
     }
 
     #[test]

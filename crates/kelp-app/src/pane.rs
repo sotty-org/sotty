@@ -169,7 +169,12 @@ impl Pane {
 
     /// 前台有没有 shell 以外的任务在跑（只计数时用它，不读整组进程）。
     pub fn is_running(&self) -> bool {
-        let pgid = self.foreground_pgid();
+        self.busy(self.foreground_pgid())
+    }
+
+    /// `pgid` 这个前台进程组是不是 shell 以外的任务。调用方读一次前台进程组，判断和后续
+    /// 读进程信息都用这一个值：分开读两次的话，中间前台可能已经换了。
+    fn busy(&self, pgid: Option<i32>) -> bool {
         let leader_parent = pgid
             .and_then(|g| u32::try_from(g).ok())
             .and_then(kelp_agents::process::parent_pid);
@@ -185,10 +190,11 @@ impl Pane {
     /// 前台有 shell 以外的任务在跑时，返回它的名字（关 tab、退出前要确认）。shell 空闲、
     /// 子进程已经退出时是 `None`。读进程表，只在关闭的时候调。
     pub fn running_process(&self) -> Option<String> {
-        if !self.is_running() {
+        let pgid = self.foreground_pgid();
+        if !self.busy(pgid) {
             return None;
         }
-        let pgid = self.foreground_pgid()?;
+        let pgid = pgid?;
         let procs = kelp_agents::process::process_group(pgid);
         // 进程表读不到（比如别的用户的进程）也照样算在跑，只是说不出名字。
         Some(crate::closing::process_name(&procs, pgid).unwrap_or_else(|| "a program".to_owned()))
@@ -199,11 +205,11 @@ impl Pane {
     /// 读不到，`cwd` 是 None。
     // 以后 kelp-core 暴露 OSC 133 的语义区，可以改用"是否在 C 和 D 之间"判断前台是不是 shell。
     pub fn foreground_cwd(&self) -> Foreground {
-        if !self.is_running() {
+        let pgid = self.foreground_pgid();
+        if !self.busy(pgid) {
             return Foreground::Shell;
         }
-        let cwd = self
-            .foreground_pgid()
+        let cwd = pgid
             .and_then(|g| u32::try_from(g).ok())
             .and_then(kelp_agents::process::cwd)
             .filter(|p| p.is_absolute());
@@ -495,7 +501,6 @@ impl Pane {
         }
     }
 
-    /// 程序用 OSC 7 报告的当前目录（kelp-vt 已经解码成绝对路径；不支持的后端没有）。
     /// 子进程用 OSC 7 报告的工作目录。host 不是本机（ssh 里的会话）时是 None：那是远端的
     /// 路径，本机就算有同名目录也不是它。
     pub fn cwd(&self) -> Option<PathBuf> {
@@ -534,13 +539,18 @@ impl Pane {
 
     /// 取快照（持锁只做这一件事），放锁后把这个 pane 画进 `frame` 里的 `rect`（逻辑像素）。
     /// `blink_on` 收到 [`cursor_blinks`](Self::cursor_blinks)，返回这一帧光标亮不亮。
+    /// `text_on` 是闪烁文字（SGR 5）这一帧亮不亮（`Blink::text_on`），每一帧都要给：屏上
+    /// 暂时没有闪烁的字时也设，之后新写进来的才不会按过期的相位画。画完以后
+    /// `view.has_blinking_text()` 说明这一帧有没有闪烁的字。
     pub fn draw(
         &mut self,
         frame: &mut kelp_render::Frame<'_>,
         rect: kelp_render::ui::Rect,
         blink_on: impl FnOnce(bool) -> bool,
+        text_on: bool,
     ) {
         self.prepare_draw(blink_on);
+        self.view.set_text_blink_on(text_on);
         frame.pane(&mut self.view, &mut self.snapshot, rect);
     }
 
@@ -1301,7 +1311,7 @@ mod tests {
         for _ in 0..200 {
             let rect = renderer.window_rect();
             let mut frame = renderer.begin_frame();
-            pane.draw(&mut frame, rect, |_| true);
+            pane.draw(&mut frame, rect, |_| true, true);
             match frame.present() {
                 kelp_render::FrameOutcome::Presented(_) => {
                     presented = true;
@@ -1324,6 +1334,71 @@ mod tests {
             "frame looks blank: {} colors",
             colors.len()
         );
+    }
+
+    /// SGR 5 的接法：`draw` 把文字闪烁的相位交给 view（灭的时候闪烁的字不画，画面要变），
+    /// 画完以后 `has_blinking_text` 报告屏上有闪烁的字，app 据此定时醒来。离屏画，不开窗口。
+    #[test]
+    fn blinking_text_follows_the_phase_given_to_draw() {
+        crate::test_util::with_deadline("sgr 5", crate::test_util::GPU_DEADLINE, || {
+            let config = crate::app::term_config(
+                SIZE,
+                Default::default(),
+                kelp_render::theme::Theme::dark().palette(),
+            );
+            let gate = WakeupGate::default();
+            let (wtx, _wakeups) = mpsc::channel();
+            let (ntx, notes) = mpsc::channel();
+            let listener = Listener {
+                gate: gate.clone(),
+                wakeups: wtx,
+                notes: ntx,
+            };
+            let script = "printf '\\033[5mBLINK\\033[0m plain'";
+            let options = SpawnOptions {
+                shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+                ..Default::default()
+            };
+            let core = Box::new(kelp_vt::Terminal::new(config));
+            let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+            wait_exit(&notes);
+
+            let ctx = kelp_render::GpuContext::new().unwrap();
+            let mut renderer = kelp_render::Renderer::new_offscreen(
+                ctx,
+                (800, 400),
+                2.0,
+                crate::app::render_config(&crate::config::Config::default()),
+                Arc::new(|| {}),
+            )
+            .unwrap();
+            let mut draw = |pane: &mut Pane, text_on: bool| {
+                for _ in 0..200 {
+                    let rect = renderer.window_rect();
+                    let mut frame = renderer.begin_frame();
+                    pane.draw(&mut frame, rect, |_| true, text_on);
+                    match frame.present() {
+                        kelp_render::FrameOutcome::Presented(_) => {
+                            return renderer.read_offscreen().unwrap().2;
+                        }
+                        kelp_render::FrameOutcome::NeedsRedraw(_) => {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
+                        kelp_render::FrameOutcome::Skipped(reason) => {
+                            panic!("frame skipped: {reason:?}")
+                        }
+                    }
+                }
+                panic!("renderer never presented");
+            };
+            let lit = draw(&mut pane, true);
+            assert!(pane.view.has_blinking_text());
+            let hidden = draw(&mut pane, false);
+            assert_ne!(lit, hidden, "the blinking text was not hidden");
+            // 灭的时候字藏起来了，但还算有闪烁的字，app 才会醒来把它画亮。
+            assert!(pane.view.has_blinking_text());
+            assert_eq!(draw(&mut pane, true), lit);
+        });
     }
 
     /// review #3：resize 之后，不等子进程输出，下一份快照就是新尺寸。
@@ -1940,7 +2015,9 @@ mod tests {
             wakeups: wtx,
             notes: ntx,
         };
-        let script = "printf '\\033[2 q'; sleep 0.3; printf '\\033[1 q'; sleep 30";
+        // 握手：先关掉闪烁并改标题，测试看到标题就知道 DECSCUSR 2 已经进了内核；等测试
+        // 发来一行，再打开闪烁。
+        let script = "printf '\\033[2 q\\033]2;steady\\007'; read x; printf '\\033[1 q'; sleep 30";
         let options = SpawnOptions {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
             ..Default::default()
@@ -1952,10 +2029,20 @@ mod tests {
             pane.core().lock().snapshot(&mut snap);
             snap.cursor.blinking
         };
-        // 先画一帧不闪的（DECSCUSR 2），再等内核收到 DECSCUSR 1，最多 10 s。
+        // 等内核收到 DECSCUSR 2（标题变了），画一帧不闪的；再让程序打开闪烁，等内核收到
+        // DECSCUSR 1。各最多 10 s。
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while pane.core().lock().title() != "steady" {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "DECSCUSR 2 never arrived"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         pane.prepare_draw(|_| true);
         assert!(!pane.cursor_blinks(), "steady at first");
+        pane.paste("go\r");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !core_blinks(&pane) {
             assert!(
                 std::time::Instant::now() < deadline,
