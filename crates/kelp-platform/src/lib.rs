@@ -12,4 +12,4 @@ pub use menu::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, Me
 mod macos;
 
 #[cfg(target_os = "macos")]
-pub use macos::{MenuBar, disable_automatic_window_tabbing};
+pub use macos::{MenuBar, ViewContent, disable_automatic_window_tabbing, extend_view, forget_view};
