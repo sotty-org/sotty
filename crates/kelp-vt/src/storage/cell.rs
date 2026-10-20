@@ -180,6 +180,11 @@ impl Cell {
     }
 
     #[inline]
+    pub(crate) fn has_text(self) -> bool {
+        self.codepoint().is_some()
+    }
+
+    #[inline]
     pub(crate) fn is_blank(self) -> bool {
         self.0 == 0
     }

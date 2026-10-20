@@ -344,8 +344,8 @@ impl TerminalCore for Terminal {
             ViewportScroll::Pages(n) => cur + n as i64 * rows,
             ViewportScroll::Top => history as i64,
             ViewportScroll::Bottom => 0,
-            // M2：跳到 OSC 133 提示符。
-            ViewportScroll::PrevPrompt | ViewportScroll::NextPrompt => cur,
+            ViewportScroll::PrevPrompt => self.st.prompt_offset(-1).map_or(cur, |o| o as i64),
+            ViewportScroll::NextPrompt => self.st.prompt_offset(1).map_or(cur, |o| o as i64),
         }
         .clamp(0, history as i64) as usize;
         if next != self.st.viewport_offset {

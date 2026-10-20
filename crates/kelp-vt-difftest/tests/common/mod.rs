@@ -44,6 +44,18 @@ pub const CASES: &[(&str, &[u8])] = &[
     ("tabs", b"a\tb\tc\x1b[3g\r\x1b[5C\x1bH\rq\tr"),
     ("dec_special_graphics", b"\x1b(0lqqk\x1b(Bx"),
     ("sync_output", b"\x1b[?2026hframe\x1b[?2026l"),
+    (
+        "ed2_at_prompt",
+        b"\x1b]133;A\x07$ ls\r\nout1\r\nout2\r\n\x1b]133;A\x07$ \x1b[H\x1b[2J",
+    ),
+    (
+        "ed2_not_at_prompt",
+        b"\x1b]133;A\x07$ ls\r\nout1\r\nout2\x1b[H\x1b[2J",
+    ),
+    (
+        "ed2_prompt_mid_screen",
+        b"\x1b]133;A\x07$ x\r\n\x1b]133;C\x07out\r\n\x1b]133;A\x07$ \x1b[2J",
+    ),
 ];
 
 /// 带 resize 的用例：(名字, 先喂的字节, 依次改成的尺寸, 之后再喂的字节)。

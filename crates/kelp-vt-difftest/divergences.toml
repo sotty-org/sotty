@@ -16,8 +16,8 @@ sequence = 'text\r\n\e[2J'
 ghostty = "ED 2 清屏，内容不进 scrollback；但主屏最后一个非空行是 OSC 133 提示符时，改成先推进 scrollback 再清（Terminal.zig eraseDisplay 的 .complete 分支，Ghostty #905：让提示符下的 ^L 不丢内容）"
 alacritty = "ED 2 先把屏幕内容推进 scrollback，再清屏"
 kelp = "ghostty"
-reason = "跟 ghostty，包括 OSC 133 提示符启发式。【推断】xterm 的 ED 2 不保存被清掉的内容。M2 用录制会话（Claude Code 会发 ED 2/3）再确认"
-status = "open"
+reason = "跟 ghostty，包括提示符启发式：从底部往上跳过空行，第一个有内容的行里有提示符区的格子（133;A 之后、B/C 之前写的）就先推进 scrollback，光标跟着上移，移出顶部则停在左上角。M2 已实现并和 libghostty 比对（common/mod.rs 的 ed2_* 用例）"
+status = "decided"
 found_by = "references.rs report_alacritty_vs_ghostty / erase_bce"
 
 [[divergence]]

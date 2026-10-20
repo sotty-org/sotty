@@ -622,3 +622,45 @@ fn selection_span_in_snapshot() {
         })
     );
 }
+
+#[test]
+fn viewport_stays_on_content_and_jumps_to_prompts() {
+    use kelp_core::ViewportScroll;
+    let mut t = term();
+    let mut text = String::new();
+    for i in 0..12 {
+        if i % 4 == 0 {
+            text.push_str("\x1b]133;A\x07");
+        }
+        text.push_str(&format!("line{i}\r\n"));
+    }
+    t.advance(text.as_bytes(), Instant::now());
+    let top = |t: &mut Terminal| {
+        let mut snap = RenderSnapshot::default();
+        t.snapshot(&mut snap);
+        snap.rows[0]
+            .cells
+            .iter()
+            .map(|c| c.ch)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    };
+    assert_eq!(top(&mut t), "line8");
+    t.scroll_viewport(ViewportScroll::Lines(3));
+    assert_eq!(top(&mut t), "line5");
+    // 回看时来了新输出：视口不动。
+    t.advance(b"more\r\n", Instant::now());
+    assert_eq!(top(&mut t), "line5");
+    t.scroll_viewport(ViewportScroll::PrevPrompt);
+    assert_eq!(top(&mut t), "line4");
+    t.scroll_viewport(ViewportScroll::PrevPrompt);
+    assert_eq!(top(&mut t), "line0");
+    t.scroll_viewport(ViewportScroll::NextPrompt);
+    assert_eq!(top(&mut t), "line4");
+    t.scroll_viewport(ViewportScroll::NextPrompt);
+    assert_eq!(top(&mut t), "line8");
+    t.scroll_viewport(ViewportScroll::NextPrompt);
+    t.scroll_viewport(ViewportScroll::Bottom);
+    assert_eq!(top(&mut t), "line9");
+}

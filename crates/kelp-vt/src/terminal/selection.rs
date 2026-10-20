@@ -37,6 +37,25 @@ fn class(c: Option<char>) -> Class {
 }
 
 impl State {
+    /// 上一个（`dir = -1`）或下一个（`dir = 1`）OSC 133 提示符行放到视口顶上时的 `viewport_offset`。
+    pub(crate) fn prompt_offset(&self, dir: i32) -> Option<usize> {
+        let pages = &self.screen().pages;
+        let history = pages.history();
+        let top = history - self.viewport_offset.min(history);
+        let is_prompt = |i: usize| {
+            pages
+                .row(i)
+                .is_some_and(|(_, r)| r.flags.contains(RowFlags::PROMPT))
+        };
+        let found = if dir < 0 {
+            (0..top).rev().find(|&i| is_prompt(i))
+        } else {
+            (top + 1..=history).find(|&i| is_prompt(i))
+        };
+        // 往下找不到时回到底部。
+        found.map(|i| history - i).or((dir > 0).then_some(0))
+    }
+
     /// 视口第 `row` 行的稳定编号。
     fn stable_row(&self, row: u16) -> u64 {
         let pages = &self.screen().pages;
@@ -162,8 +181,8 @@ impl State {
             };
             let mut line = String::new();
             let cells = page.cells(row);
-            for x in from as usize..=(to as usize).min(cells.len() - 1) {
-                let cell = cells[x];
+            let to = (to as usize).min(cells.len() - 1);
+            for (x, &cell) in cells.iter().enumerate().take(to + 1).skip(from as usize) {
                 if matches!(cell.wide(), Wide::SpacerTail | Wide::SpacerHead) {
                     continue;
                 }

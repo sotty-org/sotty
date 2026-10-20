@@ -134,6 +134,15 @@ impl Screen {
         r
     }
 
+    /// 这一行有没有提示符区的格子（OSC 133;A 之后、B / C 之前写的，含提示符的续行）。
+    pub(crate) fn row_has_prompt_cells(&self, y: u16) -> bool {
+        let tail = self.pages.tail();
+        let row = tail.rows[self.row_index(y)];
+        tail.cells(&row)[..row.len()]
+            .iter()
+            .any(|c| c.has_text() && c.semantic() == crate::storage::Semantic::Prompt)
+    }
+
     /// 活动区第 `y` 行在最后一页里的下标。
     #[inline]
     pub(crate) fn row_index(&self, y: u16) -> usize {

@@ -431,6 +431,12 @@ impl State {
                 }
             }
             self.screen_mut().pen_changed();
+            // 用户在回看历史：视口钉在原来的内容上，新输出不把它往上推。
+            if self.viewport_offset > 0 && !self.alt_active {
+                let history = self.primary.pages.history();
+                self.viewport_offset = (self.viewport_offset + n as usize).min(history);
+                self.full_damage = true;
+            }
         } else {
             self.rotate_rows(top, bottom, n as i32, blank);
         }
@@ -557,6 +563,26 @@ impl State {
                 }
             }
             Erase::All => {
+                // 主屏上最后一个非空行是 OSC 133 提示符时，先把屏幕内容推进 scrollback 再清屏：
+                // 在提示符下按 ^L 不丢输出（libghostty 的做法，见差异清单 ed2-scrollback）。
+                if !self.alt_active
+                    && let Some(last) = self.last_nonblank_row()
+                    && self.screen().row_has_prompt_cells(last)
+                {
+                    let (top, bottom) = (self.top, self.bottom);
+                    let c = self.screen().cursor;
+                    self.top = 0;
+                    self.bottom = rows - 1;
+                    self.scroll_up(last + 1);
+                    self.top = top;
+                    self.bottom = bottom;
+                    // 光标跟着内容一起上移；移出屏幕顶部的话停在左上角。
+                    let cursor = &mut self.screen_mut().cursor;
+                    match c.y.checked_sub(last + 1) {
+                        Some(y) => cursor.y = y,
+                        None => (cursor.x, cursor.y) = (0, 0),
+                    }
+                }
                 for row in 0..rows {
                     self.clear_screen_row(row, cols, blank);
                 }
@@ -568,6 +594,16 @@ impl State {
                 self.full_damage = true;
             }
         }
+    }
+
+    /// 活动区里最后一个有内容的行。
+    fn last_nonblank_row(&self) -> Option<u16> {
+        let screen = self.screen();
+        let tail = screen.pages.tail();
+        (0..self.rows).rev().find(|&y| {
+            let row = tail.rows[screen.row_index(y)];
+            tail.cells(&row)[..row.len()].iter().any(|c| !c.is_blank())
+        })
     }
 
     fn clear_screen_row(&mut self, y: u16, cols: usize, blank: Cell) {
