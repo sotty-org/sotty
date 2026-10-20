@@ -81,6 +81,7 @@
 
 - **precmd**（每次显示提示符之前，排在用户的 hook 之后）：
   1. 先取 `$?`；
+  - 只在第一次：`$KELP_BIN_DIR` 有值、是目录、还不在 `$path` 里时，加到 `$path` 最前面。这个目录由 app 建（kelp-aa），里面的 `kelp` 软链接指向 app 里的 `kelp-cli`；app 自己不改子进程的 PATH（kelp-f6 定的）。放到第一次 precmd 再加（Otty 的做法，【推断】据 kelp-f6 转述），是因为到那时 `/etc/zprofile` 的 path_helper、用户的 `.zshrc` 和 `.zlogin` 都已经设完 PATH，不会被它们盖掉。之后的提示符不再加，所以用户自己拿掉以后不会回来；从这个 shell 启动的 shell 继承 PATH，没有 hook，不会再加一次。【限制】关掉 shell integration、用 bash 或 fish 时，`kelp` 不在 PATH 里，只能用 `$KELP_BIN_DIR/kelp`；app 退出后目录被删，还活着的 shell 里这个路径会失效（和 `KELP_SOCKET` 一样）。
   2. 上一轮执行过命令（preexec 置过标记）时发 `OSC 133;D;<退出码>`。直接按回车、Ctrl+C 清空输入时不发 D：kelp-vt 不要求成对，发了反而会多一次 `CommandFinished`；
   3. 发 OSC 7：`file://$HOST$PWD`，路径按 RFC 3986 百分号编码（空格、`%`、非 ASCII、控制字符）。kelp-vt 解码后拒绝带控制字符和 bidi 字符的路径；
   4. 标题：OSC 2 设成 `%~`（家目录缩写成 `~`）的展开结果，去掉控制字符；
@@ -142,8 +143,9 @@
    - 只按回车时没有 D。
    - 也可以把输出喂给 kelp-vt，断言 `TermEvent` 的顺序和 `Pane::cwd()`。
 4. **框架**：fixture 的 `.zshrc` 里加一个 precmd，每次重写 `PS1`（模拟 p10k），断言 B 仍然在提示符末尾、A 在开头、不重复；设 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=true` 时 Kelp 不发 133。
-5. **加载阶段不输出**：`.zshrc` 加载完之前 PTY 上没有任何 Kelp 发的字节（p10k instant prompt 的要求）。
-6. **手动验证**（写进 kelp-shell.md §7）：真实 Kelp 里默认 zsh、oh-my-zsh、p10k 各开一个 tab，看标题、⌘T 的目录、^L 后往上翻还能看到之前的输出；`echo $ZDOTDIR` 是空的；`history` 里有之前的记录。
+5. **PATH**：`KELP_BIN_DIR` 指向临时目录，用户的 `.zshrc` 把 PATH 整个重设、`.zlogin` 再往前加一项。断言第一个提示符时它在最前面，第二个提示符不重复，`zsh -c` 子进程里也只有一份，用户拿掉后不回来；非登录 shell 一样；用户已经放进 PATH 时不挪；没设、空值、不存在、是文件时 PATH 不动（`the_kelp_bin_dir_*`）。
+6. **加载阶段不输出**：`.zshrc` 加载完之前 PTY 上没有任何 Kelp 发的字节（p10k instant prompt 的要求）。
+7. **手动验证**（写进 kelp-shell.md §7）：真实 Kelp 里默认 zsh、oh-my-zsh、p10k 各开一个 tab，看标题、⌘T 的目录、^L 后往上翻还能看到之前的输出；`echo $ZDOTDIR` 是空的；`history` 里有之前的记录。
 
 ## 8. 会改变用户看到的什么（给用户确认）
 

@@ -128,8 +128,25 @@ __kelp_update_prompt() {
 	fi
 }
 
+# Kelp: the app puts a `kelp` link to its command line tool in $KELP_BIN_DIR (it may be unset).
+# Put that directory in front of PATH once, at the first prompt: by then path_helper in
+# /etc/zprofile and every user file (.zshrc, .zlogin) has set PATH. Shells started from this one
+# inherit PATH and have no hooks, so they do not add it again.
+__kelp_bin_dir_pending=1
+__kelp_add_bin_dir() {
+	builtin emulate -L zsh
+	__kelp_bin_dir_pending=0
+	[[ -n ${KELP_BIN_DIR-} && -d $KELP_BIN_DIR ]] || builtin return 0
+	if (( ! ${path[(Ie)$KELP_BIN_DIR]} )); then
+		path=("$KELP_BIN_DIR" $path)
+	fi
+}
+
 __kelp_precmd() {
 	builtin local __kelp_status="$?"
+	if (( __kelp_bin_dir_pending )); then
+		__kelp_add_bin_dir
+	fi
 	if (( __kelp_command_ran )); then
 		__kelp_semantic "D;$__kelp_status"
 	fi
