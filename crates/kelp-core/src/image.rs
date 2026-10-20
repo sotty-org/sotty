@@ -89,7 +89,8 @@ pub struct ImagePolicy {
     pub allow_shared_memory: bool,
     /// 单个终端里所有图片数据的总上限，超出时淘汰最久没被摆放的图片。
     pub max_total_bytes: usize,
-    /// 单张图片宽或高的上限，单位是像素。
+    /// 单张图片宽或高的上限，单位是像素。默认和常见 GPU 的纹理单边上限（8192）一致；
+    /// 渲染端仍要按自己设备的实际上限缩小，不能假设这里的值一定放得下。
     pub max_dimension: u32,
 }
 
@@ -100,7 +101,7 @@ impl Default for ImagePolicy {
             allow_file: false,
             allow_shared_memory: false,
             max_total_bytes: 320 << 20,
-            max_dimension: 10_000,
+            max_dimension: 8192,
         }
     }
 }
