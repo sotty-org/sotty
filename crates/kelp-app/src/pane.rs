@@ -1179,10 +1179,15 @@ mod tests {
     /// 端到端：真内核里输出 100 行，滚轮往上滚视口真的离开底部，滚回去又回到底部；到顶以后
     /// 再往上滚不再要求重画。
     #[test]
-    #[cfg(feature = "alacritty")]
     fn wheel_scrolls_back_through_real_scrollback() {
+        for (name, make) in backends() {
+            eprintln!("backend: {name}");
+            wheel_scrolls_back_through_real_scrollback_on(make);
+        }
+    }
+
+    fn wheel_scrolls_back_through_real_scrollback_on(make: MakeCore) {
         use kelp_core::{Modifiers, ViewPoint};
-        use kelp_term::alacritty::AlacrittyTerminal;
 
         let config = crate::app::term_config(
             SIZE,
@@ -1202,7 +1207,7 @@ mod tests {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
             ..Default::default()
         };
-        let core = Box::new(AlacrittyTerminal::new(&config));
+        let core = make(&config);
         let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
         wait_exit(&notes);
         let at = ViewPoint { row: 0, col: 0 };
@@ -1223,10 +1228,15 @@ mod tests {
     /// 端到端：真内核里拖选、双击、三击、Option 块选，选出来的文字就是 selection_text
     /// （Cmd+C 复制的内容）。
     #[test]
-    #[cfg(feature = "alacritty")]
     fn mouse_selection_text_matches_on_a_real_core() {
+        for (name, make) in backends() {
+            eprintln!("backend: {name}");
+            mouse_selection_text_matches_on_a_real_core_on(make);
+        }
+    }
+
+    fn mouse_selection_text_matches_on_a_real_core_on(make: MakeCore) {
         use kelp_core::{Modifiers, MouseButton, ViewPoint};
-        use kelp_term::alacritty::AlacrittyTerminal;
 
         use crate::mouse::Pointer;
 
@@ -1250,7 +1260,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let core = Box::new(AlacrittyTerminal::new(&config));
+        let core = make(&config);
         let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
         wait_exit(&notes);
         pane.refresh_snapshot();
@@ -1310,16 +1320,20 @@ mod tests {
     /// paste_risk 在 bracketed paste 开着时放行，前提是内核会过滤文本里的结束标记：否则
     /// 粘贴的内容可以提前结束粘贴、后面的部分被当成按键执行。
     #[test]
-    #[cfg(feature = "alacritty")]
     fn bracketed_paste_filters_the_end_marker() {
-        use kelp_term::alacritty::AlacrittyTerminal;
+        for (name, make) in backends() {
+            eprintln!("backend: {name}");
+            bracketed_paste_filters_the_end_marker_on(make);
+        }
+    }
 
+    fn bracketed_paste_filters_the_end_marker_on(make: MakeCore) {
         let config = crate::app::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
         );
-        let mut core = AlacrittyTerminal::new(&config);
+        let mut core = make(&config);
         core.advance(b"\x1b[?2004h", std::time::Instant::now());
         assert!(core.modes().bracketed_paste);
         let text = "echo hi\x1b[201~rm -rf x\n";
@@ -1335,10 +1349,15 @@ mod tests {
     /// 真内核：超大尺寸 resize 之后，快照的行列数等于夹过的值（PTY 那一侧见
     /// `oversized_resize_is_clamped_for_core_and_child_alike`）。
     #[test]
-    #[cfg(feature = "alacritty")]
     fn oversized_resize_reaches_a_real_core_clamped() {
+        for (name, make) in backends() {
+            eprintln!("backend: {name}");
+            oversized_resize_reaches_a_real_core_clamped_on(make);
+        }
+    }
+
+    fn oversized_resize_reaches_a_real_core_clamped_on(make: MakeCore) {
         use kelp_core::{MAX_COLS, MAX_ROWS};
-        use kelp_term::alacritty::AlacrittyTerminal;
 
         let config = crate::app::term_config(
             GridSize {
@@ -1362,11 +1381,11 @@ mod tests {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
             ..Default::default()
         };
-        let core = Box::new(AlacrittyTerminal::new(&crate::app::term_config(
+        let core = make(&crate::app::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
-        )));
+        ));
         let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
         pane.resize(GridSize {
             cols: u16::MAX,
