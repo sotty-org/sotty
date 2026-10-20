@@ -196,6 +196,16 @@ fn handler_replies_are_written_back_to_pty() {
 }
 
 #[test]
+fn flush_replies_writes_replies_queued_from_main_thread() {
+    // 子进程只等输入、不再输出，所以应答只能靠 FlushReplies 送出去。
+    let run = spawn_sh(r#"read -r x; printf "got:%s" "$x""#, &[]);
+    run.handler.lock().replies.extend_from_slice(b"flushed\n");
+    run.sender.send(PtyMsg::FlushReplies).unwrap();
+    let (_, output) = run.wait_exit();
+    assert!(output.contains("got:flushed"), "output: {output:?}");
+}
+
+#[test]
 fn resize_reaches_child() {
     let run = spawn_sh("sleep 0.3; stty size", &[]);
     let size = PtySize {

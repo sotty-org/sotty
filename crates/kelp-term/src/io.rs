@@ -90,6 +90,9 @@ pub enum PtyMsg {
     /// 已经编码好的字节：按键、粘贴、IME 提交等。
     Input(Cow<'static, [u8]>),
     Resize(PtySize),
+    /// 主线程调用了会产生应答的内核方法（目前只有 `reply_clipboard`）之后发送。PTY 线程
+    /// 持锁取走应答写出，应答顺序始终由 PTY 线程决定，也不用等子进程的下一次输出。
+    FlushReplies,
     Shutdown,
 }
 
@@ -284,6 +287,13 @@ where
             match msg {
                 PtyMsg::Input(input) => state.write_list.push_back(input),
                 PtyMsg::Resize(size) => self.pty.on_resize(size),
+                PtyMsg::FlushReplies => {
+                    let mut replies = Vec::new();
+                    self.handler.lock().take_replies(&mut replies);
+                    if !replies.is_empty() {
+                        state.write_list.push_back(Cow::Owned(replies));
+                    }
+                }
                 PtyMsg::Shutdown => return false,
             }
         }
