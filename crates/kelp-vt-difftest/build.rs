@@ -3,9 +3,6 @@
 // 所以把 .a 单独拷进 OUT_DIR；静态库依赖 libc++（simdutf、highway），pkg-config 里没写，要手动加。
 fn main() {
     println!("cargo:rerun-if-env-changed=GHOSTTY_VT_DIR");
-    if std::env::var_os("CARGO_FEATURE_GHOSTTY").is_none() {
-        return;
-    }
     #[cfg(feature = "ghostty")]
     ghostty();
 }

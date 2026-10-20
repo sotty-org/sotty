@@ -31,6 +31,7 @@ const CASES: &[(&str, &[u8])] = &[
 ];
 
 fn references() -> Vec<Box<dyn Reference>> {
+    #[allow(unused_mut)] // 不开 ghostty feature 时只有一个参照
     let mut v: Vec<Box<dyn Reference>> = vec![Box::new(Alacritty::new(COLS, ROWS, 1000))];
     #[cfg(feature = "ghostty")]
     v.push(Box::new(kelp_vt_difftest::ghostty::Ghostty::new(

@@ -3,6 +3,8 @@
 //! 负载每个 64 MiB，debug 构建太慢，所以标成 ignored：
 //!   cargo test --release -p kelp-vt-difftest --features ghostty --test vt_bench -- --ignored --nocapture
 
+#![cfg(feature = "ghostty")]
+
 use std::path::PathBuf;
 
 use kelp_vt_difftest::alacritty::Alacritty;
@@ -46,7 +48,6 @@ fn run(make_b: impl Fn() -> Box<dyn Reference>) {
     assert!(failed.is_empty(), "有差异的负载：{failed:?}");
 }
 
-#[cfg(feature = "ghostty")]
 #[test]
 #[ignore = "64 MiB 负载，用 --release 跑"]
 fn workloads_alacritty_vs_ghostty() {
