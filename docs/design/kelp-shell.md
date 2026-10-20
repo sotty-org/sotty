@@ -15,7 +15,7 @@
 4. **窗口区域的划分抽成 kelp-app 里的纯函数模块 `chrome.rs`**，按 tab 位置（上、左、右）算出 tab 栏、标题条、网格、拖动区和红绿灯让位。app.rs 只调用它，和 kelp-aa 的改动不重叠。
 5. **外观**：主题的 `appearance` 通过 winit 的 `set_theme` 交给 NSWindow，这样红绿灯和原生控件的明暗跟主题一致。窗口背景色设成主题的终端背景色，live resize 时露出来的边缘不会闪白。
 
-## 1. 现状
+## 1. 开工前的现状（历史记录，不再更新）
 
 - 【事实】`crates/kelp-app/src/app.rs` 的 `create_window` 只设了标题、尺寸和 `visible(false)`，用的是标准标题栏。tab 栏画在内容区顶部，高 34 pt（`tabbar.rs` 的 `BAR_HEIGHT`），从 x = 0 开始。
 - 【事实】`main.rs` 关掉了 winit 的默认菜单；`resumed` 里先 `disable_automatic_window_tabbing`，再装 kelp-platform 的菜单栏。
@@ -385,7 +385,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 主题用的是 Ghostty 自带的主题时，报告里应该是 Approximate（Kelp 有同名主题）或 Not imported，不会读 Ghostty.app 里的主题库。
 14. `kelp import itermcolors`（§9.3）：自动测试只用 fixture，下面两步需要人眼看。
    - 找一个 `Color Space` 是 P3 的预设（iTerm2-Color-Schemes 里有几百个），`XDG_CONFIG_HOME=$(mktemp -d) cargo run -q -p kelp-cli -- import itermcolors <文件> --write`，用写出的主题启动 Kelp，和 iTerm2 里同一个预设并排比较，颜色应该看不出差别（超出 sRGB 的几种颜色在广色域屏幕上 iTerm2 会更艳）。
-   - 装了 iTerm2 的话：把一个没写 `Color Space` 的预设导入 iTerm2，和 Kelp 按 sRGB 读出来的比较，确认【待验证】的那一条。
+   - 装了 iTerm2 的话：把一个没写 `Color Space` 的预设导入 iTerm2，和 Kelp 导入的并排比较，颜色应该看不出差别（两边都按 Calibrated 读）。
 15. Dock 角标和跳动（规则见 `crates/kelp-app/src/attention.rs`；自动测试只覆盖纯逻辑和角标读回，跳动没法自动查）。用打包好的 Kelp 或 `cargo run`，开 3 个 tab，第 2、3 个各跑一个 Claude Code：
    - 停在第 1 个 tab，让第 2 个 tab 的 Claude Code 弹出权限确认（Blocked）：Dock 图标出现角标 1，图标不跳（Kelp 在前台）。
    - 切到别的 app：不跳（第 2 个 tab 是在前台时 Blocked 的）。再让第 3 个 tab 进入 Blocked：角标变 2，Dock 图标跳一次就停。第 3 个 tab 回答完、又进入 Blocked：不再跳。
@@ -405,7 +405,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
 19. 右键菜单（§10.6），开三个以上 tab：
    - 在第二个 tab 上右键：菜单是 New tab、Duplicate tab、Rename tab…、分隔线、Close tab、Close other tabs、Close tabs to the right；活动 tab 没有切过去；Ctrl+点击 tab 弹同一个菜单；
    - 在最后一个 tab 上右键：Close tabs to the right 是灰的；只剩一个 tab 时 Close other tabs 也是灰的；
-   - 在一个 tab 里跑 `cd /tmp && printf '\e]7;file://%s%s\a' "$(hostname)" "$PWD"`（手动报告目录），右键它选 Duplicate tab：新 tab 出现在它右边，`pwd` 是 `/private/tmp` 或 `/tmp`；在一个没有报告过目录的 tab 里 `cd /usr` 后 Duplicate，新 tab 在 `/usr`（kelp-aa 的回退规则合进来之前是主目录）；
+   - 在一个 tab 里跑 `cd /tmp && printf '\e]7;file://%s%s\a' "$(hostname)" "$PWD"`（手动报告目录），右键它选 Duplicate tab：新 tab 出现在它右边，`pwd` 是 `/private/tmp` 或 `/tmp`；在一个没有报告过目录的 tab 里 `cd /usr` 后 Duplicate，新 tab 在 `/usr`；再在活动 tab 以外的一个 tab 上右键选 New tab，新 tab 的目录是被点那个 tab 的，不是活动 tab 的；
    - Rename tab…：sheet 里预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
    - 双击一个 tab：弹出同一个 Rename sheet；
    - 先在终端里复制一段文字，再打开 Rename sheet：在输入框里按 ⌘A 全选、⌘C、⌘X、⌘V 都作用在输入框上，终端里没有粘贴进任何东西；终端里没有选区（菜单栏的 Copy 是灰的）时，输入框里的 ⌘C 照样能用；
@@ -485,13 +485,11 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 - **启动**：窗口先隐藏创建（现在就是这样），用 `window.theme()` 读系统当前的明暗，选好主题再交给渲染器，然后显示。这样第一帧就是对的颜色。实现是 `App::select_theme`，启动、重载、`ThemeChanged` 共用。
   - 【事实】macOS 上 `window.theme()` 总是返回 `Some`，和窗口是否显示无关：先读窗口自己的 `appearance`（`set_theme(None)` 之后为 nil），读不到就用 `NSApp.effectiveAppearance`，连这个方法都没有时是 `Light`（winit 0.30.13 `src/platform_impl/macos/window_delegate.rs` 的 `theme()`）。所以不需要"读不到时按深色处理"的分支。第一帧颜色对不对，仍由 §7 第 9 项第一条手动确认。
 - **从固定改成跟随**（热重载时）：先 `set_theme(None)`，再用 `window.theme()` 读一次当前值（§2.6）。
-- **切换时做的事**，集中在 `App::apply_theme`。现在的 `set_theme` 就是它的雏形，已经有 `#[expect(dead_code)]`：
-  1. `renderer.set_theme(theme)`；
-  2. 对每个 pane 调 `core.set_palette(&palette)`，后台 tab 也要调。【事实】`Palette` 带 `appearance`（kelp-core，main 0e15a61），所以颜色和明暗在同一次调用里一起交给内核，内核不会看到换了一半的主题。`theme.palette()` 负责填上 `theme.appearance()`。内核在这一步清掉程序用 OSC 4/10/11/12 设过的颜色；开了 mode 2031 并且颜色或明暗变了，就排一条 997；之后 DSR 996 按新的明暗应答（theming §10.8，用户决定 9）；
-  3. 每个 pane 调完 `set_palette` 并放开锁之后，给它的 PTY 线程发 `PtyMsg::FlushReplies`。【事实】997 是在 app 线程上产生的应答，不发的话，要等子进程下一次输出时才会写出去（`TerminalCore::set_palette` 的文档）。现在 app.rs 的 `set_theme` 没有发，主题链路接入时补上；
-  4. `set_window_background`，用终端背景色（用户决定 7）；
-  5. `window.set_theme(..)`，按上表；
-  6. 作废 tab 栏和状态条的缓存，然后重画。
+- **切换时做的事**：窗口的 `set_theme` 在 `App::select_theme` 里按上表设好，其余集中在 `App::apply_theme`：
+  1. `set_window_background`，用终端背景色（用户决定 7）；
+  2. `renderer.set_theme(theme)`，作废 tab 栏和状态条的缓存；
+  3. 对每个 pane 调 `Pane::set_palette`，后台 tab 也调。`Palette` 带 `appearance`，颜色和明暗在同一次调用里交给内核，内核不会看到换了一半的主题。内核在这一步清掉程序用 OSC 4/10/11/12 设过的颜色；开了 mode 2031 并且颜色或明暗变了，就排一条 997；之后 DSR 996 按新的明暗应答（theming §10.8，用户决定 9）。`set_palette` 放锁之后给 PTY 线程发 `PtyMsg::FlushReplies`：997 是在 app 线程上产生的应答，不发的话要等子进程下一次输出时才写出去；
+  4. 重画。
 - 新旧主题完全相同（`Theme: PartialEq`）时什么也不做，不推送 997。
 
 ### 8.5 标题栏和非活动窗口
@@ -651,7 +649,7 @@ kelp import itermcolors PATH [--write]
 
 **Otty 的映射**
 - 主配置不是合法的 TOML（同一个键写了两次），按行宽松解析，规则和 Ghostty 一样（theming §9.4 第 1、2 条），Otty 和 Ghostty 共用这个解析器。`.ottytheme` 是合法的 TOML，用 `toml` crate 解析。
-- `theme`、`theme-dark`、`auto-theme-dark-mode`：auto 为 true 时写成 `theme = { light, dark }`，为 false 时写成 `theme = "…"`（只用 `theme`）。【待验证】auto=false 的语义是我的推断，没有找到 Otty 的文档。
+- `theme`、`theme-dark`、`auto-theme-dark-mode`：auto 为 true 时写成 `theme = { light, dark }`，为 false 时写成 `theme = "…"`（只用 `theme`）。没写 auto 时同 false。【事实】Otty 1.5.4 自带的设置页（`Otty.app/Contents/Resources/settings-ui.html`）里，`auto-theme-dark-mode` 的默认值是 `false`，说明是 "Use `theme` for light and `theme-dark` for dark, switching automatically with the OS appearance."；`theme-dark` 的说明是 "Color theme used when `auto-theme-dark-mode` is enabled and the OS reports a dark appearance."。所以 auto 关着时 `theme-dark` 不起作用，报告里列为不导入。
 - 主题名按这个顺序找：
   1. Otty 配置目录下 `themes/*.ottytheme` 里，`[meta] name` 或文件名对得上的（用户自己的主题优先）：转成 Kelp 主题文件。和 Kelp 自带主题重名时文件名加 `-otty`（比如 `catppuccin-mocha-otty.toml`），因为 `themes::find` 先找用户目录，原名会盖住自带主题；
   2. Kelp 有同名的自带主题：直接引用，报告里算"近似"（Otty 自带主题的颜色不一定和 Kelp 的一样）；
@@ -704,7 +702,11 @@ kelp import itermcolors PATH [--write]
 - 转换的做法：先解码成线性值（P3 用 sRGB 曲线，Generic RGB 用 γ = 1.80078125），乘矩阵，按通道截断，再编码成 sRGB。超出 sRGB 的颜色算"近似"。
   - 矩阵的出处：用 macOS 自带的 `/System/Library/ColorSync/Profiles/` 里 `Display P3.icc`、`Generic RGB Profile.icc`、`sRGB Profile.icc` 的 rXYZ、gXYZ、bXYZ 标签算出 `inv(sRGB) × 源`，γ 取 Generic RGB 的 `rTRC`。
   - 和 AppKit 的实测结果相差不到 2e-4，换成 8 位全部一致（单元测试 `conversions_match_appkit`）。P3 的矩阵和 iTerm2-Color-Schemes `tools/gen.py`（MIT，86a776d）里的相差不到 3e-4，那边的 Calibrated 不做换算。
-- 没写 `Color Space` 时按 sRGB 读，和 iTerm2-Color-Schemes 的 `gen.py` 一样，报告里算"近似"。【待验证】iTerm2 自己怎么解释没写这个键的旧文件（iTerm2 是 GPL，不看它的代码）。不认识的写法同样按 sRGB 读，算"近似"。
+- 没写 `Color Space`、或者写法不认识时，和 iTerm2 一样按 Calibrated（Generic RGB）读，再换算成 sRGB。
+  - 【事实】iTerm2 读颜色字典时，`sRGB` 按 sRGB、`P3` 按 Display P3，其余（包括没写）一律用 `colorWithCalibratedRed:`；头文件里这个键的注释是 "Optional, defaults to calibrated"（iTerm2 master beb7cfb，`sources/Categories/NSDictionary+iTerm.m` 的 `colorValueForKey:`、`NSColor+iTerm.h`）。iTerm2 是 GPL，只读了代码弄清格式的语义（kelp-f1 同意），没有照着翻译。
+  - iTerm2-Color-Schemes 的 `gen.py` 把没写的当 sRGB，和 iTerm2 的显示不一致。Kelp 跟 iTerm2：用户在 iTerm2 里看到的就是这个颜色。
+  - 没写时报告里算"已映射"（"read as Calibrated like iTerm2"）；写法不认识时算"近似"，因为不知道写文件的程序本来想要什么。
+  - 差别不小：0.8 灰按 sRGB 是 `#cccccc`，按 Calibrated 是 `#d6d6d6`。
 - 【事实】iTerm2 "浅色、深色模式分开设置"的预设里，每个键有三份：不带后缀、`(Light)`、`(Dark)`（iTerm2-Color-Schemes 的 Heeler 就是这样，不带后缀的和 `(Dark)` 相同）。`(Light)`、`(Dark)` 两套不同时导入成两个主题 `<名字> Light`、`<名字> Dark`，提示 `theme = { light, dark }`；两套相同时只导入一个。
 - 主题文件不写明暗，按背景亮度猜，算"近似"。和 Kelp 自带主题重名时加 ` iTerm2`。
 
@@ -735,20 +737,25 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 
 ### 10.1 现状盘点
 
-【事实】命令表已经有了，在 `crates/kelp-app/src/commands.rs`：
+【事实】命令表在 `crates/kelp-app/src/commands.rs`：
 
-- `Action` 枚举，加上静态表 `COMMANDS: &[Command]`。每条命令有标题（sentence case，有测试检查）、所在菜单 `MenuSlot`、`separator_before`，以及 mac 和其他平台各一组快捷键。每组的第一个显示在菜单上，其余是别名。
-- `lookup(platform, key, mods)` 要求修饰键完全相等才算命中（多按一个 Option 就不算，留给内核）。`runs_on(action, repeat)` 规定只有切 tab 和翻页会跟着按键自动重复。`menu_bar()` 从表生成 `MenuBarSpec`，`CommandId` 就是命令在表里的下标。
-- 测试：快捷键查找、平台差异、没有两条命令共用一个快捷键、菜单 id 能映射回命令、自动重复规则、标题是 sentence case。
+- `Action` 枚举，加上静态表 `COMMANDS: &[Command]`。每条命令有稳定的 `id`（snake_case）、标题（sentence case）、所在菜单 `MenuSlot`、`separator_before`、启用条件 `When`、是否跟着自动重复，以及 mac 和其他平台各一组快捷键。每组的第一个显示在菜单上，其余是别名。
+- `lookup(platform, key, mods)` 要求修饰键完全相等才算命中（多按一个 Option 就不算，留给内核）。`menu_bar()` 从表生成 `MenuBarSpec`，`CommandId` 就是命令在表里的下标。
+- 测试：快捷键查找、平台差异、没有两条命令共用一个快捷键、菜单 id 能映射回命令、自动重复规则、启用条件、分发规则、标题是 sentence case。
 
 | 命令 | macOS | 其他平台 | 菜单 | 自动重复 |
 |---|---|---|---|---|
+| Settings… | Cmd+, | 无 | 应用菜单 | 否 |
+| Reload configuration | Cmd+Shift+, | Ctrl+Shift+, | 应用菜单 | 否 |
 | New tab | Cmd+T | Ctrl+Shift+T | Shell | 否 |
 | Close tab | Cmd+W | Ctrl+Shift+W | Shell | 否 |
 | Copy | Cmd+C | Ctrl+Shift+C | Edit | 否 |
 | Paste | Cmd+V | Ctrl+Shift+V | Edit | 否 |
+| Select all | Cmd+A | Ctrl+Shift+A | Edit | 否 |
 | Scroll up / down one page | Shift+PageUp / PageDown | 同左 | View | 是 |
 | Scroll to top / bottom | Cmd+↑ / Cmd+↓ | 无 | View | 否 |
+| Increase / decrease / reset font size | Cmd+= / Cmd+- / Cmd+0 | 无 | View | 加减是，重置否 |
+| Toggle full screen | Ctrl+Cmd+F | 无 | View | 否 |
 | Show previous / next tab | Cmd+Shift+[ / ]（`{` `}` 是别名） | Ctrl+Shift+Tab / Ctrl+Tab | Window | 是 |
 | Select tab 1–8、Select last tab | Cmd+1–8、Cmd+9 | Alt+1–8、Alt+9 | Window | 否 |
 | Quit | Cmd+Q | 无 | 应用菜单（平台放） | 否 |
@@ -756,20 +763,14 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 各条路径在哪里：
 
 - **菜单栏**：`kelp-platform/src/macos/menu.rs`。
-  - 应用菜单（About、Services、Hide、Hide others、Show all、Quit）由平台生成，Window 菜单的 Minimize、Zoom、Bring all to front 由平台补上。
+  - 应用菜单的 About、Services、Hide、Hide others、Show all、Quit 由平台生成，Window 菜单的 Minimize、Zoom、Bring all to front 由平台补上。
   - **只有带 Cmd 的快捷键会装成 key equivalent**。【事实】给 Shift+PageUp 装了 key equivalent 之后，不带 Shift 的 PageUp 也会被菜单吃掉（`tests/macos_menu.rs`）。
-  - 菜单项点击后回调 `(CommandId, is_repeat)`，app 发 `UserEvent::Command`，最后进 `App::perform`。
-- **键盘**：`app.rs` 的 `handle_key`。
-  - 松开：按 `held_keys` 只把"按下时交给过内核"的键交给内核。
-  - 按下：先 `commands::lookup`，命中就按 `runs_on` 判断后执行 `perform`，不命中再交给内核编码（`keymap::from_winit`，kitty 协议也在这里）。
-  - 子进程已退出时，按普通键会关掉 tab（`closes_exited_tab`），这条不走命令表。
+  - 启用状态由 target 的 `validateMenuItem:` 按 `When` 问 app；输入框正在编辑时，Cmd+C/V/X/A 交给输入框（§10.6）。
+  - 菜单项点击后回调 `(CommandId, is_repeat)`，app 发 `UserEvent::Command`，经 `dispatch_menu` 进 `App::perform`。
+- **键盘**：`app.rs` 的 `handle_key`，按 §10.3 的顺序走 `commands::dispatch`：命中且可用就执行，命中但不可用（或者是不该重复的自动重复）就吃掉，不命中再交给内核编码。子进程已退出时，按普通键会关掉 tab（`closes_exited_tab`），这条不走命令表。
+- **右键菜单**：`context_menu.rs`，见 §10.6。作用在被点的 tab 或链接上，所以不进命令表。
 - **执行**：`App::perform(action)` 一个 match 处理全部命令，菜单和键盘两条路径都汇到这里。
-- **还没有的**：
-  - 右键菜单：没有处理右键；
-  - 命令面板；
-  - 字号加减（Cmd+= / Cmd+- / Cmd+0）：不在表里，代码里也没有字号命令；
-  - Select all、Find、Clear、Rename tab、Open config、Reload config、Toggle full screen；
-  - 菜单项的启用状态：没有 `validateMenuItem`，所有项永远可点。
+- **还没有的**：命令面板、Find、Clear。
 
 ### 10.2 命令表的结构
 
@@ -874,8 +875,7 @@ pub enum Place {
 菜单内容是用户定的，Rename 的规则由 kelp-f1 替用户定（用户可以推翻）。【事实】下面是现在的实现。
 
 - **tab 菜单**：在 tab 或它的 × 上右键（或 Ctrl+点击）弹出，不切换到被点的 tab。
-  - New tab：在被点的 tab 右边开新 tab；
-  - Duplicate tab：在被点的 tab 右边开新 tab，工作目录是它最近一次用 OSC 7 报告的目录；没报告过、或者目录已经不在了，就用主目录（`App::duplicate_tab`，kelp-aa）；
+  - New tab、Duplicate tab：都在被点的 tab 右边开新 tab，工作目录从被点的 tab 取（不是活动 tab），规则见下面"新 tab 的目录"。【事实】两项现在做的事完全一样；以后 Duplicate 要不要多带点东西（比如自定义标题），待定；
   - Rename tab…：原生 sheet 加输入框，预填现在显示的标题。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
   - 分隔线；
   - Close tab；
@@ -890,7 +890,7 @@ pub enum Place {
 - **和 run loop 的关系**：弹菜单会转一个嵌套的 run loop，所以 `kelp_platform::pop_up_menu` 把弹出推到这一轮事件处理之后（`performSelector:withObject:afterDelay:0`），菜单项选中时只发一个 `UserEvent::ContextCommand` 给自己，不在菜单回调里改状态，也不持有内核锁（§6 的规则）。弹菜单之前结束正在进行的鼠标手势（选区拖动、tab 拖动、按住 ×），因为菜单接管了鼠标，它们收不到松开。
 - **sheet 里的编辑快捷键**：菜单栏的 Copy、Paste、Select all 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。【推断】不这样做的话，Rename sheet 里按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。
 - **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
-- 【事实】Kelp 现在没有 shell integration，macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以只靠 OSC 7 的话，Duplicate tab 多半落到主目录。kelp-f1 定的规则（由 kelp-aa 在 `open_tab_in` 内部实现，菜单这边的调用不变）：目录依次取 OSC 7、shell 进程（PTY 子进程）的 cwd（`proc_pidinfo`）、`$HOME`；New tab 也按这个规则继承活动 tab 的目录，第一个 tab 用 `$HOME`。shell integration 放进 backlog。
+- **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `cwd_source`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
 - 【待验证】别的平台还没有右键菜单：`pop_up_context_menu` 返回 false，按下照常处理。
 
 ## 11. 打包（`scripts/package-macos.sh`）
