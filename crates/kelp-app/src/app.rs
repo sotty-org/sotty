@@ -1609,9 +1609,8 @@ impl App {
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
         if let Some(pane) = pane.as_deref_mut() {
-            let blinks = pane.cursor_blinks();
-            pane.view.set_cursor_blink_on(self.blink.on(blinks, now));
-            pane.draw(&mut frame, w.chrome.grid);
+            let blink = &self.blink;
+            pane.draw(&mut frame, w.chrome.grid, |b| blink.on(b, now));
         }
         // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
         let scrollbar = pane.as_deref().and_then(|pane| {

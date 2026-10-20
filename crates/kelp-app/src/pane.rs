@@ -513,9 +513,23 @@ impl Pane {
     }
 
     /// 取快照（持锁只做这一件事），放锁后把这个 pane 画进 `frame` 里的 `rect`（逻辑像素）。
-    pub fn draw(&mut self, frame: &mut kelp_render::Frame<'_>, rect: kelp_render::ui::Rect) {
-        self.refresh_snapshot();
+    /// `blink_on` 收到 [`cursor_blinks`](Self::cursor_blinks)，返回这一帧光标亮不亮。
+    pub fn draw(
+        &mut self,
+        frame: &mut kelp_render::Frame<'_>,
+        rect: kelp_render::ui::Rect,
+        blink_on: impl FnOnce(bool) -> bool,
+    ) {
+        self.prepare_draw(blink_on);
         frame.pane(&mut self.view, &mut self.snapshot, rect);
+    }
+
+    /// 先刷新快照，再按这一帧的快照决定光标亮灭：反过来的话程序刚打开或关掉闪烁的那一帧
+    /// 会按上一帧的状态画。
+    fn prepare_draw(&mut self, blink_on: impl FnOnce(bool) -> bool) {
+        self.refresh_snapshot();
+        let on = blink_on(self.cursor_blinks());
+        self.view.set_cursor_blink_on(on);
     }
 
     fn encode(&self, f: impl FnOnce(&dyn TerminalCore, &mut Vec<u8>) -> bool) -> bool {
@@ -1222,7 +1236,7 @@ mod tests {
         for _ in 0..200 {
             let rect = renderer.window_rect();
             let mut frame = renderer.begin_frame();
-            pane.draw(&mut frame, rect);
+            pane.draw(&mut frame, rect, |_| true);
             match frame.present() {
                 kelp_render::FrameOutcome::Presented(_) => {
                     presented = true;
@@ -1820,6 +1834,54 @@ mod tests {
         run.pane.composing = false;
         run.pane.snapshot.cursor.visible = false;
         assert!(!run.pane.cursor_blinks(), "hidden");
+    }
+
+    /// 复查要求：光标亮灭按这一帧的快照判断。程序用 DECSCUSR 打开闪烁之后，第一次画就要
+    /// 看到 blinking，不能按上一帧（还没闪）的快照。
+    #[test]
+    fn blinking_is_decided_on_the_fresh_snapshot() {
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, _notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let script = "printf '\\033[2 q'; sleep 0.3; printf '\\033[1 q'; sleep 30";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let core_blinks = |pane: &Pane| {
+            let mut snap = RenderSnapshot::default();
+            pane.core().lock().snapshot(&mut snap);
+            snap.cursor.blinking
+        };
+        // 先画一帧不闪的（DECSCUSR 2），再等内核收到 DECSCUSR 1，最多 10 s。
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        pane.prepare_draw(|_| true);
+        assert!(!pane.cursor_blinks(), "steady at first");
+        while !core_blinks(&pane) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "DECSCUSR 1 never arrived"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut seen = None;
+        pane.prepare_draw(|b| {
+            seen = Some(b);
+            true
+        });
+        assert_eq!(seen, Some(true));
     }
 
     #[test]
