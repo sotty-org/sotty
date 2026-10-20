@@ -16,6 +16,7 @@ pub enum Call {
     Select(SelectOp),
     Mouse(MouseEvent),
     Key(KeyEvent),
+    Resize(GridSize),
 }
 
 #[derive(Default)]
@@ -45,7 +46,9 @@ impl TerminalCore for FakeCore {
 
     fn on_child_exit(&mut self) {}
 
-    fn resize(&mut self, _size: GridSize) {}
+    fn resize(&mut self, size: GridSize) {
+        self.calls.lock().unwrap().push(Call::Resize(size));
+    }
 
     fn snapshot(&mut self, _snap: &mut RenderSnapshot) {}
 

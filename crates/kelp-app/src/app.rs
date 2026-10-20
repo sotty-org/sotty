@@ -78,6 +78,41 @@ pub enum UserEvent {
     AgentProbe(probe::ProbeResult),
     /// `session.list`：主线程把会话列表发回给 IPC 线程。
     SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>),
+    /// 粘贴确认 sheet 的结果。`id` 对不上当前等待的那次粘贴时作废。
+    PasteDecision {
+        id: u64,
+        paste: bool,
+    },
+}
+
+/// 等用户确认的一次粘贴：确认之前切走或关掉了 tab，就作废，不会粘到别的 tab 里。
+#[derive(Debug)]
+struct PendingPaste {
+    id: u64,
+    tab: TabId,
+    text: String,
+}
+
+impl PendingPaste {
+    /// sheet 的结果 `id`、`paste` 到来时，这次粘贴要不要发出去：编号对得上、用户选了粘贴、
+    /// 而且它的 tab 还是活动 tab。
+    fn applies(&self, id: u64, paste: bool, active: Option<TabId>) -> bool {
+        self.id == id && paste && active == Some(self.tab)
+    }
+}
+
+/// 有风险的粘贴要问的话（标题、正文）。
+fn paste_prompt(risk: kelp_core::PasteRisk) -> (&'static str, &'static str) {
+    match risk {
+        kelp_core::PasteRisk::MultipleLines => (
+            "Paste multiple lines?",
+            "The shell may run each line as a command.",
+        ),
+        kelp_core::PasteRisk::ControlCharacters => (
+            "Paste text with control characters?",
+            "The text contains characters a program could treat as commands.",
+        ),
+    }
 }
 
 /// IPC 线程 → 主线程。EventLoopProxy 放在锁里，保证 Sync。
@@ -192,6 +227,9 @@ pub struct App {
     mouse: crate::mouse::Pointer,
     /// 拖选区到网格外时，下一次自动滚动的时间。
     autoscroll_at: Option<Instant>,
+    /// 在等确认的那次粘贴，和给下一次编的号。
+    pending_paste: Option<PendingPaste>,
+    next_paste_id: u64,
     /// 为 agent 定的下一次醒来（融合窗口结束、补探测）。到点后在 about_to_wait 里处理。
     agent_wake_at: Option<Instant>,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
@@ -229,6 +267,8 @@ impl App {
             pixel_scroll: Default::default(),
             mouse: Default::default(),
             autoscroll_at: None,
+            pending_paste: None,
+            next_paste_id: 0,
             tokens: Tokens::default(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
@@ -388,6 +428,9 @@ impl App {
         if previous == Some(id) {
             self.end_mouse_gesture(None);
         }
+        if self.pending_paste.as_ref().is_some_and(|p| p.tab == id) {
+            self.pending_paste = None;
+        }
         self.tabs.close(id);
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
         if let Some(pane) = self.panes.remove(&id) {
@@ -412,8 +455,9 @@ impl App {
             if let Some(id) = previous {
                 self.cancel_composition(id);
             }
-            // 拖动中切走：手势也属于原来那个 tab。
+            // 拖动中切走：手势也属于原来那个 tab。等确认的粘贴同理，作废。
             self.end_mouse_gesture(previous);
+            self.pending_paste = None;
             let focused = self.window.as_ref().is_some_and(|w| w.focused);
             if let Some(pane) = previous.and_then(|id| self.panes.get(&id)) {
                 pane.focus(false);
@@ -684,7 +728,13 @@ impl App {
         }
     }
 
+    /// 粘贴。程序没开 bracketed paste、内容又可能被当成命令执行时（见
+    /// `kelp_core::paste_risk`），先挂一个确认 sheet，用户选了 Paste 才发出去。
     fn paste(&mut self) {
+        // 已经有一次在等确认：sheet 挡着窗口，不再叠一个。
+        if self.pending_paste.is_some() {
+            return;
+        }
         let text = match self.clipboard().map(|c| c.get_text()) {
             Some(Ok(text)) => text,
             Some(Err(err)) => {
@@ -693,10 +743,66 @@ impl App {
             }
             None => return,
         };
-        if let Some(pane) = self.active_pane() {
+        let Some(tab) = self.tabs.active() else {
+            return;
+        };
+        let Some(pane) = self.panes.get(&tab) else {
+            return;
+        };
+        let bracketed = pane.core().lock().modes().bracketed_paste;
+        match kelp_core::paste_risk(&text, bracketed) {
+            None => self.send_paste(tab, &text),
+            Some(risk) => self.ask_paste(tab, text, risk),
+        }
+    }
+
+    fn send_paste(&self, tab: TabId, text: &str) {
+        if let Some(pane) = self.panes.get(&tab)
+            && pane.exited.is_none()
+        {
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
-            pane.paste(&text);
+            pane.paste(text);
             self.redraw();
+        }
+    }
+
+    fn ask_paste(&mut self, tab: TabId, text: String, risk: kelp_core::PasteRisk) {
+        self.next_paste_id += 1;
+        let id = self.next_paste_id;
+        self.pending_paste = Some(PendingPaste { id, tab, text });
+        let (title, body) = paste_prompt(risk);
+        let proxy = self.proxy.clone();
+        let on_done = move |paste: bool| {
+            let _ = proxy.send_event(UserEvent::PasteDecision { id, paste });
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &self.window
+            && let Ok(handle) = w.window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe {
+                kelp_platform::confirm_sheet(
+                    handle.ns_view,
+                    title,
+                    body,
+                    "Paste",
+                    "Cancel",
+                    on_done,
+                )
+            };
+            return;
+        }
+        // 没有原生 sheet（还没有窗口、或者别的平台）：当作取消，宁可不粘。
+        on_done(false);
+    }
+
+    fn paste_decided(&mut self, id: u64, paste: bool) {
+        let Some(pending) = self.pending_paste.take_if(|p| p.id == id) else {
+            return;
+        };
+        if pending.applies(id, paste, self.tabs.active()) {
+            self.send_paste(pending.tab, &pending.text);
         }
     }
 
@@ -1486,6 +1592,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.agent_changed(tab);
                 }
             }
+            UserEvent::PasteDecision { id, paste } => self.paste_decided(id, paste),
             UserEvent::SessionList(reply) => {
                 let _ = reply.send(self.session_list());
             }
@@ -1659,7 +1766,8 @@ pub(crate) fn term_config(
     palette: Palette,
 ) -> TermConfig {
     TermConfig {
-        size,
+        // 和 Pane 交给 PTY 的一样夹过：TerminalCore::resize 的约定是内核按原样使用。
+        size: size.clamped(),
         // libghostty 的经验：按字节限制才快（handoff §4）。默认 10 MiB，和 kelp-vt 再对。
         scrollback_bytes: 10 << 20,
         palette,
@@ -2408,6 +2516,42 @@ mod tests {
             detail.starts_with("Fallback font not found: No Such Symbols"),
             "{detail}"
         );
+    }
+
+    #[test]
+    fn paste_prompts_use_the_agreed_copy() {
+        use kelp_core::PasteRisk;
+        assert_eq!(
+            paste_prompt(PasteRisk::MultipleLines),
+            (
+                "Paste multiple lines?",
+                "The shell may run each line as a command."
+            )
+        );
+        assert_eq!(
+            paste_prompt(PasteRisk::ControlCharacters),
+            (
+                "Paste text with control characters?",
+                "The text contains characters a program could treat as commands."
+            )
+        );
+    }
+
+    /// 确认期间切走或关掉了 tab、或者是上一次 sheet 迟到的结果：都不粘。
+    #[test]
+    fn a_confirmed_paste_only_goes_to_the_tab_it_was_for() {
+        let mut tabs = TabList::default();
+        let (a, b) = (tabs.open(), tabs.open());
+        let pending = PendingPaste {
+            id: 7,
+            tab: a,
+            text: "ls\nrm x".into(),
+        };
+        assert!(pending.applies(7, true, Some(a)));
+        assert!(!pending.applies(7, false, Some(a)), "cancelled");
+        assert!(!pending.applies(7, true, Some(b)), "switched away");
+        assert!(!pending.applies(7, true, None), "closed");
+        assert!(!pending.applies(6, true, Some(a)), "stale sheet");
     }
 
     #[test]

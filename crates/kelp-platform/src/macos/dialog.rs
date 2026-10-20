@@ -1,7 +1,9 @@
 //! 原生确认框（UI 决定：确认框用 NSAlert）。
 
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSModalResponse,
+};
 use objc2_foundation::NSString;
 
 /// 弹一个模态确认框，用户点了确认按钮返回 true。不在主线程上时直接返回 false（当作取消）。
@@ -48,4 +50,49 @@ pub unsafe fn notice(ns_view: std::ptr::NonNull<std::ffi::c_void>, message: &str
     alert.setInformativeText(&NSString::from_str(detail));
     alert.addButtonWithTitle(&NSString::from_str("OK"));
     alert.beginSheetModalForWindow_completionHandler(&window, None);
+}
+
+/// 在 view 所在的窗口上挂一个确认 sheet，不阻塞：马上返回，用户选完后在主线程上调用
+/// `on_done(true)`（点了确认按钮）或 `on_done(false)`（取消）。
+///
+/// 取消是默认按钮：回车选的是取消，确认要用鼠标点（或者 Tab 过去按空格）。view 还不在
+/// 窗口里、或者不在主线程上时，直接当作取消。
+///
+/// # Safety
+///
+/// `ns_view` 必须指向一个活着的 NSView。
+pub unsafe fn confirm_sheet(
+    ns_view: std::ptr::NonNull<std::ffi::c_void>,
+    message: &str,
+    detail: &str,
+    confirm_label: &str,
+    cancel_label: &str,
+    on_done: impl FnOnce(bool) + 'static,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        on_done(false);
+        return;
+    };
+    // SAFETY: 调用方保证这是一个活着的 NSView。
+    let view: &objc2_app_kit::NSView = unsafe { ns_view.cast().as_ref() };
+    let Some(window) = view.window() else {
+        on_done(false);
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.setInformativeText(&NSString::from_str(detail));
+    // 先加的按钮是默认按钮（回车）、排在最右边：取消先加。
+    alert.addButtonWithTitle(&NSString::from_str(cancel_label));
+    let confirm = alert.addButtonWithTitle(&NSString::from_str(confirm_label));
+    confirm.setKeyEquivalent(&NSString::from_str(""));
+    // block 是 Fn，回调只会调一次：放进 Cell 里取出来。
+    let on_done = std::cell::Cell::new(Some(on_done));
+    let handler = block2::RcBlock::new(move |response: NSModalResponse| {
+        if let Some(f) = on_done.take() {
+            f(response == NSAlertSecondButtonReturn);
+        }
+    });
+    alert.beginSheetModalForWindow_completionHandler(&window, Some(&handler));
 }
