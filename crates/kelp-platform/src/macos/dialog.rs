@@ -1,10 +1,11 @@
 //! 原生确认框（UI 决定：确认框用 NSAlert）。
 
-use objc2::MainThreadMarker;
+use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSModalResponse,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
+    NSModalResponse,
 };
-use objc2_foundation::NSString;
+use objc2_foundation::{NSObjectProtocol, NSString};
 
 /// 弹一个模态确认框，用户点了确认按钮返回 true。不在主线程上时直接返回 false（当作取消）。
 ///
@@ -12,10 +13,13 @@ use objc2_foundation::NSString;
 /// AppKit 给 "Cancel" 的 Esc。一个按钮只能有一个快捷键，回车和 Esc 不能同时给取消，所以
 /// 选了两个都确定可靠的组合：Esc 一定能关掉，回车一定不会误确认。会阻塞主线程直到用户选择，
 /// 只用于用户刚刚主动发起、需要马上确认的操作。
+///
+/// app 不在前台时（比如从 Dock 退出）先把 app 激活，确认框才会出现在最前面。
 pub fn confirm(message: &str, detail: &str, confirm_label: &str, cancel_label: &str) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
+    bring_to_front(mtm);
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&NSString::from_str(message));
@@ -26,6 +30,20 @@ pub fn confirm(message: &str, detail: &str, confirm_label: &str, cancel_label: &
     confirm.setKeyEquivalent(&NSString::from_str(""));
     cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
     alert.runModal() == NSAlertFirstButtonReturn
+}
+
+fn bring_to_front(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    if app.isActive() {
+        return;
+    }
+    // `activate` 从 macOS 14 才有，之前的系统用 `activateIgnoringOtherApps:`。
+    if app.respondsToSelector(sel!(activate)) {
+        app.activate();
+    } else {
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
 }
 
 /// 在 view 所在的窗口上挂一个提示 sheet，只有一个 "OK" 按钮。不阻塞：马上返回，用户点了

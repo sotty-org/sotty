@@ -285,6 +285,7 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 | tab 布局 | `tabbar.rs` 单元测试 | 竖排的命中测试、滚动、活动 tab 完整露出 |
 | 双击设置解析 | `kelp-platform` 单元测试 | `Maximize` / `Minimize` / `None` / 缺失 / 旧键 / 未知值 |
 | 标题栏几何 | `kelp-platform/tests/macos_titlebar.rs`（harness = false，主线程） | 用**不显示**的 NSWindow 跑 `titlebar_metrics`：高度等于 `contentLayoutRect` 推出来的值，按钮在标题栏内并且垂直居中；内容视图换成翻转的视图（winit 的视图就是翻转的）时结果不变；标题栏空白处的 hitTest 落在 content view 上（系统行为变了会第一时间发现） |
+| 系统发起的退出 | `kelp-platform/tests/macos_terminate.rs`（harness = false，子进程） | 子进程里跑不显示窗口的 winit 事件循环，在事件处理之外调 `terminate:`（和 Dock 的 Quit 同一个入口）：app 在等答复时照常收到事件；答复取消后进程继续，再来一次还会问；答复退出时先收到 `exiting` 再结束进程；delegate 的类自己实现了 `applicationShouldTerminate:` 时不覆盖、返回 Err |
 | 渲染 | kelp-render 离屏 golden | 三种位置的 tab 栏截图，浅色和深色各一张 |
 
 **用"不显示的 NSWindow"做自动测试时的约束**（orchestrator 2026-10-20 定，以后改这类测试都要遵守）：
@@ -357,6 +358,12 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 拖到一半按 Cmd+Tab 切走：回来后顺序不变，没有残留的拖动；
    - 拖 tab 时窗口不动（§2.4 的更正）。横排时拖 tab 和加号、竖排时拖侧栏里的 tab，窗口都不能跟着走；
    - 在 tab 栏空白处、竖排时侧栏顶部和标题条上拖动窗口，都能拖；双击按系统设置缩放，和以前一样。
+11. 系统发起的退出：先开两个 tab，一个跑 `sleep 600`，另一个空闲；再切到别的 app，让 Kelp 不在前台。
+   - 在 Dock 的 Kelp 图标上右键选 Quit：Kelp 应该来到前台，弹出 "Quit Kelp?"，正文是 "1 tab has a running process."。【待验证】app 不在前台时确认框能不能自己到最前面，已经加了激活，要实机看。
+   - 点 Cancel：Kelp 照常运行，两个 tab 都在。再从 Dock 退出一次，还会再问。
+   - 点 Quit：Kelp 退出，`sleep` 被结束（`pgrep -f "sleep 600"` 查不到）。`~/Library/Application Support/Kelp/run/` 下没有残留这次进程的 `kelp-<pid>.sock`。
+   - 把 `sleep` 停掉，再从 Dock 退出：不问，直接退出。
+   - 可选：开着 `sleep 600` 注销或关机，Kelp 先问。点 Cancel，系统提示 Kelp 中断了注销；点 Quit，注销接着进行。
 
 ## 8. 主题系统
 

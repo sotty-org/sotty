@@ -2,12 +2,14 @@
 
 mod dialog;
 mod menu;
+mod terminate;
 mod view;
 mod window;
 
 pub use dialog::{confirm, confirm_sheet, notice};
 
 pub use menu::MenuBar;
+pub use terminate::{handle_terminate_requests, reply_to_terminate, terminate_pending};
 pub use view::{ViewContent, discard_marked_text, extend_view, forget_view, set_tooltip};
 pub use window::{
     double_click_action, keep_window_still_on_drag, set_window_background, titlebar_metrics,

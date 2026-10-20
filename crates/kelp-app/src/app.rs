@@ -96,6 +96,8 @@ pub enum UserEvent {
         id: u64,
         paste: bool,
     },
+    /// 系统要退出（Dock 的 Quit、关机、注销），等 app 答复（kelp-shell.md §7）。
+    TerminateRequested,
 }
 
 /// 等用户确认的一次粘贴：确认之前切走或关掉了 tab，就作废，不会粘到别的 tab 里。
@@ -408,6 +410,19 @@ impl App {
                 warn!("{problem}");
                 // 多半是升级 winit 后它的视图自己实现了这个方法（kelp-shell.md §2.4）。开发时
                 // 要看得见，不能只留一条日志；发布版不打扰用户。
+                if cfg!(debug_assertions) {
+                    self.config_problems.push(problem);
+                }
+            }
+            // Dock 的 Quit、关机、注销也要先问（kelp-shell.md §7）。放在这里是为了和上面一样，
+            // 失败时赶得上下面的启动提示。
+            let proxy = self.proxy.clone();
+            if let Err(err) = kelp_platform::handle_terminate_requests(move || {
+                let _ = proxy.send_event(UserEvent::TerminateRequested);
+            }) {
+                let problem =
+                    format!("quitting from the Dock or at logout will not ask first: {err}");
+                warn!("{problem}");
                 if cfg!(debug_assertions) {
                     self.config_problems.push(problem);
                 }
@@ -2293,7 +2308,20 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = reply.send(self.session_list());
             }
             UserEvent::ConfigChanged => self.reload_debounce.poke(Instant::now()),
+            UserEvent::TerminateRequested => {
+                // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
+                // 然后直接结束进程，run_app 不会返回。
+                #[cfg(target_os = "macos")]
+                kelp_platform::reply_to_terminate(self.confirm_quit());
+            }
         }
+    }
+
+    /// 系统退出时 AppKit 直接结束进程，App 不会被 drop，所以要清理的东西在这里放掉：
+    /// IPC 的 socket 文件，以及 pane（挂断子进程）。正常退出时也会先经过这里。
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.ipc = None;
+        self.panes.clear();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
