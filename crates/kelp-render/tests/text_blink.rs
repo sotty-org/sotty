@@ -104,6 +104,8 @@ fn blinking_text_hides_in_the_off_phase_and_rebuilds_only_its_row() {
     pane.set_text_blink_on(false);
     let (st, off) = frame(&mut r, &mut pane, &mut snap);
     assert_eq!(st.rows_rebuilt, 1, "只该重建有闪烁文字的那一行: {st:?}");
+    // 灭相位里字藏起来了，但仍算有闪烁文字，否则 app 停掉唤醒，字就一直藏着
+    assert!(pane.has_blinking_text());
     assert_eq!(
         cell(&off, 0, 1),
         cell(&empty, 0, 1),
