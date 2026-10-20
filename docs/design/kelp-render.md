@@ -491,6 +491,16 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 
 **实现（内部）**：单独一条 UI pipeline，和网格共用 bind group 里的图集。圆角矩形、描边、圆点、圆弧在 fragment shader 里用 SDF 画，边缘抗锯齿。UI 文字按字形缓存，键是字体 id、glyph id 和 1/4 像素的亚像素位置，放进同一张 mask 图集，和网格的 cluster 键互不冲突。绘制顺序：网格 → UI，同一个 render pass，两次 draw。
 
+### 7.5 主题
+
+渲染端用到的颜色全部收在 `kelp_render::theme::Theme` 里，切主题不用改代码：
+
+- `terminal`：默认前景、背景、光标、光标下文字、选区、16 个 ANSI 色。通过 `theme.palette()` 交给内核（`TerminalCore::set_palette`），因为 OSC 4/10/11/12 的查询由内核应答；256 色里 16–255 仍是 xterm 的色立方和灰阶。
+- `ui`：tab 栏、分隔线、文字、agent 状态色（blocked、done、error）、浮层状态条。app 画 UiList 时从 `renderer.theme().ui` 取。
+- `RenderConfig::theme` 设初始主题，`renderer.set_theme(theme)` 运行中切换；切换时 app 还要对每个终端调用 `set_palette(&theme.palette())`，并重建 UiList。
+- `Theme::dark()` 是第一版默认值，和之前写死的颜色逐个相同（有测试保证 `dark().palette() == Palette::xterm()`）。`Theme::light()` 是草案，前景对背景的对比度 ≥ 7，ANSI 色（7、15 除外）≥ 3，等用户决定第一版是否跟随系统外观。
+- 【观察】深色主题沿用 xterm 默认的 ANSI 蓝 `#0000EE`，在黑底上很暗（`ls` 的目录名不好认），定主题时可以一起调。
+
 ## 8. 第一版验收指标
 
 测量方法沿用原型：`examples/render-bench.rs` 加 `run.sh`，丢掉前 30 帧，统计 p50/p99，release 构建（thin LTO，codegen-units=1），记录 `/usr/bin/time -l`。原型基线是 M5 电池供电下的数据；验收要在同一台机器上，新旧两个程序轮流跑。

@@ -91,12 +91,12 @@ fn mix(a: Rgb, b: Rgb, wa: u16, wb: u16) -> Rgb {
 }
 
 /// 颜色解析（§5.3）：调色板数据来自内核，怎么变成 RGB 归渲染端
-pub(crate) struct Theme<'a> {
+pub(crate) struct CellColors<'a> {
     pub palette: &'a Palette,
     pub reverse: bool,
 }
 
-impl Theme<'_> {
+impl CellColors<'_> {
     pub fn default_fg(&self) -> Rgb {
         if self.reverse {
             self.palette.bg
@@ -424,7 +424,7 @@ impl PaneView {
             }
         }
 
-        let theme = Theme {
+        let theme = CellColors {
             palette: &snap.palette,
             reverse: snap.reverse_video,
         };
@@ -460,7 +460,7 @@ impl PaneView {
         &mut self,
         r: usize,
         snap: &RenderSnapshot,
-        theme: &Theme<'_>,
+        theme: &CellColors<'_>,
         cursor: CursorState,
         ctx: &mut BuildCtx<'_, B>,
     ) {
@@ -494,7 +494,7 @@ impl PaneView {
         &mut self,
         r: usize,
         row: &Row,
-        theme: &Theme<'_>,
+        theme: &CellColors<'_>,
         sel: Option<&SelectionSpan>,
         cursor: CursorState,
         ctx: &mut BuildCtx<'_, B>,
@@ -650,7 +650,7 @@ impl PaneView {
     fn build_overlay<B: FontBackend>(
         &mut self,
         cursor: CursorState,
-        theme: &Theme<'_>,
+        theme: &CellColors<'_>,
         ctx: &BuildCtx<'_, B>,
     ) {
         let base = SEGMENTS * self.n();
@@ -885,7 +885,7 @@ mod tests {
     #[test]
     fn theme_inverse_and_dim() {
         let p = Palette::xterm();
-        let t = Theme {
+        let t = CellColors {
             palette: &p,
             reverse: false,
         };
@@ -899,7 +899,7 @@ mod tests {
         cell.flags = CellFlags::DIM;
         let (fg, _) = t.cell(&cell);
         assert!(fg.r < p.indexed[1].r);
-        let rev = Theme {
+        let rev = CellColors {
             palette: &p,
             reverse: true,
         };

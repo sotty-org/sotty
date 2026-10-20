@@ -17,7 +17,8 @@ use crate::font::ui_text::UiTextSystem;
 use crate::font::{CellMetrics, FontBackend, FontConfig};
 use crate::glyph::{GlyphConfig, Glyphs, Waker};
 use crate::gpu::GpuContext;
-use crate::grid::{BuildCtx, CellInstance, PaneStats, PaneView, Theme};
+use crate::grid::{BuildCtx, CellColors, CellInstance, PaneStats, PaneView};
+use crate::theme::Theme;
 use crate::ui::draw::{self as ui_draw, SPINNER_FPS, UiCache};
 use crate::ui::{Rect, TextLayout, TextMeasurer, TextMetrics, TextStyle, UiList};
 
@@ -27,6 +28,8 @@ pub type PlatformFonts = crate::font::coretext::CoreTextFonts;
 #[derive(Clone, Debug)]
 pub struct RenderConfig {
     pub font: FontConfig,
+    /// 第一版默认深色；网格的颜色还要通过 `theme.palette()` 交给内核
+    pub theme: Theme,
     /// 网格四周的留白，逻辑像素
     pub padding: f32,
     pub glyphs: GlyphConfig,
@@ -38,6 +41,7 @@ impl Default for RenderConfig {
     fn default() -> Self {
         RenderConfig {
             font: FontConfig::default(),
+            theme: Theme::default(),
             padding: 6.0,
             glyphs: GlyphConfig::default(),
             frame_latency: 2,
@@ -343,6 +347,8 @@ impl Renderer {
         let bind_group = Self::make_bind_group(device, &layout, &globals, &glyphs);
         let ui_pipeline = ui_draw::pipeline(device, &layout, format);
         let ui_text = UiTextSystem::new(&cfg.font.family);
+        // 还没画过 pane 时用主题背景色清屏
+        let theme_bg = cfg.theme.terminal.bg;
         let r = Renderer {
             ctx,
             target,
@@ -369,7 +375,7 @@ impl Renderer {
             occluded: false,
             backoff: Backoff::default(),
             hidden: false,
-            last_clear: Rgb::new(0, 0, 0),
+            last_clear: theme_bg,
         };
         r.write_globals();
         Ok(r)
@@ -442,6 +448,17 @@ impl Renderer {
     pub fn window_rect(&self) -> Rect {
         let s = self.scale as f32;
         Rect::new(0.0, 0.0, self.size.0 as f32 / s, self.size.1 as f32 / s)
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.cfg.theme
+    }
+
+    /// 换主题。网格的颜色来自内核的调色板，app 还要对每个终端调用
+    /// `set_palette(&theme.palette())`；UI 颜色由 app 画 UiList 时从 `renderer.theme().ui` 取。
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.last_clear = theme.terminal.bg;
+        self.cfg.theme = theme;
     }
 
     /// 文字测量器，可以交给 `UiList::new`，也可以随时直接测量
@@ -711,7 +728,7 @@ impl Frame<'_> {
         r.glyphs.touch_pages(pane.page_mask());
         if self.clear.is_none() {
             self.clear = Some(
-                Theme {
+                CellColors {
                     palette: &snap.palette,
                     reverse: snap.reverse_video,
                 }

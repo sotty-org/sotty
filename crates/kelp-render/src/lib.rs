@@ -8,6 +8,7 @@ mod grid;
 #[cfg(target_os = "macos")]
 mod renderer;
 mod sprite;
+pub mod theme;
 pub mod ui;
 
 pub use font::{CellMetrics, FontConfig};
