@@ -29,3 +29,13 @@ kelp = "ghostty"
 reason = "【事实】Ghostty insertLines 的文档写明 \"Moves the cursor to the left margin\"，并清掉 pending wrap（Terminal.zig）。【待核实】DEC STD 070 / xterm ctlseqs 的原文，M1 实现前查"
 status = "decided"
 found_by = "references.rs report_alacritty_vs_ghostty / insert_delete"
+
+[[divergence]]
+id = "reflow-cursor-at-exact-width"
+sequence = '> 中文输入框（正好 12 列，光标在行尾）后把 20 列缩到 12 列'
+ghostty = "把这一行标成软换行，在下面补一个空的续行，光标移到续行的第 0 列，pending wrap = false"
+alacritty = "光标停在第 11 列，pending wrap = true，不补续行"
+kelp = "ghostty"
+reason = "先跟主参照。这一处会让之后所有行错开一行（Ink 式重绘按相对行数擦除），对 Claude Code 的实际影响要用 resize 的录制会话确认"
+status = "open"
+found_by = "replay.rs replay_alacritty_vs_ghostty（合成录制，事件 2）"
