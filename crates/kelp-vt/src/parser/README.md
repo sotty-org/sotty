@@ -10,6 +10,8 @@
 |---|---|
 | P-1 | `Perform::print_str`：ground 状态把一整段不含控制字符的文本一次交出去 |
 | P-2 | APC：`apc_start` / `apc_put` / `apc_end`，不再直接丢弃 |
-| P-3 | OSC 长度上限：超过 `Parser::set_osc_limit` 设定的字节数，整条 OSC 丢弃 |
+| P-3 | OSC 长度上限：超过 `Parser::set_osc_limit` 设定的字节数，整条 OSC 丢弃。顺带修了上游丢掉第 16 个 `;` 之后内容的问题：最后一个参数保留后面的分号 |
 
 同步上游：对比 `vte` 新版本的 `src/lib.rs` 和这里的导入提交（`git log -- crates/kelp-vt/src/parser`），把上游的改动重新应用到当前文件。
+
+已知代价【事实，`examples/parser_bench.rs` 实测，机器负载很高，±15%】：只实现 `print`、不实现 `print_str` 的 performer，比上游慢约 10–17%（多了一遍按字节扫描控制字符）。kelp-vt 的内核实现了 `print_str`，不受影响。

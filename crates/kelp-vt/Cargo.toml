@@ -7,3 +7,7 @@ license.workspace = true
 [dependencies]
 kelp-core = { path = "../kelp-core" }
 memchr = "2.8.3"
+
+[dev-dependencies]
+# 只给 examples/parser_bench.rs 做对照：上游 vte 和 fork 的吞吐对比。
+vte = "0.15.0"
