@@ -15,7 +15,7 @@ use kelp_core::{
 use kelp_term::io::PtyListener;
 use log::{debug, info, warn};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, Modifiers, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
@@ -23,7 +23,9 @@ use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use kelp_core::ViewPoint;
 use kelp_render::ui::{Rect, UiList};
-use kelp_render::{FontConfig, FrameOutcome, GpuContext, RenderConfig, Renderer, SkipReason};
+use kelp_render::{
+    FontConfig, FrameOutcome, GpuContext, Preedit, RenderConfig, Renderer, SkipReason,
+};
 
 use crate::commands::{self, Action, Platform};
 use crate::keymap;
@@ -99,7 +101,7 @@ struct WindowState {
     /// 失败帧的重试节奏。
     retry: FrameRetry,
     /// 上次交给 `set_ime_cursor_area` 的矩形，只在变化时再调（§3.2）。
-    ime_area: Option<(PhysicalPosition<u32>, PhysicalSize<u32>)>,
+    ime_area: Option<Rect>,
     /// tab 栏的绘制命令，和上次据以构建它的模型、宽度。模型没变就不重建。
     tab_ui: UiList,
     tab_bar: Option<TabBarKey>,
@@ -481,15 +483,28 @@ impl App {
 
     fn handle_ime(&mut self, ime: Ime) {
         match ime {
+            // 预编辑只在渲染端合成，盖在光标所在行上，不写进内核（kelp-render §5.8）。
+            Ime::Preedit(text, cursor) => {
+                let preedit = (!text.is_empty()).then_some(Preedit { text, cursor });
+                self.set_preedit(preedit);
+            }
             Ime::Commit(text) => {
+                self.set_preedit(None);
                 if let Some(pane) = self.active_pane() {
                     pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
                     pane.commit_text(&text);
                     self.redraw();
                 }
             }
-            // 预编辑交给渲染端画（renderer.set_preedit），渲染器接入后再接。
-            other => debug!("ime {other:?}"),
+            Ime::Disabled => self.set_preedit(None),
+            Ime::Enabled => {}
+        }
+    }
+
+    fn set_preedit(&mut self, preedit: Option<Preedit>) {
+        if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id)) {
+            pane.view.set_preedit(preedit);
+            self.redraw();
         }
     }
 
@@ -539,23 +554,25 @@ impl App {
         }
         match outcome {
             FrameOutcome::Presented(_) => w.retry.succeeded(),
-            // 还有字形在 worker 里：马上再画。
-            FrameOutcome::NeedsRedraw(_) => w.window.request_redraw(),
-            // surface 失效或超时：前几次马上重试，之后退避（等 about_to_wait 按 retry.at 唤醒），
-            // 免得一直失败时按刷新率空转。
+            // NeedsRedraw 有两种来源：字形还在 worker 里，或者 present 超时、surface 失效后重试
+            // 仍然失败，渲染器对外不区分。前几次马上重试，之后退避（等 about_to_wait 按
+            // retry.at 唤醒），免得一直失败时按刷新率空转；字形画好时 worker 会另外经
+            // RenderWake 唤醒，所以退避不会拖慢字形出现。
             _ if needs_another_frame(outcome) && w.retry.failed(Instant::now()) => {
                 w.window.request_redraw();
             }
             _ => {}
         }
+        // 候选窗位置由渲染端算：有预编辑时对准插入点，没有时对准终端光标所在的格子，
+        // 已经算上了网格区域的偏移（逻辑像素）。
         let Some(pane) = pane else { return };
-        let cursor = pane.snapshot.cursor;
-        if cursor.visible {
-            let area = ime_cursor_area(&w.renderer, w.window.scale_factor(), cursor.point);
-            if w.ime_area != Some(area) {
-                w.ime_area = Some(area);
-                w.window.set_ime_cursor_area(area.0, area.1);
-            }
+        let area = w.renderer.ime_cursor_area(&pane.view);
+        if w.ime_area != Some(area) {
+            w.ime_area = Some(area);
+            w.window.set_ime_cursor_area(
+                LogicalPosition::new(area.x, area.y),
+                LogicalSize::new(area.w, area.h),
+            );
         }
     }
 
@@ -860,6 +877,8 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Occluded(occluded) => {
                 if let Some(w) = &mut self.window {
                     w.occluded = occluded;
+                    // 遮挡期间渲染器的 next_wakeup 返回 None，动画不会让事件循环空转。
+                    w.renderer.set_occluded(occluded);
                 }
                 // 重新可见时补画一帧。
                 if !occluded {
@@ -939,9 +958,9 @@ pub(crate) fn term_config(size: GridSize, clipboard: ClipboardPolicy) -> TermCon
     }
 }
 
-/// 这一帧之后要不要马上再画一帧。
-/// - NeedsRedraw：还有字形在 worker 里（worker 完成时也会经 RenderWake 唤醒）；
-/// - Reconfigured、Timeout：这一帧没 present，不重试的话画面会停在旧内容上（review #5）；
+/// 这一帧之后要不要再画一帧（经 [`FrameRetry`] 决定马上画还是退避）。
+/// - NeedsRedraw：字形还在 worker 里，或者 present 超时、surface 失效后重试仍失败；
+/// - Skipped(Reconfigured | Timeout)：渲染器现在对外报成 NeedsRedraw，这里留着以防万一；
 /// - Occluded：等 `Occluded(false)` 再画；SyncHeld：内核同步输出结束时会发 Damage。
 fn needs_another_frame(outcome: FrameOutcome) -> bool {
     matches!(
@@ -1118,22 +1137,6 @@ fn grid_origin_px(scale_factor: f64) -> (u32, u32) {
     let pad = (render_config().padding as f64 * scale_factor).round() as u32;
     let top = (f64::from(tabbar::BAR_HEIGHT) * scale_factor).round() as u32;
     (pad, top + pad)
-}
-
-/// 光标格子的物理像素矩形，给输入法定位候选窗（§3.2）。
-fn ime_cursor_area(
-    renderer: &Renderer,
-    scale_factor: f64,
-    point: ViewPoint,
-) -> (PhysicalPosition<u32>, PhysicalSize<u32>) {
-    let m = renderer.cell_metrics();
-    let (x0, y0) = grid_origin_px(scale_factor);
-    let x = x0 + u32::from(point.col) * u32::from(m.cell_w);
-    let y = y0 + u32::from(point.row) * u32::from(m.cell_h);
-    (
-        PhysicalPosition::new(x, y),
-        PhysicalSize::new(u32::from(m.cell_w), u32::from(m.cell_h)),
-    )
 }
 
 /// 窗口内的物理像素坐标 → 视口里的格子。`origin` 是第一个格子的左上角。落在留白、
