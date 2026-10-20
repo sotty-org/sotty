@@ -57,6 +57,8 @@ pub struct Pane {
     pub view: kelp_render::PaneView,
     /// 子进程退出后 tab 保留，显示 "Process exited"（设计草案 §4.5）。
     pub exited: Option<Option<ExitStatus>>,
+    /// 鼠标当前悬停的超链接，Cmd+点击时打开它。
+    pub hovered_link: Option<kelp_core::Hyperlink>,
 }
 
 impl Pane {
@@ -101,6 +103,7 @@ impl Pane {
             snapshot: RenderSnapshot::default(),
             view: kelp_render::PaneView::default(),
             exited: None,
+            hovered_link: None,
         })
     }
 

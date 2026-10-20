@@ -16,10 +16,10 @@ use kelp_term::io::PtyListener;
 use log::{debug, info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, Modifiers, WindowEvent};
+use winit::event::{ElementState, Ime, Modifiers, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use kelp_core::ViewPoint;
 use kelp_render::{FontConfig, FrameOutcome, GpuContext, RenderConfig, Renderer};
@@ -470,6 +470,56 @@ impl App {
         }
     }
 
+    /// 鼠标移动：查格子下面的超链接，变了才通知渲染端。
+    fn hover(&mut self, pos: (f64, f64)) {
+        let Some(w) = &self.window else { return };
+        let m = w.renderer.cell_metrics();
+        let pad = grid_padding_px(w.window.scale_factor());
+        let point = cell_at(pos, pad, (m.cell_w, m.cell_h), w.grid);
+        let link = point.and_then(|p| {
+            let pane = self.active_pane()?;
+            pane.core().lock().hit_test(p).hyperlink
+        });
+        self.set_hover(link);
+    }
+
+    fn set_hover(&mut self, link: Option<kelp_core::Hyperlink>) {
+        let Some(id) = self.tabs.active() else { return };
+        let Some(pane) = self.panes.get_mut(&id) else {
+            return;
+        };
+        if pane.hovered_link.as_ref().map(|l| l.id) == link.as_ref().map(|l| l.id) {
+            return;
+        }
+        pane.view.set_hovered_link(link.as_ref().map(|l| l.id));
+        let icon = if link.is_some() {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        };
+        pane.hovered_link = link;
+        if let Some(w) = &self.window {
+            w.window.set_cursor(icon);
+        }
+        self.redraw();
+    }
+
+    /// Cmd+点击（其他平台 Ctrl+点击）打开悬停的链接。不带修饰键的点击留给以后的选区和鼠标上报。
+    fn click(&mut self) {
+        let mods = self.modifiers.state();
+        let wanted = if cfg!(target_os = "macos") {
+            mods.super_key()
+        } else {
+            mods.control_key()
+        };
+        if !wanted {
+            return;
+        }
+        if let Some(link) = self.active_pane().and_then(|p| p.hovered_link.clone()) {
+            open_uri(&link.uri);
+        }
+    }
+
     /// 按需渲染：只有窗口可见时才请求重画（§1.3）。
     fn redraw(&self) {
         if let Some(w) = &self.window
@@ -578,6 +628,13 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => self.handle_key(event_loop, event),
             WindowEvent::Ime(ime) => self.handle_ime(ime),
+            WindowEvent::CursorMoved { position, .. } => self.hover((position.x, position.y)),
+            WindowEvent::CursorLeft { .. } => self.set_hover(None),
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => self.click(),
             WindowEvent::Resized(size) => {
                 if let Some(w) = &mut self.window {
                     let grid = w.renderer.resize((size.width, size.height));
@@ -624,19 +681,110 @@ pub(crate) fn term_config(size: GridSize, clipboard: ClipboardPolicy) -> TermCon
     }
 }
 
-/// 光标格子的物理像素矩形，给输入法定位候选窗（§3.2）。留白的算法和渲染器的 `padding_px`
-/// 一致；渲染端提供 `ime_cursor_area` 之后改用它（那时还会算上预编辑文字的宽度）。
+/// 网格左上角离窗口内容区的物理像素距离，算法和渲染器的 `padding_px` 一致。
+/// 渲染端的 `frame.pane(rect)` 和 `ime_cursor_area` 上线后，改用渲染端给的坐标。
+fn grid_padding_px(scale_factor: f64) -> u32 {
+    (render_config().padding as f64 * scale_factor).round() as u32
+}
+
+/// 光标格子的物理像素矩形，给输入法定位候选窗（§3.2）。
 fn ime_cursor_area(
     renderer: &Renderer,
     scale_factor: f64,
     point: ViewPoint,
 ) -> (PhysicalPosition<u32>, PhysicalSize<u32>) {
     let m = renderer.cell_metrics();
-    let pad = (render_config().padding as f64 * scale_factor).round() as u32;
+    let pad = grid_padding_px(scale_factor);
     let x = pad + u32::from(point.col) * u32::from(m.cell_w);
     let y = pad + u32::from(point.row) * u32::from(m.cell_h);
     (
         PhysicalPosition::new(x, y),
         PhysicalSize::new(u32::from(m.cell_w), u32::from(m.cell_h)),
     )
+}
+
+/// 窗口内的物理像素坐标 → 视口里的格子。落在留白或网格外面时返回 `None`。
+fn cell_at(pos: (f64, f64), pad: u32, cell: (u16, u16), grid: GridSize) -> Option<ViewPoint> {
+    let x = pos.0 - f64::from(pad);
+    let y = pos.1 - f64::from(pad);
+    if x < 0.0 || y < 0.0 || cell.0 == 0 || cell.1 == 0 {
+        return None;
+    }
+    let col = (x / f64::from(cell.0)) as u32;
+    let row = (y / f64::from(cell.1)) as u32;
+    (col < u32::from(grid.cols) && row < u32::from(grid.rows)).then_some(ViewPoint {
+        row: row as u16,
+        col: col as u16,
+    })
+}
+
+/// 只放行这几种 scheme，避免终端里的程序借超链接触发任意 URL handler。
+fn openable(uri: &str) -> bool {
+    let scheme = uri.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
+    matches!(
+        scheme.as_deref(),
+        Some("http" | "https" | "mailto" | "file")
+    )
+}
+
+fn open_uri(uri: &str) {
+    if !openable(uri) {
+        warn!("refused to open link with unsupported scheme: {uri}");
+        return;
+    }
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    // openable 已经保证 URI 以允许的 scheme 开头，不会被当成命令行选项。
+    let mut command = std::process::Command::new(program);
+    if let Err(err) = command.arg(uri).spawn() {
+        warn!("failed to open {uri}: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRID: GridSize = GridSize {
+        cols: 80,
+        rows: 24,
+        cell_width_px: 16,
+        cell_height_px: 32,
+    };
+
+    #[test]
+    fn cell_at_maps_pixels_to_cells() {
+        assert_eq!(
+            cell_at((12.0, 12.0), 12, (16, 32), GRID),
+            Some(ViewPoint { row: 0, col: 0 })
+        );
+        assert_eq!(
+            cell_at((12.0 + 16.0 * 3.5, 12.0 + 32.0 * 2.0), 12, (16, 32), GRID),
+            Some(ViewPoint { row: 2, col: 3 })
+        );
+        // 留白里、网格右边和下边之外都不算。
+        assert_eq!(cell_at((5.0, 50.0), 12, (16, 32), GRID), None);
+        assert_eq!(
+            cell_at((12.0 + 16.0 * 80.0, 50.0), 12, (16, 32), GRID),
+            None
+        );
+        assert_eq!(
+            cell_at((50.0, 12.0 + 32.0 * 24.0), 12, (16, 32), GRID),
+            None
+        );
+    }
+
+    #[test]
+    fn only_safe_schemes_open() {
+        assert!(openable("https://example.com"));
+        assert!(openable("HTTP://example.com"));
+        assert!(openable("mailto:a@b.c"));
+        assert!(openable("file:///tmp/x"));
+        assert!(!openable("javascript:alert(1)"));
+        assert!(!openable("x-apple-systempreferences:com.apple.preference"));
+        assert!(!openable("no-scheme"));
+    }
 }
