@@ -1169,6 +1169,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kelp-cli"
+version = "0.1.0"
+dependencies = [
+ "kelp-ipc",
+ "libc",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "kelp-core"
 version = "0.1.0"
 dependencies = [
