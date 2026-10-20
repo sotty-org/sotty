@@ -77,6 +77,23 @@ pub fn clean(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// agent 状态附带的提示（比如 Claude OSC 7501 的 msg "approve Bash: …"）最多显示这么多字符。
+pub const MAX_DETAIL_CHARS: usize = 120;
+
+/// 清理 agent 状态的 detail：换行、制表符等空白压成一个空格（直接删掉会把两行字粘在一起），
+/// 再按 [`clean`] 去掉控制字符和 bidi 字符、截断。清理完是空的就当没有。
+pub fn detail_for_display(detail: &str) -> Option<String> {
+    let spaced = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = clean(&spaced, MAX_DETAIL_CHARS);
+    // 去掉看不见的字符后，原来隔着它们的空格可能挨在一起或留在两端。
+    let shown = shown
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!shown.is_empty()).then_some(shown)
+}
+
 /// 把 host 换成给人看的形式：非 ASCII 的标签转成 punycode（`xn--…`），这样同形字仿冒
 /// （比如西里尔字母的 а 冒充拉丁字母 a）一眼就能看出来。
 pub fn display_host(host: &str) -> String {
@@ -219,6 +236,32 @@ mod tests {
         assert_eq!(clean("abcdef", 3), "abc…");
         assert_eq!(clean("abc", 3), "abc");
         assert_eq!(clean("中文标题", 2), "中文…");
+    }
+
+    #[test]
+    fn agent_details_are_one_clean_line() {
+        assert_eq!(
+            detail_for_display("approve Bash: python3 x.py").as_deref(),
+            Some("approve Bash: python3 x.py")
+        );
+        // 换行和制表符变成一个空格，不把两行字粘在一起。
+        assert_eq!(
+            detail_for_display("  line one\r\n\tline two  ").as_deref(),
+            Some("line one line two")
+        );
+        // bidi 覆盖、零宽字符、转义序列的 ESC 都去掉；它们两边的空格不叠在一起。
+        assert_eq!(
+            detail_for_display("rm \u{202E}fdp.exe\u{202C} \u{200B} \u{1b}[31mok").as_deref(),
+            Some("rm fdp.exe [31mok")
+        );
+        // 只有空白或看不见的字符：没有 detail。
+        assert_eq!(detail_for_display(" \n\u{200B}\u{2066} "), None);
+        assert_eq!(detail_for_display(""), None);
+        // 截断按字符数，末尾加省略号。
+        let long = "中".repeat(MAX_DETAIL_CHARS + 10);
+        let shown = detail_for_display(&long).unwrap();
+        assert_eq!(shown.chars().count(), MAX_DETAIL_CHARS + 1);
+        assert!(shown.ends_with('…'));
     }
 
     #[test]

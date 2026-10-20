@@ -1,0 +1,83 @@
+//! kelp-agents：认出每个 pane 里跑的是哪个 agent、它现在在干什么（设计草案 §6.3–§6.8，
+//! 调研 `agent-cli-integration.md` §4、§6.5–§6.8，录制结论 `recordings-2026-10-20.md`）。
+//!
+//! 三路信号，各自翻译成 [`Signal`]，再由每个 pane 一个的 [`PaneAgent`] 融合：
+//! - hook 上报（[`hooks`]）：信息最全，但要装 hook，Esc 中断这类转换会漏；
+//! - OSC 7501（[`osc`]）：两个 CLI 自己发，不用装；
+//! - 进程树和 Claude 的会话文件（[`process`]、[`sessions_file`]）：只说明"有没有 agent、是谁"，
+//!   状态只有粗略的 busy/idle。
+//!
+//! 这个 crate 不碰窗口、线程和时钟（时间由调用方传入），方便确定性地测试。
+
+pub mod hooks;
+pub mod osc;
+pub mod process;
+pub mod sessions_file;
+mod tracker;
+
+pub use tracker::{PaneAgent, Status};
+
+use std::time::Instant;
+
+/// 是哪个 agent。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AgentKind {
+    Claude,
+    Codex,
+    /// 别的 CLI 通过 OSC 7501 报了 `app=…`。
+    Other(String),
+}
+
+impl AgentKind {
+    /// OSC 7501 的 `app` 字段：Claude Code 报 `claude-code`（不是 `claude`），Codex 报 `codex`。
+    /// hook 上报的 `--agent` 参数是 `claude` / `codex`，也认。
+    pub fn from_app(app: &str) -> AgentKind {
+        match app {
+            "claude-code" | "claude" => AgentKind::Claude,
+            "codex" => AgentKind::Codex,
+            other => AgentKind::Other(other.to_owned()),
+        }
+    }
+}
+
+/// 等待用户处理的原因。Codex 的 blocked 不带原因，是 `None`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlockedReason {
+    Permission,
+    Question,
+    Auth,
+}
+
+/// agent 当前的状态（设计草案 §6.8 的状态机）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentState {
+    Idle,
+    Working,
+    Blocked(Option<BlockedReason>),
+    /// 一轮做完了。未读与否由 app 决定。
+    Done,
+    /// 出错结束，可能带原因（比如 `rate_limit`）。
+    Error(Option<String>),
+}
+
+/// 信号来源，按可信度从高到低排列。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Source {
+    /// 进程表和 Claude 的会话文件：只能粗略说 busy/idle。
+    Process = 0,
+    /// OSC 7501。
+    Osc = 1,
+    /// hook 上报和 `kelp agent report`。
+    Hook = 2,
+}
+
+/// 一路信号说的一件事。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signal {
+    pub source: Source,
+    /// `None` 表示这一路不再有状态（OSC 的 `state=clear`、会话结束）。
+    pub state: Option<AgentState>,
+    pub at: Instant,
+    /// 给人看的补充说明，比如 Claude 7501 的 msg（"approve Bash: …"）。显示前 app 要清理。
+    pub detail: Option<String>,
+}
