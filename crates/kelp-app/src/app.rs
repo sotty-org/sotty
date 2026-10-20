@@ -950,20 +950,22 @@ impl ApplicationHandler<UserEvent> for App {
         // tab 上有 spinner 时，渲染器给出下一帧的时间；没有动画（或窗口被遮挡）时一直等事件。
         // 窗口被遮挡时不画，渲染器给的动画时间也就不会往前走，照着 WaitUntil 会空转、
         // CPU 跑满。这时只等事件，Occluded(false) 会触发重画。
-        let wakeup = self.window.as_ref().filter(|w| !w.occluded).and_then(|w| {
-            let animation = w.renderer.next_wakeup();
-            [animation, w.retry.at()].into_iter().flatten().min()
+        let plan = self.window.as_ref().map_or(Wake::Wait, |w| {
+            wake_plan(
+                w.occluded,
+                w.renderer.next_wakeup(),
+                w.retry.at(),
+                Instant::now(),
+            )
         });
-        match wakeup {
-            Some(t) if t > Instant::now() => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
-            // 已经过去的时间点（动画该出下一帧了，或者重试到点了）：现在就请求一帧，然后只等
-            // 事件，不能拿过去的时间去 WaitUntil，那样会立刻到期、空转。
-            Some(_) => {
+        match plan {
+            Wake::At(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
+            Wake::Now => {
                 self.redraw_if_due();
                 self.redraw();
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            Wake::Wait => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 
@@ -1096,6 +1098,36 @@ fn needs_another_frame(outcome: FrameOutcome) -> bool {
         FrameOutcome::NeedsRedraw(_)
             | FrameOutcome::Skipped(SkipReason::Reconfigured | SkipReason::Timeout)
     )
+}
+
+/// 事件循环接下来怎么等。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Wake {
+    /// 到这个时间点再醒来画一帧（WaitUntil）。
+    At(Instant),
+    /// 时间点已经过去：现在就请求一帧，然后只等事件。不能拿过去的时间去 WaitUntil，
+    /// 那样会立刻到期、空转。
+    Now,
+    /// 没有动画，或者窗口被遮挡：只等事件，`Occluded(false)` 会触发重画。
+    Wait,
+}
+
+/// 根据动画（tab 上的 spinner）和失败帧重试的时间点决定怎么等。动画的时间点读到时可能
+/// 已经过去了（它按帧开始时刻算下一格），这时必须马上画，否则 spinner 会停住。
+pub(crate) fn wake_plan(
+    occluded: bool,
+    animation: Option<Instant>,
+    retry: Option<Instant>,
+    now: Instant,
+) -> Wake {
+    if occluded {
+        return Wake::Wait;
+    }
+    match [animation, retry].into_iter().flatten().min() {
+        Some(t) if t > now => Wake::At(t),
+        Some(_) => Wake::Now,
+        None => Wake::Wait,
+    }
 }
 
 /// 按下和松开都落在同一个 tab 的 × 上才关它。`released` 是松开时指针下那个 × 所属的 tab。
@@ -1543,6 +1575,29 @@ mod tests {
             cell_at((50.0, 12.0 + 32.0 * 24.0), (12, 12), (16, 32), GRID),
             None
         );
+    }
+
+    #[test]
+    fn wake_plan_redraws_now_for_past_deadlines_and_waits_when_hidden() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(125);
+        let past = now - Duration::from_millis(1);
+        assert_eq!(wake_plan(false, Some(later), None, now), Wake::At(later));
+        // spinner 的下一格已经过去：马上画，而不是 Wait（以前 spinner 会停在这里）。
+        assert_eq!(wake_plan(false, Some(past), None, now), Wake::Now);
+        assert_eq!(wake_plan(false, None, Some(later), now), Wake::At(later));
+        assert_eq!(
+            wake_plan(
+                false,
+                Some(later),
+                Some(now + Duration::from_millis(50)),
+                now
+            ),
+            Wake::At(now + Duration::from_millis(50))
+        );
+        assert_eq!(wake_plan(false, None, None, now), Wake::Wait);
+        // 被遮挡时不管有没有动画都只等事件。
+        assert_eq!(wake_plan(true, Some(past), Some(past), now), Wake::Wait);
     }
 
     #[test]

@@ -442,6 +442,89 @@ mod tests {
         assert_eq!(center(l.tabs[4].icon), DONE);
     }
 
+    /// 后台 tab 处于 working 时，按 app 的等待策略跑几秒，spinner 要一直往前转。模拟真实
+    /// 循环里 present 之后过一会儿才在 about_to_wait 读 `next_wakeup`：那时动画的时间点
+    /// 可能已经过去了。
+    #[test]
+    #[ignore = "等 kelp-render 的 next_wakeup 对已过去的时间点照常返回 Some（kelp-31 在改），合入后去掉"]
+    fn working_spinner_keeps_advancing_for_seconds() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use kelp_render::{GpuContext, Renderer};
+
+        let scale = 2.0;
+        let w = 400.0_f32;
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (BAR_HEIGHT * scale) as u32),
+            f64::from(scale),
+            crate::app::render_config(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let model = TabBarModel {
+            tabs: vec![
+                TabItem {
+                    title: "shell".into(),
+                    status: None,
+                    exited: false,
+                },
+                TabItem {
+                    title: "claude".into(),
+                    status: Some(TabStatus::Working),
+                    exited: false,
+                },
+            ],
+            active: 0,
+            hovered: None,
+        };
+        let l = layout(model.tabs.len(), w, model.active);
+        let mut ui = UiList::new(renderer.text_measurer());
+        build(&mut ui, &model, &l);
+
+        let icon = l.tabs[1].icon;
+        let spinner_pixels = |renderer: &Renderer| -> Vec<u8> {
+            let (pw, _, px) = renderer.read_offscreen().unwrap();
+            let mut out = Vec::new();
+            for y in (icon.y * scale) as u32..((icon.y + icon.h) * scale) as u32 {
+                for x in (icon.x * scale) as u32..((icon.x + icon.w) * scale) as u32 {
+                    let i = ((y * pw + x) * 4) as usize;
+                    out.extend_from_slice(&px[i..i + 3]);
+                }
+            }
+            out
+        };
+
+        let started = Instant::now();
+        let mut frames = 0;
+        let mut distinct = std::collections::HashSet::new();
+        while started.elapsed() < Duration::from_secs(2) {
+            let mut frame = renderer.begin_frame();
+            frame.ui(&mut ui);
+            frame.present();
+            frames += 1;
+            distinct.insert(spinner_pixels(&renderer));
+            // 真实循环里 present 和 about_to_wait 之间还要处理别的事件。故意等过一格（1/8 s），
+            // 让读到的动画时间点一定已经过去：这正是 spinner 停住的情况。
+            std::thread::sleep(Duration::from_millis(130));
+            match crate::app::wake_plan(false, renderer.next_wakeup(), None, Instant::now()) {
+                crate::app::Wake::At(t) => {
+                    std::thread::sleep(t.saturating_duration_since(Instant::now()))
+                }
+                crate::app::Wake::Now => {}
+                crate::app::Wake::Wait => panic!("spinner stopped after {frames} frames"),
+            }
+        }
+        // 8 fps 跑 2 s 大约 16 帧；只要求它没停、画面确实在变。
+        assert!(frames >= 10, "only {frames} frames");
+        assert!(
+            distinct.len() >= 4,
+            "spinner did not move: {} distinct images",
+            distinct.len()
+        );
+    }
+
     #[test]
     fn agent_status_glyphs_are_stripped_from_titles() {
         assert_eq!(display_title("⠋ fix the parser"), "fix the parser");
