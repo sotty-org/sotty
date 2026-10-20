@@ -157,10 +157,17 @@ impl Row {
     }
 
     /// 把多码点 cluster 写进 `text`，返回给 `CellExtra::grapheme` 用的范围。
+    ///
+    /// 内容来自程序输出，不能因为超长而 panic：超过 `u16::MAX` 字节的 cluster 在字符边界处截断。
+    /// 内核本身也应该限制 cluster 长度，这里只是兜底。
     pub fn push_text(&mut self, cluster: &str) -> TextRange {
         let start = u32::try_from(self.text.len()).expect("行文本超过 u32 上限");
-        let len = u16::try_from(cluster.len()).expect("单个 cluster 超过 u16 上限");
-        self.text.push_str(cluster);
+        let mut end = cluster.len().min(u16::MAX as usize);
+        while !cluster.is_char_boundary(end) {
+            end -= 1;
+        }
+        let len = end as u16;
+        self.text.push_str(&cluster[..end]);
         TextRange { start, len }
     }
 
@@ -175,6 +182,19 @@ impl Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_cluster_is_truncated_on_char_boundary() {
+        let mut row = Row::default();
+        row.reset(1);
+        let cluster: String = std::iter::once('a')
+            .chain(std::iter::repeat_n('\u{301}', 40_000))
+            .collect();
+        let range = row.push_text(&cluster);
+        let text = &row.text[range.start as usize..][..range.len as usize];
+        assert!(text.len() <= u16::MAX as usize);
+        assert!(cluster.starts_with(text) && text.starts_with('a'));
+    }
 
     #[test]
     fn link_cells_share_one_extra() {
