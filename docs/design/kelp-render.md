@@ -239,7 +239,7 @@ enum Slot {
 ```
 
 - ASCII × 4 种样式用数组直接命中（原型做法）。其余用 FxHashMap。
-- 启动和换字体、换 scale 时（`Renderer::new`、`reload_fonts`），**同步预热**可打印 ASCII（`!`–`~`，94 个）× 4 种样式（`Glyphs::warm_ascii`），不占帧预算，结果在下一帧上传。不预热的话 1 ms 的同步预算对 ASCII 也生效，第一帧可能整屏的字都没画上（复查员实测）。非 ASCII 不预热，仍走预算和 worker：一屏中日文同步画要上百毫秒。
+- 启动和换字体、换 scale 时（`Renderer::new`、`reload_fonts`），**同步预热**可打印 ASCII（`!`–`~`，94 个）× 4 种样式（`Glyphs::warm_ascii`），不占帧预算，结果在下一帧上传。不预热的话 1 ms 的同步预算对 ASCII 也生效，第一帧可能整屏的字都没画上（复查员实测）。非 ASCII 不预热，仍走预算和 worker：【推断】按 §3.6 C 实测的单字 35–40 µs 算，一屏 5000 个汉字同步画要 175–200 ms。
   - 【实测】2026-10-20，release，负载 12，Menlo 12pt，3 次：启动时（2x，含字体第一次使用）6.9–9.2 ms，换到 1x 时 2.9–4.3 ms。另测过只选字加光栅化（不进图集）：Menlo 13pt 一种样式 0.75–1.2 ms。
   - 测试 `tests/scale.rs` 的 `ascii_is_ready_on_the_first_frame_after_startup_and_scale_change`：同步预算设成 0，启动和换 scale 以后的第一帧 4 种样式的 ASCII 都没有 Pending。去掉任一处预热或只预热一种样式，测试都失败。【实测】原型首帧 376 个字形，加上首次建回退表约 25 ms；CoreText 下的数字要重测。
 
