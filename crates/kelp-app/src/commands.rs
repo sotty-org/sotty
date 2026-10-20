@@ -259,6 +259,16 @@ pub static COMMANDS: &[Command] = &[
     cmd(A::Quit, "Quit", None, &[ch("q", CMD)], &[]),
 ];
 
+/// 按住快捷键不放产生的自动重复要不要执行：只有切 tab 和翻页会重复，新建、关闭、退出都
+/// 不重复，否则按住 Cmd+W 会把 tab 一个个全关掉。键盘和菜单两条路径都用它。
+pub fn runs_on(action: Action, repeat: bool) -> bool {
+    !repeat
+        || matches!(
+            action,
+            Action::NextTab | Action::PrevTab | Action::ScrollPageUp | Action::ScrollPageDown
+        )
+}
+
 /// 菜单回调传回来的编号就是命令在表里的下标。
 pub fn action(id: CommandId) -> Option<Action> {
     COMMANDS.get(id as usize).map(|c| c.action)
@@ -479,6 +489,22 @@ mod tests {
             (key.key.as_str(), key.command, key.shift),
             ("t", true, false)
         );
+    }
+
+    #[test]
+    fn auto_repeat_never_opens_closes_or_quits() {
+        for action in [
+            Action::NewTab,
+            Action::CloseTab,
+            Action::Quit,
+            Action::Paste,
+        ] {
+            assert!(runs_on(action, false));
+            assert!(!runs_on(action, true), "{action:?} must not repeat");
+        }
+        for action in [Action::NextTab, Action::PrevTab, Action::ScrollPageUp] {
+            assert!(runs_on(action, true), "{action:?} should repeat");
+        }
     }
 
     #[test]

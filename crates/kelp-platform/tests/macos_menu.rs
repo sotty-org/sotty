@@ -16,13 +16,14 @@ mod macos {
 
     use kelp_platform::{KeyEquivalent, MenuBar, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec};
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
-    use objc2_foundation::{NSPoint, NSString};
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSString};
 
     const NEW_TAB: u32 = 1;
     const PREV_TAB: u32 = 2;
     const PAGE_UP: u32 = 3; // 菜单里有这一项，但快捷键不交给系统
     const QUIT: u32 = 9;
+    const CLOSE_TAB: u32 = 4;
 
     fn key(key: &str, command: bool, shift: bool) -> Option<KeyEquivalent> {
         Some(KeyEquivalent {
@@ -53,7 +54,10 @@ mod macos {
                 MenuSpec {
                     title: "Shell".into(),
                     role: MenuRole::Normal,
-                    items: vec![command(NEW_TAB, "New tab", key("t", true, false))],
+                    items: vec![
+                        command(NEW_TAB, "New tab", key("t", true, false)),
+                        command(CLOSE_TAB, "Close tab", key("w", true, false)),
+                    ],
                 },
                 MenuSpec {
                     title: "View".into(),
@@ -76,7 +80,10 @@ mod macos {
         };
         let fired = Rc::new(RefCell::new(Vec::new()));
         let sink = fired.clone();
-        let _menu = MenuBar::install(&spec, move |id| sink.borrow_mut().push(id)).expect("install");
+        let _menu = MenuBar::install(&spec, move |id, repeat| {
+            sink.borrow_mut().push((id, repeat))
+        })
+        .expect("install");
         let main_menu = app.mainMenu().expect("main menu set");
 
         let cases: &[(&str, &str, NSEventModifierFlags, Option<u32>)] = &[
@@ -101,21 +108,9 @@ mod macos {
         let mut failures = Vec::new();
         for &(chars, ignoring, flags, expected) in cases {
             fired.borrow_mut().clear();
-            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                NSEventType::KeyDown,
-                NSPoint::new(0.0, 0.0),
-                flags,
-                0.0,
-                0,
-                None,
-                &NSString::from_str(chars),
-                &NSString::from_str(ignoring),
-                false,
-                0,
-            )
-            .expect("key event");
+            let event = key_event(chars, ignoring, flags, false);
             let handled = main_menu.performKeyEquivalent(&event);
-            let got = fired.borrow().clone();
+            let got: Vec<u32> = fired.borrow().iter().map(|(id, _)| *id).collect();
             let want: Vec<u32> = expected.into_iter().collect();
             let ok = got == want && handled == expected.is_some();
             println!(
@@ -126,7 +121,56 @@ mod macos {
                 failures.push(ignoring.to_owned());
             }
         }
+        // 自动重复：菜单在重复时也会触发，回调要能区分出来，app 才能挡住按住 Cmd+W 连关 tab。
+        // 事件经 NSApp 的队列取出来，这样它就是 currentEvent，和真实派发时一样。
+        for repeat in [false, true] {
+            fired.borrow_mut().clear();
+            app.postEvent_atStart(
+                &key_event("w", "w", NSEventModifierFlags::Command, repeat),
+                true,
+            );
+            let event = app
+                .nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::Any,
+                    Some(&NSDate::distantPast()),
+                    unsafe { NSDefaultRunLoopMode },
+                    true,
+                )
+                .expect("posted event comes back");
+            main_menu.performKeyEquivalent(&event);
+            let got = fired.borrow().clone();
+            let ok = got == [(CLOSE_TAB, repeat)];
+            println!(
+                "{} isARepeat={repeat}: fired={got:?}",
+                if ok { "ok  " } else { "FAIL" }
+            );
+            if !ok {
+                failures.push(format!("repeat={repeat}"));
+            }
+        }
+
         assert!(failures.is_empty(), "failed cases: {failures:?}");
-        println!("macos_menu: {} cases passed", cases.len());
+        println!("macos_menu: {} cases passed", cases.len() + 2);
+    }
+
+    fn key_event(
+        chars: &str,
+        ignoring: &str,
+        flags: NSEventModifierFlags,
+        repeat: bool,
+    ) -> objc2::rc::Retained<NSEvent> {
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::new(0.0, 0.0),
+            flags,
+            0.0,
+            0,
+            None,
+            &NSString::from_str(chars),
+            &NSString::from_str(ignoring),
+            repeat,
+            13,
+        )
+        .expect("key event")
     }
 }

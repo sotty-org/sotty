@@ -53,7 +53,8 @@ pub enum UserEvent {
     CoreEvents(TabId, Vec<TermEvent>),
     ChildExit(TabId, Option<ExitStatus>),
     /// 原生菜单项被选中，编号是命令表下标。
-    Command(kelp_platform::CommandId),
+    /// 第二个字段表示是不是按住快捷键产生的自动重复。
+    Command(kelp_platform::CommandId, bool),
     /// 渲染器的字形 worker 光栅化完了，再画一帧。
     RenderWake,
 }
@@ -410,7 +411,7 @@ impl App {
             )
         {
             self.consumed_keys.insert(event.physical_key);
-            if !event.repeat || repeatable(action) {
+            if commands::runs_on(action, event.repeat) {
                 self.perform(event_loop, action);
             }
             return;
@@ -546,9 +547,10 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(target_os = "macos")]
         {
             let proxy = self.proxy.clone();
-            self.menu_bar = kelp_platform::MenuBar::install(&commands::menu_bar(), move |id| {
-                let _ = proxy.send_event(UserEvent::Command(id));
-            });
+            self.menu_bar =
+                kelp_platform::MenuBar::install(&commands::menu_bar(), move |id, repeat| {
+                    let _ = proxy.send_event(UserEvent::Command(id, repeat));
+                });
         }
         if self.core_factory.is_none() {
             warn!("no terminal backend available, tabs will not run a shell");
@@ -575,8 +577,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.redraw();
             }
-            UserEvent::Command(id) => {
-                if let Some(action) = commands::action(id) {
+            UserEvent::Command(id, repeat) => {
+                // 菜单的快捷键在自动重复时也会触发，和键盘路径用同一条规则过滤。
+                if let Some(action) = commands::action(id)
+                    && commands::runs_on(action, repeat)
+                {
                     self.perform(event_loop, action);
                 }
             }
@@ -655,14 +660,6 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
     }
-}
-
-/// 按住不放时，只有切 tab 和翻页会重复触发；新建、关闭、退出都不重复。
-fn repeatable(action: Action) -> bool {
-    matches!(
-        action,
-        Action::NextTab | Action::PrevTab | Action::ScrollPageUp | Action::ScrollPageDown
-    )
 }
 
 pub(crate) fn term_config(size: GridSize, clipboard: ClipboardPolicy) -> TermConfig {

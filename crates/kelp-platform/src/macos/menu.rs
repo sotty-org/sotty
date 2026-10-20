@@ -6,13 +6,13 @@
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem};
 use objc2_foundation::NSString;
 
 use crate::menu::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole};
 
 struct TargetIvars {
-    on_command: Box<dyn Fn(CommandId)>,
+    on_command: Box<dyn Fn(CommandId, bool)>,
 }
 
 define_class!(
@@ -26,13 +26,13 @@ define_class!(
     impl MenuTarget {
         #[unsafe(method(performKelpCommand:))]
         fn perform_kelp_command(&self, sender: &NSMenuItem) {
-            (self.ivars().on_command)(sender.tag() as CommandId);
+            (self.ivars().on_command)(sender.tag() as CommandId, current_key_is_repeat(self.mtm()));
         }
     }
 );
 
 impl MenuTarget {
-    fn new(mtm: MainThreadMarker, on_command: Box<dyn Fn(CommandId)>) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, on_command: Box<dyn Fn(CommandId, bool)>) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TargetIvars { on_command });
         unsafe { msg_send![super(this), init] }
     }
@@ -47,9 +47,15 @@ pub struct MenuBar {
 impl MenuBar {
     /// 生成菜单并设为 `NSApp.mainMenu`。不在主线程上时返回 `None`。
     ///
+    /// 回调的第二个参数表示触发它的是不是按住不放产生的自动重复。菜单的快捷键在自动重复时
+    /// 也会触发，app 要按命令自己决定是否响应（按住 Cmd+W 不能把 tab 一个个全关掉）。
+    ///
     /// 要在 NSApplication 完成启动之后调用（winit 里就是 `resumed`），并且事件循环要关掉
     /// winit 自带的默认菜单（`with_default_menu(false)`），否则会被它覆盖。
-    pub fn install(spec: &MenuBarSpec, on_command: impl Fn(CommandId) + 'static) -> Option<Self> {
+    pub fn install(
+        spec: &MenuBarSpec,
+        on_command: impl Fn(CommandId, bool) + 'static,
+    ) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
         let target = MenuTarget::new(mtm, Box::new(on_command));
         let app = NSApplication::sharedApplication(mtm);
@@ -93,6 +99,14 @@ impl MenuBar {
             _menu: menubar,
         })
     }
+}
+
+/// 正在派发的事件是不是按键的自动重复。用鼠标点菜单时当前事件不是按键，`isARepeat`
+/// 只能对按键事件调用（否则 AppKit 抛异常），所以先看类型。
+fn current_key_is_repeat(mtm: MainThreadMarker) -> bool {
+    NSApplication::sharedApplication(mtm)
+        .currentEvent()
+        .is_some_and(|event| event.r#type() == NSEventType::KeyDown && event.isARepeat())
 }
 
 fn app_menu(
