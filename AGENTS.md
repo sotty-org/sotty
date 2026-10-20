@@ -32,3 +32,4 @@ Kelp 是闭源项目（`UNLICENSED`）。引入别人的代码时：
   - 不能用上游的名字或商标做宣传，比如不能在产品里出现 "Alacritty"。
 - **双许可**的上游（例如 vte 是 Apache-2.0 OR MIT）选 MIT。
 - 新 crate 要写 `publish = false`。**新增依赖**的许可要在 `deny.toml` 的白名单里，用 `cargo deny check licenses` 检查。发布的 app 要附带全部第三方许可的全文（由 cargo-about 生成）。
+- 发布包里的第三方许可由 `cargo about generate about.hbs -o target/THIRD_PARTY_LICENSES.html` 生成。它只覆盖 crate 依赖，**vendor 或移植进来的代码**（alacritty 的 tty、vte、Ghostty sprite、Unicode 数据表）要在发布前手动把许可全文补进 `about.hbs`。
