@@ -338,10 +338,15 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 - 闪烁【用户已定：跟随程序（DECSCUSR 1/3/5、mode 12），窗口失焦或 10 秒没有输入时停在常亮，配置里可以关】：计时、停闪的规则归 kelp-app，渲染端只提供相位 `PaneView::set_cursor_blink_on(bool)`（和 kelp-aa 对好的接口）。
   - false 时不画终端光标（实心块、竖线、下划线）；失焦时的空心框（失焦本来不闪）和输入法预编辑的插入点不受影响。
   - 只有值变了才重画：实心块重建光标所在的那一行，竖线、下划线只改浮层，都不会整屏重建（`tests/cursor_blink.rs` 检查重建的行数）。
-- 文字闪烁（SGR 5）：和光标闪烁同一个相位，渲染端提供 `PaneView::set_text_blink_on(bool)` 和 `PaneView::has_blinking_text()`。
+- 文字闪烁（SGR 5）：和光标闪烁同一个周期，渲染端提供 `PaneView::set_text_blink_on(bool)` 和 `PaneView::has_blinking_text()`。
   - false 时带 BLINK 属性的字连同它的下划线、删除线都不画，背景照画。
   - 建行时记下每一行有没有看得见的闪烁文字（`blink_rows`，跟着滚动轮转）。相位变了只重建这些行，没有就什么都不重建。带闪烁属性的空格不算闪烁文字。
-  - `has_blinking_text()` 反映上一次 `update` 画出来的内容，app 据此决定要不要为文字闪烁安排唤醒：没有闪烁文字就没有定时器。和光标共用相位、合并唤醒时间，不各开一个定时器。遮挡和 GPU 丢失时不唤醒。计时规则归 kelp-app（【待和 kelp-aa 对齐】：文字闪烁是否也在失焦或 10 秒无输入时停）。
+  - `has_blinking_text()` 反映上一次 `update` 画出来的内容。app 据此决定要不要为文字闪烁安排唤醒：没有闪烁文字就没有定时器，有的话把它的翻转时刻并进同一个醒来时间，不另开定时器。计时规则归 kelp-app。
+  - 规则【orchestrator 已定，用户可推翻】：
+    - 相位按固定时钟走，不随键盘输入、PTY 输出归零（光标的 `activity()` 会归零）。否则程序一直输出时闪烁字一直亮，等于不闪。xterm 的文字闪烁也和输入无关（orchestrator 的说法，未核实）。
+    - 和 `[cursor] blink` 无关：那是光标的偏好，SGR 5 是内容的属性。
+    - 窗口失焦、被遮挡、GPU 丢失时停在"亮"，不唤醒（省电）。光标的 10 秒空闲停闪不用在文字上：屏上有闪烁字、窗口聚焦又可见时一直闪。
+    - 【推断】光标相位归零以后，两者的翻转时刻会错开，光标和文字都在闪的时候，每个周期最多醒两次。
   - `tests/text_blink.rs` 检查"灭"相位的画面、重建的行数、空格不算、滚动后行标记跟着走。
 
 ### 5.6 选区
@@ -462,7 +467,7 @@ impl Renderer {
 impl PaneView {
     pub fn set_hovered_link(&mut self, link: Option<HyperlinkId>);  // id 来自 TerminalCore::hit_test
     pub fn set_cursor_blink_on(&mut self, on: bool);
-    pub fn set_text_blink_on(&mut self, on: bool);              // SGR 5，和光标同相位
+    pub fn set_text_blink_on(&mut self, on: bool);              // SGR 5，和光标同周期
     pub fn has_blinking_text(&self) -> bool;                     // 没有就不安排文字闪烁的唤醒
 }
 
