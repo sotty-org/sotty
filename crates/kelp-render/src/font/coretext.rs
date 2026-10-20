@@ -109,9 +109,17 @@ impl Face {
         let mut synthetic_italic = false;
         if style.bold() {
             let t = CTFontSymbolicTraits::TraitBold;
-            match unsafe { font.copy_with_symbolic_traits(0.0, ptr::null(), t, t) } {
-                Some(b) => font = b,
-                None => synthetic_bold = true,
+            // 主字体本身已经带粗体位（例如 font.family 写成 "… Bold"）：向字体族要粗体拿回来的还是它
+            // 自己，粗体字和普通字一样粗。这时在它上面合成加粗，只影响粗体、粗斜体两种样式。
+            // 用粗体位而不是 weight ≥ Bold（0.4）判断：实测 SemiBold（weight 0.3）也带粗体位，
+            // 要粗体同样拿回自己，按 weight 判断会漏掉（设计文档 §3.2）
+            if unsafe { base.symbolic_traits() }.contains(t) {
+                synthetic_bold = true;
+            } else {
+                match unsafe { font.copy_with_symbolic_traits(0.0, ptr::null(), t, t) } {
+                    Some(b) => font = b,
+                    None => synthetic_bold = true,
+                }
             }
         }
         if style.italic() {
@@ -1436,6 +1444,68 @@ mod tests {
                         .collect();
                     eprintln!("  load_font → 接受；四种样式（常规、粗、斜、粗斜）: {styled:?}");
                 }
+            }
+        }
+    }
+
+    /// 主字体本身就是粗体（"Menlo-Bold"）：粗体、粗斜体在它上面合成加粗，画出来比常规粗；
+    /// 常规、斜体用原来的字重，不合成
+    #[test]
+    fn bold_primary_still_gets_a_heavier_bold() {
+        let f = fonts_with("Menlo-Bold", &[]);
+        let (r, regular) = raster(&f, "M", Style::REGULAR, 1);
+        assert_eq!(r.face.name(), "Menlo-Bold");
+        assert!(!r.face.0.synthetic_bold);
+        let (b, bold) = raster(&f, "M", Style::BOLD, 1);
+        assert_eq!(b.face.name(), "Menlo-Bold");
+        assert!(b.face.0.synthetic_bold);
+        assert!(coverage(&bold) > coverage(&regular), "粗体没有比常规粗");
+        let (i, _) = raster(&f, "M", Style::ITALIC, 1);
+        assert_eq!(
+            (i.face.name(), i.face.0.synthetic_bold),
+            ("Menlo-BoldItalic", false)
+        );
+        // SemiBold（weight 0.3，不到 Bold 的 0.4）也带粗体位，要粗体拿回的还是它自己，同样合成
+        let semibold = load_font("PingFangSC-Semibold", 24.0).unwrap();
+        assert!(Face::styled(&semibold, Style::BOLD).0.synthetic_bold);
+        let (bi, _) = raster(&f, "M", Style::BOLD_ITALIC, 1);
+        assert_eq!(
+            (bi.face.name(), bi.face.0.synthetic_bold),
+            ("Menlo-BoldItalic", true)
+        );
+    }
+
+    /// 正常情况不变：主字体是常规或 Medium、族里有真粗体时，粗体用真粗体，不合成
+    #[test]
+    fn regular_and_medium_primaries_use_the_real_bold() {
+        for (family, want) in [
+            (
+                "Menlo",
+                [
+                    "Menlo-Regular",
+                    "Menlo-Bold",
+                    "Menlo-Italic",
+                    "Menlo-BoldItalic",
+                ],
+            ),
+            (
+                "HelveticaNeue-Medium",
+                [
+                    "HelveticaNeue-Medium",
+                    "HelveticaNeue-Bold",
+                    "HelveticaNeue-MediumItalic",
+                    "HelveticaNeue-BoldItalic",
+                ],
+            ),
+        ] {
+            let base = load_font(family, 24.0).unwrap();
+            for (style, want) in STYLES.into_iter().zip(want) {
+                let face = Face::styled(&base, style);
+                assert_eq!(face.name(), want, "{family} {style:?}");
+                assert!(
+                    !face.0.synthetic_bold && !face.0.synthetic_italic,
+                    "{family} {style:?}"
+                );
             }
         }
     }
