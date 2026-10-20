@@ -140,6 +140,68 @@ pub fn parent_pid(pid: u32) -> Option<u32> {
         .ok()
 }
 
+/// 进程当前的工作目录（`proc_pidinfo` 的 `PROC_PIDVNODEPATHINFO`，取 `pvi_cdir`）。
+/// 查不到（进程已退出、别的用户的）时是 None。
+#[cfg(target_os = "macos")]
+pub fn cwd(pid: u32) -> Option<PathBuf> {
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: info 是足够大的 proc_vnodepathinfo，proc_pidinfo 只往里写 size 字节。
+    let got = unsafe {
+        libc::proc_pidinfo(
+            libc::c_int::try_from(pid).ok()?,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if got != size {
+        return None;
+    }
+    // vip_path 是以 NUL 结尾的 MAXPATHLEN 字节（libc 把它拆成了 32×32）。
+    let raw = info.pvi_cdir.vip_path.as_flattened();
+    // SAFETY: c_char 和 u8 大小、对齐一样，长度不变。
+    let bytes = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len()) };
+    let len = bytes.iter().position(|&b| b == 0)?;
+    if len == 0 {
+        return None;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..len])))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn cwd(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+/// 进程的直接子进程（`proc_listchildpids`）。
+#[cfg(target_os = "macos")]
+pub fn children(pid: u32) -> Vec<u32> {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return Vec::new();
+    };
+    let mut pids = vec![0 as libc::pid_t; 64];
+    let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+    // 返回值是填进去的 pid 个数。
+    let n = unsafe { libc::proc_listchildpids(pid, pids.as_mut_ptr().cast(), bytes) };
+    if n <= 0 {
+        return Vec::new();
+    }
+    pids.truncate(n as usize);
+    pids.into_iter()
+        .filter(|&p| p > 0)
+        .map(|p| p as u32)
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn children(_pid: u32) -> Vec<u32> {
+    // TODO(linux): 读 /proc/<pid>/task/<pid>/children。现在只有 macOS 的 login 包装用得到。
+    Vec::new()
+}
+
 #[cfg(target_os = "macos")]
 fn exe_path(pid: libc::pid_t) -> Option<PathBuf> {
     let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
@@ -309,6 +371,36 @@ mod tests {
         child.kill().unwrap();
         let _ = child.wait();
         assert_eq!(parent, Some(std::process::id()));
+    }
+
+    /// 真实子进程：sh cd 到临时目录再 sleep，读到的 cwd 是那个目录（不是我们自己的），
+    /// 它也出现在我们的子进程列表里。cd 发生在 spawn 之后，最多等 10 s。
+    #[test]
+    fn cwd_and_children_of_a_real_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let want = dir.path().canonicalize().unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cd \"$1\" && exec /bin/sleep 30")
+            .arg("sh")
+            .arg(dir.path())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut got = cwd(pid);
+        while got.as_deref() != Some(want.as_path()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            got = cwd(pid);
+        }
+        let kids = children(std::process::id());
+        child.kill().unwrap();
+        let _ = child.wait();
+        assert_eq!(got.as_deref(), Some(want.as_path()));
+        #[cfg(target_os = "macos")]
+        assert!(kids.contains(&pid), "{kids:?}");
+        let _ = kids;
+        assert_eq!(cwd(u32::MAX), None);
     }
 
     /// 真实进程：起一个自成进程组的子进程，确认能列出它、拿到路径和 argv。

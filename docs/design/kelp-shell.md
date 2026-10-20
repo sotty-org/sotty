@@ -221,6 +221,9 @@
 - 拖动时，被拖的 tab 只沿排列方向跟着指针，夹在露出来的区域里；其他 tab 立即让位（v1 不做动画）。被拖的 tab 的中点越过哪个位置，就落在哪个位置。被拖的 tab 最后画，盖在别的 tab 上面；横排的分隔线拖动时不画。
 - 松开：落在 tab 栏（竖排时是整条侧栏）里别的位置，就调 `TabList::move_tab(from, to)`。拖到栏外面时，预览回到原位，这时松开什么也不做，v1 不拆成新窗口。松开时会核对那个位置上还是按下时的 tab，期间有 tab 关掉了就不挪。
 - 拖动中窗口失焦，拖动取消。拖动中不更新悬停，也不查链接。
+- **落脚点**（用户 2026-10-20 的需求，kelp-f1 定的方案）：拖动时，松手会落到的那一格画一个圆角虚线框，大小和圆角跟 tab 的底色一样。线宽 1 pt，由渲染器取整到物理像素；虚线长 4 pt、间隔 3 pt，四角各留一小段弧。颜色用 `text_dim`，单元测试检查它在每个自带主题的聚焦和失焦底色上对比度都不低于 3:1。不填底色。框画在 tab 下面，被拖的 tab 盖住一部分，露出来的部分就是落脚点。拖回原位也画，让用户知道松手不会动；拖出栏外（松手就是取消）不画。只有过了拖动阈值才画，单击不会闪。竖排侧栏同样处理。
+  - kelp-render 没有虚线图元，这里用现有的矩形和裁剪拼出来（`tabbar::dashed_outline`），没有改 kelp-render 的接口。
+- **Esc 取消**：拖动中按 Esc，tab 回到原位，虚线框消失，这次按键不交给终端。之后直到松开鼠标，移动都归这次手势管（不更新悬停）；松开时什么也不做，也不会当成单击。
 - `TabList::move_tab` 加在 kelp-aa 的 `tabs.rs` 里，接口已和他对齐：活动 tab 跟着 TabId 走。
 
 ## 5. 配置项（定稿见 §9.1）
@@ -264,6 +267,12 @@ pub unsafe fn titlebar_mouse_down(ns_view);
 pub fn double_click_action() -> DoubleClickAction;           // 读 NSUserDefaults
 pub fn parse_double_click_action(value: Option<&str>, legacy_minimize: bool) -> DoubleClickAction; // 纯函数
 pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
+/// 右键菜单：推到这一轮事件处理之后再弹，`at` 是 view 里的逻辑 pt（左上角原点）
+pub unsafe fn pop_up_menu(ns_view, items: &[MenuItemSpec], at: (f64, f64),
+    on_command: impl Fn(CommandId), is_enabled: impl Fn(CommandId) -> bool);
+/// 带一个输入框的 sheet（Rename tab…），不阻塞；确认给 Some(文字)，取消给 None
+pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cancel_label,
+    on_done: impl FnOnce(Option<String>));
 ```
 
 - 不新增外观 API：winit 的 `set_theme` 够用。
@@ -285,6 +294,7 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 | tab 布局 | `tabbar.rs` 单元测试 | 竖排的命中测试、滚动、活动 tab 完整露出 |
 | 双击设置解析 | `kelp-platform` 单元测试 | `Maximize` / `Minimize` / `None` / 缺失 / 旧键 / 未知值 |
 | 标题栏几何 | `kelp-platform/tests/macos_titlebar.rs`（harness = false，主线程） | 用**不显示**的 NSWindow 跑 `titlebar_metrics`：高度等于 `contentLayoutRect` 推出来的值，按钮在标题栏内并且垂直居中；内容视图换成翻转的视图（winit 的视图就是翻转的）时结果不变；标题栏空白处的 hitTest 落在 content view 上（系统行为变了会第一时间发现） |
+| 系统发起的退出 | `kelp-platform/tests/macos_terminate.rs`（harness = false，子进程） | 子进程里跑不显示窗口的 winit 事件循环，在事件处理之外调 `terminate:`（和 Dock 的 Quit 同一个入口）：app 在等答复时照常收到事件；答复取消后进程继续，再来一次还会问；答复退出时先收到 `exiting` 再结束进程；delegate 的类自己实现了 `applicationShouldTerminate:` 时不覆盖、返回 Err |
 | 渲染 | kelp-render 离屏 golden | 三种位置的 tab 栏截图，浅色和深色各一张 |
 
 **用"不显示的 NSWindow"做自动测试时的约束**（orchestrator 2026-10-20 定，以后改这类测试都要遵守）：
@@ -355,8 +365,56 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 把第 1 个拖到第 3 个的位置：拖的过程中其他 tab 让开，松开后顺序变了，活动 tab 是被拖的那个；
    - 拖到网格上（或者竖排时拖出侧栏）：预览回到原位，松开后顺序不变；
    - 拖到一半按 Cmd+Tab 切走：回来后顺序不变，没有残留的拖动；
+   - 落脚点（§4.1）：拖起来以后，松手会落到的那一格出现圆角虚线框，跟着目标位置走；拖回原位也有框；拖到网格上（竖排时拖出侧栏）框消失，拖回栏里再出现。单击切换 tab 时不闪框。浅色、深色主题各看一次，框都看得清；
+   - 拖到一半按 Esc：tab 回到原位，框消失，终端里没有收到 Esc（比如在 vim 的插入模式里拖，按 Esc 不会退出插入模式）。继续按着鼠标移动，tab 不再跟着走；松开后顺序不变；
    - 拖 tab 时窗口不动（§2.4 的更正）。横排时拖 tab 和加号、竖排时拖侧栏里的 tab，窗口都不能跟着走；
    - 在 tab 栏空白处、竖排时侧栏顶部和标题条上拖动窗口，都能拖；双击按系统设置缩放，和以前一样。
+11. 系统发起的退出：先开两个 tab，一个跑 `sleep 600`，另一个空闲；再切到别的 app，让 Kelp 不在前台。
+   - 在 Dock 的 Kelp 图标上右键选 Quit：Kelp 应该来到前台，弹出 "Quit Kelp?"，正文是 "1 tab has a running process."。【待验证】app 不在前台时确认框能不能自己到最前面，已经加了激活，要实机看。
+   - 点 Cancel：Kelp 照常运行，两个 tab 都在。再从 Dock 退出一次，还会再问。
+   - 点 Quit：Kelp 退出，`sleep` 被结束（`pgrep -f "sleep 600"` 查不到）。`~/Library/Application Support/Kelp/run/` 下没有残留这次进程的 `kelp-<pid>.sock`。
+   - 把 `sleep` 停掉，再从 Dock 退出：不问，直接退出。
+   - 可选：开着 `sleep 600` 注销或关机，Kelp 先问。点 Cancel，系统提示 Kelp 中断了注销；点 Quit，注销接着进行。
+12. `kelp import otty`（§9.3）：自动测试只用自己编的 fixture，用户真实的 Otty 配置要手动试一次。
+   - `cargo run -q -p kelp-cli -- import otty`：读 `~/.config/otty/config.toml`，什么也不写。看 stdout 的配置片段和 stderr 的报告：主题、字体（族名去掉了 Medium）、字号、`cell_height = 1.15`、颜色都在；`font-thicken`、`sidebar-width`、`open-with-app` 等列在 Not imported 里；最后一行说没有写任何文件。
+   - 写到临时目录试一次，不碰真实的 `~/.config/kelp`：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -q -p kelp-cli -- import otty --write`，看写出的 `kelp/config.toml` 和 `kelp/themes/*.toml`。再跑一次，应该都是 "Already there"。
+   - 想用的话，再把 `XDG_CONFIG_HOME` 指到那个临时目录启动 Kelp，看主题、字体、行高是否符合预期。【待验证】字体按去掉字重后的族名能不能找到（§9.3）。
+13. `kelp import ghostty`（§9.3）：装了 Ghostty 的话手动试一次，自动测试只用 fixture。
+   - `cargo run -q -p kelp-cli -- import ghostty`：stderr 开头的 `Read …` 列出读了哪些文件，应该和 Ghostty 实际读的一致（XDG 的 `config`、`config.ghostty`，Application Support 下的，再是 `config-file` 引用的）；什么也不写。
+   - 写文件时注意：Ghostty 的配置目录也看 `XDG_CONFIG_HOME`，直接把它指到空的临时目录会读不到 XDG 下的 Ghostty 配置。先拷一份：`T=$(mktemp -d); cp -R ~/.config/ghostty "$T/ghostty"; XDG_CONFIG_HOME=$T cargo run -q -p kelp-cli -- import ghostty --write`，看 `$T/kelp/` 下写出的文件。
+   - 主题用的是 Ghostty 自带的主题时，报告里应该是 Approximate（Kelp 有同名主题）或 Not imported，不会读 Ghostty.app 里的主题库。
+14. `kelp import itermcolors`（§9.3）：自动测试只用 fixture，下面两步需要人眼看。
+   - 找一个 `Color Space` 是 P3 的预设（iTerm2-Color-Schemes 里有几百个），`XDG_CONFIG_HOME=$(mktemp -d) cargo run -q -p kelp-cli -- import itermcolors <文件> --write`，用写出的主题启动 Kelp，和 iTerm2 里同一个预设并排比较，颜色应该看不出差别（超出 sRGB 的几种颜色在广色域屏幕上 iTerm2 会更艳）。
+   - 装了 iTerm2 的话：把一个没写 `Color Space` 的预设导入 iTerm2，和 Kelp 按 sRGB 读出来的比较，确认【待验证】的那一条。
+15. Dock 角标和跳动（规则见 `crates/kelp-app/src/attention.rs`；自动测试只覆盖纯逻辑和角标读回，跳动没法自动查）。用打包好的 Kelp 或 `cargo run`，开 3 个 tab，第 2、3 个各跑一个 Claude Code：
+   - 停在第 1 个 tab，让第 2 个 tab 的 Claude Code 弹出权限确认（Blocked）：Dock 图标出现角标 1，图标不跳（Kelp 在前台）。
+   - 切到别的 app：不跳（第 2 个 tab 是在前台时 Blocked 的）。再让第 3 个 tab 进入 Blocked：角标变 2，Dock 图标跳一次就停。第 3 个 tab 回答完、又进入 Blocked：不再跳。
+   - 回到 Kelp、切到第 3 个 tab 看一眼，再切回第 1 个、切到别的 app，让它再进入 Blocked：跳一次。
+   - 某个 tab 任务结束（Done）：角标加 1，不跳；切到这个 tab 后角标减 1。关掉一个 Blocked 的 tab，角标减 1。全部看过之后角标消失。
+16. 全屏菜单和 Settings…（§10.2）：
+   - View 菜单里有 "Toggle full screen"，按 ⌃⌘F 进入原生全屏，再按一次退出；用绿色按钮进的全屏，⌃⌘F 也能退出。看 View 菜单里有没有系统自己加的 "Enter Full Screen"，有的话两项重复，告诉我。【待验证】
+   - 用空的配置目录启动，不碰真实配置：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -p kelp-app`。按 ⌘,：默认文本编辑器打开一份新文件，每项都注释掉；去掉 `[font]` 和 `size = 13` 前面的 `# `，改成 16 保存，字号马上变大。
+   - 文件已经存在时按 ⌘,：打开的是原来的文件，内容不变。
+17. 双击间隔：系统设置 → 鼠标（或触控板）里把"连按速度"调到最慢，重启 Kelp，在一个单词上慢慢点两下，应该选中整个单词；调回默认后，同样慢的两下只是单击。
+18. 打包好的 app（§11）：跑 `scripts/package-macos.sh`，在 Finder 里双击 `target/release/bundle/Kelp.app`。
+   - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是占位图标（深色圆角方块加绿色的 `>_`）；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；
+   - `ls Kelp.app/Contents/MacOS` 里有 `kelp-app` 和 `kelp` 两个文件，`Kelp.app/Contents/MacOS/kelp --help` 打印用法；
+   - 在 Kelp 里跑 `locale`，`LC_CTYPE` 是 UTF-8；`echo $TERM_PROGRAM` 是 Kelp；
+   - 在 Kelp 里跑 `"/path/to/Kelp.app/Contents/MacOS/kelp" session list`，能列出这个 Kelp 的 pane；
+   - 按 ⌘Q 正常退出；再次双击能启动。
+19. 右键菜单（§10.6），开三个以上 tab：
+   - 在第二个 tab 上右键：菜单是 New tab、Duplicate tab、Rename tab…、分隔线、Close tab、Close other tabs、Close tabs to the right；活动 tab 没有切过去；Ctrl+点击 tab 弹同一个菜单；
+   - 在最后一个 tab 上右键：Close tabs to the right 是灰的；只剩一个 tab 时 Close other tabs 也是灰的；
+   - 在一个 tab 里跑 `cd /tmp && printf '\e]7;file://%s%s\a' "$(hostname)" "$PWD"`（手动报告目录），右键它选 Duplicate tab：新 tab 出现在它右边，`pwd` 是 `/private/tmp` 或 `/tmp`；在一个没有报告过目录的 tab 里 `cd /usr` 后 Duplicate，新 tab 在 `/usr`（kelp-aa 的回退规则合进来之前是主目录）；
+   - Rename tab…：sheet 里预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
+   - 双击一个 tab：弹出同一个 Rename sheet；
+   - 先在终端里复制一段文字，再打开 Rename sheet：在输入框里按 ⌘A 全选、⌘C、⌘X、⌘V 都作用在输入框上，终端里没有粘贴进任何东西；终端里没有选区（菜单栏的 Copy 是灰的）时，输入框里的 ⌘C 照样能用；
+   - 在一个 tab 里跑 `sleep 100`，在另一个 tab 上选 Close other tabs：只问一次（"Close other tabs?"，"1 tab has a running process."），选 Close 后只剩被点的 tab；
+   - 改成竖排（`tab_position = "left"`），右键 tab：最后一项叫 Close tabs below，确认框的标题是 "Close tabs below?"；
+   - 在网格上选中一段文字后右键：选区还在，菜单是 Copy、Paste、Select all，Copy 复制的是这段文字；没有选区时 Copy 是灰的；Select all 选中全部 scrollback；
+   - `printf '\e]8;;https://example.com\e\\link\e]8;;\e\\\n'` 后在 link 上右键：最前面多出 Open link、Copy link；Copy link 后粘贴出来是 `https://example.com`；
+   - 跑 `vim`（开着鼠标上报，`:set mouse=a`）时右键：交给 vim，不弹菜单；按住 Shift 右键才弹；
+   - 拖着选区不松手时右键：菜单弹出，关掉菜单后再移动鼠标，选区不再跟着变。
 
 ## 8. 主题系统
 
@@ -486,6 +544,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   | Solarized ×2 | altercation/solarized 62f656a | `xresources/solarized`（浅色按文件里注释掉的 Light 一段换 base 色） | `LICENSE-solarized` |
 
   - Gruvbox：原作者的仓库 morhetz/gruvbox 没有 LICENSE 文件，只在 README 里写了 "License: MIT/X11"；gruvbox-community 的 LICENSE.md 是社区维护者 2018 年加的，版权人写的是原作者。这一点写在主题文件头里。
+  - Gruvbox 的选区背景取 `Visual` 的 bg3，是近似值：上游默认 `g:gruvbox_invert_selection` 开着，选区是反色显示的，bg3 只在关掉它时才是选区的颜色。Kelp 的选区是固定的背景色，没有反色这种画法。
 - 一个主题一个文件，文件名就是规范化后的名字。文件头写上游仓库、提交、取值的文件和版权行，`Kelp:` 开头的行说明做了哪些转换。许可全文放在同目录的 `LICENSE-*`（一个上游一份），并在 `scripts/third-party-licenses.sh` 的 `vendored` 列表里登记，登记和加文件在同一个提交里。
 - 只取终端颜色（前景、背景、光标、选区、16 色），`[ui]` 一律留空让它推导。上游没有给光标或选区颜色时不写，用推导值。
 - 规范化时常见的带重音的拉丁字母换成不带的（`themes::normalize`），所以写 `"Rose Pine"` 或 `"catppuccin-frappe"` 也能找到。
@@ -571,29 +630,94 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 
 ### 9.3 配置导入（`kelp import`）
 
-- 子命令：`kelp import otty|ghostty|itermcolors [路径]`。CLI 的解析归 kelp-aa（kelp-cli），转换逻辑放在 kelp-app 的独立模块 `import/`，是纯函数，方便测试。接口在动手前和 kelp-aa 对齐。
-- 顺序：先做 Otty，再做 Ghostty，最后做 `.itermcolors`（用户决定 5）。
-- **Otty**：
-  - 默认路径是 `~/.config/otty/config.toml`（theming §9.4 观察到的本机文件）。
-  - 它不是合法的 TOML（同一个键写了两次），所以要按行宽松解析，规则和 Ghostty 一样（theming §9.4 第 1、2 条）。Otty 和 Ghostty 共用这一个解析器。
-  - `.ottytheme` 是合法的 TOML，用 `toml` crate 解析。
-  - 要映射的项（theming §9.5 第 3 条）：
-    - `theme` 和 `theme-dark` → `theme = { light, dark }`；
-    - `font-family`：拆成族名和字重，字重进报告；
-    - `font-size`；
-    - `adjust-cell-height`：百分比换算成 `cell_height`；
-    - `palette-N` 和颜色项 → `[colors.terminal]`；
-    - `.ottytheme` 的 `[terminal]` 和 tab、sidebar、titlebar 的 background/foreground → 主题文件和 `[ui]`。
-- **输出**：
-  - 默认把生成的 `config.toml` 片段打印到 stdout，主题写进 `~/.config/kelp/themes/`（同名文件已存在时不覆盖，改名后再写，并在报告里说明）；
-  - 加 `--write` 时：配置文件不存在就直接写；已经存在就写成 `config.imported.toml`，让用户自己合并（theming §9.5 第 1 条）。
-  - **写文件一律不覆盖已有的文件**，检查和写入之间不留空档（复查意见）：
-    - 写 `config.imported.toml` 和主题文件：用 `OpenOptions::create_new`（`O_CREAT | O_EXCL`）打开。返回 `AlreadyExists` 就换个名字（`config.imported-2.toml`、`nord-2.toml`……）再试，不先用 `exists()` 判断；
-    - 直接写 `config.toml`（文件不存在时）：先在同一目录写临时文件（`create_new`、写完 `sync_all`），再用 `renamex_np(tmp, config, RENAME_EXCL)` 放过去，目标已存在时失败、不覆盖。【事实】`man 2 renamex_np`：`RENAME_EXCL` 要文件系统支持（`VOL_CAP_INT_RENAME_EXCL`），不支持时返回错误，这时退回 `link(tmp, config)` 再删临时文件，`link` 在目标已存在时同样失败。这样热重载也不会读到写了一半的文件；
-    - 主题文件同名要改名时，走同一套逻辑。
-  - 最后打印一份报告，分"已映射""近似映射""未映射"三栏，每个键都列出来。快捷键不导入，列在"未映射"里。
-- 导入时，如果引用的主题名在 Kelp 里有同名的自带主题，就直接引用；没有的话，把颜色展开写成主题文件（theming §9.2）。
-- `.itermcolors`：用 `plist` crate 读（MIT，接入时先跑 `cargo deny` 查），只导入主题。`Color Space` 是 P3 或 Calibrated 时要转换色彩空间，theming §9.1 记为待验证，做到这一步时先实测。
+定稿：kelp-f1 2026-10-20 批准，kelp-aa 审 CLI 分支。
+
+**代码在哪里**
+- 【事实】kelp-app 是二进制 crate，kelp-cli 不能依赖它；kelp-cli 为了 hook 的冷启动只带最少的依赖。所以转换逻辑放在单独的 lib crate `kelp-import`，只依赖 `toml` 和 `libc`，**不依赖 kelp-render**（否则 `kelp` 会带上 wgpu，用 `cargo tree -p kelp-cli` 确认）。
+- kelp-cli 的 `main.rs` 只加一个 `import` 分支、一行 usage、一个依赖，参数解析和流程都在 `kelp_import::cli`。
+- `themes::normalize`（主题名规范化）挪进 kelp-import，kelp-app 改用它。自带主题的名单在 kelp-import 里是常量，kelp-app 有测试断言它和 `kelp_render::theme::builtin_themes()` 一致；配置目录的取法同样有一致性测试。
+- 转换是纯函数（输入文本，输出配置片段、主题文件和报告），读写文件在单独的模块。测试一律用自己编的 fixture 和临时目录，路径由参数注入，不读用户真实的 `~/.config/otty`，不写 `~/.config/kelp`，不依赖 `HOME`。
+
+**子命令**
+```
+kelp import otty [PATH] [--write]
+kelp import ghostty [PATH] [--write]
+kelp import itermcolors PATH [--write]
+```
+- 格式必须写明，不做探测：Otty 和 Ghostty 的主配置写法相同，看内容分不清；Otty 的主配置也叫 `config.toml`，看扩展名也分不清。
+- 省略 PATH 时，Otty 读 `~/.config/otty/config.toml`（theming §9.4 观察到的位置；Otty 是否认 `XDG_CONFIG_HOME` 没查到，不猜）。PATH 是 `.ottytheme` 文件时只导入这一个主题。
+- 省略 PATH 时，Ghostty 读它自己会读的默认文件（见下面"Ghostty 的映射"），一个都没有时退出码 1。PATH 是一个配置文件时只读它和它引用的文件。Ghostty 的主题文件没有扩展名，和配置文件分不清，暂不支持单独导入一个主题。
+- 退出码：0 成功（有没导入的项也算成功）；1 读不到、解析失败或写文件失败；2 用法错误。
+
+**Otty 的映射**
+- 主配置不是合法的 TOML（同一个键写了两次），按行宽松解析，规则和 Ghostty 一样（theming §9.4 第 1、2 条），Otty 和 Ghostty 共用这个解析器。`.ottytheme` 是合法的 TOML，用 `toml` crate 解析。
+- `theme`、`theme-dark`、`auto-theme-dark-mode`：auto 为 true 时写成 `theme = { light, dark }`，为 false 时写成 `theme = "…"`（只用 `theme`）。【待验证】auto=false 的语义是我的推断，没有找到 Otty 的文档。
+- 主题名按这个顺序找：
+  1. Otty 配置目录下 `themes/*.ottytheme` 里，`[meta] name` 或文件名对得上的（用户自己的主题优先）：转成 Kelp 主题文件。和 Kelp 自带主题重名时文件名加 `-otty`（比如 `catppuccin-mocha-otty.toml`），因为 `themes::find` 先找用户目录，原名会盖住自带主题；
+  2. Kelp 有同名的自带主题：直接引用，报告里算"近似"（Otty 自带主题的颜色不一定和 Kelp 的一样）；
+  3. 都没有：不导入。
+- `.ottytheme` → Kelp 主题：`[meta] name`、`mode` → `[meta] name`、`appearance`；`[terminal]` 的颜色项照搬（键名换成 snake_case）。UI 只取这几项，其他（`[token]`、`[panel]`、`[window]`、radius、shadow、material、padding……）进报告：
+  - `chrome_background`：`[tab-bar]`、`[titlebar]`、`[sidebar]` 的 background，按这个顺序取第一个能用的。半透明时叠在终端背景上算出不透明色（Kelp 的窗口不透明），算"近似"；
+  - `tab_active_background`、`text`：`[tab.active]`（或 `[tab-bar.tab.active]`）的 background、foreground；没有 foreground 时用 `[titlebar]` 的；
+  - `tab_hover_background`：`[tab.hover]`（或 `[tab-bar.tab.hover]`）的 background；
+  - `text_dim`：`[tab]` 的 foreground；`border`：`[divider]` 的 color；
+  - 颜色写法：`#rgb`、`#rrggbb`、`#rrggbbaa`、`rgb()`、`rgba()` 都认（`[ui]` 接受带 alpha 的颜色）；`none`、`transparent` 当作没写。
+- `font-family`：去掉结尾的字重和样式词（Thin、Light、Regular、Medium、SemiBold、Bold、Black、Italic 等）作为 `family`，字重进报告。【观察】本机配置写的是 `Maple Mono NF CN Medium`。【待验证】CoreText 能不能直接按这样的全名找到字体（theming §9.1）；能的话以后可以不拆。
+- `font-size` → `[font] size`；`adjust-cell-height = "15%"` → `cell_height = 1.15`，px 写法和超出 0.8–2.0 的不导入。
+- `foreground`、`background`、`cursor`、`cursor-text`、`selection-background`、`selection-foreground`、`palette-N` → `[colors.terminal]`（对浅色、深色主题都生效，报告里写明）。
+- 其他键（`font-thicken`、`sidebar-width`：Otty 的侧栏是会话列表，和竖排 tab 的宽度不是一回事；`details-panel-width`、`open-with-app`、快捷键……）都不导入，列进报告。
+
+**Ghostty 的映射**（kelp-f1 2026-10-20：只导入用户自己的配置和主题文件，Ghostty 自带的主题库不打包、不抄、不读；两个默认路径都支持）
+- 【事实】读法照 Ghostty 源码（MIT，`experiments/.tools/ghostty`，2026-10-18 的 765ea37）的行为，只参照行为，没有拷贝代码：
+  - 默认文件按这个顺序读，后读的覆盖先读的：`$XDG_CONFIG_HOME/ghostty/config`、`…/config.ghostty`，再是 `~/Library/Application Support/com.mitchellh.ghostty/` 下的 `config`、`config.ghostty`（`Config.zig` 的 `loadDefaultFiles`）。官网文档写的是 `config.ghostty` 在前，和源码相反，以源码为准。`XDG_CONFIG_HOME` 非空就用（`os/xdg.zig`，不要求是绝对路径），否则 `~/.config`；
+  - `config-file`：默认文件全部读完以后才读引用的文件，按出现的顺序，嵌套的引用排在队尾（`loadRecursiveFiles`）。同一个路径只按 config-file 读一次，再遇到就跳过；默认文件不算在内，config-file 指回默认文件时会再读一遍。相对路径相对于写这一行的文件，取 realpath 后再比较，文件不存在时按字面处理 `.` 和 `..`；`~/` 展开成家目录、绝对路径原样用，这两种不取 realpath（`path.zig` 的 `expand`）。`?` 开头表示文件可以不存在，空值清空还没读的引用。导入最多读 32 个文件；
+  - 主题：`theme = 名字` 或 `light:A,dark:B`（两个都要写）。名字只在 `$XDG_CONFIG_HOME/ghostty/themes/` 里找（`theme.zig`），也可以是绝对路径或 `~/` 开头；名字里有 `/` 而又不是绝对路径时 Ghostty 报错，这里也不导入。主题文件就是一份 Ghostty 配置，先生效，主配置再覆盖上去；
+  - 颜色：`#rrggbb`、`rrggbb`、`#rgb`、`rgb`（`terminal/color.zig` 的 `RGB.parse`）。
+- 主题按这个顺序找：
+  1. 用户的主题文件：转成 Kelp 主题文件，文件名就是主题名。和 Kelp 自带主题重名时加 `Ghostty`（比如 `nord-ghostty.toml`），理由和 Otty 一样；
+  2. Kelp 有同名自带主题：直接引用，算"近似"（Ghostty 自带的同名主题颜色不一定一样）；
+  3. 都没有：不导入，报告里写明 Ghostty 自带的主题不导入。
+- Ghostty 主题文件 → Kelp 主题：`background`、`foreground`、`palette = 0–15` 是必填项，缺了就转不成；`cursor-color`、`cursor-text`、`selection-background`、`selection-foreground` 照搬；16 号以后的调色板、颜色以外的键（字体之类）不导入，列进报告。Ghostty 主题不写明暗，按背景亮度猜，算"近似"。
+- 主配置：
+  - `font-family`（可重复，空值清空）：第一个 → `family`，其余 → `fallback`。Ghostty 的这个键本来就是族名，不拆字重；
+  - `font-size`、`adjust-cell-height`、`palette = N=颜色`、终端颜色：和 Otty 一样；
+  - `minimum-contrast`（1–21）→ `[text] minimum_contrast`，算"近似"：Kelp 只调命名色，不动真彩色；
+  - `bold-is-bright = true/false` 和 `bold-color = bright`（1.2 起的写法）→ `[text] bold_is_bright`；`bold-color` 是颜色时不导入；
+  - `cursor-style-blink = true/false` → `[cursor] blink`；
+  - `cursor-color`、`cursor-text`、`selection-*` 写成 `cell-foreground`、`cell-background` 时不导入；X11 颜色名、`rgb:` 写法不导入（要带 X11 颜色表，需要时再说）；
+  - 值为空表示 Ghostty 的默认值，不导入；其他键（`keybind`、`background-opacity`、`window-padding-*`、`cursor-style`、`font-style*`……）列进报告。
+- stderr 先列出读了哪些文件（`Read ~/.config/ghostty/config`……），再是报告。
+
+**`.itermcolors` 的映射**（kelp-f1 2026-10-20：引入 plist 之前先看依赖；色彩空间的转换矩阵写明出处，转不了的标 Approximate）
+- **不用 plist crate，自己写最小的 XML plist 解析**（`kelp_import::plist`）。【实测】`cargo add plist`（1.10.2）以后 `cargo tree -p kelp-cli -e normal` 多出 12 个 crate：plist、quick-xml、time、time-core、deranged、powerfmt、num-conv、base64、indexmap、hashbrown、equivalent，以及 normal 依赖里的 serde。`.itermcolors` 只用到 dict、key、real、integer、string，自己写三百来行（不含测试），`kelp` 的冷启动和体积都不受影响。输入当不可信数据：
+  - 不处理 DTD：`<!DOCTYPE>` 整个跳过，带内部子集的直接拒绝；
+  - 只认 5 个预定义实体和数字字符引用，不做任何展开；
+  - 嵌套最多 16 层，元素最多 2 万个，文件最大 1 MiB。
+  - 二进制 plist（`bplist` 开头）不读，提示先用 `plutil -convert xml1` 转换。
+- 只导入主题，不写配置；主题名取文件名。
+- 键：`Background Color`、`Foreground Color`、`Ansi 0–15 Color` 必填；`Cursor Color`、`Cursor Text Color`、`Selection Color`、`Selected Text Color` → `cursor`、`cursor_text`、`selection_background`、`selection_foreground`。其他（`Bold Color`、`Link Color`、`Cursor Guide Color`、`Badge Color`、`Tab Color`……）合成一行列进报告。半透明的颜色去掉透明度，算"近似"。
+- 【事实】GitHub 上的 `.itermcolors` 里，`Color Space` 的写法有 `sRGB`（约 1.2 万个文件）、`Calibrated`（约 2400 个）、`P3`（约 480 个），没有 `Device`；iTerm2 Python API 的文档也只列了 `sRGB` 和 `Calibrated`。
+- 【实测】macOS 27.0.1 上 `NSColor(displayP3Red:…)`、`NSColor(calibratedRed:…)` 转 `.sRGB` 的结果：
+  - P3 在 sRGB 范围内的颜色会换算，超出的按通道截断；
+  - Calibrated 就是 Generic RGB，γ ≈ 1.8，和 sRGB 明显不同（0.5 灰 → 0.5723）。
+  - Device 原样不变。
+- 转换的做法：先解码成线性值（P3 用 sRGB 曲线，Generic RGB 用 γ = 1.80078125），乘矩阵，按通道截断，再编码成 sRGB。超出 sRGB 的颜色算"近似"。
+  - 矩阵的出处：用 macOS 自带的 `/System/Library/ColorSync/Profiles/` 里 `Display P3.icc`、`Generic RGB Profile.icc`、`sRGB Profile.icc` 的 rXYZ、gXYZ、bXYZ 标签算出 `inv(sRGB) × 源`，γ 取 Generic RGB 的 `rTRC`。
+  - 和 AppKit 的实测结果相差不到 2e-4，换成 8 位全部一致（单元测试 `conversions_match_appkit`）。P3 的矩阵和 iTerm2-Color-Schemes `tools/gen.py`（MIT，86a776d）里的相差不到 3e-4，那边的 Calibrated 不做换算。
+- 没写 `Color Space` 时按 sRGB 读，和 iTerm2-Color-Schemes 的 `gen.py` 一样，报告里算"近似"。【待验证】iTerm2 自己怎么解释没写这个键的旧文件（iTerm2 是 GPL，不看它的代码）。不认识的写法同样按 sRGB 读，算"近似"。
+- 【事实】iTerm2 "浅色、深色模式分开设置"的预设里，每个键有三份：不带后缀、`(Light)`、`(Dark)`（iTerm2-Color-Schemes 的 Heeler 就是这样，不带后缀的和 `(Dark)` 相同）。`(Light)`、`(Dark)` 两套不同时导入成两个主题 `<名字> Light`、`<名字> Dark`，提示 `theme = { light, dark }`；两套相同时只导入一个。
+- 主题文件不写明暗，按背景亮度猜，算"近似"。和 Kelp 自带主题重名时加 ` iTerm2`。
+
+**输出**
+- 不加 `--write` 时**一个文件都不写**：stdout 打印生成的 `config.toml` 片段，stderr 打印报告和要写的主题文件清单。
+- 加 `--write`：主题写进 `<配置目录>/themes/`；配置文件不存在时写 `config.toml`，存在时写 `config.imported.toml`，让用户自己合并（theming §9.5 第 1 条）。配置目录和 `config::default_path` 的取法一样。
+- 报告分三栏：Mapped、Approximate、Not imported，每个源键一行（主题里不导入的按节合成一行）。文案英文、sentence case。输入文件里的值打印前转义控制字符、截短。
+
+**冲突：不覆盖任何已有文件，检查和写入之间不留空档**（复查意见）
+- `config.imported.toml` 和主题文件用 `OpenOptions::create_new`（`O_CREAT | O_EXCL`）打开。返回 `AlreadyExists` 时，已有文件和这次生成的逐字节相同就直接引用它；不同就换名（`-2`、`-3`……，最多到 `-99`）再试。不先用 `exists()` 判断。
+- 直接写 `config.toml`（文件不存在时）：先在同一目录写临时文件（`create_new`，写完 `sync_all`），再 `renamex_np(tmp, config, RENAME_EXCL)`，目标已存在时失败、不覆盖。【事实】`man 2 renamex_np`：`RENAME_EXCL` 要文件系统支持，不支持时返回错误，这时退回 `link(tmp, config)` 再删临时文件，`link` 在目标已存在时同样失败。这样热重载也不会读到写了一半的文件。
+- 主题文件换了名字时，生成的配置按新名字引用，报告里写明。预览时按同样的规则只读地算出名字。
+- 写到一半失败：已经写好的文件不删，报告列出哪些写成了、哪些失败了，退出码 1。
 
 ### 9.4 实现顺序
 
@@ -696,6 +820,7 @@ pub enum Place {
   - 退出后按任意键关 tab（`closes_exited_tab`），它是 pane 的状态，不是命令；
   - 鼠标操作，比如点 tab、拖窗口。
 - 第一批要补进表的：字号加减（Cmd+=、Cmd+-、Cmd+0，需要 kelp-31 的 `set_font_size` 或同类接口）、Select all、Toggle full screen、Open config。其他项等功能本身做出来再加。
+  - 已做：字号加减；Toggle full screen（View 菜单，⌃⌘F，走 winit 的 `set_fullscreen(Borderless)`，在 macOS 上就是 `toggleFullScreen:`）；Open config 做成应用菜单的 Settings…（⌘,）：用 `open -t` 在默认文本编辑器里打开配置文件，文件不存在时先用 `create_new` 写一份全部注释掉的模板（`config::template()`，由键表和 `Config::default()` 生成，测试保证两边对得上）。Select all 等 kelp-aa 的接口。
 
 ### 10.3 快捷键分发顺序
 
@@ -743,3 +868,43 @@ pub enum Place {
 | 右键菜单内容 | 单元测试 | 给定 `CommandContext`，生成的 `MenuItemSpec` 列表（有链接时多出 Open link） |
 | 变灰项吃掉按键 | `kelp-platform/tests/macos_menu.rs` 扩展（已有的进程内测试：合成 NSEvent 交给自己的 app，不碰系统事件、不开窗口） | 把 §10.3 的实测变成回归测试：validate 返回 NO 的 Cmd+C 项，`performKeyEquivalent` 返回 YES 并且不触发回调；validate 返回 YES 时触发。系统行为一旦变化，§10.3 的结论要重看 |
 | 组字时的 Cmd 快捷键 | 手动验证（加到 §7） | 拼音组字时按 Cmd+T、Cmd+1、Cmd+V：命令执行，组字被丢掉，候选窗消失，没有字落进新 tab |
+
+### 10.6 右键菜单（`context_menu.rs`）
+
+菜单内容是用户定的，Rename 的规则由 kelp-f1 替用户定（用户可以推翻）。【事实】下面是现在的实现。
+
+- **tab 菜单**：在 tab 或它的 × 上右键（或 Ctrl+点击）弹出，不切换到被点的 tab。
+  - New tab：在被点的 tab 右边开新 tab；
+  - Duplicate tab：在被点的 tab 右边开新 tab，工作目录是它最近一次用 OSC 7 报告的目录；没报告过、或者目录已经不在了，就用主目录（`App::duplicate_tab`，kelp-aa）；
+  - Rename tab…：原生 sheet 加输入框，预填现在显示的标题。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
+  - 分隔线；
+  - Close tab；
+  - Close other tabs：只有一个 tab 时变灰；
+  - Close tabs to the right（竖排时叫 Close tabs below）：右边（下面）没有 tab 时变灰。
+  - 关闭类的操作碰到有任务在跑的 tab，合成一次确认（`closing::close_many_prompt`），不逐个问。
+- **终端菜单**：在网格上右键（或 Ctrl+点击）。程序开着鼠标上报时右键交给程序，按住 Shift 才弹菜单（`mouse::context_click`）。
+  - 指针下有链接时，最前面是 Open link、Copy link 和一条分隔线；
+  - Copy（没有选区时变灰）、Paste、Select all。
+  - 右键不进 `mouse::Pointer`，所以不清选区，Copy 能复制刚选的内容。
+- **快捷键的显示**：和菜单栏做同一件事的项（New tab、Copy、Paste、Select all）显示菜单栏的快捷键。Close tab 不显示 ⌘W：它关的是被点的 tab，⌘W 关的是活动 tab。
+- **和 run loop 的关系**：弹菜单会转一个嵌套的 run loop，所以 `kelp_platform::pop_up_menu` 把弹出推到这一轮事件处理之后（`performSelector:withObject:afterDelay:0`），菜单项选中时只发一个 `UserEvent::ContextCommand` 给自己，不在菜单回调里改状态，也不持有内核锁（§6 的规则）。弹菜单之前结束正在进行的鼠标手势（选区拖动、tab 拖动、按住 ×），因为菜单接管了鼠标，它们收不到松开。
+- **sheet 里的编辑快捷键**：菜单栏的 Copy、Paste、Select all 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。【推断】不这样做的话，Rename sheet 里按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。
+- **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
+- 【事实】Kelp 现在没有 shell integration，macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以只靠 OSC 7 的话，Duplicate tab 多半落到主目录。kelp-f1 定的规则（由 kelp-aa 在 `open_tab_in` 内部实现，菜单这边的调用不变）：目录依次取 OSC 7、shell 进程（PTY 子进程）的 cwd（`proc_pidinfo`）、`$HOME`；New tab 也按这个规则继承活动 tab 的目录，第一个 tab 用 `$HOME`。shell integration 放进 backlog。
+- 【待验证】别的平台还没有右键菜单：`pop_up_context_menu` 返回 false，按下照常处理。
+
+## 11. 打包（`scripts/package-macos.sh`）
+
+`scripts/package-macos.sh [输出目录]` 生成 `target/release/bundle/Kelp.app`。只打本机架构，只做 ad-hoc 签名，不公证。
+
+- 内容：
+  - `Contents/MacOS/kelp-app`（`CFBundleExecutable`）和 `Contents/MacOS/kelp`。v1 不做 hook 安装器，用户自己配的 agent hook 调 `kelp`，要能在 app 里找到它；两个名字大小写不同，不会在大小写不敏感的文件系统上撞；
+  - `Contents/Info.plist`：脚本里生成，版本号取 kelp-app 的 Cargo 版本，`plutil -lint` 检查；
+  - `Contents/Resources/Kelp.icns`：占位图标，深色圆角方块上一个绿色的 `>_`，不用 sparkles。`scripts/make-icon.py` 现画 1024 的 PNG（只用 Python 标准库），`sips` 缩成各个尺寸，`iconutil` 合成。仓库里不放图片；
+  - `Contents/Resources/THIRD_PARTY_LICENSES.html`：`scripts/third-party-licenses.sh` 生成，包括 cargo-about 收集的依赖和登记过的 vendor、移植代码。
+- 签名：
+  - 【实测】链接器只给可执行文件签了 ad-hoc 名，不包括 Info.plist 和资源，`codesign -v Kelp.app` 报 "code has no resources but signature indicates they must be present"，标识是每次构建都变的 `kelp_app-<hash>`；
+  - 所以脚本最后用 `codesign --sign -` 重签整个包，标识变成 bundle id，`codesign --verify --strict` 通过。不用证书，不是 Developer ID 签名。
+- `CFBundleIdentifier` 是 `com.hjdmlabs.kelp`。最低支持 macOS 14.0（用户定的）：脚本编译时设 `MACOSX_DEPLOYMENT_TARGET=14.0`，Info.plist 的 `LSMinimumSystemVersion` 用同一个值。日常构建不设，用 rustc 的默认值。【实测】cargo 不把这个环境变量算进是否重编的判断，所以脚本先 `cargo clean --release -p kelp-app -p kelp-cli`，让这两个 crate 重新链接（依赖不重编，约 14 秒），`vtool -show-build` 看两个二进制都是 `minos 14.0`。【限制】只在 macOS 27 上实测过，14 到 26 没有跑过。
+- LANG：从 Finder 启动时没有 LANG，pane.rs 给子进程设 `en_US.UTF-8`（只要编码是 UTF-8，中文显示就没问题）。按系统语言拼 locale 的事 v1 不做（和 kelp-aa 对过）。
+- 没做的：universal 二进制、Developer ID 签名和公证、dmg、Sparkle 之类的更新。

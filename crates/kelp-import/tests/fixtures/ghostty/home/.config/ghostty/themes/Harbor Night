@@ -1,0 +1,23 @@
+# A made-up theme for the kelp import tests.
+background = #0f1720
+foreground = #d0d0d0
+cursor-color = #f0c674
+selection-background = #2a3a4a
+palette = 0=#1b2229
+palette = 1=#e05561
+palette = 2=#7fb36b
+palette = 3=#d9b35a
+palette = 4=#5c9fd6
+palette = 5=#b07fd1
+palette = 6=#4fb6b0
+palette = 7=#c5cbd3
+palette = 8=#3a4450
+palette = 9=#ff6f7a
+palette = 10=#98cc84
+palette = 11=#f0cc72
+palette = 12=#78b8ee
+palette = 13=#c99aea
+palette = 14=#69cfc8
+palette = 15=#eef2f6
+palette = 16=#ff8800
+font-family = Should Not Apply

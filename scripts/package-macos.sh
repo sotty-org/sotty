@@ -1,0 +1,89 @@
+#!/bin/sh
+# 打包 Kelp.app：release 构建的 app 和 `kelp` 命令行、Info.plist、占位图标、第三方许可全文。
+# 只做 ad-hoc 签名（不用证书、不公证），只打本机架构。
+# 用法：scripts/package-macos.sh [输出目录]，默认 target/release/bundle
+set -eu
+cd "$(dirname "$0")/.."
+out=${1:-target/release/bundle}
+app="$out/Kelp.app"
+
+# 最低支持的系统（用户定的）。编译时的 deployment target 和 Info.plist 用同一个值；只在这里设，
+# 不放进 .cargo/config.toml，日常构建不受影响。
+min_macos=14.0
+
+# cargo 不把 MACOSX_DEPLOYMENT_TARGET 算进是否重编的判断，上次按别的值编过时不会重新链接。
+# 最低版本由最后的链接决定，所以只清掉这两个 crate，依赖不用重编。
+cargo clean --release -p kelp-app -p kelp-cli
+MACOSX_DEPLOYMENT_TARGET=$min_macos cargo build --release -p kelp-app -p kelp-cli
+version=$(cargo pkgid -p kelp-app | sed 's/.*[#@]//')
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+# 两个可执行文件放在一起：用户自己配的 agent hook 调 `kelp`，要能在 app 里找到它。
+cp target/release/kelp-app "$app/Contents/MacOS/kelp-app"
+cp target/release/kelp "$app/Contents/MacOS/kelp"
+
+cat > "$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Kelp</string>
+	<key>CFBundleExecutable</key>
+	<string>kelp-app</string>
+	<key>CFBundleIconFile</key>
+	<string>Kelp</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.hjdmlabs.kelp</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Kelp</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$version</string>
+	<key>CFBundleVersion</key>
+	<string>$version</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>$min_macos</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+</dict>
+</plist>
+EOF
+plutil -lint -s "$app/Contents/Info.plist"
+
+# 图标：现画 1024 的 PNG，缩成 iconset 要的各个尺寸，再合成 icns。
+python3 scripts/make-icon.py "$tmp/icon.png"
+iconset="$tmp/Kelp.iconset"
+mkdir "$iconset"
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$tmp/icon.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" "$tmp/icon.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns -o "$app/Contents/Resources/Kelp.icns" "$iconset"
+
+scripts/third-party-licenses.sh "$app/Contents/Resources/THIRD_PARTY_LICENSES.html"
+
+# ad-hoc 签名：链接器给可执行文件签的名不包括 Info.plist 和资源，`codesign -v` 校验整个包会
+# 失败，标识也是每次构建都变的 kelp_app-<hash>。整个包重签一次，标识换成 bundle id。不用证书，
+# 不是 Developer ID 签名，也不公证。
+codesign --force --sign - --identifier com.hjdmlabs.kelp.cli "$app/Contents/MacOS/kelp"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+
+# Finder 和 Dock 按修改时间刷新图标缓存。
+touch "$app"
+echo "wrote $app ($version)"

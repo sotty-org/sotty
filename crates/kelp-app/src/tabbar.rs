@@ -13,7 +13,7 @@ use kelp_render::theme::UiColors;
 
 use crate::chrome::{Chrome, TabPlacement};
 use kelp_render::ui::{
-    Icon, Overflow, Rect, RectStyle, TextLayout, TextStyle, UiFont, UiList, Weight,
+    Border, Icon, Overflow, Rect, RectStyle, Rgba, TextLayout, TextStyle, UiFont, UiList, Weight,
 };
 
 const PLUS_WIDTH: f32 = 34.0;
@@ -34,6 +34,12 @@ pub const ROW_HEIGHT: f32 = 30.0;
 const SIDE_INSET: f32 = 6.0;
 /// 标题条里的文字离左边的距离（没有红绿灯要让时）。
 const TITLE_STRIP_PAD: f32 = 12.0;
+/// tab 底色和落脚点虚线框的圆角。
+const TAB_RADIUS: f32 = 6.0;
+/// 落脚点虚线框：线宽（逻辑 pt，渲染器取整到物理像素）、每段虚线的长度和间隔。
+const SLOT_LINE: f32 = 1.0;
+const SLOT_DASH: f32 = 4.0;
+const SLOT_GAP: f32 = 3.0;
 
 /// agent 带着绕过权限确认的参数时，标题右边的标记。
 /// 开着锁扣的挂锁：权限确认关掉了。
@@ -75,6 +81,8 @@ pub struct TabBarModel {
     pub hovered: Option<Hit>,
     /// 正在拖动的 tab（`tabdrag`）：最后画，盖在让位的 tab 上面。
     pub dragging: Option<usize>,
+    /// 拖动时松手会落到的那一格（没让位时的 tab 矩形），画一个虚线框。
+    pub drop_slot: Option<Rect>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -363,6 +371,15 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
     }
 
     ui.push_clip(layout.area);
+    // 画在 tab 下面：被拖的 tab 盖住一部分，露出来的那部分告诉用户松手后落在哪。
+    if let Some(slot) = model.drop_slot {
+        dashed_outline(
+            ui,
+            tab_background(layout, slot),
+            TAB_RADIUS,
+            colors.text_dim,
+        );
+    }
     let count = model.tabs.len().min(layout.tabs.len());
     let order = (0..count)
         .filter(|&i| Some(i) != model.dragging)
@@ -372,21 +389,7 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         let active = i == model.active;
         let hovered = matches!(model.hovered, Some(Hit::Tab(h) | Hit::Close(h)) if h == i);
         let t = rects.tab;
-        let bg = if layout.vertical {
-            Rect::new(
-                t.x + SIDE_INSET,
-                t.y + 2.0,
-                t.w - 2.0 * SIDE_INSET,
-                t.h - 4.0,
-            )
-        } else {
-            Rect::new(
-                t.x + 2.0,
-                t.y + TAB_INSET_Y,
-                t.w - 4.0,
-                t.h - 2.0 * TAB_INSET_Y,
-            )
-        };
+        let bg = tab_background(layout, t);
         if active || hovered {
             let fill = if active {
                 colors.tab_active_bg
@@ -398,7 +401,7 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
                 RectStyle {
                     fill: Some(fill),
                     border: None,
-                    radius: 6.0,
+                    radius: TAB_RADIUS,
                 },
             );
         }
@@ -512,6 +515,81 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         ICON,
     );
     ui.icon(plus, Icon::Plus, colors.text_dim);
+}
+
+/// tab 的底色（活动、悬停）占的矩形，比 tab 的格子小一圈。
+fn tab_background(layout: &Layout, t: Rect) -> Rect {
+    if layout.vertical {
+        Rect::new(
+            t.x + SIDE_INSET,
+            t.y + 2.0,
+            t.w - 2.0 * SIDE_INSET,
+            t.h - 4.0,
+        )
+    } else {
+        Rect::new(
+            t.x + 2.0,
+            t.y + TAB_INSET_Y,
+            t.w - 4.0,
+            t.h - 2.0 * TAB_INSET_Y,
+        )
+    }
+}
+
+/// 圆角虚线框。kelp-render 没有虚线图元，用现有的拼：直边是一段段短矩形，四个角各画一次
+/// 圆角描边，裁到靠角的一小块，只留中间一段弧当作一段虚线。
+fn dashed_outline(ui: &mut UiList, r: Rect, radius: f32, color: Rgba) {
+    let radius = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+    // 角上留的弧，两端离直边起点各 (1 - CORNER) × radius。
+    const CORNER: f32 = 0.7;
+    let k = CORNER * radius;
+    let ring = RectStyle {
+        fill: None,
+        border: Some(Border {
+            width: SLOT_LINE,
+            color,
+        }),
+        radius,
+    };
+    for (cx, cy) in [
+        (r.x, r.y),
+        (r.x + r.w - k, r.y),
+        (r.x, r.y + r.h - k),
+        (r.x + r.w - k, r.y + r.h - k),
+    ] {
+        ui.push_clip(Rect::new(cx, cy, k, k));
+        ui.rect(r, ring);
+        ui.pop_clip();
+    }
+    // 直边两端的空隙要算上弧和直边之间已经空出来的那一段，这样每个间隔看起来一样长。
+    let end_gap = (SLOT_GAP - (radius - k)).max(0.0);
+    let fill = RectStyle {
+        fill: Some(color),
+        ..Default::default()
+    };
+    for (start, len) in dashes(r.w - 2.0 * radius - 2.0 * end_gap) {
+        let x = r.x + radius + end_gap + start;
+        ui.rect(Rect::new(x, r.y, len, SLOT_LINE), fill);
+        ui.rect(Rect::new(x, r.y + r.h - SLOT_LINE, len, SLOT_LINE), fill);
+    }
+    for (start, len) in dashes(r.h - 2.0 * radius - 2.0 * end_gap) {
+        let y = r.y + radius + end_gap + start;
+        ui.rect(Rect::new(r.x, y, SLOT_LINE, len), fill);
+        ui.rect(Rect::new(r.x + r.w - SLOT_LINE, y, SLOT_LINE, len), fill);
+    }
+}
+
+/// 在长度 `len` 里排虚线：两端都是线段，间隔固定为 [`SLOT_GAP`]，线段长度在
+/// [`SLOT_DASH`] 附近微调，正好铺满。返回每段的（起点，长度）。
+fn dashes(len: f32) -> Vec<(f32, f32)> {
+    if len.is_nan() || len <= 0.0 {
+        return Vec::new();
+    }
+    let n = ((len + SLOT_GAP) / (SLOT_DASH + SLOT_GAP)).round().max(1.0);
+    let dash = (len - (n - 1.0) * SLOT_GAP) / n;
+    (0..n as usize)
+        .map(|i| (i as f32 * (dash + SLOT_GAP), dash))
+        .collect()
 }
 
 /// 文字基线大致在垂直居中偏下，不依赖 measure_text 的 ascent。
@@ -962,6 +1040,7 @@ mod tests {
             active: 1,
             hovered: None,
             dragging: None,
+            drop_slot: None,
         };
         let l = layout_for(&chrome(TabPlacement::Left, w, h), model.tabs.len(), 0.0);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -1050,6 +1129,7 @@ mod tests {
             active: 0,
             hovered: Some(Hit::Close(0)),
             dragging: None,
+            drop_slot: None,
         };
         let l = layout(model.tabs.len(), w, model.active);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -1101,6 +1181,173 @@ mod tests {
         assert_eq!(center(l.tabs[4].icon), colors.status_done);
     }
 
+    /// 落脚点的虚线框用 text_dim：每个自带主题在聚焦和失焦的 chrome 底色上都要看得清。
+    /// WCAG 对非文字的界面元素要求 3:1。
+    #[test]
+    fn drop_slot_outline_is_visible_in_every_builtin_theme() {
+        let lum = |c: Rgba| {
+            let f = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+        };
+        let contrast = |a: Rgba, b: Rgba| {
+            let (x, y) = (lum(a), lum(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        };
+        for (name, src) in kelp_render::theme::builtin_themes() {
+            let (theme, _) =
+                kelp_render::theme::Theme::from_toml(src, &Default::default()).unwrap();
+            let ui = &theme.ui;
+            for (state, bg) in [
+                ("focused", ui.tab_bar_bg),
+                ("inactive", ui.chrome_inactive_bg),
+            ] {
+                let c = contrast(ui.text_dim, bg);
+                assert!(c >= 3.0, "{name}, {state}: {c:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn dashes_fill_the_edge_with_even_gaps() {
+        assert!(dashes(0.0).is_empty());
+        assert!(dashes(f32::NAN).is_empty());
+        assert_eq!(dashes(2.0), [(0.0, 2.0)]);
+        for len in [12.0_f32, 50.0, 187.5] {
+            let d = dashes(len);
+            let (start, dash) = *d.last().unwrap();
+            assert!((start + dash - len).abs() < 1e-3, "{len}: ends at the edge");
+            for w in d.windows(2) {
+                assert!((w[1].0 - w[0].0 - w[0].1 - SLOT_GAP).abs() < 1e-3);
+            }
+            assert!(
+                dash > SLOT_DASH * 0.5 && dash < SLOT_DASH * 1.6,
+                "{len}: {dash}"
+            );
+        }
+    }
+
+    /// 离屏画拖动中的 tab 栏：落脚那一格画出虚线框（有线段也有间隔），别的地方和不画框时
+    /// 一个像素都不差。
+    #[test]
+    fn drop_slot_renders_offscreen() {
+        crate::test_util::with_deadline(
+            "drop_slot_renders_offscreen_body",
+            crate::test_util::GPU_DEADLINE,
+            drop_slot_renders_offscreen_body,
+        );
+    }
+
+    fn drop_slot_renders_offscreen_body() {
+        use std::sync::Arc;
+
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        use crate::tabdrag::TabDrag;
+
+        let scale = 2.0;
+        let (w, h) = (640.0_f32, 60.0_f32);
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (h * scale) as u32),
+            f64::from(scale),
+            crate::app::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let item = |title: &str| TabItem {
+            title: title.into(),
+            status: None,
+            exited: false,
+            bypass: false,
+        };
+        let l = layout(4, w, 1);
+        // 抓住第 1 个 tab 的中间往右拖，中点越过第 3 格的起点。
+        let t1 = l.tabs[1].tab;
+        let mut drag = TabDrag::press(&l, 1, t1.x + t1.w / 2.0, H / 2.0);
+        drag.moved(l.tabs[3].tab.x + 10.0, H / 2.0);
+        assert_eq!(drag.drop_slot(&l), Some(3));
+        let arranged = drag.arrange(&l);
+        let slot = l.tabs[3].tab;
+        let mut model = TabBarModel {
+            tabs: vec![item("one"), item("two"), item("three"), item("four")],
+            active: 1,
+            hovered: None,
+            dragging: Some(1),
+            drop_slot: None,
+        };
+        for colors in [
+            kelp_render::theme::Theme::dark().ui,
+            kelp_render::theme::Theme::light().ui,
+        ] {
+            let mut render = |model: &TabBarModel| {
+                let mut ui = UiList::new(renderer.text_measurer());
+                build(&mut ui, model, &arranged, &colors);
+                let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+                for _ in 0..200 {
+                    let mut frame = renderer.begin_frame();
+                    frame.ui(&mut ui);
+                    outcome = frame.present();
+                    if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+                renderer.read_offscreen().unwrap()
+            };
+            model.drop_slot = None;
+            let (pw, _, plain) = render(&model);
+            model.drop_slot = Some(slot);
+            let (_, _, marked) = render(&model);
+
+            let px = |buf: &[u8], x: u32, y: u32| {
+                let i = ((y * pw + x) * 4) as usize;
+                Rgba::rgb(buf[i], buf[i + 1], buf[i + 2])
+            };
+            // 框画在 tab 底色的矩形上（逻辑 pt → 物理像素）。
+            let bg = tab_background(&l, slot);
+            let (x0, y0) = ((bg.x * scale) as u32, (bg.y * scale) as u32);
+            let (x1, y1) = (
+                ((bg.x + bg.w) * scale) as u32,
+                ((bg.y + bg.h) * scale) as u32,
+            );
+            let mut changed = 0;
+            for y in 0..(h * scale) as u32 {
+                for x in 0..pw {
+                    if px(&plain, x, y) != px(&marked, x, y) {
+                        assert!(
+                            (x0..x1).contains(&x) && (y0..y1).contains(&y),
+                            "pixel ({x}, {y}) outside the slot changed"
+                        );
+                        changed += 1;
+                    }
+                }
+            }
+            assert!(changed > 0, "no outline drawn");
+            // 被拖的 tab 从左边盖住这一格的一大半，上边靠右的一段露在外面：那里既有线段又有
+            // 间隔，就是虚线。
+            let row = y0;
+            let from_x = ((bg.x + bg.w / 2.0) * scale) as u32;
+            let to_x = ((bg.x + bg.w - TAB_RADIUS) * scale) as u32;
+            let (mut ink, mut gap) = (0, 0);
+            for x in from_x..to_x {
+                if px(&marked, x, row) == colors.text_dim {
+                    ink += 1;
+                } else if px(&marked, x, row) == colors.tab_bar_bg {
+                    gap += 1;
+                }
+            }
+            assert!(ink > 0 && gap > 0, "dashed: {ink} inked, {gap} gaps");
+        }
+    }
+
     /// 后台 tab 处于 working 时，按 app 的等待策略跑几秒，spinner 要一直往前转。模拟真实
     /// 循环里 present 之后过一会儿才在 about_to_wait 读 `next_wakeup`：那时动画的时间点
     /// 可能已经过去了。
@@ -1147,6 +1394,7 @@ mod tests {
             active: 0,
             hovered: None,
             dragging: None,
+            drop_slot: None,
         };
         let l = layout(model.tabs.len(), w, model.active);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -1166,14 +1414,14 @@ mod tests {
             out
         };
 
-        let started = Instant::now();
-        let mut frames = 0;
+        // 按帧数跑，不按墙钟：机器忙时一帧可能远超 130 ms，按时间算会凑不够帧数。每帧之间
+        // 至少隔 130 ms，16 帧就至少是 2 秒。总时长由 with_deadline 兜底。
+        const FRAMES: usize = 16;
         let mut distinct = std::collections::HashSet::new();
-        while started.elapsed() < Duration::from_secs(2) {
+        for frames in 0..FRAMES {
             let mut frame = renderer.begin_frame();
             frame.ui(&mut ui);
             frame.present();
-            frames += 1;
             distinct.insert(spinner_pixels(&renderer));
             // 真实循环里 present 和 about_to_wait 之间还要处理别的事件。故意等过一格（1/8 s），
             // 让读到的动画时间点一定已经过去：这正是 spinner 停住的情况。
@@ -1183,11 +1431,10 @@ mod tests {
                     std::thread::sleep(t.saturating_duration_since(Instant::now()))
                 }
                 crate::app::Wake::Now => {}
-                crate::app::Wake::Wait => panic!("spinner stopped after {frames} frames"),
+                crate::app::Wake::Wait => panic!("spinner stopped after {} frames", frames + 1),
             }
         }
-        // 8 fps 跑 2 s 大约 16 帧；只要求它没停、画面确实在变。
-        assert!(frames >= 10, "only {frames} frames");
+        // 每一帧之后都还要求下一次唤醒（上面没有 panic），画面也确实在变。
         assert!(
             distinct.len() >= 4,
             "spinner did not move: {} distinct images",

@@ -1,0 +1,15 @@
+# Made-up Ghostty settings for the kelp import tests (the legacy file name, read first).
+theme = Dracula
+font-family = Example Mono
+font-family = Symbols Nerd Font
+font-size = 13
+adjust-cell-height = 10%
+palette = 1=#e05561
+palette = 17=123456
+cursor-color = cell-foreground
+background-opacity = 0.9
+keybind = cmd+t=new_tab
+config-file = ?extra.conf
+config-file = ?missing.conf
+mystery-option = 1
+this line has no equals

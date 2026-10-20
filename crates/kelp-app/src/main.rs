@@ -1,10 +1,16 @@
 mod app;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod attention;
+mod blink;
 mod chrome;
 mod closing;
 mod commands;
 mod config;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod context_menu;
 #[cfg(test)]
 mod fake_core;
+mod gpu_loss;
 mod ipc;
 mod keymap;
 mod mouse;

@@ -8,6 +8,7 @@
 //! 记录放在进程级的缓冲里（基准程序在一个进程里跑），[`take`] 取走，[`Summary`] 汇总。
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// 一次持锁。
@@ -25,12 +26,12 @@ pub struct Hold {
 const MAX_RECORDS: usize = 1 << 20;
 
 static RECORDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
-static DROPPED: Mutex<u64> = Mutex::new(0);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// 取走目前攒下的记录，以及因为超过上限没记下的条数。
 pub fn take() -> (Vec<Hold>, u64) {
     let records = std::mem::take(&mut *RECORDS.lock().unwrap_or_else(|e| e.into_inner()));
-    let dropped = std::mem::take(&mut *DROPPED.lock().unwrap_or_else(|e| e.into_inner()));
+    let dropped = DROPPED.swap(0, Ordering::Relaxed);
     (records, dropped)
 }
 
@@ -39,7 +40,7 @@ pub(crate) fn record(hold: Hold) {
     if records.len() < MAX_RECORDS {
         records.push(hold);
     } else {
-        *DROPPED.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        DROPPED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -63,26 +64,30 @@ pub(crate) fn thread_cpu() -> Duration {
     Duration::ZERO
 }
 
-/// 一次持锁的计时：拿到锁时开始，放锁前 [`finish`](Self::finish)。
-pub(crate) struct Timer {
-    wall: Instant,
-    cpu: Duration,
+/// 一次持锁的计时：拿到锁时 [`start`](Self::start)，drop 时记录（没 start 过就不记）。
+/// 调用方让它比锁晚 drop（先声明），记录就发生在放锁之后；提前返回时也会记。
+#[derive(Default)]
+pub(crate) struct HoldGuard {
+    started: Option<(Instant, Duration)>,
+    /// 到目前为止解析的字节数，调用方边解析边更新。
+    pub(crate) bytes: usize,
 }
 
-impl Timer {
-    pub(crate) fn start() -> Timer {
-        Timer {
-            wall: Instant::now(),
-            cpu: thread_cpu(),
-        }
+impl HoldGuard {
+    pub(crate) fn start(&mut self) {
+        self.started = Some((Instant::now(), thread_cpu()));
     }
+}
 
-    pub(crate) fn finish(self, bytes: usize) {
-        record(Hold {
-            wall: self.wall.elapsed(),
-            cpu: thread_cpu().saturating_sub(self.cpu),
-            bytes,
-        });
+impl Drop for HoldGuard {
+    fn drop(&mut self) {
+        if let Some((wall, cpu)) = self.started.take() {
+            record(Hold {
+                wall: wall.elapsed(),
+                cpu: thread_cpu().saturating_sub(cpu),
+                bytes: self.bytes,
+            });
+        }
     }
 }
 
@@ -193,6 +198,30 @@ mod tests {
             s.to_string()
                 .starts_with("100 holds; wall p50/p99/max 1.000/1.000/40.000 ms")
         );
+    }
+
+    /// 复查发现：拿到锁以后中途 `return Err`，这次持锁没有记录。guard 在 drop 时记，提前
+    /// 返回也一样；没开始过（没拿到锁）就不记。
+    #[test]
+    fn a_hold_is_recorded_even_on_an_early_return() {
+        fn read(fail: bool) -> Result<(), ()> {
+            let mut hold = HoldGuard::default();
+            hold.start();
+            hold.bytes = 7;
+            if fail {
+                return Err(());
+            }
+            hold.bytes = 9;
+            Ok(())
+        }
+        let _ = take();
+        let _ = read(true);
+        let _ = read(false);
+        drop(HoldGuard::default());
+        let (holds, dropped) = take();
+        assert_eq!(dropped, 0);
+        let bytes: Vec<usize> = holds.iter().map(|h| h.bytes).collect();
+        assert_eq!(bytes, [7, 9]);
     }
 
     #[test]

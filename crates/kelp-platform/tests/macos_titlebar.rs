@@ -242,6 +242,12 @@ mod macos {
         check_flipped(mtm);
         check_standard(mtm);
         check_drag_by_content(mtm);
-        println!("macos_titlebar: ok");
+        // 双击间隔读的是本机设置，只查范围。
+        let interval = kelp_platform::double_click_interval();
+        assert!(
+            (0.1..=5.0).contains(&interval.as_secs_f64()),
+            "{interval:?}"
+        );
+        println!("macos_titlebar: ok (double-click interval {interval:?})");
     }
 }

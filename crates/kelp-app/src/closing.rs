@@ -76,14 +76,38 @@ pub fn close_tab_prompt(name: &str) -> (&'static str, String) {
     ("Close tab?", body)
 }
 
+/// tab 右键菜单里一次关好几个 tab 的命令。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseMany {
+    Others,
+    ToTheRight,
+    /// 竖排时的 "to the right"。
+    Below,
+}
+
+/// 一次关好几个 tab 的确认：要关的 tab 里有 `busy_tabs` 个有任务在跑。合成一次问，不逐个
+/// 弹；一个都没有就不用问。
+pub fn close_many_prompt(kind: CloseMany, busy_tabs: usize) -> Option<(&'static str, String)> {
+    let title = match kind {
+        CloseMany::Others => "Close other tabs?",
+        CloseMany::ToTheRight => "Close tabs to the right?",
+        CloseMany::Below => "Close tabs below?",
+    };
+    Some((title, running_tabs(busy_tabs)?))
+}
+
+/// "N tabs have running processes."，没有时是 None。
+fn running_tabs(busy_tabs: usize) -> Option<String> {
+    match busy_tabs {
+        0 => None,
+        1 => Some("1 tab has a running process.".to_owned()),
+        n => Some(format!("{n} tabs have running processes.")),
+    }
+}
+
 /// 退出（关窗口、Cmd+Q）的确认；没有在跑的 tab 时不用问。
 pub fn quit_prompt(busy_tabs: usize) -> Option<(&'static str, String)> {
-    let body = match busy_tabs {
-        0 => return None,
-        1 => "1 tab has a running process.".to_owned(),
-        n => format!("{n} tabs have running processes."),
-    };
-    Some(("Quit Kelp?", body))
+    Some(("Quit Kelp?", running_tabs(busy_tabs)?))
 }
 
 #[cfg(test)]
@@ -193,6 +217,25 @@ mod tests {
         assert_eq!(
             quit_prompt(3),
             Some(("Quit Kelp?", "3 tabs have running processes.".to_owned()))
+        );
+        assert_eq!(close_many_prompt(CloseMany::Others, 0), None);
+        assert_eq!(
+            close_many_prompt(CloseMany::Others, 1),
+            Some((
+                "Close other tabs?",
+                "1 tab has a running process.".to_owned()
+            ))
+        );
+        assert_eq!(
+            close_many_prompt(CloseMany::ToTheRight, 2),
+            Some((
+                "Close tabs to the right?",
+                "2 tabs have running processes.".to_owned()
+            ))
+        );
+        assert_eq!(
+            close_many_prompt(CloseMany::Below, 1).map(|p| p.0),
+            Some("Close tabs below?")
         );
     }
 }

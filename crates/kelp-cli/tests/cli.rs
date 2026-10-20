@@ -166,7 +166,9 @@ fn a_hook_that_never_closes_stdin_does_not_hang_kelp() {
             break status;
         }
         if Instant::now() >= deadline {
+            // kill 之后 wait，不留僵尸进程。
             let _ = child.kill();
+            let _ = child.wait();
             panic!("kelp waited on an open stdin for 30 s");
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -228,4 +230,17 @@ fn session_list_reports_errors_to_people() {
     );
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("could not reach Kelp"));
+}
+
+#[test]
+fn import_is_dispatched() {
+    // 这两种调用都不读也不写文件，和 HOME 无关。
+    let out = kelp(&["import"], None, b"");
+    assert_eq!(out.status.code(), Some(2));
+    // 未知命令也是退出码 2，所以还要看错误来自 kelp-import。
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("kelp import: say which terminal"), "{err}");
+    let out = kelp(&["import", "--help"], None, b"");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("kelp import otty"));
 }

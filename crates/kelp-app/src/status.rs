@@ -26,6 +26,13 @@ pub fn rect(area: Rect) -> Rect {
 
 /// 重建状态条。`text` 为 `None` 时清空（不画）。`text` 应该已经去掉了控制字符和 bidi 字符。
 /// 颜色来自当前主题的 `UiColors`（overlay_*）。
+///
+/// 换屏（scale 变了）不用重建：app 缓存的 key 是文字、区域和颜色，全是逻辑坐标；这里也没用
+/// `ui.text` 返回的测量结果，UiList 只记文字和排版要求，渲染端画的时候按当前 scale 排
+/// （kelp-render 2b3ff187 有测试：2x 时建的列表换到 1x 画出来，和新建的逐像素相同）。
+/// 以后如果要用测量出的宽度摆别的东西（比如 URL 右边放图标），就要把 scale 加进 app 里
+/// `w.status` 的 key，或者在 ScaleFactorChanged 时清掉它，像 tab 栏那样（relayout 清
+/// `tab_bar`）。
 pub fn build(ui: &mut UiList, text: Option<&str>, area: Rect, colors: &UiColors) {
     ui.clear();
     let Some(text) = text else { return };

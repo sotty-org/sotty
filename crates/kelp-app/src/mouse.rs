@@ -123,9 +123,48 @@ pub fn arrow_key(lines: i32) -> KeyEvent {
     }
 }
 
-/// 两次点击间隔不超过它、并且落在同一个格子上，算连击（双击、三击）。
-// TODO(kelp-platform): 改读系统设置 NSEvent.doubleClickInterval（默认 0.5 s）。
-pub const MULTI_CLICK: Duration = Duration::from_millis(500);
+/// 右键（或 macOS 惯例的 Ctrl+左键）交给谁。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightClick {
+    /// 程序开了鼠标上报：照旧走 [`Pointer`]，上报给程序。
+    Report,
+    /// 弹右键菜单，不进 [`Pointer`]（所以不清选区，菜单里的 Copy 能用）。
+    Menu,
+}
+
+/// 这次按下是不是"右键"，交给谁。右键、Ctrl+左键算；程序开了鼠标上报并且没按 Shift 时
+/// 交给程序（程序收到的是原样的键和修饰键），否则弹菜单。别的按下（不带 Ctrl 的左键、
+/// 中键）是 `None`，照旧走 [`Pointer`]。
+pub fn context_click(button: MouseButton, modes: &Modes, mods: Modifiers) -> Option<RightClick> {
+    let contextual = match button {
+        MouseButton::Right => true,
+        MouseButton::Left => mods.contains(Modifiers::CTRL),
+        _ => false,
+    };
+    if !contextual {
+        return None;
+    }
+    Some(
+        if modes.mouse != MouseTracking::Off && !mods.contains(Modifiers::SHIFT) {
+            RightClick::Report
+        } else {
+            RightClick::Menu
+        },
+    )
+}
+
+/// 两次点击间隔不超过它、并且落在同一个格子上，算连击（双击、三击）。macOS 上读系统设置的
+/// 双击间隔（默认 0.5 s）；测试里固定 0.5 s，不随本机设置变。
+pub fn multi_click() -> Duration {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        kelp_platform::double_click_interval()
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    {
+        Duration::from_millis(500)
+    }
+}
 
 /// 拖到网格上下边缘以外时，每隔这么久自动滚一次。
 pub const AUTOSCROLL_EVERY: Duration = Duration::from_millis(50);
@@ -344,7 +383,7 @@ impl Pointer {
     /// 第几次连击（1、2、3，然后回到 1）。
     fn count_click(&mut self, at: ViewPoint, now: Instant) -> u8 {
         let count = match self.last_click {
-            Some((t, p, n)) if p == at && now.duration_since(t) <= MULTI_CLICK && n < 3 => n + 1,
+            Some((t, p, n)) if p == at && now.duration_since(t) <= multi_click() && n < 3 => n + 1,
             _ => 1,
         };
         self.last_click = Some((now, at, count));
@@ -672,6 +711,32 @@ mod tests {
             ]
         );
         assert!(ptr.release(MouseButton::Right).is_empty());
+    }
+
+    #[test]
+    fn right_and_ctrl_clicks_open_the_menu_unless_the_program_takes_the_mouse() {
+        let off = Modes::default();
+        let reporting = Modes {
+            mouse: MouseTracking::Click,
+            ..Modes::default()
+        };
+        let (none, ctrl, shift) = (Modifiers::empty(), Modifiers::CTRL, Modifiers::SHIFT);
+        let menu = Some(RightClick::Menu);
+        let report = Some(RightClick::Report);
+        assert_eq!(context_click(MouseButton::Right, &off, none), menu);
+        assert_eq!(context_click(MouseButton::Right, &reporting, none), report);
+        assert_eq!(context_click(MouseButton::Right, &reporting, shift), menu);
+        // macOS 惯例：Ctrl+左键也是右键。
+        assert_eq!(context_click(MouseButton::Left, &off, ctrl), menu);
+        assert_eq!(context_click(MouseButton::Left, &reporting, ctrl), report);
+        assert_eq!(
+            context_click(MouseButton::Left, &reporting, ctrl | shift),
+            menu
+        );
+        // 别的按下照旧走 Pointer。
+        assert_eq!(context_click(MouseButton::Left, &off, none), None);
+        assert_eq!(context_click(MouseButton::Left, &off, shift), None);
+        assert_eq!(context_click(MouseButton::Middle, &off, ctrl), None);
     }
 
     #[test]

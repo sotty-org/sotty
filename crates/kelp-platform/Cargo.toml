@@ -27,3 +27,14 @@ harness = false
 [[test]]
 name = "macos_titlebar"
 harness = false
+
+# 系统发起的退出（Dock 的 Quit、关机）。每个场景在子进程里跑一个不显示窗口的 winit 事件循环，
+# 因为答复"退出"时 AppKit 会直接结束进程。
+[[test]]
+name = "macos_terminate"
+harness = false
+
+# Dock 角标。AppKit 要在主线程上用；activationPolicy 是 Prohibited，Dock 上没有这个进程的图标。
+[[test]]
+name = "macos_dock"
+harness = false

@@ -26,6 +26,9 @@ Usage:
   kelp agent event --agent <name> --event <hook event>   Forward a hook's stdin JSON to Kelp
   kelp agent report --state <state> [--kind <kind>] [--session-id <id>] [--msg <text>]
   kelp session list [--json]                              List Kelp's panes
+  kelp import otty [<path>] [--write]                     Convert Otty's settings to Kelp's
+  kelp import ghostty [<path>] [--write]                  Convert Ghostty's settings to Kelp's
+  kelp import itermcolors <path> [--write]                Convert an iTerm2 color preset to a Kelp theme
   kelp --version
 ";
 
@@ -42,6 +45,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        ["import", rest @ ..] => kelp_import::cli::main(rest),
         ["--version" | "-V"] => {
             println!("kelp {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
