@@ -117,20 +117,21 @@ pub struct Layout {
     pub title_strip: Option<(Rect, f32)>,
 }
 
-/// 按 [`Chrome`] 给出的区域排 tab。
-pub fn layout_for(chrome: &Chrome, count: usize, active: usize) -> Layout {
+/// 按 [`Chrome`] 给出的区域排 tab。`scroll` 是整排沿排列方向平移出去的长度（逻辑 pt），
+/// 超出范围的按范围算；要露出活动 tab 时先用 [`reveal`] 算。
+pub fn layout_for(chrome: &Chrome, count: usize, scroll: f32) -> Layout {
     let bar = chrome.tab_strip;
     match chrome.placement {
-        TabPlacement::Top => layout(bar, chrome.reserve_x, count, active),
+        TabPlacement::Top => layout(bar, chrome.reserve_x, count, scroll),
         TabPlacement::Left => {
-            let mut l = layout_vertical(bar, chrome.strip_height, chrome.reserve_x, count, active);
+            let mut l = layout_vertical(bar, chrome.strip_height, chrome.reserve_x, count, scroll);
             l.border = Rect::new(bar.x + bar.w - 1.0, bar.y, 1.0, bar.h);
             l.title_strip = chrome.title_strip.map(|t| (t, t.x + TITLE_STRIP_PAD));
             l
         }
         TabPlacement::Right => {
             // 红绿灯在窗口左上角，压在标题条上，不在侧栏里。
-            let mut l = layout_vertical(bar, chrome.strip_height, 0.0, count, active);
+            let mut l = layout_vertical(bar, chrome.strip_height, 0.0, count, scroll);
             l.border = Rect::new(bar.x, bar.y, 1.0, bar.h);
             l.title_strip = chrome
                 .title_strip
@@ -140,11 +141,44 @@ pub fn layout_for(chrome: &Chrome, count: usize, active: usize) -> Layout {
     }
 }
 
-/// `bar` 是整条 tab 栏（逻辑 pt），`start` 是 tab 可以开始的 x（`Chrome::reserve_x`），
-/// `active` 是活动 tab 的位置。tab 太多放不下时，整排向左平移，保证活动 tab 完整露出来；
-/// 平移出 `start` 左边的部分被裁掉，不会画到红绿灯下面。
-pub fn layout(bar: Rect, start: f32, count: usize, active: usize) -> Layout {
-    let height = bar.h;
+/// 一排 tab 沿排列方向的尺寸：每个 tab 占多长，露出来的长度。
+fn track(chrome: &Chrome, count: usize) -> (f32, f32) {
+    let bar = chrome.tab_strip;
+    match chrome.placement {
+        TabPlacement::Top => {
+            let (_, avail, tab_w) = row(bar, chrome.reserve_x, count);
+            (tab_w, avail)
+        }
+        TabPlacement::Left | TabPlacement::Right => {
+            (ROW_HEIGHT, bar.h - chrome.strip_height.clamp(0.0, bar.h))
+        }
+    }
+}
+
+/// 平移量的有效范围是 0 到这个值（tab 全放得下时为 0）。
+fn max_scroll(item: f32, avail: f32, count: usize) -> f32 {
+    (count as f32 * item - avail).max(0.0)
+}
+
+/// 让 `active` 完整露出来的平移量：已经露出来时不动，否则挪最少的距离。切换、新开 tab 时用。
+pub fn reveal(chrome: &Chrome, count: usize, active: usize, scroll: f32) -> f32 {
+    let (item, avail) = track(chrome, count);
+    let start = active.min(count.saturating_sub(1)) as f32 * item;
+    // 露出来的那段放不下一个 tab 时，对齐它的开头。
+    let lo = (start + item - avail).min(start);
+    scroll
+        .clamp(lo, start)
+        .clamp(0.0, max_scroll(item, avail, count))
+}
+
+/// 滚轮在 tab 栏上滚了 `delta`（逻辑 pt，正数往后翻）之后的平移量。
+pub fn scrolled(chrome: &Chrome, count: usize, scroll: f32, delta: f32) -> f32 {
+    let (item, avail) = track(chrome, count);
+    (scroll + delta).clamp(0.0, max_scroll(item, avail, count))
+}
+
+/// 横排：tab 开始的 x、露出来的宽度、每个 tab 的宽度。
+fn row(bar: Rect, start: f32, count: usize) -> (f32, f32, f32) {
     let start = bar.x + start.clamp(0.0, bar.w);
     let avail = (bar.x + bar.w - PLUS_WIDTH - start).max(0.0);
     let tab_w = if count == 0 {
@@ -152,9 +186,16 @@ pub fn layout(bar: Rect, start: f32, count: usize, active: usize) -> Layout {
     } else {
         (avail / count as f32).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
     };
+    (start, avail, tab_w)
+}
+
+/// `bar` 是整条 tab 栏（逻辑 pt），`start` 是 tab 可以开始的 x（`Chrome::reserve_x`），
+/// `scroll` 是整排向左平移的长度。平移出 `start` 左边的部分被裁掉，不会画到红绿灯下面。
+pub fn layout(bar: Rect, start: f32, count: usize, scroll: f32) -> Layout {
+    let height = bar.h;
+    let (start, avail, tab_w) = row(bar, start, count);
     let total = count as f32 * tab_w;
-    let active_right = (active.min(count.saturating_sub(1)) + 1) as f32 * tab_w;
-    let offset = (active_right - avail).clamp(0.0, (total - avail).max(0.0));
+    let offset = scroll.clamp(0.0, max_scroll(tab_w, avail, count));
     let tabs = (0..count)
         .map(|i| {
             tab_rects(Rect::new(
@@ -186,19 +227,11 @@ pub fn layout(bar: Rect, start: f32, count: usize, active: usize) -> Layout {
 }
 
 /// 竖排：`bar` 是整条侧栏，顶部 `header` 高的一条放加号，`reserve` 是头部里给红绿灯让出的
-/// 宽度（从侧栏左边算）。tab 太多放不下时整列向上平移，保证活动 tab 完整露出来。
-pub fn layout_vertical(
-    bar: Rect,
-    header: f32,
-    reserve: f32,
-    count: usize,
-    active: usize,
-) -> Layout {
+/// 宽度（从侧栏左边算），`scroll` 是整列向上平移的长度。
+pub fn layout_vertical(bar: Rect, header: f32, reserve: f32, count: usize, scroll: f32) -> Layout {
     let header = header.clamp(0.0, bar.h);
     let area = Rect::new(bar.x, bar.y + header, bar.w, bar.h - header);
-    let total = count as f32 * ROW_HEIGHT;
-    let active_bottom = (active.min(count.saturating_sub(1)) + 1) as f32 * ROW_HEIGHT;
-    let offset = (active_bottom - area.h).clamp(0.0, (total - area.h).max(0.0));
+    let offset = scroll.clamp(0.0, max_scroll(ROW_HEIGHT, area.h, count));
     let tabs = (0..count)
         .map(|i| {
             let y = area.y + i as f32 * ROW_HEIGHT - offset;
@@ -528,9 +561,41 @@ mod tests {
     /// macOS 27 的透明标题栏高 32 pt（设计文档 §2.2）。
     const H: f32 = 32.0;
 
-    /// 没有红绿灯让位的横排 tab 栏。
+    /// 没有红绿灯让位的横排 tab 栏，平移到露出 `active`。
     fn layout(count: usize, width: f32, active: usize) -> Layout {
-        super::layout(Rect::new(0.0, 0.0, width, H), 0.0, count, active)
+        let bar = Rect::new(0.0, 0.0, width, H);
+        super::layout(
+            bar,
+            0.0,
+            count,
+            reveal(&top_chrome(bar, 0.0), count, active, 0.0),
+        )
+    }
+
+    fn top_chrome(bar: Rect, reserve_x: f32) -> Chrome {
+        Chrome {
+            placement: TabPlacement::Top,
+            tab_strip: bar,
+            strip_height: bar.h,
+            reserve_x,
+            title_strip: None,
+            grid: Rect::new(0.0, bar.h, bar.w, 400.0),
+            drag: vec![bar],
+        }
+    }
+
+    /// 侧栏（头部高 `H`），平移到露出 `active`。
+    fn vertical(bar: Rect, reserve: f32, count: usize, active: usize) -> Layout {
+        let chrome = Chrome {
+            placement: TabPlacement::Left,
+            tab_strip: bar,
+            strip_height: H,
+            reserve_x: reserve,
+            title_strip: None,
+            grid: Rect::new(bar.x + bar.w, 0.0, 400.0, bar.h),
+            drag: vec![],
+        };
+        layout_vertical(bar, H, reserve, count, reveal(&chrome, count, active, 0.0))
     }
 
     #[test]
@@ -558,7 +623,7 @@ mod tests {
         ] {
             for count in [0, 1, 3] {
                 let bar = Rect::new(0.0, 0.0, width, H);
-                let l = super::layout(bar, reserve, count, 0);
+                let l = super::layout(bar, reserve, count, 0.0);
                 let p = l.plus;
                 assert!(p.x + p.w <= width + 0.01, "{width} {count}: {p:?}");
                 assert!(p.w == 0.0 || p.x >= reserve, "{width} {count}: {p:?}");
@@ -568,7 +633,12 @@ mod tests {
             }
         }
         // 刚好放得下时照常显示
-        let l = super::layout(Rect::new(0.0, 0.0, reserve + PLUS_WIDTH, H), reserve, 0, 0);
+        let l = super::layout(
+            Rect::new(0.0, 0.0, reserve + PLUS_WIDTH, H),
+            reserve,
+            0,
+            0.0,
+        );
         assert_eq!(l.plus.w, PLUS_WIDTH);
     }
 
@@ -655,7 +725,7 @@ mod tests {
     fn tabs_start_after_the_traffic_lights() {
         let bar = Rect::new(0.0, 0.0, 900.0, H);
         let start = 77.0;
-        let l = super::layout(bar, start, 3, 0);
+        let l = super::layout(bar, start, 3, 0.0);
         assert_eq!(l.area.x, start);
         assert_eq!(l.tabs[0].tab.x, start);
         assert_eq!(
@@ -667,7 +737,12 @@ mod tests {
         assert_eq!(l.plus.x, start + 3.0 * MAX_TAB_WIDTH);
 
         let n = 30;
-        let scrolled = super::layout(bar, start, n, n - 1);
+        let scrolled = super::layout(
+            bar,
+            start,
+            n,
+            reveal(&top_chrome(bar, start), n, n - 1, 0.0),
+        );
         let last = scrolled.tabs[n - 1].tab;
         assert!(last.x >= start && (last.x + last.w - scrolled.plus.x).abs() < 0.01);
         assert!(
@@ -719,7 +794,7 @@ mod tests {
     #[test]
     fn vertical_rows_and_hits() {
         let bar = Rect::new(0.0, 0.0, 220.0, 640.0);
-        let l = layout_vertical(bar, H, 77.0, 3, 1);
+        let l = vertical(bar, 77.0, 3, 1);
         assert!(l.vertical);
         assert_eq!(l.area, Rect::new(0.0, H, 220.0, 640.0 - H));
         for (i, t) in l.tabs.iter().enumerate() {
@@ -748,7 +823,7 @@ mod tests {
         let bar = Rect::new(0.0, 0.0, 220.0, 300.0);
         let n = 30;
         for active in [0, 12, n - 1] {
-            let l = layout_vertical(bar, H, 0.0, n, active);
+            let l = vertical(bar, 0.0, n, active);
             let t = l.tabs[active].tab;
             assert!(
                 t.y >= l.area.y && t.y + t.h <= l.area.y + l.area.h + 0.01,
@@ -757,22 +832,64 @@ mod tests {
             assert_eq!(hit(&l, 100.0, t.y + 1.0), Some(Hit::Tab(active)));
         }
         // 放得下时不平移；平移出头部的行点不到（落在头部，是拖动区）
-        assert_eq!(layout_vertical(bar, H, 0.0, 3, 2).tabs[0].tab.y, H);
-        let l = layout_vertical(bar, H, 0.0, n, n - 1);
+        assert_eq!(vertical(bar, 0.0, 3, 2).tabs[0].tab.y, H);
+        let l = vertical(bar, 0.0, n, n - 1);
         assert!(l.tabs[0].tab.y < H);
         assert_eq!(hit(&l, 100.0, H / 2.0), None);
     }
 
+    /// 滚轮能把列表滚到任何位置（包括把活动 tab 滚出去），范围卡在两头；切换 tab 时
+    /// `reveal` 只挪到刚好露出它，已经露出来就不动。
+    #[test]
+    fn wheel_scrolls_the_sidebar_and_reveal_brings_the_active_tab_back() {
+        let c = chrome(TabPlacement::Left, 1000.0, 300.0);
+        let n = 30;
+        let max = n as f32 * ROW_HEIGHT - (300.0 - H);
+        assert_eq!(scrolled(&c, n, 0.0, -50.0), 0.0, "already at the top");
+        assert_eq!(scrolled(&c, n, 0.0, 10_000.0), max);
+        let down = scrolled(&c, n, 0.0, 3.0 * ROW_HEIGHT);
+        let l = layout_for(&c, n, down);
+        assert_eq!(l.tabs[3].tab.y, H, "row 3 is now first");
+        assert_eq!(hit(&l, 100.0, H + 1.0), Some(Hit::Tab(3)));
+        // 活动 tab 0 被滚出去了；切到 tab 0 时平移回来，切到已经露出来的 tab 5 时不动。
+        assert_eq!(reveal(&c, n, 0, down), 0.0);
+        assert_eq!(reveal(&c, n, 5, down), down);
+        // 切到很靠后的 tab：它的底边贴着侧栏底边。
+        let last = reveal(&c, n, n - 1, down);
+        let l = layout_for(&c, n, last);
+        let t = l.tabs[n - 1].tab;
+        assert!((t.y + t.h - 300.0).abs() < 0.01, "{t:?}");
+        // 全放得下时滚不动。
+        assert_eq!(scrolled(&c, 3, 0.0, 100.0), 0.0);
+    }
+
+    #[test]
+    fn wheel_scrolls_the_top_bar_too() {
+        let c = chrome(TabPlacement::Top, 600.0, 400.0);
+        let n = 20;
+        let start = c.reserve_x;
+        let right = scrolled(&c, n, 0.0, 2.0 * MIN_TAB_WIDTH);
+        let l = layout_for(&c, n, right);
+        assert!(
+            (l.tabs[2].tab.x - start).abs() < 0.01,
+            "{:?}",
+            l.tabs[2].tab
+        );
+        assert_eq!(hit(&l, start + 1.0, H / 2.0), Some(Hit::Tab(2)));
+        // 往回滚过头停在 0。
+        assert_eq!(scrolled(&c, n, right, -10_000.0), 0.0);
+    }
+
     #[test]
     fn narrow_sidebar_hides_the_plus_instead_of_covering_the_traffic_lights() {
-        let l = layout_vertical(Rect::new(0.0, 0.0, 90.0, 640.0), H, 77.0, 2, 0);
+        let l = vertical(Rect::new(0.0, 0.0, 90.0, 640.0), 77.0, 2, 0);
         assert_eq!(l.plus.w, 0.0);
         assert_ne!(hit(&l, 80.0, H / 2.0), Some(Hit::Plus));
     }
 
     #[test]
     fn side_layouts_from_chrome() {
-        let left = layout_for(&chrome(TabPlacement::Left, 1000.0, 640.0), 2, 0);
+        let left = layout_for(&chrome(TabPlacement::Left, 1000.0, 640.0), 2, 0.0);
         assert!(left.vertical);
         assert_eq!(left.bar, Rect::new(0.0, 0.0, 220.0, 640.0));
         // 分隔线在侧栏右边，挨着网格
@@ -783,7 +900,7 @@ mod tests {
         // 加号在红绿灯右边
         assert!(left.plus.x >= 69.0 + crate::chrome::BUTTONS_GAP);
 
-        let right = layout_for(&chrome(TabPlacement::Right, 1000.0, 640.0), 2, 0);
+        let right = layout_for(&chrome(TabPlacement::Right, 1000.0, 640.0), 2, 0.0);
         assert_eq!(right.bar, Rect::new(780.0, 0.0, 220.0, 640.0));
         assert_eq!(right.border, Rect::new(780.0, 0.0, 1.0, 640.0));
         // 标题文字让开左上角的红绿灯
@@ -791,7 +908,7 @@ mod tests {
         assert_eq!(start, 69.0 + crate::chrome::BUTTONS_GAP);
         assert_eq!(right.plus.w, PLUS_WIDTH);
 
-        let top = layout_for(&chrome(TabPlacement::Top, 1000.0, 640.0), 2, 0);
+        let top = layout_for(&chrome(TabPlacement::Top, 1000.0, 640.0), 2, 0.0);
         assert!(!top.vertical && top.title_strip.is_none());
         assert_eq!(top.area.x, 69.0 + crate::chrome::BUTTONS_GAP);
     }
@@ -823,7 +940,7 @@ mod tests {
             active: 1,
             hovered: None,
         };
-        let l = layout_for(&chrome(TabPlacement::Left, w, h), model.tabs.len(), 1);
+        let l = layout_for(&chrome(TabPlacement::Left, w, h), model.tabs.len(), 0.0);
         let colors = kelp_render::theme::Theme::dark().ui;
         let mut ui = UiList::new(renderer.text_measurer());
         build(&mut ui, &model, &l, &colors);

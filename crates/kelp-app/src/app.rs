@@ -207,6 +207,10 @@ struct WindowState {
     tab_bar: Option<TabBarKey>,
     /// 指针在 tab 栏上的位置（悬停的 tab、关闭按钮或加号）。
     tab_hover: Option<Hit>,
+    /// tab 太多放不下时整排平移出去的长度（逻辑 pt），滚轮改它。活动 tab 或 tab 数变了
+    /// 之后（`tab_revealed` 对不上）先平移到露出活动 tab，见 [`tab_scroll`]。
+    tab_scroll: f32,
+    tab_revealed: (usize, usize),
     /// 当前设在 view 上的原生 tooltip（见 `update_tooltip`），只在变化时才调 AppKit。
     tooltip: Option<&'static str>,
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
@@ -419,6 +423,8 @@ impl App {
             tab_ui,
             tab_bar: None,
             tab_hover: None,
+            tab_scroll: 0.0,
+            tab_revealed: (0, 0),
             tooltip: None,
             status_ui,
             status: None,
@@ -1294,7 +1300,7 @@ impl App {
         {
             let model = self.tab_bar_model();
             let w = self.window.as_mut().expect("checked above");
-            let layout = tab_layout(&w.chrome, model.tabs.len(), model.active);
+            let layout = tab_layout(w, model.tabs.len(), model.active);
             tabbar::build(&mut w.tab_ui, &model, &layout, &key.colors);
             w.tab_bar = Some(key);
         }
@@ -1370,6 +1376,9 @@ impl App {
             bar: self.window.as_ref().map(|w| {
                 let c = &w.chrome;
                 (c.placement, c.tab_strip, c.reserve_x, c.title_strip)
+            }),
+            scroll: self.window.as_ref().map_or(0.0, |w| {
+                tab_scroll(w, self.tabs.len(), self.tabs.active_index())
             }),
             colors: self.window.as_ref().map_or_else(
                 || Theme::dark().ui,
@@ -1454,7 +1463,7 @@ impl App {
         if !in_bar && w.tooltip.is_none() {
             return;
         }
-        let layout = tab_layout(&w.chrome, self.tabs.len(), self.tabs.active_index());
+        let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
         let bypass: Vec<bool> = self
             .tabs
             .iter()
@@ -1496,7 +1505,7 @@ impl App {
     /// 物理像素坐标落在 tab 栏的哪里。
     fn tab_bar_hit(&self, pos: (f64, f64)) -> Option<Hit> {
         let w = self.window.as_ref()?;
-        let layout = tab_layout(&w.chrome, self.tabs.len(), self.tabs.active_index());
+        let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
         let (x, y) = Self::logical(w, pos);
         tabbar::hit(&layout, x, y)
     }
@@ -1560,7 +1569,10 @@ impl App {
         let Some(w) = &self.window else { return };
         // 指针还没动过（刚启动、刚切回窗口）时没有位置：当作在网格中间，不丢掉这一下。
         let pos = match self.pointer {
-            Some(pos) if self.in_chrome(pos) => return,
+            Some(pos) if self.in_chrome(pos) => {
+                self.tab_wheel(pos, delta);
+                return;
+            }
             Some(pos) => pos,
             None => {
                 let m = w.renderer.cell_metrics();
@@ -1584,6 +1596,47 @@ impl App {
         {
             self.redraw();
         }
+    }
+
+    /// 活动 tab 或 tab 数变了：平移到露出活动 tab，记下来，之后滚轮从这里接着滚。
+    fn sync_tab_scroll(&mut self) {
+        let (count, active) = (self.tabs.len(), self.tabs.active_index());
+        let Some(w) = &mut self.window else { return };
+        if w.tab_revealed != (active, count) {
+            w.tab_scroll = tab_scroll(w, count, active);
+            w.tab_revealed = (active, count);
+        }
+    }
+
+    /// 滚轮在 tab 栏（或侧栏）上：滚 tab 列表。横排时竖直和水平的滚动都算，取大的那个。
+    /// 标题条上的滚动不处理。
+    fn tab_wheel(&mut self, pos: (f64, f64), delta: winit::event::MouseScrollDelta) {
+        self.sync_tab_scroll();
+        let (count, active) = (self.tabs.len(), self.tabs.active_index());
+        let Some(w) = &mut self.window else { return };
+        let (x, y) = Self::logical(w, pos);
+        if !chrome::contains(w.chrome.tab_strip, x, y) {
+            return;
+        }
+        let (dx, dy) = match delta {
+            winit::event::MouseScrollDelta::LineDelta(dx, dy) => {
+                (dx * tabbar::ROW_HEIGHT, dy * tabbar::ROW_HEIGHT)
+            }
+            winit::event::MouseScrollDelta::PixelDelta(p) => {
+                ((p.x / w.scale) as f32, (p.y / w.scale) as f32)
+            }
+        };
+        // winit 的正数是内容往下（往右）走，也就是往前翻。
+        let amount = if dx.abs() > dy.abs() { dx } else { dy };
+        let scroll = tabbar::scrolled(&w.chrome, count, tab_scroll(w, count, active), -amount);
+        if scroll == w.tab_scroll {
+            return;
+        }
+        w.tab_scroll = scroll;
+        // 指针下面换了一个 tab。
+        w.tab_hover = None;
+        self.hover(pos);
+        self.redraw();
     }
 
     /// 指针所在格子上现在的超链接。每次都重新问内核，不用缓存：内容可能已经滚动了。
@@ -1946,6 +1999,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.apply_font_size();
         self.relayout_if_changed();
+        self.sync_tab_scroll();
         self.update_tooltip();
         #[cfg(target_os = "macos")]
         self.sync_menu_state();
@@ -2320,6 +2374,7 @@ struct TabBarKey {
     hovered: Option<Hit>,
     /// tab 栏的矩形和给红绿灯让出的起点。
     bar: Option<(TabPlacement, Rect, f32, Option<Rect>)>,
+    scroll: f32,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
     colors: UiColors,
 }
@@ -2492,8 +2547,18 @@ fn set_window_background(window: &Window, theme: &Theme) {
     let _ = (window, theme);
 }
 
-fn tab_layout(chrome: &Chrome, count: usize, active: usize) -> tabbar::Layout {
-    tabbar::layout_for(chrome, count, active)
+fn tab_layout(w: &WindowState, count: usize, active: usize) -> tabbar::Layout {
+    tabbar::layout_for(&w.chrome, count, tab_scroll(w, count, active))
+}
+
+/// tab 栏现在的平移量。活动 tab 或 tab 数变了还没同步（[`App::sync_tab_scroll`]）时，按
+/// 露出活动 tab 算，所以画出来的和点击时算的总是同一个布局。
+fn tab_scroll(w: &WindowState, count: usize, active: usize) -> f32 {
+    if w.tab_revealed == (active, count) {
+        w.tab_scroll
+    } else {
+        tabbar::reveal(&w.chrome, count, active, w.tab_scroll)
+    }
 }
 
 /// 第一个格子左上角在窗口里的物理像素坐标：网格区域的原点加上留白，算法和渲染器的

@@ -200,7 +200,7 @@
 
   输入里的 NaN 和无穷大换成默认值（侧栏宽用 220、标题栏高用 `FALLBACK_STRIP`、按钮当作没有），`reserve_x` 限制在 0 到窗口宽之间。
 
-- `tabbar.rs` 按 `Chrome` 排 tab（已实现）：`layout_for(&Chrome, count, active)` 按 `placement` 分支，横排沿 x 均分；竖排由 `layout_vertical` 沿 y 排 30 pt 高的行，侧栏头部右端放 "+"，侧栏窄到红绿灯右边放不下时 "+" 宽度为 0。tab 太多时整列平移，保证活动 tab 完整露出来。标题条和 tab 栏同色，显示当前 tab 的标题，右侧布局时标题文字让开红绿灯。`hit`、`build` 都走同一个 `Layout`，不再按方向各写一份。
+- `tabbar.rs` 按 `Chrome` 排 tab（已实现）：`layout_for(&Chrome, count, active)` 按 `placement` 分支，横排沿 x 均分；竖排由 `layout_vertical` 沿 y 排 30 pt 高的行，侧栏头部右端放 "+"，侧栏窄到红绿灯右边放不下时 "+" 宽度为 0。tab 太多时整排平移：布局函数接收平移量 `scroll`，滚轮在 tab 栏或侧栏上滚动时改它（`tabbar::scrolled`，横排时竖直、水平滚动都算，取大的那个），可以把活动 tab 滚出去；活动 tab 或 tab 数变了以后，用 `tabbar::reveal` 平移到刚好露出活动 tab，已经露出来就不动。平移量存在 `WindowState::tab_scroll`，画和点击用的是同一个值（`app::tab_scroll`）。标题条和 tab 栏同色，显示当前 tab 的标题，右侧布局时标题文字让开红绿灯。`hit`、`build` 都走同一个 `Layout`，不再按方向各写一份。
 - 外壳的命中区域是 `Chrome::in_chrome`：tab 栏（或整条侧栏）加上标题条。点击、悬停、滚轮、网格上的按下都先问它，所以在标题条上按下只会拖动窗口，不会开始选区。悬停链接的状态条按 `chrome.grid` 定位，左侧布局时不压在侧栏上。
 - 配置里的 `tab_position`、`sidebar_width` 改了之后，热重载走 `relayout_if_changed`，不用重启。
 
@@ -304,7 +304,8 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 改回默认设置再进全屏，在终端里跑 `trap 'echo WINCH' WINCH; while :; do sleep 1; done`，然后把鼠标反复移到屏幕顶部让菜单栏滑出、收回：不应该打印 WINCH，网格不跳动。
 6. 竖排 tab：在 `~/.config/kelp/config.toml` 里依次写 `[window] tab_position = "left"`、`"right"`、`"top"` 并保存，每次窗口马上换布局，不用重启。左、右两种各看一遍：
    - 红绿灯不压在 tab 上；左侧布局时 "+" 在侧栏头部右端，右侧布局时标题条上的标题文字不被红绿灯挡住；
-   - 开十几个 tab，侧栏放不下时，切到最后一个 tab（Cmd+9），它完整露出来；
+   - 开十几个 tab，侧栏放不下时，切到最后一个 tab（Cmd+9），它完整露出来；在侧栏上用滚轮或触控板往上滚，能滚到第一个 tab，滚的时候悬停高亮跟着指针下面的 tab 走；再按 Cmd+1，列表滚回顶部；
+   - 横排时也一样：tab 多到放不下时，在 tab 栏上竖着或横着滚都能左右平移；
    - 在标题条上按住拖，窗口跟着走；在标题条上单击，网格里不会出现选区；
    - 鼠标悬停在网格里的超链接上，左下角的状态条在网格里，不压在侧栏上；
    - 把 `sidebar_width` 改成 160 和 400 保存，侧栏宽度跟着变，网格列数随之改变。
