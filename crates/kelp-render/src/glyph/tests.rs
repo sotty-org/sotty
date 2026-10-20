@@ -322,6 +322,63 @@ fn full_atlas_grows_then_evicts_without_losing_glyphs() {
     assert!(f.coverage(again) > 10_000);
 }
 
+/// §8 第 9 项：图集满了淘汰时没有单帧卡顿。原型是整个图集清空、屏上的字当场全部重画（约 86 ms）。
+/// 不计时（负载高时会误报），数光栅化次数：
+/// - 每帧只画这一帧新出现的那个字，淘汰发生的那一帧也一样，被淘汰的字不在这一帧补画；
+/// - 只淘汰最久没用的一页，另一页上的字再取时不重画；
+/// - 被淘汰的字下次用到时各重画一次
+#[test]
+fn eviction_drops_one_page_and_redraws_lazily() {
+    let probe = Probe::new(true);
+    let mut f = fixture_with(
+        GlyphConfig {
+            mask_page: 128,
+            mask_pages: 2,
+            sync_budget: Duration::from_secs(5),
+            ..Default::default()
+        },
+        probe.clone(),
+    );
+    let rasterized = || probe.rasterized.load(Ordering::SeqCst);
+    let mut placed: Vec<(GlyphKey, AtlasGlyph)> = Vec::new();
+    let mut evicted_page = None;
+    for c in (0x4E00u32..0x4E00 + 200).filter_map(char::from_u32) {
+        let before = rasterized();
+        let mut got = None;
+        let frame = f.frame(|g| {
+            let k = g.key(&c.to_string(), Style::REGULAR, 2);
+            got = Some((k, ready(g.get(k))));
+        });
+        assert_eq!(rasterized() - before, 1, "这一帧画了不止新出现的那个字");
+        let (k, g) = got.unwrap();
+        if frame.evicted {
+            evicted_page = Some(g.placement.page);
+            break;
+        }
+        placed.push((k, g));
+    }
+    let page = evicted_page.expect("两页都满了应当淘汰");
+    let (on_evicted, survived): (Vec<_>, Vec<_>) =
+        placed.iter().partition(|(_, g)| g.placement.page == page);
+    assert!(!survived.is_empty() && !on_evicted.is_empty());
+    // 另一页上的字：还在，不重画
+    let before = rasterized();
+    f.frame(|g| {
+        for (k, old) in &survived {
+            assert_eq!(ready(g.get(*k)), *old);
+        }
+    });
+    assert_eq!(rasterized(), before, "没被淘汰的那一页上的字被重画了");
+    // 被淘汰那一页上的字：用到时各重画一次
+    let before = rasterized();
+    f.frame(|g| {
+        for (k, _) in &on_evicted {
+            g.get(*k);
+        }
+    });
+    assert_eq!(rasterized() - before, on_evicted.len());
+}
+
 /// 审查 #5：选字（resolve）不能在渲染线程上无限制地跑。一屏 700 个不同的 emoji，
 /// 审查时首帧 115 ms；现在超出预算的部分连选字一起交给 worker。
 /// 不计时（负载高时会误报）：数渲染线程上的选字次数，只能等于在预算内当场画的字数
