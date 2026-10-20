@@ -35,6 +35,8 @@ use kelp_render::{
     FontConfig, FrameOutcome, GpuContext, Preedit, RenderConfig, Renderer, SkipReason,
 };
 
+#[cfg(unix)]
+use crate::bin_dir;
 use crate::chrome::{self, Chrome, ChromeInput, TabPlacement};
 use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config, ThemeSpec, WindowConfig};
@@ -308,6 +310,9 @@ pub struct App {
     agent_wake_at: Option<Instant>,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
     ipc: Option<kelp_ipc::ServerHandle>,
+    /// 放命令行工具软链接的目录（`KELP_BIN_DIR`）；找不到工具或建不了时为 None。
+    #[cfg(unix)]
+    bin_dir: Option<bin_dir::BinDir>,
     tokens: Tokens,
     /// 运行时的字号（pt），Cmd+=/- 调的是它；Reset font size 回到 `config.font.size`。
     font_size: f32,
@@ -392,6 +397,8 @@ impl App {
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
+            #[cfg(unix)]
+            bin_dir: None,
             prober: None,
             agent_wake_at: None,
             pixel_scroll: Default::default(),
@@ -602,6 +609,13 @@ impl App {
                 .map(|h| ("KELP_SOCKET".to_owned(), h.path().display().to_string()))
                 .into_iter()
                 .collect();
+            // 命令行工具所在的目录，zsh 集成把它加进 PATH（app 不改 PATH，见 bin_dir）。
+            #[cfg(unix)]
+            env.extend(
+                self.bin_dir
+                    .as_ref()
+                    .map(|dir| (bin_dir::ENV.to_owned(), dir.path().display().to_string())),
+            );
             // zsh 的 shell integration（docs/design/shell-integration.md）。
             #[cfg(unix)]
             env.extend(shell_integration::env(
@@ -2778,6 +2792,10 @@ impl ApplicationHandler<UserEvent> for App {
                 .unwrap_or_else(|e| e.into_inner())
                 .send_event(UserEvent::AgentProbe(result));
         });
+        #[cfg(unix)]
+        {
+            self.bin_dir = bin_dir::setup();
+        }
         match ipc::start(
             self.tokens.clone(),
             ProxySink(Mutex::new(self.proxy.clone())),
@@ -2856,9 +2874,13 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     /// 系统退出时 AppKit 直接结束进程，App 不会被 drop，所以要清理的东西在这里放掉：
-    /// IPC 的 socket 文件，以及 pane（挂断子进程）。正常退出时也会先经过这里。
+    /// IPC 的 socket 文件、命令行工具的目录，以及 pane（挂断子进程）。正常退出时也会先经过这里。
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.ipc = None;
+        #[cfg(unix)]
+        {
+            self.bin_dir = None;
+        }
         self.panes.clear();
     }
 

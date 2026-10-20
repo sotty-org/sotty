@@ -137,6 +137,7 @@ impl PtyHandle { fn foreground_pgid(&self) -> Option<i32>; fn child_pid(&self) -
 | `TERM_PROGRAM` / `TERM_PROGRAM_VERSION` | `Kelp` / crate 版本 | agent-cli-integration.md §6.3 推荐选项 1 |
 | `KELP_PANE_ID` | UUID，每个 pane 一个，跨重启保持 | hook 继承后用它定位 pane（agent-cli-integration.md §7 待验证项 #4） |
 | `KELP_SOCKET` | socket 的绝对路径 | 见 §6.1 |
+| `KELP_BIN_DIR` | `$TMPDIR/kelp-<app pid>/bin` 的绝对路径，里面只有软链接 `kelp`，指向命令行工具 | zsh 集成在第一次 precmd 时把它加到 PATH 前面；app 不改 PATH（path_helper 和用户的 rc 会重设）。找不到命令行工具时不设。见 §6.2 |
 | `KELP_TOKEN` | 每个 pane 随机 128 bit，hex 编码 | 防止伪造上报 |
 
 【推断】`LANG` 和 `LC_*`：从 Finder 或 Dock 启动的 app 通常拿不到这些变量，而 shell 里的中文显示依赖 UTF-8 locale。如果 `LANG` 没设，就补一个 `en_US.UTF-8`（Terminal.app 和 Ghostty 都这么做，需要核实）。
@@ -476,7 +477,11 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
 
 ### 6.2 `kelp` CLI
 
-- **独立的 bin crate**（`crates/kelp-cli`，产出的二进制叫 `kelp`）。依赖只有 `kelp-ipc` 的协议类型和 `serde_json`：不用 clap（自己写参数解析，或者用 lexopt），不用 tokio，不用 log。release 构建开 `panic = "abort"`。
+- **独立的 bin crate**（`crates/kelp-cli`，cargo 产出的二进制叫 `kelp`）。依赖只有 `kelp-ipc` 的协议类型和 `serde_json`：不用 clap（自己写参数解析，或者用 lexopt），不用 tokio，不用 log。release 构建开 `panic = "abort"`。
+- **打包和找到它**：`.app` 里是 `Contents/MacOS/Kelp`（主程序）和 `Contents/MacOS/kelp-cli`。命令行工具不能也叫 `kelp`：APFS 默认不分大小写，会和 `Kelp` 撞名。app 启动时（`bin_dir.rs`）：
+  - 在 current_exe 同目录下先找 `kelp-cli`，没有再找 `kelp`（`cargo run` 时的 target 目录），是主程序自己的不算；都没有就不设 `KELP_BIN_DIR`，记一条日志。
+  - 建 `$TMPDIR/kelp-<pid>/bin/kelp` 软链接（目录权限 0700），退出时删掉。
+  - 启动时顺便删掉进程已经不在的 `kelp-<pid>`。只删像我们建的：名字的写法一致，属于当前用户，里面只有 `bin/kelp` 一个软链接；不递归删除。
 - **启动时间目标是冷启动 < 5 ms**（调研 §6.6）。用 `hyperfine` 测 `kelp agent event … < sample.json`，测量方法写进 CI。
 - **`kelp agent event --agent claude --event Stop`** 的流程：
   1. 从 stdin 读 hook 的 JSON，最多 1 MiB，读超时 200 ms；

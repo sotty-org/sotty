@@ -1,0 +1,355 @@
+//! `KELP_BIN_DIR`：每个 app 实例在 `$TMPDIR/kelp-<pid>/bin/` 下放一个软链接 `kelp`，指向
+//! 命令行工具，子进程的环境里带上这个目录。
+//!
+//! - 打包后命令行工具是 `Contents/MacOS/kelp-cli`：主程序叫 `Kelp`，APFS 默认不分大小写，
+//!   两个文件名不能只差大小写。开发构建下是 target 目录里的 `kelp`（cargo 的 bin 名）。
+//! - 把目录加进 PATH 是 zsh 集成的事，app 不改子进程的 PATH：`/etc/zprofile` 的 path_helper
+//!   和用户的 rc 都会重设 PATH。
+//! - 退出时删掉目录；启动时顺便删掉已经不在的进程留下的。只删长得像我们建的：名字是
+//!   `kelp-<pid>`，里面只有 `bin/kelp` 一个软链接，属于当前用户。
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use log::{info, warn};
+
+/// 子进程环境里的变量名，和 zsh 集成对好的（kelp-e2）。
+pub const ENV: &str = "KELP_BIN_DIR";
+
+const PREFIX: &str = "kelp-";
+const BIN: &str = "bin";
+const LINK: &str = "kelp";
+
+/// 本实例的 `kelp-<pid>` 目录。drop 时删掉。
+pub struct BinDir {
+    root: PathBuf,
+    bin: PathBuf,
+}
+
+impl BinDir {
+    /// 在 `tmp` 下建 `kelp-<pid>/bin/kelp`，指向 `cli`。同一个 pid 的旧目录（之前的进程崩溃了，
+    /// pid 又被这次用上）长得像我们建的就先删掉；不像的不碰，返回错误。
+    pub fn create(tmp: &Path, pid: u32, cli: &Path) -> io::Result<BinDir> {
+        let root = tmp.join(format!("{PREFIX}{pid}"));
+        if is_ours(&root) {
+            remove(&root)?;
+        }
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let bin = root.join(BIN);
+        let made =
+            fs::create_dir(&bin).and_then(|()| std::os::unix::fs::symlink(cli, bin.join(LINK)));
+        if let Err(err) = made {
+            // 建了一半：已经建的都是空目录，按顺序删掉。
+            let _ = fs::remove_dir(&bin);
+            let _ = fs::remove_dir(&root);
+            return Err(err);
+        }
+        Ok(BinDir { root, bin })
+    }
+
+    /// `KELP_BIN_DIR` 的值。
+    pub fn path(&self) -> &Path {
+        &self.bin
+    }
+}
+
+impl Drop for BinDir {
+    fn drop(&mut self) {
+        // 运行期间被别人改过（多了文件、软链接换成了文件），就不删了。
+        if is_ours(&self.root)
+            && let Err(err) = remove(&self.root)
+        {
+            warn!("could not remove {}: {err}", self.root.display());
+        }
+    }
+}
+
+/// 启动时：先清掉已经不在的进程留下的目录，再建自己的。找不到命令行工具、或者建不了，返回
+/// None，子进程不设 `KELP_BIN_DIR`。
+pub fn setup() -> Option<BinDir> {
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id();
+    let swept = sweep(&tmp, pid, alive);
+    if swept > 0 {
+        info!("removed {swept} stale command line directories");
+    }
+    let exe = match std::env::current_exe().and_then(fs::canonicalize) {
+        Ok(exe) => exe,
+        Err(err) => {
+            warn!("command line tool not linked, cannot locate the app: {err}");
+            return None;
+        }
+    };
+    let Some(cli) = find_cli(&exe) else {
+        warn!(
+            "command line tool not found next to {}; {ENV} is not set",
+            exe.display()
+        );
+        return None;
+    };
+    match BinDir::create(&tmp, pid, &cli) {
+        Ok(dir) => {
+            info!("command line tool linked in {}", dir.path().display());
+            Some(dir)
+        }
+        Err(err) => {
+            warn!("could not link the command line tool: {err}; {ENV} is not set");
+            None
+        }
+    }
+}
+
+/// 命令行工具：`exe` 同目录下的 `kelp-cli`（打包后），没有就找 `kelp`（`cargo run`）。是
+/// `exe` 自己的不算：目录不分大小写时，打包后的 `kelp` 就是主程序 `Kelp`。
+fn find_cli(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let me = fs::metadata(exe).ok();
+    ["kelp-cli", "kelp"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|path| {
+            fs::metadata(path).is_ok_and(|meta| {
+                meta.is_file()
+                    && !me
+                        .as_ref()
+                        .is_some_and(|me| (me.dev(), me.ino()) == (meta.dev(), meta.ino()))
+            })
+        })
+}
+
+/// 删掉 `tmp` 下已经不在的进程留下的 `kelp-<pid>`（自己的 pid 不算）。返回删了几个。
+fn sweep(tmp: &Path, own: u32, alive: impl Fn(u32) -> bool) -> usize {
+    let Ok(entries) = fs::read_dir(tmp) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(pid_of)
+                .is_some_and(|pid| pid != own && !alive(pid))
+        })
+        .filter(|entry| {
+            let root = entry.path();
+            is_ours(&root) && remove(&root).is_ok()
+        })
+        .count()
+}
+
+/// `kelp-<pid>` 里的 pid。写法要和我们生成的一模一样（没有前导零、没有正负号）。
+fn pid_of(name: &str) -> Option<u32> {
+    let pid: u32 = name.strip_prefix(PREFIX)?.parse().ok()?;
+    (name[PREFIX.len()..] == pid.to_string()).then_some(pid)
+}
+
+/// 进程还在不在。不确定的（pid 超出范围、没权限发信号）都算在。
+fn alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return true;
+    };
+    if pid <= 0 {
+        return true;
+    }
+    // SAFETY: 信号 0 只检查进程存不存在，不发任何东西。
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    found || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// `root` 是不是我们建的样子：属于当前用户的目录（不是软链接），里面只有 `bin`，`bin` 是目录，
+/// 里面只有软链接 `kelp`。
+fn is_ours(root: &Path) -> bool {
+    let only = |dir: &Path, name: &str| {
+        fs::read_dir(dir).is_ok_and(|entries| {
+            let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+            names.len() == 1 && names[0] == name
+        })
+    };
+    // SAFETY: geteuid 没有前置条件。
+    let uid = unsafe { libc::geteuid() };
+    let bin = root.join(BIN);
+    fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && m.uid() == uid)
+        && only(root, BIN)
+        && fs::symlink_metadata(&bin).is_ok_and(|m| m.is_dir())
+        && only(&bin, LINK)
+        && fs::symlink_metadata(bin.join(LINK)).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// 删掉我们建的目录。不递归：中途多出来的东西会让 remove_dir 失败，留着不动。
+fn remove(root: &Path) -> io::Result<()> {
+    let bin = root.join(BIN);
+    fs::remove_file(bin.join(LINK))?;
+    fs::remove_dir(&bin)?;
+    fs::remove_dir(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 假的命令行工具：一个普通文件。
+    fn fake_tool(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        path
+    }
+
+    /// 照我们的样子手工建一个 `kelp-<name>/bin/kelp`。
+    fn ours(tmp: &Path, name: &str, target: &Path) -> PathBuf {
+        let root = tmp.join(name);
+        fs::create_dir_all(root.join(BIN)).unwrap();
+        std::os::unix::fs::symlink(target, root.join(BIN).join(LINK)).unwrap();
+        root
+    }
+
+    #[test]
+    fn the_link_points_at_the_tool_and_goes_away_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = fake_tool(tmp.path(), "kelp-cli");
+        let dir = BinDir::create(tmp.path(), 4242, &tool).unwrap();
+        let root = tmp.path().join("kelp-4242");
+        assert_eq!(dir.path(), root.join("bin"));
+        assert_eq!(fs::read_link(dir.path().join("kelp")).unwrap(), tool);
+        assert!(is_ours(&root));
+        // 只有本人能进。
+        let mode = fs::metadata(&root).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        drop(dir);
+        assert!(!root.exists());
+        assert!(tool.exists(), "the tool itself stays");
+    }
+
+    /// 同一个 pid 的旧目录：像我们建的就换成新的；不像的不碰，建不出来。
+    #[test]
+    fn a_leftover_with_the_same_pid_is_replaced_only_if_it_is_ours() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = fake_tool(tmp.path(), "old");
+        let new = fake_tool(tmp.path(), "new");
+        ours(tmp.path(), "kelp-7", &old);
+        let dir = BinDir::create(tmp.path(), 7, &new).unwrap();
+        assert_eq!(fs::read_link(dir.path().join("kelp")).unwrap(), new);
+
+        let stranger = tmp.path().join("kelp-8");
+        fs::create_dir(&stranger).unwrap();
+        fs::write(stranger.join("notes"), "keep").unwrap();
+        assert!(BinDir::create(tmp.path(), 8, &new).is_err());
+        assert_eq!(fs::read_to_string(stranger.join("notes")).unwrap(), "keep");
+    }
+
+    /// 运行期间目录被改过：drop 时不删。
+    #[test]
+    fn a_changed_directory_is_left_alone_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = fake_tool(tmp.path(), "kelp-cli");
+        let dir = BinDir::create(tmp.path(), 9, &tool).unwrap();
+        fs::write(dir.path().join("extra"), "").unwrap();
+        let root = tmp.path().join("kelp-9");
+        drop(dir);
+        assert!(root.join("bin/extra").exists());
+        assert!(root.join("bin/kelp").symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn sweeping_removes_only_our_directories_of_dead_processes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let tool = fake_tool(t, "tool");
+        let dead = ours(t, "kelp-100", &tool);
+        let living = ours(t, "kelp-101", &tool);
+        let own = ours(t, "kelp-102", &tool);
+        // 名字不对：不是 pid、带前导零、别的前缀。
+        let named = [
+            ours(t, "kelp-abc", &tool),
+            ours(t, "kelp-0100", &tool),
+            ours(t, "kelp-", &tool),
+            ours(t, "keel-100", &tool),
+        ];
+        // 进程不在了，但内容不像我们建的。
+        let extra = ours(t, "kelp-103", &tool);
+        fs::write(extra.join("bin/other"), "").unwrap();
+        let file = t.join("kelp-104");
+        fs::create_dir_all(file.join(BIN)).unwrap();
+        fs::write(file.join("bin/kelp"), "a real file").unwrap();
+        let sibling = ours(t, "kelp-105", &tool);
+        fs::write(sibling.join("notes"), "").unwrap();
+        // 一个叫 kelp-<pid> 的普通文件。
+        fs::write(t.join("kelp-106"), "").unwrap();
+        // 指向别处的软链接（即使那边长得像我们的）。
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = ours(elsewhere.path(), "kelp-1", &tool);
+        std::os::unix::fs::symlink(&target, t.join("kelp-107")).unwrap();
+
+        let swept = sweep(t, 102, |pid| pid == 101);
+        assert_eq!(swept, 1);
+        assert!(!dead.exists());
+        // 留下的连里面的 bin/kelp 也没动过（删到一半也不行）。
+        for kept in [&living, &own, &extra, &file, &sibling]
+            .into_iter()
+            .chain(&named)
+        {
+            assert!(
+                kept.join("bin/kelp").symlink_metadata().is_ok(),
+                "{} was touched",
+                kept.display()
+            );
+        }
+        assert!(t.join("kelp-106").exists());
+        assert!(target.join("bin/kelp").symlink_metadata().is_ok());
+        assert!(tool.exists());
+    }
+
+    #[test]
+    fn pids_are_written_the_way_we_write_them() {
+        assert_eq!(pid_of("kelp-42"), Some(42));
+        for name in [
+            "kelp-",
+            "kelp-042",
+            "kelp-+42",
+            "kelp-4x",
+            "kelp-99999999999",
+            "Kelp-42",
+        ] {
+            assert_eq!(pid_of(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn this_process_is_alive_and_a_reaped_child_is_not() {
+        assert!(alive(std::process::id()));
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!alive(pid));
+        // 不确定的都算在，不去删。
+        assert!(alive(0));
+        assert!(alive(u32::MAX));
+    }
+
+    #[test]
+    fn the_tool_is_kelp_cli_then_kelp_but_never_the_app_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = fake_tool(tmp.path(), "kelp-app");
+        assert_eq!(find_cli(&exe), None);
+        let kelp = fake_tool(tmp.path(), "kelp");
+        assert_eq!(find_cli(&exe), Some(kelp.clone()));
+        let cli = fake_tool(tmp.path(), "kelp-cli");
+        assert_eq!(find_cli(&exe), Some(cli));
+        // 目录不是文件。
+        fs::remove_file(tmp.path().join("kelp-cli")).unwrap();
+        fs::create_dir(tmp.path().join("kelp-cli")).unwrap();
+        assert_eq!(find_cli(&exe), Some(kelp.clone()));
+
+        // 打包后没有 kelp-cli：`kelp` 就是主程序自己（目录不分大小写时的 `Kelp`），不要。
+        let bundle = tempfile::tempdir().unwrap();
+        let app = fake_tool(bundle.path(), "kelp");
+        assert_eq!(find_cli(&app), None);
+        // 硬链接也是同一个文件。
+        let other = tempfile::tempdir().unwrap();
+        let main = fake_tool(other.path(), "Main");
+        fs::hard_link(&main, other.path().join("kelp")).unwrap();
+        assert_eq!(find_cli(&main), None);
+    }
+}
