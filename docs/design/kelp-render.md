@@ -239,7 +239,7 @@ enum Slot {
 ```
 
 - ASCII × 4 种样式用数组直接命中（原型做法）。其余用 FxHashMap。
-- 启动和 scale 变化时，**同步预热** ASCII × 4 种样式。【实测】原型首帧 376 个字形，加上首次建回退表约 25 ms；CoreText 下的数字要重测。
+- 启动和 scale 变化时，**同步预热** ASCII × 4 种样式。【现状：还没实现】代码里没有预热，冷字形都走每帧 1 ms 的同步预算，超出的交给 worker，所以启动和换 scale 后的第一帧可能有字没画上。【实测】2026-10-20，release，负载 12：Menlo 13pt 一种样式 95 个 ASCII 字形选字加光栅化 0.75–1.2 ms，4 种样式约 4 ms（1x、2x 差不多）。【实测】原型首帧 376 个字形，加上首次建回退表约 25 ms；CoreText 下的数字要重测。
 
 ### 4.2 流程：同步预算 + 异步溢出
 
@@ -494,7 +494,7 @@ pub enum FrameOutcome {
   - `Renderer::resize` 之后 300 ms 内打开 `presentsWithTransaction`：wgpu 每次取 drawable 都会读这个标志，打开时等命令缓冲被调度后在当前线程同步 present，新帧和窗口尺寸变化落在同一个事务里。停止改尺寸 300 ms 后的下一帧切回异步，平时不在主线程上等。
   - 同步 present 只有在 app 收到 `Resized` 时当场画一帧才完全生效（Ghostty 的 display 回调就是这样）；app 现在要等到 about_to_wait 才画，这一步归 kelp-app。
   - 自动测试只能检查 layer 的设置（不开窗口，直接建一个 CAMetalLayer）；效果要用户在真实窗口里拖动确认，步骤见 §8.2 C。
-- ScaleFactorChanged：重算度量（字号像素 = pt × scale）→ 清空图集和缓存 → 同步预热 ASCII → 返回新的 (cols, rows)。原型写了这段，但只有一块屏，没实测过跨屏拖动。
+- ScaleFactorChanged：重算度量（字号像素 = pt × scale）→ 清空图集和缓存 → 返回新的 (cols, rows)。同步预热 ASCII 是原型的做法，现在还没实现（见 §4）。
 - GPU 错误和设备丢失（`gpu/mod.rs`）：
   - wgpu 30.0.1 在没有装错误处理器时，遇到未捕获的错误直接 `panic!("wgpu error: …")`【事实，读源码】：渲染端一个会触发校验错误的 bug 就会让整个终端崩溃，所有 tab 的会话一起丢。
   - `GpuContext::new` 装上自己的处理器，行为由 `GpuErrorPolicy` 决定，默认跟构建走：
@@ -510,6 +510,10 @@ pub enum FrameOutcome {
     - `read_offscreen` 返回 None，映射回调不再 `expect`；
     - 丢失以后再报的错误（改尺寸、换字体时建资源等）是丢失的后果，debug 构建也只计数、不 panic。
     - 【事实，读 wgpu-core 30.0.1 源码】真的丢失时 wgpu 当场调丢失回调；`device.destroy()` 只把设备标成无效，要等队列里的工作做完、下一次 poll 时才调。所以测试里 destroy 之后要 poll 到回调来了再往下走；destroy 之后马上画帧，debug 构建仍会 panic（错误先于丢失回调到达），这个空档只有 destroy 才有，Kelp 自己不调 destroy。
+  - wgpu 自己会 panic、我们的处理器拦不住的地方【事实，读 wgpu 30.0.1 源码】：
+    - `Device::poll` 返回的错误除了超时和提交序号不对，其他（例如设备丢失）都走 `handle_error_fatal` 直接 panic（`wgpu/src/backend/wgpu_core.rs:1924`）。渲染路径不调 `poll(Wait)`，只有 `read_offscreen`（测试、截图、压测）调；它在开头查了设备丢失，但读回过程中才丢的话仍会 panic。
+    - 队列的 PendingWrites 开始录制时 `begin_encoding(..).unwrap()`（`wgpu-core/src/device/queue.rs:499`）。【推断】`write_buffer` / `write_texture` 时 Metal 建不出命令缓冲（wgpu-hal 报设备丢失的三种情况之一）就会在这里 panic，发生在丢失回调之前。
+    - 这两处要改只能改 wgpu，先记下来。
   - 测试：
     - `gpu` 模块的单元测试：`Log` 下故意写出界触发校验错误，不 panic、计数加 1，连续 6 次只记 1 条日志；`Panic` 下 `should_panic`；`device.destroy()` 之后能查到设备丢失、原因是 `Destroyed`；
     - 单元测试：设备丢失时登记的两个 waker 各被调一次，已经释放的不调，丢失之后才登记的立刻调；
@@ -757,7 +761,7 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
    4. 用 Cmd+Shift+5 录制目标屏（60 fps）。录屏只留在本机，不进 git。
    5. 拖标题栏把窗口移到另一块屏，中途停一下让它越过一半；松手后拖回来。来回各 3 次。
    6. 再各做一次：快速甩过去；另开终端跑 `cargo build` 让机器忙起来；开十几个 tab、scrollback 很大。
-   7. 用 QuickTime 逐帧看日志时间点前后，有没有一帧内容放大一倍或缩在左上角四分之一，有的话记下方向和持续几帧。预期没有，最多第一帧里少数非 ASCII 字是占位符，下一帧补齐。
+   7. 用 QuickTime 逐帧看日志时间点前后，有没有一帧内容放大一倍或缩在左上角四分之一，有的话记下方向和持续几帧。预期没有错位。【推断】第一帧可能有字（包括 ASCII）还没画上，下一帧补齐：换 scale 时字形缓存整个重建、没有预热，每帧 1 ms 的同步预算对 ASCII 也生效。复查员实测（负载约 20）2x 换到 1x，3 次里有 1 次第一帧 24 行的字形全部没画上。
 
    如果确认会错位，备选修法（先不做）：
    - 自己 KVO 监听这个 layer 的 contentsScale，一变就先把 gravity 切回 resize，下次 configure 之后再恢复 topLeft；
