@@ -898,6 +898,15 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn default_login_shell_is_idle_until_a_command_runs() {
+        // 只在用户的登录 shell 是 zsh 时跑：别的 shell 不认 ZDOTDIR，会读用户自己的 rc
+        // （复查发现，bash 时还写了 ~/.bash_history）。
+        let shell = std::env::var("SHELL").unwrap_or_default();
+        if !shell.ends_with("/zsh") {
+            eprintln!(
+                "skipped: the login shell is {shell:?}, not zsh (ZDOTDIR would not keep its rc out)"
+            );
+            return;
+        }
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
         let (ntx, _notes) = mpsc::channel();
@@ -909,18 +918,21 @@ mod tests {
         let core = FakeCore::default();
         let output = core.output.clone();
         // 不读用户的 rc：rc 在第一次输出之后可能还在跑命令（p10k instant prompt、自动启动
-        // tmux），会让判断出错；测试敲的命令也不会进用户的历史。login 带 -p，环境变量会
-        // 保留，所以仍然走 login 包装那条路径。
+        // tmux），会让判断出错。HISTFILE=/dev/null：测试敲的命令不进任何历史文件。login 带
+        // -p，环境变量会保留，所以仍然走 login 包装那条路径。
         let zdotdir = tempfile::tempdir().unwrap();
         // 读的是这里的 rc（只打印一个标记），说明没读用户的。
         std::fs::write(zdotdir.path().join(".zshrc"), "print kelp-zdotdir-rc\n").unwrap();
         let options = SpawnOptions {
-            env: vec![("ZDOTDIR".to_owned(), zdotdir.path().display().to_string())],
+            env: vec![
+                ("ZDOTDIR".to_owned(), zdotdir.path().display().to_string()),
+                ("HISTFILE".to_owned(), "/dev/null".to_owned()),
+            ],
             ..SpawnOptions::default()
         };
         let pane = Pane::spawn(Box::new(core), SIZE, options, gate, listener).unwrap();
-        let wait_for = |what: &str, ok: &dyn Fn() -> bool| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let wait_for = |what: &str, limit: Duration, ok: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + limit;
             while !ok() {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -929,27 +941,30 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
         };
-        // 等 shell 起来、读完这里的 rc、拿到前台。用户的登录 shell 不是 zsh 时（ZDOTDIR 不
-        // 管用）只等有输出。
-        let zsh = std::env::var("SHELL").is_ok_and(|s| s.ends_with("/zsh"));
-        wait_for("the shell's prompt", &|| {
-            let out = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-            let ready = if zsh {
-                out.contains("kelp-zdotdir-rc")
-            } else {
-                !out.is_empty()
-            };
-            ready && pane.foreground_pgid().is_some()
+        // 等 shell 起来、读完这里的 rc、拿到前台。
+        wait_for("the shell's prompt", Duration::from_secs(15), &|| {
+            String::from_utf8_lossy(&output.lock().unwrap()).contains("kelp-zdotdir-rc")
+                && pane.foreground_pgid().is_some()
         });
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(
-            !pane.is_running(),
-            "an idle login shell is not running anything"
-        );
+        // 标记打出来以后 shell 还要一会儿才回到等输入的状态，负载高时更久：轮询到连续几次
+        // 都是空闲为止，最多 5 s（之前固定等 500 ms，负载 100 多时偶尔不够）。
+        let idle_streak = std::cell::Cell::new(0);
+        wait_for("the shell to settle idle", Duration::from_secs(5), &|| {
+            if pane.is_running() {
+                idle_streak.set(0);
+            } else {
+                idle_streak.set(idle_streak.get() + 1);
+            }
+            idle_streak.get() >= 5
+        });
         assert_eq!(pane.running_process(), None);
         // 敲一条前台命令：算在跑。
         assert!(pane.commit_text("sleep 5\r"));
-        wait_for("sleep to take the foreground", &|| pane.is_running());
+        wait_for(
+            "sleep to take the foreground",
+            Duration::from_secs(15),
+            &|| pane.is_running(),
+        );
         assert_eq!(pane.running_process().as_deref(), Some("sleep"));
     }
 
@@ -979,28 +994,58 @@ mod tests {
         out
     }
 
+    /// 在每个后端上跑一遍 `body`：每个后端各自放在期限里（离屏画图等 GPU、等子进程都可能
+    /// 一直不返回），超时消息带后端名；一个后端失败了，别的照样跑完，最后一起报。
+    fn on_each_backend(body: fn(&'static str, MakeCore)) {
+        let mut failures = Vec::new();
+        for (name, make) in backends() {
+            let run = std::panic::catch_unwind(|| {
+                crate::test_util::with_deadline(name, crate::test_util::GPU_DEADLINE, move || {
+                    body(name, make)
+                })
+            });
+            if let Err(panic) = run {
+                failures.push(format!(
+                    "{name}: {}",
+                    crate::test_util::panic_message(&*panic)
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_failing_backend_does_not_stop_the_others() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        let result = std::panic::catch_unwind(|| {
+            on_each_backend(|name, _| {
+                RAN.fetch_add(1, Ordering::SeqCst);
+                assert_ne!(name, "kelp-vt", "fails on purpose");
+            })
+        });
+        let message = crate::test_util::panic_message(&*result.expect_err("kelp-vt failed"));
+        assert!(message.contains("kelp-vt: "), "{message}");
+        assert_eq!(
+            RAN.load(Ordering::SeqCst),
+            backends().len(),
+            "every backend ran"
+        );
+    }
+
     #[test]
     fn typed_keys_round_trip_through_each_backend() {
-        // 会离屏画一帧：等 GPU 可能一直不返回，放在期限里跑（见 test_util::with_deadline）。
-        crate::test_util::with_deadline(crate::test_util::GPU_DEADLINE, || {
-            for (name, make) in backends() {
-                typed_keys_round_trip(name, make);
-            }
-        });
+        on_each_backend(typed_keys_round_trip);
     }
 
     #[test]
     fn snapshot_has_new_size_right_after_resize_without_output() {
-        for (name, make) in backends() {
-            resized_snapshot(name, make);
-        }
+        on_each_backend(resized_snapshot);
     }
 
     #[test]
     fn link_lookup_follows_scrolled_content() {
-        for (name, make) in backends() {
-            link_lookup_after_scroll(name, make);
-        }
+        on_each_backend(link_lookup_after_scroll);
     }
 
     /// 端到端：按键经内核编码进 shell，shell 的输出再经内核进入快照，最后离屏画出来。
@@ -1180,10 +1225,7 @@ mod tests {
     /// 再往上滚不再要求重画。
     #[test]
     fn wheel_scrolls_back_through_real_scrollback() {
-        for (name, make) in backends() {
-            eprintln!("backend: {name}");
-            wheel_scrolls_back_through_real_scrollback_on(make);
-        }
+        on_each_backend(|_, make| wheel_scrolls_back_through_real_scrollback_on(make));
     }
 
     fn wheel_scrolls_back_through_real_scrollback_on(make: MakeCore) {
@@ -1235,10 +1277,7 @@ mod tests {
     /// 端到端：alt screen 没有 scrollback，滚动条不显示（vim、htop 里）。
     #[test]
     fn scrollbar_hides_on_the_alternate_screen() {
-        for (name, make) in backends() {
-            eprintln!("backend: {name}");
-            scrollbar_hides_on_the_alternate_screen_on(make);
-        }
+        on_each_backend(|_, make| scrollbar_hides_on_the_alternate_screen_on(make));
     }
 
     fn scrollbar_hides_on_the_alternate_screen_on(make: MakeCore) {
@@ -1276,10 +1315,7 @@ mod tests {
     /// （Cmd+C 复制的内容）。
     #[test]
     fn mouse_selection_text_matches_on_a_real_core() {
-        for (name, make) in backends() {
-            eprintln!("backend: {name}");
-            mouse_selection_text_matches_on_a_real_core_on(make);
-        }
+        on_each_backend(|_, make| mouse_selection_text_matches_on_a_real_core_on(make));
     }
 
     fn mouse_selection_text_matches_on_a_real_core_on(make: MakeCore) {
@@ -1372,10 +1408,7 @@ mod tests {
     /// 粘贴的内容可以提前结束粘贴、后面的部分被当成按键执行。
     #[test]
     fn bracketed_paste_filters_the_end_marker() {
-        for (name, make) in backends() {
-            eprintln!("backend: {name}");
-            bracketed_paste_filters_the_end_marker_on(make);
-        }
+        on_each_backend(|_, make| bracketed_paste_filters_the_end_marker_on(make));
     }
 
     fn bracketed_paste_filters_the_end_marker_on(make: MakeCore) {
@@ -1401,10 +1434,7 @@ mod tests {
     /// `oversized_resize_is_clamped_for_core_and_child_alike`）。
     #[test]
     fn oversized_resize_reaches_a_real_core_clamped() {
-        for (name, make) in backends() {
-            eprintln!("backend: {name}");
-            oversized_resize_reaches_a_real_core_clamped_on(make);
-        }
+        on_each_backend(|_, make| oversized_resize_reaches_a_real_core_clamped_on(make));
     }
 
     fn oversized_resize_reaches_a_real_core_clamped_on(make: MakeCore) {

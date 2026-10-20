@@ -351,6 +351,11 @@ cols = max(content.w / cell_w, 2)，rows = max(content.h / cell_h, 1)
 - 取舍：后台作业（`&`、Ctrl+Z 挂起的）不在前台，判为空闲，关 tab 时会收到 SIGHUP；shell 里 `exec` 成别的程序后，那个程序会被当成 shell，漏判。
 - 从 Dock 退出、关机、注销走 `applicationShouldTerminate`，由 kelp-platform 接管后再加确认。
 
+### 4.4.2 图片的限制
+
+- app 目前没有调用 `TerminalCore::set_image_policy`，各个内核用 `kelp_core::ImagePolicy::default()`：开启图片；不允许从文件（`t=f`）和共享内存（`t=s`）读图；每个终端的图片总共最多 320 MiB，和 kitty 的默认配额一样；单张图片的宽高最多 8192 像素。
+- 以后加配置项时，在创建 pane 时和配置重载时调用 `set_image_policy` 接上。
+
 ### 4.5 数据结构
 
 ```rust
