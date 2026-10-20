@@ -131,6 +131,16 @@ status = "decided"
 found_by = "M1 审查"
 
 [[divergence]]
+id = "selection-fully-pruned-reexpands"
+sequence = '双击（Word）或三击（Line）选中一段，之后输出把选区两头所在的行都从 scrollback 修剪掉'
+ghostty = "【推断，复查员读代码】选区只存两个已经扩展好的 pin，被淘汰页上的 pin 挪到新第一页的左上角，两头都挪过去以后只剩 (0,0) 一格"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp 存的是原始端点，每次按种类重新扩展：两头都夹到最早一行行首以后，Word 选区变成那一行开头的词，Line 选区变成第一个逻辑行（连同软换行接下去的行）。只有一头被修剪时，夹过去的那头再扩展还是行首，和 libghostty 一致。整个选区都被修剪掉时两边的结果都没什么用，不为它改存储方式（orchestrator 定，用户可推翻）"
+status = "decided"
+found_by = "dev/kelp-vt-selection 复查（读代码）"
+
+[[divergence]]
 id = "color-spec-formats"
 sequence = '\e]11;DarkSlateGray\a'
 ghostty = "颜色写法支持 X11 颜色名（rgb.txt，约 750 个）和 rgbi:（0–1 的小数）"

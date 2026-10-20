@@ -436,6 +436,10 @@ impl TerminalCore for Terminal {
         self.st.selection_text()
     }
 
+    fn has_selection(&self) -> bool {
+        self.st.has_selection()
+    }
+
     fn hit_test(&self, point: ViewPoint) -> HitInfo {
         self.hit(point)
     }
