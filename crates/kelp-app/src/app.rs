@@ -1371,10 +1371,10 @@ impl App {
                 let c = &w.chrome;
                 (c.placement, c.tab_strip, c.reserve_x, c.title_strip)
             }),
-            colors: self
-                .window
-                .as_ref()
-                .map_or_else(|| Theme::dark().ui, |w| w.renderer.theme().ui.clone()),
+            colors: self.window.as_ref().map_or_else(
+                || Theme::dark().ui,
+                |w| chrome_colors(&w.renderer.theme().ui, w.focused),
+            ),
         }
     }
 
@@ -2453,6 +2453,16 @@ fn titlebar(_window: &Window) -> (f32, Option<Rect>, bool) {
     (0.0, None, false)
 }
 
+/// tab 栏（和竖排时的标题条）用的颜色：窗口失焦时底色换成 `chrome_inactive_bg`，像原生
+/// 标题栏那样变淡（kelp-shell.md §8.5）。tab 的文字颜色不变。
+fn chrome_colors(ui: &UiColors, focused: bool) -> UiColors {
+    let mut colors = ui.clone();
+    if !focused {
+        colors.tab_bar_bg = ui.chrome_inactive_bg;
+    }
+    colors
+}
+
 /// winit 读到的窗口明暗。读不到时按深色处理（kelp-shell.md §8.4）。
 fn to_appearance(theme: Option<winit::window::Theme>) -> Appearance {
     match theme {
@@ -2859,6 +2869,16 @@ mod tests {
             ("Maple Mono NF CN", 15.0)
         );
         assert_eq!(render_config(&Config::default()).font.family, "Menlo");
+    }
+
+    #[test]
+    fn inactive_windows_use_the_inactive_chrome_background() {
+        let ui = Theme::light().ui;
+        assert_eq!(chrome_colors(&ui, true), ui);
+        let inactive = chrome_colors(&ui, false);
+        assert_eq!(inactive.tab_bar_bg, ui.chrome_inactive_bg);
+        assert_eq!(inactive.text, ui.text);
+        assert_eq!(inactive.tab_active_bg, ui.tab_active_bg);
     }
 
     #[test]

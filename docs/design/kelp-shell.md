@@ -404,7 +404,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 ### 8.5 标题栏和非活动窗口
 
 - 标题栏区域就是 tab 栏，画 `chrome_background`（Rust 字段 `tab_bar_bg`）。窗口失焦（`WindowEvent::Focused(false)`）时改画 `chrome_background_inactive`（新字段 `chrome_inactive_bg`，缺省时等于终端背景色）。
-- `tabbar::build` 加一个 `focused: bool` 参数。`TabBarKey` 里也要带上它，焦点变了就重建。tab 的文字颜色不变，只换背景。【推断】原生标题栏失焦时文字也会变淡，先看效果再决定要不要跟。
+- 实现：app 交给 `tabbar::build` 的颜色在失焦时把 `tab_bar_bg` 换成 `chrome_inactive_bg`（`chrome_colors`），`tabbar::build` 的签名不变。颜色本来就在 `TabBarKey` 里，焦点变了 key 跟着变，tab 栏就会重建。tab 的文字颜色不变，只换背景。【推断】原生标题栏失焦时文字也会变淡，先看效果再决定要不要跟。
 
 ### 8.6 [ui] token 和 UiColors 的对应
 
