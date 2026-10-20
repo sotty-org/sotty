@@ -712,6 +712,28 @@ fn write_char(r: &mut RowMut<'_>, x: usize, c: char, width: usize, tmpl: Cell, l
     if c == crate::graphics::placeholder::PLACEHOLDER {
         r.row.flags.insert(RowFlags::PLACEHOLDER);
     }
+    // 快路径（中日韩文本几乎都走这里）：行里没有旁表数据，要覆盖的格子左边不是宽字符的右半格、
+    // 右边也不是宽字符的左半格，就没有别的格子要清，直接写。
+    let end = x + width;
+    if !r.has_side()
+        && end <= r.cells.len()
+        && r.cells[x].wide() != Wide::SpacerTail
+        && r.cells[end - 1].wide() != Wide::Wide
+    {
+        if width == 2 {
+            r.cells[x] = tmpl.with_char(c, Wide::Wide);
+            r.cells[x + 1] = tmpl.with_char('\0', Wide::SpacerTail);
+        } else {
+            r.cells[x] = tmpl.with_char(c, Wide::Narrow);
+        }
+        r.extend_len(end);
+        if let Some(id) = link {
+            for col in x..end {
+                r.set_link(col, id);
+            }
+        }
+        return;
+    }
     clear_wide_at(r, x);
     if width == 2 {
         clear_wide_at(r, x + 1);

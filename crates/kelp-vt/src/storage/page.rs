@@ -429,7 +429,9 @@ impl RowMut<'_> {
     #[inline]
     pub(crate) fn set(&mut self, col: usize, cell: Cell) {
         let old = self.cells[col];
-        self.side.remove(self.off + col as u32, old);
+        if old.tag() == ContentTag::Grapheme || old.has_link() {
+            self.side.remove(self.off + col as u32, old);
+        }
         self.cells[col] = cell;
         if !cell.is_blank() && col >= self.row.len() {
             self.row.len = col as u16 + 1;

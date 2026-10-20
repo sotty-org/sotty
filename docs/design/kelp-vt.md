@@ -619,4 +619,11 @@ M2 的退出条件（§7）：录制会话回放和 libghostty 一致；Claude C
 
 kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处：页切换时留下的空槽位，以及 b_sgr 的样式表。M4 之前把样式 id 扩到 24 位、加大页面，争取进一步缩小差距。
 
+**c_cjk 吞吐复测**（M2 审查问题 2，vt-bench 原方法，64 MiB，5 轮 × 5 次，各引擎在每轮内交替跑）【事实】：
+- 修之前（负载约 8.6）：kelp 207、alacritty 210 MB/s（25 个样本合在一起的中位数），kelp 略低。
+- 原因：采样显示约 22% 的时间在解析器的 UTF-8 校验（上游 vte 本来就这样，alacritty 也一样付这笔开销）；约 20% 花在每格的旁表清理（`Side::remove` 没有内联）和宽字符边界检查（`clear_wide_at` 每个字调用两次）。审查时怀疑的超链接分支不是瓶颈。
+- 修法：`write_char` 加快路径。行里没有旁表数据、要覆盖的格子两边不是宽字符的另一半时，直接写格子；`RowMut::set` 先判断旧格子有没有 grapheme 或链接，有才调用 `Side::remove`。
+- 修之后（负载约 3.1）：kelp 239.5、alacritty 222.5 MB/s，5 轮里每一轮 kelp 都更快；a_ascii 是 757.7 对 272.6。最后一屏和 alacritty 逐行比对一致。
+- 【推断】解析器的 UTF-8 校验和 `print_unicode` 各解码一遍，合并起来还能再快一些，等以后需要时再做。
+
 **还没做的（P1，按计划之后补）**：DCS（XTGETTCAP、DECRQSS）、OSC 99、2031 主题变化通知、DECSLRM。
