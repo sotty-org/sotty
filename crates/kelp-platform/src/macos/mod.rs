@@ -10,7 +10,8 @@ pub use dialog::{confirm, confirm_sheet, notice};
 pub use menu::MenuBar;
 pub use view::{ViewContent, discard_marked_text, extend_view, forget_view, set_tooltip};
 pub use window::{
-    double_click_action, set_window_background, titlebar_metrics, titlebar_mouse_down,
+    double_click_action, keep_window_still_on_drag, set_window_background, titlebar_metrics,
+    titlebar_mouse_down,
 };
 
 /// 关掉 macOS 的自动窗口 tabbing。Kelp 的 tab 是自绘的；系统 tab 打开的话，Window 菜单里会多出

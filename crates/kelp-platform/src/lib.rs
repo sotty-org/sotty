@@ -16,6 +16,6 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
     MenuBar, ViewContent, confirm, confirm_sheet, disable_automatic_window_tabbing,
-    discard_marked_text, double_click_action, extend_view, forget_view, notice, set_tooltip,
-    set_window_background, titlebar_metrics, titlebar_mouse_down,
+    discard_marked_text, double_click_action, extend_view, forget_view, keep_window_still_on_drag,
+    notice, set_tooltip, set_window_background, titlebar_metrics, titlebar_mouse_down,
 };

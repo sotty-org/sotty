@@ -8,7 +8,8 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-use objc2::MainThreadMarker;
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+use objc2::{ClassType, MainThreadMarker, sel};
 use objc2_app_kit::{
     NSApplication, NSColor, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowButton,
     NSWindowStyleMask,
@@ -138,6 +139,61 @@ pub unsafe fn titlebar_mouse_down(ns_view: NonNull<c_void>) {
     } else {
         window.performWindowDragWithEvent(&event);
     }
+}
+
+/// 让窗口不再被"按住内容视图拖动"移走：给视图的类加上返回 NO 的 `mouseDownCanMoveWindow`。
+///
+/// 透明标题栏加铺满内容时，标题栏区域里按下的视图如果 `mouseDownCanMoveWindow` 为 YES，按住
+/// 拖动就由系统直接移动窗口，app 照样收到 mouseDown（所以 tab 能切换）。NSView 不透明时这个
+/// 属性默认 NO，否则 YES；winit 的视图不是不透明的，所以按住 tab 拖动时整个窗口跟着走，tab
+/// 不会重排（用户反馈）。改成 NO 以后，标题栏空白处的拖动全靠 [`titlebar_mouse_down`] 里的
+/// `performWindowDragWithEvent:` 发起，它不看这个属性（【推断】，手动验证见设计文档 §7）。
+///
+/// 方法加在视图所属的类上（winit 的 `WinitView` 自己没有实现它），这个类的所有实例都生效，
+/// 之后 [`crate::extend_view`] 换上的子类也会继承。不改 NSView 本身。类自己已经实现了这个
+/// 方法、而且返回 YES 时，返回错误，不覆盖。
+///
+/// # Safety
+///
+/// `ns_view` 必须指向一个活着的 NSView。
+pub unsafe fn keep_window_still_on_drag(ns_view: NonNull<c_void>) -> Result<(), String> {
+    if MainThreadMarker::new().is_none() {
+        return Err("keep_window_still_on_drag must run on the main thread".into());
+    }
+    // SAFETY: 调用方保证。
+    let view = unsafe { view_ref(ns_view) };
+    if !view.mouseDownCanMoveWindow() {
+        return Ok(());
+    }
+    let object: &AnyObject = view;
+    let class: &AnyClass = object.class();
+    if std::ptr::eq(class, NSView::class()) {
+        return Err("the view is a plain NSView; not changing NSView itself".into());
+    }
+    let sel = sel!(mouseDownCanMoveWindow);
+    let method = NSView::class()
+        .instance_method(sel)
+        .ok_or("NSView has no mouseDownCanMoveWindow")?;
+    // SAFETY: 签名是 `- (BOOL)mouseDownCanMoveWindow`，和 `cannot_move_window` 一致；类型编码
+    // 直接用 NSView 的。函数指针之间的 transmute 是 objc2 文档里给 Imp 的用法。
+    let added = unsafe {
+        let types = objc2::ffi::method_getTypeEncoding(method);
+        let imp: Imp = std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel) -> Bool, Imp>(
+            cannot_move_window,
+        );
+        objc2::ffi::class_addMethod(std::ptr::from_ref(class).cast_mut(), sel, imp, types)
+    };
+    if !added.as_bool() || view.mouseDownCanMoveWindow() {
+        return Err(format!(
+            "{} already decides mouseDownCanMoveWindow itself",
+            class.name().to_string_lossy()
+        ));
+    }
+    Ok(())
+}
+
+extern "C-unwind" fn cannot_move_window(_this: &AnyObject, _sel: Sel) -> Bool {
+    Bool::NO
 }
 
 fn perform(window: &NSWindow, action: DoubleClickAction) {

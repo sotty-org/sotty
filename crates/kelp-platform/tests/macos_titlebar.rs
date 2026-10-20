@@ -43,6 +43,15 @@ mod macos {
         }
     );
 
+    define_class!(
+        // SAFETY: NSView 没有子类化要求；PlainView 不实现 Drop。
+        #[unsafe(super(NSView, NSResponder, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "KelpTestPlainView"]
+        /// 和 winit 的视图一样不覆盖 isOpaque 和 mouseDownCanMoveWindow。
+        struct PlainView;
+    );
+
     /// 和 kelp-app 一样的窗口：winit 的透明标题栏加铺满内容。`fullsize` 为 false 时是标准标题栏。
     fn hidden_window(mtm: MainThreadMarker, fullsize: bool) -> Retained<NSWindow> {
         let mut mask = NSWindowStyleMask::Titled
@@ -166,6 +175,40 @@ mod macos {
         window.close();
     }
 
+    /// 按住内容视图拖动不能移动窗口（拖 tab 时窗口跟着走的缺陷）。窗口真的动不动只能手动
+    /// 验证（设计文档 §7），这里检查决定它的属性。
+    fn check_drag_by_content(mtm: MainThreadMarker) {
+        let window = hidden_window(mtm, true);
+        let frame = content(&window).frame();
+        // SAFETY: initWithFrame: 是 NSView 的指定初始化方法。
+        let plain: Retained<PlainView> =
+            unsafe { msg_send![PlainView::alloc(mtm), initWithFrame: frame] };
+        window.setContentView(Some(&plain));
+        let view = content(&window);
+        // 【事实】不透明为 NO 的视图默认可以拖动窗口，winit 的视图就是这样。
+        assert!(!view.isOpaque());
+        assert!(
+            view.mouseDownCanMoveWindow(),
+            "the default this fix relies on"
+        );
+        // SAFETY: view 活着，由 window 持有。
+        unsafe { kelp_platform::keep_window_still_on_drag(view_ptr(&view)) }.expect("patched");
+        assert!(!view.mouseDownCanMoveWindow());
+        // 再调一次什么也不做；同一个类的新实例也生效；NSView 本身不受影响。
+        unsafe { kelp_platform::keep_window_still_on_drag(view_ptr(&view)) }.expect("idempotent");
+        let other: Retained<PlainView> =
+            unsafe { msg_send![PlainView::alloc(mtm), initWithFrame: frame] };
+        assert!(!other.mouseDownCanMoveWindow());
+        let bare = NSView::new(mtm);
+        assert!(bare.mouseDownCanMoveWindow(), "NSView itself is untouched");
+        assert!(unsafe { kelp_platform::keep_window_still_on_drag(view_ptr(&bare)) }.is_err());
+        // 窗口本身照样可以移动：空白处要靠 performWindowDragWithEvent: 拖。
+        assert!(window.isMovable());
+
+        assert!(!window.isVisible());
+        window.close();
+    }
+
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("test must run on the main thread");
         let app = NSApplication::sharedApplication(mtm);
@@ -175,6 +218,7 @@ mod macos {
         check_fullsize(mtm);
         check_flipped(mtm);
         check_standard(mtm);
+        check_drag_by_content(mtm);
         println!("macos_titlebar: ok");
     }
 }

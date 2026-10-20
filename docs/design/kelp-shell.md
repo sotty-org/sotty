@@ -78,7 +78,11 @@
 
 ### 2.4 拖动和双击
 
-- 【实测】透明加铺满后，标题栏空白处的点击落在 content view，也就是 winit 视图上。系统不会再替我们拖窗口、处理双击，这件事归 Kelp 自己。
+- 【实测】透明加铺满后，标题栏空白处的点击落在 content view，也就是 winit 视图上。双击归 Kelp 自己处理。
+- 【更正】原来写的"系统不会再替我们拖窗口"不对。用户在 main 8dcd20f 上发现，按住 tab 拖动时整个窗口跟着走，tab 没有重排；app 照样收到了 mouseDown，tab 能切换。
+  - 【事实】NSView 的 `mouseDownCanMoveWindow` 在视图不透明时默认是 NO，否则是 YES。winit 的视图没有覆盖 `isOpaque`，也没有覆盖 `mouseDownCanMoveWindow`（winit 0.30.13 的 `view.rs`），所以这个值是 YES。进程内测试 `macos_titlebar` 用一个同样不覆盖这两个方法的视图确认过默认值。
+  - 【推断】标题栏区域里，按下的视图如果允许拖动，系统就直接拖动窗口，不经过 app。没有直接证据，只是现象和这个解释一致。
+  - 做法：`kelp_platform::keep_window_still_on_drag` 给 winit 的视图类加一个返回 NO 的 `mouseDownCanMoveWindow`，在窗口创建时调用。这样标题栏空白处的拖动全部由下面的 `titlebar_mouse_down` 发起。不改用 `setMovable(false)`，因为还没确认它会不会连 `performWindowDragWithEvent:` 一起禁掉。手动验证见 §7 第 10 项。
 - **拖动区**：tab 栏和标题条（§4）里，不落在 tab、关闭按钮、加号上的位置。命中测试由 `chrome.rs` 和 `tabbar::hit` 给出（纯函数）。
 - **按下时的处理（方案 1，先实现）**：app 收到左键按下，如果落在拖动区，就调 `kelp_platform::titlebar_mouse_down(ns_view)`。这个函数读当前的 NSEvent，**先判断双击，再决定拖不拖**：
   - `clickCount == 2`：按系统设置执行双击动作，不拖；
@@ -345,7 +349,8 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 把第 1 个拖到第 3 个的位置：拖的过程中其他 tab 让开，松开后顺序变了，活动 tab 是被拖的那个；
    - 拖到网格上（或者竖排时拖出侧栏）：预览回到原位，松开后顺序不变；
    - 拖到一半按 Cmd+Tab 切走：回来后顺序不变，没有残留的拖动；
-   - 拖 tab 时窗口不动；在 tab 栏空白处拖动窗口、双击缩放都和以前一样。
+   - 拖 tab 时窗口不动（§2.4 的更正）。横排时拖 tab 和加号、竖排时拖侧栏里的 tab，窗口都不能跟着走；
+   - 在 tab 栏空白处、竖排时侧栏顶部和标题条上拖动窗口，都能拖；双击按系统设置缩放，和以前一样。
 
 ## 8. 主题系统
 

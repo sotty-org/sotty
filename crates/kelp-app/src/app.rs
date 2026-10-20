@@ -386,6 +386,15 @@ impl App {
         {
             use winit::platform::macos::{OptionAsAlt, WindowExtMacOS};
             window.set_option_as_alt(OptionAsAlt::OnlyLeft);
+            // 按住 tab 拖动时不能让系统把整个窗口拖走；标题栏空白处的拖动由
+            // `titlebar_press` 自己发起（kelp-shell.md §2.4）。
+            if let Ok(handle) = window.window_handle()
+                && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+                // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+                && let Err(err) = unsafe { kelp_platform::keep_window_still_on_drag(handle.ns_view) }
+            {
+                warn!("tabs may move the window when dragged: {err}");
+            }
         }
 
         // 窗口还隐藏着，先选好主题再交给渲染器，第一帧就是对的颜色（kelp-shell.md §8.4）。
