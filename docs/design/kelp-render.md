@@ -759,6 +759,13 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
 
 真实的 PTY 线程（kelp-term）加 kelp-vt 内核，子进程 `cat` 一个 256 MB 带颜色的日志文件；主线程按 120 Hz 用公平锁拿内核锁、取快照、离屏画一帧。同一次运行先跑一轮主线程不取快照的基线，比较吞吐量。
 
+下面的数字都是 release 构建、`--mb 256` 跑的（命令行默认是 64 MB，要显式传）：
+
+```
+render-bench lock --mb 256                                    # 200x50，默认 12pt，离屏 2800x1400
+render-bench lock --mb 256 --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880
+```
+
 【实测】2026-10-20，M5，接电源，负载 22–40（别的会话在编译），3 轮：
 
 | 网格 | 拿锁等待 p50 / p99 / 最大（ms） | 取快照 p50 / p99（ms） | 吞吐量 基线 / 出帧（MB/s） |
