@@ -43,14 +43,13 @@ use crate::tabs::{TabId, TabList};
 /// 按配置创建一个内核。联调期是 kelp-term 的 alacritty 后端，之后是 kelp-vt。
 pub type CoreFactory = Box<dyn Fn(&TermConfig) -> Box<dyn TerminalCore>>;
 
-/// 终端字体和留白。v1 写死，之后从配置文件读。
 /// 用户配置 → 渲染器配置。
-// TODO(kelp-render): FontConfig 有了 `fallback: Vec<String>` 以后接上 config.font.fallback。
 pub(crate) fn render_config(config: &Config) -> RenderConfig {
     RenderConfig {
         font: FontConfig {
             family: config.font.family.clone(),
             size_pt: config.font.size,
+            fallback: config.font.fallback.clone(),
             language: None,
             thicken: false,
         },

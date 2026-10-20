@@ -7,18 +7,19 @@ use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 
 use objc2_core_foundation::{
-    CFAttributedString, CFDictionary, CFIndex, CFNumber, CFRange, CFRetained, CFString, CFType,
-    CGFloat, CGPoint,
+    CFArray, CFAttributedString, CFDictionary, CFIndex, CFNumber, CFRange, CFRetained, CFString,
+    CFType, CGFloat, CGPoint,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGGlyph, CGImageAlphaInfo,
 };
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontOrientation, CTFontUIFontType, CTLine, CTLineTruncationType,
-    CTRun, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
+    CTRun, kCTFontAttributeName, kCTFontCascadeListAttribute, kCTFontTraitsAttribute,
+    kCTFontWeightTrait,
 };
 
-use super::coretext::{Face, FaceInner, PixelBox};
+use super::coretext::{DEFAULT_FAMILY, Face, FaceInner, PixelBox, load_font};
 use super::{GlyphKind, RasterOutput};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,6 +78,8 @@ struct Faces {
 
 pub struct UiTextSystem {
     mono_family: String,
+    /// 和网格同一份回退列表，作为 cascade list 放在系统 cascade 前面
+    fallback: Vec<String>,
     state: Mutex<State>,
 }
 
@@ -87,11 +90,34 @@ struct State {
 }
 
 impl UiTextSystem {
-    pub fn new(mono_family: &str) -> Arc<UiTextSystem> {
+    pub fn new(mono_family: &str, fallback: &[String]) -> Arc<UiTextSystem> {
         Arc::new(UiTextSystem {
             mono_family: mono_family.to_owned(),
+            fallback: fallback.to_vec(),
             state: Mutex::default(),
         })
+    }
+
+    /// 回退列表放在系统默认 cascade 前面。CTLine 按这个顺序给主字体缺的字找字体
+    fn with_cascade(&self, font: CFRetained<CTFont>, size: f32) -> CFRetained<CTFont> {
+        let mut list: Vec<CFRetained<CTFontDescriptor>> = self
+            .fallback
+            .iter()
+            .filter_map(|name| load_font(name, size as CGFloat))
+            .map(|f| unsafe { f.font_descriptor() })
+            .collect();
+        if list.is_empty() {
+            return font;
+        }
+        if let Some(sys) = unsafe { font.default_cascade_list_for_languages(None) } {
+            let sys: &CFArray<CTFontDescriptor> = unsafe { sys.cast_unchecked() };
+            list.extend((0..sys.len()).filter_map(|i| sys.get(i)));
+        }
+        let cascade = CFArray::from_retained_objects(&list);
+        let key: &CFString = unsafe { kCTFontCascadeListAttribute };
+        let attrs = CFDictionary::<CFString, CFType>::from_slices(&[key], &[cascade.as_ref()]);
+        let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_ref()) };
+        unsafe { font.copy_with_attributes(0.0, ptr::null(), Some(&desc)) }
     }
 
     fn base_font(
@@ -116,14 +142,11 @@ impl UiTextSystem {
                     ptr::null(),
                 )
             }),
-            UiFont::Mono => unsafe {
-                CTFont::with_name(
-                    &CFString::from_str(&self.mono_family),
-                    size as CGFloat,
-                    ptr::null(),
-                )
-            },
+            UiFont::Mono => load_font(&self.mono_family, size as CGFloat)
+                .or_else(|| load_font(DEFAULT_FAMILY, size as CGFloat))
+                .expect("没有找到 Menlo"),
         };
+        let base = self.with_cascade(base, size);
         let font = if weight == Weight::Regular {
             base
         } else {
@@ -318,7 +341,36 @@ mod tests {
     use super::*;
 
     fn sys() -> Arc<UiTextSystem> {
-        UiTextSystem::new("Menlo")
+        UiTextSystem::new("Menlo", &[])
+    }
+
+    fn faces_of(t: &UiTextSystem, text: &str) -> Vec<String> {
+        let l = t.layout(
+            text,
+            UiFont::System,
+            Weight::Regular,
+            24.0,
+            None,
+            true,
+            true,
+        );
+        let st = t.state.lock().unwrap();
+        l.glyphs
+            .iter()
+            .map(|g| st.faces.faces[g.face as usize].name().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn fallback_list_comes_before_system_cascade() {
+        let t = UiTextSystem::new("Menlo", &["Hiragino Sans".to_owned()]);
+        let faces = faces_of(&t, "a中😀");
+        assert!(faces[1].starts_with("HiraginoSans"), "{faces:?}");
+        // 系统 cascade 仍然接在后面
+        assert!(faces[2].contains("AppleColorEmoji"), "{faces:?}");
+        // 不配置时系统选的是别的字体（PingFang），说明上面是回退列表起的作用
+        let default = &faces_of(&sys(), "中")[0];
+        assert!(!default.starts_with("HiraginoSans"), "{default}");
     }
 
     #[test]
