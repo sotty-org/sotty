@@ -64,6 +64,8 @@ pub struct Pane {
     pub title: String,
     /// `title` 每改一次加 1，tab 栏据此判断要不要重建。
     pub title_generation: u64,
+    /// tab 上显示的 agent 状态，来自 `kelp agent report`（以后还有 kelp-agents 的融合结果）。
+    pub agent_status: Option<crate::tabbar::TabStatus>,
 }
 
 impl Pane {
@@ -118,10 +120,10 @@ impl Pane {
             hovered_link: None,
             title: String::new(),
             title_generation: 0,
+            agent_status: None,
         })
     }
 
-    #[expect(dead_code, reason = "IPC 服务端校验 hook 上报时用")]
     pub fn token(&self) -> &str {
         &self.token
     }

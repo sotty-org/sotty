@@ -2,6 +2,7 @@ mod app;
 mod commands;
 #[cfg(test)]
 mod fake_core;
+mod ipc;
 mod keymap;
 mod pane;
 mod sanitize;

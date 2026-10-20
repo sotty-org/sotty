@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::process::ExitStatus;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use kelp_core::{
@@ -28,10 +28,11 @@ use kelp_render::{
 };
 
 use crate::commands::{self, Action, Platform};
+use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
 use crate::status;
-use crate::tabbar::{self, Hit, TabBarModel, TabItem};
+use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabs::{TabId, TabList};
 
 /// 按配置创建一个内核。联调期是 kelp-term 的 alacritty 后端，之后是 kelp-vt。
@@ -62,6 +63,43 @@ pub enum UserEvent {
     Command(kelp_platform::CommandId, bool),
     /// 渲染器的字形 worker 光栅化完了，再画一帧。
     RenderWake,
+    /// 校验过 token 的 hook 原始事件（IPC 线程发来）。
+    AgentEvent(kelp_ipc::AgentEvent),
+    /// 校验过 token 的状态上报。
+    AgentReport(kelp_ipc::AgentReport),
+    /// `session.list`：主线程把会话列表发回给 IPC 线程。
+    SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>),
+}
+
+/// IPC 线程 → 主线程。EventLoopProxy 放在锁里，保证 Sync。
+struct ProxySink(Mutex<EventLoopProxy<UserEvent>>);
+
+impl ProxySink {
+    fn send(&self, event: UserEvent) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send_event(event)
+            .is_ok()
+    }
+}
+
+impl IpcSink for ProxySink {
+    fn agent_event(&self, event: kelp_ipc::AgentEvent) {
+        self.send(UserEvent::AgentEvent(event));
+    }
+
+    fn agent_report(&self, report: kelp_ipc::AgentReport) {
+        self.send(UserEvent::AgentReport(report));
+    }
+
+    fn session_list(&self) -> Option<Vec<kelp_ipc::SessionInfo>> {
+        let (tx, rx) = mpsc::channel();
+        if !self.send(UserEvent::SessionList(tx)) {
+            return None;
+        }
+        rx.recv_timeout(Duration::from_secs(1)).ok()
+    }
 }
 
 /// PTY 线程 → 主线程。
@@ -127,6 +165,9 @@ pub struct App {
     pressed_close: Option<TabId>,
     clipboard: Option<arboard::Clipboard>,
     clipboard_policy: ClipboardPolicy,
+    /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
+    ipc: Option<kelp_ipc::ServerHandle>,
+    tokens: Tokens,
     #[cfg(target_os = "macos")]
     menu_bar: Option<kelp_platform::MenuBar>,
 }
@@ -146,6 +187,8 @@ impl App {
             pressed_close: None,
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
+            ipc: None,
+            tokens: Tokens::default(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
         }
@@ -244,9 +287,21 @@ impl App {
                 proxy: self.proxy.clone(),
                 gate: gate.clone(),
             };
-            match Pane::spawn(core, grid, SpawnOptions::default(), gate, listener) {
+            // hook 继承 KELP_SOCKET，就知道该连哪个实例（设计草案 §2.2、§6.1）。
+            let env = self
+                .ipc
+                .as_ref()
+                .map(|h| ("KELP_SOCKET".to_owned(), h.path().display().to_string()))
+                .into_iter()
+                .collect();
+            let options = SpawnOptions {
+                env,
+                ..Default::default()
+            };
+            match Pane::spawn(core, grid, options, gate, listener) {
                 Ok(pane) => {
                     info!("pane {} started, pid {}", pane.pane_id, pane.child_pid());
+                    self.tokens.insert(&pane.pane_id, pane.token());
                     self.panes.insert(id, pane);
                 }
                 Err(err) => {
@@ -267,7 +322,9 @@ impl App {
         let previous = self.tabs.active();
         self.tabs.close(id);
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
-        self.panes.remove(&id);
+        if let Some(pane) = self.panes.remove(&id) {
+            self.tokens.remove(&pane.pane_id);
+        }
         info!("closed {id:?}, {} tabs", self.tabs.len());
         // 关掉最后一个 tab 就关窗口；v1 只有一个窗口，所以直接退出。
         if self.tabs.is_empty() {
@@ -291,8 +348,57 @@ impl App {
                 pane.focus(focused);
             }
         }
+        self.mark_active_seen();
         self.update_title();
         self.redraw();
+    }
+
+    /// 用户看到了活动 tab（切过去、或者窗口重新拿到焦点）：它的 done 不再算未读。
+    fn mark_active_seen(&mut self) {
+        let focused = self.window.as_ref().is_some_and(|w| w.focused);
+        if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id))
+            && focused
+            && pane.agent_status == Some(TabStatus::Done)
+        {
+            pane.agent_status = None;
+        }
+    }
+
+    fn handle_agent_report(&mut self, report: kelp_ipc::AgentReport) {
+        let Some(tab) = self.tabs.iter().find(|id| {
+            self.panes
+                .get(id)
+                .is_some_and(|p| p.pane_id == report.auth.pane_id)
+        }) else {
+            return;
+        };
+        let viewed =
+            self.tabs.active() == Some(tab) && self.window.as_ref().is_some_and(|w| w.focused);
+        if let Some(pane) = self.panes.get_mut(&tab) {
+            debug!("agent.report {} from pane {}", report.state, pane.pane_id);
+            pane.agent_status = ipc::report_status(&report.state, viewed);
+        }
+        self.redraw();
+    }
+
+    fn session_list(&self) -> Vec<kelp_ipc::SessionInfo> {
+        let active = self.tabs.active();
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(tab_index, id)| {
+                let pane = self.panes.get(&id)?;
+                Some(kelp_ipc::SessionInfo {
+                    pane_id: pane.pane_id.clone(),
+                    tab_index,
+                    active: active == Some(id),
+                    title: pane.title.clone(),
+                    cwd: None,
+                    pid: pane.child_pid(),
+                    exited: pane.exited.is_some(),
+                })
+            })
+            .collect()
     }
 
     fn active_pane(&self) -> Option<&Pane> {
@@ -587,6 +693,7 @@ impl App {
                         id,
                         pane.map_or(0, |p| p.title_generation),
                         pane.is_some_and(|p| p.exited.is_some()),
+                        pane.and_then(|p| p.agent_status),
                     )
                 })
                 .collect(),
@@ -612,8 +719,7 @@ impl App {
                     .unwrap_or_else(|| "Shell".to_owned());
                 TabItem {
                     title,
-                    // agent 状态等 kelp-agents 接进来以后再填。
-                    status: None,
+                    status: pane.and_then(|p| p.agent_status),
                     exited: pane.is_some_and(|p| p.exited.is_some()),
                 }
             })
@@ -780,6 +886,16 @@ impl ApplicationHandler<UserEvent> for App {
                     let _ = proxy.send_event(UserEvent::Command(id, repeat));
                 });
         }
+        match ipc::start(
+            self.tokens.clone(),
+            ProxySink(Mutex::new(self.proxy.clone())),
+        ) {
+            Ok(handle) => {
+                info!("listening on {}", handle.path().display());
+                self.ipc = Some(handle);
+            }
+            Err(err) => warn!("agent integration is off, could not start the socket: {err}"),
+        }
         if self.core_factory.is_none() {
             warn!("no terminal backend available, tabs will not run a shell");
         }
@@ -814,6 +930,15 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::RenderWake => self.redraw(),
+            UserEvent::AgentReport(report) => self.handle_agent_report(report),
+            // 原始 hook 事件的解析和状态融合是 kelp-agents 的事，接进来之前只记日志。
+            UserEvent::AgentEvent(event) => debug!(
+                "agent.event {} {} from pane {}",
+                event.agent, event.event, event.auth.pane_id
+            ),
+            UserEvent::SessionList(reply) => {
+                let _ = reply.send(self.session_list());
+            }
         }
     }
 
@@ -872,6 +997,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
                 if let Some(pane) = self.active_pane() {
                     pane.focus(focused);
+                }
+                if focused {
+                    self.mark_active_seen();
                 }
             }
             WindowEvent::Occluded(occluded) => {
@@ -1025,7 +1153,7 @@ impl FrameRetry {
 /// tab 栏上次构建时的输入，变了才重建。
 #[derive(Debug, PartialEq)]
 struct TabBarKey {
-    tabs: Vec<(TabId, u64, bool)>,
+    tabs: Vec<(TabId, u64, bool, Option<TabStatus>)>,
     active: usize,
     hovered: Option<Hit>,
     width: f32,

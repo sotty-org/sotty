@@ -37,7 +37,6 @@ const ERROR: Rgba = Rgba::rgb(235, 100, 90);
 
 /// tab 上显示的 agent 状态（设计草案 §6.4）。idle 和已读的 done 不显示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "kelp-agents 接入后由它产生"))]
 pub enum TabStatus {
     Working,
     /// 等权限、等输入、等登录；Codex 的 blocked 不带原因，也算这一种。
