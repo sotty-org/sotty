@@ -336,7 +336,14 @@ cols = max(content.w / cell_w, 2)，rows = max(content.h / cell_h, 1)
 - 视口偏移（`display_offset`）放在内核，原因同选区。app 调用 `core.scroll_viewport(Scroll::Lines(n) | PageUp | PageDown | Top | Bottom)`。
 - 回到底部的时机：用户按键（交给内核编码的那类）、粘贴、IME 提交。滚动到上面时**有新输出不跳回底部**（alacritty 的默认行为）。
 - scrollback 上限由内核配置。【事实】libghostty 只有按字节限制才快（handoff.md §4）。建议 kelp-vt 也按字节计，app 默认给 10 MiB，具体数值和开发人员 1 商量。
-- v1 没有滚动条和搜索，内核接口给搜索留好位置就行。
+- 滚动条：浮层式，和 macOS 默认的一样（`crates/kelp-app/src/scrollbar.rs`）。
+  - 平时隐藏；视口偏移变化（滚轮、触控板、翻页、拖动）后在 pane 右边缘显示一条细滑块，停下 1 秒后直接消失，不做淡出动画，所以空闲时只多一次定时唤醒。
+  - 指针移到右边缘 14 pt 以内时显示并变粗（6 pt → 10 pt），可以拖动滑块；点滑块以外的轨道翻一页，对应 macOS"点按滚动条时：跳到下一页"这个系统默认选项。
+  - 画在网格上面，不占列宽。数据来自快照的 `viewport.display_offset` 和 `history`，history 为 0（alt screen、还没有 scrollback）时不显示。
+  - 在滚动条上按下不开始选区，也不上报给程序：命中判断放在 `mouse::Pointer` 前面。
+  - 颜色从主题的 `text_dim` 加透明度推导，没有新增主题键。
+  - 【推断】往上翻看时如果还有新输出，内核为了保持画面不动会增加偏移，滚动条也会因此显示。
+- v1 没有搜索，内核接口给搜索留好位置就行。
 
 ### 4.5 数据结构
 

@@ -211,6 +211,8 @@ struct WindowState {
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
     status_ui: UiList,
     status: Option<(Option<String>, Rect, UiColors)>,
+    /// 浮层滚动条的绘制命令（每帧按状态重建，命令只有一两条）。
+    scroll_ui: UiList,
 }
 
 pub struct App {
@@ -248,6 +250,10 @@ pub struct App {
     mouse: crate::mouse::Pointer,
     /// 拖选区到网格外时，下一次自动滚动的时间。
     autoscroll_at: Option<Instant>,
+    /// 浮层滚动条的显示状态（悬停、拖动、滚动后显示到什么时候）。
+    scrollbar: crate::scrollbar::Scrollbar,
+    /// 上一帧画的是哪个 tab、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
+    scroll_seen: Option<(TabId, usize)>,
     /// 在等确认的那次粘贴，和给下一次编的号。
     pending_paste: Option<PendingPaste>,
     next_paste_id: u64,
@@ -333,6 +339,8 @@ impl App {
             pixel_scroll: Default::default(),
             mouse: Default::default(),
             autoscroll_at: None,
+            scrollbar: Default::default(),
+            scroll_seen: None,
             pending_paste: None,
             next_paste_id: 0,
             tokens: Tokens::default(),
@@ -391,6 +399,7 @@ impl App {
         let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
+        let scroll_ui = UiList::new(renderer.text_measurer());
         self.report_config_problems(&window, renderer.missing_fonts());
 
         info!(
@@ -415,6 +424,7 @@ impl App {
             tooltip: None,
             status_ui,
             status: None,
+            scroll_ui,
         });
         Ok(())
     }
@@ -617,6 +627,7 @@ impl App {
             self.agent_wake_at,
             self.autoscroll_at,
             self.reload_debounce.due(),
+            self.scrollbar.hide_at(),
         ]
         .into_iter()
         .flatten()
@@ -1226,12 +1237,40 @@ impl App {
             w.status = Some(status);
         }
 
+        let colors = w.renderer.theme().ui.clone();
+        let now = Instant::now();
+        let active = self.tabs.active();
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
         if let Some(pane) = pane.as_deref_mut() {
             pane.draw(&mut frame, w.chrome.grid);
         }
+        // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
+        let scrollbar = pane.as_deref().and_then(|pane| {
+            let viewport = pane.snapshot.viewport;
+            let seen = active.map(|tab| (tab, viewport.display_offset));
+            if let (Some((tab, before)), Some((now_tab, offset))) = (self.scroll_seen, seen)
+                && tab == now_tab
+                && before != offset
+            {
+                self.scrollbar.scrolled(now);
+            }
+            self.scroll_seen = seen;
+            self.scrollbar
+                .visible(now)
+                .then(|| {
+                    crate::scrollbar::geometry(
+                        grid_rect,
+                        viewport,
+                        pane.snapshot.rows_count,
+                        self.scrollbar.thick(),
+                    )
+                })
+                .flatten()
+        });
+        crate::scrollbar::build(&mut w.scroll_ui, scrollbar, self.scrollbar.thick(), &colors);
         // 画在网格之上。
+        frame.ui(&mut w.scroll_ui);
         frame.ui(&mut w.status_ui);
         let outcome = frame.present();
         if let FrameOutcome::Skipped(reason) = outcome {
@@ -1332,7 +1371,7 @@ impl App {
         let link = if in_bar { None } else { self.link_under(pos) };
         self.set_hover(link);
         // 正在拖选区时，指针跑到 tab 栏上也要跟着（往上自动滚动）。
-        if !in_bar || self.mouse.selecting() {
+        if !in_bar || self.mouse.selecting() || self.scrollbar.drag.is_some() {
             self.grid_move(pos);
         }
     }
@@ -1583,6 +1622,9 @@ impl App {
         if self.in_chrome(pos) {
             return;
         }
+        if self.scrollbar_press(pos) {
+            return;
+        }
         let Some((point, pixel, _, _)) = self.grid_point(pos) else {
             return;
         };
@@ -1599,6 +1641,10 @@ impl App {
     }
 
     fn grid_release(&mut self, button: kelp_core::MouseButton) {
+        if self.scrollbar.drag.take().is_some() {
+            self.redraw();
+            return;
+        }
         let outs = self.mouse.release(button);
         self.autoscroll_at = None;
         // 先 CursorLeft 再松开时没有指针位置：报在最后按下或移动到的格子上。
@@ -1609,6 +1655,87 @@ impl App {
         if let Some((point, pixel)) = at {
             self.apply_mouse(&outs, point, pixel);
         }
+    }
+
+    /// 活动 pane 的网格区域（逻辑 pt）、指针的逻辑坐标、视口和行数：滚动条要的输入。
+    fn scrollbar_input(
+        &self,
+        pos: (f64, f64),
+    ) -> Option<(Rect, (f32, f32), kelp_core::Viewport, u16)> {
+        let w = self.window.as_ref()?;
+        let pane = self.active_pane()?;
+        Some((
+            w.chrome.grid,
+            Self::logical(w, pos),
+            pane.snapshot.viewport,
+            pane.snapshot.rows_count,
+        ))
+    }
+
+    /// 在滚动条上按下：按在滑块上开始拖，按在轨道上翻一页。按在滚动条上的不开始选区、
+    /// 也不上报给程序（返回 true 表示这次按下归滚动条）。
+    fn scrollbar_press(&mut self, pos: (f64, f64)) -> bool {
+        let Some((area, (x, y), viewport, rows)) = self.scrollbar_input(pos) else {
+            return false;
+        };
+        let Some(hit) = crate::scrollbar::hit(area, viewport, rows, x, y) else {
+            return false;
+        };
+        match crate::scrollbar::page(hit) {
+            Some(scroll) => {
+                if let Some(pane) = self.active_pane() {
+                    pane.core().lock().scroll_viewport(scroll);
+                }
+                self.scrollbar.scrolled(Instant::now());
+            }
+            None => {
+                if let crate::scrollbar::Hit::Thumb { grab } = hit {
+                    self.scrollbar.drag = Some(grab);
+                }
+            }
+        }
+        self.redraw();
+        true
+    }
+
+    /// 指针移动：拖着滑块时滚视口；否则更新"指针在滚动条热区里"（显示、变粗）。返回 true
+    /// 表示这次移动归滚动条，不交给选区和上报。
+    fn scrollbar_move(&mut self, pos: (f64, f64)) -> bool {
+        if let Some(grab) = self.scrollbar.drag {
+            let Some(tab) = self.tabs.active() else {
+                return true;
+            };
+            let Some(w) = self.window.as_ref() else {
+                return true;
+            };
+            let area = w.chrome.grid;
+            let (_, y) = Self::logical(w, pos);
+            let Some(pane) = self.panes.get_mut(&tab) else {
+                return true;
+            };
+            // 快照只在画的时候刷新；两帧之间可能来好几次移动，按最新的视口算差值。
+            let snap = pane.refresh_snapshot();
+            let (viewport, rows) = (snap.viewport, snap.rows_count);
+            let lines = crate::scrollbar::drag_lines(area, viewport, rows, grab, y);
+            if lines != 0 {
+                pane.core()
+                    .lock()
+                    .scroll_viewport(ViewportScroll::Lines(lines));
+                self.redraw();
+            }
+            return true;
+        }
+        let hover = !self.mouse.selecting()
+            && self
+                .scrollbar_input(pos)
+                .is_some_and(|(area, (x, y), viewport, rows)| {
+                    viewport.history > 0 && rows > 0 && crate::scrollbar::in_hot_zone(area, x, y)
+                });
+        if hover != self.scrollbar.hover {
+            self.scrollbar.hover = hover;
+            self.redraw();
+        }
+        hover
     }
 
     /// `mouse::Pointer` 记下的最后一个格子，和它左上角相对网格的物理像素。
@@ -1626,6 +1753,7 @@ impl App {
     /// 补发还按着的键的 Release（`tab` 是 None 时那个 pane 已经不在了，不用发）。
     fn end_mouse_gesture(&mut self, tab: Option<TabId>) {
         self.autoscroll_at = None;
+        self.scrollbar.drag = None;
         let outs = self.mouse.cancel();
         if outs.is_empty() {
             return;
@@ -1641,6 +1769,9 @@ impl App {
 
     /// 指针移动（在网格上，或者正拖着选区出了网格）。
     fn grid_move(&mut self, pos: (f64, f64)) {
+        if self.scrollbar_move(pos) {
+            return;
+        }
         let Some((point, pixel, y, height)) = self.grid_point(pos) else {
             return;
         };
@@ -1878,6 +2009,10 @@ impl ApplicationHandler<UserEvent> for App {
         if self.autoscroll_at.is_some_and(|t| t <= now) {
             self.autoscroll(now);
         }
+        // 滚动停下一秒：藏起滚动条（重画一次，之后不再定时）。
+        if self.scrollbar.expire(now) {
+            self.redraw();
+        }
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
         if self.reload_debounce.take_due(now) {
             self.reload_config(false);
@@ -1978,6 +2113,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorLeft { .. } => {
                 self.pointer = None;
                 self.set_hover(None);
+                if std::mem::take(&mut self.scrollbar.hover) {
+                    self.redraw();
+                }
                 if let Some(w) = &mut self.window
                     && w.tab_hover.take().is_some()
                 {

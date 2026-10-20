@@ -12,6 +12,7 @@ mod pane;
 mod probe;
 mod reload;
 mod sanitize;
+mod scrollbar;
 mod status;
 mod tabbar;
 mod tabs;
