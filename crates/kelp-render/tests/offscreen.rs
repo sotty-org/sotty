@@ -262,3 +262,192 @@ fn hovered_hyperlink_is_underlined() {
     let (w, px) = s.frame();
     assert_eq!(underline_px(&s, w, &px, 3), p.bg);
 }
+
+#[test]
+fn preedit_overlays_cursor_row_and_reports_ime_area() {
+    use kelp_render::Preedit;
+    use kelp_render::ui::Rect;
+    let mut s = scene();
+    s.feed("$ ");
+    let p = Palette::xterm();
+    s.frame();
+    // "zhong" 5 格 + "文" 2 格，插入点在末尾
+    s.pane.set_preedit(Some(Preedit {
+        text: "zhong文".into(),
+        cursor: Some((8, 8)),
+    }));
+    let (w, px) = s.frame();
+    save("preedit.png", w, &px);
+    for col in 2..9 {
+        assert!(
+            s.ink(w, &px, 0, col, p.bg) > 0,
+            "第 {col} 列应当有预编辑文字"
+        );
+    }
+    // 下划线画在预编辑下面
+    let pad = (PAD * 2.0) as u32;
+    let under = |col: u16| {
+        let x = pad + col as u32 * s.m.cell_w as u32 + 2;
+        let y = pad + s.m.underline_pos as u32;
+        let i = ((y * w + x) * 4) as usize;
+        Rgb::new(px[i], px[i + 1], px[i + 2])
+    };
+    assert_eq!(under(2), p.fg);
+    assert_eq!(under(12), p.bg);
+    // 插入点竖线在第 9 列左边缘；原来的 block 光标不画
+    let caret = {
+        let x = pad + 9 * s.m.cell_w as u32;
+        let y = pad + s.m.cell_h as u32 / 2;
+        let i = ((y * w + x) * 4) as usize;
+        Rgb::new(px[i], px[i + 1], px[i + 2])
+    };
+    assert_eq!(caret, p.fg);
+    // 候选窗对齐插入点：逻辑像素
+    let area = s.renderer.ime_cursor_area(&s.pane);
+    let expect_x = (pad as f32 + 9.0 * s.m.cell_w as f32) / 2.0;
+    assert_eq!(
+        area,
+        Rect::new(
+            expect_x,
+            PAD,
+            s.m.cell_w as f32 / 2.0,
+            s.m.cell_h as f32 / 2.0
+        )
+    );
+
+    // 结束预编辑：恢复原状，光标回到第 2 列
+    s.pane.set_preedit(None);
+    let (w, px) = s.frame();
+    assert_eq!(s.ink(w, &px, 0, 4, p.bg), 0);
+    assert_eq!(s.cell_px(w, &px, 0, 2), p.fg, "block 光标回来了");
+    let area = s.renderer.ime_cursor_area(&s.pane);
+    assert_eq!(area.x, (pad as f32 + 2.0 * s.m.cell_w as f32) / 2.0);
+}
+
+#[test]
+fn ime_area_follows_grid_rect_offset() {
+    use kelp_render::Preedit;
+    use kelp_render::ui::Rect;
+    let mut s = scene();
+    s.feed("ab");
+    s.pane.set_preedit(Some(Preedit {
+        text: "x".into(),
+        cursor: Some((1, 1)),
+    }));
+    let rect = Rect::new(10.0, 30.0, 300.0, 100.0);
+    s.term.snapshot(&mut s.snap);
+    let mut f = s.renderer.begin_frame();
+    f.pane(&mut s.pane, &mut s.snap, rect);
+    f.present();
+    let area = s.renderer.ime_cursor_area(&s.pane);
+    let cw = s.m.cell_w as f32 / 2.0;
+    assert_eq!(area.x, 10.0 + PAD + 3.0 * cw, "插入点在 'abx' 之后");
+    assert_eq!(area.y, 30.0 + PAD);
+}
+
+#[test]
+fn box_drawing_connects_across_cells_and_underline_styles_render() {
+    let mut s = scene();
+    s.feed("┌──┬──┐ ╭─╮ ▀▄█▒ ⣿⠋ \u{e0b0}\u{e0b2}\r\n│  │  │ ╰─╯\r\n└──┴──┘\r\n");
+    s.feed("\x1b[4:1msingle\x1b[0m \x1b[4:2mdouble\x1b[0m \x1b[4:3mcurly\x1b[0m \x1b[4:4mdotted\x1b[0m \x1b[4:5mdashed\x1b[0m");
+    let (w, px) = s.frame();
+    save("sprites.png", w, &px);
+    let p = Palette::xterm();
+    let pad = (PAD * 2.0) as u32;
+    let lit = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        Rgb::new(px[i], px[i + 1], px[i + 2]) != p.bg
+    };
+    let (cw, ch) = (s.m.cell_w as u32, s.m.cell_h as u32);
+    // 第 0 行的横线从第 0 格中线一直连到第 6 格中线，中间没有断点
+    let y = pad
+        + (0..ch)
+            .find(|&dy| lit(pad + cw + cw / 2, pad + dy))
+            .expect("横线没画出来");
+    for x in pad + cw / 2..pad + 6 * cw + cw / 2 {
+        assert!(lit(x, y), "横线在 x = {x} 断开");
+    }
+    // 第 0 列的竖线从第 0 行中间连到第 2 行中间
+    let x = pad
+        + (0..cw)
+            .find(|&dx| lit(pad + dx, pad + ch + ch / 2))
+            .expect("竖线没画出来");
+    for y in pad + ch / 2..pad + 2 * ch + ch / 2 {
+        assert!(lit(x, y), "竖线在 y = {y} 断开");
+    }
+    // 五种下划线都画在第 3 行文字下方
+    for (start, word) in [
+        (0, "single"),
+        (7, "double"),
+        (14, "curly"),
+        (20, "dotted"),
+        (27, "dashed"),
+    ] {
+        let under = Rect {
+            row: 3,
+            col: start,
+            len: word.len() as u16,
+        };
+        assert!(
+            s.ink_below_baseline(w, &px, under, p.bg) > 0,
+            "{word} 的下划线没画出来"
+        );
+    }
+}
+
+struct Rect {
+    row: u16,
+    col: u16,
+    len: u16,
+}
+
+impl Scene {
+    /// 基线以下（下划线区域）和背景不同的像素数
+    fn ink_below_baseline(&self, w: u32, px: &[u8], r: Rect, bg: Rgb) -> usize {
+        let pad = (PAD * 2.0) as u32;
+        let (cw, ch) = (self.m.cell_w as u32, self.m.cell_h as u32);
+        let y0 = pad + r.row as u32 * ch + self.m.baseline as u32 + 1;
+        let y1 = pad + (r.row as u32 + 1) * ch;
+        let x0 = pad + r.col as u32 * cw;
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x0 + r.len as u32 * cw {
+                let i = ((y * w + x) * 4) as usize;
+                if Rgb::new(px[i], px[i + 1], px[i + 2]) != bg {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+}
+
+/// 复查 #1：别的行有 damage 时，预编辑的插入点和候选窗位置不能跳回终端光标
+#[test]
+fn preedit_caret_stays_when_other_rows_change() {
+    use kelp_render::Preedit;
+    let mut s = scene();
+    s.feed("$ ");
+    s.frame();
+    s.pane.set_preedit(Some(Preedit {
+        text: "zhongwen".into(),
+        cursor: Some((8, 8)),
+    }));
+    s.frame();
+    let before = s.renderer.ime_cursor_area(&s.pane);
+    // 只让第 3 行变化（光标先移过去写字再回来，模拟 spinner 行刷新）
+    s.feed("\x1b7\x1b[4;1H|spinner|\x1b8");
+    let (w, px) = s.frame();
+    let after = s.renderer.ime_cursor_area(&s.pane);
+    assert_eq!(before, after, "候选窗位置跳了");
+    // 插入点竖线仍在预编辑末尾（第 10 列左边缘）
+    let pad = (PAD * 2.0) as u32;
+    let x = pad + 10 * s.m.cell_w as u32;
+    let y = pad + s.m.cell_h as u32 / 2;
+    let i = ((y * w + x) * 4) as usize;
+    assert_eq!(
+        Rgb::new(px[i], px[i + 1], px[i + 2]),
+        Palette::xterm().fg,
+        "插入点竖线不在预编辑末尾"
+    );
+}

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::atlas::{AllocEvent, AtlasTexture, PageAllocator, Placement, Uploads};
 use crate::font::{FontBackend, GlyphKind, RasterOutput, Style};
+use crate::sprite::{self, Special};
 
 pub use worker::Waker;
 use worker::{Job, Workers};
@@ -41,6 +42,8 @@ impl Hasher for FxHasher {
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 const CLUSTER_BIT: u32 = 1 << 31;
+/// 不对应码点的特殊字形（下划线、占位块），由 sprite 绘制
+const SPECIAL_BIT: u32 = 1 << 30;
 
 /// 字形的缓存键：文本（单个 char，或 intern 过的多码点 cluster）+ 样式 + 占几格
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,6 +81,10 @@ pub enum Lookup {
     Pending,
 }
 
+/// 本帧图集放不下
+#[derive(Debug)]
+pub struct NoRoom;
+
 enum Placed {
     Ready(AtlasGlyph),
     Empty,
@@ -110,6 +117,8 @@ pub struct GlyphConfig {
     pub sync_budget: Duration,
     /// 每帧排空 worker 结果时最多攒多少上传字节
     pub drain_budget_bytes: usize,
+    /// 框线、块元素、盲文、powerline 由程序绘制（§5.4）；关掉后用字体里的字形
+    pub procedural: bool,
 }
 
 impl Default for GlyphConfig {
@@ -123,6 +132,7 @@ impl Default for GlyphConfig {
             workers: 2,
             sync_budget: Duration::from_millis(1),
             drain_budget_bytes: 4 << 20,
+            procedural: true,
         }
     }
 }
@@ -164,6 +174,11 @@ pub struct Glyphs<B: FontBackend> {
     workers: Workers<B>,
     /// 已经交给 worker、结果还没取回的数量
     in_flight: usize,
+    /// 每淘汰一页加 1。PaneView 和 UI 缓存记下见过的值，对不上就整份重建（审查 #1）
+    atlas_epoch: u64,
+    /// 每有一个 Pending 字形画好加 1，单调递增。PaneView 记下见过的值，对不上就重建画了占位的行。
+    /// 不能用"本帧有没有字形就绪"：那一帧 pane 可能没被画到（切 tab、同步输出），信号就丢了（审查 #2）
+    ready_seq: u64,
     frame: u64,
     current: GlyphFrame,
 }
@@ -172,8 +187,9 @@ impl<B: FontBackend> Glyphs<B> {
     pub fn new(device: &wgpu::Device, fonts: Arc<B>, cfg: GlyphConfig, waker: Waker) -> Self {
         let workers = Workers::new(fonts.clone(), cfg.workers, waker);
         Glyphs {
-            mask_alloc: PageAllocator::new(cfg.mask_page, cfg.mask_pages),
-            color_alloc: PageAllocator::new(cfg.color_page, cfg.color_pages),
+            // 页位掩码每种格式只有 8 位（见 `touch_pages`）
+            mask_alloc: PageAllocator::new(cfg.mask_page, cfg.mask_pages.min(8)),
+            color_alloc: PageAllocator::new(cfg.color_page, cfg.color_pages.min(8)),
             mask_tex: AtlasTexture::new(
                 device,
                 "mask atlas",
@@ -201,6 +217,8 @@ impl<B: FontBackend> Glyphs<B> {
             deferred: Vec::new(),
             workers,
             in_flight: 0,
+            atlas_epoch: 0,
+            ready_seq: 0,
             frame: 0,
             current: GlyphFrame::default(),
         }
@@ -216,6 +234,14 @@ impl<B: FontBackend> Glyphs<B> {
 
     pub fn color_view(&self) -> &wgpu::TextureView {
         self.color_tex.view()
+    }
+
+    pub fn key_char(&self, c: char, style: Style, span: u8) -> GlyphKey {
+        GlyphKey {
+            text: c as u32,
+            style,
+            span: span.max(1),
+        }
     }
 
     pub fn key(&mut self, text: &str, style: Style, span: u8) -> GlyphKey {
@@ -235,6 +261,15 @@ impl<B: FontBackend> Glyphs<B> {
         GlyphKey {
             text: id,
             style,
+            span: span.max(1),
+        }
+    }
+
+    /// 特殊字形（下划线样式、占位块）的键
+    pub(crate) fn special_key(&self, s: Special, span: u8) -> GlyphKey {
+        GlyphKey {
+            text: SPECIAL_BIT | s.id(),
+            style: Style::REGULAR,
             span: span.max(1),
         }
     }
@@ -260,6 +295,15 @@ impl<B: FontBackend> Glyphs<B> {
         }
     }
 
+    fn remove_slot(&mut self, key: GlyphKey) {
+        match Self::ascii_index(key) {
+            Some(i) => self.ascii[i] = None,
+            None => {
+                self.map.remove(&key);
+            }
+        }
+    }
+
     fn set_slot(&mut self, key: GlyphKey, slot: Slot) {
         match Self::ascii_index(key) {
             Some(i) => self.ascii[i] = Some(slot),
@@ -275,8 +319,22 @@ impl<B: FontBackend> Glyphs<B> {
         self.frame += 1;
         self.current = GlyphFrame::default();
         self.workers.rearm();
+        // 上一帧放不下的结果只重试一次；还放不下就丢掉，等用到它的 pane 再画时重新申请。
+        // 否则一个已经不画的 pane 留下的结果会每帧和正在画的内容抢页。
         for (key, out) in std::mem::take(&mut self.deferred) {
-            self.finish(key, out);
+            match self.upload(&out) {
+                Placed::Ready(g) => {
+                    self.set_slot(key, Slot::Ready(g));
+                    self.current.newly_ready += 1;
+                    self.ready_seq += 1;
+                }
+                Placed::Empty => self.set_slot(key, Slot::Empty),
+                Placed::NoRoom => {
+                    self.remove_slot(key);
+                    // 画了占位的行下次构建时会重新申请
+                    self.ready_seq += 1;
+                }
+            }
         }
         while self.uploads.bytes() < self.cfg.drain_budget_bytes {
             let Some(done) = self.workers.try_recv() else {
@@ -301,6 +359,7 @@ impl<B: FontBackend> Glyphs<B> {
         if let Some(slot) = self.place(key, out) {
             self.set_slot(key, slot);
             self.current.newly_ready += 1;
+            self.ready_seq += 1;
         }
     }
 
@@ -326,10 +385,35 @@ impl<B: FontBackend> Glyphs<B> {
 
     #[cold]
     fn miss(&mut self, key: GlyphKey) -> Lookup {
+        // sprite 很便宜，总是同步画，不占同步预算
+        let sprite = if key.text & SPECIAL_BIT != 0 {
+            let s = Special::from_id(key.text & !SPECIAL_BIT).unwrap_or(Special::Placeholder);
+            Some(sprite::draw_special(s, key.span, &self.fonts.metrics()))
+        } else {
+            char::from_u32(key.text)
+                .filter(|&c| {
+                    self.cfg.procedural && key.text & CLUSTER_BIT == 0 && sprite::covers(c)
+                })
+                .map(|c| sprite::draw_char(c, key.span, &self.fonts.metrics()))
+        };
+        if let Some(out) = sprite {
+            return match self.place(key, out) {
+                Some(slot) => {
+                    self.set_slot(key, slot);
+                    match slot {
+                        Slot::Ready(g) => Lookup::Ready(g),
+                        Slot::Empty => Lookup::Empty,
+                        Slot::Pending => Lookup::Pending,
+                    }
+                }
+                None => Lookup::Pending,
+            };
+        }
         let text = self.text(key);
-        let resolved = self.fonts.resolve(&text, key.style);
         if self.current.sync_time < self.cfg.sync_budget {
+            // 选字也计入预算：emoji、符号这类回退一次可能要 1 ms（审查 #5）
             let t = Instant::now();
+            let resolved = self.fonts.resolve(&text, key.style);
             let out = self.fonts.rasterize(&text, &resolved, key.span);
             self.current.sync_time += t.elapsed();
             self.current.sync_rasterized += 1;
@@ -345,10 +429,11 @@ impl<B: FontBackend> Glyphs<B> {
                 None => Lookup::Pending,
             };
         }
+        // 超出预算：选字和光栅化都交给 worker，渲染线程不再调用 CoreText
         self.workers.submit(Job {
             key,
             text,
-            resolved,
+            style: key.style,
             span: key.span,
         });
         self.in_flight += 1;
@@ -390,6 +475,7 @@ impl<B: FontBackend> Glyphs<B> {
         };
         if let AllocEvent::Evicted(_) = event {
             self.current.evicted = true;
+            self.atlas_epoch += 1;
         }
         let bpp = if kind == GlyphKind::Color { 4 } else { 1 };
         self.uploads.push(
@@ -409,6 +495,26 @@ impl<B: FontBackend> Glyphs<B> {
     }
 
     /// 本帧到目前为止有没有图集页被淘汰。调用方据此重建引用旧页的实例。
+    pub fn atlas_epoch(&self) -> u64 {
+        self.atlas_epoch
+    }
+
+    pub fn ready_seq(&self) -> u64 {
+        self.ready_seq
+    }
+
+    /// 这些页本帧被引用了（位 0–7 是 mask 页，8–15 是彩色页），本帧不能被淘汰
+    pub fn touch_pages(&mut self, pages: u16) {
+        for i in 0..8u16 {
+            if pages & (1 << i) != 0 {
+                self.mask_alloc.touch(i, self.frame);
+            }
+            if pages & (1 << (8 + i)) != 0 {
+                self.color_alloc.touch(i, self.frame);
+            }
+        }
+    }
+
     pub fn evicted_this_frame(&self) -> bool {
         self.current.evicted
     }
@@ -424,12 +530,12 @@ impl<B: FontBackend> Glyphs<B> {
     }
 
     /// UI 文字的字形（按字体 id 和 glyph id 缓存，见 §7.4）。总是同步光栅化，UI 字形很少。
-    /// 本帧图集放不下时返回 None，调用方这一帧不画它。
+    /// `Ok(None)` 表示没有可见像素；`Err(NoRoom)` 表示本帧图集放不下，调用方要在下一帧重试。
     pub fn ui_glyph(
         &mut self,
         key: UiGlyphKey,
         raster: impl FnOnce() -> RasterOutput,
-    ) -> Option<AtlasGlyph> {
+    ) -> Result<Option<AtlasGlyph>, NoRoom> {
         match self.ui.get(&key) {
             Some(Slot::Ready(g)) => {
                 let g = *g;
@@ -440,22 +546,22 @@ impl<B: FontBackend> Glyphs<B> {
                 };
                 if alloc.is_valid(g.placement) {
                     alloc.touch(g.placement.page, self.frame);
-                    return Some(g);
+                    return Ok(Some(g));
                 }
             }
-            Some(Slot::Empty) => return None,
+            Some(Slot::Empty) => return Ok(None),
             _ => {}
         }
         match self.upload(&raster()) {
             Placed::Ready(g) => {
                 self.ui.insert(key, Slot::Ready(g));
-                Some(g)
+                Ok(Some(g))
             }
             Placed::Empty => {
                 self.ui.insert(key, Slot::Empty);
-                None
+                Ok(None)
             }
-            Placed::NoRoom => None,
+            Placed::NoRoom => Err(NoRoom),
         }
     }
 

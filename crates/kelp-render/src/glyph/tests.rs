@@ -251,3 +251,24 @@ fn full_atlas_grows_then_evicts_without_losing_glyphs() {
     assert_ne!(again.placement.generation, old.placement.generation);
     assert!(f.coverage(again) > 10_000);
 }
+
+/// 审查 #5：选字（resolve）不能在渲染线程上无限制地跑。一屏 700 个不同的 emoji，
+/// 审查时首帧 115 ms；现在超出 1 ms 预算的部分连选字一起交给 worker
+#[test]
+fn resolve_counts_against_sync_budget() {
+    let mut f = fixture(GlyphConfig::default());
+    let emoji: Vec<String> = (0x1F300u32..0x1F300 + 700)
+        .filter_map(char::from_u32)
+        .map(String::from)
+        .collect();
+    let t = Instant::now();
+    let frame = f.frame(|g| {
+        for e in &emoji {
+            let k = g.key(e, Style::REGULAR, 2);
+            g.get(k);
+        }
+    });
+    let took = t.elapsed();
+    assert!(frame.submitted > 600, "大部分应当交给 worker: {frame:?}");
+    assert!(took < Duration::from_millis(40), "首帧主线程用了 {took:?}");
+}

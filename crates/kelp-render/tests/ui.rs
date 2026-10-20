@@ -210,11 +210,21 @@ fn tab_bar_golden() {
     let titles = tab_bar(&mut ui);
 
     let now = Instant::now();
-    t.snapshot(&mut snap);
-    let mut frame = r.begin_frame_at(now);
-    frame.pane(&mut pane, &mut snap, grid_rect);
-    frame.ui(&mut ui);
-    assert!(matches!(frame.present(), FrameOutcome::Presented(_)));
+    // 冷字形可能先交给 worker：一直出帧直到画完
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        t.snapshot(&mut snap);
+        let mut frame = r.begin_frame_at(now);
+        frame.pane(&mut pane, &mut snap, grid_rect);
+        frame.ui(&mut ui);
+        match frame.present() {
+            FrameOutcome::Presented(_) => break,
+            FrameOutcome::NeedsRedraw(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            other => panic!("没有画完: {other:?}"),
+        }
+    }
     let (_, _, img) = r.read_offscreen().unwrap();
     save("tab_bar.png", &img);
 
@@ -343,4 +353,27 @@ fn dropped_frame_keeps_absorbed_update() {
     assert_ne!(img, empty, "drop 掉的那一帧的更新丢了");
     let line = Rect::new(4.0, 4.0, 40.0, 12.0);
     assert!(ink(&img, line, Rgba::rgb(0, 0, 0)) > 50);
+}
+
+/// tab 栏审查：过期的 deadline 和被遮挡时，next_wakeup 都要返回 None，否则 WaitUntil 空转
+#[test]
+fn next_wakeup_is_none_when_expired_or_occluded() {
+    let mut r = renderer();
+    let mut ui = UiList::new(r.text_measurer());
+    ui.animated()
+        .icon(Rect::new(0.0, 0.0, 12.0, 12.0), Icon::Spinner, ACCENT);
+    let mut f = r.begin_frame();
+    f.ui(&mut ui);
+    f.present();
+    assert!(r.next_wakeup().is_some());
+    r.set_occluded(true);
+    assert!(r.next_wakeup().is_none(), "被遮挡时不应唤醒");
+    r.set_occluded(false);
+    assert!(r.next_wakeup().is_some());
+    // 出帧之后 app 一直没来重画（比如它在等别的事件）：1/8 秒后 deadline 就过期了
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        r.next_wakeup().is_none(),
+        "过期的 deadline 不能交给 WaitUntil"
+    );
 }
