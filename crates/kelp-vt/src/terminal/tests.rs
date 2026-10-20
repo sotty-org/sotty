@@ -2132,3 +2132,21 @@ fn alt_screen_selection_does_not_reach_scrolled_off_rows() {
     assert_eq!(t.selection_text().as_deref(), Some("b"));
     assert_eq!(t.history(), 0);
 }
+
+/// alt screen 上的图片要整张滚出屏幕才删，还在屏幕上的下半截照画（差异清单 alt-image-scrolled-off）。
+#[test]
+fn alt_screen_image_stays_until_fully_scrolled_off() {
+    let mut t = term();
+    // 1×54 像素，每格 9×18：占 1 列 3 行，锚在第 0 行。
+    t.advance(b"\x1b[?1049h\x1b[H", Instant::now());
+    replies(&mut t, &apc("a=T,f=32,s=1,v=54,i=9,C=1,q=2", &[1; 216]));
+    let rows = |t: &mut Terminal| snap(t).images.iter().map(|p| p.row).collect::<Vec<_>>();
+    assert_eq!(rows(&mut t), [0]);
+    t.advance(b"\x1b[5;1H\n", Instant::now());
+    assert_eq!(rows(&mut t), [-1], "滚出 1 行，下面 2 行还在屏幕上");
+    t.advance(b"\n", Instant::now());
+    assert_eq!(rows(&mut t), [-2]);
+    t.advance(b"\n", Instant::now());
+    assert!(rows(&mut t).is_empty(), "整张滚出去了");
+    assert!(t.kitty_placements().is_empty());
+}

@@ -131,6 +131,16 @@ status = "decided"
 found_by = "M2 审查（kitty graphics 的 O(n²)）"
 
 [[divergence]]
+id = "alt-image-scrolled-off"
+sequence = 'alt screen 上在第 0 行摆一张占 3 行的图（C=1），光标到最后一行，再换行 1、2、3 次'
+ghostty = "【事实，difftest 实测，20x6、每格 8×16】锚点所在的行滚出屏幕以后，摆放被挪到左上角 (0,0) 不动，换行 3 次之后图整个滚出去了，摆放还在 (0,0)，图片也还在"
+alacritty = "不支持 kitty 图片"
+kelp = "own"
+reason = "摆放跟着内容上移（视口行号变成 -1、-2），还在屏幕上的下半截照画；整张图都滚出屏幕（结束行 ≤ 最老一行）时在下一次修剪删掉摆放，图片数据按没有摆放的图保留。钉在左上角会把图画在不相干的内容上。主屏有 scrollback，仍按锚点修剪（锚点所在的行被修剪掉就删）。orchestrator 定，用户可推翻"
+status = "decided"
+found_by = "dev/kelp-vt-followups 复查：每滚一行就删行时，图片在第一次滚动后就没了"
+
+[[divergence]]
 id = "rep-cap"
 sequence = 'a\e[65535b'
 ghostty = "重复 65535 次（批量写入，不设上限）"

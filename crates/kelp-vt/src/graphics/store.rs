@@ -513,6 +513,16 @@ impl Placements {
         self.remove_slots(slots)
     }
 
+    /// 删掉 `alt` 屏幕上在 `row` 之前就结束（最后一行在 `row` 上面）的直接摆放。
+    pub(super) fn remove_ending_by(&mut self, alt: bool, row: u64) -> usize {
+        let slots = self.screens[usize::from(alt)]
+            .by_end
+            .range(..(row + 1, 0))
+            .map(|(_, &s)| s)
+            .collect();
+        self.remove_slots(slots)
+    }
+
     /// 删掉 `alt` 屏幕上锚点在 `to` 之前的直接摆放。用于清 scrollback 和修剪。
     pub(super) fn remove_anchored_before(&mut self, alt: bool, to: u64) -> usize {
         let slots = self.screens[usize::from(alt)]
