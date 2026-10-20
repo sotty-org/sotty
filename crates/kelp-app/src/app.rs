@@ -1627,7 +1627,6 @@ impl App {
         let active = self.tabs.active();
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
-        self.text_blinking = false;
         if let Some(pane) = pane.as_deref_mut() {
             let blink = &self.blink;
             pane.draw(
@@ -1636,8 +1635,8 @@ impl App {
                 |b| blink.on(b, now),
                 blink.text_on(now),
             );
-            self.text_blinking = pane.view.has_blinking_text();
         }
+        self.text_blinking = text_blinking(pane.as_deref());
         // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
         let scrollbar = pane.as_deref().and_then(|pane| {
             let viewport = pane.snapshot.viewport;
@@ -3359,6 +3358,12 @@ fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuAction> {
             return None;
         }
     })
+}
+
+/// 这一帧画完以后屏上有没有闪烁的字（SGR 5），决定要不要为文字闪烁定时醒来。没有活动
+/// pane 时没有。
+pub(crate) fn text_blinking(drawn: Option<&Pane>) -> bool {
+    drawn.is_some_and(|pane| pane.view.has_blinking_text())
 }
 
 /// 闪烁下一次要醒来的时刻：光标（`blinking`）和闪烁的字（`has_text`，上一帧画出来的）

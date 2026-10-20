@@ -1372,22 +1372,26 @@ mod tests {
                 Default::default(),
                 kelp_render::theme::Theme::dark().palette(),
             );
-            let gate = WakeupGate::default();
-            let (wtx, _wakeups) = mpsc::channel();
-            let (ntx, notes) = mpsc::channel();
-            let listener = Listener {
-                gate: gate.clone(),
-                wakeups: wtx,
-                notes: ntx,
+            let spawn_printing = |script: &str| {
+                let gate = WakeupGate::default();
+                let (wtx, _wakeups) = mpsc::channel();
+                let (ntx, notes) = mpsc::channel();
+                let listener = Listener {
+                    gate: gate.clone(),
+                    wakeups: wtx,
+                    notes: ntx,
+                };
+                let options = SpawnOptions {
+                    shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+                    ..Default::default()
+                };
+                let core = Box::new(kelp_vt::Terminal::new(config.clone()));
+                let pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+                wait_exit(&notes);
+                pane
             };
-            let script = "printf '\\033[5mBLINK\\033[0m plain'";
-            let options = SpawnOptions {
-                shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
-                ..Default::default()
-            };
-            let core = Box::new(kelp_vt::Terminal::new(config));
-            let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
-            wait_exit(&notes);
+            let mut pane = spawn_printing("printf '\\033[5mBLINK\\033[0m plain'");
+            let mut plain = spawn_printing("printf 'plain'");
 
             let ctx = kelp_render::GpuContext::new().unwrap();
             let mut renderer = kelp_render::Renderer::new_offscreen(
@@ -1419,6 +1423,12 @@ mod tests {
             };
             let lit = draw(&mut pane, true);
             assert!(pane.view.has_blinking_text());
+            // 复查：app 画完以后据此决定要不要为文字闪烁醒来。有闪烁字的 pane 要醒，没有的
+            // pane、没有活动 pane 都不醒（否则一直空转）。
+            assert!(crate::app::text_blinking(Some(&pane)));
+            draw(&mut plain, true);
+            assert!(!crate::app::text_blinking(Some(&plain)));
+            assert!(!crate::app::text_blinking(None));
             let hidden = draw(&mut pane, false);
             assert_ne!(lit, hidden, "the blinking text was not hidden");
             // 灭的时候字藏起来了，但还算有闪烁的字，app 才会醒来把它画亮。
