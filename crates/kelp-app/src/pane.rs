@@ -1945,7 +1945,9 @@ mod tests {
             wakeups: wtx,
             notes: ntx,
         };
-        let script = "printf '\\033[2 q'; sleep 0.3; printf '\\033[1 q'; sleep 30";
+        // 握手：先关掉闪烁并改标题，测试看到标题就知道 DECSCUSR 2 已经进了内核；等测试
+        // 发来一行，再打开闪烁。
+        let script = "printf '\\033[2 q\\033]2;steady\\007'; read x; printf '\\033[1 q'; sleep 30";
         let options = SpawnOptions {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
             ..Default::default()
@@ -1957,10 +1959,20 @@ mod tests {
             pane.core().lock().snapshot(&mut snap);
             snap.cursor.blinking
         };
-        // 先画一帧不闪的（DECSCUSR 2），再等内核收到 DECSCUSR 1，最多 10 s。
+        // 等内核收到 DECSCUSR 2（标题变了），画一帧不闪的；再让程序打开闪烁，等内核收到
+        // DECSCUSR 1。各最多 10 s。
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while pane.core().lock().title() != "steady" {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "DECSCUSR 2 never arrived"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         pane.prepare_draw(|_| true);
         assert!(!pane.cursor_blinks(), "steady at first");
+        pane.paste("go\r");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !core_blinks(&pane) {
             assert!(
                 std::time::Instant::now() < deadline,
