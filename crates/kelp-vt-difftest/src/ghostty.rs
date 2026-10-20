@@ -43,7 +43,10 @@ impl Ghostty {
         let mut t: GhosttyTerminal = ptr::null_mut();
         // SAFETY: 传入合法的输出指针；allocator 为 NULL 表示用默认分配器。
         unsafe {
-            check(ghostty_terminal_new(ptr::null(), &mut t, cols, rows), "ghostty_terminal_new");
+            check(
+                ghostty_terminal_new(ptr::null(), &mut t, cols, rows),
+                "ghostty_terminal_new",
+            );
             let set = |opt, value: Option<&usize>| {
                 let p = value.map_or(ptr::null(), |v| v as *const usize as *const c_void);
                 check(ghostty_terminal_set(t, opt, p), "ghostty_terminal_set");
@@ -84,19 +87,37 @@ impl Ghostty {
         unsafe {
             let point = GhosttyPoint {
                 tag: GHOSTTY_POINT_TAG_ACTIVE,
-                value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x, y: y as u32 } },
+                value: GhosttyPointValue {
+                    coordinate: GhosttyPointCoordinate { x, y: y as u32 },
+                },
             };
-            let mut gref = GhosttyGridRef { size: size_of::<GhosttyGridRef>(), node: ptr::null_mut(), x: 0, y: 0 };
-            check(ghostty_terminal_grid_ref(self.t, point, &mut gref), "ghostty_terminal_grid_ref");
+            let mut gref = GhosttyGridRef {
+                size: size_of::<GhosttyGridRef>(),
+                node: ptr::null_mut(),
+                x: 0,
+                y: 0,
+            };
+            check(
+                ghostty_terminal_grid_ref(self.t, point, &mut gref),
+                "ghostty_terminal_grid_ref",
+            );
 
             let mut raw: GhosttyCell = 0;
-            check(ghostty_grid_ref_cell(&gref, &mut raw), "ghostty_grid_ref_cell");
-            let cell_get = |data, out: *mut c_void| check(ghostty_cell_get(raw, data, out), "ghostty_cell_get");
+            check(
+                ghostty_grid_ref_cell(&gref, &mut raw),
+                "ghostty_grid_ref_cell",
+            );
+            let cell_get = |data, out: *mut c_void| {
+                check(ghostty_cell_get(raw, data, out), "ghostty_cell_get")
+            };
 
             let mut wide: GhosttyCellWide = 0;
             cell_get(GHOSTTY_CELL_DATA_WIDE, &mut wide as *mut _ as *mut c_void);
             let mut tag: GhosttyCellContentTag = 0;
-            cell_get(GHOSTTY_CELL_DATA_CONTENT_TAG, &mut tag as *mut _ as *mut c_void);
+            cell_get(
+                GHOSTTY_CELL_DATA_CONTENT_TAG,
+                &mut tag as *mut _ as *mut c_void,
+            );
 
             let mut cps = [0u32; 32];
             let mut n = 0usize;
@@ -108,7 +129,10 @@ impl Ghostty {
 
             let mut st: GhosttyStyle = std::mem::zeroed();
             st.size = size_of::<GhosttyStyle>();
-            check(ghostty_grid_ref_style(&gref, &mut st), "ghostty_grid_ref_style");
+            check(
+                ghostty_grid_ref_style(&gref, &mut st),
+                "ghostty_grid_ref_style",
+            );
             let mut style = Style {
                 fg: style_color(&st.fg_color),
                 bg: style_color(&st.bg_color),
@@ -139,7 +163,10 @@ impl Ghostty {
             match tag {
                 GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE => {
                     let mut i: GhosttyColorPaletteIndex = 0;
-                    cell_get(GHOSTTY_CELL_DATA_COLOR_PALETTE, &mut i as *mut _ as *mut c_void);
+                    cell_get(
+                        GHOSTTY_CELL_DATA_COLOR_PALETTE,
+                        &mut i as *mut _ as *mut c_void,
+                    );
                     style.bg = Color::Indexed(i);
                 }
                 GHOSTTY_CELL_CONTENT_BG_COLOR_RGB => {
@@ -151,10 +178,17 @@ impl Ghostty {
             }
 
             let mut row: GhosttyRow = 0;
-            check(ghostty_grid_ref_row(&gref, &mut row), "ghostty_grid_ref_row");
+            check(
+                ghostty_grid_ref_row(&gref, &mut row),
+                "ghostty_grid_ref_row",
+            );
             let mut wrap = false;
             check(
-                ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, &mut wrap as *mut bool as *mut c_void),
+                ghostty_row_get(
+                    row,
+                    GHOSTTY_ROW_DATA_WRAP,
+                    &mut wrap as *mut bool as *mut c_void,
+                ),
                 "ghostty_row_get",
             );
 
@@ -202,7 +236,12 @@ impl Reference for Ghostty {
 
     fn resize(&mut self, cols: u16, rows: u16) {
         // SAFETY: 句柄有效；像素尺寸只影响尺寸报告，给一个固定值。
-        unsafe { check(ghostty_terminal_resize(self.t, cols, rows, 8, 16), "ghostty_terminal_resize") }
+        unsafe {
+            check(
+                ghostty_terminal_resize(self.t, cols, rows, 8, 16),
+                "ghostty_terminal_resize",
+            )
+        }
     }
 
     fn dump(&mut self) -> Dump {
@@ -235,7 +274,12 @@ impl Reference for Ghostty {
         Dump {
             cols,
             rows,
-            cursor: Cursor { row: y, col: x, pending_wrap, visible },
+            cursor: Cursor {
+                row: y,
+                col: x,
+                pending_wrap,
+                visible,
+            },
             alt_screen: screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE,
             history,
             lines,

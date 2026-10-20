@@ -178,7 +178,11 @@ impl PageList {
         self.pages
             .range(first..)
             .enumerate()
-            .flat_map(move |(i, p)| p.rows[if i == 0 { skip } else { 0 }..].iter().map(move |r| (p, r)))
+            .flat_map(move |(i, p)| {
+                p.rows[if i == 0 { skip } else { 0 }..]
+                    .iter()
+                    .map(move |r| (p, r))
+            })
     }
 
     /// 改尺寸：把所有行搬进新尺寸的页（列多了补空，少了截断），活动区按底部对齐。
@@ -237,7 +241,9 @@ impl PageList {
         for (idx, (pi, r)) in all.into_iter().enumerate() {
             // 活动区必须整个落在最后一页：剩下的行（加上要补的空行）放不下时就先换页。
             let remaining = n - idx + blank_rows;
-            if page.is_full() || (remaining <= rows as usize && page.rows.len() + remaining > page.cap() as usize) {
+            if page.is_full()
+                || (remaining <= rows as usize && page.rows.len() + remaining > page.cap() as usize)
+            {
                 let bytes = page.bytes();
                 next.history_bytes += bytes;
                 next.accounted.push_back(bytes);
@@ -269,7 +275,10 @@ impl PageList {
             total += p.rows.len();
         }
         assert_eq!(total, self.total_rows, "total_rows 不对");
-        assert!(self.tail().rows.len() >= self.rows as usize, "活动区不在最后一页");
+        assert!(
+            self.tail().rows.len() >= self.rows as usize,
+            "活动区不在最后一页"
+        );
         let sum: usize = self.accounted.iter().sum();
         assert_eq!(sum, self.history_bytes, "history_bytes 不对");
     }
@@ -298,7 +307,12 @@ mod tests {
     }
 
     fn line(page: &Page, row: &Row) -> String {
-        page.cells(row).iter().map(|c| c.codepoint().unwrap_or(' ')).collect::<String>().trim_end().to_string()
+        page.cells(row)
+            .iter()
+            .map(|c| c.codepoint().unwrap_or(' '))
+            .collect::<String>()
+            .trim_end()
+            .to_string()
     }
 
     fn active(list: &PageList) -> Vec<String> {
@@ -318,13 +332,27 @@ mod tests {
         l.check();
         assert_eq!(l.pages.len(), 3);
         assert_eq!(l.history(), n);
-        assert_eq!(active(&l), [format!("{}", n - 2), format!("{}", n - 1), String::new()]);
+        assert_eq!(
+            active(&l),
+            [format!("{}", n - 2), format!("{}", n - 1), String::new()]
+        );
         // 最初的 3 个空行里，前两行成了最老的历史，第 3 行写了 "0"。
         let hist: Vec<String> = l.rows_from(0).take(4).map(|(p, r)| line(p, r)).collect();
         assert_eq!(hist, ["", "", "0", "1"]);
         let cap = l.page_cap as usize;
-        let around: Vec<String> = l.rows_from(cap - 1).take(3).map(|(p, r)| line(p, r)).collect();
-        assert_eq!(around, [format!("{}", cap - 3), format!("{}", cap - 2), format!("{}", cap - 1)]);
+        let around: Vec<String> = l
+            .rows_from(cap - 1)
+            .take(3)
+            .map(|(p, r)| line(p, r))
+            .collect();
+        assert_eq!(
+            around,
+            [
+                format!("{}", cap - 3),
+                format!("{}", cap - 2),
+                format!("{}", cap - 1)
+            ]
+        );
     }
 
     #[test]
@@ -338,7 +366,10 @@ mod tests {
         l.check();
         assert_eq!(l.pages.len(), 1, "上限 1 字节：离开末尾的页立刻被丢掉");
         assert!(l.history() < l.page_cap as usize);
-        assert_eq!(active(&l), [format!("{}", n - 2), format!("{}", n - 1), String::new()]);
+        assert_eq!(
+            active(&l),
+            [format!("{}", n - 2), format!("{}", n - 1), String::new()]
+        );
     }
 
     #[test]

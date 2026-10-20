@@ -5,38 +5,38 @@
 #[repr(u8)]
 pub(crate) enum Mode {
     // ANSI
-    Insert, // IRM 4
+    Insert,  // IRM 4
     Newline, // LNM 20
     // DEC
-    CursorKeys,       // DECCKM 1
-    Columns132,       // DECCOLM 3（P2：只记录）
-    ReverseVideo,     // DECSCNM 5
-    Origin,           // DECOM 6
-    Autowrap,         // DECAWM 7
-    MouseX10,         // 9
-    CursorBlink,      // 12
-    CursorVisible,    // DECTCEM 25
-    AltScreenLegacy,  // 47
-    KeypadNumeric,    // DECNKM 66
-    LeftRightMargins, // DECLRMM 69（P1：只记录）
-    MouseClick,       // 1000
-    MouseDrag,        // 1002
-    MouseMotion,      // 1003
-    FocusEvents,      // 1004
-    MouseUtf8,        // 1005
-    MouseSgr,         // 1006
-    AltScroll,        // 1007
-    MouseUrxvt,       // 1015
-    MouseSgrPixels,   // 1016
-    AltSendsEscape,   // 1036
-    AltScreen,        // 1047
-    SaveCursor,       // 1048
-    AltScreenSave,    // 1049
-    BracketedPaste,   // 2004
-    SyncOutput,       // 2026
-    GraphemeCluster,  // 2027
+    CursorKeys,        // DECCKM 1
+    Columns132,        // DECCOLM 3（P2：只记录）
+    ReverseVideo,      // DECSCNM 5
+    Origin,            // DECOM 6
+    Autowrap,          // DECAWM 7
+    MouseX10,          // 9
+    CursorBlink,       // 12
+    CursorVisible,     // DECTCEM 25
+    AltScreenLegacy,   // 47
+    KeypadNumeric,     // DECNKM 66
+    LeftRightMargins,  // DECLRMM 69（P1：只记录）
+    MouseClick,        // 1000
+    MouseDrag,         // 1002
+    MouseMotion,       // 1003
+    FocusEvents,       // 1004
+    MouseUtf8,         // 1005
+    MouseSgr,          // 1006
+    AltScroll,         // 1007
+    MouseUrxvt,        // 1015
+    MouseSgrPixels,    // 1016
+    AltSendsEscape,    // 1036
+    AltScreen,         // 1047
+    SaveCursor,        // 1048
+    AltScreenSave,     // 1049
+    BracketedPaste,    // 2004
+    SyncOutput,        // 2026
+    GraphemeCluster,   // 2027
     ColorSchemeReport, // 2031
-    InBandResize,     // 2048
+    InBandResize,      // 2048
 }
 
 const DEC: &[(u16, Mode)] = &[

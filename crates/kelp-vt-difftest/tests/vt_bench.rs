@@ -17,15 +17,19 @@ const CHUNK: usize = 64 * 1024;
 const WORKLOADS: &[&str] = &["a_ascii", "b_sgr", "c_cjk", "d_tui", "e_scroll", "f_sgr16"];
 
 fn data_dir() -> Option<PathBuf> {
-    let dir = std::env::var_os("KELP_VT_BENCH_DATA").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../experiments/vt-bench/data")
-    });
+    let dir = std::env::var_os("KELP_VT_BENCH_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../experiments/vt-bench/data")
+        });
     dir.join("a_ascii.vt").exists().then_some(dir)
 }
 
 fn run(make_a: impl Fn() -> Box<dyn Reference>, make_b: impl Fn() -> Box<dyn Reference>) {
     let Some(dir) = data_dir() else {
-        eprintln!("跳过：找不到 vt-bench 负载（设置 KELP_VT_BENCH_DATA，或先生成 experiments/vt-bench/data）");
+        eprintln!(
+            "跳过：找不到 vt-bench 负载（设置 KELP_VT_BENCH_DATA，或先生成 experiments/vt-bench/data）"
+        );
         return;
     };
     let mut failed = Vec::new();
@@ -36,7 +40,14 @@ fn run(make_a: impl Fn() -> Box<dyn Reference>, make_b: impl Fn() -> Box<dyn Ref
         feed_chunked(a.as_mut(), &data, CHUNK);
         feed_chunked(b.as_mut(), &data, CHUNK);
         // scrollback 的修剪粒度不同（alacritty 按行，libghostty 和 kelp 按页），行数不比。
-        let d = diff(a.as_mut(), b.as_mut(), Compare { history: false, ..Compare::default() });
+        let d = diff(
+            a.as_mut(),
+            b.as_mut(),
+            Compare {
+                history: false,
+                ..Compare::default()
+            },
+        );
         println!("{w}: {} 处差异", d.len());
         for x in d.iter().take(5) {
             println!("  {x}");

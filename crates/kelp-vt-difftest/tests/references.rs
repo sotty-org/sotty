@@ -23,15 +23,20 @@ fn references() -> Vec<Box<dyn Reference>> {
 fn chunk_boundaries_do_not_matter() {
     for (name, bytes) in CASES {
         for make in [0usize, 1] {
-            let (Some(mut whole), Some(mut split)) =
-                (references().into_iter().nth(make), references().into_iter().nth(make))
-            else {
+            let (Some(mut whole), Some(mut split)) = (
+                references().into_iter().nth(make),
+                references().into_iter().nth(make),
+            ) else {
                 continue;
             };
             whole.feed(bytes);
             feed_chunked(split.as_mut(), bytes, 1);
             let d = diff(whole.as_mut(), split.as_mut(), Compare::default());
-            assert!(d.is_empty(), "{} {name}: 按字节切块后不一致：{d:#?}", whole.name());
+            assert!(
+                d.is_empty(),
+                "{} {name}: 按字节切块后不一致：{d:#?}",
+                whole.name()
+            );
         }
     }
 }
@@ -70,7 +75,10 @@ fn report_alacritty_vs_ghostty() {
             }
         }
     }
-    println!("alacritty vs ghostty：{agree}/{} 个用例一致\n{report}", CASES.len());
+    println!(
+        "alacritty vs ghostty：{agree}/{} 个用例一致\n{report}",
+        CASES.len()
+    );
 }
 
 #[cfg(feature = "ghostty")]
@@ -95,7 +103,11 @@ fn report_resize_alacritty_vs_ghostty() {
             report.push_str(&format!("== {name}：一致\n"));
             continue;
         }
-        report.push_str(&format!("== {name}\n  alacritty:\n{}  ghostty:\n{}", indent(&a.dump()), indent(&g.dump())));
+        report.push_str(&format!(
+            "== {name}\n  alacritty:\n{}  ghostty:\n{}",
+            indent(&a.dump()),
+            indent(&g.dump())
+        ));
         for x in d1.iter().chain(&d2).take(4) {
             report.push_str(&format!("  {x}\n"));
         }
@@ -105,7 +117,14 @@ fn report_resize_alacritty_vs_ghostty() {
 
 #[cfg(feature = "ghostty")]
 fn indent(d: &kelp_vt_difftest::Dump) -> String {
-    let mut s: String = d.lines.iter().map(|l| format!("    |{}|\n", l.text())).collect();
-    s.push_str(&format!("    cursor {:?} history {}\n", d.cursor, d.history));
+    let mut s: String = d
+        .lines
+        .iter()
+        .map(|l| format!("    |{}|\n", l.text()))
+        .collect();
+    s.push_str(&format!(
+        "    cursor {:?} history {}\n",
+        d.cursor, d.history
+    ));
     s
 }

@@ -38,7 +38,11 @@ pub(crate) const MAX_STYLE_CAP: usize = u16::MAX as usize;
 
 impl StyleTable {
     pub(crate) fn new() -> Self {
-        Self { styles: Vec::new(), index: FxHashMap::default(), cap: INITIAL_STYLE_CAP }
+        Self {
+            styles: Vec::new(),
+            index: FxHashMap::default(),
+            cap: INITIAL_STYLE_CAP,
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -116,7 +120,10 @@ mod tests {
     use super::*;
 
     fn red(i: u8) -> Style {
-        Style { fg: Color::indexed(i), ..Style::default() }
+        Style {
+            fg: Color::indexed(i),
+            ..Style::default()
+        }
     }
 
     #[test]
@@ -128,11 +135,18 @@ mod tests {
         assert_eq!(t.intern(&red(1)), Some(1));
         assert_eq!(t.get(2), red(2));
         for i in 3..=INITIAL_STYLE_CAP {
-            let s = Style { bg: Color::indexed(i as u8), fg: Color::indexed((i / 256) as u8), ..Style::default() };
+            let s = Style {
+                bg: Color::indexed(i as u8),
+                fg: Color::indexed((i / 256) as u8),
+                ..Style::default()
+            };
             assert!(t.intern(&s).is_some(), "{i}");
         }
         assert_eq!(t.len(), INITIAL_STYLE_CAP);
-        let extra = Style { underline_color: Color::indexed(9), ..Style::default() };
+        let extra = Style {
+            underline_color: Color::indexed(9),
+            ..Style::default()
+        };
         assert_eq!(t.intern(&extra), None);
     }
 

@@ -57,12 +57,20 @@ pub(crate) struct State {
 impl State {
     #[inline]
     fn screen(&self) -> &Screen {
-        if self.alt_active { &self.alt } else { &self.primary }
+        if self.alt_active {
+            &self.alt
+        } else {
+            &self.primary
+        }
     }
 
     #[inline]
     fn screen_mut(&mut self) -> &mut Screen {
-        if self.alt_active { &mut self.alt } else { &mut self.primary }
+        if self.alt_active {
+            &mut self.alt
+        } else {
+            &mut self.primary
+        }
     }
 
     fn reply(&mut self, bytes: &[u8]) {
@@ -70,7 +78,8 @@ impl State {
     }
 
     fn sync_active(&self) -> bool {
-        self.sync_since.is_some_and(|t| self.now < t + self.sync_timeout)
+        self.sync_since
+            .is_some_and(|t| self.now < t + self.sync_timeout)
     }
 }
 
@@ -93,7 +102,9 @@ impl Terminal {
         let (cols, rows) = (cols.max(2), rows.max(1));
         let mut parser = Parser::new();
         // OSC 52 的 base64 比原文大 4/3，再留一点给前缀。
-        parser.set_osc_limit((config.clipboard.max_bytes / 3 * 4 + 64).max(crate::parser::DEFAULT_OSC_LIMIT));
+        parser.set_osc_limit(
+            (config.clipboard.max_bytes / 3 * 4 + 64).max(crate::parser::DEFAULT_OSC_LIMIT),
+        );
         Terminal {
             id: kelp_core::new_terminal_id(),
             seq: 0,
@@ -137,7 +148,11 @@ impl Terminal {
 
     /// scrollback 行数（当前屏幕）。
     pub fn history(&self) -> usize {
-        if self.st.alt_active { 0 } else { self.st.primary.pages.history() }
+        if self.st.alt_active {
+            0
+        } else {
+            self.st.primary.pages.history()
+        }
     }
 
     pub fn is_alt_screen(&self) -> bool {

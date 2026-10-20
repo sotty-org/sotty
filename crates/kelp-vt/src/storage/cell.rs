@@ -44,8 +44,12 @@ const TAG_SHIFT: u32 = 24;
 const WIDE_SHIFT: u32 = 26;
 const STYLE_SHIFT: u32 = 32;
 
-const TAGS: [ContentTag; 4] =
-    [ContentTag::Codepoint, ContentTag::Grapheme, ContentTag::BgPalette, ContentTag::BgRgb];
+const TAGS: [ContentTag; 4] = [
+    ContentTag::Codepoint,
+    ContentTag::Grapheme,
+    ContentTag::BgPalette,
+    ContentTag::BgRgb,
+];
 const WIDES: [Wide; 4] = [Wide::Narrow, Wide::Wide, Wide::SpacerTail, Wide::SpacerHead];
 
 impl Cell {
@@ -154,17 +158,26 @@ mod tests {
         assert_eq!(c.style(), 7);
         c.set_style(65535);
         c.set_wide(Wide::Narrow);
-        assert_eq!((c.codepoint(), c.wide(), c.style()), (Some('中'), Wide::Narrow, 65535));
+        assert_eq!(
+            (c.codepoint(), c.wide(), c.style()),
+            (Some('中'), Wide::Narrow, 65535)
+        );
         c.mark_grapheme();
         assert_eq!((c.tag(), c.codepoint()), (ContentTag::Grapheme, Some('中')));
         assert!(Cell::BLANK.is_blank() && Cell::BLANK.codepoint().is_none());
-        assert_eq!(Cell::new('\u{10ffff}', Wide::Narrow, 0).codepoint(), Some('\u{10ffff}'));
+        assert_eq!(
+            Cell::new('\u{10ffff}', Wide::Narrow, 0).codepoint(),
+            Some('\u{10ffff}')
+        );
     }
 
     #[test]
     fn background_cells() {
         let c = Cell::bg(Color::indexed(4));
-        assert_eq!((c.tag(), c.bg_color(), c.codepoint()), (ContentTag::BgPalette, Some(Color::indexed(4)), None));
+        assert_eq!(
+            (c.tag(), c.bg_color(), c.codepoint()),
+            (ContentTag::BgPalette, Some(Color::indexed(4)), None)
+        );
         let rgb = Color::rgb(Rgb::new(1, 2, 3));
         assert_eq!(Cell::bg(rgb).bg_color(), Some(rgb));
         assert!(Cell::bg(Color::DEFAULT).is_blank());

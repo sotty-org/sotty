@@ -19,7 +19,11 @@ fn param(params: &Params, i: usize, default: u16) -> u16 {
 
 /// 第 `i` 个参数，0 保留为 0（ED、EL、TBC、DSR 这类 0 有意义的）。
 fn param0(params: &Params, i: usize) -> u16 {
-    params.iter().nth(i).and_then(|p| p.first().copied()).unwrap_or(0)
+    params
+        .iter()
+        .nth(i)
+        .and_then(|p| p.first().copied())
+        .unwrap_or(0)
 }
 
 impl Perform for State {
@@ -138,7 +142,10 @@ impl Perform for State {
             ([b'?', b'$'], 'p') => self.report_mode(param0(params, 0), true),
             ([b' '], 'q') => self.set_cursor_style(param0(params, 0)),
             ([b'>'], 'q') if param0(params, 0) == 0 => {
-                let reply = format!("\x1bP>|{} {}\x1b\\", self.identity.name, self.identity.version);
+                let reply = format!(
+                    "\x1bP>|{} {}\x1b\\",
+                    self.identity.name, self.identity.version
+                );
                 self.reply(reply.as_bytes());
             }
             ([], 'r') => self.set_scroll_region(param(params, 0, 1), param(params, 1, self.rows)),
@@ -208,7 +215,11 @@ impl State {
     pub(crate) fn save_cursor(&mut self) {
         let origin = self.modes.get(Mode::Origin);
         let screen = self.screen_mut();
-        screen.saved = Some(Saved { cursor: screen.cursor, charsets: screen.charsets, origin });
+        screen.saved = Some(Saved {
+            cursor: screen.cursor,
+            charsets: screen.charsets,
+            origin,
+        });
     }
 
     pub(crate) fn restore_cursor(&mut self) {
@@ -243,7 +254,11 @@ impl State {
             (5, false) => self.reply(b"\x1b[0n"),
             (6, _) => {
                 let (x, y) = (self.screen().cursor.x + 1, self.row_for_report() + 1);
-                let reply = if dec { format!("\x1b[?{y};{x}R") } else { format!("\x1b[{y};{x}R") };
+                let reply = if dec {
+                    format!("\x1b[?{y};{x}R")
+                } else {
+                    format!("\x1b[{y};{x}R")
+                };
                 self.reply(reply.as_bytes());
             }
             _ => {}
@@ -258,10 +273,18 @@ impl State {
                 if self.alt_active { 1 } else { 2 }
             }
             Some(m) => {
-                if self.modes.get(m) { 1 } else { 2 }
+                if self.modes.get(m) {
+                    1
+                } else {
+                    2
+                }
             }
         };
-        let reply = if dec { format!("\x1b[?{n};{state}$y") } else { format!("\x1b[{n};{state}$y") };
+        let reply = if dec {
+            format!("\x1b[?{n};{state}$y")
+        } else {
+            format!("\x1b[{n};{state}$y")
+        };
         self.reply(reply.as_bytes());
     }
 
@@ -288,7 +311,11 @@ impl State {
                 return;
             }
             Mode::SaveCursor => {
-                if on { self.save_cursor() } else { self.restore_cursor() }
+                if on {
+                    self.save_cursor()
+                } else {
+                    self.restore_cursor()
+                }
                 return;
             }
             Mode::Origin => {
@@ -300,7 +327,12 @@ impl State {
             Mode::SyncOutput => self.sync_since = on.then_some(self.now),
             Mode::MouseX10 | Mode::MouseClick | Mode::MouseDrag | Mode::MouseMotion => {
                 // 同一时刻只有一种跟踪模式生效。
-                for m in [Mode::MouseX10, Mode::MouseClick, Mode::MouseDrag, Mode::MouseMotion] {
+                for m in [
+                    Mode::MouseX10,
+                    Mode::MouseClick,
+                    Mode::MouseDrag,
+                    Mode::MouseMotion,
+                ] {
                     self.modes.set(m, false);
                 }
                 self.events.push(TermEvent::MouseModeChanged);
@@ -351,7 +383,14 @@ impl State {
 
     fn soft_reset(&mut self) {
         let defaults = ModeSet::default();
-        for m in [Mode::CursorVisible, Mode::Insert, Mode::Origin, Mode::Autowrap, Mode::CursorKeys, Mode::LeftRightMargins] {
+        for m in [
+            Mode::CursorVisible,
+            Mode::Insert,
+            Mode::Origin,
+            Mode::Autowrap,
+            Mode::CursorKeys,
+            Mode::LeftRightMargins,
+        ] {
             self.modes.set(m, defaults.get(m));
         }
         self.top = 0;

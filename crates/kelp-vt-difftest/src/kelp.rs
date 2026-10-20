@@ -21,14 +21,26 @@ pub struct Kelp {
 impl Kelp {
     pub fn new(cols: u16, rows: u16, scrollback_bytes: usize) -> Self {
         let config = TermConfig {
-            size: GridSize { cols, rows, cell_width_px: 8, cell_height_px: 16 },
+            size: GridSize {
+                cols,
+                rows,
+                cell_width_px: 8,
+                cell_height_px: 16,
+            },
             scrollback_bytes,
             palette: Palette::xterm(),
-            identity: Identity { name: "Kelp".into(), version: "0.1.0".into() },
+            identity: Identity {
+                name: "Kelp".into(),
+                version: "0.1.0".into(),
+            },
             clipboard: Default::default(),
             sync_timeout: Duration::from_secs(1),
         };
-        Self { term: Terminal::new(config), snap: RenderSnapshot::default(), now: Instant::now() }
+        Self {
+            term: Terminal::new(config),
+            snap: RenderSnapshot::default(),
+            now: Instant::now(),
+        }
     }
 
     pub fn terminal(&mut self) -> &mut Terminal {
@@ -87,11 +99,26 @@ fn line(row: &kelp_core::Row) -> Line {
                 UnderlineStyle::Dotted => Underline::Dotted,
                 UnderlineStyle::Dashed => Underline::Dashed,
             };
-            let underline_color = row.extra(c).map_or(Color::Default, |e| color(e.underline_color));
-            Cell { text, wide, style: Style { fg: color(c.fg), bg: color(c.bg), underline_color, attrs, underline } }
+            let underline_color = row
+                .extra(c)
+                .map_or(Color::Default, |e| color(e.underline_color));
+            Cell {
+                text,
+                wide,
+                style: Style {
+                    fg: color(c.fg),
+                    bg: color(c.bg),
+                    underline_color,
+                    attrs,
+                    underline,
+                },
+            }
         })
         .collect();
-    Line { cells, wrapped: row.flags.contains(RowFlags::WRAPPED) }
+    Line {
+        cells,
+        wrapped: row.flags.contains(RowFlags::WRAPPED),
+    }
 }
 
 impl Reference for Kelp {
@@ -104,7 +131,12 @@ impl Reference for Kelp {
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
-        self.term.resize(GridSize { cols, rows, cell_width_px: 8, cell_height_px: 16 });
+        self.term.resize(GridSize {
+            cols,
+            rows,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        });
     }
 
     fn dump(&mut self) -> Dump {
@@ -122,7 +154,12 @@ impl Reference for Kelp {
         Dump {
             cols: fresh.cols,
             rows: fresh.rows_count,
-            cursor: Cursor { row: y, col: x, pending_wrap, visible: self.term.cursor_visible() },
+            cursor: Cursor {
+                row: y,
+                col: x,
+                pending_wrap,
+                visible: self.term.cursor_visible(),
+            },
             alt_screen: self.term.is_alt_screen(),
             history: self.term.history(),
             lines: fresh.rows.iter().map(line).collect(),

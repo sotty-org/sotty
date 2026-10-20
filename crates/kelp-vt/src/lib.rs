@@ -6,7 +6,9 @@
 #![deny(unsafe_code)]
 
 /// VT 解析器，vendor 自 vte 0.15（见 `parser/README.md`）。只有这个模块允许 `unsafe`。
+/// 保留上游格式，方便以后和 vte 对比。
 #[allow(unsafe_code)]
+#[rustfmt::skip]
 pub mod parser;
 
 pub mod unicode;

@@ -10,7 +10,10 @@ use kelp_vt_difftest::kelp::Kelp;
 use kelp_vt_difftest::{Compare, Reference, diff, feed_chunked};
 
 fn pair() -> (Kelp, Ghostty) {
-    (Kelp::new(COLS, ROWS, 1 << 20), Ghostty::new(COLS, ROWS, Scrollback::Lines(1000)))
+    (
+        Kelp::new(COLS, ROWS, 1 << 20),
+        Ghostty::new(COLS, ROWS, Scrollback::Lines(1000)),
+    )
 }
 
 #[test]

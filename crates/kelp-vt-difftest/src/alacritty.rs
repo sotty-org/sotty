@@ -33,9 +33,18 @@ pub struct Alacritty {
 
 impl Alacritty {
     pub fn new(cols: u16, rows: u16, scrollback_lines: usize) -> Self {
-        let config = Config { scrolling_history: scrollback_lines, ..Config::default() };
-        let size = Size { cols: cols as usize, rows: rows as usize };
-        Self { term: Term::new(config, &size, VoidListener), parser: Processor::new() }
+        let config = Config {
+            scrolling_history: scrollback_lines,
+            ..Config::default()
+        };
+        let size = Size {
+            cols: cols as usize,
+            rows: rows as usize,
+        };
+        Self {
+            term: Term::new(config, &size, VoidListener),
+            parser: Processor::new(),
+        }
     }
 }
 
@@ -122,7 +131,10 @@ impl Reference for Alacritty {
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
-        self.term.resize(Size { cols: cols as usize, rows: rows as usize });
+        self.term.resize(Size {
+            cols: cols as usize,
+            rows: rows as usize,
+        });
     }
 
     fn dump(&mut self) -> Dump {

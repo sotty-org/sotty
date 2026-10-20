@@ -15,7 +15,8 @@ use crate::storage::{ContentTag, Page, Row, RowFlags, Wide};
 impl Terminal {
     pub(super) fn write_snapshot(&mut self, snap: &mut RenderSnapshot) {
         let (cols, rows) = (self.st.cols, self.st.rows);
-        let fresh = snap.source != (self.id, self.seq) || snap.cols != cols || snap.rows_count != rows;
+        let fresh =
+            snap.source != (self.id, self.seq) || snap.cols != cols || snap.rows_count != rows;
         if !fresh && self.st.sync_active() {
             snap.sync_held = true;
             return;
@@ -53,7 +54,12 @@ impl Terminal {
             // 回看历史：整份重写（M2 再做增量）。
             let total = screen.pages.history() + rows as usize;
             let start = total - rows as usize - offset.min(screen.pages.history());
-            for (y, (page, row)) in screen.pages.rows_from(start).take(rows as usize).enumerate() {
+            for (y, (page, row)) in screen
+                .pages
+                .rows_from(start)
+                .take(rows as usize)
+                .enumerate()
+            {
                 write_row(page, row, &mut snap.rows[y]);
             }
         }
@@ -72,7 +78,12 @@ impl Terminal {
         let history = screen.pages.history();
         let offset = self.st.viewport_offset.min(history);
         let start = history - offset;
-        for (y, (page, row)) in screen.pages.rows_from(start).take(rows as usize).enumerate() {
+        for (y, (page, row)) in screen
+            .pages
+            .rows_from(start)
+            .take(rows as usize)
+            .enumerate()
+        {
             write_row(page, row, &mut snap.rows[y]);
         }
         snap.sync_held = false;
@@ -91,7 +102,10 @@ impl Terminal {
             tail.cells(&row)[c.x as usize].wide() == Wide::Wide
         };
         snap.cursor = CursorSnapshot {
-            point: ViewPoint { row: visible_row.min(u16::MAX as usize) as u16, col: c.x },
+            point: ViewPoint {
+                row: visible_row.min(u16::MAX as usize) as u16,
+                col: c.x,
+            },
             shape: st.cursor_shape,
             blinking: st.cursor_blink,
             visible: st.modes.get(Mode::CursorVisible) && visible_row < st.rows as usize,
@@ -102,10 +116,18 @@ impl Terminal {
             snap.palette = st.palette.clone();
         }
         snap.reverse_video = st.modes.get(Mode::ReverseVideo);
-        snap.screen = if st.alt_active { SnapScreen::Alternate } else { SnapScreen::Primary };
+        snap.screen = if st.alt_active {
+            SnapScreen::Alternate
+        } else {
+            SnapScreen::Primary
+        };
         snap.viewport = Viewport {
             display_offset: offset,
-            history: if st.alt_active { 0 } else { st.primary.pages.history() },
+            history: if st.alt_active {
+                0
+            } else {
+                st.primary.pages.history()
+            },
         };
     }
 }
@@ -114,7 +136,11 @@ impl Terminal {
 fn write_row(page: &Page, row: &Row, out: &mut SnapRow) {
     let cols = page.cols() as usize;
     out.reset(cols);
-    out.flags = if row.flags.contains(RowFlags::WRAPPED) { SnapRowFlags::WRAPPED } else { SnapRowFlags::empty() };
+    out.flags = if row.flags.contains(RowFlags::WRAPPED) {
+        SnapRowFlags::WRAPPED
+    } else {
+        SnapRowFlags::empty()
+    };
     if row.flags.contains(RowFlags::PROMPT) {
         out.flags.insert(SnapRowFlags::PROMPT);
     }
@@ -133,10 +159,18 @@ fn write_row(page: &Page, row: &Row, out: &mut SnapRow) {
             Wide::SpacerHead => flags.insert(CellFlags::LEADING_WIDE_SPACER),
         }
         let (ch, bg) = match cell.tag() {
-            ContentTag::BgPalette | ContentTag::BgRgb => (' ', cell.bg_color().unwrap_or(Color::DEFAULT)),
+            ContentTag::BgPalette | ContentTag::BgRgb => {
+                (' ', cell.bg_color().unwrap_or(Color::DEFAULT))
+            }
             _ => (cell.codepoint().unwrap_or(' '), style.bg),
         };
-        out.cells[col] = SnapCell { ch, fg: style.fg, bg, flags, extra: 0 };
+        out.cells[col] = SnapCell {
+            ch,
+            fg: style.fg,
+            bg,
+            flags,
+            extra: 0,
+        };
         let grapheme = if cell.tag() == ContentTag::Grapheme {
             page.grapheme_extra(row, col).map(|extra| {
                 cluster.clear();
@@ -148,7 +182,14 @@ fn write_row(page: &Page, row: &Row, out: &mut SnapRow) {
             None
         };
         if grapheme.is_some() || !style.underline_color.is_default() {
-            out.push_extra(col, CellExtra { grapheme, underline_color: style.underline_color, hyperlink: None });
+            out.push_extra(
+                col,
+                CellExtra {
+                    grapheme,
+                    underline_color: style.underline_color,
+                    hyperlink: None,
+                },
+            );
         }
     }
 }

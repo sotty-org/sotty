@@ -11,10 +11,18 @@ use kelp_vt::Terminal;
 
 fn terminal(cols: u16, rows: u16) -> Terminal {
     Terminal::new(TermConfig {
-        size: GridSize { cols, rows, cell_width_px: 8, cell_height_px: 16 },
+        size: GridSize {
+            cols,
+            rows,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        },
         scrollback_bytes: 20_000_000,
         palette: Palette::xterm(),
-        identity: Identity { name: "Kelp".into(), version: "0.1.0".into() },
+        identity: Identity {
+            name: "Kelp".into(),
+            version: "0.1.0".into(),
+        },
         clipboard: Default::default(),
         sync_timeout: Duration::from_secs(1),
     })
@@ -47,7 +55,12 @@ fn fill(t: &mut Terminal, cols: u16, rows: u16, now: Instant) {
 fn stats(name: &str, mut v: Vec<Duration>) {
     v.sort();
     let pct = |p: f64| v[((v.len() as f64 - 1.0) * p) as usize];
-    println!("{name:<28} p50 {:>8.2?}  p99 {:>8.2?}  max {:>8.2?}", pct(0.5), pct(0.99), v[v.len() - 1]);
+    println!(
+        "{name:<28} p50 {:>8.2?}  p99 {:>8.2?}  max {:>8.2?}",
+        pct(0.5),
+        pct(0.99),
+        v[v.len() - 1]
+    );
 }
 
 fn main() {
@@ -85,7 +98,10 @@ fn main() {
         // 打字：每次一个字符，一行脏。
         let mut times = Vec::with_capacity(n);
         for i in 0..n {
-            t.advance(format!("\x1b[{};{}Hx", rows / 2, i % cols as usize + 1).as_bytes(), now);
+            t.advance(
+                format!("\x1b[{};{}Hx", rows / 2, i % cols as usize + 1).as_bytes(),
+                now,
+            );
             snap.damage.clear();
             let t0 = Instant::now();
             t.snapshot(&mut snap);

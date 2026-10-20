@@ -117,13 +117,21 @@ impl Page {
             + self.rows.capacity() * size_of::<Row>()
             + self.free.capacity() * size_of::<u32>()
             + self.styles.heap_bytes()
-            + self.graphemes.values().map(|s| 32 + s.capacity()).sum::<usize>()
+            + self
+                .graphemes
+                .values()
+                .map(|s| 32 + s.capacity())
+                .sum::<usize>()
     }
 
     /// 在末尾追加一个空行，返回它的下标。调用方保证没满。
     pub(crate) fn push_blank_row(&mut self) -> usize {
         let off = self.free.pop().expect("page full");
-        self.rows.push(Row { off, len: 0, flags: RowFlags::DIRTY });
+        self.rows.push(Row {
+            off,
+            len: 0,
+            flags: RowFlags::DIRTY,
+        });
         self.rows.len() - 1
     }
 
@@ -152,7 +160,11 @@ impl Page {
     pub(crate) fn clear_row(&mut self, i: usize) {
         let row = self.rows[i];
         self.clear_cells(&row);
-        self.rows[i] = Row { off: row.off, len: 0, flags: RowFlags::DIRTY };
+        self.rows[i] = Row {
+            off: row.off,
+            len: 0,
+            flags: RowFlags::DIRTY,
+        };
     }
 
     #[inline]
@@ -176,7 +188,9 @@ impl Page {
 
     /// 首码点之后的其余码点。
     pub(crate) fn grapheme_extra(&self, row: &Row, col: usize) -> Option<&str> {
-        self.graphemes.get(&(row.off + col as u32)).map(String::as_str)
+        self.graphemes
+            .get(&(row.off + col as u32))
+            .map(String::as_str)
     }
 
     /// 从另一页拷一行过来，追加到本页末尾（样式 id 和 grapheme 换算成本页的）。
@@ -223,7 +237,9 @@ impl Page {
         if self.styles.len() * 2 >= written || !self.styles.grow() {
             self.compact_styles();
         }
-        self.styles.intern(style).expect("style table full after compaction")
+        self.styles
+            .intern(style)
+            .expect("style table full after compaction")
     }
 
     /// 只保留本页格子还在用的样式。
@@ -252,26 +268,49 @@ impl Page {
     #[cfg(test)]
     pub(crate) fn check(&self) {
         let cols = self.cols as usize;
-        let mut slots: Vec<u32> = self.rows.iter().map(|r| r.off).chain(self.free.iter().copied()).collect();
+        let mut slots: Vec<u32> = self
+            .rows
+            .iter()
+            .map(|r| r.off)
+            .chain(self.free.iter().copied())
+            .collect();
         slots.sort_unstable();
         let expected: Vec<u32> = (0..self.cap as u32).map(|i| i * cols as u32).collect();
         assert_eq!(slots, expected, "槽位重复或丢失");
         for &off in &self.free {
-            assert!(self.cells[off as usize..off as usize + cols].iter().all(|c| c.is_blank()), "空闲槽位不是空白");
+            assert!(
+                self.cells[off as usize..off as usize + cols]
+                    .iter()
+                    .all(|c| c.is_blank()),
+                "空闲槽位不是空白"
+            );
         }
         for row in &self.rows {
             let cells = self.cells(row);
-            assert!(cells[row.len()..].iter().all(|c| c.is_blank()), "len 之后有非空格子");
+            assert!(
+                cells[row.len()..].iter().all(|c| c.is_blank()),
+                "len 之后有非空格子"
+            );
             for (col, cell) in cells.iter().enumerate() {
                 assert!((cell.style() as usize) <= self.styles.len(), "样式 id 越界");
                 let has = self.graphemes.contains_key(&(row.off + col as u32));
-                assert_eq!(cell.tag() == ContentTag::Grapheme, has, "grapheme 标记和表不一致");
+                assert_eq!(
+                    cell.tag() == ContentTag::Grapheme,
+                    has,
+                    "grapheme 标记和表不一致"
+                );
                 if has {
                     assert!(row.flags.contains(RowFlags::GRAPHEME));
                 }
                 match cell.wide() {
-                    super::Wide::Wide => assert!(col + 1 < cols && cells[col + 1].wide() == super::Wide::SpacerTail, "宽字符后面不是 spacer"),
-                    super::Wide::SpacerTail => assert!(col > 0 && cells[col - 1].wide() == super::Wide::Wide, "孤立的 spacer"),
+                    super::Wide::Wide => assert!(
+                        col + 1 < cols && cells[col + 1].wide() == super::Wide::SpacerTail,
+                        "宽字符后面不是 spacer"
+                    ),
+                    super::Wide::SpacerTail => assert!(
+                        col > 0 && cells[col - 1].wide() == super::Wide::Wide,
+                        "孤立的 spacer"
+                    ),
                     _ => {}
                 }
             }
@@ -377,10 +416,15 @@ impl RowMut<'_> {
         // 先全部取出再放回，避免往同一个方向挪时覆盖还没挪走的项。
         let moved: Vec<(usize, String)> = (from..to)
             .filter(|&c| self.cells[c].tag() == ContentTag::Grapheme)
-            .filter_map(|c| self.graphemes.remove(&(self.off + c as u32)).map(|s| (c, s)))
+            .filter_map(|c| {
+                self.graphemes
+                    .remove(&(self.off + c as u32))
+                    .map(|s| (c, s))
+            })
             .collect();
         for (col, s) in moved {
-            self.graphemes.insert((self.off as i64 + col as i64 + delta) as u32, s);
+            self.graphemes
+                .insert((self.off as i64 + col as i64 + delta) as u32, s);
         }
     }
 
@@ -388,13 +432,18 @@ impl RowMut<'_> {
     pub(crate) fn append_grapheme(&mut self, col: usize, c: char) {
         let cell = &mut self.cells[col];
         cell.mark_grapheme();
-        self.graphemes.entry(self.off + col as u32).or_default().push(c);
+        self.graphemes
+            .entry(self.off + col as u32)
+            .or_default()
+            .push(c);
         self.row.flags.insert(RowFlags::GRAPHEME);
     }
 
     #[cfg(test)]
     pub(crate) fn grapheme_extra(&self, col: usize) -> Option<&str> {
-        self.graphemes.get(&(self.off + col as u32)).map(String::as_str)
+        self.graphemes
+            .get(&(self.off + col as u32))
+            .map(String::as_str)
     }
 }
 
@@ -457,8 +506,14 @@ mod tests {
     fn copy_between_pages_remaps_styles() {
         let mut a = Page::new(4, 2, 1);
         let mut b = Page::new(4, 2, 2);
-        let red = Style { fg: Color::indexed(1), ..Style::default() };
-        let blue = Style { fg: Color::indexed(4), ..Style::default() };
+        let red = Style {
+            fg: Color::indexed(1),
+            ..Style::default()
+        };
+        let blue = Style {
+            fg: Color::indexed(4),
+            ..Style::default()
+        };
         b.intern_style(&blue);
         let id = a.intern_style(&red);
         let i = a.push_blank_row();
@@ -478,11 +533,17 @@ mod tests {
         let mut p = Page::new(2, 1, 1);
         let i = p.push_blank_row();
         for n in 0..=255u8 {
-            let id = p.intern_style(&Style { fg: Color::indexed(n), ..Style::default() });
+            let id = p.intern_style(&Style {
+                fg: Color::indexed(n),
+                ..Style::default()
+            });
             p.row_mut(i).set(0, Cell::new('x', Wide::Narrow, id));
         }
         // 第 257 种：表满，压缩后只剩正在用的那一种。
-        let id = p.intern_style(&Style { bg: Color::indexed(1), ..Style::default() });
+        let id = p.intern_style(&Style {
+            bg: Color::indexed(1),
+            ..Style::default()
+        });
         assert_eq!(p.styles.len(), 2);
         assert_eq!(p.style_epoch, 1);
         let kept = p.cells(&p.rows[i])[0].style();

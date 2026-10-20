@@ -39,11 +39,17 @@ impl State {
         let mut i = 0;
         while i < bytes.len() {
             if fast && is_plain_ascii(bytes[i]) {
-                let run = bytes[i..].iter().position(|&b| !is_plain_ascii(b)).map_or(bytes.len(), |n| i + n);
+                let run = bytes[i..]
+                    .iter()
+                    .position(|&b| !is_plain_ascii(b))
+                    .map_or(bytes.len(), |n| i + n);
                 self.print_ascii(&bytes[i..run]);
                 i = run;
             } else if fast {
-                let run = bytes[i..].iter().position(|&b| is_plain_ascii(b)).map_or(bytes.len(), |n| i + n);
+                let run = bytes[i..]
+                    .iter()
+                    .position(|&b| is_plain_ascii(b))
+                    .map_or(bytes.len(), |n| i + n);
                 self.print_unicode(&s[i..run]);
                 i = run;
             } else {
@@ -231,7 +237,11 @@ impl State {
     /// 组合字符、VS15/VS16、ZWJ 等：挂到前一个字符上。
     fn attach_zero_width(&mut self, c: char) {
         let screen = self.screen_mut();
-        let (x, y, pending) = (screen.cursor.x as usize, screen.cursor.y, screen.cursor.pending_wrap);
+        let (x, y, pending) = (
+            screen.cursor.x as usize,
+            screen.cursor.y,
+            screen.cursor.pending_wrap,
+        );
         let left = if pending { 0 } else { 1 };
         if x < left {
             return;
@@ -244,7 +254,9 @@ impl State {
             }
             col -= 1;
         }
-        let Some(base) = r.cells[col].codepoint() else { return };
+        let Some(base) = r.cells[col].codepoint() else {
+            return;
+        };
         if matches!(c, '\u{fe0e}' | '\u{fe0f}') && !unicode::props(base).extended_pictographic() {
             return;
         }
@@ -254,7 +266,11 @@ impl State {
     /// 自动折行：本行标成软换行，光标到下一行行首。
     fn wrap(&mut self) {
         let y = self.screen().cursor.y;
-        self.screen_mut().row_mut(y).row.flags.insert(RowFlags::WRAPPED);
+        self.screen_mut()
+            .row_mut(y)
+            .row
+            .flags
+            .insert(RowFlags::WRAPPED);
         self.index();
         let screen = self.screen_mut();
         screen.cursor.x = 0;
@@ -266,13 +282,19 @@ impl State {
     /// 有效的上下边界：光标在滚动区内时是滚动区，否则是整屏。
     fn vertical_bounds(&self) -> (u16, u16) {
         let y = self.screen().cursor.y;
-        if y >= self.top && y <= self.bottom { (self.top, self.bottom) } else { (0, self.rows - 1) }
+        if y >= self.top && y <= self.bottom {
+            (self.top, self.bottom)
+        } else {
+            (0, self.rows - 1)
+        }
     }
 
     pub(crate) fn cursor_up(&mut self, n: u16) {
         let (top, _) = self.vertical_bounds();
         let c = &mut self.screen_mut().cursor;
-        c.y = c.y.saturating_sub(n.max(1)).max(if c.y >= top { top } else { 0 });
+        c.y =
+            c.y.saturating_sub(n.max(1))
+                .max(if c.y >= top { top } else { 0 });
         c.pending_wrap = false;
     }
 
@@ -325,7 +347,11 @@ impl State {
     /// 当前行号，DECOM 打开时相对滚动区（给 VPR、DSR 用）。
     pub(crate) fn row_for_report(&self) -> u16 {
         let y = self.screen().cursor.y;
-        if self.modes.get(Mode::Origin) { y.saturating_sub(self.top) } else { y }
+        if self.modes.get(Mode::Origin) {
+            y.saturating_sub(self.top)
+        } else {
+            y
+        }
     }
 
     pub(crate) fn carriage_return(&mut self) {
@@ -497,12 +523,20 @@ impl State {
         let mut r = screen.row_mut(y);
         match mode {
             Erase::Below => {
-                let from = if r.cells[x].wide() == Wide::SpacerTail { x - 1 } else { x };
+                let from = if r.cells[x].wide() == Wide::SpacerTail {
+                    x - 1
+                } else {
+                    x
+                };
                 r.fill(from, cols, blank);
                 r.row.flags.remove(RowFlags::WRAPPED);
             }
             Erase::Above => {
-                let to = if r.cells[x].wide() == Wide::Wide { x + 2 } else { x + 1 };
+                let to = if r.cells[x].wide() == Wide::Wide {
+                    x + 2
+                } else {
+                    x + 1
+                };
                 r.fill(0, to.min(cols), blank);
             }
             Erase::All | Erase::Scrollback => {
@@ -661,8 +695,12 @@ fn repair_wide(r: &mut RowMut<'_>, from: usize, to: usize) {
     let cols = r.cells.len();
     for x in from..to.min(cols) {
         match r.cells[x].wide() {
-            Wide::Wide if x + 1 >= cols || r.cells[x + 1].wide() != Wide::SpacerTail => r.set(x, Cell::BLANK),
-            Wide::SpacerTail if x == 0 || r.cells[x - 1].wide() != Wide::Wide => r.set(x, Cell::BLANK),
+            Wide::Wide if x + 1 >= cols || r.cells[x + 1].wide() != Wide::SpacerTail => {
+                r.set(x, Cell::BLANK)
+            }
+            Wide::SpacerTail if x == 0 || r.cells[x - 1].wide() != Wide::Wide => {
+                r.set(x, Cell::BLANK)
+            }
             _ => {}
         }
     }
@@ -671,7 +709,11 @@ fn repair_wide(r: &mut RowMut<'_>, from: usize, to: usize) {
 /// 一个字符占几格。Latin-1 一律 1 格（和 libghostty 一致）。
 #[inline]
 fn char_width(c: char) -> usize {
-    if (c as u32) <= 0xff { 1 } else { unicode::width(c) as usize }
+    if (c as u32) <= 0xff {
+        1
+    } else {
+        unicode::width(c) as usize
+    }
 }
 
 /// 快路径能直接写的字节：可打印 ASCII，不含 DEL。
