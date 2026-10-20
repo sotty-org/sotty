@@ -69,7 +69,7 @@ kelp-vt-difftest（测试 crate，不进产品）
 |---|---|---|
 | P-1 批量打印 | `Perform::print_str(&str)`，默认实现逐 char 调 `print`。Ground 快路径把一整段不含控制字符的文本交给 kelp-vt | 让内核可以对 ASCII 段做"整段写入当前行"的快路径（§3.4） |
 | P-2 APC | 新增 `apc_start/apc_put/apc_end` 回调，替代直接丢弃 | 为 kitty graphics（P2）预留；P2 之前收到的 APC 直接丢弃 |
-| P-3 OSC 上限 | std 下 `osc_raw` 也加上可配置上限（默认 1 MiB，OSC 52 单独放宽到 8 MiB），超限后丢弃整条 OSC | 防止内存 DoS；与 OSC 7501 规范"长度超限整条丢弃"的语义一致 |
+| P-3 OSC 上限 | std 下 `osc_raw` 也加上可配置上限（`Parser::set_osc_limit`，默认 1 MiB；内核按 `ClipboardPolicy::max_bytes` 换算 OSC 52 需要的长度后设置，不再给 OSC 52 单独开口子），超限后丢弃整条 OSC。实现时顺带修了上游丢掉第 16 个 `;` 之后内容的问题 | 防止内存 DoS；与 OSC 7501 规范"长度超限整条丢弃"的语义一致 |
 
 OSC 8 的 URI 里可能含 `;`：dispatch 时把第 3 个及之后的参数用 `;` 拼回去（alacritty 也是这么做的）。OSC 7501 的字段用 `:` 分隔，不受 16 参数上限影响。
 
@@ -495,3 +495,33 @@ cargo-fuzz（libFuzzer）的目标：
 | 6 | `RenderCell` 的 24 B 布局和 grapheme 编码 | 需要和 kelp-render（kelp-31）对齐 | 接口 crate 定稿时 |
 | 7 | `KeyEvent` 的字段（物理键、释放事件、IME） | 需要和 kelp-app（kelp-aa）对齐 | 接口 crate 定稿时 |
 | 8 | 往 experiments/vt-bench 里加 kelp-vt 引擎 | 要改 experiments/，需要 orchestrator 同意 | M0 |
+
+---
+
+## 附：M0 结果（2026-10-20，分支 `dev/kelp-vt`）
+
+| 项 | 结果 |
+|---|---|
+| crate | `crates/kelp-vt`（解析器、Unicode 表）、`crates/kelp-vt-difftest`（差分框架），都是 `publish = false` |
+| vte fork | 导入一个 commit，P-1/P-2/P-3 各一个 commit，按 MIT 使用，改动处标 `Kelp:`。上游 31 个测试加新增 9 个，全部通过 |
+| 解析器微基准 | 见下表。【事实】实测，但机器 load average 8–17（其他会话在编译），误差约 ±15% |
+| Unicode | `tools/gen_unicode.py` 从 UCD 18.0 生成 56 KB 两级表（宽度、GCB、ExtPict、InCB、emoji 变体）。grapheme 断字器通过官方 GraphemeBreakTest 全部 853 条。【事实】UCD 18 的 GB9c 不再要求 Linker 前面有 Consonant |
+| 差分框架 | alacritty 和 libghostty 两个参照，归一化 dump 逐格比较（文本、宽字符、样式、软换行、光标含 pending wrap、alt screen、scrollback 行数）；支持按块回放 `.kelprec` |
+| 参照互比 | vt-bench 6 个负载：alacritty 和 libghostty **逐格完全一致**（比 vt-bench 原来只比文本更严格）。手写 19 个用例里 17 个一致，两处分歧和一处合成录制里的 reflow 分歧写进了 `divergences.toml` |
+
+解析器吞吐（MB/s，Perform 只计数，`examples/parser_bench.rs`）：
+
+| 负载 | 上游 vte | fork，逐字符 | fork，批量 `print_str` | alacritty 全内核（vt-bench） |
+|---|---:|---:|---:|---:|
+| a_ascii | 1197–1261 | 1051–1057 | **1655–1758** | 264 |
+| b_sgr | 412–486 | 450–459 | 425–495 | 249 |
+| c_cjk | 495–520 | 434–436 | 645–649 | 196 |
+| d_tui | 738 | 671 | 832 | 229 |
+| e_scroll | 946 | 914 | 1173 | 167 |
+
+解读：
+
+- 【推断】b_sgr 最紧：解析就要约 2 ns/字节，而 alacritty 全内核是 4 ns/字节，留给 SGR 应用和写格子的预算只有约 2 ns/字节。M1 优先盯住这一项（§3.3 的延迟登记样式）。
+- 【事实】只实现 `print` 的 performer 走 fork 比上游慢 10–17%，因为多了一遍按字节扫描控制字符。kelp-vt 实现了 `print_str`，不受影响。
+- 【推断】其他负载解析只占 alacritty 预算的 20–30%，余量充足。
+
