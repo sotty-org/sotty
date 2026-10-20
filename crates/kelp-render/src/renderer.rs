@@ -516,6 +516,16 @@ impl Renderer {
         self.cfg.theme = theme;
     }
 
+    /// 发布构建里记下的 wgpu 错误总数（debug 构建遇到错误直接 panic）。见 `gpu::GpuErrorPolicy`
+    pub fn gpu_error_count(&self) -> u64 {
+        self.ctx.health.error_count()
+    }
+
+    /// GPU 设备丢了：wgpu 给的原因。丢了以后渲染不会恢复，app 应当提示用户重启
+    pub fn gpu_device_lost(&self) -> Option<String> {
+        self.ctx.health.device_lost()
+    }
+
     /// 字体配置里装不上的字体名（主字体和回退列表）。主字体装不上时已经改用 Menlo。
     pub fn missing_fonts(&self) -> &[String] {
         self.glyphs.fonts().missing()

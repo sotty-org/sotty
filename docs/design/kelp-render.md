@@ -496,6 +496,16 @@ pub enum FrameOutcome {
   - 同步 present 只有在 app 收到 `Resized` 时当场画一帧才完全生效（Ghostty 的 display 回调就是这样）；app 现在要等到 about_to_wait 才画，这一步归 kelp-app。
   - 自动测试只能检查 layer 的设置（不开窗口，直接建一个 CAMetalLayer）；效果要用户在真实窗口里拖动确认，步骤见 §8.2 C。
 - ScaleFactorChanged：重算度量（字号像素 = pt × scale）→ 清空图集和缓存 → 同步预热 ASCII → 返回新的 (cols, rows)。原型写了这段，但只有一块屏，没实测过跨屏拖动。
+- GPU 错误和设备丢失（`gpu/mod.rs`）：
+  - wgpu 30.0.1 在没有装错误处理器时，遇到未捕获的错误直接 `panic!("wgpu error: …")`【事实，读源码】：渲染端一个会触发校验错误的 bug 就会让整个终端崩溃，所有 tab 的会话一起丢。
+  - `GpuContext::new` 装上自己的处理器，行为由 `GpuErrorPolicy` 决定，默认跟构建走：
+    - debug 构建和测试：`Panic`，和 wgpu 默认一样，问题不会被藏起来；
+    - 发布构建：`Log`，记一条 error 日志（内存不足、校验、内部三类各自限频，每秒最多一条）、计数，继续运行。出错的那条命令被 wgpu 丢掉，这一帧可能画坏，之后的帧照常画。
+  - 设备丢失（`set_device_lost_callback`）：记日志，记下 wgpu 给的原因。app 用 `Renderer::gpu_device_lost()` 查询（`Some(原因)` 表示丢了，渲染不会恢复），提示用户重启；文案和展示归 kelp-app。`Renderer::gpu_error_count()` 返回发布构建里累计的错误数。不重建设备【用户可以推翻】：Apple Silicon 上 GPU 不会被拔掉，wgpu-hal Metal 只在命令缓冲耗尽之类的少数情况报设备丢失。
+  - 测试：
+    - `gpu` 模块的单元测试：`Log` 下故意写出界触发校验错误，不 panic、计数加 1，连续 6 次只记 1 条日志；`Panic` 下 `should_panic`；`device.destroy()` 之后能查到设备丢失、原因是 `Destroyed`；
+    - `tests/gpu_errors.rs`：`Log` 下离屏渲染器出错之后，计数加 1，下一帧和出错之前逐像素一样。
+    - 去掉限频、计数、记下设备丢失中的任何一项，或者把两种策略对调，都会让测试失败。
 
 ### 7.3 帧调度：Fifo 按需渲染
 
