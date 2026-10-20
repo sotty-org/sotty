@@ -270,7 +270,7 @@ impl App {
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
         window.set_visible(true);
-        self.report_config_problems(&window);
+        self.report_config_problems(&window, renderer.missing_fonts());
 
         info!(
             "window created, scale factor {}, grid {}x{}",
@@ -981,9 +981,14 @@ impl App {
         self.set_hover(link);
     }
 
-    /// 配置文件有问题（已经用默认值启动）：在窗口上挂一个不阻塞的原生提示，只提示一次。
-    fn report_config_problems(&mut self, window: &Window) {
-        let problems = std::mem::take(&mut self.config_problems);
+    /// 配置文件有问题（已经用默认值启动），或者配置里的字体没装：在窗口上挂一个不阻塞的
+    /// 原生提示，只提示一次。只缺字体、配置本身没问题时也提示。
+    fn report_config_problems(&mut self, window: &Window, missing_fonts: &[String]) {
+        let problems = startup_problems(
+            std::mem::take(&mut self.config_problems),
+            missing_fonts,
+            &self.config.font.family,
+        );
         if problems.is_empty() {
             return;
         }
@@ -1486,6 +1491,28 @@ pub(crate) fn wake_plan(
     }
 }
 
+/// 启动时要提示的全部问题：配置文件的问题在前，装不上的字体在后。
+fn startup_problems(config: Vec<String>, missing_fonts: &[String], family: &str) -> Vec<String> {
+    let mut problems = config;
+    problems.extend(font_problems(missing_fonts, family));
+    problems
+}
+
+/// 渲染器装不上的字体（主字体和回退列表里的）→ 给用户看的说明。主字体装不上时渲染器已经
+/// 改用 Menlo；回退列表里的直接跳过。
+fn font_problems(missing: &[String], family: &str) -> Vec<String> {
+    missing
+        .iter()
+        .map(|name| {
+            if name.eq_ignore_ascii_case(family) {
+                format!("Font not found: {name}, using Menlo")
+            } else {
+                format!("Fallback font not found: {name}, skipped")
+            }
+        })
+        .collect()
+}
+
 /// 提示框里的说明：最多列 [`MAX_SHOWN_PROBLEMS`] 条，每条清理过（里面可能引用了文件内容）。
 fn config_problem_detail(problems: &[String]) -> String {
     let mut lines: Vec<String> = problems
@@ -1497,7 +1524,7 @@ fn config_problem_detail(problems: &[String]) -> String {
         lines.push(format!("and {} more", problems.len() - MAX_SHOWN_PROBLEMS));
     }
     lines.push(String::new());
-    lines.push("Kelp started with the default value for each of these.".to_owned());
+    lines.push("Kelp started with defaults where a setting could not be used.".to_owned());
     lines.join("\n")
 }
 
@@ -2034,7 +2061,34 @@ mod tests {
         assert!(!detail.contains('\u{202E}'));
         assert!(!detail.contains("problem 8"));
         assert!(detail.contains("and 2 more"));
-        assert!(detail.ends_with("Kelp started with the default value for each of these."));
+        assert!(detail.ends_with("Kelp started with defaults where a setting could not be used."));
+    }
+
+    /// 配置里写了没装的字体：主字体说明改用了 Menlo，回退列表里的说明跳过了。
+    #[test]
+    fn missing_fonts_become_problems() {
+        let missing = ["maple mono nf cn".to_owned(), "No Such Symbols".to_owned()];
+        assert_eq!(
+            font_problems(&missing, "Maple Mono NF CN"),
+            [
+                "Font not found: maple mono nf cn, using Menlo",
+                "Fallback font not found: No Such Symbols, skipped"
+            ]
+        );
+        assert!(font_problems(&[], "Menlo").is_empty());
+        // 配置本身没问题、只缺字体：照样要提示。
+        assert_eq!(startup_problems(Vec::new(), &missing, "Menlo").len(), 2);
+        assert_eq!(
+            startup_problems(vec!["bad".into()], &missing[1..], "Menlo"),
+            ["bad", "Fallback font not found: No Such Symbols, skipped"]
+        );
+        assert!(startup_problems(Vec::new(), &[], "Menlo").is_empty());
+        // 只缺字体时也有内容可显示。
+        let detail = config_problem_detail(&font_problems(&missing[1..], "Menlo"));
+        assert!(
+            detail.starts_with("Fallback font not found: No Such Symbols"),
+            "{detail}"
+        );
     }
 
     #[test]
