@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
@@ -19,7 +20,8 @@ use objc2_core_graphics::{
     CGTextDrawingMode,
 };
 use objc2_core_text::{
-    CTFont, CTFontOrientation, CTFontSymbolicTraits, CTLine, kCTFontAttributeName,
+    CTFont, CTFontManagerCopyAvailableFontFamilyNames, CTFontOrientation, CTFontSymbolicTraits,
+    CTLine, kCTFontAttributeName,
 };
 use unicode_script::{Script, UnicodeScript};
 
@@ -156,6 +158,10 @@ pub struct CoreTextFonts {
     last_resort: Face,
     /// 配置里装不上的字体名
     missing: Vec<String>,
+    nerd_missing: AtomicBool,
+    /// 后台线程探测、加载好的 Nerd Font：枚举已安装的字体族再加载字体要 10–15 ms，放在渲染线程上
+    /// 第一次遇到私用区码点时做会卡一帧，所以建字体时就在后台开始
+    nerd_scan: Mutex<Option<std::thread::JoinHandle<Vec<[Face; 4]>>>>,
     metrics: CellMetrics,
     thicken: bool,
     state: Mutex<ResolveState>,
@@ -166,6 +172,12 @@ struct ResolveState {
     /// 回退的粗粒度缓存：同一种文字大概率落在同一个字体上，命中后再确认字体真有这些字
     /// cascade 选中的字体：(常规, 这个样式的字重变体)。命中后按具体的字再判断变体有没有这个字
     by_script: HashMap<(Bucket, Style), (Face, Face)>,
+    /// 自动探测到的 Nerd Font（四种样式），按偏好排序。None 表示还没探测（第一次遇到主字体和回退列表
+    /// 都没有的私用区码点时才探测，只探测一次）
+    nerd: Option<Vec<[Face; 4]>>,
+    /// 测试用：代替"按名字从已安装字体里挑出的 Nerd Font 候选"，让测试不依赖本机装了什么字体
+    #[cfg(test)]
+    nerd_candidates: Option<Vec<String>>,
 }
 
 /// 回退缓存的分组：有具体文字（汉字、假名……）按文字分；emoji、箭头、符号这类 Common 文字
@@ -239,7 +251,17 @@ impl CoreTextFonts {
             state: Mutex::new(ResolveState {
                 language: cfg.language.as_deref().map(CFString::from_str),
                 by_script: HashMap::new(),
+                nerd: None,
+                #[cfg(test)]
+                nerd_candidates: None,
             }),
+            nerd_missing: AtomicBool::new(false),
+            nerd_scan: Mutex::new(
+                std::thread::Builder::new()
+                    .name("kelp-font-scan".into())
+                    .spawn(move || load_nerd_fonts(&nerd_font_families(&installed_families()), px))
+                    .ok(),
+            ),
         })
     }
 
@@ -247,6 +269,97 @@ impl CoreTextFonts {
     pub fn missing(&self) -> &[String] {
         &self.missing
     }
+
+    /// 遇到过主字体、回退列表都没有的私用区码点（Nerd Font 图标），并且系统里也没装 Nerd Font。
+    /// app 读到 true 时提示一次 "Install a Nerd Font or set font.fallback"
+    pub fn nerd_font_missing(&self) -> bool {
+        self.nerd_missing.load(Ordering::Relaxed)
+    }
+
+    /// 私用区码点在主字体和回退列表里都没有时，从已安装的 Nerd Font 里找（用户选的方案 a：不打包，
+    /// 自动探测；theming.md §10.7）
+    fn nerd_face(&self, text: &str, style: Style) -> Option<Face> {
+        let mut st = self.state.lock().unwrap();
+        if st.nerd.is_none() {
+            #[cfg(test)]
+            let injected = st.nerd_candidates.clone();
+            #[cfg(not(test))]
+            let injected: Option<Vec<String>> = None;
+            let px = self.metrics.font_px as CGFloat;
+            let found = match injected {
+                Some(names) => load_nerd_fonts(&names, px),
+                None => {
+                    let scan = self.nerd_scan.lock().unwrap().take();
+                    scan.and_then(|h| h.join().ok()).unwrap_or_else(|| {
+                        load_nerd_fonts(&nerd_font_families(&installed_families()), px)
+                    })
+                }
+            };
+            if found.is_empty() {
+                log::info!("没有找到已安装的 Nerd Font，私用区图标画缺字方框");
+            } else {
+                log::info!("自动选用 Nerd Font: {}", found[0][0].name());
+            }
+            st.nerd = Some(found);
+        }
+        let nerd = st.nerd.as_ref().unwrap();
+        if nerd.is_empty() {
+            self.nerd_missing.store(true, Ordering::Relaxed);
+        }
+        nerd.iter()
+            .find(|f| has_glyphs(&f[0].0.font, text))
+            .map(|f| Face::styled_for(&f[0], &f[style.index()], style, text))
+    }
+}
+
+/// 自动探测最多加载这么多个 Nerd Font（按偏好排序后取前几个）
+const MAX_NERD_FONTS: usize = 4;
+
+/// 按偏好顺序加载 Nerd Font 候选（最多 MAX_NERD_FONTS 个），每个取四种样式
+fn load_nerd_fonts(names: &[String], px: CGFloat) -> Vec<[Face; 4]> {
+    names
+        .iter()
+        .take(MAX_NERD_FONTS)
+        .filter_map(|name| load_font(name, px))
+        .map(|f| STYLES.map(|s| Face::styled(&f, s)))
+        .collect()
+}
+
+/// 系统里已安装的字体族名
+fn installed_families() -> Vec<String> {
+    let names = unsafe { CTFontManagerCopyAvailableFontFamilyNames() };
+    let names: &objc2_core_foundation::CFArray<CFString> = unsafe { names.cast_unchecked() };
+    (0..names.len())
+        .filter_map(|i| names.get(i))
+        .map(|n| n.to_string())
+        .collect()
+}
+
+/// 名字像 Nerd Font 的字体族，按偏好排序：Symbols Nerd Font Mono → Symbols Nerd Font →
+/// 等宽版（名字带 Mono 或 NFM）→ 其余。Nerd Fonts 的命名是 "<字体> Nerd Font [Mono|Propo]"，
+/// 或者缩写成 "<字体> NF / NFM / NFP"（例如 Maple Mono NF CN）
+pub(super) fn nerd_font_families(names: &[String]) -> Vec<String> {
+    let is_nerd = |n: &str| {
+        n.to_ascii_lowercase().contains("nerd font")
+            || n.split_whitespace()
+                .any(|w| matches!(w, "NF" | "NFM" | "NFP"))
+    };
+    let rank = |n: &str| {
+        let l = n.to_ascii_lowercase();
+        if l == "symbols nerd font mono" {
+            0
+        } else if l == "symbols nerd font" {
+            1
+        } else if l.contains("mono") || n.split_whitespace().any(|w| w == "NFM") {
+            2
+        } else {
+            3
+        }
+    };
+    let mut out: Vec<String> = names.iter().filter(|n| is_nerd(n)).cloned().collect();
+    out.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+    out.dedup();
+    out
 }
 
 impl FontBackend for CoreTextFonts {
@@ -277,7 +390,10 @@ impl FontBackend for CoreTextFonts {
             return resolved(Face::styled_for(&fb[0], &fb[style.index()], style, text));
         }
         if text.chars().any(is_private_use) {
-            return resolved(self.last_resort.clone());
+            return resolved(
+                self.nerd_face(text, style)
+                    .unwrap_or_else(|| self.last_resort.clone()),
+            );
         }
         let bucket = text
             .chars()
@@ -795,6 +911,65 @@ mod tests {
         );
     }
 
+    /// 测试里的 Nerd Font 候选：不依赖本机装了什么字体
+    fn with_nerd(f: CoreTextFonts, candidates: &[&str]) -> CoreTextFonts {
+        f.state.lock().unwrap().nerd_candidates =
+            Some(candidates.iter().map(|s| s.to_string()).collect());
+        f
+    }
+
+    #[test]
+    fn nerd_font_names_are_recognized_and_ranked() {
+        let names: Vec<String> = [
+            "Menlo",
+            "Maple Mono NF CN",
+            "JetBrainsMono Nerd Font",
+            "Symbols Nerd Font",
+            "JetBrainsMono NFM",
+            "Symbols Nerd Font Mono",
+            "Hack Nerd Font Propo",
+            "NFL Sports",
+            "Conformist",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            nerd_font_families(&names),
+            [
+                "Symbols Nerd Font Mono",
+                "Symbols Nerd Font",
+                "JetBrainsMono NFM",
+                "JetBrainsMono Nerd Font",
+                "Maple Mono NF CN",
+                "Hack Nerd Font Propo",
+            ]
+        );
+        // 系统字体列表能读出来
+        assert!(installed_families().iter().any(|n| n == "Menlo"));
+    }
+
+    /// 主字体和回退列表都没有的私用区码点，从自动探测到的 Nerd Font 里找（只探测一次）
+    #[test]
+    fn private_use_falls_back_to_a_detected_nerd_font() {
+        // STIX Two Math 在私用区有字形，当作探测到的 Nerd Font，验证走的是探测这条路
+        let f = with_nerd(fonts(false), &["STIX Two Math"]);
+        assert_eq!(face_of(&f, '\u{e0a0}'), "STIXTwoMath-Regular");
+        assert!(!f.nerd_font_missing());
+        // 探测到的字体也没有这个字：缺字方框；装了 Nerd Font，不提示安装
+        assert_eq!(face_of(&f, '\u{f07c}'), "LastResort");
+        assert!(!f.nerd_font_missing());
+    }
+
+    /// 系统里没有 Nerd Font：画缺字方框，并且让 app 提示一次
+    #[test]
+    fn missing_nerd_font_is_reported() {
+        let f = with_nerd(fonts(false), &[]);
+        assert!(!f.nerd_font_missing(), "还没遇到私用区码点");
+        assert_eq!(face_of(&f, '\u{f07c}'), "LastResort");
+        assert!(f.nerd_font_missing());
+    }
+
     #[test]
     fn private_use_never_reaches_system_cascade() {
         // STIX Two Math 在私用区放了自己的数学符号，以前 cascade 会把 Nerd Font 码点交给它，画出错字。
@@ -810,10 +985,30 @@ mod tests {
             2,
             "这一段里 STIX 至少要有两个字，否则测不到缓存污染"
         );
-        let f = fonts(false);
+        // 没有 Nerd Font 时（本机装了的话会被自动探测选中）
+        let f = with_nerd(fonts(false), &[]);
         for c in pua.iter().copied().chain(['\u{f07c}', '\u{f135}']) {
             assert_eq!(face_of(&f, c), "LastResort", "U+{:04X}", c as u32);
         }
+    }
+
+    /// 用户的场景：不配回退列表，自动探测到本机装的 Maple Mono NF CN。需要装这个字体，默认不跑
+    #[test]
+    #[ignore = "需要 Maple Mono NF CN：cargo test -p kelp-render --lib -- --ignored nerd_font"]
+    fn nerd_font_is_detected_without_configuration() {
+        assert!(
+            load_font("Maple Mono NF CN", 28.0).is_some(),
+            "没有装 Maple Mono NF CN"
+        );
+        let f = fonts(false);
+        for c in ['\u{e0a0}', '\u{f07c}', '\u{f135}'] {
+            assert!(
+                face_of(&f, c).starts_with("MapleMono"),
+                "U+{:04X}",
+                c as u32
+            );
+        }
+        assert!(!f.nerd_font_missing());
     }
 
     /// 用户报告的场景，需要装 Maple Mono NF CN，所以默认不跑；跑的时候没装就失败，不会静默通过

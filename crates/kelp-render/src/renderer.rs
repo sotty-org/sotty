@@ -506,6 +506,12 @@ impl Renderer {
         self.glyphs.fonts().missing()
     }
 
+    /// 遇到过 Nerd Font 图标（私用区码点），而主字体、回退列表和已安装的字体里都没有 Nerd Font。
+    /// app 读到 true 时提示一次 "Install a Nerd Font or set font.fallback"
+    pub fn nerd_font_missing(&self) -> bool {
+        self.glyphs.fonts().nerd_font_missing()
+    }
+
     /// 文字测量器，可以交给 `UiList::new`，也可以随时直接测量
     pub fn text_measurer(&self) -> TextMeasurer {
         TextMeasurer {
