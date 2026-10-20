@@ -446,7 +446,6 @@ mod tests {
     /// 循环里 present 之后过一会儿才在 about_to_wait 读 `next_wakeup`：那时动画的时间点
     /// 可能已经过去了。
     #[test]
-    #[ignore = "等 kelp-render 的 next_wakeup 对已过去的时间点照常返回 Some（kelp-31 在改），合入后去掉"]
     fn working_spinner_keeps_advancing_for_seconds() {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
