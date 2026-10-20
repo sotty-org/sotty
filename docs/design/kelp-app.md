@@ -1,0 +1,527 @@
+# kelp-app 设计草案
+
+> 作者：开发人员 3（kelp-aa）· 2026-10-20 · 状态：草案，待 orchestrator 审
+>
+> 范围：`kelp-app`（窗口、PTY、输入、tab、agent 集成的 app 层）以及独立的 `kelp` CLI。内核（kelp-vt）和渲染（kelp-render）只写 app 对它们的要求。
+>
+> 标注约定沿用调研文档：**【事实】** 已在源码或文档核实，后附出处；**【推断】** 是设计判断，需要原型验证；**【决策】** 是本草案的提议，等 orchestrator 确认。
+>
+> 源码出处里的 `$REG` 指本机 `~/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/`。
+
+---
+
+## 0. 结论速览
+
+1. **线程**：主线程跑 winit 事件循环，负责输入、tab 模型和渲染（v1 渲染放主线程）。每个 tab 一个 PTY I/O 线程，读到字节后在锁内喂给内核。内核放在 `Arc<FairMutex<…>>` 里，主线程每帧在锁内拷一份渲染快照就放锁。另有两个后台线程：IPC（socket 服务端）和 agent 探测。跨线程唤醒统一走 `EventLoopProxy`，用一个原子标志合并重复唤醒。
+2. **帧调度**：按需渲染。有 damage 才 `request_redraw()`，Fifo present，窗口被遮挡或 tab 不可见时不画。DEC 2026 同步输出由内核缓冲，app 只看"现在能不能取快照"。
+3. **PTY**：**v1 用 `alacritty_terminal::tty`，去掉 `portable-pty`**。理由：非阻塞 fd 配合 `polling`，一个线程同时管读、写和子进程退出；macOS 上用 `/usr/bin/login` 起登录 shell，和 Terminal.app 一致。代价是它会注入 `ALACRITTY_WINDOW_ID` 等变量，而且 ConPTY 没开 win32-input-mode。等需要改这些时，把这个约 600 行的模块（Apache-2.0）拷进 `kelp-pty` 自己维护。
+4. **输入**：app 只做两件事：处理 app 快捷键；把 winit 的键盘、IME、鼠标事件翻译成内核无关的输入结构交给内核编码。legacy 和 kitty 两种键盘协议、鼠标上报、bracketed paste 都由内核编码。IME 预编辑由 app 持有，叠加到渲染快照上；候选窗位置用 `set_ime_cursor_area`，传光标格子的物理像素矩形。
+5. **选区和 scrollback 视口放在内核**，因为锚点要跟着内容滚动和 reflow 走。app 负责把鼠标手势翻译成选区操作，以及剪贴板（arboard）和 OSC 52 的授权策略。
+6. **tab 栏**：app 只产出 `TabBarModel`，接收 `TabAction`。两种实现都能接：自绘方案是"一个窗口、一个 surface、多个 tab"；macOS 原生方案是"每个 tab 一个 NSWindow"。所以 tab 和窗口的对应关系由 `TabHost` 决定，不在数据结构里写死。
+7. **agent 集成**：
+   - IPC 线程跑 unix socket（NDJSON 上的 JSON-RPC 2.0）。
+   - `kelp` CLI 是独立的 bin crate，依赖尽量少，目标冷启动 < 5 ms，hook 调用时只发不等回复。
+   - 进程树探测放后台线程，每个 tab 最多 1 Hz。
+   - OSC 7501 和 hook 的状态在 `kelp-agents` 里融合，app 只负责显示在 tab 上。
+
+---
+
+## 1. 线程模型
+
+### 1.1 线程一览
+
+| 线程 | 个数 | 负责 | 持有 |
+|---|---|---|---|
+| main | 1 | winit 事件循环；键鼠和 IME；tab 模型；tab 栏；渲染（v1）；剪贴板 | `App`、各窗口的 `Renderer`、`arboard::Clipboard` |
+| pty-io | 每个 tab 1 个 | 用 poll 等 PTY 可读、可写和子进程退出；读到字节后在锁内喂给内核；处理输入队列和 resize | `tty::Pty`、`Poller`、内核的 `Arc` |
+| ipc | 1 | socket accept 和读取；解析 NDJSON；把请求转给 main | listener |
+| agents | 1 | 进程树探测（tcgetpgrp、proc_pidpath、KERN_PROCARGS2）；读 `~/.claude/sessions/<pid>.json`；按需调用 `claude agents --json` | 无共享状态，只收发消息 |
+| glyph raster | 由 kelp-render 决定 | 冷字形异步光栅化（render-proto 实测每个新汉字 15–17 µs） | kelp-render 内部 |
+
+【事实】macOS 上 winit 的事件循环必须在主线程。
+【决策】v1 渲染放主线程。依据是 render-proto 实测 5K 整屏最坏情况一帧 1.8 ms（p99 2.8 ms）、单行变化构建实例只要 6–7 µs，主线程完全扛得住。渲染器只吃一份自有数据的 `RenderSnapshot`，不直接碰内核，所以以后要挪到独立渲染线程，只需改投递方式。
+
+### 1.2 内核共享：锁，不用 actor
+
+有两种方案：
+
+- **A. 锁**：内核放在 `Arc<FairMutex<Box<dyn TerminalCore>>>` 里。PTY 线程解析时加锁；主线程取快照、编码按键、查询选区文本、做鼠标命中测试时短暂加锁。
+- **B. actor**：内核只归 PTY 线程所有，主线程通过消息请求，PTY 线程用三缓冲发布快照。
+
+【决策】**选 A**。原因：主线程有很多需要同步拿到结果的读取，比如复制选区文本、IME 候选窗要的光标位置、hover 时的 OSC 8 链接命中、"按键编码要看当前模式"。走消息往返会把这些都变成异步，复杂度高。alacritty 用的就是方案 A。【事实】`$REG/alacritty_terminal-0.26.0/src/event_loop.rs`：`terminal: Arc<FairMutex<Term<U>>>`。
+
+锁持有时间的约束（照抄 alacritty 的做法）：
+
+- PTY 线程每次加锁最多解析 64 KiB（alacritty 用 `MAX_LOCKED_READ = u16::MAX`），然后放锁，让主线程有机会插进来。
+- 公平性：PTY 线程开始读之前先占一个 lease，主线程加锁时走公平路径。只有积压超过 1 MiB（`READ_BUFFER_SIZE = 0x10_0000`）时，PTY 线程才走不公平加锁，以免被主线程饿死。【事实】同上文件 L24–L27、L142–L160。
+- 主线程在锁内只做"拷贝脏行到可复用 buffer"，不在锁内做 shaping 或光栅化。
+
+【推断】libghostty-vt 和 kelp-vt 都不保证线程安全，方案 A 正好用一把锁把它们串行化，所以对 FFI 内核同样适用。
+
+### 1.3 唤醒和帧调度
+
+```
+pty-io: read → lock → core.feed(bytes) → unlock
+        → if !tab.wakeup_pending.swap(true) { proxy.send_event(Wakeup(tab_id)) }
+
+main:   user_event(Wakeup(tab)) → tab.wakeup_pending = false
+        → 如果 tab 可见且窗口没被遮挡：window.request_redraw()
+        → RedrawRequested：lock → core.snapshot_into(&mut snap) → unlock
+                           → 叠加预编辑和 tab 栏 → renderer.render(&snap)（Fifo）
+```
+
+- **合并唤醒**：每个 tab 一个 `AtomicBool`。PTY 线程连续读很多次也只发一个 `Wakeup`。主线程处理完把它清掉。
+- 【事实】macOS 上 `RedrawRequested` 跟 display cycle 对齐（render-proto.md §窗口模式），所以 `request_redraw` 天然把帧率合并到刷新率。按需渲染不需要自己做节流。
+- **不可见不画**：非活动 tab 照常解析，但不取快照。窗口收到 `WindowEvent::Occluded(true)` 后停止 `request_redraw`；收到 `Occluded(false)` 时补画一帧。
+- **定时器**：光标闪烁、tab 栏 spinner、同步输出超时，都用 `ControlFlow::WaitUntil(最近的 deadline)`，不用 `Poll`。
+- **DEC 2026 同步输出**：缓冲和超时由内核负责。【事实】alacritty 把超时放在 parser 里，PTY 线程的 poll 超时取 `sync_timeout()`，到期后强制 `stop_sync` 并唤醒（`event_loop.rs` L229–L244）。所以内核接口需要提供 `sync_deadline() -> Option<Instant>`，供 PTY 线程设 poll 超时。快照接口在同步期间返回上一帧内容，或者返回"没有变化"。
+
+### 1.4 PTY 线程的消息
+
+```rust
+enum PtyMsg {
+    Input(Cow<'static, [u8]>), // 已编码的字节：按键、粘贴、IME 提交、内核应答以外的写入
+    Resize(PtySize),           // 行列数加像素尺寸，见 §4
+    Shutdown,
+}
+```
+
+- 内核产生的应答（DA、DECRQM、`OSC 7501;?`、颜色查询等）在 PTY 线程的锁内产生，**由 PTY 线程直接写回 PTY**，不经过主线程。这样能力探测的往返延迟最小。Claude Code 启动时会先探测再决定是否发 OSC 7501，所以这条路径要快。
+- 主线程发的 `Input` 要先唤醒 poller。alacritty 的 `EventLoopSender` 就是 `channel.send` 加 `poller.notify()`。【事实】`event_loop.rs` L384–L400。
+
+### 1.5 内核发给 app 的事件
+
+内核在 PTY 线程的锁内产生事件（标题变化、BEL、OSC 52、OSC 7501、OSC 7、OSC 133、子进程退出等）。
+
+【决策】PTY 线程放锁后把这批事件**一次性**通过 `proxy.send_event(CoreEvents(tab, Vec<CoreEvent>))` 发出去。这类事件很少，不合并。和渲染有关的变化不走事件，只走 `Wakeup` 加快照。
+
+---
+
+## 2. PTY
+
+### 2.1 选型：alacritty_terminal::tty，还是 portable-pty
+
+| 维度 | `alacritty_terminal::tty` 0.26 | `portable-pty` 0.9 |
+|---|---|---|
+| I/O 模型 | master fd 设为 `O_NONBLOCK`，实现 `EventedReadWrite`，注册进 `polling::Poller`。一个线程同时管读、写和子进程事件【事实 `tty/unix.rs` L296、L323–L380】 | `try_clone_reader()` 返回阻塞的 `Read`，写端另外 `take_writer()`【事实 `lib.rs` L97–L102】。至少要一个读线程，另加写和 wait 的处理 |
+| 子进程退出 | 自带 SIGCHLD 信号管道，作为 poll 事件源，`next_child_event()` 不会漏【事实 L278–L296、L384–L403】 | `Child::wait()` 阻塞，或者轮询 `try_wait()` |
+| 前台进程组 | 没封装，但 `pty.file()` 能拿到 master fd，自己调 `tcgetpgrp` | 有 `MasterPty::process_group_leader()`【事实 L107、`unix.rs` L374】 |
+| macOS 登录 shell | 默认用 `/usr/bin/login -flp $USER /bin/zsh -fc "exec -a -zsh $SHELL"`，shell 成为登录会话，和 Terminal.app 行为一致【事实 L164–L192】 | 直接 spawn 命令 |
+| IUTF8 | macOS 和 Linux 上会设置【事实 L207–L212】 | 没看到 |
+| fd 泄漏防护 | 依赖 Rust 默认的 CLOEXEC | `close_random_fds()` 会关掉多余的 fd【事实 `unix.rs` L152、L276】 |
+| 环境变量 | `Options.env` 可以加，但**固定注入** `ALACRITTY_WINDOW_ID` 和 `WINDOWID`【事实 L223–L229】；`tty::setup_env()` 会把 `TERM` 设为 `alacritty`（如果找得到这个 terminfo），不调用就不会设 | `CommandBuilder` 完全可控 |
+| Windows | ConPTY：先找旁加载的 `conpty.dll`，找不到就用系统 API；`CreatePseudoConsole` 的 flags 传 `0`【事实 `tty/windows/conpty.rs` L31–L80、L122–L130】 | ConPTY：优先用旁加载的 `conpty.dll`；flags 是 `RESIZE_QUIRK \| WIN32_INPUT_MODE`【事实 `win/psuedocon.rs` L28–L31、L52–L89】 |
+| 依赖 | 已经在依赖里（联调期临时后端和差分测试都要用） | 多一个依赖（会带进 nix、serial 等） |
+
+【决策】**v1 用 `alacritty_terminal::tty`，从 `kelp-term` 的依赖里去掉 `portable-pty`。** 外面包一层 `kelp-pty`（或者 `kelp-app` 里的 `pty` 模块），对 app 只暴露这些：
+
+```rust
+pub struct PtyOptions { shell: Option<(PathBuf, Vec<String>)>, cwd: Option<PathBuf>, env: Vec<(String, String)>, size: PtySize }
+pub struct PtySize { cols: u16, rows: u16, cell_w_px: u16, cell_h_px: u16 }
+pub fn spawn(opts) -> Result<PtyHandle>;  // 返回后由 pty-io 线程接管
+impl PtyHandle { fn foreground_pgid(&self) -> Option<i32>; fn child_pid(&self) -> u32; }
+```
+
+满足以下任一条件时，把 tty 模块拷进 `kelp-pty` 自己维护（许可允许，约 600 行），不再依赖 alacritty_terminal：
+
+- 需要去掉 `ALACRITTY_WINDOW_ID` 和 `WINDOWID`。【推断】有些工具可能靠它们认出 alacritty，进而走错兼容分支。Codex 识别终端时 `TERM_PROGRAM` 优先，影响应该不大。
+- 需要改 ConPTY 的 flags（见 §2.3）。
+- kelp-vt 成为默认内核之后，想让 app 彻底摆脱 alacritty_terminal。
+
+### 2.2 子进程环境
+
+| 变量 | 值 | 说明 |
+|---|---|---|
+| `TERM` | `xterm-256color` | 【决策】不调用 alacritty 的 `setup_env()`。以后自带 `xterm-kelp` terminfo 再说 |
+| `COLORTERM` | `truecolor` | |
+| `TERM_PROGRAM` / `TERM_PROGRAM_VERSION` | `Kelp` / crate 版本 | agent-cli-integration.md §6.3 推荐选项 1 |
+| `KELP_PANE_ID` | UUID，每个 pane 一个，跨重启保持 | hook 继承后用它定位 pane（agent-cli-integration.md §7 待验证项 #4） |
+| `KELP_SOCKET` | socket 的绝对路径 | 见 §6.1 |
+| `KELP_TOKEN` | 每个 pane 随机 128 bit，hex 编码 | 防止伪造上报 |
+
+【推断】`LANG` 和 `LC_*`：从 Finder 或 Dock 启动的 app 通常拿不到这些变量，而 shell 里的中文显示依赖 UTF-8 locale。如果 `LANG` 没设，就补一个 `en_US.UTF-8`（Terminal.app 和 Ghostty 都这么做，需要核实）。
+
+### 2.3 Windows（ConPTY）要考虑的事
+
+以下全部是【推断】，v1 不做 Windows，只保证接口不挡路：
+
+- **键盘编码会被 ConPTY 改写**：输入先经过 conhost 翻译成 `INPUT_RECORD`，再交给控制台程序。kitty 键盘协议这类 conhost 不认识的序列可能被吞掉，或者被改写。需要实测旁加载的新版 `conpty.dll` 加 `PSEUDOCONSOLE_WIN32_INPUT_MODE`，以及 portable-pty 里定义的 `PSEUDOCONSOLE_PASSTHROUGH_MODE (0x8)` 的效果。alacritty 传的 flags 是 0，所以这是可能需要自己维护 tty 模块的首要原因。
+- **ConPTY 会自己重画屏幕**：resize 之后 conhost 会按它维护的缓冲区重新输出整屏内容，可能和内核自己的 reflow 冲突，导致内容重复或错位。`RESIZE_QUIRK` 就是为此加的。
+- **没有前台进程组**：没有 `tcgetpgrp`，只能用 `CreateToolhelp32Snapshot` 遍历子进程树，按启发式规则找 agent 进程。`PtyHandle::foreground_pgid` 在 Windows 上要换成 `agent_candidates()` 之类的接口。
+- **子进程退出**：用 `WaitForSingleObject` 的 watcher 线程（alacritty 有 `ChildExitWatcher`），接口上和 SIGCHLD 等价。
+- **IPC**：Windows 上用 named pipe（`\\.\pipe\kelp-<user>-<pid>`），或者 AF_UNIX（Win10 1803 以后支持）。IPC 层要抽象成 `Listener`/`Stream`，不要直接用 `std::os::unix`。
+- **分发**：要把 `conpty.dll` 和 `OpenConsole.exe` 跟应用一起打包（Windows Terminal 项目提供），行为才不受系统版本影响。
+
+### 2.4 shell integration
+
+agent-cli-integration.md §6.4 要求的 OSC 133 A/B/C/D、OSC 7、preexec 上报命令行，由 app 随包分发 zsh、bash、fish 脚本，通过环境变量自动注入：zsh 用 `ZDOTDIR` 包装，bash 用 `--rcfile`，fish 用 `XDG_DATA_DIRS`。Ghostty 也是这个做法。v1 先做 zsh（macOS 默认 shell）。
+
+---
+
+## 3. 输入
+
+### 3.1 键盘
+
+处理顺序：
+
+1. **app 快捷键**先处理，命中就不再交给内核。
+
+   | 动作 | macOS | Windows / Linux |
+   |---|---|---|
+   | 新建 tab | Cmd+T | Ctrl+Shift+T |
+   | 关闭 tab | Cmd+W | Ctrl+Shift+W |
+   | 切到第 N 个 tab | Cmd+1…9 | Alt+1…9 |
+   | 上一个 / 下一个 tab | Cmd+Shift+[ / ] | Ctrl+Shift+Tab / Ctrl+Tab |
+   | 复制 / 粘贴 | Cmd+C / V | Ctrl+Shift+C / V |
+   | 回到底部 / 翻页 | Cmd+↑↓、Shift+PageUp/PageDown | Shift+PageUp/PageDown |
+   | 退出 | Cmd+Q | — |
+
+   v1 写死，不做配置界面。
+
+2. 其他按键翻译成内核无关的 `KeyInput`，交给内核编码：
+
+   ```rust
+   pub struct KeyInput {
+       pub action: KeyAction,          // Press | Repeat | Release
+       pub key: LogicalKey,            // 从 winit::keyboard::Key 映射过来，命名键加字符
+       pub physical: PhysicalKey,      // KeyCode，kitty 的 base layout key 要用
+       pub text: Option<SmolStr>,      // winit KeyEvent.text
+       pub unshifted: Option<char>,    // kitty 的 alternate keys 要用；macOS 用 key_without_modifiers()
+       pub mods: Mods,                 // shift/ctrl/alt/super，左右分开
+       pub location: KeyLocation,      // 小键盘 numpad 要用
+   }
+   // TerminalCore::encode_key(&KeyInput) -> Option<SmallVec<[u8; 16]>>
+   ```
+
+   **所有编码逻辑**都在内核里：legacy、kitty flags 1/2/4/8/16、modifyOtherKeys、DECCKM 应用光标键、DECKPAM 小键盘。app 不判断模式。Release 事件也要交给内核，只有在 kitty flag 2 打开时才会产生输出。
+
+3. 结果非空就发 `PtyMsg::Input`，同时"回到底部"并清除选区（照 alacritty 的默认行为）。
+
+- **Option 键**：【决策】v1 默认左 Option 当 Alt（`OptionAsAlt::OnlyLeft`），右 Option 保留 macOS 的特殊字符输入。【事实】winit 用 `WindowExtMacOS::set_option_as_alt` 设置（`$REG/winit-0.30.13/src/platform/macos.rs` L155–L164）。
+- 【事实】winit 在 macOS 上有个行为：IME 处于预编辑状态时，被 IME 消费的按键**不会**再发 `KeyboardInput`；只有 `doCommandBySelector` 判定不归 IME 管的按键才会转发（`$REG/winit-0.30.13/src/platform_impl/macos/view.rs` L442–L498 中的 `had_ime_input` 和 `forward_key_to_app`）。所以 app 不需要自己判断"这个键是否被 IME 吃掉了"，也不能在收到 `Ime::Commit` 时再按 `KeyEvent.text` 发一遍。
+
+### 3.2 IME 预编辑（macOS 重点）
+
+【事实】winit 0.30 的 `Ime` 事件有四种：`Enabled`、`Preedit(String, Option<(usize, usize)>)`（光标位置按**字节**索引；`None` 表示隐藏光标；空串表示清除预编辑）、`Commit(String)`（之前一定先来一个空的 `Preedit`）、`Disabled`（`$REG/winit-0.30.13/src/event.rs` L774–L803）。
+
+做法：
+
+- 创建窗口时调用 `set_ime_allowed(true)`，一直开着。【事实】macOS 上只有打开 IME 才能输入 dead key 组合字符（`window.rs` L1274–L1275）。
+- 预编辑状态**归 app**，每个 tab 一份：`preedit: Option<Preedit { text, cursor: Option<(usize, usize)> }>`。**不进内核**，因为它不是终端内容，不该被应用程序看见，也不该进 scrollback。
+- 渲染：构建快照时，从光标格子开始覆盖预编辑文本。宽度按 Unicode 宽度算（汉字占 2 格），加下划线，预编辑里的光标按字节索引换算成格子位置。如果超出右边界，整体左移，保证预编辑光标可见（Ghostty 也是这么做的，需要核实）。预编辑期间隐藏终端光标。这需要 `RenderSnapshot` 支持一个 overlay 字段，要和开发人员 2 对齐（见 §8）。
+- `Commit(text)`：清除预编辑，把 `text` 交给 `core.encode_text(&text)` 再写进 PTY。【推断】kitty flag 8（report all keys as escape codes）打开时，IME 提交的文本仍按 UTF-8 文本发送，Ghostty 是这么处理的，需要和开发人员 1 确认。
+- `Disabled`：清除预编辑，重画。
+
+**候选窗位置**：
+
+- 【事实】`Window::set_ime_cursor_area(position, size)` 接收窗口内容区坐标，macOS 实现会换算成逻辑坐标，在 `firstRectForCharacterRange` 里转成屏幕坐标返回给输入法（`window_delegate.rs` L1553–L1562、`view.rs` L377–L390）。
+- 计算方法：
+
+  ```
+  origin_px = content_origin（tab 栏高度加上内边距）
+            + (cursor_col + preedit_cursor_cells) * cell_w,
+              cursor_row * cell_h
+  size_px   = (cell_w, cell_h)
+  ```
+
+  全部用物理像素，传 `PhysicalPosition` 和 `PhysicalSize`，winit 自己除以 scale factor。【推断】macOS 中文输入法会把候选窗放在这个矩形下方；如果下方空间不够，会放到上方。
+- 更新时机：光标所在格子变化（每次取快照后比较）、预编辑变化、resize、scale factor 变化、切换 tab、视口滚动。**只在值变化时调用**，并且只在 `Enabled` 和 `Disabled` 之间调用（winit 文档的要求）。
+- 【推断】Claude Code 这类 TUI 自己画输入框，真实光标可能停在输入框里，也可能被隐藏（DECTCEM）并移到别处。候选窗跟随的是"终端光标"，所以要实测 Claude Code 里的位置对不对。不对的话，再考虑用"最后一次光标可见时的位置"。这一条列入 §9 待验证。
+
+### 3.3 鼠标
+
+- **像素换算成格子**：`col = (x - origin_x) / cell_w`，`row = (y - origin_y) / cell_h`，夹在网格范围内。还要保留格子内的像素偏移，SGR-Pixels（1016）要用，选区判断左右半格也要用。
+- **上报 vs 选区**：内核报告当前鼠标模式（1000/1002/1003，编码方式 SGR 1006 或 1016）。开了上报时，按键、移动、滚轮都交给 `core.encode_mouse(MouseInput)`。**按住 Shift 时绕过上报**，改做本地选区（各家终端的惯例）。
+- **滚轮**：
+  1. 开了鼠标上报：编码成滚轮按键（64/65）。
+  2. 在 alt screen、没开上报、开了 alternate scroll（1007）：转成 ↑/↓ 方向键。
+  3. 其他情况：滚动 scrollback 视口。
+- **触控板**：macOS 触控板发 `MouseScrollDelta::PixelDelta`，按 `cell_h` 累积，不足一行的余量留到下次。【推断】Claude Code 的 fullscreen 模式用 alt screen 加鼠标捕获（agent-cli-integration.md §2.2），这时滚动走第 1 条，由 Claude Code 自己滚。
+- **焦点上报（1004）**：`WindowEvent::Focused` 和切换 tab 都要触发 `core.encode_focus(bool)`。【事实】两个 CLI 都靠焦点判断"用户是否离开"，再决定发不发通知（agent-cli-integration.md §2.2、§3.3）。注意不要在 bracketed paste 中途插入焦点事件（§2.7）：粘贴是一次性写入的，只要焦点事件和粘贴走同一个 `PtyMsg` 队列，就不会插进中间。
+
+### 3.4 选区
+
+【决策】**选区状态放在内核**：锚点要跟着内容走（新输出把内容推进 scrollback、resize 时 reflow），只有存储层知道行的身份。Ghostty 用 `Pin`，alacritty 的 `Selection` 也在 `Term` 里。
+
+app 负责的手势：
+
+| 手势 | 选区操作 |
+|---|---|
+| 单击拖动 | `start(Simple)` → `update` |
+| 双击 | 选词（分词规则由内核定，比如 URL 和路径的字符集） |
+| 三击 | 选行 |
+| Shift+单击 | 扩展已有选区 |
+| Option+拖动 | 块选择（矩形） |
+| 拖到窗口上下边缘外 | 自动滚动（定时器，速度和越界距离成正比） |
+
+需要的内核接口：`selection_start(point, kind)`、`selection_update(point)`、`selection_clear()`、`selection_text() -> Option<String>`。快照里带上选区范围，供渲染高亮。
+
+### 3.5 复制、粘贴和 OSC 52
+
+- **剪贴板**：主线程创建一个 `arboard::Clipboard`，长期持有，用 `get_text()` / `set_text()`（【事实】`$REG/arboard-3.7.0/src/lib.rs` L90–L99）。Linux 上的 primary selection 以后用 `LinuxClipboardKind::Primary` 加"选中即复制"，v1 不做。
+- **复制**：Cmd+C → `core.selection_text()` → `set_text`。没有选区时，Cmd+C **不发** `^C`（macOS 惯例）。
+- **粘贴**：Cmd+V → `get_text()` → `core.encode_paste(&text)`。由内核根据 2004 模式决定：开了 bracketed paste，就包上 `ESC[200~ … ESC[201~`，并去掉文本里的 `ESC[201~`，防止提前结束粘贴；没开，就把 `\n` 换成 `\r`。【推断】没开 bracketed paste 时粘贴多行文本有安全风险（每一行都会立刻执行）。v1 先不弹确认框，等配置系统做好后加上。
+- **OSC 52**：内核解析后发 `CoreEvent::ClipboardStore { selection, data }` 或 `ClipboardLoad`。app 的策略：
+  - 【决策】**写入**：v1 默认允许，单次最大 1 MiB，写入后在 tab 栏或状态区显示一条提示，文案用 "Copied to clipboard"。依据：Claude Code 复制选区时会回退到 OSC 52（agent-cli-integration.md §2.2），默认禁用会让它在 fullscreen 模式下复制不了。
+  - **读取**：默认拒绝，不应答。调研文档要求"读取默认关闭"。
+
+---
+
+## 4. resize、scale factor、scrollback 和多 tab
+
+### 4.1 网格尺寸
+
+```
+cell_w, cell_h  由 kelp-render 根据字体和 scale factor 给出（物理像素）
+content = inner_size - tab 栏高度（自绘方案才有） - 2 * padding
+cols = max(content.w / cell_w, 2)，rows = max(content.h / cell_h, 1)
+```
+
+除不尽的余数放在右侧和底部。【决策】v1 不调用 `set_resize_increments` 把窗口尺寸吸附到格子整数倍：吸附在 macOS 上会让窗口拖动不跟手，体验差。
+
+### 4.2 resize 流程
+
+1. `WindowEvent::Resized(physical)` 时：先重配 surface（每次都要），重算 `cols × rows`。如果变化了，只把"待处理的网格尺寸"记下来。
+2. 在 `about_to_wait` 里**合并**本轮所有 resize（macOS 拖动窗口时会连续收到很多 `Resized`），然后对**这个窗口里的所有 tab** 依次：
+   1. 加锁，`core.resize(cols, rows)`（内核 reflow），放锁；
+   2. 发 `PtyMsg::Resize(PtySize { cols, rows, cell_w, cell_h })`，PTY 线程调用 `TIOCSWINSZ`，子进程收到 SIGWINCH。
+3. 顺序是"先 reflow 内核，再通知子进程"。这样子进程收到 SIGWINCH 后重画时，内核已经是新尺寸。
+
+【决策】**后台 tab 也立即 resize**，不等切过去再说。原因：后台 tab 里的 Claude Code 是按自己认为的尺寸画界面的，晚一点 resize 会导致切过去时先看到一帧错乱的画面，还会让 OSC 7501 状态的上下文对不上。代价是 N 个 tab 都要 reflow。【推断】reflow 成本和 scrollback 大小成正比，需要实测 10 个 tab、每个 1 万行的 resize 耗时。如果太慢，后台 tab 改成 100 ms 防抖。
+
+### 4.3 scale factor 变化
+
+1. `ScaleFactorChanged`（拖到另一块屏幕时）：winit 0.30 默认保持逻辑尺寸，随后会来一次 `Resized`。
+2. app 通知 kelp-render 按新的 scale factor 重新计算字体像素大小（pt × scale）和格子尺寸，并重置字形图集（render-proto 已经实现）。
+3. 拿到新的 `cell_w` 和 `cell_h` 后，走 §4.2 的 resize 流程。像素尺寸变了但行列数可能不变，这时仍要发 `PtyMsg::Resize`，因为 `TIOCSWINSZ` 里有像素尺寸字段，kitty 图片协议等功能要用。
+4. 【事实】render-proto 只有一块屏幕，**没测过跨屏拖动**（render-proto.md L57）。列入验证项。
+
+### 4.4 scrollback 视口
+
+- 视口偏移（`display_offset`）放在内核，原因同选区。app 调用 `core.scroll_viewport(Scroll::Lines(n) | PageUp | PageDown | Top | Bottom)`。
+- 回到底部的时机：用户按键（交给内核编码的那类）、粘贴、IME 提交。滚动到上面时**有新输出不跳回底部**（alacritty 的默认行为）。
+- scrollback 上限由内核配置。【事实】libghostty 只有按字节限制才快（handoff.md §4）。建议 kelp-vt 也按字节计，app 默认给 10 MiB，具体数值和开发人员 1 商量。
+- v1 没有滚动条和搜索，内核接口给搜索留好位置就行。
+
+### 4.5 数据结构
+
+```rust
+struct App {
+    windows: HashMap<WindowId, WindowState>,
+    tabs: SlotMap<TabId, Tab>,        // tab 不属于某个窗口，由 TabHost 决定放在哪里（§5）
+    host: Box<dyn TabHost>,
+    proxy: EventLoopProxy<UserEvent>,
+    clipboard: arboard::Clipboard,
+    ipc: IpcHandle,                   // ipc 线程的 sender
+    agents: AgentsHandle,             // agents 线程的 sender
+    config: Config,                   // v1 只有写死的默认值
+}
+
+struct WindowState {
+    window: Arc<Window>,
+    renderer: kelp_render::Renderer,  // 一个 surface
+    metrics: CellMetrics,             // cell_w/h、baseline、scale factor
+    grid: GridSize,                   // 当前的行列数
+    pending_grid: Option<GridSize>,   // §4.2 合并 resize 用
+    focused: bool,
+    occluded: bool,
+    ime_enabled: bool,
+    last_ime_area: Option<(PhysicalPosition<u32>, PhysicalSize<u32>)>,
+}
+
+struct Tab {
+    id: TabId,
+    pane: Pane,                       // v1 一个 tab 一个 pane；以后做分屏时改成 pane 树
+    title: TitleState,                // OSC 0/2 标题、OSC 7 cwd、进程名，用于生成显示标题
+    agent: AgentView,                 // 从 kelp-agents 的融合结果复制一份：状态、未读、来源、名字
+    attention: Attention,             // BEL、未读的 done
+}
+
+struct Pane {
+    pane_id: Uuid,                    // KELP_PANE_ID
+    token: [u8; 16],                  // KELP_TOKEN
+    core: Arc<FairMutex<Box<dyn TerminalCore>>>,
+    io: PtyIoHandle,                  // tx: Sender<PtyMsg>、poller 唤醒、JoinHandle
+    child_pid: u32,
+    wakeup_pending: Arc<AtomicBool>,
+    preedit: Option<Preedit>,
+    exited: Option<ExitStatus>,       // 子进程退出后 tab 保留，显示 "Process exited"，按任意键关闭
+    snapshot: RenderSnapshot,         // 每个 pane 一个可复用 buffer，减少分配
+}
+```
+
+- `TabId` 用 slotmap，这样 tab 在 UI 层面换窗口（原生方案里把 tab 拖出去）时 ID 不变。
+- `Pane` 单独作为一层，现在多一层间接，换来以后分屏时不用改 agent 集成和 IPC：它们都按 `pane_id` 寻址。
+- 关闭 tab：发 `PtyMsg::Shutdown` → PTY 线程退出 → drop 掉 `Pty` → 从 slotmap 移除。【事实】alacritty 的 `Pty::drop` 会给子进程发 `SIGHUP`，然后**阻塞调用** `child.wait()`（`tty/unix.rs` L309–L320）。所以 **drop 必须发生在 PTY 线程里，不能在主线程**，否则一个忽略 SIGHUP 的子进程会卡住 UI。主线程不 join PTY 线程，让它自己退出。如果前台进程不是 shell（说明有程序在跑），弹确认框。v1 先只在 Claude Code 或 Codex 运行时确认。
+
+---
+
+## 5. tab 栏：两种 UI 方案都能接
+
+orchestrator 还在调研 UI 方案（`docs/research/ui-approaches.md`）。app 这边让 tab 栏只通过下面的接口和 app 交互：
+
+```rust
+/// app → tab 栏：每次 tab 列表、标题、状态变化时推送一份完整模型（tab 数量很少，直接全量）
+struct TabBarModel { tabs: Vec<TabItem>, active: TabId }
+struct TabItem {
+    id: TabId,
+    title: String,                    // 显示标题（已去掉 agent 标题里的 spinner 字形）
+    agent: Option<AgentBadge>,        // §6.4
+    unread: bool,
+    progress: Option<Progress>,       // OSC 9;4
+    exited: bool,
+}
+
+/// tab 栏 → app
+enum TabAction { Select(TabId), Close(TabId), New, Move { id: TabId, to: usize }, Rename(TabId, String) }
+
+/// 决定 tab 和窗口的对应关系，以及 tab 栏画在哪里
+trait TabHost {
+    fn open_tab(&mut self, app: &mut AppCtx, tab: TabId);   // 自绘方案：加进当前窗口；原生方案：新建一个 NSWindow
+    fn close_tab(&mut self, app: &mut AppCtx, tab: TabId);
+    fn activate(&mut self, app: &mut AppCtx, tab: TabId);
+    fn update_model(&mut self, model: &TabBarModel);
+    fn content_rect(&self, window: WindowId) -> PhysicalRect; // 终端内容区（扣掉 tab 栏）
+    fn window_event(&mut self, ev: &WindowEvent) -> Option<TabAction>; // 自绘方案用来做 tab 栏的鼠标命中测试
+}
+```
+
+| | 方案 A：统一自绘 | 方案 B：macOS 原生 tab |
+|---|---|---|
+| 窗口和 tab 的关系 | 一个窗口、一个 surface，承载多个 tab，只画活动的那个 | **每个 tab 一个 NSWindow**，由系统组成 tab 组。【事实】winit 提供了 `set_tabbing_identifier`、`select_next_tab`、`select_tab_at_index`、`num_tabs`（`$REG/winit-0.30.13/src/platform/macos.rs` L117–L134） |
+| tab 栏怎么画 | kelp-render 在内容区顶部画一条（复用文字渲染），`content_rect` 扣掉这一条的高度 | 系统画。`content_rect` 就是整个内容区 |
+| agent 状态显示 | 想怎么画都行（spinner、圆点、进度条） | 【推断】原生 tab 只能显示标题，可能还能加图标（需要通过 objc2 调用 `NSWindowTab.accessoryView`），能力有限，需要调研 |
+| 跨平台 | 三个平台一致 | 只有 macOS；Windows 和 Linux 仍要自绘 |
+| 对数据结构的影响 | `WindowState` 1 : N `Tab` | `WindowState` 1 : 1 `Tab`，每个 tab 有自己的 surface 和 renderer |
+
+因为 `Tab` 不挂在 `WindowState` 下面，而是由 `TabHost` 决定映射关系，**两种方案都不用改 `Tab`、`Pane`、PTY 和 agent 集成**。
+
+v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能展示 agent 状态。等 UI 方案定下来，再决定要不要加 `MacNativeHost`。
+
+---
+
+## 6. agent 集成：app 层
+
+总体设计以 agent-cli-integration.md §6.6–§6.8 为准，这里只写 app 层怎么落地。【决策】crate 划分沿用调研 §6.11 的建议：`kelp-ipc`（协议类型、socket 服务端和客户端）、`kelp-cli`（bin，名字叫 `kelp`）、`kelp-agents`（进程探测、hook JSON 解析、状态融合）。新增 crate 需要 orchestrator 同意。
+
+### 6.1 unix socket 服务端
+
+- **路径**：
+  - 【决策】每个 Kelp 实例一个 socket：`~/Library/Application Support/Kelp/run/kelp-<pid>.sock`。通过 `KELP_SOCKET` 告诉子进程，hook 继承这个变量，就能找到正确的实例。
+  - 另外维护一个 `kelp.sock` 符号链接，指向最近启动的实例，供在 Kelp 外部运行的 `kelp` 命令使用。
+- **路径长度**：【事实】macOS 的 `sun_path` 最长 104 字节。如果超长，退回到 `$TMPDIR/kelp-<uid>/`。
+- **权限**：目录 0700，socket 0600。每条消息带 `pane_id` 和 `token`，服务端核对 token 是否属于这个 pane；不匹配就丢弃，并记一条日志。
+- **启动**：清理 `run/` 下已经没有对应进程的旧 socket（尝试 connect，连不上就删掉）。
+- **协议**：NDJSON 上的 JSON-RPC 2.0。每行一个对象，带 `"v": 1` 版本字段。hook 上报用 notification（没有 `id`，不需要回复）；`session list` 之类的查询用 request。
+- **线程**：ipc 线程用阻塞 accept。每个连接读到 EOF 或者读满 1 MiB 为止，读超时 1 s。hook 连接都是短连接，一个线程足够。解析后的消息通过 `proxy.send_event(UserEvent::Ipc(msg, reply: Option<oneshot::Sender>))` 交给主线程。
+- **hook 原始 JSON 的解析**放在 `kelp-agents`，在 agents 线程里做，不占主线程。
+
+### 6.2 `kelp` CLI
+
+- **独立的 bin crate**（`crates/kelp-cli`，产出的二进制叫 `kelp`）。依赖只有 `kelp-ipc` 的协议类型和 `serde_json`：不用 clap（自己写参数解析，或者用 lexopt），不用 tokio，不用 log。release 构建开 `panic = "abort"`。
+- **启动时间目标是冷启动 < 5 ms**（调研 §6.6）。用 `hyperfine` 测 `kelp agent event … < sample.json`，测量方法写进 CI。
+- **`kelp agent event --agent claude --event Stop`** 的流程：
+  1. 从 stdin 读 hook 的 JSON，最多 1 MiB，读超时 200 ms；
+  2. 读环境变量 `KELP_SOCKET`、`KELP_PANE_ID`、`KELP_TOKEN`，读 `getppid()`（就是 agent 进程的 pid）；
+  3. 组装成 `{"jsonrpc":"2.0","method":"agent.event","params":{v, pane_id, token, agent, event, agent_pid, payload}}`；
+  4. connect，写一行，关闭，**不等回复**。
+- **出错一律静默，退出码 0**：缺环境变量、连不上 socket、超时都一样。终端没在运行时，不能影响 agent。
+- 其他子命令（`report`、`notify`、`session list --json`、`statusline`、`codex-notify`）按调研 §6.6 的清单分批实现。v1 只做 `agent event`、`agent report`、`session list`。
+
+### 6.3 按进程树识别会话
+
+- **触发条件**：某个 pane 有 PTY 输出，并且距离上次探测超过 1 s；或者收到 OSC 133;C（命令开始）、133;D（命令结束）；或者收到 hook 上报。也就是事件驱动，每个 pane 最多 1 Hz。完全空闲的 pane 不探测。
+- **流程**：主线程从 `PtyHandle::foreground_pgid()` 拿到 pgid（`tcgetpgrp` 本身很便宜），然后连同 pane_id 一起发给 agents 线程。agents 线程依次：
+  1. `proc_listpids(PROC_PGRP_ONLY, pgid)`；
+  2. 对每个 pid 调 `proc_pidpath` 和 `sysctl KERN_PROCARGS2`；
+  3. 按调研 §6.5 的规则识别是不是 Claude 或 Codex。注意要看 exe 路径，不能看命令字符串，因为用户用了 alias。
+  4. 认出 Claude 后，读 `~/.claude/sessions/<pid>.json`，**绝不读 `.key` 文件**；
+  5. 通过 `proxy` 把 `AgentDetected { pane_id, agent, pid, session_id, name, ... }` 发回主线程。
+- 【推断】`proc_pidpath` 和 `KERN_PROCARGS2` 只能查同一用户的进程，正好满足需要。性能需要实测，预计每个 pid 在 100 µs 以内。
+
+### 6.4 在 tab 上显示 OSC 7501 状态
+
+- **数据流**：
+  1. 内核解析 OSC 7501，放进自己的程序状态记录树（规范 rev 0.4：LRU、遇到 133;A 时丢弃等规则都在内核里实现）；
+  2. 内核发 `CoreEvent::ProgramStatus(changed)`；
+  3. app 转给 `kelp-agents` 的融合器，和 hook、进程探测的结果一起，按调研 §6.8 的优先级合成 `AgentState`；
+  4. 结果写进 `Tab.agent`，刷新 `TabBarModel`。
+- 内核必须应答 `OSC 7501;?`，这条路径在 PTY 线程内完成（§1.4），app 不用管。
+- **显示**（遵守 AGENTS.md：No sparkles，朴素图标，英文 sentence case）：
+
+  | 状态 | tab 上的标记 | tooltip 文案 |
+  |---|---|---|
+  | working | 小圆弧 spinner，约 8 fps；用 `WaitUntil` 驱动，只重画 tab 栏那一条 | "Working" |
+  | blocked(permission) | 实心圆点，用强调色 | "Waiting for permission" |
+  | blocked(question) | 实心圆点，用强调色 | "Waiting for input" |
+  | blocked(auth) | 实心圆点，用强调色 | "Waiting for sign-in" |
+  | done 且未读 | 实心圆点，用中性色 | "Done" |
+  | error | 叹号三角 | "Error"，如果有原因就附上（比如 "Error: rate limit"） |
+  | idle、done 已读 | 不显示 | — |
+  | 带进度 | tab 底部一条进度线 | "Working · 40%" |
+
+- **未读规则**：状态变成 done 时，如果这个 tab 不是活动 tab，或者窗口没有焦点，就标为未读。用户切到这个 tab 并且窗口有焦点时，清除未读，状态回到 idle。
+- 【推断】**系统通知**（macOS 通知中心）只在 blocked 或 done，并且 tab 不可见或窗口失焦时发送；同一个 pane 的同一轮，在 2 秒内合并成一条（调研 §6.8）。v1 可以先只做 tab 角标和 Dock 图标角标，不做系统通知，因为系统通知需要申请权限、做签名，和打包流程绑在一起。
+- **标题**：如果 OSC 0/2 标题以 Braille spinner（U+2800–U+28FF）或 `✳` 开头，显示时去掉这个字形，因为 tab 上已经有状态标记了。
+
+---
+
+## 7. 第一版范围对照
+
+| 第一版要求 | 本草案对应 | 依赖 |
+|---|---|---|
+| 一个窗口、多个 tab | §4.5、§5 的 `SelfDrawnHost` | kelp-render 画 tab 栏（或者先用一条简单的色块，加上文字） |
+| 能跑 shell | §2 | 联调期用 alacritty_terminal 当内核 |
+| 能跑 Claude Code | §1.4 能力应答、§3 kitty 键盘和焦点、§3.5 bracketed paste 和 OSC 52 | 内核的应答和编码 |
+| 中文输入法正常 | §3.2 | 快照要支持 overlay（开发人员 2） |
+| tab 上显示 OSC 7501 状态 | §6.4 | 内核解析 OSC 7501。【事实】alacritty_terminal 0.26 和 vte 0.15 的源码里都没有 7501，所以联调期这一项要等 kelp-vt，或者先只靠 hook 和进程探测 |
+| 不做 | 分屏、配置界面、主题 | 数据结构留了 `Pane` 这一层 |
+
+---
+
+## 8. 需要接口 crate 提供的东西（和 orchestrator 对齐）
+
+下面是 app 对 `TerminalCore` 和 `RenderSnapshot` 的最低需求，只列语义，签名由 orchestrator 定：
+
+**TerminalCore**
+- `feed(&mut self, bytes: &[u8], replies: &mut Vec<u8>)`：解析字节，应答写进 `replies`，由 PTY 线程写回 PTY。
+- `sync_deadline() -> Option<Instant>`：DEC 2026 同步输出的超时，到期后 PTY 线程调用 `sync_timeout()`。
+- `resize(cols, rows, cell_px)`。
+- `encode_key(&KeyInput)`、`encode_text(&str)`、`encode_paste(&str)`、`encode_mouse(&MouseInput)`、`encode_focus(bool)`：返回字节；不需要输出时返回 `None`。
+- `mouse_mode() -> MouseMode`（app 要据此判断 Shift 绕过和滚轮的去向）、`alt_screen()`、`alternate_scroll()`。
+- 选区：`selection_start(point, kind)`、`selection_update(point)`、`selection_clear()`、`selection_text()`。
+- 视口：`scroll_viewport(Scroll)`、`display_offset()`。
+- 快照：`snapshot_into(&mut RenderSnapshot)`，只拷脏行，返回"有没有变化"；同步输出期间返回"没有变化"。
+- 命中测试：`hyperlink_at(point) -> Option<&str>`（OSC 8）、`cursor() -> CursorState`（位置、是否可见、形状，IME 定位要用）。
+- 事件：`drain_events(&mut Vec<CoreEvent>)`。事件类型包括 Title、Bell、Cwd（OSC 7）、Prompt（OSC 133 A/B/C/D 和退出码）、ClipboardStore、ClipboardLoad、ProgramStatus（OSC 7501）、Progress（OSC 9;4）、Notify（OSC 9/777/99）、ChildExit。
+- `Send` 即可，不要求 `Sync`（外面有锁）。
+
+**RenderSnapshot（和开发人员 2 对齐）**
+- 格子数据、脏行掩码、光标、选区范围、OSC 8 hover 高亮。
+- **overlay 层**：IME 预编辑文本（加下划线、带预编辑光标），以后还可以放搜索高亮。
+- 自绘方案的 tab 栏：要么 kelp-render 提供"在指定矩形里画一行文字和几个图元"的接口，要么 tab 栏自己生成一份迷你快照交给渲染器。倾向后者，复用同一条文字管线。
+
+---
+
+## 9. 待验证问题
+
+| # | 问题 | 怎么验证 |
+|---|---|---|
+| 1 | 在 Claude Code 里，IME 候选窗跟随终端光标的位置对不对（它可能把光标隐藏起来，挪到别处） | 骨架做好后，在 Claude Code 输入框里用拼音输入 |
+| 2 | 10 个 tab、每个 1 万行 scrollback 时，resize 一次 reflow 的总耗时 | 用 alacritty 后端实测，kelp-vt 好了再测一次 |
+| 3 | 跨屏拖动窗口（scale 2 和 1 之间）时，surface 和图集重建是否正常 | 需要外接显示器 |
+| 4 | 从 Finder 启动时 `LANG` 是否为空，以及 login shell 会不会补上 | 打包成 .app 后检查 |
+| 5 | 关闭 tab 时（drop 会发 SIGHUP，见 §4.5），shell 里用 `nohup` 或 `disown` 挂起的后台作业会怎样；子进程忽略 SIGHUP 时，PTY 线程会不会一直挂着 | 实测；必要时加超时，超时后发 SIGKILL |
+| 6 | `kelp` CLI 的冷启动时间（目标 < 5 ms） | hyperfine |
+| 7 | 进程探测每个 pid 的耗时 | 微基准 |
+| 8 | 子进程会不会继承 Kelp 里非 CLOEXEC 的 fd（比如 Metal 或 CoreText 打开的） | 在 shell 里跑 `lsof -p $$` |
+| 9 | ConPTY 加旁加载 `conpty.dll` 后，kitty 键盘协议能不能透传（Windows 阶段再做） | Windows 实测 |
+
+---
+
+## 10. 实现顺序（在我的 worktree 里，不依赖接口的部分先做）
+
+1. **窗口骨架**：winit `ApplicationHandler`、隐藏创建后设置尺寸再显示（render-proto 的经验）、Occluded 和 Focused 处理、`UserEvent` 枚举和 proxy、app 快捷键表。
+2. **PTY 层**：`pty` 模块包装 alacritty tty、PTY I/O 线程（poll、消息队列、SIGCHLD）、环境变量注入、前台 pgid。先用一个 `RawSink` 把 PTY 输出打到日志里，验证 shell 能起来、resize 能生效。
+3. **IPC 雏形**：`kelp-ipc` 的协议类型和服务端线程，`kelp-cli` 的 `agent event`，加上启动时间基准。
+4. 接口 crate 定下来以后：接内核、快照、输入编码、IME、选区、tab 栏。

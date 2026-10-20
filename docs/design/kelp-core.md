@@ -1,0 +1,40 @@
+# kelp-core 接口定稿记录
+
+> 作者：orchestrator · 2026-10-20 · 代码：`crates/kelp-core`
+> 合并了三份草案：`kelp-vt.md` §5、`kelp-render.md` §6–7、`kelp-app.md` §8。以代码为准，这里只记取舍。
+
+## crate 边界
+
+| crate | 负责 | 负责人 |
+|---|---|---|
+| kelp-core | 接口类型和 `TerminalCore` trait，只依赖 bitflags | orchestrator |
+| kelp-vt | 纯内核：不带锁，不碰 PTY 和时钟 | kelp-52 |
+| kelp-vt-difftest | 差分测试：alacritty 是 dev 依赖，libghostty 放在 `ghostty` feature 后面 | kelp-52 |
+| kelp-term | 宿主：PTY（从 alacritty vendor 的 tty 模块）、线程、FairMutex、事件分发 | kelp-aa |
+| kelp-term 的 alacritty 后端 | 联调期的临时内核，用 feature 隔开，最终不进产品构建 | kelp-31 |
+| kelp-render | 快照 → 像素，不依赖 winit | kelp-31 |
+| kelp-app、kelp-ipc、kelp-cli、kelp-agents | 窗口、输入、tab、socket、CLI、agent 识别 | kelp-aa |
+| kelp-rec | PTY 录制器（应答 `OSC 7501;?`） | orchestrator 派 subagent |
+
+## 取舍
+
+1. **Cell 16 B（采用 kelp-render 方案，没有采用 kelp-vt 的 24 B）**。下划线颜色和超链接很少用到，所以和多码点 grapheme 一起放进行内的 `extras` 表。grapheme 存成 `Row::text` 里的一段 `TextRange`，稳态下不分配内存。
+2. **快照是视口的完整镜像，按行存储（采用 kelp-vt 方案）**。没有采用 kelp-render 后来改的"扁平存储 + 只放脏行"，理由有两个：
+   - 渲染端自己也要重建行（选区、光标闪烁、悬停），所以手里必须有所有行的数据；
+   - 整屏滚动时，镜像只要 `Vec<Row>::rotate_left`，不用搬动格子数据。
+3. **damage 由内核追加、渲染端清除**。这是新增的约定，替代"每份快照必须被完整消费"：
+   - 渲染端没来得及吸收的变化会累加到下一次快照里，结构上就不会丢更新；
+   - 滚动的合并规则写在 `Damage::merge_scroll` 里，有单元测试，两个后端共用；
+   - 只有整屏滚动才报 scroll，局部滚动区一律把区域里的行标脏，`full` 只留给尺寸、切屏、调色板、RIS 这几种情况。
+4. **快照和终端一一对应**，靠 `source = (terminal id, seq)` 校验。对不上时内核整份重写，这样新建 pane、切换后端都不用靠调用方记得调 reset。
+5. **IME 预编辑不进内核，也不进快照**，用 `Renderer::set_preedit` 交给渲染端画（kelp-render §5.8）。
+6. **选区归内核**：app 用 `SelectOp` 传视口坐标，内核换算成自己的位置记录；快照只给视口坐标下的 `SelectionSpan`。
+7. **调色板数据归内核，解析归渲染端**。光标颜色只放在 `Palette` 里一处。
+8. **超链接**：快照里只有 `HyperlinkId`，URI 用 `hit_test` 查。没有采用 kelp-vt 的 `new_links` 列表。
+9. **KeyEvent** 按 winit 0.30 的 logical_key、key_without_modifiers、physical_key、location、state、text 设计，但不依赖 winit。新增 `encode_text`，给输入法提交的文本用。
+10. **锁的约定**写在 trait 文档里：PTY 侧每次持锁最多 64 KiB；渲染侧持锁时只调用 `snapshot`；内核不在持锁时回调任何东西。
+
+## 采纳 kelp-vt 补充的验收标准
+
+- g：除 `parser/` 以外不写 `unsafe`。采纳。
+- h：用录制器确认 Claude Code 和 Codex 运行时没有宽度错位或闪烁。采纳，等 kelp-rec 好了再做。

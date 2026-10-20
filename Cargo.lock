@@ -1110,6 +1110,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kelp-core"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
 name = "kelp-render"
 version = "0.1.0"
 dependencies = [

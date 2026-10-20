@@ -1,0 +1,187 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::color::Palette;
+use crate::event::{ClipboardKind, ProgramStatus, TermEvent};
+use crate::grid::HyperlinkId;
+use crate::input::{KeyEvent, MouseEvent};
+use crate::snapshot::{RenderSnapshot, ViewPoint};
+
+/// 给每个终端实例分配一个进程内唯一的 id，写进 `RenderSnapshot::source`。
+pub fn new_terminal_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridSize {
+    pub cols: u16,
+    pub rows: u16,
+    /// cell 的物理像素尺寸，用于应答 XTWINOPS 和 SGR-Pixels 鼠标。
+    pub cell_width_px: u16,
+    pub cell_height_px: u16,
+}
+
+/// 内核在 DA2、XTVERSION 里报告的身份。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipboardPolicy {
+    pub allow_write: bool,
+    pub allow_read: bool,
+    /// OSC 52 解码后的上限，超过就整条丢弃。
+    pub max_bytes: usize,
+}
+
+impl Default for ClipboardPolicy {
+    fn default() -> Self {
+        Self {
+            allow_write: true,
+            allow_read: false,
+            max_bytes: 1 << 20,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TermConfig {
+    pub size: GridSize,
+    /// scrollback 按字节限制（不按行数）。
+    pub scrollback_bytes: usize,
+    pub palette: Palette,
+    pub identity: Identity,
+    pub clipboard: ClipboardPolicy,
+    /// DEC 2026 同步更新的超时。
+    pub sync_timeout: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MouseTracking {
+    #[default]
+    Off,
+    /// 1000：只报按下和松开。
+    Click,
+    /// 1002：按住时的移动也报。
+    Drag,
+    /// 1003：所有移动都报。
+    Motion,
+}
+
+/// app 需要知道的模式，用来决定事件的去向（比如 Shift 绕过鼠标上报、滚轮是滚视口还是发给程序）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modes {
+    pub mouse: MouseTracking,
+    pub bracketed_paste: bool,
+    pub focus_reporting: bool,
+    pub alt_screen: bool,
+    /// 1007：alt screen 里滚轮转成方向键。
+    pub alternate_scroll: bool,
+    /// 当前生效的 kitty 键盘协议 flags。
+    pub kitty_keyboard: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewportScroll {
+    Lines(i32),
+    Pages(i32),
+    Top,
+    Bottom,
+    /// 跳到上一个 / 下一个 OSC 133 提示符。
+    PrevPrompt,
+    NextPrompt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionKind {
+    Char,
+    Word,
+    Line,
+    Block,
+}
+
+/// 选区操作，坐标是视口坐标。内核把它换算成自己的位置记录，滚动和 reflow 时选区跟着内容走。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectOp {
+    Start {
+        point: ViewPoint,
+        kind: SelectionKind,
+    },
+    Update {
+        point: ViewPoint,
+    },
+    Clear,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hyperlink {
+    pub id: HyperlinkId,
+    pub uri: Arc<str>,
+}
+
+/// OSC 133 划出的语义区。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemanticZone {
+    Prompt,
+    Input,
+    Output,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HitInfo {
+    pub hyperlink: Option<Hyperlink>,
+    pub zone: Option<SemanticZone>,
+}
+
+/// 终端内核。实现方是 kelp-vt，联调期还有 kelp-term 里的 alacritty 后端。
+///
+/// 内核本身不带锁，由宿主（kelp-term）放在公平锁里。约定：
+/// - PTY 侧每次持锁最多 `advance` 64 KiB，块与块之间放一次锁，避免渲染侧拿锁时被卡住；
+/// - 渲染侧持锁时只调用 `snapshot`，建实例等工作放锁后再做；
+/// - 内核不在持锁时回调任何东西。应答字节和事件先排队，宿主放锁后再取走处理。
+///
+/// 时间由调用方传入，这样测试可以确定性回放。
+pub trait TerminalCore: Send {
+    /// 解析 PTY 输出的字节。
+    fn advance(&mut self, bytes: &[u8], now: Instant);
+    /// 取走要写回 PTY 的应答（DA、DECRQM、OSC 7501;? 等），按产生顺序排列。
+    fn take_replies(&mut self, out: &mut Vec<u8>);
+    fn drain_events(&mut self, out: &mut Vec<TermEvent>);
+    /// 处理到期的定时器（DEC 2026 超时等），返回下次需要调用的时间。
+    fn tick(&mut self, now: Instant) -> Option<Instant>;
+    /// 子进程退出：清理 OSC 7501 里 working / blocked 的记录、重置 kitty 键盘栈等。
+    fn on_child_exit(&mut self);
+
+    fn resize(&mut self, size: GridSize);
+    /// 把变化写进快照，规则见 `snapshot` 模块的文档。
+    fn snapshot(&mut self, snap: &mut RenderSnapshot);
+
+    /// 以下编码方法根据当前模式把输入写进 `out`；当前模式下不该发送时返回 false。
+    fn encode_key(&self, event: &KeyEvent, out: &mut Vec<u8>) -> bool;
+    /// 输入法提交的文本。
+    fn encode_text(&self, text: &str, out: &mut Vec<u8>) -> bool;
+    fn encode_mouse(&self, event: &MouseEvent, out: &mut Vec<u8>) -> bool;
+    fn encode_focus(&self, focused: bool, out: &mut Vec<u8>) -> bool;
+    /// 开了 bracketed paste 时加上包裹，并过滤掉文本里的结束标记。
+    fn encode_paste(&self, text: &str, out: &mut Vec<u8>);
+
+    fn scroll_viewport(&mut self, scroll: ViewportScroll);
+    fn select(&mut self, op: SelectOp);
+    fn selection_text(&self) -> Option<String>;
+    fn hit_test(&self, point: ViewPoint) -> HitInfo;
+
+    /// 应答 `TermEvent::ClipboardLoad`。
+    fn reply_clipboard(&mut self, kind: ClipboardKind, data: &[u8]);
+    /// 设置基础调色板，也是 OSC 4/10/11/12 查询应答的数据来源。
+    fn set_palette(&mut self, palette: &Palette);
+
+    fn modes(&self) -> Modes;
+    /// 当前的 OSC 7501 记录。
+    fn program_status(&self) -> &[ProgramStatus];
+    fn cwd(&self) -> Option<&str>;
+    fn title(&self) -> &str;
+}

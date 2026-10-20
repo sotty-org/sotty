@@ -1,0 +1,497 @@
+# kelp-vt 设计草案
+
+> 作者：开发人员 1（kelp-52）· 日期：2026-10-20 · 状态：**草案，待 orchestrator（kelp-f1）审阅**
+>
+> 依据：`docs/handoff.md`、`docs/research/vt-bench.md`、`docs/research/terminal-landscape.md`、`docs/research/agent-cli-integration.md` §6–7，以及本机源码：vte 0.15.0（`~/.cargo/registry`）、Ghostty @ `765ea37`（`experiments/.tools/ghostty`）。
+>
+> 标注约定沿用调研文档：**【事实】**指已在源码或实测数据中核实；**【推断】**指设计判断，没有直接证据；**【待验证】**指需要原型或测试来确认。
+>
+> 前提（用户已拍板）：kelp-vt 是产品内核，走主线。libghostty-vt 和 alacritty_terminal **只作差分测试参照，不进产品构建**。
+>
+> 本文写到的接口只是提案，最终由 orchestrator 合进接口 crate。
+
+---
+
+## 0. 结论速览
+
+1. **解析层：fork vte 0.15，不自己写。** 把 vte vendor 进 `kelp-vt/src/parser/`，只打三个小补丁：批量 print、APC 分发、OSC 长度上限。理由见 §2。
+2. **存储：参照 Ghostty 的分页模型，用 safe Rust 重写。** 每个 cell 8 字节，样式、grapheme、超链接都按页去重存放；page 走池化复用；scrollback **按字节上限**整页修剪。目标是 1 万行 × 200 列时净内存 ≤ 25 MiB（参照值：libghostty 约 20 MiB，alacritty 约 51 MiB）。
+3. **并发：内核本身是单线程、无锁的普通 `struct`。** 锁由宿主（kelp-term）来加。渲染侧持锁时只做一件事：把脏行拷进 `RenderSnapshot`。"整屏上滚 N 行"作为 damage 里的独立字段上报。
+4. **事件和回写不在持锁时回调。** 内核把它们攒进队列，宿主解锁后再取走处理。
+5. **验收**：与 libghostty-vt 做差分回放，有意的差异进差异清单；吞吐五项都不低于 alacritty；内存 ≤ 25 MiB；fuzz 不 panic；esctest 通过率不低于 alacritty（§6、§8）。
+
+---
+
+## 1. 定位与 crate 边界
+
+```
+kelp-app ──► kelp-term ──► kelp-vt          （产品构建）
+                │              ▲
+                └─ PTY、线程、锁 │
+kelp-render ◄── RenderSnapshot ┘（类型来自接口 crate）
+
+kelp-vt-difftest（测试 crate，不进产品）
+  ├─ kelp-vt
+  ├─ alacritty_terminal（dev 依赖）
+  └─ libghostty-vt FFI（cargo feature `ghostty`，需要 Zig 0.16）
+```
+
+- **kelp-vt 是纯内核**：输入字节，维护状态，输出快照、事件和回写字节。它**不碰** PTY、线程、时钟源、剪贴板和字体。时间由调用方传入（`Instant`），这样测试可以确定性回放。
+- **kelp-term** 负责 PTY 读写线程、锁和事件分发。是否保留 alacritty 后端供 kelp-render、kelp-app 在内核就绪前联调，由 orchestrator 决定。按用户的拍板，alacritty 最终不进产品构建。
+- **kelp-vt-difftest** 是独立的测试 crate。它复用 `experiments/vt-bench` 里已有的 FFI、`build.rs`（静态库要单独放一个目录，还要额外链接 `-lc++`）和 `build-ghostty.sh`。不打开 `ghostty` feature 时，日常 `cargo test` 不需要 Zig，这一点符合 AGENTS.md。
+- 安全约束：除 `parser/`（vte 原有的少量 `unsafe`）外，crate 一律 `#![deny(unsafe_code)]`。【推断】自研内核用 safe Rust，能从结构上避免 Ghostty 10-13 修的那类 scrollback 修剪 use-after-free；剩下的是逻辑错误（例如 pin 指向已经修剪掉的页），要靠完整性检查和 fuzz 来抓（§6.4）。
+
+---
+
+## 2. 解析层：复用 vte（fork）
+
+### 2.1 事实
+
+- 【事实】vte 0.15.0 一共约 4.1k 行：`lib.rs` 1542 行、`params.rs` 144 行、`ansi.rs` 2458 行。许可是 Apache-2.0 OR MIT，可以 fork。
+- 【事实】底层 API 是 `Parser::advance(&mut Perform, &[u8])`，回调包括 `print(char)`、`execute(u8)`、`csi_dispatch(params, intermediates, ignore, char)`、`esc_dispatch`、`osc_dispatch(&[&[u8]], bell_terminated)`、`hook/put/unhook`（DCS）。`ansi.rs` 里的 `Processor`/`Handler` 是在它之上封装的 alacritty 语义层，**kelp-vt 不用这一层**：它把 DEC 2026 做成字节缓冲，OSC 的覆盖面也是 alacritty 的取舍。
+- 【事实】Ground 状态有快路径：先用 `memchr` 找 ESC，再整段 `str::from_utf8`。但 `ground_dispatch` 随后还是**逐个 char 回调 `print`**（`lib.rs:722`），没有批量接口。
+- 【事实】APC、PM、SOS 都进入 `SosPmApcString` 状态后被**丢弃**（`lib.rs:182`）。kitty graphics 走的是 APC（`ESC _ G … ST`），原版 vte 做不了。
+- 【事实】开启 `std` feature 时，`osc_raw` 是一个**不限长**的 `Vec<u8>`，上限检查只在 no_std 下生效（`lib.rs:425–551`）。也就是说，一段永远不结束的 OSC 会让内存无限增长。
+- 【事实】限制：OSC 最多 16 个 `;` 参数（`MAX_OSC_PARAMS`），CSI 最多 32 个参数，支持冒号子参数（SGR `4:3`、`58:2::r:g:b` 都要用到）。
+- 【事实】vt-bench 里吞吐最高的是 libghostty（ASCII 1399 MB/s），它用 SIMD 做 UTF-8 解码。alacritty（vte + `Term`）是 264 MB/s。这 264 里 vte 本身占多少，**没有测过**。【待验证】M0 先测"vte + 空 Perform"在五个负载上的吞吐。
+
+### 2.2 决定和理由
+
+**fork vte，不自己写解析器。** 理由：
+
+1. 【事实】解析器是最稳定的部分：Ghostty 的 Parser、csi、sgr、dcs 半年里每个只有 2–3 个提交。重写一个 Paul Williams 状态机拿不到差异化收益。真正的工作量在 dispatch 和状态上。
+2. 【事实】vte 经过 alacritty、Warp、Zed（后两者经由 alacritty）多年生产验证，自带测试。C1、CAN/SUB、跨块的半个 UTF-8、ESC 打断 OSC 这些边界情况都已经处理过。
+3. 【推断】要打的补丁很小，fork 维护成本低。上游 vte 发版很少，可以每季度 diff 一次上游。
+
+补丁清单（每个都是独立 commit，便于以后向上游提 PR）：
+
+| 补丁 | 内容 | 原因 |
+|---|---|---|
+| P-1 批量打印 | `Perform::print_str(&str)`，默认实现逐 char 调 `print`。Ground 快路径把一整段不含控制字符的文本交给 kelp-vt | 让内核可以对 ASCII 段做"整段写入当前行"的快路径（§3.4） |
+| P-2 APC | 新增 `apc_start/apc_put/apc_end` 回调，替代直接丢弃 | 为 kitty graphics（P2）预留；P2 之前收到的 APC 直接丢弃 |
+| P-3 OSC 上限 | std 下 `osc_raw` 也加上可配置上限（默认 1 MiB，OSC 52 单独放宽到 8 MiB），超限后丢弃整条 OSC | 防止内存 DoS；与 OSC 7501 规范"长度超限整条丢弃"的语义一致 |
+
+OSC 8 的 URI 里可能含 `;`：dispatch 时把第 3 个及之后的参数用 `;` 拼回去（alacritty 也是这么做的）。OSC 7501 的字段用 `:` 分隔，不受 16 参数上限影响。
+
+**不选"自己写"的情况**：如果 M0 的微基准显示 vte 本身就占了 ASCII 预算的大头，使得"ASCII ≥ alacritty"做不到，再考虑在 fork 里换成 SIMD 版 ground 扫描。仍然是在 fork 上改，不是重写。【推断】这种可能性很低：alacritty 用的就是 vte，而 ≥ alacritty 是底线目标。
+
+---
+
+## 3. 存储
+
+### 3.1 参照：Ghostty 的做法（【事实】，摘自 `src/terminal/page.zig`、`PageList.zig`）
+
+- `Cell` 是 `packed struct(u64)`，8 字节：2 位内容标签（单码点 / grapheme 首码点 / 仅背景调色板色 / 仅背景 RGB）、21 位码点、`style_id: u16`、`wide`（narrow / wide / spacer_tail / spacer_head）、`protected`、`hyperlink`、`semantic_content`（OSC 133）。
+- `Row` 也是 `packed struct(u64)`：cell 偏移、`wrap`/`wrap_continuation`，以及 `grapheme`/`styled`/`hyperlink` 三个"可以误报、不会漏报"的提示位。注释写明 `styled` 让清除类操作快了约 4 倍。另外还有 `semantic_prompt`、`dirty`。
+- 一个 Page 是**一整块内存**，页内全部用偏移引用：样式集合（引用计数加去重）、grapheme 分配器、超链接集合、字符串区。标准容量是 215×215 个 cell、128 种样式、8 KiB grapheme 空间；超出时换一个更大容量的页。
+- PageList 是页的链表加内存池（预热 4 页）。scrollback 可以按字节（`max_size`）或按行（`max_lines`）限制。vt-bench 实测按行限制的那条路径很慢（滚动负载 96 MB/s，按字节限制时 240 MB/s）。
+- 冷页可以做 LZ4 压缩（`compress/`）。
+
+### 3.2 kelp-vt 的存储模型
+
+【推断，均为设计决定】
+
+```rust
+// 8 字节，按位打包（手写 bit 操作，不依赖 unsafe）
+struct Cell(u64);
+//  bits  0..21  codepoint（0 = 空）
+//  bits 21..23  content tag: Codepoint | Grapheme | BgPalette | BgRgb
+//  bits 23..25  wide: Narrow | Wide | SpacerTail | SpacerHead
+//  bit  25      hyperlink（真值存在页内 hyperlink 映射里，key 是 cell 序号）
+//  bit  26      protected（DECSCA）
+//  bits 27..29  semantic: Output | Input | Prompt（OSC 133）
+//  bits 32..48  style_id（0 = 默认样式，不用查表）
+//  bits 48..64  保留
+
+struct Row { cells_off: u32, flags: RowFlags /* wrap, wrap_cont, has_grapheme, styled, has_link, prompt_mark, dirty */ }
+
+struct Page {
+    cols: u16, rows_cap: u16, rows_len: u16,
+    rows: Box<[Row]>,
+    cells: Box<[Cell]>,          // rows_cap * cols
+    styles: StyleSet,            // 引用计数 + 哈希去重，id 是 u16
+    graphemes: GraphemeArena,    // 额外码点：(cell_idx -> (off, len))，带空闲链
+    links: LinkMap,              // cell_idx -> HyperlinkId（全局表，见 §5.2）
+}
+
+struct PageList {
+    pages: VecDeque<PageId>, arena: Slab<Page>, pool: Vec<Page>,  // 修剪下来的页回到 pool 复用
+    total_rows: usize, bytes: usize, max_bytes: usize,
+    pins: Slab<Pin>,             // 被跟踪的位置：视口顶部、选区端点、提示符标记、搜索结果
+}
+```
+
+- **和 Ghostty 的取舍**：一个 Page 由几个 `Box<[T]>` 组成，不是单块内存加偏移。这样可以全程 safe，代价是不能整页 memcpy 或零拷贝序列化。因为 page 是池化复用的，稳态下不会分配内存。【推断】需要做 LZ4 压缩或快照时，再写显式的序列化，属于 P2。
+- **页大小**：按字节确定，每页 cell 数据约 512 KiB（`rows_cap = 512 KiB / (cols × 8)`）。200 列时每页约 327 行。修剪粒度就是一页。
+- **内存估算**【推断】：200 列下每行 1600 B 的 cell 加 8 B 的 Row，1 万行约 15.4 MiB；再加样式、grapheme、元数据和当前未满的页，预计 17–20 MiB，低于 25 MiB 的目标。M1 做完必须用 vt-bench 的同一套方法实测。
+- **scrollback 只按字节限制**，默认 50 MiB（Ghostty 应用的默认值也是这个）。行数上限只作为可选的 UI 换算，**内部不实现按行修剪**，避免 libghostty 那条慢路径。
+- **Pin**：选区、视口、OSC 133 标记都用 `PinId` 引用 PageList 里的位置。页被修剪、发生 reflow 时，PageList 统一重映射这些 pin；pin 指向的内容被修剪后，标记为失效，不会悬空。
+
+### 3.3 样式
+
+```rust
+struct Style { fg: Color, bg: Color, ul_color: Color, flags: StyleFlags /* bold faint italic blink inverse invisible strike overline, underline: None|Single|Double|Curly|Dotted|Dashed */ }
+enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
+```
+
+- 【事实】vt-bench 中 libghostty 在 SGR 密集负载上比 alacritty 慢 26%（184 vs 249 MB/s）。样式种类很少的 f_sgr16 负载也没有变快，说明瓶颈在 SGR 的解析和应用，而不在去重表本身。
+- 对策【推断】：
+  1. SGR 只修改光标上的"当前 Style"，**延迟到第一次 print 时**才去当前页登记样式、拿到 id。连续多个 SGR 之间不登记，相同样式也不重复登记。
+  2. 每页配一个 4 路直接映射的小缓存（`Style → id`）。
+  3. 只有背景色、没有文字的擦除，直接用 `BgPalette`/`BgRgb` 内容标签，不占样式表（这是 Ghostty 的做法）。
+- 页内样式超过容量时，把该页换成更大容量的页（Ghostty 的做法）。【待验证】一屏样式超过约 64 种时，Ghostty 会"thrash"（terminal-landscape §1.4）。我们要单独测 b_sgr 这种高样式密度的负载。
+
+### 3.4 写入快路径
+
+`print_str(&str)`：当前段全是可打印 ASCII，且满足"非插入模式、字符集是 ASCII、不在 pending wrap 状态"时，用模板 cell（style_id 已经登记好）直接批量写入当前行；遇到行尾按 DECAWM 处理折行。其他情况走逐字符路径：查宽度、做 grapheme 合并、处理宽字符跨行。
+
+### 3.5 滚动
+
+- 主屏、全屏滚动区、光标在底部时，换行**不搬移任何内存**：在 PageList 尾部追加一行（当前页满了就从 pool 取一页），活动区窗口下移一行，`total_rows += 1`。超出字节上限时修剪最老的页。
+- 有部分滚动区（DECSTBM 或 DECSLRM）时，只在活动区内搬移行，而且不进入 scrollback。这和 xterm 一致，【待验证】要和 libghostty 比对。
+- alt screen 没有 scrollback，固定只有一页。
+
+### 3.6 Reflow 和 resize
+
+- **只对主屏做 reflow**，alt screen 只截断或补齐。【待验证】我认为 Ghostty 和 alacritty 也是这样处理的，但还没核对源码，M3 之前用差分测试确认。
+- 列数变化：以逻辑行（由 `wrap` 链接的若干行）为单位，逐页重排进新页。规则如下：
+  - 宽字符排到行尾放不下时，原位置写 `SpacerHead`，字符移到下一行。
+  - **列数缩到 1 时宽字符无法放下**，用空格替换（Ghostty 10-04 修过因此切开宽字符导致的崩溃，这条要列入回归用例）。
+  - grapheme 簇整体随首个 cell 移动。
+  - 光标、所有 pin、OSC 133 标记都要按逻辑位置重映射。
+  - pending wrap（光标停在最后一列之后）的状态要保留或者正确清除：这是 reflow 最容易出错的地方，单独做专项测试（§6.3）。
+- 行数变化（主屏）：行数减少时，光标以上的行推进 scrollback；行数增加时，从 scrollback 拉回行。行为和 alacritty、Ghostty 一致，【待验证】具体规则以 libghostty 为准。
+- 性能：1 万行 × 200 列做一次 reflow，【待验证】先测 libghostty 的耗时作为参照，目标是不慢于它。
+
+### 3.7 宽字符和 grapheme
+
+- 宽度表在构建期从 UCD 生成，覆盖 EastAsianWidth、Emoji_Presentation、Extended_Pictographic 和 grapheme break 属性。**不在运行时调用 `unicode-segmentation` 的通用游标**，原因是它对逐字符的增量合并来说太重了（【推断】，M0 用微基准确认）。Ghostty 的做法相同，用 uucode 生成表。
+- **mode 2027（grapheme cluster）**：【事实】Ghostty 支持这个模式（`modes.zig` 里的 `grapheme_cluster`，2027），默认值由配置决定。kelp-vt 的计划：
+  - 打开时，按 UAX #29 合并成簇，宽度取簇的呈现宽度：VS16 变宽，VS15 变窄，ZWJ 序列和肤色修饰符整体宽 2。
+  - 关闭时，按传统 wcwidth 逐码点计算宽度，零宽码点挂到前一个 cell 上。
+  - DECRQM 能正确报告这个模式的状态。
+- 【待验证，高优先级】Claude Code（Ink，string-width）和 Codex（Rust unicode-width）计算宽度的方式不同。agent-cli-integration §6.2 已经指出：Braille spinner、`✳` 和 emoji 的宽度只要和 CLI 不一致，画面就会错位。默认用哪种模式、个别码点要不要特判，**要靠录制的会话回放来定**，在 M3 拍板。
+
+### 3.8 Modes
+
+用一个 `ModeSet`（位图）同时保存当前值和默认值（DECSTR、RIS 时恢复），覆盖 ANSI 和 DEC 两套模式；DECRQM 直接查这个位图。DECSC/DECRC 和 1049 保存的光标状态包括：位置、样式、字符集、DECOM、DECAWM、pending wrap。kitty 键盘的 flags 栈**主屏和 alt screen 各一份**。
+
+---
+
+## 4. 协议清单与优先级
+
+优先级的含义：
+- **P0**：第一版必须有，否则 shell、Claude Code、Codex、vim、less、htop、tmux、git log 不能正确运行。
+- **P1**：第一版之后很快要补。
+- **P2**：有需求时再做。
+
+### 4.1 基础 VT（P0，除非另行标注）
+
+| 类别 | 内容 |
+|---|---|
+| C0 | BEL、BS、HT、LF/VT/FF、CR、SO/SI（G0/G1，DEC 特殊图形字符集） |
+| ESC | DECSC/DECRC、IND、NEL、RI、HTS、RIS、DECKPAM/DECKPNM、字符集指定、DECALN |
+| CSI 光标 | CUU/CUD/CUF/CUB/CNL/CPL/CHA/CUP/HVP/VPA/VPR/HPA/HPR、CHT/CBT、TBC |
+| CSI 编辑 | ED/EL、ICH/DCH/ECH/IL/DL、SU/SD、REP、DECSTBM；P1：DECSLRM 加 DECLRMM（69）、DECSCA/DECSED/DECSEL（选择性擦除）；P2：DECCOLM |
+| SGR | 0–9、21–29、30–37/90–97、40–47/100–107、38/48（`;` 和 `:` 两种写法）、4:0–5（下划线样式）、58/59（下划线颜色）、53/55 |
+| 状态 | DECSTR、DECSCUSR（光标形状）、DSR 5/6、DECXCPR |
+| 模式 | IRM（4）、LNM（20）、DECCKM（1）、DECOM（6）、DECAWM（7）、DECTCEM（25）、1047/1048/1049 alt screen、66 DECNKM；P1：DECSCNM（5）、12（光标闪烁）、1007（alt scroll）、1036/1039 |
+
+### 4.2 交互协议
+
+| 协议 | 优先级 | 要点 |
+|---|---|---|
+| DEC 2026 同步输出 | P0 | 用模式加 render-hold 实现，**不缓冲字节**（Ghostty 的做法；alacritty 的 `Processor` 是缓冲字节）。持有期间快照报告 `held`，不更新内容。超时后强制放行：【事实】Ghostty 是 1000 ms（`termio/Thread.zig` 的 `sync_reset_ms`），alacritty 是 150 ms。我先定为 1000 ms 并做成可配置，【待验证】用 Claude Code 的录制会话确认没有闪烁 |
+| bracketed paste（2004） | P0 | `encode_paste` 负责包裹，同时**删掉粘贴文本里的 `ESC[201~`**，防止注入。是否是"不安全粘贴"（含换行）只给出判断，由 app 决定要不要弹确认 |
+| focus（1004） | P0 | `encode_focus`。Claude Code 和 Codex 的"失焦才通知"依赖它 |
+| 鼠标 | P0 | 1000/1002/1003 跟踪模式，1006 SGR 编码，9（X10）；P1：1005（UTF-8）、1015（urxvt）；P2：1016（SGR 像素） |
+| kitty 键盘 | P0 | `CSI ? u` 查询、`CSI > f u` push、`CSI < n u` pop、`CSI = f ; m u` 设置；栈深 16（主屏和 alt 屏各一个栈）；**OSC 133;D 或子进程退出时兜底重置**。编码 P0 实现 flags 1、2、4、8，flag 16（associated text）放 P1。Claude Code 的 Shift+Enter 依赖它 |
+| xterm modifyOtherKeys（`CSI > 4 ; 2 m`） | P1 | 走 tmux 时需要 |
+| 传统按键编码 | P0 | DECCKM/DECKPAM、F1–F12、修饰键（xterm `CSI 1;mod X`）、Alt 前缀 ESC（可配置） |
+
+### 4.3 OSC
+
+| OSC | 优先级 | 要点 |
+|---|---|---|
+| **7501**（含 `;?` 应答） | P0 | 按规范 rev 0.4 实现，细节见 agent-cli-integration §6.1：最多 256 条记录，LRU 淘汰；收到 OSC 133;A 或进程退出时丢弃 working/blocked，保留 done/error；RIS 清空，DECSTR 不清；超长或 base64 非法时整条丢弃；msg/title 解码后含控制字符则拒收，并去掉 bidi 字符。**应答 `OSC 7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth`，终止符与查询一致**；紧跟在后面的 DA1 照常应答。状态存在内核里的 `ProgramStatusStore`，变化时产生事件 |
+| 0/1/2 标题 | P0 | 区分 icon title 和 window title；P1：XTWINOPS 22/23 push/pop 标题 |
+| 7（cwd） | P0 | 解析 `file://host/path`，做百分号解码，产生事件 |
+| 8 超链接 | P0 | `id=` 参数加 URI；全局 `HyperlinkTable` 带引用计数；cell 只存一个位，真值放在页内映射里；URI 长度上限 8 KiB |
+| 133 A/B/C/D | P0 | 在 cell 和 row 上标记 prompt/input/output；D 带退出码时产生 `CommandFinished` 事件；A 触发 OSC 7501 的生命周期规则，D 触发 kitty 键盘栈的兜底重置；支持 `aid=`、`k=`，以及 `cmdline_url=`（P1） |
+| 52 剪贴板 | 写 P0，读 P1 | 写入产生 `ClipboardStore` 事件，是否授权由 app 决定；读取默认关闭，打开后产生 `ClipboardLoad` 事件，app 调用 `reply_clipboard` 回写 |
+| 10/11/12 查询和设置 | P0 | 查询直接由内核用当前主题应答（实现成本极低）。【推断，待录制验证】CLI 启动时会查背景色来识别主题，不应答可能导致超时或猜错。104/110/111/112 重置 P0 |
+| 4 调色板查询和设置 | P1 | |
+| 9 / 9;4 / 777 | P0（只解析成事件） | 先判断是不是 `9;4;st;pr`（进度），否则当成通知；按规范，收到 7501 后忽略 9;4 对根记录的影响 |
+| 99（kitty 通知） | P1 | |
+| 21337（iTerm2 状态） | P2 | |
+| 1337（iTerm2 图片）、kitty graphics（APC）、sixel | P2 | 依赖补丁 P-2，以及 kelp-render 的图层支持 |
+
+### 4.4 能力查询应答
+
+| 查询 | 优先级 | 应答 |
+|---|---|---|
+| DA1 `CSI c` | P0 | `CSI ? 62 ; 22 ; 52 c`（VT220、ANSI 颜色、剪贴板）。【事实】这和 Ghostty 的 `Primary` 编码格式相同，Ghostty 默认只报 `62;22` |
+| DA2 `CSI > c` | P0 | `CSI > 1 ; <版本号> ; 0 c` |
+| XTVERSION `CSI > q` | P0 | `DCS > \| Kelp <版本> ST` |
+| DECRQM `CSI ? n $ p` / `CSI n $ p` | P0 | 查 `ModeSet`：1 设置、2 重置、0 不认识；2026 和 2027 必须正确 |
+| kitty `CSI ? u` | P0 | `CSI ? <flags> u` |
+| OSC 7501;? | P0 | 见 §4.3 |
+| OSC 10/11/12 | P0 | `rgb:rrrr/gggg/bbbb`，终止符与查询一致 |
+| DSR、DECXCPR | P0 | |
+| XTWINOPS 14/16/18（像素和格子尺寸） | P1 | 需要 app 提供 cell 的像素尺寸（`resize` 会带上） |
+| XTGETTCAP（`DCS + q`）、DECRQSS（`DCS $ q`：`m`、`r`、` q`、`s`） | P1 | neovim 等程序会查 `Tc`/`RGB` |
+| DECRQCRA（矩形校验和） | P1，测试用 | **esctest 靠它读回屏幕内容**。【事实】Ghostty 实现了（`xt_checksum.zig`）。产品构建里默认关闭 |
+
+所有应答都放在 `reply/` 模块里，每条都有单元测试（agent-cli-integration §6.11 的要求）。
+
+---
+
+## 5. 对外接口（提案，最终以接口 crate 为准）
+
+### 5.1 线程模型和锁的粒度
+
+```
+PTY 读线程（kelp-term）                     渲染线程（kelp-render）
+loop {                                      on frame {
+  n = read(pty, buf[..64 KiB])                lock
+  lock                                          term.snapshot(&mut snap)   // 只拷脏行
+    term.advance(&buf[..n], now)              unlock
+    term.take_replies(&mut out)               根据 snap 构建实例
+    term.drain_events(&mut evs)             }
+  unlock
+  write(pty, out); dispatch(evs)
+  if term 有新 damage → 合并 request_redraw（原子标志位）
+}
+```
+
+- kelp-vt 的 `Terminal` 是 `Send`，内部**不带锁**。锁由 kelp-term 提供，建议用 `parking_lot::Mutex` 加 `unlock_fair`，避免读线程刷屏时渲染线程饿死。【事实】alacritty 用 FairMutex 解决的也是这个问题。
+- **持锁时间约束**：
+  - PTY 侧：每次持锁最多处理 64 KiB（vt-bench 的数据表明在最慢的负载上也只要约 0.4 ms）。
+  - 渲染侧：持锁时**只拷贝脏行**，以及光标、选区、颜色这几个小结构，不做字体或实例构建。目标是 1 行脏 ≤ 10 µs，400×120 整屏脏 ≤ 200 µs（每行约 9.6 KB，整屏约 1.15 MB 的 memcpy），在 M1 实测。
+- **事件和回写都不在持锁时回调**：内核先放进内部队列，宿主解锁后再取走。回写字节按产生的顺序排列，保证 DA 紧跟在 OSC 7501;? 之后应答的顺序语义。
+
+### 5.2 给 kelp-render：`RenderSnapshot`
+
+```rust
+pub struct RenderSnapshot {
+    pub cols: u16, pub rows: u16,
+    pub seq: u64,                         // 每次 snapshot 加 1
+    pub damage: Damage,
+    pub rows_data: Vec<RowSnap>,          // len == rows，视口顺序；只有脏行会被覆盖写入
+    pub cursor: CursorSnap,
+    pub selection: Option<SelectionSnap>,
+    pub colors: ColorSnap,                // 256 色调色板、默认前景/背景/光标色；dirty 位
+    pub screen: ScreenKind,               // Primary | Alternate
+    pub viewport: ViewportSnap,           // 距底部的偏移、总行数（滚动条用）
+    pub reverse_video: bool,              // DECSCNM
+    pub sync_held: bool,                  // DEC 2026 持有中；本次没有任何更新
+    pub new_links: Vec<(HyperlinkId, Arc<str>)>, // 本次新出现在视口里的超链接
+}
+
+pub enum Damage {
+    None,
+    Full,                                 // resize、切屏、调色板变化、累计滚动 ≥ rows 等
+    Partial { scroll_up: i16, rows: RowBits },
+}
+
+pub struct RowSnap {
+    pub cells: Vec<RenderCell>,           // len == cols
+    pub extra: Vec<char>,                 // 本行 grapheme 的额外码点
+    pub wrapped: bool,
+    pub prompt_mark: Option<PromptMark>,  // OSC 133，给 block UI 画边栏用
+}
+
+#[repr(C)]                                // 24 B，可以直接 bytemuck 上传
+pub struct RenderCell {
+    pub content: u32,       // bit31=0: 单个码点（0 表示空）；bit31=1: 指向 extra 的 (偏移 u16, 长度 u8)，见注
+    pub fg: PackedColor,    // u32：2 位标签（Default/Palette/Rgb）+ 24 位数值
+    pub bg: PackedColor,
+    pub ul_color: PackedColor,
+    pub flags: CellFlags,   // u16：bold faint italic blink inverse invisible strike overline、下划线样式 3 位、WIDE、WIDE_SPACER
+    pub _pad: u16,
+    pub link: HyperlinkId,  // u32，0 表示没有链接；跨快照稳定
+}
+```
+
+注：grapheme cell 的首码点也放进 `extra`，`content` 只存位置，这样渲染侧对 grapheme 一律"取一段 `&[char]`"来处理。具体编码在接口 crate 里确定。
+
+**"整屏上滚 N 行"的语义**（这是 render 和内核之间最容易理解错的约定，写死如下）：
+
+1. `scroll_up = N > 0` 表示：渲染侧先把上一次快照的内容整体上移 N 行（新的第 i 行 = 旧的第 i+N 行），再应用 `rows` 里的脏行。`N < 0` 表示下移，用于用户把视口往回滚。
+2. 被移进视口的新行一定在 `rows` 里。
+3. `rows` 位图**已经换算成本次快照的坐标**：滚动之前标脏的行，在内核里随滚动一起平移。
+4. 只有满足以下全部条件时才报告 scroll：
+   - 滚动区是整屏（没有 DECSTBM 或 DECSLRM 的局部区域）；
+   - 两次快照之间没有切屏、resize 或调色板变化；
+   - 累计 |N| < rows。
+
+   否则报 `Full`。
+5. 视口固定在 scrollback 中间（用户正在回看）时，新输出**不会**让视口内容移动，因此不会产生 damage。
+
+【事实】render-proto 的实测：整屏重建只要 0.07–0.32 ms，damage 主要省的是带宽和功耗。scroll 标记让 `cat` 大文件时每帧只需要上传新进入视口的几行。
+
+**光标**：`CursorSnap { x, y, visible, shape: Block|Underline|Bar, blinking, wide_under_cursor }`。光标在视口外时 `visible = false`。
+
+**选区**：内核用 pin 保存选区，所以选区能跟着滚动和修剪移动。快照里给出视口坐标下每行的列区间，并带 `rectangular` 标志。
+
+### 5.3 给 kelp-app / kelp-term：`Terminal` API
+
+```rust
+impl Terminal {
+    pub fn new(cfg: Config) -> Self;  // cols、rows、cell 像素尺寸、scrollback_bytes、主题、身份（名字/版本）、OSC 52 策略、宽度模式默认值
+    // 输入
+    pub fn advance(&mut self, bytes: &[u8], now: Instant);
+    pub fn take_replies(&mut self, out: &mut Vec<u8>);          // 要写回 PTY 的字节
+    pub fn drain_events(&mut self, out: &mut Vec<TermEvent>);
+    pub fn tick(&mut self, now: Instant) -> Option<Instant>;     // DEC 2026 超时等；返回下次需要 tick 的时间
+    pub fn on_child_exit(&mut self);                             // 触发 7501 和 kitty 键盘的兜底清理
+    // 尺寸
+    pub fn resize(&mut self, size: GridSize /* cols, rows, cell_w_px, cell_h_px */);
+    // 渲染
+    pub fn snapshot(&mut self, snap: &mut RenderSnapshot);
+    // 编码（只读，根据当前模式）
+    pub fn encode_key(&self, ev: &KeyEvent, out: &mut Vec<u8>) -> bool;
+    pub fn encode_mouse(&self, ev: &MouseEvent, out: &mut Vec<u8>) -> bool; // 当前模式下不该上报时返回 false
+    pub fn encode_focus(&self, focused: bool, out: &mut Vec<u8>) -> bool;
+    pub fn encode_paste(&self, text: &str, out: &mut Vec<u8>) -> PasteSafety;
+    // 视口和选区
+    pub fn scroll_viewport(&mut self, s: ViewportScroll /* Lines(i32) | Page(i32) | Top | Bottom | PrevPrompt | NextPrompt */);
+    pub fn select(&mut self, op: SelectOp /* Start{point, kind: Char|Word|Line|Block} | Update{point} | Clear */);
+    pub fn selection_text(&self) -> Option<String>;
+    pub fn hit_test(&self, point: ViewPoint) -> HitInfo;         // 超链接、所在的语义区（prompt/output）
+    // 外部回应
+    pub fn reply_clipboard(&mut self, kind: ClipboardKind, data: &[u8]);
+    pub fn set_theme(&mut self, theme: &Theme);                  // 同时也是 OSC 10/11/4 查询应答的数据来源
+    // 查询
+    pub fn modes(&self) -> ModeView;                             // 鼠标模式、bracketed paste、kitty flags……
+    pub fn program_status(&self) -> &ProgramStatusStore;         // OSC 7501 记录树
+    pub fn cwd(&self) -> Option<&str>;
+    pub fn title(&self) -> &str;
+}
+
+pub enum TermEvent {
+    Damage,                                   // 有新内容需要重画（宿主自行合并）
+    Title(String), IconTitle(String),
+    Bell,
+    Cwd(String),
+    ProgramStatus(StatusChange),              // OSC 7501：哪条记录变了，变成什么
+    Progress(ProgressState),                  // OSC 9;4
+    Notify { title: Option<String>, body: String, source: NotifySource /* Osc9|Osc777|Osc99 */ },
+    ClipboardStore { kind: ClipboardKind, data: Vec<u8> },
+    ClipboardLoad { kind: ClipboardKind },    // app 授权后调用 reply_clipboard
+    CommandStart, CommandFinished { exit_code: Option<i32> }, // OSC 133
+    CursorShape, MouseModeChanged,            // 让 app 切换光标图标、决定鼠标事件交给谁
+}
+```
+
+- 键盘输入用的 `KeyEvent` 需要包括：逻辑键、物理键、按下/重复/释放、修饰键、输入法提交的文本、是否来自 IME 预编辑结束。kitty flags 2、8 要用到释放事件和物理键。这个类型要和 kelp-app（winit 0.30）一起在接口 crate 里定。
+- IME 预编辑的文本**不进内核**，由 app 自己画在光标处。内核只提供光标位置。
+
+---
+
+## 6. 测试和验证
+
+### 6.1 差分测试框架（`kelp-vt-difftest`）
+
+- **参照系**：libghostty-vt 是主参照（通过 cargo feature `ghostty` 打开，复用 vt-bench 的 FFI）；alacritty_terminal 是辅助参照，覆盖不需要 Zig 的日常 CI。
+- **比对内容**，按块进行（每个 ESU、每 4 KiB 或每个录制帧比一次，也比最终状态）：
+  - 视口和 scrollback 每行的文本（按 grapheme）；
+  - 宽字符标志和 wrap 标志；
+  - 归一化之后的 SGR 属性；
+  - 光标位置、可见性和形状；
+  - 模式集合（通过 DECRQM 读回）；
+  - 回写字节；
+  - scrollback 行数（按页近似时允许误差）。
+- **判定**：
+  - kelp ≠ ghostty，且该差异不在差异清单里，判失败；
+  - ghostty ≠ alacritty 时，按功能指定以谁为准：grapheme 和 reflow 以 ghostty 为准；alacritty 本身就不支持的功能，跳过 alacritty。
+- **差异清单** `crates/kelp-vt-difftest/divergences.toml`：每条写明序列、两边的行为、我们选哪一边、理由（规范条款、xterm 行为或兼容性考虑），以及链接到哪个测试用例。
+- **块切分不变性**：同一份输入按随机位置切块喂进去，最终状态必须完全相同。这一项专抓跨块的 UTF-8、半截转义序列等问题。
+
+### 6.2 语料
+
+| 来源 | 内容 |
+|---|---|
+| vt-bench | 6 个合成负载（`gen.rs`，固定种子） |
+| 录制会话 | PTY 录制器由 orchestrator 负责（handoff §6），要能应答 `OSC 7501;?`。至少录 Claude Code、Codex、vim、less、htop、tmux、git log、`cargo build`、`ls --color`，各录 2 段以上，覆盖 resize |
+| esctest2 | 需要一个 headless 运行器：`kelp-vt-headless` 在 PTY 里跑命令，把输出喂给 kelp-vt 并应答查询（包括 DECRQCRA）。alacritty 也接上同一个运行器，得到通过率基线 |
+| vttest | 用脚本模拟按键走完各个菜单，每一屏导出截图（文本加属性的 HTML），人工检查后存为 golden |
+| fuzz 找到的最小化用例 | 全部转成回归测试 |
+
+### 6.3 resize / reflow 专项
+
+- 专项语料：宽字符位于行尾、宽字符恰好在折行点、grapheme（ZWJ 家庭、国旗、肤色修饰、VS16）位于行尾、**pending wrap 状态下 resize**、带超链接和样式的长行、光标在 scrollback 边界附近、alt screen 中 resize、列数缩到 1–2 再放大。
+- 性质测试（proptest），每条都要成立：
+  1. 先缩窄再放大回原宽度，所有逻辑行的文本保持不变；
+  2. 任意 resize 序列之后，都能通过完整性检查；
+  3. 光标对应的逻辑位置保持不变；
+  4. 选区 pin 仍然有效，或者明确标记为失效。
+- 回归用例：Ghostty 10-04（缩窄时宽字符被切开）、10-13（scrollback 修剪和 pin 的关系）。
+
+### 6.4 Fuzz
+
+cargo-fuzz（libFuzzer）的目标：
+
+1. **parser**：任意字节输入，不能 panic，内存有上限（补丁 P-3）。
+2. **terminal**：任意字节和随机穿插的 resize、选区、视口操作。每一步之后跑完整性检查，类似 Ghostty 的 "PageList integrity violation" 断言：
+   - 宽字符后面一定跟着 spacer；
+   - row 上的提示位不漏报；
+   - 样式引用计数和实际使用一致；
+   - `total_rows` 和缓存一致；
+   - pin 有效；
+   - 字节计数和上限一致。
+3. **差分 fuzz**：同一输入同时喂给 kelp 和 ghostty，比较最终屏幕。出现的分歧必须能在差异清单里找到，否则判失败。
+
+### 6.5 性能回归
+
+- 把 kelp-vt 作为新引擎加进 vt-bench 的同一套框架。这个改动在 experiments/ 里，开工前和 orchestrator 确认。要在同一台机器、同一轮里和 alacritty、ghostty 交错运行，取 15 个样本的中位数。【事实】这台机器的噪声在 ±10–15%，所以只比较同一轮里的比值。
+- 补充三类基准：reflow（1 万行 × 200 列）、snapshot 持锁时间（1 行脏 / 整屏脏）、10 万行时的内存。
+- 用 criterion 写微基准，CI 里设回退阈值（【推断】5%）。
+
+---
+
+## 7. 里程碑
+
+| 里程碑 | 内容 | 退出条件 |
+|---|---|---|
+| **M0 地基** | 建 crate 骨架；vendor vte 并打补丁 P-1/P-2/P-3；vte 加空 Perform 的微基准；difftest crate 先接通 alacritty 和 ghostty（两者在 vt-bench 负载上本来就是 0 行差异）；生成宽度表 | 框架能跑出 ghostty 和 alacritty 的对比报告；拿到 vte 自身的吞吐数据 |
+| **M1 存储和基础 VT** | Page/PageList/样式/grapheme 存储、字节上限修剪、写入快路径、§4.1 的 P0、alt screen、`snapshot` 和 damage（含 scroll） | vt-bench 6 个负载与 ghostty 0 差异；吞吐五项都 ≥ alacritty；1 万行 × 200 列 ≤ 25 MiB；snapshot 持锁时间达标。**达到这一步，kelp-render 和 kelp-app 就可以从 alacritty 切到 kelp-vt 联调** |
+| **M2 交互和 agent 协议** | 按键、鼠标、focus、粘贴编码（kitty 键盘）、§4.2–4.4 的全部 P0、选区、视口、OSC 7501 记录树 | 录制会话回放与 ghostty 一致；Claude Code ≥ 2.1.295 在 Kelp 里实际发出 OSC 7501（用录制器确认）；Shift+Enter 可用 |
+| **M3 reflow 和 Unicode** | reflow、行数 resize、mode 2027、根据 CLI 的宽度计算方式定默认值 | §6.3 专项全部通过；fuzz（含 resize）连续跑 24 h 无 panic |
+| **M4 一致性加固** | esctest 运行器、vttest 截图、P1 中 esctest 需要的部分（DECSLRM、DECRQCRA、DECRQSS 等）、性能调优 | 达到 §8 全部验收标准，**切成默认内核** |
+| 之后（P2） | kitty graphics、sixel、scrollback 压缩、快照序列化、搜索、formatter（导出文本或 HTML 给 agent 会话管理用） | 按产品需求排期 |
+
+---
+
+## 8. 第一版验收标准
+
+在 hjdm-labs-ae 提出的草案（经 kelp-f1 转达）基础上补全。
+
+| # | 项 | 标准 |
+|---|---|---|
+| a | 差分回放 | 语料：Claude Code、Codex 会话，vim、less、htop、tmux、git log（§6.2）。按块比对屏幕、光标、模式和 scrollback，与 libghostty-vt **一致**；有意的差异全部写进差异清单，并写明理由。块切分不变性测试通过 |
+| b | resize / reflow 专项 | 覆盖宽字符、grapheme、pending wrap（§6.3），性质测试和回归用例全部通过 |
+| c | fuzz | parser、terminal、差分三个目标都不 panic，完整性检查不失败；分歧都能在差异清单里找到 |
+| d | 一致性 | esctest 通过率 ≥ alacritty（同一个运行器、同一份用例集）；vttest 截图人工检查通过 |
+| e | 性能 | vt-bench 的五个负载（a_ascii、b_sgr、c_cjk、d_tui、e_scroll）在同一轮中位数下都 ≥ alacritty（参考值：264 / 249 / 196 / 229 / 167 MB/s）；1 万行 × 200 列的净内存 ≤ 约 25 MiB（参照：libghostty 18–21，alacritty 51）。另外测 snapshot 持锁时间：1 行脏 ≤ 10 µs，400×120 整屏脏 ≤ 200 µs |
+| f | 功能清单 | OSC 7501（含 `;?` 应答）、133、7、8、52、10/11，kitty 键盘，DEC 2026，DECRQM/DA，bracketed paste，1004，alt screen，SGR 鼠标，每项都有单元测试和差分用例 |
+
+补充两条（我加的，请 orchestrator 决定是否采纳）：
+
+- g. 除 `parser/` 外没有 `unsafe`。
+- h. Claude Code 和 Codex 实际运行时，用录制器确认没有出现宽度错位或闪烁（§3.7、§4.2 的待验证项）。
+
+---
+
+## 9. 风险和待决问题
+
+| # | 问题 | 当前判断 | 何时决定 |
+|---|---|---|---|
+| 1 | 宽度计算要和 Claude Code（string-width）、Codex（unicode-width）一致，默认开不开 2027 | 【待验证】用录制会话决定 | M3 |
+| 2 | DEC 2026 超时取 1000 ms（Ghostty）还是 150 ms（alacritty） | 先定 1000 ms，可配置 | M2 录制验证 |
+| 3 | safe 的多块 Page 能否达到内存目标；SGR 密集负载能否 ≥ alacritty（Ghostty 在这一项是输的） | 【推断】可以，§3.2、§3.3 有估算和对策 | M1 实测；不达标就先优化样式路径，再考虑单块页 |
+| 4 | vte fork 的维护：上游有改动时要合并 | 每季度 diff 一次；补丁尽量向上游提 PR | 持续 |
+| 5 | 差分参照本身有 bug（libghostty 近期还在修存储边界问题） | 差异清单允许"我们是对的"，但要有规范或 xterm 行为作依据 | 持续 |
+| 6 | `RenderCell` 的 24 B 布局和 grapheme 编码 | 需要和 kelp-render（kelp-31）对齐 | 接口 crate 定稿时 |
+| 7 | `KeyEvent` 的字段（物理键、释放事件、IME） | 需要和 kelp-app（kelp-aa）对齐 | 接口 crate 定稿时 |
+| 8 | 往 experiments/vt-bench 里加 kelp-vt 引擎 | 要改 experiments/，需要 orchestrator 同意 | M0 |
