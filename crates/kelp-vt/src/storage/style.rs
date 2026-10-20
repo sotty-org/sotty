@@ -77,6 +77,15 @@ impl StyleTable {
         Some(id)
     }
 
+    /// 容量翻倍；已经到上限时返回 false。
+    pub(crate) fn grow(&mut self) -> bool {
+        if self.cap >= MAX_STYLE_CAP {
+            return false;
+        }
+        self.cap = (self.cap * 2).min(MAX_STYLE_CAP);
+        true
+    }
+
     /// 用 `keep` 里的样式重建表（按旧 id 顺序），返回旧 id → 新 id 的映射（下标是旧 id）。
     pub(crate) fn rebuild(&mut self, used: &[bool]) -> Vec<u16> {
         let mut remap = vec![0u16; self.styles.len() + 1];

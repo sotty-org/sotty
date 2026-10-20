@@ -42,8 +42,12 @@ impl State {
                 let run = bytes[i..].iter().position(|&b| !is_plain_ascii(b)).map_or(bytes.len(), |n| i + n);
                 self.print_ascii(&bytes[i..run]);
                 i = run;
+            } else if fast {
+                let run = bytes[i..].iter().position(|&b| is_plain_ascii(b)).map_or(bytes.len(), |n| i + n);
+                self.print_unicode(&s[i..run]);
+                i = run;
             } else {
-                // 安全：s 是合法 UTF-8，i 总是落在字符边界上。
+                // s 是合法 UTF-8，i 总是落在字符边界上。
                 let c = s[i..].chars().next().unwrap();
                 self.put_char(c);
                 i += c.len_utf8();
@@ -97,13 +101,81 @@ impl State {
         }
     }
 
+    /// 一段非 ASCII 文本（中日韩、emoji……）。宽度 1 和 2 的字符在同一行里连续写，
+    /// 不用每个字符都重新取行；零宽字符和行尾放不下的宽字符交给 `put_char`。
+    /// 前提同 `print_ascii`。
+    fn print_unicode(&mut self, s: &str) {
+        let cols = self.cols_usize();
+        let autowrap = self.modes.get(Mode::Autowrap);
+        let mut chars = s.chars();
+        let mut next = chars.next();
+        while let Some(first) = next {
+            let w = char_width(first);
+            if w == 0 || (w == 2 && self.screen().cursor.x as usize == cols - 1) {
+                self.put_char(first);
+                next = chars.next();
+                continue;
+            }
+            if self.screen().cursor.pending_wrap {
+                if autowrap {
+                    self.wrap();
+                    if w == 2 && cols < 2 {
+                        self.put_char(first);
+                        next = chars.next();
+                        continue;
+                    }
+                } else {
+                    self.screen_mut().cursor.pending_wrap = false;
+                }
+            }
+            let pen = self.screen_mut().pen_id();
+            let screen = self.screen_mut();
+            let y = screen.cursor.y;
+            let mut x = screen.cursor.x as usize;
+            let mut pending = false;
+            let (mut c, mut w) = (first, w);
+            let mut r = screen.row_mut(y);
+            next = loop {
+                clear_wide_at(&mut r, x);
+                if w == 2 {
+                    clear_wide_at(&mut r, x + 1);
+                    r.set(x, Cell::new(c, Wide::Wide, pen));
+                    r.set(x + 1, Cell::new('\0', Wide::SpacerTail, pen));
+                } else {
+                    r.set(x, Cell::new(c, Wide::Narrow, pen));
+                }
+                x += w;
+                if x >= cols {
+                    x = cols - 1;
+                    pending = true;
+                    break chars.next();
+                }
+                match chars.next() {
+                    Some(n) => {
+                        let nw = char_width(n);
+                        if nw == 0 || (nw == 2 && x == cols - 1) {
+                            break Some(n);
+                        }
+                        (c, w) = (n, nw);
+                    }
+                    None => break None,
+                }
+            };
+            let cursor = &mut self.screen_mut().cursor;
+            cursor.x = x as u16;
+            cursor.pending_wrap = pending;
+            // 循环结束时 c 就是最后写进去的字符。
+            self.preceding = Some(c);
+        }
+    }
+
     /// 一个字符，任意宽度。
     pub(crate) fn put_char(&mut self, c: char) {
         if c == '\x7f' {
             return;
         }
         let c = self.screen_mut().charsets.take().map(c);
-        let width = if (c as u32) <= 0xff { 1 } else { unicode::width(c) as usize };
+        let width = char_width(c);
         if width == 0 {
             self.attach_zero_width(c);
             return;
@@ -594,6 +666,12 @@ fn repair_wide(r: &mut RowMut<'_>, from: usize, to: usize) {
             _ => {}
         }
     }
+}
+
+/// 一个字符占几格。Latin-1 一律 1 格（和 libghostty 一致）。
+#[inline]
+fn char_width(c: char) -> usize {
+    if (c as u32) <= 0xff { 1 } else { unicode::width(c) as usize }
 }
 
 /// 快路径能直接写的字节：可打印 ASCII，不含 DEL。

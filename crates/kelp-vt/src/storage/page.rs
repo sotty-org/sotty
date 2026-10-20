@@ -211,12 +211,18 @@ impl Page {
         }
     }
 
-    /// 登记样式；表满时先压缩本页。压缩会改变已有 id，`style_epoch` 随之加一。
+    /// 登记样式。表满时：如果样式数已经接近本页写过的格子数（说明有很多样式已经没人用了），
+    /// 压缩本页；否则直接扩容。这样压缩的代价（扫一遍本页格子）总能摊到至少同样多次新登记上，
+    /// 一页里样式很多、但都还在用的情况（比如每个词一种真彩色）不会反复压缩。
+    /// 压缩会改变已有 id，`style_epoch` 随之加一。
     pub(crate) fn intern_style(&mut self, style: &super::Style) -> u16 {
         if let Some(id) = self.styles.intern(style) {
             return id;
         }
-        self.compact_styles();
+        let written: usize = self.rows.iter().map(Row::len).sum();
+        if self.styles.len() * 2 >= written || !self.styles.grow() {
+            self.compact_styles();
+        }
         self.styles.intern(style).expect("style table full after compaction")
     }
 
