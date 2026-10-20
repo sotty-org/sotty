@@ -90,6 +90,9 @@ pub enum PtyMsg {
     /// 已经编码好的字节：按键、粘贴、IME 提交等。
     Input(Cow<'static, [u8]>),
     Resize(PtySize),
+    /// 主线程调用了会产生应答的内核方法（目前只有 `reply_clipboard`）之后发送。PTY 线程
+    /// 持锁取走应答写出，应答顺序始终由 PTY 线程决定，也不用等子进程的下一次输出。
+    FlushReplies,
     Shutdown,
 }
 
@@ -125,7 +128,14 @@ where
     H: PtyHandler,
     L: PtyListener,
 {
-    let poll = Arc::new(Poller::new()?);
+    let poll = match Poller::new() {
+        Ok(poll) => Arc::new(poll),
+        Err(err) => {
+            // 比如 fd 用完了（EMFILE）。`Pty` 的 drop 会阻塞 wait 子进程，不能留在调用方线程上。
+            drop_in_background(pty);
+            return Err(err);
+        }
+    };
     let (tx, rx) = mpsc::channel();
     let sender = PtySender {
         sender: tx,
@@ -139,10 +149,47 @@ where
         listener,
         drain_on_exit,
     };
-    let handle = spawn_named("kelp-pty-io", move || io.run());
-    Ok((sender, handle))
+    // 先起线程、再把 io 交过去：线程起不来时 io（含 Pty）还在手里，可以交给后台 drop，
+    // 而不是在 `spawn` 失败时由标准库在调用方线程上 drop 掉。
+    let (job_tx, job_rx) = mpsc::channel::<PtyIo<T, H, L>>();
+    let spawned = std::thread::Builder::new()
+        .name("kelp-pty-io".into())
+        .spawn(move || {
+            if let Ok(io) = job_rx.recv() {
+                io.run();
+            }
+        });
+    match spawned {
+        Ok(handle) => {
+            // 线程活着、channel 刚建好，send 不会失败。
+            let _ = job_tx.send(io);
+            Ok((sender, handle))
+        }
+        Err(err) => {
+            drop_in_background(io);
+            Err(err)
+        }
+    }
 }
 
+/// 在后台线程上 drop `value`。用于 `Pty` 这类 drop 会阻塞的值（发 SIGHUP 后 wait 子进程），
+/// 保证调用方（通常是主线程）不会卡住。连线程都起不来时宁可泄漏，也不在调用方线程上 drop。
+pub fn drop_in_background<T: Send + 'static>(value: T) {
+    let slot = Arc::new(std::sync::Mutex::new(Some(value)));
+    let moved = slot.clone();
+    let spawned = std::thread::Builder::new()
+        .name("kelp-pty-reaper".into())
+        .spawn(move || drop(moved.lock().ok().and_then(|mut v| v.take())));
+    if spawned.is_err() {
+        error!("could not start a thread to release a PTY; leaking it");
+        if let Some(value) = slot.lock().ok().and_then(|mut v| v.take()) {
+            std::mem::forget(value);
+        }
+    }
+}
+
+/// 给 vendor 的 Windows PTY 代码用（替代上游的 `crate::thread::spawn_named`）。
+#[cfg(windows)]
 pub(crate) fn spawn_named<F, T>(name: &str, f: F) -> JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -284,6 +331,13 @@ where
             match msg {
                 PtyMsg::Input(input) => state.write_list.push_back(input),
                 PtyMsg::Resize(size) => self.pty.on_resize(size),
+                PtyMsg::FlushReplies => {
+                    let mut replies = Vec::new();
+                    self.handler.lock().take_replies(&mut replies);
+                    if !replies.is_empty() {
+                        state.write_list.push_back(Cow::Owned(replies));
+                    }
+                }
                 PtyMsg::Shutdown => return false,
             }
         }

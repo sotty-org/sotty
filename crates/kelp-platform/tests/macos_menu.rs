@@ -1,0 +1,176 @@
+//! 在主线程上安装菜单栏，用合成的按键事件走 AppKit 的快捷键匹配，确认命中的是对的命令。
+//! 标准测试框架在工作线程上跑，AppKit 菜单不能用，所以这个测试自己写 main（harness = false）。
+
+#[cfg(target_os = "macos")]
+fn main() {
+    macos::run();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use kelp_platform::{KeyEquivalent, MenuBar, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec};
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSString};
+
+    const NEW_TAB: u32 = 1;
+    const PREV_TAB: u32 = 2;
+    const PAGE_UP: u32 = 3; // 菜单里有这一项，但快捷键不交给系统
+    const QUIT: u32 = 9;
+    const CLOSE_TAB: u32 = 4;
+
+    fn key(key: &str, command: bool, shift: bool) -> Option<KeyEquivalent> {
+        Some(KeyEquivalent {
+            key: key.into(),
+            command,
+            shift,
+            option: false,
+            control: false,
+        })
+    }
+
+    fn command(id: u32, title: &str, shortcut: Option<KeyEquivalent>) -> MenuItemSpec {
+        MenuItemSpec::Command {
+            id,
+            title: title.into(),
+            shortcut,
+        }
+    }
+
+    pub fn run() {
+        let mtm = MainThreadMarker::new().expect("test must run on the main thread");
+        let app = NSApplication::sharedApplication(mtm);
+
+        let spec = MenuBarSpec {
+            app_name: "Kelp".into(),
+            quit: (QUIT, key("q", true, false)),
+            menus: vec![
+                MenuSpec {
+                    title: "Shell".into(),
+                    role: MenuRole::Normal,
+                    items: vec![
+                        command(NEW_TAB, "New tab", key("t", true, false)),
+                        command(CLOSE_TAB, "Close tab", key("w", true, false)),
+                    ],
+                },
+                MenuSpec {
+                    title: "View".into(),
+                    role: MenuRole::Normal,
+                    items: vec![command(
+                        PAGE_UP,
+                        "Scroll up one page",
+                        key("\u{F72C}", false, true),
+                    )],
+                },
+                MenuSpec {
+                    title: "Window".into(),
+                    role: MenuRole::Window,
+                    items: vec![
+                        MenuItemSpec::Separator,
+                        command(PREV_TAB, "Show previous tab", key("{", true, true)),
+                    ],
+                },
+            ],
+        };
+        let fired = Rc::new(RefCell::new(Vec::new()));
+        let sink = fired.clone();
+        let _menu = MenuBar::install(&spec, move |id, repeat| {
+            sink.borrow_mut().push((id, repeat))
+        })
+        .expect("install");
+        let main_menu = app.mainMenu().expect("main menu set");
+
+        let cases: &[(&str, &str, NSEventModifierFlags, Option<u32>)] = &[
+            ("t", "t", NSEventModifierFlags::Command, Some(NEW_TAB)),
+            ("q", "q", NSEventModifierFlags::Command, Some(QUIT)),
+            // Cmd+Shift+[：charactersIgnoringModifiers 不忽略 Shift，所以是 "{"。
+            (
+                "{",
+                "{",
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                Some(PREV_TAB),
+            ),
+            // 不带 Command 的快捷键不装到菜单上：给 Shift+PageUp 设 key equivalent 的话，
+            // AppKit 连不带 Shift 的 PageUp 也会吃掉。这两种都要留给 app 和终端。
+            ("\u{F72C}", "\u{F72C}", NSEventModifierFlags::Shift, None),
+            // 终端要收到的组合键不能被菜单吃掉。
+            ("\u{3}", "c", NSEventModifierFlags::Control, None),
+            ("t", "t", NSEventModifierFlags::empty(), None),
+            ("\u{F72C}", "\u{F72C}", NSEventModifierFlags::empty(), None),
+        ];
+
+        let mut failures = Vec::new();
+        for &(chars, ignoring, flags, expected) in cases {
+            fired.borrow_mut().clear();
+            let event = key_event(chars, ignoring, flags, false);
+            let handled = main_menu.performKeyEquivalent(&event);
+            let got: Vec<u32> = fired.borrow().iter().map(|(id, _)| *id).collect();
+            let want: Vec<u32> = expected.into_iter().collect();
+            let ok = got == want && handled == expected.is_some();
+            println!(
+                "{} {ignoring:?} {flags:?}: handled={handled} fired={got:?}",
+                if ok { "ok  " } else { "FAIL" }
+            );
+            if !ok {
+                failures.push(ignoring.to_owned());
+            }
+        }
+        // 自动重复：菜单在重复时也会触发，回调要能区分出来，app 才能挡住按住 Cmd+W 连关 tab。
+        // 事件经 NSApp 的队列取出来，这样它就是 currentEvent，和真实派发时一样。
+        for repeat in [false, true] {
+            fired.borrow_mut().clear();
+            app.postEvent_atStart(
+                &key_event("w", "w", NSEventModifierFlags::Command, repeat),
+                true,
+            );
+            let event = app
+                .nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::Any,
+                    Some(&NSDate::distantPast()),
+                    unsafe { NSDefaultRunLoopMode },
+                    true,
+                )
+                .expect("posted event comes back");
+            main_menu.performKeyEquivalent(&event);
+            let got = fired.borrow().clone();
+            let ok = got == [(CLOSE_TAB, repeat)];
+            println!(
+                "{} isARepeat={repeat}: fired={got:?}",
+                if ok { "ok  " } else { "FAIL" }
+            );
+            if !ok {
+                failures.push(format!("repeat={repeat}"));
+            }
+        }
+
+        assert!(failures.is_empty(), "failed cases: {failures:?}");
+        println!("macos_menu: {} cases passed", cases.len() + 2);
+    }
+
+    fn key_event(
+        chars: &str,
+        ignoring: &str,
+        flags: NSEventModifierFlags,
+        repeat: bool,
+    ) -> objc2::rc::Retained<NSEvent> {
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::new(0.0, 0.0),
+            flags,
+            0.0,
+            0,
+            None,
+            &NSString::from_str(chars),
+            &NSString::from_str(ignoring),
+            repeat,
+            13,
+        )
+        .expect("key event")
+    }
+}

@@ -196,6 +196,16 @@ fn handler_replies_are_written_back_to_pty() {
 }
 
 #[test]
+fn flush_replies_writes_replies_queued_from_main_thread() {
+    // 子进程只等输入、不再输出，所以应答只能靠 FlushReplies 送出去。
+    let run = spawn_sh(r#"read -r x; printf "got:%s" "$x""#, &[]);
+    run.handler.lock().replies.extend_from_slice(b"flushed\n");
+    run.sender.send(PtyMsg::FlushReplies).unwrap();
+    let (_, output) = run.wait_exit();
+    assert!(output.contains("got:flushed"), "output: {output:?}");
+}
+
+#[test]
 fn resize_reaches_child() {
     let run = spawn_sh("sleep 0.3; stty size", &[]);
     let size = PtySize {
@@ -246,4 +256,80 @@ fn shutdown_hangs_up_child_and_joins() {
             .send(PtyMsg::Input(b"x".as_slice().into()))
             .is_err()
     );
+}
+
+/// 经 `/usr/bin/login` 起用户的登录 shell（`shell: None` 的默认路径），确认注入的环境变量
+/// 没有被 login 丢掉。login 是 setuid 程序，`ps eww` 读不到它后代的环境，所以让 shell
+/// 自己把环境写进临时文件。会加载用户的 shell 配置，所以默认不跑：
+/// `cargo test -p kelp-term --test pty_io -- --ignored login_shell`
+#[test]
+#[ignore = "启动用户的登录 shell，依赖本机配置"]
+fn login_shell_keeps_injected_env() {
+    let out = std::env::temp_dir().join(format!("kelp-login-env-{}", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let options = Options {
+        shell: None,
+        drain_on_exit: true,
+        env: HashMap::from([
+            ("KELP_PANE_ID".to_owned(), "pane-login".to_owned()),
+            ("KELP_TOKEN".to_owned(), "token-login".to_owned()),
+            ("TERM_PROGRAM".to_owned(), "Kelp".to_owned()),
+        ]),
+        ..Default::default()
+    };
+    let pty = pty::new(&options, SIZE).expect("spawn login shell");
+    let handler = Arc::new(FairMutex::new(Recorder::default()));
+    let (tx, notes) = mpsc::channel();
+    let (sender, thread) = io::spawn(pty, handler.clone(), Listener(tx), true).unwrap();
+    let command = format!(
+        // macOS 的 printenv 只认一个变量名，所以用 printf。
+        "printf '%s\\n' \"${{KELP_PANE_ID-<unset>}}\" \"${{KELP_TOKEN-<unset>}}\" \"${{TERM_PROGRAM-<unset>}}\" > '{}'; exit\n",
+        out.display()
+    );
+    sender
+        .send(PtyMsg::Input(command.into_bytes().into()))
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Note::Exit(_) = notes.recv_timeout(left).expect("login shell did not exit") {
+            break;
+        }
+    }
+    thread.join().unwrap();
+    let env = std::fs::read_to_string(&out).unwrap_or_else(|err| {
+        let output = String::from_utf8_lossy(&handler.lock().output).into_owned();
+        panic!("no env file ({err}); shell output: {output:?}")
+    });
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(
+        env.lines().collect::<Vec<_>>(),
+        ["pane-login", "token-login", "Kelp"]
+    );
+}
+
+/// review #4：drop 会阻塞的值交给后台线程，调用方立刻返回，drop 稍后在别的线程上完成。
+#[test]
+fn drop_in_background_does_not_block_the_caller() {
+    struct SlowDrop(Sender<std::thread::ThreadId>);
+    impl Drop for SlowDrop {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let started = Instant::now();
+    io::drop_in_background(SlowDrop(tx));
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "caller blocked for {:?}",
+        started.elapsed()
+    );
+    let dropped_on = rx
+        .recv_timeout(TIMEOUT)
+        .expect("value is dropped eventually");
+    assert_ne!(dropped_on, std::thread::current().id());
 }

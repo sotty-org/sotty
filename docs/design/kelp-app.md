@@ -265,6 +265,41 @@ app 负责的手势：
   - 【决策】**写入**：v1 默认允许，单次最大 1 MiB，写入后在 tab 栏或状态区显示一条提示，文案用 "Copied to clipboard"。依据：Claude Code 复制选区时会回退到 OSC 52（agent-cli-integration.md §2.2），默认禁用会让它在 fullscreen 模式下复制不了。
   - **读取**：默认拒绝，不应答。调研文档要求"读取默认关闭"。
 
+### 3.6 实验：给 winit 视图补 Services 和无障碍，会不会破坏输入法（2026-10-20）
+
+这是 ui-approaches.md §6 的第 1 项待验证。
+
+**做法**（`crates/kelp-platform/src/macos/view.rs`）：
+- 不改 winit 的类。运行时以 `WinitView` 为父类注册一个子类 `KelpWinitView`，然后用 `object_setClass` 把这一个视图实例换成子类，KVO 用的也是这个办法。
+- 子类只**新增或覆盖**这几个方法：`validRequestorForSendType:returnType:`、`writeSelectionToPasteboard:types:`、`isAccessibilityElement`、`accessibilityRole`（`AXTextArea`）、`accessibilityValue`（可见文本）、`accessibilitySelectedText`。
+- `NSTextInputClient` 的方法一个都不碰。不加实例变量，实例的内存布局不变。
+- 实验程序是 `crates/kelp-platform/examples/view_extensions.rs`，可以带 `--no-patch` 跑对照组。
+
+**结果**（本机 macOS 27，winit 0.30.13）：
+
+下表中标 † 的三行是 2026-10-20 当天用 System Events 往窗口敲键、读菜单测出来的。这种做法后来被 AGENTS.md「协作」一节禁止了（不许向系统注入合成键鼠事件），**复测一律改用 `examples/view_extensions.rs` 文件头里的手动步骤**。
+
+| 检查项 | 补丁版 | 对照组 | 怎么测的 |
+|---|---|---|---|
+| 实例的类 | `KelpWinitView` | `WinitView` | 程序内自检 |
+| 遵守 `NSTextInputClient`、11 个输入法方法和 `keyDown:` 都还在 | 是 | 是 | `conformsToProtocol:`、`respondsToSelector:` |
+| `inputContext` 非空、视图是第一响应者 | 是 | 是 | 程序内自检 |
+| 模拟输入法调用：`setMarkedText` → `insertText` → `unmarkText` | `Enabled`、`Preedit("zhong")`、`Preedit("")`、`Commit("中")` | 完全相同 | 收到的 winit `Ime` 事件 |
+| `set_ime_cursor_area` 之后 `firstRectForCharacterRange` 返回的屏幕坐标 | 位置和尺寸都对 | 相同 | 程序内自检 |
+| ABC 输入源下敲 "ni" † | 收到 `n`、`i` 两个 `KeyboardInput` | 相同 | 收到的 winit 事件 |
+| Services：有选区时视图自己当纯文本的发送方 | `validRequestor` 返回视图；`writeSelectionToPasteboard` 写入 "kelp" | 返回 nil | 程序内自检 |
+| Services 菜单 † | 列出文本类服务，并且可用（"在词典中查询"、"Eudic • 翻译选中内容"等） | — | 从外部读取菜单 |
+| 无障碍 † | 外部 AX 客户端读到 `AXTextArea`，值是可见文本 | 视图不在 AX 树里，`accessibilityRole` 是 `AXUnknown` | 从外部读取 UI 元素 |
+
+**结论**：
+- 【事实】用子类加方法的办法补 Services 和最低限度的无障碍，没有改变 winit 的输入法路径。输入法方法、输入上下文、模拟的组字和提交序列、候选窗定位、普通按键，补丁版和对照组完全一致。
+- 【决策】v1 就用这个办法，不 fork winit。
+
+**还没验证的**：
+- 真实拼音组字没测到。这个进程里的输入源是 ABC，没有切到拼音；而切换输入源会改变用户的系统状态，所以没有自动去做。
+- 自动敲键的实验会抢焦点，当天出现过按键发到别的应用、用户的按键被实验窗口截走的情况，所以这类验证**只能手动做**，步骤见 `crates/kelp-platform/examples/view_extensions.rs` 文件头（拼音组字、Services 菜单、Accessibility Inspector、`--no-patch` 对照）。
+- 注意：模拟输入法提交之后，要像 `NSTextInputContext` 那样调用 `unmarkText`。不调的话，winit 会残留 marked text，下一次真实按键也会被当成提交（实验里第一次漏掉了这一步，出现过 `Commit("n")`）。
+
 ---
 
 ## 4. resize、scale factor、scrollback 和多 tab
