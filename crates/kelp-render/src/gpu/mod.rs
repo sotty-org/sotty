@@ -6,7 +6,7 @@
 //! 设备丢失记下原因，再调每个渲染器的 waker；app 被唤醒后通过 `Renderer::gpu_device_lost` 查询，
 //! 提示用户重启（设计文档 §7.2）。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -34,12 +34,35 @@ pub enum GpuErrorPolicy {
     Log,
 }
 
+/// 覆盖默认策略的环境变量，取值 `panic` 或 `log`。`cargo test --release` 默认走 `Log`，校验错误
+/// 只会计数、不会让测试失败，跑发布构建的测试时要设成 `panic`
+pub const POLICY_ENV: &str = "KELP_GPU_ERRORS";
+
 impl Default for GpuErrorPolicy {
+    /// debug 构建是 `Panic`，发布构建是 `Log`，环境变量 [`POLICY_ENV`] 可以覆盖
     fn default() -> Self {
-        if cfg!(debug_assertions) {
-            GpuErrorPolicy::Panic
-        } else {
-            GpuErrorPolicy::Log
+        GpuErrorPolicy::resolve(
+            std::env::var(POLICY_ENV).ok().as_deref(),
+            cfg!(debug_assertions),
+        )
+    }
+}
+
+impl GpuErrorPolicy {
+    fn resolve(env: Option<&str>, debug_build: bool) -> Self {
+        match env.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("panic") => GpuErrorPolicy::Panic,
+            Some(v) if v.eq_ignore_ascii_case("log") => GpuErrorPolicy::Log,
+            other => {
+                if let Some(v) = other.filter(|v| !v.is_empty()) {
+                    log::warn!("{POLICY_ENV}={v:?} 不认识（只认 panic、log），按构建类型处理");
+                }
+                if debug_build {
+                    GpuErrorPolicy::Panic
+                } else {
+                    GpuErrorPolicy::Log
+                }
+            }
         }
     }
 }
@@ -53,8 +76,10 @@ pub struct GpuHealth {
     errors: AtomicU64,
     /// 实际写出的日志条数（限频以后），测试用
     logged: AtomicU64,
-    /// 每类错误（内存不足、校验、内部）上一次写日志的时间
-    last_log: Mutex<[Option<Instant>; 3]>,
+    /// 每类错误（内存不足、校验、内部、映射失败）上一次写日志的时间
+    last_log: Mutex<[Option<Instant>; 4]>,
+    /// 和 `lost.reason.is_some()` 一致，每帧开头查，不用拿锁
+    is_lost: AtomicBool,
     lost: Mutex<Lost>,
 }
 
@@ -93,6 +118,7 @@ impl GpuHealth {
         let wakers = {
             let mut lost = self.lost.lock().unwrap();
             lost.reason = Some(why);
+            self.is_lost.store(true, Ordering::Release);
             std::mem::take(&mut lost.wakers)
         };
         // 锁外调：waker 只是给 app 的事件循环发一条事件，可能在 wgpu 的内部线程上
@@ -101,13 +127,26 @@ impl GpuHealth {
         }
     }
 
+    pub(crate) fn is_lost(&self) -> bool {
+        self.is_lost.load(Ordering::Acquire)
+    }
+
     fn record(&self, err: &wgpu::Error) {
-        self.errors.fetch_add(1, Ordering::Relaxed);
         let kind = match err {
             wgpu::Error::OutOfMemory { .. } => 0,
             wgpu::Error::Validation { .. } => 1,
             wgpu::Error::Internal { .. } => 2,
         };
+        self.count(kind, err);
+    }
+
+    /// staging buffer 映射失败（设备丢了才会这样）：这批上传丢掉，计一次错误
+    pub(crate) fn record_map_failure(&self, what: &str) {
+        self.count(3, &format!("{what} 映射失败"));
+    }
+
+    fn count(&self, kind: usize, err: &dyn std::fmt::Display) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let mut last = self.last_log.lock().unwrap();
         if last[kind].is_none_or(|t| now.duration_since(t) >= LOG_INTERVAL) {
@@ -143,9 +182,14 @@ impl GpuContext {
         .context("request_device 失败")?;
         let health = Arc::new(GpuHealth::default());
         let h = health.clone();
-        device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| match policy {
-            GpuErrorPolicy::Panic => panic!("wgpu error: {err}"),
-            GpuErrorPolicy::Log => h.record(&err),
+        device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| {
+            // 设备丢了以后的错误（改尺寸、换字体时建资源等）是丢失的后果，不是渲染端的 bug，
+            // debug 构建也只计数。panic 的话，展开途中 drop 资源还会再报错、再 panic，进程直接 abort
+            if policy == GpuErrorPolicy::Log || h.is_lost() {
+                h.record(&err);
+            } else {
+                panic!("wgpu error: {err}");
+            }
         }));
         let h = health.clone();
         device.set_device_lost_callback(move |reason, message| {
@@ -209,15 +253,16 @@ mod tests {
     }
 
     #[test]
-    fn default_policy_follows_the_build() {
-        assert_eq!(
-            GpuErrorPolicy::default(),
-            if cfg!(debug_assertions) {
-                GpuErrorPolicy::Panic
-            } else {
-                GpuErrorPolicy::Log
-            }
-        );
+    fn default_policy_follows_the_build_unless_overridden() {
+        use GpuErrorPolicy::{Log, Panic};
+        assert_eq!(GpuErrorPolicy::resolve(None, true), Panic);
+        assert_eq!(GpuErrorPolicy::resolve(None, false), Log);
+        // 发布构建的测试：用环境变量改回 panic
+        assert_eq!(GpuErrorPolicy::resolve(Some("panic"), false), Panic);
+        assert_eq!(GpuErrorPolicy::resolve(Some(" PANIC "), false), Panic);
+        assert_eq!(GpuErrorPolicy::resolve(Some("log"), true), Log);
+        assert_eq!(GpuErrorPolicy::resolve(Some("crash"), false), Log);
+        assert_eq!(GpuErrorPolicy::resolve(Some(""), true), Panic);
     }
 
     /// 设备丢失记下原因（用 destroy 模拟：Apple Silicon 上没法真的拔掉 GPU）
@@ -229,6 +274,17 @@ mod tests {
         let _ = ctx.device.poll(wgpu::PollType::Poll);
         let why = ctx.health.device_lost().expect("设备丢失没有记下来");
         assert!(why.starts_with("Destroyed"), "{why}");
+    }
+
+    /// 设备丢了以后的错误不 panic（debug 构建也一样），只计数
+    #[test]
+    fn errors_after_loss_do_not_panic() {
+        let ctx = GpuContext::with_policy(GpuErrorPolicy::Panic).unwrap();
+        ctx.device.destroy();
+        let _ = ctx.device.poll(wgpu::PollType::Poll);
+        assert!(ctx.health.device_lost().is_some());
+        provoke(&ctx);
+        assert_eq!(ctx.health.error_count(), 1);
     }
 
     /// 设备丢失时唤醒每个还在的渲染器各一次；已经丢了以后才注册的立刻唤醒

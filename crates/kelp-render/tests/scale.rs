@@ -201,6 +201,7 @@ fn check(selection: bool, preedit: bool) {
     let mut r = renderer(2.0);
     let mut scene = Scene::new(selection, preedit);
     let at_2x = scene.draw(&mut r);
+    let (mut got_2x, mut fresh_2x) = (Vec::new(), Vec::new());
     for scale in [1.0, 2.0] {
         r.set_scale_factor(scale).unwrap();
         r.resize(((W as f64 * scale) as u32, (H as f64 * scale) as u32));
@@ -221,10 +222,50 @@ fn check(selection: bool, preedit: bool) {
             diff, 0,
             "selection={selection} preedit={preedit}: 换到 {scale}x 以后有 {diff} 个像素和新建的不一样"
         );
+        (got_2x, fresh_2x) = (got, want);
     }
     let back = scene.draw(&mut r);
     assert_eq!(back.len(), at_2x.len());
-    assert!(back == at_2x, "换回 2x 以后和一开始的画面不一样");
+    if back != at_2x {
+        // 偶发过一次（全量跑、负载高时），复现不了。失败时把能区分原因的信息都留下：是同一个渲染器
+        // 第二次画得不一样（back 和上一帧 got_2x 不同），还是两个新建的渲染器第一帧就不一样
+        // （at_2x 和 fresh_2x 不同）。两张图存在 CARGO_TARGET_TMPDIR 里
+        let w = (W * 2.0) as usize;
+        let summary = |a: &[u8], b: &[u8]| {
+            let (mut n, mut x0, mut y0, mut x1, mut y1) = (0, usize::MAX, usize::MAX, 0, 0);
+            for (i, (p, q)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+                if p != q {
+                    let (x, y) = (i % w, i / w);
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                "一样".to_string()
+            } else {
+                format!("{n} 个像素不同，范围 x {x0}..={x1} y {y0}..={y1}")
+            }
+        };
+        let dir = env!("CARGO_TARGET_TMPDIR");
+        for (name, img) in [("first", &at_2x), ("back", &back)] {
+            let path = format!("{dir}/scale-{selection}-{preedit}-{name}.png");
+            let mut e = png::Encoder::new(
+                std::fs::File::create(&path).unwrap(),
+                w as u32,
+                (H * 2.0) as u32,
+            );
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            e.write_header().unwrap().write_image_data(img).unwrap();
+        }
+        panic!(
+            "selection={selection} preedit={preedit}: 换回 2x 以后和一开始的画面不一样：{}。\
+             和上一帧 2x 比：{}；一开始和新建渲染器的 2x 比：{}。图存在 {dir}",
+            summary(&back, &at_2x),
+            summary(&back, &got_2x),
+            summary(&at_2x, &fresh_2x),
+        );
+    }
 }
 
 #[test]
@@ -240,4 +281,130 @@ fn scale_change_with_selection() {
 #[test]
 fn scale_change_with_preedit() {
     check(false, true);
+}
+
+/// 状态条这类 UI：app 只在内容或位置变了时重建 UiList，换屏后逻辑坐标不变，列表不会重建。
+/// 列表里只存文字和排版要求（不存测量结果），渲染端按当前 scale 重新排版：换 scale 以后拿旧列表画，
+/// 要和新建的渲染器拿新列表画逐像素一样（包括按宽度截断的省略号）
+#[test]
+fn ui_lists_built_before_a_scale_change_follow_the_new_scale() {
+    use kelp_render::ui::{Border, Overflow};
+    let build = |r: &Renderer| {
+        let mut ui = UiList::new(r.text_measurer());
+        let area = Rect::new(8.0, H - 30.0, 220.0, 22.0);
+        ui.rect(
+            area,
+            RectStyle {
+                fill: Some(Rgba::rgb(40, 40, 40)),
+                border: Some(Border {
+                    width: 1.0,
+                    color: Rgba::rgb(90, 90, 90),
+                }),
+                radius: 5.0,
+            },
+        );
+        ui.push_clip(area);
+        ui.text(
+            [area.x + 8.0, area.y + 15.0],
+            "https://example.com/a/very/long/path/that/does/not/fit/in/the/status/bar",
+            &TextStyle {
+                font: UiFont::System,
+                size_pt: 11.0,
+                weight: Weight::Regular,
+                color: Rgba::rgb(230, 230, 230),
+            },
+            TextLayout {
+                max_width: Some(area.w - 16.0),
+                overflow: Overflow::Ellipsis,
+            },
+        );
+        ui.pop_clip();
+        ui
+    };
+    let draw = |r: &mut Renderer, ui: &mut UiList| {
+        let mut frame = r.begin_frame();
+        frame.ui(ui);
+        assert!(matches!(frame.present(), FrameOutcome::Presented(_)));
+        r.read_offscreen().unwrap().2
+    };
+    let mut r = renderer(2.0);
+    let mut ui = build(&r);
+    let at_2x = draw(&mut r, &mut ui);
+    assert!(at_2x.chunks(4).any(|p| p[1] > 200), "没画出文字");
+    r.set_scale_factor(1.0).unwrap();
+    r.resize((W as u32, H as u32));
+    let reused = draw(&mut r, &mut ui);
+    let mut fresh = renderer(1.0);
+    let mut fresh_ui = build(&fresh);
+    let want = draw(&mut fresh, &mut fresh_ui);
+    assert!(
+        reused == want,
+        "换到 1x 以后，旧的 UiList 画出来和新建的不一样"
+    );
+}
+
+/// 启动和换 scale 以后的第一帧，ASCII（4 种样式）已经画好，不等 worker：字形缓存是新的，
+/// 渲染器先同步预热 ASCII。同步预算设成 0，没有预热的话这些字全都会是 Pending
+#[test]
+fn ascii_is_ready_on_the_first_frame_after_startup_and_scale_change() {
+    let cfg = RenderConfig {
+        font: FontConfig {
+            family: "Menlo".into(),
+            size_pt: 12.0,
+            cell_height: 1.0,
+            fallback: Vec::new(),
+            language: None,
+            thicken: false,
+        },
+        glyphs: GlyphConfig {
+            sync_budget: Duration::ZERO,
+            ..Default::default()
+        },
+        padding: 0.0,
+        ..Default::default()
+    };
+    let mut r = Renderer::new_offscreen(
+        GpuContext::new().unwrap(),
+        (1, 1),
+        2.0,
+        cfg,
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let ascii: Vec<char> = ('!'..='~').collect();
+    let mut snap = RenderSnapshot::default();
+    snap.reset(ascii.len() as u16, 4);
+    let styles = [
+        CellFlags::empty(),
+        CellFlags::BOLD,
+        CellFlags::ITALIC,
+        CellFlags::BOLD | CellFlags::ITALIC,
+    ];
+    for (row, flags) in styles.into_iter().enumerate() {
+        for (col, &ch) in ascii.iter().enumerate() {
+            snap.rows[row].cells[col] = Cell {
+                ch,
+                flags,
+                ..Cell::BLANK
+            };
+        }
+    }
+    let mut first_frame = |r: &mut Renderer, scale: f64| {
+        let m = r.cell_metrics();
+        r.resize((ascii.len() as u32 * m.cell_w as u32, 4 * m.cell_h as u32));
+        snap.damage.full = true;
+        let mut pane = PaneView::default();
+        match r.render(&mut pane, &mut snap) {
+            FrameOutcome::Presented(st) => {
+                assert_eq!(
+                    st.pending_rows, 0,
+                    "{scale}x 第一帧有 ASCII 还没画上: {st:?}"
+                )
+            }
+            other => panic!("{scale}x 第一帧: {other:?}"),
+        }
+    };
+    first_frame(&mut r, 2.0);
+    r.set_scale_factor(1.0).unwrap();
+    first_frame(&mut r, 1.0);
 }

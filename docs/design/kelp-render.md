@@ -23,8 +23,7 @@ crates/kelp-render/src/
 ├── font/
 │   ├── mod.rs          FontBackend trait、FaceId、Style、RasterRequest / RasterOutput
 │   ├── metrics.rs      CellMetrics（cell 尺寸、基线、下划线和删除线位置、框线粗细）
-│   ├── coretext.rs     macOS 后端：字体发现、回退、光栅化（cfg(target_os = "macos")）
-│   └── cosmic.rs       cosmic-text + swash 后端（非 macOS 默认；macOS 上作为 feature 做对照）
+│   └── coretext.rs     macOS 后端：字体发现、回退、光栅化（cfg(target_os = "macos")）。目前唯一的后端，见 §3.5
 ├── sprite/
 │   ├── mod.rs          程序化字形的入口：码点 → 是否走 sprite
 │   ├── box_drawing.rs  U+2500–257F 框线
@@ -60,7 +59,7 @@ examples/render-bench.rs  压测与截图（移植原型 main.rs 的 bench / sho
 | `renderer.rs` 中的 `prepare` / `build_row` | `grid/builder.rs`、`grid/damage.rs` | 加行槽环形映射；颜色解析从适配层挪到渲染端 |
 | `renderer.rs` 中的 `Offscreen` | `gpu/offscreen.rs` | 照搬 |
 | `shader.wgsl` | `grid/shader.wgsl` | 采样 texture array；彩色字形改为图集里已经预乘（§3.4）；加行槽映射 |
-| `glyph.rs` 中的 cosmic-text / swash 部分 | `font/cosmic.rs` | 拆成 FontBackend 实现；PingFang 相关的绕法只在非 CoreText 路径保留 |
+| `glyph.rs` 中的 cosmic-text / swash 部分 | 不移植 | macOS 用 CoreText（§3）；非 macOS 后端以后再定（§3.5） |
 | `glyph.rs` 中的图集和缓存 | `atlas/`、`glyph/cache.rs` | 整体清空改为按页淘汰；逐个 `write_texture` 改成攒批 |
 | `glyph.rs` 中的 `compute_metrics` | `font/metrics.rs` | 补下划线、删除线、框线粗细的度量 |
 | `grid.rs` | 不移植 | 被接口 crate 的快照类型取代；随机内容生成器移到 `examples/render-bench.rs` |
@@ -120,7 +119,7 @@ pub struct CellMetrics {
 ### 3.1 依赖
 
 - 用 `objc2-core-text` / `objc2-core-graphics` / `objc2-core-foundation`，均为 0.3.2（objc2 系列）。【实测】§3.6 用到的 API 都有绑定：`CTFontCreateForStringWithLanguage`、`CopyWithSymbolicTraits`、`DrawGlyphs`、`CTLine`、`CGBitmapContextCreate`、smoothing 开关等。
-- 只在 `cfg(target_os = "macos")` 下依赖。`cosmic-text` 改成非 macOS 平台的依赖，macOS 上通过 `font-cosmic` feature 可选开启，用来做两个后端的对照截图。
+- 只在 `cfg(target_os = "macos")` 下依赖。原来列着的 `cosmic-text` 依赖代码里一直没用，2026-10-20 删掉了（连带 swash、fontdb、harfrust 等 22 个包），也没有 `font-cosmic` feature。
 
 ### 3.2 字体发现与主字体
 
@@ -149,7 +148,7 @@ pub struct CellMetrics {
     - 系统里没有 Nerd Font 时画缺字方框，`Renderer::nerd_font_missing()` 变成 true，由 app 提示一次 "Install a Nerd Font or set font.fallback"。装了 Nerd Font、只是它也没有这个字时不提示。变成 true 之后不会复位，要等下一次重建字体（`set_font`、改字号、换 scale）；所以 app 用户装上 Nerd Font 后，要换一次字体配置或重启才会消失。
     - 【实测，release】枚举已安装的字体族（本机 207 个）再加载字体要 10–15 ms，放在渲染线程上会卡一帧。所以建字体时就在后台线程（kelp-font-scan）探测并加载好，渲染线程第一次遇到私用区码点时只取结果，约 80 µs。
     - 如果第一次遇到私用区码点时后台还没扫完（建字体后十几毫秒以内），渲染线程会持着字体状态锁等它扫完，最多约 15 ms，只发生一次。【决定，kelp-31】没有改成"先画缺字方框、扫完再重画"：字形缓存会记住方框，扫完还得专门让这些字失效重画；而扫描在建字体时就开始了，实际遇到第一个图标时通常早已扫完。
-  - Nerd Font 图标宽度约束（`font/constraint.rs`，移植 Ghostty `Glyph.zig` 的 `RenderOptions.Constraint`，MIT）：非 Mono 版的图标比一格宽【实测：Maple Mono NF CN 抽 10 个图标全部超出，格宽 16 px 时最宽 31 px】。私用区码点（不含程序化的 powerline）的单格字符，后一格是空格时按 2 格请求字形，否则 1 格；光栅化时按统一的图标约束（放不下就缩小、不满一格就放大到一格，水平按第一格居中、竖直居中）缩放、对齐。
+  - Nerd Font 图标宽度约束（`font/constraint.rs`，移植 Ghostty `Glyph.zig` 的 `RenderOptions.Constraint`，MIT）：非 Mono 版的图标比一格宽【实测：Maple Mono NF CN 抽 10 个图标全部超出，格宽 16 px 时最宽 31 px】。私用区码点（不含程序化的 powerline）的单格字符，后一格空着（空格、U+2002、空格子）、而且前一格不是图标时按 2 格请求字形，否则 1 格（规则移植 Ghostty `renderer/cell.zig` 的 `constraintWidth`；前一格是 powerline、框线这类图形元素不算图标）。前一格的规则让连着的几个图标宽度一致：复查员实测没有这条时 "II " 第一个图标占 0..14、第二个占 14..34；光栅化时按统一的图标约束（放不下就缩小、不满一格就放大到一格，水平按第一格居中、竖直居中）缩放、对齐。
     - 只移植了算法，没有移植 Ghostty 按码点生成的约束表：那张表是构建时从 Nerd Fonts 的 font-patcher 脚本（要下载后 eval）和 Symbols Nerd Font（OFL）量出来的。所有图标统一用一条约束，和 font-patcher 对大多数图标集的设置一致；个别本该拉伸贴边的图标（例如 powerline extra 的火焰）会按普通图标处理。
 - 缓存两级：
   1. `(cluster 首码点的 script, style) → FaceId`：粗粒度命中，避免每个汉字都调一次 CoreText。
@@ -160,7 +159,7 @@ pub struct CellMetrics {
 ### 3.4 光栅化
 
 - 单色：`CGBitmapContextCreate`，不传色彩空间，用 `kCGImageAlphaOnly`，8 bit。得到 R8 coverage，直接进 mask 图集。
-- 彩色（字体带 `kCTFontTraitColorGlyphs`，例如 Apple Color Emoji）：用 DeviceRGB 预乘 alpha 的上下文。**直接按目标尺寸光栅化**（字号按 2 格 × 1 行反算），不像原型那样先画再放大重画。CoreText 输出已经预乘，所以 shader 不再预乘。cosmic 后端在上传前在 CPU 侧预乘，两条路径在图集里的格式统一。
+- 彩色（字体带 `kCTFontTraitColorGlyphs`，例如 Apple Color Emoji）：用 DeviceRGB 预乘 alpha 的上下文。**直接按目标尺寸光栅化**（字号按 2 格 × 1 行反算），不像原型那样先画再放大重画。CoreText 输出已经预乘，所以 shader 不再预乘。以后加别的后端，要在上传前把彩色字形预乘好，图集里的格式保持统一。
 - 绘制：
   - ASCII 和单码点：`CTFontGetGlyphsForCharacters` + `CTFontDrawGlyphs`。
   - 多码点 cluster：建 `CTLine` 再用 `CTLineDraw`，由 CoreText 负责 shaping。
@@ -221,9 +220,9 @@ pub struct CellMetrics {
 
 ### 3.5 非 macOS
 
-- `font/cosmic.rs` 继承原型的 cosmic-text + swash 路径。Linux 走 fontdb / fontconfig；保留原型的自定义 `Fallback` 钩子，但不写死 macOS 字体名。
-- Windows 将来考虑 DirectWrite 后端（实现同一个 trait），第一版不做。
-- 两个后端都要通过同一套截图测试（§8）。
+- 现状：只有 CoreText 后端，非 macOS 平台还没有字体后端。
+- 以后做时实现同一个 `FontBackend` trait 再选型：Linux 可以考虑原型用过的 cosmic-text + swash（fontdb / fontconfig 回退，不写死 macOS 字体名），Windows 考虑 DirectWrite。
+- 新后端要通过和 CoreText 同一套截图测试（§8）。
 
 ## 4. 字形缓存与异步光栅化
 
@@ -240,7 +239,9 @@ enum Slot {
 ```
 
 - ASCII × 4 种样式用数组直接命中（原型做法）。其余用 FxHashMap。
-- 启动和 scale 变化时，**同步预热** ASCII × 4 种样式。【实测】原型首帧 376 个字形，加上首次建回退表约 25 ms；CoreText 下的数字要重测。
+- 启动和换字体、换 scale 时（`Renderer::new`、`reload_fonts`），**同步预热**可打印 ASCII（`!`–`~`，94 个）× 4 种样式（`Glyphs::warm_ascii`），不占帧预算，结果在下一帧上传。不预热的话 1 ms 的同步预算对 ASCII 也生效，第一帧可能整屏的字都没画上（复查员实测）。非 ASCII 不预热，仍走预算和 worker：【推断】按 §3.6 C 实测的单字 35–40 µs 算，一屏 5000 个汉字同步画要 175–200 ms。
+  - 【实测】2026-10-20，release，负载 12，Menlo 12pt，3 次：启动时（2x，含字体第一次使用）6.9–9.2 ms，换到 1x 时 2.9–4.3 ms。另测过只选字加光栅化（不进图集）：Menlo 13pt 一种样式 0.75–1.2 ms。
+  - 测试 `tests/scale.rs` 的 `ascii_is_ready_on_the_first_frame_after_startup_and_scale_change`：同步预算设成 0，启动和换 scale 以后的第一帧 4 种样式的 ASCII 都没有 Pending。去掉任一处预热或只预热一种样式，测试都失败。【实测】原型首帧 376 个字形，加上首次建回退表约 25 ms；CoreText 下的数字要重测。
 
 ### 4.2 流程：同步预算 + 异步溢出
 
@@ -495,20 +496,33 @@ pub enum FrameOutcome {
   - `Renderer::resize` 之后 300 ms 内打开 `presentsWithTransaction`：wgpu 每次取 drawable 都会读这个标志，打开时等命令缓冲被调度后在当前线程同步 present，新帧和窗口尺寸变化落在同一个事务里。停止改尺寸 300 ms 后的下一帧切回异步，平时不在主线程上等。
   - 同步 present 只有在 app 收到 `Resized` 时当场画一帧才完全生效（Ghostty 的 display 回调就是这样）；app 现在要等到 about_to_wait 才画，这一步归 kelp-app。
   - 自动测试只能检查 layer 的设置（不开窗口，直接建一个 CAMetalLayer）；效果要用户在真实窗口里拖动确认，步骤见 §8.2 C。
-- ScaleFactorChanged：重算度量（字号像素 = pt × scale）→ 清空图集和缓存 → 同步预热 ASCII → 返回新的 (cols, rows)。原型写了这段，但只有一块屏，没实测过跨屏拖动。
+- ScaleFactorChanged：重算度量（字号像素 = pt × scale）→ 清空图集和缓存 → 同步预热 ASCII（见 §4）→ 返回新的 (cols, rows)。
 - GPU 错误和设备丢失（`gpu/mod.rs`）：
   - wgpu 30.0.1 在没有装错误处理器时，遇到未捕获的错误直接 `panic!("wgpu error: …")`【事实，读源码】：渲染端一个会触发校验错误的 bug 就会让整个终端崩溃，所有 tab 的会话一起丢。
   - `GpuContext::new` 装上自己的处理器，行为由 `GpuErrorPolicy` 决定，默认跟构建走：
     - debug 构建和测试：`Panic`，和 wgpu 默认一样，问题不会被藏起来；
-    - 发布构建：`Log`，记一条 error 日志（内存不足、校验、内部三类各自限频，每秒最多一条）、计数，继续运行。出错的那条命令被 wgpu 丢掉，这一帧可能画坏，之后的帧照常画。
+    - 发布构建：`Log`，记一条 error 日志（内存不足、校验、内部、映射失败四类各自限频，每秒最多一条）、计数，继续运行。出错的那条命令被 wgpu 丢掉，这一帧可能画坏，之后的帧照常画。
+    - 环境变量 `KELP_GPU_ERRORS=panic|log` 覆盖默认值，不认识的值记一条警告、按构建类型处理。`cargo test --release` 默认走 `Log`，校验错误只计数、测试照样通过，所以跑发布构建的测试要加 `KELP_GPU_ERRORS=panic`。也可以在发布版里临时设成 `panic` 来定位问题。
   - 设备丢失（`set_device_lost_callback`）：记日志，记下 wgpu 给的原因，再调每个渲染器的 waker（和字形、图片就绪用的是同一个，app 收到 `RenderWake`）。app 被唤醒后用 `Renderer::gpu_device_lost()` 查询（`Some(原因)` 表示丢了，渲染不会恢复；原因只写日志），提示用户重启；文案和展示归 kelp-app。用 waker 是因为 app 空闲时不画帧，只在画帧后查询的话，空闲时丢了设备要等用户下一次操作才发现（kelp-aa 的要求）。
     - `GpuContext` 是所有窗口共享的，每个渲染器建好时把自己的 waker 登记上去（只存 Weak，窗口关了自然失效）；设备已经丢了以后才登记的立刻唤醒。
     - lost 回调可能在 wgpu 的内部线程上触发，waker 在锁外调；app 的 waker 只往 EventLoopProxy 发一条事件。`Renderer::gpu_error_count()` 返回发布构建里累计的错误数。不重建设备【用户可以推翻】：Apple Silicon 上 GPU 不会被拔掉，wgpu-hal Metal 只在命令缓冲耗尽之类的少数情况报设备丢失。
+  - 设备丢了以后（复查员实测过：之前画一帧要上传新字形时，会在 `atlas/upload.rs` 映射 staging buffer 的 `expect` 处 panic；debug 构建会先在错误处理器里 panic，展开时再报错、再 panic，进程 abort）：
+    - `begin_frame_at` 开头查到设备丢了，这一帧什么都不做，不碰 GPU，`present` 返回 `Skipped(SkipReason::DeviceLost)`。kelp-app 的 `needs_another_frame` 对它返回 false，不会再请求重绘；
+    - 字形上传的 staging buffer 映射失败时，这批字形丢掉，计一次错误（`atlas/upload.rs` 的 `flush` 返回 false）。只在"设备已经无效、丢失回调还没来"的空档里会走到；
+    - `read_offscreen` 返回 None，映射回调不再 `expect`；
+    - 丢失以后再报的错误（改尺寸、换字体时建资源等）是丢失的后果，debug 构建也只计数、不 panic。
+    - 【事实，读 wgpu-core 30.0.1 源码】真的丢失时 wgpu 当场调丢失回调；`device.destroy()` 只把设备标成无效，要等队列里的工作做完、下一次 poll 时才调。所以测试里 destroy 之后要 poll 到回调来了再往下走；destroy 之后马上画帧，debug 构建仍会 panic（错误先于丢失回调到达），这个空档只有 destroy 才有，Kelp 自己不调 destroy。
+  - wgpu 自己会 panic、我们的处理器拦不住的地方【事实，读 wgpu 30.0.1 源码】：
+    - `Device::poll` 返回的错误除了超时和提交序号不对，其他（例如设备丢失）都走 `handle_error_fatal` 直接 panic（`wgpu/src/backend/wgpu_core.rs:1924`）。渲染路径不调 `poll(Wait)`，只有 `read_offscreen`（测试、截图、压测）调；它在开头查了设备丢失，但读回过程中才丢的话仍会 panic。
+    - 队列的 PendingWrites 开始录制时 `begin_encoding(..).unwrap()`（`wgpu-core/src/device/queue.rs:499`）。【推断】`write_buffer` / `write_texture` 时 Metal 建不出命令缓冲（wgpu-hal 报设备丢失的三种情况之一）就会在这里 panic，发生在丢失回调之前。
+    - 这两处要改只能改 wgpu，先记下来。
   - 测试：
     - `gpu` 模块的单元测试：`Log` 下故意写出界触发校验错误，不 panic、计数加 1，连续 6 次只记 1 条日志；`Panic` 下 `should_panic`；`device.destroy()` 之后能查到设备丢失、原因是 `Destroyed`；
     - 单元测试：设备丢失时登记的两个 waker 各被调一次，已经释放的不调，丢失之后才登记的立刻调；
-    - `tests/gpu_errors.rs`：`Log` 下离屏渲染器出错之后，计数加 1，下一帧和出错之前逐像素一样；离屏渲染器的设备被 destroy 后它的 waker 被调。
-    - 变异检查：去掉限频、计数、记下设备丢失、调 waker、渲染器登记 waker、丢失后登记立刻唤醒中的任何一项，把 Weak 换成强引用，或者把两种策略对调，都会让测试失败。
+    - `tests/gpu_errors.rs`：`Log` 下离屏渲染器出错之后，计数加 1，下一帧和出错之前逐像素一样；离屏渲染器的设备被 destroy 后它的 waker 被调；
+    - 设备丢失以后（两种策略各一次）：带新字形、新图片的帧都返回 `Skipped(DeviceLost)`，不再增加错误数；直接丢弃 `Frame`、读回、改尺寸、换 scale 都不 panic；
+    - destroy 之后马上画一帧要上传新字形的（`Log`）：不 panic，错误数增加；`atlas/upload.rs` 的单元测试：设备无效时 `flush` 返回 false，这批清空；`gpu` 的单元测试：`Panic` 策略下丢失以后的校验错误只计数。
+    - 变异检查：去掉限频、计数、记下设备丢失、调 waker、渲染器登记 waker、丢失后登记立刻唤醒中的任何一项，把 Weak 换成强引用，把两种策略对调；去掉帧开头的跳过、把映射改回 `expect`、映射失败时不清空、不计数、丢失以后的错误照样 panic、读回去掉判断并改回 `expect`，都会让测试失败。
 
 ### 7.3 帧调度：Fifo 按需渲染
 
@@ -649,7 +663,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 - 组合字符 e + ◌́、ZWJ emoji 👨‍👩‍👧、VS16 都各画成一个字形，并且对齐。
 - IME 预编辑的下划线和插入点；超长预编辑左移。
 - 选区、反显、Dim、Hidden。
-- CoreText 和 cosmic 两个后端都过同一套测试（cosmic 允许字形外观不同，但几何对齐要一致）。
+- 以后加了非 macOS 后端，它也要过同一套测试（字形外观可以不同，几何对齐要一致）。
 
 单元测试（纯 CPU，不需要 GPU）：sprite 位图逐像素断言、实例构建、damage 合并、行槽映射、颜色解析。
 
@@ -730,8 +744,32 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
    - tab 栏错位。
 3. 松开以后，等 1 秒，确认文字按新的宽度重新排布，最后一行没有被截掉。
 4. 可选：用 Cmd+Shift+5 录屏，方便事后看。
+5. 换屏（窗口在 scale 不同的两块屏之间移动；复查员留下的检查项）。内容贴左上角（contentsGravity topLeft）以后，如果旧 scale 的帧在新 scale 下被显示出来，会错位：
+   - 2x 屏 → 1x 屏：内容放大一倍，窗口里只看得到左上四分之一；
+   - 1x 屏 → 2x 屏：内容缩在左上角四分之一，其余部分露出窗口底色。
 
-回报格式：A 的 FPS 和尖峰次数；B 的 %CPU 和 IDLEW 增加量（直接贴 top 的输出）；C 看到的现象（没有就写"无"）。另外附上机型和 macOS 版本。
+   为什么可能出现【事实，读源码】：
+   - raw-window-metal 1.1.0 用 KVO 把父 layer 的 contentsScale 当场同步到 CAMetalLayer；
+   - wgpu-hal 30.0.1 要等 configure（app 调 `renderer.resize`）才改 drawableSize；
+   - winit 0.30.13 收到 `windowDidChangeBackingProperties:` 后，用 `CFRunLoopPerformBlock`（只在默认模式）把 `ScaleFactorChanged` 和 `Resized` 排到主 run loop 上；
+   - kelp-app 在 `Resized` 里当场画一帧，同步 present。
+
+   【推断，没实测】排队的块和 Core Animation 提交隐式事务在同一轮 run loop 里，scale 变化和新帧应当一起提交，看不到错位。可能露出错位的情况：AppKit 改 backing 时用了显式事务；当时 run loop 不在默认模式；`Resized` 里那一帧没画成（acquire 超时、surface 失效、被判定为遮挡）。
+
+   步骤：
+   1. 可选，改完记得改回去：内置屏是 2x，外接屏如果用的是 HiDPI 缩放分辨率也是 2x，不会触发 scale 变化。在"系统设置 → 显示器"里给外接屏选一个不带 HiDPI 的分辨率（例如 2560×1440），让它变成 1x。
+   2. 用 `RUST_LOG=info` 启动 Kelp。移屏时日志里要出现 `scale factor changed to …`，没有这一行说明 scale 没变，这次不算。
+   3. 跑 `seq 1 2000 | column -c 200`，让左上角有字。
+   4. 用 Cmd+Shift+5 录制目标屏（60 fps）。录屏只留在本机，不进 git。
+   5. 拖标题栏把窗口移到另一块屏，中途停一下让它越过一半；松手后拖回来。来回各 3 次。
+   6. 再各做一次：快速甩过去；另开终端跑 `cargo build` 让机器忙起来；开十几个 tab、scrollback 很大。
+   7. 用 QuickTime 逐帧看日志时间点前后，有没有一帧内容放大一倍或缩在左上角四分之一，有的话记下方向和持续几帧。预期没有错位。【推断】第一帧里非 ASCII 的字可能还没画上，下一帧补齐；ASCII 在换 scale 时已经同步预热（§4）。预热之前复查员实测过（负载约 20）：2x 换到 1x，3 次里有 1 次第一帧 24 行的字形全部没画上，ASCII 也一样。
+
+   如果确认会错位，备选修法（先不做）：
+   - 自己 KVO 监听这个 layer 的 contentsScale，一变就先把 gravity 切回 resize，下次 configure 之后再恢复 topLeft；
+   - 每次 present 前检查 drawableSize 和 bounds × contentsScale 是否对得上，对不上时用 resize gravity。
+
+回报格式：A 的 FPS 和尖峰次数；B 的 %CPU 和 IDLEW 增加量（直接贴 top 的输出）；C 看到的现象（没有就写"无"），第 5 项写方向和帧数。另外附上机型和 macOS 版本。
 
 ## 9. 风险与后续
 
@@ -751,6 +789,13 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
 
 真实的 PTY 线程（kelp-term）加 kelp-vt 内核，子进程 `cat` 一个 256 MB 带颜色的日志文件；主线程按 120 Hz 用公平锁拿内核锁、取快照、离屏画一帧。同一次运行先跑一轮主线程不取快照的基线，比较吞吐量。
 
+下面的数字都是 release 构建、`--mb 256` 跑的（命令行默认是 64 MB，要显式传）：
+
+```
+render-bench lock --mb 256                                    # 200x50，默认 12pt，离屏 2800x1400
+render-bench lock --mb 256 --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880
+```
+
 【实测】2026-10-20，M5，接电源，负载 22–40（别的会话在编译），3 轮：
 
 | 网格 | 拿锁等待 p50 / p99 / 最大（ms） | 取快照 p50 / p99（ms） | 吞吐量 基线 / 出帧（MB/s） |
@@ -762,6 +807,8 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
 - 【推断】几十毫秒的等待更像是 PTY 线程持锁时被调度器挤下 CPU：按一次最多解析 64 KB 算，即使只有 32 MB/s 也只持锁约 2 ms。要在安静的机器上重跑确认，或者在 kelp-term 里记录每次持锁的时长（那是 kelp-term 的代码）。
 - 出帧这一轮的吞吐量没有比基线低（两轮都在噪声里），主线程每秒取 120 次快照没有明显拖慢解析。
 - 【实测】同一天 17:32 负载降到 8–9（10 核）时重跑 3 轮：拿锁等待 p99 0.05–0.09 ms，最大 0.07–0.85 ms；取快照 p99 0.04–0.10 ms；吞吐量 145–172 MB/s，出帧一轮和基线持平。负载 8 仍不算空闲，但和负载 20–40 时（p99 到 20 ms、最大 65 ms）比，几十毫秒的等待基本消失，【推断】主要是持锁时被挤下 CPU。kelp-aa 在 kelp-term 加了 `lock-stats` feature（每次持锁的墙钟时间和线程 CPU 时间），进 main 后接到这个 bench 里，可以直接区分。
+- 已接上：`cargo run --release -p kelp-render --features lock-stats --example render-bench -- lock --mb 256`，JSON 里多出基线和出帧两轮各自的 `*_hold_*` 字段（持锁次数，墙钟 p50/p99/最大，CPU p99/最大，被挤下 CPU 的 p99/最大，每次解析字节数的 p50），stderr 各打一行汇总。`lock-stats` 是 kelp-render 的 feature，只给这个 bench 用：它把 kelp-term 作为可选依赖打开统计，默认构建和测试不带。
+  - 复查员指出 kelp-term 现在是在持锁期间写记录（记录本身也拿一把锁），会把持锁时间拉长一点。kelp-aa 改成放锁之后再记录，进 main 后再在空闲的机器上重跑、记下 `uptime`，再下结论。
 
 ## 10. 不依赖接口、可以先动手的部分
 

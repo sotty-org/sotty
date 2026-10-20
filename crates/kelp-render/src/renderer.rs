@@ -87,6 +87,8 @@ pub enum SkipReason {
     /// present 连续超时后的退避期内，这一帧没有去 acquire。不是新的失败，
     /// 等 `next_wakeup` 给出的时间再请求一帧即可
     Backoff,
+    /// GPU 设备丢了（`Renderer::gpu_device_lost`），整帧没画，以后也画不了。不要再请求重绘
+    DeviceLost,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -187,6 +189,8 @@ pub struct Frame<'r> {
     animating: bool,
     /// 本帧所有 pane 的图片实例，present 时一次上传
     image_instances: Vec<ImageInstance>,
+    /// GPU 设备丢了：这一帧什么都不做，不碰 GPU
+    lost: bool,
 }
 
 impl Renderer {
@@ -289,7 +293,8 @@ impl Renderer {
         ctx.health.wake_on_loss(&waker);
         let device = &ctx.device;
         let fonts = Arc::new(PlatformFonts::new(&cfg.font, scale)?);
-        let glyphs = Glyphs::new(device, fonts, cfg.glyphs.clone(), waker.clone());
+        let mut glyphs = Glyphs::new(device, fonts, cfg.glyphs.clone(), waker.clone());
+        warm_ascii(&mut glyphs);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("grid shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("grid/shader.wgsl").into()),
@@ -581,9 +586,10 @@ impl Renderer {
     ///
     /// 已经过去的时间照常返回：deadline 按帧开始的时间算，app 读到时往往已经过去，
     /// 这时应当立刻重画；如果返回 None，app 会换成 `Wait`，spinner 就停住了。
-    /// 只有 app 用 `set_occluded(true)` 告知窗口被遮挡期间返回 None，防止空转。
+    /// 只有 app 用 `set_occluded(true)` 告知窗口被遮挡期间返回 None，防止空转。GPU 设备丢了以后
+    /// 也返回 None：帧都被跳过，spinner 的 deadline 不再前进，返回它会让 app 一直立刻重画、空转。
     pub fn next_wakeup(&self) -> Option<Instant> {
-        if self.hidden {
+        if self.hidden || self.ctx.health.is_lost() {
             return None;
         }
         [self.anim_deadline, self.backoff.until]
@@ -675,6 +681,7 @@ impl Renderer {
             self.cfg.glyphs.clone(),
             self.waker.clone(),
         );
+        warm_ascii(&mut self.glyphs);
         self.bind_group =
             Self::make_bind_group(&self.ctx.device, &self.layout, &self.globals, &self.glyphs);
         self.generation += 1;
@@ -702,6 +709,20 @@ impl Renderer {
 
     /// 时钟由调用方传入，golden 测试用它固定 spinner 的相位
     pub fn begin_frame_at(&mut self, now: Instant) -> Frame<'_> {
+        if self.ctx.health.is_lost() {
+            return Frame {
+                r: self,
+                encoder: None,
+                draws: Vec::new(),
+                clear: None,
+                stats: PaneStats::default(),
+                now,
+                animating: false,
+                incomplete: false,
+                image_instances: Vec::new(),
+                lost: true,
+            };
+        }
         // 改尺寸停下来一会儿以后切回异步 present
         if let Some(t) = self.resize_sync_until
             && now >= t
@@ -733,6 +754,7 @@ impl Renderer {
             animating: false,
             incomplete: false,
             image_instances: Vec::new(),
+            lost: false,
         }
     }
 
@@ -745,6 +767,9 @@ impl Renderer {
         let Target::Offscreen { texture } = &self.target else {
             return None;
         };
+        if self.ctx.health.is_lost() {
+            return None;
+        }
         let (w, h) = (texture.width(), texture.height());
         let bpr = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let device = &self.ctx.device;
@@ -772,13 +797,17 @@ impl Renderer {
             },
         );
         self.ctx.queue.submit([enc.finish()]);
-        buf.map_async(wgpu::MapMode::Read, .., |r| r.expect("map 失败"));
+        // 映射失败（设备丢了）时下面的 get_mapped_range 返回 Err，这里不用管
+        buf.map_async(wgpu::MapMode::Read, .., |_| {});
         // 带超时：GPU 迟迟不交回结果时不能让调用方（测试、压测）无限期等下去、CPU 为 0 地挂着
         // （kelp-app 的测试有一次卡了 27 分钟）
         if let Err(e) = device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: Some(READBACK_TIMEOUT),
         }) {
+            if self.ctx.health.is_lost() {
+                return None;
+            }
             panic!("读回离屏画面 {READBACK_TIMEOUT:?} 内没有完成: {e:?}");
         }
         let data = buf.get_mapped_range(..).ok()?;
@@ -803,6 +832,9 @@ impl Frame<'_> {
         snap: &mut RenderSnapshot,
         rect: Rect,
     ) -> PaneStats {
+        if self.lost {
+            return PaneStats::default();
+        }
         let r = &mut *self.r;
         let s = r.scale as f32;
         let pad = r.padding_px();
@@ -889,6 +921,9 @@ impl Frame<'_> {
 
     /// 画 UI 图层（在之前的 pane 之上）。主体没变就复用上次的 GPU 数据，动画区每帧按时钟重建。
     pub fn ui(&mut self, list: &mut UiList) {
+        if self.lost {
+            return;
+        }
         let r = &mut *self.r;
         let mut cache = r.ui_caches.remove(&list.id).unwrap_or_default();
         // 图集代际也是键的一部分：页被淘汰过，缓存的实例可能还指着旧页
@@ -962,6 +997,12 @@ impl Frame<'_> {
 
     /// 上传本帧的新字形，acquire 并 present。
     pub fn present(mut self) -> FrameOutcome {
+        if self.lost {
+            // 正常 present 才更新这两个时间，跳过的帧不清的话会一直停在过去
+            self.r.anim_deadline = None;
+            self.r.backoff.until = None;
+            return FrameOutcome::Skipped(SkipReason::DeviceLost);
+        }
         let encoder = self.encoder.take().expect("present 只调用一次");
         let r = &mut *self.r;
         let mut encoder = encoder;
@@ -1173,6 +1214,13 @@ enum Acquired<T> {
 }
 
 /// 取 drawable；surface 失效时重新 configure 再试一次（§7.3）
+/// 新的字形缓存先同步画好 ASCII（`Glyphs::warm_ascii`），记一下耗时
+fn warm_ascii(glyphs: &mut Glyphs<PlatformFonts>) {
+    let t = Instant::now();
+    glyphs.warm_ascii();
+    log::debug!("预热 ASCII 字形用了 {:?}", t.elapsed());
+}
+
 fn acquire_with_retry<T>(
     mut get: impl FnMut() -> Acquired<T>,
     mut reconfigure: impl FnMut(),
@@ -1211,6 +1259,9 @@ impl Renderer {
             self.bind_group =
                 Self::make_bind_group(&self.ctx.device, &self.layout, &self.globals, &self.glyphs);
         }
+        if glyph_frame.upload_failed {
+            self.ctx.health.record_map_failure("字形的 staging buffer");
+        }
         let _ = glyph_frame.evicted;
     }
 }
@@ -1218,6 +1269,51 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 设备丢了以后跳过的帧要清掉 spinner 的 deadline 和退避时间：只有正常 present 才更新它们，
+    /// 不清就一直停在过去（`next_wakeup` 另外也直接返回 None，这里单独看字段）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn skipped_frames_after_device_loss_clear_the_deadlines() {
+        use crate::gpu::GpuErrorPolicy;
+        use crate::ui::{Icon, Rect, Rgba, UiList};
+        let ctx = GpuContext::with_policy(GpuErrorPolicy::Log).unwrap();
+        let mut r = Renderer::new_offscreen(
+            ctx.clone(),
+            (64, 64),
+            2.0,
+            RenderConfig::default(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut ui = UiList::new(r.text_measurer());
+        ui.animated().icon(
+            Rect::new(0.0, 0.0, 12.0, 12.0),
+            Icon::Spinner,
+            Rgba::rgb(80, 160, 255),
+        );
+        let mut f = r.begin_frame();
+        f.ui(&mut ui);
+        f.present();
+        assert!(r.anim_deadline.is_some());
+        r.backoff.until = Some(Instant::now());
+        ctx.device.destroy();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ctx.health.is_lost() {
+            assert!(Instant::now() < deadline, "10 秒内没有收到设备丢失");
+            let _ = ctx.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_millis(100)),
+            });
+        }
+        let mut f = r.begin_frame();
+        f.ui(&mut ui);
+        assert!(matches!(
+            f.present(),
+            FrameOutcome::Skipped(SkipReason::DeviceLost)
+        ));
+        assert_eq!((r.anim_deadline, r.backoff.until), (None, None));
+    }
 
     #[test]
     fn repeated_timeouts_back_off() {

@@ -38,7 +38,7 @@ fn icons_take_two_cells_only_before_a_space() {
     )
     .unwrap();
     let m = r.cell_metrics();
-    let (cols, rows) = (6u16, 3u16);
+    let (cols, rows) = (6u16, 4u16);
     let (cw, ch) = (m.cell_w as usize, m.cell_h as usize);
     r.resize((cols as u32 * cw as u32, rows as u32 * ch as u32));
     let mut snap = RenderSnapshot::default();
@@ -52,10 +52,12 @@ fn icons_take_two_cells_only_before_a_space() {
             };
         }
     };
-    // 第 0 行：图标后面是空格；第 1 行：图标后面紧跟 i；第 2 行：参照，只有 i
+    // 第 0 行：图标后面是空格；第 1 行：图标后面紧跟 i；第 2 行：参照，只有 i；
+    // 第 3 行：两个图标连着，后面是空格
     put(&mut snap, 0, &format!("{ICON} "));
     put(&mut snap, 1, &format!("{ICON}i"));
     put(&mut snap, 2, " i");
+    put(&mut snap, 3, &format!("{ICON}{ICON} "));
     snap.damage.full = true;
     r.render(&mut PaneView::default(), &mut snap);
     let (w, _, px) = r.read_offscreen().unwrap();
@@ -78,4 +80,7 @@ fn icons_take_two_cells_only_before_a_space() {
     assert_eq!(cell(1, 1), cell(2, 1), "图标压到了后面的字");
     // 第一格里确实画了图标
     assert!(cell(1, 0).iter().any(|&v| v > 32));
+    // 两个图标连着：都缩在 1 格里，宽度一致，后面的空格是空的
+    assert_eq!(cell(3, 0), cell(3, 1), "连着的两个图标宽度不一致");
+    assert_eq!(cell(3, 2), cell(2, 2), "第二个图标伸进了后面的空格");
 }
