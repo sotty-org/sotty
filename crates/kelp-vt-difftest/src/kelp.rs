@@ -1,0 +1,185 @@
+//! 被测的 kelp-vt。屏幕从 `RenderSnapshot` 读，顺带检查快照的增量写入：
+//! 每次 dump 都另外写一份全新的快照，和增量维护的那份逐行对比。
+
+use std::time::{Duration, Instant};
+
+use kelp_core::{
+    CellFlags, ColorKind, GridSize, Identity, Palette, RenderSnapshot, RowFlags, TermConfig,
+    TerminalCore, UnderlineStyle,
+};
+use kelp_vt::Terminal;
+
+use crate::{Cell, Color, Cursor, Dump, Line, Reference, Style, Underline, Wide, attr};
+
+pub struct Kelp {
+    term: Terminal,
+    /// 像渲染端那样长期持有、每次吸收完就清 damage 的快照。
+    snap: RenderSnapshot,
+    now: Instant,
+}
+
+impl Kelp {
+    pub fn new(cols: u16, rows: u16, scrollback_bytes: usize) -> Self {
+        let config = TermConfig {
+            size: GridSize {
+                cols,
+                rows,
+                cell_width_px: 8,
+                cell_height_px: 16,
+            },
+            scrollback_bytes,
+            palette: Palette::xterm(),
+            identity: Identity {
+                name: "Kelp".into(),
+                version: "0.1.0".into(),
+            },
+            clipboard: Default::default(),
+            sync_timeout: Duration::from_secs(1),
+        };
+        Self {
+            term: Terminal::new(config),
+            snap: RenderSnapshot::default(),
+            now: Instant::now(),
+        }
+    }
+
+    pub fn terminal(&mut self) -> &mut Terminal {
+        &mut self.term
+    }
+}
+
+fn color(c: kelp_core::Color) -> Color {
+    match c.kind() {
+        ColorKind::Default => Color::Default,
+        ColorKind::Indexed(i) => Color::Indexed(i),
+        ColorKind::Rgb(rgb) => Color::Rgb(rgb.r, rgb.g, rgb.b),
+    }
+}
+
+fn line(row: &kelp_core::Row) -> Line {
+    let cells = row
+        .cells
+        .iter()
+        .map(|c| {
+            let f = c.flags;
+            let wide = if f.contains(CellFlags::WIDE) {
+                Wide::Wide
+            } else if f.contains(CellFlags::WIDE_SPACER) {
+                Wide::Spacer
+            } else if f.contains(CellFlags::LEADING_WIDE_SPACER) {
+                Wide::SpacerHead
+            } else {
+                Wide::Narrow
+            };
+            let text = match row.grapheme(c) {
+                Some(g) => g.to_string(),
+                None if c.ch == ' ' || wide == Wide::Spacer => String::new(),
+                None => c.ch.to_string(),
+            };
+            let mut attrs = 0;
+            for (flag, a) in [
+                (CellFlags::BOLD, attr::BOLD),
+                (CellFlags::ITALIC, attr::ITALIC),
+                (CellFlags::DIM, attr::FAINT),
+                (CellFlags::BLINK, attr::BLINK),
+                (CellFlags::INVERSE, attr::INVERSE),
+                (CellFlags::HIDDEN, attr::INVISIBLE),
+                (CellFlags::STRIKE, attr::STRIKE),
+                (CellFlags::OVERLINE, attr::OVERLINE),
+            ] {
+                if f.contains(flag) {
+                    attrs |= a;
+                }
+            }
+            let underline = match f.underline() {
+                UnderlineStyle::None => Underline::None,
+                UnderlineStyle::Single => Underline::Single,
+                UnderlineStyle::Double => Underline::Double,
+                UnderlineStyle::Curly => Underline::Curly,
+                UnderlineStyle::Dotted => Underline::Dotted,
+                UnderlineStyle::Dashed => Underline::Dashed,
+            };
+            let underline_color = row
+                .extra(c)
+                .map_or(Color::Default, |e| color(e.underline_color));
+            Cell {
+                text,
+                wide,
+                style: Style {
+                    fg: color(c.fg),
+                    bg: color(c.bg),
+                    underline_color,
+                    attrs,
+                    underline,
+                },
+            }
+        })
+        .collect();
+    Line {
+        cells,
+        wrapped: row.flags.contains(RowFlags::WRAPPED),
+    }
+}
+
+impl Reference for Kelp {
+    fn name(&self) -> &'static str {
+        "kelp"
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        self.term.advance(bytes, self.now);
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) {
+        self.term.resize(GridSize {
+            cols,
+            rows,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        });
+    }
+
+    fn dump(&mut self) -> Dump {
+        // 屏幕状态从只读的整份快照取：DEC 2026 期间增量快照会停住，但终端状态照常前进。
+        let mut fresh = RenderSnapshot::default();
+        self.term.snapshot_full(&mut fresh);
+        self.term.snapshot(&mut self.snap);
+        // 增量快照（没被挡住时）必须和整份快照完全一样，否则就是 damage 漏报了。
+        if !self.snap.sync_held {
+            check_same(&self.snap, &fresh);
+        }
+        self.snap.damage.clear();
+
+        let (x, y, pending_wrap) = self.term.cursor_state();
+        Dump {
+            cols: fresh.cols,
+            rows: fresh.rows_count,
+            cursor: Cursor {
+                row: y,
+                col: x,
+                pending_wrap,
+                visible: self.term.cursor_visible(),
+            },
+            alt_screen: self.term.is_alt_screen(),
+            history: self.term.history(),
+            lines: fresh.rows.iter().map(line).collect(),
+        }
+    }
+}
+
+fn check_same(inc: &RenderSnapshot, full: &RenderSnapshot) {
+    for (y, (a, b)) in inc.rows.iter().zip(&full.rows).enumerate() {
+        if a != b {
+            let text = |r: &kelp_core::Row| r.cells.iter().map(|c| c.ch).collect::<String>();
+            let col = a.cells.iter().zip(&b.cells).position(|(x, y)| x != y);
+            panic!(
+                "增量快照第 {y} 行和整份快照不一致（第一处不同在第 {col:?} 列）\n  增量 |{}|\n  整份 |{}|\n  flags {:?} / {:?}",
+                text(a).trim_end(),
+                text(b).trim_end(),
+                a.flags,
+                b.flags
+            );
+        }
+    }
+    assert_eq!(inc.cursor, full.cursor, "增量快照的光标不一致");
+}

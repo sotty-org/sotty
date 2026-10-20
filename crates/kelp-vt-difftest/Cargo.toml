@@ -15,6 +15,9 @@ ghostty = ["dep:bindgen"]
 # 参照实现之一。放在 [dependencies] 而不是 dev 依赖，是因为适配器在 lib 里，
 # 集成测试和以后的 fuzz target 都要用；这个 crate 本身不进产品。
 alacritty_terminal = { version = "0.26.0", default-features = false }
+# 被测的内核。
+kelp-vt = { path = "../kelp-vt" }
+kelp-core = { path = "../kelp-core" }
 # 录制语料（.kelprec）的读取。
 kelp-rec = { path = "../kelp-rec" }
 

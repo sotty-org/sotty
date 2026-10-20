@@ -28,7 +28,10 @@ fn recording(cols: u16, rows: u16, events: &[Event]) -> Recording {
 }
 
 fn out(t: u64, s: &str) -> Event {
-    Event::Output { t, data: s.as_bytes().to_vec() }
+    Event::Output {
+        t,
+        data: s.as_bytes().to_vec(),
+    }
 }
 
 /// Ink 风格的重绘加一次缩窄和放大，覆盖软换行和宽字符。
@@ -38,12 +41,30 @@ fn session() -> Recording {
         5,
         &[
             out(0, "$ claude\r\n"),
-            out(10, "\x1b[?2026h\x1b[2K\x1b[1A\x1b[2K\r⠋ Thinking…\r\n> 中文输入框\x1b[?2026l"),
-            Event::Resize { t: 20, cols: 12, rows: 5 },
-            out(30, "\x1b[?2026h\x1b[2K\x1b[1A\x1b[2K\r✳ Done 0123456789\x1b[?2026l"),
-            Event::Resize { t: 40, cols: 20, rows: 6 },
+            out(
+                10,
+                "\x1b[?2026h\x1b[2K\x1b[1A\x1b[2K\r⠋ Thinking…\r\n> 中文输入框\x1b[?2026l",
+            ),
+            Event::Resize {
+                t: 20,
+                cols: 12,
+                rows: 5,
+            },
+            out(
+                30,
+                "\x1b[?2026h\x1b[2K\x1b[1A\x1b[2K\r✳ Done 0123456789\x1b[?2026l",
+            ),
+            Event::Resize {
+                t: 40,
+                cols: 20,
+                rows: 6,
+            },
             out(50, "\r\nbye"),
-            Event::Exit { t: 60, code: Some(0), signal: None },
+            Event::Exit {
+                t: 60,
+                code: Some(0),
+                signal: None,
+            },
         ],
     )
 }
@@ -91,7 +112,10 @@ fn replay_alacritty_vs_ghostty() {
         10,
     );
     // 参照之间的分歧只打印，不判失败（见 references.rs 的说明）。
-    println!("{} 个检查点，{} 个对不上", report.checkpoints, report.mismatch_count);
+    println!(
+        "{} 个检查点，{} 个对不上",
+        report.checkpoints, report.mismatch_count
+    );
     for m in &report.mismatches {
         println!("== 事件 {} (t={}µs)", m.event, m.t);
         for d in &m.diffs {

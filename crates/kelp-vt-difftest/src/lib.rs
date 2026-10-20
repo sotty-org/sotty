@@ -6,6 +6,7 @@
 pub mod alacritty;
 #[cfg(feature = "ghostty")]
 pub mod ghostty;
+pub mod kelp;
 pub mod replay;
 
 use std::fmt;
@@ -130,7 +131,10 @@ impl Dump {
         for cell in d.lines.iter_mut().flat_map(|l| l.cells.iter_mut()) {
             if cell.text.is_empty() || cell.text == " " {
                 cell.text.clear();
-                cell.style = Style { bg: cell.style.bg, ..Style::default() };
+                cell.style = Style {
+                    bg: cell.style.bg,
+                    ..Style::default()
+                };
             } else {
                 cell.style.attrs &= style_mask;
             }
@@ -147,7 +151,8 @@ pub trait Reference {
     /// 解析器里，ESU 之前屏幕不变；libghostty 和 kelp-vt 是边解析边更新、只挡渲染。
     fn settle(&mut self) {}
     fn resize(&mut self, cols: u16, rows: u16);
-    fn dump(&self) -> Dump;
+    /// 当前屏幕。可变借用是因为 kelp-vt 要先写一次快照。
+    fn dump(&mut self) -> Dump;
     /// 这个内核会记录的 `attr::*`。不记录的属性在比较时去掉。
     fn style_mask(&self) -> u16 {
         attr::ALL
@@ -164,20 +169,49 @@ pub struct Compare {
 
 impl Default for Compare {
     fn default() -> Self {
-        Self { styles: true, wrap: true, history: true }
+        Self {
+            styles: true,
+            wrap: true,
+            history: true,
+        }
     }
 }
 
 /// 一处差异。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Difference {
-    Size { a: (u16, u16), b: (u16, u16) },
-    Cursor { a: Cursor, b: Cursor },
-    AltScreen { a: bool, b: bool },
-    History { a: usize, b: usize },
-    Text { row: u16, a: String, b: String },
-    Wrap { row: u16, a: bool, b: bool },
-    Cell { row: u16, col: u16, a: Cell, b: Cell },
+    Size {
+        a: (u16, u16),
+        b: (u16, u16),
+    },
+    Cursor {
+        a: Cursor,
+        b: Cursor,
+    },
+    AltScreen {
+        a: bool,
+        b: bool,
+    },
+    History {
+        a: usize,
+        b: usize,
+    },
+    Text {
+        row: u16,
+        a: String,
+        b: String,
+    },
+    Wrap {
+        row: u16,
+        a: bool,
+        b: bool,
+    },
+    Cell {
+        row: u16,
+        col: u16,
+        a: Cell,
+        b: Cell,
+    },
 }
 
 impl fmt::Display for Difference {
@@ -207,17 +241,29 @@ pub fn diff(a: &mut dyn Reference, b: &mut dyn Reference, cmp: Compare) -> Vec<D
 pub fn diff_dumps(a: &Dump, b: &Dump, cmp: Compare) -> Vec<Difference> {
     let mut out = Vec::new();
     if (a.cols, a.rows) != (b.cols, b.rows) {
-        out.push(Difference::Size { a: (a.cols, a.rows), b: (b.cols, b.rows) });
+        out.push(Difference::Size {
+            a: (a.cols, a.rows),
+            b: (b.cols, b.rows),
+        });
         return out;
     }
     if a.cursor != b.cursor {
-        out.push(Difference::Cursor { a: a.cursor, b: b.cursor });
+        out.push(Difference::Cursor {
+            a: a.cursor,
+            b: b.cursor,
+        });
     }
     if a.alt_screen != b.alt_screen {
-        out.push(Difference::AltScreen { a: a.alt_screen, b: b.alt_screen });
+        out.push(Difference::AltScreen {
+            a: a.alt_screen,
+            b: b.alt_screen,
+        });
     }
     if cmp.history && a.history != b.history {
-        out.push(Difference::History { a: a.history, b: b.history });
+        out.push(Difference::History {
+            a: a.history,
+            b: b.history,
+        });
     }
     for (row, (la, lb)) in a.lines.iter().zip(&b.lines).enumerate() {
         let row = row as u16;
@@ -227,12 +273,25 @@ pub fn diff_dumps(a: &Dump, b: &Dump, cmp: Compare) -> Vec<Difference> {
             continue;
         }
         if cmp.wrap && la.wrapped != lb.wrapped {
-            out.push(Difference::Wrap { row, a: la.wrapped, b: lb.wrapped });
+            out.push(Difference::Wrap {
+                row,
+                a: la.wrapped,
+                b: lb.wrapped,
+            });
         }
         for (col, (ca, cb)) in la.cells.iter().zip(&lb.cells).enumerate() {
-            let same = if cmp.styles { ca == cb } else { ca.text == cb.text && ca.wide == cb.wide };
+            let same = if cmp.styles {
+                ca == cb
+            } else {
+                ca.text == cb.text && ca.wide == cb.wide
+            };
             if !same {
-                out.push(Difference::Cell { row, col: col as u16, a: ca.clone(), b: cb.clone() });
+                out.push(Difference::Cell {
+                    row,
+                    col: col as u16,
+                    a: ca.clone(),
+                    b: cb.clone(),
+                });
             }
         }
     }
@@ -252,7 +311,13 @@ mod tests {
 
     fn line(text: &str) -> Line {
         Line {
-            cells: text.chars().map(|c| Cell { text: c.to_string(), ..Cell::default() }).collect(),
+            cells: text
+                .chars()
+                .map(|c| Cell {
+                    text: c.to_string(),
+                    ..Cell::default()
+                })
+                .collect(),
             wrapped: false,
         }
     }
@@ -260,7 +325,13 @@ mod tests {
     #[test]
     fn line_text_skips_spacers_and_trims() {
         let mut l = line("a中  ");
-        l.cells.insert(2, Cell { wide: Wide::Spacer, ..Cell::default() });
+        l.cells.insert(
+            2,
+            Cell {
+                wide: Wide::Spacer,
+                ..Cell::default()
+            },
+        );
         l.cells[1].wide = Wide::Wide;
         assert_eq!(l.text(), "a中");
     }
@@ -273,14 +344,21 @@ mod tests {
             lines: vec![Line {
                 cells: vec![Cell {
                     text: text.into(),
-                    style: Style { bg: Color::Indexed(1), attrs, ..Style::default() },
+                    style: Style {
+                        bg: Color::Indexed(1),
+                        attrs,
+                        ..Style::default()
+                    },
                     ..Cell::default()
                 }],
                 wrapped: false,
             }],
             ..Dump::default()
         };
-        let (a, b) = (mk("", attr::BOLD).normalized(attr::ALL), mk(" ", 0).normalized(attr::ALL));
+        let (a, b) = (
+            mk("", attr::BOLD).normalized(attr::ALL),
+            mk(" ", 0).normalized(attr::ALL),
+        );
         assert!(diff_dumps(&a, &b, Compare::default()).is_empty());
     }
 }

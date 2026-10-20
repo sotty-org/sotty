@@ -11,9 +11,12 @@ fn main() {
 fn ghostty() {
     use std::path::PathBuf;
 
-    let dir = std::env::var_os("GHOSTTY_VT_DIR").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../experiments/.tools/ghostty-vt-out")
-    });
+    let dir = std::env::var_os("GHOSTTY_VT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../experiments/.tools/ghostty-vt-out")
+        });
     let lib = dir.join("lib/libghostty-vt.a");
     let include = dir.join("include");
     assert!(

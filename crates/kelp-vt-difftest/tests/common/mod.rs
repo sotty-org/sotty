@@ -1,0 +1,120 @@
+//! 各测试共用的手写用例。
+
+#![allow(dead_code)]
+
+pub const COLS: u16 = 20;
+pub const ROWS: u16 = 6;
+
+/// 手写的小用例：(名字, 字节)。
+pub const CASES: &[(&str, &[u8])] = &[
+    ("plain", b"hello\r\nworld"),
+    ("autowrap", b"0123456789abcdefghijKLM"),
+    ("pending_wrap", b"0123456789abcdefghij"),
+    ("cjk", "中文字符和ｶﾀｶﾅ".as_bytes()),
+    ("wide_at_edge", "0123456789abcdefghi中".as_bytes()),
+    ("combining", "e\u{301}a\u{308}".as_bytes()),
+    ("sgr_16", b"\x1b[1;31mred\x1b[0m \x1b[4;92mgreen\x1b[m"),
+    (
+        "sgr_256_rgb",
+        b"\x1b[38;5;196ma\x1b[48;2;1;2;3mb\x1b[38:2::4:5:6mc\x1b[m",
+    ),
+    (
+        "underline_styles",
+        b"\x1b[4:3mcurly\x1b[4:2mdouble\x1b[58;5;4mcolored\x1b[m",
+    ),
+    ("erase_bce", b"\x1b[44mab\x1b[K\r\n\x1b[2J\x1b[m"),
+    (
+        "cursor_moves",
+        b"\x1b[3;5Hx\x1b[2Ay\x1b[10Cz\x1b[1;1H\x1b[2Bw",
+    ),
+    (
+        "scroll_region",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b[2;4r\x1b[4;1H\n\n\x1b[r",
+    ),
+    (
+        "insert_delete",
+        b"abcdef\x1b[1;3H\x1b[2@\x1b[1P\r\nxyz\x1b[1L\x1b[1M",
+    ),
+    ("alt_screen", b"main\x1b[?1049halt\x1b[?1049lback"),
+    ("hide_cursor", b"x\x1b[?25l"),
+    (
+        "scrollback",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10",
+    ),
+    ("tabs", b"a\tb\tc\x1b[3g\r\x1b[5C\x1bH\rq\tr"),
+    ("dec_special_graphics", b"\x1b(0lqqk\x1b(Bx"),
+    ("sync_output", b"\x1b[?2026hframe\x1b[?2026l"),
+];
+
+/// 带 resize 的用例：(名字, 先喂的字节, 依次改成的尺寸, 之后再喂的字节)。
+pub type ResizeCase = (
+    &'static str,
+    &'static [u8],
+    &'static [(u16, u16)],
+    &'static [u8],
+);
+
+pub const RESIZE_CASES: &[ResizeCase] = &[
+    (
+        "shrink_rows_blank_below_cursor",
+        b"1\r\n2\r\n3",
+        &[(20, 4)],
+        b"x",
+    ),
+    (
+        "shrink_rows_text_below_cursor",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b[3;1H",
+        &[(20, 4)],
+        b"x",
+    ),
+    (
+        "shrink_rows_cursor_at_bottom",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n6",
+        &[(20, 4)],
+        b"x",
+    ),
+    (
+        "grow_rows_with_history",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9",
+        &[(20, 9)],
+        b"x",
+    ),
+    ("grow_rows_no_history", b"1\r\n2", &[(20, 9)], b"x"),
+    (
+        "grow_rows_cursor_mid",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\x1b[3;1H",
+        &[(20, 8)],
+        b"x",
+    ),
+    (
+        "grow_rows_cursor_mid_blank_below",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\x1b[6;1H\x1b[J\x1b[3;1H",
+        &[(20, 8)],
+        b"x",
+    ),
+    (
+        "grow_rows_cursor_second_last",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\x1b[5;1H",
+        &[(20, 8)],
+        b"x",
+    ),
+    ("narrow_cols_no_wrap", b"short\r\nline", &[(10, 6)], b"x"),
+    (
+        "narrow_cols_long_line",
+        b"0123456789abcdefghij",
+        &[(10, 6)],
+        b"x",
+    ),
+    (
+        "widen_cols_wrapped",
+        b"0123456789abcdefghijKLMN",
+        &[(30, 6)],
+        b"x",
+    ),
+    (
+        "narrow_cols_wide_char",
+        "0123456中89".as_bytes(),
+        &[(8, 6)],
+        b"x",
+    ),
+];

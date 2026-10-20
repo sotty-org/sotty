@@ -62,7 +62,11 @@ pub fn replay(
         if !diffs.is_empty() {
             report.mismatch_count += 1;
             if report.mismatches.len() < max_mismatches {
-                report.mismatches.push(Mismatch { event: i, t: event.t(), diffs });
+                report.mismatches.push(Mismatch {
+                    event: i,
+                    t: event.t(),
+                    diffs,
+                });
             }
         }
     }
