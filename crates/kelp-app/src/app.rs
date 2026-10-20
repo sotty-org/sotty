@@ -151,6 +151,8 @@ struct WindowState {
     tab_bar: Option<TabBarKey>,
     /// 指针在 tab 栏上的位置（悬停的 tab、关闭按钮或加号）。
     tab_hover: Option<Hit>,
+    /// 当前设在 view 上的原生 tooltip（见 `update_tooltip`），只在变化时才调 AppKit。
+    tooltip: Option<&'static str>,
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
     status_ui: UiList,
     status: Option<(Option<String>, Rect, UiColors)>,
@@ -259,6 +261,7 @@ impl App {
             tab_ui,
             tab_bar: None,
             tab_hover: None,
+            tooltip: None,
             status_ui,
             status: None,
         });
@@ -886,6 +889,7 @@ impl App {
                         pane.map_or(0, |p| p.title_generation),
                         pane.is_some_and(|p| p.exited.is_some()),
                         pane.and_then(|p| p.tab_status(now)),
+                        pane.is_some_and(Pane::bypass),
                     )
                 })
                 .collect(),
@@ -918,6 +922,7 @@ impl App {
                     title,
                     status: pane.and_then(|p| p.tab_status(now)),
                     exited: pane.is_some_and(|p| p.exited.is_some()),
+                    bypass: pane.is_some_and(Pane::bypass),
                 }
             })
             .collect();
@@ -944,6 +949,44 @@ impl App {
             self.link_under(pos)
         };
         self.set_hover(link);
+    }
+
+    /// 按现在的指针位置、tab 布局和各 tab 的 bypass 标记设置原生 tooltip。每轮事件之后都调
+    /// （见 `about_to_wait`），所以 tab 关闭、切换、布局变化、agent 退出之后不会残留。
+    fn update_tooltip(&mut self) {
+        let Some(w) = &self.window else { return };
+        let scale = w.window.scale_factor();
+        let layout = tabbar::layout(
+            self.tabs.len(),
+            w.renderer.window_rect().w,
+            self.tabs.active_index(),
+        );
+        let bypass: Vec<bool> = self
+            .tabs
+            .iter()
+            .map(|id| {
+                self.panes
+                    .get(&id)
+                    .is_some_and(|p| p.exited.is_none() && p.bypass())
+            })
+            .collect();
+        let pointer = self
+            .pointer
+            .map(|(x, y)| ((x / scale) as f32, (y / scale) as f32));
+        let want = tabbar::tooltip_at(&layout, &bypass, pointer);
+        if want == w.tooltip {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(handle) = w.window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe { kelp_platform::set_tooltip(handle.ns_view, want) };
+        }
+        if let Some(w) = &mut self.window {
+            w.tooltip = want;
+        }
     }
 
     fn in_tab_bar(&self, pos: (f64, f64)) -> bool {
@@ -1159,6 +1202,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.agent_timers(now);
         }
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
+        self.update_tooltip();
         // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
         if self.apply_pending_grid() {
             self.redraw();
@@ -1413,7 +1457,7 @@ impl FrameRetry {
 /// tab 栏上次构建时的输入，变了才重建。
 #[derive(Debug, PartialEq)]
 struct TabBarKey {
-    tabs: Vec<(TabId, u64, bool, Option<TabStatus>)>,
+    tabs: Vec<(TabId, u64, bool, Option<TabStatus>, bool)>,
     active: usize,
     hovered: Option<Hit>,
     width: f32,

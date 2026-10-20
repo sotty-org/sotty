@@ -97,6 +97,7 @@ tab 上的图标和以后的通知、会话面板都从这里派生，所以 age
 ## 5. 显示（在 kelp-app）
 
 - tab 图标：Working → spinner；Blocked（不管原因）→ 圆点；Done → 圆点（另一种颜色）；Error → 三角叹号；Idle 不显示（设计草案 §6.4）。
+- **bypass 标记**：前台的 agent 带着绕过权限确认的参数启动时，标题右边、关闭按钮左边显示一个图标（Icon::Unlocked，开着锁扣的挂锁，颜色 text_dim），悬停在图标上（只有图标本身）显示原生 tooltip "Permissions bypassed"。只看进程探测到的 argv，不读任何配置文件；和状态无关，没有任何状态信号时也显示，agent 退出时消失。tooltip 每轮事件之后按指针位置和当前布局重算，tab 关闭、切换后不残留。
 - **done 的已读**：按这次 done 开始的时间记录"看过了"。tab 在用户眼前（活动 tab 且窗口有焦点）时自动标记；同一次 done 不再显示，下一轮的 done 时间不同，会重新提醒。不用"看过就清状态"，因为状态本身还要给会话面板、`session list` 用。
 - detail（比如 Claude 的 "approve Bash: python3 x.py"）、name、session_id 都来自终端里的程序或它写的文件，显示前必须清理：去掉控制字符和 bidi 等看不见的字符、把换行压成空格、截断（`sanitize::detail_for_display`）。app 里读状态一律经过 `Pane::agent_status(now)`，它返回清理过的副本。tooltip 以后再接。
 
@@ -109,6 +110,10 @@ tab 上的图标和以后的通知、会话面板都从这里派生，所以 age
 | 子任务树（OSC 7501 子记录、SubagentStart/Stop） | 等会话面板 |
 | Linux 进程探测（`/proc`） | v1 只做 macOS |
 | OSC 7501 这一路实际生效 | 等 kelp-vt M2 发出 `ProgramStatus`；alacritty 后端不解析 7501 |
+
+**已知局限**：
+- bypass 只认启动参数。Claude 运行中用 Shift+Tab 切到 bypassPermissions 模式、或者 settings.json 里把 `permissions.defaultMode` 设成它【推断，未核实】，argv 里都看不到，标记不会出现；反过来，启动后切回别的模式，标记也还在。要知道运行中的模式，可以考虑 hook 输入里的 `permission_mode` 字段【推断，未核实】，或者等 7501 带上这个信息。
+- Codex 用 `-s danger-full-access -a never` 组合出来的等效 bypass 不算，只认 `--dangerously-bypass-approvals-and-sandbox` 和 `--yolo`。
 
 ## 7. 待验证
 

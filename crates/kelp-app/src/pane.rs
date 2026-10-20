@@ -216,6 +216,11 @@ impl Pane {
         true
     }
 
+    /// 前台的 agent 带着绕过权限确认的参数（tab 上的标记）。
+    pub fn bypass(&self) -> bool {
+        self.agent.bypass()
+    }
+
     /// 不来新事件、只是时间往前走，这个 pane 也需要处理的最早时刻：融合窗口结束
     /// （tab 图标会变），或者被推迟的探测可以补上了。
     pub fn agent_wake(&self, now: std::time::Instant) -> Option<std::time::Instant> {

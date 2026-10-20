@@ -202,3 +202,19 @@ pub unsafe fn discard_marked_text(ns_view: NonNull<c_void>) {
         context.discardMarkedText();
     }
 }
+
+/// 设置（`Some`）或清掉（`None`）view 的原生 tooltip。app 在指针移到、移出 tab 栏上的
+/// 标记时调用；AppKit 负责悬停延迟和显示位置。
+///
+/// # Safety
+///
+/// `ns_view` 必须指向一个活着的 NSView。
+pub unsafe fn set_tooltip(ns_view: NonNull<c_void>, text: Option<&str>) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: 调用方保证这是一个活着的 NSView。
+    let view: &objc2_app_kit::NSView = unsafe { ns_view.cast().as_ref() };
+    let text = text.map(objc2_foundation::NSString::from_str);
+    view.setToolTip(text.as_deref());
+}
