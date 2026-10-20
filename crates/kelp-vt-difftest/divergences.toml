@@ -16,8 +16,8 @@ sequence = 'text\r\n\e[2J'
 ghostty = "ED 2 清屏，内容不进 scrollback；但主屏最后一个非空行是 OSC 133 提示符时，改成先推进 scrollback 再清（Terminal.zig eraseDisplay 的 .complete 分支，Ghostty #905：让提示符下的 ^L 不丢内容）"
 alacritty = "ED 2 先把屏幕内容推进 scrollback，再清屏"
 kelp = "ghostty"
-reason = "跟 ghostty，包括 OSC 133 提示符启发式。【推断】xterm 的 ED 2 不保存被清掉的内容。M2 用录制会话（Claude Code 会发 ED 2/3）再确认"
-status = "open"
+reason = "跟 ghostty，包括提示符启发式：从底部往上跳过空行，第一个有内容的行里有提示符区的格子（133;A 之后、B/C 之前写的）就先推进 scrollback，光标跟着上移，移出顶部则停在左上角。M2 已实现并和 libghostty 比对（common/mod.rs 的 ed2_* 用例）"
+status = "decided"
 found_by = "references.rs report_alacritty_vs_ghostty / erase_bce"
 
 [[divergence]]
@@ -79,3 +79,103 @@ kelp = "ghostty"
 reason = "跟主参照。真实 Codex 会话（codex-2.kelprec 事件 1137，130x36→131x37）里出现，kelp 一开始照 alacritty 做，差分发现后改过来"
 status = "decided"
 found_by = "kelp.rs / replay_file.rs（codex-2.kelprec）；references.rs grow_rows_cursor_*"
+
+[[divergence]]
+id = "legacy-ctrl-xterm"
+sequence = '传统键盘模式下按 Ctrl+[、Ctrl+Shift+[、Ctrl+Alt+[、Ctrl+Shift+字母'
+ghostty = "Ctrl+[ 发 CSI 91;5u，Ctrl+Shift+A 发 CSI 97;6u（xterm 表里没有的组合一律用 CSI u）"
+alacritty = ""
+kelp = "own"
+reason = "跟 xterm：Ctrl+[ 发 ESC，Ctrl+Shift+字母和 Ctrl+字母一样发控制字节。vim、emacs 和 shell 的用户依赖 Ctrl+[ = ESC；传统模式下的程序大多不认 CSI u，收到会当成乱码插进命令行。xterm 表里也没有的组合（Ctrl+;、Ctrl+Shift+1）kelp 和 libghostty 一样用 CSI u。等 kelp-app 接上真实的 winit 事件后再确认"
+status = "open"
+found_by = "keys.rs key_matrix_matches_ghostty"
+
+[[divergence]]
+id = "mok2-shift-punct"
+sequence = 'modifyOtherKeys 2 下按 Shift+空格、Shift+['
+ghostty = "发 CSI 27;2;32~、CSI 27;2;123~（但 Shift+1、Shift+/、Shift+; 照常发字符）"
+alacritty = ""
+kelp = "own"
+reason = "kelp 的规则是 Shift 只对字母用 27 写法，其余 Shift 组合照常发字符。libghostty 对哪些标点用 27 写法的规则没找到规律，不硬抄；modifyOtherKeys 2 主要是 tmux 的 extended-keys 在用，影响面很小"
+status = "open"
+found_by = "keys.rs key_matrix_matches_ghostty"
+
+[[divergence]]
+id = "c1-controls"
+sequence = 'a\xc2\x85b（UTF-8 编码的 NEL）、a\x85b（裸 8 位 C1）'
+ghostty = "UTF-8 编码的 C1 忽略；裸 8 位 C1 字节当非法 UTF-8，打印 U+FFFD"
+alacritty = "两种都当 C1 控制字符执行（NEL 换行、IND、RI……）"
+kelp = "ghostty"
+reason = "UTF-8 环境里 C1 控制字符几乎只会来自乱码或注入。vendor 的 vte 打了补丁 P-4（裸 C1 打印 U+FFFD），内核的 execute 不再处理 0x80–0x9F。M1 审查 13"
+status = "decided"
+found_by = "M1 审查；common/mod.rs c1_utf8、c1_raw"
+
+[[divergence]]
+id = "image-count-caps"
+sequence = '大量 ESC_Ga=T,f=32,s=1,v=1;AAAA ESC\\（每张 1×1）'
+ghostty = "图片只有字节上限（libghostty 默认 10 MB），个数不限；摆放也不限"
+alacritty = ""
+kelp = "own"
+reason = "图片最多 4096 张、摆放最多 8192 个，超出淘汰最久没用到的图片、最早的摆放：1×1 的图只有 4 字节，只按字节算能存上千万张。进行中的分块传输合起来也计入字节上限。M2 审查"
+status = "decided"
+found_by = "M2 审查（kitty graphics 的 O(n²)）"
+
+[[divergence]]
+id = "rep-cap"
+sequence = 'a\e[65535b'
+ghostty = "重复 65535 次（批量写入，不设上限）"
+alacritty = ""
+kelp = "own"
+reason = "一次最多重复一屏的格子数（cols × rows）：屏幕内容完全一样，只是少往 scrollback 推几千行相同的行；不设上限时一段 64 KiB 的输入能占锁 2.4 s。M1 审查 8"
+status = "decided"
+found_by = "M1 审查"
+
+[[divergence]]
+id = "color-spec-formats"
+sequence = '\e]11;DarkSlateGray\a'
+ghostty = "颜色写法支持 X11 颜色名（rgb.txt，约 750 个）和 rgbi:（0–1 的小数）"
+alacritty = ""
+kelp = "own"
+reason = "不支持这两种：程序设颜色几乎都用 #RRGGBB 或 rgb:，颜色名要带一张约 750 项的表。解析失败的处理和 libghostty 一样（这条序列后面的部分不再处理）。其余写法（#RGB 等比放大、不带 # 的 3/6 位十六进制、首尾空白）都和 libghostty 一致"
+status = "open"
+found_by = "kelp-vt-difftest/tests/colors.rs（读 Ghostty 源码 terminal/color.zig RGB.parse）"
+
+[[divergence]]
+id = "ris-dynamic-colors"
+sequence = '\e]11;#123456\a\ec\e]11;?\a'
+ghostty = "RIS 只恢复 256 色调色板，OSC 10/11/12 设置的前景、背景、光标色保留（Terminal.zig fullReset 只调 palette.resetAll）"
+alacritty = ""
+kelp = "own"
+reason = "RIS 是完全重置，程序设过的颜色不该留下，连 OSC 10/11/12 的颜色一起恢复（orchestrator 2026-10-20 决定）。【待核实】xterm 的 RIS 是否恢复动态颜色"
+status = "decided"
+found_by = "kelp-vt-difftest/tests/colors.rs"
+
+[[divergence]]
+id = "dsr-996-appearance"
+sequence = '\e[?996n'
+ghostty = "问嵌入方的回调（Ghostty 应用里是系统外观，Termio.zig colorSchemeReportLocked 用 conditional_state.theme）；没有回调就不应答"
+alacritty = ""
+kelp = "own"
+reason = "总是应答，报当前生效主题的明暗（Palette.appearance，app 从主题的 [meta] appearance 或背景亮度得到），不看系统外观，也不看程序用 OSC 11 改过的背景。主题固定时结果不随系统设置变（docs/research/theming.md §10.8）。difftest 让 libghostty 的回调报同一个明暗，只比较格式和顺序"
+status = "decided"
+found_by = "kelp-vt-difftest/tests/colors.rs"
+
+[[divergence]]
+id = "theme-switch-2031"
+sequence = 'set_palette(新主题)，程序之前发过 \e[?2031h 和 \e]11;#123456\a'
+ghostty = "libghostty 设置默认颜色时不清掉 OSC 设的颜色，也不推送；推送由嵌入方做。Ghostty 应用在系统明暗变化时推送（Surface.zig colorSchemeCallback），每次重载配置也推送（termio/stream_handler.zig changeConfig）；报的都是系统明暗"
+alacritty = ""
+kelp = "own"
+reason = "set_palette 清掉程序用 OSC 4/10/11/12 设的颜色；开着 2031 时，生效的颜色或明暗有变化就推送 CSI ? 997 ; 1|2 n，明暗没变也推（Claude Code 这类程序收到后会重新查 OSC 11），一模一样的调色板不推（theming.md §10.8、§10.10 第 9 条）。只有单元测试 color_scheme_reports"
+status = "decided"
+found_by = "theming.md §10.8"
+
+[[divergence]]
+id = "palette-query-cap"
+sequence = '\e]4;0;?;0;?;…（超过 256 项）\a'
+ghostty = "一条 OSC 4 里有几项查询就应答几项"
+alacritty = ""
+kelp = "own"
+reason = "一条最多应答 256 项（够把整个调色板查一遍），后面的查询不应答，设置照常生效。不设上限时，一条接近 OSC 长度上限的 OSC 4 一次写出 8.3 MiB 应答、占锁 0.1–0.25 s（M2 复查）"
+status = "decided"
+found_by = "M2 复查（oscflood probe）"

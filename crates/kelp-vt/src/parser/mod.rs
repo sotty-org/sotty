@@ -680,12 +680,10 @@ impl Parser {
 
                 match err.error_len() {
                     Some(len) => {
-                        // Execute C1 escapes or emit replacement character.
-                        if len == 1 && bytes[valid_bytes] <= 0x9F {
-                            performer.execute(bytes[valid_bytes]);
-                        } else {
-                            performer.print('�');
-                        }
+                        // Kelp: a lone 8-bit C1 byte is invalid UTF-8 like any other and
+                        // prints U+FFFD instead of being executed as a C1 control, as
+                        // libghostty does (P-4). Upstream executed bytes <= 0x9F.
+                        performer.print('�');
 
                         // Restart processing after the invalid bytes.
                         //
@@ -716,6 +714,18 @@ impl Parser {
         }
     }
 
+    // Kelp: a UTF-8 encoded C1 control completed across two `advance` calls is executed,
+    // the same as when it arrives in one piece (`ground_dispatch`); upstream printed it
+    // (P-5, also a bug in upstream vte 0.15.0).
+    #[inline]
+    fn print_or_c1<P: Perform>(performer: &mut P, c: char) {
+        if ('\u{80}'..='\u{9f}').contains(&c) {
+            performer.execute(c as u8);
+        } else {
+            performer.print(c);
+        }
+    }
+
     /// Advance the parser while processing a partial utf8 codepoint.
     #[inline]
     fn advance_partial_utf8<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
@@ -730,7 +740,7 @@ impl Parser {
             // If the entire buffer is valid, use the first character and continue parsing.
             Ok(parsed) => {
                 let c = unsafe { parsed.chars().next().unwrap_unchecked() };
-                performer.print(c);
+                Self::print_or_c1(performer, c);
 
                 self.partial_utf8_len = 0;
                 c.len_utf8() - old_bytes
@@ -746,10 +756,13 @@ impl Parser {
                         parsed.chars().next().unwrap_unchecked()
                     };
 
-                    performer.print(c);
+                    Self::print_or_c1(performer, c);
 
                     self.partial_utf8_len = 0;
-                    return valid_bytes - old_bytes;
+                    // Kelp: only the first character was printed, so only its bytes are
+                    // consumed; upstream returned `valid_bytes - old_bytes` and dropped the
+                    // rest of the valid bytes (P-5, also a bug in upstream vte 0.15.0).
+                    return c.len_utf8() - old_bytes;
                 }
 
                 match err.error_len() {
@@ -1551,17 +1564,13 @@ mod tests {
 
         parser.advance(&mut dispatcher, INPUT);
 
+        // Kelp: lone 8-bit C1 bytes print U+FFFD instead of executing (P-4).
         assert_eq!(dispatcher.dispatched.len(), 11);
         assert_eq!(dispatcher.dispatched[0], Sequence::Execute(0));
         assert_eq!(dispatcher.dispatched[1], Sequence::Execute(31));
-        assert_eq!(dispatcher.dispatched[2], Sequence::Execute(128));
-        assert_eq!(dispatcher.dispatched[3], Sequence::Execute(144));
-        assert_eq!(dispatcher.dispatched[4], Sequence::Execute(152));
-        assert_eq!(dispatcher.dispatched[5], Sequence::Execute(155));
-        assert_eq!(dispatcher.dispatched[6], Sequence::Execute(156));
-        assert_eq!(dispatcher.dispatched[7], Sequence::Execute(157));
-        assert_eq!(dispatcher.dispatched[8], Sequence::Execute(158));
-        assert_eq!(dispatcher.dispatched[9], Sequence::Execute(159));
+        for i in 2..10 {
+            assert_eq!(dispatcher.dispatched[i], Sequence::Print('�'));
+        }
         assert_eq!(dispatcher.dispatched[10], Sequence::Print('a'));
     }
 

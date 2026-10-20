@@ -3,21 +3,27 @@
 //! 持锁时只做这一件事：把变过的行拷进快照。行的"变过"记在行元数据的 DIRTY 位上，
 //! 行在页内交换、整屏滚动时 DIRTY 位跟着行走，所以不用另外换算坐标。
 
+use std::num::NonZeroU32;
+
 use kelp_core::{
-    Cell as SnapCell, CellExtra, CellFlags, Color, CursorSnapshot, RenderSnapshot, Row as SnapRow,
-    RowFlags as SnapRowFlags, Screen as SnapScreen, ViewPoint, Viewport,
+    Cell as SnapCell, CellExtra, CellFlags, Color, CursorSnapshot, HitInfo, Hyperlink, HyperlinkId,
+    ImagePlacement, RenderSnapshot, Row as SnapRow, RowFlags as SnapRowFlags, Screen as SnapScreen,
+    SemanticZone, ViewPoint, Viewport,
 };
 
 use super::Terminal;
+use crate::graphics::placeholder::{self, PLACEHOLDER};
 use crate::modes::Mode;
-use crate::storage::{ContentTag, Page, Row, RowFlags, Wide};
+use crate::storage::{ContentTag, Page, Row, RowFlags, Semantic, Wide};
 
 impl Terminal {
     pub(super) fn write_snapshot(&mut self, snap: &mut RenderSnapshot) {
         let (cols, rows) = (self.st.cols, self.st.rows);
         let fresh =
             snap.source != (self.id, self.seq) || snap.cols != cols || snap.rows_count != rows;
-        if !fresh && self.st.sync_active() {
+        // DEC 2026 同步更新期间一律不写，即使是整份写入的新快照：写进去的会是一帧画了一半的画面。
+        // 渲染端先用手里的旧内容（新快照则什么都不画），等 ESU 或超时之后再整份写入。
+        if self.st.sync_active() {
             snap.sync_held = true;
             return;
         }
@@ -25,7 +31,9 @@ impl Terminal {
         self.seq += 1;
         snap.source = (self.id, self.seq);
 
-        let offset = self.st.viewport_offset;
+        // scrollback 被修剪到 offset 以下时，视口实际停在最顶上。
+        let offset = self.st.viewport_offset.min(self.history());
+        self.st.viewport_offset = offset;
         let full = fresh || self.st.full_damage || offset > 0;
         if full {
             snap.reset(cols, rows);
@@ -65,11 +73,57 @@ impl Terminal {
         }
         self.st.full_damage = false;
 
+        // 图片摆放：整份算一遍，和上次不同才重写（比较 Arc 只比指针，很便宜）。
+        let first = self.st.screen().pages.first_stable();
+        let alt = self.st.alt_active;
+        let cell_px = self.st.cell_px;
+        self.st.graphics.prune(alt, first, cell_px);
+        let images = self.images();
+        if snap.images != images {
+            snap.images = images;
+            snap.damage.images = true;
+        }
+
         self.write_meta(snap);
     }
 }
 
 impl Terminal {
+    /// 视口坐标上的超链接和语义区。
+    pub(super) fn hit(&self, point: ViewPoint) -> HitInfo {
+        let screen = self.st.screen();
+        let history = screen.pages.history();
+        let offset = self.st.viewport_offset.min(history);
+        let Some((page, row)) = screen
+            .pages
+            .rows_from(history - offset + point.row as usize)
+            .next()
+        else {
+            return HitInfo::default();
+        };
+        let col = point.col as usize;
+        if col >= page.cols() as usize {
+            return HitInfo::default();
+        }
+        let cell = page.cells(row)[col];
+        let hyperlink = if cell.has_link() {
+            page.link(row, col).and_then(|id| {
+                Some(Hyperlink {
+                    id: HyperlinkId(NonZeroU32::new(id)?),
+                    uri: self.st.links.uri(id)?,
+                })
+            })
+        } else {
+            None
+        };
+        let zone = self.st.semantic_seen.then(|| match cell.semantic() {
+            Semantic::Prompt => SemanticZone::Prompt,
+            Semantic::Input => SemanticZone::Input,
+            Semantic::Output => SemanticZone::Output,
+        });
+        HitInfo { hyperlink, zone }
+    }
+
     /// 不看 damage、不改任何状态，整份写一份快照。给测试和诊断用：增量快照必须和它一致。
     pub fn snapshot_full(&self, snap: &mut RenderSnapshot) {
         let (cols, rows) = (self.st.cols, self.st.rows);
@@ -87,11 +141,102 @@ impl Terminal {
             write_row(page, row, &mut snap.rows[y]);
         }
         snap.sync_held = false;
+        snap.images = self.images();
         self.write_meta(snap);
     }
 
+    /// 视口里的全部图片摆放：直接摆放加 Unicode placeholder，按 (layer, z) 排好序。
+    fn images(&self) -> Vec<ImagePlacement> {
+        let st = &self.st;
+        let screen = st.screen();
+        let pages = &screen.pages;
+        let history = pages.history();
+        let offset = st.viewport_offset.min(history);
+        let top = pages.first_stable() + (history - offset) as u64;
+        let mut out = Vec::new();
+        if st.graphics.has_placements() {
+            st.graphics.visible(
+                st.alt_active,
+                top,
+                pages.first_stable(),
+                st.rows,
+                st.cell_px,
+                &mut out,
+            );
+        }
+        for (y, (page, row)) in pages
+            .rows_from(history - offset)
+            .take(st.rows as usize)
+            .enumerate()
+        {
+            if !row.flags.contains(RowFlags::PLACEHOLDER) {
+                continue;
+            }
+            self.placeholder_row(page, row, y as i32, &mut out);
+        }
+        out.sort_by_key(|p| (p.layer, p.z));
+        out
+    }
+
+    /// 一行里的 placeholder：同一张图、列号连续的格子合成一段，每段换算成一个摆放。
+    fn placeholder_row(&self, page: &Page, row: &Row, y: i32, out: &mut Vec<ImagePlacement>) {
+        let st = &self.st;
+        // (第一格解出来的信息, 起始列, 格数)
+        let mut run: Option<(placeholder::Cell, usize, u32)> = None;
+        let mut prev: Option<placeholder::Cell> = None;
+        let flush = |run: Option<(placeholder::Cell, usize, u32)>,
+                     out: &mut Vec<ImagePlacement>| {
+            let Some((first, x, n)) = run else { return };
+            let Some((image, gc, gr, z)) =
+                st.graphics
+                    .virtual_placement(first.image_id, first.placement_id, st.cell_px)
+            else {
+                return;
+            };
+            let r = placeholder::Run {
+                view_row: y,
+                view_col: x as i32,
+                grid_row: first.row,
+                grid_col: first.col,
+                n,
+            };
+            out.extend(placeholder::placement(&image, (gc, gr), z, &r, st.cell_px));
+        };
+        let cells = page.cells(row);
+        for (x, &cell) in cells.iter().enumerate().take(row.len()) {
+            if cell.codepoint() != Some(PLACEHOLDER) {
+                flush(run.take(), out);
+                prev = None;
+                continue;
+            }
+            let style = page.styles.get(cell.style());
+            let extra = page.grapheme_extra(row, x).unwrap_or("");
+            let Some(d) = placeholder::decode(style.fg, style.underline_color, extra, prev) else {
+                flush(run.take(), out);
+                prev = None;
+                continue;
+            };
+            run = match run {
+                Some((first, start, n))
+                    if first.image_id == d.image_id
+                        && first.placement_id == d.placement_id
+                        && first.row == d.row
+                        && first.col + n == d.col =>
+                {
+                    Some((first, start, n + 1))
+                }
+                other => {
+                    flush(other, out);
+                    Some((d, x, 1))
+                }
+            };
+            prev = Some(d);
+        }
+        flush(run, out);
+    }
+
     fn write_meta(&self, snap: &mut RenderSnapshot) {
-        let offset = self.st.viewport_offset;
+        let offset = self.st.viewport_offset.min(self.history());
         let st = &self.st;
         let c = st.screen().cursor;
         let visible_row = c.y as usize + offset;
@@ -111,7 +256,7 @@ impl Terminal {
             visible: st.modes.get(Mode::CursorVisible) && visible_row < st.rows as usize,
             wide,
         };
-        snap.selection = None;
+        snap.selection = self.selection_span();
         if snap.palette != st.palette {
             snap.palette = st.palette.clone();
         }
@@ -152,6 +297,9 @@ fn write_row(page: &Page, row: &Row, out: &mut SnapRow) {
         }
         let style = page.styles.get(cell.style());
         let mut flags = style.flags;
+        if cell.codepoint() == Some(PLACEHOLDER) {
+            flags.insert(CellFlags::IMAGE_PLACEHOLDER);
+        }
         match cell.wide() {
             Wide::Narrow => {}
             Wide::Wide => flags.insert(CellFlags::WIDE),
@@ -181,13 +329,20 @@ fn write_row(page: &Page, row: &Row, out: &mut SnapRow) {
         } else {
             None
         };
-        if grapheme.is_some() || !style.underline_color.is_default() {
+        let hyperlink = if cell.has_link() {
+            page.link(row, col)
+                .and_then(NonZeroU32::new)
+                .map(HyperlinkId)
+        } else {
+            None
+        };
+        if grapheme.is_some() || hyperlink.is_some() || !style.underline_color.is_default() {
             out.push_extra(
                 col,
                 CellExtra {
                     grapheme,
                     underline_color: style.underline_color,
-                    hyperlink: None,
+                    hyperlink,
                 },
             );
         }

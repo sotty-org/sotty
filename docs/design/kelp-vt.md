@@ -217,6 +217,13 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | 0/1/2 标题 | P0 | 区分 icon title 和 window title；P1：XTWINOPS 22/23 push/pop 标题 |
 | 7（cwd） | P0 | 解析 `file://host/path`，做百分号解码，产生事件 |
 | 8 超链接 | P0 | `id=` 参数加 URI；全局 `HyperlinkTable` 带引用计数；cell 只存一个位，真值放在页内映射里；URI 长度上限 8 KiB |
+
+**超链接表的上限和取舍**【事实，M2 修复，实现在 `terminal/links.rs`】：
+- 表是终端级的，不计入 scrollback 的字节上限，所以单独限 16 MiB；id 参数超过 256 字节的链接整条忽略。
+- 回收（扫一遍各页的链接旁表）都是摊还的：表长到存活数的 2 倍才按项数回收。表满、回收又腾不出地方时进入退避，新链接直接不登记，直到下面任一条件满足：
+  - 带链接的格子比上次回收时少了八分之一；
+  - 被拒的新链接攒够 max(4096, 存活数)。
+- **取舍【决定，orchestrator】：屏幕上的链接优先。** 表满而且链接都还在用时，scrollback 里最老的那一半带链接格子去掉链接（文字保留，只是不能点了），再回收一次。这样持续输出 `ls --hyperlink` 一类内容时，屏幕上的新链接一直能点；代价是翻得很远的旧链接会失效。用户往回翻着看的时候，视口第一行所在的页及之后的页不动，正在看的链接不会失效；视口太靠前、前面带链接的格子不够一半时，这次少去一些，表仍然放不下的新链接按原来的退避处理。每做一次都让 scrollback 里带链接的格子减半，所以仍然是摊还的。
 | 133 A/B/C/D | P0 | 在 cell 和 row 上标记 prompt/input/output；D 带退出码时产生 `CommandFinished` 事件；A 触发 OSC 7501 的生命周期规则，D 触发 kitty 键盘栈的兜底重置；支持 `aid=`、`k=`，以及 `cmdline_url=`（P1） |
 | 52 剪贴板 | 写 P0，读 P1 | 写入产生 `ClipboardStore` 事件，是否授权由 app 决定；读取默认关闭，打开后产生 `ClipboardLoad` 事件，app 调用 `reply_clipboard` 回写 |
 | 10/11/12 查询和设置 | P0 | 查询直接由内核用当前主题应答（实现成本极低）。【推断，待录制验证】CLI 启动时会查背景色来识别主题，不应答可能导致超时或猜错。104/110/111/112 重置 P0 |
@@ -575,3 +582,71 @@ c_cjk 的余量最小：kelp 15 个样本里最低的 217 也高于 alacritty �
 - 行数变化时按 libghostty 的规则处理：变少时，先去掉光标下方的空行，再把顶上的行推进 scrollback；变多时，只有光标在最后一行才从 scrollback 拉回行。两条规则都是用真实 Codex 录制对出来的，见差异清单。
 
 **还没做的（按计划在后面的里程碑）**：OSC 7501/133/7/8/52/10/11，kitty 键盘协议和完整的按键/鼠标编码，选区，视口回看的增量快照（M2）；reflow 和 mode 2027（M3）；fuzz（M3）。
+
+## 附：M2 结果（2026-10-20，分支 `dev/kelp-vt`）
+
+M2 的退出条件（§7）：录制会话回放和 libghostty 一致；Claude Code ≥ 2.1.295 在 Kelp 里实际发出 OSC 7501；Shift+Enter 可用。三项都达到了。
+
+**功能**：
+- OSC 7501/133/7/8/52/10/11/12/4/104/110–112/9/9;4/777。
+- kitty 键盘协议：模式栈每个屏幕一份，pop 空栈安全，OSC 133;D 和子进程退出时兜底重置；按键编码覆盖全部 5 个 flags。
+- 传统按键编码：DECCKM、DECKPAM、modifyOtherKeys 2。
+- 鼠标上报：X10、normal、button、any 四种跟踪，X10、UTF-8、SGR、URXVT、SGR-Pixels 五种格式。
+- 粘贴编码：危险的控制字节换成空格，另外有 `Terminal::paste_is_safe`。
+- 选区：字符、词、行、块四种，端点按稳定行号记录。
+- 视口：回看时锚定内容、提示符跳转；ED 2 的提示符启发式。
+
+**和 libghostty 比对**【事实，`kelp-vt-difftest`】：
+
+| 项 | 规模 | 结果 |
+|---|---|---|
+| 按键编码 | 25 个键 × 8 组修饰键 × 按下/重复/松开 × 10 种模式，共 6000 个组合 | kitty 各模式全部一致；有意不同的 34 个（传统模式下的 Ctrl 表、modifyOtherKeys 的 Shift+标点）写进差异清单，测试里列为允许 |
+| 鼠标编码 | 4 种跟踪 × 5 种格式 × 13 种事件 × 5 组修饰键 × 3 个位置，共 3900 个组合 | 全部一致 |
+| 粘贴 | 12 个样例 × 两种模式，外加 `paste_is_safe` | 全部一致 |
+| 屏幕状态 | 手写 28 个用例、resize 15 个用例、vt-bench 6 个负载、3 段真实录制共 3157 个检查点 | 除了 3 个改列数的 resize 用例（M3 做 reflow），全部一致 |
+
+**OSC 7501 实测**（`tests/program_status_file.rs`，用本地录制）：Claude Code 15 条报文（其中 3 条 state=clear）、两段 Codex 录制各 8 条（各 1 条 clear），逐条进入 `program_status()`，顺序一致，msg 全部解码成功，退出时清空。
+
+**M1 审查问题的处理**：
+- 两个阻塞问题（grapheme cluster 长度、样式 id 用尽）另开分支修，已经合入 main。修样式 id 时还发现了一个持锁 DoS（页满后每个新样式都扫整页），一并修了。
+- 3–13 号问题全部修完，每条都和 libghostty 比对过。和参照不一致、有意保留的，写进了差异清单：c1-controls、rep-cap。
+- 渲染端模型测试（来自审查方的 probe）收进了 kelp-vt，默认的 `cargo test` 就跑 200 组种子，release 下跑 5000 组也通过。
+- 另修了 kelp-render 审查发现的一个问题：同步更新期间的整份快照也要挡住；resize 时结束同步，和 libghostty 一样。
+
+**复测**（负载约 4.3，比之前低）：400×120 整屏重写 p50 111 µs、p99 125 µs；复用快照整屏都脏 p50 94 µs。三次结果一致，比审查方测到的约 200 µs 低一半。
+
+**内存的同口径对比**（单次运行，`--iters 1`，净增量按每万行折算，MiB）：
+
+| 负载 | kelp-vt | libghostty（20 MB 字节上限） | alacritty |
+|---|---:|---:|---:|
+| a_ascii | 20.6 | 17.0 | 51.0 |
+| b_sgr | 24.4 | 19.1 | 51.0 |
+| c_cjk | 21.5 | 17.2 | 52.0 |
+| e_scroll | 20.4 | 17.0 | 51.0 |
+
+kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处：页切换时留下的空槽位，以及 b_sgr 的样式表。M4 之前把样式 id 扩到 24 位、加大页面，争取进一步缩小差距。
+
+**c_cjk 吞吐复测**（M2 审查问题 2，vt-bench 原方法，64 MiB，5 轮 × 5 次，各引擎在每轮内交替跑）【事实】：
+- 修之前（负载约 8.6）：kelp 207、alacritty 210 MB/s（25 个样本合在一起的中位数），kelp 略低。
+- 原因：采样显示约 22% 的时间在解析器的 UTF-8 校验（上游 vte 本来就这样，alacritty 也一样付这笔开销）；约 20% 花在每格的旁表清理（`Side::remove` 没有内联）和宽字符边界检查（`clear_wide_at` 每个字调用两次）。审查时怀疑的超链接分支不是瓶颈。
+- 修法：`write_char` 加快路径。行里没有旁表数据、要覆盖的格子两边不是宽字符的另一半时，直接写格子；`RowMut::set` 先判断旧格子有没有 grapheme 或链接，有才调用 `Side::remove`。
+- 修之后（负载约 3.1）：kelp 239.5、alacritty 222.5 MB/s，5 轮里每一轮 kelp 都更快；a_ascii 是 757.7 对 272.6。最后一屏和 alacritty 逐行比对一致。
+- 【推断】解析器的 UTF-8 校验和 `print_unicode` 各解码一遍，合并起来还能再快一些，等以后需要时再做。
+
+**颜色查询和配色方案**（OSC 4/10/11/12/104/110/111/112、DSR 996、mode 2031）【事实】：和 libghostty 逐字节比较应答，用例在 `kelp-vt-difftest/tests/colors.rs`，包括颜色应答和 DA1 的先后顺序。
+- 查询的应答格式是 `rgb:rrrr/gggg/bbbb`，终止符和请求一样（BEL 或 ST）。一条 OSC 4 里有几项查询就回几条。
+- 字段规则跟 libghostty：空字段跳过；序号或颜色解析失败时，这条序列后面的部分都不处理；序号 256–260（xterm 的特殊颜色）跳过；OSC 104 一个有效序号都没有时全部恢复；OSC 110/111/112 带参数时忽略。
+- `#RGB` 一类写法按位数等比放大（`#fff` 是白色），跟 libghostty，不跟 X11 取高位。X11 颜色名和 `rgbi:` 不支持（divergences.toml 的 color-spec-formats）。
+- DECSTR 恢复 256 色调色板，RIS 恢复全部颜色（divergences.toml 的 ris-dynamic-colors）。
+- `CSI ? 996 n` 总是应答，报 `Palette.appearance`，也就是当前生效主题的明暗，不看系统外观和程序用 OSC 11 改的背景（dsr-996-appearance）。
+- `set_palette` 清掉程序用 OSC 设的颜色。开着 2031 时，生效的颜色或明暗有变化就写一条 `CSI ? 997 ; 1|2 n`，明暗没变也写，一模一样的调色板不写（theme-switch-2031）。这条应答在 app 线程上产生，app 要发 `PtyMsg::FlushReplies`。这部分 libghostty 没有可比的行为，只有单元测试 `color_scheme_reports`；DECRQM 2031 和 996 的格式、顺序和 libghostty 比较。
+
+**kitty graphics 的占锁**（M2 复查）【事实】：图片最多 4096 张、摆放最多 8192 个（差异清单 image-count-caps）。在上限附近反复发命令，原先每条都扫全部摆放和图片，一块 64 KiB 要 0.2–5 s。现在：
+- 摆放按屏幕建两个有序索引：按锚点行、按结束行（锚点加覆盖的行数，几何按格子像素尺寸缓存，尺寸变了才重算）。ED 2 只看结束行在屏幕顶之后的，ED 3 和修剪只看锚点在 scrollback 里的，`d=a` 只看当前屏幕的直接摆放。
+- 按图片（有序，`d=r` 按范围）、按（图片, 摆放 id, 屏幕）、按虚拟摆放各有索引；没有摆放的图片单独记一个集合，ED 2 和 `d=A`、`d=R` 只看它。
+- 按位置删（`d=c/p/q/x/y/z`）是二维查询，扫当前屏幕的紧凑数组：字段分开存，判断是向量化的比较循环。
+- 实测（release，机器负载约 20）：上限下每种情形每块 64 KiB 的占锁，ED 2 ≤ 3.4 ms，ED 3 ≤ 1.2 ms，按 id / 范围删 ≤ 1.7 ms，同一张图带不同 `p=` 反复摆放约 1 ms，按位置删 3–9.4 ms（`d=c` 最慢）。回归测试是 `graphics_commands_at_the_caps_stay_fast`；按位置删那几项只在 release 下量。
+
+**还没做的（P1，按计划之后补）**：DCS（XTGETTCAP、DECRQSS）、OSC 99、DECSLRM。
+
+**还没做的（M3）**：大图在持锁时解码。最后一块到了才一起 base64 解码、zlib 解压，8192² 的图最坏一块要 460–490 ms（M2 复查）。改成在 `continue_chunk` 里逐块解码 base64，zlib 改成流式解压。

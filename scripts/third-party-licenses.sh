@@ -12,6 +12,7 @@ vte 0.15.0 (parser), used under MIT|kelp-vt|crates/kelp-vt/src/parser/LICENSE-MI
 Unicode Character Database 18.0 (generated tables)|kelp-vt|crates/kelp-vt/LICENSE-UNICODE
 Ghostty sprite drawing (commit 765ea37)|kelp-render|crates/kelp-render/LICENSE-ghostty
 Primer Primitives 7.17.1 (Kelp Light theme colors)|kelp-render|crates/kelp-render/themes/LICENSE-primer
+Ghostty kitty placeholder diacritics table (commit 765ea37)|kelp-vt|crates/kelp-vt/LICENSE-GHOSTTY
 '
 
 tmp=$(mktemp)

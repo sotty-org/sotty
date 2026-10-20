@@ -13,9 +13,13 @@ pub mod parser;
 
 pub mod unicode;
 
+mod base64;
 mod charset;
+mod graphics;
 mod modes;
 mod storage;
 mod terminal;
 
+#[doc(hidden)]
+pub use graphics::{KittyImageInfo, KittyPlacementInfo};
 pub use terminal::Terminal;

@@ -7,6 +7,7 @@ pub mod alacritty;
 #[cfg(feature = "ghostty")]
 pub mod ghostty;
 pub mod kelp;
+pub mod png;
 pub mod replay;
 
 use std::fmt;

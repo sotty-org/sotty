@@ -32,6 +32,60 @@ pub enum Scrollback {
 
 pub struct Ghostty {
     t: GhosttyTerminal,
+    /// 回调的 userdata。回调拿到的是它的地址，所以要放在 Box 里，`Ghostty` 移动后这个地址也不变。
+    shared: Box<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    /// 写回 PTY 的应答，由 WRITE_PTY 回调追加。
+    replies: Vec<u8>,
+    /// `CSI ? 996 n` 报告的配色方案；None 时不应答。
+    scheme: Option<GhosttyColorScheme>,
+}
+
+unsafe extern "C" fn on_write_pty(
+    _t: GhosttyTerminal,
+    userdata: *mut c_void,
+    data: *const u8,
+    len: usize,
+) {
+    // SAFETY: userdata 是 `Ghostty::shared` 的地址，终端活着时它一直有效；data/len 由库保证。
+    unsafe {
+        let shared = &mut *(userdata as *mut Shared);
+        shared
+            .replies
+            .extend_from_slice(std::slice::from_raw_parts(data, len));
+    }
+}
+
+unsafe extern "C" fn on_color_scheme(
+    _t: GhosttyTerminal,
+    userdata: *mut c_void,
+    out: *mut GhosttyColorScheme,
+) -> bool {
+    // SAFETY: 同 on_write_pty；out 由库保证可写。
+    unsafe {
+        let shared = &*(userdata as *const Shared);
+        shared.scheme.map(|s| *out = s).is_some()
+    }
+}
+
+/// DA1 和 kelp-vt 一样报 `CSI ? 62 ; 22 ; 52 c`，这样应答可以逐字节比较。
+unsafe extern "C" fn on_device_attributes(
+    _t: GhosttyTerminal,
+    _userdata: *mut c_void,
+    out: *mut GhosttyDeviceAttributes,
+) -> bool {
+    // SAFETY: out 由库保证可写；结构体全是整数，全零是合法值。
+    unsafe {
+        let mut attrs: GhosttyDeviceAttributes = std::mem::zeroed();
+        attrs.primary.conformance_level = 62;
+        attrs.primary.features[..2].copy_from_slice(&[22, 52]);
+        attrs.primary.num_features = 2;
+        *out = attrs;
+    }
+    true
 }
 
 fn check(rc: GhosttyResult, what: &str) {
@@ -62,7 +116,251 @@ impl Ghostty {
                 }
             }
         }
-        Self { t }
+        let mut shared = Box::<Shared>::default();
+        // SAFETY: userdata 指向的 Shared 和终端同生共死（见 Drop 的顺序）；回调签名和头文件一致。
+        unsafe {
+            check(
+                ghostty_terminal_set(
+                    t,
+                    GHOSTTY_TERMINAL_OPT_USERDATA,
+                    &mut *shared as *mut Shared as *const c_void,
+                ),
+                "ghostty_terminal_set",
+            );
+            let write: GhosttyTerminalWritePtyFn = Some(on_write_pty);
+            let scheme: GhosttyTerminalColorSchemeFn = Some(on_color_scheme);
+            let da: GhosttyTerminalDeviceAttributesFn = Some(on_device_attributes);
+            for (opt, cb) in [
+                (
+                    GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+                    write.map(|f| f as *const c_void),
+                ),
+                (
+                    GHOSTTY_TERMINAL_OPT_COLOR_SCHEME,
+                    scheme.map(|f| f as *const c_void),
+                ),
+                (
+                    GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
+                    da.map(|f| f as *const c_void),
+                ),
+            ] {
+                check(
+                    ghostty_terminal_set(t, opt, cb.unwrap_or(ptr::null())),
+                    "ghostty_terminal_set",
+                );
+            }
+        }
+        Self { t, shared }
+    }
+
+    /// 取走到目前为止写回 PTY 的应答。
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.shared.replies)
+    }
+
+    /// `CSI ? 996 n` 报告的配色方案：true 为浅色，false 为深色，None 不应答。
+    pub fn set_color_scheme(&mut self, light: Option<bool>) {
+        self.shared.scheme = light.map(|l| {
+            if l {
+                GHOSTTY_COLOR_SCHEME_LIGHT
+            } else {
+                GHOSTTY_COLOR_SCHEME_DARK
+            }
+        });
+    }
+
+    /// 设置默认前景、背景、光标色和 256 色调色板（OSC 104/110/111/112 恢复到这些值）。
+    pub fn set_palette(&mut self, p: &kelp_core::Palette) {
+        let rgb = |c: kelp_core::Rgb| GhosttyColorRgb {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        };
+        let (fg, bg) = (rgb(p.fg), rgb(p.bg));
+        let cursor = p.cursor.map(rgb);
+        let indexed: [GhosttyColorRgb; 256] = std::array::from_fn(|i| rgb(p.indexed[i]));
+        // SAFETY: 输入类型分别是 GhosttyColorRgb* 和 GhosttyColorRgb[256]*，NULL 表示不设。
+        unsafe {
+            for (opt, v) in [
+                (
+                    GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
+                    &fg as *const GhosttyColorRgb as *const c_void,
+                ),
+                (
+                    GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND,
+                    &bg as *const GhosttyColorRgb as *const c_void,
+                ),
+                (
+                    GHOSTTY_TERMINAL_OPT_COLOR_CURSOR,
+                    cursor.as_ref().map_or(ptr::null(), |c| {
+                        c as *const GhosttyColorRgb as *const c_void
+                    }),
+                ),
+                (
+                    GHOSTTY_TERMINAL_OPT_COLOR_PALETTE,
+                    &indexed as *const [GhosttyColorRgb; 256] as *const c_void,
+                ),
+            ] {
+                check(ghostty_terminal_set(self.t, opt, v), "ghostty_terminal_set");
+            }
+        }
+    }
+
+    /// 改尺寸，同时给出格子的像素尺寸（kitty graphics 按它算摆放占几格）。
+    pub fn resize_px(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
+        // SAFETY: 句柄有效。
+        unsafe {
+            check(
+                ghostty_terminal_resize(self.t, cols, rows, cell_w, cell_h),
+                "ghostty_terminal_resize",
+            )
+        }
+    }
+
+    /// 设置 kitty 图片仓库的字节上限（0 关闭 kitty graphics）。
+    pub fn set_kitty_storage_limit(&mut self, bytes: u64) {
+        // SAFETY: 输入类型是 uint64_t*。
+        unsafe {
+            check(
+                ghostty_terminal_set(
+                    self.t,
+                    GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                    &bytes as *const u64 as *const c_void,
+                ),
+                "ghostty_terminal_set",
+            )
+        }
+    }
+
+    fn kitty(&self) -> GhosttyKittyGraphics {
+        // SAFETY: 输出类型是 GhosttyKittyGraphics*。
+        unsafe { self.get::<GhosttyKittyGraphics>(GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS) }
+    }
+
+    /// 当前屏幕的仓库里 `ids` 中存在的图片，按 id 排序。libghostty 没有遍历图片的接口，只能按 id 查。
+    pub fn kitty_images(&self, ids: impl IntoIterator<Item = u32>) -> Vec<kelp_vt::KittyImageInfo> {
+        let g = self.kitty();
+        let mut ids: Vec<u32> = ids.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .filter_map(|id| {
+                // SAFETY: g 在下一次修改终端之前有效；每一项的输出类型是 uint32_t*。
+                unsafe {
+                    let img = ghostty_kitty_graphics_image(g, id);
+                    if img.is_null() {
+                        return None;
+                    }
+                    let get = |data| {
+                        let mut v = 0u32;
+                        check(
+                            ghostty_kitty_graphics_image_get(
+                                img,
+                                data,
+                                &mut v as *mut u32 as *mut c_void,
+                            ),
+                            "ghostty_kitty_graphics_image_get",
+                        );
+                        v
+                    };
+                    Some(kelp_vt::KittyImageInfo {
+                        id: get(GHOSTTY_KITTY_IMAGE_DATA_ID),
+                        number: get(GHOSTTY_KITTY_IMAGE_DATA_NUMBER),
+                        width: get(GHOSTTY_KITTY_IMAGE_DATA_WIDTH),
+                        height: get(GHOSTTY_KITTY_IMAGE_DATA_HEIGHT),
+                    })
+                }
+            })
+            .collect()
+    }
+
+    /// 当前屏幕上的全部摆放，排序方式和 `kelp_vt::Terminal::kitty_placements` 一样。
+    pub fn kitty_placements(&self) -> Vec<kelp_vt::KittyPlacementInfo> {
+        let g = self.kitty();
+        let mut out = Vec::new();
+        // SAFETY: 迭代器先创建再由仓库填充，用完释放；每一项的输出类型按头文件。
+        unsafe {
+            let mut it: GhosttyKittyGraphicsPlacementIterator = ptr::null_mut();
+            check(
+                ghostty_kitty_graphics_placement_iterator_new(ptr::null(), &mut it),
+                "ghostty_kitty_graphics_placement_iterator_new",
+            );
+            check(
+                ghostty_kitty_graphics_get(
+                    g,
+                    GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR,
+                    &mut it as *mut _ as *mut c_void,
+                ),
+                "ghostty_kitty_graphics_get",
+            );
+            while ghostty_kitty_graphics_placement_next(it) {
+                let u32_of = |data| {
+                    let mut v = 0u32;
+                    check(
+                        ghostty_kitty_graphics_placement_get(
+                            it,
+                            data,
+                            &mut v as *mut u32 as *mut c_void,
+                        ),
+                        "ghostty_kitty_graphics_placement_get",
+                    );
+                    v
+                };
+                let image_id = u32_of(GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID);
+                let placement_id = u32_of(GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID);
+                let offset_px = (
+                    u32_of(GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET),
+                    u32_of(GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET),
+                );
+                let mut is_virtual = false;
+                check(
+                    ghostty_kitty_graphics_placement_get(
+                        it,
+                        GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL,
+                        &mut is_virtual as *mut bool as *mut c_void,
+                    ),
+                    "ghostty_kitty_graphics_placement_get",
+                );
+                let mut z = 0i32;
+                check(
+                    ghostty_kitty_graphics_placement_get(
+                        it,
+                        GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z,
+                        &mut z as *mut i32 as *mut c_void,
+                    ),
+                    "ghostty_kitty_graphics_placement_get",
+                );
+                let img = ghostty_kitty_graphics_image(g, image_id);
+                // SAFETY: 纯整数和 bool 的 C 结构体，全零是合法值。
+                let mut info: GhosttyKittyGraphicsPlacementRenderInfo = std::mem::zeroed();
+                info.size = std::mem::size_of::<GhosttyKittyGraphicsPlacementRenderInfo>();
+                if !img.is_null() {
+                    check(
+                        ghostty_kitty_graphics_placement_render_info(it, img, self.t, &mut info),
+                        "ghostty_kitty_graphics_placement_render_info",
+                    );
+                }
+                out.push(kelp_vt::KittyPlacementInfo {
+                    image_id,
+                    placement_id,
+                    is_virtual,
+                    offset_px,
+                    src: (
+                        info.source_x,
+                        info.source_y,
+                        info.source_width,
+                        info.source_height,
+                    ),
+                    z,
+                    viewport: (!is_virtual).then_some((info.viewport_col, info.viewport_row)),
+                    size_px: (info.pixel_width, info.pixel_height),
+                    grid: (info.grid_cols, info.grid_rows),
+                });
+            }
+            ghostty_kitty_graphics_placement_iterator_free(it);
+        }
+        out.sort_by_key(|p| (p.image_id, p.placement_id, p.viewport));
+        out
     }
 
     /// 读一项 `GHOSTTY_TERMINAL_DATA_*`。
@@ -284,5 +582,387 @@ impl Reference for Ghostty {
             history,
             lines,
         }
+    }
+}
+
+/// 给 libghostty 装上 PNG 解码回调（进程级，装一次即可）。只认测试自己生成的 PNG：
+/// 8 位 RGB/RGBA、不隔行；其余返回 false，libghostty 按解码失败处理。
+pub fn install_png_decoder() {
+    unsafe extern "C" fn decode(
+        _userdata: *mut c_void,
+        allocator: *const GhosttyAllocator,
+        data: *const u8,
+        len: usize,
+        out: *mut GhosttySysImage,
+    ) -> bool {
+        // SAFETY: data/len 由库保证有效；输出缓冲区按头文件要求用传入的 allocator 分配。
+        unsafe {
+            let Some((w, h, rgba)) = crate::png::decode(std::slice::from_raw_parts(data, len))
+            else {
+                return false;
+            };
+            let buf = ghostty_alloc(allocator, rgba.len());
+            if buf.is_null() {
+                return false;
+            }
+            ptr::copy_nonoverlapping(rgba.as_ptr(), buf, rgba.len());
+            (*out).width = w;
+            (*out).height = h;
+            (*out).data = buf;
+            (*out).data_len = rgba.len();
+            true
+        }
+    }
+    let f: GhosttySysDecodePngFn = Some(decode);
+    // SAFETY: 值是函数指针本身，签名和头文件一致。
+    unsafe {
+        check(
+            ghostty_sys_set(
+                GHOSTTY_SYS_OPT_DECODE_PNG,
+                f.map_or(ptr::null(), |f| f as *const c_void),
+            ),
+            "ghostty_sys_set",
+        );
+    }
+}
+
+/// libghostty 键盘编码器的选项。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyOptions {
+    pub cursor_app: bool,
+    pub keypad_app: bool,
+    pub kitty_flags: u8,
+    pub modify_other_keys_2: bool,
+}
+
+/// 用 libghostty 的编码器编码一次按键。`kelp_core::KeyEvent` 换算成 libghostty 的物理键加文本。
+/// 认不出物理键时返回 None。
+pub fn encode_key(ev: &kelp_core::KeyEvent, opts: KeyOptions) -> Option<Vec<u8>> {
+    use kelp_core::{Key, KeyState, Modifiers};
+    let key = physical_key(ev)?;
+    // SAFETY: 编码器和事件都是本函数里创建并释放的；setopt 的值类型按头文件说明（bool / uint8_t / 枚举）。
+    unsafe {
+        let mut enc: GhosttyKeyEncoder = ptr::null_mut();
+        check(
+            ghostty_key_encoder_new(ptr::null(), &mut enc),
+            "ghostty_key_encoder_new",
+        );
+        let set_bool =
+            |opt, v: bool| ghostty_key_encoder_setopt(enc, opt, &v as *const bool as *const c_void);
+        set_bool(
+            GHOSTTY_KEY_ENCODER_OPT_CURSOR_KEY_APPLICATION,
+            opts.cursor_app,
+        );
+        set_bool(
+            GHOSTTY_KEY_ENCODER_OPT_KEYPAD_KEY_APPLICATION,
+            opts.keypad_app,
+        );
+        set_bool(GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX, true);
+        set_bool(
+            GHOSTTY_KEY_ENCODER_OPT_MODIFY_OTHER_KEYS_STATE_2,
+            opts.modify_other_keys_2,
+        );
+        let flags: u8 = opts.kitty_flags;
+        ghostty_key_encoder_setopt(
+            enc,
+            GHOSTTY_KEY_ENCODER_OPT_KITTY_FLAGS,
+            &flags as *const u8 as *const c_void,
+        );
+        let alt: GhosttyOptionAsAlt = GHOSTTY_OPTION_AS_ALT_TRUE;
+        ghostty_key_encoder_setopt(
+            enc,
+            GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
+            &alt as *const _ as *const c_void,
+        );
+
+        let mut event: GhosttyKeyEvent = ptr::null_mut();
+        check(
+            ghostty_key_event_new(ptr::null(), &mut event),
+            "ghostty_key_event_new",
+        );
+        ghostty_key_event_set_action(
+            event,
+            match ev.state {
+                KeyState::Press => GHOSTTY_KEY_ACTION_PRESS,
+                KeyState::Repeat => GHOSTTY_KEY_ACTION_REPEAT,
+                KeyState::Release => GHOSTTY_KEY_ACTION_RELEASE,
+            },
+        );
+        ghostty_key_event_set_key(event, key);
+        let mut mods: u16 = 0;
+        for (flag, bit) in [
+            (Modifiers::SHIFT, GHOSTTY_MODS_SHIFT),
+            (Modifiers::CTRL, GHOSTTY_MODS_CTRL),
+            (Modifiers::ALT, GHOSTTY_MODS_ALT),
+            (Modifiers::SUPER, GHOSTTY_MODS_SUPER),
+            (Modifiers::CAPS_LOCK, GHOSTTY_MODS_CAPS_LOCK),
+            (Modifiers::NUM_LOCK, GHOSTTY_MODS_NUM_LOCK),
+        ] {
+            if ev.mods.contains(flag) {
+                mods |= bit as u16;
+            }
+        }
+        ghostty_key_event_set_mods(event, mods);
+        // 产生的文本因为 Shift 变了（a → A），Shift 就算被"消耗"了。
+        let unshifted = match ev.unmodified {
+            Key::Char(c) => Some(c),
+            _ => None,
+        };
+        if let (Some(t), Some(u)) = (&ev.text, unshifted)
+            && ev.mods.contains(Modifiers::SHIFT)
+            && !t.starts_with(u)
+        {
+            ghostty_key_event_set_consumed_mods(event, GHOSTTY_MODS_SHIFT as u16);
+        }
+        if let Some(u) = unshifted {
+            ghostty_key_event_set_unshifted_codepoint(event, u as u32);
+        }
+        if let Some(t) = &ev.text {
+            ghostty_key_event_set_utf8(event, t.as_ptr() as *const std::os::raw::c_char, t.len());
+        }
+        let mut buf = [0u8; 128];
+        let mut n = 0usize;
+        let rc = ghostty_key_encoder_encode(
+            enc,
+            event,
+            buf.as_mut_ptr() as *mut std::os::raw::c_char,
+            buf.len(),
+            &mut n,
+        );
+        ghostty_key_event_free(event);
+        ghostty_key_encoder_free(enc);
+        check(rc, "ghostty_key_encoder_encode");
+        Some(buf[..n].to_vec())
+    }
+}
+
+fn physical_key(ev: &kelp_core::KeyEvent) -> Option<GhosttyKey> {
+    use kelp_core::{Key, KeyLocation, NamedKey as N};
+    let numpad = ev.location == KeyLocation::Numpad;
+    Some(match ev.logical {
+        Key::Named(k) => match (k, numpad) {
+            (N::Enter, true) => GHOSTTY_KEY_NUMPAD_ENTER,
+            (N::Enter, _) => GHOSTTY_KEY_ENTER,
+            (N::Tab, _) => GHOSTTY_KEY_TAB,
+            (N::Backspace, _) => GHOSTTY_KEY_BACKSPACE,
+            (N::Escape, _) => GHOSTTY_KEY_ESCAPE,
+            (N::Insert, _) => GHOSTTY_KEY_INSERT,
+            (N::Delete, _) => GHOSTTY_KEY_DELETE,
+            (N::Home, _) => GHOSTTY_KEY_HOME,
+            (N::End, _) => GHOSTTY_KEY_END,
+            (N::PageUp, _) => GHOSTTY_KEY_PAGE_UP,
+            (N::PageDown, _) => GHOSTTY_KEY_PAGE_DOWN,
+            (N::ArrowUp, _) => GHOSTTY_KEY_ARROW_UP,
+            (N::ArrowDown, _) => GHOSTTY_KEY_ARROW_DOWN,
+            (N::ArrowLeft, _) => GHOSTTY_KEY_ARROW_LEFT,
+            (N::ArrowRight, _) => GHOSTTY_KEY_ARROW_RIGHT,
+            (N::F(n @ 1..=12), _) => GHOSTTY_KEY_F1 + (n as GhosttyKey - 1),
+            (N::Shift, _) => GHOSTTY_KEY_SHIFT_LEFT,
+            (N::Control, _) => GHOSTTY_KEY_CONTROL_LEFT,
+            (N::Alt, _) => GHOSTTY_KEY_ALT_LEFT,
+            (N::Super, _) => GHOSTTY_KEY_META_LEFT,
+            _ => return None,
+        },
+        Key::Char(_) | Key::Unidentified => {
+            let c = ev.base_layout.or(match ev.unmodified {
+                kelp_core::Key::Char(c) => Some(c),
+                _ => None,
+            })?;
+            if numpad {
+                return Some(match c {
+                    '0'..='9' => GHOSTTY_KEY_NUMPAD_0 + (c as GhosttyKey - '0' as GhosttyKey),
+                    '+' => GHOSTTY_KEY_NUMPAD_ADD,
+                    '-' => GHOSTTY_KEY_NUMPAD_SUBTRACT,
+                    '*' => GHOSTTY_KEY_NUMPAD_MULTIPLY,
+                    '/' => GHOSTTY_KEY_NUMPAD_DIVIDE,
+                    '.' => GHOSTTY_KEY_NUMPAD_DECIMAL,
+                    _ => return None,
+                });
+            }
+            match c.to_ascii_lowercase() {
+                c @ 'a'..='z' => GHOSTTY_KEY_A + (c as GhosttyKey - 'a' as GhosttyKey),
+                c @ '0'..='9' => GHOSTTY_KEY_DIGIT_0 + (c as GhosttyKey - '0' as GhosttyKey),
+                ' ' => GHOSTTY_KEY_SPACE,
+                '[' => GHOSTTY_KEY_BRACKET_LEFT,
+                ']' => GHOSTTY_KEY_BRACKET_RIGHT,
+                '/' => GHOSTTY_KEY_SLASH,
+                ';' => GHOSTTY_KEY_SEMICOLON,
+                '-' => GHOSTTY_KEY_MINUS,
+                '=' => GHOSTTY_KEY_EQUAL,
+                ',' => GHOSTTY_KEY_COMMA,
+                '.' => GHOSTTY_KEY_PERIOD,
+                '\'' => GHOSTTY_KEY_QUOTE,
+                '`' => GHOSTTY_KEY_BACKQUOTE,
+                '\\' => GHOSTTY_KEY_BACKSLASH,
+                _ => return None,
+            }
+        }
+    })
+}
+
+/// libghostty 鼠标编码器的选项。格子 10×20 像素、没有内边距，`screen` 是整屏像素尺寸。
+#[derive(Clone, Copy, Debug)]
+pub struct MouseOptions {
+    pub tracking: GhosttyMouseTrackingMode,
+    pub format: GhosttyMouseFormat,
+    pub any_button_pressed: bool,
+    pub screen: (u32, u32),
+}
+
+pub const CELL_PX: (u32, u32) = (10, 20);
+
+pub use sys::{
+    GHOSTTY_MOUSE_FORMAT_SGR, GHOSTTY_MOUSE_FORMAT_SGR_PIXELS, GHOSTTY_MOUSE_FORMAT_URXVT,
+    GHOSTTY_MOUSE_FORMAT_UTF8, GHOSTTY_MOUSE_FORMAT_X10, GHOSTTY_MOUSE_TRACKING_ANY,
+    GHOSTTY_MOUSE_TRACKING_BUTTON, GHOSTTY_MOUSE_TRACKING_NORMAL, GHOSTTY_MOUSE_TRACKING_X10,
+    GhosttyMouseFormat, GhosttyMouseTrackingMode,
+};
+
+/// 用 libghostty 的编码器编码一次鼠标事件（滚轮每格一个事件）。位置用 `ev.pixel`。
+pub fn encode_mouse(ev: &kelp_core::MouseEvent, opts: MouseOptions) -> Vec<u8> {
+    use kelp_core::{Modifiers, MouseButton as B, MouseEventKind as K};
+    let button = |b: B| match b {
+        B::Left => GHOSTTY_MOUSE_BUTTON_LEFT,
+        B::Right => GHOSTTY_MOUSE_BUTTON_RIGHT,
+        B::Middle => GHOSTTY_MOUSE_BUTTON_MIDDLE,
+        B::Back => GHOSTTY_MOUSE_BUTTON_EIGHT,
+        B::Forward => GHOSTTY_MOUSE_BUTTON_NINE,
+    };
+    // (动作, 按键)
+    let mut actions: Vec<(GhosttyMouseAction, Option<GhosttyMouseButton>)> = Vec::new();
+    match ev.kind {
+        K::Press(b) => actions.push((GHOSTTY_MOUSE_ACTION_PRESS, Some(button(b)))),
+        K::Release(b) => actions.push((GHOSTTY_MOUSE_ACTION_RELEASE, Some(button(b)))),
+        K::Move { button: b } => actions.push((GHOSTTY_MOUSE_ACTION_MOTION, b.map(button))),
+        K::Wheel { x, y } => {
+            let v = if y > 0 {
+                GHOSTTY_MOUSE_BUTTON_FOUR
+            } else {
+                GHOSTTY_MOUSE_BUTTON_FIVE
+            };
+            let h = if x > 0 {
+                GHOSTTY_MOUSE_BUTTON_SEVEN
+            } else {
+                GHOSTTY_MOUSE_BUTTON_SIX
+            };
+            actions.extend((0..y.unsigned_abs()).map(|_| (GHOSTTY_MOUSE_ACTION_PRESS, Some(v))));
+            actions.extend((0..x.unsigned_abs()).map(|_| (GHOSTTY_MOUSE_ACTION_PRESS, Some(h))));
+        }
+    }
+    let mut out = Vec::new();
+    // SAFETY: 编码器和事件都在本函数里创建和释放；setopt 的值类型按头文件说明。
+    unsafe {
+        let mut enc: GhosttyMouseEncoder = ptr::null_mut();
+        check(
+            ghostty_mouse_encoder_new(ptr::null(), &mut enc),
+            "ghostty_mouse_encoder_new",
+        );
+        ghostty_mouse_encoder_setopt(
+            enc,
+            GHOSTTY_MOUSE_ENCODER_OPT_EVENT,
+            &opts.tracking as *const _ as *const c_void,
+        );
+        ghostty_mouse_encoder_setopt(
+            enc,
+            GHOSTTY_MOUSE_ENCODER_OPT_FORMAT,
+            &opts.format as *const _ as *const c_void,
+        );
+        let size = GhosttyMouseEncoderSize {
+            size: size_of::<GhosttyMouseEncoderSize>(),
+            screen_width: opts.screen.0,
+            screen_height: opts.screen.1,
+            cell_width: CELL_PX.0,
+            cell_height: CELL_PX.1,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        };
+        ghostty_mouse_encoder_setopt(
+            enc,
+            GHOSTTY_MOUSE_ENCODER_OPT_SIZE,
+            &size as *const _ as *const c_void,
+        );
+        let pressed = opts.any_button_pressed;
+        ghostty_mouse_encoder_setopt(
+            enc,
+            GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
+            &pressed as *const bool as *const c_void,
+        );
+        let track = false;
+        ghostty_mouse_encoder_setopt(
+            enc,
+            GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL,
+            &track as *const bool as *const c_void,
+        );
+        for (action, b) in actions {
+            let mut event: GhosttyMouseEvent = ptr::null_mut();
+            check(
+                ghostty_mouse_event_new(ptr::null(), &mut event),
+                "ghostty_mouse_event_new",
+            );
+            ghostty_mouse_event_set_action(event, action);
+            match b {
+                Some(b) => ghostty_mouse_event_set_button(event, b),
+                None => ghostty_mouse_event_clear_button(event),
+            }
+            let mut mods: u16 = 0;
+            for (flag, bit) in [
+                (Modifiers::SHIFT, GHOSTTY_MODS_SHIFT),
+                (Modifiers::CTRL, GHOSTTY_MODS_CTRL),
+                (Modifiers::ALT, GHOSTTY_MODS_ALT),
+                (Modifiers::SUPER, GHOSTTY_MODS_SUPER),
+            ] {
+                if ev.mods.contains(flag) {
+                    mods |= bit as u16;
+                }
+            }
+            ghostty_mouse_event_set_mods(event, mods);
+            ghostty_mouse_event_set_position(
+                event,
+                GhosttyMousePosition {
+                    x: ev.pixel.0 as f32,
+                    y: ev.pixel.1 as f32,
+                },
+            );
+            let mut buf = [0u8; 64];
+            let mut n = 0usize;
+            let rc = ghostty_mouse_encoder_encode(
+                enc,
+                event,
+                buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                buf.len(),
+                &mut n,
+            );
+            ghostty_mouse_event_free(event);
+            check(rc, "ghostty_mouse_encoder_encode");
+            out.extend_from_slice(&buf[..n]);
+        }
+        ghostty_mouse_encoder_free(enc);
+    }
+    out
+}
+
+/// libghostty 的粘贴编码（`ghostty_paste_encode`）和安全检查（`ghostty_paste_is_safe`）。
+pub fn encode_paste(text: &str, bracketed: bool) -> (Vec<u8>, bool) {
+    let mut data = text.as_bytes().to_vec();
+    let mut buf = vec![0u8; data.len() * 2 + 64];
+    let mut n = 0usize;
+    // SAFETY: data 和 buf 都是本函数持有的可写缓冲，长度如实传入。
+    unsafe {
+        let safe = ghostty_paste_is_safe(data.as_ptr() as *const std::os::raw::c_char, data.len());
+        check(
+            ghostty_paste_encode(
+                data.as_mut_ptr() as *mut std::os::raw::c_char,
+                data.len(),
+                bracketed,
+                buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                buf.len(),
+                &mut n,
+            ),
+            "ghostty_paste_encode",
+        );
+        buf.truncate(n);
+        (buf, safe)
     }
 }

@@ -44,13 +44,8 @@ impl Perform for State {
             0x0d => self.carriage_return(),
             0x0e => self.screen_mut().charsets.gl = 1,
             0x0f => self.screen_mut().charsets.gl = 0,
-            0x84 => self.index(),
-            0x85 => {
-                self.carriage_return();
-                self.index();
-            }
-            0x88 => self.set_tab_stop(),
-            0x8d => self.reverse_index(),
+            // C1 控制字符（不管是 UTF-8 编码的 U+0080..U+009F 还是裸字节）一律忽略，和 libghostty
+            // 一致（差异清单 c1-controls）：UTF-8 环境里它们几乎只会来自乱码或注入。
             _ => {}
         }
     }
@@ -69,7 +64,8 @@ impl Perform for State {
             ([], b'N') => self.screen_mut().charsets.single_shift = Some(2),
             ([], b'O') => self.screen_mut().charsets.single_shift = Some(3),
             ([], b'c') => self.full_reset(),
-            ([], b'=') | ([], b'>') => {} // DECKPAM / DECKPNM：M2 键盘编码用
+            ([], b'=') => self.keypad_app = true,
+            ([], b'>') => self.keypad_app = false,
             ([i @ (b'(' | b')' | b'*' | b'+')], f) => {
                 let slot = (i - b'(') as usize;
                 self.screen_mut().charsets.g[slot] = Charset::from_final(f);
@@ -149,6 +145,23 @@ impl Perform for State {
                 self.reply(reply.as_bytes());
             }
             ([], 'r') => self.set_scroll_region(param(params, 0, 1), param(params, 1, self.rows)),
+            ([b'?'], 'u') => {
+                let reply = format!("\x1b[?{}u", self.screen().kitty.flags);
+                self.reply(reply.as_bytes());
+            }
+            ([b'>'], 'u') => self.screen_mut().kitty.push(param0(params, 0) as u8),
+            ([b'<'], 'u') => self.screen_mut().kitty.pop(param(params, 0, 1) as usize),
+            ([b'='], 'u') => self
+                .screen_mut()
+                .kitty
+                .set(param0(params, 0) as u8, param(params, 1, 1)),
+            ([b'>'], 'm') => {
+                // xterm modifyOtherKeys：只认 4（其他资源编号忽略），值缺省为 0。
+                if param0(params, 0) == 4 {
+                    self.modify_other_keys = param0(params, 1).min(2) as u8;
+                }
+            }
+            ([b'>'], 'n') if param0(params, 0) == 4 => self.modify_other_keys = 0,
             ([], 's') => self.save_cursor(),
             ([], 't') => self.window_op(param0(params, 0)),
             ([], 'u') => self.restore_cursor(),
@@ -156,33 +169,32 @@ impl Perform for State {
         }
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        let Some(&cmd) = params.first() else { return };
-        let text = || {
-            params.get(1..).map(|rest| {
-                let joined: Vec<u8> = rest.join(&b';');
-                String::from_utf8_lossy(&joined).into_owned()
-            })
-        };
-        // M2 补全 OSC（7501、133、7、8、52、10/11……）。
-        match cmd {
-            b"0" | b"2" => {
-                if let Some(t) = text() {
-                    if cmd == b"0" {
-                        self.icon_title = t.clone();
-                        self.events.push(TermEvent::IconTitle(t.clone()));
-                    }
-                    self.title = t.clone();
-                    self.events.push(TermEvent::Title(t));
-                }
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        self.osc(params, bell_terminated);
+    }
+
+    fn apc_start(&mut self) {
+        self.apc = Some(Vec::new());
+        self.apc_overflow = false;
+    }
+
+    fn apc_put(&mut self, byte: u8) {
+        let limit = self.graphics.max_apc_bytes();
+        if let Some(buf) = &mut self.apc {
+            // 只收 kitty graphics（以 G 开头）；其他 APC 第一个字节就放弃。
+            if (buf.is_empty() && byte != b'G') || buf.len() >= limit {
+                self.apc_overflow = true;
+                self.apc = None;
+                return;
             }
-            b"1" => {
-                if let Some(t) = text() {
-                    self.icon_title = t.clone();
-                    self.events.push(TermEvent::IconTitle(t));
-                }
-            }
-            _ => {}
+            buf.push(byte);
+        }
+    }
+
+    fn apc_end(&mut self) {
+        let Some(buf) = self.apc.take() else { return };
+        if !self.apc_overflow && buf.first() == Some(&b'G') {
+            self.kitty_graphics(&buf[1..]);
         }
     }
 }
@@ -198,6 +210,48 @@ fn erase_kind(n: u16) -> Option<Erase> {
 }
 
 impl State {
+    /// 一条 kitty graphics 命令：交给图片仓库，再按结果写应答、移动光标。
+    fn kitty_graphics(&mut self, body: &[u8]) {
+        let alt = self.alt_active;
+        let first = self.screen().pages.first_stable();
+        self.graphics.prune(alt, first, self.cell_px);
+        let c = self.screen().cursor;
+        let ctx = crate::graphics::Ctx {
+            alt,
+            cursor: (self.active_stable(c.y), c.x),
+            active_top: self.active_stable(0),
+            cols: self.cols,
+            cell_px: self.cell_px,
+        };
+        let out = self.graphics.command(body, &ctx);
+        if let Some(r) = out.reply {
+            self.reply(&r);
+        }
+        if let Some(x) = out.cursor_col {
+            // 程序给的行数可能大得离谱：先走到滚动区底边，之后最多再滚一屏（和 libghostty 一样）。
+            let y = self.screen().cursor.y;
+            let before_scroll = if y >= self.top && y <= self.bottom {
+                (self.bottom - y) as usize
+            } else {
+                0
+            };
+            for _ in 0..out.cursor_down.min(before_scroll + self.rows as usize) {
+                self.index();
+            }
+            let cols = self.cols;
+            let cursor = &mut self.screen_mut().cursor;
+            cursor.pending_wrap = false;
+            cursor.x = x.min(cols - 1);
+        }
+    }
+
+    /// OSC 133;D 和子进程退出时的兜底：程序可能没来得及把键盘模式恢复。
+    pub(crate) fn reset_keyboard_modes(&mut self) {
+        self.primary.kitty.reset();
+        self.alt.kitty.reset();
+        self.modify_other_keys = 0;
+    }
+
     fn set_tab_stop(&mut self) {
         let x = self.screen().cursor.x as usize;
         self.tabs[x] = true;
@@ -278,6 +332,7 @@ impl State {
                 };
                 self.reply(reply.as_bytes());
             }
+            (996, true) => self.reply(self.color_scheme_report()),
             _ => {}
         }
     }
@@ -285,7 +340,14 @@ impl State {
     fn report_mode(&mut self, n: u16, dec: bool) {
         let mode = if dec { Mode::dec(n) } else { Mode::ansi(n) };
         let state = match mode {
-            None => 0,
+            // 只记录、行为还没实现的模式报"不认识"，免得程序以为功能可用（M1 审查 11）。
+            None
+            | Some(
+                Mode::Columns132
+                | Mode::LeftRightMargins
+                | Mode::GraphemeCluster
+                | Mode::InBandResize,
+            ) => 0,
             Some(Mode::AltScreen | Mode::AltScreenSave | Mode::AltScreenLegacy) => {
                 if self.alt_active { 1 } else { 2 }
             }
@@ -342,6 +404,20 @@ impl State {
             }
             Mode::ReverseVideo => self.full_damage = true,
             Mode::SyncOutput => self.sync_since = on.then_some(self.now),
+            Mode::MouseUtf8 | Mode::MouseSgr | Mode::MouseUrxvt | Mode::MouseSgrPixels => {
+                use super::mouse::Format;
+                let format = match mode {
+                    Mode::MouseUtf8 => Format::Utf8,
+                    Mode::MouseSgr => Format::Sgr,
+                    Mode::MouseUrxvt => Format::Urxvt,
+                    _ => Format::SgrPixels,
+                };
+                if on {
+                    self.mouse_format = format;
+                } else if self.mouse_format == format {
+                    self.mouse_format = Format::X10;
+                }
+            }
             Mode::MouseX10 | Mode::MouseClick | Mode::MouseDrag | Mode::MouseMotion => {
                 // 同一时刻只有一种跟踪模式生效。
                 for m in [
@@ -419,6 +495,11 @@ impl State {
         screen.saved = None;
         self.cursor_shape = CursorShape::Block;
         self.cursor_blink = false;
+        // xterm 的软重置也恢复 256 色调色板（libghostty 同样），OSC 10/11/12 的颜色不动。
+        if self.palette.indexed != self.default_palette.indexed {
+            self.palette.indexed = self.default_palette.indexed;
+            self.full_damage = true;
+        }
     }
 
     /// RIS。
@@ -439,6 +520,18 @@ impl State {
         self.sync_since = None;
         self.viewport_offset = 0;
         self.preceding = None;
+        self.modify_other_keys = 0;
+        self.keypad_app = false;
+        self.mouse_format = super::mouse::Format::X10;
+        self.links.clear();
+        if let Some(change) = self.status.clear() {
+            self.events.push(TermEvent::ProgramStatus(change));
+        }
+        self.status_seen = false;
+        self.clipboard_reads.clear();
+        self.graphics.reset();
+        self.apc = None;
+        self.selection = None;
         self.full_damage = true;
     }
 

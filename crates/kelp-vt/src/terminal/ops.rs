@@ -73,8 +73,9 @@ impl State {
                     self.screen_mut().cursor.pending_wrap = false;
                 }
             }
-            let pen = self.screen_mut().pen_id();
             let screen = self.screen_mut();
+            let tmpl = screen.template();
+            let link = screen.cursor.link;
             let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
             let n = bytes.len().min(cols - x);
             let mut r = screen.row_mut(y);
@@ -85,13 +86,16 @@ impl State {
             if x + n < cols && r.cells[x + n].wide() == Wide::SpacerTail {
                 r.set(x + n, Cell::BLANK);
             }
-            if r.row.flags.contains(RowFlags::GRAPHEME) {
+            if r.has_side() || link.is_some() {
                 for (k, &b) in bytes[..n].iter().enumerate() {
-                    r.set(x + k, Cell::new(b as char, Wide::Narrow, pen));
+                    r.set(x + k, tmpl.with_char(b as char, Wide::Narrow));
+                    if let Some(id) = link {
+                        r.set_link(x + k, id);
+                    }
                 }
             } else {
                 for (cell, &b) in r.cells[x..x + n].iter_mut().zip(&bytes[..n]) {
-                    *cell = Cell::new(b as char, Wide::Narrow, pen);
+                    *cell = tmpl.with_char(b as char, Wide::Narrow);
                 }
                 r.extend_len(x + n);
             }
@@ -134,22 +138,16 @@ impl State {
                     self.screen_mut().cursor.pending_wrap = false;
                 }
             }
-            let pen = self.screen_mut().pen_id();
             let screen = self.screen_mut();
+            let tmpl = screen.template();
+            let link = screen.cursor.link;
             let y = screen.cursor.y;
             let mut x = screen.cursor.x as usize;
             let mut pending = false;
             let (mut c, mut w) = (first, w);
             let mut r = screen.row_mut(y);
             next = loop {
-                clear_wide_at(&mut r, x);
-                if w == 2 {
-                    clear_wide_at(&mut r, x + 1);
-                    r.set(x, Cell::new(c, Wide::Wide, pen));
-                    r.set(x + 1, Cell::new('\0', Wide::SpacerTail, pen));
-                } else {
-                    r.set(x, Cell::new(c, Wide::Narrow, pen));
-                }
+                write_char(&mut r, x, c, w, tmpl, link);
                 x += w;
                 if x >= cols {
                     x = cols - 1;
@@ -213,18 +211,12 @@ impl State {
             r.set(cols - 1, cell_with_wide(Cell::BLANK, Wide::SpacerHead));
             self.wrap();
         }
-        let pen = self.screen_mut().pen_id();
         let screen = self.screen_mut();
+        let tmpl = screen.template();
+        let link = screen.cursor.link;
         let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
         let mut r = screen.row_mut(y);
-        clear_wide_at(&mut r, x);
-        if width == 2 {
-            clear_wide_at(&mut r, x + 1);
-            r.set(x, Cell::new(c, Wide::Wide, pen));
-            r.set(x + 1, Cell::new('\0', Wide::SpacerTail, pen));
-        } else {
-            r.set(x, Cell::new(c, Wide::Narrow, pen));
-        }
+        write_char(&mut r, x, c, width, tmpl, link);
         let screen = self.screen_mut();
         if x + width >= cols {
             screen.cursor.x = (cols - 1) as u16;
@@ -279,29 +271,21 @@ impl State {
 
     // ---------------------------------------------------------------- 光标
 
-    /// 有效的上下边界：光标在滚动区内时是滚动区，否则是整屏。
-    fn vertical_bounds(&self) -> (u16, u16) {
-        let y = self.screen().cursor.y;
-        if y >= self.top && y <= self.bottom {
-            (self.top, self.bottom)
-        } else {
-            (0, self.rows - 1)
-        }
-    }
-
+    /// CUU：上移，光标在滚动区顶边或以下时停在顶边，否则停在屏幕顶。
     pub(crate) fn cursor_up(&mut self, n: u16) {
-        let (top, _) = self.vertical_bounds();
+        let top = self.top;
         let c = &mut self.screen_mut().cursor;
-        c.y =
-            c.y.saturating_sub(n.max(1))
-                .max(if c.y >= top { top } else { 0 });
+        let limit = if c.y >= top { top } else { 0 };
+        c.y = c.y.saturating_sub(n.max(1)).max(limit);
         c.pending_wrap = false;
     }
 
+    /// CUD：下移，光标在滚动区底边或以上时停在底边（即使在滚动区上方），否则停在屏幕底。
     pub(crate) fn cursor_down(&mut self, n: u16) {
-        let (_, bottom) = self.vertical_bounds();
+        let (bottom, rows) = (self.bottom, self.rows);
         let c = &mut self.screen_mut().cursor;
-        c.y = c.y.saturating_add(n.max(1)).min(bottom);
+        let limit = if c.y <= bottom { bottom } else { rows - 1 };
+        c.y = c.y.saturating_add(n.max(1)).min(limit);
         c.pending_wrap = false;
     }
 
@@ -360,13 +344,11 @@ impl State {
         c.pending_wrap = false;
     }
 
+    /// BS：左移一格。处于 pending wrap 时也左移（光标此时在最后一列，和 libghostty、xterm 一致）。
     pub(crate) fn backspace(&mut self) {
         let c = &mut self.screen_mut().cursor;
-        if c.pending_wrap {
-            c.pending_wrap = false;
-        } else {
-            c.x = c.x.saturating_sub(1);
-        }
+        c.pending_wrap = false;
+        c.x = c.x.saturating_sub(1);
     }
 
     /// LF / VT / FF：下移一行，到滚动区底部时滚动。LNM 打开时同时回车。
@@ -432,13 +414,20 @@ impl State {
             let screen = self.screen_mut();
             for _ in 0..n {
                 screen.pages.push_row();
-                screen.scrolled += 1;
+                // 超过一屏快照就整份重写，计数饱和即可。
+                screen.scrolled = screen.scrolled.saturating_add(1).min(rows as i32);
                 if !blank.is_blank() {
                     let cols = screen.pages.cols() as usize;
                     screen.row_mut(rows - 1).fill(0, cols, blank);
                 }
             }
             self.screen_mut().pen_changed();
+            // 用户在回看历史：视口钉在原来的内容上，新输出不把它往上推。
+            if self.viewport_offset > 0 && !self.alt_active {
+                let history = self.primary.pages.history();
+                self.viewport_offset = (self.viewport_offset + n as usize).min(history);
+                self.full_damage = true;
+            }
         } else {
             self.rotate_rows(top, bottom, n as i32, blank);
         }
@@ -457,6 +446,8 @@ impl State {
 
     /// `[top, bottom]` 里的行上移 `n` 行（n < 0 为下移），空出来的行清空。只换行元数据。
     fn rotate_rows(&mut self, top: u16, bottom: u16, n: i32, blank: Cell) {
+        let (stable_top, stable_bottom) = (self.active_stable(top), self.active_stable(bottom));
+        self.rotate_selection(stable_top, stable_bottom, n);
         let cols = self.cols_usize();
         let screen = self.screen_mut();
         let (a, b) = (screen.row_index(top), screen.row_index(bottom) + 1);
@@ -565,17 +556,62 @@ impl State {
                 }
             }
             Erase::All => {
+                // 主屏上最后一个非空行是 OSC 133 提示符时，先把屏幕内容推进 scrollback 再清屏：
+                // 在提示符下按 ^L 不丢输出（libghostty 的做法，见差异清单 ed2-scrollback）。
+                if !self.alt_active
+                    && let Some(last) = self.last_nonblank_row()
+                    && self.screen().row_has_prompt_cells(last)
+                {
+                    let (top, bottom) = (self.top, self.bottom);
+                    let c = self.screen().cursor;
+                    self.top = 0;
+                    self.bottom = rows - 1;
+                    self.scroll_up(last + 1);
+                    self.top = top;
+                    self.bottom = bottom;
+                    // 光标跟着内容一起上移；移出屏幕顶部的话停在左上角。
+                    let cursor = &mut self.screen_mut().cursor;
+                    match c.y.checked_sub(last + 1) {
+                        Some(y) => cursor.y = y,
+                        None => (cursor.x, cursor.y) = (0, 0),
+                    }
+                }
                 for row in 0..rows {
                     self.clear_screen_row(row, cols, blank);
                 }
                 self.screen_mut().cursor.pending_wrap = false;
+                // 清屏连同屏幕上的图片摆放一起清掉（推进 scrollback 的那部分保留），
+                // 再删掉没有摆放的图片。
+                let top = self.active_stable(0);
+                let (alt, cell_px) = (self.alt_active, self.cell_px);
+                self.graphics.clear_screen(alt, top, cell_px);
             }
             Erase::Scrollback => {
+                let (alt, cell_px) = (self.alt_active, self.cell_px);
+                let (first, top) = (self.screen().pages.first_stable(), self.active_stable(0));
+                self.graphics.prune(alt, first, cell_px);
+                self.graphics.clear_history(alt, top);
                 self.screen_mut().pages.clear_history();
                 self.viewport_offset = 0;
                 self.full_damage = true;
             }
         }
+    }
+
+    /// 活动区第 `y` 行的稳定编号。
+    pub(crate) fn active_stable(&self, y: u16) -> u64 {
+        let pages = &self.screen().pages;
+        pages.first_stable() + (pages.history() + y as usize) as u64
+    }
+
+    /// 活动区里最后一个有内容的行。
+    fn last_nonblank_row(&self) -> Option<u16> {
+        let screen = self.screen();
+        let tail = screen.pages.tail();
+        (0..self.rows).rev().find(|&y| {
+            let row = tail.rows[screen.row_index(y)];
+            tail.cells(&row)[..row.len()].iter().any(|c| !c.is_blank())
+        })
     }
 
     fn clear_screen_row(&mut self, y: u16, cols: usize, blank: Cell) {
@@ -637,11 +673,16 @@ impl State {
     }
 
     /// REP：把上一个打印的字符再打 `n` 次。
+    ///
+    /// 一次最多重复一屏的格子数：再多只是把同样的行推进 scrollback，却能让一小段输入
+    /// （`a ESC[65535b` 重复几千次）长时间占着锁（差异清单 rep-cap）。整段交给 `put_str`，
+    /// 走批量写入的快路径。
     pub(crate) fn repeat(&mut self, n: u16) {
         let Some(c) = self.preceding else { return };
-        for _ in 0..n.max(1) {
-            self.put_char(c);
-        }
+        let n = (n.max(1) as usize).min(self.cols as usize * self.rows as usize);
+        let mut buf = String::with_capacity(n * c.len_utf8());
+        buf.extend(std::iter::repeat_n(c, n));
+        self.put_str(&buf);
     }
 
     /// DECALN：整屏填 E，光标回原点，滚动区复位。
@@ -661,6 +702,51 @@ impl State {
         screen.cursor.x = 0;
         screen.cursor.y = 0;
         screen.cursor.pending_wrap = false;
+    }
+}
+
+/// 在 `x` 写一个宽度为 1 或 2 的字符（会处理被盖掉一半的宽字符），挂上超链接。
+#[inline]
+fn write_char(r: &mut RowMut<'_>, x: usize, c: char, width: usize, tmpl: Cell, link: Option<u32>) {
+    if c == crate::graphics::placeholder::PLACEHOLDER {
+        r.row.flags.insert(RowFlags::PLACEHOLDER);
+    }
+    // 快路径（中日韩文本几乎都走这里）：行里没有旁表数据，要覆盖的格子左边不是宽字符的右半格、
+    // 右边也不是宽字符的左半格，就没有别的格子要清，直接写。
+    let end = x + width;
+    if !r.has_side()
+        && end <= r.cells.len()
+        && r.cells[x].wide() != Wide::SpacerTail
+        && r.cells[end - 1].wide() != Wide::Wide
+    {
+        if width == 2 {
+            r.cells[x] = tmpl.with_char(c, Wide::Wide);
+            r.cells[x + 1] = tmpl.with_char('\0', Wide::SpacerTail);
+        } else {
+            r.cells[x] = tmpl.with_char(c, Wide::Narrow);
+        }
+        r.extend_len(end);
+        if let Some(id) = link {
+            for col in x..end {
+                r.set_link(col, id);
+            }
+        }
+        return;
+    }
+    clear_wide_at(r, x);
+    if width == 2 {
+        clear_wide_at(r, x + 1);
+        r.set(x, tmpl.with_char(c, Wide::Wide));
+        r.set(x + 1, tmpl.with_char('\0', Wide::SpacerTail));
+        if let Some(id) = link {
+            r.set_link(x, id);
+            r.set_link(x + 1, id);
+        }
+    } else {
+        r.set(x, tmpl.with_char(c, Wide::Narrow));
+        if let Some(id) = link {
+            r.set_link(x, id);
+        }
     }
 }
 

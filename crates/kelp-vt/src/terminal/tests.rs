@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use kelp_core::{GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEvent, TerminalCore};
+use kelp_core::{
+    GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEvent, TerminalCore, ViewPoint,
+};
 
 use super::Terminal;
 
@@ -66,7 +68,10 @@ fn decrqm() {
         "\x1b[?2026;1$y"
     );
     assert_eq!(replies(&mut t, "\x1b[?1016$p"), "\x1b[?1016;2$y");
-    assert_eq!(replies(&mut t, "\x1b[?2031h\x1b[?2031$p"), "\x1b[?2031;1$y");
+    assert_eq!(
+        replies(&mut t, "\x1b[?2031h\x1b[?2031$p\x1b[?2031l"),
+        "\x1b[?2031;1$y"
+    );
     assert_eq!(replies(&mut t, "\x1b[?7$p"), "\x1b[?7;1$y");
     assert_eq!(
         replies(&mut t, "\x1b[?1049h\x1b[?1049$p\x1b[?1049l"),
@@ -94,16 +99,28 @@ fn window_size_reports() {
     );
 }
 
-/// Claude Code 启动时的探测序列（docs/research/recordings-2026-10-20.md）：kitty graphics 的
-/// APC 查询不应答，DA1 照常应答，顺序和查询一致。
+/// Claude Code 2.1.304 启动时的整段探测，字节原样取自录制（claude-2.kelprec 的第 43 字节起）。
+/// 每条都要应答，顺序和查询一致：kitty graphics 的查询应答排在最后那个 DA1 之前。
 #[test]
 fn claude_probe_sequence() {
     let mut t = term();
-    let probe = "\x1b[?2026$p\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[?1016$p\x1b[c";
-    assert_eq!(
-        replies(&mut t, probe),
-        "\x1b[?2026;2$y\x1b[6;18;9t\x1b[?1016;2$y\x1b[?62;22;52c"
-    );
+    let probe = "\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c\x1b[<u\x1b[>5u\x1b[>4;2m\x1b[?2026$p\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[?1016$p\x1b[c";
+    let expected = [
+        "\x1bP>|Kelp 0.1.0\x1b\\",
+        "\x1b[?0u",
+        "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x07",
+        "\x1b[?62;22;52c",
+        "\x1b[?2026;2$y",
+        "\x1b_Gi=31;OK\x1b\\",
+        "\x1b[6;18;9t",
+        "\x1b[?1016;2$y",
+        "\x1b[?62;22;52c",
+    ];
+    assert_eq!(replies(&mut t, probe), expected.concat());
+    // 查询不保存图片。
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    assert!(snap.images.is_empty());
 }
 
 #[test]
@@ -225,4 +242,1443 @@ fn style_table_overflow_falls_back_instead_of_panicking() {
         fgs.iter().filter(|c| c.is_default()).count() > 400,
         "最后写的那些退回了默认样式"
     );
+}
+fn events(t: &mut Terminal, input: &[u8]) -> Vec<TermEvent> {
+    t.advance(input, Instant::now());
+    let mut ev = Vec::new();
+    t.drain_events(&mut ev);
+    ev.retain(|e| !matches!(e, TermEvent::Damage));
+    ev
+}
+
+#[test]
+fn osc_7501_query_matches_terminator_and_precedes_da1() {
+    let mut t = term();
+    let q = "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+    assert_eq!(
+        replies(&mut t, "\x1b]7501;?\x07\x1b[c"),
+        format!("{q}\x07\x1b[?62;22;52c")
+    );
+    assert_eq!(replies(&mut t, "\x1b]7501;?\x1b\\"), format!("{q}\x1b\\"));
+}
+
+#[test]
+fn osc_7501_reports_from_recordings() {
+    use kelp_core::{AgentState, BlockedKind, StatusChange};
+    let mut t = term();
+    let msg = crate::base64::encode("approve Write: /tmp/hello.py".as_bytes());
+    // Claude：BEL 结尾；blocked 带 kind 和 msg。
+    let ev = events(
+        &mut t,
+        format!("\x1b]7501;state=blocked:app=claude-code:kind=permission:msg={msg}\x07").as_bytes(),
+    );
+    let [TermEvent::ProgramStatus(StatusChange::Set(r))] = &ev[..] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(
+        (r.state, r.kind, r.msg.as_deref()),
+        (
+            AgentState::Blocked,
+            Some(BlockedKind::Permission),
+            Some("approve Write: /tmp/hello.py")
+        )
+    );
+    assert_eq!(t.program_status().len(), 1);
+    // Codex：ESC \ 结尾；blocked 不带 kind；退出时 state=clear。
+    events(&mut t, b"\x1b]7501;state=blocked:app=codex\x1b\\");
+    assert_eq!(t.program_status()[0].kind, None);
+    assert_eq!(
+        events(&mut t, b"\x1b]7501;state=clear\x1b\\"),
+        [TermEvent::ProgramStatus(StatusChange::Cleared)]
+    );
+    assert!(t.program_status().is_empty());
+    // 进行中的状态在 OSC 133;A 时丢掉，done 保留。
+    events(
+        &mut t,
+        b"\x1b]7501;state=working:id=a\x07\x1b]7501;state=done:id=b\x07",
+    );
+    let ev = events(&mut t, b"\x1b]133;A\x07");
+    assert!(
+        ev.contains(&TermEvent::ProgramStatus(StatusChange::Removed {
+            id: "a".into()
+        }))
+    );
+    assert_eq!(
+        t.program_status()
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        ["b"]
+    );
+    // RIS 清空。
+    assert!(events(&mut t, b"\x1bc").contains(&TermEvent::ProgramStatus(StatusChange::Cleared)));
+}
+
+#[test]
+fn semantic_prompts() {
+    use kelp_core::{SemanticZone, TerminalCore, ViewPoint};
+    let mut t = term();
+    let ev = events(
+        &mut t,
+        b"\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07\r\nout\r\n\x1b]133;D;2\x07",
+    );
+    assert_eq!(
+        ev,
+        [
+            TermEvent::PromptStart,
+            TermEvent::CommandStart,
+            TermEvent::CommandFinished { exit_code: Some(2) }
+        ]
+    );
+    let zone = |t: &Terminal, row, col| t.hit_test(ViewPoint { row, col }).zone;
+    assert_eq!(zone(&t, 0, 0), Some(SemanticZone::Prompt));
+    assert_eq!(zone(&t, 0, 2), Some(SemanticZone::Input));
+    assert_eq!(zone(&t, 1, 0), Some(SemanticZone::Output));
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    assert!(snap.rows[0].flags.contains(kelp_core::RowFlags::PROMPT));
+    assert!(!snap.rows[1].flags.contains(kelp_core::RowFlags::PROMPT));
+}
+
+#[test]
+fn hyperlinks() {
+    use kelp_core::{TerminalCore, ViewPoint};
+    let mut t = term();
+    t.advance(
+        b"a\x1b]8;id=x;https://example.com/a;b\x1b\\link\x1b]8;;\x1b\\z",
+        Instant::now(),
+    );
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    let row = &snap.rows[0];
+    let ids: Vec<_> = row.cells[..6]
+        .iter()
+        .map(|c| row.extra(c).and_then(|e| e.hyperlink))
+        .collect();
+    assert!(ids[0].is_none() && ids[5].is_none());
+    assert!(ids[1].is_some() && ids[1..5].iter().all(|i| *i == ids[1]));
+    // 同一个链接连续 4 格只占一条 extras 记录（kelp_core::Row::push_extra 合并）。
+    assert_eq!(row.extras.len(), 1);
+    let hit = t.hit_test(ViewPoint { row: 0, col: 2 });
+    assert_eq!(
+        hit.hyperlink.unwrap().uri.as_ref(),
+        "https://example.com/a;b"
+    );
+    assert!(t.hit_test(ViewPoint { row: 0, col: 0 }).hyperlink.is_none());
+    // 覆盖写之后链接消失。
+    t.advance(b"\r\x1b[2Cxx", Instant::now());
+    assert!(t.hit_test(ViewPoint { row: 0, col: 2 }).hyperlink.is_none());
+}
+
+#[test]
+fn clipboard_policy() {
+    use kelp_core::{ClipboardKind, TerminalCore};
+    let mut t = term();
+    assert_eq!(
+        events(&mut t, b"\x1b]52;c;aGVsbG8=\x07"),
+        [TermEvent::ClipboardStore {
+            kind: ClipboardKind::Clipboard,
+            data: b"hello".to_vec()
+        }]
+    );
+    // 读取默认关闭。
+    assert!(events(&mut t, b"\x1b]52;c;?\x07").is_empty());
+    let mut t = Terminal::new(TermConfig {
+        clipboard: kelp_core::ClipboardPolicy {
+            allow_write: false,
+            allow_read: true,
+            max_bytes: 4,
+        },
+        ..config()
+    });
+    assert!(
+        events(&mut t, b"\x1b]52;c;aGVsbG8=\x07").is_empty(),
+        "写入被禁止"
+    );
+    assert_eq!(
+        events(&mut t, b"\x1b]52;p;?\x1b\\"),
+        [TermEvent::ClipboardLoad {
+            kind: ClipboardKind::Primary
+        }]
+    );
+    t.reply_clipboard(ClipboardKind::Primary, b"hi");
+    let mut out = Vec::new();
+    t.take_replies(&mut out);
+    assert_eq!(out, b"\x1b]52;p;aGk=\x1b\\");
+
+    // 回归（M2 审查问题 7）：没有挂着的请求就不应答；每个请求只应答一次，用它自己的终止符；
+    // 种类要对得上；挂着的请求有上限；RIS 清掉。
+    let take = |t: &mut Terminal| {
+        let mut out = Vec::new();
+        t.take_replies(&mut out);
+        String::from_utf8(out).unwrap()
+    };
+    t.reply_clipboard(ClipboardKind::Primary, b"hi");
+    assert_eq!(take(&mut t), "", "没人问过");
+    events(&mut t, b"\x1b]52;c;?\x07\x1b]52;p;?\x1b\\\x1b]52;c;?\x1b\\");
+    t.reply_clipboard(ClipboardKind::Clipboard, b"a");
+    t.reply_clipboard(ClipboardKind::Clipboard, b"b");
+    t.reply_clipboard(ClipboardKind::Clipboard, b"c");
+    assert_eq!(take(&mut t), "\x1b]52;c;YQ==\x07\x1b]52;c;Yg==\x1b\\");
+    t.reply_clipboard(ClipboardKind::Primary, b"p");
+    assert_eq!(take(&mut t), "\x1b]52;p;cA==\x1b\\");
+    let many = "\x1b]52;c;?\x07".repeat(10);
+    assert_eq!(events(&mut t, many.as_bytes()).len(), 4, "最多挂 4 个");
+    t.advance(b"\x1bc", Instant::now());
+    t.reply_clipboard(ClipboardKind::Clipboard, b"x");
+    assert_eq!(take(&mut t), "", "RIS 清掉挂着的请求");
+}
+
+#[test]
+fn color_queries() {
+    let mut t = term();
+    assert_eq!(
+        replies(&mut t, "\x1b]10;?\x07"),
+        "\x1b]10;rgb:e5e5/e5e5/e5e5\x07"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b]11;?\x1b\\"),
+        "\x1b]11;rgb:0000/0000/0000\x1b\\"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b]11;#1e1e2e\x07\x1b]11;?\x07"),
+        "\x1b]11;rgb:1e1e/1e1e/2e2e\x07"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b]111\x07\x1b]11;?\x07"),
+        "\x1b]11;rgb:0000/0000/0000\x07"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b]4;1;?\x07"),
+        "\x1b]4;1;rgb:cdcd/0000/0000\x07"
+    );
+    let mut snap = RenderSnapshot::default();
+    t.advance(b"\x1b]4;1;rgb:12/34/56\x07", Instant::now());
+    t.snapshot(&mut snap);
+    assert_eq!(
+        snap.palette.indexed[1],
+        kelp_core::Rgb::new(0x12, 0x34, 0x56)
+    );
+    // RIS 恢复全部颜色，包括 OSC 10/11/12 改过的（libghostty 不恢复后者，见 ris-dynamic-colors）。
+    assert_eq!(
+        replies(
+            &mut t,
+            "\x1b]11;#123456\x07\x1bc\x1b]11;?\x07\x1b]4;1;?\x07"
+        ),
+        "\x1b]11;rgb:0000/0000/0000\x07\x1b]4;1;rgb:cdcd/0000/0000\x07"
+    );
+}
+
+/// 一条 OSC 4 最多应答 256 项查询（差异清单 palette-query-cap），设置不受影响。
+#[test]
+fn palette_queries_are_capped_per_sequence() {
+    let mut t = term();
+    let mut q = String::from("\x1b]4");
+    for _ in 0..300 {
+        q.push_str(";0;?");
+    }
+    q.push_str(";1;#123456\x07\x1b]4;1;?\x07");
+    let r = replies(&mut t, &q);
+    assert_eq!(r.matches("\x1b]4;0;").count(), 256);
+    assert!(r.ends_with("\x1b]4;1;rgb:1212/3434/5656\x07"), "{r:?}");
+}
+
+/// DSR 996 报主题的明暗。mode 2031 打开时，`set_palette` 让生效的颜色或明暗变了就通知（明暗没变也
+/// 通知），一模一样的调色板不通知，模式关着不通知。
+#[test]
+fn color_scheme_reports() {
+    use kelp_core::{Appearance, Palette, Rgb};
+    let mut t = term();
+    let dark = Palette::xterm();
+    let mut light = dark.clone();
+    light.fg = Rgb::new(0x20, 0x20, 0x20);
+    light.bg = Rgb::new(0xfa, 0xfa, 0xfa);
+    light.appearance = Appearance::Light;
+    let mut light2 = light.clone();
+    light2.bg = Rgb::new(0xff, 0xff, 0xf0);
+
+    assert_eq!(replies(&mut t, "\x1b[?996n"), "\x1b[?997;1n");
+    t.set_palette(&light);
+    assert_eq!(replies(&mut t, ""), "", "mode 2031 关着不通知");
+    assert_eq!(replies(&mut t, "\x1b[?996n"), "\x1b[?997;2n");
+    // 程序自己改背景不算换主题。
+    assert_eq!(
+        replies(&mut t, "\x1b]11;#000000\x07\x1b[?996n"),
+        "\x1b[?997;2n"
+    );
+
+    t.advance(b"\x1b[?2031h", Instant::now());
+    // 程序设过背景：同一个主题再设一次会清掉它，生效的颜色变了，要通知。
+    t.set_palette(&light);
+    assert_eq!(replies(&mut t, ""), "\x1b[?997;2n");
+    assert_eq!(
+        replies(&mut t, "\x1b]11;?\x07"),
+        "\x1b]11;rgb:fafa/fafa/fafa\x07",
+        "换主题清掉程序设的颜色"
+    );
+    t.set_palette(&light);
+    assert_eq!(replies(&mut t, ""), "", "一模一样的调色板");
+    t.set_palette(&light2);
+    assert_eq!(replies(&mut t, ""), "\x1b[?997;2n", "明暗没变、颜色变了");
+    // 只改明暗、颜色不变也通知。
+    let mut light2_dark = light2.clone();
+    light2_dark.appearance = Appearance::Dark;
+    t.set_palette(&light2_dark);
+    assert_eq!(replies(&mut t, ""), "\x1b[?997;1n");
+    t.set_palette(&light);
+    assert_eq!(replies(&mut t, ""), "\x1b[?997;2n");
+    t.advance(b"\x1b[?2031l", Instant::now());
+    t.set_palette(&dark);
+    assert_eq!(replies(&mut t, ""), "");
+    // 不带 ? 的 996 不是这条查询。
+    assert_eq!(replies(&mut t, "\x1b[996n"), "");
+    // RIS 关掉 2031。
+    t.advance(b"\x1b[?2031h\x1bc", Instant::now());
+    t.set_palette(&light);
+    assert_eq!(replies(&mut t, ""), "");
+}
+
+#[test]
+fn notifications_and_progress() {
+    use kelp_core::{NotifySource, ProgressState};
+    let mut t = term();
+    assert_eq!(
+        events(&mut t, b"\x1b]9;4;1;40\x07"),
+        [TermEvent::Progress(ProgressState::Set(40))]
+    );
+    assert_eq!(
+        events(
+            &mut t,
+            b"\x1b]9;done; really\x07\x1b]777;notify;Claude;needs input\x07"
+        ),
+        [
+            TermEvent::Notify {
+                title: None,
+                body: "done; really".into(),
+                source: NotifySource::Osc9
+            },
+            TermEvent::Notify {
+                title: Some("Claude".into()),
+                body: "needs input".into(),
+                source: NotifySource::Osc777
+            },
+        ]
+    );
+    // 收到 OSC 7501 之后，9;4 进度忽略。
+    events(&mut t, b"\x1b]7501;state=working\x07");
+    assert!(events(&mut t, b"\x1b]9;4;1;50\x07").is_empty());
+}
+
+#[test]
+fn cwd_from_osc7() {
+    let mut t = term();
+    assert_eq!(
+        events(&mut t, b"\x1b]7;file://mac/Users/me/my%20proj\x1b\\"),
+        [TermEvent::Cwd("/Users/me/my proj".into())]
+    );
+    assert_eq!(t.cwd(), Some("/Users/me/my proj"));
+}
+
+#[test]
+fn kitty_keyboard_stack() {
+    let mut t = term();
+    assert_eq!(replies(&mut t, "\x1b[?u"), "\x1b[?0u");
+    // Claude 推 5，Codex 推 7；pop 比 push 多也要安全。
+    assert_eq!(replies(&mut t, "\x1b[>5u\x1b[>7u\x1b[?u"), "\x1b[?7u");
+    assert_eq!(replies(&mut t, "\x1b[<u\x1b[?u"), "\x1b[?5u");
+    assert_eq!(replies(&mut t, "\x1b[<1u\x1b[<u\x1b[<u\x1b[?u"), "\x1b[?0u");
+    assert_eq!(
+        replies(&mut t, "\x1b[=3;1u\x1b[=8;2u\x1b[=1;3u\x1b[?u"),
+        "\x1b[?10u"
+    );
+    // 主屏和 alt screen 各有一个栈。
+    assert_eq!(
+        replies(&mut t, "\x1b[?1049h\x1b[?u\x1b[>1u\x1b[?1049l\x1b[?u"),
+        "\x1b[?0u\x1b[?10u"
+    );
+    assert_eq!(t.modes().kitty_keyboard, 10);
+    // OSC 133;D 兜底重置。
+    assert_eq!(replies(&mut t, "\x1b]133;D;0\x07\x1b[?u"), "\x1b[?0u");
+    t.advance(b"\x1b[>3u", Instant::now());
+    t.on_child_exit();
+    assert_eq!(t.modes().kitty_keyboard, 0);
+}
+
+#[test]
+fn shift_enter_for_claude_and_codex() {
+    use kelp_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers, NamedKey};
+    let enter = |mods| KeyEvent {
+        logical: Key::Named(NamedKey::Enter),
+        unmodified: Key::Named(NamedKey::Enter),
+        base_layout: None,
+        location: KeyLocation::Standard,
+        state: KeyState::Press,
+        mods,
+        text: None,
+    };
+    let enc = |t: &Terminal, mods| {
+        let mut out = Vec::new();
+        t.encode_key(&enter(mods), &mut out);
+        String::from_utf8(out).unwrap()
+    };
+    let mut t = term();
+    // 传统模式：回车是 CR，Shift+Enter 用 CSI 27;2;13~ 区分（libghostty 的做法）。
+    assert_eq!(enc(&t, Modifiers::empty()), "\r");
+    assert_eq!(enc(&t, Modifiers::SHIFT), "\x1b[27;2;13~");
+    // Claude Code 推 kitty flags 5，Codex 推 7：Shift+Enter 都是 CSI 13;2u。
+    for push in ["\x1b[>5u", "\x1b[>7u"] {
+        t.advance(push.as_bytes(), Instant::now());
+        assert_eq!(enc(&t, Modifiers::empty()), "\r");
+        assert_eq!(enc(&t, Modifiers::SHIFT), "\x1b[13;2u");
+        t.advance(b"\x1b[<u", Instant::now());
+    }
+}
+
+fn select(
+    t: &mut Terminal,
+    a: (u16, u16),
+    b: (u16, u16),
+    kind: kelp_core::SelectionKind,
+) -> Option<String> {
+    use kelp_core::{SelectOp, ViewPoint};
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: a.0, col: a.1 },
+        kind,
+    });
+    t.select(SelectOp::Update {
+        point: ViewPoint { row: b.0, col: b.1 },
+    });
+    t.selection_text()
+}
+
+#[test]
+fn selection_text_and_kinds() {
+    use kelp_core::SelectionKind::*;
+    let mut t = term();
+    // 20 列：第一行软换行到第二行；带宽字符和组合字符。
+    t.advance(
+        "hello wörld foo-bar baz\r\n中文 e\u{301}x  \r\nlast".as_bytes(),
+        Instant::now(),
+    );
+    assert_eq!(
+        select(&mut t, (0, 0), (0, 4), Char).as_deref(),
+        Some("hello")
+    );
+    assert_eq!(
+        select(&mut t, (0, 12), (1, 2), Char).as_deref(),
+        Some("foo-bar baz"),
+        "软换行不插换行符"
+    );
+    assert_eq!(
+        select(&mut t, (2, 1), (3, 3), Char).as_deref(),
+        Some("中文 e\u{301}x\nlast"),
+        "起点在“中”的右半格上，整个字包进来；行尾空白去掉，宽字符和组合字符完整"
+    );
+    assert_eq!(
+        select(&mut t, (0, 8), (0, 8), Word).as_deref(),
+        Some("wörld")
+    );
+    assert_eq!(
+        select(&mut t, (0, 14), (0, 14), Word).as_deref(),
+        Some("foo-bar")
+    );
+    assert_eq!(
+        select(&mut t, (1, 1), (1, 1), Line).as_deref(),
+        Some("hello wörld foo-bar baz"),
+        "选行包括软换行的上一行"
+    );
+    assert_eq!(
+        select(&mut t, (0, 1), (3, 2), Block).as_deref(),
+        Some("el\naz\n中文\nas"),
+        "块选区：第 1–2 列；第 2 行的第 1 列是“中”的后半格，整个字包进来"
+    );
+}
+
+#[test]
+fn selection_follows_content_and_expires() {
+    use kelp_core::{SelectOp, SelectionKind, ViewPoint};
+    let mut t = term();
+    t.advance(b"first\r\nsecond", Instant::now());
+    assert_eq!(
+        select(&mut t, (0, 0), (0, 4), SelectionKind::Char).as_deref(),
+        Some("first")
+    );
+    // 滚动之后选区还是那几个字，视口坐标跟着上移。
+    t.advance(b"\r\n3\r\n4\r\n5\r\n6", Instant::now());
+    assert_eq!(t.selection_text().as_deref(), Some("first"));
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    assert!(snap.selection.is_none(), "选区已经滚出视口");
+    t.advance(b"\x1b[3J", Instant::now());
+    assert_eq!(t.selection_text(), None, "所在的行被清掉后选区作废");
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 4, col: 0 },
+        kind: SelectionKind::Char,
+    });
+    t.advance(b"\x1b[?1049h", Instant::now());
+    assert_eq!(t.selection_text(), None, "切屏后作废");
+}
+
+#[test]
+fn selection_span_in_snapshot() {
+    use kelp_core::{SelectionKind, SelectionSpan, ViewPoint};
+    let mut t = term();
+    t.advance(b"aaaa\r\nbbbb\r\ncccc", Instant::now());
+    select(&mut t, (2, 3), (1, 1), SelectionKind::Char);
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    assert_eq!(
+        snap.selection,
+        Some(SelectionSpan {
+            start: ViewPoint { row: 1, col: 1 },
+            end: ViewPoint { row: 2, col: 3 },
+            rectangular: false
+        })
+    );
+}
+
+#[test]
+fn viewport_stays_on_content_and_jumps_to_prompts() {
+    use kelp_core::ViewportScroll;
+    let mut t = term();
+    let mut text = String::new();
+    for i in 0..12 {
+        if i % 4 == 0 {
+            text.push_str("\x1b]133;A\x07");
+        }
+        text.push_str(&format!("line{i}\r\n"));
+    }
+    t.advance(text.as_bytes(), Instant::now());
+    let top = |t: &mut Terminal| {
+        let mut snap = RenderSnapshot::default();
+        t.snapshot(&mut snap);
+        snap.rows[0]
+            .cells
+            .iter()
+            .map(|c| c.ch)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    };
+    assert_eq!(top(&mut t), "line8");
+    t.scroll_viewport(ViewportScroll::Lines(3));
+    assert_eq!(top(&mut t), "line5");
+    // 回看时来了新输出：视口不动。
+    t.advance(b"more\r\n", Instant::now());
+    assert_eq!(top(&mut t), "line5");
+    t.scroll_viewport(ViewportScroll::PrevPrompt);
+    assert_eq!(top(&mut t), "line4");
+    t.scroll_viewport(ViewportScroll::PrevPrompt);
+    assert_eq!(top(&mut t), "line0");
+    t.scroll_viewport(ViewportScroll::NextPrompt);
+    assert_eq!(top(&mut t), "line4");
+    t.scroll_viewport(ViewportScroll::NextPrompt);
+    assert_eq!(top(&mut t), "line8");
+    t.scroll_viewport(ViewportScroll::NextPrompt);
+    t.scroll_viewport(ViewportScroll::Bottom);
+    assert_eq!(top(&mut t), "line9");
+}
+
+#[test]
+fn rep_is_capped_and_batched() {
+    let mut t = term();
+    // 5 行 × 20 列：一次最多重复 100 个。
+    let start = Instant::now();
+    let mut input = Vec::new();
+    for _ in 0..2000 {
+        input.extend_from_slice(b"a\x1b[65535b");
+    }
+    t.advance(&input, Instant::now());
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "REP 不能长时间占锁：{:?}",
+        start.elapsed()
+    );
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    assert!(
+        snap.rows
+            .iter()
+            .all(|r| r.cells.iter().all(|c| c.ch == 'a'))
+    );
+}
+
+#[test]
+fn unimplemented_modes_report_unrecognized() {
+    let mut t = term();
+    assert_eq!(replies(&mut t, "\x1b[?2027h\x1b[?2027$p"), "\x1b[?2027;0$y");
+    assert_eq!(
+        replies(&mut t, "\x1b[?1016h\x1b[?1016$p"),
+        "\x1b[?1016;1$y",
+        "SGR-Pixels 已经实现"
+    );
+}
+
+#[test]
+fn grid_size_is_capped() {
+    let mut t = Terminal::new(TermConfig {
+        size: GridSize {
+            cols: u16::MAX,
+            rows: u16::MAX,
+            cell_width_px: 1,
+            cell_height_px: 1,
+        },
+        ..config()
+    });
+    assert_eq!(
+        replies(&mut t, "\x1b[18t"),
+        format!("\x1b[8;{};{}t", super::MAX_ROWS, super::MAX_COLS)
+    );
+    t.resize(GridSize {
+        cols: 0,
+        rows: 0,
+        cell_width_px: 1,
+        cell_height_px: 1,
+    });
+    assert_eq!(replies(&mut t, "\x1b[18t"), "\x1b[8;1;2t");
+}
+
+#[test]
+fn sync_hold_covers_fresh_snapshots_and_ends_on_resize() {
+    let mut t = term();
+    let now = Instant::now();
+    t.advance(b"before\x1b[?2026hhalf-drawn", now);
+    // 新快照（source 对不上）在同步期间也不写。
+    let mut fresh = RenderSnapshot::default();
+    t.snapshot(&mut fresh);
+    assert!(fresh.sync_held);
+    assert!(fresh.rows.is_empty(), "同步期间不写入画了一半的画面");
+    // resize 结束同步，接下来的快照按新尺寸整份写入。
+    t.resize(GridSize {
+        cols: 30,
+        rows: 6,
+        cell_width_px: 9,
+        cell_height_px: 18,
+    });
+    assert_eq!(replies(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
+    t.snapshot(&mut fresh);
+    assert!(!fresh.sync_held);
+    assert_eq!((fresh.cols, fresh.rows_count), (30, 6));
+}
+
+/// 回归（M2 审查阻塞问题 1）：超长的 OSC 8 id 参数不进表；表的回收是摊还的，
+/// scrollback 里有大量不同链接时不会每来一个新链接都扫一遍所有页。
+#[test]
+fn hyperlink_table_is_bounded_and_gc_is_amortised() {
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 50 << 20,
+        ..config()
+    });
+    let id = "a".repeat(512 << 10);
+    for i in 0..20 {
+        t.advance(
+            format!("\x1b]8;id={id}{i};u\x1b\\x\x1b]8;;\x1b\\").as_bytes(),
+            Instant::now(),
+        );
+    }
+    assert_eq!(t.st.links.uri(1), None, "id 参数超过 256 字节的链接被忽略");
+    let mut b = Vec::new();
+    for i in 0..60_000 {
+        b.extend_from_slice(format!("\x1b]8;;u{i}\x1b\\x\x1b]8;;\x1b\\").as_bytes());
+        if i % 18 == 17 {
+            b.extend_from_slice(b"\r\n");
+        }
+    }
+    for c in b.chunks(65536) {
+        t.advance(c, Instant::now());
+    }
+    // 每次回收后要等表长到存活数的 2 倍：6 万个链接只回收十来次，而不是上万次。
+    assert!(
+        t.st.links.collections < 20,
+        "回收了 {} 次",
+        t.st.links.collections
+    );
+}
+
+/// 200×50、主屏里铺满约 16 MiB 仍在使用的链接（2100 行 8000 字节的 URI，再加 300 行短链接），表已满。
+fn full_link_table() -> Terminal {
+    let mut t = Terminal::new(TermConfig {
+        size: GridSize {
+            cols: 200,
+            rows: 50,
+            cell_width_px: 9,
+            cell_height_px: 18,
+        },
+        scrollback_bytes: 50 << 20,
+        ..config()
+    });
+    let big = "u".repeat(8000);
+    let row = "x".repeat(200);
+    let mut b = Vec::new();
+    for i in 0..2100 {
+        b.extend_from_slice(format!("\x1b]8;;{big}{i}\x1b\\{row}\x1b]8;;\x1b\\\r\n").as_bytes());
+    }
+    for i in 0..300 {
+        b.extend_from_slice(format!("\x1b]8;;s{i}\x1b\\{row}\x1b]8;;\x1b\\\r\n").as_bytes());
+    }
+    for c in b.chunks(65536) {
+        t.advance(c, Instant::now());
+    }
+    t
+}
+
+/// 把 `link(i)` 重复拼到约 64 KiB，连喂三块，每块的耗时都要在 `limit` 以内。
+/// 把 `unit(0)`、`unit(1)`…… 拼成一块 64 KiB 的输入，占锁时间（三块的中位数）不能超过上限。
+fn assert_chunks_fast(t: &mut Terminal, what: &str, unit: impl Fn(usize) -> String) {
+    // debug 构建慢一个数量级；release 下这些块都在几 ms 以内（没修之前是秒级）。
+    let limit = Duration::from_millis(if cfg!(debug_assertions) { 300 } else { 30 });
+    let mut b = Vec::new();
+    let mut i = 0;
+    while b.len() < 65000 {
+        b.extend_from_slice(unit(i).as_bytes());
+        i += 1;
+    }
+    // 取三块的中位数：并行跑测试时偶尔有一块被调度拖慢，不代表占锁。
+    let mut times: Vec<Duration> = (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            t.advance(&b, Instant::now());
+            start.elapsed()
+        })
+        .collect();
+    times.sort();
+    assert!(times[1] < limit, "{what}（每块 {i} 条）占锁 {times:?}");
+}
+
+/// 回归（M2 修复复查）：表里的链接都还在用、表满时，新链接不能每个都触发一次扫遍所有页的回收，
+/// 不管输入怎么构造（alt screen 里每行一次 ED 3 让修剪行数不停变化，也不行）。
+#[test]
+fn full_hyperlink_table_does_not_rescan_per_link() {
+    let mut t = full_link_table();
+    let before = t.st.links.collections;
+    assert_chunks_fast(&mut t, "主屏短链接", |i| {
+        format!("\x1b]8;;v{i}\x1b\\y\x1b]8;;\x1b\\")
+    });
+    let scans = t.st.links.collections - before;
+    assert!(scans <= 3, "回收了 {scans} 次");
+
+    let mut t = full_link_table();
+    t.advance(b"\x1b[?1049h\x1b[50;1H", Instant::now());
+    let mid = "u".repeat(2000);
+    assert_chunks_fast(&mut t, "alt 每行 ED 3", |i| {
+        format!("\n\x1b[3J\x1b]8;;v{i}\x1b\\y\x1b]8;;\x1b\\")
+    });
+    assert_chunks_fast(&mut t, "alt 每行 ED 3、2000 字节 URI", |i| {
+        format!("\n\x1b[3J\x1b]8;;{mid}{i}\x1b\\y\x1b]8;;\x1b\\")
+    });
+    assert_chunks_fast(&mut t, "alt 滚动", |i| {
+        format!("\n\x1b]8;;z{i}\x1b\\y\x1b]8;;\x1b\\")
+    });
+}
+
+/// 在第 0 行写一个链接，返回 (0, 0) 那一格的 URI（点得到就是 Some）。
+fn link_at_origin(t: &mut Terminal, uri: &str) -> Option<String> {
+    t.advance(
+        format!("\x1b[1;1H\x1b]8;;{uri}\x1b\\y\x1b]8;;\x1b\\").as_bytes(),
+        Instant::now(),
+    );
+    t.hit_test(ViewPoint { row: 0, col: 0 })
+        .hyperlink
+        .map(|l| l.uri.to_string())
+}
+
+/// 回归（M2 修复复查，审查方的 steady 探针）：表被 scrollback 里还在用的链接占满时，放弃最老的那一半
+/// 的可点性，屏幕上的新链接马上能点。
+#[test]
+fn new_links_stay_clickable_when_history_fills_the_table() {
+    let mut t = full_link_table();
+    for i in 0..50 {
+        let uri = format!("https://new/{i}");
+        assert_eq!(link_at_origin(&mut t, &uri).as_deref(), Some(uri.as_str()));
+    }
+    t.st.primary.pages.check();
+}
+
+/// 表满、要放弃旧链接的可点性时，用户往回翻着正在看的那一屏里的链接保住。
+#[test]
+fn links_in_the_scrolled_back_viewport_stay_clickable() {
+    use kelp_core::ViewportScroll;
+    let mut t = full_link_table();
+    // 视口往回翻到还有链接的地方（填表的时候最老的那些已经被放弃了）。
+    t.scroll_viewport(ViewportScroll::Top);
+    let link0 = |t: &Terminal| {
+        t.hit_test(ViewPoint { row: 0, col: 0 })
+            .hyperlink
+            .map(|l| l.uri.to_string())
+    };
+    let mut steps = 0;
+    while link0(&t).is_none() {
+        t.scroll_viewport(ViewportScroll::Lines(-50));
+        steps += 1;
+        assert!(steps < 100, "scrollback 里找不到链接");
+    }
+    let before = link0(&t);
+    // 继续输出大链接，把表再填满几轮，逼着表一次次放弃旧链接。
+    let big = "n".repeat(8000);
+    let mut b = Vec::new();
+    for i in 0..1500 {
+        b.extend_from_slice(format!("\r\n\x1b]8;;{big}{i}\x1b\\n\x1b]8;;\x1b\\").as_bytes());
+    }
+    for c in b.chunks(65536) {
+        t.advance(c, Instant::now());
+    }
+    assert_eq!(link0(&t), before, "视口里的旧链接被放弃了");
+    t.st.primary.pages.check();
+}
+
+/// 回归（M2 修复复查，审查方的 starve 探针）：链接都在屏幕上、放弃不了的时候进入退避；清屏把它们
+/// 擦掉以后，新链接很快就能重新登记（以前要再拒掉"存活数"那么多个）。
+#[test]
+fn links_register_again_soon_after_the_screen_is_cleared() {
+    let mut t = Terminal::new(TermConfig {
+        size: GridSize {
+            cols: 200,
+            rows: 50,
+            cell_width_px: 9,
+            cell_height_px: 18,
+        },
+        scrollback_bytes: 50 << 20,
+        ..config()
+    });
+    // 屏幕上 2500 个 8000 字节的链接，每个 3 格，超过 16 MiB 的表上限；没有 scrollback。
+    let big = "u".repeat(8000);
+    let mut b = Vec::new();
+    for i in 0..2500 {
+        b.extend_from_slice(format!("\x1b]8;;{big}{i}\x1b\\xyz\x1b]8;;\x1b\\").as_bytes());
+    }
+    t.advance(&b, Instant::now());
+    assert_eq!(t.history(), 0);
+    // 剩下的空间放不下一个大链接。
+    assert_eq!(
+        link_at_origin(&mut t, &format!("{big}full")),
+        None,
+        "表满了"
+    );
+    t.advance(b"\x1b[H\x1b[2J\x1b[3J", Instant::now());
+    let mut rejected = 0;
+    while link_at_origin(&mut t, &format!("{big}b{rejected}")).is_none() {
+        rejected += 1;
+        assert!(rejected < 8, "清屏之后拒了 {rejected} 个还没恢复");
+    }
+    t.st.primary.pages.check();
+}
+
+/// 回归（M2 审查问题 3）：标题和通知去掉控制字符和 bidi 字符，并限制长度。
+#[test]
+fn titles_and_notifications_are_sanitised() {
+    use kelp_core::NotifySource;
+    let mut t = term();
+    assert_eq!(
+        events(&mut t, "\x1b]9;safe\u{202e}txt.exe\u{85}\x07".as_bytes()),
+        [TermEvent::Notify {
+            title: None,
+            body: "safetxt.exe".into(),
+            source: NotifySource::Osc9
+        }]
+    );
+    let long = "标".repeat(1000);
+    let ev = events(
+        &mut t,
+        format!("\x1b]2;a\u{2066}b\u{9b}{long}\x07").as_bytes(),
+    );
+    let [TermEvent::Title(title)] = &ev[..] else {
+        panic!("{ev:?}")
+    };
+    assert!(title.starts_with("ab标") && title.len() <= 1024);
+    let ev = events(
+        &mut t,
+        "\x1b]777;notify;\u{202e}T;b\u{7f}ody\x07".as_bytes(),
+    );
+    assert_eq!(
+        ev,
+        [TermEvent::Notify {
+            title: Some("T".into()),
+            body: "body".into(),
+            source: NotifySource::Osc777
+        }]
+    );
+}
+
+// ---------------------------------------------------------------- kitty graphics
+
+fn b64(data: &[u8]) -> String {
+    crate::base64::encode(data)
+}
+
+fn apc(control: &str, payload: &[u8]) -> String {
+    format!("\x1b_G{control};{}\x1b\\", b64(payload))
+}
+
+fn snap(t: &mut Terminal) -> RenderSnapshot {
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    s
+}
+
+#[test]
+fn transmit_display_and_cursor() {
+    let mut t = term();
+    // 2×1 RGBA，传输并显示；每格 9×18 像素，2 像素宽 → 占 1 列 1 行。
+    let r = replies(
+        &mut t,
+        &format!("\x1b[2;3H{}", apc("a=T,f=32,s=2,v=1,i=5", &[1; 8])),
+    );
+    assert_eq!(r, "\x1b_Gi=5;OK\x1b\\");
+    let s = snap(&mut t);
+    assert_eq!(s.images.len(), 1);
+    let p = &s.images[0];
+    assert_eq!(
+        (p.row, p.col, p.cols, p.rows, p.size_px),
+        (1, 2, 1, 1, (2, 1))
+    );
+    assert_eq!(
+        (p.image.width, p.image.height, p.image.format),
+        (2, 1, kelp_core::ImageFormat::Rgba)
+    );
+    assert!(s.damage.images);
+    // 光标移到图片右边。
+    assert_eq!(t.cursor_state(), (3, 1, false));
+    // C=1 不移动；c/r 指定格数，size_px 按格子算。
+    replies(
+        &mut t,
+        &format!("\x1b[1;1H{}", "\x1b_Ga=p,i=5,c=4,r=2,C=1\x1b\\"),
+    );
+    assert_eq!(t.cursor_state(), (0, 0, false));
+    let s = snap(&mut t);
+    let p = s.images.iter().find(|p| p.row == 0).unwrap();
+    assert_eq!((p.cols, p.rows, p.size_px), (4, 2, (36, 36)));
+}
+
+#[test]
+fn chunked_zlib_and_png() {
+    let mut t = term();
+    // 分块传输，每块各自 base64 编码并带填充。
+    let pixels = [7u8; 3 * 4 * 2];
+    let (a, b) = pixels.split_at(10);
+    let r = replies(
+        &mut t,
+        &format!(
+            "\x1b_Ga=t,f=24,s=4,v=2,i=1,m=1;{}\x1b\\\x1b_Gm=0;{}\x1b\\",
+            b64(a),
+            b64(b)
+        ),
+    );
+    assert_eq!(r, "\x1b_Gi=1;OK\x1b\\");
+    // zlib 压缩。
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&[9u8; 4 * 3 * 3], 6);
+    assert_eq!(
+        replies(&mut t, &apc("a=t,f=32,s=3,v=3,o=z,i=2", &packed)),
+        "\x1b_Gi=2;OK\x1b\\"
+    );
+    // 解压后超出声明的尺寸：拒收。
+    let big = miniz_oxide::deflate::compress_to_vec_zlib(&[9u8; 1000], 6);
+    assert_eq!(
+        replies(&mut t, &apc("a=t,f=32,s=3,v=3,o=z,i=3", &big)),
+        "\x1b_Gi=3;EINVAL: decompression failed\x1b\\"
+    );
+    // PNG：只读文件头。
+    let mut png = vec![
+        0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 13,
+    ];
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&64u32.to_be_bytes());
+    png.extend_from_slice(&32u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        replies(&mut t, &apc("a=T,f=100,i=4", &png)),
+        "\x1b_Gi=4;OK\x1b\\"
+    );
+    let s = snap(&mut t);
+    let p = s
+        .images
+        .iter()
+        .find(|p| p.image.format == kelp_core::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(
+        (p.image.width, p.image.height, p.cols, p.rows),
+        (64, 32, 8, 2)
+    );
+    assert_eq!(&p.image.data[..], &png[..], "PNG 数据原样保存");
+}
+
+#[test]
+fn transmission_errors_and_quiet() {
+    let mut t = term();
+    let r = |t: &mut Terminal, s: &str| replies(t, s);
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=32,i=1", &[0; 4])),
+        "\x1b_Gi=1;EINVAL: dimensions required\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=32,s=2,v=2,i=1", &[0; 4])),
+        "\x1b_Gi=1;EINVAL: invalid data\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=32,s=1,v=1,i=1", &[0; 8])),
+        "\x1b_Gi=1;EINVAL: invalid data\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=77,s=1,v=1,i=1", &[0; 4])),
+        "\x1b_Gi=1;EINVAL: unsupported format\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=100,i=1", b"not a png")),
+        "\x1b_Gi=1;EINVAL: invalid data\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=32,s=20000,v=1,i=1", &[])),
+        "\x1b_Gi=1;EINVAL: dimensions too large\x1b\\"
+    );
+    // 读本地文件、共享内存默认拒绝。
+    assert_eq!(
+        r(&mut t, &apc("a=t,t=f,f=100,i=1", b"/etc/passwd")),
+        "\x1b_Gi=1;EINVAL: unsupported medium\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, &apc("a=t,t=s,f=100,i=1", b"/shm")),
+        "\x1b_Gi=1;EINVAL: unsupported medium\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, "\x1b_Ga=p,i=99\x1b\\"),
+        "\x1b_Gi=99;ENOENT: image not found\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, "\x1b_Ga=t,i=1,I=2\x1b\\"),
+        "\x1b_Gi=1,I=2;EINVAL: image ID and number are mutually exclusive\x1b\\"
+    );
+    // q=1 只报错，q=2 什么都不报；没有 i、I 时不应答。
+    assert_eq!(r(&mut t, &apc("a=t,f=32,s=1,v=1,i=1,q=1", &[0; 4])), "");
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=32,i=1,q=1", &[0; 4])),
+        "\x1b_Gi=1;EINVAL: dimensions required\x1b\\"
+    );
+    assert_eq!(r(&mut t, &apc("a=t,f=32,i=1,q=2", &[0; 4])), "");
+    assert_eq!(r(&mut t, &apc("a=t,f=32,s=1,v=1", &[0; 4])), "");
+    // 坏的控制数据、不认识的 action、别的 APC：都不 panic、不应答。
+    assert_eq!(r(&mut t, "\x1b_Gi=x\x1b\\\x1b_Xjunk\x1b\\\x1b_G\x1b\\"), "");
+    assert_eq!(r(&mut t, "\x1b_Ga=Q,i=1\x1b\\"), "");
+}
+
+#[test]
+fn image_numbers_get_lowest_free_ids() {
+    let mut t = term();
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=2,q=2", &[0; 4]));
+    // 只给 I 时取最小的空闲 id（和 kitty、libghostty 一样）；只给 i 也没有时才用隐式 id。
+    let r = replies(&mut t, &apc("a=t,f=32,s=1,v=1,I=13", &[0; 4]));
+    assert_eq!(r, "\x1b_Gi=1,I=13;OK\x1b\\");
+    let r = replies(&mut t, &apc("a=t,f=32,s=1,v=1,I=13", &[0; 4]));
+    assert_eq!(r, "\x1b_Gi=3,I=13;OK\x1b\\");
+    // 按号码显示取最新的一张。
+    assert_eq!(
+        replies(&mut t, "\x1b_Ga=p,I=13\x1b\\"),
+        "\x1b_Gi=3,I=13;OK\x1b\\"
+    );
+}
+
+#[test]
+fn placements_follow_scrolling_and_get_deleted() {
+    let mut t = term();
+    // 1×40 像素，每格 18 像素高 → 占 3 行，滚出去两行后还剩一行可见。
+    replies(&mut t, &apc("a=t,f=32,s=1,v=40,i=1,q=2", &[0; 160]));
+    replies(&mut t, "\x1b[2;1H\x1b_Ga=p,i=1,p=7,q=2\x1b\\");
+    let first = snap(&mut t).images[0].row;
+    assert_eq!(first, 1);
+    // 滚两行：摆放跟着上移，damage.images 置位。
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    s.damage.clear();
+    t.advance(b"\x1b[5;1H\n\n", Instant::now());
+    t.snapshot(&mut s);
+    assert!(s.damage.images);
+    assert_eq!(s.images[0].row, -1);
+    // 同一个 (i, p) 再摆一次是替换，不是新增。
+    replies(&mut t, "\x1b[1;1H\x1b_Ga=p,i=1,p=7,q=2\x1b\\");
+    assert_eq!(snap(&mut t).images.len(), 1);
+    // 按光标所在格删。
+    replies(&mut t, "\x1b[1;1H\x1b_Ga=d,d=c\x1b\\");
+    assert!(snap(&mut t).images.is_empty());
+    // d=I 连图片数据一起删。
+    replies(&mut t, "\x1b_Ga=p,i=1,q=2\x1b\\");
+    replies(&mut t, "\x1b_Ga=d,d=I,i=1\x1b\\");
+    assert!(snap(&mut t).images.is_empty());
+    assert_eq!(t.st.graphics.image_count(), 0);
+    // ED 2 清掉屏幕上的摆放，再删掉没有摆放的图片；只有虚拟摆放的图片保留。
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=1,q=2", &[0; 4]));
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=2,q=2", &[0; 4]));
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=3,q=2", &[0; 4]));
+    replies(
+        &mut t,
+        "\x1b_Ga=p,i=1,q=2\x1b\\\x1b_Ga=p,U=1,i=3,q=2\x1b\\\x1b[2J",
+    );
+    assert!(snap(&mut t).images.is_empty());
+    assert_eq!(t.st.graphics.image_count(), 1);
+}
+
+/// 同一个 id 重传替换图片，旧图的摆放按协议一起删掉。
+#[test]
+fn retransmit_drops_placements() {
+    let mut t = term();
+    let tx = apc("a=t,f=32,s=1,v=1,i=1,q=2", &[0; 4]);
+    replies(&mut t, &format!("{tx}\x1b_Ga=p,i=1,q=2\x1b\\"));
+    assert_eq!(snap(&mut t).images.len(), 1);
+    replies(&mut t, &tx);
+    assert!(snap(&mut t).images.is_empty());
+    assert_eq!(t.st.graphics.image_count(), 1);
+}
+
+#[test]
+fn delete_variants() {
+    let mut t = term();
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=1,q=2", &[0; 4]));
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=2,q=2", &[0; 4]));
+    let place = |t: &mut Terminal, at: &str, extra: &str| {
+        replies(t, &format!("{at}\x1b_Ga=p,q=2,C=1,{extra}\x1b\\"));
+    };
+    let count = |t: &mut Terminal| snap(t).images.len();
+    place(&mut t, "\x1b[1;1H", "i=1,z=5");
+    place(&mut t, "\x1b[2;4H", "i=1,z=-3");
+    place(&mut t, "\x1b[3;6H", "i=2");
+    assert_eq!(count(&mut t), 3);
+    replies(&mut t, "\x1b_Ga=d,d=z,z=-3\x1b\\");
+    assert_eq!(count(&mut t), 2);
+    replies(&mut t, "\x1b_Ga=d,d=x,x=6\x1b\\");
+    assert_eq!(count(&mut t), 1);
+    place(&mut t, "\x1b[4;1H", "i=2");
+    replies(&mut t, "\x1b_Ga=d,d=y,y=4\x1b\\");
+    assert_eq!(count(&mut t), 1);
+    replies(&mut t, "\x1b_Ga=d,d=p,x=1,y=1\x1b\\");
+    assert_eq!(count(&mut t), 0);
+    place(&mut t, "\x1b[1;1H", "i=1");
+    place(&mut t, "\x1b[1;5H", "i=2");
+    replies(&mut t, "\x1b_Ga=d,d=r,x=2,y=2\x1b\\");
+    assert_eq!(count(&mut t), 1);
+    replies(&mut t, "\x1b_Ga=d\x1b\\");
+    assert_eq!(count(&mut t), 0);
+    assert_eq!(t.st.graphics.image_count(), 2, "小写只删摆放");
+    replies(&mut t, "\x1b_Ga=d,d=A\x1b\\");
+    assert_eq!(t.st.graphics.image_count(), 0);
+}
+
+#[test]
+fn scrollback_pruning_removes_placements() {
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 1,
+        ..config()
+    });
+    replies(&mut t, &apc("a=T,f=32,s=1,v=1,i=1,q=2,C=1", &[0; 4]));
+    assert_eq!(t.st.graphics.placement_count(), 1);
+    // 滚动很多行，锚点所在的行被修剪掉。
+    let lines = "x\r\n".repeat(5000);
+    t.advance(lines.as_bytes(), Instant::now());
+    snap(&mut t);
+    assert_eq!(t.st.graphics.placement_count(), 0);
+}
+
+/// RIS 之后，被修剪掉的行上的摆放照样删掉。复查发现：dfd817c 记下"上次修剪到哪一行"来跳过重复修剪，
+/// RIS 时图片表是空的就不重置它，RIS 后行号从头开始，修剪一直提前返回，留下锚点已经不在的死摆放。
+#[test]
+fn pruning_after_ris_removes_placements() {
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 4096,
+        ..config()
+    });
+    let lines = |n: usize| (0..n).map(|i| format!("line {i}\r\n")).collect::<String>();
+    let query = apc("a=q,i=1,f=32,s=1,v=1", &[0; 4]);
+    t.advance(lines(5000).as_bytes(), Instant::now());
+    // 任意一条图片命令都会先修剪。
+    replies(&mut t, &query);
+    t.advance(b"\x1bc", Instant::now());
+    replies(&mut t, &apc("a=T,f=32,s=1,v=1,i=5,q=2,C=1", &[0; 4]));
+    assert_eq!(t.st.graphics.placement_count(), 1);
+    t.advance(lines(4500).as_bytes(), Instant::now());
+    replies(&mut t, &query);
+    assert_eq!(
+        t.st.graphics.placement_count(),
+        0,
+        "锚点所在的行已经被修剪掉"
+    );
+}
+
+/// 回归（M2 复查）：图片和摆放都在上限时，清屏、清 scrollback、各种删除和反复摆放，每块 64 KiB 的
+/// 占锁都不能随摆放数增长。原先每条命令都扫全部摆放和图片，在上限下一块要 0.2–5 s。
+#[test]
+fn graphics_commands_at_the_caps_stay_fast() {
+    // 4096 张 1×1 的图，每张摆两次（C=1，都在左上角）。
+    let fill = |t: &mut Terminal, virt: bool| {
+        let u = if virt { ",U=1" } else { "" };
+        for i in 1..=4096 {
+            replies(
+                t,
+                &apc(&format!("a=T,f=32,s=1,v=1,i={i},C=1,q=2{u}"), &[0; 4]),
+            );
+            replies(t, &format!("\x1b_Ga=p,i={i},p=2,C=1,q=2{u}\x1b\\"));
+        }
+        assert_eq!(t.st.graphics.placement_count(), 8192);
+    };
+    let fixed = |s: &'static str| move |_| s.to_string();
+
+    // 虚拟摆放：清屏、清 scrollback、删除都删不掉它们，每条命令都得在不扫全表的前提下判断出来。
+    let mut t = term();
+    fill(&mut t, true);
+    assert_chunks_fast(&mut t, "ED 2", fixed("\x1b[2J"));
+    assert_chunks_fast(&mut t, "换行加 ED 3", fixed("\n\x1b[3J"));
+    assert_chunks_fast(&mut t, "d=a", fixed("\x1b_Ga=d,d=a,q=2\x1b\\"));
+    assert_chunks_fast(&mut t, "d=p", fixed("\x1b_Ga=d,d=p,x=1,y=1,q=2\x1b\\"));
+    assert_chunks_fast(&mut t, "d=Z", fixed("\x1b_Ga=d,d=Z,z=5,q=2\x1b\\"));
+    assert_eq!(t.st.graphics.placement_count(), 8192);
+
+    // 直接摆放都在左上角：在 alt screen 里清屏不能去看主屏的摆放；按位置在别处删，每条都删不掉。
+    let mut t = term();
+    fill(&mut t, false);
+    t.advance(b"\x1b[?1049h", Instant::now());
+    assert_chunks_fast(&mut t, "alt 里 ED 2", fixed("\x1b[2J"));
+    t.advance(b"\x1b[?1049l\x1b[3;10H", Instant::now());
+    // 按位置删是二维查询，每条都扫一遍当前屏幕的紧凑数组：release 下 8192 个摆放每块 3–10 ms，
+    // debug 构建慢近百倍，所以只在 release 下量。
+    if !cfg!(debug_assertions) {
+        assert_chunks_fast(&mut t, "d=c", fixed("\x1b_Ga=d,d=c,q=2\x1b\\"));
+        assert_chunks_fast(&mut t, "d=q", fixed("\x1b_Ga=d,d=q,x=9,y=3,z=1,q=2\x1b\\"));
+        assert_chunks_fast(&mut t, "d=y", fixed("\x1b_Ga=d,d=y,y=3,q=2\x1b\\"));
+    }
+    assert_chunks_fast(
+        &mut t,
+        "d=R",
+        fixed("\x1b_Ga=d,d=R,x=9000,y=9999,q=2\x1b\\"),
+    );
+    assert_eq!(t.st.graphics.placement_count(), 8192);
+    // 同一张图带不同的 p 反复摆放（摆放数一直在上限，每次都要淘汰最早的）。
+    assert_chunks_fast(&mut t, "不同 p 反复摆放", |i| {
+        format!("\x1b_Ga=p,i=1,p={},C=1,q=2\x1b\\", i + 10)
+    });
+    assert_eq!(t.st.graphics.placement_count(), 8192);
+    // 最后清屏，摆放连同没有摆放的图片一起删掉。
+    t.advance(b"\x1b[2J", Instant::now());
+    assert_eq!(t.st.graphics.placement_count(), 0);
+    assert_eq!(t.st.graphics.image_count(), 0);
+}
+
+#[test]
+fn unicode_placeholders() {
+    use kelp_core::CellFlags;
+    let mut t = term();
+    // 40×18 的图做成虚拟摆放：4 列 × 1 行。
+    replies(
+        &mut t,
+        &apc("a=t,f=32,s=40,v=18,i=42,q=2", &[0; 40 * 18 * 4]),
+    );
+    replies(&mut t, "\x1b_Ga=p,U=1,i=42,c=4,r=1,q=2\x1b\\");
+    assert!(snap(&mut t).images.is_empty(), "虚拟摆放本身不显示");
+    // 前景色 42（256 色）就是图片 id；第一格带行列变音符，后面三格靠推断。
+    let row0 = '\u{0305}';
+    let ph = "\u{10EEEE}";
+    t.advance(
+        format!("\x1b[38;5;42m{ph}{row0}{row0}{ph}{ph}{ph}\x1b[m").as_bytes(),
+        Instant::now(),
+    );
+    let s = snap(&mut t);
+    assert_eq!(s.images.len(), 1, "四格连成一段");
+    let p = &s.images[0];
+    assert_eq!(
+        (p.row, p.col, p.cols, p.size_px, p.src.width),
+        (0, 0, 4, (36, 16), 40)
+    );
+    assert!(
+        s.rows[0].cells[..4]
+            .iter()
+            .all(|c| c.flags.contains(CellFlags::IMAGE_PLACEHOLDER))
+    );
+    assert!(
+        !s.rows[0].cells[4]
+            .flags
+            .contains(CellFlags::IMAGE_PLACEHOLDER)
+    );
+}
+
+#[test]
+fn limits_evict_and_cap() {
+    use kelp_core::ImagePolicy;
+    let mut t = term();
+    t.set_image_policy(ImagePolicy {
+        max_total_bytes: 100,
+        max_dimension: 50,
+        ..ImagePolicy::default()
+    });
+    // 每张 64 字节：第二张进来时淘汰第一张。
+    replies(&mut t, &apc("a=t,f=32,s=4,v=4,i=1,q=2", &[0; 64]));
+    replies(&mut t, &apc("a=t,f=32,s=4,v=4,i=2,q=2", &[0; 64]));
+    assert_eq!(t.st.graphics.image_count(), 1);
+    assert_eq!(
+        replies(&mut t, "\x1b_Ga=p,i=1\x1b\\"),
+        "\x1b_Gi=1;ENOENT: image not found\x1b\\"
+    );
+    // 单张超过总上限。
+    assert_eq!(
+        replies(&mut t, &apc("a=t,f=32,s=6,v=6,i=3", &[0; 144])),
+        "\x1b_Gi=3;EFBIG: image too large\x1b\\"
+    );
+    // 分块传输的累计大小在中途就截住。
+    let chunk = format!("\x1b_Gm=1;{}\x1b\\", b64(&[0; 60]));
+    let r = replies(
+        &mut t,
+        &format!(
+            "\x1b_Ga=t,f=32,s=10,v=10,i=4,m=1;\x1b\\{}",
+            chunk.repeat(10)
+        ),
+    );
+    assert_eq!(r, "\x1b_Gi=4;EFBIG: image too large\x1b\\");
+    // 同时进行的分块传输最多 4 个，多出来的挤掉最老的。
+    for i in 10..20 {
+        replies(&mut t, &format!("\x1b_Ga=t,f=32,s=1,v=1,i={i},m=1;\x1b\\"));
+    }
+    assert_eq!(
+        replies(&mut t, &format!("\x1b_Gi=10,m=0;{}\x1b\\", b64(&[0; 4]))),
+        "\x1b_Gi=10;EINVAL: dimensions required\x1b\\",
+        "被挤掉的传输：最后一块当成一条新的、没有宽高的传输"
+    );
+    assert_eq!(
+        replies(&mut t, &format!("\x1b_Gi=19,m=0;{}\x1b\\", b64(&[0; 4]))),
+        "\x1b_Gi=19;OK\x1b\\"
+    );
+    // 关掉图片功能后什么都不做。
+    t.set_image_policy(ImagePolicy {
+        enabled: false,
+        ..ImagePolicy::default()
+    });
+    assert_eq!(replies(&mut t, &apc("a=q,f=24,s=1,v=1,i=31", b"AAA")), "");
+}
+
+/// 回归（M2 审查问题 6）：端点落在宽字符右半格上不丢字；选区跟着 IL、DL、局部滚动走。
+#[test]
+fn selection_wide_edges_and_region_scrolls() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let sel = |input: &str, a: (u16, u16), b: (u16, u16), kind, extra: &str| {
+        let mut t = term();
+        t.advance(input.as_bytes(), Instant::now());
+        t.select(SelectOp::Start {
+            point: ViewPoint { row: a.0, col: a.1 },
+            kind,
+        });
+        t.select(SelectOp::Update {
+            point: ViewPoint { row: b.0, col: b.1 },
+        });
+        t.advance(extra.as_bytes(), Instant::now());
+        t.selection_text()
+    };
+    use SelectionKind::*;
+    assert_eq!(
+        sel("a中b", (0, 2), (0, 3), Char, "").as_deref(),
+        Some("中b")
+    );
+    assert_eq!(sel("a中b", (0, 1), (0, 1), Char, "").as_deref(), Some("中"));
+    assert_eq!(
+        sel("a中b", (0, 0), (0, 1), Char, "").as_deref(),
+        Some("a中")
+    );
+    assert_eq!(
+        sel("a中b", (0, 2), (0, 2), Word, "").as_deref(),
+        Some("a中b")
+    );
+    assert_eq!(
+        sel("a中b\r\nx中y", (0, 2), (1, 2), Block, "").as_deref(),
+        Some("中\n中")
+    );
+    let rows = "1\r\n2\r\n3\r\n4\r\n5";
+    // 滚动区是第 1–4 行（不含第 5 行），内容上移一行：选中的 "2" 跟着到第 0 行。
+    assert_eq!(
+        sel(rows, (1, 0), (1, 0), Line, "\x1b[1;4r\x1b[4;1H\n").as_deref(),
+        Some("2")
+    );
+    // 再多滚一行就移出了滚动区，选区作废。
+    assert_eq!(
+        sel(rows, (1, 0), (1, 0), Line, "\x1b[1;4r\x1b[4;1H\n\n"),
+        None
+    );
+    // IL 在 "2" 上面插一行：选区跟着下移。
+    assert_eq!(
+        sel(rows, (1, 0), (1, 0), Line, "\x1b[2;1H\x1b[L").as_deref(),
+        Some("2")
+    );
+    // DL 删掉 "2" 上面一行：选区跟着上移。
+    assert_eq!(
+        sel(rows, (2, 0), (2, 0), Line, "\x1b[2;1H\x1b[M").as_deref(),
+        Some("3")
+    );
+    // DL 删掉的正是选中的行：被推出滚动区，作废。
+    assert_eq!(sel(rows, (4, 0), (4, 0), Line, "\x1b[1;1H\x1b[5M"), None);
+    // 选区只有一头在动的那一段里：作废。
+    assert_eq!(sel(rows, (0, 0), (3, 0), Line, "\x1b[3;1H\x1b[L"), None);
+    // 动的那一段和选区不相交：不受影响。
+    assert_eq!(
+        sel(rows, (0, 0), (1, 0), Line, "\x1b[4;1H\x1b[L").as_deref(),
+        Some("1\n2")
+    );
+}
+
+/// 回归（M2 审查，kitty graphics）：持续发 1×1 的小图（每张 4 字节，字节上限拦不住），每批 64 KiB 的
+/// 占锁时间不能随图片数增长；图片和摆放的个数也有上限。
+#[test]
+fn many_tiny_images_stay_fast() {
+    let mut t = term();
+    let one = apc("a=T,f=32,s=1,v=1,q=2", &[0; 4]);
+    let mut batch = String::new();
+    while batch.len() < 65000 {
+        batch += &one;
+    }
+    let per_batch = batch.matches("\x1b_G").count();
+    let limit = Duration::from_millis(if cfg!(debug_assertions) { 300 } else { 30 });
+    let mut sent = 0;
+    let mut times = Vec::new();
+    while sent < 100_000 {
+        let start = Instant::now();
+        t.advance(batch.as_bytes(), Instant::now());
+        times.push(start.elapsed());
+        sent += per_batch;
+    }
+    // 用中位数：并行跑测试时偶尔有一批被调度拖慢。看两件事：后面的批（图片已经很多）不超过上限，
+    // 也不比开头的批慢很多（原先是 O(n²)：开头几 ms，后面上秒）。
+    let median = |v: &[Duration]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v[v.len() / 2]
+    };
+    let (early, late) = (median(&times[1..11]), median(&times[times.len() - 10..]));
+    assert!(
+        late < limit,
+        "发了 {sent} 张，最后 10 批的中位数占锁 {late:?}"
+    );
+    assert!(
+        late < early * 4 + Duration::from_millis(2),
+        "占锁随图片数增长：开头 {early:?}，最后 {late:?}"
+    );
+    assert!(t.st.graphics.image_count() <= 4096);
+    assert!(t.st.graphics.placement_count() <= 8192);
+    // 按号码、按 id 找图和最小空闲 id 在淘汰之后仍然对。
+    let r = replies(&mut t, &apc("a=t,f=32,s=1,v=1,I=5", &[0; 4]));
+    assert!(r.starts_with("\x1b_Gi="), "{r:?}");
+    assert_eq!(replies(&mut t, "\x1b_Ga=p,I=5,C=1\x1b\\"), r);
+}
+
+/// 回归（M2 审查，kitty graphics）：进行中的分块传输合起来也受总上限约束，几个并发传输不能各攒一份。
+#[test]
+fn in_flight_chunks_share_the_byte_limit() {
+    use kelp_core::ImagePolicy;
+    let mut t = term();
+    t.set_image_policy(ImagePolicy {
+        max_total_bytes: 3000,
+        ..ImagePolicy::default()
+    });
+    let text = "A".repeat(3000);
+    for i in 1..=4 {
+        replies(
+            &mut t,
+            &format!("\x1b_Ga=t,f=32,s=25,v=30,i={i},m=1,q=2;{text}\x1b\\"),
+        );
+        let (in_flight, limit) = t.st.graphics.in_flight_text();
+        assert!(in_flight <= limit, "{in_flight} > {limit}");
+    }
+    // 还在的那个传输继续收、收完能用。
+    let rest = "A".repeat(1000);
+    let r = replies(&mut t, &format!("\x1b_Gi=4,m=0;{rest}\x1b\\"));
+    assert_eq!(r, "", "q=2");
+    assert_eq!(t.st.graphics.image_count(), 1);
 }

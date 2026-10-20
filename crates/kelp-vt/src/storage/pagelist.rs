@@ -23,6 +23,8 @@ pub(crate) struct PageList {
     /// 每页离开末尾时记下的字节数，和 `pages` 一一对应（最后一页是 0）。
     accounted: VecDeque<usize>,
     total_rows: usize,
+    /// 从最老的一端丢掉过的行数。行的稳定编号 = `pruned` + 从最老一行起的下标，选区靠它跟着内容走。
+    pruned: u64,
     next_serial: u64,
 }
 
@@ -44,6 +46,7 @@ impl PageList {
             history_bytes: 0,
             accounted: VecDeque::new(),
             total_rows: 0,
+            pruned: 0,
             next_serial: 1,
         };
         let mut page = list.alloc_page();
@@ -58,6 +61,16 @@ impl PageList {
 
     pub(crate) fn cols(&self) -> u16 {
         self.cols
+    }
+
+    /// 最老一行的稳定编号。
+    pub(crate) fn first_stable(&self) -> u64 {
+        self.pruned
+    }
+
+    /// 从最老一行起第 `i` 行。
+    pub(crate) fn row(&self, i: usize) -> Option<(&Page, &Row)> {
+        self.rows_from(i).next()
     }
 
     /// scrollback 里的行数（不含活动区）。
@@ -124,6 +137,7 @@ impl PageList {
             let page = self.pages.pop_front().unwrap();
             self.history_bytes -= self.accounted.pop_front().unwrap();
             self.total_rows -= page.rows.len();
+            self.pruned += page.rows.len() as u64;
             if self.pool.len() < POOL_MAX {
                 self.pool.push(page);
             }
@@ -141,6 +155,7 @@ impl PageList {
                     tail.truncate(n - 1);
                 }
                 self.total_rows -= base;
+                self.pruned += base as u64;
             }
         }
     }
@@ -151,6 +166,7 @@ impl PageList {
             let page = self.pages.pop_front().unwrap();
             self.accounted.pop_front();
             self.total_rows -= page.rows.len();
+            self.pruned += page.rows.len() as u64;
         }
         self.history_bytes = 0;
         let base = self.active_base();
@@ -164,7 +180,45 @@ impl PageList {
                 tail.truncate(n - 1);
             }
             self.total_rows -= base;
+            self.pruned += base as u64;
         }
+    }
+
+    /// 从最老的一页起去掉超链接，直到去掉了至少 `target` 个带链接的格子。最后一页（活动区所在的页）
+    /// 不动，含第 `keep_from` 行（从最老一行起数）及之后的页也不动：用户往回翻时正在看的视口里的链接
+    /// 也保住。返回实际去掉的个数。
+    pub(crate) fn drop_oldest_links(&mut self, target: usize, keep_from: usize) -> usize {
+        let mut dropped = 0;
+        let mut first_row = 0;
+        let n = self.pages.len();
+        for page in self.pages.iter_mut().take(n.saturating_sub(1)) {
+            let rows = page.rows.len();
+            if dropped >= target || first_row + rows > keep_from {
+                break;
+            }
+            dropped += page.drop_links();
+            first_row += rows;
+        }
+        dropped
+    }
+
+    /// scrollback 里（最后一页以外）带超链接的格子数。
+    pub(crate) fn history_link_cells(&self) -> usize {
+        let n = self.pages.len();
+        self.pages
+            .iter()
+            .take(n.saturating_sub(1))
+            .map(Page::link_cells)
+            .sum()
+    }
+
+    /// 带超链接的格子数（每页旁表的大小相加，代价和页数成正比）。
+    pub(crate) fn link_cells(&self) -> usize {
+        self.pages.iter().map(Page::link_cells).sum()
+    }
+
+    pub(crate) fn for_each_page(&self, mut f: impl FnMut(&Page)) {
+        self.pages.iter().for_each(&mut f);
     }
 
     /// 按从老到新的顺序，从第 `start` 行（0 是最老的 scrollback 行）开始迭代。
@@ -233,6 +287,7 @@ impl PageList {
             history_bytes: 0,
             accounted: VecDeque::new(),
             total_rows: 0,
+            pruned: self.pruned,
             next_serial: self.next_serial,
         };
         let mut page = next.alloc_page();

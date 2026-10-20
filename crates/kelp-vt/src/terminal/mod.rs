@@ -3,9 +3,15 @@
 //! 解析器和状态分开放：`Parser::advance(&mut State, bytes)`，`State` 实现 `Perform`。
 
 mod dispatch;
+mod keys;
+mod links;
+mod mouse;
 mod ops;
+mod osc;
 mod screen;
+mod selection;
 mod snapshot;
+mod status;
 #[cfg(test)]
 mod tests;
 
@@ -13,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use kelp_core::{
     ClipboardKind, CursorShape, GridSize, HitInfo, Identity, KeyEvent, Modes, MouseEvent,
-    MouseTracking, NamedKey, Palette, ProgramStatus, RenderSnapshot, SelectOp, TermConfig,
-    TermEvent, TerminalCore, ViewPoint, ViewportScroll,
+    MouseTracking, Palette, ProgramStatus, RenderSnapshot, SelectOp, TermConfig, TermEvent,
+    TerminalCore, ViewPoint, ViewportScroll,
 };
 
 use crate::modes::{Mode, ModeSet};
@@ -56,6 +62,29 @@ pub(crate) struct State {
     scrollback_bytes: usize,
     /// REP 重复的字符。
     preceding: Option<char>,
+    links: links::Links,
+    status: status::StatusStore,
+    /// 收到过 OSC 7501：之后忽略 OSC 9;4 进度（规范要求 7501 优先）。
+    status_seen: bool,
+    clipboard: kelp_core::ClipboardPolicy,
+    /// 还没应答的 OSC 52 读取请求（剪贴板种类、请求用的终止符），按到达顺序。
+    /// app 的 `reply_clipboard` 只应答其中最早的同种请求；没有请求时不应答，
+    /// 免得把剪贴板内容塞给没问过的程序。
+    clipboard_reads: Vec<(ClipboardKind, &'static [u8])>,
+    /// xterm modifyOtherKeys 的级别（0、1、2）。
+    modify_other_keys: u8,
+    /// DECKPAM（ESC =）：小键盘发应用模式序列。
+    keypad_app: bool,
+    /// 鼠标上报的坐标格式：最后打开的那个生效。
+    mouse_format: mouse::Format,
+    /// 收到过 OSC 133，hit_test 才报告语义区。
+    semantic_seen: bool,
+    selection: Option<selection::Selection>,
+    /// kitty graphics：图片仓库和摆放（两个屏幕共用一个仓库，摆放各自标明屏幕）。
+    graphics: crate::graphics::Graphics,
+    /// 正在收的 APC（kitty graphics 的 `G...`）；超过上限后不再收，结束时整条丢弃。
+    apc: Option<Vec<u8>>,
+    apc_overflow: bool,
 }
 
 impl State {
@@ -87,6 +116,15 @@ impl State {
     }
 }
 
+/// 网格尺寸的上限。8K 屏、很小的字号大约是 1900 列；再大没有意义，只会让一页的分配失控
+/// （65535×65535 要约 34 GB）。
+pub const MAX_COLS: u16 = 2048;
+pub const MAX_ROWS: u16 = 1024;
+
+fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(2, MAX_COLS), rows.clamp(1, MAX_ROWS))
+}
+
 fn default_tabs(cols: u16) -> Vec<bool> {
     (0..cols).map(|i| i > 0 && i % 8 == 0).collect()
 }
@@ -103,7 +141,7 @@ pub struct Terminal {
 impl Terminal {
     pub fn new(config: TermConfig) -> Terminal {
         let GridSize { cols, rows, .. } = config.size;
-        let (cols, rows) = (cols.max(2), rows.max(1));
+        let (cols, rows) = clamp_size(cols, rows);
         let mut parser = Parser::new();
         // OSC 52 的 base64 比原文大 4/3，再留一点给前缀。
         parser.set_osc_limit(
@@ -141,8 +179,27 @@ impl Terminal {
                 viewport_offset: 0,
                 scrollback_bytes: config.scrollback_bytes,
                 preceding: None,
+                links: Default::default(),
+                status: Default::default(),
+                status_seen: false,
+                clipboard: config.clipboard,
+                clipboard_reads: Vec::new(),
+                modify_other_keys: 0,
+                keypad_app: false,
+                mouse_format: mouse::Format::X10,
+                semantic_seen: false,
+                selection: None,
+                graphics: Default::default(),
+                apc: None,
+                apc_overflow: false,
             },
         }
+    }
+
+    /// 粘贴的内容会不会被当成命令执行（含换行、回车，或者 bracketed paste 的结束标记）。
+    /// 不安全时 app 应该先请用户确认。和终端当前模式无关，偏保守（libghostty 的规则）。
+    pub fn paste_is_safe(text: &str) -> bool {
+        !text.contains(['\n', '\r']) && !text.contains("\x1b[201~")
     }
 
     /// 光标的完整状态，差分测试用（快照里没有 pending wrap）。
@@ -166,6 +223,35 @@ impl Terminal {
 
     pub fn cursor_visible(&self) -> bool {
         self.st.modes.get(Mode::CursorVisible)
+    }
+
+    /// kitty graphics 的图片仓库，差分测试用。
+    #[doc(hidden)]
+    pub fn kitty_images(&self) -> Vec<crate::KittyImageInfo> {
+        self.st.graphics.image_infos()
+    }
+
+    /// 当前屏幕上的 kitty 摆放（不含 Unicode placeholder 换算出的），差分测试用。视口按没有滚动算。
+    #[doc(hidden)]
+    pub fn kitty_placements(&self) -> Vec<crate::KittyPlacementInfo> {
+        let pages = &self.st.screen().pages;
+        let top = pages.first_stable() + pages.history() as u64;
+        self.st
+            .graphics
+            .placement_infos(self.st.alt_active, top, self.st.cell_px)
+    }
+}
+
+impl Terminal {
+    fn key_modes(&self) -> keys::KeyModes {
+        let m = self.st.modes;
+        keys::KeyModes {
+            kitty: self.st.screen().kitty.flags,
+            cursor_app: m.get(Mode::CursorKeys),
+            keypad_app: self.st.keypad_app,
+            newline: m.get(Mode::Newline),
+            modify_other_keys: self.st.modify_other_keys,
+        }
     }
 }
 
@@ -205,25 +291,41 @@ impl TerminalCore for Terminal {
     }
 
     fn on_child_exit(&mut self) {
-        // M2：OSC 7501 记录和 kitty 键盘栈的兜底清理。
+        for change in self.st.status.end_of_program() {
+            self.st.events.push(TermEvent::ProgramStatus(change));
+        }
+        self.st.reset_keyboard_modes();
     }
 
     fn resize(&mut self, size: GridSize) {
-        let (cols, rows) = (size.cols.max(2), size.rows.max(1));
+        let (cols, rows) = clamp_size(size.cols, size.rows);
         self.st.cell_px = (size.cell_width_px, size.cell_height_px);
         if (cols, rows) == (self.st.cols, self.st.rows) {
             return;
         }
         let st = &mut self.st;
+        // resize 结束同步更新（libghostty 的 ghostty_terminal_resize 也这样做）：程序收到
+        // SIGWINCH 后会整屏重画，旧的同步块没有意义了，而渲染端需要新尺寸的内容。
+        st.sync_since = None;
+        st.modes.set(Mode::SyncOutput, false);
+        let cols_changed = cols != st.cols;
         for screen in [&mut st.primary, &mut st.alt] {
             let shift = screen.pages.resize(cols, rows, screen.cursor.y);
+            let moved = |y: u16| (y as i32 + shift).clamp(0, rows as i32 - 1) as u16;
             let c = &mut screen.cursor;
-            c.y = (c.y as i32 + shift).clamp(0, rows as i32 - 1) as u16;
+            c.y = moved(c.y);
             c.x = c.x.min(cols - 1);
-            c.pending_wrap = false;
+            // 列数不变时 pending wrap 还成立；列数变了光标已不在行尾（M3 的 reflow 再细化）。
+            if cols_changed {
+                c.pending_wrap = false;
+            }
+            // 保存的光标跟着内容一起平移。
             if let Some(saved) = &mut screen.saved {
+                saved.cursor.y = moved(saved.cursor.y);
                 saved.cursor.x = saved.cursor.x.min(cols - 1);
-                saved.cursor.y = saved.cursor.y.min(rows - 1);
+                if cols_changed {
+                    saved.cursor.pending_wrap = false;
+                }
             }
             screen.scrolled = 0;
             screen.pen_changed();
@@ -232,8 +334,14 @@ impl TerminalCore for Terminal {
         st.rows = rows;
         st.top = 0;
         st.bottom = rows - 1;
-        st.tabs = default_tabs(cols);
+        // tab stop：已有的列保留，新增的列按默认每 8 列一个。
+        let old_cols = st.tabs.len();
+        st.tabs.resize(cols as usize, false);
+        for (i, t) in st.tabs.iter_mut().enumerate().skip(old_cols) {
+            *t = i % 8 == 0;
+        }
         st.viewport_offset = 0;
+        st.selection = None;
         st.full_damage = true;
         st.events.push(TermEvent::Damage);
     }
@@ -243,34 +351,7 @@ impl TerminalCore for Terminal {
     }
 
     fn encode_key(&self, event: &KeyEvent, out: &mut Vec<u8>) -> bool {
-        // M2 做完整的 legacy 和 kitty 键盘编码。这里只够联调时敲命令。
-        use kelp_core::{Key, KeyState, Modifiers};
-        if event.state == KeyState::Release {
-            return false;
-        }
-        let app_cursor = self.st.modes.get(Mode::CursorKeys);
-        let arrow = |c: u8, out: &mut Vec<u8>| {
-            out.extend_from_slice(if app_cursor { b"\x1bO" } else { b"\x1b[" });
-            out.push(c);
-        };
-        match event.logical {
-            Key::Named(NamedKey::Enter) => out.push(b'\r'),
-            Key::Named(NamedKey::Backspace) => out.push(0x7f),
-            Key::Named(NamedKey::Tab) => out.push(b'\t'),
-            Key::Named(NamedKey::Escape) => out.push(0x1b),
-            Key::Named(NamedKey::ArrowUp) => arrow(b'A', out),
-            Key::Named(NamedKey::ArrowDown) => arrow(b'B', out),
-            Key::Named(NamedKey::ArrowRight) => arrow(b'C', out),
-            Key::Named(NamedKey::ArrowLeft) => arrow(b'D', out),
-            Key::Char(c) if event.mods.contains(Modifiers::CTRL) && c.is_ascii_alphabetic() => {
-                out.push(c.to_ascii_lowercase() as u8 - b'a' + 1)
-            }
-            _ => match &event.text {
-                Some(t) if !t.is_empty() => out.extend_from_slice(t.as_bytes()),
-                _ => return false,
-            },
-        }
-        true
+        keys::encode(event, &self.key_modes(), out)
     }
 
     fn encode_text(&self, text: &str, out: &mut Vec<u8>) -> bool {
@@ -278,8 +359,20 @@ impl TerminalCore for Terminal {
         !text.is_empty()
     }
 
-    fn encode_mouse(&self, _event: &MouseEvent, _out: &mut Vec<u8>) -> bool {
-        false // M2
+    fn encode_mouse(&self, event: &MouseEvent, out: &mut Vec<u8>) -> bool {
+        let m = self.st.modes;
+        let tracking = if m.get(Mode::MouseMotion) {
+            mouse::Tracking::Any
+        } else if m.get(Mode::MouseDrag) {
+            mouse::Tracking::Button
+        } else if m.get(Mode::MouseClick) {
+            mouse::Tracking::Normal
+        } else if m.get(Mode::MouseX10) {
+            mouse::Tracking::X10
+        } else {
+            mouse::Tracking::Off
+        };
+        mouse::encode(event, tracking, self.st.mouse_format, out)
     }
 
     fn encode_focus(&self, focused: bool, out: &mut Vec<u8>) -> bool {
@@ -291,13 +384,23 @@ impl TerminalCore for Terminal {
     }
 
     fn encode_paste(&self, text: &str, out: &mut Vec<u8>) {
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        if self.st.modes.get(Mode::BracketedPaste) {
+        // 和 libghostty 一致：能用来注入或触发信号的控制字节换成空格（ESC 换掉之后，文本里的
+        // ESC[201~ 也就无法提前结束 bracketed paste）；不在 bracketed paste 里时换行改成回车。
+        const STRIP: &[u8] = &[
+            0x00, 0x03, 0x04, 0x05, 0x08, 0x0f, 0x11, 0x12, 0x13, 0x15, 0x16, 0x17, 0x1a, 0x1b,
+            0x1c, 0x7f,
+        ];
+        let bracketed = self.st.modes.get(Mode::BracketedPaste);
+        if bracketed {
             out.extend_from_slice(b"\x1b[200~");
-            out.extend_from_slice(text.replace("\x1b[201~", "").as_bytes());
+        }
+        out.extend(text.bytes().map(|b| match b {
+            b if STRIP.contains(&b) => b' ',
+            b'\n' if !bracketed => b'\r',
+            b => b,
+        }));
+        if bracketed {
             out.extend_from_slice(b"\x1b[201~");
-        } else {
-            out.extend_from_slice(text.as_bytes());
         }
     }
 
@@ -310,8 +413,8 @@ impl TerminalCore for Terminal {
             ViewportScroll::Pages(n) => cur + n as i64 * rows,
             ViewportScroll::Top => history as i64,
             ViewportScroll::Bottom => 0,
-            // M2：跳到 OSC 133 提示符。
-            ViewportScroll::PrevPrompt | ViewportScroll::NextPrompt => cur,
+            ViewportScroll::PrevPrompt => self.st.prompt_offset(-1).map_or(cur, |o| o as i64),
+            ViewportScroll::NextPrompt => self.st.prompt_offset(1).map_or(cur, |o| o as i64),
         }
         .clamp(0, history as i64) as usize;
         if next != self.st.viewport_offset {
@@ -321,25 +424,38 @@ impl TerminalCore for Terminal {
         }
     }
 
-    fn select(&mut self, _op: SelectOp) {
-        // M2
+    fn select(&mut self, op: SelectOp) {
+        self.st.select(op);
+        self.st.events.push(TermEvent::Damage);
     }
 
     fn selection_text(&self) -> Option<String> {
-        None // M2
+        self.st.selection_text()
     }
 
-    fn hit_test(&self, _point: ViewPoint) -> HitInfo {
-        HitInfo::default() // M2
+    fn hit_test(&self, point: ViewPoint) -> HitInfo {
+        self.hit(point)
     }
 
-    fn reply_clipboard(&mut self, _kind: ClipboardKind, _data: &[u8]) {
-        // M2
+    fn reply_clipboard(&mut self, kind: ClipboardKind, data: &[u8]) {
+        self.st.clipboard_reply(kind, data);
+    }
+
+    fn set_image_policy(&mut self, policy: kelp_core::ImagePolicy) {
+        self.st.graphics.set_policy(policy);
+        self.st.events.push(TermEvent::Damage);
     }
 
     fn set_palette(&mut self, palette: &Palette) {
+        // 程序用 OSC 设过的颜色一起清掉。mode 2031：生效的颜色或明暗变了就通知，明暗没变也通知，
+        // 程序收到后会重新查询颜色；一模一样的调色板不通知。
+        let changed = self.st.palette != *palette;
         self.st.default_palette = palette.clone();
         self.st.palette = palette.clone();
+        if changed && self.st.modes.get(Mode::ColorSchemeReport) {
+            let report = self.st.color_scheme_report();
+            self.st.reply(report);
+        }
         self.st.full_damage = true;
         self.st.events.push(TermEvent::Damage);
     }
@@ -360,12 +476,12 @@ impl TerminalCore for Terminal {
             focus_reporting: m.get(Mode::FocusEvents),
             alt_screen: self.st.alt_active,
             alternate_scroll: m.get(Mode::AltScroll),
-            kitty_keyboard: 0, // M2
+            kitty_keyboard: self.st.screen().kitty.flags,
         }
     }
 
     fn program_status(&self) -> &[ProgramStatus] {
-        &[] // M2
+        self.st.status.records()
     }
 
     fn cwd(&self) -> Option<&str> {

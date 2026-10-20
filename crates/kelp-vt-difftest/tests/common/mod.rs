@@ -44,6 +44,25 @@ pub const CASES: &[(&str, &[u8])] = &[
     ("tabs", b"a\tb\tc\x1b[3g\r\x1b[5C\x1bH\rq\tr"),
     ("dec_special_graphics", b"\x1b(0lqqk\x1b(Bx"),
     ("sync_output", b"\x1b[?2026hframe\x1b[?2026l"),
+    // M1 审查 3、6、13。
+    ("bs_pending_wrap", b"0123456789abcdefghij\x08X"),
+    ("cud_above_region", b"\x1b[3;5r\x1b[1;1H\x1b[9BX"),
+    ("cuu_below_region", b"\x1b[2;4r\x1b[6;1H\x1b[9AX"),
+    ("c1_utf8", b"a\xc2\x85b\xc2\x84c\xc2\x8dd"),
+    ("c1_raw", b"a\x85b\x9bc"),
+    ("rep_wraps", b"ab\x1b[45b"),
+    (
+        "ed2_at_prompt",
+        b"\x1b]133;A\x07$ ls\r\nout1\r\nout2\r\n\x1b]133;A\x07$ \x1b[H\x1b[2J",
+    ),
+    (
+        "ed2_not_at_prompt",
+        b"\x1b]133;A\x07$ ls\r\nout1\r\nout2\x1b[H\x1b[2J",
+    ),
+    (
+        "ed2_prompt_mid_screen",
+        b"\x1b]133;A\x07$ x\r\n\x1b]133;C\x07out\r\n\x1b]133;A\x07$ \x1b[2J",
+    ),
 ];
 
 /// 带 resize 的用例：(名字, 先喂的字节, 依次改成的尺寸, 之后再喂的字节)。
@@ -97,6 +116,25 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\x1b[5;1H",
         &[(20, 8)],
         b"x",
+    ),
+    // M1 审查 4、5：只改行数时保留 pending wrap、保存的光标跟着平移、tab stop 不变。
+    (
+        "rows_only_keeps_pending_wrap",
+        b"0123456789abcdefghij",
+        &[(20, 8)],
+        b"X",
+    ),
+    (
+        "rows_only_shifts_saved_cursor",
+        b"1\r\n2\r\n3\r\n4\r\n5\x1b7\r\n6",
+        &[(20, 4)],
+        b"\x1b8X",
+    ),
+    (
+        "rows_only_keeps_tabs",
+        b"\x1b[3g\x1b[5G\x1bH\r",
+        &[(20, 8)],
+        b"\tX",
     ),
     ("narrow_cols_no_wrap", b"short\r\nline", &[(10, 6)], b"x"),
     (
