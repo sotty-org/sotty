@@ -994,6 +994,14 @@ impl App {
     fn update_tooltip(&mut self) {
         let Some(w) = &self.window else { return };
         let scale = w.window.scale_factor();
+        let pointer = self
+            .pointer
+            .map(|(x, y)| ((x / scale) as f32, (y / scale) as f32));
+        // 指针不在 tab 栏上（大多数时候）：不用算布局。动画期间这里每帧都会跑。
+        let in_bar = pointer.is_some_and(|(_, y)| y < tabbar::BAR_HEIGHT);
+        if !in_bar && w.tooltip.is_none() {
+            return;
+        }
         let layout = tabbar::layout(
             self.tabs.len(),
             w.renderer.window_rect().w,
@@ -1008,9 +1016,6 @@ impl App {
                     .is_some_and(|p| p.exited.is_none() && p.bypass())
             })
             .collect();
-        let pointer = self
-            .pointer
-            .map(|(x, y)| ((x / scale) as f32, (y / scale) as f32));
         let want = tabbar::tooltip_at(&layout, &bypass, pointer);
         if want == w.tooltip {
             return;
