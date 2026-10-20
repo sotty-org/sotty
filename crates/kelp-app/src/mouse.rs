@@ -140,10 +140,11 @@ pub enum Out {
 }
 
 /// 一次按下到松开之间在做什么。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Gesture {
-    /// 发给开了鼠标上报的程序。
-    Report(MouseButton),
+    /// 发给开了鼠标上报的程序。按下的顺序记着所有还按着的键：同时按两个键时，每个键松开
+    /// 都要补一条 Release；拖动时报最后按下的那个。
+    Report(Vec<MouseButton>),
     /// 拖选区。`started` 为假时还只是按下：单击不动不该留下一个字符宽的选区，挪到别的格子
     /// 才真正开始。
     Select {
@@ -178,7 +179,13 @@ impl Pointer {
         self.last_point = Some(at);
         // 程序开了鼠标上报时，点击归程序；按住 Shift 时改为选区。
         if modes.mouse != MouseTracking::Off && !mods.contains(Modifiers::SHIFT) {
-            self.gesture = Some(Gesture::Report(button));
+            match &mut self.gesture {
+                Some(Gesture::Report(held)) => {
+                    held.retain(|&b| b != button);
+                    held.push(button);
+                }
+                _ => self.gesture = Some(Gesture::Report(vec![button])),
+            }
             self.reported_cell = Some(at);
             return vec![Out::Report(MouseEventKind::Press(button))];
         }
@@ -220,9 +227,9 @@ impl Pointer {
     pub fn moved(&mut self, at: ViewPoint, modes: &Modes) -> Vec<Out> {
         self.last_point = Some(at);
         match &mut self.gesture {
-            Some(Gesture::Report(button)) => {
-                let button = *button;
-                self.report_move(at, Some(button))
+            Some(Gesture::Report(held)) => {
+                let button = held.last().copied();
+                self.report_move(at, button)
             }
             Some(Gesture::Select {
                 anchor,
@@ -250,9 +257,12 @@ impl Pointer {
     }
 
     pub fn release(&mut self, button: MouseButton) -> Vec<Out> {
-        match self.gesture {
-            Some(Gesture::Report(held)) if held == button => {
-                self.gesture = None;
+        match &mut self.gesture {
+            Some(Gesture::Report(held)) if held.contains(&button) => {
+                held.retain(|&b| b != button);
+                if held.is_empty() {
+                    self.gesture = None;
+                }
                 vec![Out::Report(MouseEventKind::Release(button))]
             }
             Some(Gesture::Select { .. }) if button == MouseButton::Left => {
@@ -261,6 +271,25 @@ impl Pointer {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// 手势中途被打断（切 tab、关 tab、窗口失焦，这些时候可能收不到松开）：结束手势。
+    /// 正在上报时，给每个还按着的键补一条 Release，免得程序以为键一直按着。
+    pub fn cancel(&mut self) -> Vec<Out> {
+        let outs = match self.gesture.take() {
+            Some(Gesture::Report(held)) => held
+                .into_iter()
+                .map(|b| Out::Report(MouseEventKind::Release(b)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.reported_cell = None;
+        outs
+    }
+
+    /// 最近一次按下或移动所在的格子（指针已经离开窗口时，松开就报在这里）。
+    pub fn last_point(&self) -> Option<ViewPoint> {
+        self.last_point
     }
 
     /// 正在拖选区（已经开始），自动滚动只在这时有意义。
@@ -516,6 +545,76 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// 复查发现：上报模式下同时按两个键，先松开的那个的 Release 丢了。
+    #[test]
+    fn two_buttons_held_while_reporting_each_get_a_release() {
+        let mut ptr = Pointer::default();
+        let t = Instant::now();
+        let reporting = Modes {
+            mouse: MouseTracking::Drag,
+            ..Modes::default()
+        };
+        let none = Modifiers::empty();
+        ptr.press(MouseButton::Left, p(1, 1), none, &reporting, false, t);
+        ptr.press(MouseButton::Right, p(1, 1), none, &reporting, false, t);
+        assert_eq!(
+            ptr.moved(p(1, 2), &reporting),
+            [Out::Report(MouseEventKind::Move {
+                button: Some(MouseButton::Right)
+            })]
+        );
+        assert_eq!(
+            ptr.release(MouseButton::Left),
+            [Out::Report(MouseEventKind::Release(MouseButton::Left))]
+        );
+        assert_eq!(
+            ptr.moved(p(1, 3), &reporting),
+            [Out::Report(MouseEventKind::Move {
+                button: Some(MouseButton::Right)
+            })]
+        );
+        assert_eq!(
+            ptr.release(MouseButton::Right),
+            [Out::Report(MouseEventKind::Release(MouseButton::Right))]
+        );
+        assert!(ptr.moved(p(1, 4), &reporting).is_empty(), "nothing held");
+    }
+
+    /// 复查发现：切 tab、关 tab、失焦时手势没结束，之后的移动还在扩展选区或上报拖动。
+    #[test]
+    fn cancel_ends_the_gesture_and_releases_reported_buttons() {
+        let mut ptr = Pointer::default();
+        let t = Instant::now();
+        let none = Modifiers::empty();
+        let modes = Modes::default();
+        ptr.press(MouseButton::Left, p(0, 0), none, &modes, false, t);
+        ptr.moved(p(0, 5), &modes);
+        assert!(ptr.selecting());
+        assert!(ptr.cancel().is_empty());
+        assert!(!ptr.selecting());
+        assert!(ptr.moved(p(0, 9), &modes).is_empty(), "no longer extends");
+
+        let reporting = Modes {
+            mouse: MouseTracking::Drag,
+            ..Modes::default()
+        };
+        let t = t + Duration::from_secs(5);
+        ptr.press(MouseButton::Left, p(2, 2), none, &reporting, false, t);
+        ptr.press(MouseButton::Middle, p(2, 2), none, &reporting, false, t);
+        assert_eq!(
+            ptr.cancel(),
+            [
+                Out::Report(MouseEventKind::Release(MouseButton::Left)),
+                Out::Report(MouseEventKind::Release(MouseButton::Middle))
+            ]
+        );
+        assert!(
+            ptr.release(MouseButton::Left).is_empty(),
+            "already released"
+        );
+        assert_eq!(ptr.last_point(), Some(p(2, 2)));
     }
 
     #[test]

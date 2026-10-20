@@ -177,11 +177,15 @@ impl Pane {
         if lines == 0 {
             return false;
         }
+        // 发给程序的报告和方向键每行一条：一次最多一屏，免得一次猛甩（或者饱和到 i32::MAX
+        // 的滚动量）变成成千上万条输入。视口滚动由内核自己截到 scrollback 的两端。
+        let rows = i32::from(self.size.rows.max(1));
+        let capped = lines.clamp(-rows, rows);
         let modes = self.core.lock().modes();
         match mouse::wheel_target(&modes, mods.contains(kelp_core::Modifiers::SHIFT)) {
             WheelTarget::Program => {
                 let event = kelp_core::MouseEvent {
-                    kind: kelp_core::MouseEventKind::Wheel { x: 0, y: lines },
+                    kind: kelp_core::MouseEventKind::Wheel { x: 0, y: capped },
                     point,
                     pixel,
                     mods,
@@ -190,10 +194,10 @@ impl Pane {
                 false
             }
             WheelTarget::Arrows => {
-                let key = mouse::arrow_key(lines);
+                let key = mouse::arrow_key(capped);
                 self.encode(|core, out| {
                     let mut wrote = false;
-                    for _ in 0..lines.unsigned_abs() {
+                    for _ in 0..capped.unsigned_abs() {
                         wrote |= core.encode_key(&key, out);
                     }
                     wrote
@@ -630,6 +634,22 @@ mod tests {
             c,
             Call::Key(k) if k.logical == kelp_core::Key::Named(kelp_core::NamedKey::ArrowDown)
         )));
+
+        // 复查发现：一次滚动量极大（甚至饱和到 i32::MAX）时，方向键和报告都最多一屏。
+        assert!(!run.pane.wheel(10_000, at, (40, 50), Modifiers::empty()));
+        assert_eq!(take(&run).len(), usize::from(SIZE.rows));
+        run.modes.lock().unwrap().mouse = MouseTracking::Click;
+        run.pane.wheel(i32::MIN, at, (40, 50), Modifiers::empty());
+        match take(&run).as_slice() {
+            [Call::Mouse(ev)] => assert_eq!(
+                ev.kind,
+                MouseEventKind::Wheel {
+                    x: 0,
+                    y: -i32::from(SIZE.rows)
+                }
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// 手势经 Pane 交给内核：拖动是 Clear → Start → Update，双击直接 Start(Word)；开了鼠标
