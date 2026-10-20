@@ -928,7 +928,6 @@ fn full_link_table() -> Terminal {
     t
 }
 
-/// 把 `link(i)` 重复拼到约 64 KiB，连喂三块，每块的耗时都要在 `limit` 以内。
 /// 把 `unit(0)`、`unit(1)`…… 拼成一块 64 KiB 的输入。
 fn chunk(unit: impl Fn(usize) -> String) -> (Vec<u8>, usize) {
     let mut b = Vec::new();
@@ -946,19 +945,37 @@ fn chunk(unit: impl Fn(usize) -> String) -> (Vec<u8>, usize) {
 /// 每个链接都扫一遍全表）比值是几百到几千。
 fn assert_chunks_cheap(
     t: &mut Terminal,
+    base: Terminal,
+    what: &str,
+    unit: impl Fn(usize) -> String + Copy,
+) {
+    assert_chunks_cheap_vs(t, base, what, unit, unit);
+}
+
+/// 同 [`assert_chunks_cheap`]，但基准终端喂 `base_unit`：两边的命令一样长，做的事一样，只是基准
+/// 终端里状态始终很小（比如反复替换同一个摆放）。
+///
+/// 上限还是 30，不能因为两边的活一样多就收紧：负载高时，上限状态的数据放不进被抢着用的缓存，
+/// 基准终端的放得进，比值会系统性地变大（32 份 debug 并行时，平时 1.5–1.9 的比值到了 8–12，
+/// 取最小值也一样，不是调度造成的）。
+fn assert_chunks_cheap_vs(
+    t: &mut Terminal,
     mut base: Terminal,
     what: &str,
     unit: impl Fn(usize) -> String,
+    base_unit: impl Fn(usize) -> String,
 ) {
     const MAX_RATIO: f64 = 30.0;
     let (b, n) = chunk(unit);
+    let (bb, bn) = chunk(base_unit);
+    assert_eq!(n, bn, "两边的命令要一样长");
     let (mut full, mut empty) = (Vec::new(), Vec::new());
     for _ in 0..5 {
         let start = Instant::now();
         t.advance(&b, Instant::now());
         full.push(start.elapsed());
         let start = Instant::now();
-        base.advance(&b, Instant::now());
+        base.advance(&bb, Instant::now());
         empty.push(start.elapsed());
     }
     full.sort();
@@ -966,7 +983,7 @@ fn assert_chunks_cheap(
     let ratio = full[2].as_secs_f64() / empty[2].as_secs_f64().max(1e-6);
     assert!(
         ratio < MAX_RATIO,
-        "{what}（每块 {n} 条）：上限下 {:?}，没有图片时 {:?}，慢了 {ratio:.1} 倍",
+        "{what}（每块 {n} 条）：上限下 {:?}，基准终端 {:?}，慢了 {ratio:.1} 倍",
         full[2],
         empty[2]
     );
@@ -1517,10 +1534,19 @@ fn graphics_commands_at_the_caps_stay_fast() {
         );
     }
     assert_eq!(t.st.graphics.placement_count(), 8192);
-    // 同一张图带不同的 p 反复摆放（摆放数一直在上限，每次都要淘汰最早的）。
-    assert_chunks_cheap(&mut t, term(), "不同 p 反复摆放", |i| {
-        format!("\x1b_Ga=p,i=1,p={},C=1,q=2\x1b\\", i + 10)
-    });
+    // 同一张图带不同的 p 反复摆放（摆放数一直在上限，新的 p 要淘汰最早的，旧的 p 原地替换）。
+    // 基准终端里也有这张图，命令一样长，但 p 不变，始终只有一个摆放：两边做的事一样，比值只反映
+    // 摆放数是 8192 还是 1，平时 1.5–1.9。原先的基准是空终端，a=p 找不到图直接返回，比值平时就有
+    // 20 多，debug、并行跑时超过过上限（复查：64 次里 3 次 ≥30）。
+    let mut base = term();
+    replies(&mut base, &apc("a=t,f=32,s=1,v=1,i=1,q=2", &[0; 4]));
+    assert_chunks_cheap_vs(
+        &mut t,
+        base,
+        "不同 p 反复摆放",
+        |i| format!("\x1b_Ga=p,i=1,p={},C=1,q=2\x1b\\", i + 1000),
+        |_| "\x1b_Ga=p,i=1,p=1000,C=1,q=2\x1b\\".to_string(),
+    );
     assert_eq!(t.st.graphics.placement_count(), 8192);
     // 最后清屏，摆放连同没有摆放的图片一起删掉。
     t.advance(b"\x1b[2J", Instant::now());
