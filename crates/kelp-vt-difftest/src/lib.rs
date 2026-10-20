@@ -1,0 +1,285 @@
+//! kelp-vt 的差分测试框架：同一段字节流喂给多个内核，把屏幕归一化成 [`Dump`] 后逐项比较。
+//!
+//! 参照内核实现 [`Reference`]：alacritty_terminal 总是可用；libghostty-vt 要打开 `ghostty` feature。
+//! 归一化规则见 README。
+
+pub mod alacritty;
+#[cfg(feature = "ghostty")]
+pub mod ghostty;
+
+use std::fmt;
+
+/// 未解析的颜色。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Color {
+    #[default]
+    Default,
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+/// 样式里的开关属性。
+pub mod attr {
+    pub const BOLD: u16 = 1 << 0;
+    pub const ITALIC: u16 = 1 << 1;
+    pub const FAINT: u16 = 1 << 2;
+    pub const BLINK: u16 = 1 << 3;
+    pub const INVERSE: u16 = 1 << 4;
+    pub const INVISIBLE: u16 = 1 << 5;
+    pub const STRIKE: u16 = 1 << 6;
+    pub const OVERLINE: u16 = 1 << 7;
+    pub const ALL: u16 = (1 << 8) - 1;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Underline {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Style {
+    pub fg: Color,
+    pub bg: Color,
+    /// `Color::Default` 表示跟随前景色。
+    pub underline_color: Color,
+    /// `attr::*` 的组合。
+    pub attrs: u16,
+    pub underline: Underline,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Wide {
+    #[default]
+    Narrow,
+    /// 宽字符的首格。
+    Wide,
+    /// 宽字符的第二格。
+    Spacer,
+    /// 宽字符在行尾放不下、折到下一行时，在本行行尾留下的格子。
+    SpacerHead,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cell {
+    /// 完整的 grapheme cluster；空格子是空串。
+    pub text: String,
+    pub wide: Wide,
+    pub style: Style,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Line {
+    pub cells: Vec<Cell>,
+    /// 软换行：内容接到下一行。
+    pub wrapped: bool,
+}
+
+impl Line {
+    /// 这一行的文本（跳过宽字符占位格），去掉行尾空白。
+    pub fn text(&self) -> String {
+        let mut s = String::new();
+        for cell in &self.cells {
+            match cell.wide {
+                Wide::Spacer | Wide::SpacerHead => {}
+                _ if cell.text.is_empty() => s.push(' '),
+                _ => s.push_str(&cell.text),
+            }
+        }
+        s.truncate(s.trim_end().len());
+        s
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cursor {
+    pub row: u16,
+    pub col: u16,
+    /// 光标停在最后一列之后，下一个字符会先折行。
+    pub pending_wrap: bool,
+    pub visible: bool,
+}
+
+/// 一个内核在某一时刻的屏幕状态（活动区，不含 scrollback 的内容）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dump {
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor: Cursor,
+    pub alt_screen: bool,
+    /// scrollback 里有多少行。各内核的修剪粒度不同，比较时可以忽略（见 [`Compare`]）。
+    pub history: usize,
+    pub lines: Vec<Line>,
+}
+
+impl Dump {
+    /// 屏幕文本，一行一行，便于人看。
+    pub fn text(&self) -> String {
+        self.lines.iter().map(|l| l.text() + "\n").collect()
+    }
+
+    /// 把空格子归一化：只保留背景色。
+    fn normalized(&self, style_mask: u16) -> Dump {
+        let mut d = self.clone();
+        for cell in d.lines.iter_mut().flat_map(|l| l.cells.iter_mut()) {
+            if cell.text.is_empty() || cell.text == " " {
+                cell.text.clear();
+                cell.style = Style { bg: cell.style.bg, ..Style::default() };
+            } else {
+                cell.style.attrs &= style_mask;
+            }
+        }
+        d
+    }
+}
+
+/// 一个参照内核（或者被测的 kelp-vt）。
+pub trait Reference {
+    fn name(&self) -> &'static str;
+    fn feed(&mut self, bytes: &[u8]);
+    /// 处理完内核自己缓冲住的字节再比较。alacritty 在 DEC 2026 同步更新期间把字节攒在
+    /// 解析器里，ESU 之前屏幕不变；libghostty 和 kelp-vt 是边解析边更新、只挡渲染。
+    fn settle(&mut self) {}
+    fn resize(&mut self, cols: u16, rows: u16);
+    fn dump(&self) -> Dump;
+    /// 这个内核会记录的 `attr::*`。不记录的属性在比较时去掉。
+    fn style_mask(&self) -> u16 {
+        attr::ALL
+    }
+}
+
+/// 比较哪些项。
+#[derive(Clone, Copy, Debug)]
+pub struct Compare {
+    pub styles: bool,
+    pub wrap: bool,
+    pub history: bool,
+}
+
+impl Default for Compare {
+    fn default() -> Self {
+        Self { styles: true, wrap: true, history: true }
+    }
+}
+
+/// 一处差异。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Difference {
+    Size { a: (u16, u16), b: (u16, u16) },
+    Cursor { a: Cursor, b: Cursor },
+    AltScreen { a: bool, b: bool },
+    History { a: usize, b: usize },
+    Text { row: u16, a: String, b: String },
+    Wrap { row: u16, a: bool, b: bool },
+    Cell { row: u16, col: u16, a: Cell, b: Cell },
+}
+
+impl fmt::Display for Difference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Difference::Size { a, b } => write!(f, "尺寸 {a:?} ≠ {b:?}"),
+            Difference::Cursor { a, b } => write!(f, "光标 {a:?} ≠ {b:?}"),
+            Difference::AltScreen { a, b } => write!(f, "alt screen {a} ≠ {b}"),
+            Difference::History { a, b } => write!(f, "scrollback 行数 {a} ≠ {b}"),
+            Difference::Text { row, a, b } => write!(f, "第 {row} 行文本\n    {a:?}\n    {b:?}"),
+            Difference::Wrap { row, a, b } => write!(f, "第 {row} 行软换行 {a} ≠ {b}"),
+            Difference::Cell { row, col, a, b } => {
+                write!(f, "({row}, {col}) 格子\n    {a:?}\n    {b:?}")
+            }
+        }
+    }
+}
+
+/// 比较两个内核的屏幕。文本不同的行只报文本差异，不再逐格报样式。
+pub fn diff(a: &mut dyn Reference, b: &mut dyn Reference, cmp: Compare) -> Vec<Difference> {
+    a.settle();
+    b.settle();
+    let mask = a.style_mask() & b.style_mask();
+    diff_dumps(&a.dump().normalized(mask), &b.dump().normalized(mask), cmp)
+}
+
+pub fn diff_dumps(a: &Dump, b: &Dump, cmp: Compare) -> Vec<Difference> {
+    let mut out = Vec::new();
+    if (a.cols, a.rows) != (b.cols, b.rows) {
+        out.push(Difference::Size { a: (a.cols, a.rows), b: (b.cols, b.rows) });
+        return out;
+    }
+    if a.cursor != b.cursor {
+        out.push(Difference::Cursor { a: a.cursor, b: b.cursor });
+    }
+    if a.alt_screen != b.alt_screen {
+        out.push(Difference::AltScreen { a: a.alt_screen, b: b.alt_screen });
+    }
+    if cmp.history && a.history != b.history {
+        out.push(Difference::History { a: a.history, b: b.history });
+    }
+    for (row, (la, lb)) in a.lines.iter().zip(&b.lines).enumerate() {
+        let row = row as u16;
+        let (ta, tb) = (la.text(), lb.text());
+        if ta != tb {
+            out.push(Difference::Text { row, a: ta, b: tb });
+            continue;
+        }
+        if cmp.wrap && la.wrapped != lb.wrapped {
+            out.push(Difference::Wrap { row, a: la.wrapped, b: lb.wrapped });
+        }
+        for (col, (ca, cb)) in la.cells.iter().zip(&lb.cells).enumerate() {
+            let same = if cmp.styles { ca == cb } else { ca.text == cb.text && ca.wide == cb.wide };
+            if !same {
+                out.push(Difference::Cell { row, col: col as u16, a: ca.clone(), b: cb.clone() });
+            }
+        }
+    }
+    out
+}
+
+/// 把 `data` 按 `chunk` 字节一块喂进去，模拟 PTY 读取的粒度。
+pub fn feed_chunked(r: &mut dyn Reference, data: &[u8], chunk: usize) {
+    for c in data.chunks(chunk) {
+        r.feed(c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(text: &str) -> Line {
+        Line {
+            cells: text.chars().map(|c| Cell { text: c.to_string(), ..Cell::default() }).collect(),
+            wrapped: false,
+        }
+    }
+
+    #[test]
+    fn line_text_skips_spacers_and_trims() {
+        let mut l = line("a中  ");
+        l.cells.insert(2, Cell { wide: Wide::Spacer, ..Cell::default() });
+        l.cells[1].wide = Wide::Wide;
+        assert_eq!(l.text(), "a中");
+    }
+
+    #[test]
+    fn blank_cells_compare_background_only() {
+        let mk = |text: &str, attrs| Dump {
+            cols: 1,
+            rows: 1,
+            lines: vec![Line {
+                cells: vec![Cell {
+                    text: text.into(),
+                    style: Style { bg: Color::Indexed(1), attrs, ..Style::default() },
+                    ..Cell::default()
+                }],
+                wrapped: false,
+            }],
+            ..Dump::default()
+        };
+        let (a, b) = (mk("", attr::BOLD).normalized(attr::ALL), mk(" ", 0).normalized(attr::ALL));
+        assert!(diff_dumps(&a, &b, Compare::default()).is_empty());
+    }
+}

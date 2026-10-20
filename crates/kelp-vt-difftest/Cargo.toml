@@ -1,0 +1,20 @@
+[package]
+name = "kelp-vt-difftest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# 只用于测试，不进产品构建，也不允许任何产品 crate 依赖它。
+publish = false
+
+[features]
+# 链接 libghostty-vt 作为主参照。先用 experiments/vt-bench/build-ghostty.sh 构建（需要 Zig 0.16），
+# 产物默认在 experiments/.tools/ghostty-vt-out，也可以用环境变量 GHOSTTY_VT_DIR 指定。
+ghostty = ["dep:bindgen"]
+
+[dependencies]
+# 参照实现之一。放在 [dependencies] 而不是 dev 依赖，是因为适配器在 lib 里，
+# 集成测试和以后的 fuzz target 都要用；这个 crate 本身不进产品。
+alacritty_terminal = { version = "0.26.0", default-features = false }
+
+[build-dependencies]
+bindgen = { version = "0.72", optional = true }

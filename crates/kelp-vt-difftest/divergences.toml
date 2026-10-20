@@ -1,0 +1,31 @@
+# 差异清单：参照内核之间、或 kelp-vt 和参照之间的已知分歧，以及 kelp-vt 跟谁。
+# 规则见 docs/design/kelp-vt.md §6.1：kelp-vt 和 libghostty 不一致、又不在这里的，一律算失败。
+#
+# 每条：
+#   id        稳定的名字，测试里用它引用
+#   sequence  触发分歧的最小输入（转义写法）
+#   ghostty / alacritty   两边的行为
+#   kelp      kelp-vt 选哪边：ghostty | alacritty | own
+#   reason    为什么；有规范或 xterm 行为作依据的写上
+#   status    decided | open（open 的要在对应里程碑前定下来）
+#   found_by  哪个测试发现的
+
+[[divergence]]
+id = "ed2-scrollback"
+sequence = 'text\r\n\e[2J'
+ghostty = "ED 2 清屏，内容不进 scrollback；但主屏最后一个非空行是 OSC 133 提示符时，改成先推进 scrollback 再清（Terminal.zig eraseDisplay 的 .complete 分支，Ghostty #905：让提示符下的 ^L 不丢内容）"
+alacritty = "ED 2 先把屏幕内容推进 scrollback，再清屏"
+kelp = "ghostty"
+reason = "跟 ghostty，包括 OSC 133 提示符启发式。【推断】xterm 的 ED 2 不保存被清掉的内容。M2 用录制会话（Claude Code 会发 ED 2/3）再确认"
+status = "open"
+found_by = "references.rs report_alacritty_vs_ghostty / erase_bce"
+
+[[divergence]]
+id = "il-dl-cursor-column"
+sequence = 'xyz\e[1L'
+ghostty = "IL / DL 之后光标回到左边界（第 0 列）"
+alacritty = "IL / DL 之后光标列不变"
+kelp = "ghostty"
+reason = "【事实】Ghostty insertLines 的文档写明 \"Moves the cursor to the left margin\"，并清掉 pending wrap（Terminal.zig）。【待核实】DEC STD 070 / xterm ctlseqs 的原文，M1 实现前查"
+status = "decided"
+found_by = "references.rs report_alacritty_vs_ghostty / insert_delete"
