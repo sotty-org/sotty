@@ -35,7 +35,7 @@ fn start(dir: &std::path::Path) -> (kelp_ipc::ServerHandle, mpsc::Receiver<Incom
     let handle = server
         .spawn(move |incoming| {
             let reply = match incoming.request {
-                Request::SessionList => Some(Ok(json!([{"pane_id": "pane-1"}]))),
+                Request::SessionList { .. } => Some(Ok(json!([{"pane_id": "pane-1"}]))),
                 _ => None,
             };
             tx.send(incoming).unwrap();
@@ -247,36 +247,66 @@ fn latest_link_falls_back_to_an_older_live_instance() {
     assert!(!older_path.exists());
 }
 
+/// 连接数满了以后，多出来的连接被 accept 后马上关掉，而不是在 backlog 里排着。
+///
+/// 不靠 sleep 等服务端"应该已经处理完了"：每个占位连接都发一条消息，handler 收到后报告一声
+/// 再卡住，这样收到 MAX_CONNECTIONS 声报告时，所有槽位一定都被占着，而且不会因为
+/// CONNECTION_DEADLINE（2 s）到期而提前释放（机器负载高、测试跑得慢时之前的写法会因此失败）。
 #[test]
 fn connections_beyond_the_limit_are_closed_not_queued() {
     use std::io::Read;
+    use std::sync::{Arc, Mutex};
+
     let tmp = tempfile::tempdir().unwrap();
-    let (handle, rx) = start(tmp.path());
-    // 占满所有连接槽：连上但什么都不发。
+    let (entered_tx, entered) = mpsc::channel::<Incoming>();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(released));
+    let handle = Server::bind_in(tmp.path(), 4242)
+        .unwrap()
+        .spawn(move |incoming| {
+            let _ = entered_tx.send(incoming);
+            // 卡住，直到测试放行（release 被 drop 以后 recv 立刻返回）。
+            let _ = released.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            None
+        })
+        .unwrap();
+
+    // 占满所有连接槽：每个连接发一条消息，然后保持打开。
+    let line = kelp_ipc::encode_notification(METHOD_AGENT_EVENT, &event("Hold"));
     let idle: Vec<_> = (0..kelp_ipc::MAX_CONNECTIONS)
-        .map(|_| UnixStream::connect(handle.path()).unwrap())
+        .map(|_| {
+            let mut stream = UnixStream::connect(handle.path()).unwrap();
+            stream.write_all(&line).unwrap();
+            stream
+        })
         .collect();
-    std::thread::sleep(Duration::from_millis(200));
-    // 再来一个：照样被 accept，然后马上关掉，而不是在 backlog 里一直排着。
+    for _ in 0..kelp_ipc::MAX_CONNECTIONS {
+        entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    }
+
+    // 再来一个：照样被 accept，然后马上关掉（读到 EOF）。如果它在 backlog 里排着，handler
+    // 都卡着，没有人会处理它，读会一直等到超时（报错）。
     let mut extra = UnixStream::connect(handle.path()).unwrap();
     extra
-        .set_read_timeout(Some(Duration::from_secs(1)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
-    let started = std::time::Instant::now();
     assert_eq!(extra.read(&mut [0u8; 8]).unwrap(), 0);
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "{:?}",
-        started.elapsed()
-    );
-    // 占着的连接走了以后，上报恢复正常。
+
+    // 放行，占着的连接走了以后，上报恢复正常。槽位什么时候真正释放（连接线程退出）从外面
+    // 看不到，所以重试到收到为止：等的是"服务端处理了这条消息"这个事件，而不是一段时间。
+    drop(release);
     drop(idle);
-    std::thread::sleep(Duration::from_millis(100));
-    notify(handle.path(), METHOD_AGENT_EVENT, &event("Stop")).unwrap();
-    assert!(matches!(
-        rx.recv_timeout(TIMEOUT).unwrap().request,
-        Request::AgentEvent(_)
-    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let _ = notify(handle.path(), METHOD_AGENT_EVENT, &event("Stop"));
+        let got = std::iter::from_fn(|| entered.recv_timeout(Duration::from_millis(50)).ok()).any(
+            |incoming| matches!(&incoming.request, Request::AgentEvent(e) if e.event == "Stop"),
+        );
+        if got {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "never recovered");
+    }
 }
 
 #[test]
@@ -306,4 +336,26 @@ fn socket_of_a_locked_instance_is_kept_even_if_it_refuses_connections() {
     let _second = Server::bind_in(dir, 4002).unwrap();
     assert!(!busy_sock.exists());
     assert!(!dir.join("kelp-3003.lock").exists());
+}
+
+#[test]
+fn notify_gives_up_at_its_total_deadline_when_nobody_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 连得上（backlog 里排着），但永远没人 accept、没人读：socket 缓冲区写满后 write 就会卡住。
+    let path = tmp.path().join("kelp-9.sock");
+    let _listener = UnixListener::bind(&path).unwrap();
+    let mut big = event("PostToolUse");
+    big.payload = json!({"stdout": "z".repeat(4_000_000)});
+    let started = std::time::Instant::now();
+    let err = notify(&path, METHOD_AGENT_EVENT, &big).unwrap_err();
+    let took = started.elapsed();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+    assert!(
+        took >= kelp_ipc::NOTIFY_DEADLINE - Duration::from_millis(50),
+        "{took:?}"
+    );
+    assert!(
+        took < kelp_ipc::NOTIFY_DEADLINE + Duration::from_millis(300),
+        "{took:?}"
+    );
 }

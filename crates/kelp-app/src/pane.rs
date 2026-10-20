@@ -64,8 +64,16 @@ pub struct Pane {
     pub title: String,
     /// `title` 每改一次加 1，tab 栏据此判断要不要重建。
     pub title_generation: u64,
-    /// tab 上显示的 agent 状态，来自 `kelp agent report`（以后还有 kelp-agents 的融合结果）。
-    pub agent_status: Option<crate::tabbar::TabStatus>,
+    /// 这个 pane 里的 agent：hook、OSC 7501、进程探测三路信号的融合结果。
+    pub agent: kelp_agents::PaneAgent,
+    /// 用户看过的那次 done（按它开始的时间认）。同一次 done 看过之后不再算未读。
+    done_seen: Option<std::time::Instant>,
+    /// 上次请求进程探测的时间，用来限频。
+    pub last_probe: Option<std::time::Instant>,
+    /// 有一次探测因为限频被推迟了：间隔一到就补上，免得最后一段输出之后的状态变化收不到。
+    pub probe_pending: bool,
+    /// 输入法正在这个 pane 上组字（有预编辑）。切走时要取消。
+    pub composing: bool,
 }
 
 impl Pane {
@@ -120,7 +128,11 @@ impl Pane {
             hovered_link: None,
             title: String::new(),
             title_generation: 0,
-            agent_status: None,
+            agent: kelp_agents::PaneAgent::default(),
+            done_seen: None,
+            last_probe: None,
+            probe_pending: false,
+            composing: false,
         })
     }
 
@@ -133,7 +145,6 @@ impl Pane {
     }
 
     /// 前台进程组，用于识别 agent（设计草案 §6.3）。
-    #[expect(dead_code, reason = "agent 进程探测时用")]
     pub fn foreground_pgid(&self) -> Option<i32> {
         self.probe.pgid()
     }
@@ -177,6 +188,92 @@ impl Pane {
     pub fn refresh_snapshot(&mut self) -> &RenderSnapshot {
         self.core.lock().snapshot(&mut self.snapshot);
         &self.snapshot
+    }
+
+    /// `now` 时的 agent 状态，文字字段已经清理过。detail、name、session_id、出错原因、
+    /// 别的 CLI 报的 app 名都来自终端里的程序（OSC 7501、会话文件、hook），要显示文字的地方
+    /// 一律从这里取，不直接读 `agent`。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "tab 的 tooltip、会话面板显示文字时调用")
+    )]
+    pub fn agent_status(&self, now: std::time::Instant) -> Option<kelp_agents::Status> {
+        use crate::sanitize::detail_for_display;
+        use kelp_agents::{AgentKind, AgentState};
+        let mut status = self.agent.status(now)?;
+        let reason = match &mut status.state {
+            AgentState::Error(reason) => Some(reason),
+            _ => None,
+        };
+        for text in [&mut status.detail, &mut status.name, &mut status.session_id]
+            .into_iter()
+            .chain(reason)
+        {
+            *text = text.as_deref().and_then(detail_for_display);
+        }
+        if let Some(AgentKind::Other(app)) = &status.agent {
+            status.agent = Some(AgentKind::Other(
+                detail_for_display(app).unwrap_or_default(),
+            ));
+        }
+        Some(status)
+    }
+
+    /// 要不要现在探测：已退出的不探测；离上次不到 [`MIN_INTERVAL`](crate::probe::MIN_INTERVAL)
+    /// 时不探测，但记下推迟了一次，到点由 [`agent_wake`](Self::agent_wake) 叫醒补上。
+    pub fn want_probe(&mut self, now: std::time::Instant) -> bool {
+        if self.exited.is_some() {
+            return false;
+        }
+        if !crate::probe::due(self.last_probe, now) {
+            self.probe_pending = true;
+            return false;
+        }
+        self.probe_pending = false;
+        self.last_probe = Some(now);
+        true
+    }
+
+    /// 前台的 agent 带着绕过权限确认的参数（tab 上的标记）。
+    pub fn bypass(&self) -> bool {
+        self.agent.bypass()
+    }
+
+    /// 不来新事件、只是时间往前走，这个 pane 也需要处理的最早时刻：融合窗口结束
+    /// （tab 图标会变），或者被推迟的探测可以补上了。
+    pub fn agent_wake(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let probe = (self.probe_pending && self.exited.is_none())
+            .then(|| self.last_probe.map(|t| t + crate::probe::MIN_INTERVAL))
+            .flatten();
+        [self.agent.next_change(now), probe]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// tab 上的状态图标。idle 不显示；done 被看过以后不再显示。只用状态本身、不显示文字，
+    /// 所以直接读 `agent`，不必每帧每个 tab 都清理一遍文字。
+    pub fn tab_status(&self, now: std::time::Instant) -> Option<crate::tabbar::TabStatus> {
+        use crate::tabbar::TabStatus;
+        use kelp_agents::AgentState;
+        let status = self.agent.status(now)?;
+        match status.state {
+            AgentState::Working => Some(TabStatus::Working),
+            AgentState::Blocked(_) => Some(TabStatus::Blocked),
+            AgentState::Done if self.done_seen == Some(status.since) => None,
+            AgentState::Done => Some(TabStatus::Done),
+            AgentState::Error(_) => Some(TabStatus::Error),
+            AgentState::Idle => None,
+        }
+    }
+
+    /// 用户看到了这个 pane：当前这次 done 算已读。
+    pub fn mark_seen(&mut self, now: std::time::Instant) {
+        if let Some(status) = self.agent.status(now)
+            && status.state == kelp_agents::AgentState::Done
+        {
+            self.done_seen = Some(status.since);
+        }
     }
 
     pub fn set_title(&mut self, raw: &str) {
@@ -449,7 +546,11 @@ mod tests {
 
         let config = TermConfig {
             size: SIZE,
-            ..crate::app::term_config(SIZE, Default::default())
+            ..crate::app::term_config(
+                SIZE,
+                Default::default(),
+                kelp_render::theme::Theme::dark().palette(),
+            )
         };
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
@@ -504,7 +605,7 @@ mod tests {
             ctx,
             (800, 400),
             2.0,
-            crate::app::render_config(),
+            crate::app::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
@@ -543,7 +644,11 @@ mod tests {
     fn snapshot_has_new_size_right_after_resize_without_output() {
         use kelp_term::alacritty::AlacrittyTerminal;
 
-        let config = crate::app::term_config(SIZE, Default::default());
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
         let (ntx, _notes) = mpsc::channel();
@@ -577,7 +682,11 @@ mod tests {
         use kelp_core::ViewPoint;
         use kelp_term::alacritty::AlacrittyTerminal;
 
-        let config = crate::app::term_config(SIZE, Default::default());
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
         let (ntx, notes) = mpsc::channel();
@@ -609,6 +718,120 @@ mod tests {
         assert!(pane.commit_text("\n"));
         wait_exit(&notes);
         assert_eq!(pane.link_at(origin), None, "link scrolled away");
+    }
+
+    #[test]
+    fn tab_badge_follows_the_fused_agent_state_and_done_is_read_once() {
+        use kelp_agents::AgentState;
+
+        use crate::tabbar::TabStatus;
+
+        let mut run = spawn("sleep 1");
+        let t0 = std::time::Instant::now();
+        let now = t0 + Duration::from_secs(60);
+        assert_eq!(run.pane.tab_status(now), None);
+        run.pane
+            .agent
+            .on_report(Some(AgentState::Working), None, t0);
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Working));
+        run.pane
+            .agent
+            .on_report(Some(AgentState::Blocked(None)), None, t0);
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Blocked));
+        run.pane.agent.on_report(Some(AgentState::Idle), None, t0);
+        assert_eq!(run.pane.tab_status(now), None, "idle shows nothing");
+
+        run.pane.agent.on_report(Some(AgentState::Done), None, t0);
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Done));
+        run.pane.mark_seen(now);
+        assert_eq!(run.pane.tab_status(now), None, "seen");
+        // 下一轮又做完了：新的一次 done 要重新提醒。
+        run.pane
+            .agent
+            .on_report(Some(AgentState::Done), None, t0 + Duration::from_secs(5));
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Done));
+    }
+
+    /// 审查要求：detail、name、session_id 在第一个显示它们的地方之前先清理。
+    #[test]
+    fn agent_status_text_is_sanitized() {
+        use kelp_agents::osc::OscOutcome;
+        use kelp_agents::{AgentKind, AgentState};
+
+        let mut run = spawn("sleep 1");
+        let t0 = std::time::Instant::now();
+        run.pane.agent.on_osc(
+            OscOutcome {
+                state: Some(AgentState::Blocked(None)),
+                agent: Some(AgentKind::Claude),
+                detail: Some("approve Bash:\n rm \u{202E}fdp.exe\u{1b}]0;x\u{7}".into()),
+            },
+            t0,
+        );
+        let status = run.pane.agent_status(t0).unwrap();
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("approve Bash: rm fdp.exe]0;x")
+        );
+        run.pane.agent.on_osc(
+            OscOutcome {
+                state: Some(AgentState::Working),
+                agent: None,
+                detail: Some("\u{200B}\n".into()),
+            },
+            t0,
+        );
+        assert_eq!(run.pane.agent_status(t0).unwrap().detail, None);
+        // 复查发现：出错原因和别的 CLI 的 app 名也来自程序，同样要清理。
+        run.pane.agent.on_osc(
+            OscOutcome {
+                state: Some(AgentState::Error(Some("rate\u{202E}_limit\n".into()))),
+                agent: Some(AgentKind::Other("my\u{1b}[2Jcli".into())),
+                detail: None,
+            },
+            t0,
+        );
+        let status = run.pane.agent_status(t0).unwrap();
+        assert_eq!(status.state, AgentState::Error(Some("rate_limit".into())));
+        assert_eq!(status.agent, Some(AgentKind::Other("my[2Jcli".into())));
+    }
+
+    /// 被推迟的探测和融合窗口结束都要让事件循环按时醒来。
+    #[test]
+    fn agent_wake_covers_the_trailing_probe_and_the_fusion_window() {
+        use kelp_agents::osc::OscOutcome;
+        use kelp_agents::{AgentKind, AgentState};
+
+        let mut run = spawn("sleep 1");
+        let t0 = std::time::Instant::now();
+        assert_eq!(run.pane.agent_wake(t0), None);
+        // 审查发现的 bug：限频时请求被直接丢掉，最后一段输出落在 1 s 窗口里时，会话文件的
+        // 状态变化就再也收不到。现在推迟的这一次在间隔到时补上。
+        assert!(run.pane.want_probe(t0));
+        let busy = t0 + Duration::from_millis(500);
+        assert!(!run.pane.want_probe(busy), "throttled");
+        let end = t0 + crate::probe::MIN_INTERVAL;
+        assert_eq!(run.pane.agent_wake(busy), Some(end));
+        assert!(run.pane.want_probe(end), "the trailing probe runs");
+        assert_eq!(run.pane.agent_wake(end), None, "nothing more pending");
+        // hook 在 t0，OSC 在窗口里：窗口结束那一刻要重画。
+        run.pane
+            .agent
+            .on_report(Some(AgentState::Working), None, t0);
+        run.pane.agent.on_osc(
+            OscOutcome {
+                state: Some(AgentState::Idle),
+                agent: Some(AgentKind::Claude),
+                detail: None,
+            },
+            t0 + Duration::from_millis(400),
+        );
+        let wake = run
+            .pane
+            .agent_wake(t0 + Duration::from_millis(400))
+            .unwrap();
+        assert!(wake > t0 && wake <= t0 + Duration::from_secs(1), "{wake:?}");
+        assert_eq!(run.pane.tab_status(wake), None, "idle after the window");
     }
 
     #[test]

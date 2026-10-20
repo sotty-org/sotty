@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use kelp_ipc::{AgentEvent, AgentReport, Auth, Request, Server, ServerHandle, SessionInfo};
 use log::debug;
 
-use crate::tabbar::TabStatus;
+use kelp_agents::{AgentState, BlockedReason};
 
 /// pane_id → token。pane 启动时登记，关闭时删掉；IPC 线程只读。
 #[derive(Clone, Default)]
@@ -81,26 +81,47 @@ fn serve(server: Server, tokens: Tokens, sink: impl IpcSink) -> io::Result<Serve
             }
             None
         }
-        // 会话列表只给本机同一个用户（socket 是 0600），不需要 pane token。
-        Request::SessionList => Some(
-            sink.session_list()
-                .ok_or_else(|| "Kelp did not answer in time".to_owned())
-                .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string())),
-        ),
+        // socket 是 0600，能连上的都是本机同一个用户；但标题里可能有命令行、路径，只给带了
+        // 有效 pane token 的调用方（也就是在 Kelp 某个 tab 里运行的进程）。
+        Request::SessionList { auth } => {
+            let reveal_titles = auth.as_ref().is_some_and(|a| tokens.authorized(a));
+            Some(
+                sink.session_list()
+                    .map(|mut list| {
+                        if !reveal_titles {
+                            list.iter_mut().for_each(|s| s.title.clear());
+                        }
+                        list
+                    })
+                    .ok_or_else(|| "Kelp did not answer in time".to_owned())
+                    .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string())),
+            )
+        }
     })
 }
 
-/// `kelp agent report --state …` 的状态在 tab 上怎么显示（设计草案 §6.4）。
-/// `viewed` 表示这个 tab 现在就在用户眼前（活动 tab 且窗口有焦点）：这时 done 不算未读，不显示。
-pub fn report_status(state: &str, viewed: bool) -> Option<TabStatus> {
-    match state {
-        "working" => Some(TabStatus::Working),
-        "blocked" => Some(TabStatus::Blocked),
-        "done" if !viewed => Some(TabStatus::Done),
-        "error" => Some(TabStatus::Error),
-        // idle、clear、看过的 done、不认识的状态：不显示。
+/// `kelp agent report --state … [--kind …] [--msg …]` → 状态。`Some(None)` 是 `clear`（删掉状态），
+/// 不认识的状态返回 `None`（忽略这条上报）。
+pub fn report_state(
+    state: &str,
+    kind: Option<&str>,
+    msg: Option<&str>,
+) -> Option<Option<AgentState>> {
+    let reason = match kind {
+        Some("permission") => Some(BlockedReason::Permission),
+        Some("question") => Some(BlockedReason::Question),
+        Some("auth") => Some(BlockedReason::Auth),
         _ => None,
-    }
+    };
+    Some(Some(match state {
+        "idle" => AgentState::Idle,
+        "working" => AgentState::Working,
+        "blocked" => AgentState::Blocked(reason),
+        "done" => AgentState::Done,
+        "error" => AgentState::Error(msg.map(str::to_owned)),
+        "clear" => return Some(None),
+        _ => return None,
+    }))
 }
 
 #[cfg(test)]
@@ -200,26 +221,51 @@ mod tests {
             "forged reports must be dropped"
         );
 
-        let list = kelp_ipc::request(
-            handle.path(),
-            METHOD_SESSION_LIST,
-            &serde_json::json!({}),
-            Duration::from_secs(2),
-        )
-        .unwrap();
-        assert_eq!(list[0]["pane_id"], "pane-1");
-        assert_eq!(list[0]["pid"], 42);
+        let list = |params: serde_json::Value| {
+            kelp_ipc::request(
+                handle.path(),
+                METHOD_SESSION_LIST,
+                &params,
+                Duration::from_secs(2),
+            )
+            .unwrap()
+        };
+        // 不带 token：有 pane，但没有标题。
+        let anonymous = list(serde_json::json!({}));
+        assert_eq!(anonymous[0]["pane_id"], "pane-1");
+        assert_eq!(anonymous[0]["pid"], 42);
+        assert_eq!(anonymous[0]["title"], "");
+        // token 不对也一样。
+        assert_eq!(
+            list(serde_json::json!({"pane_id": "pane-1", "token": "nope"}))[0]["title"],
+            ""
+        );
+        // 带上有效的 token 才有标题。
+        assert_eq!(
+            list(serde_json::json!({"pane_id": "pane-1", "token": "secret"}))[0]["title"],
+            "Shell"
+        );
     }
 
     #[test]
-    fn report_states_map_to_tab_badges() {
-        assert_eq!(report_status("working", true), Some(TabStatus::Working));
-        assert_eq!(report_status("blocked", false), Some(TabStatus::Blocked));
-        assert_eq!(report_status("error", true), Some(TabStatus::Error));
-        assert_eq!(report_status("done", false), Some(TabStatus::Done));
-        assert_eq!(report_status("done", true), None, "already seen");
-        assert_eq!(report_status("idle", false), None);
-        assert_eq!(report_status("clear", false), None);
-        assert_eq!(report_status("bogus", false), None);
+    fn report_states_parse() {
+        assert_eq!(
+            report_state("working", None, None),
+            Some(Some(AgentState::Working))
+        );
+        assert_eq!(
+            report_state("blocked", Some("permission"), None),
+            Some(Some(AgentState::Blocked(Some(BlockedReason::Permission))))
+        );
+        assert_eq!(
+            report_state("blocked", None, None),
+            Some(Some(AgentState::Blocked(None)))
+        );
+        assert_eq!(
+            report_state("error", None, Some("rate_limit")),
+            Some(Some(AgentState::Error(Some("rate_limit".into()))))
+        );
+        assert_eq!(report_state("clear", None, None), Some(None));
+        assert_eq!(report_state("bogus", None, None), None);
     }
 }

@@ -38,9 +38,10 @@ const COLOR: u32 = 2u;
 const DOT: u32 = 3u;
 const SPINNER: u32 = 4u;
 const WARNING: u32 = 5u;
-const CLOSE: u32 = 6u;
-const PLUS: u32 = 7u;
-const CHEVRON: u32 = 8u;
+const UNLOCKED: u32 = 6u;
+const CLOSE: u32 = 7u;
+const PLUS: u32 = 8u;
+const CHEVRON: u32 = 9u;
 const TAU: f32 = 6.2831853;
 
 @vertex
@@ -140,6 +141,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let bar = cov(sd_segment(q, vec2<f32>(0.0, -m * 0.35), vec2<f32>(0.0, m * 0.2)) - sw * 0.6);
         let dot = cov(length(q - vec2<f32>(0.0, m * 0.52)) - sw * 0.7);
         return premul(in.color, tri * (1.0 - max(bar, dot)));
+    }
+    if (kind == UNLOCKED) {
+        // 打开的挂锁：实心锁体 + 锁扣（左腿插进锁体，弧，右腿短、和锁体之间留缝）。
+        // 竖线中心对齐像素中心、锁体边缘对齐像素边界（rect 已取整，q 的整数就是像素边界），1x 和 2x 都清晰
+        let top = round(m * 0.15);
+        let body = cov(sd_round_box(q - vec2<f32>(0.0, (top + m) * 0.5), vec2<f32>(round(m * 0.85), (m - top) * 0.5), m * 0.2));
+        let lx = floor(m * 0.42) + 0.5;
+        let cy = -m + sw * 0.5 + lx;
+        let gap = round(m * 0.33);
+        let ry = max(top - gap - sw * 0.5, cy);
+        var arc: f32;
+        if (q.y <= cy) {
+            arc = abs(length(q - vec2<f32>(0.0, cy)) - lx);
+        } else {
+            arc = 1e6;
+        }
+        let left = sd_segment(q, vec2<f32>(-lx, cy), vec2<f32>(-lx, top + 1.0));
+        let right = sd_segment(q, vec2<f32>(lx, cy), vec2<f32>(lx, ry));
+        let shackle = cov(min(arc, min(left, right)) - sw * 0.5);
+        return premul(in.color, max(body, shackle));
     }
     let k = m * 0.7;
     var d: f32 = 1e6;

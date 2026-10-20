@@ -17,7 +17,7 @@ fn server(dir: &Path) -> (ServerHandle, mpsc::Receiver<Incoming>) {
     let handle = Server::bind_in(dir, 7001)
         .unwrap()
         .spawn(move |incoming| {
-            let reply = matches!(incoming.request, Request::SessionList)
+            let reply = matches!(incoming.request, Request::SessionList { .. })
                 .then(|| Ok(json!([{"pane_id": "pane-1", "tab_index": 0, "active": true, "title": "build", "pid": 42, "exited": false}])));
             tx.send(incoming).unwrap();
             reply
@@ -72,6 +72,30 @@ fn agent_event_forwards_the_hook_payload_with_the_agent_pid() {
     assert!(event.auth.verify("tok"));
     assert_eq!(event.payload["session_id"], "s-1");
     // hook 的父进程就是 agent；这里是跑测试的进程。
+    assert_eq!(event.agent_pid, Some(std::process::id()));
+}
+
+/// 审查发现的 bug：hook 命令不是一条简单命令（`… || true`）时，sh 不会 exec，kelp 的父进程
+/// 是每次新起的 sh。之前报上去的 agent_pid 就是这个 sh，所有 hook 都被当成嵌套调用丢掉。
+#[test]
+fn agent_pid_skips_the_shell_running_a_compound_hook_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (handle, rx) = server(tmp.path());
+    let script = format!("'{KELP}' agent event --agent claude --event Stop || true");
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", &script])
+        .env("KELP_SOCKET", handle.path())
+        .env("KELP_PANE_ID", "pane-1")
+        .env("KELP_TOKEN", "tok")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"{}").unwrap();
+    assert!(child.wait().unwrap().success());
+    let Request::AgentEvent(event) = rx.recv_timeout(TIMEOUT).unwrap().request else {
+        panic!()
+    };
+    // 跳过 sh，落到起 sh 的"agent"，也就是跑测试的进程。
     assert_eq!(event.agent_pid, Some(std::process::id()));
 }
 

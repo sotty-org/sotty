@@ -52,6 +52,7 @@ impl ApplicationHandler for App {
             RenderConfig {
                 font: FontConfig {
                     size_pt: 14.0,
+                    fallback: Vec::new(),
                     ..Default::default()
                 },
                 ..Default::default()

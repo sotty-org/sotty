@@ -19,18 +19,24 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, Modifiers, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+#[cfg(target_os = "macos")]
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use kelp_core::ViewPoint;
+use kelp_render::theme::{Theme, UiColors};
 use kelp_render::ui::{Rect, UiList};
 use kelp_render::{
     FontConfig, FrameOutcome, GpuContext, Preedit, RenderConfig, Renderer, SkipReason,
 };
 
+use crate::chrome::{self, Chrome, ChromeInput, TabPlacement};
 use crate::commands::{self, Action, Platform};
+use crate::config::{self, Config};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
+use crate::probe;
 use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabs::{TabId, TabList};
@@ -38,12 +44,13 @@ use crate::tabs::{TabId, TabList};
 /// 按配置创建一个内核。联调期是 kelp-term 的 alacritty 后端，之后是 kelp-vt。
 pub type CoreFactory = Box<dyn Fn(&TermConfig) -> Box<dyn TerminalCore>>;
 
-/// 终端字体和留白。v1 写死，之后从配置文件读。
-pub(crate) fn render_config() -> RenderConfig {
+/// 用户配置 → 渲染器配置。
+pub(crate) fn render_config(config: &Config) -> RenderConfig {
     RenderConfig {
         font: FontConfig {
-            family: "Menlo".to_owned(),
-            size_pt: 13.0,
+            family: config.font.family.clone(),
+            size_pt: config.font.size,
+            fallback: config.font.fallback.clone(),
             language: None,
             thicken: false,
         },
@@ -67,6 +74,8 @@ pub enum UserEvent {
     AgentEvent(kelp_ipc::AgentEvent),
     /// 校验过 token 的状态上报。
     AgentReport(kelp_ipc::AgentReport),
+    /// 进程探测线程的结果。
+    AgentProbe(probe::ProbeResult),
     /// `session.list`：主线程把会话列表发回给 IPC 线程。
     SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>),
 }
@@ -134,24 +143,32 @@ struct WindowState {
     renderer: Renderer,
     /// 渲染器按窗口尺寸和字体度量算出的网格，所有 pane 共用。
     grid: GridState,
+    /// 窗口里各区域的位置（tab 栏、网格、拖动区），窗口尺寸、全屏、scale 变化时重算。
+    chrome: Chrome,
     focused: bool,
     occluded: bool,
     /// 失败帧的重试节奏。
     retry: FrameRetry,
     /// 上次交给 `set_ime_cursor_area` 的矩形，只在变化时再调（§3.2）。
     ime_area: Option<Rect>,
-    /// tab 栏的绘制命令，和上次据以构建它的模型、宽度。模型没变就不重建。
+    /// tab 栏的绘制命令，和上次据以构建它的模型、布局。模型没变就不重建。
     tab_ui: UiList,
     tab_bar: Option<TabBarKey>,
     /// 指针在 tab 栏上的位置（悬停的 tab、关闭按钮或加号）。
     tab_hover: Option<Hit>,
+    /// 当前设在 view 上的原生 tooltip（见 `update_tooltip`），只在变化时才调 AppKit。
+    tooltip: Option<&'static str>,
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
     status_ui: UiList,
-    status: Option<(Option<String>, Rect)>,
+    status: Option<(Option<String>, Rect, UiColors)>,
 }
 
 pub struct App {
     proxy: EventLoopProxy<UserEvent>,
+    /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
+    config: Config,
+    /// 读配置时发现的问题，窗口出来后告诉用户一次。
+    config_problems: Vec<String>,
     core_factory: Option<CoreFactory>,
     window: Option<WindowState>,
     tabs: TabList,
@@ -163,8 +180,14 @@ pub struct App {
     pointer: Option<(f64, f64)>,
     /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
     pressed_close: Option<TabId>,
+    /// 刚取消了一次组字，正在丢弃它残留的 IME 事件（见 `cancel_composition`）。
+    ime_suppressed: bool,
     clipboard: Option<arboard::Clipboard>,
     clipboard_policy: ClipboardPolicy,
+    /// 后台的 agent 进程探测；起不来时为 None，只靠 hook 和 OSC 7501。
+    prober: Option<probe::Prober>,
+    /// 为 agent 定的下一次醒来（融合窗口结束、补探测）。到点后在 about_to_wait 里处理。
+    agent_wake_at: Option<Instant>,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
     ipc: Option<kelp_ipc::ServerHandle>,
     tokens: Tokens,
@@ -174,10 +197,16 @@ pub struct App {
 
 impl App {
     /// `core_factory` 为 `None` 时只开窗口和 tab，不启动 shell（还没有可用的内核后端）。
-    pub fn new(proxy: EventLoopProxy<UserEvent>, core_factory: Option<CoreFactory>) -> Self {
+    pub fn new(
+        proxy: EventLoopProxy<UserEvent>,
+        core_factory: Option<CoreFactory>,
+        loaded: config::Loaded,
+    ) -> Self {
         Self {
             proxy,
             core_factory,
+            config: loaded.config,
+            config_problems: loaded.problems,
             window: None,
             tabs: TabList::default(),
             panes: HashMap::new(),
@@ -185,9 +214,12 @@ impl App {
             held_keys: HeldKeys::default(),
             pointer: None,
             pressed_close: None,
+            ime_suppressed: false,
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
+            prober: None,
+            agent_wake_at: None,
             tokens: Tokens::default(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
@@ -200,6 +232,16 @@ impl App {
             .with_title("Kelp")
             .with_inner_size(LogicalSize::new(1000.0, 640.0))
             .with_visible(false);
+        // 透明标题栏、内容铺满：标题栏这一条显示的是我们画的 tab 栏，颜色跟着主题走；
+        // 标题文字隐藏，但标题照样设，Window 菜单和 Mission Control 要用（kelp-shell.md §2）。
+        #[cfg(target_os = "macos")]
+        let attrs = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true)
+                .with_title_hidden(true)
+        };
         let window = Arc::new(event_loop.create_window(attrs)?);
 
         // 一直开着 IME：macOS 上 dead key 组合也要靠它（§3.2）。
@@ -217,15 +259,18 @@ impl App {
             window.clone(),
             (size.width, size.height),
             window.scale_factor(),
-            render_config(),
+            render_config(&self.config),
             Arc::new(move || {
                 let _ = proxy.send_event(UserEvent::RenderWake);
             }),
         )?;
-        let grid = renderer.grid_size_for(grid_rect(renderer.window_rect()));
+        set_window_background(&window, renderer.theme());
+        let chrome = chrome::layout(&chrome_input(&window, renderer.window_rect()));
+        let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
         window.set_visible(true);
+        self.report_config_problems(&window);
 
         info!(
             "window created, scale factor {}, grid {}x{}",
@@ -237,6 +282,7 @@ impl App {
             window,
             renderer,
             grid: GridState::new(grid),
+            chrome,
             focused: true,
             occluded: false,
             ime_area: None,
@@ -244,6 +290,7 @@ impl App {
             tab_ui,
             tab_bar: None,
             tab_hover: None,
+            tooltip: None,
             status_ui,
             status: None,
         });
@@ -280,7 +327,13 @@ impl App {
             .map(|w| w.grid.current())
             .expect("window before tabs");
         if let Some(factory) = &self.core_factory {
-            let core = factory(&term_config(grid, self.clipboard_policy));
+            // 终端的颜色和渲染器当前的主题一致。
+            let palette = self
+                .window
+                .as_ref()
+                .map(|w| w.renderer.theme().palette())
+                .unwrap_or_else(|| Theme::dark().palette());
+            let core = factory(&term_config(grid, self.clipboard_policy, palette));
             let gate = WakeupGate::default();
             let listener = ProxyListener {
                 tab: id,
@@ -319,6 +372,8 @@ impl App {
     }
 
     fn close_tab(&mut self, event_loop: &ActiveEventLoop, id: TabId) {
+        // Cmd+W 关掉正在组字的 tab：之后走的是 tab_switched(None)，那里不会再取消它。
+        self.cancel_composition(id);
         let previous = self.tabs.active();
         self.tabs.close(id);
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
@@ -340,6 +395,10 @@ impl App {
     fn tab_switched(&mut self, previous: Option<TabId>) {
         let current = self.tabs.active();
         if previous != current {
+            // 正在组字时切走：组字属于原来那个 tab，取消它。
+            if let Some(id) = previous {
+                self.cancel_composition(id);
+            }
             let focused = self.window.as_ref().is_some_and(|w| w.focused);
             if let Some(pane) = previous.and_then(|id| self.panes.get(&id)) {
                 pane.focus(false);
@@ -358,10 +417,79 @@ impl App {
         let focused = self.window.as_ref().is_some_and(|w| w.focused);
         if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id))
             && focused
-            && pane.agent_status == Some(TabStatus::Done)
         {
-            pane.agent_status = None;
+            pane.mark_seen(Instant::now());
         }
+    }
+
+    fn tab_of_pane(&self, pane_id: &str) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|id| self.panes.get(id).is_some_and(|p| p.pane_id == pane_id))
+    }
+
+    /// agent 状态变了之后：用户正看着这个 tab 时，done 直接算已读；然后重画 tab 栏。
+    fn agent_changed(&mut self, tab: TabId) {
+        if self.tabs.active() == Some(tab) {
+            self.mark_active_seen();
+        }
+        self.redraw();
+    }
+
+    fn handle_agent_event(&mut self, event: kelp_ipc::AgentEvent) {
+        let Some(tab) = self.tab_of_pane(&event.auth.pane_id) else {
+            return;
+        };
+        let kind = kelp_agents::AgentKind::from_app(&event.agent);
+        let outcome = kelp_agents::hooks::interpret(&kind, &event.event, &event.payload);
+        let Some(pane) = self.panes.get_mut(&tab) else {
+            return;
+        };
+        let accepted = pane
+            .agent
+            .on_hook(kind, outcome, event.agent_pid, Instant::now());
+        debug!(
+            "agent.event {} {} from pane {}{}",
+            event.agent,
+            event.event,
+            pane.pane_id,
+            if accepted {
+                ""
+            } else {
+                " (ignored: nested agent)"
+            }
+        );
+        self.agent_changed(tab);
+    }
+
+    /// 有输出、或者 shell 开始一条命令时，请求一次进程探测（每个 pane 每秒最多一次）。
+    fn maybe_probe(&mut self, tab: TabId) {
+        let Some(prober) = &self.prober else { return };
+        let Some(pane) = self.panes.get_mut(&tab) else {
+            return;
+        };
+        // 限频时 Pane 记下推迟的这一次，间隔一到由 about_to_wait 补上（见 `agent_timers`）。
+        if pane.want_probe(Instant::now())
+            && let Some(pgid) = pane.foreground_pgid()
+        {
+            prober.request(tab, pgid);
+        }
+    }
+
+    /// agent 的定时事情到点了：补上被推迟的探测；融合窗口结束让 tab 图标变了，重画
+    /// （tab 栏按状态缓存，状态变了才重建），用户正看着的那次 done 记为已读。
+    fn agent_timers(&mut self, now: Instant) {
+        let due: Vec<TabId> = self
+            .panes
+            .iter()
+            .filter(|(_, p)| p.probe_pending && probe::due(p.last_probe, now))
+            .map(|(&tab, _)| tab)
+            .collect();
+        for tab in due {
+            self.maybe_probe(tab);
+        }
+        self.mark_active_seen();
+        self.redraw();
     }
 
     fn handle_agent_report(&mut self, report: kelp_ipc::AgentReport) {
@@ -372,13 +500,18 @@ impl App {
         }) else {
             return;
         };
-        let viewed =
-            self.tabs.active() == Some(tab) && self.window.as_ref().is_some_and(|w| w.focused);
+        let Some(state) =
+            ipc::report_state(&report.state, report.kind.as_deref(), report.msg.as_deref())
+        else {
+            debug!("ignored agent.report with unknown state {:?}", report.state);
+            return;
+        };
         if let Some(pane) = self.panes.get_mut(&tab) {
             debug!("agent.report {} from pane {}", report.state, pane.pane_id);
-            pane.agent_status = ipc::report_status(&report.state, viewed);
+            pane.agent
+                .on_report(state, report.agent_pid, Instant::now());
         }
-        self.redraw();
+        self.agent_changed(tab);
     }
 
     fn session_list(&self) -> Vec<kelp_ipc::SessionInfo> {
@@ -399,6 +532,51 @@ impl App {
                 })
             })
             .collect()
+    }
+
+    /// 换主题：渲染器先换，再让每个终端（包括后台 tab）换调色板，最后作废 tab 栏和状态条的
+    /// 缓存。渲染端不会因为 set_theme 自己让 UI 缓存失效；网格会自动整屏重建。
+    #[expect(dead_code, reason = "主题菜单或跟随系统外观接入后调用")]
+    fn set_theme(&mut self, theme: Theme) {
+        let palette = theme.palette();
+        for pane in self.panes.values() {
+            pane.core().lock().set_palette(&palette);
+        }
+        if let Some(w) = &mut self.window {
+            set_window_background(&w.window, &theme);
+            w.renderer.set_theme(theme);
+            w.tab_bar = None;
+            w.status = None;
+        }
+        self.redraw();
+    }
+
+    /// 取消某个 tab 上正在进行的组字：清掉渲染端的预编辑，让系统输入法丢掉 marked text
+    /// （候选窗消失、不提交），再把 winit 的 IME 关一下再开，重置它自己的组字状态。
+    ///
+    /// 输入法丢弃组字时可能回调视图，产生的 Preedit/Commit 事件要排队，送到时活动 tab 已经
+    /// 换了。所以在 `set_ime_allowed(false)` 排在后面的那个 `Ime::Disabled` 到来之前，
+    /// 丢掉所有 Preedit/Commit，免得提交的字落进新 tab。
+    fn cancel_composition(&mut self, tab: TabId) {
+        let Some(pane) = self.panes.get_mut(&tab) else {
+            return;
+        };
+        if !pane.composing {
+            return;
+        }
+        pane.view.set_preedit(None);
+        pane.composing = false;
+        let Some(w) = &self.window else { return };
+        self.ime_suppressed = true;
+        #[cfg(target_os = "macos")]
+        if let Ok(handle) = w.window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe { kelp_platform::discard_marked_text(handle.ns_view) };
+        }
+        w.window.set_ime_allowed(false);
+        w.window.set_ime_allowed(true);
     }
 
     fn active_pane(&self) -> Option<&Pane> {
@@ -518,6 +696,29 @@ impl App {
                 TermEvent::ClipboardLoad { kind } => {
                     debug!("denied OSC 52 read of {kind:?} from {tab:?}");
                 }
+                TermEvent::ProgramStatus(change) => {
+                    if let Some(outcome) = kelp_agents::osc::interpret(&change)
+                        && let Some(pane) = self.panes.get_mut(&tab)
+                    {
+                        pane.agent.on_osc(outcome, Instant::now());
+                        self.agent_changed(tab);
+                    }
+                }
+                // shell 重新显示提示符：前台的 agent 结束了。
+                TermEvent::PromptStart => {
+                    if let Some(pane) = self.panes.get_mut(&tab) {
+                        pane.agent.on_prompt_start();
+                        pane.last_probe = None;
+                    }
+                    self.agent_changed(tab);
+                }
+                // 开始跑一条命令：可能就是 claude / codex，马上探测一次。
+                TermEvent::CommandStart => {
+                    if let Some(pane) = self.panes.get_mut(&tab) {
+                        pane.last_probe = None;
+                    }
+                    self.maybe_probe(tab);
+                }
                 other => debug!("{tab:?}: {other:?}"),
             }
         }
@@ -540,6 +741,11 @@ impl App {
     }
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
+        // 被取消的组字残留的事件都在取消时同步排进了队列，排在这次按键前面；到这里还没等到
+        // Disabled 的话也不再等，免得输入法从此失灵。
+        if event.state == ElementState::Pressed {
+            self.ime_suppressed = false;
+        }
         // 松开：只有按下交给过内核的键才把松开交给它，并且交给当时收到按下的 pane。
         // 被快捷键或原生菜单吃掉的按下从没交给内核，它们的松开也就不会发出去（review #7）。
         if event.state == ElementState::Released {
@@ -588,6 +794,18 @@ impl App {
     }
 
     fn handle_ime(&mut self, ime: Ime) {
+        if self.ime_suppressed {
+            // 见 cancel_composition：取消组字之后、Disabled 到来之前的 IME 事件属于被取消的组字。
+            // Enabled 表示新一次组字开始了（万一 Disabled 没来，也不能一直丢下去），照常处理。
+            match ime {
+                Ime::Disabled => {
+                    self.ime_suppressed = false;
+                    return;
+                }
+                Ime::Enabled => self.ime_suppressed = false,
+                _ => return,
+            }
+        }
         match ime {
             // 预编辑只在渲染端合成，盖在光标所在行上，不写进内核（kelp-render §5.8）。
             Ime::Preedit(text, cursor) => {
@@ -609,6 +827,7 @@ impl App {
 
     fn set_preedit(&mut self, preedit: Option<Preedit>) {
         if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id)) {
+            pane.composing = preedit.is_some();
             pane.view.set_preedit(preedit);
             self.redraw();
         }
@@ -628,8 +847,8 @@ impl App {
         {
             let model = self.tab_bar_model();
             let w = self.window.as_mut().expect("checked above");
-            let layout = tabbar::layout(model.tabs.len(), key.width, model.active);
-            tabbar::build(&mut w.tab_ui, &model, &layout);
+            let layout = tab_layout(&w.chrome, model.tabs.len(), model.active);
+            tabbar::build(&mut w.tab_ui, &model, &layout, &key.colors);
             w.tab_bar = Some(key);
         }
         let Some(w) = &mut self.window else { return };
@@ -641,16 +860,21 @@ impl App {
             .as_deref()
             .and_then(|p| p.hovered_link.as_ref())
             .map(|link| display_uri(&link.uri, 300));
-        let status = (status_text, window_rect);
+        let status = (status_text, window_rect, w.renderer.theme().ui.clone());
         if w.status.as_ref() != Some(&status) {
-            status::build(&mut w.status_ui, status.0.as_deref(), window_rect);
+            status::build(
+                &mut w.status_ui,
+                status.0.as_deref(),
+                window_rect,
+                &status.2,
+            );
             w.status = Some(status);
         }
 
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
         if let Some(pane) = pane.as_deref_mut() {
-            pane.draw(&mut frame, grid_rect(window_rect));
+            pane.draw(&mut frame, w.chrome.grid);
         }
         // 画在网格之上。
         frame.ui(&mut w.status_ui);
@@ -683,6 +907,7 @@ impl App {
     }
 
     fn tab_bar_key(&self) -> TabBarKey {
+        let now = Instant::now();
         TabBarKey {
             tabs: self
                 .tabs
@@ -693,21 +918,27 @@ impl App {
                         id,
                         pane.map_or(0, |p| p.title_generation),
                         pane.is_some_and(|p| p.exited.is_some()),
-                        pane.and_then(|p| p.agent_status),
+                        pane.and_then(|p| p.tab_status(now)),
+                        pane.is_some_and(Pane::bypass),
                     )
                 })
                 .collect(),
             active: self.tabs.active_index(),
             hovered: self.window.as_ref().and_then(|w| w.tab_hover),
-            width: self
+            bar: self
                 .window
                 .as_ref()
-                .map_or(0.0, |w| w.renderer.window_rect().w),
+                .map(|w| (w.chrome.tab_strip, w.chrome.reserve_x)),
+            colors: self
+                .window
+                .as_ref()
+                .map_or_else(|| Theme::dark().ui, |w| w.renderer.theme().ui.clone()),
         }
     }
 
     /// tab 栏要显示的内容。标题用 Pane 里缓存的 OSC 0/2 标题（已经去掉了 agent 的状态字形）。
     fn tab_bar_model(&self) -> TabBarModel {
+        let now = Instant::now();
         let tabs = self
             .tabs
             .iter()
@@ -719,8 +950,9 @@ impl App {
                     .unwrap_or_else(|| "Shell".to_owned());
                 TabItem {
                     title,
-                    status: pane.and_then(|p| p.agent_status),
+                    status: pane.and_then(|p| p.tab_status(now)),
                     exited: pane.is_some_and(|p| p.exited.is_some()),
+                    bypass: pane.is_some_and(Pane::bypass),
                 }
             })
             .collect();
@@ -749,29 +981,123 @@ impl App {
         self.set_hover(link);
     }
 
+    /// 配置文件有问题（已经用默认值启动）：在窗口上挂一个不阻塞的原生提示，只提示一次。
+    fn report_config_problems(&mut self, window: &Window) {
+        let problems = std::mem::take(&mut self.config_problems);
+        if problems.is_empty() {
+            return;
+        }
+        let detail = config_problem_detail(&problems);
+        #[cfg(target_os = "macos")]
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe {
+                kelp_platform::notice(
+                    handle.ns_view,
+                    "Some settings could not be applied",
+                    &detail,
+                )
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (window, detail);
+    }
+
+    /// 按现在的指针位置、tab 布局和各 tab 的 bypass 标记设置原生 tooltip。每轮事件之后都调
+    /// （见 `about_to_wait`），所以 tab 关闭、切换、布局变化、agent 退出之后不会残留。
+    fn update_tooltip(&mut self) {
+        let Some(w) = &self.window else { return };
+        let scale = w.window.scale_factor();
+        let pointer = self
+            .pointer
+            .map(|(x, y)| ((x / scale) as f32, (y / scale) as f32));
+        // 指针不在 tab 栏上（大多数时候）：不用算布局。动画期间这里每帧都会跑。
+        let in_bar = pointer.is_some_and(|(x, y)| chrome::contains(w.chrome.tab_strip, x, y));
+        if !in_bar && w.tooltip.is_none() {
+            return;
+        }
+        let layout = tab_layout(&w.chrome, self.tabs.len(), self.tabs.active_index());
+        let bypass: Vec<bool> = self
+            .tabs
+            .iter()
+            .map(|id| {
+                self.panes
+                    .get(&id)
+                    .is_some_and(|p| p.exited.is_none() && p.bypass())
+            })
+            .collect();
+        let want = tabbar::tooltip_at(&layout, &bypass, pointer);
+        if want == w.tooltip {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(handle) = w.window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe { kelp_platform::set_tooltip(handle.ns_view, want) };
+        }
+        if let Some(w) = &mut self.window {
+            w.tooltip = want;
+        }
+    }
+
+    /// 物理像素坐标换成逻辑 pt。
+    fn logical(w: &WindowState, pos: (f64, f64)) -> (f32, f32) {
+        let scale = w.window.scale_factor();
+        ((pos.0 / scale) as f32, (pos.1 / scale) as f32)
+    }
+
     fn in_tab_bar(&self, pos: (f64, f64)) -> bool {
-        self.window
-            .as_ref()
-            .is_some_and(|w| pos.1 / w.window.scale_factor() < f64::from(tabbar::BAR_HEIGHT))
+        self.window.as_ref().is_some_and(|w| {
+            let (x, y) = Self::logical(w, pos);
+            chrome::contains(w.chrome.tab_strip, x, y)
+        })
     }
 
     /// 物理像素坐标落在 tab 栏的哪里。
     fn tab_bar_hit(&self, pos: (f64, f64)) -> Option<Hit> {
         let w = self.window.as_ref()?;
-        let scale = w.window.scale_factor();
-        let layout = tabbar::layout(
-            self.tabs.len(),
-            w.renderer.window_rect().w,
-            self.tabs.active_index(),
-        );
-        tabbar::hit(&layout, (pos.0 / scale) as f32, (pos.1 / scale) as f32)
+        let layout = tab_layout(&w.chrome, self.tabs.len(), self.tabs.active_index());
+        let (x, y) = Self::logical(w, pos);
+        tabbar::hit(&layout, x, y)
+    }
+
+    /// 窗口尺寸、全屏状态或 scale 变了：重读标题栏几何，重算各区域，tab 栏要重建。
+    fn relayout(&mut self) {
+        if let Some(w) = &mut self.window {
+            w.chrome = chrome::layout(&chrome_input(&w.window, w.renderer.window_rect()));
+            w.tab_bar = None;
+        }
+    }
+
+    /// 在 tab 栏的拖动区（不在 tab、×、+ 上）按下左键：单击拖动窗口，双击按系统设置缩放或
+    /// 最小化（kelp-shell.md §2.4）。winit 在 mouseDown 里同步分发事件，这时 AppKit 的
+    /// 当前事件就是这次按下。
+    fn titlebar_press(&self, pos: (f64, f64)) {
+        let Some(w) = &self.window else { return };
+        let (x, y) = Self::logical(w, pos);
+        if !w.chrome.in_drag(x, y) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(handle) = w.window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe { kelp_platform::titlebar_mouse_down(handle.ns_view) };
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = w.window.drag_window();
     }
 
     /// 指针所在格子上现在的超链接。每次都重新问内核，不用缓存：内容可能已经滚动了。
     fn link_under(&self, pos: (f64, f64)) -> Option<kelp_core::Hyperlink> {
         let w = self.window.as_ref()?;
         let m = w.renderer.cell_metrics();
-        let origin = grid_origin_px(w.window.scale_factor());
+        let origin = grid_origin_px(w.chrome.grid, w.window.scale_factor());
         let point = cell_at(pos, origin, (m.cell_w, m.cell_h), w.grid.current())?;
         self.active_pane()?.link_at(point)
     }
@@ -811,7 +1137,7 @@ impl App {
                 // 关闭在松开时才执行（见 `release_click`），按下只记下是哪个 ×。
                 Some(Hit::Close(i)) => self.pressed_close = self.tabs.get(i),
                 Some(Hit::Plus) => self.open_tab(event_loop),
-                None => {}
+                None => self.titlebar_press(pos),
             }
             return;
         }
@@ -886,6 +1212,13 @@ impl ApplicationHandler<UserEvent> for App {
                     let _ = proxy.send_event(UserEvent::Command(id, repeat));
                 });
         }
+        let proxy = Mutex::new(self.proxy.clone());
+        self.prober = probe::Prober::spawn(move |result| {
+            let _ = proxy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send_event(UserEvent::AgentProbe(result));
+        });
         match ipc::start(
             self.tokens.clone(),
             ProxySink(Mutex::new(self.proxy.clone())),
@@ -908,6 +1241,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(pane) = self.panes.get(&tab) {
                     pane.wakeup.reset();
                 }
+                // agent 在输出：顺便确认一下前台跑的是谁（限频）。
+                self.maybe_probe(tab);
                 // 后台 tab 照常解析，但不画。
                 if self.tabs.active() == Some(tab) {
                     self.redraw();
@@ -918,6 +1253,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(pane) = self.panes.get_mut(&tab) {
                     info!("pane {} exited: {status:?}", pane.pane_id);
                     pane.exited = Some(status);
+                    pane.agent.on_child_exit();
                 }
                 self.redraw();
             }
@@ -932,10 +1268,13 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::RenderWake => self.redraw(),
             UserEvent::AgentReport(report) => self.handle_agent_report(report),
             // 原始 hook 事件的解析和状态融合是 kelp-agents 的事，接进来之前只记日志。
-            UserEvent::AgentEvent(event) => debug!(
-                "agent.event {} {} from pane {}",
-                event.agent, event.event, event.auth.pane_id
-            ),
+            UserEvent::AgentEvent(event) => self.handle_agent_event(event),
+            UserEvent::AgentProbe((tab, detected, session)) => {
+                if let Some(pane) = self.panes.get_mut(&tab) {
+                    pane.agent.on_detected(detected, session, Instant::now());
+                    self.agent_changed(tab);
+                }
+            }
             UserEvent::SessionList(reply) => {
                 let _ = reply.send(self.session_list());
             }
@@ -943,6 +1282,13 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // agent 的定时事情（融合窗口结束、补探测）不受窗口遮挡影响，单独排。
+        let now = Instant::now();
+        if self.agent_wake_at.is_some_and(|t| t <= now) {
+            self.agent_timers(now);
+        }
+        self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
+        self.update_tooltip();
         // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
         if self.apply_pending_grid() {
             self.redraw();
@@ -950,20 +1296,22 @@ impl ApplicationHandler<UserEvent> for App {
         // tab 上有 spinner 时，渲染器给出下一帧的时间；没有动画（或窗口被遮挡）时一直等事件。
         // 窗口被遮挡时不画，渲染器给的动画时间也就不会往前走，照着 WaitUntil 会空转、
         // CPU 跑满。这时只等事件，Occluded(false) 会触发重画。
-        let wakeup = self.window.as_ref().filter(|w| !w.occluded).and_then(|w| {
-            let animation = w.renderer.next_wakeup();
-            [animation, w.retry.at()].into_iter().flatten().min()
+        let plan = self.window.as_ref().map_or(Wake::Wait, |w| {
+            wake_plan(
+                w.occluded,
+                w.renderer.next_wakeup(),
+                w.retry.at(),
+                Instant::now(),
+            )
         });
-        match wakeup {
-            Some(t) if t > Instant::now() => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
-            // 已经过去的时间点（动画该出下一帧了，或者重试到点了）：现在就请求一帧，然后只等
-            // 事件，不能拿过去的时间去 WaitUntil，那样会立刻到期、空转。
-            Some(_) => {
+        match plan {
+            Wake::At(t) => event_loop.set_control_flow(wait_until(Some(t), self.agent_wake_at)),
+            Wake::Now => {
                 self.redraw_if_due();
                 self.redraw();
-                event_loop.set_control_flow(ControlFlow::Wait);
+                event_loop.set_control_flow(wait_until(None, self.agent_wake_at));
             }
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            Wake::Wait => event_loop.set_control_flow(wait_until(None, self.agent_wake_at)),
         }
     }
 
@@ -1041,27 +1389,33 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => self.release_click(event_loop),
             WindowEvent::Resized(size) => {
+                // 进出全屏也会来一次 Resized，红绿灯的让位跟着重读。
                 if let Some(w) = &mut self.window {
                     w.renderer.resize((size.width, size.height));
-                    let grid = w
-                        .renderer
-                        .grid_size_for(grid_rect(w.renderer.window_rect()));
+                }
+                self.relayout();
+                if let Some(w) = &self.window {
+                    let grid = w.renderer.grid_size_for(w.chrome.grid);
                     self.grid_changed(grid);
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 info!("scale factor changed to {scale_factor}");
                 // winit 保持逻辑尺寸，随后还会来一次 Resized（§4.3）。
-                if let Some(w) = &mut self.window {
-                    match w.renderer.set_scale_factor(scale_factor) {
-                        Ok(_) => {
-                            let grid = w
-                                .renderer
-                                .grid_size_for(grid_rect(w.renderer.window_rect()));
+                let applied = self
+                    .window
+                    .as_mut()
+                    .map(|w| w.renderer.set_scale_factor(scale_factor));
+                match applied {
+                    Some(Ok(_)) => {
+                        self.relayout();
+                        if let Some(w) = &self.window {
+                            let grid = w.renderer.grid_size_for(w.chrome.grid);
                             self.grid_changed(grid);
                         }
-                        Err(err) => warn!("failed to apply scale factor {scale_factor}: {err:#}"),
                     }
+                    Some(Err(err)) => warn!("failed to apply scale factor {scale_factor}: {err:#}"),
+                    None => {}
                 }
             }
             WindowEvent::RedrawRequested => self.render(),
@@ -1070,12 +1424,16 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-pub(crate) fn term_config(size: GridSize, clipboard: ClipboardPolicy) -> TermConfig {
+pub(crate) fn term_config(
+    size: GridSize,
+    clipboard: ClipboardPolicy,
+    palette: Palette,
+) -> TermConfig {
     TermConfig {
         size,
         // libghostty 的经验：按字节限制才快（handoff §4）。默认 10 MiB，和 kelp-vt 再对。
         scrollback_bytes: 10 << 20,
-        palette: Palette::xterm(),
+        palette,
         identity: Identity {
             name: "Kelp".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1096,6 +1454,61 @@ fn needs_another_frame(outcome: FrameOutcome) -> bool {
         FrameOutcome::NeedsRedraw(_)
             | FrameOutcome::Skipped(SkipReason::Reconfigured | SkipReason::Timeout)
     )
+}
+
+/// 事件循环接下来怎么等。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Wake {
+    /// 到这个时间点再醒来画一帧（WaitUntil）。
+    At(Instant),
+    /// 时间点已经过去：现在就请求一帧，然后只等事件。不能拿过去的时间去 WaitUntil，
+    /// 那样会立刻到期、空转。
+    Now,
+    /// 没有动画，或者窗口被遮挡：只等事件，`Occluded(false)` 会触发重画。
+    Wait,
+}
+
+/// 根据动画（tab 上的 spinner）和失败帧重试的时间点决定怎么等。动画的时间点读到时可能
+/// 已经过去了（它按帧开始时刻算下一格），这时必须马上画，否则 spinner 会停住。
+pub(crate) fn wake_plan(
+    occluded: bool,
+    animation: Option<Instant>,
+    retry: Option<Instant>,
+    now: Instant,
+) -> Wake {
+    if occluded {
+        return Wake::Wait;
+    }
+    match [animation, retry].into_iter().flatten().min() {
+        Some(t) if t > now => Wake::At(t),
+        Some(_) => Wake::Now,
+        None => Wake::Wait,
+    }
+}
+
+/// 提示框里的说明：最多列 [`MAX_SHOWN_PROBLEMS`] 条，每条清理过（里面可能引用了文件内容）。
+fn config_problem_detail(problems: &[String]) -> String {
+    let mut lines: Vec<String> = problems
+        .iter()
+        .take(MAX_SHOWN_PROBLEMS)
+        .map(|p| crate::sanitize::clean(p, 300))
+        .collect();
+    if problems.len() > MAX_SHOWN_PROBLEMS {
+        lines.push(format!("and {} more", problems.len() - MAX_SHOWN_PROBLEMS));
+    }
+    lines.push(String::new());
+    lines.push("Kelp started with the default value for each of these.".to_owned());
+    lines.join("\n")
+}
+
+const MAX_SHOWN_PROBLEMS: usize = 8;
+
+/// 渲染要的醒来时间和 agent 要的取早的那个；都没有就只等事件。
+pub(crate) fn wait_until(render: Option<Instant>, agent: Option<Instant>) -> ControlFlow {
+    match render.into_iter().chain(agent).min() {
+        Some(t) => ControlFlow::WaitUntil(t),
+        None => ControlFlow::Wait,
+    }
 }
 
 /// 按下和松开都落在同一个 tab 的 × 上才关它。`released` 是松开时指针下那个 × 所属的 tab。
@@ -1153,10 +1566,13 @@ impl FrameRetry {
 /// tab 栏上次构建时的输入，变了才重建。
 #[derive(Debug, PartialEq)]
 struct TabBarKey {
-    tabs: Vec<(TabId, u64, bool, Option<TabStatus>)>,
+    tabs: Vec<(TabId, u64, bool, Option<TabStatus>, bool)>,
     active: usize,
     hovered: Option<Hit>,
-    width: f32,
+    /// tab 栏的矩形和给红绿灯让出的起点。
+    bar: Option<(Rect, f32)>,
+    /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
+    colors: UiColors,
 }
 
 /// 按下已经交给内核的键。kitty 键盘协议要求按下和松开成对：只有按下发过的键才发松开，
@@ -1249,22 +1665,70 @@ fn closes_exited_tab(key: &Key, mods: ModifiersState) -> bool {
     )
 }
 
-/// 网格占的区域：tab 栏以下的整个窗口，逻辑像素。
-fn grid_rect(window: Rect) -> Rect {
-    Rect::new(
-        0.0,
-        tabbar::BAR_HEIGHT,
-        window.w,
-        (window.h - tabbar::BAR_HEIGHT).max(0.0),
-    )
+/// 读标题栏几何，拼出 [`chrome::layout`] 的输入。第一版只有顶部 tab 栏。
+fn chrome_input(window: &Window, window_rect: Rect) -> ChromeInput {
+    let (titlebar_height, buttons) = titlebar(window);
+    ChromeInput {
+        width: window_rect.w,
+        height: window_rect.h,
+        placement: TabPlacement::Top,
+        titlebar_height,
+        buttons,
+        sidebar_width: chrome::DEFAULT_SIDEBAR,
+        title_strip: true,
+    }
+}
+
+/// 系统标题栏压在内容上的高度和红绿灯区域，逻辑 pt。全屏时是 (0, None)。
+#[cfg(target_os = "macos")]
+fn titlebar(window: &Window) -> (f32, Option<Rect>) {
+    let metrics = window.window_handle().ok().and_then(|handle| {
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return None;
+        };
+        // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+        unsafe { kelp_platform::titlebar_metrics(handle.ns_view) }
+    });
+    let Some(m) = metrics else {
+        return (0.0, None);
+    };
+    let buttons = m
+        .buttons
+        .map(|b| Rect::new(b.x as f32, b.y as f32, b.w as f32, b.h as f32));
+    (m.height as f32, buttons)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn titlebar(_window: &Window) -> (f32, Option<Rect>) {
+    (0.0, None)
+}
+
+/// 窗口背景色设成终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。
+fn set_window_background(window: &Window, theme: &Theme) {
+    #[cfg(target_os = "macos")]
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+    {
+        let bg = theme.terminal.bg;
+        // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+        unsafe { kelp_platform::set_window_background(handle.ns_view, [bg.r, bg.g, bg.b]) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, theme);
+}
+
+fn tab_layout(chrome: &Chrome, count: usize, active: usize) -> tabbar::Layout {
+    tabbar::layout(chrome.tab_strip, chrome.reserve_x, count, active)
 }
 
 /// 第一个格子左上角在窗口里的物理像素坐标：网格区域的原点加上留白，算法和渲染器的
-/// `Frame::pane` 一致。渲染端的 `ime_cursor_area` 进 main 以后，候选窗改用它给的坐标。
-fn grid_origin_px(scale_factor: f64) -> (u32, u32) {
-    let pad = (render_config().padding as f64 * scale_factor).round() as u32;
-    let top = (f64::from(tabbar::BAR_HEIGHT) * scale_factor).round() as u32;
-    (pad, top + pad)
+/// `Frame::pane` 一致（逻辑坐标乘 scale 后四舍五入，再加四舍五入过的留白）。
+fn grid_origin_px(grid: Rect, scale_factor: f64) -> (u32, u32) {
+    let s = scale_factor as f32;
+    let pad = (RenderConfig::default().padding as f64 * scale_factor).round() as u32;
+    let x = (grid.x * s).round().max(0.0) as u32;
+    let y = (grid.y * s).round().max(0.0) as u32;
+    (x + pad, y + pad)
 }
 
 /// 窗口内的物理像素坐标 → 视口里的格子。`origin` 是第一个格子的左上角。落在留白、
@@ -1504,18 +1968,22 @@ mod tests {
 
     #[test]
     fn grid_sits_below_the_tab_bar() {
-        // 2x 屏：tab 栏 34 逻辑像素 = 68 物理像素，再加 6 逻辑像素的留白。
-        assert_eq!(grid_origin_px(2.0), (12, 68 + 12));
-        let rect = grid_rect(Rect::new(0.0, 0.0, 800.0, 600.0));
-        assert_eq!(
-            (rect.y, rect.h),
-            (tabbar::BAR_HEIGHT, 600.0 - tabbar::BAR_HEIGHT)
-        );
+        // macOS 27 的透明标题栏：tab 栏 32 pt，红绿灯在 x 9..69（kelp-shell.md §2.2）。
+        let chrome = chrome::layout(&ChromeInput {
+            width: 800.0,
+            height: 600.0,
+            placement: TabPlacement::Top,
+            titlebar_height: 32.0,
+            buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
+            sidebar_width: chrome::DEFAULT_SIDEBAR,
+            title_strip: true,
+        });
+        assert_eq!((chrome.grid.y, chrome.grid.h), (32.0, 568.0));
+        // 2x 屏：tab 栏 32 逻辑像素 = 64 物理像素，再加 6 逻辑像素的留白。
+        let origin = grid_origin_px(chrome.grid, 2.0);
+        assert_eq!(origin, (12, 64 + 12));
         // tab 栏里的点不落在任何格子上。
-        assert_eq!(
-            cell_at((100.0, 40.0), grid_origin_px(2.0), (16, 32), GRID),
-            None
-        );
+        assert_eq!(cell_at((100.0, 40.0), origin, (16, 32), GRID), None);
     }
 
     #[test]
@@ -1543,6 +2011,70 @@ mod tests {
             cell_at((50.0, 12.0 + 32.0 * 24.0), (12, 12), (16, 32), GRID),
             None
         );
+    }
+
+    #[test]
+    fn config_reaches_the_renderer_font() {
+        let mut config = Config::default();
+        config.font.family = "Maple Mono NF CN".to_owned();
+        config.font.size = 15.0;
+        let rc = render_config(&config);
+        assert_eq!(
+            (rc.font.family.as_str(), rc.font.size_pt),
+            ("Maple Mono NF CN", 15.0)
+        );
+        assert_eq!(render_config(&Config::default()).font.family, "Menlo");
+    }
+
+    #[test]
+    fn config_problems_are_listed_cleaned_and_capped() {
+        let problems: Vec<String> = (0..10).map(|i| format!("problem {i}\u{202E}")).collect();
+        let detail = config_problem_detail(&problems);
+        assert!(detail.starts_with("problem 0\nproblem 1\n"), "{detail}");
+        assert!(!detail.contains('\u{202E}'));
+        assert!(!detail.contains("problem 8"));
+        assert!(detail.contains("and 2 more"));
+        assert!(detail.ends_with("Kelp started with the default value for each of these."));
+    }
+
+    #[test]
+    fn agent_wakes_are_kept_even_without_animation() {
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(300);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(wait_until(None, None), ControlFlow::Wait);
+        assert_eq!(wait_until(None, Some(soon)), ControlFlow::WaitUntil(soon));
+        assert_eq!(
+            wait_until(Some(later), Some(soon)),
+            ControlFlow::WaitUntil(soon)
+        );
+        assert_eq!(
+            wait_until(Some(soon), Some(later)),
+            ControlFlow::WaitUntil(soon)
+        );
+    }
+
+    #[test]
+    fn wake_plan_redraws_now_for_past_deadlines_and_waits_when_hidden() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(125);
+        let past = now - Duration::from_millis(1);
+        assert_eq!(wake_plan(false, Some(later), None, now), Wake::At(later));
+        // spinner 的下一格已经过去：马上画，而不是 Wait（以前 spinner 会停在这里）。
+        assert_eq!(wake_plan(false, Some(past), None, now), Wake::Now);
+        assert_eq!(wake_plan(false, None, Some(later), now), Wake::At(later));
+        assert_eq!(
+            wake_plan(
+                false,
+                Some(later),
+                Some(now + Duration::from_millis(50)),
+                now
+            ),
+            Wake::At(now + Duration::from_millis(50))
+        );
+        assert_eq!(wake_plan(false, None, None, now), Wake::Wait);
+        // 被遮挡时不管有没有动画都只等事件。
+        assert_eq!(wake_plan(true, Some(past), Some(past), now), Wake::Wait);
     }
 
     #[test]

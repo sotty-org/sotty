@@ -17,7 +17,8 @@ use crate::font::ui_text::UiTextSystem;
 use crate::font::{CellMetrics, FontBackend, FontConfig};
 use crate::glyph::{GlyphConfig, Glyphs, Waker};
 use crate::gpu::GpuContext;
-use crate::grid::{BuildCtx, CellColors, CellInstance, PaneStats, PaneView};
+use crate::grid::{BuildCtx, CellColors, CellInstance, GridDraw, PaneStats, PaneView};
+use crate::image::{self, ImageConfig, ImageInstance, ImageStats, Images};
 use crate::theme::Theme;
 use crate::ui::draw::{self as ui_draw, SPINNER_FPS, UiCache};
 use crate::ui::{Rect, TextLayout, TextMeasurer, TextMetrics, TextStyle, UiList};
@@ -35,6 +36,8 @@ pub struct RenderConfig {
     pub glyphs: GlyphConfig,
     /// desired_maximum_frame_latency；改成 1 能降低输入延迟，但可能掉帧，待实测（§7.3）
     pub frame_latency: u32,
+    /// 内嵌图片的纹理缓存
+    pub images: ImageConfig,
 }
 
 impl Default for RenderConfig {
@@ -45,6 +48,7 @@ impl Default for RenderConfig {
             padding: 6.0,
             glyphs: GlyphConfig::default(),
             frame_latency: 2,
+            images: ImageConfig::default(),
         }
     }
 }
@@ -124,6 +128,8 @@ pub struct Renderer {
     /// app 用 `set_occluded` 告知的遮挡状态
     hidden: bool,
     last_clear: Rgb,
+    images: Images,
+    image_pipeline: wgpu::RenderPipeline,
 }
 
 /// 多少帧没画过的 UiList 释放缓存（约 5 秒 @120 Hz）
@@ -131,10 +137,12 @@ const UI_CACHE_TTL: u64 = 600;
 
 enum Draw {
     Grid {
-        buffer: wgpu::Buffer,
-        rows: wgpu::BindGroup,
-        ranges: Vec<std::ops::Range<u32>>,
+        grid: GridDraw,
         scissor: [u32; 4],
+        /// 按 `ImageLayer` 分三层：(纹理, 在本帧图片实例缓冲里的下标)
+        images: [Vec<(wgpu::BindGroup, u32)>; 3],
+        /// 图片只画在网格的格子区域里，不进 padding（审查 #4）
+        image_scissor: [u32; 4],
     },
     Ui {
         buffer: wgpu::Buffer,
@@ -153,6 +161,8 @@ pub struct Frame<'r> {
     /// 本帧有 UI 字形放不进图集，需要再画一帧
     incomplete: bool,
     animating: bool,
+    /// 本帧所有 pane 的图片实例，present 时一次上传
+    image_instances: Vec<ImageInstance>,
 }
 
 impl Renderer {
@@ -311,7 +321,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&layout), Some(&row_layout)],
             immediate_size: 0,
         });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Uint16x2, 3 => Unorm8x4, 4 => Uint16x2];
+        let attrs = wgpu::vertex_attr_array![0 => Sint16x2, 1 => Uint16x2, 2 => Uint16x2, 3 => Unorm8x4, 4 => Uint16x2];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("grid pipeline"),
             layout: Some(&pipeline_layout),
@@ -346,7 +356,9 @@ impl Renderer {
         });
         let bind_group = Self::make_bind_group(device, &layout, &globals, &glyphs);
         let ui_pipeline = ui_draw::pipeline(device, &layout, format);
-        let ui_text = UiTextSystem::new(&cfg.font.family);
+        let ui_text = UiTextSystem::new(&cfg.font.family, &cfg.font.fallback);
+        let images = Images::new(device, cfg.images.clone(), waker.clone());
+        let image_pipeline = image::pipeline(device, &layout, &images.layout, format);
         // 还没画过 pane 时用主题背景色清屏
         let theme_bg = cfg.theme.terminal.bg;
         let r = Renderer {
@@ -376,6 +388,8 @@ impl Renderer {
             backoff: Backoff::default(),
             hidden: false,
             last_clear: theme_bg,
+            images,
+            image_pipeline,
         };
         r.write_globals();
         Ok(r)
@@ -461,6 +475,11 @@ impl Renderer {
         self.cfg.theme = theme;
     }
 
+    /// 字体配置里装不上的字体名（主字体和回退列表）。主字体装不上时已经改用 Menlo。
+    pub fn missing_fonts(&self) -> &[String] {
+        self.glyphs.fonts().missing()
+    }
+
     /// 文字测量器，可以交给 `UiList::new`，也可以随时直接测量
     pub fn text_measurer(&self) -> TextMeasurer {
         TextMeasurer {
@@ -490,6 +509,11 @@ impl Renderer {
 
     /// 当前缓存着 GPU 数据的 UiList 个数（测试用）
     #[doc(hidden)]
+    /// 图片纹理缓存的状态（测试和调试用）
+    pub fn image_stats(&self) -> ImageStats {
+        self.images.stats()
+    }
+
     pub fn ui_cache_len(&self) -> usize {
         self.ui_caches.len()
     }
@@ -595,6 +619,7 @@ impl Renderer {
     /// 时钟由调用方传入，golden 测试用它固定 spinner 的相位
     pub fn begin_frame_at(&mut self, now: Instant) -> Frame<'_> {
         self.glyphs.begin_frame();
+        self.images.begin_frame(&self.ctx.device, &self.ctx.queue);
         self.frame_no += 1;
         let encoder = self
             .ctx
@@ -611,6 +636,7 @@ impl Renderer {
             now,
             animating: false,
             incomplete: false,
+            image_instances: Vec::new(),
         }
     }
 
@@ -698,8 +724,9 @@ impl Frame<'_> {
         let mut stats = PaneStats::default();
         let origin = [x0 + pad, y0 + pad];
         // 同步输出中内核没写快照，平时不用动；但如果图集页被淘汰过（别的 pane 干的）、或者度量和位置变了，
-        // 已有的实例会画错字（复查 #3）。这时用快照里现有的行整屏重建，但不清 damage：同步结束后的
-        // 变化照常由下一帧吸收。
+        // 已有的实例会画错字（复查 #3）。这时用快照里现有的行整屏重建。快照里残留的 damage（同步开始前
+        // 没吸收的滚动）也在这次吸收掉，要清掉，否则同步结束后同一次滚动会再用一次，行就错位了。
+        // 内核在同步期间不碰快照，所以这里清掉的不会有同步期间的变化。
         let stale = pane.is_stale(
             r.glyphs.atlas_epoch(),
             r.generation,
@@ -716,9 +743,7 @@ impl Frame<'_> {
                 generation: r.generation,
             };
             stats = pane.update(snap, &mut build);
-            if !snap.sync_held {
-                snap.damage.clear();
-            }
+            snap.damage.clear();
             stats.upload_bytes = pane.upload(&r.ctx.device, &r.ctx.queue, &r.row_layout);
         }
         // 这个 pane 本帧要画，它引用的页本帧不能被后面的 pane 或 UI 淘汰（审查 #1）
@@ -732,12 +757,35 @@ impl Frame<'_> {
                 .default_bg(),
             );
         }
-        if let Some((buffer, rows, ranges)) = pane.draw_info() {
+        // 图片实例每帧按快照重算（摆放很少）；纹理还没就绪的这一帧先不画，解码线程完成时会叫醒 app
+        let mut images: [Vec<(wgpu::BindGroup, u32)>; 3] = Default::default();
+        let metrics = r.cell_metrics();
+        for p in &snap.images {
+            let Some((bind, size)) = r.images.lookup(&p.image, p.size_px) else {
+                continue;
+            };
+            if let Some(inst) = ImageInstance::place(p, size, origin, metrics) {
+                images[p.layer as usize].push((bind, self.image_instances.len() as u32));
+                self.image_instances.push(inst);
+            }
+        }
+        let image_scissor = {
+            let gx1 = origin[0] + snap.cols as f32 * metrics.cell_w as f32;
+            let gy1 = origin[1] + snap.rows_count as f32 * metrics.cell_h as f32;
+            let (ix0, iy0) = (
+                clamp(origin[0], tw).max(scissor[0]),
+                clamp(origin[1], th).max(scissor[1]),
+            );
+            let ix1 = clamp(gx1, tw).min(scissor[0] + scissor[2]);
+            let iy1 = clamp(gy1, th).min(scissor[1] + scissor[3]);
+            [ix0, iy0, ix1.saturating_sub(ix0), iy1.saturating_sub(iy0)]
+        };
+        if let Some(grid) = pane.draw_info() {
             self.draws.push(Draw::Grid {
-                buffer,
-                rows,
-                ranges,
+                grid,
                 scissor,
+                images,
+                image_scissor,
             });
         }
         self.stats = stats;
@@ -883,6 +931,18 @@ impl Frame<'_> {
         };
         r.occluded = false;
         r.backoff.on_success();
+        let image_buffer = (!self.image_instances.is_empty()).then(|| {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("image instances"),
+                size: std::mem::size_of_val(self.image_instances.as_slice()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            r.ctx
+                .queue
+                .write_buffer(&buf, 0, bytemuck::cast_slice(&self.image_instances));
+            buf
+        });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame pass"),
@@ -905,21 +965,50 @@ impl Frame<'_> {
             for draw in &self.draws {
                 match draw {
                     Draw::Grid {
-                        buffer,
-                        rows,
-                        ranges,
+                        grid,
                         scissor,
+                        images,
+                        image_scissor: is,
                     } => {
                         if scissor[2] == 0 || scissor[3] == 0 {
                             continue;
                         }
-                        pass.set_pipeline(&r.pipeline);
-                        pass.set_bind_group(1, rows, &[]);
-                        pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
-                        pass.set_vertex_buffer(0, buffer.slice(..));
-                        for range in ranges {
-                            pass.draw(0..4, range.clone());
-                        }
+                        // 图片 → 背景 → 图片 → 文字 → 图片 → 浮层（光标），按 ImageLayer 插在网格各段之间
+                        let draw_images =
+                            |pass: &mut wgpu::RenderPass<'_>, layer: &[(wgpu::BindGroup, u32)]| {
+                                let Some(buf) = image_buffer.as_ref().filter(|_| !layer.is_empty())
+                                else {
+                                    return;
+                                };
+                                if is[2] == 0 || is[3] == 0 {
+                                    return;
+                                }
+                                pass.set_scissor_rect(is[0], is[1], is[2], is[3]);
+                                pass.set_pipeline(&r.image_pipeline);
+                                pass.set_vertex_buffer(0, buf.slice(..));
+                                for (bind, i) in layer {
+                                    pass.set_bind_group(1, bind, &[]);
+                                    pass.draw(0..4, *i..*i + 1);
+                                }
+                            };
+                        let draw_grid =
+                            |pass: &mut wgpu::RenderPass<'_>, ranges: &[std::ops::Range<u32>]| {
+                                pass.set_scissor_rect(
+                                    scissor[0], scissor[1], scissor[2], scissor[3],
+                                );
+                                pass.set_pipeline(&r.pipeline);
+                                pass.set_bind_group(1, &grid.rows, &[]);
+                                pass.set_vertex_buffer(0, grid.buffer.slice(..));
+                                for range in ranges {
+                                    pass.draw(0..4, range.clone());
+                                }
+                            };
+                        draw_images(&mut pass, &images[0]);
+                        draw_grid(&mut pass, std::slice::from_ref(&grid.bg));
+                        draw_images(&mut pass, &images[1]);
+                        draw_grid(&mut pass, &grid.text);
+                        draw_images(&mut pass, &images[2]);
+                        draw_grid(&mut pass, std::slice::from_ref(&grid.overlay));
                     }
                     Draw::Ui { buffer, count } => {
                         pass.set_pipeline(&r.ui_pipeline);
@@ -938,6 +1027,7 @@ impl Frame<'_> {
         let frame_no = r.frame_no;
         r.ui_caches
             .retain(|_, c| frame_no.saturating_sub(c.last_frame) < UI_CACHE_TTL);
+        r.images.end_frame();
         if r.glyphs.has_backlog() || self.incomplete {
             FrameOutcome::NeedsRedraw(self.stats)
         } else {

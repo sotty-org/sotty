@@ -39,7 +39,7 @@ crates/kelp-render/src/
 │   ├── cache.rs        GlyphKey → Slot{Ready | Pending | Empty}，ASCII 快速路径
 │   └── worker.rs       异步光栅化线程池
 ├── grid/
-│   ├── instance.rs     CellInstance（24 B）与分段布局
+│   ├── instance.rs     CellInstance（20 B）与分段布局
 │   ├── builder.rs      脏行 → 实例；颜色解析、反显、Dim、选区、光标着色
 │   ├── damage.rs       合并内核 damage 和渲染端自己的 damage（光标、选区、预编辑、字形就绪）
 │   ├── row_map.rs      行槽环形映射（滚动时只建新露出的行）
@@ -56,7 +56,7 @@ examples/render-bench.rs  压测与截图（移植原型 main.rs 的 bench / sho
 | 原型文件 | 去向 | 改动 |
 |---|---|---|
 | `renderer.rs` 中的 `Gpu` | `gpu/context.rs` | 基本照搬；`expect` 改成 `Result` |
-| `renderer.rs` 中的 `Renderer`（pipeline、encode） | `grid/pipeline.rs` | 实例从 32 B 压到 24 B；图集改成 texture array；实例缓冲从两段扩成四段（§5.1） |
+| `renderer.rs` 中的 `Renderer`（pipeline、encode） | `grid/pipeline.rs` | 实例从 32 B 压到 20 B；图集改成 texture array；实例缓冲从两段扩成四段（§5.1） |
 | `renderer.rs` 中的 `prepare` / `build_row` | `grid/builder.rs`、`grid/damage.rs` | 加行槽环形映射；颜色解析从适配层挪到渲染端 |
 | `renderer.rs` 中的 `Offscreen` | `gpu/offscreen.rs` | 照搬 |
 | `shader.wgsl` | `grid/shader.wgsl` | 采样 texture array；彩色字形改为图集里已经预乘（§3.4）；加行槽映射 |
@@ -135,7 +135,12 @@ pub struct CellMetrics {
 - 用 `CTFontCreateForStringWithLanguage(primary, cluster, range, language)`。language 取用户首选语言（例如 `zh-Hans`）。
   - 汉字统一码会按语言选对字形，解决原型里"汉字混进日文字形和宋体"的问题。
   - 【事实】CoreText 能读 `hvgl` 轮廓，PingFang 可以正常使用（系统里其他 app 都在用）；回退结果和用户在 macOS 其他应用里看到的一致。
-- 用户自定义回退链：在主字体的 descriptor 上设 `kCTFontCascadeListAttribute`。
+- 用户自定义回退链：`FontConfig::fallback`（配置文件 `[font] fallback`）。
+  - 网格：选字顺序是主字体 → 回退列表（按顺序，用 `CTFontGetGlyphsForCharacters` 判断，【实测】每个字体每次约 0.2 µs，release）→ 系统 cascade。下面的按段缓存只放 cascade 的结果，否则会盖过列表顺序。
+  - UI 文字（CTLine）：把列表的 descriptor 放在系统默认 cascade（`CTFontCopyDefaultCascadeListForLanguages`）前面，设为基础字体的 `kCTFontCascadeListAttribute`。
+  - 【实测】系统 cascade 不会去找用户装的字体：Menlo 缺 Nerd Font 图标时，即使装了 Maple Mono NF CN，U+F07C 也落到 LastResort（带问号的方块），U+E0A0 落到 STIX Two Math（画出错字）。所以私用区码点（U+E000–F8FF、U+F0000 以上）在网格里只在主字体和回退列表里找，找不到就画 LastResort 的缺字方框，不交给 cascade。UI 文字的 CTLine 对私用区本来就给 LastResort（实测），不用另做处理。
+  - 主字体或列表里的字体装不上时：主字体改用 Menlo，列表里的跳过；都记 warn，名字由 `Renderer::missing_fonts()` 交给 app 显示。CoreText 找不到字体时会静默换成别的字体，所以按族名或 PostScript 名核对。
+  - 非 Mono 版 Nerd Font 的图标比一格宽，会压到下一格。按码点约束宽度的表（Ghostty 有，MIT 许可）等真的看到这个问题再移植。
 - 缓存两级：
   1. `(cluster 首码点的 script, style) → FaceId`：粗粒度命中，避免每个汉字都调一次 CoreText。
   2. `(GlyphKey) → Resolved`：精确结果。首码点命中 1 级缓存后，要用 `CTFontGetGlyphsForCharacters` 确认这个字体真有这个字，没有再走完整回退。
@@ -254,13 +259,13 @@ enum Slot {
 
 ```rust
 #[repr(C)] #[derive(Pod, Zeroable, Clone, Copy, Default)]
-pub struct CellInstance {      // 24 B（原型 32 B）
-    pub col: u16, pub slot: u16,          // 列号、行槽号；y 由行槽映射表查出
-    pub offset: [i16; 2],                 // 相对 cell 左上角（物理像素）
+pub struct CellInstance {      // 20 B（原型 32 B）
+    pub pos: [i16; 2],                    // 物理像素；行内实例的 y 相对行顶，屏幕 y 由行槽映射表查出
     pub size: [u16; 2],                   // quad 尺寸；0 表示空槽
     pub uv: [u16; 2],                     // 图集内左上角；采样尺寸 = size（CoreText 按目标尺寸光栅化，不再缩放）
     pub color: [u8; 4],                   // sRGB unorm
-    pub page: u8, pub kind: u8, pub _pad: u16,   // kind: 0 纯色 / 1 mask / 2 color
+    pub kind_page: u16,                   // 低 8 位 kind（0 纯色 / 1 mask / 2 color），高 8 位图集页
+    pub slot: u16,                        // 行槽号；u16::MAX 表示 pos 已是屏幕坐标（光标浮层）
 }
 ```
 
@@ -275,7 +280,8 @@ pub struct CellInstance {      // 24 B（原型 32 B）
 
 - 仍然是一个 pipeline、一次 `draw(0..4, 0..4N)`。
 - 段优先（先全部背景、再全部前景），而不是行优先，这样字形向上下溢出时不会被相邻行的背景盖住（原型同样的理由）。
-- 上传：对每个脏行，只有本行在这一段"原来有内容或现在有内容"时才上传这一段。打字时通常只传 bg + fg：200 列约 9.6 KB/行（原型 12.8 KB）。
+- 上传：对每个脏行，只有本行在这一段"原来有内容或现在有内容"时才上传这一段。打字时通常只传 bg + fg：200 列约 8 KB/行（原型 12.8 KB）。
+- 坐标和尺寸都是整数像素（origin、cell 尺寸、字形偏移都已取整），所以用 16 位整数存，画面和 f32 时逐像素一致；x 上限 32767 物理像素。
 - 还有一个小的**动态段**（容量 1024），放 IME 预编辑之外的浮层，例如以后的搜索高亮。第一版可以不启用。
 
 ### 5.2 行槽环形映射（滚动优化，P1）
@@ -326,6 +332,36 @@ pub struct CellInstance {      // 24 B（原型 32 B）
 - 绘制：在光标位置用预编辑文本覆盖网格（只在渲染端的构建阶段替换，不写回内核）。宽度按 `unicode-width` 计算。整段画细下划线，选中的子句画粗下划线，预编辑里的插入点画 bar 光标。
 - 超出行尾时整体左移，保证插入点可见；第一版不折行。
 - 渲染端返回插入点的像素矩形：`renderer.ime_cursor_area() -> PxRect`，app 再调用 `Window::set_ime_cursor_area`，候选窗就会跟着走。
+
+### 5.9 内嵌图片（kitty graphics）
+
+接口见 `kelp_core::image` 和 kelp-core.md「内嵌图片」。代码在 `src/image/`。
+
+- **解码**：单独一个解码线程（不和字形 worker 抢 CPU）。PNG、RGB、RGBA 统一转成预乘 alpha 的 RGBA8，再用 2×2 盒式滤波生成整条 mip 链。不信任内核声明的尺寸，解码时再校验一遍；PNG 解码器的内存上限按声明尺寸给。解码失败的图记为 Failed，不画，也不影响其余内容。
+- **缩小**：纹理尺寸不信任上游的上限。解码时按以下三条中最严的一条，等比缩小底图（只缩不放）：
+  - GPU 的纹理单边上限（`max_texture_dimension_2d`，默认 limits 是 8192）；
+  - 这次摆放显示尺寸 `size_px` 的 2 倍；
+  - 单张图的显存预算 `max_image_bytes`（默认 64 MB，含 mip 链）。
+
+  缩小用盒式滤波，逐行解码、逐行累加，不会同时存在整张原图、RGBA 副本和 mip 链。只有交错（Adam7）PNG 要先解出整帧，这类图超过像素预算时直接拒绝。
+  - 实测（release，M5）：74 KB 的 8000×8000 纯色 PNG，解码约 0.26 s，纹理 64.0 MB。进程峰值 RSS 159 MB，空载基线 25 MB。多出的约 134 MB 推断是解码结果和 GPU 纹理（含上传暂存）各 64 MB，没有逐项验证。
+  - 已知限制：一张图按第一次摆放的显示尺寸解码。之后如果以更大的尺寸摆放，会是放大后的效果，不会重新解码。
+- **纹理缓存**：按 `ImageId` 缓存，每张图一个 `Rgba8Unorm` 纹理（和网格一样在 sRGB 空间混合）。
+  - 第一次见到某张图时交给解码线程，这一帧不画；解码完调用 waker，下一帧开始时上传。
+  - 结果回来时，只接收条目仍在等待、且任务号是最近一次提交的那个。这样同一张图被提交两次时，不会建两个纹理、把显存记两遍。
+  - 连续 `ttl_frames`（默认 300）帧没画过就释放。
+  - 所有纹理（含 mip）总量不超过 `max_gpu_bytes`（默认 256 MB），超出时先淘汰最久没画过的；本帧在画的图不淘汰。
+  - 用 `Renderer::image_stats()` 可以查看缓存状态。
+- **几何**：从锚点格左上角加 `offset_px` 处开始画，尺寸直接用内核算好的 `size_px`，取样区域是 `src`（按原图尺寸换算成 UV，所以纹理缩小过也不受影响）。裁剪区是网格的格子区域（和 pane 区域取交集），不包括 padding，所以部分滚出视口（`row` 为负数）的图不会画进留白。
+  - 片元着色器把 UV 夹在 `src` 往里缩半个像素的范围内，线性过滤不会混进 `src` 之外的像素。
+  - 采样器是三线性的，缩小时自动选 mip 级，截图缩小时不会出现摩尔纹。
+- **叠放**：每个 pane 按这个顺序画：BelowBackground 图片 → 背景 → BelowText 图片 → 下划线 / 字形 / 删除线 → AboveText 图片 → 光标浮层。默认背景色的格子没有背景实例，所以 BelowBackground 图片在这些格子里可见。同一层按快照的顺序画（内核已按 z 排好）。
+- **每帧重算**：图片实例每帧根据 `snap.images` 重新计算，一张图一次 draw。摆放很少，不需要做增量。
+- **placeholder**：带 `CellFlags::IMAGE_PLACEHOLDER` 的格子不画字形，背景照常画。
+- **测试**：离屏 golden 测试在 `tests/image.rs`。
+  - 覆盖：三种格式、三层遮挡、同层顺序、`src` / 偏移 / 像素尺寸、滚动和部分滚出视口、placeholder、TTL 淘汰后重新出现、显存上限、mip 过滤、坏 PNG。
+  - 审查 #1–#4 的回归测试：超过纹理上限、显示尺寸和预算、重复解码结果、留白裁剪。
+  - 8000×8000 的大图测试默认 ignore，用 release 跑。
 
 ## 6. 对内核 / 渲染快照接口的需求
 
@@ -466,7 +502,7 @@ ui.text(origin /* 基线左端 */, "zsh — ~/项目", &TextStyle { font: UiFont
         TextLayout { max_width: Some(160.0), overflow: Overflow::Ellipsis });
 ui.push_clip(rect); /* ... */ ui.pop_clip();
 ui.hairline(rect, color);                          // 恰好 1 物理像素宽的分隔线
-ui.icon(rect, Icon::Close, color);                 // Close、Plus、Chevron、Dot、Warning（三角加叹号）
+ui.icon(rect, Icon::Close, color);                 // Close、Plus、Chevron、Dot、Warning（三角加叹号）、Unlocked（打开的挂锁，bypass 标记）
 let anim = ui.animated();                          // 动画区：单独的子列表
 anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时钟推进，见下
 ```
@@ -498,8 +534,8 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 - `terminal`：默认前景、背景、光标、光标下文字、选区、16 个 ANSI 色。通过 `theme.palette()` 交给内核（`TerminalCore::set_palette`），因为 OSC 4/10/11/12 的查询由内核应答；256 色里 16–255 仍是 xterm 的色立方和灰阶。
 - `ui`：tab 栏、分隔线、文字、agent 状态色（blocked、done、error）、浮层状态条。app 画 UiList 时从 `renderer.theme().ui` 取。
 - `RenderConfig::theme` 设初始主题，`renderer.set_theme(theme)` 运行中切换；切换时 app 还要对每个终端调用 `set_palette(&theme.palette())`，并重建 UiList。
-- `Theme::dark()` 是第一版默认值，和之前写死的颜色逐个相同（有测试保证 `dark().palette() == Palette::xterm()`）。`Theme::light()` 是草案，前景对背景的对比度 ≥ 7，ANSI 色（7、15 除外）≥ 3，等用户决定第一版是否跟随系统外观。
-- 【观察】深色主题沿用 xterm 默认的 ANSI 蓝 `#0000EE`，在黑底上很暗（`ls` 的目录名不好认），定主题时可以一起调。
+- `Theme::dark()` 是第一版默认值，除 4 号蓝和 12 号亮蓝外和 xterm 默认调色板逐个相同（有测试保证）。`Theme::light()` 是草案，前景对背景的对比度 ≥ 7，ANSI 色（7、15 除外）≥ 3，等用户决定第一版是否跟随系统外观。
+- 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。
 
 ## 8. 第一版验收指标
 
@@ -542,7 +578,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 | 1 | 5K 400x120 整屏随机，串行帧时间 p50 / p99 | ≤ 2.0 / 3.5 ms | 2.10 / 3.28 ms | 1.83 / 2.25 ms | 1.14 / 1.46 | p50 略超 |
 | 1 | 其中 GPU 等待 p50 | — | 1.30 ms | 1.22 ms | 1.06 | 持平 |
 | 2 | 400x120 整屏随机，构建+上传 p50 | 构建 ≤ 0.35 ms | 0.56 ms | 0.37 ms | 1.52 | 未达标（见下） |
-| 3 | 200x50 单行变化，构建+上传 p50 / 每帧上传 | ≤ 0.02 ms / ≤ 10 KB | 0.020 ms / 11.1 KB | 0.016 ms / 13.3 KB | 1.24 / 0.83 | 上传略超 |
+| 3 | 200x50 单行变化，构建+上传 p50 / 每帧上传 | ≤ 0.02 ms / ≤ 10 KB | 0.021 ms / 7.9 KB | 0.016 ms / 13.3 KB | 1.31 / 0.59 | 上传达标；构建+上传比目标多 5%，在噪声范围内 |
 | 6 | 一帧 5000 个新汉字：首帧主线程 / 全部画好 | ≤ 16 ms / ≤ 150 ms | 2.0 ms / 100 ms | 一帧 86 ms（报告） | — | 达标 |
 | 7 | 20901 个新汉字（400x120，12 px）：最长一帧 / 全部画好 | ≤ 16 ms / ≤ 400 ms（15000 个） | 3.1 ms / 341 ms | 一帧 221 ms（报告） | — | 达标 |
 | — | 767 个新 emoji：首帧 / 全部画好 | — | 5.7 ms / 28 ms | 无此场景 | — | — |
@@ -555,19 +591,58 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 
 - 原型的离屏模式会丢掉前 30 帧预热，测不到冷帧，也没有 emoji、符号场景，所以第 6、7 项的原型数字取自原型报告（swash、窗口模式），只作参照。
 - 第 2 项：原型的"构建"不含上传，这里两边都按构建+上传算。整屏随机是最坏情况（每格换字、换色、换粗斜体），5K 下一帧仍只占 120 Hz 预算的 1/4。和原型的差距主要在每格多做的事：颜色解析、选区和光标判断、页位掩码、下划线和删除线两段。【推断】还能再压，但收益只在整屏刷新时体现，排在滚动优化之后。
-- 第 3 项：每格实例 28 B（原型 32 B），打字时每帧上传比原型少 17%，但离 10 KB 的目标差一点；改成 24 B（§5.1 的设计）就能达到。
+- 第 3 项：每格实例从 28 B 压到 20 B（原型 32 B）后，打字时每帧上传从 11.05 KB 降到 7.89 KB。这一行是改动前后两个二进制交错跑 3 轮的中位数，原型数字沿用上表同一轮。【实测】同一组对比里，5K 整屏每帧上传 2625 → 1875 KB，构建+上传 p50 是改动前的 0.83–0.93 倍；GPU 等待 p50 交替先后跑 6 轮，比值 1.01，没有变慢。负载 12–23，噪声比上表大。
 - 这一轮做的三处优化（对比上一轮同样口径的数据）：
   - 字形上传改成"书架式"共用暂存图：5000 个汉字从 337 ms 降到 100 ms；
   - 下划线段、删除线段整段为空时不画：5K 整屏的 GPU 时间从原型的 1.8 倍降到 1.06 倍；
   - 单字符直接用 char 做字形键，没有装饰的行不再写空槽：构建从 1.94 倍降到 1.52 倍。
-- 第 4 项（窗口 Fifo 帧率）、第 5 项（空闲 0 帧）需要真实窗口，按 AGENTS.md 交给用户手动测，步骤见下。第 9 项（淘汰时没有单帧卡顿）有正确性测试，还没有计时测试。第 12 项（滚动）是行槽优化之后补测的（新渲染器自己前后对比，原型没有滚动场景；3 轮交错，负载约 7–8），需要内核报 `scroll_up`：kelp-vt 会报，alacritty 后端不报，仍然整屏标脏。
+- 第 4 项（窗口 Fifo 帧率）、第 5 项（空闲 0 帧）需要真实窗口，按 AGENTS.md 交给用户手动测，步骤见 §8.2。第 9 项（淘汰时没有单帧卡顿）有正确性测试，还没有计时测试。第 12 项（滚动）是行槽优化之后补测的（新渲染器自己前后对比，原型没有滚动场景；3 轮交错，负载约 7–8），需要内核报 `scroll_up`：kelp-vt 会报，alacritty 后端不报，仍然整屏标脏。
 
-手动测试步骤（第 4、5 项，交给用户）：
+### 8.2 手动验收（第 4、5 项和 §7.2，交给用户）
 
-1. `cargo run -p kelp-app --release --features alacritty` 打开一个 tab，窗口放在内置屏上。
-2. 帧率：在 tab 里运行 `yes "$(printf '%.0s中文abc' {1..40})"` 约 10 秒，同时用 Quartz Debug 或 `sudo powermetrics --samplers gpu_power -i 1000` 观察帧率，记录是否稳定在 120 FPS。
-3. 空闲：Ctrl+C 停止输出，关闭光标闪烁，静置 10 秒，在活动监视器里看 kelp 进程的 CPU 占用是否接近 0。
-4. 拖动改尺寸（§7.2 的待验证项）：拖动窗口右下角缩放 5 秒，观察内容有没有拉伸、闪烁或跳动。
+窗口相关的三项只能在真实窗口里由人来操作。下面所有操作都由用户亲手完成，不用任何脚本向窗口发送按键或鼠标事件。
+
+准备：
+- 接上电源，关闭低电量模式（低电量模式会把刷新率限制在 60 Hz）。
+- 窗口放在内置屏上（ProMotion，120 Hz）。
+- 另开一个系统终端（Terminal.app 或 iTerm）放在旁边，测量命令在这个终端里运行，不要在 Kelp 里运行。
+
+启动（在仓库根目录、系统终端里执行）：
+
+```sh
+MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
+```
+
+`MTL_HUD_ENABLED=1` 会打开系统的 Metal 性能 HUD，窗口一角会显示 FPS 和帧间隔曲线。【推断，未在 Kelp 窗口里实测】HUD 只在程序提交新帧时刷新。如果 HUD 没有出现，帧率改用 Instruments 的 Metal System Trace 模板（attach 到 kelp-app）。
+
+**A. 帧率（第 4 项：稳定 120 FPS，帧间隔 p99 ≤ 12 ms）**
+1. 点一下 Kelp 窗口，在 tab 里输入：`yes "$(printf '%.0s中文abc' {1..40})"`
+2. 持续约 10 秒，看 HUD 上的 FPS 和帧间隔曲线。
+3. 记录：FPS 是否稳定在 120 左右；曲线上有没有超过约 12 ms 的尖峰，大概几次。
+4. 按 Ctrl+C 停止。
+
+**B. 空闲（第 5 项：渲染 0 帧，CPU 约 0）**
+1. 停止输出后，确认 tab 栏上没有转圈图标（没有 agent 在运行）。【事实】Kelp 目前没有光标闪烁，不用设置。
+2. 把鼠标移出 Kelp 窗口，不再碰它。
+3. 在系统终端里运行（采 11 次，每秒一次）：
+   `top -l 11 -s 1 -pid $(pgrep -x kelp-app) -stats pid,cpu,idlew`
+4. 记录：
+   - 第 2–11 次采样的 %CPU；
+   - IDLEW 从第 2 次到第 11 次增加了多少。这一列是累计的空闲唤醒次数，增加量就是这 10 秒内被唤醒的次数。
+5. 同时看 HUD：如果 10 秒内帧间隔曲线和数字完全不动，说明没有提交新帧。
+6. 通过标准：%CPU 基本是 0.0，IDLEW 几乎不增加，HUD 不刷新。
+
+**C. 拖动改尺寸（§7.2 待验证项）**
+1. 用鼠标拖住 Kelp 窗口右下角，先慢后快，来回缩放约 5 秒，然后松开。
+2. 观察下面几点，有就记下来：
+   - 文字被拉伸或压扁（字形变形）；
+   - 闪烁：出现黑色或空白帧；
+   - 内容跳动：拖动时内容先往反方向挪一下再回来；
+   - tab 栏错位。
+3. 松开以后，等 1 秒，确认文字按新的宽度重新排布，最后一行没有被截掉。
+4. 可选：用 Cmd+Shift+5 录屏，方便事后看。
+
+回报格式：A 的 FPS 和尖峰次数；B 的 %CPU 和 IDLEW 增加量（直接贴 top 的输出）；C 看到的现象（没有就写"无"）。另外附上机型和 macOS 版本。
 
 ## 9. 风险与后续
 

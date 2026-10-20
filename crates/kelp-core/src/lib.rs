@@ -12,7 +12,7 @@ pub mod input;
 pub mod snapshot;
 mod terminal;
 
-pub use color::{Color, ColorKind, Palette, Rgb};
+pub use color::{Appearance, Color, ColorKind, Palette, Rgb};
 pub use event::{
     AgentState, BlockedKind, ClipboardKind, NotifySource, ProgramStatus, ProgressState,
     StatusChange, TermEvent,

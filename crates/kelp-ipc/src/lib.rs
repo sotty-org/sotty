@@ -12,7 +12,7 @@ mod path;
 mod protocol;
 mod server;
 
-pub use client::{notify, request};
+pub use client::{NOTIFY_DEADLINE, notify, request};
 pub use path::{instance_socket, latest_link, runtime_dir};
 pub use protocol::{
     AgentEvent, AgentReport, Auth, Incoming, MAX_PAYLOAD_BYTES, METHOD_AGENT_EVENT,

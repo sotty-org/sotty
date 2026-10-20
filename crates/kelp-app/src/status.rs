@@ -1,8 +1,9 @@
 //! 窗口左下角的状态条：鼠标悬停在超链接上时显示它真实指向的 URI，像浏览器那样。
 //! 终端里链接显示的文字可以和真实地址完全不同，用户在点之前应该能看到真实地址。
 
+use kelp_render::theme::UiColors;
 use kelp_render::ui::{
-    Border, Overflow, Rect, RectStyle, Rgba, TextLayout, TextStyle, UiFont, UiList, Weight,
+    Border, Overflow, Rect, RectStyle, TextLayout, TextStyle, UiFont, UiList, Weight,
 };
 
 const MARGIN: f32 = 6.0;
@@ -11,10 +12,6 @@ const MAX_WIDTH: f32 = 560.0;
 const PAD_X: f32 = 8.0;
 const TEXT_PT: f32 = 11.0;
 
-pub const BG: Rgba = Rgba::new(28, 28, 32, 240);
-const BORDER: Rgba = Rgba::rgb(70, 70, 80);
-const TEXT: Rgba = Rgba::rgb(220, 220, 228);
-
 /// 状态条在窗口里的位置（逻辑像素）。
 pub fn rect(window: Rect) -> Rect {
     let w = (window.w - 2.0 * MARGIN).clamp(0.0, MAX_WIDTH);
@@ -22,17 +19,18 @@ pub fn rect(window: Rect) -> Rect {
 }
 
 /// 重建状态条。`text` 为 `None` 时清空（不画）。`text` 应该已经去掉了控制字符和 bidi 字符。
-pub fn build(ui: &mut UiList, text: Option<&str>, window: Rect) {
+/// 颜色来自当前主题的 `UiColors`（overlay_*）。
+pub fn build(ui: &mut UiList, text: Option<&str>, window: Rect, colors: &UiColors) {
     ui.clear();
     let Some(text) = text else { return };
     let r = rect(window);
     ui.rect(
         r,
         RectStyle {
-            fill: Some(BG),
+            fill: Some(colors.overlay_bg),
             border: Some(Border {
                 width: 1.0,
-                color: BORDER,
+                color: colors.overlay_border,
             }),
             radius: 5.0,
         },
@@ -42,7 +40,7 @@ pub fn build(ui: &mut UiList, text: Option<&str>, window: Rect) {
         font: UiFont::System,
         size_pt: TEXT_PT,
         weight: Weight::Regular,
-        color: TEXT,
+        color: colors.overlay_text,
     };
     let layout = TextLayout {
         max_width: Some(r.w - 2.0 * PAD_X),
@@ -84,7 +82,7 @@ mod tests {
             GpuContext::new().unwrap(),
             ((window.w * scale) as u32, (window.h * scale) as u32),
             f64::from(scale),
-            crate::app::render_config(),
+            crate::app::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
@@ -109,16 +107,19 @@ mod tests {
             [px[i], px[i + 1], px[i + 2]]
         };
 
-        build(&mut ui, Some("https://evil.example/login"), window);
+        let colors = kelp_render::theme::Theme::dark().ui;
+        build(&mut ui, Some("https://evil.example/login"), window, &colors);
         let shown = sample(&mut ui);
-        // 状态条底色是半透明的，叠在清屏色上，所以只要求它接近 BG。
+        // 状态条底色是半透明的，叠在清屏色上，所以只要求它接近 overlay_bg。
         let close = |a: u8, b: u8| a.abs_diff(b) <= 12;
         assert!(
-            close(shown[0], BG.r) && close(shown[1], BG.g) && close(shown[2], BG.b),
+            close(shown[0], colors.overlay_bg.r)
+                && close(shown[1], colors.overlay_bg.g)
+                && close(shown[2], colors.overlay_bg.b),
             "{shown:?}"
         );
 
-        build(&mut ui, None, window);
+        build(&mut ui, None, window, &colors);
         assert_ne!(sample(&mut ui), shown, "cleared status bar is still drawn");
     }
 }

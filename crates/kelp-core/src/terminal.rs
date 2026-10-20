@@ -181,7 +181,12 @@ pub trait TerminalCore: Send {
 
     /// 应答 `TermEvent::ClipboardLoad`。
     fn reply_clipboard(&mut self, kind: ClipboardKind, data: &[u8]);
-    /// 设置基础调色板，也是 OSC 4/10/11/12 查询应答的数据来源。
+    /// 设置基础调色板，也是 OSC 4/10/11/12 查询应答的数据来源。调色板变化后，下一次 `snapshot`
+    /// 必须报 `damage.full`：渲染端换主题时不会自己让网格失效，整屏重画完全靠这一条。
+    ///
+    /// 新调色板会清掉程序用 OSC 4/10/11/12 设过的颜色。程序开了 mode 2031 时，生效的颜色或
+    /// `appearance` 有变化，内核就推送 `CSI ? 997 ; 1|2 n`。这是在 app 线程上产生的应答，
+    /// 调用方取完 `take_replies` 后要发 `PtyMsg::FlushReplies`，不然要等子进程下一次输出才写出去。
     fn set_palette(&mut self, palette: &Palette);
     /// 设置图片功能的限制。不支持图片的后端（比如联调用的 alacritty）可以不实现。
     fn set_image_policy(&mut self, _policy: ImagePolicy) {}

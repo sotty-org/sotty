@@ -18,6 +18,7 @@ fn renderer() -> Renderer {
         font: FontConfig {
             family: "Menlo".into(),
             size_pt: 12.0,
+            fallback: Vec::new(),
             language: Some("zh-Hans".into()),
             thicken: false,
         },
@@ -213,5 +214,30 @@ fn kelp_vt_output_scrolls_incrementally() {
     assert!(
         incremental >= 15,
         "kelp-vt 滚动时应当走增量路径，实际只有 {incremental} 次"
+    );
+}
+
+/// 同步输出期间 pane 需要重建（这里是字号变了）时，会把快照里残留的滚动一起吸收掉；
+/// 这次滚动不能在同步结束后再用一次，否则行会错位（审查随机测试发现）
+#[test]
+fn pending_scroll_is_not_replayed_after_sync() {
+    let mut r = renderer();
+    let mut snap = base();
+    snap.selection = None;
+    let mut pane = PaneView::default();
+    draw(&mut r, &mut pane, &mut snap);
+    // 一次还没吸收的滚动，然后同步输出开始
+    snap.scroll_rows(1);
+    set_row(&mut snap, 9, "tail ─┼─ 末尾");
+    snap.sync_held = true;
+    r.set_font_size(13.0).unwrap();
+    draw(&mut r, &mut pane, &mut snap);
+    // 同步结束，内核没有新变化
+    snap.sync_held = false;
+    let (_, img) = draw(&mut r, &mut pane, &mut snap);
+    assert_eq!(
+        diff(&img, &reference(&mut r, &snap, None)),
+        0,
+        "同步结束后滚动被重复应用"
     );
 }
