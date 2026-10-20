@@ -246,3 +246,64 @@ fn latest_link_falls_back_to_an_older_live_instance() {
     );
     assert!(!older_path.exists());
 }
+
+#[test]
+fn connections_beyond_the_limit_are_closed_not_queued() {
+    use std::io::Read;
+    let tmp = tempfile::tempdir().unwrap();
+    let (handle, rx) = start(tmp.path());
+    // 占满所有连接槽：连上但什么都不发。
+    let idle: Vec<_> = (0..kelp_ipc::MAX_CONNECTIONS)
+        .map(|_| UnixStream::connect(handle.path()).unwrap())
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    // 再来一个：照样被 accept，然后马上关掉，而不是在 backlog 里一直排着。
+    let mut extra = UnixStream::connect(handle.path()).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(extra.read(&mut [0u8; 8]).unwrap(), 0);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    // 占着的连接走了以后，上报恢复正常。
+    drop(idle);
+    std::thread::sleep(Duration::from_millis(100));
+    notify(handle.path(), METHOD_AGENT_EVENT, &event("Stop")).unwrap();
+    assert!(matches!(
+        rx.recv_timeout(TIMEOUT).unwrap().request,
+        Request::AgentEvent(_)
+    ));
+}
+
+#[test]
+fn socket_of_a_locked_instance_is_kept_even_if_it_refuses_connections() {
+    use std::os::fd::AsRawFd;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir).unwrap();
+    // 一个"活着但暂时接不了连接"的实例：socket 没人 listen（connect 会被拒），但锁还拿着。
+    let busy_sock = dir.join("kelp-3003.sock");
+    drop(UnixListener::bind(&busy_sock).unwrap());
+    let lock = fs::File::create(dir.join("kelp-3003.lock")).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+
+    let first = Server::bind_in(dir, 4001).unwrap();
+    assert!(
+        busy_sock.exists(),
+        "a locked instance must not be treated as stale"
+    );
+    drop(first);
+
+    // 锁释放（进程退出）之后，它的 socket 和锁文件都会被清理。
+    drop(lock);
+    let _second = Server::bind_in(dir, 4002).unwrap();
+    assert!(!busy_sock.exists());
+    assert!(!dir.join("kelp-3003.lock").exists());
+}
