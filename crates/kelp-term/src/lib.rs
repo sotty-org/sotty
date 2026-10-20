@@ -9,3 +9,6 @@ pub mod io;
 pub mod pty;
 #[rustfmt::skip]
 pub mod sync;
+
+#[cfg(feature = "alacritty")]
+pub mod alacritty;

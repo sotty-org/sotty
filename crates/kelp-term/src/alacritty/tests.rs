@@ -1,0 +1,408 @@
+use std::time::{Duration, Instant};
+
+use kelp_core::{
+    CellFlags, ClipboardPolicy, Color, ColorKind, GridSize, Identity, Key, KeyEvent, KeyLocation,
+    KeyState, Modifiers, NamedKey, Palette, RenderSnapshot, Rgb, Row, SelectOp, SelectionKind,
+    TermConfig, TermEvent, TerminalCore, UnderlineStyle, ViewPoint, ViewportScroll,
+};
+
+use super::AlacrittyTerminal;
+
+fn term(cols: u16, rows: u16) -> AlacrittyTerminal {
+    AlacrittyTerminal::new(&TermConfig {
+        size: GridSize {
+            cols,
+            rows,
+            cell_width_px: 17,
+            cell_height_px: 33,
+        },
+        scrollback_bytes: 1 << 20,
+        palette: Palette::xterm(),
+        identity: Identity {
+            name: "Kelp".into(),
+            version: "0.1.0".into(),
+        },
+        clipboard: ClipboardPolicy::default(),
+        sync_timeout: Duration::from_millis(150),
+    })
+}
+
+fn feed(t: &mut AlacrittyTerminal, s: &str) {
+    t.advance(s.as_bytes(), Instant::now());
+}
+
+fn text(row: &Row) -> String {
+    row.cells
+        .iter()
+        .map(|c| c.ch)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+fn damaged(s: &RenderSnapshot) -> Vec<usize> {
+    s.damage.rows.iter().collect()
+}
+
+#[test]
+fn first_snapshot_is_full_mirror() {
+    let mut t = term(20, 5);
+    feed(&mut t, "hello\r\nworld");
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    assert!(s.damage.full);
+    assert_eq!((s.cols, s.rows_count, s.rows.len()), (20, 5, 5));
+    assert_eq!(text(&s.rows[0]), "hello");
+    assert_eq!(text(&s.rows[1]), "world");
+    assert_eq!(s.cursor.point, ViewPoint { row: 1, col: 5 });
+    assert!(s.cursor.visible);
+}
+
+#[test]
+fn wide_char_and_grapheme() {
+    let mut t = term(10, 2);
+    feed(&mut t, "中e\u{301}x");
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    let row = &s.rows[0];
+    assert_eq!(row.cells[0].ch, '中');
+    assert!(row.cells[0].flags.contains(CellFlags::WIDE));
+    assert_eq!(row.cells[1].ch, ' ');
+    assert!(row.cells[1].flags.contains(CellFlags::WIDE_SPACER));
+    assert_eq!(row.cells[2].ch, 'e');
+    assert_eq!(row.grapheme(&row.cells[2]), Some("e\u{301}"));
+    assert_eq!(row.grapheme(&row.cells[3]), None);
+    assert_eq!(row.cells[3].ch, 'x');
+}
+
+#[test]
+fn wide_char_at_line_end_leaves_leading_spacer() {
+    let mut t = term(5, 3);
+    feed(&mut t, "abcd中");
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    assert!(
+        s.rows[0].cells[4]
+            .flags
+            .contains(CellFlags::LEADING_WIDE_SPACER)
+    );
+    assert_eq!(s.rows[0].cells[4].ch, ' ');
+    assert!(s.rows[0].flags.contains(kelp_core::RowFlags::WRAPPED));
+    assert_eq!(s.rows[1].cells[0].ch, '中');
+}
+
+#[test]
+fn damage_accumulates_until_cleared() {
+    let mut t = term(10, 6);
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    s.damage.clear();
+
+    feed(&mut t, "\x1b[3;1Hab");
+    t.snapshot(&mut s);
+    assert!(!s.damage.full);
+    assert!(damaged(&s).contains(&2));
+    assert_eq!(text(&s.rows[2]), "ab");
+
+    // 渲染端没吸收（没 clear），下一次快照的变化累加上去
+    feed(&mut t, "\x1b[5;1Hcd");
+    t.snapshot(&mut s);
+    let rows = damaged(&s);
+    assert!(rows.contains(&2) && rows.contains(&4), "{rows:?}");
+    assert_eq!(text(&s.rows[4]), "cd");
+
+    s.damage.clear();
+    assert!(s.damage.is_empty());
+    // 没有新输出时，alacritty 只会把光标所在行标脏
+    t.snapshot(&mut s);
+    assert!(
+        damaged(&s)
+            .iter()
+            .all(|&r| r == s.cursor.point.row as usize)
+    );
+    // 没标脏的行保持原样
+    assert_eq!(text(&s.rows[2]), "ab");
+}
+
+#[test]
+fn foreign_snapshot_is_rewritten() {
+    let mut a = term(10, 3);
+    let mut b = term(10, 3);
+    feed(&mut a, "from a");
+    feed(&mut b, "from b");
+    let mut s = RenderSnapshot::default();
+    a.snapshot(&mut s);
+    s.damage.clear();
+    b.snapshot(&mut s);
+    assert!(s.damage.full);
+    assert_eq!(text(&s.rows[0]), "from b");
+}
+
+#[test]
+fn colors_flags_and_hyperlink() {
+    let mut t = term(20, 2);
+    feed(
+        &mut t,
+        "\x1b[1;31;48;2;1;2;3mX\x1b[0m\x1b[4:3;58;5;9mU\x1b[0m\x1b]8;;https://example.com\x1b\\L\x1b]8;;\x1b\\",
+    );
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    let row = &s.rows[0];
+    let x = row.cells[0];
+    assert_eq!(x.fg.kind(), ColorKind::Indexed(1));
+    assert_eq!(x.bg.kind(), ColorKind::Rgb(Rgb::new(1, 2, 3)));
+    assert!(x.flags.contains(CellFlags::BOLD));
+    let u = row.cells[1];
+    assert_eq!(u.flags.underline(), UnderlineStyle::Curly);
+    assert_eq!(row.extra(&u).unwrap().underline_color, Color::indexed(9));
+    let link = row
+        .extra(&row.cells[2])
+        .and_then(|e| e.hyperlink)
+        .expect("超链接");
+    let hit = t.hit_test(ViewPoint { row: 0, col: 2 });
+    let h = hit.hyperlink.expect("hit_test 找到超链接");
+    assert_eq!(h.id, link);
+    assert_eq!(&*h.uri, "https://example.com");
+}
+
+#[test]
+fn replies_to_device_and_color_queries() {
+    let mut t = term(10, 2);
+    feed(&mut t, "\x1b[c\x1b]11;?\x07");
+    let mut out = Vec::new();
+    t.take_replies(&mut out);
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.starts_with("\x1b[?"), "{out:?}");
+    // xterm 默认背景是黑色
+    assert!(out.contains("]11;rgb:0000/0000/0000"), "{out:?}");
+}
+
+#[test]
+fn palette_change_marks_full() {
+    let mut t = term(10, 2);
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    s.damage.clear();
+    feed(&mut t, "\x1b]4;1;rgb:12/34/56\x07");
+    t.snapshot(&mut s);
+    assert!(s.damage.full);
+    assert_eq!(s.palette.indexed[1], Rgb::new(0x12, 0x34, 0x56));
+}
+
+#[test]
+fn synchronized_output_holds_snapshot() {
+    let mut t = term(10, 2);
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    s.damage.clear();
+    let mut events = Vec::new();
+    t.drain_events(&mut events);
+
+    feed(&mut t, "\x1b[?2026habc");
+    t.drain_events(&mut events);
+    assert!(
+        !events.contains(&TermEvent::Damage),
+        "同步输出期间不应该发 Damage"
+    );
+    t.snapshot(&mut s);
+    assert!(s.sync_held);
+    assert_eq!(text(&s.rows[0]), "");
+
+    feed(&mut t, "\x1b[?2026l");
+    t.drain_events(&mut events);
+    assert!(events.contains(&TermEvent::Damage));
+    t.snapshot(&mut s);
+    assert!(!s.sync_held);
+    assert_eq!(text(&s.rows[0]), "abc");
+}
+
+#[test]
+fn synchronized_output_times_out() {
+    let mut t = term(10, 2);
+    feed(&mut t, "\x1b[?2026hxyz");
+    let deadline = t.tick(Instant::now()).expect("同步中应当有超时");
+    assert!(t.tick(deadline + Duration::from_millis(1)).is_none());
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    assert_eq!(text(&s.rows[0]), "xyz");
+}
+
+#[test]
+fn resize_rewrites_snapshot() {
+    let mut t = term(10, 3);
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    s.damage.clear();
+    t.resize(GridSize {
+        cols: 12,
+        rows: 4,
+        cell_width_px: 17,
+        cell_height_px: 33,
+    });
+    t.snapshot(&mut s);
+    assert!(s.damage.full);
+    assert_eq!((s.cols, s.rows_count, s.rows.len()), (12, 4, 4));
+}
+
+#[test]
+fn scrollback_and_viewport() {
+    let mut t = term(10, 4);
+    for i in 0..20 {
+        feed(&mut t, &format!("line{i}\r\n"));
+    }
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    assert_eq!(text(&s.rows[2]), "line19");
+    assert!(s.viewport.history >= 16);
+
+    s.damage.clear();
+    t.scroll_viewport(ViewportScroll::Lines(5));
+    t.snapshot(&mut s);
+    assert_eq!(s.viewport.display_offset, 5);
+    assert_eq!(text(&s.rows[2]), "line14");
+    assert!(!s.cursor.visible || s.cursor.point.row < 4);
+
+    t.scroll_viewport(ViewportScroll::Bottom);
+    t.snapshot(&mut s);
+    assert_eq!(s.viewport.display_offset, 0);
+    assert_eq!(text(&s.rows[2]), "line19");
+}
+
+#[test]
+fn selection_in_viewport_coordinates() {
+    let mut t = term(20, 3);
+    feed(&mut t, "hello world");
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 0, col: 0 },
+        kind: SelectionKind::Char,
+    });
+    t.select(SelectOp::Update {
+        point: ViewPoint { row: 0, col: 4 },
+    });
+    assert_eq!(t.selection_text().as_deref(), Some("hello"));
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    let span = s.selection.expect("选区");
+    assert_eq!(
+        (span.start, span.end),
+        (ViewPoint { row: 0, col: 0 }, ViewPoint { row: 0, col: 4 })
+    );
+    t.select(SelectOp::Clear);
+    t.snapshot(&mut s);
+    assert!(s.selection.is_none());
+}
+
+fn key(logical: Key, mods: Modifiers, text: Option<&str>) -> KeyEvent {
+    let unmodified = match logical {
+        Key::Char(c) => Key::Char(c.to_ascii_lowercase()),
+        k => k,
+    };
+    KeyEvent {
+        logical,
+        unmodified,
+        base_layout: None,
+        location: KeyLocation::Standard,
+        state: KeyState::Press,
+        mods,
+        text: text.map(Into::into),
+    }
+}
+
+fn encode(t: &AlacrittyTerminal, ev: &KeyEvent) -> Vec<u8> {
+    let mut out = Vec::new();
+    assert!(t.encode_key(ev, &mut out), "{ev:?} 应当产生输入");
+    out
+}
+
+#[test]
+fn key_encoding() {
+    let mut t = term(10, 2);
+    assert_eq!(
+        encode(&t, &key(Key::Char('a'), Modifiers::empty(), Some("a"))),
+        b"a"
+    );
+    assert_eq!(
+        encode(&t, &key(Key::Char('c'), Modifiers::CTRL, None)),
+        b"\x03"
+    );
+    assert_eq!(
+        encode(&t, &key(Key::Char('b'), Modifiers::ALT, Some("b"))),
+        b"\x1bb"
+    );
+    assert_eq!(
+        encode(
+            &t,
+            &key(Key::Named(NamedKey::ArrowUp), Modifiers::empty(), None)
+        ),
+        b"\x1b[A"
+    );
+    assert_eq!(
+        encode(
+            &t,
+            &key(Key::Named(NamedKey::ArrowLeft), Modifiers::CTRL, None)
+        ),
+        b"\x1b[1;5D"
+    );
+    assert_eq!(
+        encode(&t, &key(Key::Named(NamedKey::Tab), Modifiers::SHIFT, None)),
+        b"\x1b[Z"
+    );
+    assert_eq!(
+        encode(
+            &t,
+            &key(Key::Named(NamedKey::F(5)), Modifiers::empty(), None)
+        ),
+        b"\x1b[15~"
+    );
+    assert_eq!(
+        encode(
+            &t,
+            &key(Key::Named(NamedKey::Backspace), Modifiers::empty(), None)
+        ),
+        b"\x7f"
+    );
+    // DECCKM 打开后方向键改用 SS3
+    feed(&mut t, "\x1b[?1h");
+    assert_eq!(
+        encode(
+            &t,
+            &key(Key::Named(NamedKey::ArrowUp), Modifiers::empty(), None)
+        ),
+        b"\x1bOA"
+    );
+    let mut release = key(Key::Char('a'), Modifiers::empty(), Some("a"));
+    release.state = KeyState::Release;
+    assert!(!t.encode_key(&release, &mut Vec::new()));
+}
+
+#[test]
+fn mouse_focus_and_paste_follow_modes() {
+    use kelp_core::{MouseButton, MouseEvent, MouseEventKind};
+    let mut t = term(10, 2);
+    let click = MouseEvent {
+        kind: MouseEventKind::Press(MouseButton::Left),
+        point: ViewPoint { row: 1, col: 2 },
+        pixel: (0, 0),
+        mods: Modifiers::empty(),
+    };
+    let mut out = Vec::new();
+    assert!(!t.encode_mouse(&click, &mut out));
+    assert!(!t.encode_focus(true, &mut out));
+    t.encode_paste("a\nb", &mut out);
+    assert_eq!(out, b"a\rb");
+
+    let mut events = Vec::new();
+    t.drain_events(&mut events);
+    feed(&mut t, "\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[?2004h");
+    t.drain_events(&mut events);
+    assert!(events.contains(&TermEvent::MouseModeChanged));
+    out.clear();
+    assert!(t.encode_mouse(&click, &mut out));
+    assert_eq!(out, b"\x1b[<0;3;2M");
+    out.clear();
+    assert!(t.encode_focus(false, &mut out));
+    assert_eq!(out, b"\x1b[O");
+    out.clear();
+    t.encode_paste("x\x1b[201~y", &mut out);
+    assert_eq!(out, b"\x1b[200~x[201~y\x1b[201~");
+}
