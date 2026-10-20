@@ -16,13 +16,6 @@ pub const MIN_SIDEBAR: f32 = 160.0;
 pub const MAX_SIDEBAR: f32 = 400.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "左右布局等配置项 [window] tab_position 接入后才会用到"
-    )
-)]
 pub enum TabPlacement {
     #[default]
     Top,
