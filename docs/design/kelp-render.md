@@ -806,6 +806,7 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
 | 输入延迟 | 按键到上屏 | 对比基准已经装好：Ghostty 在 `/Applications/Ghostty.app`（brew），Alacritty 在 `~/.cargo/bin/alacritty`（源码编译，brew 包被禁用）。第一版做完后用同一方法测三者 |
 | 渲染线程 | 第一版在主线程渲染 | 实测主线程被阻塞再考虑独立渲染线程（Ghostty 是独立线程） |
 | 内核锁争用 | 主线程渲染时，PTY 线程解析大段输出会一直持有内核锁，`RedrawRequested` 里的 `snapshot_into` 会被卡住 | 内核按块解析，每块最多 64 KB（kelp-term io.rs 的 `MAX_LOCKED_READ`），块与块之间放一次锁。渲染端的测量见下 |
+| 深色背景上的深灰 emoji | 【实测】Apple Color Emoji 里 ⬛️ ◼️ ♠️ 🖤 ™️ 这类是灰色或彩色（不是纯黑），按彩色字形原样画，深色主题下对比度低。只有纯黑的字形（目前实测只有单独的区域指示符 🇨）才改成用文字颜色的蒙版（`font/coretext.rs` 的 `raster_color`） | 先不处理，和 macOS 其他应用的显示一致 |
 
 ### 9.1 内核锁等待时间（`render-bench lock`）
 
