@@ -11,6 +11,8 @@ pub mod coretext;
 #[cfg(target_os = "macos")]
 pub mod ui_text;
 
+#[cfg(target_os = "macos")]
+pub use coretext::installed_families as installed_font_families;
 pub use metrics::CellMetrics;
 
 /// 字体配置。字号用 pt，乘以 scale factor 得到物理像素。

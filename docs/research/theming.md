@@ -260,7 +260,7 @@ iTerm2 那种"一个错就整体不生效"不可取。
   - P3 的颜色要转换到 sRGB，超出色域的部分会被裁剪；或者 Kelp 以后支持 P3 输出（Ghostty 有 `window-colorspace = display-p3`，`Config.zig:2202-2212`）。
   - Calibrated 和缺键的情况应当按 generic/calibrated RGB 处理，在 macOS 上用 `NSColor.usingColorSpace(.sRGB)` 转换。这一点**待验证**：iTerm2 对缺键文件的解释没有查到文档。
 - 其他格式都用 8 bit hex，没有精度问题。【事实】Ghostty 还接受 X11 颜色名（`Config.zig:604`），导入时需要一张名称表。
-- 【推断】字体名也会有偏差。Otty 写的 `Maple Mono NF CN Medium` 是"族名 + 字重"，Kelp 的 `family` 按族名查找，导入时要拆成 `family` 和字重。**待验证** CoreText 能否直接按这个全名找到字体。
+- 字体名：Otty 写的 `Maple Mono NF CN Medium` 是"族名 + 字重"。【实测】CoreText 按这个全名找到的就是 Medium 字重（f4a23cee，见 `docs/design/kelp-render.md`），导入时原样写进 `family`，不拆字重。
 
 ### 9.2 映射不干净的部分
 

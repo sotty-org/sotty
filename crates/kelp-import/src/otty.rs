@@ -17,27 +17,6 @@ pub struct OttyTheme {
     pub text: String,
 }
 
-/// 字体全名结尾的字重和样式词：`Maple Mono NF CN Medium` → 族名 `Maple Mono NF CN`。
-const WEIGHT_WORDS: &[&str] = &[
-    "thin",
-    "hairline",
-    "extralight",
-    "ultralight",
-    "light",
-    "regular",
-    "book",
-    "medium",
-    "semibold",
-    "demibold",
-    "bold",
-    "extrabold",
-    "ultrabold",
-    "black",
-    "heavy",
-    "italic",
-    "oblique",
-];
-
 /// 主配置里颜色键 → `[colors.terminal]` 的键。
 const TERMINAL_KEYS: &[(&str, &str)] = &[
     ("foreground", "foreground"),
@@ -183,8 +162,8 @@ pub fn convert(config: &str, source_label: &str, themes: &[OttyTheme]) -> Import
         }
     }
 
-    // 字体：第一个是族名（去掉字重），后面的是回退字体。
-    common::fonts(&mut settings, &mut report, &families, split_weight);
+    // 字体：第一个是族名，后面的是回退字体。
+    common::fonts(&mut settings, &mut report, &families);
 
     Import {
         settings: Some(settings),
@@ -265,28 +244,6 @@ fn resolve_theme(
 fn meta_name(text: &str) -> Option<String> {
     let t: toml::Table = text.parse().ok()?;
     Some(t.get("meta")?.get("name")?.as_str()?.to_owned())
-}
-
-/// 去掉全名结尾的字重和样式词。全部都是这类词时原样返回。
-fn split_weight(full: &str) -> (&str, Option<&str>) {
-    let mut end = full.trim_end().len();
-    let base = &full[..end];
-    loop {
-        let head = full[..end].trim_end();
-        let Some((rest, word)) = head.rsplit_once(' ') else {
-            break;
-        };
-        let w = word.to_ascii_lowercase().replace('-', "");
-        if !WEIGHT_WORDS.contains(&w.as_str()) || rest.trim().is_empty() {
-            break;
-        }
-        end = rest.trim_end().len();
-    }
-    if end == base.len() {
-        (base, None)
-    } else {
-        (&full[..end], Some(base[end..].trim()))
-    }
 }
 
 /// 主题 `[ui]` 的一项从 `.ottytheme` 的哪里取。
@@ -554,25 +511,5 @@ fn collect_leftovers(
             prefix
         };
         out.push((name.to_owned(), here));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn weights_are_split_off() {
-        assert_eq!(
-            split_weight("Maple Mono NF CN Medium"),
-            ("Maple Mono NF CN", Some("Medium"))
-        );
-        assert_eq!(
-            split_weight("Foo Mono Semi-Bold Italic"),
-            ("Foo Mono", Some("Semi-Bold Italic"))
-        );
-        assert_eq!(split_weight("JetBrains Mono"), ("JetBrains Mono", None));
-        assert_eq!(split_weight("Bold"), ("Bold", None));
-        assert_eq!(split_weight("Black Medium"), ("Black", Some("Medium")));
     }
 }

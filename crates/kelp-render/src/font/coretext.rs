@@ -338,7 +338,8 @@ fn load_nerd_fonts(names: &[String], px: CGFloat) -> Vec<[Face; 4]> {
 }
 
 /// 系统里已安装的字体族名
-fn installed_families() -> Vec<String> {
+/// 是英文族名，不是本地化的显示名；哪个线程都能调（app 用它猜写错的字体名）。
+pub fn installed_families() -> Vec<String> {
     let names = unsafe { CTFontManagerCopyAvailableFontFamilyNames() };
     let names: &objc2_core_foundation::CFArray<CFString> = unsafe { names.cast_unchecked() };
     (0..names.len())

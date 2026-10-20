@@ -220,7 +220,7 @@ mod tests {
 
         let loaded = config::load(&tmp.path().join("config.toml"));
         assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
-        assert_eq!(loaded.config.font.family, "Example Mono NF");
+        assert_eq!(loaded.config.font.family, "Example Mono NF Medium");
         assert_eq!(loaded.config.font.cell_height, 1.12);
         let builtins = kelp_render::theme::builtin_themes();
         for (appearance, name) in [

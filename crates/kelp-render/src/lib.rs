@@ -12,6 +12,8 @@ mod sprite;
 pub mod theme;
 pub mod ui;
 
+#[cfg(target_os = "macos")]
+pub use font::installed_font_families;
 pub use font::{CellMetrics, FontConfig};
 pub use glyph::{GlyphConfig, Waker};
 pub use gpu::{GpuContext, GpuErrorPolicy};
