@@ -466,3 +466,20 @@ fn has_selection_agrees_with_selection_text() {
     t.select(SelectOp::Clear);
     assert!(!agree(&t));
 }
+
+#[test]
+fn clear_to_start_drops_scrollback_and_selection() {
+    let mut t = term(20, 3);
+    feed(&mut t, "1\r\n2\r\n3\r\n4\r\n5");
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 0, col: 0 },
+        kind: SelectionKind::Line,
+    });
+    assert!(t.selection_text().is_some());
+    assert_eq!(t.clear_to_start(), kelp_core::ClearOutcome::Cleared);
+    assert_eq!(t.selection_text(), None);
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    assert_eq!(s.viewport.history, 0);
+    assert_eq!(text(&s.rows[0]), "3");
+}

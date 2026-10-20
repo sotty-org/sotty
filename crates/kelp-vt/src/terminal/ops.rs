@@ -1,9 +1,11 @@
 //! 屏幕操作：打印、光标移动、滚动、擦除、插入删除。都是 `State` 的方法，
 //! 由 `dispatch` 按控制序列调用。
 
+use kelp_core::ClearOutcome;
+
 use super::State;
 use crate::modes::Mode;
-use crate::storage::{Cell, RowFlags, RowMut, Wide};
+use crate::storage::{Cell, RowFlags, RowMut, Semantic, Wide};
 use crate::unicode;
 
 /// ED / EL 的范围。
@@ -576,15 +578,7 @@ impl State {
                         None => (cursor.x, cursor.y) = (0, 0),
                     }
                 }
-                for row in 0..rows {
-                    self.clear_screen_row(row, cols, blank);
-                }
-                self.screen_mut().cursor.pending_wrap = false;
-                // 清屏连同屏幕上的图片摆放一起清掉（推进 scrollback 的那部分保留），
-                // 再删掉没有摆放的图片。
-                let top = self.active_stable(0);
-                let (alt, cell_px) = (self.alt_active, self.cell_px);
-                self.graphics.clear_screen(alt, top, cell_px);
+                self.clear_active(blank);
             }
             Erase::Scrollback => {
                 let (alt, cell_px) = (self.alt_active, self.cell_px);
@@ -596,6 +590,55 @@ impl State {
                 self.full_damage = true;
             }
         }
+    }
+
+    /// 清空整个活动区，光标不动。
+    fn clear_active(&mut self, blank: Cell) {
+        let cols = self.cols_usize();
+        for row in 0..self.rows {
+            self.clear_screen_row(row, cols, blank);
+        }
+        self.screen_mut().cursor.pending_wrap = false;
+        // 清屏连同屏幕上的图片摆放一起清掉（推进 scrollback 的那部分保留），
+        // 再删掉没有摆放的图片。
+        let top = self.active_stable(0);
+        let (alt, cell_px) = (self.alt_active, self.cell_px);
+        self.graphics.clear_screen(alt, top, cell_px);
+    }
+
+    /// ⌘K（宿主调用，不是控制序列），照 libghostty 的 `Termio.clearScreen`。alt screen 上不动；
+    /// 否则清掉选区和 scrollback，再看光标：在提示符或输入区就整屏清空，由宿主让 shell 重画
+    /// 提示符；不在就删掉光标行以上的行，光标行成为第 0 行，并删掉全部 kitty 图片。
+    pub(crate) fn clear_to_start(&mut self) -> ClearOutcome {
+        if self.alt_active {
+            return ClearOutcome::Ignored;
+        }
+        self.selection = None;
+        self.erase_display(Erase::Scrollback);
+        let screen = self.screen();
+        let c = screen.cursor;
+        let row = screen.pages.tail().rows[screen.row_index(c.y)];
+        if c.semantic != Semantic::Output || row.flags.contains(RowFlags::PROMPT) {
+            // 不走 ED 2 的提示符启发式，那会把屏幕推进刚清空的 scrollback（差异清单
+            // clear-to-start-at-prompt）。
+            let blank = self.blank();
+            self.clear_active(blank);
+            return ClearOutcome::ClearedAtPrompt;
+        }
+        if c.y > 0 {
+            // 光标行以上的行推进 scrollback 再清掉 scrollback，就是把它们删了；底部补默认空行。
+            let screen = self.screen_mut();
+            for _ in 0..c.y {
+                screen.pages.push_row();
+            }
+            screen.pen_changed();
+            screen.cursor.y = 0;
+            self.erase_display(Erase::Scrollback);
+        }
+        let alt = self.alt_active;
+        self.graphics.delete_all(alt);
+        self.full_damage = true;
+        ClearOutcome::Cleared
     }
 
     /// 活动区第 `y` 行的稳定编号。
