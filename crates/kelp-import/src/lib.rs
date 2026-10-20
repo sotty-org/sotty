@@ -23,7 +23,7 @@ pub mod write;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-pub use report::{Entry, Kind, Report};
+pub use report::{Entry, Kind, Report, is_bidi_control};
 
 /// Kelp 认的字号（pt），和 kelp-app 的 `config::MIN_FONT_SIZE..=MAX_FONT_SIZE` 相同。超出的值
 /// 不导入：写进 config.toml 会被 Kelp 当成错误，太大的数还会写成超出 i64 的整数，整份读不了。

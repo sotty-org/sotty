@@ -78,10 +78,22 @@ pub fn clean(s: &str, max: usize) -> String {
     out
 }
 
-/// 改变文字显示方向的控制字符：LRE、RLE、PDF、LRO、RLO（U+202A–202E）和 LRI、RLI、FSI、PDI
-/// （U+2066–2069）。
-pub(crate) fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+/// 改变文字显示方向或者断行、自己却看不见的字符：方向标记 ALM、LRM、RLM（U+061C、U+200E、
+/// U+200F），行和段分隔符（U+2028、U+2029），嵌入和覆盖 LRE、RLE、PDF、LRO、RLO
+/// （U+202A–202E），隔离 LRI、RLI、FSI、PDI（U+2066–2069）。
+///
+/// 这是唯一的一份：kelp-app 显示终端程序给的文字（`sanitize.rs`）也用它。
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// 和 [`clean`] 一样，但超长时截掉中间、留下开头和结尾：路径要留住文件名。
@@ -89,6 +101,9 @@ pub fn clean_middle(s: &str, max: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
     if chars.len() <= max {
         return clean(s, max);
+    }
+    if max == 0 {
+        return String::new();
     }
     let head = max / 3;
     let tail = max - head - 1;
@@ -144,8 +159,22 @@ mod tests {
             "a\\u{202e}b\\u{2066}c\\u{2069}d"
         );
         assert_eq!(clean("\u{202a}\u{202d}", 50), "\\u{202a}\\u{202d}");
+        // 方向标记、行和段分隔符也转义。
+        assert_eq!(
+            clean("\u{200e}\u{200f}\u{61c}\u{2028}\u{2029}", 50),
+            "\\u{200e}\\u{200f}\\u{61c}\\u{2028}\\u{2029}"
+        );
         // 普通的从右往左的文字照常显示。
         assert_eq!(clean("שלום", 50), "שלום");
+    }
+
+    #[test]
+    fn clean_middle_handles_tiny_limits() {
+        assert_eq!(clean_middle("abcdef", 0), "");
+        assert_eq!(clean_middle("abcdef", 1), "…");
+        assert_eq!(clean_middle("abcdef", 2), "…f");
+        assert_eq!(clean_middle("abcdef", 3), "a…f");
+        assert_eq!(clean_middle("", 0), "");
     }
 
     #[test]
