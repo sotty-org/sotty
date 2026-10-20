@@ -130,6 +130,31 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         &[(20, 4)],
         b"\x1b8X",
     ),
+    // alt screen 没有 scrollback：缩小时推出顶部的行丢掉，放大时在底部补空行。
+    (
+        "alt_shrink_then_grow_rows",
+        b"\x1b[?1049h1\r\n2\r\n3\r\n4\r\n5\r\n6",
+        &[(20, 3), (20, 6)],
+        b"x",
+    ),
+    (
+        "alt_scrolled_then_grow_rows",
+        b"\x1b[?1049h1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9",
+        &[(20, 9)],
+        b"x",
+    ),
+    (
+        "alt_rows_step_by_step",
+        b"\x1b[?1049h1\r\n2\r\n3\r\n4\r\n5\r\n6",
+        &[(20, 5), (20, 4), (20, 5), (20, 6), (20, 7)],
+        b"x",
+    ),
+    (
+        "alt_resize_then_exit",
+        b"main\r\n\x1b[?1049h1\r\n2\r\n3\r\n4\r\n5\r\n6",
+        &[(20, 3), (20, 6)],
+        b"\x1b[?1049lback",
+    ),
     (
         "rows_only_keeps_tabs",
         b"\x1b[3g\x1b[5G\x1bH\r",

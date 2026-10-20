@@ -253,9 +253,14 @@ impl PageList {
         }
         let mut shift: i32 = 0;
         let mut active_len = old_rows;
-        if rows as usize > old_rows && cursor_row as usize == old_rows - 1 {
+        if rows as usize > old_rows
+            && cursor_row as usize == old_rows - 1
+            && self.max_history_bytes > 0
+        {
             // 光标在最后一行时才从 scrollback 拉回行，否则在底部补空行（和 libghostty 一致，
-            // 见差异清单 grow-rows-pull-history）。
+            // 见差异清单 grow-rows-pull-history）。没有 scrollback 的屏幕（alt screen）不拉：
+            // 页里还留着缩小时推出顶部、按页修剪还没丢掉的行，拉回来内容就整体下移了，
+            // libghostty 是在底部补空行（用户拖窗口时发现）。
             let pull = (rows as usize - old_rows).min(all.len() - old_rows);
             active_len += pull;
             shift += pull as i32;
