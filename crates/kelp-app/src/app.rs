@@ -635,6 +635,17 @@ impl App {
         self.tab_switched(previous);
     }
 
+    /// ⌘K：活动 pane 清到开头（[`Pane::clear_to_start`]）。没有活动 pane 时是 None。
+    fn clear_to_start(&mut self) -> Option<kelp_core::ClearOutcome> {
+        let pane = self.active_pane()?;
+        let outcome = pane.clear_to_start();
+        if outcome != kelp_core::ClearOutcome::Ignored {
+            // 清屏发生在主线程，PTY 线程不会因此唤醒，自己请求重画。
+            self.redraw();
+        }
+        Some(outcome)
+    }
+
     /// Rename tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
     fn rename_tab(&mut self, id: TabId, name: Option<&str>) {
         if let Some(pane) = self.panes.get_mut(&id) {
@@ -1011,8 +1022,13 @@ impl App {
                     self.redraw();
                 }
             }
-            // TODO(kelp-aa): 调 clear_to_start，ClearedAtPrompt 时给子进程写 FF。
-            Action::ClearToStart => {}
+            // 菜单点击和 macOS 的 ⌘K 都走这里。alt screen 上内核返回 Ignored，什么也不做：
+            // Ghostty 这时把按键交还给程序，Kelp 在 macOS 上不交还，因为 Cmd 快捷键是菜单的
+            // key equivalent，按键已经被菜单吃掉，不经过 handle_key。其他平台的 Ctrl+Shift+K
+            // 走 handle_key，在那里交还。
+            Action::ClearToStart => {
+                self.clear_to_start();
+            }
             Action::ScrollPageUp => self.scroll(ViewportScroll::Pages(1)),
             Action::ScrollPageDown => self.scroll(ViewportScroll::Pages(-1)),
             Action::ScrollToTop => self.scroll(ViewportScroll::Top),
@@ -1505,6 +1521,12 @@ impl App {
             event.repeat,
             self,
         ) {
+            // Ctrl+Shift+K（macOS 以外）：alt screen 上内核不清屏，按键照普通按键交给程序。
+            Dispatch::Run(Action::ClearToStart) => {
+                if clear_consumes_key(self.clear_to_start()) {
+                    return;
+                }
+            }
             Dispatch::Run(action) => return self.perform(event_loop, action),
             Dispatch::Swallow => return,
             Dispatch::Unbound => {}
@@ -3362,6 +3384,12 @@ fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuAction> {
     })
 }
 
+/// 按快捷键触发的 ⌘K 要不要吞掉这个键：alt screen 上内核不清屏（Ignored），键交还给程序；
+/// 清了（或者没有 pane）就吞掉。
+fn clear_consumes_key(outcome: Option<kelp_core::ClearOutcome>) -> bool {
+    outcome != Some(kelp_core::ClearOutcome::Ignored)
+}
+
 /// 这一帧画完以后屏上有没有闪烁的字（SGR 5），决定要不要为文字闪烁定时醒来。没有活动
 /// pane 时没有。
 pub(crate) fn text_blinking(drawn: Option<&Pane>) -> bool {
@@ -4481,6 +4509,16 @@ mod tests {
         ] {
             assert_eq!(tab_menu_action(grid_only, b), None, "{grid_only:?}");
         }
+    }
+
+    /// Ctrl+Shift+K：alt screen 上没清（Ignored），键交还给程序；清了、或者没有 pane，吞掉。
+    #[test]
+    fn clear_to_start_hands_the_key_back_only_when_ignored() {
+        use kelp_core::ClearOutcome;
+        assert!(!clear_consumes_key(Some(ClearOutcome::Ignored)));
+        assert!(clear_consumes_key(Some(ClearOutcome::Cleared)));
+        assert!(clear_consumes_key(Some(ClearOutcome::ClearedAtPrompt)));
+        assert!(clear_consumes_key(None));
     }
 
     /// SGR 5：光标和文字共用一个醒来时间，取两个翻转时刻里较早的那个。光标的相位随输入

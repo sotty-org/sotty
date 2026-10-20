@@ -9,7 +9,7 @@ use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use kelp_core::{GridSize, KeyEvent, RenderSnapshot, TerminalCore};
+use kelp_core::{ClearOutcome, GridSize, KeyEvent, RenderSnapshot, TerminalCore};
 use kelp_term::io::{self as pty_io, PtyListener, PtyMsg, PtySender};
 use kelp_term::pty::{self, ForegroundProbe, Options, PtySize, Shell};
 use kelp_term::sync::FairMutex;
@@ -362,6 +362,16 @@ impl Pane {
             core.encode_paste(text, out);
             true
         });
+    }
+
+    /// ⌘K：交给内核清屏（`TerminalCore::clear_to_start`）。光标在提示符上时内核清掉了整个
+    /// 屏幕，往 PTY 写一个 FF（0x0C），让 shell 重画提示符；别的情况不写。
+    pub fn clear_to_start(&self) -> ClearOutcome {
+        let outcome = self.core.lock().clear_to_start();
+        if outcome == ClearOutcome::ClearedAtPrompt {
+            self.send(PtyMsg::Input(vec![0x0c].into()));
+        }
+        outcome
     }
 
     pub fn focus(&self, focused: bool) -> bool {
@@ -800,6 +810,7 @@ mod tests {
         output: Arc<std::sync::Mutex<Vec<u8>>>,
         calls: Arc<std::sync::Mutex<Vec<crate::fake_core::Call>>>,
         modes: Arc<std::sync::Mutex<kelp_core::Modes>>,
+        clear: Arc<std::sync::Mutex<Option<ClearOutcome>>>,
         wakeups: Receiver<()>,
         notes: Receiver<Note>,
     }
@@ -827,12 +838,14 @@ mod tests {
         let output = core.output.clone();
         let calls = core.calls.clone();
         let modes = core.modes.clone();
+        let clear = core.clear.clone();
         let pane = Pane::spawn(Box::new(core), SIZE, options, gate, listener).unwrap();
         Running {
             pane,
             output,
             calls,
             modes,
+            clear,
             wakeups,
             notes,
         }
@@ -1039,6 +1052,38 @@ mod tests {
             "output: {:?}",
             run.output()
         );
+    }
+
+    /// ⌘K：内核清在提示符上时，FF 在之后敲的键之前到子进程；清在别处、或者没清（alt
+    /// screen），什么也不写。子进程关掉回显、按字节读，把收到的前两个字节以十六进制打回来。
+    #[test]
+    fn clearing_at_the_prompt_sends_form_feed_before_later_keys() {
+        for (outcome, expected) in [
+            (ClearOutcome::ClearedAtPrompt, "0c 78"),
+            (ClearOutcome::Cleared, "78 79"),
+            (ClearOutcome::Ignored, "78 79"),
+        ] {
+            let run = spawn(
+                "stty -icanon -echo min 1; echo ready; \
+                 dd bs=1 count=2 2>/dev/null | od -An -tx1",
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !run.output().contains("ready") {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "child never got ready"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            *run.clear.lock().unwrap() = Some(outcome);
+            assert_eq!(run.pane.clear_to_start(), outcome);
+            run.pane.paste("xy");
+            wait_exit(&run.notes);
+            // od 按列对齐，空白多少不一定。
+            let output = run.output();
+            let words: Vec<&str> = output.split_whitespace().collect();
+            assert_eq!(words.join(" "), format!("ready {expected}"), "{outcome:?}");
+        }
     }
 
     /// 超出内核上限的尺寸：内核收到的、子进程从 TIOCGWINSZ 读到的，都是夹过的同一个值。
