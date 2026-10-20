@@ -106,6 +106,8 @@ pub struct App {
     modifiers: Modifiers,
     /// 按下已经交给内核、还没松开的键，以及收到按下的 tab。
     held_keys: HeldKeys,
+    /// 鼠标指针在窗口里的物理像素位置，离开窗口时为 None。
+    pointer: Option<(f64, f64)>,
     clipboard: Option<arboard::Clipboard>,
     clipboard_policy: ClipboardPolicy,
     #[cfg(target_os = "macos")]
@@ -123,6 +125,7 @@ impl App {
             panes: HashMap::new(),
             modifiers: Modifiers::default(),
             held_keys: HeldKeys::default(),
+            pointer: None,
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
             #[cfg(target_os = "macos")]
@@ -481,15 +484,18 @@ impl App {
 
     /// 鼠标移动：查格子下面的超链接，变了才通知渲染端。
     fn hover(&mut self, pos: (f64, f64)) {
-        let Some(w) = &self.window else { return };
+        self.pointer = Some(pos);
+        let link = self.link_under(pos);
+        self.set_hover(link);
+    }
+
+    /// 指针所在格子上现在的超链接。每次都重新问内核，不用缓存：内容可能已经滚动了。
+    fn link_under(&self, pos: (f64, f64)) -> Option<kelp_core::Hyperlink> {
+        let w = self.window.as_ref()?;
         let m = w.renderer.cell_metrics();
         let pad = grid_padding_px(w.window.scale_factor());
-        let point = cell_at(pos, pad, (m.cell_w, m.cell_h), w.grid.current());
-        let link = point.and_then(|p| {
-            let pane = self.active_pane()?;
-            pane.core().lock().hit_test(p).hyperlink
-        });
-        self.set_hover(link);
+        let point = cell_at(pos, pad, (m.cell_w, m.cell_h), w.grid.current())?;
+        self.active_pane()?.link_at(point)
     }
 
     fn set_hover(&mut self, link: Option<kelp_core::Hyperlink>) {
@@ -524,8 +530,11 @@ impl App {
         if !wanted {
             return;
         }
-        if let Some(link) = self.active_pane().and_then(|p| p.hovered_link.clone()) {
-            open_uri(&link.uri);
+        // 按点击这一刻指针下的内容来，不用悬停时缓存的链接：之后内容可能滚动过了。
+        let link = self.pointer.and_then(|pos| self.link_under(pos));
+        self.set_hover(link.clone());
+        if let Some(link) = link {
+            open_link(&link.uri);
         }
     }
 
@@ -639,7 +648,10 @@ impl ApplicationHandler<UserEvent> for App {
             } => self.handle_key(event_loop, event),
             WindowEvent::Ime(ime) => self.handle_ime(ime),
             WindowEvent::CursorMoved { position, .. } => self.hover((position.x, position.y)),
-            WindowEvent::CursorLeft { .. } => self.set_hover(None),
+            WindowEvent::CursorLeft { .. } => {
+                self.pointer = None;
+                self.set_hover(None);
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
@@ -813,28 +825,121 @@ fn cell_at(pos: (f64, f64), pad: u32, cell: (u16, u16), grid: GridSize) -> Optio
     })
 }
 
-/// 只放行这几种 scheme，避免终端里的程序借超链接触发任意 URL handler。
-fn openable(uri: &str) -> bool {
-    let scheme = uri.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
-    matches!(
-        scheme.as_deref(),
-        Some("http" | "https" | "mailto" | "file")
-    )
+/// Cmd+点击一个 OSC 8 链接时怎么处理。链接显示的文字和真实 URI 可以完全不同（显示成
+/// https，实际指向 `file:///…/X.app`），所以只按真实 URI 判断。
+#[derive(Debug, PartialEq, Eq)]
+enum LinkAction {
+    /// http、https：直接交给浏览器。
+    Open,
+    /// 本机的 `file:` URI：只在 Finder 里显示，不打开，免得点一下就运行了 `.app` 或 `.command`。
+    Reveal(std::path::PathBuf),
+    /// 其他合法的 scheme：先弹确认框，显示真实 URI。
+    Confirm { scheme: String },
+    /// 解析不了的 URI，或者别的机器上的 `file:`。
+    Refuse,
 }
 
-fn open_uri(uri: &str) {
-    if !openable(uri) {
-        warn!("refused to open link with unsupported scheme: {uri}");
-        return;
+fn link_action(uri: &str) -> LinkAction {
+    let Some((scheme, rest)) = uri.split_once(':') else {
+        return LinkAction::Refuse;
+    };
+    // RFC 3986：scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+    let valid = scheme
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    if !valid {
+        return LinkAction::Refuse;
     }
-    let program = if cfg!(target_os = "macos") {
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" => LinkAction::Open,
+        "file" => file_path(rest).map_or(LinkAction::Refuse, LinkAction::Reveal),
+        other => LinkAction::Confirm {
+            scheme: other.to_owned(),
+        },
+    }
+}
+
+/// `file://[localhost]/path` 里的本机路径，百分号编码已解开。别的主机、相对路径、解码失败都返回 None。
+fn file_path(rest: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let after_slashes = rest.strip_prefix("//")?;
+    let (host, path) = after_slashes.split_at(after_slashes.find('/')?);
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let bytes = percent_decode(path)?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+        &bytes,
+    )))
+}
+
+fn percent_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hi = (bytes.next()? as char).to_digit(16)?;
+            let lo = (bytes.next()? as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+        } else {
+            out.push(b);
+        }
+    }
+    Some(out)
+}
+
+fn open_link(uri: &str) {
+    let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
-    // openable 已经保证 URI 以允许的 scheme 开头，不会被当成命令行选项。
-    let mut command = std::process::Command::new(program);
-    if let Err(err) = command.arg(uri).spawn() {
+    // 下面每种情况传给 open 的参数都以 scheme 或 `/` 开头，不会被当成命令行选项。
+    let result = match link_action(uri) {
+        LinkAction::Open => std::process::Command::new(opener).arg(uri).spawn(),
+        LinkAction::Reveal(path) if cfg!(target_os = "macos") => std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn(),
+        LinkAction::Reveal(_) => {
+            warn!("revealing file links is only supported on macOS: {uri}");
+            return;
+        }
+        LinkAction::Confirm { scheme } => {
+            #[cfg(target_os = "macos")]
+            let confirmed = kelp_platform::confirm(
+                "Open this link?",
+                &format!(
+                    "{uri}\n\nIt will be handed to the app registered for \"{scheme}:\" links."
+                ),
+                "Open",
+                "Cancel",
+            );
+            #[cfg(not(target_os = "macos"))]
+            let confirmed = {
+                let _ = scheme;
+                false
+            };
+            if !confirmed {
+                return;
+            }
+            std::process::Command::new(opener).arg(uri).spawn()
+        }
+        LinkAction::Refuse => {
+            warn!("refused to open link: {uri}");
+            return;
+        }
+    };
+    if let Err(err) = result {
         warn!("failed to open {uri}: {err}");
     }
 }
@@ -962,13 +1067,39 @@ mod tests {
     }
 
     #[test]
-    fn only_safe_schemes_open() {
-        assert!(openable("https://example.com"));
-        assert!(openable("HTTP://example.com"));
-        assert!(openable("mailto:a@b.c"));
-        assert!(openable("file:///tmp/x"));
-        assert!(!openable("javascript:alert(1)"));
-        assert!(!openable("x-apple-systempreferences:com.apple.preference"));
-        assert!(!openable("no-scheme"));
+    fn links_open_only_web_urls_directly() {
+        assert_eq!(link_action("https://example.com"), LinkAction::Open);
+        assert_eq!(link_action("HTTP://example.com"), LinkAction::Open);
+        // file: 只在 Finder 里显示，百分号编码要解开。
+        assert_eq!(
+            link_action("file:///Applications/X.app"),
+            LinkAction::Reveal("/Applications/X.app".into())
+        );
+        assert_eq!(
+            link_action("file://localhost/tmp/a%20b.command?x#y"),
+            LinkAction::Reveal("/tmp/a b.command".into())
+        );
+        // 别的主机、相对路径、坏编码、NUL 都拒绝。
+        assert_eq!(link_action("file://evil.example/tmp/x"), LinkAction::Refuse);
+        assert_eq!(link_action("file:relative"), LinkAction::Refuse);
+        assert_eq!(link_action("file:///tmp/%zz"), LinkAction::Refuse);
+        assert_eq!(link_action("file:///tmp/a%00b"), LinkAction::Refuse);
+        // 其他 scheme 要确认。
+        assert_eq!(
+            link_action("mailto:a@b.c"),
+            LinkAction::Confirm {
+                scheme: "mailto".into()
+            }
+        );
+        assert_eq!(
+            link_action("x-apple-systempreferences:com.apple.preference"),
+            LinkAction::Confirm {
+                scheme: "x-apple-systempreferences".into()
+            }
+        );
+        // 不是合法 URI 的直接拒绝。
+        assert_eq!(link_action("no-scheme"), LinkAction::Refuse);
+        assert_eq!(link_action("-a:b"), LinkAction::Refuse);
+        assert_eq!(link_action(":nothing"), LinkAction::Refuse);
     }
 }

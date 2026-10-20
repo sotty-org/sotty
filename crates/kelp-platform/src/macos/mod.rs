@@ -1,7 +1,10 @@
 //! macOS 实现（objc2 + AppKit）。所有 AppKit 调用都要在主线程上，入口用 `MainThreadMarker` 保证。
 
+mod dialog;
 mod menu;
 mod view;
+
+pub use dialog::confirm;
 
 pub use menu::MenuBar;
 pub use view::{ViewContent, extend_view, forget_view};

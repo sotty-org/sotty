@@ -170,6 +170,11 @@ impl Pane {
         &self.snapshot
     }
 
+    /// 视口里某个格子上现在的超链接。
+    pub fn link_at(&self, point: kelp_core::ViewPoint) -> Option<kelp_core::Hyperlink> {
+        self.core.lock().hit_test(point).hyperlink
+    }
+
     /// 取快照（持锁只做这一件事），放锁后交给渲染器画。
     pub fn render(&mut self, renderer: &mut kelp_render::Renderer) -> kelp_render::FrameOutcome {
         self.refresh_snapshot();
@@ -543,6 +548,47 @@ mod tests {
         });
         let snap = pane.refresh_snapshot();
         assert_eq!((snap.cols, snap.rows_count), (100, 40));
+    }
+
+    /// 安全修复：点击时要按当前内容找链接。链接滚出视口之后，同一个格子上就不该再有它。
+    #[test]
+    #[cfg(feature = "alacritty")]
+    fn link_lookup_follows_scrolled_content() {
+        use kelp_core::ViewPoint;
+        use kelp_term::alacritty::AlacrittyTerminal;
+
+        let config = crate::app::term_config(SIZE, Default::default());
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        // 第一行是一个显示成 https、实际指向 file: 的链接；读到一行输入后再滚 30 行。
+        let script = r"printf '\033]8;;file:///tmp/x.command\033\\https://example.com\033]8;;\033\\\n'; read -r x; i=0; while [ $i -lt 30 ]; do echo; i=$((i+1)); done";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let core = Box::new(AlacrittyTerminal::new(&config));
+        let pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let origin = ViewPoint { row: 0, col: 0 };
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let link = loop {
+            if let Some(link) = pane.link_at(origin) {
+                break link;
+            }
+            assert!(std::time::Instant::now() < deadline, "link never appeared");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(&*link.uri, "file:///tmp/x.command");
+
+        assert!(pane.commit_text("\n"));
+        wait_exit(&notes);
+        assert_eq!(pane.link_at(origin), None, "link scrolled away");
     }
 
     #[test]
