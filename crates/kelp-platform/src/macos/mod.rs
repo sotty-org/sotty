@@ -4,13 +4,15 @@ mod dialog;
 mod dock;
 mod menu;
 mod open;
+mod popup;
 mod terminate;
 mod view;
 mod window;
 
-pub use dialog::{confirm, confirm_sheet, notice};
+pub use dialog::{confirm, confirm_sheet, notice, text_sheet};
 pub use dock::{app_is_active, dock_badge, request_attention, set_dock_badge};
 pub use open::open_in_text_editor;
+pub use popup::pop_up_menu;
 
 pub use menu::MenuBar;
 pub use terminate::{handle_terminate_requests, reply_to_terminate, terminate_pending};

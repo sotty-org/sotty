@@ -6,16 +6,21 @@
 //! 菜单项是否可用由 target 的 `validateMenuItem:` 问 app。注意：变灰的菜单项照样会吃掉
 //! 它的 key equivalent（按键不会再到视图的 keyDown，`tests/macos_menu.rs` 有回归测试），
 //! 所以"不可用时把按键交给终端"的命令不能装 key equivalent（`docs/design/kelp-shell.md` §10.3）。
+//!
+//! 正在输入框里打字时（比如 Rename tab 的 sheet），Cmd+C/V/X/A 要作用在输入框上，不能变成
+//! 终端的复制粘贴：这时这几个快捷键改发标准的 `copy:` 等给 first responder（见
+//! [`text_editing_action`]）。
 
+use objc2::ClassType;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem};
-use objc2_foundation::NSString;
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSText};
+use objc2_foundation::{NSObjectProtocol, NSString};
 
 use crate::menu::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole};
 
-struct TargetIvars {
+pub(super) struct TargetIvars {
     on_command: Box<dyn Fn(CommandId, bool)>,
     is_enabled: Box<dyn Fn(CommandId) -> bool>,
 }
@@ -26,24 +31,36 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[name = "KelpMenuTarget"]
     #[ivars = TargetIvars]
-    struct MenuTarget;
+    pub(super) struct MenuTarget;
 
     impl MenuTarget {
         #[unsafe(method(performKelpCommand:))]
         fn perform_kelp_command(&self, sender: &NSMenuItem) {
+            if let Some(action) = text_editing_action(self.mtm(), sender) {
+                // SAFETY: action 是 NSText 实现的标准编辑方法，to 为空表示交给响应链。
+                unsafe {
+                    NSApplication::sharedApplication(self.mtm()).sendAction_to_from(
+                        action,
+                        None,
+                        Some(sender),
+                    )
+                };
+                return;
+            }
             (self.ivars().on_command)(sender.tag() as CommandId, current_key_is_repeat(self.mtm()));
         }
 
         /// AppKit 打开菜单、匹配 key equivalent 之前都会问；只问 target 是自己的那些项。
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            (self.ivars().is_enabled)(item.tag() as CommandId)
+            text_editing_action(self.mtm(), item).is_some()
+                || (self.ivars().is_enabled)(item.tag() as CommandId)
         }
     }
 );
 
 impl MenuTarget {
-    fn new(
+    pub(super) fn new(
         mtm: MainThreadMarker,
         on_command: Box<dyn Fn(CommandId, bool)>,
         is_enabled: Box<dyn Fn(CommandId) -> bool>,
@@ -125,6 +142,33 @@ impl MenuBar {
 
 /// 正在派发的事件是不是按键的自动重复。用鼠标点菜单时当前事件不是按键，`isARepeat`
 /// 只能对按键事件调用（否则 AppKit 抛异常），所以先看类型。
+/// key 窗口里正在编辑文字（first responder 是 field editor 之类的 NSText）时，菜单项的快捷键
+/// 如果是标准的编辑快捷键，返回该发给输入框的方法；否则 None，照常走 app 的命令。
+fn text_editing_action(mtm: MainThreadMarker, item: &NSMenuItem) -> Option<Sel> {
+    let action = standard_edit_action(
+        &item.keyEquivalent().to_string(),
+        item.keyEquivalentModifierMask(),
+    )?;
+    let responder = NSApplication::sharedApplication(mtm)
+        .keyWindow()?
+        .firstResponder()?;
+    responder.isKindOfClass(NSText::class()).then_some(action)
+}
+
+/// Cmd+C/V/X/A 对应的标准编辑方法。只认只按了 Cmd 的。
+fn standard_edit_action(key: &str, mask: NSEventModifierFlags) -> Option<Sel> {
+    if mask != NSEventModifierFlags::Command {
+        return None;
+    }
+    Some(match key {
+        "c" => sel!(copy:),
+        "v" => sel!(paste:),
+        "x" => sel!(cut:),
+        "a" => sel!(selectAll:),
+        _ => return None,
+    })
+}
+
 fn current_key_is_repeat(mtm: MainThreadMarker) -> bool {
     NSApplication::sharedApplication(mtm)
         .currentEvent()
@@ -191,7 +235,7 @@ fn app_menu(
     menu
 }
 
-fn entry_item(
+pub(super) fn entry_item(
     mtm: MainThreadMarker,
     target: &MenuTarget,
     entry: &MenuItemSpec,
@@ -270,4 +314,22 @@ fn cmd() -> NSEventModifierFlags {
 
 fn empty() -> NSEventModifierFlags {
     NSEventModifierFlags::empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_edit_shortcuts() {
+        let cmd = NSEventModifierFlags::Command;
+        assert_eq!(standard_edit_action("v", cmd), Some(sel!(paste:)));
+        assert_eq!(standard_edit_action("a", cmd), Some(sel!(selectAll:)));
+        assert_eq!(standard_edit_action("t", cmd), None);
+        // Cmd+Shift+V 之类不是标准编辑快捷键。
+        assert_eq!(
+            standard_edit_action("v", cmd | NSEventModifierFlags::Shift),
+            None
+        );
+    }
 }
