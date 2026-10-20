@@ -220,3 +220,45 @@ fn selection_and_unfocused_cursor() {
     assert_eq!(s.cell_px(w, &px, c.row, c.col), p.bg);
     assert!(s.ink(w, &px, c.row, c.col, p.bg) > 0);
 }
+
+#[test]
+fn hovered_hyperlink_is_underlined() {
+    let mut s = scene();
+    s.feed("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ plain\r\nnext line");
+    let p = Palette::xterm();
+    let pad = (PAD * 2.0) as u32;
+    let underline_px = |s: &Scene, w: u32, px: &[u8], col: u16| {
+        let x = pad + col as u32 * s.m.cell_w as u32 + s.m.cell_w as u32 / 2;
+        let y = pad + s.m.underline_pos as u32;
+        let i = ((y * w + x) * 4) as usize;
+        Rgb::new(px[i], px[i + 1], px[i + 2])
+    };
+    let (w, px) = s.frame();
+    // 没悬停时不画下划线（"k" 的中线位置也没有墨迹）
+    assert_eq!(underline_px(&s, w, &px, 3), p.bg);
+
+    let id = s
+        .term
+        .hit_test(ViewPoint { row: 0, col: 1 })
+        .hyperlink
+        .expect("超链接")
+        .id;
+    s.pane.set_hovered_link(Some(id));
+    s.term.snapshot(&mut s.snap);
+    let stats = match s.renderer.render(&mut s.pane, &mut s.snap) {
+        FrameOutcome::Presented(st) | FrameOutcome::NeedsRedraw(st) => st,
+        other => panic!("{other:?}"),
+    };
+    let (w, _, px) = s.renderer.read_offscreen().unwrap();
+    save("hover.png", w, &px);
+    assert_eq!(underline_px(&s, w, &px, 3), p.fg, "悬停时链接要有下划线");
+    assert_eq!(underline_px(&s, w, &px, 6), p.bg, "链接外的格子不画");
+    assert!(
+        stats.rows_rebuilt <= 2,
+        "只重建链接所在的行和光标行: {stats:?}"
+    );
+
+    s.pane.set_hovered_link(None);
+    let (w, px) = s.frame();
+    assert_eq!(underline_px(&s, w, &px, 3), p.bg);
+}
