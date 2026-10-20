@@ -2452,10 +2452,17 @@ impl ApplicationHandler<UserEvent> for App {
                     w.renderer.resize((size.width, size.height));
                 }
                 self.relayout();
-                if let Some(w) = &self.window {
+                if let Some(w) = &mut self.window {
                     let grid = w.renderer.grid_size_for(w.chrome.grid);
-                    self.grid_changed(grid);
+                    w.grid.update(grid);
                 }
+                // 当场画一帧，不等 about_to_wait：渲染端在改尺寸后的一小段时间里同步 present
+                // （kelp-render gpu/layer.rs），只有在这个事件里画，新的一帧才和窗口的尺寸变化
+                // 落在同一个 Core Animation 事务里，拖动边缘时内容不会落后、抖动。render 开头
+                // 的 apply_pending_grid 让内核先 reflow、子进程收到新尺寸（行列数没变时
+                // Pane::resize 什么也不发），同时取走待处理的网格，about_to_wait 不会再为它
+                // 重画一次。这里也不调 grid_changed，免得再请求一帧。
+                self.render();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 info!("scale factor changed to {scale_factor}");
