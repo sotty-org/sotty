@@ -25,6 +25,7 @@ pub enum Action {
     IncreaseFontSize,
     DecreaseFontSize,
     ResetFontSize,
+    ReloadConfiguration,
     Quit,
 }
 
@@ -47,6 +48,8 @@ impl Platform {
 /// 命令出现在哪个顶层菜单里。Quit 由平台放进应用菜单，所以是 `None`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuSlot {
+    /// 应用菜单（"Kelp"）里 About 下面那一组。
+    App,
     Shell,
     Edit,
     View,
@@ -178,6 +181,16 @@ use Action as A;
 use MenuSlot as M;
 
 pub static COMMANDS: &[Command] = &[
+    // 菜单上要写成 Shift 之后的字符 "<"：AppKit 拿 charactersIgnoringModifiers（不忽略
+    // Shift）去比，写 "," 加 Shift 匹配不上（tests/macos_menu.rs）。键盘路径两种都认。
+    cmd(
+        A::ReloadConfiguration,
+        "reload_configuration",
+        "Reload configuration",
+        Some(M::App),
+        &[ch("<", CMD_SHIFT), ch(",", CMD_SHIFT)],
+        &[ch("<", CTRL_SHIFT), ch(",", CTRL_SHIFT)],
+    ),
     cmd(
         A::NewTab,
         "new_tab",
@@ -554,8 +567,19 @@ pub fn menu_bar() -> MenuBarSpec {
         .enumerate()
         .find(|(_, c)| c.action == A::Quit)
         .expect("command table has Quit");
+    let app_items = COMMANDS
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.menu == Some(M::App))
+        .map(|(id, c)| MenuItemSpec::Command {
+            id: id as CommandId,
+            title: c.title.to_owned(),
+            shortcut: c.mac.first().and_then(key_equivalent),
+        })
+        .collect();
     MenuBarSpec {
         app_name: "Kelp".to_owned(),
+        app_items,
         quit: (
             quit_id as CommandId,
             quit.mac.first().and_then(key_equivalent),
@@ -680,7 +704,12 @@ mod tests {
         assert_eq!(action(spec.quit.0), Some(Action::Quit));
         let titles: Vec<_> = spec.menus.iter().map(|m| m.title.as_str()).collect();
         assert_eq!(titles, ["Shell", "Edit", "View", "Window"]);
-        for menu in &spec.menus {
+        let app_menu = MenuSpec {
+            title: "Kelp".into(),
+            role: MenuRole::Normal,
+            items: spec.app_items.clone(),
+        };
+        for menu in std::iter::once(&app_menu).chain(&spec.menus) {
             for item in &menu.items {
                 if let MenuItemSpec::Command { id, title, .. } = item {
                     let command = &COMMANDS[*id as usize];
@@ -689,6 +718,16 @@ mod tests {
                 }
             }
         }
+        let MenuItemSpec::Command {
+            id,
+            shortcut: Some(reload),
+            ..
+        } = &spec.app_items[0]
+        else {
+            panic!("no reload item: {:?}", spec.app_items);
+        };
+        assert_eq!(action(*id), Some(Action::ReloadConfiguration));
+        assert_eq!((reload.key.as_str(), reload.shift), ("<", true));
         let new_tab = &spec.menus[0].items[0];
         let MenuItemSpec::Command {
             shortcut: Some(key),
@@ -861,6 +900,12 @@ mod tests {
         );
         assert_eq!(lookup(mac, &ch("-"), CMD), Some(Action::DecreaseFontSize));
         assert_eq!(lookup(mac, &ch("0"), CMD), Some(Action::ResetFontSize));
+        for key in ["<", ","] {
+            assert_eq!(
+                lookup(mac, &ch(key), CMD_SHIFT),
+                Some(Action::ReloadConfiguration)
+            );
+        }
         // 其他平台不占：Ctrl+- 是终端里的 ^_
         assert_eq!(lookup(Platform::Other, &ch("-"), CTRL), None);
         assert!(!runs_on(Action::ResetFontSize, true));

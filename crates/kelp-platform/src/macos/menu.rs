@@ -148,6 +148,12 @@ fn app_menu(
         empty(),
     ));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
+    if !spec.app_items.is_empty() {
+        for entry in &spec.app_items {
+            menu.addItem(&entry_item(mtm, target, entry));
+        }
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    }
 
     let services = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Services"));
     let services_item = item(mtm, "Services", None, "", empty());

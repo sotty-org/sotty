@@ -293,6 +293,11 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 在 系统设置 → 控制中心 →「自动隐藏和显示菜单栏」里选"永不"（全屏时也一直显示菜单栏），再进全屏：tab 栏不应该被标题栏或菜单栏盖住，tab 能点到。
 6. 三种 tab 位置各跑一遍 1–3 项。
 7. 组字时的快捷键（命令表接入后）：用简体拼音输入 `ni` 但不上屏，再分别按 Cmd+T、Cmd+1、Cmd+V。每次命令都应该执行，组字被丢掉、候选窗消失，新 tab 里没有落进"你"或 "ni"（§10.3）。
+8. 热重载：
+   - 改 `~/.config/kelp/config.toml` 里的 `[font] size` 并保存，字号马上变，不用重启；先用 Cmd+= 放大再改别的键（比如加一个不认识的键），放大后的字号不被重置；
+   - 故意写一个语法错误保存：弹出提示，说保留了之前的设置，窗口里的东西都不变；改回去保存后正常；
+   - 同一个问题连续保存几次，只提示一次；
+   - 在应用菜单点 Reload configuration、或者按 ⌘⇧,，都会重读；有问题时每次手动重载都提示。
 
 ## 8. 主题系统
 
@@ -470,7 +475,9 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   - 重载时文件有语法错、或者读不出来：**整份保留旧配置**，不退回默认值（WezTerm、Alacritty 的做法，theming §8）。启动时没有旧配置，才用默认值。`config::Loaded` 要多一个字段，区分"整份不可用"和"单项有问题"；
   - 单项有问题：照常应用其余部分，报问题；
   - 报问题沿用 kelp-aa 现有的窗口提示（`report_config_problems`）。问题列表和上次一样时不再提示，免得每保存一次就弹一次。顶部的浮层和 "Open config file" 按钮（theming §10.1）以后再做。
-- **菜单**：在应用菜单里加 "Reload configuration"（⌘⇧,，和 Ghostty 一样）。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
+- **菜单**：在应用菜单里加 "Reload configuration"（⌘⇧,，和 Ghostty 一样）。【实测】（进程内合成 NSEvent）key equivalent 要写成 Shift 之后的字符 `<` 加 Cmd+Shift；写 `,` 加 Shift 匹配不上，和 Cmd+Shift+[ 要写 `{` 是同一回事。真实键盘上的表现放进手动验证。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
+- 只看关心的文件：目录里别的文件（Kelp 自己写的会话记录、编辑器的交换文件）变了不触发。【限制】启动时配置目录还不存在、之后才建的，盯不到，要用菜单重载一次或者重启。
+- 在 `set_font` 进 main 之前，改字体族、回退列表、行高时，提示 "apply after Kelp restarts"；改字号马上生效。
 - 【待验证】Kelp 自己会不会触发重载：Kelp 从不写配置文件，只有 `kelp import --write` 会写，那时触发一次重载正好。
 
 ### 9.3 配置导入（`kelp import`）

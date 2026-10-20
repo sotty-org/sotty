@@ -153,7 +153,6 @@ pub fn load(path: &Path) -> Loaded {
 
 /// 热重载用：整份不可用（读不出来、语法错）时返回 `Err`，调用方保留旧配置，只显示问题。
 /// 文件被删了不算错，回到默认值：用户删配置就是想要默认值。
-#[cfg_attr(not(test), expect(dead_code, reason = "热重载接入后调用"))]
 pub fn reload(path: &Path) -> Result<Loaded, Vec<String>> {
     read(path)
 }
@@ -470,7 +469,7 @@ impl<'a> Section<'a> {
 }
 
 /// 最多留 [`MAX_PROBLEMS`] 条，多的合成最后一条。
-fn cap(problems: &mut Vec<String>) {
+pub fn cap(problems: &mut Vec<String>) {
     if problems.len() > MAX_PROBLEMS {
         let more = problems.len() - (MAX_PROBLEMS - 1);
         problems.truncate(MAX_PROBLEMS - 1);

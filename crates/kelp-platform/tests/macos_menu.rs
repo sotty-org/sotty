@@ -25,6 +25,7 @@ mod macos {
     const QUIT: u32 = 9;
     const CLOSE_TAB: u32 = 4;
     const COPY: u32 = 5; // 菜单里有，但 is_enabled 说它不可用（没有选区）
+    const RELOAD: u32 = 6; // 应用菜单里的项，Cmd+Shift+,
 
     fn key(key: &str, command: bool, shift: bool) -> Option<KeyEquivalent> {
         Some(KeyEquivalent {
@@ -51,6 +52,11 @@ mod macos {
         let spec = MenuBarSpec {
             app_name: "Kelp".into(),
             quit: (QUIT, key("q", true, false)),
+            app_items: vec![command(
+                RELOAD,
+                "Reload configuration",
+                key("<", true, true),
+            )],
             menus: vec![
                 MenuSpec {
                     title: "Shell".into(),
@@ -93,6 +99,14 @@ mod macos {
         let cases: &[(&str, &str, NSEventModifierFlags, Option<u32>)] = &[
             ("t", "t", NSEventModifierFlags::Command, Some(NEW_TAB)),
             ("q", "q", NSEventModifierFlags::Command, Some(QUIT)),
+            // 美式键盘上 Shift+, 打出来的是 "<"，charactersIgnoringModifiers 也是 "<"（不忽略
+            // Shift）。实测 key equivalent 写 "," 加 Shift 匹配不上，要写 "<"，和 "{" 一样。
+            (
+                "<",
+                "<",
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                Some(RELOAD),
+            ),
             // Cmd+Shift+[：charactersIgnoringModifiers 不忽略 Shift，所以是 "{"。
             (
                 "{",

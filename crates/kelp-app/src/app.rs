@@ -6,6 +6,7 @@
 #[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::ExitStatus;
 #[cfg(target_os = "macos")]
 use std::rc::Rc;
@@ -36,11 +37,12 @@ use kelp_render::{
 
 use crate::chrome::{self, Chrome, ChromeInput, TabPlacement};
 use crate::commands::{self, Action, CommandState, Dispatch, Platform};
-use crate::config::{self, Config};
+use crate::config::{self, Config, ThemeSpec};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
 use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
 use crate::probe;
+use crate::reload;
 use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabs::{TabId, TabList};
@@ -82,6 +84,8 @@ pub enum UserEvent {
     AgentProbe(probe::ProbeResult),
     /// `session.list`：主线程把会话列表发回给 IPC 线程。
     SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>),
+    /// 配置文件或者主题文件变了（notify 的线程发来，还没去抖）。
+    ConfigChanged,
 }
 
 /// IPC 线程 → 主线程。EventLoopProxy 放在锁里，保证 Sync。
@@ -176,6 +180,12 @@ pub struct App {
     config: Config,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
     config_problems: Vec<String>,
+    /// 上次告诉过用户的配置问题。重载后问题没变就不再弹提示。
+    reported_problems: Vec<String>,
+    /// 监视配置和主题文件；起不来时为 None，只能用菜单的 Reload configuration。
+    config_watch: Option<(reload::Targets, reload::Watcher)>,
+    /// 文件变化的去抖，到点后在 about_to_wait 里重读。
+    reload_debounce: reload::Debounce,
     core_factory: Option<CoreFactory>,
     window: Option<WindowState>,
     tabs: TabList,
@@ -261,7 +271,10 @@ impl App {
             core_factory,
             font_size: loaded.config.font.size,
             config: loaded.config,
+            reported_problems: loaded.problems.clone(),
             config_problems: loaded.problems,
+            config_watch: None,
+            reload_debounce: reload::Debounce::default(),
             window: None,
             tabs: TabList::default(),
             panes: HashMap::new(),
@@ -540,12 +553,17 @@ impl App {
 
     /// agent 的定时事情到点了：补上被推迟的探测；融合窗口结束让 tab 图标变了，重画
     /// （tab 栏按状态缓存，状态变了才重建），用户正看着的那次 done 记为已读。
-    /// 除了渲染以外要按时醒来的事：agent 的定时（融合窗口、补探测）和拖选区的自动滚动。
+    /// 除了渲染以外要按时醒来的事：agent 的定时（融合窗口、补探测）、拖选区的自动滚动和
+    /// 配置重载的去抖。
     fn timers(&self) -> Option<Instant> {
-        [self.agent_wake_at, self.autoscroll_at]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.agent_wake_at,
+            self.autoscroll_at,
+            self.reload_debounce.due(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn agent_timers(&mut self, now: Instant) {
@@ -706,7 +724,86 @@ impl App {
             Action::IncreaseFontSize => self.set_font_size(self.font_size + FONT_SIZE_STEP),
             Action::DecreaseFontSize => self.set_font_size(self.font_size - FONT_SIZE_STEP),
             Action::ResetFontSize => self.set_font_size(self.config.font.size),
+            Action::ReloadConfiguration => self.reload_config(true),
         }
+    }
+
+    /// 按当前配置（重新）开始监视配置文件和主题文件。要盯的路径没变时什么也不做。
+    fn watch_config(&mut self) {
+        let Some(path) = config::default_path() else {
+            return;
+        };
+        let theme_files: Vec<PathBuf> = match &self.config.theme {
+            ThemeSpec::Fixed(name) => vec![name.clone()],
+            ThemeSpec::System { light, dark } => vec![light.clone(), dark.clone()],
+        }
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .collect();
+        let themes_dir = path.parent().map(|dir| dir.join("themes"));
+        let targets = reload::Targets::new(&path, &theme_files, themes_dir.as_deref());
+        if self
+            .config_watch
+            .as_ref()
+            .is_some_and(|(t, _)| *t == targets)
+        {
+            return;
+        }
+        let proxy = Mutex::new(self.proxy.clone());
+        let watcher = reload::watch(targets.clone(), move || {
+            let _ = proxy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send_event(UserEvent::ConfigChanged);
+        });
+        self.config_watch = watcher.map(|w| (targets, w));
+    }
+
+    /// 重读配置，只重建变了的部分（kelp-shell.md §9.2）。文件整份不可用时保留旧配置。
+    /// `manual` 是菜单的 Reload configuration：有问题时总要提示一次，让用户知道重载做了。
+    fn reload_config(&mut self, manual: bool) {
+        let Some(path) = config::default_path() else {
+            return;
+        };
+        let (mut problems, closing) = match config::reload(&path) {
+            Err(problems) => (problems, "Kelp kept the previous settings."),
+            Ok(loaded) => {
+                let changes = reload::Changes::between(&self.config, &loaded.config);
+                self.config = loaded.config;
+                let mut problems = loaded.problems;
+                problems.extend(self.apply_config(&changes));
+                (problems, "Kelp used the default value for each of these.")
+            }
+        };
+        config::cap(&mut problems);
+        for problem in &problems {
+            warn!("config: {}", crate::sanitize::clean(problem, 300));
+        }
+        if reload::should_report(&problems, &self.reported_problems, manual)
+            && let Some(w) = &self.window
+        {
+            show_notice(&w.window, &config_problem_detail(&problems, closing));
+        }
+        self.reported_problems = problems;
+        self.watch_config();
+    }
+
+    /// 把新配置里变了的部分用上。返回要告诉用户的说明（现在还不能热切换的项）。
+    fn apply_config(&mut self, changes: &reload::Changes) -> Vec<String> {
+        let mut notes = Vec::new();
+        // 配置里的字号没变时保留 Cmd+=/- 调过的字号。
+        if changes.font_size {
+            self.set_font_size(self.config.font.size);
+        }
+        // 换字体族要等渲染端的 set_font（kelp-shell.md §9.2）。
+        if changes.font_face {
+            notes.push(
+                "Font family, fallback and cell height changes apply after Kelp restarts"
+                    .to_owned(),
+            );
+        }
+        notes
     }
 
     /// 换字号，限制在配置允许的范围里。渲染器返回的是整窗的网格，不能直接用：网格只占
@@ -1098,22 +1195,7 @@ impl App {
         if problems.is_empty() {
             return;
         }
-        let detail = config_problem_detail(&problems);
-        #[cfg(target_os = "macos")]
-        if let Ok(handle) = window.window_handle()
-            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-        {
-            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-            unsafe {
-                kelp_platform::notice(
-                    handle.ns_view,
-                    "Some settings could not be applied",
-                    &detail,
-                )
-            };
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (window, detail);
+        show_notice(window, &config_problem_detail(&problems, STARTUP_CLOSING));
     }
 
     /// 按现在的指针位置、tab 布局和各 tab 的 bypass 标记设置原生 tooltip。每轮事件之后都调
@@ -1484,6 +1566,7 @@ impl ApplicationHandler<UserEvent> for App {
             );
             self.sync_menu_state();
         }
+        self.watch_config();
         let proxy = Mutex::new(self.proxy.clone());
         self.prober = probe::Prober::spawn(move |result| {
             let _ = proxy
@@ -1549,6 +1632,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::SessionList(reply) => {
                 let _ = reply.send(self.session_list());
             }
+            UserEvent::ConfigChanged => self.reload_debounce.poke(Instant::now()),
         }
     }
 
@@ -1562,6 +1646,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.autoscroll(now);
         }
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
+        if self.reload_debounce.take_due(now) {
+            self.reload_config(false);
+        }
         self.relayout_if_changed();
         self.update_tooltip();
         #[cfg(target_os = "macos")]
@@ -1801,7 +1888,7 @@ fn font_problems(missing: &[String], family: &str) -> Vec<String> {
 }
 
 /// 提示框里的说明：最多列 [`MAX_SHOWN_PROBLEMS`] 条，每条清理过（里面可能引用了文件内容）。
-fn config_problem_detail(problems: &[String]) -> String {
+fn config_problem_detail(problems: &[String], closing: &str) -> String {
     let mut lines: Vec<String> = problems
         .iter()
         .take(MAX_SHOWN_PROBLEMS)
@@ -1811,8 +1898,25 @@ fn config_problem_detail(problems: &[String]) -> String {
         lines.push(format!("and {} more", problems.len() - MAX_SHOWN_PROBLEMS));
     }
     lines.push(String::new());
-    lines.push("Kelp started with defaults where a setting could not be used.".to_owned());
+    lines.push(closing.to_owned());
     lines.join("\n")
+}
+
+const STARTUP_CLOSING: &str = "Kelp started with defaults where a setting could not be used.";
+
+/// 在窗口上挂一个不阻塞的原生提示，说明哪些配置没能用上。
+fn show_notice(window: &Window, detail: &str) {
+    #[cfg(target_os = "macos")]
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+    {
+        // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+        unsafe {
+            kelp_platform::notice(handle.ns_view, "Some settings could not be applied", detail)
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, detail);
 }
 
 const MAX_SHOWN_PROBLEMS: usize = 8;
@@ -2401,12 +2505,12 @@ mod tests {
     #[test]
     fn config_problems_are_listed_cleaned_and_capped() {
         let problems: Vec<String> = (0..10).map(|i| format!("problem {i}\u{202E}")).collect();
-        let detail = config_problem_detail(&problems);
+        let detail = config_problem_detail(&problems, STARTUP_CLOSING);
         assert!(detail.starts_with("problem 0\nproblem 1\n"), "{detail}");
         assert!(!detail.contains('\u{202E}'));
         assert!(!detail.contains("problem 8"));
         assert!(detail.contains("and 2 more"));
-        assert!(detail.ends_with("Kelp started with defaults where a setting could not be used."));
+        assert!(detail.ends_with(STARTUP_CLOSING));
     }
 
     /// 配置里写了没装的字体：主字体说明改用了 Menlo，回退列表里的说明跳过了。
@@ -2429,7 +2533,7 @@ mod tests {
         );
         assert!(startup_problems(Vec::new(), &[], "Menlo").is_empty());
         // 只缺字体时也有内容可显示。
-        let detail = config_problem_detail(&font_problems(&missing[1..], "Menlo"));
+        let detail = config_problem_detail(&font_problems(&missing[1..], "Menlo"), STARTUP_CLOSING);
         assert!(
             detail.starts_with("Fallback font not found: No Such Symbols"),
             "{detail}"

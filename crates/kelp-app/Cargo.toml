@@ -18,6 +18,8 @@ kelp-term = { path = "../kelp-term" }
 serde_json = "1.0.154"
 unicode-normalization = "0.1.25"
 log = "0.4.34"
+# 配置热重载的文件监视（CC0-1.0，macOS 上走 FSEvents）。
+notify = "8.2.0"
 pollster = "1.0.1"
 winit = "0.30.13"
 serde = { version = "1.0.229", features = ["derive"] }
