@@ -1,5 +1,6 @@
 mod app;
 mod chrome;
+mod closing;
 mod commands;
 mod config;
 #[cfg(test)]

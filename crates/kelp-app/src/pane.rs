@@ -151,6 +151,19 @@ impl Pane {
         self.probe.pgid()
     }
 
+    /// 前台有 shell 以外的任务在跑时，返回它的名字（关 tab、退出前要确认）。shell 空闲、
+    /// 子进程已经退出时是 `None`。读进程表，只在关闭的时候调。
+    pub fn running_process(&self) -> Option<String> {
+        let pgid = self.foreground_pgid();
+        if !crate::closing::is_busy(pgid, self.child_pid, self.exited.is_some()) {
+            return None;
+        }
+        let pgid = pgid?;
+        let procs = kelp_agents::process::process_group(pgid);
+        // 进程表读不到（比如别的用户的进程）也照样算在跑，只是说不出名字。
+        Some(crate::closing::process_name(&procs, pgid).unwrap_or_else(|| "a program".to_owned()))
+    }
+
     pub fn core(&self) -> &SharedCore {
         &self.core
     }
@@ -806,6 +819,29 @@ mod tests {
             "output: {:?}",
             run.output()
         );
+    }
+
+    /// 真 PTY：shell 等输入时不算在跑；开着作业控制的 shell 把前台交给 sleep 之后，算在跑，
+    /// 名字是 sleep。
+    #[test]
+    fn running_process_is_whatever_holds_the_foreground_besides_the_shell() {
+        let idle = spawn("set -m; read x");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(idle.pane.running_process(), None);
+
+        let busy = spawn("set -m; sleep 5; true");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let name = loop {
+            if let Some(name) = busy.pane.running_process() {
+                break name;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sleep never took the foreground"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(name, "sleep");
     }
 
     #[test]

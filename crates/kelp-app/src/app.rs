@@ -744,7 +744,9 @@ impl App {
         match action {
             Action::NewTab => self.open_tab(event_loop),
             Action::CloseTab => {
-                if let Some(id) = previous {
+                if let Some(id) = previous
+                    && self.confirm_close_tab(id)
+                {
                     self.close_tab(event_loop, id);
                 }
             }
@@ -764,7 +766,11 @@ impl App {
                 self.tabs.cycle(-1);
                 self.tab_switched(previous);
             }
-            Action::Quit => event_loop.exit(),
+            Action::Quit => {
+                if self.confirm_quit() {
+                    event_loop.exit();
+                }
+            }
             Action::Copy => self.copy_selection(),
             Action::Paste => {
                 // 菜单先于输入法拿到 Cmd+V。不先丢掉组字的话，粘贴的内容会插在组字前面
@@ -1717,9 +1723,34 @@ impl App {
             Some(Hit::Close(i)) => self.tabs.get(i),
             _ => None,
         };
-        if let Some(id) = close_on_release(self.pressed_close.take(), released) {
+        if let Some(id) = close_on_release(self.pressed_close.take(), released)
+            && self.confirm_close_tab(id)
+        {
             self.close_tab(event_loop, id);
         }
+    }
+
+    /// 关 tab 之前：里面还有任务在跑（前台不是 shell）就先问，用户选了 Close 才关。
+    /// shell 空闲、子进程已经退出时直接关。
+    fn confirm_close_tab(&self, id: TabId) -> bool {
+        let Some(name) = self.panes.get(&id).and_then(Pane::running_process) else {
+            return true;
+        };
+        let (title, body) = crate::closing::close_tab_prompt(&name);
+        confirm_modal(title, &body, "Close")
+    }
+
+    /// 退出（Cmd+Q、关窗口）之前：有 tab 里还有任务在跑就先问。
+    fn confirm_quit(&self) -> bool {
+        let busy = self
+            .panes
+            .values()
+            .filter(|p| p.running_process().is_some())
+            .count();
+        let Some((title, body)) = crate::closing::quit_prompt(busy) else {
+            return true;
+        };
+        confirm_modal(title, &body, "Quit")
     }
 
     /// 失败帧的定时重试到点了就清掉它并请求一帧。
@@ -1891,7 +1922,12 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            // v1 只有一个窗口：关窗口就是退出。
+            WindowEvent::CloseRequested => {
+                if self.confirm_quit() {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::Focused(focused) => {
                 // 失焦期间松开的键收不到事件。给每个还按着的键补发一次松开，否则开了 kitty
                 // 事件上报的程序（按 Cmd+Tab 切走时）会一直以为 Super 还按着。
@@ -2145,6 +2181,20 @@ fn show_notice(window: &Window, detail: &str) {
 const MAX_SHOWN_PROBLEMS: usize = 8;
 /// Cmd+= / Cmd+- 每次改多少 pt。
 const FONT_SIZE_STEP: f32 = 1.0;
+
+/// 模态确认框（kelp_platform::confirm）：Cancel 由 Esc 触发，回车不会确认。别的平台还没有
+/// 原生确认框，直接放行，和以前的行为一样。
+fn confirm_modal(title: &str, body: &str, confirm_label: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        kelp_platform::confirm(title, body, confirm_label, "Cancel")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, body, confirm_label);
+        true
+    }
+}
 
 /// winit 的鼠标键 → 内核的。别的键（多出来的侧键）不处理。
 fn core_button(button: MouseButton) -> Option<kelp_core::MouseButton> {
