@@ -69,8 +69,33 @@ pub fn trim_payload(payload: &mut Value, max_bytes: usize) -> bool {
     if let Value::Object(map) = payload {
         map.insert("kelp_truncated".into(), Value::Bool(true));
     }
+    // 顶层小字段太多时仍可能超限（比如上千个短字段）：最后只留认会话、认事件必需的几个。
+    if encoded_len(payload) > max_bytes {
+        let keep = |key: &str| ESSENTIAL_FIELDS.contains(&key);
+        let essential: serde_json::Map<String, Value> = match payload {
+            Value::Object(map) => map
+                .iter()
+                .filter(|(k, v)| keep(k) && encoded_len(v) <= 1024)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            _ => serde_json::Map::new(),
+        };
+        *payload = Value::Object(essential);
+        if let Value::Object(map) = payload {
+            map.insert("kelp_truncated".into(), Value::Bool(true));
+        }
+    }
     true
 }
+
+/// 最后一步回退时保留的字段：kelp-agents 靠它们认出是哪个会话、什么事件。
+const ESSENTIAL_FIELDS: &[&str] = &[
+    "hook_event_name",
+    "session_id",
+    "cwd",
+    "transcript_path",
+    "turn_id",
+];
 
 fn encoded_len(value: &Value) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
@@ -354,6 +379,23 @@ mod tests {
         assert_eq!(
             p,
             serde_json::json!({"session_id": "s", "hook_event_name": "PostToolUse", "kelp_truncated": true})
+        );
+    }
+
+    #[test]
+    fn many_small_top_level_fields_fall_back_to_essentials() {
+        let mut map = serde_json::Map::new();
+        for i in 0..5000 {
+            map.insert(format!("field_{i}"), Value::from(i));
+        }
+        map.insert("session_id".into(), "s".into());
+        map.insert("hook_event_name".into(), "Stop".into());
+        let mut p = Value::Object(map);
+        assert!(trim_payload(&mut p, 4 * 1024));
+        assert!(encoded_len(&p) <= 4 * 1024, "{}", encoded_len(&p));
+        assert_eq!(
+            p,
+            serde_json::json!({"session_id": "s", "hook_event_name": "Stop", "kelp_truncated": true})
         );
     }
 

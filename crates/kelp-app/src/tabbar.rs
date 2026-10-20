@@ -151,18 +151,10 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
 /// 标题最多保留这么多个字符，再长 tab 和窗口标题都放不下。
 pub const MAX_TITLE_CHARS: usize = 256;
 
-/// 也去掉控制字符和 bidi 控制符（U+202A–202E、U+2066–2069 等），它们能让标题倒着显示、伪装成别的内容。
+/// 用 [`crate::sanitize::clean`] 去掉看不见的字符（它们能让标题倒着显示、伪装成别的内容），
+/// 再去掉 agent 放在开头的状态字形，最多保留 [`MAX_TITLE_CHARS`] 个字符。
 pub fn display_title(raw: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || ('\u{202A}'..='\u{202E}').contains(&c)
-            || ('\u{2066}'..='\u{2069}').contains(&c)
-            || matches!(
-                c,
-                '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
-            )
-    };
-    let clean: String = raw.chars().filter(|&c| !hidden(c)).collect();
+    let clean = crate::sanitize::clean(raw, usize::MAX);
     clean
         .trim_start_matches(|c: char| {
             ('\u{2800}'..='\u{28FF}').contains(&c) || c == '✳' || c.is_whitespace()

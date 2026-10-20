@@ -11,7 +11,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
@@ -33,6 +33,7 @@ pub struct Server {
     path: PathBuf,
     link: PathBuf,
     dir: PathBuf,
+    lock: InstanceLock,
 }
 
 impl Server {
@@ -46,6 +47,8 @@ impl Server {
         prepare_dir(dir)?;
         let path = instance_socket(dir, pid)?;
         let link = latest_link(dir)?;
+        // 先拿到自己的实例锁，别的实例据此知道这个 socket 的主人还活着。
+        let lock = InstanceLock::acquire(&lock_path(&path))?;
         remove_stale_sockets(dir);
         // 同一个 pid 留下的旧文件（上次崩溃、pid 被复用）直接删掉。
         let _ = fs::remove_file(&path);
@@ -57,6 +60,7 @@ impl Server {
             path,
             link,
             dir: dir.to_owned(),
+            lock,
         })
     }
 
@@ -75,6 +79,7 @@ impl Server {
             path,
             link,
             dir,
+            lock,
         } = self;
         let handler: Arc<Handler> = Arc::new(handler);
         let stop = Arc::new(AtomicBool::new(false));
@@ -89,6 +94,7 @@ impl Server {
             link,
             dir,
             stop,
+            lock,
         })
     }
 }
@@ -124,7 +130,13 @@ fn accept_loop(
             backoff.reset();
         }
         let deadline = Instant::now() + CONNECTION_DEADLINE;
-        let slot = slots.acquire();
+        // 满了就接下来马上关掉：accept 线程不能停下来等，否则内核的 backlog 会塞满，之后的
+        // connect 直接被拒，新启动的实例还会把这个活着的实例当成陈旧的。
+        let Some(slot) = slots.try_acquire() else {
+            debug!("ipc busy ({MAX_CONNECTIONS} connections), dropping one");
+            drop(stream);
+            continue;
+        };
         let handler = handler.clone();
         let spawned = std::thread::Builder::new()
             .name("kelp-ipc-conn".into())
@@ -148,6 +160,8 @@ pub struct ServerHandle {
     link: PathBuf,
     dir: PathBuf,
     stop: Arc<AtomicBool>,
+    /// 持有到最后；进程崩溃时内核会释放它，别的实例就能判定这里的 socket 已经陈旧。
+    lock: InstanceLock,
 }
 
 impl ServerHandle {
@@ -162,6 +176,7 @@ impl Drop for ServerHandle {
         // accept 阻塞着，连一下把它叫醒，它看到 stop 就退出。
         let _ = UnixStream::connect(&self.path);
         let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(&self.lock.path);
         let _ = with_link_lock(&self.dir, || {
             if fs::read_link(&self.link).is_ok_and(|target| target == self.path) {
                 match live_instances(&self.dir).into_iter().next() {
@@ -243,7 +258,6 @@ fn set_timeout(
 /// 计数信号量，限制同时处理的连接数。
 struct Slots {
     used: Mutex<usize>,
-    freed: Condvar,
     max: usize,
 }
 
@@ -253,18 +267,18 @@ impl Slots {
     fn new(max: usize) -> Self {
         Slots {
             used: Mutex::new(0),
-            freed: Condvar::new(),
             max,
         }
     }
 
-    fn acquire(self: &Arc<Self>) -> Slot {
+    /// 有空位就占一个，满了返回 None，不等。
+    fn try_acquire(self: &Arc<Self>) -> Option<Slot> {
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        while *used >= self.max {
-            used = self.freed.wait(used).unwrap_or_else(|e| e.into_inner());
+        if *used >= self.max {
+            return None;
         }
         *used += 1;
-        Slot(self.clone())
+        Some(Slot(self.clone()))
     }
 }
 
@@ -272,7 +286,6 @@ impl Drop for Slot {
     fn drop(&mut self) {
         let mut used = self.0.used.lock().unwrap_or_else(|e| e.into_inner());
         *used -= 1;
-        self.0.freed.notify_one();
     }
 }
 
@@ -331,10 +344,65 @@ fn instance_sockets(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 只有确定没人在听（连接被拒绝、文件已经不在）才算陈旧。别的错误，比如对方 backlog 满了，
-/// 说明实例可能还活着，不能删。
-fn is_stale(path: &Path) -> bool {
-    match UnixStream::connect(path) {
+/// 每个实例在整个生命周期里对 `kelp-<pid>.lock` 持有排他的 flock，进程退出或崩溃时由内核释放。
+struct InstanceLock {
+    path: PathBuf,
+    _file: File,
+}
+
+impl InstanceLock {
+    fn acquire(path: &Path) -> io::Result<InstanceLock> {
+        let file = open_lock_file(path)?;
+        if !try_flock(&file)? {
+            return Err(io::Error::new(
+                ErrorKind::AddrInUse,
+                format!("{} is held by a running instance", path.display()),
+            ));
+        }
+        Ok(InstanceLock {
+            path: path.to_owned(),
+            _file: file,
+        })
+    }
+}
+
+fn lock_path(socket: &Path) -> PathBuf {
+    socket.with_extension("lock")
+}
+
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// 非阻塞地拿排他锁。拿到返回 true；被别人持有返回 false。
+fn try_flock(file: &File) -> io::Result<bool> {
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+/// socket 的主人是不是已经不在了。有锁文件就看锁：拿得到说明主人已经退出（锁随进程释放），
+/// 拿不到说明它还活着，哪怕它忙得暂时接不了连接。没有锁文件（旧版本留下的）才退回去看
+/// connect：只有连接被拒、文件不在才算陈旧。
+fn is_stale(socket: &Path) -> bool {
+    let lock = lock_path(socket);
+    if lock.exists() {
+        return open_lock_file(&lock)
+            .and_then(|f| try_flock(&f))
+            .unwrap_or(false);
+    }
+    match UnixStream::connect(socket) {
         Ok(_) => false,
         Err(err) => matches!(
             err.kind(),
@@ -349,6 +417,7 @@ fn remove_stale_sockets(dir: &Path) {
         if is_stale(&path) {
             debug!("removing stale socket {}", path.display());
             let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(lock_path(&path));
         }
     }
 }
@@ -356,23 +425,25 @@ fn remove_stale_sockets(dir: &Path) {
 fn live_instances(dir: &Path) -> Vec<PathBuf> {
     instance_sockets(dir)
         .into_iter()
-        .filter(|p| UnixStream::connect(p).is_ok())
+        .filter(|p| !is_stale(p))
         .collect()
 }
 
 /// 改 `kelp.sock` 时持有目录里的锁文件，几个实例同时启动、退出时不会互相覆盖。
+/// 不阻塞等待：最多重试约 0.5 s，拿不到就放弃这次更新（Drop 在主线程上调用，退出不能卡住）。
 fn with_link_lock<R>(dir: &Path, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
-    let lock: File = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join(".kelp.sock.lock"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error());
+    let lock = open_lock_file(&dir.join(".kelp.sock.lock"))?;
+    for _ in 0..50 {
+        if try_flock(&lock)? {
+            // 文件关闭时锁自动释放。
+            return f();
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    // 文件关闭时锁自动释放。
-    f()
+    Err(io::Error::new(
+        ErrorKind::WouldBlock,
+        "kelp.sock lock is busy",
+    ))
 }
 
 /// 先建一个临时链接再 rename 覆盖，别的进程看到的 `kelp.sock` 要么是旧的、要么是新的。
@@ -400,20 +471,12 @@ mod tests {
     }
 
     #[test]
-    fn slots_block_at_the_limit_until_one_is_freed() {
+    fn slots_refuse_at_the_limit_and_free_on_drop() {
         let slots = Arc::new(Slots::new(2));
-        let a = slots.acquire();
-        let _b = slots.acquire();
-        let waiter = {
-            let slots = slots.clone();
-            std::thread::spawn(move || {
-                let started = Instant::now();
-                let _c = slots.acquire();
-                started.elapsed()
-            })
-        };
-        std::thread::sleep(Duration::from_millis(100));
+        let a = slots.try_acquire().unwrap();
+        let _b = slots.try_acquire().unwrap();
+        assert!(slots.try_acquire().is_none(), "full");
         drop(a);
-        assert!(waiter.join().unwrap() >= Duration::from_millis(90));
+        assert!(slots.try_acquire().is_some());
     }
 }

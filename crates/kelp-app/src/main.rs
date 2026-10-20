@@ -4,6 +4,7 @@ mod commands;
 mod fake_core;
 mod keymap;
 mod pane;
+mod sanitize;
 mod status;
 mod tabbar;
 mod tabs;
