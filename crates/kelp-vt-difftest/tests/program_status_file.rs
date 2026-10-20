@@ -108,8 +108,8 @@ fn program_status_from_recording() {
         assert!(
             changes
                 .iter()
-                .any(|c| matches!(c, StatusChange::Removed { .. })),
-            "state=clear 要删掉记录"
+                .any(|c| matches!(c, StatusChange::Removed { .. } | StatusChange::Cleared)),
+            "state=clear 要删掉记录（带 id 发 Removed，不带 id 发 Cleared）"
         );
     }
     assert!(

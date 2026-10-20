@@ -287,9 +287,7 @@ fn osc_7501_reports_from_recordings() {
     assert_eq!(t.program_status()[0].kind, None);
     assert_eq!(
         events(&mut t, b"\x1b]7501;state=clear\x1b\\"),
-        [TermEvent::ProgramStatus(StatusChange::Removed {
-            id: String::new()
-        })]
+        [TermEvent::ProgramStatus(StatusChange::Cleared)]
     );
     assert!(t.program_status().is_empty());
     // 进行中的状态在 OSC 133;A 时丢掉，done 保留。

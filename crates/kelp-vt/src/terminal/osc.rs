@@ -63,10 +63,12 @@ impl State {
             }
             b"4" => self.osc_palette(params, st),
             b"7" => {
-                let url = utf8(&rest(params, 1));
-                let cwd = file_url_path(&url).unwrap_or(url);
-                self.cwd = Some(cwd.clone());
-                self.events.push(TermEvent::Cwd(cwd));
+                // 解不出合法路径（不是 file URL、解码后带控制或 bidi 字符、太长）整条忽略：
+                // 路径会显示在 UI 上，也会被拿去开新 tab 的工作目录。
+                if let Some(cwd) = cwd_path(&utf8(&rest(params, 1))) {
+                    self.cwd = Some(cwd.clone());
+                    self.events.push(TermEvent::Cwd(cwd));
+                }
             }
             b"8" => self.osc_hyperlink(params),
             b"9" => self.osc_9(params),
@@ -97,9 +99,11 @@ impl State {
                     self.reply(b"\x1b]");
                     self.reply(super::status::QUERY_REPLY.as_bytes());
                     self.reply(st);
-                } else if let Some(change) = self.status.apply(&body) {
-                    self.status_seen = true;
-                    self.events.push(TermEvent::ProgramStatus(change));
+                } else {
+                    let changes = self.status.apply(&body);
+                    self.status_seen |= !changes.is_empty();
+                    self.events
+                        .extend(changes.into_iter().map(TermEvent::ProgramStatus));
                 }
             }
             _ => {}
@@ -378,9 +382,28 @@ pub(crate) fn parse_color(spec: &[u8]) -> Option<Rgb> {
     Some(Rgb::new(comp(0)?, comp(1)?, comp(2)?))
 }
 
+/// 路径最长多少字节（macOS 的 PATH_MAX 是 1024，Linux 是 4096）。
+const MAX_CWD: usize = 4096;
+
+/// OSC 7 的载荷换成工作目录：`file://host/path`、`kitty-shell-cwd://host/path`，或者直接给的绝对路径。
+/// 解码后带控制字符（包括 `%00`）或 bidi 字符、或者超过 [`MAX_CWD`] 时返回 None。
+fn cwd_path(url: &str) -> Option<String> {
+    let path = if url.starts_with('/') {
+        url.to_string()
+    } else {
+        file_url_path(url)?
+    };
+    let bad = path
+        .chars()
+        .any(|c| c.is_control() || super::status::is_bidi_control(c));
+    (!bad && path.len() <= MAX_CWD).then_some(path)
+}
+
 /// `file://host/path` 里的路径（百分号解码）。不是 file URL 时返回 None。
 fn file_url_path(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("file://")?;
+    let rest = url
+        .strip_prefix("file://")
+        .or_else(|| url.strip_prefix("kitty-shell-cwd://"))?;
     let path = &rest[rest.find('/')?..];
     let mut out = Vec::with_capacity(path.len());
     let b = path.as_bytes();
@@ -426,5 +449,29 @@ mod tests {
         );
         assert_eq!(file_url_path("file:///tmp").as_deref(), Some("/tmp"));
         assert_eq!(file_url_path("https://x/y"), None);
+        assert_eq!(
+            file_url_path("kitty-shell-cwd://h/a").as_deref(),
+            Some("/a")
+        );
+    }
+
+    /// 回归（M2 审查问题 4）：解码后带控制字符、bidi 字符的路径整条拒收。
+    #[test]
+    fn cwd_rejects_control_characters() {
+        assert_eq!(cwd_path("file://h/tmp/a%20b").as_deref(), Some("/tmp/a b"));
+        assert_eq!(cwd_path("/plain/path").as_deref(), Some("/plain/path"));
+        for bad in [
+            "file://h/tmp/a%00b",
+            "file://h/tmp/%0a",
+            "file://h/tmp/%1b[31m",
+            "file://h/tmp/%c2%85",
+            "file://h/tmp/%e2%80%ae",
+            "file://h/tmp/%ff",
+            "relative/path",
+            "https://x/y",
+        ] {
+            assert_eq!(cwd_path(bad), None, "{bad}");
+        }
+        assert_eq!(cwd_path(&format!("/{}", "a".repeat(MAX_CWD))), None);
     }
 }
