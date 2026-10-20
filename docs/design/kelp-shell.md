@@ -649,7 +649,7 @@ kelp import itermcolors PATH [--write]
 
 **Otty 的映射**
 - 主配置不是合法的 TOML（同一个键写了两次），按行宽松解析，规则和 Ghostty 一样（theming §9.4 第 1、2 条），Otty 和 Ghostty 共用这个解析器。`.ottytheme` 是合法的 TOML，用 `toml` crate 解析。
-- `theme`、`theme-dark`、`auto-theme-dark-mode`：auto 为 true 时写成 `theme = { light, dark }`，为 false 时写成 `theme = "…"`（只用 `theme`）。【待验证】auto=false 的语义是我的推断，没有找到 Otty 的文档。
+- `theme`、`theme-dark`、`auto-theme-dark-mode`：auto 为 true 时写成 `theme = { light, dark }`，为 false 时写成 `theme = "…"`（只用 `theme`）。没写 auto 时同 false。【事实】Otty 1.5.4 自带的设置页（`Otty.app/Contents/Resources/settings-ui.html`）里，`auto-theme-dark-mode` 的默认值是 `false`，说明是 "Use `theme` for light and `theme-dark` for dark, switching automatically with the OS appearance."；`theme-dark` 的说明是 "Color theme used when `auto-theme-dark-mode` is enabled and the OS reports a dark appearance."。所以 auto 关着时 `theme-dark` 不起作用，报告里列为不导入。
 - 主题名按这个顺序找：
   1. Otty 配置目录下 `themes/*.ottytheme` 里，`[meta] name` 或文件名对得上的（用户自己的主题优先）：转成 Kelp 主题文件。和 Kelp 自带主题重名时文件名加 `-otty`（比如 `catppuccin-mocha-otty.toml`），因为 `themes::find` 先找用户目录，原名会盖住自带主题；
   2. Kelp 有同名的自带主题：直接引用，报告里算"近似"（Otty 自带主题的颜色不一定和 Kelp 的一样）；
