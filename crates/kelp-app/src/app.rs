@@ -59,6 +59,7 @@ pub(crate) fn render_config(config: &Config) -> RenderConfig {
             family: config.font.family.clone(),
             size_pt: config.font.size,
             fallback: config.font.fallback.clone(),
+            cell_height: config.font.cell_height,
             language: None,
             thicken: false,
         },

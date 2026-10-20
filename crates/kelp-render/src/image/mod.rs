@@ -256,6 +256,8 @@ impl Images {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            // 和 shader.wgsl 的 MAX_ANISOTROPY 一致
+            anisotropy_clamp: 16,
             ..Default::default()
         });
         Images {
@@ -513,8 +515,10 @@ impl Images {
                 return None;
             };
             let bind = bind.clone();
-            if want.0 > target.0 || want.1 > target.1 {
-                // 比如先画一格缩略图、再显示大图（复查 #3）
+            // 比如先画一格缩略图、再显示大图（复查 #3）。超过 1.25 倍才重解：显示尺寸逐帧变大时
+            // （拖动改字号、动画）不至于每帧都提交一次
+            let grow = |want: u32, have: u32| want as u64 * 4 > have as u64 * 5;
+            if grow(want.0, target.0) || grow(want.1, target.1) {
                 let stale = upgrade.take();
                 *target = want;
                 if let Some(job) = stale {
@@ -799,6 +803,45 @@ mod tests {
         let st = images.stats();
         assert_eq!(st.ready, 1, "{st:?}");
         assert_eq!(st.gpu_bytes, (16 + 4 + 1) * 4, "{st:?}");
+    }
+
+    /// 复查：显示尺寸一点点变大时不反复重解，超过 1.25 倍才重解
+    #[test]
+    fn small_growth_does_not_redecode() {
+        let ctx = GpuContext::new().unwrap();
+        let done = Arc::new(AtomicUsize::new(0));
+        let d = done.clone();
+        let mut images = Images::new(
+            &ctx.device,
+            ImageConfig::default(),
+            Arc::new(move || {
+                d.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let img = Arc::new(ImageData {
+            id: ImageId(1),
+            format: ImageFormat::Rgba,
+            width: 400,
+            height: 400,
+            data: Arc::from(vec![255u8; 400 * 400 * 4]),
+        });
+        let sized = |n: u32| ImagePlacement {
+            size_px: (n, n),
+            ..at(&img)
+        };
+        images.frame += 1;
+        assert!(images.lookup(&sized(100)).is_none());
+        wait_for(&done, 1);
+        images.begin_frame(&ctx.device, &ctx.queue);
+        // 逐帧长到 125：不重解
+        for n in 101..=125 {
+            images.frame += 1;
+            assert!(images.lookup(&sized(n)).is_some());
+        }
+        assert_eq!(images.next_job, 1, "显示尺寸一点点变大就重解了");
+        // 超过 1.25 倍：重解
+        assert!(images.lookup(&sized(126)).is_some());
+        assert_eq!(images.next_job, 2);
     }
 
     /// 一个会卡住的解码器：`gate` 打开之前每个任务都停在里面（最多 10 秒：断言失败时没人开门，

@@ -1,5 +1,6 @@
 // 内嵌图片：每张图一次实例化 draw（每张图一个纹理）。纹理已是预乘 alpha，
-// 三线性采样：缩小时按导数自动选 mip 级。
+// 三线性 + 各向异性采样（最多 16 倍）：缩小时按导数自动选 mip 级，两个方向缩放差很多时按小的那个方向选，
+// 不至于为了横向缩小把纵向也糊掉（复查）。
 
 struct Globals {
     screen_size: vec2<f32>,
@@ -35,10 +36,20 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: InstanceIn) -> VsOut {
     return out;
 }
 
+// 和采样器的 anisotropy_clamp 一致
+const MAX_ANISOTROPY: f32 = 16.0;
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // 只取 src 的一块时，线性过滤不能混进这块之外的像素：坐标夹在内缩半个像素的范围里
-    let half = 0.5 / vec2<f32>(textureDimensions(image));
+    // 只取 src 的一块时，线性过滤不能混进这块之外的像素：坐标夹在内缩半个像素的范围里。
+    // 半个像素按实际采样的那一级 mip 算（各向异性时 mip 级由缩放小的方向决定，按上取整偏保守）
+    let dims = vec2<f32>(textureDimensions(image));
+    let dx = length(dpdx(in.uv) * dims);
+    let dy = length(dpdy(in.uv) * dims);
+    let footprint = max(min(dx, dy), max(dx, dy) / MAX_ANISOTROPY);
+    // 1:1 时导数会比 1 略大一点，减个小量，否则上取整成第 1 级、边上一圈被多夹半个像素
+    let lod = clamp(ceil(log2(max(footprint, 1.0)) - 0.0625), 0.0, f32(textureNumLevels(image)) - 1.0);
+    let half = 0.5 * exp2(lod) / dims;
     let lo = min(in.bounds.xy + half, in.bounds.zw - half);
     let hi = max(in.bounds.zw - half, lo);
     return textureSample(image, image_sampler, clamp(in.uv, lo, hi));

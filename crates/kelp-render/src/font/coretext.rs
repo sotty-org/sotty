@@ -219,7 +219,9 @@ impl CoreTextFonts {
             Some(f) => Face::new(f, false, false),
             None => primary[0].clone(),
         };
-        let metrics = compute_metrics(&base, font_px).context("计算主字体度量")?;
+        let metrics = compute_metrics(&base, font_px)
+            .context("计算主字体度量")?
+            .with_height(cfg.cell_height);
         log::info!(
             "主字体 {} {font_px}px → cell {}x{} baseline {}",
             primary[0].name(),
@@ -646,6 +648,7 @@ mod tests {
             family: "Menlo".into(),
             size_pt: 14.0,
             fallback: Vec::new(),
+            cell_height: 1.0,
             language: Some("zh-Hans".into()),
             thicken,
         };
@@ -672,6 +675,7 @@ mod tests {
             family: family.into(),
             size_pt: 14.0,
             fallback: fallback.iter().map(|s| s.to_string()).collect(),
+            cell_height: 1.0,
             language: Some("zh-Hans".into()),
             thicken: false,
         };

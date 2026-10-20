@@ -129,6 +129,7 @@ pub struct CellMetrics {
   - 粗体：`kCGTextFillStroke`，描边宽度约为字号的 1/24（Ghostty 的做法，具体系数【待验证】）。
   - 斜体：文本矩阵加约 12° 的错切。
 - 度量：`CTFontGetAscent` / `GetDescent` / `GetLeading` 和 `CTFontGetUnderlinePosition` / `GetUnderlineThickness`；cell 宽用 `M` 的 advance 取整，口径与原型一致。
+- 行高：`FontConfig::cell_height`（`[font] cell_height`），浮点倍数，乘在上面算出的自然行高上，0.8–2.0，默认 1.0。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15。格子按倍数加高或压低，基线、下划线、删除线一起挪半个差值，字形在格子里垂直居中；框线、块元素、powerline 本来就按 `cell_h` 画，跟着新高度走，上下行接得上（`tests/cell_height.rs`）。
 
 ### 3.3 回退
 
@@ -299,6 +300,9 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 
 - 快照给的是 `Color`（Default / Indexed / Rgb，§6.2），渲染端结合快照里的 `Palette` 解析成 RGBA。
 - 解析顺序：bold-as-bright（可配置）→ 反显（INVERSE 交换前景和背景；DECSCNM 整屏反显）→ 选区着色 → block 光标着色 → Dim（前景向背景混合 1/3，原型是乘以 2/3）→ Hidden（不画字形）。
+- bold-as-bright：`RenderConfig::bold_is_bright`（`set_bold_is_bright`），默认关。粗体的 0–7 号前景色换成 8–15 号，内核和快照不变。
+- minimum_contrast：`RenderConfig::minimum_contrast`（`set_minimum_contrast`），默认 1.1（WCAG 比值，1 表示关闭）。只作用于前景是主题命名色（默认前景、背景、0–15 号色，以及选区、光标色）的文字字形；程序指定的真彩色和 16–255 号色、emoji、图片、程序化字形（框线、块元素）、下划线不动。不够时调亮度：往离背景更远的方向（前景比背景亮就往白，否则往黑），取刚好达标的最小调整，不直接换成黑白。
+  - 开销【实测，release，负载约 50，30 次取最小】：48000 格颜色成片时每帧多约 50 µs；每格颜色都不同、八分之一不达标的最坏情况多约 210 µs。靠"上一格的组合"和不达标组合的直接映射缓存。程序用真彩色的格子（render-bench 的整屏随机场景）不走这条路。
 - 换主题时，app 改内核的基础调色板，内核在快照里带上新的 Palette，渲染端全屏重建。由于 OSC 4/10/11 的查询要内核应答，调色板数据归内核持有；**怎么解析成颜色归渲染端**。
 
 ### 5.4 程序化字形（sprite）
@@ -351,7 +355,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 
   缩小用盒式滤波，逐行解码、逐行累加（累加器 u64：10000² 缩到 1×1 时一个目标像素收 1 亿个像素），不会同时存在整张原图、RGBA 副本和 mip 链。只有交错（Adam7）PNG 要先解出整帧，这类图超过像素预算时直接拒绝。
   - 实测（release，M5）：74 KB 的 8000×8000 纯色 PNG，解码约 0.26 s，纹理 64.0 MB。进程峰值 RSS 159 MB，空载基线 25 MB。多出的约 134 MB 推断是解码结果和 GPU 纹理（含上传暂存）各 64 MB，没有逐项验证。
-  - 之后以更大的尺寸摆放时（例如先画一格缩略图、再显示大图），按新尺寸重新解码，结果回来之前照常画旧纹理。摆小了不重解，靠 mip。
+  - 之后以更大的尺寸摆放时（例如先画一格缩略图、再显示大图），按新尺寸重新解码，结果回来之前照常画旧纹理。需要的尺寸超过现有的 1.25 倍才重解，显示尺寸逐帧变大时不会每帧都提交。摆小了不重解，靠 mip。
 - **纹理缓存**：按 `ImageId` 缓存，每张图一个 `Rgba8Unorm` 纹理（和网格一样在 sRGB 空间混合）。
   - 第一次见到某张图时交给解码线程，这一帧不画；解码完调用 waker，下一帧开始时上传。
   - 结果回来时，只接收条目仍在等待、且任务号是最近一次提交的那个。这样同一张图被提交两次时，不会建两个纹理、把显存记两遍。
@@ -359,8 +363,8 @@ pub struct CellInstance {      // 20 B（原型 32 B）
   - 所有纹理（含 mip）总量不超过 `max_gpu_bytes`（默认 256 MB）。新纹理放不下时先淘汰上一帧没画过的（最久没画的先走）；还放不下（同时可见的图太多）就丢掉它最大的几级 mip，用更小的纹理，图仍然画出来。缩到 1×1 还放不下时照常上传，总量最多超出几个字节。因预算缩小的图之后不会自动换回大纹理。
   - 用 `Renderer::image_stats()` 可以查看缓存状态。
 - **几何**：从锚点格左上角加 `offset_px` 处开始画，尺寸直接用内核算好的 `size_px`，取样区域是 `src`（按原图尺寸换算成 UV，所以纹理缩小过也不受影响）。裁剪区是网格的格子区域（和 pane 区域取交集），不包括 padding，所以部分滚出视口（`row` 为负数）的图不会画进留白。
-  - 片元着色器把 UV 夹在 `src` 往里缩半个像素的范围内，线性过滤不会混进 `src` 之外的像素。
-  - 采样器是三线性的，缩小时自动选 mip 级，截图缩小时不会出现摩尔纹。
+  - 片元着色器把 UV 夹在 `src` 往里缩半个像素的范围内，线性过滤不会混进 `src` 之外的像素。半个像素按实际采样的那一级 mip 算（由导数估计，上取整偏保守）。
+  - 采样器是三线性 + 各向异性（16 倍）的：缩小时自动选 mip 级，截图缩小时不会出现摩尔纹；两个方向缩放差很多时（横向缩小 32 倍、纵向 1:1）按小的那个方向选级，另一个方向不跟着糊，也不会混进 `src` 外的行（修之前最多混进 128/255）。限制：比例超过 16:1，或者 `src` 的边不在那一级 mip 的像素边界上时，那一级 mip 本身已经把两边的颜色平均了，仍会有少量混色。
 - **叠放**：每个 pane 按这个顺序画：BelowBackground 图片 → 背景 → BelowText 图片 → 下划线 / 字形 / 删除线 → AboveText 图片 → 光标浮层。默认背景色的格子没有背景实例，所以 BelowBackground 图片在这些格子里可见。同一层按快照的顺序画（内核已按 z 排好）。
 - **每帧重算**：图片实例每帧根据 `snap.images` 重新计算，一张图一次 draw。摆放很少，不需要做增量。
 - **placeholder**：带 `CellFlags::IMAGE_PLACEHOLDER` 的格子不画字形，背景照常画。内核没设标志时，字符是 U+10EEEE 的格子也不画字形（兜底，否则画成缺字方框）。
@@ -545,7 +549,25 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 - 主题文件（TOML，schema 见 docs/research/theming.md §10.2）由 `Theme::from_toml(src, &ThemeOverrides)` 解析。自带主题放在 `crates/kelp-render/themes/`，用同一个解析器加载，列表是 `theme::builtin_themes()`；按名字找主题归 app。
   - 宽松解析：只有 TOML 语法错、`[terminal]` 的必填项（前景、背景、16 色）缺失或写错才整份失败；其余问题（可选项写错、不认识的键、明确写的颜色对比度不够）记成 `ThemeProblem`，主题照常生效。
   - `config.toml` 的 `[colors]` 由 `ThemeOverrides::from_table` 解析，先合并再推导，覆盖了背景，推导色也跟着变。
-  - `[ui]` 缺的颜色从 `[terminal]` 推导，再过对比度测试：text 对 chrome 和活动 tab 背景 ≥ 4.5，text_dim、accent、状态色对 chrome ≥ 3。不够时往白（深色）或黑（浅色）方向调亮度，取刚好达标的最小调整。
+  - `[ui]` 缺的颜色从 `[terminal]` 推导。前三条来自 theming.md §10.2，其余是实现定的值【决定，kelp-31】：
+
+    | 键 | 推导 |
+    |---|---|
+    | chrome_background | 深色：background 往 text 混 4%；浅色：往黑混 4%（§10.2） |
+    | text_dim | foreground 往 background 混 40%（§10.2） |
+    | accent、status_blocked / done / error | palette[4]、[3] / [4] / [1]（§10.2） |
+    | chrome_background_inactive | = background |
+    | tab_active_background | chrome 往 text 混 12% |
+    | tab_hover_background | chrome 往 text 混 6% |
+    | border | chrome 往 text 混 15% |
+    | close_hover_background（不对用户开放） | tab_active 往 text 混 10% |
+    | overlay_background | chrome，alpha 240 |
+    | overlay_border、overlay_text | = border、= text |
+    | text | = foreground |
+
+    "往 text 混"的 text 是明确写的 `ui.text`，没写就是 foreground。
+  - 对比度下限（WCAG）：text 对 chrome 和 tab_active ≥ 4.5，text_dim、accent、状态色对 chrome ≥ 3。推导出的颜色不够时调亮度，取刚好达标的最小调整：先往主题的方向（深色往白、浅色往黑），到头也不够（中灰背景，例如 #808080 上白字最多 3.9:1）再往另一边；两边都不够（text 要同时压在一深一浅两种背景上）就记一条 ThemeProblem。明确写的颜色不动，不够也只记问题。
+  - ThemeProblem 的 message 会原样显示给用户，用英文（小写开头的短句，不加句号），路径前缀由 app 加。
   - 明暗用 `kelp_core::Appearance`：`[meta] appearance`，没写时按背景亮度判断（`Appearance::from_background`），通过 `palette()` 交给内核应答 DSR 996。
 - 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。
 
