@@ -8,6 +8,7 @@ use kelp_core::{
 
 use crate::font::{CellMetrics, FontBackend, GlyphKind, Style};
 use crate::glyph::{Glyphs, Lookup};
+use crate::sprite::Special;
 
 mod preedit;
 
@@ -36,6 +37,21 @@ const OVER: usize = 3;
 const SEGMENTS: usize = 4;
 /// 网格之后的浮层槽位：非 block 光标、空心光标（4 条边）
 const OVERLAY: usize = 4;
+
+fn glyph_instance(g: &crate::glyph::AtlasGlyph, x: f32, y: f32, color: Rgb) -> CellInstance {
+    CellInstance {
+        pos: [x + g.offset[0] as f32, y + g.offset[1] as f32],
+        size: [g.width as f32, g.height as f32],
+        uv: [g.placement.x, g.placement.y],
+        color: rgba(color),
+        kind: if g.kind == GlyphKind::Color {
+            KIND_COLOR
+        } else {
+            KIND_MASK
+        },
+        page: g.placement.page,
+    }
+}
 
 fn rgba(c: Rgb) -> [u8; 4] {
     [c.r, c.g, c.b, 0xff]
@@ -438,28 +454,20 @@ impl PaneView {
                 };
                 let key = ctx.glyphs.key(text, style, span);
                 match ctx.glyphs.get(key) {
-                    Lookup::Ready(g) => CellInstance {
-                        pos: [x + g.offset[0] as f32, y + g.offset[1] as f32],
-                        size: [g.width as f32, g.height as f32],
-                        uv: [g.placement.x, g.placement.y],
-                        color: rgba(fg),
-                        kind: if g.kind == GlyphKind::Color {
-                            KIND_COLOR
-                        } else {
-                            KIND_MASK
-                        },
-                        page: g.placement.page,
-                    },
+                    Lookup::Ready(g) => glyph_instance(&g, x, y, fg),
                     Lookup::Empty => CellInstance::default(),
-                    // TODO(§4.2)：占位块等 sprite 做好再画，现在先留空
+                    // 字形还在 worker 里：先画占位块（§4.2）
                     Lookup::Pending => {
                         pending = true;
-                        CellInstance::default()
+                        let k = ctx.glyphs.special_key(Special::Placeholder, span);
+                        match ctx.glyphs.get(k) {
+                            Lookup::Ready(g) => glyph_instance(&g, x, y, fg),
+                            _ => CellInstance::default(),
+                        }
                     }
                 }
             };
 
-            // 第一版所有下划线样式都画成单线，样式化的 sprite 见 §5.7
             let extra = row.extra(cell);
             let hovered =
                 self.hovered.is_some() && extra.is_some_and(|e| e.hyperlink == self.hovered);
@@ -475,14 +483,23 @@ impl PaneView {
                     .filter(|c| !c.is_default())
                     .map(|c| theme.color(c, fg))
                     .unwrap_or(fg);
-                // 第一版双下划线画成两倍粗的单线（预编辑里选中的分句也用它）
-                let t = m.underline_thickness as f32
-                    * if underline == UnderlineStyle::Double {
-                        2.0
-                    } else {
-                        1.0
-                    };
-                solid(x, y + m.underline_pos as f32, cw, t, color)
+                // 五种样式都是一格宽的 sprite，相邻格子首尾相接（§5.7）；悬停的链接画单线
+                let style = if underline == UnderlineStyle::None {
+                    UnderlineStyle::Single
+                } else {
+                    underline
+                };
+                let k = ctx.glyphs.special_key(Special::Underline(style), 1);
+                match ctx.glyphs.get(k) {
+                    Lookup::Ready(g) => glyph_instance(&g, x, y, color),
+                    _ => solid(
+                        x,
+                        y + m.underline_pos as f32,
+                        cw,
+                        m.underline_thickness as f32,
+                        color,
+                    ),
+                }
             };
             self.instances[OVER * n + i] = if cell.flags.contains(CellFlags::STRIKE)
                 && !cell.flags.contains(CellFlags::HIDDEN)

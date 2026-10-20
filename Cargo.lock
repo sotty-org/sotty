@@ -1219,6 +1219,7 @@ dependencies = [
  "objc2-core-text",
  "png",
  "pollster",
+ "tiny-skia",
  "unicode-script",
  "unicode-width",
  "wgpu",

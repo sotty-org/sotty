@@ -7,6 +7,7 @@ mod gpu;
 mod grid;
 #[cfg(target_os = "macos")]
 mod renderer;
+mod sprite;
 pub mod ui;
 
 pub use font::{CellMetrics, FontConfig};

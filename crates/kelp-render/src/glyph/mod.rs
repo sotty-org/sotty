@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::atlas::{AllocEvent, AtlasTexture, PageAllocator, Placement, Uploads};
 use crate::font::{FontBackend, GlyphKind, RasterOutput, Style};
+use crate::sprite::{self, Special};
 
 pub use worker::Waker;
 use worker::{Job, Workers};
@@ -41,6 +42,8 @@ impl Hasher for FxHasher {
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 const CLUSTER_BIT: u32 = 1 << 31;
+/// 不对应码点的特殊字形（下划线、占位块），由 sprite 绘制
+const SPECIAL_BIT: u32 = 1 << 30;
 
 /// 字形的缓存键：文本（单个 char，或 intern 过的多码点 cluster）+ 样式 + 占几格
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -110,6 +113,8 @@ pub struct GlyphConfig {
     pub sync_budget: Duration,
     /// 每帧排空 worker 结果时最多攒多少上传字节
     pub drain_budget_bytes: usize,
+    /// 框线、块元素、盲文、powerline 由程序绘制（§5.4）；关掉后用字体里的字形
+    pub procedural: bool,
 }
 
 impl Default for GlyphConfig {
@@ -123,6 +128,7 @@ impl Default for GlyphConfig {
             workers: 2,
             sync_budget: Duration::from_millis(1),
             drain_budget_bytes: 4 << 20,
+            procedural: true,
         }
     }
 }
@@ -239,6 +245,15 @@ impl<B: FontBackend> Glyphs<B> {
         }
     }
 
+    /// 特殊字形（下划线样式、占位块）的键
+    pub(crate) fn special_key(&self, s: Special, span: u8) -> GlyphKey {
+        GlyphKey {
+            text: SPECIAL_BIT | s.id(),
+            style: Style::REGULAR,
+            span: span.max(1),
+        }
+    }
+
     fn text(&self, key: GlyphKey) -> Box<str> {
         if key.text & CLUSTER_BIT != 0 {
             self.texts.texts[(key.text & !CLUSTER_BIT) as usize].clone()
@@ -326,6 +341,30 @@ impl<B: FontBackend> Glyphs<B> {
 
     #[cold]
     fn miss(&mut self, key: GlyphKey) -> Lookup {
+        // sprite 很便宜，总是同步画，不占同步预算
+        let sprite = if key.text & SPECIAL_BIT != 0 {
+            let s = Special::from_id(key.text & !SPECIAL_BIT).unwrap_or(Special::Placeholder);
+            Some(sprite::draw_special(s, key.span, &self.fonts.metrics()))
+        } else {
+            char::from_u32(key.text)
+                .filter(|&c| {
+                    self.cfg.procedural && key.text & CLUSTER_BIT == 0 && sprite::covers(c)
+                })
+                .map(|c| sprite::draw_char(c, key.span, &self.fonts.metrics()))
+        };
+        if let Some(out) = sprite {
+            return match self.place(key, out) {
+                Some(slot) => {
+                    self.set_slot(key, slot);
+                    match slot {
+                        Slot::Ready(g) => Lookup::Ready(g),
+                        Slot::Empty => Lookup::Empty,
+                        Slot::Pending => Lookup::Pending,
+                    }
+                }
+                None => Lookup::Pending,
+            };
+        }
         let text = self.text(key);
         let resolved = self.fonts.resolve(&text, key.style);
         if self.current.sync_time < self.cfg.sync_budget {
