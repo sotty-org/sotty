@@ -738,8 +738,32 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
    - tab 栏错位。
 3. 松开以后，等 1 秒，确认文字按新的宽度重新排布，最后一行没有被截掉。
 4. 可选：用 Cmd+Shift+5 录屏，方便事后看。
+5. 换屏（窗口在 scale 不同的两块屏之间移动；复查员留下的检查项）。内容贴左上角（contentsGravity topLeft）以后，如果旧 scale 的帧在新 scale 下被显示出来，会错位：
+   - 2x 屏 → 1x 屏：内容放大一倍，窗口里只看得到左上四分之一；
+   - 1x 屏 → 2x 屏：内容缩在左上角四分之一，其余部分露出窗口底色。
 
-回报格式：A 的 FPS 和尖峰次数；B 的 %CPU 和 IDLEW 增加量（直接贴 top 的输出）；C 看到的现象（没有就写"无"）。另外附上机型和 macOS 版本。
+   为什么可能出现【事实，读源码】：
+   - raw-window-metal 1.1.0 用 KVO 把父 layer 的 contentsScale 当场同步到 CAMetalLayer；
+   - wgpu-hal 30.0.1 要等 configure（app 调 `renderer.resize`）才改 drawableSize；
+   - winit 0.30.13 收到 `windowDidChangeBackingProperties:` 后，用 `CFRunLoopPerformBlock`（只在默认模式）把 `ScaleFactorChanged` 和 `Resized` 排到主 run loop 上；
+   - kelp-app 在 `Resized` 里当场画一帧，同步 present。
+
+   【推断，没实测】排队的块和 Core Animation 提交隐式事务在同一轮 run loop 里，scale 变化和新帧应当一起提交，看不到错位。可能露出错位的情况：AppKit 改 backing 时用了显式事务；当时 run loop 不在默认模式；`Resized` 里那一帧没画成（acquire 超时、surface 失效、被判定为遮挡）。
+
+   步骤：
+   1. 可选，改完记得改回去：内置屏是 2x，外接屏如果用的是 HiDPI 缩放分辨率也是 2x，不会触发 scale 变化。在"系统设置 → 显示器"里给外接屏选一个不带 HiDPI 的分辨率（例如 2560×1440），让它变成 1x。
+   2. 用 `RUST_LOG=info` 启动 Kelp。移屏时日志里要出现 `scale factor changed to …`，没有这一行说明 scale 没变，这次不算。
+   3. 跑 `seq 1 2000 | column -c 200`，让左上角有字。
+   4. 用 Cmd+Shift+5 录制目标屏（60 fps）。录屏只留在本机，不进 git。
+   5. 拖标题栏把窗口移到另一块屏，中途停一下让它越过一半；松手后拖回来。来回各 3 次。
+   6. 再各做一次：快速甩过去；另开终端跑 `cargo build` 让机器忙起来；开十几个 tab、scrollback 很大。
+   7. 用 QuickTime 逐帧看日志时间点前后，有没有一帧内容放大一倍或缩在左上角四分之一，有的话记下方向和持续几帧。预期没有，最多第一帧里少数非 ASCII 字是占位符，下一帧补齐。
+
+   如果确认会错位，备选修法（先不做）：
+   - 自己 KVO 监听这个 layer 的 contentsScale，一变就先把 gravity 切回 resize，下次 configure 之后再恢复 topLeft；
+   - 每次 present 前检查 drawableSize 和 bounds × contentsScale 是否对得上，对不上时用 resize gravity。
+
+回报格式：A 的 FPS 和尖峰次数；B 的 %CPU 和 IDLEW 增加量（直接贴 top 的输出）；C 看到的现象（没有就写"无"），第 5 项写方向和帧数。另外附上机型和 macOS 版本。
 
 ## 9. 风险与后续
 
