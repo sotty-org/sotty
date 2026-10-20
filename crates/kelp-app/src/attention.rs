@@ -81,7 +81,8 @@ impl Attention {
             let mark = self.tabs.entry(t.tab).or_default();
             let blocked = t.status == Some(TabStatus::Blocked);
             if blocked && !mark.blocked {
-                // 从 Done 过来的（idle_prompt）不跳，当作已经处理过。
+                // 从 Done 过来的（idle_prompt）不跳，当作已经处理过。对所有 agent 都这样，
+                // 不只 Claude Code（kelp-f6 定的，用户可以推翻，见 kelp-shell.md §7 第 15 项）。
                 mark.handled = mark.done;
             }
             mark.blocked = blocked;

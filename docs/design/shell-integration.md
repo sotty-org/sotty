@@ -172,5 +172,8 @@
   - 【推断】代价：`vim` 这类程序运行时拿到的是它的 cwd，一般就是 shell 的目录，差别不大，只是丢了符号链接路径。tmux 客户端的 cwd 是启动它的目录，不是 tmux 里当前 pane 的目录，这种情况仍然不对。
   - 后续项：kelp-core 暴露当前的语义区（prompt、input、output），接口由 kelp-f6 定。有了它，C 之后收到的 OSC 7（命令里面的程序自己发的）可以照常用。
 - v1 只做 zsh。bash（Apple 的 `/bin/bash` 3.2 不读 `ENV`，Ghostty 也跳过它）、fish 以后再说。
+- **用户的 `.zprofile` 里 `setopt NO_RCS`**：zsh 读完 `.zprofile` 就停，Kelp 的 `.zshrc`、`.zlogin` 都不会读到，没有地方收尾，最后 `$ZDOTDIR` 停在 Kelp 的目录（不导出，不会泄漏给子进程），`KELP_*` 变量也留在 shell 里（同样不导出）。这是和普通 zsh 的已知差异，v1 不修（复查员 ac9b7c83 记录）。
+- **NO_UNSET**：用户的启动文件开了 `setopt nounset` 时，Kelp 脚本里所有可能读到未设变量的地方都写成 `${VAR-}`，后面的文件照常读（VS Code 原文在这里会报 "parameter not set"，后面的用户文件全都不读，HISTFILE 留在集成目录里）。测试 `nounset_in_the_users_files_does_not_stop_startup` 覆盖 `.zshenv`、`.zprofile` 两种，以及没有 `.zshrc`、读 Kelp 的 `.zlogin` 的情况；每个 PTY 测试结束时还检查集成目录里没有多出文件。
+- 【跟进项】`$PWD` 很长时，每个提示符多 0.46 ms（复查员实测），几乎都花在 `__kelp_update_cwd` 的逐字节百分号编码循环上。以后可以先用一个 glob 判断整个路径是否只含不需要编码的字符，是的话直接输出。
 - 已定（kelp-f1）：hook 部分移植 VS Code 的骨架（§2）；oh-my-zsh 在场或者 `DISABLE_AUTO_TITLE=true` 时 Kelp 不设标题（§5）。
 - 【待用户确认】§8 第 1 条：开启后默认显示目录和命令行作标题。

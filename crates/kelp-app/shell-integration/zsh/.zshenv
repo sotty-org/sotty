@@ -4,15 +4,19 @@
 #   Copyright (c) Microsoft Corporation. All rights reserved.
 #   Licensed under the MIT License. See LICENSE-vscode.txt in this directory for license information.
 # ---------------------------------------------------------------------------------------------
+# Kelp: the license line above pointed at License.txt in the VS Code project root.
 # Kelp: Kelp points ZDOTDIR here (see docs/design/shell-integration.md). VSCODE_ZDOTDIR and
 # USER_ZDOTDIR are renamed KELP_ZDOTDIR and KELP_USER_ZDOTDIR. Every expansion of a ZDOTDIR value
 # is quoted, so an install path with spaces works under SH_WORD_SPLIT too.
+# Kelp: every read of a variable that may be unset uses ${VAR-}, so a user file that turns on
+# NO_UNSET does not stop startup halfway.
 
 # Kelp: Kelp passes KELP_USER_ZDOTDIR only when the user had a ZDOTDIR, and KELP_ZDOTDIR_UNSET=1
 # otherwise. KELP_USER_ZDOTDIR is always the directory zsh reads, which for an unset ZDOTDIR is HOME.
 if [[ -n ${KELP_ZDOTDIR_UNSET-} ]]; then
 	KELP_USER_ZDOTDIR="$HOME"
 fi
+# Kelp: recorded unconditionally, not only when the user has a .zshenv; our .zshrc needs it.
 KELP_ZDOTDIR="$ZDOTDIR"
 
 # Kelp: Kelp's variables, and ZDOTDIR while it points here, stay shell parameters only, so nothing
@@ -59,6 +63,7 @@ __kelp_finish_injection() {
 
 if [[ -f "$KELP_USER_ZDOTDIR/.zshenv" ]]; then
 	KELP_ZDOTDIR="$ZDOTDIR"
+	# Kelp: was ZDOTDIR=$USER_ZDOTDIR; the helper also unsets or exports it as the user had it.
 	__kelp_user_zdotdir
 
 	# prevent recursion
@@ -66,7 +71,8 @@ if [[ -f "$KELP_USER_ZDOTDIR/.zshenv" ]]; then
 		. "$KELP_USER_ZDOTDIR/.zshenv"
 	fi
 
-	# Kelp: also records whether the user's .zshenv set or exported ZDOTDIR.
+	# Kelp: was USER_ZDOTDIR=$ZDOTDIR; also records whether the user's .zshenv left ZDOTDIR set,
+	# exported or unset (zsh then reads the remaining files from HOME).
 	if (( ${+ZDOTDIR} )); then
 		KELP_USER_ZDOTDIR="$ZDOTDIR"
 		builtin unset KELP_ZDOTDIR_UNSET
@@ -75,7 +81,12 @@ if [[ -f "$KELP_USER_ZDOTDIR/.zshenv" ]]; then
 		else
 			builtin unset KELP_USER_ZDOTDIR_EXPORT
 		fi
+	else
+		KELP_USER_ZDOTDIR="$HOME"
+		KELP_ZDOTDIR_UNSET=1
+		builtin unset KELP_USER_ZDOTDIR_EXPORT
 	fi
+	# Kelp: was ZDOTDIR=$VSCODE_ZDOTDIR; the helper also keeps it unexported.
 	__kelp_own_zdotdir
 fi
 

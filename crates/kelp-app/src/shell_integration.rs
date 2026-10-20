@@ -188,7 +188,7 @@ mod tests {
 
         const ZSH: &str = "/bin/zsh";
         /// 把 zsh 的状态打成一行。`$((6*7))` 让结果行以 `42R` 开头，和回显的命令行区分开。
-        const REPORT: &str = r#"print -r -- "$((6*7))R|${ZDOTDIR-unset}|${(t)ZDOTDIR}|$HISTFILE|${(j:,:)${(k)parameters[(I)KELP_*]}}|$(env | grep -c -e KELP_ -e ZDOTDIR)""#;
+        const REPORT: &str = r#"print -r -- "$((6*7))R|${ZDOTDIR-unset}|${(t)ZDOTDIR-}|${HISTFILE-}|${(j:,:)${(k)parameters[(I)KELP_*]}}|$(env | grep -c -e KELP_ -e ZDOTDIR)""#;
 
         pub struct Home {
             _dir: tempfile::TempDir,
@@ -304,6 +304,22 @@ mod tests {
                         Err(_) => break,
                     }
                 }
+                // zsh 不能往脚本目录里写东西（历史、.zcompdump）：打包后那是签过名的 .app。
+                let mut names: Vec<String> = std::fs::read_dir(dir.as_deref().unwrap())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                assert_eq!(
+                    names,
+                    [
+                        ".zlogin",
+                        ".zprofile",
+                        ".zshenv",
+                        ".zshrc",
+                        "LICENSE-vscode.txt"
+                    ]
+                );
                 out
             }
         }
@@ -378,13 +394,19 @@ mod tests {
     fn a_zdotdir_set_in_the_users_zshenv_is_kept_unexported() {
         let Some(home) = Home::new() else { return };
         home.rc_files(".", &[(".zshenv", "ZDOTDIR=\"$HOME/cfg\"")]);
-        // 用户的 .zshrc 里看到的 ZDOTDIR 是用户的
+        // 用户的 .zprofile、.zshrc 里看到的 ZDOTDIR 是用户的（compinit 的 .zcompdump 写在那里）
         let cfg = home.rc_files(
             "cfg",
-            &[(
-                ".zshrc",
-                "print -r -- \"rc sees $ZDOTDIR\" >> \"$HOME/log\"",
-            )],
+            &[
+                (
+                    ".zprofile",
+                    "print -r -- \"profile sees $ZDOTDIR\" >> \"$HOME/log\"",
+                ),
+                (
+                    ".zshrc",
+                    "print -r -- \"rc sees $ZDOTDIR\" >> \"$HOME/log\"",
+                ),
+            ],
         );
         let out = home.run(None, LOGIN, &[&report_line()]);
         assert_eq!(
@@ -392,6 +414,7 @@ mod tests {
             [
                 ".zshenv".to_owned(),
                 ".zprofile".to_owned(),
+                format!("profile sees {}", cfg.display()),
                 ".zshrc".to_owned(),
                 format!("rc sees {}", cfg.display()),
                 ".zlogin".to_owned(),
@@ -400,6 +423,68 @@ mod tests {
         let r = report(&out);
         assert_eq!(r[..2], [cfg.display().to_string(), "scalar".to_owned()]);
         assert_eq!(r[4], "0");
+    }
+
+    /// 继承的 ZDOTDIR=cfg，cfg/.zshenv 里 unset ZDOTDIR：和普通 zsh 一样，之后从 HOME 读，最后
+    /// ZDOTDIR 是 unset 的。
+    #[test]
+    fn a_zdotdir_unset_by_the_users_zshenv_falls_back_to_home() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[]);
+        let cfg = home.path().join("cfg");
+        std::fs::create_dir(&cfg).unwrap();
+        std::fs::write(
+            cfg.join(".zshenv"),
+            "print -r -- cfg/.zshenv >> \"$HOME/log\"\nunset ZDOTDIR\n",
+        )
+        .unwrap();
+        let out = home.run(Some(&cfg), LOGIN, &[&report_line()]);
+        assert_eq!(
+            home.log(),
+            ["cfg/.zshenv", ".zprofile", ".zshrc", ".zlogin"]
+        );
+        let r = report(&out);
+        assert_eq!(
+            r[..3],
+            [
+                "unset".to_owned(),
+                String::new(),
+                format!("{}/.zsh_history", home.path().display())
+            ]
+        );
+        assert_eq!(r[4], "0");
+    }
+
+    /// 用户的文件里开了 NO_UNSET：后面的文件照样都读，ZDOTDIR 和 HISTFILE 照样还原，历史不会
+    /// 写进 Kelp 的目录（打包后就是 .app 里）。
+    #[test]
+    fn nounset_in_the_users_files_does_not_stop_startup() {
+        for file in [".zshenv", ".zprofile"] {
+            let Some(home) = Home::new() else { return };
+            home.rc_files(".", &[(file, "setopt nounset")]);
+            let out = home.run(None, LOGIN, &[&report_line()]);
+            assert_eq!(
+                home.log(),
+                [".zshenv", ".zprofile", ".zshrc", ".zlogin"],
+                "{file}"
+            );
+            let r = report(&out);
+            assert_eq!(r[0], "unset", "{file}");
+            assert_eq!(
+                r[2],
+                format!("{}/.zsh_history", home.path().display()),
+                "{file}"
+            );
+            assert_eq!(r[3], "KELP_SHELL_INTEGRATION", "{file}");
+            assert!(oscs(&out).iter().any(|s| s == "133;C"), "{file}: hooks run");
+        }
+        // 没有 .zshrc 时 zsh 会读 Kelp 的 .zlogin，它也不能被 NO_UNSET 打断
+        let Some(home) = Home::new() else { return };
+        let dir = home.rc_files(".", &[(".zprofile", "setopt nounset")]);
+        std::fs::remove_file(dir.join(".zshrc")).unwrap();
+        let out = home.run(None, LOGIN, &[&report_line()]);
+        assert_eq!(home.log(), [".zshenv", ".zprofile", ".zlogin"]);
+        assert_eq!(report(&out)[0], "unset");
     }
 
     #[test]
@@ -548,6 +633,21 @@ mod tests {
         let out = home.run(None, LOGIN, &[&long]);
         let title = format!("2;{}", &long[..100]);
         assert!(oscs(&out).contains(&title), "{:?}", oscs(&out));
+    }
+
+    /// 命令行里的控制字符不进标题：BEL 会提前结束 OSC 2，后面的字就漏到屏幕上。
+    #[test]
+    fn titles_drop_control_characters() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[]);
+        // 往 PTY 里提前敲控制字符不可靠（tty 的规范模式会先处理 ^V），所以直接调设标题的函数，
+        // 参数里是真的 BEL 和 ESC。
+        let out = home.run(None, LOGIN, &[r"__kelp_title $'x\ay\e[1mz'"]);
+        assert!(
+            oscs(&out).iter().any(|s| s == "2;xy[1mz"),
+            "{:?}",
+            oscs(&out)
+        );
     }
 
     #[test]
