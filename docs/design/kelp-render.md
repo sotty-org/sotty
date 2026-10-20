@@ -329,141 +329,16 @@ pub struct CellInstance {      // 24 B（原型 32 B）
 
 ## 6. 对内核 / 渲染快照接口的需求
 
-以下是建议的 Rust 类型，由 orchestrator 合进接口 crate（下文用 `kelp_core` 代称）。设计原则：
+> 已定稿：接口以 `crates/kelp-core`（`snapshot.rs`、`grid.rs`、`color.rs`）为准，取舍记录见 `docs/design/kelp-core.md`。本节原先的扁平存储方案没有采用，已删去。
 
-- 内核持锁时只拷出脏行，拷完就放锁。【实测】原型 Term → Grid 转换在 100x34 时 0.008 ms。
-- 快照对象由渲染端持有并重复使用。所有变长数据都放在快照级的扁平 Vec / String 里，每帧只 `clear()` 不释放，**稳态零分配**。
-- 颜色不解析，留到渲染端（§5.3）。
+要点（渲染端依赖的约定）：
 
-### 6.1 内核侧方法
-
-```rust
-pub trait TerminalCore {
-    /// 把自上次调用以来的变化填进 out，并清掉内核侧的 damage。
-    /// 处于 DEC 2026 同步更新中（BSU 还没等到 ESU，也没超时）时，只设置 out.sync_pending = true，不清 damage。
-    fn snapshot_into(&mut self, out: &mut FrameSnapshot);
-}
-```
-
-### 6.2 快照类型
-
-```rust
-pub struct FrameSnapshot {
-    pub cols: u16,
-    pub rows: u16,
-    /// 尺寸变化、主屏和 alt screen 切换、RIS 时加 1。渲染端看到变化就全量重建。
-    pub generation: u64,
-    pub damage: Damage,
-    /// 只包含脏行，按行号升序；行号是视口坐标（已经计入 display_offset）。
-    pub rows: Vec<RowMeta>,
-    /// 所有脏行的格子首尾相接：第 i 个脏行是 cells[i * cols .. (i + 1) * cols]。
-    pub cells: Vec<Cell>,
-    /// 所有脏行的 CellExtra；每行用 RowMeta::extras 指出自己那一段。
-    pub extras: Vec<CellExtra>,
-    /// grapheme 文本 arena，CellExtra::grapheme 指向这里。
-    pub text: String,
-    pub cursor: CursorSnapshot,
-    /// 视口坐标下的选区，不在视口内时为 None。
-    pub selection: Option<SelectionSpan>,
-    /// 只有调色板变化时才是 Some；渲染端缓存上一份。
-    pub palette: Option<Arc<Palette>>,
-    pub modes: ScreenModes,
-    pub sync_pending: bool,
-}
-
-pub enum Damage {
-    None,
-    Full,
-    /// 先应用 scroll，再重建 dirty_rows 里的行。
-    Partial { scroll: Option<ScrollDelta> },
-}
-
-/// 区域 [top, bottom) 的内容整体上移 lines 行（负数表示下移）。
-/// 一帧内多次滚动且区域相同，就累加；区域不同时，内核直接把区域内所有行标脏，不给 ScrollDelta。
-pub struct ScrollDelta { pub top: u16, pub bottom: u16, pub lines: i16 }
-
-pub struct RowMeta {
-    pub row: u16,
-    pub flags: RowFlags,            // WRAPPED（软换行）、PROMPT（OSC 133;A 所在行，给以后的命令块 UI 用）
-    pub extras: SpanU32,            // 本行在 FrameSnapshot::extras 里的那一段，大多数行为空
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Cell {                   // 16 B
-    pub ch: char,                   // cluster 的第一个码点；宽字符的占位格为 ' '
-    pub fg: Color,
-    pub bg: Color,
-    pub flags: CellFlags,           // u16
-    pub extra: u16,                 // 0 = 无；n = 本行 extras 段里的第 n - 1 项
-}
-
-#[derive(Clone, Copy)]
-pub struct CellExtra {
-    pub grapheme: SpanU32,              // 完整 cluster（含组合字符、ZWJ、VS16）在 FrameSnapshot::text 里的字节区间；空表示只有 ch
-    pub underline_color: Option<Rgb>,   // SGR 58
-    pub hyperlink: Option<HyperlinkId>, // OSC 8
-}
-
-/// [start, start + len)，Copy，不分配。
-#[derive(Clone, Copy, Default)]
-pub struct SpanU32 { pub start: u32, pub len: u32 }
-
-/// 打包成 4 B：高 8 位是标签（0 = 默认，1 = 调色板索引，2 = RGB），低 24 位是数据。
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Color(u32);
-
-bitflags! {
-    pub struct CellFlags: u16 {
-        const BOLD = 1 << 0;
-        const ITALIC = 1 << 1;
-        const DIM = 1 << 2;
-        const INVERSE = 1 << 3;
-        const HIDDEN = 1 << 4;
-        const STRIKE = 1 << 5;
-        const BLINK = 1 << 6;
-        const WIDE = 1 << 7;                  // 宽字符首格
-        const WIDE_SPACER = 1 << 8;           // 宽字符第二格
-        const LEADING_WIDE_SPACER = 1 << 9;   // 宽字符放不下行尾时，在行尾留的空格
-        const OVERLINE = 1 << 10;
-        const UNDERLINE_MASK = 0b111 << 11;   // 0 无 / 1 single / 2 double / 3 curly / 4 dotted / 5 dashed
-    }
-}
-
-pub struct CursorSnapshot {
-    pub row: u16, pub col: u16,     // 视口坐标
-    pub shape: CursorShape,         // Block | Underline | Bar（DECSCUSR）
-    pub blinking: bool,
-    pub visible: bool,              // DECTCEM 打开，并且在视口内
-    // 光标颜色只放在 Palette::cursor（OSC 12 和 OSC 10/11 同属动态颜色）
-}
-
-pub struct SelectionSpan {
-    pub start: (u16, u16),          // (row, col)，包含
-    pub end: (u16, u16),            // 包含
-    pub block: bool,                // 矩形选区
-}
-
-pub struct Palette {
-    pub indexed: [Rgb; 256],
-    pub fg: Rgb, pub bg: Rgb,
-    pub cursor: Option<Rgb>,        // OSC 12；None 时用前景色
-    pub selection_bg: Option<Rgb>, pub selection_fg: Option<Rgb>,
-}
-
-pub struct ScreenModes { pub reverse_video: bool /* DECSCNM */, pub alt_screen: bool }
-```
-
-### 6.3 几点说明
-
-- `Cell` 16 B：400x120 全屏拷贝约 768 KB。【推断】memcpy 在 0.1 ms 以内，需要在内核侧实测。
-- 零分配：`rows` / `cells` / `extras` / `text` 每帧 `clear()` 后复用容量；只有屏幕变大或出现更多 grapheme 时才扩容。
-- 消费约定：`snapshot_into` 会清掉内核的 damage，所以**每份快照的 damage 必须被 PaneView 完整吸收**，与这一帧是否 present 无关（§7.3）。
-- 宽度由内核决定（WIDE / WIDE_SPACER），渲染端不重新计算宽度，避免两边算得不一致导致错位。
-- DEC 2026 的超时由内核决定。渲染端看到 `sync_pending` 就跳过这一帧，不清 damage。
-- DECDWL / DECDHL（双宽、双高行）第一版不画，`RowFlags` 预留了位置。
-- kitty graphics 和内嵌块（AI native 内容）以后作为单独的图层，不进 `Cell`。
+- 快照是视口的完整镜像，按行存储（`RenderSnapshot::rows`），`Cell` 16 B，多码点 grapheme、下划线颜色、超链接放在行内 `extras`。
+- damage 由内核追加、渲染端吸收后调用 `snap.damage.clear()`。没吸收的变化会累加到下一次，不会丢。
+- 颜色不解析，渲染端用快照里的 `Palette` 解析（§5.3）。光标颜色只在 `Palette` 里。
+- `sync_held` 时内核什么都不写，渲染端跳过整帧。
+- 宽度由内核决定（WIDE / WIDE_SPACER），渲染端不重新计算宽度。
+- DECDWL / DECDHL 第一版不画；kitty graphics 和内嵌块以后作为单独的图层，不进 `Cell`。
 
 ### 6.4 alacritty 后端怎么映射
 
@@ -482,56 +357,54 @@ pub struct ScreenModes { pub reverse_video: bool /* DECSCNM */, pub alt_screen: 
 
 ## 7. 对 kelp-app 的接口
 
-### 7.1 类型
+### 7.1 类型（已实现的部分以代码为准）
 
 ```rust
-/// 进程内共享：wgpu 实例、设备、字体后端、光栅化 worker 池。
-pub struct GpuContext { /* Arc 内部 */ }
-impl GpuContext {
-    pub fn new(cfg: &RenderConfig) -> anyhow::Result<Arc<Self>>;
-}
-
-/// 每个窗口一个：surface、pipeline、图集、字形缓存。
-pub struct Renderer { /* ... */ }
-
-/// 每个 pane 一个：实例缓冲、行槽映射、damage 状态。切 tab 时换 PaneView，以后的分屏也一样。
-pub struct PaneView { /* ... */ }
+/// 进程内共享：wgpu 实例、adapter、设备、队列。
+pub struct GpuContext { pub instance, pub adapter, pub device, pub queue }
+impl GpuContext { pub fn new() -> anyhow::Result<Arc<GpuContext>>; }
 
 pub struct RenderConfig {
-    pub font: FontConfig,           // family、size_pt、fallback 列表、procedural_glyphs、thicken
-    pub cursor_blink: bool,
-    pub padding: Insets,            // 逻辑像素
-    pub placeholder: Placeholder,   // Block | Blank
-    pub present: PresentPolicy,     // Fifo（默认）| Mailbox | Immediate（只给压测用）
+    pub font: FontConfig,           // family、size_pt、language、thicken
+    pub padding: f32,               // 逻辑像素
+    pub glyphs: GlyphConfig,        // 图集页大小和页数、worker 数、同步预算
     pub frame_latency: u32,         // desired_maximum_frame_latency，默认 2
-    pub waker: Arc<dyn Fn() + Send + Sync>,  // worker 有结果时调用；app 在里面 post 一个用户事件
 }
 
+/// 每个窗口一个：surface、pipeline、图集、字形缓存、worker 池。
 impl Renderer {
-    /// target 可以是 Arc<winit::Window>，也可以是原生 NSView 的句柄。
-    pub fn new(ctx: Arc<GpuContext>, target: wgpu::SurfaceTarget<'static>,
-               size: PhysicalSize, scale_factor: f64) -> anyhow::Result<Self>;
+    /// target 通常是 Arc<winit::Window>，也可以是原生 NSView 的句柄。size 是物理像素。
+    /// waker：worker 有结果时调用，app 在里面给事件循环 post 一个用户事件（会被合并）。
+    pub fn new(ctx: Arc<GpuContext>, target: impl Into<wgpu::SurfaceTarget<'static>>, size: (u32, u32),
+               scale_factor: f64, cfg: RenderConfig, waker: Waker) -> anyhow::Result<Renderer>;
+    /// 不带窗口，画到纹理上；测试、golden 截图、压测用。
+    pub fn new_offscreen(ctx, size, scale_factor, cfg, waker) -> anyhow::Result<Renderer>;
+    pub fn read_offscreen(&self) -> Option<(u32, u32, Vec<u8>)>;   // RGBA8
     pub fn cell_metrics(&self) -> CellMetrics;
-    pub fn grid_size(&self) -> (u16, u16);          // 当前 surface 能放下的 cols, rows
-    pub fn resize(&mut self, size: PhysicalSize) -> (u16, u16);
-    pub fn set_scale_factor(&mut self, scale: f64) -> (u16, u16);
-    pub fn set_font_size(&mut self, pt: f32) -> (u16, u16);
+    pub fn grid_size(&self) -> kelp_core::GridSize;                // 直接交给 TerminalCore::resize
+    pub fn resize(&mut self, size: (u32, u32)) -> GridSize;
+    pub fn set_scale_factor(&mut self, scale: f64) -> anyhow::Result<GridSize>;
+    pub fn set_font_size(&mut self, pt: f32) -> anyhow::Result<GridSize>;
     pub fn set_focused(&mut self, focused: bool);
-    pub fn set_preedit(&mut self, preedit: Option<Preedit>);
-    pub fn set_hovered_link(&mut self, link: Option<HyperlinkId>);
-    pub fn ime_cursor_area(&self) -> PxRect;
-    pub fn next_wakeup(&self) -> Option<Instant>;   // 光标闪烁
-    pub fn render(&mut self, pane: &mut PaneView, snap: &FrameSnapshot) -> FrameOutcome;
+    /// 整窗一个 pane、没有 UI 时的简写，等于 begin_frame + pane + present（§7.4）。
+    pub fn render(&mut self, pane: &mut PaneView, snap: &mut RenderSnapshot) -> FrameOutcome;
+}
+
+/// 每个 pane 一个：实例缓冲、脏行、上次画的光标、选区和悬停链接。切 tab 时换一个，以后的分屏也一样。
+impl PaneView {
+    pub fn set_hovered_link(&mut self, link: Option<HyperlinkId>);  // id 来自 TerminalCore::hit_test
 }
 
 pub enum FrameOutcome {
-    Presented(FrameStats),
-    Skipped(SkipReason),            // Occluded | SyncPending | Timeout
-    NeedsRedraw,                    // 还有 pending 字形或没排空的结果，请再请求一帧
+    Presented(PaneStats),
+    Skipped(SkipReason),            // Occluded | SyncHeld | Timeout | Reconfigured
+    NeedsRedraw(PaneStats),         // 画了，但还有字形在 worker 里，请再请求一帧
 }
 ```
 
-`kelp-render` 只依赖 `wgpu`（它重新导出了 `raw-window-handle`），**不依赖 winit**。UI 无论是统一自绘还是平台原生，都能传 surface 句柄进来。如果最终定为统一自绘，tab 栏等界面需要画文字，可以在 Renderer 上加一个 UI 图层 API（quad + 文字 run，复用同一个图集）。这部分等 UI 方案定了再设计。
+待实现：`set_preedit` / `ime_cursor_area`（§5.8）、`next_wakeup`（光标闪烁和 UI 动画）。
+
+`kelp-render` 只依赖 `wgpu`（它重新导出了 `raw-window-handle`），**不依赖 winit**。UI 已定为混合模式（`docs/design/kelp-core.md` 末尾）：窗口、菜单、通知、无障碍用原生，tab 栏、侧栏、会话面板用 wgpu 自绘，所以 Renderer 提供 §7.4 的 UI 图层。
 
 ### 7.2 surface、resize、scale factor
 
@@ -550,7 +423,7 @@ pub enum FrameOutcome {
   - `waker` 被调用（字形光栅化完成）；
   - 到了 `next_wakeup()`（光标闪烁，用 `ControlFlow::WaitUntil`）；
   - `render` 返回了 `NeedsRedraw`。
-- 在 `RedrawRequested` 里：先锁内核，`snapshot_into`，放锁，再 `render`。【事实，原型观测】macOS 上 `RedrawRequested` 跟着 display cycle 走，所以 PTY 刷屏时最多每次 vsync 渲染一帧，damage 在内核里累积，不会空转。
+- 在 `RedrawRequested` 里：先锁内核，`snapshot`，放锁，再 `render`。【事实，原型观测】macOS 上 `RedrawRequested` 跟着 display cycle 走，所以 PTY 刷屏时最多每次 vsync 渲染一帧，damage 在内核里累积，不会空转。
 - `render` 内部的顺序：
   1. 排空光栅化结果；
   2. 应用快照 damage 和渲染端自己的 damage；
@@ -559,12 +432,61 @@ pub enum FrameOutcome {
   5. **最后才 acquire** drawable，然后 encode、submit、present。
   
   acquire 放在最后，是为了让 CPU 工作和等 drawable 重叠（【实测】原型里 acquire 是窗口模式的主要耗时）。
-- **快照总是被完整消费**：`snapshot_into` 已经清掉了内核的 damage，所以第 1–4 步（排空结果、应用 damage、构建、上传到 GPU 缓冲）每次 `render` 都照常执行，只有第 5 步会被跳过。否则从遮挡或 Lost 恢复之后，会留下没更新的旧行。
+- **快照总是被完整吸收**：第 1–4 步（排空结果、应用 damage、构建、上传到 GPU 缓冲）每次都照常执行，吸收完立刻 `snap.damage.clear()`，只有第 5 步会被跳过。所以从遮挡或 Lost 恢复之后不会留下旧行。按 kelp-core 的约定，即使渲染端没吸收，变化也会累加到下一次快照，不会丢。
 - Occluded：只是不 acquire、不 present，也不忙等，返回 `Skipped(Occluded)`；PaneView 的 CPU 和 GPU 数据都已经是最新。收到 `WindowEvent::Occluded(false)` 后 app 再请求一帧，直接 present 现有实例，不需要重建。
 - Outdated / Lost：重新 configure，再试一次；还是失败就返回 `NeedsRedraw`（数据同样已经更新）。
 - Timeout：返回 `Skipped(Timeout)`，规则同上。
-- `sync_pending`（DEC 2026 同步更新中）是唯一不消费的情况：内核这时没有清 damage，渲染端跳过整帧。
+- `sync_held`（DEC 2026 同步更新中）是唯一不吸收的情况：内核这时什么都没写，渲染端跳过整帧。
+- 【实测，examples/window.rs】窗口第一帧 `get_current_texture` 返回 Occluded，快照照样被吸收；收到 `WindowEvent::Occluded(false)` 后第二帧正常 present，之后空闲不出帧。
 - 空闲时（没有输出、光标不闪）：0 帧，0 次唤醒。
+
+### 7.4 UI 图层（tab 栏、侧栏、会话面板）
+
+orchestrator 和 kelp-aa 已确认（2026-10-20），下面是要实现的接口。
+
+**帧组装：构建器。**
+
+```rust
+let mut frame = renderer.begin_frame();            // 排空字形结果，不 acquire
+frame.pane(&mut pane, &mut snap, grid_rect);       // grid_rect：逻辑像素，允许从 y = 0 开始（透明标题栏）
+frame.ui(&ui_list);                                // 画在网格之上
+let outcome = frame.present();                     // 到这里才 acquire 和 present
+renderer.grid_size_for(rect) -> GridSize;          // app 按布局算每个 pane 的网格
+```
+
+- **`frame.pane()` 调用时就吸收快照并清 damage**，实例和上传都在这时完成。之后 `present` 失败、或者 `Frame` 被直接 drop 没有调用 `present`，都不丢更新：下一帧会 present 已经建好的实例。字形上传录在 Frame 的 encoder 里，drop 时也要提交。这一点要有测试。
+- 旧的 `render(pane, snap)` 保留为简写。
+
+**UiList：保留式。** app 持有，只在 UI 状态变化时重建（generation 加 1）；渲染器看到 generation 没变就复用上次的 GPU 数据。
+
+```rust
+let mut ui = UiList::new();
+ui.rect(rect, RectStyle { fill: Some(rgba), border: Some(Border { width: 1.0, color }), radius: 6.0 });
+ui.text(origin /* 基线左端 */, "zsh — ~/项目", &TextStyle { font: UiFont::System, size_pt: 12.0, weight: Weight::Medium, color },
+        TextLayout { max_width: Some(160.0), overflow: Overflow::Ellipsis });
+ui.push_clip(rect); /* ... */ ui.pop_clip();
+ui.icon(rect, Icon::Close, color);                 // Close、Plus、Chevron、Dot
+ui.agent_status(rect, AgentState::Working);        // 见下
+let anim = ui.animated();                          // 动画区：单独的子列表，每帧可以重建
+anim.agent_status(rect, AgentState::Working);
+```
+
+- 坐标一律用逻辑像素，渲染器负责乘 scale，并对齐到物理像素。
+- **动画区**：agent 状态转圈这类每帧都变的元素放进 `ui.animated()`。渲染器只重建这个子列表，tab 栏其余部分复用 GPU 数据。`renderer.next_wakeup()` 把动画的下一帧时间算进去（转圈用 30 fps 就够，不必跟 120 Hz）。
+- **文字测量**：`renderer.measure_text(text, &style) -> TextMetrics { width, ascent, descent }`，不需要 Frame，可以随时调用，app 用来排版和做命中测试（命中测试归 app）。
+- **字体**：第一版只有 `UiFont::System`（系统 UI 字体）和 `UiFont::Mono`（网格字体）。用 CoreText `CTLine` 排版，回退由 CoreText 处理。硬性要求：tab 标题里的中文目录名、Claude 设进标题的 `✳` 和盲文 spinner（U+2800 段）都要正确显示，要有离屏 golden 测试。
+- **agent 状态图标**（`AgentState` 来自 kelp-core），视觉先给草图，最后由用户定。No sparkles。
+
+  | 状态 | 草图 |
+  |---|---|
+  | idle | 不画 |
+  | done（未读） | 实心小圆点，强调色 |
+  | done（已读） | 不画 |
+  | working | 转圈：3/4 圆弧，每圈 1 s，跟随前景色 |
+  | blocked | 实心圆点，醒目的橙色，比 done 的点大一号 |
+  | error | 叉（两条 45° 短线），红色 |
+
+**实现（内部）**：单独一条 UI pipeline，和网格共用 bind group 里的图集。圆角矩形、描边、圆点、圆弧在 fragment shader 里用 SDF 画，边缘抗锯齿。UI 文字按字形缓存，键是字体 id、glyph id 和 1/4 像素的亚像素位置，放进同一张 mask 图集，和网格的 cluster 键互不冲突。绘制顺序：网格 → UI，同一个 render pass，两次 draw。
 
 ## 8. 第一版验收指标
 
