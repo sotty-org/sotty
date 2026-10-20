@@ -5,14 +5,6 @@
 //! 上方布局时它就是 tab 栏，左右布局时是标题条（显示当前 pane 的标题，兼做拖动区）。
 //! 所以切换 tab 位置时网格顶边不变，行数不会跳。
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "先合入布局和测试，接入 app.rs 前要和 kelp-aa 对齐"
-    )
-)]
-
 use kelp_render::ui::Rect;
 
 /// 没有系统标题栏（全屏、以后的其他平台）时顶部横条的高度，和 macOS 的标题栏一样高。
@@ -24,6 +16,13 @@ pub const MIN_SIDEBAR: f32 = 160.0;
 pub const MAX_SIDEBAR: f32 = 400.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "左右布局等配置项 [window] tab_position 接入后才会用到"
+    )
+)]
 pub enum TabPlacement {
     #[default]
     Top,

@@ -97,7 +97,7 @@ pub unsafe fn titlebar_metrics(ns_view: NonNull<c_void>) -> Option<TitlebarMetri
 /// 这时 `NSApp.currentEvent` 就是这次按下）。
 ///
 /// 先看 clickCount：双击按系统设置执行缩放、最小化或者不动作；否则开始拖动窗口。
-/// 当前事件不是左键按下时什么也不做。
+/// 当前事件不是左键按下、或者窗口在全屏时什么也不做。
 ///
 /// # Safety
 ///
@@ -111,6 +111,10 @@ pub unsafe fn titlebar_mouse_down(ns_view: NonNull<c_void>) {
     let Some(window) = view.window() else {
         return;
     };
+    // 全屏时窗口不能拖，双击缩放也没有意义。
+    if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        return;
+    }
     let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else {
         return;
     };
