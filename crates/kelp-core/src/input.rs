@@ -138,7 +138,9 @@ pub struct MouseEvent {
 pub enum PasteRisk {
     /// 有换行或回车：shell 会把每一行当成一条命令执行。
     MultipleLines,
-    /// 有制表符以外的 C0 控制字符（包括 ESC）、DEL 或 C1 控制字符，可能被当成按键或控制序列。
+    /// 有制表符以外的 C0 控制字符（包括 ESC）、DEL、C1 控制字符，可能被当成按键或控制序列；
+    /// 或者有 bidi 控制字符（U+202A–U+202E、U+2066–U+2069），能让命令看起来和实际执行的
+    /// 不一样。零宽字符不算：ZWJ 在 emoji 里很常用。
     ControlCharacters,
 }
 
@@ -151,7 +153,10 @@ pub fn paste_risk(text: &str, bracketed_paste: bool) -> Option<PasteRisk> {
         return None;
     }
     let control = text.chars().any(|c| {
-        matches!(c, '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}') && !matches!(c, '\t' | '\n' | '\r')
+        matches!(
+            c,
+            '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        ) && !matches!(c, '\t' | '\n' | '\r')
     });
     if control {
         Some(PasteRisk::ControlCharacters)
@@ -183,8 +188,21 @@ mod tests {
         );
         // 两种都有：以控制字符为准。
         assert_eq!(paste_risk("a\nb\x1b", false), Some(ControlCharacters));
-        // 非 ASCII 的普通文字不算。
+        // bidi 覆盖和隔离字符：能让 `rm` 看起来像别的。
+        assert_eq!(
+            paste_risk("ls \u{202e}fdp.exe", false),
+            Some(ControlCharacters)
+        );
+        assert_eq!(
+            paste_risk("a\u{2066}b\u{2069}", false),
+            Some(ControlCharacters)
+        );
+        assert_eq!(paste_risk("\u{202a}", false), Some(ControlCharacters));
+        // 非 ASCII 的普通文字、零宽字符（ZWJ emoji）不算。
         assert_eq!(paste_risk("中文 émoji 🙂", false), None);
+        assert_eq!(paste_risk("👩\u{200d}💻 a\u{200b}b", false), None);
+        // 单个方向标记（LRM、RLM、ALM）只影响相邻字符的排列，不算。
+        assert_eq!(paste_risk("a\u{200e}b\u{200f}c\u{061c}d", false), None);
         // 开了 bracketed paste：都没有风险。
         assert_eq!(paste_risk("ls\nrm -rf x\x1b[201~", true), None);
     }

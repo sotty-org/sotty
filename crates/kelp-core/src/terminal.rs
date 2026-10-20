@@ -196,6 +196,12 @@ pub trait TerminalCore: Send {
     fn scroll_viewport(&mut self, scroll: ViewportScroll);
     fn select(&mut self, op: SelectOp);
     fn selection_text(&self) -> Option<String>;
+    /// 有没有非空的选区。菜单校验（Copy 能不能点）这类频繁调用的地方用它，不必把整段选区
+    /// 拼成字符串。默认实现按 `selection_text` 算，后端应该覆盖成不分配内存的版本，结果要和
+    /// `selection_text().is_some()` 一致。
+    fn has_selection(&self) -> bool {
+        self.selection_text().is_some()
+    }
     fn hit_test(&self, point: ViewPoint) -> HitInfo;
 
     /// 应答 `TermEvent::ClipboardLoad`。

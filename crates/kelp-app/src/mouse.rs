@@ -167,7 +167,29 @@ pub struct Pointer {
 
 impl Pointer {
     /// 按下。`has_selection`：现在有没有选区（Shift+点击要扩展它）。
+    ///
+    /// 上报手势里还有键按着、这次按下却不再上报（程序关掉了鼠标上报，或者按着 Shift）时，
+    /// 先给那些键补发 Release，免得被新手势覆盖、程序永远等不到松开。
     pub fn press(
+        &mut self,
+        button: MouseButton,
+        at: ViewPoint,
+        mods: Modifiers,
+        modes: &Modes,
+        has_selection: bool,
+        now: Instant,
+    ) -> Vec<Out> {
+        let reporting = modes.mouse != MouseTracking::Off && !mods.contains(Modifiers::SHIFT);
+        let mut outs = if !reporting && matches!(self.gesture, Some(Gesture::Report(_))) {
+            self.cancel()
+        } else {
+            Vec::new()
+        };
+        outs.extend(self.press_inner(button, at, mods, modes, has_selection, now));
+        outs
+    }
+
+    fn press_inner(
         &mut self,
         button: MouseButton,
         at: ViewPoint,
@@ -290,6 +312,11 @@ impl Pointer {
     /// 最近一次按下或移动所在的格子（指针已经离开窗口时，松开就报在这里）。
     pub fn last_point(&self) -> Option<ViewPoint> {
         self.last_point
+    }
+
+    /// 没有进行中的手势（没在拖选区、没有键在上报中按着）。
+    pub fn idle(&self) -> bool {
+        self.gesture.is_none()
     }
 
     /// 正在拖选区（已经开始），自动滚动只在这时有意义。
@@ -615,6 +642,36 @@ mod tests {
             "already released"
         );
         assert_eq!(ptr.last_point(), Some(p(2, 2)));
+    }
+
+    /// 复查发现：上报中还按着键时程序关掉了鼠标上报，下一次按下覆盖了手势，那些键收不到
+    /// Release。
+    #[test]
+    fn held_reported_buttons_are_released_before_a_non_reporting_press() {
+        let mut ptr = Pointer::default();
+        let t = Instant::now();
+        let reporting = Modes {
+            mouse: MouseTracking::Drag,
+            ..Modes::default()
+        };
+        let none = Modifiers::empty();
+        ptr.press(MouseButton::Right, p(1, 1), none, &reporting, false, t);
+        // 程序关掉了上报，用户又按了左键：先补 Right 的 Release，再开始选区。
+        assert_eq!(
+            ptr.press(
+                MouseButton::Left,
+                p(1, 2),
+                none,
+                &Modes::default(),
+                false,
+                t
+            ),
+            [
+                Out::Report(MouseEventKind::Release(MouseButton::Right)),
+                select(SelectOp::Clear)
+            ]
+        );
+        assert!(ptr.release(MouseButton::Right).is_empty());
     }
 
     #[test]

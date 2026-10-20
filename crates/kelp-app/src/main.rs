@@ -1,5 +1,6 @@
 mod app;
 mod chrome;
+mod closing;
 mod commands;
 mod config;
 #[cfg(test)]
@@ -11,10 +12,13 @@ mod pane;
 mod probe;
 mod reload;
 mod sanitize;
+mod scrollbar;
 mod status;
 mod tabbar;
 mod tabdrag;
 mod tabs;
+#[cfg(test)]
+mod test_util;
 mod themes;
 
 use winit::event_loop::EventLoop;

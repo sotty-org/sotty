@@ -406,3 +406,63 @@ fn mouse_focus_and_paste_follow_modes() {
     t.encode_paste("x\x1b[201~y", &mut out);
     assert_eq!(out, b"\x1b[200~x[201~y\x1b[201~");
 }
+
+/// 复查发现：视口不在底部时 Lines(i32::MAX) 在 debug 构建下让 alacritty 的加法溢出 panic；
+/// Pages(i32::MAX) 会逐页循环二十多亿次。现在都夹到 history 以内。
+#[test]
+fn huge_viewport_scrolls_are_clamped() {
+    let mut t = term(10, 4);
+    for i in 0..30 {
+        feed(&mut t, &format!("line {i}\r\n"));
+    }
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    let history = snap.viewport.history;
+    assert!(history > 20, "{history}");
+    t.scroll_viewport(ViewportScroll::Lines(3));
+    t.scroll_viewport(ViewportScroll::Lines(i32::MAX));
+    t.snapshot(&mut snap);
+    assert_eq!(snap.viewport.display_offset, history);
+    t.scroll_viewport(ViewportScroll::Lines(i32::MIN));
+    t.snapshot(&mut snap);
+    assert_eq!(snap.viewport.display_offset, 0);
+    let started = Instant::now();
+    t.scroll_viewport(ViewportScroll::Pages(i32::MAX));
+    t.scroll_viewport(ViewportScroll::Pages(i32::MIN));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    t.snapshot(&mut snap);
+    assert_eq!(snap.viewport.display_offset, 0);
+}
+
+/// has_selection 不拼字符串，但结果要和 selection_text().is_some() 一致：没有选区、只按下
+/// 没拖（空选区）、拖出选区、清掉，各个阶段都对。
+#[test]
+fn has_selection_agrees_with_selection_text() {
+    let mut t = term(20, 3);
+    feed(&mut t, "hello world");
+    let agree = |t: &AlacrittyTerminal| {
+        assert_eq!(t.has_selection(), t.selection_text().is_some());
+        t.has_selection()
+    };
+    assert!(!agree(&t));
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 0, col: 0 },
+        kind: SelectionKind::Char,
+    });
+    agree(&t);
+    t.select(SelectOp::Update {
+        point: ViewPoint { row: 0, col: 4 },
+    });
+    assert!(agree(&t));
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 0, col: 7 },
+        kind: SelectionKind::Word,
+    });
+    assert!(agree(&t));
+    t.select(SelectOp::Clear);
+    assert!(!agree(&t));
+}

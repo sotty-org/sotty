@@ -121,7 +121,7 @@ fn paste_prompt(risk: kelp_core::PasteRisk) -> (&'static str, &'static str) {
         ),
         kelp_core::PasteRisk::ControlCharacters => (
             "Paste text with control characters?",
-            "The text contains characters a program could treat as commands.",
+            "The text contains characters a program could treat as commands or that change how it looks.",
         ),
     }
 }
@@ -218,6 +218,8 @@ struct WindowState {
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
     status_ui: UiList,
     status: Option<(Option<String>, Rect, UiColors)>,
+    /// 浮层滚动条的绘制命令（每帧按状态重建，命令只有一两条）。
+    scroll_ui: UiList,
 }
 
 pub struct App {
@@ -258,6 +260,10 @@ pub struct App {
     mouse: crate::mouse::Pointer,
     /// 拖选区到网格外时，下一次自动滚动的时间。
     autoscroll_at: Option<Instant>,
+    /// 浮层滚动条的显示状态（悬停、拖动、滚动后显示到什么时候）。
+    scrollbar: crate::scrollbar::Scrollbar,
+    /// 上一帧画的是哪个 tab、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
+    scroll_seen: Option<(TabId, usize)>,
     /// 在等确认的那次粘贴，和给下一次编的号。
     pending_paste: Option<PendingPaste>,
     next_paste_id: u64,
@@ -295,7 +301,7 @@ impl CommandState for MenuState {
         // 同步时正借着（理论上不会和菜单回调重叠）就当作有，宁可多一次空操作，也不让 Cmd+C 变灰。
         self.active_core.try_borrow().map_or(true, |core| {
             core.as_ref()
-                .is_some_and(|core| core.lock().selection_text().is_some())
+                .is_some_and(|core| core.lock().has_selection())
         })
     }
 }
@@ -307,7 +313,7 @@ impl CommandState for App {
 
     fn has_selection(&self) -> bool {
         self.active_pane()
-            .is_some_and(|p| p.core().lock().selection_text().is_some())
+            .is_some_and(|p| p.core().lock().has_selection())
     }
 }
 
@@ -344,6 +350,8 @@ impl App {
             pixel_scroll: Default::default(),
             mouse: Default::default(),
             autoscroll_at: None,
+            scrollbar: Default::default(),
+            scroll_seen: None,
             pending_paste: None,
             next_paste_id: 0,
             tokens: Tokens::default(),
@@ -408,6 +416,7 @@ impl App {
         let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
+        let scroll_ui = UiList::new(renderer.text_measurer());
         self.report_config_problems(&window, renderer.missing_fonts());
 
         info!(
@@ -434,6 +443,7 @@ impl App {
             tooltip: None,
             status_ui,
             status: None,
+            scroll_ui,
         });
         Ok(())
     }
@@ -636,6 +646,7 @@ impl App {
             self.agent_wake_at,
             self.autoscroll_at,
             self.reload_debounce.due(),
+            self.scrollbar.hide_at(),
         ]
         .into_iter()
         .flatten()
@@ -808,7 +819,9 @@ impl App {
         match action {
             Action::NewTab => self.open_tab(event_loop),
             Action::CloseTab => {
-                if let Some(id) = previous {
+                if let Some(id) = previous
+                    && self.confirm_close_tab(id)
+                {
                     self.close_tab(event_loop, id);
                 }
             }
@@ -828,7 +841,11 @@ impl App {
                 self.tabs.cycle(-1);
                 self.tab_switched(previous);
             }
-            Action::Quit => event_loop.exit(),
+            Action::Quit => {
+                if self.confirm_quit() {
+                    event_loop.exit();
+                }
+            }
             Action::Copy => self.copy_selection(),
             Action::Paste => {
                 // 菜单先于输入法拿到 Cmd+V。不先丢掉组字的话，粘贴的内容会插在组字前面
@@ -1325,12 +1342,40 @@ impl App {
             w.status = Some(status);
         }
 
+        let colors = w.renderer.theme().ui.clone();
+        let now = Instant::now();
+        let active = self.tabs.active();
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
         if let Some(pane) = pane.as_deref_mut() {
             pane.draw(&mut frame, w.chrome.grid);
         }
+        // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
+        let scrollbar = pane.as_deref().and_then(|pane| {
+            let viewport = pane.snapshot.viewport;
+            let seen = active.map(|tab| (tab, viewport.display_offset));
+            if let (Some((tab, before)), Some((now_tab, offset))) = (self.scroll_seen, seen)
+                && tab == now_tab
+                && before != offset
+            {
+                self.scrollbar.scrolled(now);
+            }
+            self.scroll_seen = seen;
+            self.scrollbar
+                .visible(now)
+                .then(|| {
+                    crate::scrollbar::geometry(
+                        grid_rect,
+                        viewport,
+                        pane.snapshot.rows_count,
+                        self.scrollbar.thick(),
+                    )
+                })
+                .flatten()
+        });
+        crate::scrollbar::build(&mut w.scroll_ui, scrollbar, self.scrollbar.thick(), &colors);
         // 画在网格之上。
+        frame.ui(&mut w.scroll_ui);
         frame.ui(&mut w.status_ui);
         let outcome = frame.present();
         if let FrameOutcome::Skipped(reason) = outcome {
@@ -1468,8 +1513,13 @@ impl App {
         let in_bar = self.in_chrome(pos);
         let link = if in_bar { None } else { self.link_under(pos) };
         self.set_hover(link);
+        // 从滚动条热区直接移到 tab 栏、标题条、侧栏：悬停状态只在 grid_move 里更新，这里要
+        // 清掉，否则滚动条一直是粗的。
+        if in_bar && self.scrollbar.drag.is_none() && std::mem::take(&mut self.scrollbar.hover) {
+            self.redraw();
+        }
         // 正在拖选区时，指针跑到 tab 栏上也要跟着（往上自动滚动）。
-        if !in_bar || self.mouse.selecting() {
+        if !in_bar || self.mouse.selecting() || self.scrollbar.drag.is_some() {
             self.grid_move(pos);
         }
     }
@@ -1772,6 +1822,9 @@ impl App {
         if self.in_chrome(pos) {
             return;
         }
+        if button == kelp_core::MouseButton::Left && self.scrollbar_press(pos) {
+            return;
+        }
         let Some((point, pixel, _, _)) = self.grid_point(pos) else {
             return;
         };
@@ -1788,6 +1841,10 @@ impl App {
     }
 
     fn grid_release(&mut self, button: kelp_core::MouseButton) {
+        if self.scrollbar.drag.take().is_some() {
+            self.redraw();
+            return;
+        }
         let outs = self.mouse.release(button);
         self.autoscroll_at = None;
         // 先 CursorLeft 再松开时没有指针位置：报在最后按下或移动到的格子上。
@@ -1798,6 +1855,95 @@ impl App {
         if let Some((point, pixel)) = at {
             self.apply_mouse(&outs, point, pixel);
         }
+    }
+
+    /// 活动 pane 的网格区域（逻辑 pt）、指针的逻辑坐标、视口和行数：滚动条要的输入。
+    ///
+    /// 右边缘这时不归滚动条时（见 `scrollbar::claims`：程序开着鼠标上报，滚动条又不是因为
+    /// 刚滚动过而显示着）返回 None。
+    fn scrollbar_input(
+        &self,
+        pos: (f64, f64),
+    ) -> Option<(Rect, (f32, f32), kelp_core::Viewport, u16)> {
+        let w = self.window.as_ref()?;
+        let pane = self.active_pane()?;
+        let reporting = pane.core().lock().modes().mouse != kelp_core::MouseTracking::Off;
+        if !crate::scrollbar::claims(reporting, self.scrollbar.scrolling(Instant::now())) {
+            return None;
+        }
+        Some((
+            w.chrome.grid,
+            Self::logical(w, pos),
+            pane.snapshot.viewport,
+            pane.snapshot.rows_count,
+        ))
+    }
+
+    /// 在滚动条上按下：按在滑块上开始拖，按在轨道上翻一页。按在滚动条上的不开始选区、
+    /// 也不上报给程序（返回 true 表示这次按下归滚动条）。
+    fn scrollbar_press(&mut self, pos: (f64, f64)) -> bool {
+        let Some((area, (x, y), viewport, rows)) = self.scrollbar_input(pos) else {
+            return false;
+        };
+        let Some(hit) = crate::scrollbar::hit(area, viewport, rows, x, y) else {
+            return false;
+        };
+        match crate::scrollbar::page(hit) {
+            Some(scroll) => {
+                if let Some(pane) = self.active_pane() {
+                    pane.core().lock().scroll_viewport(scroll);
+                }
+                self.scrollbar.scrolled(Instant::now());
+            }
+            None => {
+                if let crate::scrollbar::Hit::Thumb { grab } = hit {
+                    self.scrollbar.drag = Some(grab);
+                }
+            }
+        }
+        self.redraw();
+        true
+    }
+
+    /// 指针移动：拖着滑块时滚视口；否则更新"指针在滚动条热区里"（显示、变粗）。返回 true
+    /// 表示这次移动归滚动条，不交给选区和上报。
+    fn scrollbar_move(&mut self, pos: (f64, f64)) -> bool {
+        if let Some(grab) = self.scrollbar.drag {
+            let Some(tab) = self.tabs.active() else {
+                return true;
+            };
+            let Some(w) = self.window.as_ref() else {
+                return true;
+            };
+            let area = w.chrome.grid;
+            let (_, y) = Self::logical(w, pos);
+            let Some(pane) = self.panes.get_mut(&tab) else {
+                return true;
+            };
+            // 快照只在画的时候刷新；两帧之间可能来好几次移动，按最新的视口算差值。
+            let snap = pane.refresh_snapshot();
+            let (viewport, rows) = (snap.viewport, snap.rows_count);
+            let lines = crate::scrollbar::drag_lines(area, viewport, rows, grab, y);
+            if lines != 0 {
+                pane.core()
+                    .lock()
+                    .scroll_viewport(ViewportScroll::Lines(lines));
+                self.redraw();
+            }
+            return true;
+        }
+        // 有手势在进行（拖选区、给程序上报的拖动）时，移动归手势，热区不算悬停。
+        let hover = self.mouse.idle()
+            && self
+                .scrollbar_input(pos)
+                .is_some_and(|(area, (x, y), viewport, rows)| {
+                    viewport.history > 0 && rows > 0 && crate::scrollbar::in_hot_zone(area, x, y)
+                });
+        if hover != self.scrollbar.hover {
+            self.scrollbar.hover = hover;
+            self.redraw();
+        }
+        hover
     }
 
     /// `mouse::Pointer` 记下的最后一个格子，和它左上角相对网格的物理像素。
@@ -1815,6 +1961,7 @@ impl App {
     /// 补发还按着的键的 Release（`tab` 是 None 时那个 pane 已经不在了，不用发）。
     fn end_mouse_gesture(&mut self, tab: Option<TabId>) {
         self.autoscroll_at = None;
+        self.scrollbar.drag = None;
         let outs = self.mouse.cancel();
         if outs.is_empty() {
             return;
@@ -1830,6 +1977,9 @@ impl App {
 
     /// 指针移动（在网格上，或者正拖着选区出了网格）。
     fn grid_move(&mut self, pos: (f64, f64)) {
+        if self.scrollbar_move(pos) {
+            return;
+        }
         let Some((point, pixel, y, height)) = self.grid_point(pos) else {
             return;
         };
@@ -1913,7 +2063,9 @@ impl App {
             Some(Hit::Close(i)) => self.tabs.get(i),
             _ => None,
         };
-        if let Some(id) = close_on_release(self.pressed_close.take(), released) {
+        if let Some(id) = close_on_release(self.pressed_close.take(), released)
+            && self.confirm_close_tab(id)
+        {
             self.close_tab(event_loop, id);
         }
     }
@@ -1940,6 +2092,25 @@ impl App {
             self.hover(pos);
         }
         self.redraw();
+    }
+
+    /// 关 tab 之前：里面还有任务在跑（前台不是 shell）就先问，用户选了 Close 才关。
+    /// shell 空闲、子进程已经退出时直接关。
+    fn confirm_close_tab(&self, id: TabId) -> bool {
+        let Some(name) = self.panes.get(&id).and_then(Pane::running_process) else {
+            return true;
+        };
+        let (title, body) = crate::closing::close_tab_prompt(&name);
+        confirm_modal(title, &body, "Close")
+    }
+
+    /// 退出（Cmd+Q、关窗口）之前：有 tab 里还有任务在跑就先问。
+    fn confirm_quit(&self) -> bool {
+        let busy = self.panes.values().filter(|p| p.is_running()).count();
+        let Some((title, body)) = crate::closing::quit_prompt(busy) else {
+            return true;
+        };
+        confirm_modal(title, &body, "Quit")
     }
 
     /// 失败帧的定时重试到点了就清掉它并请求一帧。
@@ -2067,6 +2238,10 @@ impl ApplicationHandler<UserEvent> for App {
         if self.autoscroll_at.is_some_and(|t| t <= now) {
             self.autoscroll(now);
         }
+        // 滚动停下一秒：藏起滚动条（重画一次，之后不再定时）。
+        if self.scrollbar.expire(now) {
+            self.redraw();
+        }
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
         if self.reload_debounce.take_due(now) {
             self.reload_config(false);
@@ -2112,7 +2287,12 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            // v1 只有一个窗口：关窗口就是退出。
+            WindowEvent::CloseRequested => {
+                if self.confirm_quit() {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::Focused(focused) => {
                 // 失焦期间松开的键收不到事件。给每个还按着的键补发一次松开，否则开了 kitty
                 // 事件上报的程序（按 Cmd+Tab 切走时）会一直以为 Super 还按着。
@@ -2165,6 +2345,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorLeft { .. } => {
                 self.pointer = None;
                 self.set_hover(None);
+                if std::mem::take(&mut self.scrollbar.hover) {
+                    self.redraw();
+                }
                 if let Some(w) = &mut self.window
                     && w.tab_hover.take().is_some()
                 {
@@ -2368,6 +2551,20 @@ fn show_notice(window: &Window, detail: &str) {
 const MAX_SHOWN_PROBLEMS: usize = 8;
 /// Cmd+= / Cmd+- 每次改多少 pt。
 const FONT_SIZE_STEP: f32 = 1.0;
+
+/// 模态确认框（kelp_platform::confirm）：Cancel 由 Esc 触发，回车不会确认。别的平台还没有
+/// 原生确认框，直接放行，和以前的行为一样。
+fn confirm_modal(title: &str, body: &str, confirm_label: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        kelp_platform::confirm(title, body, confirm_label, "Cancel")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, body, confirm_label);
+        true
+    }
+}
 
 /// winit 的鼠标键 → 内核的。别的键（多出来的侧键）不处理。
 fn core_button(button: MouseButton) -> Option<kelp_core::MouseButton> {
@@ -3109,7 +3306,7 @@ mod tests {
             paste_prompt(PasteRisk::ControlCharacters),
             (
                 "Paste text with control characters?",
-                "The text contains characters a program could treat as commands."
+                "The text contains characters a program could treat as commands or that change how it looks."
             )
         );
     }

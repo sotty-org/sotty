@@ -929,6 +929,13 @@ mod tests {
 
     #[test]
     fn sidebar_renders_offscreen() {
+        crate::test_util::with_deadline(
+            crate::test_util::GPU_DEADLINE,
+            sidebar_renders_offscreen_body,
+        );
+    }
+
+    fn sidebar_renders_offscreen_body() {
         use std::sync::Arc;
 
         use kelp_render::{FrameOutcome, GpuContext, Renderer};
@@ -1000,6 +1007,13 @@ mod tests {
     /// 离屏画一次 tab 栏（不开窗口），检查活动 tab 的底色、栏的底色，以及状态图标真的画出来了。
     #[test]
     fn tab_bar_renders_offscreen() {
+        crate::test_util::with_deadline(
+            crate::test_util::GPU_DEADLINE,
+            tab_bar_renders_offscreen_body,
+        );
+    }
+
+    fn tab_bar_renders_offscreen_body() {
         use std::sync::Arc;
 
         use kelp_render::{FrameOutcome, GpuContext, Renderer};
@@ -1090,6 +1104,13 @@ mod tests {
     /// 可能已经过去了。
     #[test]
     fn working_spinner_keeps_advancing_for_seconds() {
+        crate::test_util::with_deadline(
+            crate::test_util::GPU_DEADLINE,
+            working_spinner_keeps_advancing_for_seconds_body,
+        );
+    }
+
+    fn working_spinner_keeps_advancing_for_seconds_body() {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
