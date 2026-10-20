@@ -25,6 +25,8 @@ const PAD_X: f32 = 10.0;
 const ICON: f32 = 12.0;
 const CLOSE: f32 = 16.0;
 const GAP: f32 = 6.0;
+/// bypass 标记和关闭按钮方框之间的距离。× 的悬停方框比图标大，用 `GAP` 会显得挤。
+const BADGE_GAP: f32 = 8.0;
 const TITLE_PT: f32 = 12.0;
 /// 竖排时一行的高度。
 pub const ROW_HEIGHT: f32 = 30.0;
@@ -227,14 +229,14 @@ fn tab_rects(tab: Rect) -> TabRects {
     let mid = tab.y + tab.h / 2.0;
     let icon = Rect::new(tab.x + PAD_X, mid - ICON / 2.0, ICON, ICON);
     let close = Rect::new(
-        tab.x + tab.w - PAD_X - CLOSE + 4.0,
+        tab.x + tab.w - PAD_X - CLOSE,
         mid - CLOSE / 2.0,
         CLOSE,
         CLOSE,
     );
     let title_x = icon.x + ICON + GAP;
     let title = Rect::new(title_x, tab.y, (close.x - GAP - title_x).max(0.0), tab.h);
-    let badge = Rect::new(close.x - GAP - ICON, mid - ICON / 2.0, ICON, ICON);
+    let badge = Rect::new(close.x - BADGE_GAP - ICON, mid - ICON / 2.0, ICON, ICON);
     TabRects {
         tab,
         icon,
@@ -1046,5 +1048,16 @@ mod tests {
             display_title(&"x".repeat(1000)).chars().count(),
             MAX_TITLE_CHARS
         );
+    }
+
+    #[test]
+    fn close_button_mirrors_the_status_icon() {
+        let r = tab_rects(Rect::new(100.0, 0.0, 200.0, 32.0));
+        // × 的方框离 tab 右缘和状态图标离左缘一样远。
+        assert_eq!(
+            r.tab.x + r.tab.w - (r.close.x + r.close.w),
+            r.icon.x - r.tab.x
+        );
+        assert_eq!(r.close.x - (r.badge.x + r.badge.w), BADGE_GAP);
     }
 }
