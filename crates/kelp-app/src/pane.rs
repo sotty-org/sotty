@@ -459,10 +459,6 @@ impl Pane {
     }
 
     /// 用户给 tab 起名字（Rename tab）；`None` 或者清理后为空，就恢复程序设的标题。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
-    )]
     pub fn set_custom_title(&mut self, name: Option<&str>) {
         self.custom_title = name
             .map(crate::tabbar::display_title)
@@ -471,10 +467,6 @@ impl Pane {
     }
 
     /// 用户起的名字（Rename 对话框里预填它）。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
-    )]
     pub fn custom_title(&self) -> Option<&str> {
         self.custom_title.as_deref()
     }
@@ -488,10 +480,6 @@ impl Pane {
     }
 
     /// 程序用 OSC 7 报告的当前目录（kelp-vt 已经解码成绝对路径；不支持的后端没有）。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
-    )]
     pub fn cwd(&self) -> Option<PathBuf> {
         self.core
             .lock()

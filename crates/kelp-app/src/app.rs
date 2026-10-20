@@ -38,6 +38,7 @@ use kelp_render::{
 use crate::chrome::{self, Chrome, ChromeInput, TabPlacement};
 use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config, ThemeSpec, WindowConfig};
+use crate::context_menu::{self, Facts, Item};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
 use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
@@ -95,6 +96,14 @@ pub enum UserEvent {
     PasteDecision {
         id: u64,
         paste: bool,
+    },
+    /// 右键菜单的项被选中（编号见 `context_menu`），作用在弹菜单时记下的
+    /// [`ContextTarget`] 上。
+    ContextCommand(kelp_platform::CommandId),
+    /// Rename tab 的 sheet 点了 Rename。空字符串表示恢复程序设的标题。
+    RenameTab {
+        tab: TabId,
+        name: String,
     },
     /// 系统要退出（Dock 的 Quit、关机、注销），等 app 答复（kelp-shell.md §7）。
     TerminateRequested,
@@ -258,6 +267,10 @@ pub struct App {
     pointer: Option<(f64, f64)>,
     /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
     pressed_close: Option<TabId>,
+    /// 上一次在 tab 上按下：同一个 tab 上的连击（双击）是重命名。
+    last_tab_press: Option<(TabId, Instant)>,
+    /// 最近一次弹出的右键菜单是在哪里点的。菜单关掉之后才发出选中的项，那时用它。
+    context_target: Option<ContextTarget>,
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
     /// 确认那个位置上还是同一个 tab（期间可能有 tab 退出关掉了）。
     tab_drag: Option<(TabDrag, TabId)>,
@@ -365,6 +378,8 @@ impl App {
             held_keys: HeldKeys::default(),
             pointer: None,
             pressed_close: None,
+            last_tab_press: None,
+            context_target: None,
             tab_drag: None,
             ime_suppressed: false,
             clipboard: None,
@@ -600,7 +615,6 @@ impl App {
 
     /// Duplicate tab：在 `id` 右边开一个新 tab，工作目录用它最近一次 OSC 7 报告的目录；
     /// 没报告过（或者那个目录已经没了）就用主目录。新 tab 成为活动 tab。
-    #[expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")]
     fn duplicate_tab(&mut self, event_loop: &ActiveEventLoop, id: TabId) {
         let cwd = duplicate_cwd(
             self.panes.get(&id).and_then(Pane::cwd),
@@ -610,7 +624,6 @@ impl App {
     }
 
     /// Rename tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
-    #[expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")]
     fn rename_tab(&mut self, id: TabId, name: Option<&str>) {
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.set_custom_title(name);
@@ -621,7 +634,6 @@ impl App {
 
     /// Close other tabs / Close tabs to the right（below）：要关的 tab 里有任务在跑时合成
     /// 一次确认（不逐个问），然后逐个关。`ids` 来自 TabList::others / after。
-    #[expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")]
     fn close_tabs(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -2055,11 +2067,28 @@ impl App {
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         let Some(pos) = self.pointer else { return };
         if self.in_chrome(pos) {
+            // macOS 的惯例：Ctrl+点击等于右键。
+            if self.modifiers.state().control_key() && self.tab_context_menu(pos) {
+                return;
+            }
             let previous = self.tabs.active();
             match self.tab_bar_hit(pos) {
                 Some(Hit::Tab(i)) => {
+                    let now = Instant::now();
+                    let id = self.tabs.get(i);
+                    let double = self.last_tab_press.is_some_and(|(tab, at)| {
+                        Some(tab) == id && now.duration_since(at) <= crate::mouse::multi_click()
+                    });
+                    // 三击不算第二次双击。
+                    self.last_tab_press = if double { None } else { id.map(|t| (t, now)) };
                     self.tabs.select_index(i);
                     self.tab_switched(previous);
+                    if double {
+                        if let Some(id) = id {
+                            self.ask_rename(id);
+                        }
+                        return;
+                    }
                     // 按下就切换；同时记下来，移动过了阈值就是拖动排序。
                     if let (Some(w), Some(id)) = (&self.window, self.tabs.get(i)) {
                         let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
@@ -2108,6 +2137,9 @@ impl App {
     fn grid_press(&mut self, button: kelp_core::MouseButton) {
         let Some(pos) = self.pointer else { return };
         if self.in_chrome(pos) {
+            if button == kelp_core::MouseButton::Right {
+                self.tab_context_menu(pos);
+            }
             return;
         }
         if button == kelp_core::MouseButton::Left && self.scrollbar_press(pos) {
@@ -2122,6 +2154,12 @@ impl App {
         let modes = pane.core().lock().modes();
         let has_selection = pane.has_selection();
         let mods = keymap::modifiers(self.modifiers.state());
+        // 右键（Ctrl+左键）不进 Pointer：不清选区，菜单里的 Copy 才有东西可复制。
+        if crate::mouse::context_click(button, &modes, mods) == Some(crate::mouse::RightClick::Menu)
+            && self.grid_context_menu(pos, has_selection)
+        {
+            return;
+        }
         let outs = self
             .mouse
             .press(button, point, mods, &modes, has_selection, Instant::now());
@@ -2383,6 +2421,189 @@ impl App {
         self.redraw();
     }
 
+    /// tab 竖排在侧栏里（"to the right" 要说成 "below"）。
+    fn tabs_vertical(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|w| w.chrome.placement != TabPlacement::Top)
+    }
+
+    /// 在 tab（或它的 ×）上右键：弹 tab 菜单，不切换过去。返回 false 表示没点在 tab 上。
+    fn tab_context_menu(&mut self, pos: (f64, f64)) -> bool {
+        let Some(Hit::Tab(i) | Hit::Close(i)) = self.tab_bar_hit(pos) else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get(i) else {
+            return false;
+        };
+        let facts = Facts {
+            has_selection: false,
+            others: self.tabs.len() > 1,
+            after: !self.tabs.after(tab).is_empty(),
+        };
+        let items = context_menu::tab_menu(self.tabs_vertical());
+        self.pop_up_context_menu(ContextTarget::Tab(tab), &items, facts, pos)
+    }
+
+    /// 在终端区域右键：弹 Copy / Paste / Select all，指针下有链接时加上链接的两项。
+    fn grid_context_menu(&mut self, pos: (f64, f64), has_selection: bool) -> bool {
+        let Some(tab) = self.tabs.active() else {
+            return false;
+        };
+        let link = self.link_under(pos).map(|l| l.uri);
+        let items = context_menu::grid_menu(link.is_some());
+        let facts = Facts {
+            has_selection,
+            ..Facts::default()
+        };
+        self.pop_up_context_menu(ContextTarget::Grid { tab, link }, &items, facts, pos)
+    }
+
+    /// 在指针处弹右键菜单（`kelp_platform::pop_up_menu` 把它推到这一轮事件处理之后再弹，
+    /// 不在这里转嵌套的 run loop、也不持有内核锁）。返回 false 表示这个平台还没有右键菜单，
+    /// 这次按下照常处理。
+    fn pop_up_context_menu(
+        &mut self,
+        target: ContextTarget,
+        items: &[kelp_platform::MenuItemSpec],
+        facts: Facts,
+        pos: (f64, f64),
+    ) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &self.window
+            && let Ok(handle) = w.window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            let at = (pos.0 / w.scale, pos.1 / w.scale);
+            let proxy = self.proxy.clone();
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用；窗口活过这一轮事件处理。
+            unsafe {
+                kelp_platform::pop_up_menu(
+                    handle.ns_view,
+                    items,
+                    at,
+                    move |id| {
+                        let _ = proxy.send_event(UserEvent::ContextCommand(id));
+                    },
+                    move |id| {
+                        context_menu::item(id).is_some_and(|i| context_menu::enabled(i, facts))
+                    },
+                )
+            };
+            self.context_target = Some(target);
+            // 菜单接管鼠标，正在进行的手势收不到松开了：现在就结束。
+            self.end_mouse_gesture(self.tabs.active());
+            self.tab_drag = None;
+            self.pressed_close = None;
+            self.redraw();
+            return true;
+        }
+        let _ = (target, items, facts, pos);
+        false
+    }
+
+    /// 右键菜单的项被选中。被点的 tab 已经关掉了（菜单开着时程序退出）就什么也不做。
+    fn context_command(&mut self, event_loop: &ActiveEventLoop, id: kelp_platform::CommandId) {
+        let (Some(item), Some(target)) = (context_menu::item(id), self.context_target.take())
+        else {
+            return;
+        };
+        debug!("context menu {item:?}");
+        match target {
+            ContextTarget::Tab(tab) => {
+                if !self.tabs.iter().any(|t| t == tab) {
+                    return;
+                }
+                match item {
+                    Item::NewTab => self.open_tab_in(event_loop, Some(tab), None),
+                    Item::DuplicateTab => self.duplicate_tab(event_loop, tab),
+                    Item::RenameTab => self.ask_rename(tab),
+                    Item::CloseTab => {
+                        if self.confirm_close_tab(tab) {
+                            self.close_tab(event_loop, tab);
+                        }
+                    }
+                    Item::CloseOtherTabs => {
+                        let ids = self.tabs.others(tab);
+                        self.close_tabs(event_loop, ids, crate::closing::CloseMany::Others);
+                    }
+                    Item::CloseTabsAfter => {
+                        let ids = self.tabs.after(tab);
+                        let kind = if self.tabs_vertical() {
+                            crate::closing::CloseMany::Below
+                        } else {
+                            crate::closing::CloseMany::ToTheRight
+                        };
+                        self.close_tabs(event_loop, ids, kind);
+                    }
+                    _ => {}
+                }
+            }
+            ContextTarget::Grid { tab, link } => {
+                if self.tabs.active() != Some(tab) {
+                    return;
+                }
+                match (item, link) {
+                    (Item::Copy, _) => self.perform(event_loop, Action::Copy),
+                    (Item::Paste, _) => self.perform(event_loop, Action::Paste),
+                    (Item::SelectAll, _) => self.perform(event_loop, Action::SelectAll),
+                    (Item::OpenLink, Some(uri)) => open_link(&uri),
+                    (Item::CopyLink, Some(uri)) => {
+                        if let Some(clipboard) = self.clipboard()
+                            && let Err(err) = clipboard.set_text(uri.to_string())
+                        {
+                            warn!("copy failed: {err}");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Rename tab…：挂一个带输入框的 sheet，预填现在显示的标题。点了 Rename 由
+    /// [`UserEvent::RenameTab`] 回来改名。
+    fn ask_rename(&self, tab: TabId) {
+        let Some(pane) = self.panes.get(&tab) else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &self.window
+            && let Ok(handle) = w.window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            let proxy = self.proxy.clone();
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe {
+                kelp_platform::text_sheet(
+                    handle.ns_view,
+                    "Rename tab",
+                    "Leave it empty to use the title the program sets.",
+                    &pane.title,
+                    "Rename",
+                    "Cancel",
+                    move |name| {
+                        if let Some(name) = name {
+                            let _ = proxy.send_event(UserEvent::RenameTab { tab, name });
+                        }
+                    },
+                )
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = pane;
+    }
+
+    fn renamed(&mut self, tab: TabId, name: &str) {
+        let Some(pane) = self.panes.get(&tab) else {
+            return;
+        };
+        if keeps_program_title(pane.custom_title(), &pane.title, name) {
+            return;
+        }
+        self.rename_tab(tab, Some(name));
+    }
+
     /// 关 tab 之前：里面还有任务在跑（前台不是 shell）就先问，用户选了 Close 才关。
     /// shell 空闲、子进程已经退出时直接关。
     fn confirm_close_tab(&self, id: TabId) -> bool {
@@ -2549,6 +2770,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::PasteDecision { id, paste } => self.paste_decided(id, paste),
+            UserEvent::ContextCommand(id) => self.context_command(event_loop, id),
+            UserEvent::RenameTab { tab, name } => self.renamed(tab, &name),
             UserEvent::SessionList(reply) => {
                 let _ = reply.send(self.session_list());
             }
@@ -2956,6 +3179,22 @@ fn confirm_modal(title: &str, body: &str, confirm_label: &str) -> bool {
         let _ = (title, body, confirm_label);
         true
     }
+}
+
+/// 右键菜单是在哪里弹的（菜单项要作用在它上面，不一定是活动 tab）。
+#[derive(Clone, Debug)]
+enum ContextTarget {
+    Tab(TabId),
+    /// 终端区域；`link` 是右键时指针下的链接。
+    Grid {
+        tab: TabId,
+        link: Option<Arc<str>>,
+    },
+}
+
+/// Rename 的 sheet 原样确认了程序设的标题：不算起名字，否则之后程序再改标题就不跟着变了。
+fn keeps_program_title(custom: Option<&str>, shown: &str, name: &str) -> bool {
+    custom.is_none() && name == shown
 }
 
 /// winit 的鼠标键 → 内核的。别的键（多出来的侧键）不处理。
@@ -3710,6 +3949,15 @@ mod tests {
             detail.starts_with("Fallback font not found: No Such Symbols"),
             "{detail}"
         );
+    }
+
+    #[test]
+    fn confirming_the_program_title_unchanged_is_not_a_rename() {
+        assert!(keeps_program_title(None, "vim", "vim"));
+        assert!(!keeps_program_title(None, "vim", "editor"));
+        assert!(!keeps_program_title(None, "vim", ""));
+        // 已经起过名字：原样确认就是保留这个名字，清空才恢复。
+        assert!(!keeps_program_title(Some("editor"), "editor", "editor"));
     }
 
     #[test]

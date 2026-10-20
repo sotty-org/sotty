@@ -471,6 +471,11 @@ pub fn id(action: Action) -> &'static str {
     command(action).map_or("unknown", |c| c.id)
 }
 
+/// 菜单上显示的 macOS 快捷键（右键菜单里和菜单栏做同一件事的项也显示它）。
+pub fn mac_shortcut(action: Action) -> Option<KeyEquivalent> {
+    command(action)?.mac.first().and_then(key_equivalent)
+}
+
 /// 按住快捷键不放产生的自动重复要不要执行（看表里的 `repeat`）。键盘和菜单两条路径都用它。
 pub fn runs_on(action: Action, repeat: bool) -> bool {
     !repeat || command(action).is_some_and(|c| c.repeat)

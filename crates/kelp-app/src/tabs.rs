@@ -112,7 +112,6 @@ impl TabList {
     }
 
     /// 除了 `keep` 以外的所有 tab，按顺序（右键菜单的 Close other tabs）。
-    #[cfg_attr(not(test), expect(dead_code, reason = "右键菜单（kelp-22）接上后调用"))]
     pub fn others(&self, keep: TabId) -> Vec<TabId> {
         self.order
             .iter()
@@ -122,10 +121,6 @@ impl TabList {
     }
 
     /// `id` 右边的所有 tab，按顺序（Close tabs to the right）。`id` 不在列表里时为空。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
-    )]
     pub fn after(&self, id: TabId) -> Vec<TabId> {
         self.index_of(id)
             .map_or_else(Vec::new, |idx| self.order[idx + 1..].to_vec())

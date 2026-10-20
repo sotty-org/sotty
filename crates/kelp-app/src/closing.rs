@@ -78,10 +78,6 @@ pub fn close_tab_prompt(name: &str) -> (&'static str, String) {
 
 /// tab 右键菜单里一次关好几个 tab 的命令。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
-)]
 pub enum CloseMany {
     Others,
     ToTheRight,
@@ -91,10 +87,6 @@ pub enum CloseMany {
 
 /// 一次关好几个 tab 的确认：要关的 tab 里有 `busy_tabs` 个有任务在跑。合成一次问，不逐个
 /// 弹；一个都没有就不用问。
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
-)]
 pub fn close_many_prompt(kind: CloseMany, busy_tabs: usize) -> Option<(&'static str, String)> {
     let title = match kind {
         CloseMany::Others => "Close other tabs?",
