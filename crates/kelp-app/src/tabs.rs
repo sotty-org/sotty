@@ -1,0 +1,140 @@
+//! Tab 列表模型：只管顺序和活动 tab，不持有 PTY 或内核。
+//!
+//! 设计草案 §4.5、§5：tab 和窗口的对应关系由 TabHost 决定，这里只是一个窗口内的有序列表。
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TabId(u64);
+
+#[derive(Debug, Default)]
+pub struct TabList {
+    order: Vec<TabId>,
+    active: usize,
+    next_id: u64,
+}
+
+impl TabList {
+    /// 在活动 tab 右边插入一个新 tab，并切过去。
+    pub fn open(&mut self) -> TabId {
+        let id = TabId(self.next_id);
+        self.next_id += 1;
+        let at = if self.order.is_empty() {
+            0
+        } else {
+            self.active + 1
+        };
+        self.order.insert(at, id);
+        self.active = at;
+        id
+    }
+
+    /// 关闭指定 tab。关掉活动 tab 时切到右边一个，没有右边就切到左边。
+    pub fn close(&mut self, id: TabId) -> bool {
+        let Some(idx) = self.index_of(id) else {
+            return false;
+        };
+        self.order.remove(idx);
+        if self.order.is_empty() {
+            self.active = 0;
+        } else if idx < self.active || self.active >= self.order.len() {
+            self.active -= 1;
+        }
+        true
+    }
+
+    /// 按 0 起的位置切换；超出范围不动。
+    pub fn select_index(&mut self, idx: usize) -> bool {
+        if idx < self.order.len() {
+            self.active = idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn select_last(&mut self) {
+        if !self.order.is_empty() {
+            self.active = self.order.len() - 1;
+        }
+    }
+
+    /// 循环切换：`delta` 为 1 是下一个，-1 是上一个。
+    pub fn cycle(&mut self, delta: isize) {
+        let len = self.order.len() as isize;
+        if len > 0 {
+            self.active = (self.active as isize + delta).rem_euclid(len) as usize;
+        }
+    }
+
+    pub fn active(&self) -> Option<TabId> {
+        self.order.get(self.active).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    fn index_of(&self, id: TabId) -> Option<usize> {
+        self.order.iter().position(|&t| t == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(n: usize) -> (TabList, Vec<TabId>) {
+        let mut tabs = TabList::default();
+        let ids = (0..n).map(|_| tabs.open()).collect();
+        (tabs, ids)
+    }
+
+    #[test]
+    fn open_inserts_right_of_active() {
+        let (mut tabs, ids) = list(3);
+        tabs.select_index(0);
+        let new = tabs.open();
+        assert_eq!(tabs.order, vec![ids[0], new, ids[1], ids[2]]);
+        assert_eq!(tabs.active(), Some(new));
+    }
+
+    #[test]
+    fn close_active_moves_right_then_left() {
+        let (mut tabs, ids) = list(3);
+        tabs.select_index(1);
+        tabs.close(ids[1]);
+        assert_eq!(tabs.active(), Some(ids[2]));
+        tabs.close(ids[2]);
+        assert_eq!(tabs.active(), Some(ids[0]));
+        tabs.close(ids[0]);
+        assert_eq!(tabs.active(), None);
+        assert!(tabs.is_empty());
+    }
+
+    #[test]
+    fn close_left_of_active_keeps_active() {
+        let (mut tabs, ids) = list(3);
+        tabs.select_index(2);
+        tabs.close(ids[0]);
+        assert_eq!(tabs.active(), Some(ids[2]));
+    }
+
+    #[test]
+    fn cycle_wraps() {
+        let (mut tabs, ids) = list(3);
+        tabs.cycle(1);
+        assert_eq!(tabs.active(), Some(ids[0]));
+        tabs.cycle(-1);
+        assert_eq!(tabs.active(), Some(ids[2]));
+    }
+
+    #[test]
+    fn select_index_out_of_range_is_noop() {
+        let (mut tabs, ids) = list(2);
+        assert!(!tabs.select_index(5));
+        assert_eq!(tabs.active(), Some(ids[1]));
+    }
+}
