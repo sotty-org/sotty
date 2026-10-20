@@ -1227,6 +1227,7 @@ dependencies = [
  "etagere",
  "kelp-core",
  "kelp-term",
+ "kelp-vt",
  "log",
  "objc2-core-foundation",
  "objc2-core-graphics",

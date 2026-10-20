@@ -18,6 +18,7 @@ unicode-width = "0.2.2"
 wgpu = "30.0.1"
 
 [dev-dependencies]
+kelp-vt = { path = "../kelp-vt" }
 kelp-term = { path = "../kelp-term", features = ["alacritty"] }
 png = "0.18.1"
 wgpu = "30.0.1"

@@ -1,4 +1,8 @@
 //! 网格：快照 → 实例。实例缓冲按固定槽位分段，脏行只重建、上传自己那几段。设计见 §5。
+//!
+//! 行槽（§5.2）：实例里只存行内的 y，屏幕上的 y 由 `row_y[槽号]` 给出。屏幕第 r 行放在槽
+//! `(r + head) % rows`。整屏滚动 n 行时只挪 `head`、重建新露出的 n 行、上传 `row_y`（每行 4 字节），
+//! 不必重建、重传整屏。
 
 use bytemuck::{Pod, Zeroable};
 use kelp_core::{
@@ -21,8 +25,16 @@ pub(crate) struct CellInstance {
     pub size: [f32; 2],
     pub uv: [u16; 2],
     pub color: [u8; 4],
-    pub kind: u16,
-    pub page: u16,
+    /// 低 8 位 kind，高 8 位图集页
+    pub kind_page: u16,
+    /// 行槽号；`ABS_SLOT` 表示 pos 已经是屏幕坐标（光标浮层）
+    pub slot: u16,
+}
+
+pub(crate) const ABS_SLOT: u16 = u16::MAX;
+
+const fn kind_page(kind: u16, page: u16) -> u16 {
+    kind | page << 8
 }
 
 pub(crate) const KIND_SOLID: u16 = 0;
@@ -47,18 +59,25 @@ fn page_bit(g: &crate::glyph::AtlasGlyph) -> u16 {
     }
 }
 
-fn glyph_instance(g: &crate::glyph::AtlasGlyph, x: f32, y: f32, color: Rgb) -> CellInstance {
+fn glyph_instance(
+    g: &crate::glyph::AtlasGlyph,
+    x: f32,
+    y: f32,
+    color: Rgb,
+    slot: u16,
+) -> CellInstance {
+    let kind = if g.kind == GlyphKind::Color {
+        KIND_COLOR
+    } else {
+        KIND_MASK
+    };
     CellInstance {
         pos: [x + g.offset[0] as f32, y + g.offset[1] as f32],
         size: [g.width as f32, g.height as f32],
         uv: [g.placement.x, g.placement.y],
         color: rgba(color),
-        kind: if g.kind == GlyphKind::Color {
-            KIND_COLOR
-        } else {
-            KIND_MASK
-        },
-        page: g.placement.page,
+        kind_page: kind_page(kind, g.placement.page),
+        slot,
     }
 }
 
@@ -208,6 +227,13 @@ pub struct PaneView {
     /// 每行实例引用的图集页（位 0–7 mask 页，8–15 彩色页）。每帧都要 touch，
     /// 否则静止不动的行所在的页会被 LRU 当成没人用而淘汰（审查 #1）
     row_pages: Vec<u16>,
+    /// 行槽环的起点：屏幕第 r 行在槽 (r + head) % rows
+    head: usize,
+    /// 每个槽的屏幕 y（物理像素），给 shader 查
+    row_y: Vec<f32>,
+    row_y_dirty: bool,
+    row_y_gpu: Option<wgpu::Buffer>,
+    row_bind: Option<wgpu::BindGroup>,
 }
 
 pub(crate) struct BuildCtx<'a, B: FontBackend> {
@@ -224,9 +250,19 @@ impl PaneView {
         self.cols * self.rows
     }
 
+    /// 屏幕第 r 行所在的槽
+    fn slot(&self, r: usize) -> usize {
+        (r + self.head) % self.rows.max(1)
+    }
+
     fn resize(&mut self, cols: usize, rows: usize) {
         self.cols = cols;
         self.rows = rows;
+        self.head = 0;
+        self.row_y = vec![0.0; rows];
+        self.row_y_dirty = true;
+        self.row_y_gpu = None;
+        self.row_bind = None;
         self.instances.clear();
         self.instances
             .resize(SEGMENTS * cols * rows + OVERLAY, CellInstance::default());
@@ -258,6 +294,42 @@ impl PaneView {
         (self.origin, self.ime_cell)
     }
 
+    /// 内容整体上移 n 行（n < 0 为下移）：挪环的起点，按行的记录跟着旋转。新露出的行由快照的
+    /// damage 标脏（`Damage::merge_scroll` 保证）。光标块、选区、预编辑是画进行实例里的，
+    /// 会跟着内容一起移走，所以把它们原来所在的行（平移之后的位置）标脏重画。
+    fn scroll(&mut self, n: i32) {
+        let rows = self.rows as i32;
+        if rows == 0 || n.abs() >= rows {
+            return;
+        }
+        let k = n.rem_euclid(rows) as usize;
+        self.head = (self.head + k) % self.rows;
+        self.dirty.rotate_left(k);
+        self.pending.rotate_left(k);
+        self.deco_gpu.rotate_left(k);
+        self.deco_new.rotate_left(k);
+        self.row_pages.rotate_left(k);
+        self.row_y_dirty = true;
+        let shifted = |r: usize| -> Option<usize> {
+            let r = r as i32 - n;
+            (0..rows).contains(&r).then_some(r as usize)
+        };
+        let mut moved = Vec::new();
+        if let Some(c) = self.cursor.take() {
+            moved.extend(shifted(c.cursor.point.row as usize));
+        }
+        for r in span_rows(self.selection.take().as_ref()) {
+            moved.extend(shifted(r));
+        }
+        if let Some(r) = self.preedit_row.take() {
+            moved.extend(shifted(r));
+            self.preedit_changed = true;
+        }
+        for r in moved {
+            self.dirty[r] = true;
+        }
+    }
+
     /// 吸收快照的变化，重建脏行的实例。调用方随后要 `snap.damage.clear()`。
     pub(crate) fn update<B: FontBackend>(
         &mut self,
@@ -269,11 +341,25 @@ impl PaneView {
         let mut full = ctx.glyphs.atlas_epoch() != self.atlas_epoch
             || ctx.generation != self.generation
             || ctx.origin != self.origin
-            || snap.damage.full
-            || snap.damage.scroll_up != 0;
+            || snap.damage.full;
         if cols != self.cols || rows != self.rows || self.instances.is_empty() {
             self.resize(cols, rows);
             full = true;
+        }
+        if !full && snap.damage.scroll_up != 0 {
+            self.scroll(snap.damage.scroll_up);
+        }
+        if full
+            || self.row_y_dirty
+            || ctx.origin != self.origin
+            || ctx.generation != self.generation
+        {
+            let ch = ctx.metrics.cell_h as f32;
+            for r in 0..rows {
+                let s = self.slot(r);
+                self.row_y[s] = ctx.origin[1] + r as f32 * ch;
+            }
+            self.row_y_dirty = true;
         }
         self.generation = ctx.generation;
         self.origin = ctx.origin;
@@ -416,14 +502,17 @@ impl PaneView {
         let n = self.n();
         let m = ctx.metrics;
         let (cw, ch) = (m.cell_w as f32, m.cell_h as f32);
-        let y = ctx.origin[1] + r as f32 * ch;
+        // 行内坐标：屏幕 y 由 row_y[槽] 给出
+        let y = 0.0;
+        let slot = self.slot(r);
+        let slot16 = slot as u16;
         let default_bg = theme.default_bg();
         let mut pending = false;
         let mut pages = 0u16;
         let had_deco = self.deco_gpu[r];
         let mut deco = [false; 2];
         for (c, cell) in row.cells.iter().enumerate().take(self.cols) {
-            let i = r * self.cols + c;
+            let i = slot * self.cols + c;
             let x = ctx.origin[0] + c as f32 * cw;
             let (mut fg, mut bg) = theme.cell(cell);
             let is_selected = selected(sel, r as u16, c as u16);
@@ -445,8 +534,8 @@ impl PaneView {
                 size: [w, h],
                 uv: [0; 2],
                 color: rgba(color),
-                kind: KIND_SOLID,
-                page: 0,
+                kind_page: kind_page(KIND_SOLID, 0),
+                slot: slot16,
             };
 
             self.instances[BG * n + i] = if bg == default_bg {
@@ -479,7 +568,7 @@ impl PaneView {
                 match ctx.glyphs.get(key) {
                     Lookup::Ready(g) => {
                         pages |= page_bit(&g);
-                        glyph_instance(&g, x, y, fg)
+                        glyph_instance(&g, x, y, fg, slot16)
                     }
                     Lookup::Empty => CellInstance::default(),
                     // 字形还在 worker 里：先画占位块（§4.2）
@@ -489,7 +578,7 @@ impl PaneView {
                         match ctx.glyphs.get(k) {
                             Lookup::Ready(g) => {
                                 pages |= page_bit(&g);
-                                glyph_instance(&g, x, y, fg)
+                                glyph_instance(&g, x, y, fg, slot16)
                             }
                             _ => CellInstance::default(),
                         }
@@ -526,7 +615,7 @@ impl PaneView {
                     match ctx.glyphs.get(k) {
                         Lookup::Ready(g) => {
                             pages |= page_bit(&g);
-                            glyph_instance(&g, x, y, color)
+                            glyph_instance(&g, x, y, color, slot16)
                         }
                         _ => solid(
                             x,
@@ -581,8 +670,8 @@ impl PaneView {
                 size: [(2.0 * t).max(2.0), m.cell_h as f32],
                 uv: [0; 2],
                 color: rgba(theme.cursor()),
-                kind: KIND_SOLID,
-                page: 0,
+                kind_page: kind_page(KIND_SOLID, 0),
+                slot: ABS_SLOT,
             };
             return;
         }
@@ -605,8 +694,8 @@ impl PaneView {
             size: [w, h],
             uv: [0; 2],
             color,
-            kind: KIND_SOLID,
-            page: 0,
+            kind_page: kind_page(KIND_SOLID, 0),
+            slot: ABS_SLOT,
         };
         if !cursor.focused {
             // 失焦：空心框
@@ -623,9 +712,13 @@ impl PaneView {
         };
     }
 
-    /// 把重建过的行写进 GPU 缓冲；连续的脏行合并成一次 write_buffer
-    /// 返回写入的字节数
-    pub(crate) fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> usize {
+    /// 把重建过的行写进 GPU 缓冲；槽号连续的脏行合并成一次 write_buffer。返回写入的字节数。
+    pub(crate) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        row_layout: &wgpu::BindGroupLayout,
+    ) -> usize {
         let len = self.instances.len();
         if self.buffer.is_none() || self.buffer_len != len {
             self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -637,9 +730,36 @@ impl PaneView {
             self.buffer_len = len;
             self.upload_all = true;
         }
+        if self.row_y_gpu.is_none() {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pane row y"),
+                size: (self.rows.max(1) * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.row_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pane rows"),
+                layout: row_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buf.as_entire_binding(),
+                }],
+            }));
+            self.row_y_gpu = Some(buf);
+            self.row_y_dirty = true;
+        }
         let buffer = self.buffer.as_ref().unwrap();
         let stride = std::mem::size_of::<CellInstance>();
         let bytes = std::cell::Cell::new(0);
+        if self.row_y_dirty && !self.row_y.is_empty() {
+            queue.write_buffer(
+                self.row_y_gpu.as_ref().unwrap(),
+                0,
+                bytemuck::cast_slice(&self.row_y),
+            );
+            bytes.set(self.row_y.len() * 4);
+            self.row_y_dirty = false;
+        }
         let write = |range: std::ops::Range<usize>| {
             bytes.set(bytes.get() + range.len() * stride);
             queue.write_buffer(
@@ -658,17 +778,22 @@ impl PaneView {
                     r += 1;
                     continue;
                 }
+                // 一段屏幕行连续、槽号也连续（环在这里没有绕回）
                 let start = r;
-                while r < self.rows && self.dirty[r] {
+                let s0 = self.slot(r);
+                r += 1;
+                while r < self.rows && self.dirty[r] && self.slot(r) == s0 + (r - start) {
                     r += 1;
                 }
+                let s1 = s0 + (r - start);
                 for seg in [BG, FG] {
-                    write(seg * n + start * cols..seg * n + r * cols);
+                    write(seg * n + s0 * cols..seg * n + s1 * cols);
                 }
                 for (k, seg) in [UNDER, OVER].into_iter().enumerate() {
                     for row in start..r {
                         if self.deco_gpu[row][k] || self.deco_new[row][k] {
-                            write(seg * n + row * cols..seg * n + (row + 1) * cols);
+                            let s = self.slot(row);
+                            write(seg * n + s * cols..seg * n + (s + 1) * cols);
                         }
                     }
                 }
@@ -697,8 +822,11 @@ impl PaneView {
     /// 实例缓冲和要画的实例区间，Frame 在 present 时用它画。下划线段、删除线段整段为空时跳过：
     /// 空槽也要走顶点着色器，四段全画时 5K 整屏的 GPU 时间是原型的 1.8 倍（§8 实测）。
     /// 按段的顺序给出，仍然是 背景 → 下划线 → 字形 → 删除线 → 浮层。
-    pub(crate) fn draw_info(&self) -> Option<(wgpu::Buffer, Vec<std::ops::Range<u32>>)> {
+    pub(crate) fn draw_info(
+        &self,
+    ) -> Option<(wgpu::Buffer, wgpu::BindGroup, Vec<std::ops::Range<u32>>)> {
         let buffer = self.buffer.clone()?;
+        let rows = self.row_bind.clone()?;
         let n = self.n() as u32;
         let any = |k: usize| self.deco_gpu.iter().any(|d| d[k]);
         let mut ranges = Vec::with_capacity(5);
@@ -711,7 +839,7 @@ impl PaneView {
             ranges.push(OVER as u32 * n..(OVER as u32 + 1) * n);
         }
         ranges.push(SEGMENTS as u32 * n..self.buffer_len as u32);
-        Some((buffer, ranges))
+        Some((buffer, rows, ranges))
     }
 }
 

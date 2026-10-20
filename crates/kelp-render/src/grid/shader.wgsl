@@ -10,13 +10,17 @@ struct Globals {
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var mask_atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var color_atlas: texture_2d_array<f32>;
+// 每个 pane 自己的行槽表：槽号 → 屏幕 y（§5.2）
+@group(1) @binding(0) var<storage, read> row_y: array<f32>;
+
+const ABS_SLOT: u32 = 65535u;
 
 struct InstanceIn {
-    @location(0) pos: vec2<f32>,        // 物理像素，左上角
+    @location(0) pos: vec2<f32>,        // 物理像素，左上角；行内实例的 y 相对行顶
     @location(1) size: vec2<f32>,       // 物理像素；0 表示空槽
     @location(2) uv: vec2<u32>,         // 图集内左上角
     @location(3) color: vec4<f32>,      // sRGB unorm，直通 alpha
-    @location(4) kind_page: vec2<u32>,  // kind: 0 纯色 / 1 mask / 2 彩色（已预乘）；page: 图集层
+    @location(4) packed: vec2<u32>,     // x: kind（低 8 位：0 纯色 / 1 mask / 2 彩色，已预乘）| 图集层（高 8 位）；y: 行槽
 };
 
 struct VsOut {
@@ -30,13 +34,17 @@ struct VsOut {
 fn vs_main(@builtin(vertex_index) vi: u32, inst: InstanceIn) -> VsOut {
     // triangle strip: (0,0) (1,0) (0,1) (1,1)
     let corner = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
-    let px = inst.pos + corner * inst.size;
+    var origin = inst.pos;
+    if (inst.packed.y != ABS_SLOT) {
+        origin.y = origin.y + row_y[inst.packed.y];
+    }
+    let px = origin + corner * inst.size;
     let ndc = vec2<f32>(px.x / globals.screen_size.x * 2.0 - 1.0, 1.0 - px.y / globals.screen_size.y * 2.0);
     var out: VsOut;
     out.clip = vec4<f32>(ndc, 0.0, 1.0);
     out.uv = vec2<f32>(inst.uv) + corner * inst.size;
     out.color = inst.color;
-    out.kind_page = inst.kind_page;
+    out.kind_page = vec2<u32>(inst.packed.x & 0xffu, inst.packed.x >> 8u);
     return out;
 }
 

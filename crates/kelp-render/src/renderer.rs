@@ -88,6 +88,8 @@ pub struct Renderer {
     format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    /// 每个 pane 的行槽表用的 bind group 布局
+    row_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     globals: wgpu::Buffer,
     glyphs: Glyphs<PlatformFonts>,
@@ -123,6 +125,7 @@ const UI_CACHE_TTL: u64 = 600;
 enum Draw {
     Grid {
         buffer: wgpu::Buffer,
+        rows: wgpu::BindGroup,
         ranges: Vec<std::ops::Range<u32>>,
         scissor: [u32; 4],
     },
@@ -282,9 +285,23 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // group 1：每个 pane 自己的行槽表（§5.2）
+        let row_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pane rows bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("grid layout"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&row_layout)],
             immediate_size: 0,
         });
         let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Uint16x2, 3 => Unorm8x4, 4 => Uint16x2];
@@ -330,6 +347,7 @@ impl Renderer {
             format,
             pipeline,
             layout,
+            row_layout,
             bind_group,
             globals,
             glyphs,
@@ -679,7 +697,7 @@ impl Frame<'_> {
             if !snap.sync_held {
                 snap.damage.clear();
             }
-            stats.upload_bytes = pane.upload(&r.ctx.device, &r.ctx.queue);
+            stats.upload_bytes = pane.upload(&r.ctx.device, &r.ctx.queue, &r.row_layout);
         }
         // 这个 pane 本帧要画，它引用的页本帧不能被后面的 pane 或 UI 淘汰（审查 #1）
         r.glyphs.touch_pages(pane.page_mask());
@@ -692,9 +710,10 @@ impl Frame<'_> {
                 .default_bg(),
             );
         }
-        if let Some((buffer, ranges)) = pane.draw_info() {
+        if let Some((buffer, rows, ranges)) = pane.draw_info() {
             self.draws.push(Draw::Grid {
                 buffer,
+                rows,
                 ranges,
                 scissor,
             });
@@ -864,6 +883,7 @@ impl Frame<'_> {
                 match draw {
                     Draw::Grid {
                         buffer,
+                        rows,
                         ranges,
                         scissor,
                     } => {
@@ -871,6 +891,7 @@ impl Frame<'_> {
                             continue;
                         }
                         pass.set_pipeline(&r.pipeline);
+                        pass.set_bind_group(1, rows, &[]);
                         pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
                         pass.set_vertex_buffer(0, buffer.slice(..));
                         for range in ranges {

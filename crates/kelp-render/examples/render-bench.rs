@@ -1,7 +1,7 @@
 //! 离屏压测，口径与 render-proto 的 `bench --offscreen` 一致，方便两边交错跑、直接对比（§8）。
 //! 不开窗口。每次运行输出一行 JSON（前缀 `JSON `）。
 //!
-//!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line [--secs 4]
+//!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line|scroll [--secs 4]
 //!   render-bench cold --kind cjk|emoji|sym [--cols 200 --rows 50 --font-size 12 --offscreen 2800x1400]
 //!   render-bench startup
 //!
@@ -156,6 +156,12 @@ fn steady(a: &Args) {
         last = Some(t0);
         if n > 0 {
             match a.mode.as_str() {
+                // cat 大文件：每帧整屏上移一行，底部露出一行新内容（走行槽滚动，§5.2）
+                "scroll" => {
+                    snap.scroll_rows(1);
+                    let last = a.rows as usize - 1;
+                    randomize_row(&mut snap.rows[last].cells, &mut rng, &pool);
+                }
                 "line" => {
                     let rr = line % a.rows as usize;
                     line += 1;
