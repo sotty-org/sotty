@@ -1,9 +1,10 @@
 # parser：vendor 自 vte 0.15.0
 
-来源：<https://github.com/alacritty/vte>，crates.io `vte` 0.15.0，许可 Apache-2.0 OR MIT（见同目录的 `LICENSE-APACHE`、`LICENSE-MIT`）。
+来源：<https://github.com/alacritty/vte>，crates.io `vte` 0.15.0，版权 Copyright (c) 2016 Joe Wilm。上游是 Apache-2.0 OR MIT 双许可，按 AGENTS.md 的规则 **Kelp 选 MIT 使用**，许可全文见同目录的 `LICENSE-MIT`。上游没有 NOTICE 文件。
 
 - `mod.rs` 是上游的 `src/lib.rs`，`params.rs` 原样拷贝。
 - 导入时只做了机械调整：去掉 no_std 分支（包括 `arrayvec` 和三个只在 no_std 下跑的测试）、去掉 `ansi` 模块（kelp-vt 自己做 dispatch）、去掉只在 no_std 下有意义的 const 泛型 `Parser<OSC_RAW_BUF_SIZE>`。
+- 每个文件头写明了来源和版权；和上游不同的地方都标了 `Kelp:` 注释。
 - 之后的改动每个是一个独立提交，便于跟上游对比、以后向上游提 PR。补丁清单和理由见 `docs/design/kelp-vt.md` §2.2。
 
 | 补丁 | 内容 |

@@ -1,3 +1,8 @@
+// Vendored from vte 0.15.0 (https://github.com/alacritty/vte), file `src/params.rs`, unmodified.
+// Copyright (c) 2016 Joe Wilm.
+// vte is dual-licensed Apache-2.0 OR MIT; Kelp uses it under the MIT license,
+// see LICENSE-MIT in this directory.
+
 //! Fixed size parameters list with optional subparameters.
 
 use core::fmt::{self, Debug, Formatter};

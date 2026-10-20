@@ -1,3 +1,13 @@
+// Vendored from vte 0.15.0 (https://github.com/alacritty/vte), file `src/lib.rs`.
+// Copyright (c) 2016 Joe Wilm.
+// vte is dual-licensed Apache-2.0 OR MIT; Kelp uses it under the MIT license,
+// see LICENSE-MIT in this directory.
+//
+// Kelp: changes from upstream are marked with `Kelp:` comments. On import we
+// removed the no_std code paths (arrayvec, the const-generic OSC buffer size and
+// three no_std-only tests) and the `ansi` module. The patches are listed in
+// README.md in this directory.
+
 //! Parser for implementing virtual terminal emulators
 //!
 //! [`Parser`] is implemented according to [Paul Williams' ANSI parser state
@@ -40,12 +50,14 @@ const MAX_OSC_PARAMS: usize = 16;
 #[cfg(test)]
 const MAX_OSC_RAW: usize = 1024;
 
+// Kelp: OSC length limit (P-3).
 /// Default limit for the body of a single OSC string, in bytes.
 pub const DEFAULT_OSC_LIMIT: usize = 1 << 20;
 
 /// Parser for raw _VTE_ protocol which delegates actions to a [`Perform`]
 ///
 /// [`Perform`]: trait.Perform.html
+// Kelp: no longer generic over the OSC buffer size, which only mattered for no_std.
 pub struct Parser {
     state: State,
     intermediates: [u8; MAX_INTERMEDIATES],
@@ -58,10 +70,12 @@ pub struct Parser {
     ignoring: bool,
     partial_utf8: [u8; 4],
     partial_utf8_len: usize,
+    // Kelp: OSC length limit (P-3).
     osc_limit: usize,
     osc_overflow: bool,
 }
 
+// Kelp: written out by hand (was derived) so `osc_limit` gets its default (P-3).
 impl Default for Parser {
     fn default() -> Self {
         Self {
@@ -88,6 +102,7 @@ impl Parser {
         Default::default()
     }
 
+    // Kelp: OSC length limit (P-3).
     /// Limit the body of a single OSC string to `bytes`.
     ///
     /// An OSC string that grows past the limit is dropped entirely when it
@@ -189,6 +204,7 @@ impl Parser {
             State::EscapeIntermediate => self.advance_esc_intermediate(performer, byte),
             State::OscString => self.advance_osc_string(performer, byte),
             State::SosPmString => self.anywhere(performer, byte),
+            // Kelp: APC strings are dispatched (P-2).
             State::ApcString => self.advance_apc_string(performer, byte),
             State::Ground => unreachable!(),
         }
@@ -346,6 +362,7 @@ impl Parser {
         }
     }
 
+    // Kelp: APC strings are dispatched (P-2).
     /// APC strings end the same way DCS strings do: ESC (the start of ST),
     /// CAN or SUB. 0x9C is not treated as ST so UTF-8 in the body stays intact.
     #[inline(always)]
@@ -401,9 +418,11 @@ impl Parser {
             0x5D => {
                 self.osc_raw.clear();
                 self.osc_num_params = 0;
+                // Kelp: OSC length limit (P-3).
                 self.osc_overflow = false;
                 self.state = State::OscString
             },
+            // Kelp: APC no longer shares the SOS/PM ignore state (P-2).
             0x5E => self.state = State::SosPmString,
             0x5F => {
                 performer.apc_start();
@@ -455,7 +474,7 @@ impl Parser {
                 self.reset_params();
                 self.state = State::Escape
             },
-            // The last param keeps any further semicolons as content, so
+            // Kelp: the last param keeps any further semicolons as content, so
             // payloads such as OSC 8 URIs aren't cut off.
             0x3B if self.osc_num_params == MAX_OSC_PARAMS - 1 => self.action_osc_put(byte),
             0x3B => self.action_osc_put_param(),
@@ -571,6 +590,7 @@ impl Parser {
 
     #[inline(always)]
     fn action_osc_put(&mut self, byte: u8) {
+        // Kelp: OSC length limit (P-3).
         if self.osc_raw.len() >= self.osc_limit {
             self.osc_overflow = true;
             return;
@@ -580,6 +600,7 @@ impl Parser {
 
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         self.action_osc_put_param();
+        // Kelp: an OSC over the limit is dropped whole (P-3).
         if !self.osc_overflow {
             self.osc_dispatch(performer, byte);
         }
@@ -747,6 +768,7 @@ impl Parser {
         }
     }
 
+    // Kelp: runs of text go to `print_str` instead of one `print` per char (P-1).
     /// Handle ground dispatch of print/execute for all characters in a string.
     ///
     /// Runs of printable characters are handed to [`Perform::print_str`] in one
@@ -799,6 +821,7 @@ enum State {
     Escape,
     EscapeIntermediate,
     OscString,
+    // Kelp: was `SosPmApcString`; APC has its own state now (P-2).
     SosPmString,
     ApcString,
     #[default]
@@ -819,6 +842,7 @@ pub trait Perform {
     /// Draw a character to the screen and update states.
     fn print(&mut self, _c: char) {}
 
+    // Kelp: bulk print callback (P-1).
     /// Draw a run of printable characters (no C0 or C1 controls).
     ///
     /// The parser calls this for text in the ground state so that implementors
@@ -857,6 +881,7 @@ pub trait Perform {
     /// terminated.
     fn unhook(&mut self) {}
 
+    // Kelp: APC callbacks (P-2).
     /// Called when an application program command (`ESC _`) starts.
     ///
     /// Used by the kitty graphics protocol. SOS and PM strings are still
@@ -934,6 +959,7 @@ mod tests {
         Print(char),
         Execute(u8),
         DcsUnhook,
+        // Kelp: APC (P-2).
         ApcStart,
         ApcPut(u8),
         ApcEnd,
@@ -970,6 +996,7 @@ mod tests {
             self.dispatched.push(Sequence::DcsUnhook);
         }
 
+        // Kelp: APC (P-2).
         fn apc_start(&mut self) {
             self.dispatched.push(Sequence::ApcStart);
         }
@@ -1037,7 +1064,7 @@ mod tests {
             Sequence::Osc(params, _) => {
                 assert_eq!(params.len(), MAX_OSC_PARAMS);
                 assert!(params[..MAX_OSC_PARAMS - 1].iter().all(Vec::is_empty));
-                // 33 semicolons: 15 separate the first 16 params, the rest are content.
+                // Kelp: 33 semicolons: 15 separate the first 16 params, the rest are content.
                 assert_eq!(params[MAX_OSC_PARAMS - 1], b";".repeat(params::MAX_PARAMS + 1 - 15));
             },
             _ => panic!("expected osc sequence"),
@@ -1538,6 +1565,7 @@ mod tests {
         assert_eq!(dispatcher.dispatched[10], Sequence::Print('a'));
     }
 
+    // Kelp: tests for P-1.
     #[derive(Default)]
     struct RunDispatcher {
         dispatched: Vec<Sequence>,
@@ -1597,6 +1625,7 @@ mod tests {
         assert_eq!(dispatcher.dispatched, [Sequence::Print('中')]);
     }
 
+    // Kelp: tests for P-2.
     #[test]
     fn apc_string() {
         let mut dispatcher = Dispatcher::default();
@@ -1641,6 +1670,7 @@ mod tests {
         ]);
     }
 
+    // Kelp: tests for P-3.
     #[test]
     fn osc_last_param_keeps_semicolons() {
         let fields: Vec<String> = (0..20).map(|i| i.to_string()).collect();
