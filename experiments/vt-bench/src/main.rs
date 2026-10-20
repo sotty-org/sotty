@@ -3,7 +3,9 @@
 //! Usage:
 //!   vt-bench <engine> <workload-file> [--iters N] [--chunk BYTES] [--dump PATH]
 //!
-//! engines: noop | alacritty | vt100 | ghostty (needs `--features ghostty`)
+//! engines: noop | alacritty | vt100 | kelp | ghostty (needs `--features ghostty`)
+//!
+//! env VT_BENCH_KELP_SB_BYTES = N (default 20000000): kelp-vt scrollback byte limit.
 //!
 //! env VT_BENCH_GHOSTTY_SB = lines (default) | lines+bytes | default | bytes:N
 //!   selects libghostty-vt scrollback limits (see Ghostty::new).
@@ -311,11 +313,76 @@ mod ghostty {
     }
 }
 
+// ---------------------------------------------------------------- kelp
+mod kelp {
+    use std::time::{Duration, Instant};
+
+    use kelp_core::{CellFlags, GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEvent, TerminalCore};
+
+    pub struct Kelp {
+        term: kelp_vt::Terminal,
+        now: Instant,
+        replies: Vec<u8>,
+        events: Vec<TermEvent>,
+    }
+
+    impl Kelp {
+        pub fn new() -> Self {
+            let bytes = std::env::var("VT_BENCH_KELP_SB_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000_000);
+            let config = TermConfig {
+                size: GridSize { cols: super::COLS as u16, rows: super::ROWS as u16, cell_width_px: 8, cell_height_px: 16 },
+                scrollback_bytes: bytes,
+                palette: Palette::xterm(),
+                identity: Identity { name: "Kelp".into(), version: "0.1.0".into() },
+                clipboard: Default::default(),
+                sync_timeout: Duration::from_secs(1),
+            };
+            Kelp { term: kelp_vt::Terminal::new(config), now: Instant::now(), replies: Vec::new(), events: Vec::new() }
+        }
+    }
+
+    impl super::Engine for Kelp {
+        fn feed(&mut self, bytes: &[u8]) {
+            // Like a host's PTY thread: advance, then take replies/events and discard them.
+            self.term.advance(bytes, self.now);
+            self.term.take_replies(&mut self.replies);
+            self.term.drain_events(&mut self.events);
+            self.replies.clear();
+            self.events.clear();
+        }
+        fn summary(&self) -> String {
+            let (x, y, _) = self.term.cursor_state();
+            format!("cursor=({},{}) history={}", y, x, self.term.history())
+        }
+        fn screen_text(&self) -> String {
+            let mut snap = RenderSnapshot::default();
+            self.term.snapshot_full(&mut snap);
+            let mut out = String::new();
+            for row in &snap.rows {
+                let mut line = String::new();
+                for c in &row.cells {
+                    if c.flags.intersects(CellFlags::WIDE_SPACER | CellFlags::LEADING_WIDE_SPACER) {
+                        continue;
+                    }
+                    match row.grapheme(c) {
+                        Some(g) => line.push_str(g),
+                        None => line.push(c.ch),
+                    }
+                }
+                out.push_str(line.trim_end());
+                out.push('\n');
+            }
+            out
+        }
+    }
+}
+
 fn make(engine: &str) -> Box<dyn Engine> {
     match engine {
         "noop" => Box::new(Noop(0)),
         "alacritty" => Box::new(alac::Alac::new()),
         "vt100" => Box::new(Vt100(vt100::Parser::new(ROWS as u16, COLS as u16, SCROLLBACK))),
+        "kelp" => Box::new(kelp::Kelp::new()),
         #[cfg(feature = "ghostty")]
         "ghostty" => Box::new(ghostty::Ghostty::new()),
         other => panic!("unknown engine {other} (ghostty requires --features ghostty)"),

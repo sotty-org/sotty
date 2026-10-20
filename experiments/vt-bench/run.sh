@@ -6,7 +6,8 @@
 #   ROUNDS=1 ITERS=3 MB=16 ./run.sh                     # quick
 #   ENGINES="alacritty vt100" WORKLOADS="a_ascii" ./run.sh
 #
-# Engines: noop | alacritty | vt100 | ghostty | ghostty@<VT_BENCH_GHOSTTY_SB value>
+# Engines: noop | alacritty | vt100 | kelp | ghostty | ghostty@<VT_BENCH_GHOSTTY_SB value>
+#   kelp                  -> kelp-vt, 20 MB scrollback byte limit (VT_BENCH_KELP_SB_BYTES)
 #   ghostty               -> 10k-line scrollback limit, byte limit removed (spec-literal)
 #   ghostty@bytes:20000000 -> 20 MB byte limit, no line limit (retains ~11k rows @200 cols)
 #   ghostty@default       -> libghostty-vt defaults (10 KB byte limit, ~1 page of history)
@@ -20,10 +21,10 @@ GHOSTTY_LIB="${GHOSTTY_VT_LIB_DIR:-../.tools/ghostty-vt-out/lib}"
 WORKLOADS="${WORKLOADS:-a_ascii b_sgr c_cjk d_tui e_scroll f_sgr16}"  # f_sgr16 = supplementary
 
 FEATURES=""
-DEFAULT_ENGINES="noop alacritty vt100"
+DEFAULT_ENGINES="noop alacritty vt100 kelp"
 if [ -f "$GHOSTTY_LIB/libghostty-vt.a" ]; then
   FEATURES="--features ghostty"
-  DEFAULT_ENGINES="noop alacritty ghostty ghostty@bytes:20000000 ghostty@default vt100"
+  DEFAULT_ENGINES="noop alacritty ghostty ghostty@bytes:20000000 ghostty@default vt100 kelp"
 else
   echo "!! libghostty-vt.a not found in $GHOSTTY_LIB; skipping ghostty (run ./build-ghostty.sh)" >&2
 fi
