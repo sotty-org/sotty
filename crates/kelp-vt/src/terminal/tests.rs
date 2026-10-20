@@ -2064,6 +2064,29 @@ fn prompt_rows_follow_libghostty() {
         outcome("\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07\r\nout\r\n"),
         ClearOutcome::Cleared
     );
+    // 光标所在的行没有任何标记，只靠光标的语义区：只发 133;B 不发 A；在提示符区或输入区里用 CUP
+    // 挪到别的行。上面的用例里光标行都带着续行标记，只看行标记、或者不算输入区，都测不出来。
+    for input in [
+        "out\r\n\x1b]133;B\x07ls",
+        "\x1b]133;A\x07$ \x1b[4;3H",
+        "\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b[4;3H",
+    ] {
+        let mut t = term();
+        t.advance(input.as_bytes(), Instant::now());
+        let (_, y, _) = t.cursor_state();
+        let row = t.st.screen().row_index(y);
+        assert!(
+            !t.st.screen().pages.tail().rows[row]
+                .flags
+                .intersects(crate::storage::RowFlags::PROMPT_ROWS),
+            "{input:?}：光标行不该有标记"
+        );
+        assert_eq!(
+            t.clear_to_start(),
+            ClearOutcome::ClearedAtPrompt,
+            "{input:?}"
+        );
+    }
     // 续行不是提示符的起点：快照不报 PROMPT，跳转提示符也不停在这里。
     let mut t = term();
     t.advance(b"\x1b]133;A\x07line1\r\n> ", Instant::now());
