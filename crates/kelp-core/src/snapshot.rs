@@ -14,9 +14,12 @@
 //!    把区域里的行标脏。
 //! 4. **快照和终端一一对应**。`source` 记录写入它的终端和次数；对不上时（新建的快照、
 //!    换了终端），内核整份重写并报 `full`。
+//! 5. **图片摆放整份重写**。`images` 有任何变化（包括整屏滚动带来的位置变化）时，内核整份重写
+//!    这个列表并设置 `damage.images`；渲染端按 `ImageId` 缓存纹理，不再出现的 id 可以淘汰。
 
 use crate::color::Palette;
 use crate::grid::Row;
+use crate::image::ImagePlacement;
 
 /// 视口坐标，左上角是 (0, 0)。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -94,22 +97,26 @@ pub struct Damage {
     pub scroll_up: i32,
     /// 需要重建的行（已换算成当前坐标）。`full` 时不用看。
     pub rows: RowBits,
+    /// `RenderSnapshot::images` 变了（增删、移动、滚动、换图）。
+    pub images: bool,
 }
 
 impl Damage {
     pub fn is_empty(&self) -> bool {
-        !self.full && self.scroll_up == 0 && self.rows.is_empty()
+        !self.full && !self.images && self.scroll_up == 0 && self.rows.is_empty()
     }
 
     /// 渲染端吸收完变化后调用。
     pub fn clear(&mut self) {
         self.full = false;
+        self.images = false;
         self.scroll_up = 0;
         self.rows.clear();
     }
 
     pub fn mark_full(&mut self) {
         self.full = true;
+        self.images = true;
         self.scroll_up = 0;
         self.rows.clear();
     }
@@ -203,6 +210,8 @@ pub struct RenderSnapshot {
     pub viewport: Viewport,
     /// DEC 2026 同步更新中（还没收到 ESU，也没超时）。这时内核不写入任何东西，渲染端可以跳过这一帧。
     pub sync_held: bool,
+    /// 视口里可见的图片摆放，按 (layer, z) 排好序。每次有变化时内核整份重写，并设置 `damage.images`。
+    pub images: Vec<ImagePlacement>,
 }
 
 impl Default for RenderSnapshot {
@@ -220,6 +229,7 @@ impl Default for RenderSnapshot {
             screen: Screen::Primary,
             viewport: Viewport::default(),
             sync_held: false,
+            images: Vec::new(),
         }
     }
 }
@@ -231,6 +241,7 @@ impl RenderSnapshot {
         self.rows_count = rows;
         self.rows.resize_with(rows as usize, Row::default);
         self.rows.iter_mut().for_each(|r| r.reset(cols as usize));
+        self.images.clear();
         self.damage.rows.reset(rows as usize);
         self.damage.mark_full();
     }
@@ -274,6 +285,19 @@ mod tests {
         assert_eq!(d.scroll_up, 2);
         // 第一次露出的 7..10 下移 1 行变成 8..10（9 移出），再加上第二次露出的第 0 行。
         assert_eq!(rows(&d), vec![0, 8, 9]);
+    }
+
+    #[test]
+    fn image_damage_is_tracked_and_cleared() {
+        let mut d = Damage::default();
+        d.rows.reset(4);
+        assert!(d.is_empty());
+        d.images = true;
+        assert!(!d.is_empty());
+        d.clear();
+        assert!(d.is_empty() && !d.images);
+        d.mark_full();
+        assert!(d.images);
     }
 
     #[test]

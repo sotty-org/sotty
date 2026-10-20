@@ -27,6 +27,8 @@ bitflags! {
         const OVERLINE = 1 << 10;
         /// 下划线样式占 3 位，用 `underline()` / `with_underline()` 读写。
         const UNDERLINE_MASK = 0b111 << 11;
+        /// kitty 的 Unicode placeholder：这一格由 `RenderSnapshot::images` 里的图片覆盖，不画字形。
+        const IMAGE_PLACEHOLDER = 1 << 14;
     }
 }
 

@@ -48,3 +48,18 @@
 - **wgpu 自绘**：tab 栏、侧栏、会话面板、命令面板。kelp-render 提供 UI 图层 API（矩形加文字 run，和网格共用同一个图集），没有采用"迷你快照"方案，因为 agent 状态图标、角标、关闭按钮都不是按格子排的。
 - 菜单栏、右键菜单、命令面板和快捷键共用一份命令表。
 - 第一版不做图形设置页，只用配置文件。
+
+## 内嵌图片（2026-10-20 用户拍板：进第一版）
+
+协议用 kitty graphics，包括 Unicode placeholder，这是 Claude Code 实际探测和使用的方式。类型定义在 `kelp_core::image`。
+
+- **内核**：
+  - 解析 APC `G`，管理图片仓库，按 `ImagePolicy` 限制内存和尺寸；
+  - 摆放位置锚定在存储层，跟着滚动走，scrollback 修剪时一起删掉；
+  - 把 placeholder 换算成 `ImagePlacement`，被占住的格子标上 `CellFlags::IMAGE_PLACEHOLDER`；
+  - 正确应答 `a=q` 查询，应答排在 DA1 之前。
+  - **不解码 PNG**：持锁时不做重活，只校验文件头、取出宽高。
+- **快照**：`RenderSnapshot::images` 是视口里所有摆放，按 (layer, z) 排序，每次有变化就整份重写，同时设置 `damage.images`。每个摆放直接带着 `Arc<ImageData>`，不另外维护"新图片"清单，所以不会因为漏掉一帧而丢图。
+- **渲染端**：在 worker 里解码 PNG，按 `ImageId` 缓存纹理，按 layer 和 z 跟网格叠在一起画。纹理还没就绪时先不画，等就绪后再重画。
+- **安全**：默认不允许 `t=f`、`t=t`、`t=s`，因为程序输出能借此让终端去读本地文件或共享内存。总内存上限 320 MiB，单边上限 10000 px。
+- **验证**：libghostty 实现了 kitty graphics，可以作为差分参照；另外用 `chafa -f kitty` 和真实的 Claude 会话录制来检查。kitty 本身是 GPL，只能照着规范实现，不能对照它的代码翻译。

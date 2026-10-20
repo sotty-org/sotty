@@ -7,6 +7,7 @@
 pub mod color;
 pub mod event;
 pub mod grid;
+pub mod image;
 pub mod input;
 pub mod snapshot;
 mod terminal;
@@ -17,6 +18,9 @@ pub use event::{
     StatusChange, TermEvent,
 };
 pub use grid::{Cell, CellExtra, CellFlags, HyperlinkId, Row, RowFlags, TextRange, UnderlineStyle};
+pub use image::{
+    ImageData, ImageFormat, ImageId, ImageLayer, ImagePlacement, ImagePolicy, PixelRect,
+};
 pub use input::{
     Key, KeyEvent, KeyLocation, KeyState, Modifiers, MouseButton, MouseEvent, MouseEventKind,
     NamedKey,

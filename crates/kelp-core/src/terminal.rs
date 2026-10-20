@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use crate::color::Palette;
 use crate::event::{ClipboardKind, ProgramStatus, TermEvent};
 use crate::grid::HyperlinkId;
+use crate::image::ImagePolicy;
 use crate::input::{KeyEvent, MouseEvent};
 use crate::snapshot::{RenderSnapshot, ViewPoint};
 
@@ -182,6 +183,8 @@ pub trait TerminalCore: Send {
     fn reply_clipboard(&mut self, kind: ClipboardKind, data: &[u8]);
     /// 设置基础调色板，也是 OSC 4/10/11/12 查询应答的数据来源。
     fn set_palette(&mut self, palette: &Palette);
+    /// 设置图片功能的限制。不支持图片的后端（比如联调用的 alacritty）可以不实现。
+    fn set_image_policy(&mut self, _policy: ImagePolicy) {}
 
     fn modes(&self) -> Modes;
     /// 当前的 OSC 7501 记录。
