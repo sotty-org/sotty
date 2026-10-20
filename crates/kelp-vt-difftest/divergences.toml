@@ -39,3 +39,33 @@ kelp = "ghostty"
 reason = "先跟主参照。这一处会让之后所有行错开一行（Ink 式重绘按相对行数擦除），对 Claude Code 的实际影响要用 resize 的录制会话确认"
 status = "open"
 found_by = "replay.rs replay_alacritty_vs_ghostty（合成录制，事件 2）"
+
+[[divergence]]
+id = "el-from-wide-spacer"
+sequence = '› 你运 之后 \e[26;6H\e[K（EL 从"运"的第二格开始）'
+ghostty = "整个宽字符都清掉（首格也清）"
+alacritty = "只清光标及右边，宽字符的首格留下，变成没有 spacer 的半个字"
+kelp = "ghostty"
+reason = "不留半个宽字符。真实 Codex 0.163 会话里出现（codex-1.kelprec 事件 1273），Codex 随后的重绘会盖掉，所以两边最终一致"
+status = "decided"
+found_by = "replay_file.rs（codex-1.kelprec，本地文件，不进 git）"
+
+[[divergence]]
+id = "shrink-rows-text-below-cursor"
+sequence = '1\r\n2\r\n3\r\n4\r\n5\r\n6\e[3;1H，然后 6 行缩到 4 行'
+ghostty = "先去掉光标下方的空行；还不够就把顶上的行推进 scrollback，光标跟着上移（保留屏幕底部）"
+alacritty = "直接去掉光标下方的行，即使那些行有内容（保留屏幕顶部到光标）"
+kelp = "ghostty"
+reason = "不丢内容。真实 Codex 会话的 resize（129x36，事件 1521）因此两边错开一行、421 处差异，Codex 重绘后恢复一致"
+status = "decided"
+found_by = "references.rs report_resize_alacritty_vs_ghostty；replay_file.rs（codex-1.kelprec）"
+
+[[divergence]]
+id = "reflow-narrow-cursor-row"
+sequence = '0123456789abcdefghij（20 列满一行），然后 20 列缩到 10 列'
+ghostty = "reflow 成两行留在屏幕上，光标在第 1 行，scrollback 不变"
+alacritty = "reflow 后把第一段推进 scrollback，光标留在第 0 行"
+kelp = "ghostty"
+reason = "先跟主参照，M3 做 reflow 时细查规则"
+status = "open"
+found_by = "references.rs report_resize_alacritty_vs_ghostty（narrow_cols_long_line、narrow_cols_wide_char）"

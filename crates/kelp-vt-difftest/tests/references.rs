@@ -95,3 +95,57 @@ fn report_alacritty_vs_ghostty() {
     }
     println!("alacritty vs ghostty：{agree}/{} 个用例一致\n{report}", CASES.len());
 }
+
+/// 带 resize 的用例：(名字, 先喂的字节, 依次改成的尺寸, 之后再喂的字节)。
+#[cfg(feature = "ghostty")]
+type ResizeCase = (&'static str, &'static [u8], &'static [(u16, u16)], &'static [u8]);
+
+#[cfg(feature = "ghostty")]
+const RESIZE_CASES: &[ResizeCase] = &[
+    ("shrink_rows_blank_below_cursor", b"1\r\n2\r\n3", &[(20, 4)], b"x"),
+    ("shrink_rows_text_below_cursor", b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b[3;1H", &[(20, 4)], b"x"),
+    ("shrink_rows_cursor_at_bottom", b"1\r\n2\r\n3\r\n4\r\n5\r\n6", &[(20, 4)], b"x"),
+    ("grow_rows_with_history", b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9", &[(20, 9)], b"x"),
+    ("grow_rows_no_history", b"1\r\n2", &[(20, 9)], b"x"),
+    ("narrow_cols_no_wrap", b"short\r\nline", &[(10, 6)], b"x"),
+    ("narrow_cols_long_line", b"0123456789abcdefghij", &[(10, 6)], b"x"),
+    ("widen_cols_wrapped", b"0123456789abcdefghijKLMN", &[(30, 6)], b"x"),
+    ("narrow_cols_wide_char", "0123456中89".as_bytes(), &[(8, 6)], b"x"),
+];
+
+#[cfg(feature = "ghostty")]
+#[test]
+fn report_resize_alacritty_vs_ghostty() {
+    use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
+    let mut report = String::new();
+    for (name, before, sizes, after) in RESIZE_CASES {
+        let mut a = Alacritty::new(COLS, ROWS, 1000);
+        let mut g = Ghostty::new(COLS, ROWS, Scrollback::Lines(1000));
+        a.feed(before);
+        g.feed(before);
+        for &(c, r) in *sizes {
+            a.resize(c, r);
+            g.resize(c, r);
+        }
+        let d1 = diff(&mut a, &mut g, Compare::default());
+        a.feed(after);
+        g.feed(after);
+        let d2 = diff(&mut a, &mut g, Compare::default());
+        if d1.is_empty() && d2.is_empty() {
+            report.push_str(&format!("== {name}：一致\n"));
+            continue;
+        }
+        report.push_str(&format!("== {name}\n  alacritty:\n{}  ghostty:\n{}", indent(&a.dump()), indent(&g.dump())));
+        for x in d1.iter().chain(&d2).take(4) {
+            report.push_str(&format!("  {x}\n"));
+        }
+    }
+    println!("{report}");
+}
+
+#[cfg(feature = "ghostty")]
+fn indent(d: &kelp_vt_difftest::Dump) -> String {
+    let mut s: String = d.lines.iter().map(|l| format!("    |{}|\n", l.text())).collect();
+    s.push_str(&format!("    cursor {:?} history {}\n", d.cursor, d.history));
+    s
+}
