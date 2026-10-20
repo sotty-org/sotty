@@ -59,6 +59,8 @@ pub struct Options {
     pub term_program: String,
     pub term_program_version: String,
     pub keep_host_env: bool,
+    /// 允许覆盖已有的录制文件。默认不允许，避免一次录制冲掉上一次。
+    pub force: bool,
     pub cmd: Vec<String>,
 }
 
@@ -140,12 +142,21 @@ pub fn run(opts: Options) -> Result<u8, Box<dyn Error>> {
         stripped_env: stripped,
     };
 
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&output)?;
+    let mut open = OpenOptions::new();
+    open.write(true).mode(0o600);
+    if opts.force {
+        open.create(true).truncate(true);
+    } else {
+        open.create_new(true);
+    }
+    let file = open.open(&output).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!(
+            "{} already exists; pick another -o or pass --force to overwrite",
+            output.display()
+        )
+        .into(),
+        _ => Box::<dyn Error>::from(e),
+    })?;
     // 文件原先就存在时 mode 不生效，这里再强制一次。
     fs::set_permissions(&output, fs::Permissions::from_mode(0o600))?;
     let mut rec = Writer::new(BufWriter::new(file), &header)?;

@@ -248,3 +248,22 @@ fn play_raw_and_info() {
     assert!(text.contains("state=working  app=test"), "{text}");
     assert!(text.contains("OSC 0  x1"), "{text}");
 }
+
+#[test]
+fn refuses_to_overwrite_without_force() {
+    let rec = tmp("no-overwrite.kelprec");
+    fs::write(&rec, "earlier recording").unwrap();
+
+    let out = wait(spawn_record(&rec, &[], &["true"]));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
+    assert_eq!(fs::read_to_string(&rec).unwrap(), "earlier recording");
+
+    let out = wait(spawn_record(&rec, &["--force"], &["true"]));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(Recording::load(&rec).is_ok());
+}

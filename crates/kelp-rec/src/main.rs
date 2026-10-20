@@ -17,7 +17,7 @@ mod record;
 const USAGE: &str = "\
 Usage:
   kelp-rec record [-o FILE] [--record-input] [--term-program NAME]
-                  [--term-program-version VER] [--keep-host-env] -- <cmd> [args...]
+                  [--term-program-version VER] [--keep-host-env] [--force] -- <cmd> [args...]
   kelp-rec play FILE [--speed X] [--raw]
   kelp-rec info FILE
 
@@ -27,6 +27,7 @@ Record options:
   --term-program NAME         TERM_PROGRAM for the child (default: Kelp)
   --term-program-version VER  TERM_PROGRAM_VERSION for the child (default: kelp-rec version)
   --keep-host-env             Keep TERM and host terminal variables (GHOSTTY_*, ITERM_*, TMUX, ...)
+  --force                     Overwrite FILE if it already exists
 ";
 
 fn main() -> ExitCode {
@@ -71,6 +72,7 @@ fn cmd_record(args: &[String]) -> Result<u8, Box<dyn Error>> {
         term_program: "Kelp".to_string(),
         term_program_version: env!("CARGO_PKG_VERSION").to_string(),
         keep_host_env: false,
+        force: false,
         cmd: Vec::new(),
     };
     let mut it = args.iter();
@@ -81,6 +83,7 @@ fn cmd_record(args: &[String]) -> Result<u8, Box<dyn Error>> {
             "--term-program" => opts.term_program = value(&mut it, a)?,
             "--term-program-version" => opts.term_program_version = value(&mut it, a)?,
             "--keep-host-env" => opts.keep_host_env = true,
+            "--force" => opts.force = true,
             "--" => {
                 opts.cmd = it.by_ref().cloned().collect();
                 break;
