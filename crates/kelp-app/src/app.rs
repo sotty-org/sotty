@@ -2463,7 +2463,13 @@ impl ApplicationHandler<UserEvent> for App {
         let blinking = self
             .active_pane()
             .is_some_and(|p| p.snapshot.cursor.blinking && p.snapshot.cursor.visible);
-        self.blink_wake_at = self.blink.next_change(blinking, now);
+        // GPU 设备丢了就不再画，光标闪烁也不必定时醒来。
+        let gpu_lost = self.window.as_ref().is_some_and(|w| w.gpu.lost());
+        self.blink_wake_at = if gpu_lost {
+            None
+        } else {
+            self.blink.next_change(blinking, now)
+        };
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
         if self.reload_debounce.take_due(now) {
             self.reload_config(false);
@@ -2483,10 +2489,11 @@ impl ApplicationHandler<UserEvent> for App {
         // 窗口被遮挡时不画，渲染器给的动画时间也就不会往前走，照着 WaitUntil 会空转、
         // CPU 跑满。这时只等事件，Occluded(false) 会触发重画。
         let plan = self.window.as_ref().map_or(Wake::Wait, |w| {
-            // GPU 设备丢了以后和被遮挡一样：不画，动画、重试都不定时。
-            wake_plan(
+            // GPU 设备丢了以后和被遮挡一样：不画，动画、重试都不定时，而且根本不去问渲染器
+            // 的动画时间（设备丢失时转着的 spinner 会一直报一个已经过去的时间）。
+            window_wake(
                 w.occluded || w.gpu.lost(),
-                w.renderer.next_wakeup(),
+                || w.renderer.next_wakeup(),
                 w.retry.at(),
                 Instant::now(),
             )
@@ -2699,6 +2706,20 @@ pub(crate) enum Wake {
     Now,
     /// 没有动画，或者窗口被遮挡：只等事件，`Occluded(false)` 会触发重画。
     Wait,
+}
+
+/// 窗口这一轮怎么等。`hidden`（被遮挡，或者 GPU 设备丢了）时只等事件，不去调用
+/// `animation`（渲染器的 next_wakeup）。
+pub(crate) fn window_wake(
+    hidden: bool,
+    animation: impl FnOnce() -> Option<Instant>,
+    retry: Option<Instant>,
+    now: Instant,
+) -> Wake {
+    if hidden {
+        return Wake::Wait;
+    }
+    wake_plan(false, animation(), retry, now)
 }
 
 /// 根据动画（tab 上的 spinner）和失败帧重试的时间点决定怎么等。动画的时间点读到时可能
@@ -3633,6 +3654,32 @@ mod tests {
         assert_eq!(
             wait_until(Some(soon), Some(later)),
             ControlFlow::WaitUntil(soon)
+        );
+    }
+
+    /// 复查发现：设备丢失时转着的 spinner 让渲染器的 next_wakeup 一直报一个过去的时间。
+    /// 设备丢了（和被遮挡一样）就只等事件：不 Now、不定时，也根本不去问渲染器。
+    #[test]
+    fn a_lost_or_hidden_window_never_wakes_for_animation() {
+        let now = Instant::now();
+        let past = now - Duration::from_millis(10);
+        let later = now + Duration::from_millis(100);
+        let plan = window_wake(
+            true,
+            || panic!("must not ask the renderer when the device is lost"),
+            Some(past),
+            now,
+        );
+        assert_eq!(plan, Wake::Wait);
+        assert_eq!(
+            window_wake(true, || Some(later), Some(later), now),
+            Wake::Wait
+        );
+        // 正常的窗口照旧：过去的时间点马上画，以后的时间点定时。
+        assert_eq!(window_wake(false, || Some(past), None, now), Wake::Now);
+        assert_eq!(
+            window_wake(false, || Some(later), None, now),
+            Wake::At(later)
         );
     }
 
