@@ -920,5 +920,6 @@ pub enum Place {
   - 【实测】链接器只给可执行文件签了 ad-hoc 名，不包括 Info.plist 和资源，`codesign -v Kelp.app` 报 "code has no resources but signature indicates they must be present"，标识是每次构建都变的 `kelp_app-<hash>`；
   - 所以脚本最后用 `codesign --sign -` 重签整个包，标识变成 bundle id，`codesign --verify --strict` 通过。不用证书，不是 Developer ID 签名。
 - `CFBundleIdentifier` 是 `com.hjdmlabs.kelp`。最低支持 macOS 14.0（用户定的）：脚本编译时设 `MACOSX_DEPLOYMENT_TARGET=14.0`，Info.plist 的 `LSMinimumSystemVersion` 用同一个值。日常构建不设，用 rustc 的默认值。【实测】cargo 不把这个环境变量算进是否重编的判断，所以脚本先 `cargo clean --release -p kelp-app -p kelp-cli`，让这两个 crate 重新链接（依赖不重编，约 14 秒），`vtool -show-build` 看两个二进制都是 `minos 14.0`。【限制】只在 macOS 27 上实测过，14 到 26 没有跑过。
+- 换包：在 TMPDIR 的临时目录里组装、签名、校验，全部通过后用 `ditto` 拷到输出目录里的 `.Kelp.app.XXXXXX`，再校验一次，删掉旧的 Kelp.app 后改名。中途失败时旧包还在；正常失败或 Ctrl-C 时 trap 会删掉临时目录。【限制】SIGKILL 时 trap 不运行：组装到一半的包留在 TMPDIR 里（系统会定期清理）；只有恰好在最后拷贝的几秒内被杀，输出目录里才会留下 `.Kelp.app.XXXXXX`，可以直接删掉。
 - LANG：从 Finder 启动时没有 LANG，pane.rs 给子进程设 `en_US.UTF-8`（只要编码是 UTF-8，中文显示就没问题）。按系统语言拼 locale 的事 v1 不做（和 kelp-aa 对过）。
 - 没做的：universal 二进制、Developer ID 签名和公证、dmg、Sparkle 之类的更新。
