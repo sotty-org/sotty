@@ -157,11 +157,10 @@ fn ui(r: &Renderer) -> UiList {
 struct Scene {
     pane: PaneView,
     selection: bool,
-    preedit: bool,
 }
 
 impl Scene {
-    fn new(r: &Renderer, selection: bool, preedit: bool) -> Scene {
+    fn new(selection: bool, preedit: bool) -> Scene {
         let mut pane = PaneView::default();
         if preedit {
             pane.set_preedit(Some(Preedit {
@@ -169,11 +168,7 @@ impl Scene {
                 cursor: None,
             }));
         }
-        Scene {
-            pane,
-            selection,
-            preedit,
-        }
+        Scene { pane, selection }
     }
 
     /// 画到字形、图片都就绪，返回画面
@@ -204,7 +199,7 @@ impl Scene {
 
 fn check(selection: bool, preedit: bool) {
     let mut r = renderer(2.0);
-    let mut scene = Scene::new(&r, selection, preedit);
+    let mut scene = Scene::new(selection, preedit);
     let at_2x = scene.draw(&mut r);
     for scale in [1.0, 2.0] {
         r.set_scale_factor(scale).unwrap();
@@ -216,7 +211,7 @@ fn check(selection: bool, preedit: bool) {
             "{scale}x 度量不一样"
         );
         let got = scene.draw(&mut r);
-        let want = Scene::new(&fresh, selection, preedit).draw(&mut fresh);
+        let want = Scene::new(selection, preedit).draw(&mut fresh);
         let diff = got
             .chunks(4)
             .zip(want.chunks(4))
