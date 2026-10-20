@@ -1184,13 +1184,17 @@ dependencies = [
  "bytemuck",
  "cosmic-text",
  "etagere",
+ "kelp-core",
+ "kelp-term",
  "log",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-core-text",
+ "png",
  "pollster",
  "unicode-script",
  "wgpu",
+ "winit",
 ]
 
 [[package]]

@@ -3,3 +3,14 @@
 pub mod atlas;
 pub mod font;
 pub mod glyph;
+mod gpu;
+mod grid;
+#[cfg(target_os = "macos")]
+mod renderer;
+
+pub use font::{CellMetrics, FontConfig};
+pub use glyph::{GlyphConfig, Waker};
+pub use gpu::GpuContext;
+pub use grid::{PaneStats, PaneView};
+#[cfg(target_os = "macos")]
+pub use renderer::{FrameOutcome, PlatformFonts, RenderConfig, Renderer, SkipReason};
