@@ -1148,6 +1148,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kelp-agents"
+version = "0.1.0"
+dependencies = [
+ "kelp-core",
+ "libc",
+ "log",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "kelp-app"
 version = "0.1.0"
 dependencies = [
