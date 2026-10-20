@@ -4,8 +4,8 @@
 //! - hook 和 OSC 7501 之间以**最近**的为准，这样 Claude 被 Esc 中断后（没有 hook，只有
 //!   OSC 的 idle）能回到空闲；但两者在 [`CONFLICT_WINDOW`] 之内先后到达时，以可信度高的 hook 为准。
 //! - 进程表和会话文件只说 busy/idle，只在这个会话还没有任何 hook 或 OSC 信号时才用。
-//! - agent 退出、shell 重新显示提示符（OSC 133;A）时，丢掉 working 和 blocked，保留 done 和
-//!   error（OSC 7501 规范的要求）。
+//! - agent 退出、shell 重新显示提示符（OSC 133;A）时，丢掉 working、blocked 和 idle，保留 done
+//!   和 error（OSC 7501 规范的要求）。
 //! - 同一个 pane 里嵌套的 `claude -p` 也会触发 hook（Otty 踩过的坑）：pid 或 session id 和
 //!   已经绑定的对不上，就当作嵌套调用忽略掉，免得短命的子会话覆盖真正的那个。
 
@@ -199,7 +199,7 @@ impl PaneAgent {
         other_pid || other_session
     }
 
-    /// agent 不在了：working 和 blocked 不再成立，done 和 error 留着给用户看。
+    /// agent 不在了：working、blocked、idle 不再成立，done 和 error 留着给用户看。
     fn agent_exited(&mut self) {
         self.pid = None;
         self.bypass = false;
