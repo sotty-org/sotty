@@ -14,6 +14,7 @@ mod sanitize;
 mod status;
 mod tabbar;
 mod tabs;
+mod themes;
 
 use winit::event_loop::EventLoop;
 

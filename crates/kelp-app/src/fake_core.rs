@@ -26,6 +26,8 @@ pub struct FakeCore {
     pub calls: Arc<Mutex<Vec<Call>>>,
     pub modes: Arc<Mutex<Modes>>,
     events: Vec<TermEvent>,
+    /// 等 PTY 线程取走的应答。`set_palette` 放一行 `palette-set`，代替真内核的 997 通知。
+    replies: Vec<u8>,
 }
 
 impl TerminalCore for FakeCore {
@@ -34,7 +36,9 @@ impl TerminalCore for FakeCore {
         self.events.push(TermEvent::Damage);
     }
 
-    fn take_replies(&mut self, _out: &mut Vec<u8>) {}
+    fn take_replies(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.replies);
+    }
 
     fn drain_events(&mut self, out: &mut Vec<TermEvent>) {
         out.append(&mut self.events);
@@ -103,7 +107,9 @@ impl TerminalCore for FakeCore {
 
     fn reply_clipboard(&mut self, _kind: ClipboardKind, _data: &[u8]) {}
 
-    fn set_palette(&mut self, _palette: &Palette) {}
+    fn set_palette(&mut self, _palette: &Palette) {
+        self.replies.extend_from_slice(b"palette-set\n");
+    }
 
     fn modes(&self) -> Modes {
         *self.modes.lock().unwrap()

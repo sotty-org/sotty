@@ -28,7 +28,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
-use kelp_core::ViewPoint;
+use kelp_core::{Appearance, ViewPoint};
 use kelp_render::theme::{Theme, UiColors};
 use kelp_render::ui::{Rect, UiList};
 use kelp_render::{
@@ -46,6 +46,7 @@ use crate::reload;
 use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabs::{TabId, TabList};
+use crate::themes;
 
 /// 按配置创建一个内核。联调期是 kelp-term 的 alacritty 后端，之后是 kelp-vt。
 pub type CoreFactory = Box<dyn Fn(&TermConfig) -> Box<dyn TerminalCore>>;
@@ -369,6 +370,12 @@ impl App {
             window.set_option_as_alt(OptionAsAlt::OnlyLeft);
         }
 
+        // 窗口还隐藏着，先选好主题再交给渲染器，第一帧就是对的颜色（kelp-shell.md §8.4）。
+        let resolved = self.select_theme(&window);
+        self.config_problems.extend(resolved.problems);
+        let mut render = render_config(&self.config);
+        render.theme = resolved.theme;
+
         let size = window.inner_size();
         let scale = window.scale_factor();
         let proxy = self.proxy.clone();
@@ -377,7 +384,7 @@ impl App {
             window.clone(),
             (size.width, size.height),
             scale,
-            render_config(&self.config),
+            render,
             Arc::new(move || {
                 let _ = proxy.send_event(UserEvent::RenderWake);
             }),
@@ -679,21 +686,66 @@ impl App {
             .collect()
     }
 
-    /// 换主题：渲染器先换，再让每个终端（包括后台 tab）换调色板，最后作废 tab 栏和状态条的
-    /// 缓存。渲染端不会因为 set_theme 自己让 UI 缓存失效；网格会自动整屏重建。
-    #[expect(dead_code, reason = "主题菜单或跟随系统外观接入后调用")]
-    fn set_theme(&mut self, theme: Theme) {
-        let palette = theme.palette();
-        for pane in self.panes.values() {
-            pane.core().lock().set_palette(&palette);
+    /// 按配置选主题（kelp-shell.md §8.4）。跟随系统时先把窗口的外观交还给系统，再读当前的
+    /// 明暗；固定一个主题时让窗口（红绿灯、原生控件）跟着主题的明暗走。winit 设了显式的外观
+    /// 之后不再发 `ThemeChanged`，正好只在跟随系统时收到它。
+    fn select_theme(&self, window: &Window) -> themes::Resolved {
+        let user_dir = config::default_path().and_then(|p| p.parent().map(|d| d.join("themes")));
+        let follow = matches!(self.config.theme, ThemeSpec::System { .. });
+        if follow {
+            window.set_theme(None);
         }
-        if let Some(w) = &mut self.window {
-            set_window_background(&w.window, &theme);
-            w.renderer.set_theme(theme);
-            w.tab_bar = None;
-            w.status = None;
+        let resolved = themes::resolve(
+            &self.config.theme,
+            to_appearance(window.theme()),
+            &self.config.colors,
+            user_dir.as_deref(),
+            kelp_render::theme::builtin_themes(),
+        );
+        if !follow {
+            window.set_theme(Some(to_winit(resolved.theme.appearance())));
+        }
+        resolved
+    }
+
+    /// 换主题：渲染器先换，再让每个终端（包括后台 tab）换调色板并把应答送出去，最后作废
+    /// tab 栏和状态条的缓存。新旧主题相同时什么也不做，内核不会收到 `set_palette`，也就
+    /// 不会推送 997。
+    fn apply_theme(&mut self, theme: Theme) {
+        let Some(w) = &mut self.window else { return };
+        if *w.renderer.theme() == theme {
+            return;
+        }
+        let palette = theme.palette();
+        set_window_background(&w.window, &theme);
+        w.renderer.set_theme(theme);
+        w.tab_bar = None;
+        w.status = None;
+        for pane in self.panes.values() {
+            pane.set_palette(&palette);
         }
         self.redraw();
+    }
+
+    /// 系统在浅色和深色之间切换了。只有 `theme` 写成表（跟随系统）时才换主题。
+    fn follow_system_appearance(&mut self) {
+        if !matches!(self.config.theme, ThemeSpec::System { .. }) {
+            return;
+        }
+        let Some(w) = &self.window else { return };
+        let resolved = self.select_theme(&w.window);
+        for problem in &resolved.problems {
+            warn!("theme: {}", crate::sanitize::clean(problem, 300));
+        }
+        // 比如只有深色那一边的主题文件找不到：切到深色时才会发现，这时提示一次。
+        if reload::should_report(&resolved.problems, &self.reported_problems, false) {
+            show_notice(
+                &w.window,
+                &config_problem_detail(&resolved.problems, None, &[]),
+            );
+            self.reported_problems = resolved.problems;
+        }
+        self.apply_theme(resolved.theme);
     }
 
     /// 取消某个 tab 上正在进行的组字：清掉渲染端的预编辑，让系统输入法丢掉 marked text
@@ -839,8 +891,11 @@ impl App {
             config::Reloaded::Loaded(loaded) => {
                 let changes = reload::Changes::between(&self.config, &loaded.config);
                 self.config = loaded.config;
-                notes = self.apply_config(&changes);
-                (loaded.problems, None)
+                let (applied, applied_notes) = self.apply_config(&changes);
+                notes = applied_notes;
+                let mut problems = loaded.problems;
+                problems.extend(applied);
+                (problems, None)
             }
         };
         config::cap(&mut problems);
@@ -860,30 +915,70 @@ impl App {
         self.watch_config();
     }
 
-    /// 把新配置里变了的部分用上。返回要告诉用户的说明（现在还不能热切换的项）。
-    fn apply_config(&mut self, changes: &reload::Changes) -> Vec<String> {
+    /// 把新配置里变了的部分用上。返回用的时候发现的问题（字体装不上、主题找不到），和
+    /// 要告诉用户的说明（现在还不能热切换的项）。
+    fn apply_config(&mut self, changes: &reload::Changes) -> (Vec<String>, Vec<String>) {
+        let mut problems = Vec::new();
         let mut notes = Vec::new();
         // 配置里的字号没变时保留 Cmd+=/- 调过的字号。
         if changes.font_size {
             self.set_font_size(self.config.font.size);
         }
-        // 换字体族要等渲染端的 set_font（kelp-shell.md §9.2）。
         if changes.font_face {
-            notes.push("Font family and fallback changes apply after Kelp restarts".to_owned());
+            problems.extend(self.apply_font_face());
         }
         // 下面这些还没接到渲染端，启动时也没用上，所以不能说"重启后生效"。
         if changes.cell_height {
             notes.push("font.cell_height is not used yet".to_owned());
         }
-        if changes.theme {
-            notes.push("theme and colors are not used yet".to_owned());
-        }
         if changes.text {
             notes.push("text.minimum_contrast and text.bold_is_bright are not used yet".to_owned());
         }
+        // 主题每次都重新选：配置里的名字没变，主题文件的内容也可能变了。没变时 apply_theme
+        // 什么也不做。
+        if let Some(w) = &self.window {
+            let resolved = self.select_theme(&w.window);
+            problems.extend(resolved.problems);
+            self.apply_theme(resolved.theme);
+        }
         // tab_position、sidebar_width 变了要重新划分窗口。
         self.relayout_if_changed();
-        notes
+        (problems, notes)
+    }
+
+    /// 换字体族和回退列表（kelp-shell.md §9.2）。渲染器换不上时保持原样，这里报问题，并把
+    /// 配置里的这两项改回渲染器实际在用的，下次重载才会再试。
+    fn apply_font_face(&mut self) -> Vec<String> {
+        let Some(w) = &mut self.window else {
+            return Vec::new();
+        };
+        let font = FontConfig {
+            family: self.config.font.family.clone(),
+            fallback: self.config.font.fallback.clone(),
+            size_pt: self.font_size,
+            ..w.renderer.font_config().clone()
+        };
+        if let Err(err) = w.renderer.set_font(font) {
+            let current = w.renderer.font_config();
+            self.config.font.family = current.family.clone();
+            self.config.font.fallback = current.fallback.clone();
+            return vec![format!("font: {err:#}; keeping the previous font")];
+        }
+        let problems = font_problems(w.renderer.missing_fonts(), &self.config.font.family);
+        self.fonts_changed();
+        problems
+    }
+
+    /// 渲染器换了字体之后：重建 UI 列表（它们按建的时候的字体度量排版，不重建的话下一帧
+    /// 还会按旧字体的尺寸画一次），作废缓存，按新的格子尺寸重算网格。
+    fn fonts_changed(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        w.tab_ui = UiList::new(w.renderer.text_measurer());
+        w.status_ui = UiList::new(w.renderer.text_measurer());
+        w.tab_bar = None;
+        w.status = None;
+        let grid = w.renderer.grid_size_for(w.chrome.grid);
+        self.grid_changed(grid);
     }
 
     /// 换字号，限制在配置允许的范围里。只记下要的字号，在 `about_to_wait` 里由
@@ -906,9 +1001,7 @@ impl App {
             self.font_size = current;
             return;
         }
-        w.tab_bar = None;
-        let grid = w.renderer.grid_size_for(w.chrome.grid);
-        self.grid_changed(grid);
+        self.fonts_changed();
     }
 
     /// 把菜单回调要用的状态抄过去（见 [`MenuState`]）。
@@ -1278,10 +1371,10 @@ impl App {
                 let c = &w.chrome;
                 (c.placement, c.tab_strip, c.reserve_x, c.title_strip)
             }),
-            colors: self
-                .window
-                .as_ref()
-                .map_or_else(|| Theme::dark().ui, |w| w.renderer.theme().ui.clone()),
+            colors: self.window.as_ref().map_or_else(
+                || Theme::dark().ui,
+                |w| chrome_colors(&w.renderer.theme().ui, w.focused),
+            ),
         }
     }
 
@@ -1920,6 +2013,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.mark_active_seen();
                 }
             }
+            WindowEvent::ThemeChanged(_) => self.follow_system_appearance(),
             WindowEvent::Occluded(occluded) => {
                 if let Some(w) = &mut self.window {
                     w.occluded = occluded;
@@ -2359,6 +2453,31 @@ fn titlebar(_window: &Window) -> (f32, Option<Rect>, bool) {
     (0.0, None, false)
 }
 
+/// tab 栏（和竖排时的标题条）用的颜色：窗口失焦时底色换成 `chrome_inactive_bg`，像原生
+/// 标题栏那样变淡（kelp-shell.md §8.5）。tab 的文字颜色不变。
+fn chrome_colors(ui: &UiColors, focused: bool) -> UiColors {
+    let mut colors = ui.clone();
+    if !focused {
+        colors.tab_bar_bg = ui.chrome_inactive_bg;
+    }
+    colors
+}
+
+/// winit 读到的窗口明暗。读不到时按深色处理（kelp-shell.md §8.4）。
+fn to_appearance(theme: Option<winit::window::Theme>) -> Appearance {
+    match theme {
+        Some(winit::window::Theme::Light) => Appearance::Light,
+        _ => Appearance::Dark,
+    }
+}
+
+fn to_winit(appearance: Appearance) -> winit::window::Theme {
+    match appearance {
+        Appearance::Light => winit::window::Theme::Light,
+        Appearance::Dark => winit::window::Theme::Dark,
+    }
+}
+
 /// 窗口背景色设成终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。
 fn set_window_background(window: &Window, theme: &Theme) {
     #[cfg(target_os = "macos")]
@@ -2750,6 +2869,16 @@ mod tests {
             ("Maple Mono NF CN", 15.0)
         );
         assert_eq!(render_config(&Config::default()).font.family, "Menlo");
+    }
+
+    #[test]
+    fn inactive_windows_use_the_inactive_chrome_background() {
+        let ui = Theme::light().ui;
+        assert_eq!(chrome_colors(&ui, true), ui);
+        let inactive = chrome_colors(&ui, false);
+        assert_eq!(inactive.tab_bar_bg, ui.chrome_inactive_bg);
+        assert_eq!(inactive.text, ui.text);
+        assert_eq!(inactive.tab_active_bg, ui.tab_active_bg);
     }
 
     #[test]
