@@ -290,6 +290,11 @@ pub struct App {
     /// 给菜单的 validateMenuItem 用的状态快照，每轮事件之后同步。
     #[cfg(target_os = "macos")]
     menu_state: Rc<MenuState>,
+    /// Dock 图标：哪些 tab 跳过了，以及现在显示的角标（变了才设）。
+    #[cfg(target_os = "macos")]
+    attention: crate::attention::Attention,
+    #[cfg(target_os = "macos")]
+    dock_badge: Option<String>,
 }
 
 /// AppKit 问菜单项能不能用时，App 正被事件循环借着，拿不到。所以 App 每轮事件之后把要用的
@@ -372,6 +377,10 @@ impl App {
             menu_bar: None,
             #[cfg(target_os = "macos")]
             menu_state: Rc::default(),
+            #[cfg(target_os = "macos")]
+            attention: Default::default(),
+            #[cfg(target_os = "macos")]
+            dock_badge: None,
         }
     }
 
@@ -1096,6 +1105,41 @@ impl App {
         self.menu_state.tab_count.set(self.tabs.len());
         if let Ok(mut core) = self.menu_state.active_core.try_borrow_mut() {
             *core = self.active_pane().map(|p| p.core().clone());
+        }
+    }
+
+    /// Dock 图标的角标和"跳一下"（规则见 `attention.rs`）。
+    #[cfg(target_os = "macos")]
+    fn sync_attention(&mut self, now: Instant) {
+        use crate::attention::{TabView, badge_count, badge_label};
+        let focused = self.window.as_ref().is_some_and(|w| w.focused);
+        let active = self.tabs.active();
+        let views: Vec<TabView> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let pane = self.panes.get(&tab)?;
+                let blocked_since = pane.agent.status(now).and_then(|s| {
+                    matches!(s.state, kelp_agents::AgentState::Blocked(_)).then_some(s.since)
+                });
+                Some(TabView {
+                    tab,
+                    status: pane.tab_status(now),
+                    blocked_since,
+                    visible: focused && active == Some(tab),
+                })
+            })
+            .collect();
+        let label = badge_label(badge_count(&views));
+        if label != self.dock_badge {
+            kelp_platform::set_dock_badge(label.as_deref());
+            self.dock_badge = label;
+        }
+        if self
+            .attention
+            .update(&views, kelp_platform::app_is_active())
+        {
+            kelp_platform::request_attention();
         }
     }
 
@@ -2366,7 +2410,10 @@ impl ApplicationHandler<UserEvent> for App {
         self.update_tooltip();
         self.note_missing_nerd_font();
         #[cfg(target_os = "macos")]
-        self.sync_menu_state();
+        {
+            self.sync_menu_state();
+            self.sync_attention(now);
+        }
         // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
         if self.apply_pending_grid() {
             self.redraw();

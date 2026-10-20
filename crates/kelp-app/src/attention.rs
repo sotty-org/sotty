@@ -1,0 +1,237 @@
+//! Dock 图标的角标和"跳一下"该怎么显示（kelp-f1 2026-10-20 定的规则）。纯逻辑，AppKit 调用在
+//! kelp-platform。
+//!
+//! - 角标：数"不是用户正看着的 tab、状态为 Blocked 或者 Done 还没看过"的 tab。用户正看着 =
+//!   活动 tab 并且窗口有焦点；Kelp 在后台时，活动 tab 也算没在看。
+//! - 跳一下：Kelp 在后台、有 tab 新变成 Blocked 时，用 informational 模式跳一次，Done 不跳。Kelp
+//!   在前台时变成的 Blocked，之后转到后台也不补跳。同一个 tab 跳过之后，要等用户看过它，再变成
+//!   Blocked 才算新的一次。
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use crate::tabbar::TabStatus;
+use crate::tabs::TabId;
+
+/// 一个 tab 此刻的情况。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabView {
+    pub tab: TabId,
+    /// tab 上显示的状态（Done 已读时是 None，见 `Pane::tab_status`）。
+    pub status: Option<TabStatus>,
+    /// 状态是 Blocked 时，这次 Blocked 从什么时候开始（区分是不是新的一次）。
+    pub blocked_since: Option<Instant>,
+    /// 用户正看着它：活动 tab，并且窗口有焦点。
+    pub visible: bool,
+}
+
+/// 角标上的数。
+pub fn badge_count(tabs: &[TabView]) -> usize {
+    tabs.iter()
+        .filter(|t| !t.visible && matches!(t.status, Some(TabStatus::Blocked | TabStatus::Done)))
+        .count()
+}
+
+/// 角标的文字：0 时不显示。
+pub fn badge_label(count: usize) -> Option<String> {
+    (count > 0).then(|| count.to_string())
+}
+
+/// 记着每个 tab 跳过没有。
+#[derive(Debug, Default)]
+pub struct Attention {
+    tabs: HashMap<TabId, Mark>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    /// 跳过之后、用户看到它之前为 false：这期间再变成 Blocked 也不跳。
+    armed: bool,
+    /// 已经处理过（跳过、在前台时出现，或者用户看到过）的那次 Blocked。
+    handled: Option<Instant>,
+}
+
+impl Default for Mark {
+    fn default() -> Self {
+        Mark {
+            armed: true,
+            handled: None,
+        }
+    }
+}
+
+impl Attention {
+    /// 按 tab 现在的情况更新，返回这次要不要跳。`app_active` 为 false 表示 Kelp 在后台。
+    pub fn update(&mut self, tabs: &[TabView], app_active: bool) -> bool {
+        self.tabs.retain(|id, _| tabs.iter().any(|t| t.tab == *id));
+        let mut bounce = false;
+        for t in tabs {
+            let mark = self.tabs.entry(t.tab).or_default();
+            if t.visible {
+                // 用户看到了：下一次 Blocked 可以再跳；正在 Blocked 的这一次算处理过。
+                mark.armed = true;
+                if t.blocked_since.is_some() {
+                    mark.handled = t.blocked_since;
+                }
+                continue;
+            }
+            let Some(since) = t.blocked_since else {
+                continue;
+            };
+            if mark.handled == Some(since) {
+                continue;
+            }
+            // Kelp 在前台时变成的 Blocked：角标已经能看到，之后转到后台也不补跳。
+            mark.handled = Some(since);
+            if !app_active && mark.armed {
+                bounce = true;
+                mark.armed = false;
+            }
+        }
+        bounce
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::tabs::TabList;
+
+    struct World {
+        ids: Vec<TabId>,
+        status: Vec<(Option<TabStatus>, Option<Instant>)>,
+        active: usize,
+        focused: bool,
+        t0: Instant,
+    }
+
+    impl World {
+        fn new(n: usize) -> World {
+            let mut tabs = TabList::default();
+            let ids = (0..n).map(|_| tabs.open()).collect();
+            World {
+                ids,
+                status: vec![(None, None); n],
+                active: 0,
+                focused: true,
+                t0: Instant::now(),
+            }
+        }
+
+        fn blocked(&mut self, i: usize, at: u64) {
+            self.status[i] = (
+                Some(TabStatus::Blocked),
+                Some(self.t0 + Duration::from_secs(at)),
+            );
+        }
+
+        fn set(&mut self, i: usize, s: Option<TabStatus>) {
+            self.status[i] = (s, None);
+        }
+
+        fn views(&self) -> Vec<TabView> {
+            self.ids
+                .iter()
+                .zip(&self.status)
+                .enumerate()
+                .map(|(i, (&tab, &(status, blocked_since)))| TabView {
+                    tab,
+                    status,
+                    blocked_since,
+                    visible: self.focused && i == self.active,
+                })
+                .collect()
+        }
+
+        fn count(&self) -> usize {
+            badge_count(&self.views())
+        }
+
+        fn close(&mut self, i: usize) {
+            self.ids.remove(i);
+            self.status.remove(i);
+            if i < self.active {
+                self.active -= 1;
+            }
+            self.active = self.active.min(self.ids.len().saturating_sub(1));
+        }
+    }
+
+    #[test]
+    fn badge_counts_blocked_and_unread_done_outside_the_visible_tab() {
+        let mut w = World::new(4);
+        w.blocked(1, 1);
+        w.set(2, Some(TabStatus::Done));
+        w.set(3, Some(TabStatus::Working));
+        assert_eq!(w.count(), 2);
+        // 正看着的 tab 不算。
+        w.blocked(0, 1);
+        assert_eq!(w.count(), 2);
+        // 切过去：那个 tab 不算了（Done 由 app 标成已读，状态变 None）。
+        w.active = 2;
+        w.set(2, None);
+        assert_eq!(w.count(), 2, "tab 0 is now out of sight");
+        // 窗口失焦：活动 tab 也算没在看。
+        w.focused = false;
+        w.blocked(2, 5);
+        assert_eq!(w.count(), 3);
+        // 回来。
+        w.focused = true;
+        assert_eq!(w.count(), 2);
+        // 关掉一个 Blocked 的 tab。
+        w.close(1);
+        assert_eq!(w.count(), 1);
+        assert_eq!(badge_label(0), None);
+        assert_eq!(badge_label(3).as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn bounces_once_per_blocked_until_seen() {
+        let mut w = World::new(2);
+        let mut a = Attention::default();
+        // Kelp 在前台：后台 tab 变 Blocked，不跳。
+        w.blocked(1, 1);
+        assert!(!a.update(&w.views(), true));
+        // 转到后台：前台时就有的那次 Blocked 不补跳。
+        w.focused = false;
+        assert!(!a.update(&w.views(), false));
+        // 在后台新进入 Blocked：跳一次，之后不再跳。
+        w.set(1, Some(TabStatus::Working));
+        assert!(!a.update(&w.views(), false));
+        w.blocked(1, 2);
+        assert!(a.update(&w.views(), false));
+        assert!(!a.update(&w.views(), false));
+        // 没看过之前又进了一次 Blocked：不跳。
+        w.blocked(1, 3);
+        assert!(!a.update(&w.views(), false));
+        // 回来看了这个 tab，再切走、转后台：还是同一次 Blocked，不跳。
+        w.focused = true;
+        w.active = 1;
+        assert!(!a.update(&w.views(), true));
+        w.active = 0;
+        w.focused = false;
+        assert!(!a.update(&w.views(), false));
+        // 看过之后新的一次 Blocked：跳。
+        w.blocked(1, 4);
+        assert!(a.update(&w.views(), false));
+        // Done 不跳。
+        w.set(0, Some(TabStatus::Done));
+        assert!(!a.update(&w.views(), false));
+    }
+
+    #[test]
+    fn the_active_tab_counts_when_kelp_is_in_the_background() {
+        let mut w = World::new(1);
+        let mut a = Attention::default();
+        w.focused = false;
+        w.blocked(0, 1);
+        assert_eq!(w.count(), 1);
+        assert!(a.update(&w.views(), false));
+        // 关掉 tab 后记录也清掉；同一个 id 不会复用，所以只是不留垃圾。
+        w.close(0);
+        assert!(!a.update(&w.views(), false));
+        assert!(a.tabs.is_empty());
+    }
+}

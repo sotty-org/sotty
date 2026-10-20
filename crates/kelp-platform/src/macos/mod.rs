@@ -1,12 +1,14 @@
 //! macOS 实现（objc2 + AppKit）。所有 AppKit 调用都要在主线程上，入口用 `MainThreadMarker` 保证。
 
 mod dialog;
+mod dock;
 mod menu;
 mod terminate;
 mod view;
 mod window;
 
 pub use dialog::{confirm, confirm_sheet, notice};
+pub use dock::{app_is_active, dock_badge, request_attention, set_dock_badge};
 
 pub use menu::MenuBar;
 pub use terminate::{handle_terminate_requests, reply_to_terminate, terminate_pending};

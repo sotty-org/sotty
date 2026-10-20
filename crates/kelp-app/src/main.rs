@@ -1,4 +1,6 @@
 mod app;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod attention;
 mod chrome;
 mod closing;
 mod commands;
