@@ -282,6 +282,7 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 鼠标移到屏幕顶部时，滑出的菜单栏会不会盖住 tab，被盖住时还能不能点到 tab；
    - 退出全屏后，红绿灯和 tab 栏的位置要恢复原样。
 6. 三种 tab 位置各跑一遍 1–3 项。
+7. 组字时的快捷键（命令表接入后）：用简体拼音输入 `ni` 但不上屏，再分别按 Cmd+T、Cmd+1、Cmd+V。每次命令都应该执行，组字被丢掉、候选窗消失，新 tab 里没有落进"你"或 "ni"（§10.3）。
 
 ## 8. 主题系统（待补）
 
@@ -300,3 +301,141 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 - 【事实】`reload_fonts` 不重建 `UiTextSystem`，所以热重载后 UI 文字不会更新。kelp-31 会在对齐 `set_font` 时一起解决（orchestrator 2026-10-20）。
 - `Config` 实现了 `PartialEq`。热重载的流程是：文件变化 → 重新 `load` → 发 `UserEvent` → 比较新旧配置，按差异重建字体、换调色板或者重算 chrome。
 - 配置导入和互通（Otty、Ghostty）：等调研出来。
+
+## 10. 命令表（草案，待 orchestrator 审）
+
+依据：用户已定"菜单栏、右键菜单、命令面板、快捷键共用一份命令表"（`kelp-core.md` 末尾）。本节只写设计，代码等 kelp-aa 那批合入 main、我 rebase 之后再动。现状以 kelp-aa 的 `13e4c74` 为准。
+
+### 10.1 现状盘点
+
+【事实】命令表已经有了，在 `crates/kelp-app/src/commands.rs`：
+
+- `Action` 枚举，加上静态表 `COMMANDS: &[Command]`。每条命令有标题（sentence case，有测试检查）、所在菜单 `MenuSlot`、`separator_before`，以及 mac 和其他平台各一组快捷键。每组的第一个显示在菜单上，其余是别名。
+- `lookup(platform, key, mods)` 要求修饰键完全相等才算命中（多按一个 Option 就不算，留给内核）。`runs_on(action, repeat)` 规定只有切 tab 和翻页会跟着按键自动重复。`menu_bar()` 从表生成 `MenuBarSpec`，`CommandId` 就是命令在表里的下标。
+- 测试：快捷键查找、平台差异、没有两条命令共用一个快捷键、菜单 id 能映射回命令、自动重复规则、标题是 sentence case。
+
+| 命令 | macOS | 其他平台 | 菜单 | 自动重复 |
+|---|---|---|---|---|
+| New tab | Cmd+T | Ctrl+Shift+T | Shell | 否 |
+| Close tab | Cmd+W | Ctrl+Shift+W | Shell | 否 |
+| Copy | Cmd+C | Ctrl+Shift+C | Edit | 否 |
+| Paste | Cmd+V | Ctrl+Shift+V | Edit | 否 |
+| Scroll up / down one page | Shift+PageUp / PageDown | 同左 | View | 是 |
+| Scroll to top / bottom | Cmd+↑ / Cmd+↓ | 无 | View | 否 |
+| Show previous / next tab | Cmd+Shift+[ / ]（`{` `}` 是别名） | Ctrl+Shift+Tab / Ctrl+Tab | Window | 是 |
+| Select tab 1–8、Select last tab | Cmd+1–8、Cmd+9 | Alt+1–8、Alt+9 | Window | 否 |
+| Quit | Cmd+Q | 无 | 应用菜单（平台放） | 否 |
+
+各条路径在哪里：
+
+- **菜单栏**：`kelp-platform/src/macos/menu.rs`。
+  - 应用菜单（About、Services、Hide、Hide others、Show all、Quit）由平台生成，Window 菜单的 Minimize、Zoom、Bring all to front 由平台补上。
+  - **只有带 Cmd 的快捷键会装成 key equivalent**。【事实】给 Shift+PageUp 装了 key equivalent 之后，不带 Shift 的 PageUp 也会被菜单吃掉（`tests/macos_menu.rs`）。
+  - 菜单项点击后回调 `(CommandId, is_repeat)`，app 发 `UserEvent::Command`，最后进 `App::perform`。
+- **键盘**：`app.rs` 的 `handle_key`。
+  - 松开：按 `held_keys` 只把"按下时交给过内核"的键交给内核。
+  - 按下：先 `commands::lookup`，命中就按 `runs_on` 判断后执行 `perform`，不命中再交给内核编码（`keymap::from_winit`，kitty 协议也在这里）。
+  - 子进程已退出时，按普通键会关掉 tab（`closes_exited_tab`），这条不走命令表。
+- **执行**：`App::perform(action)` 一个 match 处理全部命令，菜单和键盘两条路径都汇到这里。
+- **还没有的**：
+  - 右键菜单：没有处理右键；
+  - 命令面板；
+  - 字号加减（Cmd+= / Cmd+- / Cmd+0）：不在表里，代码里也没有字号命令；
+  - Select all、Find、Clear、Rename tab、Open config、Reload config、Toggle full screen；
+  - 菜单项的启用状态：没有 `validateMenuItem`，所有项永远可点。
+
+### 10.2 命令表的结构
+
+在现有 `Command` 上扩展，不推倒重来。执行仍然集中在 `App::perform`，表里只放数据。
+
+```rust
+pub struct Command {
+    pub action: Action,
+    /// 稳定的字符串 id，给配置文件改快捷键、命令面板搜索和日志用。表里的下标会随增删变化，
+    /// 不能给用户用。命名照现行规则写成 snake_case（如 "new_tab"、"select_tab_1"），
+    /// 最终风格等调研的导入一节（§5 待定）。
+    pub id: &'static str,
+    pub title: &'static str,                 // 英文 sentence case，不带感叹号
+    pub mac: &'static [Chord],
+    pub other: &'static [Chord],
+    /// 什么时候可用。决定菜单项是否变灰、命令面板里是否列出、快捷键是否消费按键（§10.3）
+    pub when: When,
+    /// 不可用时按键怎么处理：true 表示放给终端，就像没绑定过（Ghostty 的 `performable`），
+    /// 这样的命令不能装 key equivalent（§10.3 实测）；false 表示吃掉按键。第一版全是 false
+    pub pass_through_when_unavailable: bool,
+    pub repeat: bool,                        // 取代 runs_on 里的 match
+    pub places: &'static [Place],            // 出现在哪些菜单
+}
+
+pub enum When {
+    Always,
+    HasSelection,      // Copy
+    HasTab,            // Close tab
+    MultipleTabs,      // 上一个 / 下一个 tab
+    TabExists(usize),  // Select tab N
+    HasLinkUnderPointer, // 右键菜单里的 Open link / Copy link
+}
+
+pub enum Place {
+    MenuBar { menu: MenuSlot, separator_before: bool },
+    TerminalContextMenu,   // 终端区右键
+    TabContextMenu,        // tab 上右键
+    Palette,               // 命令面板（还没做，先占位）
+}
+```
+
+- **启用条件是纯函数** `when.holds(&CommandContext)`。`CommandContext` 是 app 每次状态变化时更新的一份小快照：有没有选区、tab 数量、活动 tab 序号、指针下有没有链接、是否在组字。菜单、命令面板、键盘三条路径都读这一份。
+- **菜单项变灰**：kelp-platform 的 `KelpMenuTarget` 加上 `validateMenuItem:`，回调 app 给的 `Fn(CommandId) -> bool`，由 app 用上面那份快照回答。AppKit 在打开菜单和匹配 key equivalent 时都会调它。
+- **右键菜单**：kelp-platform 新增 `popup_context_menu(ns_view, &[MenuItemSpec], at)`，复用 `MenuItemSpec` 和 `MenuTarget`，内容由 `places` 生成。Services 子菜单由系统补上（`ui-approaches.md` §3 第 2 点）。
+- **命令面板**：只读这张表（标题、id、当前快捷键、`when`），第一版不做 UI。
+- **哪些命令不进表**：
+  - 退出后按任意键关 tab（`closes_exited_tab`），它是 pane 的状态，不是命令；
+  - 鼠标操作，比如点 tab、拖窗口。
+- 第一批要补进表的：字号加减（Cmd+=、Cmd+-、Cmd+0，需要 kelp-31 的 `set_font_size` 或同类接口）、Select all、Toggle full screen、Open config。其他项等功能本身做出来再加。
+
+### 10.3 快捷键分发顺序
+
+**macOS 上一次按键的路径**（【事实】来自 winit 源码和现有测试；【推断】的地方单独标出）：
+
+1. `NSApplication sendEvent:` 先把带 Cmd 的按键当作 key equivalent 处理：先问 key window 的视图树（`performKeyEquivalent:`），再问主菜单。【事实】winit 的视图没有覆盖 `performKeyEquivalent:`（`view.rs` 里没有），所以视图树返回 NO，**主菜单先于 winit 拿到 Cmd 组合键**。菜单命中并且项可用时，命令执行，这次按键**不会再到 keyDown**，app 收不到 `KeyboardInput`。现有代码的 `held_keys` 注释也写了这一点。
+2. 菜单没有命中：进 winit 视图的 `keyDown:`，先调 `interpretKeyEvents`，也就是交给输入法。【事实】输入法消费了这次按键（产生 preedit 或 commit）时，winit **不发** `KeyboardInput`（`view.rs` L479–L497）。
+3. 输入法没消费：winit 发 `KeyboardInput`，app 的 `handle_key` 查命令表，命中就执行，否则交给内核编码。
+
+**规则**：
+
+| 情况 | 处理 | 依据 |
+|---|---|---|
+| 带 Cmd 的快捷键 | 由菜单 key equivalent 处理（第 1 步） | 菜单上显示的快捷键和实际行为一定一致；系统的按键重映射、菜单栏搜索也能找到它 |
+| 不带 Cmd 的快捷键（Shift+PageUp） | 不装 key equivalent，在第 3 步由 `handle_key` 匹配 | 装了会吃掉不带修饰的 PageUp（现有测试） |
+| **正在组字**，按带 Cmd 的快捷键 | 【推断】菜单仍然先拿到，命令照常执行。会改变当前 pane 的命令（切 tab、关 tab、Paste）先调现有的 `cancel_composition`，丢掉组字再执行 | 第 1 步排在输入法之前。Paste 时组字残留在光标处、粘贴的内容插到它前面，这种情况要避免 |
+| **正在组字**，按不带 Cmd 的快捷键 | 交给输入法（第 2 步），不执行命令 | 输入法常用 PageUp/PageDown 给候选翻页，应该让它拿到 |
+| **程序开了 kitty 键盘协议** | 命令表优先，命中的键不交给程序；没命中的才按 kitty 协议编码 | 用户必须随时能关 tab、切 tab。【推断】Ghostty 和 kitty 也是终端快捷键优先，没有专门查证 |
+| 命令**不可用**（第一版的全部命令） | 菜单项变灰，按键被菜单吃掉，什么也不做 | 【实测】见下文。和 Terminal.app、iTerm2 的习惯一致：Cmd+C 永远是复制，不交给程序 |
+| 命令不可用，并且 `pass_through_when_unavailable = true`（以后才有） | 这条命令**不装 key equivalent**，按键走第 2、3 步，由 `handle_key` 判断：可用就执行，不可用就交给内核 | Ghostty 的 `performable`（`Config.zig` 的 keybind 文档，MIT） |
+| 自动重复 | 按 `repeat` 字段，菜单和键盘两条路径都用它 | 现有 `runs_on` 的规则 |
+
+- 【实测】（2026-10-20，macOS 27.0.1，进程内实验：合成 NSEvent 直接交给自己的 NSMenu，不碰系统事件，不开窗口）**变灰的菜单项照样吃掉 key equivalent**。无论是 `validateMenuItem:` 返回 NO（autoenablesItems 打开），还是手动 `setEnabled(false)`，`performKeyEquivalent:` 都返回 YES，action 不执行，按键也不会再到 keyDown。所以"菜单项变灰后放行给终端"这条路走不通。
+- 这和 Ghostty 的做法吻合：它让 `performable` 的快捷键**不出现在菜单上**，原因写的是 "menu shortcuts force the action to be performed regardless of the state of the terminal"，并在自己视图的 `performKeyEquivalent:` 里先判断能不能执行（`SurfaceView_AppKit.swift`）。
+- 结论：
+  - **第一版**：所有带 Cmd 的命令都装 key equivalent，不可用时变灰、吃掉按键。菜单上的快捷键标注完整。`pass_through_when_unavailable` 字段先留着，默认 false。
+  - **以后**某条命令要"不可用时放给终端"（比如程序用 kitty 协议绑定了 Cmd+C）：这条命令不装 key equivalent，由 `handle_key` 在第 3 步判断。代价是菜单上看不到它的快捷键标注。到时候再决定要不要像 Ghostty 那样在 `KelpWinitView` 里加 `performKeyEquivalent:`。
+  - 【推断】走第 3 步的 Cmd 组合键，`interpretKeyEvents` 可能把它映射成 `doCommandBySelector:`（比如 Cmd+. → `cancel:`），winit 这时仍然会转发 `KeyboardInput`（`forward_key_to_app`）。真要做时先实测。
+- 键盘布局：【推断】非美式布局下，`Cmd+Shift+[` 这类依赖符号键的组合可能对不上，Warp #341 就是这类问题。现有表已经把 `{`、`}` 列成别名，接入配置时再整体看一遍。
+
+### 10.4 用户改快捷键（只定位置）
+
+- 位置：配置文件里单独一节，键是命令的字符串 `id`，值是快捷键列表。设为空表示解绑。语法（键名风格、修饰键写法、怎么解绑）等调研的导入一节出来再定。
+- 加载顺序：表里的默认值 → 配置覆盖 → 冲突检查（同一个快捷键绑了两条命令，报配置问题，后写的生效）。
+- 菜单栏要用覆盖后的结果重新生成：热重载时调 `MenuBar::install` 重装。重装时旧的 `MenuBar` 要先保留，等新菜单装上再 drop，避免中间有一段时间菜单失效。
+- 只有带 Cmd 的组合装成 key equivalent，这条规则不变，用户绑定的组合也一样。
+
+### 10.5 测试
+
+| 测试 | 位置 | 内容 |
+|---|---|---|
+| 分发规则 | `commands.rs` 单元测试，纯函数 `dispatch(&Command 表, chord, &CommandContext, source) -> Dispatch { Run(Action), PassToTerminal, Swallow }` | 上表每一行：组字时、kitty 协议开着时、命令不可用时的两种取值、自动重复、修饰键多一个时不命中 |
+| 启用条件 | 单元测试 | 每个 `When` 在边界上的结果：0 个、1 个、9 个以上 tab，有没有选区，有没有链接 |
+| 菜单和表一一对应 | 单元测试，扩展现有的 `menu_ids_map_back_to_actions` | 每条带 `MenuBar` 的命令在 `menu_bar()` 里恰好出现一次；菜单上显示的快捷键就是表里的第一个；不带 Cmd 的快捷键不生成 key equivalent；`id` 不重复，并且都是 snake_case |
+| 右键菜单内容 | 单元测试 | 给定 `CommandContext`，生成的 `MenuItemSpec` 列表（有链接时多出 Open link） |
+| 变灰项吃掉按键 | `kelp-platform/tests/macos_menu.rs` 扩展（已有的进程内测试：合成 NSEvent 交给自己的 app，不碰系统事件、不开窗口） | 把 §10.3 的实测变成回归测试：validate 返回 NO 的 Cmd+C 项，`performKeyEquivalent` 返回 YES 并且不触发回调；validate 返回 YES 时触发。系统行为一旦变化，§10.3 的结论要重看 |
+| 组字时的 Cmd 快捷键 | 手动验证（加到 §7） | 拼音组字时按 Cmd+T、Cmd+1、Cmd+V：命令执行，组字被丢掉，候选窗消失，没有字落进新 tab |
