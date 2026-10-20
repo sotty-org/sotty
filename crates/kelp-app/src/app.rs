@@ -30,6 +30,7 @@ use kelp_render::{
     FontConfig, FrameOutcome, GpuContext, Preedit, RenderConfig, Renderer, SkipReason,
 };
 
+use crate::chrome::{self, Chrome, ChromeInput, TabPlacement};
 use crate::commands::{self, Action, Platform};
 use crate::config::{self, Config};
 use crate::ipc::{self, IpcSink, Tokens};
@@ -142,13 +143,15 @@ struct WindowState {
     renderer: Renderer,
     /// 渲染器按窗口尺寸和字体度量算出的网格，所有 pane 共用。
     grid: GridState,
+    /// 窗口里各区域的位置（tab 栏、网格、拖动区），窗口尺寸、全屏、scale 变化时重算。
+    chrome: Chrome,
     focused: bool,
     occluded: bool,
     /// 失败帧的重试节奏。
     retry: FrameRetry,
     /// 上次交给 `set_ime_cursor_area` 的矩形，只在变化时再调（§3.2）。
     ime_area: Option<Rect>,
-    /// tab 栏的绘制命令，和上次据以构建它的模型、宽度。模型没变就不重建。
+    /// tab 栏的绘制命令，和上次据以构建它的模型、布局。模型没变就不重建。
     tab_ui: UiList,
     tab_bar: Option<TabBarKey>,
     /// 指针在 tab 栏上的位置（悬停的 tab、关闭按钮或加号）。
@@ -229,6 +232,16 @@ impl App {
             .with_title("Kelp")
             .with_inner_size(LogicalSize::new(1000.0, 640.0))
             .with_visible(false);
+        // 透明标题栏、内容铺满：标题栏这一条显示的是我们画的 tab 栏，颜色跟着主题走；
+        // 标题文字隐藏，但标题照样设，Window 菜单和 Mission Control 要用（kelp-shell.md §2）。
+        #[cfg(target_os = "macos")]
+        let attrs = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true)
+                .with_title_hidden(true)
+        };
         let window = Arc::new(event_loop.create_window(attrs)?);
 
         // 一直开着 IME：macOS 上 dead key 组合也要靠它（§3.2）。
@@ -251,7 +264,9 @@ impl App {
                 let _ = proxy.send_event(UserEvent::RenderWake);
             }),
         )?;
-        let grid = renderer.grid_size_for(grid_rect(renderer.window_rect()));
+        set_window_background(&window, renderer.theme());
+        let chrome = chrome::layout(&chrome_input(&window, renderer.window_rect()));
+        let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
         window.set_visible(true);
@@ -267,6 +282,7 @@ impl App {
             window,
             renderer,
             grid: GridState::new(grid),
+            chrome,
             focused: true,
             occluded: false,
             ime_area: None,
@@ -527,6 +543,7 @@ impl App {
             pane.core().lock().set_palette(&palette);
         }
         if let Some(w) = &mut self.window {
+            set_window_background(&w.window, &theme);
             w.renderer.set_theme(theme);
             w.tab_bar = None;
             w.status = None;
@@ -830,7 +847,7 @@ impl App {
         {
             let model = self.tab_bar_model();
             let w = self.window.as_mut().expect("checked above");
-            let layout = tabbar::layout(model.tabs.len(), key.width, model.active);
+            let layout = tab_layout(&w.chrome, model.tabs.len(), model.active);
             tabbar::build(&mut w.tab_ui, &model, &layout, &key.colors);
             w.tab_bar = Some(key);
         }
@@ -857,7 +874,7 @@ impl App {
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
         if let Some(pane) = pane.as_deref_mut() {
-            pane.draw(&mut frame, grid_rect(window_rect));
+            pane.draw(&mut frame, w.chrome.grid);
         }
         // 画在网格之上。
         frame.ui(&mut w.status_ui);
@@ -908,10 +925,10 @@ impl App {
                 .collect(),
             active: self.tabs.active_index(),
             hovered: self.window.as_ref().and_then(|w| w.tab_hover),
-            width: self
+            bar: self
                 .window
                 .as_ref()
-                .map_or(0.0, |w| w.renderer.window_rect().w),
+                .map(|w| (w.chrome.tab_strip, w.chrome.reserve_x)),
             colors: self
                 .window
                 .as_ref()
@@ -997,15 +1014,11 @@ impl App {
             .pointer
             .map(|(x, y)| ((x / scale) as f32, (y / scale) as f32));
         // 指针不在 tab 栏上（大多数时候）：不用算布局。动画期间这里每帧都会跑。
-        let in_bar = pointer.is_some_and(|(_, y)| y < tabbar::BAR_HEIGHT);
+        let in_bar = pointer.is_some_and(|(x, y)| chrome::contains(w.chrome.tab_strip, x, y));
         if !in_bar && w.tooltip.is_none() {
             return;
         }
-        let layout = tabbar::layout(
-            self.tabs.len(),
-            w.renderer.window_rect().w,
-            self.tabs.active_index(),
-        );
+        let layout = tab_layout(&w.chrome, self.tabs.len(), self.tabs.active_index());
         let bypass: Vec<bool> = self
             .tabs
             .iter()
@@ -1031,29 +1044,60 @@ impl App {
         }
     }
 
+    /// 物理像素坐标换成逻辑 pt。
+    fn logical(w: &WindowState, pos: (f64, f64)) -> (f32, f32) {
+        let scale = w.window.scale_factor();
+        ((pos.0 / scale) as f32, (pos.1 / scale) as f32)
+    }
+
     fn in_tab_bar(&self, pos: (f64, f64)) -> bool {
-        self.window
-            .as_ref()
-            .is_some_and(|w| pos.1 / w.window.scale_factor() < f64::from(tabbar::BAR_HEIGHT))
+        self.window.as_ref().is_some_and(|w| {
+            let (x, y) = Self::logical(w, pos);
+            chrome::contains(w.chrome.tab_strip, x, y)
+        })
     }
 
     /// 物理像素坐标落在 tab 栏的哪里。
     fn tab_bar_hit(&self, pos: (f64, f64)) -> Option<Hit> {
         let w = self.window.as_ref()?;
-        let scale = w.window.scale_factor();
-        let layout = tabbar::layout(
-            self.tabs.len(),
-            w.renderer.window_rect().w,
-            self.tabs.active_index(),
-        );
-        tabbar::hit(&layout, (pos.0 / scale) as f32, (pos.1 / scale) as f32)
+        let layout = tab_layout(&w.chrome, self.tabs.len(), self.tabs.active_index());
+        let (x, y) = Self::logical(w, pos);
+        tabbar::hit(&layout, x, y)
+    }
+
+    /// 窗口尺寸、全屏状态或 scale 变了：重读标题栏几何，重算各区域，tab 栏要重建。
+    fn relayout(&mut self) {
+        if let Some(w) = &mut self.window {
+            w.chrome = chrome::layout(&chrome_input(&w.window, w.renderer.window_rect()));
+            w.tab_bar = None;
+        }
+    }
+
+    /// 在 tab 栏的拖动区（不在 tab、×、+ 上）按下左键：单击拖动窗口，双击按系统设置缩放或
+    /// 最小化（kelp-shell.md §2.4）。winit 在 mouseDown 里同步分发事件，这时 AppKit 的
+    /// 当前事件就是这次按下。
+    fn titlebar_press(&self, pos: (f64, f64)) {
+        let Some(w) = &self.window else { return };
+        let (x, y) = Self::logical(w, pos);
+        if !w.chrome.in_drag(x, y) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(handle) = w.window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe { kelp_platform::titlebar_mouse_down(handle.ns_view) };
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = w.window.drag_window();
     }
 
     /// 指针所在格子上现在的超链接。每次都重新问内核，不用缓存：内容可能已经滚动了。
     fn link_under(&self, pos: (f64, f64)) -> Option<kelp_core::Hyperlink> {
         let w = self.window.as_ref()?;
         let m = w.renderer.cell_metrics();
-        let origin = grid_origin_px(w.window.scale_factor());
+        let origin = grid_origin_px(w.chrome.grid, w.window.scale_factor());
         let point = cell_at(pos, origin, (m.cell_w, m.cell_h), w.grid.current())?;
         self.active_pane()?.link_at(point)
     }
@@ -1093,7 +1137,7 @@ impl App {
                 // 关闭在松开时才执行（见 `release_click`），按下只记下是哪个 ×。
                 Some(Hit::Close(i)) => self.pressed_close = self.tabs.get(i),
                 Some(Hit::Plus) => self.open_tab(event_loop),
-                None => {}
+                None => self.titlebar_press(pos),
             }
             return;
         }
@@ -1345,27 +1389,33 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => self.release_click(event_loop),
             WindowEvent::Resized(size) => {
+                // 进出全屏也会来一次 Resized，红绿灯的让位跟着重读。
                 if let Some(w) = &mut self.window {
                     w.renderer.resize((size.width, size.height));
-                    let grid = w
-                        .renderer
-                        .grid_size_for(grid_rect(w.renderer.window_rect()));
+                }
+                self.relayout();
+                if let Some(w) = &self.window {
+                    let grid = w.renderer.grid_size_for(w.chrome.grid);
                     self.grid_changed(grid);
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 info!("scale factor changed to {scale_factor}");
                 // winit 保持逻辑尺寸，随后还会来一次 Resized（§4.3）。
-                if let Some(w) = &mut self.window {
-                    match w.renderer.set_scale_factor(scale_factor) {
-                        Ok(_) => {
-                            let grid = w
-                                .renderer
-                                .grid_size_for(grid_rect(w.renderer.window_rect()));
+                let applied = self
+                    .window
+                    .as_mut()
+                    .map(|w| w.renderer.set_scale_factor(scale_factor));
+                match applied {
+                    Some(Ok(_)) => {
+                        self.relayout();
+                        if let Some(w) = &self.window {
+                            let grid = w.renderer.grid_size_for(w.chrome.grid);
                             self.grid_changed(grid);
                         }
-                        Err(err) => warn!("failed to apply scale factor {scale_factor}: {err:#}"),
                     }
+                    Some(Err(err)) => warn!("failed to apply scale factor {scale_factor}: {err:#}"),
+                    None => {}
                 }
             }
             WindowEvent::RedrawRequested => self.render(),
@@ -1519,7 +1569,8 @@ struct TabBarKey {
     tabs: Vec<(TabId, u64, bool, Option<TabStatus>, bool)>,
     active: usize,
     hovered: Option<Hit>,
-    width: f32,
+    /// tab 栏的矩形和给红绿灯让出的起点。
+    bar: Option<(Rect, f32)>,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
     colors: UiColors,
 }
@@ -1614,22 +1665,70 @@ fn closes_exited_tab(key: &Key, mods: ModifiersState) -> bool {
     )
 }
 
-/// 网格占的区域：tab 栏以下的整个窗口，逻辑像素。
-fn grid_rect(window: Rect) -> Rect {
-    Rect::new(
-        0.0,
-        tabbar::BAR_HEIGHT,
-        window.w,
-        (window.h - tabbar::BAR_HEIGHT).max(0.0),
-    )
+/// 读标题栏几何，拼出 [`chrome::layout`] 的输入。第一版只有顶部 tab 栏。
+fn chrome_input(window: &Window, window_rect: Rect) -> ChromeInput {
+    let (titlebar_height, buttons) = titlebar(window);
+    ChromeInput {
+        width: window_rect.w,
+        height: window_rect.h,
+        placement: TabPlacement::Top,
+        titlebar_height,
+        buttons,
+        sidebar_width: chrome::DEFAULT_SIDEBAR,
+        title_strip: true,
+    }
+}
+
+/// 系统标题栏压在内容上的高度和红绿灯区域，逻辑 pt。全屏时是 (0, None)。
+#[cfg(target_os = "macos")]
+fn titlebar(window: &Window) -> (f32, Option<Rect>) {
+    let metrics = window.window_handle().ok().and_then(|handle| {
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return None;
+        };
+        // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+        unsafe { kelp_platform::titlebar_metrics(handle.ns_view) }
+    });
+    let Some(m) = metrics else {
+        return (0.0, None);
+    };
+    let buttons = m
+        .buttons
+        .map(|b| Rect::new(b.x as f32, b.y as f32, b.w as f32, b.h as f32));
+    (m.height as f32, buttons)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn titlebar(_window: &Window) -> (f32, Option<Rect>) {
+    (0.0, None)
+}
+
+/// 窗口背景色设成终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。
+fn set_window_background(window: &Window, theme: &Theme) {
+    #[cfg(target_os = "macos")]
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+    {
+        let bg = theme.terminal.bg;
+        // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+        unsafe { kelp_platform::set_window_background(handle.ns_view, [bg.r, bg.g, bg.b]) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, theme);
+}
+
+fn tab_layout(chrome: &Chrome, count: usize, active: usize) -> tabbar::Layout {
+    tabbar::layout(chrome.tab_strip, chrome.reserve_x, count, active)
 }
 
 /// 第一个格子左上角在窗口里的物理像素坐标：网格区域的原点加上留白，算法和渲染器的
-/// `Frame::pane` 一致。渲染端的 `ime_cursor_area` 进 main 以后，候选窗改用它给的坐标。
-fn grid_origin_px(scale_factor: f64) -> (u32, u32) {
+/// `Frame::pane` 一致（逻辑坐标乘 scale 后四舍五入，再加四舍五入过的留白）。
+fn grid_origin_px(grid: Rect, scale_factor: f64) -> (u32, u32) {
+    let s = scale_factor as f32;
     let pad = (RenderConfig::default().padding as f64 * scale_factor).round() as u32;
-    let top = (f64::from(tabbar::BAR_HEIGHT) * scale_factor).round() as u32;
-    (pad, top + pad)
+    let x = (grid.x * s).round().max(0.0) as u32;
+    let y = (grid.y * s).round().max(0.0) as u32;
+    (x + pad, y + pad)
 }
 
 /// 窗口内的物理像素坐标 → 视口里的格子。`origin` 是第一个格子的左上角。落在留白、
@@ -1869,18 +1968,22 @@ mod tests {
 
     #[test]
     fn grid_sits_below_the_tab_bar() {
-        // 2x 屏：tab 栏 34 逻辑像素 = 68 物理像素，再加 6 逻辑像素的留白。
-        assert_eq!(grid_origin_px(2.0), (12, 68 + 12));
-        let rect = grid_rect(Rect::new(0.0, 0.0, 800.0, 600.0));
-        assert_eq!(
-            (rect.y, rect.h),
-            (tabbar::BAR_HEIGHT, 600.0 - tabbar::BAR_HEIGHT)
-        );
+        // macOS 27 的透明标题栏：tab 栏 32 pt，红绿灯在 x 9..69（kelp-shell.md §2.2）。
+        let chrome = chrome::layout(&ChromeInput {
+            width: 800.0,
+            height: 600.0,
+            placement: TabPlacement::Top,
+            titlebar_height: 32.0,
+            buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
+            sidebar_width: chrome::DEFAULT_SIDEBAR,
+            title_strip: true,
+        });
+        assert_eq!((chrome.grid.y, chrome.grid.h), (32.0, 568.0));
+        // 2x 屏：tab 栏 32 逻辑像素 = 64 物理像素，再加 6 逻辑像素的留白。
+        let origin = grid_origin_px(chrome.grid, 2.0);
+        assert_eq!(origin, (12, 64 + 12));
         // tab 栏里的点不落在任何格子上。
-        assert_eq!(
-            cell_at((100.0, 40.0), grid_origin_px(2.0), (16, 32), GRID),
-            None
-        );
+        assert_eq!(cell_at((100.0, 40.0), origin, (16, 32), GRID), None);
     }
 
     #[test]
