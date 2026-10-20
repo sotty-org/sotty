@@ -177,6 +177,12 @@ impl Terminal {
         }
     }
 
+    /// 粘贴的内容会不会被当成命令执行（含换行、回车，或者 bracketed paste 的结束标记）。
+    /// 不安全时 app 应该先请用户确认。和终端当前模式无关，偏保守（libghostty 的规则）。
+    pub fn paste_is_safe(text: &str) -> bool {
+        !text.contains(['\n', '\r']) && !text.contains("\x1b[201~")
+    }
+
     /// 光标的完整状态，差分测试用（快照里没有 pending wrap）。
     pub fn cursor_state(&self) -> (u16, u16, bool) {
         let c = &self.st.screen().cursor;
@@ -325,13 +331,23 @@ impl TerminalCore for Terminal {
     }
 
     fn encode_paste(&self, text: &str, out: &mut Vec<u8>) {
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        if self.st.modes.get(Mode::BracketedPaste) {
+        // 和 libghostty 一致：能用来注入或触发信号的控制字节换成空格（ESC 换掉之后，文本里的
+        // ESC[201~ 也就无法提前结束 bracketed paste）；不在 bracketed paste 里时换行改成回车。
+        const STRIP: &[u8] = &[
+            0x00, 0x03, 0x04, 0x05, 0x08, 0x0f, 0x11, 0x12, 0x13, 0x15, 0x16, 0x17, 0x1a, 0x1b,
+            0x1c, 0x7f,
+        ];
+        let bracketed = self.st.modes.get(Mode::BracketedPaste);
+        if bracketed {
             out.extend_from_slice(b"\x1b[200~");
-            out.extend_from_slice(text.replace("\x1b[201~", "").as_bytes());
+        }
+        out.extend(text.bytes().map(|b| match b {
+            b if STRIP.contains(&b) => b' ',
+            b'\n' if !bracketed => b'\r',
+            b => b,
+        }));
+        if bracketed {
             out.extend_from_slice(b"\x1b[201~");
-        } else {
-            out.extend_from_slice(text.as_bytes());
         }
     }
 

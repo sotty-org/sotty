@@ -603,3 +603,27 @@ pub fn encode_mouse(ev: &kelp_core::MouseEvent, opts: MouseOptions) -> Vec<u8> {
     }
     out
 }
+
+/// libghostty 的粘贴编码（`ghostty_paste_encode`）和安全检查（`ghostty_paste_is_safe`）。
+pub fn encode_paste(text: &str, bracketed: bool) -> (Vec<u8>, bool) {
+    let mut data = text.as_bytes().to_vec();
+    let mut buf = vec![0u8; data.len() * 2 + 64];
+    let mut n = 0usize;
+    // SAFETY: data 和 buf 都是本函数持有的可写缓冲，长度如实传入。
+    unsafe {
+        let safe = ghostty_paste_is_safe(data.as_ptr() as *const std::os::raw::c_char, data.len());
+        check(
+            ghostty_paste_encode(
+                data.as_mut_ptr() as *mut std::os::raw::c_char,
+                data.len(),
+                bracketed,
+                buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                buf.len(),
+                &mut n,
+            ),
+            "ghostty_paste_encode",
+        );
+        buf.truncate(n);
+        (buf, safe)
+    }
+}
