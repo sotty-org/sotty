@@ -3,16 +3,19 @@
 //! wgpu 的错误：没有自己的处理器时，wgpu 默认 `panic!("wgpu error: …")`，渲染端一个会触发校验错误的
 //! bug 就会让整个终端崩溃、所有 tab 的会话一起丢。发布构建改成记日志（同一类每秒最多一条）、计数，
 //! 这一帧画坏就画坏，下一帧照常；debug 构建和测试仍然 panic，问题不会被藏起来（[`GpuErrorPolicy`]）。
-//! 设备丢失记下原因，app 通过 `Renderer::gpu_device_lost` 查询后提示用户重启（设计文档 §7.2）。
+//! 设备丢失记下原因，再调每个渲染器的 waker；app 被唤醒后通过 `Renderer::gpu_device_lost` 查询，
+//! 提示用户重启（设计文档 §7.2）。
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 pub(crate) mod layer;
 
 use anyhow::Context;
+
+use crate::glyph::Waker;
 
 pub struct GpuContext {
     pub instance: wgpu::Instance,
@@ -52,7 +55,15 @@ pub struct GpuHealth {
     logged: AtomicU64,
     /// 每类错误（内存不足、校验、内部）上一次写日志的时间
     last_log: Mutex<[Option<Instant>; 3]>,
-    lost: Mutex<Option<String>>,
+    lost: Mutex<Lost>,
+}
+
+#[derive(Default)]
+struct Lost {
+    reason: Option<String>,
+    /// 设备丢失时要唤醒的渲染器（GpuContext 是共享的，每个窗口一个渲染器）。渲染器持有 Arc，
+    /// 这里只放 Weak，窗口关掉以后自然失效
+    wakers: Vec<Weak<dyn Fn() + Send + Sync>>,
 }
 
 impl GpuHealth {
@@ -63,7 +74,31 @@ impl GpuHealth {
 
     /// 设备丢了：原因（wgpu 给的说明）。丢了以后渲染不会恢复，app 应当提示用户重启
     pub fn device_lost(&self) -> Option<String> {
-        self.lost.lock().unwrap().clone()
+        self.lost.lock().unwrap().reason.clone()
+    }
+
+    /// 设备丢失时调这个 waker。注册时设备已经丢了就立刻调
+    pub(crate) fn wake_on_loss(&self, waker: &Waker) {
+        let mut lost = self.lost.lock().unwrap();
+        if lost.reason.is_some() {
+            drop(lost);
+            waker();
+            return;
+        }
+        lost.wakers.retain(|w| w.strong_count() > 0);
+        lost.wakers.push(Arc::downgrade(waker));
+    }
+
+    fn mark_lost(&self, why: String) {
+        let wakers = {
+            let mut lost = self.lost.lock().unwrap();
+            lost.reason = Some(why);
+            std::mem::take(&mut lost.wakers)
+        };
+        // 锁外调：waker 只是给 app 的事件循环发一条事件，可能在 wgpu 的内部线程上
+        for w in wakers.iter().filter_map(Weak::upgrade) {
+            w();
+        }
     }
 
     fn record(&self, err: &wgpu::Error) {
@@ -120,7 +155,7 @@ impl GpuContext {
                 wgpu::DeviceLostReason::Destroyed => log::info!("GPU 设备已销毁: {why}"),
                 _ => log::error!("GPU 设备丢失: {why}"),
             }
-            *h.lost.lock().unwrap() = Some(why);
+            h.mark_lost(why);
         });
         Ok(Arc::new(GpuContext {
             instance,
@@ -194,5 +229,36 @@ mod tests {
         let _ = ctx.device.poll(wgpu::PollType::Poll);
         let why = ctx.health.device_lost().expect("设备丢失没有记下来");
         assert!(why.starts_with("Destroyed"), "{why}");
+    }
+
+    /// 设备丢失时唤醒每个还在的渲染器各一次；已经丢了以后才注册的立刻唤醒
+    #[test]
+    fn device_loss_wakes_registered_renderers() {
+        use std::sync::atomic::AtomicUsize;
+        let ctx = GpuContext::with_policy(GpuErrorPolicy::Log).unwrap();
+        let counter = || {
+            let n = Arc::new(AtomicUsize::new(0));
+            let m = n.clone();
+            let w: Waker = Arc::new(move || {
+                m.fetch_add(1, Ordering::SeqCst);
+            });
+            (n, w)
+        };
+        let (a, wa) = counter();
+        let (b, wb) = counter();
+        let (gone, wg) = counter();
+        ctx.health.wake_on_loss(&wa);
+        ctx.health.wake_on_loss(&wb);
+        ctx.health.wake_on_loss(&wg);
+        drop(wg); // 窗口关了
+        assert_eq!(a.load(Ordering::SeqCst), 0);
+        ctx.device.destroy();
+        let _ = ctx.device.poll(wgpu::PollType::Poll);
+        assert_eq!(a.load(Ordering::SeqCst), 1);
+        assert_eq!(b.load(Ordering::SeqCst), 1);
+        assert_eq!(gone.load(Ordering::SeqCst), 0);
+        let (late, wl) = counter();
+        ctx.health.wake_on_loss(&wl);
+        assert_eq!(late.load(Ordering::SeqCst), 1);
     }
 }

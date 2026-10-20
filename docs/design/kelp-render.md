@@ -501,11 +501,14 @@ pub enum FrameOutcome {
   - `GpuContext::new` 装上自己的处理器，行为由 `GpuErrorPolicy` 决定，默认跟构建走：
     - debug 构建和测试：`Panic`，和 wgpu 默认一样，问题不会被藏起来；
     - 发布构建：`Log`，记一条 error 日志（内存不足、校验、内部三类各自限频，每秒最多一条）、计数，继续运行。出错的那条命令被 wgpu 丢掉，这一帧可能画坏，之后的帧照常画。
-  - 设备丢失（`set_device_lost_callback`）：记日志，记下 wgpu 给的原因。app 用 `Renderer::gpu_device_lost()` 查询（`Some(原因)` 表示丢了，渲染不会恢复），提示用户重启；文案和展示归 kelp-app。`Renderer::gpu_error_count()` 返回发布构建里累计的错误数。不重建设备【用户可以推翻】：Apple Silicon 上 GPU 不会被拔掉，wgpu-hal Metal 只在命令缓冲耗尽之类的少数情况报设备丢失。
+  - 设备丢失（`set_device_lost_callback`）：记日志，记下 wgpu 给的原因，再调每个渲染器的 waker（和字形、图片就绪用的是同一个，app 收到 `RenderWake`）。app 被唤醒后用 `Renderer::gpu_device_lost()` 查询（`Some(原因)` 表示丢了，渲染不会恢复；原因只写日志），提示用户重启；文案和展示归 kelp-app。用 waker 是因为 app 空闲时不画帧，只在画帧后查询的话，空闲时丢了设备要等用户下一次操作才发现（kelp-aa 的要求）。
+    - `GpuContext` 是所有窗口共享的，每个渲染器建好时把自己的 waker 登记上去（只存 Weak，窗口关了自然失效）；设备已经丢了以后才登记的立刻唤醒。
+    - lost 回调可能在 wgpu 的内部线程上触发，waker 在锁外调；app 的 waker 只往 EventLoopProxy 发一条事件。`Renderer::gpu_error_count()` 返回发布构建里累计的错误数。不重建设备【用户可以推翻】：Apple Silicon 上 GPU 不会被拔掉，wgpu-hal Metal 只在命令缓冲耗尽之类的少数情况报设备丢失。
   - 测试：
     - `gpu` 模块的单元测试：`Log` 下故意写出界触发校验错误，不 panic、计数加 1，连续 6 次只记 1 条日志；`Panic` 下 `should_panic`；`device.destroy()` 之后能查到设备丢失、原因是 `Destroyed`；
-    - `tests/gpu_errors.rs`：`Log` 下离屏渲染器出错之后，计数加 1，下一帧和出错之前逐像素一样。
-    - 去掉限频、计数、记下设备丢失中的任何一项，或者把两种策略对调，都会让测试失败。
+    - 单元测试：设备丢失时登记的两个 waker 各被调一次，已经释放的不调，丢失之后才登记的立刻调；
+    - `tests/gpu_errors.rs`：`Log` 下离屏渲染器出错之后，计数加 1，下一帧和出错之前逐像素一样；离屏渲染器的设备被 destroy 后它的 waker 被调。
+    - 变异检查：去掉限频、计数、记下设备丢失、调 waker、渲染器登记 waker、丢失后登记立刻唤醒中的任何一项，把 Weak 换成强引用，或者把两种策略对调，都会让测试失败。
 
 ### 7.3 帧调度：Fifo 按需渲染
 

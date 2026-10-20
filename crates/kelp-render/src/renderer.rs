@@ -286,6 +286,7 @@ impl Renderer {
         cfg: RenderConfig,
         waker: Waker,
     ) -> anyhow::Result<Renderer> {
+        ctx.health.wake_on_loss(&waker);
         let device = &ctx.device;
         let fonts = Arc::new(PlatformFonts::new(&cfg.font, scale)?);
         let glyphs = Glyphs::new(device, fonts, cfg.glyphs.clone(), waker.clone());
@@ -521,7 +522,8 @@ impl Renderer {
         self.ctx.health.error_count()
     }
 
-    /// GPU 设备丢了：wgpu 给的原因。丢了以后渲染不会恢复，app 应当提示用户重启
+    /// GPU 设备丢了：wgpu 给的原因（只供日志用）。丢了以后渲染不会恢复，app 应当提示用户重启。
+    /// 设备丢失时会调一次渲染器的 waker，app 被唤醒后查这里
     pub fn gpu_device_lost(&self) -> Option<String> {
         self.ctx.health.device_lost()
     }

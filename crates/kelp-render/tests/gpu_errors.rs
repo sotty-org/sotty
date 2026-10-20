@@ -65,3 +65,30 @@ fn a_validation_error_is_counted_and_later_frames_still_draw() {
     assert!(before == after, "出错之后的帧和出错之前不一样");
     assert_eq!(r.gpu_error_count(), 1);
 }
+
+/// 设备丢失时调渲染器的 waker：app 空闲不画帧时也能马上发现
+#[test]
+fn device_loss_wakes_the_app() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let ctx = GpuContext::with_policy(GpuErrorPolicy::Log).unwrap();
+    // 字形的 worker 也会调 waker，只数设备丢失以后的那些（app 那边也是被唤醒后再查标志）
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let (w, health) = (wakes.clone(), ctx.health.clone());
+    let r = Renderer::new_offscreen(
+        ctx.clone(),
+        (64, 64),
+        2.0,
+        RenderConfig::default(),
+        Arc::new(move || {
+            if health.device_lost().is_some() {
+                w.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+    )
+    .unwrap();
+    assert!(r.gpu_device_lost().is_none());
+    ctx.device.destroy();
+    let _ = ctx.device.poll(wgpu::PollType::Poll);
+    assert!(wakes.load(Ordering::SeqCst) >= 1, "设备丢失没有唤醒 app");
+    assert!(r.gpu_device_lost().is_some());
+}
