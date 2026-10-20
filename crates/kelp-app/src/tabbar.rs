@@ -1414,14 +1414,14 @@ mod tests {
             out
         };
 
-        let started = Instant::now();
-        let mut frames = 0;
+        // 按帧数跑，不按墙钟：机器忙时一帧可能远超 130 ms，按时间算会凑不够帧数。每帧之间
+        // 至少隔 130 ms，16 帧就至少是 2 秒。总时长由 with_deadline 兜底。
+        const FRAMES: usize = 16;
         let mut distinct = std::collections::HashSet::new();
-        while started.elapsed() < Duration::from_secs(2) {
+        for frames in 0..FRAMES {
             let mut frame = renderer.begin_frame();
             frame.ui(&mut ui);
             frame.present();
-            frames += 1;
             distinct.insert(spinner_pixels(&renderer));
             // 真实循环里 present 和 about_to_wait 之间还要处理别的事件。故意等过一格（1/8 s），
             // 让读到的动画时间点一定已经过去：这正是 spinner 停住的情况。
@@ -1431,11 +1431,10 @@ mod tests {
                     std::thread::sleep(t.saturating_duration_since(Instant::now()))
                 }
                 crate::app::Wake::Now => {}
-                crate::app::Wake::Wait => panic!("spinner stopped after {frames} frames"),
+                crate::app::Wake::Wait => panic!("spinner stopped after {} frames", frames + 1),
             }
         }
-        // 8 fps 跑 2 s 大约 16 帧；只要求它没停、画面确实在变。
-        assert!(frames >= 10, "only {frames} frames");
+        // 每一帧之后都还要求下一次唤醒（上面没有 panic），画面也确实在变。
         assert!(
             distinct.len() >= 4,
             "spinner did not move: {} distinct images",
