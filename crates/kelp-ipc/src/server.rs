@@ -256,6 +256,14 @@ fn set_timeout(
             "ipc connection deadline passed",
         ));
     }
+    // SO_RCVTIMEO 是 timeval，std 把不足 1 µs 的部分舍掉：向上取整到微秒，超时就不会比
+    // 截止时间早。
+    let left = Duration::from_micros(
+        left.as_nanos()
+            .div_ceil(1000)
+            .try_into()
+            .unwrap_or(u64::MAX),
+    );
     // macOS 上对端已经关闭的 socket 调 setsockopt 会返回 EINVAL，缓冲区里的数据照样能读完，
     // 所以这里的错误不能让连接作废。
     let _ = set(stream, Some(left));
