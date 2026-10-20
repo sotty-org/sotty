@@ -389,32 +389,45 @@ fn derive_ui(
     // 失焦时活动 tab 要认得出来：和失焦底色的对比度至少 1.1。优先调失焦底色（往远离活动 tab 的方向），
     // 活动 tab 的颜色是主题的重点，而且常常已经是纯白或纯黑、没法再拉开；失焦底色是主题写明的才调活动 tab
     if contrast(rgb(tab_active), rgb(inactive)) < TAB_SEPARATION {
-        let away = |from: Rgba, other: Rgba| {
+        // 先往远离对方的方向调，到头不够（对方已经接近纯白或纯黑）再往另一边
+        let separate = |c: Rgba, other: Rgba| -> Option<Rgba> {
             let lighter =
-                contrast(rgb(from), Rgb::new(0, 0, 0)) > contrast(rgb(other), Rgb::new(0, 0, 0));
-            if lighter { white } else { black }
+                contrast(rgb(c), Rgb::new(0, 0, 0)) > contrast(rgb(other), Rgb::new(0, 0, 0));
+            let dirs = if lighter {
+                [white, black]
+            } else {
+                [black, white]
+            };
+            dirs.into_iter()
+                .map(|d| ensure_contrast(c, other, TAB_SEPARATION, d))
+                .find(|&c| contrast(rgb(c), rgb(other)) >= TAB_SEPARATION)
         };
-        if get("chrome_background_inactive").is_none() {
-            inactive = ensure_contrast(
-                inactive,
-                tab_active,
-                TAB_SEPARATION,
-                away(inactive, tab_active),
-            );
-        } else if get("tab_active_background").is_none() {
-            tab_active = ensure_contrast(
-                tab_active,
-                inactive,
-                TAB_SEPARATION,
-                away(tab_active, inactive),
-            );
+        let derived_inactive = get("chrome_background_inactive").is_none();
+        let derived_active = get("tab_active_background").is_none();
+        let mut done = false;
+        if derived_inactive && let Some(c) = separate(inactive, tab_active) {
+            inactive = c;
+            done = true;
         }
-        let r = contrast(rgb(tab_active), rgb(inactive));
-        if r < TAB_SEPARATION {
-            problems.push(problem(
-                "ui.tab_active_background",
-                format!("contrast with chrome_background_inactive is only {r:.2}, the active tab is hard to tell apart when the window is not focused"),
-            ));
+        if !done
+            && derived_active
+            && let Some(c) = separate(tab_active, inactive)
+        {
+            tab_active = c;
+            done = true;
+        }
+        if !done {
+            let r = contrast(rgb(tab_active), rgb(inactive));
+            let message = if derived_inactive || derived_active {
+                format!(
+                    "contrast with chrome_background_inactive is only {r:.2} even after adjusting, set ui.tab_active_background or ui.chrome_background_inactive explicitly"
+                )
+            } else {
+                format!(
+                    "contrast with chrome_background_inactive is only {r:.2}, the active tab is hard to tell apart when the window is not focused"
+                )
+            };
+            problems.push(problem("ui.tab_active_background", message));
         }
     }
     // 推导的颜色不够就调亮度，两个方向都调不到（要同时压在一深一浅两种背景上）也记一条问题；

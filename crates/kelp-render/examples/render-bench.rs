@@ -187,7 +187,7 @@ fn steady(a: &Args) {
         ctx.device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
-                timeout: None,
+                timeout: Some(Duration::from_secs(60)),
             })
             .ok();
         let gw = tg.elapsed();
@@ -233,7 +233,7 @@ fn cold(a: &Args) {
     ctx.device
         .poll(wgpu::PollType::Wait {
             submission_index: None,
-            timeout: None,
+            timeout: Some(Duration::from_secs(60)),
         })
         .ok();
     let (range, wide): (std::ops::Range<u32>, bool) = match a.kind.as_str() {
@@ -324,7 +324,7 @@ fn startup(a: &Args, t_main: Instant) {
     ctx.device
         .poll(wgpu::PollType::Wait {
             submission_index: None,
-            timeout: None,
+            timeout: Some(Duration::from_secs(60)),
         })
         .ok();
     println!(
