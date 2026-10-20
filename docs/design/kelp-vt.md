@@ -166,11 +166,52 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 ### 3.7 宽字符和 grapheme
 
 - 宽度表在构建期从 UCD 生成，覆盖 EastAsianWidth、Emoji_Presentation、Extended_Pictographic 和 grapheme break 属性。**不在运行时调用 `unicode-segmentation` 的通用游标**，原因是它对逐字符的增量合并来说太重了（【推断】，M0 用微基准确认）。Ghostty 的做法相同，用 uucode 生成表。
-- **mode 2027（grapheme cluster）**：【事实】Ghostty 支持这个模式（`modes.zig` 里的 `grapheme_cluster`，2027），默认值由配置决定。kelp-vt 的计划：
-  - 打开时，按 UAX #29 合并成簇，宽度取簇的呈现宽度：VS16 变宽，VS15 变窄，ZWJ 序列和肤色修饰符整体宽 2。
-  - 关闭时，按传统 wcwidth 逐码点计算宽度，零宽码点挂到前一个 cell 上。
-  - DECRQM 能正确报告这个模式的状态。
-- 【待验证，高优先级】Claude Code（Ink，string-width）和 Codex（Rust unicode-width）计算宽度的方式不同。agent-cli-integration §6.2 已经指出：Braille spinner、`✳` 和 emoji 的宽度只要和 CLI 不一致，画面就会错位。默认用哪种模式、个别码点要不要特判，**要靠录制的会话回放来定**，在 M3 拍板。
+- **mode 2027（grapheme cluster）**：M3 调查结论如下（2026-10-21；libghostty 源码 @765ea37a，uucode @9d555245）。默认值待 orchestrator 定。
+
+**libghostty 的行为**【事实，读源码并用 difftest 实测】
+
+- 默认值：libghostty-vt 默认关（`modes.zig` 里的 `grapheme_cluster` 没有设默认值）。Ghostty 这个 app 的配置 `grapheme-width-method` 默认是 `unicode`，启动时把 2027 打开（`Config.zig`、`Termio.zig`）。所以 Ghostty 用户默认看到的是 clustering。程序发 `?2027l` 之后退回逐码点的算法。
+- 关闭时：逐码点查宽度表；零宽码点挂到前一格（pending wrap 时挂到当前格）；VS15/VS16 只挂在 Extended_Pictographic 后面，不改宽度。kelp-vt 现在就是这条路径。
+- 打开时（`Terminal.zig` 的 `print`）：
+  - 只有码点 > 0xFF、而且光标不在第 0 列时才做 clustering。用 UAX #29 判断能否并进前一个簇：前一格是宽字符尾格时取再左一格；pending wrap 时取当前格；前一格已有多个码点时，先把这些码点重放进断字状态机。
+  - 并进去时宽度怎么变（`graphemeWidthEffect`）：VS16 让簇变宽、VS15 让簇变窄，前提是基字在 emoji-variation-sequences 里，否则 VS 直接丢掉；簇里只要有一个不算"簇内零宽"的码点，整簇就变宽 2。"簇内零宽"是 uucode 的 `wcwidth_zero_in_grapheme`，包括宽度 0、肤色修饰符、Mn、Me、谚文 V/T、Prepend。
+  - 字符在最后一列变宽时，本行留一个 spacer head，整个簇折到下一行。
+  - 并不进前一个簇的零宽码点（ZWSP、U+2028 等）直接丢掉。
+
+**对照**（单位是格数）。kelp 和 libghostty 是 difftest 实测；unicode-width 0.2.1 用 `str::width()`、string-width 7.2.0 用 node，都是在本机实测：
+
+| 输入 | kelp 现在 | libghostty 关 | libghostty 开 | unicode-width 0.2.1（Codex） | string-width 7.2.0（Claude Code 的近似） |
+|---|---|---|---|---|---|
+| ❤️ ⚠️ ✔️（带 VS16） | 1 | 1 | 2 | 2 | 2 |
+| ⌚︎（带 VS15） | 2 | 2 | 1 | 1 | 2 |
+| 👨‍👩‍👧（ZWJ） | 6 | 6 | 2 | 2 | 2 |
+| 👍🏽（肤色） | 4 | 4 | 2 | 2 | 2 |
+| 🇺🇸（国旗） | 2 | 4 | 2 | 2 | 2 |
+| 单个 RI | 1 | 2 | 2 | 1 | 1 |
+| 1️⃣（keycap） | 1 | 1 | 2 | 2 | 2 |
+| कि、क्ष、U+0600+数字 | 2（两格） | 2（两格） | 2（一个簇） | 2 | 1 |
+| ✳ ⏺ ✔（单码点） | 1 | 1 | 1 | 1 | 2 |
+| ✳️（✳ 带 VS16） | 1 | 1 | 2 | 2 | 2 |
+| ⸺ U+2E3A | 1 | 2 | 2 | 1 | 1 |
+
+**CLI 和录像**
+
+- 【事实】Codex 0.163.0 的二进制里编进了 unicode-width 0.2.1、0.1.14 和 unicode-segmentation 1.12.0（从二进制里的 crate 路径看出来的）。【推断】渲染时由 ratatui 按 grapheme 调 0.2.1 的 `str::width()`。
+- 【事实】Claude Code 2.1.304 调的是 `Bun.stringWidth(s, {ambiguousIsNarrow: true})`。【待验证】它和 npm 的 string-width 7.2.0 结果是否相同：本机没有 bun，表里最后一列只是近似。如果 Bun 的结果也是这样，Claude Code 就把 ✳ ⏺ ✔ 算成 2，和所有终端都对不上，开不开 2027 都一样。
+- 【事实】三份录像（codex-1、claude-2、codex-2）里，两个 CLI 都没有设置或查询 2027，输出里也没有 VS15、VS16、ZWJ、肤色修饰符、RI 或 keycap，非 ASCII 字符全是单码点（CJK、Braille spinner、框线、✳ ⏺ ❯ ✔、Nerd Font 私用区）。这些字符开不开 2027 宽度都一样。
+
+**建议**（待 orchestrator 定）
+
+1. 默认打开 2027，和 Ghostty app 的默认一致。理由：两个 CLI 对 emoji 簇（VS16、ZWJ、肤色、国旗、keycap）都按 2 格算，只有打开才对得上；模型回复里 ⚠️ ✔️ 这类字符很常见；CLI 自己界面上用的单码点字符不受影响。代价（Ghostty 文档写明的同一个取舍）：zsh 的 zle、readline 按 wcwidth 逐码点算宽度，用户在提示符里输入带 VS16 或 ZWJ 的 emoji 时，光标会错位。
+2. 是否让宿主可配置（类似 Ghostty 的 `grapheme-width-method`）：要在 `TermConfig` 里加字段，属于跨 crate 接口，先和 orchestrator 对齐。v1 也可以只定默认值、不加配置。
+3. DECRQM 按实际状态报 1 或 2（现在报 0，表示不认识）；`?2027l` 回到逐码点的算法；RIS、DECSTR 回到默认值。
+4. 单码点宽度现在就有 4 处和 libghostty 不一致，而且不在差异清单里（【事实】difftest 实测，2027 关闭时）：RI（kelp 1，libghostty 2）、U+2E3A/2E3B（1 对 2）、U+2028/2029（kelp 自己占一格，libghostty 挂到前一格）、不是 Prepend 也不是 default ignorable 的 Cf，例如 U+FFF9（kelp 挂到前一格，libghostty 占 1 格）。建议改 `gen_unicode.py` 跟 libghostty。单个 RI 是例外的取舍：两个 CLI 都算 1，但单个 RI 很少见，跟主参照更简单。
+5. difftest：libghostty-vt 默认关，kelp 改成默认开以后，对照时先给 libghostty 发 `?2027h`。CASES 开、关两套都跑，覆盖 ZWJ、肤色、VS15/VS16、国旗（成对、单个 RI）、行尾变宽。
+
+**实现要点**（定了以后再做）
+
+- 照 libghostty 的 `print` 写，断字用已有的 `unicode::is_break`（通过 GraphemeBreakTest）。`gen_unicode.py` 加一位"簇内零宽"。VS 的基字用已有的 `has_vs` 位（来自 emoji-variation-sequences.txt，和 libghostty 的 `emoji_vs_base` 同源）。
+- ASCII 快路径不受影响，因为只有 > 0xFF 的码点才做 clustering。CJK 每个字要多查一次断字表，用 vt-bench 的 CJK 负载测，不能比关闭时慢太多。
 
 ### 3.8 Modes
 
@@ -494,7 +535,7 @@ cargo-fuzz（libFuzzer）的目标：
 
 | # | 问题 | 当前判断 | 何时决定 |
 |---|---|---|---|
-| 1 | 宽度计算要和 Claude Code（string-width）、Codex（unicode-width）一致，默认开不开 2027 | 【待验证】用录制会话决定 | M3 |
+| 1 | 宽度计算要和 Claude Code（Bun.stringWidth）、Codex（unicode-width 0.2）一致，默认开不开 2027 | 调查结论和建议见 §3.7：建议默认开；Bun.stringWidth 的实测【待验证】 | M3，待 orchestrator 定 |
 | 2 | DEC 2026 超时取 1000 ms（Ghostty）还是 150 ms（alacritty） | 先定 1000 ms，可配置 | M2 录制验证 |
 | 3 | safe 的多块 Page 能否达到内存目标；SGR 密集负载能否 ≥ alacritty（Ghostty 在这一项是输的） | 【推断】可以，§3.2、§3.3 有估算和对策 | M1 实测；不达标就先优化样式路径，再考虑单块页 |
 | 4 | vte fork 的维护：上游有改动时要合并 | 每季度 diff 一次；补丁尽量向上游提 PR | 持续 |
