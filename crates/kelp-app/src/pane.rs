@@ -1223,6 +1223,53 @@ mod tests {
         assert!(pane.wheel(10_000, at, (0, 0), none));
         assert_eq!(pane.refresh_snapshot().viewport.display_offset, history);
         assert!(!pane.wheel(3, at, (0, 0), none));
+
+        // 滚动条用的就是这份快照：有 scrollback 时有滑块，滚到顶时贴着轨道顶部。
+        let area = kelp_render::ui::Rect::new(0.0, 0.0, 640.0, 384.0);
+        let snap = pane.refresh_snapshot();
+        let g = crate::scrollbar::geometry(area, snap.viewport, snap.rows_count, false)
+            .expect("scrollbar with history");
+        assert_eq!(g.thumb.y, g.track.y);
+    }
+
+    /// 端到端：alt screen 没有 scrollback，滚动条不显示（vim、htop 里）。
+    #[test]
+    fn scrollbar_hides_on_the_alternate_screen() {
+        for (name, make) in backends() {
+            eprintln!("backend: {name}");
+            scrollbar_hides_on_the_alternate_screen_on(make);
+        }
+    }
+
+    fn scrollbar_hides_on_the_alternate_screen_on(make: MakeCore) {
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let script =
+            "i=0; while [ $i -lt 50 ]; do echo $i; i=$((i+1)); done; printf '\\033[?1049h'";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let mut pane = Pane::spawn(make(&config), SIZE, options, gate, listener).unwrap();
+        wait_exit(&notes);
+        let area = kelp_render::ui::Rect::new(0.0, 0.0, 640.0, 384.0);
+        let snap = pane.refresh_snapshot();
+        assert_eq!(snap.viewport.history, 0, "{:?}", snap.viewport);
+        assert_eq!(
+            crate::scrollbar::geometry(area, snap.viewport, snap.rows_count, false),
+            None
+        );
     }
 
     /// 端到端：真内核里拖选、双击、三击、Option 块选，选出来的文字就是 selection_text
@@ -1282,7 +1329,11 @@ mod tests {
                 }
                 ptr.release(MouseButton::Left);
             }
-            pane.core().lock().selection_text()
+            let core = pane.core().lock();
+            let text = core.selection_text();
+            // Copy 菜单用 has_selection 判断，要和真的复制出来的东西一致（kelp-vt 目前用默认实现）。
+            assert_eq!(core.has_selection(), text.is_some());
+            text
         };
 
         // 拖选 "world"。
