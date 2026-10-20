@@ -140,8 +140,6 @@ impl MenuBar {
     }
 }
 
-/// 正在派发的事件是不是按键的自动重复。用鼠标点菜单时当前事件不是按键，`isARepeat`
-/// 只能对按键事件调用（否则 AppKit 抛异常），所以先看类型。
 /// key 窗口里正在编辑文字（first responder 是 field editor 之类的 NSText）时，菜单项的快捷键
 /// 如果是标准的编辑快捷键，返回该发给输入框的方法；否则 None，照常走 app 的命令。
 fn text_editing_action(mtm: MainThreadMarker, item: &NSMenuItem) -> Option<Sel> {
@@ -169,6 +167,8 @@ fn standard_edit_action(key: &str, mask: NSEventModifierFlags) -> Option<Sel> {
     })
 }
 
+/// 正在派发的事件是不是按键的自动重复。用鼠标点菜单时当前事件不是按键，`isARepeat`
+/// 只能对按键事件调用（否则 AppKit 抛异常），所以先看类型。
 fn current_key_is_repeat(mtm: MainThreadMarker) -> bool {
     NSApplication::sharedApplication(mtm)
         .currentEvent()

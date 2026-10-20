@@ -44,6 +44,7 @@ use crate::keymap;
 use crate::pane::{Foreground, Pane, SharedCore, SpawnOptions, WakeupGate};
 use crate::probe;
 use crate::reload;
+use crate::shell_integration;
 use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabdrag::{Release, TabDrag};
@@ -92,6 +93,8 @@ pub enum UserEvent {
     SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>),
     /// 配置文件或者主题文件变了（notify 的线程发来，还没去抖）。
     ConfigChanged,
+    /// Settings… 交给文本编辑器之后，`open` 在后台失败了，内容是给用户看的原因。
+    SettingsFailed(String),
     /// 粘贴确认 sheet 的结果。`id` 对不上当前等待的那次粘贴时作废。
     PasteDecision {
         id: u64,
@@ -104,6 +107,8 @@ pub enum UserEvent {
     RenameTab {
         tab: TabId,
         name: String,
+        /// sheet 打开时预填的标题。sheet 开着时程序可能改了标题，比对要用打开时的。
+        prefill: String,
     },
     /// 系统要退出（Dock 的 Quit、关机、注销），等 app 答复（kelp-shell.md §7）。
     TerminateRequested,
@@ -267,8 +272,8 @@ pub struct App {
     pointer: Option<(f64, f64)>,
     /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
     pressed_close: Option<TabId>,
-    /// 上一次在 tab 上按下：同一个 tab 上的连击（双击）是重命名。
-    last_tab_press: Option<(TabId, Instant)>,
+    /// tab 上的双击（重命名）。
+    tab_presses: TabPresses,
     /// 最近一次弹出的右键菜单是在哪里点的。菜单关掉之后才发出选中的项，那时用它。
     context_target: Option<ContextTarget>,
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
@@ -380,7 +385,7 @@ impl App {
             held_keys: HeldKeys::default(),
             pointer: None,
             pressed_close: None,
-            last_tab_press: None,
+            tab_presses: TabPresses::default(),
             context_target: None,
             tab_drag: None,
             ime_suppressed: false,
@@ -563,8 +568,9 @@ impl App {
         cwd: Option<std::path::PathBuf>,
     ) {
         let previous = self.tabs.active();
+        let (id, source) = place_new_tab(&mut self.tabs, after);
         let cwd = cwd.or_else(|| {
-            let source = cwd_source(after, previous).and_then(|id| self.panes.get(&id));
+            let source = source.and_then(|id| self.panes.get(&id));
             new_tab_cwd(
                 source.map_or(Foreground::Shell, Pane::foreground_cwd),
                 source.and_then(Pane::cwd),
@@ -572,10 +578,6 @@ impl App {
                 std::env::var_os("HOME").map(std::path::PathBuf::from),
             )
         });
-        let id = match after {
-            Some(after) => self.tabs.open_after(after),
-            None => self.tabs.open(),
-        };
         let grid = self
             .window
             .as_ref()
@@ -596,12 +598,20 @@ impl App {
                 gate: gate.clone(),
             };
             // hook 继承 KELP_SOCKET，就知道该连哪个实例（设计草案 §2.2、§6.1）。
-            let env = self
+            let mut env: Vec<_> = self
                 .ipc
                 .as_ref()
                 .map(|h| ("KELP_SOCKET".to_owned(), h.path().display().to_string()))
                 .into_iter()
                 .collect();
+            // zsh 的 shell integration（docs/design/shell-integration.md）。
+            #[cfg(unix)]
+            env.extend(shell_integration::env(
+                self.config.shell.integration,
+                &kelp_term::pty::default_shell(),
+                shell_integration::zsh_dir(),
+                std::env::var_os("ZDOTDIR").as_deref(),
+            ));
             let options = SpawnOptions {
                 env,
                 cwd,
@@ -625,12 +635,6 @@ impl App {
         }
         info!("opened {id:?}, {} tabs", self.tabs.len());
         self.tab_switched(previous);
-    }
-
-    /// Duplicate tab：在 `id` 右边开一个新 tab，工作目录按 [`new_tab_cwd`] 从 `id` 取。
-    /// 新 tab 成为活动 tab。
-    fn duplicate_tab(&mut self, event_loop: &ActiveEventLoop, id: TabId) {
-        self.open_tab_in(event_loop, Some(id), None);
     }
 
     /// Rename tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
@@ -1031,27 +1035,32 @@ impl App {
     }
 
     /// Settings…：用文本编辑器打开配置文件。文件不存在时先写一份全部注释掉的模板，之后的修改
-    /// 由热重载接手。
+    /// 由热重载接手。打不开时弹提示，不只写日志：`open` 在后台失败时经
+    /// [`UserEvent::SettingsFailed`] 回到主线程再弹。
     fn open_settings(&self) {
         let Some(path) = config::default_path() else {
             warn!("no config path: neither XDG_CONFIG_HOME nor HOME is set");
+            self.settings_failed("Neither XDG_CONFIG_HOME nor HOME is set.");
             return;
         };
+        let proxy = self.proxy.clone();
         let result = config::create_template(&path).and_then(|created| {
             if created {
                 info!("wrote a settings template to {}", path.display());
             }
-            open_in_text_editor(&path)
+            open_in_text_editor(&path, move |reason| {
+                let _ = proxy.send_event(UserEvent::SettingsFailed(reason));
+            })
         });
         if let Err(err) = result {
             warn!("could not open {}: {err}", path.display());
-            if let Some(w) = &self.window {
-                show_alert(
-                    &w.window,
-                    "Could not open the settings file",
-                    &format!("{}: {err}", path.display()),
-                );
-            }
+            self.settings_failed(&format!("{}: {err}", path.display()));
+        }
+    }
+
+    fn settings_failed(&self, detail: &str) {
+        if let Some(w) = &self.window {
+            show_alert(&w.window, "Could not open the settings file", detail);
         }
     }
 
@@ -1261,6 +1270,10 @@ impl App {
                     tab,
                     status: pane.tab_status(now),
                     visible: focused && active == Some(tab),
+                    agent_done: pane
+                        .agent
+                        .status(now)
+                        .is_some_and(|s| s.state == kelp_agents::AgentState::Done),
                 })
             })
             .collect();
@@ -2081,21 +2094,29 @@ impl App {
     /// 不带修饰键的点击留给以后的选区和鼠标上报。
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         let Some(pos) = self.pointer else { return };
+        let hit = if self.in_chrome(pos) {
+            self.tab_bar_hit(pos)
+        } else {
+            None
+        };
+        // 点在 tab 以外（终端、tab 栏空白、×、+）就不算连击：A、终端、A 不是双击 A。
+        if !matches!(hit, Some(Hit::Tab(_))) {
+            self.tab_presses.interrupt();
+        }
         if self.in_chrome(pos) {
             // macOS 的惯例：Ctrl+点击等于右键。
             if self.modifiers.state().control_key() && self.tab_context_menu(pos) {
+                self.tab_presses.interrupt();
                 return;
             }
             let previous = self.tabs.active();
-            match self.tab_bar_hit(pos) {
+            match hit {
                 Some(Hit::Tab(i)) => {
-                    let now = Instant::now();
                     let id = self.tabs.get(i);
-                    let double = self.last_tab_press.is_some_and(|(tab, at)| {
-                        Some(tab) == id && now.duration_since(at) <= crate::mouse::multi_click()
+                    let double = id.is_some_and(|id| {
+                        self.tab_presses
+                            .press(id, Instant::now(), crate::mouse::multi_click())
                     });
-                    // 三击不算第二次双击。
-                    self.last_tab_press = if double { None } else { id.map(|t| (t, now)) };
                     self.tabs.select_index(i);
                     self.tab_switched(previous);
                     if double {
@@ -2529,20 +2550,21 @@ impl App {
                 if !self.tabs.iter().any(|t| t == tab) {
                     return;
                 }
-                match item {
-                    Item::NewTab => self.open_tab_in(event_loop, Some(tab), None),
-                    Item::DuplicateTab => self.duplicate_tab(event_loop, tab),
-                    Item::RenameTab => self.ask_rename(tab),
-                    Item::CloseTab => {
+                match tab_menu_action(item, tab) {
+                    Some(TabMenuAction::OpenAfter(tab)) => {
+                        self.open_tab_in(event_loop, Some(tab), None)
+                    }
+                    Some(TabMenuAction::Rename(tab)) => self.ask_rename(tab),
+                    Some(TabMenuAction::Close(tab)) => {
                         if self.confirm_close_tab(tab) {
                             self.close_tab(event_loop, tab);
                         }
                     }
-                    Item::CloseOtherTabs => {
+                    Some(TabMenuAction::CloseOthers(tab)) => {
                         let ids = self.tabs.others(tab);
                         self.close_tabs(event_loop, ids, crate::closing::CloseMany::Others);
                     }
-                    Item::CloseTabsAfter => {
+                    Some(TabMenuAction::CloseAfter(tab)) => {
                         let ids = self.tabs.after(tab);
                         let kind = if self.tabs_vertical() {
                             crate::closing::CloseMany::Below
@@ -2551,7 +2573,7 @@ impl App {
                         };
                         self.close_tabs(event_loop, ids, kind);
                     }
-                    _ => {}
+                    None => {}
                 }
             }
             ContextTarget::Grid { tab, link } => {
@@ -2588,18 +2610,20 @@ impl App {
             && let RawWindowHandle::AppKit(handle) = handle.as_raw()
         {
             let proxy = self.proxy.clone();
+            let prefill = pane.title.clone();
+            let shown = prefill.clone();
             // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
             unsafe {
                 kelp_platform::text_sheet(
                     handle.ns_view,
                     "Rename tab",
                     "Leave it empty to use the title the program sets.",
-                    &pane.title,
+                    &shown,
                     "Rename",
                     "Cancel",
                     move |name| {
                         if let Some(name) = name {
-                            let _ = proxy.send_event(UserEvent::RenameTab { tab, name });
+                            let _ = proxy.send_event(UserEvent::RenameTab { tab, name, prefill });
                         }
                     },
                 )
@@ -2609,11 +2633,11 @@ impl App {
         let _ = pane;
     }
 
-    fn renamed(&mut self, tab: TabId, name: &str) {
+    fn renamed(&mut self, tab: TabId, name: &str, prefill: &str) {
         let Some(pane) = self.panes.get(&tab) else {
             return;
         };
-        if keeps_program_title(pane.custom_title(), &pane.title, name) {
+        if keeps_program_title(pane.custom_title(), prefill, name) {
             return;
         }
         self.rename_tab(tab, Some(name));
@@ -2786,11 +2810,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::PasteDecision { id, paste } => self.paste_decided(id, paste),
             UserEvent::ContextCommand(id) => self.context_command(event_loop, id),
-            UserEvent::RenameTab { tab, name } => self.renamed(tab, &name),
+            UserEvent::RenameTab { tab, name, prefill } => self.renamed(tab, &name, &prefill),
             UserEvent::SessionList(reply) => {
                 let _ = reply.send(self.session_list());
             }
             UserEvent::ConfigChanged => self.reload_debounce.poke(Instant::now()),
+            UserEvent::SettingsFailed(reason) => self.settings_failed(&reason),
             UserEvent::TerminateRequested => {
                 // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
                 // 然后直接结束进程，run_app 不会返回。
@@ -2965,6 +2990,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.grid_release(kelp_core::MouseButton::Left);
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed {
+                    // 右键、中键也打断 tab 上的双击。
+                    self.tab_presses.interrupt();
+                }
                 if let Some(button) = core_button(button) {
                     match state {
                         ElementState::Pressed => self.grid_press(button),
@@ -3169,14 +3198,17 @@ fn show_alert(window: &Window, title: &str, detail: &str) {
     let _ = (window, title, detail);
 }
 
-fn open_in_text_editor(path: &std::path::Path) -> std::io::Result<()> {
+fn open_in_text_editor(
+    path: &std::path::Path,
+    on_failure: impl FnOnce(String) + Send + 'static,
+) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        kelp_platform::open_in_text_editor(path)
+        kelp_platform::open_in_text_editor(path, on_failure)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = path;
+        let _ = (path, on_failure);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "opening files is not implemented on this platform yet",
@@ -3190,10 +3222,41 @@ const NERD_FONT_MISSING: &str =
 /// Cmd+= / Cmd+- 每次改多少 pt。
 const FONT_SIZE_STEP: f32 = 1.0;
 
-/// 新 tab 的目录从哪个 tab 取：tab 右键菜单的 New tab、Duplicate tab 从被点的 tab（`after`）
-/// 取，不是活动 tab；⌘T 从活动 tab 取。
-fn cwd_source(after: Option<TabId>, active: Option<TabId>) -> Option<TabId> {
-    after.or(active)
+/// 在 `tabs` 里给新 tab 占位，返回新 tab 和取工作目录的来源 tab。`after` 是 tab 右键菜单里
+/// 被点的 tab（New tab、Duplicate tab）：插在它右边，目录也从它取，不是活动 tab。⌘T 没有
+/// `after`：插在活动 tab 右边，从开之前的活动 tab 取。第一个 tab 没有来源。
+fn place_new_tab(tabs: &mut TabList, after: Option<TabId>) -> (TabId, Option<TabId>) {
+    let source = after.or(tabs.active());
+    let id = match after {
+        Some(after) => tabs.open_after(after),
+        None => tabs.open(),
+    };
+    (id, source)
+}
+
+/// tab 右键菜单的一项要做的事。都作用在被点的 tab 上，不是活动 tab。New tab 和 Duplicate
+/// tab 现在做的事一样（kelp-shell.md §10.6）：在被点的 tab 右边开新 tab，目录从它取。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabMenuAction {
+    OpenAfter(TabId),
+    Rename(TabId),
+    Close(TabId),
+    CloseOthers(TabId),
+    /// Close tabs to the right（竖排时 below）。
+    CloseAfter(TabId),
+}
+
+fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuAction> {
+    Some(match item {
+        Item::NewTab | Item::DuplicateTab => TabMenuAction::OpenAfter(clicked),
+        Item::RenameTab => TabMenuAction::Rename(clicked),
+        Item::CloseTab => TabMenuAction::Close(clicked),
+        Item::CloseOtherTabs => TabMenuAction::CloseOthers(clicked),
+        Item::CloseTabsAfter => TabMenuAction::CloseAfter(clicked),
+        Item::Copy | Item::Paste | Item::SelectAll | Item::OpenLink | Item::CopyLink => {
+            return None;
+        }
+    })
 }
 
 /// 闪烁下一次要醒来的时刻：光标（`blinking`）和闪烁的字（`has_text`，上一帧画出来的）
@@ -3264,8 +3327,31 @@ enum ContextTarget {
 }
 
 /// Rename 的 sheet 原样确认了程序设的标题：不算起名字，否则之后程序再改标题就不跟着变了。
-fn keeps_program_title(custom: Option<&str>, shown: &str, name: &str) -> bool {
-    custom.is_none() && name == shown
+fn keeps_program_title(custom: Option<&str>, prefill: &str, name: &str) -> bool {
+    custom.is_none() && name.trim() == prefill.trim()
+}
+
+/// tab 上的双击（重命名）：同一个 tab 上两次按下，间隔不超过系统的双击间隔，中间没有点过
+/// 别处。
+#[derive(Debug, Default)]
+struct TabPresses {
+    last: Option<(TabId, Instant)>,
+}
+
+impl TabPresses {
+    /// 在 `tab` 上按下，返回这次是不是双击。三击不算第二次双击。
+    fn press(&mut self, tab: TabId, now: Instant, interval: Duration) -> bool {
+        let double = self
+            .last
+            .is_some_and(|(t, at)| t == tab && now.duration_since(at) <= interval);
+        self.last = if double { None } else { Some((tab, now)) };
+        double
+    }
+
+    /// 点了别处（终端、tab 栏空白、右键）。
+    fn interrupt(&mut self) {
+        self.last = None;
+    }
 }
 
 /// winit 的鼠标键 → 内核的。别的键（多出来的侧键）不处理。
@@ -4027,8 +4113,44 @@ mod tests {
         assert!(keeps_program_title(None, "vim", "vim"));
         assert!(!keeps_program_title(None, "vim", "editor"));
         assert!(!keeps_program_title(None, "vim", ""));
+        // 两头多敲了空格也算原样确认。
+        assert!(keeps_program_title(None, "vim", "  vim "));
         // 已经起过名字：原样确认就是保留这个名字，清空才恢复。
         assert!(!keeps_program_title(Some("editor"), "editor", "editor"));
+    }
+
+    /// sheet 开着时程序把标题从 vim 改成了 bash：原样确认预填的 vim 不是起名字。
+    #[test]
+    fn the_prefill_not_the_current_title_decides() {
+        assert!(keeps_program_title(None, "vim", "vim"));
+        assert!(!keeps_program_title(None, "vim", "bash"));
+    }
+
+    #[test]
+    fn a_double_click_is_two_presses_on_one_tab_with_nothing_between() {
+        let mut list = TabList::default();
+        let (a, b) = (list.open(), list.open());
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let gap = ms(500);
+        let mut p = TabPresses::default();
+        assert!(!p.press(a, t0, gap));
+        assert!(p.press(a, t0 + ms(200), gap));
+        // 三击不算第二次双击
+        assert!(!p.press(a, t0 + ms(300), gap));
+        // 换了 tab
+        let mut p = TabPresses::default();
+        p.press(a, t0, gap);
+        assert!(!p.press(b, t0 + ms(100), gap));
+        // 太慢
+        let mut p = TabPresses::default();
+        p.press(a, t0, gap);
+        assert!(!p.press(a, t0 + ms(600), gap));
+        // A、终端、A
+        let mut p = TabPresses::default();
+        p.press(a, t0, gap);
+        p.interrupt();
+        assert!(!p.press(a, t0 + ms(200), gap));
     }
 
     #[test]
@@ -4079,17 +4201,65 @@ mod tests {
 
     #[test]
     fn the_tab_menu_takes_the_directory_from_the_clicked_tab() {
-        let mut tabs = TabList::default();
-        let a = tabs.open();
-        let b = tabs.open();
-        tabs.select_index(0);
-        assert_eq!(tabs.active(), Some(a));
-        // 在非活动的 B 上右键选 New tab 或 Duplicate tab：从 B 取，不是活动的 A。
-        assert_eq!(cwd_source(Some(b), tabs.active()), Some(b));
-        // ⌘T：从活动 tab 取。
-        assert_eq!(cwd_source(None, tabs.active()), Some(a));
         // 第一个 tab：没有来源。
-        assert_eq!(cwd_source(None, None), None);
+        let mut first = TabList::default();
+        assert_eq!(place_new_tab(&mut first, None).1, None);
+        // A、B、C 三个 tab，活动的是 A。
+        let three = || {
+            let mut tabs = TabList::default();
+            let ids = [tabs.open(), tabs.open(), tabs.open()];
+            tabs.select_index(0);
+            (tabs, ids)
+        };
+        let (mut tabs, [a, b, c]) = three();
+        assert_eq!(tabs.active(), Some(a));
+        // 在非活动的 B 上右键选 New tab 或 Duplicate tab：插在 B 右边，从 B 取，不是活动的 A。
+        for item in [Item::NewTab, Item::DuplicateTab] {
+            let Some(TabMenuAction::OpenAfter(after)) = tab_menu_action(item, b) else {
+                panic!("{item:?} does not open a tab");
+            };
+            let (mut tabs, _) = three();
+            let (new, source) = place_new_tab(&mut tabs, Some(after));
+            assert_eq!(source, Some(b), "{item:?}");
+            let order: Vec<TabId> = tabs.iter().collect();
+            assert_eq!(order, [a, b, new, c], "{item:?}");
+        }
+        // ⌘T：插在活动 tab 右边，从活动 tab 取。
+        let (new, source) = place_new_tab(&mut tabs, None);
+        assert_eq!(source, Some(a));
+        assert_eq!(tabs.iter().collect::<Vec<_>>(), [a, new, b, c]);
+    }
+
+    #[test]
+    fn the_tab_menu_acts_on_the_clicked_tab() {
+        let mut tabs = TabList::default();
+        tabs.open();
+        let b = tabs.open();
+        assert_eq!(
+            tab_menu_action(Item::RenameTab, b),
+            Some(TabMenuAction::Rename(b))
+        );
+        assert_eq!(
+            tab_menu_action(Item::CloseTab, b),
+            Some(TabMenuAction::Close(b))
+        );
+        assert_eq!(
+            tab_menu_action(Item::CloseOtherTabs, b),
+            Some(TabMenuAction::CloseOthers(b))
+        );
+        assert_eq!(
+            tab_menu_action(Item::CloseTabsAfter, b),
+            Some(TabMenuAction::CloseAfter(b))
+        );
+        for grid_only in [
+            Item::Copy,
+            Item::Paste,
+            Item::SelectAll,
+            Item::OpenLink,
+            Item::CopyLink,
+        ] {
+            assert_eq!(tab_menu_action(grid_only, b), None, "{grid_only:?}");
+        }
     }
 
     /// SGR 5：光标和文字共用一个醒来时间，取两个翻转时刻里较早的那个。光标的相位随输入

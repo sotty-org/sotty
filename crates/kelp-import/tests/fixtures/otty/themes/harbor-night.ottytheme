@@ -1,4 +1,5 @@
-# Made up for Kelp's import tests.
+# Made up for Kelp's import tests. The colors were picked for these tests and are not taken
+# from any published theme.
 [meta]
 name = "Harbor Night"
 mode = "dark"
@@ -8,8 +9,8 @@ author = "Kelp tests"
 foreground = "#c8d0d8"
 background = "#0f1720"
 palette = [
-    "#1b2430", "#e06c75", "#98c379", "#e5c07b",
-    "#61afef", "#c678dd", "#56b6c2", "#abb2bf",
+    "#1b2430", "#d8616b", "#8fbf73", "#dcb86a",
+    "#5aa2e0", "#bb80d6", "#4fb0bb", "#b8bec8",
     "#5c6370", "#ff7a85", "#b5e890", "#ffd68a",
     "#7cc4ff", "#de95f0", "#6fd3df", "#ffffff",
 ]

@@ -1,6 +1,6 @@
 # zsh shell integration 设计草案
 
-> 状态：草案，待 kelp-f1 审。作者 kelp-22。
+> 状态：kelp-f1 已批准，按复查意见（a–g）修订，实现在 `crates/kelp-app/shell-integration/zsh/`。作者 kelp-22。
 > 标注：【事实】有源码、实测或一手资料支撑；【实测】本机实验结果（macOS 27.0.1，zsh 5.9）；【推断】没有直接证据；【待验证】需要原型或用户手动确认。
 
 ## 0. 结论速览
@@ -26,9 +26,9 @@
 - 为什么不影响：包装层逐文件移植 VS Code 的脚本（下一条），每一段都能和 VS Code 的原文对照，不依赖读过的 Ghostty 文件。用 `ZDOTDIR` 包一层这个做法本身来自 zsh 手册的启动文件顺序，VS Code、Ghostty 都这样做，不是哪一家的代码。kelp-f1 同意由我继续写；复查时，复查员会拿实现和 VS Code 原文逐段对照。
 - **包装层的来源**：VS Code `src/vs/workbench/contrib/terminal/common/scripts/` 下的 `shellIntegration-env.zsh`、`shellIntegration-profile.zsh`、`shellIntegration-rc.zsh`、`shellIntegration-login.zsh`（microsoft/vscode main 74481a3，MIT，Copyright (c) Microsoft Corporation）。同目录的 `cgmanifest.json` 登记的第三方组件只有 posh-git（PowerShell 用，MIT），zsh 脚本里没有。
   - 按 AGENTS.md：文件头写上游路径和 commit、保留版权声明，许可全文放在同一目录，改动处标 `Kelp:`，登记进 `scripts/third-party-licenses.sh` 的 vendored 列表。
+  - 许可全文：`LICENSE-vscode.txt` 是 VS Code 仓库根目录 `LICENSE.txt`（同一 commit）的原样拷贝。VS Code 脚本文件头写的 "See License.txt in the project root"，在 Kelp 的副本里改成指向 `LICENSE-vscode.txt`。
   - 去掉的部分（标 `Kelp:` 说明）：VS Code 自己的 OSC 633 属性、环境变量上报和 nonce、Python 自动激活、`VSCODE_ENV_*` 环境变量集合、`VSCODE_PATH_PREFIX`、agent 用的 history 和 bang 修正。
-- **hook 部分**（OSC 133、OSC 7、标题）：kelp-f1 定的是按公开规范自己写。规范是 FinalTerm 的 semantic prompts 和 Per Bothner 的 semantic-prompts 提案（OSC 133），以及 OSC 7 的 `file://host/path`。
-  - 【建议，待 kelp-f1 定】VS Code 的 `shellIntegration-rc.zsh` 里本来就有一套 precmd、preexec 加 PS1 前后缀的骨架（MIT），把 633 换成 133 就能用，也能逐段对照。我倾向直接移植这部分，OSC 7 和标题标成 `Kelp:` 新增。两种做法都不涉及 GPL。
+- **hook 部分**（OSC 133、OSC 7、标题）：kelp-f1 定了也移植 VS Code `shellIntegration-rc.zsh` 里的 precmd、preexec 加 PS1 前后缀的骨架（MIT），633 换成 133。OSC 7 和标题是 Kelp 新增，标 `Kelp:`。规范是 FinalTerm 的 semantic prompts 和 Per Bothner 的 semantic-prompts 提案（OSC 133），以及 OSC 7 的 `file://host/path`。
 - Ghostty 的 `src/termio/shell_integration.zig` 是 MIT（没有 GPL 文件头），只参考它判断 shell 的方式（看 argv[0] 的 basename）和设环境变量的方式（原来的 `ZDOTDIR` 存到另一个变量里），不移植代码。
 
 ## 3. 注入方式
@@ -42,24 +42,38 @@
 
 | 变量 | 值 | 谁清掉 |
 |---|---|---|
-| `ZDOTDIR` | Kelp 的 `shell-integration/zsh` 目录 | 启动文件读完后还原成用户原来的值，或者 unset |
-| `KELP_USER_ZDOTDIR` | Kelp 进程自己环境里的 `ZDOTDIR`，没有就是 `$HOME` | 启动文件读完后 unset |
-| `KELP_INJECTION` | `1` | 同上 |
+| `ZDOTDIR` | Kelp 的 `shell-integration/zsh` 目录 | 启动文件读完后还原成用户原来的样子 |
+| `KELP_INJECTION` | `1` | 启动文件读完后 unset |
+| `KELP_USER_ZDOTDIR` | Kelp 进程自己环境里的 `ZDOTDIR`，只在有的时候传 | 同上 |
+| `KELP_ZDOTDIR_UNSET` | `1`，Kelp 进程环境里没有 `ZDOTDIR` 时传 | 同上 |
 
-（对应 VS Code 的 `USER_ZDOTDIR`、`VSCODE_INJECTION`，名字换成 `KELP_` 前缀。和 VS Code 不同的是，这两个变量用完就 unset，不留在用户的环境里，也不会被子进程继承。）
+（对应 VS Code 的 `USER_ZDOTDIR`、`VSCODE_INJECTION`，名字换成 `KELP_` 前缀。VS Code 没有 `KELP_ZDOTDIR_UNSET` 这一项：它把"没设"当成 `$HOME`，结束时也不 unset。）
+
+**不泄漏给子进程**：Kelp 的 `.zshenv` 一开头就把这四个变量都改成不导出（`typeset +x`），值还在，只是不进子进程的环境。所以用户启动文件里起的 `zsh -c`、`exec zsh`、自动启动的 tmux server 都看不到它们，也看不到指向 Kelp 目录的 `ZDOTDIR`。source 用户的 `.zshenv`、`.zprofile`、`.zshrc` 期间，`ZDOTDIR` 换成用户的值，并按用户原来的情况导出或不导出（原来没设就 unset）。【实测】在 `.zshrc` 里 `env > file` 和 `zsh -c 'env > file'`，两份输出里都没有 `KELP_` 和 `ZDOTDIR`。
 
 **登录 shell 的读取顺序**（Kelp 在 macOS 上总是启动登录 shell）。【事实】zsh 手册的 STARTUP/SHUTDOWN FILES 一节；macOS 上没有 `/etc/zshenv`、`/etc/zlogin`：
 
-1. `$ZDOTDIR/.zshenv`（Kelp 的）：临时把 `ZDOTDIR` 换成用户的，source 用户的 `.zshenv`。用户的 `.zshenv` 自己改了 `ZDOTDIR`（常见写法是 `ZDOTDIR=~/.config/zsh`）时，记下新值作为用户的 `ZDOTDIR`，再换回 Kelp 的。
+1. `$ZDOTDIR/.zshenv`（Kelp 的）：临时把 `ZDOTDIR` 换成用户的（原来没设就 unset），source 用户的 `.zshenv`。用户的 `.zshenv` 自己设了 `ZDOTDIR`（常见写法是 `ZDOTDIR=~/.config/zsh`）时，记下新值和它导没导出，作为用户的 `ZDOTDIR`，再换回 Kelp 的。
+   - 之后如果 `RCS` 被关掉了（用户的 `.zshenv` 里 `setopt NO_RCS`），或者这不是交互式 shell（`zsh -c`、脚本），zsh 不会再读 Kelp 的其余文件，所以当场还原 `ZDOTDIR`，unset 所有 `KELP_*` 变量和辅助函数，不装 hook。
 2. `/etc/zprofile`（`path_helper`）。
-3. `$ZDOTDIR/.zprofile`（Kelp 的）：login 并且没有 `NO_RCS` 时 source 用户的 `.zprofile`。
+3. `$ZDOTDIR/.zprofile`（Kelp 的）：login 并且没有 `NO_RCS` 时，先把 `ZDOTDIR` 换成用户的，再 source 用户的 `.zprofile`，然后换回 Kelp 的。
 4. `/etc/zshrc`。【事实】它第 16 行设 `HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history`。这时 `ZDOTDIR` 还是 Kelp 的目录，所以下一步要改回来；第 25 行从 `${ZDOTDIR:-$HOME}/.zkbd` 读 zkbd 的键盘定义，这一条修不了（见 §9）。
-5. `$ZDOTDIR/.zshrc`（Kelp 的）：先把 `HISTFILE` 设回 `$KELP_USER_ZDOTDIR/.zsh_history`，再 source 用户的 `.zshrc`，最后装 hook（§4）。hook 装在用户的 `.zshrc` 之后，precmd 里排在最后执行，p10k、starship 这类框架重建完 `PS1` 之后，Kelp 才加标记。
-6. `$ZDOTDIR/.zlogin`（Kelp 的）：source 用户的 `.zlogin`，然后把 `ZDOTDIR` 还原，unset `KELP_USER_ZDOTDIR` 和 `KELP_INJECTION`。
+5. `$ZDOTDIR/.zshrc`（Kelp 的）：
+   1. `HISTFILE` 正好是 `<Kelp 的目录>/.zsh_history` 时（也就是 `/etc/zshrc` 设的），改成 `<用户的 ZDOTDIR>/.zsh_history`；不是就不动。Homebrew 的 zsh、`NO_GLOBAL_RCS` 不读 `/etc/zshrc`，`HISTFILE` 没设或者是用户自己设的，都不覆盖；
+   2. 用户有 `.zshrc` 时，**先把 `ZDOTDIR` 换成用户的**，再 source 它。用户 `.zshrc` 里看到的 `$ZDOTDIR` 就是自己的，compinit 的 `.zcompdump` 写在用户目录里，不会写进 `Kelp.app/Contents/Resources`；
+   3. 装 hook（§4）。hook 装在用户的 `.zshrc` 之后，precmd 里排在最后执行，p10k、starship 这类框架重建完 `PS1` 之后，Kelp 才加标记；
+   4. 如果第 2 步换过 `ZDOTDIR`，或者这不是登录 shell，就在这里收尾：还原 `ZDOTDIR`，unset `KELP_*` 变量和辅助函数。
+6. `.zlogin`：zsh 在这一步按当时的 `$ZDOTDIR` 找文件。
+   - 用户有 `.zshrc`：第 5 步已经把 `ZDOTDIR` 还原成用户的，zsh **直接读用户的 `.zlogin`**，Kelp 的 `.zlogin` 不会被读到。【实测】日志顺序是 zshenv、zprofile、zshrc、zlogin，各一次。
+   - 用户没有 `.zshrc`：`ZDOTDIR` 还是 Kelp 的目录，zsh 读 Kelp 的 `.zlogin`，它先收尾，再 source 用户的 `.zlogin`。
 
-非登录的交互式 shell（`SpawnOptions.shell` 显式指定、不带 `-l` 时）：没有第 2、3、6 步，还原放在 `.zshrc` 末尾（VS Code 也是这样处理的）。
+非登录的交互式 shell（`SpawnOptions.shell` 显式指定、不带 `-l` 时）：没有第 2、3、6 步，收尾在 `.zshrc` 末尾（VS Code 也是这样处理的）。
 
-每个文件都防重复 source（VS Code 的 `*_INITIALIZED` 变量），用户在 Kelp 里再开一个 `zsh` 时，`ZDOTDIR` 已经还原，新的 shell 不经过 Kelp 的目录。
+**还原 ZDOTDIR 的规则**：原来没设、用户的 `.zshenv` 也没设，结束时 unset；原来在 Kelp 的环境里（包括值正好是 `$HOME`），结束时设回原值并导出；用户的 `.zshenv` 设的，按它设的值和导出与否还原。【实测】三种情况在 PTY 里跑过，`${(t)ZDOTDIR}` 分别是空、`scalar-export`、`scalar`。
+
+每个文件都防重复 source（VS Code 的 `*_INITIALIZED` 变量，Kelp 不导出它们，收尾时 unset）。用户在 Kelp 里再开一个 `zsh` 时，`ZDOTDIR` 已经还原，新的 shell 不经过 Kelp 的目录。
+
+**路径里的空格**：所有展开 `$ZDOTDIR`、`$KELP_USER_ZDOTDIR` 的地方都加了引号（VS Code 原文里 `. $USER_ZDOTDIR/.zshrc` 这类没加，改了的地方标 `Kelp:`）。zsh 默认不对未加引号的展开分词，但用户的 `.zshenv` 可能 `setopt SH_WORD_SPLIT`。【实测】集成目录放在带空格的路径下、用户 `.zshenv` 开了 `SH_WORD_SPLIT`，四个文件照样都读到。
 
 ## 4. hook 做什么
 
@@ -79,26 +93,28 @@
 
 ## 5. 和用户已有配置的兼容
 
-- **oh-my-zsh**：它的 termsupport 默认在 precmd、preexec 里设标题（`DISABLE_AUTO_TITLE` 关）。Kelp 的 hook 排在后面，会把它覆盖掉。规则：检测到 `${+functions[omz_termsupport_precmd]}` 并且没设 `DISABLE_AUTO_TITLE=true` 时，Kelp 不设标题，用 oh-my-zsh 的。【待验证】函数名要在装了 oh-my-zsh 的环境里确认。oh-my-zsh 的 OSC 7 只对它认识的 `TERM_PROGRAM` 发，Kelp 不在里面，不冲突。
+- **oh-my-zsh**：它的 termsupport 默认在 precmd、preexec 里设标题（`DISABLE_AUTO_TITLE` 关）。Kelp 的 hook 排在后面，会把它覆盖掉。规则（kelp-f1 定）：检测到 `${+functions[omz_termsupport_precmd]}` 时 Kelp 不设标题，用 oh-my-zsh 的；`DISABLE_AUTO_TITLE=true` 说明用户想自己管标题，Kelp 也不设。OSC 7 和 133 照常发。【待验证】函数名要在装了 oh-my-zsh 的环境里确认。oh-my-zsh 的 OSC 7 只对它认识的 `TERM_PROGRAM` 发，Kelp 不在里面，不冲突。
 - **powerlevel10k**：
   - instant prompt 要求 `.zshrc` 加载期间不往终端输出。Kelp 的脚本在加载阶段一个字节也不输出，只注册 hook。
   - 开了 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=true` 时 p10k 自己发 OSC 133。这时 Kelp 不再发 133（不加前后缀，也不发 C、D），OSC 7 和标题照常。
   - 【待验证】p10k 的 transient prompt 会在回车时重画上一个提示符，要确认 A、B 标记不会因此错位。
 - **starship**：默认不发 OSC 133，按普通 `PS1` 处理。【待验证】实测一次。
-- **用户自己在 `.zshrc` 里 `exec zsh`、或者在 Kelp 里手动 `exec zsh`**：新的 zsh 读的是用户的 `ZDOTDIR`，没有集成，这个 tab 之后就没有 OSC 133 和 OSC 7（【推断】VS Code 的注入方式相同，应该也有这个限制）。新 tab 的目录退回第二级，不会出错。
-- **`zsh -f`、`NO_RCS`**：用户的文件和 Kelp 的 hook 都不加载，和不注入一样。
-- **tmux、ssh 里的 shell**：都不受影响。远端 shell 自己发的 OSC 7 由 `osc7_is_local` 判断，不是本机就不用。
+- **用户自己在 `.zshrc` 里 `exec zsh`、或者在 Kelp 里手动 `exec zsh`**：新的 zsh 读的是用户的 `ZDOTDIR`，没有集成，这个 tab 之后就没有 OSC 133 和 OSC 7（【推断】VS Code 的注入方式相同，应该也有这个限制）。注入用的变量没有导出，新的 zsh 也拿不到（§3）。
+- **用户的 `.zshenv` 里 `setopt NO_RCS`**：zsh 读完 `.zshenv` 就停。Kelp 的 `.zshenv` 在 source 完用户的文件后检查 `[[ -o rcs ]]`，关了就当场还原 `ZDOTDIR`、unset 注入用的变量，没有 hook。【实测】日志里只有 `.zshenv`，最后 `ZDOTDIR` 是 unset 的，没有 `KELP_*` 变量。
+- **`zsh -f`**：zsh 根本不读 `$ZDOTDIR/.zshenv`，Kelp 的脚本一行都不执行，注入用的变量会原样留在环境里。Kelp 自己不会这样启动 shell（启动链里的 `zsh -fc "exec -a -zsh …"` 只是 exec 到真正的登录 shell）；用户在 Kelp 的 tab 里手动敲 `zsh -f` 时，环境已经干净了（§3）。
+- **非交互的 zsh**（Kelp 以后如果用 zsh 跑一条命令）：Kelp 的 `.zshenv` 发现不是交互式就当场还原，不留任何变量。【实测】`zsh -c` 带上注入的环境变量，最后 `ZDOTDIR` unset，`env` 里没有 `KELP_` 和 `ZDOTDIR`。
+- **tmux、ssh 里的 shell**：没有集成（tmux server 拿不到注入的变量）。远端 shell 自己发的 OSC 7 由 `osc7_is_local` 判断，不是本机就不用。外层 shell 留下的旧状态见 §9。
 
 ## 6. 配置、脚本位置和接口
 
 - **配置**：`[shell] integration = true`（默认）。设成 false 就完全不注入，和现在一样。改了只影响之后新开的 tab，已经在跑的 shell 不变（没法改）。`config.rs` 的 `KNOWN` 加 `("shell", &["integration"])`，`config::template()` 加一行注释掉的说明。
-- **脚本放在哪**：仓库里放在 `crates/kelp-app/shell-integration/zsh/`（四个启动文件、`kelp-integration.zsh`、`LICENSE-vscode.txt`）。运行时按顺序找：
+- **脚本放在哪**：仓库里放在 `crates/kelp-app/shell-integration/zsh/`（四个启动文件和 `LICENSE-vscode.txt`）。运行时按顺序找：
   1. 可执行文件在 `*.app/Contents/MacOS/` 里时，用 `../Resources/shell-integration/zsh`。`scripts/package-macos.sh` 负责把目录拷进 `Contents/Resources/`；
   2. 否则用编译时的 `env!("CARGO_MANIFEST_DIR")/shell-integration/zsh`（`cargo run`、测试）；
   3. 都找不到就不注入，写一条 warn 日志，不弹提示。
   - 【备选】把脚本用 `include_str!` 编进二进制，启动时写到 `~/Library/Caches/Kelp/shell-integration/<内容哈希>/`。好处是开发版二进制挪了位置也能用，坏处是每台机器多一份缓存文件。我倾向上面的做法，和 Ghostty 的 resources 目录一样。
 - **和 spawn 的接口**（kelp-aa 的 `pane.rs`、`open_tab_in`）：
-  - 新模块 `shell_integration.rs`（我写），一个纯函数：`fn env(enabled: bool, shell: &Path, dir: Option<&Path>, inherited_zdotdir: Option<&OsStr>, home: Option<&Path>) -> Vec<(String, String)>`，返回要加的环境变量，不注入时为空。
+  - 新模块 `shell_integration.rs`（我写），一个纯函数：`fn env(enabled: bool, shell: &Path, dir: Option<&Path>, inherited_zdotdir: Option<&OsStr>) -> Vec<(String, String)>`，返回要加的环境变量，不注入时为空。没设 `ZDOTDIR` 时换成 `$HOME` 这一步放在 `.zshenv` 里做，所以不用传 HOME。空的 `ZDOTDIR` 当作没设；路径不是 UTF-8 时不注入。
   - `open_tab_in` 把它的结果并进 `SpawnOptions.env`（已有的字段，会覆盖 `child_env` 的默认值），和 `KELP_SOCKET` 放在一起。这一处由 kelp-aa 改，或者他同意后我改。
   - 需要 kelp-term 公开"没指定 shell 时用哪个"：`pub fn default_shell() -> PathBuf`（`$SHELL`，否则 passwd 的登录 shell），和 `pty/unix.rs` 里现在的逻辑共用一份。
 - **打包**：`package-macos.sh` 拷贝 `shell-integration/`；`third-party-licenses.sh` 的 vendored 列表登记 "VS Code shell integration scripts（MIT）"。
@@ -110,8 +126,14 @@
 1. **纯函数**：`env()` 对 zsh、bash、`/bin/zsh`、`/opt/homebrew/bin/zsh`、关掉开关、目录不存在、继承了 `ZDOTDIR`、没有 `HOME` 时的返回值。
 2. **启动顺序**：经 PTY 跑 `zsh -l -i`，带上注入的环境变量，发 `print -r -- $ZDOTDIR $HISTFILE ${KELP_USER_ZDOTDIR-unset}; exit`。断言：
    - 用户的四个文件各被 source 一次，顺序是 zshenv、zprofile、zshrc、zlogin；
-   - 最后 `ZDOTDIR` 是空的（原来没设），`HISTFILE` 是 `$HOME/.zsh_history`，`KELP_USER_ZDOTDIR` 已经 unset；
-   - 变体：用户的 `.zshenv` 里设 `ZDOTDIR=$HOME/cfg`，其余三个文件放在 `cfg/` 下，照样都被读到，最后 `ZDOTDIR` 是 `$HOME/cfg`；
+   - 最后 `ZDOTDIR` 是 unset 的（原来没设），`HISTFILE` 是 `$HOME/.zsh_history`，没有 `KELP_*` 变量（`KELP_SHELL_INTEGRATION` 除外），`env` 里没有 `KELP_` 和 `ZDOTDIR`；
+   - 变体：继承了 `ZDOTDIR`（路径带空格），最后设回原值并导出；
+   - 变体：用户的 `.zshenv` 里设 `ZDOTDIR=$HOME/cfg`（不导出），其余三个文件放在 `cfg/` 下，照样都被读到，最后 `ZDOTDIR` 是 `$HOME/cfg`、不导出；
+   - 变体：用户的 `.zshrc` 里看到的 `$ZDOTDIR` 是用户的目录；
+   - 变体：用户没有 `.zshrc`，用户的 `.zlogin` 照样被读到；
+   - 变体：用户的 `.zshenv` 里 `setopt NO_RCS`，只读 `.zshenv`，最后已还原；
+   - 变体：用户的 `.zshrc` 里跑 `zsh -c 'env'`，子进程的环境里没有 `KELP_` 和 `ZDOTDIR`；
+   - 变体：带注入变量的非交互 `zsh -c`，结束前已还原；
    - 变体：非登录的 `zsh -i`。
 3. **序列**：同样启动，发 `cd /tmp; true; false; exit`，把 PTY 输出的字节全部收下来，按顺序抽出 OSC 序列，断言：
    - 每个提示符前后各有 133;A 和 133;B，每条命令前有 133;C，之后有 `133;D;0`、`133;D;1`；
@@ -133,15 +155,25 @@
 4. **⌘K（Clear，待做）**：在提示符下整屏清掉，由 shell 重画提示符；没有集成时只清掉提示符以上的内容。
 5. **agent 状态**：Claude Code、Codex 退出回到提示符时，tab 上的状态马上结束（`PromptStart`）；开始跑一条命令时马上探测是不是 agent（`CommandStart` 清掉节流）。【事实】现在只在有输出时探测，每个 pane 每秒最多一次（`maybe_probe`），所以会慢一点，但不会错。
 6. **跳到上一个、下一个提示符**：内核已经支持，app 还没有命令。集成以后才有意义，命令本身另外排期。
-7. **用户看不到的部分**：启动后 `echo $ZDOTDIR` 和不开集成时一样；历史文件位置不变；`env` 里不会多出 Kelp 的变量（`KELP_PANE_ID`、`KELP_SOCKET` 这些现在就有，不算新增）。
-8. **启动时间**：多 source 四个小文件。【待验证】在本机量一次 `zsh -l -i -c exit` 开集成前后的耗时。
+7. **用户看不到的部分**：启动后 `ZDOTDIR` 和不开集成时一样（没设的仍然没设，导出与否也一样）；历史文件位置不变；`env` 里不会多出 Kelp 的变量（`KELP_PANE_ID`、`KELP_SOCKET` 这些现在就有，不算新增）。shell 里多一个不导出的 `KELP_SHELL_INTEGRATION=1`，用户 unset 它就能关掉 hook（VS Code 也有同样的变量）。
+8. **启动时间**：多 source 四个小文件。【实测】本机（macOS 27.0，zsh 5.9，load average 8–12），空的临时 HOME，`env -i` 下跑 `/bin/zsh -l -i -c exit`，预热 3 次后各跑 30 次，两轮的中位数：关闭时 10.6、10.8 ms，开启时 11.6、11.4 ms，多约 1 ms。用户自己的 rc 越重，这 1 ms 占的比例越小。
 9. **关掉**：`[shell] integration = false`。
 
 ## 9. 已知限制和待定
 
 - zkbd 的键盘定义（`/etc/zshrc` 第 25 行）在注入时会到 Kelp 的目录里找，找不到。【推断】用 zkbd 的人很少；修的话要在 `/etc/zshrc` 之前就还原 `ZDOTDIR`，那样 Kelp 就拿不到 `.zshrc` 这个挂 hook 的时机。v1 接受这个限制，写进文档。
 - `exec zsh` 之后这个 tab 没有集成（§5）。
+- **嵌套的 shell 不发序列**：`sudo -s`、在 tab 里再敲 `zsh`、tmux 里的 shell 都没有集成。这期间外层 shell 不会再发 OSC 7 和 133，于是：
+  - Duplicate、⌘T 用的还是外层 shell 进嵌套 shell 之前发的目录；
+  - 133 停在 C（外层 shell 认为命令还在跑），直到嵌套 shell 退出、外层回到提示符才发 D。在这期间，依赖"光标在提示符上"的功能（^L 推进 scrollback、⌘K 的 ClearedAtPrompt）都不会触发，按没有集成处理。
+- **命令运行期间的目录**（kelp-f6 定，单独提交实现）：kelp-core 现在不告诉 app 是否处在 133 C 和 D 之间，v1 先不靠这个状态：
+  - 前台进程组就是 shell 本身（在提示符下）时，照旧先用 OSC 7；
+  - 前台是别的进程（命令在跑，包括 `sudo -s`、嵌套 zsh、tmux 客户端）时，先用**前台进程组**的 cwd（PTY 的 `tcgetpgrp`，再 `proc_pidinfo`），读不到（root 的进程、进程刚退出）时退回 OSC 7。不用 shell 进程的 cwd：嵌套 shell 期间外层 shell 没动，它的 cwd 和旧的 OSC 7 是同一个目录。
+  - 【推断】代价：`vim` 这类程序运行时拿到的是它的 cwd，一般就是 shell 的目录，差别不大，只是丢了符号链接路径。tmux 客户端的 cwd 是启动它的目录，不是 tmux 里当前 pane 的目录，这种情况仍然不对。
+  - 后续项：kelp-core 暴露当前的语义区（prompt、input、output），接口由 kelp-f6 定。有了它，C 之后收到的 OSC 7（命令里面的程序自己发的）可以照常用。
 - v1 只做 zsh。bash（Apple 的 `/bin/bash` 3.2 不读 `ENV`，Ghostty 也跳过它）、fish 以后再说。
-- 【待 kelp-f1 定】hook 部分自己写，还是移植 VS Code 的骨架（§2）。
-- 【待 kelp-f1 定】oh-my-zsh 在场时 Kelp 不设标题（§5）。
+- **用户的 `.zprofile` 里 `setopt NO_RCS`**：zsh 读完 `.zprofile` 就停，Kelp 的 `.zshrc`、`.zlogin` 都不会读到，没有地方收尾，最后 `$ZDOTDIR` 停在 Kelp 的目录（不导出，不会泄漏给子进程），`KELP_*` 变量也留在 shell 里（同样不导出）。这是和普通 zsh 的已知差异，v1 不修（复查员 ac9b7c83 记录）。
+- **NO_UNSET**：用户的启动文件开了 `setopt nounset` 时，Kelp 脚本里所有可能读到未设变量的地方都写成 `${VAR-}`，后面的文件照常读（VS Code 原文在这里会报 "parameter not set"，后面的用户文件全都不读，HISTFILE 留在集成目录里）。测试 `nounset_in_the_users_files_does_not_stop_startup` 覆盖 `.zshenv`、`.zprofile` 两种，以及没有 `.zshrc`、读 Kelp 的 `.zlogin` 的情况；每个 PTY 测试结束时还检查集成目录里没有多出文件。
+- 【跟进项】`$PWD` 很长时，每个提示符多 0.46 ms（复查员实测），几乎都花在 `__kelp_update_cwd` 的逐字节百分号编码循环上。以后可以先用一个 glob 判断整个路径是否只含不需要编码的字符，是的话直接输出。
+- 已定（kelp-f1）：hook 部分移植 VS Code 的骨架（§2）；oh-my-zsh 在场或者 `DISABLE_AUTO_TITLE=true` 时 Kelp 不设标题（§5）。
 - 【待用户确认】§8 第 1 条：开启后默认显示目录和命令行作标题。

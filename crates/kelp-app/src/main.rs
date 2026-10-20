@@ -19,6 +19,7 @@ mod probe;
 mod reload;
 mod sanitize;
 mod scrollbar;
+mod shell_integration;
 mod status;
 mod tabbar;
 mod tabdrag;

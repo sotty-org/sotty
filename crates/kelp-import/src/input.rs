@@ -3,6 +3,8 @@
 //! 不能先 `metadata` 看大小再读：FIFO 和字符设备的长度是 0，过了大小检查之后 `read_to_string`
 //! 会一直读下去，打开 FIFO 时还会卡在 open 上等写端。所以用 O_NONBLOCK 打开（打开 FIFO 不等
 //! 写端；对普通文件的读没有影响），fstat 确认是普通文件，再最多读 `MAX_BYTES + 1` 个字节。
+//! 再加 O_NOCTTY：路径指向一个终端设备时，open 不会让它成为进程的控制终端（没有控制终端的
+//! 进程，比如从 app 里调起的 `kelp import`，打开 tty 时默认会占用它）。
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -26,7 +28,7 @@ pub fn open_regular(path: &Path) -> Result<File, ReadError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     let file = options.open(path).map_err(ReadError::Io)?;
     if !file.metadata().map_err(ReadError::Io)?.is_file() {

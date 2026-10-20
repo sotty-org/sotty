@@ -5,8 +5,10 @@
 //! Unicode 数据库依赖；范围来自 Unicode 15 的 DerivedCoreProperties.txt 和 UnicodeData.txt。
 
 /// 看不见的字符：控制字符、Default_Ignorable_Code_Point、Cf 类格式字符、行和段分隔符。
+/// 改变方向和断行的那些（bidi 控制字符、行和段分隔符）和 `kelp import` 的报告共用
+/// [`kelp_import::is_bidi_control`]，下面的表里不再重复。
 pub fn is_invisible(c: char) -> bool {
-    if c.is_control() {
+    if c.is_control() || kelp_import::is_bidi_control(c) {
         return true;
     }
     let u = c as u32;
@@ -14,13 +16,12 @@ pub fn is_invisible(c: char) -> bool {
         u,
         0x00AD          // soft hyphen
         | 0x034F        // combining grapheme joiner
-        | 0x061C        // arabic letter mark
         | 0x115F..=0x1160 // hangul choseong/jungseong fillers
         | 0x17B4..=0x17B5
         | 0x180B..=0x180F // mongolian variation selectors, vowel separator
-        | 0x200B..=0x200F // zero width space/non-joiner/joiner, LRM, RLM
-        | 0x2028..=0x202E // line/paragraph separators, bidi embeddings and overrides
-        | 0x2060..=0x206F // word joiner, invisible operators, bidi isolates, deprecated formats
+        | 0x200B..=0x200D // zero width space/non-joiner/joiner
+        | 0x2060..=0x2065 // word joiner, invisible operators
+        | 0x206A..=0x206F // deprecated formats
         | 0x3164        // hangul filler
         | 0xFE00..=0xFE0F // variation selectors
         | 0xFEFF        // zero width no-break space / BOM
@@ -219,6 +220,11 @@ mod tests {
             "a\u{200B}b\u{2060}c\u{FEFF}d\u{00AD}e\u{034F}f\u{180E}g\u{E0041}h\u{FE0F}i\u{3164}j";
         assert_eq!(clean(tricky, 100), "abcdefghij");
         assert_eq!(clean("x\u{202E}y\u{2066}z\u{2028}\u{7}", 100), "xyz");
+        // 和 kelp import 共用的 bidi 集合（LRM、RLM、ALM、段分隔符等）都去掉
+        assert_eq!(
+            clean("a\u{200E}b\u{200F}c\u{061C}d\u{2029}e\u{2069}f", 100),
+            "abcdef"
+        );
     }
 
     #[test]

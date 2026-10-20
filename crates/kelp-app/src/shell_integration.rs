@@ -1,0 +1,706 @@
+//! zsh shell integration：启动 zsh 时把 `ZDOTDIR` 指到 Kelp 自带的脚本目录，脚本先照常加载
+//! 用户自己的启动文件，再装上发 OSC 7、OSC 133 和标题的 hook，最后把 `ZDOTDIR` 还原。
+//! 设计见 docs/design/shell-integration.md，脚本在 `shell-integration/zsh/`。
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use log::warn;
+
+/// 新 tab 的子进程要加的环境变量；不注入时为空。
+///
+/// `shell` 是最终会启动的 shell，basename 是 `zsh` 才注入。`dir` 是脚本目录。
+/// `inherited_zdotdir` 是 Kelp 自己环境里的 `ZDOTDIR`，空值当作没设。路径不是 UTF-8 时不注入
+/// （环境变量按 `String` 传）。
+pub fn env(
+    enabled: bool,
+    shell: &Path,
+    dir: Option<&Path>,
+    inherited_zdotdir: Option<&OsStr>,
+) -> Vec<(String, String)> {
+    if !enabled || shell.file_name() != Some(OsStr::new("zsh")) {
+        return Vec::new();
+    }
+    let Some(dir) = dir.and_then(Path::to_str) else {
+        return Vec::new();
+    };
+    let user = match inherited_zdotdir.filter(|z| !z.is_empty()) {
+        Some(zdotdir) => match zdotdir.to_str() {
+            Some(zdotdir) => ("KELP_USER_ZDOTDIR", zdotdir),
+            None => return Vec::new(),
+        },
+        None => ("KELP_ZDOTDIR_UNSET", "1"),
+    };
+    [("ZDOTDIR", dir), ("KELP_INJECTION", "1"), user]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// 脚本目录，第一次调用时找一次。找不到时写一条 warn，之后都不注入。
+pub fn zsh_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+        let dir = find_zsh_dir(exe.as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")));
+        if dir.is_none() {
+            warn!("zsh shell integration scripts not found; new tabs start without them");
+        }
+        dir
+    })
+    .as_deref()
+}
+
+/// 可执行文件在 `*.app/Contents/MacOS/` 里时用 `Contents/Resources/shell-integration/zsh`，
+/// 否则用编译时 crate 目录下的（`cargo run`、测试）。目录里要有 `.zshrc` 才算。
+fn find_zsh_dir(exe: Option<&Path>, manifest_dir: &Path) -> Option<PathBuf> {
+    let bundle = exe
+        .and_then(Path::parent)
+        .filter(|dir| dir.ends_with("Contents/MacOS"))
+        .and_then(Path::parent);
+    let dir = match bundle {
+        Some(contents) => contents.join("Resources/shell-integration/zsh"),
+        None => manifest_dir.join("shell-integration/zsh"),
+    };
+    dir.join(".zshrc").is_file().then_some(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(env: &[(String, String)]) -> Vec<(&str, &str)> {
+        env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+    }
+
+    #[test]
+    fn env_only_for_zsh_when_enabled() {
+        let dir = Path::new("/Kelp.app/Contents/Resources/shell-integration/zsh");
+        let unset = vec![
+            ("ZDOTDIR", dir.to_str().unwrap()),
+            ("KELP_INJECTION", "1"),
+            ("KELP_ZDOTDIR_UNSET", "1"),
+        ];
+        for zsh in ["/bin/zsh", "/opt/homebrew/bin/zsh", "zsh"] {
+            assert_eq!(pairs(&env(true, Path::new(zsh), Some(dir), None)), unset);
+        }
+        for other in [
+            "/bin/bash",
+            "/opt/homebrew/bin/fish",
+            "/bin/zsh5",
+            "/bin/sh",
+            "",
+        ] {
+            assert!(
+                env(true, Path::new(other), Some(dir), None).is_empty(),
+                "{other}"
+            );
+        }
+        assert!(env(false, Path::new("/bin/zsh"), Some(dir), None).is_empty());
+        assert!(env(true, Path::new("/bin/zsh"), None, None).is_empty());
+    }
+
+    #[test]
+    fn env_passes_the_inherited_zdotdir_on() {
+        let dir = Path::new("/a dir/zsh");
+        let got = env(
+            true,
+            Path::new("/bin/zsh"),
+            Some(dir),
+            Some(OsStr::new("/Users/me/.config/zsh")),
+        );
+        assert_eq!(
+            pairs(&got),
+            [
+                ("ZDOTDIR", "/a dir/zsh"),
+                ("KELP_INJECTION", "1"),
+                ("KELP_USER_ZDOTDIR", "/Users/me/.config/zsh"),
+            ]
+        );
+        // 空的 ZDOTDIR 当作没设
+        let got = env(true, Path::new("/bin/zsh"), Some(dir), Some(OsStr::new("")));
+        assert_eq!(got[2], ("KELP_ZDOTDIR_UNSET".to_owned(), "1".to_owned()));
+    }
+
+    #[test]
+    fn env_skips_paths_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = OsStr::from_bytes(b"/tmp/\xff");
+        let zsh = Path::new("/bin/zsh");
+        assert!(env(true, zsh, Some(Path::new(bad)), None).is_empty());
+        assert!(env(true, zsh, Some(Path::new("/ok")), Some(bad)).is_empty());
+    }
+
+    #[test]
+    fn finds_the_scripts_in_the_bundle_or_the_crate() {
+        let root = tempfile::tempdir().unwrap();
+        let make = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(".zshrc"), "").unwrap();
+        };
+        let app = root.path().join("Kelp.app/Contents");
+        let manifest = root.path().join("crate");
+        let exe = app.join("MacOS/kelp");
+        let other_exe = root.path().join("target/debug/kelp");
+
+        assert_eq!(find_zsh_dir(Some(&exe), &manifest), None);
+        make(&manifest.join("shell-integration/zsh"));
+        // 在 .app 里只认 Resources 下的
+        assert_eq!(find_zsh_dir(Some(&exe), &manifest), None);
+        make(&app.join("Resources/shell-integration/zsh"));
+        assert_eq!(
+            find_zsh_dir(Some(&exe), &manifest),
+            Some(app.join("Resources/shell-integration/zsh"))
+        );
+        assert_eq!(
+            find_zsh_dir(Some(&other_exe), &manifest),
+            Some(manifest.join("shell-integration/zsh"))
+        );
+        assert_eq!(
+            find_zsh_dir(None, &manifest),
+            Some(manifest.join("shell-integration/zsh"))
+        );
+    }
+
+    #[test]
+    fn the_crate_ships_the_scripts() {
+        let dir = find_zsh_dir(None, Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        for file in [
+            ".zshenv",
+            ".zprofile",
+            ".zshrc",
+            ".zlogin",
+            "LICENSE-vscode.txt",
+        ] {
+            assert!(dir.join(file).is_file(), "{file}");
+        }
+    }
+
+    /// 用真实的 zsh 经 PTY 跑。`env -i` 起一个干净的环境：HOME 是临时目录，不读用户的 rc，
+    /// 也不继承跑测试的终端的 `TERM_PROGRAM`、`ZDOTDIR`。
+    mod zsh {
+        use std::io::{ErrorKind, Read, Write};
+        use std::path::{Path, PathBuf};
+        use std::time::{Duration, Instant};
+
+        use kelp_term::pty::{self, Options, PtySize, Shell};
+
+        const ZSH: &str = "/bin/zsh";
+        /// 把 zsh 的状态打成一行。`$((6*7))` 让结果行以 `42R` 开头，和回显的命令行区分开。
+        const REPORT: &str = r#"print -r -- "$((6*7))R|${ZDOTDIR-unset}|${(t)ZDOTDIR-}|${HISTFILE-}|${(j:,:)${(k)parameters[(I)KELP_*]}}|$(env | grep -c -e KELP_ -e ZDOTDIR)""#;
+
+        pub struct Home {
+            _dir: tempfile::TempDir,
+            /// 物理路径：zsh 的 $PWD 是 /private/var/…，HOME 要和它一致，`%~` 才缩写成 `~`。
+            path: PathBuf,
+        }
+
+        impl Home {
+            pub fn new() -> Option<Self> {
+                if !Path::new(ZSH).exists() {
+                    eprintln!("skipped: no {ZSH}");
+                    return None;
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().canonicalize().unwrap();
+                Some(Home { _dir: dir, path })
+            }
+
+            pub fn path(&self) -> &Path {
+                &self.path
+            }
+
+            /// 在 `dir`（相对 HOME）下写四个启动文件，每个把自己的名字记进 `$HOME/log`，
+            /// `extra` 追加在对应文件末尾。
+            pub fn rc_files(&self, dir: &str, extra: &[(&str, &str)]) -> PathBuf {
+                let dir = self.path().join(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
+                    let more: String = extra
+                        .iter()
+                        .filter(|(file, _)| *file == name)
+                        .map(|(_, text)| format!("{text}\n"))
+                        .collect();
+                    std::fs::write(
+                        dir.join(name),
+                        format!("print -r -- {name} >> \"$HOME/log\"\n{more}"),
+                    )
+                    .unwrap();
+                }
+                dir
+            }
+
+            pub fn log(&self) -> Vec<String> {
+                std::fs::read_to_string(self.path().join("log"))
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            }
+
+            /// 照 Kelp 的方式注入（`inherited` 是 Kelp 环境里的 ZDOTDIR），跑 `args`，依次输入
+            /// `lines`，最后 `exit`。返回 PTY 上的全部输出。
+            pub fn run(&self, inherited: Option<&Path>, args: &[&str], lines: &[&str]) -> Vec<u8> {
+                let dir = super::super::find_zsh_dir(None, Path::new(env!("CARGO_MANIFEST_DIR")));
+                let injected = super::super::env(
+                    true,
+                    Path::new(ZSH),
+                    dir.as_deref(),
+                    inherited.map(Path::as_os_str),
+                );
+                assert!(!injected.is_empty());
+                let home = self.path().to_str().unwrap();
+                let mut env_args = vec![
+                    "-i".to_owned(),
+                    format!("HOME={home}"),
+                    "PATH=/usr/bin:/bin".to_owned(),
+                    "TERM=xterm-256color".to_owned(),
+                    "LANG=en_US.UTF-8".to_owned(),
+                    format!("USER={}", std::env::var("USER").unwrap_or_default()),
+                ];
+                if let Some(inherited) = inherited {
+                    env_args.push(format!("ZDOTDIR={}", inherited.display()));
+                }
+                env_args.extend(injected.iter().map(|(k, v)| format!("{k}={v}")));
+                env_args.push(ZSH.to_owned());
+                env_args.extend(args.iter().map(|a| a.to_string()));
+                let options = Options {
+                    shell: Some(Shell::new("/usr/bin/env".to_owned(), env_args)),
+                    working_directory: Some(self.path().to_owned()),
+                    drain_on_exit: true,
+                    env: Default::default(),
+                };
+                let size = PtySize {
+                    num_lines: 24,
+                    num_cols: 200,
+                    cell_width: 8,
+                    cell_height: 16,
+                };
+                let pty = pty::new(&options, size).unwrap();
+                let mut file = pty.file().try_clone().unwrap();
+                let mut input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+                input.push_str("exit\n");
+                // 先输入的字节留在 tty 里，zsh 读完启动文件再读。
+                if args.contains(&"-i") || args.is_empty() {
+                    file.write_all(input.as_bytes()).unwrap();
+                }
+                let mut out = Vec::new();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                let mut buf = [0u8; 4096];
+                loop {
+                    match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => out.extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            assert!(
+                                Instant::now() < deadline,
+                                "zsh did not exit: {}",
+                                String::from_utf8_lossy(&out)
+                            );
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        // 子进程关掉 slave 后 macOS 报 EIO
+                        Err(_) => break,
+                    }
+                }
+                // zsh 不能往脚本目录里写东西（历史、.zcompdump）：打包后那是签过名的 .app。
+                let mut names: Vec<String> = std::fs::read_dir(dir.as_deref().unwrap())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                assert_eq!(
+                    names,
+                    [
+                        ".zlogin",
+                        ".zprofile",
+                        ".zshenv",
+                        ".zshrc",
+                        "LICENSE-vscode.txt"
+                    ]
+                );
+                out
+            }
+        }
+
+        pub fn report_line() -> String {
+            REPORT.to_owned()
+        }
+
+        /// 结果行：`[ZDOTDIR, 类型, HISTFILE, KELP_* 变量, env 里的个数]`。
+        pub fn report(out: &[u8]) -> Vec<String> {
+            let text = String::from_utf8_lossy(out);
+            let line = text
+                .split(['\r', '\n'])
+                .find_map(|l| l.split_once("42R|").map(|(_, rest)| rest.to_owned()))
+                .unwrap_or_else(|| panic!("no report in {text:?}"));
+            line.split('|').map(str::to_owned).collect()
+        }
+
+        /// 按顺序抽出 OSC 序列的内容（BEL 结尾）。
+        pub fn oscs(out: &[u8]) -> Vec<String> {
+            let text = String::from_utf8_lossy(out);
+            let mut found = Vec::new();
+            let mut rest = &*text;
+            while let Some(start) = rest.find("\x1b]") {
+                rest = &rest[start + 2..];
+                let Some(end) = rest.find('\x07') else { break };
+                found.push(rest[..end].to_owned());
+                rest = &rest[end + 1..];
+            }
+            found
+        }
+    }
+
+    use zsh::{Home, oscs, report, report_line};
+
+    const LOGIN: &[&str] = &["-l", "-i"];
+
+    #[test]
+    fn login_shell_reads_every_user_file_once_and_restores_zdotdir() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[]);
+        let out = home.run(None, LOGIN, &[&report_line()]);
+        assert_eq!(home.log(), [".zshenv", ".zprofile", ".zshrc", ".zlogin"]);
+        let h = home.path().display();
+        assert_eq!(
+            report(&out),
+            [
+                "unset".to_owned(),
+                String::new(),
+                format!("{h}/.zsh_history"),
+                "KELP_SHELL_INTEGRATION".to_owned(),
+                "0".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inherited_zdotdir_with_spaces_comes_back_exported() {
+        let Some(home) = Home::new() else { return };
+        let user = home.rc_files("my zsh", &[]);
+        let out = home.run(Some(&user), LOGIN, &[&report_line()]);
+        assert_eq!(home.log(), [".zshenv", ".zprofile", ".zshrc", ".zlogin"]);
+        let r = report(&out);
+        assert_eq!(r[0], user.display().to_string());
+        assert_eq!(r[1], "scalar-export");
+        assert_eq!(r[2], format!("{}/.zsh_history", user.display()));
+        // env 里只有用户自己的 ZDOTDIR
+        assert_eq!(r[4], "1");
+    }
+
+    #[test]
+    fn a_zdotdir_set_in_the_users_zshenv_is_kept_unexported() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[(".zshenv", "ZDOTDIR=\"$HOME/cfg\"")]);
+        // 用户的 .zprofile、.zshrc 里看到的 ZDOTDIR 是用户的（compinit 的 .zcompdump 写在那里）
+        let cfg = home.rc_files(
+            "cfg",
+            &[
+                (
+                    ".zprofile",
+                    "print -r -- \"profile sees $ZDOTDIR\" >> \"$HOME/log\"",
+                ),
+                (
+                    ".zshrc",
+                    "print -r -- \"rc sees $ZDOTDIR\" >> \"$HOME/log\"",
+                ),
+            ],
+        );
+        let out = home.run(None, LOGIN, &[&report_line()]);
+        assert_eq!(
+            home.log(),
+            [
+                ".zshenv".to_owned(),
+                ".zprofile".to_owned(),
+                format!("profile sees {}", cfg.display()),
+                ".zshrc".to_owned(),
+                format!("rc sees {}", cfg.display()),
+                ".zlogin".to_owned(),
+            ]
+        );
+        let r = report(&out);
+        assert_eq!(r[..2], [cfg.display().to_string(), "scalar".to_owned()]);
+        assert_eq!(r[4], "0");
+    }
+
+    /// 继承的 ZDOTDIR=cfg，cfg/.zshenv 里 unset ZDOTDIR：和普通 zsh 一样，之后从 HOME 读，最后
+    /// ZDOTDIR 是 unset 的。
+    #[test]
+    fn a_zdotdir_unset_by_the_users_zshenv_falls_back_to_home() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[]);
+        let cfg = home.path().join("cfg");
+        std::fs::create_dir(&cfg).unwrap();
+        std::fs::write(
+            cfg.join(".zshenv"),
+            "print -r -- cfg/.zshenv >> \"$HOME/log\"\nunset ZDOTDIR\n",
+        )
+        .unwrap();
+        let out = home.run(Some(&cfg), LOGIN, &[&report_line()]);
+        assert_eq!(
+            home.log(),
+            ["cfg/.zshenv", ".zprofile", ".zshrc", ".zlogin"]
+        );
+        let r = report(&out);
+        assert_eq!(
+            r[..3],
+            [
+                "unset".to_owned(),
+                String::new(),
+                format!("{}/.zsh_history", home.path().display())
+            ]
+        );
+        assert_eq!(r[4], "0");
+    }
+
+    /// 用户的文件里开了 NO_UNSET：后面的文件照样都读，ZDOTDIR 和 HISTFILE 照样还原，历史不会
+    /// 写进 Kelp 的目录（打包后就是 .app 里）。
+    #[test]
+    fn nounset_in_the_users_files_does_not_stop_startup() {
+        for file in [".zshenv", ".zprofile"] {
+            let Some(home) = Home::new() else { return };
+            home.rc_files(".", &[(file, "setopt nounset")]);
+            let out = home.run(None, LOGIN, &[&report_line()]);
+            assert_eq!(
+                home.log(),
+                [".zshenv", ".zprofile", ".zshrc", ".zlogin"],
+                "{file}"
+            );
+            let r = report(&out);
+            assert_eq!(r[0], "unset", "{file}");
+            assert_eq!(
+                r[2],
+                format!("{}/.zsh_history", home.path().display()),
+                "{file}"
+            );
+            assert_eq!(r[3], "KELP_SHELL_INTEGRATION", "{file}");
+            assert!(oscs(&out).iter().any(|s| s == "133;C"), "{file}: hooks run");
+        }
+        // 没有 .zshrc 时 zsh 会读 Kelp 的 .zlogin，它也不能被 NO_UNSET 打断
+        let Some(home) = Home::new() else { return };
+        let dir = home.rc_files(".", &[(".zprofile", "setopt nounset")]);
+        std::fs::remove_file(dir.join(".zshrc")).unwrap();
+        let out = home.run(None, LOGIN, &[&report_line()]);
+        assert_eq!(home.log(), [".zshenv", ".zprofile", ".zlogin"]);
+        assert_eq!(report(&out)[0], "unset");
+    }
+
+    #[test]
+    fn without_a_user_zshrc_the_user_zlogin_still_runs() {
+        let Some(home) = Home::new() else { return };
+        let dir = home.rc_files(".", &[]);
+        std::fs::remove_file(dir.join(".zshrc")).unwrap();
+        let out = home.run(None, LOGIN, &[&report_line()]);
+        assert_eq!(home.log(), [".zshenv", ".zprofile", ".zlogin"]);
+        assert_eq!(report(&out)[0], "unset");
+        assert_eq!(report(&out)[3], "KELP_SHELL_INTEGRATION");
+    }
+
+    #[test]
+    fn no_rcs_in_the_users_zshenv_restores_right_away() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[(".zshenv", "setopt no_rcs")]);
+        let out = home.run(None, LOGIN, &[&report_line()]);
+        assert_eq!(home.log(), [".zshenv"]);
+        let r = report(&out);
+        assert_eq!(r[0], "unset");
+        assert_eq!(r[3], "", "no Kelp variables at all");
+        assert_eq!(r[4], "0");
+        assert!(!oscs(&out).iter().any(|s| s.starts_with("133;")));
+    }
+
+    #[test]
+    fn children_of_the_users_files_inherit_nothing() {
+        let Some(home) = Home::new() else { return };
+        let grab = "env > \"$HOME/env-rc\"; /bin/zsh -c 'env > \"$HOME/env-child\"'";
+        home.rc_files(
+            ".",
+            &[(".zshenv", "env > \"$HOME/env-zshenv\""), (".zshrc", grab)],
+        );
+        home.run(None, LOGIN, &[]);
+        for name in ["env-zshenv", "env-rc", "env-child"] {
+            let env = std::fs::read_to_string(home.path().join(name)).unwrap();
+            assert!(
+                !env.contains("KELP_") && !env.contains("ZDOTDIR"),
+                "{name}: {env}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_interactive_zsh_restores_before_running() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[]);
+        let out = home.run(None, &["-c", &report_line()], &[]);
+        assert_eq!(home.log(), [".zshenv"]);
+        let r = report(&out);
+        assert_eq!(r[0], "unset");
+        assert_eq!(r[3], "");
+        assert_eq!(r[4], "0");
+    }
+
+    #[test]
+    fn a_non_login_shell_restores_at_the_end_of_zshrc() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[]);
+        let out = home.run(None, &["-i"], &[&report_line()]);
+        assert_eq!(home.log(), [".zshenv", ".zshrc"]);
+        let r = report(&out);
+        assert_eq!(r[0], "unset");
+        assert_eq!(r[3], "KELP_SHELL_INTEGRATION");
+    }
+
+    #[test]
+    fn a_histfile_set_by_the_user_is_left_alone() {
+        // 不读 /etc/zshrc（Homebrew 的 zsh 也不读）：用户在 .zprofile 设的 HISTFILE 不能被改掉
+        let Some(home) = Home::new() else { return };
+        home.rc_files(
+            ".",
+            &[
+                (".zshenv", "setopt no_global_rcs"),
+                (".zprofile", "HISTFILE=/dev/null"),
+            ],
+        );
+        assert_eq!(
+            report(&home.run(None, LOGIN, &[&report_line()]))[2],
+            "/dev/null"
+        );
+        // 也没设时保持没设
+        let home = Home::new().unwrap();
+        home.rc_files(".", &[(".zshenv", "setopt no_global_rcs")]);
+        assert_eq!(report(&home.run(None, LOGIN, &[&report_line()]))[2], "");
+    }
+
+    #[test]
+    fn prompts_commands_and_directories_are_marked() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[(".zshrc", "PS1='> '")]);
+        std::fs::create_dir_all(home.path().join("a b/é")).unwrap();
+        let out = home.run(None, LOGIN, &["cd 'a b/é'", "true", "false", ""]);
+        let text = String::from_utf8_lossy(&out);
+        // 加载阶段 Kelp 不输出：第一个 OSC 之前没有别的 OSC，而它来自 precmd
+        let seq: Vec<String> = oscs(&out)
+            .into_iter()
+            .filter(|s| s.starts_with("133;") || s.starts_with("7;") || s.starts_with("2;"))
+            .collect();
+        let host = |path: &str| {
+            let s = seq
+                .iter()
+                .find(|s| s.starts_with("7;") && s.ends_with(path));
+            assert!(s.is_some(), "no OSC 7 ending {path}: {seq:?}");
+        };
+        host(&home.path().display().to_string());
+        host("/a%20b/%C3%A9");
+        assert!(seq[0].starts_with("7;file://"), "{seq:?}");
+        assert_eq!(seq[1], "2;~");
+        // 命令的标记：C、标题、D 和退出码
+        let commands: Vec<&str> = seq
+            .iter()
+            .map(String::as_str)
+            .filter(|s| s.starts_with("133;C") || s.starts_with("133;D") || s.starts_with("2;"))
+            .filter(|s| *s != "2;~" && !s.starts_with("2;~/"))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "133;C",
+                "2;cd 'a b/é'",
+                "133;D;0",
+                "133;C",
+                "2;true",
+                "133;D;0",
+                "133;C",
+                "2;false",
+                "133;D;1",
+                // 空行：没有 C 和 D
+                "133;C",
+                "2;exit",
+            ],
+            "{text:?}"
+        );
+        // 提示符两边各一个标记
+        assert!(text.contains("\x1b]133;A\x07> \x1b]133;B\x07"), "{text:?}");
+        assert!(!text.contains("\x1b]133;A\x07\x1b]133;A\x07"), "{text:?}");
+    }
+
+    #[test]
+    fn titles_are_cut_to_one_line_of_100_characters() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[]);
+        let long = format!(": {}", "x".repeat(150));
+        let out = home.run(None, LOGIN, &[&long]);
+        let title = format!("2;{}", &long[..100]);
+        assert!(oscs(&out).contains(&title), "{:?}", oscs(&out));
+    }
+
+    /// 命令行里的控制字符不进标题：BEL 会提前结束 OSC 2，后面的字就漏到屏幕上。
+    #[test]
+    fn titles_drop_control_characters() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[]);
+        // 往 PTY 里提前敲控制字符不可靠（tty 的规范模式会先处理 ^V），所以直接调设标题的函数，
+        // 参数里是真的 BEL 和 ESC。
+        let out = home.run(None, LOGIN, &[r"__kelp_title $'x\ay\e[1mz'"]);
+        assert!(
+            oscs(&out).iter().any(|s| s == "2;xy[1mz"),
+            "{:?}",
+            oscs(&out)
+        );
+    }
+
+    #[test]
+    fn a_framework_that_rebuilds_ps1_is_wrapped_once_per_prompt() {
+        let Some(home) = Home::new() else { return };
+        // 模拟 p10k：每次 precmd 都重写 PS1
+        let rewrite = "fw() { PS1='fw> ' }; precmd_functions+=(fw)";
+        home.rc_files(".", &[(".zshrc", rewrite)]);
+        let out = home.run(None, LOGIN, &["true", "true"]);
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(
+            text.matches("\x1b]133;A\x07fw> \x1b]133;B\x07").count(),
+            text.matches("fw> ").count(),
+            "{text:?}"
+        );
+        assert!(text.matches("fw> ").count() >= 3, "{text:?}");
+    }
+
+    #[test]
+    fn p10k_integration_and_title_opt_outs_are_respected() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(
+            ".",
+            &[(".zshrc", "POWERLEVEL9K_TERM_SHELL_INTEGRATION=true")],
+        );
+        let seq = oscs(&home.run(None, LOGIN, &["true"]));
+        assert!(!seq.iter().any(|s| s.starts_with("133;")), "{seq:?}");
+        assert!(seq.iter().any(|s| s.starts_with("7;")), "{seq:?}");
+        assert!(seq.iter().any(|s| s.starts_with("2;")), "{seq:?}");
+
+        for opt_out in ["DISABLE_AUTO_TITLE=true", "omz_termsupport_precmd() { }"] {
+            let home = Home::new().unwrap();
+            home.rc_files(".", &[(".zshrc", opt_out)]);
+            let seq = oscs(&home.run(None, LOGIN, &["true"]));
+            assert!(
+                !seq.iter().any(|s| s.starts_with("2;")),
+                "{opt_out}: {seq:?}"
+            );
+            assert!(
+                seq.iter().any(|s| s.starts_with("133;C")),
+                "{opt_out}: {seq:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsetting_the_flag_in_zshrc_turns_the_hooks_off() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[(".zshrc", "unset KELP_SHELL_INTEGRATION")]);
+        let out = home.run(None, LOGIN, &[&report_line()]);
+        assert!(oscs(&out).is_empty(), "{:?}", oscs(&out));
+        let r = report(&out);
+        assert_eq!(r[0], "unset");
+        assert_eq!(r[3], "");
+    }
+}

@@ -390,11 +390,13 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 停在第 1 个 tab，让第 2 个 tab 的 Claude Code 弹出权限确认（Blocked）：Dock 图标出现角标 1，图标不跳（Kelp 在前台）。
    - 切到别的 app：不跳（第 2 个 tab 是在前台时 Blocked 的）。再让第 3 个 tab 进入 Blocked：角标变 2，Dock 图标跳一次就停。第 3 个 tab 回答完、又进入 Blocked：不再跳。
    - 回到 Kelp、切到第 3 个 tab 看一眼，再切回第 1 个、切到别的 app，让它再进入 Blocked：跳一次。
+   - 在一个 tab 里让 Claude Code 答完一轮（Done），切到别的 app 等 60 秒以上：idle_prompt 把它变成 Blocked，角标照常算它，Dock 不跳。"Done 之后变成的 Blocked 不跳"对所有 agent 都生效，Codex 这类也一样；这是 kelp-f6 定的，用户觉得该跳可以推翻。
    - 某个 tab 任务结束（Done）：角标加 1，不跳；切到这个 tab 后角标减 1。关掉一个 Blocked 的 tab，角标减 1。全部看过之后角标消失。
 16. 全屏菜单和 Settings…（§10.2）：
    - View 菜单里有 "Toggle full screen"，按 ⌃⌘F 进入原生全屏，再按一次退出；用绿色按钮进的全屏，⌃⌘F 也能退出。看 View 菜单里有没有系统自己加的 "Enter Full Screen"，有的话两项重复，告诉我。【待验证】
    - 用空的配置目录启动，不碰真实配置：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -p kelp-app`。按 ⌘,：默认文本编辑器打开一份新文件，每项都注释掉；去掉 `[font]` 和 `size = 13` 前面的 `# `，改成 16 保存，字号马上变大。
    - 文件已经存在时按 ⌘,：打开的是原来的文件，内容不变。
+   - 打不开时要看得到：`d=$(mktemp -d); mkdir -p $d/kelp; ln -s $d/gone.toml $d/kelp/config.toml; XDG_CONFIG_HOME=$d cargo run -p kelp-app`，按 ⌘,：弹出 "Could not open the settings file"，说明里写着是指向不存在文件的符号链接，`$d` 里没有多出 `gone.toml`。把链接换成目录（`rm $d/kelp/config.toml; mkdir $d/kelp/config.toml`）再按 ⌘,：提示 "it is not a regular file"。
 17. 双击间隔：系统设置 → 鼠标（或触控板）里把"连按速度"调到最慢，重启 Kelp，在一个单词上慢慢点两下，应该选中整个单词；调回默认后，同样慢的两下只是单击。
 18. 打包好的 app（§11）：跑 `scripts/package-macos.sh`，在 Finder 里双击 `target/release/bundle/Kelp.app`。
    - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是占位图标（深色圆角方块加绿色的 `>_`）；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；
@@ -407,7 +409,10 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 在最后一个 tab 上右键：Close tabs to the right 是灰的；只剩一个 tab 时 Close other tabs 也是灰的；
    - 在一个 tab 里跑 `cd /tmp && printf '\e]7;file://%s%s\a' "$(hostname)" "$PWD"`（手动报告目录），右键它选 Duplicate tab：新 tab 出现在它右边，`pwd` 是 `/private/tmp` 或 `/tmp`；在一个没有报告过目录的 tab 里 `cd /usr` 后 Duplicate，新 tab 在 `/usr`；再在活动 tab 以外的一个 tab 上右键选 New tab，新 tab 的目录是被点那个 tab 的，不是活动 tab 的；
    - Rename tab…：sheet 里预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
-   - 双击一个 tab：弹出同一个 Rename sheet；
+   - Rename 时在名字两头多敲几个空格：tab 上的名字没有空格；原样确认预填的标题（两头加了空格也算）时，标题不变成自定义名字，之后程序改标题照样跟着变；
+   - 在一个 tab 里跑 `sleep 2; printf '\e]2;after\a'`，马上打开 Rename sheet，等标题变成 after 之后直接按回车：标题是 after，再跑 `printf '\e]2;again\a'` 时变成 again（没有被固定成名字）；
+   - 用拼音输入法在 Rename 的输入框里打字，按回车选词：只是把字上屏，sheet 不关，标题不变；再按一次回车才确认；
+   - 双击一个 tab：弹出同一个 Rename sheet；点 tab A、点一下终端、马上再点 A：不弹 sheet；点 A、右键终端（关掉菜单）、再点 A：也不弹；
    - 先在终端里复制一段文字，再打开 Rename sheet：在输入框里按 ⌘A 全选、⌘C、⌘X、⌘V 都作用在输入框上，终端里没有粘贴进任何东西；终端里没有选区（菜单栏的 Copy 是灰的）时，输入框里的 ⌘C 照样能用；
    - 在一个 tab 里跑 `sleep 100`，在另一个 tab 上选 Close other tabs：只问一次（"Close other tabs?"，"1 tab has a running process."），选 Close 后只剩被点的 tab；
    - 改成竖排（`tab_position = "left"`），右键 tab：最后一项叫 Close tabs below，确认框的标题是 "Close tabs below?"；
@@ -415,6 +420,15 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - `printf '\e]8;;https://example.com\e\\link\e]8;;\e\\\n'` 后在 link 上右键：最前面多出 Open link、Copy link；Copy link 后粘贴出来是 `https://example.com`；
    - 跑 `vim`（开着鼠标上报，`:set mouse=a`）时右键：交给 vim，不弹菜单；按住 Shift 右键才弹；
    - 拖着选区不松手时右键：菜单弹出，关掉菜单后再移动鼠标，选区不再跟着变。
+20. zsh shell integration（`docs/design/shell-integration.md`；自动测试用临时 HOME 跑真实 zsh，下面这些要在用户自己的配置下看）。登录 shell 是 zsh，用 `cargo run -p kelp-app` 或打包好的 app：
+   - 新 tab 的标题是 `~`；`cd /tmp` 后变成 `/tmp`；跑 `sleep 3` 时是 `sleep 3`，结束后回到目录；
+   - `echo ${ZDOTDIR-unset}` 和在 Terminal.app 里一样；`env | grep -e KELP_INJECTION -e ZDOTDIR` 和 Terminal.app 里一样（只有你自己导出的 ZDOTDIR）；`history` 里有以前的记录，新敲的命令在 Terminal.app 里也能看到；
+   - 用 compinit 的话，开过几个 tab 之后：`ls -A Kelp.app/Contents/Resources/shell-integration/zsh`（`cargo run` 时是 `crates/kelp-app/shell-integration/zsh`）里只有四个启动文件和 LICENSE-vscode.txt，没有 `.zcompdump`；打包的 app 上 `codesign --verify --strict Kelp.app` 仍然通过；
+   - `cd /tmp` 后按 ⌘T：新 tab 的 `pwd` 是 `/tmp`（不是 `/private/tmp`）；
+   - 跑 `seq 100`，再按 Ctrl+L：往上翻还能看到 1–100；
+   - 用 oh-my-zsh 的话：标题是 oh-my-zsh 设的那种（`user@host: ~`），不是 Kelp 的 `~`；
+   - 用 powerlevel10k 的话：启动时没有 instant prompt 的警告；开 transient prompt 时回车几次，再 Ctrl+L，看上一个提示符有没有错位；
+   - 配置里写 `[shell]` / `integration = false` 保存，新开的 tab 标题回到 Shell，已经开着的 tab 不变。
 
 ## 8. 主题系统
 
@@ -890,7 +904,7 @@ pub enum Place {
 - **和 run loop 的关系**：弹菜单会转一个嵌套的 run loop，所以 `kelp_platform::pop_up_menu` 把弹出推到这一轮事件处理之后（`performSelector:withObject:afterDelay:0`），菜单项选中时只发一个 `UserEvent::ContextCommand` 给自己，不在菜单回调里改状态，也不持有内核锁（§6 的规则）。弹菜单之前结束正在进行的鼠标手势（选区拖动、tab 拖动、按住 ×），因为菜单接管了鼠标，它们收不到松开。
 - **sheet 里的编辑快捷键**：菜单栏的 Copy、Paste、Select all 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。【推断】不这样做的话，Rename sheet 里按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。
 - **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
-- **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `cwd_source`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
+- **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `place_new_tab`、`tab_menu_action`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
 - 【待验证】别的平台还没有右键菜单：`pop_up_context_menu` 返回 false，按下照常处理。
 
 ## 11. 打包（`scripts/package-macos.sh`）

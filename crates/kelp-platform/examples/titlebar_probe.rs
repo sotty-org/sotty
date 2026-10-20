@@ -293,8 +293,8 @@ mod macos {
                 windows.push((t, w));
             }
         }
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
+        // `activate` 是协作式的：别的 app 正在用时不抢焦点（macOS 14 起，和 dialog.rs 一样）。
+        app.activate();
         NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
         println!("# after display");
         for (t, w) in &windows {

@@ -10,6 +10,9 @@
 //!   它是最近一条信号的时间，同一次 Blocked 里再来一条信号（比如权限确认之后 60 秒的
 //!   idle_prompt）也会变。两轮之间 Blocked → Working → Blocked 来回一趟时看不出来，算同一次；
 //!   每轮事件之后都会更新，这种情况只在一批事件里同时发生时才会出现。
+//! - 从 Done 直接变成的 Blocked 不算新的一次，不跳：Claude 一轮结束 60 秒后，idle_prompt 会把
+//!   Done 变成 Blocked(Question)，这不是新的事情。只有从别的状态进入 Blocked 才跳。角标照常数
+//!   （没读过的 Done 本来就算在里面）。
 
 use std::collections::HashMap;
 
@@ -24,6 +27,8 @@ pub struct TabView {
     pub status: Option<TabStatus>,
     /// 用户正看着它：活动 tab，并且窗口有焦点。
     pub visible: bool,
+    /// agent 此刻是 Done，读没读过都算（`status` 在已读时是 None，看不出来）。
+    pub agent_done: bool,
 }
 
 /// 角标上的数。
@@ -50,6 +55,8 @@ struct Mark {
     armed: bool,
     /// 上一轮是不是 Blocked（判断是不是新的一次）。
     blocked: bool,
+    /// 上一轮 agent 是不是 Done：从 Done 变成的 Blocked 不算新的一次。
+    done: bool,
     /// 这一次 Blocked 已经处理过（跳过、在前台时出现，或者用户看到过）。
     handled: bool,
 }
@@ -59,6 +66,7 @@ impl Default for Mark {
         Mark {
             armed: true,
             blocked: false,
+            done: false,
             handled: false,
         }
     }
@@ -73,9 +81,12 @@ impl Attention {
             let mark = self.tabs.entry(t.tab).or_default();
             let blocked = t.status == Some(TabStatus::Blocked);
             if blocked && !mark.blocked {
-                mark.handled = false;
+                // 从 Done 过来的（idle_prompt）不跳，当作已经处理过。对所有 agent 都这样，
+                // 不只 Claude Code（kelp-f6 定的，用户可以推翻，见 kelp-shell.md §7 第 15 项）。
+                mark.handled = mark.done;
             }
             mark.blocked = blocked;
+            mark.done = t.agent_done;
             if t.visible {
                 // 用户看到了：下一次 Blocked 可以再跳；正在 Blocked 的这一次算处理过。
                 mark.armed = true;
@@ -104,6 +115,8 @@ mod tests {
     struct World {
         ids: Vec<TabId>,
         status: Vec<Option<TabStatus>>,
+        /// agent 的原始状态是不是 Done（已读的 Done 在 `status` 里是 None）。
+        done: Vec<bool>,
         active: usize,
         focused: bool,
     }
@@ -115,6 +128,7 @@ mod tests {
             World {
                 ids,
                 status: vec![None; n],
+                done: vec![false; n],
                 active: 0,
                 focused: true,
             }
@@ -126,6 +140,7 @@ mod tests {
 
         fn set(&mut self, i: usize, s: Option<TabStatus>) {
             self.status[i] = s;
+            self.done[i] = s == Some(TabStatus::Done);
         }
 
         fn views(&self) -> Vec<TabView> {
@@ -137,6 +152,7 @@ mod tests {
                     tab,
                     status,
                     visible: self.focused && i == self.active,
+                    agent_done: self.done[i],
                 })
                 .collect()
         }
@@ -148,6 +164,7 @@ mod tests {
         fn close(&mut self, i: usize) {
             self.ids.remove(i);
             self.status.remove(i);
+            self.done.remove(i);
             if i < self.active {
                 self.active -= 1;
             }
@@ -221,6 +238,30 @@ mod tests {
         // Done 不跳。
         w.set(0, Some(TabStatus::Done));
         assert!(!a.update(&w.views(), false));
+    }
+
+    #[test]
+    fn blocked_right_after_done_does_not_bounce() {
+        let mut w = World::new(2);
+        let mut a = Attention::default();
+        w.focused = false;
+        // Claude 一轮结束（Done，没读），60 秒后 idle_prompt 变成 Blocked(Question)：不跳。
+        w.set(1, Some(TabStatus::Done));
+        assert!(!a.update(&w.views(), false));
+        w.blocked(1);
+        assert!(!a.update(&w.views(), false));
+        assert_eq!(w.count(), 1, "the badge still counts it");
+        // 读过的 Done（显示为 None，agent 仍是 Done）也一样。
+        w.set(1, None);
+        w.done[1] = true;
+        assert!(!a.update(&w.views(), false));
+        w.blocked(1);
+        assert!(!a.update(&w.views(), false));
+        // 用户回了一句、Claude 又开始干活，之后要权限：这是新的一次，跳。
+        w.set(1, Some(TabStatus::Working));
+        assert!(!a.update(&w.views(), false));
+        w.blocked(1);
+        assert!(a.update(&w.views(), false));
     }
 
     #[test]

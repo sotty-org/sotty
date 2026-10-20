@@ -40,6 +40,7 @@ pub struct Config {
     pub text: Text,
     pub cursor: Cursor,
     pub window: WindowConfig,
+    pub shell: ShellConfig,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +77,13 @@ pub struct Cursor {
     pub blink: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellConfig {
+    /// 给新开的 zsh 注入 shell integration（OSC 7、OSC 133、标题），见
+    /// docs/design/shell-integration.md。只影响之后新开的 tab。
+    pub integration: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowConfig {
     pub tab_position: TabPlacement,
@@ -109,6 +117,7 @@ impl Default for Config {
                 tab_position: TabPlacement::Top,
                 sidebar_width: chrome::DEFAULT_SIDEBAR,
             },
+            shell: ShellConfig { integration: true },
         }
     }
 }
@@ -123,6 +132,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     ("text", &["minimum_contrast", "bold_is_bright"]),
     ("cursor", &["blink"]),
     ("window", &["tab_position", "sidebar_width"]),
+    ("shell", &["integration"]),
 ];
 
 /// 读配置的结果：用来启动的配置，加上要告诉用户的问题（空表示一切正常）。
@@ -424,6 +434,11 @@ fn parse_text(text: &str, previous: &Config, keep: Keep) -> Result<Loaded, Vec<S
         }
     }
 
+    let shell = Section::new(&table, "shell", p);
+    if let Some(integration) = shell.boolean("integration", p) {
+        config.shell.integration = integration;
+    }
+
     for &(section, key) in &report.bad {
         restore(&mut config, previous, section, key);
     }
@@ -467,6 +482,8 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
         ("window", "") => c.window = p.window.clone(),
         ("window", "tab_position") => c.window.tab_position = p.window.tab_position,
         ("window", "sidebar_width") => c.window.sidebar_width = p.window.sidebar_width,
+        ("shell", "") => c.shell = p.shell.clone(),
+        ("shell", "integration") => c.shell.integration = p.shell.integration,
         _ => debug_assert!(false, "no previous value for {section}.{key}"),
     }
 }
@@ -724,6 +741,11 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
         "sidebar_width",
         "Width of the tab sidebar in points, when tabs are on the left or right.",
     ),
+    (
+        "shell",
+        "integration",
+        "Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.",
+    ),
 ];
 
 /// 配置文件的模板：每一项都注释掉，写的是默认值。由 [`TEMPLATE`] 和 `Config::default()`
@@ -784,6 +806,7 @@ fn default_text(c: &Config, section: &str, key: &str) -> String {
             TabPlacement::Right => "right",
         }),
         ("window", "sidebar_width") => c.window.sidebar_width.to_string(),
+        ("shell", "integration") => c.shell.integration.to_string(),
         _ => unreachable!("no template value for {section}.{key}"),
     }
 }
@@ -804,6 +827,8 @@ fn toml_string(s: &str) -> String {
 }
 
 /// 配置文件不存在时写出模板（`create_new`：已经有了就不动它）。返回是否新写了文件。
+/// 那里已经有东西、但不是能打开的普通文件（坏掉的符号链接、目录）时返回错误，原因写成给
+/// 用户看的话：交给文本编辑器之前就要知道，`open` 失败只能在后台发现。
 pub fn create_template(path: &Path) -> std::io::Result<bool> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
@@ -818,7 +843,16 @@ pub fn create_template(path: &Path) -> std::io::Result<bool> {
             file.write_all(template().as_bytes())?;
             Ok(true)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            match std::fs::metadata(path) {
+                Ok(meta) if meta.is_file() => Ok(false),
+                Ok(_) => Err(std::io::Error::other("it is not a regular file")),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(
+                    std::io::Error::other("it is a symbolic link to a file that does not exist"),
+                ),
+                Err(err) => Err(err),
+            }
+        }
         Err(err) => Err(err),
     }
 }
@@ -826,18 +860,29 @@ pub fn create_template(path: &Path) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
 
+    /// 不写死哪些键是顶层的值：去掉注释的模板里，[`KNOWN`] 的每个名字都要出现。是表（`[font]`
+    /// 这样的节，或者 `theme = { light, dark }` 这样的内联表）时，下面的每个键也要有。
+    /// `[colors]` 例外：它下面是整张主题表，模板只用一段注释说明。
     #[test]
     fn the_template_covers_every_setting() {
-        let mut want: Vec<(&str, &str)> = vec![("", "theme")];
-        for &(section, keys) in KNOWN {
-            if section != "theme" && section != "colors" {
-                want.extend(keys.iter().map(|&k| (section, k)));
+        let table: toml::Table = toml::from_str(&render_template(false)).unwrap();
+        for &(name, keys) in KNOWN {
+            if name == "colors" {
+                assert!(!table.contains_key(name));
+                assert!(template().contains("[colors.terminal]"));
+                continue;
+            }
+            let value = table
+                .get(name)
+                .unwrap_or_else(|| panic!("`{name}` is missing"));
+            if let toml::Value::Table(section) = value {
+                for key in keys {
+                    assert!(section.contains_key(*key), "`{name}.{key}` is missing");
+                }
+                assert_eq!(section.len(), keys.len(), "`{name}`: {section:?}");
             }
         }
-        let mut got: Vec<(&str, &str)> = TEMPLATE.iter().map(|&(s, k, _)| (s, k)).collect();
-        want.sort();
-        got.sort();
-        assert_eq!(got, want);
+        assert_eq!(table.len(), KNOWN.len() - 1, "{table:?}");
     }
 
     #[test]
@@ -861,6 +906,29 @@ mod tests {
             let table: toml::Table = toml::from_str(&format!("k = {}", toml_string(s))).unwrap();
             assert_eq!(table["k"].as_str(), Some(s));
         }
+    }
+
+    #[test]
+    fn create_template_refuses_what_an_editor_cannot_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("config.toml");
+        std::os::unix::fs::symlink(tmp.path().join("gone.toml"), &link).unwrap();
+        let err = create_template(&link).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(
+            !tmp.path().join("gone.toml").exists(),
+            "does not follow the link"
+        );
+        let dir = tmp.path().join("dir.toml");
+        std::fs::create_dir(&dir).unwrap();
+        let err = create_template(&dir).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        // 指向普通文件的链接照常用
+        let real = tmp.path().join("real.toml");
+        std::fs::write(&real, "").unwrap();
+        let ok = tmp.path().join("ok.toml");
+        std::os::unix::fs::symlink(&real, &ok).unwrap();
+        assert!(!create_template(&ok).unwrap());
     }
 
     #[test]
@@ -1148,6 +1216,34 @@ mod tests {
         assert!(!reloaded.config.cursor.blink, "a bad section keeps it too");
         // 不认识的键照常提示
         assert_eq!(parse("[cursor]\nblinking = true\n").problems.len(), 1);
+    }
+
+    #[test]
+    fn shell_integration_defaults_on_and_falls_back_when_mistyped() {
+        assert!(Config::default().shell.integration);
+        assert!(
+            !parse("[shell]\nintegration = false\n")
+                .config
+                .shell
+                .integration
+        );
+        let bad = parse("[shell]\nintegration = \"off\"\n");
+        assert!(bad.config.shell.integration);
+        assert_eq!(bad.problems.len(), 1, "{:?}", bad.problems);
+        assert!(bad.problems[0].contains("shell.integration"), "{bad:?}");
+        let mut old = Config::default();
+        old.shell.integration = false;
+        let reloaded = parse_text("[shell]\nintegration = 0\n", &old, KEEP_PREVIOUS).unwrap();
+        assert!(
+            !reloaded.config.shell.integration,
+            "keeps the previous value"
+        );
+        let reloaded = parse_text("shell = 1\n", &old, KEEP_PREVIOUS).unwrap();
+        assert!(
+            !reloaded.config.shell.integration,
+            "a bad section keeps it too"
+        );
+        assert_eq!(parse("[shell]\nintegrate = true\n").problems.len(), 1);
     }
 
     #[test]
