@@ -35,7 +35,7 @@ fn start(dir: &std::path::Path) -> (kelp_ipc::ServerHandle, mpsc::Receiver<Incom
     let handle = server
         .spawn(move |incoming| {
             let reply = match incoming.request {
-                Request::SessionList => Some(Ok(json!([{"pane_id": "pane-1"}]))),
+                Request::SessionList { .. } => Some(Ok(json!([{"pane_id": "pane-1"}]))),
                 _ => None,
             };
             tx.send(incoming).unwrap();

@@ -17,7 +17,7 @@ fn server(dir: &Path) -> (ServerHandle, mpsc::Receiver<Incoming>) {
     let handle = Server::bind_in(dir, 7001)
         .unwrap()
         .spawn(move |incoming| {
-            let reply = matches!(incoming.request, Request::SessionList)
+            let reply = matches!(incoming.request, Request::SessionList { .. })
                 .then(|| Ok(json!([{"pane_id": "pane-1", "tab_index": 0, "active": true, "title": "build", "pid": 42, "exited": false}])));
             tx.send(incoming).unwrap();
             reply

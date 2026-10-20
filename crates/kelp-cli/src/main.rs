@@ -143,10 +143,15 @@ fn session_list(rest: &[&str]) -> Result<(), String> {
             kelp_ipc::latest_link(&dir).map_err(|e| e.to_string())?
         }
     };
+    // 在 Kelp 的 tab 里运行时带上本 pane 的身份，Kelp 才会给出标题。
+    let params = match (std::env::var("KELP_PANE_ID"), std::env::var("KELP_TOKEN")) {
+        (Ok(pane_id), Ok(token)) => serde_json::json!({ "pane_id": pane_id, "token": token }),
+        _ => serde_json::json!({}),
+    };
     let list = kelp_ipc::request(
         &socket,
         METHOD_SESSION_LIST,
-        &serde_json::json!({}),
+        &params,
         Duration::from_secs(2),
     )
     .map_err(|e| format!("could not reach Kelp at {}: {e}", socket.display()))?;

@@ -171,7 +171,11 @@ pub struct SessionInfo {
 pub enum Request {
     AgentEvent(AgentEvent),
     AgentReport(AgentReport),
-    SessionList,
+    /// 列出 pane。带了任意一个有效 pane 的 `auth`，才在结果里给出标题（标题可能含有
+    /// 命令行、路径这类内容，Kelp 外面的进程不该随便拿到）。
+    SessionList {
+        auth: Option<Auth>,
+    },
 }
 
 /// 收到的一条消息。`id` 为 `None` 时是 notification，不回复。
@@ -200,7 +204,9 @@ pub fn decode(line: &[u8]) -> Result<Incoming, String> {
     }
     let version = env.params.get("v").and_then(Value::as_u64);
     let request = match env.method.as_str() {
-        METHOD_SESSION_LIST => Request::SessionList,
+        METHOD_SESSION_LIST => Request::SessionList {
+            auth: serde_json::from_value::<Auth>(env.params.clone()).ok(),
+        },
         method => {
             if version != Some(u64::from(PROTOCOL_VERSION)) {
                 return Err(format!(
@@ -305,8 +311,13 @@ mod tests {
             decode(&bytes).unwrap(),
             Incoming {
                 id: Some(7.into()),
-                request: Request::SessionList
+                request: Request::SessionList { auth: None }
             }
+        );
+        let with_auth = encode_request(METHOD_SESSION_LIST, &auth(), 8);
+        assert_eq!(
+            decode(&with_auth).unwrap().request,
+            Request::SessionList { auth: Some(auth()) }
         );
     }
 
