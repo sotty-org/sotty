@@ -4,6 +4,10 @@
 //!
 //! 停闪以后不再要求定时唤醒，空闲时 CPU 回到接近 0。只有纯计算，时间由调用方传入；app
 //! 负责把 [`Blink::next_change`] 并进事件循环的醒来时间，到点重画。
+//!
+//! 文字闪烁（SGR 5）周期相同，但相位按固定时钟走（从创建时算起），不随输入归零，也不管
+//! `[cursor] blink` 和空闲上限：程序每不到半秒刷一次屏时，字照样闪。只在窗口有焦点时闪，
+//! 否则停在亮。两者都在闪时一个周期最多醒两次（不对齐：打字时光标要马上亮）。
 
 use std::time::{Duration, Instant};
 
@@ -21,6 +25,8 @@ pub struct Blink {
     start: Instant,
     /// 最近一次键盘输入或 PTY 输出。
     last_activity: Instant,
+    /// 文字闪烁的固定时钟（创建时刻是亮的开头），不随输入归零。
+    epoch: Instant,
 }
 
 impl Blink {
@@ -30,6 +36,7 @@ impl Blink {
             focused: true,
             start: now,
             last_activity: now,
+            epoch: now,
         }
     }
 
@@ -83,6 +90,27 @@ impl Blink {
         let next = self.start + Duration::from_nanos(((elapsed / period + 1) * period) as u64);
         let stop = self.last_activity + IDLE_STOP;
         Some(next.min(stop))
+    }
+
+    /// `now` 时闪烁的文字是亮的吗。按固定时钟算，和屏上有没有闪烁的字无关：每一帧都要设，
+    /// 否则之后新写进来的闪烁字会沿用过期的相位。失焦时常亮。
+    pub fn text_on(&self, now: Instant) -> bool {
+        if !self.focused {
+            return true;
+        }
+        let phase = now.duration_since(self.epoch).as_nanos() / PERIOD.as_nanos();
+        phase.is_multiple_of(2)
+    }
+
+    /// 文字下一次亮灭会变的时刻。`has_text`：上一帧画出来的内容里有闪烁的字
+    /// （`PaneView::has_blinking_text`）。没有、或者失焦时是 None，不为文字定时醒来。
+    pub fn next_text_change(&self, has_text: bool, now: Instant) -> Option<Instant> {
+        if !has_text || !self.focused {
+            return None;
+        }
+        let elapsed = now.duration_since(self.epoch).as_nanos();
+        let period = PERIOD.as_nanos();
+        Some(self.epoch + Duration::from_nanos(((elapsed / period + 1) * period) as u64))
     }
 }
 
@@ -156,6 +184,44 @@ mod tests {
         b.set_enabled(true, t + ms(700));
         assert!(b.on(true, t + ms(700)));
         assert_eq!(b.next_change(true, t + ms(700)), Some(t + ms(1200)));
+    }
+
+    /// 文字闪烁的相位按固定时钟走：输入（activity）不让它归零，所以程序频繁刷屏时字照样
+    /// 闪；也不受 `[cursor] blink` 和 10 s 空闲上限影响。
+    #[test]
+    fn text_blinks_on_a_fixed_clock() {
+        let t = Instant::now();
+        let mut b = Blink::new(false, t);
+        assert!(b.text_on(t));
+        assert!(!b.text_on(t + ms(500)));
+        assert!(b.text_on(t + ms(1000)));
+        assert_eq!(b.next_text_change(true, t), Some(t + ms(500)));
+        assert_eq!(b.next_text_change(true, t + ms(700)), Some(t + ms(1000)));
+        // 每 300 ms 一次输出：光标一直停在亮，文字照常翻转。
+        for i in 1..=4 {
+            b.activity(t + ms(300 * i));
+        }
+        assert!(!b.text_on(t + ms(1500)), "not reset by activity");
+        assert_eq!(b.next_text_change(true, t + ms(1200)), Some(t + ms(1500)));
+        // 空闲很久以后照样闪、照样要唤醒。
+        assert_eq!(
+            b.next_text_change(true, t + IDLE_STOP + ms(100)),
+            Some(t + IDLE_STOP + ms(500))
+        );
+    }
+
+    #[test]
+    fn text_only_wakes_with_blinking_text_and_focus() {
+        let t = Instant::now();
+        let mut b = Blink::new(true, t);
+        assert_eq!(b.next_text_change(false, t), None, "no blinking text");
+        b.set_focused(false, t + ms(600));
+        assert!(b.text_on(t + ms(600)), "lit while unfocused");
+        assert_eq!(b.next_text_change(true, t + ms(600)), None);
+        // 回焦不让文字相位重新开始（光标会）。
+        b.set_focused(true, t + ms(700));
+        assert!(!b.text_on(t + ms(700)));
+        assert_eq!(b.next_text_change(true, t + ms(700)), Some(t + ms(1000)));
     }
 
     #[test]

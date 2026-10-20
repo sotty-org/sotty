@@ -539,13 +539,18 @@ impl Pane {
 
     /// 取快照（持锁只做这一件事），放锁后把这个 pane 画进 `frame` 里的 `rect`（逻辑像素）。
     /// `blink_on` 收到 [`cursor_blinks`](Self::cursor_blinks)，返回这一帧光标亮不亮。
+    /// `text_on` 是闪烁文字（SGR 5）这一帧亮不亮（`Blink::text_on`），每一帧都要给：屏上
+    /// 暂时没有闪烁的字时也设，之后新写进来的才不会按过期的相位画。画完以后
+    /// `view.has_blinking_text()` 说明这一帧有没有闪烁的字。
     pub fn draw(
         &mut self,
         frame: &mut kelp_render::Frame<'_>,
         rect: kelp_render::ui::Rect,
         blink_on: impl FnOnce(bool) -> bool,
+        text_on: bool,
     ) {
         self.prepare_draw(blink_on);
+        self.view.set_text_blink_on(text_on);
         frame.pane(&mut self.view, &mut self.snapshot, rect);
     }
 
@@ -1306,7 +1311,7 @@ mod tests {
         for _ in 0..200 {
             let rect = renderer.window_rect();
             let mut frame = renderer.begin_frame();
-            pane.draw(&mut frame, rect, |_| true);
+            pane.draw(&mut frame, rect, |_| true, true);
             match frame.present() {
                 kelp_render::FrameOutcome::Presented(_) => {
                     presented = true;
@@ -1329,6 +1334,71 @@ mod tests {
             "frame looks blank: {} colors",
             colors.len()
         );
+    }
+
+    /// SGR 5 的接法：`draw` 把文字闪烁的相位交给 view（灭的时候闪烁的字不画，画面要变），
+    /// 画完以后 `has_blinking_text` 报告屏上有闪烁的字，app 据此定时醒来。离屏画，不开窗口。
+    #[test]
+    fn blinking_text_follows_the_phase_given_to_draw() {
+        crate::test_util::with_deadline("sgr 5", crate::test_util::GPU_DEADLINE, || {
+            let config = crate::app::term_config(
+                SIZE,
+                Default::default(),
+                kelp_render::theme::Theme::dark().palette(),
+            );
+            let gate = WakeupGate::default();
+            let (wtx, _wakeups) = mpsc::channel();
+            let (ntx, notes) = mpsc::channel();
+            let listener = Listener {
+                gate: gate.clone(),
+                wakeups: wtx,
+                notes: ntx,
+            };
+            let script = "printf '\\033[5mBLINK\\033[0m plain'";
+            let options = SpawnOptions {
+                shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+                ..Default::default()
+            };
+            let core = Box::new(kelp_vt::Terminal::new(config));
+            let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+            wait_exit(&notes);
+
+            let ctx = kelp_render::GpuContext::new().unwrap();
+            let mut renderer = kelp_render::Renderer::new_offscreen(
+                ctx,
+                (800, 400),
+                2.0,
+                crate::app::render_config(&crate::config::Config::default()),
+                Arc::new(|| {}),
+            )
+            .unwrap();
+            let mut draw = |pane: &mut Pane, text_on: bool| {
+                for _ in 0..200 {
+                    let rect = renderer.window_rect();
+                    let mut frame = renderer.begin_frame();
+                    pane.draw(&mut frame, rect, |_| true, text_on);
+                    match frame.present() {
+                        kelp_render::FrameOutcome::Presented(_) => {
+                            return renderer.read_offscreen().unwrap().2;
+                        }
+                        kelp_render::FrameOutcome::NeedsRedraw(_) => {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
+                        kelp_render::FrameOutcome::Skipped(reason) => {
+                            panic!("frame skipped: {reason:?}")
+                        }
+                    }
+                }
+                panic!("renderer never presented");
+            };
+            let lit = draw(&mut pane, true);
+            assert!(pane.view.has_blinking_text());
+            let hidden = draw(&mut pane, false);
+            assert_ne!(lit, hidden, "the blinking text was not hidden");
+            // 灭的时候字藏起来了，但还算有闪烁的字，app 才会醒来把它画亮。
+            assert!(pane.view.has_blinking_text());
+            assert_eq!(draw(&mut pane, true), lit);
+        });
     }
 
     /// review #3：resize 之后，不等子进程输出，下一份快照就是新尺寸。
