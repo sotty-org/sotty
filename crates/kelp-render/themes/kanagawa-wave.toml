@@ -1,0 +1,18 @@
+# Kanagawa Wave。取自 https://github.com/rebelot/kanagawa.nvim（提交 bb85e4bfc8d89b0e62c8fa53ccdd13d12e2f77b3）的 extras/ghostty/kanagawa-wave。
+# Copyright (c) 2021 Tommaso Laurenzi，MIT 许可，全文见同目录的 LICENSE-kanagawa。
+#
+# Kelp: 只取终端颜色（前景、背景、光标、选区、16 色），转成 Kelp 的主题格式；[ui] 由 Kelp
+# 从终端颜色推导。主题名沿用上游项目的名字，只用来描述配色的来源。
+
+[meta]
+name = "Kanagawa Wave"
+appearance = "dark"
+
+[terminal]
+foreground = "#dcd7ba"
+background = "#1f1f28"
+cursor = "#c8c093"
+selection_background = "#2d4f67"
+selection_foreground = "#c8c093"
+palette = ["#16161d", "#c34043", "#76946a", "#c0a36e", "#7e9cd8", "#957fb8", "#6a9589", "#c8c093",
+           "#727169", "#e82424", "#98bb6c", "#e6c384", "#7fb4ca", "#938aa9", "#7aa89f", "#dcd7ba"]

@@ -1,0 +1,17 @@
+# Solarized Light。取自 https://github.com/altercation/solarized（提交 62f656a02f93c5190a8753159e34b385588d5ff3）的 xresources/solarized。
+# Copyright (c) 2011 Ethan Schoonover，MIT 许可，全文见同目录的 LICENSE-solarized。
+#
+# Kelp: 只取终端颜色（前景、背景、光标、选区、16 色），转成 Kelp 的主题格式；[ui] 由 Kelp
+# 从终端颜色推导。主题名沿用上游项目的名字，只用来描述配色的来源。
+# Kelp: 浅色是把上游文件里注释掉的 "! Light" 一段 base 色换进去得到的，用法是上游文件自己说明的。
+
+[meta]
+name = "Solarized Light"
+appearance = "light"
+
+[terminal]
+foreground = "#657b83"
+background = "#fdf6e3"
+cursor = "#586e75"
+palette = ["#eee8d5", "#dc322f", "#859900", "#b58900", "#268bd2", "#d33682", "#2aa198", "#073642",
+           "#fdf6e3", "#cb4b16", "#93a1a1", "#839496", "#657b83", "#6c71c4", "#586e75", "#002b36"]

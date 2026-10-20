@@ -1,0 +1,19 @@
+# Rosé Pine。取自 https://github.com/rose-pine/ghostty（提交 d8b4ec06e0cde80fb2bfbf59021ff0a332c77388）的 dist/rose-pine。
+# Copyright (c) Rosé Pine，MIT 许可，全文见同目录的 LICENSE-rose-pine。
+#
+# Kelp: 只取终端颜色（前景、背景、光标、选区、16 色），转成 Kelp 的主题格式；[ui] 由 Kelp
+# 从终端颜色推导。主题名沿用上游项目的名字，只用来描述配色的来源。
+
+[meta]
+name = "Rosé Pine"
+appearance = "dark"
+
+[terminal]
+foreground = "#e0def4"
+background = "#191724"
+cursor = "#e0def4"
+cursor_text = "#191724"
+selection_background = "#403d52"
+selection_foreground = "#e0def4"
+palette = ["#26233a", "#eb6f92", "#31748f", "#f6c177", "#9ccfd8", "#c4a7e7", "#ebbcba", "#e0def4",
+           "#6e6a86", "#eb6f92", "#31748f", "#f6c177", "#9ccfd8", "#c4a7e7", "#ebbcba", "#e0def4"]

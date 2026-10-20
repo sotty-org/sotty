@@ -402,7 +402,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 ```
 
 - **按名字找**：先找用户目录 `~/.config/kelp/themes/`，再找自带主题，用户的优先（theming §10.1）。
-  - 名字先规范化：转小写，空格换成 `-`，所以 `"Catppuccin Mocha"` 对应 `catppuccin-mocha.toml`。自带主题的名字也按这条规则比较。
+  - 名字先规范化：转小写，空格换成 `-`，常见的带重音的拉丁字母换成不带的，所以 `"Catppuccin Mocha"` 对应 `catppuccin-mocha.toml`，`"Rosé Pine"` 对应 `rose-pine.toml`。自带主题的名字也按这条规则比较。
   - 名字里有 `/`、`\` 或 `..` 的不当名字处理；相对路径不接受，提示 "use a theme name or an absolute path"。
   - 用户目录里的主题是指向不存在的文件的符号链接时，报 "the link points to a missing file"，退回默认主题，不悄悄改用同名的自带主题。判断"不存在"看链接本身（`symlink_metadata`），因为 `exists()` 会跟随链接。
   - 【待办】上 Windows 时，名字里的 `:` 也要拒绝（`C:x` 这类名字 join 之后会跳出 themes 目录），或者改成检查 `file.parent() == dir`。macOS 上 `:` 只是普通字符，现在不处理。
@@ -467,9 +467,28 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 
 ### 8.8 自带主题
 
-- 名单见 theming §10.4：Kelp Dark、Kelp Light，加上 Catppuccin ×4、Dracula、Nord、Solarized ×2、Rosé Pine ×3、One Dark、GitHub ×2、Gruvbox ×2、Tokyo Night ×2、Kanagawa、Everforest。
-- 配色值从各项目的官方仓库取，一个主题一个文件。文件头写上游仓库、路径和版本（提交号），许可全文放在 `crates/kelp-render/themes/licenses/`。每个主题都在 `scripts/third-party-licenses.sh` 的 `vendored` 列表里登记，登记和加文件在同一个提交里。
-- 只取颜色，`[ui]` 一律留空让它推导。上游明确给了 UI 色（比如 Catppuccin 的 mantle/crust）时可以填，填之前对一下 §8.6 的对比度要求。
+- 现在的名单（19 个）：Kelp Dark、Kelp Light，加上 Catppuccin Latte、Frappé、Macchiato、Mocha，Dracula，Everforest Dark、Light，Gruvbox Dark、Light，Kanagawa Wave，Nord，One Dark，Rosé Pine、Moon、Dawn，Solarized Dark、Light。
+  - 和 theming §10.4 的名单不同（kelp-f1 2026-10-20 定）：不带 GitHub（Kelp Light 本来就是从 Primer 改的，再带一套重复，还有商标风险）；不带 Tokyo Night（Apache-2.0，按 AGENTS.md 上游的名字不能出现在产品里，而主题名会显示出来；用户可以等 `kelp import` 做好后从 Ghostty 导入）；Everforest 带了浅色和深色两套（上游默认的 medium 背景）；Kanagawa 只带默认的 Wave。
+  - 主题名沿用上游项目自己的名字，属于描述性使用。不用上游的 logo，不写"官方"之类的字样。
+- 来源（都核实过许可，都是 MIT，整棵树里都没有 NOTICE）：
+
+  | 主题 | 仓库和提交 | 取值的文件 | 许可全文 |
+  |---|---|---|---|
+  | Catppuccin ×4 | catppuccin/ghostty b0b03cc | `themes/catppuccin-*.conf` | `LICENSE-catppuccin` |
+  | Dracula | dracula/ghostty b0e6459 | `dracula` | `LICENSE-dracula` |
+  | Everforest ×2 | sainnhe/everforest 85a86eb | `autoload/everforest.vim` 的调色板，`colors/everforest.vim` 的终端色映射 | `LICENSE-everforest` |
+  | Gruvbox ×2 | gruvbox-community/gruvbox 180ad85 | `colors/gruvbox.vim` 的 `g:terminal_color_*` | `LICENSE-gruvbox` |
+  | Kanagawa Wave | rebelot/kanagawa.nvim bb85e4b | `extras/ghostty/kanagawa-wave` | `LICENSE-kanagawa` |
+  | Nord | nordtheme/alacritty 9949642 | `src/nord.yaml` | `LICENSE-nord` |
+  | One Dark | joshdick/onedark.vim 47bec7a | `term/One Dark.Xresources`（atom/one-dark-syntax 只有语法配色，没有终端 16 色） | `LICENSE-one-dark` |
+  | Rosé Pine ×3 | rose-pine/ghostty d8b4ec0 | `dist/rose-pine*` | `LICENSE-rose-pine` |
+  | Solarized ×2 | altercation/solarized 62f656a | `xresources/solarized`（浅色按文件里注释掉的 Light 一段换 base 色） | `LICENSE-solarized` |
+
+  - Gruvbox：原作者的仓库 morhetz/gruvbox 没有 LICENSE 文件，只在 README 里写了 "License: MIT/X11"；gruvbox-community 的 LICENSE.md 是社区维护者 2018 年加的，版权人写的是原作者。这一点写在主题文件头里。
+- 一个主题一个文件，文件名就是规范化后的名字。文件头写上游仓库、提交、取值的文件和版权行，`Kelp:` 开头的行说明做了哪些转换。许可全文放在同目录的 `LICENSE-*`（一个上游一份），并在 `scripts/third-party-licenses.sh` 的 `vendored` 列表里登记，登记和加文件在同一个提交里。
+- 只取终端颜色（前景、背景、光标、选区、16 色），`[ui]` 一律留空让它推导。上游没有给光标或选区颜色时不写，用推导值。
+- 规范化时常见的带重音的拉丁字母换成不带的（`themes::normalize`），所以写 `"Rose Pine"` 或 `"catppuccin-frappe"` 也能找到。
+- 生成方式：一次性脚本读下载下来的上游文件，转成 TOML，不进仓库。以后更新上游版本时，重新取值并改文件头里的提交号。
 - Kelp Light 和 Kelp Dark 是现在 `Theme::light()` 和 `dark()` 的值，kelp-31 把它们改成 TOML 文件。
 
 ### 8.9 测试

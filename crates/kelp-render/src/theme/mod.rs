@@ -105,9 +105,70 @@ pub(crate) fn contrast(a: Rgb, b: Rgb) -> f64 {
 const KELP_DARK: &str = include_str!("../../themes/kelp-dark.toml");
 const KELP_LIGHT: &str = include_str!("../../themes/kelp-light.toml");
 
-/// 自带主题：(名字, TOML 源文件)。按名字找主题（用户的 themes/ 目录优先）归 app
+/// 自带主题：(名字, TOML 源文件)。按名字找主题（用户的 themes/ 目录优先）归 app。
+/// 除了 Kelp 自己的两套，都取自上游项目，来源、版本和许可写在各自的文件头里，许可全文在
+/// `themes/LICENSE-*`，并在 `scripts/third-party-licenses.sh` 里登记。
 pub fn builtin_themes() -> &'static [(&'static str, &'static str)] {
-    &[("Kelp Dark", KELP_DARK), ("Kelp Light", KELP_LIGHT)]
+    &[
+        ("Kelp Dark", KELP_DARK),
+        ("Kelp Light", KELP_LIGHT),
+        (
+            "Catppuccin Latte",
+            include_str!("../../themes/catppuccin-latte.toml"),
+        ),
+        (
+            "Catppuccin Frappé",
+            include_str!("../../themes/catppuccin-frappe.toml"),
+        ),
+        (
+            "Catppuccin Macchiato",
+            include_str!("../../themes/catppuccin-macchiato.toml"),
+        ),
+        (
+            "Catppuccin Mocha",
+            include_str!("../../themes/catppuccin-mocha.toml"),
+        ),
+        ("Dracula", include_str!("../../themes/dracula.toml")),
+        (
+            "Everforest Dark",
+            include_str!("../../themes/everforest-dark.toml"),
+        ),
+        (
+            "Everforest Light",
+            include_str!("../../themes/everforest-light.toml"),
+        ),
+        (
+            "Gruvbox Dark",
+            include_str!("../../themes/gruvbox-dark.toml"),
+        ),
+        (
+            "Gruvbox Light",
+            include_str!("../../themes/gruvbox-light.toml"),
+        ),
+        (
+            "Kanagawa Wave",
+            include_str!("../../themes/kanagawa-wave.toml"),
+        ),
+        ("Nord", include_str!("../../themes/nord.toml")),
+        ("One Dark", include_str!("../../themes/one-dark.toml")),
+        ("Rosé Pine", include_str!("../../themes/rose-pine.toml")),
+        (
+            "Rosé Pine Moon",
+            include_str!("../../themes/rose-pine-moon.toml"),
+        ),
+        (
+            "Rosé Pine Dawn",
+            include_str!("../../themes/rose-pine-dawn.toml"),
+        ),
+        (
+            "Solarized Dark",
+            include_str!("../../themes/solarized-dark.toml"),
+        ),
+        (
+            "Solarized Light",
+            include_str!("../../themes/solarized-light.toml"),
+        ),
+    ]
 }
 
 /// sRGB 分量 → 线性亮度的查表。网格每格都可能要算对比度，不能每次 powf
