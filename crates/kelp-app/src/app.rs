@@ -19,6 +19,8 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, Modifiers, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+#[cfg(target_os = "macos")]
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use kelp_core::ViewPoint;
@@ -164,6 +166,8 @@ pub struct App {
     pointer: Option<(f64, f64)>,
     /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
     pressed_close: Option<TabId>,
+    /// 刚取消了一次组字，正在丢弃它残留的 IME 事件（见 `cancel_composition`）。
+    ime_suppressed: bool,
     clipboard: Option<arboard::Clipboard>,
     clipboard_policy: ClipboardPolicy,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
@@ -186,6 +190,7 @@ impl App {
             held_keys: HeldKeys::default(),
             pointer: None,
             pressed_close: None,
+            ime_suppressed: false,
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
@@ -326,6 +331,8 @@ impl App {
     }
 
     fn close_tab(&mut self, event_loop: &ActiveEventLoop, id: TabId) {
+        // Cmd+W 关掉正在组字的 tab：之后走的是 tab_switched(None)，那里不会再取消它。
+        self.cancel_composition(id);
         let previous = self.tabs.active();
         self.tabs.close(id);
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
@@ -347,17 +354,9 @@ impl App {
     fn tab_switched(&mut self, previous: Option<TabId>) {
         let current = self.tabs.active();
         if previous != current {
-            // 正在组字时切走：预编辑属于原来那个 tab，清掉它；再把 IME 关一下再开，让输入法
-            // 放弃这一次组字，免得候选窗跟到新 tab、提交的字落到新 tab 里。
-            if let Some(pane) = previous.and_then(|id| self.panes.get_mut(&id))
-                && pane.composing
-            {
-                pane.view.set_preedit(None);
-                pane.composing = false;
-                if let Some(w) = &self.window {
-                    w.window.set_ime_allowed(false);
-                    w.window.set_ime_allowed(true);
-                }
+            // 正在组字时切走：组字属于原来那个 tab，取消它。
+            if let Some(id) = previous {
+                self.cancel_composition(id);
             }
             let focused = self.window.as_ref().is_some_and(|w| w.focused);
             if let Some(pane) = previous.and_then(|id| self.panes.get(&id)) {
@@ -434,6 +433,34 @@ impl App {
             w.status = None;
         }
         self.redraw();
+    }
+
+    /// 取消某个 tab 上正在进行的组字：清掉渲染端的预编辑，让系统输入法丢掉 marked text
+    /// （候选窗消失、不提交），再把 winit 的 IME 关一下再开，重置它自己的组字状态。
+    ///
+    /// 输入法丢弃组字时可能回调视图，产生的 Preedit/Commit 事件要排队，送到时活动 tab 已经
+    /// 换了。所以在 `set_ime_allowed(false)` 排在后面的那个 `Ime::Disabled` 到来之前，
+    /// 丢掉所有 Preedit/Commit，免得提交的字落进新 tab。
+    fn cancel_composition(&mut self, tab: TabId) {
+        let Some(pane) = self.panes.get_mut(&tab) else {
+            return;
+        };
+        if !pane.composing {
+            return;
+        }
+        pane.view.set_preedit(None);
+        pane.composing = false;
+        let Some(w) = &self.window else { return };
+        self.ime_suppressed = true;
+        #[cfg(target_os = "macos")]
+        if let Ok(handle) = w.window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe { kelp_platform::discard_marked_text(handle.ns_view) };
+        }
+        w.window.set_ime_allowed(false);
+        w.window.set_ime_allowed(true);
     }
 
     fn active_pane(&self) -> Option<&Pane> {
@@ -575,6 +602,11 @@ impl App {
     }
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
+        // 被取消的组字残留的事件都在取消时同步排进了队列，排在这次按键前面；到这里还没等到
+        // Disabled 的话也不再等，免得输入法从此失灵。
+        if event.state == ElementState::Pressed {
+            self.ime_suppressed = false;
+        }
         // 松开：只有按下交给过内核的键才把松开交给它，并且交给当时收到按下的 pane。
         // 被快捷键或原生菜单吃掉的按下从没交给内核，它们的松开也就不会发出去（review #7）。
         if event.state == ElementState::Released {
@@ -623,6 +655,18 @@ impl App {
     }
 
     fn handle_ime(&mut self, ime: Ime) {
+        if self.ime_suppressed {
+            // 见 cancel_composition：取消组字之后、Disabled 到来之前的 IME 事件属于被取消的组字。
+            // Enabled 表示新一次组字开始了（万一 Disabled 没来，也不能一直丢下去），照常处理。
+            match ime {
+                Ime::Disabled => {
+                    self.ime_suppressed = false;
+                    return;
+                }
+                Ime::Enabled => self.ime_suppressed = false,
+                _ => return,
+            }
+        }
         match ime {
             // 预编辑只在渲染端合成，盖在光标所在行上，不写进内核（kelp-render §5.8）。
             Ime::Preedit(text, cursor) => {

@@ -13,5 +13,6 @@ mod macos;
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    MenuBar, ViewContent, confirm, disable_automatic_window_tabbing, extend_view, forget_view,
+    MenuBar, ViewContent, confirm, disable_automatic_window_tabbing, discard_marked_text,
+    extend_view, forget_view,
 };

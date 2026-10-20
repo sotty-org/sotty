@@ -185,3 +185,20 @@ extern "C-unwind" fn selected_text(this: &AnyObject, _sel: Sel) -> *mut AnyObjec
         None => std::ptr::null_mut(),
     }
 }
+
+/// 让系统输入法丢掉正在组的字（候选窗随之消失），不提交。winit 的 `set_ime_allowed(false)`
+/// 只清掉它自己记录的 marked text，不通知输入法，组字还会在下一个按键时接着进行。
+///
+/// # Safety
+///
+/// `ns_view` 必须指向一个活着的 NSView。
+pub unsafe fn discard_marked_text(ns_view: NonNull<c_void>) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: 调用方保证这是一个活着的 NSView。
+    let view: &objc2_app_kit::NSView = unsafe { ns_view.cast().as_ref() };
+    if let Some(context) = view.inputContext() {
+        context.discardMarkedText();
+    }
+}
