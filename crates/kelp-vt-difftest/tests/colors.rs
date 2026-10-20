@@ -1,9 +1,10 @@
-//! 颜色查询和设置（OSC 4/10/11/12/104/110/111/112）：kelp-vt 对照 libghostty，比较写回 PTY 的应答。每个用例后面都接一段探针，查询全部 256 色和
+//! 颜色查询和设置（OSC 4/10/11/12/104/110/111/112）、配色方案（DSR 996、DECRQM 2031）：
+//! kelp-vt 对照 libghostty，比较写回 PTY 的应答。每个用例后面都接一段探针，查询全部 256 色和
 //! 10/11/12，所以只设置不查询的用例也能比出状态差异。
 
 #![cfg(feature = "ghostty")]
 
-use kelp_core::{Palette, Rgb, TerminalCore};
+use kelp_core::{Appearance, Palette, Rgb, TerminalCore};
 use kelp_vt_difftest::Reference;
 use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
@@ -111,6 +112,17 @@ fn cases() -> Vec<(&'static str, String)> {
             "order-with-da1",
             "\x1b]11;?\x07\x1b[c\x1b]4;1;?;2;?\x1b\\\x1b[c\x1b]10;?\x07",
         ),
+        // 配色方案。996 的语义不同（divergences.toml 的 dsr-996-appearance）：kelp 报主题的明暗，
+        // libghostty 问嵌入方；这里让 libghostty 的回调报同一个明暗，比较格式和顺序。
+        c("dsr-996", "\x1b[?996n"),
+        c("dsr-996-then-da1", "\x1b[?996n\x1b[c\x1b]11;?\x07"),
+        c("dsr-996-ignores-osc-11", "\x1b]11;#ffffff\x07\x1b[?996n"),
+        c("decrqm-2031-default", "\x1b[?2031$p"),
+        c(
+            "decrqm-2031-set",
+            "\x1b[?2031h\x1b[?2031$p\x1b[?2031l\x1b[?2031$p",
+        ),
+        c("decrqm-2031-after-ris", "\x1b[?2031h\x1bc\x1b[?2031$p"),
     ]
 }
 
@@ -124,6 +136,7 @@ fn run(input: &str, palette: &Palette) -> (String, String) {
 
     let mut g = Ghostty::new(40, 10, Scrollback::Bytes(1 << 20));
     g.set_palette(palette);
+    g.set_color_scheme(Some(palette.appearance == Appearance::Light));
     g.feed(full.as_bytes());
     (
         String::from_utf8_lossy(&out).into_owned(),
@@ -164,7 +177,7 @@ fn colors_match_libghostty() {
     check(&cases(), &Palette::xterm());
 }
 
-/// 浅色主题：查询和恢复默认都用这份调色板。
+/// 浅色主题：DSR 996 报浅色，查询和恢复默认都用这份调色板。
 #[test]
 fn light_palette_matches_libghostty() {
     let mut light = Palette::xterm();
@@ -172,10 +185,14 @@ fn light_palette_matches_libghostty() {
     light.bg = Rgb::new(0xfa, 0xfa, 0xfa);
     light.cursor = Some(Rgb::new(0x00, 0x60, 0xc0));
     light.indexed[1] = Rgb::new(0xa0, 0x10, 0x10);
+    light.appearance = Appearance::Light;
     let cases: Vec<_> = cases()
         .into_iter()
         .filter(|(n, _)| {
-            n.starts_with("reset") || n.starts_with("cursor") || n.starts_with("dynamic")
+            n.starts_with("dsr")
+                || n.starts_with("reset")
+                || n.starts_with("cursor")
+                || n.starts_with("dynamic")
         })
         .collect();
     check(&cases, &light);

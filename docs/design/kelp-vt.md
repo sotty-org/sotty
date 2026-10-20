@@ -633,10 +633,12 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
 - 修之后（负载约 3.1）：kelp 239.5、alacritty 222.5 MB/s，5 轮里每一轮 kelp 都更快；a_ascii 是 757.7 对 272.6。最后一屏和 alacritty 逐行比对一致。
 - 【推断】解析器的 UTF-8 校验和 `print_unicode` 各解码一遍，合并起来还能再快一些，等以后需要时再做。
 
-**颜色查询**（OSC 4/10/11/12/104/110/111/112）【事实】：和 libghostty 逐字节比较应答，用例在 `kelp-vt-difftest/tests/colors.rs`，包括颜色应答和 DA1 的先后顺序。
+**颜色查询和配色方案**（OSC 4/10/11/12/104/110/111/112、DSR 996、mode 2031）【事实】：和 libghostty 逐字节比较应答，用例在 `kelp-vt-difftest/tests/colors.rs`，包括颜色应答和 DA1 的先后顺序。
 - 查询的应答格式是 `rgb:rrrr/gggg/bbbb`，终止符和请求一样（BEL 或 ST）。一条 OSC 4 里有几项查询就回几条。
 - 字段规则跟 libghostty：空字段跳过；序号或颜色解析失败时，这条序列后面的部分都不处理；序号 256–260（xterm 的特殊颜色）跳过；OSC 104 一个有效序号都没有时全部恢复；OSC 110/111/112 带参数时忽略。
 - `#RGB` 一类写法按位数等比放大（`#fff` 是白色），跟 libghostty，不跟 X11 取高位。X11 颜色名和 `rgbi:` 不支持（divergences.toml 的 color-spec-formats）。
 - DECSTR 恢复 256 色调色板，RIS 恢复全部颜色（divergences.toml 的 ris-dynamic-colors）。
+- `CSI ? 996 n` 总是应答，报 `Palette.appearance`，也就是当前生效主题的明暗，不看系统外观和程序用 OSC 11 改的背景（dsr-996-appearance）。
+- `set_palette` 清掉程序用 OSC 设的颜色。开着 2031 时，生效的颜色或明暗有变化就写一条 `CSI ? 997 ; 1|2 n`，明暗没变也写，一模一样的调色板不写（theme-switch-2031）。这条应答在 app 线程上产生，app 要发 `PtyMsg::FlushReplies`。这部分 libghostty 没有可比的行为，只有单元测试 `color_scheme_reports`；DECRQM 2031 和 996 的格式、顺序和 libghostty 比较。
 
-**还没做的（P1，按计划之后补）**：DCS（XTGETTCAP、DECRQSS）、OSC 99、DSR 996 和 2031 主题变化通知（等主题接口定下来）、DECSLRM。
+**还没做的（P1，按计划之后补）**：DCS（XTGETTCAP、DECRQSS）、OSC 99、DECSLRM。

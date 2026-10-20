@@ -447,8 +447,15 @@ impl TerminalCore for Terminal {
     }
 
     fn set_palette(&mut self, palette: &Palette) {
+        // 程序用 OSC 设过的颜色一起清掉。mode 2031：生效的颜色或明暗变了就通知，明暗没变也通知，
+        // 程序收到后会重新查询颜色；一模一样的调色板不通知。
+        let changed = self.st.palette != *palette;
         self.st.default_palette = palette.clone();
         self.st.palette = palette.clone();
+        if changed && self.st.modes.get(Mode::ColorSchemeReport) {
+            let report = self.st.color_scheme_report();
+            self.st.reply(report);
+        }
         self.st.full_damage = true;
         self.st.events.push(TermEvent::Damage);
     }

@@ -332,6 +332,7 @@ impl State {
                 };
                 self.reply(reply.as_bytes());
             }
+            (996, true) => self.reply(self.color_scheme_report()),
             _ => {}
         }
     }
@@ -345,7 +346,6 @@ impl State {
                 Mode::Columns132
                 | Mode::LeftRightMargins
                 | Mode::GraphemeCluster
-                | Mode::ColorSchemeReport
                 | Mode::InBandResize,
             ) => 0,
             Some(Mode::AltScreen | Mode::AltScreenSave | Mode::AltScreenLegacy) => {

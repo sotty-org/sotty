@@ -146,6 +146,26 @@ sequence = '\e]11;#123456\a\ec\e]11;?\a'
 ghostty = "RIS 只恢复 256 色调色板，OSC 10/11/12 设置的前景、背景、光标色保留（Terminal.zig fullReset 只调 palette.resetAll）"
 alacritty = ""
 kelp = "own"
-reason = "RIS 恢复全部颜色。用户敲 reset 一般是想把终端恢复原样，程序崩溃前留下的背景色也该去掉。【待核实】xterm 的 RIS 是否恢复动态颜色"
-status = "open"
+reason = "RIS 是完全重置，程序设过的颜色不该留下，连 OSC 10/11/12 的颜色一起恢复（orchestrator 2026-10-20 决定）。【待核实】xterm 的 RIS 是否恢复动态颜色"
+status = "decided"
 found_by = "kelp-vt-difftest/tests/colors.rs"
+
+[[divergence]]
+id = "dsr-996-appearance"
+sequence = '\e[?996n'
+ghostty = "问嵌入方的回调（Ghostty 应用里是系统外观，Termio.zig colorSchemeReportLocked 用 conditional_state.theme）；没有回调就不应答"
+alacritty = ""
+kelp = "own"
+reason = "总是应答，报当前生效主题的明暗（Palette.appearance，app 从主题的 [meta] appearance 或背景亮度得到），不看系统外观，也不看程序用 OSC 11 改过的背景。主题固定时结果不随系统设置变（docs/research/theming.md §10.8）。difftest 让 libghostty 的回调报同一个明暗，只比较格式和顺序"
+status = "decided"
+found_by = "kelp-vt-difftest/tests/colors.rs"
+
+[[divergence]]
+id = "theme-switch-2031"
+sequence = 'set_palette(新主题)，程序之前发过 \e[?2031h 和 \e]11;#123456\a'
+ghostty = "libghostty 设置默认颜色时不清掉 OSC 设的颜色，也不推送；推送由嵌入方做，Ghostty 应用只在系统明暗变化时推送（Surface.zig colorSchemeCallback）"
+alacritty = ""
+kelp = "own"
+reason = "set_palette 清掉程序用 OSC 4/10/11/12 设的颜色；开着 2031 时，生效的颜色或明暗有变化就推送 CSI ? 997 ; 1|2 n，明暗没变也推（Claude Code 这类程序收到后会重新查 OSC 11），一模一样的调色板不推（theming.md §10.8、§10.10 第 9 条）。只有单元测试 color_scheme_reports"
+status = "decided"
+found_by = "theming.md §10.8"

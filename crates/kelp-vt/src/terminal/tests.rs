@@ -68,8 +68,10 @@ fn decrqm() {
         "\x1b[?2026;1$y"
     );
     assert_eq!(replies(&mut t, "\x1b[?1016$p"), "\x1b[?1016;2$y");
-    // 2031 只记录、通知还没实现，报"不认识"（M1 审查 11）。
-    assert_eq!(replies(&mut t, "\x1b[?2031h\x1b[?2031$p"), "\x1b[?2031;0$y");
+    assert_eq!(
+        replies(&mut t, "\x1b[?2031h\x1b[?2031$p\x1b[?2031l"),
+        "\x1b[?2031;1$y"
+    );
     assert_eq!(replies(&mut t, "\x1b[?7$p"), "\x1b[?7;1$y");
     assert_eq!(
         replies(&mut t, "\x1b[?1049h\x1b[?1049$p\x1b[?1049l"),
@@ -467,6 +469,61 @@ fn color_queries() {
     );
 }
 
+/// DSR 996 报主题的明暗。mode 2031 打开时，`set_palette` 让生效的颜色或明暗变了就通知（明暗没变也
+/// 通知），一模一样的调色板不通知，模式关着不通知。
+#[test]
+fn color_scheme_reports() {
+    use kelp_core::{Appearance, Palette, Rgb};
+    let mut t = term();
+    let dark = Palette::xterm();
+    let mut light = dark.clone();
+    light.fg = Rgb::new(0x20, 0x20, 0x20);
+    light.bg = Rgb::new(0xfa, 0xfa, 0xfa);
+    light.appearance = Appearance::Light;
+    let mut light2 = light.clone();
+    light2.bg = Rgb::new(0xff, 0xff, 0xf0);
+
+    assert_eq!(replies(&mut t, "\x1b[?996n"), "\x1b[?997;1n");
+    t.set_palette(&light);
+    assert_eq!(replies(&mut t, ""), "", "mode 2031 关着不通知");
+    assert_eq!(replies(&mut t, "\x1b[?996n"), "\x1b[?997;2n");
+    // 程序自己改背景不算换主题。
+    assert_eq!(
+        replies(&mut t, "\x1b]11;#000000\x07\x1b[?996n"),
+        "\x1b[?997;2n"
+    );
+
+    t.advance(b"\x1b[?2031h", Instant::now());
+    // 程序设过背景：同一个主题再设一次会清掉它，生效的颜色变了，要通知。
+    t.set_palette(&light);
+    assert_eq!(replies(&mut t, ""), "\x1b[?997;2n");
+    assert_eq!(
+        replies(&mut t, "\x1b]11;?\x07"),
+        "\x1b]11;rgb:fafa/fafa/fafa\x07",
+        "换主题清掉程序设的颜色"
+    );
+    t.set_palette(&light);
+    assert_eq!(replies(&mut t, ""), "", "一模一样的调色板");
+    t.set_palette(&light2);
+    assert_eq!(replies(&mut t, ""), "\x1b[?997;2n", "明暗没变、颜色变了");
+    // 只改明暗、颜色不变也通知。
+    let mut light2_dark = light2.clone();
+    light2_dark.appearance = Appearance::Dark;
+    t.set_palette(&light2_dark);
+    assert_eq!(replies(&mut t, ""), "\x1b[?997;1n");
+    t.set_palette(&light);
+    assert_eq!(replies(&mut t, ""), "\x1b[?997;2n");
+    t.advance(b"\x1b[?2031l", Instant::now());
+    t.set_palette(&dark);
+    assert_eq!(replies(&mut t, ""), "");
+    // 不带 ? 的 996 不是这条查询。
+    assert_eq!(replies(&mut t, "\x1b[996n"), "");
+    // RIS 关掉 2031。
+    t.advance(b"\x1b[?2031h\x1bc", Instant::now());
+    t.set_palette(&light);
+    assert_eq!(replies(&mut t, ""), "");
+}
+
 #[test]
 fn notifications_and_progress() {
     use kelp_core::{NotifySource, ProgressState};
@@ -736,7 +793,6 @@ fn rep_is_capped_and_batched() {
 fn unimplemented_modes_report_unrecognized() {
     let mut t = term();
     assert_eq!(replies(&mut t, "\x1b[?2027h\x1b[?2027$p"), "\x1b[?2027;0$y");
-    assert_eq!(replies(&mut t, "\x1b[?2031h\x1b[?2031$p"), "\x1b[?2031;0$y");
     assert_eq!(
         replies(&mut t, "\x1b[?1016h\x1b[?1016$p"),
         "\x1b[?1016;1$y",

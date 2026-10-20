@@ -1,6 +1,6 @@
 //! OSC 分发：标题、cwd、超链接、语义提示符、剪贴板、颜色、通知、程序状态（7501）。
 
-use kelp_core::{ClipboardKind, NotifySource, ProgressState, Rgb, TermEvent};
+use kelp_core::{Appearance, ClipboardKind, NotifySource, ProgressState, Rgb, TermEvent};
 
 use super::State;
 use crate::base64;
@@ -397,6 +397,15 @@ impl State {
             self.palette.indexed = self.default_palette.indexed;
         }
         self.full_damage = true;
+    }
+
+    /// `CSI ? 996 n` 的应答和 mode 2031 的通知：报主题（`set_palette` 给的）的明暗，不看系统外观，
+    /// 也不看程序用 OSC 11 改过的背景。
+    pub(crate) fn color_scheme_report(&self) -> &'static [u8] {
+        match self.default_palette.appearance {
+            Appearance::Dark => b"\x1b[?997;1n",
+            Appearance::Light => b"\x1b[?997;2n",
+        }
     }
 }
 
