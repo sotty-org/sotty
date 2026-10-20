@@ -175,5 +175,22 @@ fn errors() {
     fs::write(&binary, b"bplist00\xd1\x01\x02").unwrap();
     let (code, _, err) = kelp_import(&["itermcolors", binary.to_str().unwrap()], home.path());
     assert_eq!(code, 1, "{err}");
-    assert!(err.contains("plutil -convert xml1"), "{err}");
+    assert!(err.contains("plutil -convert xml1"), "{err}"); // FIFO：不读、不卡住（大小检查对它无效，长度是 0）。
+    #[cfg(unix)]
+    {
+        let fifo = home.path().join("fifo.itermcolors");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let path = fifo.to_str().unwrap().to_owned();
+        let home = home.path().to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(kelp_import(&["itermcolors", &path], &home));
+        });
+        let (code, _, err) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO must not block the import");
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("is not a regular file"), "{err}");
+    }
 }

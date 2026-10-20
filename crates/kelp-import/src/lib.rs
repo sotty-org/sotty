@@ -11,6 +11,7 @@ pub mod cli;
 mod color;
 mod common;
 pub mod ghostty;
+mod input;
 pub mod itermcolors;
 mod lenient;
 pub mod otty;

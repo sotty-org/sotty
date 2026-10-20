@@ -10,14 +10,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::ghostty::{self, GhosttyFile, Lookup};
+use crate::input::{self, ReadError};
 use crate::itermcolors;
 use crate::otty::{self, OttyTheme};
 use crate::report::{clean, clean_middle};
 use crate::write::{self, Placed};
 use crate::{Import, config_dir};
-
-/// 读的文件最多这么大：配置和主题都只有几 KB，再大多半是读错了文件。
-const MAX_FILE_BYTES: u64 = 1 << 20;
 
 pub const USAGE: &str = "\
 Usage:
@@ -301,13 +299,8 @@ fn itermcolors_import(path: Option<PathBuf>) -> Result<Import, Failure> {
     let path =
         path.ok_or_else(|| Failure::Usage("give the path to the .itermcolors file".into()))?;
     let shown = shown(&path);
-    let meta = fs::metadata(&path).map_err(|e| Failure::Io(format!("cannot read {shown}: {e}")))?;
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(Failure::Io(format!(
-            "{shown} is too large to be a color preset"
-        )));
-    }
-    let bytes = fs::read(&path).map_err(|e| Failure::Io(format!("cannot read {shown}: {e}")))?;
+    let bytes =
+        input::read_limited(&path).map_err(|e| read_failure(&shown, e, "a color preset"))?;
     if bytes.starts_with(b"bplist") {
         return Err(Failure::Io(format!(
             "{shown} is a binary plist; convert it first with: plutil -convert xml1 -o converted.itermcolors <file>"
@@ -337,13 +330,16 @@ fn file_name(path: &Path) -> String {
 
 fn read(path: &Path) -> Result<String, Failure> {
     let shown = shown(path);
-    let meta = fs::metadata(path).map_err(|e| Failure::Io(format!("cannot read {shown}: {e}")))?;
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(Failure::Io(format!(
-            "{shown} is too large to be a config file"
-        )));
-    }
-    fs::read_to_string(path).map_err(|e| Failure::Io(format!("cannot read {shown}: {e}")))
+    let bytes = input::read_limited(path).map_err(|e| read_failure(&shown, e, "a config file"))?;
+    String::from_utf8(bytes).map_err(|_| Failure::Io(format!("{shown} is not UTF-8 text")))
+}
+
+fn read_failure(shown: &str, err: ReadError, what: &str) -> Failure {
+    Failure::Io(match err {
+        ReadError::NotRegular => format!("{shown} is not a regular file"),
+        ReadError::TooLarge => format!("{shown} is too large to be {what}"),
+        ReadError::Io(e) => format!("cannot read {shown}: {e}"),
+    })
 }
 
 /// 报告里显示的路径。很长时截掉中间，文件名留着。

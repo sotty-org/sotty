@@ -250,3 +250,28 @@ fn bundled_ghostty_themes_are_not_read() {
     assert_eq!(code, 1);
     assert!(err.contains("no Ghostty config found"), "{err}");
 }
+
+/// config-file 指向 FIFO：报告里说明，不读、不卡住。
+#[cfg(unix)]
+#[test]
+fn a_fifo_include_is_reported_not_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().to_owned();
+    let dir = home.join(".config/ghostty");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config"), "font-size = 14\nconfig-file = pipe\n").unwrap();
+    let pipe = std::ffi::CString::new(dir.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let env = home_env(&home);
+    std::thread::spawn(move || {
+        let _ = tx.send(kelp_import(&["ghostty"], &env));
+    });
+    let (code, out, err) = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a FIFO must not block the import");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("size = 14"), "{out}");
+    assert!(err.contains("pipe is not a regular file"), "{err}");
+}
