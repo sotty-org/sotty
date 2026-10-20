@@ -1,7 +1,7 @@
 //! IME 预编辑：在光标位置用预编辑文本覆盖网格（只在渲染端替换，不写回内核）。设计见 §5.8。
 
 use kelp_core::{Cell, CellExtra, CellFlags, Row, UnderlineStyle};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// 与 winit `Ime::Preedit(text, cursor)` 对应。`cursor` 是 text 里的字节区间：
 /// 起止相同表示插入点，不同表示输入法选中的分句（画粗下划线），插入点取区间末尾。
@@ -23,22 +23,39 @@ pub(crate) struct Placed {
     pub caret_col: u16,
 }
 
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
 fn clusters(text: &str) -> Vec<Cluster> {
     let mut out: Vec<Cluster> = Vec::new();
     for (i, c) in text.char_indices() {
-        let w = c.width().unwrap_or(0) as u16;
-        match out.last_mut() {
-            // 组合字符、ZWJ、VS16 等零宽字符并进前一个 cluster
-            Some(last)
-                if w == 0 || c == '\u{200d}' || text[last.text.clone()].ends_with('\u{200d}') =>
-            {
-                last.text.end = i + c.len_utf8()
+        let end = i + c.len_utf8();
+        let join = match out.last() {
+            None => false,
+            Some(last) => {
+                let prev = &text[last.text.clone()];
+                // 组合字符、VS16 这类零宽字符，以及 ZWJ 前后的字符，并进前一个 cluster；
+                // 两个地区指示符配成一面国旗
+                c.width() == Some(0)
+                    || c == '\u{200d}'
+                    || prev.ends_with('\u{200d}')
+                    || (is_regional_indicator(c)
+                        && prev.chars().count() == 1
+                        && prev.chars().all(is_regional_indicator))
             }
+        };
+        match out.last_mut() {
+            Some(last) if join => last.text.end = end,
             _ => out.push(Cluster {
-                text: i..i + c.len_utf8(),
-                width: w.max(1),
+                text: i..end,
+                width: 0,
             }),
         }
+    }
+    // 宽度按整个 cluster 算：VS16 让前一个字符变成两格宽的 emoji，国旗也是两格（复查 #8）
+    for c in &mut out {
+        c.width = (UnicodeWidthStr::width(&text[c.text.clone()]) as u16).clamp(1, 2);
     }
     out
 }
@@ -56,6 +73,15 @@ pub(crate) fn compose(row: &mut Row, p: &Preedit, cursor_col: u16) -> Placed {
     }
     let total = width(&cl).min(cols);
     let start_col = cursor_col.min(cols.saturating_sub(total));
+    // 起点落在宽字符的右半格：左半格的宽字形会和预编辑的第一个字重叠，把它清掉（复查 #6）
+    if start_col > 0
+        && row
+            .cells
+            .get(start_col as usize)
+            .is_some_and(|c| c.flags.contains(CellFlags::WIDE_SPACER))
+    {
+        row.cells[start_col as usize - 1] = Cell::BLANK;
+    }
     let mut col = start_col;
     let mut caret_col = start_col;
     for c in &cl {
@@ -195,6 +221,51 @@ mod tests {
         let placed = compose(&mut r, &p, 0);
         assert_eq!(text(&r), "efgh");
         assert_eq!(placed.caret_col, 3);
+    }
+
+    #[test]
+    fn vs16_and_flags_are_two_cells() {
+        let mut r = row(10);
+        let placed = compose(
+            &mut r,
+            &Preedit {
+                text: "\u{2764}\u{FE0F}\u{1F1E8}\u{1F1F3}x".into(),
+                cursor: None,
+            },
+            0,
+        );
+        assert_eq!(r.grapheme(&r.cells[0]), Some("\u{2764}\u{FE0F}"));
+        assert!(r.cells[0].flags.contains(CellFlags::WIDE));
+        assert_eq!(r.grapheme(&r.cells[2]), Some("\u{1F1E8}\u{1F1F3}"));
+        assert!(r.cells[2].flags.contains(CellFlags::WIDE));
+        assert_eq!(r.cells[4].ch, 'x');
+        assert_eq!(placed.caret_col, 5);
+    }
+
+    #[test]
+    fn start_on_right_half_of_wide_char_clears_left_half() {
+        // 行尾附近有个宽字符，预编辑左移后起点正好落在它的右半格
+        let mut r = row(6);
+        r.cells[2] = Cell {
+            ch: '中',
+            flags: CellFlags::WIDE,
+            ..Cell::BLANK
+        };
+        r.cells[3] = Cell {
+            flags: CellFlags::WIDE_SPACER,
+            ..Cell::BLANK
+        };
+        let placed = compose(
+            &mut r,
+            &Preedit {
+                text: "abc".into(),
+                cursor: None,
+            },
+            5,
+        );
+        assert_eq!(placed.start_col, 3);
+        assert_eq!(r.cells[2], Cell::BLANK, "左半格的宽字形会和预编辑重叠");
+        assert_eq!(text(&r), "   abc");
     }
 
     #[test]
