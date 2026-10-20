@@ -3237,7 +3237,10 @@ fn starts_with_words(text: &str, words: &str) -> bool {
         && (text.len() == words.len() || text[words.len()..].starts_with(' '))
 }
 
-/// 已安装字体的族名，给 [`font_problems`] 猜写错的字体名用。
+/// 已安装字体的族名，给 [`font_problems`] 猜写错的字体名用。只在有字体装不上时调，在主线程上。
+/// 【实测】debug 构建，207 个族：先像渲染器那样建 `CoreTextFonts`（主字体装不上、回退里有
+/// PingFang SC），再第一次调，6 次 8.4–11.7 ms，不到一帧（16 ms），所以不挪到工作线程。没加载过
+/// 字体的进程里第一次要 0.8–2.7 s，app 里不会遇到：渲染器先建好，它自己的 Nerd Font 扫描也会先调一次。
 fn installed_font_families() -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
