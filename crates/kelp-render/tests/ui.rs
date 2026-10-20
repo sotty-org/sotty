@@ -354,3 +354,26 @@ fn dropped_frame_keeps_absorbed_update() {
     let line = Rect::new(4.0, 4.0, 40.0, 12.0);
     assert!(ink(&img, line, Rgba::rgb(0, 0, 0)) > 50);
 }
+
+/// tab 栏审查：过期的 deadline 和被遮挡时，next_wakeup 都要返回 None，否则 WaitUntil 空转
+#[test]
+fn next_wakeup_is_none_when_expired_or_occluded() {
+    let mut r = renderer();
+    let mut ui = UiList::new(r.text_measurer());
+    ui.animated()
+        .icon(Rect::new(0.0, 0.0, 12.0, 12.0), Icon::Spinner, ACCENT);
+    let mut f = r.begin_frame();
+    f.ui(&mut ui);
+    f.present();
+    assert!(r.next_wakeup().is_some());
+    r.set_occluded(true);
+    assert!(r.next_wakeup().is_none(), "被遮挡时不应唤醒");
+    r.set_occluded(false);
+    assert!(r.next_wakeup().is_some());
+    // 出帧之后 app 一直没来重画（比如它在等别的事件）：1/8 秒后 deadline 就过期了
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        r.next_wakeup().is_none(),
+        "过期的 deadline 不能交给 WaitUntil"
+    );
+}

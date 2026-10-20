@@ -108,7 +108,10 @@ pub struct Renderer {
     epoch: Instant,
     /// 下一次动画帧的时间；动画区为空时为 None
     anim_deadline: Option<Instant>,
+    /// 上一次 acquire 返回了 Occluded
     occluded: bool,
+    /// app 用 `set_occluded` 告知的遮挡状态
+    hidden: bool,
     last_clear: Rgb,
 }
 
@@ -341,6 +344,7 @@ impl Renderer {
             epoch: Instant::now(),
             anim_deadline: None,
             occluded: false,
+            hidden: false,
             last_clear: Rgb::new(0, 0, 0),
         };
         r.write_globals();
@@ -450,12 +454,19 @@ impl Renderer {
     }
 
     /// 下一次需要重画的时间（UI 动画）。窗口被遮挡、或者没有动画时为 None。
+    ///
+    /// 已经过去的时间也返回 None：否则 app 的 `WaitUntil` 每次立刻到期，CPU 空转（tab 栏审查）。
     pub fn next_wakeup(&self) -> Option<Instant> {
-        if self.occluded {
-            None
-        } else {
-            self.anim_deadline
+        if self.occluded || self.hidden {
+            return None;
         }
+        self.anim_deadline.filter(|&t| t > Instant::now())
+    }
+
+    /// app 收到 `WindowEvent::Occluded` 时告诉渲染器。被遮挡期间 `next_wakeup` 返回 None，
+    /// 动画不再唤醒事件循环；恢复后 app 请求一帧即可。
+    pub fn set_occluded(&mut self, occluded: bool) {
+        self.hidden = occluded;
     }
 
     pub fn resize(&mut self, size: (u32, u32)) -> GridSize {
