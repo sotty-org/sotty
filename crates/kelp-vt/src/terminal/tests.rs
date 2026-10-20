@@ -1388,8 +1388,16 @@ fn delete_variants() {
     replies(&mut t, "\x1b_Ga=d\x1b\\");
     assert_eq!(count(&mut t), 0);
     assert_eq!(t.st.graphics.image_count(), 2, "小写只删摆放");
+    // d=A 只删因为这次删了摆放而不再有摆放的图片：两张图已经没有摆放了，不动（和 libghostty 一样）。
     replies(&mut t, "\x1b_Ga=d,d=A\x1b\\");
-    assert_eq!(t.st.graphics.image_count(), 0);
+    assert_eq!(t.st.graphics.image_count(), 2);
+    place(&mut t, "\x1b[1;1H", "i=1");
+    replies(&mut t, "\x1b_Ga=d,d=A\x1b\\");
+    assert_eq!(
+        t.st.graphics.image_count(),
+        1,
+        "第 1 张的摆放被删了，图跟着删"
+    );
 }
 
 #[test]
@@ -1935,6 +1943,8 @@ fn clear_to_start_keeps_the_cursor_row_on_top() {
         &mut t,
         &format!("\x1b[1;5H{}", apc("a=T,f=32,s=1,v=1,i=7", &[1; 4])),
     );
+    // 第 8 张图只传输、没摆放：和 d=A 一样不删。
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=8,q=2", &[1; 4]));
     t.advance(b"\x1b[3;2H\x1b[41m", Instant::now());
     select(&mut t, (0, 0), (4, 0), SelectionKind::Char);
     assert_eq!(t.history(), 2);
@@ -1949,7 +1959,8 @@ fn clear_to_start_keeps_the_cursor_row_on_top() {
     );
     assert_eq!(t.cursor_state(), (1, 0, false), "光标行挪到第 0 行，列不变");
     assert_eq!(t.selection_text(), None);
-    assert!(t.kitty_images().is_empty(), "kitty 图片全删");
+    let ids: Vec<u32> = t.kitty_images().iter().map(|i| i.id).collect();
+    assert_eq!(ids, [8], "摆放过的图片删掉，没摆放过的留着");
     assert!(drain(&mut t).contains(&TermEvent::Damage));
     let s = snap(&mut t);
     assert!(s.damage.full);
@@ -1978,16 +1989,26 @@ fn clear_to_start_on_the_top_row_only_drops_scrollback() {
 fn clear_to_start_at_a_prompt_clears_the_screen() {
     use kelp_core::ClearOutcome;
     // 输入区（133;B 之后）、提示符区（133;A 之后），以及提示符行上已经 133;C 进了输出：
-    // 都算在提示符上。
+    // 都算在提示符上。光标不在 133;A 那一行时（输入折到下一行、两行的提示符）只能靠光标的语义区
+    // 判断；提示符正好写满一行时还处在 pending wrap，清屏后要去掉。
+    let wrapped_input = format!("\x1b]133;A\x07$ \x1b]133;B\x07{}", "x".repeat(25));
+    let full_prompt = format!("\x1b]133;A\x07{}", "p".repeat(20));
     for tail in [
         "\x1b]133;A\x07$ \x1b]133;B\x07ls",
         "\x1b]133;A\x07$ ",
         "\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07",
+        &wrapped_input,
+        "\x1b]133;A\x07line1\r\n> ",
+        "\x1b]133;A\x07line1\r\n> \x1b]133;B\x07ls",
+        &full_prompt,
     ] {
         let mut t = term();
         t.advance(b"1\r\n2\r\n3\r\n4\r\n5\r\nout\r\n", Instant::now());
         t.advance(tail.as_bytes(), Instant::now());
         let cursor = t.cursor_state();
+        if tail == full_prompt {
+            assert!(cursor.2, "写满一行的提示符应该停在 pending wrap");
+        }
         assert_eq!(
             t.clear_to_start(),
             ClearOutcome::ClearedAtPrompt,
@@ -2006,6 +2027,49 @@ fn clear_to_start_at_a_prompt_clears_the_screen() {
     );
     assert_eq!(t.clear_to_start(), ClearOutcome::Cleared);
     assert_eq!(screen_lines(&mut t), ["out", "", "", "", ""]);
+}
+
+/// 判断"在不在提示符上"的行标记，规则照 libghostty：在提示符或输入区里换行、折行到的行算续行；
+/// 133;C 落在第 0 列时，这一行不再算提示符。
+#[test]
+fn prompt_rows_follow_libghostty() {
+    use kelp_core::ClearOutcome;
+    let outcome = |input: &str| {
+        let mut t = term();
+        t.advance(input.as_bytes(), Instant::now());
+        t.clear_to_start()
+    };
+    // 续行：光标已经进了输出（133;C 不在第 0 列），但还停在两行提示符的第二行、或者折到下一行的
+    // 输入上，这一行是提示符的续行。
+    let wrapped = format!(
+        "\x1b]133;A\x07$ \x1b]133;B\x07{}\x1b]133;C\x07",
+        "x".repeat(25)
+    );
+    for input in [
+        "\x1b]133;A\x07line1\r\n> \x1b]133;B\x07ls\x1b]133;C\x07",
+        wrapped.as_str(),
+    ] {
+        assert_eq!(outcome(input), ClearOutcome::ClearedAtPrompt, "{input:?}");
+    }
+    // 133;C 落在第 0 列：fish 回车换行之后才发 133;C，那一行先被标成续行，要清掉；回到提示符行的
+    // 第 0 列再发 133;C，提示符行的标记也清掉。不然宿主会往正在跑的命令里写 ^L。
+    for input in [
+        "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07",
+        "\x1b]133;A\x07$ ls\r\x1b]133;C\x07",
+    ] {
+        assert_eq!(outcome(input), ClearOutcome::Cleared, "{input:?}");
+    }
+    // 输出里换行不标续行。
+    assert_eq!(
+        outcome("\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07\r\nout\r\n"),
+        ClearOutcome::Cleared
+    );
+    // 续行不是提示符的起点：快照不报 PROMPT，跳转提示符也不停在这里。
+    let mut t = term();
+    t.advance(b"\x1b]133;A\x07line1\r\n> ", Instant::now());
+    let s = snap(&mut t);
+    assert!(s.rows[0].flags.contains(kelp_core::RowFlags::PROMPT));
+    assert!(!s.rows[1].flags.contains(kelp_core::RowFlags::PROMPT));
 }
 
 #[test]

@@ -197,11 +197,13 @@ fn cases() -> Vec<(&'static str, String)> {
 
 /// 删除：先摆好几张，再执行一种 d=。
 fn delete_cases() -> Vec<(String, String)> {
+    // 第 5 张图只传输、从没摆放过：d=A 不删它（只删因为摆放被删掉而不再有摆放的图）。
     let setup = format!(
-        "{}{}{}\x1b[1;1H{}\x1b[3;5H{}\x1b[5;10H{}\x1b[2;20H{}",
+        "{}{}{}{}\x1b[1;1H{}\x1b[3;5H{}\x1b[5;10H{}\x1b[2;20H{}",
         apc("a=t,f=32,s=10,v=20,i=1,q=2", &rgba(10, 20)),
         apc("a=t,f=32,s=10,v=20,i=2,q=2", &rgba(10, 20)),
         apc("a=t,f=32,s=10,v=20,i=3,I=4,q=2", &rgba(10, 20)),
+        apc("a=t,f=32,s=10,v=20,i=5,q=2", &rgba(10, 20)),
         apc("a=p,i=1,p=1,z=1,C=1,q=2", &[]),
         apc("a=p,i=1,p=2,z=2,C=1,q=2", &[]),
         apc("a=p,i=2,z=3,C=1,q=2", &[]),

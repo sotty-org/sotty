@@ -370,6 +370,13 @@ impl State {
         } else if y < rows - 1 {
             self.screen_mut().cursor.y += 1;
         }
+        // 在提示符或输入区里换行、折行：新的光标行算提示符的续行。不少 shell 的续行不发 133;P;k=s，
+        // libghostty 的 index 也这样补（用错了由 133;C 纠正，见 `osc_semantic`）。
+        if self.screen().cursor.semantic != Semantic::Output {
+            let screen = self.screen_mut();
+            let y = screen.cursor.y;
+            screen.row_mut(y).row.flags.insert(RowFlags::PROMPT_CONT);
+        }
     }
 
     /// RI：上移一行，到滚动区顶部时往下滚。
@@ -618,13 +625,18 @@ impl State {
         let screen = self.screen();
         let c = screen.cursor;
         let row = screen.pages.tail().rows[screen.row_index(c.y)];
-        if c.semantic != Semantic::Output || row.flags.contains(RowFlags::PROMPT) {
+        if c.semantic != Semantic::Output || row.flags.intersects(RowFlags::PROMPT_ROWS) {
             // 不走 ED 2 的提示符启发式，那会把屏幕推进刚清空的 scrollback（差异清单
             // clear-to-start-at-prompt）。
             let blank = self.blank();
             self.clear_active(blank);
             return ClearOutcome::ClearedAtPrompt;
         }
+        // 先删图再删行：光标行以上的行里锚着的摆放要连同图片一起删掉。反过来的话，删行时那些摆放
+        // 先被当成 scrollback 里的摆放删掉，图片留下来成了没摆放的图（libghostty 删行时把这些摆放
+        // 挪到第 0 行，随后的 d=A 照样删得到）。
+        let alt = self.alt_active;
+        self.graphics.delete_all(alt);
         if c.y > 0 {
             // 光标行以上的行推进 scrollback 再清掉 scrollback，就是把它们删了；底部补默认空行。
             let screen = self.screen_mut();
@@ -635,8 +647,6 @@ impl State {
             screen.cursor.y = 0;
             self.erase_display(Erase::Scrollback);
         }
-        let alt = self.alt_active;
-        self.graphics.delete_all(alt);
         self.full_damage = true;
         ClearOutcome::Cleared
     }

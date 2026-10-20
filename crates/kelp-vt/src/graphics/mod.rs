@@ -682,7 +682,8 @@ impl Graphics {
         if removed > 0 {
             self.touch();
         }
-        // 大写：删掉因此不再有摆放的图片；按 id / 号码 / 范围 / 全部删时，本来就没有摆放的也删。
+        // 大写：删掉因此不再有摆放的图片；按 id / 号码 / 范围删时，本来就没有摆放的也删。d=A 不删
+        // 从没摆放过的图（和 libghostty 的 deleteVisiblePlacements 一样）。
         let mut doomed = self.sync_unplaced();
         if !free {
             return;
@@ -692,7 +693,6 @@ impl Graphics {
             b'i' if cmd.placement_id == 0 => doomed.push(cmd.image_id),
             b'n' => doomed.extend(image_by_number),
             b'r' if lo <= hi => doomed.extend(self.unplaced.range(lo..=hi).copied()),
-            b'a' => doomed.extend(self.unplaced.iter().copied()),
             _ => {}
         }
         for id in doomed {
@@ -714,14 +714,13 @@ impl Graphics {
         }
     }
 
-    /// ⌘K：和 `a=d,d=A` 一样，删掉全部直接摆放，再删掉没有摆放的图片（libghostty 的
-    /// `clearScreen` 也是这样）。
+    /// ⌘K：和 `a=d,d=A` 一样（libghostty 的 `clearScreen` 也是这样），删掉这个屏幕上全部直接
+    /// 摆放，再删掉因此不再有摆放的图片。从没摆放过的图片、虚拟摆放（Unicode placeholder）不动。
     pub(crate) fn delete_all(&mut self, alt: bool) {
         if self.placements.remove_direct(alt) > 0 {
             self.touch();
         }
-        self.sync_unplaced();
-        for id in std::mem::take(&mut self.unplaced) {
+        for id in self.sync_unplaced() {
             self.drop_image(id);
         }
     }

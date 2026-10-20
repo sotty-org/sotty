@@ -23,12 +23,12 @@ found_by = "references.rs report_alacritty_vs_ghostty / erase_bce"
 [[divergence]]
 id = "clear-to-start-at-prompt"
 sequence = '光标在 OSC 133 提示符或输入区时按 ⌘K（宿主调用 clear_to_start，不是控制序列）'
-ghostty = "【事实，读代码，未运行】Termio.clearScreen 先清 scrollback，再调 eraseDisplay(.complete)；屏幕最后一个非空行是提示符时会触发 ed2-scrollback 的启发式，把屏幕先推进刚清空的 scrollback 再清。源码在那里留了 TODO（先把当前行标成 command 的那段被注释掉了），说明不是有意的"
+ghostty = "Termio.clearScreen 先清 scrollback，再调 eraseDisplay(.complete)【事实，读代码】。在 libghostty 上用 ED 3 + ED 2 实测（20x6，提示符在最后一行，单行和两行提示符各一次）【事实】：屏幕最后一个非空行是提示符，触发 ed2-scrollback 的启发式，整屏 6 行推进刚清空的 scrollback；光标跟着内容移出屏幕，停在左上角 (0,0)。源码在那里留了 TODO（先把当前行标成 command 的那段被注释掉了），【推断】不是有意的"
 alacritty = "联调后端只清 scrollback，不清屏"
 kelp = "own"
-reason = "⌘K 的用意是连 scrollback 一起清掉，推进去的那屏会在往回翻时又出现。kelp 直接清空整个活动区，不走启发式，其余（清选区、清 scrollback、宿主再发 FF 让 shell 重画）跟 libghostty。libghostty 没有 clearScreen 的 C 接口，这条只有 kelp-vt 的单元测试，没有对照"
+reason = "⌘K 的用意是连 scrollback 一起清掉，推进去的那屏会在往回翻时又出现。kelp 直接清空整个活动区，不走启发式：scrollback 是空的，光标停在原位（同样的输入实测）。其余（清选区、清 scrollback、宿主再发 FF 让 shell 重画）跟 libghostty。shell 不响应 FF 时（没装 shell 集成、或者提示符是别的程序画的），kelp 的屏幕是空的，光标还在原来的行列上，libghostty 的在左上角。orchestrator 定，用户可推翻"
 status = "decided"
-found_by = "clear_to_start 实现时读 Ghostty 源码"
+found_by = "clear_to_start 实现时读 Ghostty 源码；复查后在 libghostty 上用 ED 3 + ED 2 实测"
 
 [[divergence]]
 id = "il-dl-cursor-column"
