@@ -26,6 +26,18 @@ use crate::ui::{Rect, TextLayout, TextMeasurer, TextMetrics, TextStyle, UiList};
 #[cfg(target_os = "macos")]
 pub type PlatformFonts = crate::font::coretext::CoreTextFonts;
 
+/// 所有 `surface.configure` 都走这里：wgpu 每次 configure 都会把 layer 的 colorspace 改回 nil，
+/// 之后要重设（gpu/layer.rs）
+fn configure_surface(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) {
+    surface.configure(device, config);
+    #[cfg(target_os = "macos")]
+    crate::gpu::layer::with_layer(surface, crate::gpu::layer::after_configure);
+}
+
 /// `read_offscreen` 等 GPU 交回结果的上限
 const READBACK_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -135,6 +147,8 @@ pub struct Renderer {
     occluded: bool,
     /// present 连续超时或失败时的退避
     backoff: Backoff,
+    /// 改尺寸后在这个时刻之前同步 present（gpu/layer.rs），之后切回异步
+    resize_sync_until: Option<Instant>,
     /// app 用 `set_occluded` 告知的遮挡状态
     hidden: bool,
     last_clear: Rgb,
@@ -209,7 +223,7 @@ impl Renderer {
             view_formats: vec![],
             color_space: Default::default(),
         };
-        surface.configure(&ctx.device, &config);
+        configure_surface(&surface, &ctx.device, &config);
         Self::build(
             ctx,
             Target::Surface { surface, config },
@@ -272,6 +286,7 @@ impl Renderer {
         cfg: RenderConfig,
         waker: Waker,
     ) -> anyhow::Result<Renderer> {
+        ctx.health.wake_on_loss(&waker);
         let device = &ctx.device;
         let fonts = Arc::new(PlatformFonts::new(&cfg.font, scale)?);
         let glyphs = Glyphs::new(device, fonts, cfg.glyphs.clone(), waker.clone());
@@ -396,6 +411,7 @@ impl Renderer {
             anim_deadline: None,
             occluded: false,
             backoff: Backoff::default(),
+            resize_sync_until: None,
             hidden: false,
             last_clear: theme_bg,
             images,
@@ -501,6 +517,17 @@ impl Renderer {
         self.cfg.theme = theme;
     }
 
+    /// 发布构建里记下的 wgpu 错误总数（debug 构建遇到错误直接 panic）。见 `gpu::GpuErrorPolicy`
+    pub fn gpu_error_count(&self) -> u64 {
+        self.ctx.health.error_count()
+    }
+
+    /// GPU 设备丢了：wgpu 给的原因（只供日志用）。丢了以后渲染不会恢复，app 应当提示用户重启。
+    /// 设备丢失时会调一次渲染器的 waker，app 被唤醒后查这里
+    pub fn gpu_device_lost(&self) -> Option<String> {
+        self.ctx.health.device_lost()
+    }
+
     /// 字体配置里装不上的字体名（主字体和回退列表）。主字体装不上时已经改用 Menlo。
     pub fn missing_fonts(&self) -> &[String] {
         self.glyphs.fonts().missing()
@@ -578,7 +605,15 @@ impl Renderer {
                 Target::Surface { surface, config } => {
                     config.width = size.0.max(1);
                     config.height = size.1.max(1);
-                    surface.configure(&self.ctx.device, config);
+                    configure_surface(surface, &self.ctx.device, config);
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::gpu::layer::with_layer(surface, |l| {
+                            crate::gpu::layer::set_resizing(l, true)
+                        });
+                        self.resize_sync_until =
+                            Some(Instant::now() + crate::gpu::layer::RESIZE_SYNC);
+                    }
                 }
                 Target::Offscreen { texture } => {
                     *texture = Self::offscreen_texture(&self.ctx.device, self.format, size)
@@ -667,6 +702,18 @@ impl Renderer {
 
     /// 时钟由调用方传入，golden 测试用它固定 spinner 的相位
     pub fn begin_frame_at(&mut self, now: Instant) -> Frame<'_> {
+        // 改尺寸停下来一会儿以后切回异步 present
+        if let Some(t) = self.resize_sync_until
+            && now >= t
+        {
+            self.resize_sync_until = None;
+            #[cfg(target_os = "macos")]
+            if let Target::Surface { surface, .. } = &self.target {
+                crate::gpu::layer::with_layer(surface, |l| {
+                    crate::gpu::layer::set_resizing(l, false)
+                });
+            }
+        }
         self.glyphs.begin_frame();
         self.images.begin_frame(&self.ctx.device, &self.ctx.queue);
         self.frame_no += 1;
@@ -952,7 +999,7 @@ impl Frame<'_> {
                         wgpu::CurrentSurfaceTexture::Timeout => Acquired::Timeout,
                         _ => Acquired::Invalid,
                     },
-                    || surface.configure(device, config),
+                    || configure_surface(surface, device, config),
                 );
                 match got {
                     Ok(t) => {

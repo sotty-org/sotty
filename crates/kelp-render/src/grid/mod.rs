@@ -110,13 +110,17 @@ pub(crate) struct CellColors<'a> {
     pub min_contrast: f32,
     /// 粗体的 0–7 号前景色换成 8–15 号
     pub bold_is_bright: bool,
-    /// 不达标的 (前景, 背景) 组合调整后的结果（直接映射缓存）：调整要二分查找十几步，
-    /// 整屏 48000 格不缓存时最坏要 1 ms 以上；同一帧里前景、背景的组合很少
+    /// 不达标的 (前景, 背景) 组合调整后的结果（直接映射缓存）：同一帧里组合通常很少
     memo: std::cell::RefCell<Option<Box<Memo>>>,
+    /// 缓存没命中时按前景色查的表（`theme::ContrastRamp`），命名色通常不到 20 个
+    ramps: std::cell::RefCell<Vec<crate::theme::ContrastRamp>>,
     /// 上一次的 (前景, 背景) 和结果：一行里颜色通常成片，大多数格子在这里就返回
     last: std::cell::Cell<(u64, Rgb)>,
     lut: &'static [f32; 256],
 }
+
+/// 每帧最多建这么多张对比度表（每张约 2 KB，建一张约几微秒）
+const MAX_RAMPS: usize = 64;
 
 /// minimum_contrast 缓存的槽数（2 的 10 次方，散列取高 10 位）
 const MEMO: usize = 1 << 10;
@@ -162,6 +166,7 @@ impl<'a> CellColors<'a> {
             min_contrast,
             bold_is_bright,
             memo: std::cell::RefCell::new(None),
+            ramps: std::cell::RefCell::new(Vec::new()),
             last: std::cell::Cell::new((u64::MAX, Rgb::default())),
             lut: crate::theme::linear_lut(),
         }
@@ -244,12 +249,29 @@ impl<'a> CellColors<'a> {
             let memo = memo.get_or_insert_with(|| Box::new([(u64::MAX, Rgb::default()); MEMO]));
             let slot = &mut memo[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize];
             if slot.0 != key {
-                *slot = (key, crate::theme::readable(f, b, self.min_contrast));
+                slot.0 = key;
+                slot.1 = self.ramp_readable(f, b, lb);
             }
             slot.1
         };
         self.last.set((key, out));
         out
+    }
+
+    /// 缓存没命中：按前景色的表查（背景各不相同时缓存基本不命中，这里是主要开销）
+    fn ramp_readable(&self, f: Rgb, b: Rgb, lb: f32) -> Rgb {
+        let mut ramps = self.ramps.borrow_mut();
+        match ramps.iter().position(|r| r.fg == f) {
+            Some(i) => ramps[i].readable(lb, self.min_contrast),
+            // Dim 等会产生很多不同的前景色：表的数量有上限，超出就逐个算
+            None if ramps.len() >= MAX_RAMPS => crate::theme::readable(f, b, self.min_contrast),
+            None => {
+                let ramp = crate::theme::ContrastRamp::new(f);
+                let out = ramp.readable(lb, self.min_contrast);
+                ramps.push(ramp);
+                out
+            }
+        }
     }
 
     fn cursor(&self) -> Rgb {
@@ -281,12 +303,17 @@ fn span_rows(sel: Option<&SelectionSpan>) -> std::ops::RangeInclusive<usize> {
 struct CursorState {
     cursor: CursorSnapshot,
     focused: bool,
+    /// 闪烁的"灭"相位（`PaneView::set_cursor_blink_on(false)`）。只影响有焦点时的光标
+    blink_off: bool,
 }
 
 impl CursorState {
     /// block 光标通过改格子颜色画出来，其余形状画在浮层
     fn block(&self) -> bool {
-        self.cursor.visible && self.focused && self.cursor.shape == CursorShape::Block
+        self.cursor.visible
+            && self.focused
+            && !self.blink_off
+            && self.cursor.shape == CursorShape::Block
     }
 
     fn covers(&self, row: u16, col: u16) -> bool {
@@ -329,6 +356,8 @@ pub struct PaneView {
     /// app 设置的悬停超链接，和上次画出来的那个
     hovered: Option<HyperlinkId>,
     hovered_drawn: Option<HyperlinkId>,
+    /// app 的光标闪烁处在"灭"相位
+    blink_off: bool,
     /// IME 预编辑；changed 表示下一次 update 要重建相关的行
     preedit: Option<Preedit>,
     preedit_changed: bool,
@@ -393,6 +422,13 @@ impl PaneView {
         self.deco_gpu = vec![[false; 2]; rows];
         self.deco_new = vec![[false; 2]; rows];
         self.upload_all = true;
+    }
+
+    /// 光标闪烁的相位，由 app 的定时器驱动（程序要求闪烁时每 0.5 s 切一次；失焦、10 s 没有输入时停在常亮）。
+    /// false 时这一帧不画终端光标（实心块、竖线、下划线）；失焦时的空心框和输入法预编辑的插入点不受影响。
+    /// 只有值变了才重画：实心块重建光标所在的那一行，竖线、下划线只改浮层，都不会整屏重建
+    pub fn set_cursor_blink_on(&mut self, on: bool) {
+        self.blink_off = !on;
     }
 
     /// 鼠标悬停的超链接（app 用 `TerminalCore::hit_test` 查到的 id）。同一个链接的所有格子画下划线，
@@ -500,12 +536,25 @@ impl PaneView {
         let cursor = CursorState {
             cursor: snap.cursor,
             focused: ctx.focused,
+            blink_off: self.blink_off,
         };
         if self.cursor != Some(cursor) {
-            if let Some(old) = self.cursor {
-                mark(&mut self.dirty, old.cursor.point.row as usize);
+            // 只是闪烁相位变了、又不是实心块（实心块画在格子里）：只改浮层，不重建行
+            let overlay_only = self.cursor.is_some_and(|old| {
+                CursorState {
+                    blink_off: cursor.blink_off,
+                    ..old
+                } == cursor
+                    && !(cursor.cursor.visible
+                        && cursor.focused
+                        && cursor.cursor.shape == CursorShape::Block)
+            });
+            if !overlay_only {
+                if let Some(old) = self.cursor {
+                    mark(&mut self.dirty, old.cursor.point.row as usize);
+                }
+                mark(&mut self.dirty, cursor.cursor.point.row as usize);
             }
-            mark(&mut self.dirty, cursor.cursor.point.row as usize);
             self.cursor = Some(cursor);
         }
         if std::mem::take(&mut self.preedit_changed) {
@@ -689,7 +738,15 @@ impl PaneView {
                     cell.flags.contains(CellFlags::BOLD),
                     cell.flags.contains(CellFlags::ITALIC),
                 );
-                let span = if cell.flags.contains(CellFlags::WIDE) {
+                // Nerd Font 图标（私用区码点，不含程序化的 powerline）后一格是空格时可以占 2 格，
+                // 否则缩到 1 格（font/constraint.rs）
+                let span = if cell.flags.contains(CellFlags::WIDE)
+                    || (cell.extra == 0
+                        && crate::font::is_private_use(cell.ch)
+                        && !crate::sprite::covers(cell.ch)
+                        && row.cells.get(c + 1).is_some_and(|n| {
+                            n.ch == ' ' && n.extra == 0 && !n.flags.contains(CellFlags::WIDE)
+                        })) {
                     2
                 } else {
                     1
@@ -838,11 +895,14 @@ impl PaneView {
             slot: ABS_SLOT,
         };
         if !cursor.focused {
-            // 失焦：空心框
+            // 失焦：空心框（失焦时不闪）
             slots[0] = q(x, y, w, t);
             slots[1] = q(x, y + ch - t, w, t);
             slots[2] = q(x, y, t, ch);
             slots[3] = q(x + w - t, y, t, ch);
+            return;
+        }
+        if cursor.blink_off {
             return;
         }
         slots[0] = match c.shape {

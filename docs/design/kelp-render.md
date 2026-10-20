@@ -149,7 +149,8 @@ pub struct CellMetrics {
     - 系统里没有 Nerd Font 时画缺字方框，`Renderer::nerd_font_missing()` 变成 true，由 app 提示一次 "Install a Nerd Font or set font.fallback"。装了 Nerd Font、只是它也没有这个字时不提示。变成 true 之后不会复位，要等下一次重建字体（`set_font`、改字号、换 scale）；所以 app 用户装上 Nerd Font 后，要换一次字体配置或重启才会消失。
     - 【实测，release】枚举已安装的字体族（本机 207 个）再加载字体要 10–15 ms，放在渲染线程上会卡一帧。所以建字体时就在后台线程（kelp-font-scan）探测并加载好，渲染线程第一次遇到私用区码点时只取结果，约 80 µs。
     - 如果第一次遇到私用区码点时后台还没扫完（建字体后十几毫秒以内），渲染线程会持着字体状态锁等它扫完，最多约 15 ms，只发生一次。【决定，kelp-31】没有改成"先画缺字方框、扫完再重画"：字形缓存会记住方框，扫完还得专门让这些字失效重画；而扫描在建字体时就开始了，实际遇到第一个图标时通常早已扫完。
-  - 非 Mono 版 Nerd Font 的图标比一格宽，会压到下一格。按码点约束宽度的表（Ghostty 有，MIT 许可）等真的看到这个问题再移植。
+  - Nerd Font 图标宽度约束（`font/constraint.rs`，移植 Ghostty `Glyph.zig` 的 `RenderOptions.Constraint`，MIT）：非 Mono 版的图标比一格宽【实测：Maple Mono NF CN 抽 10 个图标全部超出，格宽 16 px 时最宽 31 px】。私用区码点（不含程序化的 powerline）的单格字符，后一格是空格时按 2 格请求字形，否则 1 格；光栅化时按统一的图标约束（放不下就缩小、不满一格就放大到一格，水平按第一格居中、竖直居中）缩放、对齐。
+    - 只移植了算法，没有移植 Ghostty 按码点生成的约束表：那张表是构建时从 Nerd Fonts 的 font-patcher 脚本（要下载后 eval）和 Symbols Nerd Font（OFL）量出来的。所有图标统一用一条约束，和 font-patcher 对大多数图标集的设置一致；个别本该拉伸贴边的图标（例如 powerline extra 的火焰）会按普通图标处理。
 - 缓存两级：
   1. `(cluster 首码点的 script, style) → FaceId`：粗粒度命中，避免每个汉字都调一次 CoreText。
   2. `(GlyphKey) → Resolved`：精确结果。首码点命中 1 级缓存后，要用 `CTFontGetGlyphsForCharacters` 确认这个字体真有这个字，没有再走完整回退。
@@ -306,7 +307,8 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 - 解析顺序：bold-as-bright（可配置）→ 反显（INVERSE 交换前景和背景；DECSCNM 整屏反显）→ 选区着色 → block 光标着色 → Dim（前景向背景混合 1/3，原型是乘以 2/3）→ Hidden（不画字形）。
 - bold-as-bright：`RenderConfig::bold_is_bright`（`set_bold_is_bright`），默认关。粗体的 0–7 号前景色换成 8–15 号，内核和快照不变。
 - minimum_contrast：`RenderConfig::minimum_contrast`（`set_minimum_contrast`），默认 1.1（WCAG 比值，1 表示关闭）。只作用于前景是主题命名色（默认前景、背景、0–15 号色，以及选区、光标色）的文字字形；程序指定的真彩色和 16–255 号色、emoji、图片、程序化字形（框线、块元素）、下划线不动。不够时调亮度：往离背景更远的方向（前景比背景亮就往白，否则往黑），取刚好达标的最小调整，不直接换成黑白。
-  - 开销【实测，release】：48000 格每帧，关掉时约 11 µs；颜色成片时多约 50 µs（kelp-31，30 次取最小，负载约 50）；八分之一的格子不达标时约 617 µs，全部不达标、每格背景都不同时约 4.5 ms（复查员实测）。靠查表算亮度、"上一格的组合"缓存和不达标组合的直接映射缓存；最坏情况来自缓存放不下的组合数，【推断】实际终端里很少见。程序用真彩色的格子（render-bench 的整屏随机场景）不走这条路。
+  - 开销【实测，release，30 次或 20 次取最小】：48000 格每帧，关掉时约 11 µs；颜色成片时多约 50 µs；八分之一的格子不达标时约 240 µs；每格背景都不同（真彩色）、全部不达标时约 670 µs（查表之前约 4.2 ms，复查员测过 4.5 ms）。
+  - 做法：查表算亮度；"上一格的组合"缓存；不达标的 (前景, 背景) 组合进直接映射缓存；缓存没命中时按前景色查 `theme::ContrastRamp`——对固定的前景色，调整结果只取决于背景亮度，往白、往黑混合各预先采样 128 步，达标的采样点是一段后缀，二分即可。结果按步长向上取整，每个通道最多比最小调整多 2 级，但一定达标（和逐次计算的 `readable` 做 2 万组随机对照）。每帧最多 64 张表，超出（例如 Dim 产生很多前景色）就逐次计算。程序用真彩色前景的格子（render-bench 的整屏随机场景）不走这条路。
 - 换主题时，app 改内核的基础调色板，内核在快照里带上新的 Palette，渲染端全屏重建。由于 OSC 4/10/11 的查询要内核应答，调色板数据归内核持有；**怎么解析成颜色归渲染端**。
 
 ### 5.4 程序化字形（sprite）
@@ -323,9 +325,11 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 ### 5.5 光标
 
 - 形状来自快照：block / underline / bar，以及是否闪烁。窗口失焦时画空心 block（渲染端根据焦点决定）。
-- block 光标：在颜色解析阶段把那一格的背景改成光标色、前景改成光标文字色（Alacritty 的做法），所在行标脏。闪烁时每次切换只重建 1 行（【实测】约 7 µs）。
-- underline / bar / 空心 block：用 sprite 画在 over 段。宽字符上的光标是 2 格宽。
-- 闪烁计时归渲染端：`Renderer::next_wakeup()` 告诉 app 下一次需要重绘的时间（§7.3）；有输入时重置为常亮。
+- block 光标：在颜色解析阶段把那一格的背景改成光标色、前景改成光标文字色（Alacritty 的做法），所在行标脏。闪烁时每次切换只重建光标所在的 1 行。
+- underline / bar / 空心 block：画在网格之后的浮层槽位里（纯色矩形）。宽字符上的光标是 2 格宽。
+- 闪烁【用户已定：跟随程序（DECSCUSR 1/3/5、mode 12），窗口失焦或 10 秒没有输入时停在常亮，配置里可以关】：计时、停闪的规则归 kelp-app，渲染端只提供相位 `PaneView::set_cursor_blink_on(bool)`（和 kelp-aa 对好的接口）。
+  - false 时不画终端光标（实心块、竖线、下划线）；失焦时的空心框（失焦本来不闪）和输入法预编辑的插入点不受影响。
+  - 只有值变了才重画：实心块重建光标所在的那一行，竖线、下划线只改浮层，都不会整屏重建（`tests/cursor_blink.rs` 检查重建的行数）。
 
 ### 5.6 选区
 
@@ -460,10 +464,51 @@ pub enum FrameOutcome {
 ### 7.2 surface、resize、scale factor
 
 - 创建：app 建窗口，先隐藏，拿到 `scale_factor` → `Renderer::new` → 用 `cell_metrics` 算出窗口尺寸 → `request_inner_size` → `set_visible(true)`。顺序沿用原型。
+- 换 scale factor（窗口移到另一块屏）：`Renderer::set_scale_factor` 按新 scale 重建字体和字形缓存、更新 UI 的测量用的 scale，并让 pane 整屏重建；app 随后还会收到 Resized，调 `resize`。
+  - 离屏测试（`tests/scale.rs`）：同一个渲染器 2x → 1x → 2x，每一步的画面都和直接按新 scale 新建的渲染器逐像素一样，换回 2x 和一开始的画面一样。画面里有网格文字（中文、emoji、框线）、图片、UI 文字和图标（UI 每次按当前的测量重建），另外各有一次带选区、带预编辑。不重建字体、不更新 UI 的 scale、不让 pane 重建，任何一项都会让测试失败。
+  - 手动验证（交给用户）：
+    1. 内置屏和外接屏（DELL S2725QC）都接上，在"系统设置 → 显示器"里看两块屏各自的分辨率设置；
+    2. 打开 Kelp，运行一点有中文、颜色、框线的内容（例如 `ls -la`、`git log --graph`），再用 `chafa -f kitty` 显示一张图；
+    3. 把窗口从内置屏拖到外接屏，松手后看：文字清晰、不模糊，大小合适，tab 栏的字和图标没有错位，图片大小跟着格子走；
+    4. 再拖回内置屏，同样看一遍；跨在两块屏中间时内容按其中一块屏的 scale 画，这是 macOS 的行为；
+    5. 有输入法预编辑、有选区时各拖一次。
 - surface 格式选非 sRGB 的 `Bgra8Unorm`，`alpha_mode` 选 Opaque。透明背景以后再加。
+- 颜色空间【用户可以推翻：以后要做 P3 配置项时再考虑 Ghostty 的做法】：每次 `surface.configure` 之后把 CAMetalLayer 的 `colorspace` 设成 `kCGColorSpaceSRGB`（`gpu/layer.rs` 的 `after_configure`，和 contentsGravity 放在一起；渲染器里所有 configure 都走 `configure_surface`）。主题色、真彩色和图片纹理都是按 sRGB 写的，图片纹理画在同一个 layer 上，一起被修正。
+  - 为什么要每次重设：SurfaceConfiguration 的 `color_space` 默认是 `Auto`，wgpu-types 30.0.1 的文档说对非 fp16 格式解析成 `Srgb`；wgpu-hal 30.0.1 `metal/surface.rs` 在 `Srgb` 时调用 `setColorspace(None)`，每次 configure（包括 resize）都会。
+  - 两处原文说法不一致，这里不下结论：
+    - wgpu-hal 的注释："Reset to the layer's default, which treats contents as sRGB"；
+    - macOS 27.0 SDK 的 CAMetalLayer.h："The colorspace of the rendered frames. If nil, no colormatching occurs. If non-nil, the rendered content will be colormatched to the colorspace of the context containing this layer (typically the display's colorspace)."
+  - 按头文件理解，nil 时 sRGB 数值会原样当成显示器色彩空间的值，在 P3 的内置屏上饱和色偏艳；【推断，没有在屏幕上实测】按"sRGB 数值被当成 Display P3"算，#cd0000 的 ΔE76 约 22.6，#00cd00 约 32.3，#4466ff 约 4.6，灰阶 0。
+  - 别的终端【事实，读源码】：Ghostty 765ea37 把渲染目标（IOSurface）标成 Display P3、shader 里把 sRGB 转成 P3（`window-colorspace` 默认 srgb）；Alacritty 0.17.0 把 NSWindow 的 colorSpace 设成 sRGB（OpenGL）。Terminal.app 闭源，没查。
+  - 测试：不开窗口，直接建一个 CAMetalLayer，检查 configure 之后是 sRGB、模拟 wgpu 再次 configure 把它改回 nil 之后重设仍然是 sRGB。屏幕上的效果要人工看：
+    1. 内置屏上，Kelp、Terminal.app、Ghostty 并排运行 `printf '\e[41m  \e[42m  \e[44m  \e[0m\n'` 和真彩色 `printf '\e[48;2;205;0;0m    \e[0m\n'`；
+    2. 用系统的"数码测色计"取同一块颜色，选"以 sRGB 显示"，修改前、修改后各记一次读数；
+    3. 预期修改后 #cd0000 那一块读数接近 205, 0, 0；
+    4. 外接屏上再看一遍。
 - Resized：`renderer.resize(px)` 返回新的 (cols, rows)；有变化时 app 通知内核 resize 和 PTY `TIOCSWINSZ`。内核在下一份快照里把 generation 加 1，渲染端全量重建。网格贴左上角，剩下的像素用默认背景色（clear color）填。
-- 【待验证】macOS 拖动改尺寸时 wgpu surface 可能抖动或拉伸（CAMetalLayer 的 `presentsWithTransaction` 问题）。这项要真实窗口加人工拖动才能观察：程序里调用 `request_inner_size` 不会进入 live resize 的 run loop 模式，复现不了。计划在 `gpu/surface.rs` 写好后做，结论补在这里。
+- 拖动改尺寸的拉伸和抖动（用户在真实窗口里确认过"有些许拉伸、忽大忽小的抖动"）。原因【事实，读 wgpu-hal 30.0.1、raw-window-metal 1.1.0 源码】：
+  - surface 背后的 CAMetalLayer 是 raw-window-metal 建的子 layer，`contentsGravity` 是默认的 `kCAGravityResize`。app 在 `Resized` 里立刻调 `renderer.resize`，但要等到 about_to_wait 或 RedrawRequested 才画帧，这段时间里旧尺寸的帧被拉伸到新的 bounds 上（拉伸）。
+  - wgpu 默认在命令缓冲里异步 present，新帧和窗口尺寸变化不在同一个 Core Animation 事务里，内容跟窗口一前一后地跳（抖动）。
+  - Ghostty（765ea37）的做法：自己的 IOSurfaceLayer 把 `contentsGravity` 设成 topLeft（注释原话：新帧画出来之前不拉伸），`needsDisplayOnBoundsChange` 打开、尺寸变化时在 display 回调里同步画一帧，尺寸对不上的帧丢掉。
+- 修法（`gpu/layer.rs`）：
+  - 建 surface 后把 layer 的 `contentsGravity` 设成 `kCAGravityTopLeft`：新帧出来之前旧帧贴左上角显示，不拉伸；窗口变大时右边、下边可能短暂露出一条窗口底色。
+  - `Renderer::resize` 之后 300 ms 内打开 `presentsWithTransaction`：wgpu 每次取 drawable 都会读这个标志，打开时等命令缓冲被调度后在当前线程同步 present，新帧和窗口尺寸变化落在同一个事务里。停止改尺寸 300 ms 后的下一帧切回异步，平时不在主线程上等。
+  - 同步 present 只有在 app 收到 `Resized` 时当场画一帧才完全生效（Ghostty 的 display 回调就是这样）；app 现在要等到 about_to_wait 才画，这一步归 kelp-app。
+  - 自动测试只能检查 layer 的设置（不开窗口，直接建一个 CAMetalLayer）；效果要用户在真实窗口里拖动确认，步骤见 §8.2 C。
 - ScaleFactorChanged：重算度量（字号像素 = pt × scale）→ 清空图集和缓存 → 同步预热 ASCII → 返回新的 (cols, rows)。原型写了这段，但只有一块屏，没实测过跨屏拖动。
+- GPU 错误和设备丢失（`gpu/mod.rs`）：
+  - wgpu 30.0.1 在没有装错误处理器时，遇到未捕获的错误直接 `panic!("wgpu error: …")`【事实，读源码】：渲染端一个会触发校验错误的 bug 就会让整个终端崩溃，所有 tab 的会话一起丢。
+  - `GpuContext::new` 装上自己的处理器，行为由 `GpuErrorPolicy` 决定，默认跟构建走：
+    - debug 构建和测试：`Panic`，和 wgpu 默认一样，问题不会被藏起来；
+    - 发布构建：`Log`，记一条 error 日志（内存不足、校验、内部三类各自限频，每秒最多一条）、计数，继续运行。出错的那条命令被 wgpu 丢掉，这一帧可能画坏，之后的帧照常画。
+  - 设备丢失（`set_device_lost_callback`）：记日志，记下 wgpu 给的原因，再调每个渲染器的 waker（和字形、图片就绪用的是同一个，app 收到 `RenderWake`）。app 被唤醒后用 `Renderer::gpu_device_lost()` 查询（`Some(原因)` 表示丢了，渲染不会恢复；原因只写日志），提示用户重启；文案和展示归 kelp-app。用 waker 是因为 app 空闲时不画帧，只在画帧后查询的话，空闲时丢了设备要等用户下一次操作才发现（kelp-aa 的要求）。
+    - `GpuContext` 是所有窗口共享的，每个渲染器建好时把自己的 waker 登记上去（只存 Weak，窗口关了自然失效）；设备已经丢了以后才登记的立刻唤醒。
+    - lost 回调可能在 wgpu 的内部线程上触发，waker 在锁外调；app 的 waker 只往 EventLoopProxy 发一条事件。`Renderer::gpu_error_count()` 返回发布构建里累计的错误数。不重建设备【用户可以推翻】：Apple Silicon 上 GPU 不会被拔掉，wgpu-hal Metal 只在命令缓冲耗尽之类的少数情况报设备丢失。
+  - 测试：
+    - `gpu` 模块的单元测试：`Log` 下故意写出界触发校验错误，不 panic、计数加 1，连续 6 次只记 1 条日志；`Panic` 下 `should_panic`；`device.destroy()` 之后能查到设备丢失、原因是 `Destroyed`；
+    - 单元测试：设备丢失时登记的两个 waker 各被调一次，已经释放的不调，丢失之后才登记的立刻调；
+    - `tests/gpu_errors.rs`：`Log` 下离屏渲染器出错之后，计数加 1，下一帧和出错之前逐像素一样；离屏渲染器的设备被 destroy 后它的 waker 被调。
+    - 变异检查：去掉限频、计数、记下设备丢失、调 waker、渲染器登记 waker、丢失后登记立刻唤醒中的任何一项，把 Weak 换成强引用，或者把两种策略对调，都会让测试失败。
 
 ### 7.3 帧调度：Fifo 按需渲染
 
@@ -643,8 +688,8 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 
 已经自动化的部分（离屏，不开窗口）：
 - A 帧率：渲染一帧的 CPU + GPU 时间由 `bench/run.sh` 测（§8.1 第 1–3 项）。Fifo 的节奏、实际的 120 FPS 和帧间隔尖峰要真实窗口，仍然手动。
-- B 空闲：`tests/idle.rs` 检查内容画完以后渲染器不再要求定时唤醒，它的线程 1 秒内几乎不占 CPU（实测约 0.15 ms，阈值 20 ms）。"没有输入时 app 不出帧"由 kelp-app 的 wake_plan 测试保证。真实窗口里整个进程的 CPU 和唤醒次数仍然手动用 top 看。
-- C 改尺寸：`tests/resize.rs` 检查 surface 变大变小以后，已有的格子逐像素不变、锚定在左上角，新露出的区域是背景色，并且和按新尺寸新建的渲染器画出来的完全一样。拖动时合成器层面的抖动、拉伸（CAMetalLayer）要真实窗口，仍然手动。
+- B 空闲：`tests/idle.rs` 检查内容画完以后渲染器不再要求定时唤醒，它的线程 1 秒内几乎不占 CPU（实测约 0.15 ms，阈值 3 ms：每 1 ms 醒一次的线程实测 4.4 ms，能抓到）。"没有输入时 app 不出帧"由 kelp-app 的 wake_plan 测试保证。真实窗口里整个进程的 CPU 和唤醒次数仍然手动用 top 看。
+- C 改尺寸：`tests/resize.rs` 检查 surface 变大变小以后，已有的格子逐像素不变、锚定在左上角，新露出的区域是背景色，并且和按新尺寸新建的渲染器画出来的完全一样；还覆盖了真实拖动时的状态（surface 已经变大、快照还是旧尺寸）。背景色用非黑色，清屏漏掉时（新纹理零初始化是黑的）也能看出来。拖动时合成器层面的抖动、拉伸（CAMetalLayer）要真实窗口，仍然手动。
 
 准备：
 - 接上电源，关闭低电量模式（低电量模式会把刷新率限制在 60 Hz）。
@@ -700,7 +745,23 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
 | kitty graphics 和内嵌块 | AI native 内容 | 以后单独做图层和 pipeline，与网格共享 damage |
 | 输入延迟 | 按键到上屏 | 对比基准已经装好：Ghostty 在 `/Applications/Ghostty.app`（brew），Alacritty 在 `~/.cargo/bin/alacritty`（源码编译，brew 包被禁用）。第一版做完后用同一方法测三者 |
 | 渲染线程 | 第一版在主线程渲染 | 实测主线程被阻塞再考虑独立渲染线程（Ghostty 是独立线程） |
-| 内核锁争用 | 主线程渲染时，PTY 线程解析大段输出会一直持有内核锁，`RedrawRequested` 里的 `snapshot_into` 会被卡住 | 内核按块解析，每块最多 64 KB，块与块之间放一次锁（orchestrator 写进接口文档，并通知 kelp-52、kelp-aa）。渲染端在 bench 里记录拿锁等待时间，作为验收项观察 |
+| 内核锁争用 | 主线程渲染时，PTY 线程解析大段输出会一直持有内核锁，`RedrawRequested` 里的 `snapshot_into` 会被卡住 | 内核按块解析，每块最多 64 KB（kelp-term io.rs 的 `MAX_LOCKED_READ`），块与块之间放一次锁。渲染端的测量见下 |
+
+### 9.1 内核锁等待时间（`render-bench lock`）
+
+真实的 PTY 线程（kelp-term）加 kelp-vt 内核，子进程 `cat` 一个 256 MB 带颜色的日志文件；主线程按 120 Hz 用公平锁拿内核锁、取快照、离屏画一帧。同一次运行先跑一轮主线程不取快照的基线，比较吞吐量。
+
+【实测】2026-10-20，M5，接电源，负载 22–40（别的会话在编译），3 轮：
+
+| 网格 | 拿锁等待 p50 / p99 / 最大（ms） | 取快照 p50 / p99（ms） | 吞吐量 基线 / 出帧（MB/s） |
+|---|---|---|---|
+| 200x50 | 0.000 / 0.17–16.9 / 0.28–38.6 | 0.02–0.03 / 0.07–0.48 | 19–85 / 36–113 |
+| 400x120 | 0.000–0.002 / 0.19–20.1 / 0.37–65.6 | 0.05–0.08 / 0.27–1.04 | 18–125 / 28–108 |
+
+- 噪声太大，不能下结论：同一场景，负载低一些的那一轮 p99 只有 0.17–0.19 ms，最大 0.3–0.4 ms。
+- 【推断】几十毫秒的等待更像是 PTY 线程持锁时被调度器挤下 CPU：按一次最多解析 64 KB 算，即使只有 32 MB/s 也只持锁约 2 ms。要在安静的机器上重跑确认，或者在 kelp-term 里记录每次持锁的时长（那是 kelp-term 的代码）。
+- 出帧这一轮的吞吐量没有比基线低（两轮都在噪声里），主线程每秒取 120 次快照没有明显拖慢解析。
+- 【实测】同一天 17:32 负载降到 8–9（10 核）时重跑 3 轮：拿锁等待 p99 0.05–0.09 ms，最大 0.07–0.85 ms；取快照 p99 0.04–0.10 ms；吞吐量 145–172 MB/s，出帧一轮和基线持平。负载 8 仍不算空闲，但和负载 20–40 时（p99 到 20 ms、最大 65 ms）比，几十毫秒的等待基本消失，【推断】主要是持锁时被挤下 CPU。kelp-aa 在 kelp-term 加了 `lock-stats` feature（每次持锁的墙钟时间和线程 CPU 时间），进 main 后接到这个 bench 里，可以直接区分。
 
 ## 10. 不依赖接口、可以先动手的部分
 

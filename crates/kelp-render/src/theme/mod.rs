@@ -239,6 +239,67 @@ pub(crate) fn readable(fg: Rgb, bg: Rgb, min: f32) -> Rgb {
         })
 }
 
+/// `ContrastRamp` 每个方向的采样步数
+const RAMP_STEPS: usize = 128;
+
+/// minimum_contrast 的查表版本：一个前景色往白、往黑混合时的颜色和亮度，各采样 `RAMP_STEPS` 步。
+/// 对固定的前景色，调整结果只取决于背景的亮度；混合时亮度单调变化，所以"达标"的采样点在表里是
+/// 一段后缀，可以二分。比 [`readable`] 每次十几轮"混合 + 算亮度"便宜得多（每格背景都不同、
+/// 全部不达标时，48000 格从约 4.2 ms 降下来，见设计文档 §5.3）。结果按步长向上取整，比最小调整
+/// 略多一点（每个通道最多差 2 级），但一定达标。规则和 `readable` 一样
+pub(crate) struct ContrastRamp {
+    pub fg: Rgb,
+    lf: f32,
+    /// [往白, 往黑]：第 k 项是混合 k / RAMP_STEPS 后的 (亮度, 颜色)
+    toward: [Box<[(f32, Rgb)]>; 2],
+}
+
+impl ContrastRamp {
+    pub fn new(fg: Rgb) -> ContrastRamp {
+        let ramp = |t: Rgb| -> Box<[(f32, Rgb)]> {
+            (0..=RAMP_STEPS)
+                .map(|k| {
+                    let w = k as f32 / RAMP_STEPS as f32;
+                    let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * w).round() as u8;
+                    let c = Rgb::new(m(fg.r, t.r), m(fg.g, t.g), m(fg.b, t.b));
+                    (luminance_f32(c), c)
+                })
+                .collect()
+        };
+        ContrastRamp {
+            fg,
+            lf: luminance_f32(fg),
+            toward: [ramp(Rgb::new(255, 255, 255)), ramp(Rgb::new(0, 0, 0))],
+        }
+    }
+
+    /// 背景亮度是 `lb` 时，对比度至少 `min` 的前景色
+    pub fn readable(&self, lb: f32, min: f32) -> Rgb {
+        let ok = |l: f32| l.max(lb) + 0.05 >= min * (l.min(lb) + 0.05);
+        if ok(self.lf) {
+            return self.fg;
+        }
+        // 先往离背景更远的方向（前景比背景亮就往白），到头不够再试另一边
+        let order = if self.lf >= lb { [0, 1] } else { [1, 0] };
+        for d in order {
+            let t = &self.toward[d];
+            if ok(t[RAMP_STEPS].0) {
+                // 达标的是一段后缀：往远离背景的方向对比度单调变大；往另一边先变小、
+                // 越过背景亮度以后再变大
+                let k = t.partition_point(|&(l, _)| !ok(l));
+                return t[k].1;
+            }
+        }
+        let ratio = |l: f32| (l.max(lb) + 0.05) / (l.min(lb) + 0.05);
+        let (white, black) = (self.toward[0][RAMP_STEPS], self.toward[1][RAMP_STEPS]);
+        if ratio(white.0) >= ratio(black.0) {
+            white.1
+        } else {
+            black.1
+        }
+    }
+}
+
 impl Theme {
     /// 解析主题文件，合并 `config.toml` 的 `[colors]` 覆盖项，再推导 `[ui]` 缺的颜色。
     ///
@@ -746,6 +807,44 @@ overlay_text = "#cdd6f4"
         let (t, _) = Theme::from_toml(&src, &none()).unwrap();
         let r = contrast(rgb_of(t.ui.text), rgb_of(t.ui.tab_active_bg));
         assert!(r >= 4.5, "text 在活动 tab 上对比度 {r:.2}");
+    }
+
+    /// 查表版本（ContrastRamp）和逐次计算的 readable 一致：一样达标，最多多调一点点；
+    /// 两边都调不到时取同一端
+    #[test]
+    fn contrast_ramp_matches_readable() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for i in 0..20_000 {
+            let (a, b) = (next(), next());
+            let fg = Rgb::new(a as u8, (a >> 8) as u8, (a >> 16) as u8);
+            // 一半背景取接近前景的颜色，才会经常不达标
+            let bg = if i % 2 == 0 {
+                Rgb::new(b as u8, (b >> 8) as u8, (b >> 16) as u8)
+            } else {
+                let j = |c: u8, k: u64| c.saturating_add((k % 9) as u8).saturating_sub(4);
+                Rgb::new(j(fg.r, b), j(fg.g, b >> 8), j(fg.b, b >> 16))
+            };
+            let min = [1.1f32, 1.5, 3.0, 4.5, 21.0][(b >> 32) as usize % 5];
+            let exact = readable(fg, bg, min);
+            let fast = ContrastRamp::new(fg).readable(luminance_f32(bg), min);
+            let ctx = format!("fg {fg:?} bg {bg:?} min {min}: exact {exact:?} fast {fast:?}");
+            if contrast(exact, bg) >= min as f64 - 1e-6 {
+                assert!(contrast(fast, bg) >= min as f64 - 1e-4, "{ctx}");
+                let d = |x: u8, y: u8| x.abs_diff(y);
+                assert!(
+                    d(exact.r, fast.r) <= 3 && d(exact.g, fast.g) <= 3 && d(exact.b, fast.b) <= 3,
+                    "{ctx}"
+                );
+            } else {
+                assert_eq!(fast, exact, "{ctx}");
+            }
+        }
     }
 
     /// minimum_contrast 的调整：只调到刚好达标，方向是离背景更远的那一边，不直接换成黑白

@@ -105,7 +105,7 @@ fn renderer_threads_are_idle_once_everything_is_drawn() {
     std::thread::sleep(Duration::from_secs(1));
     let used = cpu_time() - t0;
     assert!(
-        used < Duration::from_millis(20),
+        used < Duration::from_millis(3),
         "空闲 1 秒用了 {used:?} CPU"
     );
 }
