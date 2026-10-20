@@ -316,6 +316,14 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 故意写一个语法错误保存：弹出提示，说保留了之前的设置，窗口里的东西都不变；改回去保存后正常；
    - 同一个问题连续保存几次，只提示一次；
    - 在应用菜单点 Reload configuration、或者按 ⌘⇧,，都会重读；有问题时每次手动重载都提示。
+   - 改 `[font] family`（比如改成 "Monaco"）保存，字体马上换，tab 标题的字号和位置正常；改成一个没装的字体，提示 "Font not found: …, using Menlo"。
+9. 主题和外观：
+   - 不写 `theme`（默认跟随系统）：系统设成浅色时启动，第一帧就是 Kelp Light，不先闪一下深色；在系统设置里切换浅色、深色，终端、tab 栏、红绿灯一起变；
+   - 写 `theme = "Kelp Light"` 保存：马上变成浅色，红绿灯也是浅色样式；这时切换系统外观，Kelp 不跟着变；删掉这一行保存，又跟随系统；
+   - 写 `theme = "No Such Theme"`：提示 "theme `No Such Theme` was not found; using …"，其他设置照常生效；
+   - 在 `~/.config/kelp/themes/` 里放一个 `mine.toml`，配置写 `theme = "mine"`，再改 `mine.toml` 的 `background` 保存：不用动 config.toml，颜色马上变；
+   - 写 `[colors.terminal] background = "#000000"` 保存：背景变黑，tab 栏的颜色跟着推导；
+   - （等内核实现了 mode 2031 和 997 再验；【事实】现在的 alacritty 后端还没有）在终端里跑 `printf '\e[?2031h'; cat -v`，然后切换系统外观（跟随系统时）：马上打印出 `^[[?997;1n` 或 `^[[?997;2n`，不用先按键。最后按 Ctrl+C 退出。
 
 ## 8. 主题系统
 
@@ -381,8 +389,8 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | 字符串（固定） | `set_theme(Some(theme.appearance()))`：红绿灯和原生控件跟主题走 | 只在配置重载时 |
 | 表（跟随系统） | `set_theme(None)` | 收到 `WindowEvent::ThemeChanged`，按新的明暗选 `light` 或 `dark` 那一套 |
 
-- **启动**：窗口先隐藏创建（现在就是这样），用 `window.theme()` 读系统当前的明暗，选好主题再交给渲染器，然后显示。这样第一帧就是对的颜色。
-  - 【待验证】macOS 上隐藏的窗口 `window.theme()` 能不能读到值。读不到就先按深色处理，等 `ThemeChanged` 到了再换。
+- **启动**：窗口先隐藏创建（现在就是这样），用 `window.theme()` 读系统当前的明暗，选好主题再交给渲染器，然后显示。这样第一帧就是对的颜色。实现是 `App::select_theme`，启动、重载、`ThemeChanged` 共用。
+  - 【待验证】macOS 上隐藏的窗口 `window.theme()` 能不能读到值。读不到（None）时按深色处理，等 `ThemeChanged` 到了再换。手动验证见 §7 第 9 项。
 - **从固定改成跟随**（热重载时）：先 `set_theme(None)`，再用 `window.theme()` 读一次当前值（§2.6）。
 - **切换时做的事**，集中在 `App::apply_theme`。现在的 `set_theme` 就是它的雏形，已经有 `#[expect(dead_code)]`：
   1. `renderer.set_theme(theme)`；
@@ -481,9 +489,11 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 
   | 变了什么 | 做什么 |
   |---|---|
-  | `font` 的 family、fallback、size、cell_height | `renderer.set_font(FontConfig)`（kelp-31 178b359），然后用 `grid_size_for(chrome.grid)` 重算网格，再调 `grid_changed` |
-  | 主题（选择、覆盖项、主题文件的内容） | 重新解析主题，和当前的 `Theme` 不同时调 `apply_theme`（§8.4） |
-  | `minimum_contrast`、`bold_is_bright` | 调对应的 setter |
+  | `font` 的 family、fallback | `renderer.set_font(FontConfig)`（已接上），成功后重建 `tab_ui`、`status_ui` 两个 UiList（按建的时候的字体度量排版，不重建的话下一帧还会按旧字体的尺寸画一次），用 `grid_size_for(chrome.grid)` 重算网格。失败时渲染器保持原样，报 "font: …; keeping the previous font"，并把配置里这两项改回渲染器在用的，下次重载会再试。新字体装不上时照启动时的规则报问题 |
+  | `font.size` | 和 Cmd+=/- 一样走 `set_font_size`，每轮事件最多生效一次 |
+  | `cell_height` | 渲染端还没有接口，提示 "not used yet" |
+  | 主题（选择、覆盖项、主题文件的内容） | **每次重载都重新选**，和当前的 `Theme` 不同时调 `apply_theme`（§8.4），相同时什么也不做 |
+  | `minimum_contrast`、`bold_is_bright` | 渲染端的 setter 还没有，提示 "not used yet" |
   | `tab_position`、`sidebar_width` | `relayout` |
   | 都没变 | 什么也不做 |
 
@@ -497,7 +507,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   - 报问题沿用 kelp-aa 现有的窗口提示（`report_config_problems`）。问题列表和上次一样时不再提示，免得每保存一次就弹一次。顶部的浮层和 "Open config file" 按钮（theming §10.1）以后再做。
 - **菜单**：在应用菜单里加 "Reload configuration"（⌘⇧,，和 Ghostty 一样）。【实测】（进程内合成 NSEvent）key equivalent 要写成 Shift 之后的字符 `<` 加 Cmd+Shift；写 `,` 加 Shift 匹配不上，和 Cmd+Shift+[ 要写 `{` 是同一回事。真实键盘上的表现放进手动验证。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
 - 只看关心的文件：目录里别的文件（Kelp 自己写的会话记录、编辑器的交换文件）变了不触发。【限制】启动时配置目录还不存在、之后才建的，盯不到，要用菜单重载一次或者重启。
-- 在 `set_font` 接上之前，改字体族、回退列表时提示 "apply after Kelp restarts"；改字号马上生效。`cell_height`、`theme`、`[colors]`、`[text]` 还没接到渲染端，启动时也没用上，所以提示 "not used yet"，不说"重启后生效"。`[window]` 改了马上重新划分窗口。
+- 字体族、回退列表、字号、主题、`[colors]`、`[window]` 改了都马上生效。`cell_height`、`[text]` 还没接到渲染端，启动时也没用上，所以提示 "not used yet"，不说"重启后生效"。
 - 【待验证】Kelp 自己会不会触发重载：Kelp 从不写配置文件，只有 `kelp import --write` 会写，那时触发一次重载正好。
 
 ### 9.3 配置导入（`kelp import`）

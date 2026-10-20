@@ -155,6 +155,14 @@ impl Pane {
         &self.core
     }
 
+    /// 换调色板（主题或明暗变了）。内核可能因此产生应答（开了 mode 2031 时的 997 通知），
+    /// 应答是在主线程上产生的，放锁之后让 PTY 线程马上写出去，不等子进程下一次输出
+    /// （`TerminalCore::set_palette` 的文档，kelp-shell.md §8.4）。
+    pub fn set_palette(&self, palette: &kelp_core::Palette) {
+        self.core.lock().set_palette(palette);
+        self.send(PtyMsg::FlushReplies);
+    }
+
     /// 按键交给内核编码，有输出就写进 PTY。返回内核是否产生了输出。
     pub fn key(&self, event: &KeyEvent) -> bool {
         self.encode(|core, out| core.encode_key(event, out))
@@ -803,6 +811,20 @@ mod tests {
         let expected = format!("{MAX_ROWS} {MAX_COLS}");
         assert!(
             run.output().contains(&expected),
+            "output: {:?}",
+            run.output()
+        );
+    }
+
+    /// 换调色板产生的应答马上送到子进程：子进程在等输入、自己不输出，不发 FlushReplies 的话
+    /// 应答要等到它下一次输出才写，这里就永远等不到。
+    #[test]
+    fn palette_replies_reach_the_child_right_away() {
+        let run = spawn("read line; printf 'got:%s' \"$line\"");
+        run.pane.set_palette(&kelp_core::Palette::xterm());
+        wait_exit(&run.notes);
+        assert!(
+            run.output().contains("got:palette-set"),
             "output: {:?}",
             run.output()
         );

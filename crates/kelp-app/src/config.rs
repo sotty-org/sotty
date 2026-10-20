@@ -192,6 +192,12 @@ fn read(path: &Path, previous: &Config, keep: Keep) -> Result<Loaded, Vec<String
     Ok(loaded)
 }
 
+/// 读一个用户写的文本文件（配置、主题），规则和读配置一样：不超过 1 MiB、UTF-8、只读普通
+/// 文件。文件不存在时是 `Ok(None)`。
+pub fn read_file(path: &Path) -> std::io::Result<Option<String>> {
+    read_capped(path)
+}
+
 /// 文件不存在时是 `Ok(None)`。符号链接照常跟随（dotfiles 管理工具常这样放配置），但打开时
 /// 带 `O_NONBLOCK`、再对 fd 做 fstat：路径是 FIFO 时 open 不会卡住启动，不是普通文件就不读。
 fn read_capped(path: &Path) -> std::io::Result<Option<String>> {
