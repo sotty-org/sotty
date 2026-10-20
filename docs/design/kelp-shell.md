@@ -464,7 +464,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   - `themes/` 目录；
   - `theme` 写成绝对路径时，那个文件所在的目录；
   - 上面的路径是符号链接时（dotfiles 常这样放），还要盯 `canonicalize` 之后真实所在的目录。【推断】FSEvents 按真实路径报事件，改 dotfiles 仓库里的文件时，`~/.config` 那边收不到。
-  - 每次重载之后重新算一遍要盯的路径（主题可能换了）。
+  - 每次重载之后重新算一遍要盯的路径（主题可能换了）。比较新旧路径时，把实际存在的目录也算进去：启动时 `themes/` 还没建，之后才建的，路径一样但存在与否变了，要重新监视。建 `themes/` 目录这个事件本身也会触发重载，所以不用手动重载就能盯上。
 - **去抖 100 ms，在主线程上做**：notify 的回调线程只过滤路径，然后 `proxy.send_event(UserEvent::ConfigChanged)`。app 收到后把 `reload_at` 设成"现在 + 100 ms"，后面再来的事件会把它往后推。到点后在 `about_to_wait` 里重载，用的是和 `agent_wake_at` 一样的 `WaitUntil` 机制，不另开定时线程，也不引入 debouncer crate。
 - **重载的流程**：
   1. 调 `config::load`，再解析主题；
@@ -481,12 +481,14 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   - 比较的是"主题解析的结果"而不是配置里的名字，这样只改了主题文件内容时也能生效。
 - **字号和 Cmd+=/-/0 的关系**：Cmd+=/- 改的是运行时的字号，不写回配置文件。重载时，配置里的 `font.size` 没变就保留用户临时调过的字号；变了就以新配置为准。Reset font size（Cmd+0）回到配置里的值。
 - **出错时**：
-  - 重载时文件有语法错、或者读不出来：**整份保留旧配置**，不退回默认值（WezTerm、Alacritty 的做法，theming §8）。启动时没有旧配置，才用默认值。`config::Loaded` 要多一个字段，区分"整份不可用"和"单项有问题"；
-  - 单项有问题：照常应用其余部分，报问题；
+  - 重载时文件有语法错、或者读不出来：**整份保留旧配置**，不退回默认值（WezTerm、Alacritty 的做法，theming §8）。启动时没有旧配置，才用默认值。`config::reload` 返回 `Reloaded::{Loaded, Empty, Unusable}`；
+  - 文件是 0 字节：当作不可用，保留旧配置。有些编辑器保存时先截断再写，重载正好读在中间就是空文件。自动重载时不提示，等写完的那个事件再读；手动重载时提示 "the file is empty"。真想回到默认值就删掉文件；
+  - 单项有问题：照常应用其余部分，报问题。写了但不能用的项，启动时换成默认值，**重载时保留正在用的值**，问题的结尾分别是 "using the default" 和 "keeping the previous value"。没写的项一律用默认值，删掉一个键就是要默认值；
+  - 提示的正文分两段：先是问题（整份没用上时后面跟一句 "Kelp kept the previous settings."），再是读进来了但还不能马上生效的项（比如 "apply after Kelp restarts"），两段之间空一行，结语不跟在后者后面；
   - 报问题沿用 kelp-aa 现有的窗口提示（`report_config_problems`）。问题列表和上次一样时不再提示，免得每保存一次就弹一次。顶部的浮层和 "Open config file" 按钮（theming §10.1）以后再做。
 - **菜单**：在应用菜单里加 "Reload configuration"（⌘⇧,，和 Ghostty 一样）。【实测】（进程内合成 NSEvent）key equivalent 要写成 Shift 之后的字符 `<` 加 Cmd+Shift；写 `,` 加 Shift 匹配不上，和 Cmd+Shift+[ 要写 `{` 是同一回事。真实键盘上的表现放进手动验证。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
 - 只看关心的文件：目录里别的文件（Kelp 自己写的会话记录、编辑器的交换文件）变了不触发。【限制】启动时配置目录还不存在、之后才建的，盯不到，要用菜单重载一次或者重启。
-- 在 `set_font` 进 main 之前，改字体族、回退列表、行高时，提示 "apply after Kelp restarts"；改字号马上生效。
+- 在 `set_font` 接上之前，改字体族、回退列表时提示 "apply after Kelp restarts"；改字号马上生效。`cell_height`、`theme`、`[colors]`、`[text]` 还没接到渲染端，启动时也没用上，所以提示 "not used yet"，不说"重启后生效"。`[window]` 改了马上重新划分窗口。
 - 【待验证】Kelp 自己会不会触发重载：Kelp 从不写配置文件，只有 `kelp import --write` 会写，那时触发一次重载正好。
 
 ### 9.3 配置导入（`kelp import`）

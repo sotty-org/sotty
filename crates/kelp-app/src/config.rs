@@ -2,8 +2,8 @@
 //! 没有这个文件时全用默认值。键和取值见 `docs/design/kelp-shell.md` §9.1。
 //!
 //! 读不出来、不是合法的 TOML 时**不崩溃**：启动时用默认值，重载时保留旧配置（[`reload`]），
-//! 把问题交给调用方显示（日志和窗口上的原生提示）。单项的值类型不对或者超出范围时，只把
-//! 那一项换成默认值，其他项照常生效。
+//! 把问题交给调用方显示（日志和窗口上的原生提示）。单项的值类型不对或者超出范围时，只换掉
+//! 那一项（启动时换成默认值，重载时保留旧值），其他项照常生效。
 //!
 //! 热重载时 app 再读一次，比较新旧 [`Config`]，只重建变了的部分（字体变了重建字形缓存，
 //! 主题变了换调色板）。所以这里只做"文件 → 值"，不碰窗口和渲染器，值本身可比较。
@@ -145,19 +145,36 @@ fn path_from(
 
 /// 读 `path`。文件不存在不算问题。整份不可用时用默认值。
 pub fn load(path: &Path) -> Loaded {
-    read(path).unwrap_or_else(|problems| Loaded {
+    read(path, &Config::default(), USE_DEFAULT).unwrap_or_else(|problems| Loaded {
         config: Config::default(),
         problems,
     })
 }
 
-/// 热重载用：整份不可用（读不出来、语法错）时返回 `Err`，调用方保留旧配置，只显示问题。
-/// 文件被删了不算错，回到默认值：用户删配置就是想要默认值。
-pub fn reload(path: &Path) -> Result<Loaded, Vec<String>> {
-    read(path)
+/// 重读的结果。
+#[derive(Debug, PartialEq)]
+pub enum Reloaded {
+    Loaded(Loaded),
+    /// 文件是空的（0 字节）。有些编辑器保存时先截断再写，正好读在中间就是空的，所以当作
+    /// 不可用：保留旧配置，等写完的那个事件再重读。
+    Empty,
+    /// 整份不可用（读不出来、语法错）：保留旧配置，只显示问题。
+    Unusable(Vec<String>),
 }
 
-fn read(path: &Path) -> Result<Loaded, Vec<String>> {
+/// 热重载用。`previous` 是正在用的配置：单项写错时保留它的值，而不是换成默认值。
+/// 文件被删了不算错，回到默认值：用户删配置就是想要默认值。
+pub fn reload(path: &Path, previous: &Config) -> Reloaded {
+    match read_capped(path) {
+        Ok(Some(text)) if text.is_empty() => Reloaded::Empty,
+        _ => match read(path, previous, KEEP_PREVIOUS) {
+            Ok(loaded) => Reloaded::Loaded(loaded),
+            Err(problems) => Reloaded::Unusable(problems),
+        },
+    }
+}
+
+fn read(path: &Path, previous: &Config, keep: Keep) -> Result<Loaded, Vec<String>> {
     let prefix = |problem: String| format!("{}: {problem}", path.display());
     let text = match read_capped(path) {
         Ok(Some(text)) => text,
@@ -169,7 +186,7 @@ fn read(path: &Path) -> Result<Loaded, Vec<String>> {
         }
         Err(err) => return Err(vec![prefix(err.to_string())]),
     };
-    let mut loaded = parse_text(&text)
+    let mut loaded = parse_text(&text, previous, keep)
         .map_err(|problems| problems.into_iter().map(prefix).collect::<Vec<_>>())?;
     loaded.problems = loaded.problems.into_iter().map(prefix).collect();
     Ok(loaded)
@@ -219,26 +236,69 @@ fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     Ok(Some(file))
 }
 
-/// 解析配置文本。语法错误时整份用默认值；单项的值不合理时只换掉那一项。
+/// 单项不能用时怎么办，问题后面接的说明也跟着变。
+#[derive(Clone, Copy, Debug)]
+struct Keep {
+    /// 一项：启动时换成默认值，重载时保留旧值。
+    one: &'static str,
+    /// 整节。
+    all: &'static str,
+}
+
+const USE_DEFAULT: Keep = Keep {
+    one: "using the default",
+    all: "using defaults for it",
+};
+const KEEP_PREVIOUS: Keep = Keep {
+    one: "keeping the previous value",
+    all: "keeping the previous values for it",
+};
+
+/// 解析时攒下的问题，和哪些项不能用（节名，键名；整节不能用时键名为空）。不能用的项
+/// 最后从 `previous` 抄回来。
+struct Report {
+    problems: Vec<String>,
+    bad: Vec<(&'static str, &'static str)>,
+    keep: Keep,
+}
+
+impl Report {
+    /// 记一条问题，这一项用 `previous` 的值。`problem` 不带结尾的说明，这里按 `keep` 补上。
+    fn bad(&mut self, section: &'static str, key: &'static str, problem: String) {
+        let tail = if key.is_empty() {
+            self.keep.all
+        } else {
+            self.keep.one
+        };
+        self.problems.push(format!("{problem}; {tail}"));
+        self.bad.push((section, key));
+    }
+}
+
+/// 解析配置文本（启动时的规则）。语法错误时整份用默认值；单项的值不合理时只换掉那一项。
 #[cfg(test)]
 pub fn parse(text: &str) -> Loaded {
-    parse_text(text).unwrap_or_else(|problems| Loaded {
+    parse_text(text, &Config::default(), USE_DEFAULT).unwrap_or_else(|problems| Loaded {
         config: Config::default(),
         problems,
     })
 }
 
-fn parse_text(text: &str) -> Result<Loaded, Vec<String>> {
-    let table: toml::Table =
-        toml::from_str(text).map_err(|err| vec![format!("{}; using defaults", err.message())])?;
-    let mut problems = unknown_keys(&table);
+/// 没写的项用默认值；写了但不能用的项用 `previous` 的值（启动时它就是默认值）。
+fn parse_text(text: &str, previous: &Config, keep: Keep) -> Result<Loaded, Vec<String>> {
+    let table: toml::Table = toml::from_str(text).map_err(|err| vec![err.message().to_owned()])?;
+    let mut report = Report {
+        problems: unknown_keys(&table),
+        bad: Vec::new(),
+        keep,
+    };
     let mut config = Config::default();
-    let p = &mut problems;
+    let p = &mut report;
 
     let font = Section::new(&table, "font", p);
     if let Some(family) = font.string("family", p) {
         if family.trim().is_empty() {
-            p.push("font.family is empty; using the default".to_owned());
+            p.bad("font", "family", "font.family is empty".to_owned());
         } else {
             config.font.family = family;
         }
@@ -247,21 +307,25 @@ fn parse_text(text: &str) -> Result<Loaded, Vec<String>> {
         if (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&size) {
             config.font.size = size;
         } else {
-            p.push(format!(
-                "font.size {size} is outside {MIN_FONT_SIZE}–{MAX_FONT_SIZE}; using the default"
-            ));
+            p.bad(
+                "font",
+                "size",
+                format!("font.size {size} is outside {MIN_FONT_SIZE}–{MAX_FONT_SIZE}"),
+            );
         }
     }
     if let Some(fallback) = font.strings("fallback", p) {
-        config.font.fallback = fallback_names(fallback, p);
+        config.font.fallback = fallback_names(fallback, &mut p.problems);
     }
     if let Some(height) = font.number("cell_height", p) {
         if (MIN_CELL_HEIGHT..=MAX_CELL_HEIGHT).contains(&height) {
             config.font.cell_height = height;
         } else {
-            p.push(format!(
-                "font.cell_height {height} is outside {MIN_CELL_HEIGHT}–{MAX_CELL_HEIGHT}; using the default"
-            ));
+            p.bad(
+                "font",
+                "cell_height",
+                format!("font.cell_height {height} is outside {MIN_CELL_HEIGHT}–{MAX_CELL_HEIGHT}"),
+            );
         }
     }
 
@@ -272,7 +336,7 @@ fn parse_text(text: &str) -> Result<Loaded, Vec<String>> {
     match table.get("colors") {
         None => {}
         Some(toml::Value::Table(colors)) => config.colors = colors.clone(),
-        Some(_) => p.push("colors should be a table; ignoring it".to_owned()),
+        Some(_) => p.bad("colors", "", "colors should be a table".to_owned()),
     }
 
     let text = Section::new(&table, "text", p);
@@ -280,9 +344,13 @@ fn parse_text(text: &str) -> Result<Loaded, Vec<String>> {
         if (MIN_CONTRAST..=MAX_CONTRAST).contains(&contrast) {
             config.text.minimum_contrast = contrast;
         } else {
-            p.push(format!(
-                "text.minimum_contrast {contrast} is outside {MIN_CONTRAST}–{MAX_CONTRAST}; using the default"
-            ));
+            p.bad(
+                "text",
+                "minimum_contrast",
+                format!(
+                    "text.minimum_contrast {contrast} is outside {MIN_CONTRAST}–{MAX_CONTRAST}"
+                ),
+            );
         }
     }
     if let Some(bright) = text.boolean("bold_is_bright", p) {
@@ -295,18 +363,26 @@ fn parse_text(text: &str) -> Result<Loaded, Vec<String>> {
             "top" => config.window.tab_position = TabPlacement::Top,
             "left" => config.window.tab_position = TabPlacement::Left,
             "right" => config.window.tab_position = TabPlacement::Right,
-            _ => p.push(format!(
-                "window.tab_position should be top, left or right, not `{}`; using the default",
-                key_name(&position)
-            )),
+            _ => p.bad(
+                "window",
+                "tab_position",
+                format!(
+                    "window.tab_position should be top, left or right, not `{}`",
+                    key_name(&position)
+                ),
+            ),
         }
     }
     if let Some(width) = window.number("sidebar_width", p) {
         if !width.is_finite() {
-            p.push("window.sidebar_width is not a number; using the default".to_owned());
+            p.bad(
+                "window",
+                "sidebar_width",
+                "window.sidebar_width is not a number".to_owned(),
+            );
         } else if !(chrome::MIN_SIDEBAR..=chrome::MAX_SIDEBAR).contains(&width) {
             let clamped = width.clamp(chrome::MIN_SIDEBAR, chrome::MAX_SIDEBAR);
-            p.push(format!(
+            p.problems.push(format!(
                 "window.sidebar_width {width} is outside {}–{}; using {clamped}",
                 chrome::MIN_SIDEBAR,
                 chrome::MAX_SIDEBAR
@@ -317,8 +393,49 @@ fn parse_text(text: &str) -> Result<Loaded, Vec<String>> {
         }
     }
 
+    for &(section, key) in &report.bad {
+        restore(&mut config, previous, section, key);
+    }
+    let mut problems = report.problems;
     cap(&mut problems);
     Ok(Loaded { config, problems })
+}
+
+/// 把不能用的一项（或一节）换回 `previous` 的值。
+fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
+    let (c, p) = (config, previous);
+    match (section, key) {
+        ("font", "") => c.font = p.font.clone(),
+        ("font", "family") => c.font.family = p.font.family.clone(),
+        ("font", "size") => c.font.size = p.font.size,
+        ("font", "fallback") => c.font.fallback = p.font.fallback.clone(),
+        ("font", "cell_height") => c.font.cell_height = p.font.cell_height,
+        ("theme", "") => c.theme = p.theme.clone(),
+        // 表写法的一边：之前也是表写法时保留那一边，否则用默认值（已经是了）。
+        ("theme", side) => {
+            if let (
+                ThemeSpec::System { light, dark },
+                ThemeSpec::System {
+                    light: old_light,
+                    dark: old_dark,
+                },
+            ) = (&mut c.theme, &p.theme)
+            {
+                match side {
+                    "light" => light.clone_from(old_light),
+                    _ => dark.clone_from(old_dark),
+                }
+            }
+        }
+        ("colors", _) => c.colors = p.colors.clone(),
+        ("text", "") => c.text = p.text.clone(),
+        ("text", "minimum_contrast") => c.text.minimum_contrast = p.text.minimum_contrast,
+        ("text", "bold_is_bright") => c.text.bold_is_bright = p.text.bold_is_bright,
+        ("window", "") => c.window = p.window.clone(),
+        ("window", "tab_position") => c.window.tab_position = p.window.tab_position,
+        ("window", "sidebar_width") => c.window.sidebar_width = p.window.sidebar_width,
+        _ => debug_assert!(false, "no previous value for {section}.{key}"),
+    }
 }
 
 /// 去掉空名字、过长的名字，最多留 [`MAX_FALLBACK`] 个。
@@ -346,40 +463,43 @@ fn fallback_names(fallback: Vec<String>, problems: &mut Vec<String>) -> Vec<Stri
 }
 
 /// `theme = "名字"` 或 `theme = { light = "…", dark = "…" }`。表里只写一边时，另一边用默认值。
-fn theme_spec(value: Option<&toml::Value>, problems: &mut Vec<String>) -> Option<ThemeSpec> {
-    let name = |value: &toml::Value, key: &str, problems: &mut Vec<String>| match value {
-        toml::Value::String(s) if !s.trim().is_empty() && s.chars().count() <= MAX_NAME_CHARS => {
-            Some(s.clone())
-        }
-        toml::Value::String(s) if s.trim().is_empty() => {
-            problems.push(format!("{key} is empty; using the default"));
-            None
-        }
-        toml::Value::String(_) => {
-            problems.push(format!(
-                "{key} is longer than {MAX_NAME_CHARS} characters; using the default"
-            ));
-            None
-        }
-        _ => {
-            problems.push(format!("{key} should be a string; using the default"));
-            None
-        }
+fn theme_spec(value: Option<&toml::Value>, report: &mut Report) -> Option<ThemeSpec> {
+    let name = |value: &toml::Value, key: &'static str, report: &mut Report| {
+        let path = if key.is_empty() {
+            "theme".to_owned()
+        } else {
+            format!("theme.{key}")
+        };
+        let problem = match value {
+            toml::Value::String(s)
+                if !s.trim().is_empty() && s.chars().count() <= MAX_NAME_CHARS =>
+            {
+                return Some(s.clone());
+            }
+            toml::Value::String(s) if s.trim().is_empty() => format!("{path} is empty"),
+            toml::Value::String(_) => {
+                format!("{path} is longer than {MAX_NAME_CHARS} characters")
+            }
+            _ => format!("{path} should be a string"),
+        };
+        report.bad("theme", key, problem);
+        None
     };
     match value? {
         toml::Value::Table(sides) => {
-            let side = |key: &str, default: &str, problems: &mut Vec<String>| {
+            let mut side = |key: &'static str, default: &str| {
                 sides
                     .get(key)
-                    .and_then(|v| name(v, &format!("theme.{key}"), problems))
+                    .and_then(|v| name(v, key, report))
                     .unwrap_or_else(|| default.to_owned())
             };
             Some(ThemeSpec::System {
-                light: side("light", DEFAULT_LIGHT_THEME, problems),
-                dark: side("dark", DEFAULT_DARK_THEME, problems),
+                light: side("light", DEFAULT_LIGHT_THEME),
+                dark: side("dark", DEFAULT_DARK_THEME),
             })
         }
-        value => name(value, "theme", problems).map(ThemeSpec::Fixed),
+        // 固定写法写错了：整个 theme 用 previous 的。
+        value => name(value, "", report).map(ThemeSpec::Fixed),
     }
 }
 
@@ -391,12 +511,12 @@ struct Section<'a> {
 }
 
 impl<'a> Section<'a> {
-    fn new(root: &'a toml::Table, name: &'static str, problems: &mut Vec<String>) -> Self {
+    fn new(root: &'a toml::Table, name: &'static str, report: &mut Report) -> Self {
         let table = match root.get(name) {
             None => None,
             Some(toml::Value::Table(table)) => Some(table),
             Some(_) => {
-                problems.push(format!("{name} should be a table; using defaults for it"));
+                report.bad(name, "", format!("{name} should be a table"));
                 None
             }
         };
@@ -407,53 +527,58 @@ impl<'a> Section<'a> {
         self.table?.get(key)
     }
 
-    fn wrong_type(&self, key: &str, what: &str, problems: &mut Vec<String>) {
-        problems.push(format!(
-            "{}.{key} should be {what}; using the default",
-            self.name
-        ));
+    fn wrong_type(&self, key: &'static str, what: &str, report: &mut Report) {
+        report.bad(
+            self.name,
+            key,
+            format!("{}.{key} should be {what}", self.name),
+        );
     }
 
-    fn string(&self, key: &str, problems: &mut Vec<String>) -> Option<String> {
+    fn string(&self, key: &'static str, report: &mut Report) -> Option<String> {
         match self.get(key)? {
             toml::Value::String(s) if s.chars().count() > MAX_NAME_CHARS => {
-                problems.push(format!(
-                    "{}.{key} is longer than {MAX_NAME_CHARS} characters; using the default",
-                    self.name
-                ));
+                report.bad(
+                    self.name,
+                    key,
+                    format!(
+                        "{}.{key} is longer than {MAX_NAME_CHARS} characters",
+                        self.name
+                    ),
+                );
                 None
             }
             toml::Value::String(s) => Some(s.clone()),
             _ => {
-                self.wrong_type(key, "a string", problems);
+                self.wrong_type(key, "a string", report);
                 None
             }
         }
     }
 
     /// 整数和浮点数都收。
-    fn number(&self, key: &str, problems: &mut Vec<String>) -> Option<f32> {
+    fn number(&self, key: &'static str, report: &mut Report) -> Option<f32> {
         match self.get(key)? {
             toml::Value::Integer(n) => Some(*n as f32),
             toml::Value::Float(n) => Some(*n as f32),
             _ => {
-                self.wrong_type(key, "a number", problems);
+                self.wrong_type(key, "a number", report);
                 None
             }
         }
     }
 
-    fn boolean(&self, key: &str, problems: &mut Vec<String>) -> Option<bool> {
+    fn boolean(&self, key: &'static str, report: &mut Report) -> Option<bool> {
         match self.get(key)? {
             toml::Value::Boolean(b) => Some(*b),
             _ => {
-                self.wrong_type(key, "true or false", problems);
+                self.wrong_type(key, "true or false", report);
                 None
             }
         }
     }
 
-    fn strings(&self, key: &str, problems: &mut Vec<String>) -> Option<Vec<String>> {
+    fn strings(&self, key: &'static str, report: &mut Report) -> Option<Vec<String>> {
         let list = match self.get(key)? {
             toml::Value::Array(list) => list
                 .iter()
@@ -462,7 +587,7 @@ impl<'a> Section<'a> {
             _ => None,
         };
         if list.is_none() {
-            self.wrong_type(key, "a list of strings", problems);
+            self.wrong_type(key, "a list of strings", report);
         }
         list
     }
@@ -547,9 +672,8 @@ mod tests {
         let loaded = parse("[font\nfamily = 1");
         assert_eq!(loaded.config, Config::default());
         assert_eq!(loaded.problems.len(), 1, "{:?}", loaded.problems);
-        assert!(loaded.problems[0].ends_with("using defaults"));
         // 重载时整份不可用要报 Err，调用方保留旧配置。
-        assert!(parse_text("[font\nfamily = 1").is_err());
+        assert!(parse_text("[font\nfamily = 1", &Config::default(), KEEP_PREVIOUS).is_err());
     }
 
     /// 类型错只影响那一项：键多了以后，写错一个不能把字体之类的设置全冲掉（kelp-shell §9.1）。
@@ -673,13 +797,75 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.toml");
         std::fs::write(&path, "[font\n").unwrap();
-        let err = reload(&path).unwrap_err();
+        let old = Config::default();
+        let Reloaded::Unusable(err) = reload(&path, &old) else {
+            panic!("syntax error must keep the old config")
+        };
         assert!(err[0].starts_with(&path.display().to_string()), "{err:?}");
         std::fs::write(&path, "[font]\nsize = \"x\"\n").unwrap();
-        assert_eq!(reload(&path).unwrap().problems.len(), 1);
+        let Reloaded::Loaded(loaded) = reload(&path, &old) else {
+            panic!()
+        };
+        assert_eq!(loaded.problems.len(), 1);
+        // 编辑器先截断再写，读在中间：当作不可用，不退回默认值
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(reload(&path, &old), Reloaded::Empty);
         // 删掉配置文件就是要默认值
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(reload(&path).unwrap().config, Config::default());
+        let Reloaded::Loaded(loaded) = reload(&path, &old) else {
+            panic!()
+        };
+        assert_eq!(loaded.config, Config::default());
+    }
+
+    /// 重载时写错的项保留正在用的值；没写的项回到默认值；说明也跟着变。
+    #[test]
+    fn reload_keeps_the_previous_value_of_a_bad_key() {
+        let mut old = Config::default();
+        old.font.size = 16.0;
+        old.font.family = "Iosevka".into();
+        old.window.tab_position = TabPlacement::Left;
+        old.theme = ThemeSpec::System {
+            light: "Nord Light".into(),
+            dark: "Nord".into(),
+        };
+        old.text.bold_is_bright = true;
+        let loaded = parse_text(
+            "theme = { light = 1, dark = \"Dracula\" }\ntext = 3\n\
+             [font]\nsize = \"big\"\n[window]\ntab_position = \"bottom\"\n",
+            &old,
+            KEEP_PREVIOUS,
+        )
+        .unwrap();
+        let c = &loaded.config;
+        assert_eq!(c.font.size, 16.0, "bad: keeps the old value");
+        assert_eq!(c.font.family, "Menlo", "absent: back to the default");
+        assert_eq!(c.window.tab_position, TabPlacement::Left);
+        assert_eq!(
+            c.theme,
+            ThemeSpec::System {
+                light: "Nord Light".into(),
+                dark: "Dracula".into()
+            }
+        );
+        assert!(
+            c.text.bold_is_bright,
+            "a bad section keeps all its old values"
+        );
+        assert_eq!(loaded.problems.len(), 4, "{:?}", loaded.problems);
+        assert!(
+            loaded
+                .problems
+                .iter()
+                .all(|p| p.ends_with("keeping the previous value")
+                    || p.ends_with("keeping the previous values for it")),
+            "{:?}",
+            loaded.problems
+        );
+        // 启动时同样的错换成默认值
+        let fresh = parse("[font]\nsize = \"big\"\n");
+        assert_eq!(fresh.config.font.size, 13.0);
+        assert!(fresh.problems[0].ends_with("using the default"));
     }
 
     #[test]

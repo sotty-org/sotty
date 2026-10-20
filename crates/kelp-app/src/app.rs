@@ -770,26 +770,40 @@ impl App {
         let Some(path) = config::default_path() else {
             return;
         };
-        let (mut problems, closing) = match config::reload(&path) {
-            Err(problems) => (problems, "Kelp kept the previous settings."),
-            Ok(loaded) => {
+        let mut notes = Vec::new();
+        // 每条问题自己说了那一项怎么处理的（默认值还是旧值），只有整份没用上时才另加一句。
+        let (mut problems, closing) = match config::reload(&path, &self.config) {
+            // 多半是编辑器先截断再写，读在了中间：等写完的那个事件。
+            config::Reloaded::Empty if !manual => {
+                debug!("config file is empty; keeping the previous settings");
+                return;
+            }
+            config::Reloaded::Empty => (
+                vec![format!("{}: the file is empty", path.display())],
+                Some(KEPT_PREVIOUS),
+            ),
+            config::Reloaded::Unusable(problems) => (problems, Some(KEPT_PREVIOUS)),
+            config::Reloaded::Loaded(loaded) => {
                 let changes = reload::Changes::between(&self.config, &loaded.config);
                 self.config = loaded.config;
-                let mut problems = loaded.problems;
-                problems.extend(self.apply_config(&changes));
-                (problems, "Kelp used the default value for each of these.")
+                notes = self.apply_config(&changes);
+                (loaded.problems, None)
             }
         };
         config::cap(&mut problems);
-        for problem in &problems {
+        for problem in problems.iter().chain(&notes) {
             warn!("config: {}", crate::sanitize::clean(problem, 300));
         }
-        if reload::should_report(&problems, &self.reported_problems, manual)
+        let shown: Vec<String> = problems.iter().chain(&notes).cloned().collect();
+        if reload::should_report(&shown, &self.reported_problems, manual)
             && let Some(w) = &self.window
         {
-            show_notice(&w.window, &config_problem_detail(&problems, closing));
+            show_notice(
+                &w.window,
+                &config_problem_detail(&problems, closing, &notes),
+            );
         }
-        self.reported_problems = problems;
+        self.reported_problems = shown;
         self.watch_config();
     }
 
@@ -802,10 +816,17 @@ impl App {
         }
         // 换字体族要等渲染端的 set_font（kelp-shell.md §9.2）。
         if changes.font_face {
-            notes.push(
-                "Font family, fallback and cell height changes apply after Kelp restarts"
-                    .to_owned(),
-            );
+            notes.push("Font family and fallback changes apply after Kelp restarts".to_owned());
+        }
+        // 下面这些还没接到渲染端，启动时也没用上，所以不能说"重启后生效"。
+        if changes.cell_height {
+            notes.push("font.cell_height is not used yet".to_owned());
+        }
+        if changes.theme {
+            notes.push("theme and colors are not used yet".to_owned());
+        }
+        if changes.text {
+            notes.push("text.minimum_contrast and text.bold_is_bright are not used yet".to_owned());
         }
         // tab_position、sidebar_width 变了要重新划分窗口。
         self.relayout_if_changed();
@@ -1196,7 +1217,10 @@ impl App {
         if problems.is_empty() {
             return;
         }
-        show_notice(window, &config_problem_detail(&problems, STARTUP_CLOSING));
+        show_notice(
+            window,
+            &config_problem_detail(&problems, Some(STARTUP_CLOSING), &[]),
+        );
     }
 
     /// 按现在的指针位置、tab 布局和各 tab 的 bypass 标记设置原生 tooltip。每轮事件之后都调
@@ -1898,7 +1922,9 @@ fn font_problems(missing: &[String], family: &str) -> Vec<String> {
 }
 
 /// 提示框里的说明：最多列 [`MAX_SHOWN_PROBLEMS`] 条，每条清理过（里面可能引用了文件内容）。
-fn config_problem_detail(problems: &[String], closing: &str) -> String {
+/// 提示的正文：问题，`closing` 说明这些问题整体怎么处理的；`notes` 是读进来了但还不能
+/// 马上生效的项，单独一段，不跟在 `closing` 后面。
+fn config_problem_detail(problems: &[String], closing: Option<&str>, notes: &[String]) -> String {
     let mut lines: Vec<String> = problems
         .iter()
         .take(MAX_SHOWN_PROBLEMS)
@@ -1907,12 +1933,21 @@ fn config_problem_detail(problems: &[String], closing: &str) -> String {
     if problems.len() > MAX_SHOWN_PROBLEMS {
         lines.push(format!("and {} more", problems.len() - MAX_SHOWN_PROBLEMS));
     }
-    lines.push(String::new());
-    lines.push(closing.to_owned());
+    if let Some(closing) = closing.filter(|_| !problems.is_empty()) {
+        lines.push(String::new());
+        lines.push(closing.to_owned());
+    }
+    if !notes.is_empty() {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.extend(notes.iter().cloned());
+    }
     lines.join("\n")
 }
 
 const STARTUP_CLOSING: &str = "Kelp started with defaults where a setting could not be used.";
+const KEPT_PREVIOUS: &str = "Kelp kept the previous settings.";
 
 /// 在窗口上挂一个不阻塞的原生提示，说明哪些配置没能用上。
 fn show_notice(window: &Window, detail: &str) {
@@ -2515,12 +2550,26 @@ mod tests {
     #[test]
     fn config_problems_are_listed_cleaned_and_capped() {
         let problems: Vec<String> = (0..10).map(|i| format!("problem {i}\u{202E}")).collect();
-        let detail = config_problem_detail(&problems, STARTUP_CLOSING);
+        let detail = config_problem_detail(&problems, Some(STARTUP_CLOSING), &[]);
         assert!(detail.starts_with("problem 0\nproblem 1\n"), "{detail}");
         assert!(!detail.contains('\u{202E}'));
         assert!(!detail.contains("problem 8"));
         assert!(detail.contains("and 2 more"));
         assert!(detail.ends_with(STARTUP_CLOSING));
+    }
+
+    /// 还不能马上生效的项单独一段，不跟在"用了默认值"之类的结语后面。
+    #[test]
+    fn notes_are_a_separate_paragraph() {
+        let notes = ["theme and colors are not used yet".to_owned()];
+        let detail = config_problem_detail(&["bad".into()], Some(KEPT_PREVIOUS), &notes);
+        assert_eq!(detail, format!("bad\n\n{KEPT_PREVIOUS}\n\n{}", notes[0]));
+        // 只有说明、没有问题：不出现结语，也不以空行开头。
+        assert_eq!(
+            config_problem_detail(&[], Some(KEPT_PREVIOUS), &notes),
+            notes[0]
+        );
+        assert_eq!(config_problem_detail(&["bad".into()], None, &[]), "bad");
     }
 
     /// 配置里写了没装的字体：主字体说明改用了 Menlo，回退列表里的说明跳过了。
@@ -2543,7 +2592,11 @@ mod tests {
         );
         assert!(startup_problems(Vec::new(), &[], "Menlo").is_empty());
         // 只缺字体时也有内容可显示。
-        let detail = config_problem_detail(&font_problems(&missing[1..], "Menlo"), STARTUP_CLOSING);
+        let detail = config_problem_detail(
+            &font_problems(&missing[1..], "Menlo"),
+            Some(STARTUP_CLOSING),
+            &[],
+        );
         assert!(
             detail.starts_with("Fallback font not found: No Such Symbols"),
             "{detail}"
