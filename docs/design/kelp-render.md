@@ -15,55 +15,57 @@
 
 ```
 crates/kelp-render/src/
-├── lib.rs              对外 API：GpuContext、Renderer、PaneView、RenderConfig、FrameOutcome
+├── lib.rs              对外 API 的重新导出
+├── renderer.rs         对 app 的入口：Renderer、Frame、surface（configure、acquire 重试、Occluded / Timeout）、
+│                       离屏渲染和读回、next_wakeup、设备丢失时跳帧（§7）
 ├── gpu/
-│   ├── context.rs      Instance / Adapter / Device / Queue，多窗口共享（Arc）
-│   ├── surface.rs      surface 配置、resize、acquire（处理 Occluded / Outdated / Lost / Timeout）
-│   └── offscreen.rs    离屏渲染 + 读回 PNG（测试、截图和压测用，feature = "offscreen"）
+│   ├── mod.rs          GpuContext（实例、设备、队列，多窗口共享）、错误策略和 GpuHealth（§7.2）
+│   └── layer.rs        CAMetalLayer：contentsGravity、colorspace、改尺寸时同步上屏（§7.2）
 ├── font/
-│   ├── mod.rs          FontBackend trait、FaceId、Style、RasterRequest / RasterOutput
-│   ├── metrics.rs      CellMetrics（cell 尺寸、基线、下划线和删除线位置、框线粗细）
-│   └── coretext.rs     macOS 后端：字体发现、回退、光栅化（cfg(target_os = "macos")）。目前唯一的后端，见 §3.5
-├── sprite/
-│   ├── mod.rs          程序化字形的入口：码点 → 是否走 sprite
-│   ├── box_drawing.rs  U+2500–257F 框线
-│   ├── block.rs        U+2580–259F 块元素
-│   ├── braille.rs      U+2800–28FF 盲文
+│   ├── mod.rs          FontBackend trait、Style、RasterOutput
+│   ├── metrics.rs      CellMetrics（cell 尺寸、基线、下划线和删除线位置）
+│   ├── coretext.rs     macOS 后端：字体发现、回退、光栅化。目前唯一的后端，见 §3.5
+│   ├── constraint.rs   Nerd Font 图标缩放、对齐到 1 格或 2 格（移植自 Ghostty）
+│   └── ui_text.rs      UI 文字（比例字体，CTLine 排版，§7.4）
+├── sprite/             程序化字形（§5.4、§5.7），框线、块元素、盲文、powerline、下划线移植自 Ghostty
+│   ├── mod.rs          码点 → 是否走 sprite
+│   ├── canvas.rs       带余量的 coverage 画布，曲线和斜线用 tiny-skia 抗锯齿
+│   ├── box_drawing.rs  U+2500–257F
+│   ├── block.rs        U+2580–259F
+│   ├── braille.rs      U+2800–28FF
 │   ├── powerline.rs    U+E0B0–E0BF
-│   └── decor.rs        下划线五种样式、删除线、光标形状、占位块
+│   └── underline.rs    下划线五种样式
 ├── atlas/
-│   ├── atlas.rs        多页图集（texture array），etagere 分配，按页 LRU 淘汰
-│   └── upload.rs       字形上传攒批（staging buffer → copy_buffer_to_texture）
+│   ├── mod.rs          多页图集（texture array），按页 LRU 淘汰（§4.3）
+│   └── upload.rs       字形上传攒批（共用暂存图 → staging buffer → copy_buffer_to_texture）
 ├── glyph/
-│   ├── cache.rs        GlyphKey → Slot{Ready | Pending | Empty}，ASCII 快速路径
+│   ├── mod.rs          GlyphKey → 图集位置，同步预算、ASCII 预热（§4）
 │   └── worker.rs       异步光栅化线程池
 ├── grid/
-│   ├── instance.rs     CellInstance（20 B）与分段布局
-│   ├── builder.rs      脏行 → 实例；颜色解析、反显、Dim、选区、光标着色
-│   ├── damage.rs       合并内核 damage 和渲染端自己的 damage（光标、选区、预编辑、字形就绪）
-│   ├── row_map.rs      行槽环形映射（滚动时只建新露出的行）
-│   ├── pipeline.rs     pipeline、bind group、encode
+│   ├── mod.rs          PaneView：快照 → 实例、脏行、行槽环形映射、颜色解析、光标、选区、闪烁（§5）
+│   ├── preedit.rs      IME 预编辑覆盖（§5.8）
 │   └── shader.wgsl
-├── theme.rs            Palette → RGBA；bold-as-bright、Dim、反显策略
-├── preedit.rs          IME 预编辑排版
-└── stats.rs            每帧分阶段计时（沿用原型口径）
-examples/render-bench.rs  压测与截图（移植原型 main.rs 的 bench / show 模式）
+├── image/              内嵌图片（kitty graphics，§5.9）：解码线程、纹理缓存、shader
+├── theme/              主题：颜色、对比度，主题文件（TOML）解析（§7.5）
+└── ui/                 UI 图层：UiList → 实例、shader（§7.4）
+examples/render-bench.rs  离屏压测，口径和原型一致（§8）；bench/run.sh 交错跑，结果在 bench/results/
+examples/window.rs        真实窗口的冒烟测试（手动跑）
 ```
 
 ### 1.1 从 render-proto 移植什么
 
 | 原型文件 | 去向 | 改动 |
 |---|---|---|
-| `renderer.rs` 中的 `Gpu` | `gpu/context.rs` | 基本照搬；`expect` 改成 `Result` |
-| `renderer.rs` 中的 `Renderer`（pipeline、encode） | `grid/pipeline.rs` | 实例从 32 B 压到 20 B；图集改成 texture array；实例缓冲从两段扩成四段（§5.1） |
-| `renderer.rs` 中的 `prepare` / `build_row` | `grid/builder.rs`、`grid/damage.rs` | 加行槽环形映射；颜色解析从适配层挪到渲染端 |
-| `renderer.rs` 中的 `Offscreen` | `gpu/offscreen.rs` | 照搬 |
+| `renderer.rs` 中的 `Gpu` | `gpu/mod.rs` | 基本照搬；`expect` 改成 `Result` |
+| `renderer.rs` 中的 `Renderer`（pipeline、encode） | `renderer.rs` | 实例从 32 B 压到 20 B；图集改成 texture array；实例缓冲从两段扩成四段（§5.1） |
+| `renderer.rs` 中的 `prepare` / `build_row` | `grid/mod.rs` | 加行槽环形映射；颜色解析从适配层挪到渲染端 |
+| `renderer.rs` 中的 `Offscreen` | `renderer.rs`（`new_offscreen`、`read_offscreen`） | 照搬 |
 | `shader.wgsl` | `grid/shader.wgsl` | 采样 texture array；彩色字形改为图集里已经预乘（§3.4）；加行槽映射 |
 | `glyph.rs` 中的 cosmic-text / swash 部分 | 不移植 | macOS 用 CoreText（§3）；非 macOS 后端以后再定（§3.5） |
-| `glyph.rs` 中的图集和缓存 | `atlas/`、`glyph/cache.rs` | 整体清空改为按页淘汰；逐个 `write_texture` 改成攒批 |
+| `glyph.rs` 中的图集和缓存 | `atlas/`、`glyph/mod.rs` | 整体清空改为按页淘汰；逐个 `write_texture` 改成攒批 |
 | `glyph.rs` 中的 `compute_metrics` | `font/metrics.rs` | 补下划线、删除线、框线粗细的度量 |
 | `grid.rs` | 不移植 | 被接口 crate 的快照类型取代；随机内容生成器移到 `examples/render-bench.rs` |
-| `term.rs` 的 `resolve` / `indexed` | `theme.rs` | 颜色解析归渲染端 |
+| `term.rs` 的 `resolve` / `indexed` | `theme/mod.rs` | 颜色解析归渲染端 |
 | `term.rs` 的 `term_to_grid` | alacritty 适配层（归属见 §6.6） | 输出改成接口 crate 的快照，不再解析颜色 |
 | `term.rs` 的 `showcase_ansi` | 测试夹具 | 加上下划线样式、ZWJ emoji、组合字符 |
 | `main.rs` 的 bench / show | `examples/render-bench.rs` 和 `run.sh` | 测量口径不变，保证新旧数字可比 |
@@ -259,7 +261,7 @@ enum Slot {
 3. worker 光栅化完，把 `RasterOutput` 发回，并调用 app 提供的 `waker` 唤醒事件循环（§7.3）。
 4. 下一帧开始时**排空结果**，每帧最多处理 2 ms 或 4 MB：分配图集、写 staging、把 Slot 改成 `Ready`，再把 `rows_pending` 里的行标脏重建。
 
-- worker 数：默认 2。【实测】超过 2 个之后基本不再加速（§3.6 C）。用 `std::sync::mpsc` 或 `crossbeam-channel`，后者【待定】，看是否要多消费者。
+- worker 数：默认 2。【实测】超过 2 个之后基本不再加速（§3.6 C）。任务队列用 `std::sync::mpsc`，多个 worker 共用一个接收端，只在取任务时持锁、光栅化时放开；没有引入 crossbeam。
 - 【推断，按实测单字成本估算】一屏 5000 个新汉字：2 个 worker 摊到每字约 20 µs，约 100 ms 画完，期间大约 12 帧显示占位（120 Hz），主线程每帧不超过 vsync 预算。原型同步方案是一帧 86 ms 的卡顿。
 - 占位用 sprite 实现，和字形走同一个 draw call，没有额外管线。
 
@@ -327,7 +329,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 - 这些码点在 resolve 之前截走，不查字体。CPU 画进 mask 位图，进 mask 图集，和普通字形完全同路径（单 draw call、同一个缓存）。Ghostty 也是这样做的【事实】：`src/font/sprite/draw/{box,block,braille,powerline}.zig`，MIT 许可，可以照着移植成 Rust。
 - 尺寸：位图正好是 `cell_w × cell_h`（宽字符 2 格），没有偏移。线条位置按 `floor` 对齐到像素中心线，保证上下左右相邻 cell 能接上。在行高 1.0 / 1.2 / 1.5 时都要连续（§8 有截图测试）。
 - 粗细：细线 = `box_thickness`（取下划线粗细，至少 1 px），粗线 = 2 倍，双线间隙 = 细线粗细。
-- 圆角（╭╮╯╰）和斜线（╱╲╳）需要抗锯齿：用 `tiny-skia`（本机 registry 已有 0.11.4）画，或手写 SDF。【待定】倾向 tiny-skia，少写代码，只有这几十个字符用到。
+- 圆角（╭╮╯╰）和斜线（╱╲╳）需要抗锯齿：用 `tiny-skia` 画（`sprite/canvas.rs`），powerline 的曲线和 curly 下划线也一样。
 - 配置项 `procedural_glyphs = true`（默认开），关掉后退回字体字形。
 
 ### 5.5 光标
@@ -477,8 +479,6 @@ pub enum FrameOutcome {
     NeedsRedraw(PaneStats),         // 画了，但还有字形在 worker 里，请再请求一帧
 }
 ```
-
-待实现：`set_preedit` / `ime_cursor_area`（§5.8）、`next_wakeup`（光标闪烁和 UI 动画）。
 
 `kelp-render` 只依赖 `wgpu`（它重新导出了 `raw-window-handle`），**不依赖 winit**。UI 已定为混合模式（`docs/design/kelp-core.md` 末尾）：窗口、菜单、通知、无障碍用原生，tab 栏、侧栏、会话面板用 wgpu 自绘，所以 Renderer 提供 §7.4 的 UI 图层。
 
@@ -674,7 +674,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 | 11 | 内存 | 200x50 窗口 | max RSS ≤ 120 MB | 99 MB |
 | 12 | 滚动（P1） | 400x120 `cat` 大文件 | 每帧上传 ≤ 100 KB | 全量 3 MB |
 
-正确性用离屏截图做 golden 测试（`gpu/offscreen.rs` 读回 PNG，带容差比较），首轮由用户看图确认：
+正确性用离屏截图做 golden 测试（`Renderer::read_offscreen` 读回像素，带容差比较），首轮由用户看图确认：
 
 - 中文默认用 PingFang 并且不空白；简体字不混进日文字形。
 - 框线和块元素在行高 1.0 / 1.2 / 1.5 下上下左右都连续；圆角平滑。
@@ -798,7 +798,7 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
 | CoreText 线程安全和 objc2 绑定覆盖 | §3.4 | 已验证（§3.6 C）：可以共享，绑定没标 Send/Sync，用 newtype 包一层。objc2-core-text 0.3.2 已覆盖需要的 API |
 | alpha-only 上下文里的 font smoothing | 影响和原生终端观感是否一致 | 已验证（§3.6 B）：生效。`font_thicken` 默认关 |
 | CoreText 冷字形成本 | 每字 35–40 µs，是 swash 的 2–4 倍 | 异步 worker + 同步预算；验收目标已调整 |
-| macOS 拖动改尺寸抖动 | §7.2 | 还没验证，需要一个真实窗口加人工拖动，放在 `gpu/surface.rs` 写好之后做；必要时参考 Ghostty `renderer/Metal.zig` 的处理 |
+| macOS 拖动改尺寸抖动 | §7.2 | 已改（contentsGravity topLeft、改尺寸后 300 ms 内同步上屏），效果等用户按 §8.2 C 手动确认 |
 | 连字 | 和"一格一字形"冲突 | 第一版不做；以后做行级 run shaping 加 run 级缓存 |
 | kitty graphics 和内嵌块 | AI native 内容 | 以后单独做图层和 pipeline，与网格共享 damage |
 | 输入延迟 | 按键到上屏 | 对比基准已经装好：Ghostty 在 `/Applications/Ghostty.app`（brew），Alacritty 在 `~/.cargo/bin/alacritty`（源码编译，brew 包被禁用）。第一版做完后用同一方法测三者 |
@@ -848,7 +848,7 @@ render-bench lock --mb 256 --cols 400 --rows 120 --font-size 10 --offscreen 4800
 
 ## 10. 不依赖接口、可以先动手的部分
 
-按 orchestrator 的安排，接口 crate 定下来之前，先在 `dev/kelp-render` worktree 里做：
+【已完成，留作记录】文件实际的位置以 §1 为准。按 orchestrator 的安排，接口 crate 定下来之前，先在 `dev/kelp-render` worktree 里做：
 
 1. `font/`：FontBackend trait、CoreText 后端（发现、回退、光栅化），附带 §3.4 的两个实验。
 2. `atlas/`、`glyph/`：多页图集、按页淘汰、攒批上传、异步 worker。
