@@ -149,7 +149,8 @@ pub struct CellMetrics {
     - 系统里没有 Nerd Font 时画缺字方框，`Renderer::nerd_font_missing()` 变成 true，由 app 提示一次 "Install a Nerd Font or set font.fallback"。装了 Nerd Font、只是它也没有这个字时不提示。变成 true 之后不会复位，要等下一次重建字体（`set_font`、改字号、换 scale）；所以 app 用户装上 Nerd Font 后，要换一次字体配置或重启才会消失。
     - 【实测，release】枚举已安装的字体族（本机 207 个）再加载字体要 10–15 ms，放在渲染线程上会卡一帧。所以建字体时就在后台线程（kelp-font-scan）探测并加载好，渲染线程第一次遇到私用区码点时只取结果，约 80 µs。
     - 如果第一次遇到私用区码点时后台还没扫完（建字体后十几毫秒以内），渲染线程会持着字体状态锁等它扫完，最多约 15 ms，只发生一次。【决定，kelp-31】没有改成"先画缺字方框、扫完再重画"：字形缓存会记住方框，扫完还得专门让这些字失效重画；而扫描在建字体时就开始了，实际遇到第一个图标时通常早已扫完。
-  - 非 Mono 版 Nerd Font 的图标比一格宽，会压到下一格。按码点约束宽度的表（Ghostty 有，MIT 许可）等真的看到这个问题再移植。
+  - Nerd Font 图标宽度约束（`font/constraint.rs`，移植 Ghostty `Glyph.zig` 的 `RenderOptions.Constraint`，MIT）：非 Mono 版的图标比一格宽【实测：Maple Mono NF CN 抽 10 个图标全部超出，格宽 16 px 时最宽 31 px】。私用区码点（不含程序化的 powerline）的单格字符，后一格是空格时按 2 格请求字形，否则 1 格；光栅化时按统一的图标约束（放不下就缩小、不满一格就放大到一格，水平按第一格居中、竖直居中）缩放、对齐。
+    - 只移植了算法，没有移植 Ghostty 按码点生成的约束表：那张表是构建时从 Nerd Fonts 的 font-patcher 脚本（要下载后 eval）和 Symbols Nerd Font（OFL）量出来的。所有图标统一用一条约束，和 font-patcher 对大多数图标集的设置一致；个别本该拉伸贴边的图标（例如 powerline extra 的火焰）会按普通图标处理。
 - 缓存两级：
   1. `(cluster 首码点的 script, style) → FaceId`：粗粒度命中，避免每个汉字都调一次 CoreText。
   2. `(GlyphKey) → Resolved`：精确结果。首码点命中 1 级缓存后，要用 `CTFontGetGlyphsForCharacters` 确认这个字体真有这个字，没有再走完整回退。

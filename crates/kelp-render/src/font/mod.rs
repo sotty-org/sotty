@@ -3,6 +3,7 @@
 //! 约定：一个 grapheme cluster 光栅化成一张位图（组合字符、ZWJ emoji 都在后端里排好），
 //! 渲染端只看到"一格（或两格）一个字形"。设计见 `docs/design/kelp-render.md` §2–§3。
 
+pub(crate) mod constraint;
 mod metrics;
 
 #[cfg(target_os = "macos")]
@@ -109,4 +110,9 @@ pub trait FontBackend: Send + Sync + 'static {
     fn resolve(&self, text: &str, style: Style) -> Resolved<Self::Face>;
     /// 把 cluster 光栅化成位图。span 是它占的格数（1 或 2）。
     fn rasterize(&self, text: &str, resolved: &Resolved<Self::Face>, span: u8) -> RasterOutput;
+}
+
+/// Unicode 私用区（Nerd Font 图标、powerline 符号都在这里）
+pub(crate) fn is_private_use(c: char) -> bool {
+    matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF)
 }

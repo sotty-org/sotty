@@ -25,7 +25,10 @@ use objc2_core_text::{
 };
 use unicode_script::{Script, UnicodeScript};
 
-use super::{CellMetrics, FontBackend, FontConfig, GlyphKind, RasterOutput, Resolved, Style};
+use super::constraint::{ConstraintMetrics, GlyphSize, NERD_ICON};
+use super::{
+    CellMetrics, FontBackend, FontConfig, GlyphKind, RasterOutput, Resolved, Style, is_private_use,
+};
 
 /// 合成斜体的错切：x' = x + tan(12°) * y
 const ITALIC_SKEW: CGAffineTransform = CGAffineTransform {
@@ -445,8 +448,15 @@ impl FontBackend for CoreTextFonts {
     fn rasterize(&self, text: &str, resolved: &Resolved<Face>, span: u8) -> RasterOutput {
         let face = &resolved.face.0;
         let span_px = self.metrics.cell_w as f64 * span.max(1) as f64;
+        // Nerd Font 图标：缩放、对齐到 span 格（网格在后一格是空格时给 2，否则 1）
+        let mut chars = text.chars();
+        let icon = matches!((chars.next(), chars.next()), (Some(c), None) if is_private_use(c))
+            && !Arc::ptr_eq(&resolved.face.0, &self.last_resort.0);
         match resolved.kind {
-            GlyphKind::Mask => self.raster_mask(face, text, span_px),
+            GlyphKind::Mask if icon => {
+                self.raster_mask(face, text, span_px, Some(span.clamp(1, 2)))
+            }
+            GlyphKind::Mask => self.raster_mask(face, text, span_px, None),
             GlyphKind::Color => self.raster_color(face, text, span_px),
         }
     }
@@ -462,7 +472,14 @@ fn resolved(face: Face) -> Resolved<Face> {
 }
 
 impl CoreTextFonts {
-    fn raster_mask(&self, face: &FaceInner, text: &str, span_px: f64) -> RasterOutput {
+    /// `constrain`：Nerd Font 图标在几格里约束（见 `constraint.rs`），None 表示照原样画
+    fn raster_mask(
+        &self,
+        face: &FaceInner,
+        text: &str,
+        span_px: f64,
+        constrain: Option<u8>,
+    ) -> RasterOutput {
         let Some(shape) = Shape::new(&face.font, text) else {
             return RasterOutput::default();
         };
@@ -471,7 +488,15 @@ impl CoreTextFonts {
         } else {
             0.0
         };
-        let Some(bx) = PixelBox::around(shape.bounds(&face.font), 1.0 + stroke) else {
+        let bounds = shape.bounds(&face.font);
+        if let Some(width) = constrain
+            && !CGRectIsNull(bounds)
+            && bounds.size.width > 0.0
+            && bounds.size.height > 0.0
+        {
+            return self.raster_constrained(face, &shape, bounds, stroke, width);
+        }
+        let Some(bx) = PixelBox::around(bounds, 1.0 + stroke) else {
             return RasterOutput::default();
         };
         let mut pixels = vec![0u8; bx.w * bx.h];
@@ -522,6 +547,86 @@ impl CoreTextFonts {
                 (pen_x + bx.x0) as i16,
                 (self.metrics.baseline as f64 - bx.y1) as i16,
             ],
+            pixels,
+        }
+    }
+
+    /// 按 [`NERD_ICON`] 把字形缩放、对齐到 `width` 格里再画。坐标先换到"格子左下角为原点、y 向上"，
+    /// 算出约束后的矩形，再用 CTM 把字形映射过去
+    fn raster_constrained(
+        &self,
+        face: &FaceInner,
+        shape: &Shape,
+        b: CGRect,
+        stroke: f64,
+        width: u8,
+    ) -> RasterOutput {
+        let m = self.metrics;
+        let cell_h = m.cell_h as f64;
+        let baseline_from_bottom = cell_h - m.baseline as f64;
+        let glyph = GlyphSize {
+            width: b.size.width,
+            height: b.size.height,
+            x: b.origin.x,
+            y: b.origin.y + baseline_from_bottom,
+        };
+        let metrics = ConstraintMetrics {
+            cell_width: m.cell_w as u32,
+            cell_height: m.cell_h as u32,
+            face_width: m.cell_w as f64,
+            face_height: cell_h,
+            face_y: 0.0,
+        };
+        let c = NERD_ICON.constrain(glyph, metrics, width);
+        let (sx, sy) = (c.width / b.size.width, c.height / b.size.height);
+        let rect = CGRect {
+            origin: CGPoint { x: c.x, y: c.y },
+            size: objc2_core_foundation::CGSize {
+                width: c.width,
+                height: c.height,
+            },
+        };
+        let Some(bx) = PixelBox::around(rect, 1.0 + stroke) else {
+            return RasterOutput::default();
+        };
+        let mut pixels = vec![0u8; bx.w * bx.h];
+        let Some(ctx) = (unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr() as *mut c_void,
+                bx.w,
+                bx.h,
+                8,
+                bx.w,
+                None,
+                CGImageAlphaInfo::Only.0,
+            )
+        }) else {
+            log::warn!("CGBitmapContextCreate 失败: {}x{}", bx.w, bx.h);
+            return RasterOutput::default();
+        };
+        CGContext::set_should_antialias(Some(&ctx), true);
+        CGContext::set_allows_font_smoothing(Some(&ctx), self.thicken);
+        CGContext::set_should_smooth_fonts(Some(&ctx), self.thicken);
+        CGContext::set_gray_fill_color(Some(&ctx), 1.0, 1.0);
+        if face.synthetic_bold {
+            CGContext::set_text_drawing_mode(Some(&ctx), CGTextDrawingMode::FillStroke);
+            CGContext::set_line_width(Some(&ctx), stroke);
+        }
+        // 字形坐标 (gx, gy)（笔位置为原点）→ 位图坐标：
+        // (c.x + (gx - b.x)·sx - bx.x0, c.y + (gy - b.y)·sy - bx.y0)
+        CGContext::translate_ctm(
+            Some(&ctx),
+            c.x - b.origin.x * sx - bx.x0,
+            c.y - b.origin.y * sy - bx.y0,
+        );
+        CGContext::scale_ctm(Some(&ctx), sx, sy);
+        shape.draw(&face.font, &ctx, CGPoint { x: 0.0, y: 0.0 });
+        drop(ctx);
+        RasterOutput {
+            kind: Some(GlyphKind::Mask),
+            width: bx.w as u16,
+            height: bx.h as u16,
+            offset: [bx.x0 as i16, (cell_h - bx.y1) as i16],
             pixels,
         }
     }
@@ -709,11 +814,6 @@ pub(super) fn load_font(name: &str, px: CGFloat) -> Option<CFRetained<CTFont>> {
         .iter()
         .any(|n| n.to_string().eq_ignore_ascii_case(name))
         .then_some(font)
-}
-
-/// Unicode 私用区（Nerd Font 图标、powerline 符号都在这里）
-pub(super) fn is_private_use(c: char) -> bool {
-    matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF)
 }
 
 pub(super) fn utf16_len(text: &str) -> usize {
@@ -986,6 +1086,51 @@ mod tests {
         assert!(!f.nerd_font_missing(), "还没遇到私用区码点");
         assert_eq!(face_of(&f, '\u{f07c}'), "LastResort");
         assert!(f.nerd_font_missing());
+    }
+
+    /// 墨迹的左右边界（相对格子左边，物理像素）
+    fn ink_span(out: &RasterOutput) -> (i32, i32) {
+        let cols: Vec<usize> = (0..out.width as usize)
+            .filter(|&x| {
+                (0..out.height as usize).any(|y| out.pixels[y * out.width as usize + x] > 32)
+            })
+            .collect();
+        let x0 = out.offset[0] as i32;
+        (x0 + cols[0] as i32, x0 + *cols.last().unwrap() as i32 + 1)
+    }
+
+    /// Nerd Font 图标比一格宽时：1 格时缩进格子里，2 格时不缩（后一格是空格，可以占用）
+    #[test]
+    fn wide_private_use_icons_are_constrained_to_their_cells() {
+        // STIX Two Math 在私用区有比一格宽的字形，每台 Mac 都有
+        let f = fonts_with("Menlo", &["STIX Two Math"]);
+        let cw = f.metrics().cell_w as i32;
+        let wide = (0xe000..0xf900)
+            .filter_map(char::from_u32)
+            .find(|&c| {
+                let t = c.to_string();
+                let r = f.resolve(&t, Style::REGULAR);
+                if !r.face.name().starts_with("STIXTwoMath") {
+                    return false;
+                }
+                let (Some(shape), font) = (Shape::new(&r.face.0.font, &t), &r.face.0.font) else {
+                    return false;
+                };
+                let b = shape.bounds(font);
+                b.size.width > 1.3 * cw as f64 && b.size.width < 1.9 * cw as f64
+            })
+            .expect("STIX 里没找到比一格宽、不到两格的私用区字形");
+        let t = wide.to_string();
+        let r = f.resolve(&t, Style::REGULAR);
+        let (l1, r1) = ink_span(&f.rasterize(&t, &r, 1));
+        // 抗锯齿边缘和 CoreText 包围盒的误差容许 1 px
+        assert!(l1 >= -1 && r1 <= cw + 1, "1 格: 墨迹 {l1}..{r1}，格宽 {cw}");
+        let (l2, r2) = ink_span(&f.rasterize(&t, &r, 2));
+        assert!(l2 >= -1 && r2 <= 2 * cw + 1, "2 格: 墨迹 {l2}..{r2}");
+        assert!(r2 - l2 > cw, "2 格时不该缩小: 墨迹宽 {}", r2 - l2);
+        // 普通字符不受影响
+        let (_, out) = raster(&f, "g", Style::REGULAR, 1);
+        assert_eq!(out.offset, raster(&f, "g", Style::REGULAR, 1).1.offset);
     }
 
     #[test]

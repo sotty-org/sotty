@@ -689,7 +689,15 @@ impl PaneView {
                     cell.flags.contains(CellFlags::BOLD),
                     cell.flags.contains(CellFlags::ITALIC),
                 );
-                let span = if cell.flags.contains(CellFlags::WIDE) {
+                // Nerd Font 图标（私用区码点，不含程序化的 powerline）后一格是空格时可以占 2 格，
+                // 否则缩到 1 格（font/constraint.rs）
+                let span = if cell.flags.contains(CellFlags::WIDE)
+                    || (cell.extra == 0
+                        && crate::font::is_private_use(cell.ch)
+                        && !crate::sprite::covers(cell.ch)
+                        && row.cells.get(c + 1).is_some_and(|n| {
+                            n.ch == ' ' && n.extra == 0 && !n.flags.contains(CellFlags::WIDE)
+                        })) {
                     2
                 } else {
                     1
