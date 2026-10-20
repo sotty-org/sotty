@@ -1905,3 +1905,124 @@ fn has_selection_agrees_with_selection_text() {
     t.advance(b"\x1bc", Instant::now());
     agree(&t, "RIS");
 }
+
+/// 取走排队的事件，含 `Damage`。
+fn drain(t: &mut Terminal) -> Vec<TermEvent> {
+    let mut ev = Vec::new();
+    t.drain_events(&mut ev);
+    ev
+}
+
+/// 视口里每一行的文本（去掉行尾空白）。
+fn screen_lines(t: &mut Terminal) -> Vec<String> {
+    let s = snap(t);
+    s.rows
+        .iter()
+        .map(|r| {
+            let line: String = r.cells.iter().map(|c| c.ch).collect();
+            line.trim_end().to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn clear_to_start_keeps_the_cursor_row_on_top() {
+    use kelp_core::{ClearOutcome, Color, SelectionKind};
+    let mut t = term();
+    t.advance(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng", Instant::now());
+    // 图片摆在第 0 行，光标停在 "e" 那一行（第 2 行）的第 1 列，画笔带背景色。
+    replies(
+        &mut t,
+        &format!("\x1b[1;5H{}", apc("a=T,f=32,s=1,v=1,i=7", &[1; 4])),
+    );
+    t.advance(b"\x1b[3;2H\x1b[41m", Instant::now());
+    select(&mut t, (0, 0), (4, 0), SelectionKind::Char);
+    assert_eq!(t.history(), 2);
+    snap(&mut t);
+    drain(&mut t);
+
+    assert_eq!(t.clear_to_start(), ClearOutcome::Cleared);
+    assert_eq!(
+        t.history(),
+        0,
+        "scrollback 清掉，光标行以上的行也不进 scrollback"
+    );
+    assert_eq!(t.cursor_state(), (1, 0, false), "光标行挪到第 0 行，列不变");
+    assert_eq!(t.selection_text(), None);
+    assert!(t.kitty_images().is_empty(), "kitty 图片全删");
+    assert!(drain(&mut t).contains(&TermEvent::Damage));
+    let s = snap(&mut t);
+    assert!(s.damage.full);
+    assert!(s.images.is_empty());
+    assert_eq!(screen_lines(&mut t), ["e", "f", "g", "", ""]);
+    // 底部补的是默认空行，不带画笔的背景色。
+    assert!(s.rows[4].cells.iter().all(|c| c.bg == Color::DEFAULT));
+    // 之后的输出接着光标往下写。
+    t.advance(b"\r\n\r\n\r\n\r\nh", Instant::now());
+    assert_eq!(screen_lines(&mut t), ["e", "f", "g", "", "h"]);
+    assert_eq!(t.history(), 0);
+}
+
+#[test]
+fn clear_to_start_on_the_top_row_only_drops_scrollback() {
+    use kelp_core::ClearOutcome;
+    let mut t = term();
+    t.advance(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\x1b[Hx", Instant::now());
+    assert_eq!(t.clear_to_start(), ClearOutcome::Cleared);
+    assert_eq!(t.history(), 0);
+    assert_eq!(t.cursor_state(), (1, 0, false));
+    assert_eq!(screen_lines(&mut t), ["x", "4", "5", "6", "7"]);
+}
+
+#[test]
+fn clear_to_start_at_a_prompt_clears_the_screen() {
+    use kelp_core::ClearOutcome;
+    // 输入区（133;B 之后）、提示符区（133;A 之后），以及提示符行上已经 133;C 进了输出：
+    // 都算在提示符上。
+    for tail in [
+        "\x1b]133;A\x07$ \x1b]133;B\x07ls",
+        "\x1b]133;A\x07$ ",
+        "\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07",
+    ] {
+        let mut t = term();
+        t.advance(b"1\r\n2\r\n3\r\n4\r\n5\r\nout\r\n", Instant::now());
+        t.advance(tail.as_bytes(), Instant::now());
+        let cursor = t.cursor_state();
+        assert_eq!(
+            t.clear_to_start(),
+            ClearOutcome::ClearedAtPrompt,
+            "{tail:?}"
+        );
+        assert_eq!(screen_lines(&mut t), ["", "", "", "", ""], "{tail:?}");
+        // 不像 ED 2 那样把提示符所在的屏幕推进 scrollback。
+        assert_eq!(t.history(), 0, "{tail:?}");
+        assert_eq!(t.cursor_state(), (cursor.0, cursor.1, false), "{tail:?}");
+    }
+    // 命令输出里（133;C 之后换了行）不算。
+    let mut t = term();
+    t.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07\r\nout",
+        Instant::now(),
+    );
+    assert_eq!(t.clear_to_start(), ClearOutcome::Cleared);
+    assert_eq!(screen_lines(&mut t), ["out", "", "", "", ""]);
+}
+
+#[test]
+fn clear_to_start_ignores_the_alt_screen() {
+    use kelp_core::{ClearOutcome, SelectionKind};
+    let mut t = term();
+    t.advance(
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b[?1049h\x1b[Hfull\r\nscreen",
+        Instant::now(),
+    );
+    select(&mut t, (0, 0), (0, 3), SelectionKind::Char);
+    snap(&mut t);
+    drain(&mut t);
+    assert_eq!(t.clear_to_start(), ClearOutcome::Ignored);
+    assert_eq!(t.selection_text().as_deref(), Some("full"));
+    assert_eq!(screen_lines(&mut t)[..2], ["full", "screen"]);
+    assert!(drain(&mut t).is_empty());
+    t.advance(b"\x1b[?1049l", Instant::now());
+    assert_eq!(t.history(), 1, "主屏的 scrollback 也没动");
+}

@@ -18,9 +18,9 @@ mod tests;
 use std::time::{Duration, Instant};
 
 use kelp_core::{
-    ClipboardKind, CursorShape, GridSize, HitInfo, Identity, KeyEvent, Modes, MouseEvent,
-    MouseTracking, Palette, ProgramStatus, RenderSnapshot, SelectOp, TermConfig, TermEvent,
-    TerminalCore, ViewPoint, ViewportScroll,
+    ClearOutcome, ClipboardKind, CursorShape, GridSize, HitInfo, Identity, KeyEvent, Modes,
+    MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, SelectOp, TermConfig,
+    TermEvent, TerminalCore, ViewPoint, ViewportScroll,
 };
 
 use crate::modes::{Mode, ModeSet};
@@ -451,6 +451,14 @@ impl TerminalCore for Terminal {
     fn set_image_policy(&mut self, policy: kelp_core::ImagePolicy) {
         self.st.graphics.set_policy(policy);
         self.st.events.push(TermEvent::Damage);
+    }
+
+    fn clear_to_start(&mut self) -> ClearOutcome {
+        let outcome = self.st.clear_to_start();
+        if outcome != ClearOutcome::Ignored {
+            self.st.events.push(TermEvent::Damage);
+        }
+        outcome
     }
 
     fn set_palette(&mut self, palette: &Palette) {

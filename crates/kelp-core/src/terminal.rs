@@ -116,6 +116,20 @@ pub enum ViewportScroll {
     NextPrompt,
 }
 
+/// [`TerminalCore::clear_to_start`]（⌘K）做了什么。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClearOutcome {
+    /// 在 alt screen 上，什么都没做：全屏程序自己管屏幕，清掉会让它以为的光标位置和屏幕对不上。
+    /// 宿主可以把按键交还给程序。
+    Ignored,
+    /// 清掉了 scrollback 和光标行以上的行，光标行成了第 0 行。
+    Cleared,
+    /// 光标在 OSC 133 的提示符或输入区：清掉了 scrollback 和整个屏幕。宿主要往 PTY 写一个 FF
+    /// （0x0C），让 shell 重画提示符。
+    ClearedAtPrompt,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionKind {
     Char,
@@ -215,6 +229,9 @@ pub trait TerminalCore: Send {
     fn set_palette(&mut self, palette: &Palette);
     /// 设置图片功能的限制。不支持图片的后端（比如联调用的 alacritty）可以不实现。
     fn set_image_policy(&mut self, _policy: ImagePolicy) {}
+    /// ⌘K：清掉选区和 scrollback，再按光标的位置清屏，规则见 [`ClearOutcome`]。不是 alt screen 时，
+    /// 下一次 `snapshot` 报 `damage.full`。
+    fn clear_to_start(&mut self) -> ClearOutcome;
 
     fn modes(&self) -> Modes;
     /// 当前的 OSC 7501 记录。

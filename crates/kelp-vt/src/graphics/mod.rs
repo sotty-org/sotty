@@ -714,6 +714,18 @@ impl Graphics {
         }
     }
 
+    /// ⌘K：和 `a=d,d=A` 一样，删掉全部直接摆放，再删掉没有摆放的图片（libghostty 的
+    /// `clearScreen` 也是这样）。
+    pub(crate) fn delete_all(&mut self, alt: bool) {
+        if self.placements.remove_direct(alt) > 0 {
+            self.touch();
+        }
+        self.sync_unplaced();
+        for id in std::mem::take(&mut self.unplaced) {
+            self.drop_image(id);
+        }
+    }
+
     /// ED 3：删掉锚点在 scrollback 里（`top` 之前）的直接摆放。调用前先 `prune`。
     pub(crate) fn clear_history(&mut self, alt: bool, top: u64) {
         if self.placements.remove_anchored_before(alt, top) > 0 {

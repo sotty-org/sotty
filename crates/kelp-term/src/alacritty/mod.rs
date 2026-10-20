@@ -19,13 +19,14 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Osc52, Term, TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::{
-    CursorShape as ACursorShape, NamedColor, Processor, Rgb as ARgb, StdSyncHandler,
+    ClearMode, CursorShape as ACursorShape, Handler, NamedColor, Processor, Rgb as ARgb,
+    StdSyncHandler,
 };
 use kelp_core::{
-    ClipboardKind, CursorShape, CursorSnapshot, GridSize, HitInfo, Hyperlink, KeyEvent, Modes,
-    MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, Rgb, Screen, SelectOp,
-    SelectionKind, SelectionSpan, TermConfig, TermEvent, TerminalCore, ViewPoint, Viewport,
-    ViewportScroll, new_terminal_id,
+    ClearOutcome, ClipboardKind, CursorShape, CursorSnapshot, GridSize, HitInfo, Hyperlink,
+    KeyEvent, Modes, MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, Rgb,
+    Screen, SelectOp, SelectionKind, SelectionSpan, TermConfig, TermEvent, TerminalCore, ViewPoint,
+    Viewport, ViewportScroll, new_terminal_id,
 };
 
 use events::{ClipboardFormatter, Listener};
@@ -518,6 +519,13 @@ impl TerminalCore for AlacrittyTerminal {
 
     fn set_palette(&mut self, palette: &Palette) {
         self.base = palette.clone();
+    }
+
+    /// 联调用的后端只清选区和 scrollback，不区分提示符、不删光标行以上的行。
+    fn clear_to_start(&mut self) -> ClearOutcome {
+        self.term.selection = None;
+        self.term.clear_screen(ClearMode::Saved);
+        ClearOutcome::Cleared
     }
 
     fn modes(&self) -> Modes {
