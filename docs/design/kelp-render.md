@@ -124,6 +124,12 @@ pub struct CellMetrics {
 ### 3.2 字体发现与主字体
 
 - 主字体：配置的 family 名，用 `CTFontCreateWithName`。默认 Menlo（原型已验证）。【待验证】是否可以用 `kCTFontUIFontUserFixedPitch` 或系统等宽字体（SF Mono）作为默认值。
+- `font.family` 写的不是族名时（探针 `font::coretext::tests::probe_font_names`，`cargo test -p kelp-render --lib probe_font_names -- --ignored --nocapture`）。【实测】2026-10-20，macOS 27.0，本机装了 Maple Mono NF CN 全部字重：
+  - `CTFontCreateWithName` 认族名、全名、PostScript 名，不分大小写：`Menlo`、`menlo`、`Menlo Regular`、`Menlo-Regular`、`Maple Mono NF CN`、`MapleMono-NF-CN-Regular` 都找到对应的字体。
+  - 带字重的全名、PostScript 名找到的就是那个字重：`Maple Mono NF CN Medium`、`MapleMono-NF-CN-Medium` → Medium；`Maple Mono NF CN Bold`、`Menlo-Bold` → Bold。
+  - 找不到时 CoreText **静默返回 Helvetica**：带字号（iTerm2 的写法 `Maple Mono NF CN Medium 13`）、族名的前缀（`Maple Mono`）、本地化的族名（`苹方-简`）、只装在 Terminal.app 里的 `SF Mono`、不存在的名字都是这样。`load_font` 比对返回字体的族名、PostScript 名、全名、显示名，都对不上就当成没找到：主字体改用 Menlo，名字进 `missing_fonts`，由 app 提示（kelp-22 做的字体问题提示），不会静默换成 Helvetica。
+  - 描述符匹配：`kCTFontFamilyNameAttribute` 只认族名（Menlo 4 个、Maple 16 个），全名和 PostScript 名都是 0 个；但 Maple 的 Medium 这类非常规/粗体/斜体的字重自带一个旧式族名，所以 `Maple Mono NF CN Medium` 按族名能匹配到 2 个（Medium、MediumItalic）。`kCTFontNameAttribute` 族名、全名、PostScript 名都认（族名时返回整个族）。渲染器只用 `CTFontCreateWithName` 加上面的比对。
+  - 四种样式按主字体取（下一条）：主字体是 Medium 时，常规 Medium、粗体 Bold、斜体 MediumItalic、粗斜 BoldItalic，正好是"把 Medium 当常规字重、更粗的当粗体"；主字体本身就是 Bold 时，常规和粗体都是 Bold，粗体字和普通字看不出区别。
 - 粗体、斜体：`CTFontCreateCopyWithSymbolicTraits`。返回空时合成：
   - 粗体：`kCGTextFillStroke`，描边宽度约为字号的 1/24（Ghostty 的做法，具体系数【待验证】）。
   - 斜体：文本矩阵加约 12° 的错切。

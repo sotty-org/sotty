@@ -1339,4 +1339,104 @@ mod tests {
             }
         }
     }
+
+    /// 探针（不是回归测试，默认不跑）：font.family 写的是族名、全名还是 PostScript 名时，
+    /// CoreText 各条路径分别找到什么字体，`load_font` 接不接受，四种样式各取到哪个字重。
+    /// 结果整理在设计文档 §3.2。跑法：
+    /// `cargo test -p kelp-render --lib probe_font_names -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn probe_font_names() {
+        use objc2_core_text::{CTFontDescriptor, kCTFontFamilyNameAttribute, kCTFontNameAttribute};
+        let ps = |f: &CTFont| unsafe { f.post_script_name() }.to_string();
+        let describe = |f: &CTFont| {
+            let t = unsafe { f.symbolic_traits() };
+            format!(
+                "{} | family {:?} | full {:?} | bold {} italic {}",
+                ps(f),
+                unsafe { f.family_name() }.to_string(),
+                unsafe { f.full_name() }.to_string(),
+                t.contains(CTFontSymbolicTraits::TraitBold),
+                t.contains(CTFontSymbolicTraits::TraitItalic),
+            )
+        };
+        // 按描述符的某一个属性匹配，列出所有匹配到的字体的 PostScript 名
+        let matching = |attr: &CFString, name: &str| -> Vec<String> {
+            let value = CFString::from_str(name);
+            let attrs = CFDictionary::<CFString, CFType>::from_slices(&[attr], &[value.as_ref()]);
+            let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_opaque()) };
+            let Some(found) = (unsafe { desc.matching_font_descriptors(None) }) else {
+                return Vec::new();
+            };
+            let found: &objc2_core_foundation::CFArray<CTFontDescriptor> =
+                unsafe { found.cast_unchecked() };
+            (0..found.len())
+                .filter_map(|i| found.get(i))
+                .map(|d| ps(&*unsafe { CTFont::with_font_descriptor(&d, 12.0, ptr::null()) }))
+                .collect()
+        };
+        let names = [
+            "Menlo",
+            "menlo",
+            "Menlo-Regular",
+            "Menlo Regular",
+            "Menlo Bold",
+            "Menlo-Bold",
+            "Maple Mono NF CN",
+            "maple mono nf cn",
+            "Maple Mono NF CN Regular",
+            "Maple Mono NF CN Medium",
+            "Maple Mono NF CN Bold",
+            "maple mono nf cn bold",
+            "MapleMono-NF-CN-Regular",
+            "MapleMono-NF-CN-Medium",
+            "MapleMono-NF-CN-Bold",
+            "Maple Mono NF CN Medium 13",
+            "Maple Mono",
+            "PingFang SC",
+            "苹方-简",
+            "Helvetica Neue",
+            "SF Mono",
+            "No Such Font",
+        ];
+        for name in names {
+            eprintln!("\n== {name:?}");
+            let raw = unsafe { CTFont::with_name(&CFString::from_str(name), 12.0, ptr::null()) };
+            eprintln!("  CTFontCreateWithName → {}", describe(&raw));
+            let fam = matching(unsafe { kCTFontFamilyNameAttribute }, name);
+            eprintln!(
+                "  描述符 FamilyName → {} 个: {:?}",
+                fam.len(),
+                fam.iter().take(4).collect::<Vec<_>>()
+            );
+            let by_name = matching(unsafe { kCTFontNameAttribute }, name);
+            eprintln!("  描述符 Name → {} 个: {:?}", by_name.len(), by_name);
+            match load_font(name, 12.0) {
+                None => eprintln!("  load_font → None（当成缺字体，改用 Menlo）"),
+                Some(f) => {
+                    let styled: Vec<String> = STYLES
+                        .iter()
+                        .map(|&s| {
+                            let face = Face::styled(&f, s);
+                            format!(
+                                "{}{}{}",
+                                ps(&face.0.font),
+                                if face.0.synthetic_bold {
+                                    " +合成粗"
+                                } else {
+                                    ""
+                                },
+                                if face.0.synthetic_italic {
+                                    " +合成斜"
+                                } else {
+                                    ""
+                                }
+                            )
+                        })
+                        .collect();
+                    eprintln!("  load_font → 接受；四种样式（常规、粗、斜、粗斜）: {styled:?}");
+                }
+            }
+        }
+    }
 }
