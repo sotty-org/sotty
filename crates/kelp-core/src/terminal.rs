@@ -87,7 +87,9 @@ pub struct Modes {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewportScroll {
+    /// 正数往回看历史（视口上移），负数往新内容方向。
     Lines(i32),
+    /// 符号含义同 `Lines`。
     Pages(i32),
     Top,
     Bottom,
@@ -143,6 +145,8 @@ pub struct HitInfo {
 /// - PTY 侧每次持锁最多 `advance` 64 KiB，块与块之间放一次锁，避免渲染侧拿锁时被卡住；
 /// - 渲染侧持锁时只调用 `snapshot`，建实例等工作放锁后再做；
 /// - 内核不在持锁时回调任何东西。应答字节和事件先排队，宿主放锁后再取走处理。
+/// - app 线程调用的方法如果产生了应答（目前只有 `reply_clipboard`），宿主要通知 PTY 线程
+///   持锁 `take_replies` 一次，保证应答的顺序始终由 PTY 线程决定。
 ///
 /// 时间由调用方传入，这样测试可以确定性回放。
 pub trait TerminalCore: Send {
