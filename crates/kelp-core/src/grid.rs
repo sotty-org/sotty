@@ -147,9 +147,12 @@ impl Row {
             .and_then(|i| self.extras.get(i))
     }
 
-    /// 给 `cells[col]` 挂上额外属性，返回写入的下标。
+    /// 给 `cells[col]` 挂上额外属性。和上一条记录完全相同、又不含 grapheme 时直接共用，
+    /// 所以按从左到右的顺序写入时，一个超链接（或一段同色下划线）只占一条记录。
     pub fn push_extra(&mut self, col: usize, extra: CellExtra) {
-        self.extras.push(extra);
+        if extra.grapheme.is_some() || self.extras.last() != Some(&extra) {
+            self.extras.push(extra);
+        }
         self.cells[col].extra = u16::try_from(self.extras.len()).expect("extras 超过 u16 上限");
     }
 
@@ -172,6 +175,29 @@ impl Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_cells_share_one_extra() {
+        let mut row = Row::default();
+        row.reset(6);
+        let link = CellExtra {
+            hyperlink: Some(HyperlinkId(NonZeroU32::new(7).unwrap())),
+            ..Default::default()
+        };
+        for col in 0..4 {
+            row.push_extra(col, link);
+        }
+        let range = row.push_text("e\u{301}");
+        let grapheme = CellExtra {
+            grapheme: Some(range),
+            ..link
+        };
+        row.push_extra(4, grapheme);
+        row.push_extra(5, link);
+        assert_eq!(row.extras.len(), 3);
+        assert!(row.cells[..4].iter().all(|c| c.extra == 1));
+        assert_eq!(row.extra(&row.cells[5]).unwrap().hyperlink, link.hyperlink);
+    }
 
     #[test]
     fn underline_bits() {
