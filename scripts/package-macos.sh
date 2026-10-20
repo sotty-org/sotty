@@ -39,9 +39,11 @@ final=$app
 app="$tmp/Kelp.app"
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-# 两个可执行文件放在一起：用户自己配的 agent hook 调 `kelp`，要能在 app 里找到它。
-cp "$target/release/kelp-app" "$app/Contents/MacOS/kelp-app"
-cp "$target/release/kelp" "$app/Contents/MacOS/kelp"
+# 两个可执行文件放在一起，打包时改名（cargo 的 bin 名还是 kelp-app、kelp）：主程序叫 Kelp，
+# 命令行工具叫 kelp-cli（Otty 的做法，用户选的）。app 启动时在 $KELP_BIN_DIR 里建一个指向
+# kelp-cli 的 `kelp` 软链接，zsh 集成把这个目录加进 PATH，用户自己配的 agent hook 调 `kelp`。
+cp "$target/release/kelp-app" "$app/Contents/MacOS/Kelp"
+cp "$target/release/kelp" "$app/Contents/MacOS/kelp-cli"
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -53,7 +55,7 @@ cat > "$app/Contents/Info.plist" <<EOF
 	<key>CFBundleDisplayName</key>
 	<string>Kelp</string>
 	<key>CFBundleExecutable</key>
-	<string>kelp-app</string>
+	<string>Kelp</string>
 	<key>CFBundleIconFile</key>
 	<string>Kelp</string>
 	<key>CFBundleIdentifier</key>
@@ -101,7 +103,7 @@ scripts/third-party-licenses.sh "$app/Contents/Resources/THIRD_PARTY_LICENSES.ht
 # ad-hoc 签名：链接器给可执行文件签的名不包括 Info.plist 和资源，`codesign -v` 校验整个包会
 # 失败，标识也是每次构建都变的 kelp_app-<hash>。整个包重签一次，标识换成 bundle id。不用证书，
 # 不是 Developer ID 签名，也不公证。
-codesign --force --sign - --identifier com.hjdmlabs.kelp.cli "$app/Contents/MacOS/kelp"
+codesign --force --sign - --identifier com.hjdmlabs.kelp.cli "$app/Contents/MacOS/kelp-cli"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 

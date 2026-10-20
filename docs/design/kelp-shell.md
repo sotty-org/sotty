@@ -400,9 +400,9 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
 17. 双击间隔：系统设置 → 鼠标（或触控板）里把"连按速度"调到最慢，重启 Kelp，在一个单词上慢慢点两下，应该选中整个单词；调回默认后，同样慢的两下只是单击。
 18. 打包好的 app（§11）：跑 `scripts/package-macos.sh`，在 Finder 里双击 `target/release/bundle/Kelp.app`。
    - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是占位图标（深色圆角方块加绿色的 `>_`）；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；
-   - `ls Kelp.app/Contents/MacOS` 里有 `kelp-app` 和 `kelp` 两个文件，`Kelp.app/Contents/MacOS/kelp --help` 打印用法；
+   - `ls Kelp.app/Contents/MacOS` 里有 `Kelp` 和 `kelp-cli` 两个文件，`Kelp.app/Contents/MacOS/kelp-cli --help` 打印用法；活动监视器里进程名是 Kelp；
    - 在 Kelp 里跑 `locale`，`LC_CTYPE` 是 UTF-8；`echo $TERM_PROGRAM` 是 Kelp；
-   - 在 Kelp 里跑 `"/path/to/Kelp.app/Contents/MacOS/kelp" session list`，能列出这个 Kelp 的 pane；
+   - 在 Kelp 的 zsh 里跑 `whence -p kelp`：是 `$KELP_BIN_DIR/kelp`，`echo $path[1]` 就是 `$KELP_BIN_DIR`（要等 kelp-aa 建软链接的改动合进来）；`kelp session list` 能列出这个 Kelp 的 pane；`"/path/to/Kelp.app/Contents/MacOS/kelp-cli" session list` 结果一样；
    - 按 ⌘Q 正常退出；再次双击能启动。
 19. 右键菜单（§10.6），开三个以上 tab：
    - 在第二个 tab 上右键：菜单是 New tab、Duplicate tab、Rename tab…、分隔线、Close tab、Close other tabs、Close tabs to the right；活动 tab 没有切过去；Ctrl+点击 tab 弹同一个菜单；
@@ -912,7 +912,7 @@ pub enum Place {
 `scripts/package-macos.sh [输出目录]` 生成 `target/release/bundle/Kelp.app`。只打本机架构，只做 ad-hoc 签名，不公证。
 
 - 内容：
-  - `Contents/MacOS/kelp-app`（`CFBundleExecutable`）和 `Contents/MacOS/kelp`。v1 不做 hook 安装器，用户自己配的 agent hook 调 `kelp`，要能在 app 里找到它；两个名字大小写不同，不会在大小写不敏感的文件系统上撞；
+  - `Contents/MacOS/Kelp`（`CFBundleExecutable`）和 `Contents/MacOS/kelp-cli`，打包时从 cargo 的 `kelp-app`、`kelp` 改名，cargo 的 bin 名不动。命名用 Otty 的 `-cli` 做法（用户选的）。v1 不做 hook 安装器，也不做 "Install command line tool"（往 `/usr/local/bin` 放链接）：app 启动时建 `$TMPDIR/kelp-<pid>/bin/kelp` 指向 `kelp-cli`，把目录放进 pane 的 `KELP_BIN_DIR`，退出时删掉（kelp-aa）；zsh 集成在第一个提示符时把它加到 PATH 最前面（shell-integration.md §4）。`Kelp` 和 `kelp-cli` 在大小写不敏感的文件系统上也不撞；
   - `Contents/Info.plist`：脚本里生成，版本号取 kelp-app 的 Cargo 版本，`plutil -lint` 检查；
   - `Contents/Resources/Kelp.icns`：占位图标，深色圆角方块上一个绿色的 `>_`，不用 sparkles。`scripts/make-icon.py` 现画 1024 的 PNG（只用 Python 标准库），`sips` 缩成各个尺寸，`iconutil` 合成。仓库里不放图片；
   - `Contents/Resources/THIRD_PARTY_LICENSES.html`：`scripts/third-party-licenses.sh` 生成，包括 cargo-about 收集的依赖和登记过的 vendor、移植代码。

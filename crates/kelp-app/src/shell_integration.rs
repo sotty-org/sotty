@@ -141,7 +141,7 @@ mod tests {
         };
         let app = root.path().join("Kelp.app/Contents");
         let manifest = root.path().join("crate");
-        let exe = app.join("MacOS/kelp");
+        let exe = app.join("MacOS/Kelp");
         let other_exe = root.path().join("target/debug/kelp");
 
         assert_eq!(find_zsh_dir(Some(&exe), &manifest), None);
