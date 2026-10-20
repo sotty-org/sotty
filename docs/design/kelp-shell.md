@@ -250,13 +250,19 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 - 不新增外观 API：winit 的 `set_theme` 够用。
 - 【待对齐】`Rect` 是否复用 kelp-render 的 `Rect`？kelp-platform 现在不依赖 kelp-render，我倾向在 platform 里自己定义一个最小结构，由 app 负责转换，不给 platform 增加依赖。
 
+**规则：持有内核锁时不能进嵌套的 run loop**（复查意见）。`runModal`、`NSAlert.runModal`、同步的 `beginSheet` 等待之类会在当前调用里转一个新的 run loop，期间 winit 和我们的回调照常被调用；PTY 线程这时等着同一把内核锁，主线程上的回调再去拿锁就死锁了。所以：
+
+- 拿着 `core.lock()` 的作用域里只做内核操作，不调任何可能弹窗、等用户的平台函数；
+- 要用户确认的事（比如 kelp-aa 的粘贴确认 `confirm_sheet`），用不阻塞的 sheet 加完成回调，回调里再重新拿锁；
+- 配置问题的提示（`show_notice`）也是不阻塞的，调用时不持锁。
+
 ## 7. 测试和手动验证
 
 **自动测试（不开窗口）**
 
 | 测试 | 位置 | 内容 |
 |---|---|---|
-| 区域划分 | `kelp-app/src/chrome.rs` 单元测试 | 三种位置下各区域互不重叠、拼起来覆盖整个窗口；拖动区和网格不相交；红绿灯不和任何 tab 重叠；全屏时让位收回；窗口比侧栏还窄时不出现负宽度；NaN、无穷大的输入换成默认值 |
+| 区域划分 | `kelp-app/src/chrome.rs` 单元测试 | 三种位置下各区域互不重叠、拼起来覆盖整个窗口；拖动区和网格不相交；红绿灯不和任何 tab 重叠；全屏时让位收回，标题栏一直盖着时整个布局往下让开，菜单栏滑出时不重排；窗口比侧栏还窄时不出现负宽度；NaN、无穷大的输入换成默认值 |
 | tab 布局 | `tabbar.rs` 单元测试 | 竖排的命中测试、滚动、活动 tab 完整露出 |
 | 双击设置解析 | `kelp-platform` 单元测试 | `Maximize` / `Minimize` / `None` / 缺失 / 旧键 / 未知值 |
 | 标题栏几何 | `kelp-platform/tests/macos_titlebar.rs`（harness = false，主线程） | 用**不显示**的 NSWindow 跑 `titlebar_metrics`：高度等于 `contentLayoutRect` 推出来的值，按钮在标题栏内并且垂直居中；内容视图换成翻转的视图（winit 的视图就是翻转的）时结果不变；标题栏空白处的 hitTest 落在 content view 上（系统行为变了会第一时间发现） |
@@ -460,7 +466,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 ### 9.2 热重载
 
 - **文件监视用 `notify` 8.2**，不在 kelp-platform 里自己封装 FSEvents：
-  - 【事实】notify 8.2.0 的许可是 CC0-1.0，在 `deny.toml` 的白名单里。它在 macOS 上默认的后端依赖 fsevent-sys 4.1.0（MIT），notify-types 2.0.0 是 MIT OR Apache-2.0。完整的依赖树在接入时用 `cargo deny check licenses` 查。
+  - 【事实】notify 8.2.0 的许可是 CC0-1.0，在 `deny.toml` 的白名单里。它在 macOS 上默认的后端依赖 fsevent-sys 4.1.0（MIT），notify-types 2.1.0（Cargo.lock 里的版本）是 MIT OR Apache-2.0。完整的依赖树在接入时用 `cargo deny check licenses` 查。
   - 理由：以后上 Windows、Linux 时，notify 已经有 ReadDirectoryChangesW 和 inotify 的后端，我们不用自己写三套 unsafe 代码。WezTerm 也用它（theming §8）。
 - **监视哪些路径**（都不递归）：
   - 配置文件所在的目录：编辑器保存时常是"写临时文件再改名"，只盯文件本身会丢事件；
@@ -512,6 +518,10 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 - **输出**：
   - 默认把生成的 `config.toml` 片段打印到 stdout，主题写进 `~/.config/kelp/themes/`（同名文件已存在时不覆盖，改名后再写，并在报告里说明）；
   - 加 `--write` 时：配置文件不存在就直接写；已经存在就写成 `config.imported.toml`，让用户自己合并（theming §9.5 第 1 条）。
+  - **写文件一律不覆盖已有的文件**，检查和写入之间不留空档（复查意见）：
+    - 写 `config.imported.toml` 和主题文件：用 `OpenOptions::create_new`（`O_CREAT | O_EXCL`）打开。返回 `AlreadyExists` 就换个名字（`config.imported-2.toml`、`nord-2.toml`……）再试，不先用 `exists()` 判断；
+    - 直接写 `config.toml`（文件不存在时）：先在同一目录写临时文件（`create_new`、写完 `sync_all`），再用 `renamex_np(tmp, config, RENAME_EXCL)` 放过去，目标已存在时失败、不覆盖。【事实】`man 2 renamex_np`：`RENAME_EXCL` 要文件系统支持（`VOL_CAP_INT_RENAME_EXCL`），不支持时返回错误，这时退回 `link(tmp, config)` 再删临时文件，`link` 在目标已存在时同样失败。这样热重载也不会读到写了一半的文件；
+    - 主题文件同名要改名时，走同一套逻辑。
   - 最后打印一份报告，分"已映射""近似映射""未映射"三栏，每个键都列出来。快捷键不导入，列在"未映射"里。
 - 导入时，如果引用的主题名在 Kelp 里有同名的自带主题，就直接引用；没有的话，把颜色展开写成主题文件（theming §9.2）。
 - `.itermcolors`：用 `plist` crate 读（MIT，接入时先跑 `cargo deny` 查），只导入主题。`Color Space` 是 P3 或 Calibrated 时要转换色彩空间，theming §9.1 记为待验证，做到这一步时先实测。
