@@ -1127,6 +1127,7 @@ dependencies = [
  "tempfile",
  "toml",
  "unicode-normalization",
+ "wgpu",
  "winit",
 ]
 

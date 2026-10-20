@@ -13,7 +13,9 @@
 //! - 内核的应答（DA、DECRQM、`OSC 7501;?` 等）在本线程直接写回 PTY，不绕主线程；
 //! - 解析产生的事件放锁之后再一次性交给 [`PtyListener`]；
 //! - 定时器（DEC 2026 超时等）按 `tick` 返回的时间判断，不靠"poll 返回空"推断；
-//! - 线程结束时 `Pty` 在本线程 drop，不通过 `JoinHandle` 交还给调用方。
+//! - 线程结束时 `Pty` 在本线程 drop，不通过 `JoinHandle` 交还给调用方；
+//! - feature `lock-stats` 下记录每次持有内核锁的时长、CPU 时间和字节数（见 `lock_stats`），
+//!   不开时这部分代码不编译。
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -350,12 +352,15 @@ where
         let mut out = Collected::default();
 
         {
+            // Kelp: feature `lock-stats` 下记录这次持锁（见 lock_stats）。guard 必须在
+            // `_lease`、`handler` 之前声明：局部变量按声明的相反顺序 drop，它最后 drop，
+            // 记录（要抢全进程共用的锁、可能扩容）发生在内核锁放掉之后，不拉长持锁时间；
+            // 中途 `return Err` 时也照样记下。
+            #[cfg(feature = "lock-stats")]
+            let mut hold = crate::lock_stats::HoldGuard::default();
             // 先占住下一次加锁的机会，主线程这时要锁会排在我们后面。
             let _lease = self.handler.lease();
             let mut handler = None;
-            // Kelp: feature `lock-stats` 下记录每次持锁的时长和字节数（见 lock_stats）。
-            #[cfg(feature = "lock-stats")]
-            let mut hold_timer = None;
 
             loop {
                 match self.pty.reader().read(&mut buf[unprocessed..]) {
@@ -374,6 +379,7 @@ where
 
                 let handler = match &mut handler {
                     Some(handler) => handler,
+                    // Kelp: 拆成两步，拿到锁时开始计时（lock-stats）。
                     None => {
                         let locked = match self.handler.try_lock_unfair() {
                             // 积压到上限了，强制加锁。
@@ -382,9 +388,7 @@ where
                             Some(handler) => handler,
                         };
                         #[cfg(feature = "lock-stats")]
-                        {
-                            hold_timer = Some(crate::lock_stats::Timer::start());
-                        }
+                        hold.start();
                         handler.insert(locked)
                     }
                 };
@@ -393,6 +397,11 @@ where
 
                 processed += unprocessed;
                 unprocessed = 0;
+                // Kelp: lock-stats 记下这次持锁解析了多少字节。
+                #[cfg(feature = "lock-stats")]
+                {
+                    hold.bytes = processed;
+                }
 
                 if processed >= MAX_LOCKED_READ {
                     break;
@@ -401,11 +410,6 @@ where
 
             if let Some(handler) = &mut handler {
                 state.next_tick = collect(&mut **handler, Instant::now(), &mut out);
-            }
-            // 锁在这个块结束时放掉，计时到这里为止。
-            #[cfg(feature = "lock-stats")]
-            if let Some(timer) = hold_timer {
-                timer.finish(processed);
             }
         }
 

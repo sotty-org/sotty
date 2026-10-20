@@ -1,10 +1,12 @@
 mod app;
+mod blink;
 mod chrome;
 mod closing;
 mod commands;
 mod config;
 #[cfg(test)]
 mod fake_core;
+mod gpu_loss;
 mod ipc;
 mod keymap;
 mod mouse;

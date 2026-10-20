@@ -15,13 +15,26 @@ pub struct TabList {
 impl TabList {
     /// 在活动 tab 右边插入一个新 tab，并切过去。
     pub fn open(&mut self) -> TabId {
-        let id = TabId(self.next_id);
-        self.next_id += 1;
         let at = if self.order.is_empty() {
             0
         } else {
             self.active + 1
         };
+        self.insert_at(at)
+    }
+
+    /// 在 `after` 右边插入一个新 tab，并切过去（Duplicate tab）。`after` 不在列表里时同
+    /// [`open`](Self::open)。
+    pub fn open_after(&mut self, after: TabId) -> TabId {
+        match self.index_of(after) {
+            Some(idx) => self.insert_at(idx + 1),
+            None => self.open(),
+        }
+    }
+
+    fn insert_at(&mut self, at: usize) -> TabId {
+        let id = TabId(self.next_id);
+        self.next_id += 1;
         self.order.insert(at, id);
         self.active = at;
         id
@@ -98,6 +111,26 @@ impl TabList {
         self.order.iter().copied()
     }
 
+    /// 除了 `keep` 以外的所有 tab，按顺序（右键菜单的 Close other tabs）。
+    #[cfg_attr(not(test), expect(dead_code, reason = "右键菜单（kelp-22）接上后调用"))]
+    pub fn others(&self, keep: TabId) -> Vec<TabId> {
+        self.order
+            .iter()
+            .copied()
+            .filter(|&id| id != keep)
+            .collect()
+    }
+
+    /// `id` 右边的所有 tab，按顺序（Close tabs to the right）。`id` 不在列表里时为空。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
+    )]
+    pub fn after(&self, id: TabId) -> Vec<TabId> {
+        self.index_of(id)
+            .map_or_else(Vec::new, |idx| self.order[idx + 1..].to_vec())
+    }
+
     pub fn len(&self) -> usize {
         self.order.len()
     }
@@ -114,6 +147,35 @@ impl TabList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tabs_to_the_right_and_opening_after_a_tab() {
+        let mut tabs = TabList::default();
+        let (a, b, c) = (tabs.open(), tabs.open(), tabs.open());
+        assert_eq!(tabs.after(a), [b, c]);
+        assert_eq!(tabs.after(c), []);
+        // Duplicate：新 tab 插在原 tab 后面，并且成为活动 tab。
+        let d = tabs.open_after(a);
+        assert_eq!(tabs.iter().collect::<Vec<_>>(), [a, d, b, c]);
+        assert_eq!(tabs.active(), Some(d));
+        assert_eq!(tabs.after(a), [d, b, c]);
+        // 不在列表里的 tab：after 为空，open_after 退回 open（活动 tab 右边）。
+        tabs.close(c);
+        assert!(tabs.after(c).is_empty());
+        let e = tabs.open_after(c);
+        assert_eq!(tabs.iter().collect::<Vec<_>>(), [a, d, e, b]);
+    }
+
+    #[test]
+    fn others_are_every_tab_but_the_kept_one_in_order() {
+        let mut tabs = TabList::default();
+        let (a, b, c) = (tabs.open(), tabs.open(), tabs.open());
+        assert_eq!(tabs.others(b), [a, c]);
+        assert_eq!(tabs.others(a), [b, c]);
+        tabs.close(c);
+        assert_eq!(tabs.others(a), [b]);
+        assert!(tabs.others(b).len() == 1 && tabs.others(b)[0] == a);
+    }
 
     fn list(n: usize) -> (TabList, Vec<TabId>) {
         let mut tabs = TabList::default();

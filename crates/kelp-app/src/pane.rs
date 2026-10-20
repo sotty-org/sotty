@@ -65,9 +65,13 @@ pub struct Pane {
     pub exited: Option<Option<ExitStatus>>,
     /// 鼠标当前悬停的超链接，Cmd+点击时打开它。
     pub hovered_link: Option<kelp_core::Hyperlink>,
-    /// 最近一次 OSC 0/2 标题（已清理）。收到 `TermEvent::Title` 时更新，tab 栏和窗口标题读它，
-    /// 渲染时不用为了读标题去锁内核。
+    /// 显示出来的标题：有自定义标题（Rename tab）时是它，否则是程序最近一次 OSC 0/2 设的
+    /// 标题（已清理）。tab 栏、窗口标题、session list 读它，渲染时不用为了读标题去锁内核。
     pub title: String,
+    /// 程序设的标题。有自定义标题时它照样更新，自定义标题清掉后就显示它。
+    auto_title: String,
+    /// 用户给 tab 起的名字（已清理），程序再用 OSC 0/2 改标题也不覆盖。
+    custom_title: Option<String>,
     /// `title` 每改一次加 1，tab 栏据此判断要不要重建。
     pub title_generation: u64,
     /// 这个 pane 里的 agent：hook、OSC 7501、进程探测三路信号的融合结果。
@@ -139,6 +143,8 @@ impl Pane {
             exited: None,
             hovered_link: None,
             title: String::new(),
+            auto_title: String::new(),
+            custom_title: None,
             title_generation: 0,
             agent: kelp_agents::PaneAgent::default(),
             done_seen: None,
@@ -294,6 +300,40 @@ impl Pane {
         redraw
     }
 
+    /// 全选：当前屏幕加上它的全部 scrollback（alt screen 只有屏幕本身），按整行选。
+    ///
+    /// 不需要内核新接口：在同一次加锁里把视口滚到顶、从第一行开始整行选区，滚到底、把选区
+    /// 扩到最后一行，再把视口滚回原来的位置。内核按内容记选区的位置，视口怎么滚都不影响它；
+    /// 一次锁里做完，界面上看不到视口跳动。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Edit 菜单的 Select all（kelp-22）接上后调用")
+    )]
+    pub fn select_all(&mut self) {
+        use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
+        let rows = self.size.rows.max(1);
+        let mut core = self.core.lock();
+        core.snapshot(&mut self.snapshot);
+        let offset = self.snapshot.viewport.display_offset;
+        core.scroll_viewport(ViewportScroll::Top);
+        core.select(SelectOp::Start {
+            point: ViewPoint { row: 0, col: 0 },
+            kind: SelectionKind::Line,
+        });
+        core.scroll_viewport(ViewportScroll::Bottom);
+        core.select(SelectOp::Update {
+            point: ViewPoint {
+                row: rows - 1,
+                col: 0,
+            },
+        });
+        if offset > 0 {
+            core.scroll_viewport(ViewportScroll::Lines(
+                i32::try_from(offset).unwrap_or(i32::MAX),
+            ));
+        }
+    }
+
     /// 上次画出来的快照里有没有选区（Shift+点击扩展选区时用，不用为它锁内核）。
     pub fn has_selection(&self) -> bool {
         self.snapshot.selection.is_some()
@@ -416,12 +456,60 @@ impl Pane {
         }
     }
 
+    /// 程序用 OSC 0/2 设的标题。有自定义标题时只记下来，不改显示。
     pub fn set_title(&mut self, raw: &str) {
-        let title = crate::tabbar::display_title(raw);
-        if title != self.title {
-            self.title = title;
+        self.auto_title = crate::tabbar::display_title(raw);
+        self.refresh_title();
+    }
+
+    /// 用户给 tab 起名字（Rename tab）；`None` 或者清理后为空，就恢复程序设的标题。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
+    )]
+    pub fn set_custom_title(&mut self, name: Option<&str>) {
+        self.custom_title = name
+            .map(crate::tabbar::display_title)
+            .filter(|t| !t.trim().is_empty());
+        self.refresh_title();
+    }
+
+    /// 用户起的名字（Rename 对话框里预填它）。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
+    )]
+    pub fn custom_title(&self) -> Option<&str> {
+        self.custom_title.as_deref()
+    }
+
+    fn refresh_title(&mut self) {
+        let shown = self.custom_title.as_ref().unwrap_or(&self.auto_title);
+        if *shown != self.title {
+            self.title = shown.clone();
             self.title_generation += 1;
         }
+    }
+
+    /// 程序用 OSC 7 报告的当前目录（kelp-vt 已经解码成绝对路径；不支持的后端没有）。
+    pub fn cwd(&self) -> Option<PathBuf> {
+        self.core
+            .lock()
+            .cwd()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    }
+
+    /// shell 进程此刻的工作目录（新 tab 的第二选择：默认的 zsh 不发 OSC 7）。看的是 shell，
+    /// 不是前台进程：前台跑的程序自己 chdir 过不算。子进程已经退出时是 None。
+    pub fn shell_cwd(&self) -> Option<PathBuf> {
+        if self.exited.is_some() {
+            return None;
+        }
+        let pid = shell_pid(self.child_pid, self.login_wrapped, |p| {
+            kelp_agents::process::children(p)
+        })?;
+        kelp_agents::process::cwd(pid).filter(|p| p.is_absolute())
     }
 
     /// 视口里某个格子上现在的超链接。
@@ -519,6 +607,20 @@ fn random_hex() -> String {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// pane 里的 shell 进程。自定义 shell 时就是 PTY 的子进程；macOS 默认 shell 外面套着
+/// login（`login_wrapped`），login 的工作目录不跟着 shell 的 cd 走，要看它生出来的 shell。
+fn shell_pid(
+    child_pid: u32,
+    login_wrapped: bool,
+    children: impl FnOnce(u32) -> Vec<u32>,
+) -> Option<u32> {
+    if login_wrapped {
+        children(child_pid).first().copied()
+    } else {
+        Some(child_pid)
+    }
 }
 
 #[cfg(test)]
@@ -1279,6 +1381,50 @@ mod tests {
         assert_eq!(g.thumb.y, g.track.y);
     }
 
+    /// 全选拿到屏幕加全部 scrollback，视口回到原来的位置。
+    #[test]
+    fn select_all_covers_the_scrollback_and_keeps_the_viewport() {
+        on_each_backend(|_, make| select_all_on(make));
+    }
+
+    fn select_all_on(make: MakeCore) {
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let script = "i=0; while [ $i -lt 100 ]; do echo line$i; i=$((i+1)); done";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let mut pane = Pane::spawn(make(&config), SIZE, options, gate, listener).unwrap();
+        wait_exit(&notes);
+        // 先往上翻一点，全选之后视口要回到这里。
+        pane.core()
+            .lock()
+            .scroll_viewport(kelp_core::ViewportScroll::Lines(10));
+        pane.select_all();
+        let text = pane.core().lock().selection_text().expect("a selection");
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(lines.first(), Some(&"line0"), "{text:?}");
+        assert_eq!(lines.last(), Some(&"line99"), "{text:?}");
+        assert_eq!(lines.len(), 100, "{text:?}");
+        assert_eq!(pane.refresh_snapshot().viewport.display_offset, 10);
+    }
+
     /// 端到端：alt screen 没有 scrollback，滚动条不显示（vim、htop 里）。
     #[test]
     fn scrollbar_hides_on_the_alternate_screen() {
@@ -1594,6 +1740,91 @@ mod tests {
             .unwrap();
         assert!(wake > t0 && wake <= t0 + Duration::from_secs(1), "{wake:?}");
         assert_eq!(run.pane.tab_status(wake), None, "idle after the window");
+    }
+
+    /// Rename tab：自定义标题优先显示；程序再改标题只记下来；清掉自定义标题就恢复程序的。
+    #[test]
+    fn a_custom_title_wins_over_program_titles_until_cleared() {
+        let mut run = spawn("sleep 1");
+        run.pane.set_title("vim main.rs");
+        assert_eq!(run.pane.title, "vim main.rs");
+        let g = run.pane.title_generation;
+        run.pane.set_custom_title(Some("server"));
+        assert_eq!(run.pane.title, "server");
+        assert_eq!(run.pane.custom_title(), Some("server"));
+        assert_eq!(run.pane.title_generation, g + 1);
+        // 程序改标题：显示不变，也不让 tab 栏白白重建。
+        run.pane.set_title("htop");
+        assert_eq!(run.pane.title, "server");
+        assert_eq!(run.pane.title_generation, g + 1);
+        // 清掉自定义标题：显示程序最近一次设的。
+        run.pane.set_custom_title(None);
+        assert_eq!(run.pane.title, "htop");
+        assert_eq!(run.pane.custom_title(), None);
+        assert_eq!(run.pane.title_generation, g + 2);
+        // 空白名字等于清掉；名字也照样清理（bidi、控制字符）。
+        run.pane.set_custom_title(Some("   "));
+        assert_eq!(run.pane.custom_title(), None);
+        run.pane.set_custom_title(Some("my\u{202E}tab\u{1b}"));
+        assert_eq!(run.pane.title, "mytab");
+    }
+
+    /// Duplicate tab 用的目录：子进程用 OSC 7 报告的目录（kelp-vt 解码成路径）。
+    #[test]
+    fn cwd_comes_from_osc_7() {
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let script = "printf '\\033]7;file://host/tmp/my%%20dir\\007'";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        wait_exit(&notes);
+        assert_eq!(pane.cwd(), Some(PathBuf::from("/tmp/my dir")));
+    }
+
+    /// 新 tab 的第二选择：shell 进程自己的工作目录。前台的子 shell cd 到 / 不影响，看的是
+    /// shell。cd 发生在 spawn 之后，最多等 10 s。
+    #[test]
+    fn shell_cwd_follows_the_shell_not_the_foreground() {
+        let dir = tempfile::tempdir().unwrap();
+        let want = dir.path().canonicalize().unwrap();
+        let script = format!("cd '{}' && (cd / && sleep 30)", want.display());
+        let run = spawn(&script);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut got = run.pane.shell_cwd();
+        while got.as_deref() != Some(want.as_path()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            got = run.pane.shell_cwd();
+        }
+        assert_eq!(got.as_deref(), Some(want.as_path()));
+    }
+
+    #[test]
+    fn the_shell_is_the_child_or_the_child_of_login() {
+        assert_eq!(shell_pid(100, false, |_| unreachable!()), Some(100));
+        assert_eq!(
+            shell_pid(100, true, |p| {
+                assert_eq!(p, 100);
+                vec![150]
+            }),
+            Some(150)
+        );
+        // login 还没生出 shell，或者已经退出。
+        assert_eq!(shell_pid(100, true, |_| Vec::new()), None);
     }
 
     #[test]
