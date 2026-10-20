@@ -1,11 +1,11 @@
 //! 原生确认框（UI 决定：确认框用 NSAlert）。
 
-use objc2::{MainThreadMarker, sel};
+use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
     NSModalResponse,
 };
-use objc2_foundation::{NSObjectProtocol, NSString};
+use objc2_foundation::NSString;
 
 /// 弹一个模态确认框，用户点了确认按钮返回 true。不在主线程上时直接返回 false（当作取消）。
 ///
@@ -37,13 +37,8 @@ fn bring_to_front(mtm: MainThreadMarker) {
     if app.isActive() {
         return;
     }
-    // `activate` 从 macOS 14 才有，之前的系统用 `activateIgnoringOtherApps:`。
-    if app.respondsToSelector(sel!(activate)) {
-        app.activate();
-    } else {
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-    }
+    // `activate` 从 macOS 14 才有；Kelp 最低支持 14.0（kelp-shell.md §11）。
+    app.activate();
 }
 
 /// 在 view 所在的窗口上挂一个提示 sheet，只有一个 "OK" 按钮。不阻塞：马上返回，用户点了
