@@ -144,6 +144,8 @@ pub struct PaneView {
     rows: usize,
     /// 渲染器的度量代际（字号、scale 变化时递增），对不上就整屏重建
     generation: u64,
+    /// 上次构建时网格左上角的位置（物理像素），变了要整屏重建
+    origin: [f32; 2],
     instances: Vec<CellInstance>,
     buffer: Option<wgpu::Buffer>,
     buffer_len: usize,
@@ -208,6 +210,7 @@ impl PaneView {
         let (cols, rows) = (snap.cols as usize, snap.rows_count as usize);
         let mut full = ctx.force_full
             || ctx.generation != self.generation
+            || ctx.origin != self.origin
             || snap.damage.full
             || snap.damage.scroll_up != 0;
         if cols != self.cols || rows != self.rows || self.instances.is_empty() {
@@ -215,6 +218,7 @@ impl PaneView {
             full = true;
         }
         self.generation = ctx.generation;
+        self.origin = ctx.origin;
         let mark = |dirty: &mut Vec<bool>, r: usize| {
             if let Some(d) = dirty.get_mut(r) {
                 *d = true;
@@ -272,18 +276,28 @@ impl PaneView {
             full,
             ..Default::default()
         };
-        for r in 0..rows {
-            if self.dirty[r] {
-                self.build_row(
-                    r,
-                    &snap.rows[r],
-                    &theme,
-                    snap.selection.as_ref(),
-                    cursor,
-                    ctx,
-                );
-                stats.rows_rebuilt += 1;
+        let evicted_before = ctx.glyphs.evicted_this_frame();
+        for pass in 0..2 {
+            for r in 0..rows {
+                if self.dirty[r] {
+                    self.build_row(
+                        r,
+                        &snap.rows[r],
+                        &theme,
+                        snap.selection.as_ref(),
+                        cursor,
+                        ctx,
+                    );
+                    stats.rows_rebuilt += 1;
+                }
             }
+            // 构建时淘汰了图集页，没重建的行可能还引用着它：同一帧里整屏再建一遍
+            if pass == 0 && !evicted_before && ctx.glyphs.evicted_this_frame() {
+                self.dirty.iter_mut().for_each(|d| *d = true);
+                stats.full = true;
+                continue;
+            }
+            break;
         }
         self.build_overlay(cursor, &theme, ctx);
         stats.pending_rows = self.pending.iter().filter(|&&p| p).count();
@@ -526,11 +540,9 @@ impl PaneView {
         self.dirty.iter_mut().for_each(|d| *d = false);
     }
 
-    pub(crate) fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        if let Some(buffer) = &self.buffer {
-            pass.set_vertex_buffer(0, buffer.slice(..));
-            pass.draw(0..4, 0..self.buffer_len as u32);
-        }
+    /// 实例缓冲和实例数，Frame 在 present 时用它画
+    pub(crate) fn draw_info(&self) -> Option<(wgpu::Buffer, u32)> {
+        self.buffer.clone().map(|b| (b, self.buffer_len as u32))
     }
 }
 

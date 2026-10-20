@@ -78,6 +78,20 @@ pub enum Lookup {
     Pending,
 }
 
+enum Placed {
+    Ready(AtlasGlyph),
+    Empty,
+    NoRoom,
+}
+
+/// UI 文字字形的缓存键：字体 id（`UiTextSystem` 分配）、glyph id、1/4 像素的亚像素位置
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UiGlyphKey {
+    pub face: u32,
+    pub glyph: u16,
+    pub sub: u8,
+}
+
 #[derive(Clone, Copy)]
 enum Slot {
     Ready(AtlasGlyph),
@@ -139,6 +153,7 @@ pub struct Glyphs<B: FontBackend> {
     /// ASCII × 4 种样式的快速路径（span 恒为 1）
     ascii: Vec<Option<Slot>>,
     map: FxMap<GlyphKey, Slot>,
+    ui: FxMap<UiGlyphKey, Slot>,
     mask_alloc: PageAllocator,
     color_alloc: PageAllocator,
     mask_tex: AtlasTexture,
@@ -181,6 +196,7 @@ impl<B: FontBackend> Glyphs<B> {
             },
             ascii: vec![None; 4 * 128],
             map: FxMap::default(),
+            ui: FxMap::default(),
             uploads: Uploads::default(),
             deferred: Vec::new(),
             workers,
@@ -343,8 +359,20 @@ impl<B: FontBackend> Glyphs<B> {
 
     /// 分配图集并排队上传。本帧放不下时存进 deferred，返回 None。
     fn place(&mut self, key: GlyphKey, out: RasterOutput) -> Option<Slot> {
+        match self.upload(&out) {
+            Placed::Ready(g) => Some(Slot::Ready(g)),
+            Placed::Empty => Some(Slot::Empty),
+            Placed::NoRoom => {
+                self.set_slot(key, Slot::Pending);
+                self.deferred.push((key, out));
+                None
+            }
+        }
+    }
+
+    fn upload(&mut self, out: &RasterOutput) -> Placed {
         let Some(kind) = out.kind.filter(|_| !out.is_empty()) else {
-            return Some(Slot::Empty);
+            return Placed::Empty;
         };
         let alloc = if kind == GlyphKind::Color {
             &mut self.color_alloc
@@ -355,12 +383,10 @@ impl<B: FontBackend> Glyphs<B> {
             alloc.allocate(out.width as u32, out.height as u32, self.frame)
         else {
             if (out.width as u32) < alloc.page_size() && (out.height as u32) < alloc.page_size() {
-                self.set_slot(key, Slot::Pending);
-                self.deferred.push((key, out));
-                return None;
+                return Placed::NoRoom;
             }
             log::warn!("字形 {}x{} 比图集页还大，不画", out.width, out.height);
-            return Some(Slot::Empty);
+            return Placed::Empty;
         };
         if let AllocEvent::Evicted(_) = event {
             self.current.evicted = true;
@@ -373,13 +399,64 @@ impl<B: FontBackend> Glyphs<B> {
             bpp,
             &out.pixels,
         );
-        Some(Slot::Ready(AtlasGlyph {
+        Placed::Ready(AtlasGlyph {
             placement,
             width: out.width,
             height: out.height,
             offset: out.offset,
             kind,
-        }))
+        })
+    }
+
+    /// 本帧到目前为止有没有图集页被淘汰。调用方据此重建引用旧页的实例。
+    pub fn evicted_this_frame(&self) -> bool {
+        self.current.evicted
+    }
+
+    /// 缓存的实例还在用这个字形，本帧不要淘汰它所在的页
+    pub fn touch(&mut self, g: &AtlasGlyph) {
+        let alloc = if g.kind == GlyphKind::Color {
+            &mut self.color_alloc
+        } else {
+            &mut self.mask_alloc
+        };
+        alloc.touch(g.placement.page, self.frame);
+    }
+
+    /// UI 文字的字形（按字体 id 和 glyph id 缓存，见 §7.4）。总是同步光栅化，UI 字形很少。
+    /// 本帧图集放不下时返回 None，调用方这一帧不画它。
+    pub fn ui_glyph(
+        &mut self,
+        key: UiGlyphKey,
+        raster: impl FnOnce() -> RasterOutput,
+    ) -> Option<AtlasGlyph> {
+        match self.ui.get(&key) {
+            Some(Slot::Ready(g)) => {
+                let g = *g;
+                let alloc = if g.kind == GlyphKind::Color {
+                    &mut self.color_alloc
+                } else {
+                    &mut self.mask_alloc
+                };
+                if alloc.is_valid(g.placement) {
+                    alloc.touch(g.placement.page, self.frame);
+                    return Some(g);
+                }
+            }
+            Some(Slot::Empty) => return None,
+            _ => {}
+        }
+        match self.upload(&raster()) {
+            Placed::Ready(g) => {
+                self.ui.insert(key, Slot::Ready(g));
+                Some(g)
+            }
+            Placed::Empty => {
+                self.ui.insert(key, Slot::Empty);
+                None
+            }
+            Placed::NoRoom => None,
+        }
     }
 
     /// 构建完实例之后调用：扩纹理、把本帧的新字形拷进图集
