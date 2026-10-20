@@ -1,12 +1,16 @@
-//! 文字闪烁（SGR 5，`PaneView::set_text_blink_on`）：灭相位不画带闪烁属性的字和它的下划线，
-//! 背景照画；相位变了只重建有闪烁文字的行；`has_blinking_text` 只在有看得见的闪烁文字时为 true，
-//! app 据此决定要不要为文字闪烁安排定时唤醒。
+//! 文字闪烁（SGR 5，`PaneView::set_text_blink_on`）：灭相位不画带闪烁属性的字和它的下划线、
+//! 删除线，背景照画；相位变了只重建有闪烁文字的行；`has_blinking_text` 只在有画得出东西的闪烁
+//! 格子时为 true（两个相位都是），app 据此决定要不要为文字闪烁安排定时唤醒。
 #![cfg(target_os = "macos")]
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use kelp_core::{Cell, CellFlags, Color, RenderSnapshot, Rgb, UnderlineStyle, ViewPoint};
+use std::num::NonZeroU32;
+
+use kelp_core::{
+    Cell, CellExtra, CellFlags, Color, HyperlinkId, RenderSnapshot, Rgb, UnderlineStyle, ViewPoint,
+};
 use kelp_render::{
     FontConfig, FrameOutcome, GlyphConfig, GpuContext, PaneStats, PaneView, RenderConfig, Renderer,
 };
@@ -171,9 +175,115 @@ fn blinking_rows_follow_scrolling() {
     pane.set_text_blink_on(false);
     let (st, off) = frame(&mut r, &mut pane, &mut snap);
     assert_eq!(st.rows_rebuilt, 1, "{st:?}");
+    // 这一格没有下划线：灭相位仍算有闪烁文字只能靠字本身
+    assert!(pane.has_blinking_text());
     // 第 0 行第 1 格只剩红底
     let red = (0..ch)
         .flat_map(|y| (cw..2 * cw).map(move |x| (x, y)))
         .all(|(x, y)| off[(y * w + x) * 4..(y * w + x) * 4 + 3] == [RED.r, RED.g, RED.b]);
     assert!(red, "上移以后闪烁的字在灭相位还画着");
+}
+
+/// 第 0 行第 1 格放 `target`（换成红底）：亮相位画着东西；两个相位都算有闪烁文字；灭相位只剩红底
+fn hides_in_the_off_phase(target: Cell) {
+    let mut r = renderer();
+    let m = r.cell_metrics();
+    let (cw, ch) = (m.cell_w as usize, m.cell_h as usize);
+    let w = COLS as usize * cw;
+    let cell = |px: &[u8]| -> Vec<u8> {
+        (0..ch)
+            .flat_map(|y| px[(y * w + cw) * 4..(y * w + 2 * cw) * 4].to_vec())
+            .collect()
+    };
+    let one = |c: Cell| {
+        let mut s = RenderSnapshot::default();
+        s.reset(COLS, ROWS);
+        s.cursor.visible = false;
+        s.rows[0].cells[1] = Cell {
+            bg: Color::rgb(RED),
+            ..c
+        };
+        s.damage.full = true;
+        s
+    };
+    let (_, empty) = frame(
+        &mut renderer(),
+        &mut PaneView::default(),
+        &mut one(Cell::BLANK),
+    );
+    let mut pane = PaneView::default();
+    let mut snap = one(target);
+    let (_, on) = frame(&mut r, &mut pane, &mut snap);
+    assert!(pane.has_blinking_text(), "亮相位: {target:?}");
+    assert_ne!(cell(&on), cell(&empty), "亮相位什么都没画: {target:?}");
+    pane.set_text_blink_on(false);
+    let (_, off) = frame(&mut r, &mut pane, &mut snap);
+    assert!(pane.has_blinking_text(), "灭相位: {target:?}");
+    assert_eq!(cell(&off), cell(&empty), "灭相位还画着东西: {target:?}");
+}
+
+/// 字和空格各一次：空格上只有删除线，它也得算闪烁文字
+#[test]
+fn blinking_strikethrough_hides_in_the_off_phase() {
+    for ch in ['x', ' '] {
+        hides_in_the_off_phase(Cell {
+            ch,
+            flags: CellFlags::BLINK | CellFlags::STRIKE,
+            ..Cell::BLANK
+        });
+    }
+}
+
+/// 带下划线的闪烁空格画得出东西，算闪烁文字；灭相位里它的下划线藏起来，也还算
+#[test]
+fn blinking_underlined_space_counts_and_hides() {
+    hides_in_the_off_phase(Cell {
+        flags: CellFlags::BLINK.with_underline(UnderlineStyle::Single),
+        ..Cell::BLANK
+    });
+}
+
+/// 只带超链接或下划线颜色的闪烁空格画不出东西，不算；带组合字符的空格算
+#[test]
+fn blinking_spaces_count_only_when_they_draw_something() {
+    let mut r = renderer();
+    let check = |r: &mut Renderer, extra: CellExtra, want: bool| {
+        let mut snap = RenderSnapshot::default();
+        snap.reset(COLS, ROWS);
+        snap.cursor.visible = false;
+        snap.rows[0].cells[1].flags = CellFlags::BLINK;
+        snap.rows[0].push_extra(1, extra);
+        snap.damage.full = true;
+        let mut pane = PaneView::default();
+        frame(r, &mut pane, &mut snap);
+        assert_eq!(pane.has_blinking_text(), want, "{extra:?}");
+    };
+    let link = HyperlinkId(NonZeroU32::new(1).unwrap());
+    check(
+        &mut r,
+        CellExtra {
+            hyperlink: Some(link),
+            ..Default::default()
+        },
+        false,
+    );
+    check(
+        &mut r,
+        CellExtra {
+            underline_color: Color::rgb(RED),
+            ..Default::default()
+        },
+        false,
+    );
+    let mut row = RenderSnapshot::default();
+    row.reset(COLS, ROWS);
+    let grapheme = Some(row.rows[0].push_text(" \u{301}"));
+    check(
+        &mut r,
+        CellExtra {
+            grapheme,
+            ..Default::default()
+        },
+        true,
+    );
 }

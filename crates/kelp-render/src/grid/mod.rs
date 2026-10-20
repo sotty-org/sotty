@@ -440,14 +440,15 @@ impl PaneView {
         self.blink_off = !on;
     }
 
-    /// 文字闪烁（SGR 5）的相位，由 app 的定时器驱动，和光标闪烁同一个相位。false 时带闪烁属性的字
-    /// （连同它的下划线、删除线）不画，背景照画。只有值变了才重画，只重建有闪烁文字的行
+    /// 文字闪烁（SGR 5）的相位，由 app 的定时器驱动：和光标闪烁同周期，相位独立（不随输入归零）。
+    /// false 时带闪烁属性的字（连同它的下划线、删除线）不画，背景照画。只有值变了才重画，只重建有
+    /// 闪烁文字的行
     pub fn set_text_blink_on(&mut self, on: bool) {
         self.text_blink_off = !on;
     }
 
     /// 上一帧画出来的内容里有没有看得见的闪烁文字。app 只在有的时候才为文字闪烁安排定时唤醒；
-    /// 带闪烁属性的空格不算
+    /// 带闪烁属性的空格只在画得出东西（下划线、删除线、组合字符）时才算
     pub fn has_blinking_text(&self) -> bool {
         self.blink_rows.contains(&true)
     }
@@ -763,7 +764,10 @@ impl PaneView {
             let blinking = cell.flags.contains(CellFlags::BLINK);
             // 文字闪烁的"灭"相位：字和它的装饰线不画，背景照画
             let blink_hidden = blinking && self.text_blink_off;
-            blinks |= blinking && !skip;
+            // 只带超链接或下划线颜色的空格画不出字，不算闪烁文字，否则定时器一直开着、画面却不变
+            blinks |= blinking
+                && !skip
+                && (cell.ch != ' ' || row.extra(cell).is_some_and(|e| e.grapheme.is_some()));
             self.instances[FG * n + i] = if skip || blink_hidden {
                 CellInstance::default()
             } else {
