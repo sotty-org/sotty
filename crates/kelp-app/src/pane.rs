@@ -1437,6 +1437,112 @@ mod tests {
         });
     }
 
+    /// 基准（kelp-f6 排的第 4 项）：拖动窗口边缘时 app 同步 resize 所有 pane（app.rs 的
+    /// Resized 分支）。10 个 tab，每个 scrollback 写满默认的 10 MiB，量一次 resize 全部 10 个
+    /// 内核要多久。只量内核的 resize（Pane::resize 另外只往 PTY 线程发一条消息）。kelp-vt 现在
+    /// 改列数只截断、不 reflow（pagelist.rs 的 resize），开 `alacritty` feature 时同样量一遍
+    /// alacritty（会 reflow）作对照。
+    /// 跑法：`cargo test --release -p kelp-app --features alacritty bench_resize -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_resize_ten_full_tabs() {
+        let size = |cols, rows| GridSize { cols, rows, ..SIZE };
+        // 带颜色的 100 列行，接近日常输出（ls、编译日志）。
+        let mut chunk = Vec::new();
+        for i in 0..1000 {
+            chunk.extend_from_slice(
+                format!(
+                    "\x1b[32m{i:06}\x1b[0m {}\x1b[1;34m{}\x1b[0m\r\n",
+                    "x".repeat(70),
+                    "y".repeat(23)
+                )
+                .as_bytes(),
+            );
+        }
+        for (name, make) in backends() {
+            let config = crate::app::term_config(
+                size(120, 40),
+                Default::default(),
+                kelp_render::theme::Theme::dark().palette(),
+            );
+            let now = std::time::Instant::now();
+            let mut cores: Vec<Box<dyn TerminalCore>> = (0..10)
+                .map(|_| {
+                    let mut t = make(&config);
+                    let mut snap = RenderSnapshot::default();
+                    let mut last = 0;
+                    // 写到 scrollback 不再增长（到了上限，开始淘汰）。按字节淘汰时行数会上下
+                    // 波动，所以看"不再比上一轮多"，不能等它完全不变。
+                    for _ in 0..1000 {
+                        for _ in 0..20 {
+                            t.advance(&chunk, now);
+                        }
+                        t.snapshot(&mut snap);
+                        let history = snap.viewport.history;
+                        if history <= last {
+                            break;
+                        }
+                        last = history;
+                    }
+                    t
+                })
+                .collect();
+            let history = |cores: &mut Vec<Box<dyn TerminalCore>>| {
+                let mut snap = RenderSnapshot::default();
+                cores[0].snapshot(&mut snap);
+                snap.viewport.history
+            };
+            eprintln!(
+                "[{name}] scrollback per tab: {} rows (filled in {:.1} s)",
+                history(&mut cores),
+                now.elapsed().as_secs_f64()
+            );
+
+            let mut current = size(120, 40);
+            let mut step = |cores: &mut Vec<Box<dyn TerminalCore>>, to: GridSize, label: &str| {
+                let t0 = std::time::Instant::now();
+                let mut each = Vec::new();
+                for core in cores.iter_mut() {
+                    let t = std::time::Instant::now();
+                    core.resize(to);
+                    each.push(t.elapsed());
+                }
+                let total = t0.elapsed();
+                each.sort();
+                // 顺便报 scrollback 行数：reflow 的话，变窄时长行折行、行数变多。
+                eprintln!(
+                    "[{name}] {label:<22} {}x{} -> {}x{}: all 10 {:>8.2} ms, per tab median {:>7.2} ms, max {:>7.2} ms, history {} rows",
+                    current.cols,
+                    current.rows,
+                    to.cols,
+                    to.rows,
+                    total.as_secs_f64() * 1e3,
+                    each[5].as_secs_f64() * 1e3,
+                    each[9].as_secs_f64() * 1e3,
+                    history(cores),
+                );
+                current = to;
+                total
+            };
+            step(&mut cores, size(120, 39), "rows only");
+            step(&mut cores, size(120, 40), "rows only");
+            step(&mut cores, size(119, 40), "one column narrower");
+            step(&mut cores, size(80, 40), "narrower, lines wrap");
+            step(&mut cores, size(120, 40), "wider, lines unwrap");
+            // 拖动：连续 20 次每次窄一列，看每一步。
+            let mut drag = Vec::new();
+            for cols in (100..120).rev() {
+                drag.push(step(&mut cores, size(cols, 40), "drag step"));
+            }
+            drag.sort();
+            eprintln!(
+                "[{name}] drag 20 steps: median {:.2} ms, max {:.2} ms (all 10 tabs per step)",
+                drag[10].as_secs_f64() * 1e3,
+                drag[19].as_secs_f64() * 1e3,
+            );
+        }
+    }
+
     /// review #3：resize 之后，不等子进程输出，下一份快照就是新尺寸。
     fn resized_snapshot(name: &str, make: MakeCore) {
         let config = crate::app::term_config(
