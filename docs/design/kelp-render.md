@@ -129,7 +129,7 @@ pub struct CellMetrics {
   - 粗体：`kCGTextFillStroke`，描边宽度约为字号的 1/24（Ghostty 的做法，具体系数【待验证】）。
   - 斜体：文本矩阵加约 12° 的错切。
 - 度量：`CTFontGetAscent` / `GetDescent` / `GetLeading` 和 `CTFontGetUnderlinePosition` / `GetUnderlineThickness`；cell 宽用 `M` 的 advance 取整，口径与原型一致。
-- 行高：`FontConfig::cell_height`（`[font] cell_height`），浮点倍数，乘在上面算出的自然行高上，0.8–2.0，默认 1.0。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15。格子按倍数加高或压低，基线、下划线、删除线一起挪半个差值，字形在格子里垂直居中；框线、块元素、powerline 本来就按 `cell_h` 画，跟着新高度走，上下行接得上（`tests/cell_height.rs`）。
+- 行高：`FontConfig::cell_height`（`[font] cell_height`），浮点倍数，乘在上面算出的自然行高上，0.8–2.0，默认 1.0。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15。格子按倍数加高或压低，基线、下划线、删除线一起挪半个差值，字形在格子里垂直居中；框线、块元素、powerline 本来就按 `cell_h` 画，跟着新高度走，上下行接得上（`tests/cell_height.rs`）。设成小于 1（最低 0.8）时，重音符号和降部会伸进相邻的行，这是预期行为：字形按自然大小画，不裁剪也不缩小。
 
 ### 3.3 回退
 
@@ -302,7 +302,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 - 解析顺序：bold-as-bright（可配置）→ 反显（INVERSE 交换前景和背景；DECSCNM 整屏反显）→ 选区着色 → block 光标着色 → Dim（前景向背景混合 1/3，原型是乘以 2/3）→ Hidden（不画字形）。
 - bold-as-bright：`RenderConfig::bold_is_bright`（`set_bold_is_bright`），默认关。粗体的 0–7 号前景色换成 8–15 号，内核和快照不变。
 - minimum_contrast：`RenderConfig::minimum_contrast`（`set_minimum_contrast`），默认 1.1（WCAG 比值，1 表示关闭）。只作用于前景是主题命名色（默认前景、背景、0–15 号色，以及选区、光标色）的文字字形；程序指定的真彩色和 16–255 号色、emoji、图片、程序化字形（框线、块元素）、下划线不动。不够时调亮度：往离背景更远的方向（前景比背景亮就往白，否则往黑），取刚好达标的最小调整，不直接换成黑白。
-  - 开销【实测，release，负载约 50，30 次取最小】：48000 格颜色成片时每帧多约 50 µs；每格颜色都不同、八分之一不达标的最坏情况多约 210 µs。靠"上一格的组合"和不达标组合的直接映射缓存。程序用真彩色的格子（render-bench 的整屏随机场景）不走这条路。
+  - 开销【实测，release】：48000 格每帧，关掉时约 11 µs；颜色成片时多约 50 µs（kelp-31，30 次取最小，负载约 50）；八分之一的格子不达标时约 617 µs，全部不达标、每格背景都不同时约 4.5 ms（复查员实测）。靠查表算亮度、"上一格的组合"缓存和不达标组合的直接映射缓存；最坏情况来自缓存放不下的组合数，【推断】实际终端里很少见。程序用真彩色的格子（render-bench 的整屏随机场景）不走这条路。
 - 换主题时，app 改内核的基础调色板，内核在快照里带上新的 Palette，渲染端全屏重建。由于 OSC 4/10/11 的查询要内核应答，调色板数据归内核持有；**怎么解析成颜色归渲染端**。
 
 ### 5.4 程序化字形（sprite）

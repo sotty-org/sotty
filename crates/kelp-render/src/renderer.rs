@@ -26,6 +26,9 @@ use crate::ui::{Rect, TextLayout, TextMeasurer, TextMetrics, TextStyle, UiList};
 #[cfg(target_os = "macos")]
 pub type PlatformFonts = crate::font::coretext::CoreTextFonts;
 
+/// `read_offscreen` 等 GPU 交回结果的上限
+const READBACK_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Debug)]
 pub struct RenderConfig {
     pub font: FontConfig,
@@ -475,8 +478,6 @@ impl Renderer {
         &self.cfg.theme
     }
 
-    /// 换主题。网格的颜色来自内核的调色板，app 还要对每个终端调用
-    /// `set_palette(&theme.palette())`；UI 颜色由 app 画 UiList 时从 `renderer.theme().ui` 取。
     /// 见 `RenderConfig::minimum_contrast`。变了就整屏重建
     pub fn set_minimum_contrast(&mut self, ratio: f32) {
         if ratio != self.cfg.minimum_contrast {
@@ -493,6 +494,8 @@ impl Renderer {
         }
     }
 
+    /// 换主题。网格的颜色来自内核的调色板，app 还要对每个终端调用
+    /// `set_palette(&theme.palette())`；UI 颜色由 app 画 UiList 时从 `renderer.theme().ui` 取。
     pub fn set_theme(&mut self, theme: Theme) {
         self.last_clear = theme.terminal.bg;
         self.cfg.theme = theme;
@@ -717,12 +720,14 @@ impl Renderer {
         );
         self.ctx.queue.submit([enc.finish()]);
         buf.map_async(wgpu::MapMode::Read, .., |r| r.expect("map 失败"));
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .ok()?;
+        // 带超时：GPU 迟迟不交回结果时不能让调用方（测试、压测）无限期等下去、CPU 为 0 地挂着
+        // （kelp-app 的测试有一次卡了 27 分钟）
+        if let Err(e) = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(READBACK_TIMEOUT),
+        }) {
+            panic!("读回离屏画面 {READBACK_TIMEOUT:?} 内没有完成: {e:?}");
+        }
         let data = buf.get_mapped_range(..).ok()?;
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
