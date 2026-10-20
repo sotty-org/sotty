@@ -2029,6 +2029,49 @@ fn clear_to_start_at_a_prompt_clears_the_screen() {
     assert_eq!(screen_lines(&mut t), ["out", "", "", "", ""]);
 }
 
+/// 判断"在不在提示符上"的行标记，规则照 libghostty：在提示符或输入区里换行、折行到的行算续行；
+/// 133;C 落在第 0 列时，这一行不再算提示符。
+#[test]
+fn prompt_rows_follow_libghostty() {
+    use kelp_core::ClearOutcome;
+    let outcome = |input: &str| {
+        let mut t = term();
+        t.advance(input.as_bytes(), Instant::now());
+        t.clear_to_start()
+    };
+    // 续行：光标已经进了输出（133;C 不在第 0 列），但还停在两行提示符的第二行、或者折到下一行的
+    // 输入上，这一行是提示符的续行。
+    let wrapped = format!(
+        "\x1b]133;A\x07$ \x1b]133;B\x07{}\x1b]133;C\x07",
+        "x".repeat(25)
+    );
+    for input in [
+        "\x1b]133;A\x07line1\r\n> \x1b]133;B\x07ls\x1b]133;C\x07",
+        wrapped.as_str(),
+    ] {
+        assert_eq!(outcome(input), ClearOutcome::ClearedAtPrompt, "{input:?}");
+    }
+    // 133;C 落在第 0 列：fish 回车换行之后才发 133;C，那一行先被标成续行，要清掉；回到提示符行的
+    // 第 0 列再发 133;C，提示符行的标记也清掉。不然宿主会往正在跑的命令里写 ^L。
+    for input in [
+        "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07",
+        "\x1b]133;A\x07$ ls\r\x1b]133;C\x07",
+    ] {
+        assert_eq!(outcome(input), ClearOutcome::Cleared, "{input:?}");
+    }
+    // 输出里换行不标续行。
+    assert_eq!(
+        outcome("\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07\r\nout\r\n"),
+        ClearOutcome::Cleared
+    );
+    // 续行不是提示符的起点：快照不报 PROMPT，跳转提示符也不停在这里。
+    let mut t = term();
+    t.advance(b"\x1b]133;A\x07line1\r\n> ", Instant::now());
+    let s = snap(&mut t);
+    assert!(s.rows[0].flags.contains(kelp_core::RowFlags::PROMPT));
+    assert!(!s.rows[1].flags.contains(kelp_core::RowFlags::PROMPT));
+}
+
 #[test]
 fn clear_to_start_ignores_the_alt_screen() {
     use kelp_core::{ClearOutcome, SelectionKind};

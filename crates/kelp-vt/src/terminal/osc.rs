@@ -212,7 +212,16 @@ impl State {
             }
             b'B' => self.screen_mut().cursor.semantic = Semantic::Input,
             b'C' => {
-                self.screen_mut().cursor.semantic = Semantic::Output;
+                let screen = self.screen_mut();
+                screen.cursor.semantic = Semantic::Output;
+                // 133;C 落在第 0 列：这一行是命令输出的开头，不再算提示符。fish 没有 PS2，换行后才
+                // 发 133;C，那一行先被 index 标成了续行（libghostty 的同一个启发式）。不清的话光标停在
+                // 这一行时 ⌘K 会当成在提示符上，宿主往正在跑的命令里写 ^L。
+                let y = screen.cursor.y;
+                let flags = screen.pages.tail().rows[screen.row_index(y)].flags;
+                if screen.cursor.x == 0 && flags.intersects(RowFlags::PROMPT_ROWS) {
+                    screen.row_mut(y).row.flags.remove(RowFlags::PROMPT_ROWS);
+                }
                 self.events.push(TermEvent::CommandStart);
             }
             b'D' => {

@@ -21,6 +21,11 @@ impl RowFlags {
     pub(crate) const LINK: RowFlags = RowFlags(1 << 4);
     /// 本行写过 kitty 的 Unicode placeholder（U+10EEEE），快照时才需要扫这一行。
     pub(crate) const PLACEHOLDER: RowFlags = RowFlags(1 << 5);
+    /// 提示符的续行：光标在提示符或输入区里换行、折行到的行（libghostty 的 `prompt_continuation`）。
+    /// 只用来判断光标在不在提示符上，跳转提示符、快照不看它。
+    pub(crate) const PROMPT_CONT: RowFlags = RowFlags(1 << 6);
+    /// 提示符所在的行或它的续行。
+    pub(crate) const PROMPT_ROWS: RowFlags = RowFlags(Self::PROMPT.0 | Self::PROMPT_CONT.0);
     /// 格子有旁表数据（grapheme 或超链接）的行。
     const SIDE: RowFlags = RowFlags(Self::GRAPHEME.0 | Self::LINK.0);
 

@@ -370,6 +370,13 @@ impl State {
         } else if y < rows - 1 {
             self.screen_mut().cursor.y += 1;
         }
+        // 在提示符或输入区里换行、折行：新的光标行算提示符的续行。不少 shell 的续行不发 133;P;k=s，
+        // libghostty 的 index 也这样补（用错了由 133;C 纠正，见 `osc_semantic`）。
+        if self.screen().cursor.semantic != Semantic::Output {
+            let screen = self.screen_mut();
+            let y = screen.cursor.y;
+            screen.row_mut(y).row.flags.insert(RowFlags::PROMPT_CONT);
+        }
     }
 
     /// RI：上移一行，到滚动区顶部时往下滚。
@@ -618,7 +625,7 @@ impl State {
         let screen = self.screen();
         let c = screen.cursor;
         let row = screen.pages.tail().rows[screen.row_index(c.y)];
-        if c.semantic != Semantic::Output || row.flags.contains(RowFlags::PROMPT) {
+        if c.semantic != Semantic::Output || row.flags.intersects(RowFlags::PROMPT_ROWS) {
             // 不走 ED 2 的提示符启发式，那会把屏幕推进刚清空的 scrollback（差异清单
             // clear-to-start-at-prompt）。
             let blank = self.blank();
