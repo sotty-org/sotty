@@ -1,4 +1,5 @@
 mod app;
+mod blink;
 mod chrome;
 mod closing;
 mod commands;

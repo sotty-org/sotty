@@ -271,6 +271,10 @@ pub struct App {
     autoscroll_at: Option<Instant>,
     /// 浮层滚动条的显示状态（悬停、拖动、滚动后显示到什么时候）。
     scrollbar: crate::scrollbar::Scrollbar,
+    /// 光标闪烁（跟着程序的 blinking；失焦、10 s 没有输入输出时常亮）。
+    blink: crate::blink::Blink,
+    /// 为光标闪烁定的下一次醒来，到点重画。
+    blink_wake_at: Option<Instant>,
     /// 上一帧画的是哪个 tab、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
     scroll_seen: Option<(TabId, usize)>,
     /// 在等确认的那次粘贴，和给下一次编的号。
@@ -337,6 +341,7 @@ impl App {
             proxy,
             core_factory,
             font_size: loaded.config.font.size,
+            blink: crate::blink::Blink::new(loaded.config.cursor.blink, Instant::now()),
             config: loaded.config,
             reported_problems: config::problem_keys(&loaded.problems),
             config_problems: loaded.problems,
@@ -362,6 +367,7 @@ impl App {
             mouse: Default::default(),
             autoscroll_at: None,
             scrollbar: Default::default(),
+            blink_wake_at: None,
             scroll_seen: None,
             pending_paste: None,
             next_paste_id: 0,
@@ -581,6 +587,8 @@ impl App {
     fn tab_switched(&mut self, previous: Option<TabId>) {
         let current = self.tabs.active();
         if previous != current {
+            // 换到别的 tab：光标从亮开始。
+            self.blink.activity(Instant::now());
             // 正在组字时切走：组字属于原来那个 tab，取消它。
             if let Some(id) = previous {
                 self.cancel_composition(id);
@@ -675,6 +683,7 @@ impl App {
             self.autoscroll_at,
             self.reload_debounce.due(),
             self.scrollbar.hide_at(),
+            self.blink_wake_at,
         ]
         .into_iter()
         .flatten()
@@ -998,6 +1007,10 @@ impl App {
         // 光标闪烁的接线归 kelp-aa（光标逻辑在他那边），这里只记下变化。
         if changes.cursor {
             debug!("cursor.blink is now {}", self.config.cursor.blink);
+            // 关掉时马上常亮、不再定时；打开时从亮开始。
+            self.blink
+                .set_enabled(self.config.cursor.blink, Instant::now());
+            self.redraw();
         }
         // 主题每次都重新选：配置里的名字没变，主题文件的内容也可能变了。没变时 apply_theme
         // 什么也不做。
@@ -1145,12 +1158,13 @@ impl App {
         }
     }
 
-    fn send_paste(&self, tab: TabId, text: &str) {
+    fn send_paste(&mut self, tab: TabId, text: &str) {
         if let Some(pane) = self.panes.get(&tab)
             && pane.exited.is_none()
         {
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
             pane.paste(text);
+            self.blink.activity(Instant::now());
             self.redraw();
         }
     }
@@ -1308,6 +1322,7 @@ impl App {
         if pane.key(&key) {
             // 内核不为主线程的调用发 Damage，滚回底部后要自己请求重画。
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
+            self.blink.activity(Instant::now());
             self.redraw();
         }
     }
@@ -1336,6 +1351,7 @@ impl App {
                 if let Some(pane) = self.active_pane() {
                     pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
                     pane.commit_text(&text);
+                    self.blink.activity(Instant::now());
                     self.redraw();
                 }
             }
@@ -1391,6 +1407,9 @@ impl App {
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
         if let Some(pane) = pane.as_deref_mut() {
+            let cursor = pane.snapshot.cursor;
+            pane.view
+                .set_cursor_blink_on(self.blink.on(cursor.blinking && cursor.visible, now));
             pane.draw(&mut frame, w.chrome.grid);
         }
         // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
@@ -2259,8 +2278,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // agent 在输出：顺便确认一下前台跑的是谁（限频）。
                 self.maybe_probe(tab);
-                // 后台 tab 照常解析，但不画。
+                // 后台 tab 照常解析，但不画。活动 tab 有输出：光标重新开始闪。
                 if self.tabs.active() == Some(tab) {
+                    self.blink.activity(Instant::now());
                     self.redraw();
                 }
             }
@@ -2311,6 +2331,14 @@ impl ApplicationHandler<UserEvent> for App {
         if self.scrollbar.expire(now) {
             self.redraw();
         }
+        // 光标亮灭到了切换的时刻：重画（只改光标那一格，见 PaneView::set_cursor_blink_on）。
+        if self.blink_wake_at.is_some_and(|t| t <= now) {
+            self.redraw();
+        }
+        let blinking = self
+            .active_pane()
+            .is_some_and(|p| p.snapshot.cursor.blinking && p.snapshot.cursor.visible);
+        self.blink_wake_at = self.blink.next_change(blinking, now);
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
         if self.reload_debounce.take_due(now) {
             self.reload_config(false);
@@ -2364,6 +2392,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Focused(focused) => {
+                // 失焦时常亮；回到焦点重新开始闪，先亮。
+                self.blink.set_focused(focused, Instant::now());
                 // 失焦期间松开的键收不到事件。给每个还按着的键补发一次松开，否则开了 kitty
                 // 事件上报的程序（按 Cmd+Tab 切走时）会一直以为 Super 还按着。
                 if !focused {
