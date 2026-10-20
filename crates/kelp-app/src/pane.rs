@@ -65,9 +65,13 @@ pub struct Pane {
     pub exited: Option<Option<ExitStatus>>,
     /// 鼠标当前悬停的超链接，Cmd+点击时打开它。
     pub hovered_link: Option<kelp_core::Hyperlink>,
-    /// 最近一次 OSC 0/2 标题（已清理）。收到 `TermEvent::Title` 时更新，tab 栏和窗口标题读它，
-    /// 渲染时不用为了读标题去锁内核。
+    /// 显示出来的标题：有自定义标题（Rename tab）时是它，否则是程序最近一次 OSC 0/2 设的
+    /// 标题（已清理）。tab 栏、窗口标题、session list 读它，渲染时不用为了读标题去锁内核。
     pub title: String,
+    /// 程序设的标题。有自定义标题时它照样更新，自定义标题清掉后就显示它。
+    auto_title: String,
+    /// 用户给 tab 起的名字（已清理），程序再用 OSC 0/2 改标题也不覆盖。
+    custom_title: Option<String>,
     /// `title` 每改一次加 1，tab 栏据此判断要不要重建。
     pub title_generation: u64,
     /// 这个 pane 里的 agent：hook、OSC 7501、进程探测三路信号的融合结果。
@@ -139,6 +143,8 @@ impl Pane {
             exited: None,
             hovered_link: None,
             title: String::new(),
+            auto_title: String::new(),
+            custom_title: None,
             title_generation: 0,
             agent: kelp_agents::PaneAgent::default(),
             done_seen: None,
@@ -450,12 +456,52 @@ impl Pane {
         }
     }
 
+    /// 程序用 OSC 0/2 设的标题。有自定义标题时只记下来，不改显示。
     pub fn set_title(&mut self, raw: &str) {
-        let title = crate::tabbar::display_title(raw);
-        if title != self.title {
-            self.title = title;
+        self.auto_title = crate::tabbar::display_title(raw);
+        self.refresh_title();
+    }
+
+    /// 用户给 tab 起名字（Rename tab）；`None` 或者清理后为空，就恢复程序设的标题。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
+    )]
+    pub fn set_custom_title(&mut self, name: Option<&str>) {
+        self.custom_title = name
+            .map(crate::tabbar::display_title)
+            .filter(|t| !t.trim().is_empty());
+        self.refresh_title();
+    }
+
+    /// 用户起的名字（Rename 对话框里预填它）。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
+    )]
+    pub fn custom_title(&self) -> Option<&str> {
+        self.custom_title.as_deref()
+    }
+
+    fn refresh_title(&mut self) {
+        let shown = self.custom_title.as_ref().unwrap_or(&self.auto_title);
+        if *shown != self.title {
+            self.title = shown.clone();
             self.title_generation += 1;
         }
+    }
+
+    /// 程序用 OSC 7 报告的当前目录（kelp-vt 已经解码成绝对路径；不支持的后端没有）。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
+    )]
+    pub fn cwd(&self) -> Option<PathBuf> {
+        self.core
+            .lock()
+            .cwd()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
     }
 
     /// 视口里某个格子上现在的超链接。
@@ -1672,6 +1718,60 @@ mod tests {
             .unwrap();
         assert!(wake > t0 && wake <= t0 + Duration::from_secs(1), "{wake:?}");
         assert_eq!(run.pane.tab_status(wake), None, "idle after the window");
+    }
+
+    /// Rename tab：自定义标题优先显示；程序再改标题只记下来；清掉自定义标题就恢复程序的。
+    #[test]
+    fn a_custom_title_wins_over_program_titles_until_cleared() {
+        let mut run = spawn("sleep 1");
+        run.pane.set_title("vim main.rs");
+        assert_eq!(run.pane.title, "vim main.rs");
+        let g = run.pane.title_generation;
+        run.pane.set_custom_title(Some("server"));
+        assert_eq!(run.pane.title, "server");
+        assert_eq!(run.pane.custom_title(), Some("server"));
+        assert_eq!(run.pane.title_generation, g + 1);
+        // 程序改标题：显示不变，也不让 tab 栏白白重建。
+        run.pane.set_title("htop");
+        assert_eq!(run.pane.title, "server");
+        assert_eq!(run.pane.title_generation, g + 1);
+        // 清掉自定义标题：显示程序最近一次设的。
+        run.pane.set_custom_title(None);
+        assert_eq!(run.pane.title, "htop");
+        assert_eq!(run.pane.custom_title(), None);
+        assert_eq!(run.pane.title_generation, g + 2);
+        // 空白名字等于清掉；名字也照样清理（bidi、控制字符）。
+        run.pane.set_custom_title(Some("   "));
+        assert_eq!(run.pane.custom_title(), None);
+        run.pane.set_custom_title(Some("my\u{202E}tab\u{1b}"));
+        assert_eq!(run.pane.title, "mytab");
+    }
+
+    /// Duplicate tab 用的目录：子进程用 OSC 7 报告的目录（kelp-vt 解码成路径）。
+    #[test]
+    fn cwd_comes_from_osc_7() {
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let script = "printf '\\033]7;file://host/tmp/my%%20dir\\007'";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        wait_exit(&notes);
+        assert_eq!(pane.cwd(), Some(PathBuf::from("/tmp/my dir")));
     }
 
     #[test]
