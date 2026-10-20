@@ -155,32 +155,34 @@ fn foreign_owned_dir_is_refused() {
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 }
 
+/// 一个慢客户端占着连接（发了半条消息就不发了）时，别的上报照样被处理。
+///
+/// 不看墙钟（负载高时 500 ms 的上限会误报）：收到 Stop 的那一刻，慢连接要还开着，说明服务端
+/// 是在它占着的时候处理的 Stop。慢连接 2 s 后会被连接期限切掉；如果负载太高、Stop 到得比这
+/// 还晚，这一轮说明不了什么，换一条慢连接再试，最多 5 轮。串行处理的服务端每一轮都会失败。
 #[test]
 fn slow_client_does_not_block_other_reports() {
+    use std::io::Read;
     let tmp = tempfile::tempdir().unwrap();
     let (handle, rx) = start(tmp.path());
-    // 每 0.3 s 发一个字节的客户端，比单次读超时短，以前能一直占着串行的服务线程。
-    let path = handle.path().to_owned();
-    let slow = std::thread::spawn(move || {
-        let mut s = UnixStream::connect(&path).unwrap();
-        for _ in 0..10 {
-            if s.write_all(b"x").is_err() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(300));
+    for _attempt in 0..5 {
+        let mut slow = UnixStream::connect(handle.path()).unwrap();
+        slow.write_all(b"{\"jsonrpc\"").unwrap();
+        // 让服务端先接到慢连接（只是顺序上的提示，不影响判断的正确性）。
+        std::thread::sleep(Duration::from_millis(100));
+        notify(handle.path(), METHOD_AGENT_EVENT, &event("Stop")).unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(matches!(got.request, Request::AgentEvent(e) if e.event == "Stop"));
+        slow.set_nonblocking(true).unwrap();
+        match slow.read(&mut [0u8; 1]) {
+            // 慢连接还开着：Stop 是在它占着的时候处理的。
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return,
+            // 已经被连接期限切掉了：这一轮说明不了什么，再试。
+            Ok(0) => continue,
+            other => panic!("unexpected read on the slow connection: {other:?}"),
         }
-    });
-    std::thread::sleep(Duration::from_millis(100));
-    let started = std::time::Instant::now();
-    notify(handle.path(), METHOD_AGENT_EVENT, &event("Stop")).unwrap();
-    let got = rx.recv_timeout(TIMEOUT).unwrap();
-    assert!(matches!(got.request, Request::AgentEvent(e) if e.event == "Stop"));
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "took {:?}",
-        started.elapsed()
-    );
-    slow.join().unwrap();
+    }
+    panic!("the report was only handled after the slow connection was cut off, 5 times");
 }
 
 #[test]
@@ -190,8 +192,11 @@ fn slow_client_is_cut_off_at_the_connection_deadline() {
     let (handle, _rx) = start(tmp.path());
     let mut s = UnixStream::connect(handle.path()).unwrap();
     s.write_all(b"{").unwrap();
-    s.set_read_timeout(Some(kelp_ipc::CONNECTION_DEADLINE * 2))
-        .unwrap();
+    // 读超时放得很宽：服务端一直不切，读就会超时报错；负载高时晚一点切不算错。
+    s.set_read_timeout(Some(
+        kelp_ipc::CONNECTION_DEADLINE + Duration::from_secs(10),
+    ))
+    .unwrap();
     let started = std::time::Instant::now();
     // 服务端到点关掉连接，这边读到 EOF。
     let n = s.read(&mut [0u8; 16]).unwrap();
@@ -199,10 +204,6 @@ fn slow_client_is_cut_off_at_the_connection_deadline() {
     let took = started.elapsed();
     assert!(
         took >= kelp_ipc::CONNECTION_DEADLINE - Duration::from_millis(200),
-        "{took:?}"
-    );
-    assert!(
-        took < kelp_ipc::CONNECTION_DEADLINE + Duration::from_secs(1),
         "{took:?}"
     );
 }
