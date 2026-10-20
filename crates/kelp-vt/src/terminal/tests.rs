@@ -1978,16 +1978,26 @@ fn clear_to_start_on_the_top_row_only_drops_scrollback() {
 fn clear_to_start_at_a_prompt_clears_the_screen() {
     use kelp_core::ClearOutcome;
     // 输入区（133;B 之后）、提示符区（133;A 之后），以及提示符行上已经 133;C 进了输出：
-    // 都算在提示符上。
+    // 都算在提示符上。光标不在 133;A 那一行时（输入折到下一行、两行的提示符）只能靠光标的语义区
+    // 判断；提示符正好写满一行时还处在 pending wrap，清屏后要去掉。
+    let wrapped_input = format!("\x1b]133;A\x07$ \x1b]133;B\x07{}", "x".repeat(25));
+    let full_prompt = format!("\x1b]133;A\x07{}", "p".repeat(20));
     for tail in [
         "\x1b]133;A\x07$ \x1b]133;B\x07ls",
         "\x1b]133;A\x07$ ",
         "\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07",
+        &wrapped_input,
+        "\x1b]133;A\x07line1\r\n> ",
+        "\x1b]133;A\x07line1\r\n> \x1b]133;B\x07ls",
+        &full_prompt,
     ] {
         let mut t = term();
         t.advance(b"1\r\n2\r\n3\r\n4\r\n5\r\nout\r\n", Instant::now());
         t.advance(tail.as_bytes(), Instant::now());
         let cursor = t.cursor_state();
+        if tail == full_prompt {
+            assert!(cursor.2, "写满一行的提示符应该停在 pending wrap");
+        }
         assert_eq!(
             t.clear_to_start(),
             ClearOutcome::ClearedAtPrompt,
