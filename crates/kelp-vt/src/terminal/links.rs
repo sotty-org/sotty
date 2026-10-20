@@ -16,11 +16,10 @@ const ENTRY_OVERHEAD: usize = 64;
 const MIN_HEADROOM: usize = MAX_TABLE_BYTES / 8;
 
 /// 表满、回收也腾不出地方时的退避状态。表里的链接都还在用的时候，每来一个新链接都扫一遍所有页
-/// 什么也回收不了，只会占着锁。退避期间新链接直接不登记，直到有行被修剪（可能释放链接），
-/// 或者被拒的新链接攒够 `retry` 个（屏幕被擦掉也会释放链接，但不经过修剪），才再按字节回收一次。
+/// 什么也回收不了，只会占着锁。退避期间新链接直接不登记，被拒的新链接攒够 `retry` 个才再按字节回收一次。
+/// 只看这一个条件：修剪、擦屏这类"可能释放了链接"的信号都可以用几个字节反复制造，拿它们当退出条件，
+/// 回收就又变成每个链接一次。代价是空间腾出来以后，最多再拒掉 `retry` 个链接（只是不能点击）才重新登记。
 struct Backoff {
-    /// 进入退避时两个屏幕被修剪掉的总行数。
-    pruned: u64,
     rejected: usize,
     retry: usize,
 }
@@ -96,21 +95,19 @@ impl Links {
     }
 
     /// `incoming` 是要登记的新项的字节数：表太长，或者加上它会超字节上限，就该回收了。
-    /// 超字节上限但在退避中（见 [`Backoff`]）时不回收。`pruned` 是两个屏幕被修剪掉的总行数。
-    pub(crate) fn needs_gc(&self, incoming: usize, pruned: u64) -> bool {
+    /// 超字节上限但在退避中（见 [`Backoff`]）时不回收。
+    pub(crate) fn needs_gc(&self, incoming: usize) -> bool {
         if self.index.len() >= self.gc_at {
             return true;
         }
         if self.bytes + incoming + ENTRY_OVERHEAD <= MAX_TABLE_BYTES {
             return false;
         }
-        self.backoff
-            .as_ref()
-            .is_none_or(|b| b.pruned != pruned || b.rejected >= b.retry)
+        self.backoff.as_ref().is_none_or(|b| b.rejected >= b.retry)
     }
 
     /// 只保留 `used` 里的 id，其余回收。已经在用的 id 不变。回收完剩余空间太少就进入退避。
-    pub(crate) fn retain(&mut self, used: impl Fn(u32) -> bool, pruned: u64) {
+    pub(crate) fn retain(&mut self, used: impl Fn(u32) -> bool) {
         self.collections += 1;
         for (i, slot) in self.uris.iter_mut().enumerate() {
             let id = i as u32 + 1;
@@ -124,7 +121,6 @@ impl Links {
         self.gc_at = (self.index.len() * 2).max(GC_MIN);
         // 被拒的链接攒到存活数那么多才重试：一次回收的代价和存活的链接数同阶，摊到每个被拒的链接上是常数。
         self.backoff = (MAX_TABLE_BYTES - self.bytes < MIN_HEADROOM).then(|| Backoff {
-            pruned,
             rejected: 0,
             retry: self.index.len().max(GC_MIN),
         });
@@ -146,7 +142,7 @@ mod tests {
         let b = l.intern(Some("x"), "https://a").unwrap();
         assert_ne!(a, b);
         assert_eq!(l.intern(None, "https://a"), Some(a));
-        l.retain(|id| id == b, 0);
+        l.retain(|id| id == b);
         assert_eq!(l.uri(a), None);
         assert_eq!(l.uri(b).as_deref(), Some("https://a"));
         let c = l.intern(None, "https://c").unwrap();
@@ -164,10 +160,10 @@ mod tests {
         }
         assert!(l.bytes <= MAX_TABLE_BYTES && n > 1000);
         // 全部回收掉之后又能登记，下一次回收要等表长到 GC_MIN。
-        l.retain(|_| false, 0);
+        l.retain(|_| false);
         assert_eq!(l.bytes, 0);
         assert!(l.intern(None, "x").is_some());
-        assert!(!l.needs_gc(0, 0));
+        assert!(!l.needs_gc(0));
         assert_eq!(l.gc_at, GC_MIN);
     }
 
@@ -181,18 +177,17 @@ mod tests {
         }
         let size = big.len() + 8;
         // 全部在用：回收不动，进入退避，表满期间不再触发回收。
-        l.retain(|_| true, 7);
-        assert!(!l.needs_gc(size, 7));
+        l.retain(|_| true);
+        assert!(!l.needs_gc(size));
         for i in 0..GC_MIN - 1 {
             assert_eq!(l.intern(None, &format!("{big}v{i}")), None);
         }
-        assert!(!l.needs_gc(size, 7));
-        // 有行被修剪，或者被拒的链接攒够了，都会再回收一次。
-        assert!(l.needs_gc(size, 8));
+        assert!(!l.needs_gc(size));
+        // 被拒的链接攒够了才再回收一次。
         assert_eq!(l.intern(None, &format!("{big}w")), None);
-        assert!(l.needs_gc(size, 7));
-        // 回收腾出了地方就退出退避。
-        l.retain(|id| id > 1000, 7);
+        assert!(l.needs_gc(size));
+        // 回收腾出了地方就退出退避，链接重新登记。
+        l.retain(|id| id > 1000);
         assert!(l.backoff.is_none());
         assert!(l.intern(None, &format!("{big}w")).is_some());
     }

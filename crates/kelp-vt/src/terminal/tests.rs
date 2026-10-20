@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use kelp_core::{GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEvent, TerminalCore};
+use kelp_core::{
+    GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEvent, TerminalCore, ViewPoint,
+};
 
 use super::Terminal;
 
@@ -795,9 +797,8 @@ fn hyperlink_table_is_bounded_and_gc_is_amortised() {
     );
 }
 
-/// 回归（M2 修复复查）：表里的链接都还在用、表满时，新链接不能每个都触发一次扫遍所有页的回收。
-#[test]
-fn full_hyperlink_table_does_not_rescan_per_link() {
+/// 200×50、主屏里铺满约 16 MiB 仍在使用的链接（2100 行 8000 字节的 URI，再加 300 行短链接），表已满。
+fn full_link_table() -> Terminal {
     let mut t = Terminal::new(TermConfig {
         size: GridSize {
             cols: 200,
@@ -814,22 +815,94 @@ fn full_hyperlink_table_does_not_rescan_per_link() {
     for i in 0..2100 {
         b.extend_from_slice(format!("\x1b]8;;{big}{i}\x1b\\{row}\x1b]8;;\x1b\\\r\n").as_bytes());
     }
+    for i in 0..300 {
+        b.extend_from_slice(format!("\x1b]8;;s{i}\x1b\\{row}\x1b]8;;\x1b\\\r\n").as_bytes());
+    }
     for c in b.chunks(65536) {
         t.advance(c, Instant::now());
     }
+    t
+}
+
+/// 把 `link(i)` 重复拼到约 64 KiB，连喂三块，每块的耗时都要在 `limit` 以内。
+fn assert_link_chunks_fast(t: &mut Terminal, what: &str, link: impl Fn(usize) -> String) {
+    // debug 构建慢一个数量级；release 下这些块都在 1 ms 以内（没修之前是秒级）。
+    let limit = Duration::from_millis(if cfg!(debug_assertions) { 300 } else { 30 });
     let mut b = Vec::new();
     let mut i = 0;
     while b.len() < 65000 {
-        b.extend_from_slice(format!("\x1b]8;;v{i}\x1b\\y\x1b]8;;\x1b\\").as_bytes());
+        b.extend_from_slice(link(i).as_bytes());
         i += 1;
     }
+    for k in 0..3 {
+        let start = Instant::now();
+        t.advance(&b, Instant::now());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < limit,
+            "{what} 第 {k} 块（{i} 个链接）占锁 {elapsed:?}"
+        );
+    }
+}
+
+/// 回归（M2 修复复查）：表里的链接都还在用、表满时，新链接不能每个都触发一次扫遍所有页的回收，
+/// 不管输入怎么构造（alt screen 里每行一次 ED 3 让修剪行数不停变化，也不行）。
+#[test]
+fn full_hyperlink_table_does_not_rescan_per_link() {
+    let mut t = full_link_table();
     let before = t.st.links.collections;
-    let start = Instant::now();
-    t.advance(&b, Instant::now());
-    let elapsed = start.elapsed();
+    assert_link_chunks_fast(&mut t, "主屏短链接", |i| {
+        format!("\x1b]8;;v{i}\x1b\\y\x1b]8;;\x1b\\")
+    });
     let scans = t.st.links.collections - before;
-    assert!(scans <= 2, "{i} 个新链接触发了 {scans} 次回收");
-    assert!(elapsed.as_millis() < 200, "占锁 {elapsed:?}");
+    assert!(scans <= 3, "回收了 {scans} 次");
+
+    let mut t = full_link_table();
+    t.advance(b"\x1b[?1049h\x1b[50;1H", Instant::now());
+    let mid = "u".repeat(2000);
+    assert_link_chunks_fast(&mut t, "alt 每行 ED 3", |i| {
+        format!("\n\x1b[3J\x1b]8;;v{i}\x1b\\y\x1b]8;;\x1b\\")
+    });
+    assert_link_chunks_fast(&mut t, "alt 每行 ED 3、2000 字节 URI", |i| {
+        format!("\n\x1b[3J\x1b]8;;{mid}{i}\x1b\\y\x1b]8;;\x1b\\")
+    });
+    assert_link_chunks_fast(&mut t, "alt 滚动", |i| {
+        format!("\n\x1b]8;;z{i}\x1b\\y\x1b]8;;\x1b\\")
+    });
+}
+
+/// 表满之后空间被腾出来（这里是 ED 3 + ED 2 清掉了所有链接），被拒的链接攒够阈值后能重新登记。
+#[test]
+fn hyperlinks_register_again_after_space_is_freed() {
+    let mut t = full_link_table();
+    let link = |t: &mut Terminal, uri: &str| {
+        t.advance(
+            format!("\x1b[1;1H\x1b]8;;{uri}\x1b\\y\x1b]8;;\x1b\\").as_bytes(),
+            Instant::now(),
+        );
+        t.hit_test(ViewPoint { row: 0, col: 0 })
+            .hyperlink
+            .map(|l| l.uri.to_string())
+    };
+    // 先让表进入退避。
+    let mut i = 0;
+    while t.st.links.collections == 0 || link(&mut t, &format!("a{i}")).is_some() {
+        i += 1;
+        assert!(i < 100_000, "表一直没满");
+    }
+    t.advance(b"\x1b[3J\x1b[2J", Instant::now());
+    let mut rejected = 0;
+    while link(&mut t, &format!("b{rejected}")).is_none() {
+        rejected += 1;
+        assert!(
+            rejected <= 2 * 4096,
+            "空间腾出来之后拒了 {rejected} 个还没恢复"
+        );
+    }
+    assert_eq!(
+        link(&mut t, "https://after").as_deref(),
+        Some("https://after")
+    );
 }
 
 /// 回归（M2 审查问题 3）：标题和通知去掉控制字符和 bidi 字符，并限制长度。
