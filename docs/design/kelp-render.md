@@ -548,7 +548,25 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 - 主题文件（TOML，schema 见 docs/research/theming.md §10.2）由 `Theme::from_toml(src, &ThemeOverrides)` 解析。自带主题放在 `crates/kelp-render/themes/`，用同一个解析器加载，列表是 `theme::builtin_themes()`；按名字找主题归 app。
   - 宽松解析：只有 TOML 语法错、`[terminal]` 的必填项（前景、背景、16 色）缺失或写错才整份失败；其余问题（可选项写错、不认识的键、明确写的颜色对比度不够）记成 `ThemeProblem`，主题照常生效。
   - `config.toml` 的 `[colors]` 由 `ThemeOverrides::from_table` 解析，先合并再推导，覆盖了背景，推导色也跟着变。
-  - `[ui]` 缺的颜色从 `[terminal]` 推导，再过对比度测试：text 对 chrome 和活动 tab 背景 ≥ 4.5，text_dim、accent、状态色对 chrome ≥ 3。不够时往白（深色）或黑（浅色）方向调亮度，取刚好达标的最小调整。
+  - `[ui]` 缺的颜色从 `[terminal]` 推导。前三条来自 theming.md §10.2，其余是实现定的值【决定，kelp-31】：
+
+    | 键 | 推导 |
+    |---|---|
+    | chrome_background | 深色：background 往 text 混 4%；浅色：往黑混 4%（§10.2） |
+    | text_dim | foreground 往 background 混 40%（§10.2） |
+    | accent、status_blocked / done / error | palette[4]、[3] / [4] / [1]（§10.2） |
+    | chrome_background_inactive | = background |
+    | tab_active_background | chrome 往 text 混 12% |
+    | tab_hover_background | chrome 往 text 混 6% |
+    | border | chrome 往 text 混 15% |
+    | close_hover_background（不对用户开放） | tab_active 往 text 混 10% |
+    | overlay_background | chrome，alpha 240 |
+    | overlay_border、overlay_text | = border、= text |
+    | text | = foreground |
+
+    "往 text 混"的 text 是明确写的 `ui.text`，没写就是 foreground。
+  - 对比度下限（WCAG）：text 对 chrome 和 tab_active ≥ 4.5，text_dim、accent、状态色对 chrome ≥ 3。推导出的颜色不够时调亮度，取刚好达标的最小调整：先往主题的方向（深色往白、浅色往黑），到头也不够（中灰背景，例如 #808080 上白字最多 3.9:1）再往另一边；两边都不够（text 要同时压在一深一浅两种背景上）就记一条 ThemeProblem。明确写的颜色不动，不够也只记问题。
+  - ThemeProblem 的 message 会原样显示给用户，用英文（小写开头的短句，不加句号），路径前缀由 app 加。
   - 明暗用 `kelp_core::Appearance`：`[meta] appearance`，没写时按背景亮度判断（`Appearance::from_background`），通过 `palette()` 交给内核应答 DSR 996。
 - 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。
 

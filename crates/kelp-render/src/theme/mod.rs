@@ -485,6 +485,11 @@ overlay_text = "#cdd6f4"
             ],
             "{problems:?}"
         );
+        // 这些文字原样显示给用户，必须是英文（前缀由 app 加）
+        assert!(
+            problems.iter().all(|p| p.message.is_ascii()),
+            "{problems:?}"
+        );
         assert_eq!(t.name, "");
         assert_eq!(t.appearance(), Appearance::Dark);
         assert_eq!(t.terminal.cursor, None);
@@ -576,6 +581,37 @@ overlay_text = "#cdd6f4"
         assert_eq!(
             readable(Rgb::new(200, 0, 0), black, 1.1),
             Rgb::new(200, 0, 0)
+        );
+    }
+
+    /// 中灰背景往主题的方向调到头也不够（#808080 上白字只有 3.9:1）：改往另一边调
+    #[test]
+    fn mid_gray_backgrounds_still_reach_the_floor() {
+        for (bg, light) in [("#808080", false), ("#8a8a8a", false), ("#5a5a5a", true)] {
+            let mut src = minimal("#e5e5e5", bg, XTERM16);
+            if light {
+                src = src.replace("name = \"T\"", "name = \"T\"\nappearance = \"light\"");
+            }
+            let (t, problems) = Theme::from_toml(&src, &none()).unwrap();
+            assert!(problems.is_empty(), "{bg}: {problems:?}");
+            for on in [t.ui.tab_bar_bg, t.ui.tab_active_bg] {
+                let r = contrast(rgb_of(t.ui.text), rgb_of(on));
+                assert!(r >= 4.5, "{bg}: text 对比度 {r:.2}");
+            }
+        }
+    }
+
+    /// 两个方向都调不到（chrome 很暗、活动 tab 很亮）时记一条问题，不能悄悄放过
+    #[test]
+    fn unreachable_contrast_floor_is_reported() {
+        let src = minimal("#e5e5e5", "#000000", XTERM16)
+            + "[ui]\nchrome_background = \"#202020\"\ntab_active_background = \"#b0b0b0\"\n";
+        let (_, problems) = Theme::from_toml(&src, &none()).unwrap();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.path == "ui.text" && p.message.contains("even after adjusting")),
+            "{problems:?}"
         );
     }
 

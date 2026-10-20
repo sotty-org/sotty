@@ -54,14 +54,14 @@ fn problem(path: impl Into<String>, message: impl Into<String>) -> ThemeProblem 
 fn parse_color(path: &str, v: &Value, alpha: bool) -> Result<Rgba, ThemeProblem> {
     let s = v
         .as_str()
-        .ok_or_else(|| problem(path, "应当是 \"#rrggbb\" 形式的字符串"))?;
+        .ok_or_else(|| problem(path, "should be a color like \"#rrggbb\""))?;
     let hex = s.strip_prefix('#').unwrap_or(s);
     let bad = || {
         problem(
             path,
             format!(
-                "颜色 {s:?} 不合法，应当是 #rrggbb{}",
-                if alpha { " 或 #rrggbbaa" } else { "" }
+                "{s:?} is not a color, use #rrggbb{}",
+                if alpha { " or #rrggbbaa" } else { "" }
             ),
         )
     };
@@ -135,8 +135,10 @@ impl ThemeOverrides {
             match (k.as_str(), v.as_table()) {
                 ("terminal", Some(t)) => out.terminal.read(t, true, &mut problems),
                 ("ui", Some(t)) => read_ui(t, &mut out.ui, &mut problems),
-                ("terminal" | "ui", None) => problems.push(problem(k.as_str(), "应当是一个表")),
-                _ => problems.push(problem(k.as_str(), "不认识的键，忽略")),
+                ("terminal" | "ui", None) => {
+                    problems.push(problem(k.as_str(), "should be a table"))
+                }
+                _ => problems.push(problem(k.as_str(), "unknown key is ignored")),
             }
         }
         (out, problems)
@@ -162,13 +164,13 @@ impl TerminalOverrides {
                 "selection_foreground" => set(&mut self.selection_foreground),
                 "palette" if !palette_table => {
                     let Some(a) = v.as_array() else {
-                        problems.push(problem(&path, "应当是 16 个颜色的数组"));
+                        problems.push(problem(&path, "should be a list of 16 colors"));
                         continue;
                     };
                     if a.len() != 16 {
                         problems.push(problem(
                             &path,
-                            format!("应当有 16 个颜色，实际 {} 个", a.len()),
+                            format!("should have 16 colors, not {}", a.len()),
                         ));
                         continue;
                     }
@@ -184,14 +186,14 @@ impl TerminalOverrides {
                 "palette" | "indexed" => {
                     let lo = if k == "palette" { 0 } else { 16 };
                     let Some(t) = v.as_table() else {
-                        problems.push(problem(&path, "应当是\"下标 → 颜色\"的表"));
+                        problems.push(problem(&path, "should be a table of index to color"));
                         continue;
                     };
                     for (i, c) in t {
                         let path = format!("{path}.{i}");
                         let Some(n) = i.parse::<u16>().ok().filter(|n| (lo..256).contains(n))
                         else {
-                            problems.push(problem(&path, format!("下标应当在 {lo}–255 之间")));
+                            problems.push(problem(&path, format!("index should be {lo} to 255")));
                             continue;
                         };
                         match parse_color(&path, c, false) {
@@ -202,7 +204,7 @@ impl TerminalOverrides {
                         }
                     }
                 }
-                _ => problems.push(problem(&path, "不认识的键，忽略")),
+                _ => problems.push(problem(&path, "unknown key is ignored")),
             }
         }
     }
@@ -227,7 +229,7 @@ fn read_ui(t: &Table, ui: &mut BTreeMap<String, Rgba>, problems: &mut Vec<ThemeP
     for (k, v) in t {
         let path = format!("ui.{k}");
         if !UI_KEYS.contains(&k.as_str()) {
-            problems.push(problem(&path, "不认识的键，忽略"));
+            problems.push(problem(&path, "unknown key is ignored"));
             continue;
         }
         match parse_color(&path, v, true) {
@@ -246,7 +248,7 @@ pub(super) fn parse(
 ) -> Result<(Theme, Vec<ThemeProblem>), ThemeError> {
     let doc: Table = src
         .parse()
-        .map_err(|e: toml::de::Error| problem("", format!("TOML 语法错误: {e}")))?;
+        .map_err(|e: toml::de::Error| problem("", format!("TOML syntax error: {e}")))?;
     let mut problems = Vec::new();
     let mut name = None;
     let mut appearance = None;
@@ -254,7 +256,7 @@ pub(super) fn parse(
     let mut ui = BTreeMap::new();
     for (k, v) in &doc {
         let Some(t) = v.as_table() else {
-            problems.push(problem(k.as_str(), "应当是一个表，忽略"));
+            problems.push(problem(k.as_str(), "should be a table, so it is ignored"));
             continue;
         };
         match k.as_str() {
@@ -265,22 +267,22 @@ pub(super) fn parse(
                         ("name", Some(s)) => name = Some(s.to_owned()),
                         ("appearance", Some("dark")) => appearance = Some(Appearance::Dark),
                         ("appearance", Some("light")) => appearance = Some(Appearance::Light),
-                        ("name", None) => problems.push(problem(&path, "应当是字符串")),
+                        ("name", None) => problems.push(problem(&path, "should be a string")),
                         ("appearance", _) => problems.push(problem(
                             &path,
-                            "应当是 \"light\" 或 \"dark\"，按背景亮度判断",
+                            "should be light or dark, guessing from the background",
                         )),
-                        _ => problems.push(problem(&path, "不认识的键，忽略")),
+                        _ => problems.push(problem(&path, "unknown key is ignored")),
                     }
                 }
             }
             "terminal" => term.read(t, false, &mut problems),
             "ui" => read_ui(t, &mut ui, &mut problems),
-            _ => problems.push(problem(k.as_str(), "不认识的键，忽略")),
+            _ => problems.push(problem(k.as_str(), "unknown key is ignored")),
         }
     }
     if name.is_none() {
-        problems.push(problem("meta.name", "缺少主题名"));
+        problems.push(problem("meta.name", "theme name is missing"));
     }
     // 必填项：缺了或写错都没有可以退回的值，整份主题不能用
     let required = |path: &str, ok: bool| -> Result<(), ThemeError> {
@@ -291,7 +293,7 @@ pub(super) fn parse(
             .iter()
             .find(|p| p.path == path || p.path.starts_with(&format!("{path}[")))
             .cloned()
-            .unwrap_or_else(|| problem(path, "缺少这一项")))
+            .unwrap_or_else(|| problem(path, "is missing")))
     };
     required("terminal.foreground", term.foreground.is_some())?;
     required("terminal.background", term.background.is_some())?;
@@ -363,37 +365,49 @@ fn derive_ui(
 ) -> UiColors {
     let (fg, bg) = (rgba(t.fg), rgba(t.bg));
     let (black, white) = (Rgba::rgb(0, 0, 0), Rgba::rgb(255, 255, 255));
-    let toward = match appearance {
-        Appearance::Dark => white,
-        Appearance::Light => black,
+    // 先往主题的方向调（深色往白、浅色往黑）；中灰背景往这边到头也不够（#808080 上白字只有 3.9:1），
+    // 再试另一边
+    let directions = match appearance {
+        Appearance::Dark => [white, black],
+        Appearance::Light => [black, white],
     };
     let get = |k: &str| given.get(k).copied();
+    // text 的原值（明确写的或前景），推导 chrome 和 tab_active 时往它混（§10.2）
+    let text0 = get("text").unwrap_or(fg);
     let chrome = get("chrome_background").unwrap_or(match appearance {
-        Appearance::Dark => mix(bg, fg, 0.04),
+        Appearance::Dark => mix(bg, text0, 0.04),
         Appearance::Light => mix(bg, black, 0.04),
     });
-    // 推导的颜色不够就调亮度；明确写的只记问题
-    let mut pick = |k: &str, derived: Rgba, on: &[(&str, Rgba)], min: f64| match get(k) {
-        Some(c) => {
-            for (bg_name, bg) in on {
-                let r = contrast(rgb(c), rgb(*bg));
-                if r < min {
-                    problems.push(problem(
-                        format!("ui.{k}"),
-                        format!("和 {bg_name} 的对比度只有 {r:.2}，建议至少 {min}"),
-                    ));
-                }
+    // 推导的颜色不够就调亮度，两个方向都调不到（要同时压在一深一浅两种背景上）也记一条问题；
+    // 明确写的颜色不动，只记问题
+    let mut pick = |k: &str, derived: Rgba, on: &[(&str, Rgba)], min: f64| {
+        let explicit = get(k);
+        let c = explicit.unwrap_or_else(|| {
+            let fits = |c: Rgba| on.iter().all(|(_, b)| contrast(rgb(c), rgb(*b)) >= min);
+            let tries = directions.map(|dir| {
+                on.iter()
+                    .fold(derived, |c, (_, b)| ensure_contrast(c, *b, min, dir))
+            });
+            tries.into_iter().find(|&c| fits(c)).unwrap_or(tries[0])
+        });
+        for (bg_name, bg) in on {
+            let r = contrast(rgb(c), rgb(*bg));
+            if r < min {
+                let message = if explicit.is_some() {
+                    format!("contrast with {bg_name} is only {r:.2}, at least {min} is recommended")
+                } else {
+                    format!(
+                        "contrast with {bg_name} is only {r:.2} even after adjusting, set ui.{k} explicitly"
+                    )
+                };
+                problems.push(problem(format!("ui.{k}"), message));
             }
-            c
         }
-        None => on
-            .iter()
-            .fold(derived, |c, (_, bg)| ensure_contrast(c, *bg, min, toward)),
+        c
     };
     let on_chrome = [("chrome_background", chrome)];
     // 活动 tab 的标题画在 tab_active 上，text 对它也要够。tab_active 推导时往 text 混，
     // 所以先用 text 的原值推导 tab_active，再让 text 对两者都达标
-    let text0 = get("text").unwrap_or(fg);
     let tab_active = get("tab_active_background").unwrap_or(mix(chrome, text0, 0.12));
     let text = pick(
         "text",
