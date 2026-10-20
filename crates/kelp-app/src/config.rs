@@ -15,8 +15,8 @@ use serde::Deserialize;
 /// 配置文件大于这个就不读：正常的配置只有几百字节。
 const MAX_BYTES: u64 = 1 << 20;
 
-const MIN_FONT_SIZE: f32 = 4.0;
-const MAX_FONT_SIZE: f32 = 200.0;
+pub const MIN_FONT_SIZE: f32 = 4.0;
+pub const MAX_FONT_SIZE: f32 = 200.0;
 /// 回退字体最多这么多个，字体名最多这么多个字符：再多不是正常配置，只会拖慢字体查找。
 const MAX_FALLBACK: usize = 16;
 const MAX_NAME_CHARS: usize = 256;

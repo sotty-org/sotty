@@ -499,8 +499,8 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 
 kelp-f1 定的顺序，命令表扩展插在 2 之前：
 
-1. 命令表扩展（已经做了一半）：字号加减、`When` 和菜单项变灰、`dispatch`。"Reload configuration" 也作为一条命令放在这里；
-2. 配置键（§9.1）和热重载（§9.2）；
+1. 命令表扩展：字号加减、`When` 和菜单项变灰、`dispatch`；
+2. 配置键（§9.1）和热重载（§9.2）。"Reload configuration" 这条命令跟热重载一起加，在那之前它没有可执行的内容；
 3. 外观切换链路（§8.4、§8.5）。依赖 kelp-31 的 `from_toml`，以及内核 `set_palette` 带 appearance 的接口；
 4. 自带主题（§8.8）；
 5. `kelp import`（§9.3）。

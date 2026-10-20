@@ -2,6 +2,7 @@
 //! UI 决定见 `docs/design/kelp-core.md` 末尾）。命中快捷键的按键不再交给内核编码。
 //!
 //! v1 写死，不做配置。macOS 用 Cmd，其他平台用 Ctrl+Shift，切 tab 用 Alt+数字。
+//! 启用条件、分发顺序见 `docs/design/kelp-shell.md` §10。
 
 use kelp_platform::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -21,6 +22,9 @@ pub enum Action {
     ScrollPageDown,
     ScrollToTop,
     ScrollToBottom,
+    IncreaseFontSize,
+    DecreaseFontSize,
+    ResetFontSize,
     Quit,
 }
 
@@ -61,8 +65,40 @@ pub struct Chord {
     pub mods: ModifiersState,
 }
 
+/// 命令什么时候可用。菜单项据此变灰；不可用时快捷键照样被吃掉，不交给终端
+/// （§10.3：变灰的菜单项也会吃掉 key equivalent，两条路径保持一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    Always,
+    HasSelection,
+    HasTab,
+    MultipleTabs,
+    /// 第 n 个（0 起）tab 存在。
+    TabExists(usize),
+}
+
+/// 判断启用条件要用的状态。选区要锁内核才知道，所以做成按需查询。
+pub trait CommandState {
+    fn tab_count(&self) -> usize;
+    fn has_selection(&self) -> bool;
+}
+
+impl When {
+    pub fn holds(self, state: &dyn CommandState) -> bool {
+        match self {
+            When::Always => true,
+            When::HasSelection => state.has_selection(),
+            When::HasTab => state.tab_count() > 0,
+            When::MultipleTabs => state.tab_count() > 1,
+            When::TabExists(i) => i < state.tab_count(),
+        }
+    }
+}
+
 pub struct Command {
     pub action: Action,
+    /// 稳定的名字，给以后的配置文件改快捷键、命令面板和日志用；表里的下标会随增删变化。
+    pub id: &'static str,
     /// 菜单里显示的标题（英文，sentence case）。
     pub title: &'static str,
     pub menu: Option<MenuSlot>,
@@ -71,6 +107,9 @@ pub struct Command {
     /// 第一个是菜单上显示的那个，其余是同一命令的别名。
     pub mac: &'static [Chord],
     pub other: &'static [Chord],
+    pub when: When,
+    /// 按住不放产生的自动重复要不要执行。
+    pub repeat: bool,
 }
 
 const CMD: ModifiersState = ModifiersState::SUPER;
@@ -96,6 +135,7 @@ const fn named(key: NamedKey, mods: ModifiersState) -> Chord {
 
 const fn cmd(
     action: Action,
+    id: &'static str,
     title: &'static str,
     menu: Option<MenuSlot>,
     mac: &'static [Chord],
@@ -103,11 +143,14 @@ const fn cmd(
 ) -> Command {
     Command {
         action,
+        id,
         title,
         menu,
         separator_before: false,
         mac,
         other,
+        when: When::Always,
+        repeat: false,
     }
 }
 
@@ -118,160 +161,288 @@ const fn after_separator(command: Command) -> Command {
     }
 }
 
+const fn when(when: When, command: Command) -> Command {
+    Command { when, ..command }
+}
+
+/// 切 tab、翻页、调字号：按住不放时跟着重复。新建、关闭、退出不重复，否则按住 Cmd+W
+/// 会把 tab 一个个全关掉。
+const fn repeats(command: Command) -> Command {
+    Command {
+        repeat: true,
+        ..command
+    }
+}
+
 use Action as A;
 use MenuSlot as M;
 
 pub static COMMANDS: &[Command] = &[
     cmd(
         A::NewTab,
+        "new_tab",
         "New tab",
         Some(M::Shell),
         &[ch("t", CMD)],
         &[ch("t", CTRL_SHIFT)],
     ),
-    cmd(
-        A::CloseTab,
-        "Close tab",
-        Some(M::Shell),
-        &[ch("w", CMD)],
-        &[ch("w", CTRL_SHIFT)],
+    when(
+        When::HasTab,
+        cmd(
+            A::CloseTab,
+            "close_tab",
+            "Close tab",
+            Some(M::Shell),
+            &[ch("w", CMD)],
+            &[ch("w", CTRL_SHIFT)],
+        ),
     ),
-    cmd(
-        A::Copy,
-        "Copy",
-        Some(M::Edit),
-        &[ch("c", CMD)],
-        &[ch("c", CTRL_SHIFT)],
+    when(
+        When::HasSelection,
+        cmd(
+            A::Copy,
+            "copy",
+            "Copy",
+            Some(M::Edit),
+            &[ch("c", CMD)],
+            &[ch("c", CTRL_SHIFT)],
+        ),
     ),
-    cmd(
-        A::Paste,
-        "Paste",
-        Some(M::Edit),
-        &[ch("v", CMD)],
-        &[ch("v", CTRL_SHIFT)],
+    when(
+        When::HasTab,
+        cmd(
+            A::Paste,
+            "paste",
+            "Paste",
+            Some(M::Edit),
+            &[ch("v", CMD)],
+            &[ch("v", CTRL_SHIFT)],
+        ),
     ),
-    cmd(
-        A::ScrollPageUp,
-        "Scroll up one page",
+    repeats(when(
+        When::HasTab,
+        cmd(
+            A::ScrollPageUp,
+            "scroll_page_up",
+            "Scroll up one page",
+            Some(M::View),
+            &[named(NamedKey::PageUp, SHIFT)],
+            &[named(NamedKey::PageUp, SHIFT)],
+        ),
+    )),
+    repeats(when(
+        When::HasTab,
+        cmd(
+            A::ScrollPageDown,
+            "scroll_page_down",
+            "Scroll down one page",
+            Some(M::View),
+            &[named(NamedKey::PageDown, SHIFT)],
+            &[named(NamedKey::PageDown, SHIFT)],
+        ),
+    )),
+    when(
+        When::HasTab,
+        cmd(
+            A::ScrollToTop,
+            "scroll_to_top",
+            "Scroll to top",
+            Some(M::View),
+            &[named(NamedKey::ArrowUp, CMD)],
+            &[],
+        ),
+    ),
+    when(
+        When::HasTab,
+        cmd(
+            A::ScrollToBottom,
+            "scroll_to_bottom",
+            "Scroll to bottom",
+            Some(M::View),
+            &[named(NamedKey::ArrowDown, CMD)],
+            &[],
+        ),
+    ),
+    // 按住 Shift 时 logical key 是 `+`：Cmd+Shift+= 不匹配菜单上的 "="，会走到键盘路径，
+    // 所以把 `+` 列成别名。其他平台先不给字号快捷键：Ctrl+- 是终端里的 ^_。
+    repeats(after_separator(cmd(
+        A::IncreaseFontSize,
+        "increase_font_size",
+        "Increase font size",
         Some(M::View),
-        &[named(NamedKey::PageUp, SHIFT)],
-        &[named(NamedKey::PageUp, SHIFT)],
-    ),
-    cmd(
-        A::ScrollPageDown,
-        "Scroll down one page",
-        Some(M::View),
-        &[named(NamedKey::PageDown, SHIFT)],
-        &[named(NamedKey::PageDown, SHIFT)],
-    ),
-    cmd(
-        A::ScrollToTop,
-        "Scroll to top",
-        Some(M::View),
-        &[named(NamedKey::ArrowUp, CMD)],
+        &[ch("=", CMD), ch("+", CMD), ch("+", CMD_SHIFT)],
         &[],
-    ),
-    cmd(
-        A::ScrollToBottom,
-        "Scroll to bottom",
+    ))),
+    repeats(cmd(
+        A::DecreaseFontSize,
+        "decrease_font_size",
+        "Decrease font size",
         Some(M::View),
-        &[named(NamedKey::ArrowDown, CMD)],
+        &[ch("-", CMD)],
+        &[],
+    )),
+    cmd(
+        A::ResetFontSize,
+        "reset_font_size",
+        "Reset font size",
+        Some(M::View),
+        &[ch("0", CMD)],
         &[],
     ),
     // 按住 Shift 时 logical key 可能已经是 `{` / `}`，两种都认；菜单上用带 Shift 的那个。
-    cmd(
-        A::PrevTab,
-        "Show previous tab",
-        Some(M::Window),
-        &[ch("{", CMD_SHIFT), ch("[", CMD_SHIFT)],
-        &[named(NamedKey::Tab, CTRL_SHIFT)],
-    ),
-    cmd(
-        A::NextTab,
-        "Show next tab",
-        Some(M::Window),
-        &[ch("}", CMD_SHIFT), ch("]", CMD_SHIFT)],
-        &[named(NamedKey::Tab, CTRL)],
-    ),
-    after_separator(cmd(
-        A::SelectTab(0),
-        "Select tab 1",
-        Some(M::Window),
-        &[ch("1", CMD)],
-        &[ch("1", ALT)],
+    repeats(when(
+        When::MultipleTabs,
+        cmd(
+            A::PrevTab,
+            "previous_tab",
+            "Show previous tab",
+            Some(M::Window),
+            &[ch("{", CMD_SHIFT), ch("[", CMD_SHIFT)],
+            &[named(NamedKey::Tab, CTRL_SHIFT)],
+        ),
     )),
-    cmd(
-        A::SelectTab(1),
-        "Select tab 2",
-        Some(M::Window),
-        &[ch("2", CMD)],
-        &[ch("2", ALT)],
+    repeats(when(
+        When::MultipleTabs,
+        cmd(
+            A::NextTab,
+            "next_tab",
+            "Show next tab",
+            Some(M::Window),
+            &[ch("}", CMD_SHIFT), ch("]", CMD_SHIFT)],
+            &[named(NamedKey::Tab, CTRL)],
+        ),
+    )),
+    when(
+        When::TabExists(0),
+        after_separator(cmd(
+            A::SelectTab(0),
+            "select_tab_1",
+            "Select tab 1",
+            Some(M::Window),
+            &[ch("1", CMD)],
+            &[ch("1", ALT)],
+        )),
     ),
-    cmd(
-        A::SelectTab(2),
-        "Select tab 3",
-        Some(M::Window),
-        &[ch("3", CMD)],
-        &[ch("3", ALT)],
+    when(
+        When::TabExists(1),
+        cmd(
+            A::SelectTab(1),
+            "select_tab_2",
+            "Select tab 2",
+            Some(M::Window),
+            &[ch("2", CMD)],
+            &[ch("2", ALT)],
+        ),
     ),
-    cmd(
-        A::SelectTab(3),
-        "Select tab 4",
-        Some(M::Window),
-        &[ch("4", CMD)],
-        &[ch("4", ALT)],
+    when(
+        When::TabExists(2),
+        cmd(
+            A::SelectTab(2),
+            "select_tab_3",
+            "Select tab 3",
+            Some(M::Window),
+            &[ch("3", CMD)],
+            &[ch("3", ALT)],
+        ),
     ),
-    cmd(
-        A::SelectTab(4),
-        "Select tab 5",
-        Some(M::Window),
-        &[ch("5", CMD)],
-        &[ch("5", ALT)],
+    when(
+        When::TabExists(3),
+        cmd(
+            A::SelectTab(3),
+            "select_tab_4",
+            "Select tab 4",
+            Some(M::Window),
+            &[ch("4", CMD)],
+            &[ch("4", ALT)],
+        ),
     ),
-    cmd(
-        A::SelectTab(5),
-        "Select tab 6",
-        Some(M::Window),
-        &[ch("6", CMD)],
-        &[ch("6", ALT)],
+    when(
+        When::TabExists(4),
+        cmd(
+            A::SelectTab(4),
+            "select_tab_5",
+            "Select tab 5",
+            Some(M::Window),
+            &[ch("5", CMD)],
+            &[ch("5", ALT)],
+        ),
     ),
-    cmd(
-        A::SelectTab(6),
-        "Select tab 7",
-        Some(M::Window),
-        &[ch("7", CMD)],
-        &[ch("7", ALT)],
+    when(
+        When::TabExists(5),
+        cmd(
+            A::SelectTab(5),
+            "select_tab_6",
+            "Select tab 6",
+            Some(M::Window),
+            &[ch("6", CMD)],
+            &[ch("6", ALT)],
+        ),
     ),
-    cmd(
-        A::SelectTab(7),
-        "Select tab 8",
-        Some(M::Window),
-        &[ch("8", CMD)],
-        &[ch("8", ALT)],
+    when(
+        When::TabExists(6),
+        cmd(
+            A::SelectTab(6),
+            "select_tab_7",
+            "Select tab 7",
+            Some(M::Window),
+            &[ch("7", CMD)],
+            &[ch("7", ALT)],
+        ),
     ),
-    cmd(
-        A::SelectLastTab,
-        "Select last tab",
-        Some(M::Window),
-        &[ch("9", CMD)],
-        &[ch("9", ALT)],
+    when(
+        When::TabExists(7),
+        cmd(
+            A::SelectTab(7),
+            "select_tab_8",
+            "Select tab 8",
+            Some(M::Window),
+            &[ch("8", CMD)],
+            &[ch("8", ALT)],
+        ),
     ),
-    cmd(A::Quit, "Quit", None, &[ch("q", CMD)], &[]),
+    when(
+        When::HasTab,
+        cmd(
+            A::SelectLastTab,
+            "select_last_tab",
+            "Select last tab",
+            Some(M::Window),
+            &[ch("9", CMD)],
+            &[ch("9", ALT)],
+        ),
+    ),
+    cmd(A::Quit, "quit", "Quit", None, &[ch("q", CMD)], &[]),
 ];
 
-/// 按住快捷键不放产生的自动重复要不要执行：只有切 tab 和翻页会重复，新建、关闭、退出都
-/// 不重复，否则按住 Cmd+W 会把 tab 一个个全关掉。键盘和菜单两条路径都用它。
+fn command(action: Action) -> Option<&'static Command> {
+    COMMANDS.iter().find(|c| c.action == action)
+}
+
+/// 命令的字符串 id，日志里用它，比 `Action` 的 Debug 输出稳定。
+pub fn id(action: Action) -> &'static str {
+    command(action).map_or("unknown", |c| c.id)
+}
+
+/// 按住快捷键不放产生的自动重复要不要执行（看表里的 `repeat`）。键盘和菜单两条路径都用它。
 pub fn runs_on(action: Action, repeat: bool) -> bool {
-    !repeat
-        || matches!(
-            action,
-            Action::NextTab | Action::PrevTab | Action::ScrollPageUp | Action::ScrollPageDown
-        )
+    !repeat || command(action).is_some_and(|c| c.repeat)
+}
+
+/// 命令现在可不可用。菜单项的启用状态、键盘和菜单触发时都用它。
+pub fn available(action: Action, state: &dyn CommandState) -> bool {
+    command(action).is_some_and(|c| c.when.holds(state))
 }
 
 /// 菜单回调传回来的编号就是命令在表里的下标。
 pub fn action(id: CommandId) -> Option<Action> {
     COMMANDS.get(id as usize).map(|c| c.action)
+}
+
+/// 菜单项现在是否可用（AppKit 的 validateMenuItem 问的就是这个）。
+pub fn menu_item_enabled(id: CommandId, state: &dyn CommandState) -> bool {
+    COMMANDS
+        .get(id as usize)
+        .is_some_and(|c| c.when.holds(state))
 }
 
 pub fn lookup(platform: Platform, key: &Key, mods: ModifiersState) -> Option<Action> {
@@ -283,6 +454,47 @@ pub fn lookup(platform: Platform, key: &Key, mods: ModifiersState) -> Option<Act
                 .any(|chord| matches(chord, key, mods))
         })
         .map(|c| c.action)
+}
+
+/// 一次按下（或菜单触发）该怎么处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    Run(Action),
+    /// 是快捷键，但现在不执行（不可用，或者是不该重复的自动重复）：按键吃掉，不交给终端。
+    Swallow,
+    /// 不是快捷键，交给终端编码。
+    Unbound,
+}
+
+/// 键盘路径的分发规则（§10.3）。组字中的按键到不了这里（winit 交给了输入法），带 Cmd 的
+/// 快捷键大多也到不了（菜单先拿到），所以这里只需要看表、看可用性和自动重复。
+pub fn dispatch(
+    platform: Platform,
+    key: &Key,
+    mods: ModifiersState,
+    repeat: bool,
+    state: &dyn CommandState,
+) -> Dispatch {
+    match lookup(platform, key, mods) {
+        None => Dispatch::Unbound,
+        Some(action) => decide(action, repeat, state),
+    }
+}
+
+/// 菜单路径：菜单项已经匹配上了，只看可用性和自动重复。
+pub fn dispatch_menu(id: CommandId, repeat: bool, state: &dyn CommandState) -> Dispatch {
+    match action(id) {
+        None => Dispatch::Swallow,
+        Some(action) => decide(action, repeat, state),
+    }
+}
+
+fn decide(action: Action, repeat: bool, state: &dyn CommandState) -> Dispatch {
+    if runs_on(action, repeat) && available(action, state) {
+        Dispatch::Run(action)
+    } else {
+        Dispatch::Swallow
+    }
 }
 
 fn chords(command: &Command, platform: Platform) -> &'static [Chord] {
@@ -505,6 +717,153 @@ mod tests {
         for action in [Action::NextTab, Action::PrevTab, Action::ScrollPageUp] {
             assert!(runs_on(action, true), "{action:?} should repeat");
         }
+    }
+
+    /// 测试用的状态：tab 数和有没有选区。
+    struct State(usize, bool);
+
+    impl CommandState for State {
+        fn tab_count(&self) -> usize {
+            self.0
+        }
+        fn has_selection(&self) -> bool {
+            self.1
+        }
+    }
+
+    #[test]
+    fn ids_are_unique_snake_case() {
+        for (i, a) in COMMANDS.iter().enumerate() {
+            assert!(
+                !a.id.is_empty()
+                    && a.id.starts_with(|c: char| c.is_ascii_lowercase())
+                    && a.id
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                    && !a.id.contains("__")
+                    && !a.id.ends_with('_'),
+                "{:?} is not snake_case",
+                a.id
+            );
+            assert!(
+                COMMANDS[i + 1..].iter().all(|b| b.id != a.id),
+                "{:?} is used twice",
+                a.id
+            );
+            assert_eq!(id(a.action), a.id);
+        }
+    }
+
+    #[test]
+    fn when_at_the_edges() {
+        let none = State(0, false);
+        let one = State(1, false);
+        let two = State(2, true);
+        let many = State(30, false);
+        assert!(When::Always.holds(&none));
+        assert!(!When::HasTab.holds(&none) && When::HasTab.holds(&one));
+        assert!(!When::MultipleTabs.holds(&one) && When::MultipleTabs.holds(&two));
+        assert!(!When::HasSelection.holds(&one) && When::HasSelection.holds(&two));
+        assert!(!When::TabExists(0).holds(&none) && When::TabExists(0).holds(&one));
+        assert!(!When::TabExists(1).holds(&one) && When::TabExists(1).holds(&two));
+        assert!(When::TabExists(7).holds(&many));
+        assert!(!When::TabExists(8).holds(&State(8, false)));
+    }
+
+    #[test]
+    fn select_last_tab_needs_a_tab_only() {
+        // Cmd+9 只要有 tab 就能用，哪怕只有一个
+        assert!(available(Action::SelectLastTab, &State(1, false)));
+        assert!(!available(Action::SelectLastTab, &State(0, false)));
+        assert!(
+            !available(Action::SelectTab(8), &State(30, false)),
+            "not in the table"
+        );
+    }
+
+    #[test]
+    fn dispatch_rules() {
+        let mac = Platform::Mac;
+        let state = State(1, false);
+        // 不是快捷键：交给终端
+        assert_eq!(
+            dispatch(mac, &ch("c"), CTRL, false, &state),
+            Dispatch::Unbound
+        );
+        // 可用就执行
+        assert_eq!(
+            dispatch(mac, &ch("t"), CMD, false, &state),
+            Dispatch::Run(Action::NewTab)
+        );
+        // 不可用：吃掉，不交给终端（没有选区时 Cmd+C 不发给程序）
+        assert_eq!(
+            dispatch(mac, &ch("c"), CMD, false, &state),
+            Dispatch::Swallow
+        );
+        assert_eq!(
+            dispatch(mac, &ch("c"), CMD, false, &State(1, true)),
+            Dispatch::Run(Action::Copy)
+        );
+        // 只有一个 tab 时切换无事可做，也吃掉
+        assert_eq!(
+            dispatch(mac, &ch("]"), CMD_SHIFT, false, &state),
+            Dispatch::Swallow
+        );
+        // 不重复的命令在自动重复时吃掉；会重复的照常执行
+        assert_eq!(
+            dispatch(mac, &ch("w"), CMD, true, &state),
+            Dispatch::Swallow
+        );
+        assert_eq!(
+            dispatch(mac, &ch("="), CMD, true, &state),
+            Dispatch::Run(Action::IncreaseFontSize)
+        );
+        // 多按一个修饰键不算命中
+        assert_eq!(
+            dispatch(mac, &ch("t"), CMD | ALT, false, &state),
+            Dispatch::Unbound
+        );
+    }
+
+    #[test]
+    fn menu_dispatch_matches_the_keyboard() {
+        let spec = menu_bar();
+        let state = State(1, false);
+        for menu in &spec.menus {
+            for item in &menu.items {
+                let MenuItemSpec::Command { id: menu_id, .. } = item else {
+                    continue;
+                };
+                let command = &COMMANDS[*menu_id as usize];
+                for repeat in [false, true] {
+                    let want = decide(command.action, repeat, &state);
+                    assert_eq!(dispatch_menu(*menu_id, repeat, &state), want);
+                }
+                assert_eq!(
+                    menu_item_enabled(*menu_id, &state),
+                    command.when.holds(&state)
+                );
+            }
+        }
+        // 认不出的编号：吃掉，菜单项也不可用
+        assert_eq!(dispatch_menu(9999, false, &state), Dispatch::Swallow);
+        assert!(!menu_item_enabled(9999, &state));
+    }
+
+    #[test]
+    fn font_size_shortcuts() {
+        let mac = Platform::Mac;
+        assert_eq!(lookup(mac, &ch("="), CMD), Some(Action::IncreaseFontSize));
+        // 美式键盘上按 Cmd+Shift+= 得到的是 `+`
+        assert_eq!(
+            lookup(mac, &ch("+"), CMD_SHIFT),
+            Some(Action::IncreaseFontSize)
+        );
+        assert_eq!(lookup(mac, &ch("-"), CMD), Some(Action::DecreaseFontSize));
+        assert_eq!(lookup(mac, &ch("0"), CMD), Some(Action::ResetFontSize));
+        // 其他平台不占：Ctrl+- 是终端里的 ^_
+        assert_eq!(lookup(Platform::Other, &ch("-"), CTRL), None);
+        assert!(!runs_on(Action::ResetFontSize, true));
     }
 
     #[test]

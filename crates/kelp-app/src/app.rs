@@ -3,8 +3,12 @@
 //! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，通过 [`EventLoopProxy`] 把唤醒和内核事件送回来。
 //! 渲染器还没接入，`RedrawRequested` 里只刷新快照。
 
+#[cfg(target_os = "macos")]
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::process::ExitStatus;
+#[cfg(target_os = "macos")]
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -31,11 +35,11 @@ use kelp_render::{
 };
 
 use crate::chrome::{self, Chrome, ChromeInput, TabPlacement};
-use crate::commands::{self, Action, Platform};
+use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
-use crate::pane::{Pane, SpawnOptions, WakeupGate};
+use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
 use crate::probe;
 use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
@@ -200,8 +204,49 @@ pub struct App {
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
     ipc: Option<kelp_ipc::ServerHandle>,
     tokens: Tokens,
+    /// 运行时的字号（pt），Cmd+=/- 调的是它；Reset font size 回到 `config.font.size`。
+    font_size: f32,
     #[cfg(target_os = "macos")]
     menu_bar: Option<kelp_platform::MenuBar>,
+    /// 给菜单的 validateMenuItem 用的状态快照，每轮事件之后同步。
+    #[cfg(target_os = "macos")]
+    menu_state: Rc<MenuState>,
+}
+
+/// AppKit 问菜单项能不能用时，App 正被事件循环借着，拿不到。所以 App 每轮事件之后把要用的
+/// 状态抄一份到这里，菜单的回调只读它。选区随时会变（子进程输出也会清掉它），不抄，用时锁
+/// 活动 tab 的内核现查。
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct MenuState {
+    tab_count: Cell<usize>,
+    active_core: RefCell<Option<SharedCore>>,
+}
+
+#[cfg(target_os = "macos")]
+impl CommandState for MenuState {
+    fn tab_count(&self) -> usize {
+        self.tab_count.get()
+    }
+
+    fn has_selection(&self) -> bool {
+        // 同步时正借着（理论上不会和菜单回调重叠）就当作有，宁可多一次空操作，也不让 Cmd+C 变灰。
+        self.active_core.try_borrow().map_or(true, |core| {
+            core.as_ref()
+                .is_some_and(|core| core.lock().selection_text().is_some())
+        })
+    }
+}
+
+impl CommandState for App {
+    fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    fn has_selection(&self) -> bool {
+        self.active_pane()
+            .is_some_and(|p| p.core().lock().selection_text().is_some())
+    }
 }
 
 impl App {
@@ -214,6 +259,7 @@ impl App {
         Self {
             proxy,
             core_factory,
+            font_size: loaded.config.font.size,
             config: loaded.config,
             config_problems: loaded.problems,
             window: None,
@@ -235,6 +281,8 @@ impl App {
             tokens: Tokens::default(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
+            #[cfg(target_os = "macos")]
+            menu_state: Rc::default(),
         }
     }
 
@@ -616,7 +664,7 @@ impl App {
     }
 
     fn perform(&mut self, event_loop: &ActiveEventLoop, action: Action) {
-        debug!("shortcut {action:?}");
+        debug!("command {}", commands::id(action));
         let previous = self.tabs.active();
         match action {
             Action::NewTab => self.open_tab(event_loop),
@@ -643,11 +691,45 @@ impl App {
             }
             Action::Quit => event_loop.exit(),
             Action::Copy => self.copy_selection(),
-            Action::Paste => self.paste(),
+            Action::Paste => {
+                // 菜单先于输入法拿到 Cmd+V。不先丢掉组字的话，粘贴的内容会插在组字前面
+                // （kelp-shell.md §10.3）。
+                if let Some(id) = previous {
+                    self.cancel_composition(id);
+                }
+                self.paste();
+            }
             Action::ScrollPageUp => self.scroll(ViewportScroll::Pages(1)),
             Action::ScrollPageDown => self.scroll(ViewportScroll::Pages(-1)),
             Action::ScrollToTop => self.scroll(ViewportScroll::Top),
             Action::ScrollToBottom => self.scroll(ViewportScroll::Bottom),
+            Action::IncreaseFontSize => self.set_font_size(self.font_size + FONT_SIZE_STEP),
+            Action::DecreaseFontSize => self.set_font_size(self.font_size - FONT_SIZE_STEP),
+            Action::ResetFontSize => self.set_font_size(self.config.font.size),
+        }
+    }
+
+    /// 换字号，限制在配置允许的范围里。渲染器返回的是整窗的网格，不能直接用：网格只占
+    /// `chrome.grid` 那一块，要按它重算。
+    fn set_font_size(&mut self, size: f32) {
+        let size = size.clamp(config::MIN_FONT_SIZE, config::MAX_FONT_SIZE);
+        let Some(w) = &mut self.window else { return };
+        if let Err(err) = w.renderer.set_font_size(size) {
+            warn!("failed to set font size {size}: {err:#}");
+            return;
+        }
+        self.font_size = size;
+        w.tab_bar = None;
+        let grid = w.renderer.grid_size_for(w.chrome.grid);
+        self.grid_changed(grid);
+    }
+
+    /// 把菜单回调要用的状态抄过去（见 [`MenuState`]）。
+    #[cfg(target_os = "macos")]
+    fn sync_menu_state(&self) {
+        self.menu_state.tab_count.set(self.tabs.len());
+        if let Ok(mut core) = self.menu_state.active_core.try_borrow_mut() {
+            *core = self.active_pane().map(|p| p.core().clone());
         }
     }
 
@@ -784,15 +866,16 @@ impl App {
             }
             return;
         }
-        if let Some(action) = commands::lookup(
+        match commands::dispatch(
             Platform::current(),
             &event.logical_key,
             self.modifiers.state(),
+            event.repeat,
+            self,
         ) {
-            if commands::runs_on(action, event.repeat) {
-                self.perform(event_loop, action);
-            }
-            return;
+            Dispatch::Run(action) => return self.perform(event_loop, action),
+            Dispatch::Swallow => return,
+            Dispatch::Unbound => {}
         }
 
         let Some(id) = self.tabs.active() else { return };
@@ -1391,10 +1474,15 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(target_os = "macos")]
         {
             let proxy = self.proxy.clone();
-            self.menu_bar =
-                kelp_platform::MenuBar::install(&commands::menu_bar(), move |id, repeat| {
+            let state = self.menu_state.clone();
+            self.menu_bar = kelp_platform::MenuBar::install(
+                &commands::menu_bar(),
+                move |id, repeat| {
                     let _ = proxy.send_event(UserEvent::Command(id, repeat));
-                });
+                },
+                move |id| commands::menu_item_enabled(id, &*state),
+            );
+            self.sync_menu_state();
         }
         let proxy = Mutex::new(self.proxy.clone());
         self.prober = probe::Prober::spawn(move |result| {
@@ -1442,10 +1530,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             UserEvent::Command(id, repeat) => {
-                // 菜单的快捷键在自动重复时也会触发，和键盘路径用同一条规则过滤。
-                if let Some(action) = commands::action(id)
-                    && commands::runs_on(action, repeat)
-                {
+                // 菜单的快捷键在自动重复时也会触发，和键盘路径用同一条规则过滤。菜单项变灰
+                // 时 AppKit 不会回调，这里再按 App 自己的状态查一次：菜单的快照可能晚一轮。
+                if let Dispatch::Run(action) = commands::dispatch_menu(id, repeat, self) {
                     self.perform(event_loop, action);
                 }
             }
@@ -1477,6 +1564,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
         self.relayout_if_changed();
         self.update_tooltip();
+        #[cfg(target_os = "macos")]
+        self.sync_menu_state();
         // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
         if self.apply_pending_grid() {
             self.redraw();
@@ -1727,6 +1816,8 @@ fn config_problem_detail(problems: &[String]) -> String {
 }
 
 const MAX_SHOWN_PROBLEMS: usize = 8;
+/// Cmd+= / Cmd+- 每次改多少 pt。
+const FONT_SIZE_STEP: f32 = 1.0;
 
 /// winit 的鼠标键 → 内核的。别的键（多出来的侧键）不处理。
 fn core_button(button: MouseButton) -> Option<kelp_core::MouseButton> {
