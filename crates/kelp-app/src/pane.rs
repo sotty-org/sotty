@@ -163,6 +163,55 @@ impl Pane {
         self.encode(|core, out| core.encode_text(text, out))
     }
 
+    /// 滚轮或触控板滚了 `lines` 行（正数往回看历史）：按模式发给程序、转成方向键，或者滚视口
+    /// （见 [`mouse::wheel_target`]）。`point`、`pixel` 是指针所在的格子和相对网格的物理像素，
+    /// 发给程序时用。返回视口有没有动，动了要重画；视口已经到顶或到底时不动（惯性滚动的尾巴）。
+    pub fn wheel(
+        &self,
+        lines: i32,
+        point: kelp_core::ViewPoint,
+        pixel: (u32, u32),
+        mods: kelp_core::Modifiers,
+    ) -> bool {
+        use crate::mouse::{self, WheelTarget};
+        if lines == 0 {
+            return false;
+        }
+        let modes = self.core.lock().modes();
+        match mouse::wheel_target(&modes, mods.contains(kelp_core::Modifiers::SHIFT)) {
+            WheelTarget::Program => {
+                let event = kelp_core::MouseEvent {
+                    kind: kelp_core::MouseEventKind::Wheel { x: 0, y: lines },
+                    point,
+                    pixel,
+                    mods,
+                };
+                self.encode(|core, out| core.encode_mouse(&event, out));
+                false
+            }
+            WheelTarget::Arrows => {
+                let key = mouse::arrow_key(lines);
+                self.encode(|core, out| {
+                    let mut wrote = false;
+                    for _ in 0..lines.unsigned_abs() {
+                        wrote |= core.encode_key(&key, out);
+                    }
+                    wrote
+                });
+                false
+            }
+            WheelTarget::Viewport => {
+                if !mouse::viewport_can_move(self.snapshot.viewport, lines) {
+                    return false;
+                }
+                self.core
+                    .lock()
+                    .scroll_viewport(kelp_core::ViewportScroll::Lines(lines));
+                true
+            }
+        }
+    }
+
     pub fn paste(&self, text: &str) {
         self.encode(|core, out| {
             core.encode_paste(text, out);
@@ -446,6 +495,8 @@ mod tests {
     struct Running {
         pane: Pane,
         output: Arc<std::sync::Mutex<Vec<u8>>>,
+        calls: Arc<std::sync::Mutex<Vec<crate::fake_core::Call>>>,
+        modes: Arc<std::sync::Mutex<kelp_core::Modes>>,
         wakeups: Receiver<()>,
         notes: Receiver<Note>,
     }
@@ -471,10 +522,14 @@ mod tests {
         };
         let core = FakeCore::default();
         let output = core.output.clone();
+        let calls = core.calls.clone();
+        let modes = core.modes.clone();
         let pane = Pane::spawn(Box::new(core), SIZE, options, gate, listener).unwrap();
         Running {
             pane,
             output,
+            calls,
+            modes,
             wakeups,
             notes,
         }
@@ -487,6 +542,59 @@ mod tests {
         {
             Note::Exit(status) => status,
         }
+    }
+
+    /// 滚轮按模式分流：普通屏幕滚视口（到底就不滚），开了鼠标上报发给程序（Shift 例外），
+    /// alt screen 开了 1007 发方向键。
+    #[test]
+    fn wheel_goes_to_the_viewport_the_program_or_arrow_keys() {
+        use crate::fake_core::Call;
+        use kelp_core::{
+            Modifiers, MouseEventKind, MouseTracking, ViewPoint, Viewport, ViewportScroll,
+        };
+
+        let mut run = spawn("sleep 2");
+        let at = ViewPoint { row: 3, col: 5 };
+        let take = |run: &Running| std::mem::take(&mut *run.calls.lock().unwrap());
+
+        // 有 scrollback、视口在底部：往上滚 3 行，要重画。
+        run.pane.snapshot.viewport = Viewport {
+            display_offset: 0,
+            history: 50,
+        };
+        assert!(run.pane.wheel(3, at, (40, 50), Modifiers::empty()));
+        assert_eq!(take(&run), [Call::Scroll(ViewportScroll::Lines(3))]);
+        // 已经在底部还往下滚（惯性滚动的尾巴）：不调内核，不重画。
+        assert!(!run.pane.wheel(-3, at, (40, 50), Modifiers::empty()));
+        assert!(take(&run).is_empty());
+
+        // 程序开了鼠标上报：滚轮事件发给程序，视口不动。
+        run.modes.lock().unwrap().mouse = MouseTracking::Click;
+        assert!(!run.pane.wheel(2, at, (40, 50), Modifiers::empty()));
+        match take(&run).as_slice() {
+            [Call::Mouse(ev)] => {
+                assert_eq!(ev.kind, MouseEventKind::Wheel { x: 0, y: 2 });
+                assert_eq!((ev.point, ev.pixel), (at, (40, 50)));
+            }
+            other => panic!("{other:?}"),
+        }
+        // 按住 Shift：绕过上报，滚视口。
+        assert!(run.pane.wheel(2, at, (40, 50), Modifiers::SHIFT));
+        assert_eq!(take(&run), [Call::Scroll(ViewportScroll::Lines(2))]);
+
+        // vim：alt screen + 1007，没有鼠标上报：转成方向键，每行一个。
+        *run.modes.lock().unwrap() = kelp_core::Modes {
+            alt_screen: true,
+            alternate_scroll: true,
+            ..Default::default()
+        };
+        assert!(!run.pane.wheel(-2, at, (40, 50), Modifiers::empty()));
+        let calls = take(&run);
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|c| matches!(
+            c,
+            Call::Key(k) if k.logical == kelp_core::Key::Named(kelp_core::NamedKey::ArrowDown)
+        )));
     }
 
     #[test]
@@ -718,6 +826,50 @@ mod tests {
         assert!(pane.commit_text("\n"));
         wait_exit(&notes);
         assert_eq!(pane.link_at(origin), None, "link scrolled away");
+    }
+
+    /// 端到端：真内核里输出 100 行，滚轮往上滚视口真的离开底部，滚回去又回到底部；到顶以后
+    /// 再往上滚不再要求重画。
+    #[test]
+    #[cfg(feature = "alacritty")]
+    fn wheel_scrolls_back_through_real_scrollback() {
+        use kelp_core::{Modifiers, ViewPoint};
+        use kelp_term::alacritty::AlacrittyTerminal;
+
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let script = "i=0; while [ $i -lt 100 ]; do echo line $i; i=$((i+1)); done";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let core = Box::new(AlacrittyTerminal::new(&config));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        wait_exit(&notes);
+        let at = ViewPoint { row: 0, col: 0 };
+        let none = Modifiers::empty();
+
+        let history = pane.refresh_snapshot().viewport.history;
+        assert!(history >= 70, "{history}");
+        assert!(pane.wheel(3, at, (0, 0), none));
+        assert_eq!(pane.refresh_snapshot().viewport.display_offset, 3);
+        assert!(pane.wheel(-3, at, (0, 0), none));
+        assert_eq!(pane.refresh_snapshot().viewport.display_offset, 0);
+        // 一直滚到顶：之后的惯性滚动不动、不重画。
+        assert!(pane.wheel(10_000, at, (0, 0), none));
+        assert_eq!(pane.refresh_snapshot().viewport.display_offset, history);
+        assert!(!pane.wheel(3, at, (0, 0), none));
     }
 
     #[test]

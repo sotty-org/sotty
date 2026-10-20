@@ -186,6 +186,8 @@ pub struct App {
     clipboard_policy: ClipboardPolicy,
     /// 后台的 agent 进程探测；起不来时为 None，只靠 hook 和 OSC 7501。
     prober: Option<probe::Prober>,
+    /// 触控板像素级滚动攒下的不满一行的余数。
+    pixel_scroll: crate::mouse::PixelScroll,
     /// 为 agent 定的下一次醒来（融合窗口结束、补探测）。到点后在 about_to_wait 里处理。
     agent_wake_at: Option<Instant>,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
@@ -220,6 +222,7 @@ impl App {
             ipc: None,
             prober: None,
             agent_wake_at: None,
+            pixel_scroll: Default::default(),
             tokens: Tokens::default(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
@@ -1098,6 +1101,32 @@ impl App {
         let _ = w.window.drag_window();
     }
 
+    /// 滚轮和触控板：换成行数交给活动 pane（发给程序、方向键或滚视口，见 `Pane::wheel`）。
+    /// 惯性滚动（Momentum）照常处理；视口到顶或到底以后 `Pane::wheel` 不再要求重画。
+    fn wheel(&mut self, delta: winit::event::MouseScrollDelta) {
+        let Some(pos) = self.pointer else { return };
+        if self.in_tab_bar(pos) {
+            return;
+        }
+        let Some(w) = &self.window else { return };
+        let shift = self.modifiers.state().shift_key();
+        let m = w.renderer.cell_metrics();
+        let lines = crate::mouse::wheel_lines(
+            crate::mouse::vertical(delta, shift),
+            f64::from(m.cell_h),
+            &mut self.pixel_scroll,
+        );
+        let origin = grid_origin_px(w.chrome.grid, w.window.scale_factor());
+        let (point, pixel) = cell_clamped(pos, origin, (m.cell_w, m.cell_h), w.grid.current());
+        let mods = keymap::modifiers(self.modifiers.state());
+        if self
+            .active_pane()
+            .is_some_and(|pane| pane.wheel(lines, point, pixel, mods))
+        {
+            self.redraw();
+        }
+    }
+
     /// 指针所在格子上现在的超链接。每次都重新问内核，不用缓存：内容可能已经滚动了。
     fn link_under(&self, pos: (f64, f64)) -> Option<kelp_core::Hyperlink> {
         let w = self.window.as_ref()?;
@@ -1383,6 +1412,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
@@ -1779,6 +1809,29 @@ fn cell_at(
     })
 }
 
+/// 和 [`cell_at`] 一样，但指针在网格外（留白、窗口边上）时贴到最近的格子上；同时给出相对
+/// 网格原点的物理像素（SGR-Pixels 用）。滚轮上报和拖动选区要一个落在网格里的点。
+fn cell_clamped(
+    pos: (f64, f64),
+    origin: (u32, u32),
+    cell: (u16, u16),
+    grid: GridSize,
+) -> (ViewPoint, (u32, u32)) {
+    let x = (pos.0 - f64::from(origin.0)).max(0.0);
+    let y = (pos.1 - f64::from(origin.1)).max(0.0);
+    let index = |v: f64, size: u16, count: u16| {
+        let i = if size == 0 { 0.0 } else { v / f64::from(size) };
+        (i as u32).min(u32::from(count.saturating_sub(1))) as u16
+    };
+    (
+        ViewPoint {
+            row: index(y, cell.1, grid.rows),
+            col: index(x, cell.0, grid.cols),
+        },
+        (x as u32, y as u32),
+    )
+}
+
 /// Cmd+点击一个 OSC 8 链接时怎么处理。链接显示的文字和真实 URI 可以完全不同（显示成
 /// https，实际指向 `file:///…/X.app`），所以只按真实 URI 判断。
 #[derive(Debug, PartialEq, Eq)]
@@ -2011,6 +2064,27 @@ mod tests {
         assert_eq!(origin, (12, 64 + 12));
         // tab 栏里的点不落在任何格子上。
         assert_eq!(cell_at((100.0, 40.0), origin, (16, 32), GRID), None);
+    }
+
+    #[test]
+    fn cell_clamped_snaps_to_the_grid_edges() {
+        let grid = GridSize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 10,
+            cell_height_px: 20,
+        };
+        let origin = (12, 80);
+        let at = |x, y| cell_clamped((x, y), origin, (10, 20), grid).0;
+        assert_eq!(at(12.0 + 25.0, 80.0 + 45.0), ViewPoint { row: 2, col: 2 });
+        // 左上的留白和 tab 栏：第一个格子。
+        assert_eq!(at(0.0, 0.0), ViewPoint { row: 0, col: 0 });
+        // 窗口右下角以外：最后一个格子。
+        assert_eq!(at(5000.0, 5000.0), ViewPoint { row: 23, col: 79 });
+        assert_eq!(
+            cell_clamped((22.0, 100.0), origin, (10, 20), grid).1,
+            (10, 20)
+        );
     }
 
     #[test]
