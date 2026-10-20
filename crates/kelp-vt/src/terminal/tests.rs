@@ -457,6 +457,14 @@ fn color_queries() {
         snap.palette.indexed[1],
         kelp_core::Rgb::new(0x12, 0x34, 0x56)
     );
+    // RIS 恢复全部颜色，包括 OSC 10/11/12 改过的（libghostty 不恢复后者，见 ris-dynamic-colors）。
+    assert_eq!(
+        replies(
+            &mut t,
+            "\x1b]11;#123456\x07\x1bc\x1b]11;?\x07\x1b]4;1;?\x07"
+        ),
+        "\x1b]11;rgb:0000/0000/0000\x07\x1b]4;1;rgb:cdcd/0000/0000\x07"
+    );
 }
 
 #[test]

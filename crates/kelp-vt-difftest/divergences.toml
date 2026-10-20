@@ -129,3 +129,23 @@ kelp = "own"
 reason = "一次最多重复一屏的格子数（cols × rows）：屏幕内容完全一样，只是少往 scrollback 推几千行相同的行；不设上限时一段 64 KiB 的输入能占锁 2.4 s。M1 审查 8"
 status = "decided"
 found_by = "M1 审查"
+
+[[divergence]]
+id = "color-spec-formats"
+sequence = '\e]11;DarkSlateGray\a'
+ghostty = "颜色写法支持 X11 颜色名（rgb.txt，约 750 个）和 rgbi:（0–1 的小数）"
+alacritty = ""
+kelp = "own"
+reason = "不支持这两种：程序设颜色几乎都用 #RRGGBB 或 rgb:，颜色名要带一张约 750 项的表。解析失败的处理和 libghostty 一样（这条序列后面的部分不再处理）。其余写法（#RGB 等比放大、不带 # 的 3/6 位十六进制、首尾空白）都和 libghostty 一致"
+status = "open"
+found_by = "kelp-vt-difftest/tests/colors.rs（读 Ghostty 源码 terminal/color.zig RGB.parse）"
+
+[[divergence]]
+id = "ris-dynamic-colors"
+sequence = '\e]11;#123456\a\ec\e]11;?\a'
+ghostty = "RIS 只恢复 256 色调色板，OSC 10/11/12 设置的前景、背景、光标色保留（Terminal.zig fullReset 只调 palette.resetAll）"
+alacritty = ""
+kelp = "own"
+reason = "RIS 恢复全部颜色。用户敲 reset 一般是想把终端恢复原样，程序崩溃前留下的背景色也该去掉。【待核实】xterm 的 RIS 是否恢复动态颜色"
+status = "open"
+found_by = "kelp-vt-difftest/tests/colors.rs"

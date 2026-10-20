@@ -78,9 +78,9 @@ impl State {
             b"10" | b"11" | b"12" => self.osc_dynamic_colors(params, st),
             b"52" => self.osc_clipboard(params, st),
             b"104" => self.osc_reset_palette(params),
-            b"110" => self.set_dynamic(10, None),
-            b"111" => self.set_dynamic(11, None),
-            b"112" => self.set_dynamic(12, None),
+            b"110" => self.osc_reset_dynamic(params, 10),
+            b"111" => self.osc_reset_dynamic(params, 11),
+            b"112" => self.osc_reset_dynamic(params, 12),
             b"133" => self.osc_semantic(params),
             b"777" => {
                 if params.get(1) == Some(&&b"notify"[..]) {
@@ -308,23 +308,24 @@ impl State {
 
     // ---------------------------------------------------------------- 颜色
 
-    /// OSC 10/11/12：一条序列可以依次设置或查询 10、11、12（`OSC 10;fg;bg;cursor`）。
+    /// OSC 10/11/12：一条序列可以依次设置或查询 10、11、12（`OSC 10;fg;bg;cursor`）。颜色解析失败时
+    /// 后面的都不处理。
     fn osc_dynamic_colors(&mut self, params: &[&[u8]], st: &[u8]) {
-        let first: u16 = std::str::from_utf8(params[0])
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(10);
-        for (i, spec) in params[1..].iter().enumerate() {
-            let which = first + i as u16;
-            if which > 12 {
-                break;
-            }
-            if *spec == b"?" {
+        let first = match params[0] {
+            b"10" => 10,
+            b"11" => 11,
+            _ => 12,
+        };
+        let body = rest(params, 1);
+        for (which, spec) in (first..=12).zip(color_fields(&body)) {
+            if spec == b"?" {
                 let c = self.dynamic(which);
                 self.reply(format!("\x1b]{which};{}", color_spec(c)).as_bytes());
                 self.reply(st);
             } else if let Some(c) = parse_color(spec) {
                 self.set_dynamic(which, Some(c));
+            } else {
+                return;
             }
         }
     }
@@ -337,7 +338,7 @@ impl State {
         }
     }
 
-    /// 设置 10/11/12，`None` 表示恢复默认（OSC 110/111/112）。
+    /// 设置 10/11/12，`None` 表示恢复默认。
     fn set_dynamic(&mut self, which: u16, color: Option<Rgb>) {
         let d = &self.default_palette;
         match which {
@@ -348,42 +349,77 @@ impl State {
         self.full_damage = true;
     }
 
-    /// OSC 4;n;spec[;n;spec...]，spec 为 `?` 时查询。
+    /// OSC 110/111/112：恢复 10/11/12 的默认值。带了参数时整条忽略。
+    fn osc_reset_dynamic(&mut self, params: &[&[u8]], which: u16) {
+        if color_fields(&rest(params, 1)).next().is_none() {
+            self.set_dynamic(which, None);
+        }
+    }
+
+    /// OSC 4;n;spec[;n;spec...]，spec 为 `?` 时查询。序号或颜色解析失败时后面的都不处理。
     fn osc_palette(&mut self, params: &[&[u8]], st: &[u8]) {
-        for pair in params[1..].chunks(2) {
-            let [idx, spec] = pair else { return };
-            let Some(i) = std::str::from_utf8(idx)
-                .ok()
-                .and_then(|s| s.parse::<u8>().ok())
-            else {
+        let body = rest(params, 1);
+        let mut fields = color_fields(&body);
+        while let (Some(idx), Some(spec)) = (fields.next(), fields.next()) {
+            let Some(i) = color_index(idx).filter(|&i| i <= MAX_SPECIAL) else {
                 return;
             };
-            if *spec == b"?" {
-                let c = self.palette.indexed[i as usize];
-                self.reply(format!("\x1b]4;{i};{}", color_spec(c)).as_bytes());
-                self.reply(st);
-            } else if let Some(c) = parse_color(spec) {
+            let i = u8::try_from(i).ok();
+            if spec == b"?" {
+                if let Some(i) = i {
+                    let c = self.palette.indexed[i as usize];
+                    self.reply(format!("\x1b]4;{i};{}", color_spec(c)).as_bytes());
+                    self.reply(st);
+                }
+                continue;
+            }
+            let Some(c) = parse_color(spec) else { return };
+            if let Some(i) = i {
                 self.palette.indexed[i as usize] = c;
                 self.full_damage = true;
             }
         }
     }
 
-    /// OSC 104[;n...]：恢复调色板项，不带参数时全部恢复。
+    /// OSC 104[;n...]：恢复调色板项。一个有效序号都没有时（包括不带参数）全部恢复。
     fn osc_reset_palette(&mut self, params: &[&[u8]]) {
-        let indices: Vec<u8> = params[1..]
-            .iter()
-            .filter_map(|p| std::str::from_utf8(p).ok()?.parse().ok())
-            .collect();
-        if params.len() <= 1 || (params.len() == 2 && params[1].is_empty()) {
-            self.palette.indexed = self.default_palette.indexed;
-        } else {
-            for i in indices {
+        let body = rest(params, 1);
+        let mut any = false;
+        for i in color_fields(&body).filter_map(color_index) {
+            if let Ok(i) = u8::try_from(i) {
                 self.palette.indexed[i as usize] = self.default_palette.indexed[i as usize];
+                any = true;
+            } else if i <= MAX_SPECIAL {
+                any = true;
             }
+        }
+        if !any {
+            self.palette.indexed = self.default_palette.indexed;
         }
         self.full_damage = true;
     }
+}
+
+/// OSC 4/104 里 xterm 的特殊颜色（粗体、下划线、闪烁、反显、斜体）占 256–260。kelp 不支持这些颜色，
+/// 但和 libghostty 一样把它们当成合法序号：跳过这一项，接着处理后面的。
+const MAX_SPECIAL: u16 = 260;
+
+/// 颜色命令的字段：按 `;` 切开，空字段跳过（和 libghostty 一样）。
+fn color_fields(body: &[u8]) -> impl Iterator<Item = &[u8]> {
+    body.split(|&b| b == b';').filter(|f| !f.is_empty())
+}
+
+/// 调色板序号：只认十进制数字（不认 `+`），不超过 511（xterm 的 9 位序号空间）。
+fn color_index(s: &[u8]) -> Option<u16> {
+    if s.is_empty() {
+        return None;
+    }
+    s.iter()
+        .try_fold(0u16, |n, &d| {
+            d.is_ascii_digit()
+                .then(|| n.checked_mul(10)?.checked_add(u16::from(d - b'0')))?
+        })
+        .filter(|&n| n <= 511)
 }
 
 /// xterm 风格的颜色应答：`rgb:rrrr/gggg/bbbb`。
@@ -394,38 +430,45 @@ fn color_spec(c: Rgb) -> String {
     )
 }
 
-/// 解析 `rgb:R/G/B`（每个分量 1–4 位十六进制）和 `#RGB`、`#RRGGBB`、`#RRRGGGBBB`、`#RRRRGGGGBBBB`。
-/// X11 颜色名不支持。
+/// 解析 `rgb:R/G/B`、`#RGB`、`#RRGGBB`、`#RRRGGGBBB`、`#RRRRGGGGBBBB` 和不带 `#` 的 `RGB`、`RRGGBB`，
+/// 首尾的空格和 tab 忽略。每个分量 1–4 位十六进制，按位数等比放大到 8 位（`#fff` 是白色），这一点和
+/// libghostty 一样，和 X11 取高位的做法不同。X11 颜色名和 `rgbi:` 不支持。
 pub(crate) fn parse_color(spec: &[u8]) -> Option<Rgb> {
-    let s = std::str::from_utf8(spec).ok()?;
-    let scale = |h: &str| -> Option<u8> {
-        if h.is_empty() || h.len() > 4 {
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let start = spec.iter().position(|b| !blank(b)).unwrap_or(spec.len());
+    let end = spec
+        .iter()
+        .rposition(|b| !blank(b))
+        .map_or(start, |e| e + 1);
+    let s = &spec[start..end];
+    let scale = |h: &[u8]| -> Option<u8> {
+        if h.is_empty() || h.len() > 4 || !h.iter().all(u8::is_ascii_hexdigit) {
             return None;
         }
-        let v = u32::from_str_radix(h, 16).ok()?;
+        let v = u32::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()?;
         let max = (1u32 << (4 * h.len())) - 1;
         Some((v * 255 / max) as u8)
     };
-    if let Some(rest) = s.strip_prefix("rgb:") {
-        let mut it = rest.split('/');
-        let (r, g, b) = (scale(it.next()?)?, scale(it.next()?)?, scale(it.next()?)?);
-        return it.next().is_none().then_some(Rgb::new(r, g, b));
-    }
-    let hex = s.strip_prefix('#')?;
-    if hex.is_empty() || hex.len() % 3 != 0 || hex.len() > 12 {
-        return None;
-    }
-    let n = hex.len() / 3;
-    // X11 的 #RGB 是左移（不是复制），取每个分量的最高 8 位。
-    let comp = |i: usize| -> Option<u8> {
-        let v = u32::from_str_radix(&hex[i * n..(i + 1) * n], 16).ok()?;
-        Some(if n * 4 >= 8 {
-            (v >> (n * 4 - 8)) as u8
-        } else {
-            (v << (8 - n * 4)) as u8
-        })
+    let three = |h: &[u8]| -> Option<Rgb> {
+        if h.is_empty() || !h.len().is_multiple_of(3) {
+            return None;
+        }
+        let n = h.len() / 3;
+        Some(Rgb::new(
+            scale(&h[..n])?,
+            scale(&h[n..2 * n])?,
+            scale(&h[2 * n..])?,
+        ))
     };
-    Some(Rgb::new(comp(0)?, comp(1)?, comp(2)?))
+    if let Some(hex) = s.strip_prefix(b"#") {
+        return three(hex);
+    }
+    if s.len() == 3 || s.len() == 6 {
+        return three(s);
+    }
+    let mut it = s.strip_prefix(b"rgb:")?.split(|&b| b == b'/');
+    let (r, g, b) = (scale(it.next()?)?, scale(it.next()?)?, scale(it.next()?)?);
+    it.next().is_none().then_some(Rgb::new(r, g, b))
 }
 
 /// 路径最长多少字节（macOS 的 PATH_MAX 是 1024，Linux 是 4096）。
@@ -482,7 +525,11 @@ mod tests {
         );
         assert_eq!(parse_color(b"rgb:f/0/8"), Some(Rgb::new(255, 0, 136)));
         assert_eq!(parse_color(b"#1e1e2e"), Some(Rgb::new(0x1e, 0x1e, 0x2e)));
-        assert_eq!(parse_color(b"#fff"), Some(Rgb::new(0xf0, 0xf0, 0xf0)));
+        assert_eq!(parse_color(b"#fff"), Some(Rgb::new(0xff, 0xff, 0xff)));
+        assert_eq!(parse_color(b"#800"), Some(Rgb::new(0x88, 0, 0)));
+        assert_eq!(parse_color(b" 0f0\t"), Some(Rgb::new(0, 0xff, 0)));
+        assert_eq!(parse_color(b"rgb:+f/0/0"), None);
+        assert_eq!(parse_color(b""), None);
         assert_eq!(parse_color(b"red"), None);
         assert_eq!(color_spec(Rgb::new(0x1e, 0, 0xff)), "rgb:1e1e/0000/ffff");
     }

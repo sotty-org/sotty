@@ -633,4 +633,10 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
 - 修之后（负载约 3.1）：kelp 239.5、alacritty 222.5 MB/s，5 轮里每一轮 kelp 都更快；a_ascii 是 757.7 对 272.6。最后一屏和 alacritty 逐行比对一致。
 - 【推断】解析器的 UTF-8 校验和 `print_unicode` 各解码一遍，合并起来还能再快一些，等以后需要时再做。
 
-**还没做的（P1，按计划之后补）**：DCS（XTGETTCAP、DECRQSS）、OSC 99、2031 主题变化通知、DECSLRM。
+**颜色查询**（OSC 4/10/11/12/104/110/111/112）【事实】：和 libghostty 逐字节比较应答，用例在 `kelp-vt-difftest/tests/colors.rs`，包括颜色应答和 DA1 的先后顺序。
+- 查询的应答格式是 `rgb:rrrr/gggg/bbbb`，终止符和请求一样（BEL 或 ST）。一条 OSC 4 里有几项查询就回几条。
+- 字段规则跟 libghostty：空字段跳过；序号或颜色解析失败时，这条序列后面的部分都不处理；序号 256–260（xterm 的特殊颜色）跳过；OSC 104 一个有效序号都没有时全部恢复；OSC 110/111/112 带参数时忽略。
+- `#RGB` 一类写法按位数等比放大（`#fff` 是白色），跟 libghostty，不跟 X11 取高位。X11 颜色名和 `rgbi:` 不支持（divergences.toml 的 color-spec-formats）。
+- DECSTR 恢复 256 色调色板，RIS 恢复全部颜色（divergences.toml 的 ris-dynamic-colors）。
+
+**还没做的（P1，按计划之后补）**：DCS（XTGETTCAP、DECRQSS）、OSC 99、DSR 996 和 2031 主题变化通知（等主题接口定下来）、DECSLRM。

@@ -32,10 +32,16 @@ pub enum Scrollback {
 
 pub struct Ghostty {
     t: GhosttyTerminal,
-    /// 写回 PTY 的应答，由 WRITE_PTY 回调追加。回调拿到的是 Vec 本身的地址，
-    /// 所以要放在 Box 里，`Ghostty` 移动后这个地址也不变。
-    #[allow(clippy::box_collection)]
-    replies: Box<Vec<u8>>,
+    /// 回调的 userdata。回调拿到的是它的地址，所以要放在 Box 里，`Ghostty` 移动后这个地址也不变。
+    shared: Box<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    /// 写回 PTY 的应答，由 WRITE_PTY 回调追加。
+    replies: Vec<u8>,
+    /// `CSI ? 996 n` 报告的配色方案；None 时不应答。
+    scheme: Option<GhosttyColorScheme>,
 }
 
 unsafe extern "C" fn on_write_pty(
@@ -44,11 +50,42 @@ unsafe extern "C" fn on_write_pty(
     data: *const u8,
     len: usize,
 ) {
-    // SAFETY: userdata 是 `Ghostty::replies` 的地址，终端活着时它一直有效；data/len 由库保证。
+    // SAFETY: userdata 是 `Ghostty::shared` 的地址，终端活着时它一直有效；data/len 由库保证。
     unsafe {
-        let out = &mut *(userdata as *mut Vec<u8>);
-        out.extend_from_slice(std::slice::from_raw_parts(data, len));
+        let shared = &mut *(userdata as *mut Shared);
+        shared
+            .replies
+            .extend_from_slice(std::slice::from_raw_parts(data, len));
     }
+}
+
+unsafe extern "C" fn on_color_scheme(
+    _t: GhosttyTerminal,
+    userdata: *mut c_void,
+    out: *mut GhosttyColorScheme,
+) -> bool {
+    // SAFETY: 同 on_write_pty；out 由库保证可写。
+    unsafe {
+        let shared = &*(userdata as *const Shared);
+        shared.scheme.map(|s| *out = s).is_some()
+    }
+}
+
+/// DA1 和 kelp-vt 一样报 `CSI ? 62 ; 22 ; 52 c`，这样应答可以逐字节比较。
+unsafe extern "C" fn on_device_attributes(
+    _t: GhosttyTerminal,
+    _userdata: *mut c_void,
+    out: *mut GhosttyDeviceAttributes,
+) -> bool {
+    // SAFETY: out 由库保证可写；结构体全是整数，全零是合法值。
+    unsafe {
+        let mut attrs: GhosttyDeviceAttributes = std::mem::zeroed();
+        attrs.primary.conformance_level = 62;
+        attrs.primary.features[..2].copy_from_slice(&[22, 52]);
+        attrs.primary.num_features = 2;
+        *out = attrs;
+    }
+    true
 }
 
 fn check(rc: GhosttyResult, what: &str) {
@@ -79,33 +116,94 @@ impl Ghostty {
                 }
             }
         }
-        let mut replies = Box::new(Vec::new());
-        // SAFETY: userdata 指向的 Vec 和终端同生共死（见 Drop 的顺序）；回调签名和头文件一致。
+        let mut shared = Box::<Shared>::default();
+        // SAFETY: userdata 指向的 Shared 和终端同生共死（见 Drop 的顺序）；回调签名和头文件一致。
         unsafe {
             check(
                 ghostty_terminal_set(
                     t,
                     GHOSTTY_TERMINAL_OPT_USERDATA,
-                    &mut *replies as *mut Vec<u8> as *const c_void,
+                    &mut *shared as *mut Shared as *const c_void,
                 ),
                 "ghostty_terminal_set",
             );
-            let cb: GhosttyTerminalWritePtyFn = Some(on_write_pty);
-            check(
-                ghostty_terminal_set(
-                    t,
+            let write: GhosttyTerminalWritePtyFn = Some(on_write_pty);
+            let scheme: GhosttyTerminalColorSchemeFn = Some(on_color_scheme);
+            let da: GhosttyTerminalDeviceAttributesFn = Some(on_device_attributes);
+            for (opt, cb) in [
+                (
                     GHOSTTY_TERMINAL_OPT_WRITE_PTY,
-                    cb.map_or(ptr::null(), |f| f as *const c_void),
+                    write.map(|f| f as *const c_void),
                 ),
-                "ghostty_terminal_set",
-            );
+                (
+                    GHOSTTY_TERMINAL_OPT_COLOR_SCHEME,
+                    scheme.map(|f| f as *const c_void),
+                ),
+                (
+                    GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
+                    da.map(|f| f as *const c_void),
+                ),
+            ] {
+                check(
+                    ghostty_terminal_set(t, opt, cb.unwrap_or(ptr::null())),
+                    "ghostty_terminal_set",
+                );
+            }
         }
-        Self { t, replies }
+        Self { t, shared }
     }
 
     /// 取走到目前为止写回 PTY 的应答。
     pub fn take_replies(&mut self) -> Vec<u8> {
-        std::mem::take(&mut *self.replies)
+        std::mem::take(&mut self.shared.replies)
+    }
+
+    /// `CSI ? 996 n` 报告的配色方案：true 为浅色，false 为深色，None 不应答。
+    pub fn set_color_scheme(&mut self, light: Option<bool>) {
+        self.shared.scheme = light.map(|l| {
+            if l {
+                GHOSTTY_COLOR_SCHEME_LIGHT
+            } else {
+                GHOSTTY_COLOR_SCHEME_DARK
+            }
+        });
+    }
+
+    /// 设置默认前景、背景、光标色和 256 色调色板（OSC 104/110/111/112 恢复到这些值）。
+    pub fn set_palette(&mut self, p: &kelp_core::Palette) {
+        let rgb = |c: kelp_core::Rgb| GhosttyColorRgb {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        };
+        let (fg, bg) = (rgb(p.fg), rgb(p.bg));
+        let cursor = p.cursor.map(rgb);
+        let indexed: [GhosttyColorRgb; 256] = std::array::from_fn(|i| rgb(p.indexed[i]));
+        // SAFETY: 输入类型分别是 GhosttyColorRgb* 和 GhosttyColorRgb[256]*，NULL 表示不设。
+        unsafe {
+            for (opt, v) in [
+                (
+                    GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
+                    &fg as *const GhosttyColorRgb as *const c_void,
+                ),
+                (
+                    GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND,
+                    &bg as *const GhosttyColorRgb as *const c_void,
+                ),
+                (
+                    GHOSTTY_TERMINAL_OPT_COLOR_CURSOR,
+                    cursor.as_ref().map_or(ptr::null(), |c| {
+                        c as *const GhosttyColorRgb as *const c_void
+                    }),
+                ),
+                (
+                    GHOSTTY_TERMINAL_OPT_COLOR_PALETTE,
+                    &indexed as *const [GhosttyColorRgb; 256] as *const c_void,
+                ),
+            ] {
+                check(ghostty_terminal_set(self.t, opt, v), "ghostty_terminal_set");
+            }
+        }
     }
 
     /// 改尺寸，同时给出格子的像素尺寸（kitty graphics 按它算摆放占几格）。
