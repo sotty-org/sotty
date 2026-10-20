@@ -5,11 +5,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-alacritty_terminal = "0.26.0"
+alacritty_terminal = { version = "0.26.0", optional = true }
 anyhow = "1.0.104"
+kelp-core = { path = "../kelp-core" }
 log = "0.4.34"
 parking_lot = "0.12.5"
 polling = "3.11.0"
+
+[features]
+alacritty = ["dep:alacritty_terminal"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

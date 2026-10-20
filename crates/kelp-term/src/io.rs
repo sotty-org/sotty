@@ -5,14 +5,14 @@
 //! 每个 tab 一个的 PTY I/O 线程（设计草案 §1.2–§1.5）。
 //!
 //! 一个线程用 poll 同时等 PTY 可读、可写、子进程退出和主线程消息。读到的字节在
-//! [`FairMutex`] 里交给 [`PtyHandler`] 解析：每次持锁最多解析 [`MAX_LOCKED_READ`] 字节，
-//! 主线程走公平锁插队取快照。
+//! [`FairMutex`] 里交给内核解析：每次持锁最多解析 [`MAX_LOCKED_READ`] 字节，
+//! 主线程走公平锁插队取快照（锁的约定见 [`TerminalCore`] 的文档）。
 //!
 //! Kelp: 和上游的区别：
-//! - 不绑定 alacritty 的 `Term`，内核通过 [`PtyHandler`] 接入；
+//! - 不绑定 alacritty 的 `Term`，内核通过 [`PtyHandler`]（[`TerminalCore`] 的子集）接入；
 //! - 内核的应答（DA、DECRQM、`OSC 7501;?` 等）在本线程直接写回 PTY，不绕主线程；
 //! - 解析产生的事件放锁之后再一次性交给 [`PtyListener`]；
-//! - 同步输出超时按截止时间判断，不靠"poll 返回空"推断；
+//! - 定时器（DEC 2026 超时等）按 `tick` 返回的时间判断，不靠"poll 返回空"推断；
 //! - 线程结束时 `Pty` 在本线程 drop，不通过 `JoinHandle` 交还给调用方。
 
 use std::borrow::Cow;
@@ -25,6 +25,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use kelp_core::{TermEvent, TerminalCore};
 use log::error;
 use polling::{Event as PollingEvent, Events, PollMode, Poller};
 
@@ -37,33 +38,47 @@ pub(crate) const READ_BUFFER_SIZE: usize = 0x10_0000;
 /// 每次持锁最多解析的字节数，之后放锁让主线程有机会取快照。
 const MAX_LOCKED_READ: usize = u16::MAX as usize;
 
-/// PTY 线程这一侧对内核的要求。kelp-core 的 `TerminalCore` 定下来后由它实现。
+/// PTY 线程用到的内核方法，是 [`TerminalCore`] 的子集。
+///
+/// 单独成 trait 是为了测试 I/O 线程时不必实现整个内核；app 持有的
+/// `Box<dyn TerminalCore>` 已经实现了它。
 pub trait PtyHandler: Send + 'static {
-    type Event: Send + 'static;
+    fn advance(&mut self, bytes: &[u8], now: Instant);
+    fn take_replies(&mut self, out: &mut Vec<u8>);
+    fn drain_events(&mut self, out: &mut Vec<TermEvent>);
+    fn tick(&mut self, now: Instant) -> Option<Instant>;
+    fn on_child_exit(&mut self);
+}
 
-    /// 在锁内调用。解析 `bytes`，需要回给 PTY 的应答追加到 `replies`。
-    /// 返回值表示可见内容是否变化（同步输出期间应返回 `false`）。
-    fn advance(&mut self, bytes: &[u8], replies: &mut Vec<u8>) -> bool;
-
-    /// DEC 2026 同步输出的截止时间。
-    fn sync_deadline(&self) -> Option<Instant> {
-        None
+impl PtyHandler for Box<dyn TerminalCore> {
+    fn advance(&mut self, bytes: &[u8], now: Instant) {
+        (**self).advance(bytes, now)
     }
 
-    /// 截止时间到了还没收到结束序列，强制结束同步。
-    fn sync_timeout(&mut self) {}
+    fn take_replies(&mut self, out: &mut Vec<u8>) {
+        (**self).take_replies(out)
+    }
 
-    /// 取走解析时产生的事件（标题、BEL、OSC 52、OSC 7501 等）。
-    fn drain_events(&mut self, _out: &mut Vec<Self::Event>) {}
+    fn drain_events(&mut self, out: &mut Vec<TermEvent>) {
+        (**self).drain_events(out)
+    }
+
+    fn tick(&mut self, now: Instant) -> Option<Instant> {
+        (**self).tick(now)
+    }
+
+    fn on_child_exit(&mut self) {
+        (**self).on_child_exit()
+    }
 }
 
 /// PTY 线程通知主线程用。实现方负责合并重复的 `wakeup`（设计草案 §1.3）。
-pub trait PtyListener<E>: Send + 'static {
-    /// 有新内容可以画了。
+pub trait PtyListener: Send + 'static {
+    /// 有新内容可以画了。由 `TermEvent::Damage` 转换而来，一批只发一次。
     fn wakeup(&self);
 
-    /// 一批内核事件，已经放锁。
-    fn events(&self, events: Vec<E>);
+    /// 一批内核事件（不含 `Damage`），已经放锁。
+    fn events(&self, events: Vec<TermEvent>);
 
     /// 子进程退出。之后线程会结束。
     fn child_exit(&self, status: Option<ExitStatus>);
@@ -108,7 +123,7 @@ pub fn spawn<T, H, L>(
 where
     T: EventedPty + OnResize + Send + 'static,
     H: PtyHandler,
-    L: PtyListener<H::Event>,
+    L: PtyListener,
 {
     let poll = Arc::new(Poller::new()?);
     let (tx, rx) = mpsc::channel();
@@ -152,7 +167,7 @@ impl<T, H, L> PtyIo<T, H, L>
 where
     T: EventedPty + OnResize + Send + 'static,
     H: PtyHandler,
-    L: PtyListener<H::Event>,
+    L: PtyListener,
 {
     fn run(mut self) {
         let mut state = State::default();
@@ -170,7 +185,7 @@ where
 
         'event_loop: loop {
             let timeout = state
-                .sync_deadline
+                .next_tick
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()));
 
             events.clear();
@@ -184,14 +199,12 @@ where
                 }
             }
 
-            // Kelp: 按截止时间判断同步输出超时。主线程的 `notify()` 也会让 poll 返回空事件，
-            // 不能拿"没有事件"当作超时。
-            if state.sync_deadline.is_some_and(|d| Instant::now() >= d) {
-                let mut handler = self.handler.lock();
-                handler.sync_timeout();
-                state.sync_deadline = handler.sync_deadline();
-                drop(handler);
-                self.listener.wakeup();
+            // Kelp: 按 `tick` 给的时间判断定时器到期。主线程的 `notify()` 也会让 poll
+            // 返回空事件，不能拿"没有事件"当作超时。
+            if state.next_tick.is_some_and(|d| Instant::now() >= d) {
+                let mut out = Collected::default();
+                state.next_tick = collect(&mut *self.handler.lock(), Instant::now(), &mut out);
+                self.dispatch(&mut state, out);
             }
 
             if !self.drain_recv_channel(&mut state) {
@@ -205,6 +218,13 @@ where
                             if self.drain_on_exit {
                                 let _ = self.pty_read(&mut state, &mut buf);
                             }
+                            let mut out = Collected::default();
+                            {
+                                let mut handler = self.handler.lock();
+                                handler.on_child_exit();
+                                collect(&mut *handler, Instant::now(), &mut out);
+                            }
+                            self.dispatch(&mut state, out);
                             self.listener.child_exit(status);
                             break 'event_loop;
                         }
@@ -273,9 +293,7 @@ where
     fn pty_read(&mut self, state: &mut State, buf: &mut [u8]) -> io::Result<()> {
         let mut unprocessed = 0;
         let mut processed = 0;
-        let mut damaged = false;
-        let mut replies = Vec::new();
-        let mut core_events = Vec::new();
+        let mut out = Collected::default();
 
         {
             // 先占住下一次加锁的机会，主线程这时要锁会排在我们后面。
@@ -307,7 +325,7 @@ where
                     }),
                 };
 
-                damaged |= handler.advance(&buf[..unprocessed], &mut replies);
+                handler.advance(&buf[..unprocessed], Instant::now());
 
                 processed += unprocessed;
                 unprocessed = 0;
@@ -318,23 +336,32 @@ where
             }
 
             if let Some(handler) = &mut handler {
-                state.sync_deadline = handler.sync_deadline();
-                handler.drain_events(&mut core_events);
+                state.next_tick = collect(&mut **handler, Instant::now(), &mut out);
             }
         }
 
-        // 以下都在放锁之后。
+        self.dispatch(state, out);
+        Ok(())
+    }
+
+    /// 放锁之后调用：应答排进写队列，`Damage` 合并成一次 `wakeup`，其余事件交给 listener。
+    fn dispatch(&mut self, state: &mut State, out: Collected) {
+        let Collected {
+            replies,
+            mut events,
+        } = out;
         if !replies.is_empty() {
             state.write_list.push_back(Cow::Owned(replies));
         }
-        if !core_events.is_empty() {
-            self.listener.events(core_events);
+        let before = events.len();
+        events.retain(|e| !matches!(e, TermEvent::Damage));
+        let damaged = events.len() != before;
+        if !events.is_empty() {
+            self.listener.events(events);
         }
         if damaged {
             self.listener.wakeup();
         }
-
-        Ok(())
     }
 
     fn pty_write(&mut self, state: &mut State) -> io::Result<()> {
@@ -369,6 +396,21 @@ where
     }
 }
 
+/// 持锁时从内核取出、放锁后再处理的东西。
+#[derive(Default)]
+struct Collected {
+    replies: Vec<u8>,
+    events: Vec<TermEvent>,
+}
+
+/// 持锁时调用：先处理到期的定时器（可能产生事件），再取走应答和事件。返回下次 tick 的时间。
+fn collect<H: PtyHandler>(handler: &mut H, now: Instant, out: &mut Collected) -> Option<Instant> {
+    let next = handler.tick(now);
+    handler.take_replies(&mut out.replies);
+    handler.drain_events(&mut out.events);
+    next
+}
+
 /// 记录一块待写数据写到了哪里。
 struct Writing {
     source: Cow<'static, [u8]>,
@@ -397,8 +439,8 @@ impl Writing {
 struct State {
     write_list: VecDeque<Cow<'static, [u8]>>,
     writing: Option<Writing>,
-    /// Kelp: 内核最近一次报告的同步输出截止时间，在持锁时更新。
-    sync_deadline: Option<Instant>,
+    /// Kelp: 内核 `tick` 返回的下次需要调用的时间，在持锁时更新。
+    next_tick: Option<Instant>,
 }
 
 impl State {

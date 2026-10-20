@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use kelp_core::TermEvent;
 use kelp_term::io::{self, PtyHandler, PtyListener, PtyMsg, PtySender};
 use kelp_term::pty::{self, Options, PtySize, Shell};
 use kelp_term::sync::FairMutex;
@@ -24,33 +25,60 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct Recorder {
     output: Vec<u8>,
+    replies: Vec<u8>,
+    damaged: bool,
+    exited: bool,
 }
 
 impl PtyHandler for Recorder {
-    type Event = ();
-
-    fn advance(&mut self, bytes: &[u8], replies: &mut Vec<u8>) -> bool {
+    fn advance(&mut self, bytes: &[u8], _now: Instant) {
         self.output.extend_from_slice(bytes);
         if bytes.windows(4).any(|w| w == b"PING") {
-            replies.extend_from_slice(b"pong\n");
+            self.replies.extend_from_slice(b"pong\n");
         }
-        true
+        self.damaged = true;
+    }
+
+    fn take_replies(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.replies);
+    }
+
+    fn drain_events(&mut self, out: &mut Vec<TermEvent>) {
+        if std::mem::take(&mut self.damaged) {
+            out.push(TermEvent::Damage);
+        }
+        if self.exited {
+            out.push(TermEvent::Bell);
+            self.exited = false;
+        }
+    }
+
+    fn tick(&mut self, _now: Instant) -> Option<Instant> {
+        None
+    }
+
+    fn on_child_exit(&mut self) {
+        self.exited = true;
     }
 }
 
+#[derive(Debug)]
 enum Note {
     Wakeup,
+    Events(Vec<TermEvent>),
     Exit(Option<ExitStatus>),
 }
 
 struct Listener(Sender<Note>);
 
-impl PtyListener<()> for Listener {
+impl PtyListener for Listener {
     fn wakeup(&self) {
         let _ = self.0.send(Note::Wakeup);
     }
 
-    fn events(&self, _events: Vec<()>) {}
+    fn events(&self, events: Vec<TermEvent>) {
+        let _ = self.0.send(Note::Events(events));
+    }
 
     fn child_exit(&self, status: Option<ExitStatus>) {
         let _ = self.0.send(Note::Exit(status));
@@ -98,7 +126,14 @@ fn spawn_sh(script: &str, env: &[(&str, &str)]) -> Running {
 impl Running {
     /// 等子进程退出，返回退出状态和全部输出。
     fn wait_exit(self) -> (Option<ExitStatus>, String) {
+        let (status, output, _) = self.wait_exit_with_notes();
+        (status, output)
+    }
+
+    /// 同上，另外返回退出之前收到的所有通知。
+    fn wait_exit_with_notes(self) -> (Option<ExitStatus>, String, Vec<Note>) {
         let deadline = Instant::now() + TIMEOUT;
+        let mut notes = Vec::new();
         let status = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self
@@ -107,12 +142,12 @@ impl Running {
                 .expect("child did not exit in time")
             {
                 Note::Exit(status) => break status,
-                Note::Wakeup => {}
+                note => notes.push(note),
             }
         };
         self.thread.join().expect("io thread panicked");
         let output = String::from_utf8_lossy(&self.handler.lock().output).into_owned();
-        (status, output)
+        (status, output, notes)
     }
 }
 
@@ -121,6 +156,27 @@ fn reads_output_and_reports_exit_code() {
     let (status, output) = spawn_sh("printf hello; exit 3", &[]).wait_exit();
     assert!(output.contains("hello"), "output: {output:?}");
     assert_eq!(status.and_then(|s| s.code()), Some(3));
+}
+
+#[test]
+fn damage_becomes_wakeup_and_child_exit_reaches_core() {
+    let (_, _, notes) = spawn_sh("printf hi", &[]).wait_exit_with_notes();
+    assert!(
+        notes.iter().any(|n| matches!(n, Note::Wakeup)),
+        "notes: {notes:?}"
+    );
+    // Damage 只能变成 wakeup，不能混进事件列表。
+    let events: Vec<_> = notes
+        .iter()
+        .filter_map(|n| match n {
+            Note::Events(events) => Some(events),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(!events.contains(&&TermEvent::Damage), "events: {events:?}");
+    // on_child_exit 产生的事件要在 child_exit 通知之前送到。
+    assert!(events.contains(&&TermEvent::Bell), "events: {events:?}");
 }
 
 #[test]
