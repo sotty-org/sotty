@@ -361,6 +361,11 @@ pub struct PaneView {
     hovered_drawn: Option<HyperlinkId>,
     /// app 的光标闪烁处在"灭"相位
     blink_off: bool,
+    /// 文字闪烁（SGR 5）处在"灭"相位，和建行时用的相位。两者不同时重建 `blink_rows` 标出的行
+    text_blink_off: bool,
+    text_blink_drawn: bool,
+    /// 上次构建时这一行有没有看得见的闪烁文字
+    blink_rows: Vec<bool>,
     /// IME 预编辑；changed 表示下一次 update 要重建相关的行
     preedit: Option<Preedit>,
     preedit_changed: bool,
@@ -421,6 +426,7 @@ impl PaneView {
             .resize(SEGMENTS * cols * rows + OVERLAY, CellInstance::default());
         self.dirty = vec![true; rows];
         self.pending = vec![false; rows];
+        self.blink_rows = vec![false; rows];
         self.row_pages = vec![0; rows];
         self.deco_gpu = vec![[false; 2]; rows];
         self.deco_new = vec![[false; 2]; rows];
@@ -432,6 +438,18 @@ impl PaneView {
     /// 只有值变了才重画：实心块重建光标所在的那一行，竖线、下划线只改浮层，都不会整屏重建
     pub fn set_cursor_blink_on(&mut self, on: bool) {
         self.blink_off = !on;
+    }
+
+    /// 文字闪烁（SGR 5）的相位，由 app 的定时器驱动，和光标闪烁同一个相位。false 时带闪烁属性的字
+    /// （连同它的下划线、删除线）不画，背景照画。只有值变了才重画，只重建有闪烁文字的行
+    pub fn set_text_blink_on(&mut self, on: bool) {
+        self.text_blink_off = !on;
+    }
+
+    /// 上一帧画出来的内容里有没有看得见的闪烁文字。app 只在有的时候才为文字闪烁安排定时唤醒；
+    /// 带闪烁属性的空格不算
+    pub fn has_blinking_text(&self) -> bool {
+        self.blink_rows.contains(&true)
     }
 
     /// 鼠标悬停的超链接（app 用 `TerminalCore::hit_test` 查到的 id）。同一个链接的所有格子画下划线，
@@ -466,6 +484,7 @@ impl PaneView {
         self.head = (self.head + k) % self.rows;
         self.dirty.rotate_left(k);
         self.pending.rotate_left(k);
+        self.blink_rows.rotate_left(k);
         self.deco_gpu.rotate_left(k);
         self.deco_new.rotate_left(k);
         self.row_pages.rotate_left(k);
@@ -571,6 +590,12 @@ impl PaneView {
         if self.preedit.is_none() {
             let c = cursor.cursor;
             self.ime_cell = (c.point.row, c.point.col, if c.wide { 2 } else { 1 });
+        }
+        if self.text_blink_off != self.text_blink_drawn {
+            for (d, &b) in self.dirty.iter_mut().zip(&self.blink_rows) {
+                *d |= b;
+            }
+            self.text_blink_drawn = self.text_blink_off;
         }
         if self.selection != snap.selection {
             for r in span_rows(self.selection.as_ref()).chain(span_rows(snap.selection.as_ref())) {
@@ -686,6 +711,7 @@ impl PaneView {
         let mut pages = 0u16;
         let had_deco = self.deco_gpu[r];
         let mut deco = [false; 2];
+        let mut blinks = false;
         for (c, cell) in row.cells.iter().enumerate().take(self.cols) {
             let i = slot * self.cols + c;
             let x = ctx.origin[0] + c as f32 * cw;
@@ -734,7 +760,11 @@ impl PaneView {
             ) || (cell.ch == ' ' && cell.extra == 0)
                 || cell.ch == '\0'
                 || cell.ch == PLACEHOLDER;
-            self.instances[FG * n + i] = if skip {
+            let blinking = cell.flags.contains(CellFlags::BLINK);
+            // 文字闪烁的"灭"相位：字和它的装饰线不画，背景照画
+            let blink_hidden = blinking && self.text_blink_off;
+            blinks |= blinking && !skip;
+            self.instances[FG * n + i] = if skip || blink_hidden {
                 CellInstance::default()
             } else {
                 let style = Style::new(
@@ -780,6 +810,8 @@ impl PaneView {
             let underline = cell.flags.underline();
             let want_under = (underline != UnderlineStyle::None || hovered)
                 && !cell.flags.contains(CellFlags::HIDDEN);
+            blinks |= blinking && want_under;
+            let want_under = want_under && !blink_hidden;
             // 这一行在 GPU 上没有装饰、这一格也不要：CPU 侧的槽本来就是空的，不必再写（整屏重绘时省一半写入）
             if !want_under && !had_deco[0] {
                 // 跳过
@@ -817,6 +849,8 @@ impl PaneView {
             }
             let want_strike =
                 cell.flags.contains(CellFlags::STRIKE) && !cell.flags.contains(CellFlags::HIDDEN);
+            blinks |= blinking && want_strike;
+            let want_strike = want_strike && !blink_hidden;
             if want_strike {
                 deco[1] = true;
                 self.instances[OVER * n + i] = solid(
@@ -833,6 +867,7 @@ impl PaneView {
         self.pending[r] = pending;
         self.row_pages[r] = pages;
         self.deco_new[r] = deco;
+        self.blink_rows[r] = blinks;
     }
 
     fn build_overlay<B: FontBackend>(
