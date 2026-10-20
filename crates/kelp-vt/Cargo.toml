@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 kelp-core = { path = "../kelp-core" }
 memchr = "2.8.3"
+# kitty graphics 的 o=z（zlib）解压，带输出上限。
+miniz_oxide = "0.8.9"
 
 [dev-dependencies]
 # 只给 examples/parser_bench.rs 做对照：上游 vte 和 fork 的吞吐对比。

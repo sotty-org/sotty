@@ -1,0 +1,761 @@
+//! kitty graphics protocol：图片仓库、摆放和应答（设计见 docs/design/kelp-core.md「内嵌图片」）。
+//!
+//! 照着 kitty 的协议规范实现（kitty 本身是 GPL，没有参考它的代码）；行为细节和 libghostty
+//! 对过，见 kelp-vt-difftest 的 `tests/graphics.rs`。
+//!
+//! 持锁时不做重活：PNG 只读文件头取宽高，数据原样交给渲染端去解码。
+
+mod command;
+mod diacritics;
+pub(crate) mod placeholder;
+mod png;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use kelp_core::{
+    ImageData, ImageFormat, ImageId, ImageLayer, ImagePlacement, ImagePolicy, PixelRect,
+};
+
+use crate::base64;
+pub(crate) use command::Command;
+
+/// 同时进行中的分块传输最多几个，再多就丢掉最老的。
+const MAX_PENDING: usize = 4;
+/// 由终端分配的图片 id 从这里开始往上数（和 libghostty 一致），避开程序常用的小编号。
+const FIRST_IMPLICIT_ID: u32 = 2_147_483_647;
+
+fn next_image_id() -> ImageId {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    ImageId(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+struct Stored {
+    kitty_id: u32,
+    number: u32,
+    data: Arc<ImageData>,
+    /// 最近一次传输或摆放的时刻（逻辑时钟），淘汰时按它排。
+    last_used: u64,
+}
+
+/// 一次摆放。位置用行的稳定编号记（和选区一样），所以跟着滚动走；所在的行被修剪掉时一起删。
+#[derive(Clone, Debug)]
+pub(crate) struct Placement {
+    kitty_id: u32,
+    placement_id: u32,
+    /// 摆在 alt screen 上。
+    alt: bool,
+    /// 虚拟摆放（U=1）：不直接显示，给 Unicode placeholder 提供图片和格数。
+    virtual_placement: bool,
+    anchor_row: u64,
+    col: u16,
+    offset_px: (u16, u16),
+    /// 程序要求的 c、r（0 表示没给）。实际尺寸和覆盖的格数按当前的格子像素尺寸现算，
+    /// 格子尺寸变了（字号、缩放）就跟着变。
+    req: (u32, u32),
+    src: PixelRect,
+    z: i32,
+}
+
+/// 摆放的几何：画多大、覆盖几格。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Geometry {
+    pub(crate) size_px: (u32, u32),
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+}
+
+impl Placement {
+    pub(crate) fn geometry(&self, cell_px: (u16, u16)) -> Geometry {
+        geometry(self.req, self.src, self.offset_px, cell_px)
+    }
+}
+
+/// kitty 的规则：给了 c 和 r，宽高是 c×格宽、r×格高；只给一个，另一边按 `src` 的宽高比推出；
+/// 都没给就是 `src` 的原始尺寸。覆盖的格数算上 X/Y 偏移、向上取整。
+fn geometry(req: (u32, u32), src: PixelRect, offset: (u16, u16), cell_px: (u16, u16)) -> Geometry {
+    let (cw, ch) = (cell_px.0.max(1) as u64, cell_px.1.max(1) as u64);
+    let (sw, sh) = (src.width.max(1) as u64, src.height.max(1) as u64);
+    let (w, h) = match req {
+        (0, 0) => (sw, sh),
+        (c, 0) => {
+            let w = c as u64 * cw;
+            (w, (w * sh).div_ceil(sw))
+        }
+        (0, r) => {
+            let h = r as u64 * ch;
+            ((h * sw).div_ceil(sh), h)
+        }
+        (c, r) => (c as u64 * cw, r as u64 * ch),
+    };
+    let clamp16 = |v: u64| v.clamp(1, u16::MAX as u64) as u16;
+    let clamp32 = |v: u64| v.min(u32::MAX as u64) as u32;
+    Geometry {
+        size_px: (clamp32(w), clamp32(h)),
+        cols: clamp16((offset.0 as u64 + w).div_ceil(cw)),
+        rows: clamp16((offset.1 as u64 + h).div_ceil(ch)),
+    }
+}
+
+struct Pending {
+    cmd: Command,
+    /// 已经收到的 base64 文本（最后一块到了再一起解码）。
+    text: Vec<u8>,
+}
+
+/// 执行命令时需要的终端状态。
+pub(crate) struct Ctx {
+    pub(crate) alt: bool,
+    /// 光标所在行的稳定编号、列。
+    pub(crate) cursor: (u64, u16),
+    /// 活动区第 0 行的稳定编号。
+    pub(crate) active_top: u64,
+    pub(crate) cols: u16,
+    pub(crate) cell_px: (u16, u16),
+}
+
+/// 执行结果：要写回 PTY 的应答，以及光标要怎么动（下移的行数、新的列）。
+#[derive(Default)]
+pub(crate) struct Outcome {
+    pub(crate) reply: Option<Vec<u8>>,
+    pub(crate) cursor_down: usize,
+    pub(crate) cursor_col: Option<u16>,
+}
+
+type Error = &'static str;
+
+pub(crate) struct Graphics {
+    policy: ImagePolicy,
+    images: Vec<Stored>,
+    placements: Vec<Placement>,
+    pending: Vec<Pending>,
+    next_implicit_id: u32,
+    clock: u64,
+    total_bytes: usize,
+    /// 图片或摆放变了就加一，快照据此判断要不要重写 `images`。
+    pub(crate) generation: u64,
+}
+
+impl Default for Graphics {
+    fn default() -> Self {
+        Graphics {
+            policy: ImagePolicy::default(),
+            images: Vec::new(),
+            placements: Vec::new(),
+            pending: Vec::new(),
+            next_implicit_id: FIRST_IMPLICIT_ID,
+            clock: 0,
+            total_bytes: 0,
+            generation: 0,
+        }
+    }
+}
+
+/// kitty 的 z 值换算成图层。
+pub(crate) fn layer(z: i32) -> ImageLayer {
+    if z < -1_073_741_824 {
+        ImageLayer::BelowBackground
+    } else if z < 0 {
+        ImageLayer::BelowText
+    } else {
+        ImageLayer::AboveText
+    }
+}
+
+/// 应答：`ESC _ G i=<id>[,I=<number>][,p=<placement>];<message> ESC \`。没有 i 和 I 时不应答，
+/// q=1 不报成功，q=2 都不报。
+fn reply(cmd: &Command, image_id: u32, message: &str) -> Option<Vec<u8>> {
+    let ok = message == "OK";
+    if cmd.quiet == 2 || (ok && cmd.quiet == 1) || (cmd.image_id == 0 && cmd.image_number == 0) {
+        return None;
+    }
+    let mut s = String::from("\x1b_G");
+    if image_id != 0 {
+        s.push_str(&format!("i={image_id}"));
+    }
+    if cmd.image_number != 0 {
+        if image_id != 0 {
+            s.push(',');
+        }
+        s.push_str(&format!("I={}", cmd.image_number));
+    }
+    if cmd.placement_id != 0 {
+        s.push_str(&format!(",p={}", cmd.placement_id));
+    }
+    s.push(';');
+    s.push_str(message);
+    s.push_str("\x1b\\");
+    Some(s.into_bytes())
+}
+
+impl Graphics {
+    pub(crate) fn set_policy(&mut self, policy: ImagePolicy) {
+        self.policy = policy;
+        self.evict(0);
+    }
+
+    /// 单条 APC 最多收多少字节（base64 是原始数据的 4/3）。
+    pub(crate) fn max_apc_bytes(&self) -> usize {
+        self.policy.max_total_bytes.saturating_mul(4) / 3 + 4096
+    }
+
+    fn touch(&mut self) {
+        self.generation += 1;
+    }
+
+    /// 处理一条 APC `G` 命令（`body` 是 `G` 之后的部分）。
+    pub(crate) fn command(&mut self, body: &[u8], ctx: &Ctx) -> Outcome {
+        if !self.policy.enabled {
+            return Outcome::default();
+        }
+        let cmd = match Command::parse(body) {
+            Ok(c) => c,
+            // 控制数据都解析不了，连 id 也拿不到，没法应答。
+            Err(_) => return Outcome::default(),
+        };
+        if cmd.image_id != 0 && cmd.image_number != 0 {
+            return Outcome {
+                reply: reply(
+                    &cmd,
+                    cmd.image_id,
+                    "EINVAL: image ID and number are mutually exclusive",
+                ),
+                ..Default::default()
+            };
+        }
+
+        // 分块传输的后续块：只带 m（和 q、i、I）。
+        if !cmd.is_chunk_start()
+            && let Some(i) = self.pending_for(&cmd)
+        {
+            return self.continue_chunk(i, cmd, ctx);
+        }
+
+        match cmd.action {
+            b't' | b'T' | b'q' => {
+                if cmd.more {
+                    return self.start_chunk(cmd);
+                }
+                let text = std::mem::take(&mut { cmd.payload.clone() });
+                self.finish_transmission(cmd, text, ctx)
+            }
+            b'p' => self.display(&cmd, ctx),
+            b'd' => {
+                self.delete(&cmd, ctx);
+                Outcome::default()
+            }
+            // 动画（f、a、c）还不支持。
+            _ => Outcome {
+                reply: reply(&cmd, cmd.image_id, "EINVAL: unsupported action"),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn pending_for(&self, cmd: &Command) -> Option<usize> {
+        if cmd.image_id == 0 && cmd.image_number == 0 {
+            return self.pending.len().checked_sub(1);
+        }
+        self.pending.iter().rposition(|p| {
+            (cmd.image_id != 0 && p.cmd.image_id == cmd.image_id)
+                || (cmd.image_number != 0 && p.cmd.image_number == cmd.image_number)
+        })
+    }
+
+    fn start_chunk(&mut self, cmd: Command) -> Outcome {
+        if cmd.payload.len() > self.max_payload_text() {
+            return Outcome {
+                reply: reply(&cmd, cmd.image_id, "EFBIG: image too large"),
+                ..Default::default()
+            };
+        }
+        // 同一张图重新开始传输：丢掉旧的半截。
+        if let Some(i) = self
+            .pending_for(&cmd)
+            .filter(|_| cmd.image_id != 0 || cmd.image_number != 0)
+        {
+            self.pending.remove(i);
+        }
+        if self.pending.len() >= MAX_PENDING {
+            self.pending.remove(0);
+        }
+        let text = cmd.payload.clone();
+        self.pending.push(Pending { cmd, text });
+        Outcome::default()
+    }
+
+    /// 一次传输累计的 base64 文本最多多长（解码后不超过总上限）。
+    fn max_payload_text(&self) -> usize {
+        self.policy.max_total_bytes.div_ceil(3).saturating_mul(4) + 8
+    }
+
+    fn continue_chunk(&mut self, i: usize, chunk: Command, ctx: &Ctx) -> Outcome {
+        let limit = self.max_payload_text();
+        let p = &mut self.pending[i];
+        if p.text.len() + chunk.payload.len() > limit {
+            let p = self.pending.remove(i);
+            return Outcome {
+                reply: reply(&p.cmd, p.cmd.image_id, "EFBIG: image too large"),
+                ..Default::default()
+            };
+        }
+        p.text.extend_from_slice(&chunk.payload);
+        if chunk.quiet != 0 {
+            p.cmd.quiet = chunk.quiet;
+        }
+        if chunk.more {
+            return Outcome::default();
+        }
+        let Pending { cmd, text } = self.pending.remove(i);
+        self.finish_transmission(cmd, text, ctx)
+    }
+
+    fn finish_transmission(&mut self, cmd: Command, text: Vec<u8>, ctx: &Ctx) -> Outcome {
+        let data = match self.load(&cmd, &text) {
+            Ok(d) => d,
+            Err(msg) => {
+                return Outcome {
+                    reply: reply(&cmd, cmd.image_id, msg),
+                    ..Default::default()
+                };
+            }
+        };
+        if cmd.action == b'q' {
+            // 查询：校验通过就报成功，不保存。
+            return Outcome {
+                reply: reply(&cmd, cmd.image_id, "OK"),
+                ..Default::default()
+            };
+        }
+        let kitty_id = match cmd.image_id {
+            0 => self.implicit_id(),
+            id => id,
+        };
+        self.store(kitty_id, cmd.image_number, data);
+        if cmd.action == b'T' {
+            let mut shown = cmd.clone();
+            shown.image_id = kitty_id;
+            shown.image_number = 0;
+            let mut out = self.display(&shown, ctx);
+            // 应答里带上程序给的 I（如果有）。
+            if out.reply.is_some() || cmd.image_id != 0 || cmd.image_number != 0 {
+                let msg = out
+                    .reply
+                    .as_ref()
+                    .map(|r| String::from_utf8_lossy(r).into_owned());
+                let msg = msg
+                    .as_deref()
+                    .and_then(|m| m.split_once(';'))
+                    .map(|(_, m)| m.trim_end_matches("\x1b\\").to_string());
+                out.reply = reply(&cmd, kitty_id, msg.as_deref().unwrap_or("OK"));
+            }
+            return out;
+        }
+        Outcome {
+            reply: reply(&cmd, kitty_id, "OK"),
+            ..Default::default()
+        }
+    }
+
+    /// 解出图片数据并校验，不保存。
+    fn load(&self, cmd: &Command, text: &[u8]) -> Result<ImageData, Error> {
+        let raw = match cmd.medium {
+            b'd' => {
+                let mut out = Vec::with_capacity(text.len() / 4 * 3);
+                base64::decode_lenient_into(&mut out, text).ok_or("EINVAL: invalid data")?;
+                out
+            }
+            b'f' | b't' if !self.policy.allow_file => return Err("EINVAL: unsupported medium"),
+            b's' if !self.policy.allow_shared_memory => return Err("EINVAL: unsupported medium"),
+            // 允许了也还没实现（需要宿主提供文件和共享内存的读取，持锁时不能做 IO）。
+            _ => return Err("EINVAL: unsupported medium"),
+        };
+        let (format, channels) = match cmd.format {
+            24 => (ImageFormat::Rgb, 3),
+            32 => (ImageFormat::Rgba, 4),
+            100 => (ImageFormat::Png, 0),
+            _ => return Err("EINVAL: unsupported format"),
+        };
+        let max = self.policy.max_total_bytes;
+        let expected = if channels > 0 {
+            if cmd.width == 0 || cmd.height == 0 {
+                return Err("EINVAL: dimensions required");
+            }
+            if cmd.width > self.policy.max_dimension || cmd.height > self.policy.max_dimension {
+                return Err("EINVAL: dimensions too large");
+            }
+            Some(cmd.width as usize * cmd.height as usize * channels)
+        } else {
+            None
+        };
+        let bytes = if cmd.zlib {
+            let limit = expected.unwrap_or(max).min(max);
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw, limit)
+                .map_err(|_| "EINVAL: decompression failed")?
+        } else {
+            raw
+        };
+        if bytes.len() > max {
+            return Err("EFBIG: image too large");
+        }
+        let (width, height) = match expected {
+            Some(n) => {
+                if bytes.len() < n {
+                    return Err("ENODATA: insufficient data");
+                }
+                if bytes.len() > n {
+                    return Err("EINVAL: invalid data");
+                }
+                (cmd.width, cmd.height)
+            }
+            None => {
+                let (w, h) = png::dimensions(&bytes).ok_or("EINVAL: invalid data")?;
+                if w > self.policy.max_dimension || h > self.policy.max_dimension {
+                    return Err("EINVAL: dimensions too large");
+                }
+                (w, h)
+            }
+        };
+        Ok(ImageData {
+            id: next_image_id(),
+            format,
+            width,
+            height,
+            data: bytes.into(),
+        })
+    }
+
+    fn implicit_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_implicit_id;
+            self.next_implicit_id = self.next_implicit_id.wrapping_add(1).max(1);
+            if !self.images.iter().any(|s| s.kitty_id == id) {
+                return id;
+            }
+        }
+    }
+
+    /// 保存图片。同一个 kitty id 再次传输时替换旧图（换新的 ImageId），旧图的摆放保留、改用新图。
+    fn store(&mut self, kitty_id: u32, number: u32, data: ImageData) {
+        let size = data.data.len();
+        self.clock += 1;
+        if let Some(old) = self.images.iter().position(|s| s.kitty_id == kitty_id) {
+            let old = self.images.remove(old);
+            self.total_bytes -= old.data.data.len();
+        }
+        self.evict(size);
+        self.total_bytes += size;
+        self.images.push(Stored {
+            kitty_id,
+            number,
+            data: Arc::new(data),
+            last_used: self.clock,
+        });
+        self.touch();
+    }
+
+    /// 腾出 `incoming` 字节：按最久没用到的顺序淘汰图片（连同摆放）。
+    fn evict(&mut self, incoming: usize) {
+        while self.total_bytes + incoming > self.policy.max_total_bytes && !self.images.is_empty() {
+            let i = self
+                .images
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(i, _)| i)
+                .unwrap();
+            let gone = self.images.remove(i);
+            self.total_bytes -= gone.data.data.len();
+            self.placements.retain(|p| p.kitty_id != gone.kitty_id);
+            self.touch();
+        }
+    }
+
+    fn image(&self, cmd: &Command) -> Option<&Stored> {
+        if cmd.image_id != 0 {
+            self.images.iter().find(|s| s.kitty_id == cmd.image_id)
+        } else {
+            // 按号码找：同号的取最新的一张。
+            self.images
+                .iter()
+                .rev()
+                .find(|s| s.number == cmd.image_number)
+        }
+    }
+
+    /// a=p（以及 a=T 的显示部分）。
+    fn display(&mut self, cmd: &Command, ctx: &Ctx) -> Outcome {
+        if cmd.image_id == 0 && cmd.image_number == 0 {
+            return Outcome {
+                reply: reply(cmd, 0, "EINVAL: image ID or number required"),
+                ..Default::default()
+            };
+        }
+        let Some(img) = self.image(cmd) else {
+            return Outcome {
+                reply: reply(cmd, cmd.image_id, "ENOENT: image not found"),
+                ..Default::default()
+            };
+        };
+        let (kitty_id, data) = (img.kitty_id, img.data.clone());
+        if cmd.parent != (0, 0) {
+            return Outcome {
+                reply: reply(cmd, kitty_id, "ENOPARENT: parent image not found"),
+                ..Default::default()
+            };
+        }
+        let (x, y) = (cmd.src.0.min(data.width), cmd.src.1.min(data.height));
+        let w = if cmd.src.2 == 0 {
+            data.width - x
+        } else {
+            cmd.src.2.min(data.width - x)
+        };
+        let h = if cmd.src.3 == 0 {
+            data.height - y
+        } else {
+            cmd.src.3.min(data.height - y)
+        };
+        let src = PixelRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+        let offset_px = (
+            cmd.offset.0.min(u16::MAX as u32) as u16,
+            cmd.offset.1.min(u16::MAX as u32) as u16,
+        );
+        let req = (cmd.cols, cmd.rows);
+        let Geometry { cols, rows, .. } = geometry(req, src, offset_px, ctx.cell_px);
+        let p = Placement {
+            kitty_id,
+            placement_id: cmd.placement_id,
+            alt: ctx.alt,
+            virtual_placement: cmd.virtual_placement,
+            anchor_row: ctx.cursor.0,
+            col: ctx.cursor.1,
+            offset_px,
+            req,
+            src,
+            z: cmd.z,
+        };
+        // 同一张图、同一个摆放 id：替换原来的摆放。
+        if cmd.placement_id != 0 {
+            self.placements.retain(|q| {
+                !(q.kitty_id == kitty_id && q.placement_id == cmd.placement_id && q.alt == ctx.alt)
+            });
+        }
+        let virtual_placement = p.virtual_placement;
+        self.placements.push(p);
+        self.clock += 1;
+        if let Some(s) = self.images.iter_mut().find(|s| s.kitty_id == kitty_id) {
+            s.last_used = self.clock;
+        }
+        self.touch();
+        let mut out = Outcome {
+            reply: reply(cmd, kitty_id, "OK"),
+            ..Default::default()
+        };
+        // 光标移到图片右边、最后一行（C=1 不动；虚拟摆放不动）。到了右边界就折到下一行行首。
+        if !cmd.no_cursor_move && !virtual_placement {
+            let target = ctx.cursor.1 as usize + cols as usize;
+            let wraps = target >= ctx.cols as usize;
+            out.cursor_down = (rows as usize).saturating_sub(1) + wraps as usize;
+            out.cursor_col = Some(if wraps { 0 } else { target as u16 });
+        }
+        out
+    }
+
+    /// a=d。小写只删摆放，大写顺带删掉不再被摆放的图片数据。
+    fn delete(&mut self, cmd: &Command, ctx: &Ctx) {
+        let free = cmd.delete.is_ascii_uppercase();
+        let what = cmd.delete.to_ascii_lowercase();
+        let (cx, cy) = (
+            cmd.raw_xy.0.saturating_sub(1),
+            cmd.raw_xy.1.saturating_sub(1),
+        );
+        let cell_px = ctx.cell_px;
+        let hits = |p: &Placement, row: u64, col: Option<u32>| -> bool {
+            let g = p.geometry(cell_px);
+            let in_row = row >= p.anchor_row && row < p.anchor_row + g.rows as u64;
+            let in_col = col.is_none_or(|c| c >= p.col as u32 && c < p.col as u32 + g.cols as u32);
+            in_row && in_col
+        };
+        let mut touched_images: Vec<u32> = Vec::new();
+        let before = self.placements.len();
+        let alt = ctx.alt;
+        let image_by_number = (what == b'n')
+            .then(|| self.image(cmd).map(|s| s.kitty_id))
+            .flatten();
+        self.placements.retain(|p| {
+            if p.alt != alt {
+                return true;
+            }
+            let delete = match what {
+                b'a' => !p.virtual_placement,
+                b'i' => {
+                    p.kitty_id == cmd.image_id
+                        && (cmd.placement_id == 0 || p.placement_id == cmd.placement_id)
+                }
+                b'n' => {
+                    Some(p.kitty_id) == image_by_number
+                        && (cmd.placement_id == 0 || p.placement_id == cmd.placement_id)
+                }
+                b'c' => !p.virtual_placement && hits(p, ctx.cursor.0, Some(ctx.cursor.1 as u32)),
+                b'p' => !p.virtual_placement && hits(p, ctx.active_top + cy as u64, Some(cx)),
+                b'q' => {
+                    !p.virtual_placement
+                        && hits(p, ctx.active_top + cy as u64, Some(cx))
+                        && p.z == cmd.z
+                }
+                b'x' => {
+                    !p.virtual_placement
+                        && cx >= p.col as u32
+                        && cx < p.col as u32 + p.geometry(cell_px).cols as u32
+                }
+                b'y' => !p.virtual_placement && hits(p, ctx.active_top + cy as u64, None),
+                b'z' => !p.virtual_placement && p.z == cmd.z,
+                b'r' => p.kitty_id >= cmd.raw_xy.0 && p.kitty_id <= cmd.raw_xy.1,
+                _ => false,
+            };
+            if delete {
+                touched_images.push(p.kitty_id);
+            }
+            !delete
+        });
+        // 按 id / 号码 / 范围删、且是大写时，没有摆放的图片也要删。
+        if free {
+            match what {
+                b'i' if cmd.placement_id == 0 => touched_images.push(cmd.image_id),
+                b'n' => touched_images.extend(image_by_number),
+                b'r' => touched_images.extend(
+                    self.images
+                        .iter()
+                        .map(|s| s.kitty_id)
+                        .filter(|&k| k >= cmd.raw_xy.0 && k <= cmd.raw_xy.1),
+                ),
+                b'a' => touched_images.extend(self.images.iter().map(|s| s.kitty_id)),
+                _ => {}
+            }
+            touched_images.sort_unstable();
+            touched_images.dedup();
+            for id in touched_images {
+                if !self.placements.iter().any(|p| p.kitty_id == id)
+                    && let Some(i) = self.images.iter().position(|s| s.kitty_id == id)
+                {
+                    let gone = self.images.remove(i);
+                    self.total_bytes -= gone.data.data.len();
+                    self.touch();
+                }
+            }
+        }
+        if self.placements.len() != before {
+            self.touch();
+        }
+    }
+
+    /// 删掉和 `[from, to)` 这些行（稳定编号）相交的摆放：ED 2 / ED 3。
+    pub(crate) fn clear_rows(&mut self, alt: bool, from: u64, to: u64, cell_px: (u16, u16)) {
+        let before = self.placements.len();
+        self.placements.retain(|p| {
+            let rows = p.geometry(cell_px).rows as u64;
+            p.alt != alt || p.virtual_placement || p.anchor_row + rows <= from || p.anchor_row >= to
+        });
+        if self.placements.len() != before {
+            self.touch();
+        }
+    }
+
+    /// 锚点所在行已经被修剪掉的摆放删掉。
+    pub(crate) fn prune(&mut self, alt: bool, first_stable: u64) {
+        let before = self.placements.len();
+        self.placements
+            .retain(|p| p.alt != alt || p.virtual_placement || p.anchor_row >= first_stable);
+        if self.placements.len() != before {
+            self.touch();
+        }
+    }
+
+    /// RIS：图片和摆放全部清掉。
+    pub(crate) fn reset(&mut self) {
+        let policy = self.policy;
+        if !self.images.is_empty() || !self.placements.is_empty() {
+            *self = Graphics {
+                policy,
+                generation: self.generation + 1,
+                ..Graphics::default()
+            };
+        }
+        self.pending.clear();
+    }
+
+    /// 视口里的直接摆放。`top` 是视口第 0 行的稳定编号。
+    /// 锚点所在的行已经被修剪掉（编号小于 `first_stable`）的不算。
+    pub(crate) fn visible(
+        &self,
+        alt: bool,
+        top: u64,
+        first_stable: u64,
+        rows: u16,
+        cell_px: (u16, u16),
+        out: &mut Vec<ImagePlacement>,
+    ) {
+        for p in self
+            .placements
+            .iter()
+            .filter(|p| p.alt == alt && !p.virtual_placement && p.anchor_row >= first_stable)
+        {
+            let g = p.geometry(cell_px);
+            let row = p.anchor_row as i64 - top as i64;
+            if row >= rows as i64 || row + g.rows as i64 <= 0 {
+                continue;
+            }
+            let Some(img) = self.images.iter().find(|s| s.kitty_id == p.kitty_id) else {
+                continue;
+            };
+            out.push(ImagePlacement {
+                image: img.data.clone(),
+                row: row as i32,
+                col: p.col as i32,
+                offset_px: p.offset_px,
+                size_px: g.size_px,
+                cols: g.cols,
+                rows: g.rows,
+                src: p.src,
+                layer: layer(p.z),
+                z: p.z,
+            });
+        }
+    }
+
+    /// Unicode placeholder 用的虚拟摆放：图片、占几列几行、z。`placement_id` 为 0 时取这张图最新的虚拟摆放。
+    pub(crate) fn virtual_placement(
+        &self,
+        kitty_id: u32,
+        placement_id: u32,
+        cell_px: (u16, u16),
+    ) -> Option<(Arc<ImageData>, u16, u16, i32)> {
+        let p = self.placements.iter().rev().find(|p| {
+            p.virtual_placement
+                && p.kitty_id == kitty_id
+                && (placement_id == 0 || p.placement_id == placement_id)
+        })?;
+        let img = self.images.iter().find(|s| s.kitty_id == kitty_id)?;
+        let g = p.geometry(cell_px);
+        Some((img.data.clone(), g.cols, g.rows, p.z))
+    }
+
+    pub(crate) fn has_placements(&self) -> bool {
+        !self.placements.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn placement_count(&self) -> usize {
+        self.placements.len()
+    }
+}

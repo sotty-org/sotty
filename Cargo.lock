@@ -1265,6 +1265,7 @@ version = "0.1.0"
 dependencies = [
  "kelp-core",
  "memchr",
+ "miniz_oxide 0.8.9",
  "vte",
 ]
 

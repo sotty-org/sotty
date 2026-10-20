@@ -19,6 +19,8 @@ impl RowFlags {
     pub(crate) const PROMPT: RowFlags = RowFlags(1 << 3);
     /// 本行有超链接（清除时要顺带清超链接表）。
     pub(crate) const LINK: RowFlags = RowFlags(1 << 4);
+    /// 本行写过 kitty 的 Unicode placeholder（U+10EEEE），快照时才需要扫这一行。
+    pub(crate) const PLACEHOLDER: RowFlags = RowFlags(1 << 5);
     /// 格子有旁表数据（grapheme 或超链接）的行。
     const SIDE: RowFlags = RowFlags(Self::GRAPHEME.0 | Self::LINK.0);
 

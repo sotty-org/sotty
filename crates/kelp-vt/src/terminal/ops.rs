@@ -578,13 +578,27 @@ impl State {
                     self.clear_screen_row(row, cols, blank);
                 }
                 self.screen_mut().cursor.pending_wrap = false;
+                // 清屏连同屏幕上的图片摆放一起清掉（推进 scrollback 的那部分保留）。
+                let top = self.active_stable(0);
+                let (alt, cell_px) = (self.alt_active, self.cell_px);
+                self.graphics
+                    .clear_rows(alt, top, top + rows as u64, cell_px);
             }
             Erase::Scrollback => {
+                let (alt, cell_px) = (self.alt_active, self.cell_px);
+                let (first, top) = (self.screen().pages.first_stable(), self.active_stable(0));
+                self.graphics.clear_rows(alt, first, top, cell_px);
                 self.screen_mut().pages.clear_history();
                 self.viewport_offset = 0;
                 self.full_damage = true;
             }
         }
+    }
+
+    /// 活动区第 `y` 行的稳定编号。
+    pub(crate) fn active_stable(&self, y: u16) -> u64 {
+        let pages = &self.screen().pages;
+        pages.first_stable() + (pages.history() + y as usize) as u64
     }
 
     /// 活动区里最后一个有内容的行。
@@ -691,6 +705,9 @@ impl State {
 /// 在 `x` 写一个宽度为 1 或 2 的字符（会处理被盖掉一半的宽字符），挂上超链接。
 #[inline]
 fn write_char(r: &mut RowMut<'_>, x: usize, c: char, width: usize, tmpl: Cell, link: Option<u32>) {
+    if c == crate::graphics::placeholder::PLACEHOLDER {
+        r.row.flags.insert(RowFlags::PLACEHOLDER);
+    }
     clear_wide_at(r, x);
     if width == 2 {
         clear_wide_at(r, x + 1);

@@ -95,16 +95,28 @@ fn window_size_reports() {
     );
 }
 
-/// Claude Code 启动时的探测序列（docs/research/recordings-2026-10-20.md）：kitty graphics 的
-/// APC 查询不应答，DA1 照常应答，顺序和查询一致。
+/// Claude Code 2.1.304 启动时的整段探测，字节原样取自录制（claude-2.kelprec 的第 43 字节起）。
+/// 每条都要应答，顺序和查询一致：kitty graphics 的查询应答排在最后那个 DA1 之前。
 #[test]
 fn claude_probe_sequence() {
     let mut t = term();
-    let probe = "\x1b[?2026$p\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[?1016$p\x1b[c";
-    assert_eq!(
-        replies(&mut t, probe),
-        "\x1b[?2026;2$y\x1b[6;18;9t\x1b[?1016;2$y\x1b[?62;22;52c"
-    );
+    let probe = "\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c\x1b[<u\x1b[>5u\x1b[>4;2m\x1b[?2026$p\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[?1016$p\x1b[c";
+    let expected = [
+        "\x1bP>|Kelp 0.1.0\x1b\\",
+        "\x1b[?0u",
+        "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x07",
+        "\x1b[?62;22;52c",
+        "\x1b[?2026;2$y",
+        "\x1b_Gi=31;OK\x1b\\",
+        "\x1b[6;18;9t",
+        "\x1b[?1016;2$y",
+        "\x1b[?62;22;52c",
+    ];
+    assert_eq!(replies(&mut t, probe), expected.concat());
+    // 查询不保存图片。
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    assert!(snap.images.is_empty());
 }
 
 #[test]
@@ -817,4 +829,345 @@ fn titles_and_notifications_are_sanitised() {
             source: NotifySource::Osc777
         }]
     );
+}
+
+// ---------------------------------------------------------------- kitty graphics
+
+fn b64(data: &[u8]) -> String {
+    crate::base64::encode(data)
+}
+
+fn apc(control: &str, payload: &[u8]) -> String {
+    format!("\x1b_G{control};{}\x1b\\", b64(payload))
+}
+
+fn snap(t: &mut Terminal) -> RenderSnapshot {
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    s
+}
+
+#[test]
+fn transmit_display_and_cursor() {
+    let mut t = term();
+    // 2×1 RGBA，传输并显示；每格 9×18 像素，2 像素宽 → 占 1 列 1 行。
+    let r = replies(
+        &mut t,
+        &format!("\x1b[2;3H{}", apc("a=T,f=32,s=2,v=1,i=5", &[1; 8])),
+    );
+    assert_eq!(r, "\x1b_Gi=5;OK\x1b\\");
+    let s = snap(&mut t);
+    assert_eq!(s.images.len(), 1);
+    let p = &s.images[0];
+    assert_eq!(
+        (p.row, p.col, p.cols, p.rows, p.size_px),
+        (1, 2, 1, 1, (2, 1))
+    );
+    assert_eq!(
+        (p.image.width, p.image.height, p.image.format),
+        (2, 1, kelp_core::ImageFormat::Rgba)
+    );
+    assert!(s.damage.images);
+    // 光标移到图片右边。
+    assert_eq!(t.cursor_state(), (3, 1, false));
+    // C=1 不移动；c/r 指定格数，size_px 按格子算。
+    replies(
+        &mut t,
+        &format!("\x1b[1;1H{}", "\x1b_Ga=p,i=5,c=4,r=2,C=1\x1b\\"),
+    );
+    assert_eq!(t.cursor_state(), (0, 0, false));
+    let s = snap(&mut t);
+    let p = s.images.iter().find(|p| p.row == 0).unwrap();
+    assert_eq!((p.cols, p.rows, p.size_px), (4, 2, (36, 36)));
+}
+
+#[test]
+fn chunked_zlib_and_png() {
+    let mut t = term();
+    // 分块传输，每块各自 base64 编码并带填充。
+    let pixels = [7u8; 3 * 4 * 2];
+    let (a, b) = pixels.split_at(10);
+    let r = replies(
+        &mut t,
+        &format!(
+            "\x1b_Ga=t,f=24,s=4,v=2,i=1,m=1;{}\x1b\\\x1b_Gm=0;{}\x1b\\",
+            b64(a),
+            b64(b)
+        ),
+    );
+    assert_eq!(r, "\x1b_Gi=1;OK\x1b\\");
+    // zlib 压缩。
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&[9u8; 4 * 3 * 3], 6);
+    assert_eq!(
+        replies(&mut t, &apc("a=t,f=32,s=3,v=3,o=z,i=2", &packed)),
+        "\x1b_Gi=2;OK\x1b\\"
+    );
+    // 解压后超出声明的尺寸：拒收。
+    let big = miniz_oxide::deflate::compress_to_vec_zlib(&[9u8; 1000], 6);
+    assert_eq!(
+        replies(&mut t, &apc("a=t,f=32,s=3,v=3,o=z,i=3", &big)),
+        "\x1b_Gi=3;EINVAL: decompression failed\x1b\\"
+    );
+    // PNG：只读文件头。
+    let mut png = vec![
+        0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 13,
+    ];
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&64u32.to_be_bytes());
+    png.extend_from_slice(&32u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        replies(&mut t, &apc("a=T,f=100,i=4", &png)),
+        "\x1b_Gi=4;OK\x1b\\"
+    );
+    let s = snap(&mut t);
+    let p = s
+        .images
+        .iter()
+        .find(|p| p.image.format == kelp_core::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(
+        (p.image.width, p.image.height, p.cols, p.rows),
+        (64, 32, 8, 2)
+    );
+    assert_eq!(&p.image.data[..], &png[..], "PNG 数据原样保存");
+}
+
+#[test]
+fn transmission_errors_and_quiet() {
+    let mut t = term();
+    let r = |t: &mut Terminal, s: &str| replies(t, s);
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=32,i=1", &[0; 4])),
+        "\x1b_Gi=1;EINVAL: dimensions required\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=32,s=2,v=2,i=1", &[0; 4])),
+        "\x1b_Gi=1;ENODATA: insufficient data\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=32,s=1,v=1,i=1", &[0; 8])),
+        "\x1b_Gi=1;EINVAL: invalid data\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=77,s=1,v=1,i=1", &[0; 4])),
+        "\x1b_Gi=1;EINVAL: unsupported format\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=100,i=1", b"not a png")),
+        "\x1b_Gi=1;EINVAL: invalid data\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=32,s=20000,v=1,i=1", &[])),
+        "\x1b_Gi=1;EINVAL: dimensions too large\x1b\\"
+    );
+    // 读本地文件、共享内存默认拒绝。
+    assert_eq!(
+        r(&mut t, &apc("a=t,t=f,f=100,i=1", b"/etc/passwd")),
+        "\x1b_Gi=1;EINVAL: unsupported medium\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, &apc("a=t,t=s,f=100,i=1", b"/shm")),
+        "\x1b_Gi=1;EINVAL: unsupported medium\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, "\x1b_Ga=p,i=99\x1b\\"),
+        "\x1b_Gi=99;ENOENT: image not found\x1b\\"
+    );
+    assert_eq!(
+        r(&mut t, "\x1b_Ga=t,i=1,I=2\x1b\\"),
+        "\x1b_Gi=1,I=2;EINVAL: image ID and number are mutually exclusive\x1b\\"
+    );
+    // q=1 只报错，q=2 什么都不报；没有 i、I 时不应答。
+    assert_eq!(r(&mut t, &apc("a=t,f=32,s=1,v=1,i=1,q=1", &[0; 4])), "");
+    assert_eq!(
+        r(&mut t, &apc("a=t,f=32,i=1,q=1", &[0; 4])),
+        "\x1b_Gi=1;EINVAL: dimensions required\x1b\\"
+    );
+    assert_eq!(r(&mut t, &apc("a=t,f=32,i=1,q=2", &[0; 4])), "");
+    assert_eq!(r(&mut t, &apc("a=t,f=32,s=1,v=1", &[0; 4])), "");
+    // 坏的控制数据、别的 APC：都不 panic、不应答。
+    assert_eq!(r(&mut t, "\x1b_Gi=x\x1b\\\x1b_Xjunk\x1b\\\x1b_G\x1b\\"), "");
+}
+
+#[test]
+fn image_numbers_get_implicit_ids() {
+    let mut t = term();
+    let r = replies(&mut t, &apc("a=t,f=32,s=1,v=1,I=13", &[0; 4]));
+    assert_eq!(r, "\x1b_Gi=2147483647,I=13;OK\x1b\\");
+    let r = replies(&mut t, &apc("a=t,f=32,s=1,v=1,I=13", &[0; 4]));
+    assert_eq!(r, "\x1b_Gi=2147483648,I=13;OK\x1b\\");
+    // 按号码显示取最新的一张。
+    assert_eq!(
+        replies(&mut t, "\x1b_Ga=p,I=13\x1b\\"),
+        "\x1b_Gi=2147483648,I=13;OK\x1b\\"
+    );
+}
+
+#[test]
+fn placements_follow_scrolling_and_get_deleted() {
+    let mut t = term();
+    // 1×40 像素，每格 18 像素高 → 占 3 行，滚出去两行后还剩一行可见。
+    replies(&mut t, &apc("a=t,f=32,s=1,v=40,i=1,q=2", &[0; 160]));
+    replies(&mut t, "\x1b[2;1H\x1b_Ga=p,i=1,p=7,q=2\x1b\\");
+    let first = snap(&mut t).images[0].row;
+    assert_eq!(first, 1);
+    // 滚两行：摆放跟着上移，damage.images 置位。
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    s.damage.clear();
+    t.advance(b"\x1b[5;1H\n\n", Instant::now());
+    t.snapshot(&mut s);
+    assert!(s.damage.images);
+    assert_eq!(s.images[0].row, -1);
+    // 同一个 (i, p) 再摆一次是替换，不是新增。
+    replies(&mut t, "\x1b[1;1H\x1b_Ga=p,i=1,p=7,q=2\x1b\\");
+    assert_eq!(snap(&mut t).images.len(), 1);
+    // 按光标所在格删。
+    replies(&mut t, "\x1b[1;1H\x1b_Ga=d,d=c\x1b\\");
+    assert!(snap(&mut t).images.is_empty());
+    // ED 2 清掉屏幕上的摆放；d=I 连图片数据一起删。
+    replies(&mut t, "\x1b_Ga=p,i=1,q=2\x1b\\\x1b[2J");
+    assert!(snap(&mut t).images.is_empty());
+    assert_eq!(t.st.graphics.image_count(), 1);
+    replies(&mut t, "\x1b_Ga=d,d=I,i=1\x1b\\");
+    assert_eq!(t.st.graphics.image_count(), 0);
+}
+
+#[test]
+fn delete_variants() {
+    let mut t = term();
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=1,q=2", &[0; 4]));
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=2,q=2", &[0; 4]));
+    let place = |t: &mut Terminal, at: &str, extra: &str| {
+        replies(t, &format!("{at}\x1b_Ga=p,q=2,C=1,{extra}\x1b\\"));
+    };
+    let count = |t: &mut Terminal| snap(t).images.len();
+    place(&mut t, "\x1b[1;1H", "i=1,z=5");
+    place(&mut t, "\x1b[2;4H", "i=1,z=-3");
+    place(&mut t, "\x1b[3;6H", "i=2");
+    assert_eq!(count(&mut t), 3);
+    replies(&mut t, "\x1b_Ga=d,d=z,z=-3\x1b\\");
+    assert_eq!(count(&mut t), 2);
+    replies(&mut t, "\x1b_Ga=d,d=x,x=6\x1b\\");
+    assert_eq!(count(&mut t), 1);
+    place(&mut t, "\x1b[4;1H", "i=2");
+    replies(&mut t, "\x1b_Ga=d,d=y,y=4\x1b\\");
+    assert_eq!(count(&mut t), 1);
+    replies(&mut t, "\x1b_Ga=d,d=p,x=1,y=1\x1b\\");
+    assert_eq!(count(&mut t), 0);
+    place(&mut t, "\x1b[1;1H", "i=1");
+    place(&mut t, "\x1b[1;5H", "i=2");
+    replies(&mut t, "\x1b_Ga=d,d=r,x=2,y=2\x1b\\");
+    assert_eq!(count(&mut t), 1);
+    replies(&mut t, "\x1b_Ga=d\x1b\\");
+    assert_eq!(count(&mut t), 0);
+    assert_eq!(t.st.graphics.image_count(), 2, "小写只删摆放");
+    replies(&mut t, "\x1b_Ga=d,d=A\x1b\\");
+    assert_eq!(t.st.graphics.image_count(), 0);
+}
+
+#[test]
+fn scrollback_pruning_removes_placements() {
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 1,
+        ..config()
+    });
+    replies(&mut t, &apc("a=T,f=32,s=1,v=1,i=1,q=2,C=1", &[0; 4]));
+    assert_eq!(t.st.graphics.placement_count(), 1);
+    // 滚动很多行，锚点所在的行被修剪掉。
+    let lines = "x\r\n".repeat(5000);
+    t.advance(lines.as_bytes(), Instant::now());
+    snap(&mut t);
+    assert_eq!(t.st.graphics.placement_count(), 0);
+}
+
+#[test]
+fn unicode_placeholders() {
+    use kelp_core::CellFlags;
+    let mut t = term();
+    // 40×18 的图做成虚拟摆放：4 列 × 1 行。
+    replies(
+        &mut t,
+        &apc("a=t,f=32,s=40,v=18,i=42,q=2", &[0; 40 * 18 * 4]),
+    );
+    replies(&mut t, "\x1b_Ga=p,U=1,i=42,c=4,r=1,q=2\x1b\\");
+    assert!(snap(&mut t).images.is_empty(), "虚拟摆放本身不显示");
+    // 前景色 42（256 色）就是图片 id；第一格带行列变音符，后面三格靠推断。
+    let row0 = '\u{0305}';
+    let ph = "\u{10EEEE}";
+    t.advance(
+        format!("\x1b[38;5;42m{ph}{row0}{row0}{ph}{ph}{ph}\x1b[m").as_bytes(),
+        Instant::now(),
+    );
+    let s = snap(&mut t);
+    assert_eq!(s.images.len(), 1, "四格连成一段");
+    let p = &s.images[0];
+    assert_eq!(
+        (p.row, p.col, p.cols, p.size_px, p.src.width),
+        (0, 0, 4, (36, 16), 40)
+    );
+    assert!(
+        s.rows[0].cells[..4]
+            .iter()
+            .all(|c| c.flags.contains(CellFlags::IMAGE_PLACEHOLDER))
+    );
+    assert!(
+        !s.rows[0].cells[4]
+            .flags
+            .contains(CellFlags::IMAGE_PLACEHOLDER)
+    );
+}
+
+#[test]
+fn limits_evict_and_cap() {
+    use kelp_core::ImagePolicy;
+    let mut t = term();
+    t.set_image_policy(ImagePolicy {
+        max_total_bytes: 100,
+        max_dimension: 50,
+        ..ImagePolicy::default()
+    });
+    // 每张 64 字节：第二张进来时淘汰第一张。
+    replies(&mut t, &apc("a=t,f=32,s=4,v=4,i=1,q=2", &[0; 64]));
+    replies(&mut t, &apc("a=t,f=32,s=4,v=4,i=2,q=2", &[0; 64]));
+    assert_eq!(t.st.graphics.image_count(), 1);
+    assert_eq!(
+        replies(&mut t, "\x1b_Ga=p,i=1\x1b\\"),
+        "\x1b_Gi=1;ENOENT: image not found\x1b\\"
+    );
+    // 单张超过总上限。
+    assert_eq!(
+        replies(&mut t, &apc("a=t,f=32,s=6,v=6,i=3", &[0; 144])),
+        "\x1b_Gi=3;EFBIG: image too large\x1b\\"
+    );
+    // 分块传输的累计大小在中途就截住。
+    let chunk = format!("\x1b_Gm=1;{}\x1b\\", b64(&[0; 60]));
+    let r = replies(
+        &mut t,
+        &format!(
+            "\x1b_Ga=t,f=32,s=10,v=10,i=4,m=1;\x1b\\{}",
+            chunk.repeat(10)
+        ),
+    );
+    assert_eq!(r, "\x1b_Gi=4;EFBIG: image too large\x1b\\");
+    // 同时进行的分块传输最多 4 个，多出来的挤掉最老的。
+    for i in 10..20 {
+        replies(&mut t, &format!("\x1b_Ga=t,f=32,s=1,v=1,i={i},m=1;\x1b\\"));
+    }
+    assert_eq!(
+        replies(&mut t, &format!("\x1b_Gi=10,m=0;{}\x1b\\", b64(&[0; 4]))),
+        "\x1b_Gi=10;EINVAL: dimensions required\x1b\\",
+        "被挤掉的传输：最后一块当成一条新的、没有宽高的传输"
+    );
+    assert_eq!(
+        replies(&mut t, &format!("\x1b_Gi=19,m=0;{}\x1b\\", b64(&[0; 4]))),
+        "\x1b_Gi=19;OK\x1b\\"
+    );
+    // 关掉图片功能后什么都不做。
+    t.set_image_policy(ImagePolicy {
+        enabled: false,
+        ..ImagePolicy::default()
+    });
+    assert_eq!(replies(&mut t, &apc("a=q,f=24,s=1,v=1,i=31", b"AAA")), "");
 }

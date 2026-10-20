@@ -78,6 +78,11 @@ pub(crate) struct State {
     /// 收到过 OSC 133，hit_test 才报告语义区。
     semantic_seen: bool,
     selection: Option<selection::Selection>,
+    /// kitty graphics：图片仓库和摆放（两个屏幕共用一个仓库，摆放各自标明屏幕）。
+    graphics: crate::graphics::Graphics,
+    /// 正在收的 APC（kitty graphics 的 `G...`）；超过上限后不再收，结束时整条丢弃。
+    apc: Option<Vec<u8>>,
+    apc_overflow: bool,
 }
 
 impl State {
@@ -182,6 +187,9 @@ impl Terminal {
                 mouse_format: mouse::Format::X10,
                 semantic_seen: false,
                 selection: None,
+                graphics: Default::default(),
+                apc: None,
+                apc_overflow: false,
             },
         }
     }
@@ -413,6 +421,11 @@ impl TerminalCore for Terminal {
 
     fn reply_clipboard(&mut self, kind: ClipboardKind, data: &[u8]) {
         self.st.clipboard_reply(kind, data);
+    }
+
+    fn set_image_policy(&mut self, policy: kelp_core::ImagePolicy) {
+        self.st.graphics.set_policy(policy);
+        self.st.events.push(TermEvent::Damage);
     }
 
     fn set_palette(&mut self, palette: &Palette) {

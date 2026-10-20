@@ -172,6 +172,31 @@ impl Perform for State {
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         self.osc(params, bell_terminated);
     }
+
+    fn apc_start(&mut self) {
+        self.apc = Some(Vec::new());
+        self.apc_overflow = false;
+    }
+
+    fn apc_put(&mut self, byte: u8) {
+        let limit = self.graphics.max_apc_bytes();
+        if let Some(buf) = &mut self.apc {
+            // 只收 kitty graphics（以 G 开头）；其他 APC 第一个字节就放弃。
+            if (buf.is_empty() && byte != b'G') || buf.len() >= limit {
+                self.apc_overflow = true;
+                self.apc = None;
+                return;
+            }
+            buf.push(byte);
+        }
+    }
+
+    fn apc_end(&mut self) {
+        let Some(buf) = self.apc.take() else { return };
+        if !self.apc_overflow && buf.first() == Some(&b'G') {
+            self.kitty_graphics(&buf[1..]);
+        }
+    }
 }
 
 fn erase_kind(n: u16) -> Option<Erase> {
@@ -185,6 +210,41 @@ fn erase_kind(n: u16) -> Option<Erase> {
 }
 
 impl State {
+    /// 一条 kitty graphics 命令：交给图片仓库，再按结果写应答、移动光标。
+    fn kitty_graphics(&mut self, body: &[u8]) {
+        let alt = self.alt_active;
+        let first = self.screen().pages.first_stable();
+        self.graphics.prune(alt, first);
+        let c = self.screen().cursor;
+        let ctx = crate::graphics::Ctx {
+            alt,
+            cursor: (self.active_stable(c.y), c.x),
+            active_top: self.active_stable(0),
+            cols: self.cols,
+            cell_px: self.cell_px,
+        };
+        let out = self.graphics.command(body, &ctx);
+        if let Some(r) = out.reply {
+            self.reply(&r);
+        }
+        if let Some(x) = out.cursor_col {
+            // 程序给的行数可能大得离谱：先走到滚动区底边，之后最多再滚一屏（和 libghostty 一样）。
+            let y = self.screen().cursor.y;
+            let before_scroll = if y >= self.top && y <= self.bottom {
+                (self.bottom - y) as usize
+            } else {
+                0
+            };
+            for _ in 0..out.cursor_down.min(before_scroll + self.rows as usize) {
+                self.index();
+            }
+            let cols = self.cols;
+            let cursor = &mut self.screen_mut().cursor;
+            cursor.pending_wrap = false;
+            cursor.x = x.min(cols - 1);
+        }
+    }
+
     /// OSC 133;D 和子进程退出时的兜底：程序可能没来得及把键盘模式恢复。
     pub(crate) fn reset_keyboard_modes(&mut self) {
         self.primary.kitty.reset();
@@ -463,6 +523,8 @@ impl State {
             self.events.push(TermEvent::ProgramStatus(change));
         }
         self.status_seen = false;
+        self.graphics.reset();
+        self.apc = None;
         self.selection = None;
         self.full_damage = true;
     }

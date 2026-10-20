@@ -7,11 +7,12 @@ use std::num::NonZeroU32;
 
 use kelp_core::{
     Cell as SnapCell, CellExtra, CellFlags, Color, CursorSnapshot, HitInfo, Hyperlink, HyperlinkId,
-    RenderSnapshot, Row as SnapRow, RowFlags as SnapRowFlags, Screen as SnapScreen, SemanticZone,
-    ViewPoint, Viewport,
+    ImagePlacement, RenderSnapshot, Row as SnapRow, RowFlags as SnapRowFlags, Screen as SnapScreen,
+    SemanticZone, ViewPoint, Viewport,
 };
 
 use super::Terminal;
+use crate::graphics::placeholder::{self, PLACEHOLDER};
 use crate::modes::Mode;
 use crate::storage::{ContentTag, Page, Row, RowFlags, Semantic, Wide};
 
@@ -72,6 +73,16 @@ impl Terminal {
         }
         self.st.full_damage = false;
 
+        // 图片摆放：整份算一遍，和上次不同才重写（比较 Arc 只比指针，很便宜）。
+        let first = self.st.screen().pages.first_stable();
+        let alt = self.st.alt_active;
+        self.st.graphics.prune(alt, first);
+        let images = self.images();
+        if snap.images != images {
+            snap.images = images;
+            snap.damage.images = true;
+        }
+
         self.write_meta(snap);
     }
 }
@@ -129,7 +140,98 @@ impl Terminal {
             write_row(page, row, &mut snap.rows[y]);
         }
         snap.sync_held = false;
+        snap.images = self.images();
         self.write_meta(snap);
+    }
+
+    /// 视口里的全部图片摆放：直接摆放加 Unicode placeholder，按 (layer, z) 排好序。
+    fn images(&self) -> Vec<ImagePlacement> {
+        let st = &self.st;
+        let screen = st.screen();
+        let pages = &screen.pages;
+        let history = pages.history();
+        let offset = st.viewport_offset.min(history);
+        let top = pages.first_stable() + (history - offset) as u64;
+        let mut out = Vec::new();
+        if st.graphics.has_placements() {
+            st.graphics.visible(
+                st.alt_active,
+                top,
+                pages.first_stable(),
+                st.rows,
+                st.cell_px,
+                &mut out,
+            );
+        }
+        for (y, (page, row)) in pages
+            .rows_from(history - offset)
+            .take(st.rows as usize)
+            .enumerate()
+        {
+            if !row.flags.contains(RowFlags::PLACEHOLDER) {
+                continue;
+            }
+            self.placeholder_row(page, row, y as i32, &mut out);
+        }
+        out.sort_by_key(|p| (p.layer, p.z));
+        out
+    }
+
+    /// 一行里的 placeholder：同一张图、列号连续的格子合成一段，每段换算成一个摆放。
+    fn placeholder_row(&self, page: &Page, row: &Row, y: i32, out: &mut Vec<ImagePlacement>) {
+        let st = &self.st;
+        // (第一格解出来的信息, 起始列, 格数)
+        let mut run: Option<(placeholder::Cell, usize, u32)> = None;
+        let mut prev: Option<placeholder::Cell> = None;
+        let flush = |run: Option<(placeholder::Cell, usize, u32)>,
+                     out: &mut Vec<ImagePlacement>| {
+            let Some((first, x, n)) = run else { return };
+            let Some((image, gc, gr, z)) =
+                st.graphics
+                    .virtual_placement(first.image_id, first.placement_id, st.cell_px)
+            else {
+                return;
+            };
+            let r = placeholder::Run {
+                view_row: y,
+                view_col: x as i32,
+                grid_row: first.row,
+                grid_col: first.col,
+                n,
+            };
+            out.extend(placeholder::placement(&image, (gc, gr), z, &r, st.cell_px));
+        };
+        let cells = page.cells(row);
+        for (x, &cell) in cells.iter().enumerate().take(row.len()) {
+            if cell.codepoint() != Some(PLACEHOLDER) {
+                flush(run.take(), out);
+                prev = None;
+                continue;
+            }
+            let style = page.styles.get(cell.style());
+            let extra = page.grapheme_extra(row, x).unwrap_or("");
+            let Some(d) = placeholder::decode(style.fg, style.underline_color, extra, prev) else {
+                flush(run.take(), out);
+                prev = None;
+                continue;
+            };
+            run = match run {
+                Some((first, start, n))
+                    if first.image_id == d.image_id
+                        && first.placement_id == d.placement_id
+                        && first.row == d.row
+                        && first.col + n == d.col =>
+                {
+                    Some((first, start, n + 1))
+                }
+                other => {
+                    flush(other, out);
+                    Some((d, x, 1))
+                }
+            };
+            prev = Some(d);
+        }
+        flush(run, out);
     }
 
     fn write_meta(&self, snap: &mut RenderSnapshot) {
@@ -194,6 +296,9 @@ fn write_row(page: &Page, row: &Row, out: &mut SnapRow) {
         }
         let style = page.styles.get(cell.style());
         let mut flags = style.flags;
+        if cell.codepoint() == Some(PLACEHOLDER) {
+            flags.insert(CellFlags::IMAGE_PLACEHOLDER);
+        }
         match cell.wide() {
             Wide::Narrow => {}
             Wide::Wide => flags.insert(CellFlags::WIDE),
