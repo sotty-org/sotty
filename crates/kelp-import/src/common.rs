@@ -2,7 +2,7 @@
 
 use crate::color::Color;
 use crate::report::{self, Kind, Report, source};
-use crate::{Settings, builtin_theme, normalize, toml_out};
+use crate::{FONT_SIZE, Settings, builtin_theme, normalize, toml_out};
 
 /// `cell_height` 允许的范围（kelp-shell.md §9.1）。
 const CELL_HEIGHT: std::ops::RangeInclusive<f64> = 0.8..=2.0;
@@ -12,10 +12,18 @@ pub const BOTH_THEMES: &str = "applies to both the light and the dark theme";
 /// `font-size = N`。
 pub fn font_size(settings: &mut Settings, report: &mut Report, src: String, value: &str) {
     match value.parse::<f64>() {
-        Ok(v) if v.is_finite() && v > 0.0 => {
+        Ok(v) if FONT_SIZE.contains(&v) => {
             settings.font.push(("size", toml_out::number(v)));
             report.mapped(src, "font.size");
         }
+        Ok(v) if v.is_finite() => report.skipped(
+            src,
+            &format!(
+                "outside Kelp's {}–{} range",
+                FONT_SIZE.start(),
+                FONT_SIZE.end()
+            ),
+        ),
         _ => report.skipped(src, "not a number"),
     }
 }

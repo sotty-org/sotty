@@ -26,6 +26,8 @@ mod macos {
     const CLOSE_TAB: u32 = 4;
     const COPY: u32 = 5; // 菜单里有，但 is_enabled 说它不可用（没有选区）
     const RELOAD: u32 = 6; // 应用菜单里的项，Cmd+Shift+,
+    const SETTINGS: u32 = 7; // 应用菜单里的项，Cmd+,
+    const FULL_SCREEN: u32 = 8; // Ctrl+Cmd+F
 
     fn key(key: &str, command: bool, shift: bool) -> Option<KeyEquivalent> {
         Some(KeyEquivalent {
@@ -52,11 +54,10 @@ mod macos {
         let spec = MenuBarSpec {
             app_name: "Kelp".into(),
             quit: (QUIT, key("q", true, false)),
-            app_items: vec![command(
-                RELOAD,
-                "Reload configuration",
-                key("<", true, true),
-            )],
+            app_items: vec![
+                command(SETTINGS, "Settings…", key(",", true, false)),
+                command(RELOAD, "Reload configuration", key("<", true, true)),
+            ],
             menus: vec![
                 MenuSpec {
                     title: "Shell".into(),
@@ -70,11 +71,20 @@ mod macos {
                 MenuSpec {
                     title: "View".into(),
                     role: MenuRole::Normal,
-                    items: vec![command(
-                        PAGE_UP,
-                        "Scroll up one page",
-                        key("\u{F72C}", false, true),
-                    )],
+                    items: vec![
+                        command(PAGE_UP, "Scroll up one page", key("\u{F72C}", false, true)),
+                        command(
+                            FULL_SCREEN,
+                            "Toggle full screen",
+                            Some(KeyEquivalent {
+                                key: "f".into(),
+                                command: true,
+                                shift: false,
+                                option: false,
+                                control: true,
+                            }),
+                        ),
+                    ],
                 },
                 MenuSpec {
                     title: "Window".into(),
@@ -107,6 +117,16 @@ mod macos {
                 NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
                 Some(RELOAD),
             ),
+            (",", ",", NSEventModifierFlags::Command, Some(SETTINGS)),
+            // Ctrl+Cmd+F：characters 是控制字符 ^F，charactersIgnoringModifiers 是 "f"。
+            (
+                "\u{6}",
+                "f",
+                NSEventModifierFlags::Command | NSEventModifierFlags::Control,
+                Some(FULL_SCREEN),
+            ),
+            // 只按 Cmd+F 不算。
+            ("f", "f", NSEventModifierFlags::Command, None),
             // Cmd+Shift+[：charactersIgnoringModifiers 不忽略 Shift，所以是 "{"。
             (
                 "{",

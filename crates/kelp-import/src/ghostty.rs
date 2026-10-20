@@ -11,7 +11,8 @@
 //!
 //! 读文件由调用方做：[`follow_includes`] 通过回调读引用的文件，[`convert`] 通过回调找主题。
 
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 use crate::color::{self, Color};
 use crate::common::{self, ThemeColors};
@@ -72,35 +73,49 @@ const KNOWN_SKIPPED: &[(&str, &str)] = &[
 ];
 
 /// 读 `config-file` 引用的文件。`roots` 是已经读好的默认文件（或者用户指定的那一个），按读的
-/// 顺序；`home` 用来展开 `~/`。返回全部文件（`roots` 在前）和读不了的引用。
+/// 顺序；`home` 用来展开 `~/`；`realpath` 给相对路径取真实路径（命令行里是
+/// `fs::canonicalize`）。返回全部文件（`roots` 在前）和读不了的引用。
+///
+/// 照 Ghostty（`Config.zig` 的 `loadRecursiveFiles`、`path.zig` 的 `expand`）：
+/// - 同一个路径只按 config-file 读一次，再遇到就跳过。默认文件不算在内：config-file 指回默认
+///   文件时会再读一遍（后面的值照常覆盖前面的）；
+/// - 相对路径按所在文件的目录取 realpath，文件不存在时按字面拼接，`.` 和 `..` 照常处理；
+///   `~/` 开头的和绝对路径原样用，不取 realpath。
 pub fn follow_includes(
     roots: Vec<GhosttyFile>,
     home: Option<&Path>,
     read: &mut dyn FnMut(&Path) -> Lookup,
+    realpath: &dyn Fn(&Path) -> io::Result<PathBuf>,
 ) -> (Vec<GhosttyFile>, Report) {
     let mut report = Report::default();
     // 待读的（路径，可以没有，报告里的写法）。
     let mut queue: Vec<(PathBuf, bool, String)> = Vec::new();
     let mut done = 0;
     let mut files: Vec<GhosttyFile> = Vec::new();
+    // 已经按 config-file 读过的路径。
+    let mut loaded: Vec<PathBuf> = Vec::new();
     for f in roots {
-        enqueue(&f, home, &mut queue, done);
+        enqueue(&f, home, realpath, &mut queue, done, &mut report);
         files.push(f);
     }
     while done < queue.len() {
         let (path, optional, src) = queue[done].clone();
         done += 1;
-        if files.iter().any(|f| f.path == path) {
-            report.skipped(src, "already read; Ghostty reads each file once");
+        if loaded.contains(&path) {
+            report.skipped(
+                src,
+                "already loaded; Ghostty loads each config-file path only once",
+            );
             continue;
         }
+        loaded.push(path.clone());
         if files.len() >= MAX_FILES {
             report.skipped(src, "too many config files");
             continue;
         }
         match read(&path) {
             Lookup::Found(f) => {
-                enqueue(&f, home, &mut queue, done);
+                enqueue(&f, home, realpath, &mut queue, done, &mut report);
                 files.push(f);
             }
             Lookup::NotFound if optional => {}
@@ -115,8 +130,10 @@ pub fn follow_includes(
 fn enqueue(
     file: &GhosttyFile,
     home: Option<&Path>,
+    realpath: &dyn Fn(&Path) -> io::Result<PathBuf>,
     queue: &mut Vec<(PathBuf, bool, String)>,
     done: usize,
+    report: &mut Report,
 ) {
     for l in lenient::parse(&file.text).lines {
         if l.key != "config-file" {
@@ -138,13 +155,39 @@ fn enqueue(
         if rest.is_empty() {
             continue;
         }
+        let src = source(&l.key, &l.value);
         let path = match (rest.strip_prefix("~/"), home) {
             (Some(tail), Some(home)) => home.join(tail),
             _ if Path::new(rest).is_absolute() => PathBuf::from(rest),
-            _ => file.path.parent().unwrap_or(Path::new("")).join(rest),
+            _ => {
+                let joined = file.path.parent().unwrap_or(Path::new("/")).join(rest);
+                match realpath(&joined) {
+                    Ok(real) => real,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => lexical(&joined),
+                    Err(e) => {
+                        report.skipped(src, &format!("cannot resolve the path: {e}"));
+                        continue;
+                    }
+                }
+            }
         };
-        queue.push((path, optional, source(&l.key, &l.value)));
+        queue.push((path, optional, src));
     }
+}
+
+/// 按字面处理 `.` 和 `..`，不看文件系统（Zig 的 `std.fs.path.resolve`）。
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// 转换 Ghostty 的配置。`files` 按读的顺序（[`follow_includes`] 的结果）；`find_theme` 按名字或
@@ -567,6 +610,73 @@ mod tests {
         }
     }
 
+    /// 测试里的路径都不存在：相对路径按字面拼。
+    fn no_realpath(_: &Path) -> io::Result<PathBuf> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+
+    /// 从 `fs` 里找文件，可以读多次。
+    fn reader(fs: Vec<GhosttyFile>) -> impl FnMut(&Path) -> Lookup {
+        move |p: &Path| match fs.iter().find(|f| f.path == p) {
+            Some(f) => Lookup::Found(f.clone()),
+            None => Lookup::NotFound,
+        }
+    }
+
+    fn paths(files: &[GhosttyFile]) -> Vec<&str> {
+        files.iter().map(|f| f.path.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn relative_paths_are_resolved_before_comparing() {
+        // 引用自己的几种写法都是同一个文件：读一次，其余跳过（原来会一直读到 32 个）。
+        let x = file("/c/x", "config-file = ./x\nconfig-file = ../c/x\n");
+        let root = file("/c/root", "config-file = ./x\n");
+        let (files, report) = follow_includes(vec![root], None, &mut reader(vec![x]), &no_realpath);
+        assert_eq!(paths(&files), ["/c/root", "/c/x"]);
+        assert_eq!(report.entries.len(), 2, "{report}");
+        assert!(report.to_string().contains("only once"), "{report}");
+    }
+
+    #[test]
+    fn a_default_file_can_be_included_once_more() {
+        // Ghostty 的 loaded 集合不含默认文件：config-file 指回它时再读一遍，第三次才跳过。
+        let root = file("/c/config", "font-size = 12\nconfig-file = config\n");
+        let (files, report) = follow_includes(
+            vec![root.clone()],
+            None,
+            &mut reader(vec![root]),
+            &no_realpath,
+        );
+        assert_eq!(paths(&files), ["/c/config", "/c/config"]);
+        assert_eq!(report.entries.len(), 1, "{report}");
+    }
+
+    #[test]
+    fn relative_paths_go_through_realpath() {
+        let real = file("/real/x", "");
+        let root = file(
+            "/c/root",
+            "config-file = link\nconfig-file = /real/x\nconfig-file = bad\n",
+        );
+        let realpath = |p: &Path| match p.to_str() {
+            Some("/c/link") => Ok(PathBuf::from("/real/x")),
+            Some("/c/bad") => Err(io::Error::other("loop")),
+            _ => Err(io::ErrorKind::NotFound.into()),
+        };
+        let (files, report) = follow_includes(vec![root], None, &mut reader(vec![real]), &realpath);
+        assert_eq!(paths(&files), ["/c/root", "/real/x"]);
+        let text = report.to_string();
+        assert!(
+            text.contains("config-file = /real/x (already loaded"),
+            "{text}"
+        );
+        assert!(
+            text.contains("config-file = bad (cannot resolve the path: loop)"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn includes_are_read_after_the_roots_and_only_once() {
         let mut fs = vec![
@@ -583,7 +693,8 @@ mod tests {
             file("/c/root1", "config-file = a\nconfig-file = ~/inc\n"),
             file("/c/root2", "config-file = nope\n"),
         ];
-        let (files, report) = follow_includes(roots, Some(Path::new("/h")), &mut read);
+        let (files, report) =
+            follow_includes(roots, Some(Path::new("/h")), &mut read, &no_realpath);
         let order: Vec<&str> = files.iter().map(|f| f.path.to_str().unwrap()).collect();
         // 两个 root 先读；引用按出现的顺序，嵌套的排在队尾。
         assert_eq!(
@@ -599,9 +710,38 @@ mod tests {
     fn empty_config_file_clears_the_pending_list() {
         let mut read = |_: &Path| Lookup::NotFound;
         let roots = vec![file("/c/root", "config-file = a\nconfig-file =\n")];
-        let (files, report) = follow_includes(roots, None, &mut read);
+        let (files, report) = follow_includes(roots, None, &mut read, &no_realpath);
         assert_eq!(files.len(), 1);
         assert!(report.entries.is_empty(), "{report}");
+    }
+
+    #[test]
+    fn font_sizes_outside_kelps_range_are_left_out() {
+        for (value, size) in [
+            ("14", Some("14")),
+            ("200", Some("200")),
+            ("4", Some("4")),
+            ("3.5", None),
+            ("1e20", None),
+            ("0", None),
+            ("-12", None),
+            ("big", None),
+        ] {
+            let text = format!("font-size = {value}\n");
+            let import = convert(&[file("/c/config", &text)], &mut |_| Lookup::NotFound);
+            let config = import.config_text(&[]).unwrap();
+            match size {
+                Some(size) => assert!(
+                    config.lines().any(|l| l == format!("size = {size}")),
+                    "{value}: {config}"
+                ),
+                None => assert!(!config.contains("size ="), "{value}: {config}"),
+            }
+            let report = import.report.to_string();
+            if size.is_none() {
+                assert!(report.contains("Not imported"), "{value}: {report}");
+            }
+        }
     }
 
     #[test]

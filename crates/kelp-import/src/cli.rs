@@ -10,14 +10,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::ghostty::{self, GhosttyFile, Lookup};
+use crate::input::{self, ReadError};
 use crate::itermcolors;
 use crate::otty::{self, OttyTheme};
 use crate::report::{clean, clean_middle};
 use crate::write::{self, Placed};
 use crate::{Import, config_dir};
-
-/// 读的文件最多这么大：配置和主题都只有几 KB，再大多半是读错了文件。
-const MAX_FILE_BYTES: u64 = 1 << 20;
 
 pub const USAGE: &str = "\
 Usage:
@@ -244,7 +242,9 @@ fn ghostty_import(
         }
     };
     let (files, include_report) =
-        ghostty::follow_includes(roots, home, &mut |p: &Path| lookup(p, home));
+        ghostty::follow_includes(roots, home, &mut |p: &Path| lookup(p, home), &|p: &Path| {
+            fs::canonicalize(p)
+        });
     read_from.extend(files.iter().map(|f| clean_middle(&f.label, 200)));
 
     let themes_dir = dir.map(|d| d.join("themes"));
@@ -288,9 +288,17 @@ fn lookup(path: &Path, home: Option<&Path>) -> Lookup {
     }
 }
 
-/// 打印用的路径：家目录换成 `~`。
+/// 打印用的路径：家目录换成 `~`。config-file 的相对路径取过 realpath，家目录本身带符号链接
+/// 时（比如 macOS 的 /var → /private/var）也要认得出来，所以再拿家目录的 realpath 比一次。
 fn label(path: &Path, home: Option<&Path>) -> String {
-    match home.and_then(|h| path.strip_prefix(h).ok()) {
+    let rest = home.and_then(|h| {
+        path.strip_prefix(h).ok().map(Path::to_owned).or_else(|| {
+            path.strip_prefix(fs::canonicalize(h).ok()?)
+                .ok()
+                .map(Path::to_owned)
+        })
+    });
+    match rest {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     }
@@ -301,13 +309,8 @@ fn itermcolors_import(path: Option<PathBuf>) -> Result<Import, Failure> {
     let path =
         path.ok_or_else(|| Failure::Usage("give the path to the .itermcolors file".into()))?;
     let shown = shown(&path);
-    let meta = fs::metadata(&path).map_err(|e| Failure::Io(format!("cannot read {shown}: {e}")))?;
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(Failure::Io(format!(
-            "{shown} is too large to be a color preset"
-        )));
-    }
-    let bytes = fs::read(&path).map_err(|e| Failure::Io(format!("cannot read {shown}: {e}")))?;
+    let bytes =
+        input::read_limited(&path).map_err(|e| read_failure(&shown, e, "a color preset"))?;
     if bytes.starts_with(b"bplist") {
         return Err(Failure::Io(format!(
             "{shown} is a binary plist; convert it first with: plutil -convert xml1 -o converted.itermcolors <file>"
@@ -337,13 +340,16 @@ fn file_name(path: &Path) -> String {
 
 fn read(path: &Path) -> Result<String, Failure> {
     let shown = shown(path);
-    let meta = fs::metadata(path).map_err(|e| Failure::Io(format!("cannot read {shown}: {e}")))?;
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(Failure::Io(format!(
-            "{shown} is too large to be a config file"
-        )));
-    }
-    fs::read_to_string(path).map_err(|e| Failure::Io(format!("cannot read {shown}: {e}")))
+    let bytes = input::read_limited(path).map_err(|e| read_failure(&shown, e, "a config file"))?;
+    String::from_utf8(bytes).map_err(|_| Failure::Io(format!("{shown} is not UTF-8 text")))
+}
+
+fn read_failure(shown: &str, err: ReadError, what: &str) -> Failure {
+    Failure::Io(match err {
+        ReadError::NotRegular => format!("{shown} is not a regular file"),
+        ReadError::TooLarge => format!("{shown} is too large to be {what}"),
+        ReadError::Io(e) => format!("cannot read {shown}: {e}"),
+    })
 }
 
 /// 报告里显示的路径。很长时截掉中间，文件名留着。

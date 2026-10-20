@@ -1,11 +1,11 @@
-//! 原生确认框（UI 决定：确认框用 NSAlert）。
+//! 原生确认框和输入框（UI 决定：确认框用 NSAlert）。
 
-use objc2::{MainThreadMarker, sel};
+use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
-    NSModalResponse,
+    NSModalResponse, NSTextField,
 };
-use objc2_foundation::{NSObjectProtocol, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 /// 弹一个模态确认框，用户点了确认按钮返回 true。不在主线程上时直接返回 false（当作取消）。
 ///
@@ -37,13 +37,8 @@ fn bring_to_front(mtm: MainThreadMarker) {
     if app.isActive() {
         return;
     }
-    // `activate` 从 macOS 14 才有，之前的系统用 `activateIgnoringOtherApps:`。
-    if app.respondsToSelector(sel!(activate)) {
-        app.activate();
-    } else {
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-    }
+    // `activate` 从 macOS 14 才有；Kelp 最低支持 14.0（kelp-shell.md §11）。
+    app.activate();
 }
 
 /// 在 view 所在的窗口上挂一个提示 sheet，只有一个 "OK" 按钮。不阻塞：马上返回，用户点了
@@ -116,4 +111,57 @@ pub unsafe fn confirm_sheet(
         }
     });
     alert.beginSheetModalForWindow_completionHandler(&window, Some(&handler));
+}
+
+/// 在 view 所在的窗口上挂一个带输入框的 sheet（比如给 tab 改名），不阻塞。输入框预填
+/// `initial` 并全选；Return 确认、Esc 取消。用户选完后在主线程上调用 `on_done(Some(文字))`
+/// 或 `on_done(None)`（取消）。原生输入框，输入法照常可用。view 还不在窗口里、或者不在主线程
+/// 上时，直接当作取消。
+///
+/// # Safety
+///
+/// `ns_view` 必须指向一个活着的 NSView。
+pub unsafe fn text_sheet(
+    ns_view: std::ptr::NonNull<std::ffi::c_void>,
+    message: &str,
+    detail: &str,
+    initial: &str,
+    confirm_label: &str,
+    cancel_label: &str,
+    on_done: impl FnOnce(Option<String>) + 'static,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        on_done(None);
+        return;
+    };
+    // SAFETY: 调用方保证这是一个活着的 NSView。
+    let view: &objc2_app_kit::NSView = unsafe { ns_view.cast().as_ref() };
+    let Some(window) = view.window() else {
+        on_done(None);
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.setInformativeText(&NSString::from_str(detail));
+    let confirm = alert.addButtonWithTitle(&NSString::from_str(confirm_label));
+    confirm.setKeyEquivalent(&NSString::from_str("\r"));
+    let cancel = alert.addButtonWithTitle(&NSString::from_str(cancel_label));
+    cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+    let field = NSTextField::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(280.0, 24.0)),
+    );
+    field.setStringValue(&NSString::from_str(initial));
+    alert.setAccessoryView(Some(&field));
+    let on_done = std::cell::Cell::new(Some(on_done));
+    let result = field.clone();
+    let handler = block2::RcBlock::new(move |response: NSModalResponse| {
+        if let Some(f) = on_done.take() {
+            f((response == NSAlertFirstButtonReturn).then(|| result.stringValue().to_string()));
+        }
+    });
+    alert.beginSheetModalForWindow_completionHandler(&window, Some(&handler));
+    alert.window().makeFirstResponder(Some(&field));
+    // SAFETY: sender 可以为空。
+    unsafe { field.selectText(None) };
 }

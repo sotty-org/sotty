@@ -197,9 +197,10 @@ fn fill(mut file: File, content: &[u8]) -> io::Result<()> {
 }
 
 /// 已有的文件和 `content` 逐字节相同。最多读 `content` 的长度加一个字节；读不了（比如是目录、
-/// 断掉的链接）算不同。
+/// FIFO、断掉的链接）算不同。
 fn same_content(path: &Path, content: &[u8]) -> io::Result<bool> {
-    let Ok(file) = File::open(path) else {
+    // 不是普通文件（FIFO 打开时会一直等写端）也算不同。
+    let Ok(file) = crate::input::open_regular(path) else {
         return Ok(false);
     };
     let mut buf = Vec::with_capacity(content.len() + 1);

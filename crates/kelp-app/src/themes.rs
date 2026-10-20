@@ -160,6 +160,8 @@ mod tests {
         palette = ["#000000", "#aa0000", "#007700", "#776600", "#0033aa", "#880088", "#006677", "#bbbbbb",
                    "#555555", "#cc3333", "#228822", "#887700", "#2255cc", "#aa22aa", "#118888", "#ffffff"]
     "##;
+    // Nord 调色板（https://github.com/nordtheme/nord，MIT，许可全文在
+    // crates/kelp-render/themes/LICENSE-nord）。
     const NORD: &str = r##"
         [meta]
         name = "Nord"
@@ -300,7 +302,7 @@ mod tests {
             home: None,
             xdg_config_home: Some(xdg.path().as_os_str().to_owned()),
         };
-        for file in ["Harbor Dusk", "Tidepool", "Daybreak"] {
+        for file in ["Harbor Dusk", "Tidepool", "Sample Dawn"] {
             let path = fixtures.join(format!("{file}.itermcolors"));
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let args = ["itermcolors", path.to_str().unwrap(), "--write"];
@@ -308,7 +310,12 @@ mod tests {
             assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
         }
         let builtins = kelp_render::theme::builtin_themes();
-        for name in ["Harbor Dusk", "Tidepool", "Daybreak Light", "Daybreak Dark"] {
+        for name in [
+            "Harbor Dusk",
+            "Tidepool",
+            "Sample Dawn Light",
+            "Sample Dawn Dark",
+        ] {
             let r = resolve(
                 &fixed(name),
                 Appearance::Dark,

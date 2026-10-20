@@ -7,6 +7,8 @@
 //! 文件里有 `… (Light)`、`… (Dark)` 两套颜色（iTerm2 的"浅色、深色模式分开设置"）且两套不同时，
 //! 导入成两个主题。
 
+use std::collections::HashMap;
+
 use crate::color::Color;
 use crate::common::{self, ThemeColors};
 use crate::plist::{self, Value};
@@ -99,11 +101,18 @@ pub fn convert(file_name: &str, text: &str) -> Import {
         let Value::Dict(entries) = &root else {
             unreachable!()
         };
-        entries.iter().any(|(k, v)| {
-            k.ends_with(" (Light)")
-                && root
-                    .get(&k.replace(" (Light)", " (Dark)"))
+        // 先建表再查：Value::get 是顺序找，逐项去找对应的 (Dark) 是 O(n²)。重复的键和 get 一样
+        // 取第一个。
+        let mut by_key: HashMap<&str, &Value> = HashMap::with_capacity(entries.len());
+        for (k, v) in entries {
+            by_key.entry(k.as_str()).or_insert(v);
+        }
+        by_key.iter().any(|(k, v)| {
+            k.strip_suffix(" (Light)").is_some_and(|base| {
+                by_key
+                    .get(format!("{base} (Dark)").as_str())
                     .is_some_and(|d| d != v)
+            })
         })
     };
     if differ {

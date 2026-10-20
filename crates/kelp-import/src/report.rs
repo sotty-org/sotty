@@ -61,7 +61,7 @@ pub fn source(key: &str, value: &str) -> String {
 }
 
 /// 来自输入文件的文字打印到终端之前：控制字符转义（不能让文件里的转义序列在终端里生效），
-/// 超过 `max` 个字符截短。
+/// bidi 控制字符也转义（不能让一段文字在报告里显示成别的样子），超过 `max` 个字符截短。
 pub fn clean(s: &str, max: usize) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -69,13 +69,19 @@ pub fn clean(s: &str, max: usize) -> String {
             out.push('…');
             break;
         }
-        if c.is_control() {
+        if c.is_control() || is_bidi_control(c) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
         }
     }
     out
+}
+
+/// 改变文字显示方向的控制字符：LRE、RLE、PDF、LRO、RLO（U+202A–202E）和 LRI、RLI、FSI、PDI
+/// （U+2066–2069）。
+pub(crate) fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// 和 [`clean`] 一样，但超长时截掉中间、留下开头和结尾：路径要留住文件名。
@@ -130,6 +136,17 @@ impl fmt::Display for Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bidi_controls_are_escaped() {
+        assert_eq!(
+            clean("a\u{202e}b\u{2066}c\u{2069}d", 50),
+            "a\\u{202e}b\\u{2066}c\\u{2069}d"
+        );
+        assert_eq!(clean("\u{202a}\u{202d}", 50), "\\u{202a}\\u{202d}");
+        // 普通的从右往左的文字照常显示。
+        assert_eq!(clean("שלום", 50), "שלום");
+    }
 
     #[test]
     fn long_paths_keep_their_file_name() {

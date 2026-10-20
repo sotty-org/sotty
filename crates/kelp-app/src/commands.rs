@@ -18,6 +18,7 @@ pub enum Action {
     PrevTab,
     Copy,
     Paste,
+    SelectAll,
     ScrollPageUp,
     ScrollPageDown,
     ScrollToTop,
@@ -25,7 +26,9 @@ pub enum Action {
     IncreaseFontSize,
     DecreaseFontSize,
     ResetFontSize,
+    OpenSettings,
     ReloadConfiguration,
+    ToggleFullScreen,
     Quit,
 }
 
@@ -181,6 +184,15 @@ use Action as A;
 use MenuSlot as M;
 
 pub static COMMANDS: &[Command] = &[
+    // macOS 的惯例：应用菜单里的 Settings…，Cmd+,。打开配置文件，没有时先写一份模板。
+    cmd(
+        A::OpenSettings,
+        "open_settings",
+        "Settings…",
+        Some(M::App),
+        &[ch(",", CMD)],
+        &[],
+    ),
     // 菜单上要写成 Shift 之后的字符 "<"：AppKit 拿 charactersIgnoringModifiers（不忽略
     // Shift）去比，写 "," 加 Shift 匹配不上（tests/macos_menu.rs）。键盘路径两种都认。
     cmd(
@@ -230,6 +242,19 @@ pub static COMMANDS: &[Command] = &[
             Some(M::Edit),
             &[ch("v", CMD)],
             &[ch("v", CTRL_SHIFT)],
+        ),
+    ),
+    // 选中屏幕和全部 scrollback。macOS 上 Cmd+A 不会发给终端；其他平台的 Ctrl+A 是行首，
+    // 所以和复制粘贴一样加 Shift。
+    when(
+        When::HasTab,
+        cmd(
+            A::SelectAll,
+            "select_all",
+            "Select all",
+            Some(M::Edit),
+            &[ch("a", CMD)],
+            &[ch("a", CTRL_SHIFT)],
         ),
     ),
     repeats(when(
@@ -302,6 +327,16 @@ pub static COMMANDS: &[Command] = &[
         &[ch("0", CMD)],
         &[],
     ),
+    // 系统的原生全屏（winit 的 Borderless 在 macOS 上就是 toggleFullScreen:）。Ctrl+Cmd+F 是
+    // macOS 的惯例；其他平台以后再定。
+    after_separator(cmd(
+        A::ToggleFullScreen,
+        "toggle_full_screen",
+        "Toggle full screen",
+        Some(M::View),
+        &[ch("f", CMD.union(CTRL))],
+        &[],
+    )),
     // 按住 Shift 时 logical key 可能已经是 `{` / `}`，两种都认；菜单上用带 Shift 的那个。
     repeats(when(
         When::MultipleTabs,
@@ -434,6 +469,11 @@ fn command(action: Action) -> Option<&'static Command> {
 /// 命令的字符串 id，日志里用它，比 `Action` 的 Debug 输出稳定。
 pub fn id(action: Action) -> &'static str {
     command(action).map_or("unknown", |c| c.id)
+}
+
+/// 菜单上显示的 macOS 快捷键（右键菜单里和菜单栏做同一件事的项也显示它）。
+pub fn mac_shortcut(action: Action) -> Option<KeyEquivalent> {
+    command(action)?.mac.first().and_then(key_equivalent)
 }
 
 /// 按住快捷键不放产生的自动重复要不要执行（看表里的 `repeat`）。键盘和菜单两条路径都用它。
@@ -642,6 +682,30 @@ mod tests {
     }
 
     #[test]
+    fn select_all_shortcuts() {
+        assert_eq!(
+            lookup(Platform::Mac, &ch("a"), CMD),
+            Some(Action::SelectAll)
+        );
+        assert_eq!(
+            lookup(Platform::Other, &ch("A"), CTRL_SHIFT),
+            Some(Action::SelectAll)
+        );
+        // Ctrl+A 是行首，留给终端。
+        assert_eq!(lookup(Platform::Mac, &ch("a"), CTRL), None);
+        assert_eq!(lookup(Platform::Other, &ch("a"), CTRL), None);
+        let edit: Vec<_> = menu_bar().menus[1]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItemSpec::Command { id, .. } => action(*id),
+                MenuItemSpec::Separator => None,
+            })
+            .collect();
+        assert_eq!(edit, [Action::Copy, Action::Paste, Action::SelectAll]);
+    }
+
+    #[test]
     fn mac_plain_keys_pass_through() {
         // Ctrl+C 必须交给内核变成 ^C，不能被当成复制。
         assert_eq!(lookup(Platform::Mac, &ch("c"), CTRL), None);
@@ -718,16 +782,26 @@ mod tests {
                 }
             }
         }
-        let MenuItemSpec::Command {
-            id,
-            shortcut: Some(reload),
-            ..
-        } = &spec.app_items[0]
-        else {
-            panic!("no reload item: {:?}", spec.app_items);
-        };
-        assert_eq!(action(*id), Some(Action::ReloadConfiguration));
-        assert_eq!((reload.key.as_str(), reload.shift), ("<", true));
+        // 应用菜单：Settings…（Cmd+,）在前，Reload configuration（Cmd+Shift+,）在后。
+        let app_items: Vec<_> = spec
+            .app_items
+            .iter()
+            .map(|item| match item {
+                MenuItemSpec::Command {
+                    id,
+                    shortcut: Some(key),
+                    ..
+                } => (action(*id), key.key.as_str(), key.shift),
+                other => panic!("unexpected app menu item: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            app_items,
+            [
+                (Some(Action::OpenSettings), ",", false),
+                (Some(Action::ReloadConfiguration), "<", true),
+            ]
+        );
         let new_tab = &spec.menus[0].items[0];
         let MenuItemSpec::Command {
             shortcut: Some(key),
@@ -909,6 +983,36 @@ mod tests {
         // 其他平台不占：Ctrl+- 是终端里的 ^_
         assert_eq!(lookup(Platform::Other, &ch("-"), CTRL), None);
         assert!(!runs_on(Action::ResetFontSize, true));
+    }
+
+    #[test]
+    fn full_screen_uses_control_command_f() {
+        let mods = CMD.union(CTRL);
+        assert_eq!(
+            lookup(Platform::Mac, &ch("f"), mods),
+            Some(Action::ToggleFullScreen)
+        );
+        // Cmd+F 留给以后的查找。
+        assert_eq!(lookup(Platform::Mac, &ch("f"), CMD), None);
+        let spec = menu_bar();
+        let view = spec.menus.iter().find(|m| m.title == "View").unwrap();
+        let key = view
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MenuItemSpec::Command {
+                    id,
+                    shortcut: Some(key),
+                    ..
+                } if action(*id) == Some(Action::ToggleFullScreen) => Some(key),
+                _ => None,
+            })
+            .expect("View menu has Toggle full screen");
+        assert_eq!(
+            (key.key.as_str(), key.command, key.control, key.shift),
+            ("f", true, true, false)
+        );
+        assert!(!runs_on(Action::ToggleFullScreen, true));
     }
 
     #[test]

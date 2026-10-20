@@ -33,3 +33,8 @@ harness = false
 [[test]]
 name = "macos_terminate"
 harness = false
+
+# Dock 角标。AppKit 要在主线程上用；activationPolicy 是 Prohibited，Dock 上没有这个进程的图标。
+[[test]]
+name = "macos_dock"
+harness = false
