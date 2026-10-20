@@ -1,0 +1,405 @@
+//! 按 [`Import`] 写文件（`docs/design/kelp-shell.md` §9.3）。**不覆盖任何已有的文件**，检查和
+//! 写入之间不留空档：
+//!
+//! - 主题和 `config.imported.toml` 用 `create_new`（`O_CREAT | O_EXCL`）打开；已经存在时，内容
+//!   和这次的相同就直接用它，不同就换名（`-2`、`-3`……）再试；
+//! - `config.toml` 不存在时，先写同目录的临时文件，再用 `renamex_np(RENAME_EXCL)` 放过去
+//!   （文件系统不支持时退回 `link`），目标已存在时失败、不覆盖。热重载也不会读到写了一半的文件。
+//!
+//! 预览（不加 `--write`）用 [`plan`]，按同样的规则只读地算出会用的名字。
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use crate::Import;
+
+/// 换名最多试到 `-99`。
+const MAX_SUFFIX: u32 = 99;
+
+/// 一个文件的去向。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Placed {
+    /// 新写的。
+    Wrote(PathBuf),
+    /// 已经有内容完全相同的文件，直接用它。
+    Reused(PathBuf),
+}
+
+impl Placed {
+    pub fn path(&self) -> &Path {
+        match self {
+            Placed::Wrote(p) | Placed::Reused(p) => p,
+        }
+    }
+}
+
+/// 写的结果。写到一半失败时，已经写好的照样列在这里，失败的在 `failed`。
+#[derive(Debug, Default)]
+pub struct Written {
+    pub themes: Vec<Placed>,
+    /// 主题最终的文件名（不带 `.toml`），和 `Import::themes` 一一对应；没写成的是想用的名字。
+    pub stems: Vec<String>,
+    pub config: Option<Placed>,
+    pub failed: Vec<(String, io::Error)>,
+}
+
+/// 预览：每个主题会用的文件名，和配置会写到哪里。只读，不建目录。
+pub fn plan(import: &Import, config_dir: &Path) -> (Vec<String>, Option<PathBuf>) {
+    let themes_dir = config_dir.join("themes");
+    let stems = import
+        .themes
+        .iter()
+        .map(|t| {
+            free_name(&themes_dir, &t.stem, t.text.as_bytes())
+                .map(|(stem, _)| stem)
+                .unwrap_or_else(|_| t.stem.clone())
+        })
+        .collect::<Vec<_>>();
+    let config = import.config_text(&stems).map(|text| {
+        let main = config_dir.join("config.toml");
+        if fs::symlink_metadata(&main).is_err()
+            || same_content(&main, text.as_bytes()).unwrap_or(false)
+        {
+            main
+        } else {
+            free_name(config_dir, "config.imported", text.as_bytes())
+                .map(|(stem, _)| config_dir.join(format!("{stem}.toml")))
+                .unwrap_or_else(|_| config_dir.join("config.imported.toml"))
+        }
+    });
+    (stems, config)
+}
+
+/// 写主题，再写配置（配置要引用主题最终的文件名）。
+pub fn write(import: &Import, config_dir: &Path) -> Written {
+    let mut out = Written::default();
+    let themes_dir = config_dir.join("themes");
+    if !import.themes.is_empty()
+        && let Err(err) = fs::create_dir_all(&themes_dir)
+    {
+        out.failed.push((themes_dir.display().to_string(), err));
+        out.stems = import.wanted_stems();
+        return out;
+    }
+    for t in &import.themes {
+        match place(&themes_dir, &t.stem, t.text.as_bytes()) {
+            Ok((stem, placed)) => {
+                out.stems.push(stem);
+                out.themes.push(placed);
+            }
+            Err(err) => {
+                out.failed.push((
+                    themes_dir
+                        .join(format!("{}.toml", t.stem))
+                        .display()
+                        .to_string(),
+                    err,
+                ));
+                out.stems.push(t.stem.clone());
+            }
+        }
+    }
+    // 有主题没写成时不写配置：配置会引用一个不存在的主题。
+    if !out.failed.is_empty() {
+        return out;
+    }
+    let Some(text) = import.config_text(&out.stems) else {
+        return out;
+    };
+    if let Err(err) = fs::create_dir_all(config_dir) {
+        out.failed.push((config_dir.display().to_string(), err));
+        return out;
+    }
+    let main = config_dir.join("config.toml");
+    match install_new(&main, text.as_bytes()) {
+        Ok(()) => out.config = Some(Placed::Wrote(main)),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            // 上次导入写的、之后没改过：不用再写一份。
+            if same_content(&main, text.as_bytes()).unwrap_or(false) {
+                out.config = Some(Placed::Reused(main));
+                return out;
+            }
+            match place(config_dir, "config.imported", text.as_bytes()) {
+                Ok((_, placed)) => out.config = Some(placed),
+                Err(err) => out.failed.push((
+                    config_dir
+                        .join("config.imported.toml")
+                        .display()
+                        .to_string(),
+                    err,
+                )),
+            }
+        }
+        Err(err) => out.failed.push((main.display().to_string(), err)),
+    }
+    out
+}
+
+/// 在 `dir` 里放 `<stem>.toml`：用 `create_new` 打开，已经存在时内容相同就用它，不同就换名。
+/// 返回最终的名字。
+fn place(dir: &Path, stem: &str, content: &[u8]) -> io::Result<(String, Placed)> {
+    for n in 1..=MAX_SUFFIX {
+        let name = candidate(stem, n);
+        let path = dir.join(format!("{name}.toml"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => {
+                if let Err(err) = fill(file, content) {
+                    // 是这里新建的，删掉写了一半的文件。
+                    let _ = fs::remove_file(&path);
+                    return Err(err);
+                }
+                return Ok((name, Placed::Wrote(path)));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if same_content(&path, content)? {
+                    return Ok((name, Placed::Reused(path)));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(no_free_name(stem))
+}
+
+/// [`place`] 的只读版本：会用哪个名字，那个文件是不是已经存在（内容相同）。
+fn free_name(dir: &Path, stem: &str, content: &[u8]) -> io::Result<(String, bool)> {
+    for n in 1..=MAX_SUFFIX {
+        let name = candidate(stem, n);
+        let path = dir.join(format!("{name}.toml"));
+        match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((name, false)),
+            Err(err) => return Err(err),
+            Ok(_) if same_content(&path, content)? => return Ok((name, true)),
+            Ok(_) => {}
+        }
+    }
+    Err(no_free_name(stem))
+}
+
+fn candidate(stem: &str, n: u32) -> String {
+    if n == 1 {
+        stem.to_owned()
+    } else {
+        format!("{stem}-{n}")
+    }
+}
+
+fn no_free_name(stem: &str) -> io::Error {
+    io::Error::other(format!(
+        "{stem}.toml through {stem}-{MAX_SUFFIX}.toml all exist"
+    ))
+}
+
+fn fill(mut file: File, content: &[u8]) -> io::Result<()> {
+    file.write_all(content)?;
+    file.sync_all()
+}
+
+/// 已有的文件和 `content` 逐字节相同。最多读 `content` 的长度加一个字节；读不了（比如是目录、
+/// 断掉的链接）算不同。
+fn same_content(path: &Path, content: &[u8]) -> io::Result<bool> {
+    let Ok(file) = File::open(path) else {
+        return Ok(false);
+    };
+    let mut buf = Vec::with_capacity(content.len() + 1);
+    match file.take(content.len() as u64 + 1).read_to_end(&mut buf) {
+        Ok(_) => Ok(buf == content),
+        Err(_) => Ok(false),
+    }
+}
+
+/// 只在 `dest` 不存在时写它，写完才出现（不会被读到一半）。已经存在时返回 `AlreadyExists`。
+fn install_new(dest: &Path, content: &[u8]) -> io::Result<()> {
+    let dir = dest.parent().unwrap_or(Path::new("."));
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = dir.join(format!(".{name}.kelp-import-{}", std::process::id()));
+    let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(err) = fill(file, content) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let result = rename_exclusive(&tmp, dest);
+    // rename 成功后临时文件已经不在了；失败或走 link 时都要删掉。
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+/// 目标不存在时才把 `from` 放到 `to`。macOS 用 `renamex_np(RENAME_EXCL)`；文件系统不支持
+/// （`ENOTSUP`、`EINVAL`）或别的系统时退回 `link`，它在目标已存在时同样失败。
+fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c = |p: &Path| {
+            CString::new(p.as_os_str().as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
+        };
+        let (f, t) = (c(from)?, c(to)?);
+        // SAFETY: 两个参数都是以 NUL 结尾的 C 字符串，调用期间活着。
+        let rc = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+            return Err(err);
+        }
+    }
+    fs::hard_link(from, to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Settings, ThemeChoice, ThemeFile, ThemeRef};
+
+    fn import(theme_text: &str) -> Import {
+        Import {
+            settings: Some(Settings {
+                source: "test".into(),
+                theme: Some(ThemeChoice::Fixed(ThemeRef::File(0))),
+                ..Default::default()
+            }),
+            themes: vec![ThemeFile {
+                stem: "nord-otty".into(),
+                text: theme_text.into(),
+            }],
+            report: Default::default(),
+        }
+    }
+
+    #[test]
+    fn fresh_directory_gets_config_and_theme() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("kelp");
+        let imp = import("theme A\n");
+        let (stems, config) = plan(&imp, &dir);
+        assert_eq!(stems, ["nord-otty"]);
+        assert_eq!(config, Some(dir.join("config.toml")));
+        let w = write(&imp, &dir);
+        assert!(w.failed.is_empty(), "{:?}", w.failed);
+        assert_eq!(w.stems, ["nord-otty"]);
+        assert_eq!(w.config, Some(Placed::Wrote(dir.join("config.toml"))));
+        let config = fs::read_to_string(dir.join("config.toml")).unwrap();
+        assert!(config.contains("theme = \"nord-otty\""), "{config}");
+        assert_eq!(
+            fs::read_to_string(dir.join("themes/nord-otty.toml")).unwrap(),
+            "theme A\n"
+        );
+        // 没有留下临时文件。
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[test]
+    fn nothing_is_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
+        fs::create_dir(dir.join("themes")).unwrap();
+        fs::write(dir.join("config.toml"), "mine").unwrap();
+        fs::write(dir.join("themes/nord-otty.toml"), "someone else's").unwrap();
+        let imp = import("theme A\n");
+        let (stems, config) = plan(&imp, &dir);
+        assert_eq!(stems, ["nord-otty-2"]);
+        assert_eq!(config, Some(dir.join("config.imported.toml")));
+
+        let w = write(&imp, &dir);
+        assert!(w.failed.is_empty(), "{:?}", w.failed);
+        assert_eq!(w.stems, ["nord-otty-2"]);
+        assert_eq!(fs::read_to_string(dir.join("config.toml")).unwrap(), "mine");
+        assert_eq!(
+            fs::read_to_string(dir.join("themes/nord-otty.toml")).unwrap(),
+            "someone else's"
+        );
+        let imported = fs::read_to_string(dir.join("config.imported.toml")).unwrap();
+        assert!(imported.contains("theme = \"nord-otty-2\""), "{imported}");
+
+        // 再导入一次：内容相同的直接用，不再堆出 -3 和 config.imported-2。
+        let w = write(&imp, &dir);
+        assert!(w.failed.is_empty(), "{:?}", w.failed);
+        assert_eq!(
+            w.themes,
+            [Placed::Reused(dir.join("themes/nord-otty-2.toml"))]
+        );
+        assert_eq!(
+            w.config,
+            Some(Placed::Reused(dir.join("config.imported.toml")))
+        );
+
+        // 主题内容变了：换下一个名字，配置也跟着变，所以 config.imported 也换名。
+        let w = write(&import("theme B\n"), &dir);
+        assert_eq!(w.stems, ["nord-otty-3"]);
+        assert_eq!(
+            w.config,
+            Some(Placed::Wrote(dir.join("config.imported-2.toml")))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_dangling_link_counts_as_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
+        std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("config.toml")).unwrap();
+        let w = write(&import("theme A\n"), &dir);
+        assert!(w.failed.is_empty(), "{:?}", w.failed);
+        assert_eq!(
+            w.config,
+            Some(Placed::Wrote(dir.join("config.imported.toml")))
+        );
+        assert!(
+            !dir.join("nowhere").exists(),
+            "did not write through the link"
+        );
+    }
+
+    #[test]
+    fn exclusive_install_refuses_an_existing_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("config.toml");
+        install_new(&dest, b"first").unwrap();
+        let err = install_new(&dest, b"second").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"first");
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            1,
+            "temp file removed"
+        );
+    }
+
+    #[test]
+    fn importing_twice_into_a_fresh_directory_writes_nothing_new() {
+        let tmp = tempfile::tempdir().unwrap();
+        let imp = import("theme A\n");
+        write(&imp, tmp.path());
+        let w = write(&imp, tmp.path());
+        assert!(w.failed.is_empty());
+        assert_eq!(
+            w.config,
+            Some(Placed::Reused(tmp.path().join("config.toml")))
+        );
+        assert!(!tmp.path().join("config.imported.toml").exists());
+        assert_eq!(
+            plan(&imp, tmp.path()).1,
+            Some(tmp.path().join("config.toml"))
+        );
+    }
+
+    #[test]
+    fn theme_only_import_writes_no_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut imp = import("theme A\n");
+        imp.settings = None;
+        let w = write(&imp, tmp.path());
+        assert!(w.failed.is_empty());
+        assert_eq!(w.config, None);
+        assert!(!tmp.path().join("config.toml").exists());
+    }
+}

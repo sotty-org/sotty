@@ -1058,6 +1058,26 @@ mod tests {
         assert_eq!(path_from(None, None), None);
     }
 
+    /// `kelp import` 写文件的目录和这里读配置的目录要是同一个。
+    #[test]
+    fn import_writes_where_kelp_reads() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        for (xdg, home) in [
+            (os("/x/cfg"), os("/home/u")),
+            (os("cfg"), os("/home/u")),
+            (os(""), os("/home/u")),
+            (None, os("/home/u")),
+            (None, None),
+        ] {
+            assert_eq!(
+                kelp_import::config_dir(xdg.as_deref(), home.as_deref())
+                    .map(|d| d.join("config.toml")),
+                path_from(xdg.clone(), home.clone()),
+                "{xdg:?} {home:?}"
+            );
+        }
+    }
+
     #[test]
     fn oversized_lists_names_and_problem_counts_are_capped() {
         let many: Vec<String> = (0..40).map(|i| format!("\"Font {i}\"")).collect();

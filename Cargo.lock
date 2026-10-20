@@ -1199,6 +1199,7 @@ dependencies = [
  "getrandom 0.3.4",
  "kelp-agents",
  "kelp-core",
+ "kelp-import",
  "kelp-ipc",
  "kelp-platform",
  "kelp-render",
@@ -1220,6 +1221,7 @@ dependencies = [
 name = "kelp-cli"
 version = "0.1.0"
 dependencies = [
+ "kelp-import",
  "kelp-ipc",
  "libc",
  "serde_json",
@@ -1231,6 +1233,15 @@ name = "kelp-core"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "kelp-import"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]

@@ -87,26 +87,9 @@ fn builtin(name: &str, builtins: &[(&str, &str)], overrides: &ThemeOverrides) ->
         })
 }
 
-/// 名字规范化：转小写，空格换成 `-`，常见的带重音的拉丁字母换成不带的。`"Catppuccin Mocha"`
-/// 对应 `catppuccin-mocha.toml`，`"Rosé Pine"` 对应 `rose-pine.toml`，写 `"Rose Pine"` 也一样；
-/// 自带主题的名字也按这条规则比较。
-pub fn normalize(name: &str) -> String {
-    name.trim()
-        .chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| match c {
-            ' ' => '-',
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'ç' => 'c',
-            'è' | 'é' | 'ê' | 'ë' => 'e',
-            'ì' | 'í' | 'î' | 'ï' => 'i',
-            'ñ' => 'n',
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
-            'ù' | 'ú' | 'û' | 'ü' => 'u',
-            _ => c,
-        })
-        .collect()
-}
+/// 名字规范化。规则放在 kelp-import 里（`kelp import` 生成的主题文件名要和这里查找的口径一致），
+/// 这里直接用它。
+pub use kelp_import::normalize;
 
 /// 按名字或绝对路径找主题的源文本。返回问题里引用它的标签（文件路径或自带主题名）和源文本。
 fn find(
@@ -198,13 +181,60 @@ mod tests {
 
     #[test]
     fn names_are_normalized() {
-        assert_eq!(normalize("Catppuccin Mocha"), "catppuccin-mocha");
-        assert_eq!(normalize(" Nord "), "nord");
-        assert_eq!(normalize("Rosé Pine Dawn"), "rose-pine-dawn");
-        assert_eq!(normalize("Catppuccin Frappé"), "catppuccin-frappe");
         let r = resolve_in(&fixed("nord"), Appearance::Light, None);
         assert_eq!(r.theme.name, "Nord");
         assert!(r.problems.is_empty(), "{:?}", r.problems);
+    }
+
+    /// kelp-import 不依赖 kelp-render，自带主题的名单在那边另存了一份，要和这里的一致。
+    #[test]
+    fn import_knows_the_bundled_themes() {
+        let names: Vec<&str> = kelp_render::theme::builtin_themes()
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        assert_eq!(kelp_import::BUILTIN_THEMES, names.as_slice());
+    }
+
+    /// `kelp import otty` 的 fixture 转出来的配置和主题，Kelp 读起来没有任何问题：配置项都认识，
+    /// 两个主题按配置里的名字都找得到、解析干净。
+    #[test]
+    fn imported_otty_settings_load_cleanly() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../kelp-import/tests/fixtures/otty");
+        let config = std::fs::read_to_string(fixtures.join("config.toml")).unwrap();
+        let themes: Vec<kelp_import::otty::OttyTheme> = ["harbor-night", "nord", "broken"]
+            .iter()
+            .map(|n| kelp_import::otty::OttyTheme {
+                file_name: format!("{n}.ottytheme"),
+                text: std::fs::read_to_string(fixtures.join(format!("themes/{n}.ottytheme")))
+                    .unwrap(),
+            })
+            .collect();
+        let import = kelp_import::otty::convert(&config, "config.toml", &themes);
+        let tmp = tempfile::tempdir().unwrap();
+        let written = kelp_import::write::write(&import, tmp.path());
+        assert!(written.failed.is_empty(), "{:?}", written.failed);
+
+        let loaded = config::load(&tmp.path().join("config.toml"));
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert_eq!(loaded.config.font.family, "Example Mono NF");
+        assert_eq!(loaded.config.font.cell_height, 1.12);
+        let builtins = kelp_render::theme::builtin_themes();
+        for (appearance, name) in [
+            (Appearance::Light, "Harbor Night"),
+            (Appearance::Dark, "Nord Otty"),
+        ] {
+            let r = resolve(
+                &loaded.config.theme,
+                appearance,
+                &loaded.config.colors,
+                Some(&tmp.path().join("themes")),
+                builtins,
+            );
+            assert!(r.problems.is_empty(), "{name}: {:?}", r.problems);
+            assert_eq!(r.theme.name, name);
+        }
     }
 
     /// 真正的自带主题：每一个都能按名字（也能按不带重音的写法）找到，解析时没有问题。

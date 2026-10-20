@@ -1,0 +1,17 @@
+# Made up for Kelp's import tests: a user theme that shares its name with a bundled Kelp theme.
+[meta]
+name = "Nord"
+
+[terminal]
+foreground = "#d8dee9"
+background = "#2e3440"
+palette = [
+    "#3b4252", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead", "#88c0d0", "#e5e9f0",
+    "#4c566a", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead", "#8fbcbb", "#eceff4",
+]
+
+[titlebar]
+background = "none"
+
+[sidebar]
+background = "#3b4252"

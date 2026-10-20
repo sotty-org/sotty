@@ -369,6 +369,10 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 点 Quit：Kelp 退出，`sleep` 被结束（`pgrep -f "sleep 600"` 查不到）。`~/Library/Application Support/Kelp/run/` 下没有残留这次进程的 `kelp-<pid>.sock`。
    - 把 `sleep` 停掉，再从 Dock 退出：不问，直接退出。
    - 可选：开着 `sleep 600` 注销或关机，Kelp 先问。点 Cancel，系统提示 Kelp 中断了注销；点 Quit，注销接着进行。
+12. `kelp import otty`（§9.3）：自动测试只用自己编的 fixture，用户真实的 Otty 配置要手动试一次。
+   - `cargo run -q -p kelp-cli -- import otty`：读 `~/.config/otty/config.toml`，什么也不写。看 stdout 的配置片段和 stderr 的报告：主题、字体（族名去掉了 Medium）、字号、`cell_height = 1.15`、颜色都在；`font-thicken`、`sidebar-width`、`open-with-app` 等列在 Not imported 里；最后一行说没有写任何文件。
+   - 写到临时目录试一次，不碰真实的 `~/.config/kelp`：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -q -p kelp-cli -- import otty --write`，看写出的 `kelp/config.toml` 和 `kelp/themes/*.toml`。再跑一次，应该都是 "Already there"。
+   - 想用的话，再把 `XDG_CONFIG_HOME` 指到那个临时目录启动 Kelp，看主题、字体、行高是否符合预期。【待验证】字体按去掉字重后的族名能不能找到（§9.3）。
 
 ## 8. 主题系统
 
@@ -584,28 +588,52 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 
 ### 9.3 配置导入（`kelp import`）
 
-- 子命令：`kelp import otty|ghostty|itermcolors [路径]`。CLI 的解析归 kelp-aa（kelp-cli），转换逻辑放在 kelp-app 的独立模块 `import/`，是纯函数，方便测试。接口在动手前和 kelp-aa 对齐。
-- 顺序：先做 Otty，再做 Ghostty，最后做 `.itermcolors`（用户决定 5）。
-- **Otty**：
-  - 默认路径是 `~/.config/otty/config.toml`（theming §9.4 观察到的本机文件）。
-  - 它不是合法的 TOML（同一个键写了两次），所以要按行宽松解析，规则和 Ghostty 一样（theming §9.4 第 1、2 条）。Otty 和 Ghostty 共用这一个解析器。
-  - `.ottytheme` 是合法的 TOML，用 `toml` crate 解析。
-  - 要映射的项（theming §9.5 第 3 条）：
-    - `theme` 和 `theme-dark` → `theme = { light, dark }`；
-    - `font-family`：拆成族名和字重，字重进报告；
-    - `font-size`；
-    - `adjust-cell-height`：百分比换算成 `cell_height`；
-    - `palette-N` 和颜色项 → `[colors.terminal]`；
-    - `.ottytheme` 的 `[terminal]` 和 tab、sidebar、titlebar 的 background/foreground → 主题文件和 `[ui]`。
-- **输出**：
-  - 默认把生成的 `config.toml` 片段打印到 stdout，主题写进 `~/.config/kelp/themes/`（同名文件已存在时不覆盖，改名后再写，并在报告里说明）；
-  - 加 `--write` 时：配置文件不存在就直接写；已经存在就写成 `config.imported.toml`，让用户自己合并（theming §9.5 第 1 条）。
-  - **写文件一律不覆盖已有的文件**，检查和写入之间不留空档（复查意见）：
-    - 写 `config.imported.toml` 和主题文件：用 `OpenOptions::create_new`（`O_CREAT | O_EXCL`）打开。返回 `AlreadyExists` 就换个名字（`config.imported-2.toml`、`nord-2.toml`……）再试，不先用 `exists()` 判断；
-    - 直接写 `config.toml`（文件不存在时）：先在同一目录写临时文件（`create_new`、写完 `sync_all`），再用 `renamex_np(tmp, config, RENAME_EXCL)` 放过去，目标已存在时失败、不覆盖。【事实】`man 2 renamex_np`：`RENAME_EXCL` 要文件系统支持（`VOL_CAP_INT_RENAME_EXCL`），不支持时返回错误，这时退回 `link(tmp, config)` 再删临时文件，`link` 在目标已存在时同样失败。这样热重载也不会读到写了一半的文件；
-    - 主题文件同名要改名时，走同一套逻辑。
-  - 最后打印一份报告，分"已映射""近似映射""未映射"三栏，每个键都列出来。快捷键不导入，列在"未映射"里。
-- 导入时，如果引用的主题名在 Kelp 里有同名的自带主题，就直接引用；没有的话，把颜色展开写成主题文件（theming §9.2）。
+定稿：kelp-f1 2026-10-20 批准，kelp-aa 审 CLI 分支。
+
+**代码在哪里**
+- 【事实】kelp-app 是二进制 crate，kelp-cli 不能依赖它；kelp-cli 为了 hook 的冷启动只带最少的依赖。所以转换逻辑放在单独的 lib crate `kelp-import`，只依赖 `toml` 和 `libc`，**不依赖 kelp-render**（否则 `kelp` 会带上 wgpu，用 `cargo tree -p kelp-cli` 确认）。
+- kelp-cli 的 `main.rs` 只加一个 `import` 分支、一行 usage、一个依赖，参数解析和流程都在 `kelp_import::cli`。
+- `themes::normalize`（主题名规范化）挪进 kelp-import，kelp-app 改用它。自带主题的名单在 kelp-import 里是常量，kelp-app 有测试断言它和 `kelp_render::theme::builtin_themes()` 一致；配置目录的取法同样有一致性测试。
+- 转换是纯函数（输入文本，输出配置片段、主题文件和报告），读写文件在单独的模块。测试一律用自己编的 fixture 和临时目录，路径由参数注入，不读用户真实的 `~/.config/otty`，不写 `~/.config/kelp`，不依赖 `HOME`。
+
+**子命令**
+```
+kelp import otty [PATH] [--write]
+kelp import ghostty [PATH] [--write]      （之后做）
+kelp import itermcolors PATH [--write]    （之后做）
+```
+- 格式必须写明，不做探测：Otty 和 Ghostty 的主配置写法相同，看内容分不清；Otty 的主配置也叫 `config.toml`，看扩展名也分不清。
+- 省略 PATH 时，Otty 读 `~/.config/otty/config.toml`（theming §9.4 观察到的位置；Otty 是否认 `XDG_CONFIG_HOME` 没查到，不猜）。PATH 是 `.ottytheme` 文件时只导入这一个主题。
+- 退出码：0 成功（有没导入的项也算成功）；1 读不到、解析失败或写文件失败；2 用法错误。
+
+**Otty 的映射**
+- 主配置不是合法的 TOML（同一个键写了两次），按行宽松解析，规则和 Ghostty 一样（theming §9.4 第 1、2 条），Otty 和 Ghostty 共用这个解析器。`.ottytheme` 是合法的 TOML，用 `toml` crate 解析。
+- `theme`、`theme-dark`、`auto-theme-dark-mode`：auto 为 true 时写成 `theme = { light, dark }`，为 false 时写成 `theme = "…"`（只用 `theme`）。【待验证】auto=false 的语义是我的推断，没有找到 Otty 的文档。
+- 主题名按这个顺序找：
+  1. Otty 配置目录下 `themes/*.ottytheme` 里，`[meta] name` 或文件名对得上的（用户自己的主题优先）：转成 Kelp 主题文件。和 Kelp 自带主题重名时文件名加 `-otty`（比如 `catppuccin-mocha-otty.toml`），因为 `themes::find` 先找用户目录，原名会盖住自带主题；
+  2. Kelp 有同名的自带主题：直接引用，报告里算"近似"（Otty 自带主题的颜色不一定和 Kelp 的一样）；
+  3. 都没有：不导入。
+- `.ottytheme` → Kelp 主题：`[meta] name`、`mode` → `[meta] name`、`appearance`；`[terminal]` 的颜色项照搬（键名换成 snake_case）。UI 只取这几项，其他（`[token]`、`[panel]`、`[window]`、radius、shadow、material、padding……）进报告：
+  - `chrome_background`：`[tab-bar]`、`[titlebar]`、`[sidebar]` 的 background，按这个顺序取第一个能用的。半透明时叠在终端背景上算出不透明色（Kelp 的窗口不透明），算"近似"；
+  - `tab_active_background`、`text`：`[tab.active]`（或 `[tab-bar.tab.active]`）的 background、foreground；没有 foreground 时用 `[titlebar]` 的；
+  - `tab_hover_background`：`[tab.hover]`（或 `[tab-bar.tab.hover]`）的 background；
+  - `text_dim`：`[tab]` 的 foreground；`border`：`[divider]` 的 color；
+  - 颜色写法：`#rgb`、`#rrggbb`、`#rrggbbaa`、`rgb()`、`rgba()` 都认（`[ui]` 接受带 alpha 的颜色）；`none`、`transparent` 当作没写。
+- `font-family`：去掉结尾的字重和样式词（Thin、Light、Regular、Medium、SemiBold、Bold、Black、Italic 等）作为 `family`，字重进报告。【观察】本机配置写的是 `Maple Mono NF CN Medium`。【待验证】CoreText 能不能直接按这样的全名找到字体（theming §9.1）；能的话以后可以不拆。
+- `font-size` → `[font] size`；`adjust-cell-height = "15%"` → `cell_height = 1.15`，px 写法和超出 0.8–2.0 的不导入。
+- `foreground`、`background`、`cursor`、`cursor-text`、`selection-background`、`selection-foreground`、`palette-N` → `[colors.terminal]`（对浅色、深色主题都生效，报告里写明）。
+- 其他键（`font-thicken`、`sidebar-width`：Otty 的侧栏是会话列表，和竖排 tab 的宽度不是一回事；`details-panel-width`、`open-with-app`、快捷键……）都不导入，列进报告。
+
+**输出**
+- 不加 `--write` 时**一个文件都不写**：stdout 打印生成的 `config.toml` 片段，stderr 打印报告和要写的主题文件清单。
+- 加 `--write`：主题写进 `<配置目录>/themes/`；配置文件不存在时写 `config.toml`，存在时写 `config.imported.toml`，让用户自己合并（theming §9.5 第 1 条）。配置目录和 `config::default_path` 的取法一样。
+- 报告分三栏：Mapped、Approximate、Not imported，每个源键一行（主题里不导入的按节合成一行）。文案英文、sentence case。输入文件里的值打印前转义控制字符、截短。
+
+**冲突：不覆盖任何已有文件，检查和写入之间不留空档**（复查意见）
+- `config.imported.toml` 和主题文件用 `OpenOptions::create_new`（`O_CREAT | O_EXCL`）打开。返回 `AlreadyExists` 时，已有文件和这次生成的逐字节相同就直接引用它；不同就换名（`-2`、`-3`……，最多到 `-99`）再试。不先用 `exists()` 判断。
+- 直接写 `config.toml`（文件不存在时）：先在同一目录写临时文件（`create_new`，写完 `sync_all`），再 `renamex_np(tmp, config, RENAME_EXCL)`，目标已存在时失败、不覆盖。【事实】`man 2 renamex_np`：`RENAME_EXCL` 要文件系统支持，不支持时返回错误，这时退回 `link(tmp, config)` 再删临时文件，`link` 在目标已存在时同样失败。这样热重载也不会读到写了一半的文件。
+- 主题文件换了名字时，生成的配置按新名字引用，报告里写明。预览时按同样的规则只读地算出名字。
+- 写到一半失败：已经写好的文件不删，报告列出哪些写成了、哪些失败了，退出码 1。
 - `.itermcolors`：用 `plist` crate 读（MIT，接入时先跑 `cargo deny` 查），只导入主题。`Color Space` 是 P3 或 Calibrated 时要转换色彩空间，theming §9.1 记为待验证，做到这一步时先实测。
 
 ### 9.4 实现顺序
