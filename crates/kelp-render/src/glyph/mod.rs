@@ -444,6 +444,31 @@ impl<B: FontBackend> Glyphs<B> {
         Lookup::Pending
     }
 
+    /// 同步画好可打印 ASCII × 4 种样式，不占帧预算。启动、换字体、换 scale 时调：字形缓存是新的，
+    /// 不预热的话 1 ms 的同步预算连 ASCII 都画不完，第一帧会有字没画上（设计文档 §4）。
+    /// 结果在下一帧的 `end_frame` 里上传
+    pub fn warm_ascii(&mut self) {
+        for style in [
+            Style::REGULAR,
+            Style::BOLD,
+            Style::ITALIC,
+            Style::BOLD_ITALIC,
+        ] {
+            for c in '!'..='~' {
+                let key = self.key_char(c, style, 1);
+                if self.slot(key).is_some() {
+                    continue;
+                }
+                let text = self.text(key);
+                let resolved = self.fonts.resolve(&text, style);
+                let out = self.fonts.rasterize(&text, &resolved, 1);
+                if let Some(slot) = self.place(key, out) {
+                    self.set_slot(key, slot);
+                }
+            }
+        }
+    }
+
     /// 分配图集并排队上传。本帧放不下时存进 deferred，返回 None。
     fn place(&mut self, key: GlyphKey, out: RasterOutput) -> Option<Slot> {
         match self.upload(&out) {

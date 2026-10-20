@@ -301,3 +301,69 @@ fn ui_lists_built_before_a_scale_change_follow_the_new_scale() {
         "换到 1x 以后，旧的 UiList 画出来和新建的不一样"
     );
 }
+
+/// 启动和换 scale 以后的第一帧，ASCII（4 种样式）已经画好，不等 worker：字形缓存是新的，
+/// 渲染器先同步预热 ASCII。同步预算设成 0，没有预热的话这些字全都会是 Pending
+#[test]
+fn ascii_is_ready_on_the_first_frame_after_startup_and_scale_change() {
+    let cfg = RenderConfig {
+        font: FontConfig {
+            family: "Menlo".into(),
+            size_pt: 12.0,
+            cell_height: 1.0,
+            fallback: Vec::new(),
+            language: None,
+            thicken: false,
+        },
+        glyphs: GlyphConfig {
+            sync_budget: Duration::ZERO,
+            ..Default::default()
+        },
+        padding: 0.0,
+        ..Default::default()
+    };
+    let mut r = Renderer::new_offscreen(
+        GpuContext::new().unwrap(),
+        (1, 1),
+        2.0,
+        cfg,
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let ascii: Vec<char> = ('!'..='~').collect();
+    let mut snap = RenderSnapshot::default();
+    snap.reset(ascii.len() as u16, 4);
+    let styles = [
+        CellFlags::empty(),
+        CellFlags::BOLD,
+        CellFlags::ITALIC,
+        CellFlags::BOLD | CellFlags::ITALIC,
+    ];
+    for (row, flags) in styles.into_iter().enumerate() {
+        for (col, &ch) in ascii.iter().enumerate() {
+            snap.rows[row].cells[col] = Cell {
+                ch,
+                flags,
+                ..Cell::BLANK
+            };
+        }
+    }
+    let mut first_frame = |r: &mut Renderer, scale: f64| {
+        let m = r.cell_metrics();
+        r.resize((ascii.len() as u32 * m.cell_w as u32, 4 * m.cell_h as u32));
+        snap.damage.full = true;
+        let mut pane = PaneView::default();
+        match r.render(&mut pane, &mut snap) {
+            FrameOutcome::Presented(st) => {
+                assert_eq!(
+                    st.pending_rows, 0,
+                    "{scale}x 第一帧有 ASCII 还没画上: {st:?}"
+                )
+            }
+            other => panic!("{scale}x 第一帧: {other:?}"),
+        }
+    };
+    first_frame(&mut r, 2.0);
+    r.set_scale_factor(1.0).unwrap();
+    first_frame(&mut r, 1.0);
+}

@@ -3,6 +3,9 @@
 //! 行槽（§5.2）：实例里只存行内的 y，屏幕上的 y 由 `row_y[槽号]` 给出。屏幕第 r 行放在槽
 //! `(r + head) % rows`。整屏滚动 n 行时只挪 `head`、重建新露出的 n 行、上传 `row_y`（每行 4 字节），
 //! 不必重建、重传整屏。
+//!
+//! 文件末尾的 [`constraint_width`]、[`is_graphics_element`] 移植自 Ghostty（commit 765ea37）
+//! `src/renderer/cell.zig`，MIT 许可，全文见 crate 根目录的 LICENSE-ghostty；改动处标了 `Kelp:`。
 
 use bytemuck::{Pod, Zeroable};
 use kelp_core::{
@@ -1063,6 +1066,8 @@ fn constraint_width(cells: &[Cell], c: usize) -> u8 {
         return 2;
     }
     let symbol = |ch: char| crate::font::is_private_use(ch);
+    // Kelp: grapheme cluster（extra != 0）直接 1 格，Ghostty 只看第一个码点。
+    // Kelp: 程序化画的字形（sprite::covers，含 powerline）直接 1 格，它们自己按格子画。
     if cell.extra != 0 || !symbol(cell.ch) || crate::sprite::covers(cell.ch) {
         return 1;
     }
@@ -1075,6 +1080,7 @@ fn constraint_width(cells: &[Cell], c: usize) -> u8 {
     if c > 0 && symbol(cells[c - 1].ch) && !is_graphics_element(cells[c - 1].ch) {
         return 1;
     }
+    // Kelp: 后一格还要不是宽字符、不是 grapheme cluster，Ghostty 只看码点
     if next.extra == 0
         && !next.flags.contains(CellFlags::WIDE)
         && matches!(next.ch, '\0' | ' ' | '\u{2002}')

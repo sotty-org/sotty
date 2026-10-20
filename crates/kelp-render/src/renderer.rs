@@ -293,7 +293,8 @@ impl Renderer {
         ctx.health.wake_on_loss(&waker);
         let device = &ctx.device;
         let fonts = Arc::new(PlatformFonts::new(&cfg.font, scale)?);
-        let glyphs = Glyphs::new(device, fonts, cfg.glyphs.clone(), waker.clone());
+        let mut glyphs = Glyphs::new(device, fonts, cfg.glyphs.clone(), waker.clone());
+        warm_ascii(&mut glyphs);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("grid shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("grid/shader.wgsl").into()),
@@ -680,6 +681,7 @@ impl Renderer {
             self.cfg.glyphs.clone(),
             self.waker.clone(),
         );
+        warm_ascii(&mut self.glyphs);
         self.bind_group =
             Self::make_bind_group(&self.ctx.device, &self.layout, &self.globals, &self.glyphs);
         self.generation += 1;
@@ -1212,6 +1214,13 @@ enum Acquired<T> {
 }
 
 /// 取 drawable；surface 失效时重新 configure 再试一次（§7.3）
+/// 新的字形缓存先同步画好 ASCII（`Glyphs::warm_ascii`），记一下耗时
+fn warm_ascii(glyphs: &mut Glyphs<PlatformFonts>) {
+    let t = Instant::now();
+    glyphs.warm_ascii();
+    log::debug!("预热 ASCII 字形用了 {:?}", t.elapsed());
+}
+
 fn acquire_with_retry<T>(
     mut get: impl FnMut() -> Acquired<T>,
     mut reconfigure: impl FnMut(),

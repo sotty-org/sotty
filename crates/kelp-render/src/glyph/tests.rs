@@ -362,7 +362,10 @@ fn resolve_counts_against_sync_budget() {
 
 /// 审查 #4：换字号、换字体时丢掉旧的 Glyphs，不能等 worker 把队列里的冷字形画完（审查时阻塞
 /// 178 ms），只等正在画的那几个。不计时：闸门让两个 worker 各停在一个字上，Drop 置上取消标志以后
-/// 再放行，之后不能再有字被画
+/// 再放行，之后不能再有字被画。
+///
+/// 覆盖缺口：这里只测 Workers 的取消机制，不测 `Renderer::set_font_size` → `reload_fonts` 的接线
+/// （换掉 `self.glyphs`、丢掉旧的）。那一段如果改成先排空队列再换，这个测试发现不了
 #[test]
 fn dropping_glyphs_skips_queued_jobs() {
     let probe = Probe::new(false);

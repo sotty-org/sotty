@@ -20,7 +20,7 @@
 - `git init` 已做，在 `main` 分支上，**还没有任何 commit**，所有文件都处于未跟踪状态。用户**还没批准**初始提交。
 - workspace：根目录 `Cargo.toml`（edition 2024，`exclude = ["experiments"]`）。三个 crate 都还只是模板代码：
   - `crates/kelp-term`：依赖 alacritty_terminal 0.26、portable-pty 0.9、anyhow、log。注意：alacritty_terminal 自带跨平台的 `tty` 模块（Windows 上走 ConPTY）和 `EventLoop`，portable-pty 可能用不上，需要再定。
-  - `crates/kelp-render`：依赖 wgpu 30.0.1、cosmic-text 0.19、bytemuck、etagere 0.3、pollster。
+  - `crates/kelp-render`：依赖 wgpu 30.0.1、cosmic-text 0.19（已移除，见 172fdf8）、bytemuck、etagere 0.3、pollster。
   - `crates/kelp-app`：依赖 winit 0.30.13、env_logger、arboard、pollster。
 - `.gitignore` 排除了 `target/`、`experiments/.tools/`（887 MB，里面有 Zig 0.16、Ghostty 源码和编译产物）、`experiments/*/target/`、`experiments/vt-bench/data/`（384 MB）。
 - `experiments/.tools/ghostty` 的 git 历史已补拉到 2026-04-01（当前 commit `765ea37`），可以用来分析提交历史。
