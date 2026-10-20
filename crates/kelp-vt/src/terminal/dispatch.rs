@@ -1,0 +1,489 @@
+//! 把解析器的回调分发到具体操作：C0、ESC、CSI、OSC。
+
+use kelp_core::{CellFlags, Color, CursorShape, Rgb, TermEvent, UnderlineStyle};
+
+use super::State;
+use super::ops::Erase;
+use super::screen::Saved;
+use crate::charset::Charset;
+use crate::modes::{Mode, ModeSet};
+use crate::parser::{Params, Perform};
+
+/// 第 `i` 个参数（只看第一级），缺省或为 0 时取 `default`。
+fn param(params: &Params, i: usize, default: u16) -> u16 {
+    match params.iter().nth(i).and_then(|p| p.first().copied()) {
+        None | Some(0) => default,
+        Some(v) => v,
+    }
+}
+
+/// 第 `i` 个参数，0 保留为 0（ED、EL、TBC、DSR 这类 0 有意义的）。
+fn param0(params: &Params, i: usize) -> u16 {
+    params.iter().nth(i).and_then(|p| p.first().copied()).unwrap_or(0)
+}
+
+impl Perform for State {
+    fn print(&mut self, c: char) {
+        self.put_char(c);
+    }
+
+    fn print_str(&mut self, s: &str) {
+        self.put_str(s);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x07 => self.events.push(TermEvent::Bell),
+            0x08 => self.backspace(),
+            0x09 => self.tab(1),
+            0x0a..=0x0c => self.linefeed(),
+            0x0d => self.carriage_return(),
+            0x0e => self.screen_mut().charsets.gl = 1,
+            0x0f => self.screen_mut().charsets.gl = 0,
+            0x84 => self.index(),
+            0x85 => {
+                self.carriage_return();
+                self.index();
+            }
+            0x88 => self.set_tab_stop(),
+            0x8d => self.reverse_index(),
+            _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        match (intermediates, byte) {
+            ([], b'7') => self.save_cursor(),
+            ([], b'8') => self.restore_cursor(),
+            ([], b'D') => self.index(),
+            ([], b'E') => {
+                self.carriage_return();
+                self.index();
+            }
+            ([], b'H') => self.set_tab_stop(),
+            ([], b'M') => self.reverse_index(),
+            ([], b'N') => self.screen_mut().charsets.single_shift = Some(2),
+            ([], b'O') => self.screen_mut().charsets.single_shift = Some(3),
+            ([], b'c') => self.full_reset(),
+            ([], b'=') | ([], b'>') => {} // DECKPAM / DECKPNM：M2 键盘编码用
+            ([i @ (b'(' | b')' | b'*' | b'+')], f) => {
+                let slot = (i - b'(') as usize;
+                self.screen_mut().charsets.g[slot] = Charset::from_final(f);
+            }
+            ([b'#'], b'8') => self.screen_alignment(),
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        if ignore {
+            return;
+        }
+        let p1 = || param(params, 0, 1);
+        match (intermediates, action) {
+            ([], '@') => self.insert_chars(p1()),
+            ([], 'A') => self.cursor_up(p1()),
+            ([], 'B') | ([], 'e') => self.cursor_down(p1()),
+            ([], 'C') | ([], 'a') => self.cursor_right(p1()),
+            ([], 'D') => self.cursor_left(p1()),
+            ([], 'E') => {
+                self.cursor_down(p1());
+                self.carriage_return();
+            }
+            ([], 'F') => {
+                self.cursor_up(p1());
+                self.carriage_return();
+            }
+            ([], 'G') | ([], '`') => self.goto_col(p1() - 1),
+            ([], 'H') | ([], 'f') => self.goto(param(params, 1, 1) - 1, p1() - 1),
+            ([], 'I') => self.tab(p1()),
+            ([], 'J') | ([b'?'], 'J') => {
+                if let Some(e) = erase_kind(param0(params, 0)) {
+                    self.erase_display(e);
+                }
+            }
+            ([], 'K') | ([b'?'], 'K') => {
+                if let Some(e) = erase_kind(param0(params, 0)) {
+                    self.erase_line(e);
+                }
+            }
+            ([], 'L') => self.insert_lines(p1()),
+            ([], 'M') => self.delete_lines(p1()),
+            ([], 'P') => self.delete_chars(p1()),
+            ([], 'S') => self.scroll_up_cmd(p1()),
+            ([], 'T') if params.len() <= 1 => self.scroll_down_cmd(p1()),
+            ([], 'X') => self.erase_chars(p1()),
+            ([], 'Z') => self.back_tab(p1()),
+            ([], 'b') => self.repeat(p1()),
+            ([], 'c') if param0(params, 0) == 0 => self.reply(b"\x1b[?62;22;52c"),
+            ([b'>'], 'c') if param0(params, 0) == 0 => self.reply(b"\x1b[>1;10;0c"),
+            ([], 'd') => self.goto_row(p1() - 1),
+            ([], 'g') => match param0(params, 0) {
+                0 => {
+                    let x = self.screen().cursor.x as usize;
+                    self.tabs[x] = false;
+                }
+                3 => self.tabs.iter_mut().for_each(|t| *t = false),
+                _ => {}
+            },
+            ([], 'h') => self.set_ansi_modes(params, true),
+            ([], 'l') => self.set_ansi_modes(params, false),
+            ([b'?'], 'h') => self.set_dec_modes(params, true),
+            ([b'?'], 'l') => self.set_dec_modes(params, false),
+            ([], 'm') => self.sgr(params),
+            ([], 'n') => self.device_status(param0(params, 0), false),
+            ([b'?'], 'n') => self.device_status(param0(params, 0), true),
+            ([b'!'], 'p') => self.soft_reset(),
+            ([b'$'], 'p') => self.report_mode(param0(params, 0), false),
+            ([b'?', b'$'], 'p') => self.report_mode(param0(params, 0), true),
+            ([b' '], 'q') => self.set_cursor_style(param0(params, 0)),
+            ([b'>'], 'q') if param0(params, 0) == 0 => {
+                let reply = format!("\x1bP>|{} {}\x1b\\", self.identity.name, self.identity.version);
+                self.reply(reply.as_bytes());
+            }
+            ([], 'r') => self.set_scroll_region(param(params, 0, 1), param(params, 1, self.rows)),
+            ([], 's') => self.save_cursor(),
+            ([], 'u') => self.restore_cursor(),
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        let Some(&cmd) = params.first() else { return };
+        let text = || {
+            params.get(1..).map(|rest| {
+                let joined: Vec<u8> = rest.join(&b';');
+                String::from_utf8_lossy(&joined).into_owned()
+            })
+        };
+        // M2 补全 OSC（7501、133、7、8、52、10/11……）。
+        match cmd {
+            b"0" | b"2" => {
+                if let Some(t) = text() {
+                    if cmd == b"0" {
+                        self.icon_title = t.clone();
+                        self.events.push(TermEvent::IconTitle(t.clone()));
+                    }
+                    self.title = t.clone();
+                    self.events.push(TermEvent::Title(t));
+                }
+            }
+            b"1" => {
+                if let Some(t) = text() {
+                    self.icon_title = t.clone();
+                    self.events.push(TermEvent::IconTitle(t));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn erase_kind(n: u16) -> Option<Erase> {
+    match n {
+        0 => Some(Erase::Below),
+        1 => Some(Erase::Above),
+        2 => Some(Erase::All),
+        3 => Some(Erase::Scrollback),
+        _ => None,
+    }
+}
+
+impl State {
+    fn set_tab_stop(&mut self) {
+        let x = self.screen().cursor.x as usize;
+        self.tabs[x] = true;
+    }
+
+    fn set_scroll_region(&mut self, top: u16, bottom: u16) {
+        let bottom = bottom.min(self.rows);
+        if top >= bottom {
+            return;
+        }
+        self.top = top - 1;
+        self.bottom = bottom - 1;
+        self.goto(0, 0);
+    }
+
+    pub(crate) fn save_cursor(&mut self) {
+        let origin = self.modes.get(Mode::Origin);
+        let screen = self.screen_mut();
+        screen.saved = Some(Saved { cursor: screen.cursor, charsets: screen.charsets, origin });
+    }
+
+    pub(crate) fn restore_cursor(&mut self) {
+        let (cols, rows) = (self.cols, self.rows);
+        let screen = self.screen_mut();
+        let saved = screen.saved.unwrap_or_default();
+        screen.cursor = saved.cursor;
+        screen.cursor.x = screen.cursor.x.min(cols - 1);
+        screen.cursor.y = screen.cursor.y.min(rows - 1);
+        screen.charsets = saved.charsets;
+        screen.pen_changed();
+        self.modes.set(Mode::Origin, saved.origin);
+    }
+
+    fn set_cursor_style(&mut self, n: u16) {
+        let (shape, blink) = match n {
+            0 | 1 => (CursorShape::Block, true),
+            2 => (CursorShape::Block, false),
+            3 => (CursorShape::Underline, true),
+            4 => (CursorShape::Underline, false),
+            5 => (CursorShape::Bar, true),
+            6 => (CursorShape::Bar, false),
+            _ => return,
+        };
+        self.cursor_shape = shape;
+        self.cursor_blink = blink;
+        self.events.push(TermEvent::CursorShapeChanged);
+    }
+
+    fn device_status(&mut self, n: u16, dec: bool) {
+        match (n, dec) {
+            (5, false) => self.reply(b"\x1b[0n"),
+            (6, _) => {
+                let (x, y) = (self.screen().cursor.x + 1, self.row_for_report() + 1);
+                let reply = if dec { format!("\x1b[?{y};{x}R") } else { format!("\x1b[{y};{x}R") };
+                self.reply(reply.as_bytes());
+            }
+            _ => {}
+        }
+    }
+
+    fn report_mode(&mut self, n: u16, dec: bool) {
+        let mode = if dec { Mode::dec(n) } else { Mode::ansi(n) };
+        let state = match mode {
+            None => 0,
+            Some(Mode::AltScreen | Mode::AltScreenSave | Mode::AltScreenLegacy) => {
+                if self.alt_active { 1 } else { 2 }
+            }
+            Some(m) => {
+                if self.modes.get(m) { 1 } else { 2 }
+            }
+        };
+        let reply = if dec { format!("\x1b[?{n};{state}$y") } else { format!("\x1b[{n};{state}$y") };
+        self.reply(reply.as_bytes());
+    }
+
+    fn set_ansi_modes(&mut self, params: &Params, on: bool) {
+        for p in params.iter() {
+            if let Some(m) = p.first().and_then(|&n| Mode::ansi(n)) {
+                self.modes.set(m, on);
+            }
+        }
+    }
+
+    fn set_dec_modes(&mut self, params: &Params, on: bool) {
+        for p in params.iter() {
+            if let Some(m) = p.first().and_then(|&n| Mode::dec(n)) {
+                self.set_dec_mode(m, on);
+            }
+        }
+    }
+
+    fn set_dec_mode(&mut self, mode: Mode, on: bool) {
+        match mode {
+            Mode::AltScreenLegacy | Mode::AltScreen | Mode::AltScreenSave => {
+                self.switch_screen(mode, on);
+                return;
+            }
+            Mode::SaveCursor => {
+                if on { self.save_cursor() } else { self.restore_cursor() }
+                return;
+            }
+            Mode::Origin => {
+                self.modes.set(mode, on);
+                self.goto(0, 0);
+                return;
+            }
+            Mode::ReverseVideo => self.full_damage = true,
+            Mode::SyncOutput => self.sync_since = on.then_some(self.now),
+            Mode::MouseX10 | Mode::MouseClick | Mode::MouseDrag | Mode::MouseMotion => {
+                // 同一时刻只有一种跟踪模式生效。
+                for m in [Mode::MouseX10, Mode::MouseClick, Mode::MouseDrag, Mode::MouseMotion] {
+                    self.modes.set(m, false);
+                }
+                self.events.push(TermEvent::MouseModeChanged);
+            }
+            _ => {}
+        }
+        self.modes.set(mode, on);
+    }
+
+    /// 47 / 1047 / 1049。
+    fn switch_screen(&mut self, mode: Mode, on: bool) {
+        if on == self.alt_active {
+            if on && mode == Mode::AltScreenSave {
+                // 已经在 alt screen：1049 照样清屏。
+                self.erase_display(Erase::All);
+            }
+            return;
+        }
+        if on {
+            if mode == Mode::AltScreenSave {
+                self.save_cursor();
+            }
+            let cursor = self.primary.cursor;
+            let charsets = self.primary.charsets;
+            self.alt_active = true;
+            self.alt.cursor = cursor;
+            self.alt.charsets = charsets;
+            self.alt.pen_changed();
+            if mode == Mode::AltScreenSave {
+                self.erase_display(Erase::All);
+            }
+        } else {
+            if mode == Mode::AltScreen {
+                self.erase_display(Erase::All);
+            }
+            let cursor = self.alt.cursor;
+            self.alt_active = false;
+            if mode == Mode::AltScreenSave {
+                self.restore_cursor();
+            } else {
+                self.primary.cursor = cursor;
+                self.primary.pen_changed();
+            }
+        }
+        self.viewport_offset = 0;
+        self.full_damage = true;
+    }
+
+    fn soft_reset(&mut self) {
+        let defaults = ModeSet::default();
+        for m in [Mode::CursorVisible, Mode::Insert, Mode::Origin, Mode::Autowrap, Mode::CursorKeys, Mode::LeftRightMargins] {
+            self.modes.set(m, defaults.get(m));
+        }
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        let screen = self.screen_mut();
+        screen.cursor.pen = Default::default();
+        screen.pen_changed();
+        screen.charsets = Default::default();
+        screen.saved = None;
+        self.cursor_shape = CursorShape::Block;
+        self.cursor_blink = false;
+    }
+
+    /// RIS。
+    fn full_reset(&mut self) {
+        let (cols, rows, bytes) = (self.cols, self.rows, self.scrollback_bytes);
+        self.primary = super::Screen::new(cols, rows, bytes);
+        self.alt = super::Screen::new(cols, rows, 0);
+        self.alt_active = false;
+        self.modes = ModeSet::default();
+        self.top = 0;
+        self.bottom = rows - 1;
+        self.tabs = super::default_tabs(cols);
+        self.palette = self.default_palette.clone();
+        self.title.clear();
+        self.icon_title.clear();
+        self.cursor_shape = CursorShape::Block;
+        self.cursor_blink = false;
+        self.sync_since = None;
+        self.viewport_offset = 0;
+        self.preceding = None;
+        self.full_damage = true;
+    }
+
+    fn sgr(&mut self, params: &Params) {
+        let mut pen = self.screen().cursor.pen;
+        let mut it = params.iter().peekable();
+        if params.is_empty() {
+            pen = Default::default();
+        }
+        while let Some(p) = it.next() {
+            let flags = &mut pen.flags;
+            match p {
+                [0] => pen = Default::default(),
+                [1] => flags.insert(CellFlags::BOLD),
+                [2] => flags.insert(CellFlags::DIM),
+                [3] => flags.insert(CellFlags::ITALIC),
+                [4] => *flags = flags.with_underline(UnderlineStyle::Single),
+                [4, s, ..] => {
+                    let style = match s {
+                        0 => UnderlineStyle::None,
+                        1 => UnderlineStyle::Single,
+                        2 => UnderlineStyle::Double,
+                        3 => UnderlineStyle::Curly,
+                        4 => UnderlineStyle::Dotted,
+                        5 => UnderlineStyle::Dashed,
+                        _ => continue,
+                    };
+                    *flags = flags.with_underline(style);
+                }
+                [5] | [6] => flags.insert(CellFlags::BLINK),
+                [7] => flags.insert(CellFlags::INVERSE),
+                [8] => flags.insert(CellFlags::HIDDEN),
+                [9] => flags.insert(CellFlags::STRIKE),
+                [21] => *flags = flags.with_underline(UnderlineStyle::Double),
+                [22] => flags.remove(CellFlags::BOLD | CellFlags::DIM),
+                [23] => flags.remove(CellFlags::ITALIC),
+                [24] => *flags = flags.with_underline(UnderlineStyle::None),
+                [25] => flags.remove(CellFlags::BLINK),
+                [27] => flags.remove(CellFlags::INVERSE),
+                [28] => flags.remove(CellFlags::HIDDEN),
+                [29] => flags.remove(CellFlags::STRIKE),
+                [n @ 30..=37] => pen.fg = Color::indexed((n - 30) as u8),
+                [38, rest @ ..] => {
+                    if let Some(c) = extended_color(rest, &mut it) {
+                        pen.fg = c;
+                    }
+                }
+                [39] => pen.fg = Color::DEFAULT,
+                [n @ 40..=47] => pen.bg = Color::indexed((n - 40) as u8),
+                [48, rest @ ..] => {
+                    if let Some(c) = extended_color(rest, &mut it) {
+                        pen.bg = c;
+                    }
+                }
+                [49] => pen.bg = Color::DEFAULT,
+                [53] => flags.insert(CellFlags::OVERLINE),
+                [55] => flags.remove(CellFlags::OVERLINE),
+                [58, rest @ ..] => {
+                    if let Some(c) = extended_color(rest, &mut it) {
+                        pen.underline_color = c;
+                    }
+                }
+                [59] => pen.underline_color = Color::DEFAULT,
+                [n @ 90..=97] => pen.fg = Color::indexed((n - 90 + 8) as u8),
+                [n @ 100..=107] => pen.bg = Color::indexed((n - 100 + 8) as u8),
+                _ => {}
+            }
+        }
+        let screen = self.screen_mut();
+        if screen.cursor.pen != pen {
+            screen.cursor.pen = pen;
+            screen.pen_changed();
+        }
+    }
+}
+
+/// 38 / 48 / 58 后面的颜色：冒号子参数（`38:5:n`、`38:2::r:g:b`、`38:2:r:g:b`）
+/// 或分号参数（`38;5;n`、`38;2;r;g;b`）。
+fn extended_color<'a>(
+    sub: &[u16],
+    rest: &mut std::iter::Peekable<impl Iterator<Item = &'a [u16]>>,
+) -> Option<Color> {
+    if !sub.is_empty() {
+        return match sub {
+            [5, n, ..] => Some(Color::indexed(*n as u8)),
+            [2, _, r, g, b, ..] => Some(rgb(*r, *g, *b)),
+            [2, r, g, b] => Some(rgb(*r, *g, *b)),
+            _ => None,
+        };
+    }
+    let mut next = || rest.next().and_then(|p| p.first().copied());
+    match next()? {
+        5 => next().map(|n| Color::indexed(n as u8)),
+        2 => {
+            let (r, g, b) = (next()?, next()?, next()?);
+            Some(rgb(r, g, b))
+        }
+        _ => None,
+    }
+}
+
+fn rgb(r: u16, g: u16, b: u16) -> Color {
+    Color::rgb(Rgb::new(r as u8, g as u8, b as u8))
+}

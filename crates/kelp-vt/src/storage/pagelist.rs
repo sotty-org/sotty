@@ -1,0 +1,379 @@
+//! 页链表：scrollback 加活动区。活动区始终是最后一页的最后 `rows` 行。
+
+use std::collections::VecDeque;
+
+use super::page::{Page, Row};
+
+/// 每页大约放这么多格子（480 KB）。不超过 u16 样式 id 能表示的数量，所以一页里的
+/// 样式再多也装得下。
+const PAGE_CELLS: usize = 60_000;
+/// 池里最多留几页备用。
+const POOL_MAX: usize = 2;
+
+pub(crate) struct PageList {
+    pages: VecDeque<Page>,
+    pool: Vec<Page>,
+    cols: u16,
+    rows: u16,
+    page_cap: u16,
+    /// 非最后一页的字节上限；超过就从最老的页开始整页丢弃。0 表示不留 scrollback（alt screen）。
+    max_history_bytes: usize,
+    /// 非最后一页的字节数（页离开末尾时记账）。
+    history_bytes: usize,
+    /// 每页离开末尾时记下的字节数，和 `pages` 一一对应（最后一页是 0）。
+    accounted: VecDeque<usize>,
+    total_rows: usize,
+    next_serial: u64,
+}
+
+fn page_cap(cols: u16, rows: u16) -> u16 {
+    let by_bytes = PAGE_CELLS / cols.max(1) as usize;
+    // 活动区必须放得进一页，并且留出余量，避免每滚一行就换页。
+    by_bytes.max(rows as usize * 2 + 8).min(u16::MAX as usize) as u16
+}
+
+impl PageList {
+    pub(crate) fn new(cols: u16, rows: u16, max_history_bytes: usize) -> PageList {
+        let mut list = PageList {
+            pages: VecDeque::new(),
+            pool: Vec::new(),
+            cols,
+            rows,
+            page_cap: page_cap(cols, rows),
+            max_history_bytes,
+            history_bytes: 0,
+            accounted: VecDeque::new(),
+            total_rows: 0,
+            next_serial: 1,
+        };
+        let mut page = list.alloc_page();
+        for _ in 0..rows {
+            page.push_blank_row();
+        }
+        list.total_rows = rows as usize;
+        list.pages.push_back(page);
+        list.accounted.push_back(0);
+        list
+    }
+
+    pub(crate) fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    /// scrollback 里的行数（不含活动区）。
+    pub(crate) fn history(&self) -> usize {
+        self.total_rows - self.rows as usize
+    }
+
+    fn alloc_page(&mut self) -> Page {
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        match self.pool.pop() {
+            Some(mut p) if p.cols() == self.cols && p.cap() == self.page_cap => {
+                p.reset(serial);
+                p
+            }
+            _ => Page::new(self.cols, self.page_cap, serial),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tail(&self) -> &Page {
+        self.pages.back().unwrap()
+    }
+
+    #[inline]
+    pub(crate) fn tail_mut(&mut self) -> &mut Page {
+        self.pages.back_mut().unwrap()
+    }
+
+    /// 活动区第 0 行在最后一页里的下标。
+    #[inline]
+    pub(crate) fn active_base(&self) -> usize {
+        self.tail().rows.len() - self.rows as usize
+    }
+
+    /// 整屏上滚一行：活动区顶上那一行进 scrollback，底部补一个空行。
+    pub(crate) fn push_row(&mut self) {
+        if !self.tail().is_full() {
+            self.tail_mut().push_blank_row();
+        } else {
+            // 最后一页满了：开新页，把活动区除第一行外的行搬过去，第一行留在旧页里成为历史。
+            let mut page = self.alloc_page();
+            let keep = self.rows as usize - 1;
+            let tail = self.pages.back_mut().unwrap();
+            let start = tail.rows.len() - keep;
+            for i in start..tail.rows.len() {
+                let row = tail.rows[i];
+                page.copy_row_from(tail, &row);
+            }
+            tail.truncate(start);
+            let bytes = tail.bytes();
+            *self.accounted.back_mut().unwrap() = bytes;
+            self.history_bytes += bytes;
+            page.push_blank_row();
+            self.pages.push_back(page);
+            self.accounted.push_back(0);
+        }
+        self.total_rows += 1;
+        self.prune();
+    }
+
+    fn prune(&mut self) {
+        while self.pages.len() > 1 && self.history_bytes > self.max_history_bytes {
+            let page = self.pages.pop_front().unwrap();
+            self.history_bytes -= self.accounted.pop_front().unwrap();
+            self.total_rows -= page.rows.len();
+            if self.pool.len() < POOL_MAX {
+                self.pool.push(page);
+            }
+        }
+        if self.max_history_bytes == 0 {
+            // alt screen：最后一页里活动区以上的行也不要。
+            let base = self.active_base();
+            if base > 0 && self.tail().is_full() {
+                let tail = self.tail_mut();
+                let rows: Vec<Row> = tail.rows.drain(..base).collect();
+                for row in rows {
+                    // 借用 truncate 的清理逻辑：先放回末尾再截掉。
+                    tail.rows.push(row);
+                    let n = tail.rows.len();
+                    tail.truncate(n - 1);
+                }
+                self.total_rows -= base;
+            }
+        }
+    }
+
+    /// 清掉全部 scrollback（ED 3）。
+    pub(crate) fn clear_history(&mut self) {
+        while self.pages.len() > 1 {
+            let page = self.pages.pop_front().unwrap();
+            self.accounted.pop_front();
+            self.total_rows -= page.rows.len();
+        }
+        self.history_bytes = 0;
+        let base = self.active_base();
+        if base > 0 {
+            let tail = self.tail_mut();
+            let active: Vec<Row> = tail.rows.drain(base..).collect();
+            let old: Vec<Row> = std::mem::replace(&mut tail.rows, active);
+            for row in old {
+                tail.rows.push(row);
+                let n = tail.rows.len();
+                tail.truncate(n - 1);
+            }
+            self.total_rows -= base;
+        }
+    }
+
+    /// 按从老到新的顺序，从第 `start` 行（0 是最老的 scrollback 行）开始迭代。
+    pub(crate) fn rows_from(&self, start: usize) -> impl Iterator<Item = (&Page, &Row)> {
+        let mut skip = start;
+        let mut first = 0;
+        while first < self.pages.len() && skip >= self.pages[first].rows.len() {
+            skip -= self.pages[first].rows.len();
+            first += 1;
+        }
+        self.pages
+            .range(first..)
+            .enumerate()
+            .flat_map(move |(i, p)| p.rows[if i == 0 { skip } else { 0 }..].iter().map(move |r| (p, r)))
+    }
+
+    /// 改尺寸：把所有行搬进新尺寸的页（列多了补空，少了截断），活动区按底部对齐。
+    /// 行数变化时：变少先去掉光标下方的空行，再把顶上的行推进 scrollback；变多时，光标在最后
+    /// 一行就先从 scrollback 拉回行，不够（或光标不在最后一行）就在底部补空行。
+    /// 返回光标行号要加上的偏移。
+    ///
+    /// M1 只截断不 reflow；reflow 在 M3 做（设计文档 §3.6）。
+    pub(crate) fn resize(&mut self, cols: u16, rows: u16, cursor_row: u16) -> i32 {
+        let old_rows = self.rows as usize;
+        let mut all: Vec<(usize, Row)> = Vec::with_capacity(self.total_rows);
+        for (pi, p) in self.pages.iter().enumerate() {
+            all.extend(p.rows.iter().map(|r| (pi, *r)));
+        }
+        let mut shift: i32 = 0;
+        let mut active_len = old_rows;
+        if rows as usize > old_rows && cursor_row as usize == old_rows - 1 {
+            // 光标在最后一行时才从 scrollback 拉回行，否则在底部补空行（和 libghostty 一致，
+            // 见差异清单 grow-rows-pull-history）。
+            let pull = (rows as usize - old_rows).min(all.len() - old_rows);
+            active_len += pull;
+            shift += pull as i32;
+        } else if (rows as usize) < old_rows {
+            let excess = old_rows - rows as usize;
+            // 光标下方的空行可以直接丢掉。
+            let first_active = all.len() - old_rows;
+            let mut dropped = 0;
+            while dropped < excess && old_rows - 1 - dropped > cursor_row as usize {
+                let (pi, r) = all[first_active + old_rows - 1 - dropped];
+                if r.len() > 0 && self.pages[pi].cells(&r).iter().any(|c| !c.is_blank()) {
+                    break;
+                }
+                dropped += 1;
+            }
+            all.truncate(all.len() - dropped);
+            active_len -= dropped;
+            shift -= (excess - dropped) as i32;
+            active_len -= excess - dropped;
+        }
+
+        let mut next = PageList {
+            pages: VecDeque::new(),
+            pool: Vec::new(),
+            cols,
+            rows,
+            page_cap: page_cap(cols, rows),
+            max_history_bytes: self.max_history_bytes,
+            history_bytes: 0,
+            accounted: VecDeque::new(),
+            total_rows: 0,
+            next_serial: self.next_serial,
+        };
+        let mut page = next.alloc_page();
+        let blank_rows = rows as usize - active_len.min(rows as usize);
+        let n = all.len();
+        for (idx, (pi, r)) in all.into_iter().enumerate() {
+            // 活动区必须整个落在最后一页：剩下的行（加上要补的空行）放不下时就先换页。
+            let remaining = n - idx + blank_rows;
+            if page.is_full() || (remaining <= rows as usize && page.rows.len() + remaining > page.cap() as usize) {
+                let bytes = page.bytes();
+                next.history_bytes += bytes;
+                next.accounted.push_back(bytes);
+                next.pages.push_back(page);
+                page = next.alloc_page();
+            }
+            let src = &self.pages[pi];
+            page.copy_row_from(src, &r);
+            let i = page.rows.len() - 1;
+            clip_wide_at_edge(&mut page, i, cols);
+            page.rows[i].flags.insert(super::RowFlags::DIRTY);
+        }
+        for _ in 0..blank_rows {
+            page.push_blank_row();
+        }
+        next.total_rows = n + blank_rows;
+        next.pages.push_back(page);
+        next.accounted.push_back(0);
+        next.prune();
+        *self = next;
+        shift
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check(&self) {
+        let mut total = 0;
+        for p in &self.pages {
+            p.check();
+            total += p.rows.len();
+        }
+        assert_eq!(total, self.total_rows, "total_rows 不对");
+        assert!(self.tail().rows.len() >= self.rows as usize, "活动区不在最后一页");
+        let sum: usize = self.accounted.iter().sum();
+        assert_eq!(sum, self.history_bytes, "history_bytes 不对");
+    }
+}
+
+/// 截断后行尾如果只剩宽字符的前半格，把它清掉。
+fn clip_wide_at_edge(page: &mut Page, i: usize, cols: u16) {
+    let last = cols as usize - 1;
+    let mut r = page.row_mut(i);
+    if r.cells[last].wide() == super::Wide::Wide {
+        r.set(last, super::Cell::BLANK);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Cell, Wide};
+    use super::*;
+
+    fn write_line(list: &mut PageList, y: usize, text: &str) {
+        let base = list.active_base();
+        let mut r = list.tail_mut().row_mut(base + y);
+        for (x, c) in text.chars().enumerate() {
+            r.set(x, Cell::new(c, Wide::Narrow, 0));
+        }
+    }
+
+    fn line(page: &Page, row: &Row) -> String {
+        page.cells(row).iter().map(|c| c.codepoint().unwrap_or(' ')).collect::<String>().trim_end().to_string()
+    }
+
+    fn active(list: &PageList) -> Vec<String> {
+        let base = list.active_base();
+        let tail = list.tail();
+        tail.rows[base..].iter().map(|r| line(tail, r)).collect()
+    }
+
+    #[test]
+    fn scrolling_crosses_pages_and_keeps_history() {
+        let mut l = PageList::new(10, 3, usize::MAX);
+        let n = l.page_cap as usize * 2 + 5;
+        for i in 0..n {
+            write_line(&mut l, 2, &format!("{i}"));
+            l.push_row();
+        }
+        l.check();
+        assert_eq!(l.pages.len(), 3);
+        assert_eq!(l.history(), n);
+        assert_eq!(active(&l), [format!("{}", n - 2), format!("{}", n - 1), String::new()]);
+        // 最初的 3 个空行里，前两行成了最老的历史，第 3 行写了 "0"。
+        let hist: Vec<String> = l.rows_from(0).take(4).map(|(p, r)| line(p, r)).collect();
+        assert_eq!(hist, ["", "", "0", "1"]);
+        let cap = l.page_cap as usize;
+        let around: Vec<String> = l.rows_from(cap - 1).take(3).map(|(p, r)| line(p, r)).collect();
+        assert_eq!(around, [format!("{}", cap - 3), format!("{}", cap - 2), format!("{}", cap - 1)]);
+    }
+
+    #[test]
+    fn byte_limit_prunes_whole_pages() {
+        let mut l = PageList::new(10, 3, 1);
+        let n = l.page_cap as usize * 3;
+        for i in 0..n {
+            write_line(&mut l, 2, &format!("{i}"));
+            l.push_row();
+        }
+        l.check();
+        assert_eq!(l.pages.len(), 1, "上限 1 字节：离开末尾的页立刻被丢掉");
+        assert!(l.history() < l.page_cap as usize);
+        assert_eq!(active(&l), [format!("{}", n - 2), format!("{}", n - 1), String::new()]);
+    }
+
+    #[test]
+    fn alt_screen_keeps_no_history() {
+        let mut l = PageList::new(10, 3, 0);
+        for i in 0..5000 {
+            write_line(&mut l, 2, &format!("{i}"));
+            l.push_row();
+        }
+        l.check();
+        assert_eq!(active(&l), ["4998", "4999", ""]);
+        assert!(l.history() < l.page_cap as usize);
+    }
+
+    #[test]
+    fn resize_keeps_bottom_aligned() {
+        let mut l = PageList::new(10, 4, usize::MAX);
+        for i in 0..6 {
+            write_line(&mut l, 3, &format!("line{i}"));
+            l.push_row();
+        }
+        // 光标在最后一行（空行）上方：缩到 2 行时先丢掉光标下方的空行。
+        let shift = l.resize(4, 2, 2);
+        l.check();
+        assert_eq!(active(&l), ["line", "line"]);
+        assert_eq!(shift, -1);
+        // 变多、光标在最后一行：从 scrollback 拉回 3 行（第一次缩窄时已经截成 4 列）。
+        let shift = l.resize(8, 5, 1);
+        l.check();
+        assert_eq!(shift, 3);
+        assert_eq!(active(&l), ["line"; 5]);
+        // 变多、光标不在最后一行：底部补空行。
+        let shift = l.resize(8, 7, 2);
+        l.check();
+        assert_eq!(shift, 0);
+        assert_eq!(active(&l), ["line", "line", "line", "line", "line", "", ""]);
+    }
+}

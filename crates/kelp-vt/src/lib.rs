@@ -10,3 +10,10 @@
 pub mod parser;
 
 pub mod unicode;
+
+mod charset;
+mod modes;
+mod storage;
+mod terminal;
+
+pub use terminal::Terminal;

@@ -1,0 +1,357 @@
+//! 内核本体：`Terminal` 实现 `kelp_core::TerminalCore`。
+//!
+//! 解析器和状态分开放：`Parser::advance(&mut State, bytes)`，`State` 实现 `Perform`。
+
+mod dispatch;
+mod ops;
+mod screen;
+mod snapshot;
+
+use std::time::{Duration, Instant};
+
+use kelp_core::{
+    ClipboardKind, CursorShape, GridSize, HitInfo, Identity, KeyEvent, Modes, MouseEvent,
+    MouseTracking, NamedKey, Palette, ProgramStatus, RenderSnapshot, SelectOp, TermConfig,
+    TermEvent, TerminalCore, ViewPoint, ViewportScroll,
+};
+
+use crate::modes::{Mode, ModeSet};
+use crate::parser::Parser;
+use screen::Screen;
+
+/// 解析器之外的全部状态。
+pub(crate) struct State {
+    cols: u16,
+    rows: u16,
+    primary: Screen,
+    alt: Screen,
+    alt_active: bool,
+    modes: ModeSet,
+    /// 滚动区，两端都包含。
+    top: u16,
+    bottom: u16,
+    tabs: Vec<bool>,
+    replies: Vec<u8>,
+    events: Vec<TermEvent>,
+    palette: Palette,
+    default_palette: Palette,
+    title: String,
+    icon_title: String,
+    cwd: Option<String>,
+    identity: Identity,
+    cursor_shape: CursorShape,
+    cursor_blink: bool,
+    /// 下一次快照整份重写（切屏、RIS、调色板变化、清 scrollback……）。
+    full_damage: bool,
+    /// DEC 2026：同步更新从什么时候开始。
+    sync_since: Option<Instant>,
+    sync_timeout: Duration,
+    now: Instant,
+    /// 视口底部离最新一行有多少行；0 表示跟随输出。
+    viewport_offset: usize,
+    scrollback_bytes: usize,
+    /// REP 重复的字符。
+    preceding: Option<char>,
+}
+
+impl State {
+    #[inline]
+    fn screen(&self) -> &Screen {
+        if self.alt_active { &self.alt } else { &self.primary }
+    }
+
+    #[inline]
+    fn screen_mut(&mut self) -> &mut Screen {
+        if self.alt_active { &mut self.alt } else { &mut self.primary }
+    }
+
+    fn reply(&mut self, bytes: &[u8]) {
+        self.replies.extend_from_slice(bytes);
+    }
+
+    fn sync_active(&self) -> bool {
+        self.sync_since.is_some_and(|t| self.now < t + self.sync_timeout)
+    }
+}
+
+fn default_tabs(cols: u16) -> Vec<bool> {
+    (0..cols).map(|i| i > 0 && i % 8 == 0).collect()
+}
+
+/// Kelp 的终端内核。
+pub struct Terminal {
+    id: u64,
+    /// 上次写快照时的序号（和 `RenderSnapshot::source` 对照）。
+    seq: u64,
+    parser: Parser,
+    st: State,
+}
+
+impl Terminal {
+    pub fn new(config: TermConfig) -> Terminal {
+        let GridSize { cols, rows, .. } = config.size;
+        let (cols, rows) = (cols.max(2), rows.max(1));
+        let mut parser = Parser::new();
+        // OSC 52 的 base64 比原文大 4/3，再留一点给前缀。
+        parser.set_osc_limit((config.clipboard.max_bytes / 3 * 4 + 64).max(crate::parser::DEFAULT_OSC_LIMIT));
+        Terminal {
+            id: kelp_core::new_terminal_id(),
+            seq: 0,
+            parser,
+            st: State {
+                cols,
+                rows,
+                primary: Screen::new(cols, rows, config.scrollback_bytes),
+                alt: Screen::new(cols, rows, 0),
+                alt_active: false,
+                modes: ModeSet::default(),
+                top: 0,
+                bottom: rows - 1,
+                tabs: default_tabs(cols),
+                replies: Vec::new(),
+                events: Vec::new(),
+                palette: config.palette.clone(),
+                default_palette: config.palette,
+                title: String::new(),
+                icon_title: String::new(),
+                cwd: None,
+                identity: config.identity,
+                cursor_shape: CursorShape::Block,
+                cursor_blink: false,
+                full_damage: true,
+                sync_since: None,
+                sync_timeout: config.sync_timeout,
+                now: Instant::now(),
+                viewport_offset: 0,
+                scrollback_bytes: config.scrollback_bytes,
+                preceding: None,
+            },
+        }
+    }
+
+    /// 光标的完整状态，差分测试用（快照里没有 pending wrap）。
+    pub fn cursor_state(&self) -> (u16, u16, bool) {
+        let c = &self.st.screen().cursor;
+        (c.x, c.y, c.pending_wrap)
+    }
+
+    /// scrollback 行数（当前屏幕）。
+    pub fn history(&self) -> usize {
+        if self.st.alt_active { 0 } else { self.st.primary.pages.history() }
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.st.alt_active
+    }
+
+    pub fn cursor_visible(&self) -> bool {
+        self.st.modes.get(Mode::CursorVisible)
+    }
+}
+
+impl TerminalCore for Terminal {
+    fn advance(&mut self, bytes: &[u8], now: Instant) {
+        self.st.now = now;
+        if bytes.is_empty() {
+            return;
+        }
+        let was_held = self.st.sync_active();
+        self.parser.advance(&mut self.st, bytes);
+        if !self.st.sync_active() || !was_held {
+            self.st.events.push(TermEvent::Damage);
+        }
+    }
+
+    fn take_replies(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.st.replies);
+    }
+
+    fn drain_events(&mut self, out: &mut Vec<TermEvent>) {
+        out.append(&mut self.st.events);
+    }
+
+    fn tick(&mut self, now: Instant) -> Option<Instant> {
+        self.st.now = now;
+        let since = self.st.sync_since?;
+        let deadline = since + self.st.sync_timeout;
+        if now >= deadline {
+            self.st.sync_since = None;
+            self.st.modes.set(Mode::SyncOutput, false);
+            self.st.events.push(TermEvent::Damage);
+            None
+        } else {
+            Some(deadline)
+        }
+    }
+
+    fn on_child_exit(&mut self) {
+        // M2：OSC 7501 记录和 kitty 键盘栈的兜底清理。
+    }
+
+    fn resize(&mut self, size: GridSize) {
+        let (cols, rows) = (size.cols.max(2), size.rows.max(1));
+        if (cols, rows) == (self.st.cols, self.st.rows) {
+            return;
+        }
+        let st = &mut self.st;
+        for screen in [&mut st.primary, &mut st.alt] {
+            let shift = screen.pages.resize(cols, rows, screen.cursor.y);
+            let c = &mut screen.cursor;
+            c.y = (c.y as i32 + shift).clamp(0, rows as i32 - 1) as u16;
+            c.x = c.x.min(cols - 1);
+            c.pending_wrap = false;
+            if let Some(saved) = &mut screen.saved {
+                saved.cursor.x = saved.cursor.x.min(cols - 1);
+                saved.cursor.y = saved.cursor.y.min(rows - 1);
+            }
+            screen.scrolled = 0;
+            screen.pen_changed();
+        }
+        st.cols = cols;
+        st.rows = rows;
+        st.top = 0;
+        st.bottom = rows - 1;
+        st.tabs = default_tabs(cols);
+        st.viewport_offset = 0;
+        st.full_damage = true;
+        st.events.push(TermEvent::Damage);
+    }
+
+    fn snapshot(&mut self, snap: &mut RenderSnapshot) {
+        self.write_snapshot(snap);
+    }
+
+    fn encode_key(&self, event: &KeyEvent, out: &mut Vec<u8>) -> bool {
+        // M2 做完整的 legacy 和 kitty 键盘编码。这里只够联调时敲命令。
+        use kelp_core::{Key, KeyState, Modifiers};
+        if event.state == KeyState::Release {
+            return false;
+        }
+        let app_cursor = self.st.modes.get(Mode::CursorKeys);
+        let arrow = |c: u8, out: &mut Vec<u8>| {
+            out.extend_from_slice(if app_cursor { b"\x1bO" } else { b"\x1b[" });
+            out.push(c);
+        };
+        match event.logical {
+            Key::Named(NamedKey::Enter) => out.push(b'\r'),
+            Key::Named(NamedKey::Backspace) => out.push(0x7f),
+            Key::Named(NamedKey::Tab) => out.push(b'\t'),
+            Key::Named(NamedKey::Escape) => out.push(0x1b),
+            Key::Named(NamedKey::ArrowUp) => arrow(b'A', out),
+            Key::Named(NamedKey::ArrowDown) => arrow(b'B', out),
+            Key::Named(NamedKey::ArrowRight) => arrow(b'C', out),
+            Key::Named(NamedKey::ArrowLeft) => arrow(b'D', out),
+            Key::Char(c) if event.mods.contains(Modifiers::CTRL) && c.is_ascii_alphabetic() => {
+                out.push(c.to_ascii_lowercase() as u8 - b'a' + 1)
+            }
+            _ => match &event.text {
+                Some(t) if !t.is_empty() => out.extend_from_slice(t.as_bytes()),
+                _ => return false,
+            },
+        }
+        true
+    }
+
+    fn encode_text(&self, text: &str, out: &mut Vec<u8>) -> bool {
+        out.extend_from_slice(text.as_bytes());
+        !text.is_empty()
+    }
+
+    fn encode_mouse(&self, _event: &MouseEvent, _out: &mut Vec<u8>) -> bool {
+        false // M2
+    }
+
+    fn encode_focus(&self, focused: bool, out: &mut Vec<u8>) -> bool {
+        if !self.st.modes.get(Mode::FocusEvents) {
+            return false;
+        }
+        out.extend_from_slice(if focused { b"\x1b[I" } else { b"\x1b[O" });
+        true
+    }
+
+    fn encode_paste(&self, text: &str, out: &mut Vec<u8>) {
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        if self.st.modes.get(Mode::BracketedPaste) {
+            out.extend_from_slice(b"\x1b[200~");
+            out.extend_from_slice(text.replace("\x1b[201~", "").as_bytes());
+            out.extend_from_slice(b"\x1b[201~");
+        } else {
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
+
+    fn scroll_viewport(&mut self, scroll: ViewportScroll) {
+        let history = self.history();
+        let rows = self.st.rows as i64;
+        let cur = self.st.viewport_offset as i64;
+        let next = match scroll {
+            ViewportScroll::Lines(n) => cur + n as i64,
+            ViewportScroll::Pages(n) => cur + n as i64 * rows,
+            ViewportScroll::Top => history as i64,
+            ViewportScroll::Bottom => 0,
+            // M2：跳到 OSC 133 提示符。
+            ViewportScroll::PrevPrompt | ViewportScroll::NextPrompt => cur,
+        }
+        .clamp(0, history as i64) as usize;
+        if next != self.st.viewport_offset {
+            self.st.viewport_offset = next;
+            self.st.full_damage = true;
+            self.st.events.push(TermEvent::Damage);
+        }
+    }
+
+    fn select(&mut self, _op: SelectOp) {
+        // M2
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        None // M2
+    }
+
+    fn hit_test(&self, _point: ViewPoint) -> HitInfo {
+        HitInfo::default() // M2
+    }
+
+    fn reply_clipboard(&mut self, _kind: ClipboardKind, _data: &[u8]) {
+        // M2
+    }
+
+    fn set_palette(&mut self, palette: &Palette) {
+        self.st.default_palette = palette.clone();
+        self.st.palette = palette.clone();
+        self.st.full_damage = true;
+        self.st.events.push(TermEvent::Damage);
+    }
+
+    fn modes(&self) -> Modes {
+        let m = self.st.modes;
+        Modes {
+            mouse: if m.get(Mode::MouseMotion) {
+                MouseTracking::Motion
+            } else if m.get(Mode::MouseDrag) {
+                MouseTracking::Drag
+            } else if m.get(Mode::MouseClick) || m.get(Mode::MouseX10) {
+                MouseTracking::Click
+            } else {
+                MouseTracking::Off
+            },
+            bracketed_paste: m.get(Mode::BracketedPaste),
+            focus_reporting: m.get(Mode::FocusEvents),
+            alt_screen: self.st.alt_active,
+            alternate_scroll: m.get(Mode::AltScroll),
+            kitty_keyboard: 0, // M2
+        }
+    }
+
+    fn program_status(&self) -> &[ProgramStatus] {
+        &[] // M2
+    }
+
+    fn cwd(&self) -> Option<&str> {
+        self.st.cwd.as_deref()
+    }
+
+    fn title(&self) -> &str {
+        &self.st.title
+    }
+}
