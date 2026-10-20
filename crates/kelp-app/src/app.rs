@@ -402,7 +402,7 @@ impl App {
         // 先显示再读标题栏几何：显示前读到的可能还是旧的（之后有变化由
         // `relayout_if_changed` 兜底）。
         window.set_visible(true);
-        let chrome_input = chrome_input(&window, renderer.window_rect(), &self.config.window);
+        let chrome_input = chrome_input(&window, &renderer, &self.config.window);
         let chrome = chrome::layout(&chrome_input);
         let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
@@ -1553,7 +1553,7 @@ impl App {
     /// 窗口尺寸、全屏状态或 scale 变了：重读标题栏几何，重算各区域，tab 栏要重建。
     fn relayout(&mut self) {
         if let Some(w) = &mut self.window {
-            w.chrome_input = chrome_input(&w.window, w.renderer.window_rect(), &self.config.window);
+            w.chrome_input = chrome_input(&w.window, &w.renderer, &self.config.window);
             w.chrome = chrome::layout(&w.chrome_input);
             w.resized_at = Instant::now();
             w.tab_bar = None;
@@ -1566,7 +1566,7 @@ impl App {
         let Some(w) = &mut self.window else { return };
         let input = chrome::settled_input(
             &w.chrome_input,
-            chrome_input(&w.window, w.renderer.window_rect(), &self.config.window),
+            chrome_input(&w.window, &w.renderer, &self.config.window),
             w.resized_at.elapsed(),
         );
         w.chrome_input = input;
@@ -2543,9 +2543,14 @@ fn closes_exited_tab(key: &Key, mods: ModifiersState) -> bool {
     )
 }
 
-/// 读标题栏几何，拼出 [`chrome::layout`] 的输入。第一版只有顶部 tab 栏。
-fn chrome_input(window: &Window, window_rect: Rect, config: &WindowConfig) -> ChromeInput {
+/// 读标题栏几何，拼出 [`chrome::layout`] 的输入。网格的最小宽度按现在的格子宽度算，
+/// 换字体、字号之后 `relayout_if_changed` 会跟着重排。
+fn chrome_input(window: &Window, renderer: &Renderer, config: &WindowConfig) -> ChromeInput {
     let (titlebar_height, buttons, fullscreen) = titlebar(window);
+    let window_rect = renderer.window_rect();
+    let scale = window.scale_factor() as f32;
+    let cell_w = f32::from(renderer.cell_metrics().cell_w) / scale;
+    let padding = RenderConfig::default().padding;
     ChromeInput {
         width: window_rect.w,
         height: window_rect.h,
@@ -2554,6 +2559,7 @@ fn chrome_input(window: &Window, window_rect: Rect, config: &WindowConfig) -> Ch
         fullscreen,
         buttons,
         sidebar_width: config.sidebar_width,
+        min_grid_width: chrome::MIN_GRID_COLUMNS * cell_w + 2.0 * padding,
         title_strip: true,
     }
 }
@@ -2922,6 +2928,7 @@ mod tests {
             fullscreen: false,
             buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
             sidebar_width: chrome::DEFAULT_SIDEBAR,
+            min_grid_width: 0.0,
             title_strip: true,
         });
         assert_eq!((chrome.grid.y, chrome.grid.h), (32.0, 568.0));

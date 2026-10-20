@@ -800,6 +800,7 @@ mod tests {
             fullscreen: false,
             buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
             sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
+            min_grid_width: 0.0,
             title_strip: true,
         })
     }
