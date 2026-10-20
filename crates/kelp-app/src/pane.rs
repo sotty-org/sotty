@@ -294,6 +294,40 @@ impl Pane {
         redraw
     }
 
+    /// 全选：当前屏幕加上它的全部 scrollback（alt screen 只有屏幕本身），按整行选。
+    ///
+    /// 不需要内核新接口：在同一次加锁里把视口滚到顶、从第一行开始整行选区，滚到底、把选区
+    /// 扩到最后一行，再把视口滚回原来的位置。内核按内容记选区的位置，视口怎么滚都不影响它；
+    /// 一次锁里做完，界面上看不到视口跳动。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Edit 菜单的 Select all（kelp-22）接上后调用")
+    )]
+    pub fn select_all(&mut self) {
+        use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
+        let rows = self.size.rows.max(1);
+        let mut core = self.core.lock();
+        core.snapshot(&mut self.snapshot);
+        let offset = self.snapshot.viewport.display_offset;
+        core.scroll_viewport(ViewportScroll::Top);
+        core.select(SelectOp::Start {
+            point: ViewPoint { row: 0, col: 0 },
+            kind: SelectionKind::Line,
+        });
+        core.scroll_viewport(ViewportScroll::Bottom);
+        core.select(SelectOp::Update {
+            point: ViewPoint {
+                row: rows - 1,
+                col: 0,
+            },
+        });
+        if offset > 0 {
+            core.scroll_viewport(ViewportScroll::Lines(
+                i32::try_from(offset).unwrap_or(i32::MAX),
+            ));
+        }
+    }
+
     /// 上次画出来的快照里有没有选区（Shift+点击扩展选区时用，不用为它锁内核）。
     pub fn has_selection(&self) -> bool {
         self.snapshot.selection.is_some()
@@ -1277,6 +1311,50 @@ mod tests {
         let g = crate::scrollbar::geometry(area, snap.viewport, snap.rows_count, false)
             .expect("scrollbar with history");
         assert_eq!(g.thumb.y, g.track.y);
+    }
+
+    /// 全选拿到屏幕加全部 scrollback，视口回到原来的位置。
+    #[test]
+    fn select_all_covers_the_scrollback_and_keeps_the_viewport() {
+        on_each_backend(|_, make| select_all_on(make));
+    }
+
+    fn select_all_on(make: MakeCore) {
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let script = "i=0; while [ $i -lt 100 ]; do echo line$i; i=$((i+1)); done";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let mut pane = Pane::spawn(make(&config), SIZE, options, gate, listener).unwrap();
+        wait_exit(&notes);
+        // 先往上翻一点，全选之后视口要回到这里。
+        pane.core()
+            .lock()
+            .scroll_viewport(kelp_core::ViewportScroll::Lines(10));
+        pane.select_all();
+        let text = pane.core().lock().selection_text().expect("a selection");
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(lines.first(), Some(&"line0"), "{text:?}");
+        assert_eq!(lines.last(), Some(&"line99"), "{text:?}");
+        assert_eq!(lines.len(), 100, "{text:?}");
+        assert_eq!(pane.refresh_snapshot().viewport.display_offset, 10);
     }
 
     /// 端到端：alt screen 没有 scrollback，滚动条不显示（vim、htop 里）。

@@ -185,6 +185,40 @@ fn slow_client_does_not_block_other_reports() {
     panic!("the report was only handled after the slow connection was cut off, 5 times");
 }
 
+/// 每 300 ms 发一个字节、20 s 才发完的客户端：每次读都很快有数据，按单次读计时的超时永远
+/// 触发不了。连接的总期限（从 accept 起算）要照样把它切掉：读到 EOF 的时刻远早于它发完。
+/// 上限放得宽（期限 + 10 s），只区分"到期切断"和"一直不切"，负载高时晚一点不算错。
+#[test]
+fn a_dripping_client_is_cut_off_by_the_total_deadline() {
+    use std::io::Read;
+    let tmp = tempfile::tempdir().unwrap();
+    let (handle, _rx) = start(tmp.path());
+    let mut reader = UnixStream::connect(handle.path()).unwrap();
+    let mut writer = reader.try_clone().unwrap();
+    let drip = std::thread::spawn(move || {
+        for _ in 0..66 {
+            if writer.write_all(b" ").is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
+    let limit = kelp_ipc::CONNECTION_DEADLINE + Duration::from_secs(10);
+    reader.set_read_timeout(Some(limit)).unwrap();
+    let started = std::time::Instant::now();
+    let n = reader
+        .read(&mut [0u8; 16])
+        .expect("the server never cut the dripping connection off");
+    assert_eq!(n, 0);
+    let took = started.elapsed();
+    assert!(
+        took >= kelp_ipc::CONNECTION_DEADLINE - Duration::from_millis(200),
+        "{took:?}"
+    );
+    drop(reader);
+    drip.join().unwrap();
+}
+
 #[test]
 fn slow_client_is_cut_off_at_the_connection_deadline() {
     use std::io::Read;
