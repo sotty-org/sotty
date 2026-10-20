@@ -2,10 +2,21 @@
 # 打包 Kelp.app：release 构建的 app 和 `kelp` 命令行、Info.plist、占位图标、shell integration 脚本、
 # 第三方许可全文。
 # 只做 ad-hoc 签名（不用证书、不公证），只打本机架构。
-# 用法：scripts/package-macos.sh [输出目录]，默认 target/release/bundle
+# 用法：scripts/package-macos.sh [输出目录]，默认 <target 目录>/release/bundle。相对路径按调用时的
+# 当前目录算。
 set -eu
+set -o pipefail
+out=${1:-}
+case $out in
+    "" | /*) ;;
+    *) out="$PWD/$out" ;;
+esac
 cd "$(dirname "$0")/.."
-out=${1:-target/release/bundle}
+# CARGO_TARGET_DIR、.cargo/config.toml 都可能改 target 目录，以 cargo 自己说的为准。
+target=$(cargo metadata --format-version 1 --no-deps |
+    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+[ -n "$target" ] || { echo "cargo metadata did not report a target directory" >&2; exit 1; }
+out=${out:-$target/release/bundle}
 app="$out/Kelp.app"
 
 # 最低支持的系统（用户定的）。编译时的 deployment target 和 Info.plist 用同一个值；只在这里设，
@@ -19,13 +30,18 @@ MACOSX_DEPLOYMENT_TARGET=$min_macos cargo build --release -p kelp-app -p kelp-cl
 version=$(cargo pkgid -p kelp-app | sed 's/.*[#@]//')
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# 先在输出目录旁边组装、签名、校验，全部成功才换掉旧的 Kelp.app：中途失败时旧的还在，也不留
+# 半个包。和输出目录在同一个卷上，最后的 mv 只是改名。
+mkdir -p "$out"
+stage=$(mktemp -d "$out/.Kelp.app.XXXXXX")
+trap 'rm -rf "$tmp" "$stage"' EXIT
+final=$app
+app="$stage/Kelp.app"
 
-rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 # 两个可执行文件放在一起：用户自己配的 agent hook 调 `kelp`，要能在 app 里找到它。
-cp target/release/kelp-app "$app/Contents/MacOS/kelp-app"
-cp target/release/kelp "$app/Contents/MacOS/kelp"
+cp "$target/release/kelp-app" "$app/Contents/MacOS/kelp-app"
+cp "$target/release/kelp" "$app/Contents/MacOS/kelp"
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -89,6 +105,9 @@ codesign --force --sign - --identifier com.hjdmlabs.kelp.cli "$app/Contents/MacO
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 
+rm -rf "$final"
+mv "$app" "$final"
+app=$final
 # Finder 和 Dock 按修改时间刷新图标缓存。
 touch "$app"
 echo "wrote $app ($version)"

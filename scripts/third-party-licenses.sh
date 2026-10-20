@@ -1,9 +1,20 @@
 #!/bin/sh
 # 生成发布包附带的第三方许可：crate 依赖由 cargo-about 收集，vendor 或移植进来的代码在下面的列表里手动登记。
-# 用法：scripts/third-party-licenses.sh [输出文件]，默认 target/THIRD_PARTY_LICENSES.html
+# 用法：scripts/third-party-licenses.sh [输出文件]，默认 <target 目录>/THIRD_PARTY_LICENSES.html。
+# 相对路径按调用时的当前目录算。
 set -eu
+set -o pipefail
+out=${1:-}
+case $out in
+    "" | /*) ;;
+    *) out="$PWD/$out" ;;
+esac
 cd "$(dirname "$0")/.."
-out=${1:-target/THIRD_PARTY_LICENSES.html}
+# CARGO_TARGET_DIR、.cargo/config.toml 都可能改 target 目录，以 cargo 自己说的为准。
+target=$(cargo metadata --format-version 1 --no-deps |
+    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+[ -n "$target" ] || { echo "cargo metadata did not report a target directory" >&2; exit 1; }
+out=${out:-$target/THIRD_PARTY_LICENSES.html}
 
 # 每行：组件名|用在哪里|许可全文路径。新增 vendor 或移植代码时必须在这里登记（见 AGENTS.md「许可」）。
 vendored='
@@ -27,7 +38,9 @@ VS Code shell integration scripts (commit 74481a3, zsh)|kelp-app|crates/kelp-app
 '
 
 tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
+# 先写到旁边的临时文件，全部成功才换上：中途失败不留下半份许可。
+partial="$out.partial.$$"
+trap 'rm -f "$tmp" "$partial"' EXIT
 cargo about generate about.hbs -o "$tmp"
 
 escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' "$1"; }
@@ -44,5 +57,6 @@ escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' "$1"; }
     done
     echo '</body>'
     echo '</html>'
-} > "$out"
+} > "$partial"
+mv "$partial" "$out"
 echo "wrote $out"
