@@ -880,17 +880,17 @@ mod tests {
 
         let busy = spawn("set -m; sleep 5; true");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let name = loop {
-            if let Some(name) = busy.pane.running_process() {
-                break name;
-            }
+        // 子 shell fork 之后、exec sleep 之前，前台进程的名字还是 sh：等到名字变成 sleep，
+        // 不能拿到第一个名字就停（全量并行跑时失败过，拿到的是 "sh"）。
+        let mut last = None;
+        while last.as_deref() != Some("sleep") {
             assert!(
                 std::time::Instant::now() < deadline,
-                "sleep never took the foreground"
+                "sleep never took the foreground (last seen: {last:?})"
             );
             std::thread::sleep(Duration::from_millis(20));
-        };
-        assert_eq!(name, "sleep");
+            last = busy.pane.running_process();
+        }
     }
 
     /// 复查发现的阻塞：macOS 默认 shell 由 login 启动，pane 的子进程是 login。空闲的 zsh 之前
@@ -963,9 +963,10 @@ mod tests {
         wait_for(
             "sleep to take the foreground",
             Duration::from_secs(15),
-            &|| pane.is_running(),
+            // 同上：fork 之后、exec 之前名字还是 zsh，等到是 sleep 为止。
+            &|| pane.running_process().as_deref() == Some("sleep"),
         );
-        assert_eq!(pane.running_process().as_deref(), Some("sleep"));
+        assert!(pane.is_running());
     }
 
     #[test]
@@ -1005,10 +1006,14 @@ mod tests {
                 })
             });
             if let Err(panic) = run {
-                failures.push(format!(
-                    "{name}: {}",
-                    crate::test_util::panic_message(&*panic)
-                ));
+                // 超时消息本身已经以后端名开头（with_deadline 的 label），不再重复。
+                let message = crate::test_util::panic_message(&*panic);
+                let prefix = format!("{name}: ");
+                failures.push(if message.starts_with(&prefix) {
+                    message
+                } else {
+                    format!("{prefix}{message}")
+                });
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));

@@ -2462,7 +2462,15 @@ impl ApplicationHandler<UserEvent> for App {
                 // 的 apply_pending_grid 让内核先 reflow、子进程收到新尺寸（行列数没变时
                 // Pane::resize 什么也不发），同时取走待处理的网格，about_to_wait 不会再为它
                 // 重画一次。这里也不调 grid_changed，免得再请求一帧。
-                self.render();
+                // 窗口被遮挡时不画（redraw() 也这样判断）：这时 acquire 可能一直等到超时
+                // （每次约 1 s），只让内核 reflow、子进程拿到新尺寸。
+                // TODO: tab 很多、scrollback 很大时拖动可能卡：可以只同步 resize 活动 pane，
+                // 后台 pane 留到 about_to_wait。
+                if self.window.as_ref().is_some_and(|w| w.occluded) {
+                    self.apply_pending_grid();
+                } else {
+                    self.render();
+                }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 info!("scale factor changed to {scale_factor}");

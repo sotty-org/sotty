@@ -353,7 +353,12 @@ cols = max(content.w / cell_w, 2)，rows = max(content.h / cell_h, 1)
 
 ### 4.4.2 图片的限制
 
-- app 目前没有调用 `TerminalCore::set_image_policy`，各个内核用 `kelp_core::ImagePolicy::default()`：开启图片；不允许从文件（`t=f`）和共享内存（`t=s`）读图；每个终端的图片总共最多 320 MiB，和 kitty 的默认配额一样；单张图片的宽高最多 8192 像素。
+- app 目前没有调用 `TerminalCore::set_image_policy`，kelp-vt 用的是 `kelp_core::ImagePolicy::default()`：
+  - 开启图片；
+  - 不读本地文件（`allow_file` 关着，`t=f` 和 `t=t` 临时文件都挡住），也不读共享内存（`t=s`）；
+  - 每个终端的图片数据总共最多 320 MiB。数值取自 kitty，但 kitty 文档写的是"320MB per buffer"（按 buffer 算），口径不完全一样；
+  - 单张图片的宽、高最多 8192 像素。
+- alacritty 后端不支持图片（`set_image_policy` 是默认的空实现），只作对照用。
 - 以后加配置项时，在创建 pane 时和配置重载时调用 `set_image_policy` 接上。
 
 ### 4.5 数据结构

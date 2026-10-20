@@ -17,9 +17,13 @@ pub fn with_deadline<T: Send + 'static>(
     body: impl FnOnce() -> T + Send + 'static,
 ) -> T {
     let (tx, rx) = mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let _ = tx.send(body());
-    });
+    // 线程名就是 label：卡住时在 sample、lldb 里一眼能认出是哪个。
+    let handle = std::thread::Builder::new()
+        .name(label.to_owned())
+        .spawn(move || {
+            let _ = tx.send(body());
+        })
+        .expect("spawn the test thread");
     match rx.recv_timeout(limit) {
         Ok(value) => value,
         Err(RecvTimeoutError::Disconnected) => match handle.join() {
