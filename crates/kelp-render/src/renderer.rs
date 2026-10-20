@@ -456,6 +456,8 @@ impl Renderer {
     /// 下一次需要重画的时间（UI 动画）。窗口被遮挡、或者没有动画时为 None。
     ///
     /// 已经过去的时间也返回 None：否则 app 的 `WaitUntil` 每次立刻到期，CPU 空转（tab 栏审查）。
+    /// 所以 app 收到 `StartCause::ResumeTimeReached` 时必须直接 `request_redraw`，
+    /// 不要在 `about_to_wait` 里再判断 deadline 到没到（到点后这里已经是 None，spinner 会停住）。
     pub fn next_wakeup(&self) -> Option<Instant> {
         if self.occluded || self.hidden {
             return None;

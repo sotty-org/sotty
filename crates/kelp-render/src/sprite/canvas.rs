@@ -43,6 +43,10 @@ impl Canvas {
             clamp(y0, self.pad_y, self.rows()),
             clamp(y1, self.pad_y, self.rows()),
         );
+        // 空区间（比如 1 像素宽的格子算出来 x1 < x0）直接返回，否则切片越界
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
         for y in y0..y1 {
             let row = (y * self.stride) as usize;
             self.pixels[row + x0 as usize..row + x1 as usize].fill(value);
@@ -94,6 +98,9 @@ impl Canvas {
 
     /// 左右翻转整张画布（以 cell 中线为轴）
     pub fn flip_horizontal(&mut self) {
+        if self.stride == 0 {
+            return;
+        }
         for row in self.pixels.chunks_exact_mut(self.stride as usize) {
             row.reverse();
         }
@@ -149,6 +156,15 @@ mod tests {
         let out = c.finish();
         assert_eq!(out.offset, [-1, -1]);
         assert_eq!(out.width, 10);
+    }
+
+    #[test]
+    fn inverted_box_is_ignored() {
+        // 复查 #2：1 像素宽的格子会算出 x1 < x0，之前切片越界 panic
+        let mut c = Canvas::new(1, 2);
+        c.fill_box(1, 0, 0, 2, 255);
+        c.fill_box(0, 2, 1, 1, 255);
+        assert!(c.finish().is_empty());
     }
 
     #[test]

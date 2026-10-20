@@ -421,3 +421,33 @@ impl Scene {
         n
     }
 }
+
+/// 复查 #1：别的行有 damage 时，预编辑的插入点和候选窗位置不能跳回终端光标
+#[test]
+fn preedit_caret_stays_when_other_rows_change() {
+    use kelp_render::Preedit;
+    let mut s = scene();
+    s.feed("$ ");
+    s.frame();
+    s.pane.set_preedit(Some(Preedit {
+        text: "zhongwen".into(),
+        cursor: Some((8, 8)),
+    }));
+    s.frame();
+    let before = s.renderer.ime_cursor_area(&s.pane);
+    // 只让第 3 行变化（光标先移过去写字再回来，模拟 spinner 行刷新）
+    s.feed("\x1b7\x1b[4;1H|spinner|\x1b8");
+    let (w, px) = s.frame();
+    let after = s.renderer.ime_cursor_area(&s.pane);
+    assert_eq!(before, after, "候选窗位置跳了");
+    // 插入点竖线仍在预编辑末尾（第 10 列左边缘）
+    let pad = (PAD * 2.0) as u32;
+    let x = pad + 10 * s.m.cell_w as u32;
+    let y = pad + s.m.cell_h as u32 / 2;
+    let i = ((y * w + x) * 4) as usize;
+    assert_eq!(
+        Rgb::new(px[i], px[i + 1], px[i + 2]),
+        Palette::xterm().fg,
+        "插入点竖线不在预编辑末尾"
+    );
+}

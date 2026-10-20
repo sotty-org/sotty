@@ -305,8 +305,12 @@ impl PaneView {
             }
             mark(&mut self.dirty, cursor.cursor.point.row as usize);
         }
-        let c = cursor.cursor;
-        self.ime_cell = (c.point.row, c.point.col, if c.wide { 2 } else { 1 });
+        // 有预编辑时 ime_cell 是上次合成出来的插入点，只在光标所在行重建时更新；这里不能重置成终端光标，
+        // 否则别的行有 damage（比如 Claude Code 的 spinner 行在刷新）时候选窗和插入点会跳回去
+        if self.preedit.is_none() {
+            let c = cursor.cursor;
+            self.ime_cell = (c.point.row, c.point.col, if c.wide { 2 } else { 1 });
+        }
         if self.selection != snap.selection {
             for r in span_rows(self.selection.as_ref()).chain(span_rows(snap.selection.as_ref())) {
                 mark(&mut self.dirty, r);

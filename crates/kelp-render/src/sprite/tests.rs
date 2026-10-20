@@ -192,3 +192,29 @@ fn placeholder_is_faint() {
     assert!(out.pixels.iter().all(|&p| p == 0x33));
     assert!(out.width > metrics().cell_w, "两格宽的占位块");
 }
+
+/// 复查 #2：极小的格子（set_font_size(2.0)、1x 屏）下所有 sprite 都不能 panic
+#[test]
+fn tiny_cells_do_not_panic() {
+    for (adv, asc, desc) in [(1.0, 1.5, 0.5), (0.4, 0.6, 0.3), (2.2, 3.0, 1.0)] {
+        let m = CellMetrics::from_font(2.0, adv, asc, desc, 0.0, 0.3, 0.2, 1.0);
+        for cp in (0x2500u32..=0x259f)
+            .chain(0x2800..=0x28ff)
+            .chain(0xe0b0..=0xe0bf)
+        {
+            for span in [1, 2] {
+                draw_char(char::from_u32(cp).unwrap(), span, &m);
+            }
+        }
+        for s in [
+            UnderlineStyle::Single,
+            UnderlineStyle::Double,
+            UnderlineStyle::Curly,
+            UnderlineStyle::Dotted,
+            UnderlineStyle::Dashed,
+        ] {
+            draw_special(Special::Underline(s), 1, &m);
+        }
+        draw_special(Special::Placeholder, 1, &m);
+    }
+}

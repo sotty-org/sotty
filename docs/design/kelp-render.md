@@ -472,7 +472,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 ```
 
 - 坐标一律用逻辑像素，渲染器负责乘 scale。**rect 的四条边都对齐到物理像素**（四舍五入），所以相邻的 rect 不会出现缝或重叠；要精确 1 物理像素的线用 `hairline`（kelp-aa 的要求：2x 屏上 0.5 逻辑像素靠对齐规则不可靠）。
-- **动画区**：转圈这类随时间变化的元素放进 `ui.animated()`。app 只放一次，不用每帧重建；渲染器按时钟算相位，只重建这个子列表，tab 栏其余部分复用 GPU 数据。spinner 按 8 fps 推进（与 kelp-app.md §6.4 一致），`renderer.next_wakeup()` 返回下一次需要重画的时间，app 用 `ControlFlow::WaitUntil` 等它。窗口被遮挡、或者动画区为空时返回 None（app 只在 working 时放 spinner，空闲时不会每秒被唤醒 8 次）。为了让 golden 测试结果确定，时钟可以由调用方传入：`renderer.begin_frame_at(now)`。
+- **动画区**：转圈这类随时间变化的元素放进 `ui.animated()`。app 只放一次，不用每帧重建；渲染器按时钟算相位，只重建这个子列表，tab 栏其余部分复用 GPU 数据。spinner 按 8 fps 推进（与 kelp-app.md §6.4 一致），`renderer.next_wakeup()` 返回下一次需要重画的时间，app 用 `ControlFlow::WaitUntil` 等它。窗口被遮挡、或者动画区为空时返回 None（app 只在 working 时放 spinner，空闲时不会每秒被唤醒 8 次）。**契约**：deadline 一到就变成 None（已经过去的时间不交给 `WaitUntil`，否则会空转），所以 app 收到 `StartCause::ResumeTimeReached` 时必须 `request_redraw`，不能在 `about_to_wait` 里再去看"deadline 到没到"，否则 spinner 会停住。窗口被遮挡时 app 调用 `renderer.set_occluded(true)`。为了让 golden 测试结果确定，时钟可以由调用方传入：`renderer.begin_frame_at(now)`。
 - **文字测量**：`renderer.measure_text(text, &style, layout) -> TextMetrics { width, ascent, descent, truncated }`，不需要 Frame，可以随时调用。带 `max_width` 和 `Ellipsis` 时返回截断后实际画出的宽度，app 据此放关闭按钮、算点击区域（命中测试归 app）。`ui.text(...)` 也返回同样的 `TextMetrics`。
 - **字体**：第一版只有 `UiFont::System`（系统 UI 字体）和 `UiFont::Mono`（网格字体）。用 CoreText `CTLine` 排版，回退由 CoreText 处理。硬性要求：tab 标题里的中文目录名、Claude 设进标题的 `✳` 和盲文 spinner（U+2800 段）都要正确显示，要有离屏 golden 测试。
 - **agent 状态的标记**由 app 用图元组合（对应关系在 kelp-app.md §6.4），渲染器只提供图元。最终视觉由用户定。No sparkles。
