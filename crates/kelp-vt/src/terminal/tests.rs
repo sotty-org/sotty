@@ -186,3 +186,43 @@ fn grapheme_cluster_length_is_capped() {
     );
     assert!(cluster.starts_with("a\u{301}"));
 }
+
+/// 回归（M1 审查阻塞问题 2）：大窗口里一页超过 65535 格，逐格真彩色会把 u16 的样式 id 用完。
+#[test]
+fn style_table_overflow_falls_back_instead_of_panicking() {
+    let mut t = Terminal::new(TermConfig {
+        size: GridSize {
+            cols: 400,
+            rows: 120,
+            cell_width_px: 9,
+            cell_height_px: 18,
+        },
+        ..config()
+    });
+    let mut input = String::new();
+    for i in 0u32..70_000 {
+        input.push_str(&format!(
+            "\x1b[38;2;{};{};{}mx",
+            i >> 16,
+            (i >> 8) & 255,
+            i & 255
+        ));
+    }
+    t.advance(input.as_bytes(), Instant::now());
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    // 不 panic；还装得下的格子保留颜色，装不下的退回默认样式。
+    let fgs: Vec<_> = snap
+        .rows
+        .iter()
+        .flat_map(|r| r.cells.iter().map(|c| c.fg))
+        .collect();
+    assert!(
+        fgs.iter()
+            .any(|c| matches!(c.kind(), kelp_core::ColorKind::Rgb(_)))
+    );
+    assert!(
+        fgs.iter().filter(|c| c.is_default()).count() > 400,
+        "最后写的那些退回了默认样式"
+    );
+}

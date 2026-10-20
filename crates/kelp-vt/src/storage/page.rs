@@ -57,6 +57,8 @@ pub(crate) struct Page {
     pub(crate) serial: u64,
     /// 样式表压缩后加一：之前拿到的样式 id 都不能再用。
     pub(crate) style_epoch: u32,
+    /// 样式表压缩后仍然装不下时，接下来这么多次登记失败直接退回默认样式，不再压缩。
+    style_backoff: u32,
     cols: u16,
     cap: u16,
     pub(crate) rows: Vec<Row>,
@@ -75,6 +77,7 @@ impl Page {
         Page {
             serial,
             style_epoch: 0,
+            style_backoff: 0,
             cols,
             cap,
             rows: Vec::with_capacity(cap as usize),
@@ -108,6 +111,7 @@ impl Page {
         self.graphemes.clear();
         self.styles.clear();
         self.style_epoch = 0;
+        self.style_backoff = 0;
         self.serial = serial;
     }
 
@@ -229,17 +233,28 @@ impl Page {
     /// 压缩本页；否则直接扩容。这样压缩的代价（扫一遍本页格子）总能摊到至少同样多次新登记上，
     /// 一页里样式很多、但都还在用的情况（比如每个词一种真彩色）不会反复压缩。
     /// 压缩会改变已有 id，`style_epoch` 随之加一。
+    ///
+    /// 大窗口的一页可以超过 65535 格（400×120 时约 99k 格），压缩之后仍然可能装不下
+    /// （比如逐格真彩色的图片）。这时退回默认样式（id 0）：丢颜色，不 panic。
+    /// 根本的办法是把样式 id 扩到 24 位，留到 M4。
     pub(crate) fn intern_style(&mut self, style: &super::Style) -> u16 {
         if let Some(id) = self.styles.intern(style) {
             return id;
+        }
+        // 上次压缩完仍然装不下：先直接退回默认样式，攒够一定次数再压缩，
+        // 否则每个新样式都会扫一遍整页（逐格真彩色时每个字符都是新样式）。
+        if self.style_backoff > 0 {
+            self.style_backoff -= 1;
+            return 0;
         }
         let written: usize = self.rows.iter().map(Row::len).sum();
         if self.styles.len() * 2 >= written || !self.styles.grow() {
             self.compact_styles();
         }
-        self.styles
-            .intern(style)
-            .expect("style table full after compaction")
+        self.styles.intern(style).unwrap_or_else(|| {
+            self.style_backoff = STYLE_BACKOFF;
+            0
+        })
     }
 
     /// 只保留本页格子还在用的样式。
@@ -317,6 +332,10 @@ impl Page {
         }
     }
 }
+
+/// 样式表满了以后，两次压缩之间至少隔这么多次登记失败（压缩一次要扫整页，这样摊下来
+/// 每次失败只多几十次操作）。
+const STYLE_BACKOFF: u32 = 4096;
 
 /// 一个 grapheme cluster 最多保留的码点数（含首码点）。最长的标准 emoji ZWJ 序列是 10 个码点。
 pub(crate) const MAX_GRAPHEME_CODEPOINTS: usize = 32;
