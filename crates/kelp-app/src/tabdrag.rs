@@ -4,7 +4,8 @@
 //!
 //! - 按下后移动不到 [`THRESHOLD`] 不算拖动：单击切换 tab 不受影响；
 //! - 拖动时被拖的 tab 跟着指针（只沿排列方向），其他 tab 立即让出位置；
-//! - 指针离开 tab 栏（竖排时是侧栏）时预览回到原位，这时松开就是取消。v1 不拆成新窗口。
+//! - 指针离开 tab 栏（竖排时是侧栏）时预览回到原位，这时松开就是取消。v1 不拆成新窗口；
+//! - 按 Esc（[`TabDrag::cancel`]）也是取消：tab 回到原位，直到松开都不再跟着指针。
 
 use kelp_render::ui::Rect;
 
@@ -21,6 +22,8 @@ pub struct TabDrag {
     /// 按下时指针到被拖 tab 起点（沿排列方向）的距离，拖动时保持不变。
     grab: f32,
     dragging: bool,
+    /// 按了 Esc：手势还没结束（鼠标还按着），但已经不算拖动。
+    cancelled: bool,
 }
 
 /// 松开时该做什么。
@@ -47,12 +50,17 @@ impl TabDrag {
             pointer: (x, y),
             grab: along(layout, x, y) - start,
             dragging: false,
+            cancelled: false,
         }
     }
 
-    /// 指针移动了。返回画面是否要变（已经在拖，或者这一下开始拖）。
+    /// 指针移动了。返回这次移动是不是归拖动管（已经在拖、这一下开始拖，或者拖动被取消了
+    /// 但鼠标还没松开），是的话 app 不再拿它更新悬停。
     pub fn moved(&mut self, x: f32, y: f32) -> bool {
         self.pointer = (x, y);
+        if self.cancelled {
+            return true;
+        }
         if !self.dragging {
             let (dx, dy) = (x - self.press.0, y - self.press.1);
             self.dragging = dx.hypot(dy) >= THRESHOLD;
@@ -66,7 +74,19 @@ impl TabDrag {
     }
 
     pub fn dragging(&self) -> bool {
-        self.dragging
+        self.dragging && !self.cancelled
+    }
+
+    /// 拖动被 Esc 取消了，鼠标可能还按着。
+    pub fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    /// 取消拖动（Esc）：tab 回到原位，松开时什么也不做。还没拖起来时不算数，返回 false。
+    pub fn cancel(&mut self) -> bool {
+        let was = self.dragging();
+        self.cancelled |= was;
+        was
     }
 
     pub fn from(&self) -> usize {
@@ -76,7 +96,7 @@ impl TabDrag {
     /// 现在松开的话，被拖的 tab 会落到哪个位置。指针在 tab 栏外面时是原位。
     pub fn target(&self, layout: &Layout) -> usize {
         let count = layout.tabs.len();
-        if !self.dragging || count == 0 || !contains(layout.bar, self.pointer) {
+        if !self.dragging() || count == 0 || !contains(layout.bar, self.pointer) {
             return self.from;
         }
         let first = &layout.tabs[0].tab;
@@ -90,7 +110,17 @@ impl TabDrag {
         slot.clamp(0.0, (count - 1) as f32) as usize
     }
 
+    /// 要标出来的落脚点：现在松开的话 tab 会落到的位置。落回原位也标，让用户知道松开不会动；
+    /// 没在拖、指针在 tab 栏外面（松开就是取消）时没有。
+    pub fn drop_slot(&self, layout: &Layout) -> Option<usize> {
+        let in_bar = contains(layout.bar, self.pointer);
+        (self.dragging() && self.from < layout.tabs.len() && in_bar).then(|| self.target(layout))
+    }
+
     pub fn release(&self, layout: &Layout) -> Release {
+        if self.cancelled {
+            return Release::Cancel;
+        }
         if !self.dragging {
             return Release::Click;
         }
@@ -110,7 +140,7 @@ impl TabDrag {
     pub fn arrange(&self, layout: &Layout) -> Layout {
         let mut out = layout.clone();
         let count = layout.tabs.len();
-        if !self.dragging || self.from >= count {
+        if !self.dragging() || self.from >= count {
             return out;
         }
         let to = self.target(layout);
@@ -273,6 +303,41 @@ mod tests {
         assert!(d.dragging());
         assert_eq!(d.target(&l4), 2, "pointer is over the third slot");
         assert_eq!(d.arrange(&l4).tabs[0], l4.tabs[0]);
+    }
+
+    #[test]
+    fn the_drop_slot_follows_the_target_and_hides_outside_the_bar() {
+        let l = row();
+        let mut d = TabDrag::press(&l, 1, 150.0, 16.0);
+        d.moved(152.0, 16.0);
+        assert_eq!(d.drop_slot(&l), None, "a click shows no slot");
+        d.moved(160.0, 16.0);
+        assert_eq!(d.drop_slot(&l), Some(1), "back where it was");
+        d.moved(310.0, 16.0);
+        assert_eq!(d.drop_slot(&l), Some(3));
+        d.moved(310.0, 200.0);
+        assert_eq!(d.drop_slot(&l), None, "outside the bar");
+        let c = column();
+        let mut d = TabDrag::press(&c, 0, 100.0, H + 10.0);
+        d.moved(100.0, H + 2.0 * tabbar::ROW_HEIGHT + 10.0);
+        assert_eq!(d.drop_slot(&c), Some(2));
+        d.moved(400.0, H + 2.0 * tabbar::ROW_HEIGHT + 10.0);
+        assert_eq!(d.drop_slot(&c), None, "off the sidebar");
+    }
+
+    #[test]
+    fn escape_cancels_until_the_button_is_released() {
+        let l = row();
+        let mut d = TabDrag::press(&l, 1, 150.0, 16.0);
+        assert!(!d.cancel(), "not dragging yet");
+        d.moved(310.0, 16.0);
+        assert!(d.cancel());
+        assert!(!d.dragging());
+        assert_eq!(d.drop_slot(&l), None);
+        assert_eq!(d.arrange(&l), l, "back to the original order");
+        assert!(d.moved(320.0, 16.0), "later moves still belong to the drag");
+        assert!(!d.dragging(), "and do not restart it");
+        assert_eq!(d.release(&l), Release::Cancel);
     }
 
     #[test]

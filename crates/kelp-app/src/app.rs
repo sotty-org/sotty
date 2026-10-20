@@ -1294,6 +1294,14 @@ impl App {
             }
             return;
         }
+        // 拖着 tab 时按 Esc：取消拖动，tab 回到原位。这次按键不交给终端。
+        if event.logical_key == Key::Named(NamedKey::Escape)
+            && let Some((drag, _)) = &mut self.tab_drag
+            && drag.cancel()
+        {
+            self.redraw();
+            return;
+        }
         match commands::dispatch(
             Platform::current(),
             &event.logical_key,
@@ -1528,7 +1536,17 @@ impl App {
             active: self.tabs.active_index(),
             hovered: self.window.as_ref().and_then(|w| w.tab_hover),
             dragging: self.dragged_tab(),
+            drop_slot: self.tab_drop_slot(),
         }
+    }
+
+    /// 拖动中松手会落到的那一格（没让位时的位置）。
+    fn tab_drop_slot(&self) -> Option<Rect> {
+        let w = self.window.as_ref()?;
+        let drag = self.current_tab_drag()?;
+        let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
+        let slot = drag.drop_slot(&layout)?;
+        layout.tabs.get(slot).map(|t| t.tab)
     }
 
     /// 正在进行的 tab 按下或拖动，`from` 按 TabId 重新找过：拖动期间前面的 tab 可能关掉了，
@@ -2160,7 +2178,8 @@ impl App {
         if self.tab_drag.take().is_none() {
             return;
         }
-        let Some(drag) = drag.filter(TabDrag::dragging) else {
+        // 没拖起来就是单击，切换在按下时已经做了。
+        let Some(drag) = drag.filter(|d| d.dragging() || d.cancelled()) else {
             return;
         };
         if let Some(w) = &self.window {
