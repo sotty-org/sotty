@@ -681,6 +681,14 @@ impl PaneView {
         bytes.get()
     }
 
+    /// 已有的实例是不是可能画错：图集页被淘汰过、度量变了、或者网格挪了位置
+    pub(crate) fn is_stale(&self, atlas_epoch: u64, generation: u64, origin: [f32; 2]) -> bool {
+        !self.instances.is_empty()
+            && (atlas_epoch != self.atlas_epoch
+                || generation != self.generation
+                || origin != self.origin)
+    }
+
     /// 所有行引用的图集页，Frame 每帧 touch 它们
     pub(crate) fn page_mask(&self) -> u16 {
         self.row_pages.iter().fold(0, |a, &p| a | p)

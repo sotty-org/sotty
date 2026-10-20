@@ -446,3 +446,47 @@ fn failed_font_change_keeps_state() {
     let mut p = Pane::new(&r, "still fine");
     assert!(ink(&p.settle(&mut r)) > 50);
 }
+
+/// 复查 #3：pane 在同步输出中（sync_held）时，别的 pane 淘汰了图集页，这个 pane 不能画错字
+#[test]
+fn sync_held_pane_survives_eviction_by_another_pane() {
+    let mut r = renderer_with(GlyphConfig {
+        mask_page: 256,
+        mask_pages: 2,
+        ..Default::default()
+    });
+    let mut a = Pane::new(&r, "ABCDEFGHIJKLMNOPQRST\r\nabcdefghijklmnopqrst\r\n\r\n");
+    let before = a.settle(&mut r);
+    a.term.advance(b"\x1b[?2026h", Instant::now());
+    a.term.snapshot(&mut a.snap);
+    assert!(a.snap.sync_held);
+    for k in 0..6u32 {
+        let s: String = (0..80)
+            .map(|i| {
+                char::from_u32(0x0410 + ((k * 80 + i) % 0x60) + if k % 2 == 0 { 0 } else { 0x400 })
+                    .unwrap_or('x')
+            })
+            .collect();
+        Pane::new(&r, &s).settle(&mut r);
+    }
+    // A 仍在同步输出中
+    a.term.snapshot(&mut a.snap);
+    assert!(a.snap.sync_held);
+    let rect = r.window_rect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let after = loop {
+        let mut f = r.begin_frame();
+        f.pane(&mut a.view, &mut a.snap, rect);
+        if let FrameOutcome::Presented(_) = f.present() {
+            break r.read_offscreen().unwrap().2;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let diff = before.iter().zip(&after).filter(|(x, y)| x != y).count();
+    assert_eq!(diff, 0, "同步输出期间 A 有 {diff} 个像素画错了");
+    // 同步输出期间不吸收 damage：ESU 之后的变化照常画出来
+    a.term.advance(b"!\x1b[?2026l", Instant::now());
+    let end = a.settle(&mut r);
+    assert_ne!(end, before);
+}
