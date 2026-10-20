@@ -9,6 +9,10 @@ use kelp_core::{
 use crate::font::{CellMetrics, FontBackend, GlyphKind, Style};
 use crate::glyph::{Glyphs, Lookup};
 
+mod preedit;
+
+pub use preedit::Preedit;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default, Debug, PartialEq)]
 pub(crate) struct CellInstance {
@@ -161,6 +165,15 @@ pub struct PaneView {
     /// app 设置的悬停超链接，和上次画出来的那个
     hovered: Option<HyperlinkId>,
     hovered_drawn: Option<HyperlinkId>,
+    /// IME 预编辑；changed 表示下一次 update 要重建相关的行
+    preedit: Option<Preedit>,
+    preedit_changed: bool,
+    /// 上次画了预编辑的行
+    preedit_row: Option<usize>,
+    /// 合成预编辑行用的临时行，复用容量
+    scratch: Row,
+    /// 输入法候选窗要对齐的格子：(行, 列, 宽几格)
+    ime_cell: (u16, u16, u16),
     upload_all: bool,
 }
 
@@ -199,6 +212,20 @@ impl PaneView {
     /// 下一帧只重建新旧链接所在的行。
     pub fn set_hovered_link(&mut self, link: Option<HyperlinkId>) {
         self.hovered = link;
+    }
+
+    /// IME 预编辑（winit `Ime::Preedit`），None 表示结束。只在渲染端覆盖光标所在行，不写回内核。
+    pub fn set_preedit(&mut self, preedit: Option<Preedit>) {
+        let preedit = preedit.filter(|p| !p.text.is_empty());
+        if preedit != self.preedit {
+            self.preedit = preedit;
+            self.preedit_changed = true;
+        }
+    }
+
+    /// 网格左上角（物理像素）和输入法候选窗要对齐的格子，给 `Renderer::ime_cursor_area` 用
+    pub(crate) fn ime_cell(&self) -> ([f32; 2], (u16, u16, u16)) {
+        (self.origin, self.ime_cell)
     }
 
     /// 吸收快照的变化，重建脏行的实例。调用方随后要 `snap.damage.clear()`。
@@ -243,6 +270,14 @@ impl PaneView {
             mark(&mut self.dirty, cursor.cursor.point.row as usize);
             self.cursor = Some(cursor);
         }
+        if std::mem::take(&mut self.preedit_changed) {
+            if let Some(r) = self.preedit_row.take() {
+                mark(&mut self.dirty, r);
+            }
+            mark(&mut self.dirty, cursor.cursor.point.row as usize);
+        }
+        let c = cursor.cursor;
+        self.ime_cell = (c.point.row, c.point.col, if c.wide { 2 } else { 1 });
         if self.selection != snap.selection {
             for r in span_rows(self.selection.as_ref()).chain(span_rows(snap.selection.as_ref())) {
                 mark(&mut self.dirty, r);
@@ -280,14 +315,7 @@ impl PaneView {
         for pass in 0..2 {
             for r in 0..rows {
                 if self.dirty[r] {
-                    self.build_row(
-                        r,
-                        &snap.rows[r],
-                        &theme,
-                        snap.selection.as_ref(),
-                        cursor,
-                        ctx,
-                    );
+                    self.build_any_row(r, snap, &theme, cursor, ctx);
                     stats.rows_rebuilt += 1;
                 }
             }
@@ -302,6 +330,41 @@ impl PaneView {
         self.build_overlay(cursor, &theme, ctx);
         stats.pending_rows = self.pending.iter().filter(|&&p| p).count();
         stats
+    }
+
+    /// 光标所在行有预编辑时，先把预编辑合成进这一行的拷贝再建实例
+    fn build_any_row<B: FontBackend>(
+        &mut self,
+        r: usize,
+        snap: &RenderSnapshot,
+        theme: &Theme<'_>,
+        cursor: CursorState,
+        ctx: &mut BuildCtx<'_, B>,
+    ) {
+        let sel = snap.selection.as_ref();
+        let Some(p) = self
+            .preedit
+            .as_ref()
+            .filter(|_| r == cursor.cursor.point.row as usize)
+        else {
+            self.build_row(r, &snap.rows[r], theme, sel, cursor, ctx);
+            return;
+        };
+        let mut scratch = std::mem::take(&mut self.scratch);
+        preedit::copy_row(&mut scratch, &snap.rows[r]);
+        let placed = preedit::compose(&mut scratch, p, cursor.cursor.point.col);
+        // 预编辑期间不画终端光标，插入点在浮层里画
+        let hidden = CursorState {
+            cursor: CursorSnapshot {
+                visible: false,
+                ..cursor.cursor
+            },
+            ..cursor
+        };
+        self.build_row(r, &scratch, theme, sel, hidden, ctx);
+        self.scratch = scratch;
+        self.preedit_row = Some(r);
+        self.ime_cell = (r as u16, placed.caret_col, 1);
     }
 
     fn build_row<B: FontBackend>(
@@ -412,13 +475,14 @@ impl PaneView {
                     .filter(|c| !c.is_default())
                     .map(|c| theme.color(c, fg))
                     .unwrap_or(fg);
-                solid(
-                    x,
-                    y + m.underline_pos as f32,
-                    cw,
-                    m.underline_thickness as f32,
-                    color,
-                )
+                // 第一版双下划线画成两倍粗的单线（预编辑里选中的分句也用它）
+                let t = m.underline_thickness as f32
+                    * if underline == UnderlineStyle::Double {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                solid(x, y + m.underline_pos as f32, cw, t, color)
             };
             self.instances[OVER * n + i] = if cell.flags.contains(CellFlags::STRIKE)
                 && !cell.flags.contains(CellFlags::HIDDEN)
@@ -449,6 +513,24 @@ impl PaneView {
         let slots = &mut self.instances[base..base + OVERLAY];
         slots.fill(CellInstance::default());
         let c = cursor.cursor;
+        if self.preedit.is_some() && self.preedit_row.is_some() {
+            // 预编辑的插入点：竖线
+            let m = ctx.metrics;
+            let (row, col, _) = self.ime_cell;
+            let t = (m.box_thickness as f32).max(1.0);
+            slots[0] = CellInstance {
+                pos: [
+                    ctx.origin[0] + col as f32 * m.cell_w as f32,
+                    ctx.origin[1] + row as f32 * m.cell_h as f32,
+                ],
+                size: [(2.0 * t).max(2.0), m.cell_h as f32],
+                uv: [0; 2],
+                color: rgba(theme.cursor()),
+                kind: KIND_SOLID,
+                page: 0,
+            };
+            return;
+        }
         if !c.visible
             || cursor.block()
             || c.point.row as usize >= self.rows

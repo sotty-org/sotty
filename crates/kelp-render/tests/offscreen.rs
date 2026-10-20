@@ -262,3 +262,85 @@ fn hovered_hyperlink_is_underlined() {
     let (w, px) = s.frame();
     assert_eq!(underline_px(&s, w, &px, 3), p.bg);
 }
+
+#[test]
+fn preedit_overlays_cursor_row_and_reports_ime_area() {
+    use kelp_render::Preedit;
+    use kelp_render::ui::Rect;
+    let mut s = scene();
+    s.feed("$ ");
+    let p = Palette::xterm();
+    s.frame();
+    // "zhong" 5 格 + "文" 2 格，插入点在末尾
+    s.pane.set_preedit(Some(Preedit {
+        text: "zhong文".into(),
+        cursor: Some((8, 8)),
+    }));
+    let (w, px) = s.frame();
+    save("preedit.png", w, &px);
+    for col in 2..9 {
+        assert!(
+            s.ink(w, &px, 0, col, p.bg) > 0,
+            "第 {col} 列应当有预编辑文字"
+        );
+    }
+    // 下划线画在预编辑下面
+    let pad = (PAD * 2.0) as u32;
+    let under = |col: u16| {
+        let x = pad + col as u32 * s.m.cell_w as u32 + 2;
+        let y = pad + s.m.underline_pos as u32;
+        let i = ((y * w + x) * 4) as usize;
+        Rgb::new(px[i], px[i + 1], px[i + 2])
+    };
+    assert_eq!(under(2), p.fg);
+    assert_eq!(under(12), p.bg);
+    // 插入点竖线在第 9 列左边缘；原来的 block 光标不画
+    let caret = {
+        let x = pad + 9 * s.m.cell_w as u32;
+        let y = pad + s.m.cell_h as u32 / 2;
+        let i = ((y * w + x) * 4) as usize;
+        Rgb::new(px[i], px[i + 1], px[i + 2])
+    };
+    assert_eq!(caret, p.fg);
+    // 候选窗对齐插入点：逻辑像素
+    let area = s.renderer.ime_cursor_area(&s.pane);
+    let expect_x = (pad as f32 + 9.0 * s.m.cell_w as f32) / 2.0;
+    assert_eq!(
+        area,
+        Rect::new(
+            expect_x,
+            PAD,
+            s.m.cell_w as f32 / 2.0,
+            s.m.cell_h as f32 / 2.0
+        )
+    );
+
+    // 结束预编辑：恢复原状，光标回到第 2 列
+    s.pane.set_preedit(None);
+    let (w, px) = s.frame();
+    assert_eq!(s.ink(w, &px, 0, 4, p.bg), 0);
+    assert_eq!(s.cell_px(w, &px, 0, 2), p.fg, "block 光标回来了");
+    let area = s.renderer.ime_cursor_area(&s.pane);
+    assert_eq!(area.x, (pad as f32 + 2.0 * s.m.cell_w as f32) / 2.0);
+}
+
+#[test]
+fn ime_area_follows_grid_rect_offset() {
+    use kelp_render::Preedit;
+    use kelp_render::ui::Rect;
+    let mut s = scene();
+    s.feed("ab");
+    s.pane.set_preedit(Some(Preedit {
+        text: "x".into(),
+        cursor: Some((1, 1)),
+    }));
+    let rect = Rect::new(10.0, 30.0, 300.0, 100.0);
+    s.term.snapshot(&mut s.snap);
+    let mut f = s.renderer.begin_frame();
+    f.pane(&mut s.pane, &mut s.snap, rect);
+    f.present();
+    let area = s.renderer.ime_cursor_area(&s.pane);
+    let cw = s.m.cell_w as f32 / 2.0;
+    assert_eq!(area.x, 10.0 + PAD + 3.0 * cw, "插入点在 'abx' 之后");
+    assert_eq!(area.y, 30.0 + PAD);
+}

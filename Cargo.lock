@@ -1220,6 +1220,7 @@ dependencies = [
  "png",
  "pollster",
  "unicode-script",
+ "unicode-width",
  "wgpu",
  "winit",
 ]

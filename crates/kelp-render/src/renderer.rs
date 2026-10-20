@@ -416,6 +416,21 @@ impl Renderer {
         self.text_measurer().measure(text, style, layout)
     }
 
+    /// 输入法候选窗要对齐的矩形（逻辑像素）：有预编辑时是插入点所在的格子，否则是光标格子。
+    /// 已经计入 pane 的 grid_rect 偏移，app 直接交给 `Window::set_ime_cursor_area`。
+    pub fn ime_cursor_area(&self, pane: &PaneView) -> Rect {
+        let (origin, (row, col, width)) = pane.ime_cell();
+        let m = self.cell_metrics();
+        let s = self.scale as f32;
+        let (cw, ch) = (m.cell_w as f32, m.cell_h as f32);
+        Rect::new(
+            (origin[0] + col as f32 * cw) / s,
+            (origin[1] + row as f32 * ch) / s,
+            width as f32 * cw / s,
+            ch / s,
+        )
+    }
+
     /// 下一次需要重画的时间（UI 动画）。窗口被遮挡、或者没有动画时为 None。
     pub fn next_wakeup(&self) -> Option<Instant> {
         if self.occluded {

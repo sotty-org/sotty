@@ -12,6 +12,6 @@ pub mod ui;
 pub use font::{CellMetrics, FontConfig};
 pub use glyph::{GlyphConfig, Waker};
 pub use gpu::GpuContext;
-pub use grid::{PaneStats, PaneView};
+pub use grid::{PaneStats, PaneView, Preedit};
 #[cfg(target_os = "macos")]
 pub use renderer::{Frame, FrameOutcome, PlatformFonts, RenderConfig, Renderer, SkipReason};
