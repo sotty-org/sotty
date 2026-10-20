@@ -281,12 +281,17 @@ fn span_rows(sel: Option<&SelectionSpan>) -> std::ops::RangeInclusive<usize> {
 struct CursorState {
     cursor: CursorSnapshot,
     focused: bool,
+    /// 闪烁的"灭"相位（`PaneView::set_cursor_blink_on(false)`）。只影响有焦点时的光标
+    blink_off: bool,
 }
 
 impl CursorState {
     /// block 光标通过改格子颜色画出来，其余形状画在浮层
     fn block(&self) -> bool {
-        self.cursor.visible && self.focused && self.cursor.shape == CursorShape::Block
+        self.cursor.visible
+            && self.focused
+            && !self.blink_off
+            && self.cursor.shape == CursorShape::Block
     }
 
     fn covers(&self, row: u16, col: u16) -> bool {
@@ -329,6 +334,8 @@ pub struct PaneView {
     /// app 设置的悬停超链接，和上次画出来的那个
     hovered: Option<HyperlinkId>,
     hovered_drawn: Option<HyperlinkId>,
+    /// app 的光标闪烁处在"灭"相位
+    blink_off: bool,
     /// IME 预编辑；changed 表示下一次 update 要重建相关的行
     preedit: Option<Preedit>,
     preedit_changed: bool,
@@ -393,6 +400,13 @@ impl PaneView {
         self.deco_gpu = vec![[false; 2]; rows];
         self.deco_new = vec![[false; 2]; rows];
         self.upload_all = true;
+    }
+
+    /// 光标闪烁的相位，由 app 的定时器驱动（程序要求闪烁时每 0.5 s 切一次；失焦、10 s 没有输入时停在常亮）。
+    /// false 时这一帧不画终端光标（实心块、竖线、下划线）；失焦时的空心框和输入法预编辑的插入点不受影响。
+    /// 只有值变了才重画：实心块重建光标所在的那一行，竖线、下划线只改浮层，都不会整屏重建
+    pub fn set_cursor_blink_on(&mut self, on: bool) {
+        self.blink_off = !on;
     }
 
     /// 鼠标悬停的超链接（app 用 `TerminalCore::hit_test` 查到的 id）。同一个链接的所有格子画下划线，
@@ -500,12 +514,25 @@ impl PaneView {
         let cursor = CursorState {
             cursor: snap.cursor,
             focused: ctx.focused,
+            blink_off: self.blink_off,
         };
         if self.cursor != Some(cursor) {
-            if let Some(old) = self.cursor {
-                mark(&mut self.dirty, old.cursor.point.row as usize);
+            // 只是闪烁相位变了、又不是实心块（实心块画在格子里）：只改浮层，不重建行
+            let overlay_only = self.cursor.is_some_and(|old| {
+                CursorState {
+                    blink_off: cursor.blink_off,
+                    ..old
+                } == cursor
+                    && !(cursor.cursor.visible
+                        && cursor.focused
+                        && cursor.cursor.shape == CursorShape::Block)
+            });
+            if !overlay_only {
+                if let Some(old) = self.cursor {
+                    mark(&mut self.dirty, old.cursor.point.row as usize);
+                }
+                mark(&mut self.dirty, cursor.cursor.point.row as usize);
             }
-            mark(&mut self.dirty, cursor.cursor.point.row as usize);
             self.cursor = Some(cursor);
         }
         if std::mem::take(&mut self.preedit_changed) {
@@ -846,11 +873,14 @@ impl PaneView {
             slot: ABS_SLOT,
         };
         if !cursor.focused {
-            // 失焦：空心框
+            // 失焦：空心框（失焦时不闪）
             slots[0] = q(x, y, w, t);
             slots[1] = q(x, y + ch - t, w, t);
             slots[2] = q(x, y, t, ch);
             slots[3] = q(x + w - t, y, t, ch);
+            return;
+        }
+        if cursor.blink_off {
             return;
         }
         slots[0] = match c.shape {
