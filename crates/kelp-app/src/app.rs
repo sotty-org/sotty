@@ -3192,17 +3192,21 @@ fn cwd_source(after: Option<TabId>, active: Option<TabId>) -> Option<TabId> {
 }
 
 /// 新 tab（⌘T、New tab、Duplicate tab）的工作目录，按顺序取第一个还存在的目录：
-/// 1. 来源 tab 用 OSC 7 报告的目录；
-/// 2. 来源 tab 的 shell 进程此刻的工作目录（默认的 zsh 不发 OSC 7）；
+/// 1. 来源 tab 的 shell 进程此刻的工作目录；
+/// 2. 来源 tab 用 OSC 7 报告的目录（shell 的目录读不到时）；
 /// 3. 主目录。
 ///
 /// 都没有时是 None（继承 Kelp 进程的）。
+///
+/// 暂时把 shell 的目录排在 OSC 7 前面：现在看不到 OSC 7 的 host，ssh 里报告的远端路径要是
+/// 本机碰巧也有（/tmp、/var/log），新 tab 会悄悄开在那里。kelp-core 的 cwd_host 进 main
+/// 后，改回"本机的 OSC 7 → shell 的目录 → 主目录"（[`osc7_is_local`]）。
 fn new_tab_cwd(
     reported: Option<std::path::PathBuf>,
     shell: Option<std::path::PathBuf>,
     home: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
-    [reported, shell, home]
+    [shell, reported, home]
         .into_iter()
         .flatten()
         .find(|p| p.is_dir())
@@ -4097,7 +4101,7 @@ mod tests {
     }
 
     #[test]
-    fn new_tabs_open_in_the_reported_then_the_shell_then_the_home_directory() {
+    fn new_tabs_open_in_the_shell_then_the_reported_then_the_home_directory() {
         let reported = tempfile::tempdir().unwrap();
         let shell = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -4107,12 +4111,18 @@ mod tests {
             Some(home.path().to_owned()),
         );
         let gone = Some(reported.path().join("gone"));
-        assert_eq!(new_tab_cwd(r.clone(), s.clone(), h.clone()), r);
+        // 复查要求：ssh 里报告的远端路径本机碰巧也有时不能用它，shell 的目录优先。
+        assert_eq!(new_tab_cwd(r.clone(), s.clone(), h.clone()), s);
         assert_eq!(new_tab_cwd(None, s.clone(), h.clone()), s, "no OSC 7");
         assert_eq!(
-            new_tab_cwd(gone.clone(), s.clone(), h.clone()),
-            s,
-            "the reported directory is gone"
+            new_tab_cwd(r.clone(), None, h.clone()),
+            r,
+            "the shell's directory is unreadable"
+        );
+        assert_eq!(
+            new_tab_cwd(r.clone(), gone.clone(), h.clone()),
+            r,
+            "the shell's directory is gone"
         );
         assert_eq!(new_tab_cwd(None, None, h.clone()), h, "the shell is gone");
         assert_eq!(
