@@ -24,6 +24,8 @@ mod macos {
     const PAGE_UP: u32 = 3; // 菜单里有这一项，但快捷键不交给系统
     const QUIT: u32 = 9;
     const CLOSE_TAB: u32 = 4;
+    const COPY: u32 = 5; // 菜单里有，但 is_enabled 说它不可用（没有选区）
+    const RELOAD: u32 = 6; // 应用菜单里的项，Cmd+Shift+,
 
     fn key(key: &str, command: bool, shift: bool) -> Option<KeyEquivalent> {
         Some(KeyEquivalent {
@@ -50,6 +52,11 @@ mod macos {
         let spec = MenuBarSpec {
             app_name: "Kelp".into(),
             quit: (QUIT, key("q", true, false)),
+            app_items: vec![command(
+                RELOAD,
+                "Reload configuration",
+                key("<", true, true),
+            )],
             menus: vec![
                 MenuSpec {
                     title: "Shell".into(),
@@ -57,6 +64,7 @@ mod macos {
                     items: vec![
                         command(NEW_TAB, "New tab", key("t", true, false)),
                         command(CLOSE_TAB, "Close tab", key("w", true, false)),
+                        command(COPY, "Copy", key("c", true, false)),
                     ],
                 },
                 MenuSpec {
@@ -80,15 +88,25 @@ mod macos {
         };
         let fired = Rc::new(RefCell::new(Vec::new()));
         let sink = fired.clone();
-        let _menu = MenuBar::install(&spec, move |id, repeat| {
-            sink.borrow_mut().push((id, repeat))
-        })
+        let _menu = MenuBar::install(
+            &spec,
+            move |id, repeat| sink.borrow_mut().push((id, repeat)),
+            |id| id != COPY,
+        )
         .expect("install");
         let main_menu = app.mainMenu().expect("main menu set");
 
         let cases: &[(&str, &str, NSEventModifierFlags, Option<u32>)] = &[
             ("t", "t", NSEventModifierFlags::Command, Some(NEW_TAB)),
             ("q", "q", NSEventModifierFlags::Command, Some(QUIT)),
+            // 美式键盘上 Shift+, 打出来的是 "<"，charactersIgnoringModifiers 也是 "<"（不忽略
+            // Shift）。实测 key equivalent 写 "," 加 Shift 匹配不上，要写 "<"，和 "{" 一样。
+            (
+                "<",
+                "<",
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                Some(RELOAD),
+            ),
             // Cmd+Shift+[：charactersIgnoringModifiers 不忽略 Shift，所以是 "{"。
             (
                 "{",
@@ -149,8 +167,24 @@ mod macos {
             }
         }
 
+        // 变灰的菜单项照样吃掉 key equivalent：performKeyEquivalent 返回 YES，命令不执行，
+        // 按键也不会再到视图。所以"不可用时交给终端"的命令不能装 key equivalent
+        // （docs/design/kelp-shell.md §10.3）。AppKit 改了这个行为时，那一节要重看。
+        fired.borrow_mut().clear();
+        let event = key_event("c", "c", NSEventModifierFlags::Command, false);
+        let handled = main_menu.performKeyEquivalent(&event);
+        let got = fired.borrow().clone();
+        let ok = handled && got.is_empty();
+        println!(
+            "{} disabled Cmd+C: handled={handled} fired={got:?}",
+            if ok { "ok  " } else { "FAIL" }
+        );
+        if !ok {
+            failures.push("disabled item".to_owned());
+        }
+
         assert!(failures.is_empty(), "failed cases: {failures:?}");
-        println!("macos_menu: {} cases passed", cases.len() + 2);
+        println!("macos_menu: {} cases passed", cases.len() + 3);
     }
 
     fn key_event(

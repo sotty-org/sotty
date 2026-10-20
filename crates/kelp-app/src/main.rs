@@ -9,6 +9,7 @@ mod keymap;
 mod mouse;
 mod pane;
 mod probe;
+mod reload;
 mod sanitize;
 mod status;
 mod tabbar;

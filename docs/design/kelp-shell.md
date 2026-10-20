@@ -1,10 +1,10 @@
 # kelp-shell 设计草案：窗口外壳、标题栏、主题、tab 位置
 
-> 作者：kelp-22 · 2026-10-20 · 分支 `dev/kelp-shell` · 状态：第 1–7 节 orchestrator 已审（方案 A 通过，2026-10-20）；第 8、9 节待补
+> 作者：kelp-22 · 2026-10-20 · 分支 `dev/kelp-shell` · 状态：第 1–7、10 节 orchestrator 已审（方案 A 通过，2026-10-20）；第 8、9 节定稿待审
 >
 > 标注：【事实】有源码、实测或一手资料支撑；【实测】本机实验结果（Apple M5，macOS 27.0.1 26A434）；【推断】没有直接证据；【待验证】需要原型或用户手动确认。
 >
-> 范围：kelp-platform 的窗口外观部分、主题系统、tab 位置（上、左、右）。第 1–7 节是标题栏预研；第 8、9 节等 `docs/research/theming.md` 出来后补。
+> 范围：kelp-platform 的窗口外观部分、主题系统、tab 位置（上、左、右）。第 1–7 节是标题栏预研；第 8、9 节是主题系统、配置扩展和热重载，依据 `docs/research/theming.md` §10 和用户的决定。
 > 输入：`docs/research/ui-approaches.md` §5.2、`docs/design/kelp-render.md` §7.4–7.5，以及 kelp-aa 交来的标题栏笔记（2026-10-20）。
 
 ## 0. 结论速览
@@ -108,11 +108,13 @@
 
 - 【事实】winit 的原生全屏走 `toggleFullScreen:`，进出全屏时会发 `Resized`。
 - 【推断】原生全屏时红绿灯和标题栏都隐藏，鼠标移到屏幕顶部时，系统从上面滑出菜单栏和标题栏，盖在内容上。Warp #5800 就是全屏时菜单栏盖住了 tab。
+- 【推断】用户在系统设置里开了"全屏时始终显示菜单栏"时，标题栏可能一直压在内容上，不是只在鼠标移上去时才滑出来。
 - 处理方式：
-  - `titlebar_metrics` 在 styleMask 含 `FullScreen` 时返回 `buttons: None`，`chrome.rs` 就把红绿灯的让位收回，tab 栏从 x = 0 开始；
-  - 标题栏高度这时按 0 处理，tab 栏贴着屏幕顶边；
+  - `titlebar_metrics` 全屏时也照常读 `contentLayoutRect`，不直接返回 0：标题栏没压在内容上时，读出来就是 0；一直压着时，tab 栏照样让出这一段高度；
+  - 红绿灯只算还在我们窗口里的按钮。【推断】全屏时系统把按钮挪到另建的标题栏窗口里，这时 `buttons` 为 None，`chrome.rs` 就把红绿灯的让位收回，tab 栏从 x = 0 开始；
+  - 标题栏高度为 0 时，tab 栏用 `FALLBACK_STRIP`（32 pt）的高度，贴着屏幕顶边；
   - 第一版**不让出菜单栏高度**。滑出的菜单栏会不会盖住 tab、盖住后能不能点到，交给用户验证（§7 第 5 项），有问题再改。
-- 每次 `Resized` 和 `ScaleFactorChanged` 都重新调一次 `titlebar_metrics`，读几个 frame 的开销可以忽略。
+- 每次 `Resized` 和 `ScaleFactorChanged` 都重新调一次 `titlebar_metrics`，读几个 frame 的开销可以忽略。【推断】进出全屏的动画结束时、窗口刚显示出来时，标题栏几何可能在最后一次 `Resized` 之后才变，所以 app 在每轮事件之后（`about_to_wait`）再读一次，结果变了才重排；创建窗口时也是先 `set_visible(true)` 再读。
 
 ### 2.6 外观和窗口背景
 
@@ -122,7 +124,7 @@
   - 跟随系统时：`set_theme(None)`，收到 `ThemeChanged` 再切换浅色/深色那一套主题。
   - 从固定切到跟随时，先 `set_theme(None)`，再用 `window.theme()` 读一次当前值。
 - 窗口背景色设成主题的 `terminal.bg`。live resize 时 wgpu 还没画出新的一帧，露出来的边缘就是这个颜色。【推断】winit 默认是 `windowBackgroundColor`，浅色模式下是白色，深色主题时会闪一下白边。
-- 【推断】窗口失去焦点时，原生标题栏会变淡。我们的 tab 栏也要有对应的"非活动"颜色，app 已经能收到 `Focused` 事件。要在 `UiColors` 里加 token，等第 8 节写完后，把所有要加的 token 一次性和 kelp-31 对齐，不零散地加。
+- 【推断】窗口失去焦点时，原生标题栏会变淡。我们的 tab 栏也要有对应的"非活动"颜色，app 已经能收到 `Focused` 事件。新增的 token 已和 kelp-31 一次对齐，见 §8.5、§8.6。
 - 【推断】macOS 26 起窗口圆角变大。竖排侧栏的左下角和顶部 tab 栏的左上角会被裁掉一部分；左上角本来就是红绿灯，问题不大，但侧栏底部的内容要留边距。
 
 ## 3. 和 winit 的配合
@@ -173,17 +175,20 @@
   pub enum TabPlacement { Top, Left, Right }
 
   pub struct ChromeInput {
-      pub window: Size,                // 逻辑 pt
+      pub width: f32,                  // 窗口内容区，逻辑 pt
+      pub height: f32,
       pub placement: TabPlacement,
-      pub titlebar_height: f32,        // 来自 titlebar_metrics；全屏为 0
-      pub buttons: Option<Rect>,       // 红绿灯区域；全屏为 None
-      pub sidebar_width: f32,
+      pub titlebar_height: f32,        // 来自 titlebar_metrics；为 0 时用 FALLBACK_STRIP
+      pub buttons: Option<Rect>,       // 红绿灯区域；全屏或没有时为 None
+      pub sidebar_width: f32,          // 限制在 160–400
+      pub title_strip: bool,           // 左侧布局是否留标题条（上面的备选）；右侧忽略
   }
 
   pub struct Chrome {
-      pub tab_strip: Rect,             // tab 栏（上）或侧栏（左、右）
-      pub tab_origin: f32,             // 第一个 tab 开始的位置：上为 x，左右为 y
-      pub title_strip: Option<Rect>,   // 只在左、右时有
+      pub tab_strip: Rect,             // tab 栏（上）或整条侧栏（左、右，含头部）
+      pub strip_height: f32,           // 顶部横条的高度
+      pub reserve_x: f32,              // 横条里内容可以开始的 x：红绿灯右缘加间距，没有时为 0
+      pub title_strip: Option<Rect>,   // 左、右布局时网格上方的标题条
       pub grid: Rect,
       pub drag: Vec<Rect>,             // 再扣掉 tab、按钮的命中区，由 tabbar::hit 判定
   }
@@ -191,9 +196,11 @@
   pub fn layout(input: &ChromeInput) -> Chrome;
   ```
 
+  输入里的 NaN 和无穷大换成默认值（侧栏宽用 220、标题栏高用 `FALLBACK_STRIP`、按钮当作没有），`reserve_x` 限制在 0 到窗口宽之间。
+
 - `tabbar.rs` 的 `layout(count, width, active)` 改成接收 `Chrome` 给出的区域和方向：横排沿 x 均分，竖排沿 y 排固定高度的行。`hit`、`build` 按方向分支。动 tabbar.rs 和 app.rs 之前，先把函数清单发给 kelp-aa（他那边只剩一行 `BYPASS_ICON` 的改动）。
 
-## 5. 配置项（草案，等第 8 节一起定）
+## 5. 配置项（定稿见 §9.1）
 
 接在 kelp-aa 的 `config.rs` 上，需要改 `KNOWN`、`RawConfig`、`Config` 三处：
 
@@ -206,7 +213,7 @@ titlebar = "native"         # native（§2.3 的 A）| compact（B，40 pt）—
 # 见第 8 节
 ```
 
-键名风格：【事实】kelp-aa 现有的键（`[font]` 下的 `family`、`size`、`fallback`）都是单个单词，还没有多词键的先例；`RawConfig` 直接用 serde 按字段名反序列化，没有 `rename_all`。所以多词键用 **snake_case**（`tab_position`），和 Rust 字段名一致，不用加 rename。全文件统一用这一种。枚举值用小写单词。
+键名风格：【事实】kelp-aa 现有的键（`[font]` 下的 `family`、`size`、`fallback`）都是单个单词，还没有多词键的先例；`RawConfig` 直接用 serde 按字段名反序列化，没有 `rename_all`。所以多词键用 **snake_case**（`tab_position`），和 Rust 字段名一致，不用加 rename。暂定全文件统一用这一种。枚举值用小写单词。
 
 【待定】键名风格还没最终确定。【事实】Otty 的 config.toml 用的是 Ghostty 那套扁平的 kebab-case 键名（`font-family`、`palette-0`），用户问过能不能从 Otty、Ghostty 导入配置。最终风格等调研的"配置导入和互通"一节出来，由 orchestrator 和用户确认；在那之前，新键照现有的 snake_case 写。
 
@@ -245,10 +252,10 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 
 | 测试 | 位置 | 内容 |
 |---|---|---|
-| 区域划分 | `kelp-app/src/chrome.rs` 单元测试 | 三种位置下各区域互不重叠、拼起来覆盖整个窗口；红绿灯不和任何 tab 重叠；全屏时让位收回；窗口比侧栏还窄时不出现负宽度 |
+| 区域划分 | `kelp-app/src/chrome.rs` 单元测试 | 三种位置下各区域互不重叠、拼起来覆盖整个窗口；拖动区和网格不相交；红绿灯不和任何 tab 重叠；全屏时让位收回；窗口比侧栏还窄时不出现负宽度；NaN、无穷大的输入换成默认值 |
 | tab 布局 | `tabbar.rs` 单元测试 | 竖排的命中测试、滚动、活动 tab 完整露出 |
 | 双击设置解析 | `kelp-platform` 单元测试 | `Maximize` / `Minimize` / `None` / 缺失 / 旧键 / 未知值 |
-| 标题栏几何 | `kelp-platform/tests/macos_titlebar.rs`（harness = false，主线程） | 用**不显示**的 NSWindow 跑 `titlebar_metrics`：高度等于 `contentLayoutRect` 推出来的值，按钮在标题栏内并且垂直居中；标题栏空白处的 hitTest 落在 content view 上（系统行为变了会第一时间发现） |
+| 标题栏几何 | `kelp-platform/tests/macos_titlebar.rs`（harness = false，主线程） | 用**不显示**的 NSWindow 跑 `titlebar_metrics`：高度等于 `contentLayoutRect` 推出来的值，按钮在标题栏内并且垂直居中；内容视图换成翻转的视图（winit 的视图就是翻转的）时结果不变；标题栏空白处的 hitTest 落在 content view 上（系统行为变了会第一时间发现） |
 | 渲染 | kelp-render 离屏 golden | 三种位置的 tab 栏截图，浅色和深色各一张 |
 
 **用"不显示的 NSWindow"做自动测试时的约束**（orchestrator 2026-10-20 定，以后改这类测试都要遵守）：
@@ -275,34 +282,237 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 3. 拖动和双击：
    - 在 tab 栏空白处、竖排时的标题条上按住拖，窗口应该跟着走；
    - 在 tab 上按住拖，不应该拖动窗口（以后这是拖 tab 排序）；
-   - 在 tab 栏空白处双击，窗口应该缩放，和在 Finder 标题栏上双击的效果一样。**如果双击只是拖了一下、窗口没有缩放**，说明方案 1 拿不到 clickCount 2，要换成 §2.4 的方案 2。
+   - 在 tab 栏空白处双击，窗口应该缩放，和在 Finder 标题栏上双击的效果一样。**如果双击只是拖了一下、窗口没有缩放**，说明方案 1 拿不到 clickCount 2，要换成 §2.4 的方案 2；
+   - 按住 Ctrl 在 tab 栏空白处点击，窗口不应该被拖动，也不应该缩放（Ctrl+点击等于右键）；
+   - 拖动窗口松开之后（松开的事件可能被拖动吃掉），马上点一个 tab、点 tab 的 ×、在网格上 Cmd+点击链接，都应该一次就生效，不需要先多点一下。
 4. 双击设置（可选）：在 系统设置 → 桌面与程序坞 →「连按窗口标题栏以」里改成"最小化"和"无操作"，再在 tab 栏空白处双击，效果应该和 Finder 一致。Fill 待查，不用测。
 5. 全屏：
    - 进入原生全屏，tab 栏应该从最左边开始（不再给红绿灯让位）；
    - 鼠标移到屏幕顶部时，滑出的菜单栏会不会盖住 tab，被盖住时还能不能点到 tab；
-   - 退出全屏后，红绿灯和 tab 栏的位置要恢复原样。
+   - 退出全屏后，红绿灯和 tab 栏的位置要恢复原样，不用动鼠标或者改窗口大小就该是对的（进出全屏后、窗口刚打开时，tab 栏都不应该先停在旧位置）；
+   - 在 系统设置 → 控制中心 →「自动隐藏和显示菜单栏」里选"永不"（全屏时也一直显示菜单栏），再进全屏：tab 栏不应该被标题栏或菜单栏盖住，tab 能点到。
 6. 三种 tab 位置各跑一遍 1–3 项。
 7. 组字时的快捷键（命令表接入后）：用简体拼音输入 `ni` 但不上屏，再分别按 Cmd+T、Cmd+1、Cmd+V。每次命令都应该执行，组字被丢掉、候选窗消失，新 tab 里没有落进"你"或 "ni"（§10.3）。
+8. 热重载：
+   - 改 `~/.config/kelp/config.toml` 里的 `[font] size` 并保存，字号马上变，不用重启；先用 Cmd+= 放大再改别的键（比如加一个不认识的键），放大后的字号不被重置；
+   - 故意写一个语法错误保存：弹出提示，说保留了之前的设置，窗口里的东西都不变；改回去保存后正常；
+   - 同一个问题连续保存几次，只提示一次；
+   - 在应用菜单点 Reload configuration、或者按 ⌘⇧,，都会重读；有问题时每次手动重载都提示。
 
-## 8. 主题系统（待补）
+## 8. 主题系统
 
-等 `docs/research/theming.md`。已知的约束：
+用户 2026-10-20 的决定见 `docs/research/theming.md` §10.10（"全部按建议"）。这一节只写 Kelp 怎么落地，调研和取舍不重复，引用 theming.md 的章节。
 
-- 要覆盖终端配色、自绘 UI 和标题栏，跟随系统浅色/深色；
-- 用户的电脑用浅色模式；
-- 调色板数据归内核，解析归渲染端（kelp-core 取舍 7）；
-- UI 颜色 token 的增减要先找 kelp-31。
+### 8.1 分工和数据流
 
-## 9. 配置文件扩展和热重载（待补）
+| 环节 | 谁做 | 内容 |
+|---|---|---|
+| 主题文件 → `Theme` | kelp-31（`kelp_render::theme`） | 解析、推导缺省的 `[ui]`、对比度兜底、合并覆盖项（theming §10.2） |
+| 自带主题的数据 | 文件和列表条目由我加，代码归 kelp-31 | `crates/kelp-render/themes/*.toml`，由 `builtin_themes()` 导出 |
+| 选哪个主题、跟随系统、热重载 | 我（kelp-app） | 解析配置里的 `theme`、找文件、在外观变化或重载时切换 |
+| 调色板、997 推送、清动态颜色 | kelp-52（内核），接口由 kelp-f1 对齐 | `set_palette` 之后由内核处理（theming §10.8） |
+| 字体度量、`minimum_contrast`、`cell_height` | kelp-31 | 我在读到配置后调它的 setter |
 
-已知要写进来的事：
+和 kelp-31 已对齐的接口（2026-10-20，kelp-31 正在实现）：
 
-- 【事实】字体现在只在创建 Renderer、改字号或改 scale 时重建。热重载要换 family 或 fallback，需要 kelp-31 加 `set_font` 接口（kelp-aa 交接）。字体回退已在 main 9fe19ac。
-- 【事实】`reload_fonts` 不重建 `UiTextSystem`，所以热重载后 UI 文字不会更新。kelp-31 会在对齐 `set_font` 时一起解决（orchestrator 2026-10-20）。
-- `Config` 实现了 `PartialEq`。热重载的流程是：文件变化 → 重新 `load` → 发 `UserEvent` → 比较新旧配置，按差异重建字体、换调色板或者重算 chrome。
-- 配置导入和互通（Otty、Ghostty）：等调研出来。
+```rust
+// kelp_render::theme
+pub fn builtin_themes() -> &'static [(&'static str, &'static str)];   // (名字, TOML 源文本)
+impl ThemeOverrides {
+    /// 宽松解析 config.toml 的 [colors]：坏的项跳过并记问题，其余照用。
+    pub fn from_table(t: &toml::Table) -> (ThemeOverrides, Vec<ThemeProblem>);
+}
+impl Theme {
+    /// Err 只在两种情况：TOML 语法错，或者 [terminal] 的必填颜色缺失、写错。
+    /// 其他问题（缺 [meta]、可选颜色写错、不认识的键、显式写的颜色达不到对比度）进 Vec，主题照常可用。
+    pub fn from_toml(src: &str, ov: &ThemeOverrides) -> Result<(Theme, Vec<ThemeProblem>), ThemeError>;
+    pub fn appearance(&self) -> Appearance;   // [meta] appearance，没写或写错时按背景亮度算
+}
+pub struct ThemeProblem { pub path: String, pub message: String }   // ThemeError 是它的别名
+```
 
-## 10. 命令表（草案，待 orchestrator 审）
+- `ThemeOverrides` 实现 `Clone + PartialEq + Default`，作为 `Config` 的一个字段，热重载时参与新旧比较。
+- `ThemeProblem.path` 是相对路径（`terminal.palette[3]`、`ui.accent`）。前缀由 app 加：主题文件的问题前面加文件名，覆盖项的问题前面加 `colors.`。
+- 缺 `[meta] name` 时 `Theme.name` 为空，由 app 用文件名补上。
+
+### 8.2 选主题
+
+```toml
+theme = { light = "Kelp Light", dark = "Kelp Dark" }   # 默认：跟随系统
+theme = "Catppuccin Mocha"                              # 固定一个
+theme = "/Users/me/themes/mine.toml"                    # 绝对路径
+```
+
+- **按名字找**：先找用户目录 `~/.config/kelp/themes/`，再找自带主题，用户的优先（theming §10.1）。
+  - 名字先规范化：转小写，空格换成 `-`，所以 `"Catppuccin Mocha"` 对应 `catppuccin-mocha.toml`。自带主题的名字也按这条规则比较。
+  - 名字里有 `/`、`\` 或 `..` 的不当名字处理；相对路径不接受，提示 "use a theme name or an absolute path"。
+- **Ghostty 等别家的主题文件**不能直接引用，要先用 `kelp import` 转换（用户决定 4）。
+- **找不到、或者 `from_toml` 返回 Err**：这一边退回默认的 Kelp Light 或 Kelp Dark，报一条配置问题，其他配置照常生效。
+- 表写法里只写了一边（比如只写 `dark`）：另一边用默认值，不报问题。
+
+### 8.3 覆盖项
+
+`[colors.terminal]` 和 `[colors.ui]` 的键和主题文件相同（theming §10.3）。同一份覆盖同时作用于浅色和深色两套主题，先合并覆盖项再推导，所以覆盖了 `background` 之后，推导出来的 chrome 颜色会跟着变。`palette = { 4 = "#5c8aff" }` 的下标接受 0–255，16 以上的并入 indexed。
+
+### 8.4 外观切换
+
+沿用 §2.6 的结论（winit 设了显式 appearance 之后不再发 `ThemeChanged`）：
+
+| `theme` 的写法 | 窗口 | 什么时候换主题 |
+|---|---|---|
+| 字符串（固定） | `set_theme(Some(theme.appearance()))`：红绿灯和原生控件跟主题走 | 只在配置重载时 |
+| 表（跟随系统） | `set_theme(None)` | 收到 `WindowEvent::ThemeChanged`，按新的明暗选 `light` 或 `dark` 那一套 |
+
+- **启动**：窗口先隐藏创建（现在就是这样），用 `window.theme()` 读系统当前的明暗，选好主题再交给渲染器，然后显示。这样第一帧就是对的颜色。
+  - 【待验证】macOS 上隐藏的窗口 `window.theme()` 能不能读到值。读不到就先按深色处理，等 `ThemeChanged` 到了再换。
+- **从固定改成跟随**（热重载时）：先 `set_theme(None)`，再用 `window.theme()` 读一次当前值（§2.6）。
+- **切换时做的事**，集中在 `App::apply_theme`。现在的 `set_theme` 就是它的雏形，已经有 `#[expect(dead_code)]`：
+  1. `renderer.set_theme(theme)`；
+  2. 对每个 pane 调 `core.set_palette(&palette)`，后台 tab 也要调。【事实】`Palette` 带 `appearance`（kelp-core，main 0e15a61），所以颜色和明暗在同一次调用里一起交给内核，内核不会看到换了一半的主题。`theme.palette()` 负责填上 `theme.appearance()`。内核在这一步清掉程序用 OSC 4/10/11/12 设过的颜色；开了 mode 2031 并且颜色或明暗变了，就排一条 997；之后 DSR 996 按新的明暗应答（theming §10.8，用户决定 9）；
+  3. 每个 pane 调完 `set_palette` 并放开锁之后，给它的 PTY 线程发 `PtyMsg::FlushReplies`。【事实】997 是在 app 线程上产生的应答，不发的话，要等子进程下一次输出时才会写出去（`TerminalCore::set_palette` 的文档）。现在 app.rs 的 `set_theme` 没有发，主题链路接入时补上；
+  4. `set_window_background`，用终端背景色（用户决定 7）；
+  5. `window.set_theme(..)`，按上表；
+  6. 作废 tab 栏和状态条的缓存，然后重画。
+- 新旧主题完全相同（`Theme: PartialEq`）时什么也不做，不推送 997。
+
+### 8.5 标题栏和非活动窗口
+
+- 标题栏区域就是 tab 栏，画 `chrome_background`（Rust 字段 `tab_bar_bg`）。窗口失焦（`WindowEvent::Focused(false)`）时改画 `chrome_background_inactive`（新字段 `chrome_inactive_bg`，缺省时等于终端背景色）。
+- `tabbar::build` 加一个 `focused: bool` 参数。`TabBarKey` 里也要带上它，焦点变了就重建。tab 的文字颜色不变，只换背景。【推断】原生标题栏失焦时文字也会变淡，先看效果再决定要不要跟。
+
+### 8.6 [ui] token 和 UiColors 的对应
+
+和 kelp-31 已对齐。Rust 字段名保留现有的，只新增两个：
+
+| TOML `[ui]` | `UiColors` 字段 | 缺省时的推导 |
+|---|---|---|
+| `chrome_background` | `tab_bar_bg` | 深色主题：背景往前景方向混 4%；浅色主题：往黑色方向混 4% |
+| `chrome_background_inactive` | **新增** `chrome_inactive_bg` | 终端背景色 |
+| `tab_active_background` | `tab_active_bg` | chrome 往 text 方向混 12% |
+| `tab_hover_background` | `tab_hover_bg` | chrome 往 text 方向混 6% |
+| 不开放配置 | `close_hover_bg` | tab_active 往 text 方向混 10% |
+| `text` | `text` | 前景色 |
+| `text_dim` | `text_dim` | 前景和背景混 40% |
+| `border` | `separator` | chrome 往 text 方向混 15% |
+| `accent` | **新增** `accent` | palette[4] |
+| `status_blocked` / `status_done` / `status_error` | 同名 | palette[3] / [4] / [1] |
+| `overlay_background` / `overlay_border` / `overlay_text` | `overlay_bg` / `overlay_border` / `overlay_text` | chrome（alpha 240）/ border / text |
+
+对比度兜底：text 对 chrome 和对 tab_active 都要 ≥ 4.5；text_dim、accent 和三个状态色对 chrome 要 ≥ 3。推导出来的颜色达不到时调亮度直到达标；用户明确写的颜色不动，只记一条问题。
+
+### 8.7 可读性
+
+- `[text] minimum_contrast`：默认 1.1（用户决定 6），只作用于命名色，不动真彩色（theming §10.3）。实现在 kelp-31，app 读到值后调 `RenderConfig` 的 setter。
+- `[text] bold_is_bright`：默认 false。【待对齐】粗体换亮色是在内核出快照时做，还是在渲染端取色时做，要问 kelp-31 和 kelp-52。app 这边只负责把值传过去。
+
+### 8.8 自带主题
+
+- 名单见 theming §10.4：Kelp Dark、Kelp Light，加上 Catppuccin ×4、Dracula、Nord、Solarized ×2、Rosé Pine ×3、One Dark、GitHub ×2、Gruvbox ×2、Tokyo Night ×2、Kanagawa、Everforest。
+- 配色值从各项目的官方仓库取，一个主题一个文件。文件头写上游仓库、路径和版本（提交号），许可全文放在 `crates/kelp-render/themes/licenses/`。每个主题都在 `scripts/third-party-licenses.sh` 的 `vendored` 列表里登记，登记和加文件在同一个提交里。
+- 只取颜色，`[ui]` 一律留空让它推导。上游明确给了 UI 色（比如 Catppuccin 的 mantle/crust）时可以填，填之前对一下 §8.6 的对比度要求。
+- Kelp Light 和 Kelp Dark 是现在 `Theme::light()` 和 `dark()` 的值，kelp-31 把它们改成 TOML 文件。
+
+### 8.9 测试
+
+| 测试 | 位置 | 内容 |
+|---|---|---|
+| 选主题 | kelp-app 单元测试（纯函数 `resolve_theme(spec, appearance, user_dir, builtins)`） | 名字规范化；用户目录优先；路径分隔符和相对路径被拒；找不到或 Err 时退回默认并报问题；表写法只写一边 |
+| 外观切换的决策 | kelp-app 单元测试（纯函数） | 固定和跟随两种写法下，`ThemeChanged`、重载各自产生的动作（换不换主题、`set_theme` 传什么） |
+| 997 送达 | kelp-app 测试，用 fake core 和 PTY 消息通道 | `apply_theme` 之后每个 pane 都收到一条 `FlushReplies`，后台 tab 也一样；主题没变时不发 |
+| 自带主题 | kelp-render 单元测试 | 每个自带主题 `from_toml` 都是 Ok 且没有问题，推导出的 UI 色满足 §8.6 的对比度，名字规范化后不重名 |
+| 许可登记 | 脚本检查 | `themes/` 下每个文件都在 `vendored` 列表里 |
+
+手动验证：系统在浅色和深色之间切换时，红绿灯、tab 栏、终端一起变（§7 第 2 项）；窗口失焦时 tab 栏换成 inactive 颜色；固定主题时切系统外观，Kelp 不变。
+
+## 9. 配置文件扩展和热重载
+
+### 9.1 新增的键
+
+键名用 TOML 分节加 snake_case（用户决定，theming §10.10）。§5 的"暂定"到此定稿。
+
+| 键 | 类型和取值 | 默认 | 不合理时 |
+|---|---|---|---|
+| `theme` | 字符串（名字或绝对路径），或 `{ light, dark }` | `{ light = "Kelp Light", dark = "Kelp Dark" }` | 见 §8.2 |
+| `[colors.terminal]`、`[colors.ui]` | 和主题文件相同 | 空 | 由 `ThemeOverrides::from_table` 逐项报问题 |
+| `[text] minimum_contrast` | 浮点数，1–21 | 1.1 | 换成默认值 |
+| `[text] bold_is_bright` | 布尔 | false | 换成默认值 |
+| `[window] tab_position` | `"top"` / `"left"` / `"right"` | `"top"` | 换成默认值 |
+| `[window] sidebar_width` | 数字，160–400（pt） | 220 | 超出范围时夹到范围内，并报问题 |
+| `[font] cell_height` | 浮点倍数，0.8–2.0，乘在字体的自然行高上 | 1.0 | 换成默认值 |
+
+- `cell_height` 用倍数，和 WezTerm 的 `line_height` 一样。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15；Ghostty 的整数（px）写法没法无损换算，列进"未映射"。度量由 kelp-31 实现，单位已告知他。
+- 字符串值都照 `MAX_NAME_CHARS` 限长（a63d413）。
+- **类型错误只影响所在的那一节**。现在 `RawConfig` 整体反序列化，任何一处类型错都会让整份配置回到默认值。键多了以后，`tab_position = 1` 这样的错就会把字体也重置掉。所以改成按节反序列化：哪一节类型错，就只有那一节用默认值，其他节照常生效，并报一条问题。这一处改动在 kelp-aa 的 `config.rs` 上，动手前先告诉他。
+- `KNOWN` 要能表示顶层的单值键（`theme`）。`[colors]` 只检查到节这一层，下面的键由 `ThemeOverrides::from_table` 检查。
+
+### 9.2 热重载
+
+- **文件监视用 `notify` 8.2**，不在 kelp-platform 里自己封装 FSEvents：
+  - 【事实】notify 8.2.0 的许可是 CC0-1.0，在 `deny.toml` 的白名单里。它在 macOS 上默认的后端依赖 fsevent-sys 4.1.0（MIT），notify-types 2.0.0 是 MIT OR Apache-2.0。完整的依赖树在接入时用 `cargo deny check licenses` 查。
+  - 理由：以后上 Windows、Linux 时，notify 已经有 ReadDirectoryChangesW 和 inotify 的后端，我们不用自己写三套 unsafe 代码。WezTerm 也用它（theming §8）。
+- **监视哪些路径**（都不递归）：
+  - 配置文件所在的目录：编辑器保存时常是"写临时文件再改名"，只盯文件本身会丢事件；
+  - `themes/` 目录；
+  - `theme` 写成绝对路径时，那个文件所在的目录；
+  - 上面的路径是符号链接时（dotfiles 常这样放），还要盯 `canonicalize` 之后真实所在的目录。【推断】FSEvents 按真实路径报事件，改 dotfiles 仓库里的文件时，`~/.config` 那边收不到。
+  - 每次重载之后重新算一遍要盯的路径（主题可能换了）。
+- **去抖 100 ms，在主线程上做**：notify 的回调线程只过滤路径，然后 `proxy.send_event(UserEvent::ConfigChanged)`。app 收到后把 `reload_at` 设成"现在 + 100 ms"，后面再来的事件会把它往后推。到点后在 `about_to_wait` 里重载，用的是和 `agent_wake_at` 一样的 `WaitUntil` 机制，不另开定时线程，也不引入 debouncer crate。
+- **重载的流程**：
+  1. 调 `config::load`，再解析主题；
+  2. 和旧的 `Config`、旧的 `Theme` 比较，只重建变了的部分：
+
+  | 变了什么 | 做什么 |
+  |---|---|
+  | `font` 的 family、fallback、size、cell_height | `renderer.set_font(FontConfig)`（kelp-31 178b359），然后用 `grid_size_for(chrome.grid)` 重算网格，再调 `grid_changed` |
+  | 主题（选择、覆盖项、主题文件的内容） | 重新解析主题，和当前的 `Theme` 不同时调 `apply_theme`（§8.4） |
+  | `minimum_contrast`、`bold_is_bright` | 调对应的 setter |
+  | `tab_position`、`sidebar_width` | `relayout` |
+  | 都没变 | 什么也不做 |
+
+  - 比较的是"主题解析的结果"而不是配置里的名字，这样只改了主题文件内容时也能生效。
+- **字号和 Cmd+=/-/0 的关系**：Cmd+=/- 改的是运行时的字号，不写回配置文件。重载时，配置里的 `font.size` 没变就保留用户临时调过的字号；变了就以新配置为准。Reset font size（Cmd+0）回到配置里的值。
+- **出错时**：
+  - 重载时文件有语法错、或者读不出来：**整份保留旧配置**，不退回默认值（WezTerm、Alacritty 的做法，theming §8）。启动时没有旧配置，才用默认值。`config::Loaded` 要多一个字段，区分"整份不可用"和"单项有问题"；
+  - 单项有问题：照常应用其余部分，报问题；
+  - 报问题沿用 kelp-aa 现有的窗口提示（`report_config_problems`）。问题列表和上次一样时不再提示，免得每保存一次就弹一次。顶部的浮层和 "Open config file" 按钮（theming §10.1）以后再做。
+- **菜单**：在应用菜单里加 "Reload configuration"（⌘⇧,，和 Ghostty 一样）。【实测】（进程内合成 NSEvent）key equivalent 要写成 Shift 之后的字符 `<` 加 Cmd+Shift；写 `,` 加 Shift 匹配不上，和 Cmd+Shift+[ 要写 `{` 是同一回事。真实键盘上的表现放进手动验证。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
+- 只看关心的文件：目录里别的文件（Kelp 自己写的会话记录、编辑器的交换文件）变了不触发。【限制】启动时配置目录还不存在、之后才建的，盯不到，要用菜单重载一次或者重启。
+- 在 `set_font` 进 main 之前，改字体族、回退列表、行高时，提示 "apply after Kelp restarts"；改字号马上生效。
+- 【待验证】Kelp 自己会不会触发重载：Kelp 从不写配置文件，只有 `kelp import --write` 会写，那时触发一次重载正好。
+
+### 9.3 配置导入（`kelp import`）
+
+- 子命令：`kelp import otty|ghostty|itermcolors [路径]`。CLI 的解析归 kelp-aa（kelp-cli），转换逻辑放在 kelp-app 的独立模块 `import/`，是纯函数，方便测试。接口在动手前和 kelp-aa 对齐。
+- 顺序：先做 Otty，再做 Ghostty，最后做 `.itermcolors`（用户决定 5）。
+- **Otty**：
+  - 默认路径是 `~/.config/otty/config.toml`（theming §9.4 观察到的本机文件）。
+  - 它不是合法的 TOML（同一个键写了两次），所以要按行宽松解析，规则和 Ghostty 一样（theming §9.4 第 1、2 条）。Otty 和 Ghostty 共用这一个解析器。
+  - `.ottytheme` 是合法的 TOML，用 `toml` crate 解析。
+  - 要映射的项（theming §9.5 第 3 条）：
+    - `theme` 和 `theme-dark` → `theme = { light, dark }`；
+    - `font-family`：拆成族名和字重，字重进报告；
+    - `font-size`；
+    - `adjust-cell-height`：百分比换算成 `cell_height`；
+    - `palette-N` 和颜色项 → `[colors.terminal]`；
+    - `.ottytheme` 的 `[terminal]` 和 tab、sidebar、titlebar 的 background/foreground → 主题文件和 `[ui]`。
+- **输出**：
+  - 默认把生成的 `config.toml` 片段打印到 stdout，主题写进 `~/.config/kelp/themes/`（同名文件已存在时不覆盖，改名后再写，并在报告里说明）；
+  - 加 `--write` 时：配置文件不存在就直接写；已经存在就写成 `config.imported.toml`，让用户自己合并（theming §9.5 第 1 条）。
+  - 最后打印一份报告，分"已映射""近似映射""未映射"三栏，每个键都列出来。快捷键不导入，列在"未映射"里。
+- 导入时，如果引用的主题名在 Kelp 里有同名的自带主题，就直接引用；没有的话，把颜色展开写成主题文件（theming §9.2）。
+- `.itermcolors`：用 `plist` crate 读（MIT，接入时先跑 `cargo deny` 查），只导入主题。`Color Space` 是 P3 或 Calibrated 时要转换色彩空间，theming §9.1 记为待验证，做到这一步时先实测。
+
+### 9.4 实现顺序
+
+kelp-f1 定的顺序，命令表扩展插在 2 之前：
+
+1. 命令表扩展：字号加减、`When` 和菜单项变灰、`dispatch`；
+2. 配置键（§9.1）和热重载（§9.2）。"Reload configuration" 这条命令跟热重载一起加，在那之前它没有可执行的内容；
+3. 外观切换链路（§8.4、§8.5）。依赖 kelp-31 的 `from_toml`，以及内核 `set_palette` 带 appearance 的接口；
+4. 自带主题（§8.8）；
+5. `kelp import`（§9.3）。
+
+## 10. 命令表（orchestrator 已审）
 
 依据：用户已定"菜单栏、右键菜单、命令面板、快捷键共用一份命令表"（`kelp-core.md` 末尾）。本节只写设计，代码等 kelp-aa 那批合入 main、我 rebase 之后再动。现状以 kelp-aa 的 `13e4c74` 为准。
 
@@ -373,6 +583,7 @@ pub enum When {
     HasTab,            // Close tab
     MultipleTabs,      // 上一个 / 下一个 tab
     TabExists(usize),  // Select tab N
+                       // Select last tab 用 HasTab：有 tab 就能选到最后一个
     HasLinkUnderPointer, // 右键菜单里的 Open link / Copy link
 }
 
@@ -425,7 +636,7 @@ pub enum Place {
 ### 10.4 用户改快捷键（只定位置）
 
 - 位置：配置文件里单独一节，键是命令的字符串 `id`，值是快捷键列表。设为空表示解绑。语法（键名风格、修饰键写法、怎么解绑）等调研的导入一节出来再定。
-- 加载顺序：表里的默认值 → 配置覆盖 → 冲突检查（同一个快捷键绑了两条命令，报配置问题，后写的生效）。
+- 加载顺序：表里的默认值 → 配置覆盖 → 冲突检查。同一个按键绑了多个命令就报错，作为配置问题列出来。【事实】TOML 里同一张表写两次相同的键会直接解析失败，所以"后写的生效"不成立，不能靠写的先后来消解冲突。
 - 菜单栏要用覆盖后的结果重新生成：热重载时调 `MenuBar::install` 重装。重装时旧的 `MenuBar` 要先保留，等新菜单装上再 drop，避免中间有一段时间菜单失效。
 - 只有带 Cmd 的组合装成 key equivalent，这条规则不变，用户绑定的组合也一样。
 

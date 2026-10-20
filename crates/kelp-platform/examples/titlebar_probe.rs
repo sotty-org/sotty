@@ -156,6 +156,9 @@ mod macos {
             titlebar_h
         );
         let mut buttons = Vec::new();
+        // 关闭按钮中心距窗口顶边的距离。不能用 content 里的坐标：标准标题栏时 content 在
+        // 标题栏下面，按钮的 y 是负的，还要加上标题栏高度。
+        let mut close_top = None;
         for (label, b) in [
             ("close", NSWindowButton::CloseButton),
             ("mini", NSWindowButton::MiniaturizeButton),
@@ -165,6 +168,13 @@ mod macos {
                 let r = rect_in_content(&button, &content);
                 println!("  {label:5} {}", fmt(r));
                 buttons.push(r);
+                if close_top.is_none() {
+                    let w = button.convertRect_toView(button.bounds(), None);
+                    close_top = Some((
+                        w.origin.x + w.size.width / 2.0,
+                        frame.size.height - (w.origin.y + w.size.height / 2.0),
+                    ));
+                }
             }
         }
         if let (Some(first), Some(last)) = (buttons.first(), buttons.last()) {
@@ -179,11 +189,7 @@ mod macos {
             ("content (x=400, 200 from top)", 400.0, 200.0),
         ] {
             let (x, top) = if top < 0.0 {
-                let r = buttons.first().copied().unwrap_or(NSRect::ZERO);
-                (
-                    r.origin.x + r.size.width / 2.0,
-                    r.origin.y + r.size.height / 2.0,
-                )
+                close_top.unwrap_or((0.0, 0.0))
             } else {
                 (x, top)
             };

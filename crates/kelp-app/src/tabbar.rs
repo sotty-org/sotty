@@ -137,9 +137,15 @@ pub fn layout(bar: Rect, start: f32, count: usize, active: usize) -> Layout {
             }
         })
         .collect();
-    // 加号跟在最后一个 tab 后面，tab 太多时贴着右边。
+    // 加号跟在最后一个 tab 后面，tab 太多时贴着右边。窗口窄到 `start` 右边放不下加号时
+    // 宽度为 0：不画、点不到，也不伸出 tab 栏右边或者退到红绿灯下面。
     let plus_x = start + total.min(avail);
-    let plus = Rect::new(plus_x, bar.y, PLUS_WIDTH, height);
+    let plus_w = if bar.x + bar.w - start >= PLUS_WIDTH {
+        PLUS_WIDTH
+    } else {
+        0.0
+    };
+    let plus = Rect::new(plus_x, bar.y, plus_w, height);
     Layout {
         bar,
         start,
@@ -344,6 +350,9 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
     }
     ui.pop_clip();
 
+    if layout.plus.w == 0.0 {
+        return;
+    }
     if model.hovered == Some(Hit::Plus) {
         let bg = Rect::new(
             layout.plus.x + 4.0,
@@ -394,6 +403,32 @@ mod tests {
         let w = l.tabs[0].tab.w;
         assert!((w - (600.0 - PLUS_WIDTH) / 5.0).abs() < 0.01);
         assert_eq!(l.tabs[4].tab.x + w, l.plus.x);
+    }
+
+    #[test]
+    fn plus_stays_inside_a_narrow_bar() {
+        let reserve = 77.0;
+        for width in [
+            0.0,
+            50.0,
+            reserve,
+            reserve + PLUS_WIDTH - 1.0,
+            reserve + PLUS_WIDTH,
+        ] {
+            for count in [0, 1, 3] {
+                let bar = Rect::new(0.0, 0.0, width, H);
+                let l = super::layout(bar, reserve, count, 0);
+                let p = l.plus;
+                assert!(p.x + p.w <= width + 0.01, "{width} {count}: {p:?}");
+                assert!(p.w == 0.0 || p.x >= reserve, "{width} {count}: {p:?}");
+                if p.w == 0.0 {
+                    assert_ne!(hit(&l, p.x, H / 2.0), Some(Hit::Plus));
+                }
+            }
+        }
+        // 刚好放得下时照常显示
+        let l = super::layout(Rect::new(0.0, 0.0, reserve + PLUS_WIDTH, H), reserve, 0, 0);
+        assert_eq!(l.plus.w, PLUS_WIDTH);
     }
 
     #[test]

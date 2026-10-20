@@ -3,8 +3,13 @@
 //! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，通过 [`EventLoopProxy`] 把唤醒和内核事件送回来。
 //! 渲染器还没接入，`RedrawRequested` 里只刷新快照。
 
+#[cfg(target_os = "macos")]
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::ExitStatus;
+#[cfg(target_os = "macos")]
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -31,12 +36,13 @@ use kelp_render::{
 };
 
 use crate::chrome::{self, Chrome, ChromeInput, TabPlacement};
-use crate::commands::{self, Action, Platform};
-use crate::config::{self, Config};
+use crate::commands::{self, Action, CommandState, Dispatch, Platform};
+use crate::config::{self, Config, ThemeSpec};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
-use crate::pane::{Pane, SpawnOptions, WakeupGate};
+use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
 use crate::probe;
+use crate::reload;
 use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabs::{TabId, TabList};
@@ -78,6 +84,8 @@ pub enum UserEvent {
     AgentProbe(probe::ProbeResult),
     /// `session.list`：主线程把会话列表发回给 IPC 线程。
     SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>),
+    /// 配置文件或者主题文件变了（notify 的线程发来，还没去抖）。
+    ConfigChanged,
 }
 
 /// IPC 线程 → 主线程。EventLoopProxy 放在锁里，保证 Sync。
@@ -145,6 +153,9 @@ struct WindowState {
     grid: GridState,
     /// 窗口里各区域的位置（tab 栏、网格、拖动区），窗口尺寸、全屏、scale 变化时重算。
     chrome: Chrome,
+    /// 渲染器正在用的 scale factor。物理像素和逻辑 pt 的换算都用它，不用
+    /// `window.scale_factor()`：`set_scale_factor` 失败时渲染器还停在旧值，两边要一致。
+    scale: f64,
     focused: bool,
     occluded: bool,
     /// 失败帧的重试节奏。
@@ -169,6 +180,12 @@ pub struct App {
     config: Config,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
     config_problems: Vec<String>,
+    /// 上次告诉过用户的配置问题。重载后问题没变就不再弹提示。
+    reported_problems: Vec<String>,
+    /// 监视配置和主题文件；起不来时为 None，只能用菜单的 Reload configuration。
+    config_watch: Option<(reload::Targets, reload::Watcher)>,
+    /// 文件变化的去抖，到点后在 about_to_wait 里重读。
+    reload_debounce: reload::Debounce,
     core_factory: Option<CoreFactory>,
     window: Option<WindowState>,
     tabs: TabList,
@@ -197,8 +214,49 @@ pub struct App {
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
     ipc: Option<kelp_ipc::ServerHandle>,
     tokens: Tokens,
+    /// 运行时的字号（pt），Cmd+=/- 调的是它；Reset font size 回到 `config.font.size`。
+    font_size: f32,
     #[cfg(target_os = "macos")]
     menu_bar: Option<kelp_platform::MenuBar>,
+    /// 给菜单的 validateMenuItem 用的状态快照，每轮事件之后同步。
+    #[cfg(target_os = "macos")]
+    menu_state: Rc<MenuState>,
+}
+
+/// AppKit 问菜单项能不能用时，App 正被事件循环借着，拿不到。所以 App 每轮事件之后把要用的
+/// 状态抄一份到这里，菜单的回调只读它。选区随时会变（子进程输出也会清掉它），不抄，用时锁
+/// 活动 tab 的内核现查。
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct MenuState {
+    tab_count: Cell<usize>,
+    active_core: RefCell<Option<SharedCore>>,
+}
+
+#[cfg(target_os = "macos")]
+impl CommandState for MenuState {
+    fn tab_count(&self) -> usize {
+        self.tab_count.get()
+    }
+
+    fn has_selection(&self) -> bool {
+        // 同步时正借着（理论上不会和菜单回调重叠）就当作有，宁可多一次空操作，也不让 Cmd+C 变灰。
+        self.active_core.try_borrow().map_or(true, |core| {
+            core.as_ref()
+                .is_some_and(|core| core.lock().selection_text().is_some())
+        })
+    }
+}
+
+impl CommandState for App {
+    fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    fn has_selection(&self) -> bool {
+        self.active_pane()
+            .is_some_and(|p| p.core().lock().selection_text().is_some())
+    }
 }
 
 impl App {
@@ -211,8 +269,12 @@ impl App {
         Self {
             proxy,
             core_factory,
+            font_size: loaded.config.font.size,
             config: loaded.config,
+            reported_problems: loaded.problems.clone(),
             config_problems: loaded.problems,
+            config_watch: None,
+            reload_debounce: reload::Debounce::default(),
             window: None,
             tabs: TabList::default(),
             panes: HashMap::new(),
@@ -232,6 +294,8 @@ impl App {
             tokens: Tokens::default(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
+            #[cfg(target_os = "macos")]
+            menu_state: Rc::default(),
         }
     }
 
@@ -262,36 +326,38 @@ impl App {
         }
 
         let size = window.inner_size();
+        let scale = window.scale_factor();
         let proxy = self.proxy.clone();
         let renderer = Renderer::new(
             GpuContext::new()?,
             window.clone(),
             (size.width, size.height),
-            window.scale_factor(),
+            scale,
             render_config(&self.config),
             Arc::new(move || {
                 let _ = proxy.send_event(UserEvent::RenderWake);
             }),
         )?;
         set_window_background(&window, renderer.theme());
+        // 先显示再读标题栏几何：显示前读到的可能还是旧的（之后有变化由
+        // `relayout_if_changed` 兜底）。
+        window.set_visible(true);
         let chrome = chrome::layout(&chrome_input(&window, renderer.window_rect()));
         let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
-        window.set_visible(true);
         self.report_config_problems(&window, renderer.missing_fonts());
 
         info!(
-            "window created, scale factor {}, grid {}x{}",
-            window.scale_factor(),
-            grid.cols,
-            grid.rows
+            "window created, scale factor {scale}, grid {}x{}",
+            grid.cols, grid.rows
         );
         self.window = Some(WindowState {
             window,
             renderer,
             grid: GridState::new(grid),
             chrome,
+            scale,
             focused: true,
             occluded: false,
             ime_area: None,
@@ -487,12 +553,17 @@ impl App {
 
     /// agent 的定时事情到点了：补上被推迟的探测；融合窗口结束让 tab 图标变了，重画
     /// （tab 栏按状态缓存，状态变了才重建），用户正看着的那次 done 记为已读。
-    /// 除了渲染以外要按时醒来的事：agent 的定时（融合窗口、补探测）和拖选区的自动滚动。
+    /// 除了渲染以外要按时醒来的事：agent 的定时（融合窗口、补探测）、拖选区的自动滚动和
+    /// 配置重载的去抖。
     fn timers(&self) -> Option<Instant> {
-        [self.agent_wake_at, self.autoscroll_at]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.agent_wake_at,
+            self.autoscroll_at,
+            self.reload_debounce.due(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn agent_timers(&mut self, now: Instant) {
@@ -611,7 +682,7 @@ impl App {
     }
 
     fn perform(&mut self, event_loop: &ActiveEventLoop, action: Action) {
-        debug!("shortcut {action:?}");
+        debug!("command {}", commands::id(action));
         let previous = self.tabs.active();
         match action {
             Action::NewTab => self.open_tab(event_loop),
@@ -638,11 +709,124 @@ impl App {
             }
             Action::Quit => event_loop.exit(),
             Action::Copy => self.copy_selection(),
-            Action::Paste => self.paste(),
+            Action::Paste => {
+                // 菜单先于输入法拿到 Cmd+V。不先丢掉组字的话，粘贴的内容会插在组字前面
+                // （kelp-shell.md §10.3）。
+                if let Some(id) = previous {
+                    self.cancel_composition(id);
+                }
+                self.paste();
+            }
             Action::ScrollPageUp => self.scroll(ViewportScroll::Pages(1)),
             Action::ScrollPageDown => self.scroll(ViewportScroll::Pages(-1)),
             Action::ScrollToTop => self.scroll(ViewportScroll::Top),
             Action::ScrollToBottom => self.scroll(ViewportScroll::Bottom),
+            Action::IncreaseFontSize => self.set_font_size(self.font_size + FONT_SIZE_STEP),
+            Action::DecreaseFontSize => self.set_font_size(self.font_size - FONT_SIZE_STEP),
+            Action::ResetFontSize => self.set_font_size(self.config.font.size),
+            Action::ReloadConfiguration => self.reload_config(true),
+        }
+    }
+
+    /// 按当前配置（重新）开始监视配置文件和主题文件。要盯的路径没变时什么也不做。
+    fn watch_config(&mut self) {
+        let Some(path) = config::default_path() else {
+            return;
+        };
+        let theme_files: Vec<PathBuf> = match &self.config.theme {
+            ThemeSpec::Fixed(name) => vec![name.clone()],
+            ThemeSpec::System { light, dark } => vec![light.clone(), dark.clone()],
+        }
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .collect();
+        let themes_dir = path.parent().map(|dir| dir.join("themes"));
+        let targets = reload::Targets::new(&path, &theme_files, themes_dir.as_deref());
+        if self
+            .config_watch
+            .as_ref()
+            .is_some_and(|(t, _)| *t == targets)
+        {
+            return;
+        }
+        let proxy = Mutex::new(self.proxy.clone());
+        let watcher = reload::watch(targets.clone(), move || {
+            let _ = proxy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send_event(UserEvent::ConfigChanged);
+        });
+        self.config_watch = watcher.map(|w| (targets, w));
+    }
+
+    /// 重读配置，只重建变了的部分（kelp-shell.md §9.2）。文件整份不可用时保留旧配置。
+    /// `manual` 是菜单的 Reload configuration：有问题时总要提示一次，让用户知道重载做了。
+    fn reload_config(&mut self, manual: bool) {
+        let Some(path) = config::default_path() else {
+            return;
+        };
+        let (mut problems, closing) = match config::reload(&path) {
+            Err(problems) => (problems, "Kelp kept the previous settings."),
+            Ok(loaded) => {
+                let changes = reload::Changes::between(&self.config, &loaded.config);
+                self.config = loaded.config;
+                let mut problems = loaded.problems;
+                problems.extend(self.apply_config(&changes));
+                (problems, "Kelp used the default value for each of these.")
+            }
+        };
+        config::cap(&mut problems);
+        for problem in &problems {
+            warn!("config: {}", crate::sanitize::clean(problem, 300));
+        }
+        if reload::should_report(&problems, &self.reported_problems, manual)
+            && let Some(w) = &self.window
+        {
+            show_notice(&w.window, &config_problem_detail(&problems, closing));
+        }
+        self.reported_problems = problems;
+        self.watch_config();
+    }
+
+    /// 把新配置里变了的部分用上。返回要告诉用户的说明（现在还不能热切换的项）。
+    fn apply_config(&mut self, changes: &reload::Changes) -> Vec<String> {
+        let mut notes = Vec::new();
+        // 配置里的字号没变时保留 Cmd+=/- 调过的字号。
+        if changes.font_size {
+            self.set_font_size(self.config.font.size);
+        }
+        // 换字体族要等渲染端的 set_font（kelp-shell.md §9.2）。
+        if changes.font_face {
+            notes.push(
+                "Font family, fallback and cell height changes apply after Kelp restarts"
+                    .to_owned(),
+            );
+        }
+        notes
+    }
+
+    /// 换字号，限制在配置允许的范围里。渲染器返回的是整窗的网格，不能直接用：网格只占
+    /// `chrome.grid` 那一块，要按它重算。
+    fn set_font_size(&mut self, size: f32) {
+        let size = size.clamp(config::MIN_FONT_SIZE, config::MAX_FONT_SIZE);
+        let Some(w) = &mut self.window else { return };
+        if let Err(err) = w.renderer.set_font_size(size) {
+            warn!("failed to set font size {size}: {err:#}");
+            return;
+        }
+        self.font_size = size;
+        w.tab_bar = None;
+        let grid = w.renderer.grid_size_for(w.chrome.grid);
+        self.grid_changed(grid);
+    }
+
+    /// 把菜单回调要用的状态抄过去（见 [`MenuState`]）。
+    #[cfg(target_os = "macos")]
+    fn sync_menu_state(&self) {
+        self.menu_state.tab_count.set(self.tabs.len());
+        if let Ok(mut core) = self.menu_state.active_core.try_borrow_mut() {
+            *core = self.active_pane().map(|p| p.core().clone());
         }
     }
 
@@ -779,15 +963,16 @@ impl App {
             }
             return;
         }
-        if let Some(action) = commands::lookup(
+        match commands::dispatch(
             Platform::current(),
             &event.logical_key,
             self.modifiers.state(),
+            event.repeat,
+            self,
         ) {
-            if commands::runs_on(action, event.repeat) {
-                self.perform(event_loop, action);
-            }
-            return;
+            Dispatch::Run(action) => return self.perform(event_loop, action),
+            Dispatch::Swallow => return,
+            Dispatch::Unbound => {}
         }
 
         let Some(id) = self.tabs.active() else { return };
@@ -1010,29 +1195,14 @@ impl App {
         if problems.is_empty() {
             return;
         }
-        let detail = config_problem_detail(&problems);
-        #[cfg(target_os = "macos")]
-        if let Ok(handle) = window.window_handle()
-            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-        {
-            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-            unsafe {
-                kelp_platform::notice(
-                    handle.ns_view,
-                    "Some settings could not be applied",
-                    &detail,
-                )
-            };
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (window, detail);
+        show_notice(window, &config_problem_detail(&problems, STARTUP_CLOSING));
     }
 
     /// 按现在的指针位置、tab 布局和各 tab 的 bypass 标记设置原生 tooltip。每轮事件之后都调
     /// （见 `about_to_wait`），所以 tab 关闭、切换、布局变化、agent 退出之后不会残留。
     fn update_tooltip(&mut self) {
         let Some(w) = &self.window else { return };
-        let scale = w.window.scale_factor();
+        let scale = w.scale;
         let pointer = self
             .pointer
             .map(|(x, y)| ((x / scale) as f32, (y / scale) as f32));
@@ -1069,8 +1239,7 @@ impl App {
 
     /// 物理像素坐标换成逻辑 pt。
     fn logical(w: &WindowState, pos: (f64, f64)) -> (f32, f32) {
-        let scale = w.window.scale_factor();
-        ((pos.0 / scale) as f32, (pos.1 / scale) as f32)
+        ((pos.0 / w.scale) as f32, (pos.1 / w.scale) as f32)
     }
 
     fn in_tab_bar(&self, pos: (f64, f64)) -> bool {
@@ -1096,9 +1265,26 @@ impl App {
         }
     }
 
+    /// 标题栏几何可能在没有 `Resized` 的时候变：进出全屏的动画结束、窗口刚显示出来。
+    /// 每轮事件之后重读一次（几次 objc 调用），变了才重排、重算网格。
+    fn relayout_if_changed(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        let chrome = chrome::layout(&chrome_input(&w.window, w.renderer.window_rect()));
+        if chrome == w.chrome {
+            return;
+        }
+        w.chrome = chrome;
+        w.tab_bar = None;
+        let grid = w.renderer.grid_size_for(w.chrome.grid);
+        self.grid_changed(grid);
+    }
+
     /// 在 tab 栏的拖动区（不在 tab、×、+ 上）按下左键：单击拖动窗口，双击按系统设置缩放或
     /// 最小化（kelp-shell.md §2.4）。winit 在 mouseDown 里同步分发事件，这时 AppKit 的
-    /// 当前事件就是这次按下。
+    /// 当前事件就是这次按下。Ctrl+点击在 macOS 上等于右键，由平台层判断后不拖。
+    ///
+    /// 开始拖动后，这次按下的 mouseUp 可能被系统吃掉，所以这里不记任何要等松开才清的状态
+    /// （`pressed_close` 之类），以后加按下时的状态也要遵守这一条。
     fn titlebar_press(&self, pos: (f64, f64)) {
         let Some(w) = &self.window else { return };
         let (x, y) = Self::logical(w, pos);
@@ -1146,7 +1332,7 @@ impl App {
     fn link_under(&self, pos: (f64, f64)) -> Option<kelp_core::Hyperlink> {
         let w = self.window.as_ref()?;
         let m = w.renderer.cell_metrics();
-        let origin = grid_origin_px(w.chrome.grid, w.window.scale_factor());
+        let origin = grid_origin_px(w.chrome.grid, w.scale);
         let point = cell_at(pos, origin, (m.cell_w, m.cell_h), w.grid.current())?;
         self.active_pane()?.link_at(point)
     }
@@ -1370,11 +1556,17 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(target_os = "macos")]
         {
             let proxy = self.proxy.clone();
-            self.menu_bar =
-                kelp_platform::MenuBar::install(&commands::menu_bar(), move |id, repeat| {
+            let state = self.menu_state.clone();
+            self.menu_bar = kelp_platform::MenuBar::install(
+                &commands::menu_bar(),
+                move |id, repeat| {
                     let _ = proxy.send_event(UserEvent::Command(id, repeat));
-                });
+                },
+                move |id| commands::menu_item_enabled(id, &*state),
+            );
+            self.sync_menu_state();
         }
+        self.watch_config();
         let proxy = Mutex::new(self.proxy.clone());
         self.prober = probe::Prober::spawn(move |result| {
             let _ = proxy
@@ -1421,10 +1613,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             UserEvent::Command(id, repeat) => {
-                // 菜单的快捷键在自动重复时也会触发，和键盘路径用同一条规则过滤。
-                if let Some(action) = commands::action(id)
-                    && commands::runs_on(action, repeat)
-                {
+                // 菜单的快捷键在自动重复时也会触发，和键盘路径用同一条规则过滤。菜单项变灰
+                // 时 AppKit 不会回调，这里再按 App 自己的状态查一次：菜单的快照可能晚一轮。
+                if let Dispatch::Run(action) = commands::dispatch_menu(id, repeat, self) {
                     self.perform(event_loop, action);
                 }
             }
@@ -1441,6 +1632,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::SessionList(reply) => {
                 let _ = reply.send(self.session_list());
             }
+            UserEvent::ConfigChanged => self.reload_debounce.poke(Instant::now()),
         }
     }
 
@@ -1454,7 +1646,13 @@ impl ApplicationHandler<UserEvent> for App {
             self.autoscroll(now);
         }
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
+        if self.reload_debounce.take_due(now) {
+            self.reload_config(false);
+        }
+        self.relayout_if_changed();
         self.update_tooltip();
+        #[cfg(target_os = "macos")]
+        self.sync_menu_state();
         // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
         if self.apply_pending_grid() {
             self.redraw();
@@ -1586,6 +1784,9 @@ impl ApplicationHandler<UserEvent> for App {
                     .map(|w| w.renderer.set_scale_factor(scale_factor));
                 match applied {
                     Some(Ok(_)) => {
+                        if let Some(w) = &mut self.window {
+                            w.scale = scale_factor;
+                        }
                         self.relayout();
                         if let Some(w) = &self.window {
                             let grid = w.renderer.grid_size_for(w.chrome.grid);
@@ -1687,7 +1888,7 @@ fn font_problems(missing: &[String], family: &str) -> Vec<String> {
 }
 
 /// 提示框里的说明：最多列 [`MAX_SHOWN_PROBLEMS`] 条，每条清理过（里面可能引用了文件内容）。
-fn config_problem_detail(problems: &[String]) -> String {
+fn config_problem_detail(problems: &[String], closing: &str) -> String {
     let mut lines: Vec<String> = problems
         .iter()
         .take(MAX_SHOWN_PROBLEMS)
@@ -1697,11 +1898,30 @@ fn config_problem_detail(problems: &[String]) -> String {
         lines.push(format!("and {} more", problems.len() - MAX_SHOWN_PROBLEMS));
     }
     lines.push(String::new());
-    lines.push("Kelp started with defaults where a setting could not be used.".to_owned());
+    lines.push(closing.to_owned());
     lines.join("\n")
 }
 
+const STARTUP_CLOSING: &str = "Kelp started with defaults where a setting could not be used.";
+
+/// 在窗口上挂一个不阻塞的原生提示，说明哪些配置没能用上。
+fn show_notice(window: &Window, detail: &str) {
+    #[cfg(target_os = "macos")]
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+    {
+        // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+        unsafe {
+            kelp_platform::notice(handle.ns_view, "Some settings could not be applied", detail)
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, detail);
+}
+
 const MAX_SHOWN_PROBLEMS: usize = 8;
+/// Cmd+= / Cmd+- 每次改多少 pt。
+const FONT_SIZE_STEP: f32 = 1.0;
 
 /// winit 的鼠标键 → 内核的。别的键（多出来的侧键）不处理。
 fn core_button(button: MouseButton) -> Option<kelp_core::MouseButton> {
@@ -2285,12 +2505,12 @@ mod tests {
     #[test]
     fn config_problems_are_listed_cleaned_and_capped() {
         let problems: Vec<String> = (0..10).map(|i| format!("problem {i}\u{202E}")).collect();
-        let detail = config_problem_detail(&problems);
+        let detail = config_problem_detail(&problems, STARTUP_CLOSING);
         assert!(detail.starts_with("problem 0\nproblem 1\n"), "{detail}");
         assert!(!detail.contains('\u{202E}'));
         assert!(!detail.contains("problem 8"));
         assert!(detail.contains("and 2 more"));
-        assert!(detail.ends_with("Kelp started with defaults where a setting could not be used."));
+        assert!(detail.ends_with(STARTUP_CLOSING));
     }
 
     /// 配置里写了没装的字体：主字体说明改用了 Menlo，回退列表里的说明跳过了。
@@ -2313,7 +2533,7 @@ mod tests {
         );
         assert!(startup_problems(Vec::new(), &[], "Menlo").is_empty());
         // 只缺字体时也有内容可显示。
-        let detail = config_problem_detail(&font_problems(&missing[1..], "Menlo"));
+        let detail = config_problem_detail(&font_problems(&missing[1..], "Menlo"), STARTUP_CLOSING);
         assert!(
             detail.starts_with("Fallback font not found: No Such Symbols"),
             "{detail}"

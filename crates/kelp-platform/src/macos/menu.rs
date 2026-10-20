@@ -2,6 +2,10 @@
 //!
 //! 菜单项的 target 是一个自定义的 `KelpMenuTarget` 对象，命令编号放在 item 的 tag 里。
 //! NSMenuItem 对 target 是弱引用，所以 [`MenuBar`] 要一直持有它。
+//!
+//! 菜单项是否可用由 target 的 `validateMenuItem:` 问 app。注意：变灰的菜单项照样会吃掉
+//! 它的 key equivalent（按键不会再到视图的 keyDown，`tests/macos_menu.rs` 有回归测试），
+//! 所以"不可用时把按键交给终端"的命令不能装 key equivalent（`docs/design/kelp-shell.md` §10.3）。
 
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, Sel};
@@ -13,6 +17,7 @@ use crate::menu::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole}
 
 struct TargetIvars {
     on_command: Box<dyn Fn(CommandId, bool)>,
+    is_enabled: Box<dyn Fn(CommandId) -> bool>,
 }
 
 define_class!(
@@ -28,12 +33,25 @@ define_class!(
         fn perform_kelp_command(&self, sender: &NSMenuItem) {
             (self.ivars().on_command)(sender.tag() as CommandId, current_key_is_repeat(self.mtm()));
         }
+
+        /// AppKit 打开菜单、匹配 key equivalent 之前都会问；只问 target 是自己的那些项。
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            (self.ivars().is_enabled)(item.tag() as CommandId)
+        }
     }
 );
 
 impl MenuTarget {
-    fn new(mtm: MainThreadMarker, on_command: Box<dyn Fn(CommandId, bool)>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(TargetIvars { on_command });
+    fn new(
+        mtm: MainThreadMarker,
+        on_command: Box<dyn Fn(CommandId, bool)>,
+        is_enabled: Box<dyn Fn(CommandId) -> bool>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(TargetIvars {
+            on_command,
+            is_enabled,
+        });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -50,14 +68,18 @@ impl MenuBar {
     /// 回调的第二个参数表示触发它的是不是按住不放产生的自动重复。菜单的快捷键在自动重复时
     /// 也会触发，app 要按命令自己决定是否响应（按住 Cmd+W 不能把 tab 一个个全关掉）。
     ///
+    /// `is_enabled` 回答某个命令现在可不可用，不可用的项变灰。AppKit 在主线程上同步调用它，
+    /// 要快，不能阻塞。
+    ///
     /// 要在 NSApplication 完成启动之后调用（winit 里就是 `resumed`），并且事件循环要关掉
     /// winit 自带的默认菜单（`with_default_menu(false)`），否则会被它覆盖。
     pub fn install(
         spec: &MenuBarSpec,
         on_command: impl Fn(CommandId, bool) + 'static,
+        is_enabled: impl Fn(CommandId) -> bool + 'static,
     ) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
-        let target = MenuTarget::new(mtm, Box::new(on_command));
+        let target = MenuTarget::new(mtm, Box::new(on_command), Box::new(is_enabled));
         let app = NSApplication::sharedApplication(mtm);
 
         let menubar = NSMenu::new(mtm);
@@ -126,6 +148,12 @@ fn app_menu(
         empty(),
     ));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
+    if !spec.app_items.is_empty() {
+        for entry in &spec.app_items {
+            menu.addItem(&entry_item(mtm, target, entry));
+        }
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    }
 
     let services = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Services"));
     let services_item = item(mtm, "Services", None, "", empty());
