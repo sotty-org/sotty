@@ -11,7 +11,7 @@ alacritty_terminal 0.26.0 (tty, sync, event_loop)|kelp-term|crates/kelp-term/src
 vte 0.15.0 (parser), used under MIT|kelp-vt|crates/kelp-vt/src/parser/LICENSE-MIT
 Unicode Character Database 18.0 (generated tables)|kelp-vt|crates/kelp-vt/LICENSE-UNICODE
 Ghostty sprite drawing (commit 765ea37)|kelp-render|crates/kelp-render/LICENSE-ghostty
-Ghostty glyph constraints (commit 765ea37, Glyph.zig)|kelp-render|crates/kelp-render/LICENSE-ghostty
+Ghostty glyph constraints (commit 765ea37, Glyph.zig and renderer/cell.zig constraintWidth)|kelp-render|crates/kelp-render/LICENSE-ghostty
 Primer Primitives 7.17.1 (Kelp Light theme colors)|kelp-render|crates/kelp-render/themes/LICENSE-primer
 Catppuccin for Ghostty (commit b0b03cc, Catppuccin themes)|kelp-render|crates/kelp-render/themes/LICENSE-catppuccin
 Dracula for Ghostty (commit b0e6459, Dracula theme)|kelp-render|crates/kelp-render/themes/LICENSE-dracula
