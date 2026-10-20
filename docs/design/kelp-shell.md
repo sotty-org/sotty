@@ -409,7 +409,10 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 在最后一个 tab 上右键：Close tabs to the right 是灰的；只剩一个 tab 时 Close other tabs 也是灰的；
    - 在一个 tab 里跑 `cd /tmp && printf '\e]7;file://%s%s\a' "$(hostname)" "$PWD"`（手动报告目录），右键它选 Duplicate tab：新 tab 出现在它右边，`pwd` 是 `/private/tmp` 或 `/tmp`；在一个没有报告过目录的 tab 里 `cd /usr` 后 Duplicate，新 tab 在 `/usr`；再在活动 tab 以外的一个 tab 上右键选 New tab，新 tab 的目录是被点那个 tab 的，不是活动 tab 的；
    - Rename tab…：sheet 里预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
-   - 双击一个 tab：弹出同一个 Rename sheet；
+   - Rename 时在名字两头多敲几个空格：tab 上的名字没有空格；原样确认预填的标题（两头加了空格也算）时，标题不变成自定义名字，之后程序改标题照样跟着变；
+   - 在一个 tab 里跑 `sleep 2; printf '\e]2;after\a'`，马上打开 Rename sheet，等标题变成 after 之后直接按回车：标题是 after，再跑 `printf '\e]2;again\a'` 时变成 again（没有被固定成名字）；
+   - 用拼音输入法在 Rename 的输入框里打字，按回车选词：只是把字上屏，sheet 不关，标题不变；再按一次回车才确认；
+   - 双击一个 tab：弹出同一个 Rename sheet；点 tab A、点一下终端、马上再点 A：不弹 sheet；点 A、右键终端（关掉菜单）、再点 A：也不弹；
    - 先在终端里复制一段文字，再打开 Rename sheet：在输入框里按 ⌘A 全选、⌘C、⌘X、⌘V 都作用在输入框上，终端里没有粘贴进任何东西；终端里没有选区（菜单栏的 Copy 是灰的）时，输入框里的 ⌘C 照样能用；
    - 在一个 tab 里跑 `sleep 100`，在另一个 tab 上选 Close other tabs：只问一次（"Close other tabs?"，"1 tab has a running process."），选 Close 后只剩被点的 tab；
    - 改成竖排（`tab_position = "left"`），右键 tab：最后一项叫 Close tabs below，确认框的标题是 "Close tabs below?"；

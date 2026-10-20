@@ -107,6 +107,8 @@ pub enum UserEvent {
     RenameTab {
         tab: TabId,
         name: String,
+        /// sheet 打开时预填的标题。sheet 开着时程序可能改了标题，比对要用打开时的。
+        prefill: String,
     },
     /// 系统要退出（Dock 的 Quit、关机、注销），等 app 答复（kelp-shell.md §7）。
     TerminateRequested,
@@ -270,8 +272,8 @@ pub struct App {
     pointer: Option<(f64, f64)>,
     /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
     pressed_close: Option<TabId>,
-    /// 上一次在 tab 上按下：同一个 tab 上的连击（双击）是重命名。
-    last_tab_press: Option<(TabId, Instant)>,
+    /// tab 上的双击（重命名）。
+    tab_presses: TabPresses,
     /// 最近一次弹出的右键菜单是在哪里点的。菜单关掉之后才发出选中的项，那时用它。
     context_target: Option<ContextTarget>,
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
@@ -381,7 +383,7 @@ impl App {
             held_keys: HeldKeys::default(),
             pointer: None,
             pressed_close: None,
-            last_tab_press: None,
+            tab_presses: TabPresses::default(),
             context_target: None,
             tab_drag: None,
             ime_suppressed: false,
@@ -2082,21 +2084,29 @@ impl App {
     /// 不带修饰键的点击留给以后的选区和鼠标上报。
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         let Some(pos) = self.pointer else { return };
+        let hit = if self.in_chrome(pos) {
+            self.tab_bar_hit(pos)
+        } else {
+            None
+        };
+        // 点在 tab 以外（终端、tab 栏空白、×、+）就不算连击：A、终端、A 不是双击 A。
+        if !matches!(hit, Some(Hit::Tab(_))) {
+            self.tab_presses.interrupt();
+        }
         if self.in_chrome(pos) {
             // macOS 的惯例：Ctrl+点击等于右键。
             if self.modifiers.state().control_key() && self.tab_context_menu(pos) {
+                self.tab_presses.interrupt();
                 return;
             }
             let previous = self.tabs.active();
-            match self.tab_bar_hit(pos) {
+            match hit {
                 Some(Hit::Tab(i)) => {
-                    let now = Instant::now();
                     let id = self.tabs.get(i);
-                    let double = self.last_tab_press.is_some_and(|(tab, at)| {
-                        Some(tab) == id && now.duration_since(at) <= crate::mouse::multi_click()
+                    let double = id.is_some_and(|id| {
+                        self.tab_presses
+                            .press(id, Instant::now(), crate::mouse::multi_click())
                     });
-                    // 三击不算第二次双击。
-                    self.last_tab_press = if double { None } else { id.map(|t| (t, now)) };
                     self.tabs.select_index(i);
                     self.tab_switched(previous);
                     if double {
@@ -2590,18 +2600,20 @@ impl App {
             && let RawWindowHandle::AppKit(handle) = handle.as_raw()
         {
             let proxy = self.proxy.clone();
+            let prefill = pane.title.clone();
+            let shown = prefill.clone();
             // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
             unsafe {
                 kelp_platform::text_sheet(
                     handle.ns_view,
                     "Rename tab",
                     "Leave it empty to use the title the program sets.",
-                    &pane.title,
+                    &shown,
                     "Rename",
                     "Cancel",
                     move |name| {
                         if let Some(name) = name {
-                            let _ = proxy.send_event(UserEvent::RenameTab { tab, name });
+                            let _ = proxy.send_event(UserEvent::RenameTab { tab, name, prefill });
                         }
                     },
                 )
@@ -2611,11 +2623,11 @@ impl App {
         let _ = pane;
     }
 
-    fn renamed(&mut self, tab: TabId, name: &str) {
+    fn renamed(&mut self, tab: TabId, name: &str, prefill: &str) {
         let Some(pane) = self.panes.get(&tab) else {
             return;
         };
-        if keeps_program_title(pane.custom_title(), &pane.title, name) {
+        if keeps_program_title(pane.custom_title(), prefill, name) {
             return;
         }
         self.rename_tab(tab, Some(name));
@@ -2788,7 +2800,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::PasteDecision { id, paste } => self.paste_decided(id, paste),
             UserEvent::ContextCommand(id) => self.context_command(event_loop, id),
-            UserEvent::RenameTab { tab, name } => self.renamed(tab, &name),
+            UserEvent::RenameTab { tab, name, prefill } => self.renamed(tab, &name, &prefill),
             UserEvent::SessionList(reply) => {
                 let _ = reply.send(self.session_list());
             }
@@ -2968,6 +2980,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.grid_release(kelp_core::MouseButton::Left);
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed {
+                    // 右键、中键也打断 tab 上的双击。
+                    self.tab_presses.interrupt();
+                }
                 if let Some(button) = core_button(button) {
                     match state {
                         ElementState::Pressed => self.grid_press(button),
@@ -3297,8 +3313,31 @@ enum ContextTarget {
 }
 
 /// Rename 的 sheet 原样确认了程序设的标题：不算起名字，否则之后程序再改标题就不跟着变了。
-fn keeps_program_title(custom: Option<&str>, shown: &str, name: &str) -> bool {
-    custom.is_none() && name == shown
+fn keeps_program_title(custom: Option<&str>, prefill: &str, name: &str) -> bool {
+    custom.is_none() && name.trim() == prefill.trim()
+}
+
+/// tab 上的双击（重命名）：同一个 tab 上两次按下，间隔不超过系统的双击间隔，中间没有点过
+/// 别处。
+#[derive(Debug, Default)]
+struct TabPresses {
+    last: Option<(TabId, Instant)>,
+}
+
+impl TabPresses {
+    /// 在 `tab` 上按下，返回这次是不是双击。三击不算第二次双击。
+    fn press(&mut self, tab: TabId, now: Instant, interval: Duration) -> bool {
+        let double = self
+            .last
+            .is_some_and(|(t, at)| t == tab && now.duration_since(at) <= interval);
+        self.last = if double { None } else { Some((tab, now)) };
+        double
+    }
+
+    /// 点了别处（终端、tab 栏空白、右键）。
+    fn interrupt(&mut self) {
+        self.last = None;
+    }
 }
 
 /// winit 的鼠标键 → 内核的。别的键（多出来的侧键）不处理。
@@ -4060,8 +4099,44 @@ mod tests {
         assert!(keeps_program_title(None, "vim", "vim"));
         assert!(!keeps_program_title(None, "vim", "editor"));
         assert!(!keeps_program_title(None, "vim", ""));
+        // 两头多敲了空格也算原样确认。
+        assert!(keeps_program_title(None, "vim", "  vim "));
         // 已经起过名字：原样确认就是保留这个名字，清空才恢复。
         assert!(!keeps_program_title(Some("editor"), "editor", "editor"));
+    }
+
+    /// sheet 开着时程序把标题从 vim 改成了 bash：原样确认预填的 vim 不是起名字。
+    #[test]
+    fn the_prefill_not_the_current_title_decides() {
+        assert!(keeps_program_title(None, "vim", "vim"));
+        assert!(!keeps_program_title(None, "vim", "bash"));
+    }
+
+    #[test]
+    fn a_double_click_is_two_presses_on_one_tab_with_nothing_between() {
+        let mut list = TabList::default();
+        let (a, b) = (list.open(), list.open());
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let gap = ms(500);
+        let mut p = TabPresses::default();
+        assert!(!p.press(a, t0, gap));
+        assert!(p.press(a, t0 + ms(200), gap));
+        // 三击不算第二次双击
+        assert!(!p.press(a, t0 + ms(300), gap));
+        // 换了 tab
+        let mut p = TabPresses::default();
+        p.press(a, t0, gap);
+        assert!(!p.press(b, t0 + ms(100), gap));
+        // 太慢
+        let mut p = TabPresses::default();
+        p.press(a, t0, gap);
+        assert!(!p.press(a, t0 + ms(600), gap));
+        // A、终端、A
+        let mut p = TabPresses::default();
+        p.press(a, t0, gap);
+        p.interrupt();
+        assert!(!p.press(a, t0 + ms(200), gap));
     }
 
     #[test]
