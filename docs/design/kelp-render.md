@@ -500,7 +500,8 @@ pub enum FrameOutcome {
   - wgpu 30.0.1 在没有装错误处理器时，遇到未捕获的错误直接 `panic!("wgpu error: …")`【事实，读源码】：渲染端一个会触发校验错误的 bug 就会让整个终端崩溃，所有 tab 的会话一起丢。
   - `GpuContext::new` 装上自己的处理器，行为由 `GpuErrorPolicy` 决定，默认跟构建走：
     - debug 构建和测试：`Panic`，和 wgpu 默认一样，问题不会被藏起来；
-    - 发布构建：`Log`，记一条 error 日志（内存不足、校验、内部三类各自限频，每秒最多一条）、计数，继续运行。出错的那条命令被 wgpu 丢掉，这一帧可能画坏，之后的帧照常画。
+    - 发布构建：`Log`，记一条 error 日志（内存不足、校验、内部、映射失败四类各自限频，每秒最多一条）、计数，继续运行。出错的那条命令被 wgpu 丢掉，这一帧可能画坏，之后的帧照常画。
+    - 环境变量 `KELP_GPU_ERRORS=panic|log` 覆盖默认值，不认识的值记一条警告、按构建类型处理。`cargo test --release` 默认走 `Log`，校验错误只计数、测试照样通过，所以跑发布构建的测试要加 `KELP_GPU_ERRORS=panic`。也可以在发布版里临时设成 `panic` 来定位问题。
   - 设备丢失（`set_device_lost_callback`）：记日志，记下 wgpu 给的原因，再调每个渲染器的 waker（和字形、图片就绪用的是同一个，app 收到 `RenderWake`）。app 被唤醒后用 `Renderer::gpu_device_lost()` 查询（`Some(原因)` 表示丢了，渲染不会恢复；原因只写日志），提示用户重启；文案和展示归 kelp-app。用 waker 是因为 app 空闲时不画帧，只在画帧后查询的话，空闲时丢了设备要等用户下一次操作才发现（kelp-aa 的要求）。
     - `GpuContext` 是所有窗口共享的，每个渲染器建好时把自己的 waker 登记上去（只存 Weak，窗口关了自然失效）；设备已经丢了以后才登记的立刻唤醒。
     - lost 回调可能在 wgpu 的内部线程上触发，waker 在锁外调；app 的 waker 只往 EventLoopProxy 发一条事件。`Renderer::gpu_error_count()` 返回发布构建里累计的错误数。不重建设备【用户可以推翻】：Apple Silicon 上 GPU 不会被拔掉，wgpu-hal Metal 只在命令缓冲耗尽之类的少数情况报设备丢失。

@@ -34,12 +34,35 @@ pub enum GpuErrorPolicy {
     Log,
 }
 
+/// 覆盖默认策略的环境变量，取值 `panic` 或 `log`。`cargo test --release` 默认走 `Log`，校验错误
+/// 只会计数、不会让测试失败，跑发布构建的测试时要设成 `panic`
+pub const POLICY_ENV: &str = "KELP_GPU_ERRORS";
+
 impl Default for GpuErrorPolicy {
+    /// debug 构建是 `Panic`，发布构建是 `Log`，环境变量 [`POLICY_ENV`] 可以覆盖
     fn default() -> Self {
-        if cfg!(debug_assertions) {
-            GpuErrorPolicy::Panic
-        } else {
-            GpuErrorPolicy::Log
+        GpuErrorPolicy::resolve(
+            std::env::var(POLICY_ENV).ok().as_deref(),
+            cfg!(debug_assertions),
+        )
+    }
+}
+
+impl GpuErrorPolicy {
+    fn resolve(env: Option<&str>, debug_build: bool) -> Self {
+        match env.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("panic") => GpuErrorPolicy::Panic,
+            Some(v) if v.eq_ignore_ascii_case("log") => GpuErrorPolicy::Log,
+            other => {
+                if let Some(v) = other.filter(|v| !v.is_empty()) {
+                    log::warn!("{POLICY_ENV}={v:?} 不认识（只认 panic、log），按构建类型处理");
+                }
+                if debug_build {
+                    GpuErrorPolicy::Panic
+                } else {
+                    GpuErrorPolicy::Log
+                }
+            }
         }
     }
 }
@@ -230,15 +253,16 @@ mod tests {
     }
 
     #[test]
-    fn default_policy_follows_the_build() {
-        assert_eq!(
-            GpuErrorPolicy::default(),
-            if cfg!(debug_assertions) {
-                GpuErrorPolicy::Panic
-            } else {
-                GpuErrorPolicy::Log
-            }
-        );
+    fn default_policy_follows_the_build_unless_overridden() {
+        use GpuErrorPolicy::{Log, Panic};
+        assert_eq!(GpuErrorPolicy::resolve(None, true), Panic);
+        assert_eq!(GpuErrorPolicy::resolve(None, false), Log);
+        // 发布构建的测试：用环境变量改回 panic
+        assert_eq!(GpuErrorPolicy::resolve(Some("panic"), false), Panic);
+        assert_eq!(GpuErrorPolicy::resolve(Some(" PANIC "), false), Panic);
+        assert_eq!(GpuErrorPolicy::resolve(Some("log"), true), Log);
+        assert_eq!(GpuErrorPolicy::resolve(Some("crash"), false), Log);
+        assert_eq!(GpuErrorPolicy::resolve(Some(""), true), Panic);
     }
 
     /// 设备丢失记下原因（用 destroy 模拟：Apple Silicon 上没法真的拔掉 GPU）
