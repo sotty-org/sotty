@@ -1,7 +1,7 @@
 # A made-up theme for the kelp import tests.
 background = #0f1720
 foreground = #d0d0d0
-cursor-color = #f0c674
+cursor-color = #f2c26b
 selection-background = #2a3a4a
 palette = 0=#1b2229
 palette = 1=#e05561

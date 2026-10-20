@@ -155,7 +155,7 @@ fn write_into_a_copy_of_home() {
         "name = \"Harbor Night\"",
         "appearance = \"dark\"",
         "background = \"#0f1720\"",
-        "cursor = \"#f0c674\"",
+        "cursor = \"#f2c26b\"",
         "selection_background = \"#2a3a4a\"",
     ] {
         assert!(harbor.lines().any(|l| l == line), "{line}\n{harbor}");
