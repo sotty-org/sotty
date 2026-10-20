@@ -92,20 +92,7 @@ fn ink(img: &[u8], r: Rect, bg: Rgba) -> usize {
 }
 
 fn save(name: &str, img: &[u8]) {
-    let Some(dir) = std::env::var_os("KELP_SCREENSHOT_DIR") else {
-        return;
-    };
-    let path = std::path::Path::new(&dir).join(name);
-    let (w, h) = ((W as f64 * SCALE) as u32, (H as f64 * SCALE) as u32);
-    let mut enc = png::Encoder::new(
-        std::io::BufWriter::new(std::fs::File::create(&path).unwrap()),
-        w,
-        h,
-    );
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header().unwrap().write_image_data(img).unwrap();
-    eprintln!("截图: {}", path.display());
+    save_sized(name, (W as f64 * SCALE) as usize, img);
 }
 
 struct Tab {
@@ -382,4 +369,170 @@ fn next_wakeup_survives_expiry_and_stops_when_occluded() {
     f.ui(&mut ui);
     f.present();
     assert!(r.next_wakeup().is_none());
+}
+
+/// 一排 12 pt 图标（和 tab 栏一样大），按给定 scale 离屏画出来。返回 (宽, 高, RGBA, 每个图标的物理像素矩形)。
+fn icon_row(scale: f64) -> (usize, usize, Vec<u8>, Vec<[usize; 4]>) {
+    const ICONS: [Icon; 6] = [
+        Icon::Close,
+        Icon::Plus,
+        Icon::Chevron,
+        Icon::Dot,
+        Icon::Warning,
+        Icon::Unlocked,
+    ];
+    let (w, h) = (ICONS.len() as f32 * 20.0 + 4.0, 24.0);
+    let (pw, ph) = ((w as f64 * scale) as u32, (h as f64 * scale) as u32);
+    let mut r = Renderer::new_offscreen(
+        GpuContext::new().unwrap(),
+        (pw, ph),
+        scale,
+        RenderConfig::default(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let colors = r.theme().ui.clone();
+    let mut ui = UiList::new(r.text_measurer());
+    ui.rect(
+        Rect::new(0.0, 0.0, w, h),
+        RectStyle {
+            fill: Some(colors.tab_bar_bg),
+            ..Default::default()
+        },
+    );
+    let s = scale as f32;
+    let mut rects = Vec::new();
+    for (i, icon) in ICONS.into_iter().enumerate() {
+        let rect = Rect::new(8.0 + i as f32 * 20.0, 6.0, 12.0, 12.0);
+        ui.icon(rect, icon, colors.text_dim);
+        rects.push([
+            (rect.x * s) as usize,
+            (rect.y * s) as usize,
+            (rect.w * s) as usize,
+            (rect.h * s) as usize,
+        ]);
+    }
+    let mut frame = r.begin_frame_at(Instant::now());
+    frame.ui(&mut ui);
+    assert!(matches!(frame.present(), FrameOutcome::Presented(_)));
+    let (_, _, img) = r.read_offscreen().unwrap();
+    (pw as usize, ph as usize, img, rects)
+}
+
+/// 和 `tests/golden/` 里的参考图逐像素比较（每通道容差 2，不同 GPU 的抗锯齿可能差一点）。
+/// 设置 `KELP_UPDATE_GOLDEN=1` 时重写参考图。
+fn golden(name: &str, w: usize, h: usize, img: &[u8]) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    if std::env::var_os("KELP_UPDATE_GOLDEN").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut enc = png::Encoder::new(
+            std::io::BufWriter::new(std::fs::File::create(&path).unwrap()),
+            w as u32,
+            h as u32,
+        );
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(img).unwrap();
+        return;
+    }
+    let file = std::fs::File::open(&path).unwrap_or_else(|_| {
+        panic!(
+            "缺少参考图 {}，用 KELP_UPDATE_GOLDEN=1 生成",
+            path.display()
+        )
+    });
+    let mut dec = png::Decoder::new(std::io::BufReader::new(file))
+        .read_info()
+        .unwrap();
+    let mut want = vec![0; dec.output_buffer_size().unwrap()];
+    let info = dec.next_frame(&mut want).unwrap();
+    assert_eq!(
+        (info.width as usize, info.height as usize),
+        (w, h),
+        "{name} 尺寸变了"
+    );
+    let bad = img
+        .chunks(4)
+        .zip(want.chunks(4))
+        .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 2))
+        .count();
+    assert_eq!(bad, 0, "{name} 有 {bad} 个像素和参考图不同");
+}
+
+#[test]
+fn unlocked_icon_is_open_and_crisp_at_1x_and_2x() {
+    for (scale, name) in [(1.0, "icons_1x.png"), (2.0, "icons_2x.png")] {
+        let (w, _, img, rects) = icon_row(scale);
+        let theme = RenderConfig::default().theme.ui;
+        let at = |x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            Rgba::new(img[i], img[i + 1], img[i + 2], 255)
+        };
+        let [x0, y0, iw, ih] = *rects.last().unwrap();
+        let inked = |x: usize, y: usize| at(x, y) != theme.tab_bar_bg;
+        // 和其他图标一样占满 12 pt 的高度，不画出框
+        let rows: Vec<usize> = (y0 - 2..y0 + ih + 2)
+            .filter(|&y| (x0 - 2..x0 + iw + 2).any(|x| inked(x, y)))
+            .collect();
+        assert_eq!(
+            (rows[0], *rows.last().unwrap()),
+            (y0, y0 + ih - 1),
+            "{scale}x 锁的高度没有对齐图标框"
+        );
+        // 锁扣的两条腿：左右两半里，上半部分墨迹最多的一列
+        let leg = |xs: std::ops::Range<usize>| {
+            xs.max_by_key(|&x| (y0..y0 + ih / 2).filter(|&y| inked(x, y)).count())
+                .unwrap()
+        };
+        let (left, right) = (leg(x0..x0 + iw / 2), leg(x0 + iw / 2..x0 + iw));
+        let column = |x: usize| -> Vec<bool> { (y0..y0 + ih).map(|y| inked(x, y)).collect() };
+        // 左腿一直连到锁体
+        let l = column(left);
+        let (first, last) = (
+            l.iter().position(|&v| v).unwrap(),
+            l.iter().rposition(|&v| v).unwrap(),
+        );
+        assert!(
+            l[first..=last].iter().all(|&v| v),
+            "{scale}x 左腿和锁体断开了"
+        );
+        // 右腿和锁体之间至少留 2 pt 的缝，表示锁是开的
+        let r = column(right);
+        let first = r.iter().position(|&v| v).unwrap();
+        let last = r.iter().rposition(|&v| v).unwrap();
+        let gap = r[first..=last].iter().filter(|&&v| !v).count();
+        assert!(
+            gap >= 2 * scale as usize,
+            "{scale}x 右腿下面的缝只有 {gap} 像素"
+        );
+        // 竖线有满覆盖的像素（没有被抗锯齿糊成两列半透明）
+        assert!(
+            (y0..y0 + ih).any(|y| at(left, y)
+                == Rgba {
+                    a: 255,
+                    ..theme.text_dim
+                }),
+            "{scale}x 左腿没有满覆盖的像素"
+        );
+        save_sized(name, w, &img);
+        golden(name, w, img.len() / 4 / w, &img);
+    }
+}
+
+fn save_sized(name: &str, w: usize, img: &[u8]) {
+    let Some(dir) = std::env::var_os("KELP_SCREENSHOT_DIR") else {
+        return;
+    };
+    let path = std::path::Path::new(&dir).join(name);
+    let mut enc = png::Encoder::new(
+        std::io::BufWriter::new(std::fs::File::create(&path).unwrap()),
+        w as u32,
+        (img.len() / 4 / w) as u32,
+    );
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(img).unwrap();
+    eprintln!("截图: {}", path.display());
 }
