@@ -16,6 +16,8 @@ mod scrollbar;
 mod status;
 mod tabbar;
 mod tabs;
+#[cfg(test)]
+mod test_util;
 
 use winit::event_loop::EventLoop;
 

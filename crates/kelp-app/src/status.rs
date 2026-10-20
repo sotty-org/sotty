@@ -81,6 +81,13 @@ mod tests {
 
     #[test]
     fn renders_offscreen_only_when_there_is_text() {
+        crate::test_util::with_deadline(
+            crate::test_util::GPU_DEADLINE,
+            renders_offscreen_only_when_there_is_text_body,
+        );
+    }
+
+    fn renders_offscreen_only_when_there_is_text_body() {
         use std::sync::Arc;
 
         use kelp_render::{FrameOutcome, GpuContext, Renderer};

@@ -930,6 +930,14 @@ mod tests {
     #[test]
     #[cfg(feature = "alacritty")]
     fn typed_keys_round_trip_through_alacritty_backend() {
+        crate::test_util::with_deadline(
+            crate::test_util::GPU_DEADLINE,
+            typed_keys_round_trip_through_alacritty_backend_body,
+        );
+    }
+
+    #[cfg(feature = "alacritty")]
+    fn typed_keys_round_trip_through_alacritty_backend_body() {
         use kelp_core::{NamedKey, TermConfig};
         use kelp_term::alacritty::AlacrittyTerminal;
 
