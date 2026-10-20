@@ -147,8 +147,9 @@ struct Sink {
     th: u32,
     /// 原图第 x 列落在目标的第几列；不缩小时为空
     col_map: Vec<u32>,
-    /// 当前目标行的累加值和像素数
-    acc: Vec<u32>,
+    /// 当前目标行的累加值和像素数。累加值用 u64：一个目标像素最多收 1 亿个原图像素
+    /// （10000² 缩到 1×1），乘 255 超过 u32
+    acc: Vec<u64>,
     count: Vec<u32>,
     acc_row: u32,
     y: u32,
@@ -221,7 +222,7 @@ impl Sink {
         for (x, p) in self.rgba.as_chunks::<4>().0.iter().enumerate() {
             let tx = self.col_map[x] as usize;
             for (a, &v) in self.acc[tx * 4..tx * 4 + 4].iter_mut().zip(p) {
-                *a += v as u32;
+                *a += v as u64;
             }
             self.count[tx] += 1;
         }
@@ -230,7 +231,7 @@ impl Sink {
 
     fn flush(&mut self) {
         for (tx, &n) in self.count.iter().enumerate() {
-            let n = n.max(1);
+            let n = n.max(1) as u64;
             for c in 0..4 {
                 self.out.push(((self.acc[tx * 4 + c] + n / 2) / n) as u8);
             }
@@ -417,6 +418,20 @@ pub(crate) mod tests {
         assert_eq!((d.width, d.height), (2, 1));
         // 右半边一半透明：预乘后平均，得到半透明的纯蓝（预乘值 0,0,128,128），不会发黑
         assert_eq!(&d.levels[0], &[255, 0, 0, 255, 0, 0, 128, 128]);
+    }
+
+    /// 复查 #1：一个目标像素收的原图像素乘 255 超过 u32 时，累加器不能溢出
+    /// （release 下回绕成灰色，debug 下解码线程 panic）
+    #[test]
+    fn huge_downscale_does_not_overflow_the_accumulator() {
+        let (w, h) = (8192u32, 2100u32);
+        assert!(w as u64 * h as u64 * 255 > u32::MAX as u64);
+        let mut sink = Sink::new(w, h, 1, 1);
+        let row = [255u8; 4].repeat(w as usize);
+        for _ in 0..h {
+            sink.push(&row, png::ColorType::Rgba);
+        }
+        assert_eq!(sink.finish(), [255, 255, 255, 255]);
     }
 
     #[test]

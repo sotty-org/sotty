@@ -153,6 +153,8 @@ impl Entry {
 
 type Job = (Arc<ImageData>, u64, Fit);
 type Done = (ImageId, u64, Result<Decoded, String>);
+/// 解码函数。测试里换成会 panic 或会卡住的版本
+type DecodeFn = Arc<dyn Fn(&ImageData, u32, Fit) -> Result<Decoded, String> + Send + Sync>;
 
 pub(crate) struct Images {
     cfg: ImageConfig,
@@ -172,6 +174,15 @@ pub(crate) struct Images {
 
 impl Images {
     pub fn new(device: &wgpu::Device, cfg: ImageConfig, waker: Waker) -> Images {
+        Self::with_decoder(device, cfg, waker, Arc::new(decode::decode))
+    }
+
+    fn with_decoder(
+        device: &wgpu::Device,
+        cfg: ImageConfig,
+        waker: Waker,
+        decode: DecodeFn,
+    ) -> Images {
         let (jobs, job_rx) = mpsc::channel::<Job>();
         let (done_tx, done) = mpsc::channel::<Done>();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -186,7 +197,12 @@ impl Images {
                     if c.load(Ordering::Acquire) {
                         continue;
                     }
-                    let out = decode::decode(&img, max_dimension, fit);
+                    // 解码器的 bug（例如复查 #1 的溢出）只让这一张图失败，不能让线程退出：
+                    // 线程没了，之后所有图片都会一直停在 Pending
+                    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        decode(&img, max_dimension, fit)
+                    }))
+                    .unwrap_or_else(|_| Err("解码时 panic".into()));
                     if done_tx.send((img.id, job, out)).is_err() {
                         break;
                     }
@@ -499,6 +515,53 @@ mod tests {
 
     use super::*;
     use crate::gpu::GpuContext;
+
+    fn wait_for(done: &AtomicUsize, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while done.load(Ordering::SeqCst) < n {
+            assert!(Instant::now() < deadline, "解码线程 5 秒内没完成");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn rgba(id: u64) -> Arc<ImageData> {
+        Arc::new(ImageData {
+            id: ImageId(id),
+            format: ImageFormat::Rgba,
+            width: 4,
+            height: 4,
+            data: Arc::from([255u8; 64].as_slice()),
+        })
+    }
+
+    /// 复查 #1：解码 panic 时这张图标成失败，解码线程继续处理后面的图
+    #[test]
+    fn a_panicking_decode_fails_one_image_and_keeps_the_worker() {
+        let ctx = GpuContext::new().unwrap();
+        let done = Arc::new(AtomicUsize::new(0));
+        let counter = done.clone();
+        let mut images = Images::with_decoder(
+            &ctx.device,
+            ImageConfig::default(),
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            Arc::new(|img, max, fit| {
+                if img.id == ImageId(1) {
+                    panic!("测试：解码器 panic");
+                }
+                decode::decode(img, max, fit)
+            }),
+        );
+        let (bad, good) = (rgba(1), rgba(2));
+        images.frame += 1;
+        assert!(images.lookup(&bad, (4, 4)).is_none());
+        assert!(images.lookup(&good, (4, 4)).is_none());
+        wait_for(&done, 2);
+        images.begin_frame(&ctx.device, &ctx.queue);
+        assert!(matches!(images.entries[&ImageId(1)], Entry::Failed { .. }));
+        assert!(images.lookup(&good, (4, 4)).is_some());
+    }
 
     /// 审查 #3：一张图还在解码时就过了 TTL，再次出现时又提交了一次。两次结果先后回来，
     /// 只能建一个纹理，显存只记一次
