@@ -123,9 +123,18 @@ pub fn arrow_key(lines: i32) -> KeyEvent {
     }
 }
 
-/// 两次点击间隔不超过它、并且落在同一个格子上，算连击（双击、三击）。
-// TODO(kelp-platform): 改读系统设置 NSEvent.doubleClickInterval（默认 0.5 s）。
-pub const MULTI_CLICK: Duration = Duration::from_millis(500);
+/// 两次点击间隔不超过它、并且落在同一个格子上，算连击（双击、三击）。macOS 上读系统设置的
+/// 双击间隔（默认 0.5 s）；测试里固定 0.5 s，不随本机设置变。
+fn multi_click() -> Duration {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        kelp_platform::double_click_interval()
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    {
+        Duration::from_millis(500)
+    }
+}
 
 /// 拖到网格上下边缘以外时，每隔这么久自动滚一次。
 pub const AUTOSCROLL_EVERY: Duration = Duration::from_millis(50);
@@ -344,7 +353,7 @@ impl Pointer {
     /// 第几次连击（1、2、3，然后回到 1）。
     fn count_click(&mut self, at: ViewPoint, now: Instant) -> u8 {
         let count = match self.last_click {
-            Some((t, p, n)) if p == at && now.duration_since(t) <= MULTI_CLICK && n < 3 => n + 1,
+            Some((t, p, n)) if p == at && now.duration_since(t) <= multi_click() && n < 3 => n + 1,
             _ => 1,
         };
         self.last_click = Some((now, at, count));

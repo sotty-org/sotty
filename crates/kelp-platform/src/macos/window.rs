@@ -11,8 +11,8 @@ use std::ptr::NonNull;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{ClassType, MainThreadMarker, sel};
 use objc2_app_kit::{
-    NSApplication, NSColor, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowButton,
-    NSWindowStyleMask,
+    NSApplication, NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow,
+    NSWindowButton, NSWindowStyleMask,
 };
 use objc2_foundation::{NSRect, NSString, NSUserDefaults};
 
@@ -210,6 +210,18 @@ pub fn double_click_action() -> DoubleClickAction {
     let value = defaults.stringForKey(&NSString::from_str("AppleActionOnDoubleClick"));
     let legacy = defaults.boolForKey(&NSString::from_str("AppleMiniaturizeOnDoubleClick"));
     parse_double_click_action(value.map(|v| v.to_string()).as_deref(), legacy)
+}
+
+/// 系统设置里的双击间隔（系统设置 → 鼠标/触控板，默认 0.5 s）。读到的值不合理时用 0.5 s，
+/// 并限制在 0.1–5 s 之间。
+pub fn double_click_interval() -> std::time::Duration {
+    let secs = NSEvent::doubleClickInterval();
+    let secs = if secs.is_finite() && secs > 0.0 {
+        secs
+    } else {
+        0.5
+    };
+    std::time::Duration::from_secs_f64(secs.clamp(0.1, 5.0))
 }
 
 /// 设置窗口背景色（sRGB）。内容还没画出来时（比如 live resize 的边缘）露出的就是它，
