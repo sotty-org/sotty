@@ -519,3 +519,106 @@ fn shift_enter_for_claude_and_codex() {
         t.advance(b"\x1b[<u", Instant::now());
     }
 }
+
+fn select(
+    t: &mut Terminal,
+    a: (u16, u16),
+    b: (u16, u16),
+    kind: kelp_core::SelectionKind,
+) -> Option<String> {
+    use kelp_core::{SelectOp, ViewPoint};
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: a.0, col: a.1 },
+        kind,
+    });
+    t.select(SelectOp::Update {
+        point: ViewPoint { row: b.0, col: b.1 },
+    });
+    t.selection_text()
+}
+
+#[test]
+fn selection_text_and_kinds() {
+    use kelp_core::SelectionKind::*;
+    let mut t = term();
+    // 20 列：第一行软换行到第二行；带宽字符和组合字符。
+    t.advance(
+        "hello wörld foo-bar baz\r\n中文 e\u{301}x  \r\nlast".as_bytes(),
+        Instant::now(),
+    );
+    assert_eq!(
+        select(&mut t, (0, 0), (0, 4), Char).as_deref(),
+        Some("hello")
+    );
+    assert_eq!(
+        select(&mut t, (0, 12), (1, 2), Char).as_deref(),
+        Some("foo-bar baz"),
+        "软换行不插换行符"
+    );
+    assert_eq!(
+        select(&mut t, (2, 1), (3, 3), Char).as_deref(),
+        Some("文 e\u{301}x\nlast"),
+        "行尾空白去掉，宽字符和组合字符完整"
+    );
+    assert_eq!(
+        select(&mut t, (0, 8), (0, 8), Word).as_deref(),
+        Some("wörld")
+    );
+    assert_eq!(
+        select(&mut t, (0, 14), (0, 14), Word).as_deref(),
+        Some("foo-bar")
+    );
+    assert_eq!(
+        select(&mut t, (1, 1), (1, 1), Line).as_deref(),
+        Some("hello wörld foo-bar baz"),
+        "选行包括软换行的上一行"
+    );
+    assert_eq!(
+        select(&mut t, (0, 1), (3, 2), Block).as_deref(),
+        Some("el\naz\n文\nas"),
+        "块选区：第 1–2 列；第 2 行的第 1 列是“中”的后半格"
+    );
+}
+
+#[test]
+fn selection_follows_content_and_expires() {
+    use kelp_core::{SelectOp, SelectionKind, ViewPoint};
+    let mut t = term();
+    t.advance(b"first\r\nsecond", Instant::now());
+    assert_eq!(
+        select(&mut t, (0, 0), (0, 4), SelectionKind::Char).as_deref(),
+        Some("first")
+    );
+    // 滚动之后选区还是那几个字，视口坐标跟着上移。
+    t.advance(b"\r\n3\r\n4\r\n5\r\n6", Instant::now());
+    assert_eq!(t.selection_text().as_deref(), Some("first"));
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    assert!(snap.selection.is_none(), "选区已经滚出视口");
+    t.advance(b"\x1b[3J", Instant::now());
+    assert_eq!(t.selection_text(), None, "所在的行被清掉后选区作废");
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 4, col: 0 },
+        kind: SelectionKind::Char,
+    });
+    t.advance(b"\x1b[?1049h", Instant::now());
+    assert_eq!(t.selection_text(), None, "切屏后作废");
+}
+
+#[test]
+fn selection_span_in_snapshot() {
+    use kelp_core::{SelectionKind, SelectionSpan, ViewPoint};
+    let mut t = term();
+    t.advance(b"aaaa\r\nbbbb\r\ncccc", Instant::now());
+    select(&mut t, (2, 3), (1, 1), SelectionKind::Char);
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    assert_eq!(
+        snap.selection,
+        Some(SelectionSpan {
+            start: ViewPoint { row: 1, col: 1 },
+            end: ViewPoint { row: 2, col: 3 },
+            rectangular: false
+        })
+    );
+}

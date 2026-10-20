@@ -460,6 +460,7 @@ impl State {
             self.events.push(TermEvent::ProgramStatus(change));
         }
         self.status_seen = false;
+        self.selection = None;
         self.full_damage = true;
     }
 

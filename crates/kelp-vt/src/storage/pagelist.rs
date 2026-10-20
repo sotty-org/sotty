@@ -23,6 +23,8 @@ pub(crate) struct PageList {
     /// 每页离开末尾时记下的字节数，和 `pages` 一一对应（最后一页是 0）。
     accounted: VecDeque<usize>,
     total_rows: usize,
+    /// 从最老的一端丢掉过的行数。行的稳定编号 = `pruned` + 从最老一行起的下标，选区靠它跟着内容走。
+    pruned: u64,
     next_serial: u64,
 }
 
@@ -44,6 +46,7 @@ impl PageList {
             history_bytes: 0,
             accounted: VecDeque::new(),
             total_rows: 0,
+            pruned: 0,
             next_serial: 1,
         };
         let mut page = list.alloc_page();
@@ -58,6 +61,16 @@ impl PageList {
 
     pub(crate) fn cols(&self) -> u16 {
         self.cols
+    }
+
+    /// 最老一行的稳定编号。
+    pub(crate) fn first_stable(&self) -> u64 {
+        self.pruned
+    }
+
+    /// 从最老一行起第 `i` 行。
+    pub(crate) fn row(&self, i: usize) -> Option<(&Page, &Row)> {
+        self.rows_from(i).next()
     }
 
     /// scrollback 里的行数（不含活动区）。
@@ -124,6 +137,7 @@ impl PageList {
             let page = self.pages.pop_front().unwrap();
             self.history_bytes -= self.accounted.pop_front().unwrap();
             self.total_rows -= page.rows.len();
+            self.pruned += page.rows.len() as u64;
             if self.pool.len() < POOL_MAX {
                 self.pool.push(page);
             }
@@ -141,6 +155,7 @@ impl PageList {
                     tail.truncate(n - 1);
                 }
                 self.total_rows -= base;
+                self.pruned += base as u64;
             }
         }
     }
@@ -151,6 +166,7 @@ impl PageList {
             let page = self.pages.pop_front().unwrap();
             self.accounted.pop_front();
             self.total_rows -= page.rows.len();
+            self.pruned += page.rows.len() as u64;
         }
         self.history_bytes = 0;
         let base = self.active_base();
@@ -164,6 +180,7 @@ impl PageList {
                 tail.truncate(n - 1);
             }
             self.total_rows -= base;
+            self.pruned += base as u64;
         }
     }
 
@@ -237,6 +254,7 @@ impl PageList {
             history_bytes: 0,
             accounted: VecDeque::new(),
             total_rows: 0,
+            pruned: self.pruned,
             next_serial: self.next_serial,
         };
         let mut page = next.alloc_page();

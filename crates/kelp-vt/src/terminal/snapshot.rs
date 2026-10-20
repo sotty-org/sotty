@@ -149,7 +149,7 @@ impl Terminal {
             visible: st.modes.get(Mode::CursorVisible) && visible_row < st.rows as usize,
             wide,
         };
-        snap.selection = None;
+        snap.selection = self.selection_span();
         if snap.palette != st.palette {
             snap.palette = st.palette.clone();
         }

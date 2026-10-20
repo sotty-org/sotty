@@ -9,6 +9,7 @@ mod mouse;
 mod ops;
 mod osc;
 mod screen;
+mod selection;
 mod snapshot;
 mod status;
 #[cfg(test)]
@@ -76,6 +77,7 @@ pub(crate) struct State {
     mouse_format: mouse::Format,
     /// 收到过 OSC 133，hit_test 才报告语义区。
     semantic_seen: bool,
+    selection: Option<selection::Selection>,
 }
 
 impl State {
@@ -170,6 +172,7 @@ impl Terminal {
                 keypad_app: false,
                 mouse_format: mouse::Format::X10,
                 semantic_seen: false,
+                selection: None,
             },
         }
     }
@@ -279,6 +282,7 @@ impl TerminalCore for Terminal {
         st.bottom = rows - 1;
         st.tabs = default_tabs(cols);
         st.viewport_offset = 0;
+        st.selection = None;
         st.full_damage = true;
         st.events.push(TermEvent::Damage);
     }
@@ -351,12 +355,13 @@ impl TerminalCore for Terminal {
         }
     }
 
-    fn select(&mut self, _op: SelectOp) {
-        // M2
+    fn select(&mut self, op: SelectOp) {
+        self.st.select(op);
+        self.st.events.push(TermEvent::Damage);
     }
 
     fn selection_text(&self) -> Option<String> {
-        None // M2
+        self.st.selection_text()
     }
 
     fn hit_test(&self, point: ViewPoint) -> HitInfo {
