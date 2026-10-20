@@ -710,7 +710,8 @@ fn selection_follows_content_and_expires() {
     t.snapshot(&mut snap);
     assert!(snap.selection.is_none(), "选区已经滚出视口");
     t.advance(b"\x1b[3J", Instant::now());
-    assert_eq!(t.selection_text(), None, "所在的行被清掉后选区作废");
+    // 所在的行被清掉：和 libghostty 一样，两头都夹到最早一行（现在是活动区第一行）的行首，剩一格。
+    assert_eq!(t.selection_text().as_deref(), Some("s"));
     t.select(SelectOp::Start {
         point: ViewPoint { row: 4, col: 0 },
         kind: SelectionKind::Char,
@@ -1712,6 +1713,74 @@ fn cwd_host_follows_accepted_osc7() {
     );
     osc7(&mut t, "file:///home/b");
     assert_eq!((t.cwd(), t.cwd_host()), (Some("/home/b"), None), "空主机名");
+}
+
+/// 选区的起点被 scrollback 修剪掉以后，选区还在：起点夹到最早一行的行首（libghostty 的做法）。
+/// 两头都被修剪掉时剩下左上角一格。
+#[test]
+fn selection_survives_pruning_of_its_start() {
+    use kelp_core::ViewportScroll;
+    use kelp_core::{SelectOp, SelectionKind, ViewPoint};
+    let mut t = Terminal::new(TermConfig {
+        // 20 列时一页约 3000 行、480 KB：scrollback 留得下几页，起点和终点才会在不同的页上。
+        scrollback_bytes: 2 << 20,
+        ..config()
+    });
+    t.advance("old\r\n".repeat(20_000).as_bytes(), Instant::now());
+    for i in 0..5 {
+        t.advance(format!("\r\nrow{i}").as_bytes(), Instant::now());
+    }
+    // 起点选在最老的一行（视口滚到顶），终点在屏幕最后一行。
+    t.scroll_viewport(ViewportScroll::Top);
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 0, col: 2 },
+        kind: SelectionKind::Char,
+    });
+    t.scroll_viewport(ViewportScroll::Bottom);
+    t.select(SelectOp::Update {
+        point: ViewPoint { row: 4, col: 3 },
+    });
+    let (anchor, head) = {
+        let sel = t.st.selection.unwrap();
+        (sel.anchor.0, sel.head.0)
+    };
+    // 一行一行地输出，直到起点所在的行被修剪掉、终点还在。
+    let mut n = 0;
+    while t.st.screen().pages.first_stable() <= anchor {
+        t.advance(format!("\r\nnew{n}").as_bytes(), Instant::now());
+        n += 1;
+        assert!(n < 10_000);
+    }
+    assert!(
+        t.st.screen().pages.first_stable() <= head,
+        "终点也被修剪了，换个尺寸"
+    );
+    assert!(t.has_selection());
+    let text = t.selection_text().expect("选区还在");
+    let first_row = |t: &Terminal| -> String {
+        let first = t.st.screen().pages.first_stable();
+        let (page, row) = t.st.row_at(first).unwrap();
+        let text: String = page
+            .cells(row)
+            .iter()
+            .map(|c| c.codepoint().unwrap_or(' '))
+            .collect();
+        text.trim_end().to_string()
+    };
+    let oldest = first_row(&t);
+    assert!(
+        text.starts_with(&oldest),
+        "{text:?} 应该从最早一行 {oldest:?} 的行首开始"
+    );
+    assert!(text.ends_with("row4"), "{text:?}");
+
+    // 终点也被修剪掉：两头都夹到最早一行的行首。
+    while t.st.screen().pages.first_stable() <= head {
+        t.advance("x\r\n".repeat(1000).as_bytes(), Instant::now());
+    }
+    assert!(t.has_selection());
+    let first_char = first_row(&t).chars().next().map(String::from);
+    assert_eq!(t.selection_text(), first_char, "剩下最早一行行首那一格");
 }
 
 /// has_selection 不拼字符串，但每个阶段都要和 selection_text().is_some() 一致。

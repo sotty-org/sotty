@@ -11,8 +11,8 @@ type Point = (u64, u16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
-    anchor: Point,
-    head: Point,
+    pub(super) anchor: Point,
+    pub(super) head: Point,
     kind: SelectionKind,
     /// 建立选区时是不是在 alt screen：切屏后选区作废。
     alt: bool,
@@ -64,7 +64,7 @@ impl State {
         pages.first_stable() + (top + row as usize) as u64
     }
 
-    fn row_at(&self, stable: u64) -> Option<(&Page, &Row)> {
+    pub(super) fn row_at(&self, stable: u64) -> Option<(&Page, &Row)> {
         let pages = &self.screen().pages;
         let i = stable.checked_sub(pages.first_stable())?;
         pages.row(i as usize)
@@ -98,18 +98,19 @@ impl State {
             return None;
         }
         let first = self.screen().pages.first_stable();
-        if sel.anchor.0 < first || sel.head.0 < first {
-            return None;
-        }
-        let (mut start, mut end) = if sel.anchor <= sel.head {
-            (sel.anchor, sel.head)
+        // 端点所在的行被修剪掉：夹到最早一行的行首，选区保留。libghostty 把被淘汰页上的 pin 挪到
+        // 新的第一页的左上角；原先这里整个选区作废，全选之后 scrollback 一满选区就没了（复查发现）。
+        let clamp = |p: Point| if p.0 < first { (first, 0) } else { p };
+        let (anchor, head) = (clamp(sel.anchor), clamp(sel.head));
+        let (mut start, mut end) = if anchor <= head {
+            (anchor, head)
         } else {
-            (sel.head, sel.anchor)
+            (head, anchor)
         };
         match sel.kind {
             SelectionKind::Char => {}
             SelectionKind::Block => {
-                let (l, r) = (sel.anchor.1.min(sel.head.1), sel.anchor.1.max(sel.head.1));
+                let (l, r) = (anchor.1.min(head.1), anchor.1.max(head.1));
                 return Some(((start.0, l), (end.0, r), true));
             }
             SelectionKind::Line => {
