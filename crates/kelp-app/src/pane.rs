@@ -59,6 +59,11 @@ pub struct Pane {
     pub exited: Option<Option<ExitStatus>>,
     /// 鼠标当前悬停的超链接，Cmd+点击时打开它。
     pub hovered_link: Option<kelp_core::Hyperlink>,
+    /// 最近一次 OSC 0/2 标题（已清理）。收到 `TermEvent::Title` 时更新，tab 栏和窗口标题读它，
+    /// 渲染时不用为了读标题去锁内核。
+    pub title: String,
+    /// `title` 每改一次加 1，tab 栏据此判断要不要重建。
+    pub title_generation: u64,
 }
 
 impl Pane {
@@ -111,6 +116,8 @@ impl Pane {
             view: kelp_render::PaneView::default(),
             exited: None,
             hovered_link: None,
+            title: String::new(),
+            title_generation: 0,
         })
     }
 
@@ -168,6 +175,14 @@ impl Pane {
     pub fn refresh_snapshot(&mut self) -> &RenderSnapshot {
         self.core.lock().snapshot(&mut self.snapshot);
         &self.snapshot
+    }
+
+    pub fn set_title(&mut self, raw: &str) {
+        let title = crate::tabbar::display_title(raw);
+        if title != self.title {
+            self.title = title;
+            self.title_generation += 1;
+        }
     }
 
     /// 视口里某个格子上现在的超链接。
@@ -592,6 +607,23 @@ mod tests {
         assert!(pane.commit_text("\n"));
         wait_exit(&notes);
         assert_eq!(pane.link_at(origin), None, "link scrolled away");
+    }
+
+    #[test]
+    fn title_is_cached_cleaned_and_versioned() {
+        let mut run = spawn("sleep 1");
+        assert_eq!(
+            (run.pane.title.as_str(), run.pane.title_generation),
+            ("", 0)
+        );
+        run.pane.set_title("⠋ fix \u{202E}parser");
+        assert_eq!(run.pane.title, "fix parser");
+        assert_eq!(run.pane.title_generation, 1);
+        // 清理后一样的标题不算变化，tab 栏不用重建。
+        run.pane.set_title("✳ fix parser");
+        assert_eq!(run.pane.title_generation, 1);
+        run.pane.set_title("build");
+        assert_eq!(run.pane.title_generation, 2);
     }
 
     #[test]

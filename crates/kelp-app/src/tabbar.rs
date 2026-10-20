@@ -83,7 +83,8 @@ pub struct Layout {
     pub plus: Rect,
 }
 
-pub fn layout(count: usize, width: f32) -> Layout {
+/// `active` 是活动 tab 的位置。tab 太多放不下时，整排向左平移，保证活动 tab 完整露出来。
+pub fn layout(count: usize, width: f32, active: usize) -> Layout {
     let bar = Rect::new(0.0, 0.0, width, BAR_HEIGHT);
     let avail = (width - PLUS_WIDTH).max(0.0);
     let tab_w = if count == 0 {
@@ -91,9 +92,12 @@ pub fn layout(count: usize, width: f32) -> Layout {
     } else {
         (avail / count as f32).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
     };
+    let total = count as f32 * tab_w;
+    let active_right = (active.min(count.saturating_sub(1)) + 1) as f32 * tab_w;
+    let offset = (active_right - avail).clamp(0.0, (total - avail).max(0.0));
     let tabs = (0..count)
         .map(|i| {
-            let x = i as f32 * tab_w;
+            let x = i as f32 * tab_w - offset;
             let tab = Rect::new(x, 0.0, tab_w, BAR_HEIGHT);
             let mid = BAR_HEIGHT / 2.0;
             let icon = Rect::new(x + PAD_X, mid - ICON / 2.0, ICON, ICON);
@@ -114,7 +118,7 @@ pub fn layout(count: usize, width: f32) -> Layout {
         })
         .collect();
     // 加号跟在最后一个 tab 后面，tab 太多时贴着右边。
-    let plus_x = (count as f32 * tab_w).min(avail);
+    let plus_x = total.min(avail);
     let plus = Rect::new(plus_x, 0.0, PLUS_WIDTH, BAR_HEIGHT);
     Layout { bar, tabs, plus }
 }
@@ -144,12 +148,29 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
 }
 
 /// agent 把状态放进标题里（工作中是盲文 spinner，空闲是 ✳），tab 上已经有状态图标了，去掉它们。
+/// 标题最多保留这么多个字符，再长 tab 和窗口标题都放不下。
+pub const MAX_TITLE_CHARS: usize = 256;
+
+/// 也去掉控制字符和 bidi 控制符（U+202A–202E、U+2066–2069 等），它们能让标题倒着显示、伪装成别的内容。
 pub fn display_title(raw: &str) -> String {
-    raw.trim_start_matches(|c: char| {
-        ('\u{2800}'..='\u{28FF}').contains(&c) || c == '✳' || c.is_whitespace()
-    })
-    .trim_end()
-    .to_owned()
+    let hidden = |c: char| {
+        c.is_control()
+            || ('\u{202A}'..='\u{202E}').contains(&c)
+            || ('\u{2066}'..='\u{2069}').contains(&c)
+            || matches!(
+                c,
+                '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+            )
+    };
+    let clean: String = raw.chars().filter(|&c| !hidden(c)).collect();
+    clean
+        .trim_start_matches(|c: char| {
+            ('\u{2800}'..='\u{28FF}').contains(&c) || c == '✳' || c.is_whitespace()
+        })
+        .trim_end()
+        .chars()
+        .take(MAX_TITLE_CHARS)
+        .collect()
 }
 
 /// 按模型重建 tab 栏的绘制命令。
@@ -228,7 +249,10 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout) {
             max_width: Some(rects.title.w),
             overflow: Overflow::Ellipsis,
         };
+        // 截断量得不准时也不会画到 × 和相邻的 tab 上。
+        ui.push_clip(rects.title);
         ui.text([rects.title.x, baseline], title, &style, layout);
+        ui.pop_clip();
 
         if active || hovered {
             if model.hovered == Some(Hit::Close(i)) {
@@ -283,12 +307,12 @@ mod tests {
 
     #[test]
     fn tabs_share_width_within_bounds() {
-        let l = layout(3, 900.0);
+        let l = layout(3, 900.0, 0);
         let widths: Vec<f32> = l.tabs.iter().map(|t| t.tab.w).collect();
         assert!(widths.iter().all(|w| *w == MAX_TAB_WIDTH), "{widths:?}");
         assert_eq!(l.plus.x, 3.0 * MAX_TAB_WIDTH);
 
-        let l = layout(5, 600.0);
+        let l = layout(5, 600.0, 0);
         let w = l.tabs[0].tab.w;
         assert!((w - (600.0 - PLUS_WIDTH) / 5.0).abs() < 0.01);
         assert_eq!(l.tabs[4].tab.x + w, l.plus.x);
@@ -296,7 +320,7 @@ mod tests {
 
     #[test]
     fn many_tabs_keep_a_minimum_width_and_the_plus_stays_visible() {
-        let l = layout(20, 600.0);
+        let l = layout(20, 600.0, 0);
         assert!(l.tabs.iter().all(|t| t.tab.w == MIN_TAB_WIDTH));
         assert!(
             l.plus.x + l.plus.w <= 600.0 + 0.01,
@@ -305,8 +329,28 @@ mod tests {
     }
 
     #[test]
+    fn active_tab_scrolls_into_view_when_tabs_overflow() {
+        let (n, w) = (20, 600.0);
+        for active in [0, 7, 19] {
+            let l = layout(n, w, active);
+            let t = l.tabs[active].tab;
+            assert!(
+                t.x >= 0.0 && t.x + t.w <= l.plus.x + 0.01,
+                "active {active} at {t:?}"
+            );
+            assert_eq!(hit(&l, t.x + 1.0, BAR_HEIGHT / 2.0), Some(Hit::Tab(active)));
+        }
+        // 放得下时不平移。
+        assert_eq!(layout(3, 900.0, 2).tabs[0].tab.x, 0.0);
+        // 最后一个 tab 活动时，它的右边正好贴着加号。
+        let l = layout(n, w, n - 1);
+        let last = l.tabs[n - 1].tab;
+        assert!((last.x + last.w - l.plus.x).abs() < 0.01);
+    }
+
+    #[test]
     fn rects_inside_a_tab_do_not_overlap() {
-        for t in layout(3, 700.0).tabs {
+        for t in layout(3, 700.0, 0).tabs {
             assert!(t.icon.x >= t.tab.x);
             assert!(t.title.x >= t.icon.x + t.icon.w);
             assert!(t.title.x + t.title.w <= t.close.x);
@@ -316,7 +360,7 @@ mod tests {
 
     #[test]
     fn hit_testing() {
-        let l = layout(2, 800.0);
+        let l = layout(2, 800.0, 0);
         let mid = BAR_HEIGHT / 2.0;
         assert_eq!(hit(&l, 30.0, mid), Some(Hit::Tab(0)));
         assert_eq!(hit(&l, MAX_TAB_WIDTH + 30.0, mid), Some(Hit::Tab(1)));
@@ -364,7 +408,7 @@ mod tests {
             active: 0,
             hovered: Some(Hit::Close(0)),
         };
-        let l = layout(model.tabs.len(), w);
+        let l = layout(model.tabs.len(), w, model.active);
         let mut ui = UiList::new(renderer.text_measurer());
         build(&mut ui, &model, &l);
 
@@ -413,5 +457,11 @@ mod tests {
         assert_eq!(display_title("✳ Claude Code"), "Claude Code");
         assert_eq!(display_title("~/src/kelp"), "~/src/kelp");
         assert_eq!(display_title("  "), "");
+        // 控制字符、bidi 控制符去掉，长度有上限。
+        assert_eq!(display_title("a\u{202E}b\u{7}c\u{2066}"), "abc");
+        assert_eq!(
+            display_title(&"x".repeat(1000)).chars().count(),
+            MAX_TITLE_CHARS
+        );
     }
 }

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::process::ExitStatus;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kelp_core::{
     ClipboardKind, ClipboardPolicy, GridSize, Identity, Palette, TermConfig, TermEvent,
@@ -96,11 +96,13 @@ struct WindowState {
     grid: GridState,
     focused: bool,
     occluded: bool,
+    /// 失败帧的重试节奏。
+    retry: FrameRetry,
     /// 上次交给 `set_ime_cursor_area` 的矩形，只在变化时再调（§3.2）。
     ime_area: Option<(PhysicalPosition<u32>, PhysicalSize<u32>)>,
     /// tab 栏的绘制命令，和上次据以构建它的模型、宽度。模型没变就不重建。
     tab_ui: UiList,
-    tab_bar: Option<(TabBarModel, f32)>,
+    tab_bar: Option<TabBarKey>,
     /// 指针在 tab 栏上的位置（悬停的 tab、关闭按钮或加号）。
     tab_hover: Option<Hit>,
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
@@ -119,6 +121,8 @@ pub struct App {
     held_keys: HeldKeys,
     /// 鼠标指针在窗口里的物理像素位置，离开窗口时为 None。
     pointer: Option<(f64, f64)>,
+    /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
+    pressed_close: Option<usize>,
     clipboard: Option<arboard::Clipboard>,
     clipboard_policy: ClipboardPolicy,
     #[cfg(target_os = "macos")]
@@ -137,6 +141,7 @@ impl App {
             modifiers: Modifiers::default(),
             held_keys: HeldKeys::default(),
             pointer: None,
+            pressed_close: None,
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
             #[cfg(target_os = "macos")]
@@ -190,6 +195,7 @@ impl App {
             focused: true,
             occluded: false,
             ime_area: None,
+            retry: FrameRetry::default(),
             tab_ui,
             tab_bar: None,
             tab_hover: None,
@@ -295,10 +301,10 @@ impl App {
         let Some(w) = &self.window else { return };
         let title = self
             .active_pane()
-            .map(|pane| pane.core().lock().title().to_owned())
+            .map(|pane| pane.title.as_str())
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "Kelp".to_owned());
-        w.window.set_title(&title);
+            .unwrap_or("Kelp");
+        w.window.set_title(title);
     }
 
     fn perform(&mut self, event_loop: &ActiveEventLoop, action: Action) {
@@ -389,7 +395,10 @@ impl App {
         let active = self.tabs.active() == Some(tab);
         for event in events {
             match event {
-                TermEvent::Title(_) => {
+                TermEvent::Title(title) => {
+                    if let Some(pane) = self.panes.get_mut(&tab) {
+                        pane.set_title(&title);
+                    }
                     // tab 栏显示每个 tab 的标题，后台 tab 改标题也要重画。
                     if active {
                         self.update_title();
@@ -426,13 +435,16 @@ impl App {
         // 松开：只有按下交给过内核的键才把松开交给它，并且交给当时收到按下的 pane。
         // 被快捷键或原生菜单吃掉的按下从没交给内核，它们的松开也就不会发出去（review #7）。
         if event.state == ElementState::Released {
-            let Some(tab) = self.held_keys.release(event.physical_key) else {
+            let Some((tab, pressed)) = self.held_keys.release(event.physical_key) else {
                 return;
             };
             if let Some(pane) = self.panes.get(&tab)
                 && pane.exited.is_none()
             {
-                pane.key(&keymap::from_winit(&event, &self.modifiers));
+                let mut release = keymap::from_winit(&event, &self.modifiers);
+                // 修饰键沿用按下时算好的：右 Option+a 按下时去掉了 ALT，松开时也不能再带上。
+                release.mods = pressed.mods;
+                pane.key(&release);
             }
             return;
         }
@@ -458,8 +470,8 @@ impl App {
             }
             return;
         }
-        self.held_keys.press(event.physical_key, id);
         let key = keymap::from_winit(&event, &self.modifiers);
+        self.held_keys.press(event.physical_key, id, &key);
         if pane.key(&key) {
             // 内核不为主线程的调用发 Damage，滚回底部后要自己请求重画。
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
@@ -485,15 +497,22 @@ impl App {
         // RedrawRequested 比 about_to_wait 先到。先应用新网格再取快照，这一帧就是新尺寸，
         // 不用等子进程下一次输出（前台跑着 sleep、tail -f 时它可能一直不输出）。
         self.apply_pending_grid();
-        let model = self.tab_bar_model();
+        // 先比一个便宜的 key（tab、标题版本、退出状态、活动 tab、悬停、宽度），没变就不构建
+        // 模型、不克隆标题，也不碰任何 pane 的锁。
+        let key = self.tab_bar_key();
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.tab_bar.as_ref() != Some(&key))
+        {
+            let model = self.tab_bar_model();
+            let w = self.window.as_mut().expect("checked above");
+            let layout = tabbar::layout(model.tabs.len(), key.width, model.active);
+            tabbar::build(&mut w.tab_ui, &model, &layout);
+            w.tab_bar = Some(key);
+        }
         let Some(w) = &mut self.window else { return };
         let window_rect = w.renderer.window_rect();
-        let built = (model, window_rect.w);
-        if w.tab_bar.as_ref() != Some(&built) {
-            let layout = tabbar::layout(built.0.tabs.len(), window_rect.w);
-            tabbar::build(&mut w.tab_ui, &built.0, &layout);
-            w.tab_bar = Some(built);
-        }
 
         let mut pane = self.tabs.active().and_then(|id| self.panes.get_mut(&id));
         // 悬停在链接上时，左下角显示它真实指向哪里（显示的文字可能是假的）。
@@ -518,8 +537,16 @@ impl App {
         if let FrameOutcome::Skipped(reason) = outcome {
             debug!("frame skipped: {reason:?}");
         }
-        if needs_another_frame(outcome) {
-            w.window.request_redraw();
+        match outcome {
+            FrameOutcome::Presented(_) => w.retry.succeeded(),
+            // 还有字形在 worker 里：马上再画。
+            FrameOutcome::NeedsRedraw(_) => w.window.request_redraw(),
+            // surface 失效或超时：前几次马上重试，之后退避（等 about_to_wait 按 retry.at 唤醒），
+            // 免得一直失败时按刷新率空转。
+            _ if needs_another_frame(outcome) && w.retry.failed(Instant::now()) => {
+                w.window.request_redraw();
+            }
+            _ => {}
         }
         let Some(pane) = pane else { return };
         let cursor = pane.snapshot.cursor;
@@ -532,7 +559,30 @@ impl App {
         }
     }
 
-    /// tab 栏要显示的内容。标题取内核的 OSC 0/2 标题，去掉 agent 的状态字形。
+    fn tab_bar_key(&self) -> TabBarKey {
+        TabBarKey {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|id| {
+                    let pane = self.panes.get(&id);
+                    (
+                        id,
+                        pane.map_or(0, |p| p.title_generation),
+                        pane.is_some_and(|p| p.exited.is_some()),
+                    )
+                })
+                .collect(),
+            active: self.tabs.active_index(),
+            hovered: self.window.as_ref().and_then(|w| w.tab_hover),
+            width: self
+                .window
+                .as_ref()
+                .map_or(0.0, |w| w.renderer.window_rect().w),
+        }
+    }
+
+    /// tab 栏要显示的内容。标题用 Pane 里缓存的 OSC 0/2 标题（已经去掉了 agent 的状态字形）。
     fn tab_bar_model(&self) -> TabBarModel {
         let tabs = self
             .tabs
@@ -540,7 +590,7 @@ impl App {
             .map(|id| {
                 let pane = self.panes.get(&id);
                 let title = pane
-                    .map(|p| tabbar::display_title(p.core().lock().title()))
+                    .map(|p| p.title.clone())
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| "Shell".to_owned());
                 TabItem {
@@ -586,7 +636,11 @@ impl App {
     fn tab_bar_hit(&self, pos: (f64, f64)) -> Option<Hit> {
         let w = self.window.as_ref()?;
         let scale = w.window.scale_factor();
-        let layout = tabbar::layout(self.tabs.len(), w.renderer.window_rect().w);
+        let layout = tabbar::layout(
+            self.tabs.len(),
+            w.renderer.window_rect().w,
+            self.tabs.active_index(),
+        );
         tabbar::hit(&layout, (pos.0 / scale) as f32, (pos.1 / scale) as f32)
     }
 
@@ -631,11 +685,8 @@ impl App {
                     self.tabs.select_index(i);
                     self.tab_switched(previous);
                 }
-                Some(Hit::Close(i)) => {
-                    if let Some(id) = self.tabs.get(i) {
-                        self.close_tab(event_loop, id);
-                    }
-                }
+                // 关闭在松开时才执行（见 `release_click`），按下只记下是哪个 ×。
+                Some(Hit::Close(i)) => self.pressed_close = Some(i),
                 Some(Hit::Plus) => self.open_tab(event_loop),
                 None => {}
             }
@@ -655,6 +706,26 @@ impl App {
         self.set_hover(link.clone());
         if let Some(link) = link {
             open_link(&link.uri);
+        }
+    }
+
+    /// 鼠标松开：按下和松开落在同一个 × 上才关 tab。双击 × 时第二次按下落在的是下一个 tab
+    /// 的 ×，松开时对不上，不会连关两个；按下后拖出去再松开也算取消。
+    fn release_click(&mut self, event_loop: &ActiveEventLoop) {
+        let released = self.pointer.and_then(|pos| self.tab_bar_hit(pos));
+        if let Some(i) = close_on_release(self.pressed_close.take(), released)
+            && let Some(id) = self.tabs.get(i)
+        {
+            self.close_tab(event_loop, id);
+        }
+    }
+
+    /// 失败帧的定时重试到点了就清掉它并请求一帧。
+    fn redraw_if_due(&mut self) {
+        if let Some(w) = &mut self.window
+            && w.retry.take_due(Instant::now())
+        {
+            w.window.request_redraw();
         }
     }
 
@@ -732,12 +803,28 @@ impl ApplicationHandler<UserEvent> for App {
             self.redraw();
         }
         // tab 上有 spinner 时，渲染器给出下一帧的时间；没有动画（或窗口被遮挡）时一直等事件。
-        let wakeup = self.window.as_ref().and_then(|w| w.renderer.next_wakeup());
-        event_loop.set_control_flow(wakeup.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        // 窗口被遮挡时不画，渲染器给的动画时间也就不会往前走，照着 WaitUntil 会空转、
+        // CPU 跑满。这时只等事件，Occluded(false) 会触发重画。
+        let wakeup = self.window.as_ref().filter(|w| !w.occluded).and_then(|w| {
+            let animation = w.renderer.next_wakeup();
+            [animation, w.retry.at()].into_iter().flatten().min()
+        });
+        match wakeup {
+            Some(t) if t > Instant::now() => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
+            // 已经过去的时间点（动画该出下一帧了，或者重试到点了）：现在就请求一帧，然后只等
+            // 事件，不能拿过去的时间去 WaitUntil，那样会立刻到期、空转。
+            Some(_) => {
+                self.redraw_if_due();
+                self.redraw();
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            self.redraw_if_due();
             self.redraw();
         }
     }
@@ -746,9 +833,16 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(focused) => {
-                // 失焦期间松开的键收不到事件，记录作废，免得之后把一个早已松开的键当成还按着。
+                // 失焦期间松开的键收不到事件。给每个还按着的键补发一次松开，否则开了 kitty
+                // 事件上报的程序（按 Cmd+Tab 切走时）会一直以为 Super 还按着。
                 if !focused {
-                    self.held_keys.clear();
+                    for (tab, release) in self.held_keys.release_all() {
+                        if let Some(pane) = self.panes.get(&tab)
+                            && pane.exited.is_none()
+                        {
+                            pane.key(&release);
+                        }
+                    }
                 }
                 if let Some(w) = &mut self.window {
                     w.focused = focused;
@@ -791,6 +885,11 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Left,
                 ..
             } => self.click(event_loop),
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => self.release_click(event_loop),
             WindowEvent::Resized(size) => {
                 if let Some(w) = &mut self.window {
                     w.renderer.resize((size.width, size.height));
@@ -849,23 +948,93 @@ fn needs_another_frame(outcome: FrameOutcome) -> bool {
     )
 }
 
+/// 按下在哪个 × 上、松开在哪里，决定要不要关 tab。
+fn close_on_release(pressed: Option<usize>, released: Option<Hit>) -> Option<usize> {
+    match (pressed, released) {
+        (Some(p), Some(Hit::Close(r))) if p == r => Some(p),
+        _ => None,
+    }
+}
+
+/// 渲染失败（surface 失效、超时）之后多久再画：前 3 次立即重试，之后 50 ms 起翻倍，最多 1 s。
+/// 成功画出一帧就清零。
+#[derive(Debug, Default)]
+struct FrameRetry {
+    failures: u32,
+    at: Option<Instant>,
+}
+
+impl FrameRetry {
+    const IMMEDIATE: u32 = 3;
+
+    /// 记一次失败。返回 true 表示马上重画；false 表示等 `at()` 到了再画。
+    fn failed(&mut self, now: Instant) -> bool {
+        self.failures += 1;
+        if self.failures <= Self::IMMEDIATE {
+            self.at = None;
+            return true;
+        }
+        let exp = (self.failures - Self::IMMEDIATE - 1).min(5);
+        let delay = Duration::from_millis(50 << exp).min(Duration::from_secs(1));
+        self.at = Some(now + delay);
+        false
+    }
+
+    fn succeeded(&mut self) {
+        self.failures = 0;
+        self.at = None;
+    }
+
+    fn at(&self) -> Option<Instant> {
+        self.at
+    }
+
+    /// 定时的重试到点了：清掉时间点，返回 true 表示该画了。
+    fn take_due(&mut self, now: Instant) -> bool {
+        if self.at.is_some_and(|t| t <= now) {
+            self.at = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// tab 栏上次构建时的输入，变了才重建。
+#[derive(Debug, PartialEq)]
+struct TabBarKey {
+    tabs: Vec<(TabId, u64, bool)>,
+    active: usize,
+    hovered: Option<Hit>,
+    width: f32,
+}
+
 /// 按下已经交给内核的键。kitty 键盘协议要求按下和松开成对：只有按下发过的键才发松开，
 /// 而且发给当时收到按下的 tab。修饰键在松开时是什么状态无关紧要。
 #[derive(Debug, Default)]
-struct HeldKeys(HashMap<PhysicalKey, TabId>);
+struct HeldKeys(HashMap<PhysicalKey, (TabId, kelp_core::KeyEvent)>);
 
 impl HeldKeys {
-    fn press(&mut self, key: PhysicalKey, tab: TabId) {
-        self.0.insert(key, tab);
+    /// 记下交给内核的按下事件本身，松开时沿用它算好的修饰键。
+    fn press(&mut self, key: PhysicalKey, tab: TabId, event: &kelp_core::KeyEvent) {
+        self.0.insert(key, (tab, event.clone()));
     }
 
-    /// 这个键的按下发给过哪个 tab；没发过（被快捷键、菜单吃掉，或者失焦时清掉了）就是 `None`。
-    fn release(&mut self, key: PhysicalKey) -> Option<TabId> {
+    /// 这个键的按下发给过哪个 tab、当时的事件；没发过（被快捷键、菜单吃掉）就是 `None`。
+    fn release(&mut self, key: PhysicalKey) -> Option<(TabId, kelp_core::KeyEvent)> {
         self.0.remove(&key)
     }
 
-    fn clear(&mut self) {
-        self.0.clear();
+    /// 失焦时用：为每个还按着的键造一个松开事件，并清空记录。
+    fn release_all(&mut self) -> Vec<(TabId, kelp_core::KeyEvent)> {
+        self.0
+            .drain()
+            .map(|(_, (tab, mut event))| {
+                event.state = kelp_core::KeyState::Release;
+                event.text = None;
+                (tab, event)
+            })
+            .collect()
     }
 }
 
@@ -1227,31 +1396,83 @@ mod tests {
     }
 
     #[test]
+    fn close_needs_press_and_release_on_the_same_close_button() {
+        assert_eq!(close_on_release(Some(2), Some(Hit::Close(2))), Some(2));
+        // 双击：第二次按下前 tab 已经少了一个，松开落在别的 × 上。
+        assert_eq!(close_on_release(Some(2), Some(Hit::Close(3))), None);
+        // 拖出去再松开、或者根本没在 × 上按下。
+        assert_eq!(close_on_release(Some(2), Some(Hit::Tab(2))), None);
+        assert_eq!(close_on_release(Some(2), None), None);
+        assert_eq!(close_on_release(None, Some(Hit::Close(1))), None);
+    }
+
+    #[test]
+    fn failed_frames_retry_immediately_then_back_off() {
+        let mut retry = FrameRetry::default();
+        let now = Instant::now();
+        assert!(retry.failed(now));
+        assert!(retry.failed(now));
+        assert!(retry.failed(now));
+        assert!(!retry.failed(now));
+        assert_eq!(retry.at(), Some(now + Duration::from_millis(50)));
+        assert!(!retry.failed(now));
+        assert_eq!(retry.at(), Some(now + Duration::from_millis(100)));
+        for _ in 0..20 {
+            retry.failed(now);
+        }
+        assert_eq!(retry.at(), Some(now + Duration::from_secs(1)), "capped");
+        assert!(!retry.take_due(now));
+        assert!(retry.take_due(now + Duration::from_secs(1)));
+        assert_eq!(retry.at(), None);
+        retry.succeeded();
+        assert!(retry.failed(now), "reset after a presented frame");
+    }
+
+    #[test]
     fn key_releases_pair_with_forwarded_presses() {
+        use kelp_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers};
         use winit::keyboard::KeyCode;
+
         let mut tabs = TabList::default();
         let (a, b) = (tabs.open(), tabs.open());
         let t = PhysicalKey::Code(KeyCode::KeyT);
         let w = PhysicalKey::Code(KeyCode::KeyW);
+        let press = |mods| KeyEvent {
+            logical: Key::Char('t'),
+            unmodified: Key::Char('t'),
+            base_layout: Some('t'),
+            location: KeyLocation::Standard,
+            state: KeyState::Press,
+            mods,
+            text: Some("t".into()),
+        };
         let mut held = HeldKeys::default();
 
-        // 先按 t（交给内核），再按 Cmd，然后松开 t：松开照样要发，发给收到按下的 tab。
-        held.press(t, a);
-        assert_eq!(held.release(t), Some(a));
-        assert_eq!(held.release(t), None, "only once");
+        // 先按 t（交给内核），再按 Cmd，然后松开 t：松开照样要发，发给收到按下的 tab，
+        // 修饰键用按下时的（这里是空），不用松开时的 Cmd。
+        held.press(t, a, &press(Modifiers::empty()));
+        let (tab, pressed) = held.release(t).unwrap();
+        assert_eq!((tab, pressed.mods), (a, Modifiers::empty()));
+        assert!(held.release(t).is_none(), "only once");
 
         // Cmd+W 的按下被快捷键或菜单吃掉，从没 press 过，松开也不发。
-        assert_eq!(held.release(w), None);
+        assert!(held.release(w).is_none());
 
         // 按下发给 a，切到 b 之后才松开：松开仍然属于 a。
-        held.press(t, a);
+        held.press(t, a, &press(Modifiers::empty()));
         let _ = b;
-        assert_eq!(held.release(t), Some(a));
+        assert_eq!(held.release(t).map(|(tab, _)| tab), Some(a));
 
-        // 失焦清空。
-        held.press(t, b);
-        held.clear();
-        assert_eq!(held.release(t), None);
+        // 失焦：为还按着的键造松开事件，修饰键不变，不带文字；之后记录清空。
+        held.press(t, b, &press(Modifiers::SHIFT));
+        let released = held.release_all();
+        assert_eq!(released.len(), 1);
+        let (tab, ev) = &released[0];
+        assert_eq!(
+            (*tab, ev.state, ev.mods, ev.text.clone()),
+            (b, KeyState::Release, Modifiers::SHIFT, None)
+        );
+        assert!(held.release(t).is_none());
     }
 
     #[test]
