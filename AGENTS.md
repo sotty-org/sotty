@@ -17,3 +17,18 @@ Kelp 是 AI native 终端：Rust 宿主，渲染用自研 wgpu，内核是自研
 
 - `cargo build` 和 `cargo test` 在 workspace 根目录跑。`experiments/` 已经从 workspace 排除，日常构建不需要 Zig。
 - Commit messages: imperative summary line, body explains the why.
+
+## 许可（第三方代码）
+
+Kelp 是闭源项目（`UNLICENSED`）。引入别人的代码时：
+
+- **只能拷贝或移植**宽松许可的代码：MIT、Apache-2.0、BSD、ISC、Zlib。**GPL、AGPL、LGPL 的代码一律不碰**，只能借鉴设计，不能看着代码翻译，这一条包括 Warp、Zed、kitty。MPL-2.0 要先问 orchestrator。
+- **拷贝或移植**（包括把 Zig 翻译成 Rust）时，必须做到下面三点：
+  - 文件头写明上游项目、路径和版本，并保留原版权声明；
+  - 许可全文放在同一目录或 crate 根目录；
+  - 改过的地方标上 `Kelp:`。
+- **Apache-2.0** 的额外要求：
+  - 上游如果有 NOTICE 文件，要原样保留；
+  - 不能用上游的名字或商标做宣传，比如不能在产品里出现 "Alacritty"。
+- **双许可**的上游（例如 vte 是 Apache-2.0 OR MIT）选 MIT。
+- **新增依赖**的许可要在 `deny.toml` 的白名单里。发布的 app 要附带全部第三方许可的全文（由 cargo-about 生成）。
