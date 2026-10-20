@@ -795,6 +795,43 @@ fn hyperlink_table_is_bounded_and_gc_is_amortised() {
     );
 }
 
+/// 回归（M2 修复复查）：表里的链接都还在用、表满时，新链接不能每个都触发一次扫遍所有页的回收。
+#[test]
+fn full_hyperlink_table_does_not_rescan_per_link() {
+    let mut t = Terminal::new(TermConfig {
+        size: GridSize {
+            cols: 200,
+            rows: 50,
+            cell_width_px: 9,
+            cell_height_px: 18,
+        },
+        scrollback_bytes: 50 << 20,
+        ..config()
+    });
+    let big = "u".repeat(8000);
+    let row = "x".repeat(200);
+    let mut b = Vec::new();
+    for i in 0..2100 {
+        b.extend_from_slice(format!("\x1b]8;;{big}{i}\x1b\\{row}\x1b]8;;\x1b\\\r\n").as_bytes());
+    }
+    for c in b.chunks(65536) {
+        t.advance(c, Instant::now());
+    }
+    let mut b = Vec::new();
+    let mut i = 0;
+    while b.len() < 65000 {
+        b.extend_from_slice(format!("\x1b]8;;v{i}\x1b\\y\x1b]8;;\x1b\\").as_bytes());
+        i += 1;
+    }
+    let before = t.st.links.collections;
+    let start = Instant::now();
+    t.advance(&b, Instant::now());
+    let elapsed = start.elapsed();
+    let scans = t.st.links.collections - before;
+    assert!(scans <= 2, "{i} 个新链接触发了 {scans} 次回收");
+    assert!(elapsed.as_millis() < 200, "占锁 {elapsed:?}");
+}
+
 /// 回归（M2 审查问题 3）：标题和通知去掉控制字符和 bidi 字符，并限制长度。
 #[test]
 fn titles_and_notifications_are_sanitised() {

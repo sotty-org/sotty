@@ -123,10 +123,8 @@ impl State {
             None
         } else {
             let uri = utf8(&uri);
-            if self
-                .links
-                .needs_gc(uri.len() + id_param.as_ref().map_or(0, |s| s.len()))
-            {
+            let incoming = uri.len() + id_param.as_ref().map_or(0, |s| s.len());
+            if self.links.needs_gc(incoming, self.pruned_rows()) {
                 self.collect_links();
             }
             self.links.intern(id_param.as_deref(), &uri)
@@ -144,7 +142,13 @@ impl State {
             used.extend(screen.cursor.link.map(|id| (id, ())));
             used.extend(screen.saved.and_then(|s| s.cursor.link).map(|id| (id, ())));
         }
-        self.links.retain(|id| used.contains_key(&id));
+        let pruned = self.pruned_rows();
+        self.links.retain(|id| used.contains_key(&id), pruned);
+    }
+
+    /// 两个屏幕被修剪掉的总行数：变了说明可能有链接随着行一起被释放。
+    fn pruned_rows(&self) -> u64 {
+        self.primary.pages.first_stable() + self.alt.pages.first_stable()
     }
 
     // ---------------------------------------------------------------- OSC 133
