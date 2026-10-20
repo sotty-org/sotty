@@ -318,6 +318,9 @@ impl Page {
     }
 }
 
+/// 一个 grapheme cluster 最多保留的码点数（含首码点）。最长的标准 emoji ZWJ 序列是 10 个码点。
+pub(crate) const MAX_GRAPHEME_CODEPOINTS: usize = 32;
+
 /// 一行的可写视图：格子、行元数据和本页的 grapheme 表。
 pub(crate) struct RowMut<'a> {
     pub(crate) cells: &'a mut [Cell],
@@ -429,13 +432,19 @@ impl RowMut<'_> {
     }
 
     /// 给 `col` 上的字符追加一个码点（组合字符、VS16、ZWJ 序列……）。
+    ///
+    /// 一个 cluster 最多 [`MAX_GRAPHEME_CODEPOINTS`] 个码点，多出来的丢掉：否则一个格子可以挂
+    /// 任意长的组合字符，内存不受 scrollback 字节上限约束，快照里的文本长度也会超出 u16。
     pub(crate) fn append_grapheme(&mut self, col: usize, c: char) {
-        let cell = &mut self.cells[col];
-        cell.mark_grapheme();
-        self.graphemes
-            .entry(self.off + col as u32)
-            .or_default()
-            .push(c);
+        let extra = self.graphemes.entry(self.off + col as u32).or_default();
+        if extra.chars().count() + 1 >= MAX_GRAPHEME_CODEPOINTS {
+            if extra.is_empty() {
+                self.graphemes.remove(&(self.off + col as u32));
+            }
+            return;
+        }
+        extra.push(c);
+        self.cells[col].mark_grapheme();
         self.row.flags.insert(RowFlags::GRAPHEME);
     }
 

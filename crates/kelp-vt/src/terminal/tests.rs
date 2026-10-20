@@ -7,7 +7,11 @@ use kelp_core::{GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEve
 use super::Terminal;
 
 fn term() -> Terminal {
-    Terminal::new(TermConfig {
+    Terminal::new(config())
+}
+
+fn config() -> TermConfig {
+    TermConfig {
         size: GridSize {
             cols: 20,
             rows: 5,
@@ -22,7 +26,7 @@ fn term() -> Terminal {
         },
         clipboard: Default::default(),
         sync_timeout: Duration::from_millis(100),
-    })
+    }
 }
 
 fn replies(t: &mut Terminal, input: &str) -> String {
@@ -160,4 +164,25 @@ fn scroll_is_reported_in_damage() {
     assert_eq!(snap.damage.rows.iter().collect::<Vec<_>>(), [2, 3, 4]);
     let col0: String = snap.rows.iter().map(|r| r.cells[0].ch).collect();
     assert_eq!(col0, "  abc");
+}
+
+/// 回归（M1 审查阻塞问题 1）：一个格子挂无限多组合字符会让快照的文本长度超出 u16 而 panic，
+/// 内存也不受上限约束。
+#[test]
+fn grapheme_cluster_length_is_capped() {
+    let mut t = term();
+    let mut input = b"a".to_vec();
+    for _ in 0..32768 {
+        input.extend_from_slice("\u{301}".as_bytes());
+    }
+    t.advance(&input, Instant::now());
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    let row = &snap.rows[0];
+    let cluster = row.grapheme(&row.cells[0]).unwrap();
+    assert_eq!(
+        cluster.chars().count(),
+        crate::storage::MAX_GRAPHEME_CODEPOINTS
+    );
+    assert!(cluster.starts_with("a\u{301}"));
 }
