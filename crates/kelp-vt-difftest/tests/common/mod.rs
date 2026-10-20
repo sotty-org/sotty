@@ -68,6 +68,18 @@ pub const CASES: &[(&str, &[u8])] = &[
     ("c1_utf8", b"a\xc2\x85b\xc2\x84c\xc2\x8dd"),
     ("c1_raw", b"a\x85b\x9bc"),
     ("rep_wraps", b"ab\x1b[45b"),
+    // 133;A 先 fresh-line：光标不在第 0 列就回车换行（规范原文 "First do a fresh-line"，libghostty
+    // 的 semanticPromptFreshLine）。在第 0 列不动；pending wrap 时光标在最后一列，也换行。
+    ("prompt_fresh_line", b"out\x1b]133;A\x07$ "),
+    ("prompt_fresh_line_col0", b"out\r\n\x1b]133;A\x07$ "),
+    (
+        "prompt_fresh_line_pending_wrap",
+        b"0123456789abcdefghij\x1b]133;A\x07$ ",
+    ),
+    (
+        "prompt_fresh_line_bottom",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b]133;A\x07$ ",
+    ),
     (
         "ed2_at_prompt",
         b"\x1b]133;A\x07$ ls\r\nout1\r\nout2\r\n\x1b]133;A\x07$ \x1b[H\x1b[2J",

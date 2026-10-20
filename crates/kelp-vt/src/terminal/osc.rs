@@ -200,6 +200,13 @@ impl State {
         self.semantic_seen = true;
         match kind {
             b'A' => {
+                // 先 fresh-line：光标不在第 0 列就回车换行，提示符从新的一行开始（规范原文 "First do
+                // a fresh-line"，libghostty 的 semanticPromptFreshLine）。pending wrap 时光标在最后
+                // 一列，也换行，而且是硬换行，上一行不标软换行。
+                if self.screen().cursor.x != 0 {
+                    self.carriage_return();
+                    self.index();
+                }
                 let screen = self.screen_mut();
                 let y = screen.cursor.y;
                 screen.cursor.semantic = Semantic::Prompt;

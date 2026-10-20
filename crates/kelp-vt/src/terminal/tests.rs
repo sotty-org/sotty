@@ -2095,6 +2095,28 @@ fn prompt_rows_follow_libghostty() {
     assert!(!s.rows[1].flags.contains(kelp_core::RowFlags::PROMPT));
 }
 
+/// 133;A 先 fresh-line：光标不在第 0 列就回车换行，提示符从新的一行开始；pending wrap 时是硬换行。
+#[test]
+fn prompt_start_begins_a_fresh_line() {
+    for (input, lines, cursor) in [
+        ("out\x1b]133;A\x07$ ", ["out", "$"], (2, 1)),
+        ("out\r\n\x1b]133;A\x07$ ", ["out", "$"], (2, 1)),
+        ("\x1b]133;A\x07$ ", ["$", ""], (2, 0)),
+    ] {
+        let mut t = term();
+        t.advance(input.as_bytes(), Instant::now());
+        assert_eq!(screen_lines(&mut t)[..2], lines, "{input:?}");
+        let (x, y, _) = t.cursor_state();
+        assert_eq!((x, y), cursor, "{input:?}");
+    }
+    let mut t = term();
+    let full = "x".repeat(20);
+    t.advance(format!("{full}\x1b]133;A\x07$").as_bytes(), Instant::now());
+    let s = snap(&mut t);
+    assert!(!s.rows[0].flags.contains(kelp_core::RowFlags::WRAPPED));
+    assert!(s.rows[1].flags.contains(kelp_core::RowFlags::PROMPT));
+}
+
 #[test]
 fn clear_to_start_ignores_the_alt_screen() {
     use kelp_core::{ClearOutcome, SelectionKind};

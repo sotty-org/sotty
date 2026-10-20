@@ -209,6 +209,8 @@ fn prompt_marks_match_libghostty() {
                 f(C),
             ],
         ),
+        // 133;A 先 fresh-line，提示符标在新的一行上。
+        ("输出没换行就 A", vec![f("out"), f(format!("{A}$ {B}"))]),
         (
             "alt 屏",
             vec![
