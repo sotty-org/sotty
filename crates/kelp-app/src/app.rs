@@ -836,16 +836,26 @@ impl App {
         notes
     }
 
-    /// 换字号，限制在配置允许的范围里。渲染器返回的是整窗的网格，不能直接用：网格只占
-    /// `chrome.grid` 那一块，要按它重算。
+    /// 换字号，限制在配置允许的范围里。只记下要的字号，在 `about_to_wait` 里由
+    /// [`Self::apply_font_size`] 统一生效：按住 Cmd+= 自动重复时，一轮事件里的几次合成一次
+    /// 重建字体、reflow 和 SIGWINCH。
     fn set_font_size(&mut self, size: f32) {
-        let size = size.clamp(config::MIN_FONT_SIZE, config::MAX_FONT_SIZE);
+        self.font_size = size.clamp(config::MIN_FONT_SIZE, config::MAX_FONT_SIZE);
+    }
+
+    /// 把 `font_size` 交给渲染器（和它正在用的不同时）。渲染器返回的是整窗的网格，不能直接
+    /// 用：网格只占 `chrome.grid` 那一块，要按它重算。失败时 `font_size` 退回渲染器的字号。
+    fn apply_font_size(&mut self) {
         let Some(w) = &mut self.window else { return };
-        if let Err(err) = w.renderer.set_font_size(size) {
-            warn!("failed to set font size {size}: {err:#}");
+        let current = w.renderer.font_config().size_pt;
+        if self.font_size == current {
             return;
         }
-        self.font_size = size;
+        if let Err(err) = w.renderer.set_font_size(self.font_size) {
+            warn!("failed to set font size {}: {err:#}", self.font_size);
+            self.font_size = current;
+            return;
+        }
         w.tab_bar = None;
         let grid = w.renderer.grid_size_for(w.chrome.grid);
         self.grid_changed(grid);
@@ -1686,6 +1696,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.reload_debounce.take_due(now) {
             self.reload_config(false);
         }
+        self.apply_font_size();
         self.relayout_if_changed();
         self.update_tooltip();
         #[cfg(target_os = "macos")]
