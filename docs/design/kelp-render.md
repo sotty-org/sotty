@@ -674,7 +674,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 | 11 | 内存 | 200x50 窗口 | max RSS ≤ 120 MB | 99 MB |
 | 12 | 滚动（P1） | 400x120 `cat` 大文件 | 每帧上传 ≤ 100 KB | 全量 3 MB |
 
-正确性用离屏截图做 golden 测试（`Renderer::read_offscreen` 读回像素，带容差比较），首轮由用户看图确认：
+正确性用离屏截图做 golden 测试（`Renderer::read_offscreen` 读回像素，带容差比较），首轮由用户看图确认。`tests/golden.rs` 每类一张图：光标、下划线和删除线、组合字符、选区和属性、三种行高下的框线、中文。参考图放 `tests/golden/`，用户认可之前不提交：没有参考图时测试通过，结果写到 `$CARGO_TARGET_TMPDIR/golden-candidates/`；对不上时测试失败，结果也写到那里；`KELP_UPDATE_GOLDEN=1` 重写参考图。组合字符那张直接构造快照：kelp-vt 还没做 mode 2027，ZWJ 序列和肤色在内核里会拆成几格。下面是检查点：
 
 - 中文默认用 PingFang 并且不空白；简体字不混进日文字形。
 - 框线和块元素在行高 1.0 / 1.2 / 1.5 下上下左右都连续；圆角平滑。
