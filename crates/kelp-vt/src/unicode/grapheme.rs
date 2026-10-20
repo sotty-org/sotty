@@ -1,0 +1,80 @@
+//! UAX #29 扩展 grapheme cluster 的边界判断，增量版：一次看一对相邻码点。
+//!
+//! 内核写入时逐个码点调用 `is_break`，判断新码点是接到上一个 cluster 上，还是开始一个新的。
+//! 需要跨多个码点的规则（GB9c、GB11、GB12/13）由 `BreakState` 记住上下文。
+
+use super::{Gcb, InCB, Props};
+
+/// 截至上一个码点为止的上下文。每个 cluster 序列从 `Default` 开始。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BreakState {
+    /// GB11：已经看到 `ExtPict Extend*`（`Pict`），或者再加一个 ZWJ（`PictZwj`）。
+    emoji: Emoji,
+    /// GB9c：已经看到 `Linker [Extend Linker]*`。UCD 18.0 起 Linker 前面不再要求有 Consonant
+    /// （GraphemeBreakTest 里有 `094D × 0915`、`0061 × 094D × 0924` 这样的用例）。
+    linked: bool,
+    /// GB12/13：连续区域指示符的个数是奇数。
+    ri_odd: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Emoji {
+    #[default]
+    None,
+    Pict,
+    PictZwj,
+}
+
+/// `prev` 和 `next` 之间是否断开。调用后 `state` 更新为包含 `next` 的上下文。
+///
+/// 序列的第一个码点没有 `prev`：调用方直接用 `BreakState::default()` 加 `state.push(next)`。
+pub fn is_break(state: &mut BreakState, prev: Props, next: Props) -> bool {
+    let brk = decide(state, prev.gcb(), next);
+    state.push_after(prev.gcb(), next, brk);
+    brk
+}
+
+impl BreakState {
+    /// 以 `first` 开始一个新序列。
+    pub fn start(first: Props) -> Self {
+        let mut state = Self::default();
+        state.push_after(Gcb::Control, first, true);
+        state
+    }
+
+    fn push_after(&mut self, prev: Gcb, next: Props, brk: bool) {
+        let gcb = next.gcb();
+        self.emoji = match (self.emoji, gcb) {
+            _ if next.extended_pictographic() => Emoji::Pict,
+            (Emoji::Pict, Gcb::Extend) => Emoji::Pict,
+            (Emoji::Pict, Gcb::Zwj) => Emoji::PictZwj,
+            _ => Emoji::None,
+        };
+        self.linked = match next.incb() {
+            InCB::Linker => true,
+            InCB::Extend => self.linked,
+            InCB::Consonant | InCB::None => false,
+        };
+        self.ri_odd = gcb == Gcb::RegionalIndicator
+            && (brk || prev != Gcb::RegionalIndicator || !self.ri_odd);
+    }
+}
+
+fn decide(state: &BreakState, prev: Gcb, next: Props) -> bool {
+    use Gcb::*;
+    let next_gcb = next.gcb();
+    match (prev, next_gcb) {
+        (CR, LF) => false,                                                           // GB3
+        (Control | CR | LF, _) | (_, Control | CR | LF) => true,                     // GB4, GB5
+        (L, L | V | LV | LVT) => false,                                              // GB6
+        (LV | V, V | T) => false,                                                    // GB7
+        (LVT | T, T) => false,                                                       // GB8
+        (_, Extend | Zwj) => false,                                                  // GB9
+        (_, SpacingMark) => false,                                                   // GB9a
+        (Prepend, _) => false,                                                       // GB9b
+        _ if state.linked && next.incb() == InCB::Consonant => false,                // GB9c
+        _ if state.emoji == Emoji::PictZwj && next.extended_pictographic() => false, // GB11
+        (RegionalIndicator, RegionalIndicator) => !state.ri_odd,                     // GB12, GB13
+        _ => true,                                                                   // GB999
+    }
+}

@@ -8,3 +8,5 @@
 /// VT 解析器，vendor 自 vte 0.15（见 `parser/README.md`）。只有这个模块允许 `unsafe`。
 #[allow(unsafe_code)]
 pub mod parser;
+
+pub mod unicode;
