@@ -15,6 +15,7 @@ pub fn from_winit(event: &winit::event::KeyEvent, mods: &winit::event::Modifiers
         mods.state(),
         mods.lalt_state() == Pressed,
         mods.ralt_state() == Pressed,
+        event.text.as_deref(),
     );
 
     convert(Parts {
@@ -66,10 +67,17 @@ pub fn convert(p: Parts<'_>) -> KeyEvent {
 }
 
 /// macOS 上左 Option 当 Alt（窗口设了 `OptionAsAlt::OnlyLeft`），右 Option 留给系统输入特殊字符。
-/// 只按着右 Option 时，字符已经在 `text` 里了，ALT 要去掉，否则 legacy 编码会多加一个 ESC 前缀。
-/// 区分不了左右（`lalt` 和 `ralt` 都是 false）时保留 ALT。
-fn text_option_removed(mods: ModifiersState, lalt: bool, ralt: bool) -> ModifiersState {
-    if cfg!(target_os = "macos") && ralt && !lalt {
+/// 只按着右 Option 并且打出了可打印字符时，字符已经在 `text` 里了，ALT 要去掉，否则 legacy
+/// 编码会多加一个 ESC 前缀。没打出字符的键（右Option+←、右Option+Backspace）保留 ALT，
+/// 让 shell 照样收到 Alt 组合（review #6）。区分不了左右（`lalt` 和 `ralt` 都是 false）时也保留。
+fn text_option_removed(
+    mods: ModifiersState,
+    lalt: bool,
+    ralt: bool,
+    text: Option<&str>,
+) -> ModifiersState {
+    let printable = text.is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control));
+    if cfg!(target_os = "macos") && ralt && !lalt && printable {
         mods - ModifiersState::ALT
     } else {
         mods
@@ -317,18 +325,29 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn right_option_is_text_left_option_is_alt() {
         let alt = ModifiersState::ALT;
+        let text = Some("å");
         assert_eq!(
-            text_option_removed(alt, false, true),
+            text_option_removed(alt, false, true, text),
             ModifiersState::empty()
         );
-        assert_eq!(text_option_removed(alt, true, false), alt);
-        assert_eq!(text_option_removed(alt, true, true), alt);
-        assert_eq!(text_option_removed(alt, false, false), alt);
+        assert_eq!(text_option_removed(alt, true, false, text), alt);
+        assert_eq!(text_option_removed(alt, true, true, text), alt);
+        assert_eq!(text_option_removed(alt, false, false, text), alt);
         let ctrl_alt = alt | ModifiersState::CONTROL;
         assert_eq!(
-            text_option_removed(ctrl_alt, false, true),
+            text_option_removed(ctrl_alt, false, true, text),
             ModifiersState::CONTROL
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn right_option_keeps_alt_when_no_text_is_typed() {
+        let alt = ModifiersState::ALT;
+        // 右Option+←：没有 text。右Option+Backspace：text 是控制字符 DEL。
+        assert_eq!(text_option_removed(alt, false, true, None), alt);
+        assert_eq!(text_option_removed(alt, false, true, Some("\u{7f}")), alt);
+        assert_eq!(text_option_removed(alt, false, true, Some("")), alt);
     }
 
     #[test]
