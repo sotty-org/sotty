@@ -827,6 +827,8 @@ fn toml_string(s: &str) -> String {
 }
 
 /// 配置文件不存在时写出模板（`create_new`：已经有了就不动它）。返回是否新写了文件。
+/// 那里已经有东西、但不是能打开的普通文件（坏掉的符号链接、目录）时返回错误，原因写成给
+/// 用户看的话：交给文本编辑器之前就要知道，`open` 失败只能在后台发现。
 pub fn create_template(path: &Path) -> std::io::Result<bool> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
@@ -841,7 +843,16 @@ pub fn create_template(path: &Path) -> std::io::Result<bool> {
             file.write_all(template().as_bytes())?;
             Ok(true)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            match std::fs::metadata(path) {
+                Ok(meta) if meta.is_file() => Ok(false),
+                Ok(_) => Err(std::io::Error::other("it is not a regular file")),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(
+                    std::io::Error::other("it is a symbolic link to a file that does not exist"),
+                ),
+                Err(err) => Err(err),
+            }
+        }
         Err(err) => Err(err),
     }
 }
@@ -849,18 +860,29 @@ pub fn create_template(path: &Path) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
 
+    /// 不写死哪些键是顶层的值：去掉注释的模板里，[`KNOWN`] 的每个名字都要出现。是表（`[font]`
+    /// 这样的节，或者 `theme = { light, dark }` 这样的内联表）时，下面的每个键也要有。
+    /// `[colors]` 例外：它下面是整张主题表，模板只用一段注释说明。
     #[test]
     fn the_template_covers_every_setting() {
-        let mut want: Vec<(&str, &str)> = vec![("", "theme")];
-        for &(section, keys) in KNOWN {
-            if section != "theme" && section != "colors" {
-                want.extend(keys.iter().map(|&k| (section, k)));
+        let table: toml::Table = toml::from_str(&render_template(false)).unwrap();
+        for &(name, keys) in KNOWN {
+            if name == "colors" {
+                assert!(!table.contains_key(name));
+                assert!(template().contains("[colors.terminal]"));
+                continue;
+            }
+            let value = table
+                .get(name)
+                .unwrap_or_else(|| panic!("`{name}` is missing"));
+            if let toml::Value::Table(section) = value {
+                for key in keys {
+                    assert!(section.contains_key(*key), "`{name}.{key}` is missing");
+                }
+                assert_eq!(section.len(), keys.len(), "`{name}`: {section:?}");
             }
         }
-        let mut got: Vec<(&str, &str)> = TEMPLATE.iter().map(|&(s, k, _)| (s, k)).collect();
-        want.sort();
-        got.sort();
-        assert_eq!(got, want);
+        assert_eq!(table.len(), KNOWN.len() - 1, "{table:?}");
     }
 
     #[test]
@@ -884,6 +906,29 @@ mod tests {
             let table: toml::Table = toml::from_str(&format!("k = {}", toml_string(s))).unwrap();
             assert_eq!(table["k"].as_str(), Some(s));
         }
+    }
+
+    #[test]
+    fn create_template_refuses_what_an_editor_cannot_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("config.toml");
+        std::os::unix::fs::symlink(tmp.path().join("gone.toml"), &link).unwrap();
+        let err = create_template(&link).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(
+            !tmp.path().join("gone.toml").exists(),
+            "does not follow the link"
+        );
+        let dir = tmp.path().join("dir.toml");
+        std::fs::create_dir(&dir).unwrap();
+        let err = create_template(&dir).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        // 指向普通文件的链接照常用
+        let real = tmp.path().join("real.toml");
+        std::fs::write(&real, "").unwrap();
+        let ok = tmp.path().join("ok.toml");
+        std::os::unix::fs::symlink(&real, &ok).unwrap();
+        assert!(!create_template(&ok).unwrap());
     }
 
     #[test]

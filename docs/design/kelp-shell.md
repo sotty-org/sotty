@@ -396,6 +396,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - View 菜单里有 "Toggle full screen"，按 ⌃⌘F 进入原生全屏，再按一次退出；用绿色按钮进的全屏，⌃⌘F 也能退出。看 View 菜单里有没有系统自己加的 "Enter Full Screen"，有的话两项重复，告诉我。【待验证】
    - 用空的配置目录启动，不碰真实配置：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -p kelp-app`。按 ⌘,：默认文本编辑器打开一份新文件，每项都注释掉；去掉 `[font]` 和 `size = 13` 前面的 `# `，改成 16 保存，字号马上变大。
    - 文件已经存在时按 ⌘,：打开的是原来的文件，内容不变。
+   - 打不开时要看得到：`d=$(mktemp -d); mkdir -p $d/kelp; ln -s $d/gone.toml $d/kelp/config.toml; XDG_CONFIG_HOME=$d cargo run -p kelp-app`，按 ⌘,：弹出 "Could not open the settings file"，说明里写着是指向不存在文件的符号链接，`$d` 里没有多出 `gone.toml`。把链接换成目录（`rm $d/kelp/config.toml; mkdir $d/kelp/config.toml`）再按 ⌘,：提示 "it is not a regular file"。
 17. 双击间隔：系统设置 → 鼠标（或触控板）里把"连按速度"调到最慢，重启 Kelp，在一个单词上慢慢点两下，应该选中整个单词；调回默认后，同样慢的两下只是单击。
 18. 打包好的 app（§11）：跑 `scripts/package-macos.sh`，在 Finder 里双击 `target/release/bundle/Kelp.app`。
    - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是占位图标（深色圆角方块加绿色的 `>_`）；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；

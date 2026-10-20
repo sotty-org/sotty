@@ -93,6 +93,8 @@ pub enum UserEvent {
     SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>),
     /// 配置文件或者主题文件变了（notify 的线程发来，还没去抖）。
     ConfigChanged,
+    /// Settings… 交给文本编辑器之后，`open` 在后台失败了，内容是给用户看的原因。
+    SettingsFailed(String),
     /// 粘贴确认 sheet 的结果。`id` 对不上当前等待的那次粘贴时作废。
     PasteDecision {
         id: u64,
@@ -1028,27 +1030,32 @@ impl App {
     }
 
     /// Settings…：用文本编辑器打开配置文件。文件不存在时先写一份全部注释掉的模板，之后的修改
-    /// 由热重载接手。
+    /// 由热重载接手。打不开时弹提示，不只写日志：`open` 在后台失败时经
+    /// [`UserEvent::SettingsFailed`] 回到主线程再弹。
     fn open_settings(&self) {
         let Some(path) = config::default_path() else {
             warn!("no config path: neither XDG_CONFIG_HOME nor HOME is set");
+            self.settings_failed("Neither XDG_CONFIG_HOME nor HOME is set.");
             return;
         };
+        let proxy = self.proxy.clone();
         let result = config::create_template(&path).and_then(|created| {
             if created {
                 info!("wrote a settings template to {}", path.display());
             }
-            open_in_text_editor(&path)
+            open_in_text_editor(&path, move |reason| {
+                let _ = proxy.send_event(UserEvent::SettingsFailed(reason));
+            })
         });
         if let Err(err) = result {
             warn!("could not open {}: {err}", path.display());
-            if let Some(w) = &self.window {
-                show_alert(
-                    &w.window,
-                    "Could not open the settings file",
-                    &format!("{}: {err}", path.display()),
-                );
-            }
+            self.settings_failed(&format!("{}: {err}", path.display()));
+        }
+    }
+
+    fn settings_failed(&self, detail: &str) {
+        if let Some(w) = &self.window {
+            show_alert(&w.window, "Could not open the settings file", detail);
         }
     }
 
@@ -2786,6 +2793,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = reply.send(self.session_list());
             }
             UserEvent::ConfigChanged => self.reload_debounce.poke(Instant::now()),
+            UserEvent::SettingsFailed(reason) => self.settings_failed(&reason),
             UserEvent::TerminateRequested => {
                 // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
                 // 然后直接结束进程，run_app 不会返回。
@@ -3164,14 +3172,17 @@ fn show_alert(window: &Window, title: &str, detail: &str) {
     let _ = (window, title, detail);
 }
 
-fn open_in_text_editor(path: &std::path::Path) -> std::io::Result<()> {
+fn open_in_text_editor(
+    path: &std::path::Path,
+    on_failure: impl FnOnce(String) + Send + 'static,
+) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        kelp_platform::open_in_text_editor(path)
+        kelp_platform::open_in_text_editor(path, on_failure)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = path;
+        let _ = (path, on_failure);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "opening files is not implemented on this platform yet",
