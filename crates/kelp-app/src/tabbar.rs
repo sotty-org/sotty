@@ -702,7 +702,6 @@ mod tests {
         assert_eq!(hit(&l, 30.0, H + 1.0), None);
     }
 
-    /// 离屏画一次 tab 栏（不开窗口），检查活动 tab 的底色、栏的底色，以及状态图标真的画出来了。
     /// 窗口 1000×640、macOS 的标题栏和红绿灯，按 `placement` 排出来的 chrome。
     fn chrome(placement: TabPlacement, width: f32, height: f32) -> Chrome {
         crate::chrome::layout(&crate::chrome::ChromeInput {
@@ -710,6 +709,7 @@ mod tests {
             height,
             placement,
             titlebar_height: H,
+            fullscreen: false,
             buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
             sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
             title_strip: true,
@@ -865,6 +865,7 @@ mod tests {
         assert_eq!(at(l.border.x + 0.25, 150.0), colors.separator);
     }
 
+    /// 离屏画一次 tab 栏（不开窗口），检查活动 tab 的底色、栏的底色，以及状态图标真的画出来了。
     #[test]
     fn tab_bar_renders_offscreen() {
         use std::sync::Arc;

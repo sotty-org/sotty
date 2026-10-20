@@ -153,6 +153,10 @@ struct WindowState {
     grid: GridState,
     /// 窗口里各区域的位置（tab 栏、网格、拖动区），窗口尺寸、全屏、scale 变化时重算。
     chrome: Chrome,
+    /// 算出 `chrome` 的输入，和上次 `Resized`（或 scale 变化）的时间：全屏时据此忽略菜单栏
+    /// 滑出造成的标题栏变化（`chrome::settled_input`）。
+    chrome_input: ChromeInput,
+    resized_at: Instant,
     /// 渲染器正在用的 scale factor。物理像素和逻辑 pt 的换算都用它，不用
     /// `window.scale_factor()`：`set_scale_factor` 失败时渲染器还停在旧值，两边要一致。
     scale: f64,
@@ -342,11 +346,8 @@ impl App {
         // 先显示再读标题栏几何：显示前读到的可能还是旧的（之后有变化由
         // `relayout_if_changed` 兜底）。
         window.set_visible(true);
-        let chrome = chrome::layout(&chrome_input(
-            &window,
-            renderer.window_rect(),
-            &self.config.window,
-        ));
+        let chrome_input = chrome_input(&window, renderer.window_rect(), &self.config.window);
+        let chrome = chrome::layout(&chrome_input);
         let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
@@ -361,6 +362,8 @@ impl App {
             renderer,
             grid: GridState::new(grid),
             chrome,
+            chrome_input,
+            resized_at: Instant::now(),
             scale,
             focused: true,
             occluded: false,
@@ -1286,11 +1289,9 @@ impl App {
     /// 窗口尺寸、全屏状态或 scale 变了：重读标题栏几何，重算各区域，tab 栏要重建。
     fn relayout(&mut self) {
         if let Some(w) = &mut self.window {
-            w.chrome = chrome::layout(&chrome_input(
-                &w.window,
-                w.renderer.window_rect(),
-                &self.config.window,
-            ));
+            w.chrome_input = chrome_input(&w.window, w.renderer.window_rect(), &self.config.window);
+            w.chrome = chrome::layout(&w.chrome_input);
+            w.resized_at = Instant::now();
             w.tab_bar = None;
         }
     }
@@ -1299,11 +1300,13 @@ impl App {
     /// 每轮事件之后重读一次（几次 objc 调用），变了才重排、重算网格。
     fn relayout_if_changed(&mut self) {
         let Some(w) = &mut self.window else { return };
-        let chrome = chrome::layout(&chrome_input(
-            &w.window,
-            w.renderer.window_rect(),
-            &self.config.window,
-        ));
+        let input = chrome::settled_input(
+            &w.chrome_input,
+            chrome_input(&w.window, w.renderer.window_rect(), &self.config.window),
+            w.resized_at.elapsed(),
+        );
+        w.chrome_input = input;
+        let chrome = chrome::layout(&input);
         if chrome == w.chrome {
             return;
         }
@@ -2144,21 +2147,22 @@ fn closes_exited_tab(key: &Key, mods: ModifiersState) -> bool {
 
 /// 读标题栏几何，拼出 [`chrome::layout`] 的输入。第一版只有顶部 tab 栏。
 fn chrome_input(window: &Window, window_rect: Rect, config: &WindowConfig) -> ChromeInput {
-    let (titlebar_height, buttons) = titlebar(window);
+    let (titlebar_height, buttons, fullscreen) = titlebar(window);
     ChromeInput {
         width: window_rect.w,
         height: window_rect.h,
         placement: config.tab_position,
         titlebar_height,
+        fullscreen,
         buttons,
         sidebar_width: config.sidebar_width,
         title_strip: true,
     }
 }
 
-/// 系统标题栏压在内容上的高度和红绿灯区域，逻辑 pt。全屏时是 (0, None)。
+/// 系统标题栏压在内容上的高度、红绿灯区域（逻辑 pt），和是不是在全屏里。
 #[cfg(target_os = "macos")]
-fn titlebar(window: &Window) -> (f32, Option<Rect>) {
+fn titlebar(window: &Window) -> (f32, Option<Rect>, bool) {
     let metrics = window.window_handle().ok().and_then(|handle| {
         let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
             return None;
@@ -2167,17 +2171,17 @@ fn titlebar(window: &Window) -> (f32, Option<Rect>) {
         unsafe { kelp_platform::titlebar_metrics(handle.ns_view) }
     });
     let Some(m) = metrics else {
-        return (0.0, None);
+        return (0.0, None, false);
     };
     let buttons = m
         .buttons
         .map(|b| Rect::new(b.x as f32, b.y as f32, b.w as f32, b.h as f32));
-    (m.height as f32, buttons)
+    (m.height as f32, buttons, m.fullscreen)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn titlebar(_window: &Window) -> (f32, Option<Rect>) {
-    (0.0, None)
+fn titlebar(_window: &Window) -> (f32, Option<Rect>, bool) {
+    (0.0, None, false)
 }
 
 /// 窗口背景色设成终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。
@@ -2474,6 +2478,7 @@ mod tests {
             height: 600.0,
             placement: TabPlacement::Top,
             titlebar_height: 32.0,
+            fullscreen: false,
             buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
             sidebar_width: chrome::DEFAULT_SIDEBAR,
             title_strip: true,

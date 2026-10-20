@@ -90,7 +90,11 @@ pub unsafe fn titlebar_metrics(ns_view: NonNull<c_void>) -> Option<TitlebarMetri
     }
     // 标准标题栏时按钮在内容视图上方（y 为负），不压在内容上，不用让位。
     let buttons = buttons.filter(|b| b.y + b.h > 0.0);
-    Some(TitlebarMetrics { height, buttons })
+    Some(TitlebarMetrics {
+        height,
+        buttons,
+        fullscreen: window.styleMask().contains(NSWindowStyleMask::FullScreen),
+    })
 }
 
 /// 在自绘标题栏的拖动区按下左键时调用（winit 的 `MouseInput` 是在 `mouseDown:` 里同步分发的，

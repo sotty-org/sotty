@@ -5,6 +5,8 @@
 //! 上方布局时它就是 tab 栏，左右布局时是标题条（显示当前 pane 的标题，兼做拖动区）。
 //! 所以切换 tab 位置时网格顶边不变，行数不会跳。
 
+use std::time::Duration;
+
 use kelp_render::ui::Rect;
 
 /// 没有系统标题栏（全屏、以后的其他平台）时顶部横条的高度，和 macOS 的标题栏一样高。
@@ -14,6 +16,8 @@ pub const BUTTONS_GAP: f32 = 8.0;
 pub const DEFAULT_SIDEBAR: f32 = 220.0;
 pub const MIN_SIDEBAR: f32 = 160.0;
 pub const MAX_SIDEBAR: f32 = 400.0;
+/// 全屏时，标题栏高度只在 `Resized` 之后这么久里的变化才算数（见 [`settled_input`]）。
+pub const FULLSCREEN_SETTLE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TabPlacement {
@@ -28,8 +32,10 @@ pub struct ChromeInput {
     pub width: f32,
     pub height: f32,
     pub placement: TabPlacement,
-    /// `kelp_platform::titlebar_metrics` 的高度；全屏或没有系统标题栏时为 0。
+    /// `kelp_platform::titlebar_metrics` 的高度；没有系统标题栏时为 0。全屏时是系统的标题栏
+    /// 窗口一直盖住的高度（"全屏时始终显示菜单栏"），整个布局往下让开这么多。
     pub titlebar_height: f32,
+    pub fullscreen: bool,
     /// 红绿灯区域；全屏或没有时为 None。
     pub buttons: Option<Rect>,
     pub sidebar_width: f32,
@@ -60,8 +66,25 @@ pub fn layout(input: &ChromeInput) -> Chrome {
     // （`f32::max` 遇到 NaN 返回另一个数，所以宽高的 NaN 会变成 0。）
     let w = input.width.max(0.0);
     let h = input.height.max(0.0);
-    let strip = if input.titlebar_height.is_finite() && input.titlebar_height > 0.0 {
+    let titlebar = if input.titlebar_height.is_finite() && input.titlebar_height > 0.0 {
         input.titlebar_height
+    } else {
+        0.0
+    };
+    // 全屏时系统的标题栏是另一个窗口，盖在我们上面，点不到下面的 tab：整个布局往下让开它，
+    // 横条用固定高度。
+    if input.fullscreen && titlebar > 0.0 {
+        let top = titlebar.min(h);
+        let mut chrome = layout(&ChromeInput {
+            height: h - top,
+            titlebar_height: 0.0,
+            ..*input
+        });
+        chrome.shift_down(top);
+        return chrome;
+    }
+    let strip = if titlebar > 0.0 && !input.fullscreen {
+        titlebar
     } else {
         FALLBACK_STRIP
     }
@@ -136,6 +159,36 @@ pub fn layout(input: &ChromeInput) -> Chrome {
     }
 }
 
+impl Chrome {
+    fn shift_down(&mut self, dy: f32) {
+        let down = |r: &mut Rect| r.y += dy;
+        down(&mut self.tab_strip);
+        if let Some(t) = &mut self.title_strip {
+            down(t);
+        }
+        down(&mut self.grid);
+        self.drag.iter_mut().for_each(down);
+    }
+}
+
+/// 每轮事件之后重读标题栏时（不是 `Resized`），决定新读到的输入算不算数。
+///
+/// 全屏时鼠标移到屏幕顶部，系统滑出菜单栏和标题栏，`contentLayoutRect` 跟着变（【推断】）。
+/// 照单全收的话，每次滑出、收回都会重排网格、给子进程发 SIGWINCH。所以全屏时只有标题栏
+/// 高度变了、又离上次 `Resized` 超过 [`FULLSCREEN_SETTLE`] 的，沿用旧的高度；刚进全屏
+/// 那一阵的变化（标题栏几何在最后一次 `Resized` 之后才定下来）照常生效。
+pub fn settled_input(old: &ChromeInput, new: ChromeInput, since_resize: Duration) -> ChromeInput {
+    let only_titlebar = ChromeInput {
+        titlebar_height: old.titlebar_height,
+        ..new
+    } == *old;
+    if new.fullscreen && only_titlebar && since_resize > FULLSCREEN_SETTLE {
+        *old
+    } else {
+        new
+    }
+}
+
 pub fn contains(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
@@ -168,6 +221,7 @@ mod tests {
             height: 640.0,
             placement,
             titlebar_height: 32.0,
+            fullscreen: false,
             buttons: mac_buttons(),
             sidebar_width: DEFAULT_SIDEBAR,
             title_strip: true,
@@ -322,6 +376,69 @@ mod tests {
         assert_eq!(c.reserve_x, 0.0);
         assert_eq!(c.strip_height, FALLBACK_STRIP);
         assert_eq!(c.grid.y, FALLBACK_STRIP);
+    }
+
+    /// "全屏时始终显示菜单栏"：系统的标题栏窗口一直盖住顶部 28 pt。整个布局往下让开，
+    /// 横条还是固定高度，不把那 28 pt 当成 tab 栏。
+    #[test]
+    fn fullscreen_moves_below_a_covering_titlebar() {
+        let full = |placement| ChromeInput {
+            titlebar_height: 28.0,
+            fullscreen: true,
+            buttons: None,
+            ..input(placement)
+        };
+        let top = layout(&full(TabPlacement::Top));
+        assert_eq!(top.tab_strip, Rect::new(0.0, 28.0, 1000.0, FALLBACK_STRIP));
+        assert_eq!(top.grid, Rect::new(0.0, 60.0, 1000.0, 580.0));
+        assert_eq!(top.drag, vec![top.tab_strip]);
+        let left = layout(&full(TabPlacement::Left));
+        assert_eq!(left.tab_strip, Rect::new(0.0, 28.0, 220.0, 612.0));
+        assert_eq!(left.title_strip, Some(Rect::new(220.0, 28.0, 780.0, 32.0)));
+        assert_eq!(left.grid.y, 60.0);
+        assert!(left.drag.iter().all(|d| d.y >= 28.0));
+        // 标题栏没盖住内容（默认设置）：和窗口模式下的全屏一样，从顶边开始。
+        let bare = layout(&ChromeInput {
+            titlebar_height: 0.0,
+            ..full(TabPlacement::Top)
+        });
+        assert_eq!(bare.tab_strip.y, 0.0);
+        assert_eq!(bare.grid.y, FALLBACK_STRIP);
+    }
+
+    /// 全屏时菜单栏滑出、收回不重排网格；刚进全屏那一阵的变化照常生效；窗口模式不受影响。
+    #[test]
+    fn fullscreen_ignores_a_sliding_menu_bar() {
+        let old = ChromeInput {
+            titlebar_height: 0.0,
+            fullscreen: true,
+            buttons: None,
+            ..input(TabPlacement::Top)
+        };
+        let slid = ChromeInput {
+            titlebar_height: 24.0,
+            ..old
+        };
+        let late = FULLSCREEN_SETTLE + Duration::from_millis(1);
+        assert_eq!(settled_input(&old, slid, late), old);
+        assert_eq!(
+            settled_input(&old, slid, Duration::from_millis(200)),
+            slid,
+            "still settling after entering fullscreen"
+        );
+        // 别的输入也变了（比如窗口尺寸）：照常重排。
+        let resized = ChromeInput {
+            width: 900.0,
+            ..slid
+        };
+        assert_eq!(settled_input(&old, resized, late), resized);
+        // 窗口模式：标题栏高度变了就跟着变。
+        let windowed = input(TabPlacement::Top);
+        let taller = ChromeInput {
+            titlebar_height: 40.0,
+            ..windowed
+        };
+        assert_eq!(settled_input(&windowed, taller, late), taller);
     }
 
     #[test]
