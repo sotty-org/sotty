@@ -1,0 +1,411 @@
+//! Pane：一个 PTY 子进程加一个内核（设计草案 §4.5）。v1 一个 tab 只有一个 pane。
+//!
+//! 内核放在 `FairMutex` 里，PTY 线程解析时加锁，主线程编码输入、取快照时短暂加锁。
+
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
+use std::process::ExitStatus;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use kelp_core::{GridSize, KeyEvent, RenderSnapshot, TerminalCore};
+use kelp_term::io::{self as pty_io, PtyListener, PtyMsg, PtySender};
+use kelp_term::pty::{self, ForegroundProbe, Options, PtySize, Shell};
+use kelp_term::sync::FairMutex;
+use log::warn;
+
+pub type SharedCore = Arc<FairMutex<Box<dyn TerminalCore>>>;
+
+/// 合并 PTY 线程的重复唤醒：主线程处理之前，同一个 pane 只发一次（设计草案 §1.3）。
+#[derive(Clone, Debug, Default)]
+pub struct WakeupGate(Arc<AtomicBool>);
+
+impl WakeupGate {
+    /// PTY 线程调用：返回 true 表示这次需要真的发出唤醒。
+    pub fn arm(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    /// 主线程处理唤醒时调用，之后的新内容会再次唤醒。
+    pub fn reset(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SpawnOptions {
+    /// `None` 用用户的登录 shell（macOS 上经 `/usr/bin/login`）。
+    pub shell: Option<(String, Vec<String>)>,
+    pub cwd: Option<PathBuf>,
+    /// 额外的环境变量，会覆盖 [`child_env`] 的默认值。
+    pub env: Vec<(String, String)>,
+}
+
+pub struct Pane {
+    pub pane_id: String,
+    token: String,
+    core: SharedCore,
+    sender: PtySender,
+    probe: ForegroundProbe,
+    child_pid: u32,
+    size: GridSize,
+    pub wakeup: WakeupGate,
+    /// 每个 pane 一份可复用的快照，渲染端吸收完自己清 damage。
+    pub snapshot: RenderSnapshot,
+    /// 子进程退出后 tab 保留，显示 "Process exited"（设计草案 §4.5）。
+    pub exited: Option<Option<ExitStatus>>,
+}
+
+impl Pane {
+    /// 启动子进程和 PTY 线程。`listener` 由调用方构造，通常持有 [`WakeupGate`] 的克隆。
+    pub fn spawn<L: PtyListener>(
+        core: Box<dyn TerminalCore>,
+        size: GridSize,
+        options: SpawnOptions,
+        wakeup: WakeupGate,
+        listener: L,
+    ) -> io::Result<Self> {
+        let pane_id = random_uuid();
+        let token = random_hex();
+
+        let mut env = child_env(&pane_id, &token);
+        env.extend(options.env);
+        let pty_options = Options {
+            shell: options
+                .shell
+                .map(|(program, args)| Shell::new(program, args)),
+            working_directory: options.cwd,
+            drain_on_exit: true,
+            env,
+        };
+        let pty = pty::new(&pty_options, pty_size(size))?;
+        let child_pid = pty.child().id();
+        let probe = pty.foreground_probe()?;
+
+        let core: SharedCore = Arc::new(FairMutex::new(core));
+        let (sender, _thread) = pty_io::spawn(pty, core.clone(), listener, true)?;
+        // 不 join：PTY 线程退出前要 drop Pty（会阻塞 wait 子进程），让它自己结束。
+
+        Ok(Self {
+            pane_id,
+            token,
+            core,
+            sender,
+            probe,
+            child_pid,
+            size,
+            wakeup,
+            snapshot: RenderSnapshot::default(),
+            exited: None,
+        })
+    }
+
+    #[expect(dead_code, reason = "IPC 服务端校验 hook 上报时用")]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn child_pid(&self) -> u32 {
+        self.child_pid
+    }
+
+    /// 前台进程组，用于识别 agent（设计草案 §6.3）。
+    #[expect(dead_code, reason = "agent 进程探测时用")]
+    pub fn foreground_pgid(&self) -> Option<i32> {
+        self.probe.pgid()
+    }
+
+    pub fn core(&self) -> &SharedCore {
+        &self.core
+    }
+
+    /// 按键交给内核编码，有输出就写进 PTY。返回内核是否产生了输出。
+    pub fn key(&self, event: &KeyEvent) -> bool {
+        self.encode(|core, out| core.encode_key(event, out))
+    }
+
+    /// 输入法提交的文本。
+    pub fn commit_text(&self, text: &str) -> bool {
+        self.encode(|core, out| core.encode_text(text, out))
+    }
+
+    pub fn paste(&self, text: &str) {
+        self.encode(|core, out| {
+            core.encode_paste(text, out);
+            true
+        });
+    }
+
+    pub fn focus(&self, focused: bool) -> bool {
+        self.encode(|core, out| core.encode_focus(focused, out))
+    }
+
+    /// 先在锁内让内核 reflow，再通知子进程，这样子进程收到 SIGWINCH 重画时内核已经是新尺寸。
+    #[cfg_attr(not(test), expect(dead_code, reason = "渲染器给出字体度量后由 resize 流程调用"))]
+    pub fn resize(&mut self, size: GridSize) {
+        if size == self.size {
+            return;
+        }
+        self.size = size;
+        self.core.lock().resize(size);
+        self.send(PtyMsg::Resize(pty_size(size)));
+    }
+
+    /// 锁内把变化写进快照，放锁后由调用方交给渲染端。
+    pub fn refresh_snapshot(&mut self) -> &RenderSnapshot {
+        self.core.lock().snapshot(&mut self.snapshot);
+        &self.snapshot
+    }
+
+    fn encode(&self, f: impl FnOnce(&dyn TerminalCore, &mut Vec<u8>) -> bool) -> bool {
+        let mut out = Vec::new();
+        let wrote = f(&**self.core.lock(), &mut out);
+        if wrote && !out.is_empty() {
+            self.send(PtyMsg::Input(out.into()));
+        }
+        wrote
+    }
+
+    fn send(&self, msg: PtyMsg) {
+        // 子进程退出后 PTY 线程已经结束，发送失败是正常的。
+        if let Err(err) = self.sender.send(msg)
+            && self.exited.is_none()
+        {
+            warn!("PTY of pane {} is gone: {err}", self.pane_id);
+        }
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        // PTY 线程收到后会 drop Pty（发 SIGHUP、wait 子进程）然后退出，主线程不等它。
+        let _ = self.sender.send(PtyMsg::Shutdown);
+    }
+}
+
+/// 注入子进程的环境变量（设计草案 §2.2）。`KELP_SOCKET` 等 IPC 做好后再加。
+pub fn child_env(pane_id: &str, token: &str) -> HashMap<String, String> {
+    let mut env = HashMap::from([
+        ("TERM".to_owned(), "xterm-256color".to_owned()),
+        ("COLORTERM".to_owned(), "truecolor".to_owned()),
+        ("TERM_PROGRAM".to_owned(), "Kelp".to_owned()),
+        (
+            "TERM_PROGRAM_VERSION".to_owned(),
+            env!("CARGO_PKG_VERSION").to_owned(),
+        ),
+        ("KELP_PANE_ID".to_owned(), pane_id.to_owned()),
+        ("KELP_TOKEN".to_owned(), token.to_owned()),
+    ]);
+    // 从 Finder 启动时通常没有 LANG，shell 里的中文显示依赖 UTF-8 locale。
+    if std::env::var_os("LANG").is_none() {
+        env.insert("LANG".to_owned(), "en_US.UTF-8".to_owned());
+    }
+    env
+}
+
+fn pty_size(size: GridSize) -> PtySize {
+    PtySize {
+        num_lines: size.rows,
+        num_cols: size.cols,
+        cell_width: size.cell_width_px,
+        cell_height: size.cell_height_px,
+    }
+}
+
+fn random_bytes() -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("system RNG unavailable");
+    bytes
+}
+
+/// RFC 4122 v4 UUID，小写带连字符。
+fn random_uuid() -> String {
+    let mut b = random_bytes();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = hex(&b);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// 128 bit 随机 token。
+fn random_hex() -> String {
+    hex(&random_bytes())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_has_v4_shape() {
+        let id = random_uuid();
+        assert_eq!(id.len(), 36);
+        let parts: Vec<_> = id.split('-').map(str::len).collect();
+        assert_eq!(parts, [8, 4, 4, 4, 12]);
+        assert_eq!(&id[14..15], "4");
+        assert!(matches!(&id[19..20], "8" | "9" | "a" | "b"), "{id}");
+        assert_ne!(random_uuid(), id);
+    }
+
+    #[test]
+    fn child_env_identifies_kelp() {
+        let env = child_env("pane", "token");
+        assert_eq!(env["TERM_PROGRAM"], "Kelp");
+        assert_eq!(env["TERM"], "xterm-256color");
+        assert_eq!(env["KELP_PANE_ID"], "pane");
+        assert_eq!(env["KELP_TOKEN"], "token");
+    }
+
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::Duration;
+
+    use kelp_core::{Key, KeyLocation, KeyState, Modifiers, TermEvent};
+
+    use crate::fake_core::FakeCore;
+
+    enum Note {
+        Exit(Option<ExitStatus>),
+    }
+
+    struct Listener {
+        gate: WakeupGate,
+        wakeups: Sender<()>,
+        notes: Sender<Note>,
+    }
+
+    impl PtyListener for Listener {
+        fn wakeup(&self) {
+            if self.gate.arm() {
+                let _ = self.wakeups.send(());
+            }
+        }
+
+        fn events(&self, _events: Vec<TermEvent>) {}
+
+        fn child_exit(&self, status: Option<ExitStatus>) {
+            let _ = self.notes.send(Note::Exit(status));
+        }
+    }
+
+    const SIZE: GridSize = GridSize {
+        cols: 80,
+        rows: 24,
+        cell_width_px: 8,
+        cell_height_px: 16,
+    };
+
+    struct Running {
+        pane: Pane,
+        output: Arc<std::sync::Mutex<Vec<u8>>>,
+        wakeups: Receiver<()>,
+        notes: Receiver<Note>,
+    }
+
+    impl Running {
+        fn output(&self) -> String {
+            String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+        }
+    }
+
+    fn spawn(script: &str) -> Running {
+        let gate = WakeupGate::default();
+        let (wtx, wakeups) = mpsc::channel();
+        let (ntx, notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let core = FakeCore::default();
+        let output = core.output.clone();
+        let pane = Pane::spawn(Box::new(core), SIZE, options, gate, listener).unwrap();
+        Running {
+            pane,
+            output,
+            wakeups,
+            notes,
+        }
+    }
+
+    fn wait_exit(notes: &Receiver<Note>) -> Option<ExitStatus> {
+        match notes
+            .recv_timeout(Duration::from_secs(5))
+            .expect("child did not exit")
+        {
+            Note::Exit(status) => status,
+        }
+    }
+
+    #[test]
+    fn key_and_ime_text_reach_child_with_kelp_env() {
+        let script = r#"read -r a; read -r b; printf "got:%s|%s|%s" "$a" "$b" "$TERM_PROGRAM""#;
+        let run = spawn(script);
+        let key = KeyEvent {
+            logical: Key::Char('h'),
+            unmodified: Key::Char('h'),
+            base_layout: Some('h'),
+            location: KeyLocation::Standard,
+            state: KeyState::Press,
+            mods: Modifiers::empty(),
+            text: Some("hi\n".into()),
+        };
+        assert!(run.pane.key(&key));
+        assert!(run.pane.commit_text("中文\n"));
+        wait_exit(&run.notes);
+        let out = run.output();
+        assert!(out.contains("got:hi|中文|Kelp"), "output: {out:?}");
+    }
+
+    #[test]
+    fn resize_updates_core_then_child() {
+        let mut run = spawn("sleep 0.3; stty size");
+        run.pane.resize(GridSize {
+            cols: 100,
+            rows: 40,
+            ..SIZE
+        });
+        wait_exit(&run.notes);
+        assert!(
+            run.output().contains("40 100"),
+            "output: {:?}",
+            run.output()
+        );
+    }
+
+    #[test]
+    fn wakeups_are_coalesced_until_main_thread_resets() {
+        let run = spawn("printf a; sleep 0.1; printf b; sleep 0.1; printf c");
+        run.wakeups
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first wakeup");
+        wait_exit(&run.notes);
+        assert_eq!(run.output(), "abc");
+        // 主线程没 reset 之前，后面两次输出不应该再触发唤醒。
+        assert!(run.wakeups.try_recv().is_err());
+    }
+
+    #[test]
+    fn wakeup_gate_coalesces_until_reset() {
+        let gate = WakeupGate::default();
+        assert!(gate.arm());
+        assert!(!gate.clone().arm());
+        gate.reset();
+        assert!(gate.arm());
+    }
+}

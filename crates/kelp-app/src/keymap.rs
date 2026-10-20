@@ -1,0 +1,311 @@
+//! winit 按键 → `kelp_core::KeyEvent`（设计草案 §3.1）。只做翻译，编码交给内核。
+
+use kelp_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers, NamedKey};
+use winit::event::ElementState;
+use winit::keyboard::{
+    Key as WKey, KeyCode, KeyLocation as WLocation, ModifiersState, NamedKey as WNamed, PhysicalKey,
+};
+
+/// 从 winit 事件转换。`key_without_modifiers` 只在桌面平台的扩展 trait 里有。
+pub fn from_winit(event: &winit::event::KeyEvent, mods: ModifiersState) -> KeyEvent {
+    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+
+    convert(Parts {
+        logical: &event.logical_key,
+        unmodified: &event.key_without_modifiers(),
+        physical: event.physical_key,
+        location: event.location,
+        state: event.state,
+        repeat: event.repeat,
+        mods,
+        text: event.text.as_deref(),
+    })
+}
+
+/// winit 的 `KeyEvent` 有私有字段，测试里构造不出来，所以转换逻辑拆成按字段传入。
+pub struct Parts<'a> {
+    pub logical: &'a WKey,
+    pub unmodified: &'a WKey,
+    pub physical: PhysicalKey,
+    pub location: WLocation,
+    pub state: ElementState,
+    pub repeat: bool,
+    pub mods: ModifiersState,
+    pub text: Option<&'a str>,
+}
+
+pub fn convert(p: Parts<'_>) -> KeyEvent {
+    KeyEvent {
+        logical: key(p.logical),
+        unmodified: key(p.unmodified),
+        base_layout: match p.physical {
+            PhysicalKey::Code(code) => us_layout_char(code),
+            PhysicalKey::Unidentified(_) => None,
+        },
+        location: match p.location {
+            WLocation::Standard => KeyLocation::Standard,
+            WLocation::Left => KeyLocation::Left,
+            WLocation::Right => KeyLocation::Right,
+            WLocation::Numpad => KeyLocation::Numpad,
+        },
+        state: match (p.state, p.repeat) {
+            (ElementState::Released, _) => KeyState::Release,
+            (ElementState::Pressed, true) => KeyState::Repeat,
+            (ElementState::Pressed, false) => KeyState::Press,
+        },
+        mods: modifiers(p.mods),
+        text: p.text.map(str::to_owned),
+    }
+}
+
+pub fn modifiers(mods: ModifiersState) -> Modifiers {
+    let mut out = Modifiers::empty();
+    out.set(Modifiers::SHIFT, mods.shift_key());
+    out.set(Modifiers::CTRL, mods.control_key());
+    out.set(Modifiers::ALT, mods.alt_key());
+    out.set(Modifiers::SUPER, mods.super_key());
+    out
+}
+
+fn key(key: &WKey) -> Key {
+    match key {
+        WKey::Character(s) => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Key::Char(c),
+                // 多个码点（比如某些布局一个键出两个字符）没法当成一个键码，交给 text。
+                _ => Key::Unidentified,
+            }
+        }
+        WKey::Named(WNamed::Space) => Key::Char(' '),
+        WKey::Named(named) => named_key(*named).map_or(Key::Unidentified, Key::Named),
+        WKey::Dead(_) | WKey::Unidentified(_) => Key::Unidentified,
+    }
+}
+
+fn named_key(key: WNamed) -> Option<NamedKey> {
+    use NamedKey as N;
+    use WNamed as W;
+    let f = |n: u8| Some(N::F(n));
+    match key {
+        W::Enter => Some(N::Enter),
+        W::Tab => Some(N::Tab),
+        W::Backspace => Some(N::Backspace),
+        W::Escape => Some(N::Escape),
+        W::Insert => Some(N::Insert),
+        W::Delete => Some(N::Delete),
+        W::Home => Some(N::Home),
+        W::End => Some(N::End),
+        W::PageUp => Some(N::PageUp),
+        W::PageDown => Some(N::PageDown),
+        W::ArrowUp => Some(N::ArrowUp),
+        W::ArrowDown => Some(N::ArrowDown),
+        W::ArrowLeft => Some(N::ArrowLeft),
+        W::ArrowRight => Some(N::ArrowRight),
+        W::CapsLock => Some(N::CapsLock),
+        W::ScrollLock => Some(N::ScrollLock),
+        W::NumLock => Some(N::NumLock),
+        W::PrintScreen => Some(N::PrintScreen),
+        W::Pause => Some(N::Pause),
+        W::ContextMenu => Some(N::ContextMenu),
+        W::Shift => Some(N::Shift),
+        W::Control => Some(N::Control),
+        W::Alt => Some(N::Alt),
+        W::Super => Some(N::Super),
+        W::Hyper => Some(N::Hyper),
+        W::Meta => Some(N::Meta),
+        W::MediaPlayPause => Some(N::MediaPlayPause),
+        W::MediaStop => Some(N::MediaStop),
+        W::MediaTrackNext => Some(N::MediaTrackNext),
+        W::MediaTrackPrevious => Some(N::MediaTrackPrevious),
+        W::AudioVolumeUp => Some(N::AudioVolumeUp),
+        W::AudioVolumeDown => Some(N::AudioVolumeDown),
+        W::AudioVolumeMute => Some(N::AudioVolumeMute),
+        W::F1 => f(1),
+        W::F2 => f(2),
+        W::F3 => f(3),
+        W::F4 => f(4),
+        W::F5 => f(5),
+        W::F6 => f(6),
+        W::F7 => f(7),
+        W::F8 => f(8),
+        W::F9 => f(9),
+        W::F10 => f(10),
+        W::F11 => f(11),
+        W::F12 => f(12),
+        W::F13 => f(13),
+        W::F14 => f(14),
+        W::F15 => f(15),
+        W::F16 => f(16),
+        W::F17 => f(17),
+        W::F18 => f(18),
+        W::F19 => f(19),
+        W::F20 => f(20),
+        W::F21 => f(21),
+        W::F22 => f(22),
+        W::F23 => f(23),
+        W::F24 => f(24),
+        W::F25 => f(25),
+        W::F26 => f(26),
+        W::F27 => f(27),
+        W::F28 => f(28),
+        W::F29 => f(29),
+        W::F30 => f(30),
+        W::F31 => f(31),
+        W::F32 => f(32),
+        W::F33 => f(33),
+        W::F34 => f(34),
+        W::F35 => f(35),
+        _ => None,
+    }
+}
+
+/// 物理键在 US 布局下的字符，kitty 协议的 base layout key 用。
+fn us_layout_char(code: KeyCode) -> Option<char> {
+    use KeyCode as K;
+    let c = match code {
+        K::KeyA => 'a',
+        K::KeyB => 'b',
+        K::KeyC => 'c',
+        K::KeyD => 'd',
+        K::KeyE => 'e',
+        K::KeyF => 'f',
+        K::KeyG => 'g',
+        K::KeyH => 'h',
+        K::KeyI => 'i',
+        K::KeyJ => 'j',
+        K::KeyK => 'k',
+        K::KeyL => 'l',
+        K::KeyM => 'm',
+        K::KeyN => 'n',
+        K::KeyO => 'o',
+        K::KeyP => 'p',
+        K::KeyQ => 'q',
+        K::KeyR => 'r',
+        K::KeyS => 's',
+        K::KeyT => 't',
+        K::KeyU => 'u',
+        K::KeyV => 'v',
+        K::KeyW => 'w',
+        K::KeyX => 'x',
+        K::KeyY => 'y',
+        K::KeyZ => 'z',
+        K::Digit0 => '0',
+        K::Digit1 => '1',
+        K::Digit2 => '2',
+        K::Digit3 => '3',
+        K::Digit4 => '4',
+        K::Digit5 => '5',
+        K::Digit6 => '6',
+        K::Digit7 => '7',
+        K::Digit8 => '8',
+        K::Digit9 => '9',
+        K::Backquote => '`',
+        K::Minus => '-',
+        K::Equal => '=',
+        K::BracketLeft => '[',
+        K::BracketRight => ']',
+        K::Backslash => '\\',
+        K::Semicolon => ';',
+        K::Quote => '\'',
+        K::Comma => ',',
+        K::Period => '.',
+        K::Slash => '/',
+        K::Space => ' ',
+        _ => return None,
+    };
+    Some(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parts<'a>(logical: &'a WKey, unmodified: &'a WKey, code: KeyCode) -> Parts<'a> {
+        Parts {
+            logical,
+            unmodified,
+            physical: PhysicalKey::Code(code),
+            location: WLocation::Standard,
+            state: ElementState::Pressed,
+            repeat: false,
+            mods: ModifiersState::empty(),
+            text: None,
+        }
+    }
+
+    #[test]
+    fn shifted_letter_keeps_unmodified_and_base_layout() {
+        let logical = WKey::Character("A".into());
+        let unmodified = WKey::Character("a".into());
+        let mut p = parts(&logical, &unmodified, KeyCode::KeyA);
+        p.mods = ModifiersState::SHIFT;
+        p.text = Some("A");
+        let ev = convert(p);
+        assert_eq!(ev.logical, Key::Char('A'));
+        assert_eq!(ev.unmodified, Key::Char('a'));
+        assert_eq!(ev.base_layout, Some('a'));
+        assert_eq!(ev.mods, Modifiers::SHIFT);
+        assert_eq!(ev.text.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn non_us_layout_reports_us_base_key() {
+        // 俄文布局按物理 A 键得到 ф，kitty 需要知道它在 US 布局下是 a。
+        let logical = WKey::Character("ф".into());
+        let ev = convert(parts(&logical, &logical, KeyCode::KeyA));
+        assert_eq!(ev.logical, Key::Char('ф'));
+        assert_eq!(ev.base_layout, Some('a'));
+    }
+
+    #[test]
+    fn named_keys_and_space() {
+        let enter = WKey::Named(WNamed::Enter);
+        assert_eq!(
+            convert(parts(&enter, &enter, KeyCode::Enter)).logical,
+            Key::Named(NamedKey::Enter)
+        );
+        let f13 = WKey::Named(WNamed::F13);
+        assert_eq!(
+            convert(parts(&f13, &f13, KeyCode::F13)).logical,
+            Key::Named(NamedKey::F(13))
+        );
+        let space = WKey::Named(WNamed::Space);
+        let ev = convert(parts(&space, &space, KeyCode::Space));
+        assert_eq!(ev.logical, Key::Char(' '));
+        assert_eq!(ev.base_layout, Some(' '));
+    }
+
+    #[test]
+    fn state_location_and_modifiers() {
+        let k = WKey::Character("1".into());
+        let mut p = parts(&k, &k, KeyCode::Numpad1);
+        p.location = WLocation::Numpad;
+        p.repeat = true;
+        p.mods = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER;
+        let ev = convert(p);
+        assert_eq!(ev.location, KeyLocation::Numpad);
+        assert_eq!(ev.state, KeyState::Repeat);
+        assert_eq!(ev.mods, Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER);
+        assert_eq!(ev.base_layout, None);
+
+        let mut p = parts(&k, &k, KeyCode::Digit1);
+        p.state = ElementState::Released;
+        p.repeat = true;
+        assert_eq!(convert(p).state, KeyState::Release);
+    }
+
+    #[test]
+    fn dead_and_multi_char_keys_are_unidentified() {
+        let dead = WKey::Dead(Some('´'));
+        let unmodified = WKey::Character("e".into());
+        let ev = convert(parts(&dead, &unmodified, KeyCode::KeyE));
+        assert_eq!(ev.logical, Key::Unidentified);
+        assert_eq!(ev.unmodified, Key::Char('e'));
+        let multi = WKey::Character("ab".into());
+        assert_eq!(
+            convert(parts(&multi, &multi, KeyCode::KeyA)).logical,
+            Key::Unidentified
+        );
+    }
+}
