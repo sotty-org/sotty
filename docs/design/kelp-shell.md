@@ -349,7 +349,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 故意写一个语法错误保存：弹出提示，说保留了之前的设置，窗口里的东西都不变；改回去保存后正常；
    - 同一个问题连续保存几次，只提示一次；配置里有一项写错（比如 `size = "big"`）时启动，提示一次，之后保存一次不改的配置，不再提示；
    - 在应用菜单点 Reload configuration、或者按 ⌘⇧,，都会重读；有问题时每次手动重载都提示。
-   - 改 `[font] family`（比如改成 "Monaco"）保存，字体马上换，tab 标题的字号和位置正常；改成一个没装的字体，提示 "Font not found: …, using Menlo"。
+   - 改 `[font] family`（比如改成 "Monaco"）保存，字体马上换，tab 标题的字号和位置正常；改成一个没装的字体，提示 "Font not found: …, using Menlo"。再试两种写错的名字，提示后面接一句猜测：`"Menlo 13"` 接 `Font names don't include a size; try "Menlo"`；只写族名前一段（装了 Maple Mono NF CN 的话写 `"Maple Mono"`）接 `Installed families that start with this name: …`，最多列 3 个。本地化的族名（`"苹方-简"`）只有前一句。
    - 写 `[font] cell_height = 1.3` 保存：行距马上变大，行数变少，`tput lines` 跟着变；删掉这一行保存，回到原样。都不出现 "not used yet"；
    - 写 `[text] bold_is_bright = true` 保存，跑 `printf '\e[1;31mbold red\e[0m\n'`：粗体变成亮红（9 号色）；写 `minimum_contrast = 7` 保存，暗色的命名色变得更亮，真彩色（`printf '\e[38;2;40;40;40mx\e[0m'`）不变；
    - 没装任何 Nerd Font、`font.fallback` 里也没有时，在终端里 `printf '\ue0b0\uf113\n'`：提示一次 "Some icons need a Nerd Font. Install one, or add one to font.fallback."；再打印一次、或者 Cmd+= 改字号，都不再提示；把 `[font] fallback` 改成一个装了的 Nerd Font 保存，图标正常显示，不再提示。（渲染器在画到私用区码点时才知道缺字体，没有回调，app 每轮事件之后查 `Renderer::nerd_font_missing()`。）

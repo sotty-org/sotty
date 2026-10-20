@@ -2,6 +2,7 @@
 
 mod dialog;
 mod dock;
+mod fonts;
 mod menu;
 mod open;
 mod popup;
@@ -11,6 +12,7 @@ mod window;
 
 pub use dialog::{confirm, confirm_sheet, notice, text_sheet};
 pub use dock::{app_is_active, dock_badge, request_attention, set_dock_badge};
+pub use fonts::font_families;
 pub use open::open_in_text_editor;
 pub use popup::pop_up_menu;
 

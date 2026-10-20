@@ -1199,7 +1199,11 @@ impl App {
             self.config.font.cell_height = current.cell_height;
             return vec![format!("font: {err:#}; keeping the previous font")];
         }
-        let problems = font_problems(w.renderer.missing_fonts(), &self.config.font.family);
+        let problems = font_problems(
+            w.renderer.missing_fonts(),
+            &self.config.font.family,
+            installed_font_families,
+        );
         // 用户换了字体，可能就是为了装上 Nerd Font：新字体还缺的话再说一次。只改行高不算。
         if face_changed {
             self.nerd_font_noted = false;
@@ -1828,7 +1832,12 @@ impl App {
     /// 原生提示，只提示一次。只缺字体、配置本身没问题时也提示。
     fn report_config_problems(&mut self, window: &Window, missing_fonts: &[String]) {
         let config_problems = std::mem::take(&mut self.config_problems);
-        let problems = startup_problems(config_problems, missing_fonts, &self.config.font.family);
+        let problems = startup_problems(
+            config_problems,
+            missing_fonts,
+            &self.config.font.family,
+            installed_font_families,
+        );
         // 和重载时的口径一样，否则下次保存会把同样的问题再弹一次。
         self.reported_problems = config::problem_keys(&problems);
         if problems.is_empty() {
@@ -3123,30 +3132,112 @@ pub(crate) fn wake_plan(
 }
 
 /// 启动时要提示的全部问题：配置文件的问题在前，装不上的字体在后。
-fn startup_problems(config: Vec<String>, missing_fonts: &[String], family: &str) -> Vec<String> {
+fn startup_problems(
+    config: Vec<String>,
+    missing_fonts: &[String],
+    family: &str,
+    installed: impl FnOnce() -> Vec<String>,
+) -> Vec<String> {
     let mut problems = config;
-    problems.extend(font_problems(missing_fonts, family));
+    problems.extend(font_problems(missing_fonts, family, installed));
     problems
 }
 
 /// 渲染器装不上的字体（主字体和回退列表里的）→ 给用户看的说明。主字体装不上时渲染器已经
-/// 改用 Menlo；回退列表里的直接跳过。
+/// 改用 Menlo；回退列表里的直接跳过。`installed` 给出已安装的族名，只在有字体装不上时才调，
+/// 用来猜用户想写的是哪个字体（[`font_hint`]）。
 ///
 /// 同一个字体既是 family 又在回退列表里时，渲染器会报两次：第一次按主字体说，之后的按
 /// 回退字体说（复查发现两条都说 "using Menlo"）。
-fn font_problems(missing: &[String], family: &str) -> Vec<String> {
+fn font_problems(
+    missing: &[String],
+    family: &str,
+    installed: impl FnOnce() -> Vec<String>,
+) -> Vec<String> {
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let installed = installed();
     let mut family_reported = false;
     missing
         .iter()
         .map(|name| {
-            if !family_reported && name.eq_ignore_ascii_case(family) {
+            let mut problem = if !family_reported && name.eq_ignore_ascii_case(family) {
                 family_reported = true;
                 format!("Font not found: {name}, using Menlo")
             } else {
                 format!("Fallback font not found: {name}, skipped")
+            };
+            if let Some(hint) = font_hint(name, &installed) {
+                problem.push_str(". ");
+                problem.push_str(&hint);
             }
+            problem
         })
         .collect()
+}
+
+/// 前缀匹配时最多列几个族名。
+const MAX_HINTED_FAMILIES: usize = 3;
+
+/// 找不到的字体名像是哪种写错了，None 时不知道。CoreText 认族名、全名和 PostScript 名，
+/// 下面两种写法它都找不到（docs/design/kelp-render.md）：
+/// - 结尾带字号，iTerm2 的写法："Maple Mono NF CN Medium 13"；
+/// - 只写了族名的前面一段："Maple Mono"，装的是 "Maple Mono NF CN"。
+///
+/// 本地化的族名（"苹方-简"）对不上 `installed` 里的英文族名，不提示。
+fn font_hint(name: &str, installed: &[String]) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if let Some((rest, last)) = name.rsplit_once(' ')
+        && last.parse::<f64>().is_ok_and(f64::is_finite)
+    {
+        return Some(format!(
+            "Font names don't include a size; try \"{}\"",
+            rest.trim_end()
+        ));
+    }
+    let mut longer: Vec<&str> = installed
+        .iter()
+        .map(String::as_str)
+        .filter(|f| {
+            f.get(..name.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(name))
+                && f[name.len()..].starts_with(' ')
+        })
+        .collect();
+    if longer.is_empty() {
+        return None;
+    }
+    longer.sort_unstable_by_key(|f| (f.len(), *f));
+    longer.dedup();
+    let shown: Vec<String> = longer
+        .iter()
+        .take(MAX_HINTED_FAMILIES)
+        .map(|f| format!("\"{f}\""))
+        .collect();
+    let more = longer.len().saturating_sub(MAX_HINTED_FAMILIES);
+    let list = match more {
+        0 => shown.join(", "),
+        n => format!("{} and {n} more", shown.join(", ")),
+    };
+    Some(format!(
+        "Installed families that start with this name: {list}"
+    ))
+}
+
+/// 已安装字体的族名，给 [`font_problems`] 猜写错的字体名用。
+fn installed_font_families() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        kelp_platform::font_families()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
 }
 
 /// 提示框里的说明：最多列 [`MAX_SHOWN_PROBLEMS`] 条，每条清理过（里面可能引用了文件内容）。
@@ -4058,26 +4149,32 @@ mod tests {
     /// 配置里写了没装的字体：主字体说明改用了 Menlo，回退列表里的说明跳过了。
     #[test]
     fn missing_fonts_become_problems() {
+        let none = Vec::new;
         let missing = ["maple mono nf cn".to_owned(), "No Such Symbols".to_owned()];
         assert_eq!(
-            font_problems(&missing, "Maple Mono NF CN"),
+            font_problems(&missing, "Maple Mono NF CN", none),
             [
                 "Font not found: maple mono nf cn, using Menlo",
                 "Fallback font not found: No Such Symbols, skipped"
             ]
         );
-        assert!(font_problems(&[], "Menlo").is_empty());
+        // 没有字体装不上时不去列已安装的字体。
+        let unused = || -> Vec<String> { panic!("listed installed fonts") };
+        assert!(font_problems(&[], "Menlo", unused).is_empty());
+        assert!(startup_problems(Vec::new(), &[], "Menlo", unused).is_empty());
         // 配置本身没问题、只缺字体：照样要提示。
-        assert_eq!(startup_problems(Vec::new(), &missing, "Menlo").len(), 2);
         assert_eq!(
-            startup_problems(vec!["bad".into()], &missing[1..], "Menlo"),
+            startup_problems(Vec::new(), &missing, "Menlo", none).len(),
+            2
+        );
+        assert_eq!(
+            startup_problems(vec!["bad".into()], &missing[1..], "Menlo", none),
             ["bad", "Fallback font not found: No Such Symbols, skipped"]
         );
-        assert!(startup_problems(Vec::new(), &[], "Menlo").is_empty());
         // 复查发现：同一个字体既是 family 又在回退列表里，只有第一条说改用 Menlo。
         let twice = ["Maple".to_owned(), "maple".to_owned()];
         assert_eq!(
-            font_problems(&twice, "Maple"),
+            font_problems(&twice, "Maple", none),
             [
                 "Font not found: Maple, using Menlo",
                 "Fallback font not found: maple, skipped"
@@ -4085,13 +4182,91 @@ mod tests {
         );
         // 只缺字体时也有内容可显示。
         let detail = config_problem_detail(
-            &font_problems(&missing[1..], "Menlo"),
+            &font_problems(&missing[1..], "Menlo", none),
             Some(STARTUP_CLOSING),
         );
         assert!(
             detail.starts_with("Fallback font not found: No Such Symbols"),
             "{detail}"
         );
+    }
+
+    /// 找不到的字体名带字号、只写了族名前面一段时，提示接在说明后面；主字体和回退字体都有。
+    #[test]
+    fn missing_fonts_get_hints() {
+        let installed = || {
+            [
+                "Menlo",
+                "Maple Mono NF CN",
+                "Maple Mono NF",
+                "PingFang SC",
+                "Maple Mono NF",
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        let missing = [
+            "Maple Mono NF CN Medium 13".to_owned(),
+            "maple mono".to_owned(),
+            "苹方-简".to_owned(),
+        ];
+        assert_eq!(
+            font_problems(&missing, "Maple Mono NF CN Medium 13", installed),
+            [
+                "Font not found: Maple Mono NF CN Medium 13, using Menlo. \
+                 Font names don't include a size; try \"Maple Mono NF CN Medium\"",
+                "Fallback font not found: maple mono, skipped. \
+                 Installed families that start with this name: \"Maple Mono NF\", \"Maple Mono NF CN\"",
+                "Fallback font not found: 苹方-简, skipped",
+            ]
+        );
+    }
+
+    #[test]
+    fn font_hints() {
+        let installed: Vec<String> = [
+            "Menlo",
+            "Maple Mono",
+            "Maple Mono NF CN",
+            "Maple Mono NF",
+            "Maple Mono CN",
+            "Maple Mono Normal NF",
+            "MapleMonoX",
+            "PingFang SC",
+        ]
+        .map(String::from)
+        .to_vec();
+        let hint = |name| font_hint(name, &installed);
+        let size = |rest| Some(format!("Font names don't include a size; try \"{rest}\""));
+        assert_eq!(hint("Menlo 13"), size("Menlo"));
+        assert_eq!(
+            hint("Maple Mono NF CN Medium 12.5"),
+            size("Maple Mono NF CN Medium")
+        );
+        assert_eq!(hint(" Menlo  13 "), size("Menlo"));
+        // 只有数字，或者结尾不是数字，都不算带字号。
+        assert_eq!(hint("13"), None);
+        assert_eq!(hint("Foo inf"), None);
+        assert_eq!(hint("Foo 13pt"), None);
+        // 前缀：按词对齐，不分大小写，短的在前，最多列 3 个。
+        assert_eq!(
+            hint("maple mono nf"),
+            Some("Installed families that start with this name: \"Maple Mono NF CN\"".into())
+        );
+        assert_eq!(
+            hint("Maple"),
+            Some(
+                "Installed families that start with this name: \"Maple Mono\", \
+                 \"Maple Mono CN\", \"Maple Mono NF\" and 2 more"
+                    .into()
+            )
+        );
+        assert_eq!(hint("Maple Mo"), None);
+        assert_eq!(hint("Ping"), None);
+        assert_eq!(hint("苹方-简"), None);
+        assert_eq!(hint("SF Mono"), None);
+        assert_eq!(hint(""), None);
+        assert_eq!(hint("Maple Mono NF CN Medium"), None);
     }
 
     #[test]
