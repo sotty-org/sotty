@@ -165,9 +165,10 @@ pub enum Reloaded {
 /// 热重载用。`previous` 是正在用的配置：单项写错时保留它的值，而不是换成默认值。
 /// 文件被删了不算错，回到默认值：用户删配置就是想要默认值。
 pub fn reload(path: &Path, previous: &Config) -> Reloaded {
+    // 只读一次：先判断空文件再重读一遍的话，两次之间文件可能又变了。
     match read_capped(path) {
         Ok(Some(text)) if text.is_empty() => Reloaded::Empty,
-        _ => match read(path, previous, KEEP_PREVIOUS) {
+        read => match parse_read(path, read, previous, KEEP_PREVIOUS) {
             Ok(loaded) => Reloaded::Loaded(loaded),
             Err(problems) => Reloaded::Unusable(problems),
         },
@@ -175,8 +176,18 @@ pub fn reload(path: &Path, previous: &Config) -> Reloaded {
 }
 
 fn read(path: &Path, previous: &Config, keep: Keep) -> Result<Loaded, Vec<String>> {
+    parse_read(path, read_capped(path), previous, keep)
+}
+
+/// 解析读到的内容。文件不存在时是默认值；问题前面加上文件路径。
+fn parse_read(
+    path: &Path,
+    read: std::io::Result<Option<String>>,
+    previous: &Config,
+    keep: Keep,
+) -> Result<Loaded, Vec<String>> {
     let prefix = |problem: String| format!("{}: {problem}", path.display());
-    let text = match read_capped(path) {
+    let text = match read {
         Ok(Some(text)) => text,
         Ok(None) => {
             return Ok(Loaded {
@@ -599,6 +610,23 @@ impl<'a> Section<'a> {
     }
 }
 
+/// 读进来了、但渲染端还没有接口用上的设置。写了非默认值时启动和重载都要说一声，不能
+/// 悄悄无效。
+pub fn unused_settings(config: &Config) -> Vec<String> {
+    let default = Config::default();
+    let mut notes = Vec::new();
+    if config.font.cell_height != default.font.cell_height {
+        notes.push(CELL_HEIGHT_UNUSED.to_owned());
+    }
+    if config.text != default.text {
+        notes.push(TEXT_UNUSED.to_owned());
+    }
+    notes
+}
+
+pub const CELL_HEIGHT_UNUSED: &str = "font.cell_height is not used yet";
+pub const TEXT_UNUSED: &str = "text.minimum_contrast and text.bold_is_bright are not used yet";
+
 /// 最多留 [`MAX_PROBLEMS`] 条，多的合成最后一条。
 pub fn cap(problems: &mut Vec<String>) {
     if problems.len() > MAX_PROBLEMS {
@@ -872,6 +900,15 @@ mod tests {
         let fresh = parse("[font]\nsize = \"big\"\n");
         assert_eq!(fresh.config.font.size, 13.0);
         assert!(fresh.problems[0].ends_with("using the default"));
+    }
+
+    /// 还没接上的设置写了非默认值才提示；写成默认值或者不写都不提示。
+    #[test]
+    fn unused_settings_are_noted_only_when_set() {
+        assert!(unused_settings(&Config::default()).is_empty());
+        assert!(unused_settings(&parse("[font]\ncell_height = 1.0\n").config).is_empty());
+        let c = parse("[font]\ncell_height = 1.2\n[text]\nbold_is_bright = true\n").config;
+        assert_eq!(unused_settings(&c), [CELL_HEIGHT_UNUSED, TEXT_UNUSED]);
     }
 
     #[test]

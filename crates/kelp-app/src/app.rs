@@ -913,8 +913,8 @@ impl App {
         for problem in problems.iter().chain(&notes) {
             warn!("config: {}", crate::sanitize::clean(problem, 300));
         }
-        let shown: Vec<String> = problems.iter().chain(&notes).cloned().collect();
-        if reload::should_report(&shown, &self.reported_problems, manual)
+        // 说明只在相应设置变了时才有，有就要提示。
+        if (reload::should_report(&problems, &self.reported_problems, manual) || !notes.is_empty())
             && let Some(w) = &self.window
         {
             show_notice(
@@ -922,7 +922,7 @@ impl App {
                 &config_problem_detail(&problems, closing, &notes),
             );
         }
-        self.reported_problems = shown;
+        self.reported_problems = problems;
         self.watch_config();
     }
 
@@ -940,10 +940,10 @@ impl App {
         }
         // 下面这些还没接到渲染端，启动时也没用上，所以不能说"重启后生效"。
         if changes.cell_height {
-            notes.push("font.cell_height is not used yet".to_owned());
+            notes.push(config::CELL_HEIGHT_UNUSED.to_owned());
         }
         if changes.text {
-            notes.push("text.minimum_contrast and text.bold_is_bright are not used yet".to_owned());
+            notes.push(config::TEXT_UNUSED.to_owned());
         }
         // 主题每次都重新选：配置里的名字没变，主题文件的内容也可能变了。没变时 apply_theme
         // 什么也不做。
@@ -1476,17 +1476,19 @@ impl App {
     /// 配置文件有问题（已经用默认值启动），或者配置里的字体没装：在窗口上挂一个不阻塞的
     /// 原生提示，只提示一次。只缺字体、配置本身没问题时也提示。
     fn report_config_problems(&mut self, window: &Window, missing_fonts: &[String]) {
-        let problems = startup_problems(
-            std::mem::take(&mut self.config_problems),
-            missing_fonts,
-            &self.config.font.family,
-        );
-        if problems.is_empty() {
+        let config_problems = std::mem::take(&mut self.config_problems);
+        // 重载时比较的是配置和主题的问题（字体缺失、"not used yet" 只在相应设置变了时才
+        // 出现），口径要一样，否则下次保存会把同样的问题再弹一次。
+        self.reported_problems = config_problems.clone();
+        let problems = startup_problems(config_problems, missing_fonts, &self.config.font.family);
+        // 写了还没接上的设置，启动时也说一声，否则就是静默无效。
+        let notes = config::unused_settings(&self.config);
+        if problems.is_empty() && notes.is_empty() {
             return;
         }
         show_notice(
             window,
-            &config_problem_detail(&problems, Some(STARTUP_CLOSING), &[]),
+            &config_problem_detail(&problems, Some(STARTUP_CLOSING), &notes),
         );
     }
 
