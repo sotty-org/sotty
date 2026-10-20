@@ -1713,3 +1713,64 @@ fn cwd_host_follows_accepted_osc7() {
     osc7(&mut t, "file:///home/b");
     assert_eq!((t.cwd(), t.cwd_host()), (Some("/home/b"), None), "空主机名");
 }
+
+/// has_selection 不拼字符串，但每个阶段都要和 selection_text().is_some() 一致。
+#[test]
+fn has_selection_agrees_with_selection_text() {
+    use kelp_core::{SelectOp, SelectionKind, ViewPoint};
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 1,
+        ..config()
+    });
+    let agree = |t: &Terminal, what: &str| {
+        assert_eq!(
+            t.has_selection(),
+            t.selection_text().is_some(),
+            "{what}: {:?}",
+            t.selection_text()
+        );
+        t.has_selection()
+    };
+    let start = |t: &mut Terminal, row, col, kind| {
+        t.select(SelectOp::Start {
+            point: ViewPoint { row, col },
+            kind,
+        })
+    };
+    let update = |t: &mut Terminal, row, col| {
+        t.select(SelectOp::Update {
+            point: ViewPoint { row, col },
+        })
+    };
+    t.advance(
+        b"hello world\r\nsecond line that wraps around",
+        Instant::now(),
+    );
+    assert!(!agree(&t, "没有选区"));
+    start(&mut t, 0, 0, SelectionKind::Char);
+    agree(&t, "只按下");
+    update(&mut t, 1, 4);
+    assert!(agree(&t, "拖出选区"));
+    start(&mut t, 1, 3, SelectionKind::Line);
+    assert!(agree(&t, "按行选，跨软换行"));
+    start(&mut t, 0, 2, SelectionKind::Block);
+    update(&mut t, 2, 6);
+    assert!(agree(&t, "块选区"));
+    t.advance(b"\x1b[?1049h", Instant::now());
+    assert!(!agree(&t, "alt screen 里看主屏的选区"));
+    start(&mut t, 0, 0, SelectionKind::Char);
+    update(&mut t, 0, 3);
+    agree(&t, "alt screen 里的选区");
+    t.advance(b"\x1b[?1049l", Instant::now());
+    agree(&t, "回到主屏");
+    start(&mut t, 0, 0, SelectionKind::Char);
+    update(&mut t, 4, 3);
+    t.advance("x\r\n".repeat(5000).as_bytes(), Instant::now());
+    agree(&t, "选区的行被修剪掉");
+    start(&mut t, 1, 0, SelectionKind::Char);
+    t.select(SelectOp::Clear);
+    assert!(!agree(&t, "清掉"));
+    start(&mut t, 1, 0, SelectionKind::Char);
+    t.advance(b"\x1bc", Instant::now());
+    agree(&t, "RIS");
+}

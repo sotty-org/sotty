@@ -205,6 +205,13 @@ impl State {
         }
     }
 
+    /// 和 `selection_text().is_some()` 一样，但不拼字符串（菜单每次校验 Copy 都会问）：边界算得出来、
+    /// 两头的行都还在（中间的行就都在）。
+    pub(crate) fn has_selection(&self) -> bool {
+        self.selection_bounds()
+            .is_some_and(|(s, e, _)| self.row_at(s.0).is_some() && self.row_at(e.0).is_some())
+    }
+
     pub(crate) fn selection_text(&self) -> Option<String> {
         let (start, end, block) = self.selection_bounds()?;
         let mut out = String::new();
