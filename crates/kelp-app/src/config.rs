@@ -610,23 +610,6 @@ impl<'a> Section<'a> {
     }
 }
 
-/// 读进来了、但渲染端还没有接口用上的设置。写了非默认值时启动和重载都要说一声，不能
-/// 悄悄无效。
-pub fn unused_settings(config: &Config) -> Vec<String> {
-    let default = Config::default();
-    let mut notes = Vec::new();
-    if config.font.cell_height != default.font.cell_height {
-        notes.push(CELL_HEIGHT_UNUSED.to_owned());
-    }
-    if config.text != default.text {
-        notes.push(TEXT_UNUSED.to_owned());
-    }
-    notes
-}
-
-pub const CELL_HEIGHT_UNUSED: &str = "font.cell_height is not used yet";
-pub const TEXT_UNUSED: &str = "text.minimum_contrast and text.bold_is_bright are not used yet";
-
 /// 判断问题是不是已经提示过时用的口径：去掉结尾"这一项怎么处理"的说明。同一个问题启动时
 /// 说 "using the default"，重载时说 "keeping the previous value"，要算同一个。
 pub fn problem_keys(problems: &[String]) -> Vec<String> {
@@ -934,14 +917,6 @@ mod tests {
         // 别的问题原样保留
         let other = vec!["theme `x` was not found; using Kelp Dark".to_owned()];
         assert_eq!(problem_keys(&other), other);
-    }
-
-    #[test]
-    fn unused_settings_are_noted_only_when_set() {
-        assert!(unused_settings(&Config::default()).is_empty());
-        assert!(unused_settings(&parse("[font]\ncell_height = 1.0\n").config).is_empty());
-        let c = parse("[font]\ncell_height = 1.2\n[text]\nbold_is_bright = true\n").config;
-        assert_eq!(unused_settings(&c), [CELL_HEIGHT_UNUSED, TEXT_UNUSED]);
     }
 
     #[test]

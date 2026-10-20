@@ -339,6 +339,8 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 同一个问题连续保存几次，只提示一次；配置里有一项写错（比如 `size = "big"`）时启动，提示一次，之后保存一次不改的配置，不再提示；
    - 在应用菜单点 Reload configuration、或者按 ⌘⇧,，都会重读；有问题时每次手动重载都提示。
    - 改 `[font] family`（比如改成 "Monaco"）保存，字体马上换，tab 标题的字号和位置正常；改成一个没装的字体，提示 "Font not found: …, using Menlo"。
+   - 写 `[font] cell_height = 1.3` 保存：行距马上变大，行数变少，`tput lines` 跟着变；删掉这一行保存，回到原样。都不出现 "not used yet"；
+   - 写 `[text] bold_is_bright = true` 保存，跑 `printf '\e[1;31mbold red\e[0m\n'`：粗体变成亮红（9 号色）；写 `minimum_contrast = 7` 保存，暗色的命名色变得更亮，真彩色（`printf '\e[38;2;40;40;40mx\e[0m'`）不变；
    - 没装任何 Nerd Font、`font.fallback` 里也没有时，在终端里 `printf '\ue0b0\uf113\n'`：提示一次 "Some icons need a Nerd Font. Install one, or add one to font.fallback."；再打印一次、或者 Cmd+= 改字号，都不再提示；把 `[font] fallback` 改成一个装了的 Nerd Font 保存，图标正常显示，不再提示。（渲染器在画到私用区码点时才知道缺字体，没有回调，app 每轮事件之后查 `Renderer::nerd_font_missing()`。）
 9. 主题和外观：
    - 不写 `theme`（默认跟随系统）：系统设成浅色时启动，第一帧就是 Kelp Light，不先闪一下深色（隐藏窗口的 `theme()` 一定有值，见 §8.4，这一条验的是画出来的颜色）；在系统设置里切换浅色、深色，终端、tab 栏、红绿灯一起变；
@@ -367,7 +369,7 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 | 自带主题的数据 | 文件和列表条目由我加，代码归 kelp-31 | `crates/kelp-render/themes/*.toml`，由 `builtin_themes()` 导出 |
 | 选哪个主题、跟随系统、热重载 | 我（kelp-app） | 解析配置里的 `theme`、找文件、在外观变化或重载时切换 |
 | 调色板、997 推送、清动态颜色 | kelp-52（内核），接口由 kelp-f1 对齐 | `set_palette` 之后由内核处理（theming §10.8） |
-| 字体度量、`minimum_contrast`、`cell_height` | kelp-31 | 我在读到配置后调它的 setter |
+| 字体度量、`minimum_contrast`、`cell_height` | kelp-31 | 启动时放进 `RenderConfig`（`app::render_config`），重载时 `cell_height` 走 `set_font`，`[text]` 走 `set_minimum_contrast`、`set_bold_is_bright`（已接上） |
 
 和 kelp-31 已对齐的接口（2026-10-20，kelp-31 正在实现）：
 
@@ -460,8 +462,8 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 
 ### 8.7 可读性
 
-- `[text] minimum_contrast`：默认 1.1（用户决定 6），只作用于命名色，不动真彩色（theming §10.3）。实现在 kelp-31，app 读到值后调 `RenderConfig` 的 setter。
-- `[text] bold_is_bright`：默认 false。【待对齐】粗体换亮色是在内核出快照时做，还是在渲染端取色时做，要问 kelp-31 和 kelp-52。app 这边只负责把值传过去。
+- `[text] minimum_contrast`：默认 1.1（用户决定 6），只作用于命名色，不动真彩色（theming §10.3）。实现在 kelp-31，已接上（见上表）。
+- `[text] bold_is_bright`：默认 false。【事实】在渲染端解析网格颜色时做（kelp-render main 908ba22），内核不管。app 只负责把值传过去，已接上。
 
 ### 8.8 自带主题
 
@@ -523,9 +525,9 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   |---|---|
   | `font` 的 family、fallback | `renderer.set_font(FontConfig)`（已接上），成功后重建 `tab_ui`、`status_ui` 两个 UiList（按建的时候的字体度量排版，不重建的话下一帧还会按旧字体的尺寸画一次），用 `grid_size_for(chrome.grid)` 重算网格。失败时渲染器保持原样，报 "font: …; keeping the previous font"，并把配置里这两项改回渲染器在用的，下次重载会再试。新字体装不上时照启动时的规则报问题 |
   | `font.size` | 和 Cmd+=/- 一样走 `set_font_size`，每轮事件最多生效一次 |
-  | `cell_height` | 渲染端还没有接口，提示 "not used yet" |
+  | `cell_height` | 和字体族一起走 `renderer.set_font`（只改行高时也是），重算网格；换不上时改回渲染器在用的值 |
   | 主题（选择、覆盖项、主题文件的内容） | **每次重载都重新选**，和当前的 `Theme` 不同时调 `apply_theme`（§8.4），相同时什么也不做 |
-  | `minimum_contrast`、`bold_is_bright` | 渲染端的 setter 还没有，提示 "not used yet" |
+  | `minimum_contrast`、`bold_is_bright` | `renderer.set_minimum_contrast`、`set_bold_is_bright`，重画一帧 |
   | `tab_position`、`sidebar_width` | `relayout` |
   | 都没变 | 什么也不做 |
 
@@ -542,7 +544,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
     - 系统切换明暗时只换掉主题那部分问题（`theme_problems`、`reload::replace_theme_problems`），配置本身的问题保留，下次重载照样能对上。顶部的浮层和 "Open config file" 按钮（theming §10.1）以后再做。
 - **菜单**：在应用菜单里加 "Reload configuration"（⌘⇧,，和 Ghostty 一样）。【实测】（进程内合成 NSEvent）key equivalent 要写成 Shift 之后的字符 `<` 加 Cmd+Shift；写 `,` 加 Shift 匹配不上，和 Cmd+Shift+[ 要写 `{` 是同一回事。真实键盘上的表现放进手动验证。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
 - 只看关心的文件：目录里别的文件（Kelp 自己写的会话记录、编辑器的交换文件）变了不触发。【限制】启动时配置目录还不存在、之后才建的，盯不到，要用菜单重载一次或者重启。
-- 字体族、回退列表、字号、主题、`[colors]`、`[window]` 改了都马上生效。`cell_height`、`[text]` 还没接到渲染端，启动时也没用上，所以提示 "not used yet"，不说"重启后生效"。
+- 配置文件里的所有项改了都马上生效，没有"重启后生效"或"not used yet"的提示了。
 - 【待验证】Kelp 自己会不会触发重载：Kelp 从不写配置文件，只有 `kelp import --write` 会写，那时触发一次重载正好。
 
 ### 9.3 配置导入（`kelp import`）

@@ -63,6 +63,8 @@ pub(crate) fn render_config(config: &Config) -> RenderConfig {
             language: None,
             thicken: false,
         },
+        minimum_contrast: config.text.minimum_contrast,
+        bold_is_bright: config.text.bold_is_bright,
         ..Default::default()
     }
 }
@@ -782,10 +784,7 @@ impl App {
         }
         // 比如只有深色那一边的主题文件找不到：切到深色时才会发现，这时提示一次。
         if reload::should_report(&resolved.problems, &self.theme_problems, false) {
-            show_notice(
-                &w.window,
-                &config_problem_detail(&resolved.problems, None, &[]),
-            );
+            show_notice(&w.window, &config_problem_detail(&resolved.problems, None));
         }
         // 配置本身的问题照旧，只换掉主题那部分，下次重载才能和它比。
         let previous = std::mem::replace(&mut self.theme_problems, resolved.problems);
@@ -930,7 +929,6 @@ impl App {
         let Some(path) = config::default_path() else {
             return;
         };
-        let mut notes = Vec::new();
         // 每条问题自己说了那一项怎么处理的（默认值还是旧值），只有整份没用上时才另加一句。
         let (mut problems, font, closing) = match config::reload(&path, &self.config) {
             // 多半是编辑器先截断再写，读在了中间：等写完的那个事件。
@@ -947,53 +945,49 @@ impl App {
             config::Reloaded::Loaded(loaded) => {
                 let changes = reload::Changes::between(&self.config, &loaded.config);
                 self.config = loaded.config;
-                let (font, applied_notes) = self.apply_config(&changes);
-                notes = applied_notes;
+                let font = self.apply_config(&changes);
                 let mut problems = loaded.problems;
                 problems.extend(self.theme_problems.iter().cloned());
                 (problems, font, None)
             }
         };
         // 只比配置和主题的问题，去掉结尾说明：同一个问题启动时说 "using the default"，重载时
-        // 说 "keeping the previous value"，不能算新问题。字体问题和说明只在相应设置变了时才
-        // 有，有就要提示。
+        // 说 "keeping the previous value"，不能算新问题。字体问题只在字体设置变了时才有，
+        // 有就要提示。
         let keys = config::problem_keys(&problems);
-        let report = reload::should_report(&keys, &self.reported_problems, manual)
-            || !font.is_empty()
-            || !notes.is_empty();
+        let report =
+            reload::should_report(&keys, &self.reported_problems, manual) || !font.is_empty();
         problems.extend(font);
         config::cap(&mut problems);
-        for problem in problems.iter().chain(&notes) {
+        for problem in &problems {
             warn!("config: {}", crate::sanitize::clean(problem, 300));
         }
         if report && let Some(w) = &self.window {
-            show_notice(
-                &w.window,
-                &config_problem_detail(&problems, closing, &notes),
-            );
+            show_notice(&w.window, &config_problem_detail(&problems, closing));
         }
         self.reported_problems = keys;
         self.watch_config();
     }
 
-    /// 把新配置里变了的部分用上。返回字体的问题（装不上），和要告诉用户的说明（现在还不能
-    /// 热切换的项）。主题的问题记在 `theme_problems` 里。
-    fn apply_config(&mut self, changes: &reload::Changes) -> (Vec<String>, Vec<String>) {
+    /// 把新配置里变了的部分用上。返回字体的问题（装不上）；主题的问题记在 `theme_problems`
+    /// 里。
+    fn apply_config(&mut self, changes: &reload::Changes) -> Vec<String> {
         let mut problems = Vec::new();
-        let mut notes = Vec::new();
         // 配置里的字号没变时保留 Cmd+=/- 调过的字号。
         if changes.font_size {
             self.set_font_size(self.config.font.size);
         }
-        if changes.font_face {
-            problems.extend(self.apply_font_face());
+        if changes.font_face || changes.cell_height {
+            problems.extend(self.apply_font_face(changes.font_face));
         }
-        // 下面这些还没接到渲染端，启动时也没用上，所以不能说"重启后生效"。
-        if changes.cell_height {
-            notes.push(config::CELL_HEIGHT_UNUSED.to_owned());
-        }
-        if changes.text {
-            notes.push(config::TEXT_UNUSED.to_owned());
+        if changes.text
+            && let Some(w) = &mut self.window
+        {
+            w.renderer
+                .set_minimum_contrast(self.config.text.minimum_contrast);
+            w.renderer
+                .set_bold_is_bright(self.config.text.bold_is_bright);
+            self.redraw();
         }
         // 主题每次都重新选：配置里的名字没变，主题文件的内容也可能变了。没变时 apply_theme
         // 什么也不做。
@@ -1004,18 +998,20 @@ impl App {
         }
         // tab_position、sidebar_width 变了要重新划分窗口。
         self.relayout_if_changed();
-        (problems, notes)
+        problems
     }
 
-    /// 换字体族和回退列表（kelp-shell.md §9.2）。渲染器换不上时保持原样，这里报问题，并把
-    /// 配置里的这两项改回渲染器实际在用的，下次重载才会再试。
-    fn apply_font_face(&mut self) -> Vec<String> {
+    /// 换字体族、回退列表和行高（kelp-shell.md §9.2）。渲染器换不上时保持原样，这里报问题，
+    /// 并把配置里的这几项改回渲染器实际在用的，下次重载才会再试。`face_changed`：字体族或
+    /// 回退列表变了（不只是行高）。
+    fn apply_font_face(&mut self, face_changed: bool) -> Vec<String> {
         let Some(w) = &mut self.window else {
             return Vec::new();
         };
         let font = FontConfig {
             family: self.config.font.family.clone(),
             fallback: self.config.font.fallback.clone(),
+            cell_height: self.config.font.cell_height,
             size_pt: self.font_size,
             ..w.renderer.font_config().clone()
         };
@@ -1023,11 +1019,14 @@ impl App {
             let current = w.renderer.font_config();
             self.config.font.family = current.family.clone();
             self.config.font.fallback = current.fallback.clone();
+            self.config.font.cell_height = current.cell_height;
             return vec![format!("font: {err:#}; keeping the previous font")];
         }
         let problems = font_problems(w.renderer.missing_fonts(), &self.config.font.family);
-        // 用户换了字体，可能就是为了装上 Nerd Font：新字体还缺的话再说一次。
-        self.nerd_font_noted = false;
+        // 用户换了字体，可能就是为了装上 Nerd Font：新字体还缺的话再说一次。只改行高不算。
+        if face_changed {
+            self.nerd_font_noted = false;
+        }
         self.fonts_changed();
         problems
     }
@@ -1569,18 +1568,16 @@ impl App {
     /// 原生提示，只提示一次。只缺字体、配置本身没问题时也提示。
     fn report_config_problems(&mut self, window: &Window, missing_fonts: &[String]) {
         let config_problems = std::mem::take(&mut self.config_problems);
-        // 重载时比较的是配置和主题的问题（字体缺失、"not used yet" 只在相应设置变了时才
-        // 出现），口径要一样，否则下次保存会把同样的问题再弹一次。
+        // 重载时比较的是配置和主题的问题（字体缺失只在字体设置变了时才出现），口径要一样，
+        // 否则下次保存会把同样的问题再弹一次。
         self.reported_problems = config::problem_keys(&config_problems);
         let problems = startup_problems(config_problems, missing_fonts, &self.config.font.family);
-        // 写了还没接上的设置，启动时也说一声，否则就是静默无效。
-        let notes = config::unused_settings(&self.config);
-        if problems.is_empty() && notes.is_empty() {
+        if problems.is_empty() {
             return;
         }
         show_notice(
             window,
-            &config_problem_detail(&problems, Some(STARTUP_CLOSING), &notes),
+            &config_problem_detail(&problems, Some(STARTUP_CLOSING)),
         );
     }
 
@@ -2569,9 +2566,8 @@ fn font_problems(missing: &[String], family: &str) -> Vec<String> {
 }
 
 /// 提示框里的说明：最多列 [`MAX_SHOWN_PROBLEMS`] 条，每条清理过（里面可能引用了文件内容）。
-/// 提示的正文：问题，`closing` 说明这些问题整体怎么处理的；`notes` 是读进来了但还不能
-/// 马上生效的项，单独一段，不跟在 `closing` 后面。
-fn config_problem_detail(problems: &[String], closing: Option<&str>, notes: &[String]) -> String {
+/// `closing` 另起一段，说明这些问题整体怎么处理的。
+fn config_problem_detail(problems: &[String], closing: Option<&str>) -> String {
     let mut lines: Vec<String> = problems
         .iter()
         .take(MAX_SHOWN_PROBLEMS)
@@ -2583,12 +2579,6 @@ fn config_problem_detail(problems: &[String], closing: Option<&str>, notes: &[St
     if let Some(closing) = closing.filter(|_| !problems.is_empty()) {
         lines.push(String::new());
         lines.push(closing.to_owned());
-    }
-    if !notes.is_empty() {
-        if !lines.is_empty() {
-            lines.push(String::new());
-        }
-        lines.extend(notes.iter().cloned());
     }
     lines.join("\n")
 }
@@ -3313,7 +3303,7 @@ mod tests {
     #[test]
     fn config_problems_are_listed_cleaned_and_capped() {
         let problems: Vec<String> = (0..10).map(|i| format!("problem {i}\u{202E}")).collect();
-        let detail = config_problem_detail(&problems, Some(STARTUP_CLOSING), &[]);
+        let detail = config_problem_detail(&problems, Some(STARTUP_CLOSING));
         assert!(detail.starts_with("problem 0\nproblem 1\n"), "{detail}");
         assert!(!detail.contains('\u{202E}'));
         assert!(!detail.contains("problem 8"));
@@ -3321,18 +3311,29 @@ mod tests {
         assert!(detail.ends_with(STARTUP_CLOSING));
     }
 
-    /// 还不能马上生效的项单独一段，不跟在"用了默认值"之类的结语后面。
+    /// 结语另起一段；没有问题时不出现结语。
     #[test]
-    fn notes_are_a_separate_paragraph() {
-        let notes = ["theme and colors are not used yet".to_owned()];
-        let detail = config_problem_detail(&["bad".into()], Some(KEPT_PREVIOUS), &notes);
-        assert_eq!(detail, format!("bad\n\n{KEPT_PREVIOUS}\n\n{}", notes[0]));
-        // 只有说明、没有问题：不出现结语，也不以空行开头。
-        assert_eq!(
-            config_problem_detail(&[], Some(KEPT_PREVIOUS), &notes),
-            notes[0]
-        );
-        assert_eq!(config_problem_detail(&["bad".into()], None, &[]), "bad");
+    fn the_closing_is_a_separate_paragraph() {
+        let detail = config_problem_detail(&["bad".into()], Some(KEPT_PREVIOUS));
+        assert_eq!(detail, format!("bad\n\n{KEPT_PREVIOUS}"));
+        assert_eq!(config_problem_detail(&[], Some(KEPT_PREVIOUS)), "");
+        assert_eq!(config_problem_detail(&["bad".into()], None), "bad");
+    }
+
+    /// 配置里的行高和 [text] 两项都交给渲染器（启动时；重载时走各自的 setter）。
+    #[test]
+    fn render_config_takes_cell_height_and_text() {
+        let c = crate::config::parse(
+            "[font]\ncell_height = 1.25\n[text]\nminimum_contrast = 4.5\nbold_is_bright = true\n",
+        )
+        .config;
+        let r = render_config(&c);
+        assert_eq!(r.font.cell_height, 1.25);
+        assert_eq!(r.minimum_contrast, 4.5);
+        assert!(r.bold_is_bright);
+        let d = render_config(&crate::config::Config::default());
+        assert_eq!(d.minimum_contrast, RenderConfig::default().minimum_contrast);
+        assert!(!d.bold_is_bright);
     }
 
     /// 配置里写了没装的字体：主字体说明改用了 Menlo，回退列表里的说明跳过了。
@@ -3367,7 +3368,6 @@ mod tests {
         let detail = config_problem_detail(
             &font_problems(&missing[1..], "Menlo"),
             Some(STARTUP_CLOSING),
-            &[],
         );
         assert!(
             detail.starts_with("Fallback font not found: No Such Symbols"),
