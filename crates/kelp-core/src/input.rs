@@ -201,6 +201,8 @@ mod tests {
         // 非 ASCII 的普通文字、零宽字符（ZWJ emoji）不算。
         assert_eq!(paste_risk("中文 émoji 🙂", false), None);
         assert_eq!(paste_risk("👩\u{200d}💻 a\u{200b}b", false), None);
+        // 单个方向标记（LRM、RLM、ALM）只影响相邻字符的排列，不算。
+        assert_eq!(paste_risk("a\u{200e}b\u{200f}c\u{061c}d", false), None);
         // 开了 bracketed paste：都没有风险。
         assert_eq!(paste_risk("ls\nrm -rf x\x1b[201~", true), None);
     }
