@@ -275,6 +275,49 @@ mod tests {
         assert_eq!(ev.text.as_deref(), Some("A"));
     }
 
+    /// Ctrl+[：翻译出来的事件经内核编码，传统模式下是 ESC（0x1b），kitty 键盘协议开着时按协议
+    /// 编码。macOS 上按住 Ctrl 时 winit 的 logical key 可能是 "[" 也可能是控制字符本身，两种都测。
+    #[test]
+    fn ctrl_bracket_is_escape_through_kelp_vt() {
+        use kelp_core::{GridSize, Identity, Palette, TermConfig, TerminalCore};
+        let term = || {
+            kelp_vt::Terminal::new(TermConfig {
+                size: GridSize {
+                    cols: 20,
+                    rows: 5,
+                    cell_width_px: 9,
+                    cell_height_px: 18,
+                },
+                scrollback_bytes: 1 << 20,
+                palette: Palette::xterm(),
+                identity: Identity {
+                    name: "Kelp".into(),
+                    version: "0.1.0".into(),
+                },
+                clipboard: Default::default(),
+                sync_timeout: std::time::Duration::from_secs(1),
+            })
+        };
+        let bracket = WKey::Character("[".into());
+        let esc_char = WKey::Character("\u{1b}".into());
+        for logical in [&bracket, &esc_char] {
+            let mut p = parts(logical, &bracket, KeyCode::BracketLeft);
+            p.mods = ModifiersState::CONTROL;
+            let ev = convert(p);
+
+            let mut out = Vec::new();
+            assert!(term().encode_key(&ev, &mut out), "{logical:?}");
+            assert_eq!(out, b"\x1b", "legacy, {logical:?}");
+
+            // kitty 键盘协议：disambiguate（flags 1）。
+            let mut kitty = term();
+            kitty.advance(b"\x1b[>1u", std::time::Instant::now());
+            let mut out = Vec::new();
+            assert!(kitty.encode_key(&ev, &mut out));
+            assert_eq!(out, b"\x1b[91;5u", "kitty, {logical:?}");
+        }
+    }
+
     #[test]
     fn non_us_layout_reports_us_base_key() {
         // 俄文布局按物理 A 键得到 ф，kitty 需要知道它在 US 布局下是 a。
