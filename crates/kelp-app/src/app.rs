@@ -22,6 +22,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use kelp_core::ViewPoint;
+use kelp_render::theme::{Theme, UiColors};
 use kelp_render::ui::{Rect, UiList};
 use kelp_render::{
     FontConfig, FrameOutcome, GpuContext, Preedit, RenderConfig, Renderer, SkipReason,
@@ -147,7 +148,7 @@ struct WindowState {
     tab_hover: Option<Hit>,
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
     status_ui: UiList,
-    status: Option<(Option<String>, Rect)>,
+    status: Option<(Option<String>, Rect, UiColors)>,
 }
 
 pub struct App {
@@ -280,7 +281,13 @@ impl App {
             .map(|w| w.grid.current())
             .expect("window before tabs");
         if let Some(factory) = &self.core_factory {
-            let core = factory(&term_config(grid, self.clipboard_policy));
+            // 终端的颜色和渲染器当前的主题一致。
+            let palette = self
+                .window
+                .as_ref()
+                .map(|w| w.renderer.theme().palette())
+                .unwrap_or_else(|| Theme::dark().palette());
+            let core = factory(&term_config(grid, self.clipboard_policy, palette));
             let gate = WakeupGate::default();
             let listener = ProxyListener {
                 tab: id,
@@ -411,6 +418,22 @@ impl App {
                 })
             })
             .collect()
+    }
+
+    /// 换主题：渲染器先换，再让每个终端（包括后台 tab）换调色板，最后作废 tab 栏和状态条的
+    /// 缓存。渲染端不会因为 set_theme 自己让 UI 缓存失效；网格会自动整屏重建。
+    #[expect(dead_code, reason = "主题菜单或跟随系统外观接入后调用")]
+    fn set_theme(&mut self, theme: Theme) {
+        let palette = theme.palette();
+        for pane in self.panes.values() {
+            pane.core().lock().set_palette(&palette);
+        }
+        if let Some(w) = &mut self.window {
+            w.renderer.set_theme(theme);
+            w.tab_bar = None;
+            w.status = None;
+        }
+        self.redraw();
     }
 
     fn active_pane(&self) -> Option<&Pane> {
@@ -642,7 +665,7 @@ impl App {
             let model = self.tab_bar_model();
             let w = self.window.as_mut().expect("checked above");
             let layout = tabbar::layout(model.tabs.len(), key.width, model.active);
-            tabbar::build(&mut w.tab_ui, &model, &layout);
+            tabbar::build(&mut w.tab_ui, &model, &layout, &key.colors);
             w.tab_bar = Some(key);
         }
         let Some(w) = &mut self.window else { return };
@@ -654,9 +677,14 @@ impl App {
             .as_deref()
             .and_then(|p| p.hovered_link.as_ref())
             .map(|link| display_uri(&link.uri, 300));
-        let status = (status_text, window_rect);
+        let status = (status_text, window_rect, w.renderer.theme().ui.clone());
         if w.status.as_ref() != Some(&status) {
-            status::build(&mut w.status_ui, status.0.as_deref(), window_rect);
+            status::build(
+                &mut w.status_ui,
+                status.0.as_deref(),
+                window_rect,
+                &status.2,
+            );
             w.status = Some(status);
         }
 
@@ -716,6 +744,10 @@ impl App {
                 .window
                 .as_ref()
                 .map_or(0.0, |w| w.renderer.window_rect().w),
+            colors: self
+                .window
+                .as_ref()
+                .map_or_else(|| Theme::dark().ui, |w| w.renderer.theme().ui.clone()),
         }
     }
 
@@ -1085,12 +1117,16 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-pub(crate) fn term_config(size: GridSize, clipboard: ClipboardPolicy) -> TermConfig {
+pub(crate) fn term_config(
+    size: GridSize,
+    clipboard: ClipboardPolicy,
+    palette: Palette,
+) -> TermConfig {
     TermConfig {
         size,
         // libghostty 的经验：按字节限制才快（handoff §4）。默认 10 MiB，和 kelp-vt 再对。
         scrollback_bytes: 10 << 20,
-        palette: Palette::xterm(),
+        palette,
         identity: Identity {
             name: "Kelp".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1202,6 +1238,8 @@ struct TabBarKey {
     active: usize,
     hovered: Option<Hit>,
     width: f32,
+    /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
+    colors: UiColors,
 }
 
 /// 按下已经交给内核的键。kitty 键盘协议要求按下和松开成对：只有按下发过的键才发松开，
