@@ -1181,6 +1181,8 @@ name = "kelp-agents"
 version = "0.1.0"
 dependencies = [
  "kelp-core",
+ "kelp-rec",
+ "kelp-vt",
  "libc",
  "log",
  "serde_json",
@@ -1201,6 +1203,7 @@ dependencies = [
  "kelp-platform",
  "kelp-render",
  "kelp-term",
+ "kelp-vt",
  "libc",
  "log",
  "notify",

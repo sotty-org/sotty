@@ -56,7 +56,7 @@ fn log_line(problem: &str) -> String {
     sanitize::clean(problem, 300)
 }
 
-/// 联调期的临时后端放在 `alacritty` feature 后面，不进产品构建；kelp-vt 好了以后换成它。
+/// 默认内核是 kelp-vt。开了 `alacritty` feature 时换成 alacritty，只用来对照，不进产品构建。
 #[cfg(feature = "alacritty")]
 fn core_factory() -> Option<app::CoreFactory> {
     use kelp_term::alacritty::AlacrittyTerminal;
@@ -65,7 +65,9 @@ fn core_factory() -> Option<app::CoreFactory> {
 
 #[cfg(not(feature = "alacritty"))]
 fn core_factory() -> Option<app::CoreFactory> {
-    None
+    Some(Box::new(|config| {
+        Box::new(kelp_vt::Terminal::new(config.clone()))
+    }))
 }
 
 #[cfg(test)]

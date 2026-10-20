@@ -56,6 +56,9 @@ pub struct Pane {
     pub wakeup: WakeupGate,
     /// 每个 pane 一份可复用的快照，渲染端吸收完自己清 damage。
     pub snapshot: RenderSnapshot,
+    /// 上次取快照时内核的模式，和快照一起更新。鼠标移动这类高频、允许稍旧的判断用它，不用
+    /// 每次都锁内核。
+    pub modes: kelp_core::Modes,
     /// 渲染端为这个 pane 保存的实例缓存。切 tab 时把它和快照一起交给渲染器。
     pub view: kelp_render::PaneView,
     /// 子进程退出后 tab 保留，显示 "Process exited"（设计草案 §4.5）。
@@ -131,6 +134,7 @@ impl Pane {
             size,
             wakeup,
             snapshot: RenderSnapshot::default(),
+            modes: kelp_core::Modes::default(),
             view: kelp_render::PaneView::default(),
             exited: None,
             hovered_link: None,
@@ -320,7 +324,9 @@ impl Pane {
 
     /// 锁内把变化写进快照，放锁后由调用方交给渲染端。
     pub fn refresh_snapshot(&mut self) -> &RenderSnapshot {
-        self.core.lock().snapshot(&mut self.snapshot);
+        let mut core = self.core.lock();
+        core.snapshot(&mut self.snapshot);
+        self.modes = core.modes();
         &self.snapshot
     }
 
@@ -902,14 +908,17 @@ mod tests {
         };
         let core = FakeCore::default();
         let output = core.output.clone();
-        let pane = Pane::spawn(
-            Box::new(core),
-            SIZE,
-            SpawnOptions::default(),
-            gate,
-            listener,
-        )
-        .unwrap();
+        // 不读用户的 rc：rc 在第一次输出之后可能还在跑命令（p10k instant prompt、自动启动
+        // tmux），会让判断出错；测试敲的命令也不会进用户的历史。login 带 -p，环境变量会
+        // 保留，所以仍然走 login 包装那条路径。
+        let zdotdir = tempfile::tempdir().unwrap();
+        // 读的是这里的 rc（只打印一个标记），说明没读用户的。
+        std::fs::write(zdotdir.path().join(".zshrc"), "print kelp-zdotdir-rc\n").unwrap();
+        let options = SpawnOptions {
+            env: vec![("ZDOTDIR".to_owned(), zdotdir.path().display().to_string())],
+            ..SpawnOptions::default()
+        };
+        let pane = Pane::spawn(Box::new(core), SIZE, options, gate, listener).unwrap();
         let wait_for = |what: &str, ok: &dyn Fn() -> bool| {
             let deadline = std::time::Instant::now() + Duration::from_secs(15);
             while !ok() {
@@ -920,9 +929,17 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
         };
-        // 等 shell 起来、拿到前台、输出了提示符（有输出）。
+        // 等 shell 起来、读完这里的 rc、拿到前台。用户的登录 shell 不是 zsh 时（ZDOTDIR 不
+        // 管用）只等有输出。
+        let zsh = std::env::var("SHELL").is_ok_and(|s| s.ends_with("/zsh"));
         wait_for("the shell's prompt", &|| {
-            !output.lock().unwrap().is_empty() && pane.foreground_pgid().is_some()
+            let out = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+            let ready = if zsh {
+                out.contains("kelp-zdotdir-rc")
+            } else {
+                !out.is_empty()
+            };
+            ready && pane.foreground_pgid().is_some()
         });
         std::thread::sleep(Duration::from_millis(500));
         assert!(
@@ -948,20 +965,47 @@ mod tests {
         assert!(run.wakeups.try_recv().is_err());
     }
 
-    /// 端到端：按键经 alacritty 后端编码进 shell，shell 的输出再经后端进入快照。
-    #[test]
-    #[cfg(feature = "alacritty")]
-    fn typed_keys_round_trip_through_alacritty_backend() {
-        crate::test_util::with_deadline(
-            crate::test_util::GPU_DEADLINE,
-            typed_keys_round_trip_through_alacritty_backend_body,
-        );
+    type MakeCore = fn(&kelp_core::TermConfig) -> Box<dyn TerminalCore>;
+
+    /// 要跑端到端测试的内核：默认的 kelp-vt，开了 `alacritty` feature 时再加上 alacritty 作对照。
+    fn backends() -> Vec<(&'static str, MakeCore)> {
+        #[cfg_attr(not(feature = "alacritty"), allow(unused_mut))]
+        let mut out: Vec<(&'static str, MakeCore)> =
+            vec![("kelp-vt", |c| Box::new(kelp_vt::Terminal::new(c.clone())))];
+        #[cfg(feature = "alacritty")]
+        out.push(("alacritty", |c| {
+            Box::new(kelp_term::alacritty::AlacrittyTerminal::new(c))
+        }));
+        out
     }
 
-    #[cfg(feature = "alacritty")]
-    fn typed_keys_round_trip_through_alacritty_backend_body() {
+    #[test]
+    fn typed_keys_round_trip_through_each_backend() {
+        // 会离屏画一帧：等 GPU 可能一直不返回，放在期限里跑（见 test_util::with_deadline）。
+        crate::test_util::with_deadline(crate::test_util::GPU_DEADLINE, || {
+            for (name, make) in backends() {
+                typed_keys_round_trip(name, make);
+            }
+        });
+    }
+
+    #[test]
+    fn snapshot_has_new_size_right_after_resize_without_output() {
+        for (name, make) in backends() {
+            resized_snapshot(name, make);
+        }
+    }
+
+    #[test]
+    fn link_lookup_follows_scrolled_content() {
+        for (name, make) in backends() {
+            link_lookup_after_scroll(name, make);
+        }
+    }
+
+    /// 端到端：按键经内核编码进 shell，shell 的输出再经内核进入快照，最后离屏画出来。
+    fn typed_keys_round_trip(name: &str, make: MakeCore) {
         use kelp_core::{NamedKey, TermConfig};
-        use kelp_term::alacritty::AlacrittyTerminal;
 
         let config = TermConfig {
             size: SIZE,
@@ -986,8 +1030,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let core = Box::new(AlacrittyTerminal::new(&config));
-        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let mut pane = Pane::spawn(make(&config), SIZE, options, gate, listener).unwrap();
 
         let key = |logical: Key, text: &str| KeyEvent {
             logical,
@@ -1014,7 +1057,7 @@ mod tests {
             screen
                 .iter()
                 .any(|line| line.contains("[h") && line.contains("中")),
-            "screen: {screen:#?}"
+            "{name}: screen: {screen:#?}"
         );
 
         // app 侧的渲染接法：离屏画一帧（不开窗口），确认能出帧、damage 被渲染端清掉、
@@ -1045,7 +1088,7 @@ mod tests {
                 kelp_render::FrameOutcome::Skipped(reason) => panic!("frame skipped: {reason:?}"),
             }
         }
-        assert!(presented, "renderer never presented");
+        assert!(presented, "{name}: renderer never presented");
         assert!(pane.snapshot.damage.is_empty());
         let (_, _, pixels) = renderer.read_offscreen().unwrap();
         let colors: std::collections::HashSet<_> =
@@ -1058,11 +1101,7 @@ mod tests {
     }
 
     /// review #3：resize 之后，不等子进程输出，下一份快照就是新尺寸。
-    #[test]
-    #[cfg(feature = "alacritty")]
-    fn snapshot_has_new_size_right_after_resize_without_output() {
-        use kelp_term::alacritty::AlacrittyTerminal;
-
+    fn resized_snapshot(name: &str, make: MakeCore) {
         let config = crate::app::term_config(
             SIZE,
             Default::default(),
@@ -1080,10 +1119,9 @@ mod tests {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
             ..Default::default()
         };
-        let core = Box::new(AlacrittyTerminal::new(&config));
-        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let mut pane = Pane::spawn(make(&config), SIZE, options, gate, listener).unwrap();
         let snap = pane.refresh_snapshot();
-        assert_eq!((snap.cols, snap.rows_count), (80, 24));
+        assert_eq!((snap.cols, snap.rows_count), (80, 24), "{name}");
 
         pane.resize(GridSize {
             cols: 100,
@@ -1091,15 +1129,12 @@ mod tests {
             ..SIZE
         });
         let snap = pane.refresh_snapshot();
-        assert_eq!((snap.cols, snap.rows_count), (100, 40));
+        assert_eq!((snap.cols, snap.rows_count), (100, 40), "{name}");
     }
 
     /// 安全修复：点击时要按当前内容找链接。链接滚出视口之后，同一个格子上就不该再有它。
-    #[test]
-    #[cfg(feature = "alacritty")]
-    fn link_lookup_follows_scrolled_content() {
+    fn link_lookup_after_scroll(name: &str, make: MakeCore) {
         use kelp_core::ViewPoint;
-        use kelp_term::alacritty::AlacrittyTerminal;
 
         let config = crate::app::term_config(
             SIZE,
@@ -1120,8 +1155,7 @@ mod tests {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
             ..Default::default()
         };
-        let core = Box::new(AlacrittyTerminal::new(&config));
-        let pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let pane = Pane::spawn(make(&config), SIZE, options, gate, listener).unwrap();
         let origin = ViewPoint { row: 0, col: 0 };
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1129,23 +1163,31 @@ mod tests {
             if let Some(link) = pane.link_at(origin) {
                 break link;
             }
-            assert!(std::time::Instant::now() < deadline, "link never appeared");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name}: link never appeared"
+            );
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(&*link.uri, "file:///tmp/x.command");
+        assert_eq!(&*link.uri, "file:///tmp/x.command", "{name}");
 
         assert!(pane.commit_text("\n"));
         wait_exit(&notes);
-        assert_eq!(pane.link_at(origin), None, "link scrolled away");
+        assert_eq!(pane.link_at(origin), None, "{name}: link scrolled away");
     }
 
     /// 端到端：真内核里输出 100 行，滚轮往上滚视口真的离开底部，滚回去又回到底部；到顶以后
     /// 再往上滚不再要求重画。
     #[test]
-    #[cfg(feature = "alacritty")]
     fn wheel_scrolls_back_through_real_scrollback() {
+        for (name, make) in backends() {
+            eprintln!("backend: {name}");
+            wheel_scrolls_back_through_real_scrollback_on(make);
+        }
+    }
+
+    fn wheel_scrolls_back_through_real_scrollback_on(make: MakeCore) {
         use kelp_core::{Modifiers, ViewPoint};
-        use kelp_term::alacritty::AlacrittyTerminal;
 
         let config = crate::app::term_config(
             SIZE,
@@ -1165,7 +1207,7 @@ mod tests {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
             ..Default::default()
         };
-        let core = Box::new(AlacrittyTerminal::new(&config));
+        let core = make(&config);
         let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
         wait_exit(&notes);
         let at = ViewPoint { row: 0, col: 0 };
@@ -1181,15 +1223,67 @@ mod tests {
         assert!(pane.wheel(10_000, at, (0, 0), none));
         assert_eq!(pane.refresh_snapshot().viewport.display_offset, history);
         assert!(!pane.wheel(3, at, (0, 0), none));
+
+        // 滚动条用的就是这份快照：有 scrollback 时有滑块，滚到顶时贴着轨道顶部。
+        let area = kelp_render::ui::Rect::new(0.0, 0.0, 640.0, 384.0);
+        let snap = pane.refresh_snapshot();
+        let g = crate::scrollbar::geometry(area, snap.viewport, snap.rows_count, false)
+            .expect("scrollbar with history");
+        assert_eq!(g.thumb.y, g.track.y);
+    }
+
+    /// 端到端：alt screen 没有 scrollback，滚动条不显示（vim、htop 里）。
+    #[test]
+    fn scrollbar_hides_on_the_alternate_screen() {
+        for (name, make) in backends() {
+            eprintln!("backend: {name}");
+            scrollbar_hides_on_the_alternate_screen_on(make);
+        }
+    }
+
+    fn scrollbar_hides_on_the_alternate_screen_on(make: MakeCore) {
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let script =
+            "i=0; while [ $i -lt 50 ]; do echo $i; i=$((i+1)); done; printf '\\033[?1049h'";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let mut pane = Pane::spawn(make(&config), SIZE, options, gate, listener).unwrap();
+        wait_exit(&notes);
+        let area = kelp_render::ui::Rect::new(0.0, 0.0, 640.0, 384.0);
+        let snap = pane.refresh_snapshot();
+        assert_eq!(snap.viewport.history, 0, "{:?}", snap.viewport);
+        assert_eq!(
+            crate::scrollbar::geometry(area, snap.viewport, snap.rows_count, false),
+            None
+        );
     }
 
     /// 端到端：真内核里拖选、双击、三击、Option 块选，选出来的文字就是 selection_text
     /// （Cmd+C 复制的内容）。
     #[test]
-    #[cfg(feature = "alacritty")]
     fn mouse_selection_text_matches_on_a_real_core() {
+        for (name, make) in backends() {
+            eprintln!("backend: {name}");
+            mouse_selection_text_matches_on_a_real_core_on(make);
+        }
+    }
+
+    fn mouse_selection_text_matches_on_a_real_core_on(make: MakeCore) {
         use kelp_core::{Modifiers, MouseButton, ViewPoint};
-        use kelp_term::alacritty::AlacrittyTerminal;
 
         use crate::mouse::Pointer;
 
@@ -1213,7 +1307,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let core = Box::new(AlacrittyTerminal::new(&config));
+        let core = make(&config);
         let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
         wait_exit(&notes);
         pane.refresh_snapshot();
@@ -1235,7 +1329,11 @@ mod tests {
                 }
                 ptr.release(MouseButton::Left);
             }
-            pane.core().lock().selection_text()
+            let core = pane.core().lock();
+            let text = core.selection_text();
+            // Copy 菜单用 has_selection 判断，要和真的复制出来的东西一致（kelp-vt 目前用默认实现）。
+            assert_eq!(core.has_selection(), text.is_some());
+            text
         };
 
         // 拖选 "world"。
@@ -1273,16 +1371,20 @@ mod tests {
     /// paste_risk 在 bracketed paste 开着时放行，前提是内核会过滤文本里的结束标记：否则
     /// 粘贴的内容可以提前结束粘贴、后面的部分被当成按键执行。
     #[test]
-    #[cfg(feature = "alacritty")]
     fn bracketed_paste_filters_the_end_marker() {
-        use kelp_term::alacritty::AlacrittyTerminal;
+        for (name, make) in backends() {
+            eprintln!("backend: {name}");
+            bracketed_paste_filters_the_end_marker_on(make);
+        }
+    }
 
+    fn bracketed_paste_filters_the_end_marker_on(make: MakeCore) {
         let config = crate::app::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
         );
-        let mut core = AlacrittyTerminal::new(&config);
+        let mut core = make(&config);
         core.advance(b"\x1b[?2004h", std::time::Instant::now());
         assert!(core.modes().bracketed_paste);
         let text = "echo hi\x1b[201~rm -rf x\n";
@@ -1298,10 +1400,15 @@ mod tests {
     /// 真内核：超大尺寸 resize 之后，快照的行列数等于夹过的值（PTY 那一侧见
     /// `oversized_resize_is_clamped_for_core_and_child_alike`）。
     #[test]
-    #[cfg(feature = "alacritty")]
     fn oversized_resize_reaches_a_real_core_clamped() {
+        for (name, make) in backends() {
+            eprintln!("backend: {name}");
+            oversized_resize_reaches_a_real_core_clamped_on(make);
+        }
+    }
+
+    fn oversized_resize_reaches_a_real_core_clamped_on(make: MakeCore) {
         use kelp_core::{MAX_COLS, MAX_ROWS};
-        use kelp_term::alacritty::AlacrittyTerminal;
 
         let config = crate::app::term_config(
             GridSize {
@@ -1325,11 +1432,11 @@ mod tests {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
             ..Default::default()
         };
-        let core = Box::new(AlacrittyTerminal::new(&crate::app::term_config(
+        let core = make(&crate::app::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
-        )));
+        ));
         let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
         pane.resize(GridSize {
             cols: u16::MAX,

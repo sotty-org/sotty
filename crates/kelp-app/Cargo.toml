@@ -15,6 +15,7 @@ kelp-ipc = { path = "../kelp-ipc" }
 kelp-platform = { path = "../kelp-platform" }
 kelp-render = { path = "../kelp-render" }
 kelp-term = { path = "../kelp-term" }
+kelp-vt = { path = "../kelp-vt" }
 serde_json = "1.0.154"
 unicode-normalization = "0.1.25"
 log = "0.4.34"
@@ -31,5 +32,5 @@ libc = "0.2"
 tempfile = "3.23.0"
 
 [features]
-# 联调期的临时内核，不进产品构建。
+# 用 alacritty 代替 kelp-vt 作内核，只做对照，不进产品构建。
 alacritty = ["kelp-term/alacritty"]
