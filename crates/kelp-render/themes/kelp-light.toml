@@ -1,0 +1,28 @@
+# Kelp 自带的浅色主题。ANSI 色在白底上调暗过，保证可读（对比度 ≥ 3，7、15 号除外）。
+[meta]
+name = "Kelp Light"
+appearance = "light"
+
+[terminal]
+foreground = "#1f2328"
+background = "#ffffff"
+palette = ["#000000", "#b31d28", "#1a7f37", "#8a6a00", "#0969da", "#8250df", "#1b7c83", "#6e7781",
+           "#57606a", "#cf222e", "#116329", "#9a6700", "#218bff", "#a475f9", "#3192aa", "#8c959f"]
+cursor = "#1f2328"
+cursor_text = "#ffffff"
+selection_background = "#b4d5fe"
+
+[ui]
+chrome_background = "#ececf0"
+tab_active_background = "#ffffff"
+tab_hover_background = "#e2e2e8"
+close_hover_background = "#d2d2da"
+border = "#d0d0d8"
+text = "#1f1f24"
+text_dim = "#6e6e78"
+status_blocked = "#bf7800"
+status_done = "#2563c8"
+status_error = "#c4362b"
+overlay_background = "#f6f6f8f0"
+overlay_border = "#d0d0d8"
+overlay_text = "#1f1f24"

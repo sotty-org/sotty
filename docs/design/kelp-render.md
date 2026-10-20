@@ -541,7 +541,12 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 - `terminal`：默认前景、背景、光标、光标下文字、选区、16 个 ANSI 色。通过 `theme.palette()` 交给内核（`TerminalCore::set_palette`），因为 OSC 4/10/11/12 的查询由内核应答；256 色里 16–255 仍是 xterm 的色立方和灰阶。
 - `ui`：tab 栏、分隔线、文字、agent 状态色（blocked、done、error）、浮层状态条。app 画 UiList 时从 `renderer.theme().ui` 取。
 - `RenderConfig::theme` 设初始主题，`renderer.set_theme(theme)` 运行中切换；切换时 app 还要对每个终端调用 `set_palette(&theme.palette())`，并重建 UiList。
-- `Theme::dark()` 是第一版默认值，除 4 号蓝和 12 号亮蓝外和 xterm 默认调色板逐个相同（有测试保证）。`Theme::light()` 是草案，前景对背景的对比度 ≥ 7，ANSI 色（7、15 除外）≥ 3，等用户决定第一版是否跟随系统外观。
+- `Theme::dark()` 是第一版默认值，除 4 号蓝和 12 号亮蓝外和 xterm 默认调色板逐个相同（有测试保证）。`Theme::light()` 前景对背景的对比度 ≥ 7，ANSI 色（7、15 除外）≥ 3，等用户决定第一版是否跟随系统外观。
+- 主题文件（TOML，schema 见 docs/research/theming.md §10.2）由 `Theme::from_toml(src, &ThemeOverrides)` 解析。自带主题放在 `crates/kelp-render/themes/`，用同一个解析器加载，列表是 `theme::builtin_themes()`；按名字找主题归 app。
+  - 宽松解析：只有 TOML 语法错、`[terminal]` 的必填项（前景、背景、16 色）缺失或写错才整份失败；其余问题（可选项写错、不认识的键、明确写的颜色对比度不够）记成 `ThemeProblem`，主题照常生效。
+  - `config.toml` 的 `[colors]` 由 `ThemeOverrides::from_table` 解析，先合并再推导，覆盖了背景，推导色也跟着变。
+  - `[ui]` 缺的颜色从 `[terminal]` 推导，再过对比度测试：text 对 chrome 和活动 tab 背景 ≥ 4.5，text_dim、accent、状态色对 chrome ≥ 3。不够时往白（深色）或黑（浅色）方向调亮度，取刚好达标的最小调整。
+  - 明暗用 `kelp_core::Appearance`：`[meta] appearance`，没写时按背景亮度判断（`Appearance::from_background`），通过 `palette()` 交给内核应答 DSR 996。
 - 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。
 
 ## 8. 第一版验收指标
