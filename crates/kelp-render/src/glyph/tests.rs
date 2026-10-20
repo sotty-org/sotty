@@ -33,12 +33,16 @@ struct Fixture {
 }
 
 fn fixture(cfg: GlyphConfig) -> Fixture {
+    fixture_with(cfg, fonts())
+}
+
+fn fixture_with(cfg: GlyphConfig, fonts: Arc<CoreTextFonts>) -> Fixture {
     let (device, queue) = gpu();
     let wakes = Arc::new(AtomicUsize::new(0));
     let w = wakes.clone();
     let glyphs = Glyphs::new(
         &device,
-        fonts(),
+        fonts,
         cfg,
         Arc::new(move || {
             w.fetch_add(1, Ordering::Relaxed);
@@ -271,4 +275,33 @@ fn resolve_counts_against_sync_budget() {
     let took = t.elapsed();
     assert!(frame.submitted > 600, "大部分应当交给 worker: {frame:?}");
     assert!(took < Duration::from_millis(40), "首帧主线程用了 {took:?}");
+}
+
+/// 复查补充 #1：彩色字形宽过暂存图（> 1024 px，约 430pt@2x）时不能 panic，并且要正确上传。
+/// Apple Color Emoji 的位图最大约 1009 px，靠字号凑不出来，所以直接放一张合成的 1100 px 位图。
+#[test]
+fn huge_color_glyph_is_uploaded() {
+    let mut f = fixture(GlyphConfig {
+        color_page: 2048,
+        ..Default::default()
+    });
+    let mut got = None;
+    f.frame(|g| {
+        let key = g.key("X", Style::BOLD_ITALIC, 2);
+        let out = RasterOutput {
+            kind: Some(GlyphKind::Color),
+            width: 1100,
+            height: 40,
+            offset: [0, 0],
+            pixels: vec![255; 1100 * 40 * 4],
+        };
+        match g.place(key, out) {
+            Some(Slot::Ready(a)) => got = Some(a),
+            _ => panic!("超宽字形没放进图集"),
+        }
+    });
+    let e = got.unwrap();
+    assert_eq!(e.width, 1100);
+    // 每个像素 alpha 都是 255
+    assert_eq!(f.coverage(e), 1100 * 40 * 255, "超宽彩色字形没有正确上传");
 }

@@ -11,11 +11,22 @@ use super::{AtlasTexture, Placement};
 /// 暂存图的行宽（字节），256 的倍数
 const SHEET_BPR: u32 = 4096;
 
+/// 字形的像素放在哪里
+#[derive(Clone, Copy, Debug)]
+enum Src {
+    Mask,
+    Color,
+    /// 比暂存图还宽的字形（彩色字形超过 1024 px，约 430pt@2x 的 emoji）单独放一块，
+    /// 行宽按 256 对齐；下标指向 `Uploads::big`
+    Big(usize),
+}
+
 struct Item {
     placement: Placement,
     width: u32,
     height: u32,
     offset: u64,
+    src: Src,
     color: bool,
 }
 
@@ -30,7 +41,7 @@ struct Sheet {
 }
 
 impl Sheet {
-    /// 放进一个字形，返回它在 data 里的偏移
+    /// 放进一个字形，返回它在 data 里的偏移。width_bytes 不能超过 SHEET_BPR。
     fn put(&mut self, width_bytes: u32, height: u32, pixels: &[u8]) -> u64 {
         if self.shelf_x + width_bytes > SHEET_BPR {
             self.shelf_y += self.shelf_h;
@@ -63,6 +74,8 @@ impl Sheet {
 pub struct Uploads {
     mask: Sheet,
     color: Sheet,
+    /// 超宽字形：(像素，行宽)
+    big: Vec<(Vec<u8>, u32)>,
     items: Vec<Item>,
 }
 
@@ -73,19 +86,39 @@ impl Uploads {
 
     /// 已经攒下的暂存字节数，调用方用它控制每帧上传量
     pub fn bytes(&self) -> usize {
-        self.mask.data.len() + self.color.data.len()
+        self.mask.data.len()
+            + self.color.data.len()
+            + self.big.iter().map(|(d, _)| d.len()).sum::<usize>()
     }
 
     /// `pixels` 是紧排的行，每像素 `bpp` 字节（mask 1，color 4）
     pub fn push(&mut self, placement: Placement, width: u32, height: u32, bpp: u32, pixels: &[u8]) {
         let width_bytes = width * bpp;
         debug_assert_eq!(pixels.len(), (width_bytes * height) as usize);
-        assert!(width_bytes <= SHEET_BPR, "字形比暂存图还宽: {width}px");
         let color = bpp == 4;
-        let sheet = if color {
-            &mut self.color
+        if width_bytes > SHEET_BPR {
+            let bpr = width_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let mut data = vec![0u8; (bpr * height) as usize];
+            for (i, src) in pixels.chunks_exact(width_bytes as usize).enumerate() {
+                let at = i * bpr as usize;
+                data[at..at + width_bytes as usize].copy_from_slice(src);
+            }
+            self.big.push((data, bpr));
+            let src = Src::Big(self.big.len() - 1);
+            self.items.push(Item {
+                placement,
+                width,
+                height,
+                offset: 0,
+                src,
+                color,
+            });
+            return;
+        }
+        let (sheet, src) = if color {
+            (&mut self.color, Src::Color)
         } else {
-            &mut self.mask
+            (&mut self.mask, Src::Mask)
         };
         let offset = sheet.put(width_bytes, height, pixels);
         self.items.push(Item {
@@ -93,6 +126,7 @@ impl Uploads {
             width,
             height,
             offset,
+            src,
             color,
         });
     }
@@ -108,11 +142,16 @@ impl Uploads {
         if self.items.is_empty() {
             return;
         }
-        // 两张暂存图首尾相接放进一个 buffer；mask 图的长度是行宽的整数倍，彩色图的偏移仍按 4 字节对齐
+        // 两张暂存图和超宽字形首尾相接放进一个 buffer。各段长度都是行宽（256 的倍数）的整数倍，
+        // 所以每段的起点都满足 copy 对偏移的对齐要求
         let color_base = self.mask.data.len() as u64;
-        let size = (color_base + self.color.data.len() as u64)
-            .max(4)
-            .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        let mut big_base = Vec::with_capacity(self.big.len());
+        let mut end = color_base + self.color.data.len() as u64;
+        for (data, _) in &self.big {
+            big_base.push(end);
+            end += data.len() as u64;
+        }
+        let size = end.max(4).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("glyph uploads"),
             size,
@@ -120,28 +159,36 @@ impl Uploads {
             mapped_at_creation: true,
         });
         {
+            // 直接写进映射区，不再先拼一个整块的 Vec 再拷一遍
             let mut view = buffer
                 .get_mapped_range_mut(..)
                 .expect("mapped_at_creation 的 buffer 一定可以映射");
-            let mut all = Vec::with_capacity(size as usize);
-            all.extend_from_slice(&self.mask.data);
-            all.extend_from_slice(&self.color.data);
-            all.resize(size as usize, 0);
-            view.copy_from_slice(&all);
+            let mut put = |at: u64, data: &[u8]| {
+                if !data.is_empty() {
+                    view.slice(at as usize..at as usize + data.len())
+                        .copy_from_slice(data);
+                }
+            };
+            put(0, &self.mask.data);
+            put(color_base, &self.color.data);
+            for ((data, _), &at) in self.big.iter().zip(&big_base) {
+                put(at, data);
+            }
         }
         buffer.unmap();
         for item in self.items.drain(..) {
-            let (target, base) = if item.color {
-                (color, color_base)
-            } else {
-                (mask, 0)
+            let target = if item.color { color } else { mask };
+            let (base, bpr) = match item.src {
+                Src::Mask => (0, SHEET_BPR),
+                Src::Color => (color_base, SHEET_BPR),
+                Src::Big(i) => (big_base[i], self.big[i].1),
             };
             encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &buffer,
                     layout: wgpu::TexelCopyBufferLayout {
                         offset: base + item.offset,
-                        bytes_per_row: Some(SHEET_BPR),
+                        bytes_per_row: Some(bpr),
                         rows_per_image: Some(item.height),
                     },
                 },
@@ -164,6 +211,7 @@ impl Uploads {
         }
         self.mask.clear();
         self.color.clear();
+        self.big.clear();
     }
 }
 
@@ -171,18 +219,21 @@ impl Uploads {
 mod tests {
     use super::*;
 
-    #[test]
-    fn glyphs_share_shelves() {
-        let mut u = Uploads::default();
-        let p = Placement {
+    fn p() -> Placement {
+        Placement {
             page: 0,
             x: 1,
             y: 1,
             generation: 0,
-        };
-        u.push(p, 3, 2, 1, &[1, 2, 3, 4, 5, 6]);
-        u.push(p, 2, 3, 1, &[7; 6]);
-        u.push(p, 2, 1, 4, &[9; 8]);
+        }
+    }
+
+    #[test]
+    fn glyphs_share_shelves() {
+        let mut u = Uploads::default();
+        u.push(p(), 3, 2, 1, &[1, 2, 3, 4, 5, 6]);
+        u.push(p(), 2, 3, 1, &[7; 6]);
+        u.push(p(), 2, 1, 4, &[9; 8]);
         // 两个 mask 字形并排在同一层书架上，高度取最高的 3 行
         assert_eq!(u.mask.data.len(), 3 * SHEET_BPR as usize);
         assert_eq!(&u.mask.data[..3], &[1, 2, 3]);
@@ -200,15 +251,23 @@ mod tests {
     #[test]
     fn full_shelf_starts_a_new_one() {
         let mut u = Uploads::default();
-        let p = Placement {
-            page: 0,
-            x: 1,
-            y: 1,
-            generation: 0,
-        };
         let wide = vec![1u8; (SHEET_BPR - 10) as usize * 2];
-        u.push(p, SHEET_BPR - 10, 2, 1, &wide);
-        u.push(p, 20, 1, 1, &[2; 20]);
+        u.push(p(), SHEET_BPR - 10, 2, 1, &wide);
+        u.push(p(), 20, 1, 1, &[2; 20]);
         assert_eq!(u.items[1].offset, 2 * SHEET_BPR as u64);
+    }
+
+    #[test]
+    fn glyph_wider_than_the_sheet_gets_its_own_block() {
+        // 1100 px 的彩色字形：一行 4400 字节，比暂存图宽，之前 assert 会 panic
+        let mut u = Uploads::default();
+        let px = vec![7u8; 1100 * 4 * 2];
+        u.push(p(), 1100, 2, 4, &px);
+        assert_eq!(u.big.len(), 1);
+        let (data, bpr) = &u.big[0];
+        assert_eq!(*bpr, 4608);
+        assert_eq!(data.len(), 4608 * 2);
+        assert_eq!(&data[4608..4608 + 4400], &px[4400..]);
+        assert!(u.color.data.is_empty());
     }
 }
