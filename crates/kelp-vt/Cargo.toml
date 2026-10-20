@@ -1,0 +1,9 @@
+[package]
+name = "kelp-vt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kelp-core = { path = "../kelp-core" }
+memchr = "2.8.3"

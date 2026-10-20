@@ -1156,6 +1156,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kelp-vt"
+version = "0.1.0"
+dependencies = [
+ "kelp-core",
+ "memchr",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

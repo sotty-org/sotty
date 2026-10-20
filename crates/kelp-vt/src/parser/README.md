@@ -1,0 +1,15 @@
+# parser：vendor 自 vte 0.15.0
+
+来源：<https://github.com/alacritty/vte>，crates.io `vte` 0.15.0，许可 Apache-2.0 OR MIT（见同目录的 `LICENSE-APACHE`、`LICENSE-MIT`）。
+
+- `mod.rs` 是上游的 `src/lib.rs`，`params.rs` 原样拷贝。
+- 导入时只做了机械调整：去掉 no_std 分支（包括 `arrayvec` 和三个只在 no_std 下跑的测试）、去掉 `ansi` 模块（kelp-vt 自己做 dispatch）、去掉只在 no_std 下有意义的 const 泛型 `Parser<OSC_RAW_BUF_SIZE>`。
+- 之后的改动每个是一个独立提交，便于跟上游对比、以后向上游提 PR。补丁清单和理由见 `docs/design/kelp-vt.md` §2.2。
+
+| 补丁 | 内容 |
+|---|---|
+| P-1 | `Perform::print_str`：ground 状态把一整段不含控制字符的文本一次交出去 |
+| P-2 | APC：`apc_start` / `apc_put` / `apc_end`，不再直接丢弃 |
+| P-3 | OSC 长度上限：超过 `Parser::set_osc_limit` 设定的字节数，整条 OSC 丢弃 |
+
+同步上游：对比 `vte` 新版本的 `src/lib.rs` 和这里的导入提交（`git log -- crates/kelp-vt/src/parser`），把上游的改动重新应用到当前文件。
