@@ -13,6 +13,7 @@ kelp-core = { path = "../kelp-core" }
 kelp-platform = { path = "../kelp-platform" }
 kelp-render = { path = "../kelp-render" }
 kelp-term = { path = "../kelp-term" }
+unicode-normalization = "0.1.25"
 log = "0.4.34"
 pollster = "1.0.1"
 winit = "0.30.13"
