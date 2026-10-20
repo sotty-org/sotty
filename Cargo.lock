@@ -1172,6 +1172,7 @@ dependencies = [
  "kelp-platform",
  "kelp-render",
  "kelp-term",
+ "libc",
  "log",
  "pollster",
  "serde",

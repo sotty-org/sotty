@@ -1,4 +1,5 @@
-//! 用户配置：`~/.config/kelp/config.toml`。没有这个文件时全用默认值。
+//! 用户配置：`$XDG_CONFIG_HOME/kelp/config.toml`（没设时 `~/.config/kelp/config.toml`）。
+//! 没有这个文件时全用默认值。
 //!
 //! 读不出来、不是合法的 TOML、类型不对时**不崩溃**：用默认值启动，把问题交给调用方显示
 //! （日志和窗口上的原生提示）。值超出范围时只把那一项换成默认值。
@@ -16,6 +17,13 @@ const MAX_BYTES: u64 = 1 << 20;
 
 const MIN_FONT_SIZE: f32 = 4.0;
 const MAX_FONT_SIZE: f32 = 200.0;
+/// 回退字体最多这么多个，字体名最多这么多个字符：再多不是正常配置，只会拖慢字体查找。
+const MAX_FALLBACK: usize = 16;
+const MAX_NAME_CHARS: usize = 256;
+/// 最多报告这么多条问题（一份乱写的文件能有上万个不认识的键），多的合成一条。
+pub const MAX_PROBLEMS: usize = 16;
+/// 问题里引用的键名最多保留这么多个字符。
+const MAX_KEY_CHARS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -68,9 +76,24 @@ pub struct Loaded {
     pub problems: Vec<String>,
 }
 
-/// `~/.config/kelp/config.toml`。
+/// `$XDG_CONFIG_HOME/kelp/config.toml`，没设（或者不是绝对路径）时 `~/.config/kelp/config.toml`。
 pub fn default_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/kelp/config.toml"))
+    path_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// XDG 规范：XDG_CONFIG_HOME 是相对路径时要忽略。
+fn path_from(
+    xdg_config_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let base = xdg_config_home
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| home.map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("kelp/config.toml"))
 }
 
 /// 读 `path`。文件不存在不算问题。
@@ -97,14 +120,23 @@ pub fn load(path: &Path) -> Loaded {
     loaded
 }
 
-/// 文件不存在时是 `Ok(None)`。
+/// 文件不存在时是 `Ok(None)`。符号链接照常跟随（dotfiles 管理工具常这样放配置），但打开时
+/// 带 `O_NONBLOCK`、再对 fd 做 fstat：路径是 FIFO 时 open 不会卡住启动，不是普通文件就不读。
 fn read_capped(path: &Path) -> std::io::Result<Option<String>> {
     use std::io::Read;
-    let file = match std::fs::File::open(path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_BYTES {
@@ -141,6 +173,10 @@ pub fn parse(text: &str) -> Loaded {
     if let Some(family) = raw.font.family {
         if family.trim().is_empty() {
             problems.push("font.family is empty; using the default".to_owned());
+        } else if family.chars().count() > MAX_NAME_CHARS {
+            problems.push(format!(
+                "font.family is longer than {MAX_NAME_CHARS} characters; using the default"
+            ));
         } else {
             config.font.family = family;
         }
@@ -155,25 +191,63 @@ pub fn parse(text: &str) -> Loaded {
         }
     }
     if let Some(fallback) = raw.font.fallback {
-        config.font.fallback = fallback
+        let mut names: Vec<String> = fallback
             .into_iter()
             .filter(|name| !name.trim().is_empty())
             .collect();
+        let before = names.len();
+        names.retain(|name| name.chars().count() <= MAX_NAME_CHARS);
+        if names.len() < before {
+            problems.push(format!(
+                "{} font.fallback names are longer than {MAX_NAME_CHARS} characters and are ignored",
+                before - names.len()
+            ));
+        }
+        if names.len() > MAX_FALLBACK {
+            problems.push(format!(
+                "font.fallback lists {} fonts; only the first {MAX_FALLBACK} are used",
+                names.len()
+            ));
+            names.truncate(MAX_FALLBACK);
+        }
+        config.font.fallback = names;
     }
+    cap(&mut problems);
     Loaded { config, problems }
+}
+
+/// 最多留 [`MAX_PROBLEMS`] 条，多的合成最后一条。
+fn cap(problems: &mut Vec<String>) {
+    if problems.len() > MAX_PROBLEMS {
+        let more = problems.len() - (MAX_PROBLEMS - 1);
+        problems.truncate(MAX_PROBLEMS - 1);
+        problems.push(format!("and {more} more problems"));
+    }
+}
+
+/// 问题里引用的键名：截短，免得一个巨长的键撑大每一条消息。
+fn key_name(key: &str) -> String {
+    if key.chars().count() > MAX_KEY_CHARS {
+        format!("{}…", key.chars().take(MAX_KEY_CHARS).collect::<String>())
+    } else {
+        key.to_owned()
+    }
 }
 
 fn unknown_keys(table: &toml::Table) -> Vec<String> {
     let mut problems = Vec::new();
     for (key, value) in table {
         let Some((_, fields)) = KNOWN.iter().find(|(name, _)| name == key) else {
-            problems.push(format!("unknown key `{key}` is ignored"));
+            problems.push(format!("unknown key `{}` is ignored", key_name(key)));
             continue;
         };
         if let toml::Value::Table(section) = value {
             for field in section.keys() {
                 if !fields.contains(&field.as_str()) {
-                    problems.push(format!("unknown key `{key}.{field}` is ignored"));
+                    problems.push(format!(
+                        "unknown key `{key}.{}` is ignored",
+                        key_name(field)
+                    ));
                 }
             }
         }
@@ -255,6 +329,86 @@ mod tests {
                 "unknown key `font.famliy` is ignored",
                 "unknown key `theme` is ignored"
             ]
+        );
+    }
+
+    /// 复查发现：配置文件的路径是 FIFO 时，之前的 File::open 会一直阻塞，Kelp 启动卡死。
+    #[test]
+    fn a_fifo_does_not_hang_startup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("config.toml");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load(&fifo));
+        });
+        let loaded = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("load returned instead of blocking on the FIFO");
+        assert_eq!(loaded.config, Config::default());
+        assert_eq!(loaded.problems.len(), 1, "{:?}", loaded.problems);
+    }
+
+    /// dotfiles 管理工具常把配置放成符号链接，要照常读。
+    #[test]
+    fn a_symlinked_config_is_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("dotfiles.toml");
+        std::fs::write(&real, "[font]\nsize = 16\n").unwrap();
+        let link = tmp.path().join("config.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let loaded = load(&link);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert_eq!(loaded.config.font.size, 16.0);
+    }
+
+    #[test]
+    fn xdg_config_home_wins_when_absolute() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(
+            path_from(os("/x/cfg"), os("/home/u")),
+            Some(PathBuf::from("/x/cfg/kelp/config.toml"))
+        );
+        // 相对路径和空串按 XDG 规范忽略。
+        for xdg in ["cfg", ""] {
+            assert_eq!(
+                path_from(os(xdg), os("/home/u")),
+                Some(PathBuf::from("/home/u/.config/kelp/config.toml")),
+                "{xdg:?}"
+            );
+        }
+        assert_eq!(
+            path_from(None, os("/home/u")),
+            Some(PathBuf::from("/home/u/.config/kelp/config.toml"))
+        );
+        assert_eq!(path_from(None, None), None);
+    }
+
+    #[test]
+    fn oversized_lists_names_and_problem_counts_are_capped() {
+        let many: Vec<String> = (0..40).map(|i| format!("\"Font {i}\"")).collect();
+        let long = "x".repeat(MAX_NAME_CHARS + 1);
+        let loaded = parse(&format!(
+            "[font]\nfamily = \"{long}\"\nfallback = [\"{long}\", {}]\n",
+            many.join(", ")
+        ));
+        assert_eq!(loaded.config.font.family, "Menlo");
+        assert_eq!(loaded.config.font.fallback.len(), MAX_FALLBACK);
+        assert_eq!(loaded.config.font.fallback[0], "Font 0");
+        assert_eq!(loaded.problems.len(), 3, "{:?}", loaded.problems);
+
+        // 上万个不认识的键：问题最多 MAX_PROBLEMS 条，键名截短。
+        let keys: String = (0..10_000)
+            .map(|i| format!("{}{i} = 1\n", "k".repeat(500)))
+            .collect();
+        let loaded = parse(&keys);
+        assert_eq!(loaded.problems.len(), MAX_PROBLEMS);
+        assert!(loaded.problems.last().unwrap().contains("more problems"));
+        assert!(
+            loaded.problems.iter().all(|p| p.chars().count() < 120),
+            "{:?}",
+            loaded.problems[0]
         );
     }
 
