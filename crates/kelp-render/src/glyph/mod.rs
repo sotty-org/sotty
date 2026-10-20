@@ -1,0 +1,405 @@
+//! 字形缓存：GlyphKey → 图集里的位置。未命中时在同步预算内当场光栅化，超出预算交给 worker，
+//! 先返回 `Pending` 让调用方画占位。设计见 §4。
+
+mod worker;
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::atlas::{AllocEvent, AtlasTexture, PageAllocator, Placement, Uploads};
+use crate::font::{FontBackend, GlyphKind, RasterOutput, Style};
+
+pub use worker::Waker;
+use worker::{Job, Workers};
+
+/// 小整数键用的哈希（与 render-proto 相同）
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64)
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(i as u64)
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+const CLUSTER_BIT: u32 = 1 << 31;
+
+/// 字形的缓存键：文本（单个 char，或 intern 过的多码点 cluster）+ 样式 + 占几格
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GlyphKey {
+    text: u32,
+    style: Style,
+    span: u8,
+}
+
+impl GlyphKey {
+    pub fn style(self) -> Style {
+        self.style
+    }
+    pub fn span(self) -> u8 {
+        self.span
+    }
+}
+
+/// 图集里的一个字形。offset 相对 cell 左上角（物理像素）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtlasGlyph {
+    pub placement: Placement,
+    pub width: u16,
+    pub height: u16,
+    pub offset: [i16; 2],
+    pub kind: GlyphKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lookup {
+    Ready(AtlasGlyph),
+    /// 没有可见像素（空格等）
+    Empty,
+    /// 还在 worker 里光栅化，先画占位
+    Pending,
+}
+
+#[derive(Clone, Copy)]
+enum Slot {
+    Ready(AtlasGlyph),
+    Empty,
+    Pending,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlyphConfig {
+    pub mask_page: u32,
+    pub mask_pages: usize,
+    pub color_page: u32,
+    pub color_pages: usize,
+    pub workers: usize,
+    /// 每帧在渲染线程上当场光栅化的时间预算
+    pub sync_budget: Duration,
+    /// 每帧排空 worker 结果时最多攒多少上传字节
+    pub drain_budget_bytes: usize,
+}
+
+impl Default for GlyphConfig {
+    fn default() -> Self {
+        GlyphConfig {
+            mask_page: 4096,
+            mask_pages: 4,
+            color_page: 2048,
+            color_pages: 2,
+            // §3.6 C：CoreText 超过 2 个线程基本不再加速
+            workers: 2,
+            sync_budget: Duration::from_millis(1),
+            drain_budget_bytes: 4 << 20,
+        }
+    }
+}
+
+/// 一帧里字形缓存发生的事，渲染端据此决定要不要重建行、重建 bind group
+#[derive(Clone, Debug, Default)]
+pub struct GlyphFrame {
+    /// 本帧有 Pending 的字形画好了，之前画占位的行要重建
+    pub newly_ready: usize,
+    /// 有图集页被淘汰，引用它的行要重建（简单起见全屏重建）
+    pub evicted: bool,
+    /// 图集纹理换了（扩层），bind group 要重建
+    pub textures_changed: bool,
+    pub sync_rasterized: usize,
+    pub submitted: usize,
+    pub sync_time: Duration,
+}
+
+struct Interner {
+    ids: HashMap<Box<str>, u32>,
+    texts: Vec<Box<str>>,
+}
+
+pub struct Glyphs<B: FontBackend> {
+    fonts: Arc<B>,
+    cfg: GlyphConfig,
+    texts: Interner,
+    /// ASCII × 4 种样式的快速路径（span 恒为 1）
+    ascii: Vec<Option<Slot>>,
+    map: FxMap<GlyphKey, Slot>,
+    mask_alloc: PageAllocator,
+    color_alloc: PageAllocator,
+    mask_tex: AtlasTexture,
+    color_tex: AtlasTexture,
+    uploads: Uploads,
+    /// 本帧图集放不下（所有页都在本帧用过）的结果，下一帧再放
+    deferred: Vec<(GlyphKey, RasterOutput)>,
+    workers: Workers<B>,
+    /// 已经交给 worker、结果还没取回的数量
+    in_flight: usize,
+    frame: u64,
+    current: GlyphFrame,
+}
+
+impl<B: FontBackend> Glyphs<B> {
+    pub fn new(device: &wgpu::Device, fonts: Arc<B>, cfg: GlyphConfig, waker: Waker) -> Self {
+        let workers = Workers::new(fonts.clone(), cfg.workers, waker);
+        Glyphs {
+            mask_alloc: PageAllocator::new(cfg.mask_page, cfg.mask_pages),
+            color_alloc: PageAllocator::new(cfg.color_page, cfg.color_pages),
+            mask_tex: AtlasTexture::new(
+                device,
+                "mask atlas",
+                wgpu::TextureFormat::R8Unorm,
+                cfg.mask_page,
+                1,
+            ),
+            color_tex: AtlasTexture::new(
+                device,
+                "color atlas",
+                wgpu::TextureFormat::Rgba8Unorm,
+                cfg.color_page,
+                1,
+            ),
+            fonts,
+            cfg,
+            texts: Interner {
+                ids: HashMap::new(),
+                texts: Vec::new(),
+            },
+            ascii: vec![None; 4 * 128],
+            map: FxMap::default(),
+            uploads: Uploads::default(),
+            deferred: Vec::new(),
+            workers,
+            in_flight: 0,
+            frame: 0,
+            current: GlyphFrame::default(),
+        }
+    }
+
+    pub fn fonts(&self) -> &Arc<B> {
+        &self.fonts
+    }
+
+    pub fn mask_view(&self) -> &wgpu::TextureView {
+        self.mask_tex.view()
+    }
+
+    pub fn color_view(&self) -> &wgpu::TextureView {
+        self.color_tex.view()
+    }
+
+    pub fn key(&mut self, text: &str, style: Style, span: u8) -> GlyphKey {
+        let mut chars = text.chars();
+        let id = match (chars.next(), chars.next()) {
+            (Some(c), None) => c as u32,
+            _ => match self.texts.ids.get(text) {
+                Some(&id) => id,
+                None => {
+                    let id = CLUSTER_BIT | self.texts.texts.len() as u32;
+                    self.texts.texts.push(text.into());
+                    self.texts.ids.insert(text.into(), id);
+                    id
+                }
+            },
+        };
+        GlyphKey {
+            text: id,
+            style,
+            span: span.max(1),
+        }
+    }
+
+    fn text(&self, key: GlyphKey) -> Box<str> {
+        if key.text & CLUSTER_BIT != 0 {
+            self.texts.texts[(key.text & !CLUSTER_BIT) as usize].clone()
+        } else {
+            char::from_u32(key.text)
+                .map(|c| c.to_string().into())
+                .unwrap_or_default()
+        }
+    }
+
+    fn ascii_index(key: GlyphKey) -> Option<usize> {
+        (key.text < 128 && key.span == 1).then(|| key.style.index() * 128 + key.text as usize)
+    }
+
+    fn slot(&self, key: GlyphKey) -> Option<Slot> {
+        match Self::ascii_index(key) {
+            Some(i) => self.ascii[i],
+            None => self.map.get(&key).copied(),
+        }
+    }
+
+    fn set_slot(&mut self, key: GlyphKey, slot: Slot) {
+        match Self::ascii_index(key) {
+            Some(i) => self.ascii[i] = Some(slot),
+            None => {
+                self.map.insert(key, slot);
+            }
+        }
+    }
+
+    /// 每帧构建实例之前调用：排空 worker 结果。返回本帧新画好的字形数，
+    /// 大于 0 时调用方要重建之前画了占位的行。
+    pub fn begin_frame(&mut self) -> usize {
+        self.frame += 1;
+        self.current = GlyphFrame::default();
+        self.workers.rearm();
+        for (key, out) in std::mem::take(&mut self.deferred) {
+            self.finish(key, out);
+        }
+        while self.uploads.bytes() < self.cfg.drain_budget_bytes {
+            let Some(done) = self.workers.try_recv() else {
+                break;
+            };
+            self.in_flight -= 1;
+            // 期间可能因为淘汰或清空已经不是 Pending 了，那就丢掉
+            if matches!(self.slot(done.key), Some(Slot::Pending)) {
+                self.finish(done.key, done.out);
+            }
+        }
+        self.current.newly_ready
+    }
+
+    /// 还有字形在 worker 里，或者结果没排空。worker 完成时会调 waker，
+    /// 但结果超过每帧上传上限时不会再唤醒，所以调用方看到 true 应当再请求一帧。
+    pub fn has_backlog(&self) -> bool {
+        self.in_flight > 0 || !self.deferred.is_empty()
+    }
+
+    fn finish(&mut self, key: GlyphKey, out: RasterOutput) {
+        if let Some(slot) = self.place(key, out) {
+            self.set_slot(key, slot);
+            self.current.newly_ready += 1;
+        }
+    }
+
+    pub fn get(&mut self, key: GlyphKey) -> Lookup {
+        match self.slot(key) {
+            Some(Slot::Ready(g)) => {
+                let alloc = if g.kind == GlyphKind::Color {
+                    &mut self.color_alloc
+                } else {
+                    &mut self.mask_alloc
+                };
+                if alloc.is_valid(g.placement) {
+                    alloc.touch(g.placement.page, self.frame);
+                    return Lookup::Ready(g);
+                }
+            }
+            Some(Slot::Empty) => return Lookup::Empty,
+            Some(Slot::Pending) => return Lookup::Pending,
+            None => {}
+        }
+        self.miss(key)
+    }
+
+    #[cold]
+    fn miss(&mut self, key: GlyphKey) -> Lookup {
+        let text = self.text(key);
+        let resolved = self.fonts.resolve(&text, key.style);
+        if self.current.sync_time < self.cfg.sync_budget {
+            let t = Instant::now();
+            let out = self.fonts.rasterize(&text, &resolved, key.span);
+            self.current.sync_time += t.elapsed();
+            self.current.sync_rasterized += 1;
+            return match self.place(key, out) {
+                Some(slot) => {
+                    self.set_slot(key, slot);
+                    match slot {
+                        Slot::Ready(g) => Lookup::Ready(g),
+                        Slot::Empty => Lookup::Empty,
+                        Slot::Pending => Lookup::Pending,
+                    }
+                }
+                None => Lookup::Pending,
+            };
+        }
+        self.workers.submit(Job {
+            key,
+            text,
+            resolved,
+            span: key.span,
+        });
+        self.in_flight += 1;
+        self.current.submitted += 1;
+        self.set_slot(key, Slot::Pending);
+        Lookup::Pending
+    }
+
+    /// 分配图集并排队上传。本帧放不下时存进 deferred，返回 None。
+    fn place(&mut self, key: GlyphKey, out: RasterOutput) -> Option<Slot> {
+        let Some(kind) = out.kind.filter(|_| !out.is_empty()) else {
+            return Some(Slot::Empty);
+        };
+        let alloc = if kind == GlyphKind::Color {
+            &mut self.color_alloc
+        } else {
+            &mut self.mask_alloc
+        };
+        let Some((placement, event)) =
+            alloc.allocate(out.width as u32, out.height as u32, self.frame)
+        else {
+            if (out.width as u32) < alloc.page_size() && (out.height as u32) < alloc.page_size() {
+                self.set_slot(key, Slot::Pending);
+                self.deferred.push((key, out));
+                return None;
+            }
+            log::warn!("字形 {}x{} 比图集页还大，不画", out.width, out.height);
+            return Some(Slot::Empty);
+        };
+        if let AllocEvent::Evicted(_) = event {
+            self.current.evicted = true;
+        }
+        let bpp = if kind == GlyphKind::Color { 4 } else { 1 };
+        self.uploads.push(
+            placement,
+            out.width as u32,
+            out.height as u32,
+            bpp,
+            &out.pixels,
+        );
+        Some(Slot::Ready(AtlasGlyph {
+            placement,
+            width: out.width,
+            height: out.height,
+            offset: out.offset,
+            kind,
+        }))
+    }
+
+    /// 构建完实例之后调用：扩纹理、把本帧的新字形拷进图集
+    pub fn end_frame(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> GlyphFrame {
+        let grew_mask =
+            self.mask_tex
+                .ensure_layers(device, encoder, self.mask_alloc.pages() as u32);
+        let grew_color =
+            self.color_tex
+                .ensure_layers(device, encoder, self.color_alloc.pages() as u32);
+        self.current.textures_changed = grew_mask || grew_color;
+        self.uploads
+            .flush(device, encoder, &self.mask_tex, &self.color_tex);
+        std::mem::take(&mut self.current)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests;

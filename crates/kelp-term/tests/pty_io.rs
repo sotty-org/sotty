@@ -1,0 +1,249 @@
+//! 用真实子进程验证 PTY I/O 线程：输出、输入、内核应答、resize、退出码、环境变量、关闭。
+#![cfg(unix)]
+
+use std::collections::HashMap;
+use std::process::ExitStatus;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use kelp_core::TermEvent;
+use kelp_term::io::{self, PtyHandler, PtyListener, PtyMsg, PtySender};
+use kelp_term::pty::{self, Options, PtySize, Shell};
+use kelp_term::sync::FairMutex;
+
+const SIZE: PtySize = PtySize {
+    num_lines: 24,
+    num_cols: 80,
+    cell_width: 8,
+    cell_height: 16,
+};
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 记下所有输出；看到 `PING` 就应答一行 `pong`，模拟内核应答能力查询。
+#[derive(Default)]
+struct Recorder {
+    output: Vec<u8>,
+    replies: Vec<u8>,
+    damaged: bool,
+    exited: bool,
+}
+
+impl PtyHandler for Recorder {
+    fn advance(&mut self, bytes: &[u8], _now: Instant) {
+        self.output.extend_from_slice(bytes);
+        if bytes.windows(4).any(|w| w == b"PING") {
+            self.replies.extend_from_slice(b"pong\n");
+        }
+        self.damaged = true;
+    }
+
+    fn take_replies(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.replies);
+    }
+
+    fn drain_events(&mut self, out: &mut Vec<TermEvent>) {
+        if std::mem::take(&mut self.damaged) {
+            out.push(TermEvent::Damage);
+        }
+        if self.exited {
+            out.push(TermEvent::Bell);
+            self.exited = false;
+        }
+    }
+
+    fn tick(&mut self, _now: Instant) -> Option<Instant> {
+        None
+    }
+
+    fn on_child_exit(&mut self) {
+        self.exited = true;
+    }
+}
+
+#[derive(Debug)]
+enum Note {
+    Wakeup,
+    Events(Vec<TermEvent>),
+    Exit(Option<ExitStatus>),
+}
+
+struct Listener(Sender<Note>);
+
+impl PtyListener for Listener {
+    fn wakeup(&self) {
+        let _ = self.0.send(Note::Wakeup);
+    }
+
+    fn events(&self, events: Vec<TermEvent>) {
+        let _ = self.0.send(Note::Events(events));
+    }
+
+    fn child_exit(&self, status: Option<ExitStatus>) {
+        let _ = self.0.send(Note::Exit(status));
+    }
+}
+
+struct Running {
+    handler: Arc<FairMutex<Recorder>>,
+    sender: PtySender,
+    notes: Receiver<Note>,
+    thread: JoinHandle<()>,
+    child_pid: u32,
+    probe: pty::ForegroundProbe,
+}
+
+fn spawn_sh(script: &str, env: &[(&str, &str)]) -> Running {
+    let options = Options {
+        shell: Some(Shell::new(
+            "/bin/sh".into(),
+            vec!["-c".into(), script.into()],
+        )),
+        drain_on_exit: true,
+        env: env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<HashMap<_, _>>(),
+        ..Default::default()
+    };
+    let pty = pty::new(&options, SIZE).expect("spawn pty");
+    let child_pid = pty.child().id();
+    let probe = pty.foreground_probe().expect("probe");
+    let handler = Arc::new(FairMutex::new(Recorder::default()));
+    let (tx, notes) = mpsc::channel();
+    let (sender, thread) = io::spawn(pty, handler.clone(), Listener(tx), true).expect("spawn io");
+    Running {
+        handler,
+        sender,
+        notes,
+        thread,
+        child_pid,
+        probe,
+    }
+}
+
+impl Running {
+    /// 等子进程退出，返回退出状态和全部输出。
+    fn wait_exit(self) -> (Option<ExitStatus>, String) {
+        let (status, output, _) = self.wait_exit_with_notes();
+        (status, output)
+    }
+
+    /// 同上，另外返回退出之前收到的所有通知。
+    fn wait_exit_with_notes(self) -> (Option<ExitStatus>, String, Vec<Note>) {
+        let deadline = Instant::now() + TIMEOUT;
+        let mut notes = Vec::new();
+        let status = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self
+                .notes
+                .recv_timeout(left)
+                .expect("child did not exit in time")
+            {
+                Note::Exit(status) => break status,
+                note => notes.push(note),
+            }
+        };
+        self.thread.join().expect("io thread panicked");
+        let output = String::from_utf8_lossy(&self.handler.lock().output).into_owned();
+        (status, output, notes)
+    }
+}
+
+#[test]
+fn reads_output_and_reports_exit_code() {
+    let (status, output) = spawn_sh("printf hello; exit 3", &[]).wait_exit();
+    assert!(output.contains("hello"), "output: {output:?}");
+    assert_eq!(status.and_then(|s| s.code()), Some(3));
+}
+
+#[test]
+fn damage_becomes_wakeup_and_child_exit_reaches_core() {
+    let (_, _, notes) = spawn_sh("printf hi", &[]).wait_exit_with_notes();
+    assert!(
+        notes.iter().any(|n| matches!(n, Note::Wakeup)),
+        "notes: {notes:?}"
+    );
+    // Damage 只能变成 wakeup，不能混进事件列表。
+    let events: Vec<_> = notes
+        .iter()
+        .filter_map(|n| match n {
+            Note::Events(events) => Some(events),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(!events.contains(&&TermEvent::Damage), "events: {events:?}");
+    // on_child_exit 产生的事件要在 child_exit 通知之前送到。
+    assert!(events.contains(&&TermEvent::Bell), "events: {events:?}");
+}
+
+#[test]
+fn writes_input_from_main_thread() {
+    let run = spawn_sh(r#"read -r x; printf "in:%s" "$x""#, &[]);
+    run.sender
+        .send(PtyMsg::Input(b"hello\n".as_slice().into()))
+        .unwrap();
+    let (_, output) = run.wait_exit();
+    assert!(output.contains("in:hello"), "output: {output:?}");
+}
+
+#[test]
+fn handler_replies_are_written_back_to_pty() {
+    let (_, output) = spawn_sh(r#"printf PING; read -r x; printf "got:%s" "$x""#, &[]).wait_exit();
+    assert!(output.contains("got:pong"), "output: {output:?}");
+}
+
+#[test]
+fn resize_reaches_child() {
+    let run = spawn_sh("sleep 0.3; stty size", &[]);
+    let size = PtySize {
+        num_lines: 40,
+        num_cols: 100,
+        ..SIZE
+    };
+    run.sender.send(PtyMsg::Resize(size)).unwrap();
+    let (_, output) = run.wait_exit();
+    assert!(output.contains("40 100"), "output: {output:?}");
+}
+
+#[test]
+fn injects_kelp_env_and_not_alacritty_ids() {
+    let script =
+        r#"printf "%s|%s|%s" "$KELP_PANE_ID" "${ALACRITTY_WINDOW_ID-unset}" "${WINDOWID-unset}""#;
+    let (_, output) = spawn_sh(script, &[("KELP_PANE_ID", "pane-1")]).wait_exit();
+    // 如果测试本身跑在 alacritty 里，这两个变量会从父进程继承下来，那就只检查 KELP_PANE_ID。
+    if std::env::var_os("ALACRITTY_WINDOW_ID").is_none() && std::env::var_os("WINDOWID").is_none() {
+        assert!(output.contains("pane-1|unset|unset"), "output: {output:?}");
+    } else {
+        assert!(output.contains("pane-1|"), "output: {output:?}");
+    }
+}
+
+#[test]
+fn foreground_probe_sees_child_process_group() {
+    let run = spawn_sh("sleep 0.5", &[]);
+    // 子进程 setsid 之后自己就是进程组长。
+    assert_eq!(run.probe.pgid(), Some(run.child_pid as i32));
+    run.wait_exit();
+}
+
+#[test]
+fn shutdown_hangs_up_child_and_joins() {
+    let run = spawn_sh("sleep 30", &[]);
+    let started = Instant::now();
+    run.sender.send(PtyMsg::Shutdown).unwrap();
+    run.thread.join().expect("io thread panicked");
+    // drop Pty 时发了 SIGHUP，sleep 应该马上退出，而不是等 30 秒。
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        run.sender
+            .send(PtyMsg::Input(b"x".as_slice().into()))
+            .is_err()
+    );
+}

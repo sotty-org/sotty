@@ -1,0 +1,222 @@
+//! 端到端：alacritty 后端解析 ANSI → 快照 → 离屏渲染 → 读回像素。
+//! 设置 `KELP_SCREENSHOT_DIR` 时把画面存成 PNG，供人工看图。
+#![cfg(target_os = "macos")]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kelp_core::{
+    ClipboardPolicy, GridSize, Identity, Palette, RenderSnapshot, Rgb, SelectOp, SelectionKind,
+    TermConfig, TerminalCore, ViewPoint,
+};
+use kelp_render::{
+    CellMetrics, FontConfig, FrameOutcome, GpuContext, PaneView, RenderConfig, Renderer,
+};
+use kelp_term::alacritty::AlacrittyTerminal;
+
+const COLS: u16 = 64;
+const ROWS: u16 = 12;
+const PAD: f32 = 6.0;
+
+struct Scene {
+    term: AlacrittyTerminal,
+    snap: RenderSnapshot,
+    pane: PaneView,
+    renderer: Renderer,
+    m: CellMetrics,
+}
+
+fn scene() -> Scene {
+    let ctx = GpuContext::new().expect("GPU");
+    let cfg = RenderConfig {
+        font: FontConfig {
+            family: "Menlo".into(),
+            size_pt: 14.0,
+            language: Some("zh-Hans".into()),
+            thicken: false,
+        },
+        padding: PAD,
+        ..Default::default()
+    };
+    // 先用 1x1 建出来拿度量，再按网格算尺寸
+    let mut renderer = Renderer::new_offscreen(ctx, (1, 1), 2.0, cfg, Arc::new(|| {})).unwrap();
+    let m = renderer.cell_metrics();
+    let pad = (PAD * 2.0) as u32;
+    let size = (
+        COLS as u32 * m.cell_w as u32 + 2 * pad,
+        ROWS as u32 * m.cell_h as u32 + 2 * pad,
+    );
+    let grid = renderer.resize(size);
+    assert_eq!((grid.cols, grid.rows), (COLS, ROWS));
+    let term = AlacrittyTerminal::new(&TermConfig {
+        size: GridSize {
+            cols: COLS,
+            rows: ROWS,
+            cell_width_px: m.cell_w,
+            cell_height_px: m.cell_h,
+        },
+        scrollback_bytes: 1 << 20,
+        palette: Palette::xterm(),
+        identity: Identity {
+            name: "Kelp".into(),
+            version: "0.1.0".into(),
+        },
+        clipboard: ClipboardPolicy::default(),
+        sync_timeout: Duration::from_millis(150),
+    });
+    Scene {
+        term,
+        snap: RenderSnapshot::default(),
+        pane: PaneView::default(),
+        renderer,
+        m,
+    }
+}
+
+impl Scene {
+    fn feed(&mut self, s: &str) {
+        self.term.advance(s.as_bytes(), Instant::now());
+    }
+
+    /// 渲染直到字形全部画好，返回最后一帧读回的像素
+    fn frame(&mut self) -> (u32, Vec<u8>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.term.snapshot(&mut self.snap);
+            match self.renderer.render(&mut self.pane, &mut self.snap) {
+                FrameOutcome::Presented(_) => break,
+                FrameOutcome::NeedsRedraw(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                other => panic!("渲染没有完成: {other:?}"),
+            }
+        }
+        let (w, _h, px) = self.renderer.read_offscreen().unwrap();
+        (w, px)
+    }
+
+    /// cell 中心的像素
+    fn cell_px(&self, w: u32, px: &[u8], row: u16, col: u16) -> Rgb {
+        let pad = (PAD * 2.0) as u32;
+        let x = pad + col as u32 * self.m.cell_w as u32 + self.m.cell_w as u32 / 2;
+        let y = pad + row as u32 * self.m.cell_h as u32 + 2;
+        let i = ((y * w + x) * 4) as usize;
+        Rgb::new(px[i], px[i + 1], px[i + 2])
+    }
+
+    /// 一格里和背景色不同的像素数
+    fn ink(&self, w: u32, px: &[u8], row: u16, col: u16, bg: Rgb) -> usize {
+        let pad = (PAD * 2.0) as u32;
+        let (x0, y0) = (
+            pad + col as u32 * self.m.cell_w as u32,
+            pad + row as u32 * self.m.cell_h as u32,
+        );
+        let mut n = 0;
+        for y in y0..y0 + self.m.cell_h as u32 {
+            for x in x0..x0 + self.m.cell_w as u32 {
+                let i = ((y * w + x) * 4) as usize;
+                if Rgb::new(px[i], px[i + 1], px[i + 2]) != bg {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+}
+
+fn save(name: &str, w: u32, px: &[u8]) {
+    let Some(dir) = std::env::var_os("KELP_SCREENSHOT_DIR") else {
+        return;
+    };
+    let path = std::path::Path::new(&dir).join(name);
+    let file = std::fs::File::create(&path).unwrap();
+    let h = px.len() as u32 / 4 / w;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(px).unwrap();
+    eprintln!("截图: {}", path.display());
+}
+
+const SHOWCASE: &str = concat!(
+    " ASCII: The quick brown fox 0123456789 {}[]()<>=>\r\n",
+    " \x1b[1m粗体 Bold\x1b[0m \x1b[3m斜体 Italic\x1b[0m \x1b[2mDim\x1b[0m \x1b[7m反显\x1b[0m \x1b[4m下划线\x1b[0m \x1b[9mstrike\x1b[0m\r\n",
+    " \x1b[31mred\x1b[32mgreen\x1b[34mblue\x1b[0m \x1b[41m  \x1b[42m  \x1b[44m  \x1b[0m \x1b[38;2;255;128;0mtruecolor\x1b[0m\r\n",
+    " 中文：终端里的宽字符正好占两格。|中|文|对|齐|\r\n",
+    "       |ab|cd|ef|gh|\r\n",
+    " Emoji: 😀 🚀 🦀 👨\u{200d}👩\u{200d}👧 e\u{301}\r\n",
+    " ┌──────┬──────┐ █▓▒░ ⣿\r\n",
+    " $ ",
+);
+
+#[test]
+fn renders_showcase() {
+    let mut s = scene();
+    s.feed(SHOWCASE);
+    let (w, px) = s.frame();
+    save("showcase.png", w, &px);
+    let p = Palette::xterm();
+
+    // 留白和空格子是默认背景
+    assert_eq!(Rgb::new(px[0], px[1], px[2]), p.bg);
+    assert_eq!(s.cell_px(w, &px, 10, 50), p.bg);
+    // 第 2 行（从 0 数）"  " 用红、绿、蓝背景
+    let row2 = " redgreenblue ";
+    let col = row2.len() as u16;
+    assert_eq!(s.cell_px(w, &px, 2, col), p.indexed[1]);
+    assert_eq!(s.cell_px(w, &px, 2, col + 2), p.indexed[2]);
+    assert_eq!(s.cell_px(w, &px, 2, col + 4), p.indexed[4]);
+    // 文字有墨迹：A、中、emoji
+    assert!(s.ink(w, &px, 0, 1, p.bg) > 20, "ASCII 没画出来");
+    assert!(
+        s.ink(w, &px, 3, 1, p.bg) + s.ink(w, &px, 3, 2, p.bg) > 40,
+        "中文没画出来"
+    );
+    assert!(
+        s.ink(w, &px, 5, 8, p.bg) + s.ink(w, &px, 5, 9, p.bg) > 40,
+        "emoji 没画出来"
+    );
+    // 光标是 block，在最后一行 "$ " 之后，背景是光标色（默认前景色）
+    let cursor = s.snap.cursor.point;
+    assert_eq!(s.cell_px(w, &px, cursor.row, cursor.col), p.fg);
+}
+
+#[test]
+fn incremental_frames_rebuild_only_damaged_rows() {
+    let mut s = scene();
+    s.feed("hello\r\nworld");
+    s.frame();
+    s.feed("!");
+    s.term.snapshot(&mut s.snap);
+    let stats = match s.renderer.render(&mut s.pane, &mut s.snap) {
+        FrameOutcome::Presented(st) | FrameOutcome::NeedsRedraw(st) => st,
+        other => panic!("{other:?}"),
+    };
+    assert!(!stats.full);
+    assert_eq!(stats.rows_rebuilt, 1, "只有光标所在的第 1 行变了");
+    assert!(s.snap.damage.is_empty(), "render 之后 damage 应当被清掉");
+}
+
+#[test]
+fn selection_and_unfocused_cursor() {
+    let mut s = scene();
+    s.feed("select me");
+    s.term.select(SelectOp::Start {
+        point: ViewPoint { row: 0, col: 0 },
+        kind: SelectionKind::Char,
+    });
+    s.term.select(SelectOp::Update {
+        point: ViewPoint { row: 0, col: 5 },
+    });
+    s.renderer.set_focused(false);
+    let (w, px) = s.frame();
+    save("selection.png", w, &px);
+    let p = Palette::xterm();
+    // 没设选区颜色时选区反显：背景变成前景色
+    assert_eq!(s.cell_px(w, &px, 0, 2), p.fg);
+    assert_eq!(s.cell_px(w, &px, 0, 7), p.bg);
+    // 失焦时光标是空心框：格子中心仍是背景色，但有边框
+    let c = s.snap.cursor.point;
+    assert_eq!(s.cell_px(w, &px, c.row, c.col), p.bg);
+    assert!(s.ink(w, &px, c.row, c.col, p.bg) > 0);
+}

@@ -1,14 +1,16 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Kelp 的 GPU 渲染层：从内核快照到屏幕像素。设计见 `docs/design/kelp-render.md`。
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod atlas;
+pub mod font;
+pub mod glyph;
+mod gpu;
+mod grid;
+#[cfg(target_os = "macos")]
+mod renderer;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use font::{CellMetrics, FontConfig};
+pub use glyph::{GlyphConfig, Waker};
+pub use gpu::GpuContext;
+pub use grid::{PaneStats, PaneView};
+#[cfg(target_os = "macos")]
+pub use renderer::{FrameOutcome, PlatformFonts, RenderConfig, Renderer, SkipReason};
