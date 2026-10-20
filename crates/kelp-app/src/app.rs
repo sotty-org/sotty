@@ -41,7 +41,7 @@ use crate::config::{self, Config, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
-use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
+use crate::pane::{Foreground, Pane, SharedCore, SpawnOptions, WakeupGate};
 use crate::probe;
 use crate::reload;
 use crate::status;
@@ -563,6 +563,7 @@ impl App {
         let cwd = cwd.or_else(|| {
             let source = cwd_source(after, previous).and_then(|id| self.panes.get(&id));
             new_tab_cwd(
+                source.map_or(Foreground::Shell, Pane::foreground_cwd),
                 source.and_then(Pane::cwd),
                 source.and_then(Pane::shell_cwd),
                 std::env::var_os("HOME").map(std::path::PathBuf::from),
@@ -1609,10 +1610,8 @@ impl App {
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
         if let Some(pane) = pane.as_deref_mut() {
-            let cursor = pane.snapshot.cursor;
-            pane.view
-                .set_cursor_blink_on(self.blink.on(cursor.blinking && cursor.visible, now));
-            pane.draw(&mut frame, w.chrome.grid);
+            let blink = &self.blink;
+            pane.draw(&mut frame, w.chrome.grid, |b| blink.on(b, now));
         }
         // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
         let scrollbar = pane.as_deref().and_then(|pane| {
@@ -2815,16 +2814,12 @@ impl ApplicationHandler<UserEvent> for App {
         if self.blink_wake_at.is_some_and(|t| t <= now) {
             self.redraw();
         }
-        let blinking = self
-            .active_pane()
-            .is_some_and(|p| p.snapshot.cursor.blinking && p.snapshot.cursor.visible);
-        // GPU 设备丢了就不再画，光标闪烁也不必定时醒来。
-        let gpu_lost = self.window.as_ref().is_some_and(|w| w.gpu.lost());
-        self.blink_wake_at = if gpu_lost {
-            None
-        } else {
-            self.blink.next_change(blinking, now)
-        };
+        let blinking = self.active_pane().is_some_and(Pane::cursor_blinks);
+        let paused = self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.occluded || w.gpu.lost());
+        self.blink_wake_at = blink_wake(&self.blink, blinking, paused, now);
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
         if self.reload_debounce.take_due(now) {
             self.reload_config(false);
@@ -3191,65 +3186,42 @@ fn cwd_source(after: Option<TabId>, active: Option<TabId>) -> Option<TabId> {
     after.or(active)
 }
 
+/// 光标闪烁下一次要醒来的时刻。`paused`：窗口被遮挡（看不见，也不画）或者 GPU 设备丢了
+/// （不再画）时不定时醒来；重新可见时那一帧会按当时的相位画，之后接着排。
+fn blink_wake(
+    blink: &crate::blink::Blink,
+    blinking: bool,
+    paused: bool,
+    now: Instant,
+) -> Option<Instant> {
+    if paused {
+        return None;
+    }
+    blink.next_change(blinking, now)
+}
+
 /// 新 tab（⌘T、New tab、Duplicate tab）的工作目录，按顺序取第一个还存在的目录：
-/// 1. 来源 tab 用 OSC 7 报告的目录；
-/// 2. 来源 tab 的 shell 进程此刻的工作目录（默认的 zsh 不发 OSC 7）；
-/// 3. 主目录。
+/// 1. 来源 tab 的前台在跑别的程序（vim、claude）时，那个程序此刻的目录；
+/// 2. 来源 tab 用 OSC 7 报告的目录，只认本机的（[`Pane::cwd`]：ssh 里报告的远端路径本机
+///    碰巧也有时不能用）。前台是 shell 时从这一步开始；
+/// 3. 来源 tab 的 shell 进程此刻的工作目录（没装 shell integration 的 shell 不发 OSC 7）；
+/// 4. 主目录。第一个 tab 没有来源，直接用它。
 ///
 /// 都没有时是 None（继承 Kelp 进程的）。
 fn new_tab_cwd(
+    foreground: Foreground,
     reported: Option<std::path::PathBuf>,
     shell: Option<std::path::PathBuf>,
     home: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
-    [reported, shell, home]
+    let program = match foreground {
+        Foreground::Shell => None,
+        Foreground::Program { cwd } => cwd,
+    };
+    [program, reported, shell, home]
         .into_iter()
         .flatten()
         .find(|p| p.is_dir())
-}
-
-/// OSC 7 报告的 host 是不是本机：没有 host、空、`localhost` 都算；否则和本机主机名比，
-/// 不分大小写，有没有 `.local` 后缀算同一台（mac 和 mac.local）。不是本机（ssh 里的会话）
-/// 时那个路径不能用，新 tab 跳过 OSC 7。
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "kelp-core 的 cwd_host（kelp-52）进 main 后接上")
-)]
-fn osc7_is_local(host: Option<&str>, local: Option<&str>) -> bool {
-    let bare = |h: &str| {
-        let h = h.to_ascii_lowercase();
-        match h.strip_suffix(".local") {
-            Some(stem) => stem.to_owned(),
-            None => h,
-        }
-    };
-    match host {
-        None => true,
-        Some(h) if h.is_empty() || h.eq_ignore_ascii_case("localhost") => true,
-        Some(h) => local.is_some_and(|l| bare(h) == bare(l)),
-    }
-}
-
-/// 本机主机名（`gethostname`），只查一次。
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "kelp-core 的 cwd_host（kelp-52）进 main 后接上")
-)]
-fn local_hostname() -> Option<&'static str> {
-    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    NAME.get_or_init(|| {
-        let mut buf = [0u8; 256];
-        // SAFETY: buf 可写 buf.len() 字节；截断时不保证有 NUL，下面按找不到 NUL 当失败。
-        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
-            return None;
-        }
-        let len = buf.iter().position(|&b| b == 0)?;
-        std::str::from_utf8(&buf[..len])
-            .ok()
-            .filter(|n| !n.is_empty())
-            .map(str::to_owned)
-    })
-    .as_deref()
 }
 
 /// 模态确认框（kelp_platform::confirm）：Cancel 由 Esc 触发，回车不会确认。别的平台还没有
@@ -4081,6 +4053,16 @@ mod tests {
         assert!(!pending.applies(6, true, Some(a)), "stale sheet");
     }
 
+    /// 复查要求：窗口被遮挡、GPU 丢了时光标闪烁不定时唤醒。
+    #[test]
+    fn blinking_does_not_wake_a_paused_window() {
+        let now = Instant::now();
+        let blink = crate::blink::Blink::new(true, now);
+        assert!(blink_wake(&blink, true, false, now).is_some());
+        assert_eq!(blink_wake(&blink, true, true, now), None, "occluded");
+        assert_eq!(blink_wake(&blink, false, false, now), None, "steady");
+    }
+
     #[test]
     fn the_tab_menu_takes_the_directory_from_the_clicked_tab() {
         let mut tabs = TabList::default();
@@ -4097,51 +4079,58 @@ mod tests {
     }
 
     #[test]
-    fn new_tabs_open_in_the_reported_then_the_shell_then_the_home_directory() {
+    fn new_tabs_open_in_the_program_then_the_reported_then_the_shell_then_the_home_directory() {
+        let program = tempfile::tempdir().unwrap();
         let reported = tempfile::tempdir().unwrap();
         let shell = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let (r, s, h) = (
+        let (p, r, s, h) = (
+            Some(program.path().to_owned()),
             Some(reported.path().to_owned()),
             Some(shell.path().to_owned()),
             Some(home.path().to_owned()),
         );
         let gone = Some(reported.path().join("gone"));
-        assert_eq!(new_tab_cwd(r.clone(), s.clone(), h.clone()), r);
-        assert_eq!(new_tab_cwd(None, s.clone(), h.clone()), s, "no OSC 7");
+        let busy = |cwd: &Option<std::path::PathBuf>| Foreground::Program { cwd: cwd.clone() };
+        let idle = || Foreground::Shell;
+
+        // 前台是 shell：本机的 OSC 7 优先。
+        assert_eq!(new_tab_cwd(idle(), r.clone(), s.clone(), h.clone()), r);
+        // 前台是别的程序（vim、claude）：用它的目录。
+        assert_eq!(new_tab_cwd(busy(&p), r.clone(), s.clone(), h.clone()), p);
+        // 程序的目录读不到（sudo、组长已退出）或者已经删掉：退回本机的 OSC 7。
+        assert_eq!(new_tab_cwd(busy(&None), r.clone(), s.clone(), h.clone()), r);
+        assert_eq!(new_tab_cwd(busy(&gone), r.clone(), s.clone(), h.clone()), r);
+        // OSC 7 来自远端主机（Pane::cwd 已经滤成 None，见 pane 的测试）或者没发过：shell 的目录。
         assert_eq!(
-            new_tab_cwd(gone.clone(), s.clone(), h.clone()),
+            new_tab_cwd(idle(), None, s.clone(), h.clone()),
+            s,
+            "no OSC 7, or a remote one"
+        );
+        assert_eq!(
+            new_tab_cwd(busy(&None), None, s.clone(), h.clone()),
+            s,
+            "nothing above is readable"
+        );
+        assert_eq!(
+            new_tab_cwd(idle(), gone.clone(), s.clone(), h.clone()),
             s,
             "the reported directory is gone"
         );
-        assert_eq!(new_tab_cwd(None, None, h.clone()), h, "the shell is gone");
+        // 各级都读不到：主目录；连主目录都没有：None。
+        assert_eq!(new_tab_cwd(busy(&None), None, None, h.clone()), h);
         assert_eq!(
-            new_tab_cwd(gone.clone(), gone.clone(), h.clone()),
+            new_tab_cwd(busy(&gone), gone.clone(), gone.clone(), h.clone()),
             h,
-            "neither directory exists"
+            "no directory exists"
         );
         // 第一个 tab：没有来源 tab，直接用主目录。
-        assert_eq!(new_tab_cwd(None, None, h.clone()), h);
-        assert_eq!(new_tab_cwd(None, None, gone), None, "no home either");
-    }
-
-    #[test]
-    fn osc_7_hosts_are_local_only_when_they_name_this_machine() {
-        let mac = Some("Henrys-Mac.local");
-        for host in [None, Some(""), Some("localhost"), Some("LocalHost")] {
-            assert!(osc7_is_local(host, mac), "{host:?}");
-            assert!(osc7_is_local(host, None), "{host:?} without a hostname");
-        }
-        assert!(osc7_is_local(Some("Henrys-Mac.local"), mac));
-        assert!(osc7_is_local(Some("henrys-mac"), mac), "case and .local");
-        assert!(osc7_is_local(Some("HENRYS-MAC.LOCAL"), Some("henrys-mac")));
-        assert!(!osc7_is_local(Some("build-server"), mac), "ssh");
-        assert!(!osc7_is_local(Some("henrys-mac.example.com"), mac));
-        assert!(!osc7_is_local(Some("henrys-mac"), None), "unknown hostname");
-        // 本机主机名查得到，并且和自己比算本机。
-        let me = local_hostname();
-        assert!(me.is_some());
-        assert!(osc7_is_local(me, me));
+        assert_eq!(new_tab_cwd(idle(), None, None, h.clone()), h);
+        assert_eq!(
+            new_tab_cwd(idle(), None, None, gone),
+            None,
+            "no home either"
+        );
     }
 
     #[test]

@@ -198,7 +198,11 @@ impl Drop for ServerHandle {
 
 fn serve(stream: UnixStream, handler: &Handler, deadline: Instant) -> io::Result<()> {
     let mut writer = stream.try_clone()?;
-    let reader = DeadlineReader { stream, deadline };
+    let reader = DeadlineReader {
+        stream,
+        deadline,
+        set: UnixStream::set_read_timeout,
+    };
     let mut reader = BufReader::new(reader.take(MAX_MESSAGE_BYTES as u64));
     let mut line = Vec::new();
     loop {
@@ -235,13 +239,27 @@ fn serve(stream: UnixStream, handler: &Handler, deadline: Instant) -> io::Result
 struct DeadlineReader {
     stream: UnixStream,
     deadline: Instant,
+    /// 设读超时，就是 `UnixStream::set_read_timeout`；测试换成提前醒的。
+    set: fn(&UnixStream, Option<Duration>) -> io::Result<()>,
 }
 
 impl Read for DeadlineReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        set_timeout(&self.stream, self.deadline, UnixStream::set_read_timeout)?;
-        self.stream.read(buf)
+        loop {
+            set_timeout(&self.stream, self.deadline, self.set)?;
+            match self.stream.read(buf) {
+                // 超时可能比截止时间早一点醒（Linux 的 SO_RCVTIMEO 按 jiffies 计，会早不到一个
+                // tick）：没到截止时间就接着读，到了由 set_timeout 报 TimedOut。
+                Err(err) if is_timeout(&err) && Instant::now() < self.deadline => continue,
+                result => return result,
+            }
+        }
     }
+}
+
+/// 读写超时：macOS、Linux 上是 WouldBlock（EAGAIN），Windows 上是 TimedOut。
+fn is_timeout(err: &io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
 fn set_timeout(
@@ -256,6 +274,14 @@ fn set_timeout(
             "ipc connection deadline passed",
         ));
     }
+    // SO_RCVTIMEO 是 timeval，std 把不足 1 µs 的部分舍掉：向上取整到微秒，超时就不会比
+    // 截止时间早。
+    let left = Duration::from_micros(
+        left.as_nanos()
+            .div_ceil(1000)
+            .try_into()
+            .unwrap_or(u64::MAX),
+    );
     // macOS 上对端已经关闭的 socket 调 setsockopt 会返回 EINVAL，缓冲区里的数据照样能读完，
     // 所以这里的错误不能让连接作废。
     let _ = set(stream, Some(left));
@@ -488,6 +514,26 @@ fn point_link_at(link: &Path, target: &Path, pid: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 复查要求：读超时比截止时间早醒（Linux 按 jiffies 计）时不能提前切断连接。这里的
+    /// 读超时每次最多 20 ms，远早于 300 ms 的截止时间：读要一直等到截止时间才以超时结束。
+    #[test]
+    fn an_early_read_timeout_does_not_end_the_connection_before_the_deadline() {
+        fn early(stream: &UnixStream, t: Option<Duration>) -> io::Result<()> {
+            stream.set_read_timeout(t.map(|t| t.min(Duration::from_millis(20))))
+        }
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(300);
+        let mut reader = DeadlineReader {
+            stream,
+            deadline,
+            set: early,
+        };
+        let err = reader.read(&mut [0u8; 8]).unwrap_err();
+        assert!(is_timeout(&err), "{err}");
+        assert!(Instant::now() >= deadline, "{:?}", started.elapsed());
+    }
 
     #[test]
     fn backoff_grows_to_a_cap_and_resets() {

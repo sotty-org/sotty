@@ -188,11 +188,14 @@ fn slow_client_does_not_block_other_reports() {
 /// 每 300 ms 发一个字节、20 s 才发完的客户端：每次读都很快有数据，按单次读计时的超时永远
 /// 触发不了。连接的总期限（从 accept 起算）要照样把它切掉：读到 EOF 的时刻远早于它发完。
 /// 上限放得宽（期限 + 10 s），只区分"到期切断"和"一直不切"，负载高时晚一点不算错。
+/// 计时从 connect 之前开始，一定早于服务端 accept，所以切断时一定已经过了整个期限，下限
+/// 不需要留余量。
 #[test]
 fn a_dripping_client_is_cut_off_by_the_total_deadline() {
     use std::io::Read;
     let tmp = tempfile::tempdir().unwrap();
     let (handle, _rx) = start(tmp.path());
+    let started = std::time::Instant::now();
     let mut reader = UnixStream::connect(handle.path()).unwrap();
     let mut writer = reader.try_clone().unwrap();
     let drip = std::thread::spawn(move || {
@@ -205,16 +208,12 @@ fn a_dripping_client_is_cut_off_by_the_total_deadline() {
     });
     let limit = kelp_ipc::CONNECTION_DEADLINE + Duration::from_secs(10);
     reader.set_read_timeout(Some(limit)).unwrap();
-    let started = std::time::Instant::now();
     let n = reader
         .read(&mut [0u8; 16])
         .expect("the server never cut the dripping connection off");
     assert_eq!(n, 0);
     let took = started.elapsed();
-    assert!(
-        took >= kelp_ipc::CONNECTION_DEADLINE - Duration::from_millis(200),
-        "{took:?}"
-    );
+    assert!(took >= kelp_ipc::CONNECTION_DEADLINE, "{took:?}");
     drop(reader);
     drip.join().unwrap();
 }
@@ -224,6 +223,8 @@ fn slow_client_is_cut_off_at_the_connection_deadline() {
     use std::io::Read;
     let tmp = tempfile::tempdir().unwrap();
     let (handle, _rx) = start(tmp.path());
+    // 和上一个测试一样，从 connect 之前计时，下限不留余量。
+    let started = std::time::Instant::now();
     let mut s = UnixStream::connect(handle.path()).unwrap();
     s.write_all(b"{").unwrap();
     // 读超时放得很宽：服务端一直不切，读就会超时报错；负载高时晚一点切不算错。
@@ -231,15 +232,11 @@ fn slow_client_is_cut_off_at_the_connection_deadline() {
         kelp_ipc::CONNECTION_DEADLINE + Duration::from_secs(10),
     ))
     .unwrap();
-    let started = std::time::Instant::now();
     // 服务端到点关掉连接，这边读到 EOF。
     let n = s.read(&mut [0u8; 16]).unwrap();
     assert_eq!(n, 0);
     let took = started.elapsed();
-    assert!(
-        took >= kelp_ipc::CONNECTION_DEADLINE - Duration::from_millis(200),
-        "{took:?}"
-    );
+    assert!(took >= kelp_ipc::CONNECTION_DEADLINE, "{took:?}");
 }
 
 #[test]

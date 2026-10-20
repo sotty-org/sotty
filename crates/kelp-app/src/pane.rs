@@ -194,6 +194,22 @@ impl Pane {
         Some(crate::closing::process_name(&procs, pgid).unwrap_or_else(|| "a program".to_owned()))
     }
 
+    /// 前台是谁，以及不是 shell 时那个程序（前台进程组的组长）此刻的工作目录：新 tab 从
+    /// vim、claude 里开时，用的是它们所在的目录。组长已经退出、是别的用户的进程（sudo）时
+    /// 读不到，`cwd` 是 None。
+    // 以后 kelp-core 暴露 OSC 133 的语义区，可以改用"是否在 C 和 D 之间"判断前台是不是 shell。
+    pub fn foreground_cwd(&self) -> Foreground {
+        if !self.is_running() {
+            return Foreground::Shell;
+        }
+        let cwd = self
+            .foreground_pgid()
+            .and_then(|g| u32::try_from(g).ok())
+            .and_then(kelp_agents::process::cwd)
+            .filter(|p| p.is_absolute());
+        Foreground::Program { cwd }
+    }
+
     pub fn core(&self) -> &SharedCore {
         &self.core
     }
@@ -480,12 +496,23 @@ impl Pane {
     }
 
     /// 程序用 OSC 7 报告的当前目录（kelp-vt 已经解码成绝对路径；不支持的后端没有）。
+    /// 子进程用 OSC 7 报告的工作目录。host 不是本机（ssh 里的会话）时是 None：那是远端的
+    /// 路径，本机就算有同名目录也不是它。
     pub fn cwd(&self) -> Option<PathBuf> {
-        self.core
-            .lock()
-            .cwd()
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
+        // 主机名第一次要调 gethostname，放在锁外。
+        let local = local_hostname();
+        let core = self.core.lock();
+        if !osc7_is_local(core.cwd_host(), local) {
+            return None;
+        }
+        core.cwd().map(PathBuf::from).filter(|p| p.is_absolute())
+    }
+
+    /// 光标该不该闪：程序要求闪烁并且光标可见。输入法组字（preedit）期间常亮，不跟着
+    /// 相位灭掉，免得组字时光标时有时无。
+    pub fn cursor_blinks(&self) -> bool {
+        let cursor = self.snapshot.cursor;
+        cursor.blinking && cursor.visible && !self.composing
     }
 
     /// shell 进程此刻的工作目录（新 tab 的第二选择：默认的 zsh 不发 OSC 7）。看的是 shell，
@@ -506,9 +533,23 @@ impl Pane {
     }
 
     /// 取快照（持锁只做这一件事），放锁后把这个 pane 画进 `frame` 里的 `rect`（逻辑像素）。
-    pub fn draw(&mut self, frame: &mut kelp_render::Frame<'_>, rect: kelp_render::ui::Rect) {
-        self.refresh_snapshot();
+    /// `blink_on` 收到 [`cursor_blinks`](Self::cursor_blinks)，返回这一帧光标亮不亮。
+    pub fn draw(
+        &mut self,
+        frame: &mut kelp_render::Frame<'_>,
+        rect: kelp_render::ui::Rect,
+        blink_on: impl FnOnce(bool) -> bool,
+    ) {
+        self.prepare_draw(blink_on);
         frame.pane(&mut self.view, &mut self.snapshot, rect);
+    }
+
+    /// 先刷新快照，再按这一帧的快照决定光标亮灭：反过来的话程序刚打开或关掉闪烁的那一帧
+    /// 会按上一帧的状态画。
+    fn prepare_draw(&mut self, blink_on: impl FnOnce(bool) -> bool) {
+        self.refresh_snapshot();
+        let on = blink_on(self.cursor_blinks());
+        self.view.set_cursor_blink_on(on);
     }
 
     fn encode(&self, f: impl FnOnce(&dyn TerminalCore, &mut Vec<u8>) -> bool) -> bool {
@@ -595,6 +636,51 @@ fn random_hex() -> String {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// OSC 7 报告的 host 是不是本机：没有 host、空、`localhost` 都算；否则和本机主机名比，
+/// 不分大小写，有没有 `.local` 后缀算同一台（mac 和 mac.local）。不是本机（ssh 里的会话）
+/// 时那个路径不能用，新 tab 跳过 OSC 7。
+fn osc7_is_local(host: Option<&str>, local: Option<&str>) -> bool {
+    let bare = |h: &str| {
+        let h = h.to_ascii_lowercase();
+        match h.strip_suffix(".local") {
+            Some(stem) => stem.to_owned(),
+            None => h,
+        }
+    };
+    match host {
+        None => true,
+        Some(h) if h.is_empty() || h.eq_ignore_ascii_case("localhost") => true,
+        Some(h) => local.is_some_and(|l| bare(h) == bare(l)),
+    }
+}
+
+/// 本机主机名（`gethostname`），只查一次。
+fn local_hostname() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let mut buf = [0u8; 256];
+        // SAFETY: buf 可写 buf.len() 字节；截断时不保证有 NUL，下面按找不到 NUL 当失败。
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&buf[..len])
+            .ok()
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+    })
+    .as_deref()
+}
+
+/// 新 tab 取目录时，来源 tab 的前台是谁（[`Pane::foreground_cwd`]）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Foreground {
+    /// shell 自己在前台（空闲，或者子进程已经退出）。
+    Shell,
+    /// 在跑别的程序；`cwd` 是它此刻的工作目录，读不到时是 None。
+    Program { cwd: Option<PathBuf> },
 }
 
 /// pane 里的 shell 进程。自定义 shell 时就是 PTY 的子进程；macOS 默认 shell 外面套着
@@ -1215,7 +1301,7 @@ mod tests {
         for _ in 0..200 {
             let rect = renderer.window_rect();
             let mut frame = renderer.begin_frame();
-            pane.draw(&mut frame, rect);
+            pane.draw(&mut frame, rect, |_| true);
             match frame.present() {
                 kelp_render::FrameOutcome::Presented(_) => {
                     presented = true;
@@ -1757,9 +1843,8 @@ mod tests {
         assert_eq!(run.pane.title, "mytab");
     }
 
-    /// Duplicate tab 用的目录：子进程用 OSC 7 报告的目录（kelp-vt 解码成路径）。
-    #[test]
-    fn cwd_comes_from_osc_7() {
+    /// 子进程最后报告的 OSC 7（`printf` 的格式串）经过 kelp-vt 之后，`Pane::cwd` 看到什么。
+    fn osc7_cwd(reports: &str) -> Option<PathBuf> {
         let config = crate::app::term_config(
             SIZE,
             Default::default(),
@@ -1773,15 +1858,38 @@ mod tests {
             wakeups: wtx,
             notes: ntx,
         };
-        let script = "printf '\\033]7;file://host/tmp/my%%20dir\\007'";
+        let script = format!("printf '{reports}'");
         let options = SpawnOptions {
-            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script])),
             ..Default::default()
         };
         let core = Box::new(kelp_vt::Terminal::new(config));
         let pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
         wait_exit(&notes);
-        assert_eq!(pane.cwd(), Some(PathBuf::from("/tmp/my dir")));
+        pane.cwd()
+    }
+
+    /// 新 tab 用的目录：子进程用 OSC 7 报告的目录（kelp-vt 解码成路径），只认本机的。
+    #[test]
+    fn cwd_comes_from_a_local_osc_7() {
+        let me = local_hostname().expect("hostname");
+        let dir = Some(PathBuf::from("/tmp/my dir"));
+        for host in ["", "localhost", me] {
+            let report = format!("\\033]7;file://{host}/tmp/my%%20dir\\007");
+            assert_eq!(osc7_cwd(&report), dir, "{host:?}");
+        }
+        // 复查要求：ssh 里的会话报告远端路径，本机碰巧也有 /tmp 也不能用。
+        assert_eq!(
+            osc7_cwd("\\033]7;file://build-server/tmp\\007"),
+            None,
+            "remote"
+        );
+        // 先本机、后远端：以最后一次为准，不留着之前本机的路径。
+        assert_eq!(
+            osc7_cwd("\\033]7;file:///tmp\\007\\033]7;file://build-server/var\\007"),
+            None,
+            "went remote"
+        );
     }
 
     /// 新 tab 的第二选择：shell 进程自己的工作目录。前台的子 shell cd 到 / 不影响，看的是
@@ -1801,6 +1909,102 @@ mod tests {
         assert_eq!(got.as_deref(), Some(want.as_path()));
     }
 
+    /// 复查要求：输入法组字期间光标常亮。
+    #[test]
+    fn the_cursor_stays_lit_while_composing() {
+        let mut run = spawn("sleep 1");
+        run.pane.snapshot.cursor.blinking = true;
+        run.pane.snapshot.cursor.visible = true;
+        assert!(run.pane.cursor_blinks());
+        run.pane.composing = true;
+        assert!(!run.pane.cursor_blinks(), "composing");
+        run.pane.composing = false;
+        run.pane.snapshot.cursor.visible = false;
+        assert!(!run.pane.cursor_blinks(), "hidden");
+    }
+
+    /// 复查要求：光标亮灭按这一帧的快照判断。程序用 DECSCUSR 打开闪烁之后，第一次画就要
+    /// 看到 blinking，不能按上一帧（还没闪）的快照。
+    #[test]
+    fn blinking_is_decided_on_the_fresh_snapshot() {
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, _notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let script = "printf '\\033[2 q'; sleep 0.3; printf '\\033[1 q'; sleep 30";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let core_blinks = |pane: &Pane| {
+            let mut snap = RenderSnapshot::default();
+            pane.core().lock().snapshot(&mut snap);
+            snap.cursor.blinking
+        };
+        // 先画一帧不闪的（DECSCUSR 2），再等内核收到 DECSCUSR 1，最多 10 s。
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        pane.prepare_draw(|_| true);
+        assert!(!pane.cursor_blinks(), "steady at first");
+        while !core_blinks(&pane) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "DECSCUSR 1 never arrived"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut seen = None;
+        pane.prepare_draw(|b| {
+            seen = Some(b);
+            true
+        });
+        assert_eq!(seen, Some(true));
+    }
+
+    /// 新 tab 取目录：前台是 shell 时报告 Shell；前台在跑别的程序时读它的目录（这里是子
+    /// shell cd 进去之后 exec 的 sleep，和 shell 自己的目录不同）。最多等 10 s。
+    #[test]
+    fn foreground_cwd_reads_the_program_in_the_foreground() {
+        let shell_dir = tempfile::tempdir().unwrap();
+        let program_dir = tempfile::tempdir().unwrap();
+        let (shell_dir, program_dir) = (
+            shell_dir.path().canonicalize().unwrap(),
+            program_dir.path().canonicalize().unwrap(),
+        );
+        let idle = spawn(&format!("set -m; cd '{}'; read x", shell_dir.display()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(idle.pane.foreground_cwd(), Foreground::Shell);
+
+        let busy = spawn(&format!(
+            "set -m; cd '{}'; (cd '{}' && exec sleep 30); true",
+            shell_dir.display(),
+            program_dir.display()
+        ));
+        let want = Foreground::Program {
+            cwd: Some(program_dir.clone()),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut last = busy.pane.foreground_cwd();
+        while last != want {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program's directory never showed up (last seen: {last:?})"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            last = busy.pane.foreground_cwd();
+        }
+    }
+
     #[test]
     fn the_shell_is_the_child_or_the_child_of_login() {
         assert_eq!(shell_pid(100, false, |_| unreachable!()), Some(100));
@@ -1813,6 +2017,25 @@ mod tests {
         );
         // login 还没生出 shell，或者已经退出。
         assert_eq!(shell_pid(100, true, |_| Vec::new()), None);
+    }
+
+    #[test]
+    fn osc_7_hosts_are_local_only_when_they_name_this_machine() {
+        let mac = Some("Henrys-Mac.local");
+        for host in [None, Some(""), Some("localhost"), Some("LocalHost")] {
+            assert!(osc7_is_local(host, mac), "{host:?}");
+            assert!(osc7_is_local(host, None), "{host:?} without a hostname");
+        }
+        assert!(osc7_is_local(Some("Henrys-Mac.local"), mac));
+        assert!(osc7_is_local(Some("henrys-mac"), mac), "case and .local");
+        assert!(osc7_is_local(Some("HENRYS-MAC.LOCAL"), Some("henrys-mac")));
+        assert!(!osc7_is_local(Some("build-server"), mac), "ssh");
+        assert!(!osc7_is_local(Some("henrys-mac.example.com"), mac));
+        assert!(!osc7_is_local(Some("henrys-mac"), None), "unknown hostname");
+        // 本机主机名查得到，并且和自己比算本机。
+        let me = local_hostname();
+        assert!(me.is_some());
+        assert!(osc7_is_local(me, me));
     }
 
     #[test]
