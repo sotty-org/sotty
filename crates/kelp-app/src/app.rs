@@ -3200,68 +3200,21 @@ fn blink_wake(
 }
 
 /// 新 tab（⌘T、New tab、Duplicate tab）的工作目录，按顺序取第一个还存在的目录：
-/// 1. 来源 tab 的 shell 进程此刻的工作目录；
-/// 2. 来源 tab 用 OSC 7 报告的目录（shell 的目录读不到时）；
+/// 1. 来源 tab 用 OSC 7 报告的目录，只认本机的（[`Pane::cwd`]：ssh 里报告的远端路径本机
+///    碰巧也有时不能用）；
+/// 2. 来源 tab 的 shell 进程此刻的工作目录（默认的 zsh 不发 OSC 7）；
 /// 3. 主目录。
 ///
 /// 都没有时是 None（继承 Kelp 进程的）。
-///
-/// 暂时把 shell 的目录排在 OSC 7 前面：现在看不到 OSC 7 的 host，ssh 里报告的远端路径要是
-/// 本机碰巧也有（/tmp、/var/log），新 tab 会悄悄开在那里。kelp-core 的 cwd_host 进 main
-/// 后，改回"本机的 OSC 7 → shell 的目录 → 主目录"（[`osc7_is_local`]）。
 fn new_tab_cwd(
     reported: Option<std::path::PathBuf>,
     shell: Option<std::path::PathBuf>,
     home: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
-    [shell, reported, home]
+    [reported, shell, home]
         .into_iter()
         .flatten()
         .find(|p| p.is_dir())
-}
-
-/// OSC 7 报告的 host 是不是本机：没有 host、空、`localhost` 都算；否则和本机主机名比，
-/// 不分大小写，有没有 `.local` 后缀算同一台（mac 和 mac.local）。不是本机（ssh 里的会话）
-/// 时那个路径不能用，新 tab 跳过 OSC 7。
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "kelp-core 的 cwd_host（kelp-52）进 main 后接上")
-)]
-fn osc7_is_local(host: Option<&str>, local: Option<&str>) -> bool {
-    let bare = |h: &str| {
-        let h = h.to_ascii_lowercase();
-        match h.strip_suffix(".local") {
-            Some(stem) => stem.to_owned(),
-            None => h,
-        }
-    };
-    match host {
-        None => true,
-        Some(h) if h.is_empty() || h.eq_ignore_ascii_case("localhost") => true,
-        Some(h) => local.is_some_and(|l| bare(h) == bare(l)),
-    }
-}
-
-/// 本机主机名（`gethostname`），只查一次。
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "kelp-core 的 cwd_host（kelp-52）进 main 后接上")
-)]
-fn local_hostname() -> Option<&'static str> {
-    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    NAME.get_or_init(|| {
-        let mut buf = [0u8; 256];
-        // SAFETY: buf 可写 buf.len() 字节；截断时不保证有 NUL，下面按找不到 NUL 当失败。
-        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
-            return None;
-        }
-        let len = buf.iter().position(|&b| b == 0)?;
-        std::str::from_utf8(&buf[..len])
-            .ok()
-            .filter(|n| !n.is_empty())
-            .map(str::to_owned)
-    })
-    .as_deref()
 }
 
 /// 模态确认框（kelp_platform::confirm）：Cancel 由 Esc 触发，回车不会确认。别的平台还没有
@@ -4119,7 +4072,7 @@ mod tests {
     }
 
     #[test]
-    fn new_tabs_open_in_the_shell_then_the_reported_then_the_home_directory() {
+    fn new_tabs_open_in_the_reported_then_the_shell_then_the_home_directory() {
         let reported = tempfile::tempdir().unwrap();
         let shell = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -4129,18 +4082,22 @@ mod tests {
             Some(home.path().to_owned()),
         );
         let gone = Some(reported.path().join("gone"));
-        // 复查要求：ssh 里报告的远端路径本机碰巧也有时不能用它，shell 的目录优先。
-        assert_eq!(new_tab_cwd(r.clone(), s.clone(), h.clone()), s);
-        assert_eq!(new_tab_cwd(None, s.clone(), h.clone()), s, "no OSC 7");
+        // 本机的 OSC 7 优先（远端的在 Pane::cwd 里就是 None，见 pane 的测试）。
+        assert_eq!(new_tab_cwd(r.clone(), s.clone(), h.clone()), r);
+        assert_eq!(
+            new_tab_cwd(None, s.clone(), h.clone()),
+            s,
+            "no OSC 7, or a remote one"
+        );
+        assert_eq!(
+            new_tab_cwd(gone.clone(), s.clone(), h.clone()),
+            s,
+            "the reported directory is gone"
+        );
         assert_eq!(
             new_tab_cwd(r.clone(), None, h.clone()),
             r,
             "the shell's directory is unreadable"
-        );
-        assert_eq!(
-            new_tab_cwd(r.clone(), gone.clone(), h.clone()),
-            r,
-            "the shell's directory is gone"
         );
         assert_eq!(new_tab_cwd(None, None, h.clone()), h, "the shell is gone");
         assert_eq!(
@@ -4151,25 +4108,6 @@ mod tests {
         // 第一个 tab：没有来源 tab，直接用主目录。
         assert_eq!(new_tab_cwd(None, None, h.clone()), h);
         assert_eq!(new_tab_cwd(None, None, gone), None, "no home either");
-    }
-
-    #[test]
-    fn osc_7_hosts_are_local_only_when_they_name_this_machine() {
-        let mac = Some("Henrys-Mac.local");
-        for host in [None, Some(""), Some("localhost"), Some("LocalHost")] {
-            assert!(osc7_is_local(host, mac), "{host:?}");
-            assert!(osc7_is_local(host, None), "{host:?} without a hostname");
-        }
-        assert!(osc7_is_local(Some("Henrys-Mac.local"), mac));
-        assert!(osc7_is_local(Some("henrys-mac"), mac), "case and .local");
-        assert!(osc7_is_local(Some("HENRYS-MAC.LOCAL"), Some("henrys-mac")));
-        assert!(!osc7_is_local(Some("build-server"), mac), "ssh");
-        assert!(!osc7_is_local(Some("henrys-mac.example.com"), mac));
-        assert!(!osc7_is_local(Some("henrys-mac"), None), "unknown hostname");
-        // 本机主机名查得到，并且和自己比算本机。
-        let me = local_hostname();
-        assert!(me.is_some());
-        assert!(osc7_is_local(me, me));
     }
 
     #[test]

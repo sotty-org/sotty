@@ -480,12 +480,16 @@ impl Pane {
     }
 
     /// 程序用 OSC 7 报告的当前目录（kelp-vt 已经解码成绝对路径；不支持的后端没有）。
+    /// 子进程用 OSC 7 报告的工作目录。host 不是本机（ssh 里的会话）时是 None：那是远端的
+    /// 路径，本机就算有同名目录也不是它。
     pub fn cwd(&self) -> Option<PathBuf> {
-        self.core
-            .lock()
-            .cwd()
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
+        // 主机名第一次要调 gethostname，放在锁外。
+        let local = local_hostname();
+        let core = self.core.lock();
+        if !osc7_is_local(core.cwd_host(), local) {
+            return None;
+        }
+        core.cwd().map(PathBuf::from).filter(|p| p.is_absolute())
     }
 
     /// 光标该不该闪：程序要求闪烁并且光标可见。输入法组字（preedit）期间常亮，不跟着
@@ -616,6 +620,42 @@ fn random_hex() -> String {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// OSC 7 报告的 host 是不是本机：没有 host、空、`localhost` 都算；否则和本机主机名比，
+/// 不分大小写，有没有 `.local` 后缀算同一台（mac 和 mac.local）。不是本机（ssh 里的会话）
+/// 时那个路径不能用，新 tab 跳过 OSC 7。
+fn osc7_is_local(host: Option<&str>, local: Option<&str>) -> bool {
+    let bare = |h: &str| {
+        let h = h.to_ascii_lowercase();
+        match h.strip_suffix(".local") {
+            Some(stem) => stem.to_owned(),
+            None => h,
+        }
+    };
+    match host {
+        None => true,
+        Some(h) if h.is_empty() || h.eq_ignore_ascii_case("localhost") => true,
+        Some(h) => local.is_some_and(|l| bare(h) == bare(l)),
+    }
+}
+
+/// 本机主机名（`gethostname`），只查一次。
+fn local_hostname() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let mut buf = [0u8; 256];
+        // SAFETY: buf 可写 buf.len() 字节；截断时不保证有 NUL，下面按找不到 NUL 当失败。
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&buf[..len])
+            .ok()
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+    })
+    .as_deref()
 }
 
 /// pane 里的 shell 进程。自定义 shell 时就是 PTY 的子进程；macOS 默认 shell 外面套着
@@ -1778,9 +1818,8 @@ mod tests {
         assert_eq!(run.pane.title, "mytab");
     }
 
-    /// Duplicate tab 用的目录：子进程用 OSC 7 报告的目录（kelp-vt 解码成路径）。
-    #[test]
-    fn cwd_comes_from_osc_7() {
+    /// 子进程最后报告的 OSC 7（`printf` 的格式串）经过 kelp-vt 之后，`Pane::cwd` 看到什么。
+    fn osc7_cwd(reports: &str) -> Option<PathBuf> {
         let config = crate::app::term_config(
             SIZE,
             Default::default(),
@@ -1794,15 +1833,38 @@ mod tests {
             wakeups: wtx,
             notes: ntx,
         };
-        let script = "printf '\\033]7;file://host/tmp/my%%20dir\\007'";
+        let script = format!("printf '{reports}'");
         let options = SpawnOptions {
-            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script])),
             ..Default::default()
         };
         let core = Box::new(kelp_vt::Terminal::new(config));
         let pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
         wait_exit(&notes);
-        assert_eq!(pane.cwd(), Some(PathBuf::from("/tmp/my dir")));
+        pane.cwd()
+    }
+
+    /// 新 tab 用的目录：子进程用 OSC 7 报告的目录（kelp-vt 解码成路径），只认本机的。
+    #[test]
+    fn cwd_comes_from_a_local_osc_7() {
+        let me = local_hostname().expect("hostname");
+        let dir = Some(PathBuf::from("/tmp/my dir"));
+        for host in ["", "localhost", me] {
+            let report = format!("\\033]7;file://{host}/tmp/my%%20dir\\007");
+            assert_eq!(osc7_cwd(&report), dir, "{host:?}");
+        }
+        // 复查要求：ssh 里的会话报告远端路径，本机碰巧也有 /tmp 也不能用。
+        assert_eq!(
+            osc7_cwd("\\033]7;file://build-server/tmp\\007"),
+            None,
+            "remote"
+        );
+        // 先本机、后远端：以最后一次为准，不留着之前本机的路径。
+        assert_eq!(
+            osc7_cwd("\\033]7;file:///tmp\\007\\033]7;file://build-server/var\\007"),
+            None,
+            "went remote"
+        );
     }
 
     /// 新 tab 的第二选择：shell 进程自己的工作目录。前台的子 shell cd 到 / 不影响，看的是
@@ -1896,6 +1958,25 @@ mod tests {
         );
         // login 还没生出 shell，或者已经退出。
         assert_eq!(shell_pid(100, true, |_| Vec::new()), None);
+    }
+
+    #[test]
+    fn osc_7_hosts_are_local_only_when_they_name_this_machine() {
+        let mac = Some("Henrys-Mac.local");
+        for host in [None, Some(""), Some("localhost"), Some("LocalHost")] {
+            assert!(osc7_is_local(host, mac), "{host:?}");
+            assert!(osc7_is_local(host, None), "{host:?} without a hostname");
+        }
+        assert!(osc7_is_local(Some("Henrys-Mac.local"), mac));
+        assert!(osc7_is_local(Some("henrys-mac"), mac), "case and .local");
+        assert!(osc7_is_local(Some("HENRYS-MAC.LOCAL"), Some("henrys-mac")));
+        assert!(!osc7_is_local(Some("build-server"), mac), "ssh");
+        assert!(!osc7_is_local(Some("henrys-mac.example.com"), mac));
+        assert!(!osc7_is_local(Some("henrys-mac"), None), "unknown hostname");
+        // 本机主机名查得到，并且和自己比算本机。
+        let me = local_hostname();
+        assert!(me.is_some());
+        assert!(osc7_is_local(me, me));
     }
 
     #[test]
