@@ -166,7 +166,9 @@ fn a_hook_that_never_closes_stdin_does_not_hang_kelp() {
             break status;
         }
         if Instant::now() >= deadline {
+            // kill 之后 wait，不留僵尸进程。
             let _ = child.kill();
+            let _ = child.wait();
             panic!("kelp waited on an open stdin for 30 s");
         }
         std::thread::sleep(Duration::from_millis(20));
