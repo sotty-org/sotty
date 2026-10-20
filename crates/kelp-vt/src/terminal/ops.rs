@@ -73,8 +73,9 @@ impl State {
                     self.screen_mut().cursor.pending_wrap = false;
                 }
             }
-            let pen = self.screen_mut().pen_id();
             let screen = self.screen_mut();
+            let tmpl = screen.template();
+            let link = screen.cursor.link;
             let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
             let n = bytes.len().min(cols - x);
             let mut r = screen.row_mut(y);
@@ -85,13 +86,16 @@ impl State {
             if x + n < cols && r.cells[x + n].wide() == Wide::SpacerTail {
                 r.set(x + n, Cell::BLANK);
             }
-            if r.row.flags.contains(RowFlags::GRAPHEME) {
+            if r.has_side() || link.is_some() {
                 for (k, &b) in bytes[..n].iter().enumerate() {
-                    r.set(x + k, Cell::new(b as char, Wide::Narrow, pen));
+                    r.set(x + k, tmpl.with_char(b as char, Wide::Narrow));
+                    if let Some(id) = link {
+                        r.set_link(x + k, id);
+                    }
                 }
             } else {
                 for (cell, &b) in r.cells[x..x + n].iter_mut().zip(&bytes[..n]) {
-                    *cell = Cell::new(b as char, Wide::Narrow, pen);
+                    *cell = tmpl.with_char(b as char, Wide::Narrow);
                 }
                 r.extend_len(x + n);
             }
@@ -134,22 +138,16 @@ impl State {
                     self.screen_mut().cursor.pending_wrap = false;
                 }
             }
-            let pen = self.screen_mut().pen_id();
             let screen = self.screen_mut();
+            let tmpl = screen.template();
+            let link = screen.cursor.link;
             let y = screen.cursor.y;
             let mut x = screen.cursor.x as usize;
             let mut pending = false;
             let (mut c, mut w) = (first, w);
             let mut r = screen.row_mut(y);
             next = loop {
-                clear_wide_at(&mut r, x);
-                if w == 2 {
-                    clear_wide_at(&mut r, x + 1);
-                    r.set(x, Cell::new(c, Wide::Wide, pen));
-                    r.set(x + 1, Cell::new('\0', Wide::SpacerTail, pen));
-                } else {
-                    r.set(x, Cell::new(c, Wide::Narrow, pen));
-                }
+                write_char(&mut r, x, c, w, tmpl, link);
                 x += w;
                 if x >= cols {
                     x = cols - 1;
@@ -213,18 +211,12 @@ impl State {
             r.set(cols - 1, cell_with_wide(Cell::BLANK, Wide::SpacerHead));
             self.wrap();
         }
-        let pen = self.screen_mut().pen_id();
         let screen = self.screen_mut();
+        let tmpl = screen.template();
+        let link = screen.cursor.link;
         let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
         let mut r = screen.row_mut(y);
-        clear_wide_at(&mut r, x);
-        if width == 2 {
-            clear_wide_at(&mut r, x + 1);
-            r.set(x, Cell::new(c, Wide::Wide, pen));
-            r.set(x + 1, Cell::new('\0', Wide::SpacerTail, pen));
-        } else {
-            r.set(x, Cell::new(c, Wide::Narrow, pen));
-        }
+        write_char(&mut r, x, c, width, tmpl, link);
         let screen = self.screen_mut();
         if x + width >= cols {
             screen.cursor.x = (cols - 1) as u16;
@@ -661,6 +653,26 @@ impl State {
         screen.cursor.x = 0;
         screen.cursor.y = 0;
         screen.cursor.pending_wrap = false;
+    }
+}
+
+/// 在 `x` 写一个宽度为 1 或 2 的字符（会处理被盖掉一半的宽字符），挂上超链接。
+#[inline]
+fn write_char(r: &mut RowMut<'_>, x: usize, c: char, width: usize, tmpl: Cell, link: Option<u32>) {
+    clear_wide_at(r, x);
+    if width == 2 {
+        clear_wide_at(r, x + 1);
+        r.set(x, tmpl.with_char(c, Wide::Wide));
+        r.set(x + 1, tmpl.with_char('\0', Wide::SpacerTail));
+        if let Some(id) = link {
+            r.set_link(x, id);
+            r.set_link(x + 1, id);
+        }
+    } else {
+        r.set(x, tmpl.with_char(c, Wide::Narrow));
+        if let Some(id) = link {
+            r.set_link(x, id);
+        }
     }
 }
 

@@ -167,6 +167,10 @@ impl PageList {
         }
     }
 
+    pub(crate) fn for_each_page(&self, mut f: impl FnMut(&Page)) {
+        self.pages.iter().for_each(&mut f);
+    }
+
     /// 按从老到新的顺序，从第 `start` 行（0 是最老的 scrollback 行）开始迭代。
     pub(crate) fn rows_from(&self, start: usize) -> impl Iterator<Item = (&Page, &Row)> {
         let mut skip = start;

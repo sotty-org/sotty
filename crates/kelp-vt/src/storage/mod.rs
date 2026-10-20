@@ -14,7 +14,8 @@ mod page;
 mod pagelist;
 mod style;
 
-pub(crate) use cell::{Cell, ContentTag, Wide};
+pub(crate) use cell::{Cell, ContentTag, Semantic, Wide};
+pub(crate) use fxhash::FxHashMap;
 #[cfg(test)]
 pub(crate) use page::MAX_GRAPHEME_CODEPOINTS;
 pub(crate) use page::{Page, Row, RowFlags, RowMut};

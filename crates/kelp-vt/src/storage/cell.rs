@@ -42,7 +42,25 @@ pub(crate) struct Cell(u64);
 const CONTENT_MASK: u64 = 0xff_ffff;
 const TAG_SHIFT: u32 = 24;
 const WIDE_SHIFT: u32 = 26;
+const LINK_BIT: u64 = 1 << 28;
+const SEMANTIC_SHIFT: u32 = 30;
 const STYLE_SHIFT: u32 = 32;
+
+/// OSC 133 划出的语义区。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Semantic {
+    #[default]
+    Output = 0,
+    Input = 1,
+    Prompt = 2,
+}
+
+const SEMANTICS: [Semantic; 4] = [
+    Semantic::Output,
+    Semantic::Input,
+    Semantic::Prompt,
+    Semantic::Output,
+];
 
 const TAGS: [ContentTag; 4] = [
     ContentTag::Codepoint,
@@ -71,6 +89,39 @@ impl Cell {
                 ((c.r as u64) << 16 | (c.g as u64) << 8 | c.b as u64)
                     | (ContentTag::BgRgb as u64) << TAG_SHIFT,
             ),
+        }
+    }
+
+    /// 写字符用的模板：样式和语义区，内容为空。
+    #[inline]
+    pub(crate) const fn template(style: u16, semantic: Semantic) -> Cell {
+        Cell((style as u64) << STYLE_SHIFT | (semantic as u64) << SEMANTIC_SHIFT)
+    }
+
+    /// 在模板上填字符。
+    #[inline]
+    pub(crate) const fn with_char(self, c: char, wide: Wide) -> Cell {
+        Cell(
+            self.0 & !(CONTENT_MASK | 0b1111 << TAG_SHIFT) | c as u64 | (wide as u64) << WIDE_SHIFT,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn semantic(self) -> Semantic {
+        SEMANTICS[(self.0 >> SEMANTIC_SHIFT & 0b11) as usize]
+    }
+
+    #[inline]
+    pub(crate) fn has_link(self) -> bool {
+        self.0 & LINK_BIT != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_link_bit(&mut self, on: bool) {
+        if on {
+            self.0 |= LINK_BIT;
+        } else {
+            self.0 &= !LINK_BIT;
         }
     }
 
@@ -169,6 +220,17 @@ mod tests {
             Cell::new('\u{10ffff}', Wide::Narrow, 0).codepoint(),
             Some('\u{10ffff}')
         );
+        let t = Cell::template(9, Semantic::Prompt);
+        let mut d = t.with_char('x', Wide::Narrow);
+        assert_eq!(
+            (d.codepoint(), d.style(), d.semantic(), d.wide()),
+            (Some('x'), 9, Semantic::Prompt, Wide::Narrow)
+        );
+        d.set_link_bit(true);
+        assert!(d.has_link());
+        let e = d.with_char('y', Wide::Wide);
+        assert_eq!(e.codepoint(), Some('y'));
+        assert!(e.has_link(), "with_char 不动链接位");
     }
 
     #[test]

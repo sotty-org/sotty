@@ -1,4 +1,4 @@
-//! 一页：固定容量的若干行，以及这些行共用的样式表和 grapheme 表。
+//! 一页：固定容量的若干行，以及这些行共用的样式表、grapheme 表和超链接表。
 
 use super::cell::{Cell, ContentTag};
 use super::fxhash::FxHashMap;
@@ -15,12 +15,21 @@ impl RowFlags {
     pub(crate) const GRAPHEME: RowFlags = RowFlags(1 << 1);
     /// 自上次快照以来变过。
     pub(crate) const DIRTY: RowFlags = RowFlags(1 << 2);
-    /// OSC 133;A 所在的行（M2）。
+    /// OSC 133;A 所在的行。
     pub(crate) const PROMPT: RowFlags = RowFlags(1 << 3);
+    /// 本行有超链接（清除时要顺带清超链接表）。
+    pub(crate) const LINK: RowFlags = RowFlags(1 << 4);
+    /// 格子有旁表数据（grapheme 或超链接）的行。
+    const SIDE: RowFlags = RowFlags(Self::GRAPHEME.0 | Self::LINK.0);
 
     #[inline]
     pub(crate) fn contains(self, f: RowFlags) -> bool {
         self.0 & f.0 == f.0
+    }
+
+    #[inline]
+    pub(crate) fn intersects(self, f: RowFlags) -> bool {
+        self.0 & f.0 != 0
     }
 
     #[inline]
@@ -36,7 +45,7 @@ impl RowFlags {
 
 /// 一行的元数据。格子在 `Page::cells[off..off + cols]`。
 ///
-/// `len` 是"可能非空"的上界：`cells[off + len..]` 一定是空格子，也没有 grapheme。
+/// `len` 是"可能非空"的上界：`cells[off + len..]` 一定是空格子，也没有旁表数据。
 /// 清除和拷贝都只碰前 `len` 格，短行（日志、shell 输出）的开销就很小。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Row {
@@ -49,6 +58,40 @@ impl Row {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.len as usize
+    }
+}
+
+/// 格子的旁表：多码点 grapheme 和超链接。键是格子在本页里的偏移。
+#[derive(Default)]
+struct Side {
+    /// 首码点之后的其余码点。
+    graphemes: FxHashMap<u32, String>,
+    /// 超链接 id（终端级的 `Links` 表里的 id）。
+    links: FxHashMap<u32, u32>,
+}
+
+impl Side {
+    #[inline]
+    fn remove(&mut self, off: u32, cell: Cell) {
+        if cell.tag() == ContentTag::Grapheme {
+            self.graphemes.remove(&off);
+        }
+        if cell.has_link() {
+            self.links.remove(&off);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.graphemes.clear();
+        self.links.clear();
+    }
+
+    fn bytes(&self) -> usize {
+        self.graphemes
+            .values()
+            .map(|s| 32 + s.capacity())
+            .sum::<usize>()
+            + self.links.len() * 16
     }
 }
 
@@ -66,8 +109,7 @@ pub(crate) struct Page {
     free: Vec<u32>,
     cells: Box<[Cell]>,
     pub(crate) styles: StyleTable,
-    /// 格子偏移 → 首码点之后的其余码点。
-    graphemes: FxHashMap<u32, String>,
+    side: Side,
 }
 
 impl Page {
@@ -84,7 +126,7 @@ impl Page {
             free,
             cells,
             styles: StyleTable::new(),
-            graphemes: FxHashMap::default(),
+            side: Side::default(),
         }
     }
 
@@ -108,7 +150,7 @@ impl Page {
             self.free.push(row.off);
         }
         self.free.sort_unstable_by(|a, b| b.cmp(a));
-        self.graphemes.clear();
+        self.side.clear();
         self.styles.clear();
         self.style_epoch = 0;
         self.style_backoff = 0;
@@ -121,11 +163,7 @@ impl Page {
             + self.rows.capacity() * size_of::<Row>()
             + self.free.capacity() * size_of::<u32>()
             + self.styles.heap_bytes()
-            + self
-                .graphemes
-                .values()
-                .map(|s| 32 + s.capacity())
-                .sum::<usize>()
+            + self.side.bytes()
     }
 
     /// 在末尾追加一个空行，返回它的下标。调用方保证没满。
@@ -150,11 +188,9 @@ impl Page {
 
     fn clear_cells(&mut self, row: &Row) {
         let off = row.off as usize;
-        if row.flags.contains(RowFlags::GRAPHEME) {
+        if row.flags.intersects(RowFlags::SIDE) {
             for i in off..off + row.len() {
-                if self.cells[i].tag() == ContentTag::Grapheme {
-                    self.graphemes.remove(&(i as u32));
-                }
+                self.side.remove(i as u32, self.cells[i]);
             }
         }
         self.cells[off..off + row.len()].fill(Cell::BLANK);
@@ -185,29 +221,41 @@ impl Page {
         RowMut {
             cells: &mut self.cells[off..off + self.cols as usize],
             row,
-            graphemes: &mut self.graphemes,
+            side: &mut self.side,
             off: off as u32,
         }
     }
 
     /// 首码点之后的其余码点。
     pub(crate) fn grapheme_extra(&self, row: &Row, col: usize) -> Option<&str> {
-        self.graphemes
+        self.side
+            .graphemes
             .get(&(row.off + col as u32))
             .map(String::as_str)
     }
 
-    /// 从另一页拷一行过来，追加到本页末尾（样式 id 和 grapheme 换算成本页的）。
+    /// 这一格的超链接 id。
+    pub(crate) fn link(&self, row: &Row, col: usize) -> Option<u32> {
+        self.side.links.get(&(row.off + col as u32)).copied()
+    }
+
+    /// 本页用到的超链接 id，超链接表回收时用。
+    pub(crate) fn link_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.side.links.values().copied()
+    }
+
+    /// 从另一页拷一行过来，追加到本页末尾（样式 id 和旁表换算成本页的）。
     pub(crate) fn copy_row_from(&mut self, src: &Page, src_row: &Row) {
         let i = self.push_blank_row();
         let len = src_row.len().min(self.cols as usize);
         {
             let row = &mut self.rows[i];
             row.flags = src_row.flags;
-            row.flags.remove(RowFlags::GRAPHEME);
+            row.flags.remove(RowFlags::SIDE);
             row.len = len as u16;
         }
         let src_cells = src.cells(src_row);
+        let side = src_row.flags.intersects(RowFlags::SIDE);
         let mut last = (u16::MAX, 0u16);
         for (col, &src_cell) in src_cells[..len].iter().enumerate() {
             let mut cell = src_cell;
@@ -220,11 +268,21 @@ impl Page {
             }
             let off = self.rows[i].off;
             self.cells[(off as usize) + col] = cell;
-            if cell.tag() == ContentTag::Grapheme
-                && let Some(extra) = src.grapheme_extra(src_row, col)
-            {
-                self.graphemes.insert(off + col as u32, extra.to_string());
-                self.rows[i].flags.insert(RowFlags::GRAPHEME);
+            if side {
+                if cell.tag() == ContentTag::Grapheme
+                    && let Some(extra) = src.grapheme_extra(src_row, col)
+                {
+                    self.side
+                        .graphemes
+                        .insert(off + col as u32, extra.to_string());
+                    self.rows[i].flags.insert(RowFlags::GRAPHEME);
+                }
+                if cell.has_link()
+                    && let Some(id) = src.link(src_row, col)
+                {
+                    self.side.links.insert(off + col as u32, id);
+                    self.rows[i].flags.insert(RowFlags::LINK);
+                }
             }
         }
     }
@@ -300,6 +358,8 @@ impl Page {
                 "空闲槽位不是空白"
             );
         }
+        let mut graphemes = 0;
+        let mut links = 0;
         for row in &self.rows {
             let cells = self.cells(row);
             assert!(
@@ -308,14 +368,22 @@ impl Page {
             );
             for (col, cell) in cells.iter().enumerate() {
                 assert!((cell.style() as usize) <= self.styles.len(), "样式 id 越界");
-                let has = self.graphemes.contains_key(&(row.off + col as u32));
+                let off = row.off + col as u32;
+                let has = self.side.graphemes.contains_key(&off);
                 assert_eq!(
                     cell.tag() == ContentTag::Grapheme,
                     has,
                     "grapheme 标记和表不一致"
                 );
                 if has {
+                    graphemes += 1;
                     assert!(row.flags.contains(RowFlags::GRAPHEME));
+                }
+                let has = self.side.links.contains_key(&off);
+                assert_eq!(cell.has_link(), has, "超链接标记和表不一致");
+                if has {
+                    links += 1;
+                    assert!(row.flags.contains(RowFlags::LINK));
                 }
                 match cell.wide() {
                     super::Wide::Wide => assert!(
@@ -330,6 +398,12 @@ impl Page {
                 }
             }
         }
+        assert_eq!(
+            graphemes,
+            self.side.graphemes.len(),
+            "grapheme 表里有孤儿项"
+        );
+        assert_eq!(links, self.side.links.len(), "超链接表里有孤儿项");
     }
 }
 
@@ -340,22 +414,20 @@ const STYLE_BACKOFF: u32 = 4096;
 /// 一个 grapheme cluster 最多保留的码点数（含首码点）。最长的标准 emoji ZWJ 序列是 10 个码点。
 pub(crate) const MAX_GRAPHEME_CODEPOINTS: usize = 32;
 
-/// 一行的可写视图：格子、行元数据和本页的 grapheme 表。
+/// 一行的可写视图：格子、行元数据和本页的旁表。
 pub(crate) struct RowMut<'a> {
     pub(crate) cells: &'a mut [Cell],
     pub(crate) row: &'a mut Row,
-    graphemes: &'a mut FxHashMap<u32, String>,
+    side: &'a mut Side,
     off: u32,
 }
 
 impl RowMut<'_> {
-    /// 写一格。会清掉这一格原来的 grapheme。
+    /// 写一格。会清掉这一格原来的 grapheme 和超链接。
     #[inline]
     pub(crate) fn set(&mut self, col: usize, cell: Cell) {
         let old = self.cells[col];
-        if old.tag() == ContentTag::Grapheme {
-            self.graphemes.remove(&(self.off + col as u32));
-        }
+        self.side.remove(self.off + col as u32, old);
         self.cells[col] = cell;
         if !cell.is_blank() && col >= self.row.len() {
             self.row.len = col as u16 + 1;
@@ -370,6 +442,12 @@ impl RowMut<'_> {
         }
     }
 
+    /// 本行有没有旁表数据（有的话不能直接覆盖 `cells`，要走 `set`）。
+    #[inline]
+    pub(crate) fn has_side(&self) -> bool {
+        self.row.flags.intersects(RowFlags::SIDE)
+    }
+
     /// 把 `[from, to)` 填成 `fill`（空白或只有背景色的格子）。
     pub(crate) fn fill(&mut self, from: usize, to: usize, fill: Cell) {
         let to = to.min(self.cells.len());
@@ -379,12 +457,8 @@ impl RowMut<'_> {
         let len = self.row.len();
         // 空白填到 len 之后没有意义，那里本来就是空白。
         let end = if fill.is_blank() { to.min(len) } else { to };
-        if self.row.flags.contains(RowFlags::GRAPHEME) {
-            for col in from..end.min(len) {
-                if self.cells[col].tag() == ContentTag::Grapheme {
-                    self.graphemes.remove(&(self.off + col as u32));
-                }
-            }
+        if self.has_side() {
+            self.drop_side(from, end.min(len));
         }
         if from < end {
             self.cells[from..end].fill(fill);
@@ -401,52 +475,62 @@ impl RowMut<'_> {
     /// 把 `[from, to)` 往右挪 `n` 格（右边挪出去的丢掉），空出来的用 `fill` 补。ICH 用。
     pub(crate) fn shift_right(&mut self, from: usize, to: usize, n: usize, fill: Cell) {
         let n = n.min(to - from);
-        self.drop_graphemes(to - n, to);
-        self.move_graphemes(from, to - n, n as i64);
+        if self.has_side() {
+            self.drop_side(to - n, to);
+            self.move_side(from, to - n, n as i64);
+        }
         self.cells.copy_within(from..to - n, from + n);
         let len = self.row.len();
         if len > from {
             self.row.len = (len + n).min(to).max(len) as u16;
         }
+        // 挪出来的空位已经没有旁表数据了，先清掉格子再填，避免 fill 误删挪过去的项。
+        self.cells[from..from + n].fill(Cell::BLANK);
         self.fill(from, from + n, fill);
     }
 
     /// 把 `[from + n, to)` 往左挪到 `from`，右边空出来的用 `fill` 补。DCH 用。
     pub(crate) fn shift_left(&mut self, from: usize, to: usize, n: usize, fill: Cell) {
         let n = n.min(to - from);
-        self.drop_graphemes(from, from + n);
-        self.move_graphemes(from + n, to, -(n as i64));
+        if self.has_side() {
+            self.drop_side(from, from + n);
+            self.move_side(from + n, to, -(n as i64));
+        }
         self.cells.copy_within(from + n..to, from);
+        self.cells[to - n..to].fill(Cell::BLANK);
         self.fill(to - n, to, fill);
     }
 
-    fn drop_graphemes(&mut self, from: usize, to: usize) {
-        if !self.row.flags.contains(RowFlags::GRAPHEME) {
-            return;
-        }
+    fn drop_side(&mut self, from: usize, to: usize) {
         for col in from..to {
-            if self.cells[col].tag() == ContentTag::Grapheme {
-                self.graphemes.remove(&(self.off + col as u32));
-            }
+            self.side.remove(self.off + col as u32, self.cells[col]);
         }
     }
 
-    fn move_graphemes(&mut self, from: usize, to: usize, delta: i64) {
-        if !self.row.flags.contains(RowFlags::GRAPHEME) {
-            return;
-        }
+    fn move_side(&mut self, from: usize, to: usize, delta: i64) {
         // 先全部取出再放回，避免往同一个方向挪时覆盖还没挪走的项。
-        let moved: Vec<(usize, String)> = (from..to)
-            .filter(|&c| self.cells[c].tag() == ContentTag::Grapheme)
-            .filter_map(|c| {
-                self.graphemes
-                    .remove(&(self.off + c as u32))
-                    .map(|s| (c, s))
-            })
-            .collect();
-        for (col, s) in moved {
-            self.graphemes
-                .insert((self.off as i64 + col as i64 + delta) as u32, s);
+        let mut graphemes = Vec::new();
+        let mut links = Vec::new();
+        for col in from..to {
+            let off = self.off + col as u32;
+            let cell = self.cells[col];
+            if cell.tag() == ContentTag::Grapheme
+                && let Some(s) = self.side.graphemes.remove(&off)
+            {
+                graphemes.push((col, s));
+            }
+            if cell.has_link()
+                && let Some(id) = self.side.links.remove(&off)
+            {
+                links.push((col, id));
+            }
+        }
+        let to_off = |col: usize| (self.off as i64 + col as i64 + delta) as u32;
+        for (col, s) in graphemes {
+            self.side.graphemes.insert(to_off(col), s);
+        }
+        for (col, id) in links {
+            self.side.links.insert(to_off(col), id);
         }
     }
 
@@ -455,10 +539,14 @@ impl RowMut<'_> {
     /// 一个 cluster 最多 [`MAX_GRAPHEME_CODEPOINTS`] 个码点，多出来的丢掉：否则一个格子可以挂
     /// 任意长的组合字符，内存不受 scrollback 字节上限约束，快照里的文本长度也会超出 u16。
     pub(crate) fn append_grapheme(&mut self, col: usize, c: char) {
-        let extra = self.graphemes.entry(self.off + col as u32).or_default();
+        let extra = self
+            .side
+            .graphemes
+            .entry(self.off + col as u32)
+            .or_default();
         if extra.chars().count() + 1 >= MAX_GRAPHEME_CODEPOINTS {
             if extra.is_empty() {
-                self.graphemes.remove(&(self.off + col as u32));
+                self.side.graphemes.remove(&(self.off + col as u32));
             }
             return;
         }
@@ -467,9 +555,18 @@ impl RowMut<'_> {
         self.row.flags.insert(RowFlags::GRAPHEME);
     }
 
+    /// 给 `col`（已经写好字符）挂上超链接。
+    #[inline]
+    pub(crate) fn set_link(&mut self, col: usize, id: u32) {
+        self.cells[col].set_link_bit(true);
+        self.side.links.insert(self.off + col as u32, id);
+        self.row.flags.insert(RowFlags::LINK);
+    }
+
     #[cfg(test)]
     pub(crate) fn grapheme_extra(&self, col: usize) -> Option<&str> {
-        self.graphemes
+        self.side
+            .graphemes
             .get(&(self.off + col as u32))
             .map(String::as_str)
     }
@@ -527,6 +624,37 @@ mod tests {
         assert_eq!(r.cells[3].codepoint(), Some('e'));
         r.shift_left(0, 6, 3, Cell::BLANK);
         assert_eq!(r.grapheme_extra(0), Some("\u{301}"));
+        p.check();
+    }
+
+    #[test]
+    fn links_follow_shifts_and_copies() {
+        let mut p = Page::new(6, 2, 1);
+        let i = p.push_blank_row();
+        let mut r = p.row_mut(i);
+        for col in 0..3 {
+            r.set(col, Cell::new('l', Wide::Narrow, 0));
+            r.set_link(col, 7);
+        }
+        r.shift_right(1, 6, 2, Cell::BLANK);
+        assert_eq!(
+            (0..6).map(|c| r.cells[c].has_link()).collect::<Vec<_>>(),
+            [true, false, false, true, true, false]
+        );
+        r.set(3, Cell::new('x', Wide::Narrow, 0));
+        r.shift_left(0, 6, 1, Cell::BLANK);
+        let row = p.rows[i];
+        assert_eq!(
+            (0..6).map(|c| p.link(&row, c)).collect::<Vec<_>>(),
+            [None, None, None, Some(7), None, None]
+        );
+        p.check();
+        let mut q = Page::new(6, 1, 2);
+        q.copy_row_from(&p, &row);
+        assert_eq!(q.link(&q.rows[0], 3), Some(7));
+        q.check();
+        assert_eq!(q.link_ids().collect::<Vec<_>>(), [7]);
+        p.clear_row(i);
         p.check();
     }
 

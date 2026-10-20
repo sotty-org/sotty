@@ -3,14 +3,17 @@
 //! 持锁时只做这一件事：把变过的行拷进快照。行的"变过"记在行元数据的 DIRTY 位上，
 //! 行在页内交换、整屏滚动时 DIRTY 位跟着行走，所以不用另外换算坐标。
 
+use std::num::NonZeroU32;
+
 use kelp_core::{
-    Cell as SnapCell, CellExtra, CellFlags, Color, CursorSnapshot, RenderSnapshot, Row as SnapRow,
-    RowFlags as SnapRowFlags, Screen as SnapScreen, ViewPoint, Viewport,
+    Cell as SnapCell, CellExtra, CellFlags, Color, CursorSnapshot, HitInfo, Hyperlink, HyperlinkId,
+    RenderSnapshot, Row as SnapRow, RowFlags as SnapRowFlags, Screen as SnapScreen, SemanticZone,
+    ViewPoint, Viewport,
 };
 
 use super::Terminal;
 use crate::modes::Mode;
-use crate::storage::{ContentTag, Page, Row, RowFlags, Wide};
+use crate::storage::{ContentTag, Page, Row, RowFlags, Semantic, Wide};
 
 impl Terminal {
     pub(super) fn write_snapshot(&mut self, snap: &mut RenderSnapshot) {
@@ -70,6 +73,41 @@ impl Terminal {
 }
 
 impl Terminal {
+    /// 视口坐标上的超链接和语义区。
+    pub(super) fn hit(&self, point: ViewPoint) -> HitInfo {
+        let screen = self.st.screen();
+        let history = screen.pages.history();
+        let offset = self.st.viewport_offset.min(history);
+        let Some((page, row)) = screen
+            .pages
+            .rows_from(history - offset + point.row as usize)
+            .next()
+        else {
+            return HitInfo::default();
+        };
+        let col = point.col as usize;
+        if col >= page.cols() as usize {
+            return HitInfo::default();
+        }
+        let cell = page.cells(row)[col];
+        let hyperlink = if cell.has_link() {
+            page.link(row, col).and_then(|id| {
+                Some(Hyperlink {
+                    id: HyperlinkId(NonZeroU32::new(id)?),
+                    uri: self.st.links.uri(id)?,
+                })
+            })
+        } else {
+            None
+        };
+        let zone = self.st.semantic_seen.then(|| match cell.semantic() {
+            Semantic::Prompt => SemanticZone::Prompt,
+            Semantic::Input => SemanticZone::Input,
+            Semantic::Output => SemanticZone::Output,
+        });
+        HitInfo { hyperlink, zone }
+    }
+
     /// 不看 damage、不改任何状态，整份写一份快照。给测试和诊断用：增量快照必须和它一致。
     pub fn snapshot_full(&self, snap: &mut RenderSnapshot) {
         let (cols, rows) = (self.st.cols, self.st.rows);
@@ -181,13 +219,20 @@ fn write_row(page: &Page, row: &Row, out: &mut SnapRow) {
         } else {
             None
         };
-        if grapheme.is_some() || !style.underline_color.is_default() {
+        let hyperlink = if cell.has_link() {
+            page.link(row, col)
+                .and_then(NonZeroU32::new)
+                .map(HyperlinkId)
+        } else {
+            None
+        };
+        if grapheme.is_some() || hyperlink.is_some() || !style.underline_color.is_default() {
             out.push_extra(
                 col,
                 CellExtra {
                     grapheme,
                     underline_color: style.underline_color,
-                    hyperlink: None,
+                    hyperlink,
                 },
             );
         }

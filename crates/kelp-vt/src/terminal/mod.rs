@@ -3,9 +3,12 @@
 //! 解析器和状态分开放：`Parser::advance(&mut State, bytes)`，`State` 实现 `Perform`。
 
 mod dispatch;
+mod links;
 mod ops;
+mod osc;
 mod screen;
 mod snapshot;
+mod status;
 #[cfg(test)]
 mod tests;
 
@@ -56,6 +59,17 @@ pub(crate) struct State {
     scrollback_bytes: usize,
     /// REP 重复的字符。
     preceding: Option<char>,
+    links: links::Links,
+    status: status::StatusStore,
+    /// 收到过 OSC 7501：之后忽略 OSC 9;4 进度（规范要求 7501 优先）。
+    status_seen: bool,
+    clipboard: kelp_core::ClipboardPolicy,
+    /// OSC 52 读取请求用的终止符，应答时照用。
+    clipboard_reply_st: Vec<u8>,
+    /// xterm modifyOtherKeys 的级别（0、1、2）。
+    modify_other_keys: u8,
+    /// 收到过 OSC 133，hit_test 才报告语义区。
+    semantic_seen: bool,
 }
 
 impl State {
@@ -141,6 +155,13 @@ impl Terminal {
                 viewport_offset: 0,
                 scrollback_bytes: config.scrollback_bytes,
                 preceding: None,
+                links: Default::default(),
+                status: Default::default(),
+                status_seen: false,
+                clipboard: config.clipboard,
+                clipboard_reply_st: b"\x07".to_vec(),
+                modify_other_keys: 0,
+                semantic_seen: false,
             },
         }
     }
@@ -205,7 +226,10 @@ impl TerminalCore for Terminal {
     }
 
     fn on_child_exit(&mut self) {
-        // M2：OSC 7501 记录和 kitty 键盘栈的兜底清理。
+        for change in self.st.status.end_of_program() {
+            self.st.events.push(TermEvent::ProgramStatus(change));
+        }
+        self.st.reset_keyboard_modes();
     }
 
     fn resize(&mut self, size: GridSize) {
@@ -329,12 +353,12 @@ impl TerminalCore for Terminal {
         None // M2
     }
 
-    fn hit_test(&self, _point: ViewPoint) -> HitInfo {
-        HitInfo::default() // M2
+    fn hit_test(&self, point: ViewPoint) -> HitInfo {
+        self.hit(point)
     }
 
-    fn reply_clipboard(&mut self, _kind: ClipboardKind, _data: &[u8]) {
-        // M2
+    fn reply_clipboard(&mut self, kind: ClipboardKind, data: &[u8]) {
+        self.st.clipboard_reply(kind, data);
     }
 
     fn set_palette(&mut self, palette: &Palette) {
@@ -360,12 +384,12 @@ impl TerminalCore for Terminal {
             focus_reporting: m.get(Mode::FocusEvents),
             alt_screen: self.st.alt_active,
             alternate_scroll: m.get(Mode::AltScroll),
-            kitty_keyboard: 0, // M2
+            kitty_keyboard: self.st.screen().kitty.flags,
         }
     }
 
     fn program_status(&self) -> &[ProgramStatus] {
-        &[] // M2
+        self.st.status.records()
     }
 
     fn cwd(&self) -> Option<&str> {

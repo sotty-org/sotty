@@ -13,6 +13,7 @@ pub mod parser;
 
 pub mod unicode;
 
+mod base64;
 mod charset;
 mod modes;
 mod storage;

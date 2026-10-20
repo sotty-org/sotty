@@ -1,7 +1,7 @@
 //! 一个屏幕（主屏或 alt screen）：存储、光标、字符集、保存的光标。
 
 use crate::charset::Charsets;
-use crate::storage::{PageList, RowFlags, RowMut, Style};
+use crate::storage::{Cell, PageList, RowFlags, RowMut, Semantic, Style};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Cursor {
@@ -11,6 +11,52 @@ pub(crate) struct Cursor {
     pub(crate) pending_wrap: bool,
     /// 当前的 SGR 样式。
     pub(crate) pen: Style,
+    /// OSC 8 打开的超链接（`Links` 表里的 id）。
+    pub(crate) link: Option<u32>,
+    /// OSC 133 当前所在的语义区。
+    pub(crate) semantic: Semantic,
+}
+
+/// kitty 键盘协议的模式：当前 flags 加一个栈（push 时保存当前值）。主屏和 alt screen 各一份。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KittyKeyboard {
+    pub(crate) flags: u8,
+    stack: Vec<u8>,
+}
+
+/// 栈深上限，超过时丢掉最老的一项（kitty 的做法）。
+const KITTY_STACK_MAX: usize = 16;
+
+impl KittyKeyboard {
+    pub(crate) fn push(&mut self, flags: u8) {
+        if self.stack.len() >= KITTY_STACK_MAX {
+            self.stack.remove(0);
+        }
+        self.stack.push(self.flags);
+        self.flags = flags & 0b1_1111;
+    }
+
+    /// 弹出 `n` 项。弹空之后 flags 回到 0：实测 Codex 和 Claude 的 pop 次数比 push 多。
+    pub(crate) fn pop(&mut self, n: usize) {
+        for _ in 0..n {
+            self.flags = self.stack.pop().unwrap_or(0);
+        }
+    }
+
+    /// `CSI = flags ; mode u`：1 直接设，2 置位，3 清位。
+    pub(crate) fn set(&mut self, flags: u8, mode: u16) {
+        let flags = flags & 0b1_1111;
+        match mode {
+            2 => self.flags |= flags,
+            3 => self.flags &= !flags,
+            _ => self.flags = flags,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.flags = 0;
+        self.stack.clear();
+    }
 }
 
 /// DECSC / 1048 保存的状态。
@@ -30,6 +76,7 @@ pub(crate) struct Screen {
     pen_cache: Option<(u64, u32, u16)>,
     /// 自上次快照以来整屏上滚的行数（快照据此报告 scroll）。
     pub(crate) scrolled: i32,
+    pub(crate) kitty: KittyKeyboard,
 }
 
 impl Screen {
@@ -41,6 +88,7 @@ impl Screen {
             saved: None,
             pen_cache: None,
             scrolled: 0,
+            kitty: KittyKeyboard::default(),
         }
     }
 
@@ -68,6 +116,13 @@ impl Screen {
         let id = tail.intern_style(&pen);
         self.pen_cache = Some((tail.serial, tail.style_epoch, id));
         id
+    }
+
+    /// 写字符用的模板：当前样式和语义区。
+    #[inline]
+    pub(crate) fn template(&mut self) -> Cell {
+        let id = self.pen_id();
+        Cell::template(id, self.cursor.semantic)
     }
 
     /// 活动区第 `y` 行，顺带标脏。

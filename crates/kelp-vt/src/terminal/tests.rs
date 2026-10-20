@@ -226,3 +226,266 @@ fn style_table_overflow_falls_back_instead_of_panicking() {
         "最后写的那些退回了默认样式"
     );
 }
+fn events(t: &mut Terminal, input: &[u8]) -> Vec<TermEvent> {
+    t.advance(input, Instant::now());
+    let mut ev = Vec::new();
+    t.drain_events(&mut ev);
+    ev.retain(|e| !matches!(e, TermEvent::Damage));
+    ev
+}
+
+#[test]
+fn osc_7501_query_matches_terminator_and_precedes_da1() {
+    let mut t = term();
+    let q = "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+    assert_eq!(
+        replies(&mut t, "\x1b]7501;?\x07\x1b[c"),
+        format!("{q}\x07\x1b[?62;22;52c")
+    );
+    assert_eq!(replies(&mut t, "\x1b]7501;?\x1b\\"), format!("{q}\x1b\\"));
+}
+
+#[test]
+fn osc_7501_reports_from_recordings() {
+    use kelp_core::{AgentState, BlockedKind, StatusChange};
+    let mut t = term();
+    let msg = crate::base64::encode("approve Write: /tmp/hello.py".as_bytes());
+    // Claude：BEL 结尾；blocked 带 kind 和 msg。
+    let ev = events(
+        &mut t,
+        format!("\x1b]7501;state=blocked:app=claude-code:kind=permission:msg={msg}\x07").as_bytes(),
+    );
+    let [TermEvent::ProgramStatus(StatusChange::Set(r))] = &ev[..] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(
+        (r.state, r.kind, r.msg.as_deref()),
+        (
+            AgentState::Blocked,
+            Some(BlockedKind::Permission),
+            Some("approve Write: /tmp/hello.py")
+        )
+    );
+    assert_eq!(t.program_status().len(), 1);
+    // Codex：ESC \ 结尾；blocked 不带 kind；退出时 state=clear。
+    events(&mut t, b"\x1b]7501;state=blocked:app=codex\x1b\\");
+    assert_eq!(t.program_status()[0].kind, None);
+    assert_eq!(
+        events(&mut t, b"\x1b]7501;state=clear\x1b\\"),
+        [TermEvent::ProgramStatus(StatusChange::Removed {
+            id: String::new()
+        })]
+    );
+    assert!(t.program_status().is_empty());
+    // 进行中的状态在 OSC 133;A 时丢掉，done 保留。
+    events(
+        &mut t,
+        b"\x1b]7501;state=working:id=a\x07\x1b]7501;state=done:id=b\x07",
+    );
+    let ev = events(&mut t, b"\x1b]133;A\x07");
+    assert!(
+        ev.contains(&TermEvent::ProgramStatus(StatusChange::Removed {
+            id: "a".into()
+        }))
+    );
+    assert_eq!(
+        t.program_status()
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        ["b"]
+    );
+    // RIS 清空。
+    assert!(events(&mut t, b"\x1bc").contains(&TermEvent::ProgramStatus(StatusChange::Cleared)));
+}
+
+#[test]
+fn semantic_prompts() {
+    use kelp_core::{SemanticZone, TerminalCore, ViewPoint};
+    let mut t = term();
+    let ev = events(
+        &mut t,
+        b"\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07\r\nout\r\n\x1b]133;D;2\x07",
+    );
+    assert_eq!(
+        ev,
+        [
+            TermEvent::PromptStart,
+            TermEvent::CommandStart,
+            TermEvent::CommandFinished { exit_code: Some(2) }
+        ]
+    );
+    let zone = |t: &Terminal, row, col| t.hit_test(ViewPoint { row, col }).zone;
+    assert_eq!(zone(&t, 0, 0), Some(SemanticZone::Prompt));
+    assert_eq!(zone(&t, 0, 2), Some(SemanticZone::Input));
+    assert_eq!(zone(&t, 1, 0), Some(SemanticZone::Output));
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    assert!(snap.rows[0].flags.contains(kelp_core::RowFlags::PROMPT));
+    assert!(!snap.rows[1].flags.contains(kelp_core::RowFlags::PROMPT));
+}
+
+#[test]
+fn hyperlinks() {
+    use kelp_core::{TerminalCore, ViewPoint};
+    let mut t = term();
+    t.advance(
+        b"a\x1b]8;id=x;https://example.com/a;b\x1b\\link\x1b]8;;\x1b\\z",
+        Instant::now(),
+    );
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    let row = &snap.rows[0];
+    let ids: Vec<_> = row.cells[..6]
+        .iter()
+        .map(|c| row.extra(c).and_then(|e| e.hyperlink))
+        .collect();
+    assert!(ids[0].is_none() && ids[5].is_none());
+    assert!(ids[1].is_some() && ids[1..5].iter().all(|i| *i == ids[1]));
+    // 同一个链接连续 4 格只占一条 extras 记录（kelp_core::Row::push_extra 合并）。
+    assert_eq!(row.extras.len(), 1);
+    let hit = t.hit_test(ViewPoint { row: 0, col: 2 });
+    assert_eq!(
+        hit.hyperlink.unwrap().uri.as_ref(),
+        "https://example.com/a;b"
+    );
+    assert!(t.hit_test(ViewPoint { row: 0, col: 0 }).hyperlink.is_none());
+    // 覆盖写之后链接消失。
+    t.advance(b"\r\x1b[2Cxx", Instant::now());
+    assert!(t.hit_test(ViewPoint { row: 0, col: 2 }).hyperlink.is_none());
+}
+
+#[test]
+fn clipboard_policy() {
+    use kelp_core::{ClipboardKind, TerminalCore};
+    let mut t = term();
+    assert_eq!(
+        events(&mut t, b"\x1b]52;c;aGVsbG8=\x07"),
+        [TermEvent::ClipboardStore {
+            kind: ClipboardKind::Clipboard,
+            data: b"hello".to_vec()
+        }]
+    );
+    // 读取默认关闭。
+    assert!(events(&mut t, b"\x1b]52;c;?\x07").is_empty());
+    let mut t = Terminal::new(TermConfig {
+        clipboard: kelp_core::ClipboardPolicy {
+            allow_write: false,
+            allow_read: true,
+            max_bytes: 4,
+        },
+        ..config()
+    });
+    assert!(
+        events(&mut t, b"\x1b]52;c;aGVsbG8=\x07").is_empty(),
+        "写入被禁止"
+    );
+    assert_eq!(
+        events(&mut t, b"\x1b]52;p;?\x1b\\"),
+        [TermEvent::ClipboardLoad {
+            kind: ClipboardKind::Primary
+        }]
+    );
+    t.reply_clipboard(ClipboardKind::Primary, b"hi");
+    let mut out = Vec::new();
+    t.take_replies(&mut out);
+    assert_eq!(out, b"\x1b]52;p;aGk=\x1b\\");
+}
+
+#[test]
+fn color_queries() {
+    let mut t = term();
+    assert_eq!(
+        replies(&mut t, "\x1b]10;?\x07"),
+        "\x1b]10;rgb:e5e5/e5e5/e5e5\x07"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b]11;?\x1b\\"),
+        "\x1b]11;rgb:0000/0000/0000\x1b\\"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b]11;#1e1e2e\x07\x1b]11;?\x07"),
+        "\x1b]11;rgb:1e1e/1e1e/2e2e\x07"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b]111\x07\x1b]11;?\x07"),
+        "\x1b]11;rgb:0000/0000/0000\x07"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b]4;1;?\x07"),
+        "\x1b]4;1;rgb:cdcd/0000/0000\x07"
+    );
+    let mut snap = RenderSnapshot::default();
+    t.advance(b"\x1b]4;1;rgb:12/34/56\x07", Instant::now());
+    t.snapshot(&mut snap);
+    assert_eq!(
+        snap.palette.indexed[1],
+        kelp_core::Rgb::new(0x12, 0x34, 0x56)
+    );
+}
+
+#[test]
+fn notifications_and_progress() {
+    use kelp_core::{NotifySource, ProgressState};
+    let mut t = term();
+    assert_eq!(
+        events(&mut t, b"\x1b]9;4;1;40\x07"),
+        [TermEvent::Progress(ProgressState::Set(40))]
+    );
+    assert_eq!(
+        events(
+            &mut t,
+            b"\x1b]9;done; really\x07\x1b]777;notify;Claude;needs input\x07"
+        ),
+        [
+            TermEvent::Notify {
+                title: None,
+                body: "done; really".into(),
+                source: NotifySource::Osc9
+            },
+            TermEvent::Notify {
+                title: Some("Claude".into()),
+                body: "needs input".into(),
+                source: NotifySource::Osc777
+            },
+        ]
+    );
+    // 收到 OSC 7501 之后，9;4 进度忽略。
+    events(&mut t, b"\x1b]7501;state=working\x07");
+    assert!(events(&mut t, b"\x1b]9;4;1;50\x07").is_empty());
+}
+
+#[test]
+fn cwd_from_osc7() {
+    let mut t = term();
+    assert_eq!(
+        events(&mut t, b"\x1b]7;file://mac/Users/me/my%20proj\x1b\\"),
+        [TermEvent::Cwd("/Users/me/my proj".into())]
+    );
+    assert_eq!(t.cwd(), Some("/Users/me/my proj"));
+}
+
+#[test]
+fn kitty_keyboard_stack() {
+    let mut t = term();
+    assert_eq!(replies(&mut t, "\x1b[?u"), "\x1b[?0u");
+    // Claude 推 5，Codex 推 7；pop 比 push 多也要安全。
+    assert_eq!(replies(&mut t, "\x1b[>5u\x1b[>7u\x1b[?u"), "\x1b[?7u");
+    assert_eq!(replies(&mut t, "\x1b[<u\x1b[?u"), "\x1b[?5u");
+    assert_eq!(replies(&mut t, "\x1b[<1u\x1b[<u\x1b[<u\x1b[?u"), "\x1b[?0u");
+    assert_eq!(
+        replies(&mut t, "\x1b[=3;1u\x1b[=8;2u\x1b[=1;3u\x1b[?u"),
+        "\x1b[?10u"
+    );
+    // 主屏和 alt screen 各有一个栈。
+    assert_eq!(
+        replies(&mut t, "\x1b[?1049h\x1b[?u\x1b[>1u\x1b[?1049l\x1b[?u"),
+        "\x1b[?0u\x1b[?10u"
+    );
+    assert_eq!(t.modes().kitty_keyboard, 10);
+    // OSC 133;D 兜底重置。
+    assert_eq!(replies(&mut t, "\x1b]133;D;0\x07\x1b[?u"), "\x1b[?0u");
+    t.advance(b"\x1b[>3u", Instant::now());
+    t.on_child_exit();
+    assert_eq!(t.modes().kitty_keyboard, 0);
+}
