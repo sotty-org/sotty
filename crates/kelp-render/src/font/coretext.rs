@@ -38,6 +38,8 @@ const ITALIC_SKEW: CGAffineTransform = CGAffineTransform {
 const COLOR_FILL: f64 = 0.96;
 /// 主字体找不到时改用它（每台 Mac 都有）
 pub(super) const DEFAULT_FAMILY: &str = "Menlo";
+/// 回退列表最多用这么多项（缺字时每项都要查一遍）
+pub(super) const MAX_FALLBACK: usize = 16;
 const STYLES: [Style; 4] = [
     Style::REGULAR,
     Style::BOLD,
@@ -120,6 +122,26 @@ impl Face {
         Face::new(font, synthetic_bold, synthetic_italic)
     }
 
+    /// 不取字体族里的粗体、斜体字重，直接在这个字体上合成。字重变体缺字（常规有、粗体没有）时用
+    fn synthetic(base: &CTFont, style: Style) -> Face {
+        let font = if style.italic() {
+            unsafe { base.copy_with_attributes(0.0, &ITALIC_SKEW, None) }
+        } else {
+            base.retain()
+        };
+        Face::new(font, style.bold(), style.italic())
+    }
+
+    /// 按样式取字重；取到的变体没有这段文字里的字时，退回在常规字体上合成（复查：Heiti SC 等
+    /// 字体的粗体比常规少一些字，直接用变体会画出 .notdef）
+    fn styled_for(regular: &Face, styled: &Face, style: Style, text: &str) -> Face {
+        if style == Style::REGULAR || has_glyphs(&styled.0.font, text) {
+            styled.clone()
+        } else {
+            Face::synthetic(&regular.0.font, style)
+        }
+    }
+
     pub fn name(&self) -> &str {
         &self.0.name
     }
@@ -142,7 +164,8 @@ pub struct CoreTextFonts {
 struct ResolveState {
     language: Option<CFRetained<CFString>>,
     /// 回退的粗粒度缓存：同一种文字大概率落在同一个字体上，命中后再确认字体真有这些字
-    by_script: HashMap<(Bucket, Style), Face>,
+    /// cascade 选中的字体：(常规, 这个样式的字重变体)。命中后按具体的字再判断变体有没有这个字
+    by_script: HashMap<(Bucket, Style), (Face, Face)>,
 }
 
 /// 回退缓存的分组：有具体文字（汉字、假名……）按文字分；emoji、箭头、符号这类 Common 文字
@@ -173,9 +196,16 @@ impl CoreTextFonts {
             }
         };
         let primary = STYLES.map(|s| Face::styled(&base, s));
+        if cfg.fallback.len() > MAX_FALLBACK {
+            log::warn!(
+                "回退字体列表有 {} 项，只用前 {MAX_FALLBACK} 项",
+                cfg.fallback.len()
+            );
+        }
         let fallback = cfg
             .fallback
             .iter()
+            .take(MAX_FALLBACK)
             .filter_map(|name| {
                 let font = load_font(name, px);
                 if font.is_none() {
@@ -232,6 +262,9 @@ impl FontBackend for CoreTextFonts {
         if has_glyphs(&primary.0.font, text) {
             return resolved(primary.clone());
         }
+        if style != Style::REGULAR && has_glyphs(&self.primary[0].0.font, text) {
+            return resolved(Face::synthetic(&self.primary[0].0.font, style));
+        }
         // 每个字体判断一次约 0.2 µs（实测），结果由字形缓存记住，所以不进按段缓存：
         // 按段缓存只放 cascade 的结果，否则会盖过回退列表的顺序
         if let Some(fb) = self
@@ -239,7 +272,7 @@ impl FontBackend for CoreTextFonts {
             .iter()
             .find(|f| has_glyphs(&f[0].0.font, text))
         {
-            return resolved(fb[style.index()].clone());
+            return resolved(Face::styled_for(&fb[0], &fb[style.index()], style, text));
         }
         if text.chars().any(is_private_use) {
             return resolved(self.last_resort.clone());
@@ -253,10 +286,10 @@ impl FontBackend for CoreTextFonts {
         let language = {
             let st = self.state.lock().unwrap();
             if let Some(b) = bucket
-                && let Some(face) = st.by_script.get(&(b, style))
-                && has_glyphs(&face.0.font, text)
+                && let Some((regular, styled)) = st.by_script.get(&(b, style))
+                && has_glyphs(&regular.0.font, text)
             {
-                return resolved(face.clone());
+                return resolved(Face::styled_for(regular, styled, style, text));
             }
             st.language.clone()
         };
@@ -273,13 +306,15 @@ impl FontBackend for CoreTextFonts {
                 .font
                 .for_string_with_language(&s, range, language.as_deref())
         };
-        let face = Face::styled(&fallback, style);
+        let regular = Face::new(fallback.retain(), false, false);
+        let styled = Face::styled(&fallback, style);
+        let face = Face::styled_for(&regular, &styled, style, text);
         if let Some(b) = bucket {
             self.state
                 .lock()
                 .unwrap()
                 .by_script
-                .insert((b, style), face.clone());
+                .insert((b, style), (regular, styled));
         }
         resolved(face)
     }
@@ -534,12 +569,23 @@ impl PixelBox {
     }
 }
 
-/// 按族名或 PostScript 名加载字体。CoreText 找不到时会静默换成别的字体，这里认出来返回 None
+/// 按族名、PostScript 名或全名加载字体。全名带字重（例如 "Maple Mono NF CN Medium"，
+/// 从 Otty 迁移过来的配置就是这样写的）时，CoreText 返回的就是那个字重。
+/// CoreText 找不到时会静默换成别的字体（Helvetica），这里认出来返回 None
 pub(super) fn load_font(name: &str, px: CGFloat) -> Option<CFRetained<CTFont>> {
     let font = unsafe { CTFont::with_name(&CFString::from_str(name), px, ptr::null()) };
-    let family = unsafe { font.family_name() }.to_string();
-    let ps = unsafe { font.post_script_name() }.to_string();
-    (family.eq_ignore_ascii_case(name) || ps.eq_ignore_ascii_case(name)).then_some(font)
+    let names = unsafe {
+        [
+            font.family_name(),
+            font.post_script_name(),
+            font.full_name(),
+            font.display_name(),
+        ]
+    };
+    names
+        .iter()
+        .any(|n| n.to_string().eq_ignore_ascii_case(name))
+        .then_some(font)
 }
 
 /// Unicode 私用区（Nerd Font 图标、powerline 符号都在这里）
@@ -663,6 +709,88 @@ mod tests {
         assert!(face_of(&f, '中').starts_with("HiraginoSans"));
     }
 
+    /// 复查：配置里写字体全名（带字重）也要认，并且用那个字重
+    #[test]
+    fn full_names_are_matched_with_their_weight() {
+        let f = fonts_with("Menlo Bold", &["Hiragino Sans W6"]);
+        assert!(f.missing().is_empty(), "{:?}", f.missing());
+        assert_eq!(f.primary[0].name(), "Menlo-Bold");
+        assert_eq!(face_of(&f, '中'), "HiraginoSans-W6");
+        // 找不到的仍然报出来，不会被 CoreText 静默换成 Helvetica
+        let f = fonts_with("Menlo Nope", &[]);
+        assert_eq!(f.missing(), ["Menlo Nope"]);
+    }
+
+    /// 复查：回退列表只用前 MAX_FALLBACK 项
+    #[test]
+    fn fallback_list_is_capped() {
+        let mut list = vec!["Menlo"; MAX_FALLBACK];
+        list.push("Hiragino Sans");
+        let f = fonts_with("Menlo", &list);
+        assert_eq!(f.fallback.len(), MAX_FALLBACK);
+        assert!(!face_of(&f, '中').starts_with("HiraginoSans"));
+    }
+
+    /// Heiti SC 常规有、粗体没有的字（复查找到 193 个这样的组合）
+    fn heiti_bold_gap() -> (CFRetained<CTFont>, char) {
+        let heiti = load_font("Heiti SC", 28.0).expect("macOS 自带 Heiti SC");
+        let bold = Face::styled(&heiti, Style::BOLD);
+        assert!(!bold.0.synthetic_bold, "Heiti SC 应当有真的粗体");
+        let menlo = load_font("Menlo", 28.0).unwrap();
+        let c = (0x2000..0x10000)
+            .filter_map(char::from_u32)
+            .find(|c| {
+                let t = c.to_string();
+                has_glyphs(&heiti, &t) && !has_glyphs(&bold.0.font, &t) && !has_glyphs(&menlo, &t)
+            })
+            .expect("没找到 Heiti SC 粗体缺的字，这条测试测不到东西");
+        (heiti, c)
+    }
+
+    /// 复查：回退字体的粗体、斜体变体缺字时，在常规字体上合成，不能画 .notdef
+    #[test]
+    fn styled_variant_without_the_glyph_falls_back_to_synthesis() {
+        let (_, c) = heiti_bold_gap();
+        let f = fonts_with("Menlo", &["Heiti SC"]);
+        let t = c.to_string();
+        for style in [Style::BOLD, Style::BOLD_ITALIC] {
+            let r = f.resolve(&t, style);
+            assert!(
+                has_glyphs(&r.face.0.font, &t),
+                "U+{:04X} {style:?} 落到 {}，没有这个字",
+                c as u32,
+                r.face.name()
+            );
+            assert!(r.face.0.synthetic_bold);
+        }
+    }
+
+    /// 复查：不配回退列表时，cascade 选的字体也有同样的问题。扫一遍 BMP 的符号和汉字，
+    /// 每个能画出来的字，在每种样式下选到的字体都要真有这个字
+    #[test]
+    fn every_style_resolves_to_a_face_with_the_glyph() {
+        let f = fonts(false);
+        let mut bad = Vec::new();
+        for c in (0x2000..0xa000).filter_map(char::from_u32) {
+            let t = c.to_string();
+            if is_private_use(c) || face_of(&f, c) == "LastResort" {
+                continue;
+            }
+            for style in [Style::BOLD, Style::ITALIC, Style::BOLD_ITALIC] {
+                let r = f.resolve(&t, style);
+                if !has_glyphs(&r.face.0.font, &t) {
+                    bad.push((c, style, r.face.name().to_owned()));
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} 个组合缺字，例如 {:?}",
+            bad.len(),
+            &bad[..bad.len().min(5)]
+        );
+    }
+
     #[test]
     fn private_use_never_reaches_system_cascade() {
         // STIX Two Math 在私用区放了自己的数学符号，以前 cascade 会把 Nerd Font 码点交给它，画出错字。
@@ -684,13 +812,14 @@ mod tests {
         }
     }
 
-    /// 只在装了 Maple Mono NF CN 的机器上跑（用户报告的场景），没装就跳过
+    /// 用户报告的场景，需要装 Maple Mono NF CN，所以默认不跑；跑的时候没装就失败，不会静默通过
     #[test]
+    #[ignore = "需要 Maple Mono NF CN：cargo test -p kelp-render --lib -- --ignored nerd_font"]
     fn nerd_font_icons_come_from_fallback_when_installed() {
-        if load_font("Maple Mono NF CN", 28.0).is_none() {
-            eprintln!("没有装 Maple Mono NF CN，跳过");
-            return;
-        }
+        assert!(
+            load_font("Maple Mono NF CN", 28.0).is_some(),
+            "没有装 Maple Mono NF CN"
+        );
         let f = fonts_with("Menlo", &["Maple Mono NF CN"]);
         for c in ['\u{e0a0}', '\u{f07c}', '\u{f135}'] {
             assert!(

@@ -13,6 +13,7 @@ kelp-core = { path = "../kelp-core" }
 png = "0.18.1"
 log = "0.4.34"
 pollster = "1.0.1"
+toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
 unicode-script = "0.5.8"
 unicode-width = "0.2.2"

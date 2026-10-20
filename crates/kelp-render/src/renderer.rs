@@ -578,9 +578,26 @@ impl Renderer {
         Ok(self.grid_size())
     }
 
-    /// 先用新的字号和 scale 建字体，成功了才提交；失败时 Renderer 保持原样（审查 #10）
+    /// 当前的字体配置
+    pub fn font_config(&self) -> &FontConfig {
+        &self.cfg.font
+    }
+
+    /// 换字体配置（family、字号、回退列表等任意一项），配置文件热重载用。和当前配置相同时什么都不做；
+    /// 失败时 Renderer 保持原样。网格尺寸变了，app 要按自己的布局用 `grid_size_for` 重新算、
+    /// resize 各个内核。`missing_fonts` 随之更新。
+    pub fn set_font(&mut self, font: FontConfig) -> anyhow::Result<()> {
+        if font != self.cfg.font {
+            self.reload_fonts(font, self.scale)?;
+        }
+        Ok(())
+    }
+
+    /// 先用新的字体配置和 scale 建字体，成功了才提交；失败时 Renderer 保持原样（审查 #10）。
+    /// UI 文字跟着换字体（tab 标题的等宽字体和回退列表）
     fn reload_fonts(&mut self, font: FontConfig, scale: f64) -> anyhow::Result<()> {
         let fonts = Arc::new(PlatformFonts::new(&font, scale)?);
+        self.ui_text.set_fonts(&font.family, &font.fallback);
         self.cfg.font = font;
         self.scale = scale;
         self.ui_scale
@@ -761,7 +778,7 @@ impl Frame<'_> {
         let mut images: [Vec<(wgpu::BindGroup, u32)>; 3] = Default::default();
         let metrics = r.cell_metrics();
         for p in &snap.images {
-            let Some((bind, size)) = r.images.lookup(&p.image, p.size_px) else {
+            let Some((bind, size)) = r.images.lookup(p) else {
                 continue;
             };
             if let Some(inst) = ImageInstance::place(p, size, origin, metrics) {

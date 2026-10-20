@@ -19,7 +19,7 @@ use objc2_core_text::{
     kCTFontWeightTrait,
 };
 
-use super::coretext::{DEFAULT_FAMILY, Face, FaceInner, PixelBox, load_font};
+use super::coretext::{DEFAULT_FAMILY, Face, FaceInner, MAX_FALLBACK, PixelBox, load_font};
 use super::{GlyphKind, RasterOutput};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,14 +77,14 @@ struct Faces {
 }
 
 pub struct UiTextSystem {
-    mono_family: String,
-    /// 和网格同一份回退列表，作为 cascade list 放在系统 cascade 前面
-    fallback: Vec<String>,
     state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
+    mono_family: String,
+    /// 和网格同一份回退列表，作为 cascade list 放在系统 cascade 前面
+    fallback: Vec<String>,
     base: HashMap<(UiFont, Weight, u32), Face>,
     faces: Faces,
 }
@@ -92,17 +92,34 @@ struct State {
 impl UiTextSystem {
     pub fn new(mono_family: &str, fallback: &[String]) -> Arc<UiTextSystem> {
         Arc::new(UiTextSystem {
-            mono_family: mono_family.to_owned(),
-            fallback: fallback.to_vec(),
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                mono_family: mono_family.to_owned(),
+                fallback: fallback.to_vec(),
+                ..Default::default()
+            }),
         })
     }
 
+    /// 换字体配置（`Renderer::set_font`）。已经交出去的 `TextMeasurer` 共用这个对象，跟着生效。
+    /// 只清基础字体的缓存；字体 id 表保留，已经排好的字形 id 仍然有效
+    pub fn set_fonts(&self, mono_family: &str, fallback: &[String]) {
+        let mut st = self.state.lock().unwrap();
+        if st.mono_family != mono_family || st.fallback != fallback {
+            st.mono_family = mono_family.to_owned();
+            st.fallback = fallback.to_vec();
+            st.base.clear();
+        }
+    }
+
     /// 回退列表放在系统默认 cascade 前面。CTLine 按这个顺序给主字体缺的字找字体
-    fn with_cascade(&self, font: CFRetained<CTFont>, size: f32) -> CFRetained<CTFont> {
-        let mut list: Vec<CFRetained<CTFontDescriptor>> = self
-            .fallback
+    fn with_cascade(
+        fallback: &[String],
+        font: CFRetained<CTFont>,
+        size: f32,
+    ) -> CFRetained<CTFont> {
+        let mut list: Vec<CFRetained<CTFontDescriptor>> = fallback
             .iter()
+            .take(MAX_FALLBACK)
             .filter_map(|name| load_font(name, size as CGFloat))
             .map(|f| unsafe { f.font_descriptor() })
             .collect();
@@ -142,11 +159,11 @@ impl UiTextSystem {
                     ptr::null(),
                 )
             }),
-            UiFont::Mono => load_font(&self.mono_family, size as CGFloat)
+            UiFont::Mono => load_font(&st.mono_family, size as CGFloat)
                 .or_else(|| load_font(DEFAULT_FAMILY, size as CGFloat))
                 .expect("没有找到 Menlo"),
         };
-        let base = self.with_cascade(base, size);
+        let base = Self::with_cascade(&st.fallback, base, size);
         let font = if weight == Weight::Regular {
             base
         } else {

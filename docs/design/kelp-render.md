@@ -139,7 +139,11 @@ pub struct CellMetrics {
   - 网格：选字顺序是主字体 → 回退列表（按顺序，用 `CTFontGetGlyphsForCharacters` 判断，【实测】每个字体每次约 0.2 µs，release）→ 系统 cascade。下面的按段缓存只放 cascade 的结果，否则会盖过列表顺序。
   - UI 文字（CTLine）：把列表的 descriptor 放在系统默认 cascade（`CTFontCopyDefaultCascadeListForLanguages`）前面，设为基础字体的 `kCTFontCascadeListAttribute`。
   - 【实测】系统 cascade 不会去找用户装的字体：Menlo 缺 Nerd Font 图标时，即使装了 Maple Mono NF CN，U+F07C 也落到 LastResort（带问号的方块），U+E0A0 落到 STIX Two Math（画出错字）。所以私用区码点（U+E000–F8FF、U+F0000 以上）在网格里只在主字体和回退列表里找，找不到就画 LastResort 的缺字方框，不交给 cascade。UI 文字的 CTLine 对私用区本来就给 LastResort（实测），不用另做处理。
-  - 主字体或列表里的字体装不上时：主字体改用 Menlo，列表里的跳过；都记 warn，名字由 `Renderer::missing_fonts()` 交给 app 显示。CoreText 找不到字体时会静默换成别的字体，所以按族名或 PostScript 名核对。
+  - 字体名可以写族名、PostScript 名或全名。写带字重的全名（例如 "Maple Mono NF CN Medium"，从 Otty 迁移过来的配置就是这样）时用那个字重，【实测】CoreText 按全名建字体时返回的就是那个字重。
+  - 主字体或列表里的字体装不上时：主字体改用 Menlo，列表里的跳过；都记 warn，名字由 `Renderer::missing_fonts()` 交给 app 显示。CoreText 找不到字体时会静默换成 Helvetica，所以要核对返回字体的族名、PostScript 名、全名和显示名。
+  - 列表最多用前 16 项，超出记 warn。
+  - 粗体、斜体：先取字体族里的字重变体；变体没有这个字（例如 Heiti SC 的粗体比常规少一些字）时，在常规字体上合成，不能画 .notdef。主字体、回退列表、cascade 三条路都这样。【实测】修之前，不配回退列表时 U+2000–9FFF 里有 696 个（字, 样式）组合选到的字体没有这个字。
+  - 换字体配置用 `Renderer::set_font(FontConfig)`（配置热重载），网格和 UI 文字一起换；网格尺寸由 app 按自己的布局用 `grid_size_for` 重新算。
   - 非 Mono 版 Nerd Font 的图标比一格宽，会压到下一格。按码点约束宽度的表（Ghostty 有，MIT 许可）等真的看到这个问题再移植。
 - 缓存两级：
   1. `(cluster 首码点的 script, style) → FaceId`：粗粒度命中，避免每个汉字都调一次 CoreText。
@@ -337,30 +341,33 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 
 接口见 `kelp_core::image` 和 kelp-core.md「内嵌图片」。代码在 `src/image/`。
 
-- **解码**：单独一个解码线程（不和字形 worker 抢 CPU）。PNG、RGB、RGBA 统一转成预乘 alpha 的 RGBA8，再用 2×2 盒式滤波生成整条 mip 链。不信任内核声明的尺寸，解码时再校验一遍；PNG 解码器的内存上限按声明尺寸给。解码失败的图记为 Failed，不画，也不影响其余内容。
+- **解码**：单独一个解码线程（不和字形 worker 抢 CPU）。PNG、RGB、RGBA 统一转成预乘 alpha 的 RGBA8，再用 2×2 盒式滤波生成整条 mip 链。不信任内核声明的尺寸，解码时再校验一遍；PNG 解码器的内存上限按声明尺寸给。解码失败（包括解码器 panic，用 `catch_unwind` 兜住）的图记为 Failed，不画，也不影响其余内容，解码线程继续处理后面的图。
+  - 任务队列最多 32 个，满了丢掉最早的任务并删掉它的条目（下次出现时重新提交）。图片被淘汰、或者被更大尺寸的重解取代时，还在排队的任务直接取消。
+  - 结果队列最多 4 个：一直不出帧（窗口被遮挡）时解码线程停下来等，解码结果不会堆在内存里。
 - **缩小**：纹理尺寸不信任上游的上限。解码时按以下三条中最严的一条，等比缩小底图（只缩不放）：
   - GPU 的纹理单边上限（`max_texture_dimension_2d`，默认 limits 是 8192）；
-  - 这次摆放显示尺寸 `size_px` 的 2 倍；
+  - 这次摆放需要的分辨率：显示尺寸 × 原图 / `src`，两个方向取要求更高的那个比例（只显示一小块时要按那一块的显示尺寸算，否则会糊）；
   - 单张图的显存预算 `max_image_bytes`（默认 64 MB，含 mip 链）。
 
-  缩小用盒式滤波，逐行解码、逐行累加，不会同时存在整张原图、RGBA 副本和 mip 链。只有交错（Adam7）PNG 要先解出整帧，这类图超过像素预算时直接拒绝。
+  缩小用盒式滤波，逐行解码、逐行累加（累加器 u64：10000² 缩到 1×1 时一个目标像素收 1 亿个像素），不会同时存在整张原图、RGBA 副本和 mip 链。只有交错（Adam7）PNG 要先解出整帧，这类图超过像素预算时直接拒绝。
   - 实测（release，M5）：74 KB 的 8000×8000 纯色 PNG，解码约 0.26 s，纹理 64.0 MB。进程峰值 RSS 159 MB，空载基线 25 MB。多出的约 134 MB 推断是解码结果和 GPU 纹理（含上传暂存）各 64 MB，没有逐项验证。
-  - 已知限制：一张图按第一次摆放的显示尺寸解码。之后如果以更大的尺寸摆放，会是放大后的效果，不会重新解码。
+  - 之后以更大的尺寸摆放时（例如先画一格缩略图、再显示大图），按新尺寸重新解码，结果回来之前照常画旧纹理。摆小了不重解，靠 mip。
 - **纹理缓存**：按 `ImageId` 缓存，每张图一个 `Rgba8Unorm` 纹理（和网格一样在 sRGB 空间混合）。
   - 第一次见到某张图时交给解码线程，这一帧不画；解码完调用 waker，下一帧开始时上传。
   - 结果回来时，只接收条目仍在等待、且任务号是最近一次提交的那个。这样同一张图被提交两次时，不会建两个纹理、把显存记两遍。
   - 连续 `ttl_frames`（默认 300）帧没画过就释放。
-  - 所有纹理（含 mip）总量不超过 `max_gpu_bytes`（默认 256 MB），超出时先淘汰最久没画过的；本帧在画的图不淘汰。
+  - 所有纹理（含 mip）总量不超过 `max_gpu_bytes`（默认 256 MB）。新纹理放不下时先淘汰上一帧没画过的（最久没画的先走）；还放不下（同时可见的图太多）就丢掉它最大的几级 mip，用更小的纹理，图仍然画出来。缩到 1×1 还放不下时照常上传，总量最多超出几个字节。因预算缩小的图之后不会自动换回大纹理。
   - 用 `Renderer::image_stats()` 可以查看缓存状态。
 - **几何**：从锚点格左上角加 `offset_px` 处开始画，尺寸直接用内核算好的 `size_px`，取样区域是 `src`（按原图尺寸换算成 UV，所以纹理缩小过也不受影响）。裁剪区是网格的格子区域（和 pane 区域取交集），不包括 padding，所以部分滚出视口（`row` 为负数）的图不会画进留白。
   - 片元着色器把 UV 夹在 `src` 往里缩半个像素的范围内，线性过滤不会混进 `src` 之外的像素。
   - 采样器是三线性的，缩小时自动选 mip 级，截图缩小时不会出现摩尔纹。
 - **叠放**：每个 pane 按这个顺序画：BelowBackground 图片 → 背景 → BelowText 图片 → 下划线 / 字形 / 删除线 → AboveText 图片 → 光标浮层。默认背景色的格子没有背景实例，所以 BelowBackground 图片在这些格子里可见。同一层按快照的顺序画（内核已按 z 排好）。
 - **每帧重算**：图片实例每帧根据 `snap.images` 重新计算，一张图一次 draw。摆放很少，不需要做增量。
-- **placeholder**：带 `CellFlags::IMAGE_PLACEHOLDER` 的格子不画字形，背景照常画。
+- **placeholder**：带 `CellFlags::IMAGE_PLACEHOLDER` 的格子不画字形，背景照常画。内核没设标志时，字符是 U+10EEEE 的格子也不画字形（兜底，否则画成缺字方框）。
 - **测试**：离屏 golden 测试在 `tests/image.rs`。
   - 覆盖：三种格式、三层遮挡、同层顺序、`src` / 偏移 / 像素尺寸、滚动和部分滚出视口、placeholder、TTL 淘汰后重新出现、显存上限、mip 过滤、坏 PNG。
   - 审查 #1–#4 的回归测试：超过纹理上限、显示尺寸和预算、重复解码结果、留白裁剪。
+  - 复查的回归测试：累加器溢出、解码器 panic、只显示一小块、摆大后重解、可见图片的总预算、任务队列上限和取消、结果队列上限。
   - 8000×8000 的大图测试默认 ignore，用 release 跑。
 
 ## 6. 对内核 / 渲染快照接口的需求
@@ -534,7 +541,12 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 - `terminal`：默认前景、背景、光标、光标下文字、选区、16 个 ANSI 色。通过 `theme.palette()` 交给内核（`TerminalCore::set_palette`），因为 OSC 4/10/11/12 的查询由内核应答；256 色里 16–255 仍是 xterm 的色立方和灰阶。
 - `ui`：tab 栏、分隔线、文字、agent 状态色（blocked、done、error）、浮层状态条。app 画 UiList 时从 `renderer.theme().ui` 取。
 - `RenderConfig::theme` 设初始主题，`renderer.set_theme(theme)` 运行中切换；切换时 app 还要对每个终端调用 `set_palette(&theme.palette())`，并重建 UiList。
-- `Theme::dark()` 是第一版默认值，除 4 号蓝和 12 号亮蓝外和 xterm 默认调色板逐个相同（有测试保证）。`Theme::light()` 是草案，前景对背景的对比度 ≥ 7，ANSI 色（7、15 除外）≥ 3，等用户决定第一版是否跟随系统外观。
+- `Theme::dark()` 是第一版默认值，除 4 号蓝和 12 号亮蓝外和 xterm 默认调色板逐个相同（有测试保证）。`Theme::light()` 前景对背景的对比度 ≥ 7，ANSI 色（7、15 除外）≥ 3，等用户决定第一版是否跟随系统外观。
+- 主题文件（TOML，schema 见 docs/research/theming.md §10.2）由 `Theme::from_toml(src, &ThemeOverrides)` 解析。自带主题放在 `crates/kelp-render/themes/`，用同一个解析器加载，列表是 `theme::builtin_themes()`；按名字找主题归 app。
+  - 宽松解析：只有 TOML 语法错、`[terminal]` 的必填项（前景、背景、16 色）缺失或写错才整份失败；其余问题（可选项写错、不认识的键、明确写的颜色对比度不够）记成 `ThemeProblem`，主题照常生效。
+  - `config.toml` 的 `[colors]` 由 `ThemeOverrides::from_table` 解析，先合并再推导，覆盖了背景，推导色也跟着变。
+  - `[ui]` 缺的颜色从 `[terminal]` 推导，再过对比度测试：text 对 chrome 和活动 tab 背景 ≥ 4.5，text_dim、accent、状态色对 chrome ≥ 3。不够时往白（深色）或黑（浅色）方向调亮度，取刚好达标的最小调整。
+  - 明暗用 `kelp_core::Appearance`：`[meta] appearance`，没写时按背景亮度判断（`Appearance::from_background`），通过 `palette()` 交给内核应答 DSR 996。
 - 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。
 
 ## 8. 第一版验收指标
