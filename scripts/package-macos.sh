@@ -29,14 +29,13 @@ cargo clean --release -p kelp-app -p kelp-cli
 MACOSX_DEPLOYMENT_TARGET=$min_macos cargo build --release -p kelp-app -p kelp-cli
 version=$(cargo pkgid -p kelp-app | sed 's/.*[#@]//')
 
+# 先在临时目录（TMPDIR）里组装、签名、校验，全部成功才换掉旧的 Kelp.app：中途失败时旧的还在，
+# 也不留半个包。脚本被 SIGKILL 时 trap 不运行，组装到一半的包留在 TMPDIR 里，不在输出目录里。
 tmp=$(mktemp -d)
-# 先在输出目录旁边组装、签名、校验，全部成功才换掉旧的 Kelp.app：中途失败时旧的还在，也不留
-# 半个包。和输出目录在同一个卷上，最后的 mv 只是改名。
-mkdir -p "$out"
-stage=$(mktemp -d "$out/.Kelp.app.XXXXXX")
-trap 'rm -rf "$tmp" "$stage"' EXIT
+stage=
+trap 'rm -rf "$tmp" ${stage:+"$stage"}' EXIT
 final=$app
-app="$stage/Kelp.app"
+app="$tmp/Kelp.app"
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 # 两个可执行文件放在一起：用户自己配的 agent hook 调 `kelp`，要能在 app 里找到它。
@@ -105,8 +104,14 @@ codesign --force --sign - --identifier com.hjdmlabs.kelp.cli "$app/Contents/MacO
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 
+# 换上新包：先拷到输出目录里的隐藏目录（TMPDIR 和输出目录可能不在同一个卷上），再改名。只有在
+# 这次拷贝的几秒内被 SIGKILL，才会在输出目录里留下 .Kelp.app.XXXXXX，可以直接删掉。
+mkdir -p "$out"
+stage=$(mktemp -d "$out/.Kelp.app.XXXXXX")
+ditto "$app" "$stage/Kelp.app"
+codesign --verify --strict "$stage/Kelp.app"
 rm -rf "$final"
-mv "$app" "$final"
+mv "$stage/Kelp.app" "$final"
 app=$final
 # Finder 和 Dock 按修改时间刷新图标缓存。
 touch "$app"

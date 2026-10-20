@@ -11,7 +11,17 @@ pub fn open_in_text_editor(
     path: &Path,
     on_failure: impl FnOnce(String) + Send + 'static,
 ) -> std::io::Result<()> {
-    let child = Command::new("/usr/bin/open")
+    open_with(Path::new("/usr/bin/open"), path, on_failure)
+}
+
+/// [`open_in_text_editor`] 的实现，`program` 是执行的程序。测试换成必然失败的程序，不运行
+/// `open`。
+fn open_with(
+    program: &Path,
+    path: &Path,
+    on_failure: impl FnOnce(String) + Send + 'static,
+) -> std::io::Result<()> {
+    let child = Command::new(program)
         .arg("-t")
         .arg(path)
         .stdin(Stdio::null())
@@ -51,15 +61,27 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    /// 不存在的文件：`open` 不启动任何 app 就失败，原因经 `on_failure` 回来。不弹窗口。
+    /// 程序失败时，原因经 `on_failure` 在后台线程上回来。用 `/usr/bin/false` 代替 `open`，
+    /// 测试不运行 `open`。
     #[test]
-    fn a_missing_file_reports_why() {
-        let path = Path::new("/nonexistent-kelp-test/missing.toml");
-        assert!(!path.exists());
+    fn a_failed_open_reports_why() {
         let (tx, rx) = mpsc::channel();
-        open_in_text_editor(path, move |reason| tx.send(reason).unwrap()).unwrap();
+        let path = Path::new("/nonexistent-kelp-test/missing.toml");
+        open_with(Path::new("/usr/bin/false"), path, move |reason| {
+            tx.send(reason).unwrap()
+        })
+        .unwrap();
         let reason = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert!(reason.contains("missing.toml"), "{reason}");
+        assert_eq!(reason, "open exited with exit status: 1");
+    }
+
+    /// 程序启动不了：直接返回错误，不调 `on_failure`。
+    #[test]
+    fn a_missing_program_is_an_error() {
+        let program = Path::new("/nonexistent-kelp-test/open");
+        let path = Path::new("/nonexistent-kelp-test/missing.toml");
+        let err = open_with(program, path, |_| panic!("on_failure called")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

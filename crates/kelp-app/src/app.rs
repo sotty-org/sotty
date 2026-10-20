@@ -3430,8 +3430,10 @@ enum ContextTarget {
 }
 
 /// Rename 的 sheet 原样确认了程序设的标题：不算起名字，否则之后程序再改标题就不跟着变了。
+/// `prefill` 是预填的 `pane.title`，已经是 [`crate::tabbar::display_title`] 处理过的样子；
+/// `name` 按存名字时的同一个函数处理后再比（`Pane::set_custom_title`），两边才一致。
 fn keeps_program_title(custom: Option<&str>, prefill: &str, name: &str) -> bool {
-    custom.is_none() && name.trim() == prefill.trim()
+    custom.is_none() && crate::tabbar::display_title(name) == prefill
 }
 
 /// tab 上的双击（重命名）：同一个 tab 上两次按下，间隔不超过系统的双击间隔，中间没有点过
@@ -4336,15 +4338,19 @@ mod tests {
         assert!(keeps_program_title(None, "vim", "vim"));
         assert!(!keeps_program_title(None, "vim", "editor"));
         assert!(!keeps_program_title(None, "vim", ""));
-        // 两头多敲了空格也算原样确认。
+        // 两头多敲了空格、带着 agent 的状态字形或看不见的字符，存下来也是 "vim"，算原样确认。
         assert!(keeps_program_title(None, "vim", "  vim "));
+        assert!(keeps_program_title(None, "vim", "✳ vim"));
+        assert!(keeps_program_title(None, "vim", "v\u{200B}im"));
         // 已经起过名字：原样确认就是保留这个名字，清空才恢复。
         assert!(!keeps_program_title(Some("editor"), "editor", "editor"));
     }
 
-    /// sheet 开着时程序把标题从 vim 改成了 bash：原样确认预填的 vim 不是起名字。
+    /// sheet 开着时程序把标题从 vim 改成了 bash：原样确认预填的 vim 不是起名字。只测了纯函数：
+    /// 打开 sheet 时记下 prefill、确认时把它交回 `renamed` 的接线没有自动测试（kelp-shell.md
+    /// §7 第 19 项手动验证）。
     #[test]
-    fn the_prefill_not_the_current_title_decides() {
+    fn keeps_program_title_compares_with_the_prefill() {
         assert!(keeps_program_title(None, "vim", "vim"));
         assert!(!keeps_program_title(None, "vim", "bash"));
     }
