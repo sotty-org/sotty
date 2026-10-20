@@ -301,7 +301,8 @@ mod tests {
         );
     }
 
-    // 下面三组照搬 Ghostty `Glyph.zig` 的 "Constraints" 测试（不依赖生成表的那几组）
+    // 下面三组照搬 Ghostty `Glyph.zig` 的 "Constraints" 测试里约束写死在代码里的三组（ASCII、Symbol、
+    // Emoji），不依赖生成表
 
     #[test]
     fn no_constraint_leaves_glyphs_alone() {
@@ -367,6 +368,9 @@ mod tests {
         );
     }
 
+    /// 照搬上游 "Nerd Font stretch" 那一组：约束参数来自生成表 `nerd_font_attributes.zig` 里 0xE0C0
+    /// （nf-ple-flame_thick）那一项，Kelp 没有移植那张表，这里手抄了它的 size 和两个对齐（去掉了
+    /// Kelp 不支持的 `height = .cell`）；字形包围盒和期望值照搬上游
     #[test]
     fn stretch_covers_the_cells() {
         let c = Constraint {

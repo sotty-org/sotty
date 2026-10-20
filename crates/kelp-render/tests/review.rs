@@ -291,64 +291,8 @@ fn measured_width_matches_drawn_width() {
     }
 }
 
-/// #4：换字号时不能等 worker 把队列里的冷字形画完
-#[test]
-fn font_change_does_not_wait_for_queued_glyphs() {
-    let cfg = RenderConfig {
-        font: FontConfig {
-            family: "Menlo".into(),
-            size_pt: 14.0,
-            fallback: Vec::new(),
-            cell_height: 1.0,
-            language: Some("zh-Hans".into()),
-            thicken: false,
-        },
-        padding: 0.0,
-        ..Default::default()
-    };
-    let mut r = Renderer::new_offscreen(
-        GpuContext::new().unwrap(),
-        (1, 1),
-        2.0,
-        cfg,
-        Arc::new(|| {}),
-    )
-    .unwrap();
-    let m = r.cell_metrics();
-    let (cols, rows) = (160u16, 50u16);
-    r.resize((cols as u32 * m.cell_w as u32, rows as u32 * m.cell_h as u32));
-    let mut t = AlacrittyTerminal::new(&TermConfig {
-        size: GridSize {
-            cols,
-            rows,
-            cell_width_px: m.cell_w,
-            cell_height_px: m.cell_h,
-        },
-        scrollback_bytes: 1 << 20,
-        palette: Palette::xterm(),
-        identity: Identity {
-            name: "K".into(),
-            version: "0".into(),
-        },
-        clipboard: ClipboardPolicy::default(),
-        sync_timeout: Duration::from_millis(150),
-    });
-    let s: String = (0x4E00u32..0x4E00 + 80 * 50)
-        .filter_map(char::from_u32)
-        .collect();
-    t.advance(s.as_bytes(), Instant::now());
-    let (mut snap, mut pane) = (RenderSnapshot::default(), PaneView::default());
-    t.snapshot(&mut snap);
-    r.render(&mut pane, &mut snap);
-    let t0 = Instant::now();
-    r.set_font_size(15.0).unwrap();
-    let took = t0.elapsed();
-    // 审查时（不取消）阻塞 178 ms；取消后只等正在画的那一个字
-    assert!(
-        took < Duration::from_millis(60),
-        "set_font_size 阻塞了 {took:?}"
-    );
-}
+// #4（换字号时不能等 worker 把队列里的冷字形画完）：不计时的版本在 glyph 的单元测试
+// `dropping_glyphs_skips_queued_jobs` 里
 
 /// #7：UI 字形本帧放不进图集时，下一帧要补上，不能永久缺字
 #[test]

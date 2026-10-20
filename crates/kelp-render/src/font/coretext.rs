@@ -1128,9 +1128,13 @@ mod tests {
         let (l2, r2) = ink_span(&f.rasterize(&t, &r, 2));
         assert!(l2 >= -1 && r2 <= 2 * cw + 1, "2 格: 墨迹 {l2}..{r2}");
         assert!(r2 - l2 > cw, "2 格时不该缩小: 墨迹宽 {}", r2 - l2);
-        // 普通字符不受影响
-        let (_, out) = raster(&f, "g", Style::REGULAR, 1);
-        assert_eq!(out.offset, raster(&f, "g", Style::REGULAR, 1).1.offset);
+        // 普通字符不经过约束：和不约束直接画的结果一样
+        let (r, out) = raster(&f, "g", Style::REGULAR, 1);
+        let plain = f.raster_mask(&r.face.0, "g", cw as f64, None);
+        assert_eq!(
+            (out.offset, out.width, out.height, &out.pixels),
+            (plain.offset, plain.width, plain.height, &plain.pixels)
+        );
     }
 
     #[test]

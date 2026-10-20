@@ -738,19 +738,7 @@ impl PaneView {
                     cell.flags.contains(CellFlags::BOLD),
                     cell.flags.contains(CellFlags::ITALIC),
                 );
-                // Nerd Font 图标（私用区码点，不含程序化的 powerline）后一格是空格时可以占 2 格，
-                // 否则缩到 1 格（font/constraint.rs）
-                let span = if cell.flags.contains(CellFlags::WIDE)
-                    || (cell.extra == 0
-                        && crate::font::is_private_use(cell.ch)
-                        && !crate::sprite::covers(cell.ch)
-                        && row.cells.get(c + 1).is_some_and(|n| {
-                            n.ch == ' ' && n.extra == 0 && !n.flags.contains(CellFlags::WIDE)
-                        })) {
-                    2
-                } else {
-                    1
-                };
+                let span = constraint_width(&row.cells, c);
                 // 绝大多数格子是单个码点：直接用 char 做键，不经过字符串
                 let key = match row.grapheme(cell) {
                     Some(text) => ctx.glyphs.key(text, style, span),
@@ -1062,6 +1050,49 @@ pub(crate) struct GridDraw {
     pub overlay: std::ops::Range<u32>,
 }
 
+/// 格子里的字形约束到几格（font/constraint.rs）。宽字符 2 格；Nerd Font 图标（私用区码点，不含
+/// 程序化的 powerline）后一格空着时可以占 2 格，否则 1 格。
+///
+/// 规则移植自 Ghostty（https://github.com/ghostty-org/ghostty ，commit 765ea37）`src/renderer/cell.zig`
+/// 的 `constraintWidth`，Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors，MIT 许可，
+/// 全文见 crate 根目录的 LICENSE-ghostty。
+/// Kelp: Ghostty 的"符号"是一张按码点生成的表，这里只算私用区。
+fn constraint_width(cells: &[Cell], c: usize) -> u8 {
+    let cell = &cells[c];
+    if cell.flags.contains(CellFlags::WIDE) {
+        return 2;
+    }
+    let symbol = |ch: char| crate::font::is_private_use(ch);
+    if cell.extra != 0 || !symbol(cell.ch) || crate::sprite::covers(cell.ch) {
+        return 1;
+    }
+    // 行尾只能 1 格
+    let Some(next) = cells.get(c + 1) else {
+        return 1;
+    };
+    // 前一格也是图标：约束成 1 格，几个图标连着时宽度一致、对得齐。前一格是 powerline 这类
+    // 图形元素时不算
+    if c > 0 && symbol(cells[c - 1].ch) && !is_graphics_element(cells[c - 1].ch) {
+        return 1;
+    }
+    if next.extra == 0
+        && !next.flags.contains(CellFlags::WIDE)
+        && matches!(next.ch, '\0' | ' ' | '\u{2002}')
+    {
+        2
+    } else {
+        1
+    }
+}
+
+/// 终端里的图形：框线、块元素、Legacy Computing、powerline（Ghostty `isGraphicsElement`）
+fn is_graphics_element(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2500..=0x259F | 0x1FB00..=0x1FBFF | 0x1CC00..=0x1CEBF | 0xE0B0..=0xE0D7
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,5 +1141,32 @@ mod tests {
         assert!(fg.r < p.indexed[1].r);
         let rev = CellColors::new(&p, true, 1.0, false);
         assert_eq!(pair(rev.cell(&Cell::BLANK)), (p.bg, p.fg));
+    }
+
+    /// Nerd Font 图标占几格（Ghostty `constraintWidth` 的规则）
+    #[test]
+    fn icon_constraint_width_follows_neighbours() {
+        const I: char = '\u{f015}';
+        let cells = |text: &str| -> Vec<Cell> {
+            text.chars().map(|ch| Cell { ch, ..Cell::BLANK }).collect()
+        };
+        let widths = |text: &str| -> Vec<u8> {
+            let row = cells(text);
+            (0..row.len()).map(|c| constraint_width(&row, c)).collect()
+        };
+        // 后一格空着才占 2 格；行尾 1 格
+        assert_eq!(widths(&format!("{I} ")), [2, 1]);
+        assert_eq!(widths(&format!("{I}\u{2002}")), [2, 1]);
+        assert_eq!(widths(&format!("{I}i")), [1, 1]);
+        assert_eq!(widths(&format!("a{I}")), [1, 1]);
+        // 前一格也是图标：两个都 1 格，宽度一致（复查员实测 "II " 时第二个占了 2 格）
+        assert_eq!(widths(&format!("{I}{I} ")), [1, 1, 1]);
+        // 前一格是 powerline 分隔符（图形元素）不算图标
+        assert_eq!(widths(&format!("\u{e0b0}{I} ")), [1, 2, 1]);
+        // 程序化画的 powerline 本身不约束；宽字符总是 2 格
+        assert_eq!(widths("\u{e0b0} "), [1, 1]);
+        let mut wide = cells("中 ");
+        wide[0].flags |= CellFlags::WIDE;
+        assert_eq!(constraint_width(&wide, 0), 2);
     }
 }

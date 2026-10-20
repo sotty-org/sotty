@@ -8,7 +8,9 @@
 //!
 //! `lock`：真实的 PTY 线程（kelp-term）+ kelp-vt 内核，子进程 `cat` 一个带颜色的大文件；主线程按
 //! 120 Hz 拿内核锁、取快照、离屏画一帧，记录拿锁的等待时间（§9 内核锁争用）。同一次运行里先跑一轮
-//! 主线程不取快照的基线，比较两轮的吞吐量。
+//! 主线程不取快照的基线，比较两轮的吞吐量。带 `--features lock-stats` 编译时，再输出 PTY 线程每次
+//! 持锁的墙钟时长、CPU 时间和被挤下 CPU 的时间（kelp-term 的 `lock_stats`），两轮各一组（`base_hold_*`、
+//! `run_hold_*`）。
 //!
 //! 内容生成与原型相同：xorshift64* 同一个种子，ASCII 随机字符、随机 truecolor 前景、背景取 1/3 亮度、随机粗斜体。
 
@@ -450,12 +452,14 @@ fn lock(a: &Args) {
     grid.rows = a.rows;
 
     // 基线：主线程不碰内核，只等 cat 结束
+    let _ = holds("base");
     let t = Instant::now();
     let (_core, done) = spawn_cat(grid, &path);
     while !done.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(2));
     }
     let base_secs = t.elapsed().as_secs_f64();
+    let base_holds = holds("base");
 
     // 正常出帧：120 Hz 拿锁、取快照、画一帧
     let (core, done) = spawn_cat(grid, &path);
@@ -483,11 +487,12 @@ fn lock(a: &Args) {
         }
     }
     let run_secs = t.elapsed().as_secs_f64();
+    let run_holds = holds("run");
     let frames = wait.len();
     let max = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max);
     let wait_max = max(&wait);
     println!(
-        "JSON {{\"cmd\":\"lock\",\"cols\":{},\"rows\":{},\"mb\":{:.1},\"frames\":{},\"lock_wait_p50\":{:.3},\"lock_wait_p99\":{:.3},\"lock_wait_max\":{:.3},\"snapshot_p50\":{:.3},\"snapshot_p99\":{:.3},\"draw_p50\":{:.3},\"draw_p99\":{:.3},\"base_mb_s\":{:.1},\"run_mb_s\":{:.1}}}",
+        "JSON {{\"cmd\":\"lock\",\"cols\":{},\"rows\":{},\"mb\":{:.1},\"frames\":{},\"lock_wait_p50\":{:.3},\"lock_wait_p99\":{:.3},\"lock_wait_max\":{:.3},\"snapshot_p50\":{:.3},\"snapshot_p99\":{:.3},\"draw_p50\":{:.3},\"draw_p99\":{:.3},\"base_mb_s\":{:.1},\"run_mb_s\":{:.1}{}{}}}",
         a.cols,
         a.rows,
         bytes / 1048576.0,
@@ -501,5 +506,36 @@ fn lock(a: &Args) {
         pct(&mut draw, 0.99),
         bytes / 1048576.0 / base_secs,
         bytes / 1048576.0 / run_secs,
+        base_holds,
+        run_holds,
     );
+}
+
+/// 取走 PTY 线程到目前为止的持锁记录，返回接在 JSON 后面的字段（以逗号开头），同时在 stderr 打一行
+/// 给人看。没开 `lock-stats` feature 时返回空串
+#[cfg(feature = "lock-stats")]
+fn holds(round: &str) -> String {
+    let (records, dropped) = kelp_term::lock_stats::take();
+    let Some(s) = kelp_term::lock_stats::Summary::of(&records) else {
+        return format!(",\"{round}_hold_count\":0");
+    };
+    eprintln!("{round}: {s}; dropped {dropped}");
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    format!(
+        ",\"{round}_hold_count\":{},\"{round}_hold_dropped\":{dropped},\"{round}_hold_wall_p50\":{:.3},\"{round}_hold_wall_p99\":{:.3},\"{round}_hold_wall_max\":{:.3},\"{round}_hold_cpu_p99\":{:.3},\"{round}_hold_cpu_max\":{:.3},\"{round}_hold_off_cpu_p99\":{:.3},\"{round}_hold_off_cpu_max\":{:.3},\"{round}_hold_bytes_p50\":{}",
+        s.count,
+        ms(s.wall_p50),
+        ms(s.wall_p99),
+        ms(s.wall_max),
+        ms(s.cpu_p99),
+        ms(s.cpu_max),
+        ms(s.off_cpu_p99),
+        ms(s.off_cpu_max),
+        s.bytes_p50,
+    )
+}
+
+#[cfg(not(feature = "lock-stats"))]
+fn holds(_round: &str) -> String {
+    String::new()
 }

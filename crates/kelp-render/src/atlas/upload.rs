@@ -131,16 +131,17 @@ impl Uploads {
         });
     }
 
-    /// 把攒下的字形拷进图集。纹理层数要在调用前扩好。
+    /// 把攒下的字形拷进图集。纹理层数要在调用前扩好。staging buffer 映射失败（设备丢了）时
+    /// 这批字形丢掉，返回 false
     pub fn flush(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         mask: &AtlasTexture,
         color: &AtlasTexture,
-    ) {
+    ) -> bool {
         if self.items.is_empty() {
-            return;
+            return true;
         }
         // 两张暂存图和超宽字形首尾相接放进一个 buffer。各段长度都是行宽（256 的倍数）的整数倍，
         // 所以每段的起点都满足 copy 对偏移的对齐要求
@@ -160,9 +161,10 @@ impl Uploads {
         });
         {
             // 直接写进映射区，不再先拼一个整块的 Vec 再拷一遍
-            let mut view = buffer
-                .get_mapped_range_mut(..)
-                .expect("mapped_at_creation 的 buffer 一定可以映射");
+            let Ok(mut view) = buffer.get_mapped_range_mut(..) else {
+                self.clear();
+                return false;
+            };
             let mut put = |at: u64, data: &[u8]| {
                 if !data.is_empty() {
                     view.slice(at as usize..at as usize + data.len())
@@ -209,6 +211,12 @@ impl Uploads {
                 },
             );
         }
+        self.clear();
+        true
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
         self.mask.clear();
         self.color.clear();
         self.big.clear();
@@ -269,5 +277,26 @@ mod tests {
         assert_eq!(data.len(), 4608 * 2);
         assert_eq!(&data[4608..4608 + 4400], &px[4400..]);
         assert!(u.color.data.is_empty());
+    }
+
+    /// 设备已经无效（destroy 之后），staging buffer 映射失败：不 panic，这批丢掉、返回 false，
+    /// 下一次 flush 不再带着它们
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn flush_drops_the_batch_when_the_buffer_cannot_be_mapped() {
+        use crate::gpu::{GpuContext, GpuErrorPolicy};
+        let ctx = GpuContext::with_policy(GpuErrorPolicy::Log).unwrap();
+        let device = &ctx.device;
+        let mask = AtlasTexture::new(device, "mask", wgpu::TextureFormat::R8Unorm, 64, 1);
+        let color = AtlasTexture::new(device, "color", wgpu::TextureFormat::Rgba8Unorm, 64, 1);
+        let mut u = Uploads::default();
+        u.push(p(), 2, 2, 1, &[9; 4]);
+        u.push(p(), 1, 1, 4, &[9; 4]);
+        device.destroy();
+        let mut enc = device.create_command_encoder(&Default::default());
+        assert!(!u.flush(device, &mut enc, &mask, &color));
+        assert!(u.items.is_empty());
+        assert!(u.mask.data.is_empty() && u.color.data.is_empty());
+        assert!(u.flush(device, &mut enc, &mask, &color));
     }
 }

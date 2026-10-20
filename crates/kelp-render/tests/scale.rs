@@ -241,3 +241,63 @@ fn scale_change_with_selection() {
 fn scale_change_with_preedit() {
     check(false, true);
 }
+
+/// 状态条这类 UI：app 只在内容或位置变了时重建 UiList，换屏后逻辑坐标不变，列表不会重建。
+/// 列表里只存文字和排版要求（不存测量结果），渲染端按当前 scale 重新排版：换 scale 以后拿旧列表画，
+/// 要和新建的渲染器拿新列表画逐像素一样（包括按宽度截断的省略号）
+#[test]
+fn ui_lists_built_before_a_scale_change_follow_the_new_scale() {
+    use kelp_render::ui::{Border, Overflow};
+    let build = |r: &Renderer| {
+        let mut ui = UiList::new(r.text_measurer());
+        let area = Rect::new(8.0, H - 30.0, 220.0, 22.0);
+        ui.rect(
+            area,
+            RectStyle {
+                fill: Some(Rgba::rgb(40, 40, 40)),
+                border: Some(Border {
+                    width: 1.0,
+                    color: Rgba::rgb(90, 90, 90),
+                }),
+                radius: 5.0,
+            },
+        );
+        ui.push_clip(area);
+        ui.text(
+            [area.x + 8.0, area.y + 15.0],
+            "https://example.com/a/very/long/path/that/does/not/fit/in/the/status/bar",
+            &TextStyle {
+                font: UiFont::System,
+                size_pt: 11.0,
+                weight: Weight::Regular,
+                color: Rgba::rgb(230, 230, 230),
+            },
+            TextLayout {
+                max_width: Some(area.w - 16.0),
+                overflow: Overflow::Ellipsis,
+            },
+        );
+        ui.pop_clip();
+        ui
+    };
+    let draw = |r: &mut Renderer, ui: &mut UiList| {
+        let mut frame = r.begin_frame();
+        frame.ui(ui);
+        assert!(matches!(frame.present(), FrameOutcome::Presented(_)));
+        r.read_offscreen().unwrap().2
+    };
+    let mut r = renderer(2.0);
+    let mut ui = build(&r);
+    let at_2x = draw(&mut r, &mut ui);
+    assert!(at_2x.chunks(4).any(|p| p[1] > 200), "没画出文字");
+    r.set_scale_factor(1.0).unwrap();
+    r.resize((W as u32, H as u32));
+    let reused = draw(&mut r, &mut ui);
+    let mut fresh = renderer(1.0);
+    let mut fresh_ui = build(&fresh);
+    let want = draw(&mut fresh, &mut fresh_ui);
+    assert!(
+        reused == want,
+        "换到 1x 以后，旧的 UiList 画出来和新建的不一样"
+    );
+}

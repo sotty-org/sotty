@@ -7,7 +7,6 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.104"
 bytemuck = { version = "1.25.2", features = ["derive"] }
-cosmic-text = "0.19.0"
 etagere = "0.3.0"
 kelp-core = { path = "../kelp-core" }
 png = "0.18.1"
@@ -18,6 +17,12 @@ tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "
 unicode-script = "0.5.8"
 unicode-width = "0.2.2"
 wgpu = "30.0.1"
+# 只给 `render-bench lock` 用：打开 kelp-term 的持锁统计（设计文档 §9.1），默认不编
+kelp-term = { path = "../kelp-term", optional = true, features = ["lock-stats"] }
+
+[features]
+# cargo run --release -p kelp-render --features lock-stats --example render-bench -- lock
+lock-stats = ["dep:kelp-term"]
 
 [dev-dependencies]
 kelp-vt = { path = "../kelp-vt" }
