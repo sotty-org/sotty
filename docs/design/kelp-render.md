@@ -132,7 +132,7 @@ pub struct CellMetrics {
   - 四种样式按主字体取（下一条）：主字体是 Medium 时，常规 Medium、粗体 Bold、斜体 MediumItalic、粗斜 BoldItalic，正好是"把 Medium 当常规字重、更粗的当粗体"；主字体本身就是 Bold 时，向族里要粗体拿回来的还是 Bold，粗体字和普通字看不出区别，所以这种情况合成加粗（下一条）。
 - 粗体、斜体：`CTFontCreateCopyWithSymbolicTraits`。返回空时合成：
   - 粗体：`kCGTextFillStroke`，描边宽度 `max(字号像素 / 24, 1)` 像素（`raster_mask`）。13pt@2x 约 1.08 px，24pt@2x 2 px。【事实，读源码】Ghostty 765ea37 `font/face/coretext.zig` 的 `syntheticBold` 用 `max(字号点数 / 14, 1)`；【推断】它的绘制坐标是像素，13pt@2x 约 0.93 → 1 px，24pt@2x 约 1.71 px，和我们差不多。系数沿用原来的 1/24，没有为这次改动重新调。
-  - 主字体本身已经带粗体位（font.family 写成 "… Bold"、"… SemiBold" 等）时，粗体、粗斜体在主字体（粗斜体是它的斜体字重）上合成加粗，常规、斜体不合成（`Face::styled`）。判断用 `CTFontGetSymbolicTraits` 的粗体位，不用 weight ≥ Bold：【实测】Maple Mono NF CN 的 SemiBold（weight 0.3）、PingFangSC-Semibold 也带粗体位，向族里要粗体拿回的还是它自己，按 weight 判断会漏掉；Medium（0.2）不带粗体位，要粗体能拿到真 Bold。测试：`bold_primary_still_gets_a_heavier_bold`（Menlo-Bold 的粗体墨迹比常规多，PingFangSC-Semibold 的粗体合成）、`regular_and_medium_primaries_use_the_real_bold`（Menlo、HelveticaNeue-Medium 四种样式取真字重、不合成）。
+  - 主字体本身已经带粗体位（font.family 写成 "… Bold"、"… SemiBold" 等）时，粗体、粗斜体在主字体（粗斜体是它的斜体字重）上合成加粗，常规、斜体不合成（`Face::styled`）。判断用 `CTFontGetSymbolicTraits` 的粗体位，不用 weight ≥ Bold：【实测】Maple Mono NF CN 的 SemiBold（weight 0.3）、PingFangSC-Semibold 也带粗体位，向族里要粗体拿回的还是它自己，按 weight 判断会漏掉；Medium（0.2）不带粗体位，要粗体能拿到真 Bold。这条规则也用在回退字体上（回退字体同样经过 `Face::styled`）：【复查员实测】主字体是 HelveticaNeue-Medium 时，泰文、阿拉伯文和 → 的回退字体本身就是 Bold，这些字的粗体会在 Bold 上再合成，在预期内。测试：`bold_primary_still_gets_a_heavier_bold`（Menlo-Bold 的粗体墨迹比常规多，PingFangSC-Semibold 的粗体合成）、`regular_and_medium_primaries_use_the_real_bold`（Menlo、HelveticaNeue-Medium 四种样式取真字重、不合成）。
   - 斜体：文本矩阵加约 12° 的错切。
 - 度量：`CTFontGetAscent` / `GetDescent` / `GetLeading` 和 `CTFontGetUnderlinePosition` / `GetUnderlineThickness`；cell 宽用 `M` 的 advance 取整，口径与原型一致。
 - 行高：`FontConfig::cell_height`（`[font] cell_height`），浮点倍数，乘在上面算出的自然行高上，0.8–2.0，默认 1.0。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15。格子按倍数加高或压低，基线、下划线、删除线一起挪半个差值，字形在格子里垂直居中；框线、块元素、powerline 本来就按 `cell_h` 画，跟着新高度走，上下行接得上（`tests/cell_height.rs`）。设成小于 1（最低 0.8）时，重音符号和降部会伸进相邻的行，这是预期行为：字形按自然大小画，不裁剪也不缩小。
@@ -815,7 +815,23 @@ render-bench lock --mb 256 --cols 400 --rows 120 --font-size 10 --offscreen 4800
 - 出帧这一轮的吞吐量没有比基线低（两轮都在噪声里），主线程每秒取 120 次快照没有明显拖慢解析。
 - 【实测】同一天 17:32 负载降到 8–9（10 核）时重跑 3 轮：拿锁等待 p99 0.05–0.09 ms，最大 0.07–0.85 ms；取快照 p99 0.04–0.10 ms；吞吐量 145–172 MB/s，出帧一轮和基线持平。负载 8 仍不算空闲，但和负载 20–40 时（p99 到 20 ms、最大 65 ms）比，几十毫秒的等待基本消失，【推断】主要是持锁时被挤下 CPU。kelp-aa 在 kelp-term 加了 `lock-stats` feature（每次持锁的墙钟时间和线程 CPU 时间），进 main 后接到这个 bench 里，可以直接区分。
 - 已接上：`cargo run --release -p kelp-render --features lock-stats --example render-bench -- lock --mb 256`，JSON 里多出基线和出帧两轮各自的 `*_hold_*` 字段（持锁次数，墙钟 p50/p99/最大，CPU p99/最大，被挤下 CPU 的 p99/最大，每次解析字节数的 p50），stderr 各打一行汇总。`lock-stats` 是 kelp-render 的 feature，只给这个 bench 用：它把 kelp-term 作为可选依赖打开统计，默认构建和测试不带。
-  - 复查员指出 kelp-term 现在是在持锁期间写记录（记录本身也拿一把锁），会把持锁时间拉长一点。kelp-aa 改成放锁之后再记录，进 main 后再在空闲的机器上重跑、记下 `uptime`，再下结论。
+  - 复查员指出 kelp-term 原来在持锁期间写记录（记录本身也拿一把锁），会把持锁时间拉长一点。kelp-aa 改成放锁之后再记录（6fb5ed0，`HoldGuard` 在 Drop 时记录），下面是之后的结果。
+
+【实测】2026-10-20 20:32，Mac17,2，macOS 27.0.1，接电源，负载 6.2–7.0（1 分钟平均，别的会话刚停下编译），release，`--mb 256`，两种网格各 3 轮，每轮约 150–175 帧（所以 p99 差不多是第二大的那一帧）、PTY 线程约 8–9 万次持锁（每次解析字节数中位数 2–3 KB，最多 64 KB）：
+
+| | 200x50 | 400x120 |
+|---|---|---|
+| 主线程拿锁等待 p50 / p99 / 最大（ms） | 0.005–0.020 / 0.059–0.163 / 0.094–8.05 | 0.010–0.018 / 0.064–10.0 / 0.072–10.03 |
+| PTY 持锁墙钟 p99 / 最大（ms，出帧那一轮） | 0.043–0.060 / 0.23–5.02 | 0.051–0.053 / 0.32–0.54 |
+| PTY 持锁 CPU 时间最大（ms，出帧那一轮） | 0.23–0.42 | 0.32–0.47 |
+| 持锁时被挤下 CPU 的时间 p99 / 最大（ms） | 0.000 / 0.012–5.00 | 0.000 / 0.017–0.47 |
+| 吞吐量 基线 / 出帧（MB/s） | 169–175 / 159–178 | 154–157 / 147–159 |
+
+- PTY 线程解析本身持锁很短：六轮里持锁的 CPU 时间最多 0.54 ms（64 KB 一块的上限起作用），p99 约 0.05 ms。
+- 持锁墙钟偶尔变长全是被挤下 CPU：唯一一次 5.0 ms 的持锁，CPU 时间只有零点几毫秒，被挤下 CPU 5.0 ms；同一轮主线程拿锁最多等了 8.0 ms。这印证了之前【推断】的"持锁时被调度器挤下 CPU"。
+- 另一类等待和 PTY 持锁无关：400x120 第 3 轮主线程有两三帧拿锁等了约 10 ms，而那一轮 PTY 持锁最长只有 0.36 ms。【推断】是主线程自己：锁是公平锁，放锁时把锁交给排队的主线程，主线程要被唤醒才能拿到，唤醒被调度延迟了约 10 ms；也可能是主线程在计时开始后、拿锁前被挤下 CPU。要区分需要在主线程上也记线程 CPU 时间，现在没做。
+- 出帧时吞吐量和基线在噪声范围内，主线程每秒 120 次取快照没有拖慢解析。
+- 结论：在 load 6–7 下，拿锁等待 p99 大多在 0.16 ms 以内，偶发的 5–10 ms 都来自调度（PTY 线程持锁时被挤下 CPU，或者主线程唤醒晚了），不是解析持锁太久。按 64 KB 分块的设计不需要改。
 
 ## 10. 不依赖接口、可以先动手的部分
 
