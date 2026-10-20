@@ -90,10 +90,7 @@ struct WindowState {
     window: Arc<Window>,
     renderer: Renderer,
     /// 渲染器按窗口尺寸和字体度量算出的网格，所有 pane 共用。
-    grid: GridSize,
-    /// Resized、ScaleFactorChanged 改了网格之后置位，在 about_to_wait 里统一 resize pane，
-    /// 拖动窗口时一轮事件里的多次 Resized 只 reflow 一次（§4.2）。
-    grid_dirty: bool,
+    grid: GridState,
     focused: bool,
     occluded: bool,
     /// 上次交给 `set_ime_cursor_area` 的矩形，只在变化时再调（§3.2）。
@@ -173,8 +170,7 @@ impl App {
         self.window = Some(WindowState {
             window,
             renderer,
-            grid,
-            grid_dirty: false,
+            grid: GridState::new(grid),
             focused: true,
             occluded: false,
             ime_area: None,
@@ -184,13 +180,23 @@ impl App {
 
     /// 渲染器报告了新网格（窗口尺寸或 scale factor 变了）。
     fn grid_changed(&mut self, grid: GridSize) {
-        if let Some(w) = &mut self.window
-            && grid != w.grid
-        {
-            w.grid = grid;
-            w.grid_dirty = true;
+        if let Some(w) = &mut self.window {
+            w.grid.update(grid);
         }
         self.redraw();
+    }
+
+    /// 把待处理的网格应用到所有 pane：先在锁内 reflow 内核，再通知子进程（§4.2）。
+    /// 后台 tab 也立即 resize，否则切过去时会先看到按旧尺寸画的一帧。返回是否 resize 了。
+    fn apply_pending_grid(&mut self) -> bool {
+        let Some(grid) = self.window.as_mut().and_then(|w| w.grid.take_pending()) else {
+            return false;
+        };
+        debug!("grid resized to {}x{}", grid.cols, grid.rows);
+        for pane in self.panes.values_mut() {
+            pane.resize(grid);
+        }
+        true
     }
 
     fn open_tab(&mut self, event_loop: &ActiveEventLoop) {
@@ -199,7 +205,7 @@ impl App {
         let grid = self
             .window
             .as_ref()
-            .map(|w| w.grid)
+            .map(|w| w.grid.current())
             .expect("window before tabs");
         if let Some(factory) = &self.core_factory {
             let core = factory(&term_config(grid, self.clipboard_policy));
@@ -453,6 +459,9 @@ impl App {
     }
 
     fn render(&mut self) {
+        // RedrawRequested 比 about_to_wait 先到。先应用新网格再取快照，这一帧就是新尺寸，
+        // 不用等子进程下一次输出（前台跑着 sleep、tail -f 时它可能一直不输出）。
+        self.apply_pending_grid();
         let Some(w) = &mut self.window else { return };
         let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id)) else {
             return;
@@ -478,7 +487,7 @@ impl App {
         let Some(w) = &self.window else { return };
         let m = w.renderer.cell_metrics();
         let pad = grid_padding_px(w.window.scale_factor());
-        let point = cell_at(pos, pad, (m.cell_w, m.cell_h), w.grid);
+        let point = cell_at(pos, pad, (m.cell_w, m.cell_h), w.grid.current());
         let link = point.and_then(|p| {
             let pane = self.active_pane()?;
             pane.core().lock().hit_test(p).hyperlink
@@ -592,16 +601,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        // 一轮事件里的多次 resize 合并成一次：先在锁内 reflow 内核，再通知子进程（§4.2）。
-        // 后台 tab 也立即 resize，否则切过去时会先看到按旧尺寸画的一帧。
-        if let Some(w) = &mut self.window
-            && std::mem::take(&mut w.grid_dirty)
-        {
-            let grid = w.grid;
-            debug!("grid resized to {}x{}", grid.cols, grid.rows);
-            for pane in self.panes.values_mut() {
-                pane.resize(grid);
-            }
+        // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
+        if self.apply_pending_grid() {
+            self.redraw();
         }
     }
 
@@ -677,6 +679,39 @@ pub(crate) fn term_config(size: GridSize, clipboard: ClipboardPolicy) -> TermCon
         clipboard,
         // 和 alacritty 一样用 150 ms。
         sync_timeout: Duration::from_millis(150),
+    }
+}
+
+/// 当前网格和是否有还没应用到 pane 的变化。拖动窗口时一轮事件里会来很多次 Resized，
+/// 只记下最后一个，统一应用一次。
+#[derive(Debug)]
+struct GridState {
+    current: GridSize,
+    pending: bool,
+}
+
+impl GridState {
+    fn new(grid: GridSize) -> Self {
+        Self {
+            current: grid,
+            pending: false,
+        }
+    }
+
+    fn current(&self) -> GridSize {
+        self.current
+    }
+
+    fn update(&mut self, grid: GridSize) {
+        if grid != self.current {
+            self.current = grid;
+            self.pending = true;
+        }
+    }
+
+    /// 有待应用的网格就取走它，同一个变化只返回一次。
+    fn take_pending(&mut self) -> Option<GridSize> {
+        std::mem::take(&mut self.pending).then_some(self.current)
     }
 }
 
@@ -802,6 +837,18 @@ mod tests {
             cell_at((50.0, 12.0 + 32.0 * 24.0), 12, (16, 32), GRID),
             None
         );
+    }
+
+    #[test]
+    fn grid_changes_coalesce_and_apply_once() {
+        let mut grid = GridState::new(GRID);
+        grid.update(GRID);
+        assert_eq!(grid.take_pending(), None, "same size is not a change");
+        grid.update(GridSize { cols: 100, ..GRID });
+        grid.update(GridSize { cols: 120, ..GRID });
+        assert_eq!(grid.take_pending(), Some(GridSize { cols: 120, ..GRID }));
+        assert_eq!(grid.take_pending(), None, "applied once");
+        assert_eq!(grid.current().cols, 120);
     }
 
     #[test]

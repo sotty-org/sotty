@@ -505,6 +505,39 @@ mod tests {
         );
     }
 
+    /// review #3：resize 之后，不等子进程输出，下一份快照就是新尺寸。
+    #[test]
+    #[cfg(feature = "alacritty")]
+    fn snapshot_has_new_size_right_after_resize_without_output() {
+        use kelp_term::alacritty::AlacrittyTerminal;
+
+        let config = crate::app::term_config(SIZE, Default::default());
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, _notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
+            ..Default::default()
+        };
+        let core = Box::new(AlacrittyTerminal::new(&config));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let snap = pane.refresh_snapshot();
+        assert_eq!((snap.cols, snap.rows_count), (80, 24));
+
+        pane.resize(GridSize {
+            cols: 100,
+            rows: 40,
+            ..SIZE
+        });
+        let snap = pane.refresh_snapshot();
+        assert_eq!((snap.cols, snap.rows_count), (100, 40));
+    }
+
     #[test]
     fn wakeup_gate_coalesces_until_reset() {
         let gate = WakeupGate::default();
