@@ -128,7 +128,15 @@ pub struct CoreTextFonts {
 struct ResolveState {
     language: Option<CFRetained<CFString>>,
     /// 回退的粗粒度缓存：同一种文字大概率落在同一个字体上，命中后再确认字体真有这些字
-    by_script: HashMap<(Script, Style), Face>,
+    by_script: HashMap<(Bucket, Style), Face>,
+}
+
+/// 回退缓存的分组：有具体文字（汉字、假名……）按文字分；emoji、箭头、符号这类 Common 文字
+/// 按 128 个码点一段的区块分（审查 #5：之前 Common 不缓存，每个新符号都要调一次 CoreText 回退）
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Bucket {
+    Script(Script),
+    Block(u32),
 }
 
 // SAFETY: CFString 不可变，同样适用上面 CoreText 文档里的线程安全说明；并且只在 Mutex 里访问。
@@ -191,32 +199,42 @@ impl FontBackend for CoreTextFonts {
         if has_glyphs(&primary.0.font, text) {
             return resolved(primary.clone());
         }
-        let script = text
+        let bucket = text
             .chars()
             .map(|c| c.script())
-            .find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown));
-        let mut st = self.state.lock().unwrap();
-        if let Some(script) = script
-            && let Some(face) = st.by_script.get(&(script, style))
-            && has_glyphs(&face.0.font, text)
-        {
-            return resolved(face.clone());
-        }
+            .find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown))
+            .map(Bucket::Script)
+            .or_else(|| text.chars().next().map(|c| Bucket::Block(c as u32 >> 7)));
+        let language = {
+            let st = self.state.lock().unwrap();
+            if let Some(b) = bucket
+                && let Some(face) = st.by_script.get(&(b, style))
+                && has_glyphs(&face.0.font, text)
+            {
+                return resolved(face.clone());
+            }
+            st.language.clone()
+        };
         // 用常规样式的主字体做回退，让 cascade 按常规字重选，再按样式取字重或合成
         let s = CFString::from_str(text);
         let range = CFRange {
             location: 0,
             length: utf16_len(text) as CFIndex,
         };
+        // CoreText 回退可能要 1 ms，期间不持锁，worker 之间不互相排队
         let fallback = unsafe {
             self.primary[0]
                 .0
                 .font
-                .for_string_with_language(&s, range, st.language.as_deref())
+                .for_string_with_language(&s, range, language.as_deref())
         };
         let face = Face::styled(&fallback, style);
-        if let Some(script) = script {
-            st.by_script.insert((script, style), face.clone());
+        if let Some(b) = bucket {
+            self.state
+                .lock()
+                .unwrap()
+                .by_script
+                .insert((b, style), face.clone());
         }
         resolved(face)
     }

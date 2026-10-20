@@ -114,13 +114,15 @@ fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// 把命令转成实例。返回用到的字形，调用方复用缓存时要 touch 它们，避免所在的图集页被淘汰。
+/// 把命令转成实例。`used` 收集用到的字形，调用方复用缓存时要 touch 它们，避免所在的图集页被淘汰。
+/// 有字形这一帧放不进图集时返回 false。
 pub(crate) fn build<B: FontBackend>(
     cmds: &[Cmd],
     ctx: &mut BuildCtx<'_, B>,
     out: &mut Vec<UiInstance>,
     used: &mut Vec<AtlasGlyph>,
-) {
+) -> bool {
+    let mut complete = true;
     let s = ctx.scale;
     let mut clips = vec![NO_CLIP];
     let stroke = (1.5 * s).max(1.0);
@@ -222,10 +224,15 @@ pub(crate) fn build<B: FontBackend>(
                         sub,
                     };
                     let text = ctx.text.clone();
-                    let Some(a) = ctx.glyphs.ui_glyph(key, || {
+                    let a = match ctx.glyphs.ui_glyph(key, || {
                         text.rasterize(key.face, key.glyph, sub as f32 / 4.0)
-                    }) else {
-                        continue;
+                    }) {
+                        Ok(Some(a)) => a,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            complete = false;
+                            continue;
+                        }
                     };
                     used.push(a);
                     let color = if a.kind == crate::font::GlyphKind::Color {
@@ -255,6 +262,7 @@ pub(crate) fn build<B: FontBackend>(
             }
         }
     }
+    complete
 }
 
 /// 一组实例的 GPU 缓冲，容量不够时重建
@@ -291,7 +299,9 @@ impl UiBuffer {
 /// 一个 UiList 的缓存
 #[derive(Default)]
 pub(crate) struct UiCache {
-    pub key: Option<(u64, u64, u64)>,
+    pub key: Option<(u64, u64, u64, u64)>,
+    /// 最近一次被画到的帧序号，太久没画就回收
+    pub last_frame: u64,
     pub base: UiBuffer,
     pub base_glyphs: Vec<AtlasGlyph>,
     pub animated: UiBuffer,

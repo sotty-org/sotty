@@ -7,7 +7,7 @@
 pub(crate) mod draw;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[cfg(target_os = "macos")]
 use crate::font::ui_text::UiTextSystem;
@@ -130,25 +130,38 @@ pub(crate) enum Cmd {
 }
 
 /// 测量文字，不需要 Frame，可以随时调用。和渲染器用同一套排版，结果一致。
+///
+/// 按物理字号排版再除以 scale：SF 的光学尺寸和字距随字号变化，用逻辑字号测出来的宽度和 2x 下实际
+/// 画出来的不一样（审查 #3 实测 "Claude Code" 截断后差 6 个逻辑像素，会压到关闭按钮）。
 #[derive(Clone)]
-pub struct TextMeasurer(#[cfg(target_os = "macos")] pub(crate) Arc<UiTextSystem>);
+pub struct TextMeasurer {
+    #[cfg(target_os = "macos")]
+    pub(crate) system: Arc<UiTextSystem>,
+    /// 当前 scale factor（f32 的位），由 Renderer 在 scale 变化时更新，所有测量器共享
+    pub(crate) scale: Arc<AtomicU32>,
+}
 
 impl TextMeasurer {
+    pub(crate) fn scale(&self) -> f32 {
+        f32::from_bits(self.scale.load(Ordering::Relaxed))
+    }
+
     #[cfg(target_os = "macos")]
     pub fn measure(&self, text: &str, style: &TextStyle, layout: TextLayout) -> TextMetrics {
-        let l = self.0.layout(
+        let s = self.scale();
+        let l = self.system.layout(
             text,
             style.font,
             style.weight,
-            style.size_pt,
-            layout.max_width,
+            style.size_pt * s,
+            layout.max_width.map(|w| w * s),
             layout.overflow == Overflow::Ellipsis,
             false,
         );
         TextMetrics {
-            width: l.width,
-            ascent: l.ascent,
-            descent: l.descent,
+            width: l.width / s,
+            ascent: l.ascent / s,
+            descent: l.descent / s,
             truncated: l.truncated,
         }
     }
@@ -159,6 +172,8 @@ pub struct UiCmds {
     measurer: TextMeasurer,
     pub(crate) cmds: Vec<Cmd>,
     dirty: bool,
+    /// 当前打开的裁剪区域，动画区要继承它们
+    clips: Vec<Rect>,
 }
 
 impl UiCmds {
@@ -167,6 +182,7 @@ impl UiCmds {
             measurer,
             cmds: Vec::new(),
             dirty: true,
+            clips: Vec::new(),
         }
     }
 
@@ -177,6 +193,7 @@ impl UiCmds {
 
     pub fn clear(&mut self) {
         self.cmds.clear();
+        self.clips.clear();
         self.dirty = true;
     }
 
@@ -217,11 +234,69 @@ impl UiCmds {
     }
 
     pub fn push_clip(&mut self, rect: Rect) {
+        self.clips.push(rect);
         self.push(Cmd::PushClip(rect));
     }
 
     pub fn pop_clip(&mut self) {
+        self.clips.pop();
         self.push(Cmd::PopClip);
+    }
+}
+
+/// `UiList::animated()` 返回的动画区句柄
+pub struct Animated<'a> {
+    clips: &'a [Rect],
+    cmds: &'a mut UiCmds,
+}
+
+impl Animated<'_> {
+    fn wrap(&mut self, cmd: Cmd) {
+        for &c in self.clips {
+            self.cmds.push(Cmd::PushClip(c));
+        }
+        self.cmds.push(cmd);
+        for _ in self.clips {
+            self.cmds.push(Cmd::PopClip);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.cmds.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cmds.is_empty()
+    }
+
+    pub fn rect(&mut self, rect: Rect, style: RectStyle) {
+        self.wrap(Cmd::Rect { rect, style });
+    }
+
+    pub fn hairline(&mut self, rect: Rect, color: Rgba) {
+        self.wrap(Cmd::Hairline { rect, color });
+    }
+
+    pub fn icon(&mut self, rect: Rect, icon: Icon, color: Rgba) {
+        self.wrap(Cmd::Icon { rect, icon, color });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn text(
+        &mut self,
+        origin: [f32; 2],
+        text: &str,
+        style: &TextStyle,
+        layout: TextLayout,
+    ) -> TextMetrics {
+        let m = self.cmds.measurer.measure(text, style, layout);
+        self.wrap(Cmd::Text {
+            origin,
+            text: text.to_owned(),
+            style: *style,
+            layout,
+        });
+        m
     }
 }
 
@@ -252,8 +327,12 @@ impl UiList {
     }
 
     /// 动画区：放 spinner 这类随时间变化的元素。只有它会每帧重建。
-    pub fn animated(&mut self) -> &mut UiCmds {
-        &mut self.animated
+    /// 加进来的元素会套上主体此刻打开的裁剪区域（比如 tab 栏的 clip），和画在主体里一样（审查 #9）。
+    pub fn animated(&mut self) -> Animated<'_> {
+        Animated {
+            clips: &self.base.clips,
+            cmds: &mut self.animated,
+        }
     }
 
     /// 主体改过就递增 generation，返回当前值

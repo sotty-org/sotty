@@ -210,11 +210,21 @@ fn tab_bar_golden() {
     let titles = tab_bar(&mut ui);
 
     let now = Instant::now();
-    t.snapshot(&mut snap);
-    let mut frame = r.begin_frame_at(now);
-    frame.pane(&mut pane, &mut snap, grid_rect);
-    frame.ui(&mut ui);
-    assert!(matches!(frame.present(), FrameOutcome::Presented(_)));
+    // 冷字形可能先交给 worker：一直出帧直到画完
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        t.snapshot(&mut snap);
+        let mut frame = r.begin_frame_at(now);
+        frame.pane(&mut pane, &mut snap, grid_rect);
+        frame.ui(&mut ui);
+        match frame.present() {
+            FrameOutcome::Presented(_) => break,
+            FrameOutcome::NeedsRedraw(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            other => panic!("没有画完: {other:?}"),
+        }
+    }
     let (_, _, img) = r.read_offscreen().unwrap();
     save("tab_bar.png", &img);
 

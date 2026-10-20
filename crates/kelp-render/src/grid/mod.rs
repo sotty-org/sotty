@@ -38,6 +38,15 @@ const SEGMENTS: usize = 4;
 /// 网格之后的浮层槽位：非 block 光标、空心光标（4 条边）
 const OVERLAY: usize = 4;
 
+fn page_bit(g: &crate::glyph::AtlasGlyph) -> u16 {
+    let page = g.placement.page.min(7);
+    if g.kind == GlyphKind::Color {
+        1 << (8 + page)
+    } else {
+        1 << page
+    }
+}
+
 fn glyph_instance(g: &crate::glyph::AtlasGlyph, x: f32, y: f32, color: Rgb) -> CellInstance {
     CellInstance {
         pos: [x + g.offset[0] as f32, y + g.offset[1] as f32],
@@ -191,6 +200,12 @@ pub struct PaneView {
     /// 输入法候选窗要对齐的格子：(行, 列, 宽几格)
     ime_cell: (u16, u16, u16),
     upload_all: bool,
+    /// 上次构建时见到的图集代际和字形就绪序号（见 `Glyphs::atlas_epoch` / `ready_seq`）
+    atlas_epoch: u64,
+    ready_seq: u64,
+    /// 每行实例引用的图集页（位 0–7 mask 页，8–15 彩色页）。每帧都要 touch，
+    /// 否则静止不动的行所在的页会被 LRU 当成没人用而淘汰（审查 #1）
+    row_pages: Vec<u16>,
 }
 
 pub(crate) struct BuildCtx<'a, B: FontBackend> {
@@ -200,10 +215,6 @@ pub(crate) struct BuildCtx<'a, B: FontBackend> {
     pub origin: [f32; 2],
     pub focused: bool,
     pub generation: u64,
-    /// 本帧有字形从 worker 回来了
-    pub glyphs_ready: bool,
-    /// 有图集页被淘汰
-    pub force_full: bool,
 }
 
 impl PaneView {
@@ -219,6 +230,7 @@ impl PaneView {
             .resize(SEGMENTS * cols * rows + OVERLAY, CellInstance::default());
         self.dirty = vec![true; rows];
         self.pending = vec![false; rows];
+        self.row_pages = vec![0; rows];
         self.deco_gpu = vec![[false; 2]; rows];
         self.deco_new = vec![[false; 2]; rows];
         self.upload_all = true;
@@ -251,7 +263,8 @@ impl PaneView {
         ctx: &mut BuildCtx<'_, B>,
     ) -> PaneStats {
         let (cols, rows) = (snap.cols as usize, snap.rows_count as usize);
-        let mut full = ctx.force_full
+        // 图集页在这个 pane 没被画到的时候被淘汰过（比如它在后台 tab），实例可能还指着旧页
+        let mut full = ctx.glyphs.atlas_epoch() != self.atlas_epoch
             || ctx.generation != self.generation
             || ctx.origin != self.origin
             || snap.damage.full
@@ -313,7 +326,7 @@ impl PaneView {
             }
             self.hovered_drawn = self.hovered;
         }
-        if ctx.glyphs_ready {
+        if ctx.glyphs.ready_seq() != self.ready_seq {
             for (d, p) in self.dirty.iter_mut().zip(&self.pending) {
                 *d |= *p;
             }
@@ -327,7 +340,7 @@ impl PaneView {
             full,
             ..Default::default()
         };
-        let evicted_before = ctx.glyphs.evicted_this_frame();
+        let epoch_before = ctx.glyphs.atlas_epoch();
         for pass in 0..2 {
             for r in 0..rows {
                 if self.dirty[r] {
@@ -336,13 +349,15 @@ impl PaneView {
                 }
             }
             // 构建时淘汰了图集页，没重建的行可能还引用着它：同一帧里整屏再建一遍
-            if pass == 0 && !evicted_before && ctx.glyphs.evicted_this_frame() {
+            if pass == 0 && ctx.glyphs.atlas_epoch() != epoch_before {
                 self.dirty.iter_mut().for_each(|d| *d = true);
                 stats.full = true;
                 continue;
             }
             break;
         }
+        self.atlas_epoch = ctx.glyphs.atlas_epoch();
+        self.ready_seq = ctx.glyphs.ready_seq();
         self.build_overlay(cursor, &theme, ctx);
         stats.pending_rows = self.pending.iter().filter(|&&p| p).count();
         stats
@@ -398,6 +413,7 @@ impl PaneView {
         let y = ctx.origin[1] + r as f32 * ch;
         let default_bg = theme.default_bg();
         let mut pending = false;
+        let mut pages = 0u16;
         let mut deco = [false; 2];
         let mut buf = [0u8; 4];
         for (c, cell) in row.cells.iter().enumerate().take(self.cols) {
@@ -454,14 +470,20 @@ impl PaneView {
                 };
                 let key = ctx.glyphs.key(text, style, span);
                 match ctx.glyphs.get(key) {
-                    Lookup::Ready(g) => glyph_instance(&g, x, y, fg),
+                    Lookup::Ready(g) => {
+                        pages |= page_bit(&g);
+                        glyph_instance(&g, x, y, fg)
+                    }
                     Lookup::Empty => CellInstance::default(),
                     // 字形还在 worker 里：先画占位块（§4.2）
                     Lookup::Pending => {
                         pending = true;
                         let k = ctx.glyphs.special_key(Special::Placeholder, span);
                         match ctx.glyphs.get(k) {
-                            Lookup::Ready(g) => glyph_instance(&g, x, y, fg),
+                            Lookup::Ready(g) => {
+                                pages |= page_bit(&g);
+                                glyph_instance(&g, x, y, fg)
+                            }
                             _ => CellInstance::default(),
                         }
                     }
@@ -491,7 +513,10 @@ impl PaneView {
                 };
                 let k = ctx.glyphs.special_key(Special::Underline(style), 1);
                 match ctx.glyphs.get(k) {
-                    Lookup::Ready(g) => glyph_instance(&g, x, y, color),
+                    Lookup::Ready(g) => {
+                        pages |= page_bit(&g);
+                        glyph_instance(&g, x, y, color)
+                    }
                     _ => solid(
                         x,
                         y + m.underline_pos as f32,
@@ -517,6 +542,7 @@ impl PaneView {
             };
         }
         self.pending[r] = pending;
+        self.row_pages[r] = pages;
         self.deco_new[r] = deco;
     }
 
@@ -637,6 +663,11 @@ impl PaneView {
         self.deco_gpu.copy_from_slice(&self.deco_new);
         self.upload_all = false;
         self.dirty.iter_mut().for_each(|d| *d = false);
+    }
+
+    /// 所有行引用的图集页，Frame 每帧 touch 它们
+    pub(crate) fn page_mask(&self) -> u16 {
+        self.row_pages.iter().fold(0, |a, &p| a | p)
     }
 
     /// 实例缓冲和实例数，Frame 在 present 时用它画

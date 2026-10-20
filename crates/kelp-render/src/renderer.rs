@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -49,8 +50,9 @@ pub enum SkipReason {
     Occluded,
     /// DEC 2026 同步输出中，内核没写快照
     SyncHeld,
+    /// 内部使用：present 时超时，对外表现为 `NeedsRedraw`
     Timeout,
-    /// surface 丢失或过期，已经重新 configure
+    /// 内部使用：surface 失效、重新 configure 后仍然失败，对外表现为 `NeedsRedraw`
     Reconfigured,
 }
 
@@ -95,10 +97,12 @@ pub struct Renderer {
     focused: bool,
     /// 度量代际：字号或 scale 变化时加 1，PaneView 据此整屏重建
     generation: u64,
-    /// 上一帧有图集页被淘汰，下一帧整屏重建
-    force_full: bool,
+    /// 帧序号，UI 缓存按它回收
+    frame_no: u64,
     ui_pipeline: wgpu::RenderPipeline,
     ui_text: Arc<UiTextSystem>,
+    /// 交给 TextMeasurer 的 scale（f32 的位），scale 变化时更新
+    ui_scale: Arc<AtomicU32>,
     ui_caches: HashMap<u64, UiCache>,
     /// spinner 的时钟零点
     epoch: Instant,
@@ -107,6 +111,9 @@ pub struct Renderer {
     occluded: bool,
     last_clear: Rgb,
 }
+
+/// 多少帧没画过的 UiList 释放缓存（约 5 秒 @120 Hz）
+const UI_CACHE_TTL: u64 = 600;
 
 enum Draw {
     Grid {
@@ -127,8 +134,9 @@ pub struct Frame<'r> {
     draws: Vec<Draw>,
     clear: Option<Rgb>,
     stats: PaneStats,
-    glyphs_ready: bool,
     now: Instant,
+    /// 本帧有 UI 字形放不进图集，需要再画一帧
+    incomplete: bool,
     animating: bool,
 }
 
@@ -325,9 +333,10 @@ impl Renderer {
             scale,
             focused: true,
             generation: 0,
-            force_full: false,
+            frame_no: 0,
             ui_pipeline,
             ui_text,
+            ui_scale: Arc::new(AtomicU32::new((scale as f32).to_bits())),
             ui_caches: HashMap::new(),
             epoch: Instant::now(),
             anim_deadline: None,
@@ -409,7 +418,10 @@ impl Renderer {
 
     /// 文字测量器，可以交给 `UiList::new`，也可以随时直接测量
     pub fn text_measurer(&self) -> TextMeasurer {
-        TextMeasurer(self.ui_text.clone())
+        TextMeasurer {
+            system: self.ui_text.clone(),
+            scale: self.ui_scale.clone(),
+        }
     }
 
     pub fn measure_text(&self, text: &str, style: &TextStyle, layout: TextLayout) -> TextMetrics {
@@ -429,6 +441,12 @@ impl Renderer {
             width as f32 * cw / s,
             ch / s,
         )
+    }
+
+    /// 当前缓存着 GPU 数据的 UiList 个数（测试用）
+    #[doc(hidden)]
+    pub fn ui_cache_len(&self) -> usize {
+        self.ui_caches.len()
     }
 
     /// 下一次需要重画的时间（UI 动画）。窗口被遮挡、或者没有动画时为 None。
@@ -461,8 +479,8 @@ impl Renderer {
     /// 窗口移到另一块屏：重算度量、清空字形缓存
     pub fn set_scale_factor(&mut self, scale: f64) -> anyhow::Result<GridSize> {
         if scale != self.scale {
-            self.scale = scale;
-            self.reload_fonts()?;
+            let font = self.cfg.font.clone();
+            self.reload_fonts(font, scale)?;
         }
         Ok(self.grid_size())
     }
@@ -470,14 +488,22 @@ impl Renderer {
     /// 字号热切换（Cmd +/-）
     pub fn set_font_size(&mut self, size_pt: f32) -> anyhow::Result<GridSize> {
         if size_pt != self.cfg.font.size_pt {
-            self.cfg.font.size_pt = size_pt;
-            self.reload_fonts()?;
+            let font = FontConfig {
+                size_pt,
+                ..self.cfg.font.clone()
+            };
+            self.reload_fonts(font, self.scale)?;
         }
         Ok(self.grid_size())
     }
 
-    fn reload_fonts(&mut self) -> anyhow::Result<()> {
-        let fonts = Arc::new(PlatformFonts::new(&self.cfg.font, self.scale)?);
+    /// 先用新的字号和 scale 建字体，成功了才提交；失败时 Renderer 保持原样（审查 #10）
+    fn reload_fonts(&mut self, font: FontConfig, scale: f64) -> anyhow::Result<()> {
+        let fonts = Arc::new(PlatformFonts::new(&font, scale)?);
+        self.cfg.font = font;
+        self.scale = scale;
+        self.ui_scale
+            .store((scale as f32).to_bits(), Ordering::Relaxed);
         self.glyphs = Glyphs::new(
             &self.ctx.device,
             fonts,
@@ -511,7 +537,8 @@ impl Renderer {
 
     /// 时钟由调用方传入，golden 测试用它固定 spinner 的相位
     pub fn begin_frame_at(&mut self, now: Instant) -> Frame<'_> {
-        let glyphs_ready = self.glyphs.begin_frame() > 0;
+        self.glyphs.begin_frame();
+        self.frame_no += 1;
         let encoder = self
             .ctx
             .device
@@ -524,9 +551,9 @@ impl Renderer {
             draws: Vec::new(),
             clear: None,
             stats: PaneStats::default(),
-            glyphs_ready,
             now,
             animating: false,
+            incomplete: false,
         }
     }
 
@@ -620,13 +647,13 @@ impl Frame<'_> {
                 origin: [x0 + pad, y0 + pad],
                 focused: r.focused,
                 generation: r.generation,
-                glyphs_ready: self.glyphs_ready,
-                force_full: r.force_full,
             };
             stats = pane.update(snap, &mut build);
             snap.damage.clear();
             pane.upload(&r.ctx.device, &r.ctx.queue);
         }
+        // 这个 pane 本帧要画，它引用的页本帧不能被后面的 pane 或 UI 淘汰（审查 #1）
+        r.glyphs.touch_pages(pane.page_mask());
         if self.clear.is_none() {
             self.clear = Some(
                 Theme {
@@ -651,10 +678,17 @@ impl Frame<'_> {
     pub fn ui(&mut self, list: &mut UiList) {
         let r = &mut *self.r;
         let mut cache = r.ui_caches.remove(&list.id).unwrap_or_default();
-        let key = (list.id, list.sync_generation(), r.generation);
+        // 图集代际也是键的一部分：页被淘汰过，缓存的实例可能还指着旧页
+        let key = (
+            list.id,
+            list.sync_generation(),
+            r.generation,
+            r.glyphs.atlas_epoch(),
+        );
         let base = list.base_cmds();
         let scale = r.scale as f32;
-        if cache.key != Some(key) || r.glyphs.evicted_this_frame() {
+        cache.last_frame = r.frame_no;
+        if cache.key != Some(key) {
             cache.scratch.clear();
             cache.base_glyphs.clear();
             let mut ctx = ui_draw::BuildCtx {
@@ -663,11 +697,16 @@ impl Frame<'_> {
                 scale,
                 phase: 0.0,
             };
-            ui_draw::build(base, &mut ctx, &mut cache.scratch, &mut cache.base_glyphs);
+            let complete =
+                ui_draw::build(base, &mut ctx, &mut cache.scratch, &mut cache.base_glyphs);
             cache
                 .base
                 .upload(&r.ctx.device, &r.ctx.queue, &cache.scratch);
-            cache.key = Some(key);
+            // 有字形这一帧放不进图集：不记键，下一帧重建，不会永久缺字（审查 #7）
+            cache.key = complete.then_some(key);
+            if !complete {
+                self.incomplete = true;
+            }
         } else {
             // 复用缓存的实例：它们引用的字形所在的页本帧不能被淘汰
             for g in &cache.base_glyphs {
@@ -691,7 +730,9 @@ impl Frame<'_> {
                 scale,
                 phase,
             };
-            ui_draw::build(animated, &mut ctx, &mut cache.scratch, &mut used);
+            if !ui_draw::build(animated, &mut ctx, &mut cache.scratch, &mut used) {
+                self.incomplete = true;
+            }
             cache
                 .animated
                 .upload(&r.ctx.device, &r.ctx.queue, &cache.scratch);
@@ -730,27 +771,34 @@ impl Frame<'_> {
 
         // acquire 放在最后，CPU 的工作和等 drawable 重叠（§7.3）
         let (frame, view) = match &r.target {
-            Target::Surface { surface, config } => match surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(t)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                    let view = t.texture.create_view(&Default::default());
-                    (Some(t), view)
+            Target::Surface { surface, config } => {
+                let got = acquire_with_retry(
+                    || match surface.get_current_texture() {
+                        wgpu::CurrentSurfaceTexture::Success(t)
+                        | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Acquired::Texture(t),
+                        wgpu::CurrentSurfaceTexture::Occluded => Acquired::Occluded,
+                        wgpu::CurrentSurfaceTexture::Timeout => Acquired::Timeout,
+                        _ => Acquired::Invalid,
+                    },
+                    || surface.configure(device, config),
+                );
+                match got {
+                    Ok(t) => {
+                        let view = t.texture.create_view(&Default::default());
+                        (Some(t), view)
+                    }
+                    Err(reason) => {
+                        // 字形上传已经录进 encoder，照样提交；快照在 pane() 里已经吸收了
+                        r.ctx.queue.submit([encoder.finish()]);
+                        r.occluded = reason == SkipReason::Occluded;
+                        // 遮挡时等 Occluded(false) 再画；超时或重新 configure 后仍失败，请 app 再要一帧（审查 #6）
+                        return match reason {
+                            SkipReason::Occluded => FrameOutcome::Skipped(reason),
+                            _ => FrameOutcome::NeedsRedraw(self.stats),
+                        };
+                    }
                 }
-                other => {
-                    // 字形上传已经录进 encoder，照样提交
-                    r.ctx.queue.submit([encoder.finish()]);
-                    let reason = match other {
-                        wgpu::CurrentSurfaceTexture::Occluded => SkipReason::Occluded,
-                        wgpu::CurrentSurfaceTexture::Timeout => SkipReason::Timeout,
-                        _ => {
-                            surface.configure(device, config);
-                            SkipReason::Reconfigured
-                        }
-                    };
-                    r.occluded = reason == SkipReason::Occluded;
-                    return FrameOutcome::Skipped(reason);
-                }
-            },
+            }
             Target::Offscreen { texture } => (None, texture.create_view(&Default::default())),
         };
         r.occluded = false;
@@ -801,12 +849,45 @@ impl Frame<'_> {
         if let Some(frame) = frame {
             r.ctx.queue.present(frame);
         }
-        if r.glyphs.has_backlog() || r.force_full {
+        // 很久没画过的 UiList 释放它的 GPU 缓冲（审查 #8）
+        let frame_no = r.frame_no;
+        r.ui_caches
+            .retain(|_, c| frame_no.saturating_sub(c.last_frame) < UI_CACHE_TTL);
+        if r.glyphs.has_backlog() || self.incomplete {
             FrameOutcome::NeedsRedraw(self.stats)
         } else {
             FrameOutcome::Presented(self.stats)
         }
     }
+}
+
+enum Acquired<T> {
+    Texture(T),
+    Occluded,
+    Timeout,
+    /// Outdated 或 Lost：surface 要重新 configure
+    Invalid,
+}
+
+/// 取 drawable；surface 失效时重新 configure 再试一次（§7.3）
+fn acquire_with_retry<T>(
+    mut get: impl FnMut() -> Acquired<T>,
+    mut reconfigure: impl FnMut(),
+) -> Result<T, SkipReason> {
+    for attempt in 0..2 {
+        match get() {
+            Acquired::Texture(t) => return Ok(t),
+            Acquired::Occluded => return Err(SkipReason::Occluded),
+            Acquired::Timeout => return Err(SkipReason::Timeout),
+            Acquired::Invalid => {
+                reconfigure();
+                if attempt == 1 {
+                    break;
+                }
+            }
+        }
+    }
+    Err(SkipReason::Reconfigured)
 }
 
 impl Drop for Frame<'_> {
@@ -827,9 +908,38 @@ impl Renderer {
             self.bind_group =
                 Self::make_bind_group(&self.ctx.device, &self.layout, &self.globals, &self.glyphs);
         }
-        self.force_full = glyph_frame.evicted;
-        if glyph_frame.evicted {
-            self.ui_caches.values_mut().for_each(|c| c.key = None);
-        }
+        let _ = glyph_frame.evicted;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acquire_retries_once_after_reconfigure() {
+        let mut calls = vec![Acquired::Invalid, Acquired::Texture(7)].into_iter();
+        let mut reconfigured = 0;
+        assert_eq!(
+            acquire_with_retry(|| calls.next().unwrap(), || reconfigured += 1),
+            Ok(7)
+        );
+        assert_eq!(reconfigured, 1);
+
+        let mut reconfigured = 0;
+        assert_eq!(
+            acquire_with_retry::<u8>(|| Acquired::Invalid, || reconfigured += 1),
+            Err(SkipReason::Reconfigured)
+        );
+        assert_eq!(reconfigured, 2, "两次都失效：每次都要重新 configure");
+
+        assert_eq!(
+            acquire_with_retry::<u8>(|| Acquired::Occluded, || panic!("遮挡不用 configure")),
+            Err(SkipReason::Occluded)
+        );
+        assert_eq!(
+            acquire_with_retry::<u8>(|| Acquired::Timeout, || panic!("超时不用 configure")),
+            Err(SkipReason::Timeout)
+        );
     }
 }
