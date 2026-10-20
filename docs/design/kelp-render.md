@@ -463,7 +463,15 @@ pub enum FrameOutcome {
 - 创建：app 建窗口，先隐藏，拿到 `scale_factor` → `Renderer::new` → 用 `cell_metrics` 算出窗口尺寸 → `request_inner_size` → `set_visible(true)`。顺序沿用原型。
 - surface 格式选非 sRGB 的 `Bgra8Unorm`，`alpha_mode` 选 Opaque。透明背景以后再加。
 - Resized：`renderer.resize(px)` 返回新的 (cols, rows)；有变化时 app 通知内核 resize 和 PTY `TIOCSWINSZ`。内核在下一份快照里把 generation 加 1，渲染端全量重建。网格贴左上角，剩下的像素用默认背景色（clear color）填。
-- 【待验证】macOS 拖动改尺寸时 wgpu surface 可能抖动或拉伸（CAMetalLayer 的 `presentsWithTransaction` 问题）。这项要真实窗口加人工拖动才能观察：程序里调用 `request_inner_size` 不会进入 live resize 的 run loop 模式，复现不了。计划在 `gpu/surface.rs` 写好后做，结论补在这里。
+- 拖动改尺寸的拉伸和抖动（用户在真实窗口里确认过"有些许拉伸、忽大忽小的抖动"）。原因【事实，读 wgpu-hal 30.0.1、raw-window-metal 1.1.0 源码】：
+  - surface 背后的 CAMetalLayer 是 raw-window-metal 建的子 layer，`contentsGravity` 是默认的 `kCAGravityResize`。app 在 `Resized` 里立刻调 `renderer.resize`，但要等到 about_to_wait 或 RedrawRequested 才画帧，这段时间里旧尺寸的帧被拉伸到新的 bounds 上（拉伸）。
+  - wgpu 默认在命令缓冲里异步 present，新帧和窗口尺寸变化不在同一个 Core Animation 事务里，内容跟窗口一前一后地跳（抖动）。
+  - Ghostty（765ea37）的做法：自己的 IOSurfaceLayer 把 `contentsGravity` 设成 topLeft（注释原话：新帧画出来之前不拉伸），`needsDisplayOnBoundsChange` 打开、尺寸变化时在 display 回调里同步画一帧，尺寸对不上的帧丢掉。
+- 修法（`gpu/layer.rs`）：
+  - 建 surface 后把 layer 的 `contentsGravity` 设成 `kCAGravityTopLeft`：新帧出来之前旧帧贴左上角显示，不拉伸；窗口变大时右边、下边可能短暂露出一条窗口底色。
+  - `Renderer::resize` 之后 300 ms 内打开 `presentsWithTransaction`：wgpu 每次取 drawable 都会读这个标志，打开时等命令缓冲被调度后在当前线程同步 present，新帧和窗口尺寸变化落在同一个事务里。停止改尺寸 300 ms 后的下一帧切回异步，平时不在主线程上等。
+  - 同步 present 只有在 app 收到 `Resized` 时当场画一帧才完全生效（Ghostty 的 display 回调就是这样）；app 现在要等到 about_to_wait 才画，这一步归 kelp-app。
+  - 自动测试只能检查 layer 的设置（不开窗口，直接建一个 CAMetalLayer）；效果要用户在真实窗口里拖动确认，步骤见 §8.2 C。
 - ScaleFactorChanged：重算度量（字号像素 = pt × scale）→ 清空图集和缓存 → 同步预热 ASCII → 返回新的 (cols, rows)。原型写了这段，但只有一块屏，没实测过跨屏拖动。
 
 ### 7.3 帧调度：Fifo 按需渲染

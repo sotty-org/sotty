@@ -135,6 +135,8 @@ pub struct Renderer {
     occluded: bool,
     /// present 连续超时或失败时的退避
     backoff: Backoff,
+    /// 改尺寸后在这个时刻之前同步 present（gpu/layer.rs），之后切回异步
+    resize_sync_until: Option<Instant>,
     /// app 用 `set_occluded` 告知的遮挡状态
     hidden: bool,
     last_clear: Rgb,
@@ -210,6 +212,8 @@ impl Renderer {
             color_space: Default::default(),
         };
         surface.configure(&ctx.device, &config);
+        #[cfg(target_os = "macos")]
+        crate::gpu::layer::with_layer(&surface, crate::gpu::layer::configure);
         Self::build(
             ctx,
             Target::Surface { surface, config },
@@ -396,6 +400,7 @@ impl Renderer {
             anim_deadline: None,
             occluded: false,
             backoff: Backoff::default(),
+            resize_sync_until: None,
             hidden: false,
             last_clear: theme_bg,
             images,
@@ -579,6 +584,14 @@ impl Renderer {
                     config.width = size.0.max(1);
                     config.height = size.1.max(1);
                     surface.configure(&self.ctx.device, config);
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::gpu::layer::with_layer(surface, |l| {
+                            crate::gpu::layer::set_resizing(l, true)
+                        });
+                        self.resize_sync_until =
+                            Some(Instant::now() + crate::gpu::layer::RESIZE_SYNC);
+                    }
                 }
                 Target::Offscreen { texture } => {
                     *texture = Self::offscreen_texture(&self.ctx.device, self.format, size)
@@ -667,6 +680,18 @@ impl Renderer {
 
     /// 时钟由调用方传入，golden 测试用它固定 spinner 的相位
     pub fn begin_frame_at(&mut self, now: Instant) -> Frame<'_> {
+        // 改尺寸停下来一会儿以后切回异步 present
+        if let Some(t) = self.resize_sync_until
+            && now >= t
+        {
+            self.resize_sync_until = None;
+            #[cfg(target_os = "macos")]
+            if let Target::Surface { surface, .. } = &self.target {
+                crate::gpu::layer::with_layer(surface, |l| {
+                    crate::gpu::layer::set_resizing(l, false)
+                });
+            }
+        }
         self.glyphs.begin_frame();
         self.images.begin_frame(&self.ctx.device, &self.ctx.queue);
         self.frame_no += 1;

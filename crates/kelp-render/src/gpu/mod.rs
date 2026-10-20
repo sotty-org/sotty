@@ -2,6 +2,9 @@
 
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
+pub(crate) mod layer;
+
 use anyhow::Context;
 
 pub struct GpuContext {
