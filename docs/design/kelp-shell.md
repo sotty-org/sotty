@@ -337,6 +337,7 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 同一个问题连续保存几次，只提示一次；
    - 在应用菜单点 Reload configuration、或者按 ⌘⇧,，都会重读；有问题时每次手动重载都提示。
    - 改 `[font] family`（比如改成 "Monaco"）保存，字体马上换，tab 标题的字号和位置正常；改成一个没装的字体，提示 "Font not found: …, using Menlo"。
+   - 没装任何 Nerd Font、`font.fallback` 里也没有时，在终端里 `printf '\ue0b0\uf113\n'`：提示一次 "Some icons need a Nerd Font. Install one, or add one to font.fallback."；再打印一次、或者 Cmd+= 改字号，都不再提示；把 `[font] fallback` 改成一个装了的 Nerd Font 保存，图标正常显示，不再提示。（渲染器在画到私用区码点时才知道缺字体，没有回调，app 每轮事件之后查 `Renderer::nerd_font_missing()`。）
 9. 主题和外观：
    - 不写 `theme`（默认跟随系统）：系统设成浅色时启动，第一帧就是 Kelp Light，不先闪一下深色（隐藏窗口的 `theme()` 一定有值，见 §8.4，这一条验的是画出来的颜色）；在系统设置里切换浅色、深色，终端、tab 栏、红绿灯一起变；
    - 写 `theme = "Kelp Light"` 保存：马上变成浅色，红绿灯也是浅色样式；这时切换系统外观，Kelp 不跟着变；删掉这一行保存，又跟随系统；
@@ -432,7 +433,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 
 ### 8.5 标题栏和非活动窗口
 
-- 标题栏区域就是 tab 栏，画 `chrome_background`（Rust 字段 `tab_bar_bg`）。窗口失焦（`WindowEvent::Focused(false)`）时改画 `chrome_background_inactive`（新字段 `chrome_inactive_bg`，缺省时等于终端背景色）。
+- 标题栏区域就是 tab 栏，画 `chrome_background`（Rust 字段 `tab_bar_bg`）。窗口失焦（`WindowEvent::Focused(false)`）时改画 `chrome_background_inactive`（新字段 `chrome_inactive_bg`，缺省时由 chrome 和终端背景各混一半推导，并保证失焦时活动 tab 还认得出来，规则见 kelp-render.md 的推导表）。
 - 实现：app 交给 `tabbar::build` 的颜色在失焦时把 `tab_bar_bg` 换成 `chrome_inactive_bg`（`chrome_colors`），`tabbar::build` 的签名不变。颜色本来就在 `TabBarKey` 里，焦点变了 key 跟着变，tab 栏就会重建。tab 的文字颜色不变，只换背景。【推断】原生标题栏失焦时文字也会变淡，先看效果再决定要不要跟。
 
 ### 8.6 [ui] token 和 UiColors 的对应
@@ -442,7 +443,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | TOML `[ui]` | `UiColors` 字段 | 缺省时的推导 |
 |---|---|---|
 | `chrome_background` | `tab_bar_bg` | 深色主题：背景往前景方向混 4%；浅色主题：往黑色方向混 4% |
-| `chrome_background_inactive` | **新增** `chrome_inactive_bg` | 终端背景色 |
+| `chrome_background_inactive` | **新增** `chrome_inactive_bg` | chrome 和终端背景各一半；和活动 tab 的对比度不到 1.1 时再拉开（kelp-render.md） |
 | `tab_active_background` | `tab_active_bg` | chrome 往 text 方向混 12% |
 | `tab_hover_background` | `tab_hover_bg` | chrome 往 text 方向混 6% |
 | 不开放配置 | `close_hover_bg` | tab_active 往 text 方向混 10% |

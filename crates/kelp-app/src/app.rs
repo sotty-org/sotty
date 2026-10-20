@@ -232,6 +232,8 @@ pub struct App {
     reported_problems: Vec<String>,
     /// 上次选主题时的问题（已经算在 `reported_problems` 里）。系统换明暗时只换掉这一部分。
     theme_problems: Vec<String>,
+    /// 已经提示过缺 Nerd Font。只在用户换了字体族或回退列表之后才会再提示（改字号不算）。
+    nerd_font_noted: bool,
     /// 监视配置和主题文件；起不来时为 None，只能用菜单的 Reload configuration。
     config_watch: Option<(reload::Targets, reload::Watcher)>,
     /// 文件变化的去抖，到点后在 about_to_wait 里重读。
@@ -334,6 +336,7 @@ impl App {
             reported_problems: loaded.problems.clone(),
             config_problems: loaded.problems,
             theme_problems: Vec::new(),
+            nerd_font_noted: false,
             config_watch: None,
             reload_debounce: reload::Debounce::default(),
             window: None,
@@ -1014,6 +1017,8 @@ impl App {
             return vec![format!("font: {err:#}; keeping the previous font")];
         }
         let problems = font_problems(w.renderer.missing_fonts(), &self.config.font.family);
+        // 用户换了字体，可能就是为了装上 Nerd Font：新字体还缺的话再说一次。
+        self.nerd_font_noted = false;
         self.fonts_changed();
         problems
     }
@@ -1561,6 +1566,18 @@ impl App {
             window,
             &config_problem_detail(&problems, Some(STARTUP_CLOSING), &notes),
         );
+    }
+
+    /// 画过 Nerd Font 图标、却没有一个字体能显示它时，提示一次。渲染器在画的时候才知道，
+    /// 没有回调，所以每轮事件之后查一下（只读一个标记）。
+    fn note_missing_nerd_font(&mut self) {
+        let Some(w) = &self.window else { return };
+        if self.nerd_font_noted || !w.renderer.nerd_font_missing() {
+            return;
+        }
+        self.nerd_font_noted = true;
+        warn!("config: {NERD_FONT_MISSING}");
+        show_notice(&w.window, NERD_FONT_MISSING);
     }
 
     /// 按现在的指针位置、tab 布局和各 tab 的 bypass 标记设置原生 tooltip。每轮事件之后都调
@@ -2271,6 +2288,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.relayout_if_changed();
         self.sync_tab_scroll();
         self.update_tooltip();
+        self.note_missing_nerd_font();
         #[cfg(target_os = "macos")]
         self.sync_menu_state();
         // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
@@ -2570,6 +2588,8 @@ fn show_notice(window: &Window, detail: &str) {
 }
 
 const MAX_SHOWN_PROBLEMS: usize = 8;
+const NERD_FONT_MISSING: &str =
+    "Some icons need a Nerd Font. Install one, or add one to font.fallback.";
 /// Cmd+= / Cmd+- 每次改多少 pt。
 const FONT_SIZE_STEP: f32 = 1.0;
 
@@ -2810,7 +2830,8 @@ fn titlebar(_window: &Window) -> (f32, Option<Rect>, bool) {
 }
 
 /// tab 栏（和竖排时的标题条）用的颜色：窗口失焦时底色换成 `chrome_inactive_bg`，像原生
-/// 标题栏那样变淡（kelp-shell.md §8.5）。tab 的文字颜色不变。
+/// 标题栏那样降低和内容区的反差：浅色主题变淡，深色主题变暗（kelp-shell.md §8.5）。tab 的
+/// 文字颜色不变。
 fn chrome_colors(ui: &UiColors, focused: bool) -> UiColors {
     let mut colors = ui.clone();
     if !focused {
