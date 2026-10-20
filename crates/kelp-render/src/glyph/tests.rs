@@ -1,10 +1,11 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::font::FontConfig;
 use crate::font::coretext::CoreTextFonts;
+use crate::font::{CellMetrics, FontConfig, Resolved};
 
 fn gpu() -> (wgpu::Device, wgpu::Queue) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -27,10 +28,10 @@ fn fonts() -> Arc<CoreTextFonts> {
     Arc::new(CoreTextFonts::new(&cfg, 2.0).unwrap())
 }
 
-struct Fixture {
+struct Fixture<B: FontBackend = CoreTextFonts> {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    glyphs: Glyphs<CoreTextFonts>,
+    glyphs: Glyphs<B>,
     wakes: Arc<AtomicUsize>,
 }
 
@@ -38,7 +39,7 @@ fn fixture(cfg: GlyphConfig) -> Fixture {
     fixture_with(cfg, fonts())
 }
 
-fn fixture_with(cfg: GlyphConfig, fonts: Arc<CoreTextFonts>) -> Fixture {
+fn fixture_with<B: FontBackend>(cfg: GlyphConfig, fonts: Arc<B>) -> Fixture<B> {
     let (device, queue) = gpu();
     let wakes = Arc::new(AtomicUsize::new(0));
     let w = wakes.clone();
@@ -58,8 +59,8 @@ fn fixture_with(cfg: GlyphConfig, fonts: Arc<CoreTextFonts>) -> Fixture {
     }
 }
 
-impl Fixture {
-    fn frame(&mut self, f: impl FnOnce(&mut Glyphs<CoreTextFonts>)) -> GlyphFrame {
+impl<B: FontBackend> Fixture<B> {
+    fn frame(&mut self, f: impl FnOnce(&mut Glyphs<B>)) -> GlyphFrame {
         self.glyphs.begin_frame();
         f(&mut self.glyphs);
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -130,6 +131,69 @@ impl Fixture {
                     .collect::<Vec<_>>()
             })
             .sum()
+    }
+}
+
+/// 包一层 CoreText 后端：数渲染线程上的选字次数和光栅化次数；闸门关着时光栅化停在入口等，
+/// 用来确定地控制 worker 手上有几个任务，不靠计时
+struct Probe {
+    inner: CoreTextFonts,
+    render_thread: ThreadId,
+    render_thread_resolves: AtomicUsize,
+    rasterized: AtomicUsize,
+    gate: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Probe {
+    fn new(gate_open: bool) -> Arc<Probe> {
+        Arc::new(Probe {
+            inner: Arc::into_inner(fonts()).unwrap(),
+            render_thread: std::thread::current().id(),
+            render_thread_resolves: AtomicUsize::new(0),
+            rasterized: AtomicUsize::new(0),
+            gate: Mutex::new(gate_open),
+            opened: Condvar::new(),
+        })
+    }
+
+    fn open(&self) {
+        *self.gate.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+impl FontBackend for Probe {
+    type Face = <CoreTextFonts as FontBackend>::Face;
+
+    fn metrics(&self) -> CellMetrics {
+        self.inner.metrics()
+    }
+
+    fn resolve(&self, text: &str, style: Style) -> Resolved<Self::Face> {
+        if std::thread::current().id() == self.render_thread {
+            self.render_thread_resolves.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.resolve(text, style)
+    }
+
+    fn rasterize(&self, text: &str, resolved: &Resolved<Self::Face>, span: u8) -> RasterOutput {
+        self.rasterized.fetch_add(1, Ordering::SeqCst);
+        let mut open = self.gate.lock().unwrap();
+        while !*open {
+            open = self.opened.wait(open).unwrap();
+        }
+        drop(open);
+        self.inner.rasterize(text, resolved, span)
+    }
+}
+
+/// 等一个条件成立。上限只防测试卡死，不是性能要求
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !cond() {
+        assert!(Instant::now() < deadline, "30 秒内没有等到: {what}");
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -259,29 +323,83 @@ fn full_atlas_grows_then_evicts_without_losing_glyphs() {
 }
 
 /// 审查 #5：选字（resolve）不能在渲染线程上无限制地跑。一屏 700 个不同的 emoji，
-/// 审查时首帧 115 ms；现在超出 1 ms 预算的部分连选字一起交给 worker
+/// 审查时首帧 115 ms；现在超出预算的部分连选字一起交给 worker。
+/// 不计时（负载高时会误报）：数渲染线程上的选字次数，只能等于在预算内当场画的字数
 #[test]
 fn resolve_counts_against_sync_budget() {
-    let mut f = fixture(GlyphConfig::default());
     let emoji: Vec<String> = (0x1F300u32..0x1F300 + 700)
         .filter_map(char::from_u32)
         .map(String::from)
         .collect();
-    let t = Instant::now();
+    for budget in [GlyphConfig::default().sync_budget, Duration::ZERO] {
+        let probe = Probe::new(true);
+        let mut f = fixture_with(
+            GlyphConfig {
+                sync_budget: budget,
+                ..Default::default()
+            },
+            probe.clone(),
+        );
+        let frame = f.frame(|g| {
+            for e in &emoji {
+                let k = g.key(e, Style::REGULAR, 2);
+                g.get(k);
+            }
+        });
+        assert_eq!(frame.sync_rasterized + frame.submitted, emoji.len());
+        assert_eq!(
+            probe.render_thread_resolves.load(Ordering::SeqCst),
+            frame.sync_rasterized,
+            "预算 {budget:?}：交给 worker 的字也在渲染线程上选了字体"
+        );
+        if budget.is_zero() {
+            assert_eq!(frame.submitted, emoji.len());
+        } else {
+            assert!(frame.submitted > 600, "大部分应当交给 worker: {frame:?}");
+        }
+    }
+}
+
+/// 审查 #4：换字号、换字体时丢掉旧的 Glyphs，不能等 worker 把队列里的冷字形画完（审查时阻塞
+/// 178 ms），只等正在画的那几个。不计时：闸门让两个 worker 各停在一个字上，Drop 置上取消标志以后
+/// 再放行，之后不能再有字被画
+#[test]
+fn dropping_glyphs_skips_queued_jobs() {
+    let probe = Probe::new(false);
+    let workers = GlyphConfig::default().workers;
+    let mut f = fixture_with(
+        GlyphConfig {
+            sync_budget: Duration::ZERO,
+            ..Default::default()
+        },
+        probe.clone(),
+    );
+    let texts: Vec<String> = (0x4E00u32..0x4E00 + 4000)
+        .filter_map(char::from_u32)
+        .map(String::from)
+        .collect();
     let frame = f.frame(|g| {
-        for e in &emoji {
-            let k = g.key(e, Style::REGULAR, 2);
+        for t in &texts {
+            let k = g.key(t, Style::REGULAR, 2);
             g.get(k);
         }
     });
-    let took = t.elapsed();
-    assert!(frame.submitted > 600, "大部分应当交给 worker: {frame:?}");
-    // 计时只在 release 下卡紧：debug 构建加上机器负载高时会误报（复查）。debug 下的 500 ms 仍能抓住
-    // "700 个 emoji 全在主线程上画"这种退化（每个 1–5 ms）
-    let limit = if cfg!(debug_assertions) { 500 } else { 40 };
-    assert!(
-        took < Duration::from_millis(limit),
-        "首帧主线程用了 {took:?}"
+    assert_eq!(frame.submitted, texts.len());
+    wait_until("每个 worker 都拿到一个字", || {
+        probe.rasterized.load(Ordering::SeqCst) == workers
+    });
+    let cancelled = f.glyphs.workers.cancelled();
+    let glyphs = f.glyphs;
+    let dropper = std::thread::spawn(move || drop(glyphs));
+    wait_until("Drop 置上取消标志", || {
+        cancelled.load(Ordering::Acquire)
+    });
+    probe.open();
+    dropper.join().unwrap();
+    assert_eq!(
+        probe.rasterized.load(Ordering::SeqCst),
+        workers,
+        "取消以后 worker 还在画队列里的字"
     );
 }
 

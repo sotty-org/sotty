@@ -96,6 +96,12 @@ impl<B: FontBackend> Workers<B> {
         self.done.try_recv().ok()
     }
 
+    /// 取消标志：Drop 时置上，worker 不再接新任务（测试用来确认 Drop 只等正在画的那几个）
+    #[cfg(test)]
+    pub fn cancelled(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
+
     /// 渲染线程开始排空结果时调用；之后新完成的结果会再唤醒一次
     pub fn rearm(&self) {
         self.notified.store(false, Ordering::Release);
