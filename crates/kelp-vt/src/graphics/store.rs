@@ -522,9 +522,19 @@ impl Placements {
         self.remove_slots(slots)
     }
 
-    /// 删掉 `alt` 屏幕上满足 `hit` 的直接摆放（按位置、按 z 删）。扫一遍紧凑数组。
+    /// 删掉 `alt` 屏幕上满足 `hit` 的直接摆放（按位置、按 z 删）。扫一遍紧凑数组；按行删时先用两个
+    /// 有序索引看一眼：所有摆放都在这一行上面结束、或者都从这一行下面开始，就不可能有摆放覆盖它，
+    /// 不用扫（常见的"在别处删"）。摆放分布在这一行的两边时仍然要扫。
     pub(super) fn remove_hits(&mut self, alt: bool, hit: Hit) -> usize {
-        let slots = self.screens[usize::from(alt)].dense.matching(hit);
+        let scr = &self.screens[usize::from(alt)];
+        if let Hit::Cell { row, .. } | Hit::Row(row) = hit {
+            let starts_above = scr.by_anchor.range(..=(row, u64::MAX)).next().is_some();
+            let ends_below = scr.by_end.range((row + 1, 0)..).next().is_some();
+            if !starts_above || !ends_below {
+                return 0;
+            }
+        }
+        let slots = scr.dense.matching(hit);
         self.remove_slots(slots)
     }
 
