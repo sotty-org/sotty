@@ -68,7 +68,9 @@ impl State {
             b"7" => {
                 // 解不出合法路径（不是 file URL、解码后带控制或 bidi 字符、太长）整条忽略：
                 // 路径会显示在 UI 上，也会被拿去开新 tab 的工作目录。
-                if let Some(cwd) = cwd_path(&utf8(&rest(params, 1))) {
+                if let Some((host, cwd)) = cwd_path(&utf8(&rest(params, 1))) {
+                    // 主机名和路径一起换：裸路径时主机名清掉。
+                    self.cwd_host = host;
                     self.cwd = Some(cwd.clone());
                     self.events.push(TermEvent::Cwd(cwd));
                 }
@@ -492,26 +494,42 @@ pub(crate) fn parse_color(spec: &[u8]) -> Option<Rgb> {
 /// 路径最长多少字节（macOS 的 PATH_MAX 是 1024，Linux 是 4096）。
 const MAX_CWD: usize = 4096;
 
-/// OSC 7 的载荷换成工作目录：`file://host/path`、`kitty-shell-cwd://host/path`，或者直接给的绝对路径。
-/// 解码后带控制字符（包括 `%00`）或 bidi 字符、或者超过 [`MAX_CWD`] 时返回 None。
-fn cwd_path(url: &str) -> Option<String> {
-    let path = if url.starts_with('/') {
-        url.to_string()
+/// 主机名最长多少字节（DNS 名字的上限）。
+const MAX_CWD_HOST: usize = 255;
+
+/// OSC 7 的载荷换成（主机名，工作目录）：`file://host/path`、`kitty-shell-cwd://host/path`，或者直接
+/// 给的绝对路径（没有主机名）。空主机名（`file:///path`）也是 None；主机名的百分号编码原样保留。
+/// 路径解码后、或者主机名带控制字符（包括 `%00`）或 bidi 字符，路径超过 [`MAX_CWD`]、主机名超过
+/// [`MAX_CWD_HOST`] 时，整条返回 None。
+fn cwd_path(url: &str) -> Option<(Option<String>, String)> {
+    let (host, path) = if url.starts_with('/') {
+        (None, url.to_string())
     } else {
-        file_url_path(url)?
+        let (host, path) = file_url_path(url)?;
+        (Some(host).filter(|h| !h.is_empty()), path)
     };
-    let bad = path
-        .chars()
-        .any(|c| c.is_control() || super::status::is_bidi_control(c));
-    (!bad && path.len() <= MAX_CWD).then_some(path)
+    let bad = |s: &str| {
+        s.chars()
+            .any(|c| c.is_control() || super::status::is_bidi_control(c))
+    };
+    if bad(&path) || path.len() > MAX_CWD {
+        return None;
+    }
+    if let Some(h) = &host
+        && (bad(h) || h.len() > MAX_CWD_HOST)
+    {
+        return None;
+    }
+    Some((host.map(str::to_string), path))
 }
 
-/// `file://host/path` 里的路径（百分号解码）。不是 file URL 时返回 None。
-fn file_url_path(url: &str) -> Option<String> {
+/// `file://host/path` 拆成主机名（原样）和路径（百分号解码）。不是 file URL 时返回 None。
+fn file_url_path(url: &str) -> Option<(&str, String)> {
     let rest = url
         .strip_prefix("file://")
         .or_else(|| url.strip_prefix("kitty-shell-cwd://"))?;
-    let path = &rest[rest.find('/')?..];
+    let slash = rest.find('/')?;
+    let (host, path) = rest.split_at(slash);
     let mut out = Vec::with_capacity(path.len());
     let b = path.as_bytes();
     let mut i = 0;
@@ -527,7 +545,7 @@ fn file_url_path(url: &str) -> Option<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).ok()
+    Some((host, String::from_utf8(out).ok()?))
 }
 
 #[cfg(test)]
@@ -554,23 +572,48 @@ mod tests {
 
     #[test]
     fn file_urls() {
+        let parts = |url| file_url_path(url).map(|(h, p)| (h.to_string(), p));
         assert_eq!(
-            file_url_path("file://mac.local/Users/a/my%20dir").as_deref(),
-            Some("/Users/a/my dir")
+            parts("file://mac.local/Users/a/my%20dir"),
+            Some(("mac.local".into(), "/Users/a/my dir".into()))
         );
-        assert_eq!(file_url_path("file:///tmp").as_deref(), Some("/tmp"));
-        assert_eq!(file_url_path("https://x/y"), None);
+        assert_eq!(parts("file:///tmp"), Some(("".into(), "/tmp".into())));
+        assert_eq!(parts("https://x/y"), None);
         assert_eq!(
-            file_url_path("kitty-shell-cwd://h/a").as_deref(),
-            Some("/a")
+            parts("kitty-shell-cwd://h/a"),
+            Some(("h".into(), "/a".into()))
         );
+    }
+
+    /// 主机名和路径一起返回：空主机名、裸路径没有主机名；主机名的百分号编码不解码；主机名带控制字符、
+    /// bidi 字符或太长时整条拒收。
+    #[test]
+    fn cwd_hosts() {
+        let host = |url: &str| cwd_path(url).map(|(h, _)| h);
+        assert_eq!(host("file://mac.local/x"), Some(Some("mac.local".into())));
+        assert_eq!(host("kitty-shell-cwd://box/x"), Some(Some("box".into())));
+        assert_eq!(host("file:///x"), Some(None));
+        assert_eq!(host("/x"), Some(None));
+        assert_eq!(host("file://my%20host/x"), Some(Some("my%20host".into())));
+        for bad in [
+            "file://a\x1bb/x",
+            "file://a\u{202e}b/x",
+            "file://a\u{85}b/x",
+        ] {
+            assert_eq!(cwd_path(bad), None, "{bad:?}");
+        }
+        let long = format!("file://{}/x", "h".repeat(MAX_CWD_HOST + 1));
+        assert_eq!(cwd_path(&long), None);
+        let ok = format!("file://{}/x", "h".repeat(MAX_CWD_HOST));
+        assert!(cwd_path(&ok).is_some());
     }
 
     /// 回归（M2 审查问题 4）：解码后带控制字符、bidi 字符的路径整条拒收。
     #[test]
     fn cwd_rejects_control_characters() {
-        assert_eq!(cwd_path("file://h/tmp/a%20b").as_deref(), Some("/tmp/a b"));
-        assert_eq!(cwd_path("/plain/path").as_deref(), Some("/plain/path"));
+        let path = |url| cwd_path(url).map(|(_, p)| p);
+        assert_eq!(path("file://h/tmp/a%20b").as_deref(), Some("/tmp/a b"));
+        assert_eq!(path("/plain/path").as_deref(), Some("/plain/path"));
         for bad in [
             "file://h/tmp/a%00b",
             "file://h/tmp/%0a",

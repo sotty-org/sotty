@@ -220,6 +220,11 @@ pub trait TerminalCore: Send {
     /// 当前的 OSC 7501 记录。
     fn program_status(&self) -> &[ProgramStatus];
     fn cwd(&self) -> Option<&str>;
+    /// 最近一次被采纳的 OSC 7 里的主机名（`file://host/path` 的 host，百分号编码原样保留）。
+    /// 裸绝对路径或空 host（`file:///path`）时是 None。内核不判断是不是本机，这个策略放在 app 里。
+    fn cwd_host(&self) -> Option<&str> {
+        None
+    }
     fn title(&self) -> &str;
 }
 
