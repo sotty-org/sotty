@@ -15,7 +15,7 @@
 4. **窗口区域的划分抽成 kelp-app 里的纯函数模块 `chrome.rs`**，按 tab 位置（上、左、右）算出 tab 栏、标题条、网格、拖动区和红绿灯让位。app.rs 只调用它，和 kelp-aa 的改动不重叠。
 5. **外观**：主题的 `appearance` 通过 winit 的 `set_theme` 交给 NSWindow，这样红绿灯和原生控件的明暗跟主题一致。窗口背景色设成主题的终端背景色，live resize 时露出来的边缘不会闪白。
 
-## 1. 现状
+## 1. 开工前的现状（历史记录，不再更新）
 
 - 【事实】`crates/kelp-app/src/app.rs` 的 `create_window` 只设了标题、尺寸和 `visible(false)`，用的是标准标题栏。tab 栏画在内容区顶部，高 34 pt（`tabbar.rs` 的 `BAR_HEIGHT`），从 x = 0 开始。
 - 【事实】`main.rs` 关掉了 winit 的默认菜单；`resumed` 里先 `disable_automatic_window_tabbing`，再装 kelp-platform 的菜单栏。
@@ -485,13 +485,11 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 - **启动**：窗口先隐藏创建（现在就是这样），用 `window.theme()` 读系统当前的明暗，选好主题再交给渲染器，然后显示。这样第一帧就是对的颜色。实现是 `App::select_theme`，启动、重载、`ThemeChanged` 共用。
   - 【事实】macOS 上 `window.theme()` 总是返回 `Some`，和窗口是否显示无关：先读窗口自己的 `appearance`（`set_theme(None)` 之后为 nil），读不到就用 `NSApp.effectiveAppearance`，连这个方法都没有时是 `Light`（winit 0.30.13 `src/platform_impl/macos/window_delegate.rs` 的 `theme()`）。所以不需要"读不到时按深色处理"的分支。第一帧颜色对不对，仍由 §7 第 9 项第一条手动确认。
 - **从固定改成跟随**（热重载时）：先 `set_theme(None)`，再用 `window.theme()` 读一次当前值（§2.6）。
-- **切换时做的事**，集中在 `App::apply_theme`。现在的 `set_theme` 就是它的雏形，已经有 `#[expect(dead_code)]`：
-  1. `renderer.set_theme(theme)`；
-  2. 对每个 pane 调 `core.set_palette(&palette)`，后台 tab 也要调。【事实】`Palette` 带 `appearance`（kelp-core，main 0e15a61），所以颜色和明暗在同一次调用里一起交给内核，内核不会看到换了一半的主题。`theme.palette()` 负责填上 `theme.appearance()`。内核在这一步清掉程序用 OSC 4/10/11/12 设过的颜色；开了 mode 2031 并且颜色或明暗变了，就排一条 997；之后 DSR 996 按新的明暗应答（theming §10.8，用户决定 9）；
-  3. 每个 pane 调完 `set_palette` 并放开锁之后，给它的 PTY 线程发 `PtyMsg::FlushReplies`。【事实】997 是在 app 线程上产生的应答，不发的话，要等子进程下一次输出时才会写出去（`TerminalCore::set_palette` 的文档）。现在 app.rs 的 `set_theme` 没有发，主题链路接入时补上；
-  4. `set_window_background`，用终端背景色（用户决定 7）；
-  5. `window.set_theme(..)`，按上表；
-  6. 作废 tab 栏和状态条的缓存，然后重画。
+- **切换时做的事**：窗口的 `set_theme` 在 `App::select_theme` 里按上表设好，其余集中在 `App::apply_theme`：
+  1. `set_window_background`，用终端背景色（用户决定 7）；
+  2. `renderer.set_theme(theme)`，作废 tab 栏和状态条的缓存；
+  3. 对每个 pane 调 `Pane::set_palette`，后台 tab 也调。`Palette` 带 `appearance`，颜色和明暗在同一次调用里交给内核，内核不会看到换了一半的主题。内核在这一步清掉程序用 OSC 4/10/11/12 设过的颜色；开了 mode 2031 并且颜色或明暗变了，就排一条 997；之后 DSR 996 按新的明暗应答（theming §10.8，用户决定 9）。`set_palette` 放锁之后给 PTY 线程发 `PtyMsg::FlushReplies`：997 是在 app 线程上产生的应答，不发的话要等子进程下一次输出时才写出去；
+  4. 重画。
 - 新旧主题完全相同（`Theme: PartialEq`）时什么也不做，不推送 997。
 
 ### 8.5 标题栏和非活动窗口
@@ -735,20 +733,25 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 
 ### 10.1 现状盘点
 
-【事实】命令表已经有了，在 `crates/kelp-app/src/commands.rs`：
+【事实】命令表在 `crates/kelp-app/src/commands.rs`：
 
-- `Action` 枚举，加上静态表 `COMMANDS: &[Command]`。每条命令有标题（sentence case，有测试检查）、所在菜单 `MenuSlot`、`separator_before`，以及 mac 和其他平台各一组快捷键。每组的第一个显示在菜单上，其余是别名。
-- `lookup(platform, key, mods)` 要求修饰键完全相等才算命中（多按一个 Option 就不算，留给内核）。`runs_on(action, repeat)` 规定只有切 tab 和翻页会跟着按键自动重复。`menu_bar()` 从表生成 `MenuBarSpec`，`CommandId` 就是命令在表里的下标。
-- 测试：快捷键查找、平台差异、没有两条命令共用一个快捷键、菜单 id 能映射回命令、自动重复规则、标题是 sentence case。
+- `Action` 枚举，加上静态表 `COMMANDS: &[Command]`。每条命令有稳定的 `id`（snake_case）、标题（sentence case）、所在菜单 `MenuSlot`、`separator_before`、启用条件 `When`、是否跟着自动重复，以及 mac 和其他平台各一组快捷键。每组的第一个显示在菜单上，其余是别名。
+- `lookup(platform, key, mods)` 要求修饰键完全相等才算命中（多按一个 Option 就不算，留给内核）。`menu_bar()` 从表生成 `MenuBarSpec`，`CommandId` 就是命令在表里的下标。
+- 测试：快捷键查找、平台差异、没有两条命令共用一个快捷键、菜单 id 能映射回命令、自动重复规则、启用条件、分发规则、标题是 sentence case。
 
 | 命令 | macOS | 其他平台 | 菜单 | 自动重复 |
 |---|---|---|---|---|
+| Settings… | Cmd+, | 无 | 应用菜单 | 否 |
+| Reload configuration | Cmd+Shift+, | Ctrl+Shift+, | 应用菜单 | 否 |
 | New tab | Cmd+T | Ctrl+Shift+T | Shell | 否 |
 | Close tab | Cmd+W | Ctrl+Shift+W | Shell | 否 |
 | Copy | Cmd+C | Ctrl+Shift+C | Edit | 否 |
 | Paste | Cmd+V | Ctrl+Shift+V | Edit | 否 |
+| Select all | Cmd+A | Ctrl+Shift+A | Edit | 否 |
 | Scroll up / down one page | Shift+PageUp / PageDown | 同左 | View | 是 |
 | Scroll to top / bottom | Cmd+↑ / Cmd+↓ | 无 | View | 否 |
+| Increase / decrease / reset font size | Cmd+= / Cmd+- / Cmd+0 | 无 | View | 加减是，重置否 |
+| Toggle full screen | Ctrl+Cmd+F | 无 | View | 否 |
 | Show previous / next tab | Cmd+Shift+[ / ]（`{` `}` 是别名） | Ctrl+Shift+Tab / Ctrl+Tab | Window | 是 |
 | Select tab 1–8、Select last tab | Cmd+1–8、Cmd+9 | Alt+1–8、Alt+9 | Window | 否 |
 | Quit | Cmd+Q | 无 | 应用菜单（平台放） | 否 |
@@ -756,20 +759,14 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 各条路径在哪里：
 
 - **菜单栏**：`kelp-platform/src/macos/menu.rs`。
-  - 应用菜单（About、Services、Hide、Hide others、Show all、Quit）由平台生成，Window 菜单的 Minimize、Zoom、Bring all to front 由平台补上。
+  - 应用菜单的 About、Services、Hide、Hide others、Show all、Quit 由平台生成，Window 菜单的 Minimize、Zoom、Bring all to front 由平台补上。
   - **只有带 Cmd 的快捷键会装成 key equivalent**。【事实】给 Shift+PageUp 装了 key equivalent 之后，不带 Shift 的 PageUp 也会被菜单吃掉（`tests/macos_menu.rs`）。
-  - 菜单项点击后回调 `(CommandId, is_repeat)`，app 发 `UserEvent::Command`，最后进 `App::perform`。
-- **键盘**：`app.rs` 的 `handle_key`。
-  - 松开：按 `held_keys` 只把"按下时交给过内核"的键交给内核。
-  - 按下：先 `commands::lookup`，命中就按 `runs_on` 判断后执行 `perform`，不命中再交给内核编码（`keymap::from_winit`，kitty 协议也在这里）。
-  - 子进程已退出时，按普通键会关掉 tab（`closes_exited_tab`），这条不走命令表。
+  - 启用状态由 target 的 `validateMenuItem:` 按 `When` 问 app；输入框正在编辑时，Cmd+C/V/X/A 交给输入框（§10.6）。
+  - 菜单项点击后回调 `(CommandId, is_repeat)`，app 发 `UserEvent::Command`，经 `dispatch_menu` 进 `App::perform`。
+- **键盘**：`app.rs` 的 `handle_key`，按 §10.3 的顺序走 `commands::dispatch`：命中且可用就执行，命中但不可用（或者是不该重复的自动重复）就吃掉，不命中再交给内核编码。子进程已退出时，按普通键会关掉 tab（`closes_exited_tab`），这条不走命令表。
+- **右键菜单**：`context_menu.rs`，见 §10.6。作用在被点的 tab 或链接上，所以不进命令表。
 - **执行**：`App::perform(action)` 一个 match 处理全部命令，菜单和键盘两条路径都汇到这里。
-- **还没有的**：
-  - 右键菜单：没有处理右键；
-  - 命令面板；
-  - 字号加减（Cmd+= / Cmd+- / Cmd+0）：不在表里，代码里也没有字号命令；
-  - Select all、Find、Clear、Rename tab、Open config、Reload config、Toggle full screen；
-  - 菜单项的启用状态：没有 `validateMenuItem`，所有项永远可点。
+- **还没有的**：命令面板、Find、Clear。
 
 ### 10.2 命令表的结构
 
