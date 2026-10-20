@@ -155,9 +155,10 @@ fn rgb(c: Rgb) -> [u8; 3] {
     [c.r, c.g, c.b]
 }
 
-/// 画到图片全部就绪为止（解码在线程里，第一帧通常还没有）
+/// 画到图片全部就绪为止（解码在线程里，第一帧通常还没有）。超时只在失败时才会等满；
+/// debug 构建解 1500² 的 PNG 在负载高时要好几秒，给足余量（复查）
 fn draw(r: &mut Renderer, pane: &mut PaneView, snap: &mut RenderSnapshot) -> Shot {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         snap.damage.images = true;
         match r.render(pane, snap) {
@@ -172,7 +173,7 @@ fn draw(r: &mut Renderer, pane: &mut PaneView, snap: &mut RenderSnapshot) -> Sho
                 m: r.cell_metrics(),
             };
         }
-        assert!(Instant::now() < deadline, "图片 5 秒内没解码完");
+        assert!(Instant::now() < deadline, "图片 30 秒内没解码完");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -793,4 +794,41 @@ fn visible_images_share_the_gpu_budget() {
             assert_eq!(shot.center(0, i), *c, "第 {i} 张");
         }
     }
+}
+
+/// 复查：只取一块、两个方向缩放比例差很多时（横向缩小 32 倍、纵向 1:1），src 之外的颜色不能混进来
+#[test]
+fn anisotropic_crop_does_not_bleed_neighbor_rows() {
+    let mut r = renderer(ImageConfig::default());
+    let m = r.cell_metrics();
+    let (w, h) = (1024u32, 64u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let c = if (16..48).contains(&y) {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        for _ in 0..w {
+            px.extend_from_slice(&c);
+        }
+    }
+    let img = image(1, ImageFormat::Rgba, w, h, px);
+    let mut p = place(&img, m, 0, 0, 1, 1, ImageLayer::AboveText);
+    p.src = PixelRect {
+        x: 0,
+        y: 16,
+        width: w,
+        height: 32,
+    };
+    p.size_px = (32, 32);
+    let mut snap = blank();
+    snap.images = vec![p];
+    let shot = draw(&mut r, &mut PaneView::default(), &mut snap);
+    let worst = (0..32)
+        .flat_map(|y| (0..32).map(move |x| (x, y)))
+        .map(|(x, y)| shot.px(x, y)[2])
+        .max()
+        .unwrap();
+    assert!(worst <= 2, "src 外的蓝色混进来了，最多 {worst}/255");
 }

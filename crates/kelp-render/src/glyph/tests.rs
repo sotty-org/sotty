@@ -275,7 +275,13 @@ fn resolve_counts_against_sync_budget() {
     });
     let took = t.elapsed();
     assert!(frame.submitted > 600, "大部分应当交给 worker: {frame:?}");
-    assert!(took < Duration::from_millis(40), "首帧主线程用了 {took:?}");
+    // 计时只在 release 下卡紧：debug 构建加上机器负载高时会误报（复查）。debug 下的 500 ms 仍能抓住
+    // "700 个 emoji 全在主线程上画"这种退化（每个 1–5 ms）
+    let limit = if cfg!(debug_assertions) { 500 } else { 40 };
+    assert!(
+        took < Duration::from_millis(limit),
+        "首帧主线程用了 {took:?}"
+    );
 }
 
 /// 复查补充 #1：彩色字形宽过暂存图（> 1024 px，约 430pt@2x）时不能 panic，并且要正确上传。
