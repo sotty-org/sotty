@@ -7,7 +7,17 @@
 //! ```
 //!
 //! 启动后先做自检（打印 `CHECK` 行），然后在窗口打开期间把收到的 IME 和按键事件打印成
-//! `EVENT` 行，`--seconds` 秒后退出。真实输入法的部分由外部用 System Events 往窗口敲键。
+//! `EVENT` 行，`--seconds` 秒后退出。
+//!
+//! 这个示例会弹出真实窗口，只能由人手动运行，不能放进自动测试；也不要用 System Events
+//! 之类的工具往它注入按键或读取菜单（AGENTS.md「协作」一节）。手动验证步骤：
+//!
+//! 1. 切到简体拼音，运行 `cargo run -p kelp-platform --example view_extensions -- --seconds 30`。
+//! 2. 在窗口里输入 `ni` 加空格，终端里应该打印 `EVENT Preedit("ni", …)` 和 `EVENT Commit("你")`。
+//! 3. 打开应用菜单里的 Services 子菜单：应该列出文本类服务（比如"在词典中查询"），并且可点。
+//! 4. 用 Xcode 的 Accessibility Inspector 指向窗口：角色应该是 `AXTextArea`，值是两行示例文本。
+//! 5. 加 `--no-patch` 再做一遍作对照：输入法行为相同，Services 菜单里没有文本服务，
+//!    Accessibility Inspector 里看不到 text area。
 
 #[cfg(not(target_os = "macos"))]
 fn main() {}
