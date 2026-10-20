@@ -1333,8 +1333,11 @@ mod tests {
         assert_eq!((r.anim_deadline, r.backoff.until), (None, None));
     }
 
-    /// pane 上传用的暂存块要在 GPU 用完以后回到池里复用：整屏每帧重建，包括没调 present 就丢掉的帧，
-    /// belt 里的块数不随帧数增长（忘了回收的话每帧多一两块）
+    /// pane 上传用的暂存块要在 GPU 用完以后回到池里复用。整屏每帧重建：
+    /// - 先连续 20 帧没调 present 就丢掉（Drop 也要回收，后面没有 present 替它补）；
+    /// - 再 20 帧正常 present，中间夹着丢掉的帧。
+    ///
+    /// 块数既不随帧数增长（忘了回收），稳态时池里也一直有空闲块（每帧换一个新 belt 的话是 0）
     #[cfg(target_os = "macos")]
     #[test]
     fn staging_chunks_are_reused_across_frames() {
@@ -1347,21 +1350,18 @@ mod tests {
             Arc::new(|| {}),
         )
         .unwrap();
-        let chunks = |r: &Renderer| -> usize {
+        // (active, closed, free)，取自 StagingBelt 的 Debug 输出
+        let chunks = |r: &Renderer| -> [usize; 3] {
             let s = format!("{:?}", r.belt);
-            ["active_chunks: ", "closed_chunks: ", "free_chunks: "]
-                .iter()
-                .map(|k| {
-                    let at = s.find(k).unwrap() + k.len();
-                    let n: String = s[at..].chars().take_while(char::is_ascii_digit).collect();
-                    n.parse::<usize>().unwrap()
-                })
-                .sum()
+            ["active_chunks: ", "closed_chunks: ", "free_chunks: "].map(|k| {
+                let at = s.find(k).unwrap() + k.len();
+                let n: String = s[at..].chars().take_while(char::is_ascii_digit).collect();
+                n.parse().unwrap()
+            })
         };
         let mut pane = PaneView::default();
         let mut snap = RenderSnapshot::default();
         snap.reset(40, 10);
-        let mut peak = 0;
         for i in 0..40u32 {
             for row in &mut snap.rows {
                 for (c, cell) in row.cells.iter_mut().enumerate() {
@@ -1373,7 +1373,7 @@ mod tests {
             let rect = r.window_rect();
             let mut f = r.begin_frame();
             f.pane(&mut pane, &mut snap, rect);
-            if i % 3 == 0 {
+            if i < 20 || i % 3 == 0 {
                 drop(f);
             } else {
                 f.present();
@@ -1383,10 +1383,15 @@ mod tests {
                 timeout: Some(Duration::from_secs(5)),
             });
             if i >= 5 {
-                peak = peak.max(chunks(&r));
+                let [a, c, free] = chunks(&r);
+                assert!(a + c + free <= 3, "第 {i} 帧暂存块没有回收: {:?}", r.belt);
+                // GPU 用完交回来的块先停在 belt 内部的 channel 里，下次分配才挪进空闲列表；
+                // recall 会先把它们挪过去（本帧的块已经在 submit 时挂上回收，这里没有别的副作用）
+                r.belt.recall();
+                let [_, _, free] = chunks(&r);
+                assert!(free >= 1, "第 {i} 帧池里没有空闲块: {:?}", r.belt);
             }
         }
-        assert!(peak <= 3, "暂存块没有回收复用：最多时 {peak} 块");
     }
 
     #[test]

@@ -1175,6 +1175,39 @@ mod tests {
     use super::*;
     use kelp_core::ViewPoint;
 
+    /// 设备丢了、暂存块映射不出来：这次上传整个丢掉、计一次错误，下次整块重传（行槽表也是）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn upload_retries_everything_when_staging_cannot_be_mapped() {
+        use crate::gpu::{GpuContext, GpuErrorPolicy};
+        let ctx = GpuContext::with_policy(GpuErrorPolicy::Log).unwrap();
+        let device = &ctx.device;
+        let row_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let mut belt = wgpu::util::StagingBelt::new(device.clone(), 1024);
+        let mut pane = PaneView::default();
+        pane.resize(4, 2);
+        device.destroy();
+        let errors = ctx.health.error_count();
+        let mut enc = device.create_command_encoder(&Default::default());
+        let bytes = pane.upload(device, &mut belt, &mut enc, &ctx.health, &row_layout);
+        assert_eq!(bytes, 0);
+        assert!(pane.upload_all && pane.row_y_dirty);
+        assert!(pane.dirty.iter().all(|d| !d), "脏行由整块重传兜住");
+        assert!(ctx.health.error_count() > errors, "映射失败要计数");
+    }
+
     fn span(a: (u16, u16), b: (u16, u16), rectangular: bool) -> SelectionSpan {
         SelectionSpan {
             start: ViewPoint { row: a.0, col: a.1 },
