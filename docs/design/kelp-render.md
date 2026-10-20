@@ -23,8 +23,7 @@ crates/kelp-render/src/
 ├── font/
 │   ├── mod.rs          FontBackend trait、FaceId、Style、RasterRequest / RasterOutput
 │   ├── metrics.rs      CellMetrics（cell 尺寸、基线、下划线和删除线位置、框线粗细）
-│   ├── coretext.rs     macOS 后端：字体发现、回退、光栅化（cfg(target_os = "macos")）
-│   └── cosmic.rs       cosmic-text + swash 后端（非 macOS 默认；macOS 上作为 feature 做对照）
+│   └── coretext.rs     macOS 后端：字体发现、回退、光栅化（cfg(target_os = "macos")）。目前唯一的后端，见 §3.5
 ├── sprite/
 │   ├── mod.rs          程序化字形的入口：码点 → 是否走 sprite
 │   ├── box_drawing.rs  U+2500–257F 框线
@@ -60,7 +59,7 @@ examples/render-bench.rs  压测与截图（移植原型 main.rs 的 bench / sho
 | `renderer.rs` 中的 `prepare` / `build_row` | `grid/builder.rs`、`grid/damage.rs` | 加行槽环形映射；颜色解析从适配层挪到渲染端 |
 | `renderer.rs` 中的 `Offscreen` | `gpu/offscreen.rs` | 照搬 |
 | `shader.wgsl` | `grid/shader.wgsl` | 采样 texture array；彩色字形改为图集里已经预乘（§3.4）；加行槽映射 |
-| `glyph.rs` 中的 cosmic-text / swash 部分 | `font/cosmic.rs` | 拆成 FontBackend 实现；PingFang 相关的绕法只在非 CoreText 路径保留 |
+| `glyph.rs` 中的 cosmic-text / swash 部分 | 不移植 | macOS 用 CoreText（§3）；非 macOS 后端以后再定（§3.5） |
 | `glyph.rs` 中的图集和缓存 | `atlas/`、`glyph/cache.rs` | 整体清空改为按页淘汰；逐个 `write_texture` 改成攒批 |
 | `glyph.rs` 中的 `compute_metrics` | `font/metrics.rs` | 补下划线、删除线、框线粗细的度量 |
 | `grid.rs` | 不移植 | 被接口 crate 的快照类型取代；随机内容生成器移到 `examples/render-bench.rs` |
@@ -120,7 +119,7 @@ pub struct CellMetrics {
 ### 3.1 依赖
 
 - 用 `objc2-core-text` / `objc2-core-graphics` / `objc2-core-foundation`，均为 0.3.2（objc2 系列）。【实测】§3.6 用到的 API 都有绑定：`CTFontCreateForStringWithLanguage`、`CopyWithSymbolicTraits`、`DrawGlyphs`、`CTLine`、`CGBitmapContextCreate`、smoothing 开关等。
-- 只在 `cfg(target_os = "macos")` 下依赖。`cosmic-text` 改成非 macOS 平台的依赖，macOS 上通过 `font-cosmic` feature 可选开启，用来做两个后端的对照截图。
+- 只在 `cfg(target_os = "macos")` 下依赖。原来列着的 `cosmic-text` 依赖代码里一直没用，2026-10-20 删掉了（连带 swash、fontdb、harfrust 等 22 个包），也没有 `font-cosmic` feature。
 
 ### 3.2 字体发现与主字体
 
@@ -160,7 +159,7 @@ pub struct CellMetrics {
 ### 3.4 光栅化
 
 - 单色：`CGBitmapContextCreate`，不传色彩空间，用 `kCGImageAlphaOnly`，8 bit。得到 R8 coverage，直接进 mask 图集。
-- 彩色（字体带 `kCTFontTraitColorGlyphs`，例如 Apple Color Emoji）：用 DeviceRGB 预乘 alpha 的上下文。**直接按目标尺寸光栅化**（字号按 2 格 × 1 行反算），不像原型那样先画再放大重画。CoreText 输出已经预乘，所以 shader 不再预乘。cosmic 后端在上传前在 CPU 侧预乘，两条路径在图集里的格式统一。
+- 彩色（字体带 `kCTFontTraitColorGlyphs`，例如 Apple Color Emoji）：用 DeviceRGB 预乘 alpha 的上下文。**直接按目标尺寸光栅化**（字号按 2 格 × 1 行反算），不像原型那样先画再放大重画。CoreText 输出已经预乘，所以 shader 不再预乘。以后加别的后端，要在上传前把彩色字形预乘好，图集里的格式保持统一。
 - 绘制：
   - ASCII 和单码点：`CTFontGetGlyphsForCharacters` + `CTFontDrawGlyphs`。
   - 多码点 cluster：建 `CTLine` 再用 `CTLineDraw`，由 CoreText 负责 shaping。
@@ -221,9 +220,9 @@ pub struct CellMetrics {
 
 ### 3.5 非 macOS
 
-- `font/cosmic.rs` 继承原型的 cosmic-text + swash 路径。Linux 走 fontdb / fontconfig；保留原型的自定义 `Fallback` 钩子，但不写死 macOS 字体名。
-- Windows 将来考虑 DirectWrite 后端（实现同一个 trait），第一版不做。
-- 两个后端都要通过同一套截图测试（§8）。
+- 现状：只有 CoreText 后端，非 macOS 平台还没有字体后端。
+- 以后做时实现同一个 `FontBackend` trait 再选型：Linux 可以考虑原型用过的 cosmic-text + swash（fontdb / fontconfig 回退，不写死 macOS 字体名），Windows 考虑 DirectWrite。
+- 新后端要通过和 CoreText 同一套截图测试（§8）。
 
 ## 4. 字形缓存与异步光栅化
 
@@ -658,7 +657,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 - 组合字符 e + ◌́、ZWJ emoji 👨‍👩‍👧、VS16 都各画成一个字形，并且对齐。
 - IME 预编辑的下划线和插入点；超长预编辑左移。
 - 选区、反显、Dim、Hidden。
-- CoreText 和 cosmic 两个后端都过同一套测试（cosmic 允许字形外观不同，但几何对齐要一致）。
+- 以后加了非 macOS 后端，它也要过同一套测试（字形外观可以不同，几何对齐要一致）。
 
 单元测试（纯 CPU，不需要 GPU）：sprite 位图逐像素断言、实例构建、damage 合并、行槽映射、颜色解析。
 
