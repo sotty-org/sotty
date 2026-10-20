@@ -69,6 +69,19 @@ impl TabList {
         self.order.get(self.active).copied()
     }
 
+    /// 活动 tab 的位置；没有 tab 时是 0。
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    pub fn get(&self, idx: usize) -> Option<TabId> {
+        self.order.get(idx).copied()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = TabId> + '_ {
+        self.order.iter().copied()
+    }
+
     pub fn len(&self) -> usize {
         self.order.len()
     }

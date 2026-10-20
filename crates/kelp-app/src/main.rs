@@ -4,6 +4,7 @@ mod commands;
 mod fake_core;
 mod keymap;
 mod pane;
+mod tabbar;
 mod tabs;
 
 use winit::event_loop::EventLoop;

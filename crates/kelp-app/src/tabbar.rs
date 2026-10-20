@@ -1,0 +1,417 @@
+//! 自绘 tab 栏（设计草案 §5、§6.4；UI 决定见 `docs/design/kelp-core.md` 末尾）。
+//!
+//! 第一版放在内容区顶部（保留标准标题栏），网格画在它下面。布局和命中测试是纯函数，
+//! 画图只往 `UiList` 里写命令；只有模型或宽度变化时才重建。
+//!
+//! tab 宽度按可用宽度均分再夹在上下限之间，不依赖 `measure_text` 的结果（它目前量出的
+//! 宽度和实际画出的对不上）；标题超长时交给渲染器用省略号截断。
+
+use kelp_render::ui::{
+    Icon, Overflow, Rect, RectStyle, Rgba, TextLayout, TextStyle, UiFont, UiList, Weight,
+};
+
+/// tab 栏高度，逻辑像素。
+pub const BAR_HEIGHT: f32 = 34.0;
+
+const PLUS_WIDTH: f32 = 34.0;
+const MAX_TAB_WIDTH: f32 = 240.0;
+/// 再窄就放不下状态图标、标题和关闭按钮了；tab 太多时超出的部分被裁掉。
+const MIN_TAB_WIDTH: f32 = 72.0;
+const TAB_INSET_Y: f32 = 4.0;
+const PAD_X: f32 = 10.0;
+const ICON: f32 = 12.0;
+const CLOSE: f32 = 16.0;
+const GAP: f32 = 6.0;
+const TITLE_PT: f32 = 12.0;
+
+const BAR_BG: Rgba = Rgba::rgb(28, 28, 32);
+const ACTIVE_BG: Rgba = Rgba::rgb(52, 52, 60);
+const HOVER_BG: Rgba = Rgba::rgb(40, 40, 46);
+const CLOSE_HOVER_BG: Rgba = Rgba::rgb(70, 70, 80);
+const SEPARATOR: Rgba = Rgba::rgb(58, 58, 66);
+const TEXT: Rgba = Rgba::rgb(236, 236, 242);
+const TEXT_DIM: Rgba = Rgba::rgb(150, 150, 160);
+const BLOCKED: Rgba = Rgba::rgb(240, 170, 60);
+const DONE: Rgba = Rgba::rgb(130, 170, 230);
+const ERROR: Rgba = Rgba::rgb(235, 100, 90);
+
+/// tab 上显示的 agent 状态（设计草案 §6.4）。idle 和已读的 done 不显示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "kelp-agents 接入后由它产生"))]
+pub enum TabStatus {
+    Working,
+    /// 等权限、等输入、等登录；Codex 的 blocked 不带原因，也算这一种。
+    Blocked,
+    /// 完成了但用户还没看。
+    Done,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabItem {
+    pub title: String,
+    pub status: Option<TabStatus>,
+    pub exited: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Tab(usize),
+    Close(usize),
+    Plus,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabBarModel {
+    pub tabs: Vec<TabItem>,
+    pub active: usize,
+    pub hovered: Option<Hit>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabRects {
+    pub tab: Rect,
+    pub icon: Rect,
+    pub title: Rect,
+    pub close: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    pub bar: Rect,
+    pub tabs: Vec<TabRects>,
+    pub plus: Rect,
+}
+
+pub fn layout(count: usize, width: f32) -> Layout {
+    let bar = Rect::new(0.0, 0.0, width, BAR_HEIGHT);
+    let avail = (width - PLUS_WIDTH).max(0.0);
+    let tab_w = if count == 0 {
+        0.0
+    } else {
+        (avail / count as f32).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
+    };
+    let tabs = (0..count)
+        .map(|i| {
+            let x = i as f32 * tab_w;
+            let tab = Rect::new(x, 0.0, tab_w, BAR_HEIGHT);
+            let mid = BAR_HEIGHT / 2.0;
+            let icon = Rect::new(x + PAD_X, mid - ICON / 2.0, ICON, ICON);
+            let close = Rect::new(
+                x + tab_w - PAD_X - CLOSE + 4.0,
+                mid - CLOSE / 2.0,
+                CLOSE,
+                CLOSE,
+            );
+            let title_x = icon.x + ICON + GAP;
+            let title = Rect::new(title_x, 0.0, (close.x - GAP - title_x).max(0.0), BAR_HEIGHT);
+            TabRects {
+                tab,
+                icon,
+                title,
+                close,
+            }
+        })
+        .collect();
+    // 加号跟在最后一个 tab 后面，tab 太多时贴着右边。
+    let plus_x = (count as f32 * tab_w).min(avail);
+    let plus = Rect::new(plus_x, 0.0, PLUS_WIDTH, BAR_HEIGHT);
+    Layout { bar, tabs, plus }
+}
+
+fn contains(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// 逻辑像素坐标落在 tab 栏的哪里。加号优先：tab 太多时它盖在最后几个 tab 上面。
+pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
+    if !contains(layout.bar, x, y) {
+        return None;
+    }
+    if contains(layout.plus, x, y) {
+        return Some(Hit::Plus);
+    }
+    let (i, rects) = layout
+        .tabs
+        .iter()
+        .enumerate()
+        .find(|(_, r)| contains(r.tab, x, y))?;
+    Some(if contains(rects.close, x, y) {
+        Hit::Close(i)
+    } else {
+        Hit::Tab(i)
+    })
+}
+
+/// agent 把状态放进标题里（工作中是盲文 spinner，空闲是 ✳），tab 上已经有状态图标了，去掉它们。
+pub fn display_title(raw: &str) -> String {
+    raw.trim_start_matches(|c: char| {
+        ('\u{2800}'..='\u{28FF}').contains(&c) || c == '✳' || c.is_whitespace()
+    })
+    .trim_end()
+    .to_owned()
+}
+
+/// 按模型重建 tab 栏的绘制命令。
+pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout) {
+    ui.clear();
+    ui.rect(
+        layout.bar,
+        RectStyle {
+            fill: Some(BAR_BG),
+            ..Default::default()
+        },
+    );
+    ui.hairline(
+        Rect::new(0.0, BAR_HEIGHT - 1.0, layout.bar.w, 1.0),
+        SEPARATOR,
+    );
+
+    ui.push_clip(Rect::new(0.0, 0.0, layout.plus.x, BAR_HEIGHT));
+    for (i, (item, rects)) in model.tabs.iter().zip(&layout.tabs).enumerate() {
+        let active = i == model.active;
+        let hovered = matches!(model.hovered, Some(Hit::Tab(h) | Hit::Close(h)) if h == i);
+        let bg = Rect::new(
+            rects.tab.x + 2.0,
+            TAB_INSET_Y,
+            rects.tab.w - 4.0,
+            BAR_HEIGHT - 2.0 * TAB_INSET_Y,
+        );
+        if active || hovered {
+            let fill = if active { ACTIVE_BG } else { HOVER_BG };
+            ui.rect(
+                bg,
+                RectStyle {
+                    fill: Some(fill),
+                    border: None,
+                    radius: 6.0,
+                },
+            );
+        }
+        // 相邻两个都不是活动 tab 时，中间画一条竖线隔开。
+        let next_active = i + 1 == model.active;
+        if !active && !next_active && i + 1 < model.tabs.len() {
+            let x = rects.tab.x + rects.tab.w;
+            ui.hairline(Rect::new(x, 10.0, 1.0, BAR_HEIGHT - 20.0), SEPARATOR);
+        }
+
+        match item.status {
+            Some(TabStatus::Working) => ui.animated().icon(rects.icon, Icon::Spinner, TEXT_DIM),
+            Some(TabStatus::Blocked) => ui.icon(rects.icon, Icon::Dot, BLOCKED),
+            Some(TabStatus::Done) => ui.icon(rects.icon, Icon::Dot, DONE),
+            Some(TabStatus::Error) => ui.icon(rects.icon, Icon::Warning, ERROR),
+            None => {}
+        }
+
+        let style = TextStyle {
+            font: UiFont::System,
+            size_pt: TITLE_PT,
+            weight: if active {
+                Weight::Medium
+            } else {
+                Weight::Regular
+            },
+            color: if active && !item.exited {
+                TEXT
+            } else {
+                TEXT_DIM
+            },
+        };
+        // 基线大致在垂直居中偏下，不依赖 measure_text 的 ascent。
+        let baseline = BAR_HEIGHT / 2.0 + TITLE_PT * 0.36;
+        let title = if item.exited {
+            "Process exited"
+        } else {
+            &item.title
+        };
+        let layout = TextLayout {
+            max_width: Some(rects.title.w),
+            overflow: Overflow::Ellipsis,
+        };
+        ui.text([rects.title.x, baseline], title, &style, layout);
+
+        if active || hovered {
+            if model.hovered == Some(Hit::Close(i)) {
+                ui.rect(
+                    rects.close,
+                    RectStyle {
+                        fill: Some(CLOSE_HOVER_BG),
+                        border: None,
+                        radius: 4.0,
+                    },
+                );
+            }
+            let inner = Rect::new(
+                rects.close.x + 4.0,
+                rects.close.y + 4.0,
+                CLOSE - 8.0,
+                CLOSE - 8.0,
+            );
+            ui.icon(inner, Icon::Close, TEXT_DIM);
+        }
+    }
+    ui.pop_clip();
+
+    if model.hovered == Some(Hit::Plus) {
+        let bg = Rect::new(
+            layout.plus.x + 4.0,
+            TAB_INSET_Y,
+            PLUS_WIDTH - 8.0,
+            BAR_HEIGHT - 2.0 * TAB_INSET_Y,
+        );
+        ui.rect(
+            bg,
+            RectStyle {
+                fill: Some(HOVER_BG),
+                border: None,
+                radius: 6.0,
+            },
+        );
+    }
+    let plus = Rect::new(
+        layout.plus.x + (PLUS_WIDTH - ICON) / 2.0,
+        (BAR_HEIGHT - ICON) / 2.0,
+        ICON,
+        ICON,
+    );
+    ui.icon(plus, Icon::Plus, TEXT_DIM);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_share_width_within_bounds() {
+        let l = layout(3, 900.0);
+        let widths: Vec<f32> = l.tabs.iter().map(|t| t.tab.w).collect();
+        assert!(widths.iter().all(|w| *w == MAX_TAB_WIDTH), "{widths:?}");
+        assert_eq!(l.plus.x, 3.0 * MAX_TAB_WIDTH);
+
+        let l = layout(5, 600.0);
+        let w = l.tabs[0].tab.w;
+        assert!((w - (600.0 - PLUS_WIDTH) / 5.0).abs() < 0.01);
+        assert_eq!(l.tabs[4].tab.x + w, l.plus.x);
+    }
+
+    #[test]
+    fn many_tabs_keep_a_minimum_width_and_the_plus_stays_visible() {
+        let l = layout(20, 600.0);
+        assert!(l.tabs.iter().all(|t| t.tab.w == MIN_TAB_WIDTH));
+        assert!(
+            l.plus.x + l.plus.w <= 600.0 + 0.01,
+            "plus must stay inside the bar"
+        );
+    }
+
+    #[test]
+    fn rects_inside_a_tab_do_not_overlap() {
+        for t in layout(3, 700.0).tabs {
+            assert!(t.icon.x >= t.tab.x);
+            assert!(t.title.x >= t.icon.x + t.icon.w);
+            assert!(t.title.x + t.title.w <= t.close.x);
+            assert!(t.close.x + t.close.w <= t.tab.x + t.tab.w);
+        }
+    }
+
+    #[test]
+    fn hit_testing() {
+        let l = layout(2, 800.0);
+        let mid = BAR_HEIGHT / 2.0;
+        assert_eq!(hit(&l, 30.0, mid), Some(Hit::Tab(0)));
+        assert_eq!(hit(&l, MAX_TAB_WIDTH + 30.0, mid), Some(Hit::Tab(1)));
+        let c = l.tabs[1].close;
+        assert_eq!(
+            hit(&l, c.x + c.w / 2.0, c.y + c.h / 2.0),
+            Some(Hit::Close(1))
+        );
+        assert_eq!(hit(&l, l.plus.x + 5.0, mid), Some(Hit::Plus));
+        // 空白处、tab 栏下方都不算。
+        assert_eq!(hit(&l, 700.0, mid), None);
+        assert_eq!(hit(&l, 30.0, BAR_HEIGHT + 1.0), None);
+    }
+
+    /// 离屏画一次 tab 栏（不开窗口），检查活动 tab 的底色、栏的底色，以及状态图标真的画出来了。
+    #[test]
+    fn tab_bar_renders_offscreen() {
+        use std::sync::Arc;
+
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        let scale = 2.0;
+        let (w, h) = (640.0_f32, 120.0_f32);
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (h * scale) as u32),
+            f64::from(scale),
+            crate::app::render_config(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let item = |title: &str, status| TabItem {
+            title: title.into(),
+            status,
+            exited: false,
+        };
+        let model = TabBarModel {
+            tabs: vec![
+                item("~/src/kelp", None),
+                item("claude", Some(TabStatus::Blocked)),
+                item("build", Some(TabStatus::Error)),
+                item("codex", Some(TabStatus::Working)),
+                item("done", Some(TabStatus::Done)),
+            ],
+            active: 0,
+            hovered: Some(Hit::Close(0)),
+        };
+        let l = layout(model.tabs.len(), w);
+        let mut ui = UiList::new(renderer.text_measurer());
+        build(&mut ui, &model, &l);
+
+        let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+        for _ in 0..200 {
+            let mut frame = renderer.begin_frame();
+            frame.ui(&mut ui);
+            outcome = frame.present();
+            if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+
+        let (pw, _, px) = renderer.read_offscreen().unwrap();
+        // read_offscreen 返回 RGBA8；坐标是逻辑像素，乘 scale 换成物理像素。
+        let at = |x: f32, y: f32| {
+            let i = (((y * scale) as u32 * pw + (x * scale) as u32) * 4) as usize;
+            Rgba::rgb(px[i], px[i + 1], px[i + 2])
+        };
+        // 活动 tab 圆角底色里、文字上方的一点。
+        assert_eq!(at(l.tabs[0].tab.x + 20.0, TAB_INSET_Y + 2.0), ACTIVE_BG);
+        // 加号右边的空白是栏的底色。
+        assert_eq!(at(w - 4.0, 2.0), BAR_BG);
+        // blocked 的圆点和 error 的三角在图标格子中心附近。
+        let center = |r: Rect| at(r.x + r.w / 2.0, r.y + r.h / 2.0);
+        assert_eq!(center(l.tabs[1].icon), BLOCKED);
+        // 三角是空心的，中心可能正好是底色，所以数图标格子里有多少像素不是底色。
+        let inked = |r: Rect| {
+            let (x0, y0) = (r.x as u32, r.y as u32);
+            (0..(r.h as u32 * 2))
+                .flat_map(|dy| (0..(r.w as u32 * 2)).map(move |dx| (dx, dy)))
+                .filter(|&(dx, dy)| {
+                    at(x0 as f32 + dx as f32 / scale, y0 as f32 + dy as f32 / scale) != BAR_BG
+                })
+                .count()
+        };
+        assert!(inked(l.tabs[2].icon) > 10, "warning icon not drawn");
+        assert_eq!(center(l.tabs[4].icon), DONE);
+    }
+
+    #[test]
+    fn agent_status_glyphs_are_stripped_from_titles() {
+        assert_eq!(display_title("⠋ fix the parser"), "fix the parser");
+        assert_eq!(display_title("✳ Claude Code"), "Claude Code");
+        assert_eq!(display_title("~/src/kelp"), "~/src/kelp");
+        assert_eq!(display_title("  "), "");
+    }
+}

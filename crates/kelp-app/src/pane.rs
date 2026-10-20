@@ -175,10 +175,10 @@ impl Pane {
         self.core.lock().hit_test(point).hyperlink
     }
 
-    /// 取快照（持锁只做这一件事），放锁后交给渲染器画。
-    pub fn render(&mut self, renderer: &mut kelp_render::Renderer) -> kelp_render::FrameOutcome {
+    /// 取快照（持锁只做这一件事），放锁后把这个 pane 画进 `frame` 里的 `rect`（逻辑像素）。
+    pub fn draw(&mut self, frame: &mut kelp_render::Frame<'_>, rect: kelp_render::ui::Rect) {
         self.refresh_snapshot();
-        renderer.render(&mut self.view, &mut self.snapshot)
+        frame.pane(&mut self.view, &mut self.snapshot, rect);
     }
 
     fn encode(&self, f: impl FnOnce(&dyn TerminalCore, &mut Vec<u8>) -> bool) -> bool {
@@ -493,7 +493,10 @@ mod tests {
         .unwrap();
         let mut presented = false;
         for _ in 0..200 {
-            match pane.render(&mut renderer) {
+            let rect = renderer.window_rect();
+            let mut frame = renderer.begin_frame();
+            pane.draw(&mut frame, rect);
+            match frame.present() {
                 kelp_render::FrameOutcome::Presented(_) => {
                     presented = true;
                     break;

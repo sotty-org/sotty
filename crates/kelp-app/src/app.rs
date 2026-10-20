@@ -16,17 +16,19 @@ use kelp_term::io::PtyListener;
 use log::{debug, info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, Modifiers, MouseButton, WindowEvent};
+use winit::event::{ElementState, Ime, Modifiers, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use kelp_core::ViewPoint;
+use kelp_render::ui::{Rect, UiList};
 use kelp_render::{FontConfig, FrameOutcome, GpuContext, RenderConfig, Renderer, SkipReason};
 
 use crate::commands::{self, Action, Platform};
 use crate::keymap;
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
+use crate::tabbar::{self, Hit, TabBarModel, TabItem};
 use crate::tabs::{TabId, TabList};
 
 /// 按配置创建一个内核。联调期是 kelp-term 的 alacritty 后端，之后是 kelp-vt。
@@ -95,6 +97,11 @@ struct WindowState {
     occluded: bool,
     /// 上次交给 `set_ime_cursor_area` 的矩形，只在变化时再调（§3.2）。
     ime_area: Option<(PhysicalPosition<u32>, PhysicalSize<u32>)>,
+    /// tab 栏的绘制命令，和上次据以构建它的模型、宽度。模型没变就不重建。
+    tab_ui: UiList,
+    tab_bar: Option<(TabBarModel, f32)>,
+    /// 指针在 tab 栏上的位置（悬停的 tab、关闭按钮或加号）。
+    tab_hover: Option<Hit>,
 }
 
 pub struct App {
@@ -161,7 +168,8 @@ impl App {
                 let _ = proxy.send_event(UserEvent::RenderWake);
             }),
         )?;
-        let grid = renderer.grid_size();
+        let grid = renderer.grid_size_for(grid_rect(renderer.window_rect()));
+        let tab_ui = UiList::new(renderer.text_measurer());
         window.set_visible(true);
 
         info!(
@@ -177,6 +185,9 @@ impl App {
             focused: true,
             occluded: false,
             ime_area: None,
+            tab_ui,
+            tab_bar: None,
+            tab_hover: None,
         });
         Ok(())
     }
@@ -371,7 +382,13 @@ impl App {
         let active = self.tabs.active() == Some(tab);
         for event in events {
             match event {
-                TermEvent::Title(_) if active => self.update_title(),
+                TermEvent::Title(_) => {
+                    // tab 栏显示每个 tab 的标题，后台 tab 改标题也要重画。
+                    if active {
+                        self.update_title();
+                    }
+                    self.redraw();
+                }
                 TermEvent::ClipboardStore { kind, data } => self.store_clipboard(kind, data),
                 // 读取默认拒绝，不应答（§3.5）。
                 TermEvent::ClipboardLoad { kind } => {
@@ -461,17 +478,30 @@ impl App {
         // RedrawRequested 比 about_to_wait 先到。先应用新网格再取快照，这一帧就是新尺寸，
         // 不用等子进程下一次输出（前台跑着 sleep、tail -f 时它可能一直不输出）。
         self.apply_pending_grid();
+        let model = self.tab_bar_model();
         let Some(w) = &mut self.window else { return };
-        let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id)) else {
-            return;
-        };
-        let outcome = pane.render(&mut w.renderer);
+        let window_rect = w.renderer.window_rect();
+        let built = (model, window_rect.w);
+        if w.tab_bar.as_ref() != Some(&built) {
+            let layout = tabbar::layout(built.0.tabs.len(), window_rect.w);
+            tabbar::build(&mut w.tab_ui, &built.0, &layout);
+            w.tab_bar = Some(built);
+        }
+
+        let mut pane = self.tabs.active().and_then(|id| self.panes.get_mut(&id));
+        let mut frame = w.renderer.begin_frame();
+        frame.ui(&mut w.tab_ui);
+        if let Some(pane) = pane.as_deref_mut() {
+            pane.draw(&mut frame, grid_rect(window_rect));
+        }
+        let outcome = frame.present();
         if let FrameOutcome::Skipped(reason) = outcome {
             debug!("frame skipped: {reason:?}");
         }
         if needs_another_frame(outcome) {
             w.window.request_redraw();
         }
+        let Some(pane) = pane else { return };
         let cursor = pane.snapshot.cursor;
         if cursor.visible {
             let area = ime_cursor_area(&w.renderer, w.window.scale_factor(), cursor.point);
@@ -482,19 +512,70 @@ impl App {
         }
     }
 
-    /// 鼠标移动：查格子下面的超链接，变了才通知渲染端。
+    /// tab 栏要显示的内容。标题取内核的 OSC 0/2 标题，去掉 agent 的状态字形。
+    fn tab_bar_model(&self) -> TabBarModel {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|id| {
+                let pane = self.panes.get(&id);
+                let title = pane
+                    .map(|p| tabbar::display_title(p.core().lock().title()))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "Shell".to_owned());
+                TabItem {
+                    title,
+                    // agent 状态等 kelp-agents 接进来以后再填。
+                    status: None,
+                    exited: pane.is_some_and(|p| p.exited.is_some()),
+                }
+            })
+            .collect();
+        TabBarModel {
+            tabs,
+            active: self.tabs.active_index(),
+            hovered: self.window.as_ref().and_then(|w| w.tab_hover),
+        }
+    }
+
+    /// 鼠标移动：在 tab 栏上就更新 tab 的悬停状态；在网格上就查格子下面的超链接。
     fn hover(&mut self, pos: (f64, f64)) {
         self.pointer = Some(pos);
-        let link = self.link_under(pos);
+        let tab_hit = self.tab_bar_hit(pos);
+        if let Some(w) = &mut self.window
+            && w.tab_hover != tab_hit
+        {
+            w.tab_hover = tab_hit;
+            self.redraw();
+        }
+        let link = if self.in_tab_bar(pos) {
+            None
+        } else {
+            self.link_under(pos)
+        };
         self.set_hover(link);
+    }
+
+    fn in_tab_bar(&self, pos: (f64, f64)) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|w| pos.1 / w.window.scale_factor() < f64::from(tabbar::BAR_HEIGHT))
+    }
+
+    /// 物理像素坐标落在 tab 栏的哪里。
+    fn tab_bar_hit(&self, pos: (f64, f64)) -> Option<Hit> {
+        let w = self.window.as_ref()?;
+        let scale = w.window.scale_factor();
+        let layout = tabbar::layout(self.tabs.len(), w.renderer.window_rect().w);
+        tabbar::hit(&layout, (pos.0 / scale) as f32, (pos.1 / scale) as f32)
     }
 
     /// 指针所在格子上现在的超链接。每次都重新问内核，不用缓存：内容可能已经滚动了。
     fn link_under(&self, pos: (f64, f64)) -> Option<kelp_core::Hyperlink> {
         let w = self.window.as_ref()?;
         let m = w.renderer.cell_metrics();
-        let pad = grid_padding_px(w.window.scale_factor());
-        let point = cell_at(pos, pad, (m.cell_w, m.cell_h), w.grid.current())?;
+        let origin = grid_origin_px(w.window.scale_factor());
+        let point = cell_at(pos, origin, (m.cell_w, m.cell_h), w.grid.current())?;
         self.active_pane()?.link_at(point)
     }
 
@@ -519,8 +600,27 @@ impl App {
         self.redraw();
     }
 
-    /// Cmd+点击（其他平台 Ctrl+点击）打开悬停的链接。不带修饰键的点击留给以后的选区和鼠标上报。
-    fn click(&mut self) {
+    /// tab 栏上：选中、关闭或新建 tab。网格上：Cmd+点击（其他平台 Ctrl+点击）打开悬停的链接，
+    /// 不带修饰键的点击留给以后的选区和鼠标上报。
+    fn click(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(pos) = self.pointer else { return };
+        if self.in_tab_bar(pos) {
+            let previous = self.tabs.active();
+            match self.tab_bar_hit(pos) {
+                Some(Hit::Tab(i)) => {
+                    self.tabs.select_index(i);
+                    self.tab_switched(previous);
+                }
+                Some(Hit::Close(i)) => {
+                    if let Some(id) = self.tabs.get(i) {
+                        self.close_tab(event_loop, id);
+                    }
+                }
+                Some(Hit::Plus) => self.open_tab(event_loop),
+                None => {}
+            }
+            return;
+        }
         let mods = self.modifiers.state();
         let wanted = if cfg!(target_os = "macos") {
             mods.super_key()
@@ -606,9 +706,18 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
         if self.apply_pending_grid() {
+            self.redraw();
+        }
+        // tab 上有 spinner 时，渲染器给出下一帧的时间；没有动画（或窗口被遮挡）时一直等事件。
+        let wakeup = self.window.as_ref().and_then(|w| w.renderer.next_wakeup());
+        event_loop.set_control_flow(wakeup.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.redraw();
         }
     }
@@ -651,15 +760,23 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorLeft { .. } => {
                 self.pointer = None;
                 self.set_hover(None);
+                if let Some(w) = &mut self.window
+                    && w.tab_hover.take().is_some()
+                {
+                    self.redraw();
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } => self.click(),
+            } => self.click(event_loop),
             WindowEvent::Resized(size) => {
                 if let Some(w) = &mut self.window {
-                    let grid = w.renderer.resize((size.width, size.height));
+                    w.renderer.resize((size.width, size.height));
+                    let grid = w
+                        .renderer
+                        .grid_size_for(grid_rect(w.renderer.window_rect()));
                     self.grid_changed(grid);
                 }
             }
@@ -668,7 +785,12 @@ impl ApplicationHandler<UserEvent> for App {
                 // winit 保持逻辑尺寸，随后还会来一次 Resized（§4.3）。
                 if let Some(w) = &mut self.window {
                     match w.renderer.set_scale_factor(scale_factor) {
-                        Ok(grid) => self.grid_changed(grid),
+                        Ok(_) => {
+                            let grid = w
+                                .renderer
+                                .grid_size_for(grid_rect(w.renderer.window_rect()));
+                            self.grid_changed(grid);
+                        }
                         Err(err) => warn!("failed to apply scale factor {scale_factor}: {err:#}"),
                     }
                 }
@@ -788,10 +910,22 @@ fn closes_exited_tab(key: &Key, mods: ModifiersState) -> bool {
     )
 }
 
-/// 网格左上角离窗口内容区的物理像素距离，算法和渲染器的 `padding_px` 一致。
-/// 渲染端的 `frame.pane(rect)` 和 `ime_cursor_area` 上线后，改用渲染端给的坐标。
-fn grid_padding_px(scale_factor: f64) -> u32 {
-    (render_config().padding as f64 * scale_factor).round() as u32
+/// 网格占的区域：tab 栏以下的整个窗口，逻辑像素。
+fn grid_rect(window: Rect) -> Rect {
+    Rect::new(
+        0.0,
+        tabbar::BAR_HEIGHT,
+        window.w,
+        (window.h - tabbar::BAR_HEIGHT).max(0.0),
+    )
+}
+
+/// 第一个格子左上角在窗口里的物理像素坐标：网格区域的原点加上留白，算法和渲染器的
+/// `Frame::pane` 一致。渲染端的 `ime_cursor_area` 进 main 以后，候选窗改用它给的坐标。
+fn grid_origin_px(scale_factor: f64) -> (u32, u32) {
+    let pad = (render_config().padding as f64 * scale_factor).round() as u32;
+    let top = (f64::from(tabbar::BAR_HEIGHT) * scale_factor).round() as u32;
+    (pad, top + pad)
 }
 
 /// 光标格子的物理像素矩形，给输入法定位候选窗（§3.2）。
@@ -801,19 +935,25 @@ fn ime_cursor_area(
     point: ViewPoint,
 ) -> (PhysicalPosition<u32>, PhysicalSize<u32>) {
     let m = renderer.cell_metrics();
-    let pad = grid_padding_px(scale_factor);
-    let x = pad + u32::from(point.col) * u32::from(m.cell_w);
-    let y = pad + u32::from(point.row) * u32::from(m.cell_h);
+    let (x0, y0) = grid_origin_px(scale_factor);
+    let x = x0 + u32::from(point.col) * u32::from(m.cell_w);
+    let y = y0 + u32::from(point.row) * u32::from(m.cell_h);
     (
         PhysicalPosition::new(x, y),
         PhysicalSize::new(u32::from(m.cell_w), u32::from(m.cell_h)),
     )
 }
 
-/// 窗口内的物理像素坐标 → 视口里的格子。落在留白或网格外面时返回 `None`。
-fn cell_at(pos: (f64, f64), pad: u32, cell: (u16, u16), grid: GridSize) -> Option<ViewPoint> {
-    let x = pos.0 - f64::from(pad);
-    let y = pos.1 - f64::from(pad);
+/// 窗口内的物理像素坐标 → 视口里的格子。`origin` 是第一个格子的左上角。落在留白、
+/// tab 栏或网格外面时返回 `None`。
+fn cell_at(
+    pos: (f64, f64),
+    origin: (u32, u32),
+    cell: (u16, u16),
+    grid: GridSize,
+) -> Option<ViewPoint> {
+    let x = pos.0 - f64::from(origin.0);
+    let y = pos.1 - f64::from(origin.1);
     if x < 0.0 || y < 0.0 || cell.0 == 0 || cell.1 == 0 {
         return None;
     }
@@ -956,23 +1096,44 @@ mod tests {
     };
 
     #[test]
+    fn grid_sits_below_the_tab_bar() {
+        // 2x 屏：tab 栏 34 逻辑像素 = 68 物理像素，再加 6 逻辑像素的留白。
+        assert_eq!(grid_origin_px(2.0), (12, 68 + 12));
+        let rect = grid_rect(Rect::new(0.0, 0.0, 800.0, 600.0));
+        assert_eq!(
+            (rect.y, rect.h),
+            (tabbar::BAR_HEIGHT, 600.0 - tabbar::BAR_HEIGHT)
+        );
+        // tab 栏里的点不落在任何格子上。
+        assert_eq!(
+            cell_at((100.0, 40.0), grid_origin_px(2.0), (16, 32), GRID),
+            None
+        );
+    }
+
+    #[test]
     fn cell_at_maps_pixels_to_cells() {
         assert_eq!(
-            cell_at((12.0, 12.0), 12, (16, 32), GRID),
+            cell_at((12.0, 12.0), (12, 12), (16, 32), GRID),
             Some(ViewPoint { row: 0, col: 0 })
         );
         assert_eq!(
-            cell_at((12.0 + 16.0 * 3.5, 12.0 + 32.0 * 2.0), 12, (16, 32), GRID),
+            cell_at(
+                (12.0 + 16.0 * 3.5, 12.0 + 32.0 * 2.0),
+                (12, 12),
+                (16, 32),
+                GRID
+            ),
             Some(ViewPoint { row: 2, col: 3 })
         );
         // 留白里、网格右边和下边之外都不算。
-        assert_eq!(cell_at((5.0, 50.0), 12, (16, 32), GRID), None);
+        assert_eq!(cell_at((5.0, 50.0), (12, 12), (16, 32), GRID), None);
         assert_eq!(
-            cell_at((12.0 + 16.0 * 80.0, 50.0), 12, (16, 32), GRID),
+            cell_at((12.0 + 16.0 * 80.0, 50.0), (12, 12), (16, 32), GRID),
             None
         );
         assert_eq!(
-            cell_at((50.0, 12.0 + 32.0 * 24.0), 12, (16, 32), GRID),
+            cell_at((50.0, 12.0 + 32.0 * 24.0), (12, 12), (16, 32), GRID),
             None
         );
     }
