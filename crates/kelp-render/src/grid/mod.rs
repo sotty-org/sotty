@@ -108,7 +108,6 @@ fn mix(a: Rgb, b: Rgb, wa: u16, wb: u16) -> Rgb {
 /// 颜色解析（§5.3）：调色板数据来自内核，怎么变成 RGB 归渲染端
 pub(crate) struct CellColors<'a> {
     pub palette: &'a Palette,
-    reverse: bool,
     /// 主题命名色（默认前景、背景和 0–15 号色）的文字对背景至少这么大的对比度；≤ 1 关闭
     pub min_contrast: f32,
     /// 粗体的 0–7 号前景色换成 8–15 号
@@ -120,6 +119,9 @@ pub(crate) struct CellColors<'a> {
     /// 上一次的 (前景, 背景) 和结果：一行里颜色通常成片，大多数格子在这里就返回
     last: std::cell::Cell<(u64, Rgb)>,
     lut: &'static [f32; 256],
+    /// 反显（DECSCNM）已经算进去的默认前景、背景：每格都要用，不要每次再判断
+    fg: Rgb,
+    bg: Rgb,
 }
 
 /// 每帧最多建这么多张对比度表（每张约 2 KB，建一张约几微秒）
@@ -163,9 +165,15 @@ impl<'a> CellColors<'a> {
         min_contrast: f32,
         bold_is_bright: bool,
     ) -> CellColors<'a> {
+        let (fg, bg) = if reverse {
+            (palette.bg, palette.fg)
+        } else {
+            (palette.fg, palette.bg)
+        };
         CellColors {
             palette,
-            reverse,
+            fg,
+            bg,
             min_contrast,
             bold_is_bright,
             memo: std::cell::RefCell::new(None),
@@ -176,19 +184,11 @@ impl<'a> CellColors<'a> {
     }
 
     pub fn default_fg(&self) -> Rgb {
-        if self.reverse {
-            self.palette.bg
-        } else {
-            self.palette.fg
-        }
+        self.fg
     }
 
     pub fn default_bg(&self) -> Rgb {
-        if self.reverse {
-            self.palette.fg
-        } else {
-            self.palette.bg
-        }
+        self.bg
     }
 
     fn color(&self, c: Color, default: Rgb) -> Rgb {
@@ -713,8 +713,23 @@ impl PaneView {
         let had_deco = self.deco_gpu[r];
         let mut deco = [false; 2];
         let mut blinks = false;
-        for (c, cell) in row.cells.iter().enumerate().take(self.cols) {
-            let i = slot * self.cols + c;
+        // 这一行四段实例各自的切片：循环里按列下标写，不用每格算偏移、查边界
+        let cols = self.cols;
+        let base = slot * cols;
+        let (bg_seg, rest) = self.instances.split_at_mut(n);
+        let (under_seg, rest) = rest.split_at_mut(n);
+        let (fg_seg, rest) = rest.split_at_mut(n);
+        let over_row = &mut rest[base..base + cols];
+        let under_row = &mut under_seg[base..base + cols];
+        // block 光标只可能在这一行
+        let cursor_here = cursor.block() && cursor.cursor.point.row as usize == r;
+        for (c, ((cell, bg_out), fg_out)) in row
+            .cells
+            .iter()
+            .zip(&mut bg_seg[base..base + cols])
+            .zip(&mut fg_seg[base..base + cols])
+            .enumerate()
+        {
             let x = ctx.origin[0] + c as f32 * cw;
             let mut colors = theme.cell(cell);
             let is_selected = selected(sel, r as u16, c as u16);
@@ -731,7 +746,7 @@ impl PaneView {
                     None => colors.swap(),
                 }
             }
-            if cursor.block() && cursor.covers(r as u16, c as u16) {
+            if cursor_here && cursor.covers(r as u16, c as u16) {
                 colors.bg = theme.cursor();
                 colors.fg = theme.palette.cursor_text.unwrap_or(theme.default_bg());
                 (colors.fg_named, colors.bg_named) = (true, true);
@@ -746,7 +761,7 @@ impl PaneView {
                 slot: slot16,
             };
 
-            self.instances[BG * n + i] = if bg == default_bg {
+            *bg_out = if bg == default_bg {
                 CellInstance::default()
             } else {
                 solid(x, y, cw, ch, bg)
@@ -768,7 +783,7 @@ impl PaneView {
             blinks |= blinking
                 && !skip
                 && (cell.ch != ' ' || row.extra(cell).is_some_and(|e| e.grapheme.is_some()));
-            self.instances[FG * n + i] = if skip || blink_hidden {
+            *fg_out = if skip || blink_hidden {
                 CellInstance::default()
             } else {
                 let style = Style::new(
@@ -820,9 +835,9 @@ impl PaneView {
             if !want_under && !had_deco[0] {
                 // 跳过
             } else if !want_under {
-                self.instances[UNDER * n + i] = CellInstance::default();
+                under_row[c] = CellInstance::default();
             } else {
-                self.instances[UNDER * n + i] = {
+                under_row[c] = {
                     deco[0] = true;
                     let color = extra
                         .map(|e| e.underline_color)
@@ -857,7 +872,7 @@ impl PaneView {
             let want_strike = want_strike && !blink_hidden;
             if want_strike {
                 deco[1] = true;
-                self.instances[OVER * n + i] = solid(
+                over_row[c] = solid(
                     x,
                     y + m.strike_pos as f32,
                     cw,
@@ -865,7 +880,7 @@ impl PaneView {
                     fg,
                 );
             } else if had_deco[1] {
-                self.instances[OVER * n + i] = CellInstance::default();
+                over_row[c] = CellInstance::default();
             }
         }
         self.pending[r] = pending;
