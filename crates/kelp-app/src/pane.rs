@@ -965,20 +965,47 @@ mod tests {
         assert!(run.wakeups.try_recv().is_err());
     }
 
-    /// 端到端：按键经 alacritty 后端编码进 shell，shell 的输出再经后端进入快照。
-    #[test]
-    #[cfg(feature = "alacritty")]
-    fn typed_keys_round_trip_through_alacritty_backend() {
-        crate::test_util::with_deadline(
-            crate::test_util::GPU_DEADLINE,
-            typed_keys_round_trip_through_alacritty_backend_body,
-        );
+    type MakeCore = fn(&kelp_core::TermConfig) -> Box<dyn TerminalCore>;
+
+    /// 要跑端到端测试的内核：默认的 kelp-vt，开了 `alacritty` feature 时再加上 alacritty 作对照。
+    fn backends() -> Vec<(&'static str, MakeCore)> {
+        #[cfg_attr(not(feature = "alacritty"), allow(unused_mut))]
+        let mut out: Vec<(&'static str, MakeCore)> =
+            vec![("kelp-vt", |c| Box::new(kelp_vt::Terminal::new(c.clone())))];
+        #[cfg(feature = "alacritty")]
+        out.push(("alacritty", |c| {
+            Box::new(kelp_term::alacritty::AlacrittyTerminal::new(c))
+        }));
+        out
     }
 
-    #[cfg(feature = "alacritty")]
-    fn typed_keys_round_trip_through_alacritty_backend_body() {
+    #[test]
+    fn typed_keys_round_trip_through_each_backend() {
+        // 会离屏画一帧：等 GPU 可能一直不返回，放在期限里跑（见 test_util::with_deadline）。
+        crate::test_util::with_deadline(crate::test_util::GPU_DEADLINE, || {
+            for (name, make) in backends() {
+                typed_keys_round_trip(name, make);
+            }
+        });
+    }
+
+    #[test]
+    fn snapshot_has_new_size_right_after_resize_without_output() {
+        for (name, make) in backends() {
+            resized_snapshot(name, make);
+        }
+    }
+
+    #[test]
+    fn link_lookup_follows_scrolled_content() {
+        for (name, make) in backends() {
+            link_lookup_after_scroll(name, make);
+        }
+    }
+
+    /// 端到端：按键经内核编码进 shell，shell 的输出再经内核进入快照，最后离屏画出来。
+    fn typed_keys_round_trip(name: &str, make: MakeCore) {
         use kelp_core::{NamedKey, TermConfig};
-        use kelp_term::alacritty::AlacrittyTerminal;
 
         let config = TermConfig {
             size: SIZE,
@@ -1003,8 +1030,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let core = Box::new(AlacrittyTerminal::new(&config));
-        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let mut pane = Pane::spawn(make(&config), SIZE, options, gate, listener).unwrap();
 
         let key = |logical: Key, text: &str| KeyEvent {
             logical,
@@ -1031,7 +1057,7 @@ mod tests {
             screen
                 .iter()
                 .any(|line| line.contains("[h") && line.contains("中")),
-            "screen: {screen:#?}"
+            "{name}: screen: {screen:#?}"
         );
 
         // app 侧的渲染接法：离屏画一帧（不开窗口），确认能出帧、damage 被渲染端清掉、
@@ -1062,7 +1088,7 @@ mod tests {
                 kelp_render::FrameOutcome::Skipped(reason) => panic!("frame skipped: {reason:?}"),
             }
         }
-        assert!(presented, "renderer never presented");
+        assert!(presented, "{name}: renderer never presented");
         assert!(pane.snapshot.damage.is_empty());
         let (_, _, pixels) = renderer.read_offscreen().unwrap();
         let colors: std::collections::HashSet<_> =
@@ -1075,11 +1101,7 @@ mod tests {
     }
 
     /// review #3：resize 之后，不等子进程输出，下一份快照就是新尺寸。
-    #[test]
-    #[cfg(feature = "alacritty")]
-    fn snapshot_has_new_size_right_after_resize_without_output() {
-        use kelp_term::alacritty::AlacrittyTerminal;
-
+    fn resized_snapshot(name: &str, make: MakeCore) {
         let config = crate::app::term_config(
             SIZE,
             Default::default(),
@@ -1097,10 +1119,9 @@ mod tests {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
             ..Default::default()
         };
-        let core = Box::new(AlacrittyTerminal::new(&config));
-        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let mut pane = Pane::spawn(make(&config), SIZE, options, gate, listener).unwrap();
         let snap = pane.refresh_snapshot();
-        assert_eq!((snap.cols, snap.rows_count), (80, 24));
+        assert_eq!((snap.cols, snap.rows_count), (80, 24), "{name}");
 
         pane.resize(GridSize {
             cols: 100,
@@ -1108,15 +1129,12 @@ mod tests {
             ..SIZE
         });
         let snap = pane.refresh_snapshot();
-        assert_eq!((snap.cols, snap.rows_count), (100, 40));
+        assert_eq!((snap.cols, snap.rows_count), (100, 40), "{name}");
     }
 
     /// 安全修复：点击时要按当前内容找链接。链接滚出视口之后，同一个格子上就不该再有它。
-    #[test]
-    #[cfg(feature = "alacritty")]
-    fn link_lookup_follows_scrolled_content() {
+    fn link_lookup_after_scroll(name: &str, make: MakeCore) {
         use kelp_core::ViewPoint;
-        use kelp_term::alacritty::AlacrittyTerminal;
 
         let config = crate::app::term_config(
             SIZE,
@@ -1137,8 +1155,7 @@ mod tests {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
             ..Default::default()
         };
-        let core = Box::new(AlacrittyTerminal::new(&config));
-        let pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let pane = Pane::spawn(make(&config), SIZE, options, gate, listener).unwrap();
         let origin = ViewPoint { row: 0, col: 0 };
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1146,14 +1163,17 @@ mod tests {
             if let Some(link) = pane.link_at(origin) {
                 break link;
             }
-            assert!(std::time::Instant::now() < deadline, "link never appeared");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name}: link never appeared"
+            );
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(&*link.uri, "file:///tmp/x.command");
+        assert_eq!(&*link.uri, "file:///tmp/x.command", "{name}");
 
         assert!(pane.commit_text("\n"));
         wait_exit(&notes);
-        assert_eq!(pane.link_at(origin), None, "link scrolled away");
+        assert_eq!(pane.link_at(origin), None, "{name}: link scrolled away");
     }
 
     /// 端到端：真内核里输出 100 行，滚轮往上滚视口真的离开底部，滚回去又回到底部；到顶以后
