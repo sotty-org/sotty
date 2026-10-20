@@ -48,7 +48,7 @@ impl Default for RenderConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkipReason {
     Occluded,
-    /// DEC 2026 同步输出中，内核没写快照
+    /// 已不再返回：同步输出中也照常出帧（画快照里现有的内容）
     SyncHeld,
     /// 内部使用：present 时超时，对外表现为 `NeedsRedraw`
     Timeout,
@@ -534,10 +534,10 @@ impl Renderer {
     }
 
     /// 整窗一个 pane、没有 UI 时的简写
+    ///
+    /// 同步输出中（sync_held）也照常出帧，画的是快照里现有的内容：如果这时跳过不画，切 tab 后
+    /// 屏幕上会留着上一个 tab 的画面。
     pub fn render(&mut self, pane: &mut PaneView, snap: &mut RenderSnapshot) -> FrameOutcome {
-        if snap.sync_held {
-            return FrameOutcome::Skipped(SkipReason::SyncHeld);
-        }
         let rect = self.window_rect();
         let mut frame = self.begin_frame();
         frame.pane(pane, snap, rect);
@@ -652,17 +652,24 @@ impl Frame<'_> {
             clamp(y1, th).saturating_sub(clamp(y0, th)),
         ];
         let mut stats = PaneStats::default();
-        if !snap.sync_held {
+        let origin = [x0 + pad, y0 + pad];
+        // 同步输出中内核没写快照，平时不用动；但如果图集页被淘汰过（别的 pane 干的）、或者度量和位置变了，
+        // 已有的实例会画错字（复查 #3）。这时用快照里现有的行整屏重建，但不清 damage：同步结束后的
+        // 变化照常由下一帧吸收。
+        let stale = pane.is_stale(r.glyphs.atlas_epoch(), r.generation, origin);
+        if !snap.sync_held || stale {
             let metrics = r.cell_metrics();
             let mut build = BuildCtx {
                 glyphs: &mut r.glyphs,
                 metrics,
-                origin: [x0 + pad, y0 + pad],
+                origin,
                 focused: r.focused,
                 generation: r.generation,
             };
             stats = pane.update(snap, &mut build);
-            snap.damage.clear();
+            if !snap.sync_held {
+                snap.damage.clear();
+            }
             stats.upload_bytes = pane.upload(&r.ctx.device, &r.ctx.queue);
         }
         // 这个 pane 本帧要画，它引用的页本帧不能被后面的 pane 或 UI 淘汰（审查 #1）
