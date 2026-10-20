@@ -613,6 +613,18 @@ impl State {
         self.graphics.clear_screen(alt, top, cell_px);
     }
 
+    /// 光标在不在提示符上，照 libghostty 的 `cursorIsAtPrompt`：alt screen 上总是否；光标行有提示符
+    /// 标记（133;A 的行或续行），或者光标的语义区是提示符或输入，就算在。
+    pub(crate) fn cursor_at_prompt(&self) -> bool {
+        if self.alt_active {
+            return false;
+        }
+        let screen = self.screen();
+        let c = screen.cursor;
+        let row = screen.pages.tail().rows[screen.row_index(c.y)];
+        c.semantic != Semantic::Output || row.flags.intersects(RowFlags::PROMPT_ROWS)
+    }
+
     /// ⌘K（宿主调用，不是控制序列），照 libghostty 的 `Termio.clearScreen`。alt screen 上不动；
     /// 否则清掉选区和 scrollback，再看光标：在提示符或输入区就整屏清空，由宿主让 shell 重画
     /// 提示符；不在就删掉光标行以上的行，光标行成为第 0 行，并删掉全部 kitty 图片。
@@ -622,10 +634,8 @@ impl State {
         }
         self.selection = None;
         self.erase_display(Erase::Scrollback);
-        let screen = self.screen();
-        let c = screen.cursor;
-        let row = screen.pages.tail().rows[screen.row_index(c.y)];
-        if c.semantic != Semantic::Output || row.flags.intersects(RowFlags::PROMPT_ROWS) {
+        let c = self.screen().cursor;
+        if self.cursor_at_prompt() {
             // 不走 ED 2 的提示符启发式，那会把屏幕推进刚清空的 scrollback（差异清单
             // clear-to-start-at-prompt）。
             let blank = self.blank();

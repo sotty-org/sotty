@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use crate::{Cell, Color, Cursor, Dump, Line, Reference, Style, Underline, Wide, attr};
+use crate::{Cell, Color, Cursor, Dump, Line, PromptRow, Reference, Style, Underline, Wide, attr};
 
 #[allow(
     non_camel_case_types,
@@ -377,6 +377,56 @@ impl Ghostty {
             );
         }
         v
+    }
+
+    /// 光标在不在提示符上（`cursorIsAtPrompt`：alt screen 上总是否；光标行有提示符标记，或者
+    /// 光标的语义区是提示符或输入，就算在）。⌘K 据此决定要不要让 shell 重画提示符。
+    pub fn cursor_at_prompt(&self) -> bool {
+        // SAFETY: CURSOR_AT_PROMPT 的输出类型是 bool。
+        unsafe { self.get::<bool>(GHOSTTY_TERMINAL_DATA_CURSOR_AT_PROMPT) }
+    }
+
+    /// 活动区第 `y` 行的提示符标记（`GHOSTTY_ROW_DATA_SEMANTIC_PROMPT`）。
+    pub fn prompt_row(&self, y: u16) -> PromptRow {
+        // SAFETY: 同 `cell`：grid ref 拿到后立刻读完；SEMANTIC_PROMPT 的输出类型是
+        // GhosttyRowSemanticPrompt。
+        unsafe {
+            let point = GhosttyPoint {
+                tag: GHOSTTY_POINT_TAG_ACTIVE,
+                value: GhosttyPointValue {
+                    coordinate: GhosttyPointCoordinate { x: 0, y: y as u32 },
+                },
+            };
+            let mut gref = GhosttyGridRef {
+                size: size_of::<GhosttyGridRef>(),
+                node: ptr::null_mut(),
+                x: 0,
+                y: 0,
+            };
+            check(
+                ghostty_terminal_grid_ref(self.t, point, &mut gref),
+                "ghostty_terminal_grid_ref",
+            );
+            let mut row: GhosttyRow = 0;
+            check(
+                ghostty_grid_ref_row(&gref, &mut row),
+                "ghostty_grid_ref_row",
+            );
+            let mut v: GhosttyRowSemanticPrompt = 0;
+            check(
+                ghostty_row_get(
+                    row,
+                    GHOSTTY_ROW_DATA_SEMANTIC_PROMPT,
+                    &mut v as *mut GhosttyRowSemanticPrompt as *mut c_void,
+                ),
+                "ghostty_row_get",
+            );
+            match v {
+                GHOSTTY_ROW_SEMANTIC_PROMPT => PromptRow::Prompt,
+                GHOSTTY_ROW_SEMANTIC_PROMPT_CONTINUATION => PromptRow::Continuation,
+                _ => PromptRow::None,
+            }
+        }
     }
 
     fn cell(&self, x: u16, y: u16) -> (Cell, bool) {

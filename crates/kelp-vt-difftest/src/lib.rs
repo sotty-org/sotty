@@ -144,6 +144,16 @@ impl Dump {
     }
 }
 
+/// 一行的 OSC 133 提示符标记，取值照 libghostty 行上的 `semantic_prompt`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptRow {
+    None,
+    /// 133;A 所在的行。
+    Prompt,
+    /// 提示符或输入区里换行、折行到的行，或者 133;P;k=c/s 的行。
+    Continuation,
+}
+
 /// 一个参照内核（或者被测的 kelp-vt）。
 pub trait Reference {
     fn name(&self) -> &'static str;
