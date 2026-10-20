@@ -15,13 +15,21 @@ const ENTRY_OVERHEAD: usize = 64;
 /// 按字节触发的回收之后，剩余空间不到上限的这个比例就算"回收不动"，进入退避。
 const MIN_HEADROOM: usize = MAX_TABLE_BYTES / 8;
 
+/// 带链接的格子减少到上次回收时的这个比例以下（分子 / 分母），就值得再回收一次。
+const FREED_NUM: usize = 7;
+const FREED_DEN: usize = 8;
+
 /// 表满、回收也腾不出地方时的退避状态。表里的链接都还在用的时候，每来一个新链接都扫一遍所有页
-/// 什么也回收不了，只会占着锁。退避期间新链接直接不登记，被拒的新链接攒够 `retry` 个才再按字节回收一次。
-/// 只看这一个条件：修剪、擦屏这类"可能释放了链接"的信号都可以用几个字节反复制造，拿它们当退出条件，
-/// 回收就又变成每个链接一次。代价是空间腾出来以后，最多再拒掉 `retry` 个链接（只是不能点击）才重新登记。
+/// 什么也回收不了，只会占着锁。退避期间新链接直接不登记，满足下面任一条件才再按字节回收一次：
+/// - 带链接的格子比上次回收时少了至少八分之一（修剪、擦屏、覆盖真正释放了链接）。每个这样的格子都是
+///   输入字节写出来的，一次回收的代价和带链接的格子数同阶，所以摊下来每个格子是常数；只用几个字节
+///   就能反复制造的信号（比如 alt screen 里每行一次 ED 3，修剪的行上没有链接）攒不出额度；
+/// - 被拒的新链接攒够 `retry` 个（兜底，例如链接只挂在光标上的情况）。
 struct Backoff {
     rejected: usize,
     retry: usize,
+    /// 上次回收时带链接的格子数。
+    cells_at_gc: usize,
 }
 
 /// `(OSC 8 的 id 参数, URI)`。
@@ -94,20 +102,29 @@ impl Links {
             .map(|(_, uri)| uri.clone())
     }
 
+    /// 在退避中：调用 `needs_gc` 前要数一下带链接的格子。
+    pub(crate) fn backing_off(&self) -> bool {
+        self.backoff.is_some()
+    }
+
     /// `incoming` 是要登记的新项的字节数：表太长，或者加上它会超字节上限，就该回收了。
-    /// 超字节上限但在退避中（见 [`Backoff`]）时不回收。
-    pub(crate) fn needs_gc(&self, incoming: usize) -> bool {
+    /// 超字节上限但在退避中（见 [`Backoff`]）时，看 `link_cells`（现在带链接的格子数）决定。
+    pub(crate) fn needs_gc(&self, incoming: usize, link_cells: usize) -> bool {
         if self.index.len() >= self.gc_at {
             return true;
         }
         if self.bytes + incoming + ENTRY_OVERHEAD <= MAX_TABLE_BYTES {
             return false;
         }
-        self.backoff.as_ref().is_none_or(|b| b.rejected >= b.retry)
+        self.backoff.as_ref().is_none_or(|b| {
+            b.rejected >= b.retry
+                || link_cells * FREED_DEN <= b.cells_at_gc * FREED_NUM && link_cells < b.cells_at_gc
+        })
     }
 
     /// 只保留 `used` 里的 id，其余回收。已经在用的 id 不变。回收完剩余空间太少就进入退避。
-    pub(crate) fn retain(&mut self, used: impl Fn(u32) -> bool) {
+    /// `link_cells` 是现在带链接的格子数。
+    pub(crate) fn retain(&mut self, used: impl Fn(u32) -> bool, link_cells: usize) {
         self.collections += 1;
         for (i, slot) in self.uris.iter_mut().enumerate() {
             let id = i as u32 + 1;
@@ -123,6 +140,7 @@ impl Links {
         self.backoff = (MAX_TABLE_BYTES - self.bytes < MIN_HEADROOM).then(|| Backoff {
             rejected: 0,
             retry: self.index.len().max(GC_MIN),
+            cells_at_gc: link_cells,
         });
     }
 
@@ -142,7 +160,7 @@ mod tests {
         let b = l.intern(Some("x"), "https://a").unwrap();
         assert_ne!(a, b);
         assert_eq!(l.intern(None, "https://a"), Some(a));
-        l.retain(|id| id == b);
+        l.retain(|id| id == b, 1);
         assert_eq!(l.uri(a), None);
         assert_eq!(l.uri(b).as_deref(), Some("https://a"));
         let c = l.intern(None, "https://c").unwrap();
@@ -160,10 +178,10 @@ mod tests {
         }
         assert!(l.bytes <= MAX_TABLE_BYTES && n > 1000);
         // 全部回收掉之后又能登记，下一次回收要等表长到 GC_MIN。
-        l.retain(|_| false);
+        l.retain(|_| false, 0);
         assert_eq!(l.bytes, 0);
         assert!(l.intern(None, "x").is_some());
-        assert!(!l.needs_gc(0));
+        assert!(!l.needs_gc(0, 0));
         assert_eq!(l.gc_at, GC_MIN);
     }
 
@@ -176,18 +194,21 @@ mod tests {
             n += 1;
         }
         let size = big.len() + 8;
-        // 全部在用：回收不动，进入退避，表满期间不再触发回收。
-        l.retain(|_| true);
-        assert!(!l.needs_gc(size));
+        // 全部在用（假设有 8000 个带链接的格子）：回收不动，进入退避，表满期间不再触发回收。
+        l.retain(|_| true, 8000);
+        assert!(!l.needs_gc(size, 8000));
         for i in 0..GC_MIN - 1 {
             assert_eq!(l.intern(None, &format!("{big}v{i}")), None);
         }
-        assert!(!l.needs_gc(size));
-        // 被拒的链接攒够了才再回收一次。
+        assert!(!l.needs_gc(size, 8000));
+        // 带链接的格子少了不到八分之一：还不回收；少了八分之一：回收。
+        assert!(!l.needs_gc(size, 7001));
+        assert!(l.needs_gc(size, 7000));
+        // 被拒的链接攒够了也回收一次。
         assert_eq!(l.intern(None, &format!("{big}w")), None);
-        assert!(l.needs_gc(size));
+        assert!(l.needs_gc(size, 8000));
         // 回收腾出了地方就退出退避，链接重新登记。
-        l.retain(|id| id > 1000);
+        l.retain(|id| id > 1000, 4000);
         assert!(l.backoff.is_none());
         assert!(l.intern(None, &format!("{big}w")).is_some());
     }

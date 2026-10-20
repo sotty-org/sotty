@@ -131,7 +131,12 @@ impl State {
         } else {
             let uri = utf8(&uri);
             let incoming = uri.len() + id_param.as_ref().map_or(0, |s| s.len());
-            if self.links.needs_gc(incoming) {
+            let cells = if self.links.backing_off() {
+                self.link_cells()
+            } else {
+                0
+            };
+            if self.links.needs_gc(incoming, cells) {
                 self.collect_links();
             }
             self.links.intern(id_param.as_deref(), &uri)
@@ -139,8 +144,21 @@ impl State {
         self.screen_mut().cursor.link = link;
     }
 
-    /// 回收没人用的超链接 id：两个屏幕的页、光标和保存的光标里出现过的都保留。
+    /// 回收没人用的超链接 id。回收完表还是满的（链接都还在用），就放弃 scrollback 里最老的那一半链接
+    /// 的可点性再回收一次，给新链接腾地方：屏幕上的链接比翻不到的旧链接重要。每次放弃都让 scrollback 里
+    /// 带链接的格子减半，这些格子都是输入写出来的，所以摊下来仍然是常数。
     fn collect_links(&mut self) {
+        self.retain_used_links();
+        if self.links.backing_off() {
+            let old = self.primary.pages.history_link_cells();
+            if old > 0 && self.primary.pages.drop_oldest_links(old.div_ceil(2)) > 0 {
+                self.retain_used_links();
+            }
+        }
+    }
+
+    /// 只保留两个屏幕的页、光标和保存的光标里出现过的超链接 id。
+    fn retain_used_links(&mut self) {
         let mut used = crate::storage::FxHashMap::<u32, ()>::default();
         for screen in [&self.primary, &self.alt] {
             screen
@@ -149,7 +167,13 @@ impl State {
             used.extend(screen.cursor.link.map(|id| (id, ())));
             used.extend(screen.saved.and_then(|s| s.cursor.link).map(|id| (id, ())));
         }
-        self.links.retain(|id| used.contains_key(&id));
+        let cells = self.link_cells();
+        self.links.retain(|id| used.contains_key(&id), cells);
+    }
+
+    /// 两个屏幕上带超链接的格子数。
+    fn link_cells(&self) -> usize {
+        self.primary.pages.link_cells() + self.alt.pages.link_cells()
     }
 
     // ---------------------------------------------------------------- OSC 133

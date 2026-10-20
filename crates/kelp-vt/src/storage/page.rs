@@ -241,6 +241,28 @@ impl Page {
         self.side.links.get(&(row.off + col as u32)).copied()
     }
 
+    /// 本页带超链接的格子数。
+    pub(crate) fn link_cells(&self) -> usize {
+        self.side.links.len()
+    }
+
+    /// 去掉本页所有格子上的超链接（文字不动），返回去掉了几个。超链接表装不下时用来放弃
+    /// scrollback 里旧链接的可点性。
+    pub(crate) fn drop_links(&mut self) -> usize {
+        let n = self.side.links.len();
+        if n == 0 {
+            return 0;
+        }
+        for &off in self.side.links.keys() {
+            self.cells[off as usize].set_link_bit(false);
+        }
+        self.side.links.clear();
+        for row in &mut self.rows {
+            row.flags.remove(RowFlags::LINK);
+        }
+        n
+    }
+
     /// 本页用到的超链接 id，超链接表回收时用。
     pub(crate) fn link_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.side.links.values().copied()

@@ -184,6 +184,35 @@ impl PageList {
         }
     }
 
+    /// 从最老的一页起去掉超链接，直到去掉了至少 `target` 个带链接的格子；最后一页（活动区所在的页）
+    /// 不动，屏幕上的链接保住。返回实际去掉的个数。
+    pub(crate) fn drop_oldest_links(&mut self, target: usize) -> usize {
+        let mut dropped = 0;
+        let n = self.pages.len();
+        for page in self.pages.iter_mut().take(n.saturating_sub(1)) {
+            if dropped >= target {
+                break;
+            }
+            dropped += page.drop_links();
+        }
+        dropped
+    }
+
+    /// scrollback 里（最后一页以外）带超链接的格子数。
+    pub(crate) fn history_link_cells(&self) -> usize {
+        let n = self.pages.len();
+        self.pages
+            .iter()
+            .take(n.saturating_sub(1))
+            .map(Page::link_cells)
+            .sum()
+    }
+
+    /// 带超链接的格子数（每页旁表的大小相加，代价和页数成正比）。
+    pub(crate) fn link_cells(&self) -> usize {
+        self.pages.iter().map(Page::link_cells).sum()
+    }
+
     pub(crate) fn for_each_page(&self, mut f: impl FnMut(&Page)) {
         self.pages.iter().for_each(&mut f);
     }

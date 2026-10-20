@@ -891,38 +891,64 @@ fn full_hyperlink_table_does_not_rescan_per_link() {
     });
 }
 
-/// 表满之后空间被腾出来（这里是 ED 3 + ED 2 清掉了所有链接），被拒的链接攒够阈值后能重新登记。
-#[test]
-fn hyperlinks_register_again_after_space_is_freed() {
-    let mut t = full_link_table();
-    let link = |t: &mut Terminal, uri: &str| {
-        t.advance(
-            format!("\x1b[1;1H\x1b]8;;{uri}\x1b\\y\x1b]8;;\x1b\\").as_bytes(),
-            Instant::now(),
-        );
-        t.hit_test(ViewPoint { row: 0, col: 0 })
-            .hyperlink
-            .map(|l| l.uri.to_string())
-    };
-    // 先让表进入退避。
-    let mut i = 0;
-    while t.st.links.collections == 0 || link(&mut t, &format!("a{i}")).is_some() {
-        i += 1;
-        assert!(i < 100_000, "表一直没满");
-    }
-    t.advance(b"\x1b[3J\x1b[2J", Instant::now());
-    let mut rejected = 0;
-    while link(&mut t, &format!("b{rejected}")).is_none() {
-        rejected += 1;
-        assert!(
-            rejected <= 2 * 4096,
-            "空间腾出来之后拒了 {rejected} 个还没恢复"
-        );
-    }
-    assert_eq!(
-        link(&mut t, "https://after").as_deref(),
-        Some("https://after")
+/// 在第 0 行写一个链接，返回 (0, 0) 那一格的 URI（点得到就是 Some）。
+fn link_at_origin(t: &mut Terminal, uri: &str) -> Option<String> {
+    t.advance(
+        format!("\x1b[1;1H\x1b]8;;{uri}\x1b\\y\x1b]8;;\x1b\\").as_bytes(),
+        Instant::now(),
     );
+    t.hit_test(ViewPoint { row: 0, col: 0 })
+        .hyperlink
+        .map(|l| l.uri.to_string())
+}
+
+/// 回归（M2 修复复查，审查方的 steady 探针）：表被 scrollback 里还在用的链接占满时，放弃最老的那一半
+/// 的可点性，屏幕上的新链接马上能点。
+#[test]
+fn new_links_stay_clickable_when_history_fills_the_table() {
+    let mut t = full_link_table();
+    for i in 0..50 {
+        let uri = format!("https://new/{i}");
+        assert_eq!(link_at_origin(&mut t, &uri).as_deref(), Some(uri.as_str()));
+    }
+    t.st.primary.pages.check();
+}
+
+/// 回归（M2 修复复查，审查方的 starve 探针）：链接都在屏幕上、放弃不了的时候进入退避；清屏把它们
+/// 擦掉以后，新链接很快就能重新登记（以前要再拒掉"存活数"那么多个）。
+#[test]
+fn links_register_again_soon_after_the_screen_is_cleared() {
+    let mut t = Terminal::new(TermConfig {
+        size: GridSize {
+            cols: 200,
+            rows: 50,
+            cell_width_px: 9,
+            cell_height_px: 18,
+        },
+        scrollback_bytes: 50 << 20,
+        ..config()
+    });
+    // 屏幕上 2500 个 8000 字节的链接，每个 3 格，超过 16 MiB 的表上限；没有 scrollback。
+    let big = "u".repeat(8000);
+    let mut b = Vec::new();
+    for i in 0..2500 {
+        b.extend_from_slice(format!("\x1b]8;;{big}{i}\x1b\\xyz\x1b]8;;\x1b\\").as_bytes());
+    }
+    t.advance(&b, Instant::now());
+    assert_eq!(t.history(), 0);
+    // 剩下的空间放不下一个大链接。
+    assert_eq!(
+        link_at_origin(&mut t, &format!("{big}full")),
+        None,
+        "表满了"
+    );
+    t.advance(b"\x1b[H\x1b[2J\x1b[3J", Instant::now());
+    let mut rejected = 0;
+    while link_at_origin(&mut t, &format!("{big}b{rejected}")).is_none() {
+        rejected += 1;
+        assert!(rejected < 8, "清屏之后拒了 {rejected} 个还没恢复");
+    }
+    t.st.primary.pages.check();
 }
 
 /// 回归（M2 审查问题 3）：标题和通知去掉控制字符和 bidi 字符，并限制长度。
