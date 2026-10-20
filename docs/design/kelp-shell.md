@@ -405,7 +405,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
 19. 右键菜单（§10.6），开三个以上 tab：
    - 在第二个 tab 上右键：菜单是 New tab、Duplicate tab、Rename tab…、分隔线、Close tab、Close other tabs、Close tabs to the right；活动 tab 没有切过去；Ctrl+点击 tab 弹同一个菜单；
    - 在最后一个 tab 上右键：Close tabs to the right 是灰的；只剩一个 tab 时 Close other tabs 也是灰的；
-   - 在一个 tab 里跑 `cd /tmp && printf '\e]7;file://%s%s\a' "$(hostname)" "$PWD"`（手动报告目录），右键它选 Duplicate tab：新 tab 出现在它右边，`pwd` 是 `/private/tmp` 或 `/tmp`；在一个没有报告过目录的 tab 里 `cd /usr` 后 Duplicate，新 tab 在 `/usr`（kelp-aa 的回退规则合进来之前是主目录）；
+   - 在一个 tab 里跑 `cd /tmp && printf '\e]7;file://%s%s\a' "$(hostname)" "$PWD"`（手动报告目录），右键它选 Duplicate tab：新 tab 出现在它右边，`pwd` 是 `/private/tmp` 或 `/tmp`；在一个没有报告过目录的 tab 里 `cd /usr` 后 Duplicate，新 tab 在 `/usr`；再在活动 tab 以外的一个 tab 上右键选 New tab，新 tab 的目录是被点那个 tab 的，不是活动 tab 的；
    - Rename tab…：sheet 里预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
    - 双击一个 tab：弹出同一个 Rename sheet；
    - 先在终端里复制一段文字，再打开 Rename sheet：在输入框里按 ⌘A 全选、⌘C、⌘X、⌘V 都作用在输入框上，终端里没有粘贴进任何东西；终端里没有选区（菜单栏的 Copy 是灰的）时，输入框里的 ⌘C 照样能用；
@@ -875,8 +875,7 @@ pub enum Place {
 菜单内容是用户定的，Rename 的规则由 kelp-f1 替用户定（用户可以推翻）。【事实】下面是现在的实现。
 
 - **tab 菜单**：在 tab 或它的 × 上右键（或 Ctrl+点击）弹出，不切换到被点的 tab。
-  - New tab：在被点的 tab 右边开新 tab；
-  - Duplicate tab：在被点的 tab 右边开新 tab，工作目录是它最近一次用 OSC 7 报告的目录；没报告过、或者目录已经不在了，就用主目录（`App::duplicate_tab`，kelp-aa）；
+  - New tab、Duplicate tab：都在被点的 tab 右边开新 tab，工作目录从被点的 tab 取（不是活动 tab），规则见下面"新 tab 的目录"。【事实】两项现在做的事完全一样；以后 Duplicate 要不要多带点东西（比如自定义标题），待定；
   - Rename tab…：原生 sheet 加输入框，预填现在显示的标题。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
   - 分隔线；
   - Close tab；
@@ -891,7 +890,7 @@ pub enum Place {
 - **和 run loop 的关系**：弹菜单会转一个嵌套的 run loop，所以 `kelp_platform::pop_up_menu` 把弹出推到这一轮事件处理之后（`performSelector:withObject:afterDelay:0`），菜单项选中时只发一个 `UserEvent::ContextCommand` 给自己，不在菜单回调里改状态，也不持有内核锁（§6 的规则）。弹菜单之前结束正在进行的鼠标手势（选区拖动、tab 拖动、按住 ×），因为菜单接管了鼠标，它们收不到松开。
 - **sheet 里的编辑快捷键**：菜单栏的 Copy、Paste、Select all 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。【推断】不这样做的话，Rename sheet 里按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。
 - **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
-- 【事实】Kelp 现在没有 shell integration，macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以只靠 OSC 7 的话，Duplicate tab 多半落到主目录。kelp-f1 定的规则（由 kelp-aa 在 `open_tab_in` 内部实现，菜单这边的调用不变）：目录依次取 OSC 7、shell 进程（PTY 子进程）的 cwd（`proc_pidinfo`）、`$HOME`；New tab 也按这个规则继承活动 tab 的目录，第一个 tab 用 `$HOME`。shell integration 放进 backlog。
+- **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `cwd_source`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
 - 【待验证】别的平台还没有右键菜单：`pop_up_context_menu` 返回 false，按下照常处理。
 
 ## 11. 打包（`scripts/package-macos.sh`）

@@ -561,7 +561,7 @@ impl App {
     ) {
         let previous = self.tabs.active();
         let cwd = cwd.or_else(|| {
-            let source = after.or(previous).and_then(|id| self.panes.get(&id));
+            let source = cwd_source(after, previous).and_then(|id| self.panes.get(&id));
             new_tab_cwd(
                 source.and_then(Pane::cwd),
                 source.and_then(Pane::shell_cwd),
@@ -3185,6 +3185,12 @@ const NERD_FONT_MISSING: &str =
 /// Cmd+= / Cmd+- 每次改多少 pt。
 const FONT_SIZE_STEP: f32 = 1.0;
 
+/// 新 tab 的目录从哪个 tab 取：tab 右键菜单的 New tab、Duplicate tab 从被点的 tab（`after`）
+/// 取，不是活动 tab；⌘T 从活动 tab 取。
+fn cwd_source(after: Option<TabId>, active: Option<TabId>) -> Option<TabId> {
+    after.or(active)
+}
+
 /// 新 tab（⌘T、New tab、Duplicate tab）的工作目录，按顺序取第一个还存在的目录：
 /// 1. 来源 tab 用 OSC 7 报告的目录；
 /// 2. 来源 tab 的 shell 进程此刻的工作目录（默认的 zsh 不发 OSC 7）；
@@ -4073,6 +4079,21 @@ mod tests {
         assert!(!pending.applies(7, true, Some(b)), "switched away");
         assert!(!pending.applies(7, true, None), "closed");
         assert!(!pending.applies(6, true, Some(a)), "stale sheet");
+    }
+
+    #[test]
+    fn the_tab_menu_takes_the_directory_from_the_clicked_tab() {
+        let mut tabs = TabList::default();
+        let a = tabs.open();
+        let b = tabs.open();
+        tabs.select_index(0);
+        assert_eq!(tabs.active(), Some(a));
+        // 在非活动的 B 上右键选 New tab 或 Duplicate tab：从 B 取，不是活动的 A。
+        assert_eq!(cwd_source(Some(b), tabs.active()), Some(b));
+        // ⌘T：从活动 tab 取。
+        assert_eq!(cwd_source(None, tabs.active()), Some(a));
+        // 第一个 tab：没有来源。
+        assert_eq!(cwd_source(None, None), None);
     }
 
     #[test]
