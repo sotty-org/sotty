@@ -377,8 +377,12 @@ overlay_text = "#cdd6f4"
             assert_eq!(t.appearance, appearance);
             let ui = &t.ui;
             let bg = Rgba::rgb(t.terminal.bg.r, t.terminal.bg.g, t.terminal.bg.b);
-            assert_eq!(ui.chrome_inactive_bg, bg);
             assert_ne!(ui.tab_bar_bg, bg);
+            // 失焦的 chrome 介于 chrome 和背景之间，和两者都不同
+            let mid = |a: u8, b: u8| (a as u16 + b as u16).div_ceil(2) as u8;
+            assert_eq!(ui.chrome_inactive_bg.r, mid(ui.tab_bar_bg.r, bg.r));
+            assert_ne!(ui.chrome_inactive_bg, bg);
+            assert_ne!(ui.chrome_inactive_bg, ui.tab_bar_bg);
             // chrome：深色往前景混、浅色往黑混，都只混 4%
             let gap = (ui.tab_bar_bg.r as i32 - bg.r as i32).abs();
             assert!((1..=12).contains(&gap), "chrome 和背景差 {gap}");
@@ -550,6 +554,62 @@ overlay_text = "#cdd6f4"
         );
         assert_eq!(t.palette().indexed[16], Rgb::new(0x12, 0x34, 0x56));
         assert_eq!(t.palette().indexed[17], Palette::xterm().indexed[17]);
+    }
+
+    /// 失焦时文字和状态色画在 chrome_inactive 上，对它也要达标
+    #[test]
+    fn colors_are_readable_on_the_inactive_chrome() {
+        // 背景比 chrome 更接近文字：失焦底色比 chrome 难读
+        let src =
+            minimal("#e5e5e5", "#b0b0b0", XTERM16) + "[ui]\nchrome_background = \"#202020\"\n";
+        let (t, problems) = Theme::from_toml(&src, &none()).unwrap();
+        let on = rgb_of(t.ui.chrome_inactive_bg);
+        for (name, c, min) in [
+            ("text_dim", t.ui.text_dim, 3.0),
+            ("accent", t.ui.accent, 3.0),
+            ("status_error", t.ui.status_error, 3.0),
+        ] {
+            let r = contrast(rgb_of(c), on);
+            let reported = problems.iter().any(|p| p.path == format!("ui.{name}"));
+            assert!(
+                r >= min || reported,
+                "{name} 在失焦底色上只有 {r:.2}，也没报问题"
+            );
+        }
+    }
+
+    /// 失焦时活动 tab 要认得出来：和失焦底色的对比度至少 1.1
+    #[test]
+    fn active_tab_stays_distinguishable_when_unfocused() {
+        let light = minimal("#1f2328", "#ffffff", XTERM16);
+        let sep = |t: &Theme| contrast(rgb_of(t.ui.tab_active_bg), rgb_of(t.ui.chrome_inactive_bg));
+        // 活动 tab 写明是纯白、失焦底色推导：中点 #f6f6f8 只有约 1.08，失焦底色往暗处拉开
+        let src = light.clone()
+            + "[ui]\nchrome_background = \"#ececf0\"\ntab_active_background = \"#ffffff\"\n";
+        let (t, problems) = Theme::from_toml(&src, &none()).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(t.ui.tab_active_bg, Rgba::rgb(255, 255, 255));
+        assert!((1.1..1.15).contains(&sep(&t)), "{:.3}", sep(&t));
+        // 失焦底色写明、活动 tab 推导：调活动 tab
+        let src = light.clone()
+            + "[ui]\nchrome_background = \"#ececf0\"\nchrome_background_inactive = \"#ededf1\"\n";
+        let (t, _) = Theme::from_toml(&src, &none()).unwrap();
+        assert_eq!(t.ui.chrome_inactive_bg, Rgba::rgb(0xed, 0xed, 0xf1));
+        assert!(sep(&t) >= 1.1, "{:.3}", sep(&t));
+        // 两个都写明：不改，记一条问题
+        let src = light
+            + "[ui]\ntab_active_background = \"#ffffff\"\nchrome_background_inactive = \"#fafafa\"\n";
+        let (_, problems) = Theme::from_toml(&src, &none()).unwrap();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.path == "ui.tab_active_background"),
+            "{problems:?}"
+        );
+        // 自带主题
+        for t in [Theme::dark(), Theme::light()] {
+            assert!(sep(&t) >= 1.1, "{}: {:.3}", t.name, sep(&t));
+        }
     }
 
     /// text 对 chrome 和活动 tab 背景都要 ≥ 4.5（活动 tab 的标题画在 tab_active 上）

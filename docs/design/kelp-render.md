@@ -556,7 +556,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     | chrome_background | 深色：background 往 text 混 4%；浅色：往黑混 4%（§10.2） |
     | text_dim | foreground 往 background 混 40%（§10.2） |
     | accent、status_blocked / done / error | palette[4]、[3] / [4] / [1]（§10.2） |
-    | chrome_background_inactive | = background |
+    | chrome_background_inactive | chrome 和 background 各一半（直接等于背景时，浅色主题失焦的 tab 栏和活动 tab 一样白） |
     | tab_active_background | chrome 往 text 混 12% |
     | tab_hover_background | chrome 往 text 混 6% |
     | border | chrome 往 text 混 15% |
@@ -566,7 +566,8 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     | text | = foreground |
 
     "往 text 混"的 text 是明确写的 `ui.text`，没写就是 foreground。
-  - 对比度下限（WCAG）：text 对 chrome 和 tab_active ≥ 4.5，text_dim、accent、状态色对 chrome ≥ 3。推导出的颜色不够时调亮度，取刚好达标的最小调整：先往主题的方向（深色往白、浅色往黑），到头也不够（中灰背景，例如 #808080 上白字最多 3.9:1）再往另一边；两边都不够（text 要同时压在一深一浅两种背景上）就记一条 ThemeProblem。明确写的颜色不动，不够也只记问题。
+  - 失焦时活动 tab 要认得出来：tab_active 和 chrome_background_inactive 的对比度至少 1.1。不够时调推导出来的那一方：优先把失焦底色往远离活动 tab 的方向拉开（活动 tab 是主题的重点，而且常常已经是纯白、纯黑），失焦底色是主题写明的才调活动 tab；两者都写明就记一条问题。Kelp Light 的中点 #f6f6f8 对白色活动 tab 只有约 1.08，会被拉到 1.1。
+  - 对比度下限（WCAG）：text 对 chrome、tab_active 和失焦的 chrome ≥ 4.5，text_dim、accent、状态色对 chrome 和失焦的 chrome ≥ 3。推导出的颜色不够时调亮度，取刚好达标的最小调整：先往主题的方向（深色往白、浅色往黑），到头也不够（中灰背景，例如 #808080 上白字最多 3.9:1）再往另一边；两边都不够（text 要同时压在一深一浅两种背景上）就记一条 ThemeProblem。明确写的颜色不动，不够也只记问题。
   - ThemeProblem 的 message 会原样显示给用户，用英文（小写开头的短句，不加句号），路径前缀由 app 加。
   - 明暗用 `kelp_core::Appearance`：`[meta] appearance`，没写时按背景亮度判断（`Appearance::from_background`），通过 `palette()` 交给内核应答 DSR 996。
 - 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。
