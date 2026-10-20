@@ -110,6 +110,8 @@ pub struct Renderer {
     anim_deadline: Option<Instant>,
     /// 上一次 acquire 返回了 Occluded
     occluded: bool,
+    /// present 连续超时或失败时的退避
+    backoff: Backoff,
     /// app 用 `set_occluded` 告知的遮挡状态
     hidden: bool,
     last_clear: Rgb,
@@ -344,6 +346,7 @@ impl Renderer {
             epoch: Instant::now(),
             anim_deadline: None,
             occluded: false,
+            backoff: Backoff::default(),
             hidden: false,
             last_clear: Rgb::new(0, 0, 0),
         };
@@ -462,7 +465,13 @@ impl Renderer {
         if self.occluded || self.hidden {
             return None;
         }
-        self.anim_deadline.filter(|&t| t > Instant::now())
+        let now = Instant::now();
+        // 退避期结束时也要醒来重试 acquire
+        [self.anim_deadline, self.backoff.until]
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > now)
+            .min()
     }
 
     /// app 收到 `WindowEvent::Occluded` 时告诉渲染器。被遮挡期间 `next_wakeup` 返回 None，
@@ -791,6 +800,11 @@ impl Frame<'_> {
 
         // acquire 放在最后，CPU 的工作和等 drawable 重叠（§7.3）
         let (frame, view) = match &r.target {
+            Target::Surface { .. } if !r.backoff.allow(self.now) => {
+                // 退避期内不去 acquire：每次超时会阻塞约 1 s（复查 #5）
+                r.ctx.queue.submit([encoder.finish()]);
+                return FrameOutcome::Skipped(SkipReason::Timeout);
+            }
             Target::Surface { surface, config } => {
                 let got = acquire_with_retry(
                     || match surface.get_current_texture() {
@@ -811,10 +825,14 @@ impl Frame<'_> {
                         // 字形上传已经录进 encoder，照样提交；快照在 pane() 里已经吸收了
                         r.ctx.queue.submit([encoder.finish()]);
                         r.occluded = reason == SkipReason::Occluded;
-                        // 遮挡时等 Occluded(false) 再画；超时或重新 configure 后仍失败，请 app 再要一帧（审查 #6）
+                        // 遮挡时等 Occluded(false) 再画；超时或重新 configure 后仍失败：第一次请 app 再要一帧，
+                        // 连续失败就退避，等 next_wakeup 给出的时间再试（审查 #6、复查 #5）
                         return match reason {
                             SkipReason::Occluded => FrameOutcome::Skipped(reason),
-                            _ => FrameOutcome::NeedsRedraw(self.stats),
+                            _ if r.backoff.on_failure(self.now) => {
+                                FrameOutcome::NeedsRedraw(self.stats)
+                            }
+                            _ => FrameOutcome::Skipped(reason),
                         };
                     }
                 }
@@ -822,6 +840,7 @@ impl Frame<'_> {
             Target::Offscreen { texture } => (None, texture.create_view(&Default::default())),
         };
         r.occluded = false;
+        r.backoff.on_success();
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame pass"),
@@ -883,6 +902,39 @@ impl Frame<'_> {
     }
 }
 
+/// acquire 连续失败（超时、surface 失效）时的退避：第一次失败请 app 立刻重画，
+/// 之后从 250 ms 起每次翻倍、最多 2 s，退避期内不去 acquire
+#[derive(Default, Debug)]
+struct Backoff {
+    streak: u32,
+    until: Option<Instant>,
+}
+
+impl Backoff {
+    const FIRST: Duration = Duration::from_millis(250);
+    const MAX: Duration = Duration::from_secs(2);
+
+    fn allow(&self, now: Instant) -> bool {
+        self.until.is_none_or(|t| now >= t)
+    }
+
+    /// 记一次失败；返回 true 表示马上重试（请 app 再要一帧）
+    fn on_failure(&mut self, now: Instant) -> bool {
+        self.streak += 1;
+        if self.streak == 1 {
+            return true;
+        }
+        let wait = (Self::FIRST * 2u32.saturating_pow(self.streak - 2)).min(Self::MAX);
+        self.until = Some(now + wait);
+        false
+    }
+
+    fn on_success(&mut self) {
+        self.streak = 0;
+        self.until = None;
+    }
+}
+
 enum Acquired<T> {
     Texture(T),
     Occluded,
@@ -937,6 +989,26 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_timeouts_back_off() {
+        let t0 = Instant::now();
+        let mut b = Backoff::default();
+        assert!(b.allow(t0));
+        assert!(b.on_failure(t0), "第一次超时马上重试");
+        assert!(b.allow(t0));
+        assert!(!b.on_failure(t0), "连续超时开始退避");
+        assert!(!b.allow(t0 + Duration::from_millis(100)));
+        assert!(b.allow(t0 + Duration::from_millis(250)));
+        b.on_failure(t0);
+        assert_eq!(b.until, Some(t0 + Duration::from_millis(500)));
+        for _ in 0..10 {
+            b.on_failure(t0);
+        }
+        assert_eq!(b.until, Some(t0 + Duration::from_secs(2)), "最多退避 2 s");
+        b.on_success();
+        assert!(b.allow(t0) && b.until.is_none());
+    }
 
     #[test]
     fn acquire_retries_once_after_reconfigure() {
