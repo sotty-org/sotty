@@ -278,6 +278,10 @@ impl TerminalCore for Terminal {
             return;
         }
         let st = &mut self.st;
+        // resize 结束同步更新（libghostty 的 ghostty_terminal_resize 也这样做）：程序收到
+        // SIGWINCH 后会整屏重画，旧的同步块没有意义了，而渲染端需要新尺寸的内容。
+        st.sync_since = None;
+        st.modes.set(Mode::SyncOutput, false);
         let cols_changed = cols != st.cols;
         for screen in [&mut st.primary, &mut st.alt] {
             let shift = screen.pages.resize(cols, rows, screen.cursor.y);

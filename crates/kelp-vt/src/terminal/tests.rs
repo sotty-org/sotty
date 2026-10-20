@@ -725,3 +725,26 @@ fn grid_size_is_capped() {
     });
     assert_eq!(replies(&mut t, "\x1b[18t"), "\x1b[8;1;2t");
 }
+
+#[test]
+fn sync_hold_covers_fresh_snapshots_and_ends_on_resize() {
+    let mut t = term();
+    let now = Instant::now();
+    t.advance(b"before\x1b[?2026hhalf-drawn", now);
+    // 新快照（source 对不上）在同步期间也不写。
+    let mut fresh = RenderSnapshot::default();
+    t.snapshot(&mut fresh);
+    assert!(fresh.sync_held);
+    assert!(fresh.rows.is_empty(), "同步期间不写入画了一半的画面");
+    // resize 结束同步，接下来的快照按新尺寸整份写入。
+    t.resize(GridSize {
+        cols: 30,
+        rows: 6,
+        cell_width_px: 9,
+        cell_height_px: 18,
+    });
+    assert_eq!(replies(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
+    t.snapshot(&mut fresh);
+    assert!(!fresh.sync_held);
+    assert_eq!((fresh.cols, fresh.rows_count), (30, 6));
+}

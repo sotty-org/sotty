@@ -20,7 +20,9 @@ impl Terminal {
         let (cols, rows) = (self.st.cols, self.st.rows);
         let fresh =
             snap.source != (self.id, self.seq) || snap.cols != cols || snap.rows_count != rows;
-        if !fresh && self.st.sync_active() {
+        // DEC 2026 同步更新期间一律不写，即使是整份写入的新快照：写进去的会是一帧画了一半的画面。
+        // 渲染端先用手里的旧内容（新快照则什么都不画），等 ESU 或超时之后再整份写入。
+        if self.st.sync_active() {
             snap.sync_held = true;
             return;
         }
