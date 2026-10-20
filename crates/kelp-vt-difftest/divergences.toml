@@ -111,6 +111,16 @@ status = "decided"
 found_by = "M1 审查；common/mod.rs c1_utf8、c1_raw"
 
 [[divergence]]
+id = "image-count-caps"
+sequence = '大量 ESC_Ga=T,f=32,s=1,v=1;AAAA ESC\\（每张 1×1）'
+ghostty = "图片只有字节上限（libghostty 默认 10 MB），个数不限；摆放也不限"
+alacritty = ""
+kelp = "own"
+reason = "图片最多 4096 张、摆放最多 8192 个，超出淘汰最久没用到的图片、最早的摆放：1×1 的图只有 4 字节，只按字节算能存上千万张。进行中的分块传输合起来也计入字节上限。M2 审查"
+status = "decided"
+found_by = "M2 审查（kitty graphics 的 O(n²)）"
+
+[[divergence]]
 id = "rep-cap"
 sequence = 'a\e[65535b'
 ghostty = "重复 65535 次（批量写入，不设上限）"

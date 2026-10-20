@@ -9,6 +9,7 @@ mod command;
 mod diacritics;
 pub(crate) mod placeholder;
 mod png;
+mod store;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,23 +20,20 @@ use kelp_core::{
 
 use crate::base64;
 pub(crate) use command::Command;
+use store::{Images, Placements, Stored};
 
 /// 同时进行中的分块传输最多几个，再多就丢掉最老的。
 const MAX_PENDING: usize = 4;
+/// 图片最多几张、摆放最多几个，超出时淘汰最久没用到的图片、最早的摆放。字节上限之外再限个数：
+/// 1×1 的图只有 4 字节，只按字节算可以存上千万张（libghostty 没有这两个上限，见差异清单 image-count-caps）。
+const MAX_IMAGES: usize = 4096;
+const MAX_PLACEMENTS: usize = 8192;
 /// 由终端分配的图片 id 从这里开始往上数（和 libghostty 一致），避开程序常用的小编号。
 const FIRST_IMPLICIT_ID: u32 = 2_147_483_647;
 
 fn next_image_id() -> ImageId {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     ImageId(NEXT.fetch_add(1, Ordering::Relaxed))
-}
-
-struct Stored {
-    kitty_id: u32,
-    number: u32,
-    data: Arc<ImageData>,
-    /// 最近一次传输或摆放的时刻（逻辑时钟），淘汰时按它排。
-    last_used: u64,
 }
 
 /// 一次摆放。位置用行的稳定编号记（和选区一样），所以跟着滚动走；所在的行被修剪掉时一起删。
@@ -55,6 +53,8 @@ pub(crate) struct Placement {
     req: (u32, u32),
     src: PixelRect,
     z: i32,
+    /// 插入序号（摆放表分配），同层同 z 时后摆的在上面。
+    seq: u64,
 }
 
 /// 差分测试用：仓库里的一张图。
@@ -174,12 +174,13 @@ type Error = &'static str;
 
 pub(crate) struct Graphics {
     policy: ImagePolicy,
-    images: Vec<Stored>,
-    placements: Vec<Placement>,
+    images: Images,
+    placements: Placements,
     pending: Vec<Pending>,
     next_implicit_id: u32,
     clock: u64,
-    total_bytes: usize,
+    /// 上次修剪摆放时两个屏幕（主屏、alt screen）最老一行的稳定编号：没变就不用再扫一遍。
+    pruned_to: [u64; 2],
     /// 图片或摆放变了就加一，快照据此判断要不要重写 `images`。
     pub(crate) generation: u64,
 }
@@ -188,12 +189,12 @@ impl Default for Graphics {
     fn default() -> Self {
         Graphics {
             policy: ImagePolicy::default(),
-            images: Vec::new(),
-            placements: Vec::new(),
+            images: Images::default(),
+            placements: Placements::default(),
             pending: Vec::new(),
             next_implicit_id: FIRST_IMPLICIT_ID,
             clock: 0,
-            total_bytes: 0,
+            pruned_to: [0; 2],
             generation: 0,
         }
     }
@@ -239,7 +240,7 @@ fn reply(cmd: &Command, image_id: u32, message: &str) -> Option<Vec<u8>> {
 impl Graphics {
     pub(crate) fn set_policy(&mut self, policy: ImagePolicy) {
         self.policy = policy;
-        self.evict(0);
+        self.evict(0, 0);
     }
 
     /// 单条 APC 最多收多少字节（base64 是原始数据的 4/3）。
@@ -312,6 +313,11 @@ impl Graphics {
         })
     }
 
+    /// 所有进行中的分块传输已经攒了多少 base64 文本。
+    fn in_flight(&self) -> usize {
+        self.pending.iter().map(|p| p.text.len()).sum()
+    }
+
     fn start_chunk(&mut self, cmd: Command) -> Outcome {
         if cmd.payload.len() > self.max_payload_text() {
             return Outcome {
@@ -329,6 +335,12 @@ impl Graphics {
         if self.pending.len() >= MAX_PENDING {
             self.pending.remove(0);
         }
+        // 进行中的传输合起来也不能超过总上限，否则几个并发传输各自攒到上限就是好几倍的内存。
+        while !self.pending.is_empty()
+            && self.in_flight() + cmd.payload.len() > self.max_payload_text()
+        {
+            self.pending.remove(0);
+        }
         let text = cmd.payload.clone();
         self.pending.push(Pending { cmd, text });
         Outcome::default()
@@ -341,8 +353,9 @@ impl Graphics {
 
     fn continue_chunk(&mut self, i: usize, chunk: Command, ctx: &Ctx) -> Outcome {
         let limit = self.max_payload_text();
+        let in_flight = self.in_flight();
         let p = &mut self.pending[i];
-        if p.text.len() + chunk.payload.len() > limit {
+        if in_flight + chunk.payload.len() > limit {
             let p = self.pending.remove(i);
             return Outcome {
                 reply: reply(&p.cmd, p.cmd.image_id, "EFBIG: image too large"),
@@ -476,16 +489,14 @@ impl Graphics {
 
     /// 只给了 I（image number）时分配的 id：最小的空闲 id，和 kitty、libghostty 一样。
     fn lowest_free_id(&self) -> u32 {
-        (1..=u32::MAX)
-            .find(|id| !self.images.iter().any(|s| s.kitty_id == *id))
-            .unwrap_or(1)
+        self.images.lowest_free_id()
     }
 
     fn implicit_id(&mut self) -> u32 {
         loop {
             let id = self.next_implicit_id;
             self.next_implicit_id = self.next_implicit_id.wrapping_add(1).max(1);
-            if !self.images.iter().any(|s| s.kitty_id == id) {
+            if !self.images.contains(id) {
                 return id;
             }
         }
@@ -495,48 +506,38 @@ impl Graphics {
     fn store(&mut self, kitty_id: u32, number: u32, data: ImageData) {
         let size = data.data.len();
         self.clock += 1;
-        if let Some(old) = self.images.iter().position(|s| s.kitty_id == kitty_id) {
-            let old = self.images.remove(old);
-            self.total_bytes -= old.data.data.len();
-            self.placements.retain(|p| p.kitty_id != kitty_id);
+        if self.images.remove(kitty_id).is_some() {
+            self.placements.remove_image(kitty_id);
         }
-        self.evict(size);
-        self.total_bytes += size;
-        self.images.push(Stored {
+        self.evict(size, 1);
+        self.images.insert(Stored {
             kitty_id,
             number,
             data: Arc::new(data),
             last_used: self.clock,
+            stored_at: self.clock,
         });
         self.touch();
     }
 
-    /// 腾出 `incoming` 字节：按最久没用到的顺序淘汰图片（连同摆放）。
-    fn evict(&mut self, incoming: usize) {
-        while self.total_bytes + incoming > self.policy.max_total_bytes && !self.images.is_empty() {
-            let i = self
-                .images
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.last_used)
-                .map(|(i, _)| i)
-                .unwrap();
-            let gone = self.images.remove(i);
-            self.total_bytes -= gone.data.data.len();
-            self.placements.retain(|p| p.kitty_id != gone.kitty_id);
+    /// 给 `bytes` 字节、`count` 张新图腾地方：按最久没用到的顺序淘汰图片（连同摆放）。
+    fn evict(&mut self, bytes: usize, count: usize) {
+        while (self.images.bytes + bytes > self.policy.max_total_bytes
+            || self.images.len() + count > MAX_IMAGES)
+            && let Some(id) = self.images.oldest()
+        {
+            self.images.remove(id);
+            self.placements.remove_image(id);
             self.touch();
         }
     }
 
     fn image(&self, cmd: &Command) -> Option<&Stored> {
         if cmd.image_id != 0 {
-            self.images.iter().find(|s| s.kitty_id == cmd.image_id)
+            self.images.get(cmd.image_id)
         } else {
             // 按号码找：同号的取最新的一张。
-            self.images
-                .iter()
-                .rev()
-                .find(|s| s.number == cmd.image_number)
+            self.images.by_number(cmd.image_number)
         }
     }
 
@@ -595,19 +596,21 @@ impl Graphics {
             req,
             src,
             z: cmd.z,
+            seq: 0,
         };
         // 同一张图、同一个摆放 id：替换原来的摆放。
         if cmd.placement_id != 0 {
-            self.placements.retain(|q| {
-                !(q.kitty_id == kitty_id && q.placement_id == cmd.placement_id && q.alt == ctx.alt)
+            self.placements.remove_of_image(kitty_id, |q| {
+                q.placement_id == cmd.placement_id && q.alt == ctx.alt
             });
+        }
+        while self.placements.len() >= MAX_PLACEMENTS {
+            self.placements.remove_oldest();
         }
         let virtual_placement = p.virtual_placement;
         self.placements.push(p);
         self.clock += 1;
-        if let Some(s) = self.images.iter_mut().find(|s| s.kitty_id == kitty_id) {
-            s.last_used = self.clock;
-        }
+        self.images.touch(kitty_id, self.clock);
         self.touch();
         let mut out = Outcome {
             reply: reply(cmd, kitty_id, "OK"),
@@ -639,12 +642,11 @@ impl Graphics {
             in_row && in_col
         };
         let mut touched_images: Vec<u32> = Vec::new();
-        let before = self.placements.len();
         let alt = ctx.alt;
         let image_by_number = (what == b'n')
             .then(|| self.image(cmd).map(|s| s.kitty_id))
             .flatten();
-        self.placements.retain(|p| {
+        let keep = |p: &Placement| {
             if p.alt != alt {
                 return true;
             }
@@ -675,11 +677,11 @@ impl Graphics {
                 b'r' => p.kitty_id >= cmd.raw_xy.0 && p.kitty_id <= cmd.raw_xy.1,
                 _ => false,
             };
-            if delete {
-                touched_images.push(p.kitty_id);
-            }
             !delete
-        });
+        };
+        let removed = self
+            .placements
+            .retain(keep, |p| touched_images.push(p.kitty_id));
         // 按 id / 号码 / 范围删、且是大写时，没有摆放的图片也要删。
         if free {
             match what {
@@ -687,66 +689,73 @@ impl Graphics {
                 b'n' => touched_images.extend(image_by_number),
                 b'r' => touched_images.extend(
                     self.images
-                        .iter()
+                        .values()
                         .map(|s| s.kitty_id)
                         .filter(|&k| k >= cmd.raw_xy.0 && k <= cmd.raw_xy.1),
                 ),
-                b'a' => touched_images.extend(self.images.iter().map(|s| s.kitty_id)),
+                b'a' => touched_images.extend(self.images.values().map(|s| s.kitty_id)),
                 _ => {}
             }
             touched_images.sort_unstable();
             touched_images.dedup();
             for id in touched_images {
-                if !self.placements.iter().any(|p| p.kitty_id == id)
-                    && let Some(i) = self.images.iter().position(|s| s.kitty_id == id)
-                {
-                    let gone = self.images.remove(i);
-                    self.total_bytes -= gone.data.data.len();
+                if !self.placements.has_image(id) && self.images.remove(id).is_some() {
                     self.touch();
                 }
             }
         }
-        if self.placements.len() != before {
+        if removed > 0 {
             self.touch();
         }
     }
 
     /// 删掉和 `[from, to)` 这些行（稳定编号）相交的摆放：ED 2 / ED 3。
     pub(crate) fn clear_rows(&mut self, alt: bool, from: u64, to: u64, cell_px: (u16, u16)) {
-        let before = self.placements.len();
-        self.placements.retain(|p| {
-            let rows = p.geometry(cell_px).rows as u64;
-            p.alt != alt || p.virtual_placement || p.anchor_row + rows <= from || p.anchor_row >= to
-        });
-        if self.placements.len() != before {
+        let removed = self.placements.retain(
+            |p| {
+                let rows = p.geometry(cell_px).rows as u64;
+                p.alt != alt
+                    || p.virtual_placement
+                    || p.anchor_row + rows <= from
+                    || p.anchor_row >= to
+            },
+            |_| {},
+        );
+        if removed > 0 {
             self.touch();
         }
     }
 
     /// 删掉没有任何摆放（包括虚拟摆放）的图片：ED 2 清屏之后调用，和 libghostty 一样。
     pub(crate) fn delete_unused_images(&mut self) {
-        let before = self.images.len();
-        let placements = &self.placements;
-        let mut freed = 0;
-        self.images.retain(|s| {
-            let used = placements.iter().any(|p| p.kitty_id == s.kitty_id);
-            if !used {
-                freed += s.data.data.len();
-            }
-            used
-        });
-        self.total_bytes -= freed;
-        if self.images.len() != before {
+        let unused: Vec<u32> = self
+            .images
+            .values()
+            .map(|s| s.kitty_id)
+            .filter(|&id| !self.placements.has_image(id))
+            .collect();
+        for &id in &unused {
+            self.images.remove(id);
+        }
+        if !unused.is_empty() {
             self.touch();
         }
     }
 
     /// 锚点所在行已经被修剪掉的摆放删掉。
+    /// 只有最老一行的编号变了（修剪掉了页）才扫：每条图片命令、每次快照都会调用，不能每次都扫全表
+    /// （审查发现原先这里让持续发小图变成 O(n²)）。
     pub(crate) fn prune(&mut self, alt: bool, first_stable: u64) {
-        let before = self.placements.len();
-        self.placements
-            .retain(|p| p.alt != alt || p.virtual_placement || p.anchor_row >= first_stable);
-        if self.placements.len() != before {
+        let seen = &mut self.pruned_to[usize::from(alt)];
+        if first_stable <= *seen {
+            return;
+        }
+        *seen = first_stable;
+        let removed = self.placements.retain(
+            |p| p.alt != alt || p.virtual_placement || p.anchor_row >= first_stable,
+            |_| {},
+        );
+        if removed > 0 {
             self.touch();
         }
     }
@@ -785,7 +794,7 @@ impl Graphics {
             if row >= rows as i64 || row + g.rows as i64 <= 0 {
                 continue;
             }
-            let Some(img) = self.images.iter().find(|s| s.kitty_id == p.kitty_id) else {
+            let Some(img) = self.images.get(p.kitty_id) else {
                 continue;
             };
             out.push(ImagePlacement {
@@ -810,12 +819,14 @@ impl Graphics {
         placement_id: u32,
         cell_px: (u16, u16),
     ) -> Option<(Arc<ImageData>, u16, u16, i32)> {
-        let p = self.placements.iter().rev().find(|p| {
-            p.virtual_placement
-                && p.kitty_id == kitty_id
-                && (placement_id == 0 || p.placement_id == placement_id)
-        })?;
-        let img = self.images.iter().find(|s| s.kitty_id == kitty_id)?;
+        let p = self
+            .placements
+            .of_image(kitty_id)
+            .filter(|p| {
+                p.virtual_placement && (placement_id == 0 || p.placement_id == placement_id)
+            })
+            .max_by_key(|p| p.seq)?;
+        let img = self.images.get(kitty_id)?;
         let g = p.geometry(cell_px);
         Some((img.data.clone(), g.cols, g.rows, p.z))
     }
@@ -828,7 +839,7 @@ impl Graphics {
     pub(crate) fn image_infos(&self) -> Vec<KittyImageInfo> {
         let mut out: Vec<_> = self
             .images
-            .iter()
+            .values()
             .map(|s| KittyImageInfo {
                 id: s.kitty_id,
                 number: s.number,
@@ -869,6 +880,11 @@ impl Graphics {
             .collect();
         out.sort_by_key(|p| (p.image_id, p.placement_id, p.viewport));
         out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_text(&self) -> (usize, usize) {
+        (self.in_flight(), self.max_payload_text())
     }
 
     #[cfg(test)]

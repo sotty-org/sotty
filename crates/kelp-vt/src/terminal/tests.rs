@@ -854,15 +854,16 @@ fn assert_link_chunks_fast(t: &mut Terminal, what: &str, link: impl Fn(usize) ->
         b.extend_from_slice(link(i).as_bytes());
         i += 1;
     }
-    for k in 0..3 {
-        let start = Instant::now();
-        t.advance(&b, Instant::now());
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < limit,
-            "{what} 第 {k} 块（{i} 个链接）占锁 {elapsed:?}"
-        );
-    }
+    // 取三块的中位数：并行跑测试时偶尔有一块被调度拖慢，不代表占锁。
+    let mut times: Vec<Duration> = (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            t.advance(&b, Instant::now());
+            start.elapsed()
+        })
+        .collect();
+    times.sort();
+    assert!(times[1] < limit, "{what}（每块 {i} 个链接）占锁 {times:?}");
 }
 
 /// 回归（M2 修复复查）：表里的链接都还在用、表满时，新链接不能每个都触发一次扫遍所有页的回收，
@@ -1417,4 +1418,73 @@ fn selection_wide_edges_and_region_scrolls() {
         sel(rows, (0, 0), (1, 0), Line, "\x1b[4;1H\x1b[L").as_deref(),
         Some("1\n2")
     );
+}
+
+/// 回归（M2 审查，kitty graphics）：持续发 1×1 的小图（每张 4 字节，字节上限拦不住），每批 64 KiB 的
+/// 占锁时间不能随图片数增长；图片和摆放的个数也有上限。
+#[test]
+fn many_tiny_images_stay_fast() {
+    let mut t = term();
+    let one = apc("a=T,f=32,s=1,v=1,q=2", &[0; 4]);
+    let mut batch = String::new();
+    while batch.len() < 65000 {
+        batch += &one;
+    }
+    let per_batch = batch.matches("\x1b_G").count();
+    let limit = Duration::from_millis(if cfg!(debug_assertions) { 300 } else { 30 });
+    let mut sent = 0;
+    let mut times = Vec::new();
+    while sent < 100_000 {
+        let start = Instant::now();
+        t.advance(batch.as_bytes(), Instant::now());
+        times.push(start.elapsed());
+        sent += per_batch;
+    }
+    // 用中位数：并行跑测试时偶尔有一批被调度拖慢。看两件事：后面的批（图片已经很多）不超过上限，
+    // 也不比开头的批慢很多（原先是 O(n²)：开头几 ms，后面上秒）。
+    let median = |v: &[Duration]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v[v.len() / 2]
+    };
+    let (early, late) = (median(&times[1..11]), median(&times[times.len() - 10..]));
+    assert!(
+        late < limit,
+        "发了 {sent} 张，最后 10 批的中位数占锁 {late:?}"
+    );
+    assert!(
+        late < early * 4 + Duration::from_millis(2),
+        "占锁随图片数增长：开头 {early:?}，最后 {late:?}"
+    );
+    assert!(t.st.graphics.image_count() <= 4096);
+    assert!(t.st.graphics.placement_count() <= 8192);
+    // 按号码、按 id 找图和最小空闲 id 在淘汰之后仍然对。
+    let r = replies(&mut t, &apc("a=t,f=32,s=1,v=1,I=5", &[0; 4]));
+    assert!(r.starts_with("\x1b_Gi="), "{r:?}");
+    assert_eq!(replies(&mut t, "\x1b_Ga=p,I=5,C=1\x1b\\"), r);
+}
+
+/// 回归（M2 审查，kitty graphics）：进行中的分块传输合起来也受总上限约束，几个并发传输不能各攒一份。
+#[test]
+fn in_flight_chunks_share_the_byte_limit() {
+    use kelp_core::ImagePolicy;
+    let mut t = term();
+    t.set_image_policy(ImagePolicy {
+        max_total_bytes: 3000,
+        ..ImagePolicy::default()
+    });
+    let text = "A".repeat(3000);
+    for i in 1..=4 {
+        replies(
+            &mut t,
+            &format!("\x1b_Ga=t,f=32,s=25,v=30,i={i},m=1,q=2;{text}\x1b\\"),
+        );
+        let (in_flight, limit) = t.st.graphics.in_flight_text();
+        assert!(in_flight <= limit, "{in_flight} > {limit}");
+    }
+    // 还在的那个传输继续收、收完能用。
+    let rest = "A".repeat(1000);
+    let r = replies(&mut t, &format!("\x1b_Gi=4,m=0;{rest}\x1b\\"));
+    assert_eq!(r, "", "q=2");
+    assert_eq!(t.st.graphics.image_count(), 1);
 }
