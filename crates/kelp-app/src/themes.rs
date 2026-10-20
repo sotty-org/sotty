@@ -291,6 +291,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn imported_itermcolors_themes_load_cleanly() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../kelp-import/tests/fixtures/itermcolors");
+        let xdg = tempfile::tempdir().unwrap();
+        let env = kelp_import::cli::Env {
+            home: None,
+            xdg_config_home: Some(xdg.path().as_os_str().to_owned()),
+        };
+        for file in ["Harbor Dusk", "Tidepool", "Daybreak"] {
+            let path = fixtures.join(format!("{file}.itermcolors"));
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let args = ["itermcolors", path.to_str().unwrap(), "--write"];
+            let code = kelp_import::cli::run(&args, &env, &mut out, &mut err);
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        }
+        let builtins = kelp_render::theme::builtin_themes();
+        for name in ["Harbor Dusk", "Tidepool", "Daybreak Light", "Daybreak Dark"] {
+            let r = resolve(
+                &fixed(name),
+                Appearance::Dark,
+                &toml::Table::new(),
+                Some(&xdg.path().join("kelp/themes")),
+                builtins,
+            );
+            assert!(r.problems.is_empty(), "{name}: {:?}", r.problems);
+            assert_eq!(r.theme.name, name);
+        }
+    }
+
     /// 真正的自带主题：每一个都能按名字（也能按不带重音的写法）找到，解析时没有问题。
     #[test]
     fn every_builtin_theme_resolves_by_name() {

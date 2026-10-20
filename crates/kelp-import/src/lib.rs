@@ -1,6 +1,6 @@
 //! `kelp import`：把别的终端的配置一次性转成 Kelp 的（`docs/design/kelp-shell.md` §9.3）。
 //!
-//! - [`otty`]、[`ghostty`]：纯函数，输入文件内容，输出 [`Import`]（配置片段、主题文件、报告）；
+//! - [`otty`]、[`ghostty`]、[`itermcolors`]：纯函数，输入文件内容，输出 [`Import`]（配置片段、主题文件、报告）；
 //! - [`write`]：按 [`Import`] 写文件，不覆盖任何已有的文件；
 //! - [`cli`]：`kelp import …` 的参数和流程，`kelp` 命令只把参数交过来。
 //!
@@ -11,8 +11,10 @@ pub mod cli;
 mod color;
 mod common;
 pub mod ghostty;
+pub mod itermcolors;
 mod lenient;
 pub mod otty;
+mod plist;
 mod report;
 mod toml_out;
 pub mod write;

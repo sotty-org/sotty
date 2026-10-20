@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::ghostty::{self, GhosttyFile, Lookup};
+use crate::itermcolors;
 use crate::otty::{self, OttyTheme};
 use crate::report::clean;
 use crate::write::{self, Placed};
@@ -25,6 +26,8 @@ Usage:
   kelp import ghostty [<path>] [--write]
       Convert Ghostty's settings (default: the config files Ghostty reads) and the themes
       they use from ~/.config/ghostty/themes.
+  kelp import itermcolors <path> [--write]
+      Convert an iTerm2 color preset (.itermcolors) to a Kelp theme.
   Without --write, prints the result and writes nothing.
 ";
 
@@ -109,11 +112,7 @@ fn run_inner(
     let import = match format {
         "otty" => otty_import(path, env)?,
         "ghostty" => ghostty_import(path, env, &mut read_from)?,
-        "itermcolors" => {
-            return Err(Failure::Usage(format!(
-                "importing from {format} is not available yet"
-            )));
-        }
+        "itermcolors" => itermcolors_import(path)?,
         other => {
             return Err(Failure::Usage(format!(
                 "unknown format {}",
@@ -297,6 +296,39 @@ fn label(path: &Path, home: Option<&Path>) -> String {
     }
 }
 
+/// `kelp import itermcolors PATH`：只导入主题。
+fn itermcolors_import(path: Option<PathBuf>) -> Result<Import, Failure> {
+    let path =
+        path.ok_or_else(|| Failure::Usage("give the path to the .itermcolors file".into()))?;
+    let shown = shown(&path);
+    let meta = fs::metadata(&path).map_err(|e| Failure::Io(format!("cannot read {shown}: {e}")))?;
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(Failure::Io(format!(
+            "{shown} is too large to be a color preset"
+        )));
+    }
+    let bytes = fs::read(&path).map_err(|e| Failure::Io(format!("cannot read {shown}: {e}")))?;
+    if bytes.starts_with(b"bplist") {
+        return Err(Failure::Io(format!(
+            "{shown} is a binary plist; convert it first with: plutil -convert xml1 -o converted.itermcolors <file>"
+        )));
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|_| Failure::Io(format!("{shown} is not UTF-8 text")))?;
+    Ok(itermcolors::convert(&file_name(&path), &text))
+}
+
+/// 只导入主题时，怎么在配置里用：一个主题写名字，两个（浅色、深色）写成跟随系统。
+fn use_with(stems: &[String]) -> Option<String> {
+    match stems {
+        [one] => Some(format!("theme = \"{one}\"")),
+        [light, dark] => Some(format!(
+            "theme = {{ light = \"{light}\", dark = \"{dark}\" }}"
+        )),
+        _ => None,
+    }
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -342,15 +374,14 @@ fn preview(import: &Import, dir: &Path, out: &mut dyn Write, err: &mut dyn Write
             }
         }
         None => {
-            // 只导入一个主题：stdout 是主题文件本身。
+            // 只导入主题：stdout 是主题文件本身。
             for (t, stem) in import.themes.iter().zip(&stems) {
                 let _ = write!(out, "{}", t.text);
                 let path = dir.join("themes").join(format!("{stem}.toml"));
-                let _ = writeln!(
-                    err,
-                    "Theme to write: {}\nUse it with: theme = \"{stem}\"",
-                    shown(&path)
-                );
+                let _ = writeln!(err, "Theme to write: {}", shown(&path));
+            }
+            if let Some(hint) = use_with(&stems) {
+                let _ = writeln!(err, "Use it with: {hint}");
             }
         }
     }
@@ -379,10 +410,10 @@ fn write_out(import: &Import, dir: &Path, out: &mut dyn Write, err: &mut dyn Wri
             );
         }
     }
-    if import.settings.is_none() {
-        for stem in &w.stems {
-            let _ = writeln!(err, "Use it with: theme = \"{stem}\"");
-        }
+    if import.settings.is_none()
+        && let Some(hint) = use_with(&w.stems)
+    {
+        let _ = writeln!(err, "Use it with: {hint}");
     }
     if let Some(Placed::Wrote(p) | Placed::Reused(p)) = &w.config
         && p.file_name().is_some_and(|n| n != "config.toml")

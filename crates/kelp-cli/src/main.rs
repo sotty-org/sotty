@@ -28,6 +28,7 @@ Usage:
   kelp session list [--json]                              List Kelp's panes
   kelp import otty [<path>] [--write]                     Convert Otty's settings to Kelp's
   kelp import ghostty [<path>] [--write]                  Convert Ghostty's settings to Kelp's
+  kelp import itermcolors <path> [--write]                Convert an iTerm2 color preset to a Kelp theme
   kelp --version
 ";
 

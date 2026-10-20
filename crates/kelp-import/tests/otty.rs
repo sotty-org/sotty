@@ -284,7 +284,6 @@ fn errors_and_usage() {
     for args in [
         &[][..],
         &["foo"][..],
-        &["itermcolors"][..],
         &["otty", "--force"][..],
         &["otty", "a", "b"][..],
     ] {

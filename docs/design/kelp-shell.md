@@ -377,6 +377,9 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - `cargo run -q -p kelp-cli -- import ghostty`：stderr 开头的 `Read …` 列出读了哪些文件，应该和 Ghostty 实际读的一致（XDG 的 `config`、`config.ghostty`，Application Support 下的，再是 `config-file` 引用的）；什么也不写。
    - 写文件时注意：Ghostty 的配置目录也看 `XDG_CONFIG_HOME`，直接把它指到空的临时目录会读不到 XDG 下的 Ghostty 配置。先拷一份：`T=$(mktemp -d); cp -R ~/.config/ghostty "$T/ghostty"; XDG_CONFIG_HOME=$T cargo run -q -p kelp-cli -- import ghostty --write`，看 `$T/kelp/` 下写出的文件。
    - 主题用的是 Ghostty 自带的主题时，报告里应该是 Approximate（Kelp 有同名主题）或 Not imported，不会读 Ghostty.app 里的主题库。
+14. `kelp import itermcolors`（§9.3）：自动测试只用 fixture，下面两步需要人眼看。
+   - 找一个 `Color Space` 是 P3 的预设（iTerm2-Color-Schemes 里有几百个），`XDG_CONFIG_HOME=$(mktemp -d) cargo run -q -p kelp-cli -- import itermcolors <文件> --write`，用写出的主题启动 Kelp，和 iTerm2 里同一个预设并排比较，颜色应该看不出差别（超出 sRGB 的几种颜色在广色域屏幕上 iTerm2 会更艳）。
+   - 装了 iTerm2 的话：把一个没写 `Color Space` 的预设导入 iTerm2，和 Kelp 按 sRGB 读出来的比较，确认【待验证】的那一条。
 
 ## 8. 主题系统
 
@@ -604,7 +607,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 ```
 kelp import otty [PATH] [--write]
 kelp import ghostty [PATH] [--write]
-kelp import itermcolors PATH [--write]    （之后做）
+kelp import itermcolors PATH [--write]
 ```
 - 格式必须写明，不做探测：Otty 和 Ghostty 的主配置写法相同，看内容分不清；Otty 的主配置也叫 `config.toml`，看扩展名也分不清。
 - 省略 PATH 时，Otty 读 `~/.config/otty/config.toml`（theming §9.4 观察到的位置；Otty 是否认 `XDG_CONFIG_HOME` 没查到，不猜）。PATH 是 `.ottytheme` 文件时只导入这一个主题。
@@ -650,6 +653,26 @@ kelp import itermcolors PATH [--write]    （之后做）
   - 值为空表示 Ghostty 的默认值，不导入；其他键（`keybind`、`background-opacity`、`window-padding-*`、`cursor-style`、`font-style*`……）列进报告。
 - stderr 先列出读了哪些文件（`Read ~/.config/ghostty/config`……），再是报告。
 
+**`.itermcolors` 的映射**（kelp-f1 2026-10-20：引入 plist 之前先看依赖；色彩空间的转换矩阵写明出处，转不了的标 Approximate）
+- **不用 plist crate，自己写最小的 XML plist 解析**（`kelp_import::plist`）。【实测】`cargo add plist`（1.10.2）以后 `cargo tree -p kelp-cli -e normal` 多出 12 个 crate：plist、quick-xml、time、time-core、deranged、powerfmt、num-conv、base64、indexmap、hashbrown、equivalent，以及 normal 依赖里的 serde。`.itermcolors` 只用到 dict、key、real、integer、string，自己写三百来行（不含测试），`kelp` 的冷启动和体积都不受影响。输入当不可信数据：
+  - 不处理 DTD：`<!DOCTYPE>` 整个跳过，带内部子集的直接拒绝；
+  - 只认 5 个预定义实体和数字字符引用，不做任何展开；
+  - 嵌套最多 16 层，元素最多 2 万个，文件最大 1 MiB。
+  - 二进制 plist（`bplist` 开头）不读，提示先用 `plutil -convert xml1` 转换。
+- 只导入主题，不写配置；主题名取文件名。
+- 键：`Background Color`、`Foreground Color`、`Ansi 0–15 Color` 必填；`Cursor Color`、`Cursor Text Color`、`Selection Color`、`Selected Text Color` → `cursor`、`cursor_text`、`selection_background`、`selection_foreground`。其他（`Bold Color`、`Link Color`、`Cursor Guide Color`、`Badge Color`、`Tab Color`……）合成一行列进报告。半透明的颜色去掉透明度，算"近似"。
+- 【事实】GitHub 上的 `.itermcolors` 里，`Color Space` 的写法有 `sRGB`（约 1.2 万个文件）、`Calibrated`（约 2400 个）、`P3`（约 480 个），没有 `Device`；iTerm2 Python API 的文档也只列了 `sRGB` 和 `Calibrated`。
+- 【实测】macOS 27.0.1 上 `NSColor(displayP3Red:…)`、`NSColor(calibratedRed:…)` 转 `.sRGB` 的结果：
+  - P3 在 sRGB 范围内的颜色会换算，超出的按通道截断；
+  - Calibrated 就是 Generic RGB，γ ≈ 1.8，和 sRGB 明显不同（0.5 灰 → 0.5723）。
+  - Device 原样不变。
+- 转换的做法：先解码成线性值（P3 用 sRGB 曲线，Generic RGB 用 γ = 1.80078125），乘矩阵，按通道截断，再编码成 sRGB。超出 sRGB 的颜色算"近似"。
+  - 矩阵的出处：用 macOS 自带的 `/System/Library/ColorSync/Profiles/` 里 `Display P3.icc`、`Generic RGB Profile.icc`、`sRGB Profile.icc` 的 rXYZ、gXYZ、bXYZ 标签算出 `inv(sRGB) × 源`，γ 取 Generic RGB 的 `rTRC`。
+  - 和 AppKit 的实测结果相差不到 2e-4，换成 8 位全部一致（单元测试 `conversions_match_appkit`）。P3 的矩阵和 iTerm2-Color-Schemes `tools/gen.py`（MIT，86a776d）里的相差不到 3e-4，那边的 Calibrated 不做换算。
+- 没写 `Color Space` 时按 sRGB 读，和 iTerm2-Color-Schemes 的 `gen.py` 一样，报告里算"近似"。【待验证】iTerm2 自己怎么解释没写这个键的旧文件（iTerm2 是 GPL，不看它的代码）。不认识的写法同样按 sRGB 读，算"近似"。
+- 【事实】iTerm2 "浅色、深色模式分开设置"的预设里，每个键有三份：不带后缀、`(Light)`、`(Dark)`（iTerm2-Color-Schemes 的 Heeler 就是这样，不带后缀的和 `(Dark)` 相同）。`(Light)`、`(Dark)` 两套不同时导入成两个主题 `<名字> Light`、`<名字> Dark`，提示 `theme = { light, dark }`；两套相同时只导入一个。
+- 主题文件不写明暗，按背景亮度猜，算"近似"。和 Kelp 自带主题重名时加 ` iTerm2`。
+
 **输出**
 - 不加 `--write` 时**一个文件都不写**：stdout 打印生成的 `config.toml` 片段，stderr 打印报告和要写的主题文件清单。
 - 加 `--write`：主题写进 `<配置目录>/themes/`；配置文件不存在时写 `config.toml`，存在时写 `config.imported.toml`，让用户自己合并（theming §9.5 第 1 条）。配置目录和 `config::default_path` 的取法一样。
@@ -660,7 +683,6 @@ kelp import itermcolors PATH [--write]    （之后做）
 - 直接写 `config.toml`（文件不存在时）：先在同一目录写临时文件（`create_new`，写完 `sync_all`），再 `renamex_np(tmp, config, RENAME_EXCL)`，目标已存在时失败、不覆盖。【事实】`man 2 renamex_np`：`RENAME_EXCL` 要文件系统支持，不支持时返回错误，这时退回 `link(tmp, config)` 再删临时文件，`link` 在目标已存在时同样失败。这样热重载也不会读到写了一半的文件。
 - 主题文件换了名字时，生成的配置按新名字引用，报告里写明。预览时按同样的规则只读地算出名字。
 - 写到一半失败：已经写好的文件不删，报告列出哪些写成了、哪些失败了，退出码 1。
-- `.itermcolors`：用 `plist` crate 读（MIT，接入时先跑 `cargo deny` 查），只导入主题。`Color Space` 是 P3 或 Calibrated 时要转换色彩空间，theming §9.1 记为待验证，做到这一步时先实测。
 
 ### 9.4 实现顺序
 
