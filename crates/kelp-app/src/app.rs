@@ -28,6 +28,7 @@ use kelp_render::{FontConfig, FrameOutcome, GpuContext, RenderConfig, Renderer, 
 use crate::commands::{self, Action, Platform};
 use crate::keymap;
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
+use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem};
 use crate::tabs::{TabId, TabList};
 
@@ -102,6 +103,9 @@ struct WindowState {
     tab_bar: Option<(TabBarModel, f32)>,
     /// 指针在 tab 栏上的位置（悬停的 tab、关闭按钮或加号）。
     tab_hover: Option<Hit>,
+    /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
+    status_ui: UiList,
+    status: Option<(Option<String>, Rect)>,
 }
 
 pub struct App {
@@ -170,6 +174,7 @@ impl App {
         )?;
         let grid = renderer.grid_size_for(grid_rect(renderer.window_rect()));
         let tab_ui = UiList::new(renderer.text_measurer());
+        let status_ui = UiList::new(renderer.text_measurer());
         window.set_visible(true);
 
         info!(
@@ -188,6 +193,8 @@ impl App {
             tab_ui,
             tab_bar: None,
             tab_hover: None,
+            status_ui,
+            status: None,
         });
         Ok(())
     }
@@ -489,11 +496,24 @@ impl App {
         }
 
         let mut pane = self.tabs.active().and_then(|id| self.panes.get_mut(&id));
+        // 悬停在链接上时，左下角显示它真实指向哪里（显示的文字可能是假的）。
+        let status_text = pane
+            .as_deref()
+            .and_then(|p| p.hovered_link.as_ref())
+            .map(|link| display_uri(&link.uri, 300));
+        let status = (status_text, window_rect);
+        if w.status.as_ref() != Some(&status) {
+            status::build(&mut w.status_ui, status.0.as_deref(), window_rect);
+            w.status = Some(status);
+        }
+
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
         if let Some(pane) = pane.as_deref_mut() {
             pane.draw(&mut frame, grid_rect(window_rect));
         }
+        // 画在网格之上。
+        frame.ui(&mut w.status_ui);
         let outcome = frame.present();
         if let FrameOutcome::Skipped(reason) = outcome {
             debug!("frame skipped: {reason:?}");
@@ -969,11 +989,12 @@ fn cell_at(
 /// https，实际指向 `file:///…/X.app`），所以只按真实 URI 判断。
 #[derive(Debug, PartialEq, Eq)]
 enum LinkAction {
-    /// http、https：直接交给浏览器。
+    /// 不带 userinfo 的 http、https：直接交给浏览器。
     Open,
     /// 本机的 `file:` URI：只在 Finder 里显示，不打开，免得点一下就运行了 `.app` 或 `.command`。
     Reveal(std::path::PathBuf),
-    /// 其他合法的 scheme：先弹确认框，显示真实 URI。
+    /// 先弹确认框：其他合法的 scheme，或者 `https://github.com@evil.example/` 这种在 host 前面
+    /// 塞了 userinfo、看起来像别的网站的地址。
     Confirm { scheme: String },
     /// 解析不了的 URI，或者别的机器上的 `file:`。
     Refuse,
@@ -994,13 +1015,82 @@ fn link_action(uri: &str) -> LinkAction {
     if !valid {
         return LinkAction::Refuse;
     }
-    match scheme.to_ascii_lowercase().as_str() {
-        "http" | "https" => LinkAction::Open,
+    let scheme = scheme.to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" if authority(rest).is_some_and(|a| a.userinfo.is_none()) => {
+            LinkAction::Open
+        }
+        "http" | "https" if authority(rest).is_none() => LinkAction::Refuse,
         "file" => file_path(rest).map_or(LinkAction::Refuse, LinkAction::Reveal),
-        other => LinkAction::Confirm {
-            scheme: other.to_owned(),
-        },
+        _ => LinkAction::Confirm { scheme },
     }
+}
+
+/// `//` 之后、路径之前的部分。
+#[derive(Debug, PartialEq, Eq)]
+struct Authority<'a> {
+    userinfo: Option<&'a str>,
+    host: &'a str,
+}
+
+fn authority(rest: &str) -> Option<Authority<'_>> {
+    let after = rest.strip_prefix("//")?;
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let auth = &after[..end];
+    // userinfo 和 host 用最后一个 @ 分开（RFC 3986 里 host 不能含 @）。
+    let (userinfo, host) = match auth.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, auth),
+    };
+    (!host.is_empty()).then_some(Authority { userinfo, host })
+}
+
+/// 给人看的 URI：去掉控制字符、bidi 控制符（能把文字倒过来显示）和行、段分隔符，过长截断。
+fn display_uri(uri: &str, max_chars: usize) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || ('\u{202A}'..='\u{202E}').contains(&c)
+            || ('\u{2066}'..='\u{2069}').contains(&c)
+            || matches!(
+                c,
+                '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+            )
+    };
+    let clean: String = uri.chars().filter(|&c| !hidden(c)).collect();
+    if clean.chars().count() > max_chars {
+        let mut cut: String = clean.chars().take(max_chars).collect();
+        cut.push('…');
+        cut
+    } else {
+        clean
+    }
+}
+
+/// 确认框的说明文字：scheme、host 各占一行，然后是完整（清理过的）URI。
+fn confirm_detail(uri: &str, scheme: &str) -> String {
+    let rest = uri.split_once(':').map_or("", |(_, rest)| rest);
+    let mut lines = vec![format!("Scheme: {scheme}")];
+    let auth = authority(rest);
+    if let Some(auth) = &auth {
+        lines.push(format!("Host: {}", display_uri(auth.host, 120)));
+    }
+    lines.push(String::new());
+    lines.push(display_uri(uri, 300));
+    lines.push(String::new());
+    match auth {
+        Some(Authority {
+            userinfo: Some(user),
+            host,
+        }) => lines.push(format!(
+            "The text before \"@\" ({}) is a user name, not the site. This link goes to {}.",
+            display_uri(user, 80),
+            display_uri(host, 120)
+        )),
+        _ => lines.push(format!(
+            "It will be handed to the app registered for \"{scheme}:\" links."
+        )),
+    }
+    lines.join("\n")
 }
 
 /// `file://[localhost]/path` 里的本机路径，百分号编码已解开。别的主机、相对路径、解码失败都返回 None。
@@ -1058,9 +1148,7 @@ fn open_link(uri: &str) {
             #[cfg(target_os = "macos")]
             let confirmed = kelp_platform::confirm(
                 "Open this link?",
-                &format!(
-                    "{uri}\n\nIt will be handed to the app registered for \"{scheme}:\" links."
-                ),
+                &confirm_detail(uri, &scheme),
                 "Open",
                 "Cancel",
             );
@@ -1225,6 +1313,44 @@ mod tests {
             &Key::Named(NamedKey::Tab),
             ModifiersState::SUPER
         ));
+    }
+
+    #[test]
+    fn web_links_with_userinfo_need_confirmation() {
+        assert_eq!(
+            link_action("https://github.com@evil.example/login"),
+            LinkAction::Confirm {
+                scheme: "https".into()
+            }
+        );
+        assert_eq!(
+            authority("//github.com@evil.example/x"),
+            Some(Authority {
+                userinfo: Some("github.com"),
+                host: "evil.example"
+            })
+        );
+        assert_eq!(link_action("https:///nohost"), LinkAction::Refuse);
+        let detail = confirm_detail("https://github.com@evil.example/login", "https");
+        assert!(
+            detail.starts_with("Scheme: https\nHost: evil.example\n"),
+            "{detail}"
+        );
+        assert!(detail.contains("goes to evil.example"), "{detail}");
+    }
+
+    #[test]
+    fn displayed_uri_drops_bidi_and_control_characters() {
+        // U+202E 能把后面的文字倒过来显示，让 "exe.txt" 看起来像 "txt.exe"。
+        let tricky = "https://example.com/\u{202E}gpj.exe\u{2066}\u{2028}\n\u{7}x";
+        assert_eq!(display_uri(tricky, 300), "https://example.com/gpj.exex");
+        let long = format!("https://example.com/{}", "a".repeat(500));
+        let shown = display_uri(&long, 300);
+        assert_eq!(shown.chars().count(), 301);
+        assert!(shown.ends_with('…'));
+        let detail = confirm_detail("mailto:a@b.c\u{202E}", "mailto");
+        assert!(!detail.contains('\u{202E}'));
+        assert!(detail.starts_with("Scheme: mailto\n"), "{detail}");
     }
 
     #[test]
