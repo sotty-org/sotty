@@ -66,7 +66,8 @@ fn decrqm() {
         "\x1b[?2026;1$y"
     );
     assert_eq!(replies(&mut t, "\x1b[?1016$p"), "\x1b[?1016;2$y");
-    assert_eq!(replies(&mut t, "\x1b[?2031h\x1b[?2031$p"), "\x1b[?2031;1$y");
+    // 2031 只记录、通知还没实现，报"不认识"（M1 审查 11）。
+    assert_eq!(replies(&mut t, "\x1b[?2031h\x1b[?2031$p"), "\x1b[?2031;0$y");
     assert_eq!(replies(&mut t, "\x1b[?7$p"), "\x1b[?7;1$y");
     assert_eq!(
         replies(&mut t, "\x1b[?1049h\x1b[?1049$p\x1b[?1049l"),
@@ -663,4 +664,64 @@ fn viewport_stays_on_content_and_jumps_to_prompts() {
     t.scroll_viewport(ViewportScroll::NextPrompt);
     t.scroll_viewport(ViewportScroll::Bottom);
     assert_eq!(top(&mut t), "line9");
+}
+
+#[test]
+fn rep_is_capped_and_batched() {
+    let mut t = term();
+    // 5 行 × 20 列：一次最多重复 100 个。
+    let start = Instant::now();
+    let mut input = Vec::new();
+    for _ in 0..2000 {
+        input.extend_from_slice(b"a\x1b[65535b");
+    }
+    t.advance(&input, Instant::now());
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "REP 不能长时间占锁：{:?}",
+        start.elapsed()
+    );
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    assert!(
+        snap.rows
+            .iter()
+            .all(|r| r.cells.iter().all(|c| c.ch == 'a'))
+    );
+}
+
+#[test]
+fn unimplemented_modes_report_unrecognized() {
+    let mut t = term();
+    assert_eq!(replies(&mut t, "\x1b[?2027h\x1b[?2027$p"), "\x1b[?2027;0$y");
+    assert_eq!(replies(&mut t, "\x1b[?2031h\x1b[?2031$p"), "\x1b[?2031;0$y");
+    assert_eq!(
+        replies(&mut t, "\x1b[?1016h\x1b[?1016$p"),
+        "\x1b[?1016;1$y",
+        "SGR-Pixels 已经实现"
+    );
+}
+
+#[test]
+fn grid_size_is_capped() {
+    let mut t = Terminal::new(TermConfig {
+        size: GridSize {
+            cols: u16::MAX,
+            rows: u16::MAX,
+            cell_width_px: 1,
+            cell_height_px: 1,
+        },
+        ..config()
+    });
+    assert_eq!(
+        replies(&mut t, "\x1b[18t"),
+        format!("\x1b[8;{};{}t", super::MAX_ROWS, super::MAX_COLS)
+    );
+    t.resize(GridSize {
+        cols: 0,
+        rows: 0,
+        cell_width_px: 1,
+        cell_height_px: 1,
+    });
+    assert_eq!(replies(&mut t, "\x1b[18t"), "\x1b[8;1;2t");
 }

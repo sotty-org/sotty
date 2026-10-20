@@ -99,3 +99,23 @@ kelp = "own"
 reason = "kelp 的规则是 Shift 只对字母用 27 写法，其余 Shift 组合照常发字符。libghostty 对哪些标点用 27 写法的规则没找到规律，不硬抄；modifyOtherKeys 2 主要是 tmux 的 extended-keys 在用，影响面很小"
 status = "open"
 found_by = "keys.rs key_matrix_matches_ghostty"
+
+[[divergence]]
+id = "c1-controls"
+sequence = 'a\xc2\x85b（UTF-8 编码的 NEL）、a\x85b（裸 8 位 C1）'
+ghostty = "UTF-8 编码的 C1 忽略；裸 8 位 C1 字节当非法 UTF-8，打印 U+FFFD"
+alacritty = "两种都当 C1 控制字符执行（NEL 换行、IND、RI……）"
+kelp = "ghostty"
+reason = "UTF-8 环境里 C1 控制字符几乎只会来自乱码或注入。vendor 的 vte 打了补丁 P-4（裸 C1 打印 U+FFFD），内核的 execute 不再处理 0x80–0x9F。M1 审查 13"
+status = "decided"
+found_by = "M1 审查；common/mod.rs c1_utf8、c1_raw"
+
+[[divergence]]
+id = "rep-cap"
+sequence = 'a\e[65535b'
+ghostty = "重复 65535 次（批量写入，不设上限）"
+alacritty = ""
+kelp = "own"
+reason = "一次最多重复一屏的格子数（cols × rows）：屏幕内容完全一样，只是少往 scrollback 推几千行相同的行；不设上限时一段 64 KiB 的输入能占锁 2.4 s。M1 审查 8"
+status = "decided"
+found_by = "M1 审查"

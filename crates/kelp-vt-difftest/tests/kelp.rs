@@ -56,6 +56,16 @@ fn resize_cases_match_ghostty() {
             }
         }
     }
-    // M1 只截断不 reflow（M3 做），列数变化的用例先只打印。
+    // M1 只截断不 reflow（M3 做），列数变化的用例先只打印；列数不变的必须一致。
     println!("{failures}");
+    let strict: Vec<&str> = RESIZE_CASES
+        .iter()
+        .filter(|(_, _, sizes, _)| sizes.iter().all(|&(c, _)| c == COLS))
+        .map(|(name, ..)| *name)
+        .filter(|name| failures.contains(&format!("== {name}\n")))
+        .collect();
+    assert!(
+        strict.is_empty(),
+        "列数不变的 resize 用例不一致：{strict:?}"
+    );
 }

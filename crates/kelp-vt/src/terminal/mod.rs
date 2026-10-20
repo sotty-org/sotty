@@ -109,6 +109,15 @@ impl State {
     }
 }
 
+/// 网格尺寸的上限。8K 屏、很小的字号大约是 1900 列；再大没有意义，只会让一页的分配失控
+/// （65535×65535 要约 34 GB）。
+pub const MAX_COLS: u16 = 2048;
+pub const MAX_ROWS: u16 = 1024;
+
+fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(2, MAX_COLS), rows.clamp(1, MAX_ROWS))
+}
+
 fn default_tabs(cols: u16) -> Vec<bool> {
     (0..cols).map(|i| i > 0 && i % 8 == 0).collect()
 }
@@ -125,7 +134,7 @@ pub struct Terminal {
 impl Terminal {
     pub fn new(config: TermConfig) -> Terminal {
         let GridSize { cols, rows, .. } = config.size;
-        let (cols, rows) = (cols.max(2), rows.max(1));
+        let (cols, rows) = clamp_size(cols, rows);
         let mut parser = Parser::new();
         // OSC 52 的 base64 比原文大 4/3，再留一点给前缀。
         parser.set_osc_limit(
@@ -263,21 +272,30 @@ impl TerminalCore for Terminal {
     }
 
     fn resize(&mut self, size: GridSize) {
-        let (cols, rows) = (size.cols.max(2), size.rows.max(1));
+        let (cols, rows) = clamp_size(size.cols, size.rows);
         self.st.cell_px = (size.cell_width_px, size.cell_height_px);
         if (cols, rows) == (self.st.cols, self.st.rows) {
             return;
         }
         let st = &mut self.st;
+        let cols_changed = cols != st.cols;
         for screen in [&mut st.primary, &mut st.alt] {
             let shift = screen.pages.resize(cols, rows, screen.cursor.y);
+            let moved = |y: u16| (y as i32 + shift).clamp(0, rows as i32 - 1) as u16;
             let c = &mut screen.cursor;
-            c.y = (c.y as i32 + shift).clamp(0, rows as i32 - 1) as u16;
+            c.y = moved(c.y);
             c.x = c.x.min(cols - 1);
-            c.pending_wrap = false;
+            // 列数不变时 pending wrap 还成立；列数变了光标已不在行尾（M3 的 reflow 再细化）。
+            if cols_changed {
+                c.pending_wrap = false;
+            }
+            // 保存的光标跟着内容一起平移。
             if let Some(saved) = &mut screen.saved {
+                saved.cursor.y = moved(saved.cursor.y);
                 saved.cursor.x = saved.cursor.x.min(cols - 1);
-                saved.cursor.y = saved.cursor.y.min(rows - 1);
+                if cols_changed {
+                    saved.cursor.pending_wrap = false;
+                }
             }
             screen.scrolled = 0;
             screen.pen_changed();
@@ -286,7 +304,12 @@ impl TerminalCore for Terminal {
         st.rows = rows;
         st.top = 0;
         st.bottom = rows - 1;
-        st.tabs = default_tabs(cols);
+        // tab stop：已有的列保留，新增的列按默认每 8 列一个。
+        let old_cols = st.tabs.len();
+        st.tabs.resize(cols as usize, false);
+        for (i, t) in st.tabs.iter_mut().enumerate().skip(old_cols) {
+            *t = i % 8 == 0;
+        }
         st.viewport_offset = 0;
         st.selection = None;
         st.full_damage = true;

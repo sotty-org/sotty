@@ -271,29 +271,21 @@ impl State {
 
     // ---------------------------------------------------------------- 光标
 
-    /// 有效的上下边界：光标在滚动区内时是滚动区，否则是整屏。
-    fn vertical_bounds(&self) -> (u16, u16) {
-        let y = self.screen().cursor.y;
-        if y >= self.top && y <= self.bottom {
-            (self.top, self.bottom)
-        } else {
-            (0, self.rows - 1)
-        }
-    }
-
+    /// CUU：上移，光标在滚动区顶边或以下时停在顶边，否则停在屏幕顶。
     pub(crate) fn cursor_up(&mut self, n: u16) {
-        let (top, _) = self.vertical_bounds();
+        let top = self.top;
         let c = &mut self.screen_mut().cursor;
-        c.y =
-            c.y.saturating_sub(n.max(1))
-                .max(if c.y >= top { top } else { 0 });
+        let limit = if c.y >= top { top } else { 0 };
+        c.y = c.y.saturating_sub(n.max(1)).max(limit);
         c.pending_wrap = false;
     }
 
+    /// CUD：下移，光标在滚动区底边或以上时停在底边（即使在滚动区上方），否则停在屏幕底。
     pub(crate) fn cursor_down(&mut self, n: u16) {
-        let (_, bottom) = self.vertical_bounds();
+        let (bottom, rows) = (self.bottom, self.rows);
         let c = &mut self.screen_mut().cursor;
-        c.y = c.y.saturating_add(n.max(1)).min(bottom);
+        let limit = if c.y <= bottom { bottom } else { rows - 1 };
+        c.y = c.y.saturating_add(n.max(1)).min(limit);
         c.pending_wrap = false;
     }
 
@@ -352,13 +344,11 @@ impl State {
         c.pending_wrap = false;
     }
 
+    /// BS：左移一格。处于 pending wrap 时也左移（光标此时在最后一列，和 libghostty、xterm 一致）。
     pub(crate) fn backspace(&mut self) {
         let c = &mut self.screen_mut().cursor;
-        if c.pending_wrap {
-            c.pending_wrap = false;
-        } else {
-            c.x = c.x.saturating_sub(1);
-        }
+        c.pending_wrap = false;
+        c.x = c.x.saturating_sub(1);
     }
 
     /// LF / VT / FF：下移一行，到滚动区底部时滚动。LNM 打开时同时回车。
@@ -424,7 +414,8 @@ impl State {
             let screen = self.screen_mut();
             for _ in 0..n {
                 screen.pages.push_row();
-                screen.scrolled += 1;
+                // 超过一屏快照就整份重写，计数饱和即可。
+                screen.scrolled = screen.scrolled.saturating_add(1).min(rows as i32);
                 if !blank.is_blank() {
                     let cols = screen.pages.cols() as usize;
                     screen.row_mut(rows - 1).fill(0, cols, blank);
@@ -665,11 +656,16 @@ impl State {
     }
 
     /// REP：把上一个打印的字符再打 `n` 次。
+    ///
+    /// 一次最多重复一屏的格子数：再多只是把同样的行推进 scrollback，却能让一小段输入
+    /// （`a ESC[65535b` 重复几千次）长时间占着锁（差异清单 rep-cap）。整段交给 `put_str`，
+    /// 走批量写入的快路径。
     pub(crate) fn repeat(&mut self, n: u16) {
         let Some(c) = self.preceding else { return };
-        for _ in 0..n.max(1) {
-            self.put_char(c);
-        }
+        let n = (n.max(1) as usize).min(self.cols as usize * self.rows as usize);
+        let mut buf = String::with_capacity(n * c.len_utf8());
+        buf.extend(std::iter::repeat_n(c, n));
+        self.put_str(&buf);
     }
 
     /// DECALN：整屏填 E，光标回原点，滚动区复位。

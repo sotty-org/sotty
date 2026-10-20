@@ -680,12 +680,10 @@ impl Parser {
 
                 match err.error_len() {
                     Some(len) => {
-                        // Execute C1 escapes or emit replacement character.
-                        if len == 1 && bytes[valid_bytes] <= 0x9F {
-                            performer.execute(bytes[valid_bytes]);
-                        } else {
-                            performer.print('�');
-                        }
+                        // Kelp: a lone 8-bit C1 byte is invalid UTF-8 like any other and
+                        // prints U+FFFD instead of being executed as a C1 control, as
+                        // libghostty does (P-4). Upstream executed bytes <= 0x9F.
+                        performer.print('�');
 
                         // Restart processing after the invalid bytes.
                         //
@@ -1551,17 +1549,13 @@ mod tests {
 
         parser.advance(&mut dispatcher, INPUT);
 
+        // Kelp: lone 8-bit C1 bytes print U+FFFD instead of executing (P-4).
         assert_eq!(dispatcher.dispatched.len(), 11);
         assert_eq!(dispatcher.dispatched[0], Sequence::Execute(0));
         assert_eq!(dispatcher.dispatched[1], Sequence::Execute(31));
-        assert_eq!(dispatcher.dispatched[2], Sequence::Execute(128));
-        assert_eq!(dispatcher.dispatched[3], Sequence::Execute(144));
-        assert_eq!(dispatcher.dispatched[4], Sequence::Execute(152));
-        assert_eq!(dispatcher.dispatched[5], Sequence::Execute(155));
-        assert_eq!(dispatcher.dispatched[6], Sequence::Execute(156));
-        assert_eq!(dispatcher.dispatched[7], Sequence::Execute(157));
-        assert_eq!(dispatcher.dispatched[8], Sequence::Execute(158));
-        assert_eq!(dispatcher.dispatched[9], Sequence::Execute(159));
+        for i in 2..10 {
+            assert_eq!(dispatcher.dispatched[i], Sequence::Print('�'));
+        }
         assert_eq!(dispatcher.dispatched[10], Sequence::Print('a'));
     }
 

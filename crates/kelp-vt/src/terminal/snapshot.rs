@@ -28,7 +28,9 @@ impl Terminal {
         self.seq += 1;
         snap.source = (self.id, self.seq);
 
-        let offset = self.st.viewport_offset;
+        // scrollback 被修剪到 offset 以下时，视口实际停在最顶上。
+        let offset = self.st.viewport_offset.min(self.history());
+        self.st.viewport_offset = offset;
         let full = fresh || self.st.full_damage || offset > 0;
         if full {
             snap.reset(cols, rows);
@@ -129,7 +131,7 @@ impl Terminal {
     }
 
     fn write_meta(&self, snap: &mut RenderSnapshot) {
-        let offset = self.st.viewport_offset;
+        let offset = self.st.viewport_offset.min(self.history());
         let st = &self.st;
         let c = st.screen().cursor;
         let visible_row = c.y as usize + offset;
