@@ -23,6 +23,11 @@ const YELLOW: [u8; 3] = [255, 255, 0];
 const GREEN_BG: Rgb = Rgb::new(0, 160, 0);
 
 fn renderer(images: ImageConfig) -> Renderer {
+    padded_renderer(images, 0.0)
+}
+
+/// `padding` 是逻辑像素；窗口正好是网格加四周的留白
+fn padded_renderer(images: ImageConfig, padding: f32) -> Renderer {
     let cfg = RenderConfig {
         font: FontConfig {
             family: "Menlo".into(),
@@ -30,7 +35,7 @@ fn renderer(images: ImageConfig) -> Renderer {
             language: Some("zh-Hans".into()),
             thicken: false,
         },
-        padding: 0.0,
+        padding,
         glyphs: GlyphConfig {
             sync_budget: Duration::from_secs(5),
             ..Default::default()
@@ -47,7 +52,11 @@ fn renderer(images: ImageConfig) -> Renderer {
     )
     .unwrap();
     let m = r.cell_metrics();
-    r.resize((COLS as u32 * m.cell_w as u32, ROWS as u32 * m.cell_h as u32));
+    let pad = (padding * 2.0).round() as u32 * 2;
+    r.resize((
+        COLS as u32 * m.cell_w as u32 + pad,
+        ROWS as u32 * m.cell_h as u32 + pad,
+    ));
     r
 }
 
@@ -457,7 +466,8 @@ fn visible_images_are_kept_even_over_budget() {
 
 #[test]
 fn shrinking_uses_mipmaps() {
-    // 1 px 黑白棋盘缩小约 20 倍（不取整数倍，采样点不会恰好落在像素交界上）：有 mip 时是均匀的灰；只做线性过滤会取到零散的黑白点
+    // 1 px 黑白棋盘缩小约 20 倍（不取整数倍，采样点不会恰好落在像素交界上）。解码时先盒式缩到
+    // 显示尺寸的 2 倍，采样时再走 mip，两步都不能留下零散的黑白点：有 mip 时是均匀的灰；只做线性过滤会取到零散的黑白点
     let mut r = renderer(ImageConfig::default());
     let m = r.cell_metrics();
     let n = 256u32;
@@ -506,4 +516,143 @@ fn corrupt_png_is_skipped_without_breaking_the_frame() {
     assert_eq!(shot.center(0, 0), rgb(snap.palette.bg));
     assert_eq!(shot.center(0, 3), BLUE);
     assert_eq!(r.image_stats().ready, 1);
+}
+
+/// 审查 #1：比 GPU 纹理单边上限（默认 limits 是 8192）还大的图，解码时缩小，不能让 create_texture panic
+#[test]
+fn images_wider_than_the_texture_limit_are_shrunk() {
+    let mut r = renderer(ImageConfig::default());
+    let m = r.cell_metrics();
+    let wide = image(
+        1,
+        ImageFormat::Rgba,
+        9000,
+        2,
+        [255, 0, 0, 255].repeat(18_000),
+    );
+    let tall = image(
+        2,
+        ImageFormat::Rgba,
+        2,
+        9000,
+        [0, 0, 255, 255].repeat(18_000),
+    );
+    let mut snap = blank();
+    let mut a = place(&wide, m, 0, 0, 2, 1, ImageLayer::AboveText);
+    a.size_px = (9000, 2 * m.cell_h as u32);
+    let mut b = place(&tall, m, 2, 0, 1, 2, ImageLayer::AboveText);
+    b.size_px = (m.cell_w as u32, 9000);
+    snap.images = vec![a, b];
+    let shot = draw(&mut r, &mut PaneView::default(), &mut snap);
+    assert_eq!(r.image_stats().ready, 2, "{:?}", r.image_stats());
+    assert_eq!(shot.center(0, 0), RED);
+    assert_eq!(shot.center(2, 0), BLUE);
+    // 两张都缩到了 8192 以内：底图 + mip 链小于原图的 4/3
+    assert!(r.image_stats().gpu_bytes < 2 * 9000 * 2 * 4 * 4 / 3);
+}
+
+/// 纯蓝 PNG。逐行写，不在内存里拼整张原图（大图测试要量解码的峰值内存）
+fn solid_png(id: u64, w: u32, h: u32) -> Arc<ImageData> {
+    use std::io::Write;
+    let mut data = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut data, w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        let mut stream = writer.stream_writer().unwrap();
+        let row = [0u8, 0, 255].repeat(w as usize);
+        for _ in 0..h {
+            stream.write_all(&row).unwrap();
+        }
+        stream.finish().unwrap();
+    }
+    image(id, ImageFormat::Png, w, h, data)
+}
+
+/// 审查 #2：小文件解出大纹理。按显示尺寸的 2 倍和单张图预算缩小，显存有上限
+#[test]
+fn decoded_textures_respect_display_size_and_budget() {
+    // 摆成 2×1 格：纹理不超过显示尺寸的 2 倍
+    let mut r = renderer(ImageConfig::default());
+    let m = r.cell_metrics();
+    let big = solid_png(1, 3000, 3000);
+    let mut snap = blank();
+    snap.images = vec![place(&big, m, 0, 0, 2, 1, ImageLayer::AboveText)];
+    let shot = draw(&mut r, &mut PaneView::default(), &mut snap);
+    assert_eq!(shot.center(0, 0), BLUE);
+    let side = 2 * 2 * m.cell_h as usize; // 正方形图按较短的一边（高）缩
+    assert!(
+        r.image_stats().gpu_bytes <= side * side * 4 * 4 / 3 + 64,
+        "{:?}",
+        r.image_stats()
+    );
+    // 显示得很大：单张图预算生效
+    let budget = 1 << 20;
+    let mut r = renderer(ImageConfig {
+        max_image_bytes: budget,
+        ..Default::default()
+    });
+    let mut p = place(&big, m, 0, 0, 2, 1, ImageLayer::AboveText);
+    p.size_px = (3000, 3000);
+    snap.images = vec![p];
+    let shot = draw(&mut r, &mut PaneView::default(), &mut snap);
+    assert_eq!(shot.center(0, 0), BLUE);
+    let st = r.image_stats();
+    assert!(st.ready == 1 && st.gpu_bytes <= budget, "{st:?}");
+}
+
+/// 审查 #2 的原始场景：74 KB 的 8000×8000 纯色 PNG，默认配置下纹理不超过单张图预算（64 MB）。
+/// debug 构建解码 6400 万像素要十几秒，所以默认不跑；release 下用来量解码线程的峰值内存：
+/// `cargo test --release -p kelp-render --test image -- --ignored huge`
+#[test]
+#[ignore]
+fn huge_png_stays_within_the_image_budget() {
+    let mut r = renderer(ImageConfig::default());
+    let m = r.cell_metrics();
+    let big = solid_png(1, 8000, 8000);
+    let mut snap = blank();
+    let mut p = place(&big, m, 0, 0, 2, 1, ImageLayer::AboveText);
+    p.size_px = (8000, 8000);
+    snap.images = vec![p];
+    let t = Instant::now();
+    let shot = draw(&mut r, &mut PaneView::default(), &mut snap);
+    eprintln!("8000x8000 PNG: {:?}, {:?}", t.elapsed(), r.image_stats());
+    assert_eq!(shot.center(0, 0), BLUE);
+    assert!(r.image_stats().gpu_bytes <= ImageConfig::default().max_image_bytes);
+}
+
+/// 审查 #4：部分滚出视口的图不能画进 pane 的留白
+#[test]
+fn images_are_clipped_to_the_grid_not_the_padding() {
+    let mut r = padded_renderer(ImageConfig::default(), 6.0);
+    let m = r.cell_metrics();
+    let pad = 12usize;
+    let img = solid_rgba(1, RED);
+    let mut snap = blank();
+    snap.images = vec![
+        // 上半滚出视口
+        place(&img, m, -1, 0, 2, 2, ImageLayer::AboveText),
+        // 下半超出最后一行，左边伸进左侧留白
+        place(&img, m, ROWS as i32 - 1, -1, 3, 2, ImageLayer::AboveText),
+    ];
+    let shot = draw(&mut r, &mut PaneView::default(), &mut snap);
+    let bg = rgb(snap.palette.bg);
+    let (cw, ch) = (m.cell_w as usize, m.cell_h as usize);
+    let grid_bottom = pad + ROWS as usize * ch;
+    // 网格里照常画
+    assert_eq!(shot.px(pad + 1, pad + 1), RED);
+    assert_eq!(shot.px(pad + 1, grid_bottom - 1), RED);
+    // 上、下、左的留白保持背景色
+    for x in [pad + 1, pad + cw] {
+        for y in 0..pad {
+            assert_eq!(shot.px(x, y), bg, "顶部留白 ({x}, {y})");
+        }
+        for y in grid_bottom..grid_bottom + pad {
+            assert_eq!(shot.px(x, y), bg, "底部留白 ({x}, {y})");
+        }
+    }
+    for x in 0..pad {
+        assert_eq!(shot.px(x, grid_bottom - 2), bg, "左侧留白 ({x})");
+    }
 }

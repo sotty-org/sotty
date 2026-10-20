@@ -5,6 +5,8 @@
 //! - 不再出现的图片过 `ttl_frames` 帧释放；所有纹理（含 mipmap）加起来不超过 `max_gpu_bytes`，
 //!   超出时先淘汰最久没画过的。
 //! - 缩小时三线性采样（线性 + mipmap），截图类图片缩小时不发糊、不出摩尔纹。
+//! - 纹理尺寸不信任上游的上限：解码时按 GPU 的纹理单边上限、显示尺寸的 2 倍和单张图的显存预算
+//!   缩小（审查 #1、#2）。
 
 mod decode;
 
@@ -19,15 +21,17 @@ use kelp_core::{ImageData, ImageId, ImagePlacement};
 
 use crate::font::CellMetrics;
 use crate::glyph::Waker;
-use decode::Decoded;
+use decode::{Decoded, Fit};
 
 #[derive(Clone, Debug)]
 pub struct ImageConfig {
     /// 所有图片纹理（含 mipmap）的显存上限
     pub max_gpu_bytes: usize,
+    /// 单张图片纹理（含 mipmap）的上限，原图超出时解码阶段就缩小
+    pub max_image_bytes: usize,
     /// 多少帧没被画过的图片释放纹理（约 2.5 秒 @120 Hz）
     pub ttl_frames: u64,
-    /// 解码时再校验一遍的单边上限，和 `ImagePolicy::max_dimension` 一致
+    /// 原图的单边上限，超出直接拒绝（不去解码）。比 GPU 纹理上限大的图会缩小，不需要和它一致
     pub max_dimension: u32,
 }
 
@@ -35,6 +39,7 @@ impl Default for ImageConfig {
     fn default() -> Self {
         ImageConfig {
             max_gpu_bytes: 256 << 20,
+            max_image_bytes: 64 << 20,
             ttl_frames: 300,
             max_dimension: 10_000,
         }
@@ -111,6 +116,11 @@ pub struct ImageStats {
 enum Entry {
     Pending {
         last_used: u64,
+        /// 交给解码线程的任务号。同一张图可能被提交两次（第一次还没解完就被 TTL 淘汰、
+        /// 又重新出现），只认最后一次：它带着最新的显示尺寸
+        job: u64,
+        /// 原图尺寸，摆放的 `src` 按它换算成 UV（纹理可能被缩小过）
+        size: (u32, u32),
     },
     Ready {
         bind: wgpu::BindGroup,
@@ -126,7 +136,7 @@ enum Entry {
 impl Entry {
     fn last_used(&self) -> u64 {
         match self {
-            Entry::Pending { last_used }
+            Entry::Pending { last_used, .. }
             | Entry::Ready { last_used, .. }
             | Entry::Failed { last_used } => *last_used,
         }
@@ -134,22 +144,26 @@ impl Entry {
 
     fn touch(&mut self, frame: u64) {
         match self {
-            Entry::Pending { last_used }
+            Entry::Pending { last_used, .. }
             | Entry::Ready { last_used, .. }
             | Entry::Failed { last_used } => *last_used = frame,
         }
     }
 }
 
-type Done = (ImageId, Result<Decoded, String>);
+type Job = (Arc<ImageData>, u64, Fit);
+type Done = (ImageId, u64, Result<Decoded, String>);
 
 pub(crate) struct Images {
     cfg: ImageConfig,
     entries: HashMap<ImageId, Entry>,
     gpu_bytes: usize,
     frame: u64,
-    jobs: Option<Sender<Arc<ImageData>>>,
+    jobs: Option<Sender<Job>>,
+    next_job: u64,
     done: Receiver<Done>,
+    /// GPU 的 2D 纹理单边上限（默认 limits 是 8192）
+    max_texture: u32,
     cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     pub layout: wgpu::BindGroupLayout,
@@ -158,7 +172,7 @@ pub(crate) struct Images {
 
 impl Images {
     pub fn new(device: &wgpu::Device, cfg: ImageConfig, waker: Waker) -> Images {
-        let (jobs, job_rx) = mpsc::channel::<Arc<ImageData>>();
+        let (jobs, job_rx) = mpsc::channel::<Job>();
         let (done_tx, done) = mpsc::channel::<Done>();
         let cancelled = Arc::new(AtomicBool::new(false));
         let max_dimension = cfg.max_dimension;
@@ -168,12 +182,12 @@ impl Images {
         let thread = std::thread::Builder::new()
             .name("kelp-image-decode".into())
             .spawn(move || {
-                while let Ok(img) = job_rx.lock().unwrap().recv() {
+                while let Ok((img, job, fit)) = job_rx.lock().unwrap().recv() {
                     if c.load(Ordering::Acquire) {
                         continue;
                     }
-                    let out = decode::decode(&img, max_dimension);
-                    if done_tx.send((img.id, out)).is_err() {
+                    let out = decode::decode(&img, max_dimension, fit);
+                    if done_tx.send((img.id, job, out)).is_err() {
                         break;
                     }
                     waker();
@@ -216,7 +230,9 @@ impl Images {
             gpu_bytes: 0,
             frame: 0,
             jobs: Some(jobs),
+            next_job: 0,
             done,
+            max_texture: device.limits().max_texture_dimension_2d,
             cancelled,
             thread: Some(thread),
             layout,
@@ -227,11 +243,20 @@ impl Images {
     /// 每帧开始时调用：把解码好的图片建成纹理
     pub fn begin_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.frame += 1;
-        while let Ok((id, out)) = self.done.try_recv() {
-            // 期间被淘汰了（不再出现），就不要了
-            let Some(last_used) = self.entries.get(&id).map(Entry::last_used) else {
+        while let Ok((id, job, out)) = self.done.try_recv() {
+            // 只接收条目还在等的那一次解码。期间被淘汰了（不再出现）、已经就绪、或者已经被更新的一次提交
+            // 取代，就丢掉这个结果；否则同一张图的两个结果都会建纹理，显存记两遍（审查 #3）
+            let Some(&Entry::Pending {
+                last_used,
+                job: want,
+                size,
+            }) = self.entries.get(&id)
+            else {
                 continue;
             };
+            if job != want {
+                continue;
+            }
             let entry = match out {
                 Ok(d) => {
                     let bytes = d.gpu_bytes();
@@ -239,7 +264,7 @@ impl Images {
                     self.gpu_bytes += bytes;
                     Entry::Ready {
                         bind,
-                        size: (d.width, d.height),
+                        size,
                         bytes,
                         last_used,
                     }
@@ -250,6 +275,23 @@ impl Images {
                 }
             };
             self.entries.insert(id, entry);
+        }
+    }
+
+    /// 解码时底图最多多大：GPU 纹理上限、显示尺寸的 2 倍（给之后更大的摆放留余量）、
+    /// 单张图的显存预算（底图加 mip 链约为底图的 4/3）
+    fn fit(&self, size_px: (u32, u32)) -> Fit {
+        let side = |display: u32| {
+            if display == 0 {
+                self.max_texture
+            } else {
+                display.saturating_mul(2).min(self.max_texture)
+            }
+        };
+        Fit {
+            max_w: side(size_px.0),
+            max_h: side(size_px.1),
+            max_pixels: (self.cfg.max_image_bytes as u64 * 3 / 16).max(1),
         }
     }
 
@@ -310,8 +352,12 @@ impl Images {
     }
 
     /// 这一帧要画这张图：返回纹理和原图尺寸；还没就绪（或者解码失败）时返回 None，
-    /// 第一次见到时交给解码线程
-    pub fn lookup(&mut self, img: &Arc<ImageData>) -> Option<(wgpu::BindGroup, (u32, u32))> {
+    /// 第一次见到时交给解码线程。`size_px` 是这次摆放的显示尺寸，决定解码时缩到多大
+    pub fn lookup(
+        &mut self,
+        img: &Arc<ImageData>,
+        size_px: (u32, u32),
+    ) -> Option<(wgpu::BindGroup, (u32, u32))> {
         let frame = self.frame;
         match self.entries.get_mut(&img.id) {
             Some(e) => {
@@ -322,11 +368,19 @@ impl Images {
                 }
             }
             None => {
+                self.next_job += 1;
+                let job = self.next_job;
                 if let Some(jobs) = &self.jobs {
-                    let _ = jobs.send(img.clone());
+                    let _ = jobs.send((img.clone(), job, self.fit(size_px)));
                 }
-                self.entries
-                    .insert(img.id, Entry::Pending { last_used: frame });
+                self.entries.insert(
+                    img.id,
+                    Entry::Pending {
+                        last_used: frame,
+                        job,
+                        size: (img.width, img.height),
+                    },
+                );
                 None
             }
         }
@@ -433,5 +487,62 @@ impl Drop for Images {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    use kelp_core::ImageFormat;
+
+    use super::*;
+    use crate::gpu::GpuContext;
+
+    /// 审查 #3：一张图还在解码时就过了 TTL，再次出现时又提交了一次。两次结果先后回来，
+    /// 只能建一个纹理，显存只记一次
+    #[test]
+    fn superseded_decode_results_are_dropped() {
+        let ctx = GpuContext::new().unwrap();
+        let done = Arc::new(AtomicUsize::new(0));
+        let counter = done.clone();
+        let mut images = Images::new(
+            &ctx.device,
+            ImageConfig {
+                ttl_frames: 1,
+                ..Default::default()
+            },
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let img = Arc::new(ImageData {
+            id: ImageId(7),
+            format: ImageFormat::Rgba,
+            width: 4,
+            height: 4,
+            data: Arc::from([255u8; 64].as_slice()),
+        });
+        // 第一次提交。这里不调 begin_frame，模拟结果还没来得及排空
+        images.frame += 1;
+        assert!(images.lookup(&img, (4, 4)).is_none());
+        images.end_frame();
+        // 不再出现，过了 TTL：条目被删
+        images.frame += 5;
+        images.end_frame();
+        assert_eq!(images.stats().cached, 0);
+        // 又出现：第二次提交
+        assert!(images.lookup(&img, (4, 4)).is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while done.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < deadline, "解码线程 5 秒内没完成");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // 两个结果一起排空
+        images.begin_frame(&ctx.device, &ctx.queue);
+        let st = images.stats();
+        assert_eq!(st.ready, 1, "{st:?}");
+        assert_eq!(st.gpu_bytes, (16 + 4 + 1) * 4, "{st:?}");
     }
 }

@@ -141,6 +141,8 @@ enum Draw {
         scissor: [u32; 4],
         /// 按 `ImageLayer` 分三层：(纹理, 在本帧图片实例缓冲里的下标)
         images: [Vec<(wgpu::BindGroup, u32)>; 3],
+        /// 图片只画在网格的格子区域里，不进 padding（审查 #4）
+        image_scissor: [u32; 4],
     },
     Ui {
         buffer: wgpu::Buffer,
@@ -754,7 +756,7 @@ impl Frame<'_> {
         let mut images: [Vec<(wgpu::BindGroup, u32)>; 3] = Default::default();
         let metrics = r.cell_metrics();
         for p in &snap.images {
-            let Some((bind, size)) = r.images.lookup(&p.image) else {
+            let Some((bind, size)) = r.images.lookup(&p.image, p.size_px) else {
                 continue;
             };
             if let Some(inst) = ImageInstance::place(p, size, origin, metrics) {
@@ -762,11 +764,23 @@ impl Frame<'_> {
                 self.image_instances.push(inst);
             }
         }
+        let image_scissor = {
+            let gx1 = origin[0] + snap.cols as f32 * metrics.cell_w as f32;
+            let gy1 = origin[1] + snap.rows_count as f32 * metrics.cell_h as f32;
+            let (ix0, iy0) = (
+                clamp(origin[0], tw).max(scissor[0]),
+                clamp(origin[1], th).max(scissor[1]),
+            );
+            let ix1 = clamp(gx1, tw).min(scissor[0] + scissor[2]);
+            let iy1 = clamp(gy1, th).min(scissor[1] + scissor[3]);
+            [ix0, iy0, ix1.saturating_sub(ix0), iy1.saturating_sub(iy0)]
+        };
         if let Some(grid) = pane.draw_info() {
             self.draws.push(Draw::Grid {
                 grid,
                 scissor,
                 images,
+                image_scissor,
             });
         }
         self.stats = stats;
@@ -949,11 +963,11 @@ impl Frame<'_> {
                         grid,
                         scissor,
                         images,
+                        image_scissor: is,
                     } => {
                         if scissor[2] == 0 || scissor[3] == 0 {
                             continue;
                         }
-                        pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
                         // 图片 → 背景 → 图片 → 文字 → 图片 → 浮层（光标），按 ImageLayer 插在网格各段之间
                         let draw_images =
                             |pass: &mut wgpu::RenderPass<'_>, layer: &[(wgpu::BindGroup, u32)]| {
@@ -961,6 +975,10 @@ impl Frame<'_> {
                                 else {
                                     return;
                                 };
+                                if is[2] == 0 || is[3] == 0 {
+                                    return;
+                                }
+                                pass.set_scissor_rect(is[0], is[1], is[2], is[3]);
                                 pass.set_pipeline(&r.image_pipeline);
                                 pass.set_vertex_buffer(0, buf.slice(..));
                                 for (bind, i) in layer {
@@ -970,6 +988,9 @@ impl Frame<'_> {
                             };
                         let draw_grid =
                             |pass: &mut wgpu::RenderPass<'_>, ranges: &[std::ops::Range<u32>]| {
+                                pass.set_scissor_rect(
+                                    scissor[0], scissor[1], scissor[2], scissor[3],
+                                );
                                 pass.set_pipeline(&r.pipeline);
                                 pass.set_bind_group(1, &grid.rows, &[]);
                                 pass.set_vertex_buffer(0, grid.buffer.slice(..));
