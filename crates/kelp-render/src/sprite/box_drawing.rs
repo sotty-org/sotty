@@ -419,6 +419,26 @@ fn arc(c: &mut Canvas, m: &Metrics, corner: Corner) {
     if let Some(p) = pb.finish() {
         c.stroke_path(&p, t, LineCap::Butt);
     }
+    // Kelp: 抗锯齿描边在格子边缘只有约 223，外面还有一圈约 32 的虚边，和 ─ │ 的实心 255 接不严。
+    // 把圆角接触的两条边缘线改成和直线完全一样：线宽范围内 255，范围外清零。
+    let (cw, ch) = (m.cell_w as i32, m.cell_h as i32);
+    let (vl, ht) = (
+        (m.cell_w.saturating_sub(thick) / 2) as i32,
+        (m.cell_h.saturating_sub(thick) / 2) as i32,
+    );
+    let ti = thick as i32;
+    let (up, left) = match corner {
+        Corner::Tl => (true, true),
+        Corner::Tr => (true, false),
+        Corner::Bl => (false, true),
+        Corner::Br => (false, false),
+    };
+    let y = if up { 0 } else { ch - 1 };
+    c.fill_box(0, y, cw, y + 1, 0);
+    c.fill_box(vl, y, vl + ti, y + 1, 255);
+    let x = if left { 0 } else { cw - 1 };
+    c.fill_box(x, 0, x + 1, ch, 0);
+    c.fill_box(x, ht, x + 1, ht + ti, 255);
 }
 
 /// 水平虚线：平铺时虚线和间隔都均匀，左右各留半个间隔

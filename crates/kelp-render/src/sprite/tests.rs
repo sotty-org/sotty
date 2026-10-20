@@ -218,3 +218,27 @@ fn tiny_cells_do_not_panic() {
         draw_special(Special::Placeholder, 1, &m);
     }
 }
+
+/// 复查 #7：圆角在格子边缘的像素要和 ─ │ 完全一样（不是 223，也没有外面的虚边）
+#[test]
+fn arc_edges_match_straight_lines_exactly() {
+    let (w, h, hline) = cell('─');
+    let (_, _, vline) = cell('│');
+    // (字符, 上边或下边, 左边或右边)
+    for (c, top, left) in [
+        ('╯', true, true),
+        ('╰', true, false),
+        ('╮', false, true),
+        ('╭', false, false),
+    ] {
+        let (_, _, g) = cell(c);
+        let y = if top { 0 } else { h - 1 };
+        let x = if left { 0 } else { w - 1 };
+        let row: Vec<u8> = (0..w).map(|i| g[y * w + i]).collect();
+        let col: Vec<u8> = (0..h).map(|j| g[j * w + x]).collect();
+        let vrow: Vec<u8> = (0..w).map(|i| vline[y * w + i]).collect();
+        let hcol: Vec<u8> = (0..h).map(|j| hline[j * w + x]).collect();
+        assert_eq!(row, vrow, "{c} 的竖直出口和 │ 不一样");
+        assert_eq!(col, hcol, "{c} 的水平出口和 ─ 不一样");
+    }
+}
