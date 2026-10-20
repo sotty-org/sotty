@@ -194,6 +194,22 @@ impl Pane {
         Some(crate::closing::process_name(&procs, pgid).unwrap_or_else(|| "a program".to_owned()))
     }
 
+    /// 前台是谁，以及不是 shell 时那个程序（前台进程组的组长）此刻的工作目录：新 tab 从
+    /// vim、claude 里开时，用的是它们所在的目录。组长已经退出、是别的用户的进程（sudo）时
+    /// 读不到，`cwd` 是 None。
+    // 以后 kelp-core 暴露 OSC 133 的语义区，可以改用"是否在 C 和 D 之间"判断前台是不是 shell。
+    pub fn foreground_cwd(&self) -> Foreground {
+        if !self.is_running() {
+            return Foreground::Shell;
+        }
+        let cwd = self
+            .foreground_pgid()
+            .and_then(|g| u32::try_from(g).ok())
+            .and_then(kelp_agents::process::cwd)
+            .filter(|p| p.is_absolute());
+        Foreground::Program { cwd }
+    }
+
     pub fn core(&self) -> &SharedCore {
         &self.core
     }
@@ -656,6 +672,15 @@ fn local_hostname() -> Option<&'static str> {
             .map(str::to_owned)
     })
     .as_deref()
+}
+
+/// 新 tab 取目录时，来源 tab 的前台是谁（[`Pane::foreground_cwd`]）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Foreground {
+    /// shell 自己在前台（空闲，或者子进程已经退出）。
+    Shell,
+    /// 在跑别的程序；`cwd` 是它此刻的工作目录，读不到时是 None。
+    Program { cwd: Option<PathBuf> },
 }
 
 /// pane 里的 shell 进程。自定义 shell 时就是 PTY 的子进程；macOS 默认 shell 外面套着
@@ -1944,6 +1969,40 @@ mod tests {
             true
         });
         assert_eq!(seen, Some(true));
+    }
+
+    /// 新 tab 取目录：前台是 shell 时报告 Shell；前台在跑别的程序时读它的目录（这里是子
+    /// shell cd 进去之后 exec 的 sleep，和 shell 自己的目录不同）。最多等 10 s。
+    #[test]
+    fn foreground_cwd_reads_the_program_in_the_foreground() {
+        let shell_dir = tempfile::tempdir().unwrap();
+        let program_dir = tempfile::tempdir().unwrap();
+        let (shell_dir, program_dir) = (
+            shell_dir.path().canonicalize().unwrap(),
+            program_dir.path().canonicalize().unwrap(),
+        );
+        let idle = spawn(&format!("set -m; cd '{}'; read x", shell_dir.display()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(idle.pane.foreground_cwd(), Foreground::Shell);
+
+        let busy = spawn(&format!(
+            "set -m; cd '{}'; (cd '{}' && exec sleep 30); true",
+            shell_dir.display(),
+            program_dir.display()
+        ));
+        let want = Foreground::Program {
+            cwd: Some(program_dir.clone()),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut last = busy.pane.foreground_cwd();
+        while last != want {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program's directory never showed up (last seen: {last:?})"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            last = busy.pane.foreground_cwd();
+        }
     }
 
     #[test]

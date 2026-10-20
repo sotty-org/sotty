@@ -41,7 +41,7 @@ use crate::config::{self, Config, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
-use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
+use crate::pane::{Foreground, Pane, SharedCore, SpawnOptions, WakeupGate};
 use crate::probe;
 use crate::reload;
 use crate::status;
@@ -563,6 +563,7 @@ impl App {
         let cwd = cwd.or_else(|| {
             let source = cwd_source(after, previous).and_then(|id| self.panes.get(&id));
             new_tab_cwd(
+                source.map_or(Foreground::Shell, Pane::foreground_cwd),
                 source.and_then(Pane::cwd),
                 source.and_then(Pane::shell_cwd),
                 std::env::var_os("HOME").map(std::path::PathBuf::from),
@@ -3200,18 +3201,24 @@ fn blink_wake(
 }
 
 /// 新 tab（⌘T、New tab、Duplicate tab）的工作目录，按顺序取第一个还存在的目录：
-/// 1. 来源 tab 用 OSC 7 报告的目录，只认本机的（[`Pane::cwd`]：ssh 里报告的远端路径本机
-///    碰巧也有时不能用）；
-/// 2. 来源 tab 的 shell 进程此刻的工作目录（默认的 zsh 不发 OSC 7）；
-/// 3. 主目录。
+/// 1. 来源 tab 的前台在跑别的程序（vim、claude）时，那个程序此刻的目录；
+/// 2. 来源 tab 用 OSC 7 报告的目录，只认本机的（[`Pane::cwd`]：ssh 里报告的远端路径本机
+///    碰巧也有时不能用）。前台是 shell 时从这一步开始；
+/// 3. 来源 tab 的 shell 进程此刻的工作目录（没装 shell integration 的 shell 不发 OSC 7）；
+/// 4. 主目录。第一个 tab 没有来源，直接用它。
 ///
 /// 都没有时是 None（继承 Kelp 进程的）。
 fn new_tab_cwd(
+    foreground: Foreground,
     reported: Option<std::path::PathBuf>,
     shell: Option<std::path::PathBuf>,
     home: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
-    [reported, shell, home]
+    let program = match foreground {
+        Foreground::Shell => None,
+        Foreground::Program { cwd } => cwd,
+    };
+    [program, reported, shell, home]
         .into_iter()
         .flatten()
         .find(|p| p.is_dir())
@@ -4072,42 +4079,58 @@ mod tests {
     }
 
     #[test]
-    fn new_tabs_open_in_the_reported_then_the_shell_then_the_home_directory() {
+    fn new_tabs_open_in_the_program_then_the_reported_then_the_shell_then_the_home_directory() {
+        let program = tempfile::tempdir().unwrap();
         let reported = tempfile::tempdir().unwrap();
         let shell = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let (r, s, h) = (
+        let (p, r, s, h) = (
+            Some(program.path().to_owned()),
             Some(reported.path().to_owned()),
             Some(shell.path().to_owned()),
             Some(home.path().to_owned()),
         );
         let gone = Some(reported.path().join("gone"));
-        // 本机的 OSC 7 优先（远端的在 Pane::cwd 里就是 None，见 pane 的测试）。
-        assert_eq!(new_tab_cwd(r.clone(), s.clone(), h.clone()), r);
+        let busy = |cwd: &Option<std::path::PathBuf>| Foreground::Program { cwd: cwd.clone() };
+        let idle = || Foreground::Shell;
+
+        // 前台是 shell：本机的 OSC 7 优先。
+        assert_eq!(new_tab_cwd(idle(), r.clone(), s.clone(), h.clone()), r);
+        // 前台是别的程序（vim、claude）：用它的目录。
+        assert_eq!(new_tab_cwd(busy(&p), r.clone(), s.clone(), h.clone()), p);
+        // 程序的目录读不到（sudo、组长已退出）或者已经删掉：退回本机的 OSC 7。
+        assert_eq!(new_tab_cwd(busy(&None), r.clone(), s.clone(), h.clone()), r);
+        assert_eq!(new_tab_cwd(busy(&gone), r.clone(), s.clone(), h.clone()), r);
+        // OSC 7 来自远端主机（Pane::cwd 已经滤成 None，见 pane 的测试）或者没发过：shell 的目录。
         assert_eq!(
-            new_tab_cwd(None, s.clone(), h.clone()),
+            new_tab_cwd(idle(), None, s.clone(), h.clone()),
             s,
             "no OSC 7, or a remote one"
         );
         assert_eq!(
-            new_tab_cwd(gone.clone(), s.clone(), h.clone()),
+            new_tab_cwd(busy(&None), None, s.clone(), h.clone()),
+            s,
+            "nothing above is readable"
+        );
+        assert_eq!(
+            new_tab_cwd(idle(), gone.clone(), s.clone(), h.clone()),
             s,
             "the reported directory is gone"
         );
+        // 各级都读不到：主目录；连主目录都没有：None。
+        assert_eq!(new_tab_cwd(busy(&None), None, None, h.clone()), h);
         assert_eq!(
-            new_tab_cwd(r.clone(), None, h.clone()),
-            r,
-            "the shell's directory is unreadable"
-        );
-        assert_eq!(new_tab_cwd(None, None, h.clone()), h, "the shell is gone");
-        assert_eq!(
-            new_tab_cwd(gone.clone(), gone.clone(), h.clone()),
+            new_tab_cwd(busy(&gone), gone.clone(), gone.clone(), h.clone()),
             h,
-            "neither directory exists"
+            "no directory exists"
         );
         // 第一个 tab：没有来源 tab，直接用主目录。
-        assert_eq!(new_tab_cwd(None, None, h.clone()), h);
-        assert_eq!(new_tab_cwd(None, None, gone), None, "no home either");
+        assert_eq!(new_tab_cwd(idle(), None, None, h.clone()), h);
+        assert_eq!(
+            new_tab_cwd(idle(), None, None, gone),
+            None,
+            "no home either"
+        );
     }
 
     #[test]
