@@ -110,13 +110,17 @@ pub(crate) struct CellColors<'a> {
     pub min_contrast: f32,
     /// 粗体的 0–7 号前景色换成 8–15 号
     pub bold_is_bright: bool,
-    /// 不达标的 (前景, 背景) 组合调整后的结果（直接映射缓存）：调整要二分查找十几步，
-    /// 整屏 48000 格不缓存时最坏要 1 ms 以上；同一帧里前景、背景的组合很少
+    /// 不达标的 (前景, 背景) 组合调整后的结果（直接映射缓存）：同一帧里组合通常很少
     memo: std::cell::RefCell<Option<Box<Memo>>>,
+    /// 缓存没命中时按前景色查的表（`theme::ContrastRamp`），命名色通常不到 20 个
+    ramps: std::cell::RefCell<Vec<crate::theme::ContrastRamp>>,
     /// 上一次的 (前景, 背景) 和结果：一行里颜色通常成片，大多数格子在这里就返回
     last: std::cell::Cell<(u64, Rgb)>,
     lut: &'static [f32; 256],
 }
+
+/// 每帧最多建这么多张对比度表（每张约 2 KB，建一张约几微秒）
+const MAX_RAMPS: usize = 64;
 
 /// minimum_contrast 缓存的槽数（2 的 10 次方，散列取高 10 位）
 const MEMO: usize = 1 << 10;
@@ -162,6 +166,7 @@ impl<'a> CellColors<'a> {
             min_contrast,
             bold_is_bright,
             memo: std::cell::RefCell::new(None),
+            ramps: std::cell::RefCell::new(Vec::new()),
             last: std::cell::Cell::new((u64::MAX, Rgb::default())),
             lut: crate::theme::linear_lut(),
         }
@@ -244,12 +249,29 @@ impl<'a> CellColors<'a> {
             let memo = memo.get_or_insert_with(|| Box::new([(u64::MAX, Rgb::default()); MEMO]));
             let slot = &mut memo[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize];
             if slot.0 != key {
-                *slot = (key, crate::theme::readable(f, b, self.min_contrast));
+                slot.0 = key;
+                slot.1 = self.ramp_readable(f, b, lb);
             }
             slot.1
         };
         self.last.set((key, out));
         out
+    }
+
+    /// 缓存没命中：按前景色的表查（背景各不相同时缓存基本不命中，这里是主要开销）
+    fn ramp_readable(&self, f: Rgb, b: Rgb, lb: f32) -> Rgb {
+        let mut ramps = self.ramps.borrow_mut();
+        match ramps.iter().position(|r| r.fg == f) {
+            Some(i) => ramps[i].readable(lb, self.min_contrast),
+            // Dim 等会产生很多不同的前景色：表的数量有上限，超出就逐个算
+            None if ramps.len() >= MAX_RAMPS => crate::theme::readable(f, b, self.min_contrast),
+            None => {
+                let ramp = crate::theme::ContrastRamp::new(f);
+                let out = ramp.readable(lb, self.min_contrast);
+                ramps.push(ramp);
+                out
+            }
+        }
     }
 
     fn cursor(&self) -> Rgb {
