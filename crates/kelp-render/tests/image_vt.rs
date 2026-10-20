@@ -98,6 +98,14 @@ fn apc(ctrl: &str, payload: &[u8]) -> Vec<u8> {
     v
 }
 
+/// 没有载荷的控制序列，`;` 也省掉（`ESC _G a=p,i=7 ESC \`，kitty 允许这样写）
+fn apc_bare(ctrl: &str) -> Vec<u8> {
+    let mut v = b"\x1b_G".to_vec();
+    v.extend_from_slice(ctrl.as_bytes());
+    v.extend_from_slice(b"\x1b\\");
+    v
+}
+
 /// 渐变：R 随 x，G 随 y，B 固定，不透明
 fn grad_px(w: u32, h: u32, b: u8, x: u32, y: u32) -> [u8; 3] {
     [(x * 255 / (w - 1)) as u8, (y * 255 / (h - 1)) as u8, b]
@@ -200,7 +208,8 @@ fn run(sample: &[u8], name: &str) -> (Renderer, RenderSnapshot, Shot) {
     t.advance(sample, Instant::now());
     let mut snap = RenderSnapshot::default();
     let mut pane = PaneView::default();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // 和 image.rs 一样给足余量：debug 构建在负载高时解码要好几秒，只有失败时才会等满
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         t.snapshot(&mut snap);
         match r.render(&mut pane, &mut snap) {
@@ -327,6 +336,20 @@ fn rgba_native_and_scaled_placements() {
         glyph > 50,
         "BelowText 图上面应当能看到文字，只有 {glyph} 个像素"
     );
+}
+
+/// 复查：`a=p` 后面不带 `;`（没有载荷）的摆放命令也要认
+#[test]
+fn placement_without_a_semicolon_is_accepted() {
+    let mut v = b"bare a=p:\r\n".to_vec();
+    v.extend(apc("a=t,f=32,s=16,v=8,i=7,q=2", &grad(16, 8, 128)));
+    v.extend(apc_bare("a=p,i=7,q=2"));
+    v.extend_from_slice(b"\r\n");
+    let (r, snap, shot) = run(&v, "vt_image_bare.png");
+    assert_eq!(snap.images.len(), 1, "{:#?}", snap.images);
+    let p = &snap.images[0];
+    assert_eq!((p.row, p.col, p.size_px), (1, 0, (16, 8)));
+    assert_native(&shot, 0, r.cell_metrics().cell_h as usize, 16, 8, 128);
 }
 
 #[test]

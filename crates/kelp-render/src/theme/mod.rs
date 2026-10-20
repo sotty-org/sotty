@@ -612,6 +612,71 @@ overlay_text = "#cdd6f4"
         }
     }
 
+    /// 复查：远离活动 tab 的方向到头也不够时往另一边调；失焦底色写明时再调活动 tab
+    #[test]
+    fn tab_separation_tries_both_directions() {
+        let sep = |t: &Theme| contrast(rgb_of(t.ui.tab_active_bg), rgb_of(t.ui.chrome_inactive_bg));
+        // 失焦底色推导成 #fefefe，比活动 tab #f8f8f8 亮；往白到头只有约 1.06，要往暗处调
+        let src = minimal("#1f2328", "#ffffff", XTERM16)
+            + "[ui]\nchrome_background = \"#fdfdfd\"\ntab_active_background = \"#f8f8f8\"\n";
+        let (t, problems) = Theme::from_toml(&src, &none()).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(sep(&t) >= 1.1, "{:.3}", sep(&t));
+        // 失焦底色写明是纯白、活动 tab 推导：活动 tab 往暗处调
+        let src = minimal("#1f2328", "#ffffff", XTERM16)
+            + "[ui]\nchrome_background = \"#ffffff\"\nchrome_background_inactive = \"#ffffff\"\ntext = \"#ffffff\"\n";
+        let (t, _) = Theme::from_toml(&src, &none()).unwrap();
+        assert!(sep(&t) >= 1.1, "{:.3}", sep(&t));
+    }
+
+    /// 复查员随机生成的主题里有本来能调到 1.1 却报了问题的（20 万个里 5967 个）：失焦底色是推导色时一定能拉开
+    /// （推到纯黑或纯白，和任何颜色的对比度都超过 4.5）
+    #[test]
+    fn derived_inactive_chrome_always_separates() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // 难的情况在两头：三分之一取接近白的灰、三分之一取接近黑的灰，其余随机
+        let mut hex = || {
+            let r = next();
+            match r % 3 {
+                0 => {
+                    let v = 0xf0 + (r >> 8) % 16;
+                    format!("#{v:02x}{v:02x}{v:02x}")
+                }
+                1 => {
+                    let v = (r >> 8) % 16;
+                    format!("#{v:02x}{v:02x}{v:02x}")
+                }
+                _ => format!("#{:06x}", (r >> 8) & 0xff_ffff),
+            }
+        };
+        for i in 0..5_000 {
+            let (fg, bg, chrome, active) = (hex(), hex(), hex(), hex());
+            // 一半写明活动 tab，一半让它也推导
+            let active = if i % 2 == 0 {
+                format!("tab_active_background = \"{active}\"\n")
+            } else {
+                String::new()
+            };
+            let src = minimal(&fg, &bg, XTERM16)
+                + &format!("[ui]\nchrome_background = \"{chrome}\"\n{active}");
+            let (t, problems) = Theme::from_toml(&src, &none()).unwrap();
+            let r = contrast(rgb_of(t.ui.tab_active_bg), rgb_of(t.ui.chrome_inactive_bg));
+            assert!(r >= 1.1, "{src}\n{r:.3}");
+            assert!(
+                !problems
+                    .iter()
+                    .any(|p| p.path == "ui.tab_active_background"),
+                "{src}\n{problems:?}"
+            );
+        }
+    }
+
     /// text 对 chrome 和活动 tab 背景都要 ≥ 4.5（活动 tab 的标题画在 tab_active 上）
     #[test]
     fn derived_text_is_readable_on_the_active_tab() {

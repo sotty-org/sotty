@@ -317,10 +317,11 @@ const MAX_NERD_FONTS: usize = 4;
 
 /// 按偏好顺序加载 Nerd Font 候选（最多 MAX_NERD_FONTS 个），每个取四种样式
 fn load_nerd_fonts(names: &[String], px: CGFloat) -> Vec<[Face; 4]> {
+    // 先过滤掉加载失败的再取前几个，失败的那个由下一个补上
     names
         .iter()
-        .take(MAX_NERD_FONTS)
         .filter_map(|name| load_font(name, px))
+        .take(MAX_NERD_FONTS)
         .map(|f| STYLES.map(|s| Face::styled(&f, s)))
         .collect()
 }
@@ -336,7 +337,7 @@ fn installed_families() -> Vec<String> {
 }
 
 /// 名字像 Nerd Font 的字体族，按偏好排序：Symbols Nerd Font Mono → Symbols Nerd Font →
-/// 等宽版（名字带 Mono 或 NFM）→ 其余。Nerd Fonts 的命名是 "<字体> Nerd Font [Mono|Propo]"，
+/// 等宽版（Nerd Font Mono / NFM）→ 普通版（Nerd Font / NF）→ 比例版（Nerd Font Propo / NFP）。Nerd Fonts 的命名是 "<字体> Nerd Font [Mono|Propo]"，
 /// 或者缩写成 "<字体> NF / NFM / NFP"（例如 Maple Mono NF CN）
 pub(super) fn nerd_font_families(names: &[String]) -> Vec<String> {
     let is_nerd = |n: &str| {
@@ -344,14 +345,18 @@ pub(super) fn nerd_font_families(names: &[String]) -> Vec<String> {
             || n.split_whitespace()
                 .any(|w| matches!(w, "NF" | "NFM" | "NFP"))
     };
+    // 只看 Nerd 后缀判断变体：底字体名里的 Mono（JetBrainsMono、Maple Mono）不算等宽版
     let rank = |n: &str| {
         let l = n.to_ascii_lowercase();
+        let has = |w: &str| n.split_whitespace().any(|x| x == w);
         if l == "symbols nerd font mono" {
             0
         } else if l == "symbols nerd font" {
             1
-        } else if l.contains("mono") || n.split_whitespace().any(|w| w == "NFM") {
+        } else if l.contains("nerd font mono") || has("NFM") {
             2
+        } else if l.contains("nerd font propo") || has("NFP") {
+            4
         } else {
             3
         }
@@ -923,28 +928,41 @@ mod tests {
         let names: Vec<String> = [
             "Menlo",
             "Maple Mono NF CN",
+            "JetBrainsMono NF",
+            "JetBrainsMono NFP",
             "JetBrainsMono Nerd Font",
-            "Symbols Nerd Font",
             "JetBrainsMono NFM",
+            "Symbols Nerd Font",
+            "JetBrainsMono Nerd Font Mono",
             "Symbols Nerd Font Mono",
-            "Hack Nerd Font Propo",
+            "JetBrainsMono Nerd Font Propo",
             "NFL Sports",
             "Conformist",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
+        // 底字体名里的 Mono 不算等宽版（复查）
         assert_eq!(
             nerd_font_families(&names),
             [
                 "Symbols Nerd Font Mono",
                 "Symbols Nerd Font",
                 "JetBrainsMono NFM",
+                "JetBrainsMono Nerd Font Mono",
+                "JetBrainsMono NF",
                 "JetBrainsMono Nerd Font",
                 "Maple Mono NF CN",
-                "Hack Nerd Font Propo",
+                "JetBrainsMono NFP",
+                "JetBrainsMono Nerd Font Propo",
             ]
         );
+        // 加载失败的不占名额：前面装不上的由后面补上
+        let names: Vec<String> = ["No Such NF A", "No Such NF B", "Menlo"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(load_nerd_fonts(&names, 28.0).len(), 1);
         // 系统字体列表能读出来
         assert!(installed_families().iter().any(|n| n == "Menlo"));
     }
