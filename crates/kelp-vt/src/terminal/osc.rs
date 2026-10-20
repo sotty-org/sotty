@@ -357,16 +357,21 @@ impl State {
     }
 
     /// OSC 4;n;spec[;n;spec...]，spec 为 `?` 时查询。序号或颜色解析失败时后面的都不处理。
+    /// 一条最多应答 [`MAX_PALETTE_QUERIES`] 项。
     fn osc_palette(&mut self, params: &[&[u8]], st: &[u8]) {
         let body = rest(params, 1);
         let mut fields = color_fields(&body);
+        let mut queries = 0;
         while let (Some(idx), Some(spec)) = (fields.next(), fields.next()) {
             let Some(i) = color_index(idx).filter(|&i| i <= MAX_SPECIAL) else {
                 return;
             };
             let i = u8::try_from(i).ok();
             if spec == b"?" {
-                if let Some(i) = i {
+                if let Some(i) = i
+                    && queries < MAX_PALETTE_QUERIES
+                {
+                    queries += 1;
                     let c = self.palette.indexed[i as usize];
                     self.reply(format!("\x1b]4;{i};{}", color_spec(c)).as_bytes());
                     self.reply(st);
@@ -408,6 +413,10 @@ impl State {
         }
     }
 }
+
+/// 一条 OSC 4 最多应答几项查询：够把整个调色板查一遍。不设上限时，一条接近 OSC 长度上限的
+/// `OSC 4;0;?;0;?…` 一次要写出 8 MiB 应答（M2 复查，差异清单 palette-query-cap）。
+const MAX_PALETTE_QUERIES: usize = 256;
 
 /// OSC 4/104 里 xterm 的特殊颜色（粗体、下划线、闪烁、反显、斜体）占 256–260。kelp 不支持这些颜色，
 /// 但和 libghostty 一样把它们当成合法序号：跳过这一项，接着处理后面的。

@@ -163,9 +163,19 @@ found_by = "kelp-vt-difftest/tests/colors.rs"
 [[divergence]]
 id = "theme-switch-2031"
 sequence = 'set_palette(新主题)，程序之前发过 \e[?2031h 和 \e]11;#123456\a'
-ghostty = "libghostty 设置默认颜色时不清掉 OSC 设的颜色，也不推送；推送由嵌入方做，Ghostty 应用只在系统明暗变化时推送（Surface.zig colorSchemeCallback）"
+ghostty = "libghostty 设置默认颜色时不清掉 OSC 设的颜色，也不推送；推送由嵌入方做。Ghostty 应用在系统明暗变化时推送（Surface.zig colorSchemeCallback），每次重载配置也推送（termio/stream_handler.zig changeConfig）；报的都是系统明暗"
 alacritty = ""
 kelp = "own"
 reason = "set_palette 清掉程序用 OSC 4/10/11/12 设的颜色；开着 2031 时，生效的颜色或明暗有变化就推送 CSI ? 997 ; 1|2 n，明暗没变也推（Claude Code 这类程序收到后会重新查 OSC 11），一模一样的调色板不推（theming.md §10.8、§10.10 第 9 条）。只有单元测试 color_scheme_reports"
 status = "decided"
 found_by = "theming.md §10.8"
+
+[[divergence]]
+id = "palette-query-cap"
+sequence = '\e]4;0;?;0;?;…（超过 256 项）\a'
+ghostty = "一条 OSC 4 里有几项查询就应答几项"
+alacritty = ""
+kelp = "own"
+reason = "一条最多应答 256 项（够把整个调色板查一遍），后面的查询不应答，设置照常生效。不设上限时，一条接近 OSC 长度上限的 OSC 4 一次写出 8.3 MiB 应答、占锁 0.1–0.25 s（M2 复查）"
+status = "decided"
+found_by = "M2 复查（oscflood probe）"

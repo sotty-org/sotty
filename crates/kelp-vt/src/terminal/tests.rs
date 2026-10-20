@@ -469,6 +469,20 @@ fn color_queries() {
     );
 }
 
+/// 一条 OSC 4 最多应答 256 项查询（差异清单 palette-query-cap），设置不受影响。
+#[test]
+fn palette_queries_are_capped_per_sequence() {
+    let mut t = term();
+    let mut q = String::from("\x1b]4");
+    for _ in 0..300 {
+        q.push_str(";0;?");
+    }
+    q.push_str(";1;#123456\x07\x1b]4;1;?\x07");
+    let r = replies(&mut t, &q);
+    assert_eq!(r.matches("\x1b]4;0;").count(), 256);
+    assert!(r.ends_with("\x1b]4;1;rgb:1212/3434/5656\x07"), "{r:?}");
+}
+
 /// DSR 996 报主题的明暗。mode 2031 打开时，`set_palette` 让生效的颜色或明暗变了就通知（明暗没变也
 /// 通知），一模一样的调色板不通知，模式关着不通知。
 #[test]
