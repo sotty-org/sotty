@@ -98,6 +98,16 @@ impl TabList {
         self.order.iter().copied()
     }
 
+    /// 除了 `keep` 以外的所有 tab，按顺序（右键菜单的 Close other tabs）。
+    #[cfg_attr(not(test), expect(dead_code, reason = "右键菜单（kelp-22）接上后调用"))]
+    pub fn others(&self, keep: TabId) -> Vec<TabId> {
+        self.order
+            .iter()
+            .copied()
+            .filter(|&id| id != keep)
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.order.len()
     }
@@ -114,6 +124,17 @@ impl TabList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn others_are_every_tab_but_the_kept_one_in_order() {
+        let mut tabs = TabList::default();
+        let (a, b, c) = (tabs.open(), tabs.open(), tabs.open());
+        assert_eq!(tabs.others(b), [a, c]);
+        assert_eq!(tabs.others(a), [b, c]);
+        tabs.close(c);
+        assert_eq!(tabs.others(a), [b]);
+        assert!(tabs.others(b).len() == 1 && tabs.others(b)[0] == a);
+    }
 
     fn list(n: usize) -> (TabList, Vec<TabId>) {
         let mut tabs = TabList::default();

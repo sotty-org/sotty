@@ -76,14 +76,25 @@ pub fn close_tab_prompt(name: &str) -> (&'static str, String) {
     ("Close tab?", body)
 }
 
+/// 右键菜单 Close other tabs 的确认：要关的 tab 里有 `busy_tabs` 个有任务在跑。合成一次问，
+/// 不逐个弹；一个都没有就不用问。
+#[cfg_attr(not(test), expect(dead_code, reason = "右键菜单（kelp-22）接上后调用"))]
+pub fn close_others_prompt(busy_tabs: usize) -> Option<(&'static str, String)> {
+    Some(("Close other tabs?", running_tabs(busy_tabs)?))
+}
+
+/// "N tabs have running processes."，没有时是 None。
+fn running_tabs(busy_tabs: usize) -> Option<String> {
+    match busy_tabs {
+        0 => None,
+        1 => Some("1 tab has a running process.".to_owned()),
+        n => Some(format!("{n} tabs have running processes.")),
+    }
+}
+
 /// 退出（关窗口、Cmd+Q）的确认；没有在跑的 tab 时不用问。
 pub fn quit_prompt(busy_tabs: usize) -> Option<(&'static str, String)> {
-    let body = match busy_tabs {
-        0 => return None,
-        1 => "1 tab has a running process.".to_owned(),
-        n => format!("{n} tabs have running processes."),
-    };
-    Some(("Quit Kelp?", body))
+    Some(("Quit Kelp?", running_tabs(busy_tabs)?))
 }
 
 #[cfg(test)]
@@ -193,6 +204,18 @@ mod tests {
         assert_eq!(
             quit_prompt(3),
             Some(("Quit Kelp?", "3 tabs have running processes.".to_owned()))
+        );
+        assert_eq!(close_others_prompt(0), None);
+        assert_eq!(
+            close_others_prompt(1),
+            Some((
+                "Close other tabs?",
+                "1 tab has a running process.".to_owned()
+            ))
+        );
+        assert_eq!(
+            close_others_prompt(2).map(|p| p.1).as_deref(),
+            Some("2 tabs have running processes.")
         );
     }
 }
