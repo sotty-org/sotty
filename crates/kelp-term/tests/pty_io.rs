@@ -308,3 +308,28 @@ fn login_shell_keeps_injected_env() {
         ["pane-login", "token-login", "Kelp"]
     );
 }
+
+/// review #4：drop 会阻塞的值交给后台线程，调用方立刻返回，drop 稍后在别的线程上完成。
+#[test]
+fn drop_in_background_does_not_block_the_caller() {
+    struct SlowDrop(Sender<std::thread::ThreadId>);
+    impl Drop for SlowDrop {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let started = Instant::now();
+    io::drop_in_background(SlowDrop(tx));
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "caller blocked for {:?}",
+        started.elapsed()
+    );
+    let dropped_on = rx
+        .recv_timeout(TIMEOUT)
+        .expect("value is dropped eventually");
+    assert_ne!(dropped_on, std::thread::current().id());
+}

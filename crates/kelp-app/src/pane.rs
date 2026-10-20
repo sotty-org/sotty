@@ -85,7 +85,14 @@ impl Pane {
         };
         let pty = pty::new(&pty_options, pty_size(size))?;
         let child_pid = pty.child().id();
-        let probe = pty.foreground_probe()?;
+        let probe = match pty.foreground_probe() {
+            Ok(probe) => probe,
+            Err(err) => {
+                // drop 会阻塞 wait 子进程，不能在主线程上做（review #4）。
+                pty_io::drop_in_background(pty);
+                return Err(err);
+            }
+        };
 
         let core: SharedCore = Arc::new(FairMutex::new(core));
         let (sender, _thread) = pty_io::spawn(pty, core.clone(), listener, true)?;
