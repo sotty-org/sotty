@@ -497,7 +497,7 @@ ui.text(origin /* 基线左端 */, "zsh — ~/项目", &TextStyle { font: UiFont
         TextLayout { max_width: Some(160.0), overflow: Overflow::Ellipsis });
 ui.push_clip(rect); /* ... */ ui.pop_clip();
 ui.hairline(rect, color);                          // 恰好 1 物理像素宽的分隔线
-ui.icon(rect, Icon::Close, color);                 // Close、Plus、Chevron、Dot、Warning（三角加叹号）
+ui.icon(rect, Icon::Close, color);                 // Close、Plus、Chevron、Dot、Warning（三角加叹号）、Unlocked（打开的挂锁，bypass 标记）
 let anim = ui.animated();                          // 动画区：单独的子列表
 anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时钟推进，见下
 ```
