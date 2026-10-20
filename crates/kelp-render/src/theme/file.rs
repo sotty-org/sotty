@@ -332,6 +332,9 @@ pub(super) fn parse(
     ))
 }
 
+/// 失焦时活动 tab 和 tab 栏底色至少要有的对比度
+const TAB_SEPARATION: f64 = 1.1;
+
 /// sRGB 空间里从 a 往 b 混 t（0..1）
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -378,6 +381,42 @@ fn derive_ui(
         Appearance::Dark => mix(bg, text0, 0.04),
         Appearance::Light => mix(bg, black, 0.04),
     });
+    // 活动 tab 的标题画在 tab_active 上，text 对它也要够。tab_active 推导时往 text 混，
+    // 所以先用 text 的原值推导 tab_active，再让 text 对它也达标
+    let mut tab_active = get("tab_active_background").unwrap_or(mix(chrome, text0, 0.12));
+    // 失焦时介于 chrome 和终端背景之间：直接用背景的话，浅色主题失焦时 tab 栏和活动 tab 一样白
+    let mut inactive = get("chrome_background_inactive").unwrap_or(mix(chrome, bg, 0.5));
+    // 失焦时活动 tab 要认得出来：和失焦底色的对比度至少 1.1。优先调失焦底色（往远离活动 tab 的方向），
+    // 活动 tab 的颜色是主题的重点，而且常常已经是纯白或纯黑、没法再拉开；失焦底色是主题写明的才调活动 tab
+    if contrast(rgb(tab_active), rgb(inactive)) < TAB_SEPARATION {
+        let away = |from: Rgba, other: Rgba| {
+            let lighter =
+                contrast(rgb(from), Rgb::new(0, 0, 0)) > contrast(rgb(other), Rgb::new(0, 0, 0));
+            if lighter { white } else { black }
+        };
+        if get("chrome_background_inactive").is_none() {
+            inactive = ensure_contrast(
+                inactive,
+                tab_active,
+                TAB_SEPARATION,
+                away(inactive, tab_active),
+            );
+        } else if get("tab_active_background").is_none() {
+            tab_active = ensure_contrast(
+                tab_active,
+                inactive,
+                TAB_SEPARATION,
+                away(tab_active, inactive),
+            );
+        }
+        let r = contrast(rgb(tab_active), rgb(inactive));
+        if r < TAB_SEPARATION {
+            problems.push(problem(
+                "ui.tab_active_background",
+                format!("contrast with chrome_background_inactive is only {r:.2}, the active tab is hard to tell apart when the window is not focused"),
+            ));
+        }
+    }
     // 推导的颜色不够就调亮度，两个方向都调不到（要同时压在一深一浅两种背景上）也记一条问题；
     // 明确写的颜色不动，只记问题
     let mut pick = |k: &str, derived: Rgba, on: &[(&str, Rgba)], min: f64| {
@@ -405,16 +444,18 @@ fn derive_ui(
         }
         c
     };
-    let on_chrome = [("chrome_background", chrome)];
-    // 活动 tab 的标题画在 tab_active 上，text 对它也要够。tab_active 推导时往 text 混，
-    // 所以先用 text 的原值推导 tab_active，再让 text 对两者都达标
-    let tab_active = get("tab_active_background").unwrap_or(mix(chrome, text0, 0.12));
+    // 文字、状态色在失焦时画在 inactive 上，对它也要够
+    let on_chrome = [
+        ("chrome_background", chrome),
+        ("chrome_background_inactive", inactive),
+    ];
     let text = pick(
         "text",
         fg,
         &[
             ("chrome_background", chrome),
             ("tab_active_background", tab_active),
+            ("chrome_background_inactive", inactive),
         ],
         4.5,
     );
@@ -426,7 +467,7 @@ fn derive_ui(
     let border = get("border").unwrap_or(mix(chrome, text, 0.15));
     UiColors {
         tab_bar_bg: chrome,
-        chrome_inactive_bg: get("chrome_background_inactive").unwrap_or(bg),
+        chrome_inactive_bg: inactive,
         tab_active_bg: tab_active,
         tab_hover_bg: get("tab_hover_background").unwrap_or(mix(chrome, text, 0.06)),
         close_hover_bg: get("close_hover_background").unwrap_or(mix(tab_active, text, 0.10)),

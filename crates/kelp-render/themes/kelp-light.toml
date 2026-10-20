@@ -1,7 +1,8 @@
 # Kelp 自带的浅色主题。ANSI 色在白底上要可读（对比度 ≥ 3，7、15 号除外，有测试）。
 #
 # [terminal] 的颜色取自 Primer Primitives v7.17.1（https://github.com/primer/primitives）的
-# dist/json/colors/light.json：fg.default、canvas.default、ansi.*、attention.fg。
+# dist/json/colors/light.json：fg.default、canvas.default、ansi.*、attention.fg。16 个 ANSI 色里
+# 12 个取自 ansi.*，11 号取自 attention.fg，其余 3 个（0、1、3 号）是 Kelp 的。
 # Copyright (c) 2018 GitHub Inc.，MIT 许可，全文见同目录的 LICENSE-primer。
 #
 # Kelp: 和 Primer 不同的地方：

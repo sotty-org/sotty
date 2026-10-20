@@ -115,9 +115,9 @@ impl Fixture {
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
-                timeout: None,
+                timeout: Some(std::time::Duration::from_secs(60)),
             })
-            .expect("poll");
+            .expect("poll 60 秒内没有完成");
         let data = buf.get_mapped_range(..).expect("mapped");
         (0..h as usize)
             .flat_map(|y| {

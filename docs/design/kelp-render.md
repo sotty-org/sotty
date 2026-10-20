@@ -129,7 +129,7 @@ pub struct CellMetrics {
   - 粗体：`kCGTextFillStroke`，描边宽度约为字号的 1/24（Ghostty 的做法，具体系数【待验证】）。
   - 斜体：文本矩阵加约 12° 的错切。
 - 度量：`CTFontGetAscent` / `GetDescent` / `GetLeading` 和 `CTFontGetUnderlinePosition` / `GetUnderlineThickness`；cell 宽用 `M` 的 advance 取整，口径与原型一致。
-- 行高：`FontConfig::cell_height`（`[font] cell_height`），浮点倍数，乘在上面算出的自然行高上，0.8–2.0，默认 1.0。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15。格子按倍数加高或压低，基线、下划线、删除线一起挪半个差值，字形在格子里垂直居中；框线、块元素、powerline 本来就按 `cell_h` 画，跟着新高度走，上下行接得上（`tests/cell_height.rs`）。
+- 行高：`FontConfig::cell_height`（`[font] cell_height`），浮点倍数，乘在上面算出的自然行高上，0.8–2.0，默认 1.0。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15。格子按倍数加高或压低，基线、下划线、删除线一起挪半个差值，字形在格子里垂直居中；框线、块元素、powerline 本来就按 `cell_h` 画，跟着新高度走，上下行接得上（`tests/cell_height.rs`）。设成小于 1（最低 0.8）时，重音符号和降部会伸进相邻的行，这是预期行为：字形按自然大小画，不裁剪也不缩小。
 
 ### 3.3 回退
 
@@ -145,6 +145,9 @@ pub struct CellMetrics {
   - 列表最多用前 16 项，超出记 warn。
   - 粗体、斜体：先取字体族里的字重变体；变体没有这个字（例如 Heiti SC 的粗体比常规少一些字）时，在常规字体上合成，不能画 .notdef。主字体、回退列表、cascade 三条路都这样。【实测】修之前，不配回退列表时 U+2000–9FFF 里有 696 个（字, 样式）组合选到的字体没有这个字。
   - 换字体配置用 `Renderer::set_font(FontConfig)`（配置热重载），网格和 UI 文字一起换；网格尺寸由 app 按自己的布局用 `grid_size_for` 重新算。
+  - Nerd Font 自动探测（用户选的方案 a，不打包；theming.md §10.7、§10.10）：私用区码点在主字体和回退列表里都没有时，从已安装的字体里找名字像 Nerd Font 的字体族（含 "Nerd Font"，或者有 NF / NFM / NFP 这个词，例如 Maple Mono NF CN），按 Symbols Nerd Font Mono → Symbols Nerd Font → 等宽版 → 其余排序，最多加载 4 个，结果缓存。顺序是主字体 → 回退列表 → 探测到的 Nerd Font → 缺字方框，私用区仍然不交给系统 cascade。
+    - 系统里没有 Nerd Font 时画缺字方框，`Renderer::nerd_font_missing()` 变成 true，由 app 提示一次 "Install a Nerd Font or set font.fallback"。装了 Nerd Font、只是它也没有这个字时不提示。
+    - 【实测，release】枚举已安装的字体族（本机 207 个）再加载字体要 10–15 ms，放在渲染线程上会卡一帧。所以建字体时就在后台线程（kelp-font-scan）探测并加载好，渲染线程第一次遇到私用区码点时只取结果，约 80 µs。
   - 非 Mono 版 Nerd Font 的图标比一格宽，会压到下一格。按码点约束宽度的表（Ghostty 有，MIT 许可）等真的看到这个问题再移植。
 - 缓存两级：
   1. `(cluster 首码点的 script, style) → FaceId`：粗粒度命中，避免每个汉字都调一次 CoreText。
@@ -302,7 +305,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 - 解析顺序：bold-as-bright（可配置）→ 反显（INVERSE 交换前景和背景；DECSCNM 整屏反显）→ 选区着色 → block 光标着色 → Dim（前景向背景混合 1/3，原型是乘以 2/3）→ Hidden（不画字形）。
 - bold-as-bright：`RenderConfig::bold_is_bright`（`set_bold_is_bright`），默认关。粗体的 0–7 号前景色换成 8–15 号，内核和快照不变。
 - minimum_contrast：`RenderConfig::minimum_contrast`（`set_minimum_contrast`），默认 1.1（WCAG 比值，1 表示关闭）。只作用于前景是主题命名色（默认前景、背景、0–15 号色，以及选区、光标色）的文字字形；程序指定的真彩色和 16–255 号色、emoji、图片、程序化字形（框线、块元素）、下划线不动。不够时调亮度：往离背景更远的方向（前景比背景亮就往白，否则往黑），取刚好达标的最小调整，不直接换成黑白。
-  - 开销【实测，release，负载约 50，30 次取最小】：48000 格颜色成片时每帧多约 50 µs；每格颜色都不同、八分之一不达标的最坏情况多约 210 µs。靠"上一格的组合"和不达标组合的直接映射缓存。程序用真彩色的格子（render-bench 的整屏随机场景）不走这条路。
+  - 开销【实测，release】：48000 格每帧，关掉时约 11 µs；颜色成片时多约 50 µs（kelp-31，30 次取最小，负载约 50）；八分之一的格子不达标时约 617 µs，全部不达标、每格背景都不同时约 4.5 ms（复查员实测）。靠查表算亮度、"上一格的组合"缓存和不达标组合的直接映射缓存；最坏情况来自缓存放不下的组合数，【推断】实际终端里很少见。程序用真彩色的格子（render-bench 的整屏随机场景）不走这条路。
 - 换主题时，app 改内核的基础调色板，内核在快照里带上新的 Palette，渲染端全屏重建。由于 OSC 4/10/11 的查询要内核应答，调色板数据归内核持有；**怎么解析成颜色归渲染端**。
 
 ### 5.4 程序化字形（sprite）
@@ -556,7 +559,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     | chrome_background | 深色：background 往 text 混 4%；浅色：往黑混 4%（§10.2） |
     | text_dim | foreground 往 background 混 40%（§10.2） |
     | accent、status_blocked / done / error | palette[4]、[3] / [4] / [1]（§10.2） |
-    | chrome_background_inactive | = background |
+    | chrome_background_inactive | chrome 和 background 各一半（直接等于背景时，浅色主题失焦的 tab 栏和活动 tab 一样白） |
     | tab_active_background | chrome 往 text 混 12% |
     | tab_hover_background | chrome 往 text 混 6% |
     | border | chrome 往 text 混 15% |
@@ -566,7 +569,8 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     | text | = foreground |
 
     "往 text 混"的 text 是明确写的 `ui.text`，没写就是 foreground。
-  - 对比度下限（WCAG）：text 对 chrome 和 tab_active ≥ 4.5，text_dim、accent、状态色对 chrome ≥ 3。推导出的颜色不够时调亮度，取刚好达标的最小调整：先往主题的方向（深色往白、浅色往黑），到头也不够（中灰背景，例如 #808080 上白字最多 3.9:1）再往另一边；两边都不够（text 要同时压在一深一浅两种背景上）就记一条 ThemeProblem。明确写的颜色不动，不够也只记问题。
+  - 失焦时活动 tab 要认得出来：tab_active 和 chrome_background_inactive 的对比度至少 1.1。不够时调推导出来的那一方：优先把失焦底色往远离活动 tab 的方向拉开（活动 tab 是主题的重点，而且常常已经是纯白、纯黑），失焦底色是主题写明的才调活动 tab；两者都写明就记一条问题。Kelp Light 的中点 #f6f6f8 对白色活动 tab 只有约 1.08，会被拉到 1.1。
+  - 对比度下限（WCAG）：text 对 chrome、tab_active 和失焦的 chrome ≥ 4.5，text_dim、accent、状态色对 chrome 和失焦的 chrome ≥ 3。推导出的颜色不够时调亮度，取刚好达标的最小调整：先往主题的方向（深色往白、浅色往黑），到头也不够（中灰背景，例如 #808080 上白字最多 3.9:1）再往另一边；两边都不够（text 要同时压在一深一浅两种背景上）就记一条 ThemeProblem。明确写的颜色不动，不够也只记问题。
   - ThemeProblem 的 message 会原样显示给用户，用英文（小写开头的短句，不加句号），路径前缀由 app 加。
   - 明暗用 `kelp_core::Appearance`：`[meta] appearance`，没写时按背景亮度判断（`Appearance::from_background`），通过 `palette()` 交给内核应答 DSR 996。
 - 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。
