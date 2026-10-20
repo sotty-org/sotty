@@ -115,7 +115,8 @@ tab 上的图标和以后的通知、会话面板都从这里派生，所以 age
 
 **已知局限**：
 - bypass 只认启动参数。Claude 运行中用 Shift+Tab 切到 bypassPermissions 模式、或者 settings.json 里把 `permissions.defaultMode` 设成它【推断，未核实】，argv 里都看不到，标记不会出现；反过来，启动后切回别的模式，标记也还在。要知道运行中的模式，可以考虑 hook 输入里的 `permission_mode` 字段【推断，未核实】，或者等 7501 带上这个信息。
-- Codex 用 `-s danger-full-access -a never` 组合出来的等效 bypass 不算，只认 `--dangerously-bypass-approvals-and-sandbox` 和 `--yolo`。
+- 效果等同 bypass、但标记识别不出来的情况：Codex 用 `-a never -s danger-full-access` 组合（只认 `--dangerously-bypass-approvals-and-sandbox` 和 `--yolo`）；Claude 在 settings 里把 `permissions.defaultMode` 设成 `bypassPermissions`【推断，未核实】（argv 里没有参数）。
+- 参数扫描遇到 `--` 就停：`claude -- --yolo` 里 `--` 之后是提示文字，不是参数。
 
 ## 7. 待验证
 

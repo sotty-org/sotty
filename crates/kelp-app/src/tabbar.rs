@@ -26,8 +26,8 @@ const GAP: f32 = 6.0;
 const TITLE_PT: f32 = 12.0;
 
 /// agent 带着绕过权限确认的参数时，标题右边的标记。
-// TODO(kelp-render): kelp-31 加的 Icon::Unlocked 进 main 后换掉占位的 Dot。
-const BYPASS_ICON: Icon = Icon::Dot;
+/// 开着锁扣的挂锁：权限确认关掉了。
+const BYPASS_ICON: Icon = Icon::Unlocked;
 /// 悬停在 bypass 标记上时的原生 tooltip。
 pub const BYPASS_TOOLTIP: &str = "Permissions bypassed";
 

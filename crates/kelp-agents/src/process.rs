@@ -48,14 +48,16 @@ pub fn classify(exe: &Path, argv: &[String]) -> Option<DetectedAgent> {
     } else {
         return None;
     };
-    let bypass = argv.iter().any(|a| {
+    // `--` 之后是给 agent 的提示文字（`claude -- --yolo`），不是参数。
+    let flags = &argv[..argv.iter().position(|a| a == "--").unwrap_or(argv.len())];
+    let bypass = flags.iter().any(|a| {
         matches!(
             a.as_str(),
             "--dangerously-skip-permissions"
                 | "--dangerously-bypass-approvals-and-sandbox"
                 | "--yolo"
         ) || a == "--permission-mode=bypassPermissions"
-    }) || argv
+    }) || flags
         .windows(2)
         .any(|w| w[0] == "--permission-mode" && w[1] == "bypassPermissions");
     Some(DetectedAgent {
@@ -206,6 +208,27 @@ mod tests {
             &args(&["node", "/x/@openai/codex/bin/codex.js"]),
         );
         assert_eq!(wrapped.unwrap().kind, AgentKind::Codex);
+        // 复查发现：`--` 之后是提示文字，不是参数。
+        for argv in [
+            ["claude", "--", "--yolo"].as_slice(),
+            &["claude", "--", "--dangerously-skip-permissions"],
+            &["claude", "--", "--permission-mode", "bypassPermissions"],
+        ] {
+            assert!(
+                !classify(Path::new("/x/claude"), &args(argv))
+                    .unwrap()
+                    .bypass,
+                "{argv:?}"
+            );
+        }
+        assert!(
+            classify(
+                Path::new("/x/claude"),
+                &args(&["claude", "--yolo", "--", "hi"])
+            )
+            .unwrap()
+            .bypass
+        );
         // 审查发现的 bug：别的程序的参数里出现 @openai/codex 路径，不是 Codex。
         for (exe, argv) in [
             (
