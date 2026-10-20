@@ -105,10 +105,68 @@ fn mix(a: Rgb, b: Rgb, wa: u16, wb: u16) -> Rgb {
 /// 颜色解析（§5.3）：调色板数据来自内核，怎么变成 RGB 归渲染端
 pub(crate) struct CellColors<'a> {
     pub palette: &'a Palette,
-    pub reverse: bool,
+    reverse: bool,
+    /// 主题命名色（默认前景、背景和 0–15 号色）的文字对背景至少这么大的对比度；≤ 1 关闭
+    pub min_contrast: f32,
+    /// 粗体的 0–7 号前景色换成 8–15 号
+    pub bold_is_bright: bool,
+    /// 不达标的 (前景, 背景) 组合调整后的结果（直接映射缓存）：调整要二分查找十几步，
+    /// 整屏 48000 格不缓存时最坏要 1 ms 以上；同一帧里前景、背景的组合很少
+    memo: std::cell::RefCell<Option<Box<Memo>>>,
+    /// 上一次的 (前景, 背景) 和结果：一行里颜色通常成片，大多数格子在这里就返回
+    last: std::cell::Cell<(u64, Rgb)>,
+    lut: &'static [f32; 256],
 }
 
-impl CellColors<'_> {
+/// minimum_contrast 缓存的槽数（2 的 10 次方，散列取高 10 位）
+const MEMO: usize = 1 << 10;
+
+/// (前景, 背景) 打包成的键 → 调整后的前景
+type Memo = [(u64, Rgb); MEMO];
+
+/// 一个格子解析出的颜色。`*_named` 表示这个颜色来自主题（默认色、0–15 号色、选区和光标色），
+/// 不是程序指定的真彩色或 16–255 号色：只有主题色受 minimum_contrast 调整
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Resolved {
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub fg_named: bool,
+    pub bg_named: bool,
+}
+
+impl Resolved {
+    fn swap(&mut self) {
+        std::mem::swap(&mut self.fg, &mut self.bg);
+        std::mem::swap(&mut self.fg_named, &mut self.bg_named);
+    }
+}
+
+fn named(c: Color) -> bool {
+    match c.kind() {
+        ColorKind::Default => true,
+        ColorKind::Indexed(i) => i < 16,
+        ColorKind::Rgb(_) => false,
+    }
+}
+
+impl<'a> CellColors<'a> {
+    pub fn new(
+        palette: &'a Palette,
+        reverse: bool,
+        min_contrast: f32,
+        bold_is_bright: bool,
+    ) -> CellColors<'a> {
+        CellColors {
+            palette,
+            reverse,
+            min_contrast,
+            bold_is_bright,
+            memo: std::cell::RefCell::new(None),
+            last: std::cell::Cell::new((u64::MAX, Rgb::default())),
+            lut: crate::theme::linear_lut(),
+        }
+    }
+
     pub fn default_fg(&self) -> Rgb {
         if self.reverse {
             self.palette.bg
@@ -133,17 +191,65 @@ impl CellColors<'_> {
         }
     }
 
-    /// 格子本身的前景和背景：反显、Dim 在这里处理，选区和光标由调用方再覆盖
-    fn cell(&self, cell: &Cell) -> (Rgb, Rgb) {
-        let mut fg = self.color(cell.fg, self.default_fg());
-        let mut bg = self.color(cell.bg, self.default_bg());
+    /// 格子本身的前景和背景：粗体提亮、反显、Dim 在这里处理，选区和光标由调用方再覆盖
+    fn cell(&self, cell: &Cell) -> Resolved {
+        let mut fg_color = cell.fg;
+        if self.bold_is_bright
+            && cell.flags.contains(CellFlags::BOLD)
+            && let ColorKind::Indexed(i @ 0..8) = cell.fg.kind()
+        {
+            fg_color = Color::indexed(i + 8);
+        }
+        let mut c = Resolved {
+            fg: self.color(fg_color, self.default_fg()),
+            bg: self.color(cell.bg, self.default_bg()),
+            fg_named: named(fg_color),
+            bg_named: named(cell.bg),
+        };
         if cell.flags.contains(CellFlags::INVERSE) {
-            std::mem::swap(&mut fg, &mut bg);
+            c.swap();
         }
         if cell.flags.contains(CellFlags::DIM) {
-            fg = mix(fg, bg, 2, 1);
+            c.fg = mix(c.fg, c.bg, 2, 1);
         }
-        (fg, bg)
+        c
+    }
+
+    /// 文字的颜色：前景是主题色时，对背景的对比度不够 `min_contrast` 就调亮度（往离背景更远的方向），
+    /// 不直接换成黑白。程序指定的真彩色不动
+    fn text(&self, c: &Resolved) -> Rgb {
+        if !(c.fg_named && self.min_contrast > 1.0) {
+            return c.fg;
+        }
+        let (f, b) = (c.fg, c.bg);
+        let key = (f.r as u64) << 40
+            | (f.g as u64) << 32
+            | (f.b as u64) << 24
+            | (b.r as u64) << 16
+            | (b.g as u64) << 8
+            | b.b as u64;
+        let last = self.last.get();
+        if last.0 == key {
+            return last.1;
+        }
+        // 本来就达标的直接算（查 6 次表），不达标的才查缓存、二分调整
+        let (lf, lb) = (
+            crate::theme::luminance_lut(self.lut, f),
+            crate::theme::luminance_lut(self.lut, b),
+        );
+        let out = if (lf.max(lb) + 0.05) >= self.min_contrast * (lf.min(lb) + 0.05) {
+            f
+        } else {
+            let mut memo = self.memo.borrow_mut();
+            let memo = memo.get_or_insert_with(|| Box::new([(u64::MAX, Rgb::default()); MEMO]));
+            let slot = &mut memo[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize];
+            if slot.0 != key {
+                *slot = (key, crate::theme::readable(f, b, self.min_contrast));
+            }
+            slot.1
+        };
+        self.last.set((key, out));
+        out
     }
 
     fn cursor(&self) -> Rgb {
@@ -255,6 +361,9 @@ pub(crate) struct BuildCtx<'a, B: FontBackend> {
     pub origin: [f32; 2],
     pub focused: bool,
     pub generation: u64,
+    /// 见 `RenderConfig::minimum_contrast`
+    pub min_contrast: f32,
+    pub bold_is_bright: bool,
 }
 
 impl PaneView {
@@ -436,10 +545,12 @@ impl PaneView {
             }
         }
 
-        let theme = CellColors {
-            palette: &snap.palette,
-            reverse: snap.reverse_video,
-        };
+        let theme = CellColors::new(
+            &snap.palette,
+            snap.reverse_video,
+            ctx.min_contrast,
+            ctx.bold_is_bright,
+        );
         let mut stats = PaneStats {
             full,
             ..Default::default()
@@ -526,21 +637,27 @@ impl PaneView {
         for (c, cell) in row.cells.iter().enumerate().take(self.cols) {
             let i = slot * self.cols + c;
             let x = ctx.origin[0] + c as f32 * cw;
-            let (mut fg, mut bg) = theme.cell(cell);
+            let mut colors = theme.cell(cell);
             let is_selected = selected(sel, r as u16, c as u16);
             if is_selected {
                 match theme.palette.selection_bg {
                     Some(sbg) => {
-                        bg = sbg;
-                        fg = theme.palette.selection_fg.unwrap_or(fg);
+                        colors.bg = sbg;
+                        colors.bg_named = true;
+                        if let Some(sfg) = theme.palette.selection_fg {
+                            colors.fg = sfg;
+                            colors.fg_named = true;
+                        }
                     }
-                    None => std::mem::swap(&mut fg, &mut bg),
+                    None => colors.swap(),
                 }
             }
             if cursor.block() && cursor.covers(r as u16, c as u16) {
-                bg = theme.cursor();
-                fg = theme.palette.cursor_text.unwrap_or(theme.default_bg());
+                colors.bg = theme.cursor();
+                colors.fg = theme.palette.cursor_text.unwrap_or(theme.default_bg());
+                (colors.fg_named, colors.bg_named) = (true, true);
             }
+            let (fg, bg) = (colors.fg, colors.bg);
             let solid = |x: f32, y: f32, w: f32, h: f32, color: Rgb| CellInstance {
                 pos: [px(x), px(y)],
                 size: [w as u16, h as u16],
@@ -582,10 +699,16 @@ impl PaneView {
                     Some(text) => ctx.glyphs.key(text, style, span),
                     None => ctx.glyphs.key_char(cell.ch, style, span),
                 };
+                // 程序化字形（框线、块元素）不做对比度调整：相邻格子要接得上
+                let text_fg = if cell.extra == 0 && crate::sprite::covers(cell.ch) {
+                    fg
+                } else {
+                    theme.text(&colors)
+                };
                 match ctx.glyphs.get(key) {
                     Lookup::Ready(g) => {
                         pages |= page_bit(&g);
-                        glyph_instance(&g, x, y, fg, slot16)
+                        glyph_instance(&g, x, y, text_fg, slot16)
                     }
                     Lookup::Empty => CellInstance::default(),
                     // 字形还在 worker 里：先画占位块（§4.2）
@@ -913,24 +1036,19 @@ mod tests {
     #[test]
     fn theme_inverse_and_dim() {
         let p = Palette::xterm();
-        let t = CellColors {
-            palette: &p,
-            reverse: false,
-        };
+        let t = CellColors::new(&p, false, 1.0, false);
         let mut cell = Cell {
             fg: Color::indexed(1),
             ..Cell::BLANK
         };
-        assert_eq!(t.cell(&cell), (p.indexed[1], p.bg));
+        let pair = |c: Resolved| (c.fg, c.bg);
+        assert_eq!(pair(t.cell(&cell)), (p.indexed[1], p.bg));
         cell.flags = CellFlags::INVERSE;
-        assert_eq!(t.cell(&cell), (p.bg, p.indexed[1]));
+        assert_eq!(pair(t.cell(&cell)), (p.bg, p.indexed[1]));
         cell.flags = CellFlags::DIM;
-        let (fg, _) = t.cell(&cell);
+        let fg = t.cell(&cell).fg;
         assert!(fg.r < p.indexed[1].r);
-        let rev = CellColors {
-            palette: &p,
-            reverse: true,
-        };
-        assert_eq!(rev.cell(&Cell::BLANK), (p.bg, p.fg));
+        let rev = CellColors::new(&p, true, 1.0, false);
+        assert_eq!(pair(rev.cell(&Cell::BLANK)), (p.bg, p.fg));
     }
 }

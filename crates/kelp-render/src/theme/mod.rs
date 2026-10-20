@@ -110,6 +110,74 @@ pub fn builtin_themes() -> &'static [(&'static str, &'static str)] {
     &[("Kelp Dark", KELP_DARK), ("Kelp Light", KELP_LIGHT)]
 }
 
+/// sRGB 分量 → 线性亮度的查表。网格每格都可能要算对比度，不能每次 powf
+pub(crate) fn linear_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let v = i as f32 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    })
+}
+
+pub(crate) fn luminance_lut(lut: &[f32; 256], c: Rgb) -> f32 {
+    0.2126 * lut[c.r as usize] + 0.7152 * lut[c.g as usize] + 0.0722 * lut[c.b as usize]
+}
+
+fn luminance_f32(c: Rgb) -> f32 {
+    luminance_lut(linear_lut(), c)
+}
+
+/// minimum_contrast：`fg` 对 `bg` 的对比度不够 `min` 时调亮度。先往离背景更远的方向（前景比背景亮就往白，
+/// 否则往黑），取刚好达标的最小调整；那个方向到头都不够，再试另一边；都不够就取对比度更高的那一端
+pub(crate) fn readable(fg: Rgb, bg: Rgb, min: f32) -> Rgb {
+    let lb = luminance_f32(bg);
+    let ratio = |c: Rgb| {
+        let l = luminance_f32(c);
+        (l.max(lb) + 0.05) / (l.min(lb) + 0.05)
+    };
+    if ratio(fg) >= min {
+        return fg;
+    }
+    let mix = |t: Rgb, k: f32| {
+        let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k).round() as u8;
+        Rgb::new(m(fg.r, t.r), m(fg.g, t.g), m(fg.b, t.b))
+    };
+    let toward = |t: Rgb| {
+        if ratio(t) < min {
+            return None;
+        }
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..12 {
+            let mid = (lo + hi) / 2.0;
+            if ratio(mix(t, mid)) >= min {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        Some(mix(t, hi))
+    };
+    let (white, black) = (Rgb::new(255, 255, 255), Rgb::new(0, 0, 0));
+    let (first, second) = if luminance_f32(fg) >= lb {
+        (white, black)
+    } else {
+        (black, white)
+    };
+    toward(first)
+        .or_else(|| toward(second))
+        .unwrap_or(if ratio(white) >= ratio(black) {
+            white
+        } else {
+            black
+        })
+}
+
 impl Theme {
     /// 解析主题文件，合并 `config.toml` 的 `[colors]` 覆盖项，再推导 `[ui]` 缺的颜色。
     ///
@@ -487,6 +555,28 @@ overlay_text = "#cdd6f4"
         let (t, _) = Theme::from_toml(&src, &none()).unwrap();
         let r = contrast(rgb_of(t.ui.text), rgb_of(t.ui.tab_active_bg));
         assert!(r >= 4.5, "text 在活动 tab 上对比度 {r:.2}");
+    }
+
+    /// minimum_contrast 的调整：只调到刚好达标，方向是离背景更远的那一边，不直接换成黑白
+    #[test]
+    fn readable_moves_luminance_just_enough() {
+        let black = Rgb::new(0, 0, 0);
+        let c = readable(black, black, 1.1);
+        let r = contrast(c, black);
+        assert!((1.1..1.2).contains(&r), "{c:?} {r:.3}");
+        assert!(c.r < 40, "不能换成白: {c:?}");
+        // 浅灰字在白底上往黑调
+        let white = Rgb::new(255, 255, 255);
+        let c = readable(Rgb::new(240, 240, 240), white, 3.0);
+        assert!(
+            c.r < 240 && (3.0..3.2).contains(&contrast(c, white)),
+            "{c:?}"
+        );
+        // 已经达标的不动
+        assert_eq!(
+            readable(Rgb::new(200, 0, 0), black, 1.1),
+            Rgb::new(200, 0, 0)
+        );
     }
 
     #[test]

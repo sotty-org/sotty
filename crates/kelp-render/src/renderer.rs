@@ -38,6 +38,11 @@ pub struct RenderConfig {
     pub frame_latency: u32,
     /// 内嵌图片的纹理缓存
     pub images: ImageConfig,
+    /// 主题命名色（默认前景、背景和 0–15 号色）的文字对背景至少要有的 WCAG 对比度，不够时调亮度。
+    /// 程序指定的真彩色、emoji、图片和程序化字形不受影响。1 表示关闭，默认 1.1（只防止完全看不见）
+    pub minimum_contrast: f32,
+    /// 粗体的 0–7 号前景色换成 8–15 号（`[text] bold_is_bright`），默认关
+    pub bold_is_bright: bool,
 }
 
 impl Default for RenderConfig {
@@ -49,6 +54,8 @@ impl Default for RenderConfig {
             glyphs: GlyphConfig::default(),
             frame_latency: 2,
             images: ImageConfig::default(),
+            minimum_contrast: 1.1,
+            bold_is_bright: false,
         }
     }
 }
@@ -470,6 +477,22 @@ impl Renderer {
 
     /// 换主题。网格的颜色来自内核的调色板，app 还要对每个终端调用
     /// `set_palette(&theme.palette())`；UI 颜色由 app 画 UiList 时从 `renderer.theme().ui` 取。
+    /// 见 `RenderConfig::minimum_contrast`。变了就整屏重建
+    pub fn set_minimum_contrast(&mut self, ratio: f32) {
+        if ratio != self.cfg.minimum_contrast {
+            self.cfg.minimum_contrast = ratio;
+            self.generation += 1;
+        }
+    }
+
+    /// 见 `RenderConfig::bold_is_bright`。变了就整屏重建
+    pub fn set_bold_is_bright(&mut self, on: bool) {
+        if on != self.cfg.bold_is_bright {
+            self.cfg.bold_is_bright = on;
+            self.generation += 1;
+        }
+    }
+
     pub fn set_theme(&mut self, theme: Theme) {
         self.last_clear = theme.terminal.bg;
         self.cfg.theme = theme;
@@ -758,6 +781,8 @@ impl Frame<'_> {
                 origin,
                 focused: r.focused,
                 generation: r.generation,
+                min_contrast: r.cfg.minimum_contrast,
+                bold_is_bright: r.cfg.bold_is_bright,
             };
             stats = pane.update(snap, &mut build);
             snap.damage.clear();
@@ -766,13 +791,8 @@ impl Frame<'_> {
         // 这个 pane 本帧要画，它引用的页本帧不能被后面的 pane 或 UI 淘汰（审查 #1）
         r.glyphs.touch_pages(pane.page_mask());
         if self.clear.is_none() {
-            self.clear = Some(
-                CellColors {
-                    palette: &snap.palette,
-                    reverse: snap.reverse_video,
-                }
-                .default_bg(),
-            );
+            self.clear =
+                Some(CellColors::new(&snap.palette, snap.reverse_video, 1.0, false).default_bg());
         }
         // 图片实例每帧按快照重算（摆放很少）；纹理还没就绪的这一帧先不画，解码线程完成时会叫醒 app
         let mut images: [Vec<(wgpu::BindGroup, u32)>; 3] = Default::default();

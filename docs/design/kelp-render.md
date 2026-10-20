@@ -299,6 +299,9 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 
 - 快照给的是 `Color`（Default / Indexed / Rgb，§6.2），渲染端结合快照里的 `Palette` 解析成 RGBA。
 - 解析顺序：bold-as-bright（可配置）→ 反显（INVERSE 交换前景和背景；DECSCNM 整屏反显）→ 选区着色 → block 光标着色 → Dim（前景向背景混合 1/3，原型是乘以 2/3）→ Hidden（不画字形）。
+- bold-as-bright：`RenderConfig::bold_is_bright`（`set_bold_is_bright`），默认关。粗体的 0–7 号前景色换成 8–15 号，内核和快照不变。
+- minimum_contrast：`RenderConfig::minimum_contrast`（`set_minimum_contrast`），默认 1.1（WCAG 比值，1 表示关闭）。只作用于前景是主题命名色（默认前景、背景、0–15 号色，以及选区、光标色）的文字字形；程序指定的真彩色和 16–255 号色、emoji、图片、程序化字形（框线、块元素）、下划线不动。不够时调亮度：往离背景更远的方向（前景比背景亮就往白，否则往黑），取刚好达标的最小调整，不直接换成黑白。
+  - 开销【实测，release，负载约 50，30 次取最小】：48000 格颜色成片时每帧多约 50 µs；每格颜色都不同、八分之一不达标的最坏情况多约 210 µs。靠"上一格的组合"和不达标组合的直接映射缓存。程序用真彩色的格子（render-bench 的整屏随机场景）不走这条路。
 - 换主题时，app 改内核的基础调色板，内核在快照里带上新的 Palette，渲染端全屏重建。由于 OSC 4/10/11 的查询要内核应答，调色板数据归内核持有；**怎么解析成颜色归渲染端**。
 
 ### 5.4 程序化字形（sprite）
