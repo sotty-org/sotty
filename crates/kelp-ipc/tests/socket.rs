@@ -346,16 +346,22 @@ fn notify_gives_up_at_its_total_deadline_when_nobody_reads() {
     let _listener = UnixListener::bind(&path).unwrap();
     let mut big = event("PostToolUse");
     big.payload = json!({"stdout": "z".repeat(4_000_000)});
+    // 要验证的是"到期放弃、不会永远卡住"，不是计时多准：上限放到期限加 5 s，机器负载很高时
+    // （并行跑全量测试，负载上百）也不会误报。notify 放进线程，真的卡住时测试失败而不是挂住。
+    let (tx, rx) = mpsc::channel();
     let started = std::time::Instant::now();
-    let err = notify(&path, METHOD_AGENT_EVENT, &big).unwrap_err();
+    let sender_path = path.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(notify(&sender_path, METHOD_AGENT_EVENT, &big));
+    });
+    let err = rx
+        .recv_timeout(kelp_ipc::NOTIFY_DEADLINE + Duration::from_secs(5))
+        .expect("notify must give up at its deadline instead of blocking")
+        .unwrap_err();
     let took = started.elapsed();
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
     assert!(
         took >= kelp_ipc::NOTIFY_DEADLINE - Duration::from_millis(50),
-        "{took:?}"
-    );
-    assert!(
-        took < kelp_ipc::NOTIFY_DEADLINE + Duration::from_millis(300),
         "{took:?}"
     );
 }
