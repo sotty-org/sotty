@@ -531,8 +531,22 @@ impl App {
     }
 
     fn open_tab(&mut self, event_loop: &ActiveEventLoop) {
+        self.open_tab_in(event_loop, None, None);
+    }
+
+    /// 打开新 tab：`after` 给了就插在它右边（Duplicate tab），否则插在活动 tab 右边；
+    /// `cwd` 是新 shell 的工作目录，没给就继承 Kelp 进程的。
+    fn open_tab_in(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        after: Option<TabId>,
+        cwd: Option<std::path::PathBuf>,
+    ) {
         let previous = self.tabs.active();
-        let id = self.tabs.open();
+        let id = match after {
+            Some(after) => self.tabs.open_after(after),
+            None => self.tabs.open(),
+        };
         let grid = self
             .window
             .as_ref()
@@ -561,6 +575,7 @@ impl App {
                 .collect();
             let options = SpawnOptions {
                 env,
+                cwd,
                 ..Default::default()
             };
             match Pane::spawn(core, grid, options, gate, listener) {
@@ -581,6 +596,50 @@ impl App {
         }
         info!("opened {id:?}, {} tabs", self.tabs.len());
         self.tab_switched(previous);
+    }
+
+    /// Duplicate tab：在 `id` 右边开一个新 tab，工作目录用它最近一次 OSC 7 报告的目录；
+    /// 没报告过（或者那个目录已经没了）就用主目录。新 tab 成为活动 tab。
+    #[expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")]
+    fn duplicate_tab(&mut self, event_loop: &ActiveEventLoop, id: TabId) {
+        let cwd = duplicate_cwd(
+            self.panes.get(&id).and_then(Pane::cwd),
+            std::env::var_os("HOME").map(std::path::PathBuf::from),
+        );
+        self.open_tab_in(event_loop, Some(id), cwd);
+    }
+
+    /// Rename tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
+    #[expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")]
+    fn rename_tab(&mut self, id: TabId, name: Option<&str>) {
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.set_custom_title(name);
+        }
+        self.update_title();
+        self.redraw();
+    }
+
+    /// Close other tabs / Close tabs to the right（below）：要关的 tab 里有任务在跑时合成
+    /// 一次确认（不逐个问），然后逐个关。`ids` 来自 TabList::others / after。
+    #[expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")]
+    fn close_tabs(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        ids: Vec<TabId>,
+        kind: crate::closing::CloseMany,
+    ) {
+        let busy = ids
+            .iter()
+            .filter(|id| self.panes.get(id).is_some_and(Pane::is_running))
+            .count();
+        if let Some((title, body)) = crate::closing::close_many_prompt(kind, busy)
+            && !confirm_modal(title, &body, "Close")
+        {
+            return;
+        }
+        for id in ids {
+            self.close_tab(event_loop, id);
+        }
     }
 
     fn close_tab(&mut self, event_loop: &ActiveEventLoop, id: TabId) {
@@ -2870,6 +2929,15 @@ const NERD_FONT_MISSING: &str =
 /// Cmd+= / Cmd+- 每次改多少 pt。
 const FONT_SIZE_STEP: f32 = 1.0;
 
+/// Duplicate tab 用的工作目录：原 tab 报告的目录还在就用它，否则用主目录（从 Finder 启动
+/// 时 Kelp 自己的工作目录是 /，不能让新 shell 落在那里）。
+fn duplicate_cwd(
+    reported: Option<std::path::PathBuf>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    reported.filter(|p| p.is_dir()).or(home)
+}
+
 /// 模态确认框（kelp_platform::confirm）：Cancel 由 Esc 触发，回车不会确认。别的平台还没有
 /// 原生确认框，直接放行，和以前的行为一样。
 fn confirm_modal(title: &str, body: &str, confirm_label: &str) -> bool {
@@ -3672,6 +3740,24 @@ mod tests {
         assert!(!pending.applies(7, true, Some(b)), "switched away");
         assert!(!pending.applies(7, true, None), "closed");
         assert!(!pending.applies(6, true, Some(a)), "stale sheet");
+    }
+
+    #[test]
+    fn duplicate_opens_in_the_reported_directory_or_home() {
+        use std::path::PathBuf;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Some(PathBuf::from("/home/u"));
+        assert_eq!(
+            duplicate_cwd(Some(tmp.path().to_owned()), home.clone()),
+            Some(tmp.path().to_owned())
+        );
+        assert_eq!(duplicate_cwd(None, home.clone()), home, "never reported");
+        assert_eq!(
+            duplicate_cwd(Some(tmp.path().join("gone")), home.clone()),
+            home,
+            "the directory is gone"
+        );
+        assert_eq!(duplicate_cwd(None, None), None);
     }
 
     #[test]
