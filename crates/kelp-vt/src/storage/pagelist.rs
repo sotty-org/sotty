@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use super::page::{Page, Row};
+use super::page::{Page, Row, RowMut};
 
 /// 每页大约放这么多格子（480 KB）。不超过 u16 样式 id 能表示的数量，所以一页里的
 /// 样式再多也装得下。
@@ -104,6 +104,18 @@ impl PageList {
     #[inline]
     pub(crate) fn active_base(&self) -> usize {
         self.tail().rows.len() - self.rows as usize
+    }
+
+    /// 活动区第 0 行的上一行，也就是 scrollback 的最后一行；没有 scrollback 时是 `None`。
+    pub(crate) fn row_above_active_mut(&mut self) -> Option<RowMut<'_>> {
+        let base = self.active_base();
+        if base > 0 {
+            return Some(self.tail_mut().row_mut(base - 1));
+        }
+        let i = self.pages.len().checked_sub(2)?;
+        let page = &mut self.pages[i];
+        let last = page.rows.len().checked_sub(1)?;
+        Some(page.row_mut(last))
     }
 
     /// 整屏上滚一行：活动区顶上那一行进 scrollback，底部补一个空行。

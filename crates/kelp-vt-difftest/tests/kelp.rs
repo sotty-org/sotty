@@ -69,3 +69,24 @@ fn resize_cases_match_ghostty() {
         "列数不变的 resize 用例不一致：{strict:?}"
     );
 }
+
+/// DCH 在第 0 行、上一行是 scrollback 的最后一行时，那一行可能在上一页里（换页时活动区整个
+/// 搬进新页）。前面垫的行数扫过一次换页，每次都和 libghostty 比。
+#[test]
+fn dch_row0_after_history_head_across_pages() {
+    let mut bad = Vec::new();
+    for k in 2960..3020 {
+        let mut s: String = (0..k).map(|i| format!("{i}\r\n")).collect();
+        s.push_str("\t\tabc叠\r\n\r\n\r\n\r\n\r\n\x1b[1;2H\x1b[P\x1b[6;1H");
+        let mut kelp = Kelp::new(COLS, ROWS, 16 << 20);
+        let mut g = Ghostty::new(COLS, ROWS, Scrollback::Lines(100_000));
+        kelp.feed(s.as_bytes());
+        g.feed(s.as_bytes());
+        kelp.resize(COLS, ROWS + 1);
+        g.resize(COLS, ROWS + 1);
+        if !diff(&mut kelp, &mut g, Compare::default()).is_empty() {
+            bad.push(k);
+        }
+    }
+    assert!(bad.is_empty(), "垫这么多行时 kelp ≠ ghostty：{bad:?}");
+}

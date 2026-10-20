@@ -656,7 +656,6 @@ impl State {
         repair_wide(&mut r, cols - 1, cols);
     }
 
-    /// DCH：删掉光标处起的 `n` 格，右边的内容左移，行尾补空。
     /// DCH。删除区间的两条边界和行尾照 libghostty 的 `splitCellBoundary` 处理：只拆开会被切成
     /// 两半的宽字符（边界落在它的后半格上）。原先边界上的宽字符首格也会被清掉，`a中\r\e[P` 删掉
     /// `a` 之后 `中` 跟着没了（复查发现，readline、zsh 在中文前面删字符都会碰到）。
@@ -667,14 +666,15 @@ impl State {
         let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
         screen.cursor.pending_wrap = false;
         let n = (n.max(1) as usize).min(cols - x);
-        // 行首是从上一行折下来的宽字符：上一行行尾的 spacer head 清掉。
-        if x <= 1 && y > 0 && screen.row_mut(y).cells[0].wide() == Wide::Wide {
-            let mut prev = screen.row_mut(y - 1);
-            if prev.row.flags.contains(RowFlags::WRAPPED)
-                && prev.cells[cols - 1].wide() == Wide::SpacerHead
-            {
-                prev.set(cols - 1, blank);
-            }
+        // 行首是从上一行折下来的宽字符：上一行行尾的 spacer head 清掉。第 0 行的上一行在
+        // scrollback 里，libghostty 的 `page_pin.up(1)` 也会走到那里。
+        if x <= 1
+            && screen.row_mut(y).cells[0].wide() == Wide::Wide
+            && let Some(mut prev) = screen.row_above_mut(y)
+            && prev.row.flags.contains(RowFlags::WRAPPED)
+            && prev.cells[cols - 1].wide() == Wide::SpacerHead
+        {
+            prev.set(cols - 1, blank);
         }
         let mut r = screen.row_mut(y);
         split_wide_at(&mut r, x, blank);
@@ -771,8 +771,6 @@ fn cell_with_wide(mut c: Cell, wide: Wide) -> Cell {
     c
 }
 
-/// 要往 `x` 写东西之前：如果它是宽字符的一半，把另一半清掉。
-#[inline]
 /// 第 `x` 格是宽字符的后半格时，`x` 左边的边界会把它切成两半：整个清掉（带当前背景色）。
 fn split_wide_at(r: &mut RowMut<'_>, x: usize, blank: Cell) {
     if x > 0 && x < r.cells.len() && r.cells[x].wide() == Wide::SpacerTail {
@@ -781,6 +779,8 @@ fn split_wide_at(r: &mut RowMut<'_>, x: usize, blank: Cell) {
     }
 }
 
+/// 要往 `x` 写东西之前：如果它是宽字符的一半，把另一半清掉。
+#[inline]
 fn clear_wide_at(r: &mut RowMut<'_>, x: usize) {
     if x >= r.cells.len() {
         return;
