@@ -521,8 +521,12 @@ impl TerminalCore for AlacrittyTerminal {
         self.base = palette.clone();
     }
 
-    /// 联调用的后端只清选区和 scrollback，不区分提示符、不删光标行以上的行。
+    /// 联调用的后端只清选区和 scrollback，不区分提示符、不删光标行以上的行。alt screen 上和
+    /// kelp-vt 一样什么都不做。
     fn clear_to_start(&mut self) -> ClearOutcome {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return ClearOutcome::Ignored;
+        }
         self.term.selection = None;
         self.term.clear_screen(ClearMode::Saved);
         ClearOutcome::Cleared

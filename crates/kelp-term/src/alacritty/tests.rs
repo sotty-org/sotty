@@ -483,3 +483,19 @@ fn clear_to_start_drops_scrollback_and_selection() {
     assert_eq!(s.viewport.history, 0);
     assert_eq!(text(&s.rows[0]), "3");
 }
+
+#[test]
+fn clear_to_start_ignores_the_alt_screen() {
+    let mut t = term(20, 3);
+    feed(&mut t, "1\r\n2\r\n3\r\n4\r\n5\x1b[?1049h\x1b[Hfull");
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 0, col: 0 },
+        kind: SelectionKind::Line,
+    });
+    assert_eq!(t.clear_to_start(), kelp_core::ClearOutcome::Ignored);
+    assert_eq!(t.selection_text().as_deref(), Some("full\n"), "选区还在");
+    feed(&mut t, "\x1b[?1049l");
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    assert_eq!(s.viewport.history, 2, "主屏的 scrollback 也没动");
+}
