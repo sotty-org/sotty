@@ -242,3 +242,33 @@ fn arc_edges_match_straight_lines_exactly() {
         assert_eq!(col, hcol, "{c} 的水平出口和 ─ 不一样");
     }
 }
+
+/// 复查补充 #3：圆角的抗锯齿不能伸出格子（旁边是空格时会看到一个淡点）
+#[test]
+fn arcs_stay_inside_the_cell() {
+    for (adv, asc, desc) in [
+        (6.0, 7.0, 2.0),
+        (7.0, 9.0, 3.0),
+        (15.4, 20.0, 6.0),
+        (9.0, 15.0, 4.0),
+    ] {
+        let m = CellMetrics::from_font(12.0, adv, asc, desc, 0.0, 1.0, 1.0, 5.0);
+        for c in ['╭', '╮', '╯', '╰'] {
+            let out = draw_char(c, 1, &m);
+            let (x, y) = (out.offset[0] as i32, out.offset[1] as i32);
+            assert!(
+                x >= 0 && y >= 0,
+                "{c} 在 {}x{} 下伸出左上: {:?}",
+                m.cell_w,
+                m.cell_h,
+                out.offset
+            );
+            assert!(
+                x + out.width as i32 <= m.cell_w as i32 && y + out.height as i32 <= m.cell_h as i32,
+                "{c} 在 {}x{} 下伸出右下",
+                m.cell_w,
+                m.cell_h
+            );
+        }
+    }
+}

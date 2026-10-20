@@ -50,10 +50,13 @@ pub enum SkipReason {
     Occluded,
     /// 已不再返回：同步输出中也照常出帧（画快照里现有的内容）
     SyncHeld,
-    /// 内部使用：present 时超时，对外表现为 `NeedsRedraw`
+    /// present 超时。第一次超时返回 `NeedsRedraw`；连续超时、开始退避的那一次返回这个
     Timeout,
-    /// 内部使用：surface 失效、重新 configure 后仍然失败，对外表现为 `NeedsRedraw`
+    /// surface 失效、重新 configure 后仍然失败。第一次返回 `NeedsRedraw`；连续失败时返回这个
     Reconfigured,
+    /// present 连续超时后的退避期内，这一帧没有去 acquire。不是新的失败，
+    /// 等 `next_wakeup` 给出的时间再请求一帧即可
+    Backoff,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -683,7 +686,12 @@ impl Frame<'_> {
         // 同步输出中内核没写快照，平时不用动；但如果图集页被淘汰过（别的 pane 干的）、或者度量和位置变了，
         // 已有的实例会画错字（复查 #3）。这时用快照里现有的行整屏重建，但不清 damage：同步结束后的
         // 变化照常由下一帧吸收。
-        let stale = pane.is_stale(r.glyphs.atlas_epoch(), r.generation, origin);
+        let stale = pane.is_stale(
+            r.glyphs.atlas_epoch(),
+            r.generation,
+            origin,
+            r.glyphs.ready_seq(),
+        );
         if !snap.sync_held || stale {
             let metrics = r.cell_metrics();
             let mut build = BuildCtx {
@@ -820,9 +828,10 @@ impl Frame<'_> {
         // acquire 放在最后，CPU 的工作和等 drawable 重叠（§7.3）
         let (frame, view) = match &r.target {
             Target::Surface { .. } if !r.backoff.allow(self.now) => {
-                // 退避期内不去 acquire：每次超时会阻塞约 1 s（复查 #5）
+                // 退避期内不去 acquire：每次超时会阻塞约 1 s（复查 #5）。用单独的原因，
+                // app 不要把它再算成一次失败，否则两层退避叠在一起
                 r.ctx.queue.submit([encoder.finish()]);
-                return FrameOutcome::Skipped(SkipReason::Timeout);
+                return FrameOutcome::Skipped(SkipReason::Backoff);
             }
             Target::Surface { surface, config } => {
                 let got = acquire_with_retry(

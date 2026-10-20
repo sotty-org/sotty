@@ -96,6 +96,22 @@ impl Canvas {
         }
     }
 
+    /// 清掉格子外面（余量里）的像素。圆角这类贴着边缘结束的笔画，抗锯齿会伸出格子 1 px，
+    /// 旁边是空格时能看到一个淡点
+    pub fn clip_to_cell(&mut self, width: u32) {
+        let (x0, x1) = (self.pad_x as usize, (self.pad_x + width) as usize);
+        let (y0, y1) = (self.pad_y as usize, (self.pad_y + self.height) as usize);
+        let stride = self.stride as usize;
+        for (y, row) in self.pixels.chunks_exact_mut(stride).enumerate() {
+            if y < y0 || y >= y1 {
+                row.fill(0);
+            } else {
+                row[..x0.min(stride)].fill(0);
+                row[x1.min(stride)..].fill(0);
+            }
+        }
+    }
+
     /// 左右翻转整张画布（以 cell 中线为轴）
     pub fn flip_horizontal(&mut self) {
         if self.stride == 0 {

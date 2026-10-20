@@ -806,12 +806,20 @@ impl PaneView {
         bytes.get()
     }
 
-    /// 已有的实例是不是可能画错：图集页被淘汰过、度量变了、或者网格挪了位置
-    pub(crate) fn is_stale(&self, atlas_epoch: u64, generation: u64, origin: [f32; 2]) -> bool {
+    /// 已有的实例是不是需要重建：图集页被淘汰过、度量变了、网格挪了位置，或者有画着占位块的行
+    /// 而字形已经从 worker 回来了（同步输出期间也要换掉占位块，复查补充 #1）
+    pub(crate) fn is_stale(
+        &self,
+        atlas_epoch: u64,
+        generation: u64,
+        origin: [f32; 2],
+        ready_seq: u64,
+    ) -> bool {
         !self.instances.is_empty()
             && (atlas_epoch != self.atlas_epoch
                 || generation != self.generation
-                || origin != self.origin)
+                || origin != self.origin
+                || (ready_seq != self.ready_seq && self.pending.iter().any(|&p| p)))
     }
 
     /// 所有行引用的图集页，Frame 每帧 touch 它们

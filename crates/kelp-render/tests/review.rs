@@ -490,3 +490,28 @@ fn sync_held_pane_survives_eviction_by_another_pane() {
     let end = a.settle(&mut r);
     assert_ne!(end, before);
 }
+
+/// 复查补充 #1：同步输出期间字形从 worker 回来了，占位块要换掉，不能留到 ESU
+#[test]
+fn sync_held_pane_swaps_placeholders_when_glyphs_arrive() {
+    let mut r = renderer_with(GlyphConfig {
+        sync_budget: Duration::ZERO,
+        ..Default::default()
+    });
+    let mut p = Pane::new(&r, "中文字符测试\r\n\r\n\r\n");
+    p.term.snapshot(&mut p.snap);
+    r.render(&mut p.view, &mut p.snap);
+    p.term.advance(b"\x1b[?2026h", Instant::now());
+    p.term.snapshot(&mut p.snap);
+    assert!(p.snap.sync_held);
+    std::thread::sleep(Duration::from_millis(300));
+    let rect = r.window_rect();
+    let mut f = r.begin_frame();
+    f.pane(&mut p.view, &mut p.snap, rect);
+    f.present();
+    let img = r.read_offscreen().unwrap().2;
+    assert!(
+        ink_first_row(&r, &img) > 300,
+        "同步输出期间占位块没有换成字形"
+    );
+}

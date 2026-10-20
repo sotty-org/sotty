@@ -419,6 +419,8 @@ fn arc(c: &mut Canvas, m: &Metrics, corner: Corner) {
     if let Some(p) = pb.finish() {
         c.stroke_path(&p, t, LineCap::Butt);
     }
+    // Kelp: 末端的抗锯齿会伸出格子 1 px（6×9 的 ╮ 外面最高 128），裁掉
+    c.clip_to_cell(m.cell_w);
     // Kelp: 抗锯齿描边在格子边缘只有约 223，外面还有一圈约 32 的虚边，和 ─ │ 的实心 255 接不严。
     // 把圆角接触的两条边缘线改成和直线完全一样：线宽范围内 255，范围外清零。
     let (cw, ch) = (m.cell_w as i32, m.cell_h as i32);
