@@ -1682,3 +1682,34 @@ fn in_flight_chunks_share_the_byte_limit() {
     assert_eq!(r, "", "q=2");
     assert_eq!(t.st.graphics.image_count(), 1);
 }
+
+/// OSC 7 的主机名和路径一起更新：裸路径、空主机名时主机名清掉；被拒的 OSC 7 两个都不动。
+#[test]
+fn cwd_host_follows_accepted_osc7() {
+    let mut t = term();
+    let osc7 = |t: &mut Terminal, url: &str| {
+        t.advance(format!("\x1b]7;{url}\x07").as_bytes(), Instant::now())
+    };
+    assert_eq!((t.cwd(), t.cwd_host()), (None, None));
+    osc7(&mut t, "file://mac.local/Users/a");
+    assert_eq!(
+        (t.cwd(), t.cwd_host()),
+        (Some("/Users/a"), Some("mac.local"))
+    );
+    osc7(&mut t, "/tmp/plain");
+    assert_eq!(
+        (t.cwd(), t.cwd_host()),
+        (Some("/tmp/plain"), None),
+        "裸路径清掉主机名"
+    );
+    osc7(&mut t, "kitty-shell-cwd://remote/srv");
+    assert_eq!((t.cwd(), t.cwd_host()), (Some("/srv"), Some("remote")));
+    osc7(&mut t, "file://bad\x1bhost/etc");
+    assert_eq!(
+        (t.cwd(), t.cwd_host()),
+        (Some("/srv"), Some("remote")),
+        "主机名带控制字符：整条拒收，原值保留"
+    );
+    osc7(&mut t, "file:///home/b");
+    assert_eq!((t.cwd(), t.cwd_host()), (Some("/home/b"), None), "空主机名");
+}

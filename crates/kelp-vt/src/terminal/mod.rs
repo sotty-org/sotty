@@ -48,6 +48,8 @@ pub(crate) struct State {
     title: String,
     icon_title: String,
     cwd: Option<String>,
+    /// 和 `cwd` 同一条 OSC 7 里的主机名，见 `TerminalCore::cwd_host`。
+    cwd_host: Option<String>,
     identity: Identity,
     cursor_shape: CursorShape,
     cursor_blink: bool,
@@ -169,6 +171,7 @@ impl Terminal {
                 title: String::new(),
                 icon_title: String::new(),
                 cwd: None,
+                cwd_host: None,
                 identity: config.identity,
                 cursor_shape: CursorShape::Block,
                 cursor_blink: false,
@@ -486,6 +489,10 @@ impl TerminalCore for Terminal {
 
     fn cwd(&self) -> Option<&str> {
         self.st.cwd.as_deref()
+    }
+
+    fn cwd_host(&self) -> Option<&str> {
+        self.st.cwd_host.as_deref()
     }
 
     fn title(&self) -> &str {
