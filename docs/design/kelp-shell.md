@@ -645,7 +645,7 @@ kelp import itermcolors PATH [--write]
 **Ghostty 的映射**（kelp-f1 2026-10-20：只导入用户自己的配置和主题文件，Ghostty 自带的主题库不打包、不抄、不读；两个默认路径都支持）
 - 【事实】读法照 Ghostty 源码（MIT，`experiments/.tools/ghostty`，2026-10-18 的 765ea37）的行为，只参照行为，没有拷贝代码：
   - 默认文件按这个顺序读，后读的覆盖先读的：`$XDG_CONFIG_HOME/ghostty/config`、`…/config.ghostty`，再是 `~/Library/Application Support/com.mitchellh.ghostty/` 下的 `config`、`config.ghostty`（`Config.zig` 的 `loadDefaultFiles`）。官网文档写的是 `config.ghostty` 在前，和源码相反，以源码为准。`XDG_CONFIG_HOME` 非空就用（`os/xdg.zig`，不要求是绝对路径），否则 `~/.config`；
-  - `config-file`：默认文件全部读完以后才读引用的文件，按出现的顺序，嵌套的引用排在队尾，每个文件只读一次（`loadRecursiveFiles`）。相对路径相对于写这一行的文件，`~/` 展开成家目录，`?` 开头表示文件可以不存在，空值清空还没读的引用。导入最多读 32 个文件；
+  - `config-file`：默认文件全部读完以后才读引用的文件，按出现的顺序，嵌套的引用排在队尾（`loadRecursiveFiles`）。同一个路径只按 config-file 读一次，再遇到就跳过；默认文件不算在内，config-file 指回默认文件时会再读一遍。相对路径相对于写这一行的文件，取 realpath 后再比较，文件不存在时按字面处理 `.` 和 `..`；`~/` 展开成家目录、绝对路径原样用，这两种不取 realpath（`path.zig` 的 `expand`）。`?` 开头表示文件可以不存在，空值清空还没读的引用。导入最多读 32 个文件；
   - 主题：`theme = 名字` 或 `light:A,dark:B`（两个都要写）。名字只在 `$XDG_CONFIG_HOME/ghostty/themes/` 里找（`theme.zig`），也可以是绝对路径或 `~/` 开头；名字里有 `/` 而又不是绝对路径时 Ghostty 报错，这里也不导入。主题文件就是一份 Ghostty 配置，先生效，主配置再覆盖上去；
   - 颜色：`#rrggbb`、`rrggbb`、`#rgb`、`rgb`（`terminal/color.zig` 的 `RGB.parse`）。
 - 主题按这个顺序找：

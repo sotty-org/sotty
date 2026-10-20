@@ -1,6 +1,7 @@
 //! 生成 TOML 文本用的小工具。toml crate 只开了读，写的部分自己拼，只用到字符串和数字。
 
-/// TOML 的基本字符串（带引号），控制字符、引号和反斜杠都转义。
+/// TOML 的基本字符串（带引号），控制字符、bidi 控制字符、引号和反斜杠都转义。预览时这些文字
+/// 会打印到终端上；`\uXXXX` 读回来是同一个字符，写进文件也不影响。
 pub fn string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -10,7 +11,9 @@ pub fn string(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c if c.is_control() || crate::report::is_bidi_control(c) => {
+                out.push_str(&format!("\\u{:04X}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -40,6 +43,11 @@ mod tests {
         // 生成的字符串 toml crate 能读回来。
         let t: toml::Table = format!("k = {}", string("x\"\\\u{7}y")).parse().unwrap();
         assert_eq!(t["k"].as_str(), Some("x\"\\\u{7}y"));
+        // bidi 控制字符转义后读回来不变。
+        let name = "Evil\u{202e}txt.exe";
+        assert_eq!(string(name), "\"Evil\\u202Etxt.exe\"");
+        let t: toml::Table = format!("k = {}", string(name)).parse().unwrap();
+        assert_eq!(t["k"].as_str(), Some(name));
     }
 
     #[test]

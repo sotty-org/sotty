@@ -1,4 +1,6 @@
-# Made up for Kelp's import tests: a user theme that shares its name with a bundled Kelp theme.
+# For Kelp's import tests: a user theme that shares its name with a bundled Kelp theme.
+# The colors are the Nord palette (https://github.com/nordtheme/nord, MIT; the license text
+# is in crates/kelp-render/themes/LICENSE-nord).
 [meta]
 name = "Nord"
 

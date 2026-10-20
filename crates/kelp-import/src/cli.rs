@@ -242,7 +242,9 @@ fn ghostty_import(
         }
     };
     let (files, include_report) =
-        ghostty::follow_includes(roots, home, &mut |p: &Path| lookup(p, home));
+        ghostty::follow_includes(roots, home, &mut |p: &Path| lookup(p, home), &|p: &Path| {
+            fs::canonicalize(p)
+        });
     read_from.extend(files.iter().map(|f| clean_middle(&f.label, 200)));
 
     let themes_dir = dir.map(|d| d.join("themes"));
@@ -286,9 +288,17 @@ fn lookup(path: &Path, home: Option<&Path>) -> Lookup {
     }
 }
 
-/// 打印用的路径：家目录换成 `~`。
+/// 打印用的路径：家目录换成 `~`。config-file 的相对路径取过 realpath，家目录本身带符号链接
+/// 时（比如 macOS 的 /var → /private/var）也要认得出来，所以再拿家目录的 realpath 比一次。
 fn label(path: &Path, home: Option<&Path>) -> String {
-    match home.and_then(|h| path.strip_prefix(h).ok()) {
+    let rest = home.and_then(|h| {
+        path.strip_prefix(h).ok().map(Path::to_owned).or_else(|| {
+            path.strip_prefix(fs::canonicalize(h).ok()?)
+                .ok()
+                .map(Path::to_owned)
+        })
+    });
+    match rest {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     }

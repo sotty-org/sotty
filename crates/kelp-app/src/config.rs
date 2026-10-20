@@ -1252,6 +1252,14 @@ mod tests {
 
     /// `kelp import` 写文件的目录和这里读配置的目录要是同一个。
     #[test]
+    fn import_takes_the_same_font_sizes() {
+        assert_eq!(
+            kelp_import::FONT_SIZE,
+            f64::from(MIN_FONT_SIZE)..=f64::from(MAX_FONT_SIZE)
+        );
+    }
+
+    #[test]
     fn import_writes_where_kelp_reads() {
         let os = |s: &str| Some(std::ffi::OsString::from(s));
         for (xdg, home) in [
