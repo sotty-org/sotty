@@ -1,7 +1,8 @@
 [package]
 name = "kelp-rec"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "PTY 录制器：录下真实 agent CLI 会话，供 kelp-vt 差分回放、基准和协议抓包使用"
 
 [dependencies]
