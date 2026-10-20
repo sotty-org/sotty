@@ -900,7 +900,7 @@ pub enum Place {
 - **和 run loop 的关系**：弹菜单会转一个嵌套的 run loop，所以 `kelp_platform::pop_up_menu` 把弹出推到这一轮事件处理之后（`performSelector:withObject:afterDelay:0`），菜单项选中时只发一个 `UserEvent::ContextCommand` 给自己，不在菜单回调里改状态，也不持有内核锁（§6 的规则）。弹菜单之前结束正在进行的鼠标手势（选区拖动、tab 拖动、按住 ×），因为菜单接管了鼠标，它们收不到松开。
 - **sheet 里的编辑快捷键**：菜单栏的 Copy、Paste、Select all 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。【推断】不这样做的话，Rename sheet 里按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。
 - **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
-- **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `cwd_source`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
+- **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `place_new_tab`、`tab_menu_action`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
 - 【待验证】别的平台还没有右键菜单：`pop_up_context_menu` 返回 false，按下照常处理。
 
 ## 11. 打包（`scripts/package-macos.sh`）

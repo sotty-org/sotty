@@ -561,8 +561,9 @@ impl App {
         cwd: Option<std::path::PathBuf>,
     ) {
         let previous = self.tabs.active();
+        let (id, source) = place_new_tab(&mut self.tabs, after);
         let cwd = cwd.or_else(|| {
-            let source = cwd_source(after, previous).and_then(|id| self.panes.get(&id));
+            let source = source.and_then(|id| self.panes.get(&id));
             new_tab_cwd(
                 source.map_or(Foreground::Shell, Pane::foreground_cwd),
                 source.and_then(Pane::cwd),
@@ -570,10 +571,6 @@ impl App {
                 std::env::var_os("HOME").map(std::path::PathBuf::from),
             )
         });
-        let id = match after {
-            Some(after) => self.tabs.open_after(after),
-            None => self.tabs.open(),
-        };
         let grid = self
             .window
             .as_ref()
@@ -631,12 +628,6 @@ impl App {
         }
         info!("opened {id:?}, {} tabs", self.tabs.len());
         self.tab_switched(previous);
-    }
-
-    /// Duplicate tab：在 `id` 右边开一个新 tab，工作目录按 [`new_tab_cwd`] 从 `id` 取。
-    /// 新 tab 成为活动 tab。
-    fn duplicate_tab(&mut self, event_loop: &ActiveEventLoop, id: TabId) {
-        self.open_tab_in(event_loop, Some(id), None);
     }
 
     /// Rename tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
@@ -2532,20 +2523,21 @@ impl App {
                 if !self.tabs.iter().any(|t| t == tab) {
                     return;
                 }
-                match item {
-                    Item::NewTab => self.open_tab_in(event_loop, Some(tab), None),
-                    Item::DuplicateTab => self.duplicate_tab(event_loop, tab),
-                    Item::RenameTab => self.ask_rename(tab),
-                    Item::CloseTab => {
+                match tab_menu_action(item, tab) {
+                    Some(TabMenuAction::OpenAfter(tab)) => {
+                        self.open_tab_in(event_loop, Some(tab), None)
+                    }
+                    Some(TabMenuAction::Rename(tab)) => self.ask_rename(tab),
+                    Some(TabMenuAction::Close(tab)) => {
                         if self.confirm_close_tab(tab) {
                             self.close_tab(event_loop, tab);
                         }
                     }
-                    Item::CloseOtherTabs => {
+                    Some(TabMenuAction::CloseOthers(tab)) => {
                         let ids = self.tabs.others(tab);
                         self.close_tabs(event_loop, ids, crate::closing::CloseMany::Others);
                     }
-                    Item::CloseTabsAfter => {
+                    Some(TabMenuAction::CloseAfter(tab)) => {
                         let ids = self.tabs.after(tab);
                         let kind = if self.tabs_vertical() {
                             crate::closing::CloseMany::Below
@@ -2554,7 +2546,7 @@ impl App {
                         };
                         self.close_tabs(event_loop, ids, kind);
                     }
-                    _ => {}
+                    None => {}
                 }
             }
             ContextTarget::Grid { tab, link } => {
@@ -3193,10 +3185,41 @@ const NERD_FONT_MISSING: &str =
 /// Cmd+= / Cmd+- 每次改多少 pt。
 const FONT_SIZE_STEP: f32 = 1.0;
 
-/// 新 tab 的目录从哪个 tab 取：tab 右键菜单的 New tab、Duplicate tab 从被点的 tab（`after`）
-/// 取，不是活动 tab；⌘T 从活动 tab 取。
-fn cwd_source(after: Option<TabId>, active: Option<TabId>) -> Option<TabId> {
-    after.or(active)
+/// 在 `tabs` 里给新 tab 占位，返回新 tab 和取工作目录的来源 tab。`after` 是 tab 右键菜单里
+/// 被点的 tab（New tab、Duplicate tab）：插在它右边，目录也从它取，不是活动 tab。⌘T 没有
+/// `after`：插在活动 tab 右边，从开之前的活动 tab 取。第一个 tab 没有来源。
+fn place_new_tab(tabs: &mut TabList, after: Option<TabId>) -> (TabId, Option<TabId>) {
+    let source = after.or(tabs.active());
+    let id = match after {
+        Some(after) => tabs.open_after(after),
+        None => tabs.open(),
+    };
+    (id, source)
+}
+
+/// tab 右键菜单的一项要做的事。都作用在被点的 tab 上，不是活动 tab。New tab 和 Duplicate
+/// tab 现在做的事一样（kelp-shell.md §10.6）：在被点的 tab 右边开新 tab，目录从它取。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabMenuAction {
+    OpenAfter(TabId),
+    Rename(TabId),
+    Close(TabId),
+    CloseOthers(TabId),
+    /// Close tabs to the right（竖排时 below）。
+    CloseAfter(TabId),
+}
+
+fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuAction> {
+    Some(match item {
+        Item::NewTab | Item::DuplicateTab => TabMenuAction::OpenAfter(clicked),
+        Item::RenameTab => TabMenuAction::Rename(clicked),
+        Item::CloseTab => TabMenuAction::Close(clicked),
+        Item::CloseOtherTabs => TabMenuAction::CloseOthers(clicked),
+        Item::CloseTabsAfter => TabMenuAction::CloseAfter(clicked),
+        Item::Copy | Item::Paste | Item::SelectAll | Item::OpenLink | Item::CopyLink => {
+            return None;
+        }
+    })
 }
 
 /// 光标闪烁下一次要醒来的时刻。`paused`：窗口被遮挡（看不见，也不画）或者 GPU 设备丢了
@@ -4078,17 +4101,65 @@ mod tests {
 
     #[test]
     fn the_tab_menu_takes_the_directory_from_the_clicked_tab() {
-        let mut tabs = TabList::default();
-        let a = tabs.open();
-        let b = tabs.open();
-        tabs.select_index(0);
-        assert_eq!(tabs.active(), Some(a));
-        // 在非活动的 B 上右键选 New tab 或 Duplicate tab：从 B 取，不是活动的 A。
-        assert_eq!(cwd_source(Some(b), tabs.active()), Some(b));
-        // ⌘T：从活动 tab 取。
-        assert_eq!(cwd_source(None, tabs.active()), Some(a));
         // 第一个 tab：没有来源。
-        assert_eq!(cwd_source(None, None), None);
+        let mut first = TabList::default();
+        assert_eq!(place_new_tab(&mut first, None).1, None);
+        // A、B、C 三个 tab，活动的是 A。
+        let three = || {
+            let mut tabs = TabList::default();
+            let ids = [tabs.open(), tabs.open(), tabs.open()];
+            tabs.select_index(0);
+            (tabs, ids)
+        };
+        let (mut tabs, [a, b, c]) = three();
+        assert_eq!(tabs.active(), Some(a));
+        // 在非活动的 B 上右键选 New tab 或 Duplicate tab：插在 B 右边，从 B 取，不是活动的 A。
+        for item in [Item::NewTab, Item::DuplicateTab] {
+            let Some(TabMenuAction::OpenAfter(after)) = tab_menu_action(item, b) else {
+                panic!("{item:?} does not open a tab");
+            };
+            let (mut tabs, _) = three();
+            let (new, source) = place_new_tab(&mut tabs, Some(after));
+            assert_eq!(source, Some(b), "{item:?}");
+            let order: Vec<TabId> = tabs.iter().collect();
+            assert_eq!(order, [a, b, new, c], "{item:?}");
+        }
+        // ⌘T：插在活动 tab 右边，从活动 tab 取。
+        let (new, source) = place_new_tab(&mut tabs, None);
+        assert_eq!(source, Some(a));
+        assert_eq!(tabs.iter().collect::<Vec<_>>(), [a, new, b, c]);
+    }
+
+    #[test]
+    fn the_tab_menu_acts_on_the_clicked_tab() {
+        let mut tabs = TabList::default();
+        tabs.open();
+        let b = tabs.open();
+        assert_eq!(
+            tab_menu_action(Item::RenameTab, b),
+            Some(TabMenuAction::Rename(b))
+        );
+        assert_eq!(
+            tab_menu_action(Item::CloseTab, b),
+            Some(TabMenuAction::Close(b))
+        );
+        assert_eq!(
+            tab_menu_action(Item::CloseOtherTabs, b),
+            Some(TabMenuAction::CloseOthers(b))
+        );
+        assert_eq!(
+            tab_menu_action(Item::CloseTabsAfter, b),
+            Some(TabMenuAction::CloseAfter(b))
+        );
+        for grid_only in [
+            Item::Copy,
+            Item::Paste,
+            Item::SelectAll,
+            Item::OpenLink,
+            Item::CopyLink,
+        ] {
+            assert_eq!(tab_menu_action(grid_only, b), None, "{grid_only:?}");
+        }
     }
 
     #[test]
