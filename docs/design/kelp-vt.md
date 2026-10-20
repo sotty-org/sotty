@@ -641,4 +641,12 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
 - `CSI ? 996 n` 总是应答，报 `Palette.appearance`，也就是当前生效主题的明暗，不看系统外观和程序用 OSC 11 改的背景（dsr-996-appearance）。
 - `set_palette` 清掉程序用 OSC 设的颜色。开着 2031 时，生效的颜色或明暗有变化就写一条 `CSI ? 997 ; 1|2 n`，明暗没变也写，一模一样的调色板不写（theme-switch-2031）。这条应答在 app 线程上产生，app 要发 `PtyMsg::FlushReplies`。这部分 libghostty 没有可比的行为，只有单元测试 `color_scheme_reports`；DECRQM 2031 和 996 的格式、顺序和 libghostty 比较。
 
+**kitty graphics 的占锁**（M2 复查）【事实】：图片最多 4096 张、摆放最多 8192 个（差异清单 image-count-caps）。在上限附近反复发命令，原先每条都扫全部摆放和图片，一块 64 KiB 要 0.2–5 s。现在：
+- 摆放按屏幕建两个有序索引：按锚点行、按结束行（锚点加覆盖的行数，几何按格子像素尺寸缓存，尺寸变了才重算）。ED 2 只看结束行在屏幕顶之后的，ED 3 和修剪只看锚点在 scrollback 里的，`d=a` 只看当前屏幕的直接摆放。
+- 按图片（有序，`d=r` 按范围）、按（图片, 摆放 id, 屏幕）、按虚拟摆放各有索引；没有摆放的图片单独记一个集合，ED 2 和 `d=A`、`d=R` 只看它。
+- 按位置删（`d=c/p/q/x/y/z`）是二维查询，扫当前屏幕的紧凑数组：字段分开存，判断是向量化的比较循环。
+- 实测（release，机器负载约 20）：上限下每种情形每块 64 KiB 的占锁，ED 2 ≤ 3.4 ms，ED 3 ≤ 1.2 ms，按 id / 范围删 ≤ 1.7 ms，同一张图带不同 `p=` 反复摆放约 1 ms，按位置删 3–9.4 ms（`d=c` 最慢）。回归测试是 `graphics_commands_at_the_caps_stay_fast`；按位置删那几项只在 release 下量。
+
 **还没做的（P1，按计划之后补）**：DCS（XTGETTCAP、DECRQSS）、OSC 99、DECSLRM。
+
+**还没做的（M3）**：大图在持锁时解码。最后一块到了才一起 base64 解码、zlib 解压，8192² 的图最坏一块要 460–490 ms（M2 复查）。改成在 `continue_chunk` 里逐块解码 base64，zlib 改成流式解压。

@@ -214,7 +214,7 @@ impl State {
     fn kitty_graphics(&mut self, body: &[u8]) {
         let alt = self.alt_active;
         let first = self.screen().pages.first_stable();
-        self.graphics.prune(alt, first);
+        self.graphics.prune(alt, first, self.cell_px);
         let c = self.screen().cursor;
         let ctx = crate::graphics::Ctx {
             alt,

@@ -909,13 +909,14 @@ fn full_link_table() -> Terminal {
 }
 
 /// 把 `link(i)` 重复拼到约 64 KiB，连喂三块，每块的耗时都要在 `limit` 以内。
-fn assert_link_chunks_fast(t: &mut Terminal, what: &str, link: impl Fn(usize) -> String) {
-    // debug 构建慢一个数量级；release 下这些块都在 1 ms 以内（没修之前是秒级）。
+/// 把 `unit(0)`、`unit(1)`…… 拼成一块 64 KiB 的输入，占锁时间（三块的中位数）不能超过上限。
+fn assert_chunks_fast(t: &mut Terminal, what: &str, unit: impl Fn(usize) -> String) {
+    // debug 构建慢一个数量级；release 下这些块都在几 ms 以内（没修之前是秒级）。
     let limit = Duration::from_millis(if cfg!(debug_assertions) { 300 } else { 30 });
     let mut b = Vec::new();
     let mut i = 0;
     while b.len() < 65000 {
-        b.extend_from_slice(link(i).as_bytes());
+        b.extend_from_slice(unit(i).as_bytes());
         i += 1;
     }
     // 取三块的中位数：并行跑测试时偶尔有一块被调度拖慢，不代表占锁。
@@ -927,7 +928,7 @@ fn assert_link_chunks_fast(t: &mut Terminal, what: &str, link: impl Fn(usize) ->
         })
         .collect();
     times.sort();
-    assert!(times[1] < limit, "{what}（每块 {i} 个链接）占锁 {times:?}");
+    assert!(times[1] < limit, "{what}（每块 {i} 条）占锁 {times:?}");
 }
 
 /// 回归（M2 修复复查）：表里的链接都还在用、表满时，新链接不能每个都触发一次扫遍所有页的回收，
@@ -936,7 +937,7 @@ fn assert_link_chunks_fast(t: &mut Terminal, what: &str, link: impl Fn(usize) ->
 fn full_hyperlink_table_does_not_rescan_per_link() {
     let mut t = full_link_table();
     let before = t.st.links.collections;
-    assert_link_chunks_fast(&mut t, "主屏短链接", |i| {
+    assert_chunks_fast(&mut t, "主屏短链接", |i| {
         format!("\x1b]8;;v{i}\x1b\\y\x1b]8;;\x1b\\")
     });
     let scans = t.st.links.collections - before;
@@ -945,13 +946,13 @@ fn full_hyperlink_table_does_not_rescan_per_link() {
     let mut t = full_link_table();
     t.advance(b"\x1b[?1049h\x1b[50;1H", Instant::now());
     let mid = "u".repeat(2000);
-    assert_link_chunks_fast(&mut t, "alt 每行 ED 3", |i| {
+    assert_chunks_fast(&mut t, "alt 每行 ED 3", |i| {
         format!("\n\x1b[3J\x1b]8;;v{i}\x1b\\y\x1b]8;;\x1b\\")
     });
-    assert_link_chunks_fast(&mut t, "alt 每行 ED 3、2000 字节 URI", |i| {
+    assert_chunks_fast(&mut t, "alt 每行 ED 3、2000 字节 URI", |i| {
         format!("\n\x1b[3J\x1b]8;;{mid}{i}\x1b\\y\x1b]8;;\x1b\\")
     });
-    assert_link_chunks_fast(&mut t, "alt 滚动", |i| {
+    assert_chunks_fast(&mut t, "alt 滚动", |i| {
         format!("\n\x1b]8;;z{i}\x1b\\y\x1b]8;;\x1b\\")
     });
 }
@@ -1357,6 +1358,89 @@ fn scrollback_pruning_removes_placements() {
     t.advance(lines.as_bytes(), Instant::now());
     snap(&mut t);
     assert_eq!(t.st.graphics.placement_count(), 0);
+}
+
+/// RIS 之后，被修剪掉的行上的摆放照样删掉。复查发现：dfd817c 记下"上次修剪到哪一行"来跳过重复修剪，
+/// RIS 时图片表是空的就不重置它，RIS 后行号从头开始，修剪一直提前返回，留下锚点已经不在的死摆放。
+#[test]
+fn pruning_after_ris_removes_placements() {
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 4096,
+        ..config()
+    });
+    let lines = |n: usize| (0..n).map(|i| format!("line {i}\r\n")).collect::<String>();
+    let query = apc("a=q,i=1,f=32,s=1,v=1", &[0; 4]);
+    t.advance(lines(5000).as_bytes(), Instant::now());
+    // 任意一条图片命令都会先修剪。
+    replies(&mut t, &query);
+    t.advance(b"\x1bc", Instant::now());
+    replies(&mut t, &apc("a=T,f=32,s=1,v=1,i=5,q=2,C=1", &[0; 4]));
+    assert_eq!(t.st.graphics.placement_count(), 1);
+    t.advance(lines(4500).as_bytes(), Instant::now());
+    replies(&mut t, &query);
+    assert_eq!(
+        t.st.graphics.placement_count(),
+        0,
+        "锚点所在的行已经被修剪掉"
+    );
+}
+
+/// 回归（M2 复查）：图片和摆放都在上限时，清屏、清 scrollback、各种删除和反复摆放，每块 64 KiB 的
+/// 占锁都不能随摆放数增长。原先每条命令都扫全部摆放和图片，在上限下一块要 0.2–5 s。
+#[test]
+fn graphics_commands_at_the_caps_stay_fast() {
+    // 4096 张 1×1 的图，每张摆两次（C=1，都在左上角）。
+    let fill = |t: &mut Terminal, virt: bool| {
+        let u = if virt { ",U=1" } else { "" };
+        for i in 1..=4096 {
+            replies(
+                t,
+                &apc(&format!("a=T,f=32,s=1,v=1,i={i},C=1,q=2{u}"), &[0; 4]),
+            );
+            replies(t, &format!("\x1b_Ga=p,i={i},p=2,C=1,q=2{u}\x1b\\"));
+        }
+        assert_eq!(t.st.graphics.placement_count(), 8192);
+    };
+    let fixed = |s: &'static str| move |_| s.to_string();
+
+    // 虚拟摆放：清屏、清 scrollback、删除都删不掉它们，每条命令都得在不扫全表的前提下判断出来。
+    let mut t = term();
+    fill(&mut t, true);
+    assert_chunks_fast(&mut t, "ED 2", fixed("\x1b[2J"));
+    assert_chunks_fast(&mut t, "换行加 ED 3", fixed("\n\x1b[3J"));
+    assert_chunks_fast(&mut t, "d=a", fixed("\x1b_Ga=d,d=a,q=2\x1b\\"));
+    assert_chunks_fast(&mut t, "d=p", fixed("\x1b_Ga=d,d=p,x=1,y=1,q=2\x1b\\"));
+    assert_chunks_fast(&mut t, "d=Z", fixed("\x1b_Ga=d,d=Z,z=5,q=2\x1b\\"));
+    assert_eq!(t.st.graphics.placement_count(), 8192);
+
+    // 直接摆放都在左上角：在 alt screen 里清屏不能去看主屏的摆放；按位置在别处删，每条都删不掉。
+    let mut t = term();
+    fill(&mut t, false);
+    t.advance(b"\x1b[?1049h", Instant::now());
+    assert_chunks_fast(&mut t, "alt 里 ED 2", fixed("\x1b[2J"));
+    t.advance(b"\x1b[?1049l\x1b[3;10H", Instant::now());
+    // 按位置删是二维查询，每条都扫一遍当前屏幕的紧凑数组：release 下 8192 个摆放每块 3–10 ms，
+    // debug 构建慢近百倍，所以只在 release 下量。
+    if !cfg!(debug_assertions) {
+        assert_chunks_fast(&mut t, "d=c", fixed("\x1b_Ga=d,d=c,q=2\x1b\\"));
+        assert_chunks_fast(&mut t, "d=q", fixed("\x1b_Ga=d,d=q,x=9,y=3,z=1,q=2\x1b\\"));
+        assert_chunks_fast(&mut t, "d=y", fixed("\x1b_Ga=d,d=y,y=3,q=2\x1b\\"));
+    }
+    assert_chunks_fast(
+        &mut t,
+        "d=R",
+        fixed("\x1b_Ga=d,d=R,x=9000,y=9999,q=2\x1b\\"),
+    );
+    assert_eq!(t.st.graphics.placement_count(), 8192);
+    // 同一张图带不同的 p 反复摆放（摆放数一直在上限，每次都要淘汰最早的）。
+    assert_chunks_fast(&mut t, "不同 p 反复摆放", |i| {
+        format!("\x1b_Ga=p,i=1,p={},C=1,q=2\x1b\\", i + 10)
+    });
+    assert_eq!(t.st.graphics.placement_count(), 8192);
+    // 最后清屏，摆放连同没有摆放的图片一起删掉。
+    t.advance(b"\x1b[2J", Instant::now());
+    assert_eq!(t.st.graphics.placement_count(), 0);
+    assert_eq!(t.st.graphics.image_count(), 0);
 }
 
 #[test]

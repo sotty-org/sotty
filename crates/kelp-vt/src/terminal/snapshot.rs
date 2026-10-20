@@ -76,7 +76,8 @@ impl Terminal {
         // 图片摆放：整份算一遍，和上次不同才重写（比较 Arc 只比指针，很便宜）。
         let first = self.st.screen().pages.first_stable();
         let alt = self.st.alt_active;
-        self.st.graphics.prune(alt, first);
+        let cell_px = self.st.cell_px;
+        self.st.graphics.prune(alt, first, cell_px);
         let images = self.images();
         if snap.images != images {
             snap.images = images;

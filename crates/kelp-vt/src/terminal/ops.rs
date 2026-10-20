@@ -584,14 +584,13 @@ impl State {
                 // 再删掉没有摆放的图片。
                 let top = self.active_stable(0);
                 let (alt, cell_px) = (self.alt_active, self.cell_px);
-                self.graphics
-                    .clear_rows(alt, top, top + rows as u64, cell_px);
-                self.graphics.delete_unused_images();
+                self.graphics.clear_screen(alt, top, cell_px);
             }
             Erase::Scrollback => {
                 let (alt, cell_px) = (self.alt_active, self.cell_px);
                 let (first, top) = (self.screen().pages.first_stable(), self.active_stable(0));
-                self.graphics.clear_rows(alt, first, top, cell_px);
+                self.graphics.prune(alt, first, cell_px);
+                self.graphics.clear_history(alt, top);
                 self.screen_mut().pages.clear_history();
                 self.viewport_offset = 0;
                 self.full_damage = true;

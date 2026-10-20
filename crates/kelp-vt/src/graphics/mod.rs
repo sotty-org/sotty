@@ -11,6 +11,7 @@ pub(crate) mod placeholder;
 mod png;
 mod store;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,7 +21,7 @@ use kelp_core::{
 
 use crate::base64;
 pub(crate) use command::Command;
-use store::{Images, Placements, Stored};
+use store::{Hit, Images, Placements, Stored};
 
 /// 同时进行中的分块传输最多几个，再多就丢掉最老的。
 const MAX_PENDING: usize = 4;
@@ -179,8 +180,8 @@ pub(crate) struct Graphics {
     pending: Vec<Pending>,
     next_implicit_id: u32,
     clock: u64,
-    /// 上次修剪摆放时两个屏幕（主屏、alt screen）最老一行的稳定编号：没变就不用再扫一遍。
-    pruned_to: [u64; 2],
+    /// 没有任何摆放的图片。ED 2 和 `d=A`、`d=R` 只删这些，不用逐张查（M2 复查）。
+    unplaced: BTreeSet<u32>,
     /// 图片或摆放变了就加一，快照据此判断要不要重写 `images`。
     pub(crate) generation: u64,
 }
@@ -194,7 +195,7 @@ impl Default for Graphics {
             pending: Vec::new(),
             next_implicit_id: FIRST_IMPLICIT_ID,
             clock: 0,
-            pruned_to: [0; 2],
+            unplaced: BTreeSet::new(),
             generation: 0,
         }
     }
@@ -262,6 +263,13 @@ impl Graphics {
             // 控制数据都解析不了，连 id 也拿不到，没法应答。
             Err(_) => return Outcome::default(),
         };
+        self.placements.set_cell_px(ctx.cell_px);
+        let out = self.run(cmd, ctx);
+        self.sync_unplaced();
+        out
+    }
+
+    fn run(&mut self, cmd: Command, ctx: &Ctx) -> Outcome {
         if cmd.image_id != 0 && cmd.image_number != 0 {
             return Outcome {
                 reply: reply(
@@ -506,9 +514,7 @@ impl Graphics {
     fn store(&mut self, kitty_id: u32, number: u32, data: ImageData) {
         let size = data.data.len();
         self.clock += 1;
-        if self.images.remove(kitty_id).is_some() {
-            self.placements.remove_image(kitty_id);
-        }
+        self.drop_image(kitty_id);
         self.evict(size, 1);
         self.images.insert(Stored {
             kitty_id,
@@ -517,7 +523,27 @@ impl Graphics {
             last_used: self.clock,
             stored_at: self.clock,
         });
+        self.unplaced.insert(kitty_id);
         self.touch();
+    }
+
+    /// 删掉一张图和它的全部摆放。
+    fn drop_image(&mut self, kitty_id: u32) -> bool {
+        if self.images.remove(kitty_id).is_none() {
+            return false;
+        }
+        self.placements.remove_image(kitty_id);
+        self.unplaced.remove(&kitty_id);
+        self.touch();
+        true
+    }
+
+    /// 最后一个摆放刚被删掉的图片记进 `unplaced`，返回这些图片。
+    fn sync_unplaced(&mut self) -> Vec<u32> {
+        let mut ids = self.placements.take_emptied();
+        ids.retain(|&id| self.images.contains(id) && !self.placements.has_image(id));
+        self.unplaced.extend(ids.iter().copied());
+        ids
     }
 
     /// 给 `bytes` 字节、`count` 张新图腾地方：按最久没用到的顺序淘汰图片（连同摆放）。
@@ -526,9 +552,7 @@ impl Graphics {
             || self.images.len() + count > MAX_IMAGES)
             && let Some(id) = self.images.oldest()
         {
-            self.images.remove(id);
-            self.placements.remove_image(id);
-            self.touch();
+            self.drop_image(id);
         }
     }
 
@@ -600,15 +624,15 @@ impl Graphics {
         };
         // 同一张图、同一个摆放 id：替换原来的摆放。
         if cmd.placement_id != 0 {
-            self.placements.remove_of_image(kitty_id, |q| {
-                q.placement_id == cmd.placement_id && q.alt == ctx.alt
-            });
+            self.placements
+                .remove_pid(ctx.alt, kitty_id, cmd.placement_id);
         }
         while self.placements.len() >= MAX_PLACEMENTS {
             self.placements.remove_oldest();
         }
         let virtual_placement = p.virtual_placement;
         self.placements.push(p);
+        self.unplaced.remove(&kitty_id);
         self.clock += 1;
         self.images.touch(kitty_id, self.clock);
         self.touch();
@@ -634,130 +658,78 @@ impl Graphics {
             cmd.raw_xy.0.saturating_sub(1),
             cmd.raw_xy.1.saturating_sub(1),
         );
-        let cell_px = ctx.cell_px;
-        let hits = |p: &Placement, row: u64, col: Option<u32>| -> bool {
-            let g = p.geometry(cell_px);
-            let in_row = row >= p.anchor_row && row < p.anchor_row + g.rows as u64;
-            let in_col = col.is_none_or(|c| c >= p.col as u32 && c < p.col as u32 + g.cols as u32);
-            in_row && in_col
-        };
-        let mut touched_images: Vec<u32> = Vec::new();
         let alt = ctx.alt;
+        // 按位置删的行：p、q、y 是屏幕上的第 y 行，c 是光标所在行。
+        let row = ctx.active_top + cy as u64;
         let image_by_number = (what == b'n')
             .then(|| self.image(cmd).map(|s| s.kitty_id))
             .flatten();
-        let keep = |p: &Placement| {
-            if p.alt != alt {
-                return true;
-            }
-            let delete = match what {
-                b'a' => !p.virtual_placement,
-                b'i' => {
-                    p.kitty_id == cmd.image_id
-                        && (cmd.placement_id == 0 || p.placement_id == cmd.placement_id)
-                }
-                b'n' => {
-                    Some(p.kitty_id) == image_by_number
-                        && (cmd.placement_id == 0 || p.placement_id == cmd.placement_id)
-                }
-                b'c' => !p.virtual_placement && hits(p, ctx.cursor.0, Some(ctx.cursor.1 as u32)),
-                b'p' => !p.virtual_placement && hits(p, ctx.active_top + cy as u64, Some(cx)),
-                b'q' => {
-                    !p.virtual_placement
-                        && hits(p, ctx.active_top + cy as u64, Some(cx))
-                        && p.z == cmd.z
-                }
-                b'x' => {
-                    !p.virtual_placement
-                        && cx >= p.col as u32
-                        && cx < p.col as u32 + p.geometry(cell_px).cols as u32
-                }
-                b'y' => !p.virtual_placement && hits(p, ctx.active_top + cy as u64, None),
-                b'z' => !p.virtual_placement && p.z == cmd.z,
-                b'r' => p.kitty_id >= cmd.raw_xy.0 && p.kitty_id <= cmd.raw_xy.1,
-                _ => false,
-            };
-            !delete
+        let cell = |row, col, z| Hit::Cell { row, col, z };
+        let pl = &mut self.placements;
+        let removed = match what {
+            b'a' => pl.remove_direct(alt),
+            b'i' => pl.remove_image_on(alt, cmd.image_id, cmd.placement_id),
+            b'n' => image_by_number.map_or(0, |id| pl.remove_image_on(alt, id, cmd.placement_id)),
+            b'c' => pl.remove_hits(alt, cell(ctx.cursor.0, ctx.cursor.1 as u32, None)),
+            b'p' => pl.remove_hits(alt, cell(row, cx, None)),
+            b'q' => pl.remove_hits(alt, cell(row, cx, Some(cmd.z))),
+            b'x' => pl.remove_hits(alt, Hit::Col(cx)),
+            b'y' => pl.remove_hits(alt, Hit::Row(row)),
+            b'z' => pl.remove_hits(alt, Hit::Z(cmd.z)),
+            b'r' => pl.remove_images_in(alt, cmd.raw_xy.0, cmd.raw_xy.1),
+            _ => 0,
         };
-        let removed = self
-            .placements
-            .retain(keep, |p| touched_images.push(p.kitty_id));
-        // 按 id / 号码 / 范围删、且是大写时，没有摆放的图片也要删。
-        if free {
-            match what {
-                b'i' if cmd.placement_id == 0 => touched_images.push(cmd.image_id),
-                b'n' => touched_images.extend(image_by_number),
-                b'r' => touched_images.extend(
-                    self.images
-                        .values()
-                        .map(|s| s.kitty_id)
-                        .filter(|&k| k >= cmd.raw_xy.0 && k <= cmd.raw_xy.1),
-                ),
-                b'a' => touched_images.extend(self.images.values().map(|s| s.kitty_id)),
-                _ => {}
-            }
-            touched_images.sort_unstable();
-            touched_images.dedup();
-            for id in touched_images {
-                if !self.placements.has_image(id) && self.images.remove(id).is_some() {
-                    self.touch();
-                }
-            }
-        }
         if removed > 0 {
             self.touch();
         }
-    }
-
-    /// 删掉和 `[from, to)` 这些行（稳定编号）相交的摆放：ED 2 / ED 3。
-    pub(crate) fn clear_rows(&mut self, alt: bool, from: u64, to: u64, cell_px: (u16, u16)) {
-        let removed = self.placements.retain(
-            |p| {
-                let rows = p.geometry(cell_px).rows as u64;
-                p.alt != alt
-                    || p.virtual_placement
-                    || p.anchor_row + rows <= from
-                    || p.anchor_row >= to
-            },
-            |_| {},
-        );
-        if removed > 0 {
-            self.touch();
-        }
-    }
-
-    /// 删掉没有任何摆放（包括虚拟摆放）的图片：ED 2 清屏之后调用，和 libghostty 一样。
-    pub(crate) fn delete_unused_images(&mut self) {
-        let unused: Vec<u32> = self
-            .images
-            .values()
-            .map(|s| s.kitty_id)
-            .filter(|&id| !self.placements.has_image(id))
-            .collect();
-        for &id in &unused {
-            self.images.remove(id);
-        }
-        if !unused.is_empty() {
-            self.touch();
-        }
-    }
-
-    /// 锚点所在行已经被修剪掉的摆放删掉。
-    /// 只有最老一行的编号变了（修剪掉了页）才扫：每条图片命令、每次快照都会调用，不能每次都扫全表
-    /// （审查发现原先这里让持续发小图变成 O(n²)）。
-    pub(crate) fn prune(&mut self, alt: bool, first_stable: u64) {
-        let seen = &mut self.pruned_to[usize::from(alt)];
-        if first_stable <= *seen {
+        // 大写：删掉因此不再有摆放的图片；按 id / 号码 / 范围 / 全部删时，本来就没有摆放的也删。
+        let mut doomed = self.sync_unplaced();
+        if !free {
             return;
         }
-        *seen = first_stable;
-        let removed = self.placements.retain(
-            |p| p.alt != alt || p.virtual_placement || p.anchor_row >= first_stable,
-            |_| {},
-        );
-        if removed > 0 {
+        let (lo, hi) = cmd.raw_xy;
+        match what {
+            b'i' if cmd.placement_id == 0 => doomed.push(cmd.image_id),
+            b'n' => doomed.extend(image_by_number),
+            b'r' if lo <= hi => doomed.extend(self.unplaced.range(lo..=hi).copied()),
+            b'a' => doomed.extend(self.unplaced.iter().copied()),
+            _ => {}
+        }
+        for id in doomed {
+            if self.unplaced.contains(&id) {
+                self.drop_image(id);
+            }
+        }
+    }
+
+    /// ED 2：删掉和屏幕（从 `top` 起）相交的直接摆放，再删掉没有摆放的图片（和 libghostty 一样）。
+    pub(crate) fn clear_screen(&mut self, alt: bool, top: u64, cell_px: (u16, u16)) {
+        self.placements.set_cell_px(cell_px);
+        if self.placements.remove_ending_after(alt, top) > 0 {
             self.touch();
         }
+        self.sync_unplaced();
+        for id in std::mem::take(&mut self.unplaced) {
+            self.drop_image(id);
+        }
+    }
+
+    /// ED 3：删掉锚点在 scrollback 里（`top` 之前）的直接摆放。调用前先 `prune`。
+    pub(crate) fn clear_history(&mut self, alt: bool, top: u64) {
+        if self.placements.remove_anchored_before(alt, top) > 0 {
+            self.touch();
+        }
+        self.sync_unplaced();
+    }
+
+    /// 锚点所在行已经被修剪掉的摆放删掉。每条图片命令、每次快照都会调用：按锚点索引只看被修剪的那些，
+    /// 不扫全表（审查发现原先这里让持续发小图变成 O(n²)）。同时按当前格子尺寸更新缓存的几何。
+    pub(crate) fn prune(&mut self, alt: bool, first_stable: u64, cell_px: (u16, u16)) {
+        self.placements.set_cell_px(cell_px);
+        if self.placements.remove_anchored_before(alt, first_stable) > 0 {
+            self.touch();
+        }
+        self.sync_unplaced();
     }
 
     /// RIS：图片和摆放全部清掉。
@@ -784,16 +756,14 @@ impl Graphics {
         cell_px: (u16, u16),
         out: &mut Vec<ImagePlacement>,
     ) {
-        for p in self
+        for (p, _) in self
             .placements
-            .iter()
-            .filter(|p| p.alt == alt && !p.virtual_placement && p.anchor_row >= first_stable)
+            .on_rows(alt, top, top + rows as u64)
+            .into_iter()
+            .filter(|(p, _)| p.anchor_row >= first_stable)
         {
             let g = p.geometry(cell_px);
             let row = p.anchor_row as i64 - top as i64;
-            if row >= rows as i64 || row + g.rows as i64 <= 0 {
-                continue;
-            }
             let Some(img) = self.images.get(p.kitty_id) else {
                 continue;
             };
@@ -819,13 +789,7 @@ impl Graphics {
         placement_id: u32,
         cell_px: (u16, u16),
     ) -> Option<(Arc<ImageData>, u16, u16, i32)> {
-        let p = self
-            .placements
-            .of_image(kitty_id)
-            .filter(|p| {
-                p.virtual_placement && (placement_id == 0 || p.placement_id == placement_id)
-            })
-            .max_by_key(|p| p.seq)?;
+        let (p, _) = self.placements.latest_virtual(kitty_id, placement_id)?;
         let img = self.images.get(kitty_id)?;
         let g = p.geometry(cell_px);
         Some((img.data.clone(), g.cols, g.rows, p.z))
