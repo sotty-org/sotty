@@ -305,10 +305,6 @@ impl Pane {
     /// 不需要内核新接口：在同一次加锁里把视口滚到顶、从第一行开始整行选区，滚到底、把选区
     /// 扩到最后一行，再把视口滚回原来的位置。内核按内容记选区的位置，视口怎么滚都不影响它；
     /// 一次锁里做完，界面上看不到视口跳动。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Edit 菜单的 Select all（kelp-22）接上后调用")
-    )]
     pub fn select_all(&mut self) {
         use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
         let rows = self.size.rows.max(1);

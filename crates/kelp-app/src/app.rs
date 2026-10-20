@@ -981,6 +981,12 @@ impl App {
                 }
                 self.paste();
             }
+            Action::SelectAll => {
+                if let Some(pane) = previous.and_then(|id| self.panes.get_mut(&id)) {
+                    pane.select_all();
+                    self.redraw();
+                }
+            }
             Action::ScrollPageUp => self.scroll(ViewportScroll::Pages(1)),
             Action::ScrollPageDown => self.scroll(ViewportScroll::Pages(-1)),
             Action::ScrollToTop => self.scroll(ViewportScroll::Top),

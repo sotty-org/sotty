@@ -18,6 +18,7 @@ pub enum Action {
     PrevTab,
     Copy,
     Paste,
+    SelectAll,
     ScrollPageUp,
     ScrollPageDown,
     ScrollToTop,
@@ -241,6 +242,19 @@ pub static COMMANDS: &[Command] = &[
             Some(M::Edit),
             &[ch("v", CMD)],
             &[ch("v", CTRL_SHIFT)],
+        ),
+    ),
+    // 选中屏幕和全部 scrollback。macOS 上 Cmd+A 不会发给终端；其他平台的 Ctrl+A 是行首，
+    // 所以和复制粘贴一样加 Shift。
+    when(
+        When::HasTab,
+        cmd(
+            A::SelectAll,
+            "select_all",
+            "Select all",
+            Some(M::Edit),
+            &[ch("a", CMD)],
+            &[ch("a", CTRL_SHIFT)],
         ),
     ),
     repeats(when(
@@ -660,6 +674,30 @@ mod tests {
             lookup(Platform::Mac, &ch("]"), CMD_SHIFT),
             Some(Action::NextTab)
         );
+    }
+
+    #[test]
+    fn select_all_shortcuts() {
+        assert_eq!(
+            lookup(Platform::Mac, &ch("a"), CMD),
+            Some(Action::SelectAll)
+        );
+        assert_eq!(
+            lookup(Platform::Other, &ch("A"), CTRL_SHIFT),
+            Some(Action::SelectAll)
+        );
+        // Ctrl+A 是行首，留给终端。
+        assert_eq!(lookup(Platform::Mac, &ch("a"), CTRL), None);
+        assert_eq!(lookup(Platform::Other, &ch("a"), CTRL), None);
+        let edit: Vec<_> = menu_bar().menus[1]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItemSpec::Command { id, .. } => action(*id),
+                MenuItemSpec::Separator => None,
+            })
+            .collect();
+        assert_eq!(edit, [Action::Copy, Action::Paste, Action::SelectAll]);
     }
 
     #[test]
