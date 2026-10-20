@@ -286,3 +286,177 @@ impl Reference for Ghostty {
         }
     }
 }
+
+/// libghostty 键盘编码器的选项。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyOptions {
+    pub cursor_app: bool,
+    pub keypad_app: bool,
+    pub kitty_flags: u8,
+    pub modify_other_keys_2: bool,
+}
+
+/// 用 libghostty 的编码器编码一次按键。`kelp_core::KeyEvent` 换算成 libghostty 的物理键加文本。
+/// 认不出物理键时返回 None。
+pub fn encode_key(ev: &kelp_core::KeyEvent, opts: KeyOptions) -> Option<Vec<u8>> {
+    use kelp_core::{Key, KeyState, Modifiers};
+    let key = physical_key(ev)?;
+    // SAFETY: 编码器和事件都是本函数里创建并释放的；setopt 的值类型按头文件说明（bool / uint8_t / 枚举）。
+    unsafe {
+        let mut enc: GhosttyKeyEncoder = ptr::null_mut();
+        check(
+            ghostty_key_encoder_new(ptr::null(), &mut enc),
+            "ghostty_key_encoder_new",
+        );
+        let set_bool =
+            |opt, v: bool| ghostty_key_encoder_setopt(enc, opt, &v as *const bool as *const c_void);
+        set_bool(
+            GHOSTTY_KEY_ENCODER_OPT_CURSOR_KEY_APPLICATION,
+            opts.cursor_app,
+        );
+        set_bool(
+            GHOSTTY_KEY_ENCODER_OPT_KEYPAD_KEY_APPLICATION,
+            opts.keypad_app,
+        );
+        set_bool(GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX, true);
+        set_bool(
+            GHOSTTY_KEY_ENCODER_OPT_MODIFY_OTHER_KEYS_STATE_2,
+            opts.modify_other_keys_2,
+        );
+        let flags: u8 = opts.kitty_flags;
+        ghostty_key_encoder_setopt(
+            enc,
+            GHOSTTY_KEY_ENCODER_OPT_KITTY_FLAGS,
+            &flags as *const u8 as *const c_void,
+        );
+        let alt: GhosttyOptionAsAlt = GHOSTTY_OPTION_AS_ALT_TRUE;
+        ghostty_key_encoder_setopt(
+            enc,
+            GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
+            &alt as *const _ as *const c_void,
+        );
+
+        let mut event: GhosttyKeyEvent = ptr::null_mut();
+        check(
+            ghostty_key_event_new(ptr::null(), &mut event),
+            "ghostty_key_event_new",
+        );
+        ghostty_key_event_set_action(
+            event,
+            match ev.state {
+                KeyState::Press => GHOSTTY_KEY_ACTION_PRESS,
+                KeyState::Repeat => GHOSTTY_KEY_ACTION_REPEAT,
+                KeyState::Release => GHOSTTY_KEY_ACTION_RELEASE,
+            },
+        );
+        ghostty_key_event_set_key(event, key);
+        let mut mods: u16 = 0;
+        for (flag, bit) in [
+            (Modifiers::SHIFT, GHOSTTY_MODS_SHIFT),
+            (Modifiers::CTRL, GHOSTTY_MODS_CTRL),
+            (Modifiers::ALT, GHOSTTY_MODS_ALT),
+            (Modifiers::SUPER, GHOSTTY_MODS_SUPER),
+            (Modifiers::CAPS_LOCK, GHOSTTY_MODS_CAPS_LOCK),
+            (Modifiers::NUM_LOCK, GHOSTTY_MODS_NUM_LOCK),
+        ] {
+            if ev.mods.contains(flag) {
+                mods |= bit as u16;
+            }
+        }
+        ghostty_key_event_set_mods(event, mods);
+        // 产生的文本因为 Shift 变了（a → A），Shift 就算被"消耗"了。
+        let unshifted = match ev.unmodified {
+            Key::Char(c) => Some(c),
+            _ => None,
+        };
+        if let (Some(t), Some(u)) = (&ev.text, unshifted)
+            && ev.mods.contains(Modifiers::SHIFT)
+            && !t.starts_with(u)
+        {
+            ghostty_key_event_set_consumed_mods(event, GHOSTTY_MODS_SHIFT as u16);
+        }
+        if let Some(u) = unshifted {
+            ghostty_key_event_set_unshifted_codepoint(event, u as u32);
+        }
+        if let Some(t) = &ev.text {
+            ghostty_key_event_set_utf8(event, t.as_ptr() as *const std::os::raw::c_char, t.len());
+        }
+        let mut buf = [0u8; 128];
+        let mut n = 0usize;
+        let rc = ghostty_key_encoder_encode(
+            enc,
+            event,
+            buf.as_mut_ptr() as *mut std::os::raw::c_char,
+            buf.len(),
+            &mut n,
+        );
+        ghostty_key_event_free(event);
+        ghostty_key_encoder_free(enc);
+        check(rc, "ghostty_key_encoder_encode");
+        Some(buf[..n].to_vec())
+    }
+}
+
+fn physical_key(ev: &kelp_core::KeyEvent) -> Option<GhosttyKey> {
+    use kelp_core::{Key, KeyLocation, NamedKey as N};
+    let numpad = ev.location == KeyLocation::Numpad;
+    Some(match ev.logical {
+        Key::Named(k) => match (k, numpad) {
+            (N::Enter, true) => GHOSTTY_KEY_NUMPAD_ENTER,
+            (N::Enter, _) => GHOSTTY_KEY_ENTER,
+            (N::Tab, _) => GHOSTTY_KEY_TAB,
+            (N::Backspace, _) => GHOSTTY_KEY_BACKSPACE,
+            (N::Escape, _) => GHOSTTY_KEY_ESCAPE,
+            (N::Insert, _) => GHOSTTY_KEY_INSERT,
+            (N::Delete, _) => GHOSTTY_KEY_DELETE,
+            (N::Home, _) => GHOSTTY_KEY_HOME,
+            (N::End, _) => GHOSTTY_KEY_END,
+            (N::PageUp, _) => GHOSTTY_KEY_PAGE_UP,
+            (N::PageDown, _) => GHOSTTY_KEY_PAGE_DOWN,
+            (N::ArrowUp, _) => GHOSTTY_KEY_ARROW_UP,
+            (N::ArrowDown, _) => GHOSTTY_KEY_ARROW_DOWN,
+            (N::ArrowLeft, _) => GHOSTTY_KEY_ARROW_LEFT,
+            (N::ArrowRight, _) => GHOSTTY_KEY_ARROW_RIGHT,
+            (N::F(n @ 1..=12), _) => GHOSTTY_KEY_F1 + (n as GhosttyKey - 1),
+            (N::Shift, _) => GHOSTTY_KEY_SHIFT_LEFT,
+            (N::Control, _) => GHOSTTY_KEY_CONTROL_LEFT,
+            (N::Alt, _) => GHOSTTY_KEY_ALT_LEFT,
+            (N::Super, _) => GHOSTTY_KEY_META_LEFT,
+            _ => return None,
+        },
+        Key::Char(_) | Key::Unidentified => {
+            let c = ev.base_layout.or(match ev.unmodified {
+                kelp_core::Key::Char(c) => Some(c),
+                _ => None,
+            })?;
+            if numpad {
+                return Some(match c {
+                    '0'..='9' => GHOSTTY_KEY_NUMPAD_0 + (c as GhosttyKey - '0' as GhosttyKey),
+                    '+' => GHOSTTY_KEY_NUMPAD_ADD,
+                    '-' => GHOSTTY_KEY_NUMPAD_SUBTRACT,
+                    '*' => GHOSTTY_KEY_NUMPAD_MULTIPLY,
+                    '/' => GHOSTTY_KEY_NUMPAD_DIVIDE,
+                    '.' => GHOSTTY_KEY_NUMPAD_DECIMAL,
+                    _ => return None,
+                });
+            }
+            match c.to_ascii_lowercase() {
+                c @ 'a'..='z' => GHOSTTY_KEY_A + (c as GhosttyKey - 'a' as GhosttyKey),
+                c @ '0'..='9' => GHOSTTY_KEY_DIGIT_0 + (c as GhosttyKey - '0' as GhosttyKey),
+                ' ' => GHOSTTY_KEY_SPACE,
+                '[' => GHOSTTY_KEY_BRACKET_LEFT,
+                ']' => GHOSTTY_KEY_BRACKET_RIGHT,
+                '/' => GHOSTTY_KEY_SLASH,
+                ';' => GHOSTTY_KEY_SEMICOLON,
+                '-' => GHOSTTY_KEY_MINUS,
+                '=' => GHOSTTY_KEY_EQUAL,
+                ',' => GHOSTTY_KEY_COMMA,
+                '.' => GHOSTTY_KEY_PERIOD,
+                '\'' => GHOSTTY_KEY_QUOTE,
+                '`' => GHOSTTY_KEY_BACKQUOTE,
+                '\\' => GHOSTTY_KEY_BACKSLASH,
+                _ => return None,
+            }
+        }
+    })
+}

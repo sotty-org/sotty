@@ -3,6 +3,7 @@
 //! 解析器和状态分开放：`Parser::advance(&mut State, bytes)`，`State` 实现 `Perform`。
 
 mod dispatch;
+mod keys;
 mod links;
 mod ops;
 mod osc;
@@ -16,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use kelp_core::{
     ClipboardKind, CursorShape, GridSize, HitInfo, Identity, KeyEvent, Modes, MouseEvent,
-    MouseTracking, NamedKey, Palette, ProgramStatus, RenderSnapshot, SelectOp, TermConfig,
-    TermEvent, TerminalCore, ViewPoint, ViewportScroll,
+    MouseTracking, Palette, ProgramStatus, RenderSnapshot, SelectOp, TermConfig, TermEvent,
+    TerminalCore, ViewPoint, ViewportScroll,
 };
 
 use crate::modes::{Mode, ModeSet};
@@ -68,6 +69,8 @@ pub(crate) struct State {
     clipboard_reply_st: Vec<u8>,
     /// xterm modifyOtherKeys 的级别（0、1、2）。
     modify_other_keys: u8,
+    /// DECKPAM（ESC =）：小键盘发应用模式序列。
+    keypad_app: bool,
     /// 收到过 OSC 133，hit_test 才报告语义区。
     semantic_seen: bool,
 }
@@ -161,6 +164,7 @@ impl Terminal {
                 clipboard: config.clipboard,
                 clipboard_reply_st: b"\x07".to_vec(),
                 modify_other_keys: 0,
+                keypad_app: false,
                 semantic_seen: false,
             },
         }
@@ -187,6 +191,19 @@ impl Terminal {
 
     pub fn cursor_visible(&self) -> bool {
         self.st.modes.get(Mode::CursorVisible)
+    }
+}
+
+impl Terminal {
+    fn key_modes(&self) -> keys::KeyModes {
+        let m = self.st.modes;
+        keys::KeyModes {
+            kitty: self.st.screen().kitty.flags,
+            cursor_app: m.get(Mode::CursorKeys),
+            keypad_app: self.st.keypad_app,
+            newline: m.get(Mode::Newline),
+            modify_other_keys: self.st.modify_other_keys,
+        }
     }
 }
 
@@ -267,34 +284,7 @@ impl TerminalCore for Terminal {
     }
 
     fn encode_key(&self, event: &KeyEvent, out: &mut Vec<u8>) -> bool {
-        // M2 做完整的 legacy 和 kitty 键盘编码。这里只够联调时敲命令。
-        use kelp_core::{Key, KeyState, Modifiers};
-        if event.state == KeyState::Release {
-            return false;
-        }
-        let app_cursor = self.st.modes.get(Mode::CursorKeys);
-        let arrow = |c: u8, out: &mut Vec<u8>| {
-            out.extend_from_slice(if app_cursor { b"\x1bO" } else { b"\x1b[" });
-            out.push(c);
-        };
-        match event.logical {
-            Key::Named(NamedKey::Enter) => out.push(b'\r'),
-            Key::Named(NamedKey::Backspace) => out.push(0x7f),
-            Key::Named(NamedKey::Tab) => out.push(b'\t'),
-            Key::Named(NamedKey::Escape) => out.push(0x1b),
-            Key::Named(NamedKey::ArrowUp) => arrow(b'A', out),
-            Key::Named(NamedKey::ArrowDown) => arrow(b'B', out),
-            Key::Named(NamedKey::ArrowRight) => arrow(b'C', out),
-            Key::Named(NamedKey::ArrowLeft) => arrow(b'D', out),
-            Key::Char(c) if event.mods.contains(Modifiers::CTRL) && c.is_ascii_alphabetic() => {
-                out.push(c.to_ascii_lowercase() as u8 - b'a' + 1)
-            }
-            _ => match &event.text {
-                Some(t) if !t.is_empty() => out.extend_from_slice(t.as_bytes()),
-                _ => return false,
-            },
-        }
-        true
+        keys::encode(event, &self.key_modes(), out)
     }
 
     fn encode_text(&self, text: &str, out: &mut Vec<u8>) -> bool {

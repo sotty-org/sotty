@@ -79,3 +79,23 @@ kelp = "ghostty"
 reason = "跟主参照。真实 Codex 会话（codex-2.kelprec 事件 1137，130x36→131x37）里出现，kelp 一开始照 alacritty 做，差分发现后改过来"
 status = "decided"
 found_by = "kelp.rs / replay_file.rs（codex-2.kelprec）；references.rs grow_rows_cursor_*"
+
+[[divergence]]
+id = "legacy-ctrl-xterm"
+sequence = '传统键盘模式下按 Ctrl+[、Ctrl+Shift+[、Ctrl+Alt+[、Ctrl+Shift+字母'
+ghostty = "Ctrl+[ 发 CSI 91;5u，Ctrl+Shift+A 发 CSI 97;6u（xterm 表里没有的组合一律用 CSI u）"
+alacritty = ""
+kelp = "own"
+reason = "跟 xterm：Ctrl+[ 发 ESC，Ctrl+Shift+字母和 Ctrl+字母一样发控制字节。vim、emacs 和 shell 的用户依赖 Ctrl+[ = ESC；传统模式下的程序大多不认 CSI u，收到会当成乱码插进命令行。xterm 表里也没有的组合（Ctrl+;、Ctrl+Shift+1）kelp 和 libghostty 一样用 CSI u。等 kelp-app 接上真实的 winit 事件后再确认"
+status = "open"
+found_by = "keys.rs key_matrix_matches_ghostty"
+
+[[divergence]]
+id = "mok2-shift-punct"
+sequence = 'modifyOtherKeys 2 下按 Shift+空格、Shift+['
+ghostty = "发 CSI 27;2;32~、CSI 27;2;123~（但 Shift+1、Shift+/、Shift+; 照常发字符）"
+alacritty = ""
+kelp = "own"
+reason = "kelp 的规则是 Shift 只对字母用 27 写法，其余 Shift 组合照常发字符。libghostty 对哪些标点用 27 写法的规则没找到规律，不硬抄；modifyOtherKeys 2 主要是 tmux 的 extended-keys 在用，影响面很小"
+status = "open"
+found_by = "keys.rs key_matrix_matches_ghostty"

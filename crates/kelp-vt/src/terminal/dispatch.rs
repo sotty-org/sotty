@@ -69,7 +69,8 @@ impl Perform for State {
             ([], b'N') => self.screen_mut().charsets.single_shift = Some(2),
             ([], b'O') => self.screen_mut().charsets.single_shift = Some(3),
             ([], b'c') => self.full_reset(),
-            ([], b'=') | ([], b'>') => {} // DECKPAM / DECKPNM：M2 键盘编码用
+            ([], b'=') => self.keypad_app = true,
+            ([], b'>') => self.keypad_app = false,
             ([i @ (b'(' | b')' | b'*' | b'+')], f) => {
                 let slot = (i - b'(') as usize;
                 self.screen_mut().charsets.g[slot] = Charset::from_final(f);
@@ -438,6 +439,7 @@ impl State {
         self.viewport_offset = 0;
         self.preceding = None;
         self.modify_other_keys = 0;
+        self.keypad_app = false;
         self.links.clear();
         if let Some(change) = self.status.clear() {
             self.events.push(TermEvent::ProgramStatus(change));

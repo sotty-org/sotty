@@ -489,3 +489,33 @@ fn kitty_keyboard_stack() {
     t.on_child_exit();
     assert_eq!(t.modes().kitty_keyboard, 0);
 }
+
+#[test]
+fn shift_enter_for_claude_and_codex() {
+    use kelp_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers, NamedKey};
+    let enter = |mods| KeyEvent {
+        logical: Key::Named(NamedKey::Enter),
+        unmodified: Key::Named(NamedKey::Enter),
+        base_layout: None,
+        location: KeyLocation::Standard,
+        state: KeyState::Press,
+        mods,
+        text: None,
+    };
+    let enc = |t: &Terminal, mods| {
+        let mut out = Vec::new();
+        t.encode_key(&enter(mods), &mut out);
+        String::from_utf8(out).unwrap()
+    };
+    let mut t = term();
+    // 传统模式：回车是 CR，Shift+Enter 用 CSI 27;2;13~ 区分（libghostty 的做法）。
+    assert_eq!(enc(&t, Modifiers::empty()), "\r");
+    assert_eq!(enc(&t, Modifiers::SHIFT), "\x1b[27;2;13~");
+    // Claude Code 推 kitty flags 5，Codex 推 7：Shift+Enter 都是 CSI 13;2u。
+    for push in ["\x1b[>5u", "\x1b[>7u"] {
+        t.advance(push.as_bytes(), Instant::now());
+        assert_eq!(enc(&t, Modifiers::empty()), "\r");
+        assert_eq!(enc(&t, Modifiers::SHIFT), "\x1b[13;2u");
+        t.advance(b"\x1b[<u", Instant::now());
+    }
+}
