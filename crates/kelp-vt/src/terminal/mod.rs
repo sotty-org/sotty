@@ -6,6 +6,8 @@ mod dispatch;
 mod ops;
 mod screen;
 mod snapshot;
+#[cfg(test)]
+mod tests;
 
 use std::time::{Duration, Instant};
 
@@ -23,6 +25,8 @@ use screen::Screen;
 pub(crate) struct State {
     cols: u16,
     rows: u16,
+    /// cell 的物理像素尺寸，应答 XTWINOPS 用。
+    cell_px: (u16, u16),
     primary: Screen,
     alt: Screen,
     alt_active: bool,
@@ -112,6 +116,7 @@ impl Terminal {
             st: State {
                 cols,
                 rows,
+                cell_px: (config.size.cell_width_px, config.size.cell_height_px),
                 primary: Screen::new(cols, rows, config.scrollback_bytes),
                 alt: Screen::new(cols, rows, 0),
                 alt_active: false,
@@ -205,6 +210,7 @@ impl TerminalCore for Terminal {
 
     fn resize(&mut self, size: GridSize) {
         let (cols, rows) = (size.cols.max(2), size.rows.max(1));
+        self.st.cell_px = (size.cell_width_px, size.cell_height_px);
         if (cols, rows) == (self.st.cols, self.st.rows) {
             return;
         }

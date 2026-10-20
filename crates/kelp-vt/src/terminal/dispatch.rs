@@ -150,6 +150,7 @@ impl Perform for State {
             }
             ([], 'r') => self.set_scroll_region(param(params, 0, 1), param(params, 1, self.rows)),
             ([], 's') => self.save_cursor(),
+            ([], 't') => self.window_op(param0(params, 0)),
             ([], 'u') => self.restore_cursor(),
             _ => {}
         }
@@ -247,6 +248,22 @@ impl State {
         self.cursor_shape = shape;
         self.cursor_blink = blink;
         self.events.push(TermEvent::CursorShapeChanged);
+    }
+
+    /// XTWINOPS：只应答尺寸查询（Claude Code 每次 resize 后会查 CSI 16 t）。
+    fn window_op(&mut self, op: u16) {
+        let (w, h) = self.cell_px;
+        let reply = match op {
+            14 => format!(
+                "\x1b[4;{};{}t",
+                h as u32 * self.rows as u32,
+                w as u32 * self.cols as u32
+            ),
+            16 => format!("\x1b[6;{h};{w}t"),
+            18 => format!("\x1b[8;{};{}t", self.rows, self.cols),
+            _ => return,
+        };
+        self.reply(reply.as_bytes());
     }
 
     fn device_status(&mut self, n: u16, dec: bool) {
