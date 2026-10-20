@@ -575,3 +575,48 @@ c_cjk 的余量最小：kelp 15 个样本里最低的 217 也高于 alacritty �
 - 行数变化时按 libghostty 的规则处理：变少时，先去掉光标下方的空行，再把顶上的行推进 scrollback；变多时，只有光标在最后一行才从 scrollback 拉回行。两条规则都是用真实 Codex 录制对出来的，见差异清单。
 
 **还没做的（按计划在后面的里程碑）**：OSC 7501/133/7/8/52/10/11，kitty 键盘协议和完整的按键/鼠标编码，选区，视口回看的增量快照（M2）；reflow 和 mode 2027（M3）；fuzz（M3）。
+
+## 附：M2 结果（2026-10-20，分支 `dev/kelp-vt`）
+
+M2 的退出条件（§7）：录制会话回放和 libghostty 一致；Claude Code ≥ 2.1.295 在 Kelp 里实际发出 OSC 7501；Shift+Enter 可用。三项都达到了。
+
+**功能**：
+- OSC 7501/133/7/8/52/10/11/12/4/104/110–112/9/9;4/777。
+- kitty 键盘协议：模式栈每个屏幕一份，pop 空栈安全，OSC 133;D 和子进程退出时兜底重置；按键编码覆盖全部 5 个 flags。
+- 传统按键编码：DECCKM、DECKPAM、modifyOtherKeys 2。
+- 鼠标上报：X10、normal、button、any 四种跟踪，X10、UTF-8、SGR、URXVT、SGR-Pixels 五种格式。
+- 粘贴编码：危险的控制字节换成空格，另外有 `Terminal::paste_is_safe`。
+- 选区：字符、词、行、块四种，端点按稳定行号记录。
+- 视口：回看时锚定内容、提示符跳转；ED 2 的提示符启发式。
+
+**和 libghostty 比对**【事实，`kelp-vt-difftest`】：
+
+| 项 | 规模 | 结果 |
+|---|---|---|
+| 按键编码 | 25 个键 × 8 组修饰键 × 按下/重复/松开 × 10 种模式，共 6000 个组合 | kitty 各模式全部一致；有意不同的 34 个（传统模式下的 Ctrl 表、modifyOtherKeys 的 Shift+标点）写进差异清单，测试里列为允许 |
+| 鼠标编码 | 4 种跟踪 × 5 种格式 × 13 种事件 × 5 组修饰键 × 3 个位置，共 3900 个组合 | 全部一致 |
+| 粘贴 | 12 个样例 × 两种模式，外加 `paste_is_safe` | 全部一致 |
+| 屏幕状态 | 手写 28 个用例、resize 15 个用例、vt-bench 6 个负载、3 段真实录制共 3157 个检查点 | 除了 3 个改列数的 resize 用例（M3 做 reflow），全部一致 |
+
+**OSC 7501 实测**（`tests/program_status_file.rs`，用本地录制）：Claude Code 15 条报文（其中 3 条 state=clear）、两段 Codex 录制各 8 条（各 1 条 clear），逐条进入 `program_status()`，顺序一致，msg 全部解码成功，退出时清空。
+
+**M1 审查问题的处理**：
+- 两个阻塞问题（grapheme cluster 长度、样式 id 用尽）另开分支修，已经合入 main。修样式 id 时还发现了一个持锁 DoS（页满后每个新样式都扫整页），一并修了。
+- 3–13 号问题全部修完，每条都和 libghostty 比对过。和参照不一致、有意保留的，写进了差异清单：c1-controls、rep-cap。
+- 渲染端模型测试（来自审查方的 probe）收进了 kelp-vt，默认的 `cargo test` 就跑 200 组种子，release 下跑 5000 组也通过。
+- 另修了 kelp-render 审查发现的一个问题：同步更新期间的整份快照也要挡住；resize 时结束同步，和 libghostty 一样。
+
+**复测**（负载约 4.3，比之前低）：400×120 整屏重写 p50 111 µs、p99 125 µs；复用快照整屏都脏 p50 94 µs。三次结果一致，比审查方测到的约 200 µs 低一半。
+
+**内存的同口径对比**（单次运行，`--iters 1`，净增量按每万行折算，MiB）：
+
+| 负载 | kelp-vt | libghostty（20 MB 字节上限） | alacritty |
+|---|---:|---:|---:|
+| a_ascii | 20.6 | 17.0 | 51.0 |
+| b_sgr | 24.4 | 19.1 | 51.0 |
+| c_cjk | 21.5 | 17.2 | 52.0 |
+| e_scroll | 20.4 | 17.0 | 51.0 |
+
+kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处：页切换时留下的空槽位，以及 b_sgr 的样式表。M4 之前把样式 id 扩到 24 位、加大页面，争取进一步缩小差距。
+
+**还没做的（P1，按计划之后补）**：DCS（XTGETTCAP、DECRQSS）、OSC 99、2031 主题变化通知、DECSLRM。
