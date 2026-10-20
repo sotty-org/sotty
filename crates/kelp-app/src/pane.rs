@@ -66,6 +66,8 @@ pub struct Pane {
     pub title_generation: u64,
     /// tab 上显示的 agent 状态，来自 `kelp agent report`（以后还有 kelp-agents 的融合结果）。
     pub agent_status: Option<crate::tabbar::TabStatus>,
+    /// 输入法正在这个 pane 上组字（有预编辑）。切走时要取消。
+    pub composing: bool,
 }
 
 impl Pane {
@@ -121,6 +123,7 @@ impl Pane {
             title: String::new(),
             title_generation: 0,
             agent_status: None,
+            composing: false,
         })
     }
 
@@ -449,7 +452,11 @@ mod tests {
 
         let config = TermConfig {
             size: SIZE,
-            ..crate::app::term_config(SIZE, Default::default())
+            ..crate::app::term_config(
+                SIZE,
+                Default::default(),
+                kelp_render::theme::Theme::dark().palette(),
+            )
         };
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
@@ -543,7 +550,11 @@ mod tests {
     fn snapshot_has_new_size_right_after_resize_without_output() {
         use kelp_term::alacritty::AlacrittyTerminal;
 
-        let config = crate::app::term_config(SIZE, Default::default());
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
         let (ntx, _notes) = mpsc::channel();
@@ -577,7 +588,11 @@ mod tests {
         use kelp_core::ViewPoint;
         use kelp_term::alacritty::AlacrittyTerminal;
 
-        let config = crate::app::term_config(SIZE, Default::default());
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
         let (ntx, notes) = mpsc::channel();

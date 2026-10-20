@@ -6,8 +6,9 @@
 //! tab 宽度按可用宽度均分再夹在上下限之间，不依赖 `measure_text` 的结果（它目前量出的
 //! 宽度和实际画出的对不上）；标题超长时交给渲染器用省略号截断。
 
+use kelp_render::theme::UiColors;
 use kelp_render::ui::{
-    Icon, Overflow, Rect, RectStyle, Rgba, TextLayout, TextStyle, UiFont, UiList, Weight,
+    Icon, Overflow, Rect, RectStyle, TextLayout, TextStyle, UiFont, UiList, Weight,
 };
 
 /// tab 栏高度，逻辑像素。
@@ -23,17 +24,6 @@ const ICON: f32 = 12.0;
 const CLOSE: f32 = 16.0;
 const GAP: f32 = 6.0;
 const TITLE_PT: f32 = 12.0;
-
-const BAR_BG: Rgba = Rgba::rgb(28, 28, 32);
-const ACTIVE_BG: Rgba = Rgba::rgb(52, 52, 60);
-const HOVER_BG: Rgba = Rgba::rgb(40, 40, 46);
-const CLOSE_HOVER_BG: Rgba = Rgba::rgb(70, 70, 80);
-const SEPARATOR: Rgba = Rgba::rgb(58, 58, 66);
-const TEXT: Rgba = Rgba::rgb(236, 236, 242);
-const TEXT_DIM: Rgba = Rgba::rgb(150, 150, 160);
-const BLOCKED: Rgba = Rgba::rgb(240, 170, 60);
-const DONE: Rgba = Rgba::rgb(130, 170, 230);
-const ERROR: Rgba = Rgba::rgb(235, 100, 90);
 
 /// tab 上显示的 agent 状态（设计草案 §6.4）。idle 和已读的 done 不显示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,18 +155,19 @@ pub fn display_title(raw: &str) -> String {
 }
 
 /// 按模型重建 tab 栏的绘制命令。
-pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout) {
+/// 颜色来自当前主题的 `UiColors`（`renderer.theme().ui`）。
+pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiColors) {
     ui.clear();
     ui.rect(
         layout.bar,
         RectStyle {
-            fill: Some(BAR_BG),
+            fill: Some(colors.tab_bar_bg),
             ..Default::default()
         },
     );
     ui.hairline(
         Rect::new(0.0, BAR_HEIGHT - 1.0, layout.bar.w, 1.0),
-        SEPARATOR,
+        colors.separator,
     );
 
     ui.push_clip(Rect::new(0.0, 0.0, layout.plus.x, BAR_HEIGHT));
@@ -190,7 +181,11 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout) {
             BAR_HEIGHT - 2.0 * TAB_INSET_Y,
         );
         if active || hovered {
-            let fill = if active { ACTIVE_BG } else { HOVER_BG };
+            let fill = if active {
+                colors.tab_active_bg
+            } else {
+                colors.tab_hover_bg
+            };
             ui.rect(
                 bg,
                 RectStyle {
@@ -204,14 +199,17 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout) {
         let next_active = i + 1 == model.active;
         if !active && !next_active && i + 1 < model.tabs.len() {
             let x = rects.tab.x + rects.tab.w;
-            ui.hairline(Rect::new(x, 10.0, 1.0, BAR_HEIGHT - 20.0), SEPARATOR);
+            ui.hairline(Rect::new(x, 10.0, 1.0, BAR_HEIGHT - 20.0), colors.separator);
         }
 
         match item.status {
-            Some(TabStatus::Working) => ui.animated().icon(rects.icon, Icon::Spinner, TEXT_DIM),
-            Some(TabStatus::Blocked) => ui.icon(rects.icon, Icon::Dot, BLOCKED),
-            Some(TabStatus::Done) => ui.icon(rects.icon, Icon::Dot, DONE),
-            Some(TabStatus::Error) => ui.icon(rects.icon, Icon::Warning, ERROR),
+            Some(TabStatus::Working) => {
+                ui.animated()
+                    .icon(rects.icon, Icon::Spinner, colors.text_dim)
+            }
+            Some(TabStatus::Blocked) => ui.icon(rects.icon, Icon::Dot, colors.status_blocked),
+            Some(TabStatus::Done) => ui.icon(rects.icon, Icon::Dot, colors.status_done),
+            Some(TabStatus::Error) => ui.icon(rects.icon, Icon::Warning, colors.status_error),
             None => {}
         }
 
@@ -224,9 +222,9 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout) {
                 Weight::Regular
             },
             color: if active && !item.exited {
-                TEXT
+                colors.text
             } else {
-                TEXT_DIM
+                colors.text_dim
             },
         };
         // 基线大致在垂直居中偏下，不依赖 measure_text 的 ascent。
@@ -250,7 +248,7 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout) {
                 ui.rect(
                     rects.close,
                     RectStyle {
-                        fill: Some(CLOSE_HOVER_BG),
+                        fill: Some(colors.close_hover_bg),
                         border: None,
                         radius: 4.0,
                     },
@@ -262,7 +260,7 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout) {
                 CLOSE - 8.0,
                 CLOSE - 8.0,
             );
-            ui.icon(inner, Icon::Close, TEXT_DIM);
+            ui.icon(inner, Icon::Close, colors.text_dim);
         }
     }
     ui.pop_clip();
@@ -277,7 +275,7 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout) {
         ui.rect(
             bg,
             RectStyle {
-                fill: Some(HOVER_BG),
+                fill: Some(colors.tab_hover_bg),
                 border: None,
                 radius: 6.0,
             },
@@ -289,11 +287,13 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout) {
         ICON,
         ICON,
     );
-    ui.icon(plus, Icon::Plus, TEXT_DIM);
+    ui.icon(plus, Icon::Plus, colors.text_dim);
 }
 
 #[cfg(test)]
 mod tests {
+    use kelp_render::ui::Rgba;
+
     use super::*;
 
     #[test]
@@ -400,8 +400,9 @@ mod tests {
             hovered: Some(Hit::Close(0)),
         };
         let l = layout(model.tabs.len(), w, model.active);
+        let colors = kelp_render::theme::Theme::dark().ui;
         let mut ui = UiList::new(renderer.text_measurer());
-        build(&mut ui, &model, &l);
+        build(&mut ui, &model, &l, &colors);
 
         let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
         for _ in 0..200 {
@@ -422,24 +423,111 @@ mod tests {
             Rgba::rgb(px[i], px[i + 1], px[i + 2])
         };
         // 活动 tab 圆角底色里、文字上方的一点。
-        assert_eq!(at(l.tabs[0].tab.x + 20.0, TAB_INSET_Y + 2.0), ACTIVE_BG);
+        assert_eq!(
+            at(l.tabs[0].tab.x + 20.0, TAB_INSET_Y + 2.0),
+            colors.tab_active_bg
+        );
         // 加号右边的空白是栏的底色。
-        assert_eq!(at(w - 4.0, 2.0), BAR_BG);
+        assert_eq!(at(w - 4.0, 2.0), colors.tab_bar_bg);
         // blocked 的圆点和 error 的三角在图标格子中心附近。
         let center = |r: Rect| at(r.x + r.w / 2.0, r.y + r.h / 2.0);
-        assert_eq!(center(l.tabs[1].icon), BLOCKED);
+        assert_eq!(center(l.tabs[1].icon), colors.status_blocked);
         // 三角是空心的，中心可能正好是底色，所以数图标格子里有多少像素不是底色。
         let inked = |r: Rect| {
             let (x0, y0) = (r.x as u32, r.y as u32);
             (0..(r.h as u32 * 2))
                 .flat_map(|dy| (0..(r.w as u32 * 2)).map(move |dx| (dx, dy)))
                 .filter(|&(dx, dy)| {
-                    at(x0 as f32 + dx as f32 / scale, y0 as f32 + dy as f32 / scale) != BAR_BG
+                    at(x0 as f32 + dx as f32 / scale, y0 as f32 + dy as f32 / scale)
+                        != colors.tab_bar_bg
                 })
                 .count()
         };
         assert!(inked(l.tabs[2].icon) > 10, "warning icon not drawn");
-        assert_eq!(center(l.tabs[4].icon), DONE);
+        assert_eq!(center(l.tabs[4].icon), colors.status_done);
+    }
+
+    /// 后台 tab 处于 working 时，按 app 的等待策略跑几秒，spinner 要一直往前转。模拟真实
+    /// 循环里 present 之后过一会儿才在 about_to_wait 读 `next_wakeup`：那时动画的时间点
+    /// 可能已经过去了。
+    #[test]
+    fn working_spinner_keeps_advancing_for_seconds() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use kelp_render::{GpuContext, Renderer};
+
+        let scale = 2.0;
+        let w = 400.0_f32;
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (BAR_HEIGHT * scale) as u32),
+            f64::from(scale),
+            crate::app::render_config(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let model = TabBarModel {
+            tabs: vec![
+                TabItem {
+                    title: "shell".into(),
+                    status: None,
+                    exited: false,
+                },
+                TabItem {
+                    title: "claude".into(),
+                    status: Some(TabStatus::Working),
+                    exited: false,
+                },
+            ],
+            active: 0,
+            hovered: None,
+        };
+        let l = layout(model.tabs.len(), w, model.active);
+        let colors = kelp_render::theme::Theme::dark().ui;
+        let mut ui = UiList::new(renderer.text_measurer());
+        build(&mut ui, &model, &l, &colors);
+
+        let icon = l.tabs[1].icon;
+        let spinner_pixels = |renderer: &Renderer| -> Vec<u8> {
+            let (pw, _, px) = renderer.read_offscreen().unwrap();
+            let mut out = Vec::new();
+            for y in (icon.y * scale) as u32..((icon.y + icon.h) * scale) as u32 {
+                for x in (icon.x * scale) as u32..((icon.x + icon.w) * scale) as u32 {
+                    let i = ((y * pw + x) * 4) as usize;
+                    out.extend_from_slice(&px[i..i + 3]);
+                }
+            }
+            out
+        };
+
+        let started = Instant::now();
+        let mut frames = 0;
+        let mut distinct = std::collections::HashSet::new();
+        while started.elapsed() < Duration::from_secs(2) {
+            let mut frame = renderer.begin_frame();
+            frame.ui(&mut ui);
+            frame.present();
+            frames += 1;
+            distinct.insert(spinner_pixels(&renderer));
+            // 真实循环里 present 和 about_to_wait 之间还要处理别的事件。故意等过一格（1/8 s），
+            // 让读到的动画时间点一定已经过去：这正是 spinner 停住的情况。
+            std::thread::sleep(Duration::from_millis(130));
+            match crate::app::wake_plan(false, renderer.next_wakeup(), None, Instant::now()) {
+                crate::app::Wake::At(t) => {
+                    std::thread::sleep(t.saturating_duration_since(Instant::now()))
+                }
+                crate::app::Wake::Now => {}
+                crate::app::Wake::Wait => panic!("spinner stopped after {frames} frames"),
+            }
+        }
+        // 8 fps 跑 2 s 大约 16 帧；只要求它没停、画面确实在变。
+        assert!(frames >= 10, "only {frames} frames");
+        assert!(
+            distinct.len() >= 4,
+            "spinner did not move: {} distinct images",
+            distinct.len()
+        );
     }
 
     #[test]

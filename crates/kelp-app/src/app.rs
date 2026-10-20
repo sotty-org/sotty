@@ -22,6 +22,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use kelp_core::ViewPoint;
+use kelp_render::theme::{Theme, UiColors};
 use kelp_render::ui::{Rect, UiList};
 use kelp_render::{
     FontConfig, FrameOutcome, GpuContext, Preedit, RenderConfig, Renderer, SkipReason,
@@ -147,7 +148,7 @@ struct WindowState {
     tab_hover: Option<Hit>,
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
     status_ui: UiList,
-    status: Option<(Option<String>, Rect)>,
+    status: Option<(Option<String>, Rect, UiColors)>,
 }
 
 pub struct App {
@@ -280,7 +281,13 @@ impl App {
             .map(|w| w.grid.current())
             .expect("window before tabs");
         if let Some(factory) = &self.core_factory {
-            let core = factory(&term_config(grid, self.clipboard_policy));
+            // 终端的颜色和渲染器当前的主题一致。
+            let palette = self
+                .window
+                .as_ref()
+                .map(|w| w.renderer.theme().palette())
+                .unwrap_or_else(|| Theme::dark().palette());
+            let core = factory(&term_config(grid, self.clipboard_policy, palette));
             let gate = WakeupGate::default();
             let listener = ProxyListener {
                 tab: id,
@@ -340,6 +347,18 @@ impl App {
     fn tab_switched(&mut self, previous: Option<TabId>) {
         let current = self.tabs.active();
         if previous != current {
+            // 正在组字时切走：预编辑属于原来那个 tab，清掉它；再把 IME 关一下再开，让输入法
+            // 放弃这一次组字，免得候选窗跟到新 tab、提交的字落到新 tab 里。
+            if let Some(pane) = previous.and_then(|id| self.panes.get_mut(&id))
+                && pane.composing
+            {
+                pane.view.set_preedit(None);
+                pane.composing = false;
+                if let Some(w) = &self.window {
+                    w.window.set_ime_allowed(false);
+                    w.window.set_ime_allowed(true);
+                }
+            }
             let focused = self.window.as_ref().is_some_and(|w| w.focused);
             if let Some(pane) = previous.and_then(|id| self.panes.get(&id)) {
                 pane.focus(false);
@@ -399,6 +418,22 @@ impl App {
                 })
             })
             .collect()
+    }
+
+    /// 换主题：渲染器先换，再让每个终端（包括后台 tab）换调色板，最后作废 tab 栏和状态条的
+    /// 缓存。渲染端不会因为 set_theme 自己让 UI 缓存失效；网格会自动整屏重建。
+    #[expect(dead_code, reason = "主题菜单或跟随系统外观接入后调用")]
+    fn set_theme(&mut self, theme: Theme) {
+        let palette = theme.palette();
+        for pane in self.panes.values() {
+            pane.core().lock().set_palette(&palette);
+        }
+        if let Some(w) = &mut self.window {
+            w.renderer.set_theme(theme);
+            w.tab_bar = None;
+            w.status = None;
+        }
+        self.redraw();
     }
 
     fn active_pane(&self) -> Option<&Pane> {
@@ -609,6 +644,7 @@ impl App {
 
     fn set_preedit(&mut self, preedit: Option<Preedit>) {
         if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id)) {
+            pane.composing = preedit.is_some();
             pane.view.set_preedit(preedit);
             self.redraw();
         }
@@ -629,7 +665,7 @@ impl App {
             let model = self.tab_bar_model();
             let w = self.window.as_mut().expect("checked above");
             let layout = tabbar::layout(model.tabs.len(), key.width, model.active);
-            tabbar::build(&mut w.tab_ui, &model, &layout);
+            tabbar::build(&mut w.tab_ui, &model, &layout, &key.colors);
             w.tab_bar = Some(key);
         }
         let Some(w) = &mut self.window else { return };
@@ -641,9 +677,14 @@ impl App {
             .as_deref()
             .and_then(|p| p.hovered_link.as_ref())
             .map(|link| display_uri(&link.uri, 300));
-        let status = (status_text, window_rect);
+        let status = (status_text, window_rect, w.renderer.theme().ui.clone());
         if w.status.as_ref() != Some(&status) {
-            status::build(&mut w.status_ui, status.0.as_deref(), window_rect);
+            status::build(
+                &mut w.status_ui,
+                status.0.as_deref(),
+                window_rect,
+                &status.2,
+            );
             w.status = Some(status);
         }
 
@@ -703,6 +744,10 @@ impl App {
                 .window
                 .as_ref()
                 .map_or(0.0, |w| w.renderer.window_rect().w),
+            colors: self
+                .window
+                .as_ref()
+                .map_or_else(|| Theme::dark().ui, |w| w.renderer.theme().ui.clone()),
         }
     }
 
@@ -950,20 +995,22 @@ impl ApplicationHandler<UserEvent> for App {
         // tab 上有 spinner 时，渲染器给出下一帧的时间；没有动画（或窗口被遮挡）时一直等事件。
         // 窗口被遮挡时不画，渲染器给的动画时间也就不会往前走，照着 WaitUntil 会空转、
         // CPU 跑满。这时只等事件，Occluded(false) 会触发重画。
-        let wakeup = self.window.as_ref().filter(|w| !w.occluded).and_then(|w| {
-            let animation = w.renderer.next_wakeup();
-            [animation, w.retry.at()].into_iter().flatten().min()
+        let plan = self.window.as_ref().map_or(Wake::Wait, |w| {
+            wake_plan(
+                w.occluded,
+                w.renderer.next_wakeup(),
+                w.retry.at(),
+                Instant::now(),
+            )
         });
-        match wakeup {
-            Some(t) if t > Instant::now() => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
-            // 已经过去的时间点（动画该出下一帧了，或者重试到点了）：现在就请求一帧，然后只等
-            // 事件，不能拿过去的时间去 WaitUntil，那样会立刻到期、空转。
-            Some(_) => {
+        match plan {
+            Wake::At(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
+            Wake::Now => {
                 self.redraw_if_due();
                 self.redraw();
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            Wake::Wait => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 
@@ -1070,12 +1117,16 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-pub(crate) fn term_config(size: GridSize, clipboard: ClipboardPolicy) -> TermConfig {
+pub(crate) fn term_config(
+    size: GridSize,
+    clipboard: ClipboardPolicy,
+    palette: Palette,
+) -> TermConfig {
     TermConfig {
         size,
         // libghostty 的经验：按字节限制才快（handoff §4）。默认 10 MiB，和 kelp-vt 再对。
         scrollback_bytes: 10 << 20,
-        palette: Palette::xterm(),
+        palette,
         identity: Identity {
             name: "Kelp".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1096,6 +1147,36 @@ fn needs_another_frame(outcome: FrameOutcome) -> bool {
         FrameOutcome::NeedsRedraw(_)
             | FrameOutcome::Skipped(SkipReason::Reconfigured | SkipReason::Timeout)
     )
+}
+
+/// 事件循环接下来怎么等。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Wake {
+    /// 到这个时间点再醒来画一帧（WaitUntil）。
+    At(Instant),
+    /// 时间点已经过去：现在就请求一帧，然后只等事件。不能拿过去的时间去 WaitUntil，
+    /// 那样会立刻到期、空转。
+    Now,
+    /// 没有动画，或者窗口被遮挡：只等事件，`Occluded(false)` 会触发重画。
+    Wait,
+}
+
+/// 根据动画（tab 上的 spinner）和失败帧重试的时间点决定怎么等。动画的时间点读到时可能
+/// 已经过去了（它按帧开始时刻算下一格），这时必须马上画，否则 spinner 会停住。
+pub(crate) fn wake_plan(
+    occluded: bool,
+    animation: Option<Instant>,
+    retry: Option<Instant>,
+    now: Instant,
+) -> Wake {
+    if occluded {
+        return Wake::Wait;
+    }
+    match [animation, retry].into_iter().flatten().min() {
+        Some(t) if t > now => Wake::At(t),
+        Some(_) => Wake::Now,
+        None => Wake::Wait,
+    }
 }
 
 /// 按下和松开都落在同一个 tab 的 × 上才关它。`released` 是松开时指针下那个 × 所属的 tab。
@@ -1157,6 +1238,8 @@ struct TabBarKey {
     active: usize,
     hovered: Option<Hit>,
     width: f32,
+    /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
+    colors: UiColors,
 }
 
 /// 按下已经交给内核的键。kitty 键盘协议要求按下和松开成对：只有按下发过的键才发松开，
@@ -1543,6 +1626,29 @@ mod tests {
             cell_at((50.0, 12.0 + 32.0 * 24.0), (12, 12), (16, 32), GRID),
             None
         );
+    }
+
+    #[test]
+    fn wake_plan_redraws_now_for_past_deadlines_and_waits_when_hidden() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(125);
+        let past = now - Duration::from_millis(1);
+        assert_eq!(wake_plan(false, Some(later), None, now), Wake::At(later));
+        // spinner 的下一格已经过去：马上画，而不是 Wait（以前 spinner 会停在这里）。
+        assert_eq!(wake_plan(false, Some(past), None, now), Wake::Now);
+        assert_eq!(wake_plan(false, None, Some(later), now), Wake::At(later));
+        assert_eq!(
+            wake_plan(
+                false,
+                Some(later),
+                Some(now + Duration::from_millis(50)),
+                now
+            ),
+            Wake::At(now + Duration::from_millis(50))
+        );
+        assert_eq!(wake_plan(false, None, None, now), Wake::Wait);
+        // 被遮挡时不管有没有动画都只等事件。
+        assert_eq!(wake_plan(true, Some(past), Some(past), now), Wake::Wait);
     }
 
     #[test]

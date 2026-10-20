@@ -35,7 +35,7 @@ fn start(dir: &std::path::Path) -> (kelp_ipc::ServerHandle, mpsc::Receiver<Incom
     let handle = server
         .spawn(move |incoming| {
             let reply = match incoming.request {
-                Request::SessionList => Some(Ok(json!([{"pane_id": "pane-1"}]))),
+                Request::SessionList { .. } => Some(Ok(json!([{"pane_id": "pane-1"}]))),
                 _ => None,
             };
             tx.send(incoming).unwrap();
@@ -306,4 +306,26 @@ fn socket_of_a_locked_instance_is_kept_even_if_it_refuses_connections() {
     let _second = Server::bind_in(dir, 4002).unwrap();
     assert!(!busy_sock.exists());
     assert!(!dir.join("kelp-3003.lock").exists());
+}
+
+#[test]
+fn notify_gives_up_at_its_total_deadline_when_nobody_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 连得上（backlog 里排着），但永远没人 accept、没人读：socket 缓冲区写满后 write 就会卡住。
+    let path = tmp.path().join("kelp-9.sock");
+    let _listener = UnixListener::bind(&path).unwrap();
+    let mut big = event("PostToolUse");
+    big.payload = json!({"stdout": "z".repeat(4_000_000)});
+    let started = std::time::Instant::now();
+    let err = notify(&path, METHOD_AGENT_EVENT, &big).unwrap_err();
+    let took = started.elapsed();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+    assert!(
+        took >= kelp_ipc::NOTIFY_DEADLINE - Duration::from_millis(50),
+        "{took:?}"
+    );
+    assert!(
+        took < kelp_ipc::NOTIFY_DEADLINE + Duration::from_millis(300),
+        "{took:?}"
+    );
 }

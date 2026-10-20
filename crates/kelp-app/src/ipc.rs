@@ -81,12 +81,22 @@ fn serve(server: Server, tokens: Tokens, sink: impl IpcSink) -> io::Result<Serve
             }
             None
         }
-        // 会话列表只给本机同一个用户（socket 是 0600），不需要 pane token。
-        Request::SessionList => Some(
-            sink.session_list()
-                .ok_or_else(|| "Kelp did not answer in time".to_owned())
-                .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string())),
-        ),
+        // socket 是 0600，能连上的都是本机同一个用户；但标题里可能有命令行、路径，只给带了
+        // 有效 pane token 的调用方（也就是在 Kelp 某个 tab 里运行的进程）。
+        Request::SessionList { auth } => {
+            let reveal_titles = auth.as_ref().is_some_and(|a| tokens.authorized(a));
+            Some(
+                sink.session_list()
+                    .map(|mut list| {
+                        if !reveal_titles {
+                            list.iter_mut().for_each(|s| s.title.clear());
+                        }
+                        list
+                    })
+                    .ok_or_else(|| "Kelp did not answer in time".to_owned())
+                    .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string())),
+            )
+        }
     })
 }
 
@@ -200,15 +210,30 @@ mod tests {
             "forged reports must be dropped"
         );
 
-        let list = kelp_ipc::request(
-            handle.path(),
-            METHOD_SESSION_LIST,
-            &serde_json::json!({}),
-            Duration::from_secs(2),
-        )
-        .unwrap();
-        assert_eq!(list[0]["pane_id"], "pane-1");
-        assert_eq!(list[0]["pid"], 42);
+        let list = |params: serde_json::Value| {
+            kelp_ipc::request(
+                handle.path(),
+                METHOD_SESSION_LIST,
+                &params,
+                Duration::from_secs(2),
+            )
+            .unwrap()
+        };
+        // 不带 token：有 pane，但没有标题。
+        let anonymous = list(serde_json::json!({}));
+        assert_eq!(anonymous[0]["pane_id"], "pane-1");
+        assert_eq!(anonymous[0]["pid"], 42);
+        assert_eq!(anonymous[0]["title"], "");
+        // token 不对也一样。
+        assert_eq!(
+            list(serde_json::json!({"pane_id": "pane-1", "token": "nope"}))[0]["title"],
+            ""
+        );
+        // 带上有效的 token 才有标题。
+        assert_eq!(
+            list(serde_json::json!({"pane_id": "pane-1", "token": "secret"}))[0]["title"],
+            "Shell"
+        );
     }
 
     #[test]
