@@ -682,13 +682,39 @@ impl Parser {
     }
 
     /// Handle ground dispatch of print/execute for all characters in a string.
+    ///
+    /// Runs of printable characters are handed to [`Perform::print_str`] in one
+    /// call; C0 and C1 controls split the runs and go to [`Perform::execute`].
     #[inline]
     fn ground_dispatch<P: Perform>(performer: &mut P, text: &str) {
-        for c in text.chars() {
-            match c {
-                '\x00'..='\x1f' | '\u{80}'..='\u{9f}' => performer.execute(c as u8),
-                _ => performer.print(c),
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            // C1 controls U+0080..=U+009F are encoded as 0xC2 0x80..=0x9F. 0xC2 is
+            // always a lead byte in valid UTF-8, so this can't match mid-character.
+            let control = if byte < 0x20 {
+                Some((byte, 1))
+            } else if byte == 0xC2 && matches!(bytes.get(i + 1), Some(0x80..=0x9F)) {
+                Some((bytes[i + 1], 2))
+            } else {
+                None
+            };
+            match control {
+                Some((code, len)) => {
+                    if start < i {
+                        performer.print_str(&text[start..i]);
+                    }
+                    performer.execute(code);
+                    i += len;
+                    start = i;
+                },
+                None => i += 1,
             }
+        }
+        if start < bytes.len() {
+            performer.print_str(&text[start..]);
         }
     }
 }
@@ -725,6 +751,18 @@ enum State {
 pub trait Perform {
     /// Draw a character to the screen and update states.
     fn print(&mut self, _c: char) {}
+
+    /// Draw a run of printable characters (no C0 or C1 controls).
+    ///
+    /// The parser calls this for text in the ground state so that implementors
+    /// can write whole runs at once. Characters that complete a codepoint split
+    /// across [`Parser::advance`] calls, and replacement characters for invalid
+    /// UTF-8, still arrive through [`Perform::print`].
+    fn print_str(&mut self, s: &str) {
+        for c in s.chars() {
+            self.print(c);
+        }
+    }
 
     /// Execute a C0 or C1 control function.
     fn execute(&mut self, _byte: u8) {}
@@ -1402,6 +1440,65 @@ mod tests {
         assert_eq!(dispatcher.dispatched[8], Sequence::Execute(158));
         assert_eq!(dispatcher.dispatched[9], Sequence::Execute(159));
         assert_eq!(dispatcher.dispatched[10], Sequence::Print('a'));
+    }
+
+    #[derive(Default)]
+    struct RunDispatcher {
+        dispatched: Vec<Sequence>,
+        runs: Vec<String>,
+    }
+
+    impl Perform for RunDispatcher {
+        fn print(&mut self, c: char) {
+            self.dispatched.push(Sequence::Print(c));
+        }
+
+        fn print_str(&mut self, s: &str) {
+            self.runs.push(s.to_string());
+        }
+
+        fn execute(&mut self, byte: u8) {
+            self.dispatched.push(Sequence::Execute(byte));
+        }
+    }
+
+    #[test]
+    fn print_str_splits_runs_at_controls() {
+        let mut dispatcher = RunDispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, "ab\r\nc\u{85}d中文\u{9f}\u{a0}e".as_bytes());
+
+        assert_eq!(dispatcher.runs, ["ab", "c", "d中文", "\u{a0}e"]);
+        assert_eq!(dispatcher.dispatched, [
+            Sequence::Execute(b'\r'),
+            Sequence::Execute(b'\n'),
+            Sequence::Execute(0x85),
+            Sequence::Execute(0x9f),
+        ]);
+    }
+
+    #[test]
+    fn print_str_stops_at_escape() {
+        let mut dispatcher = RunDispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, b"abc\x1b[mdef");
+
+        assert_eq!(dispatcher.runs, ["abc", "def"]);
+    }
+
+    #[test]
+    fn split_codepoint_goes_through_print() {
+        let mut dispatcher = RunDispatcher::default();
+        let mut parser = Parser::new();
+
+        // "a中b" with the 3-byte codepoint split across two calls.
+        parser.advance(&mut dispatcher, b"a\xe4\xb8");
+        parser.advance(&mut dispatcher, b"\xadb");
+
+        assert_eq!(dispatcher.runs, ["a", "b"]);
+        assert_eq!(dispatcher.dispatched, [Sequence::Print('中')]);
     }
 
     #[test]
