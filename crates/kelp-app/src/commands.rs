@@ -260,7 +260,7 @@ pub static COMMANDS: &[Command] = &[
         ),
     ),
     // Cmd+K 是 macOS 终端的惯例。其他平台的 Ctrl+K 是删到行尾，和复制粘贴一样加 Shift。
-    // 怎么清、alt 屏上把按键交还给程序，见 App::perform 和 handle_key。
+    // 怎么清、alt 屏上什么时候把按键交还给程序，见 App::perform 和 handle_key。
     after_separator(when(
         When::HasTab,
         cmd(
@@ -734,6 +734,8 @@ mod tests {
         // Ctrl+K 是删到行尾，留给终端。
         assert_eq!(lookup(Platform::Mac, &ch("k"), CTRL), None);
         assert_eq!(lookup(Platform::Other, &ch("k"), CTRL), None);
+        // 没有 tab 时菜单项变灰，快捷键吃掉。
+        assert_eq!(command(Action::ClearToStart).unwrap().when, When::HasTab);
         let edit: Vec<_> = menu_bar().menus[1]
             .items
             .iter()
