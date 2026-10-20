@@ -204,7 +204,6 @@ pub fn replace_theme_problems(
         .cloned()
         .collect();
     out.extend(new_theme.iter().cloned());
-    crate::config::cap(&mut out);
     out
 }
 

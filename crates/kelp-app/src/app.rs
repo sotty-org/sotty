@@ -212,7 +212,9 @@ struct WindowState {
     /// tab 太多放不下时整排平移出去的长度（逻辑 pt），滚轮改它。活动 tab 或 tab 数变了
     /// 之后（`tab_revealed` 对不上）先平移到露出活动 tab，见 [`tab_scroll`]。
     tab_scroll: f32,
-    tab_revealed: (usize, usize),
+    tab_revealed: Option<(usize, usize, Chrome)>,
+    /// 设给窗口的最小尺寸（逻辑 pt），只在变了时才调 winit。
+    min_size: (f32, f32),
     /// 当前设在 view 上的原生 tooltip（见 `update_tooltip`），只在变化时才调 AppKit。
     tooltip: Option<&'static str>,
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
@@ -228,7 +230,8 @@ pub struct App {
     config: Config,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
     config_problems: Vec<String>,
-    /// 上次告诉过用户的配置问题。重载后问题没变就不再弹提示。
+    /// 上次告诉过用户的配置和主题问题，按 [`config::problem_keys`] 的口径（去掉结尾说明，
+    /// 不含字体缺失）。重载后问题没变就不再弹提示。
     reported_problems: Vec<String>,
     /// 上次选主题时的问题（已经算在 `reported_problems` 里）。系统换明暗时只换掉这一部分。
     theme_problems: Vec<String>,
@@ -333,7 +336,7 @@ impl App {
             core_factory,
             font_size: loaded.config.font.size,
             config: loaded.config,
-            reported_problems: loaded.problems.clone(),
+            reported_problems: config::problem_keys(&loaded.problems),
             config_problems: loaded.problems,
             theme_problems: Vec::new(),
             nerd_font_noted: false,
@@ -455,7 +458,8 @@ impl App {
             tab_bar: None,
             tab_hover: None,
             tab_scroll: 0.0,
-            tab_revealed: (0, 0),
+            tab_revealed: None,
+            min_size: (0.0, 0.0),
             tooltip: None,
             status_ui,
             status: None,
@@ -787,8 +791,8 @@ impl App {
         let previous = std::mem::replace(&mut self.theme_problems, resolved.problems);
         self.reported_problems = reload::replace_theme_problems(
             &self.reported_problems,
-            &previous,
-            &self.theme_problems,
+            &config::problem_keys(&previous),
+            &config::problem_keys(&self.theme_problems),
         );
         self.apply_theme(resolved.theme);
     }
@@ -928,7 +932,7 @@ impl App {
         };
         let mut notes = Vec::new();
         // 每条问题自己说了那一项怎么处理的（默认值还是旧值），只有整份没用上时才另加一句。
-        let (mut problems, closing) = match config::reload(&path, &self.config) {
+        let (mut problems, font, closing) = match config::reload(&path, &self.config) {
             // 多半是编辑器先截断再写，读在了中间：等写完的那个事件。
             config::Reloaded::Empty if !manual => {
                 debug!("config file is empty; keeping the previous settings");
@@ -936,38 +940,44 @@ impl App {
             }
             config::Reloaded::Empty => (
                 vec![format!("{}: the file is empty", path.display())],
+                Vec::new(),
                 Some(KEPT_PREVIOUS),
             ),
-            config::Reloaded::Unusable(problems) => (problems, Some(KEPT_PREVIOUS)),
+            config::Reloaded::Unusable(problems) => (problems, Vec::new(), Some(KEPT_PREVIOUS)),
             config::Reloaded::Loaded(loaded) => {
                 let changes = reload::Changes::between(&self.config, &loaded.config);
                 self.config = loaded.config;
-                let (applied, applied_notes) = self.apply_config(&changes);
+                let (font, applied_notes) = self.apply_config(&changes);
                 notes = applied_notes;
                 let mut problems = loaded.problems;
-                problems.extend(applied);
-                (problems, None)
+                problems.extend(self.theme_problems.iter().cloned());
+                (problems, font, None)
             }
         };
+        // 只比配置和主题的问题，去掉结尾说明：同一个问题启动时说 "using the default"，重载时
+        // 说 "keeping the previous value"，不能算新问题。字体问题和说明只在相应设置变了时才
+        // 有，有就要提示。
+        let keys = config::problem_keys(&problems);
+        let report = reload::should_report(&keys, &self.reported_problems, manual)
+            || !font.is_empty()
+            || !notes.is_empty();
+        problems.extend(font);
         config::cap(&mut problems);
         for problem in problems.iter().chain(&notes) {
             warn!("config: {}", crate::sanitize::clean(problem, 300));
         }
-        // 说明只在相应设置变了时才有，有就要提示。
-        if (reload::should_report(&problems, &self.reported_problems, manual) || !notes.is_empty())
-            && let Some(w) = &self.window
-        {
+        if report && let Some(w) = &self.window {
             show_notice(
                 &w.window,
                 &config_problem_detail(&problems, closing, &notes),
             );
         }
-        self.reported_problems = problems;
+        self.reported_problems = keys;
         self.watch_config();
     }
 
-    /// 把新配置里变了的部分用上。返回用的时候发现的问题（字体装不上、主题找不到），和
-    /// 要告诉用户的说明（现在还不能热切换的项）。
+    /// 把新配置里变了的部分用上。返回字体的问题（装不上），和要告诉用户的说明（现在还不能
+    /// 热切换的项）。主题的问题记在 `theme_problems` 里。
     fn apply_config(&mut self, changes: &reload::Changes) -> (Vec<String>, Vec<String>) {
         let mut problems = Vec::new();
         let mut notes = Vec::new();
@@ -989,8 +999,7 @@ impl App {
         // 什么也不做。
         if let Some(w) = &self.window {
             let resolved = self.select_theme(&w.window);
-            self.theme_problems = resolved.problems.clone();
-            problems.extend(resolved.problems);
+            self.theme_problems = resolved.problems;
             self.apply_theme(resolved.theme);
         }
         // tab_position、sidebar_width 变了要重新划分窗口。
@@ -1499,19 +1508,26 @@ impl App {
         }
     }
 
+    /// 正在进行的 tab 按下或拖动，`from` 按 TabId 重新找过：拖动期间前面的 tab 可能关掉了，
+    /// 下标会变。被拖的 tab 自己没了时为 None。
+    fn current_tab_drag(&self) -> Option<TabDrag> {
+        let (drag, id) = self.tab_drag.as_ref()?;
+        let from = self.tabs.iter().position(|t| t == *id)?;
+        Some(drag.clone().with_from(from))
+    }
+
     /// 正在拖动（已经过了阈值）的 tab 的位置。
     fn dragged_tab(&self) -> Option<usize> {
-        self.tab_drag
-            .as_ref()
-            .filter(|(drag, _)| drag.dragging())
-            .map(|(drag, _)| drag.from())
+        self.current_tab_drag()
+            .filter(TabDrag::dragging)
+            .map(|drag| drag.from())
     }
 
     /// 要画的 tab 栏布局：拖动中其他 tab 让位、被拖的跟着指针；没在拖时就是普通布局。
     fn arranged_tab_layout(&self, w: &WindowState) -> tabbar::Layout {
         let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
-        match &self.tab_drag {
-            Some((drag, _)) if drag.dragging() => drag.arrange(&layout),
+        match self.current_tab_drag() {
+            Some(drag) if drag.dragging() => drag.arrange(&layout),
             _ => layout,
         }
     }
@@ -1555,7 +1571,7 @@ impl App {
         let config_problems = std::mem::take(&mut self.config_problems);
         // 重载时比较的是配置和主题的问题（字体缺失、"not used yet" 只在相应设置变了时才
         // 出现），口径要一样，否则下次保存会把同样的问题再弹一次。
-        self.reported_problems = config_problems.clone();
+        self.reported_problems = config::problem_keys(&config_problems);
         let problems = startup_problems(config_problems, missing_fonts, &self.config.font.family);
         // 写了还没接上的设置，启动时也说一声，否则就是静默无效。
         let notes = config::unused_settings(&self.config);
@@ -1660,6 +1676,13 @@ impl App {
             w.resized_at.elapsed(),
         );
         w.chrome_input = input;
+        // 字号和 tab 位置都会改最小尺寸，所以每次都算，变了才设。
+        let min_size = min_window_size(w);
+        if min_size != w.min_size {
+            w.min_size = min_size;
+            w.window
+                .set_min_inner_size(Some(LogicalSize::new(min_size.0, min_size.1)));
+        }
         let chrome = chrome::layout(&input);
         if chrome == w.chrome {
             return;
@@ -1728,17 +1751,19 @@ impl App {
         }
     }
 
-    /// 活动 tab 或 tab 数变了：平移到露出活动 tab，记下来，之后滚轮从这里接着滚。
+    /// 活动 tab、tab 数或窗口布局变了：平移到露出活动 tab，记下来，之后滚轮从这里接着滚。
+    /// 窗口变大时平移量也跟着夹到新的上限。
     fn sync_tab_scroll(&mut self) {
         let (count, active) = (self.tabs.len(), self.tabs.active_index());
         let Some(w) = &mut self.window else { return };
-        if w.tab_revealed != (active, count) {
+        if !revealed(w, count, active) {
             w.tab_scroll = tab_scroll(w, count, active);
-            w.tab_revealed = (active, count);
+            w.tab_revealed = Some((active, count, w.chrome.clone()));
         }
     }
 
-    /// 滚轮在 tab 栏（或侧栏）上：滚 tab 列表。横排时竖直和水平的滚动都算，取大的那个。
+    /// 滚轮在 tab 栏（或侧栏）上：滚 tab 列表。竖直和水平的滚动都算，取大的那个（触控板
+    /// 横着划也能翻竖排的列表）。
     /// 标题条上的滚动不处理。
     fn tab_wheel(&mut self, pos: (f64, f64), delta: winit::event::MouseScrollDelta) {
         self.sync_tab_scroll();
@@ -2111,17 +2136,16 @@ impl App {
     /// 松开鼠标，结束 tab 上的按下：拖过阈值、落在 tab 栏里别的位置就挪过去；拖到外面或者
     /// 放回原位什么也不做。
     fn end_tab_drag(&mut self) {
-        let Some((drag, id)) = self.tab_drag.take() else {
-            return;
-        };
-        if !drag.dragging() {
+        let drag = self.current_tab_drag();
+        if self.tab_drag.take().is_none() {
             return;
         }
+        let Some(drag) = drag.filter(TabDrag::dragging) else {
+            return;
+        };
         if let Some(w) = &self.window {
             let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
-            if let Release::Move { from, to } = drag.release(&layout)
-                && self.tabs.get(from) == Some(id)
-            {
+            if let Release::Move { from, to } = drag.release(&layout) {
                 self.tabs.move_tab(from, to);
             }
         }
@@ -2869,14 +2893,31 @@ fn set_window_background(window: &Window, theme: &Theme) {
     let _ = (window, theme);
 }
 
+/// 上次露出活动 tab 之后，活动 tab、tab 数和布局都没变。
+fn revealed(w: &WindowState, count: usize, active: usize) -> bool {
+    matches!(&w.tab_revealed, Some((a, c, chrome)) if (*a, *c) == (active, count) && *chrome == w.chrome)
+}
+
+/// 窗口的最小尺寸：网格至少 [`chrome::MIN_GRID_COLUMNS`] 列、[`chrome::MIN_GRID_ROWS`] 行，
+/// 跟着现在的字号走。
+fn min_window_size(w: &WindowState) -> (f32, f32) {
+    let scale = w.scale as f32;
+    let cell_h = f32::from(w.renderer.cell_metrics().cell_h) / scale;
+    let padding = RenderConfig::default().padding;
+    chrome::min_size(
+        &w.chrome_input,
+        chrome::MIN_GRID_ROWS * cell_h + 2.0 * padding,
+    )
+}
+
 fn tab_layout(w: &WindowState, count: usize, active: usize) -> tabbar::Layout {
     tabbar::layout_for(&w.chrome, count, tab_scroll(w, count, active))
 }
 
-/// tab 栏现在的平移量。活动 tab 或 tab 数变了还没同步（[`App::sync_tab_scroll`]）时，按
-/// 露出活动 tab 算，所以画出来的和点击时算的总是同一个布局。
+/// tab 栏现在的平移量。活动 tab、tab 数或布局变了还没同步（[`App::sync_tab_scroll`]）时，
+/// 按露出活动 tab 算，所以画出来的和点击时算的总是同一个布局。
 fn tab_scroll(w: &WindowState, count: usize, active: usize) -> f32 {
-    if w.tab_revealed == (active, count) {
+    if revealed(w, count, active) {
         w.tab_scroll
     } else {
         tabbar::reveal(&w.chrome, count, active, w.tab_scroll)

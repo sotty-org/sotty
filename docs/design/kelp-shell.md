@@ -177,6 +177,7 @@
   第一版按上面的方案做，`chrome.rs` 留一个 `title_strip: bool` 开关，这样备选的成本只是一条分支和对应的测试。等用户看到实际效果再选。
 - 侧栏默认宽 220 pt，可以拖动边缘调整（后续），限制在 160–400 pt 之间。
 - 窗口窄的时候先缩侧栏（kelp-f1 2026-10-20）：网格至少留 20 列加两边留白（`ChromeInput::min_grid_width`，app 按当前格子宽度算，换字体后跟着变）。侧栏加网格放不下时，侧栏从配置的宽度往下缩，最多缩到 96 pt（`SQUEEZED_SIDEBAR`，还放得下状态图标、几个字和关闭按钮），再窄才挤网格。
+  - 窗口有最小尺寸（`chrome::min_size`）：宽是网格的最小宽度，竖排时再加 96 pt；高是顶部横条加 4 行（`MIN_GRID_ROWS`）和留白。字号和 tab 位置变了，最小尺寸跟着重算，在 `relayout_if_changed` 里只在变了时才调 `set_min_inner_size`。所以"再窄才挤网格"只是兜底，正常拖不到那一步：网格不会只剩一两列，右侧布局时红绿灯也不会压到侧栏上（红绿灯在网格上方的标题条里）。【推断】当前窗口比新的最小尺寸还小时（比如调大了字号），由 winit 和 AppKit 决定是否把窗口撑大，没有实测。
 - `chrome.rs` 的接口（纯函数，单元测试覆盖三种布局、全屏、窗口很窄的情况）：
 
   ```rust
@@ -206,7 +207,7 @@
 
   输入里的 NaN 和无穷大换成默认值（侧栏宽用 220、标题栏高用 `FALLBACK_STRIP`、按钮当作没有），`reserve_x` 限制在 0 到窗口宽之间。
 
-- `tabbar.rs` 按 `Chrome` 排 tab（已实现）：`layout_for(&Chrome, count, active)` 按 `placement` 分支，横排沿 x 均分；竖排由 `layout_vertical` 沿 y 排 30 pt 高的行，侧栏头部右端放 "+"，侧栏窄到红绿灯右边放不下时 "+" 宽度为 0。tab 太多时整排平移：布局函数接收平移量 `scroll`，滚轮在 tab 栏或侧栏上滚动时改它（`tabbar::scrolled`，横排时竖直、水平滚动都算，取大的那个），可以把活动 tab 滚出去；活动 tab 或 tab 数变了以后，用 `tabbar::reveal` 平移到刚好露出活动 tab，已经露出来就不动。平移量存在 `WindowState::tab_scroll`，画和点击用的是同一个值（`app::tab_scroll`）。标题条和 tab 栏同色，显示当前 tab 的标题，右侧布局时标题文字让开红绿灯。`hit`、`build` 都走同一个 `Layout`，不再按方向各写一份。
+- `tabbar.rs` 按 `Chrome` 排 tab（已实现）：`layout_for(&Chrome, count, active)` 按 `placement` 分支，横排沿 x 均分；竖排由 `layout_vertical` 沿 y 排 30 pt 高的行，侧栏头部右端放 "+"，侧栏窄到红绿灯右边放不下时 "+" 宽度为 0。tab 太多时整排平移：布局函数接收平移量 `scroll`，滚轮在 tab 栏或侧栏上滚动时改它（`tabbar::scrolled`，竖直、水平滚动都算，取大的那个，横排竖排一样），可以把活动 tab 滚出去；活动 tab、tab 数或布局（`Chrome`，窗口尺寸、tab 位置）变了以后，用 `tabbar::reveal` 平移到刚好露出活动 tab，已经露出来就不动，同时把平移量夹到新的上限（窗口变宽后不会留着多余的平移）。拖动 tab 时，被拖的 tab 每次都按 TabId 重新找下标（`App::current_tab_drag`），拖动期间前面的 tab 被关掉也不会画错。平移量存在 `WindowState::tab_scroll`，画和点击用的是同一个值（`app::tab_scroll`）。标题条和 tab 栏同色，显示当前 tab 的标题，右侧布局时标题文字让开红绿灯。`hit`、`build` 都走同一个 `Layout`，不再按方向各写一份。
 - 外壳的命中区域是 `Chrome::in_chrome`：tab 栏（或整条侧栏）加上标题条。点击、悬停、滚轮、网格上的按下都先问它，所以在标题条上按下只会拖动窗口，不会开始选区。悬停链接的状态条按 `chrome.grid` 定位，左侧布局时不压在侧栏上。
 - 配置里的 `tab_position`、`sidebar_width` 改了之后，热重载走 `relayout_if_changed`，不用重启。
 
@@ -327,14 +328,15 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 在标题条上按住拖，窗口跟着走；在标题条上单击，网格里不会出现选区；
    - 鼠标悬停在网格里的超链接上，左下角的状态条在网格里，不压在侧栏上；
    - 把 `sidebar_width` 改成 160 和 400 保存，侧栏宽度跟着变，网格列数随之改变。
-   - 把窗口拖到很窄：侧栏先变窄，网格保持 20 列左右；侧栏缩到大约 96 pt 以后，再窄才是网格变窄。
+   - 把窗口拖到很窄：侧栏先变窄，网格保持 20 列左右；侧栏缩到大约 96 pt 时窗口就拖不动了（最小尺寸），网格不会只剩一两列；右侧布局时红绿灯在网格上方，不压到侧栏上；Cmd+= 调大字号后，最小宽度跟着变大；
+   - tab 多到放不下时，滚到最后几个，再把窗口拉宽：tab 栏不会留着一段空白，活动 tab 仍然露出来。
 
    然后三种位置各跑一遍 1–3 项。
 7. 组字时的快捷键（命令表接入后）：用简体拼音输入 `ni` 但不上屏，再分别按 Cmd+T、Cmd+1、Cmd+V。每次命令都应该执行，组字被丢掉、候选窗消失，新 tab 里没有落进"你"或 "ni"（§10.3）。
 8. 热重载：
    - 改 `~/.config/kelp/config.toml` 里的 `[font] size` 并保存，字号马上变，不用重启；先用 Cmd+= 放大再改别的键（比如加一个不认识的键），放大后的字号不被重置；
    - 故意写一个语法错误保存：弹出提示，说保留了之前的设置，窗口里的东西都不变；改回去保存后正常；
-   - 同一个问题连续保存几次，只提示一次；
+   - 同一个问题连续保存几次，只提示一次；配置里有一项写错（比如 `size = "big"`）时启动，提示一次，之后保存一次不改的配置，不再提示；
    - 在应用菜单点 Reload configuration、或者按 ⌘⇧,，都会重读；有问题时每次手动重载都提示。
    - 改 `[font] family`（比如改成 "Monaco"）保存，字体马上换，tab 标题的字号和位置正常；改成一个没装的字体，提示 "Font not found: …, using Menlo"。
    - 没装任何 Nerd Font、`font.fallback` 里也没有时，在终端里 `printf '\ue0b0\uf113\n'`：提示一次 "Some icons need a Nerd Font. Install one, or add one to font.fallback."；再打印一次、或者 Cmd+= 改字号，都不再提示；把 `[font] fallback` 改成一个装了的 Nerd Font 保存，图标正常显示，不再提示。（渲染器在画到私用区码点时才知道缺字体，没有回调，app 每轮事件之后查 `Renderer::nerd_font_missing()`。）
@@ -534,7 +536,10 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   - 文件是 0 字节：当作不可用，保留旧配置。有些编辑器保存时先截断再写，重载正好读在中间就是空文件。自动重载时不提示，等写完的那个事件再读；手动重载时提示 "the file is empty"。真想回到默认值就删掉文件；
   - 单项有问题：照常应用其余部分，报问题。写了但不能用的项，启动时换成默认值，**重载时保留正在用的值**，问题的结尾分别是 "using the default" 和 "keeping the previous value"。没写的项一律用默认值，删掉一个键就是要默认值；
   - 提示的正文分两段：先是问题（整份没用上时后面跟一句 "Kelp kept the previous settings."），再是读进来了但还不能马上生效的项（比如 "apply after Kelp restarts"），两段之间空一行，结语不跟在后者后面；
-  - 报问题沿用 kelp-aa 现有的窗口提示（`report_config_problems`）。问题列表和上次一样时不再提示，免得每保存一次就弹一次。顶部的浮层和 "Open config file" 按钮（theming §10.1）以后再做。
+  - 报问题沿用 kelp-aa 现有的窗口提示（`report_config_problems`）。问题列表和上次一样时不再提示，免得每保存一次就弹一次。比较的口径（`config::problem_keys`、`App::reported_problems`）：
+    - 只比配置和主题的问题，并且去掉结尾"这一项怎么处理"的说明。同一个问题启动时以 "using the default" 结尾，重载时以 "keeping the previous value" 结尾，按整句比的话，启动后第一次保存会把它再弹一次（复查员用探针测试证实过）；
+    - 字体缺失的问题不参与比较。它只在字体设置变了时才出现，出现了就提示；
+    - 系统切换明暗时只换掉主题那部分问题（`theme_problems`、`reload::replace_theme_problems`），配置本身的问题保留，下次重载照样能对上。顶部的浮层和 "Open config file" 按钮（theming §10.1）以后再做。
 - **菜单**：在应用菜单里加 "Reload configuration"（⌘⇧,，和 Ghostty 一样）。【实测】（进程内合成 NSEvent）key equivalent 要写成 Shift 之后的字符 `<` 加 Cmd+Shift；写 `,` 加 Shift 匹配不上，和 Cmd+Shift+[ 要写 `{` 是同一回事。真实键盘上的表现放进手动验证。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
 - 只看关心的文件：目录里别的文件（Kelp 自己写的会话记录、编辑器的交换文件）变了不触发。【限制】启动时配置目录还不存在、之后才建的，盯不到，要用菜单重载一次或者重启。
 - 字体族、回退列表、字号、主题、`[colors]`、`[window]` 改了都马上生效。`cell_height`、`[text]` 还没接到渲染端，启动时也没用上，所以提示 "not used yet"，不说"重启后生效"。

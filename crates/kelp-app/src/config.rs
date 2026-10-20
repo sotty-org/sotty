@@ -627,6 +627,23 @@ pub fn unused_settings(config: &Config) -> Vec<String> {
 pub const CELL_HEIGHT_UNUSED: &str = "font.cell_height is not used yet";
 pub const TEXT_UNUSED: &str = "text.minimum_contrast and text.bold_is_bright are not used yet";
 
+/// 判断问题是不是已经提示过时用的口径：去掉结尾"这一项怎么处理"的说明。同一个问题启动时
+/// 说 "using the default"，重载时说 "keeping the previous value"，要算同一个。
+pub fn problem_keys(problems: &[String]) -> Vec<String> {
+    let tails = [USE_DEFAULT, KEEP_PREVIOUS].map(|k| [k.one, k.all]);
+    problems
+        .iter()
+        .map(|p| {
+            tails
+                .iter()
+                .flatten()
+                .find_map(|tail| p.strip_suffix(tail)?.strip_suffix("; "))
+                .unwrap_or(p)
+                .to_owned()
+        })
+        .collect()
+}
+
 /// 最多留 [`MAX_PROBLEMS`] 条，多的合成最后一条。
 pub fn cap(problems: &mut Vec<String>) {
     if problems.len() > MAX_PROBLEMS {
@@ -903,6 +920,22 @@ mod tests {
     }
 
     /// 还没接上的设置写了非默认值才提示；写成默认值或者不写都不提示。
+    #[test]
+    fn startup_and_reload_word_the_same_problem_the_same_key() {
+        let text = "[font]\nsize = \"big\"\n[window]\nsidebar_width = \"wide\"\n";
+        let startup = parse(text).problems;
+        let reload = parse_text(text, &Config::default(), KEEP_PREVIOUS)
+            .unwrap()
+            .problems;
+        assert_eq!(startup.len(), 2, "{startup:?}");
+        assert_ne!(startup, reload, "the tails differ");
+        assert_eq!(problem_keys(&startup), problem_keys(&reload));
+        assert!(!problem_keys(&startup)[0].contains("using"), "{startup:?}");
+        // 别的问题原样保留
+        let other = vec!["theme `x` was not found; using Kelp Dark".to_owned()];
+        assert_eq!(problem_keys(&other), other);
+    }
+
     #[test]
     fn unused_settings_are_noted_only_when_set() {
         assert!(unused_settings(&Config::default()).is_empty());
