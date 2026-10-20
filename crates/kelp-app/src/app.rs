@@ -510,8 +510,10 @@ impl App {
         self.open_tab_in(event_loop, None, None);
     }
 
-    /// 打开新 tab：`after` 给了就插在它右边（Duplicate tab），否则插在活动 tab 右边；
-    /// `cwd` 是新 shell 的工作目录，没给就继承 Kelp 进程的。
+    /// 打开新 tab：`after` 给了就插在它右边（Duplicate tab、tab 右键的 New tab），否则插在
+    /// 活动 tab 右边。`cwd` 是新 shell 的工作目录；没给就按 [`new_tab_cwd`] 从 `after`（没有
+    /// 就是活动 tab）取，第一个 tab 用主目录。总是显式给 shell 一个目录：从 Finder 启动时
+    /// Kelp 自己的工作目录是 /，不能继承。
     fn open_tab_in(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -519,6 +521,14 @@ impl App {
         cwd: Option<std::path::PathBuf>,
     ) {
         let previous = self.tabs.active();
+        let cwd = cwd.or_else(|| {
+            let source = after.or(previous).and_then(|id| self.panes.get(&id));
+            new_tab_cwd(
+                source.and_then(Pane::cwd),
+                source.and_then(Pane::shell_cwd),
+                std::env::var_os("HOME").map(std::path::PathBuf::from),
+            )
+        });
         let id = match after {
             Some(after) => self.tabs.open_after(after),
             None => self.tabs.open(),
@@ -574,15 +584,11 @@ impl App {
         self.tab_switched(previous);
     }
 
-    /// Duplicate tab：在 `id` 右边开一个新 tab，工作目录用它最近一次 OSC 7 报告的目录；
-    /// 没报告过（或者那个目录已经没了）就用主目录。新 tab 成为活动 tab。
+    /// Duplicate tab：在 `id` 右边开一个新 tab，工作目录按 [`new_tab_cwd`] 从 `id` 取。
+    /// 新 tab 成为活动 tab。
     #[expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")]
     fn duplicate_tab(&mut self, event_loop: &ActiveEventLoop, id: TabId) {
-        let cwd = duplicate_cwd(
-            self.panes.get(&id).and_then(Pane::cwd),
-            std::env::var_os("HOME").map(std::path::PathBuf::from),
-        );
-        self.open_tab_in(event_loop, Some(id), cwd);
+        self.open_tab_in(event_loop, Some(id), None);
     }
 
     /// Rename tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
@@ -2809,13 +2815,65 @@ const NERD_FONT_MISSING: &str =
 /// Cmd+= / Cmd+- 每次改多少 pt。
 const FONT_SIZE_STEP: f32 = 1.0;
 
-/// Duplicate tab 用的工作目录：原 tab 报告的目录还在就用它，否则用主目录（从 Finder 启动
-/// 时 Kelp 自己的工作目录是 /，不能让新 shell 落在那里）。
-fn duplicate_cwd(
+/// 新 tab（⌘T、New tab、Duplicate tab）的工作目录，按顺序取第一个还存在的目录：
+/// 1. 来源 tab 用 OSC 7 报告的目录；
+/// 2. 来源 tab 的 shell 进程此刻的工作目录（默认的 zsh 不发 OSC 7）；
+/// 3. 主目录。
+///
+/// 都没有时是 None（继承 Kelp 进程的）。
+fn new_tab_cwd(
     reported: Option<std::path::PathBuf>,
+    shell: Option<std::path::PathBuf>,
     home: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
-    reported.filter(|p| p.is_dir()).or(home)
+    [reported, shell, home]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_dir())
+}
+
+/// OSC 7 报告的 host 是不是本机：没有 host、空、`localhost` 都算；否则和本机主机名比，
+/// 不分大小写，有没有 `.local` 后缀算同一台（mac 和 mac.local）。不是本机（ssh 里的会话）
+/// 时那个路径不能用，新 tab 跳过 OSC 7。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "kelp-core 的 cwd_host（kelp-52）进 main 后接上")
+)]
+fn osc7_is_local(host: Option<&str>, local: Option<&str>) -> bool {
+    let bare = |h: &str| {
+        let h = h.to_ascii_lowercase();
+        match h.strip_suffix(".local") {
+            Some(stem) => stem.to_owned(),
+            None => h,
+        }
+    };
+    match host {
+        None => true,
+        Some(h) if h.is_empty() || h.eq_ignore_ascii_case("localhost") => true,
+        Some(h) => local.is_some_and(|l| bare(h) == bare(l)),
+    }
+}
+
+/// 本机主机名（`gethostname`），只查一次。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "kelp-core 的 cwd_host（kelp-52）进 main 后接上")
+)]
+fn local_hostname() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let mut buf = [0u8; 256];
+        // SAFETY: buf 可写 buf.len() 字节；截断时不保证有 NUL，下面按找不到 NUL 当失败。
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&buf[..len])
+            .ok()
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+    })
+    .as_deref()
 }
 
 /// 模态确认框（kelp_platform::confirm）：Cancel 由 Esc 触发，回车不会确认。别的平台还没有
@@ -3623,21 +3681,51 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_opens_in_the_reported_directory_or_home() {
-        use std::path::PathBuf;
-        let tmp = tempfile::tempdir().unwrap();
-        let home = Some(PathBuf::from("/home/u"));
-        assert_eq!(
-            duplicate_cwd(Some(tmp.path().to_owned()), home.clone()),
-            Some(tmp.path().to_owned())
+    fn new_tabs_open_in_the_reported_then_the_shell_then_the_home_directory() {
+        let reported = tempfile::tempdir().unwrap();
+        let shell = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (r, s, h) = (
+            Some(reported.path().to_owned()),
+            Some(shell.path().to_owned()),
+            Some(home.path().to_owned()),
         );
-        assert_eq!(duplicate_cwd(None, home.clone()), home, "never reported");
+        let gone = Some(reported.path().join("gone"));
+        assert_eq!(new_tab_cwd(r.clone(), s.clone(), h.clone()), r);
+        assert_eq!(new_tab_cwd(None, s.clone(), h.clone()), s, "no OSC 7");
         assert_eq!(
-            duplicate_cwd(Some(tmp.path().join("gone")), home.clone()),
-            home,
-            "the directory is gone"
+            new_tab_cwd(gone.clone(), s.clone(), h.clone()),
+            s,
+            "the reported directory is gone"
         );
-        assert_eq!(duplicate_cwd(None, None), None);
+        assert_eq!(new_tab_cwd(None, None, h.clone()), h, "the shell is gone");
+        assert_eq!(
+            new_tab_cwd(gone.clone(), gone.clone(), h.clone()),
+            h,
+            "neither directory exists"
+        );
+        // 第一个 tab：没有来源 tab，直接用主目录。
+        assert_eq!(new_tab_cwd(None, None, h.clone()), h);
+        assert_eq!(new_tab_cwd(None, None, gone), None, "no home either");
+    }
+
+    #[test]
+    fn osc_7_hosts_are_local_only_when_they_name_this_machine() {
+        let mac = Some("Henrys-Mac.local");
+        for host in [None, Some(""), Some("localhost"), Some("LocalHost")] {
+            assert!(osc7_is_local(host, mac), "{host:?}");
+            assert!(osc7_is_local(host, None), "{host:?} without a hostname");
+        }
+        assert!(osc7_is_local(Some("Henrys-Mac.local"), mac));
+        assert!(osc7_is_local(Some("henrys-mac"), mac), "case and .local");
+        assert!(osc7_is_local(Some("HENRYS-MAC.LOCAL"), Some("henrys-mac")));
+        assert!(!osc7_is_local(Some("build-server"), mac), "ssh");
+        assert!(!osc7_is_local(Some("henrys-mac.example.com"), mac));
+        assert!(!osc7_is_local(Some("henrys-mac"), None), "unknown hostname");
+        // 本机主机名查得到，并且和自己比算本机。
+        let me = local_hostname();
+        assert!(me.is_some());
+        assert!(osc7_is_local(me, me));
     }
 
     #[test]

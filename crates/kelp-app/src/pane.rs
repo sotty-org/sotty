@@ -492,16 +492,24 @@ impl Pane {
     }
 
     /// 程序用 OSC 7 报告的当前目录（kelp-vt 已经解码成绝对路径；不支持的后端没有）。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "tab 右键菜单（kelp-22）接上后调用")
-    )]
     pub fn cwd(&self) -> Option<PathBuf> {
         self.core
             .lock()
             .cwd()
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
+    }
+
+    /// shell 进程此刻的工作目录（新 tab 的第二选择：默认的 zsh 不发 OSC 7）。看的是 shell，
+    /// 不是前台进程：前台跑的程序自己 chdir 过不算。子进程已经退出时是 None。
+    pub fn shell_cwd(&self) -> Option<PathBuf> {
+        if self.exited.is_some() {
+            return None;
+        }
+        let pid = shell_pid(self.child_pid, self.login_wrapped, |p| {
+            kelp_agents::process::children(p)
+        })?;
+        kelp_agents::process::cwd(pid).filter(|p| p.is_absolute())
     }
 
     /// 视口里某个格子上现在的超链接。
@@ -599,6 +607,20 @@ fn random_hex() -> String {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// pane 里的 shell 进程。自定义 shell 时就是 PTY 的子进程；macOS 默认 shell 外面套着
+/// login（`login_wrapped`），login 的工作目录不跟着 shell 的 cd 走，要看它生出来的 shell。
+fn shell_pid(
+    child_pid: u32,
+    login_wrapped: bool,
+    children: impl FnOnce(u32) -> Vec<u32>,
+) -> Option<u32> {
+    if login_wrapped {
+        children(child_pid).first().copied()
+    } else {
+        Some(child_pid)
+    }
 }
 
 #[cfg(test)]
@@ -1772,6 +1794,37 @@ mod tests {
         let pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
         wait_exit(&notes);
         assert_eq!(pane.cwd(), Some(PathBuf::from("/tmp/my dir")));
+    }
+
+    /// 新 tab 的第二选择：shell 进程自己的工作目录。前台的子 shell cd 到 / 不影响，看的是
+    /// shell。cd 发生在 spawn 之后，最多等 10 s。
+    #[test]
+    fn shell_cwd_follows_the_shell_not_the_foreground() {
+        let dir = tempfile::tempdir().unwrap();
+        let want = dir.path().canonicalize().unwrap();
+        let script = format!("cd '{}' && (cd / && sleep 30)", want.display());
+        let run = spawn(&script);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut got = run.pane.shell_cwd();
+        while got.as_deref() != Some(want.as_path()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            got = run.pane.shell_cwd();
+        }
+        assert_eq!(got.as_deref(), Some(want.as_path()));
+    }
+
+    #[test]
+    fn the_shell_is_the_child_or_the_child_of_login() {
+        assert_eq!(shell_pid(100, false, |_| unreachable!()), Some(100));
+        assert_eq!(
+            shell_pid(100, true, |p| {
+                assert_eq!(p, 100);
+                vec![150]
+            }),
+            Some(150)
+        );
+        // login 还没生出 shell，或者已经退出。
+        assert_eq!(shell_pid(100, true, |_| Vec::new()), None);
     }
 
     #[test]
