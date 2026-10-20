@@ -625,6 +625,11 @@ impl State {
             self.clear_active(blank);
             return ClearOutcome::ClearedAtPrompt;
         }
+        // 先删图再删行：光标行以上的行里锚着的摆放要连同图片一起删掉。反过来的话，删行时那些摆放
+        // 先被当成 scrollback 里的摆放删掉，图片留下来成了没摆放的图（libghostty 删行时把这些摆放
+        // 挪到第 0 行，随后的 d=A 照样删得到）。
+        let alt = self.alt_active;
+        self.graphics.delete_all(alt);
         if c.y > 0 {
             // 光标行以上的行推进 scrollback 再清掉 scrollback，就是把它们删了；底部补默认空行。
             let screen = self.screen_mut();
@@ -635,8 +640,6 @@ impl State {
             screen.cursor.y = 0;
             self.erase_display(Erase::Scrollback);
         }
-        let alt = self.alt_active;
-        self.graphics.delete_all(alt);
         self.full_damage = true;
         ClearOutcome::Cleared
     }

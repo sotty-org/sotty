@@ -1388,8 +1388,16 @@ fn delete_variants() {
     replies(&mut t, "\x1b_Ga=d\x1b\\");
     assert_eq!(count(&mut t), 0);
     assert_eq!(t.st.graphics.image_count(), 2, "小写只删摆放");
+    // d=A 只删因为这次删了摆放而不再有摆放的图片：两张图已经没有摆放了，不动（和 libghostty 一样）。
     replies(&mut t, "\x1b_Ga=d,d=A\x1b\\");
-    assert_eq!(t.st.graphics.image_count(), 0);
+    assert_eq!(t.st.graphics.image_count(), 2);
+    place(&mut t, "\x1b[1;1H", "i=1");
+    replies(&mut t, "\x1b_Ga=d,d=A\x1b\\");
+    assert_eq!(
+        t.st.graphics.image_count(),
+        1,
+        "第 1 张的摆放被删了，图跟着删"
+    );
 }
 
 #[test]
@@ -1935,6 +1943,8 @@ fn clear_to_start_keeps_the_cursor_row_on_top() {
         &mut t,
         &format!("\x1b[1;5H{}", apc("a=T,f=32,s=1,v=1,i=7", &[1; 4])),
     );
+    // 第 8 张图只传输、没摆放：和 d=A 一样不删。
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=8,q=2", &[1; 4]));
     t.advance(b"\x1b[3;2H\x1b[41m", Instant::now());
     select(&mut t, (0, 0), (4, 0), SelectionKind::Char);
     assert_eq!(t.history(), 2);
@@ -1949,7 +1959,8 @@ fn clear_to_start_keeps_the_cursor_row_on_top() {
     );
     assert_eq!(t.cursor_state(), (1, 0, false), "光标行挪到第 0 行，列不变");
     assert_eq!(t.selection_text(), None);
-    assert!(t.kitty_images().is_empty(), "kitty 图片全删");
+    let ids: Vec<u32> = t.kitty_images().iter().map(|i| i.id).collect();
+    assert_eq!(ids, [8], "摆放过的图片删掉，没摆放过的留着");
     assert!(drain(&mut t).contains(&TermEvent::Damage));
     let s = snap(&mut t);
     assert!(s.damage.full);
