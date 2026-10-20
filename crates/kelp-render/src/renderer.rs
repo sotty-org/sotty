@@ -26,6 +26,18 @@ use crate::ui::{Rect, TextLayout, TextMeasurer, TextMetrics, TextStyle, UiList};
 #[cfg(target_os = "macos")]
 pub type PlatformFonts = crate::font::coretext::CoreTextFonts;
 
+/// 所有 `surface.configure` 都走这里：wgpu 每次 configure 都会把 layer 的 colorspace 改回 nil，
+/// 之后要重设（gpu/layer.rs）
+fn configure_surface(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) {
+    surface.configure(device, config);
+    #[cfg(target_os = "macos")]
+    crate::gpu::layer::with_layer(surface, crate::gpu::layer::after_configure);
+}
+
 /// `read_offscreen` 等 GPU 交回结果的上限
 const READBACK_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -211,9 +223,7 @@ impl Renderer {
             view_formats: vec![],
             color_space: Default::default(),
         };
-        surface.configure(&ctx.device, &config);
-        #[cfg(target_os = "macos")]
-        crate::gpu::layer::with_layer(&surface, crate::gpu::layer::configure);
+        configure_surface(&surface, &ctx.device, &config);
         Self::build(
             ctx,
             Target::Surface { surface, config },
@@ -583,7 +593,7 @@ impl Renderer {
                 Target::Surface { surface, config } => {
                     config.width = size.0.max(1);
                     config.height = size.1.max(1);
-                    surface.configure(&self.ctx.device, config);
+                    configure_surface(surface, &self.ctx.device, config);
                     #[cfg(target_os = "macos")]
                     {
                         crate::gpu::layer::with_layer(surface, |l| {
@@ -977,7 +987,7 @@ impl Frame<'_> {
                         wgpu::CurrentSurfaceTexture::Timeout => Acquired::Timeout,
                         _ => Acquired::Invalid,
                     },
-                    || surface.configure(device, config),
+                    || configure_surface(surface, device, config),
                 );
                 match got {
                     Ok(t) => {

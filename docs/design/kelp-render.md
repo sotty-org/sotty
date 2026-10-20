@@ -464,6 +464,18 @@ pub enum FrameOutcome {
 
 - 创建：app 建窗口，先隐藏，拿到 `scale_factor` → `Renderer::new` → 用 `cell_metrics` 算出窗口尺寸 → `request_inner_size` → `set_visible(true)`。顺序沿用原型。
 - surface 格式选非 sRGB 的 `Bgra8Unorm`，`alpha_mode` 选 Opaque。透明背景以后再加。
+- 颜色空间【用户可以推翻：以后要做 P3 配置项时再考虑 Ghostty 的做法】：每次 `surface.configure` 之后把 CAMetalLayer 的 `colorspace` 设成 `kCGColorSpaceSRGB`（`gpu/layer.rs` 的 `after_configure`，和 contentsGravity 放在一起；渲染器里所有 configure 都走 `configure_surface`）。主题色、真彩色和图片纹理都是按 sRGB 写的，图片纹理画在同一个 layer 上，一起被修正。
+  - 为什么要每次重设：SurfaceConfiguration 的 `color_space` 默认是 `Auto`，wgpu-types 30.0.1 的文档说对非 fp16 格式解析成 `Srgb`；wgpu-hal 30.0.1 `metal/surface.rs` 在 `Srgb` 时调用 `setColorspace(None)`，每次 configure（包括 resize）都会。
+  - 两处原文说法不一致，这里不下结论：
+    - wgpu-hal 的注释："Reset to the layer's default, which treats contents as sRGB"；
+    - macOS 27.0 SDK 的 CAMetalLayer.h："The colorspace of the rendered frames. If nil, no colormatching occurs. If non-nil, the rendered content will be colormatched to the colorspace of the context containing this layer (typically the display's colorspace)."
+  - 按头文件理解，nil 时 sRGB 数值会原样当成显示器色彩空间的值，在 P3 的内置屏上饱和色偏艳；【推断，没有在屏幕上实测】按"sRGB 数值被当成 Display P3"算，#cd0000 的 ΔE76 约 22.6，#00cd00 约 32.3，#4466ff 约 4.6，灰阶 0。
+  - 别的终端【事实，读源码】：Ghostty 765ea37 把渲染目标（IOSurface）标成 Display P3、shader 里把 sRGB 转成 P3（`window-colorspace` 默认 srgb）；Alacritty 0.17.0 把 NSWindow 的 colorSpace 设成 sRGB（OpenGL）。Terminal.app 闭源，没查。
+  - 测试：不开窗口，直接建一个 CAMetalLayer，检查 configure 之后是 sRGB、模拟 wgpu 再次 configure 把它改回 nil 之后重设仍然是 sRGB。屏幕上的效果要人工看：
+    1. 内置屏上，Kelp、Terminal.app、Ghostty 并排运行 `printf '\e[41m  \e[42m  \e[44m  \e[0m\n'` 和真彩色 `printf '\e[48;2;205;0;0m    \e[0m\n'`；
+    2. 用系统的"数码测色计"取同一块颜色，选"以 sRGB 显示"，修改前、修改后各记一次读数；
+    3. 预期修改后 #cd0000 那一块读数接近 205, 0, 0；
+    4. 外接屏上再看一遍。
 - Resized：`renderer.resize(px)` 返回新的 (cols, rows)；有变化时 app 通知内核 resize 和 PTY `TIOCSWINSZ`。内核在下一份快照里把 generation 加 1，渲染端全量重建。网格贴左上角，剩下的像素用默认背景色（clear color）填。
 - 拖动改尺寸的拉伸和抖动（用户在真实窗口里确认过"有些许拉伸、忽大忽小的抖动"）。原因【事实，读 wgpu-hal 30.0.1、raw-window-metal 1.1.0 源码】：
   - surface 背后的 CAMetalLayer 是 raw-window-metal 建的子 layer，`contentsGravity` 是默认的 `kCAGravityResize`。app 在 `Resized` 里立刻调 `renderer.resize`，但要等到 about_to_wait 或 RedrawRequested 才画帧，这段时间里旧尺寸的帧被拉伸到新的 bounds 上（拉伸）。
