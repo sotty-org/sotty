@@ -124,8 +124,15 @@ pub struct CellMetrics {
 ### 3.2 字体发现与主字体
 
 - 主字体：配置的 family 名，用 `CTFontCreateWithName`。默认 Menlo（原型已验证）。【待验证】是否可以用 `kCTFontUIFontUserFixedPitch` 或系统等宽字体（SF Mono）作为默认值。
+- `font.family` 写的不是族名时（探针 `font::coretext::tests::probe_font_names`，`cargo test -p kelp-render --lib probe_font_names -- --ignored --nocapture`）。【实测】2026-10-20，macOS 27.0，本机装了 Maple Mono NF CN 全部字重：
+  - `CTFontCreateWithName` 认族名、全名、PostScript 名，不分大小写：`Menlo`、`menlo`、`Menlo Regular`、`Menlo-Regular`、`Maple Mono NF CN`、`MapleMono-NF-CN-Regular` 都找到对应的字体。
+  - 带字重的全名、PostScript 名找到的就是那个字重：`Maple Mono NF CN Medium`、`MapleMono-NF-CN-Medium` → Medium；`Maple Mono NF CN Bold`、`Menlo-Bold` → Bold。
+  - 找不到时 CoreText **静默返回 Helvetica**：带字号（iTerm2 的写法 `Maple Mono NF CN Medium 13`）、族名的前缀（`Maple Mono`）、本地化的族名（`苹方-简`）、只装在 Terminal.app 里的 `SF Mono`、不存在的名字都是这样。`load_font` 比对返回字体的族名、PostScript 名、全名、显示名，都对不上就当成没找到：主字体改用 Menlo，名字进 `missing_fonts`，由 app 提示（kelp-22 做的字体问题提示），不会静默换成 Helvetica。
+  - 描述符匹配：`kCTFontFamilyNameAttribute` 只认族名（Menlo 4 个、Maple 16 个），全名和 PostScript 名都是 0 个；但 Maple 的 Medium 这类非常规/粗体/斜体的字重自带一个旧式族名，所以 `Maple Mono NF CN Medium` 按族名能匹配到 2 个（Medium、MediumItalic）。`kCTFontNameAttribute` 族名、全名、PostScript 名都认（族名时返回整个族）。渲染器只用 `CTFontCreateWithName` 加上面的比对。
+  - 四种样式按主字体取（下一条）：主字体是 Medium 时，常规 Medium、粗体 Bold、斜体 MediumItalic、粗斜 BoldItalic，正好是"把 Medium 当常规字重、更粗的当粗体"；主字体本身就是 Bold 时，向族里要粗体拿回来的还是 Bold，粗体字和普通字看不出区别，所以这种情况合成加粗（下一条）。
 - 粗体、斜体：`CTFontCreateCopyWithSymbolicTraits`。返回空时合成：
-  - 粗体：`kCGTextFillStroke`，描边宽度约为字号的 1/24（Ghostty 的做法，具体系数【待验证】）。
+  - 粗体：`kCGTextFillStroke`，描边宽度 `max(字号像素 / 24, 1)` 像素（`raster_mask`）。13pt@2x 约 1.08 px，24pt@2x 2 px。【事实，读源码】Ghostty 765ea37 `font/face/coretext.zig` 的 `syntheticBold` 用 `max(字号点数 / 14, 1)`；【推断】它的绘制坐标是像素，13pt@2x 约 0.93 → 1 px，24pt@2x 约 1.71 px，和我们差不多。系数沿用原来的 1/24，没有为这次改动重新调。
+  - 主字体本身已经带粗体位（font.family 写成 "… Bold"、"… SemiBold" 等）时，粗体、粗斜体在主字体（粗斜体是它的斜体字重）上合成加粗，常规、斜体不合成（`Face::styled`）。判断用 `CTFontGetSymbolicTraits` 的粗体位，不用 weight ≥ Bold：【实测】Maple Mono NF CN 的 SemiBold（weight 0.3）、PingFangSC-Semibold 也带粗体位，向族里要粗体拿回的还是它自己，按 weight 判断会漏掉；Medium（0.2）不带粗体位，要粗体能拿到真 Bold。测试：`bold_primary_still_gets_a_heavier_bold`（Menlo-Bold 的粗体墨迹比常规多，PingFangSC-Semibold 的粗体合成）、`regular_and_medium_primaries_use_the_real_bold`（Menlo、HelveticaNeue-Medium 四种样式取真字重、不合成）。
   - 斜体：文本矩阵加约 12° 的错切。
 - 度量：`CTFontGetAscent` / `GetDescent` / `GetLeading` 和 `CTFontGetUnderlinePosition` / `GetUnderlineThickness`；cell 宽用 `M` 的 advance 取整，口径与原型一致。
 - 行高：`FontConfig::cell_height`（`[font] cell_height`），浮点倍数，乘在上面算出的自然行高上，0.8–2.0，默认 1.0。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15。格子按倍数加高或压低，基线、下划线、删除线一起挪半个差值，字形在格子里垂直居中；框线、块元素、powerline 本来就按 `cell_h` 画，跟着新高度走，上下行接得上（`tests/cell_height.rs`）。设成小于 1（最低 0.8）时，重音符号和降部会伸进相邻的行，这是预期行为：字形按自然大小画，不裁剪也不缩小。

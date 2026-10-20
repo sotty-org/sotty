@@ -109,9 +109,17 @@ impl Face {
         let mut synthetic_italic = false;
         if style.bold() {
             let t = CTFontSymbolicTraits::TraitBold;
-            match unsafe { font.copy_with_symbolic_traits(0.0, ptr::null(), t, t) } {
-                Some(b) => font = b,
-                None => synthetic_bold = true,
+            // 主字体本身已经带粗体位（例如 font.family 写成 "… Bold"）：向字体族要粗体拿回来的还是它
+            // 自己，粗体字和普通字一样粗。这时在它上面合成加粗，只影响粗体、粗斜体两种样式。
+            // 用粗体位而不是 weight ≥ Bold（0.4）判断：实测 SemiBold（weight 0.3）也带粗体位，
+            // 要粗体同样拿回自己，按 weight 判断会漏掉（设计文档 §3.2）
+            if unsafe { base.symbolic_traits() }.contains(t) {
+                synthetic_bold = true;
+            } else {
+                match unsafe { font.copy_with_symbolic_traits(0.0, ptr::null(), t, t) } {
+                    Some(b) => font = b,
+                    None => synthetic_bold = true,
+                }
             }
         }
         if style.italic() {
@@ -1336,6 +1344,168 @@ mod tests {
         for h in handles {
             for (i, px) in h.join().unwrap() {
                 assert_eq!(px, expected[i], "第 {i} 个字不一致");
+            }
+        }
+    }
+
+    /// 探针（不是回归测试，默认不跑）：font.family 写的是族名、全名还是 PostScript 名时，
+    /// CoreText 各条路径分别找到什么字体，`load_font` 接不接受，四种样式各取到哪个字重。
+    /// 结果整理在设计文档 §3.2。跑法：
+    /// `cargo test -p kelp-render --lib probe_font_names -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn probe_font_names() {
+        use objc2_core_text::{CTFontDescriptor, kCTFontFamilyNameAttribute, kCTFontNameAttribute};
+        let ps = |f: &CTFont| unsafe { f.post_script_name() }.to_string();
+        let describe = |f: &CTFont| {
+            let t = unsafe { f.symbolic_traits() };
+            format!(
+                "{} | family {:?} | full {:?} | bold {} italic {}",
+                ps(f),
+                unsafe { f.family_name() }.to_string(),
+                unsafe { f.full_name() }.to_string(),
+                t.contains(CTFontSymbolicTraits::TraitBold),
+                t.contains(CTFontSymbolicTraits::TraitItalic),
+            )
+        };
+        // 按描述符的某一个属性匹配，列出所有匹配到的字体的 PostScript 名
+        let matching = |attr: &CFString, name: &str| -> Vec<String> {
+            let value = CFString::from_str(name);
+            let attrs = CFDictionary::<CFString, CFType>::from_slices(&[attr], &[value.as_ref()]);
+            let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_opaque()) };
+            let Some(found) = (unsafe { desc.matching_font_descriptors(None) }) else {
+                return Vec::new();
+            };
+            let found: &objc2_core_foundation::CFArray<CTFontDescriptor> =
+                unsafe { found.cast_unchecked() };
+            (0..found.len())
+                .filter_map(|i| found.get(i))
+                .map(|d| ps(&*unsafe { CTFont::with_font_descriptor(&d, 12.0, ptr::null()) }))
+                .collect()
+        };
+        let names = [
+            "Menlo",
+            "menlo",
+            "Menlo-Regular",
+            "Menlo Regular",
+            "Menlo Bold",
+            "Menlo-Bold",
+            "Maple Mono NF CN",
+            "maple mono nf cn",
+            "Maple Mono NF CN Regular",
+            "Maple Mono NF CN Medium",
+            "Maple Mono NF CN Bold",
+            "maple mono nf cn bold",
+            "MapleMono-NF-CN-Regular",
+            "MapleMono-NF-CN-Medium",
+            "MapleMono-NF-CN-Bold",
+            "Maple Mono NF CN Medium 13",
+            "Maple Mono",
+            "PingFang SC",
+            "苹方-简",
+            "Helvetica Neue",
+            "SF Mono",
+            "No Such Font",
+        ];
+        for name in names {
+            eprintln!("\n== {name:?}");
+            let raw = unsafe { CTFont::with_name(&CFString::from_str(name), 12.0, ptr::null()) };
+            eprintln!("  CTFontCreateWithName → {}", describe(&raw));
+            let fam = matching(unsafe { kCTFontFamilyNameAttribute }, name);
+            eprintln!(
+                "  描述符 FamilyName → {} 个: {:?}",
+                fam.len(),
+                fam.iter().take(4).collect::<Vec<_>>()
+            );
+            let by_name = matching(unsafe { kCTFontNameAttribute }, name);
+            eprintln!("  描述符 Name → {} 个: {:?}", by_name.len(), by_name);
+            match load_font(name, 12.0) {
+                None => eprintln!("  load_font → None（当成缺字体，改用 Menlo）"),
+                Some(f) => {
+                    let styled: Vec<String> = STYLES
+                        .iter()
+                        .map(|&s| {
+                            let face = Face::styled(&f, s);
+                            format!(
+                                "{}{}{}",
+                                ps(&face.0.font),
+                                if face.0.synthetic_bold {
+                                    " +合成粗"
+                                } else {
+                                    ""
+                                },
+                                if face.0.synthetic_italic {
+                                    " +合成斜"
+                                } else {
+                                    ""
+                                }
+                            )
+                        })
+                        .collect();
+                    eprintln!("  load_font → 接受；四种样式（常规、粗、斜、粗斜）: {styled:?}");
+                }
+            }
+        }
+    }
+
+    /// 主字体本身就是粗体（"Menlo-Bold"）：粗体、粗斜体在它上面合成加粗，画出来比常规粗；
+    /// 常规、斜体用原来的字重，不合成
+    #[test]
+    fn bold_primary_still_gets_a_heavier_bold() {
+        let f = fonts_with("Menlo-Bold", &[]);
+        let (r, regular) = raster(&f, "M", Style::REGULAR, 1);
+        assert_eq!(r.face.name(), "Menlo-Bold");
+        assert!(!r.face.0.synthetic_bold);
+        let (b, bold) = raster(&f, "M", Style::BOLD, 1);
+        assert_eq!(b.face.name(), "Menlo-Bold");
+        assert!(b.face.0.synthetic_bold);
+        assert!(coverage(&bold) > coverage(&regular), "粗体没有比常规粗");
+        let (i, _) = raster(&f, "M", Style::ITALIC, 1);
+        assert_eq!(
+            (i.face.name(), i.face.0.synthetic_bold),
+            ("Menlo-BoldItalic", false)
+        );
+        // SemiBold（weight 0.3，不到 Bold 的 0.4）也带粗体位，要粗体拿回的还是它自己，同样合成
+        let semibold = load_font("PingFangSC-Semibold", 24.0).unwrap();
+        assert!(Face::styled(&semibold, Style::BOLD).0.synthetic_bold);
+        let (bi, _) = raster(&f, "M", Style::BOLD_ITALIC, 1);
+        assert_eq!(
+            (bi.face.name(), bi.face.0.synthetic_bold),
+            ("Menlo-BoldItalic", true)
+        );
+    }
+
+    /// 正常情况不变：主字体是常规或 Medium、族里有真粗体时，粗体用真粗体，不合成
+    #[test]
+    fn regular_and_medium_primaries_use_the_real_bold() {
+        for (family, want) in [
+            (
+                "Menlo",
+                [
+                    "Menlo-Regular",
+                    "Menlo-Bold",
+                    "Menlo-Italic",
+                    "Menlo-BoldItalic",
+                ],
+            ),
+            (
+                "HelveticaNeue-Medium",
+                [
+                    "HelveticaNeue-Medium",
+                    "HelveticaNeue-Bold",
+                    "HelveticaNeue-MediumItalic",
+                    "HelveticaNeue-BoldItalic",
+                ],
+            ),
+        ] {
+            let base = load_font(family, 24.0).unwrap();
+            for (style, want) in STYLES.into_iter().zip(want) {
+                let face = Face::styled(&base, style);
+                assert_eq!(face.name(), want, "{family} {style:?}");
+                assert!(
+                    !face.0.synthetic_bold && !face.0.synthetic_italic,
+                    "{family} {style:?}"
+                );
             }
         }
     }
