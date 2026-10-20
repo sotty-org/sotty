@@ -368,8 +368,7 @@ pub fn convert(files: &[GhosttyFile], find_theme: &mut dyn FnMut(&str) -> Lookup
         }
     }
 
-    // Ghostty 的 font-family 本来就是族名，不拆字重。
-    common::fonts(&mut settings, &mut report, &families, |f| (f, None));
+    common::fonts(&mut settings, &mut report, &families);
 
     Import {
         settings: Some(settings),

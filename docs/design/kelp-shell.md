@@ -376,9 +376,9 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 把 `sleep` 停掉，再从 Dock 退出：不问，直接退出。
    - 可选：开着 `sleep 600` 注销或关机，Kelp 先问。点 Cancel，系统提示 Kelp 中断了注销；点 Quit，注销接着进行。
 12. `kelp import otty`（§9.3）：自动测试只用自己编的 fixture，用户真实的 Otty 配置要手动试一次。
-   - `cargo run -q -p kelp-cli -- import otty`：读 `~/.config/otty/config.toml`，什么也不写。看 stdout 的配置片段和 stderr 的报告：主题、字体（族名去掉了 Medium）、字号、`cell_height = 1.15`、颜色都在；`font-thicken`、`sidebar-width`、`open-with-app` 等列在 Not imported 里；最后一行说没有写任何文件。
+   - `cargo run -q -p kelp-cli -- import otty`：读 `~/.config/otty/config.toml`，什么也不写。看 stdout 的配置片段和 stderr 的报告：主题、字体（全名原样保留，例如 `Maple Mono NF CN Medium`）、字号、`cell_height = 1.15`、颜色都在；`font-thicken`、`sidebar-width`、`open-with-app` 等列在 Not imported 里；最后一行说没有写任何文件。
    - 写到临时目录试一次，不碰真实的 `~/.config/kelp`：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -q -p kelp-cli -- import otty --write`，看写出的 `kelp/config.toml` 和 `kelp/themes/*.toml`。再跑一次，应该都是 "Already there"。
-   - 想用的话，再把 `XDG_CONFIG_HOME` 指到那个临时目录启动 Kelp，看主题、字体、行高是否符合预期。【待验证】字体按去掉字重后的族名能不能找到（§9.3）。
+   - 想用的话，再把 `XDG_CONFIG_HOME` 指到那个临时目录启动 Kelp，看主题、字体、行高是否符合预期：字体应该是 Medium 字重，不是 Menlo，也没有字体问题提示。
 13. `kelp import ghostty`（§9.3）：装了 Ghostty 的话手动试一次，自动测试只用 fixture。
    - `cargo run -q -p kelp-cli -- import ghostty`：stderr 开头的 `Read …` 列出读了哪些文件，应该和 Ghostty 实际读的一致（XDG 的 `config`、`config.ghostty`，Application Support 下的，再是 `config-file` 引用的）；什么也不写。
    - 写文件时注意：Ghostty 的配置目录也看 `XDG_CONFIG_HOME`，直接把它指到空的临时目录会读不到 XDG 下的 Ghostty 配置。先拷一份：`T=$(mktemp -d); cp -R ~/.config/ghostty "$T/ghostty"; XDG_CONFIG_HOME=$T cargo run -q -p kelp-cli -- import ghostty --write`，看 `$T/kelp/` 下写出的文件。
@@ -674,7 +674,7 @@ kelp import itermcolors PATH [--write]
   - `tab_hover_background`：`[tab.hover]`（或 `[tab-bar.tab.hover]`）的 background；
   - `text_dim`：`[tab]` 的 foreground；`border`：`[divider]` 的 color；
   - 颜色写法：`#rgb`、`#rrggbb`、`#rrggbbaa`、`rgb()`、`rgba()` 都认（`[ui]` 接受带 alpha 的颜色）；`none`、`transparent` 当作没写。
-- `font-family`：去掉结尾的字重和样式词（Thin、Light、Regular、Medium、SemiBold、Bold、Black、Italic 等）作为 `family`，字重进报告。【观察】本机配置写的是 `Maple Mono NF CN Medium`。【待验证】CoreText 能不能直接按这样的全名找到字体（theming §9.1）；能的话以后可以不拆。
+- `font-family`：第一个原样写进 `family`，包括带字重的全名，后面的进 `fallback`。【观察】本机配置写的是 `Maple Mono NF CN Medium`。【实测】CoreText 按这样的全名找到的就是那个字重，Bold 也一样（f4a23cee，记录在 kelp-render.md），所以不再拆字重。
 - `font-size` → `[font] size`；`adjust-cell-height = "15%"` → `cell_height = 1.15`，px 写法和超出 0.8–2.0 的不导入。
 - `foreground`、`background`、`cursor`、`cursor-text`、`selection-background`、`selection-foreground`、`palette-N` → `[colors.terminal]`（对浅色、深色主题都生效，报告里写明）。
 - 其他键（`font-thicken`、`sidebar-width`：Otty 的侧栏是会话列表，和竖排 tab 的宽度不是一回事；`details-panel-width`、`open-with-app`、快捷键……）都不导入，列进报告。
@@ -691,7 +691,7 @@ kelp import itermcolors PATH [--write]
   3. 都没有：不导入，报告里写明 Ghostty 自带的主题不导入。
 - Ghostty 主题文件 → Kelp 主题：`background`、`foreground`、`palette = 0–15` 是必填项，缺了就转不成；`cursor-color`、`cursor-text`、`selection-background`、`selection-foreground` 照搬；16 号以后的调色板、颜色以外的键（字体之类）不导入，列进报告。Ghostty 主题不写明暗，按背景亮度猜，算"近似"。
 - 主配置：
-  - `font-family`（可重复，空值清空）：第一个 → `family`，其余 → `fallback`。Ghostty 的这个键本来就是族名，不拆字重；
+  - `font-family`（可重复，空值清空）：第一个 → `family`，其余 → `fallback`，和 Otty 一样原样写；
   - `font-size`、`adjust-cell-height`、`palette = N=颜色`、终端颜色：和 Otty 一样；
   - `minimum-contrast`（1–21）→ `[text] minimum_contrast`，算"近似"：Kelp 只调命名色，不动真彩色；
   - `bold-is-bright = true/false` 和 `bold-color = bright`（1.2 起的写法）→ `[text] bold_is_bright`；`bold-color` 是颜色时不导入；

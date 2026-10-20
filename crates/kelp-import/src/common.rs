@@ -1,7 +1,7 @@
 //! Otty 和 Ghostty 共用的转换：字体、行高、终端颜色、调色板，以及主题文件的输出格式。
 
 use crate::color::Color;
-use crate::report::{self, Kind, Report, source};
+use crate::report::{Kind, Report, source};
 use crate::{FONT_SIZE, Settings, builtin_theme, normalize, toml_out};
 
 /// `cell_height` 允许的范围（kelp-shell.md §9.1）。
@@ -43,32 +43,14 @@ pub fn cell_height(settings: &mut Settings, report: &mut Report, src: String, va
     }
 }
 
-/// `font-family` 的列表：第一个是族名，后面的是回退字体。`split` 把全名拆成族名和字重。
-pub fn fonts(
-    settings: &mut Settings,
-    report: &mut Report,
-    families: &[&str],
-    split: fn(&str) -> (&str, Option<&str>),
-) {
+/// `font-family` 的列表：第一个是主字体，后面的是回退字体。带字重的全名（`Maple Mono NF CN Medium`）
+/// 也原样写进去：CoreText 按全名找到的就是那个字重（docs/design/kelp-render.md）。
+pub fn fonts(settings: &mut Settings, report: &mut Report, families: &[&str]) {
     let Some((first, rest)) = families.split_first() else {
         return;
     };
-    let (family, weight) = split(first);
-    settings
-        .font
-        .insert(0, ("family", toml_out::string(family)));
-    let src = source("font-family", first);
-    match weight {
-        Some(w) => report.approximate(
-            src,
-            "font.family",
-            &format!(
-                "weight {} is not imported; Kelp has no font weight setting",
-                report::clean(w, 30)
-            ),
-        ),
-        None => report.mapped(src, "font.family"),
-    }
+    settings.font.insert(0, ("family", toml_out::string(first)));
+    report.mapped(source("font-family", first), "font.family");
     if !rest.is_empty() {
         let list: Vec<String> = rest.iter().map(|f| toml_out::string(f)).collect();
         settings

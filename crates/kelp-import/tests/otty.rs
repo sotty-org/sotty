@@ -77,7 +77,7 @@ fn the_fixture_converts_as_documented() {
     let text = imp.config_text(&stems).unwrap();
     for line in [
         "theme = { light = \"harbor-night\", dark = \"nord-otty\" }",
-        "family = \"Example Mono NF\"",
+        "family = \"Example Mono NF Medium\"",
         "fallback = [\"Symbols Nerd Font\"]",
         "size = 13.5",
         "cell_height = 1.12",
@@ -124,10 +124,8 @@ fn the_fixture_converts_as_documented() {
             .iter()
             .any(|e| e.kind == kind && e.source.contains(needle))
     };
-    assert!(find(
-        Kind::Approximate,
-        "font-family = Example Mono NF Medium"
-    ));
+    // 全名原样写进 font.family，字重交给 kelp-render。
+    assert!(find(Kind::Mapped, "font-family = Example Mono NF Medium"));
     assert!(find(Kind::Approximate, "adjust-cell-height"));
     assert!(find(Kind::Mapped, "font-size = 13.5"));
     assert!(find(Kind::Skipped, "cursor = rgba"));
