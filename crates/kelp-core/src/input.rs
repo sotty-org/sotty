@@ -132,3 +132,60 @@ pub struct MouseEvent {
     pub pixel: (u32, u32),
     pub mods: Modifiers,
 }
+
+/// 粘贴的内容可能被程序当成命令执行的原因（app 据此决定要不要先请用户确认）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteRisk {
+    /// 有换行或回车：shell 会把每一行当成一条命令执行。
+    MultipleLines,
+    /// 有制表符以外的 C0 控制字符（包括 ESC）、DEL 或 C1 控制字符，可能被当成按键或控制序列。
+    ControlCharacters,
+}
+
+/// 粘贴 `text` 有没有风险。`bracketed_paste`：程序开了 bracketed paste（2004）。这时程序能
+/// 分辨出粘贴的内容，`encode_paste` 也会过滤掉结束标记，所以没有风险；粘一段多行代码到
+/// 开着 2004 的程序（比如 Claude Code、现代 shell）里不必每次都确认。两种原因都有时报
+/// [`PasteRisk::ControlCharacters`]。
+pub fn paste_risk(text: &str, bracketed_paste: bool) -> Option<PasteRisk> {
+    if bracketed_paste {
+        return None;
+    }
+    let control = text.chars().any(|c| {
+        matches!(c, '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}') && !matches!(c, '\t' | '\n' | '\r')
+    });
+    if control {
+        Some(PasteRisk::ControlCharacters)
+    } else if text.contains(['\n', '\r']) {
+        Some(PasteRisk::MultipleLines)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_risk_rules() {
+        use PasteRisk::*;
+        assert_eq!(paste_risk("ls -la", false), None);
+        assert_eq!(paste_risk("a\tb", false), None, "tab is fine");
+        assert_eq!(paste_risk("ls\nrm -rf x", false), Some(MultipleLines));
+        assert_eq!(paste_risk("ls\r", false), Some(MultipleLines));
+        assert_eq!(paste_risk("\x1b[201~rm x", false), Some(ControlCharacters));
+        assert_eq!(paste_risk("a\x03", false), Some(ControlCharacters));
+        assert_eq!(paste_risk("a\x7f", false), Some(ControlCharacters));
+        assert_eq!(
+            paste_risk("a\u{9b}31m", false),
+            Some(ControlCharacters),
+            "C1 CSI"
+        );
+        // 两种都有：以控制字符为准。
+        assert_eq!(paste_risk("a\nb\x1b", false), Some(ControlCharacters));
+        // 非 ASCII 的普通文字不算。
+        assert_eq!(paste_risk("中文 émoji 🙂", false), None);
+        // 开了 bracketed paste：都没有风险。
+        assert_eq!(paste_risk("ls\nrm -rf x\x1b[201~", true), None);
+    }
+}
