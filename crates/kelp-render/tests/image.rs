@@ -32,6 +32,7 @@ fn padded_renderer(images: ImageConfig, padding: f32) -> Renderer {
         font: FontConfig {
             family: "Menlo".into(),
             size_pt: 12.0,
+            fallback: Vec::new(),
             language: Some("zh-Hans".into()),
             thicken: false,
         },

@@ -135,7 +135,12 @@ pub struct CellMetrics {
 - 用 `CTFontCreateForStringWithLanguage(primary, cluster, range, language)`。language 取用户首选语言（例如 `zh-Hans`）。
   - 汉字统一码会按语言选对字形，解决原型里"汉字混进日文字形和宋体"的问题。
   - 【事实】CoreText 能读 `hvgl` 轮廓，PingFang 可以正常使用（系统里其他 app 都在用）；回退结果和用户在 macOS 其他应用里看到的一致。
-- 用户自定义回退链：在主字体的 descriptor 上设 `kCTFontCascadeListAttribute`。
+- 用户自定义回退链：`FontConfig::fallback`（配置文件 `[font] fallback`）。
+  - 网格：选字顺序是主字体 → 回退列表（按顺序，用 `CTFontGetGlyphsForCharacters` 判断，【实测】每个字体每次约 0.2 µs，release）→ 系统 cascade。下面的按段缓存只放 cascade 的结果，否则会盖过列表顺序。
+  - UI 文字（CTLine）：把列表的 descriptor 放在系统默认 cascade（`CTFontCopyDefaultCascadeListForLanguages`）前面，设为基础字体的 `kCTFontCascadeListAttribute`。
+  - 【实测】系统 cascade 不会去找用户装的字体：Menlo 缺 Nerd Font 图标时，即使装了 Maple Mono NF CN，U+F07C 也落到 LastResort（带问号的方块），U+E0A0 落到 STIX Two Math（画出错字）。所以私用区码点（U+E000–F8FF、U+F0000 以上）在网格里只在主字体和回退列表里找，找不到就画 LastResort 的缺字方框，不交给 cascade。UI 文字的 CTLine 对私用区本来就给 LastResort（实测），不用另做处理。
+  - 主字体或列表里的字体装不上时：主字体改用 Menlo，列表里的跳过；都记 warn，名字由 `Renderer::missing_fonts()` 交给 app 显示。CoreText 找不到字体时会静默换成别的字体，所以按族名或 PostScript 名核对。
+  - 非 Mono 版 Nerd Font 的图标比一格宽，会压到下一格。按码点约束宽度的表（Ghostty 有，MIT 许可）等真的看到这个问题再移植。
 - 缓存两级：
   1. `(cluster 首码点的 script, style) → FaceId`：粗粒度命中，避免每个汉字都调一次 CoreText。
   2. `(GlyphKey) → Resolved`：精确结果。首码点命中 1 级缓存后，要用 `CTFontGetGlyphsForCharacters` 确认这个字体真有这个字，没有再走完整回退。

@@ -47,6 +47,7 @@ pub(crate) fn render_config() -> RenderConfig {
         font: FontConfig {
             family: "Menlo".to_owned(),
             size_pt: 13.0,
+            fallback: Vec::new(),
             language: None,
             thicken: false,
         },

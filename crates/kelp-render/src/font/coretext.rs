@@ -36,6 +36,14 @@ const ITALIC_SKEW: CGAffineTransform = CGAffineTransform {
 };
 /// 彩色字形缩放后占目标框的比例（与 render-proto 一致）
 const COLOR_FILL: f64 = 0.96;
+/// 主字体找不到时改用它（每台 Mac 都有）
+pub(super) const DEFAULT_FAMILY: &str = "Menlo";
+const STYLES: [Style; 4] = [
+    Style::REGULAR,
+    Style::BOLD,
+    Style::ITALIC,
+    Style::BOLD_ITALIC,
+];
 
 /// 一个可以直接光栅化的字体，包含样式合成信息。
 #[derive(Clone)]
@@ -120,6 +128,12 @@ impl Face {
 pub struct CoreTextFonts {
     /// 主字体的四种样式，按 Style::index 排
     primary: [Face; 4],
+    /// 配置的回退字体，每个都是四种样式，按配置顺序
+    fallback: Vec<[Face; 4]>,
+    /// 私用区码点在主字体和回退列表里都没有时画它的缺字方框
+    last_resort: Face,
+    /// 配置里装不上的字体名
+    missing: Vec<String>,
     metrics: CellMetrics,
     thicken: bool,
     state: Mutex<ResolveState>,
@@ -148,25 +162,33 @@ impl CoreTextFonts {
         if !(font_px.is_finite() && font_px > 0.0) {
             bail!("字号无效: {} pt × {scale_factor}", cfg.size_pt);
         }
-        let base = unsafe {
-            CTFont::with_name(
-                &CFString::from_str(&cfg.family),
-                font_px as CGFloat,
-                ptr::null(),
-            )
+        let px = font_px as CGFloat;
+        let mut missing = Vec::new();
+        let base = match load_font(&cfg.family, px) {
+            Some(f) => f,
+            None => {
+                log::warn!("没有找到字体 {:?}，改用 {DEFAULT_FAMILY}", cfg.family);
+                missing.push(cfg.family.clone());
+                load_font(DEFAULT_FAMILY, px).context("没有找到 Menlo")?
+            }
         };
-        let family = unsafe { base.family_name() }.to_string();
-        if !family.eq_ignore_ascii_case(&cfg.family) {
-            // CoreText 找不到字体时会静默换成别的字体
-            log::warn!("没有找到字体 {:?}，CoreText 换成了 {family:?}", cfg.family);
-        }
-        let primary = [
-            Style::REGULAR,
-            Style::BOLD,
-            Style::ITALIC,
-            Style::BOLD_ITALIC,
-        ]
-        .map(|s| Face::styled(&base, s));
+        let primary = STYLES.map(|s| Face::styled(&base, s));
+        let fallback = cfg
+            .fallback
+            .iter()
+            .filter_map(|name| {
+                let font = load_font(name, px);
+                if font.is_none() {
+                    log::warn!("没有找到回退字体 {name:?}，跳过");
+                    missing.push(name.clone());
+                }
+                font.map(|f| STYLES.map(|s| Face::styled(&f, s)))
+            })
+            .collect();
+        let last_resort = match load_font("LastResort", px) {
+            Some(f) => Face::new(f, false, false),
+            None => primary[0].clone(),
+        };
         let metrics = compute_metrics(&base, font_px).context("计算主字体度量")?;
         log::info!(
             "主字体 {} {font_px}px → cell {}x{} baseline {}",
@@ -177,6 +199,9 @@ impl CoreTextFonts {
         );
         Ok(CoreTextFonts {
             primary,
+            fallback,
+            last_resort,
+            missing,
             metrics,
             thicken: cfg.thicken,
             state: Mutex::new(ResolveState {
@@ -184,6 +209,11 @@ impl CoreTextFonts {
                 by_script: HashMap::new(),
             }),
         })
+    }
+
+    /// 配置里装不上的字体名（主字体和回退列表），给 app 显示给用户
+    pub fn missing(&self) -> &[String] {
+        &self.missing
     }
 }
 
@@ -194,10 +224,25 @@ impl FontBackend for CoreTextFonts {
         self.metrics
     }
 
+    /// 选字顺序：主字体 → 配置的回退列表 → 系统 cascade。私用区码点不交给 cascade：
+    /// 别的字体会在私用区放自己的字形（例如 STIX Two Math 在 U+E0A0 有一个数学符号），
+    /// 画出来是错字，比缺字方框更糟。
     fn resolve(&self, text: &str, style: Style) -> Resolved<Face> {
         let primary = &self.primary[style.index()];
         if has_glyphs(&primary.0.font, text) {
             return resolved(primary.clone());
+        }
+        // 每个字体判断一次约 0.2 µs（实测），结果由字形缓存记住，所以不进按段缓存：
+        // 按段缓存只放 cascade 的结果，否则会盖过回退列表的顺序
+        if let Some(fb) = self
+            .fallback
+            .iter()
+            .find(|f| has_glyphs(&f[0].0.font, text))
+        {
+            return resolved(fb[style.index()].clone());
+        }
+        if text.chars().any(is_private_use) {
+            return resolved(self.last_resort.clone());
         }
         let bucket = text
             .chars()
@@ -489,6 +534,19 @@ impl PixelBox {
     }
 }
 
+/// 按族名或 PostScript 名加载字体。CoreText 找不到时会静默换成别的字体，这里认出来返回 None
+pub(super) fn load_font(name: &str, px: CGFloat) -> Option<CFRetained<CTFont>> {
+    let font = unsafe { CTFont::with_name(&CFString::from_str(name), px, ptr::null()) };
+    let family = unsafe { font.family_name() }.to_string();
+    let ps = unsafe { font.post_script_name() }.to_string();
+    (family.eq_ignore_ascii_case(name) || ps.eq_ignore_ascii_case(name)).then_some(font)
+}
+
+/// Unicode 私用区（Nerd Font 图标、powerline 符号都在这里）
+pub(super) fn is_private_use(c: char) -> bool {
+    matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF)
+}
+
 pub(super) fn utf16_len(text: &str) -> usize {
     text.chars().map(char::len_utf16).sum()
 }
@@ -541,6 +599,7 @@ mod tests {
         let cfg = FontConfig {
             family: "Menlo".into(),
             size_pt: 14.0,
+            fallback: Vec::new(),
             language: Some("zh-Hans".into()),
             thicken,
         };
@@ -560,6 +619,88 @@ mod tests {
 
     fn coverage(out: &RasterOutput) -> u64 {
         out.pixels.iter().map(|&p| p as u64).sum()
+    }
+
+    fn fonts_with(family: &str, fallback: &[&str]) -> CoreTextFonts {
+        let cfg = FontConfig {
+            family: family.into(),
+            size_pt: 14.0,
+            fallback: fallback.iter().map(|s| s.to_string()).collect(),
+            language: Some("zh-Hans".into()),
+            thicken: false,
+        };
+        CoreTextFonts::new(&cfg, 2.0).unwrap()
+    }
+
+    fn face_of(f: &CoreTextFonts, c: char) -> String {
+        f.resolve(&c.to_string(), Style::REGULAR)
+            .face
+            .name()
+            .to_owned()
+    }
+
+    #[test]
+    fn fallback_list_comes_before_system_cascade() {
+        // 系统 cascade 给 zh-Hans 的汉字选 PingFang；列表里的 Hiragino 要排在它前面
+        let f = fonts_with("Menlo", &["Hiragino Sans"]);
+        assert!(
+            face_of(&f, '中').starts_with("HiraginoSans"),
+            "{}",
+            face_of(&f, '中')
+        );
+        assert_eq!(face_of(&f, 'a'), "Menlo-Regular");
+        // 粗体取回退字体自己的字重
+        let bold = f.resolve("中", Style::BOLD).face;
+        assert!(bold.name().starts_with("HiraginoSans") && !bold.0.synthetic_bold);
+        assert!(f.missing().is_empty());
+    }
+
+    #[test]
+    fn missing_fonts_are_reported_and_primary_becomes_menlo() {
+        let f = fonts_with("No Such Font Kelp", &["Nor This One Kelp", "Hiragino Sans"]);
+        assert_eq!(f.primary[0].name(), "Menlo-Regular");
+        assert_eq!(f.missing(), ["No Such Font Kelp", "Nor This One Kelp"]);
+        assert!(face_of(&f, '中').starts_with("HiraginoSans"));
+    }
+
+    #[test]
+    fn private_use_never_reaches_system_cascade() {
+        // STIX Two Math 在私用区放了自己的数学符号，以前 cascade 会把 Nerd Font 码点交给它，画出错字。
+        // 两个码点在同一个 128 码点分段里：第一个的结果不能借按段缓存污染第二个。
+        let stix = load_font("STIX Two Math", 28.0).expect("macOS 自带 STIX Two Math");
+        let pua: Vec<char> = (0xe080..=0xe0ff)
+            .filter_map(char::from_u32)
+            .filter(|c| has_glyphs(&stix, &c.to_string()))
+            .take(2)
+            .collect();
+        assert_eq!(
+            pua.len(),
+            2,
+            "这一段里 STIX 至少要有两个字，否则测不到缓存污染"
+        );
+        let f = fonts(false);
+        for c in pua.iter().copied().chain(['\u{f07c}', '\u{f135}']) {
+            assert_eq!(face_of(&f, c), "LastResort", "U+{:04X}", c as u32);
+        }
+    }
+
+    /// 只在装了 Maple Mono NF CN 的机器上跑（用户报告的场景），没装就跳过
+    #[test]
+    fn nerd_font_icons_come_from_fallback_when_installed() {
+        if load_font("Maple Mono NF CN", 28.0).is_none() {
+            eprintln!("没有装 Maple Mono NF CN，跳过");
+            return;
+        }
+        let f = fonts_with("Menlo", &["Maple Mono NF CN"]);
+        for c in ['\u{e0a0}', '\u{f07c}', '\u{f135}'] {
+            assert!(
+                face_of(&f, c).starts_with("MapleMono"),
+                "U+{:04X}",
+                c as u32
+            );
+            let (r, out) = raster(&f, &c.to_string(), Style::REGULAR, 1);
+            assert!(coverage(&out) > 1000, "{} 画出来是空白", r.face.name());
+        }
     }
 
     #[test]

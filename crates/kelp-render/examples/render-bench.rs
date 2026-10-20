@@ -107,6 +107,7 @@ fn renderer(a: &Args, ctx: Arc<GpuContext>) -> Renderer {
         font: FontConfig {
             family: "Menlo".into(),
             size_pt: a.font_pt,
+            fallback: Vec::new(),
             language: Some("zh-Hans".into()),
             thicken: false,
         },

@@ -356,7 +356,7 @@ impl Renderer {
         });
         let bind_group = Self::make_bind_group(device, &layout, &globals, &glyphs);
         let ui_pipeline = ui_draw::pipeline(device, &layout, format);
-        let ui_text = UiTextSystem::new(&cfg.font.family);
+        let ui_text = UiTextSystem::new(&cfg.font.family, &cfg.font.fallback);
         let images = Images::new(device, cfg.images.clone(), waker.clone());
         let image_pipeline = image::pipeline(device, &layout, &images.layout, format);
         // 还没画过 pane 时用主题背景色清屏
@@ -473,6 +473,11 @@ impl Renderer {
     pub fn set_theme(&mut self, theme: Theme) {
         self.last_clear = theme.terminal.bg;
         self.cfg.theme = theme;
+    }
+
+    /// 字体配置里装不上的字体名（主字体和回退列表）。主字体装不上时已经改用 Menlo。
+    pub fn missing_fonts(&self) -> &[String] {
+        self.glyphs.fonts().missing()
     }
 
     /// 文字测量器，可以交给 `UiList::new`，也可以随时直接测量

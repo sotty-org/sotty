@@ -13,10 +13,14 @@ pub mod ui_text;
 pub use metrics::CellMetrics;
 
 /// 字体配置。字号用 pt，乘以 scale factor 得到物理像素。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FontConfig {
+    /// 主字体的族名（或 PostScript 名）。找不到时改用 Menlo，见 `Renderer::missing_fonts`。
     pub family: String,
     pub size_pt: f32,
+    /// 主字体缺字时按顺序试的字体，都没有再交给系统回退（私用区码点除外，见 coretext.rs）。
+    /// 装不上的跳过，同样记进 `Renderer::missing_fonts`。
+    pub fallback: Vec<String>,
     /// 回退时用来区分汉字统一码字形的语言，例如 `zh-Hans`。None 时用系统首选语言。
     pub language: Option<String>,
     /// 打开 CoreText 的 font smoothing（笔画加粗）。
@@ -28,6 +32,7 @@ impl Default for FontConfig {
         FontConfig {
             family: "Menlo".into(),
             size_pt: 13.0,
+            fallback: Vec::new(),
             language: None,
             thicken: false,
         }

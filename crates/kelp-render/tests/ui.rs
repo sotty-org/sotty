@@ -32,6 +32,7 @@ fn renderer() -> Renderer {
         font: FontConfig {
             family: "Menlo".into(),
             size_pt: 13.0,
+            fallback: Vec::new(),
             language: Some("zh-Hans".into()),
             thicken: false,
         },

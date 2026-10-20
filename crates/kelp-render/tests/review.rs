@@ -23,6 +23,7 @@ fn renderer_with(glyphs: GlyphConfig) -> Renderer {
         font: FontConfig {
             family: "Menlo".into(),
             size_pt: 14.0,
+            fallback: Vec::new(),
             language: Some("zh-Hans".into()),
             thicken: false,
         },
@@ -296,6 +297,7 @@ fn font_change_does_not_wait_for_queued_glyphs() {
         font: FontConfig {
             family: "Menlo".into(),
             size_pt: 14.0,
+            fallback: Vec::new(),
             language: Some("zh-Hans".into()),
             thicken: false,
         },
