@@ -7,10 +7,11 @@ mod gpu;
 mod grid;
 #[cfg(target_os = "macos")]
 mod renderer;
+pub mod ui;
 
 pub use font::{CellMetrics, FontConfig};
 pub use glyph::{GlyphConfig, Waker};
 pub use gpu::GpuContext;
 pub use grid::{PaneStats, PaneView};
 #[cfg(target_os = "macos")]
-pub use renderer::{FrameOutcome, PlatformFonts, RenderConfig, Renderer, SkipReason};
+pub use renderer::{Frame, FrameOutcome, PlatformFonts, RenderConfig, Renderer, SkipReason};

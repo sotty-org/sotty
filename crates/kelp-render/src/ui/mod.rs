@@ -1,0 +1,287 @@
+//! UI 图层：tab 栏、侧栏、会话面板用的图元。app 持有 `UiList`，只在 UI 状态变化时重建；
+//! 渲染器看到 generation 没变就复用上次的 GPU 数据。设计见 §7.4。
+//!
+//! 坐标一律是逻辑像素，渲染器负责乘 scale 并对齐到物理像素。
+
+#[cfg(target_os = "macos")]
+pub(crate) mod draw;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(target_os = "macos")]
+use crate::font::ui_text::UiTextSystem;
+#[cfg(target_os = "macos")]
+pub use crate::font::ui_text::{UiFont, Weight};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect { x, y, w, h }
+    }
+}
+
+/// sRGB，直通 alpha
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+        Rgba { r, g, b, a }
+    }
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+        Rgba { r, g, b, a: 255 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Border {
+    pub width: f32,
+    pub color: Rgba,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RectStyle {
+    pub fill: Option<Rgba>,
+    pub border: Option<Border>,
+    pub radius: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextStyle {
+    pub font: UiFont,
+    pub size_pt: f32,
+    pub weight: Weight,
+    pub color: Rgba,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Overflow {
+    #[default]
+    Ellipsis,
+    /// 超出部分直接裁掉
+    Clip,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextLayout {
+    pub max_width: Option<f32>,
+    pub overflow: Overflow,
+}
+
+/// 逻辑像素。`width` 是实际画出的宽度（截断后的）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextMetrics {
+    pub width: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub truncated: bool,
+}
+
+/// 图标。No sparkles：只放朴素、能说明用途的形状。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Close,
+    Plus,
+    /// 向下的箭头
+    Chevron,
+    Dot,
+    /// 三角加叹号，error 状态用，不只靠颜色区分
+    Warning,
+    /// 3/4 圆弧，相位由渲染器按时钟推进（8 fps），应当放在 `UiList::animated()` 里
+    Spinner,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Cmd {
+    Rect {
+        rect: Rect,
+        style: RectStyle,
+    },
+    Hairline {
+        rect: Rect,
+        color: Rgba,
+    },
+    Text {
+        origin: [f32; 2],
+        text: String,
+        style: TextStyle,
+        layout: TextLayout,
+    },
+    Icon {
+        rect: Rect,
+        icon: Icon,
+        color: Rgba,
+    },
+    PushClip(Rect),
+    PopClip,
+}
+
+/// 测量文字，不需要 Frame，可以随时调用。和渲染器用同一套排版，结果一致。
+#[derive(Clone)]
+pub struct TextMeasurer(#[cfg(target_os = "macos")] pub(crate) Arc<UiTextSystem>);
+
+impl TextMeasurer {
+    #[cfg(target_os = "macos")]
+    pub fn measure(&self, text: &str, style: &TextStyle, layout: TextLayout) -> TextMetrics {
+        let l = self.0.layout(
+            text,
+            style.font,
+            style.weight,
+            style.size_pt,
+            layout.max_width,
+            layout.overflow == Overflow::Ellipsis,
+            false,
+        );
+        TextMetrics {
+            width: l.width,
+            ascent: l.ascent,
+            descent: l.descent,
+            truncated: l.truncated,
+        }
+    }
+}
+
+/// 一组绘制命令。`UiList` 的主体和动画区都是它。
+pub struct UiCmds {
+    measurer: TextMeasurer,
+    pub(crate) cmds: Vec<Cmd>,
+    dirty: bool,
+}
+
+impl UiCmds {
+    fn new(measurer: TextMeasurer) -> UiCmds {
+        UiCmds {
+            measurer,
+            cmds: Vec::new(),
+            dirty: true,
+        }
+    }
+
+    fn push(&mut self, cmd: Cmd) {
+        self.cmds.push(cmd);
+        self.dirty = true;
+    }
+
+    pub fn clear(&mut self) {
+        self.cmds.clear();
+        self.dirty = true;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cmds.is_empty()
+    }
+
+    pub fn rect(&mut self, rect: Rect, style: RectStyle) {
+        self.push(Cmd::Rect { rect, style });
+    }
+
+    /// 恰好 1 物理像素的线：横线取 rect 的上边，竖线（w < h）取左边
+    pub fn hairline(&mut self, rect: Rect, color: Rgba) {
+        self.push(Cmd::Hairline { rect, color });
+    }
+
+    /// `origin` 是基线左端。返回实际画出的尺寸，app 据此放后面的元素、算点击区域。
+    #[cfg(target_os = "macos")]
+    pub fn text(
+        &mut self,
+        origin: [f32; 2],
+        text: &str,
+        style: &TextStyle,
+        layout: TextLayout,
+    ) -> TextMetrics {
+        let m = self.measurer.measure(text, style, layout);
+        self.push(Cmd::Text {
+            origin,
+            text: text.to_owned(),
+            style: *style,
+            layout,
+        });
+        m
+    }
+
+    pub fn icon(&mut self, rect: Rect, icon: Icon, color: Rgba) {
+        self.push(Cmd::Icon { rect, icon, color });
+    }
+
+    pub fn push_clip(&mut self, rect: Rect) {
+        self.push(Cmd::PushClip(rect));
+    }
+
+    pub fn pop_clip(&mut self) {
+        self.push(Cmd::PopClip);
+    }
+}
+
+static NEXT_LIST: AtomicU64 = AtomicU64::new(1);
+
+/// app 持有的 UI 列表。主体只在内容变化时重新上传；`animated()` 是每帧都会按时钟重建的子列表。
+pub struct UiList {
+    pub(crate) id: u64,
+    pub(crate) generation: u64,
+    base: UiCmds,
+    animated: UiCmds,
+}
+
+impl UiList {
+    pub fn new(measurer: TextMeasurer) -> UiList {
+        UiList {
+            id: NEXT_LIST.fetch_add(1, Ordering::Relaxed),
+            generation: 0,
+            base: UiCmds::new(measurer.clone()),
+            animated: UiCmds::new(measurer),
+        }
+    }
+
+    /// 清空主体和动画区，准备重建
+    pub fn clear(&mut self) {
+        self.base.clear();
+        self.animated.clear();
+    }
+
+    /// 动画区：放 spinner 这类随时间变化的元素。只有它会每帧重建。
+    pub fn animated(&mut self) -> &mut UiCmds {
+        &mut self.animated
+    }
+
+    /// 主体改过就递增 generation，返回当前值
+    pub(crate) fn sync_generation(&mut self) -> u64 {
+        if std::mem::take(&mut self.base.dirty) {
+            self.generation += 1;
+        }
+        self.generation
+    }
+
+    pub(crate) fn base_cmds(&self) -> &[Cmd] {
+        &self.base.cmds
+    }
+
+    pub(crate) fn animated_cmds(&self) -> &[Cmd] {
+        &self.animated.cmds
+    }
+}
+
+impl std::ops::Deref for UiList {
+    type Target = UiCmds;
+    fn deref(&self) -> &UiCmds {
+        &self.base
+    }
+}
+
+impl std::ops::DerefMut for UiList {
+    fn deref_mut(&mut self) -> &mut UiCmds {
+        &mut self.base
+    }
+}

@@ -39,15 +39,15 @@ const COLOR_FILL: f64 = 0.96;
 
 /// 一个可以直接光栅化的字体，包含样式合成信息。
 #[derive(Clone)]
-pub struct Face(Arc<FaceInner>);
+pub struct Face(pub(super) Arc<FaceInner>);
 
-struct FaceInner {
-    font: CFRetained<CTFont>,
+pub(super) struct FaceInner {
+    pub(super) font: CFRetained<CTFont>,
     name: String,
     /// 字体族没有粗体字重时，用描边合成粗体
     synthetic_bold: bool,
     synthetic_italic: bool,
-    color: bool,
+    pub(super) color: bool,
 }
 
 // SAFETY: Apple 文档说明 CTFont 不可变，可以被多个操作、队列或线程同时使用
@@ -70,7 +70,11 @@ impl fmt::Debug for Face {
 }
 
 impl Face {
-    fn new(font: CFRetained<CTFont>, synthetic_bold: bool, synthetic_italic: bool) -> Face {
+    pub(super) fn new(
+        font: CFRetained<CTFont>,
+        synthetic_bold: bool,
+        synthetic_italic: bool,
+    ) -> Face {
         let name = unsafe { font.post_script_name() }.to_string();
         let color =
             unsafe { font.symbolic_traits() }.contains(CTFontSymbolicTraits::TraitColorGlyphs);
@@ -440,16 +444,16 @@ impl Shape {
 }
 
 /// 把包围盒向外扩 pad 并对齐到整数像素。y 向上：y0 是底边，y1 是顶边。
-struct PixelBox {
-    x0: f64,
-    y0: f64,
-    y1: f64,
-    w: usize,
-    h: usize,
+pub(super) struct PixelBox {
+    pub(super) x0: f64,
+    pub(super) y0: f64,
+    pub(super) y1: f64,
+    pub(super) w: usize,
+    pub(super) h: usize,
 }
 
 impl PixelBox {
-    fn around(b: CGRect, pad: f64) -> Option<PixelBox> {
+    pub(super) fn around(b: CGRect, pad: f64) -> Option<PixelBox> {
         if CGRectIsNull(b) || b.size.width <= 0.0 || b.size.height <= 0.0 {
             return None;
         }
@@ -467,7 +471,7 @@ impl PixelBox {
     }
 }
 
-fn utf16_len(text: &str) -> usize {
+pub(super) fn utf16_len(text: &str) -> usize {
     text.chars().map(char::len_utf16).sum()
 }
 

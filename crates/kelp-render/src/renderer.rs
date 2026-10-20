@@ -1,18 +1,24 @@
 //! 对 app 的入口：surface、pipeline、帧流程。设计见 §7。
 //!
-//! 每次 `render` 都完整吸收快照（建实例、上传 GPU、`snap.damage.clear()`），
-//! 遮挡、Lost、Timeout 时只是不 present。唯一的例外是 `sync_held`：内核这时没写快照。
+//! 一帧由 `Frame` 组装：`begin_frame` → 每个 pane 调一次 `pane` → `ui` → `present`。
+//! `pane` 调用时就完整吸收快照（建实例、上传 GPU、`snap.damage.clear()`），之后 present 失败
+//! （遮挡、Lost、Timeout）或者 Frame 直接 drop，都不会丢更新。唯一的例外是 `sync_held`：内核这时没写快照。
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use bytemuck::{Pod, Zeroable};
-use kelp_core::{GridSize, RenderSnapshot};
+use kelp_core::{GridSize, RenderSnapshot, Rgb};
 
+use crate::font::ui_text::UiTextSystem;
 use crate::font::{CellMetrics, FontBackend, FontConfig};
 use crate::glyph::{GlyphConfig, Glyphs, Waker};
 use crate::gpu::GpuContext;
 use crate::grid::{BuildCtx, CellInstance, PaneStats, PaneView, Theme};
+use crate::ui::draw::{self as ui_draw, SPINNER_FPS, UiCache};
+use crate::ui::{Rect, TextLayout, TextMeasurer, TextMetrics, TextStyle, UiList};
 
 #[cfg(target_os = "macos")]
 pub type PlatformFonts = crate::font::coretext::CoreTextFonts;
@@ -91,6 +97,39 @@ pub struct Renderer {
     generation: u64,
     /// 上一帧有图集页被淘汰，下一帧整屏重建
     force_full: bool,
+    ui_pipeline: wgpu::RenderPipeline,
+    ui_text: Arc<UiTextSystem>,
+    ui_caches: HashMap<u64, UiCache>,
+    /// spinner 的时钟零点
+    epoch: Instant,
+    /// 下一次动画帧的时间；动画区为空时为 None
+    anim_deadline: Option<Instant>,
+    occluded: bool,
+    last_clear: Rgb,
+}
+
+enum Draw {
+    Grid {
+        buffer: wgpu::Buffer,
+        count: u32,
+        scissor: [u32; 4],
+    },
+    Ui {
+        buffer: wgpu::Buffer,
+        count: u32,
+    },
+}
+
+/// 一帧。见模块文档。
+pub struct Frame<'r> {
+    r: &'r mut Renderer,
+    encoder: Option<wgpu::CommandEncoder>,
+    draws: Vec<Draw>,
+    clear: Option<Rgb>,
+    stats: PaneStats,
+    glyphs_ready: bool,
+    now: Instant,
+    animating: bool,
 }
 
 impl Renderer {
@@ -269,6 +308,8 @@ impl Renderer {
             cache: None,
         });
         let bind_group = Self::make_bind_group(device, &layout, &globals, &glyphs);
+        let ui_pipeline = ui_draw::pipeline(device, &layout, format);
+        let ui_text = UiTextSystem::new(&cfg.font.family);
         let r = Renderer {
             ctx,
             target,
@@ -285,6 +326,13 @@ impl Renderer {
             focused: true,
             generation: 0,
             force_full: false,
+            ui_pipeline,
+            ui_text,
+            ui_caches: HashMap::new(),
+            epoch: Instant::now(),
+            anim_deadline: None,
+            occluded: false,
+            last_clear: Rgb::new(0, 0, 0),
         };
         r.write_globals();
         Ok(r)
@@ -334,17 +382,46 @@ impl Renderer {
         (self.cfg.padding as f64 * self.scale).round() as f32
     }
 
-    /// 当前 surface 放得下的网格，直接交给 `TerminalCore::resize`
+    /// 整个 surface 放得下的网格，直接交给 `TerminalCore::resize`
     pub fn grid_size(&self) -> GridSize {
+        self.grid_size_for(self.window_rect())
+    }
+
+    /// `rect`（逻辑像素）里放得下的网格。app 按自己的布局给每个 pane 算。
+    pub fn grid_size_for(&self, rect: Rect) -> GridSize {
         let m = self.cell_metrics();
+        let s = self.scale as f32;
         let pad = 2.0 * self.padding_px();
-        let fit =
-            |px: u32, cell: u16| (((px as f32 - pad).max(0.0) / cell as f32).floor() as u16).max(1);
+        let fit = |px: f32, cell: u16| (((px - pad).max(0.0) / cell as f32).floor() as u16).max(1);
         GridSize {
-            cols: fit(self.size.0, m.cell_w),
-            rows: fit(self.size.1, m.cell_h),
+            cols: fit((rect.w * s).round(), m.cell_w),
+            rows: fit((rect.h * s).round(), m.cell_h),
             cell_width_px: m.cell_w,
             cell_height_px: m.cell_h,
+        }
+    }
+
+    /// 整个 surface，逻辑像素
+    pub fn window_rect(&self) -> Rect {
+        let s = self.scale as f32;
+        Rect::new(0.0, 0.0, self.size.0 as f32 / s, self.size.1 as f32 / s)
+    }
+
+    /// 文字测量器，可以交给 `UiList::new`，也可以随时直接测量
+    pub fn text_measurer(&self) -> TextMeasurer {
+        TextMeasurer(self.ui_text.clone())
+    }
+
+    pub fn measure_text(&self, text: &str, style: &TextStyle, layout: TextLayout) -> TextMetrics {
+        self.text_measurer().measure(text, style, layout)
+    }
+
+    /// 下一次需要重画的时间（UI 动画）。窗口被遮挡、或者没有动画时为 None。
+    pub fn next_wakeup(&self) -> Option<Instant> {
+        if self.occluded {
+            None
+        } else {
+            self.anim_deadline
         }
     }
 
@@ -402,104 +479,44 @@ impl Renderer {
         self.focused = focused;
     }
 
+    /// 整窗一个 pane、没有 UI 时的简写
     pub fn render(&mut self, pane: &mut PaneView, snap: &mut RenderSnapshot) -> FrameOutcome {
         if snap.sync_held {
             return FrameOutcome::Skipped(SkipReason::SyncHeld);
         }
-        let device = &self.ctx.device;
-        let newly_ready = self.glyphs.begin_frame();
-        let pad = self.padding_px();
-        let metrics = self.cell_metrics();
-        let mut build = BuildCtx {
-            glyphs: &mut self.glyphs,
-            metrics,
-            origin: [pad, pad],
-            focused: self.focused,
-            generation: self.generation,
-            glyphs_ready: newly_ready > 0,
-            force_full: std::mem::take(&mut self.force_full),
-        };
-        let stats = pane.update(snap, &mut build);
-        snap.damage.clear();
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("frame"),
-        });
-        let glyph_frame = self.glyphs.end_frame(device, &mut encoder);
-        if glyph_frame.textures_changed {
-            self.bind_group =
-                Self::make_bind_group(device, &self.layout, &self.globals, &self.glyphs);
-        }
-        if glyph_frame.evicted {
-            self.force_full = true;
-        }
-        pane.upload(device, &self.ctx.queue);
+        let rect = self.window_rect();
+        let mut frame = self.begin_frame();
+        frame.pane(pane, snap, rect);
+        frame.present()
+    }
 
-        let theme = Theme {
-            palette: &snap.palette,
-            reverse: snap.reverse_video,
-        };
-        let bg = theme.default_bg();
-        let clear = wgpu::Color {
-            r: bg.r as f64 / 255.0,
-            g: bg.g as f64 / 255.0,
-            b: bg.b as f64 / 255.0,
-            a: 1.0,
-        };
+    pub fn begin_frame(&mut self) -> Frame<'_> {
+        self.begin_frame_at(Instant::now())
+    }
 
-        // acquire 放在最后，CPU 的工作和等 drawable 重叠（§7.3）
-        let (frame, view) = match &self.target {
-            Target::Surface { surface, config } => match surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(t)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                    let view = t.texture.create_view(&Default::default());
-                    (Some(t), view)
-                }
-                other => {
-                    // 字形上传已经录进 encoder，照样提交
-                    self.ctx.queue.submit([encoder.finish()]);
-                    let reason = match other {
-                        wgpu::CurrentSurfaceTexture::Occluded => SkipReason::Occluded,
-                        wgpu::CurrentSurfaceTexture::Timeout => SkipReason::Timeout,
-                        _ => {
-                            surface.configure(device, config);
-                            SkipReason::Reconfigured
-                        }
-                    };
-                    return FrameOutcome::Skipped(reason);
-                }
-            },
-            Target::Offscreen { texture } => (None, texture.create_view(&Default::default())),
-        };
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("grid pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+    /// 时钟由调用方传入，golden 测试用它固定 spinner 的相位
+    pub fn begin_frame_at(&mut self, now: Instant) -> Frame<'_> {
+        let glyphs_ready = self.glyphs.begin_frame() > 0;
+        let encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("frame"),
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pane.draw(&mut pass);
+        Frame {
+            r: self,
+            encoder: Some(encoder),
+            draws: Vec::new(),
+            clear: None,
+            stats: PaneStats::default(),
+            glyphs_ready,
+            now,
+            animating: false,
         }
-        self.ctx.queue.submit([encoder.finish()]);
-        if let Some(frame) = frame {
-            self.ctx.queue.present(frame);
-        }
-        if self.glyphs.has_backlog() || self.force_full {
-            FrameOutcome::NeedsRedraw(stats)
-        } else {
-            FrameOutcome::Presented(stats)
-        }
+    }
+
+    fn target_size(&self) -> (u32, u32) {
+        (self.size.0.max(1), self.size.1.max(1))
     }
 
     /// 离屏模式下读回最近一帧，返回 RGBA8（测试和截图用）
@@ -544,10 +561,260 @@ impl Renderer {
         let data = buf.get_mapped_range(..).ok()?;
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
-            for p in data[(y * bpr) as usize..(y * bpr + w * 4) as usize].as_chunks::<4>().0 {
+            for p in data[(y * bpr) as usize..(y * bpr + w * 4) as usize]
+                .as_chunks::<4>()
+                .0
+            {
                 rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
             }
         }
         Some((w, h, rgba))
+    }
+}
+
+impl Frame<'_> {
+    /// 吸收快照、建实例、上传 GPU，并清掉 `snap.damage`。`rect` 是逻辑像素，网格画在它里面（加 padding）。
+    pub fn pane(
+        &mut self,
+        pane: &mut PaneView,
+        snap: &mut RenderSnapshot,
+        rect: Rect,
+    ) -> PaneStats {
+        let r = &mut *self.r;
+        let s = r.scale as f32;
+        let pad = r.padding_px();
+        let (x0, y0) = ((rect.x * s).round(), (rect.y * s).round());
+        let (x1, y1) = (
+            ((rect.x + rect.w) * s).round(),
+            ((rect.y + rect.h) * s).round(),
+        );
+        let (tw, th) = r.target_size();
+        let clamp = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
+        let scissor = [
+            clamp(x0, tw),
+            clamp(y0, th),
+            clamp(x1, tw).saturating_sub(clamp(x0, tw)),
+            clamp(y1, th).saturating_sub(clamp(y0, th)),
+        ];
+        let mut stats = PaneStats::default();
+        if !snap.sync_held {
+            let metrics = r.cell_metrics();
+            let mut build = BuildCtx {
+                glyphs: &mut r.glyphs,
+                metrics,
+                origin: [x0 + pad, y0 + pad],
+                focused: r.focused,
+                generation: r.generation,
+                glyphs_ready: self.glyphs_ready,
+                force_full: r.force_full,
+            };
+            stats = pane.update(snap, &mut build);
+            snap.damage.clear();
+            pane.upload(&r.ctx.device, &r.ctx.queue);
+        }
+        if self.clear.is_none() {
+            self.clear = Some(
+                Theme {
+                    palette: &snap.palette,
+                    reverse: snap.reverse_video,
+                }
+                .default_bg(),
+            );
+        }
+        if let Some((buffer, count)) = pane.draw_info() {
+            self.draws.push(Draw::Grid {
+                buffer,
+                count,
+                scissor,
+            });
+        }
+        self.stats = stats;
+        stats
+    }
+
+    /// 画 UI 图层（在之前的 pane 之上）。主体没变就复用上次的 GPU 数据，动画区每帧按时钟重建。
+    pub fn ui(&mut self, list: &mut UiList) {
+        let r = &mut *self.r;
+        let mut cache = r.ui_caches.remove(&list.id).unwrap_or_default();
+        let key = (list.id, list.sync_generation(), r.generation);
+        let base = list.base_cmds();
+        let scale = r.scale as f32;
+        if cache.key != Some(key) || r.glyphs.evicted_this_frame() {
+            cache.scratch.clear();
+            cache.base_glyphs.clear();
+            let mut ctx = ui_draw::BuildCtx {
+                glyphs: &mut r.glyphs,
+                text: &r.ui_text,
+                scale,
+                phase: 0.0,
+            };
+            ui_draw::build(base, &mut ctx, &mut cache.scratch, &mut cache.base_glyphs);
+            cache
+                .base
+                .upload(&r.ctx.device, &r.ctx.queue, &cache.scratch);
+            cache.key = Some(key);
+        } else {
+            // 复用缓存的实例：它们引用的字形所在的页本帧不能被淘汰
+            for g in &cache.base_glyphs {
+                r.glyphs.touch(g);
+            }
+        }
+        let animated = list.animated_cmds();
+        if animated.is_empty() {
+            cache.animated.len = 0;
+        } else {
+            let step = (self.now.saturating_duration_since(r.epoch).as_secs_f64()
+                * SPINNER_FPS as f64)
+                .floor() as u64;
+            // 每秒一圈，8 fps 跳帧
+            let phase = (step % SPINNER_FPS as u64) as f32 / SPINNER_FPS as f32;
+            cache.scratch.clear();
+            let mut used = Vec::new();
+            let mut ctx = ui_draw::BuildCtx {
+                glyphs: &mut r.glyphs,
+                text: &r.ui_text,
+                scale,
+                phase,
+            };
+            ui_draw::build(animated, &mut ctx, &mut cache.scratch, &mut used);
+            cache
+                .animated
+                .upload(&r.ctx.device, &r.ctx.queue, &cache.scratch);
+            self.animating = true;
+        }
+        for (buffer, count) in [cache.base.draw(), cache.animated.draw()]
+            .into_iter()
+            .flatten()
+        {
+            self.draws.push(Draw::Ui { buffer, count });
+        }
+        r.ui_caches.insert(list.id, cache);
+    }
+
+    /// 上传本帧的新字形，acquire 并 present。
+    pub fn present(mut self) -> FrameOutcome {
+        let encoder = self.encoder.take().expect("present 只调用一次");
+        let r = &mut *self.r;
+        let mut encoder = encoder;
+        r.finish_glyphs(&mut encoder);
+        let device = &r.ctx.device;
+        r.anim_deadline = self.animating.then(|| {
+            let step = Duration::from_secs_f64(1.0 / SPINNER_FPS as f64);
+            let elapsed = self.now.saturating_duration_since(r.epoch);
+            let n = (elapsed.as_secs_f64() / step.as_secs_f64()).floor() as u32 + 1;
+            r.epoch + step * n
+        });
+        let clear = self.clear.unwrap_or(r.last_clear);
+        r.last_clear = clear;
+        let clear = wgpu::Color {
+            r: clear.r as f64 / 255.0,
+            g: clear.g as f64 / 255.0,
+            b: clear.b as f64 / 255.0,
+            a: 1.0,
+        };
+
+        // acquire 放在最后，CPU 的工作和等 drawable 重叠（§7.3）
+        let (frame, view) = match &r.target {
+            Target::Surface { surface, config } => match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(t)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                    let view = t.texture.create_view(&Default::default());
+                    (Some(t), view)
+                }
+                other => {
+                    // 字形上传已经录进 encoder，照样提交
+                    r.ctx.queue.submit([encoder.finish()]);
+                    let reason = match other {
+                        wgpu::CurrentSurfaceTexture::Occluded => SkipReason::Occluded,
+                        wgpu::CurrentSurfaceTexture::Timeout => SkipReason::Timeout,
+                        _ => {
+                            surface.configure(device, config);
+                            SkipReason::Reconfigured
+                        }
+                    };
+                    r.occluded = reason == SkipReason::Occluded;
+                    return FrameOutcome::Skipped(reason);
+                }
+            },
+            Target::Offscreen { texture } => (None, texture.create_view(&Default::default())),
+        };
+        r.occluded = false;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("frame pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &r.bind_group, &[]);
+            let (tw, th) = r.target_size();
+            for draw in &self.draws {
+                match draw {
+                    Draw::Grid {
+                        buffer,
+                        count,
+                        scissor,
+                    } => {
+                        if scissor[2] == 0 || scissor[3] == 0 {
+                            continue;
+                        }
+                        pass.set_pipeline(&r.pipeline);
+                        pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.draw(0..4, 0..*count);
+                    }
+                    Draw::Ui { buffer, count } => {
+                        pass.set_pipeline(&r.ui_pipeline);
+                        pass.set_scissor_rect(0, 0, tw, th);
+                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.draw(0..4, 0..*count);
+                    }
+                }
+            }
+        }
+        r.ctx.queue.submit([encoder.finish()]);
+        if let Some(frame) = frame {
+            r.ctx.queue.present(frame);
+        }
+        if r.glyphs.has_backlog() || r.force_full {
+            FrameOutcome::NeedsRedraw(self.stats)
+        } else {
+            FrameOutcome::Presented(self.stats)
+        }
+    }
+}
+
+impl Drop for Frame<'_> {
+    /// 没调用 present 就丢弃：快照已经在 `pane` 里吸收了，这里把录好的字形上传提交掉，下一帧照常画
+    fn drop(&mut self) {
+        if let Some(mut encoder) = self.encoder.take() {
+            self.r.finish_glyphs(&mut encoder);
+            self.r.ctx.queue.submit([encoder.finish()]);
+        }
+    }
+}
+
+impl Renderer {
+    /// 把本帧的新字形录进 encoder；图集扩层要重建 bind group，页被淘汰要在下一帧整屏重建
+    fn finish_glyphs(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let glyph_frame = self.glyphs.end_frame(&self.ctx.device, encoder);
+        if glyph_frame.textures_changed {
+            self.bind_group =
+                Self::make_bind_group(&self.ctx.device, &self.layout, &self.globals, &self.glyphs);
+        }
+        self.force_full = glyph_frame.evicted;
+        if glyph_frame.evicted {
+            self.ui_caches.values_mut().for_each(|c| c.key = None);
+        }
     }
 }

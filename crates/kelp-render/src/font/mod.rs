@@ -7,6 +7,8 @@ mod metrics;
 
 #[cfg(target_os = "macos")]
 pub mod coretext;
+#[cfg(target_os = "macos")]
+pub mod ui_text;
 
 pub use metrics::CellMetrics;
 
