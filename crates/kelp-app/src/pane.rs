@@ -513,6 +513,15 @@ impl Pane {
         core.cwd().map(PathBuf::from).filter(|p| p.is_absolute())
     }
 
+    /// 这个 pane 此刻的工作目录（新 tab 从这里开，session.list 也报它），按顺序取第一个还
+    /// 存在的目录：
+    /// 1. 前台在跑别的程序（vim、claude）时，那个程序此刻的目录；
+    /// 2. 用 OSC 7 报告的目录，只认本机的（[`Pane::cwd`]）。前台是 shell 时从这一步开始；
+    /// 3. shell 进程此刻的工作目录（没装 shell integration 的 shell 不发 OSC 7）。
+    pub fn working_dir(&self) -> Option<PathBuf> {
+        working_dir_of(self.foreground_cwd(), self.cwd(), self.shell_cwd())
+    }
+
     /// 光标该不该闪：程序要求闪烁并且光标可见。输入法组字（preedit）期间常亮，不跟着
     /// 相位灭掉，免得组字时光标时有时无。
     pub fn cursor_blinks(&self) -> bool {
@@ -691,6 +700,23 @@ pub enum Foreground {
     Shell,
     /// 在跑别的程序；`cwd` 是它此刻的工作目录，读不到时是 None。
     Program { cwd: Option<PathBuf> },
+}
+
+/// [`Pane::working_dir`] 的取舍：`foreground` 是前台是谁（[`Pane::foreground_cwd`]），
+/// `reported` 是本机的 OSC 7（[`Pane::cwd`]），`shell` 是 shell 进程的目录。
+fn working_dir_of(
+    foreground: Foreground,
+    reported: Option<PathBuf>,
+    shell: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let program = match foreground {
+        Foreground::Shell => None,
+        Foreground::Program { cwd } => cwd,
+    };
+    [program, reported, shell]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_dir())
 }
 
 /// pane 里的 shell 进程。自定义 shell 时就是 PTY 的子进程；macOS 默认 shell 外面套着
@@ -2090,6 +2116,53 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             last = busy.pane.foreground_cwd();
         }
+    }
+
+    #[test]
+    fn the_working_dir_is_the_program_then_the_reported_then_the_shell_directory() {
+        let program = tempfile::tempdir().unwrap();
+        let reported = tempfile::tempdir().unwrap();
+        let shell = tempfile::tempdir().unwrap();
+        let (p, r, s) = (
+            Some(program.path().to_owned()),
+            Some(reported.path().to_owned()),
+            Some(shell.path().to_owned()),
+        );
+        let gone = Some(reported.path().join("gone"));
+        let busy = |cwd: &Option<PathBuf>| Foreground::Program { cwd: cwd.clone() };
+        let idle = || Foreground::Shell;
+
+        // 前台是 shell：本机的 OSC 7 优先。
+        assert_eq!(working_dir_of(idle(), r.clone(), s.clone()), r);
+        // 前台是别的程序（vim、claude）：用它的目录。
+        assert_eq!(working_dir_of(busy(&p), r.clone(), s.clone()), p);
+        // 程序的目录读不到（sudo、组长已退出）或者已经删掉：退回本机的 OSC 7。
+        assert_eq!(working_dir_of(busy(&None), r.clone(), s.clone()), r);
+        assert_eq!(working_dir_of(busy(&gone), r.clone(), s.clone()), r);
+        // OSC 7 来自远端主机（Pane::cwd 已经滤成 None，见 cwd_comes_from_a_local_osc_7）
+        // 或者没发过：shell 的目录。
+        assert_eq!(
+            working_dir_of(idle(), None, s.clone()),
+            s,
+            "no OSC 7, or a remote one"
+        );
+        assert_eq!(
+            working_dir_of(busy(&None), None, s.clone()),
+            s,
+            "nothing above is readable"
+        );
+        assert_eq!(
+            working_dir_of(idle(), gone.clone(), s.clone()),
+            s,
+            "the reported directory is gone"
+        );
+        // 各级都读不到：None（新 tab 再退回主目录，session.list 不报）。
+        assert_eq!(working_dir_of(busy(&None), None, None), None);
+        assert_eq!(
+            working_dir_of(busy(&gone), gone.clone(), gone.clone()),
+            None,
+            "no directory exists"
+        );
     }
 
     #[test]

@@ -81,15 +81,18 @@ fn serve(server: Server, tokens: Tokens, sink: impl IpcSink) -> io::Result<Serve
             }
             None
         }
-        // socket 是 0600，能连上的都是本机同一个用户；但标题里可能有命令行、路径，只给带了
-        // 有效 pane token 的调用方（也就是在 Kelp 某个 tab 里运行的进程）。
+        // socket 是 0600，能连上的都是本机同一个用户；但标题里可能有命令行、路径，工作目录
+        // 本身就是路径，只给带了有效 pane token 的调用方（也就是在 Kelp 某个 tab 里运行的进程）。
         Request::SessionList { auth } => {
-            let reveal_titles = auth.as_ref().is_some_and(|a| tokens.authorized(a));
+            let reveal = auth.as_ref().is_some_and(|a| tokens.authorized(a));
             Some(
                 sink.session_list()
                     .map(|mut list| {
-                        if !reveal_titles {
-                            list.iter_mut().for_each(|s| s.title.clear());
+                        if !reveal {
+                            list.iter_mut().for_each(|s| {
+                                s.title.clear();
+                                s.cwd = None;
+                            });
                         }
                         list
                     })
@@ -150,7 +153,7 @@ mod tests {
                 tab_index: 0,
                 active: true,
                 title: "Shell".into(),
-                cwd: None,
+                cwd: Some("/Users/u/src".into()),
                 pid: 42,
                 exited: false,
             }])
@@ -230,21 +233,20 @@ mod tests {
             )
             .unwrap()
         };
-        // 不带 token：有 pane，但没有标题。
+        // 不带 token：有 pane，但没有标题和工作目录。
         let anonymous = list(serde_json::json!({}));
         assert_eq!(anonymous[0]["pane_id"], "pane-1");
         assert_eq!(anonymous[0]["pid"], 42);
         assert_eq!(anonymous[0]["title"], "");
+        assert!(anonymous[0].get("cwd").is_none(), "{anonymous}");
         // token 不对也一样。
-        assert_eq!(
-            list(serde_json::json!({"pane_id": "pane-1", "token": "nope"}))[0]["title"],
-            ""
-        );
-        // 带上有效的 token 才有标题。
-        assert_eq!(
-            list(serde_json::json!({"pane_id": "pane-1", "token": "secret"}))[0]["title"],
-            "Shell"
-        );
+        let wrong = list(serde_json::json!({"pane_id": "pane-1", "token": "nope"}));
+        assert_eq!(wrong[0]["title"], "");
+        assert!(wrong[0].get("cwd").is_none(), "{wrong}");
+        // 带上有效的 token 才有标题和工作目录。
+        let mine = list(serde_json::json!({"pane_id": "pane-1", "token": "secret"}));
+        assert_eq!(mine[0]["title"], "Shell");
+        assert_eq!(mine[0]["cwd"], "/Users/u/src");
     }
 
     #[test]
