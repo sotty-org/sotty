@@ -373,6 +373,10 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - `cargo run -q -p kelp-cli -- import otty`：读 `~/.config/otty/config.toml`，什么也不写。看 stdout 的配置片段和 stderr 的报告：主题、字体（族名去掉了 Medium）、字号、`cell_height = 1.15`、颜色都在；`font-thicken`、`sidebar-width`、`open-with-app` 等列在 Not imported 里；最后一行说没有写任何文件。
    - 写到临时目录试一次，不碰真实的 `~/.config/kelp`：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -q -p kelp-cli -- import otty --write`，看写出的 `kelp/config.toml` 和 `kelp/themes/*.toml`。再跑一次，应该都是 "Already there"。
    - 想用的话，再把 `XDG_CONFIG_HOME` 指到那个临时目录启动 Kelp，看主题、字体、行高是否符合预期。【待验证】字体按去掉字重后的族名能不能找到（§9.3）。
+13. `kelp import ghostty`（§9.3）：装了 Ghostty 的话手动试一次，自动测试只用 fixture。
+   - `cargo run -q -p kelp-cli -- import ghostty`：stderr 开头的 `Read …` 列出读了哪些文件，应该和 Ghostty 实际读的一致（XDG 的 `config`、`config.ghostty`，Application Support 下的，再是 `config-file` 引用的）；什么也不写。
+   - 写文件时注意：Ghostty 的配置目录也看 `XDG_CONFIG_HOME`，直接把它指到空的临时目录会读不到 XDG 下的 Ghostty 配置。先拷一份：`T=$(mktemp -d); cp -R ~/.config/ghostty "$T/ghostty"; XDG_CONFIG_HOME=$T cargo run -q -p kelp-cli -- import ghostty --write`，看 `$T/kelp/` 下写出的文件。
+   - 主题用的是 Ghostty 自带的主题时，报告里应该是 Approximate（Kelp 有同名主题）或 Not imported，不会读 Ghostty.app 里的主题库。
 
 ## 8. 主题系统
 
@@ -599,11 +603,12 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 **子命令**
 ```
 kelp import otty [PATH] [--write]
-kelp import ghostty [PATH] [--write]      （之后做）
+kelp import ghostty [PATH] [--write]
 kelp import itermcolors PATH [--write]    （之后做）
 ```
 - 格式必须写明，不做探测：Otty 和 Ghostty 的主配置写法相同，看内容分不清；Otty 的主配置也叫 `config.toml`，看扩展名也分不清。
 - 省略 PATH 时，Otty 读 `~/.config/otty/config.toml`（theming §9.4 观察到的位置；Otty 是否认 `XDG_CONFIG_HOME` 没查到，不猜）。PATH 是 `.ottytheme` 文件时只导入这一个主题。
+- 省略 PATH 时，Ghostty 读它自己会读的默认文件（见下面"Ghostty 的映射"），一个都没有时退出码 1。PATH 是一个配置文件时只读它和它引用的文件。Ghostty 的主题文件没有扩展名，和配置文件分不清，暂不支持单独导入一个主题。
 - 退出码：0 成功（有没导入的项也算成功）；1 读不到、解析失败或写文件失败；2 用法错误。
 
 **Otty 的映射**
@@ -623,6 +628,27 @@ kelp import itermcolors PATH [--write]    （之后做）
 - `font-size` → `[font] size`；`adjust-cell-height = "15%"` → `cell_height = 1.15`，px 写法和超出 0.8–2.0 的不导入。
 - `foreground`、`background`、`cursor`、`cursor-text`、`selection-background`、`selection-foreground`、`palette-N` → `[colors.terminal]`（对浅色、深色主题都生效，报告里写明）。
 - 其他键（`font-thicken`、`sidebar-width`：Otty 的侧栏是会话列表，和竖排 tab 的宽度不是一回事；`details-panel-width`、`open-with-app`、快捷键……）都不导入，列进报告。
+
+**Ghostty 的映射**（kelp-f1 2026-10-20：只导入用户自己的配置和主题文件，Ghostty 自带的主题库不打包、不抄、不读；两个默认路径都支持）
+- 【事实】读法照 Ghostty 源码（MIT，`experiments/.tools/ghostty`，2026-10-18 的 765ea37）的行为，只参照行为，没有拷贝代码：
+  - 默认文件按这个顺序读，后读的覆盖先读的：`$XDG_CONFIG_HOME/ghostty/config`、`…/config.ghostty`，再是 `~/Library/Application Support/com.mitchellh.ghostty/` 下的 `config`、`config.ghostty`（`Config.zig` 的 `loadDefaultFiles`）。官网文档写的是 `config.ghostty` 在前，和源码相反，以源码为准。`XDG_CONFIG_HOME` 非空就用（`os/xdg.zig`，不要求是绝对路径），否则 `~/.config`；
+  - `config-file`：默认文件全部读完以后才读引用的文件，按出现的顺序，嵌套的引用排在队尾，每个文件只读一次（`loadRecursiveFiles`）。相对路径相对于写这一行的文件，`~/` 展开成家目录，`?` 开头表示文件可以不存在，空值清空还没读的引用。导入最多读 32 个文件；
+  - 主题：`theme = 名字` 或 `light:A,dark:B`（两个都要写）。名字只在 `$XDG_CONFIG_HOME/ghostty/themes/` 里找（`theme.zig`），也可以是绝对路径或 `~/` 开头；名字里有 `/` 而又不是绝对路径时 Ghostty 报错，这里也不导入。主题文件就是一份 Ghostty 配置，先生效，主配置再覆盖上去；
+  - 颜色：`#rrggbb`、`rrggbb`、`#rgb`、`rgb`（`terminal/color.zig` 的 `RGB.parse`）。
+- 主题按这个顺序找：
+  1. 用户的主题文件：转成 Kelp 主题文件，文件名就是主题名。和 Kelp 自带主题重名时加 `Ghostty`（比如 `nord-ghostty.toml`），理由和 Otty 一样；
+  2. Kelp 有同名自带主题：直接引用，算"近似"（Ghostty 自带的同名主题颜色不一定一样）；
+  3. 都没有：不导入，报告里写明 Ghostty 自带的主题不导入。
+- Ghostty 主题文件 → Kelp 主题：`background`、`foreground`、`palette = 0–15` 是必填项，缺了就转不成；`cursor-color`、`cursor-text`、`selection-background`、`selection-foreground` 照搬；16 号以后的调色板、颜色以外的键（字体之类）不导入，列进报告。Ghostty 主题不写明暗，按背景亮度猜，算"近似"。
+- 主配置：
+  - `font-family`（可重复，空值清空）：第一个 → `family`，其余 → `fallback`。Ghostty 的这个键本来就是族名，不拆字重；
+  - `font-size`、`adjust-cell-height`、`palette = N=颜色`、终端颜色：和 Otty 一样；
+  - `minimum-contrast`（1–21）→ `[text] minimum_contrast`，算"近似"：Kelp 只调命名色，不动真彩色；
+  - `bold-is-bright = true/false` 和 `bold-color = bright`（1.2 起的写法）→ `[text] bold_is_bright`；`bold-color` 是颜色时不导入；
+  - `cursor-style-blink = true/false` → `[cursor] blink`；
+  - `cursor-color`、`cursor-text`、`selection-*` 写成 `cell-foreground`、`cell-background` 时不导入；X11 颜色名、`rgb:` 写法不导入（要带 X11 颜色表，需要时再说）；
+  - 值为空表示 Ghostty 的默认值，不导入；其他键（`keybind`、`background-opacity`、`window-padding-*`、`cursor-style`、`font-style*`……）列进报告。
+- stderr 先列出读了哪些文件（`Read ~/.config/ghostty/config`……），再是报告。
 
 **输出**
 - 不加 `--write` 时**一个文件都不写**：stdout 打印生成的 `config.toml` 片段，stderr 打印报告和要写的主题文件清单。

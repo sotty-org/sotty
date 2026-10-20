@@ -1,0 +1,3 @@
+# The macOS Application Support file, read after the XDG files.
+font-size = 15
+theme = light:Harbor Night,dark:Nord

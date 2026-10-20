@@ -4,9 +4,10 @@
 //! - `.ottytheme` 是合法的 TOML，只转用得上的颜色，其余列进报告。
 
 use crate::color::{self, Color};
-use crate::report::{self, Kind, Report, source};
+use crate::common::{self, ThemeColors};
+use crate::report::{self, Report, source};
 use crate::{
-    Import, Settings, ThemeChoice, ThemeFile, ThemeRef, builtin_theme, lenient, normalize, toml_out,
+    Import, Settings, ThemeChoice, ThemeFile, ThemeRef, builtin_theme, lenient, normalize,
 };
 
 /// 一个 `.ottytheme` 文件：文件名（不含目录）和内容。
@@ -15,9 +16,6 @@ pub struct OttyTheme {
     pub file_name: String,
     pub text: String,
 }
-
-/// `cell_height` 允许的范围（kelp-shell.md §9.1）。
-const CELL_HEIGHT: std::ops::RangeInclusive<f64> = 0.8..=2.0;
 
 /// 字体全名结尾的字重和样式词：`Maple Mono NF CN Medium` → 族名 `Maple Mono NF CN`。
 const WEIGHT_WORDS: &[&str] = &[
@@ -149,24 +147,10 @@ pub fn convert(config: &str, source_label: &str, themes: &[OttyTheme]) -> Import
         let src = source(key, &l.value);
         match key {
             "font-family" => {}
-            "font-size" => match l.value.parse::<f64>() {
-                Ok(v) if v.is_finite() && v > 0.0 => {
-                    settings.font.push(("size", toml_out::number(v)));
-                    report.mapped(src, "font.size");
-                }
-                _ => report.skipped(src, "not a number"),
-            },
-            "adjust-cell-height" => match l.value.strip_suffix('%').map(str::parse::<f64>) {
-                Some(Ok(p)) if p.is_finite() && CELL_HEIGHT.contains(&(1.0 + p / 100.0)) => {
-                    settings
-                        .font
-                        .push(("cell_height", toml_out::number(1.0 + p / 100.0)));
-                    report.approximate(src, "font.cell_height", "converted to a multiple");
-                }
-                Some(Ok(_)) => report.skipped(src, "outside Kelp's 0.8–2.0 range"),
-                Some(Err(_)) => report.skipped(src, "not a percentage"),
-                None => report.skipped(src, "Kelp only takes a multiple, not pixels"),
-            },
+            "font-size" => common::font_size(&mut settings, &mut report, src, &l.value),
+            "adjust-cell-height" => {
+                common::cell_height(&mut settings, &mut report, src, &l.value);
+            }
             "palette" => {
                 // Ghostty 的写法：palette = N=#rrggbb
                 let parsed = l
@@ -174,29 +158,22 @@ pub fn convert(config: &str, source_label: &str, themes: &[OttyTheme]) -> Import
                     .split_once('=')
                     .and_then(|(i, c)| Some((i.trim().parse::<u8>().ok()?, c.trim())));
                 match parsed {
-                    Some((i, c)) => palette(&mut settings, &mut report, src, i, c),
+                    Some((i, c)) => {
+                        common::palette(&mut settings, &mut report, src, i, opaque_color(c));
+                    }
                     None => report.skipped(src, "should be N=#rrggbb"),
                 }
             }
             _ if key.starts_with("palette-") => match key["palette-".len()..].parse::<u8>() {
-                Ok(i) => palette(&mut settings, &mut report, src, i, &l.value),
+                Ok(i) => {
+                    common::palette(&mut settings, &mut report, src, i, opaque_color(&l.value));
+                }
                 Err(_) => report.skipped(src, "Kelp's palette has entries 0–255"),
             },
             _ => {
-                if let Some((_, target)) = TERMINAL_KEYS.iter().find(|(k, _)| *k == key) {
-                    match color::parse(&l.value) {
-                        Ok(Some(c)) if c.opaque() => {
-                            settings.terminal.retain(|(k, _)| k != target);
-                            settings.terminal.push((target, toml_out::string(&c.hex())));
-                            report.push(
-                                Kind::Mapped,
-                                src,
-                                Some(&format!("colors.terminal.{target}")),
-                                Some("applies to both the light and the dark theme"),
-                            );
-                        }
-                        _ => report.skipped(src, "not an opaque color"),
-                    }
+                if let Some(&(_, target)) = TERMINAL_KEYS.iter().find(|(k, _)| *k == key) {
+                    let c = opaque_color(&l.value);
+                    common::terminal_color(&mut settings, &mut report, src, target, c);
                 } else if let Some((_, why)) = KNOWN_SKIPPED.iter().find(|(k, _)| *k == key) {
                     report.skipped(src, why);
                 } else {
@@ -207,33 +184,7 @@ pub fn convert(config: &str, source_label: &str, themes: &[OttyTheme]) -> Import
     }
 
     // 字体：第一个是族名（去掉字重），后面的是回退字体。
-    if let Some((first, rest)) = families.split_first() {
-        let (family, weight) = split_weight(first);
-        settings
-            .font
-            .insert(0, ("family", toml_out::string(family)));
-        let src = source("font-family", first);
-        match weight {
-            Some(w) => report.approximate(
-                src,
-                "font.family",
-                &format!(
-                    "weight {} is not imported; Kelp has no font weight setting",
-                    report::clean(w, 30)
-                ),
-            ),
-            None => report.mapped(src, "font.family"),
-        }
-        if !rest.is_empty() {
-            let list: Vec<String> = rest.iter().map(|f| toml_out::string(f)).collect();
-            settings
-                .font
-                .insert(1, ("fallback", format!("[{}]", list.join(", "))));
-            for f in rest {
-                report.mapped(source("font-family", f), "font.fallback");
-            }
-        }
-    }
+    common::fonts(&mut settings, &mut report, &families, split_weight);
 
     Import {
         settings: Some(settings),
@@ -256,20 +207,11 @@ pub fn convert_theme(theme: &OttyTheme) -> Import {
     }
 }
 
-fn palette(settings: &mut Settings, report: &mut Report, src: String, i: u8, value: &str) {
+/// 主配置里的颜色：只认不透明的。
+fn opaque_color(value: &str) -> Result<Color, &'static str> {
     match color::parse(value) {
-        Ok(Some(c)) if c.opaque() => {
-            settings.palette.retain(|(j, _)| *j != i);
-            settings.palette.push((i, toml_out::string(&c.hex())));
-            settings.palette.sort_by_key(|(j, _)| *j);
-            report.push(
-                Kind::Mapped,
-                src,
-                Some(&format!("colors.terminal.palette.{i}")),
-                Some("applies to both the light and the dark theme"),
-            );
-        }
-        _ => report.skipped(src, "not an opaque color"),
+        Ok(Some(c)) if c.opaque() => Ok(c),
+        _ => Err("not an opaque color"),
     }
 }
 
@@ -451,7 +393,7 @@ fn theme_file(theme: &OttyTheme, report: &mut Report) -> Option<ThemeFile> {
     let opaque = |c: Option<Result<Option<Color>, ()>>| c?.ok()?.filter(Color::opaque);
     let fg = opaque(r.color("terminal", "foreground"));
     let bg = opaque(r.color("terminal", "background"));
-    let palette: Option<Vec<Color>> = r
+    let palette: Option<[Color; 16]> = r
         .section("terminal")
         .and_then(|t| t.get("palette"))
         .and_then(toml::Value::as_array)
@@ -465,7 +407,7 @@ fn theme_file(theme: &OttyTheme, report: &mut Report) -> Option<ThemeFile> {
                 })
                 .collect::<Option<Vec<_>>>()
         })
-        .filter(|p| p.len() == 16);
+        .and_then(|p| <[Color; 16]>::try_from(p).ok());
     let (Some(fg), Some(bg), Some(palette)) = (fg, bg, palette) else {
         report.skipped(
             label,
@@ -479,13 +421,11 @@ fn theme_file(theme: &OttyTheme, report: &mut Report) -> Option<ThemeFile> {
         .file_name
         .strip_suffix(".ottytheme")
         .unwrap_or(&theme.file_name);
-    let mut display = r.string("meta", "name").unwrap_or(stem_name).to_owned();
+    let name = r.string("meta", "name").unwrap_or(stem_name).to_owned();
     let appearance = match r.string("meta", "mode") {
         Some(mode @ ("dark" | "light")) => mode,
         _ => {
-            // 没写明暗：按背景亮度猜。
-            let luma = u32::from(bg.r) * 299 + u32::from(bg.g) * 587 + u32::from(bg.b) * 114;
-            let guess = if luma > 128_000 { "light" } else { "dark" };
+            let guess = common::guess_appearance(bg);
             report.approximate(
                 format!("{label}: [meta] mode"),
                 "theme meta.appearance",
@@ -494,23 +434,9 @@ fn theme_file(theme: &OttyTheme, report: &mut Report) -> Option<ThemeFile> {
             guess
         }
     };
-    // 和自带主题重名时换个名字，免得盖住自带主题（themes::find 先找用户目录）。
-    if builtin_theme(&display).is_some() {
-        display += " Otty";
-    }
-    let mut stem = normalize(&display);
-    // 名字只用来在 themes/ 里找，不能带路径。
-    if stem.is_empty() || stem.contains(['/', '\\']) || stem.contains("..") || stem.starts_with('.')
-    {
-        stem = "imported-otty-theme".to_owned();
-    }
+    let (display, stem) = common::theme_names(&name, " Otty", "imported-otty-theme");
 
-    let mut text = format!(
-        "# Imported from Otty ({label}) by `kelp import`.\n\n[meta]\nname = {}\nappearance = \"{appearance}\"\n\n[terminal]\n",
-        toml_out::string(&display)
-    );
-    text += &format!("foreground = \"{}\"\n", fg.hex());
-    text += &format!("background = \"{}\"\n", bg.hex());
+    let mut extra: Vec<(&'static str, Color)> = Vec::new();
     let mut term_mapped = vec!["foreground", "background", "palette"];
     for (key, target) in [
         ("cursor", "cursor"),
@@ -521,18 +447,12 @@ fn theme_file(theme: &OttyTheme, report: &mut Report) -> Option<ThemeFile> {
         match r.color("terminal", key) {
             None => {}
             Some(Ok(Some(c))) if c.opaque() => {
-                text += &format!("{target} = \"{}\"\n", c.hex());
+                extra.push((target, c));
                 term_mapped.push(key);
             }
             Some(_) => report.skipped(format!("{label}: [terminal] {key}"), "not an opaque color"),
         }
     }
-    let hex: Vec<String> = palette.iter().map(|c| format!("\"{}\"", c.hex())).collect();
-    text += &format!(
-        "palette = [{},\n           {}]\n",
-        hex[..8].join(", "),
-        hex[8..].join(", ")
-    );
     report.mapped(
         format!("{label}: [terminal] {}", term_mapped.join(", ")),
         "theme [terminal]",
@@ -577,9 +497,18 @@ fn theme_file(theme: &OttyTheme, report: &mut Report) -> Option<ThemeFile> {
             break;
         }
     }
-    if !ui.is_empty() {
-        text += &format!("\n[ui]\n{}\n", ui.join("\n"));
-    }
+    let text = common::theme_text(
+        &format!("Otty ({label})"),
+        &display,
+        appearance,
+        &ThemeColors {
+            foreground: fg,
+            background: bg,
+            extra: &extra,
+            palette: &palette,
+            ui: &ui,
+        },
+    );
 
     // 没用上的，每节合成一行。
     let mut leftovers: Vec<(String, Vec<String>)> = Vec::new();

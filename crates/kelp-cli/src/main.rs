@@ -27,6 +27,7 @@ Usage:
   kelp agent report --state <state> [--kind <kind>] [--session-id <id>] [--msg <text>]
   kelp session list [--json]                              List Kelp's panes
   kelp import otty [<path>] [--write]                     Convert Otty's settings to Kelp's
+  kelp import ghostty [<path>] [--write]                  Convert Ghostty's settings to Kelp's
   kelp --version
 ";
 

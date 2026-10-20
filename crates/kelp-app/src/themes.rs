@@ -237,6 +237,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn imported_ghostty_settings_load_cleanly() {
+        // XDG_CONFIG_HOME 指到临时目录，Ghostty 的 fixture 拷进去，导入结果也写在那里。
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kelp-import/tests/fixtures/ghostty/home/.config/ghostty");
+        let xdg = tempfile::tempdir().unwrap();
+        let ghostty = xdg.path().join("ghostty");
+        std::fs::create_dir_all(ghostty.join("themes")).unwrap();
+        for f in [
+            "config",
+            "config.ghostty",
+            "themes/Harbor Night",
+            "themes/Nord",
+        ] {
+            std::fs::copy(fixtures.join(f), ghostty.join(f)).unwrap();
+        }
+        // config 里引用的 extra.conf 最后读：在这里把主题换成两个用户主题。
+        std::fs::write(
+            ghostty.join("extra.conf"),
+            "theme = light:Harbor Night,dark:Nord\nminimum-contrast = 3\n",
+        )
+        .unwrap();
+        let env = kelp_import::cli::Env {
+            home: Some(xdg.path().join("home").into_os_string()),
+            xdg_config_home: Some(xdg.path().as_os_str().to_owned()),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = kelp_import::cli::run(&["ghostty", "--write"], &env, &mut out, &mut err);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+
+        let kelp = xdg.path().join("kelp");
+        let loaded = config::load(&kelp.join("config.toml"));
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert_eq!(loaded.config.font.family, "Example Mono");
+        assert_eq!(loaded.config.text.minimum_contrast, 3.0);
+        assert!(loaded.config.text.bold_is_bright);
+        assert!(!loaded.config.cursor.blink);
+        let builtins = kelp_render::theme::builtin_themes();
+        for (appearance, name) in [
+            (Appearance::Light, "Harbor Night"),
+            (Appearance::Dark, "Nord Ghostty"),
+        ] {
+            let r = resolve(
+                &loaded.config.theme,
+                appearance,
+                &loaded.config.colors,
+                Some(&kelp.join("themes")),
+                builtins,
+            );
+            assert!(r.problems.is_empty(), "{name}: {:?}", r.problems);
+            assert_eq!(r.theme.name, name);
+        }
+    }
+
     /// 真正的自带主题：每一个都能按名字（也能按不带重音的写法）找到，解析时没有问题。
     #[test]
     fn every_builtin_theme_resolves_by_name() {

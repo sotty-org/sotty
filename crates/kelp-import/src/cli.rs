@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::ghostty::{self, GhosttyFile, Lookup};
 use crate::otty::{self, OttyTheme};
 use crate::report::clean;
 use crate::write::{self, Placed};
@@ -21,8 +22,14 @@ pub const USAGE: &str = "\
 Usage:
   kelp import otty [<path>] [--write]
       Convert Otty's settings (default ~/.config/otty/config.toml) or one .ottytheme file.
-      Without --write, prints the result and writes nothing.
+  kelp import ghostty [<path>] [--write]
+      Convert Ghostty's settings (default: the config files Ghostty reads) and the themes
+      they use from ~/.config/ghostty/themes.
+  Without --write, prints the result and writes nothing.
 ";
+
+/// macOS 上 Ghostty 的第二个配置目录（在 `~` 下）。
+const GHOSTTY_APP_SUPPORT: &str = "Library/Application Support/com.mitchellh.ghostty";
 
 /// 用到的环境。
 #[derive(Clone, Debug, Default)]
@@ -98,9 +105,11 @@ fn run_inner(
             _ => return Err(Failure::Usage("give at most one path".into())),
         }
     }
+    let mut read_from: Vec<String> = Vec::new();
     let import = match format {
         "otty" => otty_import(path, env)?,
-        "ghostty" | "itermcolors" => {
+        "ghostty" => ghostty_import(path, env, &mut read_from)?,
+        "itermcolors" => {
             return Err(Failure::Usage(format!(
                 "importing from {format} is not available yet"
             )));
@@ -116,6 +125,12 @@ fn run_inner(
         Failure::Io("cannot find the Kelp config directory; HOME is not set".into())
     })?;
 
+    for label in &read_from {
+        let _ = writeln!(err, "Read {label}");
+    }
+    if !read_from.is_empty() {
+        let _ = writeln!(err);
+    }
     let _ = write!(err, "{}", import.report);
     if write_files {
         Ok(write_out(&import, &dir, out, err))
@@ -165,6 +180,121 @@ fn otty_import(path: Option<PathBuf>, env: &Env) -> Result<Import, Failure> {
         }
     }
     Ok(otty::convert(&text, &name, &themes))
+}
+
+/// Ghostty 的配置目录：`$XDG_CONFIG_HOME/ghostty`，没设（或者是空的）时 `~/.config/ghostty`。
+/// 和 Ghostty 的 `xdg.config` 一样，不要求是绝对路径。
+fn ghostty_dir(env: &Env) -> Option<PathBuf> {
+    let base = env
+        .xdg_config_home
+        .as_ref()
+        .filter(|x| !x.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env.home.as_ref().map(|h| Path::new(h).join(".config")))?;
+    Some(base.join("ghostty"))
+}
+
+/// `kelp import ghostty [PATH]`。没给 PATH 时读 Ghostty 自己会读的默认文件，一个都没有时报错。
+/// 读过的文件记进 `read_from`。
+fn ghostty_import(
+    path: Option<PathBuf>,
+    env: &Env,
+    read_from: &mut Vec<String>,
+) -> Result<Import, Failure> {
+    let home = env.home.as_ref().map(PathBuf::from);
+    let home = home.as_deref();
+    let dir = ghostty_dir(env);
+    let roots = match path {
+        Some(p) => {
+            let text = read(&p)?;
+            vec![GhosttyFile {
+                label: label(&p, home),
+                path: p,
+                text,
+            }]
+        }
+        None => {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(dir) = &dir {
+                candidates.push(dir.join("config"));
+                candidates.push(dir.join("config.ghostty"));
+            }
+            if cfg!(target_os = "macos")
+                && let Some(home) = home
+            {
+                let app = home.join(GHOSTTY_APP_SUPPORT);
+                candidates.push(app.join("config"));
+                candidates.push(app.join("config.ghostty"));
+            }
+            let mut roots = Vec::new();
+            for c in &candidates {
+                match lookup(c, home) {
+                    Lookup::Found(f) => roots.push(f),
+                    Lookup::NotFound => {}
+                    Lookup::Failed(why) => return Err(Failure::Io(why)),
+                }
+            }
+            if roots.is_empty() {
+                let looked: Vec<String> = candidates.iter().map(|c| label(c, home)).collect();
+                return Err(Failure::Io(format!(
+                    "no Ghostty config found (looked for {}); give the path to the config file",
+                    looked.join(", ")
+                )));
+            }
+            roots
+        }
+    };
+    let (files, include_report) =
+        ghostty::follow_includes(roots, home, &mut |p: &Path| lookup(p, home));
+    read_from.extend(files.iter().map(|f| clean(&f.label, 200)));
+
+    let themes_dir = dir.map(|d| d.join("themes"));
+    let mut find_theme = |name: &str| {
+        let path = match (name.strip_prefix("~/"), home) {
+            (Some(tail), Some(home)) => home.join(tail),
+            _ if Path::new(name).is_absolute() => PathBuf::from(name),
+            _ => match &themes_dir {
+                Some(d) => d.join(name),
+                None => return Lookup::NotFound,
+            },
+        };
+        match lookup(&path, home) {
+            Lookup::Found(mut f) => {
+                f.label = file_name(&f.path);
+                Lookup::Found(f)
+            }
+            other => other,
+        }
+    };
+    let mut import = ghostty::convert(&files, &mut find_theme);
+    let mut report = include_report;
+    report.extend(import.report);
+    import.report = report;
+    Ok(import)
+}
+
+/// 读一个可能不存在的文件。
+fn lookup(path: &Path, home: Option<&Path>) -> Lookup {
+    // 跟随符号链接：断掉的链接和不存在一样（Ghostty 打开时也是 FileNotFound）。
+    match fs::metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Lookup::NotFound,
+        _ => match read(path) {
+            Ok(text) => Lookup::Found(GhosttyFile {
+                path: path.to_owned(),
+                label: label(path, home),
+                text,
+            }),
+            Err(Failure::Io(why) | Failure::Usage(why)) => Lookup::Failed(why),
+        },
+    }
+}
+
+/// 打印用的路径：家目录换成 `~`。
+fn label(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 fn file_name(path: &Path) -> String {

@@ -1,0 +1,5 @@
+# Read after config.
+font-size = 14
+bold-color = bright
+cursor-style-blink = false
+foreground = black

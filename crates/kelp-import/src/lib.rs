@@ -1,6 +1,6 @@
 //! `kelp import`：把别的终端的配置一次性转成 Kelp 的（`docs/design/kelp-shell.md` §9.3）。
 //!
-//! - [`otty`]：纯函数，输入文件内容，输出 [`Import`]（配置片段、主题文件、报告）；
+//! - [`otty`]、[`ghostty`]：纯函数，输入文件内容，输出 [`Import`]（配置片段、主题文件、报告）；
 //! - [`write`]：按 [`Import`] 写文件，不覆盖任何已有的文件；
 //! - [`cli`]：`kelp import …` 的参数和流程，`kelp` 命令只把参数交过来。
 //!
@@ -9,6 +9,8 @@
 
 pub mod cli;
 mod color;
+mod common;
+pub mod ghostty;
 mod lenient;
 pub mod otty;
 mod report;
@@ -111,6 +113,9 @@ pub struct Settings {
     pub theme: Option<ThemeChoice>,
     /// `[font]` 下的（键，值）。
     pub font: Vec<(&'static str, String)>,
+    /// 其他节下的（节，键，值），比如 `("text", "bold_is_bright", "true")`。同一节的按出现的
+    /// 顺序写在一起。
+    pub other: Vec<(&'static str, &'static str, String)>,
     /// `[colors.terminal]` 下除调色板以外的（键，值）。
     pub terminal: Vec<(&'static str, String)>,
     /// `[colors.terminal] palette` 的（下标，值）。
@@ -153,6 +158,18 @@ impl Import {
         if !s.font.is_empty() {
             out += "\n[font]\n";
             for (k, v) in &s.font {
+                out += &format!("{k} = {v}\n");
+            }
+        }
+        let mut sections: Vec<&str> = Vec::new();
+        for (sec, _, _) in &s.other {
+            if !sections.contains(sec) {
+                sections.push(sec);
+            }
+        }
+        for sec in sections {
+            out += &format!("\n[{sec}]\n");
+            for (_, k, v) in s.other.iter().filter(|(s, _, _)| *s == sec) {
                 out += &format!("{k} = {v}\n");
             }
         }
