@@ -1,0 +1,30 @@
+[2026-10-19T12:43:42Z INFO  render_proto::glyph] FontSystem 加载系统字体 863 个, 耗时 10.700792ms
+[2026-10-19T12:43:42Z INFO  render_proto::glyph] 主字体 Menlo-Regular: size=12px advance=7.22 ascent=11.14 descent=2.83 leading=0.00 => cell 7x14 baseline 11
+adapter: Apple M5 (Metal, driver "" )
+scale_factor: 2  font: Menlo 6pt = 12px
+cell: 7x14 px, grid 400x120, 期望 2800x1680 实际 surface 2800x1680
+surface format: Bgra8Unorm, present: Immediate (caps [Fifo, Immediate]), latency 2
+FontSystem 初始化(含系统字体扫描) 18.8 ms
+[2026-10-19T12:43:42Z INFO  render_proto] surface resized -> 1600x1200
+[2026-10-19T12:43:42Z INFO  render_proto] surface resized -> 2800x1680
+首帧: 总 29.12 ms (build 24.35 ms, 其中 shaping 21.59 / raster 1.05 / atlas upload 1.54 ms, 新字形 376), 启动到首帧 229.7 ms
+== line-400x120-dmg-r1 400x120 mode=line damage=true present=Immediate (caps [Fifo, Immediate]) | FPS 172.3 | frame p50 4.290 p99 17.758 ms | build p50 0.008 p99 0.020 | upload p50 0.099 | acquire p50 3.845 p99 17.171 | submit+present p50 0.246 p99 0.427 | gpu_wait p50 0.000
+RESULT {"tag":"line-400x120-dmg-r1","cmd":"bench","mode":"line","cols":400,"rows":120,"cell":[7,14],"surface":[2800,1680],"scale":2,"damage":true,"present":"Immediate","latency":2,"gpu_sync":false,"frames":645,"skipped":0,"skip_reasons":"{}","fps":172.3,"frame_ms":{"avg":5.8025,"p50":4.2895,"p99":17.7582,"max":18.8992},"content_ms":{"avg":0.0048,"p50":0.0043,"p99":0.0118,"max":0.0134},"build_ms":{"avg":0.0088,"p50":0.0079,"p99":0.0204,"max":0.0402},"upload_ms":{"avg":0.1025,"p50":0.0991,"p99":0.1998,"max":0.2509},"acquire_ms":{"avg":5.3524,"p50":3.8453,"p99":17.1713,"max":18.5370},"submit_present_ms":{"avg":0.2454,"p50":0.2457,"p99":0.4275,"max":0.5481},"gpu_wait_ms":{"avg":0.0000,"p50":0.0000,"p99":0.0000,"max":0.0000},"cpu_render_ms":{"avg":5.7102,"p50":4.1925,"p99":17.6119,"max":18.7376},"upload_mb_per_frame":0.026,"rows_rebuilt_per_frame":1.0,"instances":96000,"cached_glyphs":376,"color_glyphs":0,"atlas_used":0.003,"atlas_resets":0,"glyph_misses":376,"shape_ms_total":21.59,"raster_ms_total":1.05,"atlas_upload_ms_total":1.54,"first_frame_ms":29.12,"fallback":"Menlo-Italic:94 Menlo-BoldItalic:94 Menlo-Bold:94 Menlo-Regular:94","adapter":"Apple M5 (Metal, driver '' )"}
+        4.26 real         0.52 user         0.40 sys
+           106348544  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               11109  page reclaims
+                  46  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+               21470  involuntary context switches
+          3077070399  instructions retired
+          2469540926  cycles elapsed
+           259785688  peak memory footprint

@@ -1,0 +1,4 @@
+# Local toolchains / third-party sources for experiments (Zig, Ghostty clone, caches)
+.tools/
+# Large render output (11 MB), kept locally only
+render-proto/results/offscreen-5k.png

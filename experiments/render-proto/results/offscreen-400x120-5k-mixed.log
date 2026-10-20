@@ -1,0 +1,24 @@
+[2026-10-19T12:46:16Z INFO  render_proto::glyph] FontSystem 加载系统字体 863 个, 耗时 10.639209ms
+[2026-10-19T12:46:16Z INFO  render_proto::glyph] 主字体 Menlo-Regular: size=20px advance=12.04 ascent=18.56 descent=4.72 leading=0.00 => cell 12x24 baseline 19
+adapter: Apple M5 (Metal, driver "" )
+offscreen 4800x2880, cell 12x24, grid 像素 4800x2880
+== offscreen-400x120-5k-mixed offscreen 4800x2880 grid 400x120 mode=mixed | 帧率(串行 CPU+GPU) 496.9 | frame p50 1.799 p99 4.198 | build p50 0.118 p99 0.266 | upload p50 0.269 | submit p50 0.013 | gpu_wait p50 1.197 p99 3.393
+RESULT {"tag":"offscreen-400x120-5k-mixed","cmd":"offscreen","mode":"mixed","cols":400,"rows":120,"cell":[12,24],"surface":[4800,2880],"damage":true,"frames":1905,"fps":496.9,"frame_ms":{"avg":2.0126,"p50":1.7993,"p99":4.1980,"max":36.3947},"build_ms":{"avg":0.1255,"p50":0.1177,"p99":0.2662,"max":0.7694},"upload_ms":{"avg":0.2892,"p50":0.2685,"p99":0.6103,"max":11.1804},"submit_ms":{"avg":0.0233,"p50":0.0129,"p99":0.1049,"max":5.9073},"gpu_wait_ms":{"avg":1.3767,"p50":1.1973,"p99":3.3925,"max":26.6124},"cpu_render_ms":{"avg":1.8149,"p50":1.6073,"p99":3.9583,"max":35.7070},"upload_mb_per_frame":3.072,"instances":96000,"adapter":"Apple M5 (Metal, driver '' )"}
+        4.04 real         0.87 user         0.69 sys
+            45727744  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              373735  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+               13714  involuntary context switches
+         18430635512  instructions retired
+          6535337131  cycles elapsed
+           222905064  peak memory footprint

@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>终端开发速查</title>
+<style>
+:root {
+  --bg: #f7f6f3; --surface: #ffffff; --ink: #1d1d22; --muted: #6b6a72; --line: #e3e1dc;
+  --brand: #2f7d6d; --brand-soft: #e3f1ed; --warn: #a3561c; --warn-soft: #f8ebdf;
+  --code-bg: #f1efea; --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #17171b; --surface: #1f1f24; --ink: #e9e8ee; --muted: #9a99a3; --line: #33323a;
+    --brand: #6cc4b0; --brand-soft: #1d3530; --warn: #e3a06a; --warn-soft: #3a2a1d; --code-bg: #2a2a31;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #17171b; --surface: #1f1f24; --ink: #e9e8ee; --muted: #9a99a3; --line: #33323a;
+  --brand: #6cc4b0; --brand-soft: #1d3530; --warn: #e3a06a; --warn-soft: #3a2a1d; --code-bg: #2a2a31;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 15px/1.65 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+}
+main { max-width: 880px; margin: 0 auto; padding: 40px 16px 80px; }
+h1 { font-size: 28px; margin: 0 0 6px; letter-spacing: -0.01em; }
+.lede { color: var(--muted); margin: 0 0 28px; }
+nav { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; margin-bottom: 36px; }
+nav a { color: var(--brand); text-decoration: none; }
+h2 { font-size: 19px; margin: 44px 0 4px; padding-top: 8px; border-top: 1px solid var(--line); }
+h2 .n { color: var(--brand); font-family: var(--mono); font-size: 14px; margin-right: 8px; }
+.why { color: var(--muted); margin: 0 0 16px; font-size: 14px; }
+h3 { font-size: 15px; margin: 22px 0 6px; }
+code { font-family: var(--mono); font-size: 0.88em; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+p, li { max-width: 72ch; }
+ul { padding-left: 20px; margin: 6px 0; }
+li { margin: 3px 0; }
+
+.stack { display: grid; gap: 6px; margin: 14px 0 8px; }
+.layer {
+  display: grid; grid-template-columns: 150px 1fr; gap: 12px; align-items: baseline;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px;
+}
+.layer b { font-size: 14px; }
+.layer span { color: var(--muted); font-size: 13.5px; }
+.layer.hot { border-color: var(--brand); background: var(--brand-soft); }
+.arrow { text-align: center; color: var(--muted); font-size: 12px; line-height: 1; }
+
+.table-wrap { overflow-x: auto; margin: 10px 0; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; color: var(--muted); font-size: 12.5px; background: var(--code-bg); }
+tr:last-child td { border-bottom: none; }
+td:first-child { white-space: nowrap; }
+
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin: 12px 0; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.card h4 { margin: 0 0 4px; font-size: 14px; }
+.card p { margin: 0; font-size: 13.5px; color: var(--muted); }
+
+.trap { background: var(--warn-soft); border-left: 3px solid var(--warn); padding: 10px 14px; border-radius: 0 8px 8px 0; margin: 12px 0; font-size: 14px; }
+.trap b { color: var(--warn); }
+
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 10px 0 14px; }
+.pair div { border-radius: 8px; padding: 10px 14px; font-size: 13.5px; border: 1px solid var(--line); background: var(--surface); }
+.pair .bad::before { content: "模糊"; display: block; font-size: 11.5px; color: var(--warn); font-weight: 600; margin-bottom: 2px; }
+.pair .good::before { content: "好用"; display: block; font-size: 11.5px; color: var(--brand); font-weight: 600; margin-bottom: 2px; }
+.pair .good { border-color: var(--brand); }
+
+.decide { counter-reset: d; list-style: none; padding: 0; }
+.decide li { counter-increment: d; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px 10px 46px; position: relative; margin: 6px 0; max-width: none; }
+.decide li::before { content: counter(d); position: absolute; left: 14px; top: 10px; font-family: var(--mono); color: var(--brand); font-weight: 600; }
+.decide small { display: block; color: var(--muted); }
+
+footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
+@media (max-width: 600px) {
+  .layer { grid-template-columns: 1fr; gap: 2px; }
+  .pair { grid-template-columns: 1fr; }
+  h1 { font-size: 24px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <h1>终端开发速查</h1>
+  <p class="lede">做 Kelp 之前值得知道的领域常识，以及怎么把需求说得让我一次做对。只讲长期不变的基础知识；各方案的现状以 <code>docs/research/</code> 里的调研结果为准。</p>
+
+  <nav>
+    <a href="#layers">1 终端分几层</a>
+    <a href="#protocol">2 转义序列</a>
+    <a href="#text">3 文字与宽度</a>
+    <a href="#render">4 渲染</a>
+    <a href="#perf">5 性能指标</a>
+    <a href="#platform">6 跨平台</a>
+    <a href="#agent">7 跑 agent 的终端</a>
+    <a href="#prompt">8 怎么跟我提需求</a>
+    <a href="#decide">9 你要拍板的事</a>
+  </nav>
+
+  <h2 id="layers"><span class="n">01</span>终端分几层</h2>
+  <p class="why">几乎所有 bug 都能定位到某一层，提需求时说出是哪一层，我就不用猜。</p>
+  <div class="stack">
+    <div class="layer"><b>Shell / 程序</b><span>zsh、vim、Claude Code。它们只往一个文件描述符里写字节，不知道窗口长什么样</span></div>
+    <div class="arrow">↕ 字节流</div>
+    <div class="layer"><b>PTY</b><span>内核提供的一对伪终端（master/slave）。改窗口大小要通知它，程序会收到 SIGWINCH。Windows 上对应的是 ConPTY</span></div>
+    <div class="arrow">↓ 输出字节　　↑ 键盘编码后的字节</div>
+    <div class="layer hot"><b>VT 解析器</b><span>状态机，把字节切成"打印字符"和"控制序列"。几乎都基于 Paul Williams 的 DEC 解析器状态图</span></div>
+    <div class="layer hot"><b>终端状态</b><span>网格（cell 数组）、scrollback、光标、模式开关（alt screen、鼠标上报……）、颜色表。这一层是"终端内核"</span></div>
+    <div class="layer hot"><b>渲染器</b><span>把网格画到屏幕：字体回退、字形光栅化、图集、GPU 绘制</span></div>
+    <div class="layer"><b>输入编码</b><span>把按键、粘贴、鼠标、输入法转换成程序能懂的字节，规则取决于当前模式</span></div>
+    <div class="layer"><b>平台层</b><span>窗口、菜单、剪贴板、输入法、通知、字体发现，各平台都不一样</span></div>
+  </div>
+  <p>"终端内核"通常指解析器加终端状态。alacritty_terminal、libghostty-vt 提供的就是这一层；渲染和平台层得自己写，或者另找库。</p>
+
+  <h2 id="protocol"><span class="n">02</span>转义序列：程序怎么指挥终端</h2>
+  <p class="why">终端的大部分功能都对应某个序列。说出序列名，需求就是精确的。</p>
+  <div class="table-wrap"><table>
+    <tr><th>类别</th><th>样子</th><th>用途</th></tr>
+    <tr><td>C0 控制符</td><td><code>\n \r \b BEL</code></td><td>换行、回车、退格、响铃</td></tr>
+    <tr><td>CSI</td><td><code>ESC [ … 字母</code></td><td>移动光标、擦除、滚动区域、模式开关；SGR（<code>…m</code>）管颜色和粗体斜体下划线</td></tr>
+    <tr><td>OSC</td><td><code>ESC ] 数字 ; … BEL/ST</code></td><td>标题、剪贴板、超链接、当前目录、通知，<b>agent 集成主要走这一类</b></td></tr>
+    <tr><td>DCS / APC</td><td><code>ESC P …</code> / <code>ESC _ …</code></td><td>Sixel 图片、能力查询、kitty 图像协议</td></tr>
+  </table></div>
+
+  <h3>值得记住的具体序列</h3>
+  <div class="table-wrap"><table>
+    <tr><th>名字</th><th>序列</th><th>跟 Kelp 的关系</th></tr>
+    <tr><td>Alt screen</td><td><code>CSI ?1049 h/l</code></td><td>vim、Claude Code 这类全屏 TUI 会切到另一块没有 scrollback 的屏幕</td></tr>
+    <tr><td>Bracketed paste</td><td><code>CSI ?2004 h</code></td><td>粘贴内容带上首尾标记，程序就不会把多行粘贴当成多次回车</td></tr>
+    <tr><td>同步输出</td><td><code>CSI ?2026 h/l</code></td><td>程序先说"开始一帧"，终端攒完一整帧再画。<b>TUI 闪烁问题主要靠它解决</b></td></tr>
+    <tr><td>鼠标上报</td><td><code>?1000 / ?1002 / ?1006</code></td><td>点击、拖动和坐标编码；1006 是现代的 SGR 编码</td></tr>
+    <tr><td>Kitty 键盘协议</td><td><code>CSI &gt; flags u</code></td><td>能分清 Shift+Enter 和 Enter、Ctrl+I 和 Tab。agent 的多行输入要靠它</td></tr>
+    <tr><td>语义提示符</td><td><code>OSC 133 ; A/B/C/D</code></td><td>标出提示符、命令、输出和退出码。<b>Warp 式的命令块就建立在它上面</b></td></tr>
+    <tr><td>当前目录</td><td><code>OSC 7</code></td><td>新 tab 继承目录，会话按项目归类</td></tr>
+    <tr><td>超链接</td><td><code>OSC 8</code></td><td>文字可以点击，文件路径可以跳转</td></tr>
+    <tr><td>剪贴板</td><td><code>OSC 52</code></td><td>程序（包括在 SSH 远端的程序）往本机剪贴板写内容，要考虑安全</td></tr>
+    <tr><td>通知 / 进度</td><td><code>OSC 9</code> · <code>OSC 777</code> · <code>OSC 99</code> · <code>OSC 9;4</code></td><td>三种历史上不同的通知写法，外加一个进度条。"agent 做完了"的信号可能从这里来</td></tr>
+    <tr><td>标题</td><td><code>OSC 0 / 2</code></td><td>tab 标题；很多 agent 会把状态写在这里</td></tr>
+  </table></div>
+  <div class="trap"><b>TERM 和 terminfo 的坑：</b>终端自报 <code>TERM=xterm-ghostty</code> 这类专属名字时，SSH 到没装对应 terminfo 的服务器，程序就会出错。稳妥的默认是 <code>xterm-256color</code> 加 <code>COLORTERM=truecolor</code>，或者在 SSH 时自动回退。</div>
+
+  <h2 id="text"><span class="n">03</span>文字与宽度：中文用户最容易踩的地方</h2>
+  <ul>
+    <li><b>字符宽度：</b>中日韩字符和多数 emoji 占两格，由 Unicode East Asian Width 和 <code>wcwidth</code> 决定。<b>如果程序和终端对宽度的判断不一致，光标就会错位、后面的文字整行偏移。</b></li>
+    <li><b>字素簇：</b>👨‍👩‍👧 是好几个码点用 ZWJ 拼起来的，<code>❤️</code> 带 VS16 变体选择符。它们应该占几格，各终端处理不统一。</li>
+    <li><b>字体回退：</b>等宽字体里没有汉字，要按字形逐个回退到苹方等字体。回退字体的度量不一样，需要垂直对齐和缩放。</li>
+    <li><b>输入法（IME）：</b>拼音还没上屏的预编辑文字（preedit）由终端自己画在光标处，候选框位置也要终端告诉系统。很多国外终端早期在这里很差。<b>这是验收清单上必须有的一项。</b></li>
+    <li><b>Reflow：</b>窗口变窄时，长行要重新折行，scrollback 也要跟着重排；alt screen 不重排。</li>
+  </ul>
+
+  <h2 id="render"><span class="n">04</span>GPU 渲染的标准做法</h2>
+  <div class="cards">
+    <div class="card"><h4>字形图集</h4><p>每个字形只光栅化一次，放进一张大纹理，之后只引用它的坐标。单色字形和彩色 emoji 通常分开存。</p></div>
+    <div class="card"><h4>实例化绘制</h4><p>每格一个实例（位置、颜色、图集坐标），背景一遍、文字一遍，一两次 draw call 画完整屏。</p></div>
+    <div class="card"><h4>Damage tracking</h4><p>只重建变化的行。打字时通常只变一行，这是省电的关键。</p></div>
+    <div class="card"><h4>帧节奏</h4><p>不要每读一次 PTY 就画一帧，而是按显示器刷新率合并。present mode 决定开不开 vsync。</p></div>
+  </div>
+  <ul>
+    <li><b>抗锯齿：</b>macOS 早就不用次像素抗锯齿了，只做灰度抗锯齿。字看起来细还是粗，主要取决于 gamma / 线性空间混合。"字太细、不像 iTerm" 通常是这里的问题。</li>
+    <li><b>连字（ligature）：</b>需要把多个格子一起整形，和"一格一字形"的简单模型冲突，一般作为可选功能。</li>
+    <li><b>线条字符和 Powerline 字符：</b>专业终端会自己画 <code>─│┌</code> 这类框线和块元素，不依赖字体，保证格子之间无缝。</li>
+  </ul>
+
+  <h2 id="perf"><span class="n">05</span>性能有好几种，别混在一起</h2>
+  <div class="table-wrap"><table>
+    <tr><th>指标</th><th>含义</th><th>常见测法</th></tr>
+    <tr><td>吞吐</td><td>每秒能处理多少 MB 输出（<code>cat</code> 大文件、大量编译日志）</td><td>vtebench、自己写回放压测</td></tr>
+    <tr><td>输入延迟</td><td>按下键到字出现在屏幕上的时间，<b>决定"跟不跟手"</b></td><td>Typometer、高速摄像，只靠软件很难测准</td></tr>
+    <tr><td>帧时间 / 卡顿</td><td>TUI 全屏重绘时稳不稳，p99 比平均值重要</td><td>帧时间统计，或者 Instruments / Metal HUD</td></tr>
+    <tr><td>内存</td><td>scrollback 是大头。alacritty 一个 cell 约 24 字节，1 万行 × 200 列 ≈ 48 MB，每开一个 tab 都要算一份</td><td><code>/usr/bin/time -l</code></td></tr>
+    <tr><td>启动 / 新开 tab</td><td>冷启动和新开 tab 的耗时</td><td>计时</td></tr>
+  </table></div>
+  <div class="trap"><b>常见误区：</b>吞吐高不等于延迟低。为了吞吐把 PTY 读取攒成大批处理，反而会让打字变慢。终端的瓶颈也很少在 GPU 上，更多在 CPU 侧的解析、实例数据构建，以及 PTY 线程和渲染线程之间的锁竞争。</div>
+
+  <h2 id="platform"><span class="n">06</span>跨平台差在哪</h2>
+  <div class="table-wrap"><table>
+    <tr><th></th><th>macOS</th><th>Windows</th><th>Linux</th></tr>
+    <tr><td>PTY</td><td>posix openpty</td><td>ConPTY，自己也会改写序列，行为有差异</td><td>posix openpty</td></tr>
+    <tr><td>GPU</td><td>Metal</td><td>DX12</td><td>Vulkan / GL</td></tr>
+    <tr><td>字体发现</td><td>CoreText</td><td>DirectWrite</td><td>fontconfig</td></tr>
+    <tr><td>输入法</td><td>NSTextInputClient</td><td>TSF / IMM32</td><td>Wayland text-input、X11 XIM，坑最多</td></tr>
+    <tr><td>窗口</td><td>AppKit</td><td>Win32</td><td>Wayland 和 X11 两套</td></tr>
+  </table></div>
+  <p>有两种做法：<b>统一自绘 UI</b>（一套代码，tab、设置页都自己画，比如 Alacritty、Rio、Zed），或者<b>共享内核，每个平台各写原生 UI</b>（比如 Ghostty：macOS 用 Swift，Linux 用 GTK）。前者省人力，后者在每个平台上更像原生应用。这是 Kelp 要做的最大取舍之一。</p>
+
+  <h2 id="agent"><span class="n">07</span>跑 agent 的终端有什么特殊</h2>
+  <ul>
+    <li><b>Agent 本身就是 TUI：</b>Claude Code 是基于 React/Ink 的界面，Codex CLI 用 Rust 的 ratatui。它们会高频重绘一大块区域，所以同步输出、帧节奏和 scrollback 的处理会直接影响体验（闪烁、滚动跳动）。</li>
+    <li><b>终端能拿到的信号有四类：</b>① 进程树（谁在这个 PTY 里运行）；② 转义序列（标题、通知、OSC 133）；③ agent 自己的 hooks 回调；④ 磁盘上的会话文件。前两类终端被动接收，后两类需要终端提供本地接口（比如 unix socket 加一个命令行工具）。</li>
+    <li><b>会话管理的核心对象</b>不是"tab"，而是"agent 会话"：它有 id、项目目录、状态（运行中 / 等你确认 / 完成）、可以恢复。tab 只是它当前显示的地方。</li>
+    <li><b>键位冲突：</b>Shift+Enter、Esc、Ctrl+C 这几个键 agent 都有自己的含义，终端的快捷键不能抢。</li>
+  </ul>
+  <p class="why">这两个 CLI 具体提供哪些 hooks 和序列，以 <code>docs/research/agent-cli-integration.md</code> 的调研结果为准。</p>
+
+  <h2 id="prompt"><span class="n">08</span>怎么跟我提需求，我才能一次做对</h2>
+  <h3>说清楚这次要的是哪种产出</h3>
+  <p><b>调研</b>（查资料，要来源）、<b>原型</b>（能跑，做完可以扔）、<b>正式实现</b>（要测试、要守架构）是三种完全不同的工作。不说的话我可能用原型的标准写正式代码，或者反过来。</p>
+
+  <h3>验收标准写成能测的</h3>
+  <div class="pair">
+    <div class="bad">渲染要快一点</div>
+    <div class="good">400×120 网格整屏变化时 p99 帧时间 &lt; 8ms；cat 1GB 日志 &lt; 3 秒；用回放压测证明</div>
+  </div>
+  <div class="pair">
+    <div class="bad">中文支持好一点</div>
+    <div class="good">拼音预编辑画在光标处，候选框跟着光标走；vim 里中英混排光标不错位；emoji 占两格</div>
+  </div>
+
+  <h3>给参照物和反例</h3>
+  <div class="pair">
+    <div class="bad">做个像 Warp 的块</div>
+    <div class="good">基于 OSC 133 做命令块，块可以折叠、复制输出；不要 Warp 那种自己接管输入框，保留原生 shell 提示符</div>
+  </div>
+
+  <h3>报 bug 时给复现步骤和所在的层</h3>
+  <div class="pair">
+    <div class="bad">显示有问题</div>
+    <div class="good">打开 Claude Code 后把窗口从宽拖到窄，底部输入框重复画了两次（截图附上）。猜测是 resize 时 alt screen 被 reflow 了</div>
+  </div>
+
+  <h3>其他几条</h3>
+  <ul>
+    <li><b>要求先测量再优化：</b>"先 profile 找到瓶颈，给数据，再改。"不然我可能优化错地方。</li>
+    <li><b>要求区分事实和推断：</b>涉及第三方库现状时，加一句"查一手来源，标注哪些是推断"。你这次就是这么问的，效果很好。</li>
+    <li><b>说清楚哪些不做：</b>"第一版不做分屏、不做配置界面"，可以省掉大量猜测。</li>
+    <li><b>给我测试手段：</b>终端最可靠的测试是<b>录下 PTY 输出 → 回放到网格 → 和快照比对</b>，可以要求每个 bug 修复都附一个这样的回放用例。现成的测试套件还有 vttest、esctest。</li>
+    <li><b>视觉问题直接截图：</b>我能看图，截图比文字描述准得多。</li>
+  </ul>
+
+  <h2 id="decide"><span class="n">09</span>早晚要你拍板的事</h2>
+  <ol class="decide">
+    <li>终端内核：嵌入现成的（alacritty_terminal / libghostty-vt），还是自己写<small>决定兼容性的上限和维护成本</small></li>
+    <li>渲染层：自研 wgpu，复用现成渲染库，还是用各平台原生图形 API<small>决定性能上限和跨平台成本</small></li>
+    <li>UI：统一自绘，还是每个平台各写原生 UI<small>决定"像不像 Mac 应用"和需要多少人力</small></li>
+    <li>扩展方式：内置功能、脚本/插件、还是对外暴露本地 API 让外部工具调用<small>agent 集成走哪条路，取决于这一项</small></li>
+    <li>第一版范围：tab、分屏、配置文件、主题、命令块，各自要不要做<small>先把非目标写下来</small></li>
+    <li>TERM 默认值和 SSH 策略<small>小决定，但影响每天的使用</small></li>
+  </ol>
+
+  <footer>Kelp · docs/terminal-know-how.html · 2026-10-19</footer>
+</main>
+</body>
+</html>

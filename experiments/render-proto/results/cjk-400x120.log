@@ -1,0 +1,42 @@
+[2026-10-19T12:47:03Z INFO  render_proto::glyph] FontSystem 加载系统字体 863 个, 耗时 10.765583ms
+[2026-10-19T12:47:03Z INFO  render_proto::glyph] 主字体 Menlo-Regular: size=12px advance=7.22 ascent=11.14 descent=2.83 leading=0.00 => cell 7x14 baseline 11
+adapter: Apple M5 (Metal, driver "" )
+scale_factor: 2  font: Menlo 6pt = 12px
+cell: 7x14 px, grid 400x120, 期望 2800x1680 实际 surface 2800x1680
+surface format: Bgra8Unorm, present: Immediate (caps [Fifo, Immediate]), latency 2
+FontSystem 初始化(含系统字体扫描) 19.0 ms
+[2026-10-19T12:47:03Z INFO  render_proto] surface resized -> 1600x1200
+[2026-10-19T12:47:03Z INFO  render_proto] surface resized -> 2800x1680
+首帧: 总 222.52 ms (build 220.66 ms, 其中 shaping 23.43 / raster 141.99 / atlas upload 54.22 ms, 新字形 15000), 启动到首帧 420.3 ms
+cjk {"frame":0,"new_glyphs":15000,"build_ms":220.665,"shape_ms":23.430,"raster_ms":141.986,"atlas_upload_ms":54.220,"upload_kb":2143.9,"cpu_total_ms":222.516,"atlas_used":0.199,"atlas_resets":0}
+cjk {"frame":1,"new_glyphs":0,"build_ms":0.381,"shape_ms":0.000,"raster_ms":0.000,"atlas_upload_ms":0.000,"upload_kb":0.0,"cpu_total_ms":1.537,"atlas_used":0.199,"atlas_resets":0}
+cjk {"frame":2,"new_glyphs":0,"build_ms":0.230,"shape_ms":0.000,"raster_ms":0.000,"atlas_upload_ms":0.000,"upload_kb":0.0,"cpu_total_ms":7.159,"atlas_used":0.199,"atlas_resets":0}
+cjk {"frame":3,"new_glyphs":0,"build_ms":0.190,"shape_ms":0.000,"raster_ms":0.000,"atlas_upload_ms":0.000,"upload_kb":0.0,"cpu_total_ms":5.374,"atlas_used":0.199,"atlas_resets":0}
+cjk {"frame":4,"new_glyphs":0,"build_ms":0.191,"shape_ms":0.000,"raster_ms":0.000,"atlas_upload_ms":0.000,"upload_kb":0.0,"cpu_total_ms":7.446,"atlas_used":0.199,"atlas_resets":0}
+cjk {"frame":5,"new_glyphs":0,"build_ms":0.208,"shape_ms":0.000,"raster_ms":0.000,"atlas_upload_ms":0.000,"upload_kb":0.0,"cpu_total_ms":37.054,"atlas_used":0.199,"atlas_resets":0}
+cjk {"frame":6,"new_glyphs":0,"build_ms":0.192,"shape_ms":0.000,"raster_ms":0.000,"atlas_upload_ms":0.000,"upload_kb":0.0,"cpu_total_ms":0.709,"atlas_used":0.199,"atlas_resets":0}
+cjk {"frame":7,"new_glyphs":0,"build_ms":0.192,"shape_ms":0.000,"raster_ms":0.000,"atlas_upload_ms":0.000,"upload_kb":0.0,"cpu_total_ms":6.413,"atlas_used":0.199,"atlas_resets":0}
+cjk {"frame":8,"new_glyphs":0,"build_ms":0.213,"shape_ms":0.000,"raster_ms":0.000,"atlas_upload_ms":0.000,"upload_kb":0.0,"cpu_total_ms":5.167,"atlas_used":0.199,"atlas_resets":0}
+cjk {"frame":9,"new_glyphs":0,"build_ms":0.194,"shape_ms":0.000,"raster_ms":0.000,"atlas_upload_ms":0.000,"upload_kb":0.0,"cpu_total_ms":8.214,"atlas_used":0.199,"atlas_resets":0}
+cjk {"frame":10,"new_glyphs":0,"build_ms":0.229,"shape_ms":0.000,"raster_ms":0.000,"atlas_upload_ms":0.000,"upload_kb":0.0,"cpu_total_ms":2.388,"atlas_used":0.199,"atlas_resets":0}
+cjk {"frame":11,"new_glyphs":0,"build_ms":0.200,"shape_ms":0.000,"raster_ms":0.000,"atlas_upload_ms":0.000,"upload_kb":0.0,"cpu_total_ms":8.473,"atlas_used":0.199,"atlas_resets":0}
+== cjk-400x120 400x120 mode=cjk damage=true present=Immediate (caps [Fifo, Immediate]) | FPS 170.6 | frame p50 4.974 p99 27.069 ms | build p50 0.260 p99 1.705 | upload p50 0.548 | acquire p50 3.651 p99 20.949 | submit+present p50 0.142 p99 0.501 | gpu_wait p50 0.000
+RESULT {"tag":"cjk-400x120","cmd":"bench","mode":"cjk","cols":400,"rows":120,"cell":[7,14],"surface":[2800,1680],"scale":2,"damage":true,"present":"Immediate","latency":2,"gpu_sync":false,"frames":294,"skipped":0,"skip_reasons":"{}","fps":170.6,"frame_ms":{"avg":5.8627,"p50":4.9745,"p99":27.0690,"max":46.5982},"content_ms":{"avg":0.0503,"p50":0.0363,"p99":0.1622,"max":1.1371},"build_ms":{"avg":0.5029,"p50":0.2603,"p99":1.7048,"max":4.7985},"upload_ms":{"avg":0.6878,"p50":0.5477,"p99":1.6569,"max":7.3244},"acquire_ms":{"avg":7.8377,"p50":3.6512,"p99":20.9487,"max":1073.1973},"submit_present_ms":{"avg":0.1710,"p50":0.1425,"p99":0.5015,"max":0.8574},"gpu_wait_ms":{"avg":0.0000,"p50":0.0000,"p99":0.0000,"max":0.0000},"cpu_render_ms":{"avg":9.2000,"p50":4.8376,"p99":26.9687,"max":1074.8502},"upload_mb_per_frame":3.072,"rows_rebuilt_per_frame":120.0,"instances":96000,"cached_glyphs":15000,"color_glyphs":0,"atlas_used":0.199,"atlas_resets":0,"glyph_misses":15000,"shape_ms_total":23.43,"raster_ms_total":141.99,"atlas_upload_ms_total":54.22,"first_frame_ms":222.52,"fallback":"HiraginoSansGB-W3:15000","adapter":"Apple M5 (Metal, driver '' )"}
+        3.47 real         0.64 user         0.39 sys
+           164954112  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               73461  page reclaims
+                 430  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+               12171  involuntary context switches
+          7479005608  instructions retired
+          3585332978  cycles elapsed
+           287048712  peak memory footprint

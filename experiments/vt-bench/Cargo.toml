@@ -1,0 +1,24 @@
+[package]
+name = "vt-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone project: not part of the kelp root workspace.
+[workspace]
+
+[features]
+default = []
+# Link libghostty-vt (static). Requires GHOSTTY_VT_LIB_DIR pointing at the dir with libghostty-vt.a
+ghostty = []
+
+[dependencies]
+alacritty_terminal = { version = "0.26.0", default-features = false }
+vt100 = "0.16"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+debug = false
+panic = "abort"

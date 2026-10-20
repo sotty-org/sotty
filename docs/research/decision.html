@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kelp 技术选型</title>
+<style>
+:root {
+  --bg: #f7f6f3; --surface: #ffffff; --ink: #1d1d22; --muted: #6b6a72; --line: #e3e1dc;
+  --brand: #2f7d6d; --brand-soft: #e3f1ed; --warn: #a3561c; --warn-soft: #f8ebdf;
+  --code-bg: #f1efea; --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #17171b; --surface: #1f1f24; --ink: #e9e8ee; --muted: #9a99a3; --line: #33323a;
+    --brand: #6cc4b0; --brand-soft: #1d3530; --warn: #e3a06a; --warn-soft: #3a2a1d; --code-bg: #2a2a31;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #17171b; --surface: #1f1f24; --ink: #e9e8ee; --muted: #9a99a3; --line: #33323a;
+  --brand: #6cc4b0; --brand-soft: #1d3530; --warn: #e3a06a; --warn-soft: #3a2a1d; --code-bg: #2a2a31;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.65 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif; }
+main { max-width: 880px; margin: 0 auto; padding: 40px 16px 80px; }
+h1 { font-size: 28px; margin: 0 0 6px; letter-spacing: -0.01em; }
+.lede { color: var(--muted); margin: 0 0 24px; }
+h2 { font-size: 19px; margin: 40px 0 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+h3 { font-size: 15px; margin: 20px 0 6px; }
+code { font-family: var(--mono); font-size: 0.88em; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+p, li { max-width: 74ch; }
+ul, ol { padding-left: 20px; margin: 6px 0; }
+li { margin: 4px 0; }
+a { color: var(--brand); }
+.verdict { background: var(--brand-soft); border: 1px solid var(--brand); border-radius: 10px; padding: 16px 18px; margin: 8px 0 12px; }
+.verdict h2 { border: 0; margin: 0 0 8px; padding: 0; font-size: 17px; }
+.verdict ol { margin: 0; }
+.table-wrap { overflow-x: auto; margin: 10px 0; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; color: var(--muted); font-size: 12.5px; background: var(--code-bg); }
+tr:last-child td { border-bottom: none; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--mono); font-size: 13px; }
+td:first-child { white-space: nowrap; }
+.best { color: var(--brand); font-weight: 600; }
+.lose { color: var(--warn); }
+.note { color: var(--muted); font-size: 13px; margin: 4px 0 0; }
+.trap { background: var(--warn-soft); border-left: 3px solid var(--warn); padding: 10px 14px; border-radius: 0 8px 8px 0; margin: 12px 0; font-size: 14px; }
+.trap b { color: var(--warn); }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; margin: 12px 0; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.card h4 { margin: 0 0 4px; font-size: 14px; }
+.card p, .card ul { margin: 0; font-size: 13.5px; color: var(--muted); }
+.card.pick { border-color: var(--brand); }
+.card.pick h4 { color: var(--brand); }
+.tag { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 0 6px; border-radius: 4px; margin-left: 6px; vertical-align: 1px; background: var(--code-bg); color: var(--muted); }
+.card.pick .tag { background: var(--brand); color: var(--surface); }
+.decide { list-style: none; padding: 0; counter-reset: d; }
+.decide li { counter-increment: d; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px 10px 46px; position: relative; margin: 8px 0; max-width: none; }
+.decide li::before { content: counter(d); position: absolute; left: 14px; top: 10px; font-family: var(--mono); color: var(--brand); font-weight: 600; }
+.decide small { display: block; color: var(--muted); margin-top: 2px; }
+.files { font-size: 13.5px; }
+footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
+@media (max-width: 600px) { h1 { font-size: 24px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Kelp 技术选型</h1>
+  <p class="lede">两份调研加两组实测（Apple M5 · macOS 27）之后的结论。所有数字都来自本机实际运行；第三方现状来自 2026-10-19 查到的一手资料。</p>
+
+  <div class="verdict">
+    <h2>推荐方案</h2>
+    <ol>
+      <li><b>Rust 宿主 + 自研 wgpu 渲染器。</b>原型证明性能余量很大：5K 整屏最坏情况一帧 1.8 ms，只用掉 120Hz 帧预算的约 20%。</li>
+      <li><b>终端内核默认用 libghostty-vt</b>，放在一层 <code>TerminalCore</code> 抽象后面，钉死 Ghostty 的 commit。<b>alacritty_terminal 不做成完整的第二套后端，只用作测试参照</b>：同一份输入喂给两个内核，比对屏幕是否一致。</li>
+      <li><b>macOS 上字体用 CoreText</b>（选字体、回退、光栅化），其他平台用 cosmic-text。这是原型里唯一真正卡住的地方。</li>
+      <li><b>Agent 集成从内核层开始设计</b>：实现 OSC 7501（agent 状态协议）、本地 socket 加 <code>kelp</code> 命令行工具、按进程树识别会话。</li>
+    </ol>
+  </div>
+
+  <h2>为什么内核选 libghostty-vt</h2>
+  <p>吞吐决定不了选型：两个内核都远超真实 PTY 的产出速度。真正拉开差距的是下面三点，而这三点都和 "AI 终端" 的定位直接相关：</p>
+  <div class="table-wrap"><table>
+    <tr><th></th><th>libghostty-vt</th><th>alacritty_terminal</th><th>对 Kelp 意味着什么</th></tr>
+    <tr><td>内存（1 万行 × 200 列）</td><td class="best">约 20 MiB</td><td>约 51 MiB</td><td>多个 agent、多个 tab、长会话，内存差距会成倍放大</td></tr>
+    <tr><td>OSC 7501</td><td class="best">已实现</td><td class="lose">没有</td><td>Claude Code 2.1.295 起原生发送 agent 状态，Codex 也在跟进</td></tr>
+    <tr><td>Kitty 键盘协议</td><td class="best">含编码器</td><td>只跟踪模式，编码要自己写</td><td>agent 里 Shift+Enter 换行依赖它</td></tr>
+    <tr><td>快照 / 导出 / 搜索</td><td class="best">自带</td><td>没有</td><td>会话持久化、把会话转成文本给 LLM 看、跨会话搜索</td></tr>
+    <tr><td>Kitty 图片协议</td><td class="best">支持</td><td class="lose">不支持</td><td>以后在终端里内嵌图片和富内容</td></tr>
+    <tr><td>API 稳定性</td><td class="lose">没打版本，官方明说会改</td><td class="best">成熟</td><td>要钉 commit，FFI 集中放在一个 crate</td></tr>
+    <tr><td>构建</td><td class="lose">需要 Zig 0.16；本机代理下要预下载依赖</td><td class="best">纯 Rust</td><td>预编译静态库并缓存，开发时不必每次重编</td></tr>
+  </table></div>
+  <p class="note">两份子报告在这里有分歧：调研报告推荐直接用 libghostty-vt；实测报告从风险角度建议先用 alacritty。我站调研这边，因为 libghostty-vt 的风险都能工程化处理（钉版本、预编译、抽象隔离），而 alacritty 缺的东西都要 Kelp 自己补，正好落在 agent 集成这条核心路径上。</p>
+
+  <h3>吞吐实测（MB/s，200×50，15 次取中位数）</h3>
+  <div class="table-wrap"><table>
+    <tr><th>负载</th><th class="num">alacritty</th><th class="num">ghostty（按行限制）</th><th class="num">ghostty（按字节限制）</th><th class="num">vt100</th></tr>
+    <tr><td>纯 ASCII</td><td class="num">264</td><td class="num">1018</td><td class="num best">1399</td><td class="num">217</td></tr>
+    <tr><td>大量颜色</td><td class="num best">249</td><td class="num">184</td><td class="num">—</td><td class="num">206</td></tr>
+    <tr><td>中文 + emoji</td><td class="num">196</td><td class="num best">344</td><td class="num">—</td><td class="num">178</td></tr>
+    <tr><td>TUI 重绘</td><td class="num">229</td><td class="num best">360</td><td class="num">—</td><td class="num">198</td></tr>
+    <tr><td>高速滚动</td><td class="num">167</td><td class="num lose">96</td><td class="num best">240</td><td class="num lose">28</td></tr>
+  </table></div>
+  <p class="note">"—" 表示该配置下没有单独测这项。四种配置跑完后的最终屏幕逐行一致，所以比的是同一份工作。机器有后台负载，比值误差约 ±10–15%。</p>
+  <div class="trap"><b>接入时的两个坑：</b>libghostty-vt 的 scrollback 必须按字节限制（按行数限制的代码路径很慢）；它默认的字节上限只有 10 KB，几乎等于没有 scrollback，必须自己设置。</div>
+
+  <h2>渲染原型：管线可用，字体要换</h2>
+  <div class="table-wrap"><table>
+    <tr><th>场景</th><th>结果</th></tr>
+    <tr><td>整屏每帧全变（最坏情况）</td><td>CPU 构建实例数据：200×50 用 0.07 ms，400×120 用 0.1–0.3 ms，p99 低于 1 ms</td></tr>
+    <tr><td>5K 离屏，400×120</td><td>CPU + GPU 一帧 1.8 ms（p99 2.8 ms），约 525 帧/秒</td></tr>
+    <tr><td>窗口模式</td><td>开 vsync 稳定 120 FPS；关 vsync 时瓶颈是 macOS 合成器，不在渲染器</td></tr>
+    <tr><td>只有一行变化（打字）</td><td>构建 6–7 µs，每帧上传 13–26 KB</td></tr>
+    <tr><td>第一次遇到新汉字</td><td>每个约 15–17 µs；一屏 5000 个新字要 86 ms，<b>需要异步光栅化</b></td></tr>
+    <tr><td>内存</td><td>常驻约 100–170 MB</td></tr>
+  </table></div>
+  <ul>
+    <li><b>字体是最大的坑。</b>macOS 27 的苹方用了 Apple 新的字形格式，跨平台的光栅化库（swash）画出来是空白；cosmic-text 的字体回退又要求字重完全一致，结果汉字混进了日文字形和宋体。原型临时改用冬青黑体才正常。正式版在 macOS 上用 CoreText，才能用上苹方，观感也和系统一致。</li>
+    <li>截图检查：ASCII、256 色和真彩色、粗体斜体、中文、emoji 都正常，宽字符逐列对齐。截图在 <code>experiments/render-proto/screenshot-window.png</code>。</li>
+    <li>原生 Metal 后端暂时不需要：wgpu 的余量足够。渲染器接口留好位置，等测出输入延迟不达标再加。</li>
+  </ul>
+
+  <h2>Agent 集成对内核的要求</h2>
+  <div class="cards">
+    <div class="card"><h4>OSC 7501 状态协议</h4><p>状态分为空闲、工作中、等待确认、完成、出错。Claude Code 会先探测终端支不支持，Kelp 必须正确回答 <code>OSC 7501;?</code>，否则它不会发。</p></div>
+    <div class="card"><h4>本地 socket + <code>kelp</code> CLI</h4><p>Hook 进程没法直接写到终端，只能通过它回传。CLI 要独立于 GUI，启动要快。Codex 的 hook 需要用户信任，所以脚本要尽量薄。</p></div>
+    <div class="card"><h4>进程树识别</h4><p>PTY 前台进程 → agent 进程号 → 会话 id。不需要安装任何东西就能工作，是兜底手段。</p></div>
+    <div class="card"><h4>不能指望的信号</h4><p>两个 CLI 的通知和进度条只发给白名单里的终端，Kelp 不在名单里。</p></div>
+  </div>
+  <p>此外渲染层必须支持同步输出（DEC 2026）、Kitty 键盘协议、bracketed paste、焦点上报（1004）、OSC 8 / 52 / 10 / 11，并正确回答这些能力的查询。完整清单见 agent 接入报告第 6 节。</p>
+
+  <h2>还没验证的东西</h2>
+  <ul>
+    <li><b>输入延迟</b>：按键到画面的时间，需要 Typometer 这类工具，还要装 Ghostty 和 Alacritty 作为对照。</li>
+    <li><b>真实会话回放</b>：录下 Claude Code / Codex 的真实输出再回放压测。这是最接近实际使用的基准。</li>
+    <li><b>Claude Code 实际发出的 OSC 7501 报文</b>：目前只有文档描述，还没抓到真实报文。</li>
+    <li>多显示器之间切换缩放比例、PTY 线程和渲染线程之间的锁竞争。</li>
+  </ul>
+
+  <h2>需要你拍板</h2>
+  <ol class="decide">
+    <li>内核默认用 libghostty-vt，alacritty 只当测试参照<small>我的推荐。另一个选择是先用 alacritty，以后再换，起步风险更低，但 agent 相关能力要自己补</small></li>
+    <li>UI 统一自绘（winit），还是每个平台写原生 UI<small>统一自绘最符合跨平台目标，也是我的推荐；代价是 tab、菜单、设置页都要自己画，Mac 原生感会弱一些</small></li>
+    <li>第一版范围<small>我的建议：一个窗口、多 tab、能跑 shell 和 Claude Code、中文输入法正常、OSC 7501 状态显示在 tab 上。不做分屏、配置界面、主题</small></li>
+    <li>要不要装 Ghostty 和 Alacritty 来测输入延迟<small>用 brew 安装，只用来对比</small></li>
+  </ol>
+
+  <h2>下一步（你确认后开始）</h2>
+  <ol>
+    <li><code>kelp-term</code>：定义 <code>TerminalCore</code>，接入 libghostty-vt（钉 commit、预编译缓存、FFI 集中在一个 crate），alacritty 做差分测试参照。</li>
+    <li>做一个 PTY 录制器：正确回答 <code>OSC 7501;?</code>，录下真实的 Claude Code 会话。这一步同时解决"真实报文"和"回放基准"两个未知。</li>
+    <li><code>kelp-render</code>：移植原型的渲染管线，macOS 上换成 CoreText，冷字形改成异步。</li>
+    <li><code>kelp-app</code>：窗口、键盘编码、输入法预编辑、resize、scrollback、复制粘贴。</li>
+  </ol>
+
+  <h2>原始材料</h2>
+  <ul class="files">
+    <li><a href="terminal-landscape.md">terminal-landscape.md</a>：各方案现状与对比</li>
+    <li><a href="agent-cli-integration.md">agent-cli-integration.md</a>：Claude Code / Codex 接入方式与内核设计清单</li>
+    <li><a href="vt-bench.md">vt-bench.md</a>：内核吞吐与内存实测（脚本 <code>experiments/vt-bench/run.sh</code>）</li>
+    <li><a href="render-proto.md">render-proto.md</a>：渲染原型实测（脚本 <code>experiments/render-proto/run.sh</code>）</li>
+  </ul>
+
+  <footer>Kelp · docs/research/decision.html · 2026-10-19</footer>
+</main>
+</body>
+</html>
