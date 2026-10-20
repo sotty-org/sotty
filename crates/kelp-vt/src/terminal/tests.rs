@@ -1053,7 +1053,7 @@ fn transmission_errors_and_quiet() {
     );
     assert_eq!(
         r(&mut t, &apc("a=t,f=32,s=2,v=2,i=1", &[0; 4])),
-        "\x1b_Gi=1;ENODATA: insufficient data\x1b\\"
+        "\x1b_Gi=1;EINVAL: invalid data\x1b\\"
     );
     assert_eq!(
         r(&mut t, &apc("a=t,f=32,s=1,v=1,i=1", &[0; 8])),
@@ -1096,21 +1096,24 @@ fn transmission_errors_and_quiet() {
     );
     assert_eq!(r(&mut t, &apc("a=t,f=32,i=1,q=2", &[0; 4])), "");
     assert_eq!(r(&mut t, &apc("a=t,f=32,s=1,v=1", &[0; 4])), "");
-    // 坏的控制数据、别的 APC：都不 panic、不应答。
+    // 坏的控制数据、不认识的 action、别的 APC：都不 panic、不应答。
     assert_eq!(r(&mut t, "\x1b_Gi=x\x1b\\\x1b_Xjunk\x1b\\\x1b_G\x1b\\"), "");
+    assert_eq!(r(&mut t, "\x1b_Ga=Q,i=1\x1b\\"), "");
 }
 
 #[test]
-fn image_numbers_get_implicit_ids() {
+fn image_numbers_get_lowest_free_ids() {
     let mut t = term();
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=2,q=2", &[0; 4]));
+    // 只给 I 时取最小的空闲 id（和 kitty、libghostty 一样）；只给 i 也没有时才用隐式 id。
     let r = replies(&mut t, &apc("a=t,f=32,s=1,v=1,I=13", &[0; 4]));
-    assert_eq!(r, "\x1b_Gi=2147483647,I=13;OK\x1b\\");
+    assert_eq!(r, "\x1b_Gi=1,I=13;OK\x1b\\");
     let r = replies(&mut t, &apc("a=t,f=32,s=1,v=1,I=13", &[0; 4]));
-    assert_eq!(r, "\x1b_Gi=2147483648,I=13;OK\x1b\\");
+    assert_eq!(r, "\x1b_Gi=3,I=13;OK\x1b\\");
     // 按号码显示取最新的一张。
     assert_eq!(
         replies(&mut t, "\x1b_Ga=p,I=13\x1b\\"),
-        "\x1b_Gi=2147483648,I=13;OK\x1b\\"
+        "\x1b_Gi=3,I=13;OK\x1b\\"
     );
 }
 
@@ -1136,12 +1139,33 @@ fn placements_follow_scrolling_and_get_deleted() {
     // 按光标所在格删。
     replies(&mut t, "\x1b[1;1H\x1b_Ga=d,d=c\x1b\\");
     assert!(snap(&mut t).images.is_empty());
-    // ED 2 清掉屏幕上的摆放；d=I 连图片数据一起删。
-    replies(&mut t, "\x1b_Ga=p,i=1,q=2\x1b\\\x1b[2J");
+    // d=I 连图片数据一起删。
+    replies(&mut t, "\x1b_Ga=p,i=1,q=2\x1b\\");
+    replies(&mut t, "\x1b_Ga=d,d=I,i=1\x1b\\");
+    assert!(snap(&mut t).images.is_empty());
+    assert_eq!(t.st.graphics.image_count(), 0);
+    // ED 2 清掉屏幕上的摆放，再删掉没有摆放的图片；只有虚拟摆放的图片保留。
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=1,q=2", &[0; 4]));
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=2,q=2", &[0; 4]));
+    replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=3,q=2", &[0; 4]));
+    replies(
+        &mut t,
+        "\x1b_Ga=p,i=1,q=2\x1b\\\x1b_Ga=p,U=1,i=3,q=2\x1b\\\x1b[2J",
+    );
     assert!(snap(&mut t).images.is_empty());
     assert_eq!(t.st.graphics.image_count(), 1);
-    replies(&mut t, "\x1b_Ga=d,d=I,i=1\x1b\\");
-    assert_eq!(t.st.graphics.image_count(), 0);
+}
+
+/// 同一个 id 重传替换图片，旧图的摆放按协议一起删掉。
+#[test]
+fn retransmit_drops_placements() {
+    let mut t = term();
+    let tx = apc("a=t,f=32,s=1,v=1,i=1,q=2", &[0; 4]);
+    replies(&mut t, &format!("{tx}\x1b_Ga=p,i=1,q=2\x1b\\"));
+    assert_eq!(snap(&mut t).images.len(), 1);
+    replies(&mut t, &tx);
+    assert!(snap(&mut t).images.is_empty());
+    assert_eq!(t.st.graphics.image_count(), 1);
 }
 
 #[test]

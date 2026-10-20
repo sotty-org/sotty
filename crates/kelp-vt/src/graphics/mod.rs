@@ -57,6 +57,32 @@ pub(crate) struct Placement {
     z: i32,
 }
 
+/// 差分测试用：仓库里的一张图。
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KittyImageInfo {
+    pub id: u32,
+    pub number: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 差分测试用：一次摆放，字段对应 libghostty 的 placement iterator 和 render info。
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KittyPlacementInfo {
+    pub image_id: u32,
+    pub placement_id: u32,
+    pub is_virtual: bool,
+    pub offset_px: (u32, u32),
+    pub src: (u32, u32, u32, u32),
+    pub z: i32,
+    /// 非虚拟摆放在视口里的 (列, 行)；虚拟摆放是 None。
+    pub viewport: Option<(i32, i32)>,
+    pub size_px: (u32, u32),
+    pub grid: (u32, u32),
+}
+
 /// 摆放的几何：画多大、覆盖几格。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Geometry {
@@ -71,29 +97,51 @@ impl Placement {
     }
 }
 
-/// kitty 的规则：给了 c 和 r，宽高是 c×格宽、r×格高；只给一个，另一边按 `src` 的宽高比推出；
-/// 都没给就是 `src` 的原始尺寸。覆盖的格数算上 X/Y 偏移、向上取整。
+/// X/Y 偏移最多到格子尺寸减 1（kitty 和 libghostty 都这样夹）。
+pub(crate) fn clamp_offset(offset: (u16, u16), cell_px: (u16, u16)) -> (u16, u16) {
+    (
+        offset.0.min(cell_px.0.saturating_sub(1)),
+        offset.1.min(cell_px.1.saturating_sub(1)),
+    )
+}
+
+/// kitty 的规则（和 libghostty 逐项对过）：
+/// - 都没给：`src` 的原始尺寸；
+/// - 给了 c 和 r：画在 c×r 格里，图从偏移处开始，所以宽高是 c×格宽 − X、r×格高 − Y，覆盖的格数就是 c、r；
+/// - 只给一个：这一边同上，另一边按 `src` 的宽高比推出（四舍五入）。
+///
+/// 后两种以外，覆盖的格数是偏移加尺寸除以格子尺寸、向上取整。
 fn geometry(req: (u32, u32), src: PixelRect, offset: (u16, u16), cell_px: (u16, u16)) -> Geometry {
     let (cw, ch) = (cell_px.0.max(1) as u64, cell_px.1.max(1) as u64);
-    let (sw, sh) = (src.width.max(1) as u64, src.height.max(1) as u64);
+    let (sw, sh) = (src.width as u64, src.height as u64);
+    let (ox, oy) = clamp_offset(offset, cell_px);
+    let (ox, oy) = (ox as u64, oy as u64);
+    let scale = |v: u64, num: u64, den: u64| (v * num + den / 2).checked_div(den).unwrap_or(0);
     let (w, h) = match req {
         (0, 0) => (sw, sh),
         (c, 0) => {
-            let w = c as u64 * cw;
-            (w, (w * sh).div_ceil(sw))
+            let w = (c as u64 * cw).saturating_sub(ox);
+            (w, scale(w, sh, sw))
         }
         (0, r) => {
-            let h = r as u64 * ch;
-            ((h * sw).div_ceil(sh), h)
+            let h = (r as u64 * ch).saturating_sub(oy);
+            (scale(h, sw, sh), h)
         }
-        (c, r) => (c as u64 * cw, r as u64 * ch),
+        (c, r) => (
+            (c as u64 * cw).saturating_sub(ox),
+            (r as u64 * ch).saturating_sub(oy),
+        ),
     };
-    let clamp16 = |v: u64| v.clamp(1, u16::MAX as u64) as u16;
+    let clamp16 = |v: u64| v.min(u16::MAX as u64) as u16;
     let clamp32 = |v: u64| v.min(u32::MAX as u64) as u32;
+    let (cols, rows) = match req {
+        (c, r) if c > 0 && r > 0 => (c as u64, r as u64),
+        _ => ((ox + w).div_ceil(cw), (oy + h).div_ceil(ch)),
+    };
     Geometry {
         size_px: (clamp32(w), clamp32(h)),
-        cols: clamp16((offset.0 as u64 + w).div_ceil(cw)),
-        rows: clamp16((offset.1 as u64 + h).div_ceil(ch)),
+        cols: clamp16(cols),
+        rows: clamp16(rows),
     }
 }
 
@@ -245,10 +293,12 @@ impl Graphics {
                 Outcome::default()
             }
             // 动画（f、a、c）还不支持。
-            _ => Outcome {
+            b'f' | b'a' | b'c' => Outcome {
                 reply: reply(&cmd, cmd.image_id, "EINVAL: unsupported action"),
                 ..Default::default()
             },
+            // 不认识的 action 和 libghostty 一样当作格式错误，不应答。
+            _ => Outcome::default(),
         }
     }
 
@@ -328,6 +378,7 @@ impl Graphics {
             };
         }
         let kitty_id = match cmd.image_id {
+            0 if cmd.image_number != 0 => self.lowest_free_id(),
             0 => self.implicit_id(),
             id => id,
         };
@@ -400,10 +451,8 @@ impl Graphics {
         }
         let (width, height) = match expected {
             Some(n) => {
-                if bytes.len() < n {
-                    return Err("ENODATA: insufficient data");
-                }
-                if bytes.len() > n {
+                // ENODATA 只用于动画帧（还不支持）；整张图长度不对一律 EINVAL，和 libghostty 一样。
+                if bytes.len() != n {
                     return Err("EINVAL: invalid data");
                 }
                 (cmd.width, cmd.height)
@@ -425,6 +474,13 @@ impl Graphics {
         })
     }
 
+    /// 只给了 I（image number）时分配的 id：最小的空闲 id，和 kitty、libghostty 一样。
+    fn lowest_free_id(&self) -> u32 {
+        (1..=u32::MAX)
+            .find(|id| !self.images.iter().any(|s| s.kitty_id == *id))
+            .unwrap_or(1)
+    }
+
     fn implicit_id(&mut self) -> u32 {
         loop {
             let id = self.next_implicit_id;
@@ -435,13 +491,14 @@ impl Graphics {
         }
     }
 
-    /// 保存图片。同一个 kitty id 再次传输时替换旧图（换新的 ImageId），旧图的摆放保留、改用新图。
+    /// 保存图片。同一个 kitty id 再次传输时替换旧图（换新的 ImageId），按协议旧图的摆放一起删掉。
     fn store(&mut self, kitty_id: u32, number: u32, data: ImageData) {
         let size = data.data.len();
         self.clock += 1;
         if let Some(old) = self.images.iter().position(|s| s.kitty_id == kitty_id) {
             let old = self.images.remove(old);
             self.total_bytes -= old.data.data.len();
+            self.placements.retain(|p| p.kitty_id != kitty_id);
         }
         self.evict(size);
         self.total_bytes += size;
@@ -666,6 +723,24 @@ impl Graphics {
         }
     }
 
+    /// 删掉没有任何摆放（包括虚拟摆放）的图片：ED 2 清屏之后调用，和 libghostty 一样。
+    pub(crate) fn delete_unused_images(&mut self) {
+        let before = self.images.len();
+        let placements = &self.placements;
+        let mut freed = 0;
+        self.images.retain(|s| {
+            let used = placements.iter().any(|p| p.kitty_id == s.kitty_id);
+            if !used {
+                freed += s.data.data.len();
+            }
+            used
+        });
+        self.total_bytes -= freed;
+        if self.images.len() != before {
+            self.touch();
+        }
+    }
+
     /// 锚点所在行已经被修剪掉的摆放删掉。
     pub(crate) fn prune(&mut self, alt: bool, first_stable: u64) {
         let before = self.placements.len();
@@ -717,7 +792,7 @@ impl Graphics {
                 image: img.data.clone(),
                 row: row as i32,
                 col: p.col as i32,
-                offset_px: p.offset_px,
+                offset_px: clamp_offset(p.offset_px, cell_px),
                 size_px: g.size_px,
                 cols: g.cols,
                 rows: g.rows,
@@ -749,6 +824,53 @@ impl Graphics {
         !self.placements.is_empty()
     }
 
+    /// 差分测试用：仓库里的全部图片，按 id 排序。
+    pub(crate) fn image_infos(&self) -> Vec<KittyImageInfo> {
+        let mut out: Vec<_> = self
+            .images
+            .iter()
+            .map(|s| KittyImageInfo {
+                id: s.kitty_id,
+                number: s.number,
+                width: s.data.width,
+                height: s.data.height,
+            })
+            .collect();
+        out.sort_by_key(|i| i.id);
+        out
+    }
+
+    /// 差分测试用：`alt` 屏幕上的全部摆放（包括虚拟的、不在视口里的），`top` 是视口第 0 行的稳定编号。
+    pub(crate) fn placement_infos(
+        &self,
+        alt: bool,
+        top: u64,
+        cell_px: (u16, u16),
+    ) -> Vec<KittyPlacementInfo> {
+        let mut out: Vec<_> = self
+            .placements
+            .iter()
+            .filter(|p| p.alt == alt)
+            .map(|p| {
+                let g = p.geometry(cell_px);
+                KittyPlacementInfo {
+                    image_id: p.kitty_id,
+                    placement_id: p.placement_id,
+                    is_virtual: p.virtual_placement,
+                    offset_px: (p.offset_px.0 as u32, p.offset_px.1 as u32),
+                    src: (p.src.x, p.src.y, p.src.width, p.src.height),
+                    z: p.z,
+                    viewport: (!p.virtual_placement)
+                        .then(|| (p.col as i32, (p.anchor_row as i64 - top as i64) as i32)),
+                    size_px: g.size_px,
+                    grid: (g.cols as u32, g.rows as u32),
+                }
+            })
+            .collect();
+        out.sort_by_key(|p| (p.image_id, p.placement_id, p.viewport));
+        out
+    }
+
     #[cfg(test)]
     pub(crate) fn image_count(&self) -> usize {
         self.images.len()
@@ -757,5 +879,40 @@ impl Graphics {
     #[cfg(test)]
     pub(crate) fn placement_count(&self) -> usize {
         self.placements.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_follows_kitty_rules() {
+        let src = PixelRect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 20,
+        };
+        let g = |req, offset| geometry(req, src, offset, (8, 16));
+        let geo = |w, h, cols, rows| Geometry {
+            size_px: (w, h),
+            cols,
+            rows,
+        };
+        // 原始尺寸；偏移算进覆盖格数。
+        assert_eq!(g((0, 0), (0, 0)), geo(10, 20, 2, 2));
+        assert_eq!(g((0, 0), (7, 15)), geo(10, 20, 3, 3));
+        // c、r 都给：减去偏移，格数就是 c、r。
+        assert_eq!(g((3, 2), (0, 0)), geo(24, 32, 3, 2));
+        assert_eq!(g((3, 2), (3, 5)), geo(21, 27, 3, 2));
+        // 只给 r：高是 r×格高 − Y，宽按比例四舍五入（43×10/20 = 21.5 → 22）。
+        assert_eq!(g((0, 3), (3, 5)), geo(22, 43, 4, 3));
+        // 只给 c：宽是 c×格宽 − X，高按比例。
+        assert_eq!(g((2, 0), (0, 0)), geo(16, 32, 2, 2));
+        // 偏移超过格子尺寸时夹到格子尺寸减 1。
+        assert_eq!(g((3, 2), (100, 100)), geo(17, 17, 3, 2));
+        // 格子尺寸为 0 也不 panic。
+        let _ = geometry((3, 2), src, (5, 5), (0, 0));
     }
 }

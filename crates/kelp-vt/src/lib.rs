@@ -20,4 +20,6 @@ mod modes;
 mod storage;
 mod terminal;
 
+#[doc(hidden)]
+pub use graphics::{KittyImageInfo, KittyPlacementInfo};
 pub use terminal::Terminal;

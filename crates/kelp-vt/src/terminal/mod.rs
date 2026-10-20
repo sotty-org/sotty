@@ -222,6 +222,22 @@ impl Terminal {
     pub fn cursor_visible(&self) -> bool {
         self.st.modes.get(Mode::CursorVisible)
     }
+
+    /// kitty graphics 的图片仓库，差分测试用。
+    #[doc(hidden)]
+    pub fn kitty_images(&self) -> Vec<crate::KittyImageInfo> {
+        self.st.graphics.image_infos()
+    }
+
+    /// 当前屏幕上的 kitty 摆放（不含 Unicode placeholder 换算出的），差分测试用。视口按没有滚动算。
+    #[doc(hidden)]
+    pub fn kitty_placements(&self) -> Vec<crate::KittyPlacementInfo> {
+        let pages = &self.st.screen().pages;
+        let top = pages.first_stable() + pages.history() as u64;
+        self.st
+            .graphics
+            .placement_infos(self.st.alt_active, top, self.st.cell_px)
+    }
 }
 
 impl Terminal {

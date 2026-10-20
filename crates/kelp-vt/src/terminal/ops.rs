@@ -578,11 +578,13 @@ impl State {
                     self.clear_screen_row(row, cols, blank);
                 }
                 self.screen_mut().cursor.pending_wrap = false;
-                // 清屏连同屏幕上的图片摆放一起清掉（推进 scrollback 的那部分保留）。
+                // 清屏连同屏幕上的图片摆放一起清掉（推进 scrollback 的那部分保留），
+                // 再删掉没有摆放的图片。
                 let top = self.active_stable(0);
                 let (alt, cell_px) = (self.alt_active, self.cell_px);
                 self.graphics
                     .clear_rows(alt, top, top + rows as u64, cell_px);
+                self.graphics.delete_unused_images();
             }
             Erase::Scrollback => {
                 let (alt, cell_px) = (self.alt_active, self.cell_px);

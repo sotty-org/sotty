@@ -20,6 +20,8 @@ kelp-vt = { path = "../kelp-vt" }
 kelp-core = { path = "../kelp-core" }
 # 录制语料（.kelprec）的读取。
 kelp-rec = { path = "../kelp-rec" }
+# kitty graphics 差分测试：生成测试用的 PNG，以及给 libghostty 的 PNG 解码回调。
+miniz_oxide = "0.8.9"
 
 [build-dependencies]
 bindgen = { version = "0.72", optional = true }

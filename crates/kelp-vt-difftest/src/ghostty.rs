@@ -32,6 +32,23 @@ pub enum Scrollback {
 
 pub struct Ghostty {
     t: GhosttyTerminal,
+    /// 写回 PTY 的应答，由 WRITE_PTY 回调追加。回调拿到的是 Vec 本身的地址，
+    /// 所以要放在 Box 里，`Ghostty` 移动后这个地址也不变。
+    #[allow(clippy::box_collection)]
+    replies: Box<Vec<u8>>,
+}
+
+unsafe extern "C" fn on_write_pty(
+    _t: GhosttyTerminal,
+    userdata: *mut c_void,
+    data: *const u8,
+    len: usize,
+) {
+    // SAFETY: userdata 是 `Ghostty::replies` 的地址，终端活着时它一直有效；data/len 由库保证。
+    unsafe {
+        let out = &mut *(userdata as *mut Vec<u8>);
+        out.extend_from_slice(std::slice::from_raw_parts(data, len));
+    }
 }
 
 fn check(rc: GhosttyResult, what: &str) {
@@ -62,7 +79,190 @@ impl Ghostty {
                 }
             }
         }
-        Self { t }
+        let mut replies = Box::new(Vec::new());
+        // SAFETY: userdata 指向的 Vec 和终端同生共死（见 Drop 的顺序）；回调签名和头文件一致。
+        unsafe {
+            check(
+                ghostty_terminal_set(
+                    t,
+                    GHOSTTY_TERMINAL_OPT_USERDATA,
+                    &mut *replies as *mut Vec<u8> as *const c_void,
+                ),
+                "ghostty_terminal_set",
+            );
+            let cb: GhosttyTerminalWritePtyFn = Some(on_write_pty);
+            check(
+                ghostty_terminal_set(
+                    t,
+                    GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+                    cb.map_or(ptr::null(), |f| f as *const c_void),
+                ),
+                "ghostty_terminal_set",
+            );
+        }
+        Self { t, replies }
+    }
+
+    /// 取走到目前为止写回 PTY 的应答。
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut *self.replies)
+    }
+
+    /// 改尺寸，同时给出格子的像素尺寸（kitty graphics 按它算摆放占几格）。
+    pub fn resize_px(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
+        // SAFETY: 句柄有效。
+        unsafe {
+            check(
+                ghostty_terminal_resize(self.t, cols, rows, cell_w, cell_h),
+                "ghostty_terminal_resize",
+            )
+        }
+    }
+
+    /// 设置 kitty 图片仓库的字节上限（0 关闭 kitty graphics）。
+    pub fn set_kitty_storage_limit(&mut self, bytes: u64) {
+        // SAFETY: 输入类型是 uint64_t*。
+        unsafe {
+            check(
+                ghostty_terminal_set(
+                    self.t,
+                    GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                    &bytes as *const u64 as *const c_void,
+                ),
+                "ghostty_terminal_set",
+            )
+        }
+    }
+
+    fn kitty(&self) -> GhosttyKittyGraphics {
+        // SAFETY: 输出类型是 GhosttyKittyGraphics*。
+        unsafe { self.get::<GhosttyKittyGraphics>(GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS) }
+    }
+
+    /// 当前屏幕的仓库里 `ids` 中存在的图片，按 id 排序。libghostty 没有遍历图片的接口，只能按 id 查。
+    pub fn kitty_images(&self, ids: impl IntoIterator<Item = u32>) -> Vec<kelp_vt::KittyImageInfo> {
+        let g = self.kitty();
+        let mut ids: Vec<u32> = ids.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .filter_map(|id| {
+                // SAFETY: g 在下一次修改终端之前有效；每一项的输出类型是 uint32_t*。
+                unsafe {
+                    let img = ghostty_kitty_graphics_image(g, id);
+                    if img.is_null() {
+                        return None;
+                    }
+                    let get = |data| {
+                        let mut v = 0u32;
+                        check(
+                            ghostty_kitty_graphics_image_get(
+                                img,
+                                data,
+                                &mut v as *mut u32 as *mut c_void,
+                            ),
+                            "ghostty_kitty_graphics_image_get",
+                        );
+                        v
+                    };
+                    Some(kelp_vt::KittyImageInfo {
+                        id: get(GHOSTTY_KITTY_IMAGE_DATA_ID),
+                        number: get(GHOSTTY_KITTY_IMAGE_DATA_NUMBER),
+                        width: get(GHOSTTY_KITTY_IMAGE_DATA_WIDTH),
+                        height: get(GHOSTTY_KITTY_IMAGE_DATA_HEIGHT),
+                    })
+                }
+            })
+            .collect()
+    }
+
+    /// 当前屏幕上的全部摆放，排序方式和 `kelp_vt::Terminal::kitty_placements` 一样。
+    pub fn kitty_placements(&self) -> Vec<kelp_vt::KittyPlacementInfo> {
+        let g = self.kitty();
+        let mut out = Vec::new();
+        // SAFETY: 迭代器先创建再由仓库填充，用完释放；每一项的输出类型按头文件。
+        unsafe {
+            let mut it: GhosttyKittyGraphicsPlacementIterator = ptr::null_mut();
+            check(
+                ghostty_kitty_graphics_placement_iterator_new(ptr::null(), &mut it),
+                "ghostty_kitty_graphics_placement_iterator_new",
+            );
+            check(
+                ghostty_kitty_graphics_get(
+                    g,
+                    GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR,
+                    &mut it as *mut _ as *mut c_void,
+                ),
+                "ghostty_kitty_graphics_get",
+            );
+            while ghostty_kitty_graphics_placement_next(it) {
+                let u32_of = |data| {
+                    let mut v = 0u32;
+                    check(
+                        ghostty_kitty_graphics_placement_get(
+                            it,
+                            data,
+                            &mut v as *mut u32 as *mut c_void,
+                        ),
+                        "ghostty_kitty_graphics_placement_get",
+                    );
+                    v
+                };
+                let image_id = u32_of(GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID);
+                let placement_id = u32_of(GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID);
+                let offset_px = (
+                    u32_of(GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET),
+                    u32_of(GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET),
+                );
+                let mut is_virtual = false;
+                check(
+                    ghostty_kitty_graphics_placement_get(
+                        it,
+                        GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL,
+                        &mut is_virtual as *mut bool as *mut c_void,
+                    ),
+                    "ghostty_kitty_graphics_placement_get",
+                );
+                let mut z = 0i32;
+                check(
+                    ghostty_kitty_graphics_placement_get(
+                        it,
+                        GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z,
+                        &mut z as *mut i32 as *mut c_void,
+                    ),
+                    "ghostty_kitty_graphics_placement_get",
+                );
+                let img = ghostty_kitty_graphics_image(g, image_id);
+                // SAFETY: 纯整数和 bool 的 C 结构体，全零是合法值。
+                let mut info: GhosttyKittyGraphicsPlacementRenderInfo = std::mem::zeroed();
+                info.size = std::mem::size_of::<GhosttyKittyGraphicsPlacementRenderInfo>();
+                if !img.is_null() {
+                    check(
+                        ghostty_kitty_graphics_placement_render_info(it, img, self.t, &mut info),
+                        "ghostty_kitty_graphics_placement_render_info",
+                    );
+                }
+                out.push(kelp_vt::KittyPlacementInfo {
+                    image_id,
+                    placement_id,
+                    is_virtual,
+                    offset_px,
+                    src: (
+                        info.source_x,
+                        info.source_y,
+                        info.source_width,
+                        info.source_height,
+                    ),
+                    z,
+                    viewport: (!is_virtual).then_some((info.viewport_col, info.viewport_row)),
+                    size_px: (info.pixel_width, info.pixel_height),
+                    grid: (info.grid_cols, info.grid_rows),
+                });
+            }
+            ghostty_kitty_graphics_placement_iterator_free(it);
+        }
+        out.sort_by_key(|p| (p.image_id, p.placement_id, p.viewport));
+        out
     }
 
     /// 读一项 `GHOSTTY_TERMINAL_DATA_*`。
@@ -284,6 +484,47 @@ impl Reference for Ghostty {
             history,
             lines,
         }
+    }
+}
+
+/// 给 libghostty 装上 PNG 解码回调（进程级，装一次即可）。只认测试自己生成的 PNG：
+/// 8 位 RGB/RGBA、不隔行；其余返回 false，libghostty 按解码失败处理。
+pub fn install_png_decoder() {
+    unsafe extern "C" fn decode(
+        _userdata: *mut c_void,
+        allocator: *const GhosttyAllocator,
+        data: *const u8,
+        len: usize,
+        out: *mut GhosttySysImage,
+    ) -> bool {
+        // SAFETY: data/len 由库保证有效；输出缓冲区按头文件要求用传入的 allocator 分配。
+        unsafe {
+            let Some((w, h, rgba)) = crate::png::decode(std::slice::from_raw_parts(data, len))
+            else {
+                return false;
+            };
+            let buf = ghostty_alloc(allocator, rgba.len());
+            if buf.is_null() {
+                return false;
+            }
+            ptr::copy_nonoverlapping(rgba.as_ptr(), buf, rgba.len());
+            (*out).width = w;
+            (*out).height = h;
+            (*out).data = buf;
+            (*out).data_len = rgba.len();
+            true
+        }
+    }
+    let f: GhosttySysDecodePngFn = Some(decode);
+    // SAFETY: 值是函数指针本身，签名和头文件一致。
+    unsafe {
+        check(
+            ghostty_sys_set(
+                GHOSTTY_SYS_OPT_DECODE_PNG,
+                f.map_or(ptr::null(), |f| f as *const c_void),
+            ),
+            "ghostty_sys_set",
+        );
     }
 }
 
