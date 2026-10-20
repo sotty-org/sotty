@@ -3182,32 +3182,34 @@ const MAX_HINTED_FAMILIES: usize = 3;
 
 /// 找不到的字体名像是哪种写错了，None 时不知道。CoreText 认族名、全名和 PostScript 名，
 /// 下面两种写法它都找不到（docs/design/kelp-render.md）：
-/// - 结尾带字号，iTerm2 的写法："Maple Mono NF CN Medium 13"；
-/// - 只写了族名的前面一段："Maple Mono"，装的是 "Maple Mono NF CN"。
+/// - 结尾带字号，iTerm2 的写法："Maple Mono NF CN Medium 13"。去掉数字后是装了的字体才建议
+///   去掉字号：正好是族名，或者是族名后面跟着字重之类的词、又不是更长族名的开头；
+/// - 只写了族名的前面一段："Maple Mono"，装的是 "Maple Mono NF CN"。带字号时拿去掉数字的
+///   名字找。
 ///
 /// 本地化的族名（"苹方-简"）对不上 `installed` 里的英文族名，不提示。
 fn font_hint(name: &str, installed: &[String]) -> Option<String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return None;
-    }
+    let mut name = name.trim();
+    let mut sized = false;
     if let Some((rest, last)) = name.rsplit_once(' ')
         && last.parse::<f64>().is_ok_and(f64::is_finite)
     {
-        return Some(format!(
-            "Font names don't include a size; try \"{}\"",
-            rest.trim_end()
-        ));
+        name = rest.trim_end();
+        sized = true;
+    }
+    if name.is_empty() {
+        return None;
     }
     let mut longer: Vec<&str> = installed
         .iter()
         .map(String::as_str)
-        .filter(|f| {
-            f.get(..name.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(name))
-                && f[name.len()..].starts_with(' ')
-        })
+        .filter(|f| f.len() > name.len() && starts_with_words(f, name))
         .collect();
+    let exact = installed.iter().any(|f| f.eq_ignore_ascii_case(name));
+    let styled = installed.iter().any(|f| starts_with_words(name, f));
+    if sized && (exact || (longer.is_empty() && styled)) {
+        return Some(format!("Font names don't include a size; try \"{name}\""));
+    }
     if longer.is_empty() {
         return None;
     }
@@ -3224,15 +3226,22 @@ fn font_hint(name: &str, installed: &[String]) -> Option<String> {
         n => format!("{} and {n} more", shown.join(", ")),
     };
     Some(format!(
-        "Installed families that start with this name: {list}"
+        "Installed families starting with \"{name}\": {list}"
     ))
+}
+
+/// `text` 是不是 `words` 本身，或者以 `words` 加空格开头，不分大小写（只比 ASCII）。
+fn starts_with_words(text: &str, words: &str) -> bool {
+    text.get(..words.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(words))
+        && (text.len() == words.len() || text[words.len()..].starts_with(' '))
 }
 
 /// 已安装字体的族名，给 [`font_problems`] 猜写错的字体名用。
 fn installed_font_families() -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
-        kelp_platform::font_families()
+        kelp_render::installed_font_families()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -4216,7 +4225,7 @@ mod tests {
                 "Font not found: Maple Mono NF CN Medium 13, using Menlo. \
                  Font names don't include a size; try \"Maple Mono NF CN Medium\"",
                 "Fallback font not found: maple mono, skipped. \
-                 Installed families that start with this name: \"Maple Mono NF\", \"Maple Mono NF CN\"",
+                 Installed families starting with \"maple mono\": \"Maple Mono NF\", \"Maple Mono NF CN\"",
                 "Fallback font not found: 苹方-简, skipped",
             ]
         );
@@ -4238,12 +4247,29 @@ mod tests {
         .to_vec();
         let hint = |name| font_hint(name, &installed);
         let size = |rest| Some(format!("Font names don't include a size; try \"{rest}\""));
+        let starting = |name, list| {
+            Some(format!(
+                "Installed families starting with \"{name}\": {list}"
+            ))
+        };
+        // 带字号：去掉后是族名，或者族名加字重，才建议去掉字号。
         assert_eq!(hint("Menlo 13"), size("Menlo"));
+        assert_eq!(hint("menlo 13"), size("menlo"));
         assert_eq!(
             hint("Maple Mono NF CN Medium 12.5"),
             size("Maple Mono NF CN Medium")
         );
         assert_eq!(hint(" Menlo  13 "), size("Menlo"));
+        // 族名本身装了，哪怕还有更长的族名以它开头。
+        assert_eq!(hint("Maple Mono NF 13"), size("Maple Mono NF"));
+        // 去掉字号后没装：按前缀找；什么也找不到就不提示。
+        assert_eq!(
+            hint("Maple Mono Normal 13"),
+            starting("Maple Mono Normal", "\"Maple Mono Normal NF\"")
+        );
+        assert_eq!(hint("PingFang 13"), starting("PingFang", "\"PingFang SC\""));
+        assert_eq!(hint("Monaco 13"), None);
+        assert_eq!(hint("Maple Mo 13"), None);
         // 只有数字，或者结尾不是数字，都不算带字号。
         assert_eq!(hint("13"), None);
         assert_eq!(hint("Foo inf"), None);
@@ -4251,14 +4277,13 @@ mod tests {
         // 前缀：按词对齐，不分大小写，短的在前，最多列 3 个。
         assert_eq!(
             hint("maple mono nf"),
-            Some("Installed families that start with this name: \"Maple Mono NF CN\"".into())
+            starting("maple mono nf", "\"Maple Mono NF CN\"")
         );
         assert_eq!(
             hint("Maple"),
-            Some(
-                "Installed families that start with this name: \"Maple Mono\", \
-                 \"Maple Mono CN\", \"Maple Mono NF\" and 2 more"
-                    .into()
+            starting(
+                "Maple",
+                "\"Maple Mono\", \"Maple Mono CN\", \"Maple Mono NF\" and 2 more"
             )
         );
         assert_eq!(hint("Maple Mo"), None);
@@ -4267,6 +4292,26 @@ mod tests {
         assert_eq!(hint("SF Mono"), None);
         assert_eq!(hint(""), None);
         assert_eq!(hint("Maple Mono NF CN Medium"), None);
+    }
+
+    /// 接线：提示用的是系统里真实的已安装列表（kelp-render 用 CoreText 列）。列表是空的话，
+    /// 下面两条都不会有提示。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hints_use_the_installed_fonts() {
+        let problems = font_problems(
+            &["Menlo 13".to_owned(), "PingFang".to_owned()],
+            "Menlo 13",
+            installed_font_families,
+        );
+        assert_eq!(
+            problems[0],
+            "Font not found: Menlo 13, using Menlo. Font names don't include a size; try \"Menlo\""
+        );
+        assert!(
+            problems[1].contains("Installed families starting with \"PingFang\": \"PingFang "),
+            "{problems:?}"
+        );
     }
 
     #[test]

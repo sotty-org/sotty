@@ -38,8 +38,3 @@ harness = false
 [[test]]
 name = "macos_dock"
 harness = false
-
-# 列字体要用 NSFontManager，它只能在主线程上用。
-[[test]]
-name = "macos_fonts"
-harness = false
