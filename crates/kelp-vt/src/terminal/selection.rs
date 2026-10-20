@@ -1,5 +1,5 @@
 //! 选区。端点用行的稳定编号记，滚动、scrollback 增长时选区跟着内容走；
-//! 选中的行被修剪掉之后选区作废。
+//! 端点所在的行被修剪掉之后，端点夹到最早一行的行首，选区保留（和 libghostty 一样）。
 
 use kelp_core::{SelectOp, SelectionKind, SelectionSpan, ViewPoint};
 
