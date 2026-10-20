@@ -63,6 +63,8 @@ pub(crate) fn render_config(config: &Config) -> RenderConfig {
             language: None,
             thicken: false,
         },
+        minimum_contrast: config.text.minimum_contrast,
+        bold_is_bright: config.text.bold_is_bright,
         ..Default::default()
     }
 }
@@ -212,7 +214,9 @@ struct WindowState {
     /// tab 太多放不下时整排平移出去的长度（逻辑 pt），滚轮改它。活动 tab 或 tab 数变了
     /// 之后（`tab_revealed` 对不上）先平移到露出活动 tab，见 [`tab_scroll`]。
     tab_scroll: f32,
-    tab_revealed: (usize, usize),
+    tab_revealed: Option<(usize, usize, Chrome)>,
+    /// 设给窗口的最小尺寸（逻辑 pt），只在变了时才调 winit。
+    min_size: (f32, f32),
     /// 当前设在 view 上的原生 tooltip（见 `update_tooltip`），只在变化时才调 AppKit。
     tooltip: Option<&'static str>,
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
@@ -228,8 +232,13 @@ pub struct App {
     config: Config,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
     config_problems: Vec<String>,
-    /// 上次告诉过用户的配置问题。重载后问题没变就不再弹提示。
+    /// 上次告诉过用户的配置和主题问题，按 [`config::problem_keys`] 的口径（去掉结尾说明，
+    /// 不含字体缺失）。重载后问题没变就不再弹提示。
     reported_problems: Vec<String>,
+    /// 上次选主题时的问题（已经算在 `reported_problems` 里）。系统换明暗时只换掉这一部分。
+    theme_problems: Vec<String>,
+    /// 已经提示过缺 Nerd Font。只在用户换了字体族或回退列表之后才会再提示（改字号不算）。
+    nerd_font_noted: bool,
     /// 监视配置和主题文件；起不来时为 None，只能用菜单的 Reload configuration。
     config_watch: Option<(reload::Targets, reload::Watcher)>,
     /// 文件变化的去抖，到点后在 about_to_wait 里重读。
@@ -329,8 +338,10 @@ impl App {
             core_factory,
             font_size: loaded.config.font.size,
             config: loaded.config,
-            reported_problems: loaded.problems.clone(),
+            reported_problems: config::problem_keys(&loaded.problems),
             config_problems: loaded.problems,
+            theme_problems: Vec::new(),
+            nerd_font_noted: false,
             config_watch: None,
             reload_debounce: reload::Debounce::default(),
             window: None,
@@ -393,12 +404,19 @@ impl App {
                 // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
                 && let Err(err) = unsafe { kelp_platform::keep_window_still_on_drag(handle.ns_view) }
             {
-                warn!("tabs may move the window when dragged: {err}");
+                let problem = format!("tabs may move the window when dragged: {err}");
+                warn!("{problem}");
+                // 多半是升级 winit 后它的视图自己实现了这个方法（kelp-shell.md §2.4）。开发时
+                // 要看得见，不能只留一条日志；发布版不打扰用户。
+                if cfg!(debug_assertions) {
+                    self.config_problems.push(problem);
+                }
             }
         }
 
         // 窗口还隐藏着，先选好主题再交给渲染器，第一帧就是对的颜色（kelp-shell.md §8.4）。
         let resolved = self.select_theme(&window);
+        self.theme_problems = resolved.problems.clone();
         self.config_problems.extend(resolved.problems);
         let mut render = render_config(&self.config);
         render.theme = resolved.theme;
@@ -448,7 +466,8 @@ impl App {
             tab_bar: None,
             tab_hover: None,
             tab_scroll: 0.0,
-            tab_revealed: (0, 0),
+            tab_revealed: None,
+            min_size: (0.0, 0.0),
             tooltip: None,
             status_ui,
             status: None,
@@ -770,13 +789,16 @@ impl App {
             warn!("theme: {}", crate::sanitize::clean(problem, 300));
         }
         // 比如只有深色那一边的主题文件找不到：切到深色时才会发现，这时提示一次。
-        if reload::should_report(&resolved.problems, &self.reported_problems, false) {
-            show_notice(
-                &w.window,
-                &config_problem_detail(&resolved.problems, None, &[]),
-            );
-            self.reported_problems = resolved.problems;
+        if reload::should_report(&resolved.problems, &self.theme_problems, false) {
+            show_notice(&w.window, &config_problem_detail(&resolved.problems, None));
         }
+        // 配置本身的问题照旧，只换掉主题那部分，下次重载才能和它比。
+        let previous = std::mem::replace(&mut self.theme_problems, resolved.problems);
+        self.reported_problems = reload::replace_theme_problems(
+            &self.reported_problems,
+            &config::problem_keys(&previous),
+            &config::problem_keys(&self.theme_problems),
+        );
         self.apply_theme(resolved.theme);
     }
 
@@ -913,9 +935,8 @@ impl App {
         let Some(path) = config::default_path() else {
             return;
         };
-        let mut notes = Vec::new();
         // 每条问题自己说了那一项怎么处理的（默认值还是旧值），只有整份没用上时才另加一句。
-        let (mut problems, closing) = match config::reload(&path, &self.config) {
+        let (mut problems, font, closing) = match config::reload(&path, &self.config) {
             // 多半是编辑器先截断再写，读在了中间：等写完的那个事件。
             config::Reloaded::Empty if !manual => {
                 debug!("config file is empty; keeping the previous settings");
@@ -923,76 +944,84 @@ impl App {
             }
             config::Reloaded::Empty => (
                 vec![format!("{}: the file is empty", path.display())],
+                Vec::new(),
                 Some(KEPT_PREVIOUS),
             ),
-            config::Reloaded::Unusable(problems) => (problems, Some(KEPT_PREVIOUS)),
+            config::Reloaded::Unusable(problems) => (problems, Vec::new(), Some(KEPT_PREVIOUS)),
             config::Reloaded::Loaded(loaded) => {
                 let changes = reload::Changes::between(&self.config, &loaded.config);
                 self.config = loaded.config;
-                let (applied, applied_notes) = self.apply_config(&changes);
-                notes = applied_notes;
+                let font = self.apply_config(&changes);
                 let mut problems = loaded.problems;
-                problems.extend(applied);
-                (problems, None)
+                problems.extend(self.theme_problems.iter().cloned());
+                (problems, font, None)
             }
         };
+        // 只比配置和主题的问题，去掉结尾说明：同一个问题启动时说 "using the default"，重载时
+        // 说 "keeping the previous value"，不能算新问题。字体问题只在字体设置变了时才有，
+        // 有就要提示。
+        let keys = config::problem_keys(&problems);
+        let report =
+            reload::should_report(&keys, &self.reported_problems, manual) || !font.is_empty();
+        problems.extend(font);
         config::cap(&mut problems);
-        for problem in problems.iter().chain(&notes) {
+        for problem in &problems {
             warn!("config: {}", crate::sanitize::clean(problem, 300));
         }
-        // 说明只在相应设置变了时才有，有就要提示。
-        if (reload::should_report(&problems, &self.reported_problems, manual) || !notes.is_empty())
-            && let Some(w) = &self.window
-        {
-            show_notice(
-                &w.window,
-                &config_problem_detail(&problems, closing, &notes),
-            );
+        if report && let Some(w) = &self.window {
+            show_notice(&w.window, &config_problem_detail(&problems, closing));
         }
-        self.reported_problems = problems;
+        self.reported_problems = keys;
         self.watch_config();
     }
 
-    /// 把新配置里变了的部分用上。返回用的时候发现的问题（字体装不上、主题找不到），和
-    /// 要告诉用户的说明（现在还不能热切换的项）。
-    fn apply_config(&mut self, changes: &reload::Changes) -> (Vec<String>, Vec<String>) {
+    /// 把新配置里变了的部分用上。返回字体的问题（装不上）；主题的问题记在 `theme_problems`
+    /// 里。
+    fn apply_config(&mut self, changes: &reload::Changes) -> Vec<String> {
         let mut problems = Vec::new();
-        let mut notes = Vec::new();
         // 配置里的字号没变时保留 Cmd+=/- 调过的字号。
         if changes.font_size {
             self.set_font_size(self.config.font.size);
         }
-        if changes.font_face {
-            problems.extend(self.apply_font_face());
+        if changes.font_face || changes.cell_height {
+            problems.extend(self.apply_font_face(changes.font_face));
         }
-        // 下面这些还没接到渲染端，启动时也没用上，所以不能说"重启后生效"。
-        if changes.cell_height {
-            notes.push(config::CELL_HEIGHT_UNUSED.to_owned());
+        if changes.text
+            && let Some(w) = &mut self.window
+        {
+            w.renderer
+                .set_minimum_contrast(self.config.text.minimum_contrast);
+            w.renderer
+                .set_bold_is_bright(self.config.text.bold_is_bright);
+            self.redraw();
         }
-        if changes.text {
-            notes.push(config::TEXT_UNUSED.to_owned());
+        // 光标闪烁的接线归 kelp-aa（光标逻辑在他那边），这里只记下变化。
+        if changes.cursor {
+            debug!("cursor.blink is now {}", self.config.cursor.blink);
         }
         // 主题每次都重新选：配置里的名字没变，主题文件的内容也可能变了。没变时 apply_theme
         // 什么也不做。
         if let Some(w) = &self.window {
             let resolved = self.select_theme(&w.window);
-            problems.extend(resolved.problems);
+            self.theme_problems = resolved.problems;
             self.apply_theme(resolved.theme);
         }
         // tab_position、sidebar_width 变了要重新划分窗口。
         self.relayout_if_changed();
-        (problems, notes)
+        problems
     }
 
-    /// 换字体族和回退列表（kelp-shell.md §9.2）。渲染器换不上时保持原样，这里报问题，并把
-    /// 配置里的这两项改回渲染器实际在用的，下次重载才会再试。
-    fn apply_font_face(&mut self) -> Vec<String> {
+    /// 换字体族、回退列表和行高（kelp-shell.md §9.2）。渲染器换不上时保持原样，这里报问题，
+    /// 并把配置里的这几项改回渲染器实际在用的，下次重载才会再试。`face_changed`：字体族或
+    /// 回退列表变了（不只是行高）。
+    fn apply_font_face(&mut self, face_changed: bool) -> Vec<String> {
         let Some(w) = &mut self.window else {
             return Vec::new();
         };
         let font = FontConfig {
             family: self.config.font.family.clone(),
             fallback: self.config.font.fallback.clone(),
+            cell_height: self.config.font.cell_height,
             size_pt: self.font_size,
             ..w.renderer.font_config().clone()
         };
@@ -1000,9 +1029,14 @@ impl App {
             let current = w.renderer.font_config();
             self.config.font.family = current.family.clone();
             self.config.font.fallback = current.fallback.clone();
+            self.config.font.cell_height = current.cell_height;
             return vec![format!("font: {err:#}; keeping the previous font")];
         }
         let problems = font_problems(w.renderer.missing_fonts(), &self.config.font.family);
+        // 用户换了字体，可能就是为了装上 Nerd Font：新字体还缺的话再说一次。只改行高不算。
+        if face_changed {
+            self.nerd_font_noted = false;
+        }
         self.fonts_changed();
         problems
     }
@@ -1483,19 +1517,26 @@ impl App {
         }
     }
 
+    /// 正在进行的 tab 按下或拖动，`from` 按 TabId 重新找过：拖动期间前面的 tab 可能关掉了，
+    /// 下标会变。被拖的 tab 自己没了时为 None。
+    fn current_tab_drag(&self) -> Option<TabDrag> {
+        let (drag, id) = self.tab_drag.as_ref()?;
+        let from = self.tabs.iter().position(|t| t == *id)?;
+        Some(drag.clone().with_from(from))
+    }
+
     /// 正在拖动（已经过了阈值）的 tab 的位置。
     fn dragged_tab(&self) -> Option<usize> {
-        self.tab_drag
-            .as_ref()
-            .filter(|(drag, _)| drag.dragging())
-            .map(|(drag, _)| drag.from())
+        self.current_tab_drag()
+            .filter(TabDrag::dragging)
+            .map(|drag| drag.from())
     }
 
     /// 要画的 tab 栏布局：拖动中其他 tab 让位、被拖的跟着指针；没在拖时就是普通布局。
     fn arranged_tab_layout(&self, w: &WindowState) -> tabbar::Layout {
         let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
-        match &self.tab_drag {
-            Some((drag, _)) if drag.dragging() => drag.arrange(&layout),
+        match self.current_tab_drag() {
+            Some(drag) if drag.dragging() => drag.arrange(&layout),
             _ => layout,
         }
     }
@@ -1537,19 +1578,29 @@ impl App {
     /// 原生提示，只提示一次。只缺字体、配置本身没问题时也提示。
     fn report_config_problems(&mut self, window: &Window, missing_fonts: &[String]) {
         let config_problems = std::mem::take(&mut self.config_problems);
-        // 重载时比较的是配置和主题的问题（字体缺失、"not used yet" 只在相应设置变了时才
-        // 出现），口径要一样，否则下次保存会把同样的问题再弹一次。
-        self.reported_problems = config_problems.clone();
+        // 重载时比较的是配置和主题的问题（字体缺失只在字体设置变了时才出现），口径要一样，
+        // 否则下次保存会把同样的问题再弹一次。
+        self.reported_problems = config::problem_keys(&config_problems);
         let problems = startup_problems(config_problems, missing_fonts, &self.config.font.family);
-        // 写了还没接上的设置，启动时也说一声，否则就是静默无效。
-        let notes = config::unused_settings(&self.config);
-        if problems.is_empty() && notes.is_empty() {
+        if problems.is_empty() {
             return;
         }
         show_notice(
             window,
-            &config_problem_detail(&problems, Some(STARTUP_CLOSING), &notes),
+            &config_problem_detail(&problems, Some(STARTUP_CLOSING)),
         );
+    }
+
+    /// 画过 Nerd Font 图标、却没有一个字体能显示它时，提示一次。渲染器在画的时候才知道，
+    /// 没有回调，所以每轮事件之后查一下（只读一个标记）。
+    fn note_missing_nerd_font(&mut self) {
+        let Some(w) = &self.window else { return };
+        if self.nerd_font_noted || !w.renderer.nerd_font_missing() {
+            return;
+        }
+        self.nerd_font_noted = true;
+        warn!("config: {NERD_FONT_MISSING}");
+        show_notice(&w.window, NERD_FONT_MISSING);
     }
 
     /// 按现在的指针位置、tab 布局和各 tab 的 bypass 标记设置原生 tooltip。每轮事件之后都调
@@ -1632,6 +1683,13 @@ impl App {
             w.resized_at.elapsed(),
         );
         w.chrome_input = input;
+        // 字号和 tab 位置都会改最小尺寸，所以每次都算，变了才设。
+        let min_size = min_window_size(w);
+        if min_size != w.min_size {
+            w.min_size = min_size;
+            w.window
+                .set_min_inner_size(Some(LogicalSize::new(min_size.0, min_size.1)));
+        }
         let chrome = chrome::layout(&input);
         if chrome == w.chrome {
             return;
@@ -1700,17 +1758,19 @@ impl App {
         }
     }
 
-    /// 活动 tab 或 tab 数变了：平移到露出活动 tab，记下来，之后滚轮从这里接着滚。
+    /// 活动 tab、tab 数或窗口布局变了：平移到露出活动 tab，记下来，之后滚轮从这里接着滚。
+    /// 窗口变大时平移量也跟着夹到新的上限。
     fn sync_tab_scroll(&mut self) {
         let (count, active) = (self.tabs.len(), self.tabs.active_index());
         let Some(w) = &mut self.window else { return };
-        if w.tab_revealed != (active, count) {
+        if !revealed(w, count, active) {
             w.tab_scroll = tab_scroll(w, count, active);
-            w.tab_revealed = (active, count);
+            w.tab_revealed = Some((active, count, w.chrome.clone()));
         }
     }
 
-    /// 滚轮在 tab 栏（或侧栏）上：滚 tab 列表。横排时竖直和水平的滚动都算，取大的那个。
+    /// 滚轮在 tab 栏（或侧栏）上：滚 tab 列表。竖直和水平的滚动都算，取大的那个（触控板
+    /// 横着划也能翻竖排的列表）。
     /// 标题条上的滚动不处理。
     fn tab_wheel(&mut self, pos: (f64, f64), delta: winit::event::MouseScrollDelta) {
         self.sync_tab_scroll();
@@ -2083,17 +2143,16 @@ impl App {
     /// 松开鼠标，结束 tab 上的按下：拖过阈值、落在 tab 栏里别的位置就挪过去；拖到外面或者
     /// 放回原位什么也不做。
     fn end_tab_drag(&mut self) {
-        let Some((drag, id)) = self.tab_drag.take() else {
-            return;
-        };
-        if !drag.dragging() {
+        let drag = self.current_tab_drag();
+        if self.tab_drag.take().is_none() {
             return;
         }
+        let Some(drag) = drag.filter(TabDrag::dragging) else {
+            return;
+        };
         if let Some(w) = &self.window {
             let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
-            if let Release::Move { from, to } = drag.release(&layout)
-                && self.tabs.get(from) == Some(id)
-            {
+            if let Release::Move { from, to } = drag.release(&layout) {
                 self.tabs.move_tab(from, to);
             }
         }
@@ -2260,6 +2319,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.relayout_if_changed();
         self.sync_tab_scroll();
         self.update_tooltip();
+        self.note_missing_nerd_font();
         #[cfg(target_os = "macos")]
         self.sync_menu_state();
         // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
@@ -2516,9 +2576,8 @@ fn font_problems(missing: &[String], family: &str) -> Vec<String> {
 }
 
 /// 提示框里的说明：最多列 [`MAX_SHOWN_PROBLEMS`] 条，每条清理过（里面可能引用了文件内容）。
-/// 提示的正文：问题，`closing` 说明这些问题整体怎么处理的；`notes` 是读进来了但还不能
-/// 马上生效的项，单独一段，不跟在 `closing` 后面。
-fn config_problem_detail(problems: &[String], closing: Option<&str>, notes: &[String]) -> String {
+/// `closing` 另起一段，说明这些问题整体怎么处理的。
+fn config_problem_detail(problems: &[String], closing: Option<&str>) -> String {
     let mut lines: Vec<String> = problems
         .iter()
         .take(MAX_SHOWN_PROBLEMS)
@@ -2530,12 +2589,6 @@ fn config_problem_detail(problems: &[String], closing: Option<&str>, notes: &[St
     if let Some(closing) = closing.filter(|_| !problems.is_empty()) {
         lines.push(String::new());
         lines.push(closing.to_owned());
-    }
-    if !notes.is_empty() {
-        if !lines.is_empty() {
-            lines.push(String::new());
-        }
-        lines.extend(notes.iter().cloned());
     }
     lines.join("\n")
 }
@@ -2559,6 +2612,8 @@ fn show_notice(window: &Window, detail: &str) {
 }
 
 const MAX_SHOWN_PROBLEMS: usize = 8;
+const NERD_FONT_MISSING: &str =
+    "Some icons need a Nerd Font. Install one, or add one to font.fallback.";
 /// Cmd+= / Cmd+- 每次改多少 pt。
 const FONT_SIZE_STEP: f32 = 1.0;
 
@@ -2799,7 +2854,8 @@ fn titlebar(_window: &Window) -> (f32, Option<Rect>, bool) {
 }
 
 /// tab 栏（和竖排时的标题条）用的颜色：窗口失焦时底色换成 `chrome_inactive_bg`，像原生
-/// 标题栏那样变淡（kelp-shell.md §8.5）。tab 的文字颜色不变。
+/// 标题栏那样降低和内容区的反差：浅色主题变淡，深色主题变暗（kelp-shell.md §8.5）。tab 的
+/// 文字颜色不变。
 fn chrome_colors(ui: &UiColors, focused: bool) -> UiColors {
     let mut colors = ui.clone();
     if !focused {
@@ -2837,14 +2893,31 @@ fn set_window_background(window: &Window, theme: &Theme) {
     let _ = (window, theme);
 }
 
+/// 上次露出活动 tab 之后，活动 tab、tab 数和布局都没变。
+fn revealed(w: &WindowState, count: usize, active: usize) -> bool {
+    matches!(&w.tab_revealed, Some((a, c, chrome)) if (*a, *c) == (active, count) && *chrome == w.chrome)
+}
+
+/// 窗口的最小尺寸：网格至少 [`chrome::MIN_GRID_COLUMNS`] 列、[`chrome::MIN_GRID_ROWS`] 行，
+/// 跟着现在的字号走。
+fn min_window_size(w: &WindowState) -> (f32, f32) {
+    let scale = w.scale as f32;
+    let cell_h = f32::from(w.renderer.cell_metrics().cell_h) / scale;
+    let padding = RenderConfig::default().padding;
+    chrome::min_size(
+        &w.chrome_input,
+        chrome::MIN_GRID_ROWS * cell_h + 2.0 * padding,
+    )
+}
+
 fn tab_layout(w: &WindowState, count: usize, active: usize) -> tabbar::Layout {
     tabbar::layout_for(&w.chrome, count, tab_scroll(w, count, active))
 }
 
-/// tab 栏现在的平移量。活动 tab 或 tab 数变了还没同步（[`App::sync_tab_scroll`]）时，按
-/// 露出活动 tab 算，所以画出来的和点击时算的总是同一个布局。
+/// tab 栏现在的平移量。活动 tab、tab 数或布局变了还没同步（[`App::sync_tab_scroll`]）时，
+/// 按露出活动 tab 算，所以画出来的和点击时算的总是同一个布局。
 fn tab_scroll(w: &WindowState, count: usize, active: usize) -> f32 {
-    if w.tab_revealed == (active, count) {
+    if revealed(w, count, active) {
         w.tab_scroll
     } else {
         tabbar::reveal(&w.chrome, count, active, w.tab_scroll)
@@ -3240,7 +3313,7 @@ mod tests {
     #[test]
     fn config_problems_are_listed_cleaned_and_capped() {
         let problems: Vec<String> = (0..10).map(|i| format!("problem {i}\u{202E}")).collect();
-        let detail = config_problem_detail(&problems, Some(STARTUP_CLOSING), &[]);
+        let detail = config_problem_detail(&problems, Some(STARTUP_CLOSING));
         assert!(detail.starts_with("problem 0\nproblem 1\n"), "{detail}");
         assert!(!detail.contains('\u{202E}'));
         assert!(!detail.contains("problem 8"));
@@ -3248,18 +3321,29 @@ mod tests {
         assert!(detail.ends_with(STARTUP_CLOSING));
     }
 
-    /// 还不能马上生效的项单独一段，不跟在"用了默认值"之类的结语后面。
+    /// 结语另起一段；没有问题时不出现结语。
     #[test]
-    fn notes_are_a_separate_paragraph() {
-        let notes = ["theme and colors are not used yet".to_owned()];
-        let detail = config_problem_detail(&["bad".into()], Some(KEPT_PREVIOUS), &notes);
-        assert_eq!(detail, format!("bad\n\n{KEPT_PREVIOUS}\n\n{}", notes[0]));
-        // 只有说明、没有问题：不出现结语，也不以空行开头。
-        assert_eq!(
-            config_problem_detail(&[], Some(KEPT_PREVIOUS), &notes),
-            notes[0]
-        );
-        assert_eq!(config_problem_detail(&["bad".into()], None, &[]), "bad");
+    fn the_closing_is_a_separate_paragraph() {
+        let detail = config_problem_detail(&["bad".into()], Some(KEPT_PREVIOUS));
+        assert_eq!(detail, format!("bad\n\n{KEPT_PREVIOUS}"));
+        assert_eq!(config_problem_detail(&[], Some(KEPT_PREVIOUS)), "");
+        assert_eq!(config_problem_detail(&["bad".into()], None), "bad");
+    }
+
+    /// 配置里的行高和 [text] 两项都交给渲染器（启动时；重载时走各自的 setter）。
+    #[test]
+    fn render_config_takes_cell_height_and_text() {
+        let c = crate::config::parse(
+            "[font]\ncell_height = 1.25\n[text]\nminimum_contrast = 4.5\nbold_is_bright = true\n",
+        )
+        .config;
+        let r = render_config(&c);
+        assert_eq!(r.font.cell_height, 1.25);
+        assert_eq!(r.minimum_contrast, 4.5);
+        assert!(r.bold_is_bright);
+        let d = render_config(&crate::config::Config::default());
+        assert_eq!(d.minimum_contrast, RenderConfig::default().minimum_contrast);
+        assert!(!d.bold_is_bright);
     }
 
     /// 配置里写了没装的字体：主字体说明改用了 Menlo，回退列表里的说明跳过了。
@@ -3294,7 +3378,6 @@ mod tests {
         let detail = config_problem_detail(
             &font_problems(&missing[1..], "Menlo"),
             Some(STARTUP_CLOSING),
-            &[],
         );
         assert!(
             detail.starts_with("Fallback font not found: No Such Symbols"),

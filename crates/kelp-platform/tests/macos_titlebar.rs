@@ -52,6 +52,22 @@ mod macos {
         struct PlainView;
     );
 
+    define_class!(
+        // SAFETY: NSView 没有子类化要求；MovableView 不实现 Drop。
+        #[unsafe(super(NSView, NSResponder, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "KelpTestMovableView"]
+        /// 自己实现了 mouseDownCanMoveWindow 并返回 YES，模拟以后的 winit 这样做。
+        struct MovableView;
+
+        impl MovableView {
+            #[unsafe(method(mouseDownCanMoveWindow))]
+            fn can_move(&self) -> bool {
+                true
+            }
+        }
+    );
+
     /// 和 kelp-app 一样的窗口：winit 的透明标题栏加铺满内容。`fullsize` 为 false 时是标准标题栏。
     fn hidden_window(mtm: MainThreadMarker, fullsize: bool) -> Retained<NSWindow> {
         let mut mask = NSWindowStyleMask::Titled
@@ -204,6 +220,13 @@ mod macos {
         assert!(unsafe { kelp_platform::keep_window_still_on_drag(view_ptr(&bare)) }.is_err());
         // 窗口本身照样可以移动：空白处要靠 performWindowDragWithEvent: 拖。
         assert!(window.isMovable());
+        // 类自己实现了这个方法并返回 YES：不覆盖，报错，app 会把它放进提示里。
+        let movable: Retained<MovableView> =
+            unsafe { msg_send![MovableView::alloc(mtm), initWithFrame: frame] };
+        let err = unsafe { kelp_platform::keep_window_still_on_drag(view_ptr(&movable)) }
+            .expect_err("a class that decides it itself is left alone");
+        assert!(err.contains("KelpTestMovableView"), "{err}");
+        assert!(movable.mouseDownCanMoveWindow());
 
         assert!(!window.isVisible());
         window.close();

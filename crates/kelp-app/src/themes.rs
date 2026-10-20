@@ -87,10 +87,25 @@ fn builtin(name: &str, builtins: &[(&str, &str)], overrides: &ThemeOverrides) ->
         })
 }
 
-/// 名字规范化：转小写，空格换成 `-`。`"Catppuccin Mocha"` 对应 `catppuccin-mocha.toml`，
+/// 名字规范化：转小写，空格换成 `-`，常见的带重音的拉丁字母换成不带的。`"Catppuccin Mocha"`
+/// 对应 `catppuccin-mocha.toml`，`"Rosé Pine"` 对应 `rose-pine.toml`，写 `"Rose Pine"` 也一样；
 /// 自带主题的名字也按这条规则比较。
 pub fn normalize(name: &str) -> String {
-    name.trim().to_lowercase().replace(' ', "-")
+    name.trim()
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            ' ' => '-',
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'ç' => 'c',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ñ' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            _ => c,
+        })
+        .collect()
 }
 
 /// 按名字或绝对路径找主题的源文本。返回问题里引用它的标签（文件路径或自带主题名）和源文本。
@@ -114,8 +129,10 @@ fn find(
         let file = dir.join(format!("{key}.toml"));
         match read(&file) {
             Ok(found) => return Ok(found),
-            // 文件不存在才去找自带的；存在但读不出来要报出来，不能悄悄换成别的主题。
-            Err(_) if !file.exists() => {}
+            // 文件不存在才去找自带的；存在但读不出来要报出来，不能悄悄换成别的主题。指向
+            // 不存在的文件的符号链接也算存在：`exists()` 跟随链接，对它是 false，所以这里看
+            // 链接本身。
+            Err(_) if file.symlink_metadata().is_err() => {}
             Err(problem) => return Err(problem),
         }
     }
@@ -130,6 +147,9 @@ fn read(path: &Path) -> Result<(String, String), String> {
     let label = path.display().to_string();
     match config::read_file(path) {
         Ok(Some(src)) => Ok((label, src)),
+        Ok(None) if path.symlink_metadata().is_ok() => {
+            Err(format!("{label}: the link points to a missing file"))
+        }
         Ok(None) => Err(format!("{label}: the file does not exist")),
         Err(err) => Err(format!("{label}: {err}")),
     }
@@ -180,9 +200,31 @@ mod tests {
     fn names_are_normalized() {
         assert_eq!(normalize("Catppuccin Mocha"), "catppuccin-mocha");
         assert_eq!(normalize(" Nord "), "nord");
+        assert_eq!(normalize("Rosé Pine Dawn"), "rose-pine-dawn");
+        assert_eq!(normalize("Catppuccin Frappé"), "catppuccin-frappe");
         let r = resolve_in(&fixed("nord"), Appearance::Light, None);
         assert_eq!(r.theme.name, "Nord");
         assert!(r.problems.is_empty(), "{:?}", r.problems);
+    }
+
+    /// 真正的自带主题：每一个都能按名字（也能按不带重音的写法）找到，解析时没有问题。
+    #[test]
+    fn every_builtin_theme_resolves_by_name() {
+        let builtins = kelp_render::theme::builtin_themes();
+        assert!(builtins.len() >= 19, "{}", builtins.len());
+        for (name, _) in builtins {
+            for spelling in [name.to_string(), normalize(name)] {
+                let r = resolve(
+                    &fixed(&spelling),
+                    Appearance::Dark,
+                    &toml::Table::new(),
+                    None,
+                    builtins,
+                );
+                assert_eq!(r.theme.name, *name, "{spelling}");
+                assert!(r.problems.is_empty(), "{spelling}: {:?}", r.problems);
+            }
+        }
     }
 
     #[test]
@@ -243,6 +285,23 @@ mod tests {
             r.problems[0].ends_with("; using Kelp Dark"),
             "{:?}",
             r.problems
+        );
+    }
+
+    #[test]
+    fn broken_links_are_reported_not_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("nord.toml");
+        std::os::unix::fs::symlink(tmp.path().join("gone.toml"), &link).unwrap();
+        // 和自带的 Nord 同名，但用户显然想用自己的那份：不能悄悄换成自带的。
+        let r = resolve_in(&fixed("Nord"), Appearance::Dark, Some(tmp.path()));
+        assert_eq!(r.theme.name, "Kelp Dark");
+        assert_eq!(
+            r.problems,
+            [format!(
+                "{}: the link points to a missing file; using Kelp Dark",
+                link.display()
+            )]
         );
     }
 

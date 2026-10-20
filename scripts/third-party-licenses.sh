@@ -12,6 +12,15 @@ vte 0.15.0 (parser), used under MIT|kelp-vt|crates/kelp-vt/src/parser/LICENSE-MI
 Unicode Character Database 18.0 (generated tables)|kelp-vt|crates/kelp-vt/LICENSE-UNICODE
 Ghostty sprite drawing (commit 765ea37)|kelp-render|crates/kelp-render/LICENSE-ghostty
 Primer Primitives 7.17.1 (Kelp Light theme colors)|kelp-render|crates/kelp-render/themes/LICENSE-primer
+Catppuccin for Ghostty (commit b0b03cc, Catppuccin themes)|kelp-render|crates/kelp-render/themes/LICENSE-catppuccin
+Dracula for Ghostty (commit b0e6459, Dracula theme)|kelp-render|crates/kelp-render/themes/LICENSE-dracula
+Everforest (commit 85a86eb, Everforest themes)|kelp-render|crates/kelp-render/themes/LICENSE-everforest
+gruvbox-community/gruvbox (commit 180ad85, Gruvbox themes)|kelp-render|crates/kelp-render/themes/LICENSE-gruvbox
+kanagawa.nvim (commit bb85e4b, Kanagawa Wave theme)|kelp-render|crates/kelp-render/themes/LICENSE-kanagawa
+Nord Alacritty (commit 9949642, Nord theme)|kelp-render|crates/kelp-render/themes/LICENSE-nord
+onedark.vim (commit 47bec7a, One Dark theme)|kelp-render|crates/kelp-render/themes/LICENSE-one-dark
+Rosé Pine for Ghostty (commit d8b4ec0, Rosé Pine themes)|kelp-render|crates/kelp-render/themes/LICENSE-rose-pine
+Solarized (commit 62f656a, Solarized themes)|kelp-render|crates/kelp-render/themes/LICENSE-solarized
 Ghostty kitty placeholder diacritics table (commit 765ea37)|kelp-vt|crates/kelp-vt/LICENSE-GHOSTTY
 '
 

@@ -60,6 +60,11 @@ impl TabDrag {
         self.dragging
     }
 
+    /// 被拖的 tab 现在的位置。按下之后前面的 tab 关掉了，下标要跟着改（app 按 TabId 找）。
+    pub fn with_from(self, from: usize) -> Self {
+        TabDrag { from, ..self }
+    }
+
     pub fn dragging(&self) -> bool {
         self.dragging
     }
@@ -254,6 +259,20 @@ mod tests {
         assert_eq!(d.target(&l), 1);
         assert_eq!(d.arrange(&l), l, "preview shows the original order");
         assert_eq!(d.release(&l), Release::Cancel);
+    }
+
+    #[test]
+    fn a_closed_tab_before_the_dragged_one_shifts_it() {
+        let l = row();
+        let mut d = TabDrag::press(&l, 2, 250.0, 16.0);
+        d.moved(255.0, 16.0);
+        // 第 0 个关掉了：被拖的现在是第 1 个，还剩 4 个
+        let l4 = tabbar::layout(Rect::new(0.0, 0.0, 400.0 + 34.0, H), 0.0, 4, 0.0);
+        let d = d.with_from(1);
+        assert_eq!(d.from(), 1);
+        assert!(d.dragging());
+        assert_eq!(d.target(&l4), 2, "pointer is over the third slot");
+        assert_eq!(d.arrange(&l4).tabs[0], l4.tabs[0]);
     }
 
     #[test]

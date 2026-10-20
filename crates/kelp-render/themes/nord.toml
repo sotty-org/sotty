@@ -1,0 +1,19 @@
+# Nord。取自 https://github.com/nordtheme/alacritty（提交 9949642f3903e8fcb62bfc03f09410e3d78440c2）的 src/nord.yaml。
+# Copyright (c) 2016-present Sven Greb <development@svengreb.de>，MIT 许可，全文见同目录的 LICENSE-nord。
+#
+# Kelp: 只取终端颜色（前景、背景、光标、选区、16 色），转成 Kelp 的主题格式；[ui] 由 Kelp
+# 从终端颜色推导。主题名沿用上游项目的名字，只用来描述配色的来源。
+# Kelp: 上游的选区文字是 CellForeground（保留原来的前景色），所以不写 selection_foreground。
+
+[meta]
+name = "Nord"
+appearance = "dark"
+
+[terminal]
+foreground = "#d8dee9"
+background = "#2e3440"
+cursor = "#d8dee9"
+cursor_text = "#2e3440"
+selection_background = "#4c566a"
+palette = ["#3b4252", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead", "#88c0d0", "#e5e9f0",
+           "#4c566a", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead", "#8fbcbb", "#eceff4"]

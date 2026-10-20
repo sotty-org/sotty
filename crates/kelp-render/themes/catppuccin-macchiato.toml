@@ -1,0 +1,19 @@
+# Catppuccin Macchiato。取自 https://github.com/catppuccin/ghostty（提交 b0b03ccee7ae8f16b13bd4fdfe267616defdb2b7）的 themes/catppuccin-macchiato.conf。
+# Copyright (c) 2021 Catppuccin，MIT 许可，全文见同目录的 LICENSE-catppuccin。
+#
+# Kelp: 只取终端颜色（前景、背景、光标、选区、16 色），转成 Kelp 的主题格式；[ui] 由 Kelp
+# 从终端颜色推导。主题名沿用上游项目的名字，只用来描述配色的来源。
+
+[meta]
+name = "Catppuccin Macchiato"
+appearance = "dark"
+
+[terminal]
+foreground = "#cad3f5"
+background = "#24273a"
+cursor = "#f4dbd6"
+cursor_text = "#181926"
+selection_background = "#3a3e53"
+selection_foreground = "#cad3f5"
+palette = ["#494d64", "#ed8796", "#a6da95", "#eed49f", "#8aadf4", "#f5bde6", "#8bd5ca", "#a5adcb",
+           "#5b6078", "#ed8796", "#a6da95", "#eed49f", "#8aadf4", "#f5bde6", "#8bd5ca", "#b8c0e0"]

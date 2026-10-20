@@ -21,6 +21,8 @@ pub const MAX_SIDEBAR: f32 = 400.0;
 pub const SQUEEZED_SIDEBAR: f32 = 96.0;
 /// 网格至少留这么多列，侧栏先让（见 [`ChromeInput::min_grid_width`]）。
 pub const MIN_GRID_COLUMNS: f32 = 20.0;
+/// 窗口的最小高度里网格留这么多行（见 [`min_size`]）。
+pub const MIN_GRID_ROWS: f32 = 4.0;
 /// 全屏时，标题栏高度只在 `Resized` 之后这么久里的变化才算数（见 [`settled_input`]）。
 pub const FULLSCREEN_SETTLE: Duration = Duration::from_secs(1);
 
@@ -170,6 +172,23 @@ pub fn layout(input: &ChromeInput) -> Chrome {
             }
         }
     }
+}
+
+/// 窗口的最小尺寸（逻辑 pt）：网格留得下 `input.min_grid_width` 和 `min_grid_height`，竖排时
+/// 侧栏缩到 [`SQUEEZED_SIDEBAR`]。再窄的话网格只剩一两列，右侧布局时红绿灯还会压到侧栏上。
+pub fn min_size(input: &ChromeInput, min_grid_height: f32) -> (f32, f32) {
+    let finite = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let grid_w = finite(input.min_grid_width);
+    let width = match input.placement {
+        TabPlacement::Top => grid_w,
+        TabPlacement::Left | TabPlacement::Right => SQUEEZED_SIDEBAR + grid_w,
+    };
+    let strip = if finite(input.titlebar_height) > 0.0 {
+        input.titlebar_height
+    } else {
+        FALLBACK_STRIP
+    };
+    (width, strip + finite(min_grid_height))
 }
 
 impl Chrome {
@@ -499,6 +518,40 @@ mod tests {
             ..input(TabPlacement::Left)
         });
         assert_eq!(c.tab_strip.w, DEFAULT_SIDEBAR);
+    }
+
+    /// 最小尺寸下网格正好是最小宽度，右侧布局时红绿灯落在标题条里、不压到侧栏上。
+    #[test]
+    fn the_minimum_size_keeps_the_grid_usable() {
+        for placement in [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right] {
+            let base = ChromeInput {
+                min_grid_width: 160.0,
+                ..input(placement)
+            };
+            let (w, h) = min_size(&base, 70.0);
+            assert_eq!(h, 32.0 + 70.0, "{placement:?}");
+            let c = layout(&ChromeInput {
+                width: w,
+                height: h,
+                ..base
+            });
+            assert_eq!(c.grid.w, 160.0, "{placement:?}");
+            assert_eq!(c.grid.h, 70.0, "{placement:?}");
+            if placement == TabPlacement::Right {
+                let buttons = mac_buttons().unwrap();
+                assert!(buttons.x + buttons.w <= c.tab_strip.x, "{c:?}");
+            }
+        }
+        // 没有标题栏时按 FALLBACK_STRIP；NaN 当作 0
+        let (w, h) = min_size(
+            &ChromeInput {
+                titlebar_height: 0.0,
+                min_grid_width: f32::NAN,
+                ..input(TabPlacement::Left)
+            },
+            f32::NAN,
+        );
+        assert_eq!((w, h), (SQUEEZED_SIDEBAR, FALLBACK_STRIP));
     }
 
     #[test]

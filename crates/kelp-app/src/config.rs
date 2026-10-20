@@ -38,6 +38,7 @@ pub struct Config {
     /// `[colors]` 原样留着，由 kelp-render 的 `ThemeOverrides::from_table` 解析和检查。
     pub colors: toml::Table,
     pub text: Text,
+    pub cursor: Cursor,
     pub window: WindowConfig,
 }
 
@@ -69,6 +70,12 @@ pub struct Text {
     pub bold_is_bright: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    /// 光标闪烁。程序用 DECSCUSR 或 mode 12 要求的样式怎么和它配合，由 app 的光标逻辑决定。
+    pub blink: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowConfig {
     pub tab_position: TabPlacement,
@@ -97,6 +104,7 @@ impl Default for Config {
                 minimum_contrast: 1.1,
                 bold_is_bright: false,
             },
+            cursor: Cursor { blink: true },
             window: WindowConfig {
                 tab_position: TabPlacement::Top,
                 sidebar_width: chrome::DEFAULT_SIDEBAR,
@@ -113,6 +121,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     ("theme", &["light", "dark"]),
     ("colors", &["terminal", "ui"]),
     ("text", &["minimum_contrast", "bold_is_bright"]),
+    ("cursor", &["blink"]),
     ("window", &["tab_position", "sidebar_width"]),
 ];
 
@@ -374,6 +383,11 @@ fn parse_text(text: &str, previous: &Config, keep: Keep) -> Result<Loaded, Vec<S
         config.text.bold_is_bright = bright;
     }
 
+    let cursor = Section::new(&table, "cursor", p);
+    if let Some(blink) = cursor.boolean("blink", p) {
+        config.cursor.blink = blink;
+    }
+
     let window = Section::new(&table, "window", p);
     if let Some(position) = window.string("tab_position", p) {
         match position.as_str() {
@@ -448,6 +462,8 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
         ("text", "") => c.text = p.text.clone(),
         ("text", "minimum_contrast") => c.text.minimum_contrast = p.text.minimum_contrast,
         ("text", "bold_is_bright") => c.text.bold_is_bright = p.text.bold_is_bright,
+        ("cursor", "") => c.cursor = p.cursor.clone(),
+        ("cursor", "blink") => c.cursor.blink = p.cursor.blink,
         ("window", "") => c.window = p.window.clone(),
         ("window", "tab_position") => c.window.tab_position = p.window.tab_position,
         ("window", "sidebar_width") => c.window.sidebar_width = p.window.sidebar_width,
@@ -610,22 +626,22 @@ impl<'a> Section<'a> {
     }
 }
 
-/// 读进来了、但渲染端还没有接口用上的设置。写了非默认值时启动和重载都要说一声，不能
-/// 悄悄无效。
-pub fn unused_settings(config: &Config) -> Vec<String> {
-    let default = Config::default();
-    let mut notes = Vec::new();
-    if config.font.cell_height != default.font.cell_height {
-        notes.push(CELL_HEIGHT_UNUSED.to_owned());
-    }
-    if config.text != default.text {
-        notes.push(TEXT_UNUSED.to_owned());
-    }
-    notes
+/// 判断问题是不是已经提示过时用的口径：去掉结尾"这一项怎么处理"的说明。同一个问题启动时
+/// 说 "using the default"，重载时说 "keeping the previous value"，要算同一个。
+pub fn problem_keys(problems: &[String]) -> Vec<String> {
+    let tails = [USE_DEFAULT, KEEP_PREVIOUS].map(|k| [k.one, k.all]);
+    problems
+        .iter()
+        .map(|p| {
+            tails
+                .iter()
+                .flatten()
+                .find_map(|tail| p.strip_suffix(tail)?.strip_suffix("; "))
+                .unwrap_or(p)
+                .to_owned()
+        })
+        .collect()
 }
-
-pub const CELL_HEIGHT_UNUSED: &str = "font.cell_height is not used yet";
-pub const TEXT_UNUSED: &str = "text.minimum_contrast and text.bold_is_bright are not used yet";
 
 /// 最多留 [`MAX_PROBLEMS`] 条，多的合成最后一条。
 pub fn cap(problems: &mut Vec<String>) {
@@ -904,11 +920,42 @@ mod tests {
 
     /// 还没接上的设置写了非默认值才提示；写成默认值或者不写都不提示。
     #[test]
-    fn unused_settings_are_noted_only_when_set() {
-        assert!(unused_settings(&Config::default()).is_empty());
-        assert!(unused_settings(&parse("[font]\ncell_height = 1.0\n").config).is_empty());
-        let c = parse("[font]\ncell_height = 1.2\n[text]\nbold_is_bright = true\n").config;
-        assert_eq!(unused_settings(&c), [CELL_HEIGHT_UNUSED, TEXT_UNUSED]);
+    fn startup_and_reload_word_the_same_problem_the_same_key() {
+        let text = "[font]\nsize = \"big\"\n[window]\nsidebar_width = \"wide\"\n";
+        let startup = parse(text).problems;
+        let reload = parse_text(text, &Config::default(), KEEP_PREVIOUS)
+            .unwrap()
+            .problems;
+        assert_eq!(startup.len(), 2, "{startup:?}");
+        assert_ne!(startup, reload, "the tails differ");
+        assert_eq!(problem_keys(&startup), problem_keys(&reload));
+        assert!(!problem_keys(&startup)[0].contains("using"), "{startup:?}");
+        // 别的问题原样保留
+        let other = vec!["theme `x` was not found; using Kelp Dark".to_owned()];
+        assert_eq!(problem_keys(&other), other);
+    }
+
+    #[test]
+    fn cursor_blink_defaults_on_and_falls_back_when_mistyped() {
+        assert!(Config::default().cursor.blink);
+        assert!(!parse("[cursor]\nblink = false\n").config.cursor.blink);
+        // 写错类型：启动时用默认值，重载时保留旧值
+        let bad = parse("[cursor]\nblink = \"no\"\n");
+        assert!(bad.config.cursor.blink);
+        assert_eq!(bad.problems.len(), 1, "{:?}", bad.problems);
+        assert!(
+            bad.problems[0].contains("cursor.blink"),
+            "{:?}",
+            bad.problems
+        );
+        let mut old = Config::default();
+        old.cursor.blink = false;
+        let reloaded = parse_text("[cursor]\nblink = 1\n", &old, KEEP_PREVIOUS).unwrap();
+        assert!(!reloaded.config.cursor.blink, "keeps the previous value");
+        let reloaded = parse_text("cursor = 1\n", &old, KEEP_PREVIOUS).unwrap();
+        assert!(!reloaded.config.cursor.blink, "a bad section keeps it too");
+        // 不认识的键照常提示
+        assert_eq!(parse("[cursor]\nblinking = true\n").problems.len(), 1);
     }
 
     #[test]

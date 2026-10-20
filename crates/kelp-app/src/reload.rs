@@ -168,6 +168,8 @@ pub struct Changes {
     pub cell_height: bool,
     pub theme: bool,
     pub text: bool,
+    /// `[cursor]`（光标闪烁）。
+    pub cursor: bool,
     pub window: bool,
 }
 
@@ -179,6 +181,7 @@ impl Changes {
             cell_height: old.font.cell_height != new.font.cell_height,
             theme: old.theme != new.theme || old.colors != new.colors,
             text: old.text != new.text,
+            cursor: old.cursor != new.cursor,
             window: old.window != new.window,
         }
     }
@@ -190,11 +193,45 @@ pub fn should_report(problems: &[String], last: &[String], manual: bool) -> bool
     !problems.is_empty() && (manual || problems != last)
 }
 
+/// 系统换了明暗、主题重新选过之后，上次提示过的问题应该是什么样：去掉旧主题的问题，接上
+/// 新主题的问题，配置本身的问题不动。这样它和重载时的问题列表口径一样，下次保存配置时
+/// 同样的问题不会再弹一次。
+pub fn replace_theme_problems(
+    reported: &[String],
+    old_theme: &[String],
+    new_theme: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = reported
+        .iter()
+        .filter(|p| !old_theme.contains(p))
+        .cloned()
+        .collect();
+    out.extend(new_theme.iter().cloned());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chrome::TabPlacement;
     use crate::config::ThemeSpec;
+
+    #[test]
+    fn appearance_changes_swap_only_the_theme_problems() {
+        let s = |v: &[&str]| v.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let reported = s(&[
+            "font.size: bad",
+            "theme `Night` was not found; using Kelp Dark",
+        ]);
+        let dark = s(&["theme `Night` was not found; using Kelp Dark"]);
+        // 切到浅色，浅色那边没问题：只剩配置的问题。
+        let light = replace_theme_problems(&reported, &dark, &[]);
+        assert_eq!(light, s(&["font.size: bad"]));
+        // 再切回深色：和最初一样，重载时同样的列表不会再弹。
+        let back = replace_theme_problems(&light, &[], &dark);
+        assert_eq!(back, reported);
+        assert!(!should_report(&back, &reported, false));
+    }
 
     #[test]
     fn only_the_watched_files_match() {
@@ -353,6 +390,15 @@ mod tests {
         let mut new = old.clone();
         new.text.bold_is_bright = true;
         assert!(Changes::between(&old, &new).text);
+        let mut new = old.clone();
+        new.cursor.blink = false;
+        assert_eq!(
+            Changes::between(&old, &new),
+            Changes {
+                cursor: true,
+                ..Changes::default()
+            }
+        );
         let mut new = old.clone();
         new.font.cell_height = 1.2;
         assert_eq!(

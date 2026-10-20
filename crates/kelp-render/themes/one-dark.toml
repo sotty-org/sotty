@@ -1,0 +1,16 @@
+# One Dark。取自 https://github.com/joshdick/onedark.vim（提交 47bec7a6196a843dad195d2666c3ac84c6e80c78）的 term/One Dark.Xresources。
+# Copyright (c) 2015 Joshua Dick，MIT 许可，全文见同目录的 LICENSE-one-dark。
+#
+# Kelp: 只取终端颜色（前景、背景、光标、选区、16 色），转成 Kelp 的主题格式；[ui] 由 Kelp
+# 从终端颜色推导。主题名沿用上游项目的名字，只用来描述配色的来源。
+
+[meta]
+name = "One Dark"
+appearance = "dark"
+
+[terminal]
+foreground = "#abb2bf"
+background = "#282c34"
+cursor = "#abb2bf"
+palette = ["#2c323c", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#5c6370",
+           "#3e4452", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#abb2bf"]

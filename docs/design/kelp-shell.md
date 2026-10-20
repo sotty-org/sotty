@@ -83,6 +83,7 @@
   - 【事实】NSView 的 `mouseDownCanMoveWindow` 在视图不透明时默认是 NO，否则是 YES。winit 的视图没有覆盖 `isOpaque`，也没有覆盖 `mouseDownCanMoveWindow`（winit 0.30.13 的 `view.rs`），所以这个值是 YES。进程内测试 `macos_titlebar` 用一个同样不覆盖这两个方法的视图确认过默认值。
   - 【推断】标题栏区域里，按下的视图如果允许拖动，系统就直接拖动窗口，不经过 app。没有直接证据，只是现象和这个解释一致。
   - 做法：`kelp_platform::keep_window_still_on_drag` 给 winit 的视图类加一个返回 NO 的 `mouseDownCanMoveWindow`，在窗口创建时调用。这样标题栏空白处的拖动全部由下面的 `titlebar_mouse_down` 发起。不改用 `setMovable(false)`，因为还没确认它会不会连 `performWindowDragWithEvent:` 一起禁掉。手动验证见 §7 第 10 项。
+  - **升级 winit 时要检查**：如果新版 winit 的视图类自己实现了 `mouseDownCanMoveWindow` 并返回 YES，`keep_window_still_on_drag` 不会覆盖它，而是返回 Err，拖 tab 又会拖走窗口。这时 app 记一条 warn；debug 构建还会把它放进启动时的问题提示（"tabs may move the window when dragged: …"），发布版不提示。升级后跑一次 debug 构建看有没有这条提示，再按 §7 第 10 项手动验证。`macos_titlebar` 测试覆盖了这条返回 Err 的路径。
 - **拖动区**：tab 栏和标题条（§4）里，不落在 tab、关闭按钮、加号上的位置。命中测试由 `chrome.rs` 和 `tabbar::hit` 给出（纯函数）。
 - **按下时的处理（方案 1，先实现）**：app 收到左键按下，如果落在拖动区，就调 `kelp_platform::titlebar_mouse_down(ns_view)`。这个函数读当前的 NSEvent，**先判断双击，再决定拖不拖**：
   - `clickCount == 2`：按系统设置执行双击动作，不拖；
@@ -177,6 +178,7 @@
   第一版按上面的方案做，`chrome.rs` 留一个 `title_strip: bool` 开关，这样备选的成本只是一条分支和对应的测试。等用户看到实际效果再选。
 - 侧栏默认宽 220 pt，可以拖动边缘调整（后续），限制在 160–400 pt 之间。
 - 窗口窄的时候先缩侧栏（kelp-f1 2026-10-20）：网格至少留 20 列加两边留白（`ChromeInput::min_grid_width`，app 按当前格子宽度算，换字体后跟着变）。侧栏加网格放不下时，侧栏从配置的宽度往下缩，最多缩到 96 pt（`SQUEEZED_SIDEBAR`，还放得下状态图标、几个字和关闭按钮），再窄才挤网格。
+  - 窗口有最小尺寸（`chrome::min_size`）：宽是网格的最小宽度，竖排时再加 96 pt；高是顶部横条加 4 行（`MIN_GRID_ROWS`）和留白。字号和 tab 位置变了，最小尺寸跟着重算，在 `relayout_if_changed` 里只在变了时才调 `set_min_inner_size`。所以"再窄才挤网格"只是兜底，正常拖不到那一步：网格不会只剩一两列，右侧布局时红绿灯也不会压到侧栏上（红绿灯在网格上方的标题条里）。【推断】当前窗口比新的最小尺寸还小时（比如调大了字号），由 winit 和 AppKit 决定是否把窗口撑大，没有实测。
 - `chrome.rs` 的接口（纯函数，单元测试覆盖三种布局、全屏、窗口很窄的情况）：
 
   ```rust
@@ -206,7 +208,7 @@
 
   输入里的 NaN 和无穷大换成默认值（侧栏宽用 220、标题栏高用 `FALLBACK_STRIP`、按钮当作没有），`reserve_x` 限制在 0 到窗口宽之间。
 
-- `tabbar.rs` 按 `Chrome` 排 tab（已实现）：`layout_for(&Chrome, count, active)` 按 `placement` 分支，横排沿 x 均分；竖排由 `layout_vertical` 沿 y 排 30 pt 高的行，侧栏头部右端放 "+"，侧栏窄到红绿灯右边放不下时 "+" 宽度为 0。tab 太多时整排平移：布局函数接收平移量 `scroll`，滚轮在 tab 栏或侧栏上滚动时改它（`tabbar::scrolled`，横排时竖直、水平滚动都算，取大的那个），可以把活动 tab 滚出去；活动 tab 或 tab 数变了以后，用 `tabbar::reveal` 平移到刚好露出活动 tab，已经露出来就不动。平移量存在 `WindowState::tab_scroll`，画和点击用的是同一个值（`app::tab_scroll`）。标题条和 tab 栏同色，显示当前 tab 的标题，右侧布局时标题文字让开红绿灯。`hit`、`build` 都走同一个 `Layout`，不再按方向各写一份。
+- `tabbar.rs` 按 `Chrome` 排 tab（已实现）：`layout_for(&Chrome, count, active)` 按 `placement` 分支，横排沿 x 均分；竖排由 `layout_vertical` 沿 y 排 30 pt 高的行，侧栏头部右端放 "+"，侧栏窄到红绿灯右边放不下时 "+" 宽度为 0。tab 太多时整排平移：布局函数接收平移量 `scroll`，滚轮在 tab 栏或侧栏上滚动时改它（`tabbar::scrolled`，竖直、水平滚动都算，取大的那个，横排竖排一样），可以把活动 tab 滚出去；活动 tab、tab 数或布局（`Chrome`，窗口尺寸、tab 位置）变了以后，用 `tabbar::reveal` 平移到刚好露出活动 tab，已经露出来就不动，同时把平移量夹到新的上限（窗口变宽后不会留着多余的平移）。拖动 tab 时，被拖的 tab 每次都按 TabId 重新找下标（`App::current_tab_drag`），拖动期间前面的 tab 被关掉也不会画错。平移量存在 `WindowState::tab_scroll`，画和点击用的是同一个值（`app::tab_scroll`）。标题条和 tab 栏同色，显示当前 tab 的标题，右侧布局时标题文字让开红绿灯。`hit`、`build` 都走同一个 `Layout`，不再按方向各写一份。
 - 外壳的命中区域是 `Chrome::in_chrome`：tab 栏（或整条侧栏）加上标题条。点击、悬停、滚轮、网格上的按下都先问它，所以在标题条上按下只会拖动窗口，不会开始选区。悬停链接的状态条按 `chrome.grid` 定位，左侧布局时不压在侧栏上。
 - 配置里的 `tab_position`、`sidebar_width` 改了之后，热重载走 `relayout_if_changed`，不用重启。
 
@@ -327,18 +329,22 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 在标题条上按住拖，窗口跟着走；在标题条上单击，网格里不会出现选区；
    - 鼠标悬停在网格里的超链接上，左下角的状态条在网格里，不压在侧栏上；
    - 把 `sidebar_width` 改成 160 和 400 保存，侧栏宽度跟着变，网格列数随之改变。
-   - 把窗口拖到很窄：侧栏先变窄，网格保持 20 列左右；侧栏缩到大约 96 pt 以后，再窄才是网格变窄。
+   - 把窗口拖到很窄：侧栏先变窄，网格保持 20 列左右；侧栏缩到大约 96 pt 时窗口就拖不动了（最小尺寸），网格不会只剩一两列；右侧布局时红绿灯在网格上方，不压到侧栏上；Cmd+= 调大字号后，最小宽度跟着变大；
+   - tab 多到放不下时，滚到最后几个，再把窗口拉宽：tab 栏不会留着一段空白，活动 tab 仍然露出来。
 
    然后三种位置各跑一遍 1–3 项。
 7. 组字时的快捷键（命令表接入后）：用简体拼音输入 `ni` 但不上屏，再分别按 Cmd+T、Cmd+1、Cmd+V。每次命令都应该执行，组字被丢掉、候选窗消失，新 tab 里没有落进"你"或 "ni"（§10.3）。
 8. 热重载：
    - 改 `~/.config/kelp/config.toml` 里的 `[font] size` 并保存，字号马上变，不用重启；先用 Cmd+= 放大再改别的键（比如加一个不认识的键），放大后的字号不被重置；
    - 故意写一个语法错误保存：弹出提示，说保留了之前的设置，窗口里的东西都不变；改回去保存后正常；
-   - 同一个问题连续保存几次，只提示一次；
+   - 同一个问题连续保存几次，只提示一次；配置里有一项写错（比如 `size = "big"`）时启动，提示一次，之后保存一次不改的配置，不再提示；
    - 在应用菜单点 Reload configuration、或者按 ⌘⇧,，都会重读；有问题时每次手动重载都提示。
    - 改 `[font] family`（比如改成 "Monaco"）保存，字体马上换，tab 标题的字号和位置正常；改成一个没装的字体，提示 "Font not found: …, using Menlo"。
+   - 写 `[font] cell_height = 1.3` 保存：行距马上变大，行数变少，`tput lines` 跟着变；删掉这一行保存，回到原样。都不出现 "not used yet"；
+   - 写 `[text] bold_is_bright = true` 保存，跑 `printf '\e[1;31mbold red\e[0m\n'`：粗体变成亮红（9 号色）；写 `minimum_contrast = 7` 保存，暗色的命名色变得更亮，真彩色（`printf '\e[38;2;40;40;40mx\e[0m'`）不变；
+   - 没装任何 Nerd Font、`font.fallback` 里也没有时，在终端里 `printf '\ue0b0\uf113\n'`：提示一次 "Some icons need a Nerd Font. Install one, or add one to font.fallback."；再打印一次、或者 Cmd+= 改字号，都不再提示；把 `[font] fallback` 改成一个装了的 Nerd Font 保存，图标正常显示，不再提示。（渲染器在画到私用区码点时才知道缺字体，没有回调，app 每轮事件之后查 `Renderer::nerd_font_missing()`。）
 9. 主题和外观：
-   - 不写 `theme`（默认跟随系统）：系统设成浅色时启动，第一帧就是 Kelp Light，不先闪一下深色；在系统设置里切换浅色、深色，终端、tab 栏、红绿灯一起变；
+   - 不写 `theme`（默认跟随系统）：系统设成浅色时启动，第一帧就是 Kelp Light，不先闪一下深色（隐藏窗口的 `theme()` 一定有值，见 §8.4，这一条验的是画出来的颜色）；在系统设置里切换浅色、深色，终端、tab 栏、红绿灯一起变；
    - 写 `theme = "Kelp Light"` 保存：马上变成浅色，红绿灯也是浅色样式；这时切换系统外观，Kelp 不跟着变；删掉这一行保存，又跟随系统；
    - 写 `theme = "No Such Theme"`：提示 "theme `No Such Theme` was not found; using …"，其他设置照常生效；
    - 在 `~/.config/kelp/themes/` 里放一个 `mine.toml`，配置写 `theme = "mine"`，再改 `mine.toml` 的 `background` 保存：不用动 config.toml，颜色马上变；
@@ -364,7 +370,7 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 | 自带主题的数据 | 文件和列表条目由我加，代码归 kelp-31 | `crates/kelp-render/themes/*.toml`，由 `builtin_themes()` 导出 |
 | 选哪个主题、跟随系统、热重载 | 我（kelp-app） | 解析配置里的 `theme`、找文件、在外观变化或重载时切换 |
 | 调色板、997 推送、清动态颜色 | kelp-52（内核），接口由 kelp-f1 对齐 | `set_palette` 之后由内核处理（theming §10.8） |
-| 字体度量、`minimum_contrast`、`cell_height` | kelp-31 | 我在读到配置后调它的 setter |
+| 字体度量、`minimum_contrast`、`cell_height` | kelp-31 | 启动时放进 `RenderConfig`（`app::render_config`），重载时 `cell_height` 走 `set_font`，`[text]` 走 `set_minimum_contrast`、`set_bold_is_bright`（已接上） |
 
 和 kelp-31 已对齐的接口（2026-10-20，kelp-31 正在实现）：
 
@@ -397,8 +403,10 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 ```
 
 - **按名字找**：先找用户目录 `~/.config/kelp/themes/`，再找自带主题，用户的优先（theming §10.1）。
-  - 名字先规范化：转小写，空格换成 `-`，所以 `"Catppuccin Mocha"` 对应 `catppuccin-mocha.toml`。自带主题的名字也按这条规则比较。
+  - 名字先规范化：转小写，空格换成 `-`，常见的带重音的拉丁字母换成不带的，所以 `"Catppuccin Mocha"` 对应 `catppuccin-mocha.toml`，`"Rosé Pine"` 对应 `rose-pine.toml`。自带主题的名字也按这条规则比较。
   - 名字里有 `/`、`\` 或 `..` 的不当名字处理；相对路径不接受，提示 "use a theme name or an absolute path"。
+  - 用户目录里的主题是指向不存在的文件的符号链接时，报 "the link points to a missing file"，退回默认主题，不悄悄改用同名的自带主题。判断"不存在"看链接本身（`symlink_metadata`），因为 `exists()` 会跟随链接。
+  - 【待办】上 Windows 时，名字里的 `:` 也要拒绝（`C:x` 这类名字 join 之后会跳出 themes 目录），或者改成检查 `file.parent() == dir`。macOS 上 `:` 只是普通字符，现在不处理。
 - **Ghostty 等别家的主题文件**不能直接引用，要先用 `kelp import` 转换（用户决定 4）。
 - **找不到、或者 `from_toml` 返回 Err**：这一边退回默认的 Kelp Light 或 Kelp Dark，报一条配置问题，其他配置照常生效。
 - 表写法里只写了一边（比如只写 `dark`）：另一边用默认值，不报问题。
@@ -417,7 +425,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | 表（跟随系统） | `set_theme(None)` | 收到 `WindowEvent::ThemeChanged`，按新的明暗选 `light` 或 `dark` 那一套 |
 
 - **启动**：窗口先隐藏创建（现在就是这样），用 `window.theme()` 读系统当前的明暗，选好主题再交给渲染器，然后显示。这样第一帧就是对的颜色。实现是 `App::select_theme`，启动、重载、`ThemeChanged` 共用。
-  - 【待验证】macOS 上隐藏的窗口 `window.theme()` 能不能读到值。读不到（None）时按深色处理，等 `ThemeChanged` 到了再换。手动验证见 §7 第 9 项。
+  - 【事实】macOS 上 `window.theme()` 总是返回 `Some`，和窗口是否显示无关：先读窗口自己的 `appearance`（`set_theme(None)` 之后为 nil），读不到就用 `NSApp.effectiveAppearance`，连这个方法都没有时是 `Light`（winit 0.30.13 `src/platform_impl/macos/window_delegate.rs` 的 `theme()`）。所以不需要"读不到时按深色处理"的分支。第一帧颜色对不对，仍由 §7 第 9 项第一条手动确认。
 - **从固定改成跟随**（热重载时）：先 `set_theme(None)`，再用 `window.theme()` 读一次当前值（§2.6）。
 - **切换时做的事**，集中在 `App::apply_theme`。现在的 `set_theme` 就是它的雏形，已经有 `#[expect(dead_code)]`：
   1. `renderer.set_theme(theme)`；
@@ -430,7 +438,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 
 ### 8.5 标题栏和非活动窗口
 
-- 标题栏区域就是 tab 栏，画 `chrome_background`（Rust 字段 `tab_bar_bg`）。窗口失焦（`WindowEvent::Focused(false)`）时改画 `chrome_background_inactive`（新字段 `chrome_inactive_bg`，缺省时等于终端背景色）。
+- 标题栏区域就是 tab 栏，画 `chrome_background`（Rust 字段 `tab_bar_bg`）。窗口失焦（`WindowEvent::Focused(false)`）时改画 `chrome_background_inactive`（新字段 `chrome_inactive_bg`，缺省时由 chrome 和终端背景各混一半推导，并保证失焦时活动 tab 还认得出来，规则见 kelp-render.md 的推导表）。
 - 实现：app 交给 `tabbar::build` 的颜色在失焦时把 `tab_bar_bg` 换成 `chrome_inactive_bg`（`chrome_colors`），`tabbar::build` 的签名不变。颜色本来就在 `TabBarKey` 里，焦点变了 key 跟着变，tab 栏就会重建。tab 的文字颜色不变，只换背景。【推断】原生标题栏失焦时文字也会变淡，先看效果再决定要不要跟。
 
 ### 8.6 [ui] token 和 UiColors 的对应
@@ -440,7 +448,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | TOML `[ui]` | `UiColors` 字段 | 缺省时的推导 |
 |---|---|---|
 | `chrome_background` | `tab_bar_bg` | 深色主题：背景往前景方向混 4%；浅色主题：往黑色方向混 4% |
-| `chrome_background_inactive` | **新增** `chrome_inactive_bg` | 终端背景色 |
+| `chrome_background_inactive` | **新增** `chrome_inactive_bg` | chrome 和终端背景各一半；和活动 tab 的对比度不到 1.1 时再拉开（kelp-render.md） |
 | `tab_active_background` | `tab_active_bg` | chrome 往 text 方向混 12% |
 | `tab_hover_background` | `tab_hover_bg` | chrome 往 text 方向混 6% |
 | 不开放配置 | `close_hover_bg` | tab_active 往 text 方向混 10% |
@@ -455,14 +463,33 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 
 ### 8.7 可读性
 
-- `[text] minimum_contrast`：默认 1.1（用户决定 6），只作用于命名色，不动真彩色（theming §10.3）。实现在 kelp-31，app 读到值后调 `RenderConfig` 的 setter。
-- `[text] bold_is_bright`：默认 false。【待对齐】粗体换亮色是在内核出快照时做，还是在渲染端取色时做，要问 kelp-31 和 kelp-52。app 这边只负责把值传过去。
+- `[text] minimum_contrast`：默认 1.1（用户决定 6），只作用于命名色，不动真彩色（theming §10.3）。实现在 kelp-31，已接上（见上表）。
+- `[text] bold_is_bright`：默认 false。【事实】在渲染端解析网格颜色时做（kelp-render main 908ba22），内核不管。app 只负责把值传过去，已接上。
 
 ### 8.8 自带主题
 
-- 名单见 theming §10.4：Kelp Dark、Kelp Light，加上 Catppuccin ×4、Dracula、Nord、Solarized ×2、Rosé Pine ×3、One Dark、GitHub ×2、Gruvbox ×2、Tokyo Night ×2、Kanagawa、Everforest。
-- 配色值从各项目的官方仓库取，一个主题一个文件。文件头写上游仓库、路径和版本（提交号），许可全文放在 `crates/kelp-render/themes/licenses/`。每个主题都在 `scripts/third-party-licenses.sh` 的 `vendored` 列表里登记，登记和加文件在同一个提交里。
-- 只取颜色，`[ui]` 一律留空让它推导。上游明确给了 UI 色（比如 Catppuccin 的 mantle/crust）时可以填，填之前对一下 §8.6 的对比度要求。
+- 现在的名单（19 个）：Kelp Dark、Kelp Light，加上 Catppuccin Latte、Frappé、Macchiato、Mocha，Dracula，Everforest Dark、Light，Gruvbox Dark、Light，Kanagawa Wave，Nord，One Dark，Rosé Pine、Moon、Dawn，Solarized Dark、Light。
+  - 和 theming §10.4 的名单不同（kelp-f1 2026-10-20 定）：不带 GitHub（Kelp Light 本来就是从 Primer 改的，再带一套重复，还有商标风险）；不带 Tokyo Night（Apache-2.0，按 AGENTS.md 上游的名字不能出现在产品里，而主题名会显示出来；用户可以等 `kelp import` 做好后从 Ghostty 导入）；Everforest 带了浅色和深色两套（上游默认的 medium 背景）；Kanagawa 只带默认的 Wave。
+  - 主题名沿用上游项目自己的名字，属于描述性使用。不用上游的 logo，不写"官方"之类的字样。
+- 来源（都核实过许可，都是 MIT，整棵树里都没有 NOTICE）：
+
+  | 主题 | 仓库和提交 | 取值的文件 | 许可全文 |
+  |---|---|---|---|
+  | Catppuccin ×4 | catppuccin/ghostty b0b03cc | `themes/catppuccin-*.conf` | `LICENSE-catppuccin` |
+  | Dracula | dracula/ghostty b0e6459 | `dracula` | `LICENSE-dracula` |
+  | Everforest ×2 | sainnhe/everforest 85a86eb | `autoload/everforest.vim` 的调色板，`colors/everforest.vim` 的终端色映射 | `LICENSE-everforest` |
+  | Gruvbox ×2 | gruvbox-community/gruvbox 180ad85 | `colors/gruvbox.vim` 的 `g:terminal_color_*` | `LICENSE-gruvbox` |
+  | Kanagawa Wave | rebelot/kanagawa.nvim bb85e4b | `extras/ghostty/kanagawa-wave` | `LICENSE-kanagawa` |
+  | Nord | nordtheme/alacritty 9949642 | `src/nord.yaml` | `LICENSE-nord` |
+  | One Dark | joshdick/onedark.vim 47bec7a | `term/One Dark.Xresources`（atom/one-dark-syntax 只有语法配色，没有终端 16 色） | `LICENSE-one-dark` |
+  | Rosé Pine ×3 | rose-pine/ghostty d8b4ec0 | `dist/rose-pine*` | `LICENSE-rose-pine` |
+  | Solarized ×2 | altercation/solarized 62f656a | `xresources/solarized`（浅色按文件里注释掉的 Light 一段换 base 色） | `LICENSE-solarized` |
+
+  - Gruvbox：原作者的仓库 morhetz/gruvbox 没有 LICENSE 文件，只在 README 里写了 "License: MIT/X11"；gruvbox-community 的 LICENSE.md 是社区维护者 2018 年加的，版权人写的是原作者。这一点写在主题文件头里。
+- 一个主题一个文件，文件名就是规范化后的名字。文件头写上游仓库、提交、取值的文件和版权行，`Kelp:` 开头的行说明做了哪些转换。许可全文放在同目录的 `LICENSE-*`（一个上游一份），并在 `scripts/third-party-licenses.sh` 的 `vendored` 列表里登记，登记和加文件在同一个提交里。
+- 只取终端颜色（前景、背景、光标、选区、16 色），`[ui]` 一律留空让它推导。上游没有给光标或选区颜色时不写，用推导值。
+- 规范化时常见的带重音的拉丁字母换成不带的（`themes::normalize`），所以写 `"Rose Pine"` 或 `"catppuccin-frappe"` 也能找到。
+- 生成方式：一次性脚本读下载下来的上游文件，转成 TOML，不进仓库。以后更新上游版本时，重新取值并改文件头里的提交号。
 - Kelp Light 和 Kelp Dark 是现在 `Theme::light()` 和 `dark()` 的值，kelp-31 把它们改成 TOML 文件。
 
 ### 8.9 测试
@@ -489,6 +516,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | `[colors.terminal]`、`[colors.ui]` | 和主题文件相同 | 空 | 由 `ThemeOverrides::from_table` 逐项报问题 |
 | `[text] minimum_contrast` | 浮点数，1–21 | 1.1 | 换成默认值 |
 | `[text] bold_is_bright` | 布尔 | false | 换成默认值 |
+| `[cursor] blink` | 布尔 | true | 换成默认值（重载时保留旧值） |
 | `[window] tab_position` | `"top"` / `"left"` / `"right"` | `"top"` | 换成默认值 |
 | `[window] sidebar_width` | 数字，160–400（pt） | 220 | 超出范围时夹到范围内，并报问题 |
 | `[font] cell_height` | 浮点倍数，0.8–2.0，乘在字体的自然行高上 | 1.0 | 换成默认值 |
@@ -518,9 +546,10 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   |---|---|
   | `font` 的 family、fallback | `renderer.set_font(FontConfig)`（已接上），成功后重建 `tab_ui`、`status_ui` 两个 UiList（按建的时候的字体度量排版，不重建的话下一帧还会按旧字体的尺寸画一次），用 `grid_size_for(chrome.grid)` 重算网格。失败时渲染器保持原样，报 "font: …; keeping the previous font"，并把配置里这两项改回渲染器在用的，下次重载会再试。新字体装不上时照启动时的规则报问题 |
   | `font.size` | 和 Cmd+=/- 一样走 `set_font_size`，每轮事件最多生效一次 |
-  | `cell_height` | 渲染端还没有接口，提示 "not used yet" |
+  | `cell_height` | 和字体族一起走 `renderer.set_font`（只改行高时也是），重算网格；换不上时改回渲染器在用的值 |
   | 主题（选择、覆盖项、主题文件的内容） | **每次重载都重新选**，和当前的 `Theme` 不同时调 `apply_theme`（§8.4），相同时什么也不做 |
-  | `minimum_contrast`、`bold_is_bright` | 渲染端的 setter 还没有，提示 "not used yet" |
+  | `minimum_contrast`、`bold_is_bright` | `renderer.set_minimum_contrast`、`set_bold_is_bright`，重画一帧 |
+  | `[cursor] blink` | `Changes::cursor` 为真。光标闪烁的接线归 kelp-aa，现在只记一条 debug 日志 |
   | `tab_position`、`sidebar_width` | `relayout` |
   | 都没变 | 什么也不做 |
 
@@ -531,10 +560,13 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   - 文件是 0 字节：当作不可用，保留旧配置。有些编辑器保存时先截断再写，重载正好读在中间就是空文件。自动重载时不提示，等写完的那个事件再读；手动重载时提示 "the file is empty"。真想回到默认值就删掉文件；
   - 单项有问题：照常应用其余部分，报问题。写了但不能用的项，启动时换成默认值，**重载时保留正在用的值**，问题的结尾分别是 "using the default" 和 "keeping the previous value"。没写的项一律用默认值，删掉一个键就是要默认值；
   - 提示的正文分两段：先是问题（整份没用上时后面跟一句 "Kelp kept the previous settings."），再是读进来了但还不能马上生效的项（比如 "apply after Kelp restarts"），两段之间空一行，结语不跟在后者后面；
-  - 报问题沿用 kelp-aa 现有的窗口提示（`report_config_problems`）。问题列表和上次一样时不再提示，免得每保存一次就弹一次。顶部的浮层和 "Open config file" 按钮（theming §10.1）以后再做。
+  - 报问题沿用 kelp-aa 现有的窗口提示（`report_config_problems`）。问题列表和上次一样时不再提示，免得每保存一次就弹一次。比较的口径（`config::problem_keys`、`App::reported_problems`）：
+    - 只比配置和主题的问题，并且去掉结尾"这一项怎么处理"的说明。同一个问题启动时以 "using the default" 结尾，重载时以 "keeping the previous value" 结尾，按整句比的话，启动后第一次保存会把它再弹一次（复查员用探针测试证实过）；
+    - 字体缺失的问题不参与比较。它只在字体设置变了时才出现，出现了就提示；
+    - 系统切换明暗时只换掉主题那部分问题（`theme_problems`、`reload::replace_theme_problems`），配置本身的问题保留，下次重载照样能对上。顶部的浮层和 "Open config file" 按钮（theming §10.1）以后再做。
 - **菜单**：在应用菜单里加 "Reload configuration"（⌘⇧,，和 Ghostty 一样）。【实测】（进程内合成 NSEvent）key equivalent 要写成 Shift 之后的字符 `<` 加 Cmd+Shift；写 `,` 加 Shift 匹配不上，和 Cmd+Shift+[ 要写 `{` 是同一回事。真实键盘上的表现放进手动验证。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
 - 只看关心的文件：目录里别的文件（Kelp 自己写的会话记录、编辑器的交换文件）变了不触发。【限制】启动时配置目录还不存在、之后才建的，盯不到，要用菜单重载一次或者重启。
-- 字体族、回退列表、字号、主题、`[colors]`、`[window]` 改了都马上生效。`cell_height`、`[text]` 还没接到渲染端，启动时也没用上，所以提示 "not used yet"，不说"重启后生效"。
+- 配置文件里的所有项改了都马上生效，没有"重启后生效"或"not used yet"的提示了。
 - 【待验证】Kelp 自己会不会触发重载：Kelp 从不写配置文件，只有 `kelp import --write` 会写，那时触发一次重载正好。
 
 ### 9.3 配置导入（`kelp import`）
