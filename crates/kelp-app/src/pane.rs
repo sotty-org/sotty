@@ -605,7 +605,7 @@ mod tests {
             ctx,
             (800, 400),
             2.0,
-            crate::app::render_config(),
+            crate::app::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();

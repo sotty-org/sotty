@@ -31,6 +31,7 @@ use kelp_render::{
 };
 
 use crate::commands::{self, Action, Platform};
+use crate::config::{self, Config};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
@@ -43,11 +44,13 @@ use crate::tabs::{TabId, TabList};
 pub type CoreFactory = Box<dyn Fn(&TermConfig) -> Box<dyn TerminalCore>>;
 
 /// 终端字体和留白。v1 写死，之后从配置文件读。
-pub(crate) fn render_config() -> RenderConfig {
+/// 用户配置 → 渲染器配置。
+// TODO(kelp-render): FontConfig 有了 `fallback: Vec<String>` 以后接上 config.font.fallback。
+pub(crate) fn render_config(config: &Config) -> RenderConfig {
     RenderConfig {
         font: FontConfig {
-            family: "Menlo".to_owned(),
-            size_pt: 13.0,
+            family: config.font.family.clone(),
+            size_pt: config.font.size,
             language: None,
             thicken: false,
         },
@@ -160,6 +163,10 @@ struct WindowState {
 
 pub struct App {
     proxy: EventLoopProxy<UserEvent>,
+    /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
+    config: Config,
+    /// 读配置时发现的问题，窗口出来后告诉用户一次。
+    config_problems: Vec<String>,
     core_factory: Option<CoreFactory>,
     window: Option<WindowState>,
     tabs: TabList,
@@ -188,10 +195,16 @@ pub struct App {
 
 impl App {
     /// `core_factory` 为 `None` 时只开窗口和 tab，不启动 shell（还没有可用的内核后端）。
-    pub fn new(proxy: EventLoopProxy<UserEvent>, core_factory: Option<CoreFactory>) -> Self {
+    pub fn new(
+        proxy: EventLoopProxy<UserEvent>,
+        core_factory: Option<CoreFactory>,
+        loaded: config::Loaded,
+    ) -> Self {
         Self {
             proxy,
             core_factory,
+            config: loaded.config,
+            config_problems: loaded.problems,
             window: None,
             tabs: TabList::default(),
             panes: HashMap::new(),
@@ -234,7 +247,7 @@ impl App {
             window.clone(),
             (size.width, size.height),
             window.scale_factor(),
-            render_config(),
+            render_config(&self.config),
             Arc::new(move || {
                 let _ = proxy.send_event(UserEvent::RenderWake);
             }),
@@ -243,6 +256,7 @@ impl App {
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
         window.set_visible(true);
+        self.report_config_problems(&window);
 
         info!(
             "window created, scale factor {}, grid {}x{}",
@@ -951,6 +965,30 @@ impl App {
         self.set_hover(link);
     }
 
+    /// 配置文件有问题（已经用默认值启动）：在窗口上挂一个不阻塞的原生提示，只提示一次。
+    fn report_config_problems(&mut self, window: &Window) {
+        let problems = std::mem::take(&mut self.config_problems);
+        if problems.is_empty() {
+            return;
+        }
+        let detail = config_problem_detail(&problems);
+        #[cfg(target_os = "macos")]
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe {
+                kelp_platform::notice(
+                    handle.ns_view,
+                    "Some settings could not be applied",
+                    &detail,
+                )
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (window, detail);
+    }
+
     /// 按现在的指针位置、tab 布局和各 tab 的 bypass 标记设置原生 tooltip。每轮事件之后都调
     /// （见 `about_to_wait`），所以 tab 关闭、切换、布局变化、agent 退出之后不会残留。
     fn update_tooltip(&mut self) {
@@ -1394,6 +1432,23 @@ pub(crate) fn wake_plan(
     }
 }
 
+/// 提示框里的说明：最多列 [`MAX_SHOWN_PROBLEMS`] 条，每条清理过（里面可能引用了文件内容）。
+fn config_problem_detail(problems: &[String]) -> String {
+    let mut lines: Vec<String> = problems
+        .iter()
+        .take(MAX_SHOWN_PROBLEMS)
+        .map(|p| crate::sanitize::clean(p, 300))
+        .collect();
+    if problems.len() > MAX_SHOWN_PROBLEMS {
+        lines.push(format!("and {} more", problems.len() - MAX_SHOWN_PROBLEMS));
+    }
+    lines.push(String::new());
+    lines.push("Kelp started with the default value for each of these.".to_owned());
+    lines.join("\n")
+}
+
+const MAX_SHOWN_PROBLEMS: usize = 8;
+
 /// 渲染要的醒来时间和 agent 要的取早的那个；都没有就只等事件。
 pub(crate) fn wait_until(render: Option<Instant>, agent: Option<Instant>) -> ControlFlow {
     match render.into_iter().chain(agent).min() {
@@ -1568,7 +1623,7 @@ fn grid_rect(window: Rect) -> Rect {
 /// 第一个格子左上角在窗口里的物理像素坐标：网格区域的原点加上留白，算法和渲染器的
 /// `Frame::pane` 一致。渲染端的 `ime_cursor_area` 进 main 以后，候选窗改用它给的坐标。
 fn grid_origin_px(scale_factor: f64) -> (u32, u32) {
-    let pad = (render_config().padding as f64 * scale_factor).round() as u32;
+    let pad = (RenderConfig::default().padding as f64 * scale_factor).round() as u32;
     let top = (f64::from(tabbar::BAR_HEIGHT) * scale_factor).round() as u32;
     (pad, top + pad)
 }
@@ -1849,6 +1904,30 @@ mod tests {
             cell_at((50.0, 12.0 + 32.0 * 24.0), (12, 12), (16, 32), GRID),
             None
         );
+    }
+
+    #[test]
+    fn config_reaches_the_renderer_font() {
+        let mut config = Config::default();
+        config.font.family = "Maple Mono NF CN".to_owned();
+        config.font.size = 15.0;
+        let rc = render_config(&config);
+        assert_eq!(
+            (rc.font.family.as_str(), rc.font.size_pt),
+            ("Maple Mono NF CN", 15.0)
+        );
+        assert_eq!(render_config(&Config::default()).font.family, "Menlo");
+    }
+
+    #[test]
+    fn config_problems_are_listed_cleaned_and_capped() {
+        let problems: Vec<String> = (0..10).map(|i| format!("problem {i}\u{202E}")).collect();
+        let detail = config_problem_detail(&problems);
+        assert!(detail.starts_with("problem 0\nproblem 1\n"), "{detail}");
+        assert!(!detail.contains('\u{202E}'));
+        assert!(!detail.contains("problem 8"));
+        assert!(detail.contains("and 2 more"));
+        assert!(detail.ends_with("Kelp started with the default value for each of these."));
     }
 
     #[test]

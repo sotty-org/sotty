@@ -469,7 +469,7 @@ mod tests {
             GpuContext::new().unwrap(),
             ((w * scale) as u32, (h * scale) as u32),
             f64::from(scale),
-            crate::app::render_config(),
+            crate::app::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
@@ -559,7 +559,7 @@ mod tests {
             GpuContext::new().unwrap(),
             ((w * scale) as u32, (BAR_HEIGHT * scale) as u32),
             f64::from(scale),
-            crate::app::render_config(),
+            crate::app::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
