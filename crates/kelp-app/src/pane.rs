@@ -212,6 +212,41 @@ impl Pane {
         }
     }
 
+    /// 鼠标手势的结果（见 `mouse::Pointer`）交给内核：选区操作直接给，上报事件补上坐标、
+    /// 像素和修饰键后编码给程序（没开上报时内核什么也不发）。返回要不要重画（选区变了）。
+    pub fn apply_mouse(
+        &self,
+        outs: &[crate::mouse::Out],
+        point: kelp_core::ViewPoint,
+        pixel: (u32, u32),
+        mods: kelp_core::Modifiers,
+    ) -> bool {
+        let mut redraw = false;
+        for out in outs {
+            match *out {
+                crate::mouse::Out::Select(op) => {
+                    self.core.lock().select(op);
+                    redraw = true;
+                }
+                crate::mouse::Out::Report(kind) => {
+                    let event = kelp_core::MouseEvent {
+                        kind,
+                        point,
+                        pixel,
+                        mods,
+                    };
+                    self.encode(|core, out| core.encode_mouse(&event, out));
+                }
+            }
+        }
+        redraw
+    }
+
+    /// 上次画出来的快照里有没有选区（Shift+点击扩展选区时用，不用为它锁内核）。
+    pub fn has_selection(&self) -> bool {
+        self.snapshot.selection.is_some()
+    }
+
     pub fn paste(&self, text: &str) {
         self.encode(|core, out| {
             core.encode_paste(text, out);
@@ -597,6 +632,95 @@ mod tests {
         )));
     }
 
+    /// 手势经 Pane 交给内核：拖动是 Clear → Start → Update，双击直接 Start(Word)；开了鼠标
+    /// 上报时按下、拖动、松开都按坐标、像素、修饰键发给程序，不碰选区。
+    #[test]
+    fn mouse_gestures_reach_the_core_as_selections_or_reports() {
+        use crate::fake_core::Call;
+        use crate::mouse::Pointer;
+        use kelp_core::{
+            Modifiers, MouseButton, MouseEventKind, MouseTracking, SelectOp, SelectionKind,
+            ViewPoint,
+        };
+
+        let run = spawn("sleep 2");
+        let take = |run: &Running| std::mem::take(&mut *run.calls.lock().unwrap());
+        let p = |row, col| ViewPoint { row, col };
+        let none = Modifiers::empty();
+        let t = std::time::Instant::now();
+        let mut ptr = Pointer::default();
+        let modes = || *run.modes.lock().unwrap();
+
+        let outs = ptr.press(MouseButton::Left, p(0, 2), none, &modes(), false, t);
+        assert!(run.pane.apply_mouse(&outs, p(0, 2), (20, 5), none));
+        let outs = ptr.moved(p(0, 7), &modes());
+        assert!(run.pane.apply_mouse(&outs, p(0, 7), (70, 5), none));
+        ptr.release(MouseButton::Left);
+        assert_eq!(
+            take(&run),
+            [
+                Call::Select(SelectOp::Clear),
+                Call::Select(SelectOp::Start {
+                    point: p(0, 2),
+                    kind: SelectionKind::Char
+                }),
+                Call::Select(SelectOp::Update { point: p(0, 7) }),
+            ]
+        );
+
+        let t2 = t + std::time::Duration::from_millis(100);
+        let outs = ptr.press(MouseButton::Left, p(0, 2), none, &modes(), true, t2);
+        run.pane.apply_mouse(&outs, p(0, 2), (20, 5), none);
+        ptr.release(MouseButton::Left);
+        assert_eq!(
+            take(&run),
+            [Call::Select(SelectOp::Start {
+                point: p(0, 2),
+                kind: SelectionKind::Word
+            })]
+        );
+
+        // htop 之类：开了 1002，按下、拖动、松开都发给程序。
+        run.modes.lock().unwrap().mouse = MouseTracking::Drag;
+        let t3 = t + std::time::Duration::from_secs(5);
+        let ctrl = Modifiers::CTRL;
+        let outs = ptr.press(MouseButton::Left, p(3, 4), ctrl, &modes(), false, t3);
+        assert!(!run.pane.apply_mouse(&outs, p(3, 4), (40, 60), ctrl));
+        let outs = ptr.moved(p(3, 5), &modes());
+        run.pane.apply_mouse(&outs, p(3, 5), (50, 60), ctrl);
+        let outs = ptr.release(MouseButton::Left);
+        run.pane.apply_mouse(&outs, p(3, 5), (50, 60), ctrl);
+        let calls = take(&run);
+        let kinds: Vec<_> = calls
+            .iter()
+            .map(|c| match c {
+                Call::Mouse(ev) => {
+                    assert_eq!(ev.mods, ctrl);
+                    (ev.kind, ev.point, ev.pixel)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (MouseEventKind::Press(MouseButton::Left), p(3, 4), (40, 60)),
+                (
+                    MouseEventKind::Move {
+                        button: Some(MouseButton::Left)
+                    },
+                    p(3, 5),
+                    (50, 60)
+                ),
+                (
+                    MouseEventKind::Release(MouseButton::Left),
+                    p(3, 5),
+                    (50, 60)
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn key_and_ime_text_reach_child_with_kelp_env() {
         let script = r#"read -r a; read -r b; printf "got:%s|%s|%s" "$a" "$b" "$TERM_PROGRAM""#;
@@ -870,6 +994,93 @@ mod tests {
         assert!(pane.wheel(10_000, at, (0, 0), none));
         assert_eq!(pane.refresh_snapshot().viewport.display_offset, history);
         assert!(!pane.wheel(3, at, (0, 0), none));
+    }
+
+    /// 端到端：真内核里拖选、双击、三击、Option 块选，选出来的文字就是 selection_text
+    /// （Cmd+C 复制的内容）。
+    #[test]
+    #[cfg(feature = "alacritty")]
+    fn mouse_selection_text_matches_on_a_real_core() {
+        use kelp_core::{Modifiers, MouseButton, ViewPoint};
+        use kelp_term::alacritty::AlacrittyTerminal;
+
+        use crate::mouse::Pointer;
+
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let options = SpawnOptions {
+            shell: Some((
+                "/bin/sh".into(),
+                vec!["-c".into(), "printf 'hello world\\nabcdef ghij\\n'".into()],
+            )),
+            ..Default::default()
+        };
+        let core = Box::new(AlacrittyTerminal::new(&config));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        wait_exit(&notes);
+        pane.refresh_snapshot();
+
+        let p = |row, col| ViewPoint { row, col };
+        let none = Modifiers::empty();
+        let mut ptr = Pointer::default();
+        let mut t = std::time::Instant::now();
+        let mut gesture = |pane: &mut Pane, clicks: &[ViewPoint], drag: Option<ViewPoint>, mods| {
+            t += std::time::Duration::from_secs(5);
+            for (i, &at) in clicks.iter().enumerate() {
+                let now = t + std::time::Duration::from_millis(100 * i as u64);
+                let has = pane.refresh_snapshot().selection.is_some();
+                let outs = ptr.press(MouseButton::Left, at, mods, &Default::default(), has, now);
+                pane.apply_mouse(&outs, at, (0, 0), mods);
+                if let Some(to) = drag {
+                    let outs = ptr.moved(to, &Default::default());
+                    pane.apply_mouse(&outs, to, (0, 0), mods);
+                }
+                ptr.release(MouseButton::Left);
+            }
+            pane.core().lock().selection_text()
+        };
+
+        // 拖选 "world"。
+        assert_eq!(
+            gesture(&mut pane, &[p(0, 6)], Some(p(0, 10)), none).as_deref(),
+            Some("world")
+        );
+        // 单击不拖：选区清掉。
+        assert_eq!(gesture(&mut pane, &[p(0, 6)], None, none), None);
+        // 双击选词，三击选行。
+        assert_eq!(
+            gesture(&mut pane, &[p(0, 1), p(0, 1)], None, none).as_deref(),
+            Some("hello")
+        );
+        // 整行选区带不带行尾换行是各后端自己的约定（alacritty 带），只比内容。
+        assert_eq!(
+            gesture(&mut pane, &[p(1, 2), p(1, 2), p(1, 2)], None, none)
+                .as_deref()
+                .map(|t| t.trim_end_matches('\n')),
+            Some("abcdef ghij")
+        );
+        // 块选：两行的第 1–3 列。
+        assert_eq!(
+            gesture(&mut pane, &[p(0, 1)], Some(p(1, 3)), Modifiers::ALT).as_deref(),
+            Some("ell\nbcd")
+        );
+        // Shift+点击扩展：先选 "hello"，再 Shift+点击第二行第 3 列。
+        gesture(&mut pane, &[p(0, 0)], Some(p(0, 4)), none);
+        assert_eq!(
+            gesture(&mut pane, &[p(1, 3)], None, Modifiers::SHIFT).as_deref(),
+            Some("hello world\nabcd")
+        );
     }
 
     #[test]

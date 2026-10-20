@@ -188,6 +188,10 @@ pub struct App {
     prober: Option<probe::Prober>,
     /// 触控板像素级滚动攒下的不满一行的余数。
     pixel_scroll: crate::mouse::PixelScroll,
+    /// 网格上的鼠标手势：连击计数、正在拖的选区或正在上报给程序的按键。
+    mouse: crate::mouse::Pointer,
+    /// 拖选区到网格外时，下一次自动滚动的时间。
+    autoscroll_at: Option<Instant>,
     /// 为 agent 定的下一次醒来（融合窗口结束、补探测）。到点后在 about_to_wait 里处理。
     agent_wake_at: Option<Instant>,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
@@ -223,6 +227,8 @@ impl App {
             prober: None,
             agent_wake_at: None,
             pixel_scroll: Default::default(),
+            mouse: Default::default(),
+            autoscroll_at: None,
             tokens: Tokens::default(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
@@ -481,6 +487,14 @@ impl App {
 
     /// agent 的定时事情到点了：补上被推迟的探测；融合窗口结束让 tab 图标变了，重画
     /// （tab 栏按状态缓存，状态变了才重建），用户正看着的那次 done 记为已读。
+    /// 除了渲染以外要按时醒来的事：agent 的定时（融合窗口、补探测）和拖选区的自动滚动。
+    fn timers(&self) -> Option<Instant> {
+        [self.agent_wake_at, self.autoscroll_at]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
     fn agent_timers(&mut self, now: Instant) {
         let due: Vec<TabId> = self
             .panes
@@ -976,12 +990,13 @@ impl App {
             w.tab_hover = tab_hit;
             self.redraw();
         }
-        let link = if self.in_tab_bar(pos) {
-            None
-        } else {
-            self.link_under(pos)
-        };
+        let in_bar = self.in_tab_bar(pos);
+        let link = if in_bar { None } else { self.link_under(pos) };
         self.set_hover(link);
+        // 正在拖选区时，指针跑到 tab 栏上也要跟着（往上自动滚动）。
+        if !in_bar || self.mouse.selecting() {
+            self.grid_move(pos);
+        }
     }
 
     /// 配置文件有问题（已经用默认值启动），或者配置里的字体没装：在窗口上挂一个不阻塞的
@@ -1182,6 +1197,7 @@ impl App {
             mods.control_key()
         };
         if !wanted {
+            self.grid_press(kelp_core::MouseButton::Left);
             return;
         }
         // 按点击这一刻指针下的内容来，不用悬停时缓存的链接：之后内容可能滚动过了。
@@ -1189,6 +1205,119 @@ impl App {
         self.set_hover(link.clone());
         if let Some(link) = link {
             open_link(&link.uri);
+        }
+    }
+
+    /// 指针所在的格子（贴到网格里）、相对网格原点的物理像素、指针相对网格顶边的像素和网格高度。
+    fn grid_point(&self, pos: (f64, f64)) -> Option<(ViewPoint, (u32, u32), f64, f64)> {
+        let w = self.window.as_ref()?;
+        let m = w.renderer.cell_metrics();
+        let grid = w.grid.current();
+        let origin = grid_origin_px(w.chrome.grid, w.window.scale_factor());
+        let (point, pixel) = cell_clamped(pos, origin, (m.cell_w, m.cell_h), grid);
+        let y = pos.1 - f64::from(origin.1);
+        let height = f64::from(grid.rows) * f64::from(m.cell_h);
+        Some((point, pixel, y, height))
+    }
+
+    /// 网格上按下鼠标键：交给 `mouse::Pointer` 决定是上报给程序还是选区。
+    fn grid_press(&mut self, button: kelp_core::MouseButton) {
+        let Some(pos) = self.pointer else { return };
+        if self.in_tab_bar(pos) {
+            return;
+        }
+        let Some((point, pixel, _, _)) = self.grid_point(pos) else {
+            return;
+        };
+        let Some(pane) = self.active_pane() else {
+            return;
+        };
+        let modes = pane.core().lock().modes();
+        let has_selection = pane.has_selection();
+        let mods = keymap::modifiers(self.modifiers.state());
+        let outs = self
+            .mouse
+            .press(button, point, mods, &modes, has_selection, Instant::now());
+        self.apply_mouse(&outs, point, pixel);
+    }
+
+    fn grid_release(&mut self, button: kelp_core::MouseButton) {
+        let outs = self.mouse.release(button);
+        self.autoscroll_at = None;
+        let Some((point, pixel, _, _)) = self.pointer.and_then(|pos| self.grid_point(pos)) else {
+            return;
+        };
+        self.apply_mouse(&outs, point, pixel);
+    }
+
+    /// 指针移动（在网格上，或者正拖着选区出了网格）。
+    fn grid_move(&mut self, pos: (f64, f64)) {
+        let Some((point, pixel, y, height)) = self.grid_point(pos) else {
+            return;
+        };
+        let Some(pane) = self.active_pane() else {
+            return;
+        };
+        let modes = pane.core().lock().modes();
+        let outs = self.mouse.moved(point, &modes);
+        self.apply_mouse(&outs, point, pixel);
+        // 拖出网格上下边缘：开始自动滚动（之后由 about_to_wait 按时推进）。
+        if self.mouse.selecting() && self.autoscroll_at.is_none() {
+            let cell_h = self
+                .window
+                .as_ref()
+                .map_or(0.0, |w| f64::from(w.renderer.cell_metrics().cell_h));
+            if crate::mouse::autoscroll_lines(y, height, cell_h) != 0 {
+                self.autoscroll_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// 拖选区停在网格外：滚一次视口，选区端点跟到边缘那一行，再定下一次。
+    fn autoscroll(&mut self, now: Instant) {
+        self.autoscroll_at = None;
+        if !self.mouse.selecting() {
+            return;
+        }
+        let Some(pos) = self.pointer else { return };
+        let Some((_, pixel, y, height)) = self.grid_point(pos) else {
+            return;
+        };
+        let Some(w) = &self.window else { return };
+        let cell_h = f64::from(w.renderer.cell_metrics().cell_h);
+        let rows = w.grid.current().rows;
+        let lines = crate::mouse::autoscroll_lines(y, height, cell_h);
+        if lines == 0 {
+            return;
+        }
+        if let Some(pane) = self.active_pane()
+            && crate::mouse::viewport_can_move(pane.snapshot.viewport, lines)
+        {
+            pane.core()
+                .lock()
+                .scroll_viewport(ViewportScroll::Lines(lines));
+        }
+        if let Some(out) = self.mouse.edge_update(rows, lines) {
+            let point = match out {
+                crate::mouse::Out::Select(kelp_core::SelectOp::Update { point }) => point,
+                _ => ViewPoint { row: 0, col: 0 },
+            };
+            self.apply_mouse(&[out], point, pixel);
+        }
+        self.autoscroll_at = Some(now + crate::mouse::AUTOSCROLL_EVERY);
+    }
+
+    /// 把鼠标手势的结果交给活动 pane：选区操作给内核，上报事件按当前修饰键编码给程序。
+    fn apply_mouse(&mut self, outs: &[crate::mouse::Out], point: ViewPoint, pixel: (u32, u32)) {
+        if outs.is_empty() {
+            return;
+        }
+        let mods = keymap::modifiers(self.modifiers.state());
+        if self
+            .active_pane()
+            .is_some_and(|pane| pane.apply_mouse(outs, point, pixel, mods))
+        {
+            self.redraw();
         }
     }
 
@@ -1321,6 +1450,9 @@ impl ApplicationHandler<UserEvent> for App {
         if self.agent_wake_at.is_some_and(|t| t <= now) {
             self.agent_timers(now);
         }
+        if self.autoscroll_at.is_some_and(|t| t <= now) {
+            self.autoscroll(now);
+        }
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
         self.update_tooltip();
         // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
@@ -1339,13 +1471,13 @@ impl ApplicationHandler<UserEvent> for App {
             )
         });
         match plan {
-            Wake::At(t) => event_loop.set_control_flow(wait_until(Some(t), self.agent_wake_at)),
+            Wake::At(t) => event_loop.set_control_flow(wait_until(Some(t), self.timers())),
             Wake::Now => {
                 self.redraw_if_due();
                 self.redraw();
-                event_loop.set_control_flow(wait_until(None, self.agent_wake_at));
+                event_loop.set_control_flow(wait_until(None, self.timers()));
             }
-            Wake::Wait => event_loop.set_control_flow(wait_until(None, self.agent_wake_at)),
+            Wake::Wait => event_loop.set_control_flow(wait_until(None, self.timers())),
         }
     }
 
@@ -1422,7 +1554,18 @@ impl ApplicationHandler<UserEvent> for App {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
-            } => self.release_click(event_loop),
+            } => {
+                self.release_click(event_loop);
+                self.grid_release(kelp_core::MouseButton::Left);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(button) = core_button(button) {
+                    match state {
+                        ElementState::Pressed => self.grid_press(button),
+                        ElementState::Released => self.grid_release(button),
+                    }
+                }
+            }
             WindowEvent::Resized(size) => {
                 // 进出全屏也会来一次 Resized，红绿灯的让位跟着重读。
                 if let Some(w) = &mut self.window {
@@ -1559,6 +1702,18 @@ fn config_problem_detail(problems: &[String]) -> String {
 }
 
 const MAX_SHOWN_PROBLEMS: usize = 8;
+
+/// winit 的鼠标键 → 内核的。别的键（多出来的侧键）不处理。
+fn core_button(button: MouseButton) -> Option<kelp_core::MouseButton> {
+    Some(match button {
+        MouseButton::Left => kelp_core::MouseButton::Left,
+        MouseButton::Right => kelp_core::MouseButton::Right,
+        MouseButton::Middle => kelp_core::MouseButton::Middle,
+        MouseButton::Back => kelp_core::MouseButton::Back,
+        MouseButton::Forward => kelp_core::MouseButton::Forward,
+        MouseButton::Other(_) => return None,
+    })
+}
 
 /// 渲染要的醒来时间和 agent 要的取早的那个；都没有就只等事件。
 pub(crate) fn wait_until(render: Option<Instant>, agent: Option<Instant>) -> ControlFlow {

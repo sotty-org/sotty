@@ -1,8 +1,11 @@
-//! 鼠标滚轮和触控板滚动：把 winit 的滚动量换成行数，再按终端模式决定交给谁。
-//! 只有纯计算，app 和 pane 负责调用。
+//! 鼠标：滚轮和触控板滚动、选区手势、鼠标上报。把 winit 的输入换成交给内核的操作，按终端
+//! 模式决定交给谁。只有纯计算（时间由调用方传入），app 和 pane 负责调用。
+
+use std::time::{Duration, Instant};
 
 use kelp_core::{
-    Key, KeyEvent, KeyLocation, KeyState, Modes, Modifiers, MouseTracking, NamedKey, Viewport,
+    Key, KeyEvent, KeyLocation, KeyState, Modes, Modifiers, MouseButton, MouseEventKind,
+    MouseTracking, NamedKey, SelectOp, SelectionKind, ViewPoint, Viewport,
 };
 use winit::event::MouseScrollDelta;
 
@@ -120,11 +123,449 @@ pub fn arrow_key(lines: i32) -> KeyEvent {
     }
 }
 
+/// 两次点击间隔不超过它、并且落在同一个格子上，算连击（双击、三击）。
+// TODO(kelp-platform): 改读系统设置 NSEvent.doubleClickInterval（默认 0.5 s）。
+pub const MULTI_CLICK: Duration = Duration::from_millis(500);
+
+/// 拖到网格上下边缘以外时，每隔这么久自动滚一次。
+pub const AUTOSCROLL_EVERY: Duration = Duration::from_millis(50);
+/// 自动滚动每次最多滚几行（离边缘越远滚得越快）。
+const AUTOSCROLL_MAX_LINES: i32 = 10;
+
+/// 鼠标操作要交给内核的事。上报的坐标、像素和修饰键由 app 补上。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Out {
+    Select(SelectOp),
+    Report(MouseEventKind),
+}
+
+/// 一次按下到松开之间在做什么。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gesture {
+    /// 发给开了鼠标上报的程序。
+    Report(MouseButton),
+    /// 拖选区。`started` 为假时还只是按下：单击不动不该留下一个字符宽的选区，挪到别的格子
+    /// 才真正开始。
+    Select {
+        anchor: ViewPoint,
+        kind: SelectionKind,
+        started: bool,
+    },
+}
+
+/// 鼠标在网格上的状态：连击计数、当前手势、上次上报的格子。
+#[derive(Debug, Default)]
+pub struct Pointer {
+    last_click: Option<(Instant, ViewPoint, u8)>,
+    gesture: Option<Gesture>,
+    /// 上次上报移动时的格子：同一个格子里的移动不重复上报（xterm 的做法）。
+    reported_cell: Option<ViewPoint>,
+    /// 最近一次移动所在的格子（自动滚动时用）。
+    last_point: Option<ViewPoint>,
+}
+
+impl Pointer {
+    /// 按下。`has_selection`：现在有没有选区（Shift+点击要扩展它）。
+    pub fn press(
+        &mut self,
+        button: MouseButton,
+        at: ViewPoint,
+        mods: Modifiers,
+        modes: &Modes,
+        has_selection: bool,
+        now: Instant,
+    ) -> Vec<Out> {
+        self.last_point = Some(at);
+        // 程序开了鼠标上报时，点击归程序；按住 Shift 时改为选区。
+        if modes.mouse != MouseTracking::Off && !mods.contains(Modifiers::SHIFT) {
+            self.gesture = Some(Gesture::Report(button));
+            self.reported_cell = Some(at);
+            return vec![Out::Report(MouseEventKind::Press(button))];
+        }
+        if button != MouseButton::Left {
+            return Vec::new();
+        }
+        let clicks = self.count_click(at, now);
+        if clicks == 1 && mods.contains(Modifiers::SHIFT) && has_selection {
+            self.gesture = Some(Gesture::Select {
+                anchor: at,
+                kind: SelectionKind::Char,
+                started: true,
+            });
+            return vec![Out::Select(SelectOp::Update { point: at })];
+        }
+        let kind = match clicks {
+            2 => SelectionKind::Word,
+            3 => SelectionKind::Line,
+            _ if mods.contains(Modifiers::ALT) => SelectionKind::Block,
+            _ => SelectionKind::Char,
+        };
+        if kind == SelectionKind::Word || kind == SelectionKind::Line {
+            self.gesture = Some(Gesture::Select {
+                anchor: at,
+                kind,
+                started: true,
+            });
+            return vec![Out::Select(SelectOp::Start { point: at, kind })];
+        }
+        self.gesture = Some(Gesture::Select {
+            anchor: at,
+            kind,
+            started: false,
+        });
+        vec![Out::Select(SelectOp::Clear)]
+    }
+
+    /// 移动到 `at`（已经贴到网格里）。`modes` 用来判断没按键时要不要上报移动（1003）。
+    pub fn moved(&mut self, at: ViewPoint, modes: &Modes) -> Vec<Out> {
+        self.last_point = Some(at);
+        match &mut self.gesture {
+            Some(Gesture::Report(button)) => {
+                let button = *button;
+                self.report_move(at, Some(button))
+            }
+            Some(Gesture::Select {
+                anchor,
+                kind,
+                started,
+            }) => {
+                if !*started {
+                    if at == *anchor {
+                        return Vec::new();
+                    }
+                    *started = true;
+                    return vec![
+                        Out::Select(SelectOp::Start {
+                            point: *anchor,
+                            kind: *kind,
+                        }),
+                        Out::Select(SelectOp::Update { point: at }),
+                    ];
+                }
+                vec![Out::Select(SelectOp::Update { point: at })]
+            }
+            None if modes.mouse == MouseTracking::Motion => self.report_move(at, None),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn release(&mut self, button: MouseButton) -> Vec<Out> {
+        match self.gesture {
+            Some(Gesture::Report(held)) if held == button => {
+                self.gesture = None;
+                vec![Out::Report(MouseEventKind::Release(button))]
+            }
+            Some(Gesture::Select { .. }) if button == MouseButton::Left => {
+                self.gesture = None;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// 正在拖选区（已经开始），自动滚动只在这时有意义。
+    pub fn selecting(&self) -> bool {
+        matches!(self.gesture, Some(Gesture::Select { started: true, .. }))
+    }
+
+    /// 自动滚动之后，选区的端点跟到视口边缘的那一行（列不变）。
+    pub fn edge_update(&self, rows: u16, lines: i32) -> Option<Out> {
+        let at = self.last_point?;
+        let row = if lines > 0 { 0 } else { rows.saturating_sub(1) };
+        Some(Out::Select(SelectOp::Update {
+            point: ViewPoint { row, col: at.col },
+        }))
+    }
+
+    fn report_move(&mut self, at: ViewPoint, button: Option<MouseButton>) -> Vec<Out> {
+        if self.reported_cell == Some(at) {
+            return Vec::new();
+        }
+        self.reported_cell = Some(at);
+        vec![Out::Report(MouseEventKind::Move { button })]
+    }
+
+    /// 第几次连击（1、2、3，然后回到 1）。
+    fn count_click(&mut self, at: ViewPoint, now: Instant) -> u8 {
+        let count = match self.last_click {
+            Some((t, p, n)) if p == at && now.duration_since(t) <= MULTI_CLICK && n < 3 => n + 1,
+            _ => 1,
+        };
+        self.last_click = Some((now, at, count));
+        count
+    }
+}
+
+/// 拖选区时指针在网格上下边缘以外：返回每次自动滚几行（正数往回看历史）。`y` 是指针相对
+/// 网格顶边的物理像素，`height` 是网格高度。在网格里面时是 0。
+pub fn autoscroll_lines(y: f64, height: f64, cell_h: f64) -> i32 {
+    if cell_h <= 0.0 {
+        return 0;
+    }
+    let beyond = if y < 0.0 {
+        -y
+    } else if y >= height {
+        y - height
+    } else {
+        return 0;
+    };
+    let lines = (1 + (beyond / cell_h) as i32).min(AUTOSCROLL_MAX_LINES);
+    if y < 0.0 { lines } else { -lines }
+}
+
 #[cfg(test)]
 mod tests {
     use winit::dpi::PhysicalPosition;
 
     use super::*;
+
+    fn p(row: u16, col: u16) -> ViewPoint {
+        ViewPoint { row, col }
+    }
+
+    fn select(op: SelectOp) -> Out {
+        Out::Select(op)
+    }
+
+    #[test]
+    fn drag_selects_characters_but_a_plain_click_leaves_nothing() {
+        let mut ptr = Pointer::default();
+        let modes = Modes::default();
+        let t = Instant::now();
+        let none = Modifiers::empty();
+        // 单击不动：只清掉旧选区。
+        assert_eq!(
+            ptr.press(MouseButton::Left, p(1, 2), none, &modes, true, t),
+            [select(SelectOp::Clear)]
+        );
+        assert!(ptr.moved(p(1, 2), &modes).is_empty());
+        assert!(ptr.release(MouseButton::Left).is_empty());
+        // 按下后拖：挪到别的格子才开始，从按下的格子开始。
+        let t = t + Duration::from_secs(2);
+        ptr.press(MouseButton::Left, p(1, 2), none, &modes, false, t);
+        assert_eq!(
+            ptr.moved(p(1, 6), &modes),
+            [
+                select(SelectOp::Start {
+                    point: p(1, 2),
+                    kind: SelectionKind::Char
+                }),
+                select(SelectOp::Update { point: p(1, 6) })
+            ]
+        );
+        assert!(ptr.selecting());
+        assert_eq!(
+            ptr.moved(p(2, 0), &modes),
+            [select(SelectOp::Update { point: p(2, 0) })]
+        );
+        assert!(ptr.release(MouseButton::Left).is_empty());
+        assert!(!ptr.selecting());
+        assert!(ptr.moved(p(3, 0), &modes).is_empty(), "no button held");
+    }
+
+    #[test]
+    fn double_and_triple_clicks_select_words_and_lines() {
+        let mut ptr = Pointer::default();
+        let modes = Modes::default();
+        let none = Modifiers::empty();
+        let t = Instant::now();
+        let mut click = |at, dt_ms| {
+            let out = ptr.press(
+                MouseButton::Left,
+                at,
+                none,
+                &modes,
+                false,
+                t + Duration::from_millis(dt_ms),
+            );
+            ptr.release(MouseButton::Left);
+            out
+        };
+        assert_eq!(click(p(0, 4), 0), [select(SelectOp::Clear)]);
+        assert_eq!(
+            click(p(0, 4), 200),
+            [select(SelectOp::Start {
+                point: p(0, 4),
+                kind: SelectionKind::Word
+            })]
+        );
+        assert_eq!(
+            click(p(0, 4), 400),
+            [select(SelectOp::Start {
+                point: p(0, 4),
+                kind: SelectionKind::Line
+            })]
+        );
+        // 第四下回到单击。
+        assert_eq!(click(p(0, 4), 600), [select(SelectOp::Clear)]);
+        // 隔太久、或者换了格子，都不算连击。
+        assert_eq!(click(p(0, 4), 2000), [select(SelectOp::Clear)]);
+        assert_eq!(click(p(0, 5), 2100), [select(SelectOp::Clear)]);
+    }
+
+    #[test]
+    fn shift_click_extends_and_option_drag_selects_a_block() {
+        let mut ptr = Pointer::default();
+        let modes = Modes::default();
+        let t = Instant::now();
+        assert_eq!(
+            ptr.press(
+                MouseButton::Left,
+                p(4, 9),
+                Modifiers::SHIFT,
+                &modes,
+                true,
+                t
+            ),
+            [select(SelectOp::Update { point: p(4, 9) })]
+        );
+        ptr.release(MouseButton::Left);
+        // 没有选区时 Shift+点击就是普通点击。
+        let t = t + Duration::from_secs(2);
+        assert_eq!(
+            ptr.press(
+                MouseButton::Left,
+                p(4, 9),
+                Modifiers::SHIFT,
+                &modes,
+                false,
+                t
+            ),
+            [select(SelectOp::Clear)]
+        );
+        ptr.release(MouseButton::Left);
+        let t = t + Duration::from_secs(2);
+        ptr.press(MouseButton::Left, p(1, 1), Modifiers::ALT, &modes, false, t);
+        assert_eq!(
+            ptr.moved(p(3, 5), &modes)[0],
+            select(SelectOp::Start {
+                point: p(1, 1),
+                kind: SelectionKind::Block
+            })
+        );
+    }
+
+    #[test]
+    fn mouse_reporting_takes_clicks_unless_shift_is_held() {
+        let mut ptr = Pointer::default();
+        let t = Instant::now();
+        let reporting = Modes {
+            mouse: MouseTracking::Drag,
+            ..Modes::default()
+        };
+        assert_eq!(
+            ptr.press(
+                MouseButton::Left,
+                p(2, 2),
+                Modifiers::empty(),
+                &reporting,
+                true,
+                t
+            ),
+            [Out::Report(MouseEventKind::Press(MouseButton::Left))]
+        );
+        assert_eq!(
+            ptr.moved(p(2, 3), &reporting),
+            [Out::Report(MouseEventKind::Move {
+                button: Some(MouseButton::Left)
+            })]
+        );
+        assert!(ptr.moved(p(2, 3), &reporting).is_empty(), "same cell");
+        assert_eq!(
+            ptr.release(MouseButton::Left),
+            [Out::Report(MouseEventKind::Release(MouseButton::Left))]
+        );
+        // 右键也上报。
+        assert_eq!(
+            ptr.press(
+                MouseButton::Right,
+                p(2, 2),
+                Modifiers::empty(),
+                &reporting,
+                false,
+                t
+            ),
+            [Out::Report(MouseEventKind::Press(MouseButton::Right))]
+        );
+        assert_eq!(
+            ptr.release(MouseButton::Right),
+            [Out::Report(MouseEventKind::Release(MouseButton::Right))]
+        );
+        // Shift：改为选区。
+        assert_eq!(
+            ptr.press(
+                MouseButton::Left,
+                p(2, 2),
+                Modifiers::SHIFT,
+                &reporting,
+                false,
+                t
+            ),
+            [select(SelectOp::Clear)]
+        );
+        ptr.release(MouseButton::Left);
+        // 没开上报时右键什么都不做。
+        assert!(
+            ptr.press(
+                MouseButton::Right,
+                p(2, 2),
+                Modifiers::empty(),
+                &Modes::default(),
+                false,
+                t
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn hover_motion_is_reported_only_with_1003() {
+        let mut ptr = Pointer::default();
+        let motion = Modes {
+            mouse: MouseTracking::Motion,
+            ..Modes::default()
+        };
+        let drag_only = Modes {
+            mouse: MouseTracking::Drag,
+            ..Modes::default()
+        };
+        assert!(ptr.moved(p(0, 1), &drag_only).is_empty());
+        assert_eq!(
+            ptr.moved(p(0, 2), &motion),
+            [Out::Report(MouseEventKind::Move { button: None })]
+        );
+        assert!(ptr.moved(p(0, 2), &motion).is_empty());
+    }
+
+    #[test]
+    fn autoscroll_speeds_up_with_distance_beyond_the_edges() {
+        assert_eq!(autoscroll_lines(100.0, 480.0, 20.0), 0);
+        assert_eq!(autoscroll_lines(-1.0, 480.0, 20.0), 1);
+        assert_eq!(autoscroll_lines(-45.0, 480.0, 20.0), 3);
+        assert_eq!(autoscroll_lines(480.0, 480.0, 20.0), -1);
+        assert_eq!(autoscroll_lines(530.0, 480.0, 20.0), -3);
+        assert_eq!(
+            autoscroll_lines(-10_000.0, 480.0, 20.0),
+            AUTOSCROLL_MAX_LINES
+        );
+        let mut ptr = Pointer::default();
+        ptr.press(
+            MouseButton::Left,
+            p(5, 7),
+            Modifiers::empty(),
+            &Modes::default(),
+            false,
+            Instant::now(),
+        );
+        assert_eq!(
+            ptr.edge_update(24, 2),
+            Some(select(SelectOp::Update { point: p(0, 7) }))
+        );
+        assert_eq!(
+            ptr.edge_update(24, -2),
+            Some(select(SelectOp::Update { point: p(23, 7) }))
+        );
+    }
 
     #[test]
     fn pixels_accumulate_to_whole_lines_and_keep_the_rest() {
