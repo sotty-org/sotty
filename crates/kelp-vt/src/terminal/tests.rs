@@ -896,8 +896,9 @@ fn hyperlink_table_is_bounded_and_gc_is_amortised() {
 }
 
 /// 200×50、主屏里铺满约 16 MiB 仍在使用的链接（2100 行 8000 字节的 URI，再加 300 行短链接），表已满。
-fn full_link_table() -> Terminal {
-    let mut t = Terminal::new(TermConfig {
+/// 链接测试用的终端：200×50，scrollback 50 MiB，表是空的（也拿来当量占锁时的基准）。
+fn link_term() -> Terminal {
+    Terminal::new(TermConfig {
         size: GridSize {
             cols: 200,
             rows: 50,
@@ -906,7 +907,11 @@ fn full_link_table() -> Terminal {
         },
         scrollback_bytes: 50 << 20,
         ..config()
-    });
+    })
+}
+
+fn full_link_table() -> Terminal {
+    let mut t = link_term();
     let big = "u".repeat(8000);
     let row = "x".repeat(200);
     let mut b = Vec::new();
@@ -923,26 +928,47 @@ fn full_link_table() -> Terminal {
 }
 
 /// 把 `link(i)` 重复拼到约 64 KiB，连喂三块，每块的耗时都要在 `limit` 以内。
-/// 把 `unit(0)`、`unit(1)`…… 拼成一块 64 KiB 的输入，占锁时间（三块的中位数）不能超过上限。
-fn assert_chunks_fast(t: &mut Terminal, what: &str, unit: impl Fn(usize) -> String) {
-    // debug 构建慢一个数量级；release 下这些块都在几 ms 以内（没修之前是秒级）。
-    let limit = Duration::from_millis(if cfg!(debug_assertions) { 300 } else { 30 });
+/// 把 `unit(0)`、`unit(1)`…… 拼成一块 64 KiB 的输入。
+fn chunk(unit: impl Fn(usize) -> String) -> (Vec<u8>, usize) {
     let mut b = Vec::new();
     let mut i = 0;
     while b.len() < 65000 {
         b.extend_from_slice(unit(i).as_bytes());
         i += 1;
     }
-    // 取三块的中位数：并行跑测试时偶尔有一块被调度拖慢，不代表占锁。
-    let mut times: Vec<Duration> = (0..3)
-        .map(|_| {
-            let start = Instant::now();
-            t.advance(&b, Instant::now());
-            start.elapsed()
-        })
-        .collect();
-    times.sort();
-    assert!(times[1] < limit, "{what}（每块 {i} 条）占锁 {times:?}");
+    (b, i)
+}
+
+/// 同一块 64 KiB 输入，交替喂给 `t`（表满、摆满上限这类状态）和基准终端 `base`（同样配置的
+/// 空状态）各 5 次，比较两边耗时的中位数。只看比值：机器负载高时两边一起变慢，比值基本不变，不会
+/// 像绝对阈值那样误报（M2 复查：负载约 29 时 debug 下 300 ms 的阈值失败过）。要防的退化（每条命令、
+/// 每个链接都扫一遍全表）比值是几百到几千。
+fn assert_chunks_cheap(
+    t: &mut Terminal,
+    mut base: Terminal,
+    what: &str,
+    unit: impl Fn(usize) -> String,
+) {
+    const MAX_RATIO: f64 = 30.0;
+    let (b, n) = chunk(unit);
+    let (mut full, mut empty) = (Vec::new(), Vec::new());
+    for _ in 0..5 {
+        let start = Instant::now();
+        t.advance(&b, Instant::now());
+        full.push(start.elapsed());
+        let start = Instant::now();
+        base.advance(&b, Instant::now());
+        empty.push(start.elapsed());
+    }
+    full.sort();
+    empty.sort();
+    let ratio = full[2].as_secs_f64() / empty[2].as_secs_f64().max(1e-6);
+    assert!(
+        ratio < MAX_RATIO,
+        "{what}（每块 {n} 条）：上限下 {:?}，没有图片时 {:?}，慢了 {ratio:.1} 倍",
+        full[2],
+        empty[2]
+    );
 }
 
 /// 回归（M2 修复复查）：表里的链接都还在用、表满时，新链接不能每个都触发一次扫遍所有页的回收，
@@ -951,22 +977,28 @@ fn assert_chunks_fast(t: &mut Terminal, what: &str, unit: impl Fn(usize) -> Stri
 fn full_hyperlink_table_does_not_rescan_per_link() {
     let mut t = full_link_table();
     let before = t.st.links.collections;
-    assert_chunks_fast(&mut t, "主屏短链接", |i| {
+    assert_chunks_cheap(&mut t, link_term(), "主屏短链接", |i| {
         format!("\x1b]8;;v{i}\x1b\\y\x1b]8;;\x1b\\")
     });
     let scans = t.st.links.collections - before;
     assert!(scans <= 3, "回收了 {scans} 次");
 
     let mut t = full_link_table();
-    t.advance(b"\x1b[?1049h\x1b[50;1H", Instant::now());
+    let alt = b"\x1b[?1049h\x1b[50;1H";
+    t.advance(alt, Instant::now());
+    let base = || {
+        let mut b = link_term();
+        b.advance(alt, Instant::now());
+        b
+    };
     let mid = "u".repeat(2000);
-    assert_chunks_fast(&mut t, "alt 每行 ED 3", |i| {
+    assert_chunks_cheap(&mut t, base(), "alt 每行 ED 3", |i| {
         format!("\n\x1b[3J\x1b]8;;v{i}\x1b\\y\x1b]8;;\x1b\\")
     });
-    assert_chunks_fast(&mut t, "alt 每行 ED 3、2000 字节 URI", |i| {
+    assert_chunks_cheap(&mut t, base(), "alt 每行 ED 3、2000 字节 URI", |i| {
         format!("\n\x1b[3J\x1b]8;;{mid}{i}\x1b\\y\x1b]8;;\x1b\\")
     });
-    assert_chunks_fast(&mut t, "alt 滚动", |i| {
+    assert_chunks_cheap(&mut t, base(), "alt 滚动", |i| {
         format!("\n\x1b]8;;z{i}\x1b\\y\x1b]8;;\x1b\\")
     });
 }
@@ -1420,34 +1452,64 @@ fn graphics_commands_at_the_caps_stay_fast() {
     // 虚拟摆放：清屏、清 scrollback、删除都删不掉它们，每条命令都得在不扫全表的前提下判断出来。
     let mut t = term();
     fill(&mut t, true);
-    assert_chunks_fast(&mut t, "ED 2", fixed("\x1b[2J"));
-    assert_chunks_fast(&mut t, "换行加 ED 3", fixed("\n\x1b[3J"));
-    assert_chunks_fast(&mut t, "d=a", fixed("\x1b_Ga=d,d=a,q=2\x1b\\"));
-    assert_chunks_fast(&mut t, "d=p", fixed("\x1b_Ga=d,d=p,x=1,y=1,q=2\x1b\\"));
-    assert_chunks_fast(&mut t, "d=Z", fixed("\x1b_Ga=d,d=Z,z=5,q=2\x1b\\"));
+    assert_chunks_cheap(&mut t, term(), "ED 2", fixed("\x1b[2J"));
+    assert_chunks_cheap(&mut t, term(), "换行加 ED 3", fixed("\n\x1b[3J"));
+    assert_chunks_cheap(&mut t, term(), "d=a", fixed("\x1b_Ga=d,d=a,q=2\x1b\\"));
+    assert_chunks_cheap(
+        &mut t,
+        term(),
+        "d=p",
+        fixed("\x1b_Ga=d,d=p,x=1,y=1,q=2\x1b\\"),
+    );
+    assert_chunks_cheap(&mut t, term(), "d=Z", fixed("\x1b_Ga=d,d=Z,z=5,q=2\x1b\\"));
     assert_eq!(t.st.graphics.placement_count(), 8192);
 
-    // 直接摆放都在左上角：在 alt screen 里清屏不能去看主屏的摆放；按位置在别处删，每条都删不掉。
+    // 直接摆放都在左上角：在 alt screen 里清屏不能去看主屏的摆放；在别处按行、按格删，两个有序
+    // 索引一看就知道这一行没有摆放，不用扫。
     let mut t = term();
     fill(&mut t, false);
     t.advance(b"\x1b[?1049h", Instant::now());
-    assert_chunks_fast(&mut t, "alt 里 ED 2", fixed("\x1b[2J"));
+    assert_chunks_cheap(&mut t, term(), "alt 里 ED 2", fixed("\x1b[2J"));
     t.advance(b"\x1b[?1049l\x1b[3;10H", Instant::now());
-    // 按位置删是二维查询，每条都扫一遍当前屏幕的紧凑数组：release 下 8192 个摆放每块 3–10 ms，
-    // debug 构建慢近百倍，所以只在 release 下量。
-    if !cfg!(debug_assertions) {
-        assert_chunks_fast(&mut t, "d=c", fixed("\x1b_Ga=d,d=c,q=2\x1b\\"));
-        assert_chunks_fast(&mut t, "d=q", fixed("\x1b_Ga=d,d=q,x=9,y=3,z=1,q=2\x1b\\"));
-        assert_chunks_fast(&mut t, "d=y", fixed("\x1b_Ga=d,d=y,y=3,q=2\x1b\\"));
-    }
-    assert_chunks_fast(
+    assert_chunks_cheap(&mut t, term(), "d=c", fixed("\x1b_Ga=d,d=c,q=2\x1b\\"));
+    assert_chunks_cheap(
         &mut t,
+        term(),
+        "d=p",
+        fixed("\x1b_Ga=d,d=p,x=9,y=3,q=2\x1b\\"),
+    );
+    assert_chunks_cheap(
+        &mut t,
+        term(),
+        "d=q",
+        fixed("\x1b_Ga=d,d=q,x=9,y=3,z=1,q=2\x1b\\"),
+    );
+    assert_chunks_cheap(&mut t, term(), "d=y", fixed("\x1b_Ga=d,d=y,y=3,q=2\x1b\\"));
+    assert_chunks_cheap(
+        &mut t,
+        term(),
         "d=R",
         fixed("\x1b_Ga=d,d=R,x=9000,y=9999,q=2\x1b\\"),
     );
+    // 按列、按 z 删没有索引，每条都扫一遍紧凑数组（release 下 8192 个摆放每块约 3–4 ms）。只防住
+    // 原来那种秒级的退化：debug 下 10 s，release 下 1 s。
+    let limit = Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 1 });
+    for (what, cmd) in [
+        ("d=x", "\x1b_Ga=d,d=x,x=9,q=2\x1b\\"),
+        ("d=z", "\x1b_Ga=d,d=z,z=5,q=2\x1b\\"),
+    ] {
+        let (b, _) = chunk(|_| cmd.to_string());
+        let start = Instant::now();
+        t.advance(&b, Instant::now());
+        assert!(
+            start.elapsed() < limit,
+            "{what} 一块占锁 {:?}",
+            start.elapsed()
+        );
+    }
     assert_eq!(t.st.graphics.placement_count(), 8192);
     // 同一张图带不同的 p 反复摆放（摆放数一直在上限，每次都要淘汰最早的）。
-    assert_chunks_fast(&mut t, "不同 p 反复摆放", |i| {
+    assert_chunks_cheap(&mut t, term(), "不同 p 反复摆放", |i| {
         format!("\x1b_Ga=p,i=1,p={},C=1,q=2\x1b\\", i + 10)
     });
     assert_eq!(t.st.graphics.placement_count(), 8192);
