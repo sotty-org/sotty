@@ -10,10 +10,86 @@ pub const METHOD_AGENT_REPORT: &str = "agent.report";
 pub const METHOD_SESSION_LIST: &str = "session.list";
 
 /// 每条上报都带上，app 用 token 确认消息确实来自这个 pane 里的进程。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` 不输出 token，日志里只会出现 pane_id。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Auth {
     pub pane_id: String,
     pub token: String,
+}
+
+impl Auth {
+    /// 用常量时间比较 token，避免从响应时间推测出 token 的前缀。长度不同直接返回 false
+    /// （token 长度是固定的，不算机密）。
+    pub fn verify(&self, expected_token: &str) -> bool {
+        let (a, b) = (self.token.as_bytes(), expected_token.as_bytes());
+        if a.len() != b.len() {
+            return false;
+        }
+        let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+        std::hint::black_box(diff) == 0
+    }
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Auth")
+            .field("pane_id", &self.pane_id)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// `kelp` CLI 转发 hook payload 时的大小上限，远低于服务端的 [`crate::MAX_MESSAGE_BYTES`]。
+/// PostToolUse 这类事件会带上几百 KB 的工具输出，Kelp 用不到这些内容。
+pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+
+/// 单个字符串字段裁剪后保留的字节数。
+const MAX_STRING_BYTES: usize = 4 * 1024;
+
+/// 把 payload 裁到 `max_bytes` 以内，返回是否裁过。先把过长的字符串截短（结尾加 "…"），
+/// 还是太大的话，只保留顶层的小字段（`session_id`、`hook_event_name` 这类），
+/// 并加上 `"kelp_truncated": true`。
+pub fn trim_payload(payload: &mut Value, max_bytes: usize) -> bool {
+    if encoded_len(payload) <= max_bytes {
+        return false;
+    }
+    shorten_strings(payload);
+    if encoded_len(payload) > max_bytes {
+        let small: serde_json::Map<String, Value> = match payload {
+            Value::Object(map) => map
+                .iter()
+                .filter(|(_, v)| !v.is_object() && !v.is_array() && encoded_len(v) <= 1024)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            _ => serde_json::Map::new(),
+        };
+        *payload = Value::Object(small);
+    }
+    if let Value::Object(map) = payload {
+        map.insert("kelp_truncated".into(), Value::Bool(true));
+    }
+    true
+}
+
+fn encoded_len(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
+}
+
+fn shorten_strings(value: &mut Value) {
+    match value {
+        Value::String(s) if s.len() > MAX_STRING_BYTES => {
+            let mut end = MAX_STRING_BYTES;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+            s.push('…');
+        }
+        Value::Array(items) => items.iter_mut().for_each(shorten_strings),
+        Value::Object(map) => map.values_mut().for_each(shorten_strings),
+        _ => {}
+    }
 }
 
 /// hook 原样转发的事件。`payload` 是 hook 从 stdin 收到的 JSON，由 kelp-agents 解析，
@@ -220,6 +296,65 @@ mod tests {
         // 缺 token。
         let no_token = br#"{"jsonrpc":"2.0","method":"agent.report","params":{"v":1,"pane_id":"p","state":"idle"}}"#;
         assert!(decode(no_token).is_err());
+    }
+
+    #[test]
+    fn token_check_and_redacted_debug() {
+        let a = auth();
+        assert!(a.verify("tok"));
+        assert!(!a.verify("toK"));
+        assert!(!a.verify("to"));
+        assert!(!a.verify("tokk"));
+        let debug = format!("{a:?}");
+        assert!(debug.contains("pane"), "{debug}");
+        assert!(!debug.contains("tok\""), "token leaked into Debug: {debug}");
+        // 包含 Auth 的消息也一样。
+        let report = AgentReport {
+            v: PROTOCOL_VERSION,
+            auth: Auth {
+                pane_id: "p".into(),
+                token: "secret-token".into(),
+            },
+            state: "idle".into(),
+            kind: None,
+            session_id: None,
+            agent_pid: None,
+            msg: None,
+        };
+        assert!(!format!("{report:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn small_payloads_are_left_alone() {
+        let mut p = serde_json::json!({"session_id": "s", "tool_name": "Bash"});
+        let before = p.clone();
+        assert!(!trim_payload(&mut p, MAX_PAYLOAD_BYTES));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn long_strings_are_shortened_first() {
+        let big = "日".repeat(200_000); // 600 KB，按字节截断时不能切开多字节字符
+        let mut p = serde_json::json!({"session_id": "s", "tool_response": {"stdout": big}});
+        assert!(trim_payload(&mut p, MAX_PAYLOAD_BYTES));
+        assert!(encoded_len(&p) <= MAX_PAYLOAD_BYTES);
+        let stdout = p["tool_response"]["stdout"].as_str().unwrap();
+        assert!(stdout.len() <= MAX_STRING_BYTES + '…'.len_utf8());
+        assert!(stdout.ends_with('…'));
+        assert_eq!(p["session_id"], "s");
+        assert_eq!(p["kelp_truncated"], true);
+    }
+
+    #[test]
+    fn too_many_fields_fall_back_to_top_level_scalars() {
+        let many: Vec<String> = (0..2000).map(|i| format!("{i:0>200}")).collect();
+        let mut p =
+            serde_json::json!({"session_id": "s", "hook_event_name": "PostToolUse", "items": many});
+        assert!(trim_payload(&mut p, 64 * 1024));
+        assert_eq!(
+            p,
+            serde_json::json!({"session_id": "s", "hook_event_name": "PostToolUse", "kelp_truncated": true})
+        );
     }
 
     #[test]

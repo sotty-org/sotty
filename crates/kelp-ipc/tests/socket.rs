@@ -142,10 +142,8 @@ fn stale_sockets_are_removed_and_live_ones_kept() {
     let path = handle.path().to_owned();
     drop(handle);
     assert!(!path.exists());
-    assert!(
-        fs::symlink_metadata(dir.join("kelp.sock")).is_err(),
-        "link to us is removed"
-    );
+    // 还有一个活着的实例，kelp.sock 改指向它。
+    assert_eq!(fs::read_link(dir.join("kelp.sock")).unwrap(), live);
 }
 
 #[test]
@@ -155,4 +153,96 @@ fn foreign_owned_dir_is_refused() {
         .err()
         .expect("must refuse");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn slow_client_does_not_block_other_reports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (handle, rx) = start(tmp.path());
+    // 每 0.3 s 发一个字节的客户端，比单次读超时短，以前能一直占着串行的服务线程。
+    let path = handle.path().to_owned();
+    let slow = std::thread::spawn(move || {
+        let mut s = UnixStream::connect(&path).unwrap();
+        for _ in 0..10 {
+            if s.write_all(b"x").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    notify(handle.path(), METHOD_AGENT_EVENT, &event("Stop")).unwrap();
+    let got = rx.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(got.request, Request::AgentEvent(e) if e.event == "Stop"));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "took {:?}",
+        started.elapsed()
+    );
+    slow.join().unwrap();
+}
+
+#[test]
+fn slow_client_is_cut_off_at_the_connection_deadline() {
+    use std::io::Read;
+    let tmp = tempfile::tempdir().unwrap();
+    let (handle, _rx) = start(tmp.path());
+    let mut s = UnixStream::connect(handle.path()).unwrap();
+    s.write_all(b"{").unwrap();
+    s.set_read_timeout(Some(kelp_ipc::CONNECTION_DEADLINE * 2))
+        .unwrap();
+    let started = std::time::Instant::now();
+    // 服务端到点关掉连接，这边读到 EOF。
+    let n = s.read(&mut [0u8; 16]).unwrap();
+    assert_eq!(n, 0);
+    let took = started.elapsed();
+    assert!(
+        took >= kelp_ipc::CONNECTION_DEADLINE - Duration::from_millis(200),
+        "{took:?}"
+    );
+    assert!(
+        took < kelp_ipc::CONNECTION_DEADLINE + Duration::from_secs(1),
+        "{took:?}"
+    );
+}
+
+#[test]
+fn trimmed_large_payload_arrives_intact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (handle, rx) = start(tmp.path());
+    let mut big = event("PostToolUse");
+    big.payload = json!({"session_id": "s-1", "tool_response": {"stdout": "y".repeat(900_000)}});
+    assert!(kelp_ipc::trim_payload(
+        &mut big.payload,
+        kelp_ipc::MAX_PAYLOAD_BYTES
+    ));
+    notify(handle.path(), METHOD_AGENT_EVENT, &big).unwrap();
+    let got = rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(got.request, Request::AgentEvent(big));
+}
+
+#[test]
+fn latest_link_falls_back_to_an_older_live_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let older = Server::bind_in(dir, 1001).unwrap().spawn(|_| None).unwrap();
+    let newer = Server::bind_in(dir, 1002).unwrap().spawn(|_| None).unwrap();
+    let link = dir.join("kelp.sock");
+    assert_eq!(fs::read_link(&link).unwrap(), newer.path());
+
+    drop(newer);
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        older.path(),
+        "falls back to the live instance"
+    );
+
+    let older_path = older.path().to_owned();
+    drop(older);
+    assert!(
+        fs::symlink_metadata(&link).is_err(),
+        "no live instance left"
+    );
+    assert!(!older_path.exists());
 }

@@ -15,11 +15,11 @@ mod server;
 pub use client::{notify, request};
 pub use path::{instance_socket, latest_link, runtime_dir};
 pub use protocol::{
-    AgentEvent, AgentReport, Auth, Incoming, METHOD_AGENT_EVENT, METHOD_AGENT_REPORT,
-    METHOD_SESSION_LIST, PROTOCOL_VERSION, Request, SessionInfo, decode, encode_notification,
-    encode_request, encode_response,
+    AgentEvent, AgentReport, Auth, Incoming, MAX_PAYLOAD_BYTES, METHOD_AGENT_EVENT,
+    METHOD_AGENT_REPORT, METHOD_SESSION_LIST, PROTOCOL_VERSION, Request, SessionInfo, decode,
+    encode_notification, encode_request, encode_response, trim_payload,
 };
-pub use server::{Server, ServerHandle};
+pub use server::{CONNECTION_DEADLINE, MAX_CONNECTIONS, Server, ServerHandle};
 
 /// 一个连接最多读这么多字节，超出的部分丢弃（hook 的 JSON 一般只有几 KB）。
 pub const MAX_MESSAGE_BYTES: usize = 1 << 20;

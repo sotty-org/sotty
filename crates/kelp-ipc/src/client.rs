@@ -11,10 +11,14 @@ use serde_json::Value;
 
 use crate::protocol::{encode_notification, encode_request};
 
-/// 发一条 notification，不等回复。hook 每个事件都会调用，所以写超时很短。
+/// 发一条 notification，不等回复。payload 要先用 [`crate::trim_payload`] 裁过；服务端并发读，
+/// 写超时 1 s 足够写完 256 KB。
+///
+/// TODO(linux): Linux 上对端 backlog 满了时 connect 会一直阻塞（std 没有带超时的 connect）。
+/// macOS 上这时直接返回错误。
 pub fn notify(socket: &Path, method: &str, params: &impl Serialize) -> io::Result<()> {
     let mut stream = UnixStream::connect(socket)?;
-    stream.set_write_timeout(Some(Duration::from_millis(200)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
     stream.write_all(&encode_notification(method, params))
 }
 
