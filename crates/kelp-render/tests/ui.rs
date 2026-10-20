@@ -33,6 +33,7 @@ fn renderer() -> Renderer {
             family: "Menlo".into(),
             size_pt: 13.0,
             fallback: Vec::new(),
+            cell_height: 1.0,
             language: Some("zh-Hans".into()),
             thicken: false,
         },
@@ -551,6 +552,7 @@ fn set_font_switches_grid_and_ui_text() {
     let font = FontConfig {
         family: "Helvetica".into(),
         fallback: vec!["No Such Font Kelp".into()],
+        cell_height: 1.0,
         ..r.font_config().clone()
     };
     r.set_font(font.clone()).unwrap();

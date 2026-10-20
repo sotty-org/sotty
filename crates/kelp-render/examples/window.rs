@@ -53,6 +53,7 @@ impl ApplicationHandler for App {
                 font: FontConfig {
                     size_pt: 14.0,
                     fallback: Vec::new(),
+                    cell_height: 1.0,
                     ..Default::default()
                 },
                 ..Default::default()

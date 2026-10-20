@@ -16,6 +16,7 @@ fn renderer() -> Renderer {
             family: "Menlo".into(),
             size_pt: 12.0,
             fallback: Vec::new(),
+            cell_height: 1.0,
             language: None,
             thicken: false,
         },

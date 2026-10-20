@@ -33,6 +33,7 @@ fn padded_renderer(images: ImageConfig, padding: f32) -> Renderer {
             family: "Menlo".into(),
             size_pt: 12.0,
             fallback: Vec::new(),
+            cell_height: 1.0,
             language: Some("zh-Hans".into()),
             thicken: false,
         },

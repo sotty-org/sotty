@@ -20,6 +20,7 @@ fn fonts() -> Arc<CoreTextFonts> {
         family: "Menlo".into(),
         size_pt: 14.0,
         fallback: Vec::new(),
+        cell_height: 1.0,
         language: Some("zh-Hans".into()),
         thicken: false,
     };

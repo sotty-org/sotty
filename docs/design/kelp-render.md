@@ -129,6 +129,7 @@ pub struct CellMetrics {
   - 粗体：`kCGTextFillStroke`，描边宽度约为字号的 1/24（Ghostty 的做法，具体系数【待验证】）。
   - 斜体：文本矩阵加约 12° 的错切。
 - 度量：`CTFontGetAscent` / `GetDescent` / `GetLeading` 和 `CTFontGetUnderlinePosition` / `GetUnderlineThickness`；cell 宽用 `M` 的 advance 取整，口径与原型一致。
+- 行高：`FontConfig::cell_height`（`[font] cell_height`），浮点倍数，乘在上面算出的自然行高上，0.8–2.0，默认 1.0。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15。格子按倍数加高或压低，基线、下划线、删除线一起挪半个差值，字形在格子里垂直居中；框线、块元素、powerline 本来就按 `cell_h` 画，跟着新高度走，上下行接得上（`tests/cell_height.rs`）。
 
 ### 3.3 回退
 

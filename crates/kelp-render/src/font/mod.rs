@@ -18,6 +18,8 @@ pub struct FontConfig {
     /// 主字体的族名（或 PostScript 名）。找不到时改用 Menlo，见 `Renderer::missing_fonts`。
     pub family: String,
     pub size_pt: f32,
+    /// 行高倍数（`[font] cell_height`），乘在字体的自然行高上，0.8–2.0，默认 1.0
+    pub cell_height: f32,
     /// 主字体缺字时按顺序试的字体，都没有再交给系统回退（私用区码点除外，见 coretext.rs）。
     /// 装不上的跳过，同样记进 `Renderer::missing_fonts`。
     pub fallback: Vec<String>,
@@ -32,6 +34,7 @@ impl Default for FontConfig {
         FontConfig {
             family: "Menlo".into(),
             size_pt: 13.0,
+            cell_height: 1.0,
             fallback: Vec::new(),
             language: None,
             thicken: false,
