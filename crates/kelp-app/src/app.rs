@@ -1609,9 +1609,8 @@ impl App {
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
         if let Some(pane) = pane.as_deref_mut() {
-            let cursor = pane.snapshot.cursor;
-            pane.view
-                .set_cursor_blink_on(self.blink.on(cursor.blinking && cursor.visible, now));
+            let blinks = pane.cursor_blinks();
+            pane.view.set_cursor_blink_on(self.blink.on(blinks, now));
             pane.draw(&mut frame, w.chrome.grid);
         }
         // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
@@ -2815,16 +2814,12 @@ impl ApplicationHandler<UserEvent> for App {
         if self.blink_wake_at.is_some_and(|t| t <= now) {
             self.redraw();
         }
-        let blinking = self
-            .active_pane()
-            .is_some_and(|p| p.snapshot.cursor.blinking && p.snapshot.cursor.visible);
-        // GPU 设备丢了就不再画，光标闪烁也不必定时醒来。
-        let gpu_lost = self.window.as_ref().is_some_and(|w| w.gpu.lost());
-        self.blink_wake_at = if gpu_lost {
-            None
-        } else {
-            self.blink.next_change(blinking, now)
-        };
+        let blinking = self.active_pane().is_some_and(Pane::cursor_blinks);
+        let paused = self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.occluded || w.gpu.lost());
+        self.blink_wake_at = blink_wake(&self.blink, blinking, paused, now);
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
         if self.reload_debounce.take_due(now) {
             self.reload_config(false);
@@ -3189,6 +3184,20 @@ const FONT_SIZE_STEP: f32 = 1.0;
 /// 取，不是活动 tab；⌘T 从活动 tab 取。
 fn cwd_source(after: Option<TabId>, active: Option<TabId>) -> Option<TabId> {
     after.or(active)
+}
+
+/// 光标闪烁下一次要醒来的时刻。`paused`：窗口被遮挡（看不见，也不画）或者 GPU 设备丢了
+/// （不再画）时不定时醒来；重新可见时那一帧会按当时的相位画，之后接着排。
+fn blink_wake(
+    blink: &crate::blink::Blink,
+    blinking: bool,
+    paused: bool,
+    now: Instant,
+) -> Option<Instant> {
+    if paused {
+        return None;
+    }
+    blink.next_change(blinking, now)
 }
 
 /// 新 tab（⌘T、New tab、Duplicate tab）的工作目录，按顺序取第一个还存在的目录：
@@ -4083,6 +4092,16 @@ mod tests {
         assert!(!pending.applies(7, true, Some(b)), "switched away");
         assert!(!pending.applies(7, true, None), "closed");
         assert!(!pending.applies(6, true, Some(a)), "stale sheet");
+    }
+
+    /// 复查要求：窗口被遮挡、GPU 丢了时光标闪烁不定时唤醒。
+    #[test]
+    fn blinking_does_not_wake_a_paused_window() {
+        let now = Instant::now();
+        let blink = crate::blink::Blink::new(true, now);
+        assert!(blink_wake(&blink, true, false, now).is_some());
+        assert_eq!(blink_wake(&blink, true, true, now), None, "occluded");
+        assert_eq!(blink_wake(&blink, false, false, now), None, "steady");
     }
 
     #[test]

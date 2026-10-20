@@ -488,6 +488,13 @@ impl Pane {
             .filter(|p| p.is_absolute())
     }
 
+    /// 光标该不该闪：程序要求闪烁并且光标可见。输入法组字（preedit）期间常亮，不跟着
+    /// 相位灭掉，免得组字时光标时有时无。
+    pub fn cursor_blinks(&self) -> bool {
+        let cursor = self.snapshot.cursor;
+        cursor.blinking && cursor.visible && !self.composing
+    }
+
     /// shell 进程此刻的工作目录（新 tab 的第二选择：默认的 zsh 不发 OSC 7）。看的是 shell，
     /// 不是前台进程：前台跑的程序自己 chdir 过不算。子进程已经退出时是 None。
     pub fn shell_cwd(&self) -> Option<PathBuf> {
@@ -1799,6 +1806,20 @@ mod tests {
             got = run.pane.shell_cwd();
         }
         assert_eq!(got.as_deref(), Some(want.as_path()));
+    }
+
+    /// 复查要求：输入法组字期间光标常亮。
+    #[test]
+    fn the_cursor_stays_lit_while_composing() {
+        let mut run = spawn("sleep 1");
+        run.pane.snapshot.cursor.blinking = true;
+        run.pane.snapshot.cursor.visible = true;
+        assert!(run.pane.cursor_blinks());
+        run.pane.composing = true;
+        assert!(!run.pane.cursor_blinks(), "composing");
+        run.pane.composing = false;
+        run.pane.snapshot.cursor.visible = false;
+        assert!(!run.pane.cursor_blinks(), "hidden");
     }
 
     #[test]
