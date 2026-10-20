@@ -124,10 +124,28 @@ pub fn load(path: &Path) -> Loaded {
 /// 带 `O_NONBLOCK`、再对 fd 做 fstat：路径是 FIFO 时 open 不会卡住启动，不是普通文件就不读。
 fn read_capped(path: &Path) -> std::io::Result<Option<String>> {
     use std::io::Read;
+    let Some(file) = open_regular(path)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(std::io::Error::other("file is larger than 1 MiB"));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| std::io::Error::other("file is not valid UTF-8"))
+}
+
+/// 打开一个普通文件来读。`O_NONBLOCK` 只是为了 open 本身不被 FIFO 卡住；确认是普通文件
+/// 以后清掉它，之后按普通的阻塞读来。`O_NOCTTY`：路径万一是终端设备，open 也不会让它成为
+/// Kelp 的控制终端（随后会因为不是普通文件被拒）。
+fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
     {
         Ok(file) => file,
@@ -137,14 +155,13 @@ fn read_capped(path: &Path) -> std::io::Result<Option<String>> {
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(std::io::Error::other("file is larger than 1 MiB"));
+    let fd = file.as_raw_fd();
+    // SAFETY: fd 属于活着的 file。
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| std::io::Error::other("file is not valid UTF-8"))
+    Ok(Some(file))
 }
 
 /// 解析配置文本。语法或类型错误时整份用默认值；单项的值不合理时只换掉那一项。
@@ -348,6 +365,24 @@ mod tests {
             .expect("load returned instead of blocking on the FIFO");
         assert_eq!(loaded.config, Config::default());
         assert_eq!(loaded.problems.len(), 1, "{:?}", loaded.problems);
+    }
+
+    /// 复查要求：确认是普通文件以后清掉 O_NONBLOCK，按普通的阻塞读来。
+    #[test]
+    fn regular_files_are_read_in_blocking_mode() {
+        use std::os::fd::AsRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[font]\n").unwrap();
+        let file = open_regular(&path).unwrap().unwrap();
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        assert!(
+            open_regular(&tmp.path().join("none.toml"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// dotfiles 管理工具常把配置放成符号链接，要照常读。
