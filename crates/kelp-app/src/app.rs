@@ -118,7 +118,7 @@ fn paste_prompt(risk: kelp_core::PasteRisk) -> (&'static str, &'static str) {
         ),
         kelp_core::PasteRisk::ControlCharacters => (
             "Paste text with control characters?",
-            "The text contains characters a program could treat as commands.",
+            "The text contains characters a program could treat as commands or that change how it looks.",
         ),
     }
 }
@@ -1370,6 +1370,11 @@ impl App {
         let in_bar = self.in_chrome(pos);
         let link = if in_bar { None } else { self.link_under(pos) };
         self.set_hover(link);
+        // 从滚动条热区直接移到 tab 栏、标题条、侧栏：悬停状态只在 grid_move 里更新，这里要
+        // 清掉，否则滚动条一直是粗的。
+        if in_bar && self.scrollbar.drag.is_none() && std::mem::take(&mut self.scrollbar.hover) {
+            self.redraw();
+        }
         // 正在拖选区时，指针跑到 tab 栏上也要跟着（往上自动滚动）。
         if !in_bar || self.mouse.selecting() || self.scrollbar.drag.is_some() {
             self.grid_move(pos);
@@ -1622,7 +1627,7 @@ impl App {
         if self.in_chrome(pos) {
             return;
         }
-        if self.scrollbar_press(pos) {
+        if button == kelp_core::MouseButton::Left && self.scrollbar_press(pos) {
             return;
         }
         let Some((point, pixel, _, _)) = self.grid_point(pos) else {
@@ -1658,12 +1663,19 @@ impl App {
     }
 
     /// 活动 pane 的网格区域（逻辑 pt）、指针的逻辑坐标、视口和行数：滚动条要的输入。
+    ///
+    /// 右边缘这时不归滚动条时（见 `scrollbar::claims`：程序开着鼠标上报，滚动条又不是因为
+    /// 刚滚动过而显示着）返回 None。
     fn scrollbar_input(
         &self,
         pos: (f64, f64),
     ) -> Option<(Rect, (f32, f32), kelp_core::Viewport, u16)> {
         let w = self.window.as_ref()?;
         let pane = self.active_pane()?;
+        let reporting = pane.core().lock().modes().mouse != kelp_core::MouseTracking::Off;
+        if !crate::scrollbar::claims(reporting, self.scrollbar.scrolling(Instant::now())) {
+            return None;
+        }
         Some((
             w.chrome.grid,
             Self::logical(w, pos),
@@ -1725,7 +1737,8 @@ impl App {
             }
             return true;
         }
-        let hover = !self.mouse.selecting()
+        // 有手势在进行（拖选区、给程序上报的拖动）时，移动归手势，热区不算悬停。
+        let hover = self.mouse.idle()
             && self
                 .scrollbar_input(pos)
                 .is_some_and(|(area, (x, y), viewport, rows)| {
@@ -1873,11 +1886,7 @@ impl App {
 
     /// 退出（Cmd+Q、关窗口）之前：有 tab 里还有任务在跑就先问。
     fn confirm_quit(&self) -> bool {
-        let busy = self
-            .panes
-            .values()
-            .filter(|p| p.running_process().is_some())
-            .count();
+        let busy = self.panes.values().filter(|p| p.is_running()).count();
         let Some((title, body)) = crate::closing::quit_prompt(busy) else {
             return true;
         };
@@ -3019,7 +3028,7 @@ mod tests {
             paste_prompt(PasteRisk::ControlCharacters),
             (
                 "Paste text with control characters?",
-                "The text contains characters a program could treat as commands."
+                "The text contains characters a program could treat as commands or that change how it looks."
             )
         );
     }

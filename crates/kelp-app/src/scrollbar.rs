@@ -114,6 +114,12 @@ pub fn drag_lines(area: Rect, viewport: Viewport, rows: u16, grab: f32, y: f32) 
     (target_offset - viewport.display_offset as i64) as i32
 }
 
+/// 程序开着鼠标上报时（主屏幕上的 fzf --height 这类），右边缘归程序：悬停不显示滚动条、
+/// 不占热区，只有因为滚动而显示着时才能点、能拖。没开上报时，热区随时可用。
+pub fn claims(reporting: bool, scrolling: bool) -> bool {
+    !reporting || scrolling
+}
+
 /// 显示状态：最近一次滚动后的消失时间、指针在不在热区、正在拖的滑块。
 #[derive(Debug, Default)]
 pub struct Scrollbar {
@@ -127,6 +133,11 @@ impl Scrollbar {
     /// 视口滚动了：显示到 `now + SHOW_FOR`。
     pub fn scrolled(&mut self, now: Instant) {
         self.visible_until = Some(now + SHOW_FOR);
+    }
+
+    /// 因为刚滚动过而显示着（不算悬停、拖动）。
+    pub fn scrolling(&self, now: Instant) -> bool {
+        self.visible_until.is_some_and(|t| t > now)
     }
 
     pub fn visible(&self, now: Instant) -> bool {
@@ -273,6 +284,27 @@ mod tests {
         let span = g.track.h - g.thumb.h;
         let mid = drag_lines(AREA, v, 24, grab, g.track.y + span / 2.0 + grab);
         assert_eq!(mid, 36);
+    }
+
+    /// 复查发现：程序开着鼠标上报时，悬停占住了右边缘，点击和拖动到不了程序。
+    #[test]
+    fn with_mouse_reporting_the_edge_belongs_to_the_program_unless_just_scrolled() {
+        assert!(claims(false, false), "no reporting: always");
+        assert!(
+            !claims(true, false),
+            "reporting, not scrolled: the program's"
+        );
+        assert!(
+            claims(true, true),
+            "reporting, shown by scrolling: clickable"
+        );
+        let t = Instant::now();
+        let mut s = Scrollbar::default();
+        assert!(!s.scrolling(t));
+        s.scrolled(t);
+        assert!(s.scrolling(t));
+        s.hover = true;
+        assert!(!s.scrolling(t + SHOW_FOR), "hover alone is not scrolling");
     }
 
     #[test]

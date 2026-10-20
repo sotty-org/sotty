@@ -49,6 +49,9 @@ pub struct Pane {
     sender: PtySender,
     probe: ForegroundProbe,
     child_pid: u32,
+    /// 子进程是 macOS 默认 shell 外面那层 `/usr/bin/login`（没指定 shell 时），shell 是它的
+    /// 子进程。判断"有没有任务在跑"要知道这一点。
+    login_wrapped: bool,
     size: GridSize,
     pub wakeup: WakeupGate,
     /// 每个 pane 一份可复用的快照，渲染端吸收完自己清 damage。
@@ -92,6 +95,8 @@ impl Pane {
 
         let mut env = child_env(&pane_id, &token);
         env.extend(options.env);
+        // kelp-term 的 pty 在没指定 shell 时，macOS 上用 login 启动默认 shell。
+        let login_wrapped = cfg!(target_os = "macos") && options.shell.is_none();
         let pty_options = Options {
             shell: options
                 .shell
@@ -122,6 +127,7 @@ impl Pane {
             sender,
             probe,
             child_pid,
+            login_wrapped,
             size,
             wakeup,
             snapshot: RenderSnapshot::default(),
@@ -151,14 +157,28 @@ impl Pane {
         self.probe.pgid()
     }
 
+    /// 前台有没有 shell 以外的任务在跑（只计数时用它，不读整组进程）。
+    pub fn is_running(&self) -> bool {
+        let pgid = self.foreground_pgid();
+        let leader_parent = pgid
+            .and_then(|g| u32::try_from(g).ok())
+            .and_then(kelp_agents::process::parent_pid);
+        crate::closing::is_busy(
+            pgid,
+            leader_parent,
+            self.child_pid,
+            self.login_wrapped,
+            self.exited.is_some(),
+        )
+    }
+
     /// 前台有 shell 以外的任务在跑时，返回它的名字（关 tab、退出前要确认）。shell 空闲、
     /// 子进程已经退出时是 `None`。读进程表，只在关闭的时候调。
     pub fn running_process(&self) -> Option<String> {
-        let pgid = self.foreground_pgid();
-        if !crate::closing::is_busy(pgid, self.child_pid, self.exited.is_some()) {
+        if !self.is_running() {
             return None;
         }
-        let pgid = pgid?;
+        let pgid = self.foreground_pgid()?;
         let procs = kelp_agents::process::process_group(pgid);
         // 进程表读不到（比如别的用户的进程）也照样算在跑，只是说不出名字。
         Some(crate::closing::process_name(&procs, pgid).unwrap_or_else(|| "a program".to_owned()))
@@ -843,6 +863,55 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(name, "sleep");
+    }
+
+    /// 复查发现的阻塞：macOS 默认 shell 由 login 启动，pane 的子进程是 login。空闲的 zsh 之前
+    /// 被判成在跑。这里走默认 shell（SpawnOptions 不填 shell），不开窗口。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn default_login_shell_is_idle_until_a_command_runs() {
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, _notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let core = FakeCore::default();
+        let output = core.output.clone();
+        let pane = Pane::spawn(
+            Box::new(core),
+            SIZE,
+            SpawnOptions::default(),
+            gate,
+            listener,
+        )
+        .unwrap();
+        let wait_for = |what: &str, ok: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        // 等 shell 起来、拿到前台、输出了提示符（有输出）。
+        wait_for("the shell's prompt", &|| {
+            !output.lock().unwrap().is_empty() && pane.foreground_pgid().is_some()
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            !pane.is_running(),
+            "an idle login shell is not running anything"
+        );
+        assert_eq!(pane.running_process(), None);
+        // 敲一条前台命令：算在跑。
+        assert!(pane.commit_text("sleep 5\r"));
+        wait_for("sleep to take the foreground", &|| pane.is_running());
+        assert_eq!(pane.running_process().as_deref(), Some("sleep"));
     }
 
     #[test]

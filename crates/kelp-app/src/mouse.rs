@@ -314,6 +314,11 @@ impl Pointer {
         self.last_point
     }
 
+    /// 没有进行中的手势（没在拖选区、没有键在上报中按着）。
+    pub fn idle(&self) -> bool {
+        self.gesture.is_none()
+    }
+
     /// 正在拖选区（已经开始），自动滚动只在这时有意义。
     pub fn selecting(&self) -> bool {
         matches!(self.gesture, Some(Gesture::Select { started: true, .. }))

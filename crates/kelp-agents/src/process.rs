@@ -110,6 +110,36 @@ pub fn process_group(_pgid: i32) -> Vec<ProcInfo> {
     Vec::new()
 }
 
+/// 进程的父进程 pid（`proc_pidinfo` 的 `pbi_ppid`）。查不到（进程已退出、别的用户的）时是 None。
+#[cfg(target_os = "macos")]
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: info 是足够大的 proc_bsdinfo，proc_pidinfo 只往里写 size 字节。
+    let got = unsafe {
+        libc::proc_pidinfo(
+            libc::c_int::try_from(pid).ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    (got == size).then_some(info.pbi_ppid)
+}
+
+/// `/proc/<pid>/stat`：`pid (comm) state ppid …`，comm 里可能有空格和括号，按最后一个 `)` 切。
+#[cfg(not(target_os = "macos"))]
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
 #[cfg(target_os = "macos")]
 fn exe_path(pid: libc::pid_t) -> Option<PathBuf> {
     let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
@@ -267,6 +297,18 @@ mod tests {
             args(&["sleep", "--flag", "5"])
         );
         assert!(parse_procargs(&[1, 0]).is_none());
+    }
+
+    #[test]
+    fn parent_pid_of_a_child_is_us() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let parent = parent_pid(child.id());
+        child.kill().unwrap();
+        let _ = child.wait();
+        assert_eq!(parent, Some(std::process::id()));
     }
 
     /// 真实进程：起一个自成进程组的子进程，确认能列出它、拿到路径和 argv。

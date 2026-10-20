@@ -3,15 +3,38 @@
 //!
 //! "在跑"的判断：PTY 的前台进程组不是 shell 自己。shell 空闲（等输入）时它就是前台，
 //! 跑命令时前台换成那条命令的进程组。子进程已经退出的 tab 不算。
+//!
+//! "shell 自己"有两种：自定义 shell 时 pane 的子进程就是 shell；macOS 的默认 shell 由
+//! `/usr/bin/login` 启动，login fork 出 shell 后自己留着当父进程，pane 的子进程是 login，
+//! 这时前台组长的父进程是它。两种都算空闲。
+//!
+//! 取舍：
+//! - 后台作业（`&`、Ctrl+Z 挂起的）不在前台，判为空闲，关 tab 时它们会收到 SIGHUP；
+//! - shell 里 `exec` 成别的程序以后，那个程序就是 pane 的子进程（或 login 的子进程）本身，
+//!   会被当成 shell，漏判。
 
 use std::path::Path;
 
 use kelp_agents::process::ProcInfo;
 
-/// 前台进程组 `fg_pgid` 不是 shell（`shell_pid`，它自己是会话和进程组的首进程）时，算有任务
-/// 在跑。拿不到前台进程组（PTY 已经关了）时不算。
-pub fn is_busy(fg_pgid: Option<i32>, shell_pid: u32, exited: bool) -> bool {
-    !exited && fg_pgid.is_some_and(|pgid| pgid > 0 && i64::from(pgid) != i64::from(shell_pid))
+/// 有没有任务在跑。`child_pid` 是 pane 的子进程：自定义 shell 时就是 shell；
+/// `login_wrapped` 时是 macOS 默认 shell 外面的 login，shell 是它的子进程。`leader_parent`
+/// 是前台组长的父进程。前台组就是子进程，或者（只在 login 包装时）组长是 login 直接生出来
+/// 的 shell，算空闲。自定义 shell 时不能看父进程：shell 跑的命令，父进程正好就是它。
+/// 拿不到前台进程组（PTY 已经关了）时不算在跑。
+pub fn is_busy(
+    fg_pgid: Option<i32>,
+    leader_parent: Option<u32>,
+    child_pid: u32,
+    login_wrapped: bool,
+    exited: bool,
+) -> bool {
+    let Some(pgid) = fg_pgid.filter(|&g| g > 0) else {
+        return false;
+    };
+    let is_shell = i64::from(pgid) == i64::from(child_pid)
+        || (login_wrapped && leader_parent == Some(child_pid));
+    !exited && !is_shell
 }
 
 /// 前台进程组里给人看的名字：认得出的 agent 用它的名字（Claude 的可执行文件名是版本号），
@@ -42,15 +65,15 @@ pub fn process_name(procs: &[ProcInfo], pgid: i32) -> Option<String> {
         .or_else(|| leader.exe.to_str().and_then(base))
 }
 
-/// 关一个 tab 的确认（标题、正文）。名字来自进程，显示前清理过。
+/// 关一个 tab 的确认（标题、正文）。名字来自进程，显示前清理过；清理完是空的就不写名字。
 pub fn close_tab_prompt(name: &str) -> (&'static str, String) {
-    (
-        "Close tab?",
-        format!(
-            "A process is still running in this tab: {}.",
-            crate::sanitize::clean(name, 64)
-        ),
-    )
+    let name = crate::sanitize::clean(name, 64);
+    let body = if name.trim().is_empty() {
+        "A process is still running in this tab.".to_owned()
+    } else {
+        format!("A process is still running in this tab: {name}.")
+    };
+    ("Close tab?", body)
 }
 
 /// 退出（关窗口、Cmd+Q）的确认；没有在跑的 tab 时不用问。
@@ -79,11 +102,31 @@ mod tests {
 
     #[test]
     fn busy_means_something_other_than_the_shell_is_in_the_foreground() {
-        assert!(!is_busy(Some(100), 100, false), "idle shell");
-        assert!(is_busy(Some(230), 100, false), "a command is running");
-        assert!(!is_busy(Some(230), 100, true), "child already exited");
-        assert!(!is_busy(None, 100, false), "no PTY");
-        assert!(!is_busy(Some(0), 100, false));
+        // 自定义 shell：子进程 100 就是 shell；它跑的命令，父进程就是 100。
+        assert!(
+            !is_busy(Some(100), Some(1), 100, false, false),
+            "idle shell"
+        );
+        assert!(
+            is_busy(Some(230), Some(100), 100, false, false),
+            "a command"
+        );
+        assert!(!is_busy(Some(230), Some(100), 100, false, true), "exited");
+        assert!(!is_busy(None, None, 100, false, false), "no PTY");
+        assert!(!is_busy(Some(0), None, 100, false, false));
+        // 复查发现：macOS 默认 shell 外面套着 login（子进程 100 是 login，zsh 是 150）。
+        // zsh 空闲时前台是 zsh 自己，它的父进程是 login：不算在跑。
+        assert!(
+            !is_busy(Some(150), Some(100), 100, true, false),
+            "idle login shell"
+        );
+        // zsh 跑 sleep：sleep 的父进程是 zsh，不是 login：算在跑。
+        assert!(
+            is_busy(Some(230), Some(150), 100, true, false),
+            "under login"
+        );
+        // 父进程查不到（进程刚退出）：按在跑算，宁可多问一次。
+        assert!(is_busy(Some(230), None, 100, true, false));
     }
 
     #[test]
@@ -136,6 +179,11 @@ mod tests {
         assert_eq!(
             close_tab_prompt("ev\u{202E}il\u{1b}").1,
             "A process is still running in this tab: evil."
+        );
+        // 复查发现：名字清理完是空的，不能显示成 "tab: ."。
+        assert_eq!(
+            close_tab_prompt("\u{1b}\u{202E}").1,
+            "A process is still running in this tab."
         );
         assert_eq!(quit_prompt(0), None);
         assert_eq!(

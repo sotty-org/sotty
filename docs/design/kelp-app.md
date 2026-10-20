@@ -345,6 +345,12 @@ cols = max(content.w / cell_w, 2)，rows = max(content.h / cell_h, 1)
   - 【推断】往上翻看时如果还有新输出，内核为了保持画面不动会增加偏移，滚动条也会因此显示。
 - v1 没有搜索，内核接口给搜索留好位置就行。
 
+### 4.4.1 关闭前确认
+
+- 关 tab（Cmd+W、×）、关窗口、Cmd+Q 之前，如果 tab 里还有任务在跑就先问（`crates/kelp-app/src/closing.rs`）。"在跑"的判断：PTY 的前台进程组不是 shell 自己。macOS 的默认 shell 由 `/usr/bin/login` 启动，pane 的子进程是 login，这时"前台组长的父进程是 login"也算 shell 空闲。
+- 取舍：后台作业（`&`、Ctrl+Z 挂起的）不在前台，判为空闲，关 tab 时会收到 SIGHUP；shell 里 `exec` 成别的程序后，那个程序会被当成 shell，漏判。
+- 从 Dock 退出、关机、注销走 `applicationShouldTerminate`，由 kelp-platform 接管后再加确认。
+
 ### 4.5 数据结构
 
 ```rust
