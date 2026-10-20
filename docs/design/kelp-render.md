@@ -777,6 +777,8 @@ render-bench lock --mb 256 --cols 400 --rows 120 --font-size 10 --offscreen 4800
 - 【推断】几十毫秒的等待更像是 PTY 线程持锁时被调度器挤下 CPU：按一次最多解析 64 KB 算，即使只有 32 MB/s 也只持锁约 2 ms。要在安静的机器上重跑确认，或者在 kelp-term 里记录每次持锁的时长（那是 kelp-term 的代码）。
 - 出帧这一轮的吞吐量没有比基线低（两轮都在噪声里），主线程每秒取 120 次快照没有明显拖慢解析。
 - 【实测】同一天 17:32 负载降到 8–9（10 核）时重跑 3 轮：拿锁等待 p99 0.05–0.09 ms，最大 0.07–0.85 ms；取快照 p99 0.04–0.10 ms；吞吐量 145–172 MB/s，出帧一轮和基线持平。负载 8 仍不算空闲，但和负载 20–40 时（p99 到 20 ms、最大 65 ms）比，几十毫秒的等待基本消失，【推断】主要是持锁时被挤下 CPU。kelp-aa 在 kelp-term 加了 `lock-stats` feature（每次持锁的墙钟时间和线程 CPU 时间），进 main 后接到这个 bench 里，可以直接区分。
+- 已接上：`cargo run --release -p kelp-render --features lock-stats --example render-bench -- lock --mb 256`，JSON 里多出基线和出帧两轮各自的 `*_hold_*` 字段（持锁次数，墙钟 p50/p99/最大，CPU p99/最大，被挤下 CPU 的 p99/最大，每次解析字节数的 p50），stderr 各打一行汇总。`lock-stats` 是 kelp-render 的 feature，只给这个 bench 用：它把 kelp-term 作为可选依赖打开统计，默认构建和测试不带。
+  - 复查员指出 kelp-term 现在是在持锁期间写记录（记录本身也拿一把锁），会把持锁时间拉长一点。kelp-aa 改成放锁之后再记录，进 main 后再在空闲的机器上重跑、记下 `uptime`，再下结论。
 
 ## 10. 不依赖接口、可以先动手的部分
 
