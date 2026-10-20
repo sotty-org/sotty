@@ -135,7 +135,50 @@ impl State {
                 end.1 = self.word_edge(end, 1);
             }
         }
+        // 端点落在宽字符的右半格上时，把整个字符包进来：起点挪到左半格，终点挪到右半格。
+        if self.wide_at(start) == Wide::SpacerTail {
+            start.1 -= 1;
+        }
+        if self.wide_at(end) == Wide::Wide {
+            end.1 = (end.1 + 1).min(self.cols - 1);
+        }
         Some((start, end, false))
+    }
+
+    fn wide_at(&self, p: Point) -> Wide {
+        self.row_at(p.0)
+            .and_then(|(page, row)| page.cells(row).get(p.1 as usize).map(|c| c.wide()))
+            .filter(|w| *w != Wide::SpacerTail || p.1 > 0)
+            .unwrap_or(Wide::Narrow)
+    }
+
+    /// 活动区里稳定编号 `[top, bottom]` 这几行的内容上移 `n` 行（n < 0 为下移，IL / DL / 局部滚动）：
+    /// 选区跟着内容走。端点被移出这一段、只有一个端点在这一段里、或者这一段夹在选区中间
+    /// （中间的内容变了），选区作废。
+    pub(crate) fn rotate_selection(&mut self, top: u64, bottom: u64, n: i32) {
+        let Some(sel) = &mut self.selection else {
+            return;
+        };
+        if sel.alt != self.alt_active {
+            return;
+        }
+        let inside = |p: Point| (top..=bottom).contains(&p.0);
+        let (lo, hi) = (sel.anchor.0.min(sel.head.0), sel.anchor.0.max(sel.head.0));
+        match (inside(sel.anchor), inside(sel.head)) {
+            (true, true) => {
+                let shift = |p: &mut Point| {
+                    let row = p.0 as i64 - n as i64;
+                    let ok = (top as i64..=bottom as i64).contains(&row);
+                    p.0 = row.max(0) as u64;
+                    ok
+                };
+                if !(shift(&mut sel.anchor) & shift(&mut sel.head)) {
+                    self.selection = None;
+                }
+            }
+            (false, false) if hi < top || lo > bottom => {}
+            _ => self.selection = None,
+        }
     }
 
     /// 从 `p` 往左（-1）或往右（1）扩到同一类字符的边上（只在本行内）。
@@ -182,6 +225,14 @@ impl State {
             let mut line = String::new();
             let cells = page.cells(row);
             let to = (to as usize).min(cells.len() - 1);
+            // 块选区的左边落在宽字符右半格上时，同样把整个字符包进来。
+            let from = if from > 0
+                && cells.get(from as usize).map(|c| c.wide()) == Some(Wide::SpacerTail)
+            {
+                from - 1
+            } else {
+                from
+            };
             for (x, &cell) in cells.iter().enumerate().take(to + 1).skip(from as usize) {
                 if matches!(cell.wide(), Wide::SpacerTail | Wide::SpacerHead) {
                     continue;

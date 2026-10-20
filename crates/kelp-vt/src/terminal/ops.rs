@@ -446,6 +446,8 @@ impl State {
 
     /// `[top, bottom]` 里的行上移 `n` 行（n < 0 为下移），空出来的行清空。只换行元数据。
     fn rotate_rows(&mut self, top: u16, bottom: u16, n: i32, blank: Cell) {
+        let (stable_top, stable_bottom) = (self.active_stable(top), self.active_stable(bottom));
+        self.rotate_selection(stable_top, stable_bottom, n);
         let cols = self.cols_usize();
         let screen = self.screen_mut();
         let (a, b) = (screen.row_index(top), screen.row_index(bottom) + 1);

@@ -592,8 +592,8 @@ fn selection_text_and_kinds() {
     );
     assert_eq!(
         select(&mut t, (2, 1), (3, 3), Char).as_deref(),
-        Some("文 e\u{301}x\nlast"),
-        "行尾空白去掉，宽字符和组合字符完整"
+        Some("中文 e\u{301}x\nlast"),
+        "起点在“中”的右半格上，整个字包进来；行尾空白去掉，宽字符和组合字符完整"
     );
     assert_eq!(
         select(&mut t, (0, 8), (0, 8), Word).as_deref(),
@@ -610,8 +610,8 @@ fn selection_text_and_kinds() {
     );
     assert_eq!(
         select(&mut t, (0, 1), (3, 2), Block).as_deref(),
-        Some("el\naz\n文\nas"),
-        "块选区：第 1–2 列；第 2 行的第 1 列是“中”的后半格"
+        Some("el\naz\n中文\nas"),
+        "块选区：第 1–2 列；第 2 行的第 1 列是“中”的后半格，整个字包进来"
     );
 }
 
@@ -1324,4 +1324,71 @@ fn limits_evict_and_cap() {
         ..ImagePolicy::default()
     });
     assert_eq!(replies(&mut t, &apc("a=q,f=24,s=1,v=1,i=31", b"AAA")), "");
+}
+
+/// 回归（M2 审查问题 6）：端点落在宽字符右半格上不丢字；选区跟着 IL、DL、局部滚动走。
+#[test]
+fn selection_wide_edges_and_region_scrolls() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let sel = |input: &str, a: (u16, u16), b: (u16, u16), kind, extra: &str| {
+        let mut t = term();
+        t.advance(input.as_bytes(), Instant::now());
+        t.select(SelectOp::Start {
+            point: ViewPoint { row: a.0, col: a.1 },
+            kind,
+        });
+        t.select(SelectOp::Update {
+            point: ViewPoint { row: b.0, col: b.1 },
+        });
+        t.advance(extra.as_bytes(), Instant::now());
+        t.selection_text()
+    };
+    use SelectionKind::*;
+    assert_eq!(
+        sel("a中b", (0, 2), (0, 3), Char, "").as_deref(),
+        Some("中b")
+    );
+    assert_eq!(sel("a中b", (0, 1), (0, 1), Char, "").as_deref(), Some("中"));
+    assert_eq!(
+        sel("a中b", (0, 0), (0, 1), Char, "").as_deref(),
+        Some("a中")
+    );
+    assert_eq!(
+        sel("a中b", (0, 2), (0, 2), Word, "").as_deref(),
+        Some("a中b")
+    );
+    assert_eq!(
+        sel("a中b\r\nx中y", (0, 2), (1, 2), Block, "").as_deref(),
+        Some("中\n中")
+    );
+    let rows = "1\r\n2\r\n3\r\n4\r\n5";
+    // 滚动区是第 1–4 行（不含第 5 行），内容上移一行：选中的 "2" 跟着到第 0 行。
+    assert_eq!(
+        sel(rows, (1, 0), (1, 0), Line, "\x1b[1;4r\x1b[4;1H\n").as_deref(),
+        Some("2")
+    );
+    // 再多滚一行就移出了滚动区，选区作废。
+    assert_eq!(
+        sel(rows, (1, 0), (1, 0), Line, "\x1b[1;4r\x1b[4;1H\n\n"),
+        None
+    );
+    // IL 在 "2" 上面插一行：选区跟着下移。
+    assert_eq!(
+        sel(rows, (1, 0), (1, 0), Line, "\x1b[2;1H\x1b[L").as_deref(),
+        Some("2")
+    );
+    // DL 删掉 "2" 上面一行：选区跟着上移。
+    assert_eq!(
+        sel(rows, (2, 0), (2, 0), Line, "\x1b[2;1H\x1b[M").as_deref(),
+        Some("3")
+    );
+    // DL 删掉的正是选中的行：被推出滚动区，作废。
+    assert_eq!(sel(rows, (4, 0), (4, 0), Line, "\x1b[1;1H\x1b[5M"), None);
+    // 选区只有一头在动的那一段里：作废。
+    assert_eq!(sel(rows, (0, 0), (3, 0), Line, "\x1b[3;1H\x1b[L"), None);
+    // 动的那一段和选区不相交：不受影响。
+    assert_eq!(
+        sel(rows, (0, 0), (1, 0), Line, "\x1b[4;1H\x1b[L").as_deref(),
+        Some("1\n2")
+    );
 }
