@@ -44,6 +44,7 @@ use crate::keymap;
 use crate::pane::{Foreground, Pane, SharedCore, SpawnOptions, WakeupGate};
 use crate::probe;
 use crate::reload;
+use crate::shell_integration;
 use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabdrag::{Release, TabDrag};
@@ -593,12 +594,20 @@ impl App {
                 gate: gate.clone(),
             };
             // hook 继承 KELP_SOCKET，就知道该连哪个实例（设计草案 §2.2、§6.1）。
-            let env = self
+            let mut env: Vec<_> = self
                 .ipc
                 .as_ref()
                 .map(|h| ("KELP_SOCKET".to_owned(), h.path().display().to_string()))
                 .into_iter()
                 .collect();
+            // zsh 的 shell integration（docs/design/shell-integration.md）。
+            #[cfg(unix)]
+            env.extend(shell_integration::env(
+                self.config.shell.integration,
+                &kelp_term::pty::default_shell(),
+                shell_integration::zsh_dir(),
+                std::env::var_os("ZDOTDIR").as_deref(),
+            ));
             let options = SpawnOptions {
                 env,
                 cwd,

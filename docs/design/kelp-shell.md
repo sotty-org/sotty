@@ -416,6 +416,15 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - `printf '\e]8;;https://example.com\e\\link\e]8;;\e\\\n'` 后在 link 上右键：最前面多出 Open link、Copy link；Copy link 后粘贴出来是 `https://example.com`；
    - 跑 `vim`（开着鼠标上报，`:set mouse=a`）时右键：交给 vim，不弹菜单；按住 Shift 右键才弹；
    - 拖着选区不松手时右键：菜单弹出，关掉菜单后再移动鼠标，选区不再跟着变。
+20. zsh shell integration（`docs/design/shell-integration.md`；自动测试用临时 HOME 跑真实 zsh，下面这些要在用户自己的配置下看）。登录 shell 是 zsh，用 `cargo run -p kelp-app` 或打包好的 app：
+   - 新 tab 的标题是 `~`；`cd /tmp` 后变成 `/tmp`；跑 `sleep 3` 时是 `sleep 3`，结束后回到目录；
+   - `echo ${ZDOTDIR-unset}` 和在 Terminal.app 里一样；`env | grep -e KELP_INJECTION -e ZDOTDIR` 和 Terminal.app 里一样（只有你自己导出的 ZDOTDIR）；`history` 里有以前的记录，新敲的命令在 Terminal.app 里也能看到；
+   - 用 compinit 的话，开过几个 tab 之后：`ls -A Kelp.app/Contents/Resources/shell-integration/zsh`（`cargo run` 时是 `crates/kelp-app/shell-integration/zsh`）里只有四个启动文件和 LICENSE-vscode.txt，没有 `.zcompdump`；打包的 app 上 `codesign --verify --strict Kelp.app` 仍然通过；
+   - `cd /tmp` 后按 ⌘T：新 tab 的 `pwd` 是 `/tmp`（不是 `/private/tmp`）；
+   - 跑 `seq 100`，再按 Ctrl+L：往上翻还能看到 1–100；
+   - 用 oh-my-zsh 的话：标题是 oh-my-zsh 设的那种（`user@host: ~`），不是 Kelp 的 `~`；
+   - 用 powerlevel10k 的话：启动时没有 instant prompt 的警告；开 transient prompt 时回车几次，再 Ctrl+L，看上一个提示符有没有错位；
+   - 配置里写 `[shell]` / `integration = false` 保存，新开的 tab 标题回到 Shell，已经开着的 tab 不变。
 
 ## 8. 主题系统
 

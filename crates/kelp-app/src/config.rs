@@ -40,6 +40,7 @@ pub struct Config {
     pub text: Text,
     pub cursor: Cursor,
     pub window: WindowConfig,
+    pub shell: ShellConfig,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +77,13 @@ pub struct Cursor {
     pub blink: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellConfig {
+    /// 给新开的 zsh 注入 shell integration（OSC 7、OSC 133、标题），见
+    /// docs/design/shell-integration.md。只影响之后新开的 tab。
+    pub integration: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowConfig {
     pub tab_position: TabPlacement,
@@ -109,6 +117,7 @@ impl Default for Config {
                 tab_position: TabPlacement::Top,
                 sidebar_width: chrome::DEFAULT_SIDEBAR,
             },
+            shell: ShellConfig { integration: true },
         }
     }
 }
@@ -123,6 +132,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     ("text", &["minimum_contrast", "bold_is_bright"]),
     ("cursor", &["blink"]),
     ("window", &["tab_position", "sidebar_width"]),
+    ("shell", &["integration"]),
 ];
 
 /// 读配置的结果：用来启动的配置，加上要告诉用户的问题（空表示一切正常）。
@@ -424,6 +434,11 @@ fn parse_text(text: &str, previous: &Config, keep: Keep) -> Result<Loaded, Vec<S
         }
     }
 
+    let shell = Section::new(&table, "shell", p);
+    if let Some(integration) = shell.boolean("integration", p) {
+        config.shell.integration = integration;
+    }
+
     for &(section, key) in &report.bad {
         restore(&mut config, previous, section, key);
     }
@@ -467,6 +482,8 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
         ("window", "") => c.window = p.window.clone(),
         ("window", "tab_position") => c.window.tab_position = p.window.tab_position,
         ("window", "sidebar_width") => c.window.sidebar_width = p.window.sidebar_width,
+        ("shell", "") => c.shell = p.shell.clone(),
+        ("shell", "integration") => c.shell.integration = p.shell.integration,
         _ => debug_assert!(false, "no previous value for {section}.{key}"),
     }
 }
@@ -724,6 +741,11 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
         "sidebar_width",
         "Width of the tab sidebar in points, when tabs are on the left or right.",
     ),
+    (
+        "shell",
+        "integration",
+        "Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.",
+    ),
 ];
 
 /// 配置文件的模板：每一项都注释掉，写的是默认值。由 [`TEMPLATE`] 和 `Config::default()`
@@ -784,6 +806,7 @@ fn default_text(c: &Config, section: &str, key: &str) -> String {
             TabPlacement::Right => "right",
         }),
         ("window", "sidebar_width") => c.window.sidebar_width.to_string(),
+        ("shell", "integration") => c.shell.integration.to_string(),
         _ => unreachable!("no template value for {section}.{key}"),
     }
 }
@@ -1148,6 +1171,34 @@ mod tests {
         assert!(!reloaded.config.cursor.blink, "a bad section keeps it too");
         // 不认识的键照常提示
         assert_eq!(parse("[cursor]\nblinking = true\n").problems.len(), 1);
+    }
+
+    #[test]
+    fn shell_integration_defaults_on_and_falls_back_when_mistyped() {
+        assert!(Config::default().shell.integration);
+        assert!(
+            !parse("[shell]\nintegration = false\n")
+                .config
+                .shell
+                .integration
+        );
+        let bad = parse("[shell]\nintegration = \"off\"\n");
+        assert!(bad.config.shell.integration);
+        assert_eq!(bad.problems.len(), 1, "{:?}", bad.problems);
+        assert!(bad.problems[0].contains("shell.integration"), "{bad:?}");
+        let mut old = Config::default();
+        old.shell.integration = false;
+        let reloaded = parse_text("[shell]\nintegration = 0\n", &old, KEEP_PREVIOUS).unwrap();
+        assert!(
+            !reloaded.config.shell.integration,
+            "keeps the previous value"
+        );
+        let reloaded = parse_text("shell = 1\n", &old, KEEP_PREVIOUS).unwrap();
+        assert!(
+            !reloaded.config.shell.integration,
+            "a bad section keeps it too"
+        );
+        assert_eq!(parse("[shell]\nintegrate = true\n").problems.len(), 1);
     }
 
     #[test]

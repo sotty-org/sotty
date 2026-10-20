@@ -15,6 +15,8 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 #[cfg(target_os = "macos")]
 use std::path::Path;
+// Kelp: for `default_shell`.
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Arc;
 use std::{env, ptr};
@@ -181,6 +183,12 @@ impl ShellUser {
 
         Ok(Self { user, home, shell })
     }
+}
+
+/// Kelp: the shell [`new`] starts when [`Options::shell`] is `None`: `$SHELL`, else the login
+/// shell from `passwd`. Empty when neither is available, in which case starting it fails too.
+pub fn default_shell() -> PathBuf {
+    ShellUser::from_env().map(|user| PathBuf::from(user.shell)).unwrap_or_default()
 }
 
 #[cfg(not(target_os = "macos"))]

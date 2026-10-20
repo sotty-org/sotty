@@ -1,5 +1,6 @@
 #!/bin/sh
-# 打包 Kelp.app：release 构建的 app 和 `kelp` 命令行、Info.plist、占位图标、第三方许可全文。
+# 打包 Kelp.app：release 构建的 app 和 `kelp` 命令行、Info.plist、占位图标、shell integration 脚本、
+# 第三方许可全文。
 # 只做 ad-hoc 签名（不用证书、不公证），只打本机架构。
 # 用法：scripts/package-macos.sh [输出目录]，默认 target/release/bundle
 set -eu
@@ -74,6 +75,10 @@ for size in 16 32 128 256 512; do
     sips -z "$double" "$double" "$tmp/icon.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns -o "$app/Contents/Resources/Kelp.icns" "$iconset"
+
+# zsh 的 shell integration 脚本，app 在 Contents/Resources/shell-integration/zsh 里找
+# （docs/design/shell-integration.md §6）。cp -R 连同 .zshrc 这类点文件一起拷。
+cp -R crates/kelp-app/shell-integration "$app/Contents/Resources/shell-integration"
 
 scripts/third-party-licenses.sh "$app/Contents/Resources/THIRD_PARTY_LICENSES.html"
 

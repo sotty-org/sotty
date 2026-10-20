@@ -1,0 +1,151 @@
+# Ported from VS Code, src/vs/workbench/contrib/terminal/common/scripts/shellIntegration-rc.zsh
+# (microsoft/vscode 74481a315e40e6c717202ae74185a7f4621883e5).
+# ---------------------------------------------------------------------------------------------
+#   Copyright (c) Microsoft Corporation. All rights reserved.
+#   Licensed under the MIT License. See LICENSE-vscode.txt in this directory for license information.
+# ---------------------------------------------------------------------------------------------
+# Kelp: VS Code's OSC 633 sequences are replaced by OSC 133 (prompt and command marks), OSC 7
+# (working directory) and OSC 2 (title). Dropped: the 633 properties (prompt type, continuation
+# prompt, rich command detection), environment reporting and its nonce, the command line in
+# 633;E, continuation and right prompt marks, Python activation, VSCODE_ENV_* collections and the
+# agent history fixups. See docs/design/shell-integration.md.
+builtin autoload -Uz add-zsh-hook
+
+# Prevent the script recursing when setting up
+# Kelp: ZDOTDIR is switched with the helper from our .zshenv.
+if [ -n "$KELP_SHELL_INTEGRATION" ]; then
+	if (( ${+functions[__kelp_user_zdotdir]} )); then
+		__kelp_user_zdotdir
+	fi
+	builtin return
+fi
+
+# This variable allows the shell to both detect that Kelp's shell integration is enabled as well
+# as disable it by unsetting the variable.
+KELP_SHELL_INTEGRATION=1
+
+# By default, zsh will set the $HISTFILE to the $ZDOTDIR location automatically. In the case of the
+# shell integration being injected, this means that the terminal will use a different history file
+# to other terminals. To fix this issue, set $HISTFILE back to the default location before ~/.zshrc
+# is called as that may depend upon the value.
+# Kelp: on macOS it is /etc/zshrc that sets HISTFILE from ZDOTDIR. Only a HISTFILE in our directory
+# is moved; one the user set, or none at all (Homebrew's zsh, NO_GLOBAL_RCS), is left alone.
+if [[  "$KELP_INJECTION" == "1" && "$HISTFILE" == "$KELP_ZDOTDIR/.zsh_history" ]]; then
+	HISTFILE="$KELP_USER_ZDOTDIR/.zsh_history"
+fi
+
+# Only fix up ZDOTDIR if shell integration was injected (not manually installed) and has not been called yet
+# Kelp: quoted, and ZDOTDIR is switched with the helper from our .zshenv.
+if [[ "$KELP_INJECTION" == "1" ]]; then
+	if [[ $options[norcs] = off  && -f "$KELP_USER_ZDOTDIR/.zshrc" ]]; then
+		KELP_ZDOTDIR="$ZDOTDIR"
+		__kelp_user_zdotdir
+		# Kelp: zsh now reads the user's .zlogin itself, so ours will not run.
+		__kelp_rc_switched=1
+		# A user's custom HISTFILE location might be set when their .zshrc file is sourced below
+		. "$KELP_USER_ZDOTDIR/.zshrc"
+	fi
+fi
+
+# Shell integration was disabled by the shell, exit without warning assuming either the shell has
+# explicitly disabled shell integration as it's incompatible or it implements the protocol.
+if [ -z "$KELP_SHELL_INTEGRATION" ]; then
+	# Kelp: still restore ZDOTDIR before leaving.
+	if [[ $options[login] = off || -n ${__kelp_rc_switched-} ]] && (( ${+functions[__kelp_finish_injection]} )); then
+		__kelp_finish_injection
+	fi
+	builtin unset __kelp_rc_switched
+	builtin return
+fi
+
+# Kelp: the hooks below are VS Code's precmd/preexec skeleton with the sequences above swapped in.
+
+# Kelp: whether a command ran since the last prompt. VS Code reports an exit code-less 633;D (and
+# a 633;C) after an empty Enter too; Kelp only marks commands that actually ran.
+__kelp_command_ran=0
+
+__kelp_prompt_start=$'%{\e]133;A\a%}'
+__kelp_prompt_end=$'%{\e]133;B\a%}'
+
+# Kelp: powerlevel10k with POWERLEVEL9K_TERM_SHELL_INTEGRATION=true sends OSC 133 itself.
+__kelp_marks_wanted() {
+	[[ ${POWERLEVEL9K_TERM_SHELL_INTEGRATION-} != true ]]
+}
+
+# Kelp: leave the title to oh-my-zsh when it sets one, and to the user when DISABLE_AUTO_TITLE=true.
+__kelp_title_wanted() {
+	[[ ${DISABLE_AUTO_TITLE-} != true ]] && (( ! ${+functions[omz_termsupport_precmd]} ))
+}
+
+__kelp_semantic() {
+	if __kelp_marks_wanted; then
+		builtin printf '\e]133;%s\a' "$1"
+	fi
+}
+
+# Kelp: OSC 2 with control characters removed (an ESC or BEL would end the sequence early), first
+# line only, at most 100 characters.
+__kelp_title() {
+	builtin emulate -L zsh
+	__kelp_title_wanted || builtin return 0
+	builtin local title=${1%%$'\n'*}
+	title=${title//[[:cntrl:]]/}
+	builtin printf '\e]2;%s\a' "${title[1,100]}"
+}
+
+# Kelp: OSC 7 replaces VS Code's 633;P;Cwd. The path is percent-encoded byte by byte; letters,
+# digits and -._~/ stay as they are.
+__kelp_update_cwd() {
+	builtin emulate -L zsh
+	builtin local LC_ALL=C url='' c hex
+	builtin integer i
+	for (( i = 1; i <= ${#PWD}; ++i )); do
+		c=${PWD[i]}
+		if [[ $c == [A-Za-z0-9/._~-] ]]; then
+			url+=$c
+		else
+			builtin printf -v hex '%%%02X' "'$c"
+			url+=$hex
+		fi
+	done
+	builtin printf '\e]7;file://%s%s\a' "$HOST" "$url"
+}
+
+# Kelp: prompt frameworks (powerlevel10k, starship) rebuild PS1 in their own precmd, which runs
+# before ours, so wrap PS1 whenever it is not already wrapped instead of only after a command.
+__kelp_update_prompt() {
+	__kelp_marks_wanted || builtin return 0
+	if [[ $PS1 != "$__kelp_prompt_start"* ]]; then
+		__kelp_prior_prompt=$PS1
+		PS1="$__kelp_prompt_start$PS1$__kelp_prompt_end"
+	fi
+}
+
+__kelp_precmd() {
+	builtin local __kelp_status="$?"
+	if (( __kelp_command_ran )); then
+		__kelp_semantic "D;$__kelp_status"
+	fi
+	__kelp_command_ran=0
+	__kelp_update_cwd
+	__kelp_title "${(%):-%~}"
+	__kelp_update_prompt
+}
+
+__kelp_preexec() {
+	if [[ $PS1 == "$__kelp_prompt_start"* ]]; then
+		PS1=$__kelp_prior_prompt
+	fi
+	__kelp_command_ran=1
+	__kelp_semantic C
+	__kelp_title "$1"
+}
+add-zsh-hook precmd __kelp_precmd
+add-zsh-hook preexec __kelp_preexec
+
+# Kelp: VS Code only restores ZDOTDIR here for non-login shells; Kelp also restores it for login
+# shells once ZDOTDIR already points at the user's directory (zsh then skips our .zlogin).
+if [[ $options[login] = off || -n ${__kelp_rc_switched-} ]]; then
+	__kelp_finish_injection
+fi
+builtin unset __kelp_rc_switched
