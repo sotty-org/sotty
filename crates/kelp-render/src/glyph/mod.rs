@@ -149,6 +149,8 @@ pub struct GlyphFrame {
     pub sync_rasterized: usize,
     pub submitted: usize,
     pub sync_time: Duration,
+    /// 本帧的字形上传失败了（staging buffer 映射失败，设备丢了才会这样）
+    pub upload_failed: bool,
 }
 
 struct Interner {
@@ -578,8 +580,10 @@ impl<B: FontBackend> Glyphs<B> {
             self.color_tex
                 .ensure_layers(device, encoder, self.color_alloc.pages() as u32);
         self.current.textures_changed = grew_mask || grew_color;
-        self.uploads
-            .flush(device, encoder, &self.mask_tex, &self.color_tex);
+        self.current.upload_failed =
+            !self
+                .uploads
+                .flush(device, encoder, &self.mask_tex, &self.color_tex);
         std::mem::take(&mut self.current)
     }
 }

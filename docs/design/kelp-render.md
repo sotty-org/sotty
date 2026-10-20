@@ -504,11 +504,19 @@ pub enum FrameOutcome {
   - 设备丢失（`set_device_lost_callback`）：记日志，记下 wgpu 给的原因，再调每个渲染器的 waker（和字形、图片就绪用的是同一个，app 收到 `RenderWake`）。app 被唤醒后用 `Renderer::gpu_device_lost()` 查询（`Some(原因)` 表示丢了，渲染不会恢复；原因只写日志），提示用户重启；文案和展示归 kelp-app。用 waker 是因为 app 空闲时不画帧，只在画帧后查询的话，空闲时丢了设备要等用户下一次操作才发现（kelp-aa 的要求）。
     - `GpuContext` 是所有窗口共享的，每个渲染器建好时把自己的 waker 登记上去（只存 Weak，窗口关了自然失效）；设备已经丢了以后才登记的立刻唤醒。
     - lost 回调可能在 wgpu 的内部线程上触发，waker 在锁外调；app 的 waker 只往 EventLoopProxy 发一条事件。`Renderer::gpu_error_count()` 返回发布构建里累计的错误数。不重建设备【用户可以推翻】：Apple Silicon 上 GPU 不会被拔掉，wgpu-hal Metal 只在命令缓冲耗尽之类的少数情况报设备丢失。
+  - 设备丢了以后（复查员实测过：之前画一帧要上传新字形时，会在 `atlas/upload.rs` 映射 staging buffer 的 `expect` 处 panic；debug 构建会先在错误处理器里 panic，展开时再报错、再 panic，进程 abort）：
+    - `begin_frame_at` 开头查到设备丢了，这一帧什么都不做，不碰 GPU，`present` 返回 `Skipped(SkipReason::DeviceLost)`。kelp-app 的 `needs_another_frame` 对它返回 false，不会再请求重绘；
+    - 字形上传的 staging buffer 映射失败时，这批字形丢掉，计一次错误（`atlas/upload.rs` 的 `flush` 返回 false）。只在"设备已经无效、丢失回调还没来"的空档里会走到；
+    - `read_offscreen` 返回 None，映射回调不再 `expect`；
+    - 丢失以后再报的错误（改尺寸、换字体时建资源等）是丢失的后果，debug 构建也只计数、不 panic。
+    - 【事实，读 wgpu-core 30.0.1 源码】真的丢失时 wgpu 当场调丢失回调；`device.destroy()` 只把设备标成无效，要等队列里的工作做完、下一次 poll 时才调。所以测试里 destroy 之后要 poll 到回调来了再往下走；destroy 之后马上画帧，debug 构建仍会 panic（错误先于丢失回调到达），这个空档只有 destroy 才有，Kelp 自己不调 destroy。
   - 测试：
     - `gpu` 模块的单元测试：`Log` 下故意写出界触发校验错误，不 panic、计数加 1，连续 6 次只记 1 条日志；`Panic` 下 `should_panic`；`device.destroy()` 之后能查到设备丢失、原因是 `Destroyed`；
     - 单元测试：设备丢失时登记的两个 waker 各被调一次，已经释放的不调，丢失之后才登记的立刻调；
-    - `tests/gpu_errors.rs`：`Log` 下离屏渲染器出错之后，计数加 1，下一帧和出错之前逐像素一样；离屏渲染器的设备被 destroy 后它的 waker 被调。
-    - 变异检查：去掉限频、计数、记下设备丢失、调 waker、渲染器登记 waker、丢失后登记立刻唤醒中的任何一项，把 Weak 换成强引用，或者把两种策略对调，都会让测试失败。
+    - `tests/gpu_errors.rs`：`Log` 下离屏渲染器出错之后，计数加 1，下一帧和出错之前逐像素一样；离屏渲染器的设备被 destroy 后它的 waker 被调；
+    - 设备丢失以后（两种策略各一次）：带新字形、新图片的帧都返回 `Skipped(DeviceLost)`，不再增加错误数；直接丢弃 `Frame`、读回、改尺寸、换 scale 都不 panic；
+    - destroy 之后马上画一帧要上传新字形的（`Log`）：不 panic，错误数增加；`atlas/upload.rs` 的单元测试：设备无效时 `flush` 返回 false，这批清空；`gpu` 的单元测试：`Panic` 策略下丢失以后的校验错误只计数。
+    - 变异检查：去掉限频、计数、记下设备丢失、调 waker、渲染器登记 waker、丢失后登记立刻唤醒中的任何一项，把 Weak 换成强引用，把两种策略对调；去掉帧开头的跳过、把映射改回 `expect`、映射失败时不清空、不计数、丢失以后的错误照样 panic、读回去掉判断并改回 `expect`，都会让测试失败。
 
 ### 7.3 帧调度：Fifo 按需渲染
 

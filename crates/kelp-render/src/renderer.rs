@@ -87,6 +87,8 @@ pub enum SkipReason {
     /// present 连续超时后的退避期内，这一帧没有去 acquire。不是新的失败，
     /// 等 `next_wakeup` 给出的时间再请求一帧即可
     Backoff,
+    /// GPU 设备丢了（`Renderer::gpu_device_lost`），整帧没画，以后也画不了。不要再请求重绘
+    DeviceLost,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -187,6 +189,8 @@ pub struct Frame<'r> {
     animating: bool,
     /// 本帧所有 pane 的图片实例，present 时一次上传
     image_instances: Vec<ImageInstance>,
+    /// GPU 设备丢了：这一帧什么都不做，不碰 GPU
+    lost: bool,
 }
 
 impl Renderer {
@@ -702,6 +706,20 @@ impl Renderer {
 
     /// 时钟由调用方传入，golden 测试用它固定 spinner 的相位
     pub fn begin_frame_at(&mut self, now: Instant) -> Frame<'_> {
+        if self.ctx.health.is_lost() {
+            return Frame {
+                r: self,
+                encoder: None,
+                draws: Vec::new(),
+                clear: None,
+                stats: PaneStats::default(),
+                now,
+                animating: false,
+                incomplete: false,
+                image_instances: Vec::new(),
+                lost: true,
+            };
+        }
         // 改尺寸停下来一会儿以后切回异步 present
         if let Some(t) = self.resize_sync_until
             && now >= t
@@ -733,6 +751,7 @@ impl Renderer {
             animating: false,
             incomplete: false,
             image_instances: Vec::new(),
+            lost: false,
         }
     }
 
@@ -745,6 +764,9 @@ impl Renderer {
         let Target::Offscreen { texture } = &self.target else {
             return None;
         };
+        if self.ctx.health.is_lost() {
+            return None;
+        }
         let (w, h) = (texture.width(), texture.height());
         let bpr = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let device = &self.ctx.device;
@@ -772,13 +794,17 @@ impl Renderer {
             },
         );
         self.ctx.queue.submit([enc.finish()]);
-        buf.map_async(wgpu::MapMode::Read, .., |r| r.expect("map 失败"));
+        // 映射失败（设备丢了）时下面的 get_mapped_range 返回 Err，这里不用管
+        buf.map_async(wgpu::MapMode::Read, .., |_| {});
         // 带超时：GPU 迟迟不交回结果时不能让调用方（测试、压测）无限期等下去、CPU 为 0 地挂着
         // （kelp-app 的测试有一次卡了 27 分钟）
         if let Err(e) = device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: Some(READBACK_TIMEOUT),
         }) {
+            if self.ctx.health.is_lost() {
+                return None;
+            }
             panic!("读回离屏画面 {READBACK_TIMEOUT:?} 内没有完成: {e:?}");
         }
         let data = buf.get_mapped_range(..).ok()?;
@@ -803,6 +829,9 @@ impl Frame<'_> {
         snap: &mut RenderSnapshot,
         rect: Rect,
     ) -> PaneStats {
+        if self.lost {
+            return PaneStats::default();
+        }
         let r = &mut *self.r;
         let s = r.scale as f32;
         let pad = r.padding_px();
@@ -889,6 +918,9 @@ impl Frame<'_> {
 
     /// 画 UI 图层（在之前的 pane 之上）。主体没变就复用上次的 GPU 数据，动画区每帧按时钟重建。
     pub fn ui(&mut self, list: &mut UiList) {
+        if self.lost {
+            return;
+        }
         let r = &mut *self.r;
         let mut cache = r.ui_caches.remove(&list.id).unwrap_or_default();
         // 图集代际也是键的一部分：页被淘汰过，缓存的实例可能还指着旧页
@@ -962,6 +994,9 @@ impl Frame<'_> {
 
     /// 上传本帧的新字形，acquire 并 present。
     pub fn present(mut self) -> FrameOutcome {
+        if self.lost {
+            return FrameOutcome::Skipped(SkipReason::DeviceLost);
+        }
         let encoder = self.encoder.take().expect("present 只调用一次");
         let r = &mut *self.r;
         let mut encoder = encoder;
@@ -1210,6 +1245,9 @@ impl Renderer {
         if glyph_frame.textures_changed {
             self.bind_group =
                 Self::make_bind_group(&self.ctx.device, &self.layout, &self.globals, &self.glyphs);
+        }
+        if glyph_frame.upload_failed {
+            self.ctx.health.record_map_failure("字形的 staging buffer");
         }
         let _ = glyph_frame.evicted;
     }
