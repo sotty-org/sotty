@@ -682,8 +682,200 @@ fn unknown_keys(table: &toml::Table) -> Vec<String> {
     problems
 }
 
+/// Settings…（⌘,）在配置文件不存在时写出的模板里，每一项的说明。顺序就是模板里的顺序；
+/// 顶层的键（`theme`）节名为空，要排在所有表前面（TOML 的规定）。和 [`KNOWN`] 对不上时
+/// 测试会失败。
+const TEMPLATE: &[(&str, &str, &str)] = &[
+    (
+        "",
+        "theme",
+        "A theme name or path, or { light, dark } to follow the system appearance.",
+    ),
+    ("font", "family", "Font family name."),
+    ("font", "size", "Font size in points."),
+    (
+        "font",
+        "fallback",
+        "Fonts to try, in order, for characters the main font lacks.",
+    ),
+    (
+        "font",
+        "cell_height",
+        "Line height, as a multiple of the font's own line height.",
+    ),
+    (
+        "text",
+        "minimum_contrast",
+        "Minimum contrast between text and background, from 1 (off) to 21.",
+    ),
+    (
+        "text",
+        "bold_is_bright",
+        "Show bold text in colors 0–7 with the bright colors 8–15.",
+    ),
+    ("cursor", "blink", "Blink the cursor."),
+    (
+        "window",
+        "tab_position",
+        "Where tabs go: top, left or right.",
+    ),
+    (
+        "window",
+        "sidebar_width",
+        "Width of the tab sidebar in points, when tabs are on the left or right.",
+    ),
+];
+
+/// 配置文件的模板：每一项都注释掉，写的是默认值。由 [`TEMPLATE`] 和 `Config::default()`
+/// 生成，默认值改了模板跟着变。
+pub fn template() -> String {
+    render_template(true)
+}
+
+fn render_template(commented: bool) -> String {
+    let defaults = Config::default();
+    let prefix = if commented { "# " } else { "" };
+    let mut out = String::from(
+        "# Kelp settings. Each setting below is commented out and shows its default value.\n\
+         # To change one, remove the leading \"# \" from it and from its [section] line.\n\
+         # Kelp applies changes when you save.\n",
+    );
+    let mut section = "";
+    for &(sec, key, doc) in TEMPLATE {
+        if sec != section {
+            out.push_str(&format!("\n{prefix}[{sec}]\n"));
+            section = sec;
+        }
+        out.push_str(&format!(
+            "\n# {doc}\n{prefix}{key} = {}\n",
+            default_text(&defaults, sec, key)
+        ));
+    }
+    out.push_str(
+        "\n# [colors.terminal] and [colors.ui] override single colors of the theme,\n\
+         # with the same keys as a theme file.\n",
+    );
+    out
+}
+
+/// 一项默认值的 TOML 写法。
+fn default_text(c: &Config, section: &str, key: &str) -> String {
+    let string = |s: &str| toml_string(s);
+    match (section, key) {
+        ("", "theme") => match &c.theme {
+            ThemeSpec::Fixed(name) => string(name),
+            ThemeSpec::System { light, dark } => {
+                format!("{{ light = {}, dark = {} }}", string(light), string(dark))
+            }
+        },
+        ("font", "family") => string(&c.font.family),
+        ("font", "size") => c.font.size.to_string(),
+        ("font", "fallback") => {
+            let names: Vec<String> = c.font.fallback.iter().map(|n| string(n)).collect();
+            format!("[{}]", names.join(", "))
+        }
+        ("font", "cell_height") => c.font.cell_height.to_string(),
+        ("text", "minimum_contrast") => c.text.minimum_contrast.to_string(),
+        ("text", "bold_is_bright") => c.text.bold_is_bright.to_string(),
+        ("cursor", "blink") => c.cursor.blink.to_string(),
+        ("window", "tab_position") => string(match c.window.tab_position {
+            TabPlacement::Top => "top",
+            TabPlacement::Left => "left",
+            TabPlacement::Right => "right",
+        }),
+        ("window", "sidebar_width") => c.window.sidebar_width.to_string(),
+        _ => unreachable!("no template value for {section}.{key}"),
+    }
+}
+
+/// TOML 的基本字符串（双引号）。
+fn toml_string(s: &str) -> String {
+    let mut out = String::from('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// 配置文件不存在时写出模板（`create_new`：已经有了就不动它）。返回是否新写了文件。
+pub fn create_template(path: &Path) -> std::io::Result<bool> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            file.write_all(template().as_bytes())?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_template_covers_every_setting() {
+        let mut want: Vec<(&str, &str)> = vec![("", "theme")];
+        for &(section, keys) in KNOWN {
+            if section != "theme" && section != "colors" {
+                want.extend(keys.iter().map(|&k| (section, k)));
+            }
+        }
+        let mut got: Vec<(&str, &str)> = TEMPLATE.iter().map(|&(s, k, _)| (s, k)).collect();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn the_template_spells_out_the_defaults() {
+        // 原样：全部注释掉，等于没写。
+        let loaded = parse(&template());
+        assert_eq!(loaded.config, Config::default());
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        // 去掉注释：每一项都是默认值，没有问题。
+        let uncommented = render_template(false);
+        let loaded = parse(&uncommented);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert_eq!(loaded.config, Config::default(), "{uncommented}");
+        assert!(uncommented.contains("theme = { light = \"Kelp Light\", dark = \"Kelp Dark\" }"));
+        assert!(uncommented.contains("\n[window]\n"));
+    }
+
+    #[test]
+    fn template_strings_round_trip() {
+        for s in ["Menlo", "a \"b\" \\ c", "tab\there", "Kelp Light"] {
+            let table: toml::Table = toml::from_str(&format!("k = {}", toml_string(s))).unwrap();
+            assert_eq!(table["k"].as_str(), Some(s));
+        }
+    }
+
+    #[test]
+    fn create_template_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("kelp/config.toml");
+        assert!(create_template(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), template());
+        std::fs::write(&path, "theme = \"Mine\"\n").unwrap();
+        assert!(!create_template(&path).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "theme = \"Mine\"\n"
+        );
+    }
     use super::*;
 
     #[test]

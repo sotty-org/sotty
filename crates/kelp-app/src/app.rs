@@ -26,7 +26,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 #[cfg(target_os = "macos")]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
 
 use kelp_core::{Appearance, ViewPoint};
 use kelp_render::theme::{Theme, UiColors};
@@ -918,6 +918,41 @@ impl App {
             Action::DecreaseFontSize => self.set_font_size(self.font_size - FONT_SIZE_STEP),
             Action::ResetFontSize => self.set_font_size(self.config.font.size),
             Action::ReloadConfiguration => self.reload_config(true),
+            Action::OpenSettings => self.open_settings(),
+            Action::ToggleFullScreen => {
+                if let Some(w) = &self.window {
+                    let next = match w.window.fullscreen() {
+                        Some(_) => None,
+                        None => Some(Fullscreen::Borderless(None)),
+                    };
+                    w.window.set_fullscreen(next);
+                }
+            }
+        }
+    }
+
+    /// Settings…：用文本编辑器打开配置文件。文件不存在时先写一份全部注释掉的模板，之后的修改
+    /// 由热重载接手。
+    fn open_settings(&self) {
+        let Some(path) = config::default_path() else {
+            warn!("no config path: neither XDG_CONFIG_HOME nor HOME is set");
+            return;
+        };
+        let result = config::create_template(&path).and_then(|created| {
+            if created {
+                info!("wrote a settings template to {}", path.display());
+            }
+            open_in_text_editor(&path)
+        });
+        if let Err(err) = result {
+            warn!("could not open {}: {err}", path.display());
+            if let Some(w) = &self.window {
+                show_alert(
+                    &w.window,
+                    "Could not open the settings file",
+                    &format!("{}: {err}", path.display()),
+                );
+            }
         }
     }
 
@@ -2705,17 +2740,35 @@ const KEPT_PREVIOUS: &str = "Kelp kept the previous settings.";
 
 /// 在窗口上挂一个不阻塞的原生提示，说明哪些配置没能用上。
 fn show_notice(window: &Window, detail: &str) {
+    show_alert(window, "Some settings could not be applied", detail);
+}
+
+/// 在窗口上挂一个不阻塞的原生提示。
+fn show_alert(window: &Window, title: &str, detail: &str) {
     #[cfg(target_os = "macos")]
     if let Ok(handle) = window.window_handle()
         && let RawWindowHandle::AppKit(handle) = handle.as_raw()
     {
         // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-        unsafe {
-            kelp_platform::notice(handle.ns_view, "Some settings could not be applied", detail)
-        };
+        unsafe { kelp_platform::notice(handle.ns_view, title, detail) };
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (window, detail);
+    let _ = (window, title, detail);
+}
+
+fn open_in_text_editor(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        kelp_platform::open_in_text_editor(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "opening files is not implemented on this platform yet",
+        ))
+    }
 }
 
 const MAX_SHOWN_PROBLEMS: usize = 8;

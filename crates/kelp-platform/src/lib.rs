@@ -17,7 +17,7 @@ mod macos;
 pub use macos::{
     MenuBar, ViewContent, app_is_active, confirm, confirm_sheet, disable_automatic_window_tabbing,
     discard_marked_text, dock_badge, double_click_action, extend_view, forget_view,
-    handle_terminate_requests, keep_window_still_on_drag, notice, reply_to_terminate,
-    request_attention, set_dock_badge, set_tooltip, set_window_background, terminate_pending,
-    titlebar_metrics, titlebar_mouse_down,
+    handle_terminate_requests, keep_window_still_on_drag, notice, open_in_text_editor,
+    reply_to_terminate, request_attention, set_dock_badge, set_tooltip, set_window_background,
+    terminate_pending, titlebar_metrics, titlebar_mouse_down,
 };

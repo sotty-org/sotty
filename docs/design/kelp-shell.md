@@ -385,6 +385,10 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 切到别的 app：不跳（第 2 个 tab 是在前台时 Blocked 的）。再让第 3 个 tab 进入 Blocked：角标变 2，Dock 图标跳一次就停。第 3 个 tab 回答完、又进入 Blocked：不再跳。
    - 回到 Kelp、切到第 3 个 tab 看一眼，再切回第 1 个、切到别的 app，让它再进入 Blocked：跳一次。
    - 某个 tab 任务结束（Done）：角标加 1，不跳；切到这个 tab 后角标减 1。关掉一个 Blocked 的 tab，角标减 1。全部看过之后角标消失。
+16. 全屏菜单和 Settings…（§10.2）：
+   - View 菜单里有 "Toggle full screen"，按 ⌃⌘F 进入原生全屏，再按一次退出；用绿色按钮进的全屏，⌃⌘F 也能退出。看 View 菜单里有没有系统自己加的 "Enter Full Screen"，有的话两项重复，告诉我。【待验证】
+   - 用空的配置目录启动，不碰真实配置：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -p kelp-app`。按 ⌘,：默认文本编辑器打开一份新文件，每项都注释掉；去掉 `[font]` 和 `size = 13` 前面的 `# `，改成 16 保存，字号马上变大。
+   - 文件已经存在时按 ⌘,：打开的是原来的文件，内容不变。
 
 ## 8. 主题系统
 
@@ -790,6 +794,7 @@ pub enum Place {
   - 退出后按任意键关 tab（`closes_exited_tab`），它是 pane 的状态，不是命令；
   - 鼠标操作，比如点 tab、拖窗口。
 - 第一批要补进表的：字号加减（Cmd+=、Cmd+-、Cmd+0，需要 kelp-31 的 `set_font_size` 或同类接口）、Select all、Toggle full screen、Open config。其他项等功能本身做出来再加。
+  - 已做：字号加减；Toggle full screen（View 菜单，⌃⌘F，走 winit 的 `set_fullscreen(Borderless)`，在 macOS 上就是 `toggleFullScreen:`）；Open config 做成应用菜单的 Settings…（⌘,）：用 `open -t` 在默认文本编辑器里打开配置文件，文件不存在时先用 `create_new` 写一份全部注释掉的模板（`config::template()`，由键表和 `Config::default()` 生成，测试保证两边对得上）。Select all 等 kelp-aa 的接口。
 
 ### 10.3 快捷键分发顺序
 
