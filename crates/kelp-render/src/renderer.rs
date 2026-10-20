@@ -585,9 +585,10 @@ impl Renderer {
     ///
     /// 已经过去的时间照常返回：deadline 按帧开始的时间算，app 读到时往往已经过去，
     /// 这时应当立刻重画；如果返回 None，app 会换成 `Wait`，spinner 就停住了。
-    /// 只有 app 用 `set_occluded(true)` 告知窗口被遮挡期间返回 None，防止空转。
+    /// 只有 app 用 `set_occluded(true)` 告知窗口被遮挡期间返回 None，防止空转。GPU 设备丢了以后
+    /// 也返回 None：帧都被跳过，spinner 的 deadline 不再前进，返回它会让 app 一直立刻重画、空转。
     pub fn next_wakeup(&self) -> Option<Instant> {
-        if self.hidden {
+        if self.hidden || self.ctx.health.is_lost() {
             return None;
         }
         [self.anim_deadline, self.backoff.until]
@@ -995,6 +996,9 @@ impl Frame<'_> {
     /// 上传本帧的新字形，acquire 并 present。
     pub fn present(mut self) -> FrameOutcome {
         if self.lost {
+            // 正常 present 才更新这两个时间，跳过的帧不清的话会一直停在过去
+            self.r.anim_deadline = None;
+            self.r.backoff.until = None;
             return FrameOutcome::Skipped(SkipReason::DeviceLost);
         }
         let encoder = self.encoder.take().expect("present 只调用一次");
@@ -1256,6 +1260,51 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 设备丢了以后跳过的帧要清掉 spinner 的 deadline 和退避时间：只有正常 present 才更新它们，
+    /// 不清就一直停在过去（`next_wakeup` 另外也直接返回 None，这里单独看字段）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn skipped_frames_after_device_loss_clear_the_deadlines() {
+        use crate::gpu::GpuErrorPolicy;
+        use crate::ui::{Icon, Rect, Rgba, UiList};
+        let ctx = GpuContext::with_policy(GpuErrorPolicy::Log).unwrap();
+        let mut r = Renderer::new_offscreen(
+            ctx.clone(),
+            (64, 64),
+            2.0,
+            RenderConfig::default(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut ui = UiList::new(r.text_measurer());
+        ui.animated().icon(
+            Rect::new(0.0, 0.0, 12.0, 12.0),
+            Icon::Spinner,
+            Rgba::rgb(80, 160, 255),
+        );
+        let mut f = r.begin_frame();
+        f.ui(&mut ui);
+        f.present();
+        assert!(r.anim_deadline.is_some());
+        r.backoff.until = Some(Instant::now());
+        ctx.device.destroy();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ctx.health.is_lost() {
+            assert!(Instant::now() < deadline, "10 秒内没有收到设备丢失");
+            let _ = ctx.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_millis(100)),
+            });
+        }
+        let mut f = r.begin_frame();
+        f.ui(&mut ui);
+        assert!(matches!(
+            f.present(),
+            FrameOutcome::Skipped(SkipReason::DeviceLost)
+        ));
+        assert_eq!((r.anim_deadline, r.backoff.until), (None, None));
+    }
 
     #[test]
     fn repeated_timeouts_back_off() {

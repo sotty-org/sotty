@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use kelp_core::{
     Cell, ImageData, ImageFormat, ImageId, ImageLayer, ImagePlacement, PixelRect, RenderSnapshot,
 };
+use kelp_render::ui::{Icon, Rect, Rgba, UiList};
 use kelp_render::{
     FontConfig, FrameOutcome, GlyphConfig, GpuContext, GpuErrorPolicy, PaneView, RenderConfig,
     Renderer, SkipReason,
@@ -230,4 +231,39 @@ fn drawing_right_after_destroy_skips_the_glyph_upload() {
         r.render(&mut pane, &mut snap),
         FrameOutcome::Skipped(SkipReason::DeviceLost)
     ));
+}
+
+/// 设备丢失时 spinner 正在转：之后 `next_wakeup` 要返回 None。帧都被跳过，spinner 的 deadline
+/// 停在过去，照常返回的话 app 会一直立刻重画、主线程空转（复查员实测过去了 267 ms 还在返回）
+#[test]
+fn device_loss_stops_animation_wakeups() {
+    let ctx = GpuContext::with_policy(GpuErrorPolicy::Log).unwrap();
+    let mut r = Renderer::new_offscreen(
+        ctx.clone(),
+        (64, 64),
+        2.0,
+        RenderConfig::default(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let mut ui = UiList::new(r.text_measurer());
+    ui.animated().icon(
+        Rect::new(0.0, 0.0, 12.0, 12.0),
+        Icon::Spinner,
+        Rgba::rgb(80, 160, 255),
+    );
+    let mut draw = |r: &mut Renderer| {
+        let mut f = r.begin_frame();
+        f.ui(&mut ui);
+        f.present()
+    };
+    assert!(matches!(draw(&mut r), FrameOutcome::Presented(_)));
+    assert!(r.next_wakeup().is_some(), "spinner 在转，要定时唤醒");
+    lose(&ctx);
+    assert!(r.next_wakeup().is_none(), "设备丢了还在要求唤醒");
+    assert!(matches!(
+        draw(&mut r),
+        FrameOutcome::Skipped(SkipReason::DeviceLost)
+    ));
+    assert!(r.next_wakeup().is_none());
 }
