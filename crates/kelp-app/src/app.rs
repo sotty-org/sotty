@@ -1258,6 +1258,10 @@ impl App {
                     tab,
                     status: pane.tab_status(now),
                     visible: focused && active == Some(tab),
+                    agent_done: pane
+                        .agent
+                        .status(now)
+                        .is_some_and(|s| s.state == kelp_agents::AgentState::Done),
                 })
             })
             .collect();
