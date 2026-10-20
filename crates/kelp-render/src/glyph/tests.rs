@@ -1,0 +1,253 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::font::FontConfig;
+use crate::font::coretext::CoreTextFonts;
+
+fn gpu() -> (wgpu::Device, wgpu::Queue) {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("没有 GPU adapter");
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        .expect("request_device")
+}
+
+fn fonts() -> Arc<CoreTextFonts> {
+    let cfg = FontConfig {
+        family: "Menlo".into(),
+        size_pt: 14.0,
+        language: Some("zh-Hans".into()),
+        thicken: false,
+    };
+    Arc::new(CoreTextFonts::new(&cfg, 2.0).unwrap())
+}
+
+struct Fixture {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    glyphs: Glyphs<CoreTextFonts>,
+    wakes: Arc<AtomicUsize>,
+}
+
+fn fixture(cfg: GlyphConfig) -> Fixture {
+    let (device, queue) = gpu();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    let glyphs = Glyphs::new(
+        &device,
+        fonts(),
+        cfg,
+        Arc::new(move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    Fixture {
+        device,
+        queue,
+        glyphs,
+        wakes,
+    }
+}
+
+impl Fixture {
+    fn frame(&mut self, f: impl FnOnce(&mut Glyphs<CoreTextFonts>)) -> GlyphFrame {
+        self.glyphs.begin_frame();
+        f(&mut self.glyphs);
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let out = self.glyphs.end_frame(&self.device, &mut enc);
+        self.queue.submit([enc.finish()]);
+        out
+    }
+
+    /// 读回某个字形在图集里的像素，返回 coverage（或 alpha）之和
+    fn coverage(&self, g: AtlasGlyph) -> u64 {
+        let tex = if g.kind == GlyphKind::Color {
+            self.glyphs.color_tex.texture()
+        } else {
+            self.glyphs.mask_tex.texture()
+        };
+        let bpp = if g.kind == GlyphKind::Color { 4 } else { 1 };
+        let (w, h) = (g.width as u32, g.height as u32);
+        let bpr = (w * bpp).next_multiple_of(256);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (bpr * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: g.placement.x as u32,
+                    y: g.placement.y as u32,
+                    z: g.placement.page as u32,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([enc.finish()]);
+        buf.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .expect("poll");
+        let data = buf.get_mapped_range(..).expect("mapped");
+        (0..h as usize)
+            .flat_map(|y| {
+                let row = &data[y * bpr as usize..y * bpr as usize + (w * bpp) as usize];
+                // 彩色只看 alpha
+                row.iter()
+                    .enumerate()
+                    .filter(move |(i, _)| bpp == 1 || i % 4 == 3)
+                    .map(|(_, &b)| b as u64)
+                    .collect::<Vec<_>>()
+            })
+            .sum()
+    }
+}
+
+fn ready(l: Lookup) -> AtlasGlyph {
+    match l {
+        Lookup::Ready(g) => g,
+        other => panic!("期望 Ready，得到 {other:?}"),
+    }
+}
+
+#[test]
+fn sync_path_uploads_into_atlas() {
+    let mut f = fixture(GlyphConfig {
+        sync_budget: Duration::from_secs(1),
+        ..Default::default()
+    });
+    let mut got = None;
+    f.frame(|g| {
+        let k = g.key("A", Style::REGULAR, 1);
+        got = Some(ready(g.get(k)));
+        let space = g.key(" ", Style::REGULAR, 1);
+        assert_eq!(g.get(space), Lookup::Empty);
+    });
+    let a = got.unwrap();
+    assert_eq!(a.kind, GlyphKind::Mask);
+    assert!(f.coverage(a) > 5_000, "图集里的 A 是空的");
+    // 第二次命中缓存，位置不变
+    f.frame(|g| {
+        let k = g.key("A", Style::REGULAR, 1);
+        assert_eq!(ready(g.get(k)), a);
+    });
+}
+
+#[test]
+fn over_budget_goes_async_and_wakes() {
+    let mut f = fixture(GlyphConfig {
+        sync_budget: Duration::ZERO,
+        ..Default::default()
+    });
+    let texts: Vec<String> = (0x4E00u32..0x4E00 + 50)
+        .filter_map(char::from_u32)
+        .map(String::from)
+        .collect();
+    let frame = f.frame(|g| {
+        for t in &texts {
+            let k = g.key(t, Style::REGULAR, 2);
+            assert_eq!(g.get(k), Lookup::Pending);
+        }
+    });
+    assert_eq!(frame.submitted, 50);
+    assert!(f.glyphs.has_backlog());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ready_total = 0;
+    while ready_total < 50 {
+        assert!(
+            Instant::now() < deadline,
+            "worker 没有按时完成，已完成 {ready_total}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        ready_total += f.frame(|_| {}).newly_ready;
+    }
+    assert!(!f.glyphs.has_backlog());
+    let wakes = f.wakes.load(Ordering::Relaxed);
+    assert!((1..50).contains(&wakes), "唤醒应当被合并，实际 {wakes} 次");
+
+    let mut g0 = None;
+    f.frame(|g| {
+        let k = g.key(&texts[0], Style::REGULAR, 2);
+        g0 = Some(ready(g.get(k)));
+    });
+    assert!(f.coverage(g0.unwrap()) > 10_000);
+}
+
+#[test]
+fn zwj_emoji_lands_in_color_atlas() {
+    let mut f = fixture(GlyphConfig {
+        sync_budget: Duration::from_secs(1),
+        ..Default::default()
+    });
+    let mut got = None;
+    f.frame(|g| {
+        let k = g.key("👨\u{200d}👩\u{200d}👧", Style::REGULAR, 2);
+        got = Some(ready(g.get(k)));
+    });
+    let e = got.unwrap();
+    assert_eq!(e.kind, GlyphKind::Color);
+    assert!(f.coverage(e) > 10_000);
+}
+
+#[test]
+fn full_atlas_grows_then_evicts_without_losing_glyphs() {
+    // 128×128 的小页，最多 2 页，每页只放得下十来个汉字
+    let mut f = fixture(GlyphConfig {
+        mask_page: 128,
+        mask_pages: 2,
+        sync_budget: Duration::from_secs(1),
+        ..Default::default()
+    });
+    let mut first = None;
+    let mut grew = false;
+    let mut evicted = false;
+    for (i, c) in (0x4E00u32..0x4E00 + 80)
+        .filter_map(char::from_u32)
+        .enumerate()
+    {
+        let frame = f.frame(|g| {
+            let k = g.key(&c.to_string(), Style::REGULAR, 2);
+            let got = ready(g.get(k));
+            if i == 0 {
+                first = Some((k, got));
+            }
+        });
+        grew |= frame.textures_changed;
+        evicted |= frame.evicted;
+    }
+    assert!(grew, "第一页满了应当扩层");
+    assert!(evicted, "两页都满了应当淘汰");
+    assert_eq!(f.glyphs.mask_tex.layers(), 2);
+    // 第一个字所在的页早被淘汰，再取会重新光栅化，并且像素正确
+    let (k, old) = first.unwrap();
+    let mut again = None;
+    f.frame(|g| again = Some(ready(g.get(k))));
+    let again = again.unwrap();
+    assert_ne!(again.placement.generation, old.placement.generation);
+    assert!(f.coverage(again) > 10_000);
+}
