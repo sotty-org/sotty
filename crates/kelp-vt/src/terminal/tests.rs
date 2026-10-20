@@ -2116,3 +2116,19 @@ fn clear_to_start_ignores_the_alt_screen() {
     t.advance(b"\x1b[?1049l", Instant::now());
     assert_eq!(t.history(), 1, "主屏的 scrollback 也没动");
 }
+
+/// alt screen 没有 scrollback：滚出屏幕、还没删掉的行对选区不存在，选区的起点照修剪处理，夹到第 0 行
+/// 行首（复查发现原先这些行最多留一页，选区还能选到看不见的内容）。
+#[test]
+fn alt_screen_selection_does_not_reach_scrolled_off_rows() {
+    use kelp_core::SelectionKind;
+    let mut t = term();
+    t.advance(b"\x1b[?1049h\x1b[Ha\r\nb\r\nc\r\nd\r\ne", Instant::now());
+    assert_eq!(
+        select(&mut t, (0, 0), (1, 0), SelectionKind::Char).as_deref(),
+        Some("a\nb")
+    );
+    t.advance(b"\r\nf", Instant::now());
+    assert_eq!(t.selection_text().as_deref(), Some("b"));
+    assert_eq!(t.history(), 0);
+}
