@@ -748,3 +748,37 @@ fn sync_hold_covers_fresh_snapshots_and_ends_on_resize() {
     assert!(!fresh.sync_held);
     assert_eq!((fresh.cols, fresh.rows_count), (30, 6));
 }
+
+/// 回归（M2 审查阻塞问题 1）：超长的 OSC 8 id 参数不进表；表的回收是摊还的，
+/// scrollback 里有大量不同链接时不会每来一个新链接都扫一遍所有页。
+#[test]
+fn hyperlink_table_is_bounded_and_gc_is_amortised() {
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 50 << 20,
+        ..config()
+    });
+    let id = "a".repeat(512 << 10);
+    for i in 0..20 {
+        t.advance(
+            format!("\x1b]8;id={id}{i};u\x1b\\x\x1b]8;;\x1b\\").as_bytes(),
+            Instant::now(),
+        );
+    }
+    assert_eq!(t.st.links.uri(1), None, "id 参数超过 256 字节的链接被忽略");
+    let mut b = Vec::new();
+    for i in 0..60_000 {
+        b.extend_from_slice(format!("\x1b]8;;u{i}\x1b\\x\x1b]8;;\x1b\\").as_bytes());
+        if i % 18 == 17 {
+            b.extend_from_slice(b"\r\n");
+        }
+    }
+    for c in b.chunks(65536) {
+        t.advance(c, Instant::now());
+    }
+    // 每次回收后要等表长到存活数的 2 倍：6 万个链接只回收十来次，而不是上万次。
+    assert!(
+        t.st.links.collections < 20,
+        "回收了 {} 次",
+        t.st.links.collections
+    );
+}

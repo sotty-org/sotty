@@ -8,6 +8,8 @@ use crate::storage::{RowFlags, Semantic};
 
 /// 单条 OSC 8 URI 的长度上限，超过的忽略（链接本身照样关闭）。
 const MAX_URI: usize = 8 * 1024;
+/// OSC 8 的 id 参数长度上限。
+const MAX_LINK_ID: usize = 256;
 
 fn utf8(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
@@ -88,16 +90,21 @@ impl State {
                 .find_map(|kv| kv.strip_prefix("id=").map(str::to_string))
         });
         let uri = rest(params, 2);
-        let link = if uri.is_empty() || uri.len() > MAX_URI {
+        let id_param = id_param.filter(|s| !s.is_empty());
+        // id 参数过长整条忽略：它和 URI 一起存在终端级的表里，不计入 scrollback 的字节上限。
+        let too_long =
+            uri.len() > MAX_URI || id_param.as_ref().is_some_and(|s| s.len() > MAX_LINK_ID);
+        let link = if uri.is_empty() || too_long {
             None
         } else {
-            if self.links.needs_gc() {
+            let uri = utf8(&uri);
+            if self
+                .links
+                .needs_gc(uri.len() + id_param.as_ref().map_or(0, |s| s.len()))
+            {
                 self.collect_links();
             }
-            Some(
-                self.links
-                    .intern(id_param.as_deref().filter(|s| !s.is_empty()), &utf8(&uri)),
-            )
+            self.links.intern(id_param.as_deref(), &uri)
         };
         self.screen_mut().cursor.link = link;
     }

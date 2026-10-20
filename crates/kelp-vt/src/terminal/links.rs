@@ -4,26 +4,57 @@ use std::sync::Arc;
 
 use crate::storage::FxHashMap;
 
-/// 表长到这么多项时回收一次没人用的 id。
-const GC_THRESHOLD: usize = 4096;
+/// 表至少长到这么多项才回收；之后每次回收完，下一次要等表长到存活数的 2 倍，
+/// 这样回收（扫一遍所有页）的代价摊到同样多次登记上，不会每来一个新链接都扫一遍。
+const GC_MIN: usize = 4096;
+/// 整张表占用的字节上限（URI 加 id 参数加每项的开销）。超了先回收，回收后还装不下就不再登记新链接：
+/// 这张表不计入 scrollback 的字节上限，必须自己有上限。
+pub(crate) const MAX_TABLE_BYTES: usize = 16 << 20;
+/// 每项除字符串以外的大致开销（Vec 槽位、哈希表项、Arc 头）。
+const ENTRY_OVERHEAD: usize = 64;
 
 /// `(OSC 8 的 id 参数, URI)`。
 type Key = (Option<Box<str>>, Arc<str>);
 
-#[derive(Default)]
+fn key_bytes(key: &Key) -> usize {
+    key.0.as_ref().map_or(0, |s| s.len()) + key.1.len() + ENTRY_OVERHEAD
+}
+
 pub(crate) struct Links {
     /// `uris[id - 1]`；被回收的是 None。
     uris: Vec<Option<Key>>,
     index: FxHashMap<Key, u32>,
     free: Vec<u32>,
+    bytes: usize,
+    /// 表长到这么多项时回收。
+    gc_at: usize,
+    /// 回收过几次（测试用来确认回收是摊还的）。
+    pub(crate) collections: u32,
+}
+
+impl Default for Links {
+    fn default() -> Self {
+        Links {
+            uris: Vec::new(),
+            index: FxHashMap::default(),
+            free: Vec::new(),
+            bytes: 0,
+            gc_at: GC_MIN,
+            collections: 0,
+        }
+    }
 }
 
 impl Links {
-    /// 找到或登记 `(id 参数, uri)`，返回从 1 开始的 id。
-    pub(crate) fn intern(&mut self, param_id: Option<&str>, uri: &str) -> u32 {
+    /// 找到或登记 `(id 参数, uri)`，返回从 1 开始的 id。表的字节数到了上限时返回 None。
+    pub(crate) fn intern(&mut self, param_id: Option<&str>, uri: &str) -> Option<u32> {
         let key = (param_id.map(Box::from), Arc::<str>::from(uri));
         if let Some(&id) = self.index.get(&key) {
-            return id;
+            return Some(id);
+        }
+        let size = key_bytes(&key);
+        if self.bytes + size > MAX_TABLE_BYTES {
+            return None;
         }
         let id = match self.free.pop() {
             Some(id) => {
@@ -36,7 +67,8 @@ impl Links {
             }
         };
         self.index.insert(key, id);
-        id
+        self.bytes += size;
+        Some(id)
     }
 
     pub(crate) fn uri(&self, id: u32) -> Option<Arc<str>> {
@@ -46,20 +78,24 @@ impl Links {
             .map(|(_, uri)| uri.clone())
     }
 
-    pub(crate) fn needs_gc(&self) -> bool {
-        self.index.len() >= GC_THRESHOLD && self.free.is_empty()
+    /// `incoming` 是要登记的新项的字节数：表太长，或者加上它会超字节上限，就该回收了。
+    pub(crate) fn needs_gc(&self, incoming: usize) -> bool {
+        self.index.len() >= self.gc_at || self.bytes + incoming + ENTRY_OVERHEAD > MAX_TABLE_BYTES
     }
 
     /// 只保留 `used` 里的 id，其余回收。已经在用的 id 不变。
     pub(crate) fn retain(&mut self, used: impl Fn(u32) -> bool) {
+        self.collections += 1;
         for (i, slot) in self.uris.iter_mut().enumerate() {
             let id = i as u32 + 1;
             if slot.is_some() && !used(id) {
                 let key = slot.take().unwrap();
+                self.bytes -= key_bytes(&key);
                 self.index.remove(&key);
                 self.free.push(id);
             }
         }
+        self.gc_at = (self.index.len() * 2).max(GC_MIN);
     }
 
     pub(crate) fn clear(&mut self) {
@@ -74,15 +110,32 @@ mod tests {
     #[test]
     fn intern_and_recycle() {
         let mut l = Links::default();
-        let a = l.intern(None, "https://a");
-        let b = l.intern(Some("x"), "https://a");
+        let a = l.intern(None, "https://a").unwrap();
+        let b = l.intern(Some("x"), "https://a").unwrap();
         assert_ne!(a, b);
-        assert_eq!(l.intern(None, "https://a"), a);
+        assert_eq!(l.intern(None, "https://a"), Some(a));
         l.retain(|id| id == b);
         assert_eq!(l.uri(a), None);
         assert_eq!(l.uri(b).as_deref(), Some("https://a"));
-        let c = l.intern(None, "https://c");
+        let c = l.intern(None, "https://c").unwrap();
         assert_eq!(c, a, "回收的 id 复用");
         assert_eq!(l.uri(c).as_deref(), Some("https://c"));
+    }
+
+    #[test]
+    fn byte_budget_and_amortised_gc() {
+        let mut l = Links::default();
+        let big = "u".repeat(8 * 1024);
+        let mut n = 0;
+        while l.intern(None, &format!("{big}{n}")).is_some() {
+            n += 1;
+        }
+        assert!(l.bytes <= MAX_TABLE_BYTES && n > 1000);
+        // 全部回收掉之后又能登记，下一次回收要等表长到 GC_MIN。
+        l.retain(|_| false);
+        assert_eq!(l.bytes, 0);
+        assert!(l.intern(None, "x").is_some());
+        assert!(!l.needs_gc(0));
+        assert_eq!(l.gc_at, GC_MIN);
     }
 }
