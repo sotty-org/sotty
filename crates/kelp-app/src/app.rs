@@ -230,6 +230,8 @@ pub struct App {
     config_problems: Vec<String>,
     /// 上次告诉过用户的配置问题。重载后问题没变就不再弹提示。
     reported_problems: Vec<String>,
+    /// 上次选主题时的问题（已经算在 `reported_problems` 里）。系统换明暗时只换掉这一部分。
+    theme_problems: Vec<String>,
     /// 监视配置和主题文件；起不来时为 None，只能用菜单的 Reload configuration。
     config_watch: Option<(reload::Targets, reload::Watcher)>,
     /// 文件变化的去抖，到点后在 about_to_wait 里重读。
@@ -331,6 +333,7 @@ impl App {
             config: loaded.config,
             reported_problems: loaded.problems.clone(),
             config_problems: loaded.problems,
+            theme_problems: Vec::new(),
             config_watch: None,
             reload_debounce: reload::Debounce::default(),
             window: None,
@@ -399,6 +402,7 @@ impl App {
 
         // 窗口还隐藏着，先选好主题再交给渲染器，第一帧就是对的颜色（kelp-shell.md §8.4）。
         let resolved = self.select_theme(&window);
+        self.theme_problems = resolved.problems.clone();
         self.config_problems.extend(resolved.problems);
         let mut render = render_config(&self.config);
         render.theme = resolved.theme;
@@ -770,13 +774,19 @@ impl App {
             warn!("theme: {}", crate::sanitize::clean(problem, 300));
         }
         // 比如只有深色那一边的主题文件找不到：切到深色时才会发现，这时提示一次。
-        if reload::should_report(&resolved.problems, &self.reported_problems, false) {
+        if reload::should_report(&resolved.problems, &self.theme_problems, false) {
             show_notice(
                 &w.window,
                 &config_problem_detail(&resolved.problems, None, &[]),
             );
-            self.reported_problems = resolved.problems;
         }
+        // 配置本身的问题照旧，只换掉主题那部分，下次重载才能和它比。
+        let previous = std::mem::replace(&mut self.theme_problems, resolved.problems);
+        self.reported_problems = reload::replace_theme_problems(
+            &self.reported_problems,
+            &previous,
+            &self.theme_problems,
+        );
         self.apply_theme(resolved.theme);
     }
 
@@ -976,6 +986,7 @@ impl App {
         // 什么也不做。
         if let Some(w) = &self.window {
             let resolved = self.select_theme(&w.window);
+            self.theme_problems = resolved.problems.clone();
             problems.extend(resolved.problems);
             self.apply_theme(resolved.theme);
         }

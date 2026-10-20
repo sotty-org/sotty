@@ -338,7 +338,7 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 在应用菜单点 Reload configuration、或者按 ⌘⇧,，都会重读；有问题时每次手动重载都提示。
    - 改 `[font] family`（比如改成 "Monaco"）保存，字体马上换，tab 标题的字号和位置正常；改成一个没装的字体，提示 "Font not found: …, using Menlo"。
 9. 主题和外观：
-   - 不写 `theme`（默认跟随系统）：系统设成浅色时启动，第一帧就是 Kelp Light，不先闪一下深色；在系统设置里切换浅色、深色，终端、tab 栏、红绿灯一起变；
+   - 不写 `theme`（默认跟随系统）：系统设成浅色时启动，第一帧就是 Kelp Light，不先闪一下深色（隐藏窗口的 `theme()` 一定有值，见 §8.4，这一条验的是画出来的颜色）；在系统设置里切换浅色、深色，终端、tab 栏、红绿灯一起变；
    - 写 `theme = "Kelp Light"` 保存：马上变成浅色，红绿灯也是浅色样式；这时切换系统外观，Kelp 不跟着变；删掉这一行保存，又跟随系统；
    - 写 `theme = "No Such Theme"`：提示 "theme `No Such Theme` was not found; using …"，其他设置照常生效；
    - 在 `~/.config/kelp/themes/` 里放一个 `mine.toml`，配置写 `theme = "mine"`，再改 `mine.toml` 的 `background` 保存：不用动 config.toml，颜色马上变；
@@ -399,6 +399,8 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 - **按名字找**：先找用户目录 `~/.config/kelp/themes/`，再找自带主题，用户的优先（theming §10.1）。
   - 名字先规范化：转小写，空格换成 `-`，所以 `"Catppuccin Mocha"` 对应 `catppuccin-mocha.toml`。自带主题的名字也按这条规则比较。
   - 名字里有 `/`、`\` 或 `..` 的不当名字处理；相对路径不接受，提示 "use a theme name or an absolute path"。
+  - 用户目录里的主题是指向不存在的文件的符号链接时，报 "the link points to a missing file"，退回默认主题，不悄悄改用同名的自带主题。判断"不存在"看链接本身（`symlink_metadata`），因为 `exists()` 会跟随链接。
+  - 【待办】上 Windows 时，名字里的 `:` 也要拒绝（`C:x` 这类名字 join 之后会跳出 themes 目录），或者改成检查 `file.parent() == dir`。macOS 上 `:` 只是普通字符，现在不处理。
 - **Ghostty 等别家的主题文件**不能直接引用，要先用 `kelp import` 转换（用户决定 4）。
 - **找不到、或者 `from_toml` 返回 Err**：这一边退回默认的 Kelp Light 或 Kelp Dark，报一条配置问题，其他配置照常生效。
 - 表写法里只写了一边（比如只写 `dark`）：另一边用默认值，不报问题。
@@ -417,7 +419,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | 表（跟随系统） | `set_theme(None)` | 收到 `WindowEvent::ThemeChanged`，按新的明暗选 `light` 或 `dark` 那一套 |
 
 - **启动**：窗口先隐藏创建（现在就是这样），用 `window.theme()` 读系统当前的明暗，选好主题再交给渲染器，然后显示。这样第一帧就是对的颜色。实现是 `App::select_theme`，启动、重载、`ThemeChanged` 共用。
-  - 【待验证】macOS 上隐藏的窗口 `window.theme()` 能不能读到值。读不到（None）时按深色处理，等 `ThemeChanged` 到了再换。手动验证见 §7 第 9 项。
+  - 【事实】macOS 上 `window.theme()` 总是返回 `Some`，和窗口是否显示无关：先读窗口自己的 `appearance`（`set_theme(None)` 之后为 nil），读不到就用 `NSApp.effectiveAppearance`，连这个方法都没有时是 `Light`（winit 0.30.13 `src/platform_impl/macos/window_delegate.rs` 的 `theme()`）。所以不需要"读不到时按深色处理"的分支。第一帧颜色对不对，仍由 §7 第 9 项第一条手动确认。
 - **从固定改成跟随**（热重载时）：先 `set_theme(None)`，再用 `window.theme()` 读一次当前值（§2.6）。
 - **切换时做的事**，集中在 `App::apply_theme`。现在的 `set_theme` 就是它的雏形，已经有 `#[expect(dead_code)]`：
   1. `renderer.set_theme(theme)`；

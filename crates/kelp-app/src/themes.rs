@@ -114,8 +114,10 @@ fn find(
         let file = dir.join(format!("{key}.toml"));
         match read(&file) {
             Ok(found) => return Ok(found),
-            // 文件不存在才去找自带的；存在但读不出来要报出来，不能悄悄换成别的主题。
-            Err(_) if !file.exists() => {}
+            // 文件不存在才去找自带的；存在但读不出来要报出来，不能悄悄换成别的主题。指向
+            // 不存在的文件的符号链接也算存在：`exists()` 跟随链接，对它是 false，所以这里看
+            // 链接本身。
+            Err(_) if file.symlink_metadata().is_err() => {}
             Err(problem) => return Err(problem),
         }
     }
@@ -130,6 +132,9 @@ fn read(path: &Path) -> Result<(String, String), String> {
     let label = path.display().to_string();
     match config::read_file(path) {
         Ok(Some(src)) => Ok((label, src)),
+        Ok(None) if path.symlink_metadata().is_ok() => {
+            Err(format!("{label}: the link points to a missing file"))
+        }
         Ok(None) => Err(format!("{label}: the file does not exist")),
         Err(err) => Err(format!("{label}: {err}")),
     }
@@ -243,6 +248,23 @@ mod tests {
             r.problems[0].ends_with("; using Kelp Dark"),
             "{:?}",
             r.problems
+        );
+    }
+
+    #[test]
+    fn broken_links_are_reported_not_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("nord.toml");
+        std::os::unix::fs::symlink(tmp.path().join("gone.toml"), &link).unwrap();
+        // 和自带的 Nord 同名，但用户显然想用自己的那份：不能悄悄换成自带的。
+        let r = resolve_in(&fixed("Nord"), Appearance::Dark, Some(tmp.path()));
+        assert_eq!(r.theme.name, "Kelp Dark");
+        assert_eq!(
+            r.problems,
+            [format!(
+                "{}: the link points to a missing file; using Kelp Dark",
+                link.display()
+            )]
         );
     }
 
