@@ -184,16 +184,20 @@ impl PageList {
         }
     }
 
-    /// 从最老的一页起去掉超链接，直到去掉了至少 `target` 个带链接的格子；最后一页（活动区所在的页）
-    /// 不动，屏幕上的链接保住。返回实际去掉的个数。
-    pub(crate) fn drop_oldest_links(&mut self, target: usize) -> usize {
+    /// 从最老的一页起去掉超链接，直到去掉了至少 `target` 个带链接的格子。最后一页（活动区所在的页）
+    /// 不动，含第 `keep_from` 行（从最老一行起数）及之后的页也不动：用户往回翻时正在看的视口里的链接
+    /// 也保住。返回实际去掉的个数。
+    pub(crate) fn drop_oldest_links(&mut self, target: usize, keep_from: usize) -> usize {
         let mut dropped = 0;
+        let mut first_row = 0;
         let n = self.pages.len();
         for page in self.pages.iter_mut().take(n.saturating_sub(1)) {
-            if dropped >= target {
+            let rows = page.rows.len();
+            if dropped >= target || first_row + rows > keep_from {
                 break;
             }
             dropped += page.drop_links();
+            first_row += rows;
         }
         dropped
     }

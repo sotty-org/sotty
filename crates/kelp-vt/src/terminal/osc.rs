@@ -151,7 +151,20 @@ impl State {
         self.retain_used_links();
         if self.links.backing_off() {
             let old = self.primary.pages.history_link_cells();
-            if old > 0 && self.primary.pages.drop_oldest_links(old.div_ceil(2)) > 0 {
+            // 用户往回翻着看的时候，视口第一行所在的页及之后都不动。
+            let pages = &self.primary.pages;
+            let viewport_top = if self.alt_active {
+                pages.history()
+            } else {
+                pages.history() - self.viewport_offset.min(pages.history())
+            };
+            if old > 0
+                && self
+                    .primary
+                    .pages
+                    .drop_oldest_links(old.div_ceil(2), viewport_top)
+                    > 0
+            {
                 self.retain_used_links();
             }
         }

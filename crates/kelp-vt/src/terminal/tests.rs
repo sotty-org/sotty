@@ -915,6 +915,38 @@ fn new_links_stay_clickable_when_history_fills_the_table() {
     t.st.primary.pages.check();
 }
 
+/// 表满、要放弃旧链接的可点性时，用户往回翻着正在看的那一屏里的链接保住。
+#[test]
+fn links_in_the_scrolled_back_viewport_stay_clickable() {
+    use kelp_core::ViewportScroll;
+    let mut t = full_link_table();
+    // 视口往回翻到还有链接的地方（填表的时候最老的那些已经被放弃了）。
+    t.scroll_viewport(ViewportScroll::Top);
+    let link0 = |t: &Terminal| {
+        t.hit_test(ViewPoint { row: 0, col: 0 })
+            .hyperlink
+            .map(|l| l.uri.to_string())
+    };
+    let mut steps = 0;
+    while link0(&t).is_none() {
+        t.scroll_viewport(ViewportScroll::Lines(-50));
+        steps += 1;
+        assert!(steps < 100, "scrollback 里找不到链接");
+    }
+    let before = link0(&t);
+    // 继续输出大链接，把表再填满几轮，逼着表一次次放弃旧链接。
+    let big = "n".repeat(8000);
+    let mut b = Vec::new();
+    for i in 0..1500 {
+        b.extend_from_slice(format!("\r\n\x1b]8;;{big}{i}\x1b\\n\x1b]8;;\x1b\\").as_bytes());
+    }
+    for c in b.chunks(65536) {
+        t.advance(c, Instant::now());
+    }
+    assert_eq!(link0(&t), before, "视口里的旧链接被放弃了");
+    t.st.primary.pages.check();
+}
+
 /// 回归（M2 修复复查，审查方的 starve 探针）：链接都在屏幕上、放弃不了的时候进入退避；清屏把它们
 /// 擦掉以后，新链接很快就能重新登记（以前要再拒掉"存活数"那么多个）。
 #[test]
