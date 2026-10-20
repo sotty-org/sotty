@@ -43,22 +43,36 @@ const MAX_BYTES: u64 = 64 * 1024;
 ///   `O_NOFOLLOW`）就不读；读的时候最多读上限加一个字节，读到超限就不认，
 ///   检查和读取之间文件被换掉、变大都不怕。
 pub fn read(sessions_dir: &Path, pid: u32) -> Option<ClaudeSession> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path_for(sessions_dir, pid))
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return None;
-    }
+    let file = open(&path_for(sessions_dir, pid))?;
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
     parse(&bytes, pid)
+}
+
+/// 按 [`read`] 的规则打开。确认是只有一个链接的普通文件以后清掉 `O_NONBLOCK`，之后按普通
+/// 的阻塞读来；`O_NOCTTY` 让路径万一是终端设备时也不会成为控制终端。
+fn open(path: &Path) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return None;
+    }
+    let fd = file.as_raw_fd();
+    // SAFETY: fd 属于活着的 file。
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return None;
+    }
+    Some(file)
 }
 
 /// 解析文件内容。`pid` 字段和请求的 pid 对不上时（文件是别的进程的）不认。
@@ -146,6 +160,18 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(&key, tmp.path().join("4242.json")).unwrap();
         assert!(read(tmp.path(), 4242).is_none());
+    }
+
+    #[test]
+    fn regular_files_are_read_in_blocking_mode() {
+        use std::os::fd::AsRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = path_for(tmp.path(), 4242);
+        std::fs::write(&path, br#"{"pid":4242}"#).unwrap();
+        let file = open(&path).unwrap();
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
     }
 
     /// 复查发现：硬链接不是符号链接，`O_NOFOLLOW` 拦不住。`<pid>.json` 硬链接到 `.key`

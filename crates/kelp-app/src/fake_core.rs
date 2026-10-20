@@ -1,4 +1,5 @@
 //! 测试用假内核：记下 PTY 输出，按键只发 `text`。不做任何 VT 解析。
+//! app 交给内核的视口滚动、选区、鼠标和按键事件都记在 `calls` 里，模式可以从测试里设。
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -8,10 +9,21 @@ use kelp_core::{
     RenderSnapshot, SelectOp, TermEvent, TerminalCore, ViewPoint, ViewportScroll,
 };
 
+/// app 对内核的一次调用（只记测试关心的几种）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Call {
+    Scroll(ViewportScroll),
+    Select(SelectOp),
+    Mouse(MouseEvent),
+    Key(KeyEvent),
+}
+
 #[derive(Default)]
 pub struct FakeCore {
     /// 和测试共享：core 装进 `Box<dyn TerminalCore>` 之后拿不回具体类型。
     pub output: Arc<Mutex<Vec<u8>>>,
+    pub calls: Arc<Mutex<Vec<Call>>>,
+    pub modes: Arc<Mutex<Modes>>,
     events: Vec<TermEvent>,
 }
 
@@ -38,6 +50,7 @@ impl TerminalCore for FakeCore {
     fn snapshot(&mut self, _snap: &mut RenderSnapshot) {}
 
     fn encode_key(&self, event: &KeyEvent, out: &mut Vec<u8>) -> bool {
+        self.calls.lock().unwrap().push(Call::Key(event.clone()));
         match &event.text {
             Some(text) => {
                 out.extend_from_slice(text.as_bytes());
@@ -52,8 +65,13 @@ impl TerminalCore for FakeCore {
         true
     }
 
-    fn encode_mouse(&self, _event: &MouseEvent, _out: &mut Vec<u8>) -> bool {
-        false
+    /// 开了鼠标上报时记下事件、算作发出去了。
+    fn encode_mouse(&self, event: &MouseEvent, _out: &mut Vec<u8>) -> bool {
+        if self.modes.lock().unwrap().mouse == kelp_core::MouseTracking::Off {
+            return false;
+        }
+        self.calls.lock().unwrap().push(Call::Mouse(*event));
+        true
     }
 
     fn encode_focus(&self, _focused: bool, _out: &mut Vec<u8>) -> bool {
@@ -64,9 +82,13 @@ impl TerminalCore for FakeCore {
         out.extend_from_slice(text.as_bytes());
     }
 
-    fn scroll_viewport(&mut self, _scroll: ViewportScroll) {}
+    fn scroll_viewport(&mut self, scroll: ViewportScroll) {
+        self.calls.lock().unwrap().push(Call::Scroll(scroll));
+    }
 
-    fn select(&mut self, _op: SelectOp) {}
+    fn select(&mut self, op: SelectOp) {
+        self.calls.lock().unwrap().push(Call::Select(op));
+    }
 
     fn selection_text(&self) -> Option<String> {
         None
@@ -81,7 +103,7 @@ impl TerminalCore for FakeCore {
     fn set_palette(&mut self, _palette: &Palette) {}
 
     fn modes(&self) -> Modes {
-        Modes::default()
+        *self.modes.lock().unwrap()
     }
 
     fn program_status(&self) -> &[ProgramStatus] {

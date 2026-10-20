@@ -6,6 +6,7 @@ mod config;
 mod fake_core;
 mod ipc;
 mod keymap;
+mod mouse;
 mod pane;
 mod probe;
 mod sanitize;
