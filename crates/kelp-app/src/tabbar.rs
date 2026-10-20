@@ -1238,6 +1238,7 @@ mod tests {
     #[test]
     fn drop_slot_renders_offscreen() {
         crate::test_util::with_deadline(
+            "drop_slot_renders_offscreen_body",
             crate::test_util::GPU_DEADLINE,
             drop_slot_renders_offscreen_body,
         );
