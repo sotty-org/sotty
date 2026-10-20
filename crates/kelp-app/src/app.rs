@@ -404,7 +404,13 @@ impl App {
                 // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
                 && let Err(err) = unsafe { kelp_platform::keep_window_still_on_drag(handle.ns_view) }
             {
-                warn!("tabs may move the window when dragged: {err}");
+                let problem = format!("tabs may move the window when dragged: {err}");
+                warn!("{problem}");
+                // 多半是升级 winit 后它的视图自己实现了这个方法（kelp-shell.md §2.4）。开发时
+                // 要看得见，不能只留一条日志；发布版不打扰用户。
+                if cfg!(debug_assertions) {
+                    self.config_problems.push(problem);
+                }
             }
         }
 

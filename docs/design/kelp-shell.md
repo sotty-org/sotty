@@ -83,6 +83,7 @@
   - 【事实】NSView 的 `mouseDownCanMoveWindow` 在视图不透明时默认是 NO，否则是 YES。winit 的视图没有覆盖 `isOpaque`，也没有覆盖 `mouseDownCanMoveWindow`（winit 0.30.13 的 `view.rs`），所以这个值是 YES。进程内测试 `macos_titlebar` 用一个同样不覆盖这两个方法的视图确认过默认值。
   - 【推断】标题栏区域里，按下的视图如果允许拖动，系统就直接拖动窗口，不经过 app。没有直接证据，只是现象和这个解释一致。
   - 做法：`kelp_platform::keep_window_still_on_drag` 给 winit 的视图类加一个返回 NO 的 `mouseDownCanMoveWindow`，在窗口创建时调用。这样标题栏空白处的拖动全部由下面的 `titlebar_mouse_down` 发起。不改用 `setMovable(false)`，因为还没确认它会不会连 `performWindowDragWithEvent:` 一起禁掉。手动验证见 §7 第 10 项。
+  - **升级 winit 时要检查**：如果新版 winit 的视图类自己实现了 `mouseDownCanMoveWindow` 并返回 YES，`keep_window_still_on_drag` 不会覆盖它，而是返回 Err，拖 tab 又会拖走窗口。这时 app 记一条 warn；debug 构建还会把它放进启动时的问题提示（"tabs may move the window when dragged: …"），发布版不提示。升级后跑一次 debug 构建看有没有这条提示，再按 §7 第 10 项手动验证。`macos_titlebar` 测试覆盖了这条返回 Err 的路径。
 - **拖动区**：tab 栏和标题条（§4）里，不落在 tab、关闭按钮、加号上的位置。命中测试由 `chrome.rs` 和 `tabbar::hit` 给出（纯函数）。
 - **按下时的处理（方案 1，先实现）**：app 收到左键按下，如果落在拖动区，就调 `kelp_platform::titlebar_mouse_down(ns_view)`。这个函数读当前的 NSEvent，**先判断双击，再决定拖不拖**：
   - `clickCount == 2`：按系统设置执行双击动作，不拖；
