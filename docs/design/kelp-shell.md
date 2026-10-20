@@ -766,6 +766,7 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 | Copy | Cmd+C | Ctrl+Shift+C | Edit | 否 |
 | Paste | Cmd+V | Ctrl+Shift+V | Edit | 否 |
 | Select all | Cmd+A | Ctrl+Shift+A | Edit | 否 |
+| Clear to start | Cmd+K | Ctrl+Shift+K | Edit（前面有分隔线） | 否 |
 | Scroll up / down one page | Shift+PageUp / PageDown | 同左 | View | 是 |
 | Scroll to top / bottom | Cmd+↑ / Cmd+↓ | 无 | View | 否 |
 | Increase / decrease / reset font size | Cmd+= / Cmd+- / Cmd+0 | 无 | View | 加减是，重置否 |
@@ -784,7 +785,7 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 - **键盘**：`app.rs` 的 `handle_key`，按 §10.3 的顺序走 `commands::dispatch`：命中且可用就执行，命中但不可用（或者是不该重复的自动重复）就吃掉，不命中再交给内核编码。子进程已退出时，按普通键会关掉 tab（`closes_exited_tab`），这条不走命令表。
 - **右键菜单**：`context_menu.rs`，见 §10.6。作用在被点的 tab 或链接上，所以不进命令表。
 - **执行**：`App::perform(action)` 一个 match 处理全部命令，菜单和键盘两条路径都汇到这里。
-- **还没有的**：命令面板、Find、Clear。
+- **还没有的**：命令面板、Find。Clear to start 的菜单项和快捷键已经在命令表里，执行（调 kelp-core 的 `clear_to_start`；alt 屏上返回 Ignored 时把按键交还给程序）由 kelp-aa 接，接好之前它什么也不做。
 
 ### 10.2 命令表的结构
 

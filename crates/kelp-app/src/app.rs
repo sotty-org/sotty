@@ -1011,6 +1011,8 @@ impl App {
                     self.redraw();
                 }
             }
+            // TODO(kelp-aa): 调 clear_to_start，ClearedAtPrompt 时给子进程写 FF。
+            Action::ClearToStart => {}
             Action::ScrollPageUp => self.scroll(ViewportScroll::Pages(1)),
             Action::ScrollPageDown => self.scroll(ViewportScroll::Pages(-1)),
             Action::ScrollToTop => self.scroll(ViewportScroll::Top),
