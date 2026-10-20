@@ -445,7 +445,7 @@ fn gpu_budget_evicts_least_recently_drawn() {
 
 #[test]
 fn visible_images_are_kept_even_over_budget() {
-    // 本帧要画的图不淘汰，否则每帧都要重新解码
+    // 本帧要画的图不淘汰，否则每帧都要重新解码；放不下的那张用更小的 mip 级（复查 #3）
     let mut r = renderer(ImageConfig {
         max_gpu_bytes: 100,
         ..Default::default()
@@ -463,12 +463,13 @@ fn visible_images_are_kept_even_over_budget() {
     let shot = draw(&mut r, &mut pane, &mut snap);
     assert_eq!((shot.center(0, 0), shot.center(0, 1)), (RED, BLUE));
     assert_eq!(r.image_stats().ready, 2);
+    assert!(r.image_stats().gpu_bytes <= 100, "{:?}", r.image_stats());
 }
 
 #[test]
 fn shrinking_uses_mipmaps() {
     // 1 px 黑白棋盘缩小约 20 倍（不取整数倍，采样点不会恰好落在像素交界上）。解码时先盒式缩到
-    // 显示尺寸的 2 倍，采样时再走 mip，两步都不能留下零散的黑白点：有 mip 时是均匀的灰；只做线性过滤会取到零散的黑白点
+    // 显示需要的尺寸，采样时再走 mip，两步都不能留下零散的黑白点：有 mip 时是均匀的灰；只做线性过滤会取到零散的黑白点
     let mut r = renderer(ImageConfig::default());
     let m = r.cell_metrics();
     let n = 256u32;
@@ -571,13 +572,13 @@ fn solid_png(id: u64, w: u32, h: u32) -> Arc<ImageData> {
     image(id, ImageFormat::Png, w, h, data)
 }
 
-/// 审查 #2：小文件解出大纹理。按显示尺寸的 2 倍和单张图预算缩小，显存有上限
+/// 审查 #2：小文件解出大纹理。按显示尺寸和单张图预算缩小，显存有上限
 #[test]
 fn decoded_textures_respect_display_size_and_budget() {
-    // 摆成 2×1 格：纹理不超过显示尺寸的 2 倍
+    // 摆成 2×1 格：纹理不超过显示尺寸的 2 倍。（debug 下解 3000² 的 PNG 要 6 秒以上，负载高时会超时，所以用 1500²）
     let mut r = renderer(ImageConfig::default());
     let m = r.cell_metrics();
-    let big = solid_png(1, 3000, 3000);
+    let big = solid_png(1, 1500, 1500);
     let mut snap = blank();
     snap.images = vec![place(&big, m, 0, 0, 2, 1, ImageLayer::AboveText)];
     let shot = draw(&mut r, &mut PaneView::default(), &mut snap);
@@ -595,7 +596,7 @@ fn decoded_textures_respect_display_size_and_budget() {
         ..Default::default()
     });
     let mut p = place(&big, m, 0, 0, 2, 1, ImageLayer::AboveText);
-    p.size_px = (3000, 3000);
+    p.size_px = (1500, 1500);
     snap.images = vec![p];
     let shot = draw(&mut r, &mut PaneView::default(), &mut snap);
     assert_eq!(shot.center(0, 0), BLUE);
@@ -655,5 +656,131 @@ fn images_are_clipped_to_the_grid_not_the_padding() {
     }
     for x in 0..pad {
         assert_eq!(shot.px(x, grid_bottom - 2), bg, "左侧留白 ({x})");
+    }
+}
+
+/// 1 px 黑白棋盘
+fn checker(id: u64, n: u32) -> Arc<ImageData> {
+    let mut px = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+            px.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    image(id, ImageFormat::Rgba, n, n, px)
+}
+
+/// 左上角 n × n 像素和 1 px 棋盘对不上的个数（每通道容差 2）
+fn checker_misses(shot: &Shot, n: usize) -> usize {
+    (0..n)
+        .flat_map(|y| (0..n).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let want = if (x + y) % 2 == 0 { 255 } else { 0 };
+            shot.px(x, y).iter().any(|&v| v.abs_diff(want) > 2)
+        })
+        .count()
+}
+
+/// 复查 #2：只显示原图的一小块时，按这一块的显示尺寸需要的分辨率解码，不能把整张图缩到显示尺寸
+#[test]
+fn cropped_src_is_decoded_at_the_resolution_it_needs() {
+    let mut r = renderer(ImageConfig::default());
+    let m = r.cell_metrics();
+    let img = checker(1, 2000);
+    let mut p = place(&img, m, 0, 0, 1, 1, ImageLayer::AboveText);
+    p.src = PixelRect {
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+    };
+    p.size_px = (100, 100);
+    let mut snap = blank();
+    snap.images = vec![p];
+    let shot = draw(&mut r, &mut PaneView::default(), &mut snap);
+    assert_eq!(checker_misses(&shot, 100), 0, "1:1 显示的那一块糊了");
+}
+
+/// 复查 #3：先按缩略图的尺寸解码，之后显示大图时重新解码；新纹理回来之前照常画旧的
+#[test]
+fn larger_placement_redecodes_and_draws_the_old_texture_meanwhile() {
+    let mut r = renderer(ImageConfig::default());
+    let m = r.cell_metrics();
+    let n = 160u32;
+    let img = checker(1, n);
+    let mut p = place(&img, m, 0, 0, 1, 1, ImageLayer::AboveText);
+    p.size_px = (10, 10);
+    let mut snap = blank();
+    snap.images = vec![p.clone()];
+    let mut pane = PaneView::default();
+    draw(&mut r, &mut pane, &mut snap);
+    // 放大到 1:1：这一帧刚提交重解，画的还是 10×10 的旧纹理（放大后是一片灰），不能空着
+    p.size_px = (n, n);
+    snap.images = vec![p];
+    snap.damage.images = true;
+    r.render(&mut pane, &mut snap);
+    let (w, _, rgba) = r.read_offscreen().unwrap();
+    let shot = Shot {
+        w: w as usize,
+        rgba,
+        m,
+    };
+    let [v, _, _] = shot.px(n as usize / 2, n as usize / 2);
+    assert!((60..=200).contains(&v), "重解期间没画旧纹理: {v}");
+    // 新纹理回来以后逐像素正确
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        snap.damage.images = true;
+        r.render(&mut pane, &mut snap);
+        let (w, _, rgba) = r.read_offscreen().unwrap();
+        let shot = Shot {
+            w: w as usize,
+            rgba,
+            m,
+        };
+        let misses = checker_misses(&shot, n as usize);
+        if misses == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "5 秒后仍有 {misses} 个像素不对：没有按大尺寸重新解码"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// 复查 #3：同时可见的图片加起来也不超过显存上限，放不下的用更小的 mip 级，仍然都画出来
+#[test]
+fn visible_images_share_the_gpu_budget() {
+    // 每张 16×16 连 mip 共 1364 字节，12 张 16368 字节。上限 12000：前 8 张放得下，
+    // 后面的只能用更小的 mip 级。（上限紧到连 1×1 都放不下时，最小一级照常上传）
+    let budget = 12_000;
+    let mut r = renderer(ImageConfig {
+        max_gpu_bytes: budget,
+        ..Default::default()
+    });
+    let m = r.cell_metrics();
+    let colors: Vec<[u8; 3]> = (0..12u8).map(|i| [i * 20, 255 - i * 20, 128]).collect();
+    let mut snap = blank();
+    snap.images = colors
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let px: Vec<u8> = (0..256).flat_map(|_| [c[0], c[1], c[2], 255]).collect();
+            let img = image(i as u64 + 1, ImageFormat::Rgba, 16, 16, px);
+            place(&img, m, 0, i as i32, 1, 1, ImageLayer::AboveText)
+        })
+        .collect();
+    let mut pane = PaneView::default();
+    for _ in 0..2 {
+        let shot = draw(&mut r, &mut pane, &mut snap);
+        let st = r.image_stats();
+        assert!(st.gpu_bytes <= budget, "{st:?}");
+        assert_eq!(st.ready, 12, "{st:?}");
+        for (i, c) in colors.iter().enumerate() {
+            assert_eq!(shot.center(0, i), *c, "第 {i} 张");
+        }
     }
 }

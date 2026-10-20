@@ -761,7 +761,7 @@ impl Frame<'_> {
         let mut images: [Vec<(wgpu::BindGroup, u32)>; 3] = Default::default();
         let metrics = r.cell_metrics();
         for p in &snap.images {
-            let Some((bind, size)) = r.images.lookup(&p.image, p.size_px) else {
+            let Some((bind, size)) = r.images.lookup(p) else {
                 continue;
             };
             if let Some(inst) = ImageInstance::place(p, size, origin, metrics) {

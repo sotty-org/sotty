@@ -20,6 +20,17 @@ impl Decoded {
     pub fn gpu_bytes(&self) -> usize {
         self.levels.iter().map(Vec::len).sum()
     }
+
+    /// 丢掉最大的一级 mip，底图变成下一级（宽高各减半）。只剩一级时返回 false
+    pub fn drop_top_level(&mut self) -> bool {
+        if self.levels.len() <= 1 {
+            return false;
+        }
+        self.levels.remove(0);
+        self.width = (self.width / 2).max(1);
+        self.height = (self.height / 2).max(1);
+        true
+    }
 }
 
 /// 底图最大能有多大。原图超出时按比例缩小（不放大）。
