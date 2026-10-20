@@ -108,11 +108,13 @@
 
 - 【事实】winit 的原生全屏走 `toggleFullScreen:`，进出全屏时会发 `Resized`。
 - 【推断】原生全屏时红绿灯和标题栏都隐藏，鼠标移到屏幕顶部时，系统从上面滑出菜单栏和标题栏，盖在内容上。Warp #5800 就是全屏时菜单栏盖住了 tab。
+- 【推断】用户在系统设置里开了"全屏时始终显示菜单栏"时，标题栏可能一直压在内容上，不是只在鼠标移上去时才滑出来。
 - 处理方式：
-  - `titlebar_metrics` 在 styleMask 含 `FullScreen` 时返回 `buttons: None`，`chrome.rs` 就把红绿灯的让位收回，tab 栏从 x = 0 开始；
-  - 标题栏高度这时按 0 处理，tab 栏贴着屏幕顶边；
+  - `titlebar_metrics` 全屏时也照常读 `contentLayoutRect`，不直接返回 0：标题栏没压在内容上时，读出来就是 0；一直压着时，tab 栏照样让出这一段高度；
+  - 红绿灯只算还在我们窗口里的按钮。【推断】全屏时系统把按钮挪到另建的标题栏窗口里，这时 `buttons` 为 None，`chrome.rs` 就把红绿灯的让位收回，tab 栏从 x = 0 开始；
+  - 标题栏高度为 0 时，tab 栏用 `FALLBACK_STRIP`（32 pt）的高度，贴着屏幕顶边；
   - 第一版**不让出菜单栏高度**。滑出的菜单栏会不会盖住 tab、盖住后能不能点到，交给用户验证（§7 第 5 项），有问题再改。
-- 每次 `Resized` 和 `ScaleFactorChanged` 都重新调一次 `titlebar_metrics`，读几个 frame 的开销可以忽略。
+- 每次 `Resized` 和 `ScaleFactorChanged` 都重新调一次 `titlebar_metrics`，读几个 frame 的开销可以忽略。【推断】进出全屏的动画结束时、窗口刚显示出来时，标题栏几何可能在最后一次 `Resized` 之后才变，所以 app 在每轮事件之后（`about_to_wait`）再读一次，结果变了才重排；创建窗口时也是先 `set_visible(true)` 再读。
 
 ### 2.6 外观和窗口背景
 
@@ -173,23 +175,28 @@
   pub enum TabPlacement { Top, Left, Right }
 
   pub struct ChromeInput {
-      pub window: Size,                // 逻辑 pt
+      pub width: f32,                  // 窗口内容区，逻辑 pt
+      pub height: f32,
       pub placement: TabPlacement,
-      pub titlebar_height: f32,        // 来自 titlebar_metrics；全屏为 0
-      pub buttons: Option<Rect>,       // 红绿灯区域；全屏为 None
-      pub sidebar_width: f32,
+      pub titlebar_height: f32,        // 来自 titlebar_metrics；为 0 时用 FALLBACK_STRIP
+      pub buttons: Option<Rect>,       // 红绿灯区域；全屏或没有时为 None
+      pub sidebar_width: f32,          // 限制在 160–400
+      pub title_strip: bool,           // 左侧布局是否留标题条（上面的备选）；右侧忽略
   }
 
   pub struct Chrome {
-      pub tab_strip: Rect,             // tab 栏（上）或侧栏（左、右）
-      pub tab_origin: f32,             // 第一个 tab 开始的位置：上为 x，左右为 y
-      pub title_strip: Option<Rect>,   // 只在左、右时有
+      pub tab_strip: Rect,             // tab 栏（上）或整条侧栏（左、右，含头部）
+      pub strip_height: f32,           // 顶部横条的高度
+      pub reserve_x: f32,              // 横条里内容可以开始的 x：红绿灯右缘加间距，没有时为 0
+      pub title_strip: Option<Rect>,   // 左、右布局时网格上方的标题条
       pub grid: Rect,
       pub drag: Vec<Rect>,             // 再扣掉 tab、按钮的命中区，由 tabbar::hit 判定
   }
 
   pub fn layout(input: &ChromeInput) -> Chrome;
   ```
+
+  输入里的 NaN 和无穷大换成默认值（侧栏宽用 220、标题栏高用 `FALLBACK_STRIP`、按钮当作没有），`reserve_x` 限制在 0 到窗口宽之间。
 
 - `tabbar.rs` 的 `layout(count, width, active)` 改成接收 `Chrome` 给出的区域和方向：横排沿 x 均分，竖排沿 y 排固定高度的行。`hit`、`build` 按方向分支。动 tabbar.rs 和 app.rs 之前，先把函数清单发给 kelp-aa（他那边只剩一行 `BYPASS_ICON` 的改动）。
 
@@ -206,7 +213,7 @@ titlebar = "native"         # native（§2.3 的 A）| compact（B，40 pt）—
 # 见第 8 节
 ```
 
-键名风格：【事实】kelp-aa 现有的键（`[font]` 下的 `family`、`size`、`fallback`）都是单个单词，还没有多词键的先例；`RawConfig` 直接用 serde 按字段名反序列化，没有 `rename_all`。所以多词键用 **snake_case**（`tab_position`），和 Rust 字段名一致，不用加 rename。全文件统一用这一种。枚举值用小写单词。
+键名风格：【事实】kelp-aa 现有的键（`[font]` 下的 `family`、`size`、`fallback`）都是单个单词，还没有多词键的先例；`RawConfig` 直接用 serde 按字段名反序列化，没有 `rename_all`。所以多词键用 **snake_case**（`tab_position`），和 Rust 字段名一致，不用加 rename。暂定全文件统一用这一种。枚举值用小写单词。
 
 【待定】键名风格还没最终确定。【事实】Otty 的 config.toml 用的是 Ghostty 那套扁平的 kebab-case 键名（`font-family`、`palette-0`），用户问过能不能从 Otty、Ghostty 导入配置。最终风格等调研的"配置导入和互通"一节出来，由 orchestrator 和用户确认；在那之前，新键照现有的 snake_case 写。
 
@@ -245,10 +252,10 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 
 | 测试 | 位置 | 内容 |
 |---|---|---|
-| 区域划分 | `kelp-app/src/chrome.rs` 单元测试 | 三种位置下各区域互不重叠、拼起来覆盖整个窗口；红绿灯不和任何 tab 重叠；全屏时让位收回；窗口比侧栏还窄时不出现负宽度 |
+| 区域划分 | `kelp-app/src/chrome.rs` 单元测试 | 三种位置下各区域互不重叠、拼起来覆盖整个窗口；拖动区和网格不相交；红绿灯不和任何 tab 重叠；全屏时让位收回；窗口比侧栏还窄时不出现负宽度；NaN、无穷大的输入换成默认值 |
 | tab 布局 | `tabbar.rs` 单元测试 | 竖排的命中测试、滚动、活动 tab 完整露出 |
 | 双击设置解析 | `kelp-platform` 单元测试 | `Maximize` / `Minimize` / `None` / 缺失 / 旧键 / 未知值 |
-| 标题栏几何 | `kelp-platform/tests/macos_titlebar.rs`（harness = false，主线程） | 用**不显示**的 NSWindow 跑 `titlebar_metrics`：高度等于 `contentLayoutRect` 推出来的值，按钮在标题栏内并且垂直居中；标题栏空白处的 hitTest 落在 content view 上（系统行为变了会第一时间发现） |
+| 标题栏几何 | `kelp-platform/tests/macos_titlebar.rs`（harness = false，主线程） | 用**不显示**的 NSWindow 跑 `titlebar_metrics`：高度等于 `contentLayoutRect` 推出来的值，按钮在标题栏内并且垂直居中；内容视图换成翻转的视图（winit 的视图就是翻转的）时结果不变；标题栏空白处的 hitTest 落在 content view 上（系统行为变了会第一时间发现） |
 | 渲染 | kelp-render 离屏 golden | 三种位置的 tab 栏截图，浅色和深色各一张 |
 
 **用"不显示的 NSWindow"做自动测试时的约束**（orchestrator 2026-10-20 定，以后改这类测试都要遵守）：
@@ -275,12 +282,15 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 3. 拖动和双击：
    - 在 tab 栏空白处、竖排时的标题条上按住拖，窗口应该跟着走；
    - 在 tab 上按住拖，不应该拖动窗口（以后这是拖 tab 排序）；
-   - 在 tab 栏空白处双击，窗口应该缩放，和在 Finder 标题栏上双击的效果一样。**如果双击只是拖了一下、窗口没有缩放**，说明方案 1 拿不到 clickCount 2，要换成 §2.4 的方案 2。
+   - 在 tab 栏空白处双击，窗口应该缩放，和在 Finder 标题栏上双击的效果一样。**如果双击只是拖了一下、窗口没有缩放**，说明方案 1 拿不到 clickCount 2，要换成 §2.4 的方案 2；
+   - 按住 Ctrl 在 tab 栏空白处点击，窗口不应该被拖动，也不应该缩放（Ctrl+点击等于右键）；
+   - 拖动窗口松开之后（松开的事件可能被拖动吃掉），马上点一个 tab、点 tab 的 ×、在网格上 Cmd+点击链接，都应该一次就生效，不需要先多点一下。
 4. 双击设置（可选）：在 系统设置 → 桌面与程序坞 →「连按窗口标题栏以」里改成"最小化"和"无操作"，再在 tab 栏空白处双击，效果应该和 Finder 一致。Fill 待查，不用测。
 5. 全屏：
    - 进入原生全屏，tab 栏应该从最左边开始（不再给红绿灯让位）；
    - 鼠标移到屏幕顶部时，滑出的菜单栏会不会盖住 tab，被盖住时还能不能点到 tab；
-   - 退出全屏后，红绿灯和 tab 栏的位置要恢复原样。
+   - 退出全屏后，红绿灯和 tab 栏的位置要恢复原样，不用动鼠标或者改窗口大小就该是对的（进出全屏后、窗口刚打开时，tab 栏都不应该先停在旧位置）；
+   - 在 系统设置 → 控制中心 →「自动隐藏和显示菜单栏」里选"永不"（全屏时也一直显示菜单栏），再进全屏：tab 栏不应该被标题栏或菜单栏盖住，tab 能点到。
 6. 三种 tab 位置各跑一遍 1–3 项。
 7. 组字时的快捷键（命令表接入后）：用简体拼音输入 `ni` 但不上屏，再分别按 Cmd+T、Cmd+1、Cmd+V。每次命令都应该执行，组字被丢掉、候选窗消失，新 tab 里没有落进"你"或 "ni"（§10.3）。
 
@@ -373,6 +383,7 @@ pub enum When {
     HasTab,            // Close tab
     MultipleTabs,      // 上一个 / 下一个 tab
     TabExists(usize),  // Select tab N
+                       // Select last tab 用 HasTab：有 tab 就能选到最后一个
     HasLinkUnderPointer, // 右键菜单里的 Open link / Copy link
 }
 
@@ -425,7 +436,7 @@ pub enum Place {
 ### 10.4 用户改快捷键（只定位置）
 
 - 位置：配置文件里单独一节，键是命令的字符串 `id`，值是快捷键列表。设为空表示解绑。语法（键名风格、修饰键写法、怎么解绑）等调研的导入一节出来再定。
-- 加载顺序：表里的默认值 → 配置覆盖 → 冲突检查（同一个快捷键绑了两条命令，报配置问题，后写的生效）。
+- 加载顺序：表里的默认值 → 配置覆盖 → 冲突检查。同一个按键绑了多个命令就报错，作为配置问题列出来。【事实】TOML 里同一张表写两次相同的键会直接解析失败，所以"后写的生效"不成立，不能靠写的先后来消解冲突。
 - 菜单栏要用覆盖后的结果重新生成：热重载时调 `MenuBar::install` 重装。重装时旧的 `MenuBar` 要先保留，等新菜单装上再 drop，避免中间有一段时间菜单失效。
 - 只有带 Cmd 的组合装成 key equivalent，这条规则不变，用户绑定的组合也一样。
 

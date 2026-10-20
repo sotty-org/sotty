@@ -145,6 +145,9 @@ struct WindowState {
     grid: GridState,
     /// 窗口里各区域的位置（tab 栏、网格、拖动区），窗口尺寸、全屏、scale 变化时重算。
     chrome: Chrome,
+    /// 渲染器正在用的 scale factor。物理像素和逻辑 pt 的换算都用它，不用
+    /// `window.scale_factor()`：`set_scale_factor` 失败时渲染器还停在旧值，两边要一致。
+    scale: f64,
     focused: bool,
     occluded: bool,
     /// 失败帧的重试节奏。
@@ -262,36 +265,38 @@ impl App {
         }
 
         let size = window.inner_size();
+        let scale = window.scale_factor();
         let proxy = self.proxy.clone();
         let renderer = Renderer::new(
             GpuContext::new()?,
             window.clone(),
             (size.width, size.height),
-            window.scale_factor(),
+            scale,
             render_config(&self.config),
             Arc::new(move || {
                 let _ = proxy.send_event(UserEvent::RenderWake);
             }),
         )?;
         set_window_background(&window, renderer.theme());
+        // 先显示再读标题栏几何：显示前读到的可能还是旧的（之后有变化由
+        // `relayout_if_changed` 兜底）。
+        window.set_visible(true);
         let chrome = chrome::layout(&chrome_input(&window, renderer.window_rect()));
         let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
-        window.set_visible(true);
         self.report_config_problems(&window, renderer.missing_fonts());
 
         info!(
-            "window created, scale factor {}, grid {}x{}",
-            window.scale_factor(),
-            grid.cols,
-            grid.rows
+            "window created, scale factor {scale}, grid {}x{}",
+            grid.cols, grid.rows
         );
         self.window = Some(WindowState {
             window,
             renderer,
             grid: GridState::new(grid),
             chrome,
+            scale,
             focused: true,
             occluded: false,
             ime_area: None,
@@ -1032,7 +1037,7 @@ impl App {
     /// （见 `about_to_wait`），所以 tab 关闭、切换、布局变化、agent 退出之后不会残留。
     fn update_tooltip(&mut self) {
         let Some(w) = &self.window else { return };
-        let scale = w.window.scale_factor();
+        let scale = w.scale;
         let pointer = self
             .pointer
             .map(|(x, y)| ((x / scale) as f32, (y / scale) as f32));
@@ -1069,8 +1074,7 @@ impl App {
 
     /// 物理像素坐标换成逻辑 pt。
     fn logical(w: &WindowState, pos: (f64, f64)) -> (f32, f32) {
-        let scale = w.window.scale_factor();
-        ((pos.0 / scale) as f32, (pos.1 / scale) as f32)
+        ((pos.0 / w.scale) as f32, (pos.1 / w.scale) as f32)
     }
 
     fn in_tab_bar(&self, pos: (f64, f64)) -> bool {
@@ -1096,9 +1100,26 @@ impl App {
         }
     }
 
+    /// 标题栏几何可能在没有 `Resized` 的时候变：进出全屏的动画结束、窗口刚显示出来。
+    /// 每轮事件之后重读一次（几次 objc 调用），变了才重排、重算网格。
+    fn relayout_if_changed(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        let chrome = chrome::layout(&chrome_input(&w.window, w.renderer.window_rect()));
+        if chrome == w.chrome {
+            return;
+        }
+        w.chrome = chrome;
+        w.tab_bar = None;
+        let grid = w.renderer.grid_size_for(w.chrome.grid);
+        self.grid_changed(grid);
+    }
+
     /// 在 tab 栏的拖动区（不在 tab、×、+ 上）按下左键：单击拖动窗口，双击按系统设置缩放或
     /// 最小化（kelp-shell.md §2.4）。winit 在 mouseDown 里同步分发事件，这时 AppKit 的
-    /// 当前事件就是这次按下。
+    /// 当前事件就是这次按下。Ctrl+点击在 macOS 上等于右键，由平台层判断后不拖。
+    ///
+    /// 开始拖动后，这次按下的 mouseUp 可能被系统吃掉，所以这里不记任何要等松开才清的状态
+    /// （`pressed_close` 之类），以后加按下时的状态也要遵守这一条。
     fn titlebar_press(&self, pos: (f64, f64)) {
         let Some(w) = &self.window else { return };
         let (x, y) = Self::logical(w, pos);
@@ -1146,7 +1167,7 @@ impl App {
     fn link_under(&self, pos: (f64, f64)) -> Option<kelp_core::Hyperlink> {
         let w = self.window.as_ref()?;
         let m = w.renderer.cell_metrics();
-        let origin = grid_origin_px(w.chrome.grid, w.window.scale_factor());
+        let origin = grid_origin_px(w.chrome.grid, w.scale);
         let point = cell_at(pos, origin, (m.cell_w, m.cell_h), w.grid.current())?;
         self.active_pane()?.link_at(point)
     }
@@ -1454,6 +1475,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.autoscroll(now);
         }
         self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
+        self.relayout_if_changed();
         self.update_tooltip();
         // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
         if self.apply_pending_grid() {
@@ -1586,6 +1608,9 @@ impl ApplicationHandler<UserEvent> for App {
                     .map(|w| w.renderer.set_scale_factor(scale_factor));
                 match applied {
                     Some(Ok(_)) => {
+                        if let Some(w) = &mut self.window {
+                            w.scale = scale_factor;
+                        }
                         self.relayout();
                         if let Some(w) = &self.window {
                             let grid = w.renderer.grid_size_for(w.chrome.grid);

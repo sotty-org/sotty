@@ -62,9 +62,11 @@ pub struct Chrome {
 }
 
 pub fn layout(input: &ChromeInput) -> Chrome {
+    // 输入来自平台和配置，NaN 或无穷大都换成默认值，免得一路传成 NaN 的矩形。
+    // （`f32::max` 遇到 NaN 返回另一个数，所以宽高的 NaN 会变成 0。）
     let w = input.width.max(0.0);
     let h = input.height.max(0.0);
-    let strip = if input.titlebar_height > 0.0 {
+    let strip = if input.titlebar_height.is_finite() && input.titlebar_height > 0.0 {
         input.titlebar_height
     } else {
         FALLBACK_STRIP
@@ -72,8 +74,15 @@ pub fn layout(input: &ChromeInput) -> Chrome {
     .min(h);
     let reserve_x = input
         .buttons
-        .map_or(0.0, |b| (b.x + b.w + BUTTONS_GAP).min(w));
-    let sidebar = input.sidebar_width.clamp(MIN_SIDEBAR, MAX_SIDEBAR).min(w);
+        .filter(|b| [b.x, b.y, b.w, b.h].iter().all(|v| v.is_finite()))
+        .map_or(0.0, |b| (b.x + b.w + BUTTONS_GAP).clamp(0.0, w));
+    let sidebar = if input.sidebar_width.is_finite() {
+        input.sidebar_width
+    } else {
+        DEFAULT_SIDEBAR
+    }
+    .clamp(MIN_SIDEBAR, MAX_SIDEBAR)
+    .min(w);
 
     match input.placement {
         TabPlacement::Top => {
@@ -190,6 +199,29 @@ mod tests {
         }
         let total: f32 = parts.iter().map(|&r| area(r)).sum();
         assert!((total - area(window)).abs() < 0.01, "{parts:?} do not tile");
+        // 拖动区不能伸进网格：按在网格上的左键是选区和鼠标上报，不能拖走窗口。
+        for &d in &c.drag {
+            assert_eq!(overlap(d, c.grid), 0.0, "drag {d:?} overlaps the grid");
+        }
+        // 红绿灯不压在 tab 上。
+        if let Some(b) = i.buttons {
+            let tabs = tab_rows(c, i.placement);
+            assert_eq!(overlap(b, tabs), 0.0, "{b:?} overlaps tabs {tabs:?}");
+        }
+    }
+
+    /// 放 tab 的区域：上方布局是 tab 栏里 `reserve_x` 往右的部分，左右布局是侧栏头部以下。
+    fn tab_rows(c: &Chrome, placement: TabPlacement) -> Rect {
+        let s = c.tab_strip;
+        match placement {
+            TabPlacement::Top => Rect::new(c.reserve_x, s.y, (s.w - c.reserve_x).max(0.0), s.h),
+            TabPlacement::Left | TabPlacement::Right => Rect::new(
+                s.x,
+                s.y + c.strip_height,
+                s.w,
+                (s.h - c.strip_height).max(0.0),
+            ),
+        }
     }
 
     #[test]
@@ -325,6 +357,34 @@ mod tests {
                 assert_tiles(&layout(&i), &i);
             }
         }
+    }
+
+    #[test]
+    fn non_finite_inputs_fall_back_to_defaults() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let i = ChromeInput {
+                sidebar_width: bad,
+                titlebar_height: bad,
+                buttons: Some(Rect::new(bad, 9.0, 60.0, 14.0)),
+                ..input(TabPlacement::Left)
+            };
+            let c = layout(&i);
+            assert_eq!(c.tab_strip.w, DEFAULT_SIDEBAR, "{bad}");
+            assert_eq!(c.strip_height, FALLBACK_STRIP, "{bad}");
+            assert_eq!(c.reserve_x, 0.0, "{bad}");
+            let i = ChromeInput { buttons: None, ..i };
+            assert_tiles(&c, &i);
+        }
+    }
+
+    #[test]
+    fn reserve_is_never_negative() {
+        // 按钮矩形在内容视图左边外面（理论上不会，但平台给什么都要接得住）
+        let c = layout(&ChromeInput {
+            buttons: Some(Rect::new(-100.0, 9.0, 20.0, 14.0)),
+            ..input(TabPlacement::Top)
+        });
+        assert_eq!(c.reserve_x, 0.0);
     }
 
     #[test]

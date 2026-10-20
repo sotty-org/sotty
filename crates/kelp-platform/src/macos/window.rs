@@ -10,7 +10,8 @@ use std::ptr::NonNull;
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSApplication, NSColor, NSEventType, NSView, NSWindow, NSWindowButton, NSWindowStyleMask,
+    NSApplication, NSColor, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowButton,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSRect, NSString, NSUserDefaults};
 
@@ -62,11 +63,9 @@ pub unsafe fn titlebar_metrics(ns_view: NonNull<c_void>) -> Option<TitlebarMetri
     // SAFETY: 调用方保证。
     let view = unsafe { view_ref(ns_view) };
     let window = view.window()?;
-    if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
-        return Some(TitlebarMetrics::default());
-    }
     // contentLayoutRect 是窗口里不被标题栏挡住的部分（窗口坐标），换到视图里，它的顶边
-    // 就是标题栏盖住的高度。标准标题栏时两者重合，高度为 0。
+    // 就是标题栏盖住的高度。标准标题栏时两者重合，高度为 0。全屏时也照样读，不直接当 0：
+    // 用户开了"全屏时始终显示菜单栏"时，标题栏可能一直压在内容上（设计文档 §2.5）。
     let layout = top_left(
         view,
         view.convertRect_fromView(window.contentLayoutRect(), None),
@@ -82,7 +81,8 @@ pub unsafe fn titlebar_metrics(ns_view: NonNull<c_void>) -> Option<TitlebarMetri
         let Some(button) = window.standardWindowButton(kind) else {
             continue;
         };
-        if button.isHidden() {
+        // 全屏时按钮挪到系统另建的标题栏窗口里，坐标换不到我们的视图上，不算。
+        if button.isHidden() || button.window().as_deref() != Some(&*window) {
             continue;
         }
         let r = top_left(view, button.convertRect_toView(button.bounds(), Some(view)));
@@ -97,7 +97,10 @@ pub unsafe fn titlebar_metrics(ns_view: NonNull<c_void>) -> Option<TitlebarMetri
 /// 这时 `NSApp.currentEvent` 就是这次按下）。
 ///
 /// 先看 clickCount：双击按系统设置执行缩放、最小化或者不动作；否则开始拖动窗口。
-/// 当前事件不是左键按下、或者窗口在全屏时什么也不做。
+/// 当前事件不是这个窗口的左键按下、带了 Ctrl（macOS 上 Ctrl+点击等于右键）、或者窗口在全屏时
+/// 什么也不做。
+///
+/// 开始拖动后，这次按下对应的 mouseUp 可能被拖动吃掉、不会送到视图，调用方不能等它来清状态。
 ///
 /// # Safety
 ///
@@ -118,7 +121,12 @@ pub unsafe fn titlebar_mouse_down(ns_view: NonNull<c_void>) {
     let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else {
         return;
     };
-    if event.r#type() != NSEventType::LeftMouseDown {
+    if event.r#type() != NSEventType::LeftMouseDown
+        || event.window(mtm).as_deref() != Some(&*window)
+        || event
+            .modifierFlags()
+            .contains(NSEventModifierFlags::Control)
+    {
         return;
     }
     if event.clickCount() == 2 {

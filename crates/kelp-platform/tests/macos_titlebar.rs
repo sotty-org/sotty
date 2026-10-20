@@ -18,13 +18,30 @@ mod macos {
     use std::ffi::c_void;
     use std::ptr::NonNull;
 
+    use kelp_platform::TitlebarMetrics;
     use objc2::rc::Retained;
-    use objc2::{MainThreadMarker, MainThreadOnly};
+    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSView, NSWindow,
-        NSWindowStyleMask, NSWindowTitleVisibility,
+        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSResponder, NSView,
+        NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
     };
-    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
+
+    define_class!(
+        // SAFETY: NSView 没有子类化要求；FlippedView 不实现 Drop。
+        #[unsafe(super(NSView, NSResponder, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "KelpTestFlippedView"]
+        /// 和 winit 的视图一样 isFlipped 为 true，生产环境走的是这个分支。
+        struct FlippedView;
+
+        impl FlippedView {
+            #[unsafe(method(isFlipped))]
+            fn is_flipped(&self) -> bool {
+                true
+            }
+        }
+    );
 
     /// 和 kelp-app 一样的窗口：winit 的透明标题栏加铺满内容。`fullsize` 为 false 时是标准标题栏。
     fn hidden_window(mtm: MainThreadMarker, fullsize: bool) -> Retained<NSWindow> {
@@ -106,6 +123,36 @@ mod macos {
         window.close();
     }
 
+    fn metrics(window: &NSWindow) -> TitlebarMetrics {
+        let view = content(window);
+        // SAFETY: view 活着，由 window 持有。
+        unsafe { kelp_platform::titlebar_metrics(view_ptr(&view)) }.expect("metrics")
+    }
+
+    /// 内容视图换成翻转的视图（原点在左上角），读到的几何要和不翻转时一样。
+    fn check_flipped(mtm: MainThreadMarker) {
+        let plain = hidden_window(mtm, true);
+        let expected = metrics(&plain);
+
+        let window = hidden_window(mtm, true);
+        let frame = content(&window).frame();
+        // SAFETY: initWithFrame: 是 NSView 的指定初始化方法。
+        let flipped: Retained<FlippedView> =
+            unsafe { msg_send![FlippedView::alloc(mtm), initWithFrame: frame] };
+        window.setContentView(Some(&flipped));
+        let view = content(&window);
+        assert!(view.isFlipped());
+        assert!(std::ptr::eq(&*view, &**flipped));
+
+        let m = metrics(&window);
+        assert_eq!(m, expected, "flipped view must match the unflipped one");
+        assert!(m.height > 0.0 && m.buttons.is_some(), "{m:?}");
+
+        assert!(!window.isVisible() && !plain.isVisible());
+        window.close();
+        plain.close();
+    }
+
     fn check_standard(mtm: MainThreadMarker) {
         let window = hidden_window(mtm, false);
         let view = content(&window);
@@ -125,6 +172,7 @@ mod macos {
         app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
 
         check_fullsize(mtm);
+        check_flipped(mtm);
         check_standard(mtm);
         println!("macos_titlebar: ok");
     }
