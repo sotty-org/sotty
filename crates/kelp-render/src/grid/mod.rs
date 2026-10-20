@@ -37,6 +37,9 @@ const _: () = assert!(std::mem::size_of::<CellInstance>() == 20);
 
 pub(crate) const ABS_SLOT: u16 = u16::MAX;
 
+/// kitty 的 Unicode placeholder 码点（后面跟的组合附加符号编码行列号）
+const PLACEHOLDER: char = '\u{10EEEE}';
+
 const fn kind_page(kind: u16, page: u16) -> u16 {
     kind | page << 8
 }
@@ -553,14 +556,15 @@ impl PaneView {
                 solid(x, y, cw, ch, bg)
             };
 
-            // kitty 的 Unicode placeholder 格子由图片覆盖，只画背景
+            // kitty 的 Unicode placeholder 格子由图片覆盖，只画背景。内核没设标志时按码点兜底
             let skip = cell.flags.intersects(
                 CellFlags::WIDE_SPACER
                     | CellFlags::LEADING_WIDE_SPACER
                     | CellFlags::HIDDEN
                     | CellFlags::IMAGE_PLACEHOLDER,
             ) || (cell.ch == ' ' && cell.extra == 0)
-                || cell.ch == '\0';
+                || cell.ch == '\0'
+                || cell.ch == PLACEHOLDER;
             self.instances[FG * n + i] = if skip {
                 CellInstance::default()
             } else {

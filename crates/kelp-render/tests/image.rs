@@ -378,9 +378,19 @@ fn placeholder_cells_draw_background_but_no_glyph() {
             bg: Color::rgb(GREEN_BG),
             ..Cell::BLANK
         };
+        // 复查：内核没设标志时，U+10EEEE 本身也不画（以前画成缺字方框）
+        snap.rows[2].cells[c] = Cell {
+            ch: '\u{10EEEE}',
+            bg: Color::rgb(GREEN_BG),
+            ..Cell::BLANK
+        };
     }
     let shot = draw(&mut r, &mut PaneView::default(), &mut snap);
     for c in 0..4 {
+        assert!(
+            shot.cell(2, c).iter().all(|p| *p == rgb(GREEN_BG)),
+            "U+10EEEE 格子 {c} 画了字形"
+        );
         assert!(
             shot.cell(0, c).iter().all(|p| *p == rgb(GREEN_BG)),
             "placeholder 格子 {c} 画了字形"

@@ -359,7 +359,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
   - 采样器是三线性的，缩小时自动选 mip 级，截图缩小时不会出现摩尔纹。
 - **叠放**：每个 pane 按这个顺序画：BelowBackground 图片 → 背景 → BelowText 图片 → 下划线 / 字形 / 删除线 → AboveText 图片 → 光标浮层。默认背景色的格子没有背景实例，所以 BelowBackground 图片在这些格子里可见。同一层按快照的顺序画（内核已按 z 排好）。
 - **每帧重算**：图片实例每帧根据 `snap.images` 重新计算，一张图一次 draw。摆放很少，不需要做增量。
-- **placeholder**：带 `CellFlags::IMAGE_PLACEHOLDER` 的格子不画字形，背景照常画。
+- **placeholder**：带 `CellFlags::IMAGE_PLACEHOLDER` 的格子不画字形，背景照常画。内核没设标志时，字符是 U+10EEEE 的格子也不画字形（兜底，否则画成缺字方框）。
 - **测试**：离屏 golden 测试在 `tests/image.rs`。
   - 覆盖：三种格式、三层遮挡、同层顺序、`src` / 偏移 / 像素尺寸、滚动和部分滚出视口、placeholder、TTL 淘汰后重新出现、显存上限、mip 过滤、坏 PNG。
   - 审查 #1–#4 的回归测试：超过纹理上限、显示尺寸和预算、重复解码结果、留白裁剪。
