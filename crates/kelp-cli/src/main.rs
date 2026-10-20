@@ -1,0 +1,215 @@
+//! `kelp`：给 agent 的 hook 和脚本用的小命令（设计草案 §6.2）。
+//!
+//! hook 路径上（`kelp agent …`）出任何错都静默、退出码 0：Kelp 没在运行、环境变量缺失、
+//! socket 连不上，都不能影响 agent 本身。设 `KELP_DEBUG=1` 时把原因打到 stderr，方便排查。
+//! 面向人的命令（`kelp session list`）照常报错。
+
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use kelp_ipc::{
+    AgentEvent, AgentReport, Auth, MAX_PAYLOAD_BYTES, METHOD_AGENT_EVENT, METHOD_AGENT_REPORT,
+    METHOD_SESSION_LIST, PROTOCOL_VERSION,
+};
+use serde_json::Value;
+
+/// hook 的 stdin 最多读这么多；读完再裁剪到 [`MAX_PAYLOAD_BYTES`] 以内。
+const MAX_STDIN_BYTES: usize = 8 << 20;
+/// 读 stdin 的期限。hook 的输入一般一次就写完，读不完说明写的一方卡住了，不能等它。
+const STDIN_DEADLINE: Duration = Duration::from_millis(200);
+
+const USAGE: &str = "\
+Usage:
+  kelp agent event --agent <name> --event <hook event>   Forward a hook's stdin JSON to Kelp
+  kelp agent report --state <state> [--kind <kind>] [--session-id <id>] [--msg <text>]
+  kelp session list [--json]                              List Kelp's panes
+  kelp --version
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["agent", "event", rest @ ..] => quiet(agent_event(rest)),
+        ["agent", "report", rest @ ..] => quiet(agent_report(rest)),
+        ["session", "list", rest @ ..] => match session_list(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("kelp: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        ["--version" | "-V"] => {
+            println!("kelp {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        ["--help" | "-h" | "help"] => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprint!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// hook 路径：不管成败都返回 0。
+fn quiet(result: Result<(), String>) -> ExitCode {
+    if let Err(err) = result
+        && std::env::var_os("KELP_DEBUG").is_some_and(|v| v == "1")
+    {
+        eprintln!("kelp: {err}");
+    }
+    ExitCode::SUCCESS
+}
+
+/// 在 `rest` 里找 `--name value`。
+fn flag<'a>(rest: &[&'a str], name: &str) -> Option<&'a str> {
+    rest.windows(2).find(|w| w[0] == name).map(|w| w[1])
+}
+
+/// pane 的身份和 socket 都来自 Kelp 注入的环境变量；不在 Kelp 里运行时就没有。
+fn pane() -> Result<(PathBuf, Auth), String> {
+    let var = |name: &str| {
+        std::env::var(name).map_err(|_| format!("{name} is not set (not running inside Kelp?)"))
+    };
+    Ok((
+        PathBuf::from(var("KELP_SOCKET")?),
+        Auth {
+            pane_id: var("KELP_PANE_ID")?,
+            token: var("KELP_TOKEN")?,
+        },
+    ))
+}
+
+/// hook 进程的父进程就是调用它的 agent（Claude Code、Codex）。
+fn parent_pid() -> Option<u32> {
+    u32::try_from(unsafe { libc::getppid() })
+        .ok()
+        .filter(|&pid| pid > 1)
+}
+
+fn agent_event(rest: &[&str]) -> Result<(), String> {
+    let agent = flag(rest, "--agent").ok_or("--agent is required")?;
+    let event = flag(rest, "--event").ok_or("--event is required")?;
+    // 先读 stdin 再查环境：即使不在 Kelp 里，也要把 hook 写给我们的输入读掉，免得对方写管道时出错。
+    let input = read_stdin(MAX_STDIN_BYTES, STDIN_DEADLINE);
+    let (socket, auth) = pane()?;
+    let mut payload = match serde_json::from_slice::<Value>(&input) {
+        Ok(value) => value,
+        // 读不完整（超过上限、超时）或者不是 JSON：只报事件名，标记裁剪过。
+        Err(_) if input.is_empty() => Value::Null,
+        Err(_) => serde_json::json!({ "kelp_truncated": true }),
+    };
+    kelp_ipc::trim_payload(&mut payload, MAX_PAYLOAD_BYTES);
+    let message = AgentEvent {
+        v: PROTOCOL_VERSION,
+        auth,
+        agent: agent.to_owned(),
+        event: event.to_owned(),
+        agent_pid: parent_pid(),
+        payload,
+    };
+    kelp_ipc::notify(&socket, METHOD_AGENT_EVENT, &message)
+        .map_err(|e| format!("{}: {e}", socket.display()))
+}
+
+fn agent_report(rest: &[&str]) -> Result<(), String> {
+    let state = flag(rest, "--state").ok_or("--state is required")?;
+    let (socket, auth) = pane()?;
+    let message = AgentReport {
+        v: PROTOCOL_VERSION,
+        auth,
+        state: state.to_owned(),
+        kind: flag(rest, "--kind").map(str::to_owned),
+        session_id: flag(rest, "--session-id").map(str::to_owned),
+        agent_pid: parent_pid(),
+        msg: flag(rest, "--msg").map(str::to_owned),
+    };
+    kelp_ipc::notify(&socket, METHOD_AGENT_REPORT, &message)
+        .map_err(|e| format!("{}: {e}", socket.display()))
+}
+
+fn session_list(rest: &[&str]) -> Result<(), String> {
+    // 在 Kelp 里运行时用本实例的 socket；在外面就找最近启动的实例。
+    let socket = match std::env::var_os("KELP_SOCKET") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let dir = kelp_ipc::runtime_dir().map_err(|e| e.to_string())?;
+            kelp_ipc::latest_link(&dir).map_err(|e| e.to_string())?
+        }
+    };
+    let list = kelp_ipc::request(
+        &socket,
+        METHOD_SESSION_LIST,
+        &serde_json::json!({}),
+        Duration::from_secs(2),
+    )
+    .map_err(|e| format!("could not reach Kelp at {}: {e}", socket.display()))?;
+    let mut out = io::stdout().lock();
+    if rest.contains(&"--json") {
+        serde_json::to_writer_pretty(&mut out, &list).map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    for pane in list.as_array().into_iter().flatten() {
+        let marker = if pane["active"] == true { "*" } else { " " };
+        let exited = if pane["exited"] == true {
+            " (exited)"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "{marker} {}  {}  pid {}  {}{exited}",
+            pane["tab_index"].as_u64().map_or(0, |i| i + 1),
+            pane["pane_id"].as_str().unwrap_or("?"),
+            pane["pid"],
+            pane["title"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .unwrap_or("Shell"),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 读 stdin，最多 `limit` 字节，总共最多等 `deadline`。超时或超限就返回已经读到的部分
+/// （调用方会发现它不是完整的 JSON）。
+fn read_stdin(limit: usize, deadline: Duration) -> Vec<u8> {
+    let started = Instant::now();
+    let stdin = io::stdin();
+    let fd = stdin.as_raw_fd();
+    let mut input = stdin.lock();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    while buf.len() < limit {
+        let left = deadline.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if ready <= 0 {
+            break;
+        }
+        match input.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n.min(limit - buf.len())]),
+        }
+    }
+    buf
+}

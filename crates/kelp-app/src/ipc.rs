@@ -1,0 +1,225 @@
+//! app 这一侧的 IPC（设计草案 §6.1）：kelp-ipc 的服务端加上 pane token 校验。
+//!
+//! 服务端的处理函数跑在 IPC 的连接线程上。校验通过的消息经 [`IpcSink`] 交给主线程；
+//! app 里的实现是 EventLoopProxy，测试里换成一个记录下来的假实现。
+
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use kelp_ipc::{AgentEvent, AgentReport, Auth, Request, Server, ServerHandle, SessionInfo};
+use log::debug;
+
+use crate::tabbar::TabStatus;
+
+/// pane_id → token。pane 启动时登记，关闭时删掉；IPC 线程只读。
+#[derive(Clone, Default)]
+pub struct Tokens(Arc<Mutex<HashMap<String, String>>>);
+
+impl Tokens {
+    pub fn insert(&self, pane_id: &str, token: &str) {
+        self.lock().insert(pane_id.to_owned(), token.to_owned());
+    }
+
+    pub fn remove(&self, pane_id: &str) {
+        self.lock().remove(pane_id);
+    }
+
+    /// 上报里的 token 和这个 pane 登记的一致才放行。不认识的 pane 一律拒绝。
+    pub fn authorized(&self, auth: &Auth) -> bool {
+        self.lock()
+            .get(&auth.pane_id)
+            .is_some_and(|token| auth.verify(token))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// 校验通过的消息交给谁。在 IPC 连接线程上调用。
+pub trait IpcSink: Send + Sync + 'static {
+    fn agent_event(&self, event: AgentEvent);
+    fn agent_report(&self, report: AgentReport);
+    /// 主线程汇总的会话列表；主线程没及时回复时返回 None。
+    fn session_list(&self) -> Option<Vec<SessionInfo>>;
+}
+
+/// 在默认运行目录下启动这个实例的 socket。
+pub fn start(tokens: Tokens, sink: impl IpcSink) -> io::Result<ServerHandle> {
+    serve(Server::bind_instance()?, tokens, sink)
+}
+
+/// 同上，目录和 pid 由调用方给（测试用）。
+#[cfg_attr(not(test), expect(dead_code, reason = "测试用"))]
+pub fn start_in(
+    dir: &Path,
+    pid: u32,
+    tokens: Tokens,
+    sink: impl IpcSink,
+) -> io::Result<ServerHandle> {
+    serve(Server::bind_in(dir, pid)?, tokens, sink)
+}
+
+fn serve(server: Server, tokens: Tokens, sink: impl IpcSink) -> io::Result<ServerHandle> {
+    server.spawn(move |incoming| match incoming.request {
+        Request::AgentEvent(event) => {
+            if tokens.authorized(&event.auth) {
+                sink.agent_event(event);
+            } else {
+                // 只记 pane_id，token 不进日志（Auth 的 Debug 也会打码）。
+                debug!("rejected agent.event for pane {}", event.auth.pane_id);
+            }
+            None
+        }
+        Request::AgentReport(report) => {
+            if tokens.authorized(&report.auth) {
+                sink.agent_report(report);
+            } else {
+                debug!("rejected agent.report for pane {}", report.auth.pane_id);
+            }
+            None
+        }
+        // 会话列表只给本机同一个用户（socket 是 0600），不需要 pane token。
+        Request::SessionList => Some(
+            sink.session_list()
+                .ok_or_else(|| "Kelp did not answer in time".to_owned())
+                .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string())),
+        ),
+    })
+}
+
+/// `kelp agent report --state …` 的状态在 tab 上怎么显示（设计草案 §6.4）。
+/// `viewed` 表示这个 tab 现在就在用户眼前（活动 tab 且窗口有焦点）：这时 done 不算未读，不显示。
+pub fn report_status(state: &str, viewed: bool) -> Option<TabStatus> {
+    match state {
+        "working" => Some(TabStatus::Working),
+        "blocked" => Some(TabStatus::Blocked),
+        "done" if !viewed => Some(TabStatus::Done),
+        "error" => Some(TabStatus::Error),
+        // idle、clear、看过的 done、不认识的状态：不显示。
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{self, Sender};
+    use std::time::Duration;
+
+    use kelp_ipc::{METHOD_AGENT_REPORT, METHOD_SESSION_LIST, PROTOCOL_VERSION};
+
+    use super::*;
+
+    struct Recorder {
+        reports: Mutex<Sender<AgentReport>>,
+    }
+
+    impl IpcSink for Recorder {
+        fn agent_event(&self, _event: AgentEvent) {}
+
+        fn agent_report(&self, report: AgentReport) {
+            let _ = self.reports.lock().unwrap().send(report);
+        }
+
+        fn session_list(&self) -> Option<Vec<SessionInfo>> {
+            Some(vec![SessionInfo {
+                pane_id: "pane-1".into(),
+                tab_index: 0,
+                active: true,
+                title: "Shell".into(),
+                cwd: None,
+                pid: 42,
+                exited: false,
+            }])
+        }
+    }
+
+    fn report(pane: &str, token: &str) -> AgentReport {
+        AgentReport {
+            v: PROTOCOL_VERSION,
+            auth: Auth {
+                pane_id: pane.into(),
+                token: token.into(),
+            },
+            state: "working".into(),
+            kind: None,
+            session_id: None,
+            agent_pid: None,
+            msg: None,
+        }
+    }
+
+    #[test]
+    fn tokens_gate_by_pane() {
+        let tokens = Tokens::default();
+        tokens.insert("pane-1", "secret");
+        assert!(tokens.authorized(&report("pane-1", "secret").auth));
+        assert!(!tokens.authorized(&report("pane-1", "wrong").auth));
+        assert!(
+            !tokens.authorized(&report("pane-2", "secret").auth),
+            "unknown pane"
+        );
+        tokens.remove("pane-1");
+        assert!(
+            !tokens.authorized(&report("pane-1", "secret").auth),
+            "closed pane"
+        );
+    }
+
+    /// 真实 socket 上：token 对的上报送到主线程，错的和不认识的 pane 被丢掉；session.list 有回复。
+    #[test]
+    fn reports_over_the_socket_are_checked_against_pane_tokens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tokens = Tokens::default();
+        tokens.insert("pane-1", "secret");
+        let (tx, rx) = mpsc::channel();
+        let handle = start_in(
+            tmp.path(),
+            5001,
+            tokens,
+            Recorder {
+                reports: Mutex::new(tx),
+            },
+        )
+        .unwrap();
+
+        for (pane, token) in [
+            ("pane-1", "wrong"),
+            ("pane-9", "secret"),
+            ("pane-1", "secret"),
+        ] {
+            kelp_ipc::notify(handle.path(), METHOD_AGENT_REPORT, &report(pane, token)).unwrap();
+        }
+        let got = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(got.auth.pane_id, "pane-1");
+        assert!(got.auth.verify("secret"));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "forged reports must be dropped"
+        );
+
+        let list = kelp_ipc::request(
+            handle.path(),
+            METHOD_SESSION_LIST,
+            &serde_json::json!({}),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(list[0]["pane_id"], "pane-1");
+        assert_eq!(list[0]["pid"], 42);
+    }
+
+    #[test]
+    fn report_states_map_to_tab_badges() {
+        assert_eq!(report_status("working", true), Some(TabStatus::Working));
+        assert_eq!(report_status("blocked", false), Some(TabStatus::Blocked));
+        assert_eq!(report_status("error", true), Some(TabStatus::Error));
+        assert_eq!(report_status("done", false), Some(TabStatus::Done));
+        assert_eq!(report_status("done", true), None, "already seen");
+        assert_eq!(report_status("idle", false), None);
+        assert_eq!(report_status("clear", false), None);
+        assert_eq!(report_status("bogus", false), None);
+    }
+}

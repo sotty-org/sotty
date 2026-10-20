@@ -54,7 +54,14 @@ impl Server {
         let _ = fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        with_link_lock(dir, || point_link_at(&link, &path, pid))?;
+        // kelp.sock 只是给 Kelp 外面的 kelp 命令找最新实例用的，更新失败不影响这个实例本身。
+        if let Err(err) = with_link_lock(dir, || point_link_at(&link, &path, pid)) {
+            warn!(
+                "could not point {} at {}: {err}",
+                link.display(),
+                path.display()
+            );
+        }
         Ok(Server {
             listener,
             path,
@@ -351,18 +358,36 @@ struct InstanceLock {
 }
 
 impl InstanceLock {
+    /// 拿到排他锁才返回。两种竞态要处理：
+    /// - 别的实例正持着这把锁做陈旧清理（pid 被复用时会碰上）：短暂重试，等它删完；
+    /// - 锁文件在我们 open 之后、flock 之前被别人删了：手里的 fd 指向一个已经不在路径上的
+    ///   inode，锁了也没用。用 fstat 比对路径上的 inode，不一致就重开再来。
     fn acquire(path: &Path) -> io::Result<InstanceLock> {
-        let file = open_lock_file(path)?;
-        if !try_flock(&file)? {
-            return Err(io::Error::new(
-                ErrorKind::AddrInUse,
-                format!("{} is held by a running instance", path.display()),
-            ));
+        for _ in 0..50 {
+            let file = open_lock_file(path)?;
+            if !try_flock(&file)? {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            if same_inode(&file, path) {
+                return Ok(InstanceLock {
+                    path: path.to_owned(),
+                    _file: file,
+                });
+            }
         }
-        Ok(InstanceLock {
-            path: path.to_owned(),
-            _file: file,
-        })
+        Err(io::Error::new(
+            ErrorKind::AddrInUse,
+            format!("{} is held by a running instance", path.display()),
+        ))
+    }
+}
+
+/// fd 指向的文件还是不是 `path` 上的那个（没被删、没被换）。
+fn same_inode(file: &File, path: &Path) -> bool {
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
     }
 }
 
@@ -392,29 +417,35 @@ fn try_flock(file: &File) -> io::Result<bool> {
     }
 }
 
-/// socket 的主人是不是已经不在了。有锁文件就看锁：拿得到说明主人已经退出（锁随进程释放），
-/// 拿不到说明它还活着，哪怕它忙得暂时接不了连接。没有锁文件（旧版本留下的）才退回去看
-/// connect：只有连接被拒、文件不在才算陈旧。
-fn is_stale(socket: &Path) -> bool {
+/// socket 的主人是不是已经不在了。返回 `Some` 表示陈旧，里面是（有锁文件时）我们拿到的
+/// 那把锁：调用方要持着它完成删除，免得删到一个刚刚拿到锁的新实例头上。
+///
+/// 有锁文件就看锁：拿得到说明主人已经退出（锁随进程释放），拿不到说明它还活着，哪怕它忙得
+/// 暂时接不了连接。没有锁文件（旧版本留下的）才退回去看 connect：只有连接被拒、文件不在才算陈旧。
+fn probe_stale(socket: &Path) -> Option<Option<File>> {
     let lock = lock_path(socket);
     if lock.exists() {
-        return open_lock_file(&lock)
-            .and_then(|f| try_flock(&f))
-            .unwrap_or(false);
+        let file = open_lock_file(&lock).ok()?;
+        return (try_flock(&file).ok()? && same_inode(&file, &lock)).then_some(Some(file));
     }
     match UnixStream::connect(socket) {
-        Ok(_) => false,
+        Ok(_) => None,
         Err(err) => matches!(
             err.kind(),
             ErrorKind::ConnectionRefused | ErrorKind::NotFound
-        ),
+        )
+        .then_some(None),
     }
 }
 
-/// 删掉已经没有进程在听的 `kelp-*.sock`（上次崩溃留下的）。
+fn is_stale(socket: &Path) -> bool {
+    probe_stale(socket).is_some()
+}
+
+/// 删掉已经没有进程在听的 `kelp-*.sock`（上次崩溃留下的），删除时持着它的锁。
 fn remove_stale_sockets(dir: &Path) {
     for path in instance_sockets(dir) {
-        if is_stale(&path) {
+        if let Some(_held) = probe_stale(&path) {
             debug!("removing stale socket {}", path.display());
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(lock_path(&path));
@@ -468,6 +499,39 @@ mod tests {
         assert_eq!(*delays.last().unwrap(), Duration::from_secs(1));
         b.reset();
         assert_eq!(b.next_delay(), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn acquire_waits_for_a_brief_holder_instead_of_failing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("kelp-1.lock");
+        // 模拟别的实例正持着锁做陈旧清理。
+        let holder = open_lock_file(&path).unwrap();
+        assert!(try_flock(&holder).unwrap());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(holder);
+        });
+        let started = Instant::now();
+        let lock = InstanceLock::acquire(&path).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(90));
+        assert!(same_inode(&lock._file, &path));
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn a_lock_file_removed_or_replaced_under_us_is_detected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("kelp-2.lock");
+        let file = open_lock_file(&path).unwrap();
+        assert!(same_inode(&file, &path));
+        fs::remove_file(&path).unwrap();
+        assert!(!same_inode(&file, &path), "deleted");
+        let _replacement = open_lock_file(&path).unwrap();
+        assert!(!same_inode(&file, &path), "replaced by a new file");
+        // acquire 重开之后拿到的是路径上现在那个文件。
+        let lock = InstanceLock::acquire(&path).unwrap();
+        assert!(same_inode(&lock._file, &path));
     }
 
     #[test]

@@ -40,17 +40,15 @@ pub fn is_invisible(c: char) -> bool {
     )
 }
 
-/// 常见的组合附加符号块。叠几十个就能让一行字往上下撑出去（"Zalgo"）。
+/// 组合字符（Unicode General_Category = Mark：Mn、Mc、Me），不止拉丁文的附加符号块，
+/// 希伯来文、泰文、阿拉伯文的标记也算。叠几十个就能让一行字往上下撑出去（"Zalgo"）。
 fn is_combining(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x0300..=0x036F | 0x0483..=0x0489 | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF
-            | 0xFE20..=0xFE2F
-    )
+    unicode_normalization::char::is_combining_mark(c)
 }
 
-/// 每个基字符后面最多保留的组合字符数。
-const MAX_COMBINING: usize = 2;
+/// 每个基字符后面最多保留的组合字符数。缅甸文、藏文的正常音节会连着用到三四个，
+/// 再少就会截坏正常文字。
+const MAX_COMBINING: usize = 4;
 
 /// 去掉看不见的字符、限制组合字符叠加，最多保留 `max_chars` 个字符，超出时末尾加 "…"。
 pub fn clean(text: &str, max_chars: usize) -> String {
@@ -82,17 +80,37 @@ pub fn clean(text: &str, max_chars: usize) -> String {
 /// 把 host 换成给人看的形式：非 ASCII 的标签转成 punycode（`xn--…`），这样同形字仿冒
 /// （比如西里尔字母的 а 冒充拉丁字母 a）一眼就能看出来。
 pub fn display_host(host: &str) -> String {
-    host.split('.')
+    // 先按 DNS 的限制截断（整个 host 253 字节、每个标签 63 个字符），再编码：punycode 是
+    // O(n²) 的，百万字符的恶意链接直接编码会让主线程卡好几秒。
+    let mut end = host.len().min(MAX_HOST_BYTES);
+    while !host.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = end < host.len();
+    let shown = host[..end]
+        .split('.')
         .map(|label| {
-            if label.is_ascii() {
-                label.to_ascii_lowercase()
-            } else {
-                punycode(&label.to_lowercase())
-                    .map_or_else(|| clean(label, 63), |p| format!("xn--{p}"))
-            }
+            let label: String = label.chars().take(MAX_LABEL_CHARS).collect();
+            display_label(&label)
         })
         .collect::<Vec<_>>()
-        .join(".")
+        .join(".");
+    if truncated {
+        format!("{shown}…")
+    } else {
+        shown
+    }
+}
+
+const MAX_HOST_BYTES: usize = 253;
+const MAX_LABEL_CHARS: usize = 63;
+
+fn display_label(label: &str) -> String {
+    if label.is_ascii() {
+        return label.to_ascii_lowercase();
+    }
+    punycode(&label.to_lowercase())
+        .map_or_else(|| clean(label, MAX_LABEL_CHARS), |p| format!("xn--{p}"))
 }
 
 /// RFC 3492 punycode 编码（只用于显示，不做 IDNA 的规范化和映射）。
@@ -181,7 +199,17 @@ mod tests {
     #[test]
     fn combining_marks_are_capped_per_base_character() {
         let zalgo = format!("a{}b", "\u{0301}".repeat(50));
-        assert_eq!(clean(&zalgo, 100), "a\u{0301}\u{0301}b");
+        assert_eq!(
+            clean(&zalgo, 100),
+            format!("a{}b", "\u{0301}".repeat(MAX_COMBINING))
+        );
+        // 附加符号块以外的标记也受限：希伯来文点符号、泰文元音符号。
+        let hebrew = format!("\u{05D0}{}", "\u{05B8}".repeat(30));
+        assert_eq!(clean(&hebrew, 100).chars().count(), 1 + MAX_COMBINING);
+        let thai = format!("\u{0E01}{}", "\u{0E34}".repeat(30));
+        assert_eq!(clean(&thai, 100).chars().count(), 1 + MAX_COMBINING);
+        // 缅甸文的正常音节不被截坏：မြန်မာ。
+        assert_eq!(clean("မြန်မာ", 100), "မြန်မာ");
         // 正常的单个附加符号不受影响。
         assert_eq!(clean("e\u{0301}", 100), "e\u{0301}");
     }
@@ -202,5 +230,19 @@ mod tests {
         // 西里尔字母 а（U+0430）冒充拉丁字母 a。
         assert_eq!(display_host("\u{0430}pple.com"), "xn--pple-43d.com");
         assert_eq!(display_host("github.com"), "github.com");
+    }
+
+    #[test]
+    fn huge_hosts_are_cut_to_dns_limits_before_encoding() {
+        let huge = "ü".repeat(1_000_000);
+        let started = std::time::Instant::now();
+        let shown = display_host(&huge);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(shown.starts_with("xn--") && shown.ends_with('…'), "{shown}");
+        assert!(shown.len() < 400, "{}", shown.len());
     }
 }

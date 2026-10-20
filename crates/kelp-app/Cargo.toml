@@ -10,12 +10,18 @@ arboard = "3.7.0"
 env_logger = "0.11.11"
 getrandom = "0.3.4"
 kelp-core = { path = "../kelp-core" }
+kelp-ipc = { path = "../kelp-ipc" }
 kelp-platform = { path = "../kelp-platform" }
 kelp-render = { path = "../kelp-render" }
 kelp-term = { path = "../kelp-term" }
+serde_json = "1.0.154"
+unicode-normalization = "0.1.25"
 log = "0.4.34"
 pollster = "1.0.1"
 winit = "0.30.13"
+
+[dev-dependencies]
+tempfile = "3.23.0"
 
 [features]
 # 联调期的临时内核，不进产品构建。
