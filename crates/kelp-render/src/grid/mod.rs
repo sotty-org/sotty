@@ -2,8 +2,8 @@
 
 use bytemuck::{Pod, Zeroable};
 use kelp_core::{
-    Cell, CellFlags, Color, ColorKind, CursorShape, CursorSnapshot, Palette, RenderSnapshot, Rgb,
-    Row, SelectionSpan, UnderlineStyle,
+    Cell, CellFlags, Color, ColorKind, CursorShape, CursorSnapshot, HyperlinkId, Palette,
+    RenderSnapshot, Rgb, Row, SelectionSpan, UnderlineStyle,
 };
 
 use crate::font::{CellMetrics, FontBackend, GlyphKind, Style};
@@ -156,6 +156,9 @@ pub struct PaneView {
     deco_new: Vec<[bool; 2]>,
     cursor: Option<CursorState>,
     selection: Option<SelectionSpan>,
+    /// app 设置的悬停超链接，和上次画出来的那个
+    hovered: Option<HyperlinkId>,
+    hovered_drawn: Option<HyperlinkId>,
     upload_all: bool,
 }
 
@@ -188,6 +191,12 @@ impl PaneView {
         self.deco_gpu = vec![[false; 2]; rows];
         self.deco_new = vec![[false; 2]; rows];
         self.upload_all = true;
+    }
+
+    /// 鼠标悬停的超链接（app 用 `TerminalCore::hit_test` 查到的 id）。同一个链接的所有格子画下划线，
+    /// 下一帧只重建新旧链接所在的行。
+    pub fn set_hovered_link(&mut self, link: Option<HyperlinkId>) {
+        self.hovered = link;
     }
 
     /// 吸收快照的变化，重建脏行的实例。调用方随后要 `snap.damage.clear()`。
@@ -235,6 +244,19 @@ impl PaneView {
                 mark(&mut self.dirty, r);
             }
             self.selection = snap.selection;
+        }
+        if self.hovered != self.hovered_drawn {
+            let ids = [self.hovered, self.hovered_drawn];
+            for (r, row) in snap.rows.iter().enumerate() {
+                if row
+                    .extras
+                    .iter()
+                    .any(|e| e.hyperlink.is_some() && ids.contains(&e.hyperlink))
+                {
+                    mark(&mut self.dirty, r);
+                }
+            }
+            self.hovered_drawn = self.hovered;
         }
         if ctx.glyphs_ready {
             for (d, p) in self.dirty.iter_mut().zip(&self.pending) {
@@ -361,26 +383,29 @@ impl PaneView {
             };
 
             // 第一版所有下划线样式都画成单线，样式化的 sprite 见 §5.7
+            let extra = row.extra(cell);
+            let hovered =
+                self.hovered.is_some() && extra.is_some_and(|e| e.hyperlink == self.hovered);
             let underline = cell.flags.underline();
-            self.instances[UNDER * n + i] =
-                if underline == UnderlineStyle::None || cell.flags.contains(CellFlags::HIDDEN) {
-                    CellInstance::default()
-                } else {
-                    deco[0] = true;
-                    let color = row
-                        .extra(cell)
-                        .map(|e| e.underline_color)
-                        .filter(|c| !c.is_default())
-                        .map(|c| theme.color(c, fg))
-                        .unwrap_or(fg);
-                    solid(
-                        x,
-                        y + m.underline_pos as f32,
-                        cw,
-                        m.underline_thickness as f32,
-                        color,
-                    )
-                };
+            self.instances[UNDER * n + i] = if (underline == UnderlineStyle::None && !hovered)
+                || cell.flags.contains(CellFlags::HIDDEN)
+            {
+                CellInstance::default()
+            } else {
+                deco[0] = true;
+                let color = extra
+                    .map(|e| e.underline_color)
+                    .filter(|c| !c.is_default())
+                    .map(|c| theme.color(c, fg))
+                    .unwrap_or(fg);
+                solid(
+                    x,
+                    y + m.underline_pos as f32,
+                    cw,
+                    m.underline_thickness as f32,
+                    color,
+                )
+            };
             self.instances[OVER * n + i] = if cell.flags.contains(CellFlags::STRIKE)
                 && !cell.flags.contains(CellFlags::HIDDEN)
             {
