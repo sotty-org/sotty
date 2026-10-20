@@ -18,6 +18,7 @@ use log::{debug, info, warn};
 use serde_json::Value;
 
 use crate::MAX_MESSAGE_BYTES;
+use crate::deadline::until_deadline;
 use crate::path::{instance_socket, latest_link, runtime_dir};
 use crate::protocol::{Incoming, decode, encode_response};
 
@@ -279,55 +280,6 @@ impl Write for DeadlineWriter {
     }
 }
 
-/// 设好超时后做一次读或写。超时可能比截止时间早一点醒（Linux 的 SO_RCVTIMEO、SO_SNDTIMEO
-/// 按 jiffies 计，会早不到一个 tick）：没到截止时间就重设超时再做，到了由 set_timeout 报
-/// TimedOut。
-fn until_deadline<T>(
-    stream: &UnixStream,
-    deadline: Instant,
-    set: fn(&UnixStream, Option<Duration>) -> io::Result<()>,
-    mut op: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
-    loop {
-        set_timeout(stream, deadline, set)?;
-        match op() {
-            Err(err) if is_timeout(&err) && Instant::now() < deadline => continue,
-            result => return result,
-        }
-    }
-}
-
-/// 读写超时：macOS、Linux 上是 WouldBlock（EAGAIN），Windows 上是 TimedOut。
-fn is_timeout(err: &io::Error) -> bool {
-    matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-}
-
-fn set_timeout(
-    stream: &UnixStream,
-    deadline: Instant,
-    set: fn(&UnixStream, Option<Duration>) -> io::Result<()>,
-) -> io::Result<()> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(io::Error::new(
-            ErrorKind::TimedOut,
-            "ipc connection deadline passed",
-        ));
-    }
-    // SO_RCVTIMEO 是 timeval，std 把不足 1 µs 的部分舍掉：向上取整到微秒，超时就不会比
-    // 截止时间早。
-    let left = Duration::from_micros(
-        left.as_nanos()
-            .div_ceil(1000)
-            .try_into()
-            .unwrap_or(u64::MAX),
-    );
-    // macOS 上对端已经关闭的 socket 调 setsockopt 会返回 EINVAL，缓冲区里的数据照样能读完，
-    // 所以这里的错误不能让连接作废。
-    let _ = set(stream, Some(left));
-    Ok(())
-}
-
 /// 计数信号量，限制同时处理的连接数。
 struct Slots {
     used: Mutex<usize>,
@@ -554,6 +506,7 @@ fn point_link_at(link: &Path, target: &Path, pid: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deadline::is_timeout;
 
     /// 复查要求：读超时比截止时间早醒（Linux 按 jiffies 计）时不能提前切断连接。这里的
     /// 读超时每次最多 20 ms，远早于 300 ms 的截止时间：读要一直等到截止时间才以超时结束。
