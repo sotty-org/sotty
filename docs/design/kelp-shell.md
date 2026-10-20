@@ -390,6 +390,12 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 用空的配置目录启动，不碰真实配置：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -p kelp-app`。按 ⌘,：默认文本编辑器打开一份新文件，每项都注释掉；去掉 `[font]` 和 `size = 13` 前面的 `# `，改成 16 保存，字号马上变大。
    - 文件已经存在时按 ⌘,：打开的是原来的文件，内容不变。
 17. 双击间隔：系统设置 → 鼠标（或触控板）里把"连按速度"调到最慢，重启 Kelp，在一个单词上慢慢点两下，应该选中整个单词；调回默认后，同样慢的两下只是单击。
+18. 打包好的 app（§11）：跑 `scripts/package-macos.sh`，在 Finder 里双击 `target/release/bundle/Kelp.app`。
+   - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是占位图标（深色圆角方块加绿色的 `>_`）；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；
+   - `ls Kelp.app/Contents/MacOS` 里有 `kelp-app` 和 `kelp` 两个文件，`Kelp.app/Contents/MacOS/kelp --help` 打印用法；
+   - 在 Kelp 里跑 `locale`，`LC_CTYPE` 是 UTF-8；`echo $TERM_PROGRAM` 是 Kelp；
+   - 在 Kelp 里跑 `"/path/to/Kelp.app/Contents/MacOS/kelp" session list`，能列出这个 Kelp 的 pane；
+   - 按 ⌘Q 正常退出；再次双击能启动。
 
 ## 8. 主题系统
 
@@ -843,3 +849,19 @@ pub enum Place {
 | 右键菜单内容 | 单元测试 | 给定 `CommandContext`，生成的 `MenuItemSpec` 列表（有链接时多出 Open link） |
 | 变灰项吃掉按键 | `kelp-platform/tests/macos_menu.rs` 扩展（已有的进程内测试：合成 NSEvent 交给自己的 app，不碰系统事件、不开窗口） | 把 §10.3 的实测变成回归测试：validate 返回 NO 的 Cmd+C 项，`performKeyEquivalent` 返回 YES 并且不触发回调；validate 返回 YES 时触发。系统行为一旦变化，§10.3 的结论要重看 |
 | 组字时的 Cmd 快捷键 | 手动验证（加到 §7） | 拼音组字时按 Cmd+T、Cmd+1、Cmd+V：命令执行，组字被丢掉，候选窗消失，没有字落进新 tab |
+
+## 11. 打包（`scripts/package-macos.sh`）
+
+`scripts/package-macos.sh [输出目录]` 生成 `target/release/bundle/Kelp.app`。只打本机架构，只做 ad-hoc 签名，不公证。
+
+- 内容：
+  - `Contents/MacOS/kelp-app`（`CFBundleExecutable`）和 `Contents/MacOS/kelp`。v1 不做 hook 安装器，用户自己配的 agent hook 调 `kelp`，要能在 app 里找到它；两个名字大小写不同，不会在大小写不敏感的文件系统上撞；
+  - `Contents/Info.plist`：脚本里生成，版本号取 kelp-app 的 Cargo 版本，`plutil -lint` 检查；
+  - `Contents/Resources/Kelp.icns`：占位图标，深色圆角方块上一个绿色的 `>_`，不用 sparkles。`scripts/make-icon.py` 现画 1024 的 PNG（只用 Python 标准库），`sips` 缩成各个尺寸，`iconutil` 合成。仓库里不放图片；
+  - `Contents/Resources/THIRD_PARTY_LICENSES.html`：`scripts/third-party-licenses.sh` 生成，包括 cargo-about 收集的依赖和登记过的 vendor、移植代码。
+- 签名：
+  - 【实测】链接器只给可执行文件签了 ad-hoc 名，不包括 Info.plist 和资源，`codesign -v Kelp.app` 报 "code has no resources but signature indicates they must be present"，标识是每次构建都变的 `kelp_app-<hash>`；
+  - 所以脚本最后用 `codesign --sign -` 重签整个包，标识变成 bundle id，`codesign --verify --strict` 通过。不用证书，不是 Developer ID 签名。
+- `CFBundleIdentifier` 是 `com.hjdmlabs.kelp`。最低支持 macOS 14.0（用户定的）：脚本编译时设 `MACOSX_DEPLOYMENT_TARGET=14.0`，Info.plist 的 `LSMinimumSystemVersion` 用同一个值。日常构建不设，用 rustc 的默认值。【实测】cargo 不把这个环境变量算进是否重编的判断，所以脚本先 `cargo clean --release -p kelp-app -p kelp-cli`，让这两个 crate 重新链接（依赖不重编，约 14 秒），`vtool -show-build` 看两个二进制都是 `minos 14.0`。【限制】只在 macOS 27 上实测过，14 到 26 没有跑过。
+- LANG：从 Finder 启动时没有 LANG，pane.rs 给子进程设 `en_US.UTF-8`（只要编码是 UTF-8，中文显示就没问题）。按系统语言拼 locale 的事 v1 不做（和 kelp-aa 对过）。
+- 没做的：universal 二进制、Developer ID 签名和公证、dmg、Sparkle 之类的更新。
