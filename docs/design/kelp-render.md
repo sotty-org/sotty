@@ -239,7 +239,9 @@ enum Slot {
 ```
 
 - ASCII × 4 种样式用数组直接命中（原型做法）。其余用 FxHashMap。
-- 启动和 scale 变化时，**同步预热** ASCII × 4 种样式。【现状：还没实现】代码里没有预热，冷字形都走每帧 1 ms 的同步预算，超出的交给 worker，所以启动和换 scale 后的第一帧可能有字没画上。【实测】2026-10-20，release，负载 12：Menlo 13pt 一种样式 95 个 ASCII 字形选字加光栅化 0.75–1.2 ms，4 种样式约 4 ms（1x、2x 差不多）。【实测】原型首帧 376 个字形，加上首次建回退表约 25 ms；CoreText 下的数字要重测。
+- 启动和换字体、换 scale 时（`Renderer::new`、`reload_fonts`），**同步预热**可打印 ASCII（`!`–`~`，94 个）× 4 种样式（`Glyphs::warm_ascii`），不占帧预算，结果在下一帧上传。不预热的话 1 ms 的同步预算对 ASCII 也生效，第一帧可能整屏的字都没画上（复查员实测）。非 ASCII 不预热，仍走预算和 worker：一屏中日文同步画要上百毫秒。
+  - 【实测】2026-10-20，release，负载 12，Menlo 12pt，3 次：启动时（2x，含字体第一次使用）6.9–9.2 ms，换到 1x 时 2.9–4.3 ms。另测过只选字加光栅化（不进图集）：Menlo 13pt 一种样式 0.75–1.2 ms。
+  - 测试 `tests/scale.rs` 的 `ascii_is_ready_on_the_first_frame_after_startup_and_scale_change`：同步预算设成 0，启动和换 scale 以后的第一帧 4 种样式的 ASCII 都没有 Pending。去掉任一处预热或只预热一种样式，测试都失败。【实测】原型首帧 376 个字形，加上首次建回退表约 25 ms；CoreText 下的数字要重测。
 
 ### 4.2 流程：同步预算 + 异步溢出
 
@@ -494,7 +496,7 @@ pub enum FrameOutcome {
   - `Renderer::resize` 之后 300 ms 内打开 `presentsWithTransaction`：wgpu 每次取 drawable 都会读这个标志，打开时等命令缓冲被调度后在当前线程同步 present，新帧和窗口尺寸变化落在同一个事务里。停止改尺寸 300 ms 后的下一帧切回异步，平时不在主线程上等。
   - 同步 present 只有在 app 收到 `Resized` 时当场画一帧才完全生效（Ghostty 的 display 回调就是这样）；app 现在要等到 about_to_wait 才画，这一步归 kelp-app。
   - 自动测试只能检查 layer 的设置（不开窗口，直接建一个 CAMetalLayer）；效果要用户在真实窗口里拖动确认，步骤见 §8.2 C。
-- ScaleFactorChanged：重算度量（字号像素 = pt × scale）→ 清空图集和缓存 → 返回新的 (cols, rows)。同步预热 ASCII 是原型的做法，现在还没实现（见 §4）。
+- ScaleFactorChanged：重算度量（字号像素 = pt × scale）→ 清空图集和缓存 → 同步预热 ASCII（见 §4）→ 返回新的 (cols, rows)。
 - GPU 错误和设备丢失（`gpu/mod.rs`）：
   - wgpu 30.0.1 在没有装错误处理器时，遇到未捕获的错误直接 `panic!("wgpu error: …")`【事实，读源码】：渲染端一个会触发校验错误的 bug 就会让整个终端崩溃，所有 tab 的会话一起丢。
   - `GpuContext::new` 装上自己的处理器，行为由 `GpuErrorPolicy` 决定，默认跟构建走：
@@ -761,7 +763,7 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
    4. 用 Cmd+Shift+5 录制目标屏（60 fps）。录屏只留在本机，不进 git。
    5. 拖标题栏把窗口移到另一块屏，中途停一下让它越过一半；松手后拖回来。来回各 3 次。
    6. 再各做一次：快速甩过去；另开终端跑 `cargo build` 让机器忙起来；开十几个 tab、scrollback 很大。
-   7. 用 QuickTime 逐帧看日志时间点前后，有没有一帧内容放大一倍或缩在左上角四分之一，有的话记下方向和持续几帧。预期没有错位。【推断】第一帧可能有字（包括 ASCII）还没画上，下一帧补齐：换 scale 时字形缓存整个重建、没有预热，每帧 1 ms 的同步预算对 ASCII 也生效。复查员实测（负载约 20）2x 换到 1x，3 次里有 1 次第一帧 24 行的字形全部没画上。
+   7. 用 QuickTime 逐帧看日志时间点前后，有没有一帧内容放大一倍或缩在左上角四分之一，有的话记下方向和持续几帧。预期没有错位。【推断】第一帧里非 ASCII 的字可能还没画上，下一帧补齐；ASCII 在换 scale 时已经同步预热（§4）。预热之前复查员实测过（负载约 20）：2x 换到 1x，3 次里有 1 次第一帧 24 行的字形全部没画上，ASCII 也一样。
 
    如果确认会错位，备选修法（先不做）：
    - 自己 KVO 监听这个 layer 的 contentsScale，一变就先把 gravity 切回 resize，下次 configure 之后再恢复 topLeft；
