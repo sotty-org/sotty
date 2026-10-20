@@ -190,13 +190,31 @@ impl Pane {
         &self.snapshot
     }
 
-    /// `now` 时的 agent 状态，文字字段已经清理过。detail、name、session_id 都来自终端里的
-    /// 程序（OSC 7501、会话文件、hook），要显示它们的地方一律从这里取，不直接读 `agent`。
+    /// `now` 时的 agent 状态，文字字段已经清理过。detail、name、session_id、出错原因、
+    /// 别的 CLI 报的 app 名都来自终端里的程序（OSC 7501、会话文件、hook），要显示文字的地方
+    /// 一律从这里取，不直接读 `agent`。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "tab 的 tooltip、会话面板显示文字时调用")
+    )]
     pub fn agent_status(&self, now: std::time::Instant) -> Option<kelp_agents::Status> {
         use crate::sanitize::detail_for_display;
+        use kelp_agents::{AgentKind, AgentState};
         let mut status = self.agent.status(now)?;
-        for text in [&mut status.detail, &mut status.name, &mut status.session_id] {
+        let reason = match &mut status.state {
+            AgentState::Error(reason) => Some(reason),
+            _ => None,
+        };
+        for text in [&mut status.detail, &mut status.name, &mut status.session_id]
+            .into_iter()
+            .chain(reason)
+        {
             *text = text.as_deref().and_then(detail_for_display);
+        }
+        if let Some(AgentKind::Other(app)) = &status.agent {
+            status.agent = Some(AgentKind::Other(
+                detail_for_display(app).unwrap_or_default(),
+            ));
         }
         Some(status)
     }
@@ -216,6 +234,11 @@ impl Pane {
         true
     }
 
+    /// 前台的 agent 带着绕过权限确认的参数（tab 上的标记）。
+    pub fn bypass(&self) -> bool {
+        self.agent.bypass()
+    }
+
     /// 不来新事件、只是时间往前走，这个 pane 也需要处理的最早时刻：融合窗口结束
     /// （tab 图标会变），或者被推迟的探测可以补上了。
     pub fn agent_wake(&self, now: std::time::Instant) -> Option<std::time::Instant> {
@@ -228,11 +251,12 @@ impl Pane {
             .min()
     }
 
-    /// tab 上的状态图标。idle 不显示；done 被看过以后不再显示。
+    /// tab 上的状态图标。idle 不显示；done 被看过以后不再显示。只用状态本身、不显示文字，
+    /// 所以直接读 `agent`，不必每帧每个 tab 都清理一遍文字。
     pub fn tab_status(&self, now: std::time::Instant) -> Option<crate::tabbar::TabStatus> {
         use crate::tabbar::TabStatus;
         use kelp_agents::AgentState;
-        let status = self.agent_status(now)?;
+        let status = self.agent.status(now)?;
         match status.state {
             AgentState::Working => Some(TabStatus::Working),
             AgentState::Blocked(_) => Some(TabStatus::Blocked),
@@ -581,7 +605,7 @@ mod tests {
             ctx,
             (800, 400),
             2.0,
-            crate::app::render_config(),
+            crate::app::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
@@ -758,6 +782,18 @@ mod tests {
             t0,
         );
         assert_eq!(run.pane.agent_status(t0).unwrap().detail, None);
+        // 复查发现：出错原因和别的 CLI 的 app 名也来自程序，同样要清理。
+        run.pane.agent.on_osc(
+            OscOutcome {
+                state: Some(AgentState::Error(Some("rate\u{202E}_limit\n".into()))),
+                agent: Some(AgentKind::Other("my\u{1b}[2Jcli".into())),
+                detail: None,
+            },
+            t0,
+        );
+        let status = run.pane.agent_status(t0).unwrap();
+        assert_eq!(status.state, AgentState::Error(Some("rate_limit".into())));
+        assert_eq!(status.agent, Some(AgentKind::Other("my[2Jcli".into())));
     }
 
     /// 被推迟的探测和融合窗口结束都要让事件循环按时醒来。

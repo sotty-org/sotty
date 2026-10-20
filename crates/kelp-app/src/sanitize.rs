@@ -78,10 +78,18 @@ pub fn clean(text: &str, max_chars: usize) -> String {
 }
 
 /// agent 状态附带的提示（比如 Claude OSC 7501 的 msg "approve Bash: …"）最多显示这么多字符。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "tab 的 tooltip、会话面板显示文字时调用")
+)]
 pub const MAX_DETAIL_CHARS: usize = 120;
 
 /// 清理 agent 状态的 detail：换行、制表符等空白压成一个空格（直接删掉会把两行字粘在一起），
 /// 再按 [`clean`] 去掉控制字符和 bidi 字符、截断。清理完是空的就当没有。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "tab 的 tooltip、会话面板显示文字时调用")
+)]
 pub fn detail_for_display(detail: &str) -> Option<String> {
     let spaced = detail.split_whitespace().collect::<Vec<_>>().join(" ");
     let shown = clean(&spaced, MAX_DETAIL_CHARS);

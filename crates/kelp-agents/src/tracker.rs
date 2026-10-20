@@ -146,6 +146,12 @@ impl PaneAgent {
         self.agent_exited();
     }
 
+    /// 前台的 agent 带着绕过权限确认的参数启动（只看进程探测到的 argv）。和状态无关：
+    /// 还没有任何状态信号时也成立，agent 退出时清掉。
+    pub fn bypass(&self) -> bool {
+        self.bypass
+    }
+
     /// `now` 时该显示什么；没有 agent 或没有状态时是 `None`。
     pub fn status(&self, now: Instant) -> Option<Status> {
         let signal = self.chosen(now)?;
@@ -523,6 +529,10 @@ mod tests {
             state: Some(AgentState::Working),
         };
         let mut a = PaneAgent::default();
+        // 只探测到进程、还没有任何状态：bypass 已经知道了。
+        a.on_detected(Some(detected.clone()), None, t0);
+        assert_eq!(a.status(later()), None);
+        assert!(a.bypass());
         a.on_detected(Some(detected.clone()), Some(busy), t0);
         let s = a.status(later()).unwrap();
         assert_eq!(

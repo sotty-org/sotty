@@ -1,5 +1,6 @@
 mod app;
 mod commands;
+mod config;
 #[cfg(test)]
 mod fake_core;
 mod ipc;
@@ -24,7 +25,18 @@ fn main() -> anyhow::Result<()> {
         builder.with_default_menu(false);
     }
     let event_loop = builder.build()?;
-    let mut app = app::App::new(event_loop.create_proxy(), core_factory());
+    // 配置有问题时不退出：用默认值启动，问题记日志，窗口出来后再用原生提示告诉用户。
+    let loaded = config::default_path().map_or_else(
+        || config::Loaded {
+            config: config::Config::default(),
+            problems: Vec::new(),
+        },
+        |path| config::load(&path),
+    );
+    for problem in &loaded.problems {
+        log::warn!("config: {problem}");
+    }
+    let mut app = app::App::new(event_loop.create_proxy(), core_factory(), loaded);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

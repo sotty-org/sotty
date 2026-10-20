@@ -25,6 +25,12 @@ const CLOSE: f32 = 16.0;
 const GAP: f32 = 6.0;
 const TITLE_PT: f32 = 12.0;
 
+/// agent 带着绕过权限确认的参数时，标题右边的标记。
+// TODO(kelp-render): kelp-31 加的 Icon::Unlocked 进 main 后换掉占位的 Dot。
+const BYPASS_ICON: Icon = Icon::Dot;
+/// 悬停在 bypass 标记上时的原生 tooltip。
+pub const BYPASS_TOOLTIP: &str = "Permissions bypassed";
+
 /// tab 上显示的 agent 状态（设计草案 §6.4）。idle 和已读的 done 不显示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabStatus {
@@ -41,6 +47,8 @@ pub struct TabItem {
     pub title: String,
     pub status: Option<TabStatus>,
     pub exited: bool,
+    /// 前台的 agent 带着绕过权限确认的参数启动。
+    pub bypass: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,8 +69,26 @@ pub struct TabBarModel {
 pub struct TabRects {
     pub tab: Rect,
     pub icon: Rect,
+    /// 标题区，tab 有 bypass 标记时右边要让给它（见 [`TabRects::title_for`]）。
     pub title: Rect,
+    /// bypass 标记，在关闭按钮左边；位置固定，关闭按钮出现、消失时不跳。
+    pub badge: Rect,
     pub close: Rect,
+}
+
+impl TabRects {
+    pub fn title_for(&self, bypass: bool) -> Rect {
+        if bypass {
+            Rect::new(
+                self.title.x,
+                self.title.y,
+                (self.badge.x - GAP - self.title.x).max(0.0),
+                self.title.h,
+            )
+        } else {
+            self.title
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -98,10 +124,12 @@ pub fn layout(count: usize, width: f32, active: usize) -> Layout {
             );
             let title_x = icon.x + ICON + GAP;
             let title = Rect::new(title_x, 0.0, (close.x - GAP - title_x).max(0.0), BAR_HEIGHT);
+            let badge = Rect::new(close.x - GAP - ICON, mid - ICON / 2.0, ICON, ICON);
             TabRects {
                 tab,
                 icon,
                 title,
+                badge,
                 close,
             }
         })
@@ -134,6 +162,25 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
     } else {
         Hit::Tab(i)
     })
+}
+
+/// 指针（逻辑像素）下面要显示的 tooltip：只有落在某个有 bypass 标记的 tab 的标记图标上才有。
+/// `bypass[i]` 是第 i 个 tab 有没有标记。被加号盖住的部分不算。
+pub fn tooltip_at(
+    layout: &Layout,
+    bypass: &[bool],
+    pointer: Option<(f32, f32)>,
+) -> Option<&'static str> {
+    let (x, y) = pointer?;
+    if !contains(layout.bar, x, y) || contains(layout.plus, x, y) {
+        return None;
+    }
+    layout
+        .tabs
+        .iter()
+        .zip(bypass)
+        .any(|(rects, &on)| on && contains(rects.badge, x, y))
+        .then_some(BYPASS_TOOLTIP)
 }
 
 /// agent 把状态放进标题里（工作中是盲文 spinner，空闲是 ✳），tab 上已经有状态图标了，去掉它们。
@@ -212,6 +259,12 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             Some(TabStatus::Error) => ui.icon(rects.icon, Icon::Warning, colors.status_error),
             None => {}
         }
+        // 进程退出后 agent 也不在了，不画。
+        let bypass = item.bypass && !item.exited;
+        if bypass {
+            ui.icon(rects.badge, BYPASS_ICON, colors.text_dim);
+        }
+        let title_rect = rects.title_for(bypass);
 
         let style = TextStyle {
             font: UiFont::System,
@@ -235,12 +288,12 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             &item.title
         };
         let layout = TextLayout {
-            max_width: Some(rects.title.w),
+            max_width: Some(title_rect.w),
             overflow: Overflow::Ellipsis,
         };
-        // 截断量得不准时也不会画到 × 和相邻的 tab 上。
-        ui.push_clip(rects.title);
-        ui.text([rects.title.x, baseline], title, &style, layout);
+        // 截断量得不准时也不会画到 bypass 标记、× 和相邻的 tab 上。
+        ui.push_clip(title_rect);
+        ui.text([title_rect.x, baseline], title, &style, layout);
         ui.pop_clip();
 
         if active || hovered {
@@ -344,9 +397,46 @@ mod tests {
         for t in layout(3, 700.0, 0).tabs {
             assert!(t.icon.x >= t.tab.x);
             assert!(t.title.x >= t.icon.x + t.icon.w);
+            // 有 bypass 标记时标题让出位置，标记在 × 左边。
+            let shrunk = t.title_for(true);
+            assert!(shrunk.x + shrunk.w <= t.badge.x);
+            assert!(t.badge.x + t.badge.w <= t.close.x);
+            assert!(t.badge.x >= t.tab.x);
             assert!(t.title.x + t.title.w <= t.close.x);
             assert!(t.close.x + t.close.w <= t.tab.x + t.tab.w);
         }
+    }
+
+    /// tooltip 只在 bypass 标记的图标上出现；tab 关掉、切换（布局变了）之后按新的布局算，
+    /// 不残留。
+    #[test]
+    fn bypass_tooltip_only_over_the_badge() {
+        let l = layout(3, 900.0, 0);
+        let bypass = [false, true, false];
+        let center = |r: Rect| Some((r.x + r.w / 2.0, r.y + r.h / 2.0));
+        assert_eq!(
+            tooltip_at(&l, &bypass, center(l.tabs[1].badge)),
+            Some(BYPASS_TOOLTIP)
+        );
+        // 别的 tab 的同一位置、同一 tab 的标题和图标、指针不在窗口里：都没有。
+        assert_eq!(tooltip_at(&l, &bypass, center(l.tabs[0].badge)), None);
+        assert_eq!(tooltip_at(&l, &bypass, center(l.tabs[1].title)), None);
+        assert_eq!(tooltip_at(&l, &bypass, center(l.tabs[1].icon)), None);
+        assert_eq!(tooltip_at(&l, &bypass, None), None);
+        // 那个 tab 关掉了：剩下的两个都没有标记，同一个指针位置不再有 tooltip。
+        let after_close = layout(2, 900.0, 0);
+        assert_eq!(
+            tooltip_at(&after_close, &[false, false], center(l.tabs[1].badge)),
+            None
+        );
+        // tab 很多、切到最后一个，整排左移：按新位置算。
+        let many = layout(30, 900.0, 0);
+        let mut flags = vec![false; 30];
+        flags[29] = true;
+        let scrolled = layout(30, 900.0, 29);
+        let badge = center(scrolled.tabs[29].badge);
+        assert_eq!(tooltip_at(&scrolled, &flags, badge), Some(BYPASS_TOOLTIP));
+        assert_eq!(tooltip_at(&many, &flags, badge), None);
     }
 
     #[test]
@@ -379,7 +469,7 @@ mod tests {
             GpuContext::new().unwrap(),
             ((w * scale) as u32, (h * scale) as u32),
             f64::from(scale),
-            crate::app::render_config(),
+            crate::app::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
@@ -387,11 +477,15 @@ mod tests {
             title: title.into(),
             status,
             exited: false,
+            bypass: false,
         };
         let model = TabBarModel {
             tabs: vec![
                 item("~/src/kelp", None),
-                item("claude", Some(TabStatus::Blocked)),
+                TabItem {
+                    bypass: true,
+                    ..item("claude", Some(TabStatus::Blocked))
+                },
                 item("build", Some(TabStatus::Error)),
                 item("codex", Some(TabStatus::Working)),
                 item("done", Some(TabStatus::Done)),
@@ -444,6 +538,8 @@ mod tests {
                 .count()
         };
         assert!(inked(l.tabs[2].icon) > 10, "warning icon not drawn");
+        assert!(inked(l.tabs[1].badge) > 10, "bypass badge not drawn");
+        assert_eq!(inked(l.tabs[2].badge), 0, "no badge without bypass");
         assert_eq!(center(l.tabs[4].icon), colors.status_done);
     }
 
@@ -463,7 +559,7 @@ mod tests {
             GpuContext::new().unwrap(),
             ((w * scale) as u32, (BAR_HEIGHT * scale) as u32),
             f64::from(scale),
-            crate::app::render_config(),
+            crate::app::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
@@ -473,11 +569,13 @@ mod tests {
                     title: "shell".into(),
                     status: None,
                     exited: false,
+                    bypass: false,
                 },
                 TabItem {
                     title: "claude".into(),
                     status: Some(TabStatus::Working),
                     exited: false,
+                    bypass: false,
                 },
             ],
             active: 0,
