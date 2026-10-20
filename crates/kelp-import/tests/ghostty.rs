@@ -59,7 +59,14 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn default_files_are_read_in_ghostty_order() {
-    let home = fixture_home();
+    // 放在一个很深的目录里：报告里的路径超过 200 字符时要截中间，文件名留着。
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp
+        .path()
+        .join("a-rather-long-directory-name/".repeat(8))
+        .join("home");
+    assert!(home.as_os_str().len() > 220);
+    copy_tree(&fixture_home(), &home);
     let before = files_under(&home);
     let (code, out, err) = kelp_import(&["ghostty"], &home_env(&home));
     assert_eq!(code, 0, "{err}");
@@ -115,7 +122,16 @@ fn default_files_are_read_in_ghostty_order() {
     }
     // 可以没有的引用不存在时不报。
     assert!(!err.contains("missing.conf"), "{err}");
-    assert!(err.contains("nord-ghostty.toml"), "{err}");
+    let to_write: Vec<&str> = err
+        .lines()
+        .filter(|l| l.starts_with("Theme to write: "))
+        .collect();
+    assert_eq!(to_write.len(), 2, "{err}");
+    assert!(
+        to_write[1].ends_with("/kelp/themes/nord-ghostty.toml"),
+        "{err}"
+    );
+    assert!(to_write[1].contains('…'), "{err}");
 }
 
 #[test]

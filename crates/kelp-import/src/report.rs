@@ -78,6 +78,22 @@ pub fn clean(s: &str, max: usize) -> String {
     out
 }
 
+/// 和 [`clean`] 一样，但超长时截掉中间、留下开头和结尾：路径要留住文件名。
+pub fn clean_middle(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        return clean(s, max);
+    }
+    let head = max / 3;
+    let tail = max - head - 1;
+    let part = |cs: &[char]| clean(&cs.iter().collect::<String>(), usize::MAX);
+    format!(
+        "{}…{}",
+        part(&chars[..head]),
+        part(&chars[chars.len() - tail..])
+    )
+}
+
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let sections = [
@@ -114,6 +130,24 @@ impl fmt::Display for Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_paths_keep_their_file_name() {
+        let dir = "/very/long/export/directory/".repeat(10);
+        let path = format!("{dir}kelp/themes/nord-ghostty.toml");
+        let shown = clean_middle(&path, 200);
+        assert_eq!(shown.chars().count(), 200, "{shown}");
+        assert!(shown.starts_with("/very/long/"), "{shown}");
+        assert!(shown.ends_with("kelp/themes/nord-ghostty.toml"), "{shown}");
+        assert!(shown.contains('…'), "{shown}");
+        assert_eq!(clean_middle("/short\u{1b}", 200), "/short\\u{1b}");
+        assert_eq!(
+            clean_middle("a\u{7}".repeat(150).as_str(), 200)
+                .matches('…')
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn sections_in_order_and_input_is_cleaned() {

@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use crate::ghostty::{self, GhosttyFile, Lookup};
 use crate::itermcolors;
 use crate::otty::{self, OttyTheme};
-use crate::report::clean;
+use crate::report::{clean, clean_middle};
 use crate::write::{self, Placed};
 use crate::{Import, config_dir};
 
@@ -245,7 +245,7 @@ fn ghostty_import(
     };
     let (files, include_report) =
         ghostty::follow_includes(roots, home, &mut |p: &Path| lookup(p, home));
-    read_from.extend(files.iter().map(|f| clean(&f.label, 200)));
+    read_from.extend(files.iter().map(|f| clean_middle(&f.label, 200)));
 
     let themes_dir = dir.map(|d| d.join("themes"));
     let mut find_theme = |name: &str| {
@@ -336,7 +336,7 @@ fn file_name(path: &Path) -> String {
 }
 
 fn read(path: &Path) -> Result<String, Failure> {
-    let shown = clean(&path.display().to_string(), 200);
+    let shown = shown(path);
     let meta = fs::metadata(path).map_err(|e| Failure::Io(format!("cannot read {shown}: {e}")))?;
     if meta.len() > MAX_FILE_BYTES {
         return Err(Failure::Io(format!(
@@ -346,8 +346,9 @@ fn read(path: &Path) -> Result<String, Failure> {
     fs::read_to_string(path).map_err(|e| Failure::Io(format!("cannot read {shown}: {e}")))
 }
 
+/// 报告里显示的路径。很长时截掉中间，文件名留着。
 fn shown(p: &Path) -> String {
-    clean(&p.display().to_string(), 200)
+    clean_middle(&p.display().to_string(), 200)
 }
 
 fn preview(import: &Import, dir: &Path, out: &mut dyn Write, err: &mut dyn Write) {
