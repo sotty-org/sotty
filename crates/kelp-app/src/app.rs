@@ -122,7 +122,7 @@ pub struct App {
     /// 鼠标指针在窗口里的物理像素位置，离开窗口时为 None。
     pointer: Option<(f64, f64)>,
     /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
-    pressed_close: Option<usize>,
+    pressed_close: Option<TabId>,
     clipboard: Option<arboard::Clipboard>,
     clipboard_policy: ClipboardPolicy,
     #[cfg(target_os = "macos")]
@@ -686,7 +686,7 @@ impl App {
                     self.tab_switched(previous);
                 }
                 // 关闭在松开时才执行（见 `release_click`），按下只记下是哪个 ×。
-                Some(Hit::Close(i)) => self.pressed_close = Some(i),
+                Some(Hit::Close(i)) => self.pressed_close = self.tabs.get(i),
                 Some(Hit::Plus) => self.open_tab(event_loop),
                 None => {}
             }
@@ -712,10 +712,13 @@ impl App {
     /// 鼠标松开：按下和松开落在同一个 × 上才关 tab。双击 × 时第二次按下落在的是下一个 tab
     /// 的 ×，松开时对不上，不会连关两个；按下后拖出去再松开也算取消。
     fn release_click(&mut self, event_loop: &ActiveEventLoop) {
-        let released = self.pointer.and_then(|pos| self.tab_bar_hit(pos));
-        if let Some(i) = close_on_release(self.pressed_close.take(), released)
-            && let Some(id) = self.tabs.get(i)
-        {
+        // 记的是 TabId 不是下标：按下和松开之间 tab 列表可能变了（比如别的 tab 退出关掉了），
+        // 下标会指到另一个 tab 上。
+        let released = match self.pointer.and_then(|pos| self.tab_bar_hit(pos)) {
+            Some(Hit::Close(i)) => self.tabs.get(i),
+            _ => None,
+        };
+        if let Some(id) = close_on_release(self.pressed_close.take(), released) {
             self.close_tab(event_loop, id);
         }
     }
@@ -948,10 +951,10 @@ fn needs_another_frame(outcome: FrameOutcome) -> bool {
     )
 }
 
-/// 按下在哪个 × 上、松开在哪里，决定要不要关 tab。
-fn close_on_release(pressed: Option<usize>, released: Option<Hit>) -> Option<usize> {
+/// 按下和松开都落在同一个 tab 的 × 上才关它。`released` 是松开时指针下那个 × 所属的 tab。
+fn close_on_release(pressed: Option<TabId>, released: Option<TabId>) -> Option<TabId> {
     match (pressed, released) {
-        (Some(p), Some(Hit::Close(r))) if p == r => Some(p),
+        (Some(p), Some(r)) if p == r => Some(p),
         _ => None,
     }
 }
@@ -1186,10 +1189,9 @@ fn link_action(uri: &str) -> LinkAction {
     }
     let scheme = scheme.to_ascii_lowercase();
     match scheme.as_str() {
-        "http" | "https" if authority(rest).is_some_and(|a| a.userinfo.is_none()) => {
-            LinkAction::Open
-        }
         "http" | "https" if authority(rest).is_none() => LinkAction::Refuse,
+        // 没有 userinfo、`\`、非 ASCII 或百分号编码的 host，才直接打开。
+        "http" | "https" if web_link_concern(rest).is_none() => LinkAction::Open,
         "file" => file_path(rest).map_or(LinkAction::Refuse, LinkAction::Reveal),
         _ => LinkAction::Confirm { scheme },
     }
@@ -1204,7 +1206,8 @@ struct Authority<'a> {
 
 fn authority(rest: &str) -> Option<Authority<'_>> {
     let after = rest.strip_prefix("//")?;
-    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    // 浏览器（WHATWG URL）把 http(s) 里的 `\` 当成 `/`，所以它也是 authority 的结束。
+    let end = after.find(['/', '?', '#', '\\']).unwrap_or(after.len());
     let auth = &after[..end];
     // userinfo 和 host 用最后一个 @ 分开（RFC 3986 里 host 不能含 @）。
     let (userinfo, host) = match auth.rsplit_once('@') {
@@ -1214,51 +1217,67 @@ fn authority(rest: &str) -> Option<Authority<'_>> {
     (!host.is_empty()).then_some(Authority { userinfo, host })
 }
 
-/// 给人看的 URI：去掉控制字符、bidi 控制符（能把文字倒过来显示）和行、段分隔符，过长截断。
-fn display_uri(uri: &str, max_chars: usize) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || ('\u{202A}'..='\u{202E}').contains(&c)
-            || ('\u{2066}'..='\u{2069}').contains(&c)
-            || matches!(
-                c,
-                '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
-            )
-    };
-    let clean: String = uri.chars().filter(|&c| !hidden(c)).collect();
-    if clean.chars().count() > max_chars {
-        let mut cut: String = clean.chars().take(max_chars).collect();
-        cut.push('…');
-        cut
+/// RFC 3986 意义上的 authority 里出现了 `\`。`https://evil.example\@github.com/` 看起来是
+/// github.com，浏览器却会去 evil.example。
+fn authority_has_backslash(rest: &str) -> bool {
+    rest.strip_prefix("//").is_some_and(|after| {
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        after[..end].contains('\\')
+    })
+}
+
+/// 不能直接打开的 http(s) 地址的原因。
+fn web_link_concern(rest: &str) -> Option<&'static str> {
+    let auth = authority(rest)?;
+    if authority_has_backslash(rest) {
+        Some("backslash")
+    } else if auth.userinfo.is_some() {
+        Some("userinfo")
+    } else if !auth.host.is_ascii() || auth.host.contains('%') {
+        Some("host")
     } else {
-        clean
+        None
     }
 }
 
-/// 确认框的说明文字：scheme、host 各占一行，然后是完整（清理过的）URI。
+/// 给人看的 URI：去掉看不见的字符（bidi 控制符能把文字倒过来显示，零宽字符能藏东西），
+/// 限制组合字符叠加，过长截断。
+fn display_uri(uri: &str, max_chars: usize) -> String {
+    crate::sanitize::clean(uri, max_chars)
+}
+
+/// 确认框的说明文字：scheme、host 各占一行（host 用 punycode 显示），然后是完整（清理过的）
+/// URI，最后说明为什么要确认。
 fn confirm_detail(uri: &str, scheme: &str) -> String {
+    use crate::sanitize::display_host;
+
     let rest = uri.split_once(':').map_or("", |(_, rest)| rest);
-    let mut lines = vec![format!("Scheme: {scheme}")];
     let auth = authority(rest);
-    if let Some(auth) = &auth {
-        lines.push(format!("Host: {}", display_uri(auth.host, 120)));
+    let host = auth.as_ref().map(|a| display_host(a.host));
+    let mut lines = vec![format!("Scheme: {scheme}")];
+    if let Some(host) = &host {
+        lines.push(format!("Host: {}", display_uri(host, 120)));
     }
     lines.push(String::new());
     lines.push(display_uri(uri, 300));
     lines.push(String::new());
-    match auth {
-        Some(Authority {
-            userinfo: Some(user),
-            host,
-        }) => lines.push(format!(
-            "The text before \"@\" ({}) is a user name, not the site. This link goes to {}.",
-            display_uri(user, 80),
-            display_uri(host, 120)
-        )),
-        _ => lines.push(format!(
-            "It will be handed to the app registered for \"{scheme}:\" links."
-        )),
-    }
+    let goes_to = host
+        .as_deref()
+        .map(|h| display_uri(h, 120))
+        .unwrap_or_default();
+    lines.push(match (web_link_concern(rest), &auth) {
+        (Some("backslash"), _) => format!(
+            "The address contains a backslash, which browsers read as a slash. This link goes to {goes_to}."
+        ),
+        (Some("userinfo"), Some(Authority { userinfo: Some(user), .. })) => format!(
+            "The text before \"@\" ({}) is a user name, not the site. This link goes to {goes_to}.",
+            display_uri(user, 80)
+        ),
+        (Some("host"), _) => format!(
+            "The host name uses non-ASCII or encoded characters, which can imitate another site. It is shown above as {goes_to}."
+        ),
+        _ => format!("It will be handed to the app registered for \"{scheme}:\" links."),
+    });
     lines.join("\n")
 }
 
@@ -1397,13 +1416,22 @@ mod tests {
 
     #[test]
     fn close_needs_press_and_release_on_the_same_close_button() {
-        assert_eq!(close_on_release(Some(2), Some(Hit::Close(2))), Some(2));
-        // 双击：第二次按下前 tab 已经少了一个，松开落在别的 × 上。
-        assert_eq!(close_on_release(Some(2), Some(Hit::Close(3))), None);
+        let mut tabs = TabList::default();
+        let (a, b) = (tabs.open(), tabs.open());
+        assert_eq!(close_on_release(Some(a), Some(a)), Some(a));
+        // 双击：第二次按下前 tab 已经少了一个，松开落在别的 tab 的 × 上。
+        assert_eq!(close_on_release(Some(a), Some(b)), None);
         // 拖出去再松开、或者根本没在 × 上按下。
-        assert_eq!(close_on_release(Some(2), Some(Hit::Tab(2))), None);
-        assert_eq!(close_on_release(Some(2), None), None);
-        assert_eq!(close_on_release(None, Some(Hit::Close(1))), None);
+        assert_eq!(close_on_release(Some(a), None), None);
+        assert_eq!(close_on_release(None, Some(b)), None);
+
+        // 按下和松开之间 a 前面的 tab 被关掉了：下标变了，但 TabId 还认得出是同一个 tab。
+        let mut tabs = TabList::default();
+        let (first, second) = (tabs.open(), tabs.open());
+        let pressed = tabs.get(1);
+        assert_eq!(pressed, Some(second));
+        tabs.close(first);
+        assert_eq!(close_on_release(pressed, tabs.get(0)), Some(second));
     }
 
     #[test]
@@ -1558,6 +1586,41 @@ mod tests {
             "{detail}"
         );
         assert!(detail.contains("goes to evil.example"), "{detail}");
+    }
+
+    #[test]
+    fn backslash_and_non_ascii_hosts_need_confirmation() {
+        // 看起来是 github.com，浏览器却去 evil.example。
+        let tricky = "https://evil.example\\@github.com/";
+        assert_eq!(
+            link_action(tricky),
+            LinkAction::Confirm {
+                scheme: "https".into()
+            }
+        );
+        let detail = confirm_detail(tricky, "https");
+        assert!(detail.contains("Host: evil.example\n"), "{detail}");
+        assert!(detail.contains("backslash"), "{detail}");
+        // 西里尔字母 а 冒充 apple.com：显示 punycode，并且要确认。
+        let homograph = "https://\u{0430}pple.com/";
+        assert_eq!(
+            link_action(homograph),
+            LinkAction::Confirm {
+                scheme: "https".into()
+            }
+        );
+        assert!(confirm_detail(homograph, "https").contains("Host: xn--pple-43d.com"));
+        assert_eq!(
+            link_action("https://ex%61mple.com/"),
+            LinkAction::Confirm {
+                scheme: "https".into()
+            }
+        );
+        // 路径里的反斜杠和非 ASCII 不影响 host。
+        assert_eq!(
+            link_action("https://example.com/a\\b/中文"),
+            LinkAction::Open
+        );
     }
 
     #[test]
