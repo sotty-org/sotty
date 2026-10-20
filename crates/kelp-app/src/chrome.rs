@@ -16,6 +16,11 @@ pub const BUTTONS_GAP: f32 = 8.0;
 pub const DEFAULT_SIDEBAR: f32 = 220.0;
 pub const MIN_SIDEBAR: f32 = 160.0;
 pub const MAX_SIDEBAR: f32 = 400.0;
+/// 窗口太窄、网格不到 `min_grid_width` 时，侧栏最多缩到这么宽（还放得下状态图标、几个字和
+/// 关闭按钮），再窄就挤网格。
+pub const SQUEEZED_SIDEBAR: f32 = 96.0;
+/// 网格至少留这么多列，侧栏先让（见 [`ChromeInput::min_grid_width`]）。
+pub const MIN_GRID_COLUMNS: f32 = 20.0;
 /// 全屏时，标题栏高度只在 `Resized` 之后这么久里的变化才算数（见 [`settled_input`]）。
 pub const FULLSCREEN_SETTLE: Duration = Duration::from_secs(1);
 
@@ -39,6 +44,9 @@ pub struct ChromeInput {
     /// 红绿灯区域；全屏或没有时为 None。
     pub buttons: Option<Rect>,
     pub sidebar_width: f32,
+    /// 网格至少要多宽（逻辑 pt，[`MIN_GRID_COLUMNS`] 列加留白）。窗口窄到侧栏加网格放不下时，
+    /// 侧栏先从配置的宽度缩到 [`SQUEEZED_SIDEBAR`]，再不够才挤网格。0 表示不限。
+    pub min_grid_width: f32,
     /// 左侧布局时是否在网格上方留标题条。false 是"红绿灯放侧栏顶部、网格顶到窗口顶边"的
     /// 备选（设计文档 §4）。右侧布局忽略它：红绿灯会压在网格上，必须留标题条。
     pub title_strip: bool,
@@ -98,8 +106,13 @@ pub fn layout(input: &ChromeInput) -> Chrome {
     } else {
         DEFAULT_SIDEBAR
     }
-    .clamp(MIN_SIDEBAR, MAX_SIDEBAR)
-    .min(w);
+    .clamp(MIN_SIDEBAR, MAX_SIDEBAR);
+    let min_grid = if input.min_grid_width.is_finite() {
+        input.min_grid_width.max(0.0)
+    } else {
+        0.0
+    };
+    let sidebar = sidebar.min((w - min_grid).max(SQUEEZED_SIDEBAR)).min(w);
 
     match input.placement {
         TabPlacement::Top => {
@@ -224,6 +237,7 @@ mod tests {
             fullscreen: false,
             buttons: mac_buttons(),
             sidebar_width: DEFAULT_SIDEBAR,
+            min_grid_width: 0.0,
             title_strip: true,
         }
     }
@@ -450,6 +464,41 @@ mod tests {
         });
         assert_eq!(c.strip_height, 40.0);
         assert_eq!(c.grid.y, 40.0);
+    }
+
+    /// 窗口变窄：侧栏先从 220 缩到 96，给网格留够最小宽度；再窄才挤网格。
+    #[test]
+    fn narrow_windows_shrink_the_sidebar_first() {
+        let narrow = |width: f32, placement| {
+            layout(&ChromeInput {
+                width,
+                min_grid_width: 300.0,
+                ..input(placement)
+            })
+        };
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            // 放得下：配置的宽度
+            assert_eq!(narrow(1000.0, placement).tab_strip.w, DEFAULT_SIDEBAR);
+            // 网格只剩 300：侧栏让出来
+            let c = narrow(450.0, placement);
+            assert_eq!(c.tab_strip.w, 150.0, "{placement:?}");
+            assert_eq!(c.grid.w, 300.0, "{placement:?}");
+            // 侧栏到下限了，再窄就挤网格
+            let c = narrow(350.0, placement);
+            assert_eq!(c.tab_strip.w, SQUEEZED_SIDEBAR, "{placement:?}");
+            assert_eq!(c.grid.w, 350.0 - SQUEEZED_SIDEBAR, "{placement:?}");
+            // 比下限还窄：侧栏占满，网格为 0，不出现负宽度
+            let c = narrow(60.0, placement);
+            assert_eq!(c.tab_strip.w, 60.0);
+            assert_eq!(c.grid.w, 0.0);
+        }
+        // NaN 当作不限
+        let c = layout(&ChromeInput {
+            width: 300.0,
+            min_grid_width: f32::NAN,
+            ..input(TabPlacement::Left)
+        });
+        assert_eq!(c.tab_strip.w, DEFAULT_SIDEBAR);
     }
 
     #[test]
