@@ -1,0 +1,34 @@
+#!/bin/sh
+# 生成发布包附带的第三方许可：crate 依赖由 cargo-about 收集，vendor 或移植进来的代码在下面的列表里手动登记。
+# 用法：scripts/third-party-licenses.sh [输出文件]，默认 target/THIRD_PARTY_LICENSES.html
+set -eu
+cd "$(dirname "$0")/.."
+out=${1:-target/THIRD_PARTY_LICENSES.html}
+
+# 每行：组件名|用在哪里|许可全文路径。新增 vendor 或移植代码时必须在这里登记（见 AGENTS.md「许可」）。
+vendored='
+alacritty_terminal 0.26.0 (tty, sync, event_loop)|kelp-term|crates/kelp-term/src/pty/LICENSE-APACHE
+vte 0.15.0 (parser), used under MIT|kelp-vt|crates/kelp-vt/src/parser/LICENSE-MIT
+Unicode Character Database 18.0 (generated tables)|kelp-vt|crates/kelp-vt/LICENSE-UNICODE
+'
+
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+cargo about generate about.hbs -o "$tmp"
+
+escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' "$1"; }
+
+{
+    sed '/<\/body>/,$d' "$tmp"
+    echo '<h1>Vendored and ported source code</h1>'
+    echo "$vendored" | while IFS='|' read -r name used path; do
+        [ -n "$name" ] || continue
+        [ -f "$path" ] || { echo "missing license file: $path" >&2; exit 1; }
+        echo "<h2>$name</h2>"
+        echo "<p>Used by: $used</p>"
+        echo '<pre>'; escape "$path"; echo '</pre>'
+    done
+    echo '</body>'
+    echo '</html>'
+} > "$out"
+echo "wrote $out"
