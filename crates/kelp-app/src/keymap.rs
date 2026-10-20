@@ -7,8 +7,15 @@ use winit::keyboard::{
 };
 
 /// 从 winit 事件转换。`key_without_modifiers` 只在桌面平台的扩展 trait 里有。
-pub fn from_winit(event: &winit::event::KeyEvent, mods: ModifiersState) -> KeyEvent {
+pub fn from_winit(event: &winit::event::KeyEvent, mods: &winit::event::Modifiers) -> KeyEvent {
+    use winit::keyboard::ModifiersKeyState::Pressed;
     use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+
+    let mods = text_option_removed(
+        mods.state(),
+        mods.lalt_state() == Pressed,
+        mods.ralt_state() == Pressed,
+    );
 
     convert(Parts {
         logical: &event.logical_key,
@@ -55,6 +62,17 @@ pub fn convert(p: Parts<'_>) -> KeyEvent {
         },
         mods: modifiers(p.mods),
         text: p.text.map(str::to_owned),
+    }
+}
+
+/// macOS 上左 Option 当 Alt（窗口设了 `OptionAsAlt::OnlyLeft`），右 Option 留给系统输入特殊字符。
+/// 只按着右 Option 时，字符已经在 `text` 里了，ALT 要去掉，否则 legacy 编码会多加一个 ESC 前缀。
+/// 区分不了左右（`lalt` 和 `ralt` 都是 false）时保留 ALT。
+fn text_option_removed(mods: ModifiersState, lalt: bool, ralt: bool) -> ModifiersState {
+    if cfg!(target_os = "macos") && ralt && !lalt {
+        mods - ModifiersState::ALT
+    } else {
+        mods
     }
 }
 
@@ -293,6 +311,24 @@ mod tests {
         p.state = ElementState::Released;
         p.repeat = true;
         assert_eq!(convert(p).state, KeyState::Release);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn right_option_is_text_left_option_is_alt() {
+        let alt = ModifiersState::ALT;
+        assert_eq!(
+            text_option_removed(alt, false, true),
+            ModifiersState::empty()
+        );
+        assert_eq!(text_option_removed(alt, true, false), alt);
+        assert_eq!(text_option_removed(alt, true, true), alt);
+        assert_eq!(text_option_removed(alt, false, false), alt);
+        let ctrl_alt = alt | ModifiersState::CONTROL;
+        assert_eq!(
+            text_option_removed(ctrl_alt, false, true),
+            ModifiersState::CONTROL
+        );
     }
 
     #[test]

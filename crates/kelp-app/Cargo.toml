@@ -14,3 +14,7 @@ kelp-term = { path = "../kelp-term" }
 log = "0.4.34"
 pollster = "1.0.1"
 winit = "0.30.13"
+
+[features]
+# 联调期的临时内核，不进产品构建。
+alacritty = ["kelp-term/alacritty"]

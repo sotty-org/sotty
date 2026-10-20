@@ -142,7 +142,10 @@ impl Pane {
     }
 
     /// 先在锁内让内核 reflow，再通知子进程，这样子进程收到 SIGWINCH 重画时内核已经是新尺寸。
-    #[cfg_attr(not(test), expect(dead_code, reason = "渲染器给出字体度量后由 resize 流程调用"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "渲染器给出字体度量后由 resize 流程调用")
+    )]
     pub fn resize(&mut self, size: GridSize) {
         if size == self.size {
             return;
@@ -398,6 +401,64 @@ mod tests {
         assert_eq!(run.output(), "abc");
         // 主线程没 reset 之前，后面两次输出不应该再触发唤醒。
         assert!(run.wakeups.try_recv().is_err());
+    }
+
+    /// 端到端：按键经 alacritty 后端编码进 shell，shell 的输出再经后端进入快照。
+    #[test]
+    #[cfg(feature = "alacritty")]
+    fn typed_keys_round_trip_through_alacritty_backend() {
+        use kelp_core::{NamedKey, TermConfig};
+        use kelp_term::alacritty::AlacrittyTerminal;
+
+        let config = TermConfig {
+            size: SIZE,
+            ..crate::app::term_config(SIZE, Default::default())
+        };
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let options = SpawnOptions {
+            shell: Some((
+                "/bin/sh".into(),
+                vec!["-c".into(), r#"read -r x; printf "[%s]" "$x""#.into()],
+            )),
+            ..Default::default()
+        };
+        let core = Box::new(AlacrittyTerminal::new(&config));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+
+        let key = |logical: Key, text: &str| KeyEvent {
+            logical,
+            unmodified: logical,
+            base_layout: None,
+            location: KeyLocation::Standard,
+            state: KeyState::Press,
+            mods: Modifiers::empty(),
+            text: Some(text.into()),
+        };
+        assert!(pane.key(&key(Key::Char('h'), "h")));
+        assert!(pane.commit_text("中"));
+        assert!(pane.key(&key(Key::Named(NamedKey::Enter), "\r")));
+        wait_exit(&notes);
+
+        let snap = pane.refresh_snapshot();
+        let screen: Vec<String> = snap
+            .rows
+            .iter()
+            .map(|row| row.cells.iter().map(|c| c.ch).collect::<String>())
+            .collect();
+        // 宽字符后面跟一个占位格，所以只检查两段。
+        assert!(
+            screen
+                .iter()
+                .any(|line| line.contains("[h") && line.contains("中")),
+            "screen: {screen:#?}"
+        );
     }
 
     #[test]

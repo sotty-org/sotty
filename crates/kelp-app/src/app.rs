@@ -15,9 +15,9 @@ use kelp_term::io::PtyListener;
 use log::{debug, info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, Ime, WindowEvent};
+use winit::event::{ElementState, Ime, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::{ModifiersState, PhysicalKey};
+use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::keymap;
@@ -84,7 +84,7 @@ pub struct App {
     window: Option<WindowState>,
     tabs: TabList,
     panes: HashMap<TabId, Pane>,
-    modifiers: ModifiersState,
+    modifiers: Modifiers,
     /// 被快捷键吃掉的按键。它们的松开事件也不交给内核，否则 kitty 协议会收到没有按下的松开。
     consumed_keys: HashSet<PhysicalKey>,
     clipboard: Option<arboard::Clipboard>,
@@ -100,7 +100,7 @@ impl App {
             window: None,
             tabs: TabList::default(),
             panes: HashMap::new(),
-            modifiers: ModifiersState::empty(),
+            modifiers: Modifiers::default(),
             consumed_keys: HashSet::new(),
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
@@ -330,8 +330,11 @@ impl App {
             return;
         }
         if event.state == ElementState::Pressed
-            && let Some(action) =
-                shortcuts::lookup(Platform::current(), &event.logical_key, self.modifiers)
+            && let Some(action) = shortcuts::lookup(
+                Platform::current(),
+                &event.logical_key,
+                self.modifiers.state(),
+            )
         {
             self.consumed_keys.insert(event.physical_key);
             if !event.repeat || repeatable(action) {
@@ -351,7 +354,7 @@ impl App {
             }
             return;
         }
-        let key = keymap::from_winit(&event, self.modifiers);
+        let key = keymap::from_winit(&event, &self.modifiers);
         if pane.key(&key) && event.state == ElementState::Pressed {
             // 内核不为主线程的调用发 Damage，滚回底部后要自己请求重画。
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
@@ -438,7 +441,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
             }
-            WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
+            WindowEvent::ModifiersChanged(mods) => self.modifiers = mods,
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -470,7 +473,7 @@ fn repeatable(action: Action) -> bool {
     )
 }
 
-fn term_config(size: GridSize, clipboard: ClipboardPolicy) -> TermConfig {
+pub(crate) fn term_config(size: GridSize, clipboard: ClipboardPolicy) -> TermConfig {
     TermConfig {
         size,
         // libghostty 的经验：按字节限制才快（handoff §4）。默认 10 MiB，和 kelp-vt 再对。
