@@ -18,7 +18,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, Modifiers, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use kelp_core::ViewPoint;
@@ -421,9 +421,11 @@ impl App {
         let Some(pane) = self.panes.get(&id) else {
             return;
         };
-        // 子进程退出后，按任意键关闭这个 tab。
+        // 子进程退出后，按一个普通键关闭这个 tab。
         if pane.exited.is_some() {
-            if event.state == ElementState::Pressed {
+            if event.state == ElementState::Pressed
+                && closes_exited_tab(&event.logical_key, self.modifiers.state())
+            {
                 self.close_tab(event_loop, id);
             }
             return;
@@ -678,6 +680,34 @@ pub(crate) fn term_config(size: GridSize, clipboard: ClipboardPolicy) -> TermCon
     }
 }
 
+/// 子进程退出后，哪些按键会关掉 tab。单按修饰键不算（winit 会为修饰键发 KeyboardInput），
+/// 带 Cmd、Ctrl、Option 的组合也不算：否则按 Cmd+T 时 Cmd 一按下 tab 就没了，Cmd+Tab
+/// 切到别的应用也会把它关掉。
+fn closes_exited_tab(key: &Key, mods: ModifiersState) -> bool {
+    if mods.intersects(ModifiersState::SUPER | ModifiersState::CONTROL | ModifiersState::ALT) {
+        return false;
+    }
+    !matches!(
+        key,
+        Key::Named(
+            NamedKey::Shift
+                | NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::Super
+                | NamedKey::Meta
+                | NamedKey::Hyper
+                | NamedKey::Fn
+                | NamedKey::FnLock
+                | NamedKey::CapsLock
+                | NamedKey::NumLock
+                | NamedKey::ScrollLock
+                | NamedKey::Symbol
+                | NamedKey::SymbolLock
+        )
+    )
+}
+
 /// 网格左上角离窗口内容区的物理像素距离，算法和渲染器的 `padding_px` 一致。
 /// 渲染端的 `frame.pane(rect)` 和 `ime_cursor_area` 上线后，改用渲染端给的坐标。
 fn grid_padding_px(scale_factor: f64) -> u32 {
@@ -772,6 +802,36 @@ mod tests {
             cell_at((50.0, 12.0 + 32.0 * 24.0), 12, (16, 32), GRID),
             None
         );
+    }
+
+    #[test]
+    fn exited_tab_closes_only_on_plain_keys() {
+        let none = ModifiersState::empty();
+        assert!(closes_exited_tab(&Key::Character("a".into()), none));
+        assert!(closes_exited_tab(&Key::Named(NamedKey::Enter), none));
+        assert!(closes_exited_tab(
+            &Key::Character("A".into()),
+            ModifiersState::SHIFT
+        ));
+        // 单按修饰键。
+        for named in [
+            NamedKey::Super,
+            NamedKey::Shift,
+            NamedKey::Control,
+            NamedKey::Alt,
+            NamedKey::CapsLock,
+        ] {
+            assert!(!closes_exited_tab(&Key::Named(named), none), "{named:?}");
+        }
+        // Cmd+T（新 tab 由命令表处理）、Cmd+Tab（切应用）。
+        assert!(!closes_exited_tab(
+            &Key::Character("t".into()),
+            ModifiersState::SUPER
+        ));
+        assert!(!closes_exited_tab(
+            &Key::Named(NamedKey::Tab),
+            ModifiersState::SUPER
+        ));
     }
 
     #[test]
