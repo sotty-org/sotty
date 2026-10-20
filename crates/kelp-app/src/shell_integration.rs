@@ -604,6 +604,34 @@ mod tests {
             ["/usr/bin", bin, "/bin"]
         );
         assert_eq!(run(&[("KELP_BIN_DIR", "")]), ["/usr/bin", bin, "/bin"]);
+        // 写法不同（多了 //）的同一个目录：按规范化的路径比，已经在 PATH 里就不加。
+        let doubled = bin.replacen("/kelp-bin", "//kelp-bin", 1);
+        assert_eq!(
+            run(&[("KELP_BIN_DIR", &doubled)]),
+            ["/usr/bin", bin, "/bin"]
+        );
+    }
+
+    /// 加进 PATH 的是去掉 // 的路径，不解析符号链接。
+    #[test]
+    fn the_kelp_bin_dir_is_added_without_double_slashes() {
+        let Some(home) = Home::new() else { return };
+        let bin = home.path().join("kelp-bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink(&bin, home.path().join("link")).unwrap();
+        home.rc_files(".", &[(".zshrc", "PATH=/usr/bin:/bin")]);
+        let home_str = home.path().to_str().unwrap();
+        let given = format!("{home_str}//link/");
+        let out = home.run_with(
+            &[("KELP_BIN_DIR", &given)],
+            None,
+            LOGIN,
+            &[&print_path("A")],
+        );
+        assert_eq!(
+            printed_path(&out, "A"),
+            [&format!("{home_str}/link"), "/usr/bin", "/bin"]
+        );
     }
 
     #[test]
