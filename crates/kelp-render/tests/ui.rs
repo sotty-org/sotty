@@ -537,3 +537,28 @@ fn save_sized(name: &str, w: usize, img: &[u8]) {
     enc.write_header().unwrap().write_image_data(img).unwrap();
     eprintln!("截图: {}", path.display());
 }
+
+/// 复查：配置热重载换字体时，网格和 UI 文字都要换，已经交出去的测量器也跟着换
+#[test]
+fn set_font_switches_grid_and_ui_text() {
+    let mut r = renderer();
+    let measurer = r.text_measurer();
+    let mono = style(UiFont::Mono, Weight::Regular);
+    let width =
+        |m: &kelp_render::ui::TextMeasurer| m.measure("iiii", &mono, TextLayout::default()).width;
+    let before = (r.cell_metrics(), width(&measurer));
+    // 比例字体当"等宽字体"：i 比 Menlo 窄得多，测量结果一定不同
+    let font = FontConfig {
+        family: "Helvetica".into(),
+        fallback: vec!["No Such Font Kelp".into()],
+        ..r.font_config().clone()
+    };
+    r.set_font(font.clone()).unwrap();
+    assert_ne!(r.cell_metrics(), before.0, "网格度量没变");
+    assert!(width(&measurer) < before.1 * 0.8, "UI 等宽文字没换字体");
+    assert_eq!(r.missing_fonts(), ["No Such Font Kelp"]);
+    // 相同的配置什么都不做
+    let m = r.cell_metrics();
+    r.set_font(font).unwrap();
+    assert_eq!(r.cell_metrics(), m);
+}

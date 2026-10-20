@@ -139,7 +139,11 @@ pub struct CellMetrics {
   - 网格：选字顺序是主字体 → 回退列表（按顺序，用 `CTFontGetGlyphsForCharacters` 判断，【实测】每个字体每次约 0.2 µs，release）→ 系统 cascade。下面的按段缓存只放 cascade 的结果，否则会盖过列表顺序。
   - UI 文字（CTLine）：把列表的 descriptor 放在系统默认 cascade（`CTFontCopyDefaultCascadeListForLanguages`）前面，设为基础字体的 `kCTFontCascadeListAttribute`。
   - 【实测】系统 cascade 不会去找用户装的字体：Menlo 缺 Nerd Font 图标时，即使装了 Maple Mono NF CN，U+F07C 也落到 LastResort（带问号的方块），U+E0A0 落到 STIX Two Math（画出错字）。所以私用区码点（U+E000–F8FF、U+F0000 以上）在网格里只在主字体和回退列表里找，找不到就画 LastResort 的缺字方框，不交给 cascade。UI 文字的 CTLine 对私用区本来就给 LastResort（实测），不用另做处理。
-  - 主字体或列表里的字体装不上时：主字体改用 Menlo，列表里的跳过；都记 warn，名字由 `Renderer::missing_fonts()` 交给 app 显示。CoreText 找不到字体时会静默换成别的字体，所以按族名或 PostScript 名核对。
+  - 字体名可以写族名、PostScript 名或全名。写带字重的全名（例如 "Maple Mono NF CN Medium"，从 Otty 迁移过来的配置就是这样）时用那个字重，【实测】CoreText 按全名建字体时返回的就是那个字重。
+  - 主字体或列表里的字体装不上时：主字体改用 Menlo，列表里的跳过；都记 warn，名字由 `Renderer::missing_fonts()` 交给 app 显示。CoreText 找不到字体时会静默换成 Helvetica，所以要核对返回字体的族名、PostScript 名、全名和显示名。
+  - 列表最多用前 16 项，超出记 warn。
+  - 粗体、斜体：先取字体族里的字重变体；变体没有这个字（例如 Heiti SC 的粗体比常规少一些字）时，在常规字体上合成，不能画 .notdef。主字体、回退列表、cascade 三条路都这样。【实测】修之前，不配回退列表时 U+2000–9FFF 里有 696 个（字, 样式）组合选到的字体没有这个字。
+  - 换字体配置用 `Renderer::set_font(FontConfig)`（配置热重载），网格和 UI 文字一起换；网格尺寸由 app 按自己的布局用 `grid_size_for` 重新算。
   - 非 Mono 版 Nerd Font 的图标比一格宽，会压到下一格。按码点约束宽度的表（Ghostty 有，MIT 许可）等真的看到这个问题再移植。
 - 缓存两级：
   1. `(cluster 首码点的 script, style) → FaceId`：粗粒度命中，避免每个汉字都调一次 CoreText。
