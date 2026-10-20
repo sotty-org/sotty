@@ -1,4 +1,4 @@
-//! 窗口左下角的状态条：鼠标悬停在超链接上时显示它真实指向的 URI，像浏览器那样。
+//! 网格区域左下角的状态条：鼠标悬停在超链接上时显示它真实指向的 URI，像浏览器那样。
 //! 终端里链接显示的文字可以和真实地址完全不同，用户在点之前应该能看到真实地址。
 
 use kelp_render::theme::UiColors;
@@ -12,18 +12,24 @@ const MAX_WIDTH: f32 = 560.0;
 const PAD_X: f32 = 8.0;
 const TEXT_PT: f32 = 11.0;
 
-/// 状态条在窗口里的位置（逻辑像素）。
-pub fn rect(window: Rect) -> Rect {
-    let w = (window.w - 2.0 * MARGIN).clamp(0.0, MAX_WIDTH);
-    Rect::new(MARGIN, (window.h - MARGIN - HEIGHT).max(0.0), w, HEIGHT)
+/// 状态条的位置（逻辑像素）：`area` 的左下角。`area` 是网格区域，竖排 tab 时状态条不能
+/// 压在侧栏上。
+pub fn rect(area: Rect) -> Rect {
+    let w = (area.w - 2.0 * MARGIN).clamp(0.0, MAX_WIDTH);
+    Rect::new(
+        area.x + MARGIN,
+        area.y + (area.h - MARGIN - HEIGHT).max(0.0),
+        w,
+        HEIGHT,
+    )
 }
 
 /// 重建状态条。`text` 为 `None` 时清空（不画）。`text` 应该已经去掉了控制字符和 bidi 字符。
 /// 颜色来自当前主题的 `UiColors`（overlay_*）。
-pub fn build(ui: &mut UiList, text: Option<&str>, window: Rect, colors: &UiColors) {
+pub fn build(ui: &mut UiList, text: Option<&str>, area: Rect, colors: &UiColors) {
     ui.clear();
     let Some(text) = text else { return };
-    let r = rect(window);
+    let r = rect(area);
     ui.rect(
         r,
         RectStyle {
@@ -68,6 +74,9 @@ mod tests {
         );
         let narrow = rect(Rect::new(0.0, 0.0, 200.0, 100.0));
         assert_eq!(narrow.w, 200.0 - 2.0 * MARGIN);
+        // 左侧竖排 tab：网格从 x=180 开始，状态条跟着网格走，不压在侧栏上。
+        let side = rect(Rect::new(180.0, 0.0, 1020.0, 800.0));
+        assert_eq!((side.x, side.y), (180.0 + MARGIN, 800.0 - MARGIN - HEIGHT));
     }
 
     #[test]

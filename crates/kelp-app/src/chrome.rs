@@ -40,6 +40,7 @@ pub struct ChromeInput {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chrome {
+    pub placement: TabPlacement,
     /// tab 栏（上方）或整条侧栏（左右，包括顶部的头部）。
     pub tab_strip: Rect,
     /// 顶部横条的高度：上方布局的 tab 栏高，左右布局的侧栏头部和标题条高。
@@ -81,6 +82,7 @@ pub fn layout(input: &ChromeInput) -> Chrome {
         TabPlacement::Top => {
             let tab_strip = Rect::new(0.0, 0.0, w, strip);
             Chrome {
+                placement: input.placement,
                 tab_strip,
                 strip_height: strip,
                 reserve_x,
@@ -96,6 +98,7 @@ pub fn layout(input: &ChromeInput) -> Chrome {
             if input.title_strip {
                 let title = Rect::new(sidebar, 0.0, rest, strip);
                 Chrome {
+                    placement: input.placement,
                     tab_strip,
                     strip_height: strip,
                     reserve_x,
@@ -105,6 +108,7 @@ pub fn layout(input: &ChromeInput) -> Chrome {
                 }
             } else {
                 Chrome {
+                    placement: input.placement,
                     tab_strip,
                     strip_height: strip,
                     reserve_x,
@@ -120,6 +124,7 @@ pub fn layout(input: &ChromeInput) -> Chrome {
             let header = Rect::new(rest, 0.0, sidebar, strip);
             let title = Rect::new(0.0, 0.0, rest, strip);
             Chrome {
+                placement: input.placement,
                 tab_strip,
                 strip_height: strip,
                 reserve_x,
@@ -136,6 +141,12 @@ pub fn contains(r: Rect, x: f32, y: f32) -> bool {
 }
 
 impl Chrome {
+    /// 逻辑 pt 坐标是否落在网格以外、归外壳处理的区域（tab 栏、侧栏、标题条）。这里的
+    /// 按下不交给内核，不开始选区。
+    pub fn in_chrome(&self, x: f32, y: f32) -> bool {
+        contains(self.tab_strip, x, y) || self.title_strip.is_some_and(|t| contains(t, x, y))
+    }
+
     /// 逻辑 pt 坐标是否落在拖动区。
     pub fn in_drag(&self, x: f32, y: f32) -> bool {
         self.drag.iter().any(|&r| contains(r, x, y))
@@ -378,6 +389,24 @@ mod tests {
             ..input(TabPlacement::Top)
         });
         assert_eq!(c.reserve_x, 0.0);
+    }
+
+    /// 竖排时标题条也归外壳：在它上面按下是拖窗口，不能变成在网格上开始选区（复查意见）。
+    #[test]
+    fn title_strip_belongs_to_the_chrome() {
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let c = layout(&input(placement));
+            let t = c.title_strip.expect("side layouts keep a title strip");
+            let (x, y) = (t.x + t.w / 2.0, t.y + t.h / 2.0);
+            assert!(c.in_chrome(x, y), "{placement:?}");
+            assert!(c.in_drag(x, y), "{placement:?}");
+            let g = c.grid;
+            assert!(!c.in_chrome(g.x + 10.0, g.y + 10.0), "{placement:?}");
+        }
+        // 上方布局：tab 栏是外壳，下面是网格
+        let c = layout(&input(TabPlacement::Top));
+        assert!(c.in_chrome(500.0, 10.0));
+        assert!(!c.in_chrome(500.0, 100.0));
     }
 
     #[test]
