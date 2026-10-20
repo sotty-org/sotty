@@ -464,6 +464,14 @@ pub enum FrameOutcome {
 ### 7.2 surface、resize、scale factor
 
 - 创建：app 建窗口，先隐藏，拿到 `scale_factor` → `Renderer::new` → 用 `cell_metrics` 算出窗口尺寸 → `request_inner_size` → `set_visible(true)`。顺序沿用原型。
+- 换 scale factor（窗口移到另一块屏）：`Renderer::set_scale_factor` 按新 scale 重建字体和字形缓存、更新 UI 的测量用的 scale，并让 pane 整屏重建；app 随后还会收到 Resized，调 `resize`。
+  - 离屏测试（`tests/scale.rs`）：同一个渲染器 2x → 1x → 2x，每一步的画面都和直接按新 scale 新建的渲染器逐像素一样，换回 2x 和一开始的画面一样。画面里有网格文字（中文、emoji、框线）、图片、UI 文字和图标（UI 每次按当前的测量重建），另外各有一次带选区、带预编辑。不重建字体、不更新 UI 的 scale、不让 pane 重建，任何一项都会让测试失败。
+  - 手动验证（交给用户）：
+    1. 内置屏和外接屏（DELL S2725QC）都接上，在"系统设置 → 显示器"里看两块屏各自的分辨率设置；
+    2. 打开 Kelp，运行一点有中文、颜色、框线的内容（例如 `ls -la`、`git log --graph`），再用 `chafa -f kitty` 显示一张图；
+    3. 把窗口从内置屏拖到外接屏，松手后看：文字清晰、不模糊，大小合适，tab 栏的字和图标没有错位，图片大小跟着格子走；
+    4. 再拖回内置屏，同样看一遍；跨在两块屏中间时内容按其中一块屏的 scale 画，这是 macOS 的行为；
+    5. 有输入法预编辑、有选区时各拖一次。
 - surface 格式选非 sRGB 的 `Bgra8Unorm`，`alpha_mode` 选 Opaque。透明背景以后再加。
 - 颜色空间【用户可以推翻：以后要做 P3 配置项时再考虑 Ghostty 的做法】：每次 `surface.configure` 之后把 CAMetalLayer 的 `colorspace` 设成 `kCGColorSpaceSRGB`（`gpu/layer.rs` 的 `after_configure`，和 contentsGravity 放在一起；渲染器里所有 configure 都走 `configure_surface`）。主题色、真彩色和图片纹理都是按 sRGB 写的，图片纹理画在同一个 layer 上，一起被修正。
   - 为什么要每次重设：SurfaceConfiguration 的 `color_space` 默认是 `Auto`，wgpu-types 30.0.1 的文档说对非 fp16 格式解析成 `Srgb`；wgpu-hal 30.0.1 `metal/surface.rs` 在 `Srgb` 时调用 `setColorspace(None)`，每次 configure（包括 resize）都会。
