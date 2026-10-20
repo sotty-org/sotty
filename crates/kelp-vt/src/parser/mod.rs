@@ -155,7 +155,8 @@ impl Parser {
             State::Escape => self.advance_esc(performer, byte),
             State::EscapeIntermediate => self.advance_esc_intermediate(performer, byte),
             State::OscString => self.advance_osc_string(performer, byte),
-            State::SosPmApcString => self.anywhere(performer, byte),
+            State::SosPmString => self.anywhere(performer, byte),
+            State::ApcString => self.advance_apc_string(performer, byte),
             State::Ground => unreachable!(),
         }
     }
@@ -312,6 +313,25 @@ impl Parser {
         }
     }
 
+    /// APC strings end the same way DCS strings do: ESC (the start of ST),
+    /// CAN or SUB. 0x9C is not treated as ST so UTF-8 in the body stays intact.
+    #[inline(always)]
+    fn advance_apc_string<P: Perform>(&mut self, performer: &mut P, byte: u8) {
+        match byte {
+            0x18 | 0x1A => {
+                performer.apc_end();
+                performer.execute(byte);
+                self.state = State::Ground
+            },
+            0x1B => {
+                performer.apc_end();
+                self.reset_params();
+                self.state = State::Escape
+            },
+            _ => performer.apc_put(byte),
+        }
+    }
+
     #[inline(always)]
     fn advance_esc<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         match byte {
@@ -332,7 +352,7 @@ impl Parser {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
             },
-            0x58 => self.state = State::SosPmApcString,
+            0x58 => self.state = State::SosPmString,
             0x59..=0x5A => {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
@@ -350,7 +370,11 @@ impl Parser {
                 self.osc_num_params = 0;
                 self.state = State::OscString
             },
-            0x5E..=0x5F => self.state = State::SosPmApcString,
+            0x5E => self.state = State::SosPmString,
+            0x5F => {
+                performer.apc_start();
+                self.state = State::ApcString
+            },
             0x60..=0x7E => {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
@@ -733,7 +757,8 @@ enum State {
     Escape,
     EscapeIntermediate,
     OscString,
-    SosPmApcString,
+    SosPmString,
+    ApcString,
     #[default]
     Ground,
 }
@@ -789,6 +814,18 @@ pub trait Perform {
     /// The previously selected handler should be notified that the DCS has
     /// terminated.
     fn unhook(&mut self) {}
+
+    /// Called when an application program command (`ESC _`) starts.
+    ///
+    /// Used by the kitty graphics protocol. SOS and PM strings are still
+    /// ignored.
+    fn apc_start(&mut self) {}
+
+    /// Pass a byte of the APC string body to the handler.
+    fn apc_put(&mut self, _byte: u8) {}
+
+    /// Called when an APC string is terminated.
+    fn apc_end(&mut self) {}
 
     /// Dispatch an operating system command.
     fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {}
@@ -855,6 +892,9 @@ mod tests {
         Print(char),
         Execute(u8),
         DcsUnhook,
+        ApcStart,
+        ApcPut(u8),
+        ApcEnd,
     }
 
     impl Perform for Dispatcher {
@@ -886,6 +926,18 @@ mod tests {
 
         fn unhook(&mut self) {
             self.dispatched.push(Sequence::DcsUnhook);
+        }
+
+        fn apc_start(&mut self) {
+            self.dispatched.push(Sequence::ApcStart);
+        }
+
+        fn apc_put(&mut self, byte: u8) {
+            self.dispatched.push(Sequence::ApcPut(byte));
+        }
+
+        fn apc_end(&mut self) {
+            self.dispatched.push(Sequence::ApcEnd);
         }
 
         fn print(&mut self, c: char) {
@@ -1499,6 +1551,50 @@ mod tests {
 
         assert_eq!(dispatcher.runs, ["a", "b"]);
         assert_eq!(dispatcher.dispatched, [Sequence::Print('中')]);
+    }
+
+    #[test]
+    fn apc_string() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, b"\x1b_Ga=q;AA\x1b\\x");
+
+        let body = b"Ga=q;AA".iter().map(|&b| Sequence::ApcPut(b));
+        let expected: Vec<_> = std::iter::once(Sequence::ApcStart)
+            .chain(body)
+            .chain([Sequence::ApcEnd, Sequence::Esc(vec![], false, b'\\'), Sequence::Print('x')])
+            .collect();
+        assert_eq!(dispatcher.dispatched, expected);
+    }
+
+    #[test]
+    fn apc_cancelled_by_can() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, b"\x1b_G\x18x");
+
+        assert_eq!(dispatcher.dispatched, [
+            Sequence::ApcStart,
+            Sequence::ApcPut(b'G'),
+            Sequence::ApcEnd,
+            Sequence::Execute(0x18),
+            Sequence::Print('x'),
+        ]);
+    }
+
+    #[test]
+    fn sos_and_pm_still_ignored() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, b"\x1bXsos\x1b\\\x1b^pm\x1b\\");
+
+        assert_eq!(dispatcher.dispatched, [
+            Sequence::Esc(vec![], false, b'\\'),
+            Sequence::Esc(vec![], false, b'\\'),
+        ]);
     }
 
     #[test]
