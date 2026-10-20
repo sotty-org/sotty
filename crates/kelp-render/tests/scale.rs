@@ -201,6 +201,7 @@ fn check(selection: bool, preedit: bool) {
     let mut r = renderer(2.0);
     let mut scene = Scene::new(selection, preedit);
     let at_2x = scene.draw(&mut r);
+    let (mut got_2x, mut fresh_2x) = (Vec::new(), Vec::new());
     for scale in [1.0, 2.0] {
         r.set_scale_factor(scale).unwrap();
         r.resize(((W as f64 * scale) as u32, (H as f64 * scale) as u32));
@@ -221,10 +222,50 @@ fn check(selection: bool, preedit: bool) {
             diff, 0,
             "selection={selection} preedit={preedit}: 换到 {scale}x 以后有 {diff} 个像素和新建的不一样"
         );
+        (got_2x, fresh_2x) = (got, want);
     }
     let back = scene.draw(&mut r);
     assert_eq!(back.len(), at_2x.len());
-    assert!(back == at_2x, "换回 2x 以后和一开始的画面不一样");
+    if back != at_2x {
+        // 偶发过一次（全量跑、负载高时），复现不了。失败时把能区分原因的信息都留下：是同一个渲染器
+        // 第二次画得不一样（back 和上一帧 got_2x 不同），还是两个新建的渲染器第一帧就不一样
+        // （at_2x 和 fresh_2x 不同）。两张图存在 CARGO_TARGET_TMPDIR 里
+        let w = (W * 2.0) as usize;
+        let summary = |a: &[u8], b: &[u8]| {
+            let (mut n, mut x0, mut y0, mut x1, mut y1) = (0, usize::MAX, usize::MAX, 0, 0);
+            for (i, (p, q)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+                if p != q {
+                    let (x, y) = (i % w, i / w);
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                "一样".to_string()
+            } else {
+                format!("{n} 个像素不同，范围 x {x0}..={x1} y {y0}..={y1}")
+            }
+        };
+        let dir = env!("CARGO_TARGET_TMPDIR");
+        for (name, img) in [("first", &at_2x), ("back", &back)] {
+            let path = format!("{dir}/scale-{selection}-{preedit}-{name}.png");
+            let mut e = png::Encoder::new(
+                std::fs::File::create(&path).unwrap(),
+                w as u32,
+                (H * 2.0) as u32,
+            );
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            e.write_header().unwrap().write_image_data(img).unwrap();
+        }
+        panic!(
+            "selection={selection} preedit={preedit}: 换回 2x 以后和一开始的画面不一样：{}。\
+             和上一帧 2x 比：{}；一开始和新建渲染器的 2x 比：{}。图存在 {dir}",
+            summary(&back, &at_2x),
+            summary(&back, &got_2x),
+            summary(&at_2x, &fresh_2x),
+        );
+    }
 }
 
 #[test]
