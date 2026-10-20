@@ -686,8 +686,21 @@ impl CoreTextFonts {
             },
         );
         drop(ctx);
+        // 彩色字体里也有单色的轮廓字形（比如单独的区域指示符 🇨：虚线框里一个字母），按上下文的
+        // 填充色画，默认是黑的，深色背景上就看不见。这种字形每个像素都是纯黑：改成蒙版，按前景色画
+        let kind = if pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[..3] == [0, 0, 0])
+        {
+            pixels = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+            GlyphKind::Mask
+        } else {
+            GlyphKind::Color
+        };
         RasterOutput {
-            kind: Some(GlyphKind::Color),
+            kind: Some(kind),
             width: bx.w as u16,
             height: bx.h as u16,
             offset: [
@@ -1286,6 +1299,20 @@ mod tests {
         );
         // 一家三口要占满大部分宽度；如果被拆成三个字形分别画，会是一个人那么窄或者超出
         assert!(out.width as u32 >= m.cell_w as u32, "宽度 {}", out.width);
+    }
+
+    /// 单独的区域指示符在 Apple Color Emoji 里是单色轮廓（虚线框加字母），按彩色画出来是纯黑，
+    /// 深色背景上看不见：要变成蒙版，按前景色画。真正的彩色 emoji 不受影响
+    #[test]
+    fn monochrome_glyphs_from_the_emoji_font_become_masks() {
+        let f = fonts(false);
+        let (r, out) = raster(&f, "\u{1f1e8}", Style::REGULAR, 1);
+        assert_eq!(r.kind, GlyphKind::Color, "{}", r.face.name());
+        assert_eq!(out.kind, Some(GlyphKind::Mask));
+        assert_eq!(out.pixels.len(), out.width as usize * out.height as usize);
+        assert!(coverage(&out) > 1000, "蒙版是空的");
+        let (_, flag) = raster(&f, "\u{1f1e8}\u{1f1f3}", Style::REGULAR, 2);
+        assert_eq!(flag.kind, Some(GlyphKind::Color));
     }
 
     #[test]

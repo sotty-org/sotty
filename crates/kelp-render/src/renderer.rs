@@ -156,7 +156,13 @@ pub struct Renderer {
     last_clear: Rgb,
     images: Images,
     image_pipeline: wgpu::RenderPipeline,
+    /// pane 实例上传用的暂存缓冲，帧与帧之间复用（`PaneView::upload`）
+    belt: wgpu::util::StagingBelt,
 }
+
+/// StagingBelt 每块的大小：打字时一帧的上传只占一小块；整屏重建时一次拷贝更大，belt 按需分配更大的块，
+/// 用完回到池里复用
+const BELT_CHUNK: u64 = 256 * 1024;
 
 /// 多少帧没画过的 UiList 释放缓存（约 5 秒 @120 Hz）
 const UI_CACHE_TTL: u64 = 600;
@@ -391,6 +397,7 @@ impl Renderer {
         let image_pipeline = image::pipeline(device, &layout, &images.layout, format);
         // 还没画过 pane 时用主题背景色清屏
         let theme_bg = cfg.theme.terminal.bg;
+        let belt = wgpu::util::StagingBelt::new(device.clone(), BELT_CHUNK);
         let r = Renderer {
             ctx,
             target,
@@ -421,6 +428,7 @@ impl Renderer {
             last_clear: theme_bg,
             images,
             image_pipeline,
+            belt,
         };
         r.write_globals();
         Ok(r)
@@ -799,8 +807,9 @@ impl Renderer {
         self.ctx.queue.submit([enc.finish()]);
         // 映射失败（设备丢了）时下面的 get_mapped_range 返回 Err，这里不用管
         buf.map_async(wgpu::MapMode::Read, .., |_| {});
-        // 带超时：GPU 迟迟不交回结果时不能让调用方（测试、压测）无限期等下去、CPU 为 0 地挂着
-        // （kelp-app 的测试有一次卡了 27 分钟）
+        // 带超时：GPU 迟迟不交回结果时不能让调用方（测试、压测）无限期等下去、CPU 为 0 地挂着。
+        // kelp-app 的测试有一次 CPU 为 0 地卡了 27 分钟，原因没查清，【推断】两种都可能：GPU 不交回
+        // 结果（这里的超时管这种），或者进程卡在 dyld（kelp-shell 有一次卡在 `_dyld_start`，超时管不到）
         if let Err(e) = device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: Some(READBACK_TIMEOUT),
@@ -876,7 +885,14 @@ impl Frame<'_> {
             };
             stats = pane.update(snap, &mut build);
             snap.damage.clear();
-            stats.upload_bytes = pane.upload(&r.ctx.device, &r.ctx.queue, &r.row_layout);
+            let encoder = self.encoder.as_mut().expect("设备没丢时一定有 encoder");
+            stats.upload_bytes = pane.upload(
+                &r.ctx.device,
+                &mut r.belt,
+                encoder,
+                &r.ctx.health,
+                &r.row_layout,
+            );
         }
         // 这个 pane 本帧要画，它引用的页本帧不能被后面的 pane 或 UI 淘汰（审查 #1）
         r.glyphs.touch_pages(pane.page_mask());
@@ -1254,6 +1270,8 @@ impl Drop for Frame<'_> {
 impl Renderer {
     /// 把本帧的新字形录进 encoder；图集扩层要重建 bind group，页被淘汰要在下一帧整屏重建
     fn finish_glyphs(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        // pane 的上传都在 present 之前录完了；这个 encoder 提交以后暂存块自动回收
+        self.belt.finish_and_recall_on_submit(encoder);
         let glyph_frame = self.glyphs.end_frame(&self.ctx.device, encoder);
         if glyph_frame.textures_changed {
             self.bind_group =
@@ -1313,6 +1331,67 @@ mod tests {
             FrameOutcome::Skipped(SkipReason::DeviceLost)
         ));
         assert_eq!((r.anim_deadline, r.backoff.until), (None, None));
+    }
+
+    /// pane 上传用的暂存块要在 GPU 用完以后回到池里复用。整屏每帧重建：
+    /// - 先连续 20 帧没调 present 就丢掉（Drop 也要回收，后面没有 present 替它补）；
+    /// - 再 20 帧正常 present，中间夹着丢掉的帧。
+    ///
+    /// 块数既不随帧数增长（忘了回收），稳态时池里也一直有空闲块（每帧换一个新 belt 的话是 0）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn staging_chunks_are_reused_across_frames() {
+        let ctx = GpuContext::new().unwrap();
+        let mut r = Renderer::new_offscreen(
+            ctx.clone(),
+            (640, 320),
+            1.0,
+            RenderConfig::default(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        // (active, closed, free)，取自 StagingBelt 的 Debug 输出
+        let chunks = |r: &Renderer| -> [usize; 3] {
+            let s = format!("{:?}", r.belt);
+            ["active_chunks: ", "closed_chunks: ", "free_chunks: "].map(|k| {
+                let at = s.find(k).unwrap() + k.len();
+                let n: String = s[at..].chars().take_while(char::is_ascii_digit).collect();
+                n.parse().unwrap()
+            })
+        };
+        let mut pane = PaneView::default();
+        let mut snap = RenderSnapshot::default();
+        snap.reset(40, 10);
+        for i in 0..40u32 {
+            for row in &mut snap.rows {
+                for (c, cell) in row.cells.iter_mut().enumerate() {
+                    cell.ch = char::from(b'a' + ((i as usize + c) % 26) as u8);
+                    cell.bg = kelp_core::Color::rgb(Rgb::new(i as u8, c as u8, 7));
+                }
+            }
+            snap.damage.full = true;
+            let rect = r.window_rect();
+            let mut f = r.begin_frame();
+            f.pane(&mut pane, &mut snap, rect);
+            if i < 20 || i % 3 == 0 {
+                drop(f);
+            } else {
+                f.present();
+            }
+            let _ = ctx.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(5)),
+            });
+            if i >= 5 {
+                let [a, c, free] = chunks(&r);
+                assert!(a + c + free <= 3, "第 {i} 帧暂存块没有回收: {:?}", r.belt);
+                // GPU 用完交回来的块先停在 belt 内部的 channel 里，下次分配才挪进空闲列表；
+                // recall 会先把它们挪过去（本帧的块已经在 submit 时挂上回收，这里没有别的副作用）
+                r.belt.recall();
+                let [_, _, free] = chunks(&r);
+                assert!(free >= 1, "第 {i} 帧池里没有空闲块: {:?}", r.belt);
+            }
+        }
     }
 
     #[test]

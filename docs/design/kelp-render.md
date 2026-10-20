@@ -301,6 +301,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 - 仍然是一个 pipeline、一次 `draw(0..4, 0..4N)`。
 - 段优先（先全部背景、再全部前景），而不是行优先，这样字形向上下溢出时不会被相邻行的背景盖住（原型同样的理由）。
 - 上传：对每个脏行，只有本行在这一段"原来有内容或现在有内容"时才上传这一段。打字时通常只传 bg + fg：200 列约 8 KB/行（原型 12.8 KB）。
+- 上传走渲染器的 `wgpu::util::StagingBelt`（每块 256 KiB，一次拷贝更大时按需分配更大的块），拷贝录进本帧的 encoder，submit 时挂上回收，GPU 用完回到池里复用。原来的 `queue.write_buffer` 每次调用都新建暂存缓冲，整屏 1.9 MB 要拷进全新的内存页，【实测】占整屏构建加上传的约三成。池只增不减：块用完回到池里，不释放。【推断】稳态只留下峰值时同时在飞的那几块，5K 整屏重建时大约 2 块各约 1 MB，不会无界增长。
 - 坐标和尺寸都是整数像素（origin、cell 尺寸、字形偏移都已取整），所以用 16 位整数存，画面和 f32 时逐像素一致；x 上限 32767 物理像素。
 - 还有一个小的**动态段**（容量 1024），放 IME 预编辑之外的浮层，例如以后的搜索高亮。第一版可以不启用。
 
@@ -529,6 +530,7 @@ pub enum FrameOutcome {
   - 设备丢了以后（复查员实测过：之前画一帧要上传新字形时，会在 `atlas/upload.rs` 映射 staging buffer 的 `expect` 处 panic；debug 构建会先在错误处理器里 panic，展开时再报错、再 panic，进程 abort）：
     - `begin_frame_at` 开头查到设备丢了，这一帧什么都不做，不碰 GPU，`present` 返回 `Skipped(SkipReason::DeviceLost)`。kelp-app 的 `needs_another_frame` 对它返回 false，不会再请求重绘；
     - 字形上传的 staging buffer 映射失败时，这批字形丢掉，计一次错误（`atlas/upload.rs` 的 `flush` 返回 false）。只在"设备已经无效、丢失回调还没来"的空档里会走到；
+    - pane 实例的暂存块映射失败时同样处理：这次上传丢掉、计一次错误，下次整块重传，行槽表也重传（`PaneView::upload`）；
     - `read_offscreen` 返回 None，映射回调不再 `expect`；
     - 丢失以后再报的错误（改尺寸、换字体时建资源等）是丢失的后果，debug 构建也只计数、不 panic。
     - 【事实，读 wgpu-core 30.0.1 源码】真的丢失时 wgpu 当场调丢失回调；`device.destroy()` 只把设备标成无效，要等队列里的工作做完、下一次 poll 时才调。所以测试里 destroy 之后要 poll 到回调来了再往下走；destroy 之后马上画帧，debug 构建仍会 panic（错误先于丢失回调到达），这个空档只有 destroy 才有，Kelp 自己不调 destroy。
@@ -674,7 +676,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 | 11 | 内存 | 200x50 窗口 | max RSS ≤ 120 MB | 99 MB |
 | 12 | 滚动（P1） | 400x120 `cat` 大文件 | 每帧上传 ≤ 100 KB | 全量 3 MB |
 
-正确性用离屏截图做 golden 测试（`Renderer::read_offscreen` 读回像素，带容差比较），首轮由用户看图确认：
+正确性用离屏截图做 golden 测试（`Renderer::read_offscreen` 读回像素，带容差比较），首轮由用户看图确认。`tests/golden.rs` 每类一张图：光标、下划线和删除线、组合字符、选区和属性、三种行高下的框线、中文。参考图放 `tests/golden/`，用户认可之前不提交：没有参考图时测试通过，结果写到 `$CARGO_TARGET_TMPDIR/golden-candidates/`；对不上时测试失败，结果也写到那里；`KELP_UPDATE_GOLDEN=1` 重写参考图。组合字符那张直接构造快照：kelp-vt 还没做 mode 2027，ZWJ 序列和肤色在内核里会拆成几格。下面是检查点：
 
 - 中文默认用 PingFang 并且不空白；简体字不混进日文字形。
 - 框线和块元素在行高 1.0 / 1.2 / 1.5 下上下左右都连续；圆角平滑。

@@ -942,11 +942,17 @@ impl PaneView {
         };
     }
 
-    /// 把重建过的行写进 GPU 缓冲；槽号连续的脏行合并成一次 write_buffer。返回写入的字节数。
+    /// 把重建过的行写进 GPU 缓冲；槽号连续的脏行合并成一次拷贝。返回写入的字节数。
+    ///
+    /// 经过渲染器的 StagingBelt 录进本帧的 encoder：`queue.write_buffer` 每次调用都新建一块暂存缓冲，
+    /// 整屏 1.9 MB 拷进全新的内存页，实测占了整屏重建上传的约三成。暂存映射失败（设备丢了）时这次
+    /// 上传丢掉、计一次错误，下次整块重传
     pub(crate) fn upload(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        belt: &mut wgpu::util::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+        health: &crate::gpu::GpuHealth,
         row_layout: &wgpu::BindGroupLayout,
     ) -> usize {
         let len = self.instances.len();
@@ -981,20 +987,42 @@ impl PaneView {
         let buffer = self.buffer.as_ref().unwrap();
         let stride = std::mem::size_of::<CellInstance>();
         let bytes = std::cell::Cell::new(0);
+        let failed = std::cell::Cell::new(false);
+        let mut put = |target: &wgpu::Buffer, offset: usize, data: &[u8]| {
+            let Some(size) = wgpu::BufferSize::new(data.len() as u64) else {
+                return;
+            };
+            let slice = belt.allocate(
+                size,
+                wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap(),
+            );
+            let Ok(mut view) = slice.get_mapped_range_mut() else {
+                failed.set(true);
+                return;
+            };
+            view.copy_from_slice(data);
+            drop(view);
+            encoder.copy_buffer_to_buffer(
+                slice.buffer(),
+                slice.offset(),
+                target,
+                offset as u64,
+                size.get(),
+            );
+            bytes.set(bytes.get() + data.len());
+        };
         if self.row_y_dirty && !self.row_y.is_empty() {
-            queue.write_buffer(
+            put(
                 self.row_y_gpu.as_ref().unwrap(),
                 0,
                 bytemuck::cast_slice(&self.row_y),
             );
-            bytes.set(self.row_y.len() * 4);
             self.row_y_dirty = false;
         }
-        let write = |range: std::ops::Range<usize>| {
-            bytes.set(bytes.get() + range.len() * stride);
-            queue.write_buffer(
+        let mut write = |range: std::ops::Range<usize>| {
+            put(
                 buffer,
-                (range.start * stride) as u64,
+                range.start * stride,
                 bytemuck::cast_slice(&self.instances[range]),
             );
         };
@@ -1031,7 +1059,11 @@ impl PaneView {
             write(SEGMENTS * n..len);
         }
         self.deco_gpu.copy_from_slice(&self.deco_new);
-        self.upload_all = false;
+        self.upload_all = failed.get();
+        self.row_y_dirty |= failed.get();
+        if failed.get() {
+            health.record_map_failure("实例暂存");
+        }
         self.dirty.iter_mut().for_each(|d| *d = false);
         bytes.get()
     }
@@ -1142,6 +1174,39 @@ fn is_graphics_element(ch: char) -> bool {
 mod tests {
     use super::*;
     use kelp_core::ViewPoint;
+
+    /// 设备丢了、暂存块映射不出来：这次上传整个丢掉、计一次错误，下次整块重传（行槽表也是）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn upload_retries_everything_when_staging_cannot_be_mapped() {
+        use crate::gpu::{GpuContext, GpuErrorPolicy};
+        let ctx = GpuContext::with_policy(GpuErrorPolicy::Log).unwrap();
+        let device = &ctx.device;
+        let row_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let mut belt = wgpu::util::StagingBelt::new(device.clone(), 1024);
+        let mut pane = PaneView::default();
+        pane.resize(4, 2);
+        device.destroy();
+        let errors = ctx.health.error_count();
+        let mut enc = device.create_command_encoder(&Default::default());
+        let bytes = pane.upload(device, &mut belt, &mut enc, &ctx.health, &row_layout);
+        assert_eq!(bytes, 0);
+        assert!(pane.upload_all && pane.row_y_dirty);
+        assert!(pane.dirty.iter().all(|d| !d), "脏行由整块重传兜住");
+        assert!(ctx.health.error_count() > errors, "映射失败要计数");
+    }
 
     fn span(a: (u16, u16), b: (u16, u16), rectangular: bool) -> SelectionSpan {
         SelectionSpan {
