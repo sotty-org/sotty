@@ -544,8 +544,12 @@ impl PaneView {
                 solid(x, y, cw, ch, bg)
             };
 
+            // kitty 的 Unicode placeholder 格子由图片覆盖，只画背景
             let skip = cell.flags.intersects(
-                CellFlags::WIDE_SPACER | CellFlags::LEADING_WIDE_SPACER | CellFlags::HIDDEN,
+                CellFlags::WIDE_SPACER
+                    | CellFlags::LEADING_WIDE_SPACER
+                    | CellFlags::HIDDEN
+                    | CellFlags::IMAGE_PLACEHOLDER,
             ) || (cell.ch == ' ' && cell.extra == 0)
                 || cell.ch == '\0';
             self.instances[FG * n + i] = if skip {
@@ -829,26 +833,37 @@ impl PaneView {
 
     /// 实例缓冲和要画的实例区间，Frame 在 present 时用它画。下划线段、删除线段整段为空时跳过：
     /// 空槽也要走顶点着色器，四段全画时 5K 整屏的 GPU 时间是原型的 1.8 倍（§8 实测）。
-    /// 按段的顺序给出，仍然是 背景 → 下划线 → 字形 → 删除线 → 浮层。
-    pub(crate) fn draw_info(
-        &self,
-    ) -> Option<(wgpu::Buffer, wgpu::BindGroup, Vec<std::ops::Range<u32>>)> {
+    /// 背景、文字（下划线 → 字形 → 删除线）、浮层分开给出，图片按层插在它们之间。
+    pub(crate) fn draw_info(&self) -> Option<GridDraw> {
         let buffer = self.buffer.clone()?;
         let rows = self.row_bind.clone()?;
         let n = self.n() as u32;
         let any = |k: usize| self.deco_gpu.iter().any(|d| d[k]);
-        let mut ranges = Vec::with_capacity(5);
-        ranges.push(BG as u32 * n..(BG as u32 + 1) * n);
+        let mut text = Vec::with_capacity(3);
         if any(0) {
-            ranges.push(UNDER as u32 * n..(UNDER as u32 + 1) * n);
+            text.push(UNDER as u32 * n..(UNDER as u32 + 1) * n);
         }
-        ranges.push(FG as u32 * n..(FG as u32 + 1) * n);
+        text.push(FG as u32 * n..(FG as u32 + 1) * n);
         if any(1) {
-            ranges.push(OVER as u32 * n..(OVER as u32 + 1) * n);
+            text.push(OVER as u32 * n..(OVER as u32 + 1) * n);
         }
-        ranges.push(SEGMENTS as u32 * n..self.buffer_len as u32);
-        Some((buffer, rows, ranges))
+        Some(GridDraw {
+            buffer,
+            rows,
+            bg: BG as u32 * n..(BG as u32 + 1) * n,
+            text,
+            overlay: SEGMENTS as u32 * n..self.buffer_len as u32,
+        })
     }
+}
+
+/// 一个 pane 的网格怎么画，见 `PaneView::draw_info`
+pub(crate) struct GridDraw {
+    pub buffer: wgpu::Buffer,
+    pub rows: wgpu::BindGroup,
+    pub bg: std::ops::Range<u32>,
+    pub text: Vec<std::ops::Range<u32>>,
+    pub overlay: std::ops::Range<u32>,
 }
 
 #[cfg(test)]

@@ -327,6 +327,24 @@ pub struct CellInstance {      // 24 B（原型 32 B）
 - 超出行尾时整体左移，保证插入点可见；第一版不折行。
 - 渲染端返回插入点的像素矩形：`renderer.ime_cursor_area() -> PxRect`，app 再调用 `Window::set_ime_cursor_area`，候选窗就会跟着走。
 
+### 5.9 内嵌图片（kitty graphics）
+
+接口见 `kelp_core::image` 和 kelp-core.md「内嵌图片」。代码在 `src/image/`。
+
+- **解码**：单独一个解码线程（不和字形 worker 抢 CPU）。PNG、RGB、RGBA 统一转成预乘 alpha 的 RGBA8，再用 2×2 盒式滤波生成整条 mip 链。不信任内核声明的尺寸，解码时再校验一遍；PNG 解码器的内存上限按声明尺寸给。解码失败的图记为 Failed，不画，也不影响其余内容。
+- **纹理缓存**：按 `ImageId` 缓存，每张图一个 `Rgba8Unorm` 纹理（和网格一样在 sRGB 空间混合）。
+  - 第一次见到某张图时交给解码线程，这一帧不画；解码完调用 waker，下一帧开始时上传。
+  - 连续 `ttl_frames`（默认 300）帧没画过就释放。
+  - 所有纹理（含 mip）总量不超过 `max_gpu_bytes`（默认 256 MB），超出时先淘汰最久没画过的；本帧在画的图不淘汰。
+  - 用 `Renderer::image_stats()` 可以查看缓存状态。
+- **几何**：从锚点格左上角加 `offset_px` 处开始画，尺寸直接用内核算好的 `size_px`，取样区域是 `src`。用 pane 的 scissor 裁剪，所以部分滚出视口（`row` 为负数）时可以正常显示。
+  - 片元着色器把 UV 夹在 `src` 往里缩半个像素的范围内，线性过滤不会混进 `src` 之外的像素。
+  - 采样器是三线性的，缩小时自动选 mip 级，截图缩小时不会出现摩尔纹。
+- **叠放**：每个 pane 按这个顺序画：BelowBackground 图片 → 背景 → BelowText 图片 → 下划线 / 字形 / 删除线 → AboveText 图片 → 光标浮层。默认背景色的格子没有背景实例，所以 BelowBackground 图片在这些格子里可见。同一层按快照的顺序画（内核已按 z 排好）。
+- **每帧重算**：图片实例每帧根据 `snap.images` 重新计算，一张图一次 draw。摆放很少，不需要做增量。
+- **placeholder**：带 `CellFlags::IMAGE_PLACEHOLDER` 的格子不画字形，背景照常画。
+- **测试**：离屏 golden 测试在 `tests/image.rs`，覆盖三种格式、三层遮挡、同层顺序、`src` / 偏移 / 像素尺寸、滚动和部分滚出视口、placeholder、TTL 淘汰后重新出现、显存上限、mip 过滤、坏 PNG。
+
 ## 6. 对内核 / 渲染快照接口的需求
 
 > 已定稿：接口以 `crates/kelp-core`（`snapshot.rs`、`grid.rs`、`color.rs`）为准，取舍记录见 `docs/design/kelp-core.md`。本节原先的扁平存储方案没有采用，已删去。
