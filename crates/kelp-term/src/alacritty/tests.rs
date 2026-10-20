@@ -437,3 +437,32 @@ fn huge_viewport_scrolls_are_clamped() {
     t.snapshot(&mut snap);
     assert_eq!(snap.viewport.display_offset, 0);
 }
+
+/// has_selection 不拼字符串，但结果要和 selection_text().is_some() 一致：没有选区、只按下
+/// 没拖（空选区）、拖出选区、清掉，各个阶段都对。
+#[test]
+fn has_selection_agrees_with_selection_text() {
+    let mut t = term(20, 3);
+    feed(&mut t, "hello world");
+    let agree = |t: &AlacrittyTerminal| {
+        assert_eq!(t.has_selection(), t.selection_text().is_some());
+        t.has_selection()
+    };
+    assert!(!agree(&t));
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 0, col: 0 },
+        kind: SelectionKind::Char,
+    });
+    agree(&t);
+    t.select(SelectOp::Update {
+        point: ViewPoint { row: 0, col: 4 },
+    });
+    assert!(agree(&t));
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 0, col: 7 },
+        kind: SelectionKind::Word,
+    });
+    assert!(agree(&t));
+    t.select(SelectOp::Clear);
+    assert!(!agree(&t));
+}

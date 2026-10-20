@@ -487,6 +487,15 @@ impl TerminalCore for AlacrittyTerminal {
         self.term.selection_to_string()
     }
 
+    /// 和 `selection_to_string` 用同一个判断（选区存在、能换算成非空范围），但不拼字符串。
+    fn has_selection(&self) -> bool {
+        self.term
+            .selection
+            .as_ref()
+            .and_then(|s| s.to_range(&self.term))
+            .is_some()
+    }
+
     fn hit_test(&self, point: ViewPoint) -> HitInfo {
         let p = self.point(point);
         let hyperlink = self.term.grid()[p].hyperlink().and_then(|h| {

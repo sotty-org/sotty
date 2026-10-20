@@ -291,7 +291,7 @@ impl CommandState for MenuState {
         // 同步时正借着（理论上不会和菜单回调重叠）就当作有，宁可多一次空操作，也不让 Cmd+C 变灰。
         self.active_core.try_borrow().map_or(true, |core| {
             core.as_ref()
-                .is_some_and(|core| core.lock().selection_text().is_some())
+                .is_some_and(|core| core.lock().has_selection())
         })
     }
 }
@@ -303,7 +303,7 @@ impl CommandState for App {
 
     fn has_selection(&self) -> bool {
         self.active_pane()
-            .is_some_and(|p| p.core().lock().selection_text().is_some())
+            .is_some_and(|p| p.core().lock().has_selection())
     }
 }
 
