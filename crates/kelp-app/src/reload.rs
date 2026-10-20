@@ -17,11 +17,16 @@ pub const DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// 关心的文件和目录。每个路径同时记原样和解析过符号链接的样子：dotfiles 常把配置放成
 /// 符号链接，FSEvents 按真实路径报事件（【推断】，见设计文档 §9.2）。
+///
+/// 比较两个 `Targets` 时也比较建的时候实际存在的目录：主题目录启动后才建时，路径没变，
+/// 但要重新监视才盯得上它。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Targets {
     files: Vec<PathBuf>,
     /// 这些目录里的任何 `.toml` 变了都算（用户主题目录）。
     toml_dirs: Vec<PathBuf>,
+    /// 建的时候存在的目录，就是要监视的目录。
+    existing: Vec<PathBuf>,
 }
 
 impl Targets {
@@ -40,28 +45,28 @@ impl Targets {
                 push_unique(&mut t.toml_dirs, real);
             }
         }
+        for file in &t.files {
+            if let Some(parent) = file.parent() {
+                push_unique(&mut t.existing, parent.to_path_buf());
+            }
+        }
+        for dir in &t.toml_dirs {
+            push_unique(&mut t.existing, dir.clone());
+        }
+        t.existing.retain(|d| d.is_dir());
         t
     }
 
-    /// 要监视的目录（不递归）：每个文件所在的目录，加上主题目录。不存在的目录跳过。
+    /// 要监视的目录（不递归）：每个文件所在的目录，加上主题目录。建 `Targets` 时不存在的
+    /// 目录跳过。
     pub fn dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        for file in &self.files {
-            if let Some(parent) = file.parent() {
-                push_unique(&mut dirs, parent.to_path_buf());
-            }
-        }
-        for dir in &self.toml_dirs {
-            push_unique(&mut dirs, dir.clone());
-        }
-        dirs.retain(|d| d.is_dir());
-        dirs
+        self.existing.clone()
     }
 
     /// 事件里的这个路径是不是我们关心的文件。目录里别的文件（比如 Kelp 自己写的会话记录）
-    /// 不算，免得自己触发重载。
+    /// 不算，免得自己触发重载。主题目录本身被建出来也算：重载之后才会重新监视，盯上它。
     pub fn matches(&self, path: &Path) -> bool {
-        if self.files.iter().any(|f| f == path) {
+        if self.files.iter().any(|f| f == path) || self.toml_dirs.iter().any(|d| d == path) {
             return true;
         }
         path.extension().is_some_and(|e| e == "toml")
@@ -99,7 +104,8 @@ pub struct Watcher {
 /// 开始监视。`on_change` 在 notify 的线程上调用，只应该给主线程发个消息。一个目录也
 /// 盯不上时返回 None，这时只能靠菜单里的 Reload configuration。
 ///
-/// 【限制】启动时配置目录还不存在，之后才建的，盯不到；重载一次（菜单）或者重启后才会盯上。
+/// 【限制】启动时配置目录还不存在，之后才建的，盯不到；手动重载一次（菜单）或者重启后才会
+/// 盯上。主题目录后建的没有这个问题：建目录的事件会触发重载，重载后重新监视。
 pub fn watch(targets: Targets, on_change: impl Fn() + Send + 'static) -> Option<Watcher> {
     let dirs = targets.dirs();
     let handler = move |event: notify::Result<notify::Event>| match event {
@@ -157,8 +163,9 @@ impl Debounce {
 pub struct Changes {
     /// 字号。运行时用 Cmd+=/- 调过的字号只在它变了时才被覆盖（设计文档 §9.2）。
     pub font_size: bool,
-    /// 字体族、回退列表、行高：要重建字体。
+    /// 字体族、回退列表：要重建字体。
     pub font_face: bool,
+    pub cell_height: bool,
     pub theme: bool,
     pub text: bool,
     pub window: bool,
@@ -168,9 +175,8 @@ impl Changes {
     pub fn between(old: &Config, new: &Config) -> Self {
         Changes {
             font_size: old.font.size != new.font.size,
-            font_face: old.font.family != new.font.family
-                || old.font.fallback != new.font.fallback
-                || old.font.cell_height != new.font.cell_height,
+            font_face: old.font.family != new.font.family || old.font.fallback != new.font.fallback,
+            cell_height: old.font.cell_height != new.font.cell_height,
             theme: old.theme != new.theme || old.colors != new.colors,
             text: old.text != new.text,
             window: old.window != new.window,
@@ -235,6 +241,27 @@ mod tests {
         assert!(t.dirs().is_empty());
         // 文件还不存在也能匹配（之后才建的）
         assert!(t.matches(&config));
+    }
+
+    /// 启动时配置目录在、themes/ 还没建。建了之后重新算出的 `Targets` 要和原来不同，
+    /// `watch_config` 才会重新监视；建目录这件事本身也要触发重载。
+    #[test]
+    fn themes_directory_created_later_is_picked_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let config = dir.join("config.toml");
+        let themes = dir.join("themes");
+        let before = Targets::new(&config, &[], Some(&themes));
+        assert_eq!(before.dirs(), std::slice::from_ref(&dir));
+
+        std::fs::create_dir(&themes).unwrap();
+        assert!(
+            before.matches(&themes),
+            "creating themes/ triggers a reload"
+        );
+        let after = Targets::new(&config, &[], Some(&themes));
+        assert_ne!(after, before);
+        assert_eq!(after.dirs(), [dir, themes]);
     }
 
     #[test]
@@ -326,6 +353,15 @@ mod tests {
         let mut new = old.clone();
         new.text.bold_is_bright = true;
         assert!(Changes::between(&old, &new).text);
+        let mut new = old.clone();
+        new.font.cell_height = 1.2;
+        assert_eq!(
+            Changes::between(&old, &new),
+            Changes {
+                cell_height: true,
+                ..Changes::default()
+            }
+        );
     }
 
     #[test]

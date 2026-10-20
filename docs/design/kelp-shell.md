@@ -112,8 +112,10 @@
 - 处理方式：
   - `titlebar_metrics` 全屏时也照常读 `contentLayoutRect`，不直接返回 0：标题栏没压在内容上时，读出来就是 0；一直压着时，tab 栏照样让出这一段高度；
   - 红绿灯只算还在我们窗口里的按钮。【推断】全屏时系统把按钮挪到另建的标题栏窗口里，这时 `buttons` 为 None，`chrome.rs` 就把红绿灯的让位收回，tab 栏从 x = 0 开始；
-  - 标题栏高度为 0 时，tab 栏用 `FALLBACK_STRIP`（32 pt）的高度，贴着屏幕顶边；
-  - 第一版**不让出菜单栏高度**。滑出的菜单栏会不会盖住 tab、盖住后能不能点到，交给用户验证（§7 第 5 项），有问题再改。
+  - 全屏时 tab 栏一律用 `FALLBACK_STRIP`（32 pt）的高度。`titlebar_metrics` 多返回一个 `fullscreen`；
+  - 【推断】（复查意见）开了"全屏时始终显示菜单栏"时，系统的标题栏是另一个窗口，一直盖在内容顶部，下面的 tab 点不到。所以全屏时 `titlebar_metrics` 读到的高度不当作 tab 栏的高度，而是**偏移**：整个布局往下让开这一段，tab 栏从它下面开始（`chrome::layout` 里 `fullscreen && titlebar_height > 0` 的分支）；
+  - 【推断】菜单栏没设成始终显示时，鼠标移到屏幕顶部，菜单栏和标题栏滑出来，`contentLayoutRect` 跟着变。照单全收的话，每次滑出、收回都会重排网格、给子进程发 SIGWINCH。所以每轮事件之后重读时，全屏下**只有标题栏高度变了**、又离上次 `Resized` 超过 1 秒（`FULLSCREEN_SETTLE`）的，沿用旧值（`chrome::settled_input`）。刚进全屏那一阵、窗口尺寸也变了的，照常重排。滑出的菜单栏会盖住 tab 栏，这是系统行为，不让位；
+  - 以上都是推断，系统的实际表现交给用户验证（§7 第 5 项）。
 - 每次 `Resized` 和 `ScaleFactorChanged` 都重新调一次 `titlebar_metrics`，读几个 frame 的开销可以忽略。【推断】进出全屏的动画结束时、窗口刚显示出来时，标题栏几何可能在最后一次 `Resized` 之后才变，所以 app 在每轮事件之后（`about_to_wait`）再读一次，结果变了才重排；创建窗口时也是先 `set_visible(true)` 再读。
 
 ### 2.6 外观和窗口背景
@@ -248,13 +250,19 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 - 不新增外观 API：winit 的 `set_theme` 够用。
 - 【待对齐】`Rect` 是否复用 kelp-render 的 `Rect`？kelp-platform 现在不依赖 kelp-render，我倾向在 platform 里自己定义一个最小结构，由 app 负责转换，不给 platform 增加依赖。
 
+**规则：持有内核锁时不能进嵌套的 run loop**（复查意见）。`runModal`、`NSAlert.runModal`、同步的 `beginSheet` 等待之类会在当前调用里转一个新的 run loop，期间 winit 和我们的回调照常被调用；PTY 线程这时等着同一把内核锁，主线程上的回调再去拿锁就死锁了。所以：
+
+- 拿着 `core.lock()` 的作用域里只做内核操作，不调任何可能弹窗、等用户的平台函数；
+- 要用户确认的事（比如 kelp-aa 的粘贴确认 `confirm_sheet`），用不阻塞的 sheet 加完成回调，回调里再重新拿锁；
+- 配置问题的提示（`show_notice`）也是不阻塞的，调用时不持锁。
+
 ## 7. 测试和手动验证
 
 **自动测试（不开窗口）**
 
 | 测试 | 位置 | 内容 |
 |---|---|---|
-| 区域划分 | `kelp-app/src/chrome.rs` 单元测试 | 三种位置下各区域互不重叠、拼起来覆盖整个窗口；拖动区和网格不相交；红绿灯不和任何 tab 重叠；全屏时让位收回；窗口比侧栏还窄时不出现负宽度；NaN、无穷大的输入换成默认值 |
+| 区域划分 | `kelp-app/src/chrome.rs` 单元测试 | 三种位置下各区域互不重叠、拼起来覆盖整个窗口；拖动区和网格不相交；红绿灯不和任何 tab 重叠；全屏时让位收回，标题栏一直盖着时整个布局往下让开，菜单栏滑出时不重排；窗口比侧栏还窄时不出现负宽度；NaN、无穷大的输入换成默认值 |
 | tab 布局 | `tabbar.rs` 单元测试 | 竖排的命中测试、滚动、活动 tab 完整露出 |
 | 双击设置解析 | `kelp-platform` 单元测试 | `Maximize` / `Minimize` / `None` / 缺失 / 旧键 / 未知值 |
 | 标题栏几何 | `kelp-platform/tests/macos_titlebar.rs`（harness = false，主线程） | 用**不显示**的 NSWindow 跑 `titlebar_metrics`：高度等于 `contentLayoutRect` 推出来的值，按钮在标题栏内并且垂直居中；内容视图换成翻转的视图（winit 的视图就是翻转的）时结果不变；标题栏空白处的 hitTest 落在 content view 上（系统行为变了会第一时间发现） |
@@ -292,7 +300,8 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
    - 进入原生全屏，tab 栏应该从最左边开始（不再给红绿灯让位）；
    - 鼠标移到屏幕顶部时，滑出的菜单栏会不会盖住 tab，被盖住时还能不能点到 tab；
    - 退出全屏后，红绿灯和 tab 栏的位置要恢复原样，不用动鼠标或者改窗口大小就该是对的（进出全屏后、窗口刚打开时，tab 栏都不应该先停在旧位置）；
-   - 在 系统设置 → 控制中心 →「自动隐藏和显示菜单栏」里选"永不"（全屏时也一直显示菜单栏），再进全屏：tab 栏不应该被标题栏或菜单栏盖住，tab 能点到。
+   - 在 系统设置 → 控制中心 →「自动隐藏和显示菜单栏」里选"永不"（全屏时也一直显示菜单栏），再进全屏：tab 栏不应该被标题栏或菜单栏盖住，tab 能点到；
+   - 改回默认设置再进全屏，在终端里跑 `trap 'echo WINCH' WINCH; while :; do sleep 1; done`，然后把鼠标反复移到屏幕顶部让菜单栏滑出、收回：不应该打印 WINCH，网格不跳动。
 6. 竖排 tab：在 `~/.config/kelp/config.toml` 里依次写 `[window] tab_position = "left"`、`"right"`、`"top"` 并保存，每次窗口马上换布局，不用重启。左、右两种各看一遍：
    - 红绿灯不压在 tab 上；左侧布局时 "+" 在侧栏头部右端，右侧布局时标题条上的标题文字不被红绿灯挡住；
    - 开十几个 tab，侧栏放不下时，切到最后一个 tab（Cmd+9），它完整露出来；
@@ -457,14 +466,14 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 ### 9.2 热重载
 
 - **文件监视用 `notify` 8.2**，不在 kelp-platform 里自己封装 FSEvents：
-  - 【事实】notify 8.2.0 的许可是 CC0-1.0，在 `deny.toml` 的白名单里。它在 macOS 上默认的后端依赖 fsevent-sys 4.1.0（MIT），notify-types 2.0.0 是 MIT OR Apache-2.0。完整的依赖树在接入时用 `cargo deny check licenses` 查。
+  - 【事实】notify 8.2.0 的许可是 CC0-1.0，在 `deny.toml` 的白名单里。它在 macOS 上默认的后端依赖 fsevent-sys 4.1.0（MIT），notify-types 2.1.0（Cargo.lock 里的版本）是 MIT OR Apache-2.0。完整的依赖树在接入时用 `cargo deny check licenses` 查。
   - 理由：以后上 Windows、Linux 时，notify 已经有 ReadDirectoryChangesW 和 inotify 的后端，我们不用自己写三套 unsafe 代码。WezTerm 也用它（theming §8）。
 - **监视哪些路径**（都不递归）：
   - 配置文件所在的目录：编辑器保存时常是"写临时文件再改名"，只盯文件本身会丢事件；
   - `themes/` 目录；
   - `theme` 写成绝对路径时，那个文件所在的目录；
   - 上面的路径是符号链接时（dotfiles 常这样放），还要盯 `canonicalize` 之后真实所在的目录。【推断】FSEvents 按真实路径报事件，改 dotfiles 仓库里的文件时，`~/.config` 那边收不到。
-  - 每次重载之后重新算一遍要盯的路径（主题可能换了）。
+  - 每次重载之后重新算一遍要盯的路径（主题可能换了）。比较新旧路径时，把实际存在的目录也算进去：启动时 `themes/` 还没建，之后才建的，路径一样但存在与否变了，要重新监视。建 `themes/` 目录这个事件本身也会触发重载，所以不用手动重载就能盯上。
 - **去抖 100 ms，在主线程上做**：notify 的回调线程只过滤路径，然后 `proxy.send_event(UserEvent::ConfigChanged)`。app 收到后把 `reload_at` 设成"现在 + 100 ms"，后面再来的事件会把它往后推。到点后在 `about_to_wait` 里重载，用的是和 `agent_wake_at` 一样的 `WaitUntil` 机制，不另开定时线程，也不引入 debouncer crate。
 - **重载的流程**：
   1. 调 `config::load`，再解析主题；
@@ -479,14 +488,16 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   | 都没变 | 什么也不做 |
 
   - 比较的是"主题解析的结果"而不是配置里的名字，这样只改了主题文件内容时也能生效。
-- **字号和 Cmd+=/-/0 的关系**：Cmd+=/- 改的是运行时的字号，不写回配置文件。重载时，配置里的 `font.size` 没变就保留用户临时调过的字号；变了就以新配置为准。Reset font size（Cmd+0）回到配置里的值。
+- **字号和 Cmd+=/-/0 的关系**：Cmd+=/- 改的是运行时的字号，不写回配置文件。重载时，配置里的 `font.size` 没变就保留用户临时调过的字号；变了就以新配置为准。Reset font size（Cmd+0）回到配置里的值。按住 Cmd+= 自动重复时，命令只记下要的字号，每轮事件结束时（`about_to_wait`）才交给渲染器，所以一轮里的几次合成一次重建字体、reflow 和 SIGWINCH。
 - **出错时**：
-  - 重载时文件有语法错、或者读不出来：**整份保留旧配置**，不退回默认值（WezTerm、Alacritty 的做法，theming §8）。启动时没有旧配置，才用默认值。`config::Loaded` 要多一个字段，区分"整份不可用"和"单项有问题"；
-  - 单项有问题：照常应用其余部分，报问题；
+  - 重载时文件有语法错、或者读不出来：**整份保留旧配置**，不退回默认值（WezTerm、Alacritty 的做法，theming §8）。启动时没有旧配置，才用默认值。`config::reload` 返回 `Reloaded::{Loaded, Empty, Unusable}`；
+  - 文件是 0 字节：当作不可用，保留旧配置。有些编辑器保存时先截断再写，重载正好读在中间就是空文件。自动重载时不提示，等写完的那个事件再读；手动重载时提示 "the file is empty"。真想回到默认值就删掉文件；
+  - 单项有问题：照常应用其余部分，报问题。写了但不能用的项，启动时换成默认值，**重载时保留正在用的值**，问题的结尾分别是 "using the default" 和 "keeping the previous value"。没写的项一律用默认值，删掉一个键就是要默认值；
+  - 提示的正文分两段：先是问题（整份没用上时后面跟一句 "Kelp kept the previous settings."），再是读进来了但还不能马上生效的项（比如 "apply after Kelp restarts"），两段之间空一行，结语不跟在后者后面；
   - 报问题沿用 kelp-aa 现有的窗口提示（`report_config_problems`）。问题列表和上次一样时不再提示，免得每保存一次就弹一次。顶部的浮层和 "Open config file" 按钮（theming §10.1）以后再做。
 - **菜单**：在应用菜单里加 "Reload configuration"（⌘⇧,，和 Ghostty 一样）。【实测】（进程内合成 NSEvent）key equivalent 要写成 Shift 之后的字符 `<` 加 Cmd+Shift；写 `,` 加 Shift 匹配不上，和 Cmd+Shift+[ 要写 `{` 是同一回事。真实键盘上的表现放进手动验证。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
 - 只看关心的文件：目录里别的文件（Kelp 自己写的会话记录、编辑器的交换文件）变了不触发。【限制】启动时配置目录还不存在、之后才建的，盯不到，要用菜单重载一次或者重启。
-- 在 `set_font` 进 main 之前，改字体族、回退列表、行高时，提示 "apply after Kelp restarts"；改字号马上生效。
+- 在 `set_font` 接上之前，改字体族、回退列表时提示 "apply after Kelp restarts"；改字号马上生效。`cell_height`、`theme`、`[colors]`、`[text]` 还没接到渲染端，启动时也没用上，所以提示 "not used yet"，不说"重启后生效"。`[window]` 改了马上重新划分窗口。
 - 【待验证】Kelp 自己会不会触发重载：Kelp 从不写配置文件，只有 `kelp import --write` 会写，那时触发一次重载正好。
 
 ### 9.3 配置导入（`kelp import`）
@@ -507,6 +518,10 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 - **输出**：
   - 默认把生成的 `config.toml` 片段打印到 stdout，主题写进 `~/.config/kelp/themes/`（同名文件已存在时不覆盖，改名后再写，并在报告里说明）；
   - 加 `--write` 时：配置文件不存在就直接写；已经存在就写成 `config.imported.toml`，让用户自己合并（theming §9.5 第 1 条）。
+  - **写文件一律不覆盖已有的文件**，检查和写入之间不留空档（复查意见）：
+    - 写 `config.imported.toml` 和主题文件：用 `OpenOptions::create_new`（`O_CREAT | O_EXCL`）打开。返回 `AlreadyExists` 就换个名字（`config.imported-2.toml`、`nord-2.toml`……）再试，不先用 `exists()` 判断；
+    - 直接写 `config.toml`（文件不存在时）：先在同一目录写临时文件（`create_new`、写完 `sync_all`），再用 `renamex_np(tmp, config, RENAME_EXCL)` 放过去，目标已存在时失败、不覆盖。【事实】`man 2 renamex_np`：`RENAME_EXCL` 要文件系统支持（`VOL_CAP_INT_RENAME_EXCL`），不支持时返回错误，这时退回 `link(tmp, config)` 再删临时文件，`link` 在目标已存在时同样失败。这样热重载也不会读到写了一半的文件；
+    - 主题文件同名要改名时，走同一套逻辑。
   - 最后打印一份报告，分"已映射""近似映射""未映射"三栏，每个键都列出来。快捷键不导入，列在"未映射"里。
 - 导入时，如果引用的主题名在 Kelp 里有同名的自带主题，就直接引用；没有的话，把颜色展开写成主题文件（theming §9.2）。
 - `.itermcolors`：用 `plist` crate 读（MIT，接入时先跑 `cargo deny` 查），只导入主题。`Color Space` 是 P3 或 Calibrated 时要转换色彩空间，theming §9.1 记为待验证，做到这一步时先实测。

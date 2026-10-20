@@ -147,6 +147,7 @@ mod macos {
         let m = metrics(&window);
         assert_eq!(m, expected, "flipped view must match the unflipped one");
         assert!(m.height > 0.0 && m.buttons.is_some(), "{m:?}");
+        assert!(!m.fullscreen, "{m:?}");
 
         assert!(!window.isVisible() && !plain.isVisible());
         window.close();

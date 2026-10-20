@@ -17,6 +17,9 @@ pub struct TitlebarMetrics {
     pub height: f64,
     /// 红绿灯三个按钮的并集。全屏、按钮隐藏或者不在内容视图里时为 None。
     pub buttons: Option<Rect>,
+    /// 窗口在原生全屏里。这时 `height` 是系统另建的标题栏窗口盖住的高度，不是给我们画
+    /// tab 栏的地方（设计文档 §2.5）。
+    pub fullscreen: bool,
 }
 
 /// 双击标题栏时系统设置要求的动作。Fill 的取值还没查到（设计文档 §2.4），先按 Zoom 处理。
