@@ -197,7 +197,11 @@ impl Drop for ServerHandle {
 }
 
 fn serve(stream: UnixStream, handler: &Handler, deadline: Instant) -> io::Result<()> {
-    let mut writer = stream.try_clone()?;
+    let mut writer = DeadlineWriter {
+        stream: stream.try_clone()?,
+        deadline,
+        set: UnixStream::set_write_timeout,
+    };
     let reader = DeadlineReader {
         stream,
         deadline,
@@ -229,7 +233,6 @@ fn serve(stream: UnixStream, handler: &Handler, deadline: Instant) -> io::Result
         let reply = handler(incoming);
         if let Some(id) = id {
             let result = reply.unwrap_or_else(|| Err("request not supported".into()));
-            set_timeout(&writer, deadline, UnixStream::set_write_timeout)?;
             writer.write_all(&encode_response(&id, result))?;
         }
     }
@@ -245,14 +248,51 @@ struct DeadlineReader {
 
 impl Read for DeadlineReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            set_timeout(&self.stream, self.deadline, self.set)?;
-            match self.stream.read(buf) {
-                // 超时可能比截止时间早一点醒（Linux 的 SO_RCVTIMEO 按 jiffies 计，会早不到一个
-                // tick）：没到截止时间就接着读，到了由 set_timeout 报 TimedOut。
-                Err(err) if is_timeout(&err) && Instant::now() < self.deadline => continue,
-                result => return result,
-            }
+        let stream = &self.stream;
+        until_deadline(stream, self.deadline, self.set, || {
+            let mut s = stream;
+            s.read(buf)
+        })
+    }
+}
+
+/// 写的那一半：和 [`DeadlineReader`] 一样，每次写之前把超时设成离截止时间还剩多少。回复
+/// 可能比 socket 缓冲区大，`write_all` 会分几次写，每次都重新设。
+struct DeadlineWriter {
+    stream: UnixStream,
+    deadline: Instant,
+    /// 设写超时，就是 `UnixStream::set_write_timeout`；测试换成提前醒的。
+    set: fn(&UnixStream, Option<Duration>) -> io::Result<()>,
+}
+
+impl Write for DeadlineWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let stream = &self.stream;
+        until_deadline(stream, self.deadline, self.set, || {
+            let mut s = stream;
+            s.write(buf)
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 设好超时后做一次读或写。超时可能比截止时间早一点醒（Linux 的 SO_RCVTIMEO、SO_SNDTIMEO
+/// 按 jiffies 计，会早不到一个 tick）：没到截止时间就重设超时再做，到了由 set_timeout 报
+/// TimedOut。
+fn until_deadline<T>(
+    stream: &UnixStream,
+    deadline: Instant,
+    set: fn(&UnixStream, Option<Duration>) -> io::Result<()>,
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        set_timeout(stream, deadline, set)?;
+        match op() {
+            Err(err) if is_timeout(&err) && Instant::now() < deadline => continue,
+            result => return result,
         }
     }
 }
@@ -531,6 +571,26 @@ mod tests {
             set: early,
         };
         let err = reader.read(&mut [0u8; 8]).unwrap_err();
+        assert!(is_timeout(&err), "{err}");
+        assert!(Instant::now() >= deadline, "{:?}", started.elapsed());
+    }
+
+    /// 复查建议：写的一半也不能因为超时早醒而提前切断。对端不读，缓冲区写满以后每次写最多
+    /// 等 20 ms，要一直写到截止时间才以超时结束。
+    #[test]
+    fn an_early_write_timeout_does_not_end_the_connection_before_the_deadline() {
+        fn early(stream: &UnixStream, t: Option<Duration>) -> io::Result<()> {
+            stream.set_write_timeout(t.map(|t| t.min(Duration::from_millis(20))))
+        }
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(300);
+        let mut writer = DeadlineWriter {
+            stream,
+            deadline,
+            set: early,
+        };
+        let err = writer.write_all(&vec![0u8; 16 << 20]).unwrap_err();
         assert!(is_timeout(&err), "{err}");
         assert!(Instant::now() >= deadline, "{:?}", started.elapsed());
     }
