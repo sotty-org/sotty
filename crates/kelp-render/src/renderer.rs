@@ -698,8 +698,9 @@ impl Frame<'_> {
         let mut stats = PaneStats::default();
         let origin = [x0 + pad, y0 + pad];
         // 同步输出中内核没写快照，平时不用动；但如果图集页被淘汰过（别的 pane 干的）、或者度量和位置变了，
-        // 已有的实例会画错字（复查 #3）。这时用快照里现有的行整屏重建，但不清 damage：同步结束后的
-        // 变化照常由下一帧吸收。
+        // 已有的实例会画错字（复查 #3）。这时用快照里现有的行整屏重建。快照里残留的 damage（同步开始前
+        // 没吸收的滚动）也在这次吸收掉，要清掉，否则同步结束后同一次滚动会再用一次，行就错位了。
+        // 内核在同步期间不碰快照，所以这里清掉的不会有同步期间的变化。
         let stale = pane.is_stale(
             r.glyphs.atlas_epoch(),
             r.generation,
@@ -716,9 +717,7 @@ impl Frame<'_> {
                 generation: r.generation,
             };
             stats = pane.update(snap, &mut build);
-            if !snap.sync_held {
-                snap.damage.clear();
-            }
+            snap.damage.clear();
             stats.upload_bytes = pane.upload(&r.ctx.device, &r.ctx.queue, &r.row_layout);
         }
         // 这个 pane 本帧要画，它引用的页本帧不能被后面的 pane 或 UI 淘汰（审查 #1）
