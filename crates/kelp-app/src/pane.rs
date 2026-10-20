@@ -169,7 +169,12 @@ impl Pane {
 
     /// 前台有没有 shell 以外的任务在跑（只计数时用它，不读整组进程）。
     pub fn is_running(&self) -> bool {
-        let pgid = self.foreground_pgid();
+        self.busy(self.foreground_pgid())
+    }
+
+    /// `pgid` 这个前台进程组是不是 shell 以外的任务。调用方读一次前台进程组，判断和后续
+    /// 读进程信息都用这一个值：分开读两次的话，中间前台可能已经换了。
+    fn busy(&self, pgid: Option<i32>) -> bool {
         let leader_parent = pgid
             .and_then(|g| u32::try_from(g).ok())
             .and_then(kelp_agents::process::parent_pid);
@@ -185,10 +190,11 @@ impl Pane {
     /// 前台有 shell 以外的任务在跑时，返回它的名字（关 tab、退出前要确认）。shell 空闲、
     /// 子进程已经退出时是 `None`。读进程表，只在关闭的时候调。
     pub fn running_process(&self) -> Option<String> {
-        if !self.is_running() {
+        let pgid = self.foreground_pgid();
+        if !self.busy(pgid) {
             return None;
         }
-        let pgid = self.foreground_pgid()?;
+        let pgid = pgid?;
         let procs = kelp_agents::process::process_group(pgid);
         // 进程表读不到（比如别的用户的进程）也照样算在跑，只是说不出名字。
         Some(crate::closing::process_name(&procs, pgid).unwrap_or_else(|| "a program".to_owned()))
@@ -199,11 +205,11 @@ impl Pane {
     /// 读不到，`cwd` 是 None。
     // 以后 kelp-core 暴露 OSC 133 的语义区，可以改用"是否在 C 和 D 之间"判断前台是不是 shell。
     pub fn foreground_cwd(&self) -> Foreground {
-        if !self.is_running() {
+        let pgid = self.foreground_pgid();
+        if !self.busy(pgid) {
             return Foreground::Shell;
         }
-        let cwd = self
-            .foreground_pgid()
+        let cwd = pgid
             .and_then(|g| u32::try_from(g).ok())
             .and_then(kelp_agents::process::cwd)
             .filter(|p| p.is_absolute());
@@ -495,7 +501,6 @@ impl Pane {
         }
     }
 
-    /// 程序用 OSC 7 报告的当前目录（kelp-vt 已经解码成绝对路径；不支持的后端没有）。
     /// 子进程用 OSC 7 报告的工作目录。host 不是本机（ssh 里的会话）时是 None：那是远端的
     /// 路径，本机就算有同名目录也不是它。
     pub fn cwd(&self) -> Option<PathBuf> {
