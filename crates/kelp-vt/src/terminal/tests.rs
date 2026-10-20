@@ -2128,6 +2128,25 @@ fn input_ending_at_eol_returns_to_output() {
     }
 }
 
+/// DECRC 不恢复 OSC 133 的语义区（libghostty 的 SavedCursor 里没有它）。
+#[test]
+fn restore_cursor_keeps_the_semantic_area() {
+    let mut t = term();
+    t.advance(
+        b"out\x1b7\r\n\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b8",
+        Instant::now(),
+    );
+    assert_eq!(t.cursor_state(), (3, 0, false));
+    assert!(t.cursor_at_prompt(), "回到第 0 行，但还在输入区里");
+    // 在 133;B 的输入区里保存，换成 133;I 以后恢复：恢复后仍然到行尾结束。
+    let mut t = term();
+    t.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b7\x1b]133;I\x07\x1b[3;1H\x1b8ls\r\n",
+        Instant::now(),
+    );
+    assert!(!t.cursor_at_prompt(), "133;I 的到行尾结束也不随 DECRC 变");
+}
+
 /// 133;A 先 fresh-line：光标不在第 0 列就回车换行，提示符从新的一行开始；pending wrap 时是硬换行。
 #[test]
 fn prompt_start_begins_a_fresh_line() {

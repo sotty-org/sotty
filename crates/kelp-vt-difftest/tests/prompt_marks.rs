@@ -238,6 +238,15 @@ fn prompt_marks_match_libghostty() {
                 f("o\r\n"),
             ],
         ),
+        // DECRC 不恢复语义区：光标回到没有标记的行上，还在输入区里。
+        (
+            "输出里 DECSC，输入里 DECRC",
+            vec![f("out\x1b7\r\n"), f(format!("{A}$ {B}ls")), f("\x1b8")],
+        ),
+        (
+            "B 的输入区里 DECSC，换成 I 以后 DECRC 再回车",
+            vec![f(format!("{A}$ {B}\x1b7{I}\x1b[3;1H\x1b8ls")), f("\r\n")],
+        ),
         // 133;A 先 fresh-line，提示符标在新的一行上。
         ("输出没换行就 A", vec![f("out"), f(format!("{A}$ {B}"))]),
         (
