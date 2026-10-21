@@ -4,9 +4,14 @@
 //! 通知、输入法、无障碍用原生实现，放在这里；tab 栏、侧栏等 chrome 由 kelp-render 自绘。
 //! 这里只接收平台无关的描述（比如 [`MenuBarSpec`]），内容由 app 的命令表生成。
 
+mod clipboard;
 mod window;
 
 // 菜单 spec 的定义在 kelp-appcore（第 0 阶段第 3 步），这里照旧导出，调用方不用改。
+pub use clipboard::{
+    ClipboardKinds, ClipboardSnapshot, clipboard_read_file_urls, clipboard_read_png,
+    clipboard_read_text, clipboard_snapshot,
+};
 pub use kelp_appcore::spec::{
     CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec,
 };

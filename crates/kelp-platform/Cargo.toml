@@ -18,7 +18,12 @@ objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
 
+# 非 macOS 暂时用 arboard 读文本（src/clipboard.rs）。macOS 直接用 NSPasteboard。
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+arboard = "3.7.0"
+
 [dev-dependencies]
+tempfile = "3.23.0"
 winit = "0.30.13"
 
 # AppKit 的菜单只能在主线程上用，标准测试框架在工作线程上跑测试，所以自己写 main。

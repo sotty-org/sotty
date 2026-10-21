@@ -174,7 +174,7 @@
 
 | 项 | 结论 | 依据 |
 |---|---|---|
-| 剪贴板 | 原生（Swift 的 `NSPasteboard`） | 【事实】现在用 arboard，它在 macOS 上底层也是 NSPasteboard。放到 Swift 是为了和 Services、拖放共用一套类型处理（文件 URL、富文本）。OSC 52 的读写策略仍由 Rust 定（`clipboard_policy`）；winit 前端继续用 arboard |
+| 剪贴板 | 原生（Swift 的 `NSPasteboard`） | 【事实】现在用 arboard，它在 macOS 上底层也是 NSPasteboard。放到 Swift 是为了和 Services、拖放共用一套类型处理（文件 URL、富文本）。OSC 52 的读写策略仍由 Rust 定（`clipboard_policy`）。winit 前端的写继续用 arboard；读（粘贴文件、文本、图片）改用 kelp-platform 的 NSPasteboard 实现，接口和 §3.6 的 Host 查询一一对应 |
 | 拖放 | 原生（`NSDraggingDestination`） | 【事实】winit 只给文件路径，Kelp 现在没处理拖放。Swift 收到后把文字或路径交给 Rust 的粘贴路径，按不可信粘贴处理（Ghostty 也是这样） |
 | 系统通知 | 原生（`UNUserNotificationCenter`） | 【事实】现在没有。以后用于 agent 完成、bell 等，Rust 发 `NOTIFY` 效果 |
 | 滚动 | 惯性和相位用原生事件；滚动模型保留 Rust 的 | 【事实】NSEvent 本身带 `phase` 和 `momentumPhase`，系统已经算好了惯性，Swift 原样传给 Rust（§3.4）。【推断】NSScrollView 的弹性回弹要求一个和内容一样高的文档视图，套不上 GPU 画的 scrollback；要做回弹，可以由 Rust 按相位自己算 |
@@ -467,11 +467,19 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
 
 ```c
 typedef struct {
+    int64_t change_count;   // NSPasteboard.changeCount，剪贴板每换一次内容就变
+    uint8_t kinds;          // 位标志：FILE_URLS=1、TEXT=2、PNG=4、TIFF=8
+} kelp_clipboard_snapshot_s;
+
+typedef struct {
     void (*wakeup)(void *app_ud);                                              // 任意线程
     // 主线程。同步通知和排队效果都走它（§3.3），返回是否处理。同步通知里禁止调回 kelp_*
     bool (*effect)(void *app_ud, void *win_ud, const kelp_effect_s *effect);
-    // 主线程，同步查询，回调里禁止调回 kelp_*
-    kelp_string_s (*clipboard_read)(void *app_ud);                              // Swift 分配，Rust 用完调 free_string
+    // 主线程，同步查询，回调里禁止调回 kelp_*。剪贴板先看类型、再只读选中的一种（见下）
+    kelp_clipboard_snapshot_s (*clipboard_snapshot)(void *app_ud);             // 只看类型，不读数据
+    kelp_string_s (*clipboard_read_text)(void *app_ud);                         // UTF-8，不带结尾的 \0
+    kelp_string_s (*clipboard_read_file_urls)(void *app_ud);                    // 本地文件路径的字节，每条后面跟一个 \0
+    kelp_string_s (*clipboard_read_png)(void *app_ud);                          // PNG 字节；只有 TIFF 时 Swift 转好
     void (*free_string)(void *app_ud, kelp_string_s);
 } kelp_host_s;
 ```
@@ -479,6 +487,16 @@ typedef struct {
 - 效果用 `kelp_effect_s{tag, union}`，和 Ghostty 的 `action_cb` 一样；查询各自一个函数指针，带返回值。
 - 枚举值只追加、不重排，用测试比对 Rust 和 C 两边的定义。
 - 效果里的指针只在这次回调里有效。
+- 剪贴板读（粘贴图片，`docs/research/paste-image.md`）：
+  - `kinds` 的位和 `kelp_appcore::paste::ClipboardKinds` 一致，Rust 用 `ClipboardKinds::from_bits` 读，不认识的位丢掉（以后 Swift 加了新类型，旧的 Rust 照样能用）；
+  - Rust 先调 `clipboard_snapshot`，再用 `paste::choose_and_read` 选来源（文件 > 文本 > 图片），只读选中的那一种。剪贴板里有文本时不碰图片数据；
+  - TIFF 只在平台层出现：只有 TIFF 时由 Swift（第 1 阶段之前是 kelp-platform 的 `clipboard_read_png`）用 `NSBitmapImageRep` 转成 PNG，appcore 不碰 TIFF，也不引入 image crate。图片超过 64 MiB（`paste::MAX_IMAGE_BYTES`）时 Swift 不拷贝、不转换，当作没有内容；
+  - 三个 `clipboard_read_*` 返回的 `kelp_string_s` 在这里当字节串用，由 Swift 分配：
+    - **没有内容一律返回 `{NULL, 0}`**，Rust 不调 `free_string`；
+    - `ptr` 不是 NULL 时，Rust 用完必须调一次 `free_string`，`len` 为 0 也一样（比如剪贴板里是空字符串）。Rust 把 `len` 为 0 也当成没有内容；
+    - 文本是 UTF-8。Rust 仍然校验，不合法时当成没有内容；
+    - 文件路径：每条路径的字节后面跟一个 `\0`，最后一条也跟（路径里不会有 `\0`）。只要本地文件（`NSPasteboardURLReadingFileURLsOnlyKey`），路径用 `fileSystemRepresentation`，不做 Unicode 规范化；
+  - 读出来没有内容（剪贴板在两次调用之间变了、文件 URL 不是本地文件、转换失败、太大）时，`choose_and_read` 去掉这个来源再选，最多读 3 次。
 
 | 类别 | 效果（tag） | 数据 | Swift 不处理时的兜底 |
 |---|---|---|---|
@@ -488,7 +506,7 @@ typedef struct {
 | 输入和指针 | `SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP` | | |
 | 提示框（排队） | `SHOW_DIALOG` | id、类型（confirm、notice、text_input）、文案、按钮（JSON） | 当作取消 |
 | 菜单 | `POPUP_MENU`（排队；id、位置、项）、`MENU_STATE_CHANGED`（Swift 下次 validate 时重新查询） | JSON | — |
-| 剪贴板 | `CLIPBOARD_WRITE`（文字）；读走同步查询 `clipboard_read` | | 读失败当空 |
+| 剪贴板 | `CLIPBOARD_WRITE`（文字）；读走同步查询 `clipboard_snapshot` 和三个 `clipboard_read_*` | | 读失败当空 |
 | 外部 | `OPEN_URL`、`REVEAL_FILE`、`OPEN_TEXT_EDITOR` | 路径或 URL | Rust 自己 spawn `open` |
 | Dock 和通知 | `DOCK_BADGE`、`REQUEST_ATTENTION`、`BELL`、`NOTIFY`（预留） | | |
 | 退出 | `QUIT`（Rust 要求退出）、`REPLY_TERMINATE{ok}`（排队，回复 `applicationShouldTerminate`） | | |
