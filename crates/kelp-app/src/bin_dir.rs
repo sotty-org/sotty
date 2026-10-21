@@ -5,8 +5,9 @@
 //!   两个文件名不能只差大小写。开发构建下是 target 目录里的 `kelp`（cargo 的 bin 名）。
 //! - 把目录加进 PATH 是 zsh 集成的事，app 不改子进程的 PATH：`/etc/zprofile` 的 path_helper
 //!   和用户的 rc 都会重设 PATH。
-//! - 退出时删掉目录；启动时顺便删掉已经不在的进程留下的。只删长得像我们建的：名字是
-//!   `kelp-<pid>`，里面只有 `bin/kelp` 一个软链接，属于当前用户。
+//! - 退出时删掉目录；启动时顺便删掉已经不在的进程留下的。只删长得像我们建的：属于当前
+//!   用户，名字是 `kelp-<pid>`，里面只有 `bin/kelp` 一个软链接。被清掉一半的也删：
+//!   `kelp-<已经不在的 pid>` 是空目录，或者里面只有一个空的 `bin`。
 //! - 系统可能替我们删：【事实】launchd 的 `com.apple.bsd.dirhelper` 每天 03:35 跑一次，
 //!   环境变量 `CLEAN_FILES_OLDER_THAN_DAYS=3`，二进制里有 "Cleaning %s older than %ld days"
 //!   和 "/var/folders/"（macOS 27.0.1 上看的 plist 和 strings）。`$TMPDIR` 就在
@@ -109,6 +110,17 @@ fn build(
         return Err(err);
     }
     Ok(())
+}
+
+/// 新 tab 的子进程环境里的 `KELP_BIN_DIR`。软链接可能被系统清掉了，先补上
+/// （[`BinDir::ensure`]）；补不上这个 tab 就不设，记一条日志。
+pub fn env_for(dir: Option<&BinDir>) -> Option<(String, String)> {
+    let dir = dir?;
+    if let Err(err) = dir.ensure() {
+        warn!("could not restore the command line tool link: {err}; {ENV} is not set");
+        return None;
+    }
+    Some((ENV.to_owned(), dir.path().display().to_string()))
 }
 
 /// 启动时：先清掉已经不在的进程留下的目录，再建自己的。找不到命令行工具、或者建不了，返回
@@ -364,6 +376,25 @@ mod tests {
         fs::remove_file(root.join("notes")).unwrap();
         dir.ensure().unwrap();
         check();
+    }
+
+    /// 新 tab 的环境：软链接在（或者补上了）才设 `KELP_BIN_DIR`；补不上、没有目录都不设。
+    #[test]
+    fn a_tab_gets_the_variable_only_when_the_link_is_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = fake_tool(tmp.path(), "kelp-cli");
+        let dir = BinDir::create(tmp.path(), 14, &tool).unwrap();
+        let expected = Some((ENV.to_owned(), dir.path().display().to_string()));
+        assert_eq!(env_for(None), None);
+        assert_eq!(env_for(Some(&dir)), expected);
+        let link = dir.path().join("kelp");
+        fs::remove_file(&link).unwrap();
+        assert_eq!(env_for(Some(&dir)), expected);
+        assert_eq!(fs::read_link(&link).unwrap(), tool);
+        // 补不上：软链接的位置被别的东西占了。
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "someone else's").unwrap();
+        assert_eq!(env_for(Some(&dir)), None);
     }
 
     /// 被清掉一半的目录也算我们的：退出时删，下次启动扫的时候也删。

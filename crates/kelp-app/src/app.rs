@@ -610,21 +610,9 @@ impl App {
                 .map(|h| ("KELP_SOCKET".to_owned(), h.path().display().to_string()))
                 .into_iter()
                 .collect();
-            // 命令行工具所在的目录，zsh 集成把它加进 PATH（app 不改 PATH，见 bin_dir）。软链接
-            // 可能被系统清掉了，先补上；补不上这个 tab 就不设。
+            // 命令行工具所在的目录，zsh 集成把它加进 PATH（app 不改 PATH，见 bin_dir）。
             #[cfg(unix)]
-            env.extend(
-                self.bin_dir
-                    .as_ref()
-                    .filter(|dir| match dir.ensure() {
-                        Ok(()) => true,
-                        Err(err) => {
-                            warn!("could not restore the command line tool link: {err}");
-                            false
-                        }
-                    })
-                    .map(|dir| (bin_dir::ENV.to_owned(), dir.path().display().to_string())),
-            );
+            env.extend(bin_dir::env_for(self.bin_dir.as_ref()));
             // zsh 的 shell integration（docs/design/shell-integration.md）。
             #[cfg(unix)]
             env.extend(shell_integration::env(
