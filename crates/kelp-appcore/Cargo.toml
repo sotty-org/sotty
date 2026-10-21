@@ -6,11 +6,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# pane 给每个 pane 生成 id（UUID v4）和 IPC 的 KELP_TOKEN。
+getrandom = "0.3.4"
 kelp-agents = { path = "../kelp-agents" }
 kelp-core = { path = "../kelp-core" }
 kelp-import = { path = "../kelp-import", features = ["session"] }
 kelp-ipc = { path = "../kelp-ipc" }
 kelp-render = { path = "../kelp-render" }
+kelp-term = { path = "../kelp-term" }
 libc = "0.2"
 log = "0.4.34"
 # 配置热重载的文件监视（CC0-1.0，macOS 上走 FSEvents）。
@@ -21,11 +24,15 @@ unicode-normalization = "0.1.25"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 
 [dev-dependencies]
+# pane 的端到端测试用真的内核。
+kelp-vt = { path = "../kelp-vt" }
 tempfile = "3.23.0"
 # gpu_loss 的测试要让设备丢失（device.destroy + poll），版本和 kelp-render 一致。
 wgpu = "30.0.1"
 
 [features]
+# pane 的端到端测试另外在 alacritty 内核上跑一遍作对照，只给测试用。
+alacritty = ["kelp-term/alacritty"]
 # 过渡用：给 kelp-app 的测试用的辅助（`config::parse`、`test_util`、`fake_core`）。第 0 阶段把还在 kelp-app 里的测试
 # （pane、app.rs）搬过来以后删掉（docs/design/macos-shell.md §5）。kelp-app 只在
 # dev-dependencies 里打开它，不进正常构建。

@@ -1,12 +1,10 @@
 mod app;
 mod keymap;
 mod mouse_input;
-mod pane;
 mod settings;
 mod shell_integration;
 #[cfg(target_os = "macos")]
 mod view_content;
-mod view_text;
 
 // 第 0 阶段搬进 kelp-appcore 的模块（docs/design/macos-shell.md §5）。在这里引进来，其余代码里的
 // `crate::closing` 这类路径照用。
@@ -14,10 +12,9 @@ mod view_text;
 use kelp_appcore::bin_dir;
 use kelp_appcore::{
     attention, blink, chrome, closing, commands, config, context_menu, frame, gpu_loss, ipc, mouse,
-    probe, reload, sanitize, scrollbar, setup, status, tab_position, tabbar, tabdrag, tabs, themes,
+    pane, probe, reload, sanitize, scrollbar, setup, status, tab_position, tabbar, tabdrag, tabs,
+    themes, view_text,
 };
-#[cfg(test)]
-use kelp_appcore::{fake_core, test_util};
 
 use winit::event_loop::EventLoop;
 

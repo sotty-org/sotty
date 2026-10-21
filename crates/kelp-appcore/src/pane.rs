@@ -426,10 +426,6 @@ impl Pane {
     /// `now` 时的 agent 状态，文字字段已经清理过。detail、name、session_id、出错原因、
     /// 别的 CLI 报的 app 名都来自终端里的程序（OSC 7501、会话文件、hook），要显示文字的地方
     /// 一律从这里取，不直接读 `agent`。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "tab 的 tooltip、会话面板显示文字时调用")
-    )]
     pub fn agent_status(&self, now: std::time::Instant) -> Option<kelp_agents::Status> {
         use crate::sanitize::detail_for_display;
         use kelp_agents::{AgentKind, AgentState};

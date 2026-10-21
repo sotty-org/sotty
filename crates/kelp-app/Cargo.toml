@@ -8,7 +8,6 @@ edition = "2024"
 anyhow = "1.0.104"
 arboard = "3.7.0"
 env_logger = "0.11.11"
-getrandom = "0.3.4"
 kelp-agents = { path = "../kelp-agents" }
 kelp-appcore = { path = "../kelp-appcore" }
 kelp-core = { path = "../kelp-core" }
@@ -29,8 +28,6 @@ libc = "0.2"
 [dev-dependencies]
 # 过渡用，见 kelp-appcore 的 test-support。
 kelp-appcore = { path = "../kelp-appcore", features = ["test-support"] }
-# pane 的 fd 测试开一个配置监视，看它的 fd 会不会漏给 shell。监视本身在 kelp-appcore 的 reload 里。
-notify = "8.2.0"
 tempfile = "3.23.0"
 
 [features]

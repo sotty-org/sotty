@@ -1109,7 +1109,6 @@ dependencies = [
  "anyhow",
  "arboard",
  "env_logger",
- "getrandom 0.3.4",
  "kelp-agents",
  "kelp-appcore",
  "kelp-core",
@@ -1122,7 +1121,6 @@ dependencies = [
  "kelp-vt",
  "libc",
  "log",
- "notify",
  "pollster",
  "serde",
  "serde_json",
@@ -1134,11 +1132,14 @@ dependencies = [
 name = "kelp-appcore"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "kelp-agents",
  "kelp-core",
  "kelp-import",
  "kelp-ipc",
  "kelp-render",
+ "kelp-term",
+ "kelp-vt",
  "libc",
  "log",
  "notify",
