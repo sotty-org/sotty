@@ -42,10 +42,12 @@ fn rgba(c: Rgba) -> [u8; 4] {
     [c.r, c.g, c.b, c.a]
 }
 
+/// `blend` 为 None 时直接写入（替换），给透明背景下的 pane 底色用（见 `Renderer::fill_pipeline`）
 pub(crate) fn pipeline(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("ui shader"),
@@ -58,7 +60,11 @@ pub(crate) fn pipeline(
     });
     let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Unorm8x4, 3 => Unorm8x4, 4 => Float32x4, 5 => Uint16x2, 6 => Uint16x2];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("ui pipeline"),
+        label: Some(if blend.is_some() {
+            "ui pipeline"
+        } else {
+            "fill pipeline"
+        }),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &shader,
@@ -82,7 +88,7 @@ pub(crate) fn pipeline(
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -99,7 +105,7 @@ pub(crate) struct BuildCtx<'a, B: FontBackend> {
     pub phase: f32,
 }
 
-/// 不透明的实心矩形，物理像素 `[x, y, w, h]`（`Frame::pane` 给 pane 填底色用）
+/// 实心矩形，物理像素 `[x, y, w, h]`（`Frame::pane` 给 pane 填底色用）
 pub(crate) fn solid_px(rect: [f32; 4], color: [u8; 4]) -> UiInstance {
     UiInstance {
         rect,

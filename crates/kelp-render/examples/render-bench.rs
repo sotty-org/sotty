@@ -1,7 +1,7 @@
 //! 离屏压测，口径与 render-proto 的 `bench --offscreen` 一致，方便两边交错跑、直接对比（§8）。
 //! 不开窗口。每次运行输出一行 JSON（前缀 `JSON `）。
 //!
-//!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line|scroll [--secs 4] [--panes 1|2|4]
+//!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line|scroll [--secs 4] [--panes 1|2|4] [--opacity 1]
 //!   render-bench cold --kind cjk|emoji|sym [--cols 200 --rows 50 --font-size 12 --offscreen 2800x1400]
 //!   render-bench startup
 //!   render-bench lock [--cols 200 --rows 50 --offscreen 2800x1400] [--mb 64]
@@ -10,6 +10,9 @@
 //! `--panes`：分屏。2 是左右各一半，4 是 2x2；每个 pane 的网格按它的矩形算（`grid_size_for`），
 //! 这时不看 `--cols`、`--rows`。full、scroll 每帧所有 pane 都变（几个 pane 同时刷屏）；line 只改第一个
 //! pane 的一行（在一个 pane 里打字，别的不动）。
+//!
+//! `--opacity`：默认背景的不透明度（`RenderConfig::background_opacity`）。离屏只量得到渲染器这边的开销，
+//! 窗口合成（WindowServer）多出来的开销要开真实窗口量，见 kelp-render.md §7.6。
 //!
 //! `fonts`：字体初始化（`CoreTextFonts::new`）的耗时，进程里第一次和紧接着的第二次。
 //!
@@ -43,6 +46,7 @@ struct Args {
     family: String,
     fallback: Vec<String>,
     panes: usize,
+    opacity: f32,
 }
 
 fn args() -> Args {
@@ -59,6 +63,7 @@ fn args() -> Args {
         family: "Menlo".into(),
         fallback: Vec::new(),
         panes: 1,
+        opacity: 1.0,
     };
     let mut it = std::env::args().skip(1);
     a.cmd = it.next().unwrap_or_else(|| "steady".into());
@@ -72,6 +77,7 @@ fn args() -> Args {
             "--mode" => a.mode = v(),
             "--kind" => a.kind = v(),
             "--panes" => a.panes = v().parse().unwrap(),
+            "--opacity" => a.opacity = v().parse().unwrap(),
             "--mb" => a.mb = v().parse().unwrap(),
             "--family" => a.family = v(),
             // 逗号分隔
@@ -141,6 +147,7 @@ fn renderer(a: &Args, ctx: Arc<GpuContext>) -> Renderer {
             thicken: false,
         },
         padding: 0.0,
+        background_opacity: a.opacity,
         ..Default::default()
     };
     Renderer::new_offscreen(ctx, a.size, 2.0, cfg, Arc::new(|| {})).expect("renderer")
@@ -259,9 +266,10 @@ fn steady(a: &Args) {
     let frames = build.len().max(1);
     let fps = frame.len() as f64 / (frame.iter().sum::<f64>() / 1000.0).max(1e-9);
     println!(
-        "JSON {{\"cmd\":\"steady\",\"mode\":\"{}\",\"panes\":{},\"cols\":{},\"rows\":{},\"cell\":[{},{}],\"surface\":[{},{}],\"frames\":{},\"fps\":{:.1},\"frame_p50\":{:.3},\"frame_p99\":{:.3},\"build_upload_p50\":{:.4},\"build_upload_p99\":{:.4},\"gpu_wait_p50\":{:.3},\"upload_kb_per_frame\":{:.2}}}",
+        "JSON {{\"cmd\":\"steady\",\"mode\":\"{}\",\"panes\":{},\"opacity\":{},\"cols\":{},\"rows\":{},\"cell\":[{},{}],\"surface\":[{},{}],\"frames\":{},\"fps\":{:.1},\"frame_p50\":{:.3},\"frame_p99\":{:.3},\"build_upload_p50\":{:.4},\"build_upload_p99\":{:.4},\"gpu_wait_p50\":{:.3},\"upload_kb_per_frame\":{:.2}}}",
         a.mode,
         a.panes,
+        a.opacity,
         cols,
         rows,
         m.cell_w,

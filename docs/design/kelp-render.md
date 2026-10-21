@@ -506,7 +506,7 @@ pub enum FrameOutcome {
     3. 把窗口从内置屏拖到外接屏，松手后看：文字清晰、不模糊，大小合适，tab 栏的字和图标没有错位，图片大小跟着格子走；
     4. 再拖回内置屏，同样看一遍；跨在两块屏中间时内容按其中一块屏的 scale 画，这是 macOS 的行为；
     5. 有输入法预编辑、有选区时各拖一次。
-- surface 格式选非 sRGB 的 `Bgra8Unorm`，`alpha_mode` 选 Opaque。透明背景以后再加。
+- surface 格式选非 sRGB 的 `Bgra8Unorm`，`alpha_mode` 默认选 Opaque；`window.background_opacity` 小于 1 时换成非 Opaque（§7.6）。
 - 颜色空间【用户可以推翻：以后要做 P3 配置项时再考虑 Ghostty 的做法】：每次 `surface.configure` 之后把 CAMetalLayer 的 `colorspace` 设成 `kCGColorSpaceSRGB`（`gpu/layer.rs` 的 `after_configure`，和 contentsGravity 放在一起；渲染器里所有 configure 都走 `configure_surface`）。主题色、真彩色和图片纹理都是按 sRGB 写的，图片纹理画在同一个 layer 上，一起被修正。
   - 为什么要每次重设：SurfaceConfiguration 的 `color_space` 默认是 `Auto`，wgpu-types 30.0.1 的文档说对非 fp16 格式解析成 `Srgb`；wgpu-hal 30.0.1 `metal/surface.rs` 在 `Srgb` 时调用 `setColorspace(None)`，每次 configure（包括 resize）都会。
   - 两处原文说法不一致，这里不下结论：
@@ -669,6 +669,142 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - ThemeProblem 的 message 会原样显示给用户，用英文（小写开头的短句，不加句号），路径前缀由 app 加。
   - 明暗用 `kelp_core::Appearance`：`[meta] appearance`，没写时按背景亮度判断（`Appearance::from_background`），通过 `palette()` 交给内核应答 DSR 996。
 - 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。
+
+### 7.6 透明背景
+
+设置项 `window.background_opacity`，0–1，默认 1（orchestrator 定）。超出范围时夹到边上，并提示一条问题；不是数时用默认值，重载时保留旧值。改了马上生效，不用重启。
+
+- **透明的范围**：只有默认背景透明，包括清屏色、pane 之外露出来的主题背景，以及分屏时 OSC 11 改过背景的 pane 的底色。
+  - 程序用 SGR 设了背景色的格子、文字、光标、选区、图片都不透明，TUI 才看得清。
+  - tab 栏、侧栏这些 chrome 保持原来的材质。
+  - 已知的边界情况：程序显式设的背景色如果正好等于默认背景，也会透明。原因是格子背景和默认背景相同时不画实例。
+  - 以后有需要再加类似 Ghostty `background-opacity-cells` 的开关。
+- **等于 1 时和以前完全一样**：surface 用 Opaque，窗口 opaque、背景色是终端背景色，合成器不用为窗口做混合。
+- **小于 1 时**：
+  - surface 改用非 Opaque 的 alpha mode，从 wgpu 报告的能力里选（`transparent_alpha_mode`）。【事实】wgpu-hal 30 的 Metal 后端只报告 Opaque 和 PostMultiplied。选 PostMultiplied 时，它做的只是设 `CAMetalLayer.opaque = false`。
+  - 窗口设成非 opaque，背景色换成 alpha 0.001 的白色（kelp-platform `set_window_background`）。Ghostty 也是这么做的。不用 `clear` 的原因：【推断】完全透明的像素上点击会穿透到下面的窗口。
+  - 在 1 和小于 1 之间切换时，渲染器重新 configure surface（`Renderer::set_background_opacity`），session 再发一次 `WindowEffect::SetBackground { rgb, opacity }` 切换窗口。
+  - 渲染器退回 Opaque 时（平台不支持透明），`background_alpha()` 返回 1，窗口也保持 opaque。
+- **暂时退回不透明**（orchestrator 定）：两种情况下按 1 画，surface 和窗口都切回 Opaque。
+  - 窗口在原生全屏里。全屏 Space 里窗口后面没有桌面，透明只会让画面变暗，还要多一份合成开销。Ghostty 也这样做。
+  - 系统开了"减少透明度"（辅助功能 → 显示）。
+  - 实现：kelp-app 每轮 `about_to_wait` 读两样东西，结果交给 `Session::set_force_opaque`，没变时什么也不做：
+    - 窗口的 styleMask 里有没有全屏（kelp-platform `in_native_fullscreen`）；
+    - "减少透明度"的缓存（`DisplayOptionsObserver::reduce_transparency`）。
+  - 每轮不问系统。"减少透明度"在建观察者时读一次 `NSWorkspace.accessibilityDisplayShouldReduceTransparency`，之后只在 `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`（main queue）里更新。改这个设置时 Kelp 多半不在前台，通知同时负责叫醒事件循环。进出全屏时都有 Resized，事件循环会醒。
+  - 退回期间改配置不切换；恢复以后用最新的配置。
+- **混合：帧缓冲存预乘 alpha**。
+  - 所有管线都用 `PREMULTIPLIED_ALPHA_BLENDING`，清屏色写成 (bg × a, a)。文字按覆盖率 c 画上去以后，像素是 (fg·c + bg·a·(1−c), c + a·(1−c))。合成器按预乘公式叠到桌面 D 上，得到 fg·c + (1−c)·(bg·a + D·(1−a))，正好是"文字画在半透明背景上"，边缘不发黑也不发白。
+  - 【推断，依据是 Core Animation 按预乘 alpha 合成 layer 内容】wgpu 的 "PostMultiplied" 在 Metal 上实际按预乘合成，和我们写进去的数据对得上。别的平台的 PostMultiplied 可能真是直通 alpha，所以只在 macOS 上接受它。
+  - OSC 11 的底色用不混合的替换管线画（`fill_pipeline`）。用混合管线的话，它会叠在同样透明的清屏色上，alpha 变成 1 − (1 − a)²。这条管线在不透明度小于 1 时就建好（建渲染器时，或者 `set_background_opacity` 切过去时），不在画帧时现场编译；建好以后不释放。
+  - 默认背景的 alpha 量化到 1/255（`effective_alpha`）。底色矩形的颜色是 8 位顶点颜色，清屏色也用同一个量化后的值，两处才一样。
+  - 带 alpha 的 `[ui]` 颜色叠在透明的清屏色上会透出一点桌面。例如 overlay_background 的 alpha 是 240，在 a = 0 时会透出约 6%。现在先只记下，不处理。
+- **分屏变暗**：失焦变暗那层黑色半透明矩形画在透明背景上时，pane 会更暗、也更不透明（alpha 从 a 变成 a + (1−a)·d，d 是变暗的浓度）。这就是物理上"黑纱盖在玻璃上"的结果，暂时不另做处理。`unfocused_split_fill = "background"` 时，盖的是主题背景色本身（不乘 background_opacity），失焦的 pane 同样变得更不透明，看起来像盖了一层浓度为 d 的主题色。
+- **测试**（离屏，不开窗口）：
+  - `tests/it/transparent.rs`：
+    - 透明帧按预乘公式叠到白、黑、橙三种纯色桌面上，和"背景先和桌面混好、再不透明渲染"逐像素比，差 ≤ 2。文字边缘、emoji、SGR 背景、选区都在比较范围内。两种错误的合成方式（预乘数据当直通 alpha 读、直通 alpha 当预乘读）都对不上。
+    - 只有默认背景透明。
+    - OSC 11 的底色不叠两层。
+    - 实心光标不透明。
+    - 热切换以后和新建的渲染器逐像素一样。
+    - 对比图写到 `$CARGO_TARGET_TMPDIR/transparent/`。
+  - `tests/it/surface_layer.rs`：真的 CAMetalLayer 上，0.9 时 layer 非 opaque，能 present；切到 1 回到 opaque，配置和默认路径一样。
+  - kelp-appcore `background_opacity_reloads_without_restart`：
+    - 在 1 和小于 1 之间来回重载，layer、渲染器和窗口背景效果一起切换；
+    - `set_force_opaque` 退回不透明，期间改配置不切换，恢复以后用新值。
+  - 全屏和"减少透明度"的检测要真实窗口和系统设置，手动验收。
+- **开销**：
+  - 离屏渲染的开销：`render-bench steady --opacity 0.9`，和 1 对比。【实测，2026-10-21，M5，机器不安静（loadavg 5–6，WindowServer 20–41%、WeChat 约 20%），4800×2880、400×120、full】两个值交替各跑 3 遍，取中位数：
+    - opacity 1：p50 1.822 ms，p99 2.754 ms；
+    - opacity 0.9：p50 1.816 ms，p99 2.319 ms；
+    - 没有差别，p99 的波动是噪声。透明只改了清屏色；这个 bench 每个格子都设了背景色，也走不到底色的替换管线。
+  - 建替换管线的耗时：【实测，2026-10-22，M5，debug 构建，离屏】从 1 第一次切到 0.9 时 `set_background_opacity` 用 6.3–8.5 ms（5 个新进程各量一次），之后再切 0。这一下发生在启动或配置重载时，不在画帧里。Metal 的着色器缓存在进程之间可能是热的，冷启动可能更慢。
+  - 不透明时和改动前完全一样：【实测】opacity 1 时，一个 pane、一个 pane 加 OSC 11、两个 pane 加 OSC 11 三个画面离屏渲染的 RGBA，和 d58b476d 逐字节相同。
+  - 窗口合成多出来的开销：`experiments/glass-bench`（配置见它的 README），用户 2026-10-21 用电池跑了一轮（`results/20261021-222931`，没测功耗，也没测接电源）。full 状态（每个 vsync 整屏重画）：
+
+    | 配置 | WindowServer CPU 中位数 | 每 1000 帧折算 |
+    |---|---|---|
+    | A 纯色侧栏，不透明 | 35.0%（不可信，见下） | 6.4（只有 rep0 可信） |
+    | B 玻璃侧栏在 Metal 层旁边 | 44.5% | 6.1–6.4 |
+    | C 玻璃侧栏盖在 Metal 层上 | 44.0% | 5.9–6.1 |
+    | D 透明 0.9 + `NSVisualEffectView` | 36.0% | 4.3–5.2 |
+    | E 透明 0.9 + `NSGlassEffectView` | 32.3% | 4.4–4.6 |
+    | T 透明 0.9，不模糊 | 39.2% | 5.0–5.4 |
+
+    - A 的 rep1、rep2 只上屏了 5004 和 3083 帧，最大帧间隔 8.3 和 16.7 ms。【推断】中途有帧没有上屏，原因不明，所以这两次不算。
+    - idle 和 spinner 两种状态，各配置的差别都在噪声里。
+    - 【推断】玻璃侧栏和透明背景都没看到额外的合成开销。只有一轮、只用电池、机器上还有别的程序，不能当成结论。
+- **还没做**：
+  - 模糊。以后做的话只用公开 API（`NSVisualEffectView` 或 `NSGlassEffectView`），不用 `CGSSetWindowBackgroundBlurRadius` 这类私有 API。
+  - Swift 外壳（macos-shell.md）的窗口要做同样的切换。
+  - Import 映射 Ghostty 的 `background-opacity`。
+  - Settings 里的滑杆。
+
+手动验收（真实窗口，由用户亲手操作，不用脚本发事件）：
+
+1. `~/.config/kelp/config.toml` 的 `[window]` 下写 `background_opacity = 0.85`，启动 `cargo run -p kelp-app --release`。窗口后面放一张颜色鲜艳的图。终端背景应当透出桌面，tab 栏不透明。
+2. 运行 `printf '\e[41m red \e[0m plain\n'`，红底的格子不透明，plain 后面的空白透明。
+3. 在白色和黑色桌面前分别放大看文字边缘（辅助功能的缩放，或者截图后放大），应当没有黑边或白边。
+4. 选中一段文字，选区不透明；光标设成实心块，光标格子不透明。
+5. 窗口开着时把配置改成 1，保存：窗口立刻变成不透明，和以前一样。再改回 0.85，立刻变回透明。
+6. 分屏，在其中一个 pane 里运行 `printf '\e]11;#402040\a'`：这个 pane 的底色同样透明，透明度和别的 pane 一样，没有比别的 pane 更不透明的色块。
+7. 进入全屏（Ctrl+Cmd+F）：背景变成不透明；退出全屏后恢复透明。用绿色按钮进出全屏，结果也一样。
+8. Kelp 开着、放在系统设置旁边，在系统设置 → 辅助功能 → 显示里打开"减少透明度"：Kelp 不用点它，背景立刻变成不透明；关掉后立刻恢复透明。
+9. 拖动窗口、改窗口大小，透明的地方点击不应穿透到下面的应用；窗口阴影正常。
+
+### 7.7 玻璃侧栏和背景模糊
+
+用户 2026-10-21 定：不再补测，直接做成设置项。方案由 orchestrator（kelp-f6）定，依据是 §7.6 里 glass-bench 那一轮的数字和 `docs/research/liquid-glass.md`。
+
+- **设置**（都热重载）：
+  - `[sidebar] glass`，默认 true。竖排 tab 的侧栏用 `NSGlassEffectView`（macOS 26 起）。系统没有这个类、或者开了"减少透明度"时，退回现在的纯色。
+  - `[window] background_blur`，默认 false。背景透明时，在终端下面垫一层 `NSVisualEffectView`（behind-window、`.underWindowBackground`、active，和 glass-bench 的配置 D 一样）。只在实际的不透明度小于 1 时开：不透明度是 1、原生全屏、"减少透明度"时都不开。
+  - 背景模糊不用 Liquid Glass。依据是 HIG：Liquid Glass 用在控件和导航层，内容层（包括 app 背景）用标准材质（liquid-glass.md §3）。
+  - glass = false、blur = false、opacity = 1 这一组设置下，渲染链路和改动前完全一样：不建背景容器，surface 仍是 Opaque。
+- **视图层级**：
+  - 【事实】winit 0.30 把窗口的 contentView 直接当成它的 WinitView 用（`window_delegate.rs` 的 `view()` 做的是 `Retained::cast`），所以不能把 contentView 换成我们自己的容器。
+  - 做法：在 WinitView 里加一个子 view 当背景容器（kelp-platform `Backdrop`）。
+    - 容器 layer 的 zPosition 是 −1，压在 wgpu 加的 CAMetalLayer 子 layer 下面。CAMetalLayer 的 zPosition 是默认的 0，raw-window-metal 不改它。
+    - `hitTest:` 返回 nil，点击照样落到 WinitView。容器是 flipped 的，矩形直接用 session 的逻辑坐标。
+    - 模糊视图在下，玻璃在上。容器第一次要用时才建，两样都不要时只是藏起来。
+  - 第 1 阶段 Swift 外壳上线后，这一层改由 Swift 的容器 view 建；接口不变，还是 `WindowEffect::SetBackdrop { blur, glass }`。第 4a 阶段侧栏原生化以后，玻璃侧栏这条路整个换掉。
+- **侧栏怎么透出玻璃**：Metal 层仍然铺满窗口（orchestrator 选的方案 a）。
+  - 侧栏的文字和图标也画在同一个 surface 里，做不到配置 B 那样 Metal 层只盖终端。要那样，得给侧栏单独一个 surface，两次 present，拖宽和滑动时两层还要同步。
+  - 开玻璃时，渲染器的 `see_through` 打开：不透明度是 1 时 surface 也不用 Opaque。窗口照旧 opaque，背景是 terminal.bg。
+  - 侧栏那块用 `Frame::clear_rect` 挖成 (0, 0, 0, 0)，用不混合的替换管线画。之后画的侧栏内容按预乘 alpha 叠上去。
+  - 网格不伸到侧栏下面（布局不变）。
+  - 【推断】玻璃在 Metal 层下面，取样的是静止的窗口背景（不透明时是 terminal.bg），不是终端内容，所以终端出帧不会让玻璃重新模糊。看起来和纯色差别可能不大，由用户手动看了再定（orchestrator）。
+- **滑动和拖宽时玻璃的 frame**（kelp-e2 提出的风险，orchestrator 让我评估缓解办法）：
+  - 【推断】NSView 的 frame 随 CA 事务提交，Metal 帧自己 present，两者可能差一帧。侧栏变宽时玻璃慢一帧，露出一条窗口背景色。
+  - 缓解：不透明度是 1 时，玻璃的 frame 往终端那一侧多伸出一段余量（定在接 session 时，按每帧最大位移取）。
+    - 网格在 Metal 里是不透明的，多出来的玻璃被盖住，看不见。
+    - 这样不论玻璃比 Metal 快还是慢一帧，洞下面都有玻璃。
+    - 代价：只是玻璃的面积大一点，它下面是静止的窗口背景。
+  - 不透明度小于 1 时终端是半透明的，多出来的玻璃会透出来，所以这时不伸，靠手动验收看抖不抖。
+  - 不行再考虑 `presentsWithTransaction`。
+- **前端每轮推给 Session**：
+  - `set_force_opaque`：原生全屏或"减少透明度"，见 §7.6；
+  - `set_glass_available`：`kelp_platform::glass_available()`（运行时查类，只查一次）并且没开"减少透明度"。
+- **测试**（不显示窗口）：
+  - kelp-render `tests/it/transparent.rs` 的 `clear_rect_leaves_a_hole_that_ui_draws_over`：
+    - 洞里全透明，原来的字也挖掉了；
+    - 不透明的 UI 照常画，半透明的 UI 按预乘叠在洞上；
+    - 洞外和不挖洞时逐像素一样；
+    - 不 `see_through` 时挖洞没有效果。
+  - `surface_layer.rs`：真的 CAMetalLayer 上，`see_through` 时不透明度是 1 也非 opaque，关掉后回到 opaque。
+  - kelp-platform `tests/macos_backdrop.rs`：view 放在不显示的窗口里（AppKit 要到 CA 事务提交时，才把子 view 的 layer 挂到父 layer 上）。检查这些：
+    - 容器 layer 和 Metal 层是兄弟，zPosition 是 −1；
+    - hitTest 落到 WinitView；
+    - 模糊铺满、在玻璃下面；
+    - 玻璃的 frame 跟着矩形走；
+    - 不重复建；
+    - 都不要时藏起来，drop 时移走。
+  - kelp-appcore `background_blur_follows_the_effective_opacity`：默认设置一次也不发；模糊跟着实际的不透明度和暂时退回不透明走；只在变化时发。
+  - 配置：`glass_and_blur_settings`。
+- **还没做**：
+  - 玻璃侧栏在 session 里的接线：`paint_frame` 里取这一帧的 `tab_strip`，挖洞，打开 `see_through`，发矩形。要等 kelp-e2 的 dev/kelp-sidebar-anim 合进 main，那边在改 `tabbar.rs` 和 `session.rs` 的同一块。
+  - glass = false、blur = false、opacity = 1 时和 main 的严格 A/B（逐字节）。
+  - 手动验收清单，写在接线那次提交里。
 
 ## 8. 第一版验收指标
 

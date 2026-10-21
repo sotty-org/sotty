@@ -171,6 +171,8 @@ pub struct Changes {
     /// `[cursor]`（光标闪烁和形状）。
     pub cursor: bool,
     pub window: bool,
+    /// `[sidebar]`（玻璃侧栏）。
+    pub sidebar: bool,
 }
 
 impl Changes {
@@ -183,6 +185,7 @@ impl Changes {
             text: old.text != new.text,
             cursor: old.cursor != new.cursor,
             window: old.window != new.window,
+            sidebar: old.sidebar != new.sidebar,
         }
     }
 }

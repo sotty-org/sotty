@@ -49,6 +49,17 @@
 # Color that unfocused split panes are dimmed toward: "#rrggbb", or "background" for the theme's background.
 # unfocused_split_fill = "#000000"
 
+# Opacity of the terminal background, from 0 to 1 (opaque). Text and colored cells stay opaque.
+# background_opacity = 1
+
+# Blur the desktop behind the terminal when background_opacity is below 1.
+# background_blur = false
+
+# [sidebar]
+
+# Show the tab sidebar on Liquid Glass. Needs macOS 26 or later; without it, or with Reduce Transparency on, the sidebar is solid.
+# glass = true
+
 # [shell]
 
 # Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.

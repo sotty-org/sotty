@@ -19,4 +19,5 @@ mod splits;
 mod surface_layer;
 mod text_blink;
 mod theme;
+mod transparent;
 mod ui;
