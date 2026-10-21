@@ -444,9 +444,14 @@ impl State {
     /// 47 / 1047 / 1049。
     fn switch_screen(&mut self, mode: Mode, on: bool) {
         if on == self.alt_active {
-            if on && mode == Mode::AltScreenSave {
-                // 已经在 alt screen：1049 照样清屏。
-                self.erase_display(Erase::All);
+            // 已经在目标屏：1049 照样保存光标、清屏，关的时候照样恢复光标（libghostty 和 xterm 相同）。
+            if mode == Mode::AltScreenSave {
+                if on {
+                    self.save_cursor();
+                    self.erase_display(Erase::All);
+                } else {
+                    self.restore_cursor();
+                }
             }
             return;
         }
@@ -454,15 +459,15 @@ impl State {
             if mode == Mode::AltScreenSave {
                 self.save_cursor();
             }
-            let cursor = self.primary.cursor;
-            let charsets = self.primary.charsets;
             self.alt_active = true;
-            self.alt.cursor = cursor;
-            self.alt.charsets = charsets;
-            self.alt.pen_changed();
+            // 1049 先清屏再拷光标：清屏用的是 alt screen 上次留下的样式，pending wrap 也跟着主屏的
+            // 光标过来（libghostty 的顺序）。
             if mode == Mode::AltScreenSave {
                 self.erase_display(Erase::All);
             }
+            self.alt.cursor = self.primary.cursor;
+            self.alt.charsets = self.primary.charsets;
+            self.alt.pen_changed();
         } else {
             if mode == Mode::AltScreen {
                 self.erase_display(Erase::All);

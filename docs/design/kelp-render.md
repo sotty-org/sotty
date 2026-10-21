@@ -762,7 +762,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 启动（在仓库根目录、系统终端里执行）：
 
 ```sh
-MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
+MTL_HUD_ENABLED=1 cargo run -p kelp-app --release
 ```
 
 `MTL_HUD_ENABLED=1` 会打开系统的 Metal 性能 HUD，窗口一角会显示 FPS 和帧间隔曲线。【推断，未在 Kelp 窗口里实测】HUD 只在程序提交新帧时刷新。如果 HUD 没有出现，帧率改用 Instruments 的 Metal System Trace 模板（attach 到 kelp-app）。

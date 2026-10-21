@@ -336,7 +336,7 @@ iTerm2 那种"一个错就整体不生效"不可取。
 - **热重载**：
   - 监视主配置文件、`themes/` 目录和当前生效的主题文件，加 100 ms 去抖。
   - 重读后和旧的 `Config` 比较，只重建变化的部分（`config.rs` 的模块注释已经预留了这个做法）。
-  - 再加一个菜单命令 "Reload configuration"（⌘⇧,，和 Ghostty 一致）。
+  - 再加一个菜单命令 "Reload Configuration"（⌘⇧,，和 Ghostty 一致）。
   - 【待验证】文件监视用 FSEvents（kelp-platform）还是 `notify` crate，要先用 `cargo deny` 查 notify 的许可。
 - **报错**：
   - 解析失败时保留旧配置（启动时就用默认值）；

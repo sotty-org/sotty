@@ -23,7 +23,7 @@ impl TabList {
         self.insert_at(at)
     }
 
-    /// 在 `after` 右边插入一个新 tab，并切过去（Duplicate tab）。`after` 不在列表里时同
+    /// 在 `after` 右边插入一个新 tab，并切过去（Duplicate Tab）。`after` 不在列表里时同
     /// [`open`](Self::open)。
     pub fn open_after(&mut self, after: TabId) -> TabId {
         match self.index_of(after) {
@@ -111,7 +111,7 @@ impl TabList {
         self.order.iter().copied()
     }
 
-    /// 除了 `keep` 以外的所有 tab，按顺序（右键菜单的 Close other tabs）。
+    /// 除了 `keep` 以外的所有 tab，按顺序（右键菜单的 Close Other Tabs）。
     pub fn others(&self, keep: TabId) -> Vec<TabId> {
         self.order
             .iter()
@@ -120,7 +120,7 @@ impl TabList {
             .collect()
     }
 
-    /// `id` 右边的所有 tab，按顺序（Close tabs to the right）。`id` 不在列表里时为空。
+    /// `id` 右边的所有 tab，按顺序（Close Tabs to the Right）。`id` 不在列表里时为空。
     pub fn after(&self, id: TabId) -> Vec<TabId> {
         self.index_of(id)
             .map_or_else(Vec::new, |idx| self.order[idx + 1..].to_vec())

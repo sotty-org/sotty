@@ -300,7 +300,7 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 /// 右键菜单：推到这一轮事件处理之后再弹，`at` 是 view 里的逻辑 pt（左上角原点）
 pub unsafe fn pop_up_menu(ns_view, items: &[MenuItemSpec], at: (f64, f64),
     on_command: impl Fn(CommandId), is_enabled: impl Fn(CommandId) -> bool);
-/// 带一个输入框的 sheet（Rename tab…），不阻塞；确认给 Some(文字)，取消给 None
+/// 带一个输入框的 sheet（Rename Tab…），不阻塞；确认给 Some(文字)，取消给 None
 pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cancel_label,
     on_done: impl FnOnce(Option<String>));
 ```
@@ -392,7 +392,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 改 `~/.config/kelp/config.toml` 里的 `[font] size` 并保存，字号马上变，不用重启；先用 Cmd+= 放大再改别的键（比如加一个不认识的键），放大后的字号不被重置；
    - 故意写一个语法错误保存：弹出提示，说保留了之前的设置，窗口里的东西都不变；改回去保存后正常；
    - 同一个问题连续保存几次，只提示一次；配置里有一项写错（比如 `size = "big"`）时启动，提示一次，之后保存一次不改的配置，不再提示；
-   - 在应用菜单点 Reload configuration、或者按 ⌘⇧,，都会重读；有问题时每次手动重载都提示。
+   - 在应用菜单点 Reload Configuration、或者按 ⌘⇧,，都会重读；有问题时每次手动重载都提示。
    - 改 `[font] family`（比如改成 "Monaco"）保存，字体马上换，tab 标题的字号和位置正常；改成一个没装的字体，提示 "Font not found: …, using Menlo"。再试两种写错的名字，提示后面接一句猜测：`"Menlo 13"` 接 `Font names don't include a size; try "Menlo"`；只写族名前一段（装了 Maple Mono NF CN 的话写 `"Maple Mono"`）接 `Installed families starting with "Maple Mono": …`，最多列 3 个；`"No Such Font 13"` 这类去掉数字也没装的，不提示。本地化的族名（`"苹方-简"`）只有前一句。
    - 写 `[font] cell_height = 1.3` 保存：行距马上变大，行数变少，`tput lines` 跟着变；删掉这一行保存，回到原样。都不出现 "not used yet"；
    - 写 `[text] bold_is_bright = true` 保存，跑 `printf '\e[1;31mbold red\e[0m\n'`：粗体变成亮红（9 号色）；写 `minimum_contrast = 7` 保存，暗色的命名色变得更亮，真彩色（`printf '\e[38;2;40;40;40mx\e[0m'`）不变；
@@ -450,28 +450,28 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 在 Kelp 的 zsh 里跑 `whence -p kelp`：是 `$KELP_BIN_DIR/kelp`，`echo $path[1]` 就是 `$KELP_BIN_DIR`（要等 kelp-aa 建软链接的改动合进来）；`kelp session list` 能列出这个 Kelp 的 pane；`"/path/to/Kelp.app/Contents/MacOS/kelp-cli" session list` 结果一样；
    - 按 ⌘Q 正常退出；再次双击能启动。
 19. 右键菜单（§10.6），开三个以上 tab：
-   - 在第二个 tab 上右键：菜单是 New tab、Duplicate tab、Rename tab…、分隔线、Close tab、Close other tabs、Close tabs to the right；活动 tab 没有切过去；Ctrl+点击 tab 弹同一个菜单；
-   - 在最后一个 tab 上右键：Close tabs to the right 是灰的；只剩一个 tab 时 Close other tabs 也是灰的；
-   - 在一个 tab 里跑 `cd /tmp && printf '\e]7;file://%s%s\a' "$(hostname)" "$PWD"`（手动报告目录），右键它选 Duplicate tab：新 tab 出现在它右边，`pwd` 是 `/private/tmp` 或 `/tmp`；在一个没有报告过目录的 tab 里 `cd /usr` 后 Duplicate，新 tab 在 `/usr`；再在活动 tab 以外的一个 tab 上右键选 New tab，新 tab 的目录是被点那个 tab 的，不是活动 tab 的；
-   - Rename tab…：sheet 里预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
+   - 在第二个 tab 上右键：菜单是 New Tab、Duplicate Tab、Rename Tab…、分隔线、Close Tab、Close Other Tabs、Close Tabs to the Right；活动 tab 没有切过去；Ctrl+点击 tab 弹同一个菜单；
+   - 在最后一个 tab 上右键：Close Tabs to the Right 是灰的；只剩一个 tab 时 Close Other Tabs 也是灰的；
+   - 在一个 tab 里跑 `cd /tmp && printf '\e]7;file://%s%s\a' "$(hostname)" "$PWD"`（手动报告目录），右键它选 Duplicate Tab：新 tab 出现在它右边，`pwd` 是 `/private/tmp` 或 `/tmp`；在一个没有报告过目录的 tab 里 `cd /usr` 后 Duplicate，新 tab 在 `/usr`；再在活动 tab 以外的一个 tab 上右键选 New Tab，新 tab 的目录是被点那个 tab 的，不是活动 tab 的；
+   - Rename Tab…：sheet 里预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
    - Rename 时在名字两头多敲几个空格：tab 上的名字没有空格；原样确认预填的标题（两头加了空格也算）时，标题不变成自定义名字，之后程序改标题照样跟着变；
    - 在一个 tab 里跑 `sleep 2; printf '\e]2;after\a'`，马上打开 Rename sheet，等标题变成 after 之后直接按回车：标题是 after，再跑 `printf '\e]2;again\a'` 时变成 again（没有被固定成名字）；
    - 用拼音输入法在 Rename 的输入框里打字，按回车选词：只是把字上屏，sheet 不关，标题不变；再按一次回车才确认；
    - 双击一个 tab：弹出同一个 Rename sheet；点 tab A、点一下终端、马上再点 A：不弹 sheet；点 A、右键终端（关掉菜单）、再点 A：也不弹；
    - 先在终端里复制一段文字，再打开 Rename sheet：在输入框里按 ⌘A 全选、⌘C、⌘X、⌘V 都作用在输入框上，终端里没有粘贴进任何东西；终端里没有选区（菜单栏的 Copy 是灰的）时，输入框里的 ⌘C 照样能用；
-   - 在一个 tab 里跑 `sleep 100`，在另一个 tab 上选 Close other tabs：只问一次（"Close other tabs?"，"1 tab has a running process."），选 Close 后只剩被点的 tab；
-   - 改成竖排（`tab_position = "left"`），右键 tab：Close 那组的最后一项叫 Close tabs below，确认框的标题是 "Close tabs below?"；
+   - 在一个 tab 里跑 `sleep 100`，在另一个 tab 上选 Close Other Tabs：只问一次（"Close other tabs?"，"1 tab has a running process."），选 Close 后只剩被点的 tab；
+   - 改成竖排（`tab_position = "left"`），右键 tab：Close 那组的最后一项叫 Close Tabs Below，确认框的标题是 "Close tabs below?"；
    - 挪 tab 栏（先备份自己的 `~/.config/kelp/config.toml`）：
-     - tab 在顶部时右键一个 tab：Close 那组下面是分隔线和 Move tabs to the left、Move tabs to the right；在 tab 栏空白处（最后一个 tab 和 + 之间、或者 + 上）右键：只有这两项；
+     - tab 在顶部时右键一个 tab：Close 那组下面是分隔线和 Move Tabs to the Left、Move Tabs to the Right；在 tab 栏空白处（最后一个 tab 和 + 之间、或者 + 上）右键：只有这两项；
      - 行为变化：顶栏空白处 Ctrl+点击现在弹这个菜单（Ctrl+点击等于右键），按住 Ctrl 拖不动窗口；不按 Ctrl 时拖空白处照常移动窗口；
-     - 选 Move tabs to the left：tab 马上挪到左边的侧栏，宽度是 `sidebar_width`；配置文件里 `tab_position = "left"`，别的行、注释都没变（`git diff --no-index` 对比备份）；再右键：两项变成 Move tabs to the top、Move tabs to the right；
-     - 选 Move tabs to the right、再选 Move tabs to the top：每次都马上挪过去，配置文件里只有那一个值在变；
+     - 选 Move Tabs to the Left：tab 马上挪到左边的侧栏，宽度是 `sidebar_width`；配置文件里 `tab_position = "left"`，别的行、注释都没变（`git diff --no-index` 对比备份）；再右键：两项变成 Move Tabs to the Top、Move Tabs to the Right；
+     - 选 Move Tabs to the Right、再选 Move Tabs to the Top：每次都马上挪过去，配置文件里只有那一个值在变；
      - 删掉（挪走）配置文件后选一项：文件按模板建出来，只有 `[window]` 和 `tab_position` 两行没被注释掉；
      - 在配置文件里故意写错一行（比如 `[window` 少个括号）后选一项：tab 不动，弹出配置问题的提示（说有语法错误），文件没被改；
      - 配置文件是指向别处（比如 dotfiles 目录）的符号链接时选一项：`ls -l` 看链接还在，改的是链接指向的文件；
      - 在编辑器里开着配置文件、改一行但不存：挪 tab 栏照常；存了以后编辑器里的内容和磁盘一致（编辑器会提示文件在外面变了，这是预期的）；
-   - 在网格上选中一段文字后右键：选区还在，菜单是 Copy、Paste、Select all，Copy 复制的是这段文字；没有选区时 Copy 是灰的；Select all 选中全部 scrollback；
-   - `printf '\e]8;;https://example.com\e\\link\e]8;;\e\\\n'` 后在 link 上右键：最前面多出 Open link、Copy link；Copy link 后粘贴出来是 `https://example.com`；
+   - 在网格上选中一段文字后右键：选区还在，菜单是 Copy、Paste、Select All，Copy 复制的是这段文字；没有选区时 Copy 是灰的；Select All 选中全部 scrollback；
+   - `printf '\e]8;;https://example.com\e\\link\e]8;;\e\\\n'` 后在 link 上右键：最前面多出 Open Link、Copy Link；Copy Link 后粘贴出来是 `https://example.com`；
    - 跑 `vim`（开着鼠标上报，`:set mouse=a`）时右键：交给 vim，不弹菜单；按住 Shift 右键才弹；
    - 拖着选区不松手时右键：菜单弹出，关掉菜单后再移动鼠标，选区不再跟着变。
 20. zsh shell integration（`docs/design/shell-integration.md`；自动测试用临时 HOME 跑真实 zsh，下面这些要在用户自己的配置下看）。登录 shell 是 zsh，用 `cargo run -p kelp-app` 或打包好的 app：
@@ -699,7 +699,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   | 都没变 | 什么也不做 |
 
   - 比较的是"主题解析的结果"而不是配置里的名字，这样只改了主题文件内容时也能生效。
-- **字号和 Cmd+=/-/0 的关系**：Cmd+=/- 改的是运行时的字号，不写回配置文件。重载时，配置里的 `font.size` 没变就保留用户临时调过的字号；变了就以新配置为准。Reset font size（Cmd+0）回到配置里的值。按住 Cmd+= 自动重复时，命令只记下要的字号，每轮事件结束时（`about_to_wait`）才交给渲染器，所以一轮里的几次合成一次重建字体、reflow 和 SIGWINCH。
+- **字号和 Cmd+=/-/0 的关系**：Cmd+=/- 改的是运行时的字号，不写回配置文件。重载时，配置里的 `font.size` 没变就保留用户临时调过的字号；变了就以新配置为准。Reset Font Size（Cmd+0）回到配置里的值。按住 Cmd+= 自动重复时，命令只记下要的字号，每轮事件结束时（`about_to_wait`）才交给渲染器，所以一轮里的几次合成一次重建字体、reflow 和 SIGWINCH。
 - **出错时**：
   - 重载时文件有语法错、或者读不出来：**整份保留旧配置**，不退回默认值（WezTerm、Alacritty 的做法，theming §8）。启动时没有旧配置，才用默认值。`config::reload` 返回 `Reloaded::{Loaded, Empty, Unusable}`；
   - 文件是 0 字节：当作不可用，保留旧配置。有些编辑器保存时先截断再写，重载正好读在中间就是空文件。自动重载时不提示，等写完的那个事件再读；手动重载时提示 "the file is empty"。真想回到默认值就删掉文件；
@@ -709,7 +709,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
     - 只比配置和主题的问题，并且去掉结尾"这一项怎么处理"的说明。同一个问题启动时以 "using the default" 结尾，重载时以 "keeping the previous value" 结尾，按整句比的话，启动后第一次保存会把它再弹一次（复查员用探针测试证实过）；
     - 字体缺失的问题不参与比较。它只在字体设置变了时才出现，出现了就提示；
     - 系统切换明暗时只换掉主题那部分问题（`theme_problems`、`reload::replace_theme_problems`），配置本身的问题保留，下次重载照样能对上。顶部的浮层和 "Open config file" 按钮（theming §10.1）以后再做。
-- **菜单**：在应用菜单里加 "Reload configuration"（⌘⇧,，和 Ghostty 一样）。【实测】（进程内合成 NSEvent）key equivalent 要写成 Shift 之后的字符 `<` 加 Cmd+Shift；写 `,` 加 Shift 匹配不上，和 Cmd+Shift+[ 要写 `{` 是同一回事。真实键盘上的表现放进手动验证。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
+- **菜单**：在应用菜单里加 "Reload Configuration"（⌘⇧,，和 Ghostty 一样）。【实测】（进程内合成 NSEvent）key equivalent 要写成 Shift 之后的字符 `<` 加 Cmd+Shift；写 `,` 加 Shift 匹配不上，和 Cmd+Shift+[ 要写 `{` 是同一回事。真实键盘上的表现放进手动验证。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
 - 只看关心的文件：目录里别的文件（Kelp 自己写的会话记录、编辑器的交换文件）变了不触发。【限制】启动时配置目录还不存在、之后才建的，盯不到，要用菜单重载一次或者重启。
 - 配置文件里的所有项改了都马上生效，没有"重启后生效"或"not used yet"的提示了。
 - 【待验证】Kelp 自己会不会触发重载：Kelp 从不写配置文件，只有 `kelp import --write` 会写，那时触发一次重载正好。
@@ -814,7 +814,7 @@ kelp import itermcolors PATH [--write]
 kelp-f1 定的顺序，命令表扩展插在 2 之前：
 
 1. 命令表扩展：字号加减、`When` 和菜单项变灰、`dispatch`；
-2. 配置键（§9.1）和热重载（§9.2）。"Reload configuration" 这条命令跟热重载一起加，在那之前它没有可执行的内容；
+2. 配置键（§9.1）和热重载（§9.2）。"Reload Configuration" 这条命令跟热重载一起加，在那之前它没有可执行的内容；
 3. 外观切换链路（§8.4、§8.5）。依赖 kelp-31 的 `from_toml`，以及内核 `set_palette` 带 appearance 的接口；
 4. 自带主题（§8.8）；
 5. `kelp import`（§9.3）。
@@ -834,19 +834,19 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 | 命令 | macOS | 其他平台 | 菜单 | 自动重复 |
 |---|---|---|---|---|
 | Settings… | Cmd+, | 无 | 应用菜单 | 否 |
-| Reload configuration | Cmd+Shift+, | Ctrl+Shift+, | 应用菜单 | 否 |
-| New tab | Cmd+T | Ctrl+Shift+T | Shell | 否 |
-| Close tab | Cmd+W | Ctrl+Shift+W | Shell | 否 |
+| Reload Configuration | Cmd+Shift+, | Ctrl+Shift+, | 应用菜单 | 否 |
+| New Tab | Cmd+T | Ctrl+Shift+T | Shell | 否 |
+| Close Tab | Cmd+W | Ctrl+Shift+W | Shell | 否 |
 | Copy | Cmd+C | Ctrl+Shift+C | Edit | 否 |
 | Paste | Cmd+V | Ctrl+Shift+V | Edit | 否 |
-| Select all | Cmd+A | Ctrl+Shift+A | Edit | 否 |
-| Clear to start | Cmd+K | Ctrl+Shift+K | Edit（前面有分隔线） | 是（重复清屏结果不变；不重复的话 alt 屏上按住时重复的键到不了程序） |
+| Select All | Cmd+A | Ctrl+Shift+A | Edit | 否 |
+| Clear to Start | Cmd+K | Ctrl+Shift+K | Edit（前面有分隔线） | 是（重复清屏结果不变；不重复的话 alt 屏上按住时重复的键到不了程序） |
 | Scroll up / down one page | Shift+PageUp / PageDown | 同左 | View | 是 |
-| Scroll to top / bottom | Cmd+↑ / Cmd+↓ | 无 | View | 否 |
+| Scroll to Top / bottom | Cmd+↑ / Cmd+↓ | 无 | View | 否 |
 | Increase / decrease / reset font size | Cmd+= / Cmd+- / Cmd+0 | 无 | View | 加减是，重置否 |
 | Enter Full Screen / Exit Full Screen | Ctrl+Cmd+F | 无 | View | 否 |
 | Show previous / next tab | Cmd+Shift+[ / ]（`{` `}` 是别名） | Ctrl+Shift+Tab / Ctrl+Tab | Window | 是 |
-| Select tab 1–8、Select last tab | Cmd+1–8、Cmd+9 | Alt+1–8、Alt+9 | Window | 否 |
+| Select Tab 1–8、Select Last Tab | Cmd+1–8、Cmd+9 | Alt+1–8、Alt+9 | Window | 否 |
 | Quit | Cmd+Q | 无 | 应用菜单（平台放） | 否 |
 
 各条路径在哪里：
@@ -859,7 +859,7 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 - **键盘**：`app.rs` 的 `handle_key`，按 §10.3 的顺序走 `commands::dispatch`：命中且可用就执行，命中但不可用（或者是不该重复的自动重复）就吃掉，不命中再交给内核编码。子进程已退出时，按普通键会关掉 tab（`closes_exited_tab`），这条不走命令表。
 - **右键菜单**：`context_menu.rs`，见 §10.6。作用在被点的 tab 或链接上，所以不进命令表。
 - **执行**：`App::perform(action)` 一个 match 处理全部命令，菜单和键盘两条路径都汇到这里。
-- **Clear to start**：`App::clear_to_start` 对活动 pane 调 `Pane::clear_to_start`，后者调 kelp-core 的 `clear_to_start`。
+- **Clear to Start**：`App::clear_to_start` 对活动 pane 调 `Pane::clear_to_start`，后者调 kelp-core 的 `clear_to_start`。
   - 返回 ClearedAtPrompt 时往 PTY 写一个 FF（0x0C），让 shell 重画提示符；Cleared 不写；不是 Ignored 就请求重画。
   - alt 屏上内核返回 Ignored。Ghostty 这时把按键交还给程序，**Kelp 在 macOS 上不交还**：Cmd 快捷键走菜单的 key equivalent，按键已经被菜单吃掉，不经过 `handle_key`，和 ⌘C、⌘V 一样不发给程序。所以 macOS 上 alt 屏按 ⌘K 什么也不做。
   - 其他平台的 Ctrl+Shift+K 走 `handle_key`，返回 Ignored 时按普通按键交给内核编码（`clear_consumes_key`）。
@@ -892,11 +892,11 @@ pub struct Command {
 pub enum When {
     Always,
     HasSelection,      // Copy
-    HasTab,            // Close tab
+    HasTab,            // Close Tab
     MultipleTabs,      // 上一个 / 下一个 tab
     TabExists(usize),  // Select tab N
-                       // Select last tab 用 HasTab：有 tab 就能选到最后一个
-    HasLinkUnderPointer, // 右键菜单里的 Open link / Copy link
+                       // Select Last Tab 用 HasTab：有 tab 就能选到最后一个
+    HasLinkUnderPointer, // 右键菜单里的 Open Link / Copy Link
 }
 
 pub enum Place {
@@ -915,8 +915,8 @@ pub enum Place {
 - **哪些命令不进表**：
   - 退出后按任意键关 tab（`closes_exited_tab`），它是 pane 的状态，不是命令；
   - 鼠标操作，比如点 tab、拖窗口。
-- 第一批要补进表的：字号加减（Cmd+=、Cmd+-、Cmd+0，需要 kelp-31 的 `set_font_size` 或同类接口）、Select all、全屏、Open config。其他项等功能本身做出来再加。
-  - 已做：字号加减；全屏（View 菜单的 Enter/Exit Full Screen，⌃⌘F，走 winit 的 `set_fullscreen(Borderless)`，在 macOS 上就是 `toggleFullScreen:`）；Open config 做成应用菜单的 Settings…（⌘,）：用 `open -t` 在默认文本编辑器里打开配置文件，文件不存在时先用 `create_new` 写一份全部注释掉的模板（`config::template()`，由键表和 `Config::default()` 生成，测试保证两边对得上）。Select all 等 kelp-aa 的接口。
+- 第一批要补进表的：字号加减（Cmd+=、Cmd+-、Cmd+0，需要 kelp-31 的 `set_font_size` 或同类接口）、Select All、全屏、Open config。其他项等功能本身做出来再加。
+  - 已做：字号加减；全屏（View 菜单的 Enter/Exit Full Screen，⌃⌘F，走 winit 的 `set_fullscreen(Borderless)`，在 macOS 上就是 `toggleFullScreen:`）；Open config 做成应用菜单的 Settings…（⌘,）：用 `open -t` 在默认文本编辑器里打开配置文件，文件不存在时先用 `create_new` 写一份全部注释掉的模板（`config::template()`，由键表和 `Config::default()` 生成，测试保证两边对得上）。Select All 等 kelp-aa 的接口。
 
 ### 10.3 快捷键分发顺序
 
@@ -961,7 +961,7 @@ pub enum Place {
 | 分发规则 | `commands.rs` 单元测试，纯函数 `dispatch(&Command 表, chord, &CommandContext, source) -> Dispatch { Run(Action), PassToTerminal, Swallow }` | 上表每一行：组字时、kitty 协议开着时、命令不可用时的两种取值、自动重复、修饰键多一个时不命中 |
 | 启用条件 | 单元测试 | 每个 `When` 在边界上的结果：0 个、1 个、9 个以上 tab，有没有选区，有没有链接 |
 | 菜单和表一一对应 | 单元测试，扩展现有的 `menu_ids_map_back_to_actions` | 每条带 `MenuBar` 的命令在 `menu_bar()` 里恰好出现一次；菜单上显示的快捷键就是表里的第一个；不带 Cmd 的快捷键不生成 key equivalent；`id` 不重复，并且都是 snake_case |
-| 右键菜单内容 | 单元测试 | 给定 `CommandContext`，生成的 `MenuItemSpec` 列表（有链接时多出 Open link） |
+| 右键菜单内容 | 单元测试 | 给定 `CommandContext`，生成的 `MenuItemSpec` 列表（有链接时多出 Open Link） |
 | 变灰项吃掉按键 | `kelp-platform/tests/macos_menu.rs` 扩展（已有的进程内测试：合成 NSEvent 交给自己的 app，不碰系统事件、不开窗口） | 把 §10.3 的实测变成回归测试：validate 返回 NO 的 Cmd+C 项，`performKeyEquivalent` 返回 YES 并且不触发回调；validate 返回 YES 时触发。系统行为一旦变化，§10.3 的结论要重看 |
 | 组字时的 Cmd 快捷键 | 手动验证（加到 §7） | 拼音组字时按 Cmd+T、Cmd+1、Cmd+V：命令执行，组字被丢掉，候选窗消失，没有字落进新 tab |
 
@@ -970,28 +970,28 @@ pub enum Place {
 菜单内容是用户定的，Rename 的规则由 kelp-f1 替用户定（用户可以推翻）。【事实】下面是现在的实现。
 
 - **tab 菜单**：在 tab 或它的 × 上右键（或 Ctrl+点击）弹出，不切换到被点的 tab。
-  - New tab、Duplicate tab：都在被点的 tab 右边开新 tab，工作目录从被点的 tab 取（不是活动 tab），规则见下面"新 tab 的目录"。【事实】两项现在做的事完全一样；以后 Duplicate 要不要多带点东西（比如自定义标题），待定；
-  - Rename tab…：原生 sheet 加输入框，预填现在显示的标题。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
+  - New Tab、Duplicate Tab：都在被点的 tab 右边开新 tab，工作目录从被点的 tab 取（不是活动 tab），规则见下面"新 tab 的目录"。【事实】两项现在做的事完全一样；以后 Duplicate 要不要多带点东西（比如自定义标题），待定；
+  - Rename Tab…：原生 sheet 加输入框，预填现在显示的标题。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
   - 分隔线；
-  - Close tab；
-  - Close other tabs：只有一个 tab 时变灰；
-  - Close tabs to the right（竖排时叫 Close tabs below）：右边（下面）没有 tab 时变灰。
+  - Close Tab；
+  - Close Other Tabs：只有一个 tab 时变灰；
+  - Close Tabs to the Right（竖排时叫 Close Tabs Below）：右边（下面）没有 tab 时变灰。
   - 关闭类的操作碰到有任务在跑的 tab，合成一次确认（`closing::close_many_prompt`），不逐个问。
   - 分隔线，然后是挪 tab 栏的两项（见下面"tab 栏菜单"）。
 - **tab 栏菜单**（2026-10-21，用户要的，方案 kelp-f6 定）：在 tab 栏的空白处（包括 +）右键或 Ctrl+点击，只有挪 tab 栏的两项。
-  - 只列另外两个位置，平铺，不做子菜单、不打勾：在顶部时是 Move tabs to the left、Move tabs to the right；在左边时是 Move tabs to the top、Move tabs to the right；在右边时是 Move tabs to the top、Move tabs to the left。
+  - 只列另外两个位置，平铺，不做子菜单、不打勾：在顶部时是 Move Tabs to the Left、Move Tabs to the Right；在左边时是 Move Tabs to the Top、Move Tabs to the Right；在右边时是 Move Tabs to the Top、Move Tabs to the Left。
   - 选了以后写进用户的配置文件（`tab_position.rs`），把 `[window] tab_position` 设成 `"top"`、`"left"` 或 `"right"`，然后马上重载，不等文件监视；新位置由重载用上，侧栏宽度照 `sidebar_width`。
   - 只改这一个键（kelp-import 的 `edit::merge`）：键已经有了就只换值，保留注释和行尾注释；模板里注释掉的 `# tab_position = …` 就填那一行，`# [window]` 一起解开；都没有就加进 `[window]`，没有这一节就新建。
   - 写用 `write::replace`（临时文件、barrier、rename）。配置文件是符号链接时写到它指向的真实文件，链接不动。配置文件不存在时先写出模板（`create_template`）再填。值已经是这个时不写。
   - 配置文件有语法错误时不写，照手动重载报一次配置的问题。
   - 从读文件到写之间用户在编辑器里存了文件（写之前再读一次，字节变了）：不写，弹 "Could not move the tabs"，"config.toml changed while saving; try again."。【事实】这不是原子的，只是把空档缩到一次读文件那么短。别的写不了的情况弹同一个标题，说明是 kelp-import 给的那句话。
 - **终端菜单**：在网格上右键（或 Ctrl+点击）。程序开着鼠标上报时右键交给程序，按住 Shift 才弹菜单（`mouse::context_click`）。
-  - 指针下有链接时，最前面是 Open link、Copy link 和一条分隔线；
-  - Copy（没有选区时变灰）、Paste、Select all。
+  - 指针下有链接时，最前面是 Open Link、Copy Link 和一条分隔线；
+  - Copy（没有选区时变灰）、Paste、Select All。
   - 右键不进 `mouse::Pointer`，所以不清选区，Copy 能复制刚选的内容。
-- **快捷键的显示**：和菜单栏做同一件事的项（New tab、Copy、Paste、Select all）显示菜单栏的快捷键。Close tab 不显示 ⌘W：它关的是被点的 tab，⌘W 关的是活动 tab。
+- **快捷键的显示**：和菜单栏做同一件事的项（New Tab、Copy、Paste、Select All）显示菜单栏的快捷键。Close Tab 不显示 ⌘W：它关的是被点的 tab，⌘W 关的是活动 tab。
 - **和 run loop 的关系**：弹菜单会转一个嵌套的 run loop，所以 `kelp_platform::pop_up_menu` 把弹出推到这一轮事件处理之后（`performSelector:withObject:afterDelay:0`），菜单项选中时只发一个 `UserEvent::ContextCommand` 给自己，不在菜单回调里改状态，也不持有内核锁（§6 的规则）。弹菜单之前结束正在进行的鼠标手势（选区拖动、tab 拖动、按住 ×），因为菜单接管了鼠标，它们收不到松开。
-- **sheet 里的编辑快捷键**：菜单栏的 Copy、Paste、Select all 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。【推断】不这样做的话，Rename sheet 里按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。
+- **sheet 里的编辑快捷键**：菜单栏的 Copy、Paste、Select All 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。【推断】不这样做的话，Rename sheet 里按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。
 - **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
 - **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `place_new_tab`、`tab_menu_action`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
 - 【待验证】别的平台还没有右键菜单：`pop_up_context_menu` 返回 false，按下照常处理。

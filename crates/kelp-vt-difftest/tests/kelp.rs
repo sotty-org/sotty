@@ -7,7 +7,7 @@ mod common;
 use common::*;
 use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
-use kelp_vt_difftest::{Compare, Reference, diff, feed_chunked};
+use kelp_vt_difftest::{Compare, Reference, diff, diff_lines_of, feed_chunked};
 
 fn pair() -> (Kelp, Ghostty) {
     (
@@ -64,18 +64,42 @@ fn resize_cases_match_ghostty() {
             }
         }
     }
-    // M1 只截断不 reflow（M3 做），列数变化的用例先只打印；列数不变的必须一致。
-    println!("{failures}");
-    let strict: Vec<&str> = RESIZE_CASES
-        .iter()
-        .filter(|(_, _, sizes, _)| sizes.iter().all(|&(c, _)| c == COLS))
-        .map(|(name, ..)| *name)
-        .filter(|name| failures.contains(&format!("== {name}\n")))
-        .collect();
     assert!(
-        strict.is_empty(),
-        "列数不变的 resize 用例不一致：{strict:?}"
+        failures.is_empty(),
+        "resize 用例和 libghostty 不一致：\n{failures}"
     );
+}
+
+/// R-27：scrollback 跨好几页时软换行的行改列数，再改回来。每次都逐格比较屏幕和 scrollback。
+#[test]
+fn resize_long_scrollback_matches_ghostty() {
+    let mut input = String::new();
+    for i in 0..3000 {
+        // 长短交替，有的行正好填满、有的跨两三行，夹着宽字符。
+        input.push_str(&format!("{i:04} {}\r\n", "中文 abc ".repeat(i % 7)));
+    }
+    let mut k = Kelp::new(COLS, ROWS, 16 << 20);
+    let mut g = Ghostty::new(COLS, ROWS, Scrollback::Lines(100_000));
+    k.feed(input.as_bytes());
+    g.feed(input.as_bytes());
+    for (c, r) in [(13, 6), (47, 9), (20, 6)] {
+        k.resize(c, r);
+        g.resize(c, r);
+        let d = diff(&mut k, &mut g, Compare::default());
+        assert!(
+            d.is_empty(),
+            "{c}x{r} 之后屏幕不一致：{:?}",
+            &d[..d.len().min(4)]
+        );
+        let (kh, gh) = (k.history_lines(), g.history_lines());
+        assert_eq!(kh.len(), gh.len(), "{c}x{r} 之后 scrollback 行数");
+        let d = diff_lines_of(&k, &kh, &g, &gh, Compare::default());
+        assert!(
+            d.is_empty(),
+            "{c}x{r} 之后 scrollback 不一致：{:?}",
+            &d[..d.len().min(4)]
+        );
+    }
 }
 
 /// DCH 在第 0 行、上一行是 scrollback 的最后一行时，那一行可能在上一页里（换页时活动区整个
