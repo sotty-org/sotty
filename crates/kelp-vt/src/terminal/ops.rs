@@ -129,17 +129,25 @@ impl State {
         let clusters = self.modes.get(Mode::GraphemeCluster);
         let mut chars = s.chars();
         let mut next = chars.next();
+        // 连续几个码点接在同一个 cluster 上时，带着上一次的断字状态，不用每次从格子里重放。
+        let mut tail = None;
         while let Some(first) = next {
+            let pf = unicode::props(first);
             // mode 2027 下，第一个字符可能接在光标前面那一格的 cluster 上。
             if clusters
                 && first as u32 > 0xff
                 && self.screen().cursor.x > 0
-                && self.extend_cluster(first)
+                && self.extend_cluster(first, pf, &mut tail)
             {
                 next = chars.next();
                 continue;
             }
-            let w = char_width(first);
+            tail = None;
+            let w = if first as u32 <= 0xff {
+                1
+            } else {
+                pf.width() as usize
+            };
             if w == 0 || (w == 2 && self.screen().cursor.x as usize == cols - 1) {
                 self.put_char(first);
                 next = chars.next();
@@ -163,7 +171,7 @@ impl State {
             let y = screen.cursor.y;
             let mut x = screen.cursor.x as usize;
             let mut pending = false;
-            let (mut c, mut w) = (first, w);
+            let (mut c, mut w, mut pc) = (first, w, pf);
             let mut r = screen.row_mut(y);
             let mut unwrapped = false;
             next = loop {
@@ -179,11 +187,11 @@ impl State {
                 }
                 match chars.next() {
                     Some(n) => {
+                        let pn = unicode::props(n);
                         let (nw, joins) = if n as u32 <= 0xff {
                             (1, false)
                         } else {
-                            let pn = unicode::props(n);
-                            (pn.width() as usize, clusters && joins_single(c, pn))
+                            (pn.width() as usize, clusters && joins_single(pc, pn))
                         };
                         // DECAWM 关、停在最后一列而那一格有字时，下一个码点的前一格是那一格，不是刚写的
                         // 字（见 `extend_cluster`），交给它判断。
@@ -194,7 +202,7 @@ impl State {
                         if nw == 0 || joins || (nw == 2 && x == cols - 1) || edge {
                             break Some(n);
                         }
-                        (c, w) = (n, nw);
+                        (c, w, pc) = (n, nw, pn);
                     }
                     None => break None,
                 }
@@ -217,7 +225,11 @@ impl State {
         }
         let c = self.screen_mut().charsets.take().map(c);
         let clusters = self.modes.get(Mode::GraphemeCluster);
-        if clusters && c as u32 > 0xff && self.screen().cursor.x > 0 && self.extend_cluster(c) {
+        if clusters
+            && c as u32 > 0xff
+            && self.screen().cursor.x > 0
+            && self.extend_cluster(c, unicode::props(c), &mut None)
+        {
             return;
         }
         let width = char_width(c);
@@ -281,7 +293,16 @@ impl State {
     /// - 最后一列放不下变宽的 cluster 时，留下 spacer head，整个 cluster 折到下一行。
     ///
     /// 返回 false 表示 `c` 开始一个新的 cluster，由调用方照常写。
-    fn extend_cluster(&mut self, c: char) -> bool {
+    ///
+    /// `tail` 是上一次调用接上码点以后的断字上下文。只有 `tail` 记的格子就是这次找到的前一格时
+    /// 才用它，否则从格子里的码点重放；调用方要保证两次调用之间没有别的操作改过格子（`print_unicode`
+    /// 只在连续接上码点时带着它）。返回时 `tail` 描述调用后这一格里的 cluster，返回 false 时清空。
+    fn extend_cluster(
+        &mut self,
+        c: char,
+        pc: unicode::Props,
+        tail: &mut Option<ClusterTail>,
+    ) -> bool {
         let cols = self.cols_usize();
         let autowrap = self.modes.get(Mode::Autowrap);
         let screen = self.screen_mut();
@@ -303,33 +324,49 @@ impl State {
             left += 1;
         }
         let px = x - left;
+        let cached = tail.take().filter(|t| (t.row, t.col) == (y, px));
         let Some(base) = r.cells[px].codepoint() else {
             return false;
         };
-        // 前一格只有一个码点时，多数情况不用查 grapheme 表、进断字状态机就知道接不上。
-        let single = r.cells[px].tag() != ContentTag::Grapheme;
-        if single && unicode::single_breaks_before(unicode::props(base), unicode::props(c)) {
-            return false;
-        }
-        let extra = if single {
-            ""
-        } else {
-            r.grapheme_extra(px).unwrap_or_default()
+        let before = match cached {
+            Some(t) => t,
+            None => {
+                // 前一格只有一个码点时，多数情况不用查 grapheme 表、进断字状态机就知道接不上。
+                let pb = unicode::props(base);
+                let single = r.cells[px].tag() != ContentTag::Grapheme;
+                if single && unicode::single_breaks_before(pb, pc) {
+                    return false;
+                }
+                let mut state = unicode::BreakState::start(pb);
+                let mut last = pb;
+                if !single {
+                    for cp in r.grapheme_extra(px).unwrap_or_default().chars() {
+                        let p = unicode::props(cp);
+                        unicode::is_break(&mut state, last, p);
+                        last = p;
+                    }
+                }
+                ClusterTail {
+                    row: y,
+                    col: px,
+                    state,
+                    last,
+                }
+            }
         };
-        let mut state = unicode::BreakState::start(unicode::props(base));
-        let mut last = base;
-        for cp in extra.chars() {
-            unicode::is_break(&mut state, unicode::props(last), unicode::props(cp));
-            last = cp;
-        }
-        if unicode::is_break(&mut state, unicode::props(last), unicode::props(c)) {
+        let mut state = before.state;
+        if unicode::is_break(&mut state, before.last, pc) {
             return false;
         }
+        // 下面几处不接上 `c` 就返回的，格子没变，断字上下文还是接 `c` 之前的。
         let wide = match c {
-            '\u{fe0e}' | '\u{fe0f}' if !unicode::props(last).has_emoji_variation() => return true,
+            '\u{fe0e}' | '\u{fe0f}' if !before.last.has_emoji_variation() => {
+                *tail = Some(before);
+                return true;
+            }
             '\u{fe0f}' => Some(true),
             '\u{fe0e}' => Some(false),
-            _ if !unicode::props(c).zero_in_grapheme() => Some(true),
+            _ if !pc.zero_in_grapheme() => Some(true),
             _ => None,
         };
         let is_wide = r.cells[px].wide() == Wide::Wide;
@@ -338,10 +375,11 @@ impl State {
             Some(true) if !is_wide && px == cols - 1 => {
                 // 最后一列放不下：本格换成 spacer head，cluster 搬到下一行行首。
                 if !autowrap {
+                    *tail = Some(before);
                     return true;
                 }
-                let extra = extra.to_owned();
                 let mut r = self.screen_mut().row_mut(y);
+                let extra = r.grapheme_extra(px).unwrap_or_default().to_owned();
                 r.set(px, cell_with_wide(Cell::BLANK, Wide::SpacerHead));
                 self.wrap();
                 let screen = self.screen_mut();
@@ -389,7 +427,17 @@ impl State {
             }
             _ => {}
         }
-        self.screen_mut().row_mut(row).append_grapheme(col, c);
+        let stored = self.screen_mut().row_mut(row).append_grapheme(col, c);
+        *tail = Some(if stored {
+            ClusterTail {
+                row,
+                col,
+                state,
+                last: pc,
+            }
+        } else {
+            ClusterTail { row, col, ..before }
+        });
         true
     }
 
@@ -1082,16 +1130,26 @@ fn repair_wide(r: &mut RowMut<'_>, from: usize, to: usize, blank: Cell) {
     }
 }
 
-/// mode 2027：刚写下的单码点 cluster `c` 后面接上属性为 `pn` 的码点时，是不是同一个 cluster。
-/// 批量写入时每个字符都要判断一次，大多数情况（CJK、大部分符号）不进断字状态机就能确定断开，
-/// 见 `unicode::single_breaks_before`。
+/// mode 2027：刚写下的单码点 cluster（属性为 `pc`）后面接上属性为 `pn` 的码点时，是不是同一个
+/// cluster。批量写入时每个字符都要判断一次，大多数情况（CJK、大部分符号）不进断字状态机就能确定
+/// 断开，见 `unicode::single_breaks_before`。
 #[inline]
-fn joins_single(c: char, pn: unicode::Props) -> bool {
-    let pc = unicode::props(c);
+fn joins_single(pc: unicode::Props, pn: unicode::Props) -> bool {
     if unicode::single_breaks_before(pc, pn) {
         return false;
     }
     !unicode::is_break(&mut unicode::BreakState::start(pc), pc, pn)
+}
+
+/// mode 2027：活动区第 `row` 行第 `col` 格的 cluster 截至最后一个码点的断字上下文（见
+/// `State::extend_cluster`）。
+#[derive(Clone, Copy)]
+struct ClusterTail {
+    row: u16,
+    col: usize,
+    state: unicode::BreakState,
+    /// cluster 最后一个码点的属性。
+    last: unicode::Props,
 }
 
 /// 在第 0、1 列写一个 `width` 格的字符，会不会拆掉从上一行折下来的宽字符（这时上一行行尾的

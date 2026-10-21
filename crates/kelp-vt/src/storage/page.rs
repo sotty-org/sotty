@@ -568,8 +568,9 @@ impl RowMut<'_> {
     /// 给 `col` 上的字符追加一个码点（组合字符、VS16、ZWJ 序列……）。
     ///
     /// 一个 cluster 最多 [`MAX_GRAPHEME_CODEPOINTS`] 个码点，多出来的丢掉：否则一个格子可以挂
-    /// 任意长的组合字符，内存不受 scrollback 字节上限约束，快照里的文本长度也会超出 u16。
-    pub(crate) fn append_grapheme(&mut self, col: usize, c: char) {
+    /// 任意长的组合字符，内存不受 scrollback 字节上限约束，快照里的文本长度也会超出 u16。返回
+    /// `c` 有没有存进去。
+    pub(crate) fn append_grapheme(&mut self, col: usize, c: char) -> bool {
         let extra = self
             .side
             .graphemes
@@ -579,11 +580,12 @@ impl RowMut<'_> {
             if extra.is_empty() {
                 self.side.graphemes.remove(&(self.off + col as u32));
             }
-            return;
+            return false;
         }
         extra.push(c);
         self.cells[col].mark_grapheme();
         self.row.flags.insert(RowFlags::GRAPHEME);
+        true
     }
 
     /// 给 `col`（已经写好字符）挂上超链接。
