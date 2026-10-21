@@ -257,10 +257,15 @@ impl WindowState {
             match effect {
                 Effect::Show { id, sheet } => self.show_sheet(main_tx, id, sheet),
                 Effect::Dismiss(id) => {
-                    // 收起时完成回调照常投递一次 DialogResult（取消），id 已经过期。
                     if let Some((_, sheet)) = self.sheet.take_if(|(shown, _)| *shown == id) {
                         sheet.dismiss();
                     }
+                    // 不等完成回调：自己回报收起（[`Effect::Dismiss`] 的约定），回调万一不来
+                    // 队列也不会卡住。回调来了就是重复的那条，id 已经过期，什么也不做。
+                    main_tx.send(UserEvent::DialogResult {
+                        id,
+                        answer: Answer::Cancel,
+                    });
                 }
                 Effect::Activate => kelp_platform::bring_to_front(),
             }
@@ -1636,6 +1641,14 @@ impl App {
     /// 粘贴。程序没开 bracketed paste、内容又可能被当成命令执行时（见
     /// `kelp_core::paste_risk`），先挂一个确认 sheet，用户选了 Paste 才发出去。
     fn paste(&mut self, event_loop: &ActiveEventLoop) {
+        // 确认 sheet 挂着时菜单的 Paste 照样会来（sheet 是 key window，菜单不拦）：不接受，
+        // 免得有风险的粘贴换掉正在问的确认（换掉系统的退出就等于答复不退），或者没风险的
+        // 直接写进 sheet 后面的程序。改名输入框里的 ⌘V 走 text_editing_action，不经过这里。
+        #[cfg(target_os = "macos")]
+        if self.window.as_ref().is_some_and(|w| w.sheets.asking()) {
+            debug!("a confirm is open, ignoring paste");
+            return;
+        }
         let text = match self.clipboard().map(|c| c.get_text()) {
             Some(Ok(text)) => text,
             Some(Err(err)) => {
@@ -4502,18 +4515,27 @@ fn launch_link(uri: &str) {
             .arg(path)
             .spawn(),
         LinkAction::Reveal(_) => {
-            warn!("revealing file links is only supported on macOS: {uri}");
+            warn!(
+                "revealing file links is only supported on macOS: {}",
+                crate::sanitize::uri_for_log(uri)
+            );
             return;
         }
         // 调用方已经问过了（[`App::open_link`]）。
         LinkAction::Confirm { .. } => std::process::Command::new(opener).arg(uri).spawn(),
         LinkAction::Refuse => {
-            warn!("refused to open link: {uri}");
+            warn!(
+                "refused to open link: {}",
+                crate::sanitize::uri_for_log(uri)
+            );
             return;
         }
     };
     if let Err(err) = result {
-        warn!("failed to open {uri}: {err}");
+        warn!(
+            "failed to open {}: {err}",
+            crate::sanitize::uri_for_log(uri)
+        );
     }
 }
 

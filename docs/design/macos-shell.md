@@ -360,12 +360,15 @@ Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.
 
 - 所有确认都改成"请求 id + 结果回调"：Rust 发 `SHOW_DIALOG{id, kind, ...}`，前端用 sheet 显示，用户选完后调 `kelp_dialog_result(win, id, button, text)`。
 - 同一个窗口同时只有一个确认框（正在显示或者在排队）：
-  - 新请求替换旧请求，旧请求按取消回复；旧的已经显示时发 `DISMISS_DIALOG{id}` 收起，它的结果回来时 id 过期，不执行；
+  - 新请求替换旧请求，旧请求按取消回复；旧的已经显示时发 `DISMISS_DIALOG{id}` 收起。发出以后 Rust 自己算它已经收起（winit 前端在收起后当场回报一次取消），不等前端的完成回调：回调万一不来，队列也不会卡住。前端的完成回调要是也来了，按重复处理，id 已经过期，没有副作用；
   - 如果新请求和当前的种类、目标都相同，忽略新请求。例外：系统发起的退出遇上 ⌘Q 弹出的退出确认时并进去，确认结果同时答复系统。
 - 系统发起的退出一来就把 app 带到前面（效果 `ACTIVATE`），不管确认框是马上显示、排在提示后面，还是并进了已有的退出确认。
 - 结果回来时重新校验前提（比如要关的 tab 还在不在），不成立就当取消。tab 关掉时，针对它的确认（关它、往里粘贴、给它改名）收起，按取消处理；切走 tab 时撤掉粘贴确认。
 - 退出确认也走这条路：`applicationShouldTerminate` 返回 `.terminateLater`，Rust 用排队效果 `REPLY_TERMINATE{ok}` 回复。
-- 只是告知的提示（配置问题、缺字体、GPU 丢失、Settings 打不开、移动 tab 失败）和确认框排同一个队：一个窗口一次只挂一个 sheet，前端收起时回报（提示是 `kelp_sheet_ended(win, id)`），Rust 再发下一个，不依赖 AppKit 怎么排 sheet。同一种提示还在排队时用新的内容换掉旧的；正在显示的不动。
+- 只是告知的提示（配置问题、缺字体、GPU 丢失、Settings 打不开、移动 tab 失败）和确认框排同一个队：一个窗口一次只挂一个 sheet，前端收起时回报，Rust 再发下一个，不依赖 AppKit 怎么排 sheet。同一种提示还在排队时用新的内容换掉旧的；正在显示的不动。
+- 回报的约定：确认框只经 `kelp_dialog_result(win, id, …)` 回报，提示只经 `kelp_sheet_ended(win, id)` 回报；用 `kelp_sheet_ended` 回报确认框是前端的错，debug 构建断言。sheet 的 id 在整个进程里递增，多窗口时 (窗口, id) 也不会撞号。
+- 确认在问时（正在显示或者在排队）不接受新的粘贴，记一条 debug：sheet 是 key window，菜单不会拦 Paste，不拦的话有风险的粘贴会换掉正在问的确认（换掉系统的退出就等于答复不退），没风险的会直接写进 sheet 后面的程序。改名输入框里的 ⌘V 走输入框自己的 `paste:`，不受影响。
+- 日志和 Debug 里不打粘贴原文、链接全文和改名的标题：粘贴、标题只给字节数，链接只给 scheme 和长度（`sanitize::uri_for_log`）。
 - 状态机在 appcore 的 `dialog`（`Sheets`），winit 前端已经接上（第 0 阶段第 6 步）。
 - **预期的行为变化**：winit 前端里关 tab、退出、打开链接的确认从模态对话框（runModal）变成 sheet。
 
@@ -715,6 +718,7 @@ scripts/macos-dev.sh [debug|release] [--run]
     - 有任务在跑时切到别的 app，从 Dock 退出：Kelp 先来到前台，再弹 "Quit Kelp?"。【未验证】切回去之前先按过 ⌘Q、sheet 已经开着的情况：Dock 退出不再弹第二个，Kelp 来到前台，点 Quit 退出、点 Cancel 照常运行（系统的退出也被拒）；
     - 网格里 ⌘点击一个 `ssh://` 之类要先问的链接：弹 "Open this link?" sheet，Cancel 不打开；
     - 粘贴多行文字的 sheet 开着时，用菜单 Window 切到第 2 个 tab（或 ⌘2）：sheet 收起，没粘到任何 tab 里；
+    - 任何确认 sheet 开着时（比如 ⌘W 的），按 ⌘V、点菜单 Edit → Paste：都不起作用，sheet 不变，终端里没有粘进东西；改名 sheet 的输入框里按 ⌘V 照样粘进输入框；
     - 配置文件里写一个不认识的键，保存三次（每次换个不同的错误）：最多先显示一个提示，收起后只再显示一个最新的，不会排出一串。【未验证】`Sheet::dismiss` 用 `endSheet:returnCode:` 收起 NSAlert 的 sheet 时完成回调照常调用（上面几条会看出来：收起后下一个 sheet 能出来）。
 - 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；第 7 步补 Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）。
 - kelp-platform 依赖 kelp-appcore（第 3 步）：菜单 spec 类型（`kelp_appcore::spec`）挪进 appcore 以后，kelp-platform 经这条依赖拿到，并照旧从自己的根导出。代价是单独编 kelp-platform 时要带上 appcore 的整棵依赖树（wgpu 等）。第 6 阶段 kelp-platform 的 AppKit 部分删掉时，这条依赖一起去掉。`tests/deps.rs` 把 kelp-platform 列为禁用包，appcore 不能反过来依赖它。
