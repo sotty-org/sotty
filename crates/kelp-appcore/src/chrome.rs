@@ -377,8 +377,8 @@ pub fn contains(r: Rect, x: f32, y: f32) -> bool {
 }
 
 impl Chrome {
-    /// 逻辑 pt 坐标是否落在网格以外、归外壳处理的区域（tab 栏、侧栏、标题条，以及伸进
-    /// 网格留白的分隔条）。这里的按下不交给内核，不开始选区。
+    /// 逻辑 pt 坐标是否落在网格以外、归外壳处理的区域（tab 栏、侧栏和它的分隔条、标题条）。
+    /// 这里的按下不交给内核，不开始选区。
     pub fn in_chrome(&self, x: f32, y: f32) -> bool {
         contains(self.tab_strip, x, y)
             || self.title_strip.is_some_and(|t| contains(t, x, y))

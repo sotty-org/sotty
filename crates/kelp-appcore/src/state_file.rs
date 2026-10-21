@@ -201,7 +201,9 @@ fn temp_path(path: &Path, pid: u32) -> io::Result<PathBuf> {
 }
 
 /// 新建文件写进去：已经存在（包括符号链接）就失败，不打开别人的文件。调用方刚删过这个路径，
-/// `create_new` 和 O_NOFOLLOW 防的是删和建之间又被放了一个链接。
+/// 防的是删和建之间又被放了一个链接：`create_new`（O_CREAT | O_EXCL）挡住硬链接和符号链接，
+/// 去掉它就会打开别人的文件写进去。O_NOFOLLOW 在有 O_EXCL 时是多余的（POSIX：O_EXCL 遇到
+/// 符号链接一律失败），留着作双保险。两者都只在那段竞争窗口里起作用，测试造不出来。
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);

@@ -864,7 +864,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 | 浮层滚动条 | `scrollbar.rs`，`app.rs:2305-2389` | Rust | 1 |
 | 光标闪烁、SGR 5 文字闪烁 | `blink.rs` | Rust（计时器经 tick） | 1 |
 | 剪贴板、OSC 52 允许写拒绝读、有风险的粘贴先确认 | `app.rs:1395-1547` | Rust 策略 + Swift NSPasteboard | 1（写和读）/3（确认 sheet） |
-| 菜单栏：Kelp、Shell、Edit、View、Window 各项及快捷键（`commands.rs:188-480`），系统项（About、Services、Hide、Show all、Minimize、Zoom、Bring all to front、窗口列表） | `commands.rs`，`macos/menu.rs` | Rust spec + Swift NSMenu | 3（第 1 阶段先建一个只有 Quit 和 Edit 的最小菜单） |
+| 菜单栏：Kelp、Shell、Edit、View、Window 各项及快捷键（`commands.rs:188-480`），系统项（About、Services、Hide、Hide Others、Show All、Minimize、Zoom、Bring All to Front、窗口列表） | `commands.rs`，`macos/menu.rs` | Rust spec + Swift NSMenu | 3（第 1 阶段先建一个只有 Quit 和 Edit 的最小菜单） |
 | ⌘,：写模板后用文本编辑器打开 | `app.rs:1070-1095` | 第 1–4 阶段照旧；第 5 阶段换成 Settings 窗口 | 3/5 |
 | Services 和无障碍 | 【事实】现在没有接上（`extend_view` 没有调用点） | Swift view | 3（新增） |
 | 非 macOS 平台降级（confirm 直接放行、没有右键菜单等） | `app.rs:3529`、`:1487` | winit 前端保持不变 | — |
