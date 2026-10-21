@@ -113,11 +113,12 @@
   - (b) 每个平台各写原生后端（D3D12、Vulkan），工作量再乘以平台数。
 - 估计：macOS 直接用 Metal，加上抽一层后端接口，约 3–5 周，以后长期维护两套。
 
-**结论**：v1 保留 wgpu，同时做三件原生化的小事：
+**结论**：v1 保留 wgpu，同时做两件原生化的小事：
 
 1. display link（§1.2）；
 2. 用 `as_hal` 拿到 drawable，记录上屏时刻，用于延迟测量；
-3. 关掉着色器越界检查：【实测】没有可测收益（见上面的 GPU 侧），建议不做，待 orchestrator 确认。
+
+原来列的第三件"关掉着色器越界检查"不做：【实测】没有可测收益（见上面的 GPU 侧），orchestrator 已确认。
 
 满足下面任一条件时，再评估把 macOS 后端换成直接用 Metal：
 
@@ -820,7 +821,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 7. **第 0 阶段开工前**，先把手上碰 app.rs 的分支都合掉：ime-fix 加 view-ext、problem-notices、pty-fds、pty-hangup、swift-spike。第 0 阶段期间，其他人改 app.rs 都要先经过 kelp-99。
 8. **Swift 语言模式**：先用 5。
 9. **渲染**：
-   - v1 保留 wgpu，做 §1.1 列的三件原生化小事：display link、上屏时刻、着色器越界检查；
+   - v1 保留 wgpu，做 §1.1 列的两件原生化小事：display link、上屏时刻。第三件"关掉着色器越界检查"实测没有收益，不做（§1.1）；
    - 改用直接 Metal 的触发条件照 §1.1；
    - 第 6 阶段的验收保留"用户用 Swift 版日常使用一周没有回退"这一条。
 10. **kelp-e2 的意见**（orchestrator 都同意）：
