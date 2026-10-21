@@ -618,3 +618,30 @@ scripts/macos-dev.sh [debug|release] [--run]
 | 12 | 输入法回归 | 第 2 阶段的进程内测试，加用户手动清单 | 第 2 阶段 |
 
 【推断】最大的风险不在技术上，而在第 0 阶段：app.rs 有 5021 行，要在不影响日常使用的前提下拆开，同时 kelp-99 手上还有功能开发。建议第 0 阶段期间冻结 app.rs 上的大功能，或者按 §2.3 的顺序一块一块拆，每块单独合进 main。
+
+## 7. 已定
+
+2026-10-21 由 orchestrator（kelp-f6）定，用户可以推翻。
+
+1. **crate 名**：`kelp-appcore`、`kelp-ffi`，照 §2.2 的提案。
+2. **头文件**：手写 `include/kelp.h`，加布局断言和枚举比对测试（§3.8）。不用 cbindgen 和 uniffi。
+3. **Xcode 工程**：先不用 XcodeGen，手写一个最小的 pbxproj，只由 kelp-e2 改。合并冲突真成问题时再评估。
+4. **负责人**：
+   - 第 0 阶段：kelp-99 主导，kelp-e2 配合；
+   - 第 1 阶段：kelp-e2 负责 Swift 和工程，kelp-99 负责 kelp-ffi，kelp-b1 负责 Renderer 接受 `SurfaceTargetUnsafe` 和 resize 时同步画帧；
+   - 1b：kelp-b1；
+   - 第 2 阶段：kelp-e2、kelp-99；
+   - 第 3 阶段：kelp-e2；
+   - 第 4 阶段：kelp-e2、kelp-99；
+   - 第 5 阶段：kelp-e2；
+   - 第 6 阶段：orchestrator 统筹，kelp-e2 负责打包。
+5. **第 4 阶段的 tab 栏和侧栏做原生**（§1.4）。
+6. **中立输入类型**（Key、Mods、ScrollDelta 等）：
+   - 如果放进 kelp-core，由 kelp-99 起草，orchestrator 批准后再合；
+   - 如果放进 kelp-appcore，由 kelp-99 自己定。
+7. **第 0 阶段开工前**，先把手上碰 app.rs 的分支都合掉：ime-fix 加 view-ext、problem-notices、pty-fds、pty-hangup、swift-spike。第 0 阶段期间，其他人改 app.rs 都要先经过 kelp-99。
+8. **Swift 语言模式**：先用 5。
+9. **渲染**：
+   - v1 保留 wgpu，做 §1.1 列的三件原生化小事：display link、上屏时刻、着色器越界检查；
+   - 改用直接 Metal 的触发条件照 §1.1；
+   - 第 6 阶段的验收保留"用户用 Swift 版日常使用一周没有回退"这一条。
