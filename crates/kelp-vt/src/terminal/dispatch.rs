@@ -213,8 +213,9 @@ impl State {
     /// 一条 kitty graphics 命令：交给图片仓库，再按结果写应答、移动光标。
     fn kitty_graphics(&mut self, body: &[u8]) {
         let alt = self.alt_active;
-        let first = self.screen().pages.first_stable();
-        self.graphics.prune(alt, first, self.cell_px);
+        let pages = &self.screen().pages;
+        let (scrollback, first) = (pages.keeps_history(), pages.first_stable());
+        self.graphics.prune(alt, scrollback, first, self.cell_px);
         let c = self.screen().cursor;
         let ctx = crate::graphics::Ctx {
             alt,

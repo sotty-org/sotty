@@ -599,9 +599,11 @@ impl State {
             }
             Erase::Scrollback => {
                 let (alt, cell_px) = (self.alt_active, self.cell_px);
-                let (first, top) = (self.screen().pages.first_stable(), self.active_stable(0));
-                self.graphics.prune(alt, first, cell_px);
-                self.graphics.clear_history(alt, top);
+                let pages = &self.screen().pages;
+                let (scrollback, first) = (pages.keeps_history(), pages.first_stable());
+                let top = self.active_stable(0);
+                self.graphics.prune(alt, scrollback, first, cell_px);
+                self.graphics.clear_history(alt, scrollback, top);
                 self.screen_mut().pages.clear_history();
                 self.viewport_offset = 0;
                 self.full_damage = true;

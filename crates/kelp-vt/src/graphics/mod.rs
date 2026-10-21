@@ -725,31 +725,38 @@ impl Graphics {
         }
     }
 
-    /// ED 3：删掉锚点在 scrollback 里（`top` 之前）的直接摆放。调用前先 `prune`。alt screen 没有
-    /// scrollback，规则同 `prune`。
-    pub(crate) fn clear_history(&mut self, alt: bool, top: u64) {
-        if self.remove_above(alt, top) > 0 {
+    /// ED 3：删掉锚点在 scrollback 里（`top` 之前）的直接摆放。调用前先 `prune`。没有 scrollback
+    /// 的屏幕规则同 `prune`。
+    pub(crate) fn clear_history(&mut self, alt: bool, scrollback: bool, top: u64) {
+        if self.remove_above(alt, scrollback, top) > 0 {
             self.touch();
         }
         self.sync_unplaced();
     }
 
-    /// 删掉滚出 `first`（最老一行的稳定编号）上方、再也看不到的直接摆放。主屏按锚点：锚点所在行被
-    /// 修剪掉就删。alt screen 没有 scrollback，按结束行：整张图都滚出屏幕才删，还在屏幕上的下半截
-    /// 照画（差异清单 alt-image-scrolled-off）。
-    fn remove_above(&mut self, alt: bool, first: u64) -> usize {
-        if alt {
-            self.placements.remove_ending_by(alt, first)
-        } else {
+    /// 删掉滚出 `first`（最老一行的稳定编号）上方、再也看不到的直接摆放。有 scrollback 时按锚点：
+    /// 锚点所在行被修剪掉就删。没有 scrollback 时（alt screen，或者主屏的 scrollback 设成 0）按
+    /// 结束行：整张图都滚出屏幕才删，还在屏幕上的下半截照画（差异清单 alt-image-scrolled-off）。
+    /// 按锚点的话，图的上沿一滚出屏幕整张图就没了。
+    fn remove_above(&mut self, alt: bool, scrollback: bool, first: u64) -> usize {
+        if scrollback {
             self.placements.remove_anchored_before(alt, first)
+        } else {
+            self.placements.remove_ending_by(alt, first)
         }
     }
 
     /// 滚出最老一行上方的摆放删掉（规则见 `remove_above`）。每条图片命令、每次快照都会调用：按索引只看被修剪的那些，
     /// 不扫全表（审查发现原先这里让持续发小图变成 O(n²)）。同时按当前格子尺寸更新缓存的几何。
-    pub(crate) fn prune(&mut self, alt: bool, first_stable: u64, cell_px: (u16, u16)) {
+    pub(crate) fn prune(
+        &mut self,
+        alt: bool,
+        scrollback: bool,
+        first_stable: u64,
+        cell_px: (u16, u16),
+    ) {
         self.placements.set_cell_px(cell_px);
-        if self.remove_above(alt, first_stable) > 0 {
+        if self.remove_above(alt, scrollback, first_stable) > 0 {
             self.touch();
         }
         self.sync_unplaced();
@@ -768,14 +775,14 @@ impl Graphics {
         self.pending.clear();
     }
 
-    /// 视口里的直接摆放。`top` 是视口第 0 行的稳定编号。
-    /// 主屏上锚点所在的行已经被修剪掉（编号小于 `first_stable`）的不算；alt screen 上还没整张滚出去的
-    /// 照算（见 `remove_above`）。
+    /// 视口里的直接摆放。`top` 是视口第 0 行的稳定编号；锚点早于 `min_anchor` 的不算。有 scrollback
+    /// 时调用方传最老一行的编号（锚点所在的行已经被修剪掉的不画），没有 scrollback 时传 0（还没整张
+    /// 滚出去的照画，见 `remove_above`）。
     pub(crate) fn visible(
         &self,
         alt: bool,
         top: u64,
-        first_stable: u64,
+        min_anchor: u64,
         rows: u16,
         cell_px: (u16, u16),
         out: &mut Vec<ImagePlacement>,
@@ -784,7 +791,7 @@ impl Graphics {
             .placements
             .on_rows(alt, top, top + rows as u64)
             .into_iter()
-            .filter(|(p, _)| alt || p.anchor_row >= first_stable)
+            .filter(|(p, _)| p.anchor_row >= min_anchor)
         {
             let g = p.geometry(cell_px);
             let row = p.anchor_row as i64 - top as i64;
