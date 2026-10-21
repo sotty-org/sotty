@@ -423,6 +423,26 @@ fn semantic_prompts() {
     assert!(!snap.rows[1].flags.contains(kelp_core::RowFlags::PROMPT));
 }
 
+/// 非法的 OSC 133（不认识的字母、多出来的字母、L 带选项）整条忽略，不算用过 OSC 133：之后不报语义区。
+#[test]
+fn invalid_semantic_prompt_reports_no_zone() {
+    use kelp_core::{TerminalCore, ViewPoint};
+    for s in [
+        "\x1b]133;Z\x07",
+        "\x1b]133;x\x07",
+        "\x1b]133;Ax\x07",
+        "\x1b]133;L;x\x07",
+        "\x1b]133;\x07",
+    ] {
+        let mut t = term();
+        assert!(
+            events(&mut t, format!("{s}$ ls").as_bytes()).is_empty(),
+            "{s:?}"
+        );
+        assert_eq!(t.hit_test(ViewPoint { row: 0, col: 0 }).zone, None, "{s:?}");
+    }
+}
+
 /// 133;N 和 A 一样发 PromptStart；P 和 L 不发。续行提示符（P;k=s、A;k=s）的行不是 PROMPT，跳转提示符
 /// 不停在那里。
 #[test]

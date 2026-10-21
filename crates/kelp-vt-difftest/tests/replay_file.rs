@@ -43,8 +43,12 @@ fn replay_local_recording() {
     let report = replay(&rec, a.as_mut(), &mut g, Compare::default(), 20);
     println!("{} vs ghostty", a.name());
     println!(
-        "{} 个检查点，{} 个对不上；输出 {} 字节，{} 次 resize",
-        report.checkpoints, report.mismatch_count, report.output_bytes, report.resizes
+        "{} 个检查点，{} 个对不上；结束时 scrollback {} 处差异；输出 {} 字节，{} 次 resize",
+        report.checkpoints,
+        report.mismatch_count,
+        report.scrollback_count,
+        report.output_bytes,
+        report.resizes
     );
     for m in &report.mismatches {
         println!(
@@ -56,5 +60,8 @@ fn replay_local_recording() {
         for d in m.diffs.iter().take(6) {
             println!("  {d}");
         }
+    }
+    for d in &report.scrollback {
+        println!("  结束时 {d}");
     }
 }

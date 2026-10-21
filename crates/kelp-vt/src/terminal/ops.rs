@@ -1119,12 +1119,19 @@ impl State {
 
     /// REP：把上一个打印的字符再打 `n` 次。
     ///
-    /// 一次最多重复一屏的格子数：再多只是把同样的行推进 scrollback，却能让一小段输入
-    /// （`a ESC[65535b` 重复几千次）长时间占着锁（差异清单 rep-cap）。整段交给 `put_str`，
+    /// 超过一屏的格子数时，多出来的部分只按一行能放几个这个字符取余：写满一屏之后光标已经在滚动区
+    /// 底部，再写整行只是把同样的行推进 scrollback，屏幕、光标和 pending wrap 都不变。不设上限时一段
+    /// 小输入（`a ESC[65535b` 重复几千次）能长时间占着锁（差异清单 rep-cap）。整段交给 `put_str`，
     /// 走批量写入的快路径。
     pub(crate) fn repeat(&mut self, n: u16) {
         let Some(c) = self.preceding else { return };
-        let n = (n.max(1) as usize).min(self.cols as usize * self.rows as usize);
+        let (n, cap) = (n.max(1) as usize, self.cols as usize * self.rows as usize);
+        let n = if n > cap {
+            let per_row = (self.cols as usize / char_width(c).max(1)).max(1);
+            cap + (n - cap) % per_row
+        } else {
+            n
+        };
         let mut buf = String::with_capacity(n * c.len_utf8());
         buf.extend(std::iter::repeat_n(c, n));
         self.put_str(&buf);

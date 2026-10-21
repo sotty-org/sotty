@@ -475,7 +475,7 @@ impl Ghostty {
     pub fn history_lines(&self) -> Vec<Line> {
         // SAFETY: COLS 的输出类型是 u16。
         let cols = unsafe { self.get::<u16>(GHOSTTY_TERMINAL_DATA_COLS) };
-        (0..self.history() as u16)
+        (0..self.history() as u32)
             .map(|y| {
                 let mut wrapped = false;
                 let cells = (0..cols)
@@ -491,17 +491,17 @@ impl Ghostty {
     }
 
     fn cell(&self, x: u16, y: u16) -> (Cell, bool) {
-        self.cell_at(GHOSTTY_POINT_TAG_ACTIVE, x, y)
+        self.cell_at(GHOSTTY_POINT_TAG_ACTIVE, x, y.into())
     }
 
-    fn cell_at(&self, tag: GhosttyPointTag, x: u16, y: u16) -> (Cell, bool) {
+    fn cell_at(&self, tag: GhosttyPointTag, x: u16, y: u32) -> (Cell, bool) {
         // SAFETY: grid ref 只在两次修改之间有效；这里拿到后立刻读完，期间不修改终端。
         // 每个输出指针的类型都和头文件里 `Output type` 的说明一致。
         unsafe {
             let point = GhosttyPoint {
                 tag,
                 value: GhosttyPointValue {
-                    coordinate: GhosttyPointCoordinate { x, y: y as u32 },
+                    coordinate: GhosttyPointCoordinate { x, y },
                 },
             };
             let mut gref = GhosttyGridRef {
@@ -640,6 +640,10 @@ impl Drop for Ghostty {
 impl Reference for Ghostty {
     fn name(&self) -> &'static str {
         "ghostty"
+    }
+
+    fn scrollback_lines(&mut self) -> Option<Vec<Line>> {
+        Some(self.history_lines())
     }
 
     fn feed(&mut self, bytes: &[u8]) {

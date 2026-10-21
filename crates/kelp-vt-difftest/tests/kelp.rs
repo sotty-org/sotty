@@ -7,7 +7,7 @@ mod common;
 use common::*;
 use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
-use kelp_vt_difftest::{Compare, Reference, diff, diff_lines_of, feed_chunked};
+use kelp_vt_difftest::{Compare, Reference, diff, diff_lines_of, diff_with_history, feed_chunked};
 
 fn pair() -> (Kelp, Ghostty) {
     (
@@ -28,7 +28,7 @@ fn cases_match_ghostty() {
                 let (mut k, mut g) = pair();
                 feed_chunked(&mut k, &bytes, chunk);
                 g.feed(&bytes);
-                let d = diff(&mut k, &mut g, Compare::default());
+                let d = diff_with_history(&mut k, &mut g, Compare::default());
                 if d.is_empty() {
                     continue;
                 }
@@ -53,10 +53,10 @@ fn resize_cases_match_ghostty() {
             k.resize(c, r);
             g.resize(c, r);
         }
-        let d1 = diff(&mut k, &mut g, Compare::default());
+        let d1 = diff_with_history(&mut k, &mut g, Compare::default());
         k.feed(after);
         g.feed(after);
-        let d2 = diff(&mut k, &mut g, Compare::default());
+        let d2 = diff_with_history(&mut k, &mut g, Compare::default());
         if !d1.is_empty() || !d2.is_empty() {
             failures.push_str(&format!("== {name}\n"));
             for x in d1.iter().chain(&d2).take(6) {
@@ -92,7 +92,7 @@ fn resize_without_scrollback_matches_ghostty() {
             k.resize(c, r);
             g.resize(c, r);
         }
-        let d = diff(&mut k, &mut g, Compare::default());
+        let d = diff_with_history(&mut k, &mut g, Compare::default());
         if !d.is_empty() {
             failures.push_str(&format!("== {before:?} {sizes:?}\n"));
             for x in d.iter().take(4) {
@@ -111,11 +111,33 @@ fn resize_long_scrollback_matches_ghostty() {
         // 长短交替，有的行正好填满、有的跨两三行，夹着宽字符。
         input.push_str(&format!("{i:04} {}\r\n", "中文 abc ".repeat(i % 7)));
     }
+    resize_and_compare(&input, &[(13, 6), (47, 9), (20, 6)]);
+}
+
+/// 一条逻辑行里每格一种样式（1500 种）：reflow 时目标页的样式表会写满、在一段拷贝的中途压缩，
+/// 已经写进这一段的格子也要算在用。
+#[test]
+fn resize_many_styles_matches_ghostty() {
+    let mut input = String::new();
+    for i in 0..1500 {
+        input.push_str(&format!(
+            "\x1b[38;5;{};48;5;{}m{}",
+            i % 256,
+            i / 256,
+            (b'a' + (i % 26) as u8) as char
+        ));
+    }
+    input.push_str("\x1b[m\r\n");
+    resize_and_compare(&input, &[(30, 6), (47, 6), (20, 6)]);
+}
+
+/// 写入 `input`，依次改成 `sizes` 里的尺寸，每次都逐格比较屏幕和 scrollback。
+fn resize_and_compare(input: &str, sizes: &[(u16, u16)]) {
     let mut k = Kelp::new(COLS, ROWS, 16 << 20);
     let mut g = Ghostty::new(COLS, ROWS, Scrollback::Lines(100_000));
     k.feed(input.as_bytes());
     g.feed(input.as_bytes());
-    for (c, r) in [(13, 6), (47, 9), (20, 6)] {
+    for &(c, r) in sizes {
         k.resize(c, r);
         g.resize(c, r);
         let d = diff(&mut k, &mut g, Compare::default());
@@ -135,6 +157,49 @@ fn resize_long_scrollback_matches_ghostty() {
     }
 }
 
+/// REP 超过一屏的格子数（差异清单 rep-cap）：kelp 少推几行进 scrollback，但屏幕、光标、pending wrap
+/// 和 scrollback 最后几行都要和 libghostty 一样。之后再写一个宽字符和一个窄字符，pending wrap 不对
+/// 的话会盖掉最后一列。
+#[test]
+fn rep_over_the_cap_matches_ghostty() {
+    let mut failures = String::new();
+    for (cols, rows) in [(2u16, 1u16), (3, 2), (5, 3), (7, 2)] {
+        for c in ['m', '中'] {
+            for awm in ["", "\x1b[?7l"] {
+                let cap = cols as usize * rows as usize;
+                let per_row = cols as usize / if c == 'm' { 1 } else { 2 };
+                for n in cap.saturating_sub(1)..=cap + 2 * per_row + 1 {
+                    let s = format!("{awm}{c}\x1b[{n}b👨x");
+                    let mut k = Kelp::new(cols, rows, 1 << 20);
+                    let mut g = Ghostty::new(cols, rows, Scrollback::Lines(10_000));
+                    k.feed(s.as_bytes());
+                    g.feed(s.as_bytes());
+                    let opts = Compare {
+                        history: false,
+                        ..Compare::default()
+                    };
+                    let mut d: Vec<String> = diff(&mut k, &mut g, opts)
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect();
+                    let (kh, gh) = (k.history_lines(), g.history_lines());
+                    let tail = kh.len().min(gh.len()).min(rows as usize + 2);
+                    let (kt, gt) = (&kh[kh.len() - tail..], &gh[gh.len() - tail..]);
+                    d.extend(
+                        diff_lines_of(&k, kt, &g, gt, opts)
+                            .iter()
+                            .map(|x| format!("scrollback 末尾 {x}")),
+                    );
+                    if let Some(x) = d.first() {
+                        failures.push_str(&format!("== {cols}x{rows} {s:?}\n  {x}\n"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "kelp ≠ ghostty：\n{failures}");
+}
+
 /// DCH 在第 0 行、上一行是 scrollback 的最后一行时，那一行可能在上一页里（换页时活动区整个
 /// 搬进新页）。前面垫的行数扫过一次换页，每次都和 libghostty 比。
 #[test]
@@ -149,7 +214,7 @@ fn dch_row0_after_history_head_across_pages() {
         g.feed(s.as_bytes());
         kelp.resize(COLS, ROWS + 1);
         g.resize(COLS, ROWS + 1);
-        if !diff(&mut kelp, &mut g, Compare::default()).is_empty() {
+        if !diff_with_history(&mut kelp, &mut g, Compare::default()).is_empty() {
             bad.push(k);
         }
     }

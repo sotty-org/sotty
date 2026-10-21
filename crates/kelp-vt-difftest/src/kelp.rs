@@ -160,6 +160,10 @@ impl Reference for Kelp {
         "kelp"
     }
 
+    fn scrollback_lines(&mut self) -> Option<Vec<Line>> {
+        Some(self.history_lines())
+    }
+
     fn feed(&mut self, bytes: &[u8]) {
         self.term.advance(bytes, self.now);
     }

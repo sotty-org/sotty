@@ -1,10 +1,11 @@
 //! 回放 kelp-rec 录制的会话（`.kelprec`），按块比对两个内核。
 //!
-//! 每个 `o` 事件是一次 PTY read，天然就是一块：每块之后、每次 resize 之后都比一次。
+//! 每个 `o` 事件是一次 PTY read，天然就是一块：每块之后、每次 resize 之后都比一次屏幕和 scrollback 的
+//! 行数，回放结束时再逐格比一次 scrollback。
 
 use kelp_rec::{Event, Recording};
 
-use crate::{Compare, Difference, Reference, diff};
+use crate::{Compare, Difference, Reference, diff, diff_lines_of};
 
 /// 一个对不上的检查点。
 #[derive(Debug)]
@@ -25,11 +26,15 @@ pub struct ReplayReport {
     pub mismatches: Vec<Mismatch>,
     /// 一共有多少个检查点对不上（包括没保留的）。
     pub mismatch_count: usize,
+    /// 回放结束时 scrollback 逐格比较的差异，最多保留 `max_mismatches` 个。
+    pub scrollback: Vec<Difference>,
+    /// scrollback 一共有多少处差异（包括没保留的）。
+    pub scrollback_count: usize,
 }
 
 impl ReplayReport {
     pub fn is_clean(&self) -> bool {
-        self.mismatch_count == 0
+        self.mismatch_count == 0 && self.scrollback_count == 0
     }
 }
 
@@ -69,6 +74,14 @@ pub fn replay(
                 });
             }
         }
+    }
+    // 每个检查点都比 scrollback 的行数（`diff`）；逐格比较太慢，只在结束时比一次。
+    if cmp.history
+        && let (Some(la), Some(lb)) = (a.scrollback_lines(), b.scrollback_lines())
+    {
+        let d = diff_lines_of(a, &la, b, &lb, cmp);
+        report.scrollback_count = d.len();
+        report.scrollback = d.into_iter().take(max_mismatches).collect();
     }
     report
 }

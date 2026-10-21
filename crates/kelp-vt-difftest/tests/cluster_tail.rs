@@ -12,7 +12,7 @@
 //! - cluster 中间夹着 Latin-1 字符、光标移动、换行、模式切换、插入模式和 2027 开关。
 
 use kelp_vt_difftest::kelp::Kelp;
-use kelp_vt_difftest::{Compare, Reference, diff};
+use kelp_vt_difftest::{Compare, Reference, diff_with_history};
 
 const PIECES: &[&str] = &[
     "a",
@@ -114,7 +114,7 @@ fn whole_feed_matches_per_char_feed() {
         for c in s.chars() {
             each.feed(c.encode_utf8(&mut buf).as_bytes());
         }
-        let d = diff(&mut whole, &mut each, Compare::default());
+        let d = diff_with_history(&mut whole, &mut each, Compare::default());
         if !d.is_empty() {
             failures.push(format!("cols {cols} {s:?}\n  {}", d[0]));
             if failures.len() >= 8 {
@@ -146,5 +146,5 @@ fn dropped_code_point_does_not_join_the_next() {
     for c in s.chars() {
         each.feed(c.encode_utf8(&mut buf).as_bytes());
     }
-    assert!(diff(&mut whole, &mut each, Compare::default()).is_empty());
+    assert!(diff_with_history(&mut whole, &mut each, Compare::default()).is_empty());
 }

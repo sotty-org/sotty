@@ -5,7 +5,8 @@
 //! 不 reflow（alt screen 或 DECAWM 关）时变宽，kelp 一律去掉软换行和续行标记；libghostty 只在页容量
 //! 不够、逐行 cloneRowFrom 时去掉，容量够时保留（divergences.toml 的 `resize-noreflow-grow-clears-wrap`）。
 //! 页的容量是建页时的列数，所以新宽度超过这一例出现过的所有宽度时两边一致；不超过时结果取决于页容量，
-//! 只要有一块屏不 reflow（DECAWM 关，或者用过 alt screen，切回主屏以后它也还在），这一例就到此为止。
+//! 只要有一块屏不 reflow（DECAWM 关，或者用过 alt screen，切回主屏以后它也还在），抽到这种宽度就换一个：
+//! 变窄，或者比以前都宽。
 
 #![cfg(feature = "ghostty")]
 
@@ -169,24 +170,35 @@ fn random_reflow_matches_libghostty() {
         let mut log = format!("{cols}x{rows}{sb} {first:?}");
         let (mut awm, mut width, mut widest) = (autowrap(true, &first), cols, cols);
         let mut alt_used = ALT_ON.iter().any(|on| first.contains(on));
+        let mut marked = first.contains("\x1b]133;");
         let mut since = first.clone();
         let mut bad = compare(&mut k, &mut g, none);
         for _ in 0..1 + rng.below(5) {
             if bad.is_some() {
                 break;
             }
-            let (c, r) = (2 + rng.below(39) as u16, 1 + rng.below(12) as u16);
+            let (mut c, r) = (2 + rng.below(39) as u16, 1 + rng.below(12) as u16);
+            // 不 reflow 的屏变宽、又没超过以前最宽的列数时两边不一样（见文件开头），换一个宽度：变窄，
+            // 或者比以前都宽。
             if c > width && c <= widest && (alt_used || !awm) {
-                break;
+                c = if rng.below(2) == 0 {
+                    2 + rng.below(width as usize - 1) as u16
+                } else {
+                    widest + 1 + rng.below(8) as u16
+                };
             }
             // 没有 scrollback 时 libghostty 的 history 里还可能留着行（提示符下的 ED 2 推进去的），下一次
             // resize 时它们参加 reflow 再删掉，kelp 不留（差异清单 no-scrollback-ed2-prompt-rows）。在
-            // alt screen 上时读不到主屏的 history，只要上次 resize 以来有过 ED 2 和 OSC 133 就停。
+            // alt screen 上时读不到主屏的 history：这一例里有过 OSC 133（标记可能早就在行上），上次 resize
+            // 以来又在主屏上有过 ED 2，就停。最后一次切进 alt screen 之后的输入都写在 alt screen 上，不算。
+            let main = ALT_ON
+                .iter()
+                .filter_map(|on| since.rfind(on))
+                .max()
+                .map_or(&since[..], |at| &since[..at]);
             if none
                 && (!g.history_lines().is_empty()
-                    || (g.dump().alt_screen
-                        && since.contains("\x1b[2J")
-                        && since.contains("\x1b]133;")))
+                    || (g.dump().alt_screen && main.contains("\x1b[2J") && marked))
             {
                 break;
             }
@@ -202,6 +214,7 @@ fn random_reflow_matches_libghostty() {
                 g.feed(more.as_bytes());
                 awm = autowrap(awm, &more);
                 alt_used |= ALT_ON.iter().any(|on| more.contains(on));
+                marked |= more.contains("\x1b]133;");
                 since.push_str(&more);
                 log.push_str(&format!(" {more:?}"));
                 bad = compare(&mut k, &mut g, none);
