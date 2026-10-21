@@ -211,6 +211,24 @@ fn scroll_is_reported_in_damage() {
     assert_eq!(col0, "  abc");
 }
 
+/// 滚动区从第 1 行开始、不到最后一行时也报 scroll：整个活动区上移了，变了的只有滚动区底部的新行和
+/// 滚动区下面转回原位的行。两次 LF 不吸收，合并成 scroll 2，第一次的新行跟着上移到第 1 行。
+#[test]
+fn top_region_scroll_is_reported_in_damage() {
+    let mut t = term();
+    let mut snap = RenderSnapshot::default();
+    t.advance(b"1\r\n2\r\n3\r\n4\r\n5\x1b[1;3r\x1b[3;1H", Instant::now());
+    t.snapshot(&mut snap);
+    snap.damage.clear();
+    t.advance(b"\n\n", Instant::now());
+    t.snapshot(&mut snap);
+    assert_eq!(snap.damage.scroll_up, 2);
+    assert_eq!(snap.damage.rows.iter().collect::<Vec<_>>(), [1, 2, 3, 4]);
+    let col0: String = snap.rows.iter().map(|r| r.cells[0].ch).collect();
+    assert_eq!(col0, "3  45");
+    assert_eq!(t.history(), 2);
+}
+
 /// 回归（M1 审查阻塞问题 1）：一个格子挂无限多组合字符会让快照的文本长度超出 u16 而 panic，
 /// 内存也不受上限约束。
 #[test]

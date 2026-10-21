@@ -740,25 +740,15 @@ impl State {
             for _ in 0..n {
                 let screen = self.screen_mut();
                 screen.pages.push_row();
+                // 整个活动区上移了一行，快照报 scroll。超过一屏快照就整份重写，计数饱和即可。
+                screen.scrolled = screen.scrolled.saturating_add(1).min(rows as i32);
                 if !full {
                     // 新行在活动区最后一行：滚动区下面的行往下转一行回到原位，新行转到滚动区底部。
+                    // 和上移后的旧画面比，变了的就是这几行，`rotate_rows` 把它们标脏。
                     self.rotate_rows(bottom, rows - 1, -1, blank, true);
-                    continue;
-                }
-                // 超过一屏快照就整份重写，计数饱和即可。
-                screen.scrolled = screen.scrolled.saturating_add(1).min(rows as i32);
-                if !blank.is_blank() {
+                } else if !blank.is_blank() {
                     let cols = screen.pages.cols() as usize;
                     screen.row_mut(rows - 1).fill(0, cols, blank);
-                }
-            }
-            if !full {
-                // 快照只对整屏滚动报 scroll（kelp-core 的约定），局部滚动区把区域里的行标脏。滚动区
-                // 底部和下面的行 `rotate_rows` 已经标过。
-                let screen = self.screen_mut();
-                let base = screen.row_index(0);
-                for row in &mut screen.pages.tail_mut().rows[base..base + bottom as usize] {
-                    row.flags.insert(RowFlags::DIRTY);
                 }
             }
             self.screen_mut().pen_changed();
