@@ -258,13 +258,15 @@ fn session_row(pane: &Value, home: Option<&Path>) -> String {
     format!(
         "{marker} {}  {}  pid {}  {}  {}{exited}",
         pane["tab_index"].as_u64().map_or(0, |i| i + 1),
-        pane["pane_id"].as_str().unwrap_or("?"),
+        printable(pane["pane_id"].as_str().unwrap_or("?")),
         pane["pid"],
         printable(&cwd),
-        pane["title"]
-            .as_str()
-            .filter(|t| !t.is_empty())
-            .unwrap_or("Shell"),
+        printable(
+            pane["title"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .unwrap_or("Shell")
+        ),
     )
 }
 
@@ -277,11 +279,24 @@ fn tilde(path: &Path, home: Option<&Path>) -> String {
     }
 }
 
-/// 目录名里可能有控制字符（包括 ESC），原样打到终端会被当成控制序列：换成 `?`。
+/// 打到终端的文字（目录名、标题、pane id）都换掉两类字符，换成 `?`：控制字符（包括 ESC），
+/// 原样打出去会被当成控制序列；bidi 控制字符，能把 `txt.exe` 显示成别的样子。字符集和
+/// kelp-vt 过滤标题的一致（`terminal/status.rs` 的 `is_bidi_control`）。这里换成 `?` 而不是
+/// 删掉：删掉以后显示的路径和真实路径对不上。
 fn printable(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control() || is_bidi_control(c) {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect()
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// 读 stdin，最多 `limit` 字节，总共最多等 `deadline`。超时或超限就返回已经读到的部分
@@ -359,6 +374,20 @@ mod tests {
         assert_eq!(
             super::session_row(&pane("/tmp/a\u{1b}]2;x\u{7}".into()), home),
             "* 1  p1  pid 42  /tmp/a?]2;x?  vim"
+        );
+        // bidi 控制字符也换掉，每一个都换；标题和 pane id 同样处理。
+        let bidi = "\u{061c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}";
+        let mut tricky = pane(format!("/tmp/{bidi}").into());
+        tricky["title"] = "t\u{202e}\u{1b}x".into();
+        tricky["pane_id"] = "p\u{2066}1".into();
+        assert_eq!(
+            super::session_row(&tricky, home),
+            "* 1  p?1  pid 42  /tmp/????????????  t??x"
+        );
+        // 旁边的字符不算（U+200D 零宽连接符是 emoji 要用的，U+2065 未分配）。
+        assert_eq!(
+            super::session_row(&pane("/tmp/\u{200d}\u{2065}\u{2070}".into()), home),
+            "* 1  p1  pid 42  /tmp/\u{200d}\u{2065}\u{2070}  vim"
         );
     }
 
