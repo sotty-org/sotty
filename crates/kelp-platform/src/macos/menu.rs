@@ -18,7 +18,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSText};
 use objc2_foundation::{NSObjectProtocol, NSString};
 
-use crate::menu::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole};
+use crate::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole};
 
 pub(super) struct TargetIvars {
     on_command: Box<dyn Fn(CommandId, bool)>,

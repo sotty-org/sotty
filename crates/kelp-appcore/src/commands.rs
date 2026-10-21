@@ -4,8 +4,9 @@
 //! v1 写死，不做配置。macOS 用 Cmd，其他平台用 Ctrl+Shift，切 tab 用 Alt+数字。
 //! 启用条件、分发顺序见 `docs/design/kelp-shell.md` §10。
 
-use kelp_platform::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use kelp_core::{Key, Modifiers, NamedKey};
+
+use crate::spec::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -70,7 +71,7 @@ pub enum ChordKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Chord {
     pub key: ChordKey,
-    pub mods: ModifiersState,
+    pub mods: Modifiers,
 }
 
 /// 命令什么时候可用。菜单项据此变灰；不可用时快捷键照样被吃掉，不交给终端
@@ -120,21 +121,24 @@ pub struct Command {
     pub repeat: bool,
 }
 
-const CMD: ModifiersState = ModifiersState::SUPER;
-const CMD_SHIFT: ModifiersState = ModifiersState::SUPER.union(ModifiersState::SHIFT);
-const CTRL: ModifiersState = ModifiersState::CONTROL;
-const CTRL_SHIFT: ModifiersState = ModifiersState::CONTROL.union(ModifiersState::SHIFT);
-const ALT: ModifiersState = ModifiersState::ALT;
-const SHIFT: ModifiersState = ModifiersState::SHIFT;
+const CMD: Modifiers = Modifiers::SUPER;
+const CMD_SHIFT: Modifiers = Modifiers::SUPER.union(Modifiers::SHIFT);
+const CTRL: Modifiers = Modifiers::CTRL;
+const CTRL_SHIFT: Modifiers = Modifiers::CTRL.union(Modifiers::SHIFT);
+const ALT: Modifiers = Modifiers::ALT;
+const SHIFT: Modifiers = Modifiers::SHIFT;
 
-const fn ch(key: &'static str, mods: ModifiersState) -> Chord {
+/// 匹配快捷键时看的修饰键。Caps Lock、Num Lock 这类锁定状态不算：开着大写锁时快捷键照样要能用。
+const CHORD_MODS: Modifiers = SHIFT.union(ALT).union(CTRL).union(CMD);
+
+const fn ch(key: &'static str, mods: Modifiers) -> Chord {
     Chord {
         key: ChordKey::Char(key),
         mods,
     }
 }
 
-const fn named(key: NamedKey, mods: ModifiersState) -> Chord {
+const fn named(key: NamedKey, mods: Modifiers) -> Chord {
     Chord {
         key: ChordKey::Named(key),
         mods,
@@ -545,7 +549,7 @@ pub fn menu_item_enabled(
     }
 }
 
-pub fn lookup(platform: Platform, key: &Key, mods: ModifiersState) -> Option<Action> {
+pub fn lookup(platform: Platform, key: &Key, mods: Modifiers) -> Option<Action> {
     COMMANDS
         .iter()
         .find(|c| {
@@ -571,7 +575,7 @@ pub enum Dispatch {
 pub fn dispatch(
     platform: Platform,
     key: &Key,
-    mods: ModifiersState,
+    mods: Modifiers,
     repeat: bool,
     state: &dyn CommandState,
 ) -> Dispatch {
@@ -604,13 +608,15 @@ fn chords(command: &Command, platform: Platform) -> &'static [Chord] {
     }
 }
 
-fn matches(chord: &Chord, key: &Key, mods: ModifiersState) -> bool {
+fn matches(chord: &Chord, key: &Key, mods: Modifiers) -> bool {
     // 多按一个修饰键（比如 Cmd+Option+T）不算命中，留给内核。
-    if chord.mods != mods {
+    if chord.mods != mods & CHORD_MODS {
         return false;
     }
     match (chord.key, key) {
-        (ChordKey::Char(want), Key::Character(got)) => want.eq_ignore_ascii_case(got),
+        (ChordKey::Char(want), Key::Char(got)) => {
+            want.eq_ignore_ascii_case(got.encode_utf8(&mut [0; 4]))
+        }
         (ChordKey::Named(want), Key::Named(got)) => want == *got,
         _ => false,
     }
@@ -688,10 +694,10 @@ fn key_equivalent(chord: &Chord) -> Option<KeyEquivalent> {
     };
     Some(KeyEquivalent {
         key,
-        command: chord.mods.super_key(),
-        shift: chord.mods.shift_key(),
-        option: chord.mods.alt_key(),
-        control: chord.mods.control_key(),
+        command: chord.mods.contains(Modifiers::SUPER),
+        shift: chord.mods.contains(Modifiers::SHIFT),
+        option: chord.mods.contains(Modifiers::ALT),
+        control: chord.mods.contains(Modifiers::CTRL),
     })
 }
 
@@ -700,7 +706,11 @@ mod tests {
     use super::*;
 
     fn ch(s: &str) -> Key {
-        Key::Character(s.into())
+        let mut chars = s.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            panic!("one character: {s:?}");
+        };
+        Key::Char(c)
     }
 
     #[test]
@@ -792,10 +802,7 @@ mod tests {
     fn mac_plain_keys_pass_through() {
         // Ctrl+C 必须交给内核变成 ^C，不能被当成复制。
         assert_eq!(lookup(Platform::Mac, &ch("c"), CTRL), None);
-        assert_eq!(
-            lookup(Platform::Mac, &ch("t"), ModifiersState::empty()),
-            None
-        );
+        assert_eq!(lookup(Platform::Mac, &ch("t"), Modifiers::empty()), None);
         // 多按了 Option 也不算命中，留给内核。
         assert_eq!(lookup(Platform::Mac, &ch("t"), CMD | ALT), None);
     }
@@ -823,12 +830,33 @@ mod tests {
         );
     }
 
+    /// 前端给的 mods 可能带锁定状态（Swift 外壳从 NSEvent 取），不影响匹配。
+    #[test]
+    fn lock_states_do_not_affect_matching() {
+        for lock in [Modifiers::CAPS_LOCK, Modifiers::NUM_LOCK] {
+            assert_eq!(
+                lookup(Platform::Mac, &ch("t"), CMD | lock),
+                Some(Action::NewTab)
+            );
+            assert_eq!(
+                lookup(Platform::Other, &ch("T"), CTRL_SHIFT | lock),
+                Some(Action::NewTab)
+            );
+            assert_eq!(
+                lookup(Platform::Mac, &Key::Named(NamedKey::PageUp), SHIFT | lock),
+                Some(Action::ScrollPageUp)
+            );
+            // 只有锁定状态、没有别的修饰键时，仍然是普通按键。
+            assert_eq!(lookup(Platform::Mac, &ch("t"), lock), None);
+        }
+    }
+
     #[test]
     fn shift_page_scrolls_on_all_platforms() {
         let up = Key::Named(NamedKey::PageUp);
         for p in [Platform::Mac, Platform::Other] {
             assert_eq!(lookup(p, &up, SHIFT), Some(Action::ScrollPageUp));
-            assert_eq!(lookup(p, &up, ModifiersState::empty()), None);
+            assert_eq!(lookup(p, &up, Modifiers::empty()), None);
         }
     }
 

@@ -1,9 +1,6 @@
 mod app;
-mod commands;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod context_menu;
 mod keymap;
-mod mouse;
+mod mouse_input;
 mod pane;
 mod settings;
 mod view_text;
@@ -13,8 +10,9 @@ mod view_text;
 #[cfg(unix)]
 use kelp_appcore::bin_dir;
 use kelp_appcore::{
-    attention, blink, chrome, closing, config, frame, gpu_loss, ipc, probe, reload, sanitize,
-    scrollbar, setup, shell_integration, status, tab_position, tabbar, tabdrag, tabs, themes,
+    attention, blink, chrome, closing, commands, config, context_menu, frame, gpu_loss, ipc, mouse,
+    probe, reload, sanitize, scrollbar, setup, shell_integration, status, tab_position, tabbar,
+    tabdrag, tabs, themes,
 };
 #[cfg(test)]
 use kelp_appcore::{fake_core, test_util};

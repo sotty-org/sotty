@@ -16,7 +16,7 @@ use objc2_app_kit::{NSMenu, NSView};
 use objc2_foundation::{NSObjectNSDelayedPerforming, NSPoint, NSString};
 
 use super::menu::{MenuTarget, entry_item};
-use crate::menu::{CommandId, MenuItemSpec};
+use crate::{CommandId, MenuItemSpec};
 
 struct DeferredIvars {
     run: RefCell<Option<Box<dyn FnOnce()>>>,

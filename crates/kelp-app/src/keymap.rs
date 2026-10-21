@@ -93,7 +93,7 @@ pub fn modifiers(mods: ModifiersState) -> Modifiers {
     out
 }
 
-fn key(key: &WKey) -> Key {
+pub fn key(key: &WKey) -> Key {
     match key {
         WKey::Character(s) => {
             let mut chars = s.chars();
