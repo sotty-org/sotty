@@ -26,11 +26,11 @@ notify = "8.2.0"
 pollster = "1.0.1"
 winit = "0.30.13"
 serde = { version = "1.0.229", features = ["derive"] }
-# 只读不写：不要 display（toml_writer）。
-toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 libc = "0.2"
 
 [dev-dependencies]
+# 过渡用，见 kelp-appcore 的 test-support。
+kelp-appcore = { path = "../kelp-appcore", features = ["test-support"] }
 # gpu_loss 的测试要让设备丢失（device.destroy + poll），版本和 kelp-render 一致。
 wgpu = "30.0.1"
 tempfile = "3.23.0"

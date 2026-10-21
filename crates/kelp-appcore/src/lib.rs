@@ -9,9 +9,14 @@
 #[cfg(unix)]
 pub mod bin_dir;
 pub mod blink;
+pub mod chrome;
 pub mod closing;
+pub mod config;
 pub mod ipc;
 pub mod probe;
+pub mod reload;
 pub mod sanitize;
 pub mod scrollbar;
+pub mod tab_position;
 pub mod tabs;
+pub mod themes;

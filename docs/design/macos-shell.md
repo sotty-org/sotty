@@ -637,6 +637,13 @@ scripts/macos-dev.sh [debug|release] [--run]
 6. `confirm` 全部改成异步（§3.3），winit 前端随之从 runModal 改成 sheet。
 7. 拆出 `Session` 和 `Host`。winit 前端也走同一套效果队列，这样 Swift 外壳接上时行为一致。
 
+**第 0 阶段的过渡安排**（第 0 阶段结束前都要收掉）：
+
+- kelp-app 的 `main.rs` 用 `use kelp_appcore::{…}` 把搬走的模块引回来，其余文件里的 `crate::closing` 这类路径照用；第 7 步拆完 app.rs 以后改成直接写 `kelp_appcore::`。
+- kelp-appcore 的 `test-support` feature：给还留在 kelp-app 里的测试用（`config::parse`，第 3 批起还有 `test_util`、`fake_core`），kelp-app 只在 dev-dependencies 里打开。pane 和 app.rs 的测试搬过去以后删掉。
+- 搬模块的顺序：pane 用到 `mouse`，所以 pane 和 view_text 等第 4 步（mouse 换成中立类型）之后再搬；shell_integration 等资源路径和打包脚本对好后单独搬。
+- 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；第 7 步补 Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）。
+
 **第 2 阶段要带上的 ime-fix 经验**（kelp-e2 在 winit 上修输入法时得到的）：
 
 - 不经组字的 `insertText` 也要当作提交（字符检视器、听写、中文标点）。

@@ -312,7 +312,7 @@ impl Report {
 }
 
 /// 解析配置文本（启动时的规则）。语法错误时整份用默认值；单项的值不合理时只换掉那一项。
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn parse(text: &str) -> Loaded {
     parse_text(text, &Config::default(), USE_DEFAULT).unwrap_or_else(|problems| Loaded {
         config: Config::default(),
