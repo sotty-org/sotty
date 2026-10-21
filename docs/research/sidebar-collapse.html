@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>侧栏折叠原型</title>
+<style>
+:root {
+  --page: #f4f4f2; --card: #ffffff; --ink: #1d1d1f; --muted: #6e6e73; --line: #d8d8d4; --accent: #2f6fdb;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --page: #141415; --card: #1e1e20; --ink: #ececec; --muted: #a1a1a6; --line: #37373a; --accent: #6ea0ff;
+  }
+}
+:root[data-theme="dark"] {
+  --page: #141415; --card: #1e1e20; --ink: #ececec; --muted: #a1a1a6; --line: #37373a; --accent: #6ea0ff;
+}
+/* 窗口里的颜色取自 crates/kelp-render/themes/kelp-light.toml、kelp-dark.toml */
+.win.light { --term: #ffffff; --fg: #1f2328; --chrome: #ececf0; --active: #ffffff; --hover: #e2e2e8;
+  --border: #d0d0d8; --text: #1f1f24; --dim: #6e6e78; }
+.win.dark { --term: #000000; --fg: #e5e5e5; --chrome: #1c1c20; --active: #34343c; --hover: #28282e;
+  --border: #3a3a42; --text: #ececf2; --dim: #9696a0; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink);
+  font: 15px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+main { max-width: 1100px; margin: 0 auto; padding: 28px 16px 64px; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h2 { font-size: 17px; margin: 32px 0 8px; }
+p, li { color: var(--muted); }
+.note { font-size: 14px; }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(440px, 1fr)); gap: 16px; }
+.cell { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+.cell h3 { font-size: 14px; margin: 8px 0 0; font-weight: 600; }
+.cell p { font-size: 13px; margin: 2px 0 0; }
+.scaler { width: 100%; overflow: hidden; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 8px 0 12px; font-size: 14px; }
+.controls label { display: inline-flex; gap: 6px; align-items: center; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; background: transparent; color: var(--ink); padding: 4px 12px; font: inherit; cursor: pointer; }
+.seg button.on { background: var(--accent); color: #fff; }
+.readout { font: 13px ui-monospace, Menlo, monospace; color: var(--muted); }
+.stage { overflow-x: auto; padding-bottom: 8px; }
+
+/* ---- 窗口 ---- */
+.win { position: relative; width: 760px; height: 420px; border-radius: 12px; overflow: hidden;
+  background: var(--term); box-shadow: 0 0 0 1px rgba(0,0,0,.18), 0 12px 32px rgba(0,0,0,.18);
+  font-family: -apple-system, BlinkMacSystemFont, sans-serif; user-select: none; }
+.lights { position: absolute; top: 9px; display: flex; gap: 9px; z-index: 5; }
+.lights i { width: 14px; height: 14px; border-radius: 50%; display: block; }
+.lights i:nth-child(1) { background: #ff5f57; } .lights i:nth-child(2) { background: #febc2e; } .lights i:nth-child(3) { background: #28c840; }
+.sidebar { position: absolute; top: 0; bottom: 0; background: var(--chrome); }
+.sidebar .rows { position: absolute; top: 32px; left: 0; right: 0; padding: 0 6px; }
+.row { height: 30px; border-radius: 6px; display: flex; align-items: center; padding: 0 10px; gap: 8px;
+  font-size: 12px; color: var(--text); white-space: nowrap; overflow: hidden; }
+.row.active { background: var(--active); font-weight: 500; }
+.row:not(.active):hover { background: var(--hover); }
+.row .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); flex: none; }
+.btns { position: absolute; top: 4px; display: flex; gap: 2px; z-index: 6; }
+.btn { width: 28px; height: 24px; border-radius: 6px; display: grid; place-items: center; color: var(--dim); cursor: default; }
+.btn:hover { background: var(--hover); color: var(--text); }
+.btn svg { width: 16px; height: 16px; }
+.divider { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--border); }
+.grip { position: absolute; top: 0; bottom: 0; width: 9px; cursor: col-resize; z-index: 4; }
+.grip:hover + .divider, .grip.drag + .divider { background: var(--dim); }
+.term { position: absolute; bottom: 0; padding: 6px 10px; color: var(--fg);
+  font: 12px/15.5px ui-monospace, Menlo, monospace; white-space: pre; overflow: hidden; }
+.strip { position: absolute; top: 0; height: 32px; }
+.strip.hint { outline: 1px dashed rgba(127,127,127,.5); outline-offset: -1px; }
+.tag { position: absolute; font: 11px -apple-system, sans-serif; color: var(--dim); }
+</style>
+</head>
+<body>
+<main>
+  <h1>侧栏折叠和拖宽度：原型</h1>
+  <p class="note">按真实尺寸画（单位 pt）：标题栏高 32，红绿灯 x 9–69（macOS 27 实测），tab 行高 30，侧栏 160–400，默认 220。颜色取自 Kelp Light、Kelp Dark 主题。虚线框只是给你看"拖动区"在哪，真实界面里没有。</p>
+
+  <h2>四种状态</h2>
+  <div class="gallery" id="gallery"></div>
+
+  <h2>可以动手试</h2>
+  <div class="controls">
+    <span class="seg" id="seg-place"><button data-v="left" class="on">Tabs on left</button><button data-v="right">Tabs on right</button></span>
+    <span class="seg" id="seg-theme"><button data-v="light" class="on">Light</button><button data-v="dark">Dark</button></span>
+    <label><input type="checkbox" id="show-drag" checked> 标出拖动区</label>
+    <span class="readout" id="readout"></span>
+  </div>
+  <div class="stage"><div id="live"></div></div>
+  <ul class="note">
+    <li>点侧栏开关按钮，或按 ⌃⌘S（先点一下页面），折叠和展开。悬停按钮有提示文字。</li>
+    <li>拖侧栏和终端之间的那条线改宽度，限制在 160–400。往里拖到 120 以下松手就折叠，像 NSSplitView；折叠后再展开，回到折叠前的宽度。</li>
+    <li>右上角的读数模拟终端列数：拖动时列数跟着变，但发给程序的 resize（SIGWINCH）合并发送，读数里能看到"已发送"次数远少于"布局变化"次数。</li>
+  </ul>
+</main>
+<script>
+const STRIP = 32, LIGHTS_END = 69, GAP = 8, MIN = 160, MAX = 400, COLLAPSE_AT = 120, CELL_W = 7.2;
+const ICONS = {
+  // 侧栏开关：方框，靠侧栏那一边一竖条（右侧布局时镜像）
+  sidebar: (right) => `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3">
+    <rect x="1.5" y="2.5" width="13" height="11" rx="2"/>
+    <line x1="${right ? 10.5 : 5.5}" y1="2.5" x2="${right ? 10.5 : 5.5}" y2="13.5"/></svg>`,
+  plus: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+    <line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>`,
+};
+const TABS = ["~/src/kelp", "claude", "cargo test", "~/notes"];
+const LINES = [
+  "~/src/kelp $ cargo test -p kelp-appcore chrome",
+  "    Finished `test` profile [unoptimized] target(s) in 0.41s",
+  "     Running unittests src/lib.rs",
+  "running 18 tests",
+  "test chrome::tests::side_layouts ... ok",
+  "test chrome::tests::drag_regions ... ok",
+  "test chrome::tests::fullscreen_moves_below_a_covering_titlebar ... ok",
+  "test result: ok. 18 passed; 0 failed",
+  "~/src/kelp $ ",
+];
+
+function render(host, st, live) {
+  const W = 760, H = 420;
+  const right = st.place === "right";
+  const sb = st.collapsed ? 0 : st.width;
+  const sx = right ? W - sb : 0;            // 侧栏左边
+  const gx = right ? 0 : sb;                // 网格左边
+  const gw = W - sb;
+  // 左侧展开时网格从顶边开始；其余三种情况网格上方留 A2 那一条（和终端同色、没有标题）
+  const gridTop = (!right && !st.collapsed) ? 0 : STRIP;
+  const toggleTip = st.collapsed ? "Show sidebar (⌃⌘S)" : "Hide sidebar (⌃⌘S)";
+  const btn = (kind) => `<div class="btn" data-act="${kind}" title="${kind === "plus" ? "New tab (⌘T)" : toggleTip}">${kind === "plus" ? ICONS.plus : ICONS.sidebar(right)}</div>`;
+  const btnsW = 28 * 2 + 2;
+  let btnsX;
+  if (!st.collapsed) btnsX = right ? sx + 6 : sx + sb - 6 - btnsW;   // 侧栏头部，靠终端那一端
+  else btnsX = right ? W - 8 - btnsW : LIGHTS_END + GAP;            // 折叠：右侧放空白条最右，左侧紧跟红绿灯
+  const order = ["toggle", "plus"];
+  const cols = Math.max(1, Math.floor((gw - 20) / CELL_W));
+  const rows = Math.floor((H - gridTop - 12) / 15.5);
+  let html = `<div class="win ${st.theme}">`;
+  html += `<div class="term" style="left:${gx}px;top:${gridTop}px;width:${gw}px">${LINES.slice(0, rows).join("\n")}</div>`;
+  if (!st.collapsed) {
+    html += `<div class="sidebar" style="left:${sx}px;width:${sb}px"><div class="rows">` +
+      TABS.map((t, i) => `<div class="row${i === 1 ? " active" : ""}"><span class="dot"></span>${t}</div>`).join("") +
+      `</div></div>`;
+    const lineX = right ? sx : sx + sb - 1;
+    html += `<div class="grip${live && st.dragging ? " drag" : ""}" data-grip style="left:${lineX - 4}px"></div><div class="divider" style="left:${lineX}px"></div>`;
+  }
+  if (st.showDrag) {
+    // 拖动区：左侧展开 = 侧栏头部；其余 = 空白条加（右侧展开时）侧栏头部
+    if (!right && !st.collapsed) html += `<div class="strip hint" style="left:0;width:${sb}px"></div>`;
+    else {
+      html += `<div class="strip hint" style="left:${gx}px;width:${gw}px"></div>`;
+      if (!st.collapsed) html += `<div class="strip hint" style="left:${sx}px;width:${sb}px"></div>`;
+    }
+  }
+  html += `<div class="lights" style="left:9px"><i></i><i></i><i></i></div>`;
+  html += `<div class="btns" style="left:${btnsX}px">${order.map(btn).join("")}</div>`;
+  html += `</div>`;
+  host.innerHTML = html;
+  return cols;
+}
+
+// ---- 四种状态 ----
+const STATES = [
+  { title: "左侧，展开", place: "left", collapsed: false,
+    desc: "红绿灯在侧栏头部左端，开关和 + 在头部右端（靠终端）。网格从窗口顶边开始。" },
+  { title: "左侧，折叠", place: "left", collapsed: true,
+    desc: "网格上方留 A2 那一条（和终端同色、没有标题），开关和 + 紧跟红绿灯，像 Finder、Notes。" },
+  { title: "右侧，展开", place: "right", collapsed: false,
+    desc: "网格上方是 A2 那一条，红绿灯在左端；开关和 + 在侧栏头部左端（靠终端）。" },
+  { title: "右侧，折叠", place: "right", collapsed: true,
+    desc: "A2 那一条铺满整个宽度，开关和 + 放到最右端。" },
+];
+const gallery = document.getElementById("gallery");
+for (const s of STATES) {
+  const cell = document.createElement("div");
+  cell.className = "cell";
+  cell.innerHTML = `<div class="scaler"><div class="mini"></div></div><h3>${s.title}</h3><p>${s.desc}</p>`;
+  gallery.appendChild(cell);
+  const mini = cell.querySelector(".mini");
+  render(mini, { ...s, width: 220, theme: "light", showDrag: true }, false);
+  const fit = () => {
+    const k = cell.querySelector(".scaler").clientWidth / 760;
+    mini.style.transform = `scale(${k})`;
+    mini.style.transformOrigin = "0 0";
+    cell.querySelector(".scaler").style.height = `${420 * k}px`;
+  };
+  new ResizeObserver(fit).observe(cell);
+}
+
+// ---- 可以动手试的窗口 ----
+const live = { place: "left", collapsed: false, width: 220, lastWidth: 220, theme: "light", showDrag: true, dragging: false };
+const host = document.getElementById("live");
+let layoutChanges = 0, sent = 0, lastCols = 0, pending = null;
+function draw() {
+  const cols = render(host, live, true);
+  if (cols !== lastCols) {
+    layoutChanges++;
+    lastCols = cols;
+    // 合并：拖动期间最多每 50 ms 发一次，松手时补发最后一次
+    if (!pending) pending = setTimeout(() => { pending = null; sent++; readout(); }, 50);
+  }
+  readout();
+}
+function readout() {
+  document.getElementById("readout").textContent =
+    `width ${live.collapsed ? "—" : Math.round(live.width)} pt · ${lastCols} cols · layout changes ${layoutChanges} · resizes sent ${sent}`;
+}
+function toggle() {
+  if (live.collapsed) { live.collapsed = false; live.width = live.lastWidth; }
+  else { live.lastWidth = live.width; live.collapsed = true; }
+  draw();
+}
+host.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-act]");
+  if (b && b.dataset.act === "toggle") toggle();
+});
+host.addEventListener("pointerdown", (e) => {
+  if (!e.target.closest("[data-grip]")) return;
+  e.preventDefault();
+  live.dragging = true;
+  const win = host.querySelector(".win").getBoundingClientRect();
+  const move = (ev) => {
+    const x = ev.clientX - win.left;
+    const raw = live.place === "right" ? 760 - x : x;
+    if (raw < COLLAPSE_AT) { if (!live.collapsed) { live.collapsed = true; } }
+    else { live.collapsed = false; live.width = Math.min(MAX, Math.max(MIN, raw)); live.lastWidth = live.width; }
+    draw();
+  };
+  const up = () => {
+    live.dragging = false;
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    draw();
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+});
+// 折叠后网格上没有分隔条，拖动只在展开时有；折叠中途拖回来仍然可以展开（拖动没结束前保留监听）
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey && e.metaKey && e.key.toLowerCase() === "s") { e.preventDefault(); toggle(); }
+});
+for (const [id, key] of [["seg-place", "place"], ["seg-theme", "theme"]]) {
+  document.getElementById(id).addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    live[key] = b.dataset.v;
+    document.querySelectorAll(`#${id} button`).forEach((x) => x.classList.toggle("on", x === b));
+    draw();
+  });
+}
+document.getElementById("show-drag").addEventListener("change", (e) => { live.showDrag = e.target.checked; draw(); });
+draw();
+</script>
+</body>
+</html>

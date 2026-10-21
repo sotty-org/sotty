@@ -66,7 +66,7 @@ mod tests {
     use super::*;
 
     /// 弄丢设备。wgpu 要等队列清空、下一次 poll 时才调丢失回调，单次 poll 不一定等得到：
-    /// 循环等到渲染器报告丢失，最多 10 s（kelp-render tests/gpu_errors.rs 的 lose()）。
+    /// 循环等到渲染器报告丢失，最多 10 s（kelp-render tests/it/gpu_errors.rs 的 lose()）。
     fn lose(ctx: &GpuContext, renderer: &Renderer) {
         ctx.device.destroy();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

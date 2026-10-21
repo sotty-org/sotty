@@ -674,12 +674,20 @@ mod tests {
     fn remapped_anchors_rebuild_every_index() {
         let mut p = Placements::default();
         p.set_cell_px((8, 16));
+        // 第一个摆放 remap 之前删掉：紧凑数组 swap_remove 把最后一个挪到前面，顺序就和槽位顺序
+        // 不一样了，remap 重建时每个摆放的 dense_pos 都要跟着改。
+        p.push(placed(9, 0, 0));
         p.push(placed(1, 10, 0));
         p.push(placed(2, 10, 0));
         p.push(placed(3, 20, 5));
         let mut alt = placed(4, 10, 0);
         alt.alt = true;
         p.push(alt);
+        // 虚拟摆放（Unicode placeholder 用的）没有锚点，remap 不碰它。
+        let mut virt = placed(6, 10, 0);
+        virt.virtual_placement = true;
+        p.push(virt);
+        assert_eq!(p.remove_image(9), 1);
         assert_eq!(p.anchors(false), [(10, 0), (20, 5)]);
         // 两个锚点都挪：(10, 0) → (12, 3)，(20, 5) → (30, 1)。alt 上的不动。
         p.remap_anchors(false, |row, col| match (row, col) {
@@ -689,36 +697,20 @@ mod tests {
         });
         assert_eq!(p.anchors(false), [(12, 3), (30, 1)]);
         assert_eq!(p.anchors(true), [(10, 0)]);
+        let virt = p.iter().find(|q| q.kitty_id == 6).unwrap();
+        assert_eq!((virt.anchor_row, virt.col), (10, 0));
         // 按锚点行：12 之前没有，13 之前有两个。
         assert!(!p.any_anchored_before(false, 12));
         assert!(p.any_anchored_before(false, 13));
         // 按位置（紧凑数组）：新锚点覆盖的格子能删到，旧位置删不到。
-        assert_eq!(
-            p.remove_hits(
-                false,
-                Hit::Cell {
-                    row: 10,
-                    col: 0,
-                    z: None
-                }
-            ),
-            0
-        );
-        assert_eq!(
-            p.remove_hits(
-                false,
-                Hit::Cell {
-                    row: 32,
-                    col: 2,
-                    z: None
-                }
-            ),
-            1
-        );
+        let cell = |row, col| Hit::Cell { row, col, z: None };
+        assert_eq!(p.remove_hits(false, cell(10, 0)), 0);
+        assert_eq!(p.remove_hits(false, cell(32, 2)), 1);
         // 按结束行（不含）：锚在 12、占 3 行的两个结束行是 15。
         assert_eq!(p.remove_ending_by(false, 14), 0);
-        assert_eq!(p.remove_ending_by(false, 15), 2);
-        assert_eq!(p.len(), 1);
+        // 剩下锚在 (12, 3) 的两个，按位置删正好两个（dense_pos 错了会删错或者删到空槽位）。
+        assert_eq!(p.remove_hits(false, cell(13, 4)), 2);
+        assert_eq!(p.len(), 2);
         assert_eq!(p.anchors(true), [(10, 0)]);
     }
 

@@ -170,6 +170,7 @@
   - 推荐方案是：自己的 SwiftUI/AppKit tab 条加上原生标题栏（`NSTitlebarAccessoryViewController` 或 toolbar）。
 - **结论**：在第 4a 阶段改成原生（orchestrator 定：第 4 阶段拆成 4a 原生 chrome 和 4b 多窗口，4a 先做）。之前的阶段沿用 Rust 自绘，Swift 只把标题栏几何推给 Rust。
 - **Liquid Glass**：4a 用系统组件（toolbar、`NSSplitViewController` 的 sidebar），macOS 26+ 上自动是玻璃；玻璃不染主题色（orchestrator 定，跟 HIG）；侧栏放在 Metal 层旁边，不盖在上面。终端内容区、分隔线、滚动条不用玻璃。全文见 `docs/research/liquid-glass.md`。
+- 【待定】侧栏的宽度和折叠状态现在存在 Rust 侧的状态文件里（kelp-shell.md §4.2）。第 4a 阶段如果用系统的窗口恢复（state restoration），这个文件要么继续作为 Rust 侧唯一的来源，要么迁过去，到时候再定。
 
 ### 1.5 其他
 
@@ -544,6 +545,7 @@ Swift 调进 Rust 的其他入口：
 
 - `kelp_command(app, win, id)`：菜单项和右键菜单项被选中时调。
 - `kelp_command_enabled(app, win, id)`：`validateMenuItem` 时调。
+- `kelp_command_title(app, win, id) -> kelp_string_s`：也在 `validateMenuItem` 里调，和 `kelp_command_enabled` 并列。返回随状态变的标题（Hide/Show Sidebar、Enter/Exit Full Screen），空串表示用 spec 里的标题；和现在的不同时 Swift 才 `setTitle:`。Rust 侧是 `commands::menu_item_title`（`kelp-shell.md` §10.2）。
 - `kelp_app_menu_spec(app) -> kelp_string_s`：菜单的 JSON，第 3 阶段用。
 - `kelp_dialog_result`。
 - `kelp_app_should_terminate(app) -> NOW | CANCEL | LATER`。

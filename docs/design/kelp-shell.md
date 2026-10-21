@@ -172,7 +172,7 @@
 
 - 第一版左侧布局也在网格上方留了一条标题条，显示当前 pane 的标题，好让三种布局的网格顶边一致。2026-10-21 用户看了实际效果，觉得左侧的标题条没有必要（只显示一个 "~"），改成现在这样：红绿灯在侧栏头部，网格从窗口顶边开始（Arc 这类产品的做法），多出一行左右。代价是网格顶边随 tab 位置变化，在左侧和其他位置之间切换时行数会跳。原来留的 `title_strip: bool` 开关一起删掉。
 - 右侧布局还留着标题条：红绿灯在窗口左上角，不留就压在网格上。用户也觉得右侧不需要标题，比较了几种避开红绿灯的做法（`docs/research/right-sidebar-titlebar.md`），2026-10-21 用户选了 A2：这一条照旧留着、照旧是拖动区，行数不变，但不显示标题，`tabbar::build` 不给它画底色和分隔线，露出来的是帧的清屏色，也就是终端的默认背景色（和网格四周的留白同一种颜色，换主题、OSC 11 改背景、反显时一起变）。看上去就是终端的上边距，红绿灯浮在终端背景上。
-- 侧栏默认宽 220 pt，可以拖动边缘调整（后续），限制在 160–400 pt 之间。
+- 侧栏默认宽 220 pt，限制在 160–400 pt 之间；可以拖分隔条改宽度、折叠（§4.2）。
 - 窗口窄的时候先缩侧栏（kelp-f1 2026-10-20）：网格至少留 20 列加两边留白（`ChromeInput::min_grid_width`，app 按当前格子宽度算，换字体后跟着变）。侧栏加网格放不下时，侧栏从配置的宽度往下缩，最多缩到 96 pt（`SQUEEZED_SIDEBAR`，还放得下状态图标、几个字和关闭按钮），再窄才挤网格。
   - 窗口有最小尺寸（`chrome::min_size`）：宽是网格的最小宽度，竖排时再加 96 pt；高是顶部横条加 4 行（`MIN_GRID_ROWS`）和留白，左侧布局的网格顶到窗口顶边，不加顶部横条。字号和 tab 位置变了，最小尺寸跟着重算，在 `relayout_if_changed` 里只在变了时才调 `set_min_inner_size`。所以"再窄才挤网格"只是兜底，正常拖不到那一步：网格不会只剩一两列，右侧布局时红绿灯也不会压到侧栏上（红绿灯在网格上方的标题条里）。【推断】当前窗口比新的最小尺寸还小时（比如调大了字号），由 winit 和 AppKit 决定是否把窗口撑大，没有实测。
 - `chrome.rs` 的接口（纯函数，单元测试覆盖三种布局、全屏、窗口很窄的情况）：
@@ -220,6 +220,41 @@
   - kelp-render 没有虚线图元，这里用现有的矩形和裁剪拼出来（`tabbar::dashed_outline`），没有改 kelp-render 的接口。
 - **Esc 取消**：拖动中按 Esc，tab 回到原位，虚线框消失，这次按键不交给终端。之后直到松开鼠标，移动都归这次手势管（不更新悬停）；松开时什么也不做，也不会当成单击。
 - `TabList::move_tab` 加在 kelp-aa 的 `tabs.rs` 里，接口已和他对齐：活动 tab 跟着 TabId 走。
+
+### 4.2 侧栏折叠和拖宽度
+
+用户 2026-10-21 确认了原型（`docs/research/sidebar-collapse.html`，原话"侧栏折叠我觉得可以"）。分两批做：第 1 批是 appcore 里的模型、布局、命中、绘制和状态文件，不碰 app.rs（kelp-99 正在把 App 拆进 session.rs）；第 2 批等 7.3、7.4 合进 main 以后接线。
+
+- **四种状态**（左右 × 展开、折叠），上方布局不受影响：
+  - 展开：开关和 "+" 并排在侧栏头部靠终端那一端（开关在前），按钮 28×24 pt，离侧栏边 6 pt。
+  - 折叠：侧栏宽度为 0，网格上方留出 A2 那一条（不画底色、标题和分隔线，和终端同色，兼做拖动区），开关和 "+" 挪到这一条里：左侧布局紧跟红绿灯，右侧布局在最右端（离窗口右边 8 pt）。
+  - 开关图标是圆角方框加一道竖条，竖条在侧栏那一边，右侧布局镜像（和 SF Symbols 的 sidebar.left、sidebar.right 一样）。kelp-render 没有这个图标，用描边矩形和细矩形拼，没改 kelp-render。悬停时按钮有圆角底色（`tab_hover_bg`），图标从 `text_dim` 变成 `text`。tooltip 是 "Hide Sidebar (⌃⌘S)" 或 "Show Sidebar (⌃⌘S)"。
+- **行数变化**：左侧布局展开时网格从窗口顶边开始，折叠后上面多了那一条，网格矮一条的高度（约 2 行）；右侧布局展开时本来就有这一条，折叠只是变宽。
+- **窄窗口**：放不下两个按钮时先藏 "+"（还有 ⌘T），再窄连开关一起藏（还有 ⌃⌘S 和菜单）。左侧布局展开时，侧栏 ≥ 141 pt 两个都在，111–140 只有开关，再窄都没有；侧栏最窄 96 pt 时两个都藏。藏起来的按钮宽度为 0，不画、点不到。
+- **拖宽度**（`chrome::SidebarDrag`）：
+  - 分隔条能按住的区域是那条 1 pt 的线加上侧栏那一边的 8 pt（`GRIP_WIDTH` = 9），和侧栏一样高，不伸进网格：右侧布局时网格靠侧栏的那一边是滚动条的热区（复查发现两者重叠，kelp-f6 2026-10-21 定改成只往侧栏那边伸）。它和靠它那个头部按钮的边上 3 pt 重叠，那里点到的是按钮。它归外壳：按下拖宽度，不开始选区（`Chrome::in_grip`、`in_chrome`）。
+  - 按下时记住指针离线多远，拖动时边缘跟着指针走，不跳。宽度夹在 160 和"这个窗口里侧栏最宽能画多宽"（`chrome::sidebar_limit`）之间，窗口窄时不存比画得出来更宽的值。
+  - 拖到 120 pt（`COLLAPSE_BELOW`）以下就折叠，拖回来又展开，和 NSSplitView 一样；折叠后宽度保留按下时的值，展开时回到它（原型里回到的是 160，这里改成更有用的"拖之前的宽度"）。
+  - 拖动时网格列数跟着变。发给程序的 resize 合并发送：每次移动只重排、记下新网格（`GridState`），画下一帧之前统一 resize 一次（`apply_pending_grid`），和拖窗口大小一样。【限制】reflow（`docs/design/kelp-vt-reflow.md`）还没做，改列数时超出的部分直接截断。
+- **⌃⌘S 和 View 菜单**：命令 `toggle_sidebar`，在 View 菜单里紧跟全屏那一项。菜单标题随状态变：展开时是 "Hide Sidebar"，收起时是 "Show Sidebar"（像 Finder；全屏那一项同样是 "Enter Full Screen" / "Exit Full Screen"，§10.2）。和开关按钮一样只翻转折叠、宽度不动。tab 在上方时菜单项变灰（`When::TabsOnSide`），⌃⌘S 照样被吃掉，不交给终端（kelp-f6 2026-10-21 定：和其他命令一致，变灰的菜单项本来也会吃掉 key equivalent，§10.3）。
+- **接线**（第 2 批，`session.rs`）：
+  - 折叠状态并进 `ChromeInput::sidebar_collapsed`，只剩一个 `chrome::layout`；开关和分隔条并进 `tabbar::Hit`（`SidebarToggle`、`Grip`），分隔条拖动中的高亮并进 `TabBarModel::resizing_sidebar`，开关的 tooltip 并进 `tooltip_at`。
+  - 光标：指针在分隔条上、或者正在拖时是左右箭头（`CursorShape::ColResize`，kelp-f6 让一起加上 `RowResize` 给以后分屏的横线用），离开后回到链接的手形或默认箭头。
+  - 拖动中只管拖：不更新悬停，不查链接，指针离开分隔条也继续拖。松开、或者拖到一半失焦，就停在当时的宽度。
+  - 状态文件的路径在 `Session::new` 里定（单元测试里是 None，要用的测试自己给临时目录，不碰真实的 HOME），窗口建好时（`attach_window`）读一次。
+  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。
+- **状态文件**（kelp-f6 2026-10-21 定的方案，`state_file.rs`）：
+  - 路径是 `$XDG_STATE_HOME/kelp/state.toml`，没设时是 `~/.local/state/kelp/state.toml`；`XDG_STATE_HOME` 不是绝对路径时按规范忽略。macOS 也一样，和配置走 XDG 一致。
+  - 内容是第一行说明，加上 `[sidebar]` 下的 `width`（整数 pt）和 `collapsed`。
+  - 优先级：配置里的 `sidebar_width` 只是默认值，它确实改了才以配置为准。运行中改的，热重载时比较新旧配置，改了就覆盖状态文件。关着 Kelp 时改的，靠文件里的 `config_width`（写入时配置的宽度，按原值写）判断：启动时配置和它不同，用配置的宽度（kelp-f6 2026-10-21 定）。折叠只存在状态文件里。
+  - 拖动松手、切换折叠时各写一次，值没变就不写。目录不存在就建（0700），先写同目录的临时文件（`.state.toml.<pid>.tmp`，0600）再 rename，不 fsync（断电丢了只是回到配置的宽度）。【实测】本机 release 构建、负载 7–8 时写 2000 次：中位数约 0.11 ms，p99 约 0.23 ms，最慢约 0.7 ms，在主线程同步写可以。
+  - 读不了、解析不了、值不对，都回退到配置的值，只记 debug 日志，不报配置问题。写失败只记 warn。
+  - 符号链接：临时文件的位置上已经有东西（上次崩溃留下的，或者指向别处的链接）就先删掉，再用 `create_new` 加 O_NOFOLLOW 新建，不顺着链接写到别的文件里；状态文件本身是链接时，rename 换掉的是链接。读用 O_NONBLOCK 打开、看句柄的类型：FIFO 不会挂住启动，也不读。
+- **过渡用的接口**（第 2 批并掉，免得现在改 app.rs）：
+  - `chrome::layout_sidebar(input, collapsed)`：第 2 批把折叠状态并进 `ChromeInput`，这个函数并进 `layout`。现在 app 用的 `layout` 给出的 `Chrome::sidebar` 是 None，画法和命中都和以前一样，只是侧栏头部的 "+" 换成了 28×24 的按钮。
+  - `tabbar::SidebarHit`、`sidebar_hit`：app.rs 对 `Hit` 是穷举 match，第 2 批并进 `Hit`。
+  - `tabbar::SidebarView`、`build_sidebar`：第 2 批把悬停和拖动状态并进 `TabBarModel`，函数并进 `build`。
+- 手动验证的步骤随第 2 批写进 §7。
 
 ## 5. 配置项（定稿见 §9.1）
 
@@ -338,6 +373,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
      - 把配置里 `[text]` 的 `minimum_contrast` 改成 4.5 保存：那一条的颜色不变，和网格背景仍然一样（这个设置只调文字颜色）；
      - 在那一条上按住拖，窗口跟着走；双击按系统设置缩放；单击，网格里不会出现选区；
      - 进原生全屏：鼠标移到屏幕顶部，系统的标题栏滑出来盖在那一条和网格上面，收回后恢复原样，不打印 WINCH；
+     - 切到别的应用让窗口失焦：侧栏换成失焦的颜色（`chrome_inactive_bg`），网格上方那一条仍是终端背景，不跟着变；
    - 左侧布局（2026-10-21 去掉了标题条）：
      - 网格从窗口顶边开始，侧栏右边、网格上方没有标题条和分隔线；第一行文字的上边和侧栏头部里的红绿灯大致对齐，不被任何东西盖住；
      - 在网格最上面一行按住拖：选中文字，窗口不动；双击：选中一个单词，窗口不缩放、不最小化（【待验证】AppKit 会不会在透明标题栏的区域里自己处理双击，要看这一步）；
@@ -401,7 +437,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 在一个 tab 里让 Claude Code 答完一轮（Done），切到别的 app 等 60 秒以上：idle_prompt 把它变成 Blocked，角标照常算它，Dock 不跳。"Done 之后变成的 Blocked 不跳"对所有 agent 都生效，Codex 这类也一样；这是 kelp-f6 定的，用户觉得该跳可以推翻。
    - 某个 tab 任务结束（Done）：角标加 1，不跳；切到这个 tab 后角标减 1。关掉一个 Blocked 的 tab，角标减 1。全部看过之后角标消失。
 16. 全屏菜单和 Settings…（§10.2）：
-   - View 菜单里有 "Toggle Full Screen"，按 ⌃⌘F 进入原生全屏，再按一次退出；用绿色按钮进的全屏，⌃⌘F 也能退出。看 View 菜单里有没有系统自己加的 "Enter Full Screen"，有的话两项重复，告诉我。【待验证】
+   - View 菜单里有 "Enter Full Screen"，按 ⌃⌘F 进入原生全屏，再按一次退出；全屏时这一项是 "Exit Full Screen"。用绿色按钮进的全屏，菜单也是 "Exit Full Screen"，⌃⌘F 也能退出。看 View 菜单里有没有系统自己加的另一个 "Enter Full Screen"，有的话两项重复，告诉我。【待验证】
    - 用空的配置目录启动，不碰真实配置：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -p kelp-app`。按 ⌘,：默认文本编辑器打开一份新文件，每项都注释掉；去掉 `[font]` 和 `size = 13` 前面的 `# `，改成 16 保存，字号马上变大。
    - 文件已经存在时按 ⌘,：打开的是原来的文件，内容不变。
    - 打不开时要看得到：`d=$(mktemp -d); mkdir -p $d/kelp; ln -s $d/gone.toml $d/kelp/config.toml; XDG_CONFIG_HOME=$d cargo run -p kelp-app`，按 ⌘,：弹出 "Could not open the settings file"，说明里写着是指向不存在文件的符号链接，`$d` 里没有多出 `gone.toml`。把链接换成目录（`rm $d/kelp/config.toml; mkdir $d/kelp/config.toml`）再按 ⌘,：提示 "it is not a regular file"。
@@ -449,6 +485,24 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - `kelp` 命令在 PATH 里：`which kelp` 指向 `$KELP_BIN_DIR/kelp`，`echo $PATH | tr : '\n' | grep -c kelp` 是 1；用 oh-my-zsh、powerlevel10k（开着 instant prompt）时各看一遍；
    - 用 direnv 的话：`cd` 进一个有 `.envrc` 的目录再 `cd` 出来，`which kelp` 仍然找得到；
    - 配置里写 `[shell]` / `integration = false` 保存，新开的 tab 标题回到 Shell，已经开着的 tab 不变。
+21. 侧栏折叠和拖宽度（§4.2）。先备份 `~/.local/state/kelp/state.toml`（设了 `XDG_STATE_HOME` 的话是 `$XDG_STATE_HOME/kelp/state.toml`），没有就算了。左侧、右侧布局各试一遍：
+   - 侧栏头部有开关和 "+" 两个按钮。悬停开关：按钮有底色，过一会儿出现 tooltip "Hide Sidebar (⌃⌘S)"。点它：侧栏收起，网格变宽；开关和 "+" 挪到网格上方那一条里（左侧布局紧跟红绿灯，右侧布局在最右端），tooltip 变成 "Show Sidebar (⌃⌘S)"。再点一下展开，宽度和收起前一样；
+   - 按 ⌃⌘S、点 View 菜单里的那一项，效果同上。侧栏展开时那一项是 "Hide Sidebar"，收起后是 "Show Sidebar"（用开关按钮、拖到收起，菜单标题都跟着变）。按住 ⌃⌘S 不放，只切换一次；
+   - 左侧布局收起、展开时 `tput lines` 差 1–2 行（网格上方多了、少了那一条）；右侧布局只变 `tput cols`；
+   - 指针移到侧栏和网格之间那条竖线上，或者侧栏里紧挨着它的 8 pt：光标变成左右箭头，竖线变深。移到网格那一边就回到普通箭头；从这里直接移到网格里的超链接上，是手形；
+   - 右侧布局，终端里有 scrollback 时：指针移到网格右边缘（挨着侧栏）滚动条变粗，那里按住拖的是滚动条，不是侧栏宽度；再往右进了侧栏那 9 pt 才是拖宽度；
+   - 快速双击侧栏开关（收起、展开两种状态各试一次）：侧栏只切换一次，窗口不缩放、不最小化（系统设置里双击标题栏设成缩放时最容易看出来）；
+   - 按住竖线拖：侧栏边缘跟着指针走，按下时不跳；拖的过程中指针离开竖线、甚至拖到窗口外，照样跟着。宽度最窄 160 pt、最宽 400 pt；
+   - 在终端里先跑 `trap 'echo WINCH $(tput cols)' WINCH; while :; do sleep 1; done` 再拖：打印出的列数跟着变，拖得快时也不会每个像素都打印一次（一帧最多一次）。【限制】reflow 还没做，变窄时右边超出的字会被截掉；
+   - 往外拖到侧栏不到 120 pt：侧栏收起；不松手拖回来又展开。收起后松手，再点开关展开：回到按下之前的宽度；
+   - 在竖线上只按一下不拖：什么也不变，网格里不出现选区；
+   - 拖到一半按 Cmd+Tab 切走：侧栏停在当时的宽度，回来以后移动指针侧栏不再跟着走；
+   - 拖到某个宽度、收起，然后退出 Kelp 再启动：侧栏是收起的；展开后是刚才的宽度。`cat` 状态文件：第一行是说明，`[sidebar]` 下有 `width`、`collapsed` 和 `config_width`。退出 Kelp，把 config.toml 的 `sidebar_width` 改成别的值再启动：侧栏是新配置的宽度，折叠状态照旧；
+   - 在 config.toml 里改 `[window] sidebar_width = 300` 保存：侧栏变成 300。再拖成别的宽度，然后只改一个无关的设置保存：侧栏保持拖出来的宽度，不会回到 300（只有 sidebar_width 本身改了才以配置为准）；
+   - 改成 `tab_position = "top"`：没有开关和竖线；View 菜单里 Hide Sidebar 是灰的，按 ⌃⌘S 什么也不变，终端里也收不到（比如 `cat -v` 不打印东西）。改回 `"left"`：侧栏是之前的状态；
+   - 把窗口拖到很窄，侧栏被挤窄以后拖竖线：从画出来的位置开始拖，不跳；
+   - 进原生全屏：开关和竖线照常能用；竖线跟着整个布局让开顶部的标题栏，从上到下都能按住拖；
+   - 最后把备份的状态文件放回去（没有备份就删掉 `state.toml`）。
 
 ## 8. 主题系统
 
@@ -790,7 +844,7 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 | Scroll up / down one page | Shift+PageUp / PageDown | 同左 | View | 是 |
 | Scroll to Top / bottom | Cmd+↑ / Cmd+↓ | 无 | View | 否 |
 | Increase / decrease / reset font size | Cmd+= / Cmd+- / Cmd+0 | 无 | View | 加减是，重置否 |
-| Toggle Full Screen | Ctrl+Cmd+F | 无 | View | 否 |
+| Enter Full Screen / Exit Full Screen | Ctrl+Cmd+F | 无 | View | 否 |
 | Show previous / next tab | Cmd+Shift+[ / ]（`{` `}` 是别名） | Ctrl+Shift+Tab / Ctrl+Tab | Window | 是 |
 | Select Tab 1–8、Select Last Tab | Cmd+1–8、Cmd+9 | Alt+1–8、Alt+9 | Window | 否 |
 | Quit | Cmd+Q | 无 | 应用菜单（平台放） | 否 |
@@ -855,6 +909,7 @@ pub enum Place {
 
 - **启用条件是纯函数** `when.holds(&CommandContext)`。`CommandContext` 是 app 每次状态变化时更新的一份小快照：有没有选区、tab 数量、活动 tab 序号、指针下有没有链接、是否在组字。菜单、命令面板、键盘三条路径都读这一份。
 - **菜单项变灰**：kelp-platform 的 `KelpMenuTarget` 加上 `validateMenuItem:`，回调 app 给的 `Fn(CommandId) -> bool`，由 app 用上面那份快照回答。AppKit 在打开菜单和匹配 key equivalent 时都会调它。
+- **随状态变的菜单标题**（kelp-f6 2026-10-21 定）：开关类的命令写出按下去会怎样，不写 "Toggle …"。`commands::menu_item_title(id, state)` 给出当前标题，`None` 就用表里的 `title`：侧栏是 "Hide Sidebar" / "Show Sidebar"（`CommandState::sidebar_shown`），全屏是 "Enter Full Screen" / "Exit Full Screen"（`CommandState::is_full_screen`，按前端推来的标题栏几何）。`validateMenuItem:` 问完启用状态顺便问标题，变了就 `setTitle:`，不重建菜单。这两个标题已经是 title-style，表里的 `title` 还是 sentence case，等测试改完一起换。
 - **右键菜单**：kelp-platform 新增 `popup_context_menu(ns_view, &[MenuItemSpec], at)`，复用 `MenuItemSpec` 和 `MenuTarget`，内容由 `places` 生成。Services 子菜单由系统补上（`ui-approaches.md` §3 第 2 点）。
 - **命令面板**：只读这张表（标题、id、当前快捷键、`when`），第一版不做 UI。
 - **哪些命令不进表**：

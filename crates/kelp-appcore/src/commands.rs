@@ -48,6 +48,8 @@ pub enum Action {
     OpenSettings,
     ReloadConfiguration,
     ToggleFullScreen,
+    /// 折叠、展开侧栏；tab 在上方时什么也不做。
+    ToggleSidebar,
     Quit,
 }
 
@@ -100,12 +102,20 @@ pub enum When {
     MultipleTabs,
     /// 第 n 个（0 起）tab 存在。
     TabExists(usize),
+    /// tab 在左边或右边的侧栏里（上方布局没有侧栏可折叠）。
+    TabsOnSide,
 }
 
 /// 判断启用条件要用的状态。选区要锁内核才知道，所以做成按需查询。
 pub trait CommandState {
     fn tab_count(&self) -> usize;
     fn has_selection(&self) -> bool;
+    /// tab 在侧栏里（`tab_position` 是 left 或 right）。
+    fn tabs_on_side(&self) -> bool;
+    /// 侧栏展开着（没折叠）。tab 在上方时也照折叠状态回答。
+    fn sidebar_shown(&self) -> bool;
+    /// 窗口在原生全屏里。
+    fn is_full_screen(&self) -> bool;
 }
 
 impl When {
@@ -116,6 +126,7 @@ impl When {
             When::HasTab => state.tab_count() > 0,
             When::MultipleTabs => state.tab_count() > 1,
             When::TabExists(i) => i < state.tab_count(),
+            When::TabsOnSide => state.tabs_on_side(),
         }
     }
 }
@@ -436,6 +447,19 @@ pub static COMMANDS: &[Command] = &[
         &[ch("f", CMD.union(CTRL))],
         &[],
     )),
+    // 侧栏的开关按钮做同一件事（tooltip 里写着这个快捷键）。tab 在上方时变灰，按键照样吃掉
+    // （kelp-f6 2026-10-21 定：和其他命令一致；Ctrl+Cmd 组合交给终端也发不出什么）。
+    when(
+        When::TabsOnSide,
+        cmd(
+            A::ToggleSidebar,
+            "toggle_sidebar",
+            "Toggle Sidebar",
+            Some(M::View),
+            &[ch("s", CMD.union(CTRL))],
+            &[],
+        ),
+    ),
     // 按住 Shift 时 logical key 可能已经是 `{` / `}`，两种都认；菜单上用带 Shift 的那个。
     repeats(when(
         When::MultipleTabs,
@@ -758,6 +782,19 @@ pub fn menu_item_enabled(
         None | Some(Elsewhere::Run) => command.when.holds(state),
         Some(Elsewhere::CloseKeyWindow) => true,
         Some(Elsewhere::Ignore) => false,
+    }
+}
+
+/// 随状态变的菜单标题，`None` 就用 [`Command::title`]。和 Finder、macOS 自己的全屏项一样
+/// 写出按下去会怎样，而不是 "Toggle …"。已经按 Apple HIG 写成 title-style（AGENTS.md），
+/// 不归 `titles_are_sentence_case` 管。
+pub fn menu_item_title(id: CommandId, state: &dyn CommandState) -> Option<&'static str> {
+    match action(id)? {
+        Action::ToggleSidebar if state.sidebar_shown() => Some("Hide Sidebar"),
+        Action::ToggleSidebar => Some("Show Sidebar"),
+        Action::ToggleFullScreen if state.is_full_screen() => Some("Exit Full Screen"),
+        Action::ToggleFullScreen => Some("Enter Full Screen"),
+        _ => None,
     }
 }
 
@@ -1172,7 +1209,7 @@ mod tests {
         }
     }
 
-    /// 测试用的状态：tab 数和有没有选区。
+    /// 测试用的状态：tab 数和有没有选区。tab 总在侧栏里（`TabsOnSide` 另用 [`Side`] 测）。
     struct State(usize, bool);
 
     impl CommandState for State {
@@ -1181,6 +1218,60 @@ mod tests {
         }
         fn has_selection(&self) -> bool {
             self.1
+        }
+        fn tabs_on_side(&self) -> bool {
+            true
+        }
+        fn sidebar_shown(&self) -> bool {
+            true
+        }
+        fn is_full_screen(&self) -> bool {
+            false
+        }
+    }
+
+    /// tab 在不在侧栏里。
+    struct Side(bool);
+
+    impl CommandState for Side {
+        fn tab_count(&self) -> usize {
+            1
+        }
+        fn has_selection(&self) -> bool {
+            false
+        }
+        fn tabs_on_side(&self) -> bool {
+            self.0
+        }
+        fn sidebar_shown(&self) -> bool {
+            true
+        }
+        fn is_full_screen(&self) -> bool {
+            false
+        }
+    }
+
+    /// 侧栏展开没有、窗口全屏没有。
+    struct Look {
+        sidebar: bool,
+        full_screen: bool,
+    }
+
+    impl CommandState for Look {
+        fn tab_count(&self) -> usize {
+            1
+        }
+        fn has_selection(&self) -> bool {
+            false
+        }
+        fn tabs_on_side(&self) -> bool {
+            true
+        }
+        fn sidebar_shown(&self) -> bool {
+            self.sidebar
+        }
+        fn is_full_screen(&self) -> bool {
+            self.full_screen
         }
     }
 
@@ -1332,6 +1423,7 @@ mod tests {
             Action::Copy,
             Action::Paste,
             Action::ToggleFullScreen,
+            Action::ToggleSidebar,
         ] {
             assert_eq!(elsewhere(action), Elsewhere::Ignore, "{action:?}");
             assert!(menu_item_enabled(id(action), &state, false), "{action:?}");
@@ -1461,6 +1553,87 @@ mod tests {
         );
         // ⌘⇧↩ 不装到菜单上，免得 ⌘↩ 也被菜单吃掉
         assert_eq!(mac_shortcut(Action::ZoomPane), None);
+    }
+
+    /// ⌃⌘S，在 View 菜单里紧跟 Toggle Full Screen；按住不重复（不然会一直开开关关）。
+    #[test]
+    fn toggle_sidebar_uses_control_command_s() {
+        let mods = CMD.union(CTRL);
+        assert_eq!(
+            lookup(Platform::Mac, &ch("s"), mods),
+            Some(Action::ToggleSidebar)
+        );
+        assert_eq!(lookup(Platform::Mac, &ch("s"), CMD), None);
+        assert_eq!(lookup(Platform::Mac, &ch("s"), CTRL), None);
+        let spec = menu_bar();
+        let view = spec.menus.iter().find(|m| m.title == "View").unwrap();
+        let actions: Vec<_> = view
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItemSpec::Command { id, shortcut, .. } => Some((action(*id), shortcut)),
+                MenuItemSpec::Separator => None,
+            })
+            .collect();
+        let at = actions
+            .iter()
+            .position(|(a, _)| *a == Some(Action::ToggleSidebar))
+            .expect("View menu has Toggle Sidebar");
+        assert_eq!(actions[at - 1].0, Some(Action::ToggleFullScreen));
+        let key = actions[at].1.as_ref().unwrap();
+        assert_eq!(
+            (key.key.as_str(), key.command, key.control, key.shift),
+            ("s", true, true, false)
+        );
+        assert!(!runs_on(Action::ToggleSidebar, true));
+        // tab 在上方时：菜单项变灰，按键吃掉，不交给终端（菜单的 key equivalent 本来也会吃掉）
+        let id = COMMANDS
+            .iter()
+            .position(|c| c.action == Action::ToggleSidebar)
+            .unwrap() as CommandId;
+        assert!(!menu_item_enabled(id, &Side(false), false));
+        assert!(menu_item_enabled(id, &Side(true), false));
+        assert_eq!(
+            dispatch(Platform::Mac, &ch("s"), mods, false, &Side(false)),
+            Dispatch::Swallow
+        );
+        assert_eq!(
+            dispatch(Platform::Mac, &ch("s"), mods, false, &Side(true)),
+            Dispatch::Run(Action::ToggleSidebar)
+        );
+    }
+
+    /// 侧栏和全屏的菜单项写出按下去会怎样；其他项用表里的固定标题。
+    #[test]
+    fn sidebar_and_full_screen_titles_follow_the_state() {
+        let id = |a| COMMANDS.iter().position(|c| c.action == a).unwrap() as CommandId;
+        let title = |a, sidebar, full_screen| {
+            menu_item_title(
+                id(a),
+                &Look {
+                    sidebar,
+                    full_screen,
+                },
+            )
+        };
+        assert_eq!(
+            title(Action::ToggleSidebar, true, false),
+            Some("Hide Sidebar")
+        );
+        assert_eq!(
+            title(Action::ToggleSidebar, false, true),
+            Some("Show Sidebar")
+        );
+        assert_eq!(
+            title(Action::ToggleFullScreen, false, true),
+            Some("Exit Full Screen")
+        );
+        assert_eq!(
+            title(Action::ToggleFullScreen, true, false),
+            Some("Enter Full Screen")
+        );
+        assert_eq!(title(Action::NewTab, true, true), None);
+        assert_eq!(menu_item_title(CommandId::MAX, &Side(true)), None);
     }
 
     /// 菜单项用 HIG 的 title-style（AGENTS.md）。

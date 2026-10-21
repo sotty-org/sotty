@@ -190,6 +190,9 @@ pub struct App {
 #[derive(Default)]
 struct MenuState {
     tab_count: Cell<usize>,
+    tabs_on_side: Cell<bool>,
+    sidebar_shown: Cell<bool>,
+    full_screen: Cell<bool>,
     active_core: RefCell<Option<SharedCore>>,
 }
 
@@ -197,6 +200,18 @@ struct MenuState {
 impl CommandState for MenuState {
     fn tab_count(&self) -> usize {
         self.tab_count.get()
+    }
+
+    fn tabs_on_side(&self) -> bool {
+        self.tabs_on_side.get()
+    }
+
+    fn sidebar_shown(&self) -> bool {
+        self.sidebar_shown.get()
+    }
+
+    fn is_full_screen(&self) -> bool {
+        self.full_screen.get()
     }
 
     fn has_selection(&self) -> bool {
@@ -305,8 +320,8 @@ impl App {
         let size = window.inner_size();
         // SAFETY: window 放在 FrontWindow 里；App 的 Drop 先放掉 session（渲染器的 surface），
         // 再放 window（见 `impl Drop for App`）。
+        // 要带上 display handle：GpuContext 的 instance 建时没有，wgpu 30 两边都没有就拒绝建 surface。
         unsafe {
-            // 要带 display handle，见 surface_target。
             let target = surface_target(&*window)?;
             self.session.attach_window(
                 id,
@@ -350,6 +365,15 @@ impl App {
         self.menu_state
             .tab_count
             .set(CommandState::tab_count(&*self.session));
+        self.menu_state
+            .tabs_on_side
+            .set(CommandState::tabs_on_side(&*self.session));
+        self.menu_state
+            .sidebar_shown
+            .set(CommandState::sidebar_shown(&*self.session));
+        self.menu_state
+            .full_screen
+            .set(CommandState::is_full_screen(&*self.session));
         if let Ok(mut core) = self.menu_state.active_core.try_borrow_mut() {
             *core = self.session.active_core();
         }
@@ -495,6 +519,8 @@ impl App {
             WindowEffect::SetCursor(shape) => w.window.set_cursor(match shape {
                 CursorShape::Default => CursorIcon::Default,
                 CursorShape::Pointer => CursorIcon::Pointer,
+                CursorShape::ColResize => CursorIcon::ColResize,
+                CursorShape::RowResize => CursorIcon::RowResize,
             }),
             WindowEffect::SetImeRect(area) => w.window.set_ime_cursor_area(
                 LogicalPosition::new(area.x, area.y),
@@ -615,10 +641,14 @@ impl App {
                     }
                     main_tx.send(MainMsg::Command(id, repeat));
                 },
-                move |id| {
-                    let elsewhere = view.is_some_and(kelp_platform::key_window_is_elsewhere);
-                    commands::menu_item_enabled(id, &*state, elsewhere)
+                {
+                    let state = state.clone();
+                    move |id| {
+                        let elsewhere = view.is_some_and(kelp_platform::key_window_is_elsewhere);
+                        commands::menu_item_enabled(id, &*state, elsewhere)
+                    }
                 },
+                move |id| commands::menu_item_title(id, &*state),
             );
             self.sync_menu_state();
         }

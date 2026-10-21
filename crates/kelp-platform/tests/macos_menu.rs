@@ -11,7 +11,7 @@ fn main() {}
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use kelp_platform::{KeyEquivalent, MenuBar, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec};
@@ -98,10 +98,17 @@ mod macos {
         };
         let fired = Rc::new(RefCell::new(Vec::new()));
         let sink = fired.clone();
+        let full_screen = Rc::new(Cell::new(false));
+        let shown = full_screen.clone();
         let _menu = MenuBar::install(
             &spec,
             move |id, repeat| sink.borrow_mut().push((id, repeat)),
             |id| id != COPY,
+            move |id| match id {
+                FULL_SCREEN if shown.get() => Some("Exit Full Screen"),
+                FULL_SCREEN => Some("Enter Full Screen"),
+                _ => None,
+            },
         )
         .expect("install");
         let main_menu = app.mainMenu().expect("main menu set");
@@ -203,8 +210,34 @@ mod macos {
             failures.push("disabled item".to_owned());
         }
 
+        // 随状态变的标题：菜单打开前 AppKit 会 validate（这里用 update 代替打开），标题换成
+        // 回调给的；回调说 None 的项保持 spec 里的标题。
+        let view = main_menu
+            .itemArray()
+            .iter()
+            .filter_map(|item| item.submenu())
+            .find(|menu| menu.title().to_string() == "View")
+            .expect("View menu");
+        for (state, want) in [(false, "Enter Full Screen"), (true, "Exit Full Screen")] {
+            full_screen.set(state);
+            view.update();
+            let got = |tag| {
+                view.itemWithTag(tag as isize)
+                    .map(|item| item.title().to_string())
+            };
+            let titles = (got(FULL_SCREEN), got(PAGE_UP));
+            let ok = titles == (Some(want.to_owned()), Some("Scroll up one page".to_owned()));
+            println!(
+                "{} full screen={state}: titles={titles:?}",
+                if ok { "ok  " } else { "FAIL" }
+            );
+            if !ok {
+                failures.push(format!("title full screen={state}"));
+            }
+        }
+
         assert!(failures.is_empty(), "failed cases: {failures:?}");
-        println!("macos_menu: {} cases passed", cases.len() + 3);
+        println!("macos_menu: {} cases passed", cases.len() + 5);
     }
 
     fn key_event(

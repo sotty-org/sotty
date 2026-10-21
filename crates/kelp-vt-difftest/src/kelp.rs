@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use kelp_core::{
     CellFlags, ColorKind, GridSize, Identity, Palette, RenderSnapshot, RowFlags, TermConfig,
-    TerminalCore, UnderlineStyle,
+    TerminalCore, UnderlineStyle, ViewportScroll,
 };
 use kelp_vt::Terminal;
 
@@ -55,6 +55,30 @@ impl Kelp {
             (false, true) => PromptRow::Continuation,
             (false, false) => PromptRow::None,
         }
+    }
+
+    /// scrollback 的每一行（从最老的一行起），格式同 `dump` 的 `lines`：把视口滚上去取整份快照，
+    /// 取完滚回底部。reflow 的差分测试用。
+    pub fn history_lines(&mut self) -> Vec<Line> {
+        let history = self.term.history();
+        let mut out = Vec::with_capacity(history);
+        while out.len() < history {
+            let offset = history - out.len();
+            self.term.scroll_viewport(ViewportScroll::Bottom);
+            self.term
+                .scroll_viewport(ViewportScroll::Lines(offset as i32));
+            let mut snap = RenderSnapshot::default();
+            self.term.snapshot_full(&mut snap);
+            let n = offset.min(snap.rows.len());
+            out.extend(snap.rows[..n].iter().map(line));
+        }
+        self.term.scroll_viewport(ViewportScroll::Bottom);
+        out
+    }
+
+    /// 活动区第 `y` 行是不是续行（从上一行软换行接下来）。
+    pub fn wrap_continuation(&self, y: u16) -> bool {
+        self.term.row_wrap_continuation(y)
     }
 }
 
