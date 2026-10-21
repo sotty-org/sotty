@@ -79,14 +79,19 @@ pub fn title_style(title: &str) -> Result<(), String> {
     if title.ends_with('!') {
         return Err(format!("{title:?} ends with an exclamation mark"));
     }
-    let words: Vec<&str> = title.trim_end_matches(['…', '?']).split(' ').collect();
-    let last = words.len() - 1;
-    for (i, word) in words.iter().enumerate() {
-        // 词两边的标点不算（"(zsh)"、"Tabs,"）
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+    let mut words = Vec::new();
+    for word in title.trim_end_matches(['…', '?']).split(' ') {
         if word.is_empty() {
-            continue;
+            return Err(format!("{title:?} has a stray space"));
         }
+        // 词两边的标点不算（"(zsh)"、"Tabs,"）；只有标点的词整个不算，最后一个词按剩下的算
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        if !word.is_empty() {
+            words.push(word);
+        }
+    }
+    let last = words.len().saturating_sub(1);
+    for (i, &word) in words.iter().enumerate() {
         if let Some(name) = LOWERCASE_NAMES
             .iter()
             .find(|name| name.eq_ignore_ascii_case(word))
@@ -175,6 +180,12 @@ fn title_style_follows_the_hig_rules() {
         "Macos Settings",
         "Up-To-Date",
         "Use the Login Shell (Zsh)",
+        // 空格多了，或者最后一个词后面只剩标点，都不能让最后一个词躲过检查
+        "Something to ",
+        " New Tab",
+        "New  Tab",
+        "Something to –",
+        "Something to (…)",
     ] {
         assert!(title_style(bad).is_err(), "{bad}");
     }
