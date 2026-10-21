@@ -73,7 +73,13 @@ impl Props {
 
     #[inline]
     pub fn gcb(self) -> Gcb {
-        GCB_FROM_BITS[(self.0 >> 2 & 0b1111) as usize]
+        GCB_FROM_BITS[self.gcb_bits() as usize]
+    }
+
+    /// GCB 的 4 位编码（`GCB_FROM_BITS` 的下标）。
+    #[inline]
+    fn gcb_bits(self) -> u32 {
+        (self.0 >> 2 & 0b1111) as u32
     }
 
     #[inline]
@@ -135,15 +141,36 @@ pub fn props(c: char) -> Props {
     Props(tables::STAGE2[block << tables::SHIFT | low])
 }
 
+/// GCB 编码的集合：第 i 位表示编码 i 的 GCB 在 `gcbs` 里。
+const fn gcb_set(gcbs: &[Gcb]) -> u16 {
+    let mut set = 0;
+    let mut i = 0;
+    while i < GCB_FROM_BITS.len() {
+        let mut j = 0;
+        while j < gcbs.len() {
+            if GCB_FROM_BITS[i] as u8 == gcbs[j] as u8 {
+                set |= 1 << i;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    set
+}
+
+const SINGLE_BREAK_NEXT: u16 = gcb_set(&[Gcb::Other, Gcb::L, Gcb::LV, Gcb::LVT]);
+const SINGLE_BREAK_PREV: u16 = gcb_set(&[Gcb::Other, Gcb::LV, Gcb::LVT, Gcb::V, Gcb::T]);
+
 /// 不进断字状态机就能确定：单码点的 cluster `a` 和后面的 `b` 之间断开。覆盖批量写入里最常见的
 /// 情况：`b` 是 Other 或韩文音节、初声（L、LV、LVT），`a` 是 Other 或 LV、LVT、V、T，这些组合在
 /// UAX #29 里只能按 GB999 断开（GB6–GB8 只让 L 接音节、LV/V 接 V/T、LVT/T 接 T）。`a` 是 InCB
 /// Linker 时要排除：UCD 18 里有 GCB 为 Other 的 Linker（U+1CF5、U+1CF6），后面接 Consonant 时
 /// 按 GB9c 合并。
+///
+/// 批量写入时每个字符都要判断一次，GCB 直接按编码查位集合，不经过 `GCB_FROM_BITS`。
 #[inline]
 pub fn single_breaks_before(a: Props, b: Props) -> bool {
-    matches!(b.gcb(), Gcb::Other | Gcb::L | Gcb::LV | Gcb::LVT)
-        && matches!(a.gcb(), Gcb::Other | Gcb::LV | Gcb::LVT | Gcb::V | Gcb::T)
+    (SINGLE_BREAK_NEXT >> b.gcb_bits()) & (SINGLE_BREAK_PREV >> a.gcb_bits()) & 1 != 0
         && a.incb() != InCB::Linker
 }
 
@@ -160,6 +187,25 @@ pub fn width(c: char) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 位集合的写法和按 GCB 逐个比较的写法，在所有出现过的属性组合上结果一样。
+    #[test]
+    fn single_breaks_before_matches_gcb_lists() {
+        let mut all: Vec<Props> = (0..=0x10ffff)
+            .filter_map(char::from_u32)
+            .map(props)
+            .collect();
+        all.sort_by_key(|p| p.0);
+        all.dedup();
+        for &a in &all {
+            for &b in &all {
+                let expected = matches!(b.gcb(), Gcb::Other | Gcb::L | Gcb::LV | Gcb::LVT)
+                    && matches!(a.gcb(), Gcb::Other | Gcb::LV | Gcb::LVT | Gcb::V | Gcb::T)
+                    && a.incb() != InCB::Linker;
+                assert_eq!(single_breaks_before(a, b), expected, "{a:?} {b:?}");
+            }
+        }
+    }
 
     /// `grapheme::BreakState::push_after` 依赖这一条：肤色修饰符能接上的两类前一个码点
     /// （Emoji_Modifier_Base、Prepend）都没有 InCB，所以修饰符不会延续 Linker 序列。
