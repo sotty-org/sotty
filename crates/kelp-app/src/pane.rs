@@ -1259,6 +1259,65 @@ mod tests {
         assert!(pane.is_running());
     }
 
+    struct NullSink;
+
+    impl crate::ipc::IpcSink for NullSink {
+        fn agent_event(&self, _event: kelp_ipc::AgentEvent) {}
+        fn agent_report(&self, _report: kelp_ipc::AgentReport) {}
+        fn session_list(&self, _reveal: bool) -> Option<Vec<kelp_ipc::SessionInfo>> {
+            None
+        }
+    }
+
+    /// 真实 app 路径上开着的 fd 不漏给 shell：IPC 的 socket 和锁文件、GPU 和字体（Metal 的
+    /// shader 缓存文件不带 CLOEXEC，修之前以读写方式漏进每个 shell）、配置监视。子进程用 lsof
+    /// 列自己的 fd，只能有 0、1、2。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_shell_gets_no_fds_from_the_app() {
+        use notify::Watcher;
+
+        let run_dir = tempfile::tempdir().unwrap();
+        let _ipc = crate::ipc::start_in(
+            run_dir.path(),
+            std::process::id(),
+            crate::ipc::Tokens::default(),
+            NullSink,
+        )
+        .unwrap();
+        let ctx = kelp_render::GpuContext::new().unwrap();
+        let mut renderer = kelp_render::Renderer::new_offscreen(
+            ctx,
+            (400, 200),
+            2.0,
+            crate::app::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let _ = renderer.begin_frame().present();
+        let watched = tempfile::tempdir().unwrap();
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        watcher
+            .watch(watched.path(), notify::RecursiveMode::NonRecursive)
+            .unwrap();
+
+        // 后面跟一条命令，sh 就不会直接 exec lsof，列的是 shell 自己的 fd。
+        let run = spawn("/usr/sbin/lsof -n -P -p $$ 2>&1; true");
+        wait_exit(&run.notes);
+        let output = run.output();
+        let fds: Vec<u32> = output
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().nth(3))
+            .filter_map(|fd| {
+                fd.trim_end_matches(|c: char| !c.is_ascii_digit())
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        assert_eq!(fds, [0, 1, 2], "{output}");
+    }
+
     #[test]
     fn wakeups_are_coalesced_until_main_thread_resets() {
         let run = spawn("printf a; sleep 0.1; printf b; sleep 0.1; printf c");

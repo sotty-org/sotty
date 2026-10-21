@@ -142,6 +142,24 @@ impl PtyHandle { fn foreground_pgid(&self) -> Option<i32>; fn child_pid(&self) -
 
 【推断】`LANG` 和 `LC_*`：从 Finder 或 Dock 启动的 app 通常拿不到这些变量，而 shell 里的中文显示依赖 UTF-8 locale。如果 `LANG` 没设，就补一个 `en_US.UTF-8`（Terminal.app 和 Ghostty 都这么做，需要核实）。
 
+**继承的 fd**：子进程只继承 0、1、2。
+- 【事实】2026-10-21 在测试进程里模拟 app 的状态：IPC 起来、离屏 GPU 画一帧（字体随之加载）、配置监视开着。之后让 shell 用 `lsof -p $$` 列自己的 fd，修之前多了 fd 6–9：
+  - 四个都是 Metal 的 shader 缓存文件：`/var/folders/…/C/com.apple.metal/32024/libraries1.{data,list}` 和 `…/com.apple.metal/16777235_339/functions1.{data,list}`（目录名的含义没查）；
+  - 都是读写打开的（lsof 显示 `u`），shell 和它启动的任何程序都能改写这些缓存；
+  - IPC 的 socket、锁文件、ptmx、kqueue 没漏，Rust std 开的 fd 默认带 CLOEXEC；
+  - 字体是 mmap，不占 fd。
+- 【事实】真正的 .app 里（AppKit、窗口）还会不会多出别的 fd，没有在真窗口里看过。修法不挑来源，3 以上的全部关掉。
+- 修法：`kelp-term/src/pty/unix.rs` 的 pre_exec 里，用 fcntl 给 3 及以上的 fd 设 FD_CLOEXEC，exec 时一起关掉。
+  - 不用 posix_spawn 的 `POSIX_SPAWN_CLOEXEC_DEFAULT`：拿控制终端要在子进程里 `ioctl(TIOCSCTTY)`，posix_spawn 做不到。
+  - 只设 CLOEXEC，不 close：std 用一个 CLOEXEC 管道把 exec 的错误报回父进程，关了它，exec 失败会被当成成功。
+  - 扫的范围：父进程 spawn 前读一次 `/dev/fd` 取最大号，子进程扫到最大号再往上 64 个。新 fd 总是取最小的空闲号，读完到 fork 之间别的线程新开的 fd 不超过 64 个，就都在范围里。读不了 `/dev/fd` 时扫到 `getdtablesize()`。
+  - 不一直扫到 `getdtablesize()`：【事实】从调高过上限的 shell 启动时（`ulimit -n` 是 1048576），getdtablesize 是 92160，spawn 的中位数从约 1 ms 涨到 10.3 ms（debug 构建，50 次）；launchd 给 GUI app 的默认 soft 上限是 256。
+  - 按现在的做法，spawn 耗时和修之前看不出差别：中位数 0.88 ms 对 1.32 ms，差别在噪声里。
+- shell integration 和 `KELP_SOCKET`、`KELP_BIN_DIR` 传的都是路径，不是 fd，不受影响。【事实】kelp-app 和 kelp-term 里没有有意传 fd 给子进程的代码。
+- 测试：
+  - kelp-term 的 `the_child_inherits_only_stdio`：父进程开一个低号、一个 900 号的 fd，都不带 CLOEXEC，子进程里都看不到，父进程自己的 fd 不受影响；
+  - kelp-app 的 `the_shell_gets_no_fds_from_the_app`：上面那个场景下，lsof 列出的数字 fd 只有 0、1、2。
+
 ### 2.3 Windows（ConPTY）要考虑的事
 
 以下全部是【推断】，v1 不做 Windows，只保证接口不挡路：
@@ -578,7 +596,7 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
 | 5 | 关闭 tab 时（drop 会发 SIGHUP，见 §4.5），shell 里用 `nohup` 或 `disown` 挂起的后台作业会怎样；子进程忽略 SIGHUP 时，PTY 线程会不会一直挂着 | 实测；必要时加超时，超时后发 SIGKILL |
 | 6 | `kelp` CLI 的冷启动时间（目标 < 5 ms） | hyperfine |
 | 7 | 进程探测每个 pid 的耗时 | 微基准 |
-| 8 | 子进程会不会继承 Kelp 里非 CLOEXEC 的 fd（比如 Metal 或 CoreText 打开的） | 在 shell 里跑 `lsof -p $$` |
+| 8 | 子进程会不会继承 Kelp 里非 CLOEXEC 的 fd（比如 Metal 或 CoreText 打开的） | 已验证、已修（2026-10-21）：会，漏的是 Metal 的 shader 缓存文件。见 §2.2「继承的 fd」 |
 | 9 | ConPTY 加旁加载 `conpty.dll` 后，kitty 键盘协议能不能透传（Windows 阶段再做） | Windows 实测 |
 
 ---

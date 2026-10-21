@@ -224,6 +224,34 @@ fn default_shell_command(shell: &str, user: &str, home: &str) -> Command {
     login_command
 }
 
+// Kelp: 子进程要检查的 fd 号的上界（不含）。
+//
+// app 里有 fd 不带 CLOEXEC：Metal 的 shader 缓存文件就是这样打开的，会以读写方式漏进每个
+// shell（docs/design/kelp-app.md §2.2）。macOS 上做不了 posix_spawn 的
+// POSIX_SPAWN_CLOEXEC_DEFAULT：拿控制终端要在子进程里 ioctl(TIOCSCTTY)，posix_spawn 做不到。
+// 退路是在 pre_exec 里逐个设 CLOEXEC，可一直扫到 getdtablesize() 太慢：从调高过上限的 shell 里
+// 启动时上限是 92160，扫一遍约 10 ms，开一个 tab 主线程就卡这么久。
+//
+// 所以先在父进程里读一次 /dev/fd，取现在最大的 fd 号，子进程扫到它再往上 `MARGIN` 个。新 fd
+// 总是取最小的空闲号，读完到 fork 之间别的线程新开的 fd 不超过 `MARGIN` 个，就都在范围里。读不了
+// /dev/fd 时退回 getdtablesize()。
+fn inherited_fd_end() -> c_int {
+    const MARGIN: c_int = 64;
+    // SAFETY: getdtablesize 没有前置条件。
+    let table = unsafe { libc::getdtablesize() };
+    let highest = std::fs::read_dir("/dev/fd").ok().map(|entries| {
+        entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<c_int>().ok())
+            .max()
+            .unwrap_or(2)
+    });
+    match highest {
+        Some(highest) => highest.saturating_add(1 + MARGIN).min(table),
+        None => table,
+    }
+}
+
 /// Create a new TTY and return a handle to interact with it.
 pub fn new(config: &Options, window_size: PtySize) -> Result<Pty> {
     let pty = openpty(None, Some(&window_size.to_winsize()))?;
@@ -275,6 +303,9 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
         .as_ref()
         .and_then(|path| CString::new(path.as_os_str().as_bytes()).ok());
 
+    // Kelp: 子进程只继承 0、1、2，见 `inherited_fd_end`。
+    let fd_end = inherited_fd_end();
+
     unsafe {
         builder.pre_exec(move || {
             // Create a new process group.
@@ -300,6 +331,16 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
             libc::signal(libc::SIGQUIT, libc::SIG_DFL);
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
             libc::signal(libc::SIGALRM, libc::SIG_DFL);
+
+            // Kelp: 3 及以上的 fd 都设上 CLOEXEC，exec 时关掉。只用 fcntl（async-signal-safe）。
+            // 不直接 close：std 用一个 CLOEXEC 管道把 exec 的错误报回父进程，关了它，exec 失败会被
+            // 当成成功。
+            for fd in 3..fd_end {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
 
             Ok(())
         });
