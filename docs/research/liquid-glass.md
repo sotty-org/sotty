@@ -152,11 +152,15 @@
   - 要做的话，作为一个独立任务归 kelp-render（kelp-b1），配合 §5 的 D 和 E 两组数字，以及"减少透明度"时退回不透明。
   - 设置项名字沿用 Ghostty 的 `background-opacity`，导入时就能直接对上。
 
-## 8. 待定
+## 8. 已定和待定
 
-1. 玻璃要不要用主题色染色（`NSGlassEffectView.tintColor` 或 toolbar 的 `backgroundTintColor`）？
-   - 【推断】HIG 倾向不染色（Toolbars："Reduce the use of toolbar backgrounds and tinted controls"）。
-   - 但 Kelp 的主题现在会给 tab 栏配色（`tab_active`、`chrome_background_inactive`）。不染色的话，这些主题键在 macOS 26+ 上就不起作用了。
-2. 透明背景做不做（§7）。
-3. 第 4 阶段要不要拆成 4a（tab 栏、侧栏、标题栏原生化，也就是玻璃）和 4b（多窗口），让玻璃早点出来。
-4. §5 的测量原型什么时候写：建议排在下一个安静窗口之前，由 kelp-b1 写。
+orchestrator（kelp-f6）2026-10-21 定，用户可以推翻：
+
+1. **玻璃不染主题色**，跟 HIG（Toolbars："Reduce the use of toolbar backgrounds and tinted controls"）。tab 栏和侧栏的主题键在 macOS 26+ 的原生 chrome 上不起作用，只管 14/15 的退路和第 4a 阶段之前的自绘 tab 栏，已经作为已知差异写进 `docs/design/kelp-render.md` §7.5。
+2. **第 4 阶段拆成 4a 和 4b**：4a 是 tab 栏、侧栏、标题栏原生化，也就是玻璃，先做；4b 是多窗口。见 `docs/design/macos-shell.md` §5。
+3. **测量原型**：等分屏的 equalize 修完后由 kelp-b1 写，放在 `experiments/`，用户在下一个安静窗口里运行（会弹窗口，自动测试里不跑）。
+
+还没定的：
+
+1. 透明背景做不做（§7），由 orchestrator 去问用户。
+2. （已定）窗口背景色：`NSWindow.backgroundColor` 一律用 `terminal.bg`，第 4a 阶段前后、26+ 和 14/15 都一样（orchestrator 定）。`docs/research/theming.md` §5 原来建议用 chrome 背景色，已标为被本文取代。

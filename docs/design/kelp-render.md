@@ -665,6 +665,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     "往 text 混"的 text 是明确写的 `ui.text`，没写就是 foreground。
   - 失焦时活动 tab 要认得出来：tab_active 和 chrome_background_inactive 的对比度至少 1.1。不够时调推导出来的那一方：优先调失焦底色（活动 tab 是主题的重点，而且常常已经是纯白、纯黑），先往远离活动 tab 的方向，到头不够再往另一边；失焦底色是主题写明的（或者怎么调都不够）才用同样的办法调活动 tab；两者都写明、调不开就记一条问题。失焦底色是推导色时一定能拉开：推到纯黑或纯白，和任何颜色的对比度都超过 4.5。Kelp Light 的中点 #f6f6f8 对白色活动 tab 只有约 1.08，会被拉到 1.1。
   - 对比度下限（WCAG）：text 对 chrome、tab_active 和失焦的 chrome ≥ 4.5，text_dim、accent、状态色对 chrome 和失焦的 chrome ≥ 3。推导出的颜色不够时调亮度，取刚好达标的最小调整：先往主题的方向（深色往白、浅色往黑），到头也不够（中灰背景，例如 #808080 上白字最多 3.9:1）再往另一边；两边都不够（text 要同时压在一深一浅两种背景上）就记一条 ThemeProblem。明确写的颜色不动，不够也只记问题。
+  - 已知差异：macOS 26+ 上第 4a 阶段改成原生 chrome（Liquid Glass）以后，玻璃不染主题色（orchestrator 定，跟 HIG，见 `docs/research/liquid-glass.md`）。`chrome_background`、`chrome_background_inactive`、`tab_active_background`、`tab_hover_background`、`border` 这些 tab 栏和侧栏的颜色在那里不起作用，只管 macOS 14/15 的退路和第 4a 阶段之前的自绘 tab 栏（Win/Linux 一直用）。终端的颜色（`terminal`）和分屏用到的 `separator`、`accent` 不受影响。
   - ThemeProblem 的 message 会原样显示给用户，用英文（小写开头的短句，不加句号），路径前缀由 app 加。
   - 明暗用 `kelp_core::Appearance`：`[meta] appearance`，没写时按背景亮度判断（`Appearance::from_background`），通过 `palette()` 交给内核应答 DSR 996。
 - 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。
