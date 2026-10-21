@@ -260,8 +260,10 @@ pub static COMMANDS: &[Command] = &[
         ),
     ),
     // Cmd+K 是 macOS 终端的惯例。其他平台的 Ctrl+K 是删到行尾，和复制粘贴一样加 Shift。
-    // 怎么清、alt 屏上什么时候把按键交还给程序，见 App::perform 和 handle_key。
-    after_separator(when(
+    // 怎么清、alt 屏上什么时候把按键交还给程序，见 App::perform 和 handle_key 的 key_command。
+    // 跟着自动重复：清屏重复做结果一样；不重复的话，其他平台在 alt 屏上按住 Ctrl+Shift+K，
+    // 重复的那些键会被吃掉，到不了程序。
+    after_separator(repeats(when(
         When::HasTab,
         cmd(
             A::ClearToStart,
@@ -271,7 +273,7 @@ pub static COMMANDS: &[Command] = &[
             &[ch("k", CMD)],
             &[ch("k", CTRL_SHIFT)],
         ),
-    )),
+    ))),
     repeats(when(
         When::HasTab,
         cmd(
@@ -878,7 +880,12 @@ mod tests {
             assert!(runs_on(action, false));
             assert!(!runs_on(action, true), "{action:?} must not repeat");
         }
-        for action in [Action::NextTab, Action::PrevTab, Action::ScrollPageUp] {
+        for action in [
+            Action::NextTab,
+            Action::PrevTab,
+            Action::ScrollPageUp,
+            Action::ClearToStart,
+        ] {
             assert!(runs_on(action, true), "{action:?} should repeat");
         }
     }

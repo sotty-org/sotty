@@ -1528,22 +1528,17 @@ impl App {
             self.redraw();
             return;
         }
-        match commands::dispatch(
+        let dispatch = commands::dispatch(
             Platform::current(),
             &event.logical_key,
             self.modifiers.state(),
             event.repeat,
             self,
-        ) {
-            // Ctrl+Shift+K（macOS 以外）：alt screen 上内核不清屏，按键照普通按键交给程序。
-            Dispatch::Run(Action::ClearToStart) => {
-                if clear_consumes_key(self.clear_to_start()) {
-                    return;
-                }
-            }
-            Dispatch::Run(action) => return self.perform(event_loop, action),
-            Dispatch::Swallow => return,
-            Dispatch::Unbound => {}
+        );
+        match key_command(Platform::current(), dispatch, || self.clear_to_start()) {
+            KeyCommand::Perform(action) => return self.perform(event_loop, action),
+            KeyCommand::Done => return,
+            KeyCommand::Encode => {}
         }
 
         let Some(id) = self.tabs.active() else { return };
@@ -3406,10 +3401,39 @@ fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuAction> {
     })
 }
 
-/// 按快捷键触发的 ⌘K 要不要吞掉这个键：alt screen 上内核不清屏（Ignored），键交还给程序；
-/// 清了（或者没有 pane）就吞掉。
-fn clear_consumes_key(outcome: Option<kelp_core::ClearOutcome>) -> bool {
-    outcome != Some(kelp_core::ClearOutcome::Ignored)
+/// 按键查过命令表以后怎么走（[`key_command`]）。
+#[derive(Debug, PartialEq, Eq)]
+enum KeyCommand {
+    /// 交给 `App::perform`。
+    Perform(Action),
+    /// 处理完了（或者吃掉），不交给程序。
+    Done,
+    /// 照普通按键交给内核编码。
+    Encode,
+}
+
+/// 按键路径上的命令分发。Clear to start 在这里直接做（`clear` 对活动 pane 清屏），不走
+/// perform：其他平台的 Ctrl+Shift+K 在 alt screen 上内核不清屏（Ignored），按键照普通按键
+/// 交给程序。macOS 上永远不交还（方案 A，见 perform 里 ClearToStart 的注释），⌘K 平时也
+/// 走不到这里，菜单的 key equivalent 先吃掉了。
+fn key_command(
+    platform: Platform,
+    dispatch: Dispatch,
+    clear: impl FnOnce() -> Option<kelp_core::ClearOutcome>,
+) -> KeyCommand {
+    match dispatch {
+        Dispatch::Run(Action::ClearToStart) => {
+            let outcome = clear();
+            if platform == Platform::Other && outcome == Some(kelp_core::ClearOutcome::Ignored) {
+                KeyCommand::Encode
+            } else {
+                KeyCommand::Done
+            }
+        }
+        Dispatch::Run(action) => KeyCommand::Perform(action),
+        Dispatch::Swallow => KeyCommand::Done,
+        Dispatch::Unbound => KeyCommand::Encode,
+    }
 }
 
 /// 这一帧画完以后屏上有没有闪烁的字（SGR 5），决定要不要为文字闪烁定时醒来。没有活动
@@ -4533,14 +4557,46 @@ mod tests {
         }
     }
 
-    /// Ctrl+Shift+K：alt screen 上没清（Ignored），键交还给程序；清了、或者没有 pane，吞掉。
+    /// 按键路径：Clear to start 当场清屏；只有其他平台、alt screen 上没清（Ignored）时把键
+    /// 交还给程序。macOS 上不交还，清了或者没有 pane 也不交还。别的命令不碰清屏。
     #[test]
-    fn clear_to_start_hands_the_key_back_only_when_ignored() {
-        use kelp_core::ClearOutcome;
-        assert!(!clear_consumes_key(Some(ClearOutcome::Ignored)));
-        assert!(clear_consumes_key(Some(ClearOutcome::Cleared)));
-        assert!(clear_consumes_key(Some(ClearOutcome::ClearedAtPrompt)));
-        assert!(clear_consumes_key(None));
+    fn clear_to_start_hands_the_key_back_only_off_mac_when_ignored() {
+        use kelp_core::ClearOutcome::{self, Cleared, ClearedAtPrompt, Ignored};
+        let run = |platform, outcome: Option<ClearOutcome>| {
+            let mut cleared = 0;
+            let route = key_command(platform, Dispatch::Run(Action::ClearToStart), || {
+                cleared += 1;
+                outcome
+            });
+            assert_eq!(cleared, 1, "{platform:?} {outcome:?} must clear once");
+            route
+        };
+        assert_eq!(run(Platform::Other, Some(Ignored)), KeyCommand::Encode);
+        for outcome in [Some(Cleared), Some(ClearedAtPrompt), None] {
+            assert_eq!(
+                run(Platform::Other, outcome),
+                KeyCommand::Done,
+                "{outcome:?}"
+            );
+        }
+        for outcome in [Some(Ignored), Some(Cleared), Some(ClearedAtPrompt), None] {
+            assert_eq!(run(Platform::Mac, outcome), KeyCommand::Done, "{outcome:?}");
+        }
+        let untouched = || -> Option<ClearOutcome> { panic!("only Clear to start clears") };
+        for platform in [Platform::Mac, Platform::Other] {
+            assert_eq!(
+                key_command(platform, Dispatch::Run(Action::Copy), untouched),
+                KeyCommand::Perform(Action::Copy)
+            );
+            assert_eq!(
+                key_command(platform, Dispatch::Swallow, untouched),
+                KeyCommand::Done
+            );
+            assert_eq!(
+                key_command(platform, Dispatch::Unbound, untouched),
+                KeyCommand::Encode
+            );
+        }
     }
 
     /// SGR 5：光标和文字共用一个醒来时间，取两个翻转时刻里较早的那个。光标的相位随输入

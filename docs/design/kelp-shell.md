@@ -766,7 +766,7 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 | Copy | Cmd+C | Ctrl+Shift+C | Edit | 否 |
 | Paste | Cmd+V | Ctrl+Shift+V | Edit | 否 |
 | Select all | Cmd+A | Ctrl+Shift+A | Edit | 否 |
-| Clear to start | Cmd+K | Ctrl+Shift+K | Edit（前面有分隔线） | 否 |
+| Clear to start | Cmd+K | Ctrl+Shift+K | Edit（前面有分隔线） | 是（重复清屏结果不变；不重复的话 alt 屏上按住时重复的键到不了程序） |
 | Scroll up / down one page | Shift+PageUp / PageDown | 同左 | View | 是 |
 | Scroll to top / bottom | Cmd+↑ / Cmd+↓ | 无 | View | 否 |
 | Increase / decrease / reset font size | Cmd+= / Cmd+- / Cmd+0 | 无 | View | 加减是，重置否 |
