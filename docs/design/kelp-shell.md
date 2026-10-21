@@ -1054,6 +1054,11 @@ pub enum Place {
   - 如果用户的 `.zshrc` 重设了 PATH，这些 shell 里找不到 `kelp` 命令。
 - **zkbd 的键盘定义找不到**：`/etc/zshrc` 在注入期间到 Kelp 的目录里找 zkbd 文件。用 zkbd 的用户可以关掉集成（`[shell] integration = false`）。
 - **oh-my-zsh 或 `DISABLE_AUTO_TITLE=true`**：标题由 oh-my-zsh 或用户自己设，Kelp 不设；目录和提示符标记照常。
+- **powerlevel10k**：Kelp 打开 p10k 自己的提示符标记（`docs/design/shell-integration.md` §5），有这几点限制：
+  - 显式写了 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=false` 也会被打开，和 p10k 在 kitty、Warp、VS Code 里一样。要关掉用 `[shell] integration = false`；
+  - 开了 `setopt allexport` 时，打开 p10k 标记的开关（`__p9k_force_term_shell_integration`）会被导出（加 `+x` 也没用），tab 里嵌套的 zsh、tmux 里的 p10k 会继承它，也发标记；
+  - 用户在 `.zshrc` 里自己设了这个开关，又 unset 了 `KELP_SHELL_INTEGRATION` 时，Kelp 会把用户设的值一起 unset 掉；
+  - 依赖 p10k 的两个内部变量名（`__p9k_force_term_shell_integration`、`_POWERLEVEL9K_TERM_SHELL_INTEGRATION`，按 p10k d05a1b00 / 1.20.18）。p10k 改名以后，要么退回到只有第一个提示符有标记，要么 Kelp 和 p10k 两边都发。
 - **用户的 `.zlogin` 往 `precmd_functions` 最前面插 hook**（比如把 direnv 的 hook 写在 `.zlogin` 里）：那个 hook 会把 Kelp 加的 PATH 还原掉，`kelp` 命令要用 `$KELP_BIN_DIR/kelp`。
 - **Kelp 退出后**：还活着的 shell 里，`KELP_BIN_DIR`、`KELP_SOCKET` 指向的东西已经删了，`kelp` 命令失效。
 - **用户的 `.zprofile` 里 `setopt NO_RCS`**：zsh 读完 `.zprofile` 就停，`$ZDOTDIR` 留在 Kelp 的目录（不导出，子进程拿不到），没有集成。
