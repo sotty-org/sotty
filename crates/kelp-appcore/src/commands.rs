@@ -762,7 +762,7 @@ mod tests {
         assert_eq!(&edit[..3], [Action::Copy, Action::Paste, Action::SelectAll]);
     }
 
-    /// Clear to start：Cmd+K / Ctrl+Shift+K，在 Edit 菜单里 Select all 后面，中间隔一条分隔线。
+    /// Clear to Start：Cmd+K / Ctrl+Shift+K，在 Edit 菜单里 Select All 后面，中间隔一条分隔线。
     #[test]
     fn clear_to_start_shortcuts_and_menu() {
         assert_eq!(
@@ -893,7 +893,7 @@ mod tests {
                 }
             }
         }
-        // 应用菜单：Settings…（Cmd+,）在前，Reload configuration（Cmd+Shift+,）在后。
+        // 应用菜单：Settings…（Cmd+,）在前，Reload Configuration（Cmd+Shift+,）在后。
         let app_items: Vec<_> = spec
             .app_items
             .iter()
@@ -919,7 +919,7 @@ mod tests {
             ..
         } = new_tab
         else {
-            panic!("New tab has no shortcut: {new_tab:?}");
+            panic!("New Tab has no shortcut: {new_tab:?}");
         };
         assert_eq!(
             (key.key.as_str(), key.command, key.shift),

@@ -64,36 +64,73 @@ mod tests {
     }
 }
 
-/// HIG 的 title-style（菜单项、按钮、标题、tab 栏上的短标签，见 AGENTS.md）：每个词首字母大写，
-/// 冠词、并列连词、四个字母以内的介词小写，除非是第一个或最后一个词。不对时返回原因。
+/// HIG 的 title-style（菜单项、按钮、标题、tab 栏上的短标签，见 AGENTS.md）。不对时返回原因。
 ///
-/// 小写词表只收 Kelp 文案里会出现的；"Up"、"Down" 在 "Scroll Up One Page" 里是副词，不算介词，
-/// 照样大写。数字（"Select Tab 1"）不管。
+/// 规则（HIG Menus、Writing）：
+/// - 每个词首字母大写；第一个和最后一个词总是大写；
+/// - 冠词、并列连词、四个字母以内的介词小写（[`MINOR`]）；
+/// - 既能当介词又能当副词的词（[`EITHER`]），作短语动词的一部分时大写（"Set Up"、"Log In"、
+///   "Scroll Up One Page"），作介词时小写（"Move Tabs to the Top"），这里两种都接受；
+/// - 以小写字母开头的专名（[`LOWERCASE_NAMES`]，比如 macOS）照原样写，写成别的大小写算错；
+/// - 带连字符的词每段分开检查（"Built-In"）；
+/// - 数字（"Select Tab 1"）不管；末尾的 "…" 和 "?" 不算词的一部分。
 pub fn title_style(title: &str) -> Result<(), String> {
-    const MINOR: &[&str] = &[
-        "a", "an", "the", "and", "but", "or", "nor", "for", "to", "of", "in", "on", "at", "by",
-        "as", "via",
-    ];
     if title.ends_with('!') {
         return Err(format!("{title:?} ends with an exclamation mark"));
     }
     let words: Vec<&str> = title.trim_end_matches(['…', '?']).split(' ').collect();
     let last = words.len() - 1;
     for (i, word) in words.iter().enumerate() {
-        let Some(first) = word.chars().next() else {
+        if word.is_empty() {
             return Err(format!("{title:?} has an empty word"));
-        };
-        if !first.is_alphabetic() {
+        }
+        if let Some(name) = LOWERCASE_NAMES
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(word))
+        {
+            if name != word {
+                return Err(format!("{title:?}: write {word:?} as {name:?}"));
+            }
             continue;
         }
-        let minor = MINOR.contains(&word.to_lowercase().as_str()) && i != 0 && i != last;
-        if minor != first.is_lowercase() {
-            let want = if minor { "lowercase" } else { "capitalized" };
-            return Err(format!("{title:?}: {word:?} should be {want}"));
+        let edge = i == 0 || i == last;
+        for part in word.split('-') {
+            let Some(first) = part.chars().next() else {
+                return Err(format!("{title:?}: {word:?} has an empty part"));
+            };
+            if !first.is_alphabetic() {
+                continue;
+            }
+            let lower = part.to_lowercase();
+            let ok = if edge {
+                first.is_uppercase()
+            } else if MINOR.contains(&lower.as_str()) {
+                first.is_lowercase()
+            } else if EITHER.contains(&lower.as_str()) {
+                true
+            } else {
+                first.is_uppercase()
+            };
+            if !ok {
+                return Err(format!("{title:?}: {part:?} has the wrong case"));
+            }
         }
     }
     Ok(())
 }
+
+/// 不在开头结尾时小写：冠词、并列连词、只能当介词的短介词（四个字母以内）。HIG 把 "from"、
+/// "with"、"into"、"onto"、"upon" 也算在小写的介词里。
+const MINOR: &[&str] = &[
+    "a", "an", "the", "and", "but", "or", "nor", "for", "so", "yet", "as", "at", "by", "of", "to",
+    "via", "per", "from", "with", "into", "onto", "upon",
+];
+
+/// 既能当介词又能当副词：作短语动词的一部分时大写，作介词时小写，两种都接受。
+const EITHER: &[&str] = &["in", "on", "up", "down", "out", "off", "over"];
+
+/// 以小写字母开头的专名，照原样写。
+const LOWERCASE_NAMES: &[&str] = &["macOS", "iCloud", "iTerm2", "zsh", "bash", "fish"];
 
 #[test]
 fn title_style_follows_the_hig_rules() {
@@ -107,6 +144,12 @@ fn title_style_follows_the_hig_rules() {
         "Clear to Start",
         "Bring All to Front",
         "Paste",
+        "Import from iTerm2",
+        "Open in macOS",
+        "Log In",
+        "Sign in with Passkey",
+        "Built-In Themes",
+        "Scroll to Top",
     ] {
         assert_eq!(title_style(ok), Ok(()), "{ok}");
     }
@@ -117,6 +160,10 @@ fn title_style_follows_the_hig_rules() {
         "Done!",
         // 最后一个词总是大写，小词也一样
         "Something to",
+        "Import From iTerm2",
+        "Copy With Formatting",
+        "Built-in Themes",
+        "Macos Settings",
     ] {
         assert!(title_style(bad).is_err(), "{bad}");
     }

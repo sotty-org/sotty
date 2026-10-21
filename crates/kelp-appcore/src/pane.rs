@@ -516,7 +516,7 @@ impl Pane {
         self.refresh_title();
     }
 
-    /// 用户给 tab 起名字（Rename tab）；`None` 或者清理后为空，就恢复程序设的标题，程序也没
+    /// 用户给 tab 起名字（Rename Tab）；`None` 或者清理后为空，就恢复程序设的标题，程序也没
     /// 设过就用后备标题。
     pub fn set_custom_title(&mut self, name: Option<&str>) {
         self.custom_title = name
@@ -589,7 +589,7 @@ impl Pane {
     }
 
     /// 显示哪个标题，按优先级：
-    /// 1. 用户起的名字（Rename tab）；
+    /// 1. 用户起的名字（Rename Tab）；
     /// 2. 程序用 OSC 0/2 设的标题；
     /// 3. 前台不是 shell 时，前台程序的名字（vim、cargo、ssh）；
     /// 4. 前台是 shell 时，工作目录的最后一段，家目录显示 `~`；
@@ -2439,7 +2439,7 @@ mod tests {
         assert_eq!(run.pane.tab_status(wake), None, "idle after the window");
     }
 
-    /// Rename tab：自定义标题优先显示；程序再改标题只记下来；清掉自定义标题就恢复程序的。
+    /// Rename Tab：自定义标题优先显示；程序再改标题只记下来；清掉自定义标题就恢复程序的。
     #[test]
     fn a_custom_title_wins_over_program_titles_until_cleared() {
         let mut run = spawn("sleep 1");

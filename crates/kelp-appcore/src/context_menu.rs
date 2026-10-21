@@ -1,7 +1,7 @@
 //! 右键菜单的内容：tab 上的、tab 栏空白处的和终端区域的（`docs/design/kelp-shell.md` §10.6）。
 //!
 //! 和命令表分开：这里的命令作用在被点的那个 tab、被点的那个链接上，不是活动 tab，所以不进
-//! 菜单栏、也没有自己的快捷键。和菜单栏行为完全一样的几项（New tab、Copy、Paste、Select all）
+//! 菜单栏、也没有自己的快捷键。和菜单栏行为完全一样的几项（New Tab、Copy、Paste、Select All）
 //! 显示命令表里的快捷键。
 
 use crate::chrome::TabPlacement;
@@ -15,7 +15,7 @@ pub enum Item {
     RenameTab,
     CloseTab,
     CloseOtherTabs,
-    /// Close tabs to the right；竖排时叫 Close tabs below。
+    /// Close Tabs to the Right；竖排时叫 Close Tabs Below。
     CloseTabsAfter,
     Copy,
     Paste,
@@ -279,7 +279,7 @@ mod tests {
             shortcut(tab_menu(TabPlacement::Top), 0).as_deref(),
             Some("t")
         );
-        // Close tab 关的是被点的 tab，不一定是 Cmd+W 关的活动 tab。
+        // Close Tab 关的是被点的 tab，不一定是 Cmd+W 关的活动 tab。
         assert_eq!(shortcut(tab_menu(TabPlacement::Top), 4), None);
         assert_eq!(shortcut(grid_menu(false), 0).as_deref(), Some("c"));
         assert_eq!(shortcut(grid_menu(false), 2).as_deref(), Some("a"));

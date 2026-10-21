@@ -253,7 +253,7 @@ pub struct Session {
     theme_problems: Vec<String>,
     /// 已经提示过缺 Nerd Font。只在用户换了字体族或回退列表之后才会再提示（改字号不算）。
     nerd_font_noted: bool,
-    /// 监视配置和主题文件；起不来时为 None，只能用菜单的 Reload configuration。
+    /// 监视配置和主题文件；起不来时为 None，只能用菜单的 Reload Configuration。
     config_watch: Option<(reload::Targets, reload::Watcher)>,
     /// 文件变化的去抖，到点后在 about_to_wait 里重读。
     reload_debounce: reload::Debounce,
@@ -316,7 +316,7 @@ pub struct Session {
     #[cfg(unix)]
     bin_dir: Option<bin_dir::BinDir>,
     tokens: Tokens,
-    /// 运行时的字号（pt），Cmd+=/- 调的是它；Reset font size 回到 `config.font.size`。
+    /// 运行时的字号（pt），Cmd+=/- 调的是它；Reset Font Size 回到 `config.font.size`。
     font_size: f32,
     /// Dock 图标：哪些 tab 跳过了，以及现在显示的角标（变了才设）。
     #[cfg(target_os = "macos")]
@@ -430,7 +430,7 @@ impl Session {
         self.open_tab_in(None, None);
     }
 
-    /// 打开新 tab：`after` 给了就插在它右边（Duplicate tab、tab 右键的 New tab），否则插在
+    /// 打开新 tab：`after` 给了就插在它右边（Duplicate Tab、tab 右键的 New Tab），否则插在
     /// 活动 tab 右边。`cwd` 是新 shell 的工作目录；没给就按 [`new_tab_cwd`] 从 `after`（没有
     /// 就是活动 tab）取，第一个 tab 用主目录。总是显式给 shell 一个目录：从 Finder 启动时
     /// Kelp 自己的工作目录是 /，不能继承。
@@ -522,7 +522,7 @@ impl Session {
         Some(outcome)
     }
 
-    /// Rename tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
+    /// Rename Tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
     fn rename_tab(&mut self, id: TabId, name: Option<&str>) {
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.set_custom_title(name);
@@ -531,7 +531,7 @@ impl Session {
         self.redraw();
     }
 
-    /// Close other tabs / Close tabs to the right（below）：要关的 tab 里有任务在跑时合成
+    /// Close Other Tabs / Close Tabs to the Right（below）：要关的 tab 里有任务在跑时合成
     /// 一次确认（不逐个问），确认了再逐个关。`ids` 来自 TabList::others / after。
     fn close_tabs(&mut self, ids: Vec<TabId>, kind: crate::closing::CloseMany) {
         let busy = ids
@@ -1054,7 +1054,7 @@ impl Session {
     }
 
     /// 重读配置，只重建变了的部分（kelp-shell.md §9.2）。文件整份不可用时保留旧配置。
-    /// `manual` 是菜单的 Reload configuration：有问题时总要提示一次，让用户知道重载做了。
+    /// `manual` 是菜单的 Reload Configuration：有问题时总要提示一次，让用户知道重载做了。
     fn reload_config(&mut self, manual: bool) {
         let Some(path) = config::default_path() else {
             return;
@@ -2550,7 +2550,7 @@ impl Session {
         self.tab_context_menu(pos) || self.bar_context_menu(pos)
     }
 
-    /// 在终端区域右键：弹 Copy / Paste / Select all，指针下有链接时加上链接的两项。
+    /// 在终端区域右键：弹 Copy / Paste / Select All，指针下有链接时加上链接的两项。
     fn grid_context_menu(&mut self, pos: (f64, f64), has_selection: bool) -> bool {
         let Some(tab) = self.tabs.active() else {
             return false;
@@ -2653,7 +2653,7 @@ impl Session {
         }
     }
 
-    /// Rename tab…：挂一个带输入框的 sheet，预填现在显示的标题。点了 Rename 由
+    /// Rename Tab…：挂一个带输入框的 sheet，预填现在显示的标题。点了 Rename 由
     /// [`Session::answered`] 改名。
     fn ask_rename(&mut self, tab: TabId) {
         let Some(pane) = self.panes.get(&tab) else {
@@ -3805,7 +3805,7 @@ const NERD_FONT_MISSING: &str =
 const FONT_SIZE_STEP: f32 = 1.0;
 
 /// 在 `tabs` 里给新 tab 占位，返回新 tab 和取工作目录的来源 tab。`after` 是 tab 右键菜单里
-/// 被点的 tab（New tab、Duplicate tab）：插在它右边，目录也从它取，不是活动 tab。⌘T 没有
+/// 被点的 tab（New Tab、Duplicate Tab）：插在它右边，目录也从它取，不是活动 tab。⌘T 没有
 /// `after`：插在活动 tab 右边，从开之前的活动 tab 取。第一个 tab 没有来源。
 fn place_new_tab(tabs: &mut TabList, after: Option<TabId>) -> (TabId, Option<TabId>) {
     let source = after.or(tabs.active());
@@ -3816,7 +3816,7 @@ fn place_new_tab(tabs: &mut TabList, after: Option<TabId>) -> (TabId, Option<Tab
     (id, source)
 }
 
-/// tab 右键菜单的一项要做的事。都作用在被点的 tab 上，不是活动 tab。New tab 和 Duplicate
+/// tab 右键菜单的一项要做的事。都作用在被点的 tab 上，不是活动 tab。New Tab 和 Duplicate
 /// tab 现在做的事一样（kelp-shell.md §10.6）：在被点的 tab 右边开新 tab，目录从它取。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TabMenuAction {
@@ -3824,7 +3824,7 @@ enum TabMenuAction {
     Rename(TabId),
     Close(TabId),
     CloseOthers(TabId),
-    /// Close tabs to the right（竖排时 below）。
+    /// Close Tabs to the Right（竖排时 below）。
     CloseAfter(TabId),
 }
 
@@ -3859,7 +3859,7 @@ enum KeyCommand {
     Encode,
 }
 
-/// 按键路径上的命令分发。Clear to start 在这里直接做（`clear` 对活动 pane 清屏），不走
+/// 按键路径上的命令分发。Clear to Start 在这里直接做（`clear` 对活动 pane 清屏），不走
 /// perform：其他平台的 Ctrl+Shift+K 在 alt screen 上内核不清屏（Ignored），按键照普通按键
 /// 交给程序。macOS 上永远不交还（方案 A，见 perform 里 ClearToStart 的注释），⌘K 平时也
 /// 走不到这里，菜单的 key equivalent 先吃掉了。
@@ -3901,7 +3901,7 @@ fn blink_wake(
     cursor.into_iter().chain(text).min()
 }
 
-/// 新 tab（⌘T、New tab、Duplicate tab）的工作目录：来源 tab 的工作目录
+/// 新 tab（⌘T、New Tab、Duplicate Tab）的工作目录：来源 tab 的工作目录
 /// （[`Pane::working_dir`]），没有来源（第一个 tab）或者都读不到时用主目录。主目录也不在时
 /// 是 None（继承 Kelp 进程的）。
 fn new_tab_cwd(
@@ -4992,7 +4992,7 @@ mod tests {
         };
         let (mut tabs, [a, b, c]) = three();
         assert_eq!(tabs.active(), Some(a));
-        // 在非活动的 B 上右键选 New tab 或 Duplicate tab：插在 B 右边，从 B 取，不是活动的 A。
+        // 在非活动的 B 上右键选 New Tab 或 Duplicate Tab：插在 B 右边，从 B 取，不是活动的 A。
         for item in [Item::NewTab, Item::DuplicateTab] {
             let Some(TabMenuAction::OpenAfter(after)) = tab_menu_action(item, b) else {
                 panic!("{item:?} does not open a tab");
@@ -5045,7 +5045,7 @@ mod tests {
         }
     }
 
-    /// 按键路径：Clear to start 当场清屏；只有其他平台、alt screen 上没清（Ignored）时把键
+    /// 按键路径：Clear to Start 当场清屏；只有其他平台、alt screen 上没清（Ignored）时把键
     /// 交还给程序。macOS 上不交还，清了或者没有 pane 也不交还。别的命令不碰清屏。
     #[test]
     fn clear_to_start_hands_the_key_back_only_off_mac_when_ignored() {
@@ -5070,7 +5070,7 @@ mod tests {
         for outcome in [Some(Ignored), Some(Cleared), Some(ClearedAtPrompt), None] {
             assert_eq!(run(Platform::Mac, outcome), KeyCommand::Done, "{outcome:?}");
         }
-        let untouched = || -> Option<ClearOutcome> { panic!("only Clear to start clears") };
+        let untouched = || -> Option<ClearOutcome> { panic!("only Clear to Start clears") };
         for platform in [Platform::Mac, Platform::Other] {
             assert_eq!(
                 key_command(platform, Dispatch::Run(Action::Copy), untouched),
@@ -5570,7 +5570,7 @@ mod tests {
         let clip = clipboard();
         let mut app = session(&clip, Arc::new(NoWake));
         let tab = open_fake_tab(&mut app, "exec sleep 30", None).tab;
-        // 在链接上右键弹了菜单，选了 Copy link，紧跟着 ⌘V。
+        // 在链接上右键弹了菜单，选了 Copy Link，紧跟着 ⌘V。
         app.context_target = Some(ContextTarget::Grid {
             tab,
             link: Some("https://example.com/a".into()),
