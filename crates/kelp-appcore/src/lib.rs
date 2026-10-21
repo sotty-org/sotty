@@ -12,7 +12,9 @@ pub mod bin_dir;
 pub mod blink;
 pub mod chrome;
 pub mod closing;
+pub mod commands;
 pub mod config;
+pub mod context_menu;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake_core;
 pub mod frame;

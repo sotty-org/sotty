@@ -5,7 +5,8 @@
 //! 启用条件、分发顺序见 `docs/design/kelp-shell.md` §10。
 
 use kelp_core::{Key, Modifiers, NamedKey};
-use kelp_platform::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec};
+
+use crate::spec::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {

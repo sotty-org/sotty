@@ -4,10 +4,9 @@
 //! 菜单栏、也没有自己的快捷键。和菜单栏行为完全一样的几项（New tab、Copy、Paste、Select all）
 //! 显示命令表里的快捷键。
 
-use kelp_platform::{CommandId, MenuItemSpec};
-
 use crate::chrome::TabPlacement;
 use crate::commands::{self, Action};
+use crate::spec::{CommandId, MenuItemSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
