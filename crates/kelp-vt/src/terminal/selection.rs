@@ -13,9 +13,9 @@ type Point = (u64, u16);
 pub(crate) struct Selection {
     pub(super) anchor: Point,
     pub(super) head: Point,
-    kind: SelectionKind,
+    pub(super) kind: SelectionKind,
     /// 建立选区时是不是在 alt screen：切屏后选区作废。
-    alt: bool,
+    pub(super) alt: bool,
 }
 
 /// 选词时当作分隔符的字符（另外空白也是）。

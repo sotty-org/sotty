@@ -180,7 +180,6 @@ fn random_reflow_scrolled_matches_libghostty() {
 
 /// 选区两端跟着内容走。Block 选区在列数变了时清掉（差异清单 block-selection-cleared-on-cols）。
 #[test]
-#[ignore = "kelp resize 时清掉选区，第 6 步第 3 个提交改"]
 fn random_reflow_selection_matches_libghostty() {
     random(0x5e1e, Extra::ScrollAndSelect);
 }

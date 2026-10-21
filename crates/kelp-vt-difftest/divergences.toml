@@ -299,3 +299,13 @@ kelp = "own"
 reason = "没有 scrollback 时 ED 2 清掉的内容就该没了。kelp 把推出去的行当作立刻删掉（hidden），history 一直是 0，之后的 resize 也不会把它们带回来。只在主屏 scrollback 设成 0、又用了 shell 集成的时候会碰到。reflow.rs 随机差分的上限 0 档遇到这种情况就停止这个用例"
 status = "decided"
 found_by = "reflow.rs random_reflow_matches_libghostty（上限 0 档）"
+
+[[divergence]]
+id = "block-selection-cleared-on-cols"
+sequence = "建好矩形选区（Block）后改变列数的 resize"
+ghostty = "选区的两个 pin 照常跟着内容走，矩形选区保留。reflow 之后两端落在不同的折行位置上，矩形框住的是另一块内容（Screen.zig:58，PageList resize）"
+alacritty = "未比较"
+kelp = "own"
+reason = "reflow 之后的矩形不再对应用户选的那块文字，复制出来的内容没有意义，所以列数一变就清掉。只改行数时不 reflow，和 libghostty 一样保留。清掉之前两端照样作为跟踪点参加这次 resize，变矮时去掉的空行数和 libghostty 相同（kelp-vt-reflow.md §4.4）"
+status = "decided"
+found_by = "viewport.rs block_selection_cleared_when_cols_change；reflow.rs random_reflow_selection_matches_libghostty"

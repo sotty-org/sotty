@@ -88,7 +88,7 @@
 
 ## 2. kelp 现状（第 4 步之后）
 
-- 【事实】`Terminal::resize`（`terminal/mod.rs`）：主屏在 DECAWM 开时 reflow，alt screen 和 DECAWM 关时截断。光标、保存的光标、图片锚点作为跟踪点交给 `PageList::resize` 换算；光标落到活动区外放到 (0,0)，再按 pending wrap 的规则处理。第 6 步起视口跟着内容走（§4.5）；选区还是清掉（第 6 步第 3 个提交改）。
+- 【事实】`Terminal::resize`（`terminal/mod.rs`）：主屏在 DECAWM 开时 reflow，alt screen 和 DECAWM 关时截断。光标、保存的光标、图片锚点作为跟踪点交给 `PageList::resize` 换算；光标落到活动区外放到 (0,0)，再按 pending wrap 的规则处理。第 6 步起视口和选区都跟着内容走（§4.5、§4.4），矩形选区在列数变了时清掉。
 - 【事实】`PageList::resize`（`storage/pagelist.rs`）：只改行数时原地改最后一页（第 2 步）；改列数并 reflow 时走 `pagelist/reflow.rs` 的写入器（逐页取出源页，写完就释放）；截断时重建，列少了清掉被切开的宽字符，列多了把原来最后一列的 spacer head 改成窄格、去掉软换行和续行标记（`resize-noreflow-grow-clears-wrap`）。最后 `prune()`。
 - 【事实】行标记新增 `WRAP_CONT`（续行），规则照 §1.3。写入、IL/DL/SU/SD/RI、ECH/DCH/EL 都按 libghostty 维护它。
 - 【事实】第 4 步顺带修的老问题（和 reflow 无关，随机差分发现）：1049 在已经处于目标屏时也保存、恢复光标，进 alt 时先清屏再拷光标（T:4917-4963）；ED2 的提示符判断跟 libghostty（semantic_prompt 不是 none 的最后一行）；spacer head 和清掉的半个宽字符用当前背景色；ECH 和 DCH 处理折行宽字符的 spacer head（splitCellBoundary）；换行进提示符续行时整个替换提示符标记。
@@ -181,8 +181,8 @@ libghostty 的做法：
 - 【已核对】不 reflow 时（alt screen、DECAWM 关），列数变少就把 pin 的列夹到最后一列（PL:2837-2839）。
 - 【已核对】pin 所在的行被修剪掉时，pin 挪到新的第一行开头（§1.2）。kelp 的 `selection_bounds` 已经这样夹。
 
-kelp 的做法：
-- 选区的 `anchor`、`head` 作为跟踪点交给 `PageList::resize`。只交给选区所在的屏（`sel.alt`）。reflow 后写回；不 reflow 时把列夹到 `cols - 1`。
+kelp 的做法（已实现）：
+- 选区的 `anchor`、`head` 作为跟踪点交给 `PageList::resize`，已修剪的端点先夹到最早一行的行首。只交给选区所在的屏（`sel.alt`）。reflow 后写回；不 reflow 时把列夹到 `cols - 1`。
 - 矩形选区（`SelectionKind::Block`）在列数变了时清掉，只改行数时保留（§7 决定 4）。libghostty 保留矩形选区的两个 pin，所以登记差异 `block-selection-cleared-on-cols`。
 - 选词、选行的选区照样只记两个端点，扩展在读的时候做（现在就是这样），不用改。
 - 拖选到一半时 resize：下一次 `SelectOp::Update` 用新的视口坐标，`anchor` 已经换算过，不用特殊处理。

@@ -275,7 +275,6 @@ fn pin_left_behind_after_returning_to_bottom() {
 
 /// 选区两端跟着内容走：在内容里、在行尾以后的空白区、跨软换行。
 #[test]
-#[ignore = "kelp resize 时清掉选区，第 6 步第 3 个提交改"]
 fn selection_follows_content_through_resize() {
     use SelectionKind::{Block, Char, Line};
     check(&[
@@ -330,7 +329,6 @@ fn selection_follows_content_through_resize() {
 /// Block 选区在列数变了时清掉（差异清单 block-selection-cleared-on-cols）：libghostty 保留两个 pin，
 /// reflow 后的矩形会选到乱的区域。
 #[test]
-#[ignore = "第 6 步第 3 个提交实现"]
 fn block_selection_cleared_when_cols_change() {
     let mut k = Kelp::new(COLS, ROWS, 1 << 20);
     k.feed(content().as_bytes());

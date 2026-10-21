@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use kelp_core::{
     ClearOutcome, ClipboardKind, CursorShape, GridSize, HitInfo, Identity, KeyEvent, Modes,
-    MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, SelectOp, TermConfig,
-    TermEvent, TerminalCore, ViewPoint, ViewportScroll,
+    MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, SelectOp, SelectionKind,
+    TermConfig, TermEvent, TerminalCore, ViewPoint, ViewportScroll,
 };
 
 use crate::modes::{Mode, ModeSet};
@@ -498,6 +498,17 @@ impl TerminalCore for Terminal {
             if !alt {
                 tracked.push(screen.viewport_pin());
             }
+            // 选区两端也跟着内容走（libghostty 的选区就是两个跟踪点）。已修剪的端点先夹到最早一行的行首，
+            // 和画选区时一样。
+            let sel_at = tracked.len();
+            let sel = st.selection.filter(|s| s.alt == alt);
+            if let Some(s) = sel {
+                let first = screen.pages.first_stable();
+                let clamp = |p: (u64, u16)| if p.0 < first { (first, 0) } else { p };
+                for (row, col) in [clamp(s.anchor), clamp(s.head)] {
+                    tracked.push(Tracked { row, col });
+                }
+            }
             let pin = (!alt).then_some(pin_at);
             let (_, pin_active) =
                 screen
@@ -514,6 +525,17 @@ impl TerminalCore for Terminal {
                 // pin 落进了活动区（resize 中途或结束时）：回到底部（PL:1329-1334）。
                 if st.viewport == Viewport::Pin && (pin_active || pin.row >= top) {
                     st.viewport = Viewport::Active;
+                }
+            }
+            if let (Some(sel), Some(s)) = (&mut st.selection, sel) {
+                // 不 reflow 时列不变，夹到最后一列。
+                let end = |t: Tracked| (t.row, t.col.min(cols - 1));
+                sel.anchor = end(tracked[sel_at]);
+                sel.head = end(tracked[sel_at + 1]);
+                // Block 选区在列数变了时清掉：reflow 之后矩形框住的是另一块内容
+                // （差异清单 block-selection-cleared-on-cols）。
+                if s.kind == SelectionKind::Block && cols != st.cols {
+                    st.selection = None;
                 }
             }
             // 落到活动区以外（推进了 scrollback）的放到 (0,0)。之后如果有 pending wrap、而光标已经不在
@@ -564,7 +586,6 @@ impl TerminalCore for Terminal {
         for (i, t) in st.tabs.iter_mut().enumerate().skip(old_cols) {
             *t = i % 8 == 0;
         }
-        st.selection = None;
         st.full_damage = true;
         st.events.push(TermEvent::Damage);
     }
