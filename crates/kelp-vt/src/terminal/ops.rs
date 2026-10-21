@@ -185,7 +185,13 @@ impl State {
                             let pn = unicode::props(n);
                             (pn.width() as usize, clusters && joins_single(c, pn))
                         };
-                        if nw == 0 || joins || (nw == 2 && x == cols - 1) {
+                        // DECAWM 关、停在最后一列而那一格有字时，下一个码点的前一格是那一格，不是刚写的
+                        // 字（见 `extend_cluster`），交给它判断。
+                        let edge = x == cols - 1
+                            && clusters
+                            && !autowrap
+                            && r.cells[x].codepoint().is_some();
+                        if nw == 0 || joins || (nw == 2 && x == cols - 1) || edge {
                             break Some(n);
                         }
                         (c, w) = (n, nw);
