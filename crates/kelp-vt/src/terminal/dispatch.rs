@@ -302,13 +302,15 @@ impl State {
     }
 
     fn set_cursor_style(&mut self, n: u16) {
+        // 0 回到默认形状（用户配置），闪烁照旧。
         let (shape, blink) = match n {
-            0 | 1 => (CursorShape::Block, true),
-            2 => (CursorShape::Block, false),
-            3 => (CursorShape::Underline, true),
-            4 => (CursorShape::Underline, false),
-            5 => (CursorShape::Bar, true),
-            6 => (CursorShape::Bar, false),
+            0 => (None, true),
+            1 => (Some(CursorShape::Block), true),
+            2 => (Some(CursorShape::Block), false),
+            3 => (Some(CursorShape::Underline), true),
+            4 => (Some(CursorShape::Underline), false),
+            5 => (Some(CursorShape::Bar), true),
+            6 => (Some(CursorShape::Bar), false),
             _ => return,
         };
         self.cursor_shape = shape;
@@ -504,7 +506,7 @@ impl State {
         screen.pen_changed();
         screen.charsets = Default::default();
         screen.saved = None;
-        self.cursor_shape = CursorShape::Block;
+        self.cursor_shape = None;
         self.cursor_blink = false;
         // xterm 的软重置也恢复 256 色调色板（libghostty 同样），OSC 10/11/12 的颜色不动。
         if self.palette.indexed != self.default_palette.indexed {
@@ -526,7 +528,7 @@ impl State {
         self.palette = self.default_palette.clone();
         self.title.clear();
         self.icon_title.clear();
-        self.cursor_shape = CursorShape::Block;
+        self.cursor_shape = None;
         self.cursor_blink = false;
         self.sync_since = None;
         self.viewport_offset = 0;

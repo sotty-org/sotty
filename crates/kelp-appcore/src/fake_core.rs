@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kelp_core::{
-    ClearOutcome, ClipboardKind, GridSize, HitInfo, KeyEvent, Modes, MouseEvent, Palette,
-    ProgramStatus, RenderSnapshot, SelectOp, TermEvent, TerminalCore, ViewPoint, ViewportScroll,
+    ClearOutcome, ClipboardKind, CursorShape, GridSize, HitInfo, KeyEvent, Modes, MouseEvent,
+    Palette, ProgramStatus, RenderSnapshot, SelectOp, TermEvent, TerminalCore, ViewPoint,
+    ViewportScroll,
 };
 
 /// app 对内核的一次调用（只记测试关心的几种）。
@@ -120,6 +121,8 @@ impl TerminalCore for FakeCore {
     fn set_palette(&mut self, _palette: &Palette) {
         self.replies.extend_from_slice(b"palette-set\n");
     }
+
+    fn set_default_cursor_shape(&mut self, _shape: CursorShape) {}
 
     fn clear_to_start(&mut self) -> ClearOutcome {
         self.clear.lock().unwrap().unwrap_or(ClearOutcome::Ignored)

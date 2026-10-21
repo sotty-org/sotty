@@ -258,7 +258,7 @@ impl Terminal {
                 row: visible_row.min(u16::MAX as usize) as u16,
                 col: c.x,
             },
-            shape: st.cursor_shape,
+            shape: st.cursor_shape.unwrap_or(st.default_cursor_shape),
             blinking: st.cursor_blink,
             visible: st.modes.get(Mode::CursorVisible) && visible_row < st.rows as usize,
             wide,
