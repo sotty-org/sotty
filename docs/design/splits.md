@@ -15,8 +15,9 @@
 
 - **失焦变暗**（默认值由用户按对比图定："0.7 可以的，浅色主题也是变暗"）：
   - 设置项 `window.unfocused_split_opacity`，默认 0.7，范围 0.15–1.0，1 表示不变暗。
-  - 设置项 `window.unfocused_split_fill`：变暗层的颜色，可选，默认 `"#000000"`。取值是 `"#rrggbb"` 或 `"background"`；`"background"` 跟当前主题的背景色，自动明暗切换时也跟着变。深色、浅色主题都一样，叠加强度是 1 − opacity。
-  - 和 Ghostty 的差异：Ghostty 的 `unfocused-split-fill` 默认是背景色，浅色主题上没有焦点的 pane 只会变淡；Kelp 默认黑色，浅色主题上也是变暗。
+  - 设置项 `window.unfocused_split_fill`：变暗层的颜色，可选，默认 `"#000000"`。取值是 `"#rrggbb"` 或 `"background"`；`"background"` 跟当前主题的背景色（`theme.terminal.bg`），自动明暗切换时也跟着变。深色、浅色主题都一样，叠加强度是 1 − opacity。
+  - 所有失焦 pane 用同一种颜色：程序用 OSC 11 改过背景的 pane，也往主题背景压，不跟它自己的背景走。理由：多个 pane 时清屏已经用主题背景，这里跟着统一；程序改过背景的 pane 往主题背景压，照样看得出变暗；每个 pane 一种颜色要改接口，换来的差别很少有人注意到。
+  - 和 Ghostty 的差异：Ghostty 的 `unfocused-split-fill` 默认是背景色，浅色主题上没有焦点的 pane 只会变淡；Kelp 默认黑色，浅色主题上也是变暗。【事实】Ghostty 没设这一项时取配置里的 `background`，不跟 pane 用 OSC 11 改过的背景走，和 Kelp 的 `"background"` 一样（`src/config/Config.zig` 的 `unfocused-split-fill`，macOS 的 `Ghostty.Config.swift` 的 `unfocusedSplitFill`，commit 765ea37）。
   - 只有一个 pane 时不变暗。
 - **缩放字号**：v1 不支持单个 pane 缩放字号，⌘+ / ⌘- 照旧作用于整个窗口。原因是字形缓存是整个渲染器一份。
 - **新 pane 的工作目录**：和新 tab 一样，走 `new_tab_cwd`（`app.rs:3817`），从活动 pane 推断，推断不出就用家目录。
@@ -198,6 +199,7 @@ pub struct Divider {
 - 实现在 `crates/kelp-appcore/src/pane_tree.rs` 和 `split_chrome.rs`。
 - **chrome 的 `UiList` 生成**（`split_chrome::build`）：
   - 输入：`Layout`、焦点 pane、`unfocused_split_fill`、`unfocused_split_opacity`、主题的 UI 颜色；
+  - `unfocused_split_fill` 是一个 `Rgb`，所有失焦 pane 共用。设置是 `"background"` 时由 app 每帧用 `theme.terminal.bg` 解析成颜色再传进来，主题切换后自然跟上；
   - 输出：分隔线、变暗层和焦点框；
   - 只有一个 pane（或者放大）时输出为空。
 - **布局怎么交给渲染器**：不加新的渲染接口。app 每帧这样画：
