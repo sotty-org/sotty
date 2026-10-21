@@ -393,12 +393,13 @@ mod tests {
         assert_eq!((rep.pixelsWide(), rep.pixelsHigh()), (3, 2));
     }
 
-    /// 基准（paste-image.md §12 的【待测】）：剪贴板里只有 TIFF 时，`read_png`（读出来、转成
-    /// PNG、拷进 Rust）要多久。用私有的剪贴板，不碰用户的。8000×8000 是 TIFF 字节数上限
-    /// （[`MAX_TIFF_BYTES`]）以内最接近像素上限的方图；3024×1964 和 §5 实测的截图一样大，
-    /// 用来对照。内容：噪声（最难压缩，转完超过 [`MAX_IMAGE_BYTES`]，会报 TooLarge，但转换
-    /// 已经做完了）、每个分量只取 0 或 255 的噪声（压缩后应该在上限以内）、渐变（好压缩）。
-    /// 进程里同时有几份 256 MB 的数据，峰值内存在 1 GB 以上。
+    /// 基准（paste-image.md §12，结果也记在那里）：剪贴板里只有 TIFF 时，`read_png`（读出来、
+    /// 转成 PNG、拷进 Rust）要多久。用私有的剪贴板，不碰用户的。8000×8000 是 TIFF 字节数上限
+    /// （[`MAX_TIFF_BYTES`]）以内最接近像素上限的方图；3024×1964 和 §5 的合成截图一样大，
+    /// 用来对照。内容：噪声（最难压缩）、每个分量只取 0 或 255 的噪声、渐变（好压缩）。
+    /// 2026-10-21 实测，8000×8000 的两种噪声转完都超过 [`MAX_IMAGE_BYTES`]（222 MB、68.8 MB），
+    /// 报 TooLarge，但转换已经做完了，耗时照样算。
+    /// 进程里同时有几份 256 MB 的数据，实测峰值内存 1.75 GB。
     /// 跑法：`cargo test --release -p kelp-platform --lib bench_tiff -- --ignored --nocapture`
     #[test]
     #[ignore = "benchmark"]
