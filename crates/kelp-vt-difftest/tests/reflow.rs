@@ -5,7 +5,7 @@
 //! 不 reflow（alt screen 或 DECAWM 关）时变宽，kelp 一律去掉软换行和续行标记；libghostty 只在页容量
 //! 不够、逐行 cloneRowFrom 时去掉，容量够时保留（divergences.toml 的 `resize-noreflow-grow-clears-wrap`）。
 //! 页的容量是建页时的列数，所以新宽度超过这一例出现过的所有宽度时两边一致；不超过时结果取决于页容量，
-//! 这一例到此为止。
+//! 只要有一块屏不 reflow（DECAWM 关，或者用过 alt screen，切回主屏以后它也还在），这一例就到此为止。
 
 #![cfg(feature = "ghostty")]
 
@@ -61,7 +61,14 @@ const PIECES: &[&str] = &[
     "\x1b[?7h",
     "\x1b[?1049h",
     "\x1b[?1049l",
+    "\x1b[?47h",
+    "\x1b[?47l",
+    "\x1b[?1047h",
+    "\x1b[?1047l",
 ];
+
+/// 切进 alt screen 的序列。用过 alt screen 以后，它就是一块不 reflow 的屏，切回主屏也还在。
+const ALT_ON: &[&str] = &["\x1b[?1049h", "\x1b[?47h", "\x1b[?1047h"];
 
 /// xorshift64*：不需要外部依赖，种子固定。
 struct Rng(u64);
@@ -141,13 +148,14 @@ fn random_reflow_matches_libghostty() {
         g.feed(first.as_bytes());
         let mut log = format!("{cols}x{rows} {first:?}");
         let (mut awm, mut width, mut widest) = (autowrap(true, &first), cols, cols);
+        let mut alt_used = ALT_ON.iter().any(|on| first.contains(on));
         let mut bad = compare(&mut k, &mut g);
         for _ in 0..1 + rng.below(5) {
             if bad.is_some() {
                 break;
             }
             let (c, r) = (2 + rng.below(39) as u16, 1 + rng.below(12) as u16);
-            if c > width && c <= widest && (k.terminal().is_alt_screen() || !awm) {
+            if c > width && c <= widest && (alt_used || !awm) {
                 break;
             }
             (width, widest) = (c, widest.max(c));
@@ -160,6 +168,7 @@ fn random_reflow_matches_libghostty() {
                 k.feed(more.as_bytes());
                 g.feed(more.as_bytes());
                 awm = autowrap(awm, &more);
+                alt_used |= ALT_ON.iter().any(|on| more.contains(on));
                 log.push_str(&format!(" {more:?}"));
                 bad = compare(&mut k, &mut g);
             }
