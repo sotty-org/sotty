@@ -28,7 +28,7 @@
 - 【已核对】空行如果带 prompt 标记，长度按 1 算，这样它一定会被写出来（PL:1676）。
 - 【已核对】行上有跟踪点时，长度至少延伸到跟踪点的列 + 1。光标也一样，所以光标前面的空白会跟着 reflow（PL:1711-1721）。
 - 【已核对】视口 pin（PageList 初始化时就在跟踪，PL:669-704）没滚动过视口时停在整个屏幕第一行的第 0 列，被删的行上的 pin 挪到剩下的第一行开头（eraseRows、erasePage）。所以第一行长度至少是 1，即使它是空的续行也单独占一行。kelp 在 reflow 里照这个效果处理第一行。
-- 【已核对】kelp 只模仿了视口从没滚动过的情形。滚动视口时 libghostty 把 pin 挪到视口顶行的第 0 列（PL:3325、3374、3392、3430-3454）；回到底部只把 `viewport` 改回 `.active`，pin 留在原处（PL:3314）。所以用户滚动过之后，pin 所在的那一行在 reflow 时长度至少是 1：它是空行就不再延迟或丢掉，是空的续行就单独占一行。kelp 不跟踪这个 pin，第一行以外不做这种处理。【推断】差别只出现在 pin 正好停在空行或空续行上、并且随后改列数的时候，内容不会丢，只是多出或少一个空行；没有用 difftest 验证。
+- 【已核对】kelp 只模仿了视口从没滚动过的情形。滚动视口时 libghostty 把 pin 挪到视口顶行的第 0 列（PL:3325、3374、3392、3430-3454）；回到底部只把 `viewport` 改回 `.active`，pin 留在原处（PL:3314）。所以用户滚动过之后，pin 所在的那一行在 reflow 时长度至少是 1，是空行就不再延迟或丢掉。【推断】是空的续行时，这一格接在上一行后面写，不单独占一行（只有第一行前面没有内容，才从行首开始）；没有用 difftest 验证。kelp 现在不跟踪这个 pin，第一行以外不做这种处理，第 6 步改（§4.5）。
 
 ### 1.3 接回、重折和空行
 
@@ -173,16 +173,62 @@ struct Tracked { row: u64 /* 行的稳定编号 */, col: u16 }
 - 照 libghostty 的 `preserved_cursor` 实现：光标下方原来有几行、光标所在逻辑行前面续行数的变化，这两个数决定在底部补几行空行，让光标在屏幕上的行号尽量不变。
 - 典型场景是 `clear` 之后缩列（Scr:8783、PL:18370）。这条规则最容易和 libghostty 对不上，单独做用例 R-16、R-17。
 
-### 4.4 选区
+### 4.4 选区（第 6 步）
 
-- 【建议】改成保留选区、端点跟着内容走（libghostty 相同），不再在 resize 时清掉。端点在空白区时按 §1.6 夹到行末。
-- 矩形选区在 reflow 后没有合理的语义，libghostty 也不修正。kelp 的做法：只改行数时保留；改了列数就清掉，避免选出乱的区域。见 §7 决定 4。
-- 这一项会改变用户看到的行为（拖窗口时选区不再消失），要 kelp-app 一起确认复制的行为。
+libghostty 的做法：
+- 【已核对】resize 不清选区：Termio.resize 只调 Terminal.resize（Termio.zig:516-555），clearSelection 只在 ⌘K 那条路径上（Termio.zig:609）。
+- 【已核对】Screen 的选区必须是 tracked selection（Screen.zig:58），两端是 PageList 的跟踪 pin，reflow 时和别的 pin 用同一套规则：在空白区夹到目标行行末，并把那一行的长度延伸到 pin 的列 + 1（§1.2、§1.6）。
+- 【已核对】不 reflow 时（alt screen、DECAWM 关），列数变少就把 pin 的列夹到最后一列（PL:2837-2839）。
+- 【已核对】pin 所在的行被修剪掉时，pin 挪到新的第一行开头（§1.2）。kelp 的 `selection_bounds` 已经这样夹。
 
-### 4.5 视口（第 6 步，和选区一起）
+kelp 的做法：
+- 选区的 `anchor`、`head` 作为跟踪点交给 `PageList::resize`。只交给选区所在的屏（`sel.alt`）。reflow 后写回；不 reflow 时把列夹到 `cols - 1`。
+- 矩形选区（`SelectionKind::Block`）在列数变了时清掉，只改行数时保留（§7 决定 4）。libghostty 保留矩形选区的两个 pin，所以登记差异 `block-selection-cleared-on-cols`。
+- 选词、选行的选区照样只记两个端点，扩展在读的时候做（现在就是这样），不用改。
+- 拖选到一半时 resize：下一次 `SelectOp::Update` 用新的视口坐标，`anchor` 已经换算过，不用特殊处理。
+- 用户看得到的变化：拖窗口时选区不再消失，复制得到的是同样的文字（换行的位置按新的折行）。kelp-f6 通知 kelp-99。
 
-- 回看时 resize：记下视口顶行作为跟踪点，reflow 后换算回 `viewport_offset`；顶行落进活动区就回到底部（libghostty 相同）。
-- 现在是 resize 一律回到底部。改了以后，用户在回看时拖窗口，看的位置不会跳。
+### 4.5 视口（第 6 步）
+
+libghostty 的做法：
+- 【已核对】视口有三种状态：`.active`（跟随底部）、`.top`、`.pin`（PL:690）。视口 pin 从 PageList 建立起就一直在跟踪（PL:668-704）。
+- 【已核对】只有进入或停在 `.pin` 时才挪动 pin（PL:3325、3374、3392、3432、3453）。滚到顶（`.top`）或者回到底部（`.active`）只改状态，pin 留在原处（PL:3314-3315、3331-3340、3440-3462）。
+- 【已核对】resize 后 pin 落进活动区，就切回 `.active`（PL:1329-1334、1527-1532、2947-2949）。
+- 所以视口 pin 同时决定了两件事：回看时视口顶行跟着内容走；pin 所在的行在 reflow 时长度至少是 1（§1.2）。kelp 现在"第一行至少写一格"的特例，其实就是从没滚动过时的 pin。
+
+kelp 的做法：
+- 每个屏加一个 `viewport_pin: Tracked`（稳定编号 + 列），初始值是第一行第 0 列。规则照 libghostty：
+  - `scroll_viewport` 停在中间位置时（不在顶、也不在底），pin 的行设成视口顶行。列在跳到某一行时设成 0；按行滚动时【待验证】libghostty 的 upOverflow、downOverflow 是不是只挪行、不改列，实现前核对；
+  - `Top`、`Bottom`、滚回底部时 pin 不动；
+  - pin 所在的行被修剪掉时，用的时候夹到第一行第 0 列（和选区端点一样）。
+- resize 时把 `viewport_pin` 当作普通跟踪点交进去，去掉 reflow 里 `first` 的特例。pin 所在的行就按"其他跟踪点"的规则延伸长度，第一行的效果不变，滚动过之后的效果也和 libghostty 一致。
+- `viewport_offset` 的换算：
+  - resize 前 `offset == 0`：之后还是 0；
+  - `offset == history`（在顶）：之后等于新的 history；
+  - 其余情况：用 pin 的新行号换算出 offset，pin 落进活动区就设成 0。
+  - kelp 不单独记 `.top` 状态。【推断】除了顶行被修剪的时候，`offset == history` 和 libghostty 的 `.top` 等价。
+- alt screen 没有 scrollback，offset 一直是 0；主屏的 pin 在切到 alt 期间照样跟着主屏 resize。
+- 用户看得到的变化：回看时拖窗口，看的位置不再跳回底部。
+
+### 4.6 第 6 步的差分和提交
+
+- difftest 的 ghostty 封装加三样，C API 都有，绑定由 bindgen 生成：
+  - 滚动视口：`ghostty_terminal_scroll_viewport`；
+  - 读视口位置：`GHOSTTY_TERMINAL_DATA_SCROLLBAR` 的 offset，等于视口顶行在整个屏幕里的行号；
+  - 跟踪点：`ghostty_terminal_grid_ref_track` 和 `ghostty_tracked_grid_ref_point`（SCREEN 坐标），和选区 pin 是同一套机制，用来比较选区两端。
+- kelp 封装要给 difftest 加读选区端点、视口顶行的入口，和现在的 `prompt_row` 一样只给测试用，不改 kelp-core 的接口。
+- 用例：
+  - R-29：回看时变窄、变宽，视口顶行落进活动区回到底部，在顶时 resize；
+  - 滚动过再回到底部之后 resize：验证 §1.2 那条推断；
+  - 选区端点在内容里、在空白区、跨折行，Block 选区改列和只改行；
+  - 随机差分加两种片段：滚动视口，以及在随机位置放两个跟踪点当选区。
+- 提交顺序：
+  1. difftest 封装和用例，先记下 kelp 现在的差别（不提交失败的测试，失败的先 ignore 并写明原因）；
+  2. 视口 pin 和视口跟着内容走，去掉 `first` 特例；
+  3. 选区跟着内容走，Block 选区改列时清掉，登记差异。
+- 待你定：
+  - 要不要照搬"回到底部后 pin 留在原处"。我建议照搬：机制和视口跟着内容走是同一个，代价是每个屏多一个跟踪点。差分能逐格一致，随机差分也不用排除滚动过的情形。不照搬的话，要保留 `first` 特例，再登记一条差异。
+  - Block 选区按决定 4 改列时清掉，登记成差异。如果改成跟 libghostty 保留两个 pin，代码更少，但 reflow 之后的矩形会选到乱的区域。
 
 ## 5. 差分用例清单
 
