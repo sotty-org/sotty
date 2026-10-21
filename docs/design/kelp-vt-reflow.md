@@ -180,10 +180,12 @@ libghostty 的做法：
 - 【已核对】Screen 的选区必须是 tracked selection（Screen.zig:58），两端是 PageList 的跟踪 pin，reflow 时和别的 pin 用同一套规则：在空白区夹到目标行行末，并把那一行的长度延伸到 pin 的列 + 1（§1.2、§1.6）。
 - 【已核对】不 reflow 时（alt screen、DECAWM 关），列数变少就把 pin 的列夹到最后一列（PL:2837-2839）。
 - 【已核对】pin 所在的行被修剪掉时，pin 挪到新的第一行开头（§1.2）。kelp 的 `selection_bounds` 已经这样夹。
+- 【已核对】每个屏各有一个选区。`switchScreen` 清掉切进去的那个屏的选区（Terminal.zig:4870），已经在目标屏上时什么都不做（4828）。所以主屏的选区在 alt screen 期间还在，照样跟着主屏 resize，回到主屏时清掉。
 
 kelp 的做法（已实现）：
 - 选区的 `anchor`、`head` 作为跟踪点交给 `PageList::resize`，已修剪的端点先夹到最早一行的行首。只交给选区所在的屏（`sel.alt`）。reflow 后写回；不 reflow 时把列夹到 `cols - 1`。
 - 矩形选区（`SelectionKind::Block`）在列数变了时清掉，只改行数时保留（§7 决定 4）。libghostty 保留矩形选区的两个 pin，所以登记差异 `block-selection-cleared-on-cols`。
+- 切屏时清掉切进去的那个屏的选区，和 libghostty 一样（`switch_screen`）。kelp 只有一个选区，`sel.alt` 记它属于哪个屏；在另一个屏上时不画也不复制。以前回到原来的屏时选区原样出现，在 alt screen 上 resize 过还会挪了位置再出现（ac7 复查发现）。宿主不自己清选区，有没有选区都问内核。
 - 选词、选行的选区照样只记两个端点，扩展在读的时候做（现在就是这样），不用改。
 - 拖选到一半时 resize：下一次 `SelectOp::Update` 用新的视口坐标，`anchor` 已经换算过，不用特殊处理。
 - 用户看得到的变化：拖窗口时选区不再消失，复制得到的是同样的文字（换行的位置按新的折行）。kelp-f6 通知 kelp-99。
@@ -218,6 +220,7 @@ kelp 的做法（已实现）：
   - 滚动视口：`ghostty_terminal_scroll_viewport`；
   - 读视口位置：`GHOSTTY_TERMINAL_DATA_SCROLLBAR` 的 offset，等于视口顶行在整个屏幕里的行号；
   - 跟踪点：`ghostty_terminal_grid_ref_track` 和 `ghostty_tracked_grid_ref_point`（SCREEN 坐标），和选区 pin 是同一套机制，用来比较选区两端。
+  - 选区：`GHOSTTY_TERMINAL_OPT_SELECTION` 设、`GHOSTTY_TERMINAL_DATA_SELECTION` 读，再用 `ghostty_terminal_point_from_grid_ref` 换成 SCREEN 坐标。`tests/viewport.rs` 用 libghostty 真正的选区，所以切屏清选区这一条也比到了；随机差分还用跟踪点。
 - kelp 封装要给 difftest 加读选区端点、视口顶行的入口，和现在的 `prompt_row` 一样只给测试用，不改 kelp-core 的接口。
 - 用例：
   - R-29：回看时变窄、变宽，视口顶行落进活动区回到底部，在顶时 resize；
