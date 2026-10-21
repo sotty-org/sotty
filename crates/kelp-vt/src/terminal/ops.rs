@@ -75,6 +75,7 @@ impl State {
                     self.screen_mut().cursor.pending_wrap = false;
                 }
             }
+            let blank = self.blank();
             let screen = self.screen_mut();
             let tmpl = screen.template();
             let link = screen.cursor.link;
@@ -85,12 +86,12 @@ impl State {
             // 另一格的宽窄，所以都按写入前的格子判断）。
             let unwrapped =
                 x <= 1 && y > 0 && (x..(x + n).min(2)).any(|p| breaks_wrapped_wide(&r, p, 1));
-            // 边界上的宽字符被盖掉一半时，另一半也要清掉。
+            // 边界上的宽字符被盖掉一半时，另一半清成带当前背景色的空格（同 `clear_wide_at`）。
             if r.cells[x].wide() == Wide::SpacerTail && x > 0 {
-                r.set(x - 1, Cell::BLANK);
+                r.set(x - 1, blank);
             }
             if x + n < cols && r.cells[x + n].wide() == Wide::SpacerTail {
-                r.set(x + n, Cell::BLANK);
+                r.set(x + n, blank);
             }
             if r.has_side() || link.is_some() {
                 for (k, &b) in bytes[..n].iter().enumerate() {
@@ -178,6 +179,7 @@ impl State {
                     self.screen_mut().cursor.pending_wrap = false;
                 }
             }
+            let blank = self.blank();
             let screen = self.screen_mut();
             let tmpl = screen.template();
             let link = screen.cursor.link;
@@ -191,7 +193,7 @@ impl State {
                 if x <= 1 && y > 0 {
                     unwrapped |= breaks_wrapped_wide(&r, x, w);
                 }
-                write_char(&mut r, x, c, w, tmpl, link);
+                write_char(&mut r, x, c, w, tmpl, blank, link);
                 x += w;
                 if x >= cols {
                     x = cols - 1;
@@ -274,19 +276,25 @@ impl State {
             if !autowrap || cols < 2 {
                 return;
             }
-            let y = self.screen().cursor.y;
+            let (y, blank) = (self.screen().cursor.y, self.blank());
             let mut r = self.screen_mut().row_mut(y);
-            clear_wide_at(&mut r, cols - 1);
-            r.set(cols - 1, cell_with_wide(Cell::BLANK, Wide::SpacerHead));
+            // 2 列时最后一列就是第 1 列，盖掉的可能是从上一行折下来的宽字符。
+            let unwrapped = y > 0 && cols <= 2 && breaks_wrapped_wide(&r, cols - 1, 1);
+            clear_wide_at(&mut r, cols - 1, blank);
+            self.put_spacer_head(y, cols - 1);
+            if unwrapped {
+                self.clear_spacer_head_above(y);
+            }
             self.wrap();
         }
+        let blank = self.blank();
         let screen = self.screen_mut();
         let tmpl = screen.template();
         let link = screen.cursor.link;
         let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
         let mut r = screen.row_mut(y);
         let unwrapped = x <= 1 && y > 0 && breaks_wrapped_wide(&r, x, width);
-        write_char(&mut r, x, c, width, tmpl, link);
+        write_char(&mut r, x, c, width, tmpl, blank, link);
         if unwrapped {
             self.clear_spacer_head_above(y);
         }
@@ -395,14 +403,15 @@ impl State {
                     return true;
                 }
                 let extra = r.grapheme_extra(px).unwrap_or_default().to_owned();
-                r.set(px, cell_with_wide(Cell::BLANK, Wide::SpacerHead));
+                self.put_spacer_head(y, px);
                 self.wrap();
+                let blank = self.blank();
                 let screen = self.screen_mut();
                 let (tmpl, link) = (screen.template(), screen.cursor.link);
                 let row = screen.cursor.y;
                 let mut r = screen.row_mut(row);
                 let unwrapped = row > 0 && breaks_wrapped_wide(&r, 0, 2);
-                write_char(&mut r, 0, base, 2, tmpl, link);
+                write_char(&mut r, 0, base, 2, tmpl, blank, link);
                 for cp in extra.chars() {
                     r.append_grapheme(0, cp);
                 }
@@ -414,13 +423,14 @@ impl State {
                 (row, 0, stored)
             }
             Some(true) if !is_wide => {
+                let blank = Cell::bg(screen.cursor.pen.bg);
                 let (tmpl, link) = (screen.template(), screen.cursor.link);
                 let mut r = screen.row_mut(y);
                 // 右半格落在第 1 列时，和写字一样要看会不会拆掉折下来的宽字符（libghostty 这里也走
                 // writeCell）。
                 let unwrapped = px == 0 && y > 0 && breaks_wrapped_wide(&r, 0, 2);
                 r.cells[px].set_wide(Wide::Wide);
-                clear_wide_at(&mut r, px + 1);
+                clear_wide_at(&mut r, px + 1, blank);
                 r.set(px + 1, tmpl.with_char('\0', Wide::SpacerTail));
                 if let Some(id) = link {
                     r.set_link(px + 1, id);
@@ -530,6 +540,38 @@ impl State {
         screen.cursor.pending_wrap = false;
         screen.cursor.semantic = cursor.semantic;
         screen.cursor.input_ends_at_eol = cursor.input_ends_at_eol;
+        let y = screen.cursor.y;
+        screen.row_mut(y).row.flags.insert(RowFlags::WRAP_CONT);
+    }
+
+    /// 宽字符在最后一列放不下、要折到下一行时，这一格写成 spacer head。和普通格子一样带当前样式、
+    /// 语义区和超链接（libghostty 用 `writeCell(0, .spacer_head)` 写），所以背景色延续到行尾。
+    fn put_spacer_head(&mut self, y: u16, x: usize) {
+        let screen = self.screen_mut();
+        let (tmpl, link) = (screen.template(), screen.cursor.link);
+        let mut r = screen.row_mut(y);
+        r.set(x, tmpl.with_char('\0', Wide::SpacerHead));
+        if let Some(id) = link {
+            r.set_link(x, id);
+        }
+    }
+
+    /// 这一行不再接到下一行（libghostty 的 `cursorResetWrap`）：去掉软换行，下一行不再算续行，行尾留着的
+    /// spacer head 清掉。
+    fn reset_wrap(&mut self, y: u16) {
+        let (cols, rows, blank) = (self.cols_usize(), self.rows, self.blank());
+        let screen = self.screen_mut();
+        let mut r = screen.row_mut(y);
+        if !r.row.flags.contains(RowFlags::WRAPPED) {
+            return;
+        }
+        r.row.flags.remove(RowFlags::WRAPPED);
+        if r.cells[cols - 1].wide() == Wide::SpacerHead {
+            r.set(cols - 1, blank);
+        }
+        if y + 1 < rows {
+            screen.row_mut(y + 1).row.flags.remove(RowFlags::WRAP_CONT);
+        }
     }
 
     // ---------------------------------------------------------------- 光标
@@ -627,7 +669,7 @@ impl State {
         let (y, bottom, rows) = (self.screen().cursor.y, self.bottom, self.rows);
         self.screen_mut().cursor.pending_wrap = false;
         if y == bottom {
-            self.scroll_up(1);
+            self.scroll_up(1, true);
         } else if y < rows - 1 {
             self.screen_mut().cursor.y += 1;
         }
@@ -639,8 +681,11 @@ impl State {
             if screen.cursor.input_ends_at_eol {
                 screen.cursor.set_semantic(Semantic::Output);
             } else {
+                // 标记整个换掉：这一行原来如果是 133;A 的行（比如屏幕清过、光标回到那一行），也改成续行。
                 let y = screen.cursor.y;
-                screen.row_mut(y).row.flags.insert(RowFlags::PROMPT_CONT);
+                let flags = &mut screen.row_mut(y).row.flags;
+                flags.remove(RowFlags::PROMPT_ROWS);
+                flags.insert(RowFlags::PROMPT_CONT);
             }
         }
     }
@@ -677,8 +722,9 @@ impl State {
 
     // ---------------------------------------------------------------- 滚动
 
-    /// 滚动区内容上移 `n` 行，底部补空行。滚动区是整屏时，移出去的行进 scrollback。
-    pub(crate) fn scroll_up(&mut self, n: u16) {
+    /// 滚动区内容上移 `n` 行，底部补空行。滚动区是整屏时，移出去的行进 scrollback。`keep_wrap`
+    /// 见 `rotate_rows`。
+    pub(crate) fn scroll_up(&mut self, n: u16, keep_wrap: bool) {
         let (top, bottom, rows) = (self.top, self.bottom, self.rows);
         let n = n.min(bottom - top + 1);
         if n == 0 {
@@ -704,7 +750,7 @@ impl State {
                 self.full_damage = true;
             }
         } else {
-            self.rotate_rows(top, bottom, n as i32, blank);
+            self.rotate_rows(top, bottom, n as i32, blank, keep_wrap);
         }
     }
 
@@ -716,11 +762,16 @@ impl State {
             return;
         }
         let blank = self.blank();
-        self.rotate_rows(top, bottom, -(n as i32), blank);
+        self.rotate_rows(top, bottom, -(n as i32), blank, false);
     }
 
     /// `[top, bottom]` 里的行上移 `n` 行（n < 0 为下移），空出来的行清空。只换行元数据。
-    fn rotate_rows(&mut self, top: u16, bottom: u16, n: i32, blank: Cell) {
+    ///
+    /// 挪过的行默认不再是软换行或续行，行尾的 spacer head 改成窄格（libghostty 的 insertLines /
+    /// deleteLines 在整行宽的滚动区里这样做，见它的 rowWillBeShifted；SU、SD、RI、IL、DL 都走它们）；
+    /// `keep_wrap` 时都保留，是 LF 到滚动区底部的情况（libghostty 的 cursorScrollRegionUp 只重置补出来
+    /// 的空行）。滚动区上面那一行的 WRAPPED 都不动。
+    fn rotate_rows(&mut self, top: u16, bottom: u16, n: i32, blank: Cell, keep_wrap: bool) {
         let (stable_top, stable_bottom) = (self.active_stable(top), self.active_stable(bottom));
         self.rotate_selection(stable_top, stable_bottom, n);
         let cols = self.cols_usize();
@@ -740,14 +791,22 @@ impl State {
                 tail.row_mut(i).fill(0, cols, blank);
             }
         }
-        for row in &mut tail.rows[a..b] {
-            row.flags.insert(RowFlags::DIRTY);
+        for i in a..b {
+            let r = tail.row_mut(i);
+            r.row.flags.insert(RowFlags::DIRTY);
+            if !keep_wrap {
+                r.row.flags.remove(RowFlags::WRAPPED);
+                r.row.flags.remove(RowFlags::WRAP_CONT);
+                if r.cells[cols - 1].wide() == Wide::SpacerHead {
+                    r.cells[cols - 1].set_wide(Wide::Narrow);
+                }
+            }
         }
     }
 
     /// SU（CSI S）：和到达底部的 LF 一样处理。
     pub(crate) fn scroll_up_cmd(&mut self, n: u16) {
-        self.scroll_up(n.max(1));
+        self.scroll_up(n.max(1), false);
     }
 
     pub(crate) fn scroll_down_cmd(&mut self, n: u16) {
@@ -762,7 +821,7 @@ impl State {
         }
         let n = n.max(1).min(bottom - y + 1);
         let blank = self.blank();
-        self.rotate_rows(y, bottom, -(n as i32), blank);
+        self.rotate_rows(y, bottom, -(n as i32), blank, false);
         self.carriage_return();
     }
 
@@ -774,7 +833,7 @@ impl State {
         }
         let n = n.max(1).min(bottom - y + 1);
         let blank = self.blank();
-        self.rotate_rows(y, bottom, n as i32, blank);
+        self.rotate_rows(y, bottom, n as i32, blank, false);
         self.carriage_return();
     }
 
@@ -795,7 +854,7 @@ impl State {
                     x
                 };
                 r.fill(from, cols, blank);
-                r.row.flags.remove(RowFlags::WRAPPED);
+                self.reset_wrap(y);
             }
             Erase::Above => {
                 let to = if r.cells[x].wide() == Wide::Wide {
@@ -807,7 +866,7 @@ impl State {
             }
             Erase::All | Erase::Scrollback => {
                 r.fill(0, cols, blank);
-                r.row.flags.remove(RowFlags::WRAPPED);
+                self.reset_wrap(y);
             }
         }
     }
@@ -831,17 +890,17 @@ impl State {
                 }
             }
             Erase::All => {
-                // 主屏上最后一个非空行是 OSC 133 提示符时，先把屏幕内容推进 scrollback 再清屏：
-                // 在提示符下按 ^L 不丢输出（libghostty 的做法，见差异清单 ed2-scrollback）。
+                // 主屏上最后一个有文字的行是 OSC 133 提示符（或它的续行）时，先把屏幕内容推进 scrollback
+                // 再清屏：在提示符下按 ^L 不丢输出（libghostty 的做法，见差异清单 ed2-scrollback）。
                 if !self.alt_active
-                    && let Some(last) = self.last_nonblank_row()
-                    && self.screen().row_has_prompt_cells(last)
+                    && self.ends_at_prompt()
+                    && let Some(last) = self.last_nonempty_row()
                 {
                     let (top, bottom) = (self.top, self.bottom);
                     let c = self.screen().cursor;
                     self.top = 0;
                     self.bottom = rows - 1;
-                    self.scroll_up(last + 1);
+                    self.scroll_up(last + 1, true);
                     self.top = top;
                     self.bottom = bottom;
                     // 光标跟着内容一起上移；移出屏幕顶部的话停在左上角。
@@ -935,13 +994,30 @@ impl State {
         pages.first_stable() + (pages.history() + y as usize) as u64
     }
 
-    /// 活动区里最后一个有内容的行。
-    fn last_nonblank_row(&self) -> Option<u16> {
+    /// 从活动区底部往上，先碰到带提示符标记的行，还是先碰到有文字的行（libghostty eraseDisplay 的
+    /// 判断：没有文字的行跳过，带标记的空行也算提示符）。
+    fn ends_at_prompt(&self) -> bool {
+        let screen = self.screen();
+        let tail = screen.pages.tail();
+        for y in (0..self.rows).rev() {
+            let row = tail.rows[screen.row_index(y)];
+            if row.flags.intersects(RowFlags::PROMPT_ROWS) {
+                return true;
+            }
+            if tail.cells(&row)[..row.len()].iter().any(|c| c.has_text()) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// 活动区里最后一个不空的行（`Cell::is_empty`：只有背景色的格子、宽字符的占位格也算不空）。
+    fn last_nonempty_row(&self) -> Option<u16> {
         let screen = self.screen();
         let tail = screen.pages.tail();
         (0..self.rows).rev().find(|&y| {
             let row = tail.rows[screen.row_index(y)];
-            tail.cells(&row)[..row.len()].iter().any(|c| !c.is_blank())
+            tail.cells(&row)[..row.len()].iter().any(|c| !c.is_empty())
         })
     }
 
@@ -962,7 +1038,8 @@ impl State {
         let screen = self.screen_mut();
         let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
         screen.cursor.pending_wrap = false;
-        let mut r = screen.row_mut(y);
+        self.split_wrapped_wide(x, y, blank);
+        let mut r = self.screen_mut().row_mut(y);
         let mut from = x;
         let mut to = (x + n.max(1) as usize).min(cols);
         if r.cells[from].wide() == Wide::SpacerTail {
@@ -972,6 +1049,25 @@ impl State {
             to += 1;
         }
         r.fill(from, to, blank);
+        // 擦掉的格子不再接到下一行（libghostty 的 eraseChars 也调 cursorResetWrap）。
+        self.reset_wrap(y);
+    }
+
+    /// DCH、ECH 从第 `x` 列（0 或 1）动第 `y` 行，而行首是从上一行折下来的宽字符（本行是续行）时，
+    /// 上一行行尾的 spacer head 用 `blank` 清掉（libghostty 的 splitCellBoundary）。第 0 行的上一行在
+    /// scrollback 里，libghostty 的 `page_pin.up(1)` 也会走到那里。
+    fn split_wrapped_wide(&mut self, x: usize, y: u16, blank: Cell) {
+        let cols = self.cols_usize();
+        let screen = self.screen_mut();
+        let r = screen.row_mut(y);
+        if x > 1 || !r.row.flags.contains(RowFlags::WRAP_CONT) || r.cells[0].wide() != Wide::Wide {
+            return;
+        }
+        if let Some(mut prev) = screen.row_above_mut(y)
+            && prev.cells[cols - 1].wide() == Wide::SpacerHead
+        {
+            prev.set(cols - 1, blank);
+        }
     }
 
     /// ICH：在光标处插入 `n` 个空格，右边的内容右移（移出行尾的丢掉）。
@@ -998,16 +1094,8 @@ impl State {
         let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
         screen.cursor.pending_wrap = false;
         let n = (n.max(1) as usize).min(cols - x);
-        // 行首是从上一行折下来的宽字符：上一行行尾的 spacer head 清掉。第 0 行的上一行在
-        // scrollback 里，libghostty 的 `page_pin.up(1)` 也会走到那里。
-        if x <= 1
-            && screen.row_mut(y).cells[0].wide() == Wide::Wide
-            && let Some(mut prev) = screen.row_above_mut(y)
-            && prev.row.flags.contains(RowFlags::WRAPPED)
-            && prev.cells[cols - 1].wide() == Wide::SpacerHead
-        {
-            prev.set(cols - 1, blank);
-        }
+        self.split_wrapped_wide(x, y, blank);
+        let screen = self.screen_mut();
         let mut r = screen.row_mut(y);
         split_wide_at(&mut r, x, blank);
         split_wide_at(&mut r, x + n, blank);
@@ -1017,7 +1105,7 @@ impl State {
         }
         r.shift_left(x, cols, n, blank);
         // 这一行不再接到下一行（libghostty 的 deleteChars 也总是去掉软换行）。
-        r.row.flags.remove(RowFlags::WRAPPED);
+        self.reset_wrap(y);
     }
 
     /// REP：把上一个打印的字符再打 `n` 次。
@@ -1055,7 +1143,15 @@ impl State {
 
 /// 在 `x` 写一个宽度为 1 或 2 的字符（会处理被盖掉一半的宽字符），挂上超链接。
 #[inline]
-fn write_char(r: &mut RowMut<'_>, x: usize, c: char, width: usize, tmpl: Cell, link: Option<u32>) {
+fn write_char(
+    r: &mut RowMut<'_>,
+    x: usize,
+    c: char,
+    width: usize,
+    tmpl: Cell,
+    blank: Cell,
+    link: Option<u32>,
+) {
     if c == crate::graphics::placeholder::PLACEHOLDER {
         r.row.flags.insert(RowFlags::PLACEHOLDER);
     }
@@ -1081,9 +1177,9 @@ fn write_char(r: &mut RowMut<'_>, x: usize, c: char, width: usize, tmpl: Cell, l
         }
         return;
     }
-    clear_wide_at(r, x);
+    clear_wide_at(r, x, blank);
     if width == 2 {
-        clear_wide_at(r, x + 1);
+        clear_wide_at(r, x + 1, blank);
         r.set(x, tmpl.with_char(c, Wide::Wide));
         r.set(x + 1, tmpl.with_char('\0', Wide::SpacerTail));
         if let Some(id) = link {
@@ -1098,11 +1194,6 @@ fn write_char(r: &mut RowMut<'_>, x: usize, c: char, width: usize, tmpl: Cell, l
     }
 }
 
-fn cell_with_wide(mut c: Cell, wide: Wide) -> Cell {
-    c.set_wide(wide);
-    c
-}
-
 /// 第 `x` 格是宽字符的后半格时，`x` 左边的边界会把它切成两半：整个清掉（带当前背景色）。
 fn split_wide_at(r: &mut RowMut<'_>, x: usize, blank: Cell) {
     if x > 0 && x < r.cells.len() && r.cells[x].wide() == Wide::SpacerTail {
@@ -1111,21 +1202,22 @@ fn split_wide_at(r: &mut RowMut<'_>, x: usize, blank: Cell) {
     }
 }
 
-/// 要往 `x` 写东西之前：如果它是宽字符的一半，把另一半清掉。
+/// 要往 `x` 写东西之前：如果它是宽字符的一半，把另一半清成 `blank`（带当前背景色；libghostty 的
+/// writeCell 用 `blankCell` 清）。`x` 本身马上会被覆盖。
 #[inline]
-fn clear_wide_at(r: &mut RowMut<'_>, x: usize) {
+fn clear_wide_at(r: &mut RowMut<'_>, x: usize, blank: Cell) {
     if x >= r.cells.len() {
         return;
     }
     match r.cells[x].wide() {
         Wide::Wide => {
             if x + 1 < r.cells.len() {
-                r.set(x + 1, Cell::BLANK);
+                r.set(x + 1, blank);
             }
             r.set(x, Cell::BLANK);
         }
         Wide::SpacerTail if x > 0 => {
-            r.set(x - 1, Cell::BLANK);
+            r.set(x - 1, blank);
             r.set(x, Cell::BLANK);
         }
         _ => {}
