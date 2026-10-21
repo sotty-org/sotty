@@ -1,4 +1,10 @@
 //! 用 Unicode 官方的 GraphemeBreakTest.txt 校验 `kelp_vt::unicode::is_break`。
+//!
+//! `streaming_context_matches_uucode` 的用例移植自 uucode（https://github.com/jacobsandlund/uucode）
+//! 0.2.0，commit 9d55524，src/grapheme.zig 的测试 "Unicode 18 Indic linker boundaries and
+//! overlapping emoji sequences"（从 Zig 翻译成 Rust）。
+//! Copyright (c) 2026 Jacob Sandlund。MIT 许可，全文见 crate 根目录的 LICENSE-uucode。
+//! 改动标了 Kelp:。
 
 use kelp_vt::unicode::{BreakState, Gcb, is_break, props};
 
@@ -61,9 +67,7 @@ fn unicode_grapheme_break_test() {
 }
 
 /// 流式调用 `is_break` 时，跨过断点的上下文要和 uucode 一致：断开以后，前一个 cluster 的 emoji、
-/// GB9c 状态不能带进下一个。用例移植自 uucode 0.2.0（commit 9d55524）src/grapheme.zig 的测试
-/// "Unicode 18 Indic linker boundaries and overlapping emoji sequences"，Copyright (c) 2026 Jacob
-/// Sandlund，MIT，许可全文见 crate 根目录的 LICENSE-uucode。Kelp: 最后两条是复查员 ac7 的
+/// GB9c 状态不能带进下一个。用例移植自 uucode，出处和许可见文件头。Kelp: 最后两条是复查员 ac7 的
 /// review24 补的（😀🏻 之后的 ZWJ 序列、单独的肤色修饰符之后的 Consonant）。
 #[test]
 fn streaming_context_matches_uucode() {
