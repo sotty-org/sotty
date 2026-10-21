@@ -1068,13 +1068,27 @@ impl App {
         }
     }
 
-    /// Settings…（⌘,）：打开设置窗口（kelp-settings-ui，SwiftUI）。窗口里的事件经
-    /// [`UserEvent::SettingsEvent`] 回到 [`Self::settings_event`]。不是 macOS 时直接打开配置文件。
+    /// Settings…（⌘,）：打开设置窗口（kelp-settings-ui，SwiftUI）。Import 页的状态和逻辑在
+    /// [`crate::settings::ImportPage`]，由窗口的回调持有，每次打开都重新探测。只有 "Open settings file"
+    /// 经 [`UserEvent::SettingsEvent`] 回到 [`Self::settings_event`]。不是 macOS 时直接打开配置文件。
     fn open_settings_window(&self) {
         let proxy = self.proxy.clone();
-        let json = serde_json::json!({ "title": "Settings", "example_setting": false });
-        let opened = kelp_settings_ui::open(&json.to_string(), move |event| {
-            let _ = proxy.send_event(UserEvent::SettingsEvent(event.to_owned()));
+        let config_dir =
+            config::default_path().and_then(|p| p.parent().map(std::path::Path::to_owned));
+        let mut page = crate::settings::ImportPage::new(kelp_import::Env::current(), config_dir);
+        let opened = kelp_settings_ui::open(&page.view().to_string(), move |event| {
+            match page.handle(event, std::time::SystemTime::now()) {
+                crate::settings::Effect::Update => {
+                    kelp_settings_ui::update(&page.view().to_string())
+                }
+                crate::settings::Effect::OpenSettingsFile => {
+                    let _ = proxy.send_event(UserEvent::SettingsEvent(event.to_owned()));
+                }
+                crate::settings::Effect::Ignore => warn!(
+                    "unknown settings window event: {}",
+                    crate::sanitize::clean(event, 200)
+                ),
+            }
         });
         if !opened {
             self.open_settings();

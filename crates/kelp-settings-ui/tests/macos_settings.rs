@@ -1,4 +1,5 @@
-//! 在进程内建设置窗口（不显示），调按钮背后的方法，检查事件经回调回到 Rust。
+//! 在进程内建设置窗口（不显示），交给它 kelp-app 生成的整页状态，确认 Swift 解码出来的一致；
+//! 调按钮背后的方法，检查事件经回调回到 Rust。
 //!
 //! 约束（和 kelp-platform 的 AppKit 测试相同）：拿到 NSApplication 后立刻把 activationPolicy
 //! 设成 Prohibited；绝不显示窗口，并断言所有窗口始终不可见。不往系统里发事件。AppKit 要在主线程上用，所以自己写 main（harness = false）。
@@ -22,6 +23,7 @@ mod macos {
 
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use serde_json::Value;
 
     /// 进程现在占的物理内存（phys_footprint，和活动监视器的"内存"一致）。
     fn footprint() -> u64 {
@@ -38,53 +40,117 @@ mod macos {
         info.ri_phys_footprint
     }
 
+    /// kelp-app 的 `settings::fixture` 生成的两份整页状态：导入前、导入后。
+    const VIEWS: &str = include_str!("fixtures/import-views.json");
+
+    /// 去掉值为 null 的字段：Swift 编码时省略空的可选字段，Rust 写的是 null。
+    fn without_nulls(value: Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.into_iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| (k, without_nulls(v)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.into_iter().map(without_nulls).collect()),
+            other => other,
+        }
+    }
+
+    /// Swift 解码出来的状态，和交给它的 JSON 逐项相同。
+    fn assert_swift_sees(view: &Value) {
+        let state: Value = serde_json::from_str(&kelp_settings_ui::state_for_test()).unwrap();
+        assert_eq!(state, without_nulls(view.clone()));
+    }
+
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("main thread");
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
         let all_hidden = || app.windows().iter().all(|w| !w.isVisible());
+        let views: Value = serde_json::from_str(VIEWS).unwrap();
+        let (before, after) = (&views[0], &views[1]);
 
         // 窗口还没建。
-        assert!(kelp_settings_ui::open_settings_file_for_test().is_none());
+        assert!(kelp_settings_ui::perform_for_test("", "").is_none());
         let events = Rc::new(RefCell::new(Vec::<String>::new()));
         let sink = events.clone();
-        let before = footprint();
+        let before_mb = footprint();
         let start = Instant::now();
         assert!(kelp_settings_ui::prepare_hidden(
-            r#"{"title":"Settings","example_setting":true}"#,
+            &before.to_string(),
             move |json| sink.borrow_mut().push(json.to_owned()),
         ));
         let built = start.elapsed();
-        let (width, height) =
-            kelp_settings_ui::open_settings_file_for_test().expect("window was built");
+        let (width, height) = kelp_settings_ui::perform_for_test("", "").expect("window was built");
         let laid_out = start.elapsed();
-        let after = footprint();
+        let after_mb = footprint();
         eprintln!(
-            "first window: built {built:?}, laid out and clicked {laid_out:?}, footprint +{:.1} MB, content {width}x{height}",
-            (after.saturating_sub(before)) as f64 / 1e6
+            "first window: built {built:?}, laid out {laid_out:?}, footprint +{:.1} MB, content {width}x{height}",
+            (after_mb.saturating_sub(before_mb)) as f64 / 1e6
         );
         assert!(all_hidden(), "a window became visible");
-        assert!(width >= 400.0 && height > 0.0, "{width}x{height}");
+        assert!(width >= 560.0 && height >= 460.0, "{width}x{height}");
+        assert_swift_sees(before);
+
+        // 每个按钮背后的方法发出的事件。
+        for (action, arg) in [
+            ("select", "1"),
+            ("choose_file", "/tmp/Some Preset.itermcolors"),
+            ("import", ""),
+            ("open_settings_file", ""),
+        ] {
+            assert!(kelp_settings_ui::perform_for_test(action, arg).is_some());
+        }
         assert_eq!(
             *events.borrow(),
-            [r#"{"action":"open_settings_file","example_setting":true}"#]
+            [
+                r#"{"action":"select","index":1}"#,
+                r#"{"action":"choose_file","path":"\/tmp\/Some Preset.itermcolors"}"#,
+                r#"{"action":"import"}"#,
+                r#"{"action":"open_settings_file"}"#,
+            ]
         );
 
-        // 再开一次：用已有的窗口，处理函数换成新的，参数也用新的。
+        // Rust 处理完以后换成新的状态：导入后有状态行，Import 灰掉。
+        kelp_settings_ui::update(&after.to_string());
+        assert_swift_sees(after);
+        assert!(kelp_settings_ui::perform_for_test("", "").is_some());
+
+        // 在回调里同步更新（kelp-app 就是这么做的）：不能死锁，也不能重复借用。
+        let sink = events.clone();
+        let after_json = after.to_string();
+        assert!(kelp_settings_ui::prepare_hidden(
+            &before.to_string(),
+            move |json| {
+                sink.borrow_mut().push(json.to_owned());
+                kelp_settings_ui::update(&after_json);
+            }
+        ));
+        assert_swift_sees(before);
+        assert!(kelp_settings_ui::perform_for_test("import", "").is_some());
+        assert_swift_sees(after);
+
+        // 再开一次：用已有的窗口，处理函数换成新的，状态也用新的。
         let second = Rc::new(RefCell::new(Vec::<String>::new()));
         let sink = second.clone();
         let start = Instant::now();
         assert!(kelp_settings_ui::prepare_hidden(
-            r#"{"example_setting":false}"#,
-            move |json| sink.borrow_mut().push(json.to_owned()),
+            &before.to_string(),
+            move |json| { sink.borrow_mut().push(json.to_owned()) }
         ));
-        assert!(kelp_settings_ui::open_settings_file_for_test().is_some());
+        assert_swift_sees(before);
+        assert!(kelp_settings_ui::perform_for_test("open_settings_file", "").is_some());
         eprintln!("second open and click: {:?}", start.elapsed());
+        assert_eq!(*second.borrow(), [r#"{"action":"open_settings_file"}"#]);
+        assert_eq!(events.borrow().len(), 5);
+
+        // 认不出的 JSON 不崩，当成空页面。
+        kelp_settings_ui::update("not json");
         assert_eq!(
-            *second.borrow(),
-            [r#"{"action":"open_settings_file","example_setting":false}"#]
+            serde_json::from_str::<Value>(&kelp_settings_ui::state_for_test()).unwrap(),
+            serde_json::json!({ "can_import": false, "sources": [] })
         );
-        assert_eq!(events.borrow().len(), 1);
         assert!(all_hidden(), "a window became visible");
         eprintln!("macos_settings: ok");
     }

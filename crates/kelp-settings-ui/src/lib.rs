@@ -1,7 +1,7 @@
 //! 设置窗口：界面用 SwiftUI 写（`swift/Settings.swift`），这里是 Rust 一侧的接口。
 //!
 //! 两边只交换 JSON 字符串，走手写的 C ABI（Swift 的 `@_cdecl`），不用生成绑定的工具：
-//! - Rust → Swift：[`open`] 把参数编成 JSON 交过去；
+//! - Rust → Swift：[`open`] 和 [`update`] 把整页的状态编成 JSON 交过去，界面只负责画；
 //! - Swift → Rust：按钮之类的事件编成 JSON，经回调交给 [`open`] 时给的 `on_event`。
 //!
 //! 字符串都由调用方拥有，只在那一次调用里有效，对方要用就自己拷一份，谁也不释放对方的内存。
@@ -17,8 +17,16 @@ mod macos {
 
     unsafe extern "C" {
         fn kelp_settings_open(json: *const c_char, callback: Callback, show: bool);
+        fn kelp_settings_update(json: *const c_char);
         #[cfg(kelp_settings_test_hooks)]
-        fn kelp_settings_test_open_settings_file(width: *mut f64, height: *mut f64) -> bool;
+        fn kelp_settings_test_perform(
+            action: *const c_char,
+            arg: *const c_char,
+            width: *mut f64,
+            height: *mut f64,
+        ) -> bool;
+        #[cfg(kelp_settings_test_hooks)]
+        fn kelp_settings_test_state(buffer: *mut c_char, capacity: isize) -> isize;
         fn pthread_main_np() -> c_int;
     }
 
@@ -56,12 +64,42 @@ mod macos {
         true
     }
 
+    pub fn update(json: &str) {
+        // SAFETY: 没有参数，只读线程状态。
+        assert!(
+            unsafe { pthread_main_np() } != 0,
+            "the settings window must be updated on the main thread"
+        );
+        let Ok(json) = CString::new(json) else {
+            return;
+        };
+        // SAFETY: 在主线程上；json 在调用期间有效，Swift 在返回前拷走。
+        unsafe { kelp_settings_update(json.as_ptr()) };
+    }
+
     #[cfg(kelp_settings_test_hooks)]
-    pub fn open_settings_file_for_test() -> Option<(f64, f64)> {
+    pub fn perform_for_test(action: &str, arg: &str) -> Option<(f64, f64)> {
+        let (action, arg) = (CString::new(action).ok()?, CString::new(arg).ok()?);
         let (mut width, mut height) = (0.0, 0.0);
         // SAFETY: 窗口只能经 `open` 在主线程上建，没建时 Swift 返回 false；指针在调用期间有效。
-        let done = unsafe { kelp_settings_test_open_settings_file(&mut width, &mut height) };
+        let done = unsafe {
+            kelp_settings_test_perform(action.as_ptr(), arg.as_ptr(), &mut width, &mut height)
+        };
         done.then_some((width, height))
+    }
+
+    #[cfg(kelp_settings_test_hooks)]
+    pub fn state_for_test() -> String {
+        let mut buffer = vec![0u8; 1 << 16];
+        // SAFETY: 缓冲区在调用期间有效，Swift 只在放得下时写（含 NUL）。
+        let len =
+            unsafe { kelp_settings_test_state(buffer.as_mut_ptr().cast(), buffer.len() as isize) };
+        assert!(
+            (len as usize) < buffer.len(),
+            "state of {len} bytes does not fit"
+        );
+        buffer.truncate(len as usize);
+        String::from_utf8(buffer).expect("UTF-8")
     }
 }
 
@@ -79,6 +117,14 @@ pub fn open(json: &str, on_event: impl FnMut(&str) + 'static) -> bool {
     }
 }
 
+/// 换成新的整页状态（处理完界面发来的事件之后调）。窗口还没建时什么也不做。必须在主线程上调。
+pub fn update(json: &str) {
+    #[cfg(target_os = "macos")]
+    macos::update(json);
+    #[cfg(not(target_os = "macos"))]
+    let _ = json;
+}
+
 /// 测试和测量用：同 [`open`]，但只建好窗口、不显示，不抢焦点。
 #[doc(hidden)]
 pub fn prepare_hidden(json: &str, on_event: impl FnMut(&str) + 'static) -> bool {
@@ -93,19 +139,29 @@ pub fn prepare_hidden(json: &str, on_event: impl FnMut(&str) + 'static) -> bool 
     }
 }
 
-/// 测试用：排好窗口的内容，调 "Open settings file" 按钮背后的方法（SwiftUI 的按钮在进程内
-/// 按不到，见 Swift 一侧的说明）。窗口还没建时返回 None，否则返回内容的大小（点）。
+/// 测试用：排好窗口的内容，再调按钮背后的方法（SwiftUI 的按钮在进程内按不到，见 Swift 一侧的
+/// 说明）。`action` 是 "select"（`arg` 是序号）、"choose_file"（`arg` 是路径）、"import"、
+/// "open_settings_file"，别的值只排版。窗口还没建时返回 None，否则返回内容的大小（点）。
 ///
 /// 只在非 release 构建里有（build.rs 设 `kelp_settings_test_hooks`），发布的 app 不带这个入口。
 #[doc(hidden)]
 #[cfg(kelp_settings_test_hooks)]
-pub fn open_settings_file_for_test() -> Option<(f64, f64)> {
+pub fn perform_for_test(action: &str, arg: &str) -> Option<(f64, f64)> {
     #[cfg(target_os = "macos")]
     {
-        macos::open_settings_file_for_test()
+        macos::perform_for_test(action, arg)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = (action, arg);
         None
     }
+}
+
+/// 测试用：Swift 解码出来的整页状态，再编回 JSON（字段 snake_case，空的字段省略）。用来确认
+/// 两边对 JSON 的理解一致。
+#[doc(hidden)]
+#[cfg(all(target_os = "macos", kelp_settings_test_hooks))]
+pub fn state_for_test() -> String {
+    macos::state_for_test()
 }
