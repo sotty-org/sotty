@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,13 +65,21 @@ pub struct Pane {
     pub exited: Option<Option<ExitStatus>>,
     /// 鼠标当前悬停的超链接，Cmd+点击时打开它。
     pub hovered_link: Option<kelp_core::Hyperlink>,
-    /// 显示出来的标题：有自定义标题（Rename tab）时是它，否则是程序最近一次 OSC 0/2 设的
-    /// 标题（已清理）。tab 栏、窗口标题、session list 读它，渲染时不用为了读标题去锁内核。
+    /// 显示出来的标题，按 [`Pane::shown_title`] 的五级取（已清理，不会是空的）。tab 栏、
+    /// 窗口标题、session list 读它，渲染时不用为了读标题去锁内核。
     pub title: String,
     /// 程序设的标题。有自定义标题时它照样更新，自定义标题清掉后就显示它。
     auto_title: String,
     /// 用户给 tab 起的名字（已清理），程序再用 OSC 0/2 改标题也不覆盖。
     custom_title: Option<String>,
+    /// 上面两个都没有时的后备：前台程序的名字，或者 shell 所在目录的最后一段（已清理，可能
+    /// 是空的）。要查进程，所以限频算（[`TITLE_INTERVAL`]），不是每次显示都算。
+    fallback_title: String,
+    /// 上次算后备标题的时间。
+    last_fallback: Option<std::time::Instant>,
+    /// 还欠一次后备标题：限频挡掉了，或者一阵活动之后要再确认一次。到点补上
+    /// （[`Pane::agent_wake`]）。
+    fallback_pending: bool,
     /// `title` 每改一次加 1，tab 栏据此判断要不要重建。
     pub title_generation: u64,
     /// 这个 pane 里的 agent：hook、OSC 7501、进程探测三路信号的融合结果。
@@ -142,9 +150,12 @@ impl Pane {
             view: kelp_render::PaneView::default(),
             exited: None,
             hovered_link: None,
-            title: String::new(),
+            title: DEFAULT_TITLE.to_owned(),
             auto_title: String::new(),
             custom_title: None,
+            fallback_title: String::new(),
+            last_fallback: None,
+            fallback_pending: false,
             title_generation: 0,
             agent: kelp_agents::PaneAgent::default(),
             done_seen: None,
@@ -448,12 +459,15 @@ impl Pane {
     }
 
     /// 不来新事件、只是时间往前走，这个 pane 也需要处理的最早时刻：融合窗口结束
-    /// （tab 图标会变），或者被推迟的探测可以补上了。
+    /// （tab 图标会变），被推迟的探测可以补上了，或者欠着的后备标题可以补算了
+    /// （[`Pane::title_timer`]）。
     pub fn agent_wake(&self, now: std::time::Instant) -> Option<std::time::Instant> {
         let probe = (self.probe_pending && self.exited.is_none())
             .then(|| self.last_probe.map(|t| t + crate::probe::MIN_INTERVAL))
             .flatten();
-        [self.agent.next_change(now), probe]
+        let title = (self.fallback_pending && self.needs_fallback())
+            .then(|| self.last_fallback.map_or(now, |t| t + TITLE_INTERVAL));
+        [self.agent.next_change(now), probe, title]
             .into_iter()
             .flatten()
             .min()
@@ -484,18 +498,79 @@ impl Pane {
         }
     }
 
-    /// 程序用 OSC 0/2 设的标题。有自定义标题时只记下来，不改显示。
+    /// 程序用 OSC 0/2 设的标题。有自定义标题时只记下来，不改显示。程序把标题清空时换成
+    /// 后备标题（限频，可能要等下一次补算）。
     pub fn set_title(&mut self, raw: &str) {
         self.auto_title = crate::tabbar::display_title(raw);
+        self.title_activity(std::time::Instant::now());
         self.refresh_title();
     }
 
-    /// 用户给 tab 起名字（Rename tab）；`None` 或者清理后为空，就恢复程序设的标题。
+    /// 用户给 tab 起名字（Rename tab）；`None` 或者清理后为空，就恢复程序设的标题，程序也没
+    /// 设过就用后备标题。
     pub fn set_custom_title(&mut self, name: Option<&str>) {
         self.custom_title = name
             .map(crate::tabbar::display_title)
             .filter(|t| !t.trim().is_empty());
+        self.title_activity(std::time::Instant::now());
         self.refresh_title();
+    }
+
+    /// 有输出，或者前台可能换了（命令开始、结束）：需要的话重算后备标题。返回显示的标题有没有
+    /// 变（变了 `title_generation` 已经加 1，调用方更新窗口标题）。
+    ///
+    /// 只有自定义标题和程序标题都没有时才算。每 [`TITLE_INTERVAL`] 最多算一次，挡掉的记下来到点
+    /// 补；算过以后也再欠一次，一个间隔后确认：输出常常比前台切换早（shell 先回显换行，再
+    /// fork、exec），只算前沿会停在旧的结果上。一阵活动最多带来两次查询，空闲时不查。
+    pub fn title_activity(&mut self, now: std::time::Instant) -> bool {
+        if !self.needs_fallback() {
+            self.fallback_pending = false;
+            return false;
+        }
+        self.fallback_pending = true;
+        if !title_due(self.last_fallback, now) {
+            return false;
+        }
+        self.recompute_fallback(now)
+    }
+
+    /// 补算欠着的后备标题（[`Pane::agent_wake`] 报的时刻到了）。返回值同 [`Pane::title_activity`]。
+    pub fn title_timer(&mut self, now: std::time::Instant) -> bool {
+        if !self.fallback_pending || !title_due(self.last_fallback, now) {
+            return false;
+        }
+        self.fallback_pending = false;
+        self.needs_fallback() && self.recompute_fallback(now)
+    }
+
+    /// 要不要后备标题：自定义标题和程序标题都没有。子进程退出以后前台不会再变，不再算。
+    fn needs_fallback(&self) -> bool {
+        self.custom_title.is_none() && self.auto_title.is_empty() && self.exited.is_none()
+    }
+
+    fn recompute_fallback(&mut self, now: std::time::Instant) -> bool {
+        self.last_fallback = Some(now);
+        self.fallback_title = self.fallback_label();
+        self.refresh_title()
+    }
+
+    /// 后备标题：前台不是 shell 时用前台程序的名字（第 3 级），是 shell 时用工作目录的最后
+    /// 一段（第 4 级，家目录是 `~`）。目录按 [`Pane::working_dir`] 的顺序取，前台已经知道是
+    /// shell，从本机的 OSC 7 开始，ssh 里远端报的 OSC 7 不用。都没有时是空的。
+    fn fallback_label(&self) -> String {
+        let pgid = self.foreground_pgid();
+        let label = if self.busy(pgid) {
+            pgid.and_then(|g| u32::try_from(g).ok())
+                .and_then(program_name)
+        } else {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            working_dir_of(|| Foreground::Shell, || self.cwd(), || self.shell_cwd())
+                .map(|dir| dir_label(&dir, home.as_deref()))
+        };
+        // 进程名、目录名都可能带控制字符或者 bidi 字符，和程序设的标题一样清理。
+        label
+            .map(|l| crate::tabbar::display_title(&l))
+            .unwrap_or_default()
     }
 
     /// 用户起的名字（Rename 对话框里预填它）。
@@ -503,12 +578,33 @@ impl Pane {
         self.custom_title.as_deref()
     }
 
-    fn refresh_title(&mut self) {
-        let shown = self.custom_title.as_ref().unwrap_or(&self.auto_title);
-        if *shown != self.title {
-            self.title = shown.clone();
-            self.title_generation += 1;
+    /// 显示哪个标题，按优先级：
+    /// 1. 用户起的名字（Rename tab）；
+    /// 2. 程序用 OSC 0/2 设的标题；
+    /// 3. 前台不是 shell 时，前台程序的名字（vim、cargo、ssh）；
+    /// 4. 前台是 shell 时，工作目录的最后一段，家目录显示 `~`；
+    /// 5. [`DEFAULT_TITLE`]。
+    ///
+    /// 3、4 都是 `fallback_title`，按前台是谁二选一（[`Pane::fallback_label`]）。
+    fn shown_title(&self) -> &str {
+        [
+            self.custom_title.as_deref().unwrap_or_default(),
+            &self.auto_title,
+            &self.fallback_title,
+        ]
+        .into_iter()
+        .find(|t| !t.is_empty())
+        .unwrap_or(DEFAULT_TITLE)
+    }
+
+    /// 显示的标题变了才加 `title_generation`。返回变了没有。
+    fn refresh_title(&mut self) -> bool {
+        if self.shown_title() == self.title {
+            return false;
         }
+        self.title = self.shown_title().to_owned();
+        self.title_generation += 1;
+        true
     }
 
     /// 子进程用 OSC 7 报告的工作目录。host 不是本机（ssh 里的会话）时是 None：那是远端的
@@ -736,6 +832,35 @@ pub enum Foreground {
     Shell,
     /// 在跑别的程序；`cwd` 是它此刻的工作目录，读不到时是 None。
     Program { cwd: Option<PathBuf> },
+}
+
+/// 什么标题来源都没有时 tab 上显示的名字（[`Pane::shown_title`] 的第 5 级）。
+pub const DEFAULT_TITLE: &str = "Shell";
+
+/// 后备标题两次查询之间至少隔这么久。查一次要读前台进程组和进程表（提交说明里有实测）。
+pub const TITLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn title_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|t| now.duration_since(t) >= TITLE_INTERVAL)
+}
+
+/// 前台程序给人看的名字，按路径和 argv 取（认得出的 agent 用它的名字，见
+/// [`crate::closing::process_name`]）。别的用户的进程（`sudo vim` 里的 sudo）读得到路径、读不到
+/// argv，用可执行文件名。
+fn program_name(pid: u32) -> Option<String> {
+    kelp_agents::process::process(pid)
+        .and_then(|info| crate::closing::process_name(std::slice::from_ref(&info), pid as i32))
+}
+
+/// 目录在 tab 上的名字：家目录是 `~`，根目录是 `/`，其余是最后一段。
+fn dir_label(dir: &Path, home: Option<&Path>) -> String {
+    if home.is_some_and(|h| h == dir) {
+        return "~".to_owned();
+    }
+    dir.file_name().map_or_else(
+        || dir.to_string_lossy().into_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// [`Pane::working_dir`] 的取舍：`foreground` 是前台是谁（[`Pane::foreground_cwd`]），
@@ -2197,6 +2322,127 @@ mod tests {
         assert_eq!(run.pane.title, "mytab");
     }
 
+    /// 反复报"有活动"，每次把时间往前拨一个间隔（不用真等限频），直到标题变成 `want`。
+    fn settle_title(pane: &mut Pane, want: &str) {
+        let mut now = std::time::Instant::now();
+        let deadline = now + Duration::from_secs(10);
+        while pane.title != want {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "title stayed {:?}, wanted {want:?}",
+                pane.title
+            );
+            now += TITLE_INTERVAL;
+            pane.title_activity(now);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 第 1 级：用户起的名字。
+    #[test]
+    fn title_level_1_is_the_custom_name() {
+        let mut run = spawn("sleep 2");
+        run.pane.set_title("vim main.rs");
+        run.pane.set_custom_title(Some("server"));
+        assert_eq!(run.pane.title, "server");
+    }
+
+    /// 第 2 级：程序设的标题，有了它就不去查进程。
+    #[test]
+    fn title_level_2_is_the_program_title() {
+        let mut run = spawn("sleep 2");
+        run.pane.set_title("vim main.rs");
+        assert_eq!(run.pane.title, "vim main.rs");
+        let later = std::time::Instant::now() + TITLE_INTERVAL;
+        assert!(!run.pane.title_activity(later));
+        assert_eq!(run.pane.last_fallback, None, "queried processes needlessly");
+        // 程序把标题清空：换成后备标题（这里是 shell 的目录）。
+        run.pane.set_title("");
+        assert_ne!(run.pane.title, "vim main.rs");
+        assert_ne!(run.pane.title, DEFAULT_TITLE);
+    }
+
+    /// 第 3 级：前台是别的程序时用它的名字。结果不变时 `title_generation` 不动。
+    #[test]
+    fn title_level_3_is_the_foreground_program() {
+        let mut run = spawn("set -m; sleep 30; true");
+        settle_title(&mut run.pane, "sleep");
+        let generation = run.pane.title_generation;
+        let later = std::time::Instant::now() + 10 * TITLE_INTERVAL;
+        assert!(!run.pane.title_activity(later));
+        assert_eq!(run.pane.title_generation, generation);
+    }
+
+    /// 第 4 级：前台是 shell 时用目录的最后一段（清理过），家目录是 `~`，根目录是 `/`。
+    #[test]
+    fn title_level_4_is_the_shell_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("src\u{202E}lle\u{1b}");
+        std::fs::create_dir(&dir).unwrap();
+        let mut run = spawn_in("read x", Some(dir));
+        settle_title(&mut run.pane, "srclle");
+
+        let home = Path::new("/Users/u");
+        assert_eq!(dir_label(home, Some(home)), "~");
+        assert_eq!(dir_label(&home.join("src"), Some(home)), "src");
+        assert_eq!(dir_label(Path::new("/"), Some(home)), "/");
+        assert_eq!(dir_label(home, None), "u");
+    }
+
+    /// 第 5 级：什么都没有时是 Shell。子进程退出后前台不会再变，也不再查。
+    #[test]
+    fn title_level_5_is_shell() {
+        let mut run = spawn("exit 0");
+        assert_eq!(run.pane.title, DEFAULT_TITLE);
+        let status = wait_exit(&run.notes);
+        run.pane.exited = Some(status);
+        assert!(!run.pane.title_activity(std::time::Instant::now()));
+        assert_eq!(run.pane.title, DEFAULT_TITLE);
+        assert_eq!(run.pane.title_generation, 0);
+    }
+
+    /// 自定义名字压过后备标题；清掉后回到后备标题。
+    #[test]
+    fn a_custom_title_wins_over_the_fallback() {
+        let mut run = spawn("set -m; sleep 30; true");
+        settle_title(&mut run.pane, "sleep");
+        run.pane.set_custom_title(Some("server"));
+        assert_eq!(run.pane.title, "server");
+        let later = std::time::Instant::now() + 10 * TITLE_INTERVAL;
+        assert!(!run.pane.title_activity(later));
+        assert_eq!(run.pane.title, "server");
+        run.pane.set_custom_title(None);
+        assert_eq!(run.pane.title, "sleep");
+    }
+
+    /// 限频：一个间隔里只查一次，挡掉的那次记下来，到点由 `title_timer` 补上；补完以后不再
+    /// 要求醒来（空闲时不轮询）。
+    #[test]
+    fn fallback_queries_are_rate_limited_and_caught_up() {
+        let mut run = spawn("sleep 2");
+        let t0 = std::time::Instant::now();
+        run.pane.title_activity(t0);
+        assert_eq!(run.pane.last_fallback, Some(t0));
+        // 算过以后还欠一次确认（前台常常在输出之后才换）。
+        assert_eq!(run.pane.agent_wake(t0), Some(t0 + TITLE_INTERVAL));
+        // 刚算过：再来活动不查，到点补。
+        let t1 = t0 + TITLE_INTERVAL / 2;
+        assert!(!run.pane.title_activity(t1));
+        assert_eq!(run.pane.last_fallback, Some(t0));
+        assert_eq!(run.pane.agent_wake(t1), Some(t0 + TITLE_INTERVAL));
+        assert!(!run.pane.title_timer(t1));
+        let t2 = t0 + TITLE_INTERVAL;
+        run.pane.title_timer(t2);
+        assert_eq!(run.pane.last_fallback, Some(t2));
+        assert_eq!(run.pane.agent_wake(t2), None);
+        assert!(!run.pane.title_timer(t2 + TITLE_INTERVAL));
+        assert_eq!(run.pane.last_fallback, Some(t2));
+    }
+
     /// 子进程最后报告的 OSC 7（`printf` 的格式串）经过 kelp-vt 之后，`Pane::cwd` 看到什么。
     fn osc7_cwd(reports: &str) -> Option<PathBuf> {
         let config = crate::app::term_config(
@@ -2612,7 +2858,7 @@ mod tests {
         let mut run = spawn("sleep 1");
         assert_eq!(
             (run.pane.title.as_str(), run.pane.title_generation),
-            ("", 0)
+            (DEFAULT_TITLE, 0)
         );
         run.pane.set_title("⠋ fix \u{202E}parser");
         assert_eq!(run.pane.title, "fix parser");

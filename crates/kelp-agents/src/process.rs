@@ -4,7 +4,8 @@
 //! 每个进程的可执行文件路径和 argv → 按路径认 Claude / Codex。
 //!
 //! 只看可执行文件路径，不看用户敲的命令：用户常给 `claude`、`codex` 配 alias，带着权限绕过
-//! 参数（调研 §5）。`proc_pidpath` 和 `KERN_PROCARGS2` 只能查同一用户的进程，正好够用。
+//! 参数（调研 §5）。`KERN_PROCARGS2` 只能查同一用户的进程，正好够用；`proc_pidpath` 别的用户的
+//! 进程也读得到（实测：root 的 launchd）。
 
 use std::path::{Path, PathBuf};
 
@@ -108,6 +109,24 @@ pub fn process_group(pgid: i32) -> Vec<ProcInfo> {
 pub fn process_group(_pgid: i32) -> Vec<ProcInfo> {
     // TODO(linux): 读 /proc/<pid>/stat 的 pgrp、/proc/<pid>/exe 和 cmdline。
     Vec::new()
+}
+
+/// 一个进程的可执行文件路径和 argv，和 [`process_group`] 里的一项一样。进程已经退出时是
+/// None；别的用户的进程（`sudo`）读得到路径，读不到 argv（是空的）。
+#[cfg(target_os = "macos")]
+pub fn process(pid: u32) -> Option<ProcInfo> {
+    let raw = libc::pid_t::try_from(pid).ok()?;
+    Some(ProcInfo {
+        pid,
+        exe: exe_path(raw)?,
+        argv: argv(raw).unwrap_or_default(),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process(_pid: u32) -> Option<ProcInfo> {
+    // TODO(linux): /proc/<pid>/exe 和 cmdline，和 process_group 一起做。
+    None
 }
 
 /// 进程的父进程 pid（`proc_pidinfo` 的 `pbi_ppid`）。查不到（进程已退出、别的用户的）时是 None。
@@ -359,6 +378,28 @@ mod tests {
             args(&["sleep", "--flag", "5"])
         );
         assert!(parse_procargs(&[1, 0]).is_none());
+    }
+
+    /// 单个进程：路径和 argv。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn reads_one_real_process() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let info = process(child.id());
+        child.kill().unwrap();
+        let _ = child.wait();
+        let info = info.unwrap();
+        assert_eq!(info.exe, Path::new("/bin/sleep"));
+        assert_eq!(info.argv, ["/bin/sleep", "5"]);
+        // 已经退出、被回收的进程查不到。
+        assert_eq!(process(child.id()), None);
+        // 别的用户的进程：路径读得到，argv 读不到（launchd 是 root 的）。
+        let launchd = process(1).unwrap();
+        assert_eq!(launchd.exe, Path::new("/sbin/launchd"));
+        assert!(launchd.argv.is_empty(), "{:?}", launchd.argv);
     }
 
     #[test]
