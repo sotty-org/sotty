@@ -489,6 +489,11 @@ struct Pane {
 - `TabId` 用 slotmap，这样 tab 在 UI 层面换窗口（原生方案里把 tab 拖出去）时 ID 不变。
 - `Pane` 单独作为一层，现在多一层间接，换来以后分屏时不用改 agent 集成和 IPC：它们都按 `pane_id` 寻址。
 - 关闭 tab：发 `PtyMsg::Shutdown` → PTY 线程退出 → drop 掉 `Pty` → 从 slotmap 移除。【事实】alacritty 的 `Pty::drop` 会给子进程发 `SIGHUP`，然后**阻塞调用** `child.wait()`（`tty/unix.rs` L309–L320）。所以 **drop 必须发生在 PTY 线程里，不能在主线程**，否则一个忽略 SIGHUP 的子进程会卡住 UI。主线程不 join PTY 线程，让它自己退出。如果前台进程不是 shell（说明有程序在跑），弹确认框。v1 先只在 Claude Code 或 Codex 运行时确认。
+- 挂断（2026-10-21，§9 #5）：
+  - `Pty::drop` 的顺序是：发 SIGHUP，**关掉 master**，等子进程退出。上游 alacritty 是等完才关 master。关掉以后内核挂断终端：前台进程组收到 SIGHUP，读 tty 的进程拿到 EOF。
+  - 不发 SIGKILL。子进程忽略 SIGHUP、又不读写 tty 时（比如 `sh -c "trap '' HUP; sleep 600"`），PTY 线程会一直等到它自己退出。线程等待之前先放掉内核（连同 scrollback）和 listener，所以每个这样的 tab 只留下一个阻塞的线程。挂断 1 s 后子进程还没退出，记一条 warn（带 pid），之后也不发 SIGKILL（用户确认过；测试 `a_child_that_outlives_the_hangup_does_not_hold_the_core` 在 1.5 s 时检查子进程还活着）。Ghostty（MIT，`src/termio/Exec.zig` 的 `killPid`）也是一直等，不强杀。
+  - app 退出时不等这些线程：没有任何地方 join PTY 线程，`main` 返回后进程直接结束。测试是 `pane.rs` 的 `quitting_does_not_wait_for_a_child_that_ignores_the_hangup`。
+  - `Pane` 持有的 `ForegroundProbe` 是 master 的一份 dup，只要它还开着，挂断就会推迟。所以 probe 不能比 `Pane` 活得久。`Pane` 在主线程上 drop 时 probe 也一起关掉。
 
 ---
 
@@ -652,11 +657,25 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
 | 2 | 10 个 tab、每个 1 万行 scrollback 时，resize 一次 reflow 的总耗时 | 用 alacritty 后端实测，kelp-vt 好了再测一次 |
 | 3 | 跨屏拖动窗口（scale 2 和 1 之间）时，surface 和图集重建是否正常 | 需要外接显示器 |
 | 4 | 从 Finder 启动时 `LANG` 是否为空，以及 login shell 会不会补上 | 打包成 .app 后检查 |
-| 5 | 关闭 tab 时（drop 会发 SIGHUP，见 §4.5），shell 里用 `nohup` 或 `disown` 挂起的后台作业会怎样；子进程忽略 SIGHUP 时，PTY 线程会不会一直挂着 | 实测；必要时加超时，超时后发 SIGKILL |
+| 5 | 关闭 tab 时（drop 会发 SIGHUP，见 §4.5），shell 里用 `nohup` 或 `disown` 挂起的后台作业会怎样；子进程忽略 SIGHUP 时，PTY 线程会不会一直挂着 | **已修**（2026-10-21），见下面的说明和 §4.5「挂断」 |
 | 6 | `kelp` CLI 的冷启动时间（目标 < 5 ms） | hyperfine |
 | 7 | 进程探测每个 pid 的耗时 | 微基准 |
 | 8 | 子进程会不会继承 Kelp 里非 CLOEXEC 的 fd（比如 Metal 或 CoreText 打开的） | 已验证、已修（2026-10-21）：会，漏的是 Metal 的 shader 缓存文件。见 §2.2「继承的 fd」 |
 | 9 | ConPTY 加旁加载 `conpty.dll` 后，kitty 键盘协议能不能透传（Windows 阶段再做） | Windows 实测 |
+
+**#5 实测**（2026-10-21，`kelp-term/tests/pty_io.rs` 的 `hangup_ends_zsh_*`；zsh 用 `-f -i` 启动，不读 rc，`HISTFILE` 指向临时文件）。"修之后"的耗时是在实验版上测的（先关 master，然后直接 wait）；最终版本多了一个 10 ms 的 `try_wait` 轮询，测试只要求 1 s 内结束：
+
+| 场景 | 修之前 | 修之后 |
+|---|---|---|
+| zsh 普通后台作业 `sleep 30 &` | 0.6 s 结束，作业被 HUP 杀掉 | 0.1 s，结果相同 |
+| zsh `&!`（disown） | 0.05 s，作业活着 | 0.1 s，结果相同 |
+| zsh `nohup sleep 30 &` | **卡住**：zsh 停在 `?Es`（正在退出） | 0.06 s，nohup 的作业活着 |
+| zsh 提示符下执行过 `trap '' HUP` | **卡住**：zsh 一直读 tty | 0.07 s，zsh 读到 EOF 后退出 |
+| zsh 前台跑着一个忽略 HUP 的程序 | **卡住**：zsh 停在 `?E`，SIGKILL 也解不开 | 0.08 s，zsh 退出，那个程序活着 |
+| 子进程本身忽略 HUP，又不碰 tty | 卡到它自己退出 | 不变，但内核已经放掉（`a_child_that_outlives_the_hangup_does_not_hold_the_core`） |
+
+- 【推断】卡在 `?E` 的原因：会话首进程退出时，XNU 先给前台进程组发 SIGHUP，再调 `ttywait` 等 tty 的输出排空，条件是 tty 还处于 `TS_CONNECTED` 状态（xnu f6217f891a 的 `bsd/kern/kern_exit.c` 里 `proc_exit` 的 "Controlling process" 段，以及 `bsd/kern/tty.c` 的 `ttywait`）。PTY 线程是 master 唯一的读者，那时它正阻塞在 `wait()` 上，没人读输出，退出就停在那里。关掉 master 之后 tty 不再是 connected，等待随之结束。这和实测相符，但没有在内核里加探针确认。
+- 集成测试必须在发 `Shutdown` 的同时关掉 `ForegroundProbe`。第一次写测试时 probe 没关，四个用例都卡住，原因就是这份 dup。
 
 ---
 

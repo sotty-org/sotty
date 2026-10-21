@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -95,10 +96,14 @@ struct Running {
 }
 
 fn spawn_sh(script: &str, env: &[(&str, &str)]) -> Running {
+    spawn("/bin/sh", &["-c", script], env)
+}
+
+fn spawn(program: &str, args: &[&str], env: &[(&str, &str)]) -> Running {
     let options = Options {
         shell: Some(Shell::new(
-            "/bin/sh".into(),
-            vec!["-c".into(), script.into()],
+            program.into(),
+            args.iter().map(|arg| arg.to_string()).collect(),
         )),
         drain_on_exit: true,
         env: env
@@ -284,6 +289,160 @@ fn shutdown_hangs_up_child_and_joins() {
         run.sender
             .send(PtyMsg::Input(b"x".as_slice().into()))
             .is_err()
+    );
+}
+
+/// 等输出里出现 `needle`，返回到那时为止的全部输出。
+fn wait_output(handler: &FairMutex<Recorder>, needle: &str) -> String {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let output = String::from_utf8_lossy(&handler.lock().output).into_owned();
+        if output.contains(needle) {
+            return output;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never saw {needle:?}: {output:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 等线程结束，最多等 `limit`。
+fn joins_within(thread: &JoinHandle<()>, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while !thread.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    thread.is_finished()
+}
+
+/// 杀掉输出里 `PID=<n>` 报出来的进程所在的进程组（测试留下的后台作业）。
+fn kill_reported(output: &str) {
+    for pid in output.split("PID=").skip(1).filter_map(|rest| {
+        rest.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<i32>()
+            .ok()
+    }) {
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    }
+}
+
+/// #5：在交互式 zsh 里输入 `input`（要输出 `READY`），然后关 tab，PTY 线程要在 1 s 内结束。
+///
+/// zsh 用 `-f` 起，不读用户的 rc；`HISTFILE` 指向临时文件，不碰用户的历史。输入里写成
+/// `RE''ADY`，免得回显的命令行先匹配上。
+fn hangup_ends_zsh(input: &str) {
+    if !Path::new("/bin/zsh").exists() {
+        eprintln!("skipped: no /bin/zsh");
+        return;
+    }
+    let hist = tempfile_path("zsh-hist");
+    let Running {
+        handler,
+        sender,
+        thread,
+        child_pid,
+        probe,
+        ..
+    } = spawn(
+        "/bin/zsh",
+        &["-f", "-i"],
+        &[("HISTFILE", hist.to_str().unwrap())],
+    );
+    sender
+        .send(PtyMsg::Input(format!("{input}\n").into_bytes().into()))
+        .unwrap();
+    let output = wait_output(&handler, "READY");
+    let started = Instant::now();
+    // 和 kelp-app 的 `Pane::drop` 一样：发 Shutdown，同时关掉 probe 持有的 master dup。
+    // probe 不关的话 master 还开着，终端不会挂断（`Pty::foreground_probe` 的文档）。
+    sender.send(PtyMsg::Shutdown).unwrap();
+    drop(probe);
+    let joined = joins_within(&thread, Duration::from_secs(1));
+    let took = started.elapsed();
+    kill_reported(&output);
+    if !joined {
+        unsafe { libc::killpg(child_pid as i32, libc::SIGKILL) };
+    }
+    let _ = std::fs::remove_file(&hist);
+    assert!(joined, "PTY thread still running {took:?} after shutdown");
+}
+
+fn tempfile_path(tag: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    std::env::temp_dir().join(format!(
+        "kelp-test-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+#[test]
+fn hangup_ends_zsh_with_a_background_job() {
+    hangup_ends_zsh("sleep 30 & echo PID=$! RE''ADY");
+}
+
+#[test]
+fn hangup_ends_zsh_with_a_disowned_job() {
+    hangup_ends_zsh("sleep 30 &! echo PID=$! RE''ADY");
+}
+
+/// 修之前卡住：zsh 停在退出途中（`ps` 显示 `?Es`），因为没人读 master。
+#[test]
+fn hangup_ends_zsh_with_a_nohup_job() {
+    hangup_ends_zsh("nohup sleep 30 >/dev/null 2>&1 & echo PID=$! RE''ADY");
+}
+
+/// 修之前卡住：zsh 不理 SIGHUP，一直读 tty。关掉 master 后它读到 EOF 退出。
+#[test]
+fn hangup_ends_zsh_that_ignores_sighup() {
+    hangup_ends_zsh("trap '' HUP; echo RE''ADY");
+}
+
+/// 修之前卡住，连 SIGKILL 都解不开。前台的程序自己忽略 SIGHUP，会活下来（这是它的选择），
+/// 但 zsh 要能退出。
+#[test]
+fn hangup_ends_zsh_running_a_program_that_ignores_sighup() {
+    hangup_ends_zsh(r#"sh -c 'trap "" HUP; echo PID=$$ RE""ADY; while :; do sleep 1; done'"#);
+}
+
+/// 子进程忽略 SIGHUP、又不碰 tty：挂断对它没用，PTY 线程会一直 wait。过了宽限期也不发
+/// SIGKILL（用户定的）。这时内核和 scrollback 要已经放掉，卡住的只剩线程本身。
+#[test]
+fn a_child_that_outlives_the_hangup_does_not_hold_the_core() {
+    let Running {
+        handler,
+        sender,
+        thread,
+        child_pid,
+        probe,
+        ..
+    } = spawn_sh("trap '' HUP; echo READY; exec sleep 60", &[]);
+    wait_output(&handler, "READY");
+    let core = Arc::downgrade(&handler);
+    drop(handler);
+    sender.send(PtyMsg::Shutdown).unwrap();
+    drop(probe);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while core.strong_count() > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let released = core.strong_count() == 0;
+    // 挂断之后等满宽限期（1 s）再多等一会儿：只记 warn，不发 SIGKILL，子进程还活着。
+    std::thread::sleep(Duration::from_millis(1500));
+    let alive = unsafe { libc::kill(child_pid as i32, 0) } == 0;
+    let still_waiting = !thread.is_finished();
+    unsafe { libc::killpg(child_pid as i32, libc::SIGKILL) };
+    assert!(released, "the PTY thread still holds the core");
+    assert!(alive, "the child was killed after the grace period");
+    assert!(still_waiting, "the child should have outlived the hangup");
+    assert!(
+        joins_within(&thread, TIMEOUT),
+        "PTY thread did not end after SIGKILL"
     );
 }
 
