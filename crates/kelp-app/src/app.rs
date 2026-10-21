@@ -255,12 +255,10 @@ pub struct App {
     config: Config,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
     config_problems: Vec<String>,
-    /// 上次告诉过用户的配置、主题和字体问题，按 [`config::problem_keys`] 的口径（去掉结尾
-    /// 说明）。重载后问题没变就不再弹提示。
-    reported_problems: Vec<String>,
-    /// 最近一次 [`App::report_problems`] 的代号，后台算完的结果只认这一次的。
-    problem_generation: u64,
-    /// 上次选主题时的问题（已经算在 `reported_problems` 里）。系统换明暗时只换掉这一部分。
+    /// 配置问题的提示：报过什么、哪一次报告是最新的（[`ProblemNotices`]）。
+    notices: ProblemNotices,
+    /// 上次选主题时的问题。报告在结束时才接上它（[`ProblemNotices::finish`]），系统换明暗时
+    /// 只换掉这一部分。
     theme_problems: Vec<String>,
     /// 已经提示过缺 Nerd Font。只在用户换了字体族或回退列表之后才会再提示（改字号不算）。
     nerd_font_noted: bool,
@@ -382,8 +380,7 @@ impl App {
             font_size: loaded.config.font.size,
             blink: crate::blink::Blink::new(loaded.config.cursor.blink, Instant::now()),
             config: loaded.config,
-            reported_problems: config::problem_keys(&loaded.problems),
-            problem_generation: 0,
+            notices: ProblemNotices::new(config::problem_keys(&loaded.problems)),
             config_problems: loaded.problems,
             theme_problems: Vec::new(),
             nerd_font_noted: false,
@@ -484,8 +481,7 @@ impl App {
 
         // 窗口还隐藏着，先选好主题再交给渲染器，第一帧就是对的颜色（kelp-shell.md §8.4）。
         let resolved = self.select_theme(&window);
-        self.theme_problems = resolved.problems.clone();
-        self.config_problems.extend(resolved.problems);
+        self.theme_problems = resolved.problems;
         let mut render = render_config(&self.config);
         render.theme = resolved.theme;
 
@@ -545,7 +541,7 @@ impl App {
         let report = ProblemReport {
             problems: std::mem::take(&mut self.config_problems),
             closing: Some(STARTUP_CLOSING),
-            reload: None,
+            kind: ReportKind::Startup,
         };
         self.report_problems(report, missing_fonts);
         Ok(())
@@ -938,11 +934,7 @@ impl App {
         }
         // 配置本身的问题照旧，只换掉主题那部分，下次重载才能和它比。
         let previous = std::mem::replace(&mut self.theme_problems, resolved.problems);
-        self.reported_problems = reload::replace_theme_problems(
-            &self.reported_problems,
-            &config::problem_keys(&previous),
-            &config::problem_keys(&self.theme_problems),
-        );
+        self.notices.replace_theme(&previous, &self.theme_problems);
         self.apply_theme(resolved.theme);
     }
 
@@ -1151,9 +1143,7 @@ impl App {
                 let changes = reload::Changes::between(&self.config, &loaded.config);
                 self.config = loaded.config;
                 let font = self.apply_config(&changes);
-                let mut problems = loaded.problems;
-                problems.extend(self.theme_problems.iter().cloned());
-                (problems, font, None)
+                (loaded.problems, font, None)
             }
         };
         // 字体问题也算进来：字体换不上时配置会改回旧字体，之后每次保存都会再试一次、再报一次，
@@ -1162,7 +1152,7 @@ impl App {
         let report = ProblemReport {
             problems,
             closing,
-            reload: Some(manual),
+            kind: ReportKind::Reload { manual },
         };
         self.report_problems(report, font.missing);
         self.watch_config();
@@ -1170,65 +1160,40 @@ impl App {
 
     /// 告诉用户配置的问题，加上装不上的字体。有字体装不上时，猜写错的提示要列已安装的字体
     /// （没加载过字体的进程里第一次要 0.8–2.7 s，见 [`installed_font_families`]），放到后台
-    /// 线程算，算完经 [`UserEvent::ConfigProblems`] 回到 [`Self::finish_problems`]。每次都换
-    /// 一个代号，之后又有重载时，前一次的结果作废。
-    fn report_problems(&mut self, mut report: ProblemReport, missing_fonts: Vec<String>) {
-        self.problem_generation += 1;
-        let generation = self.problem_generation;
+    /// 线程算，算完经 [`UserEvent::ConfigProblems`] 回到 [`Self::finish_problems`]。代号和取代的
+    /// 规则见 [`ProblemNotices`]。
+    fn report_problems(&mut self, report: ProblemReport, missing_fonts: Vec<String>) {
+        let generation = self.notices.begin(report.kind);
         if missing_fonts.is_empty() {
-            self.finish_problems(report);
+            self.finish_problems(generation, report);
             return;
         }
-        let family = self.config.font.family.clone();
         let proxy = self.proxy.clone();
-        let spawned = std::thread::Builder::new()
-            .name("kelp-font-hints".into())
-            .spawn({
-                let mut report = report.clone();
-                let missing_fonts = missing_fonts.clone();
-                let family = family.clone();
-                move || {
-                    report.problems.extend(font_problems(
-                        &missing_fonts,
-                        &family,
-                        installed_font_families,
-                    ));
+        let spawn = |job: FontJob| {
+            std::thread::Builder::new()
+                .name("kelp-font-hints".into())
+                .spawn(move || {
+                    let report = job();
                     let _ = proxy.send_event(UserEvent::ConfigProblems(generation, report));
-                }
-            });
-        // 起不了线程：不猜写错的名字，照样报。
-        if let Err(err) = spawned {
-            warn!("could not start the font hint thread: {err}");
-            report
-                .problems
-                .extend(font_problems(&missing_fonts, &family, Vec::new));
-            self.finish_problems(report);
+                })
+                .map(drop)
+        };
+        let family = self.config.font.family.clone();
+        if let Some(report) = with_font_problems(report, missing_fonts, family, spawn) {
+            self.finish_problems(generation, report);
         }
     }
 
-    /// 弹提示，记下报过的问题。启动时有问题就报；重载时去掉结尾说明再和上次比（同一个问题
-    /// 启动时说 "using the default"，重载时说 "keeping the previous value"，不能算新问题），
-    /// 有新问题或者是手动重载才报。
-    fn finish_problems(&mut self, mut report: ProblemReport) {
-        let keys = config::problem_keys(&report.problems);
-        let show = match report.reload {
-            None => !report.problems.is_empty(),
-            Some(manual) => {
-                let show = reload::should_report(&keys, &self.reported_problems, manual);
-                config::cap(&mut report.problems);
-                for problem in &report.problems {
-                    warn!("config: {}", crate::sanitize::clean(problem, 300));
-                }
-                show
-            }
-        };
-        if show && let Some(w) = &self.window {
-            show_notice(
-                &w.window,
-                &config_problem_detail(&report.problems, report.closing),
-            );
+    /// 报告齐了：接上现在的主题问题，该提示就提示（[`ProblemNotices::finish`]）。
+    fn finish_problems(&mut self, generation: u64, report: ProblemReport) {
+        let detail = self
+            .notices
+            .finish(generation, report, &self.theme_problems);
+        if let Some(detail) = detail
+            && let Some(w) = &self.window
+        {
+            show_notice(&w.window, &detail);
         }
-        self.reported_problems = keys;
     }
 
     /// 把新配置里变了的部分用上。返回字体的问题；主题的问题记在 `theme_problems` 里。
@@ -2900,9 +2865,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::ConfigChanged => self.reload_debounce.poke(Instant::now()),
             UserEvent::SettingsFailed(reason) => self.settings_failed(&reason),
             UserEvent::ConfigProblems(generation, report) => {
-                if generation == self.problem_generation {
-                    self.finish_problems(report);
-                }
+                self.finish_problems(generation, report);
             }
             UserEvent::TerminateRequested => {
                 // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
@@ -3224,14 +3187,144 @@ pub(crate) fn wake_plan(
     }
 }
 
-/// 一次要告诉用户的配置问题（[`App::report_problems`]）。装不上的字体排在最后，在后台补上。
+/// 一次要告诉用户的配置问题（[`App::report_problems`]）。装不上的字体的说明在后台补在后面，
+/// 主题的问题在结束时接上（[`ProblemNotices::finish`]）。
 #[derive(Clone, Debug)]
 pub struct ProblemReport {
     problems: Vec<String>,
     /// 提示末尾的说明（[`STARTUP_CLOSING`]、[`KEPT_PREVIOUS`]）。
     closing: Option<&'static str>,
-    /// 重载时为 Some（值是不是手动重载），启动时为 None。
-    reload: Option<bool>,
+    kind: ReportKind,
+}
+
+/// 报告从哪里来，决定什么时候提示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportKind {
+    /// 启动：有问题就提示。
+    Startup,
+    /// 重载：有新问题，或者是手动重载（`manual`）时才提示。
+    Reload { manual: bool },
+}
+
+impl ReportKind {
+    /// 还没提示的 `self` 被 `newer` 取代：新报告接着 `self` 该有的提示。被取代的是启动报告时
+    /// 按启动的规则；手动重载被自动重载取代时仍按手动。否则"启动后几秒内配置文件变了"、
+    /// "手动 Reload 后紧跟着一次自动重载"时，该有的提示会丢。
+    fn absorb(self, newer: ReportKind) -> ReportKind {
+        match (self, newer) {
+            (ReportKind::Startup, _) | (_, ReportKind::Startup) => ReportKind::Startup,
+            (ReportKind::Reload { manual: a }, ReportKind::Reload { manual: b }) => {
+                ReportKind::Reload { manual: a || b }
+            }
+        }
+    }
+}
+
+/// 配置问题的提示，App 之外可测：
+/// - 每次报告 [`begin`](Self::begin) 拿一个代号，结束时只认最新的代号，旧的结果（后台算完
+///   得晚的）直接丢掉；
+/// - 被取代的报告还没提示时，它的种类并进新报告（[`ReportKind::absorb`]）；
+/// - 记下报过的问题（[`config::problem_keys`] 的口径，去掉结尾说明），重载时问题没变就不弹。
+#[derive(Debug)]
+struct ProblemNotices {
+    latest: u64,
+    /// 最新那次报告还没结束时，它（并过被取代的）的种类。
+    pending: Option<ReportKind>,
+    reported: Vec<String>,
+}
+
+impl ProblemNotices {
+    /// `reported`：启动前已经算报过的问题（读配置时发现的）。
+    fn new(reported: Vec<String>) -> Self {
+        ProblemNotices {
+            latest: 0,
+            pending: None,
+            reported,
+        }
+    }
+
+    /// 开始一次报告，返回它的代号。之前还没结束的报告就此作废。
+    fn begin(&mut self, kind: ReportKind) -> u64 {
+        self.latest += 1;
+        self.pending = Some(match self.pending {
+            Some(earlier) => earlier.absorb(kind),
+            None => kind,
+        });
+        self.latest
+    }
+
+    /// 结束一次报告：接上现在的主题问题 `theme`，记下报过的问题。要提示时返回提示的正文；
+    /// 代号不是最新的（已经被取代）时什么也不做，返回 None。
+    fn finish(
+        &mut self,
+        generation: u64,
+        report: ProblemReport,
+        theme: &[String],
+    ) -> Option<String> {
+        if generation != self.latest {
+            return None;
+        }
+        let kind = self.pending.take()?;
+        let mut problems = report.problems;
+        problems.extend(theme.iter().cloned());
+        let keys = config::problem_keys(&problems);
+        let show = match kind {
+            ReportKind::Startup => !problems.is_empty(),
+            ReportKind::Reload { manual } => {
+                let show = reload::should_report(&keys, &self.reported, manual);
+                config::cap(&mut problems);
+                for problem in &problems {
+                    warn!("config: {}", crate::sanitize::clean(problem, 300));
+                }
+                show
+            }
+        };
+        self.reported = keys;
+        show.then(|| config_problem_detail(&problems, report.closing))
+    }
+
+    /// 系统换了明暗、主题重新选过：报过的问题里换掉主题那部分，下次重载才能和它比。
+    fn replace_theme(&mut self, old: &[String], new: &[String]) {
+        self.reported = reload::replace_theme_problems(
+            &self.reported,
+            &config::problem_keys(old),
+            &config::problem_keys(new),
+        );
+    }
+}
+
+/// 在后台线程上把装不上的字体的说明补进报告（[`App::report_problems`]）。
+type FontJob = Box<dyn FnOnce() -> ProblemReport + Send>;
+
+/// 把装不上的字体的说明补进报告。猜写错的名字要列已安装的字体，交给 `spawn` 在后台跑；起不了
+/// 线程时（`spawn` 返回 Err）在这里补上不带猜名的说明，返回 Some 让调用方马上结束报告。
+/// 列字体时 panic 也退回不带猜名的说明。
+fn with_font_problems(
+    report: ProblemReport,
+    missing: Vec<String>,
+    family: String,
+    spawn: impl FnOnce(FontJob) -> std::io::Result<()>,
+) -> Option<ProblemReport> {
+    let fallback = (report.clone(), missing.clone(), family.clone());
+    let job: FontJob = Box::new(move || {
+        let mut report = report;
+        let hinted =
+            std::panic::catch_unwind(|| font_problems(&missing, &family, installed_font_families));
+        report.problems.extend(match hinted {
+            Ok(problems) => problems,
+            Err(_) => font_problems(&missing, &family, Vec::new),
+        });
+        report
+    });
+    if let Err(err) = spawn(job) {
+        warn!("could not start the font hint thread: {err}");
+        let (mut report, missing, family) = fallback;
+        report
+            .problems
+            .extend(font_problems(&missing, &family, Vec::new));
+        return Some(report);
+    }
+    None
 }
 
 /// 换字体的结果：换不上的问题，以及渲染器装不上的字体（说明在 [`App::report_problems`] 里算）。
@@ -4287,6 +4380,113 @@ mod tests {
         let d = render_config(&crate::config::Config::default());
         assert_eq!(d.minimum_contrast, RenderConfig::default().minimum_contrast);
         assert!(!d.bold_is_bright);
+    }
+
+    fn problem_report(problems: &[&str], kind: ReportKind) -> ProblemReport {
+        ProblemReport {
+            problems: problems.iter().map(|p| p.to_string()).collect(),
+            closing: None,
+            kind,
+        }
+    }
+
+    const AUTO: ReportKind = ReportKind::Reload { manual: false };
+    const MANUAL: ReportKind = ReportKind::Reload { manual: true };
+
+    /// 后台算完得晚的旧报告直接丢掉，最新的那次照常提示；同一次不会结束两次。
+    #[test]
+    fn a_superseded_report_is_dropped() {
+        let mut notices = ProblemNotices::new(Vec::new());
+        let old = notices.begin(AUTO);
+        let new = notices.begin(AUTO);
+        assert_eq!(
+            notices.finish(old, problem_report(&["old"], AUTO), &[]),
+            None
+        );
+        assert_eq!(
+            notices.finish(new, problem_report(&["new"], AUTO), &[]),
+            Some("new".to_owned())
+        );
+        assert_eq!(
+            notices.finish(new, problem_report(&["new"], AUTO), &[]),
+            None
+        );
+        // 被丢掉的那次没有记成报过。
+        assert_eq!(notices.reported, ["new"]);
+    }
+
+    /// 启动报告还在后台时配置文件变了：启动时就有的问题照样提示，不因为"已经报过"被吞掉。
+    #[test]
+    fn a_startup_report_taken_over_by_a_reload_still_shows() {
+        let mut notices = ProblemNotices::new(vec!["bad".to_owned()]);
+        let _startup = notices.begin(ReportKind::Startup);
+        let reload = notices.begin(AUTO);
+        assert_eq!(
+            notices.finish(reload, problem_report(&["bad"], AUTO), &[]),
+            Some("bad".to_owned())
+        );
+        // 之后的自动重载按重载的规则：问题没变就不弹。
+        let next = notices.begin(AUTO);
+        assert_eq!(
+            notices.finish(next, problem_report(&["bad"], AUTO), &[]),
+            None
+        );
+    }
+
+    /// 手动 Reload 还在后台时又来了一次自动重载：仍按手动提示（问题没变也提示）。
+    #[test]
+    fn a_manual_reload_taken_over_by_an_automatic_one_still_shows() {
+        let mut notices = ProblemNotices::new(vec!["bad".to_owned()]);
+        let _manual = notices.begin(MANUAL);
+        let auto = notices.begin(AUTO);
+        assert_eq!(
+            notices.finish(auto, problem_report(&["bad"], AUTO), &[]),
+            Some("bad".to_owned())
+        );
+    }
+
+    /// 报告在后台时系统换了明暗：结束时接上的是换过之后的主题问题，换明暗记下的不会被晚到的
+    /// 结果盖掉。
+    #[test]
+    fn a_late_report_uses_the_theme_problems_of_its_finish() {
+        let mut notices = ProblemNotices::new(Vec::new());
+        let old_theme = vec!["theme light missing".to_owned()];
+        let new_theme = vec!["theme dark missing".to_owned()];
+        let generation = notices.begin(AUTO);
+        notices.replace_theme(&old_theme, &new_theme);
+        notices.finish(generation, problem_report(&["font"], AUTO), &new_theme);
+        assert_eq!(notices.reported, ["font", "theme dark missing"]);
+        // 下次重载问题没变：不弹。
+        let next = notices.begin(AUTO);
+        assert_eq!(
+            notices.finish(next, problem_report(&["font"], AUTO), &new_theme),
+            None
+        );
+    }
+
+    /// 起不了后台线程：不猜名，照样把装不上的字体报上去；起得来时交给线程，这里不结束报告。
+    #[test]
+    fn font_problems_are_reported_without_the_thread_too() {
+        let missing = vec!["No Such Font 13".to_owned()];
+        let report = problem_report(&["bad"], ReportKind::Startup);
+        let failed = with_font_problems(
+            report.clone(),
+            missing.clone(),
+            missing[0].clone(),
+            |_job| Err(std::io::Error::other("no threads")),
+        )
+        .unwrap();
+        assert_eq!(
+            failed.problems,
+            ["bad", "Font not found: No Such Font 13, using Menlo"]
+        );
+        let mut handed = None;
+        let started = with_font_problems(report, missing, "x".into(), |job| {
+            handed = Some(job);
+            Ok(())
+        });
+        assert!(started.is_none());
+        assert!(handed.is_some());
     }
 
     /// 配置里写了没装的字体：主字体说明改用了 Menlo，回退列表里的说明跳过了。
