@@ -11,7 +11,7 @@
 - 用户确认后才写入。写之前先备份 `config.toml`，写的时候保留用户配置里的注释；
 - 窗口里另放一个 "Open settings file" 按钮，保留现在 ⌘, 打开配置文件的功能。
 
-UI 文案用英文、sentence case，不用感叹号，不用 sparkles 图标。
+UI 文案用英文，大小写按 AGENTS.md（标题类 title-style，句子 sentence-style），不用感叹号，不用 sparkles 图标。
 
 ## 2. 技术选型
 
