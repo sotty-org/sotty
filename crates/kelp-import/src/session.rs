@@ -18,7 +18,7 @@ use toml_edit::{DocumentMut, Item, TableLike, Value};
 
 use crate::input::{self, ReadError};
 use crate::load::{self, Env};
-use crate::write::{self, Placed};
+use crate::write::{self, Placed, StageError};
 use crate::{Import, Origin, Report, commented};
 
 /// 备份文件名的序号最多试到这么多（同一秒里导入好几次）。
@@ -363,13 +363,13 @@ fn apply_with(
                 discard(Some(p));
                 return Err(e);
             }
-            if let Err(e) = fs::rename(&p.tmp, &base.target) {
-                let target = base.target.clone();
-                discard(Some(p));
-                return Err(failed(&target, e, &applied));
+            let Pending { staged, backup } = p;
+            if let Err(e) = staged.commit() {
+                let _ = fs::remove_file(&backup);
+                return Err(failed(&base.target, e, &applied));
             }
             applied.config = Some(base.target.clone());
-            applied.backup = Some(p.backup);
+            applied.backup = Some(backup);
         }
         _ => {}
     }
@@ -378,8 +378,7 @@ fn apply_with(
 
 /// 准备好、还没 rename 的改写。
 struct Pending {
-    /// 写好新内容的临时文件，和目标在同一个目录。
-    tmp: PathBuf,
+    staged: write::Staged,
     backup: PathBuf,
 }
 
@@ -400,15 +399,14 @@ fn prepare(
     if doc.as_bytes() == base.bytes {
         return Ok(None);
     }
-    let permissions = fs::metadata(&base.target)
-        .map_err(|e| fail(format!("cannot read {}: {e}", load::shown(&base.target))))?
-        .permissions();
-    let tmp = write::temp_beside(&base.target, doc.as_bytes(), Some(&permissions))
-        .map_err(|(path, e)| fail(format!("could not write {}: {e}", load::shown(&path))))?;
-    match backup(config_dir, &base.bytes, &permissions, now) {
-        Ok(backup) => Ok(Some(Pending { tmp, backup })),
+    let staged = write::stage(&base.target, doc.as_bytes()).map_err(|e| match e {
+        StageError::Read(e) => fail(format!("cannot read {}: {e}", load::shown(&base.target))),
+        StageError::Write(path, e) => fail(format!("could not write {}: {e}", load::shown(&path))),
+    })?;
+    match backup(config_dir, &base.bytes, &staged.permissions, now) {
+        Ok(backup) => Ok(Some(Pending { staged, backup })),
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
+            staged.discard();
             Err(fail(format!(
                 "could not back up config.toml in {}: {e}",
                 load::shown(config_dir)
@@ -420,7 +418,7 @@ fn prepare(
 /// 放弃准备好的改写：删掉临时文件和备份（备份是这次新建的，配置没改就用不着）。
 fn discard(pending: Option<Pending>) {
     if let Some(p) = pending {
-        let _ = fs::remove_file(&p.tmp);
+        p.staged.discard();
         let _ = fs::remove_file(&p.backup);
     }
 }
