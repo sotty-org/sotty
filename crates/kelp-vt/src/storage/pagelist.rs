@@ -10,6 +10,14 @@ const PAGE_CELLS: usize = 60_000;
 /// 池里最多留几页备用。
 const POOL_MAX: usize = 2;
 
+/// resize 时要跟着内容走的位置（光标、保存的光标、图片锚点……）：行的稳定编号和列。
+/// `PageList::resize` 返回时它们是新布局里的位置；行号小于 `first_stable()` 表示那一行已经被修剪掉。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Tracked {
+    pub(crate) row: u64,
+    pub(crate) col: u16,
+}
+
 pub(crate) struct PageList {
     pages: VecDeque<Page>,
     pool: Vec<Page>,
@@ -285,10 +293,17 @@ impl PageList {
     /// 改尺寸：把所有行搬进新尺寸的页（列多了补空，少了截断），活动区按底部对齐。
     /// 行数变化时：变少先去掉光标下方的空行，再把顶上的行推进 scrollback；变多时，光标在最后
     /// 一行就先从 scrollback 拉回行，不够（或光标不在最后一行）就在底部补空行。
-    /// 返回光标行号要加上的偏移。
+    /// 返回光标行号要加上的偏移。`tracked` 里的位置换算到新布局（见 [`Tracked`]）：只改行数和截断
+    /// 都不改变行的稳定编号，所以现在原样不动；reflow 会把它们搬到内容的新位置。
     ///
-    /// M1 只截断不 reflow；reflow 在 M3 做（设计文档 §3.6）。
-    pub(crate) fn resize(&mut self, cols: u16, rows: u16, cursor_row: u16) -> i32 {
+    /// M1 只截断不 reflow；reflow 在 M3 做（设计文档 §3.6、`kelp-vt-reflow.md`）。
+    pub(crate) fn resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cursor_row: u16,
+        _tracked: &mut [Tracked],
+    ) -> i32 {
         if cols == self.cols
             && let Some(shift) = self.resize_rows_in_place(rows, cursor_row)
         {
@@ -563,7 +578,7 @@ mod tests {
         assert_eq!(l.pages.len(), 1);
         assert_eq!(l.first_stable(), 5000);
         // 缩小行数时推出活动区的行也不留。
-        l.resize(10, 2, 2);
+        l.resize(10, 2, 2, &mut []);
         l.check();
         assert_eq!(l.history(), 0);
         assert_eq!(l.first_stable(), 5001);
@@ -627,7 +642,7 @@ mod tests {
                                 rng(a.rows as u64) as u16
                             };
                             let serial = a.tail().serial;
-                            let sa = a.resize(a.cols, rows, cursor);
+                            let sa = a.resize(a.cols, rows, cursor, &mut []);
                             let sb = b.rebuild(b.cols, rows, cursor);
                             in_place += usize::from(a.tail().serial == serial);
                             rebuilt += usize::from(a.tail().serial != serial);
@@ -656,17 +671,17 @@ mod tests {
             l.push_row();
         }
         // 光标在最后一行（空行）上方：缩到 2 行时先丢掉光标下方的空行。
-        let shift = l.resize(4, 2, 2);
+        let shift = l.resize(4, 2, 2, &mut []);
         l.check();
         assert_eq!(active(&l), ["line", "line"]);
         assert_eq!(shift, -1);
         // 变多、光标在最后一行：从 scrollback 拉回 3 行（第一次缩窄时已经截成 4 列）。
-        let shift = l.resize(8, 5, 1);
+        let shift = l.resize(8, 5, 1, &mut []);
         l.check();
         assert_eq!(shift, 3);
         assert_eq!(active(&l), ["line"; 5]);
         // 变多、光标不在最后一行：底部补空行。
-        let shift = l.resize(8, 7, 2);
+        let shift = l.resize(8, 7, 2, &mut []);
         l.check();
         assert_eq!(shift, 0);
         assert_eq!(active(&l), ["line", "line", "line", "line", "line", "", ""]);
