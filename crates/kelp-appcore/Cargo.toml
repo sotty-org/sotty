@@ -33,7 +33,3 @@ wgpu = "30.0.1"
 [features]
 # pane 的端到端测试另外在 alacritty 内核上跑一遍作对照，只给测试用。
 alacritty = ["kelp-term/alacritty"]
-# 过渡用：给 kelp-app 的测试用的辅助（`config::parse`、`test_util`、`fake_core`）。第 0 阶段把还在 kelp-app 里的测试
-# （pane、app.rs）搬过来以后删掉（docs/design/macos-shell.md §5）。kelp-app 只在
-# dev-dependencies 里打开它，不进正常构建。
-test-support = []

@@ -26,8 +26,6 @@ serde = { version = "1.0.229", features = ["derive"] }
 libc = "0.2"
 
 [dev-dependencies]
-# 过渡用，见 kelp-appcore 的 test-support。
-kelp-appcore = { path = "../kelp-appcore", features = ["test-support"] }
 tempfile = "3.23.0"
 
 [features]

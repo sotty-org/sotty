@@ -15,7 +15,7 @@ pub mod closing;
 pub mod commands;
 pub mod config;
 pub mod context_menu;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub mod fake_core;
 pub mod frame;
 pub mod gpu_loss;
@@ -33,7 +33,7 @@ pub mod tab_position;
 pub mod tabbar;
 pub mod tabdrag;
 pub mod tabs;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub mod test_util;
 pub mod themes;
 pub mod view_text;
