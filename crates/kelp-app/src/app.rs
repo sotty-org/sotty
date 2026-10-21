@@ -454,6 +454,8 @@ impl App {
             Effect::SetCursor(shape) => w.window.set_cursor(match shape {
                 CursorShape::Default => CursorIcon::Default,
                 CursorShape::Pointer => CursorIcon::Pointer,
+                CursorShape::ColResize => CursorIcon::ColResize,
+                CursorShape::RowResize => CursorIcon::RowResize,
             }),
             Effect::SetImeRect(area) => w.window.set_ime_cursor_area(
                 LogicalPosition::new(area.x, area.y),

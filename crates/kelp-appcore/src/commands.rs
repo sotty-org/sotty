@@ -32,6 +32,8 @@ pub enum Action {
     OpenSettings,
     ReloadConfiguration,
     ToggleFullScreen,
+    /// 折叠、展开侧栏；tab 在上方时什么也不做。
+    ToggleSidebar,
     Quit,
 }
 
@@ -358,6 +360,15 @@ pub static COMMANDS: &[Command] = &[
         &[ch("f", CMD.union(CTRL))],
         &[],
     )),
+    // 侧栏的开关按钮做同一件事（tooltip 里写着这个快捷键）。
+    cmd(
+        A::ToggleSidebar,
+        "toggle_sidebar",
+        "Toggle sidebar",
+        Some(M::View),
+        &[ch("s", CMD.union(CTRL))],
+        &[],
+    ),
     // 按住 Shift 时 logical key 可能已经是 `{` / `}`，两种都认；菜单上用带 Shift 的那个。
     repeats(when(
         When::MultipleTabs,
@@ -1104,6 +1115,7 @@ mod tests {
             Action::Copy,
             Action::Paste,
             Action::ToggleFullScreen,
+            Action::ToggleSidebar,
         ] {
             assert_eq!(elsewhere(action), Elsewhere::Ignore, "{action:?}");
             assert!(menu_item_enabled(id(action), &state, false), "{action:?}");
@@ -1161,6 +1173,39 @@ mod tests {
             ("f", true, true, false)
         );
         assert!(!runs_on(Action::ToggleFullScreen, true));
+    }
+
+    /// ⌃⌘S，在 View 菜单里紧跟 Toggle full screen；按住不重复（不然会一直开开关关）。
+    #[test]
+    fn toggle_sidebar_uses_control_command_s() {
+        let mods = CMD.union(CTRL);
+        assert_eq!(
+            lookup(Platform::Mac, &ch("s"), mods),
+            Some(Action::ToggleSidebar)
+        );
+        assert_eq!(lookup(Platform::Mac, &ch("s"), CMD), None);
+        assert_eq!(lookup(Platform::Mac, &ch("s"), CTRL), None);
+        let spec = menu_bar();
+        let view = spec.menus.iter().find(|m| m.title == "View").unwrap();
+        let actions: Vec<_> = view
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItemSpec::Command { id, shortcut, .. } => Some((action(*id), shortcut)),
+                MenuItemSpec::Separator => None,
+            })
+            .collect();
+        let at = actions
+            .iter()
+            .position(|(a, _)| *a == Some(Action::ToggleSidebar))
+            .expect("View menu has Toggle sidebar");
+        assert_eq!(actions[at - 1].0, Some(Action::ToggleFullScreen));
+        let key = actions[at].1.as_ref().unwrap();
+        assert_eq!(
+            (key.key.as_str(), key.command, key.control, key.shift),
+            ("s", true, true, false)
+        );
+        assert!(!runs_on(Action::ToggleSidebar, true));
     }
 
     #[test]

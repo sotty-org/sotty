@@ -8,7 +8,7 @@
 //!   上。这一条不显示标题，`tabbar` 也不给它画底色，露出来的是终端背景（A2，见
 //!   `docs/research/right-sidebar-titlebar.md`）。
 //!
-//! 左右布局的侧栏可以折叠（[`layout_sidebar`]，原型见 `docs/research/sidebar-collapse.html`）：
+//! 左右布局的侧栏可以折叠（[`ChromeInput::sidebar_collapsed`]，原型见 `docs/research/sidebar-collapse.html`）：
 //! 折叠后侧栏宽度为 0，网格上方也留出 A2 那一条，侧栏开关和 "+" 挪到这一条里。所以左侧布局
 //! 折叠、展开时网格的高度会差一条（行数跟着变）。
 
@@ -58,6 +58,8 @@ pub struct ChromeInput {
     /// 红绿灯区域；全屏或没有时为 None。
     pub buttons: Option<Rect>,
     pub sidebar_width: f32,
+    /// 侧栏折叠了。上方布局时不起作用。
+    pub sidebar_collapsed: bool,
     /// 网格至少要多宽（逻辑 pt，[`MIN_GRID_COLUMNS`] 列加留白）。窗口窄到侧栏加网格放不下时，
     /// 侧栏先从配置的宽度缩到 [`SQUEEZED_SIDEBAR`]，再不够才挤网格。0 表示不限。
     pub min_grid_width: f32,
@@ -78,7 +80,7 @@ pub struct Chrome {
     pub grid: Rect,
     /// 按下左键会拖动窗口的区域。落在 tab、关闭按钮、加号上的点击再由 `tabbar::hit` 排除。
     pub drag: Vec<Rect>,
-    /// 侧栏的开关和分隔条；上方布局，以及接线之前的 [`layout`]，都是 None。
+    /// 侧栏的开关和分隔条；上方布局时是 None。
     pub sidebar: Option<SidebarChrome>,
 }
 
@@ -148,6 +150,11 @@ impl SidebarDrag {
         })
     }
 
+    /// 按下时的侧栏状态。
+    pub fn start(&self) -> SidebarState {
+        self.start
+    }
+
     /// 指针移到 `x` 之后的侧栏状态。`limit` 是这个窗口里侧栏最宽能画多宽（[`sidebar_limit`]），
     /// 窗口窄时不把宽度存得比画得出来的还宽，免得窗口拉宽后侧栏突然变宽。
     /// 拖到 [`COLLAPSE_BELOW`] 以下就折叠，宽度保留按下时的值，展开时回到它。
@@ -184,15 +191,6 @@ fn edge_distance(placement: TabPlacement, window_width: f32, x: f32) -> Option<f
     d.is_finite().then_some(d)
 }
 
-/// 接线之前 app 用的布局：侧栏不折叠，不给出开关和分隔条（`Chrome::sidebar` 为 None），
-/// 画法和命中都和以前一样。第 2 批把折叠状态并进 [`ChromeInput`] 以后只留一个函数。
-pub fn layout(input: &ChromeInput) -> Chrome {
-    Chrome {
-        sidebar: None,
-        ..layout_sidebar(input, false)
-    }
-}
-
 /// 侧栏最宽能画多宽：配置的上限，窗口窄时给网格留出 `min_grid_width`，但不窄于
 /// [`SQUEEZED_SIDEBAR`]（也不超过窗口）。
 pub fn sidebar_limit(input: &ChromeInput) -> f32 {
@@ -205,10 +203,7 @@ pub fn sidebar_limit(input: &ChromeInput) -> f32 {
     MAX_SIDEBAR.min((w - min_grid).max(SQUEEZED_SIDEBAR)).min(w)
 }
 
-/// 带侧栏折叠状态的布局。上方布局时 `collapsed` 不起作用。
-///
-/// 过渡用：第 2 批接线时把折叠状态并进 [`ChromeInput`]，这个函数并进 [`layout`]。
-pub fn layout_sidebar(input: &ChromeInput, collapsed: bool) -> Chrome {
+pub fn layout(input: &ChromeInput) -> Chrome {
     // 输入来自平台和配置，NaN 或无穷大都换成默认值，免得一路传成 NaN 的矩形。
     // （`f32::max` 遇到 NaN 返回另一个数，所以宽高的 NaN 会变成 0。）
     let w = input.width.max(0.0);
@@ -222,14 +217,11 @@ pub fn layout_sidebar(input: &ChromeInput, collapsed: bool) -> Chrome {
     // 横条用固定高度。
     if input.fullscreen && titlebar > 0.0 {
         let top = titlebar.min(h);
-        let mut chrome = layout_sidebar(
-            &ChromeInput {
-                height: h - top,
-                titlebar_height: 0.0,
-                ..*input
-            },
-            collapsed,
-        );
+        let mut chrome = layout(&ChromeInput {
+            height: h - top,
+            titlebar_height: 0.0,
+            ..*input
+        });
         chrome.shift_down(top);
         return chrome;
     }
@@ -244,7 +236,7 @@ pub fn layout_sidebar(input: &ChromeInput, collapsed: bool) -> Chrome {
         .filter(|b| [b.x, b.y, b.w, b.h].iter().all(|v| v.is_finite()))
         .map_or(0.0, |b| (b.x + b.w + BUTTONS_GAP).clamp(0.0, w));
     let sidebar = clamp_sidebar(input.sidebar_width).min(sidebar_limit(input));
-    let collapsed = collapsed && input.placement != TabPlacement::Top;
+    let collapsed = input.sidebar_collapsed && input.placement != TabPlacement::Top;
     // `grip_x` 是分隔线（1 pt）的 x。
     let side = |grip_x: f32| {
         Some(SidebarChrome {
@@ -422,8 +414,16 @@ mod tests {
             fullscreen: false,
             buttons: mac_buttons(),
             sidebar_width: DEFAULT_SIDEBAR,
+            sidebar_collapsed: false,
             min_grid_width: 0.0,
         }
+    }
+
+    fn layout_sidebar(i: &ChromeInput, collapsed: bool) -> Chrome {
+        layout(&ChromeInput {
+            sidebar_collapsed: collapsed,
+            ..*i
+        })
     }
 
     fn area(r: Rect) -> f32 {
@@ -898,25 +898,6 @@ mod tests {
         );
     }
 
-    /// 接线之前 app 用的 `layout`：和展开时一样，只是没有开关和分隔条，网格边上不多出外壳区域。
-    #[test]
-    fn plain_layout_has_no_sidebar_controls() {
-        for placement in [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right] {
-            let i = input(placement);
-            let c = layout(&i);
-            assert_eq!(c.sidebar, None);
-            assert_eq!(
-                c,
-                Chrome {
-                    sidebar: None,
-                    ..layout_sidebar(&i, false)
-                }
-            );
-        }
-        let c = layout(&input(TabPlacement::Left));
-        assert!(!c.in_chrome(222.0, 300.0));
-    }
-
     #[test]
     fn sidebar_limit_follows_the_window() {
         let at = |width: f32| {
@@ -1006,13 +987,11 @@ mod tests {
         );
         assert!(d.moved(1000.0, 1000.0 - 117.0, limit).collapsed);
 
-        // 上方布局、折叠时、没有开关的 layout：都没有分隔条可拖
+        // 上方布局、折叠时：都没有分隔条可拖
         let top = layout_sidebar(&input(TabPlacement::Top), false);
         assert_eq!(SidebarDrag::press(state, &top, 1000.0, 10.0), None);
         let shut = layout_sidebar(&input(TabPlacement::Left), true);
         assert_eq!(SidebarDrag::press(state, &shut, 1000.0, 0.0), None);
-        let plain = layout(&input(TabPlacement::Left));
-        assert_eq!(SidebarDrag::press(state, &plain, 1000.0, 216.0), None);
     }
 
     /// 窗口窄到侧栏被挤的时候按下：按的是画出来的那条线，拖动从那里开始，不跳到存着的宽度。

@@ -32,7 +32,7 @@ use kelp_render::{
 
 #[cfg(unix)]
 use crate::bin_dir;
-use crate::chrome::{self, Chrome, ChromeInput, TabPlacement};
+use crate::chrome::{self, Chrome, ChromeInput, SidebarDrag, SidebarState, TabPlacement};
 use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
@@ -43,6 +43,7 @@ use crate::probe;
 use crate::reload;
 use crate::setup::{CoreFactory, render_config, term_config};
 use crate::shell_integration;
+use crate::state_file;
 use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabdrag::{Release, TabDrag};
@@ -285,6 +286,14 @@ pub struct Session {
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
     /// 确认那个位置上还是同一个 tab（期间可能有 tab 退出关掉了）。
     tab_drag: Option<(TabDrag, TabId)>,
+    /// 侧栏的宽度和是否折叠（kelp-shell.md §4.2）。窗口建好时从状态文件读（`attach_window`）。
+    sidebar: SidebarState,
+    /// 正在拖侧栏的分隔条。
+    sidebar_drag: Option<SidebarDrag>,
+    /// 侧栏状态写到哪里（`state_file`）。窗口建好时才取：测试不建窗口，不碰真实的 HOME。
+    state_path: Option<PathBuf>,
+    /// 指针现在是左右箭头（在分隔条上，或者正在拖它）。
+    grip_cursor: bool,
     clipboard_policy: ClipboardPolicy,
     /// 后台的 agent 进程探测；起不来时为 None，只靠 hook 和 OSC 7501。
     prober: Option<probe::Prober>,
@@ -361,6 +370,10 @@ impl Session {
             host,
             core_factory,
             font_size: loaded.config.font.size,
+            sidebar: SidebarState::new(loaded.config.window.sidebar_width, false),
+            sidebar_drag: None,
+            state_path: None,
+            grip_cursor: false,
             blink: crate::blink::Blink::new(loaded.config.cursor.blink, Instant::now()),
             config: loaded.config,
             notices: ProblemNotices::new(config::problem_keys(&loaded.problems)),
@@ -936,7 +949,79 @@ impl Session {
             Action::ReloadConfiguration => self.reload_config(true),
             Action::OpenSettings => self.effects.push(Effect::OpenSettingsWindow),
             Action::ToggleFullScreen => self.effects.push(Effect::ToggleFullscreen),
+            Action::ToggleSidebar => self.toggle_sidebar(),
         }
+    }
+
+    /// ⌃⌘S、侧栏开关：折叠或展开，宽度不动，记进状态文件。tab 在上方时什么也不做。
+    fn toggle_sidebar(&mut self) {
+        if self.config.window.tab_position == TabPlacement::Top {
+            return;
+        }
+        self.sidebar_drag = None;
+        self.set_sidebar(self.sidebar.toggled());
+        self.save_sidebar();
+        // 开关换了位置（侧栏头部和网格上方那一条之间），指针下面换了东西。
+        if let Some(pos) = self.pointer {
+            self.hover(pos);
+        }
+    }
+
+    /// 换侧栏状态，重新划分窗口。网格变了照常等到下一帧前统一 resize（`apply_pending_grid`），
+    /// 拖分隔条时一轮事件里的多次移动只 resize 一次。
+    fn set_sidebar(&mut self, sidebar: SidebarState) {
+        if sidebar == self.sidebar {
+            return;
+        }
+        self.sidebar = sidebar;
+        self.relayout_if_changed();
+        self.redraw();
+    }
+
+    /// 把侧栏状态写进状态文件。写不了只记日志：下次启动回到配置的宽度。
+    fn save_sidebar(&self) {
+        let Some(path) = &self.state_path else { return };
+        if let Err(err) = state_file::save(path, &self.sidebar.into()) {
+            warn!("could not write {}: {err}", path.display());
+        }
+    }
+
+    /// 松开分隔条（或者拖到一半失焦）：保留现在的宽度，变了就记进状态文件。
+    fn end_sidebar_drag(&mut self) {
+        let Some(drag) = self.sidebar_drag.take() else {
+            return;
+        };
+        // 只按了一下没拖动：值没变，不写。
+        if drag.start() != self.sidebar {
+            self.save_sidebar();
+        }
+        self.update_grip_cursor();
+        self.redraw();
+    }
+
+    /// 指针在分隔条上、或者正在拖它时是左右箭头；离开后回到链接的手形或默认箭头。
+    fn update_grip_cursor(&mut self) {
+        let want = self.sidebar_drag.is_some()
+            || self
+                .window
+                .as_ref()
+                .zip(self.pointer)
+                .is_some_and(|(w, pos)| {
+                    let (x, y) = Self::logical(w, pos);
+                    w.chrome.in_grip(x, y)
+                });
+        if want == self.grip_cursor || self.window.is_none() {
+            return;
+        }
+        self.grip_cursor = want;
+        let shape = if want {
+            CursorShape::ColResize
+        } else if self.active_pane().is_some_and(|p| p.hovered_link.is_some()) {
+            CursorShape::Pointer
+        } else {
+            CursorShape::Default
+        };
+        self.effects.push(Effect::SetCursor(shape));
     }
 
     /// 设置窗口发回的事件。
@@ -975,7 +1060,7 @@ impl Session {
     }
 
     /// 右键菜单的 "Move tabs to …"：写进配置文件，然后马上重载，不等文件监视。新位置由重载
-    /// 用上（`apply_config` 重新划分窗口，侧栏宽度照 `sidebar_width`）。
+    /// 用上（`apply_config` 重新划分窗口，侧栏的宽度和折叠照 `self.sidebar`）。
     fn move_tabs(&mut self, placement: TabPlacement) {
         use crate::tab_position::SaveError;
         let Some(path) = config::default_path() else {
@@ -1072,6 +1157,15 @@ impl Session {
             }
             config::Reloaded::Loaded(loaded) => {
                 let changes = reload::Changes::between(&self.config, &loaded.config);
+                // 配置里的 sidebar_width 确实改了才以它为准，拖出来的宽度不被无关的保存冲掉。
+                if let Some(sidebar) = state_file::reloaded_sidebar(
+                    self.sidebar,
+                    self.config.window.sidebar_width,
+                    loaded.config.window.sidebar_width,
+                ) {
+                    self.sidebar = sidebar;
+                    self.save_sidebar();
+                }
                 self.config = loaded.config;
                 let font = self.apply_config(&changes);
                 (loaded.problems, font, None)
@@ -1172,7 +1266,7 @@ impl Session {
             self.theme_problems = resolved.problems;
             self.apply_theme(resolved.theme);
         }
-        // tab_position、sidebar_width 变了要重新划分窗口。
+        // tab_position 变了、sidebar_width 改了侧栏宽度（`reload_config` 里）都要重新划分窗口。
         self.relayout_if_changed();
         font
     }
@@ -1634,6 +1728,7 @@ impl Session {
                 tab_scroll(w, self.tabs.len(), self.tabs.active_index())
             }),
             // 只有拖动时才算一次布局。
+            resizing_sidebar: self.sidebar_drag.is_some(),
             drag: self
                 .dragged_tab()
                 .zip(self.window.as_ref())
@@ -1674,6 +1769,7 @@ impl Session {
             hovered: self.window.as_ref().and_then(|w| w.tab_hover),
             dragging: self.dragged_tab(),
             drop_slot: self.tab_drop_slot(),
+            resizing_sidebar: self.sidebar_drag.is_some(),
         }
     }
 
@@ -1713,6 +1809,14 @@ impl Session {
     /// 鼠标移动：在 tab 栏上就更新 tab 的悬停状态；在网格上就查格子下面的超链接。
     fn hover(&mut self, pos: (f64, f64)) {
         self.pointer = Some(pos);
+        // 拖分隔条时只管拖：侧栏边缘跟着指针走，指针在哪里都不算悬停。
+        if let (Some(drag), Some(w)) = (self.sidebar_drag, &self.window) {
+            let (x, _) = Self::logical(w, pos);
+            let input = &w.chrome_input;
+            let next = drag.moved(input.width, x, chrome::sidebar_limit(input));
+            self.set_sidebar(next);
+            return;
+        }
         // 拖 tab 时只管拖：不更新悬停、不查链接。
         if let (Some((drag, _)), Some(w)) = (&mut self.tab_drag, &mut self.window) {
             let (x, y) = Self::logical(w, pos);
@@ -1732,6 +1836,7 @@ impl Session {
         let in_bar = self.in_chrome(pos);
         let link = if in_bar { None } else { self.link_under(pos) };
         self.set_hover(link);
+        self.update_grip_cursor();
         // 从滚动条热区直接移到 tab 栏、标题条、侧栏：悬停状态只在 grid_move 里更新，这里要
         // 清掉，否则滚动条一直是粗的。
         if in_bar && self.scrollbar.drag.is_none() && std::mem::take(&mut self.scrollbar.hover) {
@@ -1767,8 +1872,9 @@ impl Session {
         let pointer = self
             .pointer
             .map(|(x, y)| ((x / scale) as f32, (y / scale) as f32));
-        // 指针不在 tab 栏上（大多数时候）：不用算布局。动画期间这里每帧都会跑。
-        let in_bar = pointer.is_some_and(|(x, y)| chrome::contains(w.chrome.tab_strip, x, y));
+        // 指针不在 tab 栏上（大多数时候）：不用算布局。动画期间这里每帧都会跑。侧栏折叠后
+        // 开关在网格上方那一条里，也要算。
+        let in_bar = pointer.is_some_and(|(x, y)| w.chrome.in_chrome(x, y));
         if !in_bar && w.tooltip.is_none() {
             return;
         }
@@ -1816,7 +1922,13 @@ impl Session {
     /// 窗口尺寸、全屏状态或 scale 变了：重读标题栏几何，重算各区域，tab 栏要重建。
     fn relayout(&mut self) {
         if let Some(w) = &mut self.window {
-            w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, &self.config.window);
+            w.chrome_input = chrome_input(
+                &w.titlebar,
+                w.scale,
+                &w.renderer,
+                &self.config.window,
+                self.sidebar,
+            );
             w.chrome = chrome::layout(&w.chrome_input);
             w.resized_at = Instant::now();
             w.tab_bar = None;
@@ -1829,7 +1941,13 @@ impl Session {
         let Some(w) = &mut self.window else { return };
         let input = chrome::settled_input(
             &w.chrome_input,
-            chrome_input(&w.titlebar, w.scale, &w.renderer, &self.config.window),
+            chrome_input(
+                &w.titlebar,
+                w.scale,
+                &w.renderer,
+                &self.config.window,
+                self.sidebar,
+            ),
             w.resized_at.elapsed(),
         );
         w.chrome_input = input;
@@ -2017,6 +2135,15 @@ impl Session {
                 // 关闭在松开时才执行（见 `release_click`），按下只记下是哪个 ×。
                 Some(Hit::Close(i)) => self.pressed_close = self.tabs.get(i),
                 Some(Hit::Plus) => self.open_tab(),
+                Some(Hit::SidebarToggle) => self.toggle_sidebar(),
+                Some(Hit::Grip) => {
+                    if let Some(w) = &self.window {
+                        let (x, _) = Self::logical(w, pos);
+                        self.sidebar_drag =
+                            SidebarDrag::press(self.sidebar, &w.chrome, w.chrome_input.width, x);
+                        self.redraw();
+                    }
+                }
                 None => self.titlebar_press(pos),
             }
             return;
@@ -2311,6 +2438,7 @@ impl Session {
     /// 鼠标松开：按下和松开落在同一个 × 上才关 tab。双击 × 时第二次按下落在的是下一个 tab
     /// 的 ×，松开时对不上，不会连关两个；按下后拖出去再松开也算取消。
     fn release_click(&mut self) {
+        self.end_sidebar_drag();
         self.end_tab_drag();
         // 记的是 TabId 不是下标：按下和松开之间 tab 列表可能变了（比如别的 tab 退出关掉了），
         // 下标会指到另一个 tab 上。
@@ -2837,8 +2965,22 @@ impl Session {
         }?;
         self.effects
             .push(Effect::SetBackground(background_rgb(renderer.theme())));
+        // 侧栏的宽度和折叠状态：状态文件里有就用它，没有用配置的宽度。
+        self.state_path = state_file::default_path();
+        if let Some(path) = &self.state_path {
+            self.sidebar = state_file::initial_sidebar(
+                &state_file::load(path),
+                self.config.window.sidebar_width,
+            );
+        }
         let titlebar = TitlebarMetrics::default();
-        let chrome_input = chrome_input(&titlebar, scale, &renderer, &self.config.window);
+        let chrome_input = chrome_input(
+            &titlebar,
+            scale,
+            &renderer,
+            &self.config.window,
+            self.sidebar,
+        );
         let chrome = chrome::layout(&chrome_input);
         let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
@@ -2953,13 +3095,14 @@ impl Session {
             return;
         }
         let config = &self.config.window;
+        let sidebar = self.sidebar;
         let Some(w) = &mut self.window else { return };
         w.titlebar = metrics;
         if w.laid_out {
             return;
         }
         w.laid_out = true;
-        w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, config);
+        w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, config, sidebar);
         w.chrome = chrome::layout(&w.chrome_input);
         let grid = w.renderer.grid_size_for(w.chrome.grid);
         w.grid = GridState::new(grid);
@@ -2996,6 +3139,7 @@ impl Session {
             // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
             self.end_mouse_gesture(self.tabs.active());
             self.tab_drag = None;
+            self.end_sidebar_drag();
             for (tab, release) in self.held_keys.release_all() {
                 if let Some(pane) = self.panes.get(&tab)
                     && pane.exited.is_none()
@@ -3067,6 +3211,7 @@ impl Session {
         }
         self.pointer = None;
         self.set_hover(None);
+        self.update_grip_cursor();
         if std::mem::take(&mut self.scrollbar.hover) {
             self.redraw();
         }
@@ -3805,6 +3950,8 @@ struct TabBarKey {
     /// tab 栏的矩形和给红绿灯让出的起点。
     bar: Option<(TabPlacement, Rect, f32, Option<Rect>)>,
     scroll: f32,
+    /// 正在拖侧栏的分隔条（分隔线高亮）。
+    resizing_sidebar: bool,
     /// 拖动中的 tab 和它现在画在哪里（其他 tab 的位置由它推出来）。
     drag: Option<(usize, Option<Rect>)>,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
@@ -3845,12 +3992,14 @@ impl GridState {
 }
 
 /// 读标题栏几何，拼出 [`chrome::layout`] 的输入。网格的最小宽度按现在的格子宽度算，
-/// 换字体、字号之后 `relayout_if_changed` 会跟着重排。
+/// 换字体、字号之后 `relayout_if_changed` 会跟着重排。侧栏的宽度和折叠用 `sidebar`
+/// （拖出来的、状态文件里的），不直接用配置的 `sidebar_width`。
 fn chrome_input(
     titlebar: &TitlebarMetrics,
     scale: f64,
     renderer: &Renderer,
     config: &WindowConfig,
+    sidebar: SidebarState,
 ) -> ChromeInput {
     let buttons = titlebar
         .buttons
@@ -3865,12 +4014,14 @@ fn chrome_input(
         titlebar_height: titlebar.height as f32,
         fullscreen: titlebar.fullscreen,
         buttons,
-        sidebar_width: config.sidebar_width,
+        sidebar_width: sidebar.width,
+        sidebar_collapsed: sidebar.collapsed,
         min_grid_width: chrome::MIN_GRID_COLUMNS * cell_w + 2.0 * padding,
     }
 }
 
-/// tab 栏（和竖排时的标题条）用的颜色：窗口失焦时底色换成 `chrome_inactive_bg`，像原生
+/// tab 栏和侧栏用的颜色（网格上方那一条不画底色，见 `tabbar::build`）：窗口失焦时底色换成
+/// `chrome_inactive_bg`，像原生
 /// 标题栏那样降低和内容区的反差：浅色主题变淡，深色主题变暗（kelp-shell.md §8.5）。tab 的
 /// 文字颜色不变。
 fn chrome_colors(ui: &UiColors, focused: bool) -> UiColors {
@@ -4199,6 +4350,7 @@ mod tests {
             fullscreen: false,
             buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
             sidebar_width: chrome::DEFAULT_SIDEBAR,
+            sidebar_collapsed: false,
             min_grid_width: 0.0,
         });
         assert_eq!((chrome.grid.y, chrome.grid.h), (32.0, 568.0));
@@ -5166,5 +5318,50 @@ mod tests {
         ));
         app.perform(Action::Paste);
         assert_eq!(clip.borrow().reads, [Some("new".to_owned())]);
+    }
+
+    /// ⌃⌘S（和侧栏开关）只翻转折叠、宽度不动，并记进状态文件；tab 在上方时什么也不做、
+    /// 不写文件。没有窗口的 Session 不知道状态文件在哪里（`attach_window` 才取），这里直接给。
+    #[test]
+    fn toggle_sidebar_flips_the_fold_and_saves_it() {
+        let session = |placement| {
+            let mut config = Config::default();
+            config.window.tab_position = placement;
+            config.window.sidebar_width = 300.0;
+            Session::new(
+                Arc::new(NoWake),
+                Box::new(FakeHost(Rc::default())),
+                None,
+                config::Loaded {
+                    config,
+                    problems: Vec::new(),
+                },
+                "0.0.0",
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kelp/state.toml");
+
+        let mut app = session(TabPlacement::Left);
+        app.state_path = Some(path.clone());
+        app.perform(Action::ToggleSidebar);
+        assert_eq!(app.sidebar, SidebarState::new(300.0, true));
+        assert_eq!(
+            state_file::load(&path),
+            state_file::State {
+                sidebar_width: Some(300.0),
+                sidebar_collapsed: true,
+            }
+        );
+        app.perform(Action::ToggleSidebar);
+        assert_eq!(app.sidebar, SidebarState::new(300.0, false));
+        assert!(!state_file::load(&path).sidebar_collapsed);
+
+        let top_path = dir.path().join("top/state.toml");
+        let mut top = session(TabPlacement::Top);
+        top.state_path = Some(top_path.clone());
+        top.perform(Action::ToggleSidebar);
+        assert_eq!(top.sidebar, SidebarState::new(300.0, false));
+        assert!(!top_path.exists());
     }
 }
