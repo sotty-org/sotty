@@ -14,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::edit::{Config, EditError, line_endings_like, merged};
+use crate::edit::{Config, EditError, keep_layout, merged};
 use crate::load::{self, Env};
 use crate::write::{self, Placed, StageError};
 use crate::{Import, Origin, Report};
@@ -378,11 +378,14 @@ fn prepare(
         reason,
         wrote: wrote_so_far.to_vec(),
     };
-    let (doc, _) = merged(&base.bytes, text).map_err(|e| fail(reason(e)))?;
-    let doc = line_endings_like(&base.bytes, doc.to_string());
-    if doc.as_bytes() == base.bytes {
+    let (doc, changes) = merged(&base.bytes, text).map_err(|e| fail(reason(e)))?;
+    // 按改动判断，不按文本：值都一样时 toml_edit 输出的也可能和原文不同（BOM、末尾换行、混用的
+    // 换行），不能因此改写、留下备份。
+    if changes.is_empty() {
         return Ok(None);
     }
+    // `merged` 已经确认过是 UTF-8。
+    let doc = keep_layout(&String::from_utf8_lossy(&base.bytes), &doc.to_string());
     let staged = write::stage(&base.path, doc.as_bytes()).map_err(|e| match e {
         StageError::Read(e) => fail(format!("cannot read {}: {e}", load::shown(&base.path))),
         StageError::Write(path, e) => fail(format!("could not write {}: {e}", load::shown(&path))),
@@ -876,6 +879,73 @@ padding = 4 # tight
         let applied = apply(&p, &kelp, noon()).unwrap();
         assert_eq!((applied.config, applied.backup), (None, None));
         assert_eq!(names(&kelp), ["config.toml"]);
+    }
+
+    /// 只有主题是新的、配置里的值都一样：只写主题，不改写 `config.toml`、不留备份，即使
+    /// toml_edit 重新输出的文本和原文不同。
+    #[test]
+    fn a_new_theme_alone_leaves_an_unusual_config_alone() {
+        for shape in [
+            "\u{feff}# mine\ntheme = \"{}\"\n",
+            "# mine\r\ntheme = \"{}\"\n",
+            "theme = \"{}\"",
+        ] {
+            let (tmp, env, kelp) = home("theme = Harbor Night\n");
+            let themes = tmp.path().join(".config/ghostty/themes");
+            fs::create_dir_all(&themes).unwrap();
+            fs::write(
+                themes.join("Harbor Night"),
+                include_str!("../tests/fixtures/ghostty/home/.config/ghostty/themes/Harbor Night"),
+            )
+            .unwrap();
+            with_config(&kelp, "");
+            let stem = preview(&ghostty(&env), &env, &kelp).unwrap().themes[0]
+                .path
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let original = shape.replace("{}", &stem);
+            with_config(&kelp, &original);
+
+            let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+            assert!(
+                matches!(&p.config, ConfigPlan::Merge { changes, .. } if changes.is_empty()),
+                "{original:?}: {:?}",
+                p.config
+            );
+            let applied = apply(&p, &kelp, noon()).unwrap();
+            assert_eq!(applied.themes.len(), 1, "{original:?}");
+            assert_eq!(
+                (applied.config, applied.backup),
+                (None, None),
+                "{original:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(kelp.join("config.toml")).unwrap(),
+                original
+            );
+            assert_eq!(names(&kelp), ["config.toml", "themes"], "{original:?}");
+        }
+    }
+
+    /// 值改了：只有那一行变，BOM、混用的换行、最后一行没有换行都照旧（和 `edit::merge` 同一套规则）。
+    #[test]
+    fn a_changed_value_keeps_the_rest_of_the_file_byte_for_byte() {
+        let (_tmp, env, kelp) = home("font-family = Menlo\n");
+        let original = "\u{feff}# mine\r\n[font]\nfamily = \"Monaco\" # code";
+        with_config(&kelp, original);
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let applied = apply(&p, &kelp, noon()).unwrap();
+        assert_eq!(
+            fs::read_to_string(kelp.join("config.toml")).unwrap(),
+            original.replace("Monaco", "Menlo")
+        );
+        assert_eq!(
+            fs::read_to_string(applied.backup.unwrap()).unwrap(),
+            original
+        );
     }
 
     #[test]

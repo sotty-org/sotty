@@ -2,9 +2,10 @@
 //! 配置合并进去，写回用 [`crate::write::replace`]。设置窗口的 Import 页（[`crate::session`]）和
 //! kelp-app 改单个键（比如右键切换 tab 位置）共用。
 //!
-//! 合并的规则：先把值填进注释掉的模板行（[`crate::commented`]，Kelp 的模板就是全注释的），核对
+//! 合并的规则：先把值填进注释掉的模板行（`commented`，Kelp 的模板就是全注释的），核对
 //! 无误才用；剩下的由 toml_edit 合并：已有的键只改值（保留行尾注释），新键加在节末，新节加在文件
-//! 末尾。原文件全是 CRLF 时结果也用 CRLF。
+//! 末尾。值都已经一样时原样返回；改了时只动改的那几行，BOM、每一行的行尾（包括 CRLF 和 LF
+//! 混用）、最后一行没有换行都照旧（`keep_layout`）。
 
 use std::fmt;
 use std::fs;
@@ -35,7 +36,7 @@ pub enum EditError {
     NotUtf8,
     /// 要合并的片段不是合法的 TOML。这是调用方的 bug：debug 构建里 `debug_assert` 失败。
     Snippet(String),
-    /// 超过 [`input::MAX_BYTES`]（1 MiB）。
+    /// 超过 1 MiB。
     TooLarge,
     /// 目录、FIFO 之类，不是普通文件。
     NotAFile,
@@ -96,10 +97,18 @@ pub fn read(path: &Path) -> Result<Option<Config>, EditError> {
 }
 
 /// 把 `snippet`（一段 TOML）合并进 `base`（`config.toml` 的内容），返回新的全文。值都已经一样时
-/// 返回的和 `base` 相同。规则见模块说明。
+/// 原样返回 `base`，调用方比较一下就知道要不要写。规则见模块说明。
 pub fn merge(base: &[u8], snippet: &str) -> Result<String, EditError> {
-    let (doc, _) = merged(base, snippet)?;
-    Ok(line_endings_like(base, doc.to_string()))
+    let (doc, changes) = merged(base, snippet)?;
+    if changes.is_empty() {
+        // toml_edit 重新输出时会去掉开头的 BOM、给最后一行补上换行、把混用的换行都写成 LF，
+        // 值没变也和原文不同。`merged` 已经确认过是 UTF-8。
+        return std::str::from_utf8(base)
+            .map(str::to_owned)
+            .map_err(|_| EditError::NotUtf8);
+    }
+    let base = std::str::from_utf8(base).map_err(|_| EditError::NotUtf8)?;
+    Ok(keep_layout(base, &doc.to_string()))
 }
 
 /// 一个键的改动。`key` 是点分的全名（`font.family`），值是 TOML 的写法（字符串带引号）。
@@ -111,8 +120,201 @@ pub struct KeyChange {
     pub new: String,
 }
 
-/// 原文件的换行全是 CRLF 时，新内容也用 CRLF（toml_edit 新加的行是 LF）。
-pub(crate) fn line_endings_like(base: &[u8], text: String) -> String {
+/// 差异超过这么多行时不逐行对齐，退回 [`line_endings_like`]。Myers 的记录是 O(D²) 个数，
+/// 2000 行约 16 MB；改一个配置文件远到不了这么多。
+const MAX_DIFF: usize = 2000;
+
+/// 让 toml_edit 输出的 `merged` 尽量保持 `base` 的样子。toml_edit 输出时去掉开头的 BOM、所有换行
+/// 都写成 LF、给最后一行补上换行，这里改回来：
+///
+/// - 逐行对齐两边（Myers 差异，按行的内容比，不看行尾）；没变的行原样用 `base` 里的，包括行尾；
+/// - 改过的行用被它换掉的那一行的行尾；新加的行用上一行的行尾（在最前面时用下一行的，都没有时用
+///   LF）；
+/// - 原来最后一行没有换行、而且末尾没有追加新行时，仍然没有换行；
+/// - 原来开头有 BOM 时保留。
+pub(crate) fn keep_layout(base: &str, merged: &str) -> String {
+    let (bom, body) = match base.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", base),
+    };
+    let merged = merged.strip_prefix('\u{feff}').unwrap_or(merged);
+    let old = lines(body);
+    let new = lines(merged);
+    let old_text: Vec<&str> = old.iter().map(|l| l.0).collect();
+    let new_text: Vec<&str> = new.iter().map(|l| l.0).collect();
+    let Some(ops) = diff(&old_text, &new_text, MAX_DIFF) else {
+        return format!(
+            "{bom}{}",
+            line_endings_like(body.as_bytes(), merged.to_owned())
+        );
+    };
+
+    // 每个输出行的内容和行尾。None：新加的行，下面再定。
+    let mut out: Vec<(&str, Option<&str>)> = Vec::with_capacity(new.len());
+    let mut i = 0;
+    while i < ops.len() {
+        if let Op::Equal(a, _) = ops[i] {
+            out.push(old[a]);
+            out.last_mut().unwrap().1.get_or_insert("");
+            i += 1;
+            continue;
+        }
+        // 一段连续的删除和插入：第 n 个插入的行换掉第 n 个删除的行，用它的行尾。
+        let start = i;
+        while i < ops.len() && !matches!(ops[i], Op::Equal(..)) {
+            i += 1;
+        }
+        let deleted: Vec<usize> = ops[start..i]
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Delete(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        let inserted = ops[start..i].iter().filter_map(|op| match *op {
+            Op::Insert(b) => Some(b),
+            _ => None,
+        });
+        for (n, b) in inserted.enumerate() {
+            out.push((new[b].0, deleted.get(n).map(|&a| old[a].1.unwrap_or(""))));
+        }
+    }
+
+    let fallback = old
+        .iter()
+        .find_map(|l| l.1.filter(|e| !e.is_empty()))
+        .unwrap_or("\n");
+    let last = out.len().saturating_sub(1);
+    let mut text = String::with_capacity(merged.len() + bom.len() + old.len());
+    text.push_str(bom);
+    let mut above: Option<&str> = None;
+    for (n, &(line, ending)) in out.iter().enumerate() {
+        // 没定的，和不是最后一行却没有换行的（原来的最后一行后面加了东西）：用上一行的行尾，
+        // 在最前面时用下一个有行尾的行。
+        let ending = match ending {
+            Some(e) if !e.is_empty() || n == last => e,
+            _ => above.unwrap_or_else(|| {
+                out[n + 1..]
+                    .iter()
+                    .find_map(|l| l.1.filter(|e| !e.is_empty()))
+                    .unwrap_or(fallback)
+            }),
+        };
+        text.push_str(line);
+        text.push_str(ending);
+        if !ending.is_empty() {
+            above = Some(ending);
+        }
+    }
+    text
+}
+
+/// 按行切开，每行是（内容，行尾）。行尾是 `\r\n`、`\n`，最后一行没有换行时是 None。
+fn lines(text: &str) -> Vec<(&str, Option<&str>)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        match rest.find('\n') {
+            Some(i) => {
+                let (line, ending) = if rest[..i].ends_with('\r') {
+                    (&rest[..i - 1], &rest[i - 1..=i])
+                } else {
+                    (&rest[..i], &rest[i..=i])
+                };
+                out.push((line, Some(ending)));
+                rest = &rest[i + 1..];
+            }
+            None => {
+                out.push((rest, None));
+                rest = "";
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    /// `a` 的第几行和 `b` 的第几行相同。
+    Equal(usize, usize),
+    /// `a` 的这一行没有了。
+    Delete(usize),
+    /// `b` 的这一行是新的。
+    Insert(usize),
+}
+
+/// `a` 变成 `b` 的最短编辑（Myers，"An O(ND) Difference Algorithm and Its Variations"，1986）。
+/// 编辑超过 `max_d` 步时返回 None。
+fn diff(a: &[&str], b: &[&str], max_d: usize) -> Option<Vec<Op>> {
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    // trace[d][k + d]：走了 d 步、在对角线 k 上最远到达的 x。
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let reach = |v: &Vec<isize>, d: isize, k: isize| v[(k + d) as usize];
+    for d in 0..=(n + m).min(max_d as isize) {
+        let mut v = vec![0; (2 * d + 1) as usize];
+        for k in (-d..=d).step_by(2) {
+            let mut x = if d == 0 {
+                0
+            } else {
+                let prev = &trace[(d - 1) as usize];
+                if k == -d || (k != d && reach(prev, d - 1, k - 1) < reach(prev, d - 1, k + 1)) {
+                    reach(prev, d - 1, k + 1)
+                } else {
+                    reach(prev, d - 1, k - 1) + 1
+                }
+            };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[(k + d) as usize] = x;
+            if x >= n && y >= m {
+                trace.push(v);
+                return Some(backtrack(&trace, n, m));
+            }
+        }
+        trace.push(v);
+    }
+    None
+}
+
+fn backtrack(trace: &[Vec<isize>], n: isize, m: isize) -> Vec<Op> {
+    let reach = |v: &Vec<isize>, d: isize, k: isize| v[(k + d) as usize];
+    let mut ops = Vec::new();
+    let (mut x, mut y) = (n, m);
+    for d in (1..trace.len() as isize).rev() {
+        let prev = &trace[(d - 1) as usize];
+        let k = x - y;
+        let down = k == -d || (k != d && reach(prev, d - 1, k - 1) < reach(prev, d - 1, k + 1));
+        let prev_k = if down { k + 1 } else { k - 1 };
+        let prev_x = reach(prev, d - 1, prev_k);
+        let prev_y = prev_x - prev_k;
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            ops.push(Op::Equal(x as usize, y as usize));
+        }
+        if down {
+            y -= 1;
+            ops.push(Op::Insert(y as usize));
+        } else {
+            x -= 1;
+            ops.push(Op::Delete(x as usize));
+        }
+    }
+    while x > 0 && y > 0 {
+        x -= 1;
+        y -= 1;
+        ops.push(Op::Equal(x as usize, y as usize));
+    }
+    ops.reverse();
+    ops
+}
+
+/// 原文件的换行全是 CRLF 时，新内容也用 CRLF（toml_edit 新加的行是 LF）。差异太大、不逐行对齐时
+/// 用。
+fn line_endings_like(base: &[u8], text: String) -> String {
     let lf = base.iter().filter(|&&b| b == b'\n').count();
     let crlf = base.windows(2).filter(|w| w == b"\r\n").count();
     if lf > 0 && lf == crlf {
@@ -405,6 +607,98 @@ mod tests {
         assert_eq!(
             merged_text(base, "[window]\ntab_position = \"left\"\n"),
             base
+        );
+    }
+
+    // 值都一样时原样返回。toml_edit 重新输出会改动下面三种文件，所以各测一次。
+    const LEFT: &str = "[window]\ntab_position = \"left\"\n";
+
+    #[test]
+    fn same_values_keep_mixed_line_endings() {
+        let base = "[window]\r\ntab_position = \"left\"\nsidebar_width = 220\r\n";
+        assert_eq!(merged_text(base, LEFT), base);
+    }
+
+    #[test]
+    fn same_values_keep_a_bom() {
+        let base = "\u{feff}[window]\ntab_position = \"left\"\n";
+        assert_eq!(merged_text(base, LEFT), base);
+    }
+
+    #[test]
+    fn same_values_keep_a_missing_final_newline() {
+        let base = "[window]\ntab_position = \"left\"";
+        assert_eq!(merged_text(base, LEFT), base);
+    }
+
+    // 值改了：只有那个值变，别的字节都不动（kelp-99 的验收用例：把 top 换成 right）。
+    const RIGHT: &str = "[window]\ntab_position = \"right\"\n";
+
+    fn only_top_becomes_right(base: &str) {
+        assert_eq!(
+            merged_text(base, RIGHT),
+            base.replace("top", "right"),
+            "{base:?}"
+        );
+    }
+
+    #[test]
+    fn a_changed_value_keeps_a_bom() {
+        only_top_becomes_right("\u{feff}# mine\n[window]\ntab_position = \"top\"\n");
+    }
+
+    #[test]
+    fn a_changed_value_keeps_mixed_line_endings() {
+        only_top_becomes_right(
+            "# mine\r\n[window]\ntab_position = \"top\"\r\nsidebar_width = 220\n",
+        );
+        only_top_becomes_right(
+            "# mine\r\n[window]\r\ntab_position = \"top\"\nsidebar_width = 220\r\n",
+        );
+    }
+
+    #[test]
+    fn a_changed_value_keeps_a_missing_final_newline() {
+        only_top_becomes_right("# mine\n[window]\ntab_position = \"top\"");
+        only_top_becomes_right("# mine\n[window]\ntab_position = \"top\" # where tabs go");
+        only_top_becomes_right("[window]\r\ntab_position = \"top\"\r\nsidebar_width = 220");
+    }
+
+    #[test]
+    fn a_new_line_takes_the_ending_of_the_line_above() {
+        // 混用：新键在 `sidebar_width = 220\r\n` 下面，用 CRLF；其余行不动。
+        assert_eq!(
+            merged_text(
+                "[window]\nsidebar_width = 220\r\n\n[font]\nsize = 13\n",
+                LEFT
+            ),
+            "[window]\nsidebar_width = 220\r\ntab_position = \"left\"\r\n\n[font]\nsize = 13\n"
+        );
+        // 最后一行没有换行，后面又加了东西：那一行补上换行（用上一行的），新的最后一行也有换行。
+        assert_eq!(
+            merged_text("# mine\r\n[window]\r\nsidebar_width = 220", LEFT),
+            "# mine\r\n[window]\r\nsidebar_width = 220\r\ntab_position = \"left\"\r\n"
+        );
+        assert_eq!(
+            merged_text("\u{feff}[font]\nsize = 13", "[cursor]\nblink = false\n"),
+            "\u{feff}[font]\nsize = 13\n\n[cursor]\nblink = false\n"
+        );
+    }
+
+    #[test]
+    fn diff_finds_the_shortest_edit() {
+        let ops = diff(&["a", "b", "c", "d"], &["a", "x", "c", "d", "e"], MAX_DIFF).unwrap();
+        let kept = ops.iter().filter(|op| matches!(op, Op::Equal(..))).count();
+        assert_eq!(kept, 3, "{ops:?}");
+        assert_eq!(ops.len(), 6, "{ops:?}");
+        assert_eq!(diff(&[], &[], MAX_DIFF), Some(vec![]));
+        assert_eq!(diff(&["a"], &["b", "c"], 2), None);
+        // 差异太大时退回整份换行的规则，BOM 照样保留。
+        let base = "\u{feff}".to_owned() + &"k = 1\n".repeat(MAX_DIFF + 1);
+        let merged = "j = 2\n".repeat(MAX_DIFF + 1);
+        assert_eq!(
+            keep_layout(&base, &merged),
+            format!("{}{merged}", '\u{feff}')
         );
     }
 
