@@ -32,7 +32,7 @@ impl RowFlags {
     /// 提示符所在的行或它的续行。
     pub(crate) const PROMPT_ROWS: RowFlags = RowFlags(Self::PROMPT.0 | Self::PROMPT_CONT.0);
     /// 格子有旁表数据（grapheme 或超链接）的行。
-    const SIDE: RowFlags = RowFlags(Self::GRAPHEME.0 | Self::LINK.0);
+    pub(crate) const SIDE: RowFlags = RowFlags(Self::GRAPHEME.0 | Self::LINK.0);
 
     #[inline]
     pub(crate) fn contains(self, f: RowFlags) -> bool {
@@ -328,6 +328,60 @@ impl Page {
         self.cells[row.off as usize + col] = cell;
         if !cell.is_blank() && col >= row.len() {
             row.len = col as u16 + 1;
+        }
+    }
+
+    /// reflow 的按段拷贝：把 `cells`（没有旁表数据）从头写到第 `i` 行从 `col` 起的空格子里，遇到 spacer
+    /// head 停下，返回写了几格。样式 id 由 `map(本页, 源 id)` 换算成本页的。
+    ///
+    /// 换算可能压缩本页的样式表，而压缩只扫每行 `len` 以内的格子，所以按"连续同一个样式"分段：先换算
+    /// 这一段的样式、再写这一段（还没写的格子保持全 0），换算之前先把 `len` 推到已经写过的位置。
+    pub(crate) fn put_run(
+        &mut self,
+        i: usize,
+        col: usize,
+        cells: &[Cell],
+        mut map: impl FnMut(&mut Page, u16) -> u16,
+    ) -> usize {
+        let off = self.rows[i].off as usize + col;
+        let n = cells.len();
+        // 上一个换算结果：(源 id, 换算时本页的 epoch, 本页 id)。
+        let mut last: Option<(u16, u32, u16)> = None;
+        let mut k = 0;
+        while k < n && !cells[k].is_spacer_head() {
+            let sid = cells[k].style();
+            let to = match last {
+                _ if sid == 0 => 0,
+                Some((s, ep, to)) if s == sid && ep == self.style_epoch => to,
+                _ => {
+                    self.extend_len(i, col, &cells[..k]);
+                    let to = map(self, sid);
+                    last = Some((sid, self.style_epoch, to));
+                    to
+                }
+            };
+            // 一遍扫完这一段：边找段尾边写。
+            let dst = &mut self.cells[off..off + n];
+            while k < n {
+                let c = cells[k];
+                if c.style() != sid || c.is_spacer_head() {
+                    break;
+                }
+                dst[k] = c.with_style(to);
+                k += 1;
+            }
+        }
+        self.extend_len(i, col, &cells[..k]);
+        k
+    }
+
+    /// `written` 刚写到第 `i` 行从 `col` 起的位置：`len` 推到其中最后一个非空格子之后。
+    fn extend_len(&mut self, i: usize, col: usize, written: &[Cell]) {
+        if let Some(p) = written.iter().rposition(|c| !c.is_blank()) {
+            let row = &mut self.rows[i];
+            if col + p + 1 > row.len() {
+                row.len = (col + p + 1) as u16;
+            }
         }
     }
 

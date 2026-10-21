@@ -111,11 +111,33 @@ fn resize_long_scrollback_matches_ghostty() {
         // 长短交替，有的行正好填满、有的跨两三行，夹着宽字符。
         input.push_str(&format!("{i:04} {}\r\n", "中文 abc ".repeat(i % 7)));
     }
+    resize_and_compare(&input, &[(13, 6), (47, 9), (20, 6)]);
+}
+
+/// 一条逻辑行里每格一种样式（1500 种）：reflow 时目标页的样式表会写满、在一段拷贝的中途压缩，
+/// 已经写进这一段的格子也要算在用。
+#[test]
+fn resize_many_styles_matches_ghostty() {
+    let mut input = String::new();
+    for i in 0..1500 {
+        input.push_str(&format!(
+            "\x1b[38;5;{};48;5;{}m{}",
+            i % 256,
+            i / 256,
+            (b'a' + (i % 26) as u8) as char
+        ));
+    }
+    input.push_str("\x1b[m\r\n");
+    resize_and_compare(&input, &[(30, 6), (47, 6), (20, 6)]);
+}
+
+/// 写入 `input`，依次改成 `sizes` 里的尺寸，每次都逐格比较屏幕和 scrollback。
+fn resize_and_compare(input: &str, sizes: &[(u16, u16)]) {
     let mut k = Kelp::new(COLS, ROWS, 16 << 20);
     let mut g = Ghostty::new(COLS, ROWS, Scrollback::Lines(100_000));
     k.feed(input.as_bytes());
     g.feed(input.as_bytes());
-    for (c, r) in [(13, 6), (47, 9), (20, 6)] {
+    for &(c, r) in sizes {
         k.resize(c, r);
         g.resize(c, r);
         let d = diff(&mut k, &mut g, Compare::default());

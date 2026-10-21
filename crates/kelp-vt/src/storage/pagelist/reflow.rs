@@ -7,7 +7,7 @@
 //!   其他跟踪点在空白区时夹到当前目标行的行末；
 //! - 写完后行数不够屏幕时在底部补空行，再按"光标下方原来有几行"补行，让光标的屏幕行号尽量不变。
 //!
-//! 这一版逐格写，先求和 libghostty 一致；按段拷贝的快路径另做。
+//! 没有跟踪点、没有旁表数据的行按段拷贝（`Writer::run`），其余逐格写。
 
 use std::collections::VecDeque;
 
@@ -77,51 +77,48 @@ impl Writer {
 
     fn write(&mut self, src: &Page, row: &Row, col: usize, mut cell: Cell) {
         let x = self.x as usize;
-        let memo = self.style_memo;
         let page = self.out.tail_mut();
         let sid = cell.style();
         if sid != 0 {
-            let to = match memo {
-                Some(((s, se, d, de, id), to))
-                    if (s, se, d, de, id)
-                        == (
-                            src.serial,
-                            src.style_epoch,
-                            page.serial,
-                            page.style_epoch,
-                            sid,
-                        ) =>
-                {
-                    to
-                }
-                _ => {
-                    // 登记可能压缩目标页的样式表、改变 epoch，所以键在登记之后取。
-                    let to = page.intern_style(&src.styles.get(sid));
-                    self.style_memo = Some((
-                        (
-                            src.serial,
-                            src.style_epoch,
-                            page.serial,
-                            page.style_epoch,
-                            sid,
-                        ),
-                        to,
-                    ));
-                    to
-                }
-            };
-            cell.set_style(to);
+            cell.set_style(map_style(&mut self.style_memo, src, page, sid));
         }
         let i = page.rows.len() - 1;
         if row.flags.contains(RowFlags::PLACEHOLDER) && cell.codepoint() == Some(PLACEHOLDER) {
             page.rows[i].flags.insert(RowFlags::PLACEHOLDER);
         }
-        if row.flags.intersects(RowFlags::GRAPHEME) || row.flags.intersects(RowFlags::LINK) {
+        if row.flags.intersects(RowFlags::SIDE) {
             page.put_from(i, x, cell, src, row, col);
         } else {
             page.put(i, x, cell);
         }
         self.forward();
+    }
+
+    /// 按段拷贝：从 `cells` 开头起，把目标行剩下的空间能放下的格子整段写进去，返回写了几格。遇到 spacer
+    /// head 停下；宽字符正好落在最后一列时也停下（都交给逐格写，见 `row`）。
+    fn run(&mut self, src: &Page, cells: &[Cell]) -> usize {
+        let (cols, dx) = (self.out.cols as usize, self.x as usize);
+        let space = cols - dx;
+        let mut n = cells.len().min(space);
+        if n == space && n > 0 && cells[n - 1].wide() == Wide::Wide {
+            n -= 1;
+        }
+        let memo = &mut self.style_memo;
+        let page = self.out.tail_mut();
+        let i = page.rows.len() - 1;
+        let n = page.put_run(i, dx, &cells[..n], |page, sid| {
+            map_style(memo, src, page, sid)
+        });
+        if n == 0 {
+            return 0;
+        }
+        if dx + n == cols {
+            self.x = cols as u16 - 1;
+            self.pending_wrap = true;
+        } else {
+            self.x = (dx + n) as u16;
+        }
+        n
     }
 
     /// 写一个源行。`here`：在这一行上的跟踪点（`pts` 的下标，升序）。`first`：整个屏幕的第一行。
@@ -182,6 +179,10 @@ impl Writer {
             self.new_rows -= 1;
         }
         self.copy_prompt(row.flags);
+        // 没有跟踪点、没有旁表数据的行按段拷贝，其余逐格写。
+        let plain = here.is_empty()
+            && !row.flags.intersects(RowFlags::SIDE)
+            && !row.flags.contains(RowFlags::PLACEHOLDER);
         let mut x = 0;
         while x < len {
             if self.pending_wrap {
@@ -191,6 +192,13 @@ impl Writer {
                 let (page, i) = self.last_row();
                 page.rows[i].flags.insert(RowFlags::WRAP_CONT);
                 self.copy_prompt(row.flags);
+            }
+            if plain {
+                let n = self.run(src, &cells[x..len]);
+                if n > 0 {
+                    x += n;
+                    continue;
+                }
             }
             for &k in here {
                 let p = &mut pts[k];
@@ -222,6 +230,28 @@ impl Writer {
         }
         if !wrapped {
             self.new_rows += 1;
+        }
+    }
+}
+
+/// 把源页的样式 id 换算成目标页的，带单项缓存（键见 [`StyleKey`]）。
+fn map_style(memo: &mut Option<(StyleKey, u16)>, src: &Page, page: &mut Page, sid: u16) -> u16 {
+    let key = |page: &Page| {
+        (
+            src.serial,
+            src.style_epoch,
+            page.serial,
+            page.style_epoch,
+            sid,
+        )
+    };
+    match *memo {
+        Some((k, to)) if k == key(page) => to,
+        _ => {
+            // 登记可能压缩目标页的样式表、改变 epoch，所以键在登记之后取。
+            let to = page.intern_style(&src.styles.get(sid));
+            *memo = Some((key(page), to));
+            to
         }
     }
 }
