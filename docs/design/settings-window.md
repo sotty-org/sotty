@@ -179,7 +179,7 @@ pub enum ApplyError {
 
 ## 4. 窗口和交互
 
-- 窗口：标题 "Settings"，可以改大小（最小 560×460）。原型里有工具栏式的页签，现在只有 Import 一页，页签没有用处，先不放，加第二页时再加。【待定】"General" 页放什么，以后再说。
+- 窗口：标题 "Settings"（标题栏透明、不显示标题），可以改大小（最小 700×480）。左边是侧栏，列出 General、Appearance、Controls、Import 四页，上面有搜索框。前三页的内容、接口和测试见 `docs/research/settings-pages.md` §4.4，这一节只讲 Import 页。
 - Import 页从上到下：
   1. 来源列表：每一行写来源名和它的文件路径（家目录缩写成 `~`；Ghostty 读好几个文件时写 "… and 2 more files"）。没探测到的来源灰着显示 "Not Found"，点了没反应；iTerm2 那一行带 "Choose File…" 按钮（NSOpenPanel，只能选 `.itermcolors`，挂在设置窗口上），选过的文件留在这一行，可以再选回来。打开窗口时选中第一个找到的来源。
   2. 预览，分三组，空的组不显示：
@@ -197,11 +197,11 @@ pub enum ApplyError {
 
 ### 4.1 实现
 
-- **分工**：页面的状态和文案在 kelp-appcore 的 `settings` 模块（`settings/import.rs` 的 `ImportPage`）：探测、预览、写入都经 kelp-import 的 `session`。它不依赖窗口，kelp-app 只负责打开窗口、把事件交给它。SwiftUI（`kelp-settings-ui/swift/Settings.swift`）只画 Rust 给的 JSON，不拼文案。
+- **分工**：页面的状态和文案在 kelp-appcore 的 `settings` 模块（`settings/import.rs` 的 `ImportPage`）：探测、预览、写入都经 kelp-import 的 `session`。它不依赖窗口，整窗的 `SettingsWindow` 把 Import 页的事件转给它，状态放在整窗 JSON 的 `import` 里；kelp-app 只负责打开窗口、把事件交给 `SettingsWindow`。SwiftUI（`kelp-settings-ui/swift/`，Import 页在 `ImportPage.swift`）只画 Rust 给的 JSON。
 - **接口**：
-  - Rust → Swift：整页状态的 JSON，打开时交给 `kelp_settings_open`，之后每处理完一个事件调 `kelp_settings_update`；
+  - Rust → Swift：整窗状态的 JSON，打开时交给 `kelp_settings_open`，之后每处理完一个事件调 `kelp_settings_update`；
   - Swift → Rust：`{"action":"select","index":n}`、`{"action":"choose_file","path":…}`、`{"action":"import"}`、`{"action":"open_settings_file"}`，经回调交给 `ImportPage::handle`；
-  - `ImportPage` 由回调持有，在回调里同步处理并更新界面。只有 "Open Settings File" 经 `UserEvent::SettingsEvent` 回到 App，照旧写模板、用编辑器打开。
+  - `SettingsWindow`（包含 `ImportPage`）由回调持有，在回调里同步处理并更新界面。只有 "Open Settings File" 经 `UserEvent::SettingsEvent` 回到 App，照旧写模板、用编辑器打开。
 - **主线程上的耗时**【实测，debug 构建，机器负载约 15，用 kelp-import 的 Ghostty fixture 和完整模板】：打开时探测加预览加编 JSON 1.1–2.9 ms；点 Import（写入、重新预览、编 JSON）一次 33 ms。当时每个文件写完调 `sync_all`（macOS 上是 F_FULLFSYNC），一次 apply 写 4 个文件，sync 约占 13.5 ms。现在改成 `F_BARRIERFSYNC`（只保证在 rename 之前落盘，不保证持久，理由见 `kelp-import` 的 `write::fill`）。【实测】同样条件下连跑 20 轮 apply，两次对比：F_FULLFSYNC 中位数 16.2 / 15.2 ms（12.2–22.4），barrier 2.8 / 3.1 ms（2.2–4.0）；冷的第一轮两种都在 8–37 ms 之间。所以不挪后台线程。
 - **测试**：
   - `settings/import.rs` 的单元测试（临时家目录，不读真实配置）：第一个找到的来源被预览；导入后状态行指向备份，备份是原文件，重做的预览没有改动、再点不再写；新建配置；预览后配置被改过时不写、预览按新文件重做、换来源时清掉结果行；语法错误挡住导入；选 `.itermcolors`（能导入主题、能再选回来）和坏掉的 `.itermcolors`；不适用的事件忽略；没有配置目录。

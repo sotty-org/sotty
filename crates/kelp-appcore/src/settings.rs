@@ -88,6 +88,8 @@ impl SettingsWindow {
                 self.notice = self.set(key, &event["value"]).err();
                 Effect::Update
             }
+            // 窗口回到前面时：文件可能在编辑器里改过。
+            Some("refresh") => Effect::Update,
             _ => self.import.handle(json, now),
         }
     }
@@ -137,6 +139,8 @@ impl SettingsWindow {
                 self.general(&page),
                 self.appearance(&page),
                 controls(),
+                // Import 页的内容在 `import` 里，这里只给侧栏的名字。
+                { "id": "import", "title": "Import", "sections": [] },
             ],
             "import": self.import.view(),
         })
@@ -153,11 +157,19 @@ impl SettingsWindow {
                 config: Config::default(),
                 problems: Vec::new(),
             }),
+            // kelp-import 的说法带行号和列号（"config.toml has a syntax error (TOML parse error at
+            // line 1, column 6)"），config.rs 的只有原因。
             Ok(Some(text)) => config::parse_checked(&text).map_err(|problems| {
-                format!(
-                    "{shown} has a syntax error: {}. Fix it to change settings here.",
-                    problems.join("; ")
-                )
+                // 合并一段空的片段只是解析一遍原文。
+                match kelp_import::edit::merge(text.as_bytes(), "") {
+                    Err(err @ kelp_import::edit::EditError::Syntax(_)) => {
+                        format!("{err}. Fix it to change settings here.")
+                    }
+                    _ => format!(
+                        "{shown} has a syntax error: {}. Fix it to change settings here.",
+                        problems.join("; ")
+                    ),
+                }
             }),
             Err(err) => Err(format!("{shown} can't be read: {err}.")),
         }
@@ -213,13 +225,20 @@ impl SettingsWindow {
                         "font.size",
                         "Size",
                         c.font.size,
+                        POINTS,
                         Some("Also: ⌘+ and ⌘− change the size for now. ⌘0 goes back to this size."),
                     ),
-                    page.number("font.cell_height", "Line Height", c.font.cell_height, None),
-                    page.item("font_list", "font.fallback", "Fallback Fonts", json!(c.font.fallback), Some("Fonts to try, in order, for characters the main font lacks.")),
+                    page.number("font.cell_height", "Line Height", c.font.cell_height, TIMES, None),
+                    {
+                        let mut fonts = page.item("font_list", "font.fallback", "Fallback Fonts", json!(c.font.fallback), Some("Fonts to try, in order, for characters the main font lacks."));
+                        fonts["button"] = json!("Add Font");
+                        // 每个名字后面的删除按钮给 VoiceOver 的名字。
+                        fonts["labels"] = json!({ "remove": "Remove" });
+                        fonts
+                    },
                 ]),
                 section("Text", vec![
-                    page.number("text.minimum_contrast", "Minimum Contrast", c.text.minimum_contrast, Some("1 turns it off.")),
+                    page.number("text.minimum_contrast", "Minimum Contrast", c.text.minimum_contrast, RATIO, Some("1 turns it off.")),
                     page.toggle("text.bold_is_bright", "Show Bold Text in Bright Colors", c.text.bold_is_bright, None),
                 ]),
             ],
@@ -306,7 +325,14 @@ impl Page<'_> {
         item
     }
 
-    fn number(&self, key: &str, title: &str, value: f32, note: Option<&str>) -> Value {
+    fn number(
+        &self,
+        key: &str,
+        title: &str,
+        value: f32,
+        shown: Shown,
+        note: Option<&str>,
+    ) -> Value {
         let Some(Limits::Number { min, max, step }) = config::limits(key) else {
             unreachable!("{key} has no range");
         };
@@ -314,9 +340,37 @@ impl Page<'_> {
         item["min"] = number(min);
         item["max"] = number(max);
         item["step"] = number(step);
+        item["control"] = json!(shown.control);
+        item["unit"] = json!(shown.unit);
+        item["decimals"] = json!(shown.decimals);
         item
     }
 }
+
+/// 数值项怎么画：`control` 是 `stepper`（数字框加步进器）或 `slider`（松手时才发）；数字后面跟
+/// `unit`，显示 `decimals` 位小数。
+#[derive(Clone, Copy)]
+struct Shown {
+    control: &'static str,
+    unit: &'static str,
+    decimals: u32,
+}
+
+const POINTS: Shown = Shown {
+    control: "stepper",
+    unit: "pt",
+    decimals: 1,
+};
+const TIMES: Shown = Shown {
+    control: "slider",
+    unit: "×",
+    decimals: 2,
+};
+const RATIO: Shown = Shown {
+    control: "slider",
+    unit: "",
+    decimals: 1,
+};
 
 fn section(title: &str, items: Vec<Value>) -> Value {
     json!({ "title": title, "items": items })
@@ -658,7 +712,7 @@ mod tests {
             .iter()
             .map(|p| p["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["general", "appearance", "controls"]);
+        assert_eq!(ids, ["general", "appearance", "controls", "import"]);
         assert_eq!(
             titles(&view, 0),
             ["Tab Position", "Shell Integration", "Settings File"]
@@ -875,13 +929,10 @@ mod tests {
         let home = Home::new(Some("[font\n"));
         let mut window = home.window();
         let problem = window.view()["problem"].as_str().unwrap().to_owned();
-        assert!(
-            problem.starts_with("~/.config/kelp/config.toml has a syntax error: "),
-            "{problem}"
-        );
-        assert!(
-            problem.ends_with(". Fix it to change settings here."),
-            "{problem}"
+        assert_eq!(
+            problem,
+            "config.toml has a syntax error (TOML parse error at line 1, column 6). \
+             Fix it to change settings here."
         );
         set(&mut window, "font.size", json!(14));
         assert_eq!(home.text(), "[font\n");
@@ -1053,6 +1104,113 @@ mod tests {
             Effect::Ignore
         );
         assert_eq!(window.handle(r#"{"action":"set"}"#, noon()), Effect::Ignore);
+        assert_eq!(
+            window.handle(r#"{"action":"refresh"}"#, noon()),
+            Effect::Update
+        );
         assert_eq!(window.view()["import"]["sources"][0]["name"], "Otty");
+    }
+}
+
+/// 界面拿到的整窗 JSON 的样子，存成 kelp-settings-ui 测试用的 fixture，做法和 Import 页的一样
+/// （`import.rs` 末尾）。改了 [`SettingsWindow::view`] 的字段时，用
+/// `KELP_UPDATE_FIXTURES=1 cargo test -p kelp-appcore settings` 重新生成。
+///
+/// 除了 `import`（由 Import 页自己的 fixture 覆盖），每个可选字段都至少在一份里有值。主题只留
+/// 几个，免得加一个自带主题就要改 fixture。
+#[cfg(test)]
+mod fixture {
+    use std::fs;
+
+    use super::*;
+
+    const FIXTURE: &str = "../kelp-settings-ui/tests/fixtures/settings-views.json";
+
+    fn env(home: &Path) -> Env {
+        Env {
+            home: Some(home.into()),
+            xdg_config_home: None,
+        }
+    }
+
+    fn window(home: &Path, config: Option<&str>) -> SettingsWindow {
+        let path = home.join(".config/kelp/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if let Some(text) = config {
+            fs::write(&path, text).unwrap();
+        }
+        SettingsWindow::new(env(home), Some(path))
+    }
+
+    /// 只留这几个主题。
+    fn fewer_themes(mut view: Value) -> Value {
+        for page in view["pages"].as_array_mut().unwrap() {
+            for section in page["sections"].as_array_mut().unwrap() {
+                for item in section["items"].as_array_mut().unwrap() {
+                    if let Some(themes) = item.get_mut("themes").and_then(Value::as_array_mut) {
+                        themes.retain(|t| {
+                            ["Kelp Dark", "Kelp Light", "My Nord"]
+                                .contains(&t["name"].as_str().unwrap())
+                        });
+                    }
+                }
+            }
+        }
+        view
+    }
+
+    #[test]
+    fn views_match_the_settings_ui_fixture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = |name: &str| tmp.path().join(name);
+        // 没有配置文件，全是默认值。
+        let defaults = window(&home("a"), None).view();
+        // 侧栏、文件里不能用的值、用户目录里的主题、上一次改设置被拒绝。
+        let themes = home("b").join(".config/kelp/themes");
+        fs::create_dir_all(&themes).unwrap();
+        let nord = kelp_render::theme::builtin_themes()
+            .iter()
+            .find(|(n, _)| *n == "Nord")
+            .unwrap()
+            .1;
+        fs::write(
+            themes.join("my-nord.toml"),
+            nord.replacen("name = \"Nord\"", "name = \"My Nord\"", 1),
+        )
+        .unwrap();
+        let mut problems = window(
+            &home("b"),
+            Some(
+                "theme = \"My Nord\"\n\n[window]\ntab_position = \"left\"\n\n[font]\nsize = 900\n",
+            ),
+        );
+        let event = json!({ "action": "set", "key": "font.size", "value": 900 });
+        problems.handle(&event.to_string(), SystemTime::UNIX_EPOCH);
+        let problems = problems.view();
+        // 语法错误。
+        let broken = window(&home("c"), Some("[font\n")).view();
+        // 没有配置路径。
+        let no_path = SettingsWindow::new(env(&home("d")), None).view();
+
+        let views: Vec<Value> = [defaults, problems, broken, no_path]
+            .into_iter()
+            .map(fewer_themes)
+            .collect();
+        let mut text = serde_json::to_string_pretty(&views).unwrap() + "\n";
+        let real = fs::canonicalize(tmp.path()).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            for base in [real.as_path(), tmp.path()] {
+                text = text.replace(&*base.join(name).to_string_lossy(), "/HOME");
+            }
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+        if std::env::var_os("KELP_UPDATE_FIXTURES").is_some() {
+            fs::write(&path, &text).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            text,
+            "run with KELP_UPDATE_FIXTURES=1"
+        );
     }
 }

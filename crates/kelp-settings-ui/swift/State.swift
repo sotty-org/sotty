@@ -1,0 +1,185 @@
+// Rust 交过来的整窗状态（kelp-appcore 的 `SettingsWindow::view`）。字段名是 snake_case，解码时
+// 转换。这里只描述形状，不做校验：范围、取值、文案都由 Rust 给。
+
+import Foundation
+
+/// 任意 JSON 值。设置项的 `value` 可以是 bool、数、字符串、字符串数组，或者主题的
+/// `{light, dark}`。
+enum JSONValue: Codable, Equatable {
+    case null
+    case bool(Bool)
+    case number(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        // JSONDecoder 不会把 1 当成 true，也不会把 true 当成 1，所以先试 Bool 没问题。
+        if c.decodeNil() {
+            self = .null
+        } else if let v = try? c.decode(Bool.self) {
+            self = .bool(v)
+        } else if let v = try? c.decode(Double.self) {
+            self = .number(v)
+        } else if let v = try? c.decode(String.self) {
+            self = .string(v)
+        } else if let v = try? c.decode([JSONValue].self) {
+            self = .array(v)
+        } else {
+            self = .object(try c.decode([String: JSONValue].self))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let v): try c.encode(v)
+        case .number(let v): try c.encode(v)
+        case .string(let v): try c.encode(v)
+        case .array(let v): try c.encode(v)
+        case .object(let v): try c.encode(v)
+        }
+    }
+
+    var bool: Bool? {
+        if case .bool(let v) = self { return v }
+        return nil
+    }
+
+    var number: Double? {
+        if case .number(let v) = self { return v }
+        return nil
+    }
+
+    var string: String? {
+        if case .string(let v) = self { return v }
+        return nil
+    }
+
+    var strings: [String]? {
+        if case .array(let v) = self { return v.compactMap(\.string) }
+        return nil
+    }
+
+    var object: [String: JSONValue]? {
+        if case .object(let v) = self { return v }
+        return nil
+    }
+}
+
+struct WindowState: Codable, Equatable {
+    /// 配置文件读不了、有语法错误：General 和 Appearance 的控件灰掉。
+    var problem: String?
+    /// 上一次改设置没成功的原因。
+    var notice: String?
+    var pages: [Page] = []
+    var `import` = ImportState()
+
+    static func decode(_ json: String) -> WindowState {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return (try? decoder.decode(WindowState.self, from: Data(json.utf8))) ?? WindowState()
+    }
+}
+
+struct Page: Codable, Equatable, Identifiable {
+    var id: String
+    var title: String
+    var sections: [PageSection]
+}
+
+struct PageSection: Codable, Equatable {
+    var title: String
+    var items: [Item]
+}
+
+/// 一个设置项。`kind` 决定怎么画，见 kelp-appcore 的 settings 模块和 settings-pages.md §4.4。
+struct Item: Codable, Equatable {
+    struct Option: Codable, Equatable {
+        var value: String
+        var title: String
+    }
+
+    struct Labels: Codable, Equatable {
+        var follow: String?
+        var light: String?
+        var dark: String?
+        var remove: String?
+    }
+
+    struct ThemeInfo: Codable, Equatable {
+        var name: String
+        var appearance: String
+        var background: String
+        var foreground: String
+        var palette: [String]
+    }
+
+    var kind: String
+    var key: String?
+    var title: String
+    var value: JSONValue?
+    var note: String?
+    var problem: String?
+    /// choice
+    var options: [Option]?
+    /// number
+    var min: Double?
+    var max: Double?
+    var step: Double?
+    var control: String?
+    var unit: String?
+    var decimals: Int?
+    /// file、font_list 上按钮的名字。
+    var button: String?
+    /// theme、font_list
+    var labels: Labels?
+    /// theme：打开 "Match System Appearance" 时要写的 `{light, dark}`。
+    var system: JSONValue?
+    var themes: [ThemeInfo]?
+}
+
+/// Import 页（kelp-appcore 的 `ImportPage::view`）。
+struct ImportState: Codable, Equatable {
+    struct SourceRow: Codable, Equatable {
+        var name: String
+        var detail: String
+        var enabled: Bool
+        var selected: Bool
+        var choose: Bool
+    }
+
+    struct Row: Codable, Equatable {
+        var label: String
+        var value: String?
+        var note: String?
+    }
+
+    struct Section: Codable, Equatable {
+        var title: String
+        var style: String
+        var rows: [Row]
+    }
+
+    struct PreviewState: Codable, Equatable {
+        var error: String?
+        var sections: [Section]?
+        var readFrom: [String]?
+        var files: [String]?
+        var notice: String?
+        var summary: String?
+    }
+
+    struct Status: Codable, Equatable {
+        var error: Bool
+        var text: String
+        var reveal: String?
+    }
+
+    var sources: [SourceRow] = []
+    var preview: PreviewState?
+    var canImport = false
+    var status: Status?
+}

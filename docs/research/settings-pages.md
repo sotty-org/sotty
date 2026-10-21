@@ -234,4 +234,23 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
   - `set`：不认识的键、类型不对、超出 `limits` 的值、不在列表里的主题，都不写，`notice` 写 "Kelp can't set … to …."。片段合并后用 `config::parse_checked` 再读一遍，这一项有问题也不写（例如超过 256 个字符的字体名），`notice` 是那句问题。数值最多写两位小数。
   - 备份：每个 `SettingsWindow` 第一次真正写文件之前，把原文写进 `config.backup-settings.toml`。值没变、被拒绝、原来没有文件时都不备份。
   - Controls 页由 `commands::menu_bar()` 生成，按菜单分节，只列有快捷键的项。【待验证】`⇧⌘<` 这类带 Shift 的符号键，和菜单栏上 AppKit 的写法是否一样。
-- 这一步 kelp-app 还在用 `ImportPage`。第 4 步 Swift 换成整窗的状态时，再一起换成 `SettingsWindow`。
+  - 事件 `{"action":"refresh"}`：窗口每次成为 key window 时 Swift 发一次，Rust 重新读文件推状态。在编辑器里改了配置，切回设置窗口就能看到。【推断】两个窗口并排、设置窗口不是 key 时不会跟着变；要做到这一点，得在热重载时推一次状态，那是 Session 的接线（归 kelp-99）。
+- Swift（第 4 步）：`swift/` 拆成 4 个文件。`State.swift` 是 Codable 的状态；`Settings.swift` 是 model、窗口和 C ABI；`Pages.swift` 是侧栏、搜索和三页表单；`ImportPage.swift` 是 Import 页。
+  - 窗口用 `NavigationSplitView`：侧栏是 `List` 加 `.searchable(placement: .sidebar)`，每页一个 `Form { Section }.formStyle(.grouped)`。NSWindow 加了 `fullSizeContentView`、透明标题栏、不显示标题。
+  - 选了哪一页、搜索词、高亮的行是 Swift 自己的状态。搜索匹配页名，以及设置项的名字、说明和字符串值（快捷键、说明文字）。点结果换页，`ScrollViewReader.scrollTo` 滚到那一行，用 `listRowBackground` 高亮 1.5 秒。
+  - 数值项：`stepper` 是数字框加步进器，回车、失焦、点步进器时发；`slider` 松手时才发，按步长取整。不用 `Slider` 的 `step` 参数，免得画出一排密密的刻度。数值在 Rust 给的范围里夹住。
+  - 主字体只列等宽字体（`NSFont.isFixedPitch`），回退字体列全部字体。主题下拉的每一项带一张 NSImage 画的色块。
+  - 唯一写 `if #available(macOS 26, *)` 的地方：Import 页底部浮着的按钮条。26 及以上用 `.glassEffect(.regular, in: .rect(cornerRadius: 16))`，按钮用 `.glass`、`.glassProminent`；14–15 用 `.regularMaterial`；"降低透明度"打开时用不透明的窗口背景。
+- 测试（`tests/macos_settings.rs`，进程内，窗口不显示）：
+  - 整窗 fixture `settings-views.json`（4 份）和 Import 页 fixture（5 份）两两组合交给 Swift，解码再编回 JSON，和原文比较。比较前去掉 null，数都换成 f64。每一份都把 4 页各排一次版。
+  - 也检查：每个控件背后的方法发出的事件，包括 4 种 `set` 值和 `refresh`；搜索设置项名、快捷键、页名，没有结果的情况；跳转后的页和高亮；认不出的 JSON 当成空窗口。
+  - 【实测，debug 构建】第一次建窗口加排版 157–245 ms，内存 +22 MB（只有 Import 页时是 65 ms、+11.9 MB）；4 页各排一次 337–393 ms；第二次打开加点一下 0.5–11 ms。【待验证】release 构建下第一次打开的耗时。
+- 【待验证】，都要用户手动看（`cargo run -p kelp-app`，⌘,）：
+  1. 红绿灯落在侧栏里，侧栏通到窗口顶上；macOS 14–15 和 26+ 上都要看。
+  2. 搜索 "contrast"，点结果：换到 Appearance，滚到 Minimum Contrast 那一行，淡淡地高亮一下。macOS 14 上 `Form` 里的 `scrollTo` 是否可靠。
+  3. 主题下拉的菜单里有没有色块。没有的话，按 §3.2 的退路，把色块放在下拉左边。
+  4. Import 页底部的按钮条：26+ 是玻璃，14–15 是 material；打开"降低透明度"以后不透明。
+  5. 每种控件各改一次，看 config.toml 只改了那一行、终端马上按新设置重绘；第一次改之前出现 `config.backup-settings.toml`，内容是改之前的文件。
+  6. 在编辑器里把 `size` 改成 900 存盘，切回设置窗口：Size 下面出现红字 "font.size 900 is outside 4–200"。把文件改出语法错误：最上面出现红字（带行号），General、Appearance 的控件灰掉。
+  7. 打开 Match System Appearance、切换深浅色、再关掉：留下的是当前外观对应的那个主题。
+  8. Tab Position 改成 Left：General 页多出 Sidebar 那一行说明。
