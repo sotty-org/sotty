@@ -219,10 +219,26 @@ impl Renderer {
     /// 宿主直接给原生指针时用：Swift 外壳把 NSView 或它的 CAMetalLayer 交过来（macos-shell.md §3.5）。
     /// 其余同 [`Renderer::new`]。
     ///
+    /// - `CoreAnimationLayer(ptr)`：直接用这个 layer。
+    /// - AppKit 句柄（`RawHandle` 里的 NSView）：wgpu 经 raw-window-metal 调 `setWantsLayer:YES`；
+    ///   view 的根 layer 不是 CAMetalLayer 时，再插一个 CAMetalLayer 子 layer，用 KVO 跟着根 layer 的
+    ///   bounds 和 contentsScale。
+    ///
+    /// 这个 layer 的下列属性归 Renderer 管，宿主不要设：`device`、`pixelFormat`、`opaque`、
+    /// `framebufferOnly`、`maximumDrawableCount`、`drawableSize`、`displaySyncEnabled`、
+    /// `allowsNextDrawableTimeout`、`contentsGravity`、`colorspace`、`presentsWithTransaction`。
+    /// 前 8 个由 wgpu 的 configure 设；后 3 个由 `gpu::layer` 设（colorspace 每次 configure 后改回 sRGB）。
+    ///
     /// # Safety
     ///
-    /// `target` 里的指针必须指向活着的对象（`CoreAnimationLayer` 要是 CAMetalLayer），并且在返回的
-    /// Renderer drop 之前一直有效。
+    /// - **指针**：调用这一刻必须指向活着的对象。wgpu-hal 会 retain 拿到的 CAMetalLayer，所以调用之后
+    ///   不需要宿主再保活。`CoreAnimationLayer` 给的是别的 ObjC 类时会 panic（wgpu-hal `from_layer`
+    ///   断言了类型）；给的不是 ObjC 对象是 UB。AppKit 句柄给的不是 NSView 时，只有 debug 构建的
+    ///   raw-window-metal 会断言，release 下是 UB。
+    /// - **线程**：创建、`resize`、渲染都要在主线程，至少要和拥有这个 layer 的 NSView 在同一个线程。
+    ///   Renderer 是 `Send`，类型上允许挪到别的线程，但这样不对：传 NSView 时 raw-window-metal 在
+    ///   非主线程会 panic；每次取 drawable 时 wgpu 会经 layer 的 delegate 给 NSView 发 `window` 消息，
+    ///   这是只能在主线程调的 AppKit API。
     pub unsafe fn new_unsafe(
         ctx: Arc<GpuContext>,
         target: wgpu::SurfaceTargetUnsafe,
