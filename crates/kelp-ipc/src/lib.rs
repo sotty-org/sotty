@@ -8,6 +8,7 @@
 //! 由 app 校验（这个 crate 不知道 token）。
 
 mod client;
+mod deadline;
 mod path;
 mod protocol;
 mod server;

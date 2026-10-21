@@ -766,6 +766,7 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 | Copy | Cmd+C | Ctrl+Shift+C | Edit | 否 |
 | Paste | Cmd+V | Ctrl+Shift+V | Edit | 否 |
 | Select all | Cmd+A | Ctrl+Shift+A | Edit | 否 |
+| Clear to start | Cmd+K | Ctrl+Shift+K | Edit（前面有分隔线） | 是（重复清屏结果不变；不重复的话 alt 屏上按住时重复的键到不了程序） |
 | Scroll up / down one page | Shift+PageUp / PageDown | 同左 | View | 是 |
 | Scroll to top / bottom | Cmd+↑ / Cmd+↓ | 无 | View | 否 |
 | Increase / decrease / reset font size | Cmd+= / Cmd+- / Cmd+0 | 无 | View | 加减是，重置否 |
@@ -784,7 +785,12 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 - **键盘**：`app.rs` 的 `handle_key`，按 §10.3 的顺序走 `commands::dispatch`：命中且可用就执行，命中但不可用（或者是不该重复的自动重复）就吃掉，不命中再交给内核编码。子进程已退出时，按普通键会关掉 tab（`closes_exited_tab`），这条不走命令表。
 - **右键菜单**：`context_menu.rs`，见 §10.6。作用在被点的 tab 或链接上，所以不进命令表。
 - **执行**：`App::perform(action)` 一个 match 处理全部命令，菜单和键盘两条路径都汇到这里。
-- **还没有的**：命令面板、Find、Clear。
+- **Clear to start**：`App::clear_to_start` 对活动 pane 调 `Pane::clear_to_start`，后者调 kelp-core 的 `clear_to_start`。
+  - 返回 ClearedAtPrompt 时往 PTY 写一个 FF（0x0C），让 shell 重画提示符；Cleared 不写；不是 Ignored 就请求重画。
+  - alt 屏上内核返回 Ignored。Ghostty 这时把按键交还给程序，**Kelp 在 macOS 上不交还**：Cmd 快捷键走菜单的 key equivalent，按键已经被菜单吃掉，不经过 `handle_key`，和 ⌘C、⌘V 一样不发给程序。所以 macOS 上 alt 屏按 ⌘K 什么也不做。
+  - 其他平台的 Ctrl+Shift+K 走 `handle_key`，返回 Ignored 时按普通按键交给内核编码（`clear_consumes_key`）。
+  - 从菜单点击触发、返回 Ignored 时，一律什么也不做。
+- **还没有的**：命令面板、Find。
 
 ### 10.2 命令表的结构
 

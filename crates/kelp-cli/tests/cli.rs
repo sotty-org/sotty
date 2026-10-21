@@ -218,7 +218,8 @@ fn agent_report_and_session_list() {
 
     let out = kelp(&["session", "list"], Some(handle.path()), b"");
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("* 1  pane-1  pid 42  build"), "{text}");
+    // 测试服务端不给工作目录：显示 -。
+    assert!(text.contains("* 1  pane-1  pid 42  -  build"), "{text}");
 }
 
 #[test]

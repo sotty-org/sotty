@@ -392,8 +392,6 @@ fn notify_gives_up_at_its_total_deadline_when_nobody_reads() {
         .unwrap_err();
     let took = started.elapsed();
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
-    assert!(
-        took >= kelp_ipc::NOTIFY_DEADLINE - Duration::from_millis(50),
-        "{took:?}"
-    );
+    // 计时在 notify 开始之前，期限在 notify 里面才开始算：不用留余量。
+    assert!(took >= kelp_ipc::NOTIFY_DEADLINE, "{took:?}");
 }

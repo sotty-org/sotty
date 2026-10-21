@@ -19,6 +19,8 @@ pub enum Action {
     Copy,
     Paste,
     SelectAll,
+    /// 清掉提示符以上的内容（scrollback 和屏幕上提示符之前的行），kelp-core 的 `clear_to_start`。
+    ClearToStart,
     ScrollPageUp,
     ScrollPageDown,
     ScrollToTop,
@@ -257,6 +259,21 @@ pub static COMMANDS: &[Command] = &[
             &[ch("a", CTRL_SHIFT)],
         ),
     ),
+    // Cmd+K 是 macOS 终端的惯例。其他平台的 Ctrl+K 是删到行尾，和复制粘贴一样加 Shift。
+    // 怎么清、alt 屏上什么时候把按键交还给程序，见 App::perform 和 handle_key 的 key_command。
+    // 跟着自动重复：清屏重复做结果一样；不重复的话，其他平台在 alt 屏上按住 Ctrl+Shift+K，
+    // 重复的那些键会被吃掉，到不了程序。
+    after_separator(repeats(when(
+        When::HasTab,
+        cmd(
+            A::ClearToStart,
+            "clear_to_start",
+            "Clear to start",
+            Some(M::Edit),
+            &[ch("k", CMD)],
+            &[ch("k", CTRL_SHIFT)],
+        ),
+    ))),
     repeats(when(
         When::HasTab,
         cmd(
@@ -702,7 +719,43 @@ mod tests {
                 MenuItemSpec::Separator => None,
             })
             .collect();
-        assert_eq!(edit, [Action::Copy, Action::Paste, Action::SelectAll]);
+        assert_eq!(&edit[..3], [Action::Copy, Action::Paste, Action::SelectAll]);
+    }
+
+    /// Clear to start：Cmd+K / Ctrl+Shift+K，在 Edit 菜单里 Select all 后面，中间隔一条分隔线。
+    #[test]
+    fn clear_to_start_shortcuts_and_menu() {
+        assert_eq!(
+            lookup(Platform::Mac, &ch("k"), CMD),
+            Some(Action::ClearToStart)
+        );
+        assert_eq!(
+            lookup(Platform::Other, &ch("K"), CTRL_SHIFT),
+            Some(Action::ClearToStart)
+        );
+        // Ctrl+K 是删到行尾，留给终端。
+        assert_eq!(lookup(Platform::Mac, &ch("k"), CTRL), None);
+        assert_eq!(lookup(Platform::Other, &ch("k"), CTRL), None);
+        // 没有 tab 时菜单项变灰，快捷键吃掉。
+        assert_eq!(command(Action::ClearToStart).unwrap().when, When::HasTab);
+        let edit: Vec<_> = menu_bar().menus[1]
+            .items
+            .iter()
+            .map(|item| match item {
+                MenuItemSpec::Command { id, .. } => action(*id),
+                MenuItemSpec::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            edit,
+            [
+                Some(Action::Copy),
+                Some(Action::Paste),
+                Some(Action::SelectAll),
+                None,
+                Some(Action::ClearToStart)
+            ]
+        );
     }
 
     #[test]
@@ -827,7 +880,12 @@ mod tests {
             assert!(runs_on(action, false));
             assert!(!runs_on(action, true), "{action:?} must not repeat");
         }
-        for action in [Action::NextTab, Action::PrevTab, Action::ScrollPageUp] {
+        for action in [
+            Action::NextTab,
+            Action::PrevTab,
+            Action::ScrollPageUp,
+            Action::ClearToStart,
+        ] {
             assert!(runs_on(action, true), "{action:?} should repeat");
         }
     }

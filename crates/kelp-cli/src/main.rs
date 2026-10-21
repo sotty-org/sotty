@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -236,27 +236,67 @@ fn session_list(rest: &[&str]) -> Result<(), String> {
         writeln!(out).map_err(|e| e.to_string())?;
         return Ok(());
     }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     for pane in list.as_array().into_iter().flatten() {
-        let marker = if pane["active"] == true { "*" } else { " " };
-        let exited = if pane["exited"] == true {
-            " (exited)"
-        } else {
-            ""
-        };
-        writeln!(
-            out,
-            "{marker} {}  {}  pid {}  {}{exited}",
-            pane["tab_index"].as_u64().map_or(0, |i| i + 1),
-            pane["pane_id"].as_str().unwrap_or("?"),
-            pane["pid"],
+        writeln!(out, "{}", session_row(pane, home.as_deref())).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// `kelp session list` 的一行：`* 1  <pane id>  pid 123  ~/src  title`。工作目录在主目录下
+/// 时缩写成 `~`，没有（Kelp 外面运行、拿不到）时是 `-`。
+fn session_row(pane: &Value, home: Option<&Path>) -> String {
+    let marker = if pane["active"] == true { "*" } else { " " };
+    let exited = if pane["exited"] == true {
+        " (exited)"
+    } else {
+        ""
+    };
+    let cwd = pane["cwd"]
+        .as_str()
+        .map_or_else(|| "-".to_owned(), |cwd| tilde(Path::new(cwd), home));
+    format!(
+        "{marker} {}  {}  pid {}  {}  {}{exited}",
+        pane["tab_index"].as_u64().map_or(0, |i| i + 1),
+        printable(pane["pane_id"].as_str().unwrap_or("?")),
+        pane["pid"],
+        printable(&cwd),
+        printable(
             pane["title"]
                 .as_str()
                 .filter(|t| !t.is_empty())
-                .unwrap_or("Shell"),
-        )
-        .map_err(|e| e.to_string())?;
+                .unwrap_or("Shell")
+        ),
+    )
+}
+
+/// 主目录下的路径缩写成 `~/…`（按路径分段比，`/Users/u2` 不算 `/Users/u` 底下）。
+fn tilde(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
     }
-    Ok(())
+}
+
+/// 打到终端的文字（目录名、标题、pane id）都换掉两类字符，换成 `?`：控制字符（包括 ESC），
+/// 原样打出去会被当成控制序列；bidi 控制字符，能把 `txt.exe` 显示成别的样子。字符集和
+/// kelp-vt 过滤标题的一致（`terminal/status.rs` 的 `is_bidi_control`）。这里换成 `?` 而不是
+/// 删掉：删掉以后显示的路径和真实路径对不上。
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || is_bidi_control(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// 读 stdin，最多 `limit` 字节，总共最多等 `deadline`。超时或超限就返回已经读到的部分
@@ -296,6 +336,61 @@ fn read_stdin(limit: usize, deadline: Duration) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_rows_show_the_working_directory() {
+        let home = Some(std::path::Path::new("/Users/u"));
+        let pane = |cwd: serde_json::Value| {
+            serde_json::json!({
+                "pane_id": "p1", "tab_index": 0, "active": true, "title": "vim",
+                "cwd": cwd, "pid": 42, "exited": false,
+            })
+        };
+        assert_eq!(
+            super::session_row(&pane("/Users/u/src/kelp".into()), home),
+            "* 1  p1  pid 42  ~/src/kelp  vim"
+        );
+        assert_eq!(
+            super::session_row(&pane("/Users/u".into()), home),
+            "* 1  p1  pid 42  ~  vim"
+        );
+        // 只是前缀相同的别的目录不缩写。
+        assert_eq!(
+            super::session_row(&pane("/Users/u2/x".into()), home),
+            "* 1  p1  pid 42  /Users/u2/x  vim"
+        );
+        assert_eq!(
+            super::session_row(&pane("/tmp".into()), None),
+            "* 1  p1  pid 42  /tmp  vim"
+        );
+        // 没有工作目录（不带 token 时 Kelp 不给）：-。
+        let mut anonymous = pane(serde_json::Value::Null);
+        anonymous.as_object_mut().unwrap().remove("cwd");
+        anonymous["title"] = "".into();
+        assert_eq!(
+            super::session_row(&anonymous, home),
+            "* 1  p1  pid 42  -  Shell"
+        );
+        // 目录名里的控制字符不能原样打到终端。
+        assert_eq!(
+            super::session_row(&pane("/tmp/a\u{1b}]2;x\u{7}".into()), home),
+            "* 1  p1  pid 42  /tmp/a?]2;x?  vim"
+        );
+        // bidi 控制字符也换掉，每一个都换；标题和 pane id 同样处理。
+        let bidi = "\u{061c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}";
+        let mut tricky = pane(format!("/tmp/{bidi}").into());
+        tricky["title"] = "t\u{202e}\u{1b}x".into();
+        tricky["pane_id"] = "p\u{2066}1".into();
+        assert_eq!(
+            super::session_row(&tricky, home),
+            "* 1  p?1  pid 42  /tmp/????????????  t??x"
+        );
+        // 旁边的字符不算（U+200D 零宽连接符是 emoji 要用的，U+2065 未分配）。
+        assert_eq!(
+            super::session_row(&pane("/tmp/\u{200d}\u{2065}\u{2070}".into()), home),
+            "* 1  p1  pid 42  /tmp/\u{200d}\u{2065}\u{2070}  vim"
+        );
+    }
+
     use super::*;
 
     #[test]

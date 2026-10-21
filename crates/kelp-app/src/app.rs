@@ -35,13 +35,15 @@ use kelp_render::{
     FontConfig, FrameOutcome, GpuContext, Preedit, RenderConfig, Renderer, SkipReason,
 };
 
+#[cfg(unix)]
+use crate::bin_dir;
 use crate::chrome::{self, Chrome, ChromeInput, TabPlacement};
 use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
-use crate::pane::{Foreground, Pane, SharedCore, SpawnOptions, WakeupGate};
+use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
 use crate::probe;
 use crate::reload;
 use crate::shell_integration;
@@ -89,8 +91,9 @@ pub enum UserEvent {
     AgentReport(kelp_ipc::AgentReport),
     /// 进程探测线程的结果。
     AgentProbe(probe::ProbeResult),
-    /// `session.list`：主线程把会话列表发回给 IPC 线程。
-    SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>),
+    /// `session.list`：主线程把会话列表发回给 IPC 线程。`bool` 是要不要给标题和工作目录
+    /// （[`IpcSink::session_list`] 的 `reveal`）。
+    SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>, bool),
     /// 配置文件或者主题文件变了（notify 的线程发来，还没去抖）。
     ConfigChanged,
     /// Settings… 交给文本编辑器之后，`open` 在后台失败了，内容是给用户看的原因。
@@ -166,9 +169,9 @@ impl IpcSink for ProxySink {
         self.send(UserEvent::AgentReport(report));
     }
 
-    fn session_list(&self) -> Option<Vec<kelp_ipc::SessionInfo>> {
+    fn session_list(&self, reveal: bool) -> Option<Vec<kelp_ipc::SessionInfo>> {
         let (tx, rx) = mpsc::channel();
-        if !self.send(UserEvent::SessionList(tx)) {
+        if !self.send(UserEvent::SessionList(tx, reveal)) {
             return None;
         }
         rx.recv_timeout(Duration::from_secs(1)).ok()
@@ -308,6 +311,9 @@ pub struct App {
     agent_wake_at: Option<Instant>,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
     ipc: Option<kelp_ipc::ServerHandle>,
+    /// 放命令行工具软链接的目录（`KELP_BIN_DIR`）；找不到工具或建不了时为 None。
+    #[cfg(unix)]
+    bin_dir: Option<bin_dir::BinDir>,
     tokens: Tokens,
     /// 运行时的字号（pt），Cmd+=/- 调的是它；Reset font size 回到 `config.font.size`。
     font_size: f32,
@@ -392,6 +398,8 @@ impl App {
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
+            #[cfg(unix)]
+            bin_dir: None,
             prober: None,
             agent_wake_at: None,
             pixel_scroll: Default::default(),
@@ -572,9 +580,7 @@ impl App {
         let cwd = cwd.or_else(|| {
             let source = source.and_then(|id| self.panes.get(&id));
             new_tab_cwd(
-                source.map_or(Foreground::Shell, Pane::foreground_cwd),
-                source.and_then(Pane::cwd),
-                source.and_then(Pane::shell_cwd),
+                source.and_then(Pane::working_dir),
                 std::env::var_os("HOME").map(std::path::PathBuf::from),
             )
         });
@@ -604,6 +610,9 @@ impl App {
                 .map(|h| ("KELP_SOCKET".to_owned(), h.path().display().to_string()))
                 .into_iter()
                 .collect();
+            // 命令行工具所在的目录，zsh 集成把它加进 PATH（app 不改 PATH，见 bin_dir）。
+            #[cfg(unix)]
+            env.extend(bin_dir::env_for(self.bin_dir.as_ref()));
             // zsh 的 shell integration（docs/design/shell-integration.md）。
             #[cfg(unix)]
             env.extend(shell_integration::env(
@@ -635,6 +644,17 @@ impl App {
         }
         info!("opened {id:?}, {} tabs", self.tabs.len());
         self.tab_switched(previous);
+    }
+
+    /// ⌘K：活动 pane 清到开头（[`Pane::clear_to_start`]）。没有活动 pane 时是 None。
+    fn clear_to_start(&mut self) -> Option<kelp_core::ClearOutcome> {
+        let pane = self.active_pane()?;
+        let outcome = pane.clear_to_start();
+        if outcome != kelp_core::ClearOutcome::Ignored {
+            // 清屏发生在主线程，PTY 线程不会因此唤醒，自己请求重画。
+            self.redraw();
+        }
+        Some(outcome)
     }
 
     /// Rename tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
@@ -838,22 +858,14 @@ impl App {
         self.agent_changed(tab);
     }
 
-    fn session_list(&self) -> Vec<kelp_ipc::SessionInfo> {
+    fn session_list(&self, reveal: bool) -> Vec<kelp_ipc::SessionInfo> {
         let active = self.tabs.active();
         self.tabs
             .iter()
             .enumerate()
             .filter_map(|(tab_index, id)| {
                 let pane = self.panes.get(&id)?;
-                Some(kelp_ipc::SessionInfo {
-                    pane_id: pane.pane_id.clone(),
-                    tab_index,
-                    active: active == Some(id),
-                    title: pane.title.clone(),
-                    cwd: None,
-                    pid: pane.child_pid(),
-                    exited: pane.exited.is_some(),
-                })
+                Some(pane.session_info(tab_index, active == Some(id), reveal))
             })
             .collect()
     }
@@ -1012,6 +1024,13 @@ impl App {
                     pane.select_all();
                     self.redraw();
                 }
+            }
+            // 菜单点击和 macOS 的 ⌘K 都走这里。alt screen 上内核返回 Ignored，什么也不做：
+            // Ghostty 这时把按键交还给程序，Kelp 在 macOS 上不交还，因为 Cmd 快捷键是菜单的
+            // key equivalent，按键已经被菜单吃掉，不经过 handle_key。其他平台的 Ctrl+Shift+K
+            // 走 handle_key，在那里交还。
+            Action::ClearToStart => {
+                self.clear_to_start();
             }
             Action::ScrollPageUp => self.scroll(ViewportScroll::Pages(1)),
             Action::ScrollPageDown => self.scroll(ViewportScroll::Pages(-1)),
@@ -1498,16 +1517,17 @@ impl App {
             self.redraw();
             return;
         }
-        match commands::dispatch(
+        let dispatch = commands::dispatch(
             Platform::current(),
             &event.logical_key,
             self.modifiers.state(),
             event.repeat,
             self,
-        ) {
-            Dispatch::Run(action) => return self.perform(event_loop, action),
-            Dispatch::Swallow => return,
-            Dispatch::Unbound => {}
+        );
+        match key_command(Platform::current(), dispatch, || self.clear_to_start()) {
+            KeyCommand::Perform(action) => return self.perform(event_loop, action),
+            KeyCommand::Done => return,
+            KeyCommand::Encode => {}
         }
 
         let Some(id) = self.tabs.active() else { return };
@@ -1629,7 +1649,6 @@ impl App {
         let active = self.tabs.active();
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
-        self.text_blinking = false;
         if let Some(pane) = pane.as_deref_mut() {
             let blink = &self.blink;
             pane.draw(
@@ -1638,8 +1657,8 @@ impl App {
                 |b| blink.on(b, now),
                 blink.text_on(now),
             );
-            self.text_blinking = pane.view.has_blinking_text();
         }
+        self.text_blinking = text_blinking(pane.as_deref());
         // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
         let scrollbar = pane.as_deref().and_then(|pane| {
             let viewport = pane.snapshot.viewport;
@@ -2757,6 +2776,10 @@ impl ApplicationHandler<UserEvent> for App {
                 .unwrap_or_else(|e| e.into_inner())
                 .send_event(UserEvent::AgentProbe(result));
         });
+        #[cfg(unix)]
+        {
+            self.bin_dir = bin_dir::setup();
+        }
         match ipc::start(
             self.tokens.clone(),
             ProxySink(Mutex::new(self.proxy.clone())),
@@ -2820,8 +2843,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PasteDecision { id, paste } => self.paste_decided(id, paste),
             UserEvent::ContextCommand(id) => self.context_command(event_loop, id),
             UserEvent::RenameTab { tab, name, prefill } => self.renamed(tab, &name, &prefill),
-            UserEvent::SessionList(reply) => {
-                let _ = reply.send(self.session_list());
+            UserEvent::SessionList(reply, reveal) => {
+                let _ = reply.send(self.session_list(reveal));
             }
             UserEvent::ConfigChanged => self.reload_debounce.poke(Instant::now()),
             UserEvent::SettingsFailed(reason) => self.settings_failed(&reason),
@@ -2835,9 +2858,13 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     /// 系统退出时 AppKit 直接结束进程，App 不会被 drop，所以要清理的东西在这里放掉：
-    /// IPC 的 socket 文件，以及 pane（挂断子进程）。正常退出时也会先经过这里。
+    /// IPC 的 socket 文件、命令行工具的目录，以及 pane（挂断子进程）。正常退出时也会先经过这里。
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.ipc = None;
+        #[cfg(unix)]
+        {
+            self.bin_dir = None;
+        }
         self.panes.clear();
     }
 
@@ -3363,6 +3390,47 @@ fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuAction> {
     })
 }
 
+/// 按键查过命令表以后怎么走（[`key_command`]）。
+#[derive(Debug, PartialEq, Eq)]
+enum KeyCommand {
+    /// 交给 `App::perform`。
+    Perform(Action),
+    /// 处理完了（或者吃掉），不交给程序。
+    Done,
+    /// 照普通按键交给内核编码。
+    Encode,
+}
+
+/// 按键路径上的命令分发。Clear to start 在这里直接做（`clear` 对活动 pane 清屏），不走
+/// perform：其他平台的 Ctrl+Shift+K 在 alt screen 上内核不清屏（Ignored），按键照普通按键
+/// 交给程序。macOS 上永远不交还（方案 A，见 perform 里 ClearToStart 的注释），⌘K 平时也
+/// 走不到这里，菜单的 key equivalent 先吃掉了。
+fn key_command(
+    platform: Platform,
+    dispatch: Dispatch,
+    clear: impl FnOnce() -> Option<kelp_core::ClearOutcome>,
+) -> KeyCommand {
+    match dispatch {
+        Dispatch::Run(Action::ClearToStart) => {
+            let outcome = clear();
+            if platform == Platform::Other && outcome == Some(kelp_core::ClearOutcome::Ignored) {
+                KeyCommand::Encode
+            } else {
+                KeyCommand::Done
+            }
+        }
+        Dispatch::Run(action) => KeyCommand::Perform(action),
+        Dispatch::Swallow => KeyCommand::Done,
+        Dispatch::Unbound => KeyCommand::Encode,
+    }
+}
+
+/// 这一帧画完以后屏上有没有闪烁的字（SGR 5），决定要不要为文字闪烁定时醒来。没有活动
+/// pane 时没有。
+pub(crate) fn text_blinking(drawn: Option<&Pane>) -> bool {
+    drawn.is_some_and(|pane| pane.view.has_blinking_text())
+}
+
 /// 闪烁下一次要醒来的时刻：光标（`blinking`）和闪烁的字（`has_text`，上一帧画出来的）
 /// 两个翻转时刻里较早的那个，只占一个定时器。`paused`：窗口被遮挡（看不见，也不画）或者
 /// GPU 设备丢了（不再画）时不定时醒来；重新可见时那一帧会按当时的相位画，之后接着排。
@@ -3381,28 +3449,14 @@ fn blink_wake(
     cursor.into_iter().chain(text).min()
 }
 
-/// 新 tab（⌘T、New tab、Duplicate tab）的工作目录，按顺序取第一个还存在的目录：
-/// 1. 来源 tab 的前台在跑别的程序（vim、claude）时，那个程序此刻的目录；
-/// 2. 来源 tab 用 OSC 7 报告的目录，只认本机的（[`Pane::cwd`]：ssh 里报告的远端路径本机
-///    碰巧也有时不能用）。前台是 shell 时从这一步开始；
-/// 3. 来源 tab 的 shell 进程此刻的工作目录（没装 shell integration 的 shell 不发 OSC 7）；
-/// 4. 主目录。第一个 tab 没有来源，直接用它。
-///
-/// 都没有时是 None（继承 Kelp 进程的）。
+/// 新 tab（⌘T、New tab、Duplicate tab）的工作目录：来源 tab 的工作目录
+/// （[`Pane::working_dir`]），没有来源（第一个 tab）或者都读不到时用主目录。主目录也不在时
+/// 是 None（继承 Kelp 进程的）。
 fn new_tab_cwd(
-    foreground: Foreground,
-    reported: Option<std::path::PathBuf>,
-    shell: Option<std::path::PathBuf>,
+    source: Option<std::path::PathBuf>,
     home: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
-    let program = match foreground {
-        Foreground::Shell => None,
-        Foreground::Program { cwd } => cwd,
-    };
-    [program, reported, shell, home]
-        .into_iter()
-        .flatten()
-        .find(|p| p.is_dir())
+    source.or_else(|| home.filter(|p| p.is_dir()))
 }
 
 /// 模态确认框（kelp_platform::confirm）：Cancel 由 Esc 触发，回车不会确认。别的平台还没有
@@ -4492,6 +4546,48 @@ mod tests {
         }
     }
 
+    /// 按键路径：Clear to start 当场清屏；只有其他平台、alt screen 上没清（Ignored）时把键
+    /// 交还给程序。macOS 上不交还，清了或者没有 pane 也不交还。别的命令不碰清屏。
+    #[test]
+    fn clear_to_start_hands_the_key_back_only_off_mac_when_ignored() {
+        use kelp_core::ClearOutcome::{self, Cleared, ClearedAtPrompt, Ignored};
+        let run = |platform, outcome: Option<ClearOutcome>| {
+            let mut cleared = 0;
+            let route = key_command(platform, Dispatch::Run(Action::ClearToStart), || {
+                cleared += 1;
+                outcome
+            });
+            assert_eq!(cleared, 1, "{platform:?} {outcome:?} must clear once");
+            route
+        };
+        assert_eq!(run(Platform::Other, Some(Ignored)), KeyCommand::Encode);
+        for outcome in [Some(Cleared), Some(ClearedAtPrompt), None] {
+            assert_eq!(
+                run(Platform::Other, outcome),
+                KeyCommand::Done,
+                "{outcome:?}"
+            );
+        }
+        for outcome in [Some(Ignored), Some(Cleared), Some(ClearedAtPrompt), None] {
+            assert_eq!(run(Platform::Mac, outcome), KeyCommand::Done, "{outcome:?}");
+        }
+        let untouched = || -> Option<ClearOutcome> { panic!("only Clear to start clears") };
+        for platform in [Platform::Mac, Platform::Other] {
+            assert_eq!(
+                key_command(platform, Dispatch::Run(Action::Copy), untouched),
+                KeyCommand::Perform(Action::Copy)
+            );
+            assert_eq!(
+                key_command(platform, Dispatch::Swallow, untouched),
+                KeyCommand::Done
+            );
+            assert_eq!(
+                key_command(platform, Dispatch::Unbound, untouched),
+                KeyCommand::Encode
+            );
+        }
+    }
+
     /// SGR 5：光标和文字共用一个醒来时间，取两个翻转时刻里较早的那个。光标的相位随输入
     /// 归零，文字的按固定时钟走，所以两者错开时一个周期醒两次。
     #[test]
@@ -4533,55 +4629,15 @@ mod tests {
     }
 
     #[test]
-    fn new_tabs_open_in_the_program_then_the_reported_then_the_shell_then_the_home_directory() {
-        let program = tempfile::tempdir().unwrap();
-        let reported = tempfile::tempdir().unwrap();
-        let shell = tempfile::tempdir().unwrap();
+    fn new_tabs_open_in_the_source_tab_directory_or_home() {
+        let source = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let (p, r, s, h) = (
-            Some(program.path().to_owned()),
-            Some(reported.path().to_owned()),
-            Some(shell.path().to_owned()),
-            Some(home.path().to_owned()),
-        );
-        let gone = Some(reported.path().join("gone"));
-        let busy = |cwd: &Option<std::path::PathBuf>| Foreground::Program { cwd: cwd.clone() };
-        let idle = || Foreground::Shell;
-
-        // 前台是 shell：本机的 OSC 7 优先。
-        assert_eq!(new_tab_cwd(idle(), r.clone(), s.clone(), h.clone()), r);
-        // 前台是别的程序（vim、claude）：用它的目录。
-        assert_eq!(new_tab_cwd(busy(&p), r.clone(), s.clone(), h.clone()), p);
-        // 程序的目录读不到（sudo、组长已退出）或者已经删掉：退回本机的 OSC 7。
-        assert_eq!(new_tab_cwd(busy(&None), r.clone(), s.clone(), h.clone()), r);
-        assert_eq!(new_tab_cwd(busy(&gone), r.clone(), s.clone(), h.clone()), r);
-        // OSC 7 来自远端主机（Pane::cwd 已经滤成 None，见 pane 的测试）或者没发过：shell 的目录。
+        let (s, h) = (Some(source.path().to_owned()), Some(home.path().to_owned()));
+        assert_eq!(new_tab_cwd(s.clone(), h.clone()), s);
+        // 来源 tab 各级都读不到，或者第一个 tab（没有来源）：主目录。
+        assert_eq!(new_tab_cwd(None, h.clone()), h);
         assert_eq!(
-            new_tab_cwd(idle(), None, s.clone(), h.clone()),
-            s,
-            "no OSC 7, or a remote one"
-        );
-        assert_eq!(
-            new_tab_cwd(busy(&None), None, s.clone(), h.clone()),
-            s,
-            "nothing above is readable"
-        );
-        assert_eq!(
-            new_tab_cwd(idle(), gone.clone(), s.clone(), h.clone()),
-            s,
-            "the reported directory is gone"
-        );
-        // 各级都读不到：主目录；连主目录都没有：None。
-        assert_eq!(new_tab_cwd(busy(&None), None, None, h.clone()), h);
-        assert_eq!(
-            new_tab_cwd(busy(&gone), gone.clone(), gone.clone(), h.clone()),
-            h,
-            "no directory exists"
-        );
-        // 第一个 tab：没有来源 tab，直接用主目录。
-        assert_eq!(new_tab_cwd(idle(), None, None, h.clone()), h);
-        assert_eq!(
-            new_tab_cwd(idle(), None, None, gone),
+            new_tab_cwd(None, Some(home.path().join("gone"))),
             None,
             "no home either"
         );

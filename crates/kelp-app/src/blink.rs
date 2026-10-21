@@ -203,10 +203,12 @@ mod tests {
         }
         assert!(!b.text_on(t + ms(1500)), "not reset by activity");
         assert_eq!(b.next_text_change(true, t + ms(1200)), Some(t + ms(1500)));
-        // 空闲很久以后照样闪、照样要唤醒。
+        // 空闲很久以后照样闪、照样要唤醒（复查：要从最后一次输入 1.2 s 算起，过了 IDLE_STOP
+        // 才算空闲）。
+        let idle = t + ms(1200) + IDLE_STOP + ms(100);
         assert_eq!(
-            b.next_text_change(true, t + IDLE_STOP + ms(100)),
-            Some(t + IDLE_STOP + ms(500))
+            b.next_text_change(true, idle),
+            Some(t + IDLE_STOP + ms(1500))
         );
     }
 

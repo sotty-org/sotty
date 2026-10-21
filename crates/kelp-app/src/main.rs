@@ -1,6 +1,8 @@
 mod app;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod attention;
+#[cfg(unix)]
+mod bin_dir;
 mod blink;
 mod chrome;
 mod closing;

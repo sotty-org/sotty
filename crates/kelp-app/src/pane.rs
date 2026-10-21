@@ -9,7 +9,7 @@ use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use kelp_core::{GridSize, KeyEvent, RenderSnapshot, TerminalCore};
+use kelp_core::{ClearOutcome, GridSize, KeyEvent, RenderSnapshot, TerminalCore};
 use kelp_term::io::{self as pty_io, PtyListener, PtyMsg, PtySender};
 use kelp_term::pty::{self, ForegroundProbe, Options, PtySize, Shell};
 use kelp_term::sync::FairMutex;
@@ -364,6 +364,16 @@ impl Pane {
         });
     }
 
+    /// ⌘K：交给内核清屏（`TerminalCore::clear_to_start`）。光标在提示符上时内核清掉了整个
+    /// 屏幕，往 PTY 写一个 FF（0x0C），让 shell 重画提示符；别的情况不写。
+    pub fn clear_to_start(&self) -> ClearOutcome {
+        let outcome = self.core.lock().clear_to_start();
+        if outcome == ClearOutcome::ClearedAtPrompt {
+            self.send(PtyMsg::Input(vec![0x0c].into()));
+        }
+        outcome
+    }
+
     pub fn focus(&self, focused: bool) -> bool {
         self.encode(|core, out| core.encode_focus(focused, out))
     }
@@ -511,6 +521,41 @@ impl Pane {
             return None;
         }
         core.cwd().map(PathBuf::from).filter(|p| p.is_absolute())
+    }
+
+    /// 这个 pane 此刻的工作目录（新 tab 从这里开，session.list 也报它），按顺序取第一个还
+    /// 存在的目录：
+    /// 1. 前台在跑别的程序（vim、claude）时，那个程序此刻的目录；
+    /// 2. 用 OSC 7 报告的目录，只认本机的（[`Pane::cwd`]）。前台是 shell 时从这一步开始；
+    /// 3. shell 进程此刻的工作目录（没装 shell integration 的 shell 不发 OSC 7）。
+    pub fn working_dir(&self) -> Option<PathBuf> {
+        working_dir_of(|| self.foreground_cwd(), || self.cwd(), || self.shell_cwd())
+    }
+
+    /// `session.list` 里这个 pane 的一项。`reveal` 为 false（调用方没带有效 token）时不给
+    /// 标题，也不去查工作目录。
+    pub fn session_info(
+        &self,
+        tab_index: usize,
+        active: bool,
+        reveal: bool,
+    ) -> kelp_ipc::SessionInfo {
+        kelp_ipc::SessionInfo {
+            pane_id: self.pane_id.clone(),
+            tab_index,
+            active,
+            title: if reveal {
+                self.title.clone()
+            } else {
+                String::new()
+            },
+            cwd: reveal
+                .then(|| self.working_dir())
+                .flatten()
+                .map(|p| p.to_string_lossy().into_owned()),
+            pid: self.child_pid(),
+            exited: self.exited.is_some(),
+        }
     }
 
     /// 光标该不该闪：程序要求闪烁并且光标可见。输入法组字（preedit）期间常亮，不跟着
@@ -693,6 +738,24 @@ pub enum Foreground {
     Program { cwd: Option<PathBuf> },
 }
 
+/// [`Pane::working_dir`] 的取舍：`foreground` 是前台是谁（[`Pane::foreground_cwd`]），
+/// `reported` 是本机的 OSC 7（[`Pane::cwd`]），`shell` 是 shell 进程的目录。按顺序求值，
+/// 前一级找到了就不再算后面的（每一级都要查进程或者拿锁）。
+fn working_dir_of(
+    foreground: impl FnOnce() -> Foreground,
+    reported: impl FnOnce() -> Option<PathBuf>,
+    shell: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let usable = |dir: Option<PathBuf>| dir.filter(|p| p.is_dir());
+    let program = || match foreground() {
+        Foreground::Shell => None,
+        Foreground::Program { cwd } => cwd,
+    };
+    usable(program())
+        .or_else(|| usable(reported()))
+        .or_else(|| usable(shell()))
+}
+
 /// pane 里的 shell 进程。自定义 shell 时就是 PTY 的子进程；macOS 默认 shell 外面套着
 /// login（`login_wrapped`），login 的工作目录不跟着 shell 的 cd 走，要看它生出来的 shell。
 fn shell_pid(
@@ -774,6 +837,7 @@ mod tests {
         output: Arc<std::sync::Mutex<Vec<u8>>>,
         calls: Arc<std::sync::Mutex<Vec<crate::fake_core::Call>>>,
         modes: Arc<std::sync::Mutex<kelp_core::Modes>>,
+        clear: Arc<std::sync::Mutex<Option<ClearOutcome>>>,
         wakeups: Receiver<()>,
         notes: Receiver<Note>,
     }
@@ -785,6 +849,11 @@ mod tests {
     }
 
     fn spawn(script: &str) -> Running {
+        spawn_in(script, None)
+    }
+
+    /// 同 [`spawn`]，子进程从 `cwd` 开始。
+    fn spawn_in(script: &str, cwd: Option<PathBuf>) -> Running {
         let gate = WakeupGate::default();
         let (wtx, wakeups) = mpsc::channel();
         let (ntx, notes) = mpsc::channel();
@@ -795,18 +864,21 @@ mod tests {
         };
         let options = SpawnOptions {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            cwd,
             ..Default::default()
         };
         let core = FakeCore::default();
         let output = core.output.clone();
         let calls = core.calls.clone();
         let modes = core.modes.clone();
+        let clear = core.clear.clone();
         let pane = Pane::spawn(Box::new(core), SIZE, options, gate, listener).unwrap();
         Running {
             pane,
             output,
             calls,
             modes,
+            clear,
             wakeups,
             notes,
         }
@@ -1013,6 +1085,38 @@ mod tests {
             "output: {:?}",
             run.output()
         );
+    }
+
+    /// ⌘K：内核清在提示符上时，FF 在之后敲的键之前到子进程；清在别处、或者没清（alt
+    /// screen），什么也不写。子进程关掉回显、按字节读，把收到的前两个字节以十六进制打回来。
+    #[test]
+    fn clearing_at_the_prompt_sends_form_feed_before_later_keys() {
+        for (outcome, expected) in [
+            (ClearOutcome::ClearedAtPrompt, "0c 78"),
+            (ClearOutcome::Cleared, "78 79"),
+            (ClearOutcome::Ignored, "78 79"),
+        ] {
+            let run = spawn(
+                "stty -icanon -echo min 1; echo ready; \
+                 dd bs=1 count=2 2>/dev/null | od -An -tx1",
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !run.output().contains("ready") {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "child never got ready"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            *run.clear.lock().unwrap() = Some(outcome);
+            assert_eq!(run.pane.clear_to_start(), outcome);
+            run.pane.paste("xy");
+            wait_exit(&run.notes);
+            // od 按列对齐，空白多少不一定。
+            let output = run.output();
+            let words: Vec<&str> = output.split_whitespace().collect();
+            assert_eq!(words.join(" "), format!("ready {expected}"), "{outcome:?}");
+        }
     }
 
     /// 超出内核上限的尺寸：内核收到的、子进程从 TIOCGWINSZ 读到的，都是夹过的同一个值。
@@ -1346,22 +1450,26 @@ mod tests {
                 Default::default(),
                 kelp_render::theme::Theme::dark().palette(),
             );
-            let gate = WakeupGate::default();
-            let (wtx, _wakeups) = mpsc::channel();
-            let (ntx, notes) = mpsc::channel();
-            let listener = Listener {
-                gate: gate.clone(),
-                wakeups: wtx,
-                notes: ntx,
+            let spawn_printing = |script: &str| {
+                let gate = WakeupGate::default();
+                let (wtx, _wakeups) = mpsc::channel();
+                let (ntx, notes) = mpsc::channel();
+                let listener = Listener {
+                    gate: gate.clone(),
+                    wakeups: wtx,
+                    notes: ntx,
+                };
+                let options = SpawnOptions {
+                    shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+                    ..Default::default()
+                };
+                let core = Box::new(kelp_vt::Terminal::new(config.clone()));
+                let pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+                wait_exit(&notes);
+                pane
             };
-            let script = "printf '\\033[5mBLINK\\033[0m plain'";
-            let options = SpawnOptions {
-                shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
-                ..Default::default()
-            };
-            let core = Box::new(kelp_vt::Terminal::new(config));
-            let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
-            wait_exit(&notes);
+            let mut pane = spawn_printing("printf '\\033[5mBLINK\\033[0m plain'");
+            let mut plain = spawn_printing("printf 'plain'");
 
             let ctx = kelp_render::GpuContext::new().unwrap();
             let mut renderer = kelp_render::Renderer::new_offscreen(
@@ -1393,12 +1501,124 @@ mod tests {
             };
             let lit = draw(&mut pane, true);
             assert!(pane.view.has_blinking_text());
+            // 复查：app 画完以后据此决定要不要为文字闪烁醒来。有闪烁字的 pane 要醒，没有的
+            // pane、没有活动 pane 都不醒（否则一直空转）。
+            assert!(crate::app::text_blinking(Some(&pane)));
+            draw(&mut plain, true);
+            assert!(!crate::app::text_blinking(Some(&plain)));
+            assert!(!crate::app::text_blinking(None));
             let hidden = draw(&mut pane, false);
             assert_ne!(lit, hidden, "the blinking text was not hidden");
             // 灭的时候字藏起来了，但还算有闪烁的字，app 才会醒来把它画亮。
             assert!(pane.view.has_blinking_text());
             assert_eq!(draw(&mut pane, true), lit);
         });
+    }
+
+    /// 基准（kelp-f6 排的第 4 项）：拖动窗口边缘时 app 同步 resize 所有 pane（app.rs 的
+    /// Resized 分支）。10 个 tab，每个 scrollback 写满默认的 10 MiB，量一次 resize 全部 10 个
+    /// 内核要多久。只量内核的 resize（Pane::resize 另外只往 PTY 线程发一条消息）。kelp-vt 现在
+    /// 改列数只截断、不 reflow（pagelist.rs 的 resize），开 `alacritty` feature 时同样量一遍
+    /// alacritty（会 reflow）作对照。
+    /// 跑法：`cargo test --release -p kelp-app --features alacritty bench_resize -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_resize_ten_full_tabs() {
+        let size = |cols, rows| GridSize { cols, rows, ..SIZE };
+        // 带颜色的 100 列行，接近日常输出（ls、编译日志）。
+        let mut chunk = Vec::new();
+        for i in 0..1000 {
+            chunk.extend_from_slice(
+                format!(
+                    "\x1b[32m{i:06}\x1b[0m {}\x1b[1;34m{}\x1b[0m\r\n",
+                    "x".repeat(70),
+                    "y".repeat(23)
+                )
+                .as_bytes(),
+            );
+        }
+        for (name, make) in backends() {
+            let config = crate::app::term_config(
+                size(120, 40),
+                Default::default(),
+                kelp_render::theme::Theme::dark().palette(),
+            );
+            let now = std::time::Instant::now();
+            let mut cores: Vec<Box<dyn TerminalCore>> = (0..10)
+                .map(|_| {
+                    let mut t = make(&config);
+                    let mut snap = RenderSnapshot::default();
+                    let mut last = 0;
+                    // 写到 scrollback 不再增长（到了上限，开始淘汰）。按字节淘汰时行数会上下
+                    // 波动，所以看"不再比上一轮多"，不能等它完全不变。
+                    for _ in 0..1000 {
+                        for _ in 0..20 {
+                            t.advance(&chunk, now);
+                        }
+                        t.snapshot(&mut snap);
+                        let history = snap.viewport.history;
+                        if history <= last {
+                            break;
+                        }
+                        last = history;
+                    }
+                    t
+                })
+                .collect();
+            let history = |cores: &mut Vec<Box<dyn TerminalCore>>| {
+                let mut snap = RenderSnapshot::default();
+                cores[0].snapshot(&mut snap);
+                snap.viewport.history
+            };
+            eprintln!(
+                "[{name}] scrollback per tab: {} rows (filled in {:.1} s)",
+                history(&mut cores),
+                now.elapsed().as_secs_f64()
+            );
+
+            let mut current = size(120, 40);
+            let mut step = |cores: &mut Vec<Box<dyn TerminalCore>>, to: GridSize, label: &str| {
+                let t0 = std::time::Instant::now();
+                let mut each = Vec::new();
+                for core in cores.iter_mut() {
+                    let t = std::time::Instant::now();
+                    core.resize(to);
+                    each.push(t.elapsed());
+                }
+                let total = t0.elapsed();
+                each.sort();
+                // 顺便报 scrollback 行数：reflow 的话，变窄时长行折行、行数变多。
+                eprintln!(
+                    "[{name}] {label:<22} {}x{} -> {}x{}: all 10 {:>8.2} ms, per tab median {:>7.2} ms, max {:>7.2} ms, history {} rows",
+                    current.cols,
+                    current.rows,
+                    to.cols,
+                    to.rows,
+                    total.as_secs_f64() * 1e3,
+                    each[5].as_secs_f64() * 1e3,
+                    each[9].as_secs_f64() * 1e3,
+                    history(cores),
+                );
+                current = to;
+                total
+            };
+            step(&mut cores, size(120, 39), "rows only");
+            step(&mut cores, size(120, 40), "rows only");
+            step(&mut cores, size(119, 40), "one column narrower");
+            step(&mut cores, size(80, 40), "narrower, lines wrap");
+            step(&mut cores, size(120, 40), "wider, lines unwrap");
+            // 拖动：连续 20 次每次窄一列，看每一步。
+            let mut drag = Vec::new();
+            for cols in (100..120).rev() {
+                drag.push(step(&mut cores, size(cols, 40), "drag step"));
+            }
+            drag.sort();
+            eprintln!(
+                "[{name}] drag 20 steps: median {:.2} ms, max {:.2} ms (all 10 tabs per step)",
+                drag[10].as_secs_f64() * 1e3,
+                drag[19].as_secs_f64() * 1e3,
+            );
+        }
     }
 
     /// review #3：resize 之后，不等子进程输出，下一份快照就是新尺寸。
@@ -2058,6 +2278,114 @@ mod tests {
         assert_eq!(seen, Some(true));
     }
 
+    /// ⌘K 端到端：真 PTY、kelp-vt、程序发真的 OSC 133。
+    /// - 提示符上（133;A/B 之后）：整屏清空，FF 在之后敲的键之前到程序；
+    /// - 命令在跑（133;C 之后）：只删光标行以上的，光标行成为第 0 行，不写 FF；
+    /// - alt screen：什么也不做，屏幕不动，不写 FF。
+    ///
+    /// 程序关掉回显、按字节读，把收到的字节以十六进制写进文件；每一段写完以后改标题，测试
+    /// 看到标题就知道前面的输出都进了内核、文件也写好了。各段最多等 10 s。
+    #[test]
+    fn clear_to_start_follows_real_osc_133_marks() {
+        use kelp_core::ClearOutcome::{Cleared, ClearedAtPrompt, Ignored};
+
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, _notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let out = tempfile::tempdir().unwrap();
+        let script = r#"
+            stty -icanon -echo min 1
+            printf 'old1\r\nold2\r\n\033]133;A\007$ \033]133;B\007\033]2;prompt\007'
+            dd bs=1 count=2 2>/dev/null | od -An -tx1 > "$1/prompt"
+            printf '\r\n\033]133;C\007out1\r\nout2\r\nrunning\033]2;running\007'
+            dd bs=1 count=1 2>/dev/null | od -An -tx1 > "$1/running"
+            printf '\r\n\033]133;D;0\007\033[?1049hfull screen\033]2;alt\007'
+            dd bs=1 count=1 2>/dev/null | od -An -tx1 > "$1/alt"
+            printf '\033]2;done\007'
+            sleep 30
+        "#;
+        let options = SpawnOptions {
+            shell: Some((
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    script.into(),
+                    "sh".into(),
+                    out.path().display().to_string(),
+                ],
+            )),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let wait_title = |pane: &Pane, title: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while pane.core().lock().title() != title {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "never reached {title:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let screen = |pane: &mut Pane| {
+            let snap = pane.refresh_snapshot();
+            let rows: Vec<String> = snap
+                .rows
+                .iter()
+                .map(|row| row.cells.iter().map(|c| c.ch).collect::<String>())
+                .map(|line| line.trim_end_matches([' ', '\0']).to_owned())
+                .collect();
+            (rows, snap.cursor.point.row)
+        };
+        // od 按列对齐，空白多少不一定。
+        let received = |name: &str| {
+            let text = std::fs::read_to_string(out.path().join(name)).unwrap();
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+
+        // 提示符上：整屏清空，写 FF。
+        wait_title(&pane, "prompt");
+        assert_eq!(pane.clear_to_start(), ClearedAtPrompt);
+        let (rows, _) = screen(&mut pane);
+        assert!(rows.iter().all(String::is_empty), "{rows:#?}");
+        pane.paste("x");
+
+        // 命令在跑：光标所在的 running 那一行成为第 0 行，上面的都没了，不写 FF。
+        wait_title(&pane, "running");
+        assert_eq!(received("prompt"), "0c 78");
+        let (rows, row) = screen(&mut pane);
+        assert!(row > 0 && rows[usize::from(row)] == "running", "{rows:#?}");
+        assert_eq!(pane.clear_to_start(), Cleared);
+        let (rows, row) = screen(&mut pane);
+        assert_eq!(row, 0);
+        assert_eq!(rows[0], "running");
+        assert!(rows[1..].iter().all(String::is_empty), "{rows:#?}");
+        pane.paste("y");
+
+        // alt screen：什么也不做。
+        wait_title(&pane, "alt");
+        assert_eq!(received("running"), "79");
+        let before = screen(&mut pane);
+        // 1049h 不挪光标，这一行不一定在第 0 行。
+        assert!(before.0.iter().any(|l| l == "full screen"), "{before:#?}");
+        assert_eq!(pane.clear_to_start(), Ignored);
+        assert_eq!(screen(&mut pane), before);
+        pane.paste("z");
+        wait_title(&pane, "done");
+        assert_eq!(received("alt"), "7a");
+    }
+
     /// 新 tab 取目录：前台是 shell 时报告 Shell；前台在跑别的程序时读它的目录（这里是子
     /// shell cd 进去之后 exec 的 sleep，和 shell 自己的目录不同）。最多等 10 s。
     #[test]
@@ -2090,6 +2418,101 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             last = busy.pane.foreground_cwd();
         }
+    }
+
+    #[test]
+    fn the_working_dir_is_the_program_then_the_reported_then_the_shell_directory() {
+        let program = tempfile::tempdir().unwrap();
+        let reported = tempfile::tempdir().unwrap();
+        let shell = tempfile::tempdir().unwrap();
+        let (p, r, s) = (
+            Some(program.path().to_owned()),
+            Some(reported.path().to_owned()),
+            Some(shell.path().to_owned()),
+        );
+        let gone = Some(reported.path().join("gone"));
+        let busy = |cwd: &Option<PathBuf>| Foreground::Program { cwd: cwd.clone() };
+        let idle = || Foreground::Shell;
+        let working_dir_of = |f: Foreground, r: Option<PathBuf>, s: Option<PathBuf>| {
+            working_dir_of(|| f, || r, || s)
+        };
+
+        // 前台是 shell：本机的 OSC 7 优先。
+        assert_eq!(working_dir_of(idle(), r.clone(), s.clone()), r);
+        // 前台是别的程序（vim、claude）：用它的目录。
+        assert_eq!(working_dir_of(busy(&p), r.clone(), s.clone()), p);
+        // 程序的目录读不到（sudo、组长已退出）或者已经删掉：退回本机的 OSC 7。
+        assert_eq!(working_dir_of(busy(&None), r.clone(), s.clone()), r);
+        assert_eq!(working_dir_of(busy(&gone), r.clone(), s.clone()), r);
+        // OSC 7 来自远端主机（Pane::cwd 已经滤成 None，见 cwd_comes_from_a_local_osc_7）
+        // 或者没发过：shell 的目录。
+        assert_eq!(
+            working_dir_of(idle(), None, s.clone()),
+            s,
+            "no OSC 7, or a remote one"
+        );
+        assert_eq!(
+            working_dir_of(busy(&None), None, s.clone()),
+            s,
+            "nothing above is readable"
+        );
+        assert_eq!(
+            working_dir_of(idle(), gone.clone(), s.clone()),
+            s,
+            "the reported directory is gone"
+        );
+        // 各级都读不到：None（新 tab 再退回主目录，session.list 不报）。
+        assert_eq!(working_dir_of(busy(&None), None, None), None);
+        assert_eq!(
+            working_dir_of(busy(&gone), gone.clone(), gone.clone()),
+            None,
+            "no directory exists"
+        );
+    }
+
+    /// `session.list` 的一项：带了有效 token（reveal）才有标题和工作目录，没带时不去查。
+    #[test]
+    fn session_info_reveals_title_and_directory_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        // 进程报的是解析过软链接的路径（/var → /private/var）。
+        let real = dir.path().canonicalize().unwrap();
+        let mut run = spawn_in("sleep 5", Some(dir.path().to_owned()));
+        run.pane.title = "build".into();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while run.pane.working_dir().is_none() {
+            assert!(std::time::Instant::now() < deadline, "no working directory");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let shown = run.pane.session_info(3, true, true);
+        assert_eq!(shown.pane_id, run.pane.pane_id);
+        assert_eq!((shown.tab_index, shown.active), (3, true));
+        assert_eq!(shown.title, "build");
+        assert_eq!(shown.cwd.as_deref(), real.to_str());
+        assert_eq!(shown.pid, run.pane.child_pid());
+        assert!(!shown.exited);
+        let hidden = run.pane.session_info(0, false, false);
+        assert_eq!((hidden.tab_index, hidden.active), (0, false));
+        assert_eq!(hidden.title, "");
+        assert_eq!(hidden.cwd, None);
+        assert_eq!(hidden.pid, shown.pid);
+    }
+
+    /// 前一级找到了，后面的不算；前一级的目录不能用，才往下算。
+    #[test]
+    fn the_working_dir_stops_at_the_first_usable_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = || Some(dir.path().to_owned());
+        let program = || Foreground::Program { cwd: here() };
+        assert_eq!(
+            working_dir_of(program, || unreachable!(), || unreachable!()),
+            here()
+        );
+        assert_eq!(
+            working_dir_of(|| Foreground::Shell, here, || unreachable!()),
+            here()
+        );
+        let gone = || Some(dir.path().join("gone"));
+        assert_eq!(working_dir_of(|| Foreground::Shell, gone, here), here());
     }
 
     #[test]

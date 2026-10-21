@@ -25,6 +25,8 @@ pub struct FakeCore {
     pub output: Arc<Mutex<Vec<u8>>>,
     pub calls: Arc<Mutex<Vec<Call>>>,
     pub modes: Arc<Mutex<Modes>>,
+    /// `clear_to_start` 返回什么；None 时是 Ignored。
+    pub clear: Arc<Mutex<Option<ClearOutcome>>>,
     events: Vec<TermEvent>,
     /// 等 PTY 线程取走的应答。`set_palette` 放一行 `palette-set`，代替真内核的 997 通知。
     replies: Vec<u8>,
@@ -112,7 +114,7 @@ impl TerminalCore for FakeCore {
     }
 
     fn clear_to_start(&mut self) -> ClearOutcome {
-        ClearOutcome::Ignored
+        self.clear.lock().unwrap().unwrap_or(ClearOutcome::Ignored)
     }
 
     fn modes(&self) -> Modes {
