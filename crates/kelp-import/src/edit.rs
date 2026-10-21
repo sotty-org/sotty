@@ -461,7 +461,19 @@ pub(crate) fn merged(
         }
     }
     let had_root_values = has_root_values(doc.as_table());
-    merge_tables(doc.as_table_mut(), imported.as_table(), "", &mut changes);
+    let mut left = Vec::new();
+    merge_tables(
+        doc.as_table_mut(),
+        imported.as_table(),
+        "",
+        &mut changes,
+        &mut left,
+    );
+    // 先放回留下的注释：被换掉的是第一节时，文件开头的注释要先落到下一个表头前，下面才会照
+    // 根级值的规则挪到最前面。
+    for (position, text) in left {
+        leave_in_place(&mut doc, position, &text);
+    }
     match (had_root_values, has_root_values(doc.as_table())) {
         (false, true) => header_comment_first(&mut doc),
         (true, false) => header_at_top(&mut doc),
@@ -674,12 +686,14 @@ fn first_new_table(table: &toml_edit::Table, path: &mut Vec<String>) -> bool {
 }
 
 /// 把 `src` 的键并进 `dst`：两边都是表的递归进去，其余的按值替换。替换已有的值时保留它的
-/// 前后空白和行尾注释。值相同的不算改动。
+/// 前后空白和行尾注释。值相同的不算改动。节换成值时表头前不属于这一节的注释记进 `left`（旧节
+/// 的位置，注释），由调用方放回原处。
 fn merge_tables(
     dst: &mut dyn TableLike,
     src: &dyn TableLike,
     prefix: &str,
     changes: &mut Vec<KeyChange>,
+    left: &mut Vec<(Option<isize>, String)>,
 ) {
     for (key, item) in src.iter() {
         let full = if prefix.is_empty() {
@@ -695,6 +709,7 @@ fn merge_tables(
                     item.as_table_like().expect("checked"),
                     &full,
                     changes,
+                    left,
                 );
             }
             Some(existing) => {
@@ -710,9 +725,23 @@ fn merge_tables(
                 }
                 // 节和值互换（`[theme]` 节换成 `theme = "…"`）时，键的写法要重做，见 [`reshape`]。
                 let reshaped = existing.is_table() != new.is_table();
-                let table_prefix = existing.as_table().map(|t| prefix_text(t.decor()));
+                let old_table = existing
+                    .as_table()
+                    .map(|t| (t.position(), prefix_text(t.decor())));
                 *existing = new;
                 if reshaped {
+                    let table_prefix = match old_table {
+                        Some((position, prefix)) => {
+                            // 紧挨着表头的那段注释是这一节的说明，跟着键走；再往前的（上一节末尾的
+                            // 注释，或者文件开头的注释）不是，留在原处。
+                            let (head, own) = split_section_comment(&prefix);
+                            if head.contains('#') {
+                                left.push((position, head.to_owned()));
+                            }
+                            Some(own.to_owned())
+                        }
+                        None => None,
+                    };
                     reshape(dst, key, table_prefix);
                 }
                 changes.push(KeyChange {
@@ -732,8 +761,10 @@ fn merge_tables(
 }
 
 /// `key` 刚从节换成值或者反过来。键的空白是按旧写法记的：表头里的键两边没有空格，照用会印成
-/// `theme= "…"`，所以清掉用默认的。旧写法前面的注释跟着挪过去；`table_prefix` 是旧的节表头前的
-/// 内容，旧写法是值时为 None（注释在键上）。新的节和别的新表一样排到最后（[`fresh`]）。
+/// `theme= "…"`，所以清掉用默认的。旧写法前面的注释跟着挪过去；`table_prefix` 是旧的节表头前
+/// 紧挨着表头的那段注释，旧写法是值时为 None（注释在键上）。新的节和别的新表一样排到最后
+/// （[`fresh`]），值换成节时键上的注释跟着节走，包括文件开头的注释（这时它记在第一个键上）。
+/// 换成的值前面还有别的值时，带过来的注释前空一行，和上一个值隔开。
 fn reshape(dst: &mut dyn TableLike, key: &str, table_prefix: Option<String>) {
     let Some(mut k) = dst.key_mut(key) else {
         return;
@@ -754,11 +785,69 @@ fn reshape(dst: &mut dyn TableLike, key: &str, table_prefix: Option<String>) {
             dst.insert(key, item);
         }
         _ if !carried.is_empty() => {
+            let first = dst.iter().find(|(_, item)| item.is_value()).map(|(k, _)| k);
+            let carried = if first == Some(key) {
+                carried
+            } else {
+                format!("\n{carried}")
+            };
             if let Some(mut k) = dst.key_mut(key) {
                 k.leaf_decor_mut().set_prefix(carried);
             }
         }
         _ => {}
+    }
+}
+
+/// 被换成值的节表头前不属于它的注释（`text`）放回原处：旧节后面第一个印出表头的表前面，没有的话
+/// 放到文件末尾。`position` 是旧节的位置，没有位置时也放到末尾。
+fn leave_in_place(doc: &mut DocumentMut, position: Option<isize>, text: &str) {
+    fn after(
+        table: &toml_edit::Table,
+        at: isize,
+        path: &mut Vec<String>,
+        best: &mut Option<(isize, Vec<String>)>,
+    ) {
+        for (key, item) in table.iter() {
+            let Some(inner) = item.as_table() else {
+                continue;
+            };
+            if inner.is_dotted() {
+                continue;
+            }
+            path.push(key.to_owned());
+            if let Some(pos) = inner.position()
+                && !inner.is_implicit()
+                && pos > at
+                && best.as_ref().is_none_or(|(b, _)| pos < *b)
+            {
+                *best = Some((pos, path.clone()));
+            }
+            after(inner, at, path, best);
+            path.pop();
+        }
+    }
+    let mut best = None;
+    if let Some(at) = position {
+        after(doc.as_table(), at, &mut Vec::new(), &mut best);
+    }
+    match best {
+        Some((_, path)) => {
+            let mut table = doc.as_table_mut();
+            for key in &path {
+                table = table[key.as_str()].as_table_mut().expect("found above");
+            }
+            // 原来隔开旧节和这个表头的空行，留下的注释末尾已经有了。
+            let rest = prefix_text(table.decor());
+            let rest = rest.trim_start_matches(['\n', '\r']);
+            table.decor_mut().set_prefix(format!("{text}{rest}"));
+        }
+        None => {
+            let mut tail = text.trim_end_matches(['\n', '\r', ' ', '\t']).to_owned();
+            tail.push('\n');
+            tail.push_str(doc.trailing().as_str().unwrap_or(""));
+            doc.set_trailing(tail);
+        }
     }
 }
 
@@ -1181,5 +1270,43 @@ mod tests {
             back,
             "# my notes\n\ntheme = { light = \"A\", dark = \"C\" }\n\n[font]\nsize = 14\n"
         );
+    }
+
+    // 上一节末尾的注释不属于被换掉的节：留在原处（下一个表头前，或者文件末尾），只有紧挨着表头的
+    // 那段跟着键走。
+    #[test]
+    fn a_section_replaced_by_a_value_leaves_other_comments_in_place() {
+        let base = "[font]\nsize = 13\n# family = \"Menlo\"\n\n[theme]\nlight = \"A\"\ndark = \"B\"\n\n[cursor]\nblink = false\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "theme = \"X\"\n\n[font]\nsize = 13\n# family = \"Menlo\"\n\n[cursor]\nblink = false\n"
+        );
+        let base = "[font]\nsize = 13\n# family = \"Menlo\"\n\n# Follow the system\n[theme]\nlight = \"A\"\ndark = \"B\"\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "# Follow the system\ntheme = \"X\"\n\n[font]\nsize = 13\n# family = \"Menlo\"\n"
+        );
+    }
+
+    // 根级已经有值：带过来的注释和上一个值之间空一行。
+    #[test]
+    fn a_carried_comment_is_set_apart_from_the_value_above() {
+        let base = "a = 1\n\n# Follow the system\n[theme]\nlight = \"A\"\ndark = \"B\"\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "a = 1\n\n# Follow the system\ntheme = \"X\"\n"
+        );
+    }
+
+    // 文件只有一段注释：新值不贴着它。
+    #[test]
+    fn a_value_below_a_comment_only_file_gets_a_blank_line() {
+        for base in ["# my notes\n", "# my notes\n\n", "# my notes"] {
+            assert_eq!(
+                merged_text(base, "theme = \"X\"\n"),
+                "# my notes\n\ntheme = \"X\"\n",
+                "{base:?}"
+            );
+        }
     }
 }
