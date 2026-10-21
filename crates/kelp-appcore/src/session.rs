@@ -1401,13 +1401,16 @@ impl Session {
 
     /// 剪贴板里的图片超过 [`paste::MAX_IMAGE_BYTES`]：提示，不粘贴。贴了没反应又没提示最让人
     /// 摸不着头脑。
+    ///
+    /// 大小按 Finder 的口径用十进制 MB（1 MB = 1 000 000 字节），和用户在 Finder 里看到的对得上。
+    /// 图片的大小向上取整、上限向下取整：刚过上限的图片显示的数字也比上限大。
     fn image_too_large(&mut self, bytes: u64) {
         debug!("clipboard image of {bytes} bytes is over the limit");
-        let mb = |b: u64| b.div_ceil(1 << 20);
+        const MB: u64 = 1_000_000;
         let body = format!(
             "The image is about {} MB. Images up to {} MB can be pasted.",
-            mb(bytes),
-            mb(paste::MAX_IMAGE_BYTES as u64)
+            bytes.div_ceil(MB),
+            paste::MAX_IMAGE_BYTES as u64 / MB
         );
         self.notice(
             NoticeKind::PasteFailed,
@@ -5629,7 +5632,7 @@ mod tests {
             notices(&mut h.app),
             [(
                 "Image is too large to paste".to_owned(),
-                "The image is about 100 MB. Images up to 64 MB can be pasted.".to_owned()
+                "The image is about 105 MB. Images up to 67 MB can be pasted.".to_owned()
             )]
         );
         assert_eq!(fake.pasted(), Vec::<String>::new());
@@ -5664,7 +5667,7 @@ mod tests {
             notices(&mut h.app),
             [(
                 "Image is too large to paste".to_owned(),
-                "The image is about 65 MB. Images up to 64 MB can be pasted.".to_owned()
+                "The image is about 68 MB. Images up to 67 MB can be pasted.".to_owned()
             )]
         );
         assert_eq!(fake.pasted(), Vec::<String>::new());
