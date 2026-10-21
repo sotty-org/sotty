@@ -151,8 +151,7 @@ impl PtyHandle { fn foreground_pgid(&self) -> Option<i32>; fn child_pid(&self) -
 - 【事实】真正的 .app 里（AppKit、窗口）还会不会多出别的 fd，没有在真窗口里看过。修法不挑来源，3 以上的全部关掉。
 - 修法：`kelp-term/src/pty/unix.rs` 的 pre_exec 里，用 fcntl 给 3 及以上的 fd 设 FD_CLOEXEC，exec 时一起关掉。
   - 不用 posix_spawn 的 `POSIX_SPAWN_CLOEXEC_DEFAULT`：拿控制终端要在子进程里 `ioctl(TIOCSCTTY)`，posix_spawn 做不到。【实测】（macOS 27.0.1，C 小程序，子进程是程序自己，开 `POSIX_SPAWN_SETSID`）：不管是 dup2 继承的 slave，还是在 file action 里按路径重新打开 slave，子进程都没有控制终端，打不开 `/dev/tty`，`tcgetpgrp` 返回 -1。子进程换成 `/bin/sh`（bash 3.2）时 `ps` 能看到控制终端。【推断】是 bash 自己拿的，不是 posix_spawn 给的（没查 bash 源码），不能依赖。
-  - exec 失败要报给调用方（测试 `a_shell_that_cannot_start_is_an_error`：程序不存在时 `pty::new` 返回 NotFound）。把 CLOEXEC 改成直接 close 的话，这个测试会失败，spawn 显得成功了。
-  - 只设 CLOEXEC，不 close：std 用一个 CLOEXEC 管道把 exec 的错误报回父进程，关了它，exec 失败会被当成成功。
+  - 只设 CLOEXEC，不 close：std 用一个 CLOEXEC 管道把 exec 的错误报回父进程，这个管道的 fd 也在扫的范围里，关了它，exec 失败会被当成成功。测试 `a_shell_that_cannot_start_is_an_error` 要求程序不存在时 `pty::new` 返回 NotFound。【实测】把范围里的 fd 全部改成 close（报错管道一起关掉）时这个测试失败。【推断】只 close 别的 fd、留下这个管道的改法，它抓不到（报错照样能回到父进程）。
   - 扫的范围：父进程 spawn 前读一次 `/dev/fd` 取最大号，子进程扫到最大号再往上 64 个。新 fd 总是取最小的空闲号，读完到 fork 之间别的线程新开的 fd 不超过 64 个，就都在范围里。读不了 `/dev/fd` 时扫到 `getdtablesize()`。
   - 不一直扫到 `getdtablesize()`：【事实】从调高过上限的 shell 启动时（`ulimit -n` 是 1048576），getdtablesize 是 92160，spawn 的中位数从约 1 ms 涨到 10.3 ms（debug 构建，50 次）；launchd 给 GUI app 的默认 soft 上限是 256。
   - 按现在的做法，spawn 耗时和修之前看不出差别：中位数 0.88 ms 对 1.32 ms，差别在噪声里。
@@ -492,13 +491,14 @@ struct Pane {
 - tab 标题（2026-10-21，`Pane::shown_title`）。显示的标题按优先级从高到低取第一个非空的：
   1. 用户起的名字（Rename tab，`custom_title`）；
   2. 程序用 OSC 0/2 设的标题（`auto_title`）；
-  3. 前台不是 shell 时，前台进程组组长的名字（vim、cargo、ssh）。按路径和 argv 取，认得出的 agent 用它的名字（Claude 的可执行文件名是版本号），别的用户的进程（`sudo`）用可执行文件名；
-  4. 前台是 shell 时，工作目录的最后一段，家目录显示 `~`，根目录显示 `/`。目录按 `working_dir()` 的顺序从本机的 OSC 7 开始取，ssh 里远端报的 OSC 7 不用；
+  3. 前台不是 shell 时，前台进程组组长的名字（vim、cargo、ssh）。按路径和 argv 取，认得出的 agent 用它的名字（Claude 的可执行文件名是版本号），别的用户的进程（`sudo`）用可执行文件名。组长先退出、组还在时（`true | sleep 30` 里的 true），用组里剩下的第一个进程；
+  4. 前台是 shell 时，工作目录的最后一段，家目录显示 `~`（`$HOME` 或目录经过符号链接时，两边解析成真实路径再比；结尾的斜杠本来就不影响 `Path` 的比较），根目录显示 `/`。目录按 `working_dir()` 的顺序从本机的 OSC 7 开始取，ssh 里远端报的 OSC 7 不用；
   5. `Shell`（`pane::DEFAULT_TITLE`，代码里只有这一处）。
   - 3、4 是同一个 `fallback_title`，也经过 `display_title` 清理（进程名、目录名可能带控制字符或 bidi 字符）。
   - 只有 1、2 都为空、子进程还没退出的 pane 才去查进程和目录。触发：有 PTY 输出（`UserEvent::Wakeup`）、OSC 133 的 A 和 C（前台可能换了）、程序清空了标题、用户清掉了名字。每个 pane 每 500 ms 最多查一次（`TITLE_INTERVAL`）。被挡掉的、以及每次查完之后的一次确认，由 `agent_wake` 排定时补上：输出常常比前台切换早，只查前沿会停在旧结果上。空闲时不轮询。
   - 【实测】release 构建，2000 次取中位数：前台是 shell 时一次 5.5 µs，前台是程序时一次 11.9 µs。其中 `tcgetpgrp` 3.5 µs，读路径和 argv 7.3 µs，shell 的 cwd 0.7 µs。
   - 显示结果真的变了，`title_generation` 才加 1，窗口标题（活动 tab）和 tab 栏跟着变。
+  - 行为变化（orchestrator 已接受）：以前没有标题时窗口标题显示 "Kelp"，现在是第 3～5 级的结果（程序名、目录名或 `Shell`）；session list 里的名字也跟着变。
 - 关闭 tab：发 `PtyMsg::Shutdown` → PTY 线程退出 → drop 掉 `Pty` → 从 slotmap 移除。【事实】alacritty 的 `Pty::drop` 会给子进程发 `SIGHUP`，然后**阻塞调用** `child.wait()`（`tty/unix.rs` L309–L320）。所以 **drop 必须发生在 PTY 线程里，不能在主线程**，否则一个忽略 SIGHUP 的子进程会卡住 UI。主线程不 join PTY 线程，让它自己退出。如果前台进程不是 shell（说明有程序在跑），弹确认框。v1 先只在 Claude Code 或 Codex 运行时确认。
 - 挂断（2026-10-21，§9 #5）：
   - `Pty::drop` 的顺序是：发 SIGHUP，**关掉 master**，等子进程退出。上游 alacritty 是等完才关 master。关掉以后内核挂断终端：前台进程组收到 SIGHUP，读 tty 的进程拿到 EOF。

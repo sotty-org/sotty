@@ -3712,8 +3712,11 @@ enum ImeStep {
 /// 一直丢下去），照常处理。
 ///
 /// 预编辑只在渲染端合成，盖在光标所在行上，不写进内核（kelp-render §5.8）。kelp-platform 修补
-/// winit 之后（kelp-app.md §3.7），不经组字的提交也会先来一个 Preedit：
-/// `Preedit("。")`、`Preedit("")`、`Commit("。")`、`Preedit("")`，只提交一次。
+/// winit 之后（kelp-app.md §3.7），不经组字的提交也会先来一个 Preedit，只提交一次：
+/// - keyDown 外面（字符检视器、听写）：`Preedit("。")`、`Preedit("")`、`Commit("。")`、
+///   `Preedit("")`，最后那个来自复位；
+/// - keyDown 里（拼音的中文标点）：只有前 3 个，没有最后的 `Preedit("")`。`Commit` 本身就清掉
+///   预编辑，两种都不留残影。
 fn ime_step(suppressed: &mut bool, ime: Ime) -> ImeStep {
     if *suppressed {
         match ime {
@@ -5088,7 +5091,9 @@ mod tests {
     }
 
     /// 输入法修补之后不经组字的提交（kelp-e2 实测的序列）：预编辑出现又清掉，文字只提交一次，
-    /// 最后没有残留的预编辑。前面多一个 Enabled（之前是 Disabled）也一样，并且结束取消状态。
+    /// 最后没有残留的预编辑。keyDown 里的版本少最后一个 `Preedit("")`（kelp-app.md §3.7，
+    /// 按源码推的），同样只提交一次、以 Commit 结束。前面多一个 Enabled（之前是 Disabled）也
+    /// 一样，并且结束取消状态。
     #[test]
     fn a_commit_without_composing_is_committed_once() {
         let sequence = |events: Vec<Ime>, suppressed: bool| {
@@ -5117,6 +5122,13 @@ mod tests {
             ImeStep::Preedit(None),
         ];
         assert_eq!(sequence(fix(), false), (expected.clone(), false));
+        // keyDown 里：没有复位带来的最后一个 Preedit("")。
+        let mut in_key_down = fix();
+        in_key_down.pop();
+        assert_eq!(
+            sequence(in_key_down, false),
+            (expected[..3].to_vec(), false)
+        );
         let mut enabled = vec![Ime::Enabled];
         enabled.extend(fix());
         let mut with_enabled = vec![ImeStep::Ignore];

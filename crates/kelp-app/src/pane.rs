@@ -860,21 +860,35 @@ fn title_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool 
 
 /// 前台程序给人看的名字，按路径和 argv 取（认得出的 agent 用它的名字，见
 /// [`crate::closing::process_name`]）。别的用户的进程（`sudo vim` 里的 sudo）读得到路径、读不到
-/// argv，用可执行文件名。
-fn program_name(pid: u32) -> Option<String> {
-    kelp_agents::process::process(pid)
-        .and_then(|info| crate::closing::process_name(std::slice::from_ref(&info), pid as i32))
+/// argv，用可执行文件名。`pgid` 是前台进程组：平常只查组长；组长先退出、组还在时（`true |
+/// sleep 30` 里的 true）查整个组，用里面的第一个。
+fn program_name(pgid: u32) -> Option<String> {
+    let procs = match kelp_agents::process::process(pgid) {
+        Some(leader) => vec![leader],
+        None => kelp_agents::process::process_group(pgid as i32),
+    };
+    crate::closing::process_name(&procs, pgid as i32)
 }
 
 /// 目录在 tab 上的名字：家目录是 `~`，根目录是 `/`，其余是最后一段。
 fn dir_label(dir: &Path, home: Option<&Path>) -> String {
-    if home.is_some_and(|h| h == dir) {
+    if home.is_some_and(|h| same_dir(h, dir)) {
         return "~".to_owned();
     }
     dir.file_name().map_or_else(
         || dir.to_string_lossy().into_owned(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+/// 是不是同一个目录。`Path` 按组成部分比，结尾的斜杠不影响；`$HOME` 或者 OSC 7 报的目录经过
+/// 符号链接时，两边都解析成真实路径再比。
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
 }
 
 /// [`Pane::working_dir`] 的取舍：`foreground` 是前台是谁（[`Pane::foreground_cwd`]），
@@ -2461,6 +2475,20 @@ mod tests {
         assert_eq!(run.pane.title_generation, generation);
     }
 
+    /// 前台组的组长先退出、组还在：用组里剩下的进程，不退回 Shell。管道的进程组以第一个进程
+    /// 为组长，`true` 马上退出，`sleep` 还在跑。
+    #[test]
+    fn title_level_3_survives_the_group_leader_exiting() {
+        let mut run = spawn("set -m; true | sleep 30; true");
+        settle_title(&mut run.pane, "sleep");
+        let pgid = run.pane.foreground_pgid().unwrap();
+        assert_eq!(
+            kelp_agents::process::process(pgid as u32),
+            None,
+            "the leader is still there"
+        );
+    }
+
     /// 第 4 级：前台是 shell 时用目录的最后一段（清理过），家目录是 `~`，根目录是 `/`。
     #[test]
     fn title_level_4_is_the_shell_directory() {
@@ -2479,6 +2507,24 @@ mod tests {
         assert_eq!(dir_label(&home.join("src"), Some(home)), "src");
         assert_eq!(dir_label(Path::new("/"), Some(home)), "/");
         assert_eq!(dir_label(home, None), "u");
+        // $HOME 带结尾斜杠
+        assert_eq!(dir_label(home, Some(Path::new("/Users/u/"))), "~");
+    }
+
+    /// 家目录经过符号链接（`$HOME` 是链接，或者 OSC 7 报的是链接）：解析以后再比。
+    #[test]
+    fn a_symlinked_home_is_still_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().canonicalize().unwrap().join("real-home");
+        let link = tmp.path().join("home-link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(dir_label(&real, Some(&link)), "~");
+        assert_eq!(dir_label(&link, Some(&real)), "~");
+        assert_eq!(dir_label(&real.join("."), Some(&link)), "~");
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        assert_eq!(dir_label(&other, Some(&link)), "other");
     }
 
     /// 第 5 级：什么都没有时是 Shell。子进程退出后前台不会再变，也不再查。
@@ -2491,6 +2537,10 @@ mod tests {
         assert!(!run.pane.title_activity(std::time::Instant::now()));
         assert_eq!(run.pane.title, DEFAULT_TITLE);
         assert_eq!(run.pane.title_generation, 0);
+        assert_eq!(
+            run.pane.last_fallback, None,
+            "queried after the child exited"
+        );
     }
 
     /// 自定义名字压过后备标题；清掉后回到后备标题。
