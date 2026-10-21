@@ -188,6 +188,15 @@ impl Cell {
     pub(crate) fn is_blank(self) -> bool {
         self.0 == 0
     }
+
+    /// 空格子：没有码点、不是宽字符的任何一半、不是背景色格子；样式和语义区不看（libghostty 的
+    /// `Cell.isEmpty`）。和 `is_blank`（整个格子是 0）不同。
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        matches!(self.tag(), ContentTag::Codepoint | ContentTag::Grapheme)
+            && self.codepoint().is_none()
+            && self.wide() == Wide::Narrow
+    }
 }
 
 impl std::fmt::Debug for Cell {

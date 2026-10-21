@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 
 use super::page::{Page, Row, RowMut};
 
+mod reflow;
+
 /// 每页大约放这么多格子（480 KB）。不超过 u16 样式 id 能表示的数量，所以一页里的
 /// 样式再多也装得下。
 const PAGE_CELLS: usize = 60_000;
@@ -290,32 +292,79 @@ impl PageList {
             })
     }
 
-    /// 改尺寸：把所有行搬进新尺寸的页（列多了补空，少了截断），活动区按底部对齐。
-    /// 行数变化时：变少先去掉光标下方的空行，再把顶上的行推进 scrollback；变多时，光标在最后
-    /// 一行就先从 scrollback 拉回行，不够（或光标不在最后一行）就在底部补空行。
-    /// 返回光标行号要加上的偏移。`tracked` 里的位置换算到新布局（见 [`Tracked`]）：只改行数和截断
-    /// 都不改变行的稳定编号，所以现在原样不动；reflow 会把它们搬到内容的新位置。
+    /// 改尺寸。列数变了、并且 `reflow` 时（主屏、DECAWM 开）按新列数重新折行（见 `reflow.rs`）；
+    /// 否则列多了补空、少了截断（alt screen、DECAWM 关）。活动区按底部对齐。
     ///
-    /// M1 只截断不 reflow；reflow 在 M3 做（设计文档 §3.6、`kelp-vt-reflow.md`）。
+    /// 行数变化时：变少先去掉底部没有文字、也没有跟踪点的行（到光标为止），再把顶上的行推进
+    /// scrollback；变多时，光标在最后一行就先从 scrollback 拉回行，不够（或光标不在最后一行）就在底部
+    /// 补空行。顺序跟 libghostty：reflow 时变宽先改列再改行，变窄先改行再改列。
+    ///
+    /// `cursor` 和 `others` 里的位置换算到新布局（见 [`Tracked`]）。返回改行数时光标行号的偏移
+    /// （reflow 时只含改行数那部分，调用方应该用 `cursor`）。
     pub(crate) fn resize(
         &mut self,
         cols: u16,
         rows: u16,
-        cursor_row: u16,
-        _tracked: &mut [Tracked],
+        reflow: bool,
+        cursor: &mut Tracked,
+        others: &mut [Tracked],
     ) -> i32 {
-        if cols == self.cols
-            && let Some(shift) = self.resize_rows_in_place(rows, cursor_row)
-        {
-            return shift;
+        let cursor_row = self.active_y(cursor).unwrap_or(0);
+        if cols == self.cols || !reflow {
+            let keep = self.keep_row(cursor, others);
+            if cols == self.cols
+                && let Some(shift) = self.resize_rows_in_place(rows, cursor_row, keep)
+            {
+                return shift;
+            }
+            return self.rebuild(cols, rows, cursor_row, keep);
         }
-        self.rebuild(cols, rows, cursor_row)
+        // 判断要不要从 scrollback 拉回行用 resize 前的光标行号，补行也按它算（libghostty 相同：它把
+        // resize 前的光标坐标一路传下去）。
+        if cols > self.cols {
+            let remaining = (self.rows as usize).saturating_sub(cursor_row as usize + 1);
+            self.reflow_cols(cols, cursor, others, remaining);
+            let keep = self.keep_row(cursor, others);
+            self.resize_rows(rows, cursor_row, keep)
+        } else {
+            let keep = self.keep_row(cursor, others);
+            let shift = self.resize_rows(rows, cursor_row, keep);
+            let remaining = (rows as usize).saturating_sub(cursor_row as usize + 1);
+            self.reflow_cols(cols, cursor, others, remaining);
+            shift
+        }
+    }
+
+    /// 跟踪点在活动区里的行号。
+    fn active_y(&self, t: &Tracked) -> Option<u16> {
+        let top = self.first_stable() + self.history() as u64;
+        (t.row >= top && t.row < top + self.rows as u64).then(|| (t.row - top) as u16)
+    }
+
+    /// 行数变少时从底部往上删空行，删到这一行为止（不含）：活动区里最下面的跟踪点所在的行。
+    fn keep_row(&self, cursor: &Tracked, others: &[Tracked]) -> u16 {
+        std::iter::once(cursor)
+            .chain(others)
+            .filter_map(|t| self.active_y(t))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// 只改行数。
+    fn resize_rows(&mut self, rows: u16, cursor_row: u16, keep: u16) -> i32 {
+        if rows == self.rows {
+            return 0;
+        }
+        match self.resize_rows_in_place(rows, cursor_row, keep) {
+            Some(shift) => shift,
+            None => self.rebuild(self.cols, rows, cursor_row, keep),
+        }
     }
 
     /// 只改行数、要动的行都在最后一页里时原地改，不重建整个 PageList（拖窗口高度时每次都走这里）。
     /// 规则和 `rebuild` 一样；放不下（新的活动区超过最后一页的容量、要拉回的行在前一页里）时返回
     /// `None`，由调用方重建。
-    fn resize_rows_in_place(&mut self, rows: u16, cursor_row: u16) -> Option<i32> {
+    fn resize_rows_in_place(&mut self, rows: u16, cursor_row: u16, keep: u16) -> Option<i32> {
         let old_rows = self.rows as usize;
         let new_rows = rows as usize;
         let cap = self.tail().cap() as usize;
@@ -343,9 +392,9 @@ impl PageList {
             let base = self.active_base();
             let tail = self.tail();
             let mut dropped = 0;
-            while dropped < excess && old_rows - 1 - dropped > cursor_row as usize {
+            while dropped < excess && old_rows - 1 - dropped > keep as usize {
                 let r = tail.rows[base + old_rows - 1 - dropped];
-                if r.len() > 0 && tail.cells(&r).iter().any(|c| !c.is_blank()) {
+                if tail.cells(&r)[..r.len()].iter().any(|c| c.has_text()) {
                     break;
                 }
                 dropped += 1;
@@ -366,7 +415,7 @@ impl PageList {
     }
 
     /// 把所有行搬进新尺寸的页，见 `resize`。
-    fn rebuild(&mut self, cols: u16, rows: u16, cursor_row: u16) -> i32 {
+    fn rebuild(&mut self, cols: u16, rows: u16, cursor_row: u16, keep: u16) -> i32 {
         let old_rows = self.rows as usize;
         // 上限为 0 时还没删掉的行（`hidden`）不搬，直接算修剪掉。
         let hidden = self.hidden();
@@ -390,12 +439,19 @@ impl PageList {
             shift += pull as i32;
         } else if (rows as usize) < old_rows {
             let excess = old_rows - rows as usize;
-            // 光标下方的空行可以直接丢掉。
+            // 最下面的跟踪点下方、没有文字的行（只有背景色的也算）直接丢掉，和 libghostty 一致。按截断
+            // 到新列数之后的内容算：libghostty 不 reflow 时先改列再改行，截掉的部分和被截成两半、清掉的
+            // 宽字符都不算文字。
             let first_active = all.len() - old_rows;
             let mut dropped = 0;
-            while dropped < excess && old_rows - 1 - dropped > cursor_row as usize {
+            while dropped < excess && old_rows - 1 - dropped > keep as usize {
                 let (pi, r) = all[first_active + old_rows - 1 - dropped];
-                if r.len() > 0 && self.pages[pi].cells(&r).iter().any(|c| !c.is_blank()) {
+                let cells = &self.pages[pi].cells(&r)[..r.len().min(cols as usize)];
+                let split = cells.len() == cols as usize
+                    && cols < self.cols
+                    && cells[cells.len() - 1].wide() == super::Wide::Wide;
+                let kept = &cells[..cells.len() - split as usize];
+                if kept.iter().any(|c| c.has_text()) {
                     break;
                 }
                 dropped += 1;
@@ -437,7 +493,7 @@ impl PageList {
             let src = &self.pages[pi];
             page.copy_row_from(src, &r);
             let i = page.rows.len() - 1;
-            clip_wide_at_edge(&mut page, i, cols);
+            fix_edge(&mut page, i, self.cols, cols);
             page.rows[i].flags.insert(super::RowFlags::DIRTY);
         }
         for _ in 0..blank_rows {
@@ -465,15 +521,37 @@ impl PageList {
         );
         let sum: usize = self.accounted.iter().sum();
         assert_eq!(sum, self.history_bytes, "history_bytes 不对");
+        // 新页的容量跟着尺寸走：留着旧值的话活动区没有余量，每滚一行都要换页。
+        assert_eq!(
+            self.page_cap,
+            page_cap(self.cols, self.rows),
+            "page_cap 不对"
+        );
     }
 }
 
 /// 截断后行尾如果只剩宽字符的前半格，把它清掉。
-fn clip_wide_at_edge(page: &mut Page, i: usize, cols: u16) {
-    let last = cols as usize - 1;
+/// 不 reflow 改列数之后修行尾：变窄时落在新的最后一列的宽字符清掉；变宽时原来最后一列的
+/// spacer head 改成窄格（只改宽窄标记），软换行和续行标记也去掉：行尾多出来的空格不是内容，留着
+/// 标记，之后 reflow 会把它们当成内容折进去。libghostty 在页容量不够、逐行 cloneRowFrom 时也是
+/// 这样（page.zig clonePartialRowFrom），容量够时保留标记（差异清单
+/// `resize-noreflow-grow-clears-wrap`）。
+fn fix_edge(page: &mut Page, i: usize, old_cols: u16, cols: u16) {
     let mut r = page.row_mut(i);
-    if r.cells[last].wide() == super::Wide::Wide {
-        r.set(last, super::Cell::BLANK);
+    if cols > old_cols {
+        r.row.flags.remove(super::RowFlags::WRAPPED);
+        r.row.flags.remove(super::RowFlags::WRAP_CONT);
+    }
+    if cols < old_cols {
+        let last = cols as usize - 1;
+        if r.cells[last].wide() == super::Wide::Wide {
+            r.set(last, super::Cell::BLANK);
+        }
+    } else if cols > old_cols {
+        let last = old_cols as usize - 1;
+        if r.cells[last].wide() == super::Wide::SpacerHead {
+            r.cells[last].set_wide(super::Wide::Narrow);
+        }
     }
 }
 
@@ -483,11 +561,25 @@ mod tests {
     use super::*;
 
     fn write_line(list: &mut PageList, y: usize, text: &str) {
+        write_at(list, y, 0, text);
+    }
+
+    /// 从第 `x` 列起写。
+    fn write_at(list: &mut PageList, y: usize, x: usize, text: &str) {
         let base = list.active_base();
         let mut r = list.tail_mut().row_mut(base + y);
-        for (x, c) in text.chars().enumerate() {
-            r.set(x, Cell::new(c, Wide::Narrow, 0));
+        for (i, c) in text.chars().enumerate() {
+            r.set(x + i, Cell::new(c, Wide::Narrow, 0));
         }
+    }
+
+    /// 不 reflow 的 resize，光标在活动区第 `y` 行。
+    fn truncate_resize(l: &mut PageList, cols: u16, rows: u16, y: u16) -> i32 {
+        let mut cursor = Tracked {
+            row: l.first_stable() + l.history() as u64 + y as u64,
+            col: 0,
+        };
+        l.resize(cols, rows, false, &mut cursor, &mut [])
     }
 
     fn line(page: &Page, row: &Row) -> String {
@@ -578,7 +670,7 @@ mod tests {
         assert_eq!(l.pages.len(), 1);
         assert_eq!(l.first_stable(), 5000);
         // 缩小行数时推出活动区的行也不留。
-        l.resize(10, 2, 2, &mut []);
+        truncate_resize(&mut l, 10, 2, 2);
         l.check();
         assert_eq!(l.history(), 0);
         assert_eq!(l.first_stable(), 5001);
@@ -624,8 +716,10 @@ mod tests {
                             } else {
                                 format!("{step}")
                             };
-                            write_line(&mut a, y, &text);
-                            write_line(&mut b, y, &text);
+                            // 有的行只在后面几列有字：删空行时要看整行，不能只看第一格。
+                            let x = if rng(2) == 0 { 0 } else { 1 + rng(60) as usize };
+                            write_at(&mut a, y, x, &text);
+                            write_at(&mut b, y, x, &text);
                         }
                         1 => {
                             for _ in 0..1 + rng(30) {
@@ -634,7 +728,13 @@ mod tests {
                             }
                         }
                         _ => {
-                            let rows = 1 + rng(12) as u16;
+                            // 一半的时候行数接近或超过页容量（2000 列时是 30 行，行数多了按
+                            // 2 × 行数 + 8 算）：page_cap 跟着变，原地改放不下时退回重建。
+                            let rows = if rng(2) == 0 {
+                                1 + rng(12) as u16
+                            } else {
+                                20 + rng(30) as u16
+                            };
                             // 一半的时候光标在最后一行，这时变高才会从 scrollback 拉回行。
                             let cursor = if rng(2) == 0 {
                                 a.rows - 1
@@ -642,8 +742,9 @@ mod tests {
                                 rng(a.rows as u64) as u16
                             };
                             let serial = a.tail().serial;
-                            let sa = a.resize(a.cols, rows, cursor, &mut []);
-                            let sb = b.rebuild(b.cols, rows, cursor);
+                            let cols = a.cols;
+                            let sa = truncate_resize(&mut a, cols, rows, cursor);
+                            let sb = b.rebuild(b.cols, rows, cursor, cursor);
                             in_place += usize::from(a.tail().serial == serial);
                             rebuilt += usize::from(a.tail().serial != serial);
                             assert_eq!(sa, sb, "光标偏移");
@@ -656,7 +757,7 @@ mod tests {
                 b.check();
             }
         }
-        // 两条路径都要走到：实测原地 1495 次、重建 79 次。
+        // 两条路径都要走到：实测原地 1308 次、重建 270 次。
         assert!(
             in_place > 1000 && rebuilt > 20,
             "原地 {in_place} 次，重建 {rebuilt} 次"
@@ -671,17 +772,17 @@ mod tests {
             l.push_row();
         }
         // 光标在最后一行（空行）上方：缩到 2 行时先丢掉光标下方的空行。
-        let shift = l.resize(4, 2, 2, &mut []);
+        let shift = truncate_resize(&mut l, 4, 2, 2);
         l.check();
         assert_eq!(active(&l), ["line", "line"]);
         assert_eq!(shift, -1);
         // 变多、光标在最后一行：从 scrollback 拉回 3 行（第一次缩窄时已经截成 4 列）。
-        let shift = l.resize(8, 5, 1, &mut []);
+        let shift = truncate_resize(&mut l, 8, 5, 1);
         l.check();
         assert_eq!(shift, 3);
         assert_eq!(active(&l), ["line"; 5]);
         // 变多、光标不在最后一行：底部补空行。
-        let shift = l.resize(8, 7, 2, &mut []);
+        let shift = truncate_resize(&mut l, 8, 7, 2);
         l.check();
         assert_eq!(shift, 0);
         assert_eq!(active(&l), ["line", "line", "line", "line", "line", "", ""]);

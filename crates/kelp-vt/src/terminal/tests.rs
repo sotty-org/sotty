@@ -211,6 +211,24 @@ fn scroll_is_reported_in_damage() {
     assert_eq!(col0, "  abc");
 }
 
+/// 滚动区从第 1 行开始、不到最后一行时也报 scroll：整个活动区上移了，变了的只有滚动区底部的新行和
+/// 滚动区下面转回原位的行。两次 LF 不吸收，合并成 scroll 2，第一次的新行跟着上移到第 1 行。
+#[test]
+fn top_region_scroll_is_reported_in_damage() {
+    let mut t = term();
+    let mut snap = RenderSnapshot::default();
+    t.advance(b"1\r\n2\r\n3\r\n4\r\n5\x1b[1;3r\x1b[3;1H", Instant::now());
+    t.snapshot(&mut snap);
+    snap.damage.clear();
+    t.advance(b"\n\n", Instant::now());
+    t.snapshot(&mut snap);
+    assert_eq!(snap.damage.scroll_up, 2);
+    assert_eq!(snap.damage.rows.iter().collect::<Vec<_>>(), [1, 2, 3, 4]);
+    let col0: String = snap.rows.iter().map(|r| r.cells[0].ch).collect();
+    assert_eq!(col0, "3  45");
+    assert_eq!(t.history(), 2);
+}
+
 /// 回归（M1 审查阻塞问题 1）：一个格子挂无限多组合字符会让快照的文本长度超出 u16 而 panic，
 /// 内存也不受上限约束。
 #[test]
@@ -1794,15 +1812,20 @@ fn selection_wide_edges_and_region_scrolls() {
         Some("中\n中")
     );
     let rows = "1\r\n2\r\n3\r\n4\r\n5";
-    // 滚动区是第 1–4 行（不含第 5 行），内容上移一行：选中的 "2" 跟着到第 0 行。
+    // 滚动区是第 2–4 行，内容上移一行：选中的 "3" 跟着到第 1 行。
     assert_eq!(
-        sel(rows, (1, 0), (1, 0), Line, "\x1b[1;4r\x1b[4;1H\n").as_deref(),
-        Some("2")
+        sel(rows, (2, 0), (2, 0), Line, "\x1b[2;4r\x1b[4;1H\n").as_deref(),
+        Some("3")
     );
     // 再多滚一行就移出了滚动区，选区作废。
     assert_eq!(
-        sel(rows, (1, 0), (1, 0), Line, "\x1b[1;4r\x1b[4;1H\n\n"),
+        sel(rows, (2, 0), (2, 0), Line, "\x1b[2;4r\x1b[4;1H\n\n"),
         None
+    );
+    // 滚动区从第 1 行开始时移出去的行进 scrollback，选区跟着进去，和整屏滚动一样。
+    assert_eq!(
+        sel(rows, (1, 0), (1, 0), Line, "\x1b[1;4r\x1b[4;1H\n\n").as_deref(),
+        Some("2")
     );
     // IL 在 "2" 上面插一行：选区跟着下移。
     assert_eq!(
