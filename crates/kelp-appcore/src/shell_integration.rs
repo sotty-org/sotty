@@ -1037,8 +1037,8 @@ precmd_functions=(__restore_path ${precmd_functions[@]})"#;
         assert!(text.matches("fw> ").count() >= 3, "{text:?}");
     }
 
-    /// p10k 风格的框架。照 powerlevel10k d05a1b00 的 `internal/p10k.zsh` 模仿（只读过源码，行号见
-    /// shell-integration.md §5）：
+    /// p10k 风格的框架。照 powerlevel10k d05a1b00 的 `internal/p10k.zsh` 的行为重写（行号见
+    /// shell-integration.md §5），个别表达式和上游相同（p10k，MIT）：
     /// - 函数名是 `_p9k_precmd`，每次把自己挪到 `precmd_functions` 最后，并整个重写 PS1；
     /// - 初始化（`__fw_init`，`__fw_inits` 记次数）在 precmd 里做。参数签名（`POWERLEVEL9K_*` 的名字
     ///   和值，加上 `__p9k_force_term_shell_integration`）变了就重新初始化，
@@ -1243,7 +1243,8 @@ preexec_functions+=(_p9k_preexec)"#;
         assert!(String::from_utf8_lossy(&out).contains("inits-7"));
     }
 
-    /// 兜底：框架在 Kelp 的 .zshrc 之前（用户的 .zshenv 里）就初始化完，没读到开关。热重载关着时
+    /// 防御：假设框架在 Kelp 的 .zshrc 之前（用户的 .zshenv 里）加载时就初始化完，没读到开关。真实
+    /// p10k 没有这条路径（总是在第一个 precmd 才初始化，shell-integration.md §5）。热重载关着时
     /// 框架一直不发，Kelp 自己发：第一个提示符带 A、B（之后被框架重写掉，已知限制），C、D 都是
     /// Kelp 的。热重载开着时框架在第一个 precmd 看到签名变了，重新初始化，之后全由框架发。
     #[test]
@@ -1282,6 +1283,37 @@ preexec_functions+=(_p9k_preexec)"#;
         );
         assert_the_framework_sends_every_mark(&out);
         assert!(String::from_utf8_lossy(&out).contains("inits-14"));
+    }
+
+    /// 开关在 Kelp 之前就设过（这里是只读的 0）：Kelp 不动它，启动时不报 read-only，框架不开
+    /// 集成，标记由 Kelp 自己发。
+    #[test]
+    fn a_switch_set_before_kelp_is_left_alone() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(
+            ".",
+            &[
+                (
+                    ".zshenv",
+                    "typeset -gri __p9k_force_term_shell_integration=0",
+                ),
+                (".zshrc", &p10k_user("")),
+            ],
+        );
+        let out = home.run(
+            None,
+            LOGIN,
+            &[
+                "true",
+                "print -r -- force-$__p9k_force_term_shell_integration",
+            ],
+        );
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("read-only"), "{text:?}");
+        assert!(text.contains("force-0"), "{text:?}");
+        let seq = oscs(&out);
+        assert!(seq.iter().any(|s| s == "133;C"), "{seq:?}");
+        assert!(!seq.iter().any(|s| s == "133;C;"), "{seq:?}");
     }
 
     #[test]
