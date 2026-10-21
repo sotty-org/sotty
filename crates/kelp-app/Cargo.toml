@@ -22,9 +22,17 @@ serde_json = "1.0.154"
 log = "0.4.34"
 winit = "0.30.13"
 
+# 只给 `keylat` feature 用（合成 NSEvent 量按键延迟）。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-app-kit = { version = "0.3.2", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true }
+
 [dev-dependencies]
 tempfile = "3.23.0"
 
 [features]
 # 用 alacritty 代替 kelp-vt 作内核，只做对照，不进产品构建。
 alacritty = ["kelp-term/alacritty"]
+# 量按键从 keyDown 到交给 PTY 的耗时（src/keylat.rs），不进产品构建。
+keylat = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]

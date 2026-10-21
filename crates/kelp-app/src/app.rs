@@ -606,6 +606,8 @@ impl App {
         set_window_background(&window, renderer.theme());
         // 先显示再读标题栏几何：显示前读到的可能还是旧的（之后有变化由
         // `relayout_if_changed` 兜底）。
+        // keylat 量按键延迟时窗口不显示，免得抢焦点（src/keylat.rs）。
+        #[cfg(not(all(feature = "keylat", target_os = "macos")))]
         window.set_visible(true);
         let chrome_input = chrome_input(&window, &renderer, &self.config.window);
         let chrome = chrome::layout(&chrome_input);
@@ -1785,7 +1787,10 @@ impl App {
             return;
         }
         self.held_keys.press(input.physical, id, &input.event);
-        if pane.key(&input.event) {
+        let wrote = pane.key(&input.event);
+        #[cfg(all(feature = "keylat", target_os = "macos"))]
+        crate::keylat::record();
+        if wrote {
             // 内核不为主线程的调用发 Damage，滚回底部后要自己请求重画。
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
             self.blink.activity(Instant::now());
@@ -3209,21 +3214,29 @@ impl ApplicationHandler<()> for App {
         self.prober = probe::Prober::spawn(move |result| {
             main_tx.send(UserEvent::AgentProbe(result));
         });
+        // keylat 用 process::exit 结束，走不到 `exiting` 的清理，所以不建命令行目录和 socket。
+        let measuring = cfg!(all(feature = "keylat", target_os = "macos"));
         #[cfg(unix)]
-        {
+        if !measuring {
             self.bin_dir = bin_dir::setup();
         }
-        match ipc::start(self.tokens.clone(), ProxySink(self.main_tx.clone())) {
-            Ok(handle) => {
-                info!("listening on {}", handle.path().display());
-                self.ipc = Some(handle);
+        if !measuring {
+            match ipc::start(self.tokens.clone(), ProxySink(self.main_tx.clone())) {
+                Ok(handle) => {
+                    info!("listening on {}", handle.path().display());
+                    self.ipc = Some(handle);
+                }
+                Err(err) => warn!("agent integration is off, could not start the socket: {err}"),
             }
-            Err(err) => warn!("agent integration is off, could not start the socket: {err}"),
         }
         if self.core_factory.is_none() {
             warn!("no terminal backend available, tabs will not run a shell");
         }
         self.open_tab(event_loop);
+        #[cfg(all(feature = "keylat", target_os = "macos"))]
+        if let Some(view) = self.ns_view() {
+            crate::keylat::start(view);
+        }
     }
 
     /// [`MainQueue`] 叫醒了主线程：取走这一批，按发送顺序处理。处理时新发来的消息留到下一批。
