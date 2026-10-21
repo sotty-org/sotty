@@ -117,6 +117,22 @@ pub const CASES: &[(&str, &[u8])] = &[
         "wrapped_wide_replaced_by_wide",
         "0123456789abcdefghiア\r中".as_bytes(),
     ),
+    // ICH 把折下来的 ア 挤到第 1、2 列，第 0 列写 x 没碰到它，第 1 列写 y 才盖住首格（复查发现：
+    // 批量写入要看写到的每一格，不能只看第一格）。
+    (
+        "wrapped_wide_pushed_by_ich",
+        "0123456789abcdefghiア\r\x1b[@xy".as_bytes(),
+    ),
+    // 宽字符盖住折下来的宽字符的尾格，同样拆开了它。
+    (
+        "wrapped_wide_tail_hit_by_wide",
+        "0123456789abcdefghiア\x1b[2G中".as_bytes(),
+    ),
+    // 上一行行尾是一个放得下的宽字符（尾格不是 spacer head），盖住下一行的宽字符首格时不能动它。
+    (
+        "wide_at_edge_above_unwrapped",
+        "0123456789abcdefgh中\r\n中\rx".as_bytes(),
+    ),
     ("sgr_16", b"\x1b[1;31mred\x1b[0m \x1b[4;92mgreen\x1b[m"),
     (
         "sgr_256_rgb",

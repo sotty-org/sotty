@@ -239,3 +239,13 @@ kelp = "own"
 reason = "👍 是 Extended_Pictographic，emoji-variation-sequences.txt 里也有 1F44D FE0E / FE0F，VS 应该挂上去。【事实，实测】2027 开时同样的输入，libghostty 会把 VS16 挂上去，和 kelp 一样。【推断】2027 关时丢掉是 uucode 归类带来的副作用，不是有意的。只影响 2027 关的情况。orchestrator 定"
 status = "decided"
 found_by = "2027 实现时的随机 cluster 差分（clusters.rs）"
+
+[[divergence]]
+id = "spacer-head-over-wrapped-tail-2-cols"
+sequence = '2 列屏幕：\e[2G가\e[2G가'
+ghostty = "第二个 가 在第 1 列放不下，要在第 1 列写 spacer head 再折行；那一格正好是第一个 가（从第 0 行折下来的）的尾格。spacer head 也走 writeCell（Terminal.zig:1586 writeCell(0, .spacer_head)），落在尾格上时清掉首格，并且因为 x <= 1、y > 0，把第 0 行行尾的 spacer head 改成窄格（Terminal.zig:1691-1714，commit 765ea37a）"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp 写 spacer head 时直接改格子，不经过 breaks_wrapped_wide，第 0 行行尾的 spacer head 留着。第 1 行的 가 已经没了，【推断】libghostty 的结果更一致。spacer head 只写在最后一列，最后一列要 <= 1 才会碰上，所以只在 2 列的屏幕上出现【事实，实测：同一组输入 3 列下和 libghostty 一致】。实际用不到 2 列的终端，先不修，main 上本来就有"
+status = "open"
+found_by = "复查探针 review25b（2 列 / 3 列对照 libghostty）"

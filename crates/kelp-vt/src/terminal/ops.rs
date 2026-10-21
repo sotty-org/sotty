@@ -84,7 +84,7 @@ impl State {
             // 第 0、1 列要写的格子里，只要有一格拆掉了从上一行折下来的宽字符就算（写窄字不会改动
             // 另一格的宽窄，所以都按写入前的格子判断）。
             let unwrapped =
-                y > 0 && x <= 1 && (x..(x + n).min(2)).any(|p| breaks_wrapped_wide(&r, p, 1));
+                x <= 1 && y > 0 && (x..(x + n).min(2)).any(|p| breaks_wrapped_wide(&r, p, 1));
             // 边界上的宽字符被盖掉一半时，另一半也要清掉。
             if r.cells[x].wide() == Wide::SpacerTail && x > 0 {
                 r.set(x - 1, Cell::BLANK);
@@ -359,7 +359,7 @@ impl State {
                 let mut r = screen.row_mut(y);
                 // 右半格落在第 1 列时，和写字一样要看会不会拆掉折下来的宽字符（libghostty 这里也走
                 // writeCell）。
-                let unwrapped = y > 0 && px == 0 && breaks_wrapped_wide(&r, 0, 2);
+                let unwrapped = px == 0 && y > 0 && breaks_wrapped_wide(&r, 0, 2);
                 r.cells[px].set_wide(Wide::Wide);
                 clear_wide_at(&mut r, px + 1);
                 r.set(px + 1, tmpl.with_char('\0', Wide::SpacerTail));
