@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kelp_core::{
-    CellExtra, CellFlags, ClipboardPolicy, GridSize, Identity, Palette, RenderSnapshot, Row,
-    SelectOp, SelectionKind, TermConfig, TerminalCore, ViewPoint,
+    ClipboardPolicy, GridSize, Identity, Palette, RenderSnapshot, SelectOp, SelectionKind,
+    TermConfig, TerminalCore, ViewPoint,
 };
 use kelp_render::{
     FontConfig, FrameOutcome, GlyphConfig, GpuContext, PaneView, RenderConfig, Renderer,
@@ -29,8 +29,6 @@ struct Shot {
     feed: String,
     /// 选区：起点、终点（视口坐标）
     select: Option<(ViewPoint, ViewPoint)>,
-    /// 不经过内核、直接写快照（内核还不支持的内容，比如 mode 2027 的 grapheme 簇）
-    cells: Option<fn(&mut RenderSnapshot)>,
 }
 
 impl Shot {
@@ -42,7 +40,6 @@ impl Shot {
             focused: true,
             feed: feed.into(),
             select: None,
-            cells: None,
         }
     }
 }
@@ -114,15 +111,7 @@ fn render(shot: &Shot) -> Image {
     let mut pane = PaneView::default();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match shot.cells {
-            Some(fill) => {
-                snap.reset(shot.cols, shot.rows);
-                snap.cursor.visible = false;
-                fill(&mut snap);
-                snap.damage.full = true;
-            }
-            None => term.snapshot(&mut snap),
-        }
+        term.snapshot(&mut snap);
         match r.render(&mut pane, &mut snap) {
             FrameOutcome::Presented(_) => break,
             FrameOutcome::NeedsRedraw(_) if Instant::now() < deadline => {
@@ -260,105 +249,19 @@ fn decorations() {
     golden("decorations.png", &[Shot::new(40, 3, feed)]);
 }
 
-/// 一行里依次放格子：(文本, 是否宽 2 格)。多码点的文本挂成 grapheme
-fn line(row: &mut Row, items: &[(&str, bool)]) {
-    let mut col = 0;
-    for &(text, wide) in items {
-        row.cells[col].ch = text.chars().next().unwrap();
-        if text.chars().count() > 1 {
-            let g = row.push_text(text);
-            row.push_extra(
-                col,
-                CellExtra {
-                    grapheme: Some(g),
-                    ..Default::default()
-                },
-            );
-        }
-        if wide {
-            row.cells[col].flags |= CellFlags::WIDE;
-            row.cells[col + 1].flags = CellFlags::WIDE_SPACER;
-            col += 2;
-        } else {
-            col += 1;
-        }
-    }
-}
-
-/// 组合字符、ZWJ、肤色、VS16、国旗都各画成一个字形，竖线检查对齐。kelp-vt 还没有 mode 2027
-/// （ZWJ 序列和肤色会被拆成几格），这里直接写快照，测的是渲染端拿到一个簇时画成一个字形。
-/// 最后一行是没配成对的区域指示符（2027 之前国旗就是这样两格），要看得见
+/// 组合字符、ZWJ、肤色、VS16、国旗经 kelp-vt（mode 2027 默认开）切成簇，每个簇画成一个字形，
+/// 竖线检查对齐。最后一行是单独的区域指示符（没配成对，kelp-vt 算 2 格），要看得见
 #[test]
 fn graphemes() {
-    let mut shot = Shot::new(16, 5, "");
-    shot.cells = Some(|s| {
-        let bar = ("|", false);
-        line(
-            &mut s.rows[0],
-            &[
-                bar,
-                ("e\u{301}", false),
-                bar,
-                ("a\u{308}", false),
-                bar,
-                ("n\u{303}", false),
-                bar,
-            ],
-        );
-        line(
-            &mut s.rows[1],
-            &[
-                bar,
-                ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", true),
-                bar,
-                ("\u{1f44d}\u{1f3fd}", true),
-                bar,
-                ("\u{1f1e8}\u{1f1f3}", true),
-                bar,
-            ],
-        );
-        line(
-            &mut s.rows[2],
-            &[
-                bar,
-                ("\u{2764}", false),
-                bar,
-                ("\u{2764}\u{fe0f}", true),
-                bar,
-                ("\u{263a}", false),
-                bar,
-                ("\u{263a}\u{fe0f}", true),
-                bar,
-            ],
-        );
-        line(
-            &mut s.rows[3],
-            &[
-                bar,
-                ("中", true),
-                bar,
-                ("文", true),
-                bar,
-                ("\u{1f600}", true),
-                bar,
-                ("a", false),
-                ("b", false),
-                bar,
-            ],
-        );
-        line(
-            &mut s.rows[4],
-            &[
-                bar,
-                ("\u{1f1e8}", false),
-                bar,
-                ("\u{1f1e8}", false),
-                ("\u{1f1f3}", false),
-                bar,
-            ],
-        );
-    });
-    golden("graphemes.png", &[shot]);
+    let feed = concat!(
+        "\x1b[?25l",
+        "|e\u{301}|a\u{308}|n\u{303}|\r\n",
+        "|\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}|\u{1f44d}\u{1f3fd}|\u{1f1e8}\u{1f1f3}|\r\n",
+        "|\u{2764}|\u{2764}\u{fe0f}|\u{263a}|\u{263a}\u{fe0f}|\r\n",
+        "|中|文|\u{1f600}|ab|\r\n",
+        "|\u{1f1e8}|\u{1f1f3}|",
+    );
+    golden("graphemes.png", &[Shot::new(16, 5, feed)]);
 }
 
 /// 选区、反显、Dim、Hidden、粗体、斜体
