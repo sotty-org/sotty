@@ -6,6 +6,8 @@
 //! - 接上以后 cluster 变宽、变窄、折到下一行（VS16、VS15、非零宽码点，行尾放不下）；
 //! - 码点被丢掉、格子没变（没有 emoji 变体的字符后面的 VS，DECAWM 关时行尾放不下的变宽）；
 //! - 码点数到上限后不再存（`MAX_GRAPHEME_CODEPOINTS`，长组合符串）；
+//! - DECAWM 关时，ASCII 段写完停在最后一列、而最后一列原来有 Prepend 或 Linker（`print_unicode`
+//!   的 `after_ascii` 提示不成立的位置）；
 //! - cluster 中间夹着 Latin-1 字符、光标移动、换行、模式切换、插入模式和 2027 开关。
 
 use kelp_vt_difftest::kelp::Kelp;
@@ -38,6 +40,7 @@ const PIECES: &[&str] = &[
     "\u{94d}",  // virama
     "\u{93f}",  // ि SpacingMark
     "\u{600}",  // Prepend
+    "\u{1cf5}", // GCB 为 Other 的 InCB Linker
     "\u{e0067}",
     "\r\n",
     "\r",
@@ -75,7 +78,15 @@ fn whole_feed_matches_per_char_feed() {
         let cols = [2, 3, 7][case % 3];
         let mut s = String::from("\x1b[?2027h");
         for _ in 0..1 + rng.below(40) {
-            s.push_str(PIECES[rng.below(PIECES.len())]);
+            if rng.below(20) == 0 {
+                // 最后一列写 Prepend 或 Linker，回到倒数第二列写一个 ASCII 字符：DECAWM 关时光标停在
+                // 最后一列，下一个码点的前一格是最后一列原来的字，不是这个 ASCII 字符。
+                let mark = ["\u{600}", "\u{1cf5}"][rng.below(2)];
+                let ascii = ["a", " "][rng.below(2)];
+                s.push_str(&format!("\x1b[{cols}G{mark}\x1b[{}G{ascii}", cols - 1));
+            } else {
+                s.push_str(PIECES[rng.below(PIECES.len())]);
+            }
         }
         let mut whole = Kelp::new(cols, 4, 1 << 16);
         whole.feed(s.as_bytes());

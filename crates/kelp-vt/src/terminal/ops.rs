@@ -125,7 +125,9 @@ impl State {
     /// 前提同 `print_ascii`。
     ///
     /// `after_ascii`：前面紧挨着刚用 `print_ascii` 写过字。这时光标前面那一格（`extend_cluster`
-    /// 找的前一格）就是最后写的 ASCII 字符。
+    /// 找的前一格）就是最后写的 ASCII 字符，只有一种情况例外：DECAWM 关、ASCII 写到倒数第二列，
+    /// 光标停在最后一列，而最后一列原来有字，前一格是那个字。所以 DECAWM 关、光标在最后一列时
+    /// 不用这个提示。
     fn print_unicode(&mut self, s: &str, after_ascii: bool) {
         let cols = self.cols_usize();
         let autowrap = self.modes.get(Mode::Autowrap);
@@ -136,7 +138,8 @@ impl State {
         let mut tail = None;
         // 前一格是可打印 ASCII 时，多数字符不用找格子就知道接不上（见 `single_breaks_ascii`）。
         // 只对这一段的第一个字符成立。
-        let mut after_ascii = after_ascii;
+        let mut after_ascii =
+            after_ascii && (autowrap || (self.screen().cursor.x as usize) < cols - 1);
         while let Some(first) = next {
             let pf = unicode::props(first);
             let ascii_before = std::mem::take(&mut after_ascii);

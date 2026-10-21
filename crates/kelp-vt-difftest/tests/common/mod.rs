@@ -139,6 +139,17 @@ pub const CASES: &[(&str, &[u8])] = &[
         "nowrap_edge_cluster_after_batch",
         "\x1b[?7l0123456789abcdefghi\u{600}\x1b[2D\u{231a}\u{915}\x1b[?7h".as_bytes(),
     ),
+    // 同样在 DECAWM 关的最后一列：ASCII 写到倒数第二列，光标停在最后一列，前一格是最后一列原来的
+    // Prepend / Linker，不是刚写的空格。✳、क 接上去以后要变宽，放不下，丢掉（复查发现：ASCII 段
+    // 之后跳过 cluster 查找的提示在这里不成立）。
+    (
+        "nowrap_edge_prepend_after_ascii",
+        "\x1b[?7l0123456789abcdefghi\u{600}\x1b[19G \u{2733}\x1b[?7h".as_bytes(),
+    ),
+    (
+        "nowrap_edge_linker_after_ascii",
+        "\x1b[?7l0123456789abcdefghi\u{1cf5}\x1b[19G \u{915}\x1b[?7h".as_bytes(),
+    ),
     ("sgr_16", b"\x1b[1;31mred\x1b[0m \x1b[4;92mgreen\x1b[m"),
     (
         "sgr_256_rgb",
