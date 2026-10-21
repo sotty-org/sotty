@@ -42,11 +42,11 @@ struct Options {
             default: fatalError("unknown argument \(a)")
             }
         }
-        precondition(["A", "B", "C", "D", "E"].contains(config), "config 是 A–E")
+        precondition(["A", "B", "C", "D", "E", "T"].contains(config), "config 是 A–E 或 T")
         precondition(["idle", "spinner", "full"].contains(state), "state 是 idle、spinner、full")
     }
 
-    var translucent: Bool { config == "D" || config == "E" }
+    var translucent: Bool { config == "D" || config == "E" || config == "T" }
 }
 
 /// 全屏一个三角形，片元着色器画出像终端文字的格子：每格 9×18 px，按 (格子, 帧号) 哈希决定有没有"字"。
@@ -221,6 +221,10 @@ func build(_ opts: Options, in content: NSView) -> MetalView {
     case "C":
         add(metal, full)
         add(glassView(), side)
+    case "T":
+        // 透明背景、不模糊（Kelp 的 window.background_opacity）：和 A 只差窗口和 Metal 层不 opaque
+        add(solid(sidebarColor), side)
+        add(metal, rest)
     case "D":
         let fx = NSVisualEffectView()
         fx.material = .underWindowBackground
