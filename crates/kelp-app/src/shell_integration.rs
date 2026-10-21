@@ -634,6 +634,74 @@ mod tests {
         );
     }
 
+    /// PATH 里的空项（等于当前目录）原样保留。
+    #[test]
+    fn adding_the_kelp_bin_dir_keeps_empty_path_entries() {
+        let Some(home) = Home::new() else { return };
+        let bin = home.path().join("kelp-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let bin = bin.to_str().unwrap();
+        home.rc_files(".", &[(".zshrc", "PATH=:/usr/bin::/bin")]);
+        let out = home.run_with(&[("KELP_BIN_DIR", bin)], None, LOGIN, &[&print_path("A")]);
+        assert_eq!(printed_path(&out, "A"), [bin, "", "/usr/bin", "", "/bin"]);
+    }
+
+    /// 用户 PATH 里的那一项写法不同（`bin//`、`bin/.`）：规范化以后是同一个目录，不再加。
+    #[test]
+    fn the_kelp_bin_dir_written_differently_in_path_is_not_added() {
+        let Some(home) = Home::new() else { return };
+        let bin = home.path().join("kelp-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let bin = bin.to_str().unwrap();
+        for entry in [format!("{bin}//"), format!("{bin}/.")] {
+            home.rc_files(".", &[(".zshrc", &format!("PATH=/usr/bin:{entry}:/bin"))]);
+            let out = home.run_with(&[("KELP_BIN_DIR", bin)], None, LOGIN, &[&print_path("A")]);
+            assert_eq!(
+                printed_path(&out, "A"),
+                ["/usr/bin", entry.as_str(), "/bin"]
+            );
+        }
+    }
+
+    /// 目录名里有 `:`：放进 PATH 会变成两项，不加。
+    #[test]
+    fn a_kelp_bin_dir_with_a_colon_is_left_out() {
+        let Some(home) = Home::new() else { return };
+        let bin = home.path().join("kelp:bin");
+        std::fs::create_dir(&bin).unwrap();
+        home.rc_files(".", &[(".zshrc", "PATH=/usr/bin:/bin")]);
+        let out = home.run_with(
+            &[("KELP_BIN_DIR", bin.to_str().unwrap())],
+            None,
+            LOGIN,
+            &[&print_path("A")],
+        );
+        assert_eq!(printed_path(&out, "A"), ["/usr/bin", "/bin"]);
+    }
+
+    /// 像 direnv 那样，在自己的 precmd 里记下第一次看到的 PATH、之后放回去：Kelp 的目录要在它
+    /// 记之前就加好，否则第二个提示符起就没了。它把自己放在 precmd_functions 最前面，和 direnv
+    /// 的 hook 一样。
+    #[test]
+    fn a_precmd_that_restores_path_keeps_the_kelp_bin_dir() {
+        let Some(home) = Home::new() else { return };
+        let bin = home.path().join("kelp-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let bin = bin.to_str().unwrap();
+        let restore = r#"PATH=/usr/bin:/bin
+__restore_path() { if [[ -z ${saved_path-} ]]; then saved_path=$PATH; else PATH=$saved_path; fi }
+precmd_functions=(__restore_path ${precmd_functions[@]})"#;
+        home.rc_files(".", &[(".zshrc", restore)]);
+        let out = home.run_with(
+            &[("KELP_BIN_DIR", bin)],
+            None,
+            LOGIN,
+            &[&print_path("A"), &print_path("B")],
+        );
+        assert_eq!(printed_path(&out, "A"), [bin, "/usr/bin", "/bin"]);
+        assert_eq!(printed_path(&out, "B"), [bin, "/usr/bin", "/bin"]);
+    }
+
     #[test]
     fn children_of_the_users_files_inherit_nothing() {
         let Some(home) = Home::new() else { return };
