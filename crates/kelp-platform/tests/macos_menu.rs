@@ -28,6 +28,11 @@ mod macos {
     const RELOAD: u32 = 6; // 应用菜单里的项，Cmd+Shift+,
     const SETTINGS: u32 = 7; // 应用菜单里的项，Cmd+,
     const FULL_SCREEN: u32 = 8; // Ctrl+Cmd+F
+    // 下面几项按不按 Shift 字符都一样。
+    const ZOOM_PANE: u32 = 10; // Cmd+Shift+Return，排在 Cmd+Return 前面
+    const OPEN: u32 = 11; // Cmd+Return
+    const MOVE_TAB_LEFT: u32 = 12; // Cmd+Shift+Left
+    const PALETTE: u32 = 13; // Cmd+Shift+Space，is_enabled 说它不可用
 
     fn key(key: &str, command: bool, shift: bool) -> Option<KeyEquivalent> {
         Some(KeyEquivalent {
@@ -56,26 +61,30 @@ mod macos {
             quit: (QUIT, key("q", true, false)),
             app_items: vec![
                 command(SETTINGS, "Settings…", key(",", true, false)),
-                command(RELOAD, "Reload configuration", key("<", true, true)),
+                command(RELOAD, "Reload Configuration", key("<", true, true)),
             ],
             menus: vec![
                 MenuSpec {
                     title: "Shell".into(),
                     role: MenuRole::Normal,
                     items: vec![
-                        command(NEW_TAB, "New tab", key("t", true, false)),
-                        command(CLOSE_TAB, "Close tab", key("w", true, false)),
+                        command(NEW_TAB, "New Tab", key("t", true, false)),
+                        command(CLOSE_TAB, "Close Tab", key("w", true, false)),
                         command(COPY, "Copy", key("c", true, false)),
+                        command(ZOOM_PANE, "Zoom Pane", key("\r", true, true)),
+                        command(MOVE_TAB_LEFT, "Move Tab Left", key("\u{F702}", true, true)),
+                        command(PALETTE, "Show Palette", key(" ", true, true)),
                     ],
                 },
                 MenuSpec {
                     title: "View".into(),
                     role: MenuRole::Normal,
                     items: vec![
-                        command(PAGE_UP, "Scroll up one page", key("\u{F72C}", false, true)),
+                        command(OPEN, "Open", key("\r", true, false)),
+                        command(PAGE_UP, "Scroll Up One Page", key("\u{F72C}", false, true)),
                         command(
                             FULL_SCREEN,
-                            "Toggle full screen",
+                            "Toggle Full Screen",
                             Some(KeyEquivalent {
                                 key: "f".into(),
                                 command: true,
@@ -91,7 +100,7 @@ mod macos {
                     role: MenuRole::Window,
                     items: vec![
                         MenuItemSpec::Separator,
-                        command(PREV_TAB, "Show previous tab", key("{", true, true)),
+                        command(PREV_TAB, "Show Previous Tab", key("{", true, true)),
                     ],
                 },
             ],
@@ -103,7 +112,7 @@ mod macos {
         let _menu = MenuBar::install(
             &spec,
             move |id, repeat| sink.borrow_mut().push((id, repeat)),
-            |id| id != COPY,
+            |id| id != COPY && id != PALETTE,
             move |id| match id {
                 FULL_SCREEN if shown.get() => Some("Exit Full Screen"),
                 FULL_SCREEN => Some("Enter Full Screen"),
@@ -141,6 +150,32 @@ mod macos {
                 NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
                 Some(PREV_TAB),
             ),
+            // 修饰键要严格相等。AppKit 自己匹配时不看 Shift，Cmd+Return 会触发排在前面的
+            // Cmd+Shift+Return；要轮到真正的 Cmd+Return。藏起来的 key equivalent 匹配完要装回去，
+            // 下一行的 Cmd+Shift+Return 照常触发。
+            ("\r", "\r", NSEventModifierFlags::Command, Some(OPEN)),
+            (
+                "\r",
+                "\r",
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                Some(ZOOM_PANE),
+            ),
+            // 方向键的事件带 NumericPad 和 Function 位，这时 AppKit 自己会比 Shift。比较修饰键时
+            // 不能把这两位算进去，否则 Cmd+Shift+Left 自己也匹配不上。
+            (
+                "\u{F702}",
+                "\u{F702}",
+                arrow(NSEventModifierFlags::Command),
+                None,
+            ),
+            (
+                "\u{F702}",
+                "\u{F702}",
+                arrow(NSEventModifierFlags::Command | NSEventModifierFlags::Shift),
+                Some(MOVE_TAB_LEFT),
+            ),
+            // 变灰的项本来会吃掉按键（见下面的 disabled Cmd+C），只差 Shift 时不能吃。
+            (" ", " ", NSEventModifierFlags::Command, None),
             // 不带 Command 的快捷键不装到菜单上：给 Shift+PageUp 设 key equivalent 的话，
             // AppKit 连不带 Shift 的 PageUp 也会吃掉。这两种都要留给 app 和终端。
             ("\u{F72C}", "\u{F72C}", NSEventModifierFlags::Shift, None),
@@ -226,7 +261,7 @@ mod macos {
                     .map(|item| item.title().to_string())
             };
             let titles = (got(FULL_SCREEN), got(PAGE_UP));
-            let ok = titles == (Some(want.to_owned()), Some("Scroll up one page".to_owned()));
+            let ok = titles == (Some(want.to_owned()), Some("Scroll Up One Page".to_owned()));
             println!(
                 "{} full screen={state}: titles={titles:?}",
                 if ok { "ok  " } else { "FAIL" }
@@ -238,6 +273,10 @@ mod macos {
 
         assert!(failures.is_empty(), "failed cases: {failures:?}");
         println!("macos_menu: {} cases passed", cases.len() + 5);
+    }
+
+    fn arrow(flags: NSEventModifierFlags) -> NSEventModifierFlags {
+        flags | NSEventModifierFlags::NumericPad | NSEventModifierFlags::Function
     }
 
     fn key_event(
