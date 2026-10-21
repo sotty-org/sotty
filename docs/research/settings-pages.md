@@ -219,3 +219,19 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
 - Rust：每个键的 `set` 转成的片段、拒绝的情况（不认识的键、类型错、越界）、模板里注释掉的行被填上、语法错误时不写、写完以后重载出来的值等于设的值。都用临时目录。
 - Rust 和 Swift 对 JSON 的理解：沿用 Import 页的 fixture 做法（`tests/fixtures/import-views.json` → 扩成整窗的几份状态），Swift 解码再编码，和原文比较。
 - 手动验证：每个控件改一次，看配置文件里只改了那一行、终端马上按新设置重绘；在编辑器里改文件，窗口里的值跟着变；配置文件有语法错误时控件灰掉、红框里写着哪一行。
+
+### 4.4 第二阶段的实现（kelp-ac，dev/kelp-settings-pages）
+
+【事实】下面是代码里实际的样子，和 4.2 不一致的地方以这里为准。
+
+- `config::limits(key)`（79efdfd4）：`Limits::Number { min, max, step }` 或 `Limits::OneOf(&[…])`。数值直接引用解析用的常量；测试检查范围两端能解析、往外一步有问题，`OneOf` 的取值和解析认的一致。
+- `config_write::set(path, snippet)`、`set_checked(path, snippet, check)`（7b745b5f）：从 `tab_position::save` 推广而来，`tab_position::save` 改成调用它，`SaveError` 原样重新导出。`check` 拿到原文（文件原来不存在时是 `None`）和合并后的全文，返回 `Err` 时不写。
+- `kelp_appcore::settings`：`ImportPage` 搬到 `settings/import.rs`（71a5f4c7）；`SettingsWindow` 是整个窗口。
+  - 状态：`{ "problem", "notice", "pages": [general, appearance, controls], "import" }`。每页是 `{ id, title, sections: [{ title, items }] }`。
+  - 设置项都带 `kind`、`title`，有键的带 `key`、`value`、`note`、`problem`。`kind` 有：`toggle`、`choice`（加 `options: [{value, title}]`）、`number`（加 `min`、`max`、`step`，来自 `limits`）、`font`、`font_list`、`theme`、`text`（只有说明）、`file`（设置文件的路径和按钮）、`shortcut`（Controls 页，`value` 是 "⌘C" 这样的写法）。
+  - `theme` 项：`value` 是名字或 `{light, dark}`；`system` 是打开 "Match System Appearance" 时要写的值（固定的主题留在它自己那一边，另一边用默认的）；关掉时界面按当前明暗取 `value` 的一边。`themes` 列出自带主题加 `~/.config/kelp/themes/*.toml`，每个带明暗、背景、前景和 6 个调色板颜色。解析不了的主题文件不列。
+  - 值每次 `view()` 都从文件读。`problem`：文件读不了、有语法错误、没有配置路径，这时两页的控件要灰掉。设置项的 `problem`：文件里这一项（或者这一节）不能用时 config.rs 的那句话，去掉了结尾的 "using the default"。
+  - `set`：不认识的键、类型不对、超出 `limits` 的值、不在列表里的主题，都不写，`notice` 写 "Kelp can't set … to …."。片段合并后用 `config::parse_checked` 再读一遍，这一项有问题也不写（例如超过 256 个字符的字体名），`notice` 是那句问题。数值最多写两位小数。
+  - 备份：每个 `SettingsWindow` 第一次真正写文件之前，把原文写进 `config.backup-settings.toml`。值没变、被拒绝、原来没有文件时都不备份。
+  - Controls 页由 `commands::menu_bar()` 生成，按菜单分节，只列有快捷键的项。【待验证】`⇧⌘<` 这类带 Shift 的符号键，和菜单栏上 AppKit 的写法是否一样。
+- 这一步 kelp-app 还在用 `ImportPage`。第 4 步 Swift 换成整窗的状态时，再一起换成 `SettingsWindow`。

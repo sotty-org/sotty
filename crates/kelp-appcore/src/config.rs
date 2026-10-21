@@ -372,10 +372,16 @@ impl Report {
 /// 解析配置文本（启动时的规则）。语法错误时整份用默认值；单项的值不合理时只换掉那一项。
 #[cfg(test)]
 pub fn parse(text: &str) -> Loaded {
-    parse_text(text, &Config::default(), USE_DEFAULT).unwrap_or_else(|problems| Loaded {
+    parse_checked(text).unwrap_or_else(|problems| Loaded {
         config: Config::default(),
         problems,
     })
+}
+
+/// 启动时的规则解析配置文本，问题前面不带文件路径。整份不可用（语法错误）时是 `Err`，里面是
+/// 问题。设置窗口用它显示文件里的值，并检查合并后的全文。
+pub fn parse_checked(text: &str) -> Result<Loaded, Vec<String>> {
+    parse_text(text, &Config::default(), USE_DEFAULT)
 }
 
 /// 没写的项用默认值；写了但不能用的项用 `previous` 的值（启动时它就是默认值）。
@@ -875,7 +881,7 @@ pub fn tab_position_name(placement: TabPlacement) -> &'static str {
 }
 
 /// TOML 的基本字符串（双引号）。
-fn toml_string(s: &str) -> String {
+pub(crate) fn toml_string(s: &str) -> String {
     let mut out = String::from('"');
     for c in s.chars() {
         match c {

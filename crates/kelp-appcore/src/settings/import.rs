@@ -15,16 +15,7 @@ use kelp_import::write::Placed;
 use kelp_import::{Env, Kind};
 use serde_json::{Value, json};
 
-/// 界面上的操作之后要做什么。
-#[derive(Debug, PartialEq, Eq)]
-pub enum Effect {
-    /// 页面变了，把 [`ImportPage::view`] 交给界面。
-    Update,
-    /// "Open settings file"：交给 App，和以前的 ⌘, 一样。
-    OpenSettingsFile,
-    /// 认不出的事件，什么也不做。
-    Ignore,
-}
+use super::Effect;
 
 /// 写入之后在页面底部显示的一行。
 #[derive(Debug, PartialEq, Eq)]

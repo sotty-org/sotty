@@ -24,15 +24,15 @@ pub enum SaveError {
 /// 把 `snippet`（比如 `"[font]\nsize = 14\n"`）合并进 `path`。文件不存在时先写出模板再填。
 /// 值已经是这样时不碰文件。
 pub fn set(path: &Path, snippet: &str) -> Result<(), SaveError> {
-    set_checked(path, snippet, |_| Ok(()))
+    set_checked(path, snippet, |_, _| Ok(()))
 }
 
-/// [`set`]，写之前先把合并后的全文交给 `check`；它返回 `Err` 时不写，那句话成为
-/// [`SaveError::Other`]。文件不存在时写出的模板留着。
+/// [`set`]，写之前先把原文和合并后的全文交给 `check`；它返回 `Err` 时不写，那句话成为
+/// [`SaveError::Other`]。原文是 `None`：文件原来不存在，刚写出了模板（拒绝时模板留着）。
 pub fn set_checked(
     path: &Path,
     snippet: &str,
-    check: impl FnOnce(&str) -> Result<(), String>,
+    check: impl FnOnce(Option<&[u8]>, &str) -> Result<(), String>,
 ) -> Result<(), SaveError> {
     set_with(path, snippet, check, || {})
 }
@@ -42,12 +42,14 @@ pub fn set_checked(
 pub(crate) fn set_with(
     path: &Path,
     snippet: &str,
-    check: impl FnOnce(&str) -> Result<(), String>,
+    check: impl FnOnce(Option<&[u8]>, &str) -> Result<(), String>,
     before_check: impl FnOnce(),
 ) -> Result<(), SaveError> {
+    let mut created = false;
     let config = match edit::read(path).map_err(read_error)? {
         Some(config) => config,
         None => {
+            created = true;
             config::create_template(path).map_err(|e| SaveError::Other(e.to_string()))?;
             edit::read(path)
                 .map_err(read_error)?
@@ -58,7 +60,7 @@ pub(crate) fn set_with(
     if text.as_bytes() == config.bytes {
         return Ok(());
     }
-    check(&text).map_err(SaveError::Other)?;
+    check((!created).then_some(&config.bytes[..]), &text).map_err(SaveError::Other)?;
     // 不是原子的，只是把空档缩到一次读文件那么短。
     before_check();
     let now = edit::read(path).map_err(read_error)?;
@@ -86,7 +88,15 @@ mod tests {
     fn a_missing_file_gets_the_template_with_the_line_filled() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("kelp/config.toml");
-        set(&path, "[font]\nsize = 15\n").unwrap();
+        let checked = std::cell::Cell::new(false);
+        set_checked(&path, "[font]\nsize = 15\n", |old, _| {
+            // 原来没有文件：没有原文可备份。
+            assert_eq!(old, None);
+            checked.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(checked.get());
         let want = config::template()
             .replacen("# [font]\n", "[font]\n", 1)
             .replacen("# size = 13\n", "size = 15\n", 1);
@@ -105,7 +115,8 @@ mod tests {
         let before = "# mine\n[font]\nsize = 14\n";
         std::fs::write(&path, before).unwrap();
         let seen = std::cell::RefCell::new(String::new());
-        let result = set_checked(&path, "[font]\nsize = 900\n", |text| {
+        let result = set_checked(&path, "[font]\nsize = 900\n", |old, text| {
+            assert_eq!(old, Some(before.as_bytes()));
             *seen.borrow_mut() = text.to_owned();
             Err("font.size 900 is outside 4–200".to_owned())
         });
@@ -125,6 +136,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.toml");
         std::fs::write(&path, "[font]\nsize = 14\n").unwrap();
-        set_checked(&path, "[font]\nsize = 14\n", |_| panic!("checked")).unwrap();
+        set_checked(&path, "[font]\nsize = 14\n", |_, _| panic!("checked")).unwrap();
     }
 }
