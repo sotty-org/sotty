@@ -52,7 +52,11 @@ pub(crate) struct State {
     /// 和 `cwd` 同一条 OSC 7 里的主机名，见 `TerminalCore::cwd_host`。
     cwd_host: Option<String>,
     identity: Identity,
-    cursor_shape: CursorShape,
+    /// 程序用 DECSCUSR 1–6 设的光标形状；None 表示没设过（或 DECSCUSR 0、DECSTR、RIS 复位过），用
+    /// `default_cursor_shape`。
+    cursor_shape: Option<CursorShape>,
+    /// 用户配置的光标形状，见 `TerminalCore::set_default_cursor_shape`。
+    default_cursor_shape: CursorShape,
     cursor_blink: bool,
     /// 下一次快照整份重写（切屏、RIS、调色板变化、清 scrollback……）。
     full_damage: bool,
@@ -174,7 +178,8 @@ impl Terminal {
                 cwd: None,
                 cwd_host: None,
                 identity: config.identity,
-                cursor_shape: CursorShape::Block,
+                cursor_shape: None,
+                default_cursor_shape: CursorShape::Block,
                 cursor_blink: false,
                 full_damage: true,
                 sync_since: None,
@@ -540,6 +545,18 @@ impl TerminalCore for Terminal {
         }
         self.st.full_damage = true;
         self.st.events.push(TermEvent::Damage);
+    }
+
+    fn set_default_cursor_shape(&mut self, shape: CursorShape) {
+        if shape == self.st.default_cursor_shape {
+            return;
+        }
+        self.st.default_cursor_shape = shape;
+        // 和 `set_palette` 一样再推一个 Damage，让宿主重画。
+        if self.st.cursor_shape.is_none() {
+            self.st.events.push(TermEvent::CursorShapeChanged);
+            self.st.events.push(TermEvent::Damage);
+        }
     }
 
     fn modes(&self) -> Modes {
