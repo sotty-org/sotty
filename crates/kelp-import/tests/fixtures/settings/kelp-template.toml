@@ -32,6 +32,9 @@
 # Blink the cursor.
 # blink = true
 
+# Cursor shape: block, bar or underline. Programs can still change it.
+# style = "block"
+
 # [window]
 
 # Where tabs go: top, left or right.

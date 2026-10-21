@@ -159,6 +159,28 @@
           {
             "items": [
               {
+                "key": "cursor.style",
+                "kind": "choice",
+                "note": null,
+                "options": [
+                  {
+                    "title": "Block",
+                    "value": "block"
+                  },
+                  {
+                    "title": "Bar",
+                    "value": "bar"
+                  },
+                  {
+                    "title": "Underline",
+                    "value": "underline"
+                  }
+                ],
+                "problem": null,
+                "title": "Cursor Style",
+                "value": "block"
+              },
+              {
                 "key": "cursor.blink",
                 "kind": "toggle",
                 "note": null,
@@ -690,6 +712,28 @@
           {
             "items": [
               {
+                "key": "cursor.style",
+                "kind": "choice",
+                "note": null,
+                "options": [
+                  {
+                    "title": "Block",
+                    "value": "block"
+                  },
+                  {
+                    "title": "Bar",
+                    "value": "bar"
+                  },
+                  {
+                    "title": "Underline",
+                    "value": "underline"
+                  }
+                ],
+                "problem": null,
+                "title": "Cursor Style",
+                "value": "block"
+              },
+              {
                 "key": "cursor.blink",
                 "kind": "toggle",
                 "note": null,
@@ -1205,6 +1249,28 @@
           {
             "items": [
               {
+                "key": "cursor.style",
+                "kind": "choice",
+                "note": null,
+                "options": [
+                  {
+                    "title": "Block",
+                    "value": "block"
+                  },
+                  {
+                    "title": "Bar",
+                    "value": "bar"
+                  },
+                  {
+                    "title": "Underline",
+                    "value": "underline"
+                  }
+                ],
+                "problem": null,
+                "title": "Cursor Style",
+                "value": "block"
+              },
+              {
                 "key": "cursor.blink",
                 "kind": "toggle",
                 "note": null,
@@ -1719,6 +1785,28 @@
           },
           {
             "items": [
+              {
+                "key": "cursor.style",
+                "kind": "choice",
+                "note": null,
+                "options": [
+                  {
+                    "title": "Block",
+                    "value": "block"
+                  },
+                  {
+                    "title": "Bar",
+                    "value": "bar"
+                  },
+                  {
+                    "title": "Underline",
+                    "value": "underline"
+                  }
+                ],
+                "problem": null,
+                "title": "Cursor Style",
+                "value": "block"
+              },
               {
                 "key": "cursor.blink",
                 "kind": "toggle",
