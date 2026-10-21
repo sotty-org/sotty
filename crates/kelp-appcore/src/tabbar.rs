@@ -42,7 +42,8 @@ const CLOSE: f32 = 16.0;
 const GAP: f32 = 6.0;
 /// bypass 标记和关闭按钮方框之间的距离。× 的悬停方框比图标大，用 `GAP` 会显得挤。
 const BADGE_GAP: f32 = 8.0;
-const TITLE_PT: f32 = 12.0;
+/// tab 标题的字号（系统 UI 字体）。就地改名的输入框用同样的字号。
+pub const TITLE_PT: f32 = 12.0;
 /// 竖排时一行的高度。
 pub const ROW_HEIGHT: f32 = 30.0;
 /// 竖排时 tab 背景离侧栏两边的距离。
@@ -118,6 +119,14 @@ pub struct TabBarModel {
     pub drop_slot: Option<Rect>,
     /// 正在拖分隔条：分隔线一直高亮，指针离开分隔条也一样。
     pub resizing_sidebar: bool,
+    /// 正在就地改名的 tab：标题由叠在上面的输入框显示，这里不画；图标、标记和关闭按钮照画。
+    pub renaming: Option<usize>,
+}
+
+/// tab 标题的字重，换成 NSFontWeight 的值给就地改名的输入框：活动 tab 是 Medium（0.23），
+/// 其他是 Regular（0）。和 [`build`] 里画标题用的 `Weight` 对应。
+pub fn title_font_weight(active: bool) -> f32 {
+    if active { 0.23 } else { 0.0 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -704,9 +713,11 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             overflow: Overflow::Ellipsis,
         };
         // 截断量得不准时也不会画到 bypass 标记、× 和相邻的 tab 上。
-        ui.push_clip(title_rect);
-        ui.text([title_rect.x, baseline], title, &style, layout);
-        ui.pop_clip();
+        if model.renaming != Some(i) {
+            ui.push_clip(title_rect);
+            ui.text([title_rect.x, baseline], title, &style, layout);
+            ui.pop_clip();
+        }
 
         if active || hovered {
             if model.hovered == Some(Hit::Close(i)) {
@@ -1231,6 +1242,7 @@ mod tests {
             dragging: None,
             drop_slot: None,
             resizing_sidebar: false,
+            renaming: None,
         };
         // 右侧布局：侧栏，加上网格上方让给红绿灯的那一条（左侧布局没有这一条，侧栏的画法一样）
         let c = chrome(TabPlacement::Right, w, h);
@@ -1338,6 +1350,7 @@ mod tests {
             dragging: None,
             drop_slot: None,
             resizing_sidebar: false,
+            renaming: None,
         };
         let l = layout(model.tabs.len(), w, model.active);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -1490,6 +1503,7 @@ mod tests {
             dragging: Some(1),
             drop_slot: None,
             resizing_sidebar: false,
+            renaming: None,
         };
         for colors in [
             kelp_render::theme::Theme::dark().ui,
@@ -1557,6 +1571,92 @@ mod tests {
         }
     }
 
+    /// 就地改名时那个 tab 的标题不画（输入框盖在上面），关闭按钮和别的 tab 照画。
+    #[test]
+    fn the_tab_being_renamed_has_no_title() {
+        crate::test_util::with_deadline(
+            "the_tab_being_renamed_has_no_title_body",
+            crate::test_util::GPU_DEADLINE,
+            the_tab_being_renamed_has_no_title_body,
+        );
+    }
+
+    fn the_tab_being_renamed_has_no_title_body() {
+        use std::sync::Arc;
+
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        let scale = 2.0;
+        let w = 400.0_f32;
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (H * scale) as u32),
+            f64::from(scale),
+            crate::setup::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let item = |title: &str| TabItem {
+            title: title.into(),
+            status: None,
+            exited: false,
+            bypass: false,
+        };
+        let l = layout(2, w, 0);
+        let colors = kelp_render::theme::Theme::dark().ui;
+        // 一块矩形里有几种颜色（底色、活动 tab 的底色和它的圆角边）。`first` 是第一个 tab 的标题。
+        let mut colors_in = |first: &str, renaming: Option<usize>, r: Rect| {
+            let model = TabBarModel {
+                tabs: vec![item(first), item("claude")],
+                active: 0,
+                hovered: None,
+                dragging: None,
+                drop_slot: None,
+                resizing_sidebar: false,
+                renaming,
+            };
+            let mut ui = UiList::new(renderer.text_measurer());
+            build(&mut ui, &model, &l, &colors);
+            let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+            for _ in 0..200 {
+                let mut frame = renderer.begin_frame();
+                frame.ui(&mut ui);
+                outcome = frame.present();
+                if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+            let (pw, _, px) = renderer.read_offscreen().unwrap();
+            let mut seen = std::collections::HashSet::new();
+            for y in (r.y * scale) as u32..((r.y + r.h) * scale) as u32 {
+                for x in (r.x * scale) as u32..((r.x + r.w) * scale) as u32 {
+                    let i = ((y * pw + x) * 4) as usize;
+                    seen.insert([px[i], px[i + 1], px[i + 2]]);
+                }
+            }
+            seen.len()
+        };
+        let (title, close, other) = (l.tabs[0].title, l.tabs[0].close, l.tabs[1].title);
+        // 改名时标题那一块和标题为空时一样：只剩底色。
+        let blank = colors_in("", None, title);
+        assert!(colors_in("kelp", None, title) > blank, "the title is drawn");
+        assert_eq!(
+            colors_in("kelp", Some(0), title),
+            blank,
+            "no title while renaming"
+        );
+        assert!(
+            colors_in("kelp", Some(0), close) > 1,
+            "the close button stays"
+        );
+        assert!(
+            colors_in("kelp", Some(0), other) > 1,
+            "other tabs keep their titles"
+        );
+    }
+
     /// 后台 tab 处于 working 时，按 app 的等待策略跑几秒，spinner 要一直往前转。模拟真实
     /// 循环里 present 之后过一会儿才在 about_to_wait 读 `next_wakeup`：那时动画的时间点
     /// 可能已经过去了。
@@ -1605,6 +1705,7 @@ mod tests {
             dragging: None,
             drop_slot: None,
             resizing_sidebar: false,
+            renaming: None,
         };
         let l = layout(model.tabs.len(), w, model.active);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -1893,6 +1994,7 @@ mod tests {
             dragging: None,
             drop_slot: None,
             resizing_sidebar: false,
+            renaming: None,
         };
         let mut render = |l: &Layout, hovered: Option<Hit>, resizing_sidebar: bool| {
             let model = TabBarModel {

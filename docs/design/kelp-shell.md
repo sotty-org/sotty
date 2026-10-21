@@ -300,9 +300,9 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 /// 右键菜单：推到这一轮事件处理之后再弹，`at` 是 view 里的逻辑 pt（左上角原点）
 pub unsafe fn pop_up_menu(ns_view, items: &[MenuItemSpec], at: (f64, f64),
     on_command: impl Fn(CommandId), is_enabled: impl Fn(CommandId) -> bool);
-/// 带一个输入框的 sheet（Rename Tab…），不阻塞；确认给 Some(文字)，取消给 None
-pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cancel_label,
-    on_done: impl FnOnce(Option<String>));
+/// 就地编辑（Rename Tab…）：在 view 上按 rect 叠一个原生 NSTextField，结束时回调一次
+pub unsafe fn inline_text_field(ns_view, rect: Rect, font: InlineFieldFont, initial: &str,
+    on_end: impl FnOnce(InlineEdit)) -> Option<InlineField>;
 ```
 
 - 不新增外观 API：winit 的 `set_theme` 够用。
@@ -311,7 +311,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
 **规则：持有内核锁时不能进嵌套的 run loop**（复查意见）。`runModal`、`NSAlert.runModal`、同步的 `beginSheet` 等待之类会在当前调用里转一个新的 run loop，期间 winit 照常分发事件，我们的回调（按键、重画、PTY 唤醒）会在同一个主线程上、同一个调用栈里再去拿内核锁。内核锁是 `FairMutex`，不可重入，主线程等的是自己已经拿着的锁，就自锁了；跟 PTY 线程无关，单线程就能死锁。所以：
 
 - 拿着 `core.lock()` 的作用域里只做内核操作，不调任何可能弹窗、等用户的平台函数；
-- 要用户确认的事（关 tab、退出、打开链接、粘贴、改名）都用不阻塞的 sheet 加完成回调。回调只往主线程队列投递结果，回到 `main_message` 以后再执行、再拿锁。一个窗口一次只挂一个 sheet，排队、替换和合并由 appcore 的 `dialog` 管（macos-shell.md §3.3）；
+- 要用户确认的事（关 tab、退出、打开链接、粘贴）都用不阻塞的 sheet 加完成回调。回调只往主线程队列投递结果，回到 `main_message` 以后再执行、再拿锁。一个窗口一次只挂一个 sheet，排队、替换和合并由 appcore 的 `dialog` 管（macos-shell.md §3.3）；
 - 只是告知的提示（配置问题、缺字体、GPU 丢失等）也是不阻塞的 sheet，同一种还在排队时只留最新的。
 
 ## 7. 测试和手动验证
@@ -453,12 +453,11 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 在第二个 tab 上右键：菜单是 New Tab、Duplicate Tab、Rename Tab…、分隔线、Close Tab、Close Other Tabs、Close Tabs to the Right；活动 tab 没有切过去；Ctrl+点击 tab 弹同一个菜单；
    - 在最后一个 tab 上右键：Close Tabs to the Right 是灰的；只剩一个 tab 时 Close Other Tabs 也是灰的；
    - 在一个 tab 里跑 `cd /tmp && printf '\e]7;file://%s%s\a' "$(hostname)" "$PWD"`（手动报告目录），右键它选 Duplicate Tab：新 tab 出现在它右边，`pwd` 是 `/private/tmp` 或 `/tmp`；在一个没有报告过目录的 tab 里 `cd /usr` 后 Duplicate，新 tab 在 `/usr`；再在活动 tab 以外的一个 tab 上右键选 New Tab，新 tab 的目录是被点那个 tab 的，不是活动 tab 的；
-   - Rename Tab…：sheet 里预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
+   - Rename Tab…：标题上出现输入框（见第 24 项），预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
    - Rename 时在名字两头多敲几个空格：tab 上的名字没有空格；原样确认预填的标题（两头加了空格也算）时，标题不变成自定义名字，之后程序改标题照样跟着变；
-   - 在一个 tab 里跑 `sleep 2; printf '\e]2;after\a'`，马上打开 Rename sheet，等标题变成 after 之后直接按回车：标题是 after，再跑 `printf '\e]2;again\a'` 时变成 again（没有被固定成名字）；
-   - 用拼音输入法在 Rename 的输入框里打字，按回车选词：只是把字上屏，sheet 不关，标题不变；再按一次回车才确认；
-   - 双击一个 tab：弹出同一个 Rename sheet；点 tab A、点一下终端、马上再点 A：不弹 sheet；点 A、右键终端（关掉菜单）、再点 A：也不弹；
-   - 先在终端里复制一段文字，再打开 Rename sheet：在输入框里按 ⌘A 全选、⌘C、⌘X、⌘V 都作用在输入框上，终端里没有粘贴进任何东西；终端里没有选区（菜单栏的 Copy 是灰的）时，输入框里的 ⌘C 照样能用；
+   - 在一个 tab 里跑 `sleep 2; printf '\e]2;after\a'`，马上开始 Rename，等标题变成 after 之后直接按回车：标题是 after，再跑 `printf '\e]2;again\a'` 时变成 again（没有被固定成名字）；
+   - 双击一个 tab：标题上出现同一个输入框；点 tab A、点一下终端、马上再点 A：不出现输入框；点 A、右键终端（关掉菜单）、再点 A：也不出现；
+   - 先在终端里复制一段文字，再开始 Rename：在输入框里按 ⌘A 全选、⌘C、⌘X、⌘V 都作用在输入框上，终端里没有粘贴进任何东西；终端里没有选区（菜单栏的 Copy 是灰的）时，输入框里的 ⌘C 照样能用；
    - 在一个 tab 里跑 `sleep 100`，在另一个 tab 上选 Close Other Tabs：只问一次（"Close other tabs?"，"1 tab has a running process."），选 Close 后只剩被点的 tab；
    - 改成竖排（`tab_position = "left"`），右键 tab：Close 那组的最后一项叫 Close Tabs Below，确认框的标题是 "Close tabs below?"；
    - 挪 tab 栏（先备份自己的 `~/.config/kelp/config.toml`）：
@@ -508,6 +507,18 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - ⌘, 打开 Settings，⌘⇧, 重载配置（会提示），两个不串；
    - 分屏（命令表里有了以后）：⌘D 和 ⌘⇧D 各做各的，Caps Lock 开着时按 ⌘D 也不会变成 ⌘⇧D 的那个；
    - Zoom Pane 的 ⌘⇧↩ 挂进菜单以后：按 ⌘⇧↩ 放大 pane；只按 ⌘↩ 不放大，菜单栏标题不闪。
+24. 就地改名（§10.6"就地改名"），开三个以上 tab，顶部和左侧布局各做一遍：
+   - 双击一个 tab：标题原地变成输入框，文字全选，字的位置、字号、粗细和原来的标题对得上，没有跳；tab 栏别的部分（图标、×、其他 tab）不动；
+   - 输入 `build` 后点终端：提交，标题变成 build，键盘焦点回到终端（敲字进终端）；
+   - 再双击，输入一些字后按 Esc：输入框消失，标题不变；按 Tab：提交；
+   - 清空后按回车：恢复程序设的标题；
+   - 正在改名时按 ⌘Tab 切到别的 app：提交，回来时输入框已经不在了；
+   - 正在改名时拖窗口边缘 resize、切 tab（⌘⇧]）、在左侧布局拖侧栏的竖线、按 ⌃⌘S 收起侧栏、⌘T 新开 tab：都先提交，输入框不会停在错的位置；
+   - 正在改 A 时双击 B：A 提交，B 开始改；
+   - 正在改名时在另一个 tab 里 `exit` 关掉它：不影响正在改的；关掉正在改的 tab 本身（右键 Close Tab）：输入框消失，没有改名；
+   - 用拼音输入法在输入框里打字，按回车选词：只是把字上屏，不提交；再按一次回车才提交；
+   - 在输入框里打几个字后按 ⌘Z：撤销；⇧⌘Z：重做；Edit 菜单里 Undo、Redo 这时可用。不在改名时 Edit 菜单里两项是灰的，在终端里按 ⌘Z 不被菜单吃掉，和加这两项之前一样交给终端；
+   - 【推断】未验证：设置窗口（SwiftUI）里的输入框按 ⌘Z、⇧⌘Z 能撤销、重做（Undo、Redo 只看 key 窗口的 first responder 是不是 NSText）。
 
 ## 8. 主题系统
 
@@ -980,7 +991,7 @@ pub enum Place {
 
 - **tab 菜单**：在 tab 或它的 × 上右键（或 Ctrl+点击）弹出，不切换到被点的 tab。
   - New Tab、Duplicate Tab：都在被点的 tab 右边开新 tab，工作目录从被点的 tab 取（不是活动 tab），规则见下面"新 tab 的目录"。【事实】两项现在做的事完全一样；以后 Duplicate 要不要多带点东西（比如自定义标题），待定；
-  - Rename Tab…：原生 sheet 加输入框，预填现在显示的标题。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
+  - Rename Tab…：在 tab 标题上就地改名（见下面"就地改名"），预填现在显示的标题。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
   - 分隔线；
   - Close Tab；
   - Close Other Tabs：只有一个 tab 时变灰；
@@ -1000,7 +1011,13 @@ pub enum Place {
   - 右键不进 `mouse::Pointer`，所以不清选区，Copy 能复制刚选的内容。
 - **快捷键的显示**：和菜单栏做同一件事的项（New Tab、Copy、Paste、Select All）显示菜单栏的快捷键。Close Tab 不显示 ⌘W：它关的是被点的 tab，⌘W 关的是活动 tab。
 - **和 run loop 的关系**：弹菜单会转一个嵌套的 run loop，所以 `kelp_platform::pop_up_menu` 把弹出推到这一轮事件处理之后（`performSelector:withObject:afterDelay:0`），菜单项选中时只发一个 `UserEvent::ContextCommand` 给自己，不在菜单回调里改状态，也不持有内核锁（§6 的规则）。弹菜单之前结束正在进行的鼠标手势（选区拖动、tab 拖动、按住 ×），因为菜单接管了鼠标，它们收不到松开。
-- **sheet 里的编辑快捷键**：菜单栏的 Copy、Paste、Select All 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。【推断】不这样做的话，Rename sheet 里按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。
+- **就地改名**（kelp-f6 定，2026-10-21，替换原来的 Rename sheet）：
+  - 做法：Session 发 `WindowEffect::BeginInlineEdit`（编号、标题的矩形、字号和粗细、预填文字），kelp-app 用 `kelp_platform::inline_text_field` 在 winit 的 view 上叠一个原生 NSTextField，输入法、选区、复制粘贴都是系统的。改名期间 tab 栏不画这个 tab 的标题（`TabBarModel::renaming`），其余照常画。
+  - 结束和 Finder 一样：Return、Tab 提交，Esc 取消，点了别处（输入框失去焦点）提交。AppKit 不会结束编辑的情况由 Session 发 `EndInlineEdit { keep: true }` 提交：执行任何命令、在窗口里按下鼠标、窗口失焦、切 tab、标题的矩形变了（resize、侧栏、tab 增减）。tab 被关掉时发 `keep: false`，输入框移走、不回报。
+  - 结果经主线程队列回来（`MainMsg::InlineEditEnded`），按编号认领；认领不到的（已经丢掉的那次）不算。正在改一个时开始另一个，先提交前一个；Session 用列表记，前一个的结果晚到也认得。
+  - 标题看不见时（侧栏收起、tab 在视野外）不开始。【限制】主菜单里没有 Rename Tab 命令，只有双击和右键菜单，这两处 tab 都看得见，所以没做"先展开侧栏、把 tab 滚进视野"。
+  - 别的平台还没有原生输入框：kelp-app 当场回报取消。
+- **输入框里的编辑快捷键**：菜单栏的 Copy、Paste、Select All 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。【推断】不这样做的话，改名时按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。Edit 菜单开头的 Undo、Redo 见 §10.1。
 - **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
 - **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `place_new_tab`、`tab_menu_action`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
 - 【待验证】别的平台还没有右键菜单：`pop_up_context_menu` 返回 false，按下照常处理。
