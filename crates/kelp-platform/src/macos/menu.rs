@@ -143,7 +143,7 @@ impl MenuBar {
                 ns_menu.addItem(&NSMenuItem::separatorItem(mtm));
                 ns_menu.addItem(&item(
                     mtm,
-                    "Bring all to front",
+                    "Bring All to Front",
                     Some(sel!(arrangeInFront:)),
                     "",
                     empty(),
@@ -233,14 +233,14 @@ fn app_menu(
     let others = NSEventModifierFlags::Command | NSEventModifierFlags::Option;
     menu.addItem(&item(
         mtm,
-        "Hide others",
+        "Hide Others",
         Some(sel!(hideOtherApplications:)),
         "h",
         others,
     ));
     menu.addItem(&item(
         mtm,
-        "Show all",
+        "Show All",
         Some(sel!(unhideAllApplications:)),
         "",
         empty(),
