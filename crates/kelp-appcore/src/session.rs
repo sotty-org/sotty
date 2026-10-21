@@ -1,9 +1,8 @@
 //! 应用逻辑：tab 和 pane、命令、配置、渲染调度（`docs/design/macos-shell.md` §3）。和窗口系统
-//! 无关：前端（winit 的在 `app.rs`，以后 Swift 外壳经 kelp-ffi）把输入和窗口的情况推进来，
-//! Session 把要窗口做的事排成效果（[`Effect`]），由前端在调用返回后派发。
+//! 无关：前端（winit 的在 kelp-app 的 `app.rs`，以后 Swift 外壳经 kelp-ffi）把输入和窗口的情况
+//! 推进来，Session 把要窗口做的事排成效果（[`Effect`]），由前端在调用返回后派发。
 //!
-//! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 appcore 的 [`MainQueue`] 把唤醒和内核事件送回来。
-//! 第 7.4 步整个搬进 kelp-appcore。
+//! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 [`MainQueue`] 把唤醒和内核事件送回来。
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -14,12 +13,12 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
-use kelp_appcore::dialog::{self, Sheets};
-use kelp_appcore::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
-use kelp_appcore::host::{CursorShape, Effect, EffectQueue, Host};
-use kelp_appcore::input::{HeldKeys, KeyInput, closes_exited_tab};
-use kelp_appcore::main_queue::{MainQueue, MainSender, Waker};
-use kelp_appcore::window::{TitlebarMetrics, WindowId};
+use crate::dialog::{self, Sheets};
+use crate::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
+use crate::host::{CursorShape, Effect, EffectQueue, Host};
+use crate::input::{HeldKeys, KeyInput, closes_exited_tab};
+use crate::main_queue::{MainQueue, MainSender, Waker};
+use crate::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
 use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, KeyState, TermEvent, ViewportScroll};
 use kelp_term::io::PtyListener;
 use log::{debug, error, info, warn};
@@ -52,7 +51,7 @@ use crate::themes;
 use crate::view_text::ViewText;
 
 #[derive(Debug)]
-pub enum UserEvent {
+pub enum MainMsg {
     /// 某个 tab 的内核有新内容，PTY 线程已经用 [`WakeupGate`] 合并过（§1.3）。
     Wakeup(TabId),
     /// 一批内核事件（不含 Damage），PTY 线程放锁后发出。
@@ -60,7 +59,7 @@ pub enum UserEvent {
     ChildExit(TabId, Option<ExitStatus>),
     /// 原生菜单项被选中，编号是命令表下标。
     /// 第二个字段表示是不是按住快捷键产生的自动重复。
-    Command(kelp_platform::CommandId, bool),
+    Command(crate::spec::CommandId, bool),
     /// 渲染器的字形 worker 光栅化完了，再画一帧。
     RenderWake,
     /// 校验过 token 的 hook 原始事件（IPC 线程发来）。
@@ -87,7 +86,7 @@ pub enum UserEvent {
     SheetEnded(u64),
     /// 右键菜单的项被选中（编号见 `context_menu`），作用在弹菜单时记下的
     /// [`ContextTarget`] 上。
-    ContextCommand(kelp_platform::CommandId),
+    ContextCommand(crate::spec::CommandId),
     /// 系统要退出（Dock 的 Quit、关机、注销），等 app 答复（kelp-shell.md §7）。
     TerminateRequested,
     /// 缺字体的说明在后台算好了（[`Session::report_problems`]）。代号不是最新的就丢掉。
@@ -128,26 +127,26 @@ fn paste_prompt(risk: kelp_core::PasteRisk) -> (&'static str, &'static str) {
 }
 
 /// IPC 线程 → 主线程。
-struct ProxySink(MainSender<UserEvent>);
+struct ProxySink(MainSender<MainMsg>);
 
 impl ProxySink {
-    fn send(&self, event: UserEvent) -> bool {
+    fn send(&self, event: MainMsg) -> bool {
         self.0.send(event)
     }
 }
 
 impl IpcSink for ProxySink {
     fn agent_event(&self, event: kelp_ipc::AgentEvent) {
-        self.send(UserEvent::AgentEvent(event));
+        self.send(MainMsg::AgentEvent(event));
     }
 
     fn agent_report(&self, report: kelp_ipc::AgentReport) {
-        self.send(UserEvent::AgentReport(report));
+        self.send(MainMsg::AgentReport(report));
     }
 
     fn session_list(&self, reveal: bool) -> Option<Vec<kelp_ipc::SessionInfo>> {
         let (tx, rx) = mpsc::channel();
-        if !self.send(UserEvent::SessionList(tx, reveal)) {
+        if !self.send(MainMsg::SessionList(tx, reveal)) {
             return None;
         }
         rx.recv_timeout(Duration::from_secs(1)).ok()
@@ -157,23 +156,23 @@ impl IpcSink for ProxySink {
 /// PTY 线程 → 主线程。
 struct ProxyListener {
     tab: TabId,
-    main_tx: MainSender<UserEvent>,
+    main_tx: MainSender<MainMsg>,
     gate: WakeupGate,
 }
 
 impl PtyListener for ProxyListener {
     fn wakeup(&self) {
         if self.gate.arm() {
-            self.main_tx.send(UserEvent::Wakeup(self.tab));
+            self.main_tx.send(MainMsg::Wakeup(self.tab));
         }
     }
 
     fn events(&self, events: Vec<TermEvent>) {
-        self.main_tx.send(UserEvent::CoreEvents(self.tab, events));
+        self.main_tx.send(MainMsg::CoreEvents(self.tab, events));
     }
 
     fn child_exit(&self, status: Option<ExitStatus>) {
-        self.main_tx.send(UserEvent::ChildExit(self.tab, status));
+        self.main_tx.send(MainMsg::ChildExit(self.tab, status));
     }
 }
 
@@ -237,16 +236,16 @@ fn push_sheet(queue: &mut EffectQueue, effects: Vec<dialog::Effect>) {
 
 pub struct Session {
     /// 后台线程和原生回调回到主线程的队列，`main_tx` 是它的投递端。
-    main_queue: MainQueue<UserEvent>,
-    main_tx: MainSender<UserEvent>,
+    main_queue: MainQueue<MainMsg>,
+    main_tx: MainSender<MainMsg>,
     /// `user_event` 取消息用的缓冲区，和队列交换着用，稳态下不分配。
-    main_batch: Vec<UserEvent>,
+    main_batch: Vec<MainMsg>,
     /// 发给前端的效果，前端在每次调用返回后派发（[`Session::effects`]）。
     effects: EffectQueue,
     /// 要画一帧（[`Session::redraw`]）。不排进队列：一轮里可能请求很多次，派发时合成一次
     /// [`Effect::RequestFrame`]。
     frame_wanted: Cell<bool>,
-    /// 同步调用（剪贴板读写）。winit 前端是 `app::WinitHost`，测试换成假的。
+    /// 同步调用（剪贴板读写）。winit 前端是 kelp-app 的 `WinitHost`，测试换成假的。
     host: Box<dyn Host>,
     /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
     config: Config,
@@ -294,7 +293,12 @@ pub struct Session {
     /// 网格上的鼠标手势：连击计数、正在拖的选区或正在上报给程序的按键。
     mouse: crate::mouse::Pointer,
     /// 网格上左键的连击计数，交给 `mouse`。
-    clicks: crate::mouse_input::Clicks,
+    clicks: crate::mouse::Clicks,
+    /// 系统设置的双击间隔（前端推送，[`Session::set_double_click_interval`]）：网格上的连击和
+    /// tab 上的双击都按它算。
+    double_click: Duration,
+    /// app 的版本号，经终端的 XTVERSION 应答报给程序（[`term_config`]）。
+    version: &'static str,
     /// 拖选区到网格外时，下一次自动滚动的时间。
     autoscroll_at: Option<Instant>,
     /// 浮层滚动条的显示状态（悬停、拖动、滚动后显示到什么时候）。
@@ -339,11 +343,13 @@ impl CommandState for Session {
 
 impl Session {
     /// `core_factory` 为 `None` 时只开窗口和 tab，不启动 shell（还没有可用的内核后端）。
+    /// `version` 是 app 的版本号（前端给，appcore 自己的版本号不一定是 app 的）。
     pub fn new(
         waker: Arc<dyn Waker>,
         host: Box<dyn Host>,
         core_factory: Option<CoreFactory>,
         loaded: config::Loaded,
+        version: &'static str,
     ) -> Self {
         let main_queue = MainQueue::new(waker);
         Self {
@@ -385,6 +391,8 @@ impl Session {
             pixel_scroll: Default::default(),
             mouse: Default::default(),
             clicks: Default::default(),
+            double_click: Duration::from_millis(500),
+            version,
             autoscroll_at: None,
             scrollbar: Default::default(),
             blink_wake_at: None,
@@ -449,7 +457,12 @@ impl Session {
                 .as_ref()
                 .map(|w| w.renderer.theme().palette())
                 .unwrap_or_else(|| Theme::dark().palette());
-            let core = factory(&term_config(grid, self.clipboard_policy, palette));
+            let core = factory(&term_config(
+                grid,
+                self.clipboard_policy,
+                palette,
+                self.version,
+            ));
             let gate = WakeupGate::default();
             let listener = ProxyListener {
                 tab: id,
@@ -940,7 +953,7 @@ impl Session {
 
     /// "Open settings file"：用文本编辑器打开配置文件。文件不存在时先写一份全部注释掉的模板，之后的修改
     /// 由热重载接手。打不开时弹提示，不只写日志：`open` 在后台失败时经
-    /// [`UserEvent::SettingsFailed`] 回到主线程再弹。
+    /// [`MainMsg::SettingsFailed`] 回到主线程再弹。
     pub fn open_settings_file(&mut self) {
         let Some(path) = config::default_path() else {
             warn!("no config path: neither XDG_CONFIG_HOME nor HOME is set");
@@ -1031,7 +1044,7 @@ impl Session {
         }
         let main_tx = self.main_tx.clone();
         let watcher = reload::watch(targets.clone(), move || {
-            main_tx.send(UserEvent::ConfigChanged);
+            main_tx.send(MainMsg::ConfigChanged);
         });
         self.config_watch = watcher.map(|w| (targets, w));
     }
@@ -1078,7 +1091,7 @@ impl Session {
 
     /// 告诉用户配置的问题，加上装不上的字体。有字体装不上时，猜写错的提示要列已安装的字体
     /// （没加载过字体的进程里第一次要 0.8–2.7 s，见 [`installed_font_families`]），放到后台
-    /// 线程算，算完经 [`UserEvent::ConfigProblems`] 回到 [`Self::finish_problems`]。代号和取代的
+    /// 线程算，算完经 [`MainMsg::ConfigProblems`] 回到 [`Self::finish_problems`]。代号和取代的
     /// 规则见 [`ProblemNotices`]。
     fn report_problems(&mut self, report: ProblemReport, missing_fonts: Vec<String>) {
         let begun = self.notices.begin(report.kind);
@@ -1099,7 +1112,7 @@ impl Session {
                 .name("kelp-font-hints".into())
                 .spawn(move || {
                     let report = job();
-                    main_tx.send(UserEvent::ConfigProblems(generation, report));
+                    main_tx.send(MainMsg::ConfigProblems(generation, report));
                 })
                 .map(drop)
         };
@@ -1439,8 +1452,6 @@ impl Session {
         }
         self.held_keys.press(input.physical, id, &input.event);
         let wrote = pane.key(&input.event);
-        #[cfg(all(feature = "keylat", target_os = "macos"))]
-        crate::keylat::record();
         if wrote {
             // 内核不为主线程的调用发 Damage，滚回底部后要自己请求重画。
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
@@ -1963,7 +1974,7 @@ impl Session {
 
     /// tab 栏上：选中、关闭或新建 tab。网格上：Cmd+点击（其他平台 Ctrl+点击）打开悬停的链接，
     /// 不带修饰键的点击留给以后的选区和鼠标上报。
-    fn click(&mut self) {
+    fn click(&mut self, click_count: Option<u8>) {
         let Some(pos) = self.pointer else { return };
         let hit = if self.in_chrome(pos) {
             self.tab_bar_hit(pos)
@@ -1985,11 +1996,8 @@ impl Session {
                 Some(Hit::Tab(i)) => {
                     let id = self.tabs.get(i);
                     let double = id.is_some_and(|id| {
-                        self.tab_presses.press(
-                            id,
-                            Instant::now(),
-                            crate::mouse_input::multi_click(),
-                        )
+                        self.tab_presses
+                            .press(id, Instant::now(), self.double_click)
                     });
                     self.tabs.select_index(i);
                     self.tab_switched(previous);
@@ -2019,7 +2027,7 @@ impl Session {
             kelp_core::Modifiers::CTRL
         });
         if !wanted {
-            self.grid_press(kelp_core::MouseButton::Left);
+            self.grid_press(kelp_core::MouseButton::Left, click_count);
             return;
         }
         // 按点击这一刻指针下的内容来，不用悬停时缓存的链接：之后内容可能滚动过了。
@@ -2043,7 +2051,7 @@ impl Session {
     }
 
     /// 网格上按下鼠标键：交给 `mouse::Pointer` 决定是上报给程序还是选区。
-    fn grid_press(&mut self, button: kelp_core::MouseButton) {
+    fn grid_press(&mut self, button: kelp_core::MouseButton, click_count: Option<u8>) {
         let Some(pos) = self.pointer else { return };
         if self.in_chrome(pos) {
             if button == kelp_core::MouseButton::Right {
@@ -2069,12 +2077,14 @@ impl Session {
         {
             return;
         }
-        // 左键都算进连击，和 NSEvent.clickCount 一样，不管这一下是发给程序还是选区。
-        let clicks = if button == kelp_core::MouseButton::Left {
-            let interval = crate::mouse_input::multi_click();
-            self.clicks.press(point, Instant::now(), interval)
-        } else {
-            1
+        // 左键都算进连击，和 NSEvent.clickCount 一样，不管这一下是发给程序还是选区。前端给了
+        // 次数（Swift 外壳的 clickCount）就用它，没给（winit）就按格子自己数。
+        let clicks = match (button, click_count) {
+            (kelp_core::MouseButton::Left, Some(n)) => n.clamp(1, 3),
+            (kelp_core::MouseButton::Left, None) => {
+                self.clicks.press(point, Instant::now(), self.double_click)
+            }
+            _ => 1,
         };
         let outs = self
             .mouse
@@ -2398,13 +2408,13 @@ impl Session {
         self.pop_up_context_menu(ContextTarget::Grid { tab, link }, &items, facts, pos)
     }
 
-    /// 在指针处弹右键菜单（`kelp_platform::pop_up_menu` 把它推到这一轮事件处理之后再弹，
+    /// 在指针处弹右键菜单（前端派发 [`Effect::PopupMenu`] 时推到这一轮事件处理之后再弹，
     /// 不在这里转嵌套的 run loop、也不持有内核锁）。返回 false 表示这个平台还没有右键菜单，
     /// 这次按下照常处理。
     fn pop_up_context_menu(
         &mut self,
         target: ContextTarget,
-        items: &[kelp_platform::MenuItemSpec],
+        items: &[crate::spec::MenuItemSpec],
         facts: Facts,
         pos: (f64, f64),
     ) -> bool {
@@ -2429,7 +2439,7 @@ impl Session {
     }
 
     /// 右键菜单的项被选中。被点的 tab 已经关掉了（菜单开着时程序退出）就什么也不做。
-    fn context_command(&mut self, id: kelp_platform::CommandId) {
+    fn context_command(&mut self, id: crate::spec::CommandId) {
         let (Some(item), Some(target)) = (context_menu::item(id), self.context_target.take())
         else {
             return;
@@ -2547,7 +2557,7 @@ impl Session {
     }
 
     /// 请求一个确认（appcore `dialog`）。窗口上一次只挂一个 sheet，排队和替换由 [`Sheets`]
-    /// 管；结果经 [`UserEvent::DialogResult`] 回到 [`Session::answered`]。没有窗口、或者没有原生
+    /// 管；结果经 [`MainMsg::DialogResult`] 回到 [`Session::answered`]。没有窗口、或者没有原生
     /// sheet（别的平台）时当场按 [`Pending::answer_without_ui`] 回答。
     fn ask(&mut self, pending: Pending, spec: DialogSpec) {
         #[cfg(target_os = "macos")]
@@ -2675,9 +2685,9 @@ impl Session {
     }
 
     /// 后台线程和原生回调经 [`MainSender`] 发来的一条消息。
-    fn main_message(&mut self, event: UserEvent) {
+    fn main_message(&mut self, event: MainMsg) {
         match event {
-            UserEvent::Wakeup(tab) => {
+            MainMsg::Wakeup(tab) => {
                 if let Some(pane) = self.panes.get(&tab) {
                     pane.wakeup.reset();
                 }
@@ -2690,8 +2700,8 @@ impl Session {
                     self.redraw();
                 }
             }
-            UserEvent::CoreEvents(tab, events) => self.handle_core_events(tab, events),
-            UserEvent::ChildExit(tab, status) => {
+            MainMsg::CoreEvents(tab, events) => self.handle_core_events(tab, events),
+            MainMsg::ChildExit(tab, status) => {
                 if let Some(pane) = self.panes.get_mut(&tab) {
                     info!("pane {} exited: {status:?}", pane.pane_id);
                     pane.exited = Some(status);
@@ -2699,7 +2709,7 @@ impl Session {
                 }
                 self.redraw();
             }
-            UserEvent::Command(id, repeat) => {
+            MainMsg::Command(id, repeat) => {
                 // 菜单的快捷键在自动重复时也会触发，和键盘路径用同一条规则过滤。菜单项变灰
                 // 时 AppKit 不会回调，这里再按 Session 自己的状态查一次：菜单的快照可能晚一轮。
                 if let Dispatch::Run(action) = commands::dispatch_menu(id, repeat, self) {
@@ -2707,21 +2717,21 @@ impl Session {
                 }
             }
             // 字形、图片就绪会唤醒，GPU 设备丢失也会：先查一下是不是后者。
-            UserEvent::RenderWake => {
+            MainMsg::RenderWake => {
                 self.check_gpu();
                 self.redraw();
             }
-            UserEvent::AgentReport(report) => self.handle_agent_report(report),
+            MainMsg::AgentReport(report) => self.handle_agent_report(report),
             // 原始 hook 事件的解析和状态融合是 kelp-agents 的事，接进来之前只记日志。
-            UserEvent::AgentEvent(event) => self.handle_agent_event(event),
-            UserEvent::AgentProbe((tab, detected, session)) => {
+            MainMsg::AgentEvent(event) => self.handle_agent_event(event),
+            MainMsg::AgentProbe((tab, detected, session)) => {
                 if let Some(pane) = self.panes.get_mut(&tab) {
                     pane.agent.on_detected(detected, session, Instant::now());
                     self.agent_changed(tab);
                 }
             }
             #[cfg(target_os = "macos")]
-            UserEvent::DialogResult { id, answer } => {
+            MainMsg::DialogResult { id, answer } => {
                 let Some(w) = &mut self.window else { return };
                 let (answered, effects) = w.sheets.resolve(id, answer);
                 push_sheet(&mut self.effects, effects);
@@ -2730,25 +2740,25 @@ impl Session {
                 }
             }
             #[cfg(target_os = "macos")]
-            UserEvent::SheetEnded(id) => {
+            MainMsg::SheetEnded(id) => {
                 if let Some(w) = &mut self.window {
                     let effects = w.sheets.ended(id);
                     push_sheet(&mut self.effects, effects);
                 }
             }
             #[cfg(not(target_os = "macos"))]
-            UserEvent::DialogResult { .. } | UserEvent::SheetEnded(_) => {}
-            UserEvent::ContextCommand(id) => self.context_command(id),
-            UserEvent::SessionList(reply, reveal) => {
+            MainMsg::DialogResult { .. } | MainMsg::SheetEnded(_) => {}
+            MainMsg::ContextCommand(id) => self.context_command(id),
+            MainMsg::SessionList(reply, reveal) => {
                 let _ = reply.send(self.session_list(reveal));
             }
-            UserEvent::ConfigChanged => self.reload_debounce.poke(Instant::now()),
-            UserEvent::SettingsFailed(reason) => self.settings_failed(&reason),
-            UserEvent::ConfigProblems(generation, report) => {
+            MainMsg::ConfigChanged => self.reload_debounce.poke(Instant::now()),
+            MainMsg::SettingsFailed(reason) => self.settings_failed(&reason),
+            MainMsg::ConfigProblems(generation, report) => {
                 self.finish_problems(generation, report);
             }
-            UserEvent::SettingsEvent(json) => self.settings_event(&json),
-            UserEvent::TerminateRequested => self.quit_asking(true),
+            MainMsg::SettingsEvent(json) => self.settings_event(&json),
+            MainMsg::TerminateRequested => self.quit_asking(true),
         }
     }
 }
@@ -2758,7 +2768,7 @@ impl Session {
 /// 要画一帧时（[`Session::take_frame_wanted`]）请求重画。
 impl Session {
     /// 回主线程的队列的投递端：前端的原生回调（sheet 收起、菜单、终止请求）经它回来。
-    pub fn main_tx(&self) -> MainSender<UserEvent> {
+    pub fn main_tx(&self) -> MainSender<MainMsg> {
         self.main_tx.clone()
     }
 
@@ -2792,13 +2802,17 @@ impl Session {
         self.active_pane().map(|p| p.core().clone())
     }
 
-    /// 前端建好了窗口（还没显示）：先按配置和系统明暗选主题，再建渲染器，这样第一帧就是对的
-    /// 颜色（kelp-shell.md §8.4）。窗口外观和背景色排成效果，前端要在显示窗口之前派发。显示
-    /// 之后前端推一次标题栏几何（[`Session::set_titlebar`]），那时才定下第一个网格。
-    pub fn attach_window(
+    /// 前端建好了窗口（还没显示）：先按配置和系统明暗选主题，再在 `target` 上建渲染器，这样第一帧
+    /// 就是对的颜色（kelp-shell.md §8.4）。窗口外观和背景色排成效果，前端要在显示窗口之前派发。
+    /// 显示之后前端推一次标题栏几何（[`Session::set_titlebar`]），那时才定下第一个网格。
+    ///
+    /// # Safety
+    ///
+    /// `target` 里的窗口和视图要一直有效，直到 Session 被 drop（渲染器的 surface 指着它们）。
+    pub unsafe fn attach_window(
         &mut self,
         id: WindowId,
-        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        target: SurfaceTargetUnsafe,
         size: (u32, u32),
         scale: f64,
     ) -> anyhow::Result<()> {
@@ -2808,16 +2822,19 @@ impl Session {
         render.theme = resolved.theme;
 
         let main_tx = self.main_tx.clone();
-        let renderer = Renderer::new(
-            GpuContext::new()?,
-            target,
-            size,
-            scale,
-            render,
-            Arc::new(move || {
-                main_tx.send(UserEvent::RenderWake);
-            }),
-        )?;
+        // SAFETY: 调用方保证 target 活得比 Session 久。
+        let renderer = unsafe {
+            Renderer::new_unsafe(
+                GpuContext::new()?,
+                target,
+                size,
+                scale,
+                render,
+                Arc::new(move || {
+                    main_tx.send(MainMsg::RenderWake);
+                }),
+            )
+        }?;
         self.effects
             .push(Effect::SetBackground(background_rgb(renderer.theme())));
         let titlebar = TitlebarMetrics::default();
@@ -2865,7 +2882,7 @@ impl Session {
         self.watch_config();
         let main_tx = self.main_tx.clone();
         self.prober = probe::Prober::spawn(move |result| {
-            main_tx.send(UserEvent::AgentProbe(result));
+            main_tx.send(MainMsg::AgentProbe(result));
         });
         #[cfg(unix)]
         if !measuring {
@@ -2904,6 +2921,11 @@ impl Session {
             debug!("ignoring a call for {win:?}, not an open window");
         }
         ours
+    }
+
+    /// 系统设置的双击间隔。
+    pub fn set_double_click_interval(&mut self, interval: Duration) {
+        self.double_click = interval;
     }
 
     /// 修饰键变了。
@@ -3061,18 +3083,21 @@ impl Session {
         }
     }
 
-    /// 鼠标按键。`button` 为 None 是内核不认识的键（只用来打断 tab 上的双击）。
+    /// 鼠标按键。`button` 为 None 是内核不认识的键（只用来打断 tab 上的双击）。`click_count` 是
+    /// 网格上左键按下的连击次数（Swift 外壳给 `NSEvent.clickCount`）；None 时 Session 按格子和
+    /// [`Session::set_double_click_interval`] 自己数（winit 前端）。tab 上的双击总是自己数。
     pub fn mouse_button(
         &mut self,
         win: WindowId,
         button: Option<kelp_core::MouseButton>,
         pressed: bool,
+        click_count: Option<u8>,
     ) {
         if !self.is_window(win) {
             return;
         }
         match (button, pressed) {
-            (Some(kelp_core::MouseButton::Left), true) => self.click(),
+            (Some(kelp_core::MouseButton::Left), true) => self.click(click_count),
             (Some(kelp_core::MouseButton::Left), false) => {
                 self.release_click();
                 self.grid_release(kelp_core::MouseButton::Left);
@@ -3084,7 +3109,7 @@ impl Session {
                 }
                 if let Some(button) = button {
                     if pressed {
-                        self.grid_press(button);
+                        self.grid_press(button, click_count);
                     } else {
                         self.grid_release(button);
                     }
@@ -5128,10 +5153,11 @@ mod tests {
                 config: Config::default(),
                 problems: Vec::new(),
             },
+            "0.0.0",
         );
         let tab = TabList::default().open();
         // 同一批消息里：程序用 OSC 52 写剪贴板，紧跟着用户按 ⌘V。写要在这一批里就生效。
-        app.main_message(UserEvent::CoreEvents(
+        app.main_message(MainMsg::CoreEvents(
             tab,
             vec![TermEvent::ClipboardStore {
                 kind: ClipboardKind::Clipboard,

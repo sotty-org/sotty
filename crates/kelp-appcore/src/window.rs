@@ -1,5 +1,8 @@
 //! 窗口：编号，和前端推送进来的标题栏几何（`docs/design/macos-shell.md` §3.1、§2.3）。
 
+/// 前端交给 [`crate::session::Session::attach_window`] 的绘制目标（NSView 或 CAMetalLayer）。
+pub use wgpu::SurfaceTargetUnsafe;
+
 /// 窗口的编号，由前端分配，在进程里不重复。Session 的方法都带它，多窗口时不用改签名。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WindowId(pub u64);

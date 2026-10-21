@@ -12,7 +12,7 @@ use std::time::Instant;
 use kelp_appcore::dialog::{self, Answer, SheetSpec};
 use kelp_appcore::host::{CursorShape, Effect, EffectQueue, Host};
 use kelp_appcore::main_queue::{MainSender, Waker};
-use kelp_appcore::window::{TitlebarMetrics, WindowId};
+use kelp_appcore::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
 use kelp_core::Appearance;
 use log::{debug, info, warn};
 use winit::application::ApplicationHandler;
@@ -25,14 +25,14 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes};
 
 use kelp_render::Preedit;
 
-#[cfg(target_os = "macos")]
-use crate::commands::{self, CommandState};
-use crate::config;
-use crate::context_menu;
 use crate::keymap;
 #[cfg(target_os = "macos")]
-use crate::pane::SharedCore;
-use crate::session::{Session, UserEvent};
+use kelp_appcore::commands::{self, CommandState};
+use kelp_appcore::config;
+use kelp_appcore::context_menu;
+#[cfg(target_os = "macos")]
+use kelp_appcore::pane::SharedCore;
+use kelp_appcore::session::{MainMsg, Session};
 
 /// [`MainQueue`] 的 winit 实现：叫醒事件循环，`user_event` 里取走消息。EventLoopProxy 不是
 /// Sync，放在锁里。
@@ -62,7 +62,7 @@ struct FrontWindow {
 impl FrontWindow {
     /// 执行 [`Sheets`] 交出来的一件事（经 [`Effect::Sheet`] 派发）。sheet 收起时的回调只经
     /// `main_tx` 投递，不同步调回来。
-    fn sheet_effect(&mut self, main_tx: &MainSender<UserEvent>, effect: dialog::Effect) {
+    fn sheet_effect(&mut self, main_tx: &MainSender<MainMsg>, effect: dialog::Effect) {
         {
             match effect {
                 dialog::Effect::Show { id, sheet } => self.show_sheet(main_tx, id, sheet),
@@ -74,7 +74,7 @@ impl FrontWindow {
                     }
                     // 不等完成回调：自己回报收起（[`dialog::Effect::Dismiss`] 的约定），回调万一不来
                     // 队列也不会卡住。回调来了就是重复的那条，id 已经过期，什么也不做。
-                    main_tx.send(UserEvent::DialogResult {
+                    main_tx.send(MainMsg::DialogResult {
                         id,
                         answer: Answer::Cancel,
                     });
@@ -86,7 +86,7 @@ impl FrontWindow {
 
     /// 挂上一个 sheet。挂不上（view 不在窗口里）时 kelp_platform 当场调回调，结果照样经
     /// 队列回来，[`Sheets`] 接着显示下一个。
-    fn show_sheet(&mut self, main_tx: &MainSender<UserEvent>, id: u64, sheet: SheetSpec) {
+    fn show_sheet(&mut self, main_tx: &MainSender<MainMsg>, id: u64, sheet: SheetSpec) {
         let ns_view = match self.window.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::AppKit(handle)) => Some(handle.ns_view),
             _ => None,
@@ -107,11 +107,11 @@ impl FrontWindow {
         };
         let Some(ns_view) = ns_view else {
             main_tx.send(match sheet {
-                SheetSpec::Dialog(_) => UserEvent::DialogResult {
+                SheetSpec::Dialog(_) => MainMsg::DialogResult {
                     id,
                     answer: Answer::Cancel,
                 },
-                SheetSpec::Notice(_) => UserEvent::SheetEnded(id),
+                SheetSpec::Notice(_) => MainMsg::SheetEnded(id),
             });
             return;
         };
@@ -130,7 +130,7 @@ impl FrontWindow {
                             move |text| {
                                 forget_sheet(&slot, id);
                                 let answer = text.map_or(Answer::Cancel, Answer::Text);
-                                main_tx.send(UserEvent::DialogResult { id, answer });
+                                main_tx.send(MainMsg::DialogResult { id, answer });
                             },
                         ),
                         None => kelp_platform::confirm_sheet(
@@ -142,7 +142,7 @@ impl FrontWindow {
                             move |yes| {
                                 forget_sheet(&slot, id);
                                 let answer = if yes { Answer::Confirm } else { Answer::Cancel };
-                                main_tx.send(UserEvent::DialogResult { id, answer });
+                                main_tx.send(MainMsg::DialogResult { id, answer });
                             },
                         ),
                     }
@@ -153,7 +153,7 @@ impl FrontWindow {
                 // SAFETY: 同上。
                 unsafe {
                     kelp_platform::notice(ns_view, &n.title, &n.body, move || {
-                        main_tx.send(UserEvent::SheetEnded(id));
+                        main_tx.send(MainMsg::SheetEnded(id));
                     })
                 };
             }
@@ -284,7 +284,7 @@ impl App {
             // 失败时赶得上下面的启动提示。
             let main_tx = self.session.main_tx();
             if let Err(err) = kelp_platform::handle_terminate_requests(move || {
-                main_tx.send(UserEvent::TerminateRequested);
+                main_tx.send(MainMsg::TerminateRequested);
             }) {
                 let problem =
                     format!("quitting from the Dock or at logout will not ask first: {err}");
@@ -297,12 +297,17 @@ impl App {
 
         let id = WindowId(1);
         let size = window.inner_size();
-        self.session.attach_window(
-            id,
-            window.clone(),
-            (size.width, size.height),
-            window.scale_factor(),
-        )?;
+        // SAFETY: window 放在 FrontWindow 里，App 的字段按声明顺序 drop，session（渲染器的
+        // surface）先于 window。
+        unsafe {
+            let target = SurfaceTargetUnsafe::from_window(&*window)?;
+            self.session.attach_window(
+                id,
+                target,
+                (size.width, size.height),
+                window.scale_factor(),
+            )?;
+        }
         self.window = Some(FrontWindow {
             id,
             window,
@@ -345,7 +350,7 @@ impl App {
 
     /// Settings…（⌘,）：打开设置窗口（kelp-settings-ui，SwiftUI）。Import 页的状态和逻辑在
     /// [`crate::settings::ImportPage`]，由窗口的回调持有，每次打开都重新探测。只有 "Open settings file"
-    /// 经 [`UserEvent::SettingsEvent`] 回到 [`Self::settings_event`]。不是 macOS 时直接打开配置文件。
+    /// 经 [`MainMsg::SettingsEvent`] 回到 [`Self::settings_event`]。不是 macOS 时直接打开配置文件。
     /// 属于前端：派发 [`Effect::OpenSettingsWindow`] 时调。
     fn open_settings_window(&mut self) {
         let main_tx = self.session.main_tx();
@@ -358,11 +363,11 @@ impl App {
                     kelp_settings_ui::update(&page.view().to_string())
                 }
                 crate::settings::Effect::OpenSettingsFile => {
-                    main_tx.send(UserEvent::SettingsEvent(event.to_owned()));
+                    main_tx.send(MainMsg::SettingsEvent(event.to_owned()));
                 }
                 crate::settings::Effect::Ignore => warn!(
                     "unknown settings window event: {}",
-                    crate::sanitize::clean(event, 200)
+                    kelp_appcore::sanitize::clean(event, 200)
                 ),
             }
         });
@@ -489,7 +494,7 @@ impl App {
             Effect::OpenTextEditor(path) => {
                 let main_tx = self.session.main_tx();
                 let opened = open_in_text_editor(&path, move |reason| {
-                    main_tx.send(UserEvent::SettingsFailed(reason));
+                    main_tx.send(MainMsg::SettingsFailed(reason));
                 });
                 if let Err(err) = opened {
                     warn!("could not open {}: {err}", path.display());
@@ -520,7 +525,7 @@ impl App {
                             &items,
                             at,
                             move |id| {
-                                main_tx.send(UserEvent::ContextCommand(id));
+                                main_tx.send(MainMsg::ContextCommand(id));
                             },
                             move |id| {
                                 context_menu::item(id)
@@ -561,6 +566,8 @@ impl App {
             self.session
                 .set_system_appearance(to_appearance(Some(theme)));
         }
+        self.session
+            .set_double_click_interval(crate::mouse_input::multi_click());
         if let Err(err) = self.create_window(event_loop) {
             log::error!("failed to create window: {err:#}");
             event_loop.exit();
@@ -590,7 +597,7 @@ impl App {
                             commands::Elsewhere::Ignore => return,
                         }
                     }
-                    main_tx.send(UserEvent::Command(id, repeat));
+                    main_tx.send(MainMsg::Command(id, repeat));
                 },
                 move |id| {
                     let elsewhere = view.is_some_and(kelp_platform::key_window_is_elsewhere);
@@ -636,6 +643,8 @@ impl App {
                     self.ime_suppressed = false;
                 }
                 self.session.key(id, keymap::input(&event, &self.modifiers));
+                #[cfg(all(feature = "keylat", target_os = "macos"))]
+                crate::keylat::record();
             }
             WindowEvent::Ime(ime) => self.handle_ime(id, ime),
             WindowEvent::CursorMoved { position, .. } => {
@@ -645,10 +654,13 @@ impl App {
             WindowEvent::MouseWheel { delta, .. } => self
                 .session
                 .scroll_wheel(id, crate::mouse_input::scroll_delta(delta)),
-            WindowEvent::MouseInput { state, button, .. } => {
-                self.session
-                    .mouse_button(id, core_button(button), state == ElementState::Pressed)
-            }
+            // winit 不给连击次数（最后的 None）：Session 按格子自己数。
+            WindowEvent::MouseInput { state, button, .. } => self.session.mouse_button(
+                id,
+                core_button(button),
+                state == ElementState::Pressed,
+                None,
+            ),
             WindowEvent::Resized(size) => {
                 // 进出全屏也会来一次 Resized，红绿灯的让位跟着重读。
                 self.push_titlebar();
@@ -735,6 +747,8 @@ impl ApplicationHandler<()> for App {
         }
         #[cfg(target_os = "macos")]
         self.session.set_app_active(kelp_platform::app_is_active());
+        self.session
+            .set_double_click_interval(crate::mouse_input::multi_click());
         let wake = self.session.tick(Instant::now());
         #[cfg(target_os = "macos")]
         self.sync_menu_state();

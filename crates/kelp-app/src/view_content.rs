@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use crate::view_text::ViewText;
+use kelp_appcore::view_text::ViewText;
 
 pub struct Content(pub Rc<ViewText>);
 
