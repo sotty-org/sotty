@@ -20,6 +20,7 @@ pub mod fake_core;
 pub mod frame;
 pub mod gpu_loss;
 pub mod ipc;
+pub mod mouse;
 pub mod probe;
 pub mod reload;
 pub mod sanitize;
