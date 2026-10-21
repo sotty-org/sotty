@@ -220,6 +220,14 @@ const LIMITS: &[(&str, Limits)] = &[
             step: 0.05,
         },
     ),
+    (
+        "window.unfocused_split_opacity",
+        Limits::Number {
+            min: split_chrome::MIN_UNFOCUSED_OPACITY,
+            max: split_chrome::MAX_UNFOCUSED_OPACITY,
+            step: 0.05,
+        },
+    ),
 ];
 
 /// `key` 写成 `节.键`，比如 `font.size`。没有限制的键（包括不认识的键）是 `None`。
@@ -580,17 +588,20 @@ fn parse_full(
         }
     }
     if let Some(opacity) = window.number("unfocused_split_opacity", p) {
-        let min = split_chrome::MIN_UNFOCUSED_OPACITY;
+        let (min, max) = (
+            split_chrome::MIN_UNFOCUSED_OPACITY,
+            split_chrome::MAX_UNFOCUSED_OPACITY,
+        );
         if !opacity.is_finite() {
             p.bad(
                 "window",
                 "unfocused_split_opacity",
                 "window.unfocused_split_opacity is not a number".to_owned(),
             );
-        } else if !(min..=1.0).contains(&opacity) {
-            let clamped = opacity.clamp(min, 1.0);
+        } else if !(min..=max).contains(&opacity) {
+            let clamped = opacity.clamp(min, max);
             p.problems.push(format!(
-                "window.unfocused_split_opacity {opacity} is outside {min}–1; using {clamped}"
+                "window.unfocused_split_opacity {opacity} is outside {min}–{max}; using {clamped}"
             ));
             config.window.unfocused_split_opacity = clamped;
         } else {

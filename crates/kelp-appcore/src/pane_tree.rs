@@ -712,14 +712,14 @@ impl PaneTree {
     }
 
     /// 拖分隔线：pos 是鼠标沿分隔线法线方向的位置（逻辑像素），分隔线的中心跟着它走，
-    /// 同样受 min 限制
-    pub fn drag(&mut self, divider: DividerId, pos: f32, p: &LayoutParams) {
+    /// 同样受 min 限制。返回分隔线挪没挪
+    pub fn drag(&mut self, divider: DividerId, pos: f32, p: &LayoutParams) -> bool {
         let m = Metrics::new(p);
         let Some((axis, rect)) = self.split_rect(divider, &m) else {
-            return;
+            return false;
         };
         let target = (pos * p.scale - rect.start(axis) - m.div / 2.0).round();
-        self.move_divider(divider, |_| target, p);
+        self.move_divider(divider, |_| target, p)
     }
 
     /// 把 split 的 a 改成 `f(现在 a 的长度)`（物理像素），夹在两边的最小长度之间。变了返回 true
@@ -1151,9 +1151,12 @@ mod tests {
         let d = layout(&t, &p).dividers[0].id;
         t.drag(d, 0.0, &p);
         assert_eq!(rect(&t, &p, a).w, 90.0);
-        t.drag(d, 300.0, &p);
+        assert!(t.drag(d, 300.0, &p));
         // 分隔线的中心跟着鼠标：a 宽 299.5，线在 299.5–300.5
         assert_eq!(rect(&t, &p, a).w, 299.5);
+        assert!(!t.drag(d, 300.0, &p), "already there");
+        assert!(t.drag(d, 0.0, &p));
+        assert!(!t.drag(d, -50.0, &p), "pinned at the minimum");
     }
 
     #[test]

@@ -174,8 +174,28 @@
   - Ghostty 用的是同一种转义，有一样的问题。shell 里都是对的，只影响 Claude Code 认图片。
 - fish 不支持 `$'…'`：路径里有控制字符时，粘贴出去的文本在 fish 里会报解析错误，不会执行，算安全失败。【待验证】见 §11 第 8 步。
 - 【已解决】接线的第一版里超过 64 MiB 的图片没有提示（平台层当作没有内容）。现在平台层返回 `PngError::TooLarge`，Session 提示 "Image is too large to paste"，和 §6 一致；Swift 侧的 C 接口照这个返回（`macos-shell.md` §3.6）。
-- 【待测】存图在主线程上同步写文件（`PasteStore::save_png`）。【推断】截图一般几 MB，毫秒级；64 MiB 上限时要多久没量过，等安静窗口和别的性能数字一起量，太慢再挪到后台线程。
-- 【待测】剪贴板里只有 TIFF 时，转 PNG 也在主线程上（kelp-platform 的 `clipboard_read_png`）。§5 实测 3024×1964 要 41–68 ms；按像素数放行的上限是原始 RGBA 256 MiB（约 6700 万像素，是它的 11 倍）。【推断】按像素线性外推是 0.5–0.8 s，内容难压缩时更慢，复查员估计可能到秒级。和存图的耗时一起在安静窗口量（接近上限的合成 TIFF），超过 100 ms 就和存图一起挪到后台线程。同一份剪贴板第二次 ⌘V 不再读图、不再转换（`PasteStore::saved_for`）。
+- 【已测，要改】存图和 TIFF 转 PNG 现在都在主线程上同步做（`PasteStore::save_png`、kelp-platform 的 `clipboard_read_png`）。安静窗口里量了，TIFF 转换远超 100 ms，两样要一起挪到后台线程（方案见下）。同一份剪贴板第二次 ⌘V 不再读图、不再转换（`PasteStore::saved_for`）。
+  - 【实测】Apple M5，macOS 27.0.1，2026-10-21，release 构建。开跑前 loadavg 约 3.5 / 8.4 / 10.3。用的是两个 ignored 测试：kelp-appcore `bench_save_png_at_the_limit`、kelp-platform `bench_tiff_to_png_near_the_limit`，跑法写在测试的注释里。
+  - 存图：写 64 MiB 的随机字节，5 次耗时 11.5–20.7 ms。
+  - TIFF 转 PNG：用私有的 pasteboard，量 `read_png` 的全程，包括取数据、解 TIFF、编 PNG、拷进 Rust。TIFF 是手写的不压缩 RGBA。8000×8000 是 TIFF 字节上限（256 MiB）以内最接近像素上限的方图：不压缩的 8192² 连同文件头会超过字节上限，转换之前就被拒掉。每种跑 3 次，进程内存峰值 1.75 GB。
+
+    | 内容 | 尺寸 | 结果 | 耗时 |
+    |---|---|---|---|
+    | 噪声 | 3024×1964 | PNG 20.7 MB | 376–389 ms |
+    | 噪声 | 8000×8000 | TooLarge（转出 222 MB） | 4.02–4.11 s |
+    | 每个分量只取 0 或 255 的噪声 | 8000×8000 | TooLarge（转出 68.8 MB） | 1.81–1.83 s |
+    | 渐变 | 8000×8000 | PNG 2.8 MB | 286–288 ms |
+
+  - 耗时主要看图好不好压缩，不只看像素数。同样是 3024×1964，§5 的合成截图（浅色底加文字）是 41–68 ms，噪声是 380 ms。原先按像素线性外推的 0.5–0.8 s 偏低。
+  - 原先推断"两级噪声"转出来能在 64 MiB 以内，实测不对：转出 68.8 MB，也报 TooLarge。
+  - 最坏的情况：难压缩的大图让主线程卡 4 s，最后只是提示 "Image is too large to paste"。转出来多大要转完才知道。
+  - 【待做】方案（kelp-f6 定，可推翻；排在分屏 3.5 合进 main 之后）：
+    - `read_png` 和 `save_png` 一起放到后台线程，做完发消息回主线程，把路径粘贴进去。`clipboard_read_png` 改成异步。
+    - 结果按 pane id 送回发起粘贴的那个 pane；送到时 pane 已经关了就丢掉，不另做取消；tab 切走了照样粘贴进原来的 pane。
+    - 等待期间再按 ⌘V，按 change_count 去重；剪贴板换了内容就开新的一次。
+    - 太大照旧提示，只是变成转换完才提示。
+    - 等待超过约 300 ms 时要不要给"正在处理"的提示，实现时再定。
+    - 像素上限不降。
 
 ## 来源
 
