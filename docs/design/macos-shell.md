@@ -728,6 +728,7 @@ scripts/macos-dev.sh [debug|release] [--run]
     - 网格里 ⌘点击一个 `ssh://` 之类要先问的链接：弹 "Open this link?" sheet，Cancel 不打开；
     - 粘贴多行文字的 sheet 开着时，用菜单 Window 切到第 2 个 tab（或 ⌘2）：sheet 收起，没粘到任何 tab 里；
     - 任何确认 sheet 开着时（比如 ⌘W 的），按 ⌘V、点菜单 Edit → Paste：都不起作用，sheet 不变，终端里没有粘进东西；改名 sheet 的输入框里按 ⌘V 照样粘进输入框；
+    - 窗口最小化到 Dock 时触发确认替换（比如 `sleep` 在跑时按 ⌘W，sheet 出来前马上 ⌘M 最小化，再在 Dock 上右键 Quit；或者最小化后经 Window 菜单发 ⌘W 再 ⌘Q），然后还原窗口：只应该看到新的确认。【推断】（afb）旧 alert 还没挂上时，Rust 自己投的取消会让新确认先挂上，旧的随后才出现；点旧的不会执行，只是看着奇怪。实机真这样再改；
     - 配置文件里写一个不认识的键，保存三次（每次换个不同的错误）：最多先显示一个提示，收起后只再显示一个最新的，不会排出一串。【未验证】`Sheet::dismiss` 用 `endSheet:returnCode:` 收起 NSAlert 的 sheet 时完成回调照常调用（上面几条会看出来：收起后下一个 sheet 能出来）。
 - 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；第 7 步补 Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）。
 - kelp-platform 依赖 kelp-appcore（第 3 步）：菜单 spec 类型（`kelp_appcore::spec`）挪进 appcore 以后，kelp-platform 经这条依赖拿到，并照旧从自己的根导出。代价是单独编 kelp-platform 时要带上 appcore 的整棵依赖树（wgpu 等）。第 6 阶段 kelp-platform 的 AppKit 部分删掉时，这条依赖一起去掉。`tests/deps.rs` 把 kelp-platform 列为禁用包，appcore 不能反过来依赖它。
