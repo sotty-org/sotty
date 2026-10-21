@@ -2773,11 +2773,15 @@ impl Session {
         self.apply_mouse(&outs, point, pixel);
     }
 
+    /// 网格上松开鼠标键。打开了 `[selection] copy_on_select` 时，松开的是拖选区（包括双击、三击、
+    /// Shift 点击扩展，程序开着鼠标上报时按住 Shift 拖的）就复制，走 ⌘C 那条路；没有选区时什么
+    /// 也不做。拖的途中不复制。
     fn grid_release(&mut self, button: kelp_core::MouseButton) {
         if self.scrollbar.drag.take().is_some() {
             self.redraw();
             return;
         }
+        let selected = button == kelp_core::MouseButton::Left && self.mouse.selecting();
         let outs = self.mouse.release(button);
         self.autoscroll_at = None;
         // 先 CursorLeft 再松开时没有指针位置：报在最后按下或移动到的格子上。
@@ -2787,6 +2791,9 @@ impl Session {
         };
         if let Some((point, pixel)) = at {
             self.apply_mouse(&outs, point, pixel);
+        }
+        if selected && self.config.selection.copy_on_select {
+            self.copy_selection();
         }
     }
 
@@ -6092,6 +6099,10 @@ mod tests {
         pane: PaneId,
         selection: Arc<std::sync::Mutex<Option<String>>>,
         calls: Arc<std::sync::Mutex<Vec<crate::fake_core::Call>>>,
+        /// 内核报的模式（鼠标上报之类），测试里设。
+        modes: Arc<std::sync::Mutex<kelp_core::Modes>>,
+        /// 快照里的选区，画下一帧时进快照。
+        span: Arc<std::sync::Mutex<Option<kelp_core::SelectionSpan>>>,
     }
 
     #[cfg(unix)]
@@ -6152,6 +6163,8 @@ mod tests {
         let core = crate::fake_core::FakeCore::default();
         let selection = core.selection.clone();
         let calls = core.calls.clone();
+        let modes = core.modes.clone();
+        let span = core.span.clone();
         let gate = WakeupGate::default();
         let pane_id = app.panes.alloc();
         let listener = ProxyListener {
@@ -6176,6 +6189,8 @@ mod tests {
             pane: pane_id,
             selection,
             calls,
+            modes,
+            span,
         };
         (pane, fake)
     }
@@ -7121,6 +7136,91 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn click_at(app: &mut Session, at: (f32, f32)) {
         clicks_at(app, at, None);
+    }
+
+    /// 选中即复制：拖选、双击、Shift 点击扩展、程序开着鼠标上报时按住 Shift 拖，松开时复制，内容
+    /// 和 ⌘C 一样；单击（不拖）、上报给程序的拖动、设置关着时都不碰剪贴板。拖的途中不复制。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn copy_on_select_copies_when_a_selection_is_released() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.selection.copy_on_select = true;
+        let mut h = offscreen_at(app, (800, 500), 1.0);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        *fake.selection.lock().unwrap() = Some("picked".into());
+        let grid = h.app.window.as_ref().unwrap().chrome.grid;
+        let (x, y) = (grid.x + 20.0, grid.y + grid.h / 2.0);
+        let left = Some(kelp_core::MouseButton::Left);
+        let writes = |clip: &Rc<std::cell::RefCell<FakeClipboard>>| clip.borrow().change_count;
+        let drag = |app: &mut Session, mods: kelp_core::Modifiers| {
+            app.set_modifiers(mods);
+            app.pointer_moved(WIN, (f64::from(x), f64::from(y)));
+            app.mouse_button(WIN, left, true, Some(1));
+            app.pointer_moved(WIN, (f64::from(x + 80.0), f64::from(y)));
+        };
+
+        // 拖选：拖的途中不复制，松开时复制一次。
+        drag(&mut h.app, kelp_core::Modifiers::empty());
+        assert_eq!(writes(&clip), 0, "nothing is copied while dragging");
+        // 拖的途中按一下中键：选区还没松开，不复制。
+        let middle = Some(kelp_core::MouseButton::Middle);
+        h.app.mouse_button(WIN, middle, true, None);
+        h.app.mouse_button(WIN, middle, false, None);
+        assert_eq!(writes(&clip), 0, "middle click mid-drag");
+        h.app.mouse_button(WIN, left, false, Some(1));
+        assert_eq!(writes(&clip), 1);
+        assert_eq!(clip.borrow().text.as_deref(), Some("picked"));
+
+        // 单击不拖：没开始选区，不复制（假内核的选区文字还在，复制了就会数到）。
+        clicks_at(&mut h.app, (x, y), Some(1));
+        assert_eq!(writes(&clip), 1);
+
+        // 双击、三击选词、选行：按下就开始了，松开时复制。
+        h.app.set_modifiers(kelp_core::Modifiers::empty());
+        for count in [2, 3] {
+            clicks_at(&mut h.app, (x, y), Some(count));
+            assert_eq!(writes(&clip), i64::from(count), "clicks={count}");
+        }
+
+        // Shift 点击扩展已有的选区。扩不扩看快照里有没有选区，先画一帧把它放进快照。
+        *fake.span.lock().unwrap() = Some(kelp_core::SelectionSpan {
+            start: kelp_core::ViewPoint { col: 0, row: 0 },
+            end: kelp_core::ViewPoint { col: 4, row: 0 },
+            rectangular: false,
+        });
+        h.app.render();
+        h.app.set_modifiers(kelp_core::Modifiers::SHIFT);
+        clicks_at(&mut h.app, (x + 40.0, y), Some(1));
+        assert_eq!(writes(&clip), 4);
+        // 后面按住 Shift 拖的那一步要走拖选，不走扩展。
+        *fake.span.lock().unwrap() = None;
+        h.app.render();
+
+        // 松开时没有选区（文字为空）：不碰剪贴板。
+        *fake.selection.lock().unwrap() = None;
+        drag(&mut h.app, kelp_core::Modifiers::empty());
+        h.app.mouse_button(WIN, left, false, Some(1));
+        assert_eq!(writes(&clip), 4);
+        *fake.selection.lock().unwrap() = Some("picked".into());
+
+        // 程序开着鼠标上报：拖动归程序，不复制；按住 Shift 拖出来的选区照样复制。
+        fake.modes.lock().unwrap().mouse = kelp_core::MouseTracking::Drag;
+        drag(&mut h.app, kelp_core::Modifiers::empty());
+        h.app.mouse_button(WIN, left, false, Some(1));
+        assert_eq!(writes(&clip), 4);
+        drag(&mut h.app, kelp_core::Modifiers::SHIFT);
+        h.app.mouse_button(WIN, left, false, Some(1));
+        assert_eq!(writes(&clip), 5);
+        fake.modes.lock().unwrap().mouse = kelp_core::MouseTracking::Off;
+
+        // 设置关着：⌘C 照常，松开不复制。
+        h.app.config.selection.copy_on_select = false;
+        drag(&mut h.app, kelp_core::Modifiers::empty());
+        h.app.mouse_button(WIN, left, false, Some(1));
+        assert_eq!(writes(&clip), 5);
+        h.app.perform(Action::Copy);
+        assert_eq!(writes(&clip), 6);
     }
 
     /// 同 [`click_at`]，前端给了连击次数。

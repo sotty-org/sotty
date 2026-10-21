@@ -206,6 +206,11 @@ mod macos {
         );
         kelp_settings_ui::perform_for_test("search", "⌘C");
         assert_eq!(ui()["results"], serde_json::json!(["controls/Edit/Copy"]));
+        kelp_settings_ui::perform_for_test("search", "copy on");
+        assert_eq!(
+            ui()["results"],
+            serde_json::json!(["controls/Selection/Copy on Select"])
+        );
         kelp_settings_ui::perform_for_test("search", "IMPORT");
         assert_eq!(ui()["results"].as_array().unwrap()[0], "import");
         kelp_settings_ui::perform_for_test("search", "no such setting");

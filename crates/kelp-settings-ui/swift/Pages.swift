@@ -88,24 +88,23 @@ struct FormPage: View {
     @ObservedObject var model: SettingsModel
     var page: Page
 
-    /// Controls 页只读，和配置文件无关，不跟着灰掉。
-    private var disabled: Bool { model.state.problem != nil && page.id != "controls" }
+    /// 配置文件读不了时，能改的项（带 `key` 的）灰掉。快捷键、说明、"Open Settings File" 和配置
+    /// 文件的内容无关，不灰。
+    private func disabled(_ item: Item) -> Bool { model.state.problem != nil && item.key != nil }
 
     var body: some View {
         ScrollViewReader { proxy in
             Form {
                 Section {
-                    if page.id != "controls" {
-                        if let problem = model.state.problem {
-                            Label(problem, systemImage: "exclamationmark.triangle")
-                                .foregroundStyle(.red)
-                                .textSelection(.enabled)
-                        }
-                        if let notice = model.state.notice {
-                            Label(notice, systemImage: "exclamationmark.circle")
-                                .foregroundStyle(.red)
-                                .textSelection(.enabled)
-                        }
+                    if let problem = model.state.problem {
+                        Label(problem, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                    }
+                    if let notice = model.state.notice {
+                        Label(notice, systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
                     }
                 } header: {
                     Text(page.title).font(.title2.bold()).foregroundStyle(.primary)
@@ -115,12 +114,12 @@ struct FormPage: View {
                         ForEach(section.items, id: \.title) { item in
                             let id = rowID(page, section, item)
                             ItemRow(model: model, item: item)
+                                .disabled(disabled(item))
                                 .id(id)
                                 .listRowBackground(
                                     model.highlight == id ? Color.accentColor.opacity(0.18) : nil)
                         }
                     }
-                    .disabled(disabled)
                 }
             }
             .formStyle(.grouped)
