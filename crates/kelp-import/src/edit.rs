@@ -1126,6 +1126,16 @@ mod tests {
         );
     }
 
+    // `[theme]` 本身是第一节：文件开头的注释在它的表头前面，跟着键走，仍在最前面。
+    #[test]
+    fn a_first_section_replaced_by_a_value_keeps_the_file_header_on_top() {
+        let base = "# my notes\n\n[theme]\nlight = \"A\"\ndark = \"B\"\n\n[font]\nsize = 1\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "# my notes\n\ntheme = \"X\"\n\n[font]\nsize = 1\n"
+        );
+    }
+
     #[test]
     fn a_new_root_value_goes_below_the_file_header_comment() {
         let base = "# my notes\n\n[font]\nsize = 1\n";
