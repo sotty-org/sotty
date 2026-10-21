@@ -14,113 +14,111 @@
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--page-bg); color: var(--page-text);
   font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif; }
-main { max-width: 1400px; margin: 0 auto; padding: 24px 16px 48px; }
+main { max-width: 1520px; margin: 0 auto; padding: 24px 16px 48px; }
 h1 { font-size: 22px; margin: 0 0 6px; }
 h2 { font-size: 16px; margin: 28px 0 8px; }
-p.note, ul.note { color: var(--page-dim); margin: 4px 0; }
+p.note { color: var(--page-dim); margin: 4px 0; }
 .bar { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; margin: 14px 0; }
 .bar label { display: inline-flex; gap: 6px; align-items: center; }
-.windows { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 600px), 1fr)); gap: 24px; align-items: start; }
-.anno { background: var(--note-bg); border: 1px solid var(--note-border); border-radius: 6px; padding: 2px 6px;
-  font-size: 11.5px; color: var(--page-text); }
+.windows { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 700px), 1fr)); gap: 24px; align-items: start; }
+.anno { background: var(--note-bg); border: 1px solid var(--note-border); border-radius: 6px; padding: 1px 6px;
+  font-size: 11px; color: var(--page-text); font-weight: 400; }
 pre.log { background: #0f0f12; color: #cfe3cf; border-radius: 8px; padding: 10px 12px; min-height: 120px; max-height: 220px;
   overflow: auto; font: 12px/1.45 ui-monospace, Menlo, monospace; margin: 0; white-space: pre-wrap; word-break: break-all; }
 
-/* ---- 窗口：两套外观，近似 macOS 14 的系统设置风格 ---- */
-.win { --bg: #ececec; --toolbar: #f6f6f6; --group: #ffffff; --group-border: rgba(0,0,0,.07); --text: #1d1d1f;
-  --dim: #6e6e73; --sep: rgba(0,0,0,.09); --accent: #007aff; --sel: rgba(0,0,0,.07); --field: #ffffff;
-  --field-border: rgba(0,0,0,.16); --seg: rgba(0,0,0,.06); --seg-on: #ffffff; --red: #d70015; --track: rgba(0,0,0,.12);
-  border-radius: 12px; overflow: hidden; background: var(--bg); color: var(--text);
-  box-shadow: 0 0 0 .5px rgba(0,0,0,.25), 0 12px 32px rgba(0,0,0,.18); font-size: 13px; line-height: 1.35; }
-.win.dark { --bg: #1e1e1e; --toolbar: #2a2a2a; --group: #2b2b2d; --group-border: rgba(255,255,255,.06); --text: #f2f2f5;
-  --dim: #98989f; --sep: rgba(255,255,255,.09); --accent: #0a84ff; --sel: rgba(255,255,255,.1); --field: #1e1e1e;
-  --field-border: rgba(255,255,255,.16); --seg: rgba(255,255,255,.08); --seg-on: #5b5b60; --red: #ff6961; --track: rgba(255,255,255,.18);
+/* ---- 窗口：近似 macOS 14 的系统设置（NavigationSplitView + Form .grouped） ---- */
+.win { --bg: #f2f2f4; --side: rgba(232,232,236,.82); --group: #ffffff; --group-border: rgba(0,0,0,.06); --text: #1d1d1f;
+  --dim: #6e6e73; --sep: rgba(0,0,0,.09); --accent: #007aff; --sel: rgba(0,0,0,.1); --field: #ffffff;
+  --field-border: rgba(0,0,0,.16); --red: #d70015; --track: rgba(0,0,0,.12); --hl: rgba(0,122,255,.16);
+  display: grid; grid-template-columns: 210px 1fr; height: 600px; border-radius: 12px; overflow: hidden;
+  background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.35;
+  box-shadow: 0 0 0 .5px rgba(0,0,0,.25), 0 12px 32px rgba(0,0,0,.18); }
+.win.dark { --bg: #1e1e20; --side: rgba(44,44,48,.82); --group: #2a2a2d; --group-border: rgba(255,255,255,.05); --text: #f2f2f5;
+  --dim: #98989f; --sep: rgba(255,255,255,.08); --accent: #0a84ff; --sel: rgba(255,255,255,.12); --field: #3a3a3d;
+  --field-border: rgba(255,255,255,.12); --red: #ff6961; --track: rgba(255,255,255,.18); --hl: rgba(10,132,255,.28);
   box-shadow: 0 0 0 .5px rgba(255,255,255,.18), 0 12px 32px rgba(0,0,0,.5); }
-.titlebar { background: var(--toolbar); border-bottom: 1px solid var(--sep); padding: 8px 12px 6px; position: relative; }
-.lights { position: absolute; left: 12px; top: 10px; display: flex; gap: 8px; }
+/* 侧栏：半透明（vibrancy），红绿灯在侧栏里 */
+.side { background: var(--side); backdrop-filter: blur(20px); border-right: 1px solid var(--sep); padding: 12px 10px;
+  display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.lights { display: flex; gap: 8px; padding: 2px 4px 6px; }
 .lights i { width: 12px; height: 12px; border-radius: 50%; display: block; background: #ff5f57; }
 .lights i:nth-child(2) { background: #febc2e; } .lights i:nth-child(3) { background: #28c840; }
-.wtitle { text-align: center; font-weight: 600; font-size: 13px; height: 18px; }
-.tabs { display: flex; justify-content: center; gap: 4px; margin-top: 6px; }
-.tab { all: unset; cursor: default; width: 76px; padding: 4px 0 3px; border-radius: 7px; display: grid; justify-items: center; gap: 2px;
-  color: var(--dim); font-size: 11px; }
-.tab svg { width: 22px; height: 22px; }
-.tab.on { background: var(--sel); color: var(--accent); }
-.tab.on span { color: var(--text); }
-.tab:focus-visible { outline: 2px solid var(--accent); }
-.body { padding: 16px 20px 20px; height: 560px; overflow: auto; }
-.group-title { font-weight: 600; font-size: 13px; margin: 14px 4px 6px; }
-.group-title:first-child { margin-top: 0; }
+.search { position: relative; }
+.search input { width: 100%; font: inherit; color: var(--text); background: var(--sel); border: 0; border-radius: 7px;
+  padding: 4px 8px 4px 26px; outline: none; }
+.search input:focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 45%, transparent); }
+.search svg { position: absolute; left: 8px; top: 6px; width: 13px; height: 13px; color: var(--dim); }
+.nav { list-style: none; margin: 0; padding: 0; overflow: auto; }
+.nav li { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 7px; cursor: default; }
+.nav li svg { width: 17px; height: 17px; flex: none; color: var(--accent); }
+.nav li.on { background: var(--sel); }
+.nav .hit { flex-direction: column; align-items: flex-start; gap: 0; }
+.nav .hit small { color: var(--dim); font-size: 11px; }
+.nav .none { color: var(--dim); }
+.content { overflow: auto; padding: 18px 22px 24px; min-height: 0; }
+.ptitle { font-size: 20px; font-weight: 700; margin: 2px 0 14px; }
+.stitle { font-weight: 600; font-size: 12.5px; margin: 16px 4px 6px; }
 .group { background: var(--group); border: 1px solid var(--group-border); border-radius: 9px; }
-.row { display: flex; align-items: center; gap: 12px; padding: 8px 12px; min-height: 36px; }
+.row { display: flex; align-items: center; gap: 12px; padding: 8px 12px; min-height: 38px; transition: background .6s; }
 .row + .row { border-top: 1px solid var(--sep); }
 .row .label { flex: 1; min-width: 0; }
 .row .label small { display: block; color: var(--dim); font-size: 11.5px; margin-top: 1px; }
-.row.disabled { opacity: .45; pointer-events: none; }
+.row.disabled > :not(.label) { opacity: .45; pointer-events: none; }
+.row.flash { background: var(--hl); }
+.ro { color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .caption { color: var(--dim); font-size: 11.5px; margin: 6px 6px 0; }
-.seg { display: inline-flex; background: var(--seg); border-radius: 7px; padding: 2px; }
-.seg button { all: unset; padding: 2px 12px; border-radius: 5px; font-size: 12px; cursor: default; }
-.seg button.on { background: var(--seg-on); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 1px 2px rgba(0,0,0,.12); }
 .switch { all: unset; width: 32px; height: 19px; border-radius: 10px; background: var(--track); position: relative; cursor: default; flex: none; }
 .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 15px; height: 15px; border-radius: 50%; background: #fff;
   box-shadow: 0 1px 2px rgba(0,0,0,.3); transition: left .12s; }
 .switch.on { background: var(--accent); } .switch.on::after { left: 15px; }
-select, input[type=text], input[type=search], input[type=number] { font: inherit; color: var(--text); background: var(--field);
-  border: 1px solid var(--field-border); border-radius: 6px; padding: 3px 6px; }
-select { padding-right: 4px; }
-input[type=range] { width: 160px; accent-color: var(--accent); }
-.val { width: 52px; text-align: right; color: var(--dim); font-variant-numeric: tabular-nums; }
-.btn { all: unset; cursor: default; padding: 3px 10px; border-radius: 6px; background: var(--field); border: 1px solid var(--field-border);
-  font-size: 12.5px; }
+select, input[type=number] { font: inherit; color: var(--text); background: var(--field);
+  border: 1px solid var(--field-border); border-radius: 6px; padding: 2px 6px; }
+input[type=range] { width: 150px; accent-color: var(--accent); }
+.val { width: 46px; text-align: right; color: var(--dim); font-variant-numeric: tabular-nums; }
+.btn { all: unset; cursor: default; padding: 2px 10px; border-radius: 6px; background: var(--field); border: 1px solid var(--field-border);
+  font-size: 12.5px; white-space: nowrap; }
 .btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
-.btn[disabled] { opacity: .45; }
 .stepper { display: inline-flex; align-items: center; gap: 6px; }
 .stepper input { width: 52px; text-align: right; }
 .swatch { display: inline-flex; border-radius: 4px; overflow: hidden; border: 1px solid var(--field-border); height: 18px; }
-.swatch b { width: 9px; display: block; }
-.swatch .bgfg { width: 26px; display: grid; place-items: center; font: 600 10px ui-monospace, Menlo, monospace; }
-.preview { font: 13px/1.4 ui-monospace, Menlo, monospace; padding: 10px 12px; border-radius: 8px; margin-top: 8px; white-space: pre; overflow: hidden; }
-.chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 4px 1px 8px; border-radius: 5px; background: var(--seg); margin: 2px 4px 2px 0; }
+.swatch b { width: 8px; display: block; }
+.swatch .bgfg { width: 24px; display: grid; place-items: center; font: 600 10px ui-monospace, Menlo, monospace; }
+.preview { font: 13px/1.4 ui-monospace, Menlo, monospace; padding: 10px 12px; border-radius: 9px; margin-top: 10px; white-space: pre; overflow: hidden; }
+.chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 4px 1px 8px; border-radius: 5px; background: var(--sel); margin: 2px 4px 2px 0; }
 .chip button { all: unset; width: 16px; text-align: center; color: var(--dim); cursor: default; }
 .banner { background: color-mix(in srgb, var(--red) 12%, var(--group)); border: 1px solid color-mix(in srgb, var(--red) 35%, transparent);
   border-radius: 9px; padding: 10px 12px; margin-bottom: 12px; display: flex; gap: 10px; align-items: flex-start; }
 .banner p { margin: 0; flex: 1; } .banner small { color: var(--dim); display: block; margin-top: 2px; }
-.keys { width: 100%; border-collapse: collapse; }
-.keys td { padding: 6px 12px; border-top: 1px solid var(--sep); }
-.keys tr:first-child td { border-top: 0; }
-.keys td:last-child { text-align: right; font-variant-numeric: tabular-nums; color: var(--dim); white-space: nowrap; }
+.blocked { opacity: .45; pointer-events: none; }
 kbd { font: inherit; }
-.src { display: flex; align-items: center; gap: 10px; }
-.src .radio { width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid var(--field-border); flex: none; }
-.src.on .radio { border: 4px solid var(--accent); }
-.src .path { color: var(--dim); font-size: 11.5px; }
-.src.off { opacity: .45; }
-.list { margin: 0; padding: 0 0 0 16px; }
-.list li { margin: 2px 0; }
+.radio { width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid var(--field-border); flex: none; }
+.radio.on { border: 4px solid var(--accent); }
+.off { opacity: .45; }
+.list { margin: 0; padding: 0 0 0 16px; } .list li { margin: 2px 0; }
 .foot { display: flex; justify-content: space-between; margin-top: 14px; }
-.badge { margin-left: 6px; }
 </style>
 </head>
 <body>
 <main>
-  <h1>设置窗口：分页原型</h1>
-  <p class="note">四页：General、Appearance、Controls、Import。页签是 macOS 设置窗口的工具栏样式（图标在上、名字在下，窗口标题跟着当前页）。左右两个窗口是同一份状态的浅色和深色，改一边另一边跟着变。黄色小框是给我们看的注释，真实界面里没有。控件只放现有的 config 键（<code>config.rs</code> 的 KNOWN）和分屏要新增的 <code>window.unfocused_split_opacity</code>、<code>window.unfocused_split_fill</code>。</p>
+  <h1>设置窗口：分页原型（第 2 版）</h1>
+  <p class="note">照 macOS 系统设置的样子：左边半透明侧栏（红绿灯在里面、顶上搜索框、页面列表），右边大标题加分组卡片。左右两个窗口是同一份状态的浅色和深色，改一边另一边跟着变。黄色小框是给我们看的注释，真实界面里没有。</p>
+  <p class="note">搜索：在侧栏的搜索框里输入，按设置项的标签、说明和关键词过滤，结果列在侧栏里；点一下（或回车选第一个）跳到那一页并高亮那一行。试试 "sidebar"、"size"、"split"、"dim"。</p>
   <div class="bar">
     <label><input type="checkbox" id="opt-error"> 模拟 config.toml 有语法错误</label>
     <label><input type="checkbox" id="opt-anno" checked> 显示注释</label>
   </div>
   <div class="windows">
-    <div><div class="win" id="w-light"></div></div>
-    <div><div class="win dark" id="w-dark"></div></div>
+    <div class="win" id="w-light"></div>
+    <div class="win dark" id="w-dark"></div>
   </div>
   <h2>Swift 发给 Rust 的 action（演示接口）</h2>
-  <p class="note">滑块松手才发一次，拖动中不发（不然每一格都要写一次文件、触发一次热重载）。数字框回车或失焦时发。切页签是 Swift 自己的状态，不发给 Rust。</p>
+  <p class="note">滑块松手才发一次，拖动中不发（不然每一格都要写一次文件、触发一次热重载）。数字框回车或失焦时发。切页、搜索都是 Swift 自己的状态，不发给 Rust。</p>
   <pre class="log" id="log"></pre>
 </main>
 <script>
 const THEMES = [["Catppuccin Frappé","dark","#303446","#c6d0f5",["#e78284","#a6d189","#e5c890","#8caaee","#f4b8e4","#81c8be"]],["Catppuccin Latte","light","#eff1f5","#4c4f69",["#d20f39","#40a02b","#df8e1d","#1e66f5","#ea76cb","#179299"]],["Catppuccin Macchiato","dark","#24273a","#cad3f5",["#ed8796","#a6da95","#eed49f","#8aadf4","#f5bde6","#8bd5ca"]],["Catppuccin Mocha","dark","#1e1e2e","#cdd6f4",["#f38ba8","#a6e3a1","#f9e2af","#89b4fa","#f5c2e7","#94e2d5"]],["Dracula","dark","#282a36","#f8f8f2",["#ff5555","#50fa7b","#f1fa8c","#bd93f9","#ff79c6","#8be9fd"]],["Everforest Dark","dark","#2d353b","#d3c6aa",["#e67e80","#a7c080","#dbbc7f","#7fbbb3","#d699b6","#83c092"]],["Everforest Light","light","#fdf6e3","#5c6a72",["#f85552","#8da101","#dfa000","#3a94c5","#df69ba","#35a77c"]],["Gruvbox Dark","dark","#282828","#ebdbb2",["#cc241d","#98971a","#d79921","#458588","#b16286","#689d6a"]],["Gruvbox Light","light","#fbf1c7","#3c3836",["#cc241d","#98971a","#d79921","#458588","#b16286","#689d6a"]],["Kanagawa Wave","dark","#1f1f28","#dcd7ba",["#c34043","#76946a","#c0a36e","#7e9cd8","#957fb8","#6a9589"]],["Kelp Dark","dark","#000000","#e5e5e5",["#cd0000","#00cd00","#cdcd00","#4466ff","#cd00cd","#00cdcd"]],["Kelp Light","light","#ffffff","#1f2328",["#b31d28","#1a7f37","#8a6a00","#0969da","#8250df","#1b7c83"]],["Nord","dark","#2e3440","#d8dee9",["#bf616a","#a3be8c","#ebcb8b","#81a1c1","#b48ead","#88c0d0"]],["One Dark","dark","#282c34","#abb2bf",["#e06c75","#98c379","#e5c07b","#61afef","#c678dd","#56b6c2"]],["Rosé Pine Dawn","light","#faf4ed","#575279",["#b4637a","#286983","#ea9d34","#56949f","#907aa9","#d7827e"]],["Rosé Pine Moon","dark","#232136","#e0def4",["#eb6f92","#3e8fb0","#f6c177","#9ccfd8","#c4a7e7","#ea9a97"]],["Rosé Pine","dark","#191724","#e0def4",["#eb6f92","#31748f","#f6c177","#9ccfd8","#c4a7e7","#ebbcba"]],["Solarized Dark","dark","#002b36","#839496",["#dc322f","#859900","#b58900","#268bd2","#d33682","#2aa198"]],["Solarized Light","light","#fdf6e3","#657b83",["#dc322f","#859900","#b58900","#268bd2","#d33682","#2aa198"]]];
-const FONTS = ["Menlo", "Monaco", "SF Mono", "JetBrains Mono", "Fira Code", "Iosevka", "Source Code Pro"];
-// 现有命令表（commands.rs 的 COMMANDS），按菜单分组；⌃⌘S 随侧栏第 2 批加入
+const FONTS = ["Menlo", "Monaco", "SF Mono", "JetBrains Mono", "Fira Code", "Iosevka", "Maple Mono NF CN", "Source Code Pro"];
+// 命令表（commands.rs 的 COMMANDS），按菜单分组。第三项是还没进命令表的：sidebar = 侧栏第 2 批，splits = 分屏第 3 阶段
 const KEYS = [
   ["Kelp", [["Settings…", "⌘,"], ["Reload configuration", "⇧⌘,"], ["Quit", "⌘Q"]]],
   ["Shell", [["New tab", "⌘T"], ["Close tab", "⌘W"], ["Split right", "⌘D", "splits"], ["Split down", "⇧⌘D", "splits"],
@@ -133,30 +131,32 @@ const KEYS = [
     ["Select previous split", "⌘[", "splits"], ["Select next split", "⌘]", "splits"], ["Select split in direction", "⌥⌘← → ↑ ↓", "splits"],
     ["Move divider", "⌃⌘← → ↑ ↓", "splits"], ["Equalize splits", "⌃⌘=", "splits"], ["Zoom split", "⇧⌘↩", "splits"]]],
 ];
+// SF Symbols 风格的单色图标（注释里是对应的 SF Symbol 名字）
 const ICONS = {
-  general: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M5.5 18.5l1.8-1.8M16.7 7.3l1.8-1.8"/><circle cx="12" cy="12" r="6.6"/></svg>`,
-  appearance: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor"/></svg>`,
-  controls: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.8" y="6" width="18.4" height="12" rx="2"/><path d="M6.5 9.5h1M10 9.5h1M13.5 9.5h1M17 9.5h.5M6.5 12.5h1M10 12.5h1M13.5 12.5h1M17 12.5h.5M8 15.3h8"/></svg>`,
-  import: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3.5v11M7.5 10.5 12 15l4.5-4.5"/><path d="M4.5 14.5v3.5a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3.5"/></svg>`,
+  general: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M5.5 18.5l1.8-1.8M16.7 7.3l1.8-1.8"/><circle cx="12" cy="12" r="6.6"/></svg>`, // gearshape
+  appearance: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor"/></svg>`, // circle.lefthalf.filled
+  font: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 19 8.5 5 14 19M5.2 14h6.6"/><path d="M20.5 19v-5.2a2.8 2.8 0 0 0-5.3-1.2M20.5 16.2c-2.6 0-5.4.2-5.4 1.6 0 .9.8 1.4 1.8 1.4 2 0 3.6-1.4 3.6-3"/></svg>`, // textformat
+  controls: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.8" y="6" width="18.4" height="12" rx="2"/><path d="M6.5 9.5h1M10 9.5h1M13.5 9.5h1M17 9.5h.5M6.5 12.5h1M10 12.5h1M13.5 12.5h1M17 12.5h.5M8 15.3h8"/></svg>`, // keyboard
+  import: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3.5v11M7.5 10.5 12 15l4.5-4.5"/><path d="M4.5 14.5v3.5a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3.5"/></svg>`, // square.and.arrow.down
 };
-const PAGES = [["general", "General"], ["appearance", "Appearance"], ["controls", "Controls"], ["import", "Import"]];
+const PAGES = [["general", "General"], ["appearance", "Appearance"], ["font", "Font"], ["controls", "Controls"], ["import", "Import"]];
+const SEARCH_ICON = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.6"/><path d="m10.5 10.5 3.5 3.5"/></svg>`;
 
 const st = {
-  page: "general",
-  tab_position: "left", sidebar_width: 220, integration: true,
+  page: "general", query: "", flash: null,
+  tab_position: "left", integration: true,
   follow: true, theme: "Kelp Dark", light: "Kelp Light", dark: "Kelp Dark",
   family: "Menlo", size: 13, cell_height: 1.0, fallback: ["Apple Color Emoji"],
   contrast: 1.1, bold_bright: false, blink: true, split_dim: 30, split_fill: "black", split_custom: "#1b2a4a",
-  filter: "", source: 1, error: false, anno: true,
+  source: 1, error: false, anno: true,
 };
 const log = [];
 function send(obj) { log.unshift(JSON.stringify(obj)); document.getElementById("log").textContent = log.slice(0, 40).join("\n"); }
 function set(key, value, field) { st[field] = value; send({ action: "set", key, value }); draw(); }
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const anno = (t) => st.anno ? `<span class="anno badge">${t}</span>` : "";
+const anno = (t) => st.anno ? ` <span class="anno">${t}</span>` : "";
 const sw = (on, field, key) => `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on}" data-toggle="${field}" data-key="${key}"></button>`;
-const row = (label, control, cls = "") => `<div class="row ${cls}"><div class="label">${label}</div>${control}</div>`;
 const dimText = (v) => v === 0 ? "Off" : `${v}%`;
 const themeOf = (n) => THEMES.find((t) => t[0] === n) || THEMES[0];
 function swatch(name) {
@@ -168,122 +168,154 @@ function themeSelect(field, key, filter) {
   return `<span style="display:inline-flex;gap:8px;align-items:center">${swatch(st[field])}<select data-select="${field}" data-key="${key}">${opts}</select></span>`;
 }
 
-function general() {
-  const top = st.tab_position === "top";
-  return `
-  <div class="group-title">Tabs</div>
-  <div class="group">
-    ${row("Tab position", `<span class="seg" data-seg="tab_position" data-key="window.tab_position">${["top", "left", "right"].map((v) =>
-      `<button data-v="${v}" class="${st.tab_position === v ? "on" : ""}">${v[0].toUpperCase() + v.slice(1)}</button>`).join("")}</span>`)}
-    ${row(`Sidebar width<small>You can also drag the edge of the sidebar.</small>`,
-      `<input type="range" min="160" max="400" step="1" value="${st.sidebar_width}" data-range="sidebar_width" data-key="window.sidebar_width"><span class="val">${st.sidebar_width} pt</span>`,
-      top ? "disabled" : "")}
-  </div>
-  ${st.anno ? `<p class="caption">${anno("拖侧栏边缘写的是状态文件（kelp-shell.md §4.2），不是这一项；这里改的是 config 里的默认宽度，按已定的规则会同时覆盖状态文件")}</p>` : ""}
-  <div class="group-title">Shell</div>
-  <div class="group">
-    ${row(`Shell integration<small>Lets zsh report its directory, prompts and commands to Kelp. Applies to new tabs.</small>`, sw(st.integration, "integration", "shell.integration"))}
-  </div>
-  <div class="group-title">Settings file</div>
-  <div class="group">
-    ${row(`~/.config/kelp/config.toml<small>Changes made here are saved to this file. Its comments and layout are kept.</small>`,
-      `<button class="btn" data-act="open_settings_file">Open settings file</button>`)}
-  </div>`;
-}
+// ---- 设置项：页、节、标签、说明、控件、搜索用的关键词。渲染和搜索用同一份 ----
+// 便捷优先：能就地改的，说明里写出就地改的方法（"Also: …"）；只能就地改的（侧栏宽度）不放控件
+const ROWS = [
+  { id: "tab_position", page: "general", section: "Tabs", label: "Tab position",
+    desc: "Also: right-click the tab bar.", words: "tabs top left right sidebar vertical",
+    control: () => `<select data-select="tab_position" data-key="window.tab_position">${["top", "left", "right"].map((v) =>
+      `<option value="${v}"${st.tab_position === v ? " selected" : ""}>${v[0].toUpperCase() + v.slice(1)}</option>`).join("")}</select>` },
+  { id: "sidebar_hint", page: "general", section: "Tabs", label: "Sidebar",
+    desc: "Drag the edge of the sidebar to resize it. Press ⌃⌘S to hide or show it.", words: "sidebar width resize collapse hide",
+    when: () => st.tab_position !== "top",
+    note: "不是设置项，只是说明，没有控件：宽度和折叠存状态文件，不进 config.toml。拖动和 ⌃⌘S 要等侧栏第 2 批接线",
+    control: () => "" },
+  { id: "integration", page: "general", section: "Shell", label: "Shell integration",
+    desc: "Lets zsh report its directory, prompts and commands to Kelp. Applies to new tabs.", words: "zsh osc prompt directory cwd",
+    control: () => sw(st.integration, "integration", "shell.integration") },
+  { id: "settings_file", page: "general", section: "Settings file", label: "~/.config/kelp/config.toml",
+    desc: "Changes made here are saved to this file. Its comments and layout are kept.", words: "config toml file edit open",
+    control: () => `<button class="btn" data-act="open_settings_file">Open settings file</button>` },
 
-function appearance() {
-  const t = themeOf(st.follow ? st.dark : st.theme);
-  const sample = `~/src/kelp $ cargo test\n   Compiling kelp-appcore v0.1.0\n    Finished \`test\` profile in 4.21s\ntest result: ok. 372 passed; 0 failed`;
-  return `
-  <div class="group-title">Theme</div>
-  <div class="group">
-    ${row("Match system appearance", sw(st.follow, "follow", "theme"))}
-    ${st.follow
-      ? row("Light theme", themeSelect("light", "theme.light", "light")) + row("Dark theme", themeSelect("dark", "theme.dark", "dark"))
-      : row("Theme", themeSelect("theme", "theme", ""))}
-  </div>
-  <p class="caption">Themes in ~/.config/kelp/themes are listed too. ${anno("列表由 Rust 给（themes.rs 的自带主题 + 用户目录），带色块；按外观过滤只是原型的选择，可以不过滤")}</p>
-  <div class="group-title">Font</div>
-  <div class="group">
-    ${row("Font", `<select data-select="family" data-key="font.family">${FONTS.map((f) => `<option${f === st.family ? " selected" : ""}>${f}</option>`).join("")}</select>`)}
-    ${row("Size", `<span class="stepper"><input type="number" min="4" max="200" step="1" value="${st.size}" data-num="size" data-key="font.size"> pt</span>`)}
-    ${row(`Line height<small>A multiple of the font's own line height.</small>`,
-      `<input type="range" min="0.8" max="2" step="0.05" value="${st.cell_height}" data-range="cell_height" data-key="font.cell_height"><span class="val">${Number(st.cell_height).toFixed(2)}×</span>`)}
-    ${row(`Fallback fonts<small>Tried in order for characters the main font lacks.</small>`,
-      `<span>${st.fallback.map((f, i) => `<span class="chip">${esc(f)}<button data-rmfont="${i}" aria-label="Remove ${esc(f)}">×</button></span>`).join("")}<button class="btn" data-act="add_font">Add…</button></span>`)}
-  </div>
-  <div class="preview" style="background:${t[2]};color:${t[3]};font-family:'${st.family}',ui-monospace,Menlo,monospace;font-size:${st.size}px;line-height:${1.25 * st.cell_height}">${esc(sample)}</div>
-  ${st.anno ? `<p class="caption">${anno("字体列表由 Swift 用 NSFontManager 取等宽字体，不经 Rust；预览用当前主题的前景和背景色")}</p>` : ""}
-  <div class="group-title">Text</div>
-  <div class="group">
-    ${row(`Minimum contrast<small>Raises text contrast against its background. 1 turns it off.</small>`,
-      `<input type="range" min="1" max="21" step="0.1" value="${st.contrast}" data-range="contrast" data-key="text.minimum_contrast"><span class="val">${Number(st.contrast).toFixed(1)}</span>`)}
-    ${row("Show bold text in bright colors", sw(st.bold_bright, "bold_bright", "text.bold_is_bright"))}
-  </div>
-  <div class="group-title">Cursor</div>
-  <div class="group">${row("Blink cursor", sw(st.blink, "blink", "cursor.blink"))}</div>
-  <div class="group-title">Splits</div>
-  <div class="group">
-    ${row(`Dim unfocused splits<small>How much darker splits without focus are drawn. Off draws a border around the focused split instead.</small>`,
-      `<input type="range" min="0" max="85" step="5" value="${st.split_dim}" data-range="split_dim" data-key="window.unfocused_split_opacity"><span class="val">${dimText(st.split_dim)}</span>`)}
-    ${row("Dim color", `<span style="display:inline-flex;gap:8px;align-items:center">${st.split_fill === "custom" ? `<input type="color" value="${st.split_custom}" data-color>` : ""}<select data-select="split_fill" data-key="window.unfocused_split_fill">${[["black", "Black"], ["background", "Theme background"], ["custom", "Custom…"]].map(([v, n]) =>
-      `<option value="${v}"${v === st.split_fill ? " selected" : ""}>${n}</option>`).join("")}</select></span>`, st.split_dim === 0 ? "disabled" : "")}
-  </div>
-  ${st.anno ? `<p class="caption">${anno("滑块显示变暗程度 = 1 − unfocused_split_opacity（0–85%，默认 30%，即 opacity 0.7），写回时换算成 opacity；0 写 1.0。颜色写 \"#000000\"、\"background\" 或 \"#rrggbb\"。都是分屏第 3 阶段新增的键")}</p>` : ""}</div>`;
-}
+  { id: "follow", page: "appearance", section: "Theme", label: "Match system appearance", words: "theme light dark auto system",
+    control: () => sw(st.follow, "follow", "theme") },
+  { id: "light", page: "appearance", section: "Theme", label: "Light theme", words: "theme color scheme palette",
+    when: () => st.follow, control: () => themeSelect("light", "theme.light", "light") },
+  { id: "dark", page: "appearance", section: "Theme", label: "Dark theme", words: "theme color scheme palette",
+    when: () => st.follow, control: () => themeSelect("dark", "theme.dark", "dark") },
+  { id: "theme", page: "appearance", section: "Theme", label: "Theme", words: "theme color scheme palette",
+    when: () => !st.follow, control: () => themeSelect("theme", "theme", "") },
+  { id: "blink", page: "appearance", section: "Cursor", label: "Blink cursor", words: "cursor caret blink",
+    control: () => sw(st.blink, "blink", "cursor.blink") },
+  { id: "split_dim", page: "appearance", section: "Splits", label: "Dim unfocused splits",
+    desc: "Off draws a border around the focused split instead.", words: "split pane dim inactive opacity focus",
+    control: () => `<input type="range" min="0" max="85" step="5" value="${st.split_dim}" data-range="split_dim" data-key="window.unfocused_split_opacity"><span class="val">${dimText(st.split_dim)}</span>` },
+  { id: "split_fill", page: "appearance", section: "Splits", label: "Dim color", words: "split pane dim color fill",
+    disabled: () => st.split_dim === 0,
+    control: () => `<span style="display:inline-flex;gap:8px;align-items:center">${st.split_fill === "custom" ? `<input type="color" value="${st.split_custom}" data-color>` : ""}<select data-select="split_fill" data-key="window.unfocused_split_fill">${[["black", "Black"], ["background", "Theme background"], ["custom", "Custom…"]].map(([v, n]) =>
+      `<option value="${v}"${v === st.split_fill ? " selected" : ""}>${n}</option>`).join("")}</select></span>` },
 
-function controls() {
-  const f = st.filter.trim().toLowerCase();
-  const groups = KEYS.map(([menu, items]) => {
-    const rows = items.filter(([t]) => !f || t.toLowerCase().includes(f) || menu.toLowerCase().includes(f));
-    if (!rows.length) return "";
-    return `<div class="group-title">${menu}</div><div class="group"><table class="keys">${rows.map(([t, k, up]) =>
-      `<tr><td>${esc(t)}${up ? anno(up === "splits" ? "随分屏第 3 阶段加入" : "随侧栏第 2 批加入") : ""}</td><td><kbd>${esc(k || "—")}</kbd></td></tr>`).join("")}</table></div>`;
+  { id: "family", page: "font", section: "Font", label: "Font", words: "font family typeface monospace",
+    control: () => `<select data-select="family" data-key="font.family">${FONTS.map((f) => `<option${f === st.family ? " selected" : ""}>${f}</option>`).join("")}</select>` },
+  { id: "size", page: "font", section: "Font", label: "Size",
+    desc: "Also: ⌘+ and ⌘− change the size for now. ⌘0 goes back to this size.", words: "font size zoom bigger smaller",
+    control: () => `<span class="stepper"><input type="number" min="4" max="200" step="1" value="${st.size}" data-num="size" data-key="font.size"> pt</span>` },
+  { id: "cell_height", page: "font", section: "Font", label: "Line height", desc: "A multiple of the font's own line height.", words: "line height spacing leading",
+    control: () => `<input type="range" min="0.8" max="2" step="0.05" value="${st.cell_height}" data-range="cell_height" data-key="font.cell_height"><span class="val">${Number(st.cell_height).toFixed(2)}×</span>` },
+  { id: "fallback", page: "font", section: "Font", label: "Fallback fonts", desc: "Tried in order for characters the main font lacks.", words: "fallback cjk chinese emoji nerd symbols",
+    control: () => `<span>${st.fallback.map((f, i) => `<span class="chip">${esc(f)}<button data-rmfont="${i}" aria-label="Remove ${esc(f)}">×</button></span>`).join("")}<button class="btn" data-act="add_font">Add…</button></span>` },
+  { id: "contrast", page: "font", section: "Text", label: "Minimum contrast", desc: "Raises text contrast against its background. 1 turns it off.", words: "contrast readability accessibility",
+    control: () => `<input type="range" min="1" max="21" step="0.1" value="${st.contrast}" data-range="contrast" data-key="text.minimum_contrast"><span class="val">${Number(st.contrast).toFixed(1)}</span>` },
+  { id: "bold_bright", page: "font", section: "Text", label: "Show bold text in bright colors", words: "bold bright colors",
+    control: () => sw(st.bold_bright, "bold_bright", "text.bold_is_bright") },
+];
+// 快捷键也能搜到（搜 "split" 会列出分屏的快捷键）
+KEYS.forEach(([menu, items]) => items.forEach(([t, k, up]) =>
+  ROWS.push({ id: `key:${t}`, page: "controls", section: menu, label: t, words: `${menu} shortcut ${k}`, key: k, upcoming: up })));
+
+const pageName = (id) => PAGES.find((p) => p[0] === id)[1];
+const matches = (r, q) => `${r.label} ${r.desc || ""} ${r.words || ""} ${r.section}`.toLowerCase().includes(q);
+
+function rowHtml(r) {
+  if (r.when && !r.when()) return "";
+  const cls = [r.disabled && r.disabled() ? "disabled" : "", st.flash === r.id ? "flash" : ""].join(" ");
+  const control = r.key !== undefined ? `<kbd class="ro">${esc(r.key || "—")}</kbd>` : r.control();
+  const tag = r.upcoming ? anno(r.upcoming === "splits" ? "随分屏第 3 阶段加入" : "随侧栏第 2 批加入") : "";
+  return `<div class="row ${cls}" data-row="${esc(r.id)}"><div class="label">${esc(r.label)}${tag}${r.desc ? `<small>${esc(r.desc)}</small>` : ""}${r.note ? anno(r.note) : ""}</div>${control}</div>`;
+}
+function sections(page) {
+  const out = [];
+  for (const r of ROWS.filter((r) => r.page === page)) {
+    let s = out.find((s) => s.title === r.section);
+    if (!s) out.push(s = { title: r.section, rows: [] });
+    s.rows.push(r);
+  }
+  return out.map((s) => {
+    const rows = s.rows.map(rowHtml).join("");
+    return rows ? `<div class="stitle">${esc(s.title)}</div><div class="group">${rows}</div>` : "";
   }).join("");
-  return `
-  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:4px">
-    <div class="group-title" style="margin:0">Keyboard shortcuts</div>
-    <input type="search" placeholder="Search" value="${esc(st.filter)}" data-filter style="width:180px">
-  </div>
-  ${groups || `<p class="caption">No matching shortcuts.</p>`}
-  <p class="caption">Shortcuts can't be changed yet. ${anno("只读：列表由 Rust 按命令表生成（标题和 mac 快捷键），以后改快捷键的位置见 kelp-shell.md §10.4")}</p>`;
 }
 
+const EXTRA = {
+  appearance: () => `<p class="caption">Themes in ~/.config/kelp/themes are listed too.${anno("主题列表由 Rust 给（自带主题 + 用户目录），带色块")}</p>`,
+  font: () => {
+    const t = themeOf(st.follow ? st.dark : st.theme);
+    const sample = `~/src/kelp $ cargo test\n   Compiling kelp-appcore v0.1.0\n    Finished \`test\` profile in 4.21s\ntest result: ok. 372 passed; 0 failed`;
+    return `<div class="preview" style="background:${t[2]};color:${t[3]};font-family:'${st.family}',ui-monospace,Menlo,monospace;font-size:${st.size}px;line-height:${1.25 * st.cell_height}">${esc(sample)}</div>
+    ${st.anno ? `<p class="caption">${anno("字体列表由 Swift 用 NSFontManager 取等宽字体，不经 Rust；预览用当前主题的颜色")}</p>` : ""}`;
+  },
+  controls: () => `<p class="caption">Shortcuts can't be changed yet.${anno("只读：列表由 Rust 按命令表生成。找快捷键用侧栏的搜索框，页里不再单放搜索框")}</p>`,
+};
 function importPage() {
   const srcs = [["Otty", "Not found", false], ["Ghostty", "~/.config/ghostty/config", true], ["iTerm2 color preset", "~/Downloads/Tidepool.itermcolors", true]];
   return `
-  <div class="group-title">Import from</div>
-  <div class="group">${srcs.map(([n, p, ok], i) => `<div class="row"><div class="src${st.source === i ? " on" : ""}${ok ? "" : " off"}" data-src="${i}" style="flex:1">
-    <span class="radio"></span><span>${n}<br><span class="path">${esc(p)}</span></span></div>${i === 2 ? `<button class="btn" data-act="choose_file">Choose file…</button>` : ""}</div>`).join("")}</div>
-  <div class="group-title">Will be imported</div>
+  <div class="stitle">Import from</div>
+  <div class="group">${srcs.map(([n, p, ok], i) => `<div class="row${ok ? "" : " off"}" data-src="${i}">
+    <span class="radio${st.source === i ? " on" : ""}"></span><div class="label">${n}<small>${esc(p)}</small></div>${i === 2 ? `<button class="btn" data-act="choose_file">Choose file…</button>` : ""}</div>`).join("")}</div>
+  <div class="stitle">Will be imported</div>
   <div class="group"><div class="row"><ul class="list"><li>font.family: "Menlo" → "JetBrains Mono"</li><li>font.size: 13 → 14</li><li>theme: new theme file "Ghostty Tidepool"</li></ul></div></div>
-  <div class="group-title">Not imported</div>
+  <div class="stitle">Not imported</div>
   <div class="group"><div class="row"><ul class="list"><li>window-padding-x = 8: Kelp has no setting for this</li></ul></div></div>
   <p class="caption">Read from ~/.config/ghostty/config · Files to write: config.toml (backed up first), themes/ghostty-tidepool.toml (new)</p>
   <div class="foot"><button class="btn" data-act="open_settings_file">Open settings file</button><button class="btn primary" data-act="import">Import</button></div>
-  ${st.anno ? `<p class="caption">${anno("现有的 Import 页原样搬进来（settings-window.md §4），只是外面多了页签")}</p>` : ""}`;
+  ${st.anno ? `<p class="caption">${anno("现有的 Import 页原样搬进来（settings-window.md §4），只是换成了卡片样式")}</p>` : ""}`;
+}
+
+function sidebar() {
+  const q = st.query.trim().toLowerCase();
+  let list;
+  if (!q) {
+    list = PAGES.map(([id, name]) => `<li class="${st.page === id ? "on" : ""}" data-page="${id}">${ICONS[id]}<span>${name}</span></li>`).join("");
+  } else {
+    // 搜索：页名对得上的列页，设置项对得上的列"标签 + 所在的页和节"
+    const pages = PAGES.filter(([, name]) => name.toLowerCase().includes(q));
+    const hits = ROWS.filter((r) => matches(r, q)).slice(0, 14);
+    list = pages.map(([id, name]) => `<li data-page="${id}">${ICONS[id]}<span>${name}</span></li>`).join("")
+      + hits.map((r) => `<li class="hit${st.flash === r.id ? " on" : ""}" data-hit="${esc(r.id)}"><span>${esc(r.label)}</span><small>${pageName(r.page)} › ${esc(r.section)}</small></li>`).join("")
+      || `<li class="none">No results</li>`;
+  }
+  return `<div class="lights"><i></i><i></i><i></i></div>
+    <div class="search">${SEARCH_ICON}<input type="search" placeholder="Search" value="${esc(st.query)}" data-query></div>
+    <ul class="nav">${list}</ul>`;
 }
 
 function render(host) {
-  const title = PAGES.find((p) => p[0] === st.page)[1];
-  const err = st.error && st.page !== "controls" && st.page !== "import"
+  const err = st.error && ["general", "appearance", "font"].includes(st.page)
     ? `<div class="banner"><p>config.toml has an error, so these settings can't be changed here.<small>Line 12, column 7: expected "=" after a key.</small></p><button class="btn" data-act="open_settings_file">Open settings file</button></div>` : "";
-  const body = { general, appearance, controls, import: importPage }[st.page]();
-  host.innerHTML = `
-    <div class="titlebar"><div class="lights"><i></i><i></i><i></i></div><div class="wtitle">${title}</div>
-      <div class="tabs" role="tablist">${PAGES.map(([id, name]) =>
-        `<button class="tab${st.page === id ? " on" : ""}" role="tab" aria-selected="${st.page === id}" data-page="${id}">${ICONS[id]}<span>${name}</span></button>`).join("")}</div></div>
-    <div class="body">${err}<div style="${st.error && err ? "opacity:.45;pointer-events:none" : ""}">${body}</div></div>`;
+  const body = st.page === "import" ? importPage() : sections(st.page) + (EXTRA[st.page] ? EXTRA[st.page]() : "");
+  host.innerHTML = `<aside class="side">${sidebar()}</aside>
+    <section class="content"><div class="ptitle">${pageName(st.page)}</div>${err}<div class="${err ? "blocked" : ""}">${body}</div></section>`;
 }
 
 function draw() {
   for (const id of ["w-light", "w-dark"]) render(document.getElementById(id));
 }
 
+let flashTimer;
+function jump(id) {
+  const r = ROWS.find((r) => r.id === id);
+  // 要跳的行当前藏着（比如跟随系统时的 Theme 行），就跳到它那一节
+  st.page = r.page; st.flash = id; draw();
+  for (const el of document.querySelectorAll(`[data-row="${CSS.escape(id)}"]`)) el.scrollIntoView({ block: "center" });
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => { st.flash = null; draw(); }, 1400);
+}
+
 document.addEventListener("click", (e) => {
-  const t = e.target.closest("[data-page],[data-toggle],[data-seg] button,[data-act],[data-rmfont],[data-src]");
+  const t = e.target.closest("[data-page],[data-hit],[data-toggle],[data-act],[data-rmfont],[data-src]");
   if (!t) return;
-  if (t.dataset.page) { st.page = t.dataset.page; draw(); return; }
+  if (t.dataset.page) { st.page = t.dataset.page; st.query = ""; draw(); return; }
+  if (t.dataset.hit) { jump(t.dataset.hit); return; }
   if (t.dataset.toggle) {
     const f = t.dataset.toggle;
     if (f === "follow") {
@@ -293,9 +325,6 @@ document.addEventListener("click", (e) => {
       draw(); return;
     }
     set(t.dataset.key, !st[f], f); return;
-  }
-  if (t.parentElement && t.parentElement.dataset.seg) {
-    const seg = t.parentElement; set(seg.dataset.key, t.dataset.v, seg.dataset.seg); return;
   }
   if (t.dataset.rmfont !== undefined) {
     const next = st.fallback.filter((_, i) => i !== Number(t.dataset.rmfont)); set("font.fallback", next, "fallback"); return;
@@ -308,15 +337,24 @@ document.addEventListener("click", (e) => {
   if (act === "choose_file") { send({ action: "choose_file", path: "/Users/you/Downloads/Tidepool.itermcolors" }); return; }
   send({ action: act });
 });
-// 滑块：拖动中只更新读数，松手（change）才发
 document.addEventListener("input", (e) => {
+  // 滑块：拖动中只更新读数，松手（change）才发
   const r = e.target.closest("[data-range]");
-  if (r) { st[r.dataset.range] = Number(r.value); const v = r.nextElementSibling;
-    v.textContent = r.dataset.range === "sidebar_width" ? `${r.value} pt` : r.dataset.range === "cell_height" ? `${Number(r.value).toFixed(2)}×`
-      : r.dataset.range === "split_dim" ? dimText(Number(r.value)) : Number(r.value).toFixed(1); }
-  const f = e.target.closest("[data-filter]");
-  if (f) { st.filter = f.value; const pos = f.selectionStart; draw();
-    for (const el of document.querySelectorAll("[data-filter]")) if (el.closest(".win") === f.closest(".win")) { el.focus(); el.setSelectionRange(pos, pos); } }
+  if (r) {
+    st[r.dataset.range] = Number(r.value); const v = r.nextElementSibling;
+    v.textContent = r.dataset.range === "cell_height" ? `${Number(r.value).toFixed(2)}×`
+      : r.dataset.range === "split_dim" ? dimText(Number(r.value)) : Number(r.value).toFixed(1);
+  }
+  const q = e.target.closest("[data-query]");
+  if (q) {
+    st.query = q.value; const pos = q.selectionStart; const win = q.closest(".win").id; draw();
+    const el = document.querySelector(`#${win} [data-query]`); el.focus(); el.setSelectionRange(pos, pos);
+  }
+});
+document.addEventListener("keydown", (e) => {
+  // 搜索框里回车：跳到第一个结果
+  const q = e.target.closest("[data-query]");
+  if (q && e.key === "Enter") { const hit = ROWS.find((r) => matches(r, st.query.trim().toLowerCase())); if (hit) jump(hit.id); }
 });
 document.addEventListener("change", (e) => {
   const r = e.target.closest("[data-range]");
@@ -341,9 +379,12 @@ document.addEventListener("change", (e) => {
   if (e.target.id === "opt-error") { st.error = e.target.checked; draw(); }
   if (e.target.id === "opt-anno") { st.anno = e.target.checked; draw(); }
 });
-// 地址里带 #appearance 这类页名时从那一页开始
-if (PAGES.some((p) => p[0] === location.hash.slice(1))) st.page = location.hash.slice(1);
+// 地址里带 #font 这类页名时从那一页开始；#q=split 带上搜索词；#jump=size 直接跳到一行
+const hash = decodeURIComponent(location.hash.slice(1));
+if (PAGES.some((p) => p[0] === hash)) st.page = hash;
+if (hash.startsWith("q=")) st.query = hash.slice(2);
 draw();
+if (hash.startsWith("jump=")) jump(hash.slice(5));
 </script>
 </body>
 </html>

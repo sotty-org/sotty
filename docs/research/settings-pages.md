@@ -28,7 +28,7 @@ kelp-e2，2026-10-21。用户原话（kelp-f6 转述）："然后现在setting�
 ### 1.2 对 Kelp 的启发（都是【推断】）
 
 1. **不做 profile 这一层**。iTerm2、Terminal.app 把字体、配色、光标、shell 放进 Profiles 的子页签，因为它们支持多个 profile。Kelp 只有一份配置，照 Warp 的做法把它们拍平到 Appearance 页即可。
-2. **字体、主题、光标放同一页**。四家有 GUI 或分节的都把它们放在一起，Kelp 的 Appearance 页正是这样。分屏变暗也放 Appearance，和 iTerm2、Warp、WezTerm 一致。
+2. **字体、主题、光标挨在一起**。有 GUI 的几家都这样放。Kelp 第 2 版把字体和文字单独拆成 Font 页，紧挨在 Appearance 后面（见 §2）。分屏变暗放在 Appearance，和 iTerm2、Warp、WezTerm 一致。
 3. **快捷键单独一页**。只读列表在没有 GUI 的几家里很常见（WezTerm、Alacritty 的默认绑定页，Ghostty 的 CLI）。Warp 的可编辑、可搜索、带冲突提示，是以后改快捷键时的参考。Kelp 第一版先做可搜索的只读列表。
 4. **GUI 和文本配置共存**，Warp 是最接近的先例：双向同步、热重载、"Open settings file"、出错时的横幅。原型里的语法错误横幅和它是同一个做法。
 5. **Import 放在设置窗口里是 Kelp 自己的选择**。别家要么没有导入，要么入口在命令面板。但 Warp 的"先预览、再逐项确认"和 Kelp Import 页的做法一致。
@@ -38,30 +38,33 @@ kelp-e2，2026-10-21。用户原话（kelp-f6 转述）："然后现在setting�
 
 【事实】`config.rs` 的 `KNOWN` 一共 11 个键，加上 `[colors.*]` 覆盖项。分屏要新增两个键（dev/kelp-render ceb9c0a4 的 splits.md §1，取值由 kelp-f6 2026-10-21 定）：`window.unfocused_split_opacity`（默认 0.7，0.15–1.0，1 表示不变暗、改画焦点框）和 `window.unfocused_split_fill`（`"#rrggbb"` 或 `"background"`，默认 `"#000000"`），由 kelp-99 在分屏第 3 阶段解析。快捷键是 `commands.rs` 的命令表，v1 写死、不可配置（kelp-shell.md §10.4 只定了以后放哪）。
 
-| 页 | 分组 | 控件 | config 键 | 取值（`config.rs`） |
-|---|---|---|---|---|
-| General | Tabs | Tab position：分段控件 Top / Left / Right | `window.tab_position` | `"top"`、`"left"`、`"right"` |
-| General | Tabs | Sidebar width：滑块，Top 时灰掉 | `window.sidebar_width` | 160–400 pt |
-| General | Shell | Shell integration：开关，注明只影响新开的 tab | `shell.integration` | bool |
-| General | Settings file | 路径和 "Open settings file" 按钮 | — | 保留现在 ⌘, 打开配置文件的功能 |
-| Appearance | Theme | Match system appearance：开关 | `theme` 是表还是字符串 | `{ light, dark }` ↔ 名字 |
-| Appearance | Theme | Light theme、Dark theme（开关开着时），或者 Theme（关着时）：下拉，带色块 | `theme.light`、`theme.dark`、`theme` | 自带主题 + `~/.config/kelp/themes/` |
-| Appearance | Font | Font：下拉 | `font.family` | 字体名 |
-| Appearance | Font | Size：数字框 | `font.size` | 4–200 pt |
-| Appearance | Font | Line height：滑块 | `font.cell_height` | 0.8–2.0 倍 |
-| Appearance | Font | Fallback fonts：列表，可以删、可以加 | `font.fallback` | 字体名数组 |
-| Appearance | Text | Minimum contrast：滑块 | `text.minimum_contrast` | 1–21 |
-| Appearance | Text | Show bold text in bright colors：开关 | `text.bold_is_bright` | bool |
-| Appearance | Cursor | Blink cursor：开关 | `cursor.blink` | bool |
-| Appearance | Splits | Dim unfocused splits：滑块 0–85%，0 显示 "Off" | `window.unfocused_split_opacity`（新增） | 0.15–1.0，默认 0.7；滑块显示 1 − opacity，写回时换算 |
-| Appearance | Splits | Dim color：下拉 Black / Theme background / Custom…，Custom 才弹颜色面板；变暗为 Off 时灰掉 | `window.unfocused_split_fill`（新增） | `"#rrggbb"` 或 `"background"`，默认 `"#000000"` |
-| Controls | Keyboard shortcuts | 只读列表，按菜单分组，可以搜索 | — | 命令表的标题和 macOS 快捷键 |
-| Import | — | 现在的 Import 页原样搬进来 | — | settings-window.md §4 |
+**页面**（第 2 版，用户 2026-10-21 要求改成 macOS 系统设置的样式、便捷优先）：只列有东西可放的页，一共 5 页：General、Appearance、Font、Controls、Import。截图里的 Agents、Recipes、Editor 这些，Kelp 现在没有对应的功能，不放。字体和文字单独成一页 Font，因为 Appearance 放下主题、光标、分屏以后已经不短了；Warp 把它们都放在 Appearance 里，iTerm2 和 Terminal.app 则放在 Profiles > Text。【推断】要不要合并请用户定。
 
-- `[colors.terminal]`、`[colors.ui]` 的单色覆盖不放进 GUI：键很多（16 色调色板加 UI token），用户多半是改主题文件，这一版只在 Appearance 页说明可以在配置文件里改。【推断】
-- 侧栏宽度有两处来源（kelp-shell.md §4.2）：拖侧栏边缘写的是状态文件，这里的滑块改的是 config 里的默认值，按已定的规则会同时覆盖状态文件里的宽度。滑块的说明写 "You can also drag the edge of the sidebar."。
-- 失焦变暗的滑块不直接映射 opacity：标签是 "Dim"，往右拉却变亮会让人困惑。显示的是变暗程度 1 − opacity（0–85%，步长 5%），拉到 0 显示 "Off"、写 1.0。（kelp-f6 的建议，最后由用户定）
-- Font size 显示的是配置文件里的值，不是 ⌘+ / ⌘- 临时缩放后的字号。【推断】临时缩放不写文件，两者分开才不会互相覆盖；说明文字要不要提这一点，看用户。
+**便捷优先**（用户原话："侧边栏的宽度我希望是用户能直接hover到分隔处拖动而不是要到settings里调整，我希望你设计的时候考虑一下用户使用的便捷性"）：每一项先看能不能在窗口里直接改。只能就地改的不放控件；两边都能改的，说明里写出就地改的方法（"Also: …"）。
+
+| 页 | 节 | 控件 | config 键 | 取值（`config.rs`） | 就地入口 |
+|---|---|---|---|---|---|
+| General | Tabs | Tab position：下拉 Top / Left / Right；说明 "Also: right-click the tab bar." | `window.tab_position` | `"top"`、`"left"`、`"right"` | 【事实】tab 栏右键菜单的 "Move tabs to …"（`context_menu.rs:75-77`） |
+| General | Tabs | Sidebar：**不放控件**，只有一行说明 "Drag the edge of the sidebar to resize it. Press ⌃⌘S to hide or show it."；tab 在上面时不显示 | （`window.sidebar_width` 只当配置文件里的默认值） | — | 拖侧栏边缘、⌃⌘S。【事实】db595f0a 只有模型，还没接线，要等侧栏第 2 批 |
+| General | Shell | Shell integration：开关，说明里写只影响新开的 tab | `shell.integration` | bool | 无 |
+| General | Settings file | 路径加 "Open settings file" 按钮 | — | — | ⌘, 打开的就是这个窗口 |
+| Appearance | Theme | Match system appearance：开关 | `theme` 是表还是字符串 | `{ light, dark }` ↔ 名字 | 无 |
+| Appearance | Theme | Light theme、Dark theme（开关开着时），或者 Theme（关着时）：下拉，带色块 | `theme.light`、`theme.dark`、`theme` | 自带主题 + `~/.config/kelp/themes/` | 无。【推断】以后可以在 View 菜单加主题子菜单 |
+| Appearance | Cursor | Blink cursor：开关 | `cursor.blink` | bool | 无 |
+| Appearance | Splits | Dim unfocused splits：滑块 0–85%，0 显示 "Off"；说明写 Off 时改画焦点框 | `window.unfocused_split_opacity`（新增） | 0.15–1.0，默认 0.7；滑块显示 1 − opacity，写回时换算 | 无 |
+| Appearance | Splits | Dim color：下拉 Black / Theme background / Custom…，Custom 才弹颜色面板；变暗为 Off 时灰掉 | `window.unfocused_split_fill`（新增） | `"#rrggbb"` 或 `"background"`，默认 `"#000000"` | 无 |
+| Font | Font | Font：下拉 | `font.family` | 字体名 | 无 |
+| Font | Font | Size：数字框；说明 "Also: ⌘+ and ⌘− change the size for now. ⌘0 goes back to this size." | `font.size` | 4–200 pt | 【事实】⌘+ / ⌘- 只改内存里的字号、不写文件，⌘0 回到配置的值，配置里的字号变了也会覆盖临时字号（`session.rs:933-935`、`1145`） |
+| Font | Font | Line height：滑块 | `font.cell_height` | 0.8–2.0 倍 | 无 |
+| Font | Font | Fallback fonts：列表，可以删、可以加 | `font.fallback` | 字体名数组 | 无 |
+| Font | Text | Minimum contrast：滑块 | `text.minimum_contrast` | 1–21 | 无 |
+| Font | Text | Show bold text in bright colors：开关 | `text.bold_is_bright` | bool | 无 |
+| Controls | 按菜单分节 | 只读列表；用侧栏的搜索框找 | — | 命令表的标题和 macOS 快捷键 | 菜单栏上本来就写着快捷键 |
+| Import | — | 现在的 Import 页，换成卡片样式 | — | settings-window.md §4 | 无 |
+
+- **去掉了 Sidebar width 滑块**（用户要求）。侧栏宽度只在窗口里拖，存进状态文件；config 里的 `sidebar_width` 只当配置文件里的默认值，不在 GUI 里出现。General 页留一行说明，这样搜 "sidebar" 也能找到怎么调。
+- `[colors.terminal]`、`[colors.ui]` 的单色覆盖不放进 GUI：键很多（16 色调色板加 UI token），用户多半是改主题文件。【推断】
+- 失焦变暗的滑块不直接映射 opacity：标签是 "Dim"，往右拉却变亮会让人困惑。所以显示的是变暗程度 1 − opacity（0–85%，步长 5%），拉到 0 显示 "Off"，写回 1.0。（kelp-f6 的建议，最后由用户定）
 - Controls 页的分屏快捷键（splits.md §2）先标成"随分屏第 3 阶段加入"，标题是我起的占位（比如 "Select next split"），以 kelp-99 写进命令表的为准。有分屏以后 ⌘W 先关 pane，"Close tab" 这一行的标题也会变。
 - Controls 页只有快捷键。鼠标、指针相关的设置（复制选中、Option 当 Meta、点击链接要不要按 ⌘）现在没有 config 键，不放。
 
@@ -79,19 +82,48 @@ kelp-e2，2026-10-21。用户原话（kelp-f6 转述）："然后现在setting�
 
 ## 3. 原型
 
-`docs/research/settings-pages.html`：
+`docs/research/settings-pages.html`（第 2 版）。照 macOS 系统设置的样子画：
 
-- 四页：General、Appearance、Controls、Import。页签是 macOS 设置窗口的工具栏样式：图标在上、名字在下，窗口标题跟着当前页（settings-window.md §4 原来说"加第二页时再加页签"）。图标是朴素的齿轮、半圆、键盘、下载箭头，没有 sparkles。
-- 浅色、深色两个窗口是同一份状态，改一边另一边跟着变。
-- 黄色小框是给我们看的注释，可以关掉。
-- "模拟 config.toml 有语法错误"：General、Appearance 顶上出现红框，说明哪一行错了，给 "Open settings file" 按钮，控件都灰掉。Controls 和 Import 不受影响（Import 自己会报 Blocked）。
-- 页面下方实时列出 Swift 会发给 Rust 的 action（§4），用来看接口：滑块只在松手时发一次，数字框回车或失焦时发。
-- Appearance 页的 Splits 一节（kelp-ac 补）：变暗程度滑块和 Dim color 下拉，选 Custom… 时出现颜色框。Controls 页列出了分屏的快捷键，标着"随分屏第 3 阶段加入"。
-- 【实测，kelp-ac】用无头 Chrome 截过 Appearance、Controls 两页的浅色和深色，排版正常。滑块、下拉发出的 action 没有自动测过，是看代码写的。
+- 左边是半透明侧栏，红绿灯在侧栏里；顶上是搜索框，下面是页面列表，每项一个单色图标加名字，选中项用圆角高亮。
+- 右边是大号页面标题，下面是分组的圆角卡片：每行左边是标签、右边是控件，有说明的行在标签下面用小号灰字写一行；卡片之间有小标题。
+- 没有工具栏页签。UI 文案用 sentence case（参考截图里是 Title Case，照我们的规矩改了）。
+- 搜索按设置项的标签、说明、关键词和节名过滤，快捷键也能搜到。结果列在侧栏里，每条写"标签"和"页 › 节"；点一下，或者回车选第一个，跳到那一页并高亮那一行约 1.4 秒。地址里可以带 `#font`、`#q=split`、`#jump=size`。
+- 其他：语法错误的模拟、注释开关、页面下方的 action 日志，都和第 1 版一样。浅色、深色两个窗口共用一份状态。
+- 【实测，kelp-ac】用无头 Chrome 截过 5 页，加上搜索 "split" 和跳到 Size 两个状态，浅色、深色都正常。控件发出的 action 没有自动测，是看代码写的。
 
-【待验证】原型是 HTML，只是近似 SwiftUI `Form` 的 `.grouped` 样式。真实的控件外观以 SwiftUI 为准，比如 Picker 会是弹出菜单，色块要自己画。
+**每块对应的 SwiftUI 组件**（macOS 13 起都有，我们打包的最低版本是 14）：
 
-## 4. 接口草案（跨 crate，先给 kelp-f6 定，不动 appcore）
+| 原型里的 | SwiftUI | 说明 |
+|---|---|---|
+| 整个窗口：侧栏加内容 | `NavigationSplitView { sidebar } detail: { page }` | 窗口用 `.windowStyle(.hiddenTitleBar)` 或者 NSWindow 的 `fullSizeContentView`，红绿灯就落在侧栏里；侧栏的半透明是 `NavigationSplitView` 自带的 sidebar 材质。【待验证】我们是用 `NSHostingController` 放进自己建的 NSWindow（settings-window.md §2.1），不是 SwiftUI 的 `Settings` scene，标题栏要自己设，实现时确认 |
+| 页面列表 | `List(selection: $page) { ForEach(pages) { Label(name, systemImage:) } }` | 选中项的圆角高亮是 `List` 的 sidebar 样式自带的 |
+| 图标 | SF Symbols：`gearshape`、`circle.lefthalf.filled`、`textformat`、`keyboard`、`square.and.arrow.down` | 单色，跟随强调色。原型里是照着画的 SVG |
+| 搜索框 | `.searchable(text: $query, placement: .sidebar)` | 有搜索词时，侧栏的 `List` 换成结果列表 |
+| 跳到一行并高亮 | `ScrollViewReader` 加 `proxy.scrollTo(id, anchor: .center)`，高亮用一个 `@State` 的 id 加 `.listRowBackground` 或 `.background` 动画 | 【待验证】`Form` 里的 `scrollTo` 在 macOS 14 上是否可靠，实现时先做个小验证 |
+| 大标题 | `.navigationTitle(name)`，或者 `Form` 上面放一个 `Text(name).font(.title2.bold())` | 系统设置是后一种的效果；`navigationTitle` 在 hidden title bar 下不显示，【推断】要用后一种 |
+| 分组卡片 | `Form { Section("Tabs") { … } }.formStyle(.grouped)` | 行之间的分隔线、卡片圆角、小标题都是 `.grouped` 自带的 |
+| 一行：标签加说明 | `LabeledContent { control } label: { Text(label); Text(desc).font(.caption).foregroundStyle(.secondary) }` | 开关、下拉直接用 `Toggle`、`Picker` 的 label 参数也行 |
+| 开关、下拉、滑块、数字框 | `Toggle`（`.switch`）、`Picker`（`.menu`）、`Slider`（`onEditingChanged` 为 false 时才发）、`TextField(value:format:)` 加 `Stepper` | 滑块松手才发，跟原型一样 |
+| 主题色块 | `Picker` 的每一项用 `HStack { swatch; Text(name) }`，色块是几个 `Rectangle().fill(Color(hex))` | 菜单里能不能显示自定义视图，【待验证】；不能就把色块放在 `Picker` 左边，原型就是这么画的 |
+| Dim color 的 Custom… | `ColorPicker`，只在选了 Custom 时出现 | |
+| 语法错误的横幅 | `Section` 里的 `Label(…, systemImage: "exclamationmark.triangle")` 加按钮，下面的 `Section` 用 `.disabled(true)` | |
+| Controls 页 | `Form` 里每个菜单一节，每行 `LabeledContent(title) { Text(shortcut).foregroundStyle(.secondary) }` | 只读 |
+
+## 4. 接口
+
+### 4.0 kelp-f6 的决定（2026-10-21，用户可推翻）
+
+下面 4.2 是原来的提议，和这里不一致的地方以这里为准。
+
+1. 整窗一个状态 JSON、每页一节；改设置统一用 `{"action":"set","key","value"}`；Import 的 4 种 action 不变。
+2. 取值规则只放在一处：不把常量逐个改成 pub，由 `config.rs` 提供 `pub fn limits(key: &str) -> Option<Limits>`（数值范围、步长、枚举取值）。`KNOWN`、`problem_keys` 和 GUI 用同一份。这是 appcore 的接口改动，kelp-f6 已批准，只加不改，在 dev/kelp-settings-pages 上做。
+3. 通用的 `set(path, snippet)`，右键菜单和设置窗口共用：读 → merge → 再读一次比较 → `write::replace`。写成功后立即推状态。
+4. `edit::merge` 的两个问题（`theme= "X"` 少空格、根级值排到文件开头注释的上面）由 kelp-ac 修，已修，见 4.2 的实测。
+5. 备份：单键修改不每次备份。每次打开设置窗口后的**第一次写入**之前，先把原文件复制成固定名字的 `config.backup-settings.toml`，覆盖上一份。理由：写前比较能防住盖掉用户的手改，防不住我们自己的 merge 把格式弄乱（第 4 条就是例子）；文件名固定，不会越积越多。Import 照旧用带时间戳的备份。
+6. 文件里的非法值：状态里带 `config.rs` 原来那句提示，Swift 用红字显示在控件下面。
+7. `settings.rs` 挪进 appcore，成为 `kelp-appcore` 的新模块 `settings`，归 kelp-ac。理由：外壳走 B（Swift 拥有窗口，Rust 核心是库），页面状态必须在 appcore。第二阶段第一步就做。
+
+第二阶段等用户看完原型再开工。
 
 ### 4.1 现状
 
@@ -132,7 +164,9 @@ kelp-e2，2026-10-21。用户原话（kelp-f6 转述）："然后现在setting�
   - 【事实】`edit::merge` 用 toml_edit，只动要改的键：保留注释、空行、键的顺序和用户自己加的键；模板里注释掉的 `# key = …` 直接填进那一行；值相同的不写（settings-window.md §3）。
   - 【事实】`merge_tables` 在两边都是表时才递归进去，否则整个值替换。所以 `theme` 在字符串和 `{ light, dark }` 内联表之间切换，就是换一个值。
   - 【实测，kelp-ac，scratchpad 里的小程序直接调 `edit::merge`，基于 5da30936】
-    - 用户写的是 `[theme]` 节、改成 `theme = "Dracula"`：结果是合法的 TOML，`theme` 读出来是字符串，`[theme]` 节整个没了，别的节和行尾注释都在。但有两处难看：输出是 `theme= "Dracula"`（等号前少一个空格），而且这一行排到了文件最前面、文件开头的注释 `# my notes` 上面。实现 `set` 时要修（给新值补上 decor，根级的键放到开头那段注释后面，`commented.rs` 已有类似的规则），并补测试。
+    - 用户写的是 `[theme]` 节、改成 `theme = "Dracula"`：结果是合法的 TOML，`theme` 读出来是字符串，`[theme]` 节整个没了，别的节和行尾注释都在。但有两处难看：输出是 `theme= "Dracula"`（等号前少一个空格），而且这一行排到了文件最前面、文件开头的注释 `# my notes` 上面。
+      - **已修**（`edit.rs` 的 `reshape`、`header_comment_first`、`header_at_top`）：节和值互换时，清掉键按旧写法记的空白，旧写法前的注释跟着键走；根级原来没有值时，文件开头的注释（和表头隔着空行的那段）挪到新的根级值前面，紧挨着表头的注释留给那一节，和 `commented.rs` 的规则一致；唯一的根级值换成节时，去掉文件开头多出来的空行。测试见 `edit.rs` 末尾的 4 个，三处改动各自去掉时都有测试失败（变异检查）。
+      - 已知的限制：值换成节（片段里写 `[theme]` 节）时，新节排在文件最后，原来值前面的注释跟着它走，包括文件开头的注释。设置窗口和 Import 生成的 `theme` 都是字符串或内联表，碰不到这种情况。
     - `[theme]` 节里只改 dark（片段写成内联表）：只换了 `dark` 那一行，节的写法不变。
     - 字符串改回 `{ light, dark }`、点号写法 `theme.light = …` 改成字符串、`fallback` 数组整个替换（行尾注释保留）：结果都正确。
   - 生效靠热重载：写完文件，现有的文件监视读到改动，走 `reload` 重新应用。设置窗口的状态在重载之后由 Rust 重新推一次。用户在编辑器里改了文件，窗口里的值也跟着变。
@@ -142,7 +176,7 @@ kelp-e2，2026-10-21。用户原话（kelp-f6 转述）："然后现在setting�
   - **写之前再读一次**：照 `tab_position::save` 的做法（读 → 合并 → 再读一次、和第一次比 → `write::replace`），变了就报 `Changed`、不写，免得盖掉用户刚在编辑器里存的内容。建议把 `tab_position::save` 推广成 `config_write::set(path, snippet)`，右键菜单和设置窗口共用，`SaveError` 原样沿用。
   - **写完马上推状态，不等热重载**：Rust 在回调里同步处理 `set`，写成功后直接用合并后的全文 `config::parse` 出新的状态推给 Swift；之后文件监视触发的重载再推一次，内容相同，Swift 那边不会跳。【推断】不这样的话，从松手到热重载之间（监视的去抖时间）控件会先弹回旧值再跳到新值。
 - **以后要加的**（不在第一版）："恢复默认"要从文件里删掉一个键，kelp-import 现在没有这个操作，要加 `edit::remove(base, key)`；改快捷键要先有 kelp-shell.md §10.4 说的配置格式。
-- **代码放哪**：`settings.rs` 现在在 kelp-app。第 0 阶段已经把 Session 挪进了 appcore，设置窗口的状态（`SettingsWindow`，包含 `ImportPage`）也应该一起挪过去，和 kelp-99 的拆分对齐以后再动。
+- **代码放哪**：`settings.rs` 现在在 kelp-app。第 0 阶段已经把 Session 挪进了 appcore，设置窗口的状态（`SettingsWindow`，包含 `ImportPage`）也应该一起挪过去（kelp-f6 已定，见 4.0 第 7 条）。
 
 ### 4.3 测试
 
