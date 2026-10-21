@@ -16,23 +16,26 @@ fn pair() -> (Kelp, Ghostty) {
     )
 }
 
-/// 每个用例在 DEC 2027 开（默认）、关下各跑一遍。
+/// 每个用例在 DEC 2027 开（默认）、关下各跑一遍；kelp 整块喂一遍（PTY 读到的通常是整块，走批量
+/// 写入），按 3 字节切块再喂一遍（码点、控制序列被切开）。
 #[test]
 fn cases_match_ghostty() {
     let mut failures = String::new();
     for (mode, prefix) in [("2027 开", ""), ("2027 关", "\x1b[?2027l")] {
         for (name, bytes) in CASES {
-            let (mut k, mut g) = pair();
             let bytes = [prefix.as_bytes(), bytes].concat();
-            feed_chunked(&mut k, &bytes, 3);
-            g.feed(&bytes);
-            let d = diff(&mut k, &mut g, Compare::default());
-            if d.is_empty() {
-                continue;
-            }
-            failures.push_str(&format!("== {name}（{mode}）\n"));
-            for x in d.iter().take(6) {
-                failures.push_str(&format!("  {x}\n"));
+            for (feed, chunk) in [("整块", bytes.len().max(1)), ("3 字节", 3)] {
+                let (mut k, mut g) = pair();
+                feed_chunked(&mut k, &bytes, chunk);
+                g.feed(&bytes);
+                let d = diff(&mut k, &mut g, Compare::default());
+                if d.is_empty() {
+                    continue;
+                }
+                failures.push_str(&format!("== {name}（{mode}，{feed}）\n"));
+                for x in d.iter().take(6) {
+                    failures.push_str(&format!("  {x}\n"));
+                }
             }
         }
     }

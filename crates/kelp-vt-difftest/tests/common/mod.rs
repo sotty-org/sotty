@@ -74,10 +74,64 @@ pub const CASES: &[(&str, &[u8])] = &[
     ),
     ("flags", "\u{1f1fa}\u{1f1f8}\u{1f1ef} x".as_bytes()),
     ("keycap", "1\u{fe0f}\u{20e3}#\u{20e3}x".as_bytes()),
+    // 批量写入里接上前一个字符：SpacingMark 并进 CJK 的簇，韩文字母拼成音节。
+    ("spacing_mark_after_cjk", "a中\u{93f}x".as_bytes()),
+    ("hangul_jamo", "\u{1100}\u{1161}\u{11a8}x".as_bytes()),
     // VS16 把最后一列的 ❤ 变宽：放不下，折到下一行。
     (
         "vs16_widen_at_edge",
         "0123456789abcdefghi\u{2764}\u{fe0f}x".as_bytes(),
+    ),
+    // 宽字符折到下一行行首以后被覆盖：窄字盖住首格、任何字盖住尾格时，上一行行尾的 spacer head
+    // 改成窄格；换成另一个宽字符时结构没变，spacer head 保留（libghostty 的 printCell）。
+    (
+        "wrapped_wide_head_overwritten",
+        "0123456789abcdefghiア\rx".as_bytes(),
+    ),
+    (
+        "wrapped_wide_tail_overwritten",
+        "0123456789abcdefghiア\x1b[2Gx".as_bytes(),
+    ),
+    // 同样的情况走非 ASCII 的批量写入（半角片假名）和逐字符写入（DEC 特殊图形字符集）。
+    (
+        "wrapped_wide_head_overwritten_unicode",
+        "0123456789abcdefghiア\r\u{ff71}".as_bytes(),
+    ),
+    (
+        "wrapped_wide_head_overwritten_dec",
+        "0123456789abcdefghiア\r\x1b(0q\x1b(B".as_bytes(),
+    ),
+    // mode 2027：插入模式下 ✳ 插到第 0 列，把折下来的 ア 挤到第 1、2 列；ि 再让 ✳ 变宽，右半格
+    // 盖住 ア 的首格。
+    (
+        "wrapped_wide_hit_by_widened_cluster",
+        "0123456789abcdefghiア\r\x1b[4h\u{2733}\u{93f}\x1b[4l".as_bytes(),
+    ),
+    // mode 2027：最后一列的 ❤ 被 VS16 变宽，整簇折到下一行；那一行第 1 列原来是宽字符首格，被右半格
+    // 盖住，libghostty 把刚写的 spacer head 也改成窄格。
+    (
+        "widened_cluster_wraps_onto_wide",
+        "\r\na中\x1b[H0123456789abcdefghi\u{2764}\u{fe0f}".as_bytes(),
+    ),
+    (
+        "wrapped_wide_replaced_by_wide",
+        "0123456789abcdefghiア\r中".as_bytes(),
+    ),
+    // ICH 把折下来的 ア 挤到第 1、2 列，第 0 列写 x 没碰到它，第 1 列写 y 才盖住首格（复查发现：
+    // 批量写入要看写到的每一格，不能只看第一格）。
+    (
+        "wrapped_wide_pushed_by_ich",
+        "0123456789abcdefghiア\r\x1b[@xy".as_bytes(),
+    ),
+    // 宽字符盖住折下来的宽字符的尾格，同样拆开了它。
+    (
+        "wrapped_wide_tail_hit_by_wide",
+        "0123456789abcdefghiア\x1b[2G中".as_bytes(),
+    ),
+    // 上一行行尾是一个放得下的宽字符（尾格不是 spacer head），盖住下一行的宽字符首格时不能动它。
+    (
+        "wide_at_edge_above_unwrapped",
+        "0123456789abcdefgh中\r\n中\rx".as_bytes(),
     ),
     ("sgr_16", b"\x1b[1;31mred\x1b[0m \x1b[4;92mgreen\x1b[m"),
     (

@@ -2,7 +2,6 @@ mod app;
 mod keymap;
 mod mouse_input;
 mod settings;
-mod shell_integration;
 #[cfg(target_os = "macos")]
 mod view_content;
 
@@ -12,8 +11,8 @@ mod view_content;
 use kelp_appcore::bin_dir;
 use kelp_appcore::{
     attention, blink, chrome, closing, commands, config, context_menu, frame, gpu_loss, ipc, mouse,
-    pane, probe, reload, sanitize, scrollbar, setup, status, tab_position, tabbar, tabdrag, tabs,
-    themes, view_text,
+    pane, probe, reload, sanitize, scrollbar, setup, shell_integration, status, tab_position,
+    tabbar, tabdrag, tabs, themes, view_text,
 };
 
 use winit::event_loop::EventLoop;

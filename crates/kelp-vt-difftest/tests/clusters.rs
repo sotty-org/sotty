@@ -133,8 +133,13 @@ fn check(mode: &str, seed: u64) {
         }
         let mut k = Kelp::new(COLS, ROWS, 1 << 16);
         let mut g = Ghostty::new(COLS, ROWS, Scrollback::Lines(100));
-        // kelp 按 1–3 字节切块喂：cluster 的码点分在不同的块里也要接得上。
-        feed_chunked(&mut k, s.as_bytes(), 1 + case % 3);
+        // kelp 轮流整块喂（PTY 读到整块时走批量写入）和按 1–3 字节切块喂（cluster 的码点分在不同的
+        // 块里也要接得上）。
+        let chunk = match case % 4 {
+            0 => s.len(),
+            n => n,
+        };
+        feed_chunked(&mut k, s.as_bytes(), chunk);
         g.feed(s.as_bytes());
         let d = diff(&mut k, &mut g, Compare::default());
         if !d.is_empty() {

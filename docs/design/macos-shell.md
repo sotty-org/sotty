@@ -522,6 +522,57 @@ Swift 调进 Rust 的其他入口：
 - Swift 侧的单元测试用 `MemoryLayout` 再断言一次；
 - `kelp_abi_version` 在启动时校验。
 
+### 3.9 资源路径：宿主显式传入（第 1 阶段做）
+
+2026-10-21 由 orchestrator（kelp-f6）定，方案是 kelp-e2 写的。
+
+- **现状**【事实】：
+  - `shell_integration::zsh_dir()` 和 `bin_dir::setup()` 都按 `current_exe` 推断位置：
+    - 在 `*.app/Contents/MacOS/` 里时，zsh 脚本只读 `Contents/Resources/shell-integration/zsh`；不在 .app 里时，用编译时的 `env!("CARGO_MANIFEST_DIR")/shell-integration/zsh`；
+    - 命令行工具在 exe 同目录下找 `kelp-cli`，找不到再找 `kelp`，用 dev 和 ino 排除 exe 自己。
+  - 找不到时只写一条 warn，新 tab 不注入、不设 `KELP_BIN_DIR`。
+  - `zsh_dir()` 用 `OnceLock` 缓存，第一次调用就定死了。
+  - 【实测】`env!("CARGO_MANIFEST_DIR")` 的字面量是编译机器上的绝对路径，release 二进制里也有，strip 去不掉，`--remap-path-prefix` 也改不了。`package-macos.sh` 的 strings 检查（dev/kelp-package-remap）为它单独放行了一处。
+- **做法**：
+  1. **显式传值，不用全局的 `set_dir`**。kelp-appcore 加：
+     ```rust
+     pub struct Paths { pub zsh_dir: Option<PathBuf>, pub cli: Option<PathBuf> }
+     impl Paths {
+         pub fn from_host(resources_dir: Option<&Path>, cli: Option<&Path>) -> Paths; // Swift 外壳
+         pub fn infer() -> Paths; // winit 前端，规则同现在（除了下面第 4 条）
+     }
+     ```
+     - Session 持有一份 `Paths`：开 tab 时把 `paths.zsh_dir.as_deref()` 交给 `shell_integration::env`；`bin_dir::setup` 改成接收 `cli: Option<&Path>`，清理残留目录照旧。
+     - 不用 `set_dir` 的原因：`OnceLock` 要求它赶在第一次调用之前，顺序错了不报错，只会悄悄用推断的结果；显式传值没有顺序问题，测试也能直接注入临时目录。
+  2. **经 `kelp_app_new` 的 `argv_json` 传**，不新加 C 结构体：
+     - 键是 `"paths": {"resources_dir": "…", "cli_path": "…"}`，两项都可以省略或写 null；
+     - 理由：少一个 FFI 类型，只有一个配置通道，以后加字段不动 ABI；
+     - 路径不是合法 UTF-8 时 warn，当作没给。
+     - Swift 端：`resources_dir` 取 `Bundle.main.resourceURL`，`cli_path` 取 `Bundle.main.url(forAuxiliaryExecutable: "kelp-cli")`。
+  3. **宿主给的路径不合格时 warn，不回退**：
+     - `resources_dir/shell-integration/zsh/.zshrc` 要存在；
+     - `cli_path` 要是普通文件，而且不是 `current_exe` 自己；
+     - 不合格就写一条 warn，warn 里带上宿主给的路径，值记成 None，不再按 `current_exe` 推断，和现在"在 .app 里不回退"的规则一致。
+  4. **`CARGO_MANIFEST_DIR` 回退只在 `debug_assertions` 下编译**：
+     - release 构建不在 .app 里运行时（比如 `cargo run --release`）没有 shell integration，warn 写明原因是"release 构建只在 app bundle 里找脚本"；
+     - 性能测量用打好的包，或者用 shell integration 有没有都一样的负载，所以不受影响；
+     - 做完以后删掉 `package-macos.sh` 里 strings 检查对这一处的放行。
+  5. 第 6 阶段换成 xcodebuild 以后，`cargo build -p kelp-ffi -p kelp-cli` 照样带上 `package-macos.sh` 的 `--remap-path-prefix` 参数。
+- **分工**：
+  - kelp-e2：kelp-appcore 的 `Paths`、`bin_dir::setup` 的签名和两边的单元测试；Swift 端取 Bundle 路径；Xcode 的拷贝阶段（§4.1）；
+  - kelp-99：kelp-ffi 解析 `argv_json` 里的 `paths`，Session 持有 `Paths`；
+  - 先定下 `Paths` 的签名，两边并行做。
+- **测试**（都不开窗口，只用临时目录，不碰 HOME）：
+  - appcore：
+    - `from_host`：目录里有 `.zshrc`、没有 `.zshrc`；cli 存在、不存在、就是 exe 自己；两个参数都没给时得到 None；
+    - `infer` 的现有测试照旧。回退目录做成 `find_zsh_dir` 的参数（`Option<&Path>`，release 构建传 None），另加一条测 None：不在 .app 里时得到 None。这样平常的 debug `cargo test` 就能测到 release 的行为；
+  - kelp-ffi：Rust 测试调 `kelp_app_new`，`paths` 指向临时目录，检查新 tab 的环境里 `ZDOTDIR` 指向那里、`KELP_BIN_DIR` 已设；只开 PTY；`argv_json` 里的路径不是 UTF-8 或者不合格时，得到 None；
+  - Swift 进程内测试：Bundle 里有 `Resources/shell-integration/zsh/.zshrc` 和 `MacOS/kelp-cli`，漏了拷贝阶段时这里会失败；交给 `kelp_app_new` 的两个路径都不是 nil；
+  - 手动（交给用户）：Xcode 跑 Debug 版开一个 tab，`print -r -- $KELP_SHELL_INTEGRATION $KELP_BIN_DIR` 两个都有值，`kelp --help` 能跑。
+- **第 1 阶段建工程时实测**【待验证】：
+  - Copy Files 阶段能不能在拷贝时把 `kelp` 改名成 `kelp-cli`；不能就改用 Run Script 跑 `ditto` 再签名；
+  - 文件夹引用会不会拷 `.zshrc` 这类点文件（现在打算用 Run Script 跑 `ditto`，不依赖它）。
+
 ## 4. 构建
 
 ### 4.1 谁是顶层
@@ -552,8 +603,10 @@ scripts/macos-dev.sh [debug|release] [--run]
 - **Xcode 工程不调 cargo**：只按 `KELP_RUST_LIB_DIR` 链接 `libkelp_ffi.a`。
 - **系统库**：staticlib 不带它依赖的系统库，Xcode 链接时要补上。清单用 `cargo rustc -p kelp-ffi --lib -- --print native-static-libs` 生成，写进 xcconfig 的 `OTHER_LDFLAGS`；`macos-dev.sh` 每次比对，变了就报错，提醒更新 xcconfig。
 - **build settings 放进 xcconfig**：`macos/Config/{Shared,Debug,Release}.xcconfig`（加上 `RustLibs.xcconfig`）。pbxproj 只放 target、文件和构建阶段，减少手改 pbxproj 的次数和冲突。
-- **资源由 Copy Files 阶段放进 bundle**：`kelp-cli` 放到 `Contents/MacOS/kelp-cli`，`shell-integration/` 放到 `Contents/Resources/`。
-  - 这样现有 `bin_dir.rs` 和 `shell_integration.rs` 按 `Contents/MacOS` 判断路径的逻辑不用改（【事实】`bin_dir.rs:163-178`、`shell_integration.rs:55-67`）。
+- **资源放进 bundle**：`kelp-cli` 由 Copy Files 阶段放到 `Contents/MacOS/kelp-cli`；`shell-integration/` 由 Run Script 跑 `ditto` 放到 `Contents/Resources/`（见下面第二条）。
+  - 路径由宿主经 `kelp_app_new` 显式交给 appcore（§3.9），不再靠 `bin_dir.rs` 和 `shell_integration.rs` 按 `Contents/MacOS` 推断；winit 前端照旧推断。
+  - Debug 构建也要拷：Xcode 编出来的程序在 `Kelp.app/Contents/MacOS` 里，`shell_integration` 只认 Resources 下的脚本，不回退到 crate 目录；漏拷不报错，只写一条 warn，新 tab 没有 shell integration。脚本目录是 `crates/kelp-appcore/shell-integration`，打算用 Run Script 跑 `ditto` 拷（声明输入和输出）；用文件夹引用的话会不会拷 `.zshrc` 这类点文件【待验证】。
+  - 宿主给的路径不合格时只 warn、不回退（§3.9），所以 Xcode 的拷贝阶段漏了，Swift 进程内测试会先发现。
 - **工程文件格式**【推断】：pbxproj 不好 review、容易冲突。可选做法是用 XcodeGen（MIT）从 yaml 生成工程。它是构建期工具，要按规则问 orchestrator。v1 先手写一个最小工程，改动集中在 kelp-e2 一人手里。
 - **workspace 根目录照常能跑**：`cargo build`、`cargo test`、`cargo clippy` 不涉及 Swift。
   - `kelp-ffi` 的 `crate-type = ["staticlib", "rlib"]`，rlib 供 Rust 测试用；
@@ -596,7 +649,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 | `kelp-app` 改名为 `Contents/MacOS/Kelp` | 由 Xcode 产出 `Kelp`（`PRODUCT_NAME=Kelp`） |
 | 手写 Info.plist（bundle id `com.hjdmlabs.kelp`、版本号取自 `cargo pkgid`） | 交给 Xcode 的 Info.plist 和 build settings；版本号由脚本作为参数传给 xcodebuild（`MARKETING_VERSION`） |
 | 拷 `assets/icon/Kelp.icns`（`make-icon.py` 生成、提交在仓库里） | 工程直接引用 `assets/icon/` 里的文件；或者以后换成 `Assets.xcassets` |
-| `cp -R shell-integration`、`kelp-cli` | Copy Files 阶段 |
+| `cp -R shell-integration`、`kelp-cli` | `kelp-cli` 用 Copy Files 阶段，`shell-integration` 用 Run Script 跑 `ditto`（§4.1、§3.9） |
 | 第三方许可 HTML | 不变；cargo-about 对准 kelp-ffi 和 kelp-cli 的依赖图。Swift 代码是我们自己写的，不新增条目 |
 | ad-hoc `codesign --sign -`，先签 kelp-cli 再签整个包，然后 `--verify --strict` | Xcode 设 `CODE_SIGN_IDENTITY=-`，kelp-cli 在 Copy Files 阶段勾选 "Code Sign On Copy"；脚本最后仍然跑 `codesign --verify --strict` |
 | 用 mktemp、ditto、mv 原子替换 | 不变 |
@@ -640,7 +693,10 @@ scripts/macos-dev.sh [debug|release] [--run]
 **第 0 阶段的过渡安排**（第 0 阶段结束前都要收掉）：
 
 - kelp-app 的 `main.rs` 用 `use kelp_appcore::{…}` 把搬走的模块引回来，其余文件里的 `crate::closing` 这类路径照用；第 7 步拆完 app.rs 以后改成直接写 `kelp_appcore::`。
-- 搬模块的顺序：pane 用到 `mouse`，所以 pane 和 view_text 等第 4 步（mouse 换成中立类型）之后再搬；shell_integration 等资源路径和打包脚本对好后单独搬。
+- 搬模块的顺序：pane 用到 `mouse`，所以 pane 和 view_text 等第 4 步（mouse 换成中立类型）之后再搬；shell_integration 等资源路径和打包脚本对好后单独搬。都已搬完：shell_integration 的脚本目录是 `crates/kelp-appcore/shell-integration`；pane 和 view_text 在第 4 步之后搬，`impl kelp_platform::ViewContent` 留在 kelp-app（`view_content::Content` 套一层，孤儿规则不允许直接给 appcore 的类型实现 kelp-platform 的 trait）。
+- 要用户手动验证的（开窗口，自动测试不做）：
+  - shell_integration 搬家：登录 shell 是 zsh，`cargo run -p kelp-app` 开一个 tab，跑 `print -r -- ${KELP_SHELL_INTEGRATION-unset} ${ZDOTDIR-unset}`：前一个不是 `unset`，后一个和 Terminal.app 里一样；`cd /tmp` 后按 ⌘T，新 tab 的 `pwd` 是 `/tmp`。
+  - 再用 `scripts/package-macos.sh` 打的包重复上一步（要验的是去掉符号表之后的包，脚本现在就会 strip），然后走一遍 `docs/design/kelp-shell.md` §7 第 20 条。
 - 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；第 7 步补 Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）。
 - kelp-platform 依赖 kelp-appcore（第 3 步）：菜单 spec 类型（`kelp_appcore::spec`）挪进 appcore 以后，kelp-platform 经这条依赖拿到，并照旧从自己的根导出。代价是单独编 kelp-platform 时要带上 appcore 的整棵依赖树（wgpu 等）。第 6 阶段 kelp-platform 的 AppKit 部分删掉时，这条依赖一起去掉。`tests/deps.rs` 把 kelp-platform 列为禁用包，appcore 不能反过来依赖它。
 - 日志 target：搬走的模块打日志时 target 从 `kelp_app::…` 变成 `kelp_appcore::…`（例如 `kelp_app::reload` 变成 `kelp_appcore::reload`）。`RUST_LOG=kelp_app::reload=debug` 这种指名到模块的写法要跟着改。`RUST_LOG=kelp_app=debug` 不受影响：env_filter 按字符串前缀匹配 target（env_filter 2.0.0 的 `directive.rs:17`），`kelp_appcore::…` 也以 `kelp_app` 开头。
@@ -783,3 +839,4 @@ scripts/macos-dev.sh [debug|release] [--run]
     - 第 0 阶段按 7 步做（§5）。
 12. **spike 先合进 main**，过渡期由 winit 前端用它开 Settings 和 Import，第 5 阶段并进 Swift 工程后删掉（§2.2）。
 13. **预编辑宽度**：第 2 阶段由内核给出（`TerminalCore::measure_text`，按当前 2027 状态返回每簇的结束字节和宽度），不单独修 kelp-render 的 `clusters()`。接口原则上批准，签名到第 2 阶段再定（§5、`docs/research/preedit-width.md`）。
+14. **资源路径由宿主显式传入**（§3.9）：appcore 的 `Paths`，经 `argv_json` 传，不加 C 结构体，不用全局 `set_dir`；宿主给的路径不合格时 warn、不回退；`CARGO_MANIFEST_DIR` 回退只在 debug 构建里编译。分工：kelp-e2 做 appcore、Swift 和 Xcode 部分，kelp-99 做 kelp-ffi 和 Session 部分。

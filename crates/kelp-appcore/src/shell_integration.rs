@@ -177,6 +177,34 @@ mod tests {
         }
     }
 
+    /// 打包脚本拷的、许可脚本登记的都是这个 crate 下的目录：目录再挪时，不用打包就能发现脚本漏改。
+    ///
+    /// 按原样匹配脚本里的文本：package-macos.sh 里的 `cp -R <目录> `（后面跟空格），
+    /// third-party-licenses.sh 里以 `|<目录>/zsh/LICENSE-vscode.txt` 结尾的一行。脚本换了写法
+    /// （比如路径加引号、换成变量、改用 ditto），这个测试要一起改。
+    #[test]
+    fn the_scripts_point_at_this_crate() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap();
+        let root = manifest.parent().and_then(Path::parent).unwrap();
+        let dir = manifest
+            .strip_prefix(root)
+            .unwrap()
+            .join("shell-integration");
+        let dir = dir.to_str().unwrap();
+        let read =
+            |script: &str| std::fs::read_to_string(root.join("scripts").join(script)).unwrap();
+        assert!(
+            read("package-macos.sh").contains(&format!("cp -R {dir} ")),
+            "package-macos.sh does not copy {dir}"
+        );
+        assert!(
+            read("third-party-licenses.sh").contains(&format!("|{dir}/zsh/LICENSE-vscode.txt\n")),
+            "third-party-licenses.sh does not register {dir}"
+        );
+    }
+
     /// 用真实的 zsh 经 PTY 跑。`env -i` 起一个干净的环境：HOME 是临时目录，不读用户的 rc，
     /// 也不继承跑测试的终端的 `TERM_PROGRAM`、`ZDOTDIR`。
     mod zsh {

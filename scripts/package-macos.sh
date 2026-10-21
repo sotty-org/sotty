@@ -2,10 +2,17 @@
 # 打包 Kelp.app：release 构建的 app 和 `kelp` 命令行（去掉符号表）、Info.plist、图标、shell
 # integration 脚本、第三方许可全文；两个可执行文件的 dSYM 放在 Kelp.app 旁边。
 # 只做 ad-hoc 签名（不用证书、不公证），只打本机架构。
-# 用法：scripts/package-macos.sh [输出目录]，默认 <target 目录>/release/bundle。相对路径按调用时的
+# 用法：scripts/package-macos.sh [输出目录]（-h 打印用法），默认 <target 目录>/release/bundle。相对路径按调用时的
 # 当前目录算。
 set -eu
 set -o pipefail
+usage() { echo "usage: $1 [output-directory]"; }
+# 以 - 开头的参数不当路径：`--help` 以前会被当成输出文件名写出来。真要用这种名字时写 ./-name。
+case ${1:-} in
+    -h | --help) usage "$0"; exit 0 ;;
+    -*) echo "$0: unknown option: $1" >&2; usage "$0" >&2; exit 2 ;;
+esac
+[ $# -le 1 ] || { echo "$0: too many arguments" >&2; usage "$0" >&2; exit 2; }
 out=${1:-}
 case $out in
     "" | /*) ;;
@@ -23,10 +30,44 @@ app="$out/Kelp.app"
 # 不放进 .cargo/config.toml，日常构建不受影响。
 min_macos=14.0
 
+# 依赖的 panic 位置会把源码的绝对路径编进二进制：$CARGO_HOME/registry/src/<镜像>-<哈希>/<crate>/…，
+# 带着用户名和用的是哪个镜像。用 --remap-path-prefix 换成固定的前缀（cargo 1.98 的 trim-paths 还没
+# 稳定）。它只改源码路径，改不了 env!("CARGO_MANIFEST_DIR") 这类字面量，所以后面还要用 strings 检查。
+# 参数经 CARGO_ENCODED_RUSTFLAGS 传（\037 分隔，路径里有空格也不拆开）。它会盖掉 RUSTFLAGS 和
+# config 里的 rustflags，所以这些设了就不打包，免得悄悄丢掉用户的设置。
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+# cargo 读的配置：当前目录和每一级上级目录的 .cargo/config.toml，再加 $CARGO_HOME 下的。
+rustflags_set_by() {
+    dir=$PWD
+    while :; do
+        set -- "$@" "$dir/.cargo/config.toml" "$dir/.cargo/config"
+        [ "$dir" != / ] || break
+        dir=$(dirname "$dir")
+    done
+    for file in "$@" "$cargo_home/config.toml" "$cargo_home/config"; do
+        [ -f "$file" ] && grep -q rustflags "$file" && echo "$file"
+    done
+    env | sed -n -E 's/^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|CARGO_TARGET_[A-Z0-9_]+_RUSTFLAGS)=.*/\1/p'
+}
+set_by=$(rustflags_set_by | sort -u)
+[ -z "$set_by" ] || {
+    echo "$0: rustflags are already set, and the path remapping below would override them:" >&2
+    echo "$set_by" | sed 's/^/  /' >&2
+    exit 2
+}
+flags=
+remap() { flags="$flags${flags:+$(printf '\037')}--remap-path-prefix=$1=$2"; }
+for index in "$cargo_home"/registry/src/*/; do
+    [ -d "$index" ] && remap "$index" /cargo/registry/src/index/
+done
+remap "$cargo_home/git/checkouts/" /cargo/git/checkouts/
+remap "$PWD/" ""
+
 # cargo 不把 MACOSX_DEPLOYMENT_TARGET 算进是否重编的判断，上次按别的值编过时不会重新链接。
-# 最低版本由最后的链接决定，所以只清掉这两个 crate，依赖不用重编。
+# 最低版本由最后的链接决定，所以只清掉这两个 crate，依赖不用重编（rustflags 变了 cargo 自己会重编）。
 cargo clean --release -p kelp-app -p kelp-cli
-MACOSX_DEPLOYMENT_TARGET=$min_macos cargo build --release -p kelp-app -p kelp-cli
+MACOSX_DEPLOYMENT_TARGET=$min_macos CARGO_ENCODED_RUSTFLAGS=$flags \
+    cargo build --release -p kelp-app -p kelp-cli
 version=$(cargo pkgid -p kelp-app | sed 's/.*[#@]//')
 
 # 先在 mktemp -d 建的临时目录里组装、签名、校验，全部成功才换掉旧的 Kelp.app：中途失败时旧的
@@ -53,6 +94,26 @@ for bin in Kelp kelp-cli; do
     dsymutil "$app/Contents/MacOS/$bin" -o "$tmp/$bin.dSYM" 2>"$tmp/dsymutil.log" ||
         { cat "$tmp/dsymutil.log" >&2; exit 1; }
     strip "$app/Contents/MacOS/$bin"
+done
+
+# 包里不能有本机的绝对路径（$HOME、工作区）。strings 把相邻的字符串连成一行，所以按子串找，
+# 报错时从路径开头打印一段。
+# 放行一处，第 1 阶段删掉：shell_integration 开发时找脚本的回退路径是 env!("CARGO_MANIFEST_DIR")
+# 的字面量（crates/kelp-app，搬进 kelp-appcore 以后是 crates/kelp-appcore），remap 改不了它；第 1
+# 阶段这条回退只在 debug 构建里编译（docs/design/macos-shell.md）。只放行后面不跟 / 的，
+# 这个 crate 里的文件路径照样算。
+for bin in Kelp kelp-cli; do
+    leaks=$(strings -a "$app/Contents/MacOS/$bin" | HOME_DIR=$HOME WORKSPACE=$PWD perl -ne '
+        s{\Q$ENV{WORKSPACE}\E/crates/kelp-app(?:core)?+(?!/)}{}g;
+        for my $dir ($ENV{HOME_DIR}, $ENV{WORKSPACE}) {
+            my $at = index($_, $dir);
+            if ($at >= 0) { print substr($_, $at, 160), "\n"; last }
+        }')
+    [ -z "$leaks" ] || {
+        echo "$bin contains absolute paths from this machine:" >&2
+        echo "$leaks" | head -20 >&2
+        exit 1
+    }
 done
 
 cat > "$app/Contents/Info.plist" <<EOF
@@ -97,8 +158,13 @@ plutil -lint -s "$app/Contents/Info.plist"
 cp assets/icon/Kelp.icns "$app/Contents/Resources/Kelp.icns"
 
 # zsh 的 shell integration 脚本，app 在 Contents/Resources/shell-integration/zsh 里找
-# （docs/design/shell-integration.md §6）。cp -R 连同 .zshrc 这类点文件一起拷。
-cp -R crates/kelp-app/shell-integration "$app/Contents/Resources/shell-integration"
+# （docs/design/shell-integration.md §6）。cp -R 连同 .zshrc 这类点文件一起拷。少了哪个启动文件，
+# app 只写一条 warn、新 tab 不注入，所以在这里检查，缺了就打包失败。
+cp -R crates/kelp-appcore/shell-integration "$app/Contents/Resources/shell-integration"
+for file in .zshenv .zprofile .zshrc .zlogin; do
+    [ -f "$app/Contents/Resources/shell-integration/zsh/$file" ] ||
+        { echo "missing shell integration script: zsh/$file" >&2; exit 1; }
+done
 
 scripts/third-party-licenses.sh "$app/Contents/Resources/THIRD_PARTY_LICENSES.html"
 

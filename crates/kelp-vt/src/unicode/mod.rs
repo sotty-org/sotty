@@ -161,6 +161,18 @@ pub fn width(c: char) -> u8 {
 mod tests {
     use super::*;
 
+    /// `grapheme::BreakState::push_after` 依赖这一条：肤色修饰符能接上的两类前一个码点
+    /// （Emoji_Modifier_Base、Prepend）都没有 InCB，所以修饰符不会延续 Linker 序列。
+    #[test]
+    fn modifier_bases_and_prepend_have_no_incb() {
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            let p = props(c);
+            if p.emoji_modifier_base() || p.gcb() == Gcb::Prepend {
+                assert_eq!(p.incb(), InCB::None, "U+{:04X}", c as u32);
+            }
+        }
+    }
+
     /// `single_breaks_before` 说断开的，断字状态机也必须断开。按属性值去重后两两检查。
     #[test]
     fn single_breaks_before_agrees_with_is_break() {
