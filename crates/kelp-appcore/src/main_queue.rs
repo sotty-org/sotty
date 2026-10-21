@@ -16,6 +16,9 @@ pub trait Waker: Send + Sync {
     fn wake(&self);
 }
 
+/// 换回队列里的缓冲区容量超过它就收缩：PTY 输出暴涨时的一大批过去以后，不一直占着那块内存。
+const KEEP_CAPACITY: usize = 4096;
+
 struct State<M> {
     queue: Vec<M>,
     /// 主线程那头（[`MainQueue`]）没了。
@@ -76,7 +79,8 @@ impl<M> MainQueue<M> {
     /// 主线程调：按发送顺序取走全部消息，放进 `out`。
     ///
     /// `out` 是空的时候和内部的缓冲区整个交换，调用方处理完 `clear` 掉、下一轮再传进来，两边的
-    /// 容量都留着，稳态下不分配内存。`out` 不空时接在后面。
+    /// 容量都留着，稳态下不分配内存。换进队列的缓冲区超过 [`KEEP_CAPACITY`] 条时收缩。`out`
+    /// 不空时接在后面。
     ///
     /// 处理这一批时又 send 的消息不会进这一批：它进的是换进去的那个空缓冲区，会再叫醒一次，
     /// 下一轮才取到。
@@ -84,6 +88,9 @@ impl<M> MainQueue<M> {
         let mut state = self.shared.lock();
         if out.is_empty() {
             std::mem::swap(&mut state.queue, out);
+            if state.queue.capacity() > KEEP_CAPACITY {
+                state.queue.shrink_to(KEEP_CAPACITY);
+            }
         } else {
             out.append(&mut state.queue);
         }
@@ -194,6 +201,7 @@ mod tests {
         tx.send(1);
         queue.take_into(&mut out);
         assert_eq!(out, [1]);
+        assert_ne!(out.as_ptr(), ours, "swapped, not appended");
         out.clear();
         // 第一轮换进去的是我们那个容量 64 的缓冲区，这 10 条不用扩容，第二轮原样换回来。
         for n in 0..10 {
@@ -202,6 +210,26 @@ mod tests {
         queue.take_into(&mut out);
         assert_eq!(out.as_ptr(), ours);
         assert_eq!(out.len(), 10);
+    }
+
+    #[test]
+    fn a_burst_does_not_keep_its_capacity() {
+        let (queue, tx, _) = queue();
+        let mut out = Vec::new();
+        for n in 0..10_000 {
+            tx.send(n);
+        }
+        queue.take_into(&mut out);
+        assert!(out.capacity() >= 10_000);
+        out.clear();
+        // 大缓冲区换回队列时收缩，下一轮换出来的就是收缩过的。
+        tx.send(1);
+        queue.take_into(&mut out);
+        out.clear();
+        tx.send(2);
+        queue.take_into(&mut out);
+        assert_eq!(out, [2]);
+        assert!(out.capacity() < 10_000, "{}", out.capacity());
     }
 
     #[test]
@@ -260,6 +288,52 @@ mod tests {
         let mut out = Vec::new();
         queue.take_into(&mut out);
         assert_eq!(out, [1, 99]);
+    }
+
+    /// 主线程只在被叫醒时才取：漏一次叫醒，排着的消息就再没人取（afb 的变异：判空和 push
+    /// 分两次拿锁，第 0 轮就卡住）。
+    #[test]
+    fn no_wake_is_lost_under_contention() {
+        const THREADS: u32 = 8;
+        const EACH: u32 = 20_000;
+        struct Signal(Mutex<mpsc::Sender<()>>);
+        impl Waker for Signal {
+            fn wake(&self) {
+                let _ = self.0.lock().unwrap().send(());
+            }
+        }
+        for round in 0..5 {
+            let (signal, woken) = mpsc::channel();
+            let queue = MainQueue::new(Arc::new(Signal(Mutex::new(signal))));
+            let senders: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let tx = queue.sender();
+                    std::thread::spawn(move || {
+                        for i in 0..EACH {
+                            tx.send(t * EACH + i);
+                        }
+                    })
+                })
+                .collect();
+            let mut got = 0;
+            let mut out = Vec::new();
+            while got < (THREADS * EACH) as usize {
+                if woken.recv_timeout(Duration::from_secs(3)).is_err() {
+                    queue.take_into(&mut out);
+                    panic!(
+                        "round {round}: no wake for 3 s, {} received, {} left queued",
+                        got,
+                        out.len()
+                    );
+                }
+                queue.take_into(&mut out);
+                got += out.len();
+                out.clear();
+            }
+            for s in senders {
+                s.join().unwrap();
+            }
+        }
     }
 
     #[test]
