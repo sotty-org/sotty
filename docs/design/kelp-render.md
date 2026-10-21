@@ -718,7 +718,22 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     - opacity 1：p50 1.822 ms，p99 2.754 ms；
     - opacity 0.9：p50 1.816 ms，p99 2.319 ms；
     - 没有差别，p99 的波动是噪声。透明只改了清屏色；这个 bench 每个格子都设了背景色，也走不到底色的替换管线。
-  - 窗口合成多出来的开销（WindowServer CPU、GPU 功耗）：`experiments/glass-bench` 的配置 T 对比 A（`CONFIGS="A T" ./run.sh`），要开真实窗口，由用户在安静时段运行。
+  - 建替换管线的耗时：【实测，2026-10-22，M5，debug 构建，离屏】从 1 第一次切到 0.9 时 `set_background_opacity` 用 6.3–8.5 ms（5 个新进程各量一次），之后再切 0。这一下发生在启动或配置重载时，不在画帧里。Metal 的着色器缓存在进程之间可能是热的，冷启动可能更慢。
+  - 不透明时和改动前完全一样：【实测】opacity 1 时，一个 pane、一个 pane 加 OSC 11、两个 pane 加 OSC 11 三个画面离屏渲染的 RGBA，和 d58b476d 逐字节相同。
+  - 窗口合成多出来的开销：`experiments/glass-bench`（配置见它的 README），用户 2026-10-21 用电池跑了一轮（`results/20261021-222931`，没测功耗，也没测接电源）。full 状态（每个 vsync 整屏重画）：
+
+    | 配置 | WindowServer CPU 中位数 | 每 1000 帧折算 |
+    |---|---|---|
+    | A 纯色侧栏，不透明 | 35.0%（不可信，见下） | 6.4（只有 rep0 可信） |
+    | B 玻璃侧栏在 Metal 层旁边 | 44.5% | 6.1–6.4 |
+    | C 玻璃侧栏盖在 Metal 层上 | 44.0% | 5.9–6.1 |
+    | D 透明 0.9 + `NSVisualEffectView` | 36.0% | 4.3–5.2 |
+    | E 透明 0.9 + `NSGlassEffectView` | 32.3% | 4.4–4.6 |
+    | T 透明 0.9，不模糊 | 39.2% | 5.0–5.4 |
+
+    - A 的 rep1、rep2 只上屏了 5004 和 3083 帧，最大帧间隔 8.3 和 16.7 ms。【推断】中途有帧没有上屏，原因不明，所以这两次不算。
+    - idle 和 spinner 两种状态，各配置的差别都在噪声里。
+    - 【推断】玻璃侧栏和透明背景都没看到额外的合成开销。只有一轮、只用电池、机器上还有别的程序，不能当成结论。
 - **还没做**：
   - 模糊。以后做的话只用公开 API（`NSVisualEffectView` 或 `NSGlassEffectView`），不用 `CGSSetWindowBackgroundBlurRadius` 这类私有 API。
   - Swift 外壳（macos-shell.md）的窗口要做同样的切换。
