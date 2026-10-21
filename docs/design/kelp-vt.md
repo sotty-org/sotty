@@ -178,7 +178,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
   - 字符在最后一列变宽时，本行留一个 spacer head，整个簇折到下一行。
   - 并不进前一个簇的零宽码点（ZWSP、U+2028 等）直接丢掉。
 
-**对照**（单位是格数）。kelp 和 libghostty 是 difftest 实测；unicode-width 0.2.1 用 `str::width()`、string-width 7.2.0 用 node，都是在本机实测：
+**对照**（单位是格数）。kelp 和 libghostty 是 difftest 实测，kelp 一列是单码点宽度改成跟 libghostty 以后、2027 还没实现时的值；unicode-width 0.2.1 用 `str::width()`、string-width 7.2.0 用 node，都是在本机实测：
 
 | 输入 | kelp 现在 | libghostty 关 | libghostty 开 | unicode-width 0.2.1（Codex） | string-width 7.2.0（Claude Code 的近似） |
 |---|---|---|---|---|---|
@@ -186,13 +186,13 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | ⌚︎（带 VS15） | 2 | 2 | 1 | 1 | 2 |
 | 👨‍👩‍👧（ZWJ） | 6 | 6 | 2 | 2 | 2 |
 | 👍🏽（肤色） | 4 | 4 | 2 | 2 | 2 |
-| 🇺🇸（国旗） | 2 | 4 | 2 | 2 | 2 |
-| 单个 RI | 1 | 2 | 2 | 1 | 1 |
+| 🇺🇸（国旗） | 4 | 4 | 2 | 2 | 2 |
+| 单个 RI | 2 | 2 | 2 | 1 | 1 |
 | 1️⃣（keycap） | 1 | 1 | 2 | 2 | 2 |
 | कि、क्ष、U+0600+数字 | 2（两格） | 2（两格） | 2（一个簇） | 2 | 1 |
 | ✳ ⏺ ✔（单码点） | 1 | 1 | 1 | 1 | 2 |
 | ✳️（✳ 带 VS16） | 1 | 1 | 2 | 2 | 2 |
-| ⸺ U+2E3A | 1 | 2 | 2 | 1 | 1 |
+| ⸺ U+2E3A | 2 | 2 | 2 | 1 | 1 |
 
 **CLI 和录像**
 
@@ -205,7 +205,10 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 1. 默认打开 2027，和 Ghostty app 的默认一致。理由：两个 CLI 对 emoji 簇（VS16、ZWJ、肤色、国旗、keycap）都按 2 格算，只有打开才对得上；模型回复里 ⚠️ ✔️ 这类字符很常见；CLI 自己界面上用的单码点字符不受影响。代价（Ghostty 文档写明的同一个取舍）：zsh 的 zle、readline 按 wcwidth 逐码点算宽度，用户在提示符里输入带 VS16 或 ZWJ 的 emoji 时，光标会错位。
 2. 是否让宿主可配置（类似 Ghostty 的 `grapheme-width-method`）：要在 `TermConfig` 里加字段，属于跨 crate 接口，先和 orchestrator 对齐。v1 也可以只定默认值、不加配置。
 3. DECRQM 按实际状态报 1 或 2（现在报 0，表示不认识）；`?2027l` 回到逐码点的算法；RIS、DECSTR 回到默认值。
-4. 单码点宽度现在就有 4 处和 libghostty 不一致，而且不在差异清单里（【事实】difftest 实测，2027 关闭时）：RI（kelp 1，libghostty 2）、U+2E3A/2E3B（1 对 2）、U+2028/2029（kelp 自己占一格，libghostty 挂到前一格）、不是 Prepend 也不是 default ignorable 的 Cf，例如 U+FFF9（kelp 挂到前一格，libghostty 占 1 格）。建议改 `gen_unicode.py` 跟 libghostty。单个 RI 是例外的取舍：两个 CLI 都算 1，但单个 RI 很少见，跟主参照更简单。
+4. 单码点宽度已经改成跟 libghostty（orchestrator 定，`gen_unicode.py` 移植 uucode 和 Ghostty 的宽度公式）。改之前 difftest 逐码点比出 50 个不一致：RI（kelp 1，libghostty 2）、U+2E3A/2E3B（1 对 2）、U+2028/2029（kelp 自己占一格，libghostty 挂到前一格）、U+115F（2 对 0，它是 default ignorable）、不是 Prepend 也不是 default ignorable 的 Cf，例如 U+FFF9（kelp 挂到前一格，libghostty 占 1 格）。现在由 `tests/widths.rs` 逐码点守着。取舍：
+   - RI、U+2E3A/2E3B、U+115F、U+2028/2029 这 31 个码点跟 libghostty，不跟 unicode-width。【事实】Codex 编进的 0.2.1 和 kelp-render 用的 0.2.2 在这 31 个码点上宽度相同（本机逐码点比过：RI、U+2E3A/2E3B、U+2028/2029 都是 1，U+115F 是 2）。string-width 只测过 RI 和 U+2E3A，也和 unicode-width 相同（见上表）。单个 RI、长破折号、填充符和行分隔符在 CLI 输出里都很少见，跟主参照更简单。
+   - 2027 关闭时国旗是两个宽字符，占 4 列，和 libghostty 一样；2027 打开时两个 RI 合成一个簇，占 2 列。所以宽度表和 2027 一起合入，中间不出现默认 4 列的国旗。
+   - 【事实】已知差异：kelp-render 的预编辑（IME）宽度用 unicode-width 0.2.2，和网格的宽度不一致。本机逐码点比（U+00A0 起）共 1144 个码点不同（换成 0.2.1 是 1341 个，它的 Unicode 版本更老），其中上面 31 个是这次改宽度表新增的，其余在改之前就有。【推断】其余的主要来自 UCD 版本不同和未分配码点的默认宽度，没有逐一分类。2027 合入后由 orchestrator 安排 kelp-render 评估要不要改用 kelp-vt 的宽度。
 5. difftest：libghostty-vt 默认关，kelp 改成默认开以后，对照时先给 libghostty 发 `?2027h`。CASES 开、关两套都跑，覆盖 ZWJ、肤色、VS15/VS16、国旗（成对、单个 RI）、行尾变宽。
 
 **实现要点**（定了以后再做）
@@ -535,7 +538,7 @@ cargo-fuzz（libFuzzer）的目标：
 
 | # | 问题 | 当前判断 | 何时决定 |
 |---|---|---|---|
-| 1 | 宽度计算要和 Claude Code（Bun.stringWidth）、Codex（unicode-width 0.2）一致，默认开不开 2027 | 调查结论和建议见 §3.7：建议默认开；Bun.stringWidth 的实测【待验证】 | M3，待 orchestrator 定 |
+| 1 | 宽度计算要和 Claude Code（Bun.stringWidth）、Codex（unicode-width 0.2）一致，默认开不开 2027 | 调查结论和建议见 §3.7：建议默认开；Bun.stringWidth 的实测【待验证】。单码点宽度已定跟 libghostty：RI、U+2E3A/2E3B、U+115F、U+2028/2029 跟 libghostty 不跟 unicode-width；2027 关闭时国旗占 4 列，和 libghostty 一致（§3.7 建议 4） | M3，待 orchestrator 定 |
 | 2 | DEC 2026 超时取 1000 ms（Ghostty）还是 150 ms（alacritty） | 先定 1000 ms，可配置 | M2 录制验证 |
 | 3 | safe 的多块 Page 能否达到内存目标；SGR 密集负载能否 ≥ alacritty（Ghostty 在这一项是输的） | 【推断】可以，§3.2、§3.3 有估算和对策 | M1 实测；不达标就先优化样式路径，再考虑单块页 |
 | 4 | vte fork 的维护：上游有改动时要合并 | 每季度 diff 一次；补丁尽量向上游提 PR | 持续 |
@@ -553,7 +556,7 @@ cargo-fuzz（libFuzzer）的目标：
 | crate | `crates/kelp-vt`（解析器、Unicode 表）、`crates/kelp-vt-difftest`（差分框架），都是 `publish = false` |
 | vte fork | 导入一个 commit，P-1/P-2/P-3 各一个 commit，按 MIT 使用，改动处标 `Kelp:`。上游 31 个测试加新增 9 个，全部通过 |
 | 解析器微基准 | 见下表。【事实】实测，但机器 load average 8–17（其他会话在编译），误差约 ±15% |
-| Unicode | `tools/gen_unicode.py` 从 UCD 18.0 生成 56 KB 两级表（宽度、GCB、ExtPict、InCB、emoji 变体）。grapheme 断字器通过官方 GraphemeBreakTest 全部 853 条。【事实】UCD 18 的 GB9c 不再要求 Linker 前面有 Consonant |
+| Unicode | `tools/gen_unicode.py` 从 UCD 18.0 生成 56 KB 两级表（宽度、GCB、ExtPict、InCB、emoji 变体）。单个码点的宽度按 uucode 的公式算，和 libghostty（2027 关）逐码点一致，difftest `tests/widths.rs` 比较 U+00A0 以上的全部码点。grapheme 断字器通过官方 GraphemeBreakTest 全部 853 条。【事实】UCD 18 的 GB9c 不再要求 Linker 前面有 Consonant |
 | 差分框架 | alacritty 和 libghostty 两个参照，归一化 dump 逐格比较（文本、宽字符、样式、软换行、光标含 pending wrap、alt screen、scrollback 行数）；支持按块回放 `.kelprec` |
 | 参照互比 | vt-bench 6 个负载：alacritty 和 libghostty **逐格完全一致**（比 vt-bench 原来只比文本更严格）。手写 19 个用例里 17 个一致，两处分歧和一处合成录制里的 reflow 分歧写进了 `divergences.toml` |
 
