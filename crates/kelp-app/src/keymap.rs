@@ -463,11 +463,11 @@ mod tests {
         );
     }
 
-    /// 单按 Fn 不关退出的 tab，死键关：两者在 kelp_core 里都是 Unidentified，靠
+    /// 单按 Fn 不关退出的 pane，死键关：两者在 kelp_core 里都是 Unidentified，靠
     /// `modifier_only` 分开（现有行为，第 7 步换中立类型时锁住）。
     #[test]
-    fn exited_tab_closes_on_dead_keys_but_not_on_modifiers_alone() {
-        use kelp_appcore::input::closes_exited_tab;
+    fn exited_pane_closes_on_dead_keys_but_not_on_modifiers_alone() {
+        use kelp_appcore::input::closes_exited_pane;
 
         let input = |logical: &WKey, mods: ModifiersState| {
             let mut p = parts(logical, logical, KeyCode::KeyE);
@@ -482,12 +482,15 @@ mod tests {
         let none = ModifiersState::empty();
         let dead = WKey::Dead(Some('´'));
         assert_eq!(key(&dead), Key::Unidentified);
-        assert!(closes_exited_tab(&input(&dead, none)));
-        assert!(closes_exited_tab(&input(
+        assert!(closes_exited_pane(&input(&dead, none)));
+        assert!(closes_exited_pane(&input(
             &WKey::Character("a".into()),
             none
         )));
-        assert!(closes_exited_tab(&input(&WKey::Named(WNamed::Enter), none)));
+        assert!(closes_exited_pane(&input(
+            &WKey::Named(WNamed::Enter),
+            none
+        )));
         for named in [
             WNamed::Fn,
             WNamed::FnLock,
@@ -500,16 +503,16 @@ mod tests {
             WNamed::Symbol,
         ] {
             assert!(
-                !closes_exited_tab(&input(&WKey::Named(named), none)),
+                !closes_exited_pane(&input(&WKey::Named(named), none)),
                 "{named:?}"
             );
         }
         // Cmd+T（新 tab 由命令表处理）、Cmd+Tab（切应用）。
-        assert!(!closes_exited_tab(&input(
+        assert!(!closes_exited_pane(&input(
             &WKey::Character("t".into()),
             ModifiersState::SUPER
         )));
-        assert!(!closes_exited_tab(&input(
+        assert!(!closes_exited_pane(&input(
             &WKey::Named(WNamed::Tab),
             ModifiersState::SUPER
         )));

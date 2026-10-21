@@ -243,9 +243,12 @@ pub struct Divider {
     - ⌘W 关 pane：tab 里还有别的 pane 时，pane 在跑就问 "Close pane?"（`Pending::ClosePane`）；只剩一个 pane 时走关 tab 的确认。pane 关掉时撤掉针对它的确认（`Sheets::pane_closed`）。
     - 粘贴的确认记住发起时的 pane（`Pending::Paste` 带 `pane`），确认期间焦点换到别的 pane 也粘到原来那个；切走 tab 照旧作废。
     - 改名作用于 tab：tab 里每个 pane 都设上这个名字，分屏出来的新 pane 也跟着设，所以焦点换到哪个 pane 都显示它。
-    - tab 栏：标题用焦点 pane 的；状态图标取所有 pane 里最要紧的（Blocked > Error > 没看过的 Done > Working，`TabStatus::summary`）；所有 pane 都退出了才算退出；有一个 pane 在绕过权限确认就标出来。
-    - Dock：角标按 tab 数（tab 里有一个 pane 是 Blocked 或没看过的 Done 就算）；"跳一下"按 pane 记（`Attention<PaneId>`），同一个 tab 里另一个 pane 新变成 Blocked 也算新的一次。用户看着活动 tab 时，画出来的 pane（放大时只有放大的那个）的 Done 都算已读。
+    - tab 栏：标题用焦点 pane 的；状态图标取所有 pane 里最要紧的（Blocked > 没看过的 Done > Error > Working，`TabStatus::summary`，kelp-f6 定：Error 看过了也不会消失，没看过的 Done 才是新消息，否则一个旧的 Error 会一直盖住它）；所有 pane 都退出了才算退出；有一个 pane 在绕过权限确认就标出来。
+    - Dock：角标按 tab 数、按 pane 判断：tab 里有一个用户看不到的 pane 是 Blocked 或没看过的 Done 就算这个 tab，不看汇总出来的那一个状态（`attention::badge_count`）。"跳一下"按 pane 记（`Attention<PaneId>`），同一个 tab 里另一个 pane 新变成 Blocked 也算新的一次。
+    - "用户看得到"在角标、跳一下和已读里是同一个定义（`session::shown`）：窗口有焦点、活动 tab 里画出来的 pane，放大时只有放大的那个，藏起来的算没在看。布局变了（还原放大、关 pane）也会把新露出来的 pane 的 Done 算已读，不只是切焦点的时候。
+    - 子进程退出的 pane 里按普通键只关这个 pane（`closes_exited_pane`），兄弟 pane 照常跑；最后一个 pane 时连 tab 一起关。
     - session list 列出每一个 pane，`active` 只给活动 tab 的焦点 pane。
+    - 【待做，3.6 之后】热路径上的分配：`PaneTree::panes()` 每帧每个 tab 分配一次（经 `tab_bar_key`、`tab_shown`）；`sync_attention` 里是 O(P²)；`split_chrome::shapes` 每帧分配一个 Vec。给 `PaneTree` 加一个不分配的叶子迭代器，`shapes` 直接写进 `UiList`。
     - tab 关掉以后才到的 OSC 52 照样写剪贴板（不改，和分屏之前一样）：`printf` 写完 OSC 52 紧接着 `exit` 这种用法要它生效。
 
 ## 5. app 这一侧按 pane 存的状态

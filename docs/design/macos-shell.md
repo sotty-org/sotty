@@ -294,7 +294,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
    - `confirm()` 用 `runModal`，在 App 被借用时跑嵌套 run loop。用到它的有关 tab、关多个 tab、退出、打开链接（`app.rs:3524`、`:4109`）。
    - `validateMenuItem` 随时会回调。
    - 第 0 阶段先把 `confirm` 全部改成异步请求加结果回调。`confirm_sheet` 和 terminate 已经是这种形态。
-3. **按键模型**：`HeldKeys` 以 winit 的 `PhysicalKey` 为键，`commands::Chord` 和 `closes_exited_tab` 写在 winit 的类型上。要先定中立的 `KeyInput`（§3.4），`HeldKeys` 改用 `PhysicalKeyId`。
+3. **按键模型**：`HeldKeys` 以 winit 的 `PhysicalKey` 为键，`commands::Chord` 和 `closes_exited_pane` 写在 winit 的类型上。要先定中立的 `KeyInput`（§3.4），`HeldKeys` 改用 `PhysicalKeyId`。
 4. **帧调度**：`about_to_wait`、`new_events`、`ControlFlow::WaitUntil` 要换成 `tick() -> Option<Instant>` 加 `frame()`。Resized 时要在同一个 CA 事务里同步画一帧（`app.rs:3106-3121`）。
 5. **几何从拉取改成推送**：`chrome_input` 现在每轮都从 ns_view 拉标题栏几何（`app.rs:3756-3797`），要改成前端在窗口和全屏通知里推送。
 
