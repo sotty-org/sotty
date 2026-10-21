@@ -74,6 +74,9 @@ pub const CASES: &[(&str, &[u8])] = &[
     ),
     ("flags", "\u{1f1fa}\u{1f1f8}\u{1f1ef} x".as_bytes()),
     ("keycap", "1\u{fe0f}\u{20e3}#\u{20e3}x".as_bytes()),
+    // 批量写入里接上前一个字符：SpacingMark 并进 CJK 的簇，韩文字母拼成音节。
+    ("spacing_mark_after_cjk", "a中\u{93f}x".as_bytes()),
+    ("hangul_jamo", "\u{1100}\u{1161}\u{11a8}x".as_bytes()),
     // VS16 把最后一列的 ❤ 变宽：放不下，折到下一行。
     (
         "vs16_widen_at_edge",
