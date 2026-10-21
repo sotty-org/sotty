@@ -5693,9 +5693,9 @@ mod tests {
     }
 
     /// 窗口是一个不挂在任何窗口上的 CAMetalLayer：不开窗口、不抢焦点（kelp-render
-    /// `tests/surface_layer.rs` 的做法）。wgpu-hal 建 surface 时自己 retain 了 layer
-    /// （wgpu-hal 30.0.1 `metal/surface.rs:46-48`），字段按声明顺序 drop（Session 先放掉
-    /// 渲染器、layer 后放）只是多一层保险。
+    /// `tests/it/surface_layer.rs` 的做法）。wgpu-hal 建 surface 时自己 retain
+    /// 了 layer（wgpu-hal 30.0.1 `metal/surface.rs:46-48`），字段按声明顺序 drop（Session
+    /// 先放掉渲染器、layer 后放）只是多一层保险。
     #[cfg(target_os = "macos")]
     struct Offscreen {
         app: Session,

@@ -320,27 +320,107 @@ impl Node {
         }
     }
 
-    /// 同方向连着的 split 里，沿这个方向排了几个 pane（等分时的权重）
-    fn weight(&self, axis: Axis) -> f32 {
+    /// 同方向连着的这一串 split 的成员（叶子，或者另一个方向的子树）沿 axis 的最小长度，从前往后
+    fn chain_mins(&self, axis: Axis, m: &Metrics, out: &mut Vec<f32>) {
         match self {
             Node::Split {
                 axis: own, a, b, ..
-            } if *own == axis => a.weight(axis) + b.weight(axis),
-            _ => 1.0,
+            } if *own == axis => {
+                a.chain_mins(axis, m, out);
+                b.chain_mins(axis, m, out);
+            }
+            _ => out.push(self.min_len(axis, m)),
         }
     }
 
-    /// 等分这个 split 和它下面同方向的子树；`all` 时也进入不同方向的子树
-    fn equalize(&mut self, all: bool) {
-        if let Node::Split { axis, ratio, a, b } = self {
-            let (wa, wb) = (a.weight(*axis), b.weight(*axis));
-            *ratio = wa / (wa + wb);
-            for child in [a, b] {
-                let same = matches!(**child, Node::Split { axis: c, .. } if c == *axis);
-                if all || same {
-                    child.equalize(all);
+    /// 按每个成员分到的长度（物理像素，从前往后）设这一串 split 的比例，返回这个节点占的长度
+    fn set_chain(&mut self, axis: Axis, shares: &[f32], next: &mut usize, div: f32) -> f32 {
+        match self {
+            Node::Split {
+                axis: own,
+                ratio,
+                a,
+                b,
+            } if *own == axis => {
+                let la = a.set_chain(axis, shares, next, div);
+                let lb = b.set_chain(axis, shares, next, div);
+                if la + lb > 0.0 {
+                    *ratio = la / (la + lb);
+                }
+                la + div + lb
+            }
+            _ => {
+                *next += 1;
+                shares[*next - 1]
+            }
+        }
+    }
+
+    /// 等分这个 split 和它下面同方向的子树（`rect` 是这个节点占的矩形）；`all` 时也进入不同方向的
+    /// 子树。同方向连着的一串 split 当成一排成员一起分（注水）：先每个成员等分，分到的比自己的
+    /// 最小长度小的固定成最小长度，剩下的在其余成员之间再等分，直到不变。所以一个成员放不下时，
+    /// 缺口由其余成员平摊，和它排在第几个无关
+    fn equalize(&mut self, rect: Px, m: &Metrics, all: bool) {
+        let Node::Split { axis, .. } = self else {
+            return;
+        };
+        let axis = *axis;
+        let mut mins = Vec::new();
+        self.chain_mins(axis, m, &mut mins);
+        let n = mins.len();
+        let avail = (rect.len(axis) - (n - 1) as f32 * m.div).max(0.0);
+        let mut fixed = vec![false; n];
+        let mut shares = vec![avail / n as f32; n];
+        loop {
+            let free = fixed.iter().filter(|f| !**f).count();
+            if free == 0 {
+                // 全都放不下：按最小长度的比例分
+                shares.clone_from(&mins);
+                break;
+            }
+            let rest: f32 = avail
+                - mins
+                    .iter()
+                    .zip(&fixed)
+                    .filter(|(_, f)| **f)
+                    .map(|(min, _)| min)
+                    .sum::<f32>();
+            let each = rest / free as f32;
+            let mut changed = false;
+            for i in 0..n {
+                if fixed[i] {
+                    shares[i] = mins[i];
+                } else if each < mins[i] {
+                    fixed[i] = true;
+                    changed = true;
+                } else {
+                    shares[i] = each;
                 }
             }
+            if !changed {
+                break;
+            }
+        }
+        self.set_chain(axis, &shares, &mut 0, m.div);
+        if all {
+            self.equalize_members(axis, rect, m);
+        }
+    }
+
+    /// 按新的比例往下切出这一串的每个成员，各自（另一个方向的 split）再等分
+    fn equalize_members(&mut self, axis: Axis, rect: Px, m: &Metrics) {
+        match self {
+            Node::Split {
+                axis: own,
+                ratio,
+                a,
+                b,
+            } if *own == axis => {
+                let (ra, _, rb) = rect.cut(axis, a_len(rect, axis, *ratio, m.div), m.div);
+                a.equalize_members(axis, ra, m);
+                b.equalize_members(axis, rb, m);
+            }
+            _ => self.equalize(rect, m, true),
         }
     }
 
@@ -706,7 +786,9 @@ impl PaneTree {
     /// pane 小于 min 时（另一个方向的子树里排了好几个），那里按 min 来，不严格等分
     pub fn equalize(&mut self, p: &LayoutParams) {
         self.zoomed = false;
-        self.root.equalize(true);
+        let m = Metrics::new(p);
+        self.root.equalize(m.area, &m, true);
+        // 注水已经照顾了最小长度，这一遍只补取整差出来的 1 px
         self.fit(p);
     }
 
@@ -714,8 +796,12 @@ impl PaneTree {
     /// 看不到分隔线，只是和 [`PaneTree::equalize`] 保持一致）
     pub fn equalize_at(&mut self, divider: DividerId, p: &LayoutParams) {
         self.zoomed = false;
+        let m = Metrics::new(p);
+        let Some((_, rect)) = self.split_rect(divider, &m) else {
+            return;
+        };
         if let Some(node) = self.node_mut(divider) {
-            node.equalize(false);
+            node.equalize(rect, &m, false);
             self.fit(p);
         }
     }
@@ -1120,10 +1206,93 @@ mod tests {
         let mut t = build();
         t.equalize(&p);
         check(&t, "equalize");
+        // 缺口由 A、B 平摊：(1600 − 2 × 2 − 726) / 2 = 435 px
+        let l = layout(&t, &p);
+        assert_eq!(l.rect_of(a).unwrap().w, 217.5);
+        assert_eq!(l.rect_of(b).unwrap().w, 217.5);
         let mut t = build();
         let root = layout(&t, &p).dividers[0].id;
         t.equalize_at(root, &p);
         check(&t, "equalize_at");
+    }
+
+    #[test]
+    fn equalize_shares_the_shortfall_regardless_of_position() {
+        let p = params();
+        // 按最小尺寸 0 分出来，再按最小 90 点等分
+        let loose = LayoutParams {
+            min: (0.0, 0.0),
+            ..p
+        };
+        for x_first in [false, true] {
+            let mut ids = PaneIds::default();
+            let [a, b, c, e, x, d1, d2, d3, d4] = std::array::from_fn(|_| ids.alloc());
+            // 根上一排 5 个，X 在最左或最右；X 再分成上 1 下 4，至少要 4 × 90 + 3 条线 = 363 点
+            let row = if x_first {
+                [x, a, b, c, e]
+            } else {
+                [a, b, c, e, x]
+            };
+            let mut t = PaneTree::new(row[0]);
+            for w in row.windows(2) {
+                assert!(t.split(w[0], SplitDir::Right, w[1], &loose));
+            }
+            assert!(t.split(x, SplitDir::Down, d1, &loose));
+            for (from, to) in [(d1, d2), (d2, d3), (d3, d4)] {
+                assert!(t.split(from, SplitDir::Right, to, &loose));
+            }
+            t.equalize(&p);
+            let l = layout(&t, &p);
+            let w = |id| l.rect_of(id).unwrap().w;
+            // 其余 4 个平分剩下的：(1600 − 4 × 2 − 726) / 4 = 216.5 px，取整到像素
+            for id in [a, b, c, e] {
+                assert!((w(id) - 108.25).abs() <= 0.25, "x_first {x_first}: {l:?}");
+            }
+            assert!((363.0..=363.5).contains(&w(x)), "x_first {x_first}: {l:?}");
+            for id in [d1, d2, d3, d4] {
+                assert!(w(id) >= 90.0, "x_first {x_first}: {l:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn equalize_never_leaves_a_pane_below_the_minimum() {
+        // 份额不是整像素时，各层分别取整，可能让放在最小长度的成员差 1 px；扫一遍窗口宽度和 scale。
+        // 至少要 4 × 90 + 363 + 4 条线 = 727 点，从 730 点起
+        let loose = LayoutParams {
+            min: (0.0, 0.0),
+            ..params()
+        };
+        let mut ids = PaneIds::default();
+        let [a, b, c, e, x, d1, d2, d3, d4] = std::array::from_fn(|_| ids.alloc());
+        let mut t = PaneTree::new(a);
+        for w in [a, b, c, x, e].windows(2) {
+            assert!(t.split(w[0], SplitDir::Right, w[1], &loose));
+        }
+        assert!(t.split(x, SplitDir::Down, d1, &loose));
+        for (from, to) in [(d1, d2), (d2, d3), (d3, d4)] {
+            assert!(t.split(from, SplitDir::Right, to, &loose));
+        }
+        for scale in [1.0, 1.5, 1.75, 2.0] {
+            for i in 0..400 {
+                let p = LayoutParams {
+                    area: Rect::new(0.0, 0.0, 730.0 + i as f32 * 0.37, 600.0),
+                    scale,
+                    min: (90.0, 60.0),
+                    ..params()
+                };
+                let mut t = t.clone();
+                t.equalize(&p);
+                let m = Metrics::new(&p);
+                for (id, r) in layout(&t, &p).panes {
+                    assert!(
+                        (r.w * scale).round() >= m.min.0,
+                        "scale {scale}, width {}: {id:?} {r:?}",
+                        p.area.w
+                    );
+                }
+            }
+        }
     }
 
     #[test]
