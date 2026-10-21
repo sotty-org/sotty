@@ -482,7 +482,7 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
   - 在 current_exe 同目录下先找 `kelp-cli`，没有再找 `kelp`（`cargo run` 时的 target 目录），是主程序自己的不算；都没有就不设 `KELP_BIN_DIR`，记一条日志。
   - 建 `$TMPDIR/kelp-<pid>/bin/kelp` 软链接（目录权限 0700），退出时删掉。
   - 启动时顺便删掉进程已经不在的 `kelp-<pid>`。只删像我们建的：名字的写法一致，属于当前用户，里面只有 `bin/kelp` 一个软链接；不递归删除。
-  - 系统的清理：【事实】`com.apple.bsd.dirhelper` 每天 03:35 运行，`CLEAN_FILES_OLDER_THAN_DAYS=3`，二进制里引用了 `/var/folders/`（`$TMPDIR` 所在的位置）；`com.apple.tmp_cleaner` 只清 `/tmp`（macOS 27.0.1 上读的 plist 和 strings）。【推断，没验证】运行超过三天的实例，软链接可能被 dirhelper 删掉，删掉以后 `$KELP_BIN_DIR/kelp` 就找不到了。还没处理：可以在开新 tab 时检查并补建，或者定期刷新时间戳，要等确认 dirhelper 比较的是哪个时间戳。
+  - 系统的清理：【事实】`com.apple.bsd.dirhelper` 每天 03:35 运行，`CLEAN_FILES_OLDER_THAN_DAYS=3`，二进制里引用了 `/var/folders/`（`$TMPDIR` 所在的位置）；`com.apple.tmp_cleaner` 只清 `/tmp`（macOS 27.0.1 上读的 plist 和 strings）。【推断，没验证】运行超过三天的实例，软链接可能被 dirhelper 删掉，删掉以后 `$KELP_BIN_DIR/kelp` 就找不到了。【决策】每次开新 tab、spawn 之前 lstat 一次 `bin/kelp`，不在就在原来的位置补建（`BinDir::ensure`）；补建失败只记日志，这个 tab 不设 `KELP_BIN_DIR`。不刷新时间戳：不知道 dirhelper 比较的是哪个，刷新不一定管用。被清掉一半的目录（root 是空的、或者 bin 是空的）也算我们的，退出和下次启动照样删。已经开着的 tab 在下一次开新 tab 之前，`kelp` 是找不到的。
 - **启动时间目标是冷启动 < 5 ms**（调研 §6.6）。用 `hyperfine` 测 `kelp agent event … < sample.json`，测量方法写进 CI。
 - **`kelp agent event --agent claude --event Stop`** 的流程：
   1. 从 stdin 读 hook 的 JSON，最多 1 MiB，读超时 200 ms；

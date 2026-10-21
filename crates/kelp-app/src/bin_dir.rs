@@ -11,9 +11,9 @@
 //!   环境变量 `CLEAN_FILES_OLDER_THAN_DAYS=3`，二进制里有 "Cleaning %s older than %ld days"
 //!   和 "/var/folders/"（macOS 27.0.1 上看的 plist 和 strings）。`$TMPDIR` 就在
 //!   `/var/folders/…/T/` 下。【推断，没验证】实例跑了三天以上，软链接可能被它删掉，之后
-//!   `$KELP_BIN_DIR/kelp` 找不到；它比的是哪个时间戳、碰不碰软链接都没查到。被删了一半的
-//!   目录不再像我们建的，退出和下次启动都不会删它。`com.apple.tmp_cleaner` 只清 `/tmp`，
-//!   不管这里。
+//!   `$KELP_BIN_DIR/kelp` 找不到；它比的是哪个时间戳、碰不碰软链接都没查到。所以每开一个
+//!   tab 先检查一次，不在就补建（[`BinDir::ensure`]）；被删了一半的目录（空的 root、空的
+//!   bin）也算我们的，退出和下次启动照样删。`com.apple.tmp_cleaner` 只清 `/tmp`，不管这里。
 
 use std::fs;
 use std::io;
@@ -33,15 +33,15 @@ const LINK: &str = "kelp";
 pub struct BinDir {
     root: PathBuf,
     bin: PathBuf,
+    /// 软链接指向的命令行工具，补建时用。
+    cli: PathBuf,
 }
 
 impl BinDir {
     /// 在 `tmp` 下建 `kelp-<pid>/bin/kelp`，指向 `cli`。同一个 pid 的旧目录（之前的进程崩溃了，
     /// pid 又被这次用上）长得像我们建的就先删掉；不像的不碰，返回错误。
     pub fn create(tmp: &Path, pid: u32, cli: &Path) -> io::Result<BinDir> {
-        Self::create_with(tmp, pid, cli, |target, link| {
-            std::os::unix::fs::symlink(target, link)
-        })
+        Self::create_with(tmp, pid, cli, symlink)
     }
 
     /// 同上，建软链接的函数由调用方给（测试用它造出建到一半失败的情况）。
@@ -52,19 +52,21 @@ impl BinDir {
         symlink: impl FnOnce(&Path, &Path) -> io::Result<()>,
     ) -> io::Result<BinDir> {
         let root = tmp.join(format!("{PREFIX}{pid}"));
-        if is_ours(&root) {
-            remove(&root)?;
+        build(&root, cli, symlink)?;
+        Ok(BinDir {
+            bin: root.join(BIN),
+            root,
+            cli: cli.to_owned(),
+        })
+    }
+
+    /// 开新 tab 之前：软链接还在就什么也不做；被系统清掉了（整个目录或者一半，见模块文档）
+    /// 就在原来的位置按原样补建。目录被换成了不像我们建的东西时不碰，返回错误。
+    pub fn ensure(&self) -> io::Result<()> {
+        if fs::symlink_metadata(self.bin.join(LINK)).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Ok(());
         }
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let bin = root.join(BIN);
-        let made = fs::create_dir(&bin).and_then(|()| symlink(cli, &bin.join(LINK)));
-        if let Err(err) = made {
-            // 建了一半：已经建的都是空目录，按顺序删掉。
-            let _ = fs::remove_dir(&bin);
-            let _ = fs::remove_dir(&root);
-            return Err(err);
-        }
-        Ok(BinDir { root, bin })
+        build(&self.root, &self.cli, symlink)
     }
 
     /// `KELP_BIN_DIR` 的值。
@@ -82,6 +84,31 @@ impl Drop for BinDir {
             warn!("could not remove {}: {err}", self.root.display());
         }
     }
+}
+
+fn symlink(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+/// 建 `root/bin/kelp`，指向 `cli`。`root` 已经在、并且像我们建的（包括被清掉一半的），先删掉
+/// 重建；不像的不碰（建 `root` 时报已存在）。建到一半失败时把已经建的空目录删掉。
+fn build(
+    root: &Path,
+    cli: &Path,
+    symlink: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if is_ours(root) {
+        remove(root)?;
+    }
+    fs::DirBuilder::new().mode(0o700).create(root)?;
+    let bin = root.join(BIN);
+    let made = fs::create_dir(&bin).and_then(|()| symlink(cli, &bin.join(LINK)));
+    if let Err(err) = made {
+        let _ = fs::remove_dir(&bin);
+        let _ = fs::remove_dir(root);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// 启动时：先清掉已经不在的进程留下的目录，再建自己的。找不到命令行工具、或者建不了，返回
@@ -178,29 +205,45 @@ fn alive(pid: u32) -> bool {
 }
 
 /// `root` 是不是我们建的样子：属于当前用户的目录（不是软链接），里面只有 `bin`，`bin` 是目录，
-/// 里面只有软链接 `kelp`。
+/// 里面只有软链接 `kelp`。被清掉一半的也算：`root` 是空的，或者 `bin` 是空的。
 fn is_ours(root: &Path) -> bool {
-    let only = |dir: &Path, name: &str| {
-        fs::read_dir(dir).is_ok_and(|entries| {
-            let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
-            names.len() == 1 && names[0] == name
-        })
+    let names = |dir: &Path| -> Option<Vec<String>> {
+        let entries = fs::read_dir(dir).ok()?;
+        entries
+            .map(|e| e.ok()?.file_name().into_string().ok())
+            .collect()
     };
     // SAFETY: geteuid 没有前置条件。
     let uid = unsafe { libc::geteuid() };
-    let bin = root.join(BIN);
-    fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && m.uid() == uid)
-        && only(root, BIN)
-        && fs::symlink_metadata(&bin).is_ok_and(|m| m.is_dir())
-        && only(&bin, LINK)
-        && fs::symlink_metadata(bin.join(LINK)).is_ok_and(|m| m.file_type().is_symlink())
+    if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && m.uid() == uid) {
+        return false;
+    }
+    match names(root).as_deref() {
+        Some([]) => true,
+        Some([name]) if name == BIN => {
+            let bin = root.join(BIN);
+            fs::symlink_metadata(&bin).is_ok_and(|m| m.is_dir())
+                && match names(&bin).as_deref() {
+                    Some([]) => true,
+                    Some([name]) if name == LINK => fs::symlink_metadata(bin.join(LINK))
+                        .is_ok_and(|m| m.file_type().is_symlink()),
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
 }
 
-/// 删掉我们建的目录。不递归：中途多出来的东西会让 remove_dir 失败，留着不动。
+/// 删掉我们建的目录（包括被清掉一半的）。不递归：中途多出来的东西会让 remove_dir 失败，
+/// 留着不动。
 fn remove(root: &Path) -> io::Result<()> {
+    let missing_ok = |result: io::Result<()>| match result {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
     let bin = root.join(BIN);
-    fs::remove_file(bin.join(LINK))?;
-    fs::remove_dir(&bin)?;
+    missing_ok(fs::remove_file(bin.join(LINK)))?;
+    missing_ok(fs::remove_dir(&bin))?;
     fs::remove_dir(root)
 }
 
@@ -272,6 +315,98 @@ mod tests {
         assert_eq!(failed.err().unwrap().to_string(), "no links here");
         assert!(!tmp.path().join("kelp-11").exists());
         assert!(tool.exists());
+    }
+
+    /// 系统清掉了软链接（或者连 bin、整个目录一起）：开新 tab 时按原样补建。没被动过的不碰；
+    /// 被换成别的东西的不碰，返回错误。
+    #[test]
+    fn a_link_cleaned_away_is_put_back_before_a_new_tab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = fake_tool(tmp.path(), "kelp-cli");
+        let dir = BinDir::create(tmp.path(), 12, &tool).unwrap();
+        let root = tmp.path().join("kelp-12");
+        let link = dir.path().join("kelp");
+        let check = || {
+            assert_eq!(fs::read_link(&link).unwrap(), tool);
+            assert!(is_ours(&root));
+            assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
+        };
+
+        let before = fs::symlink_metadata(&link).unwrap().ino();
+        dir.ensure().unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&link).unwrap().ino(),
+            before,
+            "left alone"
+        );
+
+        fs::remove_file(&link).unwrap();
+        dir.ensure().unwrap();
+        check();
+        fs::remove_file(&link).unwrap();
+        fs::remove_dir(dir.path()).unwrap();
+        dir.ensure().unwrap();
+        check();
+        remove(&root).unwrap();
+        dir.ensure().unwrap();
+        check();
+
+        // 软链接的位置上是个普通文件：不像我们建的，不碰。
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "someone else's").unwrap();
+        assert!(dir.ensure().is_err());
+        assert_eq!(fs::read_to_string(&link).unwrap(), "someone else's");
+        fs::remove_file(&link).unwrap();
+        // 目录里多了别的东西、软链接没了：也不碰。
+        fs::write(root.join("notes"), "").unwrap();
+        assert!(dir.ensure().is_err());
+        assert!(root.join("notes").exists());
+        fs::remove_file(root.join("notes")).unwrap();
+        dir.ensure().unwrap();
+        check();
+    }
+
+    /// 被清掉一半的目录也算我们的：退出时删，下次启动扫的时候也删。
+    #[test]
+    fn half_cleaned_directories_are_still_ours() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let tool = fake_tool(t, "tool");
+        // root 是空的。
+        let empty = t.join("kelp-200");
+        fs::create_dir(&empty).unwrap();
+        // bin 是空的。
+        let no_link = t.join("kelp-201");
+        fs::create_dir_all(no_link.join(BIN)).unwrap();
+        assert!(is_ours(&empty) && is_ours(&no_link));
+        // 只有 bin 以外的东西、或者 bin 里是别的：不算。
+        let other = t.join("kelp-202");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("bin"), "a file named bin").unwrap();
+        let stray = t.join("kelp-203");
+        fs::create_dir_all(stray.join(BIN)).unwrap();
+        fs::write(stray.join("bin/other"), "").unwrap();
+        assert!(!is_ours(&other) && !is_ours(&stray));
+
+        assert_eq!(sweep(t, 1, |_| false), 2);
+        assert!(!empty.exists() && !no_link.exists());
+        assert!(other.join("bin").is_file() && stray.join("bin/other").exists());
+
+        // 退出时：软链接（连同 bin）被清掉了，照样删。
+        for strip in [&["bin/kelp"][..], &["bin/kelp", "bin"][..]] {
+            let dir = BinDir::create(t, 13, &tool).unwrap();
+            let root = t.join("kelp-13");
+            for path in strip {
+                let path = root.join(path);
+                if path.is_dir() {
+                    fs::remove_dir(&path).unwrap();
+                } else {
+                    fs::remove_file(&path).unwrap();
+                }
+            }
+            drop(dir);
+            assert!(!root.exists(), "{strip:?}");
+        }
     }
 
     /// 运行期间目录被改过：drop 时不删。
