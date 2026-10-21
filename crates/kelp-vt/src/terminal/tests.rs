@@ -1730,7 +1730,10 @@ fn unicode_placeholders() {
     });
     let s = snap(&mut t);
     assert_eq!(s.images.len(), 1, "reflow 之后图片还在");
-    assert_eq!((s.images[0].row, s.images[0].col, s.images[0].cols), (0, 0, 4));
+    assert_eq!(
+        (s.images[0].row, s.images[0].col, s.images[0].cols),
+        (0, 0, 4)
+    );
 }
 
 #[test]
