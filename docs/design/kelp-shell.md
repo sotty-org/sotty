@@ -400,7 +400,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
 17. 双击间隔：系统设置 → 鼠标（或触控板）里把"连按速度"调到最慢，重启 Kelp，在一个单词上慢慢点两下，应该选中整个单词；调回默认后，同样慢的两下只是单击。
 18. 打包好的 app（§11）：跑 `scripts/package-macos.sh`，在 Finder 里双击 `target/release/bundle/Kelp.app`。
    - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是白底上绿色的像素 K；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；
-   - 可执行文件剥过符号表（§11）：开几个 tab、⌘, 打开设置窗口都正常；`target/release/bundle` 里 Kelp.app 旁边有 `Kelp.dSYM` 和 `kelp-cli.dSYM`；
+   - 可执行文件剥过符号表、改过源码路径（§11）：能启动，开几个 tab、⌘, 打开设置窗口都正常；`target/release/bundle` 里 Kelp.app 旁边有 `Kelp.dSYM` 和 `kelp-cli.dSYM`；
    - `ls Kelp.app/Contents/MacOS` 里有 `Kelp` 和 `kelp-cli` 两个文件，`Kelp.app/Contents/MacOS/kelp-cli --help` 打印用法；活动监视器里进程名是 Kelp；
    - 在 Kelp 里跑 `locale`，`LC_CTYPE` 是 UTF-8；`echo $TERM_PROGRAM` 是 Kelp；
    - 在 Kelp 的 zsh 里跑 `whence -p kelp`：是 `$KELP_BIN_DIR/kelp`，`echo $path[1]` 就是 `$KELP_BIN_DIR`（要等 kelp-aa 建软链接的改动合进来）；`kelp session list` 能列出这个 Kelp 的 pane；`"/path/to/Kelp.app/Contents/MacOS/kelp-cli" session list` 结果一样；
@@ -957,6 +957,14 @@ pub enum Place {
     - `codesign --verify --strict` 通过；`minos` 仍是 14.0；剥过的 `kelp-cli --help` 照常运行；`atos` 能用 dSYM 还原出函数名；
     - 再打一次包，旧的 dSYM 被换成新的，和新的 Kelp UUID 相同，输出目录里没有留下别的东西。
   - 【待验证】剥过的 Kelp.app 启动、开 tab、开设置窗口：要弹窗口，留给手动验证（§7 第 18 条）。【限制】本机的 `atos` 对剥过、旁边没有 dSYM 的二进制也还原出了函数名，即使先把 dSYM 挪走、改到别的目录也一样。【推断】CoreSymbolication 按 UUID 缓存了之前读过的符号，所以这个现象不能说明二进制里还剩符号，以 `nm` 为准。
+- 源码路径：
+  - 依赖 panic 时报的位置是源码的绝对路径，会编进二进制，strip 去不掉。【实测】remap 之前 strip 过的 `Kelp` 里，`strings -a` 能找到约 433 行 `$HOME/.cargo/registry/src/rsproxy.cn-…/<crate>/…`（naga 55、wgpu-core 44、regex-automata 39、winit 33……），带着用户名和用的镜像；`kelp-cli` 里 18 行。另外 1 行是 shell_integration 里 `env!("CARGO_MANIFEST_DIR")` 的字面量，是工作区的绝对路径。`/rustc/<哈希>/library/…` 是标准库自带的，已经被 rustc 重写过，不含本机信息。工作区自己的 crate 本来就是相对路径（`crates/…`）。
+  - 脚本用 `--remap-path-prefix` 把 `$CARGO_HOME/registry/src/<每个索引目录>/` 换成 `/cargo/registry/src/index/`，`$CARGO_HOME/git/checkouts/` 换成 `/cargo/git/checkouts/`，工作区根目录换成空（变成相对路径）。参数经 `CARGO_ENCODED_RUSTFLAGS` 传。【实测】cargo 1.98.1 上 `[profile.release] trim-paths` 还要 nightly 的 feature，不能用。
+  - `CARGO_ENCODED_RUSTFLAGS` 会盖掉 `RUSTFLAGS`、`CARGO_BUILD_RUSTFLAGS`、`CARGO_TARGET_<triple>_RUSTFLAGS` 和 config 里的 `rustflags`，所以这些设了任何一个，脚本就列出来并退出（退出码 2），不悄悄丢掉。【事实】现在仓库和本机的 cargo 配置都没设 rustflags。
+  - 【实测】remap 只改源码路径（panic 位置），改不了 `env!` 这类字面量。所以 strip 之后用 `strings -a` 扫两个可执行文件，有 `$HOME` 或工作区的绝对路径就打包失败。放行一处：工作区路径加 `/crates/kelp-app` 或 `/crates/kelp-appcore`，后面不跟 `/`，就是 shell_integration 的那个字面量。第 1 阶段把那条回退改成只在 debug 构建里编译以后，删掉这条放行。
+  - 代价：
+    - 【推断】rustflags 和平常的 release 构建不同，打包后再跑不带这些参数的 `cargo build --release`（或者反过来），依赖要全部重编一次。release 构建平常基本只有打包在用。
+    - 【推断】dSYM 里依赖的源码路径也变成 `/cargo/registry/src/index/…`，以后开了调试信息、用 lldb 单步进依赖时找不到源码，要用 `settings set target.source-map` 映射回去。用 dSYM 还原函数名不受影响。
 - 签名：
   - 【实测】链接器只给可执行文件签了 ad-hoc 名，不包括 Info.plist 和资源，`codesign -v Kelp.app` 报 "code has no resources but signature indicates they must be present"，标识是每次构建都变的 `kelp_app-<hash>`；
   - 所以脚本最后用 `codesign --sign -` 重签整个包，标识变成 bundle id，`codesign --verify --strict` 通过。不用证书，不是 Developer ID 签名。
