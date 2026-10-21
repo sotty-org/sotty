@@ -778,7 +778,8 @@ impl State {
         let (stable_top, stable_bottom) = (self.active_stable(top), self.active_stable(bottom));
         self.rotate_selection(stable_top, stable_bottom, n);
         // LF 到滚动区底部时，libghostty 把区内的跟踪点跟着内容上移，顶行上的挪到滚动区上面那一行，
-        // 已经是第一行的只把列归零（cursorScrollRegionUp，Screen.zig:1393-1399）；IL、DL、SU、SD 只换行、
+        // 在页的第一行上的只把列归零（cursorScrollRegionUp，Screen.zig:1397-1403），kelp 不知道它的页怎么分，
+        // 只在整个屏幕的第一行上这样做（kelp-vt.md §9 第 11 项）；IL、DL、SU、SD 只换行、
         // 不动跟踪点。视口 pin 是跟踪点，回到底部后也留在原处，之后 reflow 时它所在的行至少写一格。
         if keep_wrap && n > 0 && !self.alt_active {
             let first = self.primary.pages.first_stable();

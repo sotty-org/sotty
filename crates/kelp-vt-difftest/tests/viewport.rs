@@ -399,8 +399,8 @@ fn selection_follows_content_through_resize() {
 /// scrollback 少一行（随机差分 random_reflow_selection 发现的）。
 #[test]
 fn pin_moves_with_region_scroll() {
-    check(&[(
-        "lf_at_region_bottom",
+    // 到 Resize(6, 10) 为止，视口 pin 留在活动区第 1 行上。
+    let prefix = || {
         vec![
             Resize(15, 6),
             feed("uvwxyz0123456789 \x1b]133;A\x07 \x1b]133;A\x07$"),
@@ -409,10 +409,37 @@ fn pin_moves_with_region_scroll() {
             Scroll(ViewportScroll::Pages(2)),
             Resize(16, 5),
             Resize(6, 10),
-            feed("\x1b[3;5H\x1b[T\x1b[?1049h\x1b[2;4r\x1b[?1049l\nhlo"),
-            Resize(3, 5),
-        ],
-    )]);
+        ]
+    };
+    let then = |s: &str| {
+        let mut steps = prefix();
+        steps.extend([feed(s), Resize(3, 5)]);
+        steps
+    };
+    check(&[
+        (
+            "lf_at_region_bottom",
+            then("\x1b[3;5H\x1b[T\x1b[?1049h\x1b[2;4r\x1b[?1049l\nhlo"),
+        ),
+        // IL、DL、SU、SD 在同样的滚动区里转动行，pin 不动（Terminal.zig:3093-3101）。视口这时还停在
+        // 回看位置上，pin 挪了的话 resize 之后视口顶行差一行（SU、DL 用变异"所有上移都挪 pin"验证过）。
+        (
+            "su_keeps_pin",
+            then("\x1b[3;5H\x1b[T\x1b[2;4r\x1b[2H\x1b[S"),
+        ),
+        (
+            "dl_keeps_pin",
+            then("\x1b[3;5H\x1b[T\x1b[2;4r\x1b[2H\x1b[M"),
+        ),
+        (
+            "sd_keeps_pin",
+            then("\x1b[3;5H\x1b[T\x1b[2;4r\x1b[2H\x1b[T"),
+        ),
+        (
+            "il_keeps_pin",
+            then("\x1b[3;5H\x1b[T\x1b[2;4r\x1b[2H\x1b[L"),
+        ),
+    ]);
 }
 
 /// 选区和切屏、不 reflow、矩形选区的固定用例。
