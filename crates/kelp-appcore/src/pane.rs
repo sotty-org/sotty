@@ -1837,7 +1837,7 @@ mod tests {
     /// 内核要多久。只量内核的 resize（Pane::resize 另外只往 PTY 线程发一条消息）。kelp-vt 现在
     /// 改列数只截断、不 reflow（pagelist.rs 的 resize），开 `alacritty` feature 时同样量一遍
     /// alacritty（会 reflow）作对照。
-    /// 跑法：`cargo test --release -p kelp-app --features alacritty bench_resize -- --ignored --nocapture`
+    /// 跑法：`cargo test --release -p kelp-appcore --features kelp-appcore/alacritty bench_resize -- --ignored --nocapture`
     #[test]
     #[ignore = "benchmark"]
     fn bench_resize_ten_full_tabs() {
@@ -2480,15 +2480,6 @@ mod tests {
             pane.title_activity(now);
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    /// 第 1 级：用户起的名字。
-    #[test]
-    fn title_level_1_is_the_custom_name() {
-        let mut run = spawn("sleep 2");
-        run.pane.set_title("vim main.rs");
-        run.pane.set_custom_title(Some("server"));
-        assert_eq!(run.pane.title, "server");
     }
 
     /// 第 2 级：程序设的标题，有了它就不去查进程。

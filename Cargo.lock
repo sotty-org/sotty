@@ -1117,7 +1117,6 @@ dependencies = [
  "kelp-platform",
  "kelp-render",
  "kelp-settings-ui",
- "kelp-term",
  "kelp-vt",
  "log",
  "objc2 0.6.5",
