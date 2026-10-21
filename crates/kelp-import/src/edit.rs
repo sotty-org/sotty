@@ -7,6 +7,7 @@
 //! 末尾。值都已经一样时原样返回；改了时只动改的那几行，BOM、每一行的行尾（包括 CRLF 和 LF
 //! 混用）、最后一行没有换行都照旧（`keep_layout`）。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -128,14 +129,11 @@ const MAX_DIFF: usize = 2000;
 /// 让 toml_edit 输出的 `merged` 尽量保持 `base` 的样子。toml_edit 输出时去掉开头的 BOM、所有换行
 /// 都写成 LF、给最后一行补上换行，这里改回来：
 ///
-/// - 逐行对齐两边（Myers 差异，按行的内容比，不看行尾）；没变的行原样用 `base` 里的，包括行尾；
+/// - 逐行对齐两边（[`align`]，按行的内容比，不看行尾）；没变的行原样用 `base` 里的，包括行尾；
 /// - 改过的行用被它换掉的那一行的行尾；新加的行用上一行的行尾（在最前面时用下一行的，都没有时用
 ///   LF）；
 /// - 原来最后一行没有换行、而且末尾没有追加新行时，仍然没有换行；
 /// - 原来开头有 BOM 时保留。
-///
-/// 限制：最短编辑不唯一时，一行内容没变的行（ac9 随机测 2 万次遇到 1 次，是表头）可能被对成
-/// "删掉再插入"，于是按新加的行取上一行的行尾，在混用换行的文件里会变。
 pub(crate) fn keep_layout(base: &str, merged: &str) -> String {
     let (bom, body) = match base.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
@@ -146,7 +144,7 @@ pub(crate) fn keep_layout(base: &str, merged: &str) -> String {
     let new = lines(merged);
     let old_text: Vec<&str> = old.iter().map(|l| l.0).collect();
     let new_text: Vec<&str> = new.iter().map(|l| l.0).collect();
-    let Some(ops) = diff(&old_text, &new_text, MAX_DIFF) else {
+    let Some(ops) = align(&old_text, &new_text, MAX_DIFF) else {
         return format!(
             "{bom}{}",
             line_endings_like(body.as_bytes(), merged.to_owned())
@@ -245,6 +243,86 @@ enum Op {
     Delete(usize),
     /// `b` 的这一行是新的。
     Insert(usize),
+}
+
+/// 对齐 `a` 和 `b`：先把两边都只出现一次的表头行（`[` 开头）当锚点，取其中前后顺序一致的最多的
+/// 一组（patience diff 的做法，只是锚点只取表头）；锚点之间各用 Myers。编辑步数合计超过 `max_d`
+/// 时返回 None。
+///
+/// 只用 Myers 时，最短编辑不唯一就可能对错：前一节末尾新加的 `enabled = false` 和后一节第一行原有
+/// 的 `enabled = false` 一样，Myers 选了对上它，后一节的表头就成了"删掉再插入"，混用换行时行尾会
+/// 变（ac9 的随机测试找到的）。按表头分段以后，键只和同一个表里的行对，表里的键名不会重复。键行不
+/// 当锚点：上面那行 `enabled = false` 两边也各只有一次，当锚点会和表头抢位置。
+fn align(a: &[&str], b: &[&str], max_d: usize) -> Option<Vec<Op>> {
+    // 每行内容：在 a、b 里各出现几次，最后一次在哪。
+    let mut seen: HashMap<&str, (u32, u32, usize, usize)> = HashMap::new();
+    for (i, line) in a.iter().enumerate() {
+        let e = seen.entry(line).or_default();
+        e.0 += 1;
+        e.2 = i;
+    }
+    for (j, line) in b.iter().enumerate() {
+        let e = seen.entry(line).or_default();
+        e.1 += 1;
+        e.3 = j;
+    }
+    let mut unique: Vec<(usize, usize)> = seen
+        .iter()
+        .filter(|(line, e)| e.0 == 1 && e.1 == 1 && line.trim_start().starts_with('['))
+        .map(|(_, e)| (e.2, e.3))
+        .collect();
+    unique.sort_unstable();
+    let anchors = increasing(&unique);
+
+    let mut ops = Vec::with_capacity(a.len().max(b.len()));
+    let (mut i0, mut j0) = (0, 0);
+    let mut budget = max_d;
+    for (i, j) in anchors.into_iter().chain([(a.len(), b.len())]) {
+        for op in diff(&a[i0..i], &b[j0..j], budget)? {
+            ops.push(match op {
+                Op::Equal(x, y) => Op::Equal(x + i0, y + j0),
+                Op::Delete(x) => {
+                    budget -= 1;
+                    Op::Delete(x + i0)
+                }
+                Op::Insert(y) => {
+                    budget -= 1;
+                    Op::Insert(y + j0)
+                }
+            });
+        }
+        if i < a.len() {
+            ops.push(Op::Equal(i, j));
+        }
+        (i0, j0) = (i + 1, j + 1);
+    }
+    Some(ops)
+}
+
+/// 按 a 的位置排好的 (a, b) 对里，b 也递增的最长的一组（耐心排序，O(n log n)）。
+fn increasing(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    // tails[k]：长度为 k + 1 的递增组里，结尾的 b 最小的那组的最后一对（在 pairs 里的下标）。
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; pairs.len()];
+    for (n, &(_, b)) in pairs.iter().enumerate() {
+        let k = tails.partition_point(|&t| pairs[t].1 < b);
+        if k > 0 {
+            prev[n] = Some(tails[k - 1]);
+        }
+        if k == tails.len() {
+            tails.push(n);
+        } else {
+            tails[k] = n;
+        }
+    }
+    let mut out = Vec::with_capacity(tails.len());
+    let mut at = tails.last().copied();
+    while let Some(n) = at {
+        out.push(pairs[n]);
+        at = prev[n];
+    }
+    out.reverse();
+    out
 }
 
 /// `a` 变成 `b` 的最短编辑（Myers，"An O(ND) Difference Algorithm and Its Variations"，1986）。
@@ -686,6 +764,66 @@ mod tests {
         assert_eq!(
             merged_text("\u{feff}[font]\nsize = 13", "[cursor]\nblink = false\n"),
             "\u{feff}[font]\nsize = 13\n\n[cursor]\nblink = false\n"
+        );
+    }
+
+    /// ac9 的随机测试找到的（生成器种子 0x2545f4914f6cdd1d，第 16903 组）：`[tabs]` 末尾新加的
+    /// `enabled = false` 和 `[colors.terminal]` 第一行原有的一样。只用 Myers 时对上了它，表头成了
+    /// "删掉再插入"，`\r\n` 变成 `\n`。
+    #[test]
+    fn a_header_is_not_realigned_onto_a_repeated_line() {
+        let base = "enabled = true\r\n[font]\nsize = false # note\r\nfamily = \"Menlo\" # note\r\n\r\n\
+            # position = 1\n\r\n# about cursor\n[cursor]\r\nenabled = true\r\nsize = false\nfamily = 13\n\
+            \r\nposition = \"Menlo\"\n\n[tabs]\nsize = true\nfamily = true\r\nposition = \"Menlo\"\n\
+            [colors.terminal]\r\nenabled = false\n\nblink = false\n\n# trailing comment\n";
+        let snippet = "[font]\nfamily = 14\nsize = 14\n[tabs]\nsize = false\nenabled = false\n\
+            [colors.terminal]\nenabled = 14\n[newtable]\nfamily = false\nsize = false\n";
+        // 改过的行用原来那一行的行尾；新加的行用上一行的；其余逐字节不变。
+        let want = "enabled = true\r\n[font]\nsize = 14 # note\r\nfamily = 14 # note\r\n\r\n\
+            # position = 1\n\r\n# about cursor\n[cursor]\r\nenabled = true\r\nsize = false\nfamily = 13\n\
+            \r\nposition = \"Menlo\"\n\n[tabs]\nsize = false\nfamily = true\r\nposition = \"Menlo\"\n\
+            enabled = false\n[colors.terminal]\r\nenabled = 14\n\nblink = false\n\n# trailing comment\n\
+            \n[newtable]\nfamily = false\nsize = false\n";
+        assert_eq!(merged_text(base, snippet), want);
+    }
+
+    #[test]
+    fn unique_lines_anchor_the_alignment() {
+        // `[b]` 两边各一次，是锚点；`x` 也各一次，但不是表头，不当锚点。
+        let a = ["[a]", "p", "[b]", "x", "q"];
+        let b = ["[a]", "p", "x", "[b]", "y", "q"];
+        let ops = align(&a, &b, MAX_DIFF).unwrap();
+        assert!(ops.contains(&Op::Equal(2, 3)), "{ops:?}");
+        assert!(
+            ops.contains(&Op::Insert(2)) && ops.contains(&Op::Delete(3)),
+            "{ops:?}"
+        );
+        // 只用 Myers 时最短的对法对上了 `x`，`[b]` 是删掉再插入。
+        let myers = diff(&a, &b, MAX_DIFF).unwrap();
+        assert!(!myers.contains(&Op::Equal(2, 3)), "{myers:?}");
+        // 锚点的顺序和另一边相反时，只取前后一致的。
+        assert_eq!(
+            increasing(&[(0, 2), (1, 0), (2, 1), (3, 3)]),
+            [(1, 0), (2, 1), (3, 3)]
+        );
+        assert_eq!(increasing(&[]), []);
+        // 编辑步数是各段加起来算的。
+        assert_eq!(
+            align(&["[a]", "x", "[b]", "y"], &["[a]", "z", "[b]", "w"], 3),
+            None
+        );
+        assert!(align(&["[a]", "x", "[b]", "y"], &["[a]", "z", "[b]", "w"], 4).is_some());
+        // 两边都有、但出现了两次的表头（比如 `[[array]]`）不当锚点。
+        let ops = align(
+            &["[[t]]", "x", "[[t]]"],
+            &["[[t]]", "x", "y", "[[t]]"],
+            MAX_DIFF,
+        )
+        .unwrap();
+        assert_eq!(
+            ops.iter().filter(|op| matches!(op, Op::Equal(..))).count(),
+            3,
+            "{ops:?}"
         );
     }
 
