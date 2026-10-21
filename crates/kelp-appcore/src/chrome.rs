@@ -28,8 +28,8 @@ pub const MAX_SIDEBAR: f32 = 400.0;
 pub const SQUEEZED_SIDEBAR: f32 = 96.0;
 /// 拖分隔条时侧栏宽度小于这个值就折叠（拖动中途拖回来又展开），像 NSSplitView。
 pub const COLLAPSE_BELOW: f32 = 120.0;
-/// 分隔条能按住拖的宽度：以那条 1 pt 的线为中心，两边各 4 pt。伸进网格的那 4 pt 落在网格
-/// 四周的留白里，不压到字符格。
+/// 分隔条能按住拖的宽度：那条 1 pt 的线，加上侧栏那一边的 8 pt。不伸进网格：网格靠侧栏的
+/// 那一边在右侧布局时是滚动条的热区（kelp-f6 2026-10-21 定）。
 pub const GRIP_WIDTH: f32 = 9.0;
 /// 网格至少留这么多列，侧栏先让（见 [`ChromeInput::min_grid_width`]）。
 pub const MIN_GRID_COLUMNS: f32 = 20.0;
@@ -78,7 +78,8 @@ pub struct Chrome {
     /// 右侧布局时网格上方让给红绿灯的那一条（不显示标题，只是拖动区）。
     pub title_strip: Option<Rect>,
     pub grid: Rect,
-    /// 按下左键会拖动窗口的区域。落在 tab、关闭按钮、加号上的点击再由 `tabbar::hit` 排除。
+    /// 按下左键会拖动窗口的区域。落在 tab、关闭按钮、加号，以及侧栏开关上的点击再由
+    /// `tabbar::hit` 排除（侧栏折叠后开关和加号在网格上方那一条里，整条都是拖动区）。
     pub drag: Vec<Rect>,
     /// 侧栏的开关和分隔条；上方布局时是 None。
     pub sidebar: Option<SidebarChrome>,
@@ -87,7 +88,7 @@ pub struct Chrome {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SidebarChrome {
     pub collapsed: bool,
-    /// 分隔条能按住拖的区域（[`GRIP_WIDTH`] 宽、和侧栏一样高）；折叠时没有。
+    /// 分隔条能按住拖的区域（[`GRIP_WIDTH`] 宽、和侧栏一样高，全在侧栏里）；折叠时没有。
     pub grip: Option<Rect>,
 }
 
@@ -237,14 +238,14 @@ pub fn layout(input: &ChromeInput) -> Chrome {
         .map_or(0.0, |b| (b.x + b.w + BUTTONS_GAP).clamp(0.0, w));
     let sidebar = clamp_sidebar(input.sidebar_width).min(sidebar_limit(input));
     let collapsed = input.sidebar_collapsed && input.placement != TabPlacement::Top;
-    // `grip_x` 是分隔线（1 pt）的 x。
-    let side = |grip_x: f32| {
+    // 分隔条从 `x` 开始、宽 `gw`，都在侧栏里（侧栏比 GRIP_WIDTH 还窄时就是整个侧栏）。
+    let side = |x: f32, gw: f32| {
         Some(SidebarChrome {
             collapsed,
-            grip: (!collapsed)
-                .then(|| Rect::new(grip_x - (GRIP_WIDTH - 1.0) / 2.0, 0.0, GRIP_WIDTH, h)),
+            grip: (!collapsed).then(|| Rect::new(x, 0.0, gw, h)),
         })
     };
+    let gw = GRIP_WIDTH.min(sidebar);
     // 折叠：侧栏宽度为 0，贴在窗口的那一边；网格上方是 A2 那一条，铺满整个宽度。
     if collapsed {
         let x = if input.placement == TabPlacement::Right {
@@ -261,7 +262,7 @@ pub fn layout(input: &ChromeInput) -> Chrome {
             title_strip: Some(title),
             grid: Rect::new(0.0, strip, w, h - strip),
             drag: vec![title],
-            sidebar: side(0.0),
+            sidebar: side(0.0, 0.0),
         };
     }
 
@@ -291,8 +292,8 @@ pub fn layout(input: &ChromeInput) -> Chrome {
                 title_strip: None,
                 grid: Rect::new(sidebar, 0.0, w - sidebar, h),
                 drag: vec![header],
-                // 分隔线是侧栏最右边那 1 pt（`tabbar::Layout::border`）。
-                sidebar: side(sidebar - 1.0),
+                // 分隔线是侧栏最右边那 1 pt（`tabbar::Layout::border`），分隔条从它往左。
+                sidebar: side(sidebar - gw, gw),
             }
         }
         TabPlacement::Right => {
@@ -309,7 +310,8 @@ pub fn layout(input: &ChromeInput) -> Chrome {
                 title_strip: Some(title),
                 grid: Rect::new(0.0, strip, rest, h - strip),
                 drag: vec![title, header],
-                sidebar: side(rest),
+                // 分隔线是侧栏最左边那 1 pt，分隔条从它往右。
+                sidebar: side(rest, gw),
             }
         }
     }
@@ -862,26 +864,26 @@ mod tests {
         assert_eq!((open.grid.w, shut.grid.w), (780.0, 1000.0));
     }
 
-    /// 分隔条以那条 1 pt 的线为中心，两边各 4 pt，和侧栏一样高；它归外壳，网格上别的地方不归。
+    /// 分隔条是那条 1 pt 的线加上侧栏那一边的 8 pt，和侧栏一样高；它归外壳，网格上一点也不占。
     #[test]
-    fn the_grip_straddles_the_divider_line() {
+    fn the_grip_stays_on_the_sidebar_side_of_the_line() {
         let left = layout_sidebar(&input(TabPlacement::Left), false);
-        // 分隔线是侧栏最右边那 1 pt：x 219..220
-        let grip = Rect::new(215.0, 0.0, GRIP_WIDTH, 640.0);
-        assert_eq!(left.sidebar.unwrap().grip, Some(grip));
+        // 分隔线是侧栏最右边那 1 pt：x 219..220，分隔条 211..220
+        assert_eq!(
+            left.sidebar.unwrap().grip,
+            Some(Rect::new(211.0, 0.0, GRIP_WIDTH, 640.0))
+        );
         let right = layout_sidebar(&input(TabPlacement::Right), false);
-        // 分隔线是侧栏最左边那 1 pt：x 780..781
+        // 分隔线是侧栏最左边那 1 pt：x 780..781，分隔条 780..789
         assert_eq!(
             right.sidebar.unwrap().grip,
-            Some(Rect::new(776.0, 0.0, GRIP_WIDTH, 640.0))
+            Some(Rect::new(780.0, 0.0, GRIP_WIDTH, 640.0))
         );
-        for (c, line) in [(&left, 219.0), (&right, 780.0)] {
-            assert!(c.in_grip(line - 4.0, 300.0) && c.in_grip(line + 4.5, 300.0));
-            assert!(!c.in_grip(line - 4.5, 300.0) && !c.in_grip(line + 5.0, 300.0));
-            // 伸进网格的那一点也归外壳（按下拖宽度，不开始选区）
-            assert!(c.in_chrome(line + 4.5, 300.0) || c.in_chrome(line - 4.0, 300.0));
-        }
-        assert!(left.in_chrome(222.0, 300.0) && !left.in_chrome(225.0, 300.0));
+        assert!(left.in_grip(211.0, 300.0) && left.in_grip(219.5, 300.0));
+        assert!(!left.in_grip(210.5, 300.0) && !left.in_grip(220.0, 300.0));
+        assert!(right.in_grip(780.0, 300.0) && right.in_grip(788.5, 300.0));
+        assert!(!right.in_grip(779.5, 300.0) && !right.in_grip(789.0, 300.0));
+        assert!(left.in_chrome(215.0, 300.0) && !left.in_chrome(220.0, 300.0));
         // 全屏时整个布局往下让，分隔条也跟着
         let full = layout_sidebar(
             &ChromeInput {
@@ -894,8 +896,44 @@ mod tests {
         );
         assert_eq!(
             full.sidebar.unwrap().grip,
-            Some(Rect::new(215.0, 28.0, GRIP_WIDTH, 612.0))
+            Some(Rect::new(211.0, 28.0, GRIP_WIDTH, 612.0))
         );
+    }
+
+    /// 分隔条和网格的滚动条热区（网格靠右的 14 pt）不相交：右侧布局时网格的右边就挨着侧栏
+    /// （复查 2026-10-21）。各种窗口宽度、侧栏被挤窄、全屏都扫一遍。
+    #[test]
+    fn the_grip_never_meets_the_scrollbar_hot_zone() {
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            for (width, min_grid, fullscreen) in [
+                (1000.0, 0.0, false),
+                (1000.0, 0.0, true),
+                (450.0, 300.0, false),
+                (120.0, 300.0, false),
+            ] {
+                let i = ChromeInput {
+                    width,
+                    min_grid_width: min_grid,
+                    fullscreen,
+                    ..input(placement)
+                };
+                let c = layout(&i);
+                let g = c.sidebar.unwrap().grip.unwrap();
+                assert!(g.w >= 0.0 && g.x >= 0.0, "{placement:?} {width}: {g:?}");
+                assert_eq!(overlap(g, c.grid), 0.0, "{placement:?} {width}");
+                assert!(overlap(g, c.tab_strip) == area(g), "{placement:?} {width}");
+                let mut x = g.x;
+                while x < g.x + g.w {
+                    for y in [g.y + 1.0, g.y + g.h / 2.0, g.y + g.h - 1.0] {
+                        assert!(
+                            !crate::scrollbar::in_hot_zone(c.grid, x, y),
+                            "{placement:?} {width}: ({x}, {y})"
+                        );
+                    }
+                    x += 0.25;
+                }
+            }
+        }
     }
 
     #[test]

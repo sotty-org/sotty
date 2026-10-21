@@ -1712,7 +1712,21 @@ mod tests {
             if let Some(g) = grip {
                 let (gx, gy) = center(g);
                 assert_eq!(hit(&l, gx, gy), Some(Hit::Grip), "{what}");
-                assert_eq!(overlap(g, l.toggle) + overlap(g, l.plus), 0.0, "{what}");
+                // 分隔条往侧栏里伸 8 pt，和靠它那个按钮的边上 3 pt 重叠：那里点的是按钮
+                let button = if placement == TabPlacement::Left {
+                    (l.plus, Hit::Plus)
+                } else {
+                    (l.toggle, Hit::SidebarToggle)
+                };
+                let shared = overlap(g, button.0);
+                assert_eq!(shared, 3.0 * BUTTON_H, "{what}");
+                let x = if placement == TabPlacement::Left {
+                    g.x + 0.5
+                } else {
+                    g.x + g.w - 0.5
+                };
+                assert_eq!(hit(&l, x, py), Some(button.1), "{what}");
+                assert_eq!(hit(&l, x, H + 50.0), Some(Hit::Grip), "{what}");
             }
         }
         // 折叠后 tab 一个也点不到

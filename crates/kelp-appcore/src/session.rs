@@ -287,6 +287,9 @@ pub struct Session {
     state_path: Option<PathBuf>,
     /// 指针现在是左右箭头（在分隔条上，或者正在拖它）。
     grip_cursor: bool,
+    /// 上次点侧栏开关的时间。开关点了就换位置（侧栏头部和网格上方那一条之间），双击的第二下会
+    /// 落在拖动区上，不能当成双击标题栏去缩放窗口。
+    sidebar_toggled_at: Option<Instant>,
     clipboard_policy: ClipboardPolicy,
     /// 后台的 agent 进程探测；起不来时为 None，只靠 hook 和 OSC 7501。
     prober: Option<probe::Prober>,
@@ -370,6 +373,7 @@ impl Session {
                 state_file::default_path()
             },
             grip_cursor: false,
+            sidebar_toggled_at: None,
             blink: crate::blink::Blink::new(loaded.config.cursor.blink, Instant::now()),
             config: loaded.config,
             notices: ProblemNotices::new(config::problem_keys(&loaded.problems)),
@@ -982,7 +986,8 @@ impl Session {
     /// 把侧栏状态写进状态文件。写不了只记日志：下次启动回到配置的宽度。
     fn save_sidebar(&self) {
         let Some(path) = &self.state_path else { return };
-        if let Err(err) = state_file::save(path, &self.sidebar.into()) {
+        let state = state_file::State::new(self.sidebar, self.config.window.sidebar_width);
+        if let Err(err) = state_file::save(path, &state) {
             warn!("could not write {}: {err}", path.display());
         }
     }
@@ -1163,15 +1168,17 @@ impl Session {
             config::Reloaded::Loaded(loaded) => {
                 let changes = reload::Changes::between(&self.config, &loaded.config);
                 // 配置里的 sidebar_width 确实改了才以它为准，拖出来的宽度不被无关的保存冲掉。
-                if let Some(sidebar) = state_file::reloaded_sidebar(
+                let sidebar = state_file::reloaded_sidebar(
                     self.sidebar,
                     self.config.window.sidebar_width,
                     loaded.config.window.sidebar_width,
-                ) {
+                );
+                self.config = loaded.config;
+                // 换上新配置以后再写：文件里记的配置宽度要是新的。
+                if let Some(sidebar) = sidebar {
                     self.sidebar = sidebar;
                     self.save_sidebar();
                 }
-                self.config = loaded.config;
                 let font = self.apply_config(&changes);
                 (loaded.problems, font, None)
             }
@@ -2143,7 +2150,10 @@ impl Session {
                 // 关闭在松开时才执行（见 `release_click`），按下只记下是哪个 ×。
                 Some(Hit::Close(i)) => self.pressed_close = self.tabs.get(i),
                 Some(Hit::Plus) => self.open_tab(),
-                Some(Hit::SidebarToggle) => self.toggle_sidebar(),
+                Some(Hit::SidebarToggle) => {
+                    self.toggle_sidebar();
+                    self.sidebar_toggled_at = Some(Instant::now());
+                }
                 Some(Hit::Grip) => {
                     if let Some(w) = &self.window {
                         let (x, _) = Self::logical(w, pos);
@@ -2152,6 +2162,11 @@ impl Session {
                         self.redraw();
                     }
                 }
+                // 刚点过侧栏开关、还在双击间隔里：是双击的第二下，开关已经挪走了，什么也不做。
+                None if self
+                    .sidebar_toggled_at
+                    .take()
+                    .is_some_and(|at| at.elapsed() < self.double_click) => {}
                 None => self.titlebar_press(pos),
             }
             return;
@@ -5385,6 +5400,12 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn offscreen(app: Session) -> Offscreen {
+        offscreen_at(app, (800, 500), 2.0)
+    }
+
+    /// 同 [`offscreen`]，指定窗口的物理像素尺寸和 scale。
+    #[cfg(target_os = "macos")]
+    fn offscreen_at(app: Session, size: (u32, u32), scale: f64) -> Offscreen {
         let mut app = app;
         let layer = objc2_quartz_core::CAMetalLayer::new();
         let ptr = &*layer as *const objc2_quartz_core::CAMetalLayer as *mut std::ffi::c_void;
@@ -5393,8 +5414,8 @@ mod tests {
             app.attach_window(
                 WIN,
                 SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
-                (800, 500),
-                2.0,
+                size,
+                scale,
             )
         }
         .unwrap();
@@ -5529,10 +5550,7 @@ mod tests {
         assert_eq!(app.sidebar, SidebarState::new(300.0, true));
         assert_eq!(
             state_file::load(&path),
-            state_file::State {
-                sidebar_width: Some(300.0),
-                sidebar_collapsed: true,
-            }
+            state_file::State::new(SidebarState::new(300.0, true), 300.0)
         );
         app.perform(Action::ToggleSidebar);
         assert_eq!(app.sidebar, SidebarState::new(300.0, false));
@@ -5544,5 +5562,58 @@ mod tests {
         top.perform(Action::ToggleSidebar);
         assert_eq!(top.sidebar, SidebarState::new(300.0, false));
         assert!(!top_path.exists());
+    }
+
+    /// 左键在 `at`（逻辑 pt，测试窗口的 scale 是 1）按下再松开。
+    #[cfg(target_os = "macos")]
+    fn click_at(app: &mut Session, at: (f32, f32)) {
+        app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
+        app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+        app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+    }
+
+    /// 侧栏开关点了就换位置：双击时第二下落在拖动区上，不能当成双击标题栏（发 TitlebarPress，
+    /// 平台层按 clickCount 2 缩放窗口）。展开、折叠两个方向都试；过了双击间隔再点那里，照常拖窗口。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn double_clicking_the_sidebar_toggle_does_not_zoom_the_window() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        let toggle = |app: &Session| {
+            let w = app.window.as_ref().unwrap();
+            let t = tab_layout(w, app.tabs.len(), app.tabs.active_index()).toggle;
+            assert!(t.w > 0.0, "the toggle is shown");
+            (t.x + t.w / 2.0, t.y + t.h / 2.0)
+        };
+        let presses = |app: &mut Session| {
+            let mut n = 0;
+            drain(app, |effect| {
+                if matches!(effect, Effect::Window(_, WindowEffect::TitlebarPress)) {
+                    n += 1;
+                }
+            });
+            n
+        };
+        for collapsed in [true, false] {
+            presses(&mut h.app);
+            let at = toggle(&h.app);
+            click_at(&mut h.app, at);
+            assert_eq!(h.app.sidebar.collapsed, collapsed);
+            // 开关挪走了，原地是拖动区：没有这条保护的话第二下会发 TitlebarPress
+            let w = h.app.window.as_ref().unwrap();
+            assert!(w.chrome.in_drag(at.0, at.1), "{at:?}");
+            assert_eq!(h.app.tab_bar_hit((f64::from(at.0), f64::from(at.1))), None);
+            click_at(&mut h.app, at);
+            assert_eq!(presses(&mut h.app), 0, "collapsed={collapsed}");
+            assert_eq!(h.app.sidebar.collapsed, collapsed);
+        }
+        h.app.set_double_click_interval(Duration::ZERO);
+        let at = toggle(&h.app);
+        click_at(&mut h.app, at);
+        presses(&mut h.app);
+        click_at(&mut h.app, at);
+        assert_eq!(presses(&mut h.app), 1);
     }
 }
