@@ -1,6 +1,7 @@
 mod app;
 mod keymap;
 mod mouse;
+mod mouse_input;
 mod pane;
 mod settings;
 mod shell_integration;

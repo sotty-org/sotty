@@ -276,6 +276,8 @@ pub struct App {
     pixel_scroll: crate::mouse::PixelScroll,
     /// 网格上的鼠标手势：连击计数、正在拖的选区或正在上报给程序的按键。
     mouse: crate::mouse::Pointer,
+    /// 网格上左键的连击计数，交给 `mouse`。
+    clicks: crate::mouse_input::Clicks,
     /// 拖选区到网格外时，下一次自动滚动的时间。
     autoscroll_at: Option<Instant>,
     /// 浮层滚动条的显示状态（悬停、拖动、滚动后显示到什么时候）。
@@ -391,6 +393,7 @@ impl App {
             agent_wake_at: None,
             pixel_scroll: Default::default(),
             mouse: Default::default(),
+            clicks: Default::default(),
             autoscroll_at: None,
             scrollbar: Default::default(),
             blink_wake_at: None,
@@ -2134,7 +2137,7 @@ impl App {
 
     /// 滚轮和触控板：换成行数交给活动 pane（发给程序、方向键或滚视口，见 `Pane::wheel`）。
     /// 惯性滚动（Momentum）照常处理；视口到顶或到底以后 `Pane::wheel` 不再要求重画。
-    fn wheel(&mut self, delta: winit::event::MouseScrollDelta) {
+    fn wheel(&mut self, delta: crate::mouse::ScrollDelta) {
         let Some(w) = &self.window else { return };
         // 指针还没动过（刚启动、刚切回窗口）时没有位置：当作在网格中间，不丢掉这一下。
         let pos = match self.pointer {
@@ -2181,7 +2184,7 @@ impl App {
     /// 滚轮在 tab 栏（或侧栏）上：滚 tab 列表。竖直和水平的滚动都算，取大的那个（触控板
     /// 横着划也能翻竖排的列表）。
     /// 标题条上的滚动不处理。
-    fn tab_wheel(&mut self, pos: (f64, f64), delta: winit::event::MouseScrollDelta) {
+    fn tab_wheel(&mut self, pos: (f64, f64), delta: crate::mouse::ScrollDelta) {
         self.sync_tab_scroll();
         let (count, active) = (self.tabs.len(), self.tabs.active_index());
         let Some(w) = &mut self.window else { return };
@@ -2190,11 +2193,11 @@ impl App {
             return;
         }
         let (dx, dy) = match delta {
-            winit::event::MouseScrollDelta::LineDelta(dx, dy) => {
-                (dx * tabbar::ROW_HEIGHT, dy * tabbar::ROW_HEIGHT)
+            crate::mouse::ScrollDelta::Lines { x, y } => {
+                (x * tabbar::ROW_HEIGHT, y * tabbar::ROW_HEIGHT)
             }
-            winit::event::MouseScrollDelta::PixelDelta(p) => {
-                ((p.x / w.scale) as f32, (p.y / w.scale) as f32)
+            crate::mouse::ScrollDelta::Pixels { x, y } => {
+                ((x / w.scale) as f32, (y / w.scale) as f32)
             }
         };
         // winit 的正数是内容往下（往右）走，也就是往前翻。
@@ -2264,8 +2267,11 @@ impl App {
                 Some(Hit::Tab(i)) => {
                     let id = self.tabs.get(i);
                     let double = id.is_some_and(|id| {
-                        self.tab_presses
-                            .press(id, Instant::now(), crate::mouse::multi_click())
+                        self.tab_presses.press(
+                            id,
+                            Instant::now(),
+                            crate::mouse_input::multi_click(),
+                        )
                     });
                     self.tabs.select_index(i);
                     self.tab_switched(previous);
@@ -2346,9 +2352,16 @@ impl App {
         {
             return;
         }
+        // 左键都算进连击，和 NSEvent.clickCount 一样，不管这一下是发给程序还是选区。
+        let clicks = if button == kelp_core::MouseButton::Left {
+            let interval = crate::mouse_input::multi_click();
+            self.clicks.press(point, Instant::now(), interval)
+        } else {
+            1
+        };
         let outs = self
             .mouse
-            .press(button, point, mods, &modes, has_selection, Instant::now());
+            .press(button, point, mods, &modes, has_selection, clicks);
         self.apply_mouse(&outs, point, pixel);
     }
 
@@ -3199,7 +3212,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.wheel(crate::mouse_input::scroll_delta(delta))
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,

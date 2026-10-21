@@ -1234,11 +1234,10 @@ mod tests {
         let take = |run: &Running| std::mem::take(&mut *run.calls.lock().unwrap());
         let p = |row, col| ViewPoint { row, col };
         let none = Modifiers::empty();
-        let t = std::time::Instant::now();
         let mut ptr = Pointer::default();
         let modes = || *run.modes.lock().unwrap();
 
-        let outs = ptr.press(MouseButton::Left, p(0, 2), none, &modes(), false, t);
+        let outs = ptr.press(MouseButton::Left, p(0, 2), none, &modes(), false, 1);
         assert!(run.pane.apply_mouse(&outs, p(0, 2), (20, 5), none));
         let outs = ptr.moved(p(0, 7), &modes());
         assert!(run.pane.apply_mouse(&outs, p(0, 7), (70, 5), none));
@@ -1255,8 +1254,7 @@ mod tests {
             ]
         );
 
-        let t2 = t + std::time::Duration::from_millis(100);
-        let outs = ptr.press(MouseButton::Left, p(0, 2), none, &modes(), true, t2);
+        let outs = ptr.press(MouseButton::Left, p(0, 2), none, &modes(), true, 2);
         run.pane.apply_mouse(&outs, p(0, 2), (20, 5), none);
         ptr.release(MouseButton::Left);
         assert_eq!(
@@ -1269,9 +1267,8 @@ mod tests {
 
         // htop 之类：开了 1002，按下、拖动、松开都发给程序。
         run.modes.lock().unwrap().mouse = MouseTracking::Drag;
-        let t3 = t + std::time::Duration::from_secs(5);
         let ctrl = Modifiers::CTRL;
-        let outs = ptr.press(MouseButton::Left, p(3, 4), ctrl, &modes(), false, t3);
+        let outs = ptr.press(MouseButton::Left, p(3, 4), ctrl, &modes(), false, 1);
         assert!(!run.pane.apply_mouse(&outs, p(3, 4), (40, 60), ctrl));
         let outs = ptr.moved(p(3, 5), &modes());
         run.pane.apply_mouse(&outs, p(3, 5), (50, 60), ctrl);
@@ -2188,13 +2185,11 @@ mod tests {
         let p = |row, col| ViewPoint { row, col };
         let none = Modifiers::empty();
         let mut ptr = Pointer::default();
-        let mut t = std::time::Instant::now();
         let mut gesture = |pane: &mut Pane, clicks: &[ViewPoint], drag: Option<ViewPoint>, mods| {
-            t += std::time::Duration::from_secs(5);
             for (i, &at) in clicks.iter().enumerate() {
-                let now = t + std::time::Duration::from_millis(100 * i as u64);
                 let has = pane.refresh_snapshot().selection.is_some();
-                let outs = ptr.press(MouseButton::Left, at, mods, &Default::default(), has, now);
+                let count = i as u8 + 1;
+                let outs = ptr.press(MouseButton::Left, at, mods, &Default::default(), has, count);
                 pane.apply_mouse(&outs, at, (0, 0), mods);
                 if let Some(to) = drag {
                     let outs = ptr.moved(to, &Default::default());
