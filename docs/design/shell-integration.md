@@ -95,17 +95,40 @@
 
 ## 5. 和用户已有配置的兼容
 
-- **oh-my-zsh**：它的 termsupport 默认在 precmd、preexec 里设标题（`DISABLE_AUTO_TITLE` 关）。Kelp 的 hook 排在后面，会把它覆盖掉。规则（kelp-f1 定）：检测到 `${+functions[omz_termsupport_precmd]}` 时 Kelp 不设标题，用 oh-my-zsh 的；`DISABLE_AUTO_TITLE=true` 说明用户想自己管标题，Kelp 也不设。OSC 7 和 133 照常发。【待验证】函数名要在装了 oh-my-zsh 的环境里确认。oh-my-zsh 的 OSC 7 只对它认识的 `TERM_PROGRAM` 发，Kelp 不在里面，不冲突。
+- **oh-my-zsh**：它的 termsupport 默认在 precmd、preexec 里设标题（`DISABLE_AUTO_TITLE` 关）。Kelp 的 hook 排在后面，会把它覆盖掉。规则（kelp-f1 定）：检测到 `${+functions[omz_termsupport_precmd]}` 时 Kelp 不设标题，用 oh-my-zsh 的；`DISABLE_AUTO_TITLE=true` 说明用户想自己管标题，Kelp 也不设。OSC 7 和 133 照常发。
+  - 【事实，ohmyzsh/ohmyzsh@0eeaa529 `lib/termsupport.zsh`:57-61、113-118】函数名就是 `omz_termsupport_precmd`、`omz_termsupport_preexec`，用 `add-zsh-hook` 挂上（在 Emacs 里、`INSIDE_EMACS` 不是 vterm 时不挂，但函数照样定义，Kelp 照样不设标题）。`DISABLE_AUTO_TITLE` 是函数每次运行时才看的。
+  - 【事实，同上:8-45】TERM 是 `xterm*` 时标题发 OSC 2 和 OSC 1 两条，BEL 结尾。
+  - 【事实，同上:131-172】OSC 7：在 Emacs 或 SSH 里（`SSH_CLIENT`、`SSH_TTY`）不发；否则先看 TERM，`xterm*` 等就定义 `omz_termsupport_cwd` 并挂进 precmd，只有 TERM 不在它的列表里才看 `TERM_PROGRAM`。Kelp 给 pane 设 `TERM=xterm-256color`（`pane.rs`），所以**在 Kelp 里 oh-my-zsh 每个提示符也发一次 OSC 7**，用 ESC \ 结尾，路径由 `omz_urlencode -P` 编码。（这里原来写"只对认识的 `TERM_PROGRAM` 发，不冲突"，是错的。）
+  - 两边都发时：两条报的是同一个 `$PWD`，Kelp 的 hook 注册得晚，排在后面。【事实】kelp-vt 每收到一条 OSC 7 都覆盖一次 cwd、推一个 `TermEvent::Cwd`（`kelp-vt` 的 `osc.rs`），app 不处理这个事件，只记一条 debug 日志（`app.rs` 的 `handle_core_events`）；cwd 是用到时才读（`Pane::cwd`）。所以连发两次不会多更新一次标题，也没有单独的重绘。关掉 Kelp 集成时，oh-my-zsh 的 OSC 7 正好顶上。
 - **powerlevel10k**：
   - instant prompt 要求 `.zshrc` 加载期间不往终端输出。Kelp 的脚本在加载阶段一个字节也不输出，只注册 hook。
   - 开了 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=true` 时 p10k 自己发 OSC 133。这时 Kelp 不再发 133（不加前后缀，也不发 C、D），OSC 7 和标题照常。
-  - 【待验证】p10k 的 transient prompt 会在回车时重画上一个提示符，要确认 A、B 标记不会因此错位。
-- **starship**：默认不发 OSC 133，按普通 `PS1` 处理。【待验证】实测一次。
+  - 【事实，romkatv/powerlevel10k@d05a1b00 `internal/p10k.zsh`:154-160、7441-7444】这个变量只有值正好是 `true` 才算开，和 Kelp 的判断一致；默认关。另外两种情况 p10k 会强制打开：`ITERM_SHELL_INTEGRATION_INSTALLED=Yes`（iTerm2 的 shell integration 脚本设的），以及第一次 precmd 时看到 kitty 的 `KITTY_SHELL_INTEGRATION` 或 `TERM_PROGRAM=WarpTerminal`（:9123-9131）。**Kelp 只看 `POWERLEVEL9K_TERM_SHELL_INTEGRATION`**，这几种情况下两边都会发 133。【推断】在 Kelp 里只有用户的 `.zshrc` 不加判断地 source 了 iTerm2 的脚本才会遇到。
+  - 【事实，同上:8407-8409、8628-8629、8895-8917】开着时 p10k 在提示符两边加 133;A、133;B，transient prompt 两边也加；C 发成 `133;C;`（带一个分号），D 带退出码。p10k 不发 OSC 7（全文没有 `]7;`），标题也不由它设。
+  - 【事实，同上:7104、7111-7112、6017-6025】**p10k 每个提示符都会把 `_p9k_precmd` 挪到 `precmd_functions` 的最后**，并在里面先清空 PROMPT 再整个重建。Kelp 的 `__kelp_precmd` 因此从第二个提示符起排在它前面：Kelp 先给 PS1 加上 A、B，p10k 接着就把 PROMPT 重写了。【实测，模拟】在 §7 的测试框架里用一个模仿这两点的 fixture（precmd 里把自己挪到最后、整个重写 PS1）跑 4 个提示符，只有第 1 个带 A、B。【推断】p10k 默认配置下，从第二个提示符起没有 A、B，只剩 Kelp 发的 C、D；依赖提示符标记的功能（^L 推进 scrollback、跳到上一个提示符）会退化成没有集成的行为。跟进项见 §9。
+  - 【待验证】p10k 的 transient prompt 会在回车时重画上一个提示符，要确认 A、B 标记不会因此错位。见本节末尾的手动步骤。
+- **starship**：默认不发 OSC 133，按普通 `PS1` 处理。
+  - 【事实，starship/starship@ae8fecf3 `src/init/starship.zsh`】zsh 的初始化脚本只设一次 `PROMPT`、`RPROMPT`（命令替换，每次显示时调 `starship prompt`），precmd 和 preexec 里只记退出码、耗时、后台任务数，不改 PROMPT，不发 133，也不发 OSC 7 和标题。所以 Kelp 在第一个提示符包上的 A、B 一直留着。
+  - 【事实，同一 commit 的 `src/print.rs`】输出提示符的代码里没有 OSC 序列。【推断】GitHub 代码搜索 `133`、`osc` 在这个仓库里没有相关结果，starship 整个都不发 133；代码搜索只覆盖默认分支，不能算穷举。
 - **用户自己在 `.zshrc` 里 `exec zsh`、或者在 Kelp 里手动 `exec zsh`**：新的 zsh 读的是用户的 `ZDOTDIR`，没有集成，这个 tab 之后就没有 OSC 133 和 OSC 7（【推断】VS Code 的注入方式相同，应该也有这个限制）。注入用的变量没有导出，新的 zsh 也拿不到（§3）。
 - **用户的 `.zshenv` 里 `setopt NO_RCS`**：zsh 读完 `.zshenv` 就停。Kelp 的 `.zshenv` 在 source 完用户的文件后检查 `[[ -o rcs ]]`，关了就当场还原 `ZDOTDIR`、unset 注入用的变量，没有 hook。【实测】日志里只有 `.zshenv`，最后 `ZDOTDIR` 是 unset 的，没有 `KELP_*` 变量。
 - **`zsh -f`**：zsh 根本不读 `$ZDOTDIR/.zshenv`，Kelp 的脚本一行都不执行，注入用的变量会原样留在环境里。Kelp 自己不会这样启动 shell（启动链里的 `zsh -fc "exec -a -zsh …"` 只是 exec 到真正的登录 shell）；用户在 Kelp 的 tab 里手动敲 `zsh -f` 时，环境已经干净了（§3）。
 - **非交互的 zsh**（Kelp 以后如果用 zsh 跑一条命令）：Kelp 的 `.zshenv` 发现不是交互式就当场还原，不留任何变量。【实测】`zsh -c` 带上注入的环境变量，最后 `ZDOTDIR` unset，`env` 里没有 `KELP_` 和 `ZDOTDIR`。
 - **tmux、ssh 里的 shell**：没有集成（tmux server 拿不到注入的变量）。远端 shell 自己发的 OSC 7 由 `osc7_is_local` 判断，不是本机就不用。外层 shell 留下的旧状态见 §9。
+
+上面的结论来自只读源码（下载单个文件到临时目录，没有安装、没有运行），只有实际运行才看得出来的留给手动验证。用装了对应框架的 zsh 在 Kelp 里开一个 tab：
+
+1. **p10k，默认配置**：连按几次回车，再跑几条命令。在 Kelp 里按"跳到上一个提示符"（有这个命令之后）或者在提示符下按 ^L 后往上翻，看第二个及以后的提示符是不是还被认成提示符（上面推断是不会）。
+2. **p10k，`POWERLEVEL9K_TERM_SHELL_INTEGRATION=true` 加 `POWERLEVEL9K_TRANSIENT_PROMPT=always`**：跑几条命令，看回车后重画的短提示符前后，^L、往上翻、跳提示符是否正常，提示符有没有错位、重复。
+3. **oh-my-zsh**：tab 标题是 oh-my-zsh 设的（默认是 `%n@%m:%~` 那一类）；`cd` 到一个通过符号链接进入的目录后按 ⌘T，新 tab 在链接路径下。
+4. **starship**：连按几次回车、跑几条命令，^L 后往上翻能看到之前的输出（说明每个提示符都有 A、B）。
+
+源码（许可：oh-my-zsh MIT，powerlevel10k MIT，starship ISC；只读，没有拷贝代码）：
+
+- https://github.com/ohmyzsh/ohmyzsh/blob/0eeaa529bb1442c2934930a5820f596e678458d4/lib/termsupport.zsh
+- https://github.com/romkatv/powerlevel10k/blob/d05a1b00f9a61f9578bf9dc19b8451942dde8734/internal/p10k.zsh
+- https://github.com/starship/starship/blob/ae8fecf316ede2258e90fb2a6001ca2a7076961c/src/init/starship.zsh
+- https://github.com/starship/starship/blob/ae8fecf316ede2258e90fb2a6001ca2a7076961c/src/print.rs
 
 ## 6. 配置、脚本位置和接口
 
@@ -177,6 +200,29 @@
 - v1 只做 zsh。bash（Apple 的 `/bin/bash` 3.2 不读 `ENV`，Ghostty 也跳过它）、fish 以后再说。
 - **用户的 `.zprofile` 里 `setopt NO_RCS`**：zsh 读完 `.zprofile` 就停，Kelp 的 `.zshrc`、`.zlogin` 都不会读到，没有地方收尾，最后 `$ZDOTDIR` 停在 Kelp 的目录（不导出，不会泄漏给子进程），`KELP_*` 变量也留在 shell 里（同样不导出）。这是和普通 zsh 的已知差异，v1 不修（复查员 ac9b7c83 记录）。
 - **NO_UNSET**：用户的启动文件开了 `setopt nounset` 时，Kelp 脚本里所有可能读到未设变量的地方都写成 `${VAR-}`，后面的文件照常读（VS Code 原文在这里会报 "parameter not set"，后面的用户文件全都不读，HISTFILE 留在集成目录里）。测试 `nounset_in_the_users_files_does_not_stop_startup` 覆盖 `.zshenv`、`.zprofile` 两种，以及没有 `.zshrc`、读 Kelp 的 `.zlogin` 的情况；每个 PTY 测试结束时还检查集成目录里没有多出文件。
-- 【跟进项】`$PWD` 很长时，每个提示符多 0.46 ms（复查员实测），几乎都花在 `__kelp_update_cwd` 的逐字节百分号编码循环上。以后可以先用一个 glob 判断整个路径是否只含不需要编码的字符，是的话直接输出。
+- 【已做】`$PWD` 很长时，每个提示符多 0.46 ms（复查员实测），几乎都花在 `__kelp_update_cwd` 的逐字节百分号编码循环上。现在先用一个 glob 判断，只有安全字符时原样输出，否则用一次模式替换（ceea631b）。
+- 【跟进项，实验做完，待 kelp-f6 定】p10k 每个提示符把自己的 precmd 挪到最后、重建 PROMPT，Kelp 加在 PS1 上的 A、B 从第二个提示符起就没了（§5）。
+  - **测试**：`a_p10k_style_framework_keeps_the_marks_only_on_the_first_prompt` 用 p10k 风格的 fixture（`P10K_STYLE`：函数名 `_p9k_precmd`，每次把自己挪到最后、整个重写 PS1；开头 `unset -m 'POWERLEVEL9K_*'`；开关在 precmd 里按值比较，变了就重新初始化）刻画现状：只有第一个提示符带 A、B。修好以后把断言改成每个都带。
+  - **实验**【实测，模拟】：照 Kelp 的注入方式经 PTY 起 `zsh -l -i`，等每个提示符画完再发下一行，每种做法各一份改过的 `.zshrc`。fixture 同上，另有 p10k 风格加 `.p10k.zsh` 里显式写 false、普通 `PS1`、排在 Kelp 前面重写 PS1 的框架、用户自己的 `zle-line-init`。实验脚本在 kelp-e2 的 scratchpad（`p10kexp/`），没有进仓库。
+    | 做法 | p10k 风格，8 个提示符 | 显式 false | 中途重新 source `~/.p10k.zsh` | 非 p10k 用户 | 每个提示符多花 |
+    |---|---|---|---|---|---|
+    | 现状 | 只有第 1 个 | 只有第 1 个 | — | 全部都带 | — |
+    | (a) `zle-line-init` 里补上标记再 `zle reset-prompt`（`add-zle-hook-widget`） | 全部 | 全部 | 全部 | 全部，不触发 reset；用户的 `zle-line-init` 照常调用（7 次） | 每个提示符**多画一遍**（41 个提示符画了 81 次）；fixture 上 PTY 往返中位数多约 0.1 ms，真实 p10k 的提示符展开更重，没量 |
+    | (b) 每次 precmd 把 `__kelp_precmd` 挪到最后 | 全部 | 全部 | 全部 | 全部，不挪（0 次） | 约 1.2 µs；和 p10k **每个提示符都互相挪一次**（8 个提示符挪了 7 次） |
+    | (c) 用户的 `.zshrc` 之前设 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=true` | 只有第 1 个：被 `unset -m` 清掉 | 只有第 1 个 | — | 全部，但变量留在了非 p10k 用户的 shell 里 | — |
+    | (c) 用户的 `.zshrc` 之后、第一个提示符之前，p10k 在场（`precmd_functions` 里有 `_p9k_precmd`）且变量没设时设成 true，只设一次 | 全部，由 p10k 自己发 | 只有第 1 个（尊重 false） | 从重新 source 之后又只剩第 1 个 | 全部，不设变量 | 0 |
+    | **(c) 同上，并且每个 precmd 再查一次**（Kelp 的 precmd 排在 p10k 前面，先把变量设回去） | 全部，由 p10k 自己发；p10k 只初始化 1 次 | 只有第 1 个（尊重 false） | 全部，p10k 不重新初始化 | 全部，不设变量 | 约 1.2 µs |
+  - kelp-f6 要确认的三件事：
+    - 第一个提示符会不会多一次初始化：不会。【事实，powerlevel10k@d05a1b00 `internal/p10k.zsh`:7002-7052、8538-8565、9135-9147】p10k 加载时只挂 hook，第一次读配置在第一个 precmd 里；变量在那之前就设好了，第一次初始化就看到 true。【实测，模拟】fixture 的初始化计数是 1。真实 p10k 一次初始化的耗时没量（要运行 p10k）。
+    - `p10k reload` 和重新 source `~/.p10k.zsh`：【事实，同上:9464-9471】`p10k reload` 只是让下一个提示符重新初始化，不清变量，不受影响。重新 source `~/.p10k.zsh` 会 `unset -m` 掉这个变量：只设一次时，之后标记又丢；每个 precmd 再查一次时，Kelp 的 precmd 在 p10k 之前把它设回 true，p10k 比较时值没变，不重新初始化，标记不丢。
+    - "没设"和"显式 false"能区分：在 `.p10k.zsh` 被 source 之后才判断（用户的 `.zshrc` 跑完以后、以及每个 precmd 里），`unset -m` 之后模板里再写的 false 能看到，没写就是没设。区分不了的只有一种：用户在 source `.p10k.zsh` **之前**写了 false，它会被模板的 `unset -m` 清掉，Kelp 会把它当成没设；不过这种写法对 p10k 本来就不起作用（p10k 也看不到它）。
+  - 其他代价：
+    - (c) 开了以后由 p10k 发 133，Kelp 不发 A、B、C、D。【事实，§5】p10k 的 C 是 `133;C;`，kelp-vt 只看第二个参数的首字节，能认；p10k 在只按回车时也发 C 和 D（Kelp 自己不发），空回车会被当成一条空命令。变量 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=true` 会出现在 p10k 用户的 shell 里（不导出）。
+    - (c) 也顺带解决了下一条的大部分情况：用户没设时 Kelp 设成 true 并且不发，就不会两边都发。
+    - (b) 依赖 zsh 按开始时的副本依次调用 hook【实测，模拟：两边每个提示符都被调用到】，并且和 p10k 每个提示符互相挪；再有第三个"要排最后"的 hook 时，顺序就说不准了。
+    - (a) 每个提示符多画一遍，多行提示符和 p10k 自己包装的 `zle-line-init`（`_p9k_wrap_widgets`）怎么配合，要用真实 p10k 才看得出来。
+  - **推荐**【推断】：(c)，用户的 `.zshrc` 之后设一次，再在每个 precmd 里查一次。理由：不和 p10k 抢位置；p10k 自己的标记连 transient prompt 一起处理，行为可预期；每个提示符约 1 µs；非 p10k 用户完全不受影响。缺口是用户显式写了 false：保持现状，只有第一个提示符带标记，§12（kelp-shell.md）写进已知限制；需要的话以后再对这部分用户加 (b)。实现时 `__kelp_marks_wanted` 要改成"变量是 true **并且** p10k 在场"，否则非 p10k 用户手动设了这个变量时会丢掉标记。
+  - 待用户手动验证（收进 §5 的手动步骤）：真实 p10k 默认配置下每个提示符都有 A、B；transient prompt 打开时有没有错位；空回车被当成空命令时界面上有没有可见的差别。
+- 【跟进项】p10k 在 `ITERM_SHELL_INTEGRATION_INSTALLED=Yes`、kitty、Warp 时会强制自己发 133，Kelp 只看 `POWERLEVEL9K_TERM_SHELL_INTEGRATION`，这几种情况两边都发（§5）。
 - 已定（kelp-f1）：hook 部分移植 VS Code 的骨架（§2）；oh-my-zsh 在场或者 `DISABLE_AUTO_TITLE=true` 时 Kelp 不设标题（§5）。
 - 【待用户确认】§8 第 1 条：开启后默认显示目录和命令行作标题。

@@ -10,6 +10,14 @@ const PAGE_CELLS: usize = 60_000;
 /// 池里最多留几页备用。
 const POOL_MAX: usize = 2;
 
+/// resize 时要跟着内容走的位置（光标、保存的光标、图片锚点……）：行的稳定编号和列。
+/// `PageList::resize` 返回时它们是新布局里的位置；行号小于 `first_stable()` 表示那一行已经被修剪掉。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Tracked {
+    pub(crate) row: u64,
+    pub(crate) col: u16,
+}
+
 pub(crate) struct PageList {
     pages: VecDeque<Page>,
     pool: Vec<Page>,
@@ -285,10 +293,80 @@ impl PageList {
     /// 改尺寸：把所有行搬进新尺寸的页（列多了补空，少了截断），活动区按底部对齐。
     /// 行数变化时：变少先去掉光标下方的空行，再把顶上的行推进 scrollback；变多时，光标在最后
     /// 一行就先从 scrollback 拉回行，不够（或光标不在最后一行）就在底部补空行。
-    /// 返回光标行号要加上的偏移。
+    /// 返回光标行号要加上的偏移。`tracked` 里的位置换算到新布局（见 [`Tracked`]）：只改行数和截断
+    /// 都不改变行的稳定编号，所以现在原样不动；reflow 会把它们搬到内容的新位置。
     ///
-    /// M1 只截断不 reflow；reflow 在 M3 做（设计文档 §3.6）。
-    pub(crate) fn resize(&mut self, cols: u16, rows: u16, cursor_row: u16) -> i32 {
+    /// M1 只截断不 reflow；reflow 在 M3 做（设计文档 §3.6、`kelp-vt-reflow.md`）。
+    pub(crate) fn resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cursor_row: u16,
+        _tracked: &mut [Tracked],
+    ) -> i32 {
+        if cols == self.cols
+            && let Some(shift) = self.resize_rows_in_place(rows, cursor_row)
+        {
+            return shift;
+        }
+        self.rebuild(cols, rows, cursor_row)
+    }
+
+    /// 只改行数、要动的行都在最后一页里时原地改，不重建整个 PageList（拖窗口高度时每次都走这里）。
+    /// 规则和 `rebuild` 一样；放不下（新的活动区超过最后一页的容量、要拉回的行在前一页里）时返回
+    /// `None`，由调用方重建。
+    fn resize_rows_in_place(&mut self, rows: u16, cursor_row: u16) -> Option<i32> {
+        let old_rows = self.rows as usize;
+        let new_rows = rows as usize;
+        let cap = self.tail().cap() as usize;
+        if new_rows > cap {
+            return None;
+        }
+        let shift = if new_rows > old_rows {
+            let grow = new_rows - old_rows;
+            let pull = if cursor_row as usize == old_rows - 1 && self.keeps_history() {
+                grow.min(self.history())
+            } else {
+                0
+            };
+            let blank = grow - pull;
+            if pull > self.active_base() || self.tail().rows.len() + blank > cap {
+                return None;
+            }
+            for _ in 0..blank {
+                self.tail_mut().push_blank_row();
+            }
+            self.total_rows += blank;
+            pull as i32
+        } else {
+            let excess = old_rows - new_rows;
+            let base = self.active_base();
+            let tail = self.tail();
+            let mut dropped = 0;
+            while dropped < excess && old_rows - 1 - dropped > cursor_row as usize {
+                let r = tail.rows[base + old_rows - 1 - dropped];
+                if r.len() > 0 && tail.cells(&r).iter().any(|c| !c.is_blank()) {
+                    break;
+                }
+                dropped += 1;
+            }
+            let n = tail.rows.len();
+            self.tail_mut().truncate(n - dropped);
+            self.total_rows -= dropped;
+            -((excess - dropped) as i32)
+        };
+        self.rows = rows;
+        self.page_cap = page_cap(self.cols, rows);
+        let base = self.active_base();
+        for r in &mut self.tail_mut().rows[base..] {
+            r.flags.insert(super::RowFlags::DIRTY);
+        }
+        self.prune();
+        Some(shift)
+    }
+
+    /// 把所有行搬进新尺寸的页，见 `resize`。
+    fn rebuild(&mut self, cols: u16, rows: u16, cursor_row: u16) -> i32 {
         let old_rows = self.rows as usize;
         // 上限为 0 时还没删掉的行（`hidden`）不搬，直接算修剪掉。
         let hidden = self.hidden();
@@ -500,11 +578,89 @@ mod tests {
         assert_eq!(l.pages.len(), 1);
         assert_eq!(l.first_stable(), 5000);
         // 缩小行数时推出活动区的行也不留。
-        l.resize(10, 2, 2);
+        l.resize(10, 2, 2, &mut []);
         l.check();
         assert_eq!(l.history(), 0);
         assert_eq!(l.first_stable(), 5001);
         assert_eq!(active(&l), ["4999", ""]);
+    }
+
+    /// 只改行数：原地改和整个重建的结果一样（行内容、scrollback 行数、稳定编号、光标偏移）。
+    /// scrollback 不设上限或为 0：有上限时重建会把行重新装满每一页，修剪的边界本来就会不同。
+    /// 列数取得很大，一页只放几十行，这样要拉回的行常常在前一页里，退回重建的路径也会走到。
+    #[test]
+    fn rows_only_resize_in_place_matches_rebuild() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rng = |k: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % k
+        };
+        // 只看每行前 `len` 格：后面一定是空的，2000 列整行转成字符串太慢。
+        let dump = |l: &PageList| {
+            let rows: Vec<Vec<Option<char>>> = l
+                .rows_from(0)
+                .map(|(p, r)| {
+                    p.cells(r)[..r.len()]
+                        .iter()
+                        .map(|c| c.codepoint())
+                        .collect()
+                })
+                .collect();
+            (rows, l.history(), l.first_stable(), l.rows)
+        };
+        let (mut in_place, mut rebuilt) = (0, 0);
+        for max in [usize::MAX, 0] {
+            for _ in 0..60 {
+                let mut a = PageList::new(2000, 1 + rng(8) as u16, max);
+                let mut b = PageList::new(a.cols, a.rows, max);
+                for step in 0..40 {
+                    match rng(3) {
+                        0 => {
+                            let y = rng(a.rows as u64) as usize;
+                            let text = if rng(3) == 0 {
+                                String::new()
+                            } else {
+                                format!("{step}")
+                            };
+                            write_line(&mut a, y, &text);
+                            write_line(&mut b, y, &text);
+                        }
+                        1 => {
+                            for _ in 0..1 + rng(30) {
+                                a.push_row();
+                                b.push_row();
+                            }
+                        }
+                        _ => {
+                            let rows = 1 + rng(12) as u16;
+                            // 一半的时候光标在最后一行，这时变高才会从 scrollback 拉回行。
+                            let cursor = if rng(2) == 0 {
+                                a.rows - 1
+                            } else {
+                                rng(a.rows as u64) as u16
+                            };
+                            let serial = a.tail().serial;
+                            let sa = a.resize(a.cols, rows, cursor, &mut []);
+                            let sb = b.rebuild(b.cols, rows, cursor);
+                            in_place += usize::from(a.tail().serial == serial);
+                            rebuilt += usize::from(a.tail().serial != serial);
+                            assert_eq!(sa, sb, "光标偏移");
+                            assert_eq!(dump(&a), dump(&b), "第 {step} 步之后");
+                        }
+                    }
+                }
+                // check() 要扫整页的格子，每个序列只查一次。
+                a.check();
+                b.check();
+            }
+        }
+        // 两条路径都要走到：实测原地 1495 次、重建 79 次。
+        assert!(
+            in_place > 1000 && rebuilt > 20,
+            "原地 {in_place} 次，重建 {rebuilt} 次"
+        );
     }
 
     #[test]
@@ -515,17 +671,17 @@ mod tests {
             l.push_row();
         }
         // 光标在最后一行（空行）上方：缩到 2 行时先丢掉光标下方的空行。
-        let shift = l.resize(4, 2, 2);
+        let shift = l.resize(4, 2, 2, &mut []);
         l.check();
         assert_eq!(active(&l), ["line", "line"]);
         assert_eq!(shift, -1);
         // 变多、光标在最后一行：从 scrollback 拉回 3 行（第一次缩窄时已经截成 4 列）。
-        let shift = l.resize(8, 5, 1);
+        let shift = l.resize(8, 5, 1, &mut []);
         l.check();
         assert_eq!(shift, 3);
         assert_eq!(active(&l), ["line"; 5]);
         // 变多、光标不在最后一行：底部补空行。
-        let shift = l.resize(8, 7, 2);
+        let shift = l.resize(8, 7, 2, &mut []);
         l.check();
         assert_eq!(shift, 0);
         assert_eq!(active(&l), ["line", "line", "line", "line", "line", "", ""]);

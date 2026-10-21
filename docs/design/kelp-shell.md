@@ -384,13 +384,13 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 把 `sleep` 停掉，再从 Dock 退出：不问，直接退出。
    - 可选：开着 `sleep 600` 注销或关机，Kelp 先问。点 Cancel，系统提示 Kelp 中断了注销；点 Quit，注销接着进行。
 12. `kelp import otty`（§9.3）：自动测试只用自己编的 fixture，用户真实的 Otty 配置要手动试一次。
-   - `cargo run -q -p kelp-cli -- import otty`：读 `~/.config/otty/config.toml`，什么也不写。看 stdout 的配置片段和 stderr 的报告：主题、字体（全名原样保留，例如 `Maple Mono NF CN Medium`）、字号、`cell_height = 1.15`、颜色都在；`font-thicken`、`sidebar-width`、`open-with-app` 等列在 Not imported 里；最后一行说没有写任何文件。
+   - `cargo run -q -p kelp-cli -- import otty`：读 `~/.config/otty/config.toml`，什么也不写。看 stdout 的配置片段和 stderr 的报告：主题、字体（全名原样保留，例如 `Maple Mono NF CN Medium`）、字号、`cell_height = 1.15`、颜色都在；`font-thicken`、`sidebar-width`、`open-with-app` 等列在 Not Imported 里；最后一行说没有写任何文件。
    - 写到临时目录试一次，不碰真实的 `~/.config/kelp`：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -q -p kelp-cli -- import otty --write`，看写出的 `kelp/config.toml` 和 `kelp/themes/*.toml`。再跑一次，应该都是 "Already there"。
    - 想用的话，再把 `XDG_CONFIG_HOME` 指到那个临时目录启动 Kelp，看主题、字体、行高是否符合预期：字体应该是 Medium 字重，不是 Menlo，也没有字体问题提示。
 13. `kelp import ghostty`（§9.3）：装了 Ghostty 的话手动试一次，自动测试只用 fixture。
    - `cargo run -q -p kelp-cli -- import ghostty`：stderr 开头的 `Read …` 列出读了哪些文件，应该和 Ghostty 实际读的一致（XDG 的 `config`、`config.ghostty`，Application Support 下的，再是 `config-file` 引用的）；什么也不写。
    - 写文件时注意：Ghostty 的配置目录也看 `XDG_CONFIG_HOME`，直接把它指到空的临时目录会读不到 XDG 下的 Ghostty 配置。先拷一份：`T=$(mktemp -d); cp -R ~/.config/ghostty "$T/ghostty"; XDG_CONFIG_HOME=$T cargo run -q -p kelp-cli -- import ghostty --write`，看 `$T/kelp/` 下写出的文件。
-   - 主题用的是 Ghostty 自带的主题时，报告里应该是 Approximate（Kelp 有同名主题）或 Not imported，不会读 Ghostty.app 里的主题库。
+   - 主题用的是 Ghostty 自带的主题时，报告里应该是 Approximate（Kelp 有同名主题）或 Not Imported，不会读 Ghostty.app 里的主题库。
 14. `kelp import itermcolors`（§9.3）：自动测试只用 fixture，下面两步需要人眼看。
    - 找一个 `Color Space` 是 P3 的预设（iTerm2-Color-Schemes 里有几百个），`XDG_CONFIG_HOME=$(mktemp -d) cargo run -q -p kelp-cli -- import itermcolors <文件> --write`，用写出的主题启动 Kelp，和 iTerm2 里同一个预设并排比较，颜色应该看不出差别（超出 sRGB 的几种颜色在广色域屏幕上 iTerm2 会更艳）。
    - 装了 iTerm2 的话：把一个没写 `Color Space` 的预设导入 iTerm2，和 Kelp 导入的并排比较，颜色应该看不出差别（两边都按 Calibrated 读）。
@@ -747,7 +747,7 @@ kelp import itermcolors PATH [--write]
 **输出**
 - 不加 `--write` 时**一个文件都不写**：stdout 打印生成的 `config.toml` 片段，stderr 打印报告和要写的主题文件清单。
 - 加 `--write`：主题写进 `<配置目录>/themes/`；配置文件不存在时写 `config.toml`，存在时写 `config.imported.toml`，让用户自己合并（theming §9.5 第 1 条）。配置目录和 `config::default_path` 的取法一样。
-- 报告分三栏：Mapped、Approximate、Not imported，每个源键一行（主题里不导入的按节合成一行）。文案英文、sentence case。输入文件里的值打印前转义控制字符、截短。
+- 报告分三栏：Mapped、Approximate、Not Imported，每个源键一行（主题里不导入的按节合成一行）。文案英文，大小写按 AGENTS.md。输入文件里的值打印前转义控制字符、截短。
 
 **冲突：不覆盖任何已有文件，检查和写入之间不留空档**（复查意见）
 - `config.imported.toml` 和主题文件用 `OpenOptions::create_new`（`O_CREAT | O_EXCL`）打开。返回 `AlreadyExists` 时，已有文件和这次生成的逐字节相同就直接引用它；不同就换名（`-2`、`-3`……，最多到 `-99`）再试。不先用 `exists()` 判断。
@@ -773,9 +773,9 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 
 【事实】命令表在 `crates/kelp-app/src/commands.rs`：
 
-- `Action` 枚举，加上静态表 `COMMANDS: &[Command]`。每条命令有稳定的 `id`（snake_case）、标题（sentence case）、所在菜单 `MenuSlot`、`separator_before`、启用条件 `When`、是否跟着自动重复，以及 mac 和其他平台各一组快捷键。每组的第一个显示在菜单上，其余是别名。
+- `Action` 枚举，加上静态表 `COMMANDS: &[Command]`。每条命令有稳定的 `id`（snake_case）、标题（title-style，见 AGENTS.md）、所在菜单 `MenuSlot`、`separator_before`、启用条件 `When`、是否跟着自动重复，以及 mac 和其他平台各一组快捷键。每组的第一个显示在菜单上，其余是别名。
 - `lookup(platform, key, mods)` 要求修饰键完全相等才算命中（多按一个 Option 就不算，留给内核）。`menu_bar()` 从表生成 `MenuBarSpec`，`CommandId` 就是命令在表里的下标。
-- 测试：快捷键查找、平台差异、没有两条命令共用一个快捷键、菜单 id 能映射回命令、自动重复规则、启用条件、分发规则、标题是 sentence case。
+- 测试：快捷键查找、平台差异、没有两条命令共用一个快捷键、菜单 id 能映射回命令、自动重复规则、启用条件、分发规则、标题是 title-style。
 
 | 命令 | macOS | 其他平台 | 菜单 | 自动重复 |
 |---|---|---|---|---|
@@ -823,7 +823,7 @@ pub struct Command {
     /// 不能给用户用。命名照现行规则写成 snake_case（如 "new_tab"、"select_tab_1"），
     /// 最终风格等调研的导入一节（§5 待定）。
     pub id: &'static str,
-    pub title: &'static str,                 // 英文 sentence case，不带感叹号
+    pub title: &'static str,                 // 英文 title-style（见 AGENTS.md），不带感叹号
     pub mac: &'static [Chord],
     pub other: &'static [Chord],
     /// 什么时候可用。决定菜单项是否变灰、命令面板里是否列出、快捷键是否消费按键（§10.3）
@@ -986,3 +986,20 @@ pub enum Place {
 - 换包：在 `mktemp -d` 建的临时目录里组装、签名、校验，全部通过后用 `ditto` 拷到输出目录里的 `.Kelp.app.XXXXXX`，再校验一次，删掉旧的 Kelp.app 后改名。中途失败时旧包还在；正常失败或 Ctrl-C 时 trap 会删掉临时目录。【实测】这个临时目录在用户的临时目录 `/var/folders/…/T` 下，本机（macOS 27）的 `mktemp -d` 不看 TMPDIR，加 `-t` 也一样，和 man page 说的不一致；只有 `-p` 生效。【限制】SIGKILL 时 trap 不运行：组装到一半的包留在那个临时目录里（【推断】系统会定期清理 /var/folders 下的旧文件，没核实周期）；只有恰好在最后拷贝的几秒内被杀，输出目录里才会留下 `.Kelp.app.XXXXXX`，可以直接删掉。
 - LANG：从 Finder 启动时没有 LANG，pane.rs 给子进程设 `en_US.UTF-8`（只要编码是 UTF-8，中文显示就没问题）。按系统语言拼 locale 的事 v1 不做（和 kelp-aa 对过）。
 - 没做的：universal 二进制、Developer ID 签名和公证、dmg、Sparkle 之类的更新。
+
+## 12. Known limitations
+
+用户用得到、但 v1 不修的限制，按功能分。细节和原因在各自的设计文档里，这里只写用户会看到什么。
+
+### 12.1 zsh shell integration（`docs/design/shell-integration.md` §5、§9）
+
+- **只支持 zsh**：bash、fish 没有集成。这时 tab 标题没有目录和命令行，⌘T 的目录用 shell 进程的 cwd（物理路径，比如 `/private/tmp` 而不是 `/tmp`），`kelp` 命令不在 PATH 里，要用 `$KELP_BIN_DIR/kelp`。`[shell] integration = false` 时也一样。
+- **`exec zsh` 之后这个 tab 没有集成**：新的 zsh 读的是用户自己的配置，不会再发目录和提示符标记。在 tab 里再敲 `zsh`、`sudo -s`、tmux 里的 shell、ssh 到远端的 shell 也都没有集成。
+  - 在嵌套 shell 里期间，外层 shell 认为命令还在跑：在提示符下按 ^L 不会把之前的输出推进 scrollback，按没有集成处理；
+  - 如果用户的 `.zshrc` 重设了 PATH，这些 shell 里找不到 `kelp` 命令。
+- **zkbd 的键盘定义找不到**：`/etc/zshrc` 在注入期间到 Kelp 的目录里找 zkbd 文件。用 zkbd 的用户可以关掉集成（`[shell] integration = false`）。
+- **oh-my-zsh 或 `DISABLE_AUTO_TITLE=true`**：标题由 oh-my-zsh 或用户自己设，Kelp 不设；目录和提示符标记照常。
+- **用户的 `.zlogin` 往 `precmd_functions` 最前面插 hook**（比如把 direnv 的 hook 写在 `.zlogin` 里）：那个 hook 会把 Kelp 加的 PATH 还原掉，`kelp` 命令要用 `$KELP_BIN_DIR/kelp`。
+- **Kelp 退出后**：还活着的 shell 里，`KELP_BIN_DIR`、`KELP_SOCKET` 指向的东西已经删了，`kelp` 命令失效。
+- **用户的 `.zprofile` 里 `setopt NO_RCS`**：zsh 读完 `.zprofile` 就停，`$ZDOTDIR` 留在 Kelp 的目录（不导出，子进程拿不到），没有集成。
+- **用户手动 `zsh -f`**：不读任何启动文件，当然也没有集成。

@@ -25,7 +25,8 @@ use kelp_core::{
 
 use crate::modes::{Mode, ModeSet};
 use crate::parser::Parser;
-use screen::Screen;
+use crate::storage::{FxHashMap, PageList, Tracked};
+use screen::{Cursor, Screen};
 
 /// 解析器之外的全部状态。
 pub(crate) struct State {
@@ -332,23 +333,46 @@ impl TerminalCore for Terminal {
         st.sync_since = None;
         st.modes.set(Mode::SyncOutput, false);
         let cols_changed = cols != st.cols;
-        for screen in [&mut st.primary, &mut st.alt] {
-            let shift = screen.pages.resize(cols, rows, screen.cursor.y);
-            let moved = |y: u16| (y as i32 + shift).clamp(0, rows as i32 - 1) as u16;
-            let c = &mut screen.cursor;
-            c.y = moved(c.y);
-            c.x = c.x.min(cols - 1);
-            // 列数不变时 pending wrap 还成立；列数变了光标已不在行尾（M3 的 reflow 再细化）。
-            if cols_changed {
-                c.pending_wrap = false;
+        for (alt, screen) in [(false, &mut st.primary), (true, &mut st.alt)] {
+            // 跟着内容走的位置用行的稳定编号记，交给 PageList 换算：光标、保存的光标、图片锚点。
+            let active_top = |pages: &PageList| pages.first_stable() + pages.history() as u64;
+            let top = active_top(&screen.pages);
+            let at = |c: &Cursor| Tracked {
+                row: top + c.y as u64,
+                col: c.x,
+            };
+            let mut tracked = vec![at(&screen.cursor)];
+            if let Some(saved) = &screen.saved {
+                tracked.push(at(&saved.cursor));
             }
-            // 保存的光标跟着内容一起平移。
-            if let Some(saved) = &mut screen.saved {
-                saved.cursor.y = moved(saved.cursor.y);
-                saved.cursor.x = saved.cursor.x.min(cols - 1);
+            let anchors = st.graphics.anchors(alt);
+            let first_anchor = tracked.len();
+            tracked.extend(anchors.iter().map(|&(row, col)| Tracked { row, col }));
+            screen
+                .pages
+                .resize(cols, rows, screen.cursor.y, &mut tracked);
+            // 落到活动区以外的（推进了 scrollback，或者活动区变高后在它下面）夹到边上。
+            let top = active_top(&screen.pages);
+            let place = |c: &mut Cursor, t: Tracked| {
+                c.y = (t.row as i64 - top as i64).clamp(0, rows as i64 - 1) as u16;
+                c.x = t.col.min(cols - 1);
+                // 列数不变时 pending wrap 还成立；列数变了光标已不在行尾（M3 的 reflow 再细化）。
                 if cols_changed {
-                    saved.cursor.pending_wrap = false;
+                    c.pending_wrap = false;
                 }
+            };
+            place(&mut screen.cursor, tracked[0]);
+            if let Some(saved) = &mut screen.saved {
+                place(&mut saved.cursor, tracked[1]);
+            }
+            let moved: FxHashMap<(u64, u16), (u64, u16)> = anchors
+                .iter()
+                .zip(&tracked[first_anchor..])
+                .map(|(&old, t)| (old, (t.row, t.col)))
+                .filter(|(old, new)| old != new)
+                .collect();
+            if !moved.is_empty() {
+                st.graphics.remap_anchors(alt, &moved);
             }
             screen.scrolled = 0;
             screen.pen_changed();

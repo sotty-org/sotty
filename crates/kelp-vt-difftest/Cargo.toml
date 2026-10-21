@@ -23,6 +23,10 @@ kelp-rec = { path = "../kelp-rec" }
 # kitty graphics 差分测试：生成测试用的 PNG，以及给 libghostty 的 PNG 解码回调。
 miniz_oxide = "0.8.9"
 
+[[example]]
+name = "resize_bench"
+required-features = ["ghostty"]
+
 [build-dependencies]
 bindgen = { version = "0.72", optional = true }
 

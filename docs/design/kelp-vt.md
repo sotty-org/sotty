@@ -153,15 +153,11 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 ### 3.6 Reflow 和 resize
 
-- **只对主屏做 reflow**，alt screen 只截断或补齐。【待验证】我认为 Ghostty 和 alacritty 也是这样处理的，但还没核对源码，M3 之前用差分测试确认。
-- 列数变化：以逻辑行（由 `wrap` 链接的若干行）为单位，逐页重排进新页。规则如下：
-  - 宽字符排到行尾放不下时，原位置写 `SpacerHead`，字符移到下一行。
-  - **列数缩到 1 时宽字符无法放下**，用空格替换（Ghostty 10-04 修过因此切开宽字符导致的崩溃，这条要列入回归用例）。
-  - grapheme 簇整体随首个 cell 移动。
-  - 光标、所有 pin、OSC 133 标记都要按逻辑位置重映射。
-  - pending wrap（光标停在最后一列之后）的状态要保留或者正确清除：这是 reflow 最容易出错的地方，单独做专项测试（§6.3）。
-- 行数变化（主屏）：行数减少时，光标以上的行推进 scrollback；行数增加时，从 scrollback 拉回行。行为和 alacritty、Ghostty 一致，【待验证】具体规则以 libghostty 为准。
-- 性能：1 万行 × 200 列做一次 reflow，【待验证】先测 libghostty 的耗时作为参照，目标是不慢于它。
+改列数的 reflow 方案单独写在 [`kelp-vt-reflow.md`](kelp-vt-reflow.md)：libghostty 的规则（带源码位置）、数据结构改动、光标和选区的重新定位、差分用例清单、性能目标和待定事项。下面只留结论。
+
+- 只对主屏、并且 DECAWM 开着时 reflow；alt screen 和 DECAWM 关时只截断（【事实】libghostty 相同，T:4142、4157）。
+- 行数变化的规则已经实现，和 libghostty 一致（divergences.toml 的 `shrink-rows-text-below-cursor`、`grow-rows-pull-history`）。
+- 改列数现在只截断，reflow 按方案文档的步骤实现。
 
 ### 3.7 宽字符和 grapheme
 
@@ -563,6 +559,7 @@ cargo-fuzz（libFuzzer）的目标：
 | 6 | `RenderCell` 的 24 B 布局和 grapheme 编码 | 需要和 kelp-render（kelp-31）对齐 | 接口 crate 定稿时 |
 | 7 | `KeyEvent` 的字段（物理键、释放事件、IME） | 需要和 kelp-app（kelp-aa）对齐 | 接口 crate 定稿时 |
 | 8 | 往 experiments/vt-bench 里加 kelp-vt 引擎 | 要改 experiments/，需要 orchestrator 同意 | M0 |
+| 9 | 【已知问题，排在 reflow 之后】大屏幕上 scrollback 只用了大约一半的字节预算 | 【事实】400×120、10 MiB 时只留下 1738–1790 行，libghostty 同样的上限留下 2745–2791 行（`resize_bench`，2026-10-21）。原因：`page_cap(400,120)` = 248 行一页（794 KB），活动区必须整个在最后一页里，换页时活动区的 120 行搬走，旧页只剩 128 行却按整页计费，有效率约 52%；120×40 是 500 行一页，有效率 92%。要求：5K 下 10 MiB 至少装下约 2700 行，resize 和写入不退步。候选：(a) 旧页离开末尾时缩到实际行数；(d) 页容量按 rows 的倍数取，例如 max(60000/cols, rows×6)，要算清每页内存和拷贝开销；(b) 只改计费口径（不倾向）。先出小方案比较再动手，详见 `kelp-vt-reflow.md` §6.2 | reflow 第 7 步之后 |
 
 ---
 
