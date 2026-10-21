@@ -99,6 +99,38 @@ pub enum MainMsg {
     ConfigProblems(u64, ProblemReport),
     /// 设置窗口（SwiftUI）发回的事件，JSON。
     SettingsEvent(String),
+    /// ⌘V 的图片在后台读完、存好了（[`Session::read_image_later`]）。
+    #[cfg(unix)]
+    ImageRead(ImageRead),
+}
+
+/// 后台读剪贴板图片、存文件的结果，回到发起粘贴的 pane。
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct ImageRead {
+    pane: PaneId,
+    /// 发起粘贴时剪贴板的版本号。
+    change_count: Option<i64>,
+    outcome: ImageOutcome,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+enum ImageOutcome {
+    /// 剪贴板里已经没有图片了（看类型和读之间换了内容），或者转不了。
+    Nothing,
+    /// 有图片，但不能粘贴（太大）。
+    Unusable(paste::PngError),
+    Saved(PathBuf),
+    /// 存不了（目录不对、磁盘满了）。
+    Failed(std::io::Error),
+}
+
+/// 正在后台读的一次图片粘贴（[`Session::read_image_later`]）。
+#[cfg(unix)]
+struct ImagePaste {
+    pane: PaneId,
+    change_count: Option<i64>,
 }
 
 /// 粘贴确认回来时要不要发出去：用户选了粘贴，而且它的 tab 还是活动 tab（确认之前切走或者
@@ -354,6 +386,9 @@ pub struct Session {
     /// ⌘V 只有图片时存的临时 PNG（[`paste::PasteStore`]），退出时删掉。
     #[cfg(unix)]
     paste_store: paste::PasteStore,
+    /// 正在后台读的图片粘贴。同一份剪贴板内容（change_count 相同）只读一次。
+    #[cfg(unix)]
+    image_pastes: Vec<ImagePaste>,
 }
 
 impl CommandState for Session {
@@ -455,6 +490,8 @@ impl Session {
             dock_badge: None,
             #[cfg(unix)]
             paste_store: paste::PasteStore::new(),
+            #[cfg(unix)]
+            image_pastes: Vec::new(),
         }
     }
 
@@ -1764,11 +1801,9 @@ impl Session {
                 if let Some(path) = store.saved_for(snapshot.change_count) {
                     return Some(Clip::Saved(path));
                 }
-                // 太大也算读到了：不再换别的来源（选到图片就说明没有文字和文件），提示用户。
-                match host.clipboard_read_png() {
-                    Ok(png) => png.map(Clip::Png),
-                    Err(err) => Some(Clip::Unusable(err)),
-                }
+                // 不在这里读：只有 TIFF 时要转 PNG，大图要好几秒，交给后台线程。图片是最后一个
+                // 来源，读不到也没有别的可换。
+                Some(Clip::Image)
             }
         });
         let text = match read {
@@ -1777,18 +1812,12 @@ impl Session {
                 debug!("pasting {} files", paths.len());
                 paste::escape_paths(&paths)
             }
-            Some((_, Clip::Png(png))) => {
-                match self.save_pasted_image(snapshot.change_count, &png) {
-                    Some(path) => paste::escape_paths(&[path]),
-                    None => return,
-                }
+            Some((_, Clip::Image)) => {
+                self.read_image_later(snapshot.change_count);
+                return;
             }
             #[cfg(unix)]
             Some((_, Clip::Saved(path))) => paste::escape_paths(&[path]),
-            Some((_, Clip::Unusable(err))) => {
-                self.image_unusable(err);
-                return;
-            }
             None => {
                 debug!("nothing to paste in {:?}", snapshot.kinds);
                 return;
@@ -1812,29 +1841,97 @@ impl Session {
         self.active_pane().is_some_and(|pane| pane.exited.is_none())
     }
 
-    /// 剪贴板里只有图片：存成临时文件（同一份剪贴板内容只存一次）。存不了时提示，返回 None。
+    /// 剪贴板里只有图片：在后台线程上读出来（只有 TIFF 时转成 PNG）、存成临时文件，存好了
+    /// 回到主线程把路径粘贴进现在这个 pane（[`Session::image_read`]）。主线程不等：大图转换要
+    /// 好几秒（`docs/research/paste-image.md` §12）。
+    ///
+    /// 同一份剪贴板内容（`change_count` 相同）已经在读，就不再读一次，也不改粘贴的去处。
     #[cfg(unix)]
-    fn save_pasted_image(&mut self, change_count: Option<i64>, png: &[u8]) -> Option<PathBuf> {
-        match self.paste_store.save_png(change_count, png) {
-            Ok(path) => {
-                debug!("pasting an image of {} bytes as a file", png.len());
-                Some(path)
+    fn read_image_later(&mut self, change_count: Option<i64>) {
+        let Some(pane) = self.active_pane_id() else {
+            return;
+        };
+        if change_count.is_some()
+            && self
+                .image_pastes
+                .iter()
+                .any(|p| p.change_count == change_count)
+        {
+            debug!("already reading this clipboard image");
+            return;
+        }
+        let read = self.host.clipboard_png_reader();
+        let saver = self.paste_store.saver();
+        let main_tx = self.main_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("kelp-paste-image".into())
+            .spawn(move || {
+                let outcome = match read() {
+                    Ok(None) => ImageOutcome::Nothing,
+                    Err(err) => ImageOutcome::Unusable(err),
+                    Ok(Some(png)) => match saver.save(&png) {
+                        Ok(path) => ImageOutcome::Saved(path),
+                        Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+                            ImageOutcome::Unusable(paste::PngError::TooLarge {
+                                bytes: png.len() as u64,
+                            })
+                        }
+                        Err(err) => ImageOutcome::Failed(err),
+                    },
+                };
+                main_tx.send(MainMsg::ImageRead(ImageRead {
+                    pane,
+                    change_count,
+                    outcome,
+                }));
+            });
+        match spawned {
+            Ok(_) => self.image_pastes.push(ImagePaste { pane, change_count }),
+            Err(err) => warn!("could not start reading the clipboard image: {err}"),
+        }
+    }
+
+    /// 后台读完图片（[`Session::read_image_later`]）。粘贴进发起时的 pane，切到别的 tab 了也
+    /// 一样；那个 pane 已经关了、子进程退出了就不粘贴，也不提示。
+    ///
+    /// 存好的文件总要登记，退出时才删得到。按发起时的版本号记：读的时候剪贴板已经换了内容
+    /// 的话，读到的可能是新的图，记在旧版本号下面也不会被错用，版本号只增不减，旧的不会再来。
+    #[cfg(unix)]
+    fn image_read(&mut self, read: ImageRead) {
+        let ImageRead {
+            pane,
+            change_count,
+            outcome,
+        } = read;
+        if let Some(i) = self
+            .image_pastes
+            .iter()
+            .position(|p| p.pane == pane && p.change_count == change_count)
+        {
+            self.image_pastes.remove(i);
+        }
+        if let ImageOutcome::Saved(path) = &outcome {
+            self.paste_store.saved(change_count, path.clone());
+        }
+        if !self.panes.get(pane).is_some_and(|p| p.exited.is_none()) {
+            debug!("the pane that pasted the image is gone");
+            return;
+        }
+        match outcome {
+            ImageOutcome::Saved(path) => {
+                debug!("pasting an image as a file");
+                self.paste_text_into(pane, paste::escape_paths(&[path]));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
-                self.image_unusable(paste::PngError::TooLarge {
-                    bytes: png.len() as u64,
-                });
-                None
-            }
-            Err(err) => {
+            ImageOutcome::Unusable(err) => self.image_unusable(err),
+            ImageOutcome::Failed(err) => {
                 warn!("could not save the pasted image: {err}");
                 self.notice(
                     NoticeKind::PasteFailed,
                     "Could not paste the image",
                     &err.to_string(),
                 );
-                None
             }
+            ImageOutcome::Nothing => debug!("no image in the clipboard after all"),
         }
     }
 
@@ -1866,12 +1963,8 @@ impl Session {
 
     /// 别的平台还没有存图的地方（[`paste::PasteStore`] 只在 unix 上）：只有图片时不粘贴。
     #[cfg(not(unix))]
-    fn save_pasted_image(&mut self, _change_count: Option<i64>, png: &[u8]) -> Option<PathBuf> {
-        debug!(
-            "pasting images is not supported here, ignored {} bytes",
-            png.len()
-        );
-        None
+    fn read_image_later(&mut self, _change_count: Option<i64>) {
+        debug!("pasting images is not supported here");
     }
 
     /// 文件拖进了窗口，一个文件调一次。同一轮事件里拖进来的攒起来，
@@ -1903,10 +1996,14 @@ impl Session {
     /// 把文字粘贴进活动 tab。程序没开 bracketed paste、内容又可能被当成命令执行时（见
     /// `kelp_core::paste_risk`），先挂一个确认 sheet，用户选了 Paste 才发出去。
     fn paste_text(&mut self, text: String) {
-        let Some(tab) = self.tabs.active() else {
-            return;
-        };
-        let Some(pane_id) = self.panes.focused_id(tab) else {
+        if let Some(pane) = self.active_pane_id() {
+            self.paste_text_into(pane, text);
+        }
+    }
+
+    /// 粘贴进 `pane_id`（不一定是活动的 pane：后台读完的图片回到发起时的 pane）。
+    fn paste_text_into(&mut self, pane_id: PaneId, text: String) {
+        let Some(tab) = self.panes.tab_of(pane_id) else {
             return;
         };
         let Some(pane) = self.panes.get(pane_id) else {
@@ -3656,6 +3753,8 @@ impl Session {
             }
             MainMsg::SettingsEvent(json) => self.settings_event(&json),
             MainMsg::TerminateRequested => self.quit_asking(true),
+            #[cfg(unix)]
+            MainMsg::ImageRead(read) => self.image_read(read),
         }
     }
 }
@@ -4672,12 +4771,11 @@ fn new_tab_cwd(
 enum Clip {
     Text(String),
     Paths(Vec<PathBuf>),
-    Png(Vec<u8>),
+    /// 有图片，到后台去读（[`Session::read_image_later`]）。
+    Image,
     /// 这份剪贴板里的图片已经存过，是这个文件（[`paste::PasteStore::saved_for`]）。
     #[cfg(unix)]
     Saved(PathBuf),
-    /// 有图片，但不能粘贴（太大）。
-    Unusable(paste::PngError),
 }
 
 /// 右键菜单是在哪里弹的（菜单项要作用在它上面，不一定是活动 tab）。
@@ -6231,8 +6329,28 @@ mod tests {
         png: Option<Vec<u8>>,
         /// 读剪贴板里的图片时报这个错。
         png_error: Option<paste::PngError>,
+        /// 设了的话，后台读图要等它打开才返回（模拟转换很慢）。
+        png_gate: Option<Gate>,
         reads: Vec<Option<String>>,
         png_reads: usize,
+    }
+
+    /// 后台线程等在这里，测试打开它才放行。
+    #[derive(Clone, Default)]
+    struct Gate(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+    impl Gate {
+        fn open(&self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut open = self.0.0.lock().unwrap();
+            while !*open {
+                open = self.0.1.wait(open).unwrap();
+            }
+        }
     }
 
     struct FakeHost(Rc<std::cell::RefCell<FakeClipboard>>);
@@ -6268,13 +6386,21 @@ mod tests {
             self.0.borrow().files.clone()
         }
 
-        fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, paste::PngError> {
+        /// 读的是拿任务这一刻剪贴板里的图片。
+        fn clipboard_png_reader(&mut self) -> crate::host::PngReader {
             let mut clip = self.0.borrow_mut();
             clip.png_reads += 1;
-            match clip.png_error {
+            let result = match clip.png_error {
                 Some(err) => Err(err),
                 None => Ok(clip.png.clone()),
-            }
+            };
+            let gate = clip.png_gate.clone();
+            Box::new(move || {
+                if let Some(gate) = gate {
+                    gate.wait();
+                }
+                result
+            })
         }
 
         fn clipboard_write(&mut self, text: String) {
@@ -6955,6 +7081,7 @@ mod tests {
         app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
         let fake = open_fake_tab(&mut app, "exec sleep 30", None);
         app.perform(Action::Paste);
+        finish_image_pastes(&mut app);
         app.perform(Action::Paste);
         let dir = tmp
             .path()
@@ -6980,12 +7107,18 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn a_too_large_image_is_reported() {
-        let clip =
-            clipboard_with(|c| c.png_error = Some(paste::PngError::TooLarge { bytes: 100 << 20 }));
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png_error = Some(paste::PngError::TooLarge { bytes: 100 << 20 });
+            c.png_gate = Some(gate.clone());
+        });
         let mut h = offscreen(session(&clip, Arc::new(NoWake)));
         let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
         drain(&mut h.app, |_| {});
         h.app.perform(Action::Paste);
+        assert_eq!(notices(&mut h.app), [], "told once the read is done");
+        gate.open();
+        finish_image_pastes(&mut h.app);
         assert_eq!(
             notices(&mut h.app),
             [(
@@ -7021,6 +7154,7 @@ mod tests {
         let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
         drain(&mut h.app, |_| {});
         h.app.perform(Action::Paste);
+        finish_image_pastes(&mut h.app);
         assert_eq!(
             notices(&mut h.app),
             [(
@@ -7045,6 +7179,7 @@ mod tests {
         let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
         drain(&mut h.app, |_| {});
         h.app.perform(Action::Paste);
+        finish_image_pastes(&mut h.app);
         let shown = notices(&mut h.app);
         assert_eq!(shown.len(), 1, "{shown:?}");
         assert_eq!(shown[0].0, "Could not paste the image");
@@ -7152,6 +7287,7 @@ mod tests {
         let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
         drain(&mut h.app, |_| {});
         h.app.perform(Action::Paste);
+        finish_image_pastes(&mut h.app);
         assert_eq!(
             notices(&mut h.app),
             [(
@@ -7162,6 +7298,146 @@ mod tests {
             )]
         );
         assert_eq!(fake.pasted(), Vec::<String>::new());
+    }
+
+    /// 等后台的图片粘贴都回来，处理掉（代替事件循环）。
+    #[cfg(unix)]
+    fn finish_image_pastes(app: &mut Session) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.process_main_queue();
+            if app.image_pastes.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for the image");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 只有图片的 ⌘V 在后台读，主线程不等。读完粘贴进发起时的 pane，中间切到别的 tab 也一样。
+    #[test]
+    #[cfg(unix)]
+    fn an_image_is_read_in_the_background_and_goes_to_its_pane() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG fake".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let first = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        assert_eq!(first.pasted(), Vec::<String>::new(), "not waited for");
+        let second = open_fake_tab(&mut app, "exec sleep 30", None);
+        assert_eq!(app.active_pane_id(), Some(second.pane));
+        gate.open();
+        finish_image_pastes(&mut app);
+        let pasted = first.pasted();
+        assert_eq!(pasted.len(), 1, "{pasted:?}");
+        assert!(pasted[0].contains("kelp-paste-"), "{pasted:?}");
+        assert_eq!(second.pasted(), Vec::<String>::new());
+    }
+
+    /// 同一份剪贴板内容在读的时候再按 ⌘V：不再读一次，只粘贴一次。剪贴板换了内容就另读一次，
+    /// 两次各自粘贴。
+    #[test]
+    #[cfg(unix)]
+    fn a_paste_while_the_same_image_is_read_is_not_repeated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG one".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().png_reads, 1);
+        {
+            let mut c = clip.borrow_mut();
+            c.change_count += 1;
+            c.png = Some(b"\x89PNG two".to_vec());
+        }
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().png_reads, 2, "new content is read again");
+        gate.open();
+        finish_image_pastes(&mut app);
+        let pasted = fake.pasted();
+        assert_eq!(pasted.len(), 2, "{pasted:?}");
+        assert_ne!(pasted[0], pasted[1]);
+    }
+
+    /// 读完的时候发起粘贴的 pane 已经退出：不粘贴。存好的文件照样登记，退出时删掉。
+    #[test]
+    #[cfg(unix)]
+    fn an_image_read_for_an_exited_pane_is_dropped_and_cleaned_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG fake".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        app.main_message(MainMsg::ChildExit(fake.pane, None));
+        gate.open();
+        finish_image_pastes(&mut app);
+        assert_eq!(fake.pasted(), Vec::<String>::new());
+        let dir = tmp
+            .path()
+            .join(format!("Kelp/paste/{}", std::process::id()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "saved");
+        app.shutdown();
+        assert!(!dir.exists(), "removed on quit");
+    }
+
+    /// 读完发现图片太大，但发起粘贴的 pane 已经退出：不提示（用户已经不在那里了）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_too_large_image_for_an_exited_pane_is_not_reported() {
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png_error = Some(paste::PngError::TooLargeToConvert);
+            c.png_gate = Some(gate.clone());
+        });
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        h.app.main_message(MainMsg::ChildExit(fake.pane, None));
+        gate.open();
+        finish_image_pastes(&mut h.app);
+        assert_eq!(notices(&mut h.app), []);
+    }
+
+    /// 读的时候剪贴板换了内容（读到的可能是新的图）：照样粘贴。再按 ⌘V 是新的版本号，重新读，
+    /// 不会拿到按旧版本号记下的文件。
+    #[test]
+    #[cfg(unix)]
+    fn an_image_read_while_the_clipboard_changed_is_pasted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG fake".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        clip.borrow_mut().change_count += 1;
+        gate.open();
+        finish_image_pastes(&mut app);
+        assert_eq!(fake.pasted().len(), 1);
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().png_reads, 2, "read again");
+        finish_image_pastes(&mut app);
+        assert_eq!(fake.pasted().len(), 2);
     }
 
     /// 有文字也有图（Numbers 复制单元格）：贴文字，图片根本不读。

@@ -393,6 +393,83 @@ mod tests {
         assert_eq!((rep.pixelsWide(), rep.pixelsHigh()), (3, 2));
     }
 
+    /// 一个线程读、另一个线程同时写（异步粘贴就是这样用的，`macos-shell.md` §3.6）。苹果文档
+    /// 没说 NSPasteboard 能多线程用，这里实测：读的线程反复读图，写的线程轮流放 1×1 的 PNG 和
+    /// 只有 2×2 TIFF 的内容。读到的要么没有（刚清空，或者读的中途换了内容），要么是完整的某一版，
+    /// 不崩、不出半截数据。只放 PNG 时系统也会按需给出 TIFF：读的线程看 PNG 时刚好清空、看 TIFF
+    /// 时又放好了，读到的是那张 PNG 转出来的 1×1 图，也算完整的一版。
+    #[test]
+    fn reading_while_another_thread_writes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let pb = Scratch::new();
+        let tiff = tiff_rgba(2, 2, |_| [0, 128, 255]);
+        // SAFETY: 常量字符串。
+        let (png_ty, tiff_ty) = unsafe { (NSPasteboardTypePNG, NSPasteboardTypeTIFF) };
+        // 先放好内容再开始读，读的线程一开始就有东西可读。
+        pb.0.clearContents();
+        assert!(pb.0.setData_forType(Some(&NSData::with_bytes(PNG)), png_ty));
+        let name = pb.0.name().to_string();
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                // 读的线程 panic 了也要让写的线程停下，不然测试卡住。
+                struct Finish(Arc<AtomicBool>);
+                impl Drop for Finish {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Relaxed);
+                    }
+                }
+                let _finish = Finish(done);
+                let pb = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
+                // 没有、PNG、2×2 的 TIFF 转出来的、系统从 PNG 给的 TIFF 转出来的
+                let mut seen = [0usize; 4];
+                for _ in 0..300 {
+                    match read_png(&pb) {
+                        Ok(None) => seen[0] += 1,
+                        Ok(Some(png)) if png == PNG => seen[1] += 1,
+                        Ok(Some(png)) => {
+                            let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png))
+                                .expect("a whole PNG");
+                            match (rep.pixelsWide(), rep.pixelsHigh()) {
+                                (2, 2) => seen[2] += 1,
+                                (1, 1) => seen[3] += 1,
+                                size => panic!("{size:?}"),
+                            }
+                        }
+                        Err(err) => panic!("{err:?}"),
+                    }
+                }
+                seen
+            })
+        };
+        let mut writes = 1usize;
+        while !done.load(Ordering::Relaxed) {
+            autoreleasepool(|_| {
+                pb.0.clearContents();
+                let ok = if writes.is_multiple_of(2) {
+                    pb.0.setData_forType(Some(&NSData::with_bytes(PNG)), png_ty)
+                } else {
+                    pb.0.setData_forType(Some(&NSData::with_bytes(&tiff)), tiff_ty)
+                };
+                assert!(ok);
+            });
+            writes += 1;
+            // 不停地换的话，几乎每次读都会碰上中途换了内容，读到的全是没有。
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+        let seen = reader.join().expect("the reader did not panic");
+        eprintln!(
+            "{writes} writes; reads: none {}, PNG {}, TIFF {}, PNG as TIFF {}",
+            seen[0], seen[1], seen[2], seen[3]
+        );
+        // 两种内容都读到过，而且读的期间写了很多次，才算真的交错了。
+        assert!(seen[1] > 0 && seen[2] > 0, "{seen:?}");
+        assert!(writes > 20, "{writes}");
+    }
+
     /// 基准（paste-image.md §12，结果也记在那里）：剪贴板里只有 TIFF 时，`read_png`（读出来、
     /// 转成 PNG、拷进 Rust）要多久。用私有的剪贴板，不碰用户的。8000×8000 是 TIFF 字节数上限
     /// （[`MAX_TIFF_BYTES`]）以内最接近像素上限的方图；3024×1964 和 §5 的合成截图一样大，

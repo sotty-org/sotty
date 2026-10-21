@@ -174,7 +174,7 @@
   - Ghostty 用的是同一种转义，有一样的问题。shell 里都是对的，只影响 Claude Code 认图片。
 - fish 不支持 `$'…'`：路径里有控制字符时，粘贴出去的文本在 fish 里会报解析错误，不会执行，算安全失败。【待验证】见 §11 第 8 步。
 - 【已解决】接线的第一版里超过 64 MiB 的图片没有提示（平台层当作没有内容）。现在平台层返回 `PngError::TooLarge`，Session 提示 "Image is too large to paste"，和 §6 一致；Swift 侧的 C 接口照这个返回（`macos-shell.md` §3.6）。
-- 【已测，要改】存图和 TIFF 转 PNG 现在都在主线程上同步做（`PasteStore::save_png`、kelp-platform 的 `clipboard_read_png`）。安静窗口里量了，TIFF 转换远超 100 ms，两样要一起挪到后台线程（方案见下）。同一份剪贴板第二次 ⌘V 不再读图、不再转换（`PasteStore::saved_for`）。
+- 【已解决】存图和 TIFF 转 PNG 原来都在主线程上同步做（`PasteStore::save_png`、kelp-platform 的 `clipboard_read_png`）。安静窗口里量了，TIFF 转换远超 100 ms，现在两样一起在后台线程上做（dev/kelp-paste-async，做法见下）。同一份剪贴板第二次 ⌘V 不再读图、不再转换（`PasteStore::saved_for`）。
   - 【实测】Apple M5，macOS 27.0.1，2026-10-21，release 构建。开跑前 loadavg 约 3.5 / 8.4 / 10.3。用的是两个 ignored 测试：kelp-appcore `bench_save_png_at_the_limit`、kelp-platform `bench_tiff_to_png_near_the_limit`，跑法写在测试的注释里。
   - 存图：写 64 MiB 的随机字节，5 次耗时 11.5–20.7 ms。
   - TIFF 转 PNG：用私有的 pasteboard，量 `read_png` 的全程，包括取数据、解 TIFF、编 PNG、拷进 Rust。TIFF 是手写的不压缩 RGBA。8000×8000 是 TIFF 字节上限（256 MiB）以内最接近像素上限的方图：不压缩的 8192² 连同文件头会超过字节上限，转换之前就被拒掉。每种跑 3 次，进程内存峰值 1.75 GB。
@@ -189,13 +189,15 @@
   - 耗时主要看图好不好压缩，不只看像素数。同样是 3024×1964，§5 的合成截图（浅色底加文字）是 41–68 ms，噪声是 380 ms。原先按像素线性外推的 0.5–0.8 s 偏低。
   - 原先推断"两级噪声"转出来能在 64 MiB 以内，实测不对：转出 68.8 MB，也报 TooLarge。
   - 最坏的情况：难压缩的大图让主线程卡 4 s，最后只是提示 "Image is too large to paste"。转出来多大要转完才知道。
-  - 【待做】方案（kelp-f6 定，可推翻；排在分屏 3.5 合进 main 之后）：
-    - `read_png` 和 `save_png` 一起放到后台线程，做完发消息回主线程，把路径粘贴进去。`clipboard_read_png` 改成异步。
-    - 结果按 pane id 送回发起粘贴的那个 pane；送到时 pane 已经关了就丢掉，不另做取消；tab 切走了照样粘贴进原来的 pane。
-    - 等待期间再按 ⌘V，按 change_count 去重；剪贴板换了内容就开新的一次。
+  - 【已做】做法（kelp-f6 定，可推翻）：
+    - Session 在主线程上看完类型、选中图片以后，向宿主要一个读图的任务（`Host::clipboard_png_reader`），起一个后台线程跑它，接着在同一个线程里存文件（`PasteStore::saver`），做完发 `MainMsg::ImageRead` 回主线程。C 接口的线程约定见 `macos-shell.md` §3.6。
+    - 结果按 pane id 送回发起粘贴的那个 pane：tab 切走了照样粘贴进原来的 pane；送到时 pane 已经关了或者子进程退出了就不粘贴、不提示，不另做取消。存好的文件照样登记，退出时删掉。
+    - 等待期间再按 ⌘V，change_count 相同就不再读；剪贴板换了内容就另读一次，各自粘贴。
     - 太大照旧提示，只是变成转换完才提示。
-    - 等待超过约 300 ms 时要不要给"正在处理"的提示，实现时再定。
+    - 看类型和后台读之间剪贴板换了内容（读到的是新内容）：照样粘贴。文件按发起时的 change_count 记，change_count 只增不减，旧的不会再来，不会被错用。原先打算回主线程时再比一次 change_count、变了就不记，变异核对时发现这一步拦不住任何错用，去掉了。
     - 像素上限不降。
+    - 【待做】等待超过约 300 ms 时的"正在处理"提示，第一版不做（常见尺寸 380 ms 以内，4 s 只在 8000² 难压缩的图上出现）。
+    - 【已知】退出时还在后台写的图，可能在清理之后才写出来，留在 `<pid>` 目录里，下次启动由 `sweep_dead` 删掉。
 
 ## 来源
 
