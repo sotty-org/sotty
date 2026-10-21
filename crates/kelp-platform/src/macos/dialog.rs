@@ -1,9 +1,10 @@
 //! 原生确认框和输入框（UI 决定：确认框用 NSAlert）。
 
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
-    NSModalResponse, NSTextField,
+    NSModalResponse, NSModalResponseCancel, NSTextField, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -19,7 +20,7 @@ pub fn confirm(message: &str, detail: &str, confirm_label: &str, cancel_label: &
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
-    bring_to_front(mtm);
+    bring_to_front();
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&NSString::from_str(message));
@@ -32,7 +33,11 @@ pub fn confirm(message: &str, detail: &str, confirm_label: &str, cancel_label: &
     alert.runModal() == NSAlertFirstButtonReturn
 }
 
-fn bring_to_front(mtm: MainThreadMarker) {
+/// 把 app 带到前面（不在前台时激活）。不在主线程上时什么也不做。
+pub fn bring_to_front() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
     let app = NSApplication::sharedApplication(mtm);
     if app.isActive() {
         return;
@@ -41,20 +46,46 @@ fn bring_to_front(mtm: MainThreadMarker) {
     app.activate();
 }
 
+/// 挂在窗口上的一个确认 sheet，用来从程序这边收起它（比如被新的确认换下）。只在主线程上用。
+pub struct Sheet {
+    alert: Retained<NSAlert>,
+    parent: Retained<NSWindow>,
+}
+
+impl Sheet {
+    /// 用取消码收起：完成回调照常调一次，当作取消。已经收起了什么也不做。
+    pub fn dismiss(&self) {
+        let sheet = self.alert.window();
+        // 只收自己：用户刚好点了按钮、sheet 已经收起时，父窗口上挂的不是它。
+        if self.parent.attachedSheet().as_deref() == Some(&*sheet) {
+            self.parent
+                .endSheet_returnCode(&sheet, NSModalResponseCancel);
+        }
+    }
+}
+
 /// 在 view 所在的窗口上挂一个提示 sheet，只有一个 "OK" 按钮。不阻塞：马上返回，用户点了
-/// 按钮 sheet 自己关掉。用于告诉用户发生了什么（比如配置文件有错，已经用默认值启动），不需要
-/// 用户做选择。view 还不在窗口里、或者不在主线程上时什么也不做。
+/// 按钮 sheet 自己关掉，然后在主线程上调用 `on_done`。用于告诉用户发生了什么（比如配置文件
+/// 有错，已经用默认值启动），不需要用户做选择。view 还不在窗口里、或者不在主线程上时不显示，
+/// 当场调用 `on_done`。
 ///
 /// # Safety
 ///
 /// `ns_view` 必须指向一个活着的 NSView。
-pub unsafe fn notice(ns_view: std::ptr::NonNull<std::ffi::c_void>, message: &str, detail: &str) {
+pub unsafe fn notice(
+    ns_view: std::ptr::NonNull<std::ffi::c_void>,
+    message: &str,
+    detail: &str,
+    on_done: impl FnOnce() + 'static,
+) {
     let Some(mtm) = MainThreadMarker::new() else {
+        on_done();
         return;
     };
     // SAFETY: 调用方保证这是一个活着的 NSView。
     let view: &objc2_app_kit::NSView = unsafe { ns_view.cast().as_ref() };
     let Some(window) = view.window() else {
+        on_done();
         return;
     };
     let alert = NSAlert::new(mtm);
@@ -62,14 +93,21 @@ pub unsafe fn notice(ns_view: std::ptr::NonNull<std::ffi::c_void>, message: &str
     alert.setMessageText(&NSString::from_str(message));
     alert.setInformativeText(&NSString::from_str(detail));
     alert.addButtonWithTitle(&NSString::from_str("OK"));
-    alert.beginSheetModalForWindow_completionHandler(&window, None);
+    let on_done = std::cell::Cell::new(Some(on_done));
+    let handler = block2::RcBlock::new(move |_: NSModalResponse| {
+        if let Some(f) = on_done.take() {
+            f();
+        }
+    });
+    alert.beginSheetModalForWindow_completionHandler(&window, Some(&handler));
 }
 
 /// 在 view 所在的窗口上挂一个确认 sheet，不阻塞：马上返回，用户选完后在主线程上调用
 /// `on_done(true)`（点了确认按钮）或 `on_done(false)`（取消）。
 ///
 /// 按键：Esc 取消；Return 不触发任何按钮（确认要用鼠标点，或者 Tab 过去按空格）。view
-/// 还不在窗口里、或者不在主线程上时，直接当作取消。
+/// 还不在窗口里、或者不在主线程上时，当场调用 `on_done(false)`，返回 None。返回的 [`Sheet`]
+/// 可以用来从程序这边收起它。
 ///
 /// # Safety
 ///
@@ -81,16 +119,16 @@ pub unsafe fn confirm_sheet(
     confirm_label: &str,
     cancel_label: &str,
     on_done: impl FnOnce(bool) + 'static,
-) {
+) -> Option<Sheet> {
     let Some(mtm) = MainThreadMarker::new() else {
         on_done(false);
-        return;
+        return None;
     };
     // SAFETY: 调用方保证这是一个活着的 NSView。
     let view: &objc2_app_kit::NSView = unsafe { ns_view.cast().as_ref() };
     let Some(window) = view.window() else {
         on_done(false);
-        return;
+        return None;
     };
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
@@ -111,12 +149,16 @@ pub unsafe fn confirm_sheet(
         }
     });
     alert.beginSheetModalForWindow_completionHandler(&window, Some(&handler));
+    Some(Sheet {
+        alert,
+        parent: window,
+    })
 }
 
 /// 在 view 所在的窗口上挂一个带输入框的 sheet（比如给 tab 改名），不阻塞。输入框预填
 /// `initial` 并全选；Return 确认、Esc 取消。用户选完后在主线程上调用 `on_done(Some(文字))`
 /// 或 `on_done(None)`（取消）。原生输入框，输入法照常可用。view 还不在窗口里、或者不在主线程
-/// 上时，直接当作取消。
+/// 上时，当场调用 `on_done(None)`，返回 None。
 ///
 /// # Safety
 ///
@@ -129,16 +171,16 @@ pub unsafe fn text_sheet(
     confirm_label: &str,
     cancel_label: &str,
     on_done: impl FnOnce(Option<String>) + 'static,
-) {
+) -> Option<Sheet> {
     let Some(mtm) = MainThreadMarker::new() else {
         on_done(None);
-        return;
+        return None;
     };
     // SAFETY: 调用方保证这是一个活着的 NSView。
     let view: &objc2_app_kit::NSView = unsafe { ns_view.cast().as_ref() };
     let Some(window) = view.window() else {
         on_done(None);
-        return;
+        return None;
     };
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(message));
@@ -164,4 +206,8 @@ pub unsafe fn text_sheet(
     alert.window().makeFirstResponder(Some(&field));
     // SAFETY: sender 可以为空。
     unsafe { field.selectText(None) };
+    Some(Sheet {
+        alert,
+        parent: window,
+    })
 }

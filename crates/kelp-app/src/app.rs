@@ -2915,6 +2915,7 @@ impl App {
                     handle.ns_view,
                     crate::gpu_loss::TITLE,
                     crate::gpu_loss::BODY,
+                    || {},
                 )
             };
         }
@@ -3643,7 +3644,7 @@ fn show_alert(window: &Window, title: &str, detail: &str) {
         && let RawWindowHandle::AppKit(handle) = handle.as_raw()
     {
         // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-        unsafe { kelp_platform::notice(handle.ns_view, title, detail) };
+        unsafe { kelp_platform::notice(handle.ns_view, title, detail, || {}) };
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (window, title, detail);
