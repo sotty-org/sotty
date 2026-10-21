@@ -226,15 +226,13 @@ impl PageList {
         let page = if copies_history(cap, self.rows as usize) {
             let mut page = self.alloc_page_of(n as u16);
             let tail = self.pages.back_mut().unwrap();
-            page.copy_front_from(tail, n);
+            page.copy_rows_from(tail, &tail.rows[..n]);
             tail.remove_front(n);
             page
         } else {
             let mut page = self.alloc_page();
             let tail = self.pages.back_mut().unwrap();
-            for row in &tail.rows[n..] {
-                page.copy_row_from(tail, row);
-            }
+            page.copy_rows_from(tail, &tail.rows[n..]);
             tail.truncate(n);
             std::mem::swap(tail, &mut page);
             page
@@ -1052,6 +1050,7 @@ mod tests {
             r.set_link(0, 7);
         }
         let want = line(l.tail(), &l.tail().rows[last]);
+        l.tail_mut().rows[last].flags.insert(RowFlags::WRAPPED);
         l.tail_mut().rows.swap(base, last);
         let first: Vec<String> = l
             .rows_from(0)
@@ -1070,6 +1069,47 @@ mod tests {
         assert_eq!(line(old, &r), want);
         assert_eq!(old.grapheme_extra(&r, 6), Some("\u{301}"));
         assert_eq!(old.link(&r, 0), Some(7));
+        assert!(r.flags.contains(RowFlags::WRAPPED));
+    }
+
+    /// 小屏幕上换页时照旧把活动区搬进新页（`split_tail` 的原路径）：样式 id 换算成新页的，行标记、
+    /// grapheme、超链接都跟着走。
+    #[test]
+    fn split_tail_moves_active_rows_with_styles_and_flags() {
+        let fg = |n| super::super::Style {
+            fg: kelp_core::Color::indexed(n),
+            ..Default::default()
+        };
+        let rows = 24u16;
+        let mut l = PageList::new(80, rows, usize::MAX);
+        assert!(!copies_history(l.page_cap as usize, rows as usize));
+        // 先登记一个搬过去用不到的样式，这样搬过去的样式 id 一定要换算。
+        l.tail_mut().intern_style(&fg(2));
+        while !l.tail().is_full() {
+            l.push_row();
+        }
+        let id = l.tail_mut().intern_style(&fg(1));
+        let i = l.active_base() + 5;
+        {
+            let mut r = l.tail_mut().row_mut(i);
+            r.set(0, Cell::new('x', Wide::Narrow, id));
+            r.set(1, Cell::new('y', Wide::Narrow, 0));
+            r.append_grapheme(0, '\u{301}');
+            r.set_link(1, 7);
+        }
+        l.tail_mut().rows[i].flags.insert(RowFlags::WRAPPED);
+        let serial = l.tail().serial;
+        l.push_row();
+        l.check();
+        assert_ne!(l.tail().serial, serial, "换了新的最后一页");
+        // 活动区上滚了一行，原来的第 5 行现在是第 4 行。
+        let tail = l.tail();
+        let r = tail.rows[l.active_base() + 4];
+        assert_eq!(line(tail, &r), "xy");
+        assert_eq!(tail.styles.get(tail.cells(&r)[0].style()), fg(1));
+        assert!(r.flags.contains(RowFlags::WRAPPED));
+        assert_eq!(tail.grapheme_extra(&r, 0), Some("\u{301}"));
+        assert_eq!(tail.link(&r, 1), Some(7));
     }
 
     /// resize 为了让活动区落在最后一页而提前换页（rebuild），或者把活动区搬进新页（reflow 的

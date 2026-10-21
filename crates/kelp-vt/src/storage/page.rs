@@ -369,14 +369,14 @@ impl Page {
         }
     }
 
-    /// 把 `src` 的前 `n` 行拷进本页（本页必须是空的）。格子整段拷，再把样式 id 查数组换算成本页的：
-    /// 某个 id 第一次出现时才把样式登记进本页，不像 `copy_row_from` 那样逐段查哈希表（400×120 的 b_sgr
-    /// 下逐段登记比原来的换页慢 3%）。
-    pub(crate) fn copy_front_from(&mut self, src: &Page, n: usize) {
+    /// 把 `src` 的这些行按顺序拷进本页（本页必须是空的），换页时用。格子整段拷，再把样式 id 查数组
+    /// 换算成本页的：某个 id 第一次出现时才把样式登记进本页，不像 `copy_row_from` 那样逐格判断、逐段查
+    /// 哈希表（400×120 的 b_sgr 下逐段登记比原来的换页慢 3%）。
+    pub(crate) fn copy_rows_from(&mut self, src: &Page, rows: &[Row]) {
         debug_assert!(self.rows.is_empty());
         let mut remap = vec![u16::MAX; src.styles.len() + 1];
         remap[0] = 0;
-        for src_row in &src.rows[..n] {
+        for src_row in rows {
             let i = self.push_blank_row();
             let len = src_row.len().min(self.cols as usize);
             let off = self.rows[i].off as usize;
@@ -406,7 +406,7 @@ impl Page {
         }
     }
 
-    /// `copy_front_from` 用：拷一格的旁表数据（grapheme、超链接），和 `copy_row_from` 里的一样。
+    /// `copy_rows_from` 用：拷一格的旁表数据（grapheme、超链接），和 `copy_row_from` 里的一样。
     fn copy_side(&mut self, src: &Page, src_row: &Row, i: usize, col: usize, cell: Cell) {
         let off = self.rows[i].off;
         if cell.tag() == ContentTag::Grapheme
@@ -1008,10 +1008,10 @@ mod tests {
         b.check();
     }
 
-    /// 换页时把历史行拷进新页（`copy_front_from`）：只带走这些行用到的样式，id 换算成新页的，旁表
+    /// 换页时把历史行拷进新页（`copy_rows_from`）：只带走这些行用到的样式，id 换算成新页的，旁表
     /// 跟着走；样式比新页的初始容量多时扩容，不退回默认样式。
     #[test]
-    fn copy_front_keeps_only_used_styles() {
+    fn copy_rows_keeps_only_used_styles() {
         let fg = |n| Style {
             fg: Color::indexed(n),
             ..Style::default()
@@ -1035,7 +1035,7 @@ mod tests {
         a.row_mut(1).set(0, Cell::new('z', Wide::Narrow, red));
         a.row_mut(2).set(0, Cell::new('w', Wide::Narrow, green));
         let mut b = Page::new(4, 2, 2);
-        b.copy_front_from(&a, 2);
+        b.copy_rows_from(&a, &a.rows[..2]);
         b.check();
         assert_eq!(b.styles.len(), 2, "第 3 行的 green 不跟过来");
         let style = |p: &Page, i: usize, col: usize| p.styles.get(p.cells(&p.rows[i])[col].style());
@@ -1057,7 +1057,7 @@ mod tests {
         }
         assert_eq!(a.styles.len(), 300);
         let mut b = Page::new(300, 1, 2);
-        b.copy_front_from(&a, 1);
+        b.copy_rows_from(&a, &a.rows[..1]);
         b.check();
         assert_eq!(b.styles.len(), 300);
         for col in 0..300 {
