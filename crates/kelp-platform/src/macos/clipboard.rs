@@ -121,6 +121,13 @@ fn read_png(pb: &NSPasteboard) -> Option<Vec<u8>> {
             return Some(data.to_vec());
         }
         let data = pb.dataForType(tiff)?;
+        if data.length() > MAX_TIFF_BYTES {
+            warn!(
+                "clipboard TIFF is {} bytes, too large to convert",
+                data.length()
+            );
+            return None;
+        }
         let rep = NSBitmapImageRep::imageRepWithData(&data)?;
         let (wide, high) = (rep.pixelsWide(), rep.pixelsHigh());
         if too_many_pixels(wide, high) {
@@ -144,8 +151,12 @@ fn read_png(pb: &NSPasteboard) -> Option<Vec<u8>> {
 /// 还能转，8K×8K 以上的不转。转完以后再按 [`MAX_IMAGE_BYTES`] 查一次实际大小。
 fn too_many_pixels(wide: isize, high: isize) -> bool {
     let raw = (wide.max(0) as u128) * (high.max(0) as u128) * 4;
-    raw > 4 * MAX_IMAGE_BYTES as u128
+    raw > MAX_TIFF_BYTES as u128
 }
+
+/// TIFF 在转换前的上限，字节数和像素数×4 都按它比：[`MAX_IMAGE_BYTES`] 的 4 倍（见
+/// [`too_many_pixels`]）。先看字节数，免得把太大的数据交给 NSBitmapImageRep；TIFF 可能压缩过，所以解出尺寸后再按像素数查一次。
+const MAX_TIFF_BYTES: usize = 4 * MAX_IMAGE_BYTES;
 
 #[cfg(test)]
 mod tests {

@@ -448,12 +448,18 @@ mod store {
         }
     }
 
-    /// macOS 以外：`$XDG_RUNTIME_DIR` 只有本用户能进，退出登录时系统会清掉，优先用；没有
-    /// （或者不是绝对路径）时用 `/tmp/kelp-<uid>`。
+    /// macOS 以外：`$XDG_RUNTIME_DIR` 只有本用户能进，退出登录时系统会清掉，优先用。按 XDG
+    /// 规范先检查：绝对路径、是目录不是软链接、属主是 `uid`、权限正好 0700。不满足（或者没设）
+    /// 时用 `/tmp/kelp-<uid>`。
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn runtime_location(runtime_dir: Option<OsString>, uid: u32) -> (PathBuf, String) {
+        let private = |dir: &Path| {
+            dir.is_absolute()
+                && fs::symlink_metadata(dir)
+                    .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o777 == 0o700)
+        };
         match runtime_dir.map(PathBuf::from) {
-            Some(dir) if dir.is_absolute() => (dir, "kelp".to_owned()),
+            Some(dir) if private(&dir) => (dir, "kelp".to_owned()),
             _ => (PathBuf::from("/tmp"), format!("kelp-{uid}")),
         }
     }
@@ -661,16 +667,39 @@ mod store {
         }
 
         #[test]
-        fn other_unix_prefers_the_runtime_dir() {
+        fn other_unix_prefers_a_private_runtime_dir() {
+            let tmp = tempfile::tempdir().unwrap();
+            let runtime = tmp.path().join("run");
+            fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+            let me = euid();
+            let fallback = (PathBuf::from("/tmp"), format!("kelp-{me}"));
             assert_eq!(
-                runtime_location(Some("/run/user/1000".into()), 1000),
-                (PathBuf::from("/run/user/1000"), "kelp".to_owned())
+                runtime_location(Some(runtime.clone().into()), me),
+                (runtime.clone(), "kelp".to_owned())
             );
-            for unset in [None, Some("".into()), Some("relative".into())] {
-                assert_eq!(
-                    runtime_location(unset, 1000),
-                    (PathBuf::from("/tmp"), "kelp-1000".to_owned())
-                );
+            // 不是自己的目录（用另一个 uid 模拟别人的）
+            assert_eq!(
+                runtime_location(Some(runtime.clone().into()), me + 1),
+                (PathBuf::from("/tmp"), format!("kelp-{}", me + 1))
+            );
+            // 软链接
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&runtime, &link).unwrap();
+            assert_eq!(runtime_location(Some(link.into()), me), fallback);
+            // 别人也能进
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(runtime_location(Some(runtime.clone().into()), me), fallback);
+            // 没设、空的、相对路径、不存在、是文件
+            let file = tmp.path().join("file");
+            fs::write(&file, "").unwrap();
+            for unset in [
+                None,
+                Some("".into()),
+                Some("run".into()),
+                Some(tmp.path().join("missing").into()),
+                Some(file.into()),
+            ] {
+                assert_eq!(runtime_location(unset, me), fallback);
             }
         }
 

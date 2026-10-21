@@ -490,7 +490,7 @@ typedef struct {
 - 剪贴板读（粘贴图片，`docs/research/paste-image.md`）：
   - `kinds` 的位和 `kelp_appcore::paste::ClipboardKinds` 一致，Rust 用 `ClipboardKinds::from_bits` 读，不认识的位丢掉（以后 Swift 加了新类型，旧的 Rust 照样能用）；
   - Rust 先调 `clipboard_snapshot`，再用 `paste::choose_and_read` 选来源（文件 > 文本 > 图片），只读选中的那一种。剪贴板里有文本时不碰图片数据；
-  - TIFF 只在平台层出现：只有 TIFF 时由 Swift（第 1 阶段之前是 kelp-platform 的 `clipboard_read_png`）用 `NSBitmapImageRep` 转成 PNG，appcore 不碰 TIFF，也不引入 image crate。图片超过 64 MiB（`paste::MAX_IMAGE_BYTES`）时 Swift 不拷贝、不转换，当作没有内容；
+  - TIFF 只在平台层出现：只有 TIFF 时由 Swift（第 1 阶段之前是 kelp-platform 的 `clipboard_read_png`）用 `NSBitmapImageRep` 转成 PNG，appcore 不碰 TIFF，也不引入 image crate。大小上限：PNG 超过 64 MiB（`paste::MAX_IMAGE_BYTES`）时不拷贝；TIFF 的字节数，或者像素数×4，超过 4×64 MiB 时不转换；转换完的 PNG 再按 64 MiB 卡一次。超限都当作没有内容；
   - 三个 `clipboard_read_*` 返回的 `kelp_string_s` 在这里当字节串用，由 Swift 分配：
     - **没有内容一律返回 `{NULL, 0}`**，Rust 不调 `free_string`；
     - `ptr` 不是 NULL 时，Rust 用完必须调一次 `free_string`，`len` 为 0 也一样（比如剪贴板里是空字符串）。Rust 把 `len` 为 0 也当成没有内容；
