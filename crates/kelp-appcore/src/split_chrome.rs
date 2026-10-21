@@ -17,6 +17,7 @@ use crate::pane_tree::{Layout, PaneId};
 /// `window.unfocused_split_opacity` 的默认值和范围（1 表示不变暗）
 pub const DEFAULT_UNFOCUSED_OPACITY: f32 = 0.7;
 pub const MIN_UNFOCUSED_OPACITY: f32 = 0.15;
+pub const MAX_UNFOCUSED_OPACITY: f32 = 1.0;
 /// `window.unfocused_split_fill` 的默认值
 pub const DEFAULT_UNFOCUSED_FILL: Rgb = Rgb { r: 0, g: 0, b: 0 };
 
@@ -45,7 +46,7 @@ pub fn shapes(
     let opacity = if opacity.is_nan() {
         DEFAULT_UNFOCUSED_OPACITY
     } else {
-        opacity.clamp(MIN_UNFOCUSED_OPACITY, 1.0)
+        opacity.clamp(MIN_UNFOCUSED_OPACITY, MAX_UNFOCUSED_OPACITY)
     };
     let alpha = ((1.0 - opacity) * 255.0).round() as u8;
     if alpha > 0 {
