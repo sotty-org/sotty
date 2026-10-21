@@ -32,6 +32,18 @@ pub const CASES: &[(&str, &[u8])] = &[
     ("combining", "e\u{301}a\u{308}".as_bytes()),
     // 插入模式下在宽字符首格上写字：宽字符整个往右挪，不清掉。
     ("irm_over_wide", "ab中cd\x1b[3G\x1b[4hx\x1b[4l".as_bytes()),
+    // 光标在宽字符右半格上 ICH / 插入：宽字符拆掉。
+    ("ich_tail", "ab中cd\x1b[4G\x1b[@".as_bytes()),
+    (
+        "irm_wide_on_tail",
+        "ab中cd\x1b[4G\x1b[4h中\x1b[4l".as_bytes(),
+    ),
+    // 挪到行尾放不下的宽字符整个清掉，不留半个。
+    ("trunc_18", "0123456789abcdefgh中\x1b[1G\x1b[@".as_bytes()),
+    (
+        "irm_row_end",
+        "0123456789abcdefgh中\x1b[1G\x1b[4hZ\x1b[4l".as_bytes(),
+    ),
     ("sgr_16", b"\x1b[1;31mred\x1b[0m \x1b[4;92mgreen\x1b[m"),
     (
         "sgr_256_rgb",
