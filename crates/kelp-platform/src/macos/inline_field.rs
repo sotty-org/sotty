@@ -10,11 +10,11 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, NSObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSControl, NSControlTextEditingDelegate, NSFont, NSLineBreakMode, NSResponder, NSTextField,
-    NSTextFieldDelegate, NSTextView, NSView,
+    NSControl, NSControlTextEditingDelegate, NSFont, NSLineBreakMode, NSResponder, NSText,
+    NSTextField, NSTextFieldDelegate, NSTextView, NSView, NSWindow,
 };
 use objc2_foundation::{NSNotification, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
@@ -43,7 +43,7 @@ type OnEnd = Box<dyn FnOnce(InlineEdit)>;
 pub(super) struct DelegateIvars {
     on_end: Cell<Option<OnEnd>>,
     field: OnceCell<Retained<NSTextField>>,
-    /// 编辑前窗口的第一响应者，结束时把焦点还给它。
+    /// 编辑前窗口的第一响应者（另一个输入框正在编辑时是那个输入框），结束时把焦点还给它。
     focus: Retained<NSResponder>,
     /// 叠输入框的那个 view。`focus` 已经不在窗口里时，焦点给它。
     view: Retained<NSView>,
@@ -101,7 +101,8 @@ impl FieldDelegate {
     }
 
     /// 移走输入框。还在编辑时（焦点在输入框里）先把焦点还给编辑前的第一响应者，它已经不在
-    /// 这个窗口里了就给叠输入框的 view；焦点已经去了别处（点了别的视图）就不抢回来。
+    /// 这个窗口里了、或者不肯接，就给叠输入框的 view；焦点已经去了别处（点了别的视图）就不
+    /// 抢回来。
     fn dismiss(&self) {
         let field = self.field();
         if field.currentEditor().is_some()
@@ -113,7 +114,16 @@ impl FieldDelegate {
                 _ => &ivars.focus,
             };
             // 这会让输入框结束编辑，`controlTextDidEndEditing:` 进来时 on_end 已经取走了。
-            window.makeFirstResponder(Some(focus));
+            // 原来的响应者不肯接时焦点给 view，不留在窗口上。实测它的 becomeFirstResponder 返回
+            // NO 时 makeFirstResponder 照样返回 YES，第一响应者成了窗口自己，所以两样都看。
+            let window_itself: &NSResponder = &window;
+            if !window.makeFirstResponder(Some(focus))
+                || window
+                    .firstResponder()
+                    .is_none_or(|responder| *responder == *window_itself)
+            {
+                window.makeFirstResponder(Some(&ivars.view));
+            }
         }
         field.removeFromSuperview();
     }
@@ -171,7 +181,8 @@ impl Drop for InlineField {
 /// 结束时在主线程上调用一次 `on_end`（见 [`InlineEdit`] 和模块文档）。view 还不在窗口里、
 /// 或者不在主线程上时，当场调用 `on_end(InlineEdit::Cancel)`，返回 None。
 ///
-/// 结束时键盘焦点还给编辑前窗口的第一响应者；它已经不在窗口里了，就给 `ns_view`。
+/// 结束时键盘焦点还给编辑前窗口的第一响应者（另一个输入框正在编辑时，还给那个输入框）；它已经
+/// 不在窗口里了、或者不肯接，就给 `ns_view`。
 ///
 /// # Safety
 ///
@@ -208,9 +219,7 @@ pub unsafe fn inline_text_field(
     }
     field.setFrame(field_frame(&field, view, rect));
 
-    let focus = window
-        .firstResponder()
-        .unwrap_or_else(|| Retained::into_super(view.retain()));
+    let focus = focus_to_restore(&window).unwrap_or_else(|| Retained::into_super(view.retain()));
     let delegate = FieldDelegate::alloc(mtm).set_ivars(DelegateIvars {
         on_end: Cell::new(Some(Box::new(on_end))),
         field: OnceCell::new(),
@@ -228,6 +237,23 @@ pub unsafe fn inline_text_field(
     // 成为第一响应者时 NSTextField 会全选文字。
     window.makeFirstResponder(Some(&field));
     Some(InlineField { delegate })
+}
+
+/// 结束编辑时要把焦点还给谁：窗口现在的第一响应者。另一个输入框正在编辑时，第一响应者是窗口
+/// 共用的 field editor，就地编辑开始后它会转去编辑我们的输入框、最后跟着移走，所以记它的
+/// delegate，也就是那个输入框。拿不到时返回 None。
+fn focus_to_restore(window: &NSWindow) -> Option<Retained<NSResponder>> {
+    let responder = window.firstResponder()?;
+    match responder.downcast_ref::<NSText>() {
+        Some(text) if text.isFieldEditor() => {
+            // SAFETY: field editor 的 delegate 是正在用它编辑的控件，控件在窗口的视图层级里，
+            // 活着。
+            let delegate = unsafe { text.delegate() }?;
+            let delegate: &AnyObject = delegate.as_ref();
+            delegate.downcast_ref::<NSResponder>().map(|r| r.retain())
+        }
+        _ => Some(responder),
+    }
 }
 
 /// 输入框在 view 坐标里的 frame：文字左边对齐 `rect` 的左边，文字区域和 `rect` 垂直居中对齐。

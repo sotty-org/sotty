@@ -56,8 +56,29 @@ mod macos {
         }
     );
 
+    define_class!(
+        /// `ACCEPTS` 为 false 时不肯成为第一响应者（`becomeFirstResponder` 返回 NO）。
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "KelpInlineFieldTestPickyView"]
+        struct PickyView;
+
+        impl PickyView {
+            #[unsafe(method(acceptsFirstResponder))]
+            fn accepts_first_responder(&self) -> bool {
+                true
+            }
+
+            #[unsafe(method(becomeFirstResponder))]
+            fn become_first_responder(&self) -> bool {
+                ACCEPTS.with(|a| *a.borrow())
+            }
+        }
+    );
+
     thread_local! {
         static FLIPPED: RefCell<bool> = const { RefCell::new(false) };
+        static ACCEPTS: RefCell<bool> = const { RefCell::new(true) };
     }
 
     fn terminal_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
@@ -384,6 +405,52 @@ mod macos {
         f.assert_gone("old focus removed", true);
     }
 
+    /// 焦点原来在窗口里另一个正在编辑的输入框上（第一响应者是窗口共用的 field editor）：结束后
+    /// 那个输入框接着编辑，焦点不落到窗口上。
+    fn focus_goes_back_to_another_field(mtm: MainThreadMarker) {
+        let f = Fixture::new(mtm, false);
+        let other = NSTextField::initWithFrame(
+            NSTextField::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 300.0), NSSize::new(200.0, 22.0)),
+        );
+        // 套一层容器：`Fixture::field` 只在 view 的直接子视图里找输入框。
+        let container = NSView::initWithFrame(NSView::alloc(mtm), f.view.frame());
+        container.addSubview(&other);
+        f.view.addSubview(&container);
+        f.window.makeFirstResponder(Some(&other));
+        assert!(other.currentEditor().is_some(), "other field not editing");
+
+        let _edit = f.start("zsh");
+        assert!(other.currentEditor().is_none());
+        f.key("\r", RETURN);
+        assert_eq!(f.take(), [InlineEdit::Commit("zsh".into())]);
+        assert!(f.field().is_none());
+        assert!(other.currentEditor().is_some(), "focus did not go back");
+        assert!(!f.window.isVisible());
+    }
+
+    /// 原来的第一响应者结束时不肯再接焦点：焦点给叠输入框的 view，不落到窗口上。
+    fn focus_goes_to_the_view_when_refused(mtm: MainThreadMarker) {
+        let f = Fixture::new(mtm, false);
+        // SAFETY: NSView 的指定初始化方法。
+        let picky: Retained<PickyView> = unsafe {
+            objc2::msg_send![
+                PickyView::alloc(mtm),
+                initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0))
+            ]
+        };
+        f.view.addSubview(&picky);
+        ACCEPTS.with(|a| *a.borrow_mut() = true);
+        f.window.makeFirstResponder(Some(&picky));
+
+        let _edit = f.start("zsh");
+        ACCEPTS.with(|a| *a.borrow_mut() = false);
+        f.key("\r", RETURN);
+        ACCEPTS.with(|a| *a.borrow_mut() = true);
+        assert_eq!(f.take(), [InlineEdit::Commit("zsh".into())]);
+        f.assert_gone("refused", true);
+    }
+
     /// Edit 菜单的 Undo、Redo 只对输入框起作用：编辑时 Cmd+Z 撤销、Shift+Cmd+Z 重做；没在编辑
     /// 时变灰，Cmd+Z 也不被菜单吃掉，落到终端。
     fn undo_and_redo_through_the_menu(mtm: MainThreadMarker) {
@@ -488,6 +555,14 @@ mod macos {
             (
                 "focus_goes_back_to_where_it_was",
                 focus_goes_back_to_where_it_was,
+            ),
+            (
+                "focus_goes_back_to_another_field",
+                focus_goes_back_to_another_field,
+            ),
+            (
+                "focus_goes_to_the_view_when_refused",
+                focus_goes_to_the_view_when_refused,
             ),
             (
                 "undo_and_redo_through_the_menu",
