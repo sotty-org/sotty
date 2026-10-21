@@ -38,6 +38,21 @@ pub enum MenuItemSpec {
         shortcut: Option<KeyEquivalent>,
     },
     Separator,
+    /// 标准的文字编辑项（Undo、Redo），发给正在编辑文字的输入框（比如就地改名），不经过命令表，
+    /// 不占 `CommandId`。没在编辑文字时变灰，快捷键也不吃掉，照常落到终端（kelp-platform 的
+    /// `menu.rs`）。
+    TextEdit {
+        title: String,
+        action: TextAction,
+        shortcut: Option<KeyEquivalent>,
+    },
+}
+
+/// [`MenuItemSpec::TextEdit`] 做什么。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAction {
+    Undo,
+    Redo,
 }
 
 /// 菜单项上显示、并由系统直接匹配的快捷键。

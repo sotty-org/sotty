@@ -530,7 +530,12 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 把窗口拖到很窄，侧栏被挤窄以后拖竖线：从画出来的位置开始拖，不跳；
    - 进原生全屏：开关和竖线照常能用；竖线跟着整个布局让开顶部的标题栏，从上到下都能按住拖；
    - 最后把备份的状态文件放回去（没有备份就删掉 `state.toml`）。
-22. 侧栏展开、收起的动画（§4.3）。左侧、右侧布局各试一遍：
+22. 菜单快捷键的修饰键严格匹配（§10.3"修饰键严格匹配"）。自动测试用的是合成事件，真实键盘开着 Caps Lock 时事件的字符是什么样，只能在这里看。Caps Lock 开着、关着各做一遍：
+   - ⌘T 新开 tab，⌘W 关掉当前 tab；⌘⇧] 和 ⌘⇧[ 切换 tab；
+   - ⌘, 打开 Settings，⌘⇧, 重载配置（会提示），两个不串；
+   - 分屏（命令表里有了以后）：⌘D 和 ⌘⇧D 各做各的，Caps Lock 开着时按 ⌘D 也不会变成 ⌘⇧D 的那个；
+   - Zoom Pane 的 ⌘⇧↩ 挂进菜单以后：按 ⌘⇧↩ 放大 pane；只按 ⌘↩ 不放大，菜单栏标题不闪。
+23. 侧栏展开、收起的动画（§4.3）。左侧、右侧布局各试一遍：
    - 点开关、按 ⌃⌘S、点 View 菜单里的那一项：侧栏滑进滑出，大约 0.2 秒，开头快、收尾慢，不闪、不跳；
    - 左侧布局：网格贴着侧栏的右边一起移，中间不露缝；收起时开关和 "+" 等侧栏滑完才出现在网格上方那一条里；
    - 右侧布局：网格不动，侧栏盖在网格上滑，滑过的地方露出底下的字；
@@ -891,8 +896,10 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 
 - **菜单栏**：`kelp-platform/src/macos/menu.rs`。
   - 应用菜单的 About、Services、Hide、Hide Others、Show All、Quit 由平台生成，Window 菜单的 Minimize、Zoom、Bring All to Front 由平台补上。
-  - **只有带 Cmd 的快捷键会装成 key equivalent**。【事实】给 Shift+PageUp 装了 key equivalent 之后，不带 Shift 的 PageUp 也会被菜单吃掉（`tests/macos_menu.rs`）。
+  - **只有带 Cmd 的快捷键会装成 key equivalent**。【事实】给 Shift+PageUp 装了 key equivalent 之后，不带 Shift 的 PageUp 也会被菜单吃掉（`tests/macos_menu.rs`）。【限制】这条测试的事件没带 Function 位，真实键盘的 PageUp 带；下一条说明带 Function 位时 AppKit 会比 Shift，所以真实 PageUp 还会不会被吃没验证。规则先不变。
+  - **修饰键严格匹配**（kelp-99 报的：装了 ⌘⇧↩，按 ⌘↩ 也触发）。【实测】（进程内合成 NSEvent，2026-10-21）AppKit 匹配 key equivalent 时字符串要相等，Command、Option、Control 要相同，**Shift 不看**；事件带 Function 位时（方向键、PageUp）会比 Shift。字母和符号靠字符区分（⌘⇧T 的字符是 "T"），出问题的是 Return、空格这类键；而且排在前面的 ⌘⇧↩ 会抢在后面的 ⌘↩ 前面。另外小写 `d` 加 Shift 的项会被 ⌘D 触发，真实的 ⌘⇧D 反而匹配不上，所以 ⌘⇧D 的 key equivalent 要写大写 `D`。做法：主菜单是 `KelpMainMenu`（NSMenu 子类），`performKeyEquivalent:` 先把和事件只差 Shift 的项的 key equivalent 暂时清空，交给 super 匹配，再装回去。装回由 guard 的 Drop 做，super 里抛了 ObjC 异常也会装回（方法是 `extern "C-unwind"`）；因此菜单回调里不能同步开模态，否则模态期间这些项一直藏着。验证、闪烁、变灰的项吃掉按键这些照旧由 AppKit 做。【实测】（进程内，`tests/macos_menu.rs`）经 `NSApp sendEvent:` 派发的 ⌘↩ 也走到了 `KelpMainMenu`；回调抛异常后 key 照样装回；所有用例跑完，每一项的 key 和修饰键都和 spec 一致。Caps Lock 开着时，⌘D（不管事件字符是 "d" 还是 "D"）触发 ⌘d 的项，⌘⇧D 触发 "D" 加 Shift 的项。【待验证】真实键盘开着 Caps Lock 时事件的字符是哪一种，写进手动验证。appcore 的 `mac_shifted_letters_are_uppercase_with_shift` 检查 Mac 上带 Shift 的字母都写成大写并带 SHIFT 位。【实测】（debug，负载 5–8）没命中时每次 0.57–0.87 ms，要清空的和不用清空的差别在噪声以内；命中时每次约 57 ms，要清空的（⌘↩）和不用清空的（⌘T、⌘⇧↩）一样，【推断】是菜单栏标题的闪烁，和这个改动无关。不带 Cmd 的按键直接交给 super，不遍历菜单。
   - 启用状态由 target 的 `validateMenuItem:` 按 `When` 问 app；输入框正在编辑时，Cmd+C/V/X/A 交给输入框（§10.6）。
+  - **Undo、Redo**（kelp-f6 2026-10-21 定，给就地改名用）：spec 里是 `MenuItemSpec::TextEdit`，不进命令表、不占 `CommandId`。正在编辑文字（按键所在窗口的 first responder 是 NSText）并且 undo manager 能撤销（重做）时可用，菜单项从输入框开始沿响应链发 `undo:`、`redo:`。【实测】直接发给输入框会抛 `-[NSTextView undo:]: unrecognized selector`，实现在响应链上面的窗口。没在编辑时变灰，并且 `KelpMainMenu` 匹配前把它们的 key equivalent 藏起来（和只差 Shift 的项同一套），⌘Z 不被菜单吃掉，落到终端。进程内测试：`tests/macos_inline_field.rs` 的 `undo_and_redo_through_the_menu`。
   - 菜单项点击后回调 `(CommandId, is_repeat)`，app 发 `UserEvent::Command`，经 `dispatch_menu` 进 `App::perform`。
 - **键盘**：`app.rs` 的 `handle_key`，按 §10.3 的顺序走 `commands::dispatch`：命中且可用就执行，命中但不可用（或者是不该重复的自动重复）就吃掉，不命中再交给内核编码。子进程已退出时，按普通键会关掉这个 pane，是最后一个 pane 时连 tab 一起关（`closes_exited_pane`），这条不走命令表。
 - **右键菜单**：`context_menu.rs`，见 §10.6。作用在被点的 tab 或链接上，所以不进命令表。
