@@ -221,6 +221,8 @@ constraint.rs（Nerd 图标的约束，移植自 Ghostty）和 sprite/（程序�
 
 【推断】第一版建议选 A：在 A 下把 Settings 和 kelp-platform 的弹窗、菜单做好，桥接和构建的问题也都能先暴露出来；B 等真的碰到 winit 的限制（例如输入法、Services、无障碍）再评估。
 
+详细的 A/B 对比（按键延迟实测、帧调度、输入法、功能对照表、工作量）见 `app-shell-architecture.md`，结论同样是 v1 选 A。
+
 ## 5. 待补的数字
 
 - 【待验证】`@_cdecl` 函数从 Rust 调一次的开销，和 Swift 回调 Rust 一次的开销（用于 menu 的 `validateMenuItem:` 和 `about_to_wait` 里每次迭代的调用）。

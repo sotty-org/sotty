@@ -1,0 +1,25 @@
+(with insertText fix)
+1: keyDown 'a'
+  KeyboardInput(Pressed Character("a") text=Some("a"))
+insertText "。" without marked text:
+  Ime(Enabled)
+  Ime(Preedit("。", Some((3, 3))))
+  Ime(Preedit("", None))
+  Ime(Commit("。"))
+  Ime(Preedit("", None))
+2: keyDown 'a'
+  KeyboardInput(Pressed Character("a") text=Some("a"))
+setMarkedText "zhong" then insertText "中":
+  Ime(Preedit("zhong", Some((5, 5))))
+  Ime(Preedit("", None))
+  Ime(Commit("中"))
+  Ime(Preedit("", None))
+3: keyDown 'a'
+  KeyboardInput(Pressed Character("a") text=Some("a"))
+insertText "😀" without marked text:
+  Ime(Preedit("😀", Some((4, 4))))
+  Ime(Preedit("", None))
+  Ime(Commit("😀"))
+  Ime(Preedit("", None))
+4: keyDown 'a'
+  KeyboardInput(Pressed Character("a") text=Some("a"))

@@ -1,0 +1,16 @@
+[package]
+name = "keylat"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+winit = "=0.30.13"
+objc2 = "=0.6.5"
+objc2-foundation = "=0.3.2"
+objc2-app-kit = "=0.3.2"
+
+[profile.release]
+debug = "line-tables-only"
+
+[workspace]
