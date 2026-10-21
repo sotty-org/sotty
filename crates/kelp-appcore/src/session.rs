@@ -13,9 +13,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
-use crate::dialog::{self, Sheets};
+use crate::dialog::Sheets;
 use crate::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
-use crate::host::{CursorShape, Effect, EffectQueue, Host};
+use crate::host::{AppEffect, CursorShape, EffectQueue, Host, WindowEffect};
 use crate::input::{HeldKeys, KeyInput, closes_exited_tab};
 use crate::main_queue::{MainQueue, MainSender, Waker};
 use crate::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
@@ -224,14 +224,9 @@ struct WindowState {
     /// 窗口上的 sheet 排队（appcore `dialog`）。
     #[cfg(target_os = "macos")]
     sheets: Sheets,
-}
-
-/// [`Sheets`] 交出来的事排进效果队列，由前端派发。
-#[cfg(target_os = "macos")]
-fn push_sheet(queue: &mut EffectQueue, effects: Vec<dialog::Effect>) {
-    for effect in effects {
-        queue.push(Effect::Sheet(effect));
-    }
+    /// 要画一帧（[`Session::redraw`]）。不排进效果队列：一轮里可能请求很多次，前端派发完
+    /// 取一次（[`Session::take_frame_wanted`]）。
+    frame_wanted: Cell<bool>,
 }
 
 pub struct Session {
@@ -242,9 +237,6 @@ pub struct Session {
     main_batch: Vec<MainMsg>,
     /// 发给前端的效果，前端在每次调用返回后派发（[`Session::effects`]）。
     effects: EffectQueue,
-    /// 要画一帧（[`Session::redraw`]）。不排进队列：一轮里可能请求很多次，派发时合成一次
-    /// [`Effect::RequestFrame`]。
-    frame_wanted: Cell<bool>,
     /// 同步调用（剪贴板读写）。winit 前端是 kelp-app 的 `WinitHost`，测试换成假的。
     host: Box<dyn Host>,
     /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
@@ -357,7 +349,6 @@ impl Session {
             main_queue,
             main_batch: Vec::new(),
             effects: EffectQueue::default(),
-            frame_wanted: Cell::new(false),
             host,
             core_factory,
             font_size: loaded.config.font.size,
@@ -502,7 +493,7 @@ impl Session {
                     warn!("failed to start shell: {err}");
                     self.tabs.close(id);
                     if self.tabs.is_empty() {
-                        self.effects.push(Effect::Quit);
+                        self.effects.push_app(AppEffect::Quit);
                     }
                     return;
                 }
@@ -569,7 +560,7 @@ impl Session {
         #[cfg(target_os = "macos")]
         if let Some(w) = &mut self.window {
             let (dropped, effects) = w.sheets.tab_closed(id);
-            push_sheet(&mut self.effects, effects);
+            self.effects.push_sheets(w.id, effects);
             if let Some(pending) = dropped {
                 debug!("dropped {pending:?} with its tab");
             }
@@ -582,7 +573,7 @@ impl Session {
         info!("closed {id:?}, {} tabs", self.tabs.len());
         // 关掉最后一个 tab 就关窗口；v1 只有一个窗口，所以直接退出。
         if self.tabs.is_empty() {
-            self.effects.push(Effect::Quit);
+            self.effects.push_app(AppEffect::Quit);
         } else if previous != Some(id) {
             self.redraw();
         } else {
@@ -605,7 +596,7 @@ impl Session {
             #[cfg(target_os = "macos")]
             if let Some(w) = &mut self.window {
                 let (_, effects) = w.sheets.withdraw(|p| matches!(p, Pending::Paste { .. }));
-                push_sheet(&mut self.effects, effects);
+                self.effects.push_sheets(w.id, effects);
             }
             let focused = self.window.as_ref().is_some_and(|w| w.focused);
             if let Some(pane) = previous.and_then(|id| self.panes.get(&id)) {
@@ -779,8 +770,8 @@ impl Session {
 
     /// 按配置选主题（kelp-shell.md §8.4）。跟随系统时用前端推送的系统明暗
     /// （[`Session::set_system_appearance`]），窗口外观交还给系统；固定一个主题时让窗口（红绿灯、
-    /// 原生控件）跟着主题的明暗走。
-    fn select_theme(&mut self) -> themes::Resolved {
+    /// 原生控件）跟着主题的明暗走。窗口外观排给 `win`。
+    fn select_theme(&mut self, win: WindowId) -> themes::Resolved {
         let user_dir = config::default_path().and_then(|p| p.parent().map(|d| d.join("themes")));
         let follow = matches!(self.config.theme, ThemeSpec::System { .. });
         let resolved = themes::resolve(
@@ -790,9 +781,10 @@ impl Session {
             user_dir.as_deref(),
             kelp_render::theme::builtin_themes(),
         );
-        self.effects.push(Effect::SetAppearance(
-            (!follow).then(|| resolved.theme.appearance()),
-        ));
+        self.effects.push_window(
+            win,
+            WindowEffect::SetAppearance((!follow).then(|| resolved.theme.appearance())),
+        );
         resolved
     }
 
@@ -806,7 +798,7 @@ impl Session {
         }
         let palette = theme.palette();
         self.effects
-            .push(Effect::SetBackground(background_rgb(&theme)));
+            .push_window(w.id, WindowEffect::SetBackground(background_rgb(&theme)));
         w.renderer.set_theme(theme);
         w.tab_bar = None;
         w.status = None;
@@ -821,10 +813,10 @@ impl Session {
         if !matches!(self.config.theme, ThemeSpec::System { .. }) {
             return;
         }
-        if self.window.is_none() {
+        let Some(win) = self.window.as_ref().map(|w| w.id) else {
             return;
-        }
-        let resolved = self.select_theme();
+        };
+        let resolved = self.select_theme(win);
         for problem in &resolved.problems {
             warn!("theme: {}", crate::sanitize::clean(problem, 300));
         }
@@ -857,8 +849,8 @@ impl Session {
         }
         pane.view.set_preedit(None);
         pane.composing = false;
-        if self.window.is_some() {
-            self.effects.push(Effect::ImeCancel);
+        if let Some(w) = &self.window {
+            self.effects.push_window(w.id, WindowEffect::ImeCancel);
         }
     }
 
@@ -867,14 +859,13 @@ impl Session {
     }
 
     fn update_title(&mut self) {
-        if self.window.is_none() {
-            return;
-        }
+        let Some(w) = &self.window else { return };
         let title = self
             .active_pane()
             .map_or("Kelp", |pane| pane.title.as_str())
             .to_owned();
-        self.effects.push(Effect::SetTitle(title));
+        self.effects
+            .push_window(w.id, WindowEffect::SetTitle(title));
     }
 
     fn perform(&mut self, action: Action) {
@@ -934,8 +925,13 @@ impl Session {
             Action::DecreaseFontSize => self.set_font_size(self.font_size - FONT_SIZE_STEP),
             Action::ResetFontSize => self.set_font_size(self.config.font.size),
             Action::ReloadConfiguration => self.reload_config(true),
-            Action::OpenSettings => self.effects.push(Effect::OpenSettingsWindow),
-            Action::ToggleFullScreen => self.effects.push(Effect::ToggleFullscreen),
+            Action::OpenSettings => self.effects.push_app(AppEffect::OpenSettingsWindow),
+            Action::ToggleFullScreen => {
+                if let Some(w) = &self.window {
+                    self.effects
+                        .push_window(w.id, WindowEffect::ToggleFullscreen);
+                }
+            }
         }
     }
 
@@ -965,7 +961,7 @@ impl Session {
                 if created {
                     info!("wrote a settings template to {}", path.display());
                 }
-                self.effects.push(Effect::OpenTextEditor(path));
+                self.effects.push_app(AppEffect::OpenTextEditor(path));
             }
             Err(err) => {
                 warn!("could not open {}: {err}", path.display());
@@ -1167,8 +1163,8 @@ impl Session {
         }
         // 主题每次都重新选：配置里的名字没变，主题文件的内容也可能变了。没变时 apply_theme
         // 什么也不做。
-        if self.window.is_some() {
-            let resolved = self.select_theme();
+        if let Some(win) = self.window.as_ref().map(|w| w.id) {
+            let resolved = self.select_theme(win);
             self.theme_problems = resolved.problems;
             self.apply_theme(resolved.theme);
         }
@@ -1272,11 +1268,11 @@ impl Session {
             .collect();
         let label = badge_label(badge_count(&views));
         if label != self.dock_badge {
-            self.effects.push(Effect::DockBadge(label.clone()));
+            self.effects.push_app(AppEffect::DockBadge(label.clone()));
             self.dock_badge = label;
         }
         if self.attention.update(&views, self.app_active) {
-            self.effects.push(Effect::RequestAttention);
+            self.effects.push_app(AppEffect::RequestAttention);
         }
     }
 
@@ -1593,7 +1589,7 @@ impl Session {
                 && !w.gpu.lost()
                 && w.retry.failed(Instant::now()) =>
             {
-                self.frame_wanted.set(true);
+                w.frame_wanted.set(true);
             }
             _ => {}
         }
@@ -1603,7 +1599,8 @@ impl Session {
         let area = w.renderer.ime_cursor_area(&pane.view);
         if w.ime_area != Some(area) {
             w.ime_area = Some(area);
-            self.effects.push(Effect::SetImeRect(area));
+            self.effects
+                .push_window(w.id, WindowEffect::SetImeRect(area));
         }
     }
 
@@ -1786,7 +1783,8 @@ impl Session {
         if want == w.tooltip {
             return;
         }
-        self.effects.push(Effect::SetTooltip(want));
+        self.effects
+            .push_window(w.id, WindowEffect::SetTooltip(want));
         if let Some(w) = &mut self.window {
             w.tooltip = want;
         }
@@ -1838,7 +1836,7 @@ impl Session {
         if min_size != w.min_size {
             w.min_size = min_size;
             self.effects
-                .push(Effect::SetMinSize(min_size.0, min_size.1));
+                .push_window(w.id, WindowEffect::SetMinSize(min_size.0, min_size.1));
         }
         let chrome = chrome::layout(&input);
         if chrome == w.chrome {
@@ -1860,7 +1858,7 @@ impl Session {
         let Some(w) = &self.window else { return };
         let (x, y) = Self::logical(w, pos);
         if w.chrome.in_drag(x, y) {
-            self.effects.push(Effect::TitlebarPress);
+            self.effects.push_window(w.id, WindowEffect::TitlebarPress);
         }
     }
 
@@ -1966,8 +1964,9 @@ impl Session {
             CursorShape::Default
         };
         pane.hovered_link = link;
-        if self.window.is_some() {
-            self.effects.push(Effect::SetCursor(shape));
+        if let Some(w) = &self.window {
+            self.effects
+                .push_window(w.id, WindowEffect::SetCursor(shape));
         }
         self.redraw();
     }
@@ -2421,11 +2420,14 @@ impl Session {
         #[cfg(target_os = "macos")]
         if let Some(w) = &self.window {
             let at = (pos.0 / w.scale, pos.1 / w.scale);
-            self.effects.push(Effect::PopupMenu {
-                items: items.to_vec(),
-                at,
-                facts,
-            });
+            self.effects.push_window(
+                w.id,
+                WindowEffect::PopupMenu {
+                    items: items.to_vec(),
+                    at,
+                    facts,
+                },
+            );
             self.context_target = Some(target);
             // 菜单接管鼠标，正在进行的手势收不到松开了：现在就结束。
             self.end_mouse_gesture(self.tabs.active());
@@ -2563,7 +2565,7 @@ impl Session {
         #[cfg(target_os = "macos")]
         if let Some(w) = &mut self.window {
             let requested = w.sheets.confirm(pending, spec);
-            push_sheet(&mut self.effects, requested.effects);
+            self.effects.push_sheets(w.id, requested.effects);
             // 被换下的旧确认按取消处理（系统发起的退出要答复不退）。
             if let Some(old) = requested.replaced {
                 self.answered(old, Answer::Cancel);
@@ -2596,9 +2598,9 @@ impl Session {
                 if reply_terminate {
                     // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
                     // 然后直接结束进程，run_app 不会返回。
-                    self.effects.push(Effect::ReplyTerminate(yes));
+                    self.effects.push_app(AppEffect::ReplyTerminate(yes));
                 } else if yes {
-                    self.effects.push(Effect::Quit);
+                    self.effects.push_app(AppEffect::Quit);
                 }
             }
             Pending::OpenLink(uri) => {
@@ -2629,7 +2631,7 @@ impl Session {
         };
         #[cfg(target_os = "macos")]
         if let Some(w) = &mut self.window {
-            push_sheet(&mut self.effects, w.sheets.notice(spec));
+            self.effects.push_sheets(w.id, w.sheets.notice(spec));
         }
         #[cfg(not(target_os = "macos"))]
         info!("{}: {}", spec.title, spec.body);
@@ -2640,17 +2642,18 @@ impl Session {
         if let Some(w) = &mut self.window
             && w.retry.take_due(Instant::now())
         {
-            self.frame_wanted.set(true);
+            w.frame_wanted.set(true);
         }
     }
 
-    /// 按需渲染：只有窗口可见时才请求重画（§1.3）。派发效果时合成一次 [`Effect::RequestFrame`]。
+    /// 按需渲染：只有窗口可见时才请求重画（§1.3）。前端派发完效果取一次
+    /// （[`Session::take_frame_wanted`]）。
     fn redraw(&self) {
         if let Some(w) = &self.window
             && !w.occluded
             && !w.gpu.lost()
         {
-            self.frame_wanted.set(true);
+            w.frame_wanted.set(true);
         }
     }
 
@@ -2672,8 +2675,8 @@ impl Session {
     fn announce_gpu_loss(w: &mut WindowState, effects: &mut EffectQueue, reason: &str) {
         error!("GPU device lost, rendering stopped: {reason}");
         #[cfg(target_os = "macos")]
-        push_sheet(
-            effects,
+        effects.push_sheets(
+            w.id,
             w.sheets.notice(NoticeSpec {
                 kind: NoticeKind::GpuLost,
                 title: crate::gpu_loss::TITLE.to_owned(),
@@ -2734,7 +2737,7 @@ impl Session {
             MainMsg::DialogResult { id, answer } => {
                 let Some(w) = &mut self.window else { return };
                 let (answered, effects) = w.sheets.resolve(id, answer);
-                push_sheet(&mut self.effects, effects);
+                self.effects.push_sheets(w.id, effects);
                 if let Some((pending, answer)) = answered {
                     self.answered(pending, answer);
                 }
@@ -2743,7 +2746,7 @@ impl Session {
             MainMsg::SheetEnded(id) => {
                 if let Some(w) = &mut self.window {
                     let effects = w.sheets.ended(id);
-                    push_sheet(&mut self.effects, effects);
+                    self.effects.push_sheets(w.id, effects);
                 }
             }
             #[cfg(not(target_os = "macos"))]
@@ -2777,14 +2780,12 @@ impl Session {
         &mut self.effects
     }
 
-    /// 要不要画一帧（取走）：一轮里请求多少次都合成一次。
-    pub fn take_frame_wanted(&self) -> bool {
-        self.frame_wanted.take()
-    }
-
-    /// 要画一帧（前端派发 [`Effect::RequestFrame`] 时用），和 [`Session::redraw`] 一样合并。
-    pub fn request_frame(&self) {
-        self.frame_wanted.set(true);
+    /// 这个窗口要不要画一帧（取走）：一轮里请求多少次都合成一次。Swift 外壳由 kelp-ffi 在
+    /// 派发完效果后合成一个 `REQUEST_FRAME`（§3.5）。
+    pub fn take_frame_wanted(&self, win: WindowId) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|w| w.id == win && w.frame_wanted.take())
     }
 
     /// 窗口视图的 Services 和无障碍读的文字。前端把它交给自己的视图（view-ext）。
@@ -2816,7 +2817,7 @@ impl Session {
         size: (u32, u32),
         scale: f64,
     ) -> anyhow::Result<()> {
-        let resolved = self.select_theme();
+        let resolved = self.select_theme(id);
         self.theme_problems = resolved.problems;
         let mut render = render_config(&self.config);
         render.theme = resolved.theme;
@@ -2835,8 +2836,10 @@ impl Session {
                 }),
             )
         }?;
-        self.effects
-            .push(Effect::SetBackground(background_rgb(renderer.theme())));
+        self.effects.push_window(
+            id,
+            WindowEffect::SetBackground(background_rgb(renderer.theme())),
+        );
         let titlebar = TitlebarMetrics::default();
         let chrome_input = chrome_input(&titlebar, scale, &renderer, &self.config.window);
         let chrome = chrome::layout(&chrome_input);
@@ -2871,6 +2874,7 @@ impl Session {
             gpu: Default::default(),
             #[cfg(target_os = "macos")]
             sheets: Sheets::default(),
+            frame_wanted: Cell::new(false),
         });
         Ok(())
     }

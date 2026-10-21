@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[cfg(target_os = "macos")]
-use kelp_appcore::dialog::{self, Answer, SheetSpec};
-use kelp_appcore::host::{CursorShape, Effect, EffectQueue, Host};
+use kelp_appcore::dialog::{Answer, SheetSpec};
+use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, Host, WindowEffect};
 use kelp_appcore::main_queue::{MainSender, Waker};
 use kelp_appcore::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
 use kelp_core::Appearance;
@@ -58,34 +58,25 @@ struct FrontWindow {
 }
 
 #[cfg(target_os = "macos")]
-#[cfg(target_os = "macos")]
 impl FrontWindow {
-    /// 执行 [`Sheets`] 交出来的一件事（经 [`Effect::Sheet`] 派发）。sheet 收起时的回调只经
-    /// `main_tx` 投递，不同步调回来。
-    fn sheet_effect(&mut self, main_tx: &MainSender<MainMsg>, effect: dialog::Effect) {
-        {
-            match effect {
-                dialog::Effect::Show { id, sheet } => self.show_sheet(main_tx, id, sheet),
-                dialog::Effect::Dismiss(id) => {
-                    // 先取出来、放掉借用再收起：收起时完成回调可能当场来，它也要借这个槽。
-                    let shown = self.sheet.borrow_mut().take_if(|(shown, _)| *shown == id);
-                    if let Some((_, sheet)) = shown {
-                        sheet.dismiss();
-                    }
-                    // 不等完成回调：自己回报收起（[`dialog::Effect::Dismiss`] 的约定），回调万一不来
-                    // 队列也不会卡住。回调来了就是重复的那条，id 已经过期，什么也不做。
-                    main_tx.send(MainMsg::DialogResult {
-                        id,
-                        answer: Answer::Cancel,
-                    });
-                }
-                dialog::Effect::Activate => kelp_platform::bring_to_front(),
-            }
+    /// 收起这个确认框（[`WindowEffect::DismissSheet`]）。sheet 收起时的回调只经 `main_tx`
+    /// 投递，不同步调回来。
+    fn dismiss_sheet(&mut self, main_tx: &MainSender<MainMsg>, id: u64) {
+        // 先取出来、放掉借用再收起：收起时完成回调可能当场来，它也要借这个槽。
+        let shown = self.sheet.borrow_mut().take_if(|(shown, _)| *shown == id);
+        if let Some((_, sheet)) = shown {
+            sheet.dismiss();
         }
+        // 不等完成回调：自己回报收起（[`kelp_appcore::dialog::Effect::Dismiss`] 的约定），回调万一不来
+        // 队列也不会卡住。回调来了就是重复的那条，id 已经过期，什么也不做。
+        main_tx.send(MainMsg::DialogResult {
+            id,
+            answer: Answer::Cancel,
+        });
     }
 
     /// 挂上一个 sheet。挂不上（view 不在窗口里）时 kelp_platform 当场调回调，结果照样经
-    /// 队列回来，[`Sheets`] 接着显示下一个。
+    /// 队列回来，[`kelp_appcore::dialog::Sheets`] 接着显示下一个。
     fn show_sheet(&mut self, main_tx: &MainSender<MainMsg>, id: u64, sheet: SheetSpec) {
         let ns_view = match self.window.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::AppKit(handle)) => Some(handle.ns_view),
@@ -378,8 +369,6 @@ impl App {
 
     /// winit 的 IME 事件先过 [`ime_step`]（winit 专用的规则），再交给中立的
     /// [`Session::preedit`]、[`Session::commit_text`]（Swift 外壳直接调这两个）。
-    /// winit 的 IME 事件先过 [`ime_step`]（winit 专用的规则），再交给中立的
-    /// [`Session::preedit`]、[`Session::commit_text`]（Swift 外壳直接调这两个）。
     fn handle_ime(&mut self, win: WindowId, ime: Ime) {
         match ime_step(&mut self.ime_suppressed, ime) {
             ImeStep::Ignore => {}
@@ -394,10 +383,13 @@ impl App {
         EffectQueue::drain(
             self,
             |app| app.session.effects(),
-            |app, effect| app.apply(event_loop, effect),
+            |app, effect| match effect {
+                Effect::App(effect) => app.apply_app(event_loop, effect),
+                Effect::Window(win, effect) => app.apply_window(win, effect),
+            },
         );
-        if self.session.take_frame_wanted()
-            && let Some(w) = &self.window
+        if let Some(w) = &self.window
+            && self.session.take_frame_wanted(w.id)
         {
             w.window.request_redraw();
         }
@@ -410,88 +402,23 @@ impl App {
         }
     }
 
-    fn apply(&mut self, event_loop: &ActiveEventLoop, effect: Effect) {
-        let Some(w) = &mut self.window else {
-            match effect {
-                Effect::Quit => event_loop.exit(),
-                #[cfg(target_os = "macos")]
-                Effect::ReplyTerminate(ok) => {
-                    kelp_platform::reply_to_terminate(ok);
-                }
-                other => debug!("no window for {other:?}"),
-            }
-            return;
-        };
-        #[cfg(target_os = "macos")]
-        let ns_view = match w.window.window_handle().map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::AppKit(handle)) => Some(handle.ns_view),
-            _ => None,
-        };
+    fn apply_app(&mut self, event_loop: &ActiveEventLoop, effect: AppEffect) {
         match effect {
-            // 和 redraw() 一样合并：派发完由 flush 发一次。
-            Effect::RequestFrame => self.session.request_frame(),
-            Effect::SetTitle(title) => w.window.set_title(&title),
-            Effect::ToggleFullscreen => {
-                let next = match w.window.fullscreen() {
-                    Some(_) => None,
-                    None => Some(Fullscreen::Borderless(None)),
-                };
-                w.window.set_fullscreen(next);
-            }
-            Effect::SetMinSize(width, height) => w
-                .window
-                .set_min_inner_size(Some(LogicalSize::new(width, height))),
-            Effect::SetAppearance(appearance) => w.window.set_theme(appearance.map(to_winit)),
-            Effect::SetBackground(rgb) => {
+            AppEffect::Activate => {
                 #[cfg(target_os = "macos")]
-                if let Some(view) = ns_view {
-                    // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-                    unsafe { kelp_platform::set_window_background(view, rgb) };
-                }
-                #[cfg(not(target_os = "macos"))]
-                let _ = rgb;
+                kelp_platform::bring_to_front();
             }
-            Effect::SetCursor(shape) => w.window.set_cursor(match shape {
-                CursorShape::Default => CursorIcon::Default,
-                CursorShape::Pointer => CursorIcon::Pointer,
-            }),
-            Effect::SetImeRect(area) => w.window.set_ime_cursor_area(
-                LogicalPosition::new(area.x, area.y),
-                LogicalSize::new(area.w, area.h),
-            ),
-            // 系统输入法丢掉 marked text，再把 winit 的 IME 关一下再开，重置它自己的组字状态。
-            // 关掉时排在后面的 `Ime::Disabled` 到来之前，残留的 Preedit/Commit 都丢掉
-            // （`ime_suppressed`，见 `ime_step`）。
-            Effect::ImeCancel => {
-                self.ime_suppressed = true;
-                #[cfg(target_os = "macos")]
-                if let Some(view) = ns_view {
-                    // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-                    unsafe { kelp_platform::discard_marked_text(view) };
-                }
-                w.window.set_ime_allowed(false);
-                w.window.set_ime_allowed(true);
-            }
-            Effect::SetTooltip(text) => {
-                #[cfg(target_os = "macos")]
-                if let Some(view) = ns_view {
-                    // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-                    unsafe { kelp_platform::set_tooltip(view, text) };
-                }
-                #[cfg(not(target_os = "macos"))]
-                let _ = text;
-            }
-            Effect::DockBadge(label) => {
+            AppEffect::DockBadge(label) => {
                 #[cfg(target_os = "macos")]
                 kelp_platform::set_dock_badge(label.as_deref());
                 #[cfg(not(target_os = "macos"))]
                 let _ = label;
             }
-            Effect::RequestAttention => {
+            AppEffect::RequestAttention => {
                 #[cfg(target_os = "macos")]
                 kelp_platform::request_attention();
             }
-            Effect::OpenTextEditor(path) => {
+            AppEffect::OpenTextEditor(path) => {
                 let main_tx = self.session.main_tx();
                 let opened = open_in_text_editor(&path, move |reason| {
                     main_tx.send(MainMsg::SettingsFailed(reason));
@@ -502,9 +429,83 @@ impl App {
                         .settings_failed(&format!("{}: {err}", path.display()));
                 }
             }
-            Effect::OpenSettingsWindow => self.open_settings_window(),
+            AppEffect::OpenSettingsWindow => self.open_settings_window(),
+            AppEffect::ReplyTerminate(ok) => {
+                // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
+                // 然后直接结束进程，run_app 不会返回。
+                #[cfg(target_os = "macos")]
+                kelp_platform::reply_to_terminate(ok);
+                #[cfg(not(target_os = "macos"))]
+                let _ = ok;
+            }
+            AppEffect::Quit => event_loop.exit(),
+        }
+    }
+
+    fn apply_window(&mut self, win: WindowId, effect: WindowEffect) {
+        let Some(w) = self.window.as_mut().filter(|w| w.id == win) else {
+            debug!("no window {win:?} for {effect:?}");
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        let ns_view = match w.window.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::AppKit(handle)) => Some(handle.ns_view),
+            _ => None,
+        };
+        match effect {
+            WindowEffect::SetTitle(title) => w.window.set_title(&title),
+            WindowEffect::ToggleFullscreen => {
+                let next = match w.window.fullscreen() {
+                    Some(_) => None,
+                    None => Some(Fullscreen::Borderless(None)),
+                };
+                w.window.set_fullscreen(next);
+            }
+            WindowEffect::SetMinSize(width, height) => w
+                .window
+                .set_min_inner_size(Some(LogicalSize::new(width, height))),
+            WindowEffect::SetAppearance(appearance) => w.window.set_theme(appearance.map(to_winit)),
+            WindowEffect::SetBackground(rgb) => {
+                #[cfg(target_os = "macos")]
+                if let Some(view) = ns_view {
+                    // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+                    unsafe { kelp_platform::set_window_background(view, rgb) };
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = rgb;
+            }
+            WindowEffect::SetCursor(shape) => w.window.set_cursor(match shape {
+                CursorShape::Default => CursorIcon::Default,
+                CursorShape::Pointer => CursorIcon::Pointer,
+            }),
+            WindowEffect::SetImeRect(area) => w.window.set_ime_cursor_area(
+                LogicalPosition::new(area.x, area.y),
+                LogicalSize::new(area.w, area.h),
+            ),
+            // 系统输入法丢掉 marked text，再把 winit 的 IME 关一下再开，重置它自己的组字状态。
+            // 关掉时排在后面的 `Ime::Disabled` 到来之前，残留的 Preedit/Commit 都丢掉
+            // （`ime_suppressed`，见 `ime_step`）。
+            WindowEffect::ImeCancel => {
+                self.ime_suppressed = true;
+                #[cfg(target_os = "macos")]
+                if let Some(view) = ns_view {
+                    // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+                    unsafe { kelp_platform::discard_marked_text(view) };
+                }
+                w.window.set_ime_allowed(false);
+                w.window.set_ime_allowed(true);
+            }
+            WindowEffect::SetTooltip(text) => {
+                #[cfg(target_os = "macos")]
+                if let Some(view) = ns_view {
+                    // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+                    unsafe { kelp_platform::set_tooltip(view, text) };
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = text;
+            }
             // 在 mouseDown 里同步做：winit 同步分发鼠标事件，派发也在同一个回调里。
-            Effect::TitlebarPress => {
+            WindowEffect::TitlebarPress => {
                 #[cfg(target_os = "macos")]
                 if let Some(view) = ns_view {
                     // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
@@ -513,7 +514,7 @@ impl App {
                 #[cfg(not(target_os = "macos"))]
                 let _ = w.window.drag_window();
             }
-            Effect::PopupMenu { items, at, facts } => {
+            WindowEffect::PopupMenu { items, at, facts } => {
                 #[cfg(target_os = "macos")]
                 if let Some(view) = ns_view {
                     let main_tx = self.session.main_tx();
@@ -537,21 +538,18 @@ impl App {
                 #[cfg(not(target_os = "macos"))]
                 let _ = (items, at, facts);
             }
-            Effect::Sheet(effect) => {
+            WindowEffect::ShowSheet { id, sheet } => {
                 #[cfg(target_os = "macos")]
-                w.sheet_effect(&self.session.main_tx(), effect);
+                w.show_sheet(&self.session.main_tx(), id, sheet);
                 #[cfg(not(target_os = "macos"))]
-                let _ = effect;
+                let _ = (id, sheet);
             }
-            Effect::ReplyTerminate(ok) => {
-                // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
-                // 然后直接结束进程，run_app 不会返回。
+            WindowEffect::DismissSheet(id) => {
                 #[cfg(target_os = "macos")]
-                kelp_platform::reply_to_terminate(ok);
+                w.dismiss_sheet(&self.session.main_tx(), id);
                 #[cfg(not(target_os = "macos"))]
-                let _ = ok;
+                let _ = id;
             }
-            Effect::Quit => event_loop.exit(),
         }
     }
 
