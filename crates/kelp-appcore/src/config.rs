@@ -135,6 +135,64 @@ const KNOWN: &[(&str, &[&str])] = &[
     ("shell", &["integration"]),
 ];
 
+/// 一项设置能取的值。解析配置用这里的常量，设置窗口的控件用 [`limits`]，两边是同一份。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Limits {
+    /// 数，闭区间。`step` 只是设置窗口里控件的步长，文件里写的值不用对齐它。
+    Number { min: f32, max: f32, step: f32 },
+    /// 只能是这几个字符串之一。
+    OneOf(&'static [&'static str]),
+}
+
+/// 有范围或取值限制的键（`节.键`）。没列的键只查类型。
+const LIMITS: &[(&str, Limits)] = &[
+    (
+        "font.size",
+        Limits::Number {
+            min: MIN_FONT_SIZE,
+            max: MAX_FONT_SIZE,
+            step: 1.0,
+        },
+    ),
+    (
+        "font.cell_height",
+        Limits::Number {
+            min: MIN_CELL_HEIGHT,
+            max: MAX_CELL_HEIGHT,
+            step: 0.05,
+        },
+    ),
+    (
+        "text.minimum_contrast",
+        Limits::Number {
+            min: MIN_CONTRAST,
+            max: MAX_CONTRAST,
+            step: 0.1,
+        },
+    ),
+    (
+        "window.tab_position",
+        Limits::OneOf(&["top", "left", "right"]),
+    ),
+    // 超出范围时夹到边上，不换回默认值。
+    (
+        "window.sidebar_width",
+        Limits::Number {
+            min: chrome::MIN_SIDEBAR,
+            max: chrome::MAX_SIDEBAR,
+            step: 1.0,
+        },
+    ),
+];
+
+/// `key` 写成 `节.键`，比如 `font.size`。没有限制的键（包括不认识的键）是 `None`。
+pub fn limits(key: &str) -> Option<Limits> {
+    LIMITS
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|&(_, limits)| limits)
+}
+
 /// 读配置的结果：用来启动的配置，加上要告诉用户的问题（空表示一切正常）。
 #[derive(Debug, PartialEq)]
 pub struct Loaded {
@@ -858,6 +916,55 @@ pub fn create_template(path: &Path) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+
+    /// 设置窗口按 [`limits`] 限制控件，解析按常量和 match 检查：两边要一致。范围两端能用，
+    /// 往外一步有问题；列出的字符串都能用，别的不行。
+    #[test]
+    fn limits_match_what_parsing_accepts() {
+        let problems = |section: &str, field: &str, value: &str| {
+            parse(&format!("[{section}]\n{field} = {value}\n")).problems
+        };
+        for &(key, limits) in LIMITS {
+            let (section, field) = key.split_once('.').unwrap();
+            assert!(
+                KNOWN
+                    .iter()
+                    .any(|(name, keys)| *name == section && keys.contains(&field)),
+                "`{key}` is not a known key"
+            );
+            match limits {
+                Limits::Number { min, max, step } => {
+                    assert!(min < max && step > 0.0 && step <= max - min, "{key}");
+                    for ok in [min, max] {
+                        assert_eq!(problems(section, field, &ok.to_string()), [] as [String; 0]);
+                    }
+                    for bad in [min - step, max + step] {
+                        assert!(
+                            !problems(section, field, &bad.to_string()).is_empty(),
+                            "{key} = {bad}"
+                        );
+                    }
+                }
+                Limits::OneOf(values) => {
+                    for value in values {
+                        assert_eq!(
+                            problems(section, field, &format!("\"{value}\"")),
+                            [] as [String; 0]
+                        );
+                    }
+                    assert!(!problems(section, field, "\"nowhere\"").is_empty(), "{key}");
+                }
+            }
+        }
+        let names =
+            [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right].map(tab_position_name);
+        let Some(Limits::OneOf(values)) = limits("window.tab_position") else {
+            panic!("window.tab_position has no values");
+        };
+        assert_eq!(values, names);
+        assert_eq!(limits("font.family"), None);
+        assert_eq!(limits("size"), None);
+    }
 
     /// 不写死哪些键是顶层的值：去掉注释的模板里，[`KNOWN`] 的每个名字都要出现。是表（`[font]`
     /// 这样的节，或者 `theme = { light, dark }` 这样的内联表）时，下面的每个键也要有。
