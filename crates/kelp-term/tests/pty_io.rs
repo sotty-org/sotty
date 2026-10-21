@@ -231,6 +231,35 @@ fn injects_kelp_env_and_not_alacritty_ids() {
     }
 }
 
+/// 子进程只继承 0、1、2：app 里不带 CLOEXEC 的 fd（Metal 的缓存文件就是这样打开的，见
+/// docs/design/kelp-app.md §2.2）不能漏给 shell。低号、高号各开一个；父进程自己的不动。
+#[test]
+fn the_child_inherits_only_stdio() {
+    // SAFETY: open、dup2、fcntl、close 只操作这里新开的 fd。
+    let (low, high) = unsafe {
+        let low = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+        assert!(low >= 3, "open: {}", std::io::Error::last_os_error());
+        let high = libc::dup2(low, 900);
+        assert_eq!(high, 900, "dup2: {}", std::io::Error::last_os_error());
+        (low, high)
+    };
+    let script = format!(
+        "for n in {low} {high}; do if [ -e /dev/fd/$n ]; then echo open:$n; fi; done; echo end"
+    );
+    let (_, output) = spawn_sh(&script, &[]).wait_exit();
+    assert!(output.contains("end"), "{output:?}");
+    assert!(
+        !output.contains("open:"),
+        "leaked into the child: {output:?}"
+    );
+    for fd in [low, high] {
+        // SAFETY: 同上。
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, 0, "fd {fd} changed in the parent");
+        unsafe { libc::close(fd) };
+    }
+}
+
 #[test]
 fn foreground_probe_sees_child_process_group() {
     let run = spawn_sh("sleep 0.5", &[]);
