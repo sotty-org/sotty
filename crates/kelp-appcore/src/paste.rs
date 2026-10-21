@@ -240,9 +240,11 @@ pub const MAX_IMAGE_BYTES: usize = 64 << 20;
 /// 剪贴板里的图片为什么不能粘贴（要告诉用户的那种；"没有图片"不是错误）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PngError {
-    /// 超过 [`MAX_IMAGE_BYTES`]。`bytes` 是 PNG 的大小；只有 TIFF、按像素数估算就放弃时，是
-    /// 估算的原始像素数据大小（宽 × 高 × 4）。
+    /// PNG 超过 [`MAX_IMAGE_BYTES`]。`bytes` 是 PNG 的大小，和存成文件后在 Finder 里看到的一样。
     TooLarge { bytes: u64 },
+    /// 只有 TIFF，太大（字节数或者像素数），转 PNG 之前就放弃了。没有 PNG 的大小可报：TIFF 的
+    /// 字节数和估算的像素数据大小都不是用户会看到的文件大小。
+    TooLargeToConvert,
 }
 
 #[cfg(unix)]
@@ -378,16 +380,13 @@ mod store {
                 return Ok(());
             }
             match fs::remove_dir(&self.dir) {
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                    ) =>
-                {
-                    Ok(())
-                }
-                result => result,
+                Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => return Ok(()),
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                _ => {}
             }
+            // 目录已经删掉：drop 时不用再试（再存图会重新置上）。
+            self.made_dir = false;
+            Ok(())
         }
 
         /// 删掉已经不在的进程留下的 `<pid>` 目录（自己的不算），返回删了几个。启动时调一次。
@@ -652,6 +651,21 @@ mod store {
             let dir = tmp.path().join("Kelp/paste/42");
             fs::create_dir_all(&dir).unwrap();
             drop(PasteStore::in_dir(tmp.path(), 42));
+            assert!(dir.exists());
+        }
+
+        /// cleanup 删掉了目录以后，drop 不再去删：那时再出现的 `<pid>` 目录是同一进程里别的
+        /// store 建的。
+        #[test]
+        fn after_a_cleanup_drop_leaves_the_directory_alone() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut store = PasteStore::in_dir(tmp.path(), 42);
+            store.save_png(Some(1), PNG).unwrap();
+            store.cleanup().unwrap();
+            let dir = tmp.path().join("Kelp/paste/42");
+            assert!(!dir.exists());
+            fs::create_dir(&dir).unwrap();
+            drop(store);
             assert!(dir.exists());
         }
 

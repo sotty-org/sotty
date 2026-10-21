@@ -1348,8 +1348,8 @@ impl Session {
             }
             #[cfg(unix)]
             Some((_, Clip::Saved(path))) => paste::escape_paths(&[path]),
-            Some((_, Clip::Unusable(paste::PngError::TooLarge { bytes }))) => {
-                self.image_too_large(bytes);
+            Some((_, Clip::Unusable(err))) => {
+                self.image_unusable(err);
                 return;
             }
             None => {
@@ -1384,7 +1384,9 @@ impl Session {
                 Some(path)
             }
             Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
-                self.image_too_large(png.len() as u64);
+                self.image_unusable(paste::PngError::TooLarge {
+                    bytes: png.len() as u64,
+                });
                 None
             }
             Err(err) => {
@@ -1399,19 +1401,25 @@ impl Session {
         }
     }
 
-    /// 剪贴板里的图片超过 [`paste::MAX_IMAGE_BYTES`]：提示，不粘贴。贴了没反应又没提示最让人
-    /// 摸不着头脑。
+    /// 剪贴板里的图片太大（[`paste::PngError`]）：提示，不粘贴。贴了没反应又没提示最让人摸不着
+    /// 头脑。
     ///
     /// 大小按 Finder 的口径用十进制 MB（1 MB = 1 000 000 字节），和用户在 Finder 里看到的对得上。
-    /// 图片的大小向上取整、上限向下取整：刚过上限的图片显示的数字也比上限大。
-    fn image_too_large(&mut self, bytes: u64) {
-        debug!("clipboard image of {bytes} bytes is over the limit");
+    /// 图片的大小向上取整、上限向下取整：刚过上限的图片显示的数字也比上限大。只有 TIFF、转换前
+    /// 就放弃时没有 PNG 的大小，不报数字，建议存成文件拖进来（拖放只粘贴路径，不读图片）。
+    fn image_unusable(&mut self, err: paste::PngError) {
+        debug!("clipboard image is unusable: {err:?}");
         const MB: u64 = 1_000_000;
-        let body = format!(
-            "The image is about {} MB. Images up to {} MB can be pasted.",
-            bytes.div_ceil(MB),
-            paste::MAX_IMAGE_BYTES as u64 / MB
-        );
+        let body = match err {
+            paste::PngError::TooLarge { bytes } => format!(
+                "The image is about {} MB. Images up to {} MB can be pasted.",
+                bytes.div_ceil(MB),
+                paste::MAX_IMAGE_BYTES as u64 / MB
+            ),
+            paste::PngError::TooLargeToConvert => "The image is too large to convert for \
+                 pasting. Save it as a file and drag the file into the window instead."
+                .to_owned(),
+        };
         self.notice(
             NoticeKind::PasteFailed,
             "Image is too large to paste",
@@ -5335,8 +5343,8 @@ mod tests {
         text: Option<String>,
         files: Vec<PathBuf>,
         png: Option<Vec<u8>>,
-        /// 剪贴板里的图片有这么大，超过上限（读的时候报 TooLarge）。
-        png_too_large: Option<u64>,
+        /// 读剪贴板里的图片时报这个错。
+        png_error: Option<paste::PngError>,
         reads: Vec<Option<String>>,
         png_reads: usize,
     }
@@ -5354,7 +5362,7 @@ mod tests {
             if !clip.files.is_empty() {
                 kinds = kinds | ClipboardKinds::FILE_URLS;
             }
-            if clip.png.is_some() || clip.png_too_large.is_some() {
+            if clip.png.is_some() || clip.png_error.is_some() {
                 kinds = kinds | ClipboardKinds::PNG;
             }
             paste::ClipboardSnapshot {
@@ -5377,8 +5385,8 @@ mod tests {
         fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, paste::PngError> {
             let mut clip = self.0.borrow_mut();
             clip.png_reads += 1;
-            match clip.png_too_large {
-                Some(bytes) => Err(paste::PngError::TooLarge { bytes }),
+            match clip.png_error {
+                Some(err) => Err(err),
                 None => Ok(clip.png.clone()),
             }
         }
@@ -5623,7 +5631,8 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn a_too_large_image_is_reported() {
-        let clip = clipboard_with(|c| c.png_too_large = Some(100 << 20));
+        let clip =
+            clipboard_with(|c| c.png_error = Some(paste::PngError::TooLarge { bytes: 100 << 20 }));
         let mut h = offscreen(session(&clip, Arc::new(NoWake)));
         let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
         drain(&mut h.app, |_| {});
@@ -5783,6 +5792,27 @@ mod tests {
         let root = tmp.path().join("Kelp/paste");
         assert!(!root.join(dead.to_string()).exists());
         assert!(root.join(own.to_string()).exists());
+    }
+
+    /// 只有 TIFF、太大不转：没有 PNG 的大小可报，提示里不写数字，建议拖文件进来。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_image_too_large_to_convert_is_reported_without_a_size() {
+        let clip = clipboard_with(|c| c.png_error = Some(paste::PngError::TooLargeToConvert));
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        assert_eq!(
+            notices(&mut h.app),
+            [(
+                "Image is too large to paste".to_owned(),
+                "The image is too large to convert for pasting. Save it as a file and drag the \
+                 file into the window instead."
+                    .to_owned()
+            )]
+        );
+        assert_eq!(fake.pasted(), Vec::<String>::new());
     }
 
     /// 有文字也有图（Numbers 复制单元格）：贴文字，图片根本不读。

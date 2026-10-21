@@ -8,8 +8,9 @@
 //! NSBitmapImageRep 标成只能在主线程用（它们的方法不要 `MainThreadMarker`），Apple 也没有这样
 //! 要求；下面的测试就是在测试框架的工作线程上跑的。现在的调用方都在主线程上。
 //!
-//! 图片超过 [`MAX_IMAGE_BYTES`] 时在这里就放弃，返回 [`PngError::TooLarge`]（上层提示用户）
-//! 并记一条 warn，不把几百 MB 拷进 Rust，也不去转换。
+//! 图片超过 [`MAX_IMAGE_BYTES`] 时在这里就放弃，返回 [`PngError::TooLarge`]，只有 TIFF、
+//! 太大不转时返回 [`PngError::TooLargeToConvert`]（上层提示用户），并记一条 warn，不把几百 MB
+//! 拷进 Rust，也不去转换。
 
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -133,7 +134,7 @@ fn read_png(pb: &NSPasteboard) -> Result<Option<Vec<u8>>, PngError> {
                 "clipboard TIFF is {} bytes, too large to convert",
                 data.length()
             );
-            return Err(too_large(data.length() as u64));
+            return Err(PngError::TooLargeToConvert);
         }
         let Some(rep) = NSBitmapImageRep::imageRepWithData(&data) else {
             return Ok(None);
@@ -141,7 +142,7 @@ fn read_png(pb: &NSPasteboard) -> Result<Option<Vec<u8>>, PngError> {
         let (wide, high) = (rep.pixelsWide(), rep.pixelsHigh());
         if too_many_pixels(wide, high) {
             warn!("clipboard TIFF is {wide}x{high} pixels, too large to convert");
-            return Err(too_large(raw_bytes(wide, high)));
+            return Err(PngError::TooLargeToConvert);
         }
         // SAFETY: 空的属性字典，类型和文档要求的一致。
         let Some(png) = (unsafe {
@@ -159,13 +160,6 @@ fn read_png(pb: &NSPasteboard) -> Result<Option<Vec<u8>>, PngError> {
 
 fn too_large(bytes: u64) -> PngError {
     PngError::TooLarge { bytes }
-}
-
-/// 未压缩的 RGBA 像素数据有多大。
-fn raw_bytes(wide: isize, high: isize) -> u64 {
-    (wide.max(0) as u64)
-        .saturating_mul(high.max(0) as u64)
-        .saturating_mul(4)
 }
 
 /// TIFF 转 PNG 之前按像素数估算，太大就不转。PNG 一般比 RGBA 原始数据小得多（截图常常小一个
