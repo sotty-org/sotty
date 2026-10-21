@@ -53,16 +53,16 @@ UI 文案用英文、sentence case，不用感叹号，不用 sparkles 图标。
 **做法**（`crates/kelp-settings-ui`，只有 kelp-app 依赖它，`kelp` 命令不链接 Swift）：
 
 - build.rs 用 `xcrun swiftc` 把 `swift/Settings.swift` 编成静态库放进 OUT_DIR。不是 macOS 时什么都不编。不用第三方 Swift 包，也不用 swift-bridge 这类生成绑定的 crate。
-  - 目标的最低系统取 `MACOSX_DEPLOYMENT_TARGET`，没设时用 14.0。
-  - 重编的条件：源码、`DEVELOPER_DIR`、`SDKROOT`、`MACOSX_DEPLOYMENT_TARGET`、swiftc 本身、SDK 的 `SDKSettings.json` 变了。
+  - 目标的最低系统取 `MACOSX_DEPLOYMENT_TARGET`，没设或低于 14.0 时用 14.0，低于时打一条 cargo warning。【实测】设成 12.0 时，原来跟着降会让 swiftc 报 `formStyle` 要 macOS 13，整个 kelp 编不过。
+  - 重编的条件：源码、`DEVELOPER_DIR`、`SDKROOT`、`MACOSX_DEPLOYMENT_TARGET`、swiftc 本身、SDK 的 `SDKSettings.json`、`/var/db/xcode_select_link`（`xcode-select -s` 换的就是它）变了。
   - swiftc 超过 10 分钟就杀掉，打印完整的命令。
   - 模块缓存放在 OUT_DIR 里，【实测】每个约 140 MB，debug 和 release 各一份。
-  - 测试用的入口（`kelp_settings_test_open_settings_file`）只编进非 release 构建（`-D KELP_TEST_HOOKS`，Rust 一侧是 cfg `kelp_settings_test_hooks`）。
+  - 测试用的入口（`kelp_settings_test_open_settings_file`）只编进非 release 构建（`-D KELP_TEST_HOOKS`，Rust 一侧是 cfg `kelp_settings_test_hooks`）。所以 `cargo test --release -p kelp-settings-ui` 显示 0 个测试，这是设计如此，不代表测过；要用默认的 debug 构建跑。
 - 别的窗口在前面时：菜单项的 target 是 app 自己，不拦的话 ⌘W 会关掉终端的 tab。key window 不是终端窗口（或终端窗口上的 sheet）时，⌘W 关在前面的窗口；作用在终端上的命令变灰、不执行；Settings、Reload configuration、Quit 照常。规则在 kelp-app 的 `commands::elsewhere`，判断 key window 用 `kelp_platform::key_window_is_elsewhere`。
 - 桥接：Rust→Swift 是 `kelp_settings_open(json, callback, show)`（`@_cdecl`）；Swift→Rust 是一个 C 函数指针，参数是 JSON。字符串都由调用方拥有，只在那一次调用里有效，对方自己拷一份，谁也不释放对方的内存。回调在主线程上，Rust 一侧经 EventLoopProxy 发 `UserEvent::SettingsEvent` 回到 App。
 - 窗口：在 winit 的 NSApplication 里，用 `NSHostingController` 把 SwiftUI 的 `Form`（一个 Toggle、一个 "Open settings file" 按钮）放进 NSWindow，接在 ⌘, 上。按钮保留了原来 ⌘, 打开配置文件的功能。
 
-**验证结果**（dev/kelp-swift-spike，9c37bebb）：
+**验证结果**（dev/kelp-swift-spike，9c37bebb，rebase 后是 41dbd28b）：
 
 - 【实测】`cargo build`、`cargo test --workspace --all-features`（66 组全部通过）、两种 clippy `-D warnings`、`cargo deny check licenses` 都通过。
 - 【实测】kelp-f6 的 run_checks.sh（orchestrator 放在自己 scratchpad 里的脚本，不在仓库里；在导出的副本上跑，共享 target，CARGO_INCREMENTAL=0）：fmt 通过，clippy 没有输出，874 个测试全部通过，licenses ok。`scripts/package-macos.sh` 打包成功，`codesign --verify --strict --deep` 通过；包里的 `kelp` 命令行没有任何 Swift 引用。
@@ -76,7 +76,7 @@ UI 文案用英文、sentence case，不用感叹号，不用 sparkles 图标。
   - 增量：只改 Swift 源码时 1.3–1.6 s（重编 Swift、重新链接 kelp-app）；改 app.rs 时 0.9–1.1 s，和 main 的 0.7–1.2 s 一样（Rust 改动不会触发 swiftc）。
 - **体积**【实测】：release 的 kelp-app 从 9,199,488 字节变成 9,287,440 字节，多 87,952 字节（约 86 KB）。
 - **第一次打开**【实测，release，测试进程里，建窗口不显示】：5 次中，建窗口 71–110 ms，加上排版 82–119 ms；进程内存（phys_footprint）多 11.7–12.1 MB；再打开（复用窗口）0.4–0.8 ms。【推断】测试进程里 AppKit 也是冷的，真正的 app 里 AppKit 已经起来了，应该会快一些，这个没量。第一次打开会让主线程停 100 ms 左右，只发生一次。【推断】可以接受，没有在真实 app 里量过用户的感受；如果要更快，可以在空闲时预先建好窗口。
-- 【待验证，交给用户手动跑】见 dev/kelp-swift-spike 的提交说明和给 orchestrator 的消息：⌘, 打开窗口；再按一次 ⌘, 时把窗口带到前面、不新建；Toggle 能切换；按 "Open settings file" 会在编辑器里打开配置文件；深色模式下的外观；关掉窗口后再按 ⌘, 能重新打开。另加（78424274 之后）：设置窗口在前面时，⌘W 关掉设置窗口、终端的 tab 还在；⌘T、⌘K、⌘+ 在菜单里是灰的、按了没反应；⌘, 和 ⌘Q 照常。
+- 【待验证，交给用户手动跑】见 dev/kelp-swift-spike 的提交说明和给 orchestrator 的消息：⌘, 打开窗口；再按一次 ⌘, 时把窗口带到前面、不新建；Toggle 能切换；按 "Open settings file" 会在编辑器里打开配置文件；深色模式下的外观；关掉窗口后再按 ⌘, 能重新打开。另加（a8dc7cb4 之后）：设置窗口在前面时，⌘W 关掉设置窗口、终端的 tab 还在；⌘T、⌘K、⌘+ 在菜单里是灰的、按了没反应；⌘, 和 ⌘Q 照常。
 
 【待定】iTerm2 的 `.itermcolors` 没有固定的存放位置，用户下载到哪里都有可能。我的建议是 Import 页给 iTerm2 放一个 "Choose file…" 按钮（NSOpenPanel），不去扫 `~/Downloads`。iTerm2 自己的配置（`com.googlecode.iterm2.plist` 里的配色和字体）是另一种格式，这一版不做。
 
