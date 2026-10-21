@@ -189,7 +189,7 @@ pub enum ApplyError {
   - Rust → Swift：整页状态的 JSON，打开时交给 `kelp_settings_open`，之后每处理完一个事件调 `kelp_settings_update`；
   - Swift → Rust：`{"action":"select","index":n}`、`{"action":"choose_file","path":…}`、`{"action":"import"}`、`{"action":"open_settings_file"}`，经回调交给 `ImportPage::handle`；
   - `ImportPage` 由回调持有，在回调里同步处理并更新界面。只有 "Open settings file" 经 `UserEvent::SettingsEvent` 回到 App，照旧写模板、用编辑器打开。
-- **主线程上的耗时**【实测，debug 构建，机器负载约 15，用 kelp-import 的 Ghostty fixture 和完整模板】：打开时探测加预览加编 JSON 1.1–2.9 ms；点 Import（写入、重新预览、编 JSON）一次 33 ms。【推断】大头是写临时文件后的 `sync_all`（macOS 上是 F_FULLFSYNC），rename 之前要它保证内容已经落盘。只在点 Import 时发生一次；要更快，可以把 `apply` 挪到后台线程。
+- **主线程上的耗时**【实测，debug 构建，机器负载约 15，用 kelp-import 的 Ghostty fixture 和完整模板】：打开时探测加预览加编 JSON 1.1–2.9 ms；点 Import（写入、重新预览、编 JSON）一次 33 ms。当时每个文件写完调 `sync_all`（macOS 上是 F_FULLFSYNC），一次 apply 写 4 个文件，sync 约占 13.5 ms。现在改成 `F_BARRIERFSYNC`（只保证在 rename 之前落盘，不保证持久，理由见 `kelp-import` 的 `write::fill`）。【实测】同样条件下连跑 20 轮 apply，两次对比：F_FULLFSYNC 中位数 16.2 / 15.2 ms（12.2–22.4），barrier 2.8 / 3.1 ms（2.2–4.0）；冷的第一轮两种都在 8–37 ms 之间。所以不挪后台线程。
 - **测试**：
   - `settings.rs` 的单元测试（临时家目录，不读真实配置）：第一个找到的来源被预览；导入后状态行指向备份，备份是原文件，重做的预览没有改动、再点不再写；新建配置；预览后配置被改过时不写、预览按新文件重做、换来源时清掉结果行；语法错误挡住导入；选 `.itermcolors`（能导入主题、能再选回来）和坏掉的 `.itermcolors`；不适用的事件忽略；没有配置目录。
   - **两边对 JSON 的理解一致**：`settings.rs` 的 `fixture` 测试把导入前后两份真实的状态写成 `kelp-settings-ui/tests/fixtures/import-views.json`（临时目录和备份时间换成固定写法），和仓库里的逐字比较；改了字段时用 `KELP_UPDATE_FIXTURES=1` 重新生成。`tests/macos_settings.rs` 把这份 JSON 交给 Swift，再让 Swift 把解码出来的状态编回 JSON，和原文比较（去掉 null）。

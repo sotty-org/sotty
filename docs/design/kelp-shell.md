@@ -733,7 +733,7 @@ kelp import itermcolors PATH [--write]
 
 **冲突：不覆盖任何已有文件，检查和写入之间不留空档**（复查意见）
 - `config.imported.toml` 和主题文件用 `OpenOptions::create_new`（`O_CREAT | O_EXCL`）打开。返回 `AlreadyExists` 时，已有文件和这次生成的逐字节相同就直接引用它；不同就换名（`-2`、`-3`……，最多到 `-99`）再试。不先用 `exists()` 判断。
-- 直接写 `config.toml`（文件不存在时）：先在同一目录写临时文件（`create_new`，写完 `sync_all`），再 `renamex_np(tmp, config, RENAME_EXCL)`，目标已存在时失败、不覆盖。【事实】`man 2 renamex_np`：`RENAME_EXCL` 要文件系统支持，不支持时返回错误，这时退回 `link(tmp, config)` 再删临时文件，`link` 在目标已存在时同样失败。这样热重载也不会读到写了一半的文件。
+- 直接写 `config.toml`（文件不存在时）：先在同一目录写临时文件（`create_new`，写完 `F_BARRIERFSYNC`，fcntl 出错时退回 `sync_all`），再 `renamex_np(tmp, config, RENAME_EXCL)`，目标已存在时失败、不覆盖。【事实】`man 2 renamex_np`：`RENAME_EXCL` 要文件系统支持，不支持时返回错误，这时退回 `link(tmp, config)` 再删临时文件，`link` 在目标已存在时同样失败。这样热重载也不会读到写了一半的文件。
 - 主题文件换了名字时，生成的配置按新名字引用，报告里写明。预览时按同样的规则只读地算出名字。
 - 写到一半失败：已经写好的文件不删，报告列出哪些写成了、哪些失败了，退出码 1。
 
