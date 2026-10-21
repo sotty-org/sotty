@@ -134,7 +134,7 @@ impl fmt::Debug for Answer {
 }
 
 /// 确认框的样子。取消由 Esc 触发；没有输入框时回车不确认。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DialogSpec {
     pub title: String,
     pub body: String,
@@ -142,6 +142,23 @@ pub struct DialogSpec {
     pub cancel_label: String,
     /// 有输入框时的预填文字（全选）。
     pub text: Option<String>,
+}
+
+/// 正文里可能有链接全文（打开链接的确认），输入框预填的是标题：和 [`Pending`] 一样只给字节数。
+/// [`SheetSpec`]、[`Effect`] 的 Debug 经过这里，也不会带出原文。
+impl fmt::Debug for DialogSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DialogSpec")
+            .field("title", &self.title)
+            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .field("confirm_label", &self.confirm_label)
+            .field("cancel_label", &self.cancel_label)
+            .field(
+                "text",
+                &self.text.as_ref().map(|t| format!("<{} bytes>", t.len())),
+            )
+            .finish()
+    }
 }
 
 /// 只是告知的提示的种类，同一种合并（见模块文档）。
@@ -681,6 +698,30 @@ mod tests {
         assert!(!rename.contains("secret"), "{rename}");
         let typed = format!("{:?}", Answer::Text("acme deal".to_owned()));
         assert_eq!(typed, "Text(<9 bytes>)");
+        // 交给前端的效果里也一样：正文有链接全文，输入框预填标题。
+        let effect = Effect::Show {
+            id: 1,
+            sheet: SheetSpec::Dialog(DialogSpec {
+                text: Some("me@secret-host".to_owned()),
+                ..spec("Open this link?")
+            }),
+        };
+        let mut with_body = effect.clone();
+        if let Effect::Show {
+            sheet: SheetSpec::Dialog(d),
+            ..
+        } = &mut with_body
+        {
+            d.body = "https://x.example/?token=abc123".to_owned();
+        }
+        for e in [effect, with_body] {
+            let shown = format!("{e:?}");
+            assert!(
+                !shown.contains("secret") && !shown.contains("abc123"),
+                "{shown}"
+            );
+            assert!(shown.contains("Open this link?"), "{shown}");
+        }
     }
 
     /// 收起旧确认以后，Rust 自己回报一次（前端在 Dismiss 之后当场投递）；完成回调要是也来了，

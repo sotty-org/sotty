@@ -17,7 +17,7 @@
 - **C ABI**（§3）。
   - 句柄以"窗口"为粒度（一个窗口对应一个 NSView 和一个 wgpu surface），pane 和 tab 由 Rust 管。
   - 所有 `kelp_*` 调用都在主线程，唯一例外是 `wakeup` 回调，可以从任意线程发出。
-  - Rust 调 Swift 分两类：同步查询和通知（回调里禁止调回 `kelp_*`），以及会转 run loop 或等用户操作的排队效果（提示框、弹出菜单、退出），后者在借用释放后派发（§3.3）。
+  - Rust 调 Swift 只有两种：通知一律是效果，排进队列，在借用释放后由前端派发，派发时可以调回 `kelp_*`；带返回值的走同步查询（剪贴板读），查询里禁止调回 `kelp_*`（§3.3）。
   - 提示框全部改成异步，不再用 `runModal`。
   - 头文件手写，配上布局断言测试，不用 cbindgen。
 - **构建**（§4）。
@@ -346,24 +346,26 @@ void          *kelp_window_userdata(kelp_window_t);
   - tick 和帧回调要注册在 common modes 里，这样菜单打开时、live resize 时、sheet 弹出时仍然能跑；
   - winit 的 observer 也注册在 common modes。
 
-### 3.3 Host 调用的两类，以及重入
+### 3.3 Host 调用：效果队列和同步查询，以及重入
 
-Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.6）分两类：
+Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.6）只有两种形式：
 
-- **同步调用**：查询（剪贴板读、是否在前台、等等）和不会转 run loop 的通知（`REQUEST_FRAME`、`SET_TITLE`、`SET_CURSOR_SHAPE`、`SET_IME_RECT`、`DOCK_BADGE` 等）。
-  - 在 Rust 调用栈里当场执行，可以带返回值；
-  - **回调里禁止调回 `kelp_*`**，写进头文件注释，debug 构建在 Rust 侧检测到重入就 panic；
-  - 剪贴板读也是同步查询，去掉原提案里 `CLIPBOARD_READ` 加 `kelp_clipboard_result` 的异步往返。
-- **排队效果**：只给会转 run loop 或要等用户操作的：`SHOW_DIALOG`、`POPUP_MENU`、`REPLY_TERMINATE`（以及以后同类的）。
-  - Rust 在借用期间只把它们放进队列；
-  - 每个 `kelp_*` 调用释放借用之后再派发，这时 Swift 可以同步调回 `kelp_*`。
+- **效果**：所有通知都是效果，包括 `REQUEST_FRAME`、`SET_TITLE`、`SET_CURSOR_SHAPE`、`SET_IME_RECT`、`DOCK_BADGE` 这类不会转 run loop 的，以及 `SHOW_DIALOG`、`POPUP_MENU`、`REPLY_TERMINATE` 这类会转 run loop 或要等用户操作的。
+  - Session 在借用期间只把它们推进队列（appcore 的 `host::EffectQueue`）；
+  - 每个 `kelp_*` 调用释放借用之后，由前端派发，这时 Swift 可以同步调回 `kelp_*`。
+- **同步调用**：只放两类。一是带返回值、必须当场回答的查询（剪贴板读）；二是 Session 之后还会读回来的外部状态的写入（剪贴板写，见 (e)）。
+  - 在 Session 被借用期间调用，**前端在里面不能调回 `kelp_*`**，也不能转 run loop，写进头文件注释，kelp-ffi 在 debug 构建里检测到就 panic；
+  - 剪贴板读是同步查询，没有 `CLIPBOARD_READ` 加 `kelp_clipboard_result` 的异步往返。
 
-**效果队列的重入规则**：
+**效果队列的规则**（第 0 阶段第 7 步，winit 前端也走同一套）：
 
-- 派发前先把队列**整体取走**，再逐个派发。
-- 派发某个效果时 Swift 调回 `kelp_*`（嵌套调用），嵌套调用产生的效果在**内层返回前**派发完。
-- 外层取走的剩余效果在内层返回后继续按原顺序派发。所以整体顺序是：外层前面的效果、内层产生的效果、外层剩余的效果。
-- 派发效果和执行 Host 查询时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。
+- (a) 派发一直取到队列为空。派发某个效果时前端调回 `kelp_*`，新产生的效果**追加到队尾**，由这一次派发接着取完，不嵌套派发。整体顺序就是产生的顺序。嵌套调用派发是前端的错：debug 构建断言（`nested effect dispatch`），release 构建直接返回，效果留给外层取。
+- (b) 效果的缓冲区两块交换着用，稳态下不分配内存（和 `MainQueue` 一样）。
+- (c) 同步调用见上：在借用期间调用，前端不能回调。
+- (d) 按键写 PTY 不是效果，留在 Session 内部，按键的热路径不经过队列。
+- (e) 为什么不需要同步通知：Session 要的窗口几何（尺寸、缩放、标题栏度量）和全屏状态由前端推送进来，不用在借用期间去问；输入法的 `firstRectForCharacterRange` 由 Swift 用最近一次 `SET_IME_RECT` 缓存的值回答，不回调 Rust。所以通知晚到"这次调用返回之后"没有可见的差别，统一排队即可。
+  - 例外，原则是"**Session 自己之后还会读回来的外部状态，写入必须同步**"：现在只有剪贴板写（复制选区、OSC 52、右键 Copy link），是 Host 的同步方法 `clipboard_write`，不是效果。排进队列的话，同一批消息里先 ⌘C（或程序发 OSC 52）再 ⌘V，粘贴读到的是复制之前的内容（afb 复查 7.2 时发现）。剪贴板写不转 run loop、不回调 Session，符合 (c)。
+- 派发效果和执行同步调用时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。【待实现，kelp-ffi】
 
 **异步 confirm**（第 0 阶段就改，winit 前端也走同一套）：
 
@@ -473,7 +475,7 @@ typedef struct {
 
 typedef struct {
     void (*wakeup)(void *app_ud);                                              // 任意线程
-    // 主线程。同步通知和排队效果都走它（§3.3），返回是否处理。同步通知里禁止调回 kelp_*
+    // 主线程。所有效果都走它，在借用释放后派发（§3.3），返回是否处理。可以调回 kelp_*
     bool (*effect)(void *app_ud, void *win_ud, const kelp_effect_s *effect);
     // 主线程，同步查询，回调里禁止调回 kelp_*。剪贴板先看类型、再只读选中的一种（见下）
     kelp_clipboard_snapshot_s (*clipboard_snapshot)(void *app_ud);             // 只看类型，不读数据
@@ -506,12 +508,12 @@ typedef struct {
 | 输入和指针 | `SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP` | | |
 | 提示框（排队） | `SHOW_DIALOG` | id、类型（confirm、notice、text_input）、文案、按钮（JSON） | 当作取消 |
 | 菜单 | `POPUP_MENU`（排队；id、位置、项）、`MENU_STATE_CHANGED`（Swift 下次 validate 时重新查询） | JSON | — |
-| 剪贴板 | `CLIPBOARD_WRITE`（文字）；读走同步查询 `clipboard_snapshot` 和三个 `clipboard_read_*` | | 读失败当空 |
+| 剪贴板 | 写走同步调用 `clipboard_write`（不是效果，§3.3 (e)）；读走同步查询 `clipboard_snapshot` 和三个 `clipboard_read_*` | | 读失败当空 |
 | 外部 | `OPEN_URL`、`REVEAL_FILE`、`OPEN_TEXT_EDITOR` | 路径或 URL | Rust 自己 spawn `open` |
 | Dock 和通知 | `DOCK_BADGE`、`REQUEST_ATTENTION`、`BELL`、`NOTIFY`（预留） | | |
 | 退出 | `QUIT`（Rust 要求退出）、`REPLY_TERMINATE{ok}`（排队，回复 `applicationShouldTerminate`） | | |
 
-除了标"排队"的几项，其余效果都是同步通知。
+所有效果都排队（§3.3）；表里标"排队"的几项是原来就排队的，第 7 步起其余的也一样。
 
 Swift 调进 Rust 的其他入口：
 
@@ -746,6 +748,7 @@ scripts/macos-dev.sh [debug|release] [--run]
     - 网格里 ⌘点击一个 `ssh://` 之类要先问的链接：弹 "Open this link?" sheet，Cancel 不打开；
     - 粘贴多行文字的 sheet 开着时，用菜单 Window 切到第 2 个 tab（或 ⌘2）：sheet 收起，没粘到任何 tab 里；
     - 任何确认 sheet 开着时（比如 ⌘W 的），按 ⌘V、点菜单 Edit → Paste：都不起作用，sheet 不变，终端里没有粘进东西；改名 sheet 的输入框里按 ⌘V 照样粘进输入框；
+    - 窗口最小化到 Dock 时触发确认替换（比如 `sleep` 在跑时按 ⌘W，sheet 出来前马上 ⌘M 最小化，再在 Dock 上右键 Quit；或者最小化后经 Window 菜单发 ⌘W 再 ⌘Q），然后还原窗口：只应该看到新的确认。【推断】（afb）旧 alert 还没挂上时，Rust 自己投的取消会让新确认先挂上，旧的随后才出现；点旧的不会执行，只是看着奇怪。实机真这样再改；
     - 配置文件里写一个不认识的键，保存三次（每次换个不同的错误）：最多先显示一个提示，收起后只再显示一个最新的，不会排出一串。【未验证】`Sheet::dismiss` 用 `endSheet:returnCode:` 收起 NSAlert 的 sheet 时完成回调照常调用（上面几条会看出来：收起后下一个 sheet 能出来）。
 - 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；第 7 步补 Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）。
 - kelp-platform 依赖 kelp-appcore（第 3 步）：菜单 spec 类型（`kelp_appcore::spec`）挪进 appcore 以后，kelp-platform 经这条依赖拿到，并照旧从自己的根导出。代价是单独编 kelp-platform 时要带上 appcore 的整棵依赖树（wgpu 等）。第 6 阶段 kelp-platform 的 AppKit 部分删掉时，这条依赖一起去掉。`tests/deps.rs` 把 kelp-platform 列为禁用包，appcore 不能反过来依赖它。
@@ -881,7 +884,7 @@ scripts/macos-dev.sh [debug|release] [--run]
     - kelp-platform 调用逐个列出去向，"拉取"改成推送或同步查询，ABI 补 `kelp_app_set_active`（§2.3、§3.4）；
     - `ViewText` 进 appcore，ABI 补可见文本、选区和第 2 阶段要的文本查询（§2.3、§3.4）；
     - `ime_step` 进 appcore 的 `ImeInput`，`ime_suppressed` 留在 winit 前端（§2.3）；
-    - Host 分同步调用和排队效果两类，去掉剪贴板读的异步往返（§3.3、§3.6）；
+    - Host 分同步调用和排队效果两类，去掉剪贴板读的异步往返（§3.3、§3.6；第 7 步起通知全部排队，只留同步查询）；
     - 效果队列的重入顺序和"不持内核锁"的规则（§3.3）；
     - 异步 confirm 的替换、去重和重新校验规则，winit 前端改用 sheet 是预期变化（§3.3）；
     - 中立输入类型放 appcore，不进 kelp-core（§3.4）；

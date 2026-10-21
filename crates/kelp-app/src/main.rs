@@ -1,4 +1,6 @@
 mod app;
+#[cfg(all(feature = "keylat", target_os = "macos"))]
+mod keylat;
 mod keymap;
 mod mouse_input;
 mod settings;
@@ -26,6 +28,13 @@ fn main() -> anyhow::Result<()> {
         // 菜单栏由 kelp-platform 从命令表生成，不要 winit 自带的那个。
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
+        #[cfg(feature = "keylat")]
+        {
+            keylat::check_env();
+            // 不抢焦点：不激活、不出现在 Dock 里。
+            builder.with_activation_policy(winit::platform::macos::ActivationPolicy::Prohibited);
+            builder.with_activate_ignoring_other_apps(false);
+        }
     }
     let event_loop = builder.build()?;
     // 配置有问题时不退出：用默认值启动，问题记日志，窗口出来后再用原生提示告诉用户。
@@ -41,7 +50,12 @@ fn main() -> anyhow::Result<()> {
         log::warn!("config: {}", log_line(problem));
     }
     let waker = app::ProxyWaker(std::sync::Mutex::new(event_loop.create_proxy()));
-    let mut app = app::App::new(std::sync::Arc::new(waker), core_factory(), loaded);
+    let mut app = app::App::new(
+        std::sync::Arc::new(waker),
+        Box::new(app::WinitHost::default()),
+        core_factory(),
+        loaded,
+    );
     event_loop.run_app(&mut app)?;
     Ok(())
 }

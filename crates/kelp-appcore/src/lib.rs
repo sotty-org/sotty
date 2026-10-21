@@ -20,6 +20,8 @@ pub mod dialog;
 pub mod fake_core;
 pub mod frame;
 pub mod gpu_loss;
+pub mod host;
+pub mod input;
 pub mod ipc;
 pub mod main_queue;
 pub mod mouse;

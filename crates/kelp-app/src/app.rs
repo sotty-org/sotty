@@ -3,28 +3,29 @@
 //! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 appcore 的 [`MainQueue`] 把唤醒和内核事件送回来。
 //! 渲染器还没接入，`RedrawRequested` 里只刷新快照。
 
+use std::cell::Cell;
 #[cfg(target_os = "macos")]
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitStatus;
-#[cfg(target_os = "macos")]
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use kelp_appcore::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
 #[cfg(target_os = "macos")]
-use kelp_appcore::dialog::{Effect, SheetSpec, Sheets};
+use kelp_appcore::dialog::{self, SheetSpec, Sheets};
+use kelp_appcore::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
+use kelp_appcore::host::{CursorShape, Effect, EffectQueue, Host};
+use kelp_appcore::input::{HeldKeys, KeyInput, closes_exited_tab};
 use kelp_appcore::main_queue::{MainQueue, MainSender, Waker};
-use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, TermEvent, ViewportScroll};
+use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, KeyState, TermEvent, ViewportScroll};
 use kelp_term::io::PtyListener;
 use log::{debug, error, info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, Modifiers, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 #[cfg(target_os = "macos")]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
@@ -109,7 +110,7 @@ fn paste_applies(tab: TabId, answer: &Answer, active: Option<TabId>) -> bool {
 }
 
 /// 没有输入框的确认框。
-fn dialog(title: &str, body: String, confirm_label: &str) -> DialogSpec {
+fn confirm_spec(title: &str, body: String, confirm_label: &str) -> DialogSpec {
     DialogSpec {
         title: title.to_owned(),
         body,
@@ -246,28 +247,24 @@ struct WindowState {
 
 #[cfg(target_os = "macos")]
 impl WindowState {
-    fn notice(&mut self, main_tx: &MainSender<UserEvent>, spec: NoticeSpec) {
-        let effects = self.sheets.notice(spec);
-        self.sheet_effects(main_tx, effects);
-    }
-
-    /// 执行 [`Sheets`] 交出来的事。sheet 收起时的回调只经 `main_tx` 投递，不同步调回来。
-    fn sheet_effects(&mut self, main_tx: &MainSender<UserEvent>, effects: Vec<Effect>) {
-        for effect in effects {
+    /// 执行 [`Sheets`] 交出来的一件事（经 [`Effect::Sheet`] 派发）。sheet 收起时的回调只经
+    /// `main_tx` 投递，不同步调回来。
+    fn sheet_effect(&mut self, main_tx: &MainSender<UserEvent>, effect: dialog::Effect) {
+        {
             match effect {
-                Effect::Show { id, sheet } => self.show_sheet(main_tx, id, sheet),
-                Effect::Dismiss(id) => {
+                dialog::Effect::Show { id, sheet } => self.show_sheet(main_tx, id, sheet),
+                dialog::Effect::Dismiss(id) => {
                     if let Some((_, sheet)) = self.sheet.take_if(|(shown, _)| *shown == id) {
                         sheet.dismiss();
                     }
-                    // 不等完成回调：自己回报收起（[`Effect::Dismiss`] 的约定），回调万一不来
+                    // 不等完成回调：自己回报收起（[`dialog::Effect::Dismiss`] 的约定），回调万一不来
                     // 队列也不会卡住。回调来了就是重复的那条，id 已经过期，什么也不做。
                     main_tx.send(UserEvent::DialogResult {
                         id,
                         answer: Answer::Cancel,
                     });
                 }
-                Effect::Activate => kelp_platform::bring_to_front(),
+                dialog::Effect::Activate => kelp_platform::bring_to_front(),
             }
         }
     }
@@ -280,6 +277,18 @@ impl WindowState {
             _ => None,
         };
         let main_tx = main_tx.clone();
+        // keylat 量按键时窗口是隐藏的：挂 sheet 会把它带出来（缺字体之类的提示），只记日志，
+        // 当作已经收起。
+        let ns_view = if cfg!(feature = "keylat") {
+            let title = match &sheet {
+                SheetSpec::Dialog(d) => &d.title,
+                SheetSpec::Notice(n) => &n.title,
+            };
+            info!("keylat: not showing sheet {title:?}");
+            None
+        } else {
+            ns_view
+        };
         let Some(ns_view) = ns_view else {
             main_tx.send(match sheet {
                 SheetSpec::Dialog(_) => UserEvent::DialogResult {
@@ -334,12 +343,27 @@ impl WindowState {
     }
 }
 
+/// [`Sheets`] 交出来的事排进效果队列，由前端派发（[`WindowState::sheet_effect`]）。
+#[cfg(target_os = "macos")]
+fn push_sheet(queue: &mut EffectQueue, effects: Vec<dialog::Effect>) {
+    for effect in effects {
+        queue.push(Effect::Sheet(effect));
+    }
+}
+
 pub struct App {
     /// 后台线程和原生回调回到主线程的队列，`main_tx` 是它的投递端。
     main_queue: MainQueue<UserEvent>,
     main_tx: MainSender<UserEvent>,
     /// `user_event` 取消息用的缓冲区，和队列交换着用，稳态下不分配。
     main_batch: Vec<UserEvent>,
+    /// 发给前端的效果，每个 winit 回调结束时派发（[`App::flush`]）。
+    effects: EffectQueue,
+    /// 要画一帧（[`App::redraw`]）。不排进队列：一轮里可能请求很多次，派发时合成一次
+    /// [`Effect::RequestFrame`]。
+    frame_wanted: Cell<bool>,
+    /// 同步调用（剪贴板读写）。winit 前端是 [`WinitHost`]，测试换成假的。
+    host: Box<dyn Host>,
     /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
     config: Config,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
@@ -375,7 +399,6 @@ pub struct App {
     tab_drag: Option<(TabDrag, TabId)>,
     /// 刚取消了一次组字，正在丢弃它残留的 IME 事件（见 `cancel_composition`）。
     ime_suppressed: bool,
-    clipboard: Option<arboard::Clipboard>,
     clipboard_policy: ClipboardPolicy,
     /// 后台的 agent 进程探测；起不来时为 None，只靠 hook 和 OSC 7501。
     prober: Option<probe::Prober>,
@@ -461,6 +484,7 @@ impl App {
     /// `core_factory` 为 `None` 时只开窗口和 tab，不启动 shell（还没有可用的内核后端）。
     pub fn new(
         waker: Arc<dyn Waker>,
+        host: Box<dyn Host>,
         core_factory: Option<CoreFactory>,
         loaded: config::Loaded,
     ) -> Self {
@@ -469,6 +493,9 @@ impl App {
             main_tx: main_queue.sender(),
             main_queue,
             main_batch: Vec::new(),
+            effects: EffectQueue::default(),
+            frame_wanted: Cell::new(false),
+            host,
             core_factory,
             font_size: loaded.config.font.size,
             blink: crate::blink::Blink::new(loaded.config.cursor.blink, Instant::now()),
@@ -490,7 +517,6 @@ impl App {
             context_target: None,
             tab_drag: None,
             ime_suppressed: false,
-            clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
             view_text: Rc::default(),
@@ -611,6 +637,8 @@ impl App {
         set_window_background(&window, renderer.theme());
         // 先显示再读标题栏几何：显示前读到的可能还是旧的（之后有变化由
         // `relayout_if_changed` 兜底）。
+        // keylat 量按键延迟时窗口不显示，免得抢焦点（src/keylat.rs）。
+        #[cfg(not(all(feature = "keylat", target_os = "macos")))]
         window.set_visible(true);
         let chrome_input = chrome_input(&window, &renderer, &self.config.window);
         let chrome = chrome::layout(&chrome_input);
@@ -682,20 +710,15 @@ impl App {
         true
     }
 
-    fn open_tab(&mut self, event_loop: &ActiveEventLoop) {
-        self.open_tab_in(event_loop, None, None);
+    fn open_tab(&mut self) {
+        self.open_tab_in(None, None);
     }
 
     /// 打开新 tab：`after` 给了就插在它右边（Duplicate tab、tab 右键的 New tab），否则插在
     /// 活动 tab 右边。`cwd` 是新 shell 的工作目录；没给就按 [`new_tab_cwd`] 从 `after`（没有
     /// 就是活动 tab）取，第一个 tab 用主目录。总是显式给 shell 一个目录：从 Finder 启动时
     /// Kelp 自己的工作目录是 /，不能继承。
-    fn open_tab_in(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        after: Option<TabId>,
-        cwd: Option<std::path::PathBuf>,
-    ) {
+    fn open_tab_in(&mut self, after: Option<TabId>, cwd: Option<std::path::PathBuf>) {
         let previous = self.tabs.active();
         let (id, source) = place_new_tab(&mut self.tabs, after);
         let cwd = cwd.or_else(|| {
@@ -757,7 +780,7 @@ impl App {
                     warn!("failed to start shell: {err}");
                     self.tabs.close(id);
                     if self.tabs.is_empty() {
-                        event_loop.exit();
+                        self.effects.push(Effect::Quit);
                     }
                     return;
                 }
@@ -789,36 +812,30 @@ impl App {
 
     /// Close other tabs / Close tabs to the right（below）：要关的 tab 里有任务在跑时合成
     /// 一次确认（不逐个问），确认了再逐个关。`ids` 来自 TabList::others / after。
-    fn close_tabs(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        ids: Vec<TabId>,
-        kind: crate::closing::CloseMany,
-    ) {
+    fn close_tabs(&mut self, ids: Vec<TabId>, kind: crate::closing::CloseMany) {
         let busy = ids
             .iter()
             .filter(|id| self.panes.get(id).is_some_and(Pane::is_running))
             .count();
         match crate::closing::close_many_prompt(kind, busy) {
             Some((title, body)) => self.ask(
-                event_loop,
                 Pending::CloseTabs { ids, kind },
-                dialog(title, body, "Close"),
+                confirm_spec(title, body, "Close"),
             ),
-            None => self.close_existing(event_loop, ids),
+            None => self.close_existing(ids),
         }
     }
 
     /// 逐个关，已经不在的跳过（确认期间可能自己退出关掉了）。
-    fn close_existing(&mut self, event_loop: &ActiveEventLoop, ids: Vec<TabId>) {
+    fn close_existing(&mut self, ids: Vec<TabId>) {
         for id in ids {
             if self.tabs.iter().any(|t| t == id) {
-                self.close_tab(event_loop, id);
+                self.close_tab(id);
             }
         }
     }
 
-    fn close_tab(&mut self, event_loop: &ActiveEventLoop, id: TabId) {
+    fn close_tab(&mut self, id: TabId) {
         // Cmd+W 关掉正在组字的 tab：之后走的是 tab_switched(None)，那里不会再取消它。
         self.cancel_composition(id);
         let previous = self.tabs.active();
@@ -830,7 +847,7 @@ impl App {
         #[cfg(target_os = "macos")]
         if let Some(w) = &mut self.window {
             let (dropped, effects) = w.sheets.tab_closed(id);
-            w.sheet_effects(&self.main_tx, effects);
+            push_sheet(&mut self.effects, effects);
             if let Some(pending) = dropped {
                 debug!("dropped {pending:?} with its tab");
             }
@@ -843,7 +860,7 @@ impl App {
         info!("closed {id:?}, {} tabs", self.tabs.len());
         // 关掉最后一个 tab 就关窗口；v1 只有一个窗口，所以直接退出。
         if self.tabs.is_empty() {
-            event_loop.exit();
+            self.effects.push(Effect::Quit);
         } else if previous != Some(id) {
             self.redraw();
         } else {
@@ -866,7 +883,7 @@ impl App {
             #[cfg(target_os = "macos")]
             if let Some(w) = &mut self.window {
                 let (_, effects) = w.sheets.withdraw(|p| matches!(p, Pending::Paste { .. }));
-                w.sheet_effects(&self.main_tx, effects);
+                push_sheet(&mut self.effects, effects);
             }
             let focused = self.window.as_ref().is_some_and(|w| w.focused);
             if let Some(pane) = previous.and_then(|id| self.panes.get(&id)) {
@@ -1069,7 +1086,8 @@ impl App {
             return;
         }
         let palette = theme.palette();
-        set_window_background(&w.window, &theme);
+        self.effects
+            .push(Effect::SetBackground(background_rgb(&theme)));
         w.renderer.set_theme(theme);
         w.tab_bar = None;
         w.status = None;
@@ -1118,17 +1136,9 @@ impl App {
         }
         pane.view.set_preedit(None);
         pane.composing = false;
-        let Some(w) = &self.window else { return };
-        self.ime_suppressed = true;
-        #[cfg(target_os = "macos")]
-        if let Ok(handle) = w.window.window_handle()
-            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-        {
-            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-            unsafe { kelp_platform::discard_marked_text(handle.ns_view) };
+        if self.window.is_some() {
+            self.effects.push(Effect::ImeCancel);
         }
-        w.window.set_ime_allowed(false);
-        w.window.set_ime_allowed(true);
     }
 
     /// 终端窗口的 NSView。只用来比较指针（[`kelp_platform::key_window_is_elsewhere`]）。
@@ -1145,22 +1155,25 @@ impl App {
         self.tabs.active().and_then(|id| self.panes.get(&id))
     }
 
-    fn update_title(&self) {
-        let Some(w) = &self.window else { return };
+    fn update_title(&mut self) {
+        if self.window.is_none() {
+            return;
+        }
         let title = self
             .active_pane()
-            .map_or("Kelp", |pane| pane.title.as_str());
-        w.window.set_title(title);
+            .map_or("Kelp", |pane| pane.title.as_str())
+            .to_owned();
+        self.effects.push(Effect::SetTitle(title));
     }
 
-    fn perform(&mut self, event_loop: &ActiveEventLoop, action: Action) {
+    fn perform(&mut self, action: Action) {
         debug!("command {}", commands::id(action));
         let previous = self.tabs.active();
         match action {
-            Action::NewTab => self.open_tab(event_loop),
+            Action::NewTab => self.open_tab(),
             Action::CloseTab => {
                 if let Some(id) = previous {
-                    self.close_tab_asking(event_loop, id);
+                    self.close_tab_asking(id);
                 }
             }
             Action::SelectTab(idx) => {
@@ -1179,7 +1192,7 @@ impl App {
                 self.tabs.cycle(-1);
                 self.tab_switched(previous);
             }
-            Action::Quit => self.quit_asking(event_loop, false),
+            Action::Quit => self.quit_asking(false),
             Action::Copy => self.copy_selection(),
             Action::Paste => {
                 // 菜单先于输入法拿到 Cmd+V。不先丢掉组字的话，粘贴的内容会插在组字前面
@@ -1187,7 +1200,7 @@ impl App {
                 if let Some(id) = previous {
                     self.cancel_composition(id);
                 }
-                self.paste(event_loop);
+                self.paste();
             }
             Action::SelectAll => {
                 if let Some(pane) = previous.and_then(|id| self.panes.get_mut(&id)) {
@@ -1210,22 +1223,15 @@ impl App {
             Action::DecreaseFontSize => self.set_font_size(self.font_size - FONT_SIZE_STEP),
             Action::ResetFontSize => self.set_font_size(self.config.font.size),
             Action::ReloadConfiguration => self.reload_config(true),
-            Action::OpenSettings => self.open_settings_window(),
-            Action::ToggleFullScreen => {
-                if let Some(w) = &self.window {
-                    let next = match w.window.fullscreen() {
-                        Some(_) => None,
-                        None => Some(Fullscreen::Borderless(None)),
-                    };
-                    w.window.set_fullscreen(next);
-                }
-            }
+            Action::OpenSettings => self.effects.push(Effect::OpenSettingsWindow),
+            Action::ToggleFullScreen => self.effects.push(Effect::ToggleFullscreen),
         }
     }
 
     /// Settings…（⌘,）：打开设置窗口（kelp-settings-ui，SwiftUI）。Import 页的状态和逻辑在
     /// [`crate::settings::ImportPage`]，由窗口的回调持有，每次打开都重新探测。只有 "Open settings file"
     /// 经 [`UserEvent::SettingsEvent`] 回到 [`Self::settings_event`]。不是 macOS 时直接打开配置文件。
+    /// 属于前端：派发 [`Effect::OpenSettingsWindow`] 时调。
     fn open_settings_window(&mut self) {
         let main_tx = self.main_tx.clone();
         let config_dir =
@@ -1271,18 +1277,17 @@ impl App {
             self.settings_failed("Neither XDG_CONFIG_HOME nor HOME is set.");
             return;
         };
-        let main_tx = self.main_tx.clone();
-        let result = config::create_template(&path).and_then(|created| {
-            if created {
-                info!("wrote a settings template to {}", path.display());
+        match config::create_template(&path) {
+            Ok(created) => {
+                if created {
+                    info!("wrote a settings template to {}", path.display());
+                }
+                self.effects.push(Effect::OpenTextEditor(path));
             }
-            open_in_text_editor(&path, move |reason| {
-                main_tx.send(UserEvent::SettingsFailed(reason));
-            })
-        });
-        if let Err(err) = result {
-            warn!("could not open {}: {err}", path.display());
-            self.settings_failed(&format!("{}: {err}", path.display()));
+            Err(err) => {
+                warn!("could not open {}: {err}", path.display());
+                self.settings_failed(&format!("{}: {err}", path.display()));
+            }
         }
     }
 
@@ -1593,14 +1598,14 @@ impl App {
             .collect();
         let label = badge_label(badge_count(&views));
         if label != self.dock_badge {
-            kelp_platform::set_dock_badge(label.as_deref());
+            self.effects.push(Effect::DockBadge(label.clone()));
             self.dock_badge = label;
         }
         if self
             .attention
             .update(&views, kelp_platform::app_is_active())
         {
-            kelp_platform::request_attention();
+            self.effects.push(Effect::RequestAttention);
         }
     }
 
@@ -1611,17 +1616,8 @@ impl App {
         }
     }
 
-    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
-        if self.clipboard.is_none() {
-            match arboard::Clipboard::new() {
-                Ok(clipboard) => self.clipboard = Some(clipboard),
-                Err(err) => warn!("clipboard unavailable: {err}"),
-            }
-        }
-        self.clipboard.as_mut()
-    }
-
-    /// 没有选区时什么都不做：macOS 上 Cmd+C 不发 ^C（§3.5）。
+    /// 没有选区时什么都不做：macOS 上 Cmd+C 不发 ^C（§3.5）。写剪贴板是同步的
+    /// （[`Host::clipboard_write`]）：同一批里紧跟着的 ⌘V 要读到这次复制的内容。
     fn copy_selection(&mut self) {
         let Some(text) = self
             .active_pane()
@@ -1629,16 +1625,12 @@ impl App {
         else {
             return;
         };
-        if let Some(clipboard) = self.clipboard()
-            && let Err(err) = clipboard.set_text(text)
-        {
-            warn!("copy failed: {err}");
-        }
+        self.host.clipboard_write(text);
     }
 
     /// 粘贴。程序没开 bracketed paste、内容又可能被当成命令执行时（见
     /// `kelp_core::paste_risk`），先挂一个确认 sheet，用户选了 Paste 才发出去。
-    fn paste(&mut self, event_loop: &ActiveEventLoop) {
+    fn paste(&mut self) {
         // 确认 sheet 挂着时菜单的 Paste 照样会来（sheet 是 key window，菜单不拦）：不接受，
         // 免得有风险的粘贴换掉正在问的确认（换掉系统的退出就等于答复不退），或者没风险的
         // 直接写进 sheet 后面的程序。改名输入框里的 ⌘V 走 text_editing_action，不经过这里。
@@ -1647,13 +1639,8 @@ impl App {
             debug!("a confirm is open, ignoring paste");
             return;
         }
-        let text = match self.clipboard().map(|c| c.get_text()) {
-            Some(Ok(text)) => text,
-            Some(Err(err)) => {
-                debug!("nothing to paste: {err}");
-                return;
-            }
-            None => return,
+        let Some(text) = self.host.clipboard_read() else {
+            return;
         };
         let Some(tab) = self.tabs.active() else {
             return;
@@ -1668,9 +1655,8 @@ impl App {
                 let (title, body) = paste_prompt(risk);
                 // 同一个 tab 已经在问了：sheet 挡着窗口，不再叠一个（dialog 忽略相同的请求）。
                 self.ask(
-                    event_loop,
                     Pending::Paste { tab, text },
-                    dialog(title, body.to_owned(), "Paste"),
+                    confirm_spec(title, body.to_owned(), "Paste"),
                 );
             }
         }
@@ -1740,29 +1726,20 @@ impl App {
             return;
         }
         let text = String::from_utf8_lossy(&data).into_owned();
-        if let Some(clipboard) = self.clipboard()
-            && let Err(err) = clipboard.set_text(text)
-        {
-            warn!("OSC 52 copy failed: {err}");
-        }
+        self.host.clipboard_write(text);
     }
 
-    fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
-        // 被取消的组字残留的事件都在取消时同步排进了队列，排在这次按键前面；到这里还没等到
-        // Disabled 的话也不再等，免得输入法从此失灵。
-        if event.state == ElementState::Pressed {
-            self.ime_suppressed = false;
-        }
+    fn handle_key(&mut self, input: KeyInput) {
         // 松开：只有按下交给过内核的键才把松开交给它，并且交给当时收到按下的 pane。
         // 被快捷键或原生菜单吃掉的按下从没交给内核，它们的松开也就不会发出去（review #7）。
-        if event.state == ElementState::Released {
-            let Some((tab, pressed)) = self.held_keys.release(event.physical_key) else {
+        if input.event.state == KeyState::Release {
+            let Some((tab, pressed)) = self.held_keys.release(input.physical) else {
                 return;
             };
             if let Some(pane) = self.panes.get(&tab)
                 && pane.exited.is_none()
             {
-                let mut release = keymap::from_winit(&event, &self.modifiers);
+                let mut release = input.event;
                 // 修饰键沿用按下时算好的：右 Option+a 按下时去掉了 ALT，松开时也不能再带上。
                 release.mods = pressed.mods;
                 pane.key(&release);
@@ -1770,23 +1747,23 @@ impl App {
             return;
         }
         // 拖着 tab 时按 Esc：取消拖动，tab 回到原位。这次按键不交给终端。
-        if event.logical_key == Key::Named(NamedKey::Escape)
+        if input.event.logical == kelp_core::Key::Named(kelp_core::NamedKey::Escape)
             && let Some((drag, _)) = &mut self.tab_drag
             && drag.cancel()
         {
             self.redraw();
             return;
         }
-        // 修饰键用 winit 原样给的，不用 `keymap::from_winit` 去掉右 Option 之后的。
+        // 修饰键用原样的，不用去掉右 Option 之后的。
         let dispatch = commands::dispatch(
             Platform::current(),
-            &keymap::key(&event.logical_key),
-            keymap::modifiers(self.modifiers.state()),
-            event.repeat,
+            &input.event.logical,
+            input.mods,
+            input.event.state == KeyState::Repeat,
             self,
         );
         match key_command(Platform::current(), dispatch, || self.clear_to_start()) {
-            KeyCommand::Perform(action) => return self.perform(event_loop, action),
+            KeyCommand::Perform(action) => return self.perform(action),
             KeyCommand::Done => return,
             KeyCommand::Encode => {}
         }
@@ -1797,14 +1774,16 @@ impl App {
         };
         // 子进程退出后，按一个普通键关闭这个 tab。
         if pane.exited.is_some() {
-            if closes_exited_tab(&event.logical_key, self.modifiers.state()) {
-                self.close_tab(event_loop, id);
+            if closes_exited_tab(&input) {
+                self.close_tab(id);
             }
             return;
         }
-        let key = keymap::from_winit(&event, &self.modifiers);
-        self.held_keys.press(event.physical_key, id, &key);
-        if pane.key(&key) {
+        self.held_keys.press(input.physical, id, &input.event);
+        let wrote = pane.key(&input.event);
+        #[cfg(all(feature = "keylat", target_os = "macos"))]
+        crate::keylat::record();
+        if wrote {
             // 内核不为主线程的调用发 Damage，滚回底部后要自己请求重画。
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
             self.blink.activity(Instant::now());
@@ -1812,23 +1791,29 @@ impl App {
         }
     }
 
+    /// winit 的 IME 事件先过 [`ime_step`]（winit 专用的规则），再交给中立的
+    /// [`App::ime_preedit`]、[`App::ime_commit`]（Swift 外壳直接调这两个）。
     fn handle_ime(&mut self, ime: Ime) {
         match ime_step(&mut self.ime_suppressed, ime) {
             ImeStep::Ignore => {}
-            ImeStep::Preedit(preedit) => self.set_preedit(preedit),
-            ImeStep::Commit(text) => {
-                self.set_preedit(None);
-                if let Some(pane) = self.active_pane() {
-                    pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
-                    pane.commit_text(&text);
-                    self.blink.activity(Instant::now());
-                    self.redraw();
-                }
-            }
+            ImeStep::Preedit(preedit) => self.ime_preedit(preedit),
+            ImeStep::Commit(text) => self.ime_commit(&text),
         }
     }
 
-    fn set_preedit(&mut self, preedit: Option<Preedit>) {
+    /// 输入法提交：清掉预编辑，把文字交给活动 pane。
+    fn ime_commit(&mut self, text: &str) {
+        self.ime_preedit(None);
+        if let Some(pane) = self.active_pane() {
+            pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
+            pane.commit_text(text);
+            self.blink.activity(Instant::now());
+            self.redraw();
+        }
+    }
+
+    /// 换掉活动 pane 的预编辑；None 是清掉。
+    fn ime_preedit(&mut self, preedit: Option<Preedit>) {
         if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id)) {
             pane.composing = preedit.is_some();
             pane.view.set_preedit(preedit);
@@ -1847,7 +1832,7 @@ impl App {
             crate::gpu_loss::Gate::Draw => self.paint(),
             crate::gpu_loss::Gate::Skip { newly_lost } => {
                 if let Some(reason) = newly_lost {
-                    Self::announce_gpu_loss(w, &self.main_tx, &reason);
+                    Self::announce_gpu_loss(w, &mut self.effects, &reason);
                 }
             }
         }
@@ -1937,7 +1922,7 @@ impl App {
         }
         // 画帧失败时兜底查一次设备丢失（万一哪个后端的 lost 回调没来）。
         if !matches!(outcome, FrameOutcome::Presented(_)) {
-            Self::check_gpu_of(w, &self.main_tx);
+            Self::check_gpu_of(w, &mut self.effects);
         }
         match outcome {
             FrameOutcome::Presented(_) => w.retry.succeeded(),
@@ -1949,7 +1934,7 @@ impl App {
                 && !w.gpu.lost()
                 && w.retry.failed(Instant::now()) =>
             {
-                w.window.request_redraw();
+                self.frame_wanted.set(true);
             }
             _ => {}
         }
@@ -1959,10 +1944,7 @@ impl App {
         let area = w.renderer.ime_cursor_area(&pane.view);
         if w.ime_area != Some(area) {
             w.ime_area = Some(area);
-            w.window.set_ime_cursor_area(
-                LogicalPosition::new(area.x, area.y),
-                LogicalSize::new(area.w, area.h),
-            );
+            self.effects.push(Effect::SetImeRect(area));
         }
     }
 
@@ -2145,13 +2127,7 @@ impl App {
         if want == w.tooltip {
             return;
         }
-        #[cfg(target_os = "macos")]
-        if let Ok(handle) = w.window.window_handle()
-            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-        {
-            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-            unsafe { kelp_platform::set_tooltip(handle.ns_view, want) };
-        }
+        self.effects.push(Effect::SetTooltip(want));
         if let Some(w) = &mut self.window {
             w.tooltip = want;
         }
@@ -2221,21 +2197,12 @@ impl App {
     ///
     /// 开始拖动后，这次按下的 mouseUp 可能被系统吃掉，所以这里不记任何要等松开才清的状态
     /// （`pressed_close` 之类），以后加按下时的状态也要遵守这一条。
-    fn titlebar_press(&self, pos: (f64, f64)) {
+    fn titlebar_press(&mut self, pos: (f64, f64)) {
         let Some(w) = &self.window else { return };
         let (x, y) = Self::logical(w, pos);
-        if !w.chrome.in_drag(x, y) {
-            return;
+        if w.chrome.in_drag(x, y) {
+            self.effects.push(Effect::TitlebarPress);
         }
-        #[cfg(target_os = "macos")]
-        if let Ok(handle) = w.window.window_handle()
-            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-        {
-            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-            unsafe { kelp_platform::titlebar_mouse_down(handle.ns_view) };
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = w.window.drag_window();
     }
 
     /// 滚轮和触控板：换成行数交给活动 pane（发给程序、方向键或滚视口，见 `Pane::wheel`）。
@@ -2251,7 +2218,7 @@ impl App {
             Some(pos) => pos,
             None => {
                 let m = w.renderer.cell_metrics();
-                let origin = grid_origin_px(w.chrome.grid, w.window.scale_factor());
+                let origin = grid_origin_px(w.chrome.grid, w.scale);
                 grid_center_px(origin, (m.cell_w, m.cell_h), w.grid.current())
             }
         };
@@ -2334,21 +2301,21 @@ impl App {
             return;
         }
         pane.view.set_hovered_link(link.as_ref().map(|l| l.id));
-        let icon = if link.is_some() {
-            CursorIcon::Pointer
+        let shape = if link.is_some() {
+            CursorShape::Pointer
         } else {
-            CursorIcon::Default
+            CursorShape::Default
         };
         pane.hovered_link = link;
-        if let Some(w) = &self.window {
-            w.window.set_cursor(icon);
+        if self.window.is_some() {
+            self.effects.push(Effect::SetCursor(shape));
         }
         self.redraw();
     }
 
     /// tab 栏上：选中、关闭或新建 tab。网格上：Cmd+点击（其他平台 Ctrl+点击）打开悬停的链接，
     /// 不带修饰键的点击留给以后的选区和鼠标上报。
-    fn click(&mut self, event_loop: &ActiveEventLoop) {
+    fn click(&mut self) {
         let Some(pos) = self.pointer else { return };
         let hit = if self.in_chrome(pos) {
             self.tab_bar_hit(pos)
@@ -2380,7 +2347,7 @@ impl App {
                     self.tab_switched(previous);
                     if double {
                         if let Some(id) = id {
-                            self.ask_rename(event_loop, id);
+                            self.ask_rename(id);
                         }
                         return;
                     }
@@ -2393,7 +2360,7 @@ impl App {
                 }
                 // 关闭在松开时才执行（见 `release_click`），按下只记下是哪个 ×。
                 Some(Hit::Close(i)) => self.pressed_close = self.tabs.get(i),
-                Some(Hit::Plus) => self.open_tab(event_loop),
+                Some(Hit::Plus) => self.open_tab(),
                 None => self.titlebar_press(pos),
             }
             return;
@@ -2412,7 +2379,7 @@ impl App {
         let link = self.pointer.and_then(|pos| self.link_under(pos));
         self.set_hover(link.clone());
         if let Some(link) = link {
-            self.open_link(event_loop, &link.uri);
+            self.open_link(&link.uri);
         }
     }
 
@@ -2686,7 +2653,7 @@ impl App {
 
     /// 鼠标松开：按下和松开落在同一个 × 上才关 tab。双击 × 时第二次按下落在的是下一个 tab
     /// 的 ×，松开时对不上，不会连关两个；按下后拖出去再松开也算取消。
-    fn release_click(&mut self, event_loop: &ActiveEventLoop) {
+    fn release_click(&mut self) {
         self.end_tab_drag();
         // 记的是 TabId 不是下标：按下和松开之间 tab 列表可能变了（比如别的 tab 退出关掉了），
         // 下标会指到另一个 tab 上。
@@ -2695,7 +2662,7 @@ impl App {
             _ => None,
         };
         if let Some(id) = close_on_release(self.pressed_close.take(), released) {
-            self.close_tab_asking(event_loop, id);
+            self.close_tab_asking(id);
         }
     }
 
@@ -2795,26 +2762,13 @@ impl App {
         pos: (f64, f64),
     ) -> bool {
         #[cfg(target_os = "macos")]
-        if let Some(w) = &self.window
-            && let Ok(handle) = w.window.window_handle()
-            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-        {
+        if let Some(w) = &self.window {
             let at = (pos.0 / w.scale, pos.1 / w.scale);
-            let main_tx = self.main_tx.clone();
-            // SAFETY: ns_view 来自活着的窗口，在主线程上调用；窗口活过这一轮事件处理。
-            unsafe {
-                kelp_platform::pop_up_menu(
-                    handle.ns_view,
-                    items,
-                    at,
-                    move |id| {
-                        main_tx.send(UserEvent::ContextCommand(id));
-                    },
-                    move |id| {
-                        context_menu::item(id).is_some_and(|i| context_menu::enabled(i, facts))
-                    },
-                )
-            };
+            self.effects.push(Effect::PopupMenu {
+                items: items.to_vec(),
+                at,
+                facts,
+            });
             self.context_target = Some(target);
             // 菜单接管鼠标，正在进行的手势收不到松开了：现在就结束。
             self.end_mouse_gesture(self.tabs.active());
@@ -2828,7 +2782,7 @@ impl App {
     }
 
     /// 右键菜单的项被选中。被点的 tab 已经关掉了（菜单开着时程序退出）就什么也不做。
-    fn context_command(&mut self, event_loop: &ActiveEventLoop, id: kelp_platform::CommandId) {
+    fn context_command(&mut self, id: kelp_platform::CommandId) {
         let (Some(item), Some(target)) = (context_menu::item(id), self.context_target.take())
         else {
             return;
@@ -2846,14 +2800,12 @@ impl App {
                     return;
                 }
                 match tab_menu_action(item, tab) {
-                    Some(TabMenuAction::OpenAfter(tab)) => {
-                        self.open_tab_in(event_loop, Some(tab), None)
-                    }
-                    Some(TabMenuAction::Rename(tab)) => self.ask_rename(event_loop, tab),
-                    Some(TabMenuAction::Close(tab)) => self.close_tab_asking(event_loop, tab),
+                    Some(TabMenuAction::OpenAfter(tab)) => self.open_tab_in(Some(tab), None),
+                    Some(TabMenuAction::Rename(tab)) => self.ask_rename(tab),
+                    Some(TabMenuAction::Close(tab)) => self.close_tab_asking(tab),
                     Some(TabMenuAction::CloseOthers(tab)) => {
                         let ids = self.tabs.others(tab);
-                        self.close_tabs(event_loop, ids, crate::closing::CloseMany::Others);
+                        self.close_tabs(ids, crate::closing::CloseMany::Others);
                     }
                     Some(TabMenuAction::CloseAfter(tab)) => {
                         let ids = self.tabs.after(tab);
@@ -2862,7 +2814,7 @@ impl App {
                         } else {
                             crate::closing::CloseMany::ToTheRight
                         };
-                        self.close_tabs(event_loop, ids, kind);
+                        self.close_tabs(ids, kind);
                     }
                     None => {}
                 }
@@ -2872,16 +2824,12 @@ impl App {
                     return;
                 }
                 match (item, link) {
-                    (Item::Copy, _) => self.perform(event_loop, Action::Copy),
-                    (Item::Paste, _) => self.perform(event_loop, Action::Paste),
-                    (Item::SelectAll, _) => self.perform(event_loop, Action::SelectAll),
-                    (Item::OpenLink, Some(uri)) => self.open_link(event_loop, &uri),
+                    (Item::Copy, _) => self.perform(Action::Copy),
+                    (Item::Paste, _) => self.perform(Action::Paste),
+                    (Item::SelectAll, _) => self.perform(Action::SelectAll),
+                    (Item::OpenLink, Some(uri)) => self.open_link(&uri),
                     (Item::CopyLink, Some(uri)) => {
-                        if let Some(clipboard) = self.clipboard()
-                            && let Err(err) = clipboard.set_text(uri.to_string())
-                        {
-                            warn!("copy failed: {err}");
-                        }
+                        self.host.clipboard_write(uri.to_string());
                     }
                     _ => {}
                 }
@@ -2891,20 +2839,20 @@ impl App {
 
     /// Rename tab…：挂一个带输入框的 sheet，预填现在显示的标题。点了 Rename 由
     /// [`App::answered`] 改名。
-    fn ask_rename(&mut self, event_loop: &ActiveEventLoop, tab: TabId) {
+    fn ask_rename(&mut self, tab: TabId) {
         let Some(pane) = self.panes.get(&tab) else {
             return;
         };
         let prefill = pane.title.clone();
         let spec = DialogSpec {
             text: Some(prefill.clone()),
-            ..dialog(
+            ..confirm_spec(
                 "Rename tab",
                 "Leave it empty to use the title the program sets.".to_owned(),
                 "Rename",
             )
         };
-        self.ask(event_loop, Pending::Rename { tab, prefill }, spec);
+        self.ask(Pending::Rename { tab, prefill }, spec);
     }
 
     fn renamed(&mut self, tab: TabId, name: &str, prefill: &str) {
@@ -2918,10 +2866,10 @@ impl App {
     }
 
     /// 打开链接：要先问的（[`LinkAction::Confirm`]）问过再开。
-    fn open_link(&mut self, event_loop: &ActiveEventLoop, uri: &str) {
+    fn open_link(&mut self, uri: &str) {
         if let LinkAction::Confirm { scheme } = link_action(uri) {
-            let spec = dialog("Open this link?", confirm_detail(uri, &scheme), "Open");
-            self.ask(event_loop, Pending::OpenLink(uri.to_owned()), spec);
+            let spec = confirm_spec("Open this link?", confirm_detail(uri, &scheme), "Open");
+            self.ask(Pending::OpenLink(uri.to_owned()), spec);
         } else {
             launch_link(uri);
         }
@@ -2929,48 +2877,39 @@ impl App {
 
     /// 关 tab：里面还有任务在跑（前台不是 shell）就先问，用户选了 Close 才关。
     /// shell 空闲、子进程已经退出时直接关。
-    fn close_tab_asking(&mut self, event_loop: &ActiveEventLoop, id: TabId) {
+    fn close_tab_asking(&mut self, id: TabId) {
         let Some(name) = self.panes.get(&id).and_then(Pane::running_process) else {
-            self.close_tab(event_loop, id);
+            self.close_tab(id);
             return;
         };
         let (title, body) = crate::closing::close_tab_prompt(&name);
-        self.ask(
-            event_loop,
-            Pending::CloseTab(id),
-            dialog(title, body, "Close"),
-        );
+        self.ask(Pending::CloseTab(id), confirm_spec(title, body, "Close"));
     }
 
     /// 退出（⌘Q、关窗口；`reply_terminate` 时是 Dock 的 Quit、注销、关机）：有 tab 里还有
     /// 任务在跑就先问。系统发起的要答复系统；那时 app 可能在后台，[`Sheets`] 会先把它带到前面。
-    fn quit_asking(&mut self, event_loop: &ActiveEventLoop, reply_terminate: bool) {
+    fn quit_asking(&mut self, reply_terminate: bool) {
         let busy = self.panes.values().filter(|p| p.is_running()).count();
         match crate::closing::quit_prompt(busy) {
             Some((title, body)) => self.ask(
-                event_loop,
                 Pending::Quit { reply_terminate },
-                dialog(title, body, "Quit"),
+                confirm_spec(title, body, "Quit"),
             ),
-            None => self.answered(
-                event_loop,
-                Pending::Quit { reply_terminate },
-                Answer::Confirm,
-            ),
+            None => self.answered(Pending::Quit { reply_terminate }, Answer::Confirm),
         }
     }
 
     /// 请求一个确认（appcore `dialog`）。窗口上一次只挂一个 sheet，排队和替换由 [`Sheets`]
     /// 管；结果经 [`UserEvent::DialogResult`] 回到 [`App::answered`]。没有窗口、或者没有原生
     /// sheet（别的平台）时当场按 [`Pending::answer_without_ui`] 回答。
-    fn ask(&mut self, event_loop: &ActiveEventLoop, pending: Pending, spec: DialogSpec) {
+    fn ask(&mut self, pending: Pending, spec: DialogSpec) {
         #[cfg(target_os = "macos")]
         if let Some(w) = &mut self.window {
             let requested = w.sheets.confirm(pending, spec);
-            w.sheet_effects(&self.main_tx, requested.effects);
+            push_sheet(&mut self.effects, requested.effects);
             // 被换下的旧确认按取消处理（系统发起的退出要答复不退）。
             if let Some(old) = requested.replaced {
-                self.answered(event_loop, old, Answer::Cancel);
+                self.answered(old, Answer::Cancel);
             }
             return;
         }
@@ -2978,32 +2917,31 @@ impl App {
         let answer = pending.answer_without_ui();
         // 不静默：比如启动早期还没有窗口时的粘贴会被当作取消。Debug 不含粘贴原文。
         debug!("no sheet to ask with, answering {pending:?} with {answer:?}");
-        self.answered(event_loop, pending, answer);
+        self.answered(pending, answer);
     }
 
     /// 确认有了回答。确认期间情况可能变了，执行之前重新校验前提：tab 还在不在、还是不是
     /// 活动 tab。
-    fn answered(&mut self, event_loop: &ActiveEventLoop, pending: Pending, answer: Answer) {
+    fn answered(&mut self, pending: Pending, answer: Answer) {
         let yes = answer == Answer::Confirm;
         match pending {
             Pending::CloseTab(id) => {
                 if yes {
-                    self.close_existing(event_loop, vec![id]);
+                    self.close_existing(vec![id]);
                 }
             }
             Pending::CloseTabs { ids, .. } => {
                 if yes {
-                    self.close_existing(event_loop, ids);
+                    self.close_existing(ids);
                 }
             }
             Pending::Quit { reply_terminate } => {
                 if reply_terminate {
                     // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
                     // 然后直接结束进程，run_app 不会返回。
-                    #[cfg(target_os = "macos")]
-                    kelp_platform::reply_to_terminate(yes);
+                    self.effects.push(Effect::ReplyTerminate(yes));
                 } else if yes {
-                    event_loop.exit();
+                    self.effects.push(Effect::Quit);
                 }
             }
             Pending::OpenLink(uri) => {
@@ -3034,7 +2972,7 @@ impl App {
         };
         #[cfg(target_os = "macos")]
         if let Some(w) = &mut self.window {
-            w.notice(&self.main_tx, spec);
+            push_sheet(&mut self.effects, w.sheets.notice(spec));
         }
         #[cfg(not(target_os = "macos"))]
         info!("{}: {}", spec.title, spec.body);
@@ -3045,17 +2983,17 @@ impl App {
         if let Some(w) = &mut self.window
             && w.retry.take_due(Instant::now())
         {
-            w.window.request_redraw();
+            self.frame_wanted.set(true);
         }
     }
 
-    /// 按需渲染：只有窗口可见时才请求重画（§1.3）。
+    /// 按需渲染：只有窗口可见时才请求重画（§1.3）。派发效果时合成一次 [`Effect::RequestFrame`]。
     fn redraw(&self) {
         if let Some(w) = &self.window
             && !w.occluded
             && !w.gpu.lost()
         {
-            w.window.request_redraw();
+            self.frame_wanted.set(true);
         }
     }
 
@@ -3063,34 +3001,34 @@ impl App {
     /// 之后不再画帧。终端照常运行。
     fn check_gpu(&mut self) {
         if let Some(w) = &mut self.window {
-            Self::check_gpu_of(w, &self.main_tx);
+            Self::check_gpu_of(w, &mut self.effects);
         }
     }
 
-    fn check_gpu_of(w: &mut WindowState, main_tx: &MainSender<UserEvent>) {
+    fn check_gpu_of(w: &mut WindowState, effects: &mut EffectQueue) {
         if let Some(reason) = w.gpu.observe(w.renderer.gpu_device_lost()) {
-            Self::announce_gpu_loss(w, main_tx, &reason);
+            Self::announce_gpu_loss(w, effects, &reason);
         }
     }
 
     /// 第一次发现设备丢失：记日志（原因只写日志），在窗口上挂一个不阻塞的提示。
-    fn announce_gpu_loss(w: &mut WindowState, main_tx: &MainSender<UserEvent>, reason: &str) {
+    fn announce_gpu_loss(w: &mut WindowState, effects: &mut EffectQueue, reason: &str) {
         error!("GPU device lost, rendering stopped: {reason}");
         #[cfg(target_os = "macos")]
-        w.notice(
-            main_tx,
-            NoticeSpec {
+        push_sheet(
+            effects,
+            w.sheets.notice(NoticeSpec {
                 kind: NoticeKind::GpuLost,
                 title: crate::gpu_loss::TITLE.to_owned(),
                 body: crate::gpu_loss::BODY.to_owned(),
-            },
+            }),
         );
         #[cfg(not(target_os = "macos"))]
-        let _ = (w, main_tx);
+        let _ = (w, effects);
     }
 
     /// 后台线程和原生回调经 [`MainSender`] 发来的一条消息。
-    fn main_message(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn main_message(&mut self, event: UserEvent) {
         match event {
             UserEvent::Wakeup(tab) => {
                 if let Some(pane) = self.panes.get(&tab) {
@@ -3136,7 +3074,7 @@ impl App {
                 // 菜单的快捷键在自动重复时也会触发，和键盘路径用同一条规则过滤。菜单项变灰
                 // 时 AppKit 不会回调，这里再按 App 自己的状态查一次：菜单的快照可能晚一轮。
                 if let Dispatch::Run(action) = commands::dispatch_menu(id, repeat, self) {
-                    self.perform(event_loop, action);
+                    self.perform(action);
                 }
             }
             // 字形、图片就绪会唤醒，GPU 设备丢失也会：先查一下是不是后者。
@@ -3158,21 +3096,21 @@ impl App {
                 let Some(w) = &mut self.window else { return };
                 w.sheet.take_if(|(shown, _)| *shown == id);
                 let (answered, effects) = w.sheets.resolve(id, answer);
-                w.sheet_effects(&self.main_tx, effects);
+                push_sheet(&mut self.effects, effects);
                 if let Some((pending, answer)) = answered {
-                    self.answered(event_loop, pending, answer);
+                    self.answered(pending, answer);
                 }
             }
             #[cfg(target_os = "macos")]
             UserEvent::SheetEnded(id) => {
                 if let Some(w) = &mut self.window {
                     let effects = w.sheets.ended(id);
-                    w.sheet_effects(&self.main_tx, effects);
+                    push_sheet(&mut self.effects, effects);
                 }
             }
             #[cfg(not(target_os = "macos"))]
             UserEvent::DialogResult { .. } | UserEvent::SheetEnded(_) => {}
-            UserEvent::ContextCommand(id) => self.context_command(event_loop, id),
+            UserEvent::ContextCommand(id) => self.context_command(id),
             UserEvent::SessionList(reply, reveal) => {
                 let _ = reply.send(self.session_list(reveal));
             }
@@ -3182,13 +3120,210 @@ impl App {
                 self.finish_problems(generation, report);
             }
             UserEvent::SettingsEvent(json) => self.settings_event(&json),
-            UserEvent::TerminateRequested => self.quit_asking(event_loop, true),
+            UserEvent::TerminateRequested => self.quit_asking(true),
         }
     }
 }
 
-impl ApplicationHandler<()> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+/// [`Host`] 的 winit 实现：剪贴板用 arboard，第一次用到时才打开。
+#[derive(Default)]
+pub struct WinitHost {
+    clipboard: Option<arboard::Clipboard>,
+}
+
+impl WinitHost {
+    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            match arboard::Clipboard::new() {
+                Ok(clipboard) => self.clipboard = Some(clipboard),
+                Err(err) => warn!("clipboard unavailable: {err}"),
+            }
+        }
+        self.clipboard.as_mut()
+    }
+}
+
+impl Host for WinitHost {
+    fn clipboard_read(&mut self) -> Option<String> {
+        match self.clipboard()?.get_text() {
+            Ok(text) => Some(text),
+            Err(err) => {
+                debug!("nothing to paste: {err}");
+                None
+            }
+        }
+    }
+
+    fn clipboard_write(&mut self, text: String) {
+        if let Some(clipboard) = self.clipboard()
+            && let Err(err) = clipboard.set_text(text)
+        {
+            warn!("copy failed: {err}");
+        }
+    }
+}
+
+/// winit 前端：派发 App 排出来的效果。第 7.3 步拆开以后，这部分留在前端，上面的逻辑进 Session。
+impl App {
+    /// 每个 winit 回调结束时调：取到队列为空（[`EffectQueue::drain`]），最后合成一次重画请求。
+    /// 派发时调回 App（比如设置窗口开不了、改开配置文件）产生的效果排在队尾，这一次接着取完。
+    fn flush(&mut self, event_loop: &ActiveEventLoop) {
+        EffectQueue::drain(
+            self,
+            |app| &mut app.effects,
+            |app, effect| app.apply(event_loop, effect),
+        );
+        if self.frame_wanted.take()
+            && let Some(w) = &self.window
+        {
+            w.window.request_redraw();
+        }
+    }
+
+    fn apply(&mut self, event_loop: &ActiveEventLoop, effect: Effect) {
+        let Some(w) = &mut self.window else {
+            match effect {
+                Effect::Quit => event_loop.exit(),
+                #[cfg(target_os = "macos")]
+                Effect::ReplyTerminate(ok) => {
+                    kelp_platform::reply_to_terminate(ok);
+                }
+                other => debug!("no window for {other:?}"),
+            }
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        let ns_view = match w.window.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::AppKit(handle)) => Some(handle.ns_view),
+            _ => None,
+        };
+        match effect {
+            // 和 redraw() 一样合并：派发完由 flush 发一次。
+            Effect::RequestFrame => self.frame_wanted.set(true),
+            Effect::SetTitle(title) => w.window.set_title(&title),
+            Effect::ToggleFullscreen => {
+                let next = match w.window.fullscreen() {
+                    Some(_) => None,
+                    None => Some(Fullscreen::Borderless(None)),
+                };
+                w.window.set_fullscreen(next);
+            }
+            Effect::SetBackground(rgb) => {
+                #[cfg(target_os = "macos")]
+                if let Some(view) = ns_view {
+                    // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+                    unsafe { kelp_platform::set_window_background(view, rgb) };
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = rgb;
+            }
+            Effect::SetCursor(shape) => w.window.set_cursor(match shape {
+                CursorShape::Default => CursorIcon::Default,
+                CursorShape::Pointer => CursorIcon::Pointer,
+            }),
+            Effect::SetImeRect(area) => w.window.set_ime_cursor_area(
+                LogicalPosition::new(area.x, area.y),
+                LogicalSize::new(area.w, area.h),
+            ),
+            // 系统输入法丢掉 marked text，再把 winit 的 IME 关一下再开，重置它自己的组字状态。
+            // 关掉时排在后面的 `Ime::Disabled` 到来之前，残留的 Preedit/Commit 都丢掉
+            // （`ime_suppressed`，见 `ime_step`）。
+            Effect::ImeCancel => {
+                self.ime_suppressed = true;
+                #[cfg(target_os = "macos")]
+                if let Some(view) = ns_view {
+                    // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+                    unsafe { kelp_platform::discard_marked_text(view) };
+                }
+                w.window.set_ime_allowed(false);
+                w.window.set_ime_allowed(true);
+            }
+            Effect::SetTooltip(text) => {
+                #[cfg(target_os = "macos")]
+                if let Some(view) = ns_view {
+                    // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+                    unsafe { kelp_platform::set_tooltip(view, text) };
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = text;
+            }
+            Effect::DockBadge(label) => {
+                #[cfg(target_os = "macos")]
+                kelp_platform::set_dock_badge(label.as_deref());
+                #[cfg(not(target_os = "macos"))]
+                let _ = label;
+            }
+            Effect::RequestAttention => {
+                #[cfg(target_os = "macos")]
+                kelp_platform::request_attention();
+            }
+            Effect::OpenTextEditor(path) => {
+                let main_tx = self.main_tx.clone();
+                let opened = open_in_text_editor(&path, move |reason| {
+                    main_tx.send(UserEvent::SettingsFailed(reason));
+                });
+                if let Err(err) = opened {
+                    warn!("could not open {}: {err}", path.display());
+                    self.settings_failed(&format!("{}: {err}", path.display()));
+                }
+            }
+            Effect::OpenSettingsWindow => self.open_settings_window(),
+            // 在 mouseDown 里同步做：winit 同步分发鼠标事件，派发也在同一个回调里。
+            Effect::TitlebarPress => {
+                #[cfg(target_os = "macos")]
+                if let Some(view) = ns_view {
+                    // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+                    unsafe { kelp_platform::titlebar_mouse_down(view) };
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = w.window.drag_window();
+            }
+            Effect::PopupMenu { items, at, facts } => {
+                #[cfg(target_os = "macos")]
+                if let Some(view) = ns_view {
+                    let main_tx = self.main_tx.clone();
+                    // SAFETY: ns_view 来自活着的窗口，在主线程上调用；窗口活过这一轮事件处理。
+                    // 菜单推到这一轮事件处理之后再弹，不在这里转嵌套的 run loop。
+                    unsafe {
+                        kelp_platform::pop_up_menu(
+                            view,
+                            &items,
+                            at,
+                            move |id| {
+                                main_tx.send(UserEvent::ContextCommand(id));
+                            },
+                            move |id| {
+                                context_menu::item(id)
+                                    .is_some_and(|i| context_menu::enabled(i, facts))
+                            },
+                        )
+                    };
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = (items, at, facts);
+            }
+            Effect::Sheet(effect) => {
+                #[cfg(target_os = "macos")]
+                w.sheet_effect(&self.main_tx, effect);
+                #[cfg(not(target_os = "macos"))]
+                let _ = effect;
+            }
+            Effect::ReplyTerminate(ok) => {
+                // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
+                // 然后直接结束进程，run_app 不会返回。
+                #[cfg(target_os = "macos")]
+                kelp_platform::reply_to_terminate(ok);
+                #[cfg(not(target_os = "macos"))]
+                let _ = ok;
+            }
+            Effect::Quit => event_loop.exit(),
+        }
+    }
+}
+
+/// winit 回调的处理，派发效果之前的部分（[`App::flush`] 在回调末尾）。
+impl App {
+    fn resume(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
@@ -3197,7 +3332,7 @@ impl ApplicationHandler<()> for App {
         kelp_platform::disable_automatic_window_tabbing();
         if let Err(err) = self.create_window(event_loop) {
             log::error!("failed to create window: {err:#}");
-            event_loop.exit();
+            self.effects.push(Effect::Quit);
             return;
         }
         #[cfg(target_os = "macos")]
@@ -3222,21 +3357,191 @@ impl ApplicationHandler<()> for App {
         self.prober = probe::Prober::spawn(move |result| {
             main_tx.send(UserEvent::AgentProbe(result));
         });
+        // keylat 用 process::exit 结束，走不到 `exiting` 的清理，所以不建命令行目录和 socket。
+        let measuring = cfg!(all(feature = "keylat", target_os = "macos"));
         #[cfg(unix)]
-        {
+        if !measuring {
             self.bin_dir = bin_dir::setup();
         }
-        match ipc::start(self.tokens.clone(), ProxySink(self.main_tx.clone())) {
-            Ok(handle) => {
-                info!("listening on {}", handle.path().display());
-                self.ipc = Some(handle);
+        if !measuring {
+            match ipc::start(self.tokens.clone(), ProxySink(self.main_tx.clone())) {
+                Ok(handle) => {
+                    info!("listening on {}", handle.path().display());
+                    self.ipc = Some(handle);
+                }
+                Err(err) => warn!("agent integration is off, could not start the socket: {err}"),
             }
-            Err(err) => warn!("agent integration is off, could not start the socket: {err}"),
         }
         if self.core_factory.is_none() {
             warn!("no terminal backend available, tabs will not run a shell");
         }
-        self.open_tab(event_loop);
+        self.open_tab();
+        #[cfg(all(feature = "keylat", target_os = "macos"))]
+        if let Some(view) = self.ns_view() {
+            crate::keylat::start(view);
+        }
+    }
+
+    fn on_window_event(&mut self, event: WindowEvent) {
+        match event {
+            // v1 只有一个窗口：关窗口就是退出。
+            WindowEvent::CloseRequested => self.quit_asking(false),
+            WindowEvent::Focused(focused) => {
+                // 失焦时常亮；回到焦点重新开始闪，先亮。
+                self.blink.set_focused(focused, Instant::now());
+                // 失焦期间松开的键收不到事件。给每个还按着的键补发一次松开，否则开了 kitty
+                // 事件上报的程序（按 Cmd+Tab 切走时）会一直以为 Super 还按着。
+                if !focused {
+                    // 按着鼠标切走应用时可能收不到松开：结束手势，免得之后不按键移动也在
+                    // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
+                    self.end_mouse_gesture(self.tabs.active());
+                    self.tab_drag = None;
+                    for (tab, release) in self.held_keys.release_all() {
+                        if let Some(pane) = self.panes.get(&tab)
+                            && pane.exited.is_none()
+                        {
+                            pane.key(&release);
+                        }
+                    }
+                }
+                if let Some(w) = &mut self.window {
+                    w.focused = focused;
+                    // 失焦时渲染器画空心光标。
+                    w.renderer.set_focused(focused);
+                }
+                self.redraw();
+                if let Some(pane) = self.active_pane() {
+                    pane.focus(focused);
+                }
+                if focused {
+                    self.mark_active_seen();
+                }
+            }
+            WindowEvent::ThemeChanged(_) => self.follow_system_appearance(),
+            WindowEvent::Occluded(occluded) => {
+                if let Some(w) = &mut self.window {
+                    w.occluded = occluded;
+                    // 遮挡期间渲染器的 next_wakeup 返回 None，动画不会让事件循环空转。
+                    w.renderer.set_occluded(occluded);
+                }
+                // 重新可见时补画一帧。
+                if !occluded {
+                    self.redraw();
+                }
+            }
+            WindowEvent::ModifiersChanged(mods) => self.modifiers = mods,
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                // 被取消的组字残留的事件都在取消时同步排进了队列，排在这次按键前面；到这里
+                // 还没等到 Disabled 的话也不再等，免得输入法从此失灵。
+                if event.state == ElementState::Pressed {
+                    self.ime_suppressed = false;
+                }
+                self.handle_key(keymap::input(&event, &self.modifiers));
+            }
+            WindowEvent::Ime(ime) => self.handle_ime(ime),
+            WindowEvent::CursorMoved { position, .. } => self.hover((position.x, position.y)),
+            WindowEvent::CursorLeft { .. } => {
+                self.pointer = None;
+                self.set_hover(None);
+                if std::mem::take(&mut self.scrollbar.hover) {
+                    self.redraw();
+                }
+                if let Some(w) = &mut self.window
+                    && w.tab_hover.take().is_some()
+                {
+                    self.redraw();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.wheel(crate::mouse_input::scroll_delta(delta))
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => self.click(),
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.release_click();
+                self.grid_release(kelp_core::MouseButton::Left);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed {
+                    // 右键、中键也打断 tab 上的双击。
+                    self.tab_presses.interrupt();
+                }
+                if let Some(button) = core_button(button) {
+                    match state {
+                        ElementState::Pressed => self.grid_press(button),
+                        ElementState::Released => self.grid_release(button),
+                    }
+                }
+            }
+            WindowEvent::Resized(size) => {
+                // 进出全屏也会来一次 Resized，红绿灯的让位跟着重读。
+                if let Some(w) = &mut self.window {
+                    w.renderer.resize((size.width, size.height));
+                }
+                self.relayout();
+                if let Some(w) = &mut self.window {
+                    let grid = w.renderer.grid_size_for(w.chrome.grid);
+                    w.grid.update(grid);
+                }
+                // 当场画一帧，不等 about_to_wait：渲染端在改尺寸后的一小段时间里同步 present
+                // （kelp-render gpu/layer.rs），只有在这个事件里画，新的一帧才和窗口的尺寸变化
+                // 落在同一个 Core Animation 事务里，拖动边缘时内容不会落后、抖动。render 开头
+                // 的 apply_pending_grid 让内核先 reflow、子进程收到新尺寸（行列数没变时
+                // Pane::resize 什么也不发），同时取走待处理的网格，about_to_wait 不会再为它
+                // 重画一次。这里也不调 grid_changed，免得再请求一帧。
+                // 窗口被遮挡时不画（redraw() 也这样判断）：这时 acquire 可能一直等到超时
+                // （每次约 1 s），只让内核 reflow、子进程拿到新尺寸。
+                // TODO: tab 很多、scrollback 很大时拖动可能卡：可以只同步 resize 活动 pane，
+                // 后台 pane 留到 about_to_wait。
+                if self.window.as_ref().is_some_and(|w| w.occluded) {
+                    self.apply_pending_grid();
+                } else {
+                    self.render();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                info!("scale factor changed to {scale_factor}");
+                // winit 保持逻辑尺寸，随后还会来一次 Resized（§4.3）。
+                let applied = self
+                    .window
+                    .as_mut()
+                    .map(|w| w.renderer.set_scale_factor(scale_factor));
+                match applied {
+                    Some(Ok(_)) => {
+                        if let Some(w) = &mut self.window {
+                            w.scale = scale_factor;
+                        }
+                        self.relayout();
+                        if let Some(w) = &self.window {
+                            let grid = w.renderer.grid_size_for(w.chrome.grid);
+                            self.grid_changed(grid);
+                        }
+                    }
+                    Some(Err(err)) => warn!("failed to apply scale factor {scale_factor}: {err:#}"),
+                    None => {}
+                }
+            }
+            WindowEvent::RedrawRequested => self.render(),
+            _ => {}
+        }
+    }
+}
+
+impl ApplicationHandler<()> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.resume(event_loop);
+        self.flush(event_loop);
     }
 
     /// [`MainQueue`] 叫醒了主线程：取走这一批，按发送顺序处理。处理时新发来的消息留到下一批。
@@ -3244,9 +3549,10 @@ impl ApplicationHandler<()> for App {
         let mut batch = std::mem::take(&mut self.main_batch);
         self.main_queue.take_into(&mut batch);
         for msg in batch.drain(..) {
-            self.main_message(event_loop, msg);
+            self.main_message(msg);
         }
         self.main_batch = batch;
+        self.flush(event_loop);
     }
 
     /// 系统退出时 AppKit 直接结束进程，App 不会被 drop，所以要清理的东西在这里放掉：
@@ -3331,161 +3637,21 @@ impl ApplicationHandler<()> for App {
             }
             Wake::Wait => event_loop.set_control_flow(wait_until(None, self.timers())),
         }
+        self.flush(event_loop);
     }
 
-    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.redraw_if_due();
             self.redraw();
         }
+        // 定时到点的重画当场发出，不等这一轮的 about_to_wait。
+        self.flush(event_loop);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        match event {
-            // v1 只有一个窗口：关窗口就是退出。
-            WindowEvent::CloseRequested => self.quit_asking(event_loop, false),
-            WindowEvent::Focused(focused) => {
-                // 失焦时常亮；回到焦点重新开始闪，先亮。
-                self.blink.set_focused(focused, Instant::now());
-                // 失焦期间松开的键收不到事件。给每个还按着的键补发一次松开，否则开了 kitty
-                // 事件上报的程序（按 Cmd+Tab 切走时）会一直以为 Super 还按着。
-                if !focused {
-                    // 按着鼠标切走应用时可能收不到松开：结束手势，免得之后不按键移动也在
-                    // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
-                    self.end_mouse_gesture(self.tabs.active());
-                    self.tab_drag = None;
-                    for (tab, release) in self.held_keys.release_all() {
-                        if let Some(pane) = self.panes.get(&tab)
-                            && pane.exited.is_none()
-                        {
-                            pane.key(&release);
-                        }
-                    }
-                }
-                if let Some(w) = &mut self.window {
-                    w.focused = focused;
-                    // 失焦时渲染器画空心光标。
-                    w.renderer.set_focused(focused);
-                }
-                self.redraw();
-                if let Some(pane) = self.active_pane() {
-                    pane.focus(focused);
-                }
-                if focused {
-                    self.mark_active_seen();
-                }
-            }
-            WindowEvent::ThemeChanged(_) => self.follow_system_appearance(),
-            WindowEvent::Occluded(occluded) => {
-                if let Some(w) = &mut self.window {
-                    w.occluded = occluded;
-                    // 遮挡期间渲染器的 next_wakeup 返回 None，动画不会让事件循环空转。
-                    w.renderer.set_occluded(occluded);
-                }
-                // 重新可见时补画一帧。
-                if !occluded {
-                    self.redraw();
-                }
-            }
-            WindowEvent::ModifiersChanged(mods) => self.modifiers = mods,
-            WindowEvent::KeyboardInput {
-                event,
-                is_synthetic: false,
-                ..
-            } => self.handle_key(event_loop, event),
-            WindowEvent::Ime(ime) => self.handle_ime(ime),
-            WindowEvent::CursorMoved { position, .. } => self.hover((position.x, position.y)),
-            WindowEvent::CursorLeft { .. } => {
-                self.pointer = None;
-                self.set_hover(None);
-                if std::mem::take(&mut self.scrollbar.hover) {
-                    self.redraw();
-                }
-                if let Some(w) = &mut self.window
-                    && w.tab_hover.take().is_some()
-                {
-                    self.redraw();
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                self.wheel(crate::mouse_input::scroll_delta(delta))
-            }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } => self.click(event_loop),
-            WindowEvent::MouseInput {
-                state: ElementState::Released,
-                button: MouseButton::Left,
-                ..
-            } => {
-                self.release_click(event_loop);
-                self.grid_release(kelp_core::MouseButton::Left);
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                if state == ElementState::Pressed {
-                    // 右键、中键也打断 tab 上的双击。
-                    self.tab_presses.interrupt();
-                }
-                if let Some(button) = core_button(button) {
-                    match state {
-                        ElementState::Pressed => self.grid_press(button),
-                        ElementState::Released => self.grid_release(button),
-                    }
-                }
-            }
-            WindowEvent::Resized(size) => {
-                // 进出全屏也会来一次 Resized，红绿灯的让位跟着重读。
-                if let Some(w) = &mut self.window {
-                    w.renderer.resize((size.width, size.height));
-                }
-                self.relayout();
-                if let Some(w) = &mut self.window {
-                    let grid = w.renderer.grid_size_for(w.chrome.grid);
-                    w.grid.update(grid);
-                }
-                // 当场画一帧，不等 about_to_wait：渲染端在改尺寸后的一小段时间里同步 present
-                // （kelp-render gpu/layer.rs），只有在这个事件里画，新的一帧才和窗口的尺寸变化
-                // 落在同一个 Core Animation 事务里，拖动边缘时内容不会落后、抖动。render 开头
-                // 的 apply_pending_grid 让内核先 reflow、子进程收到新尺寸（行列数没变时
-                // Pane::resize 什么也不发），同时取走待处理的网格，about_to_wait 不会再为它
-                // 重画一次。这里也不调 grid_changed，免得再请求一帧。
-                // 窗口被遮挡时不画（redraw() 也这样判断）：这时 acquire 可能一直等到超时
-                // （每次约 1 s），只让内核 reflow、子进程拿到新尺寸。
-                // TODO: tab 很多、scrollback 很大时拖动可能卡：可以只同步 resize 活动 pane，
-                // 后台 pane 留到 about_to_wait。
-                if self.window.as_ref().is_some_and(|w| w.occluded) {
-                    self.apply_pending_grid();
-                } else {
-                    self.render();
-                }
-            }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                info!("scale factor changed to {scale_factor}");
-                // winit 保持逻辑尺寸，随后还会来一次 Resized（§4.3）。
-                let applied = self
-                    .window
-                    .as_mut()
-                    .map(|w| w.renderer.set_scale_factor(scale_factor));
-                match applied {
-                    Some(Ok(_)) => {
-                        if let Some(w) = &mut self.window {
-                            w.scale = scale_factor;
-                        }
-                        self.relayout();
-                        if let Some(w) = &self.window {
-                            let grid = w.renderer.grid_size_for(w.chrome.grid);
-                            self.grid_changed(grid);
-                        }
-                    }
-                    Some(Err(err)) => warn!("failed to apply scale factor {scale_factor}: {err:#}"),
-                    None => {}
-                }
-            }
-            WindowEvent::RedrawRequested => self.render(),
-            _ => {}
-        }
+        self.on_window_event(event);
+        self.flush(event_loop);
     }
 }
 
@@ -4112,35 +4278,6 @@ struct TabBarKey {
     colors: UiColors,
 }
 
-/// 按下已经交给内核的键。kitty 键盘协议要求按下和松开成对：只有按下发过的键才发松开，
-/// 而且发给当时收到按下的 tab。修饰键在松开时是什么状态无关紧要。
-#[derive(Debug, Default)]
-struct HeldKeys(HashMap<PhysicalKey, (TabId, kelp_core::KeyEvent)>);
-
-impl HeldKeys {
-    /// 记下交给内核的按下事件本身，松开时沿用它算好的修饰键。
-    fn press(&mut self, key: PhysicalKey, tab: TabId, event: &kelp_core::KeyEvent) {
-        self.0.insert(key, (tab, event.clone()));
-    }
-
-    /// 这个键的按下发给过哪个 tab、当时的事件；没发过（被快捷键、菜单吃掉）就是 `None`。
-    fn release(&mut self, key: PhysicalKey) -> Option<(TabId, kelp_core::KeyEvent)> {
-        self.0.remove(&key)
-    }
-
-    /// 失焦时用：为每个还按着的键造一个松开事件，并清空记录。
-    fn release_all(&mut self) -> Vec<(TabId, kelp_core::KeyEvent)> {
-        self.0
-            .drain()
-            .map(|(_, (tab, mut event))| {
-                event.state = kelp_core::KeyState::Release;
-                event.text = None;
-                (tab, event)
-            })
-            .collect()
-    }
-}
-
 /// 当前网格和是否有还没应用到 pane 的变化。拖动窗口时一轮事件里会来很多次 Resized，
 /// 只记下最后一个，统一应用一次。
 #[derive(Debug)]
@@ -4172,34 +4309,6 @@ impl GridState {
     fn take_pending(&mut self) -> Option<GridSize> {
         std::mem::take(&mut self.pending).then_some(self.current)
     }
-}
-
-/// 子进程退出后，哪些按键会关掉 tab。单按修饰键不算（winit 会为修饰键发 KeyboardInput），
-/// 带 Cmd、Ctrl、Option 的组合也不算：否则按 Cmd+T 时 Cmd 一按下 tab 就没了，Cmd+Tab
-/// 切到别的应用也会把它关掉。
-fn closes_exited_tab(key: &Key, mods: ModifiersState) -> bool {
-    if mods.intersects(ModifiersState::SUPER | ModifiersState::CONTROL | ModifiersState::ALT) {
-        return false;
-    }
-    !matches!(
-        key,
-        Key::Named(
-            NamedKey::Shift
-                | NamedKey::Control
-                | NamedKey::Alt
-                | NamedKey::AltGraph
-                | NamedKey::Super
-                | NamedKey::Meta
-                | NamedKey::Hyper
-                | NamedKey::Fn
-                | NamedKey::FnLock
-                | NamedKey::CapsLock
-                | NamedKey::NumLock
-                | NamedKey::ScrollLock
-                | NamedKey::Symbol
-                | NamedKey::SymbolLock
-        )
-    )
 }
 
 /// 读标题栏几何，拼出 [`chrome::layout`] 的输入。网格的最小宽度按现在的格子宽度算，
@@ -4272,15 +4381,20 @@ fn to_winit(appearance: Appearance) -> winit::window::Theme {
     }
 }
 
-/// 窗口背景色设成终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。
+/// 窗口背景色用终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。
+fn background_rgb(theme: &Theme) -> [u8; 3] {
+    let bg = theme.terminal.bg;
+    [bg.r, bg.g, bg.b]
+}
+
+/// 建窗口时直接设（之后换主题经 [`Effect::SetBackground`]）。
 fn set_window_background(window: &Window, theme: &Theme) {
     #[cfg(target_os = "macos")]
     if let Ok(handle) = window.window_handle()
         && let RawWindowHandle::AppKit(handle) = handle.as_raw()
     {
-        let bg = theme.terminal.bg;
         // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-        unsafe { kelp_platform::set_window_background(handle.ns_view, [bg.r, bg.g, bg.b]) };
+        unsafe { kelp_platform::set_window_background(handle.ns_view, background_rgb(theme)) };
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (window, theme);
@@ -5433,53 +5547,6 @@ mod tests {
     }
 
     #[test]
-    fn key_releases_pair_with_forwarded_presses() {
-        use kelp_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers};
-        use winit::keyboard::KeyCode;
-
-        let mut tabs = TabList::default();
-        let (a, b) = (tabs.open(), tabs.open());
-        let t = PhysicalKey::Code(KeyCode::KeyT);
-        let w = PhysicalKey::Code(KeyCode::KeyW);
-        let press = |mods| KeyEvent {
-            logical: Key::Char('t'),
-            unmodified: Key::Char('t'),
-            base_layout: Some('t'),
-            location: KeyLocation::Standard,
-            state: KeyState::Press,
-            mods,
-            text: Some("t".into()),
-        };
-        let mut held = HeldKeys::default();
-
-        // 先按 t（交给内核），再按 Cmd，然后松开 t：松开照样要发，发给收到按下的 tab，
-        // 修饰键用按下时的（这里是空），不用松开时的 Cmd。
-        held.press(t, a, &press(Modifiers::empty()));
-        let (tab, pressed) = held.release(t).unwrap();
-        assert_eq!((tab, pressed.mods), (a, Modifiers::empty()));
-        assert!(held.release(t).is_none(), "only once");
-
-        // Cmd+W 的按下被快捷键或菜单吃掉，从没 press 过，松开也不发。
-        assert!(held.release(w).is_none());
-
-        // 按下发给 a，切到 b 之后才松开：松开仍然属于 a。
-        held.press(t, a, &press(Modifiers::empty()));
-        let _ = b;
-        assert_eq!(held.release(t).map(|(tab, _)| tab), Some(a));
-
-        // 失焦：为还按着的键造松开事件，修饰键不变，不带文字；之后记录清空。
-        held.press(t, b, &press(Modifiers::SHIFT));
-        let released = held.release_all();
-        assert_eq!(released.len(), 1);
-        let (tab, ev) = &released[0];
-        assert_eq!(
-            (*tab, ev.state, ev.mods, ev.text.clone()),
-            (b, KeyState::Release, Modifiers::SHIFT, None)
-        );
-        assert!(held.release(t).is_none());
-    }
-
-    #[test]
     fn skipped_frames_that_lost_their_present_are_retried() {
         let stats = kelp_render::PaneStats::default();
         assert!(needs_another_frame(FrameOutcome::NeedsRedraw(stats)));
@@ -5508,36 +5575,6 @@ mod tests {
         assert_eq!(grid.take_pending(), Some(GridSize { cols: 120, ..GRID }));
         assert_eq!(grid.take_pending(), None, "applied once");
         assert_eq!(grid.current().cols, 120);
-    }
-
-    #[test]
-    fn exited_tab_closes_only_on_plain_keys() {
-        let none = ModifiersState::empty();
-        assert!(closes_exited_tab(&Key::Character("a".into()), none));
-        assert!(closes_exited_tab(&Key::Named(NamedKey::Enter), none));
-        assert!(closes_exited_tab(
-            &Key::Character("A".into()),
-            ModifiersState::SHIFT
-        ));
-        // 单按修饰键。
-        for named in [
-            NamedKey::Super,
-            NamedKey::Shift,
-            NamedKey::Control,
-            NamedKey::Alt,
-            NamedKey::CapsLock,
-        ] {
-            assert!(!closes_exited_tab(&Key::Named(named), none), "{named:?}");
-        }
-        // Cmd+T（新 tab 由命令表处理）、Cmd+Tab（切应用）。
-        assert!(!closes_exited_tab(
-            &Key::Character("t".into()),
-            ModifiersState::SUPER
-        ));
-        assert!(!closes_exited_tab(
-            &Key::Named(NamedKey::Tab),
-            ModifiersState::SUPER
-        ));
     }
 
     #[test]
@@ -5648,5 +5685,63 @@ mod tests {
         assert_eq!(link_action("no-scheme"), LinkAction::Refuse);
         assert_eq!(link_action("-a:b"), LinkAction::Refuse);
         assert_eq!(link_action(":nothing"), LinkAction::Refuse);
+    }
+
+    /// 剪贴板只记内容，以及每次读到了什么。
+    #[derive(Default)]
+    struct FakeClipboard {
+        text: Option<String>,
+        reads: Vec<Option<String>>,
+    }
+
+    struct FakeHost(Rc<std::cell::RefCell<FakeClipboard>>);
+
+    impl Host for FakeHost {
+        fn clipboard_read(&mut self) -> Option<String> {
+            let mut clip = self.0.borrow_mut();
+            let text = clip.text.clone();
+            clip.reads.push(text.clone());
+            text
+        }
+
+        fn clipboard_write(&mut self, text: String) {
+            self.0.borrow_mut().text = Some(text);
+        }
+    }
+
+    struct NoWake;
+
+    impl Waker for NoWake {
+        fn wake(&self) {}
+    }
+
+    #[test]
+    fn paste_right_after_a_clipboard_write_reads_the_new_text() {
+        use std::cell::RefCell;
+
+        let clip = Rc::new(RefCell::new(FakeClipboard {
+            text: Some("old".into()),
+            ..Default::default()
+        }));
+        let mut app = App::new(
+            Arc::new(NoWake),
+            Box::new(FakeHost(clip.clone())),
+            None,
+            config::Loaded {
+                config: Config::default(),
+                problems: Vec::new(),
+            },
+        );
+        let tab = TabList::default().open();
+        // 同一批消息里：程序用 OSC 52 写剪贴板，紧跟着用户按 ⌘V。写要在这一批里就生效。
+        app.main_message(UserEvent::CoreEvents(
+            tab,
+            vec![TermEvent::ClipboardStore {
+                kind: ClipboardKind::Clipboard,
+                data: b"new".to_vec(),
+            }],
+        ));
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().reads, [Some("new".to_owned())]);
     }
 }
