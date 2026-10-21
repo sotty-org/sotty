@@ -13,7 +13,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSControl, NSControlTextEditingDelegate, NSFont, NSLineBreakMode, NSTextField,
+    NSControl, NSControlTextEditingDelegate, NSFont, NSLineBreakMode, NSResponder, NSTextField,
     NSTextFieldDelegate, NSTextView, NSView,
 };
 use objc2_foundation::{NSNotification, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -43,7 +43,9 @@ type OnEnd = Box<dyn FnOnce(InlineEdit)>;
 pub(super) struct DelegateIvars {
     on_end: Cell<Option<OnEnd>>,
     field: OnceCell<Retained<NSTextField>>,
-    /// 编辑前的键盘焦点所在的视图，结束时还给它。
+    /// 编辑前窗口的第一响应者，结束时把焦点还给它。
+    focus: Retained<NSResponder>,
+    /// 叠输入框的那个 view。`focus` 已经不在窗口里时，焦点给它。
     view: Retained<NSView>,
 }
 
@@ -98,15 +100,20 @@ impl FieldDelegate {
         });
     }
 
-    /// 移走输入框。还在编辑时（焦点在输入框里）先把焦点还给原来的视图；焦点已经去了别处
-    /// （点了别的视图）就不抢回来。
+    /// 移走输入框。还在编辑时（焦点在输入框里）先把焦点还给编辑前的第一响应者，它已经不在
+    /// 这个窗口里了就给叠输入框的 view；焦点已经去了别处（点了别的视图）就不抢回来。
     fn dismiss(&self) {
         let field = self.field();
         if field.currentEditor().is_some()
             && let Some(window) = field.window()
         {
+            let ivars = self.ivars();
+            let focus: &NSResponder = match ivars.focus.downcast_ref::<NSView>() {
+                Some(view) if view.window().as_deref() != Some(&*window) => &ivars.view,
+                _ => &ivars.focus,
+            };
             // 这会让输入框结束编辑，`controlTextDidEndEditing:` 进来时 on_end 已经取走了。
-            window.makeFirstResponder(Some(&self.ivars().view));
+            window.makeFirstResponder(Some(focus));
         }
         field.removeFromSuperview();
     }
@@ -164,9 +171,12 @@ impl Drop for InlineField {
 /// 结束时在主线程上调用一次 `on_end`（见 [`InlineEdit`] 和模块文档）。view 还不在窗口里、
 /// 或者不在主线程上时，当场调用 `on_end(InlineEdit::Cancel)`，返回 None。
 ///
+/// 结束时键盘焦点还给编辑前窗口的第一响应者；它已经不在窗口里了，就给 `ns_view`。
+///
 /// # Safety
 ///
-/// `ns_view` 必须指向一个活着的 NSView，并且活得比返回的 [`InlineField`] 长。
+/// `ns_view` 在调用的那一刻必须指向一个活着的 NSView（之后输入框的 delegate 会 retain 它），
+/// 并且它能成为第一响应者（`acceptsFirstResponder` 为 YES，winit 的 view 就是）。
 pub unsafe fn inline_text_field(
     ns_view: NonNull<c_void>,
     rect: Rect,
@@ -198,9 +208,13 @@ pub unsafe fn inline_text_field(
     }
     field.setFrame(field_frame(&field, view, rect));
 
+    let focus = window
+        .firstResponder()
+        .unwrap_or_else(|| Retained::into_super(view.retain()));
     let delegate = FieldDelegate::alloc(mtm).set_ivars(DelegateIvars {
         on_end: Cell::new(Some(Box::new(on_end))),
         field: OnceCell::new(),
+        focus,
         view: view.retain(),
     });
     // SAFETY: NSObject 的 init。
@@ -217,6 +231,7 @@ pub unsafe fn inline_text_field(
 }
 
 /// 输入框在 view 坐标里的 frame：文字左边对齐 `rect` 的左边，文字区域和 `rect` 垂直居中对齐。
+/// `rect` 相对 view 看得见的左上角，所以要加上 bounds 的原点（winit 的 view 是 0，这里不依赖）。
 fn field_frame(field: &NSTextField, view: &NSView, rect: Rect) -> NSRect {
     let height = field.fittingSize().height;
     // 边框和文字之间的内边距：文字区域相对输入框左边的偏移。
@@ -231,14 +246,15 @@ fn field_frame(field: &NSTextField, view: &NSView, rect: Rect) -> NSRect {
             .x
         })
         .unwrap_or(0.0);
+    let bounds = view.bounds();
     let top = rect.y + (rect.h - height) / 2.0;
     let y = if view.isFlipped() {
-        top
+        bounds.origin.y + top
     } else {
-        view.bounds().size.height - top - height
+        bounds.origin.y + bounds.size.height - top - height
     };
     NSRect::new(
-        NSPoint::new(rect.x - inset, y),
+        NSPoint::new(bounds.origin.x + rect.x - inset, y),
         NSSize::new(rect.w + 2.0 * inset, height),
     )
 }

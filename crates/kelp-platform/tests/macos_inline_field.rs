@@ -60,6 +60,13 @@ mod macos {
         static FLIPPED: RefCell<bool> = const { RefCell::new(false) };
     }
 
+    fn terminal_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
+        // SAFETY: NSView 的指定初始化方法。
+        let view: Retained<TerminalView> =
+            unsafe { objc2::msg_send![TerminalView::alloc(mtm), initWithFrame: frame] };
+        Retained::into_super(view)
+    }
+
     const FONT: InlineFieldFont = InlineFieldFont {
         size: 13.0,
         weight: 0.0,
@@ -93,9 +100,7 @@ mod macos {
             };
             // SAFETY: 窗口由 Retained 持有，关闭时不能让 AppKit 再释放一次。
             unsafe { window.setReleasedWhenClosed(false) };
-            let view: Retained<TerminalView> =
-                unsafe { objc2::msg_send![TerminalView::alloc(mtm), initWithFrame: rect] };
-            let view: Retained<NSView> = Retained::into_super(view);
+            let view = terminal_view(mtm, rect);
             window.setContentView(Some(&view));
             window.makeFirstResponder(Some(&view));
             Fixture {
@@ -314,37 +319,69 @@ mod macos {
 
     /// 文字区域的左边是 `TITLE.x`，垂直中线和 `TITLE` 的中线重合，翻转不翻转都一样。
     fn text_lines_up_with_the_title(mtm: MainThreadMarker) {
-        for flipped in [false, true] {
+        // bounds 的原点不是 0 时也一样：rect 相对 view 看得见的左上角。
+        for (flipped, origin) in [
+            (false, NSPoint::new(0.0, 0.0)),
+            (true, NSPoint::new(0.0, 0.0)),
+            (false, NSPoint::new(30.0, -40.0)),
+            (true, NSPoint::new(30.0, -40.0)),
+        ] {
             let f = Fixture::new(mtm, flipped);
+            f.view.setBoundsOrigin(origin);
             let _edit = f.start("zsh");
             let field = f.field().expect("field");
             let frame = field.frame();
+            let bounds = f.view.bounds();
             let text = field
                 .cell()
                 .expect("cell")
                 .titleRectForBounds(field.bounds());
-            let left = frame.origin.x + text.origin.x;
+            let left = frame.origin.x - bounds.origin.x + text.origin.x;
             let top = if flipped {
-                frame.origin.y
+                frame.origin.y - bounds.origin.y
             } else {
-                f.view.bounds().size.height - frame.origin.y - frame.size.height
+                bounds.origin.y + bounds.size.height - frame.origin.y - frame.size.height
             };
             let middle = top + frame.size.height / 2.0;
-            println!("flipped={flipped}: frame={frame:?} text={text:?}");
-            assert!(
-                (left - TITLE.x).abs() < 0.5,
-                "flipped={flipped}: left {left}"
-            );
+            let case = format!("flipped={flipped} origin={origin:?}");
+            println!("{case}: frame={frame:?} text={text:?}");
+            assert!((left - TITLE.x).abs() < 0.5, "{case}: left {left}");
             assert!(
                 (middle - (TITLE.y + TITLE.h / 2.0)).abs() < 0.5,
-                "flipped={flipped}: middle {middle}"
+                "{case}: middle {middle}"
             );
             assert!(
                 (frame.size.width - 2.0 * text.origin.x - TITLE.w).abs() < 0.5,
-                "flipped={flipped}: width {}",
+                "{case}: width {}",
                 frame.size.width
             );
         }
+    }
+
+    /// 焦点原来在另一个 view 上：结束后回到那个 view；那个 view 中途离开了窗口，就回到叠输入框
+    /// 的 view。
+    fn focus_goes_back_to_where_it_was(mtm: MainThreadMarker) {
+        let f = Fixture::new(mtm, false);
+        let other = terminal_view(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0)),
+        );
+        f.view.addSubview(&other);
+        let other_responder: &NSResponder = &other;
+
+        f.window.makeFirstResponder(Some(&other));
+        let _edit = f.start("zsh");
+        f.key("\r", RETURN);
+        assert_eq!(f.take(), [InlineEdit::Commit("zsh".into())]);
+        assert!(f.field().is_none());
+        assert!(f.window.firstResponder().as_deref() == Some(other_responder));
+
+        f.window.makeFirstResponder(Some(&other));
+        let _edit = f.start("zsh");
+        other.removeFromSuperview();
+        f.key("\r", RETURN);
+        assert_eq!(f.take(), [InlineEdit::Commit("zsh".into())]);
+        f.assert_gone("old focus removed", true);
     }
 
     /// Edit 菜单的 Undo、Redo 只对输入框起作用：编辑时 Cmd+Z 撤销、Shift+Cmd+Z 重做；没在编辑
@@ -448,6 +485,10 @@ mod macos {
                 a_view_without_a_window_cancels_at_once,
             ),
             ("text_lines_up_with_the_title", text_lines_up_with_the_title),
+            (
+                "focus_goes_back_to_where_it_was",
+                focus_goes_back_to_where_it_was,
+            ),
             (
                 "undo_and_redo_through_the_menu",
                 undo_and_redo_through_the_menu,
