@@ -46,6 +46,9 @@
 # Color that unfocused split panes are dimmed toward: "#rrggbb", or "background" for the theme's background.
 # unfocused_split_fill = "#000000"
 
+# Opacity of the terminal background, from 0 to 1 (opaque). Text and colored cells stay opaque.
+# background_opacity = 1
+
 # [shell]
 
 # Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.

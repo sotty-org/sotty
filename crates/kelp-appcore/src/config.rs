@@ -94,6 +94,9 @@ pub struct WindowConfig {
     pub unfocused_split_opacity: f32,
     /// 变暗往哪个颜色压。
     pub unfocused_split_fill: SplitFill,
+    /// 终端默认背景的不透明度，0–1，1 是不透明（kelp-render.md §7.6）。程序设了背景色的格子、
+    /// 文字、tab 栏和侧栏不受影响。
+    pub background_opacity: f32,
 }
 
 /// `window.unfocused_split_fill`。
@@ -132,6 +135,7 @@ impl Default for Config {
                 sidebar_width: chrome::DEFAULT_SIDEBAR,
                 unfocused_split_opacity: split_chrome::DEFAULT_UNFOCUSED_OPACITY,
                 unfocused_split_fill: SplitFill::Color(split_chrome::DEFAULT_UNFOCUSED_FILL),
+                background_opacity: 1.0,
             },
             shell: ShellConfig { integration: true },
         }
@@ -154,6 +158,7 @@ const KNOWN: &[(&str, &[&str])] = &[
             "sidebar_width",
             "unfocused_split_opacity",
             "unfocused_split_fill",
+            "background_opacity",
         ],
     ),
     ("shell", &["integration"]),
@@ -205,6 +210,14 @@ const LIMITS: &[(&str, Limits)] = &[
             min: chrome::MIN_SIDEBAR,
             max: chrome::MAX_SIDEBAR,
             step: 1.0,
+        },
+    ),
+    (
+        "window.background_opacity",
+        Limits::Number {
+            min: 0.0,
+            max: 1.0,
+            step: 0.05,
         },
     ),
 ];
@@ -584,6 +597,23 @@ fn parse_full(
             config.window.unfocused_split_opacity = opacity;
         }
     }
+    if let Some(opacity) = window.number("background_opacity", p) {
+        if !opacity.is_finite() {
+            p.bad(
+                "window",
+                "background_opacity",
+                "window.background_opacity is not a number".to_owned(),
+            );
+        } else if !(0.0..=1.0).contains(&opacity) {
+            let clamped = opacity.clamp(0.0, 1.0);
+            p.problems.push(format!(
+                "window.background_opacity {opacity} is outside 0–1; using {clamped}"
+            ));
+            config.window.background_opacity = clamped;
+        } else {
+            config.window.background_opacity = opacity;
+        }
+    }
     if let Some(fill) = window.string("unfocused_split_fill", p) {
         match parse_split_fill(&fill) {
             Some(fill) => config.window.unfocused_split_fill = fill,
@@ -663,6 +693,9 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
         }
         ("window", "unfocused_split_fill") => {
             c.window.unfocused_split_fill = p.window.unfocused_split_fill
+        }
+        ("window", "background_opacity") => {
+            c.window.background_opacity = p.window.background_opacity
         }
         ("shell", "") => c.shell = p.shell.clone(),
         ("shell", "integration") => c.shell.integration = p.shell.integration,
@@ -942,6 +975,11 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
         "Color that unfocused split panes are dimmed toward: \"#rrggbb\", or \"background\" for the theme's background.",
     ),
     (
+        "window",
+        "background_opacity",
+        "Opacity of the terminal background, from 0 to 1 (opaque). Text and colored cells stay opaque.",
+    ),
+    (
         "shell",
         "integration",
         "Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.",
@@ -1006,6 +1044,7 @@ fn default_text(c: &Config, section: &str, key: &str) -> String {
         ("window", "unfocused_split_fill") => {
             string(&split_fill_name(c.window.unfocused_split_fill))
         }
+        ("window", "background_opacity") => c.window.background_opacity.to_string(),
         ("shell", "integration") => c.shell.integration.to_string(),
         _ => unreachable!("no template value for {section}.{key}"),
     }
@@ -1441,6 +1480,42 @@ mod tests {
             SplitFill::Background
         );
         assert_eq!(reloaded.config.window.unfocused_split_opacity, 0.4);
+    }
+
+    /// 透明背景：默认 1（不透明）；超出 0–1 夹到边上并提示；不是数时用默认值，重载时保留旧值。
+    #[test]
+    fn background_opacity_setting() {
+        assert_eq!(Config::default().window.background_opacity, 1.0);
+        let read = |text: &str| {
+            let loaded = parse(&format!("[window]\nbackground_opacity = {text}\n"));
+            (loaded.config.window.background_opacity, loaded.problems)
+        };
+        for (text, want) in [("0.85", 0.85), ("0", 0.0), ("1", 1.0)] {
+            let (got, problems) = read(text);
+            assert_eq!(got, want, "{text}");
+            assert!(problems.is_empty(), "{text}: {problems:?}");
+        }
+        for (text, want) in [("-0.5", 0.0), ("1.5", 1.0)] {
+            let (got, problems) = read(text);
+            assert_eq!(got, want, "{text}");
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("background_opacity"), "{problems:?}");
+        }
+        for bad in ["nan", "inf", "\"half\""] {
+            let (got, problems) = read(bad);
+            assert_eq!(got, 1.0, "{bad}");
+            assert_eq!(problems.len(), 1, "{bad}: {problems:?}");
+        }
+
+        let mut previous = Config::default();
+        previous.window.background_opacity = 0.8;
+        let reloaded = parse_text(
+            "[window]\nbackground_opacity = \"clear\"\n",
+            &previous,
+            KEEP_PREVIOUS,
+        )
+        .unwrap();
+        assert_eq!(reloaded.config.window.background_opacity, 0.8);
     }
 
     #[test]

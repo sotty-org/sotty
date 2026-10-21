@@ -8,14 +8,18 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{ClassType, MainThreadMarker, sel};
 use objc2_app_kit::{
     NSApplication, NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow,
-    NSWindowButton, NSWindowStyleMask,
+    NSWindowButton, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
-use objc2_foundation::{NSRect, NSString, NSUserDefaults};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSOperationQueue, NSRect, NSString, NSUserDefaults,
+};
 
 use crate::window::{DoubleClickAction, Rect, TitlebarMetrics, parse_double_click_action};
 
@@ -228,10 +232,14 @@ pub fn double_click_interval() -> std::time::Duration {
 /// 设置窗口背景色（sRGB）。内容还没画出来时（比如 live resize 的边缘）露出的就是它，
 /// 设成主题的终端背景色，避免闪一下系统默认的白色或灰色。
 ///
+/// `opacity` 小于 1（透明背景，kelp-render.md §7.6）时窗口设成非 opaque，背景换成几乎全透明的白色，
+/// 透出来多少由渲染器画的内容决定；不用完全透明的 clear：【推断】完全透明的像素上点击会穿透到
+/// 下面的窗口（Ghostty 也用 alpha 0.001 的白色）。等于 1 时窗口 opaque，和没有这个设置时一样。
+///
 /// # Safety
 ///
 /// `ns_view` 必须指向一个活着的 NSView。
-pub unsafe fn set_window_background(ns_view: NonNull<c_void>, rgb: [u8; 3]) {
+pub unsafe fn set_window_background(ns_view: NonNull<c_void>, rgb: [u8; 3], opacity: f32) {
     if MainThreadMarker::new().is_none() {
         return;
     }
@@ -240,10 +248,74 @@ pub unsafe fn set_window_background(ns_view: NonNull<c_void>, rgb: [u8; 3]) {
     let Some(window) = view.window() else {
         return;
     };
-    let [r, g, b] = rgb.map(|c| c as f64 / 255.0);
-    window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        r, g, b, 1.0,
-    )));
+    let transparent = opacity < 1.0;
+    let color = if transparent {
+        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.001)
+    } else {
+        let [r, g, b] = rgb.map(|c| c as f64 / 255.0);
+        NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0)
+    };
+    if window.isOpaque() == transparent {
+        window.setOpaque(!transparent);
+        // 非 opaque 窗口的阴影按内容的 alpha 算，切换后重算
+        window.invalidateShadow();
+    }
+    window.setBackgroundColor(Some(&color));
+}
+
+/// 透明背景这时要不要退回不透明（kelp-render.md §7.6）：`ns_view` 所在窗口在原生全屏里（全屏 Space
+/// 里窗口后面没有桌面，透明只会让画面变暗，Ghostty 也这样做），或者系统开了"减少透明度"
+/// （辅助功能 → 显示）。不在主线程、view 不在窗口里时只看"减少透明度"。
+///
+/// # Safety
+///
+/// `ns_view` 必须指向一个活着的 NSView。
+pub unsafe fn window_wants_opaque(ns_view: NonNull<c_void>) -> bool {
+    if MainThreadMarker::new().is_none() {
+        return reduce_transparency();
+    }
+    // SAFETY: 调用方保证。
+    let view = unsafe { view_ref(ns_view) };
+    let fullscreen = view
+        .window()
+        .is_some_and(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen));
+    fullscreen || reduce_transparency()
+}
+
+/// 系统设置 → 辅助功能 → 显示 → 减少透明度。
+pub fn reduce_transparency() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
+}
+
+/// 辅助功能的显示选项（包括"减少透明度"）变化的观察者，drop 时注销。
+pub struct DisplayOptionsObserver {
+    center: Retained<NSNotificationCenter>,
+    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+impl Drop for DisplayOptionsObserver {
+    fn drop(&mut self) {
+        let token: &AnyObject = self.token.as_ref();
+        // SAFETY: token 是这个 center 的 addObserverForName 返回的。
+        unsafe { self.center.removeObserver(token) };
+    }
+}
+
+/// 辅助功能的显示选项变了时，在主线程上调 `changed`。用户在系统设置里改的时候 Kelp 多半不在
+/// 前台，事件循环不一定醒，这个回调负责叫醒它，再由前端重新读 [`window_wants_opaque`]。
+pub fn observe_display_options(changed: impl Fn() + 'static) -> DisplayOptionsObserver {
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let block = RcBlock::new(move |_: NonNull<NSNotification>| changed());
+    // SAFETY: 在 main queue 上回调，block 不会跑到别的线程；名字是 AppKit 的常量。
+    let token = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
+            None,
+            Some(&NSOperationQueue::mainQueue()),
+            &block,
+        )
+    };
+    DisplayOptionsObserver { center, token }
 }
 
 /// key window 是不是 `ns_view` 所在窗口以外的窗口（比如设置窗口）。`ns_view` 所在窗口上的

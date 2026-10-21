@@ -66,8 +66,13 @@ pub enum WindowEffect {
     SetMinSize(f32, f32),
     /// 窗口外观（红绿灯、原生控件的明暗）：None 交还给系统，跟随系统明暗。
     SetAppearance(Option<Appearance>),
-    /// 窗口背景色（终端背景色）：live resize 时露出来的边缘不闪白。
-    SetBackground([u8; 3]),
+    /// 窗口背景：终端背景色，live resize 时露出来的边缘不闪白；`opacity` 是终端背景实际的不透明度
+    /// （`window.background_opacity`，渲染器不支持透明时是 1）。1 时窗口 opaque、背景色就是 `rgb`；
+    /// 小于 1 时窗口要设成非 opaque，背景几乎全透明，透明由渲染器画的内容决定。
+    SetBackground {
+        rgb: [u8; 3],
+        opacity: f32,
+    },
     SetCursor(CursorShape),
     /// 输入法候选窗对准的位置，逻辑 pt，相对 view 左上角。只在变化时发。
     SetImeRect(Rect),
@@ -123,7 +128,11 @@ impl std::fmt::Debug for WindowEffect {
             Self::ToggleFullscreen => f.write_str("ToggleFullscreen"),
             Self::SetMinSize(w, h) => f.debug_tuple("SetMinSize").field(w).field(h).finish(),
             Self::SetAppearance(a) => f.debug_tuple("SetAppearance").field(a).finish(),
-            Self::SetBackground(rgb) => f.debug_tuple("SetBackground").field(rgb).finish(),
+            Self::SetBackground { rgb, opacity } => f
+                .debug_struct("SetBackground")
+                .field("rgb", rgb)
+                .field("opacity", opacity)
+                .finish(),
             Self::SetCursor(shape) => f.debug_tuple("SetCursor").field(shape).finish(),
             Self::SetImeRect(rect) => f.debug_tuple("SetImeRect").field(rect).finish(),
             Self::ImeCancel => f.write_str("ImeCancel"),

@@ -182,6 +182,9 @@ pub struct App {
     /// 给菜单的 validateMenuItem 用的状态快照，每轮事件之后同步。
     #[cfg(target_os = "macos")]
     menu_state: Rc<MenuState>,
+    /// "减少透明度"之类的辅助功能显示选项变了时叫醒事件循环（`sync_force_opaque` 再去读）。
+    #[cfg(target_os = "macos")]
+    display_options: Option<kelp_platform::DisplayOptionsObserver>,
 }
 
 /// AppKit 问菜单项能不能用时，App 正被事件循环借着，拿不到。所以 App 每轮事件之后把要用的
@@ -243,6 +246,8 @@ impl App {
             menu_bar: None,
             #[cfg(target_os = "macos")]
             menu_state: Rc::default(),
+            #[cfg(target_os = "macos")]
+            display_options: None,
         }
     }
 
@@ -337,6 +342,17 @@ impl App {
             #[cfg(target_os = "macos")]
             sheet: Rc::default(),
         });
+        #[cfg(target_os = "macos")]
+        {
+            // 用户在系统设置里改"减少透明度"时 Kelp 多半不在前台，事件循环不一定醒，靠它叫醒。
+            // 发 RenderWake 只是为了叫醒（顺带重画一帧），about_to_wait 里再读。
+            let main_tx = self.session.main_tx();
+            self.display_options = Some(kelp_platform::observe_display_options(move || {
+                main_tx.send(MainMsg::RenderWake);
+            }));
+            // 窗口显示之前就定下来，第一帧就对
+            self.sync_force_opaque();
+        }
         // 主题定下的窗口外观和背景色要在显示之前设好（窗口还隐藏着，第一帧就是对的颜色）。
         self.flush(event_loop);
         // 先显示再推标题栏几何：显示前读到的可能还是旧的（之后有变化由每轮的
@@ -350,13 +366,25 @@ impl App {
         Ok(())
     }
 
-    /// 终端窗口的 NSView。只用来比较指针（[`kelp_platform::key_window_is_elsewhere`]）。
+    /// 终端窗口的 NSView：比较指针（[`kelp_platform::key_window_is_elsewhere`]），以及查它所在窗口
+    /// 是不是全屏（[`kelp_platform::window_wants_opaque`]）。
     #[cfg(target_os = "macos")]
     fn ns_view(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
         let handle = self.window.as_ref()?.window.window_handle().ok()?;
         match handle.as_raw() {
             RawWindowHandle::AppKit(handle) => Some(handle.ns_view),
             _ => None,
+        }
+    }
+
+    /// 透明背景要不要暂时退回不透明（原生全屏、"减少透明度"），推给 Session。每轮推一次：
+    /// 进出全屏都有 Resized，"减少透明度"变了有 `display_options` 叫醒。
+    #[cfg(target_os = "macos")]
+    fn sync_force_opaque(&mut self) {
+        if let (Some(id), Some(view)) = (self.window.as_ref().map(|w| w.id), self.ns_view()) {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            let opaque = unsafe { kelp_platform::window_wants_opaque(view) };
+            self.session.set_force_opaque(id, opaque);
         }
     }
 
@@ -506,14 +534,14 @@ impl App {
                 .window
                 .set_min_inner_size(Some(LogicalSize::new(width, height))),
             WindowEffect::SetAppearance(appearance) => w.window.set_theme(appearance.map(to_winit)),
-            WindowEffect::SetBackground(rgb) => {
+            WindowEffect::SetBackground { rgb, opacity } => {
                 #[cfg(target_os = "macos")]
                 if let Some(view) = ns_view {
                     // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-                    unsafe { kelp_platform::set_window_background(view, rgb) };
+                    unsafe { kelp_platform::set_window_background(view, rgb, opacity) };
                 }
                 #[cfg(not(target_os = "macos"))]
-                let _ = rgb;
+                let _ = (rgb, opacity);
             }
             WindowEffect::SetCursor(shape) => w.window.set_cursor(match shape {
                 CursorShape::Default => CursorIcon::Default,
@@ -801,6 +829,8 @@ impl ApplicationHandler<()> for App {
         }
         #[cfg(target_os = "macos")]
         self.session.set_app_active(kelp_platform::app_is_active());
+        #[cfg(target_os = "macos")]
+        self.sync_force_opaque();
         self.session
             .set_double_click_interval(crate::mouse_input::multi_click());
         let wake = self.session.tick(Instant::now());

@@ -237,6 +237,8 @@ struct WindowState {
     frame_wanted: Cell<bool>,
     /// 这一轮拖进来的文件（[`Session::file_dropped`]），tick 时一起粘贴。
     dropped: Vec<PathBuf>,
+    /// 透明背景暂时退回不透明：原生全屏，或者系统开了"减少透明度"（[`Session::set_force_opaque`]）。
+    force_opaque: bool,
 }
 
 pub struct Session {
@@ -1082,9 +1084,9 @@ impl Session {
             return;
         }
         let palette = theme.palette();
-        self.effects
-            .push_window(w.id, WindowEffect::SetBackground(background_rgb(&theme)));
         w.renderer.set_theme(theme);
+        self.effects
+            .push_window(w.id, window_background(&w.renderer));
         w.tab_bar = None;
         w.status = None;
         for pane in self.panes.values() {
@@ -1573,8 +1575,9 @@ impl Session {
             self.theme_problems = resolved.problems;
             self.apply_theme(resolved.theme);
         }
-        // 失焦变暗的设置每帧读，重画一帧就用上了。
+        // 失焦变暗的设置每帧读，重画一帧就用上了。背景不透明度要交给渲染器，窗口跟着切换 opaque。
         if changes.window {
+            self.sync_background_opacity();
             self.redraw();
         }
         // tab_position 变了、sidebar_width 改了侧栏宽度（`reload_config` 里）都要重新划分窗口。
@@ -3548,10 +3551,7 @@ impl Session {
                 }),
             )
         }?;
-        self.effects.push_window(
-            id,
-            WindowEffect::SetBackground(background_rgb(renderer.theme())),
-        );
+        self.effects.push_window(id, window_background(&renderer));
         // 侧栏的宽度和折叠状态：状态文件里有就用它，没有用配置的宽度。
         if let Some(path) = &self.state_path {
             self.sidebar = state_file::initial_sidebar(
@@ -3604,6 +3604,7 @@ impl Session {
             sheets: Sheets::default(),
             frame_wanted: Cell::new(false),
             dropped: Vec::new(),
+            force_opaque: false,
         });
         Ok(())
     }
@@ -3694,6 +3695,36 @@ impl Session {
 
     pub fn set_app_active(&mut self, active: bool) {
         self.app_active = active;
+    }
+
+    /// 透明背景要不要暂时退回不透明（kelp-render.md §7.6）：窗口在原生全屏里，或者系统开了
+    /// "减少透明度"。前端每轮推，没变时什么也不做；变了就切换渲染器和窗口背景并重画。
+    pub fn set_force_opaque(&mut self, win: WindowId, on: bool) {
+        let Some(w) = self.window.as_mut().filter(|w| w.id == win) else {
+            return;
+        };
+        if w.force_opaque != on {
+            w.force_opaque = on;
+            self.sync_background_opacity();
+        }
+    }
+
+    /// 把生效的背景不透明度（配置的值，暂时退回不透明时是 1）交给渲染器；变了就让窗口跟着切换
+    /// opaque，并重画一帧。
+    fn sync_background_opacity(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        let want = if w.force_opaque {
+            1.0
+        } else {
+            self.config.window.background_opacity
+        };
+        if w.renderer.background_opacity() == want {
+            return;
+        }
+        w.renderer.set_background_opacity(want);
+        self.effects
+            .push_window(w.id, window_background(&w.renderer));
+        self.redraw();
     }
 
     /// 标题栏几何。平时只记下来：窗口尺寸、scale 变化时的重排和每轮 [`Session::tick`] 里的
@@ -4743,10 +4774,14 @@ fn chrome_colors(ui: &UiColors, focused: bool) -> UiColors {
     colors
 }
 
-/// 窗口背景色用终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。
-fn background_rgb(theme: &Theme) -> [u8; 3] {
-    let bg = theme.terminal.bg;
-    [bg.r, bg.g, bg.b]
+/// 窗口背景色用终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。不透明度用渲染器
+/// 实际画出来的（kelp-render.md §7.6）。
+fn window_background(renderer: &Renderer) -> WindowEffect {
+    let bg = renderer.theme().terminal.bg;
+    WindowEffect::SetBackground {
+        rgb: [bg.r, bg.g, bg.b],
+        opacity: renderer.background_alpha(),
+    }
 }
 
 /// 上次露出活动 tab 之后，活动 tab、tab 数和布局都没变。
@@ -6505,6 +6540,90 @@ mod tests {
         });
         h.app.take_frames_wanted(&mut wanted);
         assert_eq!(wanted, [WIN]);
+    }
+
+    /// 背景不透明度热重载：渲染器、layer 和窗口背景一起在 1 和小于 1 之间来回切，并重画一帧。
+    /// layer 是真的 CAMetalLayer（不挂在窗口上），opaque 由 wgpu 按 alpha mode 设。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn background_opacity_reloads_without_restart() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let bg = h.app.window.as_ref().unwrap().renderer.theme().terminal.bg;
+        let mut backgrounds = Vec::new();
+        drain(&mut h.app, |_| {});
+        assert!(h._layer.isOpaque(), "默认 1 时 layer 是 opaque");
+        for (opacity, opaque) in [(0.8, false), (1.0, true), (0.5, false)] {
+            h.app.config.window.background_opacity = opacity;
+            h.app.apply_config(&reload::Changes {
+                window: true,
+                ..Default::default()
+            });
+            assert_eq!(h._layer.isOpaque(), opaque, "{opacity}");
+            let renderer = &h.app.window.as_ref().unwrap().renderer;
+            assert_eq!(renderer.background_alpha(), opacity);
+            let mut wanted = Vec::new();
+            h.app.take_frames_wanted(&mut wanted);
+            assert_eq!(wanted, [WIN], "{opacity}");
+            drain(&mut h.app, |effect| {
+                if let Effect::Window(WIN, WindowEffect::SetBackground { rgb, opacity }) = effect {
+                    backgrounds.push((rgb, opacity));
+                }
+            });
+        }
+        let rgb = [bg.r, bg.g, bg.b];
+        assert_eq!(backgrounds, [(rgb, 0.8), (rgb, 1.0), (rgb, 0.5)]);
+
+        // 原生全屏或"减少透明度"：退回不透明；期间改配置不切换；恢复后用最新的配置
+        let mut sent = Vec::new();
+        let mut step = |h: &mut Offscreen, force: Option<bool>, opacity: f32| {
+            if let Some(on) = force {
+                h.app.set_force_opaque(WIN, on);
+            } else {
+                h.app.config.window.background_opacity = opacity;
+                h.app.apply_config(&reload::Changes {
+                    window: true,
+                    ..Default::default()
+                });
+            }
+            drain(&mut h.app, |effect| {
+                if let Effect::Window(WIN, WindowEffect::SetBackground { opacity, .. }) = effect {
+                    sent.push(opacity);
+                }
+            });
+            (
+                h._layer.isOpaque(),
+                h.app.window.as_ref().unwrap().renderer.background_alpha(),
+            )
+        };
+        assert_eq!(step(&mut h, Some(true), 0.0), (true, 1.0));
+        assert_eq!(
+            step(&mut h, Some(true), 0.0),
+            (true, 1.0),
+            "没变时不重复切换"
+        );
+        assert_eq!(step(&mut h, None, 0.7), (true, 1.0), "退回期间改配置");
+        assert_eq!(step(&mut h, Some(false), 0.0), (false, 0.7));
+        assert_eq!(sent, [1.0, 0.7]);
+        // 别的窗口 id 不管
+        h.app.set_force_opaque(WindowId(99), true);
+        assert!(!h._layer.isOpaque());
+
+        // 只改了别的 [window] 设置：不再发窗口背景
+        h.app.config.window.unfocused_split_opacity = 0.4;
+        h.app.apply_config(&reload::Changes {
+            window: true,
+            ..Default::default()
+        });
+        drain(&mut h.app, |effect| {
+            assert!(
+                !matches!(
+                    effect,
+                    Effect::Window(_, WindowEffect::SetBackground { .. })
+                ),
+                "{effect:?}"
+            );
+        });
     }
 
     /// 改名作用于 tab：tab 里每个 pane 都显示这个名字，焦点换到哪个 pane 都一样。

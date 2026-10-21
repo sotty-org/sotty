@@ -23,6 +23,7 @@ pub fn render_config(config: &Config) -> RenderConfig {
         },
         minimum_contrast: config.text.minimum_contrast,
         bold_is_bright: config.text.bold_is_bright,
+        background_opacity: config.window.background_opacity,
         ..Default::default()
     }
 }

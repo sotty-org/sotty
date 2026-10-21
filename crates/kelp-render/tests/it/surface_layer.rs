@@ -74,3 +74,51 @@ fn renderer_drives_a_host_owned_metal_layer() {
     present_one(&mut r);
     drop(r);
 }
+
+/// 透明背景：wgpu 实际报告的非 Opaque 模式让 layer 变成非 opaque，照样能 present；
+/// 不透明度回到 1 时 layer 回到 opaque（和默认的路径一样）
+#[test]
+fn transparent_background_makes_the_layer_non_opaque() {
+    let layer = CAMetalLayer::new();
+    let cfg = RenderConfig {
+        background_opacity: 0.9,
+        ..Default::default()
+    };
+    let ptr = &*layer as *const CAMetalLayer as *mut std::ffi::c_void;
+    // SAFETY: layer 是 CAMetalLayer，活到函数结束，renderer 在它之前 drop
+    let mut r = unsafe {
+        Renderer::new_unsafe(
+            GpuContext::new().unwrap(),
+            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
+            (320, 200),
+            2.0,
+            cfg,
+            Arc::new(|| {}),
+        )
+    }
+    .unwrap();
+    let mode = r.surface_alpha_mode().unwrap();
+    assert_ne!(
+        mode,
+        wgpu::CompositeAlphaMode::Opaque,
+        "wgpu 没有报告非 Opaque 模式"
+    );
+    assert!(!layer.isOpaque());
+    assert_eq!(r.background_alpha(), 0.9);
+    present_one(&mut r);
+
+    r.set_background_opacity(1.0);
+    assert_eq!(
+        r.surface_alpha_mode(),
+        Some(wgpu::CompositeAlphaMode::Opaque)
+    );
+    assert!(layer.isOpaque());
+    assert_configured(&layer, (320, 200), RenderConfig::default().frame_latency);
+    present_one(&mut r);
+
+    r.set_background_opacity(0.3);
+    assert_eq!(r.surface_alpha_mode(), Some(mode));
+    assert!(!layer.isOpaque());
+    present_one(&mut r);
+    drop(r);
+}
