@@ -986,3 +986,20 @@ pub enum Place {
 - 换包：在 `mktemp -d` 建的临时目录里组装、签名、校验，全部通过后用 `ditto` 拷到输出目录里的 `.Kelp.app.XXXXXX`，再校验一次，删掉旧的 Kelp.app 后改名。中途失败时旧包还在；正常失败或 Ctrl-C 时 trap 会删掉临时目录。【实测】这个临时目录在用户的临时目录 `/var/folders/…/T` 下，本机（macOS 27）的 `mktemp -d` 不看 TMPDIR，加 `-t` 也一样，和 man page 说的不一致；只有 `-p` 生效。【限制】SIGKILL 时 trap 不运行：组装到一半的包留在那个临时目录里（【推断】系统会定期清理 /var/folders 下的旧文件，没核实周期）；只有恰好在最后拷贝的几秒内被杀，输出目录里才会留下 `.Kelp.app.XXXXXX`，可以直接删掉。
 - LANG：从 Finder 启动时没有 LANG，pane.rs 给子进程设 `en_US.UTF-8`（只要编码是 UTF-8，中文显示就没问题）。按系统语言拼 locale 的事 v1 不做（和 kelp-aa 对过）。
 - 没做的：universal 二进制、Developer ID 签名和公证、dmg、Sparkle 之类的更新。
+
+## 12. Known limitations
+
+用户用得到、但 v1 不修的限制，按功能分。细节和原因在各自的设计文档里，这里只写用户会看到什么。
+
+### 12.1 zsh shell integration（`docs/design/shell-integration.md` §5、§9）
+
+- **只支持 zsh**：bash、fish 没有集成。这时 tab 标题没有目录和命令行，⌘T 的目录用 shell 进程的 cwd（物理路径，比如 `/private/tmp` 而不是 `/tmp`），`kelp` 命令不在 PATH 里，要用 `$KELP_BIN_DIR/kelp`。`[shell] integration = false` 时也一样。
+- **`exec zsh` 之后这个 tab 没有集成**：新的 zsh 读的是用户自己的配置，不会再发目录和提示符标记。在 tab 里再敲 `zsh`、`sudo -s`、tmux 里的 shell、ssh 到远端的 shell 也都没有集成。
+  - 在嵌套 shell 里期间，外层 shell 认为命令还在跑：在提示符下按 ^L 不会把之前的输出推进 scrollback，按没有集成处理；
+  - 如果用户的 `.zshrc` 重设了 PATH，这些 shell 里找不到 `kelp` 命令。
+- **zkbd 的键盘定义找不到**：`/etc/zshrc` 在注入期间到 Kelp 的目录里找 zkbd 文件。用 zkbd 的用户可以关掉集成（`[shell] integration = false`）。
+- **oh-my-zsh 或 `DISABLE_AUTO_TITLE=true`**：标题由 oh-my-zsh 或用户自己设，Kelp 不设；目录和提示符标记照常。
+- **用户的 `.zlogin` 往 `precmd_functions` 最前面插 hook**（比如把 direnv 的 hook 写在 `.zlogin` 里）：那个 hook 会把 Kelp 加的 PATH 还原掉，`kelp` 命令要用 `$KELP_BIN_DIR/kelp`。
+- **Kelp 退出后**：还活着的 shell 里，`KELP_BIN_DIR`、`KELP_SOCKET` 指向的东西已经删了，`kelp` 命令失效。
+- **用户的 `.zprofile` 里 `setopt NO_RCS`**：zsh 读完 `.zprofile` 就停，`$ZDOTDIR` 留在 Kelp 的目录（不导出，子进程拿不到），没有集成。
+- **用户手动 `zsh -f`**：不读任何启动文件，当然也没有集成。

@@ -844,6 +844,158 @@ precmd_functions=(__restore_path ${precmd_functions[@]})"#;
         assert!(!text.contains("\x1b]133;A\x07\x1b]133;A\x07"), "{text:?}");
     }
 
+    /// OSC 7 的路径编码：只有安全字符时原样输出（快路径），否则走替换，两种都要和逐字节
+    /// 百分号编码的结果一模一样。直接用 `zsh -f` 调 `.zshrc` 里的函数，cd 进真实的目录。
+    /// 仓库里 `.zshrc` 的 `__kelp_update_cwd` 原文。没有 /bin/zsh 时是 `None`。
+    #[cfg(unix)]
+    fn update_cwd_function() -> Option<String> {
+        if !Path::new("/bin/zsh").exists() {
+            eprintln!("skipped: no /bin/zsh");
+            return None;
+        }
+        let rc = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("shell-integration/zsh/.zshrc"),
+        )
+        .unwrap();
+        let start = rc.find("__kelp_update_cwd() {").unwrap();
+        let end = start + rc[start..].find("\n}\n").unwrap() + 3;
+        Some(rc[start..end].to_owned())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cwd_is_percent_encoded_byte_by_byte() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let Some(function) = update_cwd_function() else {
+            return;
+        };
+        let zsh = Path::new("/bin/zsh");
+
+        let tmp = tempfile::tempdir().unwrap();
+        // 物理路径，和 cd 以后的 $PWD 一致
+        let base = tmp.path().canonicalize().unwrap();
+        let names: [&[u8]; 8] = [
+            b"plain/a-b_c.d~e",
+            b"a b",
+            b"50%",
+            "测试 图".as_bytes(),
+            b"two\nlines",
+            b"q'\"`$!*?[]{}()<>|&;#^\\",
+            b"\xff\x01\x7f",
+            // 快路径的字符和要编码的字符在同一个路径里：替换用的字符集漏掉哪个都会被抓到
+            b"a-b_c.d~e f",
+        ];
+        let mut dirs: Vec<PathBuf> = names
+            .iter()
+            .map(|name| base.join(OsStr::from_bytes(name)))
+            .collect();
+        // 每个字节值各一个目录（'/' 除外）
+        dirs.extend(
+            (1..=255u8)
+                .filter(|&b| b != b'/')
+                .map(|b| base.join(OsStr::from_bytes(&[b'x', b, b'y']))),
+        );
+        for dir in &dirs {
+            // APFS 只接受 UTF-8 的文件名（EILSEQ）。这样的路径下面直接设 $PWD。
+            if let Err(err) = std::fs::create_dir_all(dir) {
+                assert_eq!(err.raw_os_error(), Some(libc::EILSEQ), "{dir:?}: {err}");
+            }
+        }
+
+        let script = format!(
+            "{function}HOST=h\nfor d in \"$@\"; do if [[ -d $d ]]; then builtin cd -q -- \"$d\"; else PWD=$d; fi; __kelp_update_cwd; print -n '\\0'; done"
+        );
+        let out = std::process::Command::new(zsh)
+            .args(["-f", "-c", &script, "zsh"])
+            .args(&dirs)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let got: Vec<&[u8]> = out
+            .stdout
+            .strip_suffix(b"\0")
+            .unwrap()
+            .split(|&b| b == 0)
+            .collect();
+        assert_eq!(got.len(), dirs.len());
+
+        let encode = |path: &Path| {
+            let mut seq = b"\x1b]7;file://h".to_vec();
+            for &b in path.as_os_str().as_bytes() {
+                if b.is_ascii_alphanumeric() || b"/._~-".contains(&b) {
+                    seq.push(b);
+                } else {
+                    seq.extend(format!("%{b:02X}").bytes());
+                }
+            }
+            seq.push(0x07);
+            seq
+        };
+        for (dir, got) in dirs.iter().zip(&got) {
+            assert_eq!(
+                String::from_utf8_lossy(got),
+                String::from_utf8_lossy(&encode(dir)),
+                "{dir:?}"
+            );
+            assert_eq!(*got, encode(dir), "{dir:?}");
+        }
+        // 快路径原样输出；其余几个按字节编码
+        let tail = |i: usize| {
+            String::from_utf8_lossy(got[i])
+                .rsplit_once('/')
+                .unwrap()
+                .1
+                .to_owned()
+        };
+        assert_eq!(tail(0), "a-b_c.d~e\x07");
+        assert_eq!(tail(2), "50%25\x07");
+        assert_eq!(tail(3), "%E6%B5%8B%E8%AF%95%20%E5%9B%BE\x07");
+        assert_eq!(tail(4), "two%0Alines\x07");
+        assert_eq!(tail(6), "%FF%01%7F\x07");
+        assert_eq!(tail(7), "a-b_c.d~e%20f\x07");
+    }
+
+    /// 替换用的 `(#m)` 会设 MATCH、MBEGIN、MEND。用户把 MATCH 设成整数或只读时，编码照样对，
+    /// 用户原来的值也不变。直接调用，不经过管道（管道里是子 shell，看不出改没改）。
+    #[cfg(unix)]
+    #[test]
+    fn cwd_encoding_leaves_the_users_match_alone() {
+        let Some(function) = update_cwd_function() else {
+            return;
+        };
+        let cases = [
+            ("typeset -i MATCH=5", "5|integer|unset|unset"),
+            ("typeset -r MATCH=keep", "keep|scalar-readonly|unset|unset"),
+            ("MATCH=keep MBEGIN=1 MEND=2", "keep|scalar|1|2"),
+        ];
+        for (setup, kept) in cases {
+            let script = format!(
+                "{function}HOST=h\n{setup}\nPWD='/a b~c'\n__kelp_update_cwd\nprint -rn -- \"|$MATCH|${{(t)MATCH}}|${{MBEGIN-unset}}|${{MEND-unset}}\""
+            );
+            let out = std::process::Command::new("/bin/zsh")
+                .args(["-f", "-c", &script])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("\x1b]7;file://h/a%20b~c\x07|{kept}"),
+                "{setup}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stderr.is_empty(),
+                "{setup}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
     #[test]
     fn titles_are_cut_to_one_line_of_100_characters() {
         let Some(home) = Home::new() else { return };
