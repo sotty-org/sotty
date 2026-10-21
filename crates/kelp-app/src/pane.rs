@@ -893,6 +893,79 @@ mod tests {
         }
     }
 
+    /// #5：tab 里的子进程忽略 SIGHUP、又不碰 tty 时，关 tab 之后它的 PTY 线程会一直 wait。
+    /// 退出 app（`App::exiting` 清空 panes，`main` 返回）不能等这些线程。在子进程里跑：重新
+    /// 执行本测试程序，只跑 [`quit_helper_with_a_stuck_tab`]，它返回后进程要马上结束。
+    #[test]
+    fn quitting_does_not_wait_for_a_child_that_ignores_the_hangup() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let mut helper = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "pane::tests::quit_helper_with_a_stuck_tab",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("KELP_TEST_STUCK_TAB", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = helper.try_wait().unwrap() {
+                break Some(status);
+            }
+            if started.elapsed() > Duration::from_secs(10) {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut out = String::new();
+        helper
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        // helper 里的 shell 不会自己退出（sleep 60），收尾时杀掉它的进程组。
+        let pid = out
+            .split("PID=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|pid| pid.parse::<i32>().ok());
+        if let Some(pid) = pid {
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
+        assert!(pid.is_some(), "helper output: {out:?}");
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "helper took {:?} and ended with {status:?}: {out:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    #[ignore = "只由 quitting_does_not_wait_for_a_child_that_ignores_the_hangup 在子进程里跑"]
+    fn quit_helper_with_a_stuck_tab() {
+        if std::env::var_os("KELP_TEST_STUCK_TAB").is_none() {
+            return;
+        }
+        let run = spawn("trap '' HUP; echo PID=$$ READY; exec sleep 60");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !run.output().contains("READY") {
+            assert!(std::time::Instant::now() < deadline, "{:?}", run.output());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("{}", run.output());
+        // 和 `App::exiting` 里的 `self.panes.clear()` 一样。
+        drop(run);
+    }
+
     /// 滚轮按模式分流：普通屏幕滚视口（到底就不滚），开了鼠标上报发给程序（Shift 例外），
     /// alt screen 开了 1007 发方向键。
     #[test]

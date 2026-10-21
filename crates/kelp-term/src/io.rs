@@ -13,7 +13,8 @@
 //! - 内核的应答（DA、DECRQM、`OSC 7501;?` 等）在本线程直接写回 PTY，不绕主线程；
 //! - 解析产生的事件放锁之后再一次性交给 [`PtyListener`]；
 //! - 定时器（DEC 2026 超时等）按 `tick` 返回的时间判断，不靠"poll 返回空"推断；
-//! - 线程结束时 `Pty` 在本线程 drop，不通过 `JoinHandle` 交还给调用方；
+//! - 线程结束时 `Pty` 在本线程 drop，不通过 `JoinHandle` 交还给调用方；drop 之前先放掉内核
+//!   和 listener（子进程不理挂断时 drop 可能一直不返回）；
 //! - feature `lock-stats` 下记录每次持有内核锁的时长、CPU 时间和字节数（见 `lock_stats`），
 //!   不开时这部分代码不编译。
 
@@ -322,9 +323,18 @@ where
 
         let _ = self.pty.deregister(&self.poll);
 
-        // Kelp: `Pty` 的 drop 会发 SIGHUP 并阻塞 wait 子进程，必须留在本线程完成，
-        // 所以这里显式 drop，而不是像上游那样把它通过 JoinHandle 交还给调用方。
-        drop(self.pty);
+        // Kelp: `Pty` 的 drop 会挂断子进程并阻塞 wait，必须留在本线程完成，所以这里显式
+        // drop，而不是像上游那样把它通过 JoinHandle 交还给调用方。子进程忽略挂断时 wait
+        // 可能一直不返回，所以先放掉内核（连同 scrollback）和 listener，卡住的只剩这个线程。
+        let PtyIo {
+            pty,
+            handler,
+            listener,
+            ..
+        } = self;
+        drop(handler);
+        drop(listener);
+        drop(pty);
     }
 
     /// 返回 `false` 表示收到了 `Shutdown`。

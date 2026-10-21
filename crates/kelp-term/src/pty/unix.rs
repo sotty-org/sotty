@@ -7,7 +7,7 @@
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result};
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::AsRawFd;
@@ -19,10 +19,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Arc;
+// Kelp: for the hangup grace period in `Drop for Pty`.
+use std::time::{Duration, Instant};
 use std::{env, ptr};
 
 use libc::{F_GETFL, F_SETFL, O_NONBLOCK, TIOCSCTTY, c_int, fcntl};
-use log::error;
+// Kelp: `warn` for children that ignore the hangup.
+use log::{error, warn};
 use polling::{Event, PollMode, Poller};
 use rustix_openpty::openpty;
 use rustix_openpty::rustix::termios::Winsize;
@@ -107,7 +110,9 @@ fn get_pw_entry(buf: &mut [i8; 1024]) -> Result<Passwd<'_>> {
 
 pub struct Pty {
     child: Child,
-    file: File,
+    // Kelp: `ManuallyDrop` so that `Drop for Pty` can close the master before waiting
+    // (hence the `&*self.file` below).
+    file: ManuallyDrop<File>,
     signals: UnixStream,
     sig_id: SigId,
 }
@@ -124,6 +129,11 @@ impl Pty {
     /// Kelp: dup 一份 master fd，供其他线程查询前台进程组（设计草案 §6.3）。
     ///
     /// 用 dup 而不是裸 fd 号：PTY 线程退出、原 fd 关掉后，fd 号可能被复用成别的文件。
+    ///
+    /// 持有者（目前只有 kelp-app 的 `Pane`）不能比 `Pty` 活得久太多：master 的最后一个 fd
+    /// 关掉时内核才会挂断终端（给前台进程组发 SIGHUP、读 tty 的进程拿到 EOF）。`Drop for Pty`
+    /// 关掉自己那份之后，只要 dup 还开着，挂断就会推迟，shell 可能一直不退，PTY 线程也就卡在
+    /// wait 上。`Pane` 关 tab 时在主线程上和 `Pty` 差不多同时 drop，所以没有问题。
     pub fn foreground_probe(&self) -> Result<ForegroundProbe> {
         Ok(ForegroundProbe(self.file.try_clone()?.into()))
     }
@@ -364,7 +374,7 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
                 set_nonblocking(master_fd);
             }
 
-            Ok(Pty { child, file: File::from(master), signals, sig_id })
+            Ok(Pty { child, file: ManuallyDrop::new(File::from(master)), signals, sig_id })
         },
         Err(err) => Err(Error::new(
             err.kind(),
@@ -377,8 +387,12 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
     }
 }
 
-// Kelp: drop 会先发 SIGHUP，再阻塞 `wait()` 到子进程退出。子进程忽略 SIGHUP 时会一直卡住，
-// 所以 `Pty` 只能在 PTY 线程里 drop，绝不能在主线程（见 `crate::io` 和设计草案 §4.5）。
+/// Kelp: 挂断之后等子进程自己退出的时间，过了就记一条 warn 再接着等。
+const HANGUP_GRACE: Duration = Duration::from_secs(1);
+
+// Kelp: drop 会先发 SIGHUP、关掉 master，再阻塞 `wait()` 到子进程退出。子进程忽略 SIGHUP、
+// 又不读写 tty 时会一直卡住，所以 `Pty` 只能在 PTY 线程里 drop，绝不能在主线程（见
+// `crate::io` 和设计草案 §4.5）。
 impl Drop for Pty {
     fn drop(&mut self) {
         // Make sure the PTY is terminated properly.
@@ -389,6 +403,25 @@ impl Drop for Pty {
         // Clear signal-hook handler.
         unregister_signal(self.sig_id);
 
+        // Kelp: 先关 master 再 wait（上游是 wait 完才关）。本线程是 master 唯一的读者，
+        // 不关的话：忽略 SIGHUP 的 shell 一直读 tty，不会退出；会话首进程退出时要等 tty 的
+        // 输出排空，没人读就卡在退出途中，SIGKILL 也解不开（kelp-app.md §9 #5 的实测）。
+        // 关掉以后内核挂断终端，前台进程组收到 SIGHUP，读 tty 的进程拿到 EOF。
+        // SAFETY: 这之后不再用 `self.file`，`ManuallyDrop` 也不会再 drop 一次。
+        unsafe { ManuallyDrop::drop(&mut self.file) };
+
+        let deadline = Instant::now() + HANGUP_GRACE;
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                _ => return,
+            }
+        }
+        // 不发 SIGKILL：忽略 SIGHUP 是子进程自己的选择（比如 `trap '' HUP`）。
+        warn!(
+            "child {} ignored the hangup; its PTY thread waits until it exits",
+            self.child.id()
+        );
         let _ = self.child.wait();
     }
 }
@@ -406,7 +439,7 @@ impl EventedReadWrite for Pty {
     ) -> Result<()> {
         interest.key = PTY_READ_WRITE_TOKEN;
         unsafe {
-            poll.add_with_mode(&self.file, interest, poll_opts)?;
+            poll.add_with_mode(&*self.file, interest, poll_opts)?;
         }
 
         unsafe {
@@ -426,7 +459,7 @@ impl EventedReadWrite for Pty {
         poll_opts: PollMode,
     ) -> Result<()> {
         interest.key = PTY_READ_WRITE_TOKEN;
-        poll.modify_with_mode(&self.file, interest, poll_opts)?;
+        poll.modify_with_mode(&*self.file, interest, poll_opts)?;
 
         poll.modify_with_mode(
             &self.signals,
@@ -437,7 +470,7 @@ impl EventedReadWrite for Pty {
 
     #[inline]
     fn deregister(&mut self, poll: &Arc<Poller>) -> Result<()> {
-        poll.delete(&self.file)?;
+        poll.delete(&*self.file)?;
         poll.delete(&self.signals)
     }
 
