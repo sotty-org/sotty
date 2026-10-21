@@ -353,21 +353,26 @@ pub fn convert(files: &[GhosttyFile], find_theme: &mut dyn FnMut(&str) -> Lookup
                 report.mapped(src, "text.bold_is_bright");
             }
             "bold-color" => report.skipped(src, "Kelp has no bold color setting"),
-            // Ghostty 在 1.3.1 之后改了取值（Config.zig 的 `copy-on-select`、`compatCopyOnSelect`）。
-            // macOS 上写不写系统剪贴板：none、false、primary 不写；clipboard、both 写。true 在新版
-            // 等于 clipboard，1.3.1 及以前却只写 Ghostty 自己的 selection pasteboard，前后相反，
-            // 不导入。
+            // 【事实】1.3.1 的 man 页：取值 false/true/clipboard，true "prefer to copy to the
+            // selection clipboard, otherwise … the system clipboard"，clipboard 两边都写。765ea37a
+            // （1.3.2-dev，Config.zig 的 `copy-on-select`、`compatCopyOnSelect`）改成
+            // none/primary/clipboard/both，true、false 兼容成 clipboard、none；macOS 上 primary
+            // 不起作用，both 只写系统剪贴板。【推断】macOS 上有 selection clipboard（765ea37a 里是
+            // 私有的 pasteboard），所以 1.3.1 的 true 不写系统剪贴板，和新版相反，不导入；其余取值
+            // 在两个版本里对系统剪贴板的效果一致。见 kelp-shell.md §9.3。
             "copy-on-select" => match l.value.as_str() {
                 v @ ("none" | "false" | "primary" | "clipboard" | "both") => {
                     let on = matches!(v, "clipboard" | "both");
                     set_other(&mut settings, "selection", "copy_on_select", on.to_string());
                     report.mapped(src, "selection.copy_on_select");
                 }
-                "true" => report.skipped(
+                "true" => {
+                    report.skipped(src, "means different things in different Ghostty versions")
+                }
+                _ => report.skipped(
                     src,
-                    "means the system clipboard in newer Ghostty but only Ghostty's own selection clipboard in 1.3.1 and earlier, so it is ambiguous",
+                    "should be none, primary, clipboard, both, true or false",
                 ),
-                _ => report.skipped(src, "should be none, primary, clipboard, both, true or false"),
             },
             _ => {
                 if let Some(&(_, target)) = TERMINAL_KEYS.iter().find(|(k, _)| *k == key) {
@@ -793,6 +798,9 @@ mod tests {
                         "{value}"
                     );
                     assert!(report.contains("Not Imported"), "{value}: {report}");
+                    if value == "true" {
+                        assert!(report.contains("different Ghostty versions"), "{report}");
+                    }
                 }
             }
         }
