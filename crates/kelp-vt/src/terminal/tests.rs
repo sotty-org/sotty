@@ -928,7 +928,6 @@ fn full_link_table() -> Terminal {
     t
 }
 
-/// 把 `link(i)` 重复拼到约 64 KiB，连喂三块，每块的耗时都要在 `limit` 以内。
 /// 把 `unit(0)`、`unit(1)`…… 拼成一块 64 KiB 的输入。
 fn chunk(unit: impl Fn(usize) -> String) -> (Vec<u8>, usize) {
     let mut b = Vec::new();
@@ -946,19 +945,43 @@ fn chunk(unit: impl Fn(usize) -> String) -> (Vec<u8>, usize) {
 /// 每个链接都扫一遍全表）比值是几百到几千。
 fn assert_chunks_cheap(
     t: &mut Terminal,
+    base: Terminal,
+    what: &str,
+    unit: impl Fn(usize) -> String + Copy,
+) {
+    assert_chunks_cheap_vs(t, base, what, |_, i| unit(i), unit);
+}
+
+/// 同 [`assert_chunks_cheap`]，但基准终端喂 `base_unit`：两边的命令一样长，做的事一样，只是基准
+/// 终端里状态始终很小（比如反复替换同一个摆放）。`unit(round, i)` 每一轮可以给不同的输入，免得
+/// 只有第一轮真正碰到要测的路径（比如每次都要淘汰），后面几轮都走了别的捷径。
+///
+/// 上限还是 30，不能因为两边的活一样多就收紧：负载高时，上限状态的数据放不进被抢着用的缓存，
+/// 基准终端的放得进，比值会系统性地变大（32 份 debug 并行时，平时 1.5–1.9 的比值到了 8–12，
+/// 取最小值也一样，不是调度造成的）。
+fn assert_chunks_cheap_vs(
+    t: &mut Terminal,
     mut base: Terminal,
     what: &str,
-    unit: impl Fn(usize) -> String,
+    unit: impl Fn(usize, usize) -> String,
+    base_unit: impl Fn(usize) -> String,
 ) {
     const MAX_RATIO: f64 = 30.0;
-    let (b, n) = chunk(unit);
+    let (bb, n) = chunk(base_unit);
+    let blocks: Vec<Vec<u8>> = (0..5)
+        .map(|round| {
+            let (b, bn) = chunk(|i| unit(round, i));
+            assert_eq!(n, bn, "两边的命令要一样长");
+            b
+        })
+        .collect();
     let (mut full, mut empty) = (Vec::new(), Vec::new());
-    for _ in 0..5 {
+    for b in &blocks {
         let start = Instant::now();
-        t.advance(&b, Instant::now());
+        t.advance(b, Instant::now());
         full.push(start.elapsed());
         let start = Instant::now();
-        base.advance(&b, Instant::now());
+        base.advance(&bb, Instant::now());
         empty.push(start.elapsed());
     }
     full.sort();
@@ -966,7 +989,7 @@ fn assert_chunks_cheap(
     let ratio = full[2].as_secs_f64() / empty[2].as_secs_f64().max(1e-6);
     assert!(
         ratio < MAX_RATIO,
-        "{what}（每块 {n} 条）：上限下 {:?}，没有图片时 {:?}，慢了 {ratio:.1} 倍",
+        "{what}（每块 {n} 条）：上限下 {:?}，基准终端 {:?}，慢了 {ratio:.1} 倍",
         full[2],
         empty[2]
     );
@@ -1517,10 +1540,20 @@ fn graphics_commands_at_the_caps_stay_fast() {
         );
     }
     assert_eq!(t.st.graphics.placement_count(), 8192);
-    // 同一张图带不同的 p 反复摆放（摆放数一直在上限，每次都要淘汰最早的）。
-    assert_chunks_cheap(&mut t, term(), "不同 p 反复摆放", |i| {
-        format!("\x1b_Ga=p,i=1,p={},C=1,q=2\x1b\\", i + 10)
-    });
+    // 同一张图每次都换一个没用过的 p 摆放：摆放数一直在上限，每条都要淘汰最早的一个。每一轮的 p 都是
+    // 新的（第 r 轮从 10000 + 3000r 起，每块约 2300 条），不然只有第一轮真的淘汰，后面几轮都是原地
+    // 替换（复查：把淘汰改成线性扫描，原先的写法比值还是 2.0）。基准终端里也有这张图，命令一样长，
+    // 但 p 不变，始终只有一个摆放：两边做的事一样，比值只反映摆放数是 8192 还是 1。原先的基准是空
+    // 终端，a=p 找不到图直接返回，比值平时就有 20 多，debug、并行跑时超过过上限（64 次里 3 次 ≥30）。
+    let mut base = term();
+    replies(&mut base, &apc("a=t,f=32,s=1,v=1,i=1,q=2", &[0; 4]));
+    assert_chunks_cheap_vs(
+        &mut t,
+        base,
+        "每次换新 p 摆放（每次都淘汰）",
+        |round, i| format!("\x1b_Ga=p,i=1,p={},C=1,q=2\x1b\\", 10000 + 3000 * round + i),
+        |_| "\x1b_Ga=p,i=1,p=10000,C=1,q=2\x1b\\".to_string(),
+    );
     assert_eq!(t.st.graphics.placement_count(), 8192);
     // 最后清屏，摆放连同没有摆放的图片一起删掉。
     t.advance(b"\x1b[2J", Instant::now());
@@ -2089,4 +2122,38 @@ fn clear_to_start_ignores_the_alt_screen() {
     assert!(drain(&mut t).is_empty());
     t.advance(b"\x1b[?1049l", Instant::now());
     assert_eq!(t.history(), 1, "主屏的 scrollback 也没动");
+}
+
+/// alt screen 没有 scrollback：滚出屏幕、还没删掉的行对选区不存在，选区的起点照修剪处理，夹到第 0 行
+/// 行首（复查发现原先这些行最多留一页，选区还能选到看不见的内容）。
+#[test]
+fn alt_screen_selection_does_not_reach_scrolled_off_rows() {
+    use kelp_core::SelectionKind;
+    let mut t = term();
+    t.advance(b"\x1b[?1049h\x1b[Ha\r\nb\r\nc\r\nd\r\ne", Instant::now());
+    assert_eq!(
+        select(&mut t, (0, 0), (1, 0), SelectionKind::Char).as_deref(),
+        Some("a\nb")
+    );
+    t.advance(b"\r\nf", Instant::now());
+    assert_eq!(t.selection_text().as_deref(), Some("b"));
+    assert_eq!(t.history(), 0);
+}
+
+/// alt screen 上的图片要整张滚出屏幕才删，还在屏幕上的下半截照画（差异清单 alt-image-scrolled-off）。
+#[test]
+fn alt_screen_image_stays_until_fully_scrolled_off() {
+    let mut t = term();
+    // 1×54 像素，每格 9×18：占 1 列 3 行，锚在第 0 行。
+    t.advance(b"\x1b[?1049h\x1b[H", Instant::now());
+    replies(&mut t, &apc("a=T,f=32,s=1,v=54,i=9,C=1,q=2", &[1; 216]));
+    let rows = |t: &mut Terminal| snap(t).images.iter().map(|p| p.row).collect::<Vec<_>>();
+    assert_eq!(rows(&mut t), [0]);
+    t.advance(b"\x1b[5;1H\n", Instant::now());
+    assert_eq!(rows(&mut t), [-1], "滚出 1 行，下面 2 行还在屏幕上");
+    t.advance(b"\n", Instant::now());
+    assert_eq!(rows(&mut t), [-2]);
+    t.advance(b"\n", Instant::now());
+    assert!(rows(&mut t).is_empty(), "整张滚出去了");
+    assert!(t.kitty_placements().is_empty());
 }

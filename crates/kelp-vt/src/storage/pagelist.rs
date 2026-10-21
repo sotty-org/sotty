@@ -65,7 +65,18 @@ impl PageList {
 
     /// 最老一行的稳定编号。
     pub(crate) fn first_stable(&self) -> u64 {
-        self.pruned
+        self.pruned + self.hidden() as u64
+    }
+
+    /// 没有 scrollback（上限为 0，alt screen）时，最后一页里活动区以上、还没删掉的行数。这些行
+    /// 对外一律当作已经修剪掉：`history()`、`first_stable()`、`rows_from()` 都跳过它们，只是要等最后
+    /// 一页满了才一次删掉（见 `prune`），每滚一行的开销才是 O(1)。
+    fn hidden(&self) -> usize {
+        if self.max_history_bytes == 0 {
+            self.total_rows - self.rows as usize
+        } else {
+            0
+        }
     }
 
     /// 从最老一行起第 `i` 行。
@@ -73,9 +84,9 @@ impl PageList {
         self.rows_from(i).next()
     }
 
-    /// scrollback 里的行数（不含活动区）。
+    /// scrollback 里的行数（不含活动区）。上限为 0 时始终是 0。
     pub(crate) fn history(&self) -> usize {
-        self.total_rows - self.rows as usize
+        self.total_rows - self.rows as usize - self.hidden()
     }
 
     fn alloc_page(&mut self) -> Page {
@@ -108,6 +119,9 @@ impl PageList {
 
     /// 活动区第 0 行的上一行，也就是 scrollback 的最后一行；没有 scrollback 时是 `None`。
     pub(crate) fn row_above_active_mut(&mut self) -> Option<RowMut<'_>> {
+        if self.history() == 0 {
+            return None;
+        }
         let base = self.active_base();
         if base > 0 {
             return Some(self.tail_mut().row_mut(base - 1));
@@ -155,7 +169,9 @@ impl PageList {
             }
         }
         if self.max_history_bytes == 0 {
-            // alt screen：最后一页里活动区以上的行也不要。
+            // 没有 scrollback（alt screen）：最后一页满了才把活动区以上的行一次删掉。每滚一行就删的话，
+            // 每次都要把整个活动区的行元数据挪一遍，less 这类在 alt 上逐行滚动的程序会慢一半以上
+            // （复查实测）。删之前这些行对外不存在，见 `hidden`。
             let base = self.active_base();
             if base > 0 && self.tail().is_full() {
                 let tail = self.tail_mut();
@@ -235,7 +251,7 @@ impl PageList {
 
     /// 按从老到新的顺序，从第 `start` 行（0 是最老的 scrollback 行）开始迭代。
     pub(crate) fn rows_from(&self, start: usize) -> impl Iterator<Item = (&Page, &Row)> {
-        let mut skip = start;
+        let mut skip = start + self.hidden();
         let mut first = 0;
         while first < self.pages.len() && skip >= self.pages[first].rows.len() {
             skip -= self.pages[first].rows.len();
@@ -259,10 +275,13 @@ impl PageList {
     /// M1 只截断不 reflow；reflow 在 M3 做（设计文档 §3.6）。
     pub(crate) fn resize(&mut self, cols: u16, rows: u16, cursor_row: u16) -> i32 {
         let old_rows = self.rows as usize;
-        let mut all: Vec<(usize, Row)> = Vec::with_capacity(self.total_rows);
+        // 上限为 0 时还没删掉的行（`hidden`）不搬，直接算修剪掉。
+        let hidden = self.hidden();
+        let mut all: Vec<(usize, Row)> = Vec::with_capacity(self.total_rows - hidden);
         for (pi, p) in self.pages.iter().enumerate() {
             all.extend(p.rows.iter().map(|r| (pi, *r)));
         }
+        all.drain(..hidden);
         let mut shift: i32 = 0;
         let mut active_len = old_rows;
         if rows as usize > old_rows
@@ -304,7 +323,7 @@ impl PageList {
             history_bytes: 0,
             accounted: VecDeque::new(),
             total_rows: 0,
-            pruned: self.pruned,
+            pruned: self.pruned + hidden as u64,
             next_serial: self.next_serial,
         };
         let mut page = next.alloc_page();
@@ -447,13 +466,30 @@ mod tests {
     #[test]
     fn alt_screen_keeps_no_history() {
         let mut l = PageList::new(10, 3, 0);
+        let mut most_kept = 0;
         for i in 0..5000 {
             write_line(&mut l, 2, &format!("{i}"));
             l.push_row();
+            // 滚出活动区的行要等最后一页满了才一次删掉（每滚一行的开销才是 O(1)），删之前对外不存在：
+            // 没有 history，从最老一行迭代只有活动区，第 0 行上面没有行，稳定编号照常往前走
+            // （复查发现原先最多留着一页看得到的行）。
+            assert_eq!(l.history(), 0, "第 {i} 行之后");
+            assert_eq!(l.rows_from(0).count(), 3, "第 {i} 行之后");
+            assert!(l.row_above_active_mut().is_none(), "第 {i} 行之后");
+            assert_eq!(l.first_stable(), i as u64 + 1);
+            most_kept = most_kept.max(l.tail().rows.len());
         }
+        assert!(most_kept > 3, "按页批量删，不是每行都删");
         l.check();
         assert_eq!(active(&l), ["4998", "4999", ""]);
-        assert!(l.history() < l.page_cap as usize);
+        assert_eq!(l.pages.len(), 1);
+        assert_eq!(l.first_stable(), 5000);
+        // 缩小行数时推出活动区的行也不留。
+        l.resize(10, 2, 2);
+        l.check();
+        assert_eq!(l.history(), 0);
+        assert_eq!(l.first_stable(), 5001);
+        assert_eq!(active(&l), ["4999", ""]);
     }
 
     #[test]
