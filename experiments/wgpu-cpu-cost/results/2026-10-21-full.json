@@ -1,0 +1,1 @@
+JSON {"cmd":"steady","mode":"full","cols":400,"rows":120,"cell":[12,24],"surface":[4800,2880],"frames":1095,"fps":288.3,"frame_p50":2.875,"frame_p99":9.321,"build_upload_p50":0.7956,"build_upload_p99":1.6604,"gpu_wait_p50":1.440,"upload_kb_per_frame":1875.08}

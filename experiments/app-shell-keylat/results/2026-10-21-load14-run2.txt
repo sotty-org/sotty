@@ -1,0 +1,7 @@
+inputContext: winit true ime-view true interpret-view false
+rounds 6 x 2000 keys per variant; µs (p50 / p90 / p99)
+A winit ime=on           delivered  12000/ 12000  keyDown→handler    3.62    9.62   18.67   whole keyDown    3.67    9.67   18.79
+A winit ime=off          delivered  12000/ 12000  keyDown→handler    0.54    1.12    1.38   whole keyDown    0.58    1.21    1.50
+B1 interpret (no client) delivered  12000/ 12000  keyDown→handler    0.58    2.17    4.46   whole keyDown    0.62    2.21    4.58
+B0 direct                delivered  12000/ 12000  keyDown→handler    0.04    0.08    0.08   whole keyDown    0.08    0.08    0.12
+B2 NSTextInputClient     delivered  12000/ 12000  keyDown→handler    2.96    6.12    9.54   whole keyDown    3.21    6.75   10.54
