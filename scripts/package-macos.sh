@@ -83,16 +83,8 @@ cat > "$app/Contents/Info.plist" <<EOF
 EOF
 plutil -lint -s "$app/Contents/Info.plist"
 
-# 图标：现画 1024 的 PNG，缩成 iconset 要的各个尺寸，再合成 icns。
-python3 scripts/make-icon.py "$tmp/icon.png"
-iconset="$tmp/Kelp.iconset"
-mkdir "$iconset"
-for size in 16 32 128 256 512; do
-    sips -z "$size" "$size" "$tmp/icon.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
-    double=$((size * 2))
-    sips -z "$double" "$double" "$tmp/icon.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns -o "$app/Contents/Resources/Kelp.icns" "$iconset"
+# 图标：assets/icon 里提交好的 icns，由 scripts/make-icon.py 生成。
+cp assets/icon/Kelp.icns "$app/Contents/Resources/Kelp.icns"
 
 # zsh 的 shell integration 脚本，app 在 Contents/Resources/shell-integration/zsh 里找
 # （docs/design/shell-integration.md §6）。cp -R 连同 .zshrc 这类点文件一起拷。
