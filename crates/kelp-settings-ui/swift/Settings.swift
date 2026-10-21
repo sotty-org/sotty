@@ -198,32 +198,36 @@ struct SourceList: View {
             ForEach(Array(model.state.sources.enumerated()), id: \.offset) { index, source in
                 if index > 0 { Divider() }
                 HStack(spacing: 10) {
-                    Image(systemName: source.selected ? "largecircle.fill.circle" : "circle")
-                        .foregroundStyle(source.enabled ? Color.accentColor : Color.secondary)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(source.name)
-                        Text(source.detail)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                    // 选来源的部分合成一个辅助功能元素；"Choose file…" 放在它外面，VoiceOver 才能
+                    // 单独按到。
+                    HStack(spacing: 10) {
+                        Image(systemName: source.selected ? "largecircle.fill.circle" : "circle")
+                            .foregroundStyle(source.enabled ? Color.accentColor : Color.secondary)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(source.name)
+                            Text(source.detail)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 0)
                     }
-                    Spacer()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if source.enabled { model.select(index) }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(source.selected ? [.isButton, .isSelected] : .isButton)
+                    .accessibilityAction { if source.enabled { model.select(index) } }
                     if source.choose {
                         Button("Choose file…", action: choose)
                     }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .contentShape(Rectangle())
                 .opacity(source.enabled || source.choose ? 1 : 0.5)
-                .onTapGesture {
-                    if source.enabled { model.select(index) }
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(source.selected ? [.isButton, .isSelected] : .isButton)
-                .accessibilityAction { if source.enabled { model.select(index) } }
             }
         }
         .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
@@ -251,14 +255,25 @@ struct PreviewView: View {
                         SectionView(section: section)
                     }
                 }
-                if let files = preview.files, !files.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Files").font(.subheadline.weight(.semibold))
-                        ForEach(files, id: \.self) { Text($0).font(.callout.monospaced()).textSelection(.enabled) }
-                    }
-                }
+                FileList(title: "Read from", files: preview.readFrom ?? [])
+                FileList(title: "Files to write", files: preview.files ?? [])
             } else {
                 Text("No source selected.").foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// 一组路径，空的不显示。
+struct FileList: View {
+    var title: String
+    var files: [String]
+
+    var body: some View {
+        if !files.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.subheadline.weight(.semibold))
+                ForEach(files, id: \.self) { Text($0).font(.callout.monospaced()).textSelection(.enabled) }
             }
         }
     }

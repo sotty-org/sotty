@@ -173,7 +173,7 @@ pub enum ApplyError {
      - "Will be imported"：合并进已有的 `config.toml` 时，列出真正会改的键，改已有的键写成 "原值 → 新值"；新建配置或者只写主题时没有原值，列出报告里对上的项，写成 "from 源里的写法"；
      - "Approximate"：键、源里的写法、哪里不一样；
      - "Not imported"：源里的写法和原因。
-     下面的 "Files" 列出会写的文件：主题（new、already there、名字被占用换了名），`config.toml`（new、backed up first、already has these values）。`config.toml` 有语法错误、读不了时，用红字说明不能改。没有可导入的内容时说明原因：来源里一项都对不上（"Nothing in this source can be imported."），或者值都已经一样（"Nothing new to import: Kelp already has these settings."）。
+     下面的 "Read from" 列出这次读过的文件（Ghostty 包括 `config-file` 引用的），"Files to write" 列出会写的文件：主题（new、already there、名字被占用换了名），`config.toml`（new、backed up first、already has these values）。`config.toml` 有语法错误、读不了时，用红字说明不能改。没有可导入的内容时说明原因：来源里一项都对不上（"Nothing in this source can be imported."），或者值都已经一样（"Nothing new to import: Kelp already has these settings."）。
   3. 底部："Open settings file"（左侧，次要）、"Import"（右侧，默认按钮，回车触发）。没有改动时 "Import" 灰着。
 - 点 "Import" 之后，按钮上面一行显示结果：
   - 成功："Imported. Backup saved as config.backup-….toml."，旁边 "Show in Finder" 选中备份；新建配置时只写 "Imported."，选中新文件。热重载会自动应用新配置。
@@ -192,7 +192,7 @@ pub enum ApplyError {
 - **主线程上的耗时**【实测，debug 构建，机器负载约 15，用 kelp-import 的 Ghostty fixture 和完整模板】：打开时探测加预览加编 JSON 1.1–2.9 ms；点 Import（写入、重新预览、编 JSON）一次 33 ms。当时每个文件写完调 `sync_all`（macOS 上是 F_FULLFSYNC），一次 apply 写 4 个文件，sync 约占 13.5 ms。现在改成 `F_BARRIERFSYNC`（只保证在 rename 之前落盘，不保证持久，理由见 `kelp-import` 的 `write::fill`）。【实测】同样条件下连跑 20 轮 apply，两次对比：F_FULLFSYNC 中位数 16.2 / 15.2 ms（12.2–22.4），barrier 2.8 / 3.1 ms（2.2–4.0）；冷的第一轮两种都在 8–37 ms 之间。所以不挪后台线程。
 - **测试**：
   - `settings.rs` 的单元测试（临时家目录，不读真实配置）：第一个找到的来源被预览；导入后状态行指向备份，备份是原文件，重做的预览没有改动、再点不再写；新建配置；预览后配置被改过时不写、预览按新文件重做、换来源时清掉结果行；语法错误挡住导入；选 `.itermcolors`（能导入主题、能再选回来）和坏掉的 `.itermcolors`；不适用的事件忽略；没有配置目录。
-  - **两边对 JSON 的理解一致**：`settings.rs` 的 `fixture` 测试把导入前后两份真实的状态写成 `kelp-settings-ui/tests/fixtures/import-views.json`（临时目录和备份时间换成固定写法），和仓库里的逐字比较；改了字段时用 `KELP_UPDATE_FIXTURES=1` 重新生成。`tests/macos_settings.rs` 把这份 JSON 交给 Swift，再让 Swift 把解码出来的状态编回 JSON，和原文比较（去掉 null）。
+  - **两边对 JSON 的理解一致**：`settings.rs` 的 `fixture` 测试把 5 份真实的状态写成 `kelp-settings-ui/tests/fixtures/import-views.json`：导入前、导入后、`config.toml` 有语法错误（`preview.notice`）、一个来源也没找到（`preview` 是 null）、没有配置目录时选了文件（`preview.error`）。临时目录和备份时间换成固定写法，和仓库里的逐字比较；改了字段时用 `KELP_UPDATE_FIXTURES=1` 重新生成。`tests/macos_settings.rs` 把每一份交给 Swift，再让 Swift 把解码出来的状态编回 JSON，和原文比较。比较前去掉 null（Swift 编码时省略空的可选字段），所以一直是 null 的字段改了名也比不出来；测试因此先检查 fixture 里每个字段至少有一次值不是 null。【实测】把 Swift 的 `notice`、`error`、`readFrom`、`preview` 分别改名，都被抓到；换回只有导入前后两份的旧 fixture，检查报 `.preview.notice` 一直是 null。抓不到的一种：Swift 多了 Rust 从来不给的字段。
   - `macos_settings.rs` 还检查：每个按钮背后的方法发出的事件；在回调里同步更新不死锁、不重复借用；再打开时换成新的状态和处理函数；认不出的 JSON 当成空页面。
   - 【实测】Swift 一侧变异 5 处，4 处被抓到；剩下那处（再打开时不换回调）是等价变异：两次给的都是同一个 C 函数，处理函数在 Rust 一侧换。
   - 【实测】用不显示的窗口截图（临时的测试入口，没有提交）看过浅色模式下导入前后的布局。深色模式截不出窗口背景，留给手动验证。
@@ -203,3 +203,4 @@ pub enum ApplyError {
   4. 预览之后用编辑器改一下 `config.toml` 再点 Import：显示 "config.toml changed since the preview…"，文件保持你改的样子。
   5. 回车触发 Import；深色模式下的外观；窗口拉大拉小时预览区滚动、底部按钮不动。
   6. "Open settings file" 照旧用编辑器打开配置文件。
+  7. 打开 VoiceOver（⌘F5）：来源每一行读成一个按钮（名字和路径），选中的读出 "selected"；iTerm2 那一行的 "Choose file…" 能单独移到并按下（VO-空格）。预览里的 "Read from" 列出读过的文件。

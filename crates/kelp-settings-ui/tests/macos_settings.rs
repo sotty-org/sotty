@@ -18,6 +18,7 @@ fn main() {}
 #[cfg(all(target_os = "macos", kelp_settings_test_hooks))]
 mod macos {
     use std::cell::RefCell;
+    use std::collections::BTreeSet;
     use std::rc::Rc;
     use std::time::Instant;
 
@@ -40,7 +41,8 @@ mod macos {
         info.ri_phys_footprint
     }
 
-    /// kelp-app 的 `settings::fixture` 生成的两份整页状态：导入前、导入后。
+    /// kelp-app 的 `settings::fixture` 生成的整页状态：导入前、导入后、配置有语法错误、没找到
+    /// 来源、没有配置目录。
     const VIEWS: &str = include_str!("fixtures/import-views.json");
 
     /// 去掉值为 null 的字段：Swift 编码时省略空的可选字段，Rust 写的是 null。
@@ -57,6 +59,24 @@ mod macos {
         }
     }
 
+    /// 把出现过的字段（`a.b`，数组不算一层）分成两份：所有的，和至少有一次值不是 null 的。
+    fn fields(value: &Value, path: &str, all: &mut BTreeSet<String>, set: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let path = format!("{path}.{k}");
+                    all.insert(path.clone());
+                    if !v.is_null() {
+                        set.insert(path.clone());
+                    }
+                    fields(v, &path, all, set);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| fields(v, path, all, set)),
+            _ => {}
+        }
+    }
+
     /// Swift 解码出来的状态，和交给它的 JSON 逐项相同。
     fn assert_swift_sees(view: &Value) {
         let state: Value = serde_json::from_str(&kelp_settings_ui::state_for_test()).unwrap();
@@ -70,6 +90,11 @@ mod macos {
         let all_hidden = || app.windows().iter().all(|w| !w.isVisible());
         let views: Value = serde_json::from_str(VIEWS).unwrap();
         let (before, after) = (&views[0], &views[1]);
+        // 比较前去掉了 null，一直是 null 的字段改了名也比不出来：每个字段都要至少有一次值。
+        let (mut all, mut set) = (BTreeSet::new(), BTreeSet::new());
+        fields(&views, "", &mut all, &mut set);
+        let never: Vec<_> = all.difference(&set).collect();
+        assert!(never.is_empty(), "always null in the fixture: {never:?}");
 
         // 窗口还没建。
         assert!(kelp_settings_ui::perform_for_test("", "").is_none());
@@ -144,6 +169,12 @@ mod macos {
         eprintln!("second open and click: {:?}", start.elapsed());
         assert_eq!(*second.borrow(), [r#"{"action":"open_settings_file"}"#]);
         assert_eq!(events.borrow().len(), 5);
+
+        // 其余几份状态。
+        for view in views.as_array().unwrap() {
+            kelp_settings_ui::update(&view.to_string());
+            assert_swift_sees(view);
+        }
 
         // 认不出的 JSON 不崩，当成空页面。
         kelp_settings_ui::update("not json");

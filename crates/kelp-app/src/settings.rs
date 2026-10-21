@@ -417,7 +417,7 @@ mod tests {
             .collect()
     }
 
-    fn itermcolors(name: &str) -> String {
+    pub(super) fn itermcolors(name: &str) -> String {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../kelp-import/tests/fixtures/itermcolors")
             .join(name)
@@ -660,32 +660,62 @@ mod tests {
 /// 界面拿到的 JSON 的样子，存成 kelp-settings-ui 测试用的 fixture：那边把它交给 Swift，确认
 /// Swift 解码出来的和这里给的一致。改了 [`ImportPage::view`] 的字段时，用
 /// `KELP_UPDATE_FIXTURES=1 cargo test -p kelp-app settings` 重新生成。
+///
+/// 每个可选字段都至少在一份里有值：Swift 编码时省略空的可选字段，那边比较前去掉了 null，只有
+/// 出现过值的字段，改了名才比得出来。
 #[cfg(test)]
 mod fixture {
     use std::fs;
 
-    use super::tests::{Home, noon};
+    use super::tests::{Home, itermcolors, noon};
     use super::*;
 
     const FIXTURE: &str = "../kelp-settings-ui/tests/fixtures/import-views.json";
 
+    /// 临时目录每次不同，换成固定的写法。
+    fn fixed(text: String, dir: &Path, with: &str) -> String {
+        let real = fs::canonicalize(dir).unwrap();
+        text.replace(&*real.to_string_lossy(), with)
+            .replace(&*dir.to_string_lossy(), with)
+    }
+
     #[test]
     fn views_match_the_settings_ui_fixture() {
+        // 导入前、导入后（有状态行）。
         let home = Home::new(Some("[font]\nsize = 13\n"));
         let mut page = home.page();
         let before = page.view();
         page.handle(r#"{"action":"import"}"#, noon());
         let after = page.view();
         let backup = after["status"]["reveal"].as_str().unwrap().to_owned();
-        let mut text = serde_json::to_string_pretty(&json!([before, after])).unwrap() + "\n";
-        // 临时目录和备份的时间（本地时区）每次不同，换成固定的写法。
+        // config.toml 有语法错误（preview.notice）。
+        let broken = Home::new(Some("[font\n"));
+        let blocked = broken.page().view();
+        // 没有配置目录：一个来源也没找到时没有预览（preview 是 null），选了文件以后预览只有原因
+        // （preview.error）。
+        let empty = tempfile::tempdir().unwrap();
+        let env = Env {
+            home: Some(empty.path().into()),
+            xdg_config_home: None,
+        };
+        let mut page = ImportPage::new(env, None);
+        let nothing = page.view();
+        let preset = itermcolors("Tidepool.itermcolors");
+        let event = json!({ "action": "choose_file", "path": preset });
+        page.handle(&event.to_string(), noon());
+        let no_dir = page.view();
+
+        let views = json!([before, after, blocked, nothing, no_dir]);
+        let mut text = serde_json::to_string_pretty(&views).unwrap() + "\n";
+        // 备份的时间（本地时区）每次不同。
         text = text.replace(
             &file_name(Path::new(&backup)),
             "config.backup-20270115-080000.toml",
         );
-        let real = fs::canonicalize(home.dir.path()).unwrap();
-        text = text.replace(&*real.to_string_lossy(), "/HOME");
-        text = text.replace(&*home.dir.path().to_string_lossy(), "/HOME");
+        text = fixed(text, home.dir.path(), "/HOME");
+        text = fixed(text, broken.dir.path(), "/HOME");
+        text = fixed(text, empty.path(), "/HOME");
+        text = text.replace(&itermcolors(""), "/FIXTURES/");
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
         if std::env::var_os("KELP_UPDATE_FIXTURES").is_some() {
             fs::write(&path, &text).unwrap();
