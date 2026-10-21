@@ -826,23 +826,16 @@ fn toml_string(s: &str) -> String {
     out
 }
 
-/// 配置文件不存在时写出模板（`create_new`：已经有了就不动它）。返回是否新写了文件。
+/// 配置文件不存在时写出模板（已经有了就不动它）。返回是否新写了文件。模板先写进同目录的
+/// 临时文件，再放到 `path`：编辑器和热重载不会读到写了一半的模板。
 /// 那里已经有东西、但不是能打开的普通文件（坏掉的符号链接、目录）时返回错误，原因写成给
 /// 用户看的话：交给文本编辑器之前就要知道，`open` 失败只能在后台发现。
 pub fn create_template(path: &Path) -> std::io::Result<bool> {
-    use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(mut file) => {
-            file.write_all(template().as_bytes())?;
-            Ok(true)
-        }
+    match install_new(path, template().as_bytes()) {
+        Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             match std::fs::metadata(path) {
                 Ok(meta) if meta.is_file() => Ok(false),
@@ -855,6 +848,65 @@ pub fn create_template(path: &Path) -> std::io::Result<bool> {
         }
         Err(err) => Err(err),
     }
+}
+
+/// 只在 `dest` 不存在时写它，写完才出现。已经存在（包括坏掉的符号链接）时返回
+/// `AlreadyExists`。临时文件的名字以点开头、不以 `.toml` 结尾，热重载不会把它当成配置。
+/// 和 kelp-import 的 `install_new` 是同一个做法。
+fn install_new(dest: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = dest.parent().unwrap_or(Path::new("."));
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let mut n = 0;
+    let (tmp, mut file) = loop {
+        n += 1;
+        let tmp = dir.join(format!(".{name}.kelp-{}-{n}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            // 上次崩溃留下的同名文件
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => {}
+            Err(err) => return Err(err),
+        }
+    };
+    let result = file
+        .write_all(content)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| rename_exclusive(&tmp, dest));
+    // rename 成功后临时文件已经不在了；失败或走 link 时都要删掉。
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
+/// 目标不存在时才把 `from` 放到 `to`：不能用 `rename`，它会覆盖已有的配置。macOS 用
+/// `renamex_np(RENAME_EXCL)`；文件系统不支持（`ENOTSUP`、`EINVAL`）或别的系统时退回
+/// `link`，它在目标已存在时同样失败。
+fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c = |p: &Path| {
+            CString::new(p.as_os_str().as_bytes()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL")
+            })
+        };
+        let (f, t) = (c(from)?, c(to)?);
+        // SAFETY: 两个参数都是以 NUL 结尾的 C 字符串，调用期间活着。
+        let rc = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+            return Err(err);
+        }
+    }
+    std::fs::hard_link(from, to)
 }
 
 #[cfg(test)]
@@ -938,6 +990,36 @@ mod tests {
         let ok = tmp.path().join("ok.toml");
         std::os::unix::fs::symlink(&real, &ok).unwrap();
         assert!(!create_template(&ok).unwrap());
+    }
+
+    /// 模板经同目录的临时文件写出：写完只剩配置文件；上次崩溃留下的同名临时文件不挡路，也不去动它。
+    #[test]
+    fn create_template_leaves_no_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let leftover = tmp
+            .path()
+            .join(format!(".config.toml.kelp-{}-1", std::process::id()));
+        std::fs::write(&leftover, "half").unwrap();
+        let names = || {
+            let mut v: Vec<_> = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+        let expected = [
+            leftover.file_name().unwrap().to_str().unwrap().to_owned(),
+            "config.toml".to_owned(),
+        ];
+        assert!(create_template(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), template());
+        assert_eq!(names(), expected);
+        assert_eq!(std::fs::read_to_string(&leftover).unwrap(), "half");
+        // 已经有配置：临时文件写了也要删掉
+        assert!(!create_template(&path).unwrap());
+        assert_eq!(names(), expected);
     }
 
     #[test]
