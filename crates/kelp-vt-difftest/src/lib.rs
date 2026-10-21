@@ -282,6 +282,19 @@ pub fn diff_with_history(
     out
 }
 
+/// 比较两份已经取好的 `dump`（`a`、`b` 各自的），样式只比两边都支持的属性。已经有 dump 时用它，省得
+/// [`diff`] 再取一遍。
+pub fn diff_dumps_of(
+    a: &dyn Reference,
+    da: &Dump,
+    b: &dyn Reference,
+    db: &Dump,
+    cmp: Compare,
+) -> Vec<Difference> {
+    let mask = a.style_mask() & b.style_mask();
+    diff_dumps(&da.normalized(mask), &db.normalized(mask), cmp)
+}
+
 pub fn diff_dumps(a: &Dump, b: &Dump, cmp: Compare) -> Vec<Difference> {
     let mut out = Vec::new();
     if (a.cols, a.rows) != (b.cols, b.rows) {

@@ -8,9 +8,9 @@
 #![cfg(feature = "ghostty")]
 
 use kelp_core::{ClearOutcome, TerminalCore};
-use kelp_vt_difftest::Reference;
 use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
+use kelp_vt_difftest::{Compare, Reference, diff_with_history};
 
 const COLS: u16 = 20;
 const ROWS: u16 = 6;
@@ -57,6 +57,10 @@ fn run(name: &str, steps: &[Step]) -> Vec<String> {
             diffs.push(format!(
                 "[{name}] 第 {i} 步：kelp 光标 {kc:?} 在提示符上 {ka} 行 {km:?}；libghostty 光标 {gc:?} 在提示符上 {ga} 行 {gm:?}"
             ));
+        }
+        // 屏幕和 scrollback 也逐格比：ED 2 在提示符上会把屏幕推进 scrollback。
+        if let Some(d) = diff_with_history(&mut k, &mut g, Compare::default()).first() {
+            diffs.push(format!("[{name}] 第 {i} 步：{d}"));
         }
     }
     let at_prompt = g.cursor_at_prompt();

@@ -157,7 +157,8 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 - 只对主屏、并且 DECAWM 开着时 reflow；alt screen 和 DECAWM 关时只截断（【事实】libghostty 相同，T:4142、4157）。
 - 行数变化的规则已经实现，和 libghostty 一致（divergences.toml 的 `shrink-rows-text-below-cursor`、`grow-rows-pull-history`）。
-- 改列数现在只截断，reflow 按方案文档的步骤实现。
+- 改列数的 reflow 已经实现，视口和选区跟着内容走是方案文档的第 6 步。
+- 尺寸夹在 2×1 到 2048×1024 之间（`clamp_size`）。最少 2 列是有意的：宽字符要占两格，1 列放不下。【事实】libghostty 允许 1 列，在 1 列里写宽字符时只写一个空的窄格并折行，宽字符本身丢掉（2026-10-21 用 difftest 试过 `a中b`）。实际的窗口不会窄到 1 列，所以不跟。
 
 ### 3.7 宽字符和 grapheme
 

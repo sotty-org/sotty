@@ -160,6 +160,9 @@ fn resize_and_compare(input: &str, sizes: &[(u16, u16)]) {
 /// REP 超过一屏的格子数（差异清单 rep-cap）：kelp 少推几行进 scrollback，但屏幕、光标、pending wrap
 /// 和 scrollback 最后几行都要和 libghostty 一样。之后再写一个宽字符和一个窄字符，pending wrap 不对
 /// 的话会盖掉最后一列。
+///
+/// 只比 scrollback 末尾 rows + 2 行，因为两边推进 scrollback 的行数不同。要扩大用例（比如 REP 之前
+/// 先写别的内容）时，比较方法要改成"kelp 写 n 个和 libghostty 写 n' 个等价"，否则前缀会被当成差异。
 #[test]
 fn rep_over_the_cap_matches_ghostty() {
     let mut failures = String::new();
