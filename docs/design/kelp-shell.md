@@ -909,7 +909,7 @@ pub enum Place {
 
 - **启用条件是纯函数** `when.holds(&CommandContext)`。`CommandContext` 是 app 每次状态变化时更新的一份小快照：有没有选区、tab 数量、活动 tab 序号、指针下有没有链接、是否在组字。菜单、命令面板、键盘三条路径都读这一份。
 - **菜单项变灰**：kelp-platform 的 `KelpMenuTarget` 加上 `validateMenuItem:`，回调 app 给的 `Fn(CommandId) -> bool`，由 app 用上面那份快照回答。AppKit 在打开菜单和匹配 key equivalent 时都会调它。
-- **随状态变的菜单标题**（kelp-f6 2026-10-21 定）：开关类的命令写出按下去会怎样，不写 "Toggle …"。`commands::menu_item_title(id, state)` 给出当前标题，`None` 就用表里的 `title`：侧栏是 "Hide Sidebar" / "Show Sidebar"（`CommandState::sidebar_shown`），全屏是 "Enter Full Screen" / "Exit Full Screen"（`CommandState::is_full_screen`，按前端推来的标题栏几何）。`validateMenuItem:` 问完启用状态顺便问标题，变了就 `setTitle:`，不重建菜单。这两个标题已经是 title-style，表里的 `title` 还是 sentence case，等测试改完一起换。
+- **随状态变的菜单标题**（kelp-f6 2026-10-21 定）：开关类的命令写出按下去会怎样，不写 "Toggle …"。`commands::menu_item_title(id, state)` 给出当前标题，`None` 就用表里的 `title`：侧栏是 "Hide Sidebar" / "Show Sidebar"（`CommandState::sidebar_shown`），全屏是 "Enter Full Screen" / "Exit Full Screen"（`CommandState::is_full_screen`，按前端推来的标题栏几何）。`validateMenuItem:` 问完启用状态顺便问标题，变了就 `setTitle:`，不重建菜单。这些标题和表里的 `title` 一样是 title-style，`titles_are_title_style` 一起检查。
 - **右键菜单**：kelp-platform 新增 `popup_context_menu(ns_view, &[MenuItemSpec], at)`，复用 `MenuItemSpec` 和 `MenuTarget`，内容由 `places` 生成。Services 子菜单由系统补上（`ui-approaches.md` §3 第 2 点）。
 - **命令面板**：只读这张表（标题、id、当前快捷键、`when`），第一版不做 UI。
 - **哪些命令不进表**：
