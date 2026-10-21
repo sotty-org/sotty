@@ -173,6 +173,17 @@ fn title_and_bell_events() {
     assert_eq!(t.title(), "win");
 }
 
+/// resize 结束同步更新，格子数没变、只改像素尺寸时也结束（和 libghostty 一样）。
+#[test]
+fn resize_ends_sync_output_even_without_grid_change() {
+    let mut t = term();
+    let mut size = config().size;
+    t.advance(b"\x1b[?2026h", Instant::now());
+    size.cell_width_px += 1;
+    t.resize(size);
+    assert_eq!(replies(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
+}
+
 #[test]
 fn sync_output_holds_snapshot_until_esu_or_timeout() {
     let mut t = term();

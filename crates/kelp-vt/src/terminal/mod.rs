@@ -518,14 +518,15 @@ impl TerminalCore for Terminal {
         let (cols, rows) = clamp_size(size.cols, size.rows);
         self.st.cell_px = (size.cell_width_px, size.cell_height_px);
         self.st.graphics.set_cell_px(self.st.cell_px);
+        // resize 结束同步更新（libghostty 的 ghostty_terminal_resize 也这样做）：程序收到
+        // SIGWINCH 后会整屏重画，旧的同步块没有意义了，而渲染端需要新尺寸的内容。格子数没变、只改了
+        // 像素尺寸时也结束（Terminal.zig:4116，在尺寸没变提前返回之前）。
+        self.st.sync_since = None;
+        self.st.modes.set(Mode::SyncOutput, false);
         if (cols, rows) == (self.st.cols, self.st.rows) {
             return;
         }
         let st = &mut self.st;
-        // resize 结束同步更新（libghostty 的 ghostty_terminal_resize 也这样做）：程序收到
-        // SIGWINCH 后会整屏重画，旧的同步块没有意义了，而渲染端需要新尺寸的内容。
-        st.sync_since = None;
-        st.modes.set(Mode::SyncOutput, false);
         // 只有主屏、并且 DECAWM 开着才 reflow（libghostty 相同）。
         let reflow = st.modes.get(Mode::Autowrap);
         for (alt, screen) in [(false, &mut st.primary), (true, &mut st.alt)] {
