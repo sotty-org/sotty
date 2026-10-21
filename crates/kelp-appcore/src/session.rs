@@ -2077,9 +2077,9 @@ impl Session {
             return;
         }
         // 左键都算进连击，和 NSEvent.clickCount 一样，不管这一下是发给程序还是选区。前端给了
-        // 次数（Swift 外壳的 clickCount）就用它，没给（winit）就按格子自己数。
+        // 次数（Swift 外壳的 clickCount）就用它，折成 1、2、3 循环；没给（winit）就按格子自己数。
         let clicks = match (button, click_count) {
-            (kelp_core::MouseButton::Left, Some(n)) => n.clamp(1, 3),
+            (kelp_core::MouseButton::Left, Some(n)) => crate::mouse::wrap_click_count(n),
             (kelp_core::MouseButton::Left, None) => {
                 self.clicks.press(point, Instant::now(), self.double_click)
             }
@@ -2805,7 +2805,11 @@ impl Session {
 
     /// 前端建好了窗口（还没显示）：先按配置和系统明暗选主题，再在 `target` 上建渲染器，这样第一帧
     /// 就是对的颜色（kelp-shell.md §8.4）。窗口外观和背景色排成效果，前端要在显示窗口之前派发。
-    /// 显示之后前端推一次标题栏几何（[`Session::set_titlebar`]），那时才定下第一个网格。
+    ///
+    /// 调用顺序：`attach_window` → 派发效果 → 显示窗口 → [`Session::set_titlebar`]（至少一次）
+    /// → [`Session::start`]。第一次 `set_titlebar` 定下按标题栏排的网格，并提示启动时的配置
+    /// 问题（sheet 要挂在已经显示的窗口上），所以一定要推。先 `start` 也行：已经开出来的 pane
+    /// 在下一次 [`Session::tick`] 改到新网格，只是第一个 shell 先按没算标题栏的网格启动。
     ///
     /// # Safety
     ///
@@ -2965,8 +2969,9 @@ impl Session {
         w.laid_out = true;
         w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, config);
         w.chrome = chrome::layout(&w.chrome_input);
+        // 走 update：前端先调了 start 的话，已经开出来的 pane 也会在下一次 tick 改到这个网格。
         let grid = w.renderer.grid_size_for(w.chrome.grid);
-        w.grid = GridState::new(grid);
+        w.grid.update(grid);
         info!(
             "window created, scale factor {}, grid {}x{}",
             w.scale, grid.cols, grid.rows

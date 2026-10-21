@@ -3,6 +3,7 @@
 
 #[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
+use std::mem::ManuallyDrop;
 #[cfg(target_os = "macos")]
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
@@ -163,7 +164,9 @@ fn forget_sheet(slot: &Weak<RefCell<Option<(u64, kelp_platform::Sheet)>>>, id: u
 }
 
 pub struct App {
-    session: Session,
+    /// 渲染器的 surface 指着 `window` 的视图（[`Session::attach_window`] 的约定），所以
+    /// Session 要先放掉：手动 drop，见 `impl Drop for App`。
+    session: ManuallyDrop<Session>,
     window: Option<FrontWindow>,
     /// winit 的修饰键状态，翻译按键（[`keymap::input`]）要用；同时推给 Session。
     modifiers: Modifiers,
@@ -201,10 +204,17 @@ impl CommandState for MenuState {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        // SAFETY: 这之后不再用 session；窗口等字段在这个函数返回后才 drop。
+        unsafe { ManuallyDrop::drop(&mut self.session) };
+    }
+}
+
 impl App {
     pub fn new(session: Session) -> Self {
         Self {
-            session,
+            session: ManuallyDrop::new(session),
             window: None,
             modifiers: Modifiers::default(),
             ime_suppressed: false,
@@ -333,7 +343,7 @@ impl App {
     fn sync_menu_state(&self) {
         self.menu_state
             .tab_count
-            .set(CommandState::tab_count(&self.session));
+            .set(CommandState::tab_count(&*self.session));
         if let Ok(mut core) = self.menu_state.active_core.try_borrow_mut() {
             *core = self.session.active_core();
         }
