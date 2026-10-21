@@ -621,7 +621,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 | **0 把核心从 winit 拆出来** | 按下面的 7 步顺序做 | 行为不变，只有 confirm 从模态框变成 sheet 是预期变化（用户手动走一遍 §5.1 的清单）；全部测试通过；依赖检查：`kelp-appcore` 的依赖图里没有 winit 和 objc2-app-kit（写成测试）；clippy 干净 | kelp-99（app），kelp-e2 配合 kelp-platform 调用点 | 2–3 周 |
 | **1 Swift 外壳最小可用** | `kelp-ffi`（句柄、tick、wakeup、frame、resize、scale、focus、occlusion、ASCII 按键、鼠标、滚动、效果派发）；`include/kelp.h`；`macos/` 工程（AppDelegate、一个窗口、TerminalView 用默认的 layer-backed NSView，传 NSView 给 wgpu，§3.5）；`scripts/macos-dev.sh`；选择入口靠脚本，cargo 默认仍是 winit | 一个窗口一个 tab 能打字、滚动、选区复制、改尺寸、切换 Retina 和外接屏、退出；`kelp_abi_version` 校验；Swift 单元测试在进程内合成 NSEvent 走通按键和 resize；§6 第 1 项剩下的手动部分并进这里：用户运行 Swift 版，窗口正常显示、改尺寸不拉伸不抖、在 Retina 和外接屏之间拖动后字不糊 | kelp-e2（Swift 和工程），kelp-99（kelp-ffi），kelp-b1（Renderer 接 `SurfaceTargetUnsafe` 已完成；resize 时同步画帧） | 2 周 |
 | 1b display link（可以和 2、3 并行） | `NSView.displayLink` 驱动 `kelp_window_frame`；按需启停；view 改成 CAMetalLayer backing layer | 安静窗口测量：持续输出时打字的 handler 到 present 的时间、帧节拍、空闲时 0 帧；用户手动看 ProMotion | 我 | 1 周 |
-| **2 输入法** | 完整的 NSTextInputClient（preedit、commit、`firstRect`、`selectedRange`、`attributedSubstring`）；keyDown 流程和 Ghostty 记下的坑；`performKeyEquivalent` 配合 `key_is_binding`；左右 Option；dead key；带上 ime-fix 的经验（见下） | 进程内测试：kelp-platform `macos_ime` 的 7 个场景改写成 Swift 进程内测试，另加控制字符；用户手动：拼音（含标点和鼠标点候选词）、日文、韩文、字符检视器、听写、dead key（`app-shell-architecture.md` §1.4 的清单） | kelp-e2，kelp-99 配合 | 1–1.5 周 |
+| **2 输入法** | 完整的 NSTextInputClient（preedit、commit、`firstRect`、`selectedRange`、`attributedSubstring`）；keyDown 流程和 Ghostty 记下的坑；`performKeyEquivalent` 配合 `key_is_binding`；左右 Option；dead key；带上 ime-fix 的经验（见下）；预编辑的宽度改由内核给出（见下） | 进程内测试：kelp-platform `macos_ime` 的 7 个场景改写成 Swift 进程内测试，另加控制字符；kelp-vt 的随机测试断言 `measure_text` 和喂进 Terminal 读光标列的结果一致，2027 开、关各一套；下面不一致清单里的每一项，预编辑的宽度和插入点都和上屏后相同；用户手动：拼音（含标点和鼠标点候选词）、日文、韩文、字符检视器、听写、dead key（`app-shell-architecture.md` §1.4 的清单）；【待验证】macOS 输入法组字时会不会给出带肤色的 emoji 或单个 RI（例如日文输入法的 emoji 候选） | kelp-e2，kelp-99、kelp-7e、kelp-b1 配合 | 1–1.5 周 |
 | **3 菜单、提示框、Dock、退出** | 按 `kelp_app_menu_spec` 建 NSMenu，加 validate；右键菜单；sheet 形式的确认、提示、改名；Dock 角标和跳动；`applicationShouldTerminate`；tooltip、光标形状；Services 和最低限度的无障碍；剪贴板改用 NSPasteboard；拖放 | §5.1 清单里第 3 阶段的各项全部可用；进程内测试覆盖菜单快捷键匹配（照 `tests/macos_menu.rs`） | kelp-e2 | 1.5–2 周 |
 | **4 tab 栏、标题栏、多窗口** | 原生 tab 栏和侧栏（§1.4），`TABS_CHANGED`；原生标题栏（删掉标题栏几何推送和拖动补丁）；全屏；Rust 侧支持多个窗口（现在只有一个窗口，`app.rs:2804`） | tab 状态图标、拖动排序、改名、溢出、左右侧栏都和现在一致；新建、关闭多个窗口；VoiceOver 能读 tab | kelp-e2（Swift），kelp-99（多窗口模型） | 3–4 周 |
 | **5 Settings** | 把 kelp-settings-ui 的 Swift 代码并进工程，接 `kelp_config_*`；删掉 kelp-settings-ui crate | ⌘, 打开 Settings；修改后走 reload 路径生效；cargo 构建不再需要 swiftc | kelp-e2 | 0.5–1 周（不含 Settings 页面本身的功能） |
@@ -643,7 +643,26 @@ scripts/macos-dev.sh [debug|release] [--run]
 - 在 keyDown 之外提交以后要复位组字状态；不能用 `unmarkText` 或 `discardMarkedText`，它们会让输入法丢弃组字。
 - 左 Option 当 Alt 时，交给 `interpretKeyEvents` 的事件先去掉 Option；判断"插入的文字是不是按键本身的字符"时，去掉前和去掉后的两种字符都要比较。
 
-【推断】合计约 12–16 人周，其中第 4 阶段占的比例最大；如果 tab 栏先不做原生，第 4 阶段减到 1–2 周。kelp-7e（vt）基本不受影响。只有第 2 阶段要和 kelp-7e 确认一件事：IME 预编辑的渲染仍然走 kelp-render，确认不需要内核配合。
+**第 2 阶段：预编辑的宽度改由内核给出**（评估全文见 `docs/research/preedit-width.md`；orchestrator 原则上批准，具体签名到第 2 阶段再定）
+
+- 现状【事实】，预编辑和网格的宽度规则有三处不同：
+  - 切簇：kelp-render 的 `clusters()` 自己切，不是 UAX #29，也不看 Emoji_Modifier；
+  - 宽度表：预编辑用 unicode-width 0.2.2（Unicode 17），网格用 kelp-vt 自己的表（Unicode 18，跟 libghostty）；
+  - 模式：预编辑不知道 2027 的状态。
+- 实测的不一致（网格的真值是喂进 kelp-vt Terminal 后读光标列）：
+  - 肤色：👍🏽 预编辑 4 格，网格 2 格；
+  - 单个 RI：预编辑 1，网格 2；
+  - 汉字之间的 ZWJ：中‍文 预编辑 2，网格 4；
+  - 单码点：1018 个预编辑 1、网格 2，主要是 U+18CD6–U+191D2 一带 972 个（【推断】Unicode 18 新增）、RI 26 个、U+2E3A/2E3B、十几个 emoji 区码点；另有 3 个反过来；
+  - 2027 关时：所有 emoji 簇都对不上（VS16、VS15、ZWJ、国旗、keycap）。
+  - 常见的输入法文字（拼音、汉字、假名、谚文、组合附加符、VS16 emoji、ZWJ 家庭、国旗、keycap）在 2027 开时已经一致。
+- 改法（评估里的方案 A）：
+  - kelp-core 的 `TerminalCore` 加 `measure_text`，按当前 2027 状态返回每簇的结束字节和宽度；
+  - kelp-vt 把 `extend_cluster` 里算宽度的部分抽成纯函数，`print` 和 `measure_text` 共用；alacritty 后端按它自己的逐字符宽度实现；
+  - appcore 收到预编辑时调一次，结果随预编辑交给 kelp-render；kelp-render 的 `compose()` 用给定的簇，去掉 unicode-width 依赖。
+- 【推断】约 2.5 人天：kelp-vt 1 天（kelp-7e），kelp-core 0.5 小时，appcore 0.5 天（kelp-99），kelp-render 0.5 天（kelp-b1）。
+
+【推断】合计约 12–16 人周，其中第 4 阶段占的比例最大；如果 tab 栏先不做原生，第 4 阶段减到 1–2 周。kelp-7e（vt）基本不受影响，只有第 2 阶段要配合：预编辑的宽度改由内核给出（`measure_text`，见上），约 1 天。
 
 ### 5.1 现有功能对照清单（迁完不能丢）
 
@@ -752,3 +771,4 @@ scripts/macos-dev.sh [debug|release] [--run]
     - 依赖检查同时排除 winit 和 objc2-app-kit（§2.2）；
     - 第 0 阶段按 7 步做（§5）。
 12. **spike 先合进 main**，过渡期由 winit 前端用它开 Settings 和 Import，第 5 阶段并进 Swift 工程后删掉（§2.2）。
+13. **预编辑宽度**：第 2 阶段由内核给出（`TerminalCore::measure_text`，按当前 2027 状态返回每簇的结束字节和宽度），不单独修 kelp-render 的 `clusters()`。接口原则上批准，签名到第 2 阶段再定（§5、`docs/research/preedit-width.md`）。

@@ -366,7 +366,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 ### 5.8 IME 预编辑
 
 - app 把 winit `Ime::Preedit(text, cursor_range)` 原样交给渲染端：`renderer.set_preedit(Option<Preedit>)`。
-- 绘制：在光标位置用预编辑文本覆盖网格（只在渲染端的构建阶段替换，不写回内核）。宽度按 `unicode-width` 计算。整段画细下划线，选中的子句画粗下划线，预编辑里的插入点画 bar 光标。
+- 绘制：在光标位置用预编辑文本覆盖网格（只在渲染端的构建阶段替换，不写回内核）。宽度按 `unicode-width` 计算。【事实】这和网格的宽度规则不是同一套，少数情况下宽度和插入点会和上屏后不一样（`docs/research/preedit-width.md`）；Swift 第 2 阶段改成由内核给出每簇的宽度（macos-shell.md §5）。整段画细下划线，选中的子句画粗下划线，预编辑里的插入点画 bar 光标。
 - 超出行尾时整体左移，保证插入点可见；第一版不折行。
 - 渲染端返回插入点的像素矩形：`renderer.ime_cursor_area() -> PxRect`，app 再调用 `Window::set_ime_cursor_area`，候选窗就会跟着走。
 
@@ -676,7 +676,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 | 11 | 内存 | 200x50 窗口 | max RSS ≤ 120 MB | 99 MB |
 | 12 | 滚动（P1） | 400x120 `cat` 大文件 | 每帧上传 ≤ 100 KB | 全量 3 MB |
 
-正确性用离屏截图做 golden 测试（`Renderer::read_offscreen` 读回像素，带容差比较），首轮由用户看图确认。`tests/golden.rs` 每类一张图：光标、下划线和删除线、组合字符、选区和属性、三种行高下的框线、中文。参考图放 `tests/golden/`，用户认可之前不提交：没有参考图时测试通过，结果写到 `$CARGO_TARGET_TMPDIR/golden-candidates/`；对不上时测试失败，结果也写到那里；`KELP_UPDATE_GOLDEN=1` 重写参考图。组合字符那张直接构造快照：kelp-vt 还没做 mode 2027，ZWJ 序列和肤色在内核里会拆成几格。下面是检查点：
+正确性用离屏截图做 golden 测试（`Renderer::read_offscreen` 读回像素，带容差比较），首轮由用户看图确认。`tests/golden.rs` 每类一张图：光标、下划线和删除线、组合字符、选区和属性、三种行高下的框线、中文。参考图放 `tests/golden/`，经用户看过才提交（第一轮 2026-10-21 认可并提交）：新加的画面没有参考图时测试通过，结果写到 `$CARGO_TARGET_TMPDIR/golden-candidates/`；对不上时测试失败，结果也写到那里；`KELP_UPDATE_GOLDEN=1` 重写参考图。组合字符那张直接构造快照，这是因为写它时 kelp-vt 还没做 mode 2027。【事实】现在 kelp-vt 已经实现 2027，默认开，DECRQM 按实际状态报 1（开）或 2（关）；这张图之后改成经内核输入。下面是检查点：
 
 - 中文默认用 PingFang 并且不空白；简体字不混进日文字形。
 - 框线和块元素在行高 1.0 / 1.2 / 1.5 下上下左右都连续；圆角平滑。
