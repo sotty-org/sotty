@@ -1,6 +1,6 @@
 # Settings 窗口
 
-负责人：kelp-e2（kelp-22）。状态：草案，选型等 orchestrator 和用户定。界面原型在 scratchpad 里（不进仓库），路径见给 orchestrator 的消息。
+负责人：kelp-e2（kelp-22）。状态：选型已定（Swift + SwiftUI，用户 2026-10-21 定），最小验证在 dev/kelp-swift-spike 上（§2.1）。界面原型在 scratchpad 里（不进仓库），路径见给 orchestrator 的消息。
 
 ## 1. 要做什么
 
@@ -14,6 +14,8 @@
 UI 文案用英文、sentence case，不用感叹号，不用 sparkles 图标。
 
 ## 2. 技术选型
+
+**已定：Swift + SwiftUI**（用户定）。下面先是最初比较的三种做法和当时的推荐，留作记录；为什么改成 SwiftUI、验证的结果见 §2.1。
 
 三种做法：
 
@@ -33,12 +35,41 @@ UI 文案用英文、sentence case，不用感叹号，不用 sparkles 图标。
 | 以后上 Windows、Linux | 每个平台各写一套（Win32/WinUI、GTK） | HTML 可以复用。Windows 用 WebView2，Linux 用 WebKitGTK，桥接每个平台写一份 | 一份代码三个平台都能用，但输入法和辅助功能在每个平台都要自己补 |
 | 参考 | 系统设置、Terminal.app、Ghostty 的设置都是原生的 | 【实测】Otty.app 的 `Contents/Resources/` 里有 `settings-ui.html`，它的可执行文件链接了 WebKit 和 SwiftUI。【推断】它的设置页是 web view 里的 HTML（只看了文件名和链接的库，没看代码） | — |
 
-**推荐：原生 AppKit。**
+**最初的推荐：原生 AppKit（objc2）。**（已被 §2.1 取代）
 
 1. 设置窗口用户不常开，最要紧的是像个 Mac app，而且对 VoiceOver、键盘、输入法都可用。原生在这几项上不用额外花功夫，另外两种都要补。
 2. 没有新依赖，不多起进程，测试的路子和 kelp-platform 现有的一样，可以在进程内离屏测。
 3. 难的部分不在 UI。来源探测、预览、备份、保留注释的合并，都放在 kelp-import 里，和平台无关（§3），UI 只负责显示结果和收集"确认"。以后上 Windows、Linux 时，UI 这层薄，重写的成本可控。
 4. 代价：每加一页设置都要写 objc2 控件代码，比写 HTML 慢。如果以后设置页会很多（外观、字体、快捷键编辑器……），并且很看重三个平台共用一份界面，WKWebView 更合适，这一点请用户定。
+
+### 2.1 改成 Swift + SwiftUI
+
+**为什么从 objc2 换过来。** 最初推荐原生 AppKit，看重的是系统控件、辅助功能、输入法都现成，代价是每个控件都要在 Rust 里写 unsafe 的 objc2 调用（§2 第 4 条）。SwiftUI 保留了前一半：它在 macOS 上的控件就是系统的控件，深浅色、强调色、VoiceOver、键盘导航、输入法都不用额外做。后一半没有了：一页设置是几十行声明式的代码，不再要 target/action、`define_class!`、data source。`Form` 的 `.grouped` 样式和系统设置看起来是同一类东西。代价是：
+
+- 构建要用 Xcode 或 Command Line Tools 里的 `swiftc`（AGENTS.md 已写）；
+- Rust 和 Swift 之间要手写一层 C ABI；
+- SwiftUI 的控件在进程内的测试里按不到（见下）。
+
+**做法**（`crates/kelp-settings-ui`，只有 kelp-app 依赖它，`kelp` 命令不链接 Swift）：
+
+- build.rs 用 `xcrun swiftc` 把 `swift/Settings.swift` 编成静态库放进 OUT_DIR，目标 `arm64-apple-macos14.0`，写 rerun-if-changed。不是 macOS 时什么都不编。不用第三方 Swift 包，也不用 swift-bridge 这类生成绑定的 crate。
+- 桥接：Rust→Swift 是 `kelp_settings_open(json, callback, show)`（`@_cdecl`）；Swift→Rust 是一个 C 函数指针，参数是 JSON。字符串都由调用方拥有，只在那一次调用里有效，对方自己拷一份，谁也不释放对方的内存。回调在主线程上，Rust 一侧经 EventLoopProxy 发 `UserEvent::SettingsEvent` 回到 App。
+- 窗口：在 winit 的 NSApplication 里，用 `NSHostingController` 把 SwiftUI 的 `Form`（一个 Toggle、一个 "Open settings file" 按钮）放进 NSWindow，接在 ⌘, 上。按钮保留了原来 ⌘, 打开配置文件的功能。
+
+**验证结果**（dev/kelp-swift-spike，9c37bebb）：
+
+- 【实测】`cargo build`、`cargo test --workspace --all-features`（66 组全部通过）、两种 clippy `-D warnings`、`cargo deny check licenses` 都通过。
+- 【实测】kelp-f6 的 run_checks.sh（导出副本、共享 target、CARGO_INCREMENTAL=0）：fmt 通过，clippy 没有输出，874 个测试全部通过，licenses ok。`scripts/package-macos.sh` 打包成功，`codesign --verify --strict --deep` 通过；包里的 `kelp` 命令行没有任何 Swift 引用。
+- 【实测】release 二进制只链接 `/usr/lib/swift` 下的 Swift 库（绝对路径）和 `/System/Library/Frameworks` 下的 SwiftUI 等系统库，minos 14.0。Swift 运行时是系统自带的，不打包，third-party-licenses.sh 不用改。
+- **坑 1（rpath）**：日常的 debug 构建用 rustc 默认的最低系统 11.0 链接，SDK 的 `libswift_Concurrency.tbd` 带 `$ld$previous`，在 12.0 以下记成 `@rpath/libswift_Concurrency.dylib`，可执行文件启动时 dyld 找不到它。解决：kelp-settings-ui 和 kelp-app 的 build.rs 都加 rpath `/usr/lib/swift`（依赖 crate 的 link-arg 不会传给下游，所以 kelp-app 要自己加）。打包时最低系统是 14.0，记的是绝对路径，这条 rpath 用不上。另外不能把工具链的 `lib/swift/macosx` 加进库搜索路径：那里有给旧系统回退部署用的同名 dylib，链进去以后同样变成 `@rpath`。
+- **坑 2（测试）**：SwiftUI 的按钮是自己画的，不是 NSButton。窗口不显示时，辅助功能树也是空的，所以进程内的测试按不到这个按钮。测试的做法：建窗口但不显示，排版，然后直接调用按钮背后的方法，检查 JSON 经回调回到了 Rust。按钮和方法之间那一行连线，留给手动验证。
+- **构建耗时**【实测，机器负载 12–17，其他会话也在构建，数字偏噪】：
+  - 干净的 debug 构建 kelp-app，交替各量两次：main 28.6 s、25.4 s，spike 26.3 s、36.3 s，差别在噪声之内。
+  - 从 `--timings` 看，Swift 那一步（build script）要 13.8 s，大部分是在 OUT_DIR 里给 SwiftUI 建模块缓存。它和 Rust 的 crate 并行编，两次都在 kelp-render 编完之前就结束了，不在关键路径上。
+  - 增量：只改 Swift 源码时 1.3–1.6 s（重编 Swift、重新链接 kelp-app）；改 app.rs 时 0.9–1.1 s，和 main 的 0.7–1.2 s 一样（Rust 改动不会触发 swiftc）。
+- **体积**【实测】：release 的 kelp-app 从 9,199,488 字节变成 9,287,440 字节，多 87,952 字节（约 86 KB）。
+- **第一次打开**【实测，release，测试进程里，建窗口不显示】：5 次中，建窗口 71–110 ms，加上排版 82–119 ms；进程内存（phys_footprint）多 11.7–12.1 MB；再打开（复用窗口）0.4–0.8 ms。【推断】测试进程里 AppKit 也是冷的，真正的 app 里 AppKit 已经起来了，应该会快一些，这个没量。第一次打开会让主线程停 100 ms 左右，只发生一次，可以接受；如果要更快，可以在空闲时预先建好窗口。
+- 【待验证，交给用户手动跑】见 dev/kelp-swift-spike 的提交说明和给 orchestrator 的消息：⌘, 打开窗口；再按一次 ⌘, 时把窗口带到前面、不新建；Toggle 能切换；按 "Open settings file" 会在编辑器里打开配置文件；深色模式下的外观；关掉窗口后再按 ⌘, 能重新打开。
 
 【待定】iTerm2 的 `.itermcolors` 没有固定的存放位置，用户下载到哪里都有可能。我的建议是 Import 页给 iTerm2 放一个 "Choose file…" 按钮（NSOpenPanel），不去扫 `~/Downloads`。iTerm2 自己的配置（`com.googlecode.iterm2.plist` 里的配色和字体）是另一种格式，这一版不做。
 
