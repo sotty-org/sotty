@@ -112,6 +112,8 @@ pub enum UserEvent {
     },
     /// 系统要退出（Dock 的 Quit、关机、注销），等 app 答复（kelp-shell.md §7）。
     TerminateRequested,
+    /// 缺字体的说明在后台算好了（[`App::report_problems`]）。代号不是最新的就丢掉。
+    ConfigProblems(u64, ProblemReport),
 }
 
 /// 等用户确认的一次粘贴：确认之前切走或关掉了 tab，就作废，不会粘到别的 tab 里。
@@ -253,6 +255,8 @@ pub struct App {
     /// 上次告诉过用户的配置、主题和字体问题，按 [`config::problem_keys`] 的口径（去掉结尾
     /// 说明）。重载后问题没变就不再弹提示。
     reported_problems: Vec<String>,
+    /// 最近一次 [`App::report_problems`] 的代号，后台算完的结果只认这一次的。
+    problem_generation: u64,
     /// 上次选主题时的问题（已经算在 `reported_problems` 里）。系统换明暗时只换掉这一部分。
     theme_problems: Vec<String>,
     /// 已经提示过缺 Nerd Font。只在用户换了字体族或回退列表之后才会再提示（改字号不算）。
@@ -373,6 +377,7 @@ impl App {
             blink: crate::blink::Blink::new(loaded.config.cursor.blink, Instant::now()),
             config: loaded.config,
             reported_problems: config::problem_keys(&loaded.problems),
+            problem_generation: 0,
             config_problems: loaded.problems,
             theme_problems: Vec::new(),
             nerd_font_noted: false,
@@ -499,7 +504,7 @@ impl App {
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
         let scroll_ui = UiList::new(renderer.text_measurer());
-        self.report_config_problems(&window, renderer.missing_fonts());
+        let missing_fonts = renderer.missing_fonts().to_vec();
 
         info!(
             "window created, scale factor {scale}, grid {}x{}",
@@ -529,6 +534,12 @@ impl App {
             scroll_ui,
             gpu: Default::default(),
         });
+        let report = ProblemReport {
+            problems: std::mem::take(&mut self.config_problems),
+            closing: Some(STARTUP_CLOSING),
+            reload: None,
+        };
+        self.report_problems(report, missing_fonts);
         Ok(())
     }
 
@@ -1111,10 +1122,12 @@ impl App {
             }
             config::Reloaded::Empty => (
                 vec![format!("{}: the file is empty", path.display())],
-                Vec::new(),
+                FontOutcome::default(),
                 Some(KEPT_PREVIOUS),
             ),
-            config::Reloaded::Unusable(problems) => (problems, Vec::new(), Some(KEPT_PREVIOUS)),
+            config::Reloaded::Unusable(problems) => {
+                (problems, FontOutcome::default(), Some(KEPT_PREVIOUS))
+            }
             config::Reloaded::Loaded(loaded) => {
                 let changes = reload::Changes::between(&self.config, &loaded.config);
                 self.config = loaded.config;
@@ -1124,33 +1137,90 @@ impl App {
                 (problems, font, None)
             }
         };
-        // 去掉结尾说明再比：同一个问题启动时说 "using the default"，重载时说 "keeping the
-        // previous value"，不能算新问题。字体问题也算进来：字体换不上时配置会改回旧字体，
-        // 之后每次保存都会再试一次、再报一次，和上次一样就不弹。
-        problems.extend(font);
-        let keys = config::problem_keys(&problems);
-        let report = reload::should_report(&keys, &self.reported_problems, manual);
-        config::cap(&mut problems);
-        for problem in &problems {
-            warn!("config: {}", crate::sanitize::clean(problem, 300));
-        }
-        if report && let Some(w) = &self.window {
-            show_notice(&w.window, &config_problem_detail(&problems, closing));
-        }
-        self.reported_problems = keys;
+        // 字体问题也算进来：字体换不上时配置会改回旧字体，之后每次保存都会再试一次、再报一次，
+        // 和上次一样就不弹。
+        problems.extend(font.problems);
+        let report = ProblemReport {
+            problems,
+            closing,
+            reload: Some(manual),
+        };
+        self.report_problems(report, font.missing);
         self.watch_config();
     }
 
-    /// 把新配置里变了的部分用上。返回字体的问题（装不上）；主题的问题记在 `theme_problems`
-    /// 里。
-    fn apply_config(&mut self, changes: &reload::Changes) -> Vec<String> {
-        let mut problems = Vec::new();
+    /// 告诉用户配置的问题，加上装不上的字体。有字体装不上时，猜写错的提示要列已安装的字体
+    /// （没加载过字体的进程里第一次要 0.8–2.7 s，见 [`installed_font_families`]），放到后台
+    /// 线程算，算完经 [`UserEvent::ConfigProblems`] 回到 [`Self::finish_problems`]。每次都换
+    /// 一个代号，之后又有重载时，前一次的结果作废。
+    fn report_problems(&mut self, mut report: ProblemReport, missing_fonts: Vec<String>) {
+        self.problem_generation += 1;
+        let generation = self.problem_generation;
+        if missing_fonts.is_empty() {
+            self.finish_problems(report);
+            return;
+        }
+        let family = self.config.font.family.clone();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("kelp-font-hints".into())
+            .spawn({
+                let mut report = report.clone();
+                let missing_fonts = missing_fonts.clone();
+                let family = family.clone();
+                move || {
+                    report.problems.extend(font_problems(
+                        &missing_fonts,
+                        &family,
+                        installed_font_families,
+                    ));
+                    let _ = proxy.send_event(UserEvent::ConfigProblems(generation, report));
+                }
+            });
+        // 起不了线程：不猜写错的名字，照样报。
+        if let Err(err) = spawned {
+            warn!("could not start the font hint thread: {err}");
+            report
+                .problems
+                .extend(font_problems(&missing_fonts, &family, Vec::new));
+            self.finish_problems(report);
+        }
+    }
+
+    /// 弹提示，记下报过的问题。启动时有问题就报；重载时去掉结尾说明再和上次比（同一个问题
+    /// 启动时说 "using the default"，重载时说 "keeping the previous value"，不能算新问题），
+    /// 有新问题或者是手动重载才报。
+    fn finish_problems(&mut self, mut report: ProblemReport) {
+        let keys = config::problem_keys(&report.problems);
+        let show = match report.reload {
+            None => !report.problems.is_empty(),
+            Some(manual) => {
+                let show = reload::should_report(&keys, &self.reported_problems, manual);
+                config::cap(&mut report.problems);
+                for problem in &report.problems {
+                    warn!("config: {}", crate::sanitize::clean(problem, 300));
+                }
+                show
+            }
+        };
+        if show && let Some(w) = &self.window {
+            show_notice(
+                &w.window,
+                &config_problem_detail(&report.problems, report.closing),
+            );
+        }
+        self.reported_problems = keys;
+    }
+
+    /// 把新配置里变了的部分用上。返回字体的问题；主题的问题记在 `theme_problems` 里。
+    fn apply_config(&mut self, changes: &reload::Changes) -> FontOutcome {
+        let mut font = FontOutcome::default();
         // 配置里的字号没变时保留 Cmd+=/- 调过的字号。
         if changes.font_size {
             self.set_font_size(self.config.font.size);
         }
         if changes.font_face || changes.cell_height {
-            problems.extend(self.apply_font_face(changes.font_face));
+            font = self.apply_font_face(changes.font_face);
         }
         if changes.text
             && let Some(w) = &mut self.window
@@ -1178,15 +1248,15 @@ impl App {
         }
         // tab_position、sidebar_width 变了要重新划分窗口。
         self.relayout_if_changed();
-        problems
+        font
     }
 
     /// 换字体族、回退列表和行高（kelp-shell.md §9.2）。渲染器换不上时保持原样，这里报问题，
     /// 并把配置里的这几项改回渲染器实际在用的，下次重载才会再试。`face_changed`：字体族或
     /// 回退列表变了（不只是行高）。
-    fn apply_font_face(&mut self, face_changed: bool) -> Vec<String> {
+    fn apply_font_face(&mut self, face_changed: bool) -> FontOutcome {
         let Some(w) = &mut self.window else {
-            return Vec::new();
+            return FontOutcome::default();
         };
         let font = FontConfig {
             family: self.config.font.family.clone(),
@@ -1200,19 +1270,21 @@ impl App {
             self.config.font.family = current.family.clone();
             self.config.font.fallback = current.fallback.clone();
             self.config.font.cell_height = current.cell_height;
-            return vec![format!("font: {err:#}; keeping the previous font")];
+            return FontOutcome {
+                problems: vec![format!("font: {err:#}; keeping the previous font")],
+                missing: Vec::new(),
+            };
         }
-        let problems = font_problems(
-            w.renderer.missing_fonts(),
-            &self.config.font.family,
-            installed_font_families,
-        );
+        let missing = w.renderer.missing_fonts().to_vec();
         // 用户换了字体，可能就是为了装上 Nerd Font：新字体还缺的话再说一次。只改行高不算。
         if face_changed {
             self.nerd_font_noted = false;
         }
         self.fonts_changed();
-        problems
+        FontOutcome {
+            problems: Vec::new(),
+            missing,
+        }
     }
 
     /// 渲染器换了字体之后：重建 UI 列表（它们按建的时候的字体度量排版，不重建的话下一帧
@@ -1836,27 +1908,6 @@ impl App {
         if !in_bar || self.mouse.selecting() || self.scrollbar.drag.is_some() {
             self.grid_move(pos);
         }
-    }
-
-    /// 配置文件有问题（已经用默认值启动），或者配置里的字体没装：在窗口上挂一个不阻塞的
-    /// 原生提示，只提示一次。只缺字体、配置本身没问题时也提示。
-    fn report_config_problems(&mut self, window: &Window, missing_fonts: &[String]) {
-        let config_problems = std::mem::take(&mut self.config_problems);
-        let problems = startup_problems(
-            config_problems,
-            missing_fonts,
-            &self.config.font.family,
-            installed_font_families,
-        );
-        // 和重载时的口径一样，否则下次保存会把同样的问题再弹一次。
-        self.reported_problems = config::problem_keys(&problems);
-        if problems.is_empty() {
-            return;
-        }
-        show_notice(
-            window,
-            &config_problem_detail(&problems, Some(STARTUP_CLOSING)),
-        );
     }
 
     /// 画过 Nerd Font 图标、却没有一个字体能显示它时，提示一次。渲染器在画的时候才知道，
@@ -2825,6 +2876,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::ConfigChanged => self.reload_debounce.poke(Instant::now()),
             UserEvent::SettingsFailed(reason) => self.settings_failed(&reason),
+            UserEvent::ConfigProblems(generation, report) => {
+                if generation == self.problem_generation {
+                    self.finish_problems(report);
+                }
+            }
             UserEvent::TerminateRequested => {
                 // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
                 // 然后直接结束进程，run_app 不会返回。
@@ -3141,16 +3197,21 @@ pub(crate) fn wake_plan(
     }
 }
 
-/// 启动时要提示的全部问题：配置文件的问题在前，装不上的字体在后。
-fn startup_problems(
-    config: Vec<String>,
-    missing_fonts: &[String],
-    family: &str,
-    installed: impl FnOnce() -> Vec<String>,
-) -> Vec<String> {
-    let mut problems = config;
-    problems.extend(font_problems(missing_fonts, family, installed));
-    problems
+/// 一次要告诉用户的配置问题（[`App::report_problems`]）。装不上的字体排在最后，在后台补上。
+#[derive(Clone, Debug)]
+pub struct ProblemReport {
+    problems: Vec<String>,
+    /// 提示末尾的说明（[`STARTUP_CLOSING`]、[`KEPT_PREVIOUS`]）。
+    closing: Option<&'static str>,
+    /// 重载时为 Some（值是不是手动重载），启动时为 None。
+    reload: Option<bool>,
+}
+
+/// 换字体的结果：换不上的问题，以及渲染器装不上的字体（说明在 [`App::report_problems`] 里算）。
+#[derive(Debug, Default)]
+struct FontOutcome {
+    problems: Vec<String>,
+    missing: Vec<String>,
 }
 
 /// 渲染器装不上的字体（主字体和回退列表里的）→ 给用户看的说明。主字体装不上时渲染器已经
@@ -3247,11 +3308,10 @@ fn starts_with_words(text: &str, words: &str) -> bool {
         && (text.len() == words.len() || text[words.len()..].starts_with(' '))
 }
 
-/// 已安装字体的族名，给 [`font_problems`] 猜写错的字体名用。只在有字体装不上时调，在主线程上。
-/// 【实测】debug 构建，207 个族：先像渲染器那样建 `CoreTextFonts`（主字体装不上、回退里有
-/// PingFang SC），再第一次调，6 次 6.5–11.7 ms（建完马上调 8.4–11.1 ms，等 1.5 s 再调 6.5–11.7 ms），
-/// 不到一帧（16 ms），所以不挪到工作线程。没加载过字体的进程里第一次要 0.8–2.7 s，app 里不会
-/// 遇到：渲染器先建好了，它的 Nerd Font 扫描线程也可能已经调过。
+/// 已安装字体的族名，给 [`font_problems`] 猜写错的字体名用。只在有字体装不上时调，在后台
+/// 线程上（[`App::report_problems`]）。【实测】debug 构建，207 个族：先像渲染器那样建
+/// `CoreTextFonts` 再第一次调，6.5–11.7 ms；没加载过字体的进程里第一次 0.8–2.7 s（机器很忙时
+/// 量的）。kelp-b1 另外量到 42–54 ms。都可能超过一帧，所以不放在主线程。
 fn installed_font_families() -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
@@ -4190,16 +4250,6 @@ mod tests {
         // 没有字体装不上时不去列已安装的字体。
         let unused = || -> Vec<String> { panic!("listed installed fonts") };
         assert!(font_problems(&[], "Menlo", unused).is_empty());
-        assert!(startup_problems(Vec::new(), &[], "Menlo", unused).is_empty());
-        // 配置本身没问题、只缺字体：照样要提示。
-        assert_eq!(
-            startup_problems(Vec::new(), &missing, "Menlo", none).len(),
-            2
-        );
-        assert_eq!(
-            startup_problems(vec!["bad".into()], &missing[1..], "Menlo", none),
-            ["bad", "Fallback font not found: No Such Symbols, skipped"]
-        );
         // 复查发现：同一个字体既是 family 又在回退列表里，只有第一条说改用 Menlo。
         let twice = ["Maple".to_owned(), "maple".to_owned()];
         assert_eq!(
