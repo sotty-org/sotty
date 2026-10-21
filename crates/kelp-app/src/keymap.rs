@@ -1,10 +1,66 @@
-//! winit 按键 → `kelp_core::KeyEvent`（设计草案 §3.1）。只做翻译，编码交给内核。
+//! winit 按键 → appcore 的 [`KeyInput`]（设计草案 §3.1，macos-shell.md §3.4）。只做翻译，
+//! 编码交给内核。
 
+use kelp_appcore::input::{KeyInput, PhysicalKeyId};
 use kelp_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers, NamedKey};
 use winit::event::ElementState;
 use winit::keyboard::{
     Key as WKey, KeyCode, KeyLocation as WLocation, ModifiersState, NamedKey as WNamed, PhysicalKey,
 };
+
+/// 一次 winit 按键交给 appcore 的样子。
+pub fn input(event: &winit::event::KeyEvent, mods: &winit::event::Modifiers) -> KeyInput {
+    KeyInput {
+        event: from_winit(event, mods),
+        mods: modifiers(mods.state()),
+        physical: physical_id(event.physical_key),
+        modifier_only: modifier_only(&event.logical_key),
+    }
+}
+
+/// 物理键编号。macOS 上 `to_scancode` 给的就是原生 keyCode，和 Swift 外壳用的
+/// `NSEvent.keyCode` 一样；winit 认不出的键用它带的原生码。别的情况（没有原生码）在高位
+/// 打个标记，免得和真的 keyCode 撞上。只用来配对按下和松开。
+pub fn physical_id(key: PhysicalKey) -> PhysicalKeyId {
+    use winit::keyboard::NativeKeyCode;
+    use winit::platform::scancode::PhysicalKeyExtScancode;
+
+    if let Some(code) = key.to_scancode() {
+        return PhysicalKeyId(code);
+    }
+    let native = match key {
+        PhysicalKey::Unidentified(NativeKeyCode::MacOS(code)) => return PhysicalKeyId(code.into()),
+        PhysicalKey::Unidentified(NativeKeyCode::Windows(code)) => u32::from(code),
+        PhysicalKey::Unidentified(NativeKeyCode::Android(code) | NativeKeyCode::Xkb(code)) => code,
+        _ => 0xffff,
+    };
+    PhysicalKeyId(0x8000_0000 | native)
+}
+
+/// 单按修饰键。winit 为它们也发 KeyboardInput；其中 Fn、FnLock、AltGraph、Symbol、
+/// SymbolLock 在 kelp_core 里没有对应的键（是 `Key::Unidentified`，和死键一样），只能在这里
+/// 按 winit 的键分辨。
+pub fn modifier_only(key: &WKey) -> bool {
+    matches!(
+        key,
+        WKey::Named(
+            WNamed::Shift
+                | WNamed::Control
+                | WNamed::Alt
+                | WNamed::AltGraph
+                | WNamed::Super
+                | WNamed::Meta
+                | WNamed::Hyper
+                | WNamed::Fn
+                | WNamed::FnLock
+                | WNamed::CapsLock
+                | WNamed::NumLock
+                | WNamed::ScrollLock
+                | WNamed::Symbol
+                | WNamed::SymbolLock
+        )
+    )
+}
 
 /// 从 winit 事件转换。`key_without_modifiers` 只在桌面平台的扩展 trait 里有。
 pub fn from_winit(event: &winit::event::KeyEvent, mods: &winit::event::Modifiers) -> KeyEvent {
@@ -404,6 +460,79 @@ mod tests {
         assert_eq!(
             convert(parts(&multi, &multi, KeyCode::KeyA)).logical,
             Key::Unidentified
+        );
+    }
+
+    /// 单按 Fn 不关退出的 tab，死键关：两者在 kelp_core 里都是 Unidentified，靠
+    /// `modifier_only` 分开（现有行为，第 7 步换中立类型时锁住）。
+    #[test]
+    fn exited_tab_closes_on_dead_keys_but_not_on_modifiers_alone() {
+        use kelp_appcore::input::closes_exited_tab;
+
+        let input = |logical: &WKey, mods: ModifiersState| {
+            let mut p = parts(logical, logical, KeyCode::KeyE);
+            p.mods = mods;
+            KeyInput {
+                event: convert(p),
+                mods: modifiers(mods),
+                physical: PhysicalKeyId(0),
+                modifier_only: modifier_only(logical),
+            }
+        };
+        let none = ModifiersState::empty();
+        let dead = WKey::Dead(Some('´'));
+        assert_eq!(key(&dead), Key::Unidentified);
+        assert!(closes_exited_tab(&input(&dead, none)));
+        assert!(closes_exited_tab(&input(
+            &WKey::Character("a".into()),
+            none
+        )));
+        assert!(closes_exited_tab(&input(&WKey::Named(WNamed::Enter), none)));
+        for named in [
+            WNamed::Fn,
+            WNamed::FnLock,
+            WNamed::Super,
+            WNamed::Shift,
+            WNamed::Control,
+            WNamed::Alt,
+            WNamed::AltGraph,
+            WNamed::CapsLock,
+            WNamed::Symbol,
+        ] {
+            assert!(
+                !closes_exited_tab(&input(&WKey::Named(named), none)),
+                "{named:?}"
+            );
+        }
+        // Cmd+T（新 tab 由命令表处理）、Cmd+Tab（切应用）。
+        assert!(!closes_exited_tab(&input(
+            &WKey::Character("t".into()),
+            ModifiersState::SUPER
+        )));
+        assert!(!closes_exited_tab(&input(
+            &WKey::Named(WNamed::Tab),
+            ModifiersState::SUPER
+        )));
+    }
+
+    /// macOS 上编号就是原生 keyCode（kVK_ANSI_A = 0x00，kVK_Return = 0x24），和 Swift 外壳
+    /// 一致；认不出的键用它带的原生码。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn physical_ids_are_macos_key_codes() {
+        use winit::keyboard::NativeKeyCode;
+
+        assert_eq!(
+            physical_id(PhysicalKey::Code(KeyCode::KeyA)),
+            PhysicalKeyId(0x00)
+        );
+        assert_eq!(
+            physical_id(PhysicalKey::Code(KeyCode::Enter)),
+            PhysicalKeyId(0x24)
+        );
+        assert_eq!(
+            physical_id(PhysicalKey::Unidentified(NativeKeyCode::MacOS(0x7f))),
+            PhysicalKeyId(0x7f)
         );
     }
 }

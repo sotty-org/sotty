@@ -16,15 +16,15 @@ use std::time::{Duration, Instant};
 use kelp_appcore::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
 #[cfg(target_os = "macos")]
 use kelp_appcore::dialog::{Effect, SheetSpec, Sheets};
+use kelp_appcore::input::{HeldKeys, KeyInput, closes_exited_tab};
 use kelp_appcore::main_queue::{MainQueue, MainSender, Waker};
-use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, TermEvent, ViewportScroll};
+use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, KeyState, TermEvent, ViewportScroll};
 use kelp_term::io::PtyListener;
 use log::{debug, error, info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, Modifiers, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 #[cfg(target_os = "macos")]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
@@ -1734,22 +1734,17 @@ impl App {
         }
     }
 
-    fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
-        // 被取消的组字残留的事件都在取消时同步排进了队列，排在这次按键前面；到这里还没等到
-        // Disabled 的话也不再等，免得输入法从此失灵。
-        if event.state == ElementState::Pressed {
-            self.ime_suppressed = false;
-        }
+    fn handle_key(&mut self, event_loop: &ActiveEventLoop, input: KeyInput) {
         // 松开：只有按下交给过内核的键才把松开交给它，并且交给当时收到按下的 pane。
         // 被快捷键或原生菜单吃掉的按下从没交给内核，它们的松开也就不会发出去（review #7）。
-        if event.state == ElementState::Released {
-            let Some((tab, pressed)) = self.held_keys.release(event.physical_key) else {
+        if input.event.state == KeyState::Release {
+            let Some((tab, pressed)) = self.held_keys.release(input.physical) else {
                 return;
             };
             if let Some(pane) = self.panes.get(&tab)
                 && pane.exited.is_none()
             {
-                let mut release = keymap::from_winit(&event, &self.modifiers);
+                let mut release = input.event;
                 // 修饰键沿用按下时算好的：右 Option+a 按下时去掉了 ALT，松开时也不能再带上。
                 release.mods = pressed.mods;
                 pane.key(&release);
@@ -1757,19 +1752,19 @@ impl App {
             return;
         }
         // 拖着 tab 时按 Esc：取消拖动，tab 回到原位。这次按键不交给终端。
-        if event.logical_key == Key::Named(NamedKey::Escape)
+        if input.event.logical == kelp_core::Key::Named(kelp_core::NamedKey::Escape)
             && let Some((drag, _)) = &mut self.tab_drag
             && drag.cancel()
         {
             self.redraw();
             return;
         }
-        // 修饰键用 winit 原样给的，不用 `keymap::from_winit` 去掉右 Option 之后的。
+        // 修饰键用原样的，不用去掉右 Option 之后的。
         let dispatch = commands::dispatch(
             Platform::current(),
-            &keymap::key(&event.logical_key),
-            keymap::modifiers(self.modifiers.state()),
-            event.repeat,
+            &input.event.logical,
+            input.mods,
+            input.event.state == KeyState::Repeat,
             self,
         );
         match key_command(Platform::current(), dispatch, || self.clear_to_start()) {
@@ -1784,14 +1779,13 @@ impl App {
         };
         // 子进程退出后，按一个普通键关闭这个 tab。
         if pane.exited.is_some() {
-            if closes_exited_tab(&event.logical_key, self.modifiers.state()) {
+            if closes_exited_tab(&input) {
                 self.close_tab(event_loop, id);
             }
             return;
         }
-        let key = keymap::from_winit(&event, &self.modifiers);
-        self.held_keys.press(event.physical_key, id, &key);
-        if pane.key(&key) {
+        self.held_keys.press(input.physical, id, &input.event);
+        if pane.key(&input.event) {
             // 内核不为主线程的调用发 Damage，滚回底部后要自己请求重画。
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
             self.blink.activity(Instant::now());
@@ -1799,23 +1793,29 @@ impl App {
         }
     }
 
+    /// winit 的 IME 事件先过 [`ime_step`]（winit 专用的规则），再交给中立的
+    /// [`App::ime_preedit`]、[`App::ime_commit`]（Swift 外壳直接调这两个）。
     fn handle_ime(&mut self, ime: Ime) {
         match ime_step(&mut self.ime_suppressed, ime) {
             ImeStep::Ignore => {}
-            ImeStep::Preedit(preedit) => self.set_preedit(preedit),
-            ImeStep::Commit(text) => {
-                self.set_preedit(None);
-                if let Some(pane) = self.active_pane() {
-                    pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
-                    pane.commit_text(&text);
-                    self.blink.activity(Instant::now());
-                    self.redraw();
-                }
-            }
+            ImeStep::Preedit(preedit) => self.ime_preedit(preedit),
+            ImeStep::Commit(text) => self.ime_commit(&text),
         }
     }
 
-    fn set_preedit(&mut self, preedit: Option<Preedit>) {
+    /// 输入法提交：清掉预编辑，把文字交给活动 pane。
+    fn ime_commit(&mut self, text: &str) {
+        self.ime_preedit(None);
+        if let Some(pane) = self.active_pane() {
+            pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
+            pane.commit_text(text);
+            self.blink.activity(Instant::now());
+            self.redraw();
+        }
+    }
+
+    /// 换掉活动 pane 的预编辑；None 是清掉。
+    fn ime_preedit(&mut self, preedit: Option<Preedit>) {
         if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id)) {
             pane.composing = preedit.is_some();
             pane.view.set_preedit(preedit);
@@ -3379,7 +3379,14 @@ impl ApplicationHandler<()> for App {
                 event,
                 is_synthetic: false,
                 ..
-            } => self.handle_key(event_loop, event),
+            } => {
+                // 被取消的组字残留的事件都在取消时同步排进了队列，排在这次按键前面；到这里
+                // 还没等到 Disabled 的话也不再等，免得输入法从此失灵。
+                if event.state == ElementState::Pressed {
+                    self.ime_suppressed = false;
+                }
+                self.handle_key(event_loop, keymap::input(&event, &self.modifiers));
+            }
             WindowEvent::Ime(ime) => self.handle_ime(ime),
             WindowEvent::CursorMoved { position, .. } => self.hover((position.x, position.y)),
             WindowEvent::CursorLeft { .. } => {
@@ -4099,35 +4106,6 @@ struct TabBarKey {
     colors: UiColors,
 }
 
-/// 按下已经交给内核的键。kitty 键盘协议要求按下和松开成对：只有按下发过的键才发松开，
-/// 而且发给当时收到按下的 tab。修饰键在松开时是什么状态无关紧要。
-#[derive(Debug, Default)]
-struct HeldKeys(HashMap<PhysicalKey, (TabId, kelp_core::KeyEvent)>);
-
-impl HeldKeys {
-    /// 记下交给内核的按下事件本身，松开时沿用它算好的修饰键。
-    fn press(&mut self, key: PhysicalKey, tab: TabId, event: &kelp_core::KeyEvent) {
-        self.0.insert(key, (tab, event.clone()));
-    }
-
-    /// 这个键的按下发给过哪个 tab、当时的事件；没发过（被快捷键、菜单吃掉）就是 `None`。
-    fn release(&mut self, key: PhysicalKey) -> Option<(TabId, kelp_core::KeyEvent)> {
-        self.0.remove(&key)
-    }
-
-    /// 失焦时用：为每个还按着的键造一个松开事件，并清空记录。
-    fn release_all(&mut self) -> Vec<(TabId, kelp_core::KeyEvent)> {
-        self.0
-            .drain()
-            .map(|(_, (tab, mut event))| {
-                event.state = kelp_core::KeyState::Release;
-                event.text = None;
-                (tab, event)
-            })
-            .collect()
-    }
-}
-
 /// 当前网格和是否有还没应用到 pane 的变化。拖动窗口时一轮事件里会来很多次 Resized，
 /// 只记下最后一个，统一应用一次。
 #[derive(Debug)]
@@ -4159,34 +4137,6 @@ impl GridState {
     fn take_pending(&mut self) -> Option<GridSize> {
         std::mem::take(&mut self.pending).then_some(self.current)
     }
-}
-
-/// 子进程退出后，哪些按键会关掉 tab。单按修饰键不算（winit 会为修饰键发 KeyboardInput），
-/// 带 Cmd、Ctrl、Option 的组合也不算：否则按 Cmd+T 时 Cmd 一按下 tab 就没了，Cmd+Tab
-/// 切到别的应用也会把它关掉。
-fn closes_exited_tab(key: &Key, mods: ModifiersState) -> bool {
-    if mods.intersects(ModifiersState::SUPER | ModifiersState::CONTROL | ModifiersState::ALT) {
-        return false;
-    }
-    !matches!(
-        key,
-        Key::Named(
-            NamedKey::Shift
-                | NamedKey::Control
-                | NamedKey::Alt
-                | NamedKey::AltGraph
-                | NamedKey::Super
-                | NamedKey::Meta
-                | NamedKey::Hyper
-                | NamedKey::Fn
-                | NamedKey::FnLock
-                | NamedKey::CapsLock
-                | NamedKey::NumLock
-                | NamedKey::ScrollLock
-                | NamedKey::Symbol
-                | NamedKey::SymbolLock
-        )
-    )
 }
 
 /// 读标题栏几何，拼出 [`chrome::layout`] 的输入。网格的最小宽度按现在的格子宽度算，
@@ -5411,53 +5361,6 @@ mod tests {
     }
 
     #[test]
-    fn key_releases_pair_with_forwarded_presses() {
-        use kelp_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers};
-        use winit::keyboard::KeyCode;
-
-        let mut tabs = TabList::default();
-        let (a, b) = (tabs.open(), tabs.open());
-        let t = PhysicalKey::Code(KeyCode::KeyT);
-        let w = PhysicalKey::Code(KeyCode::KeyW);
-        let press = |mods| KeyEvent {
-            logical: Key::Char('t'),
-            unmodified: Key::Char('t'),
-            base_layout: Some('t'),
-            location: KeyLocation::Standard,
-            state: KeyState::Press,
-            mods,
-            text: Some("t".into()),
-        };
-        let mut held = HeldKeys::default();
-
-        // 先按 t（交给内核），再按 Cmd，然后松开 t：松开照样要发，发给收到按下的 tab，
-        // 修饰键用按下时的（这里是空），不用松开时的 Cmd。
-        held.press(t, a, &press(Modifiers::empty()));
-        let (tab, pressed) = held.release(t).unwrap();
-        assert_eq!((tab, pressed.mods), (a, Modifiers::empty()));
-        assert!(held.release(t).is_none(), "only once");
-
-        // Cmd+W 的按下被快捷键或菜单吃掉，从没 press 过，松开也不发。
-        assert!(held.release(w).is_none());
-
-        // 按下发给 a，切到 b 之后才松开：松开仍然属于 a。
-        held.press(t, a, &press(Modifiers::empty()));
-        let _ = b;
-        assert_eq!(held.release(t).map(|(tab, _)| tab), Some(a));
-
-        // 失焦：为还按着的键造松开事件，修饰键不变，不带文字；之后记录清空。
-        held.press(t, b, &press(Modifiers::SHIFT));
-        let released = held.release_all();
-        assert_eq!(released.len(), 1);
-        let (tab, ev) = &released[0];
-        assert_eq!(
-            (*tab, ev.state, ev.mods, ev.text.clone()),
-            (b, KeyState::Release, Modifiers::SHIFT, None)
-        );
-        assert!(held.release(t).is_none());
-    }
-
-    #[test]
     fn skipped_frames_that_lost_their_present_are_retried() {
         let stats = kelp_render::PaneStats::default();
         assert!(needs_another_frame(FrameOutcome::NeedsRedraw(stats)));
@@ -5486,36 +5389,6 @@ mod tests {
         assert_eq!(grid.take_pending(), Some(GridSize { cols: 120, ..GRID }));
         assert_eq!(grid.take_pending(), None, "applied once");
         assert_eq!(grid.current().cols, 120);
-    }
-
-    #[test]
-    fn exited_tab_closes_only_on_plain_keys() {
-        let none = ModifiersState::empty();
-        assert!(closes_exited_tab(&Key::Character("a".into()), none));
-        assert!(closes_exited_tab(&Key::Named(NamedKey::Enter), none));
-        assert!(closes_exited_tab(
-            &Key::Character("A".into()),
-            ModifiersState::SHIFT
-        ));
-        // 单按修饰键。
-        for named in [
-            NamedKey::Super,
-            NamedKey::Shift,
-            NamedKey::Control,
-            NamedKey::Alt,
-            NamedKey::CapsLock,
-        ] {
-            assert!(!closes_exited_tab(&Key::Named(named), none), "{named:?}");
-        }
-        // Cmd+T（新 tab 由命令表处理）、Cmd+Tab（切应用）。
-        assert!(!closes_exited_tab(
-            &Key::Character("t".into()),
-            ModifiersState::SUPER
-        ));
-        assert!(!closes_exited_tab(
-            &Key::Named(NamedKey::Tab),
-            ModifiersState::SUPER
-        ));
     }
 
     #[test]
