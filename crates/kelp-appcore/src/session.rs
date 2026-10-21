@@ -755,11 +755,11 @@ impl Session {
                 debug!("dropped {pending:?} with its pane");
             }
         }
-        // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
         // 树变了，拖着的分隔线的编号不再可靠。
         if self.split_drag.is_some_and(|d| d.tab == tab) {
             self.end_split_drag();
         }
+        // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
         let (outcome, pane) = self.panes.close(id);
         if let Some(pane) = pane {
             self.tokens.remove(&pane.pane_id);
