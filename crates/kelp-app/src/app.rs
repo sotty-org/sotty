@@ -320,8 +320,9 @@ impl App {
         let size = window.inner_size();
         // SAFETY: window 放在 FrontWindow 里；App 的 Drop 先放掉 session（渲染器的 surface），
         // 再放 window（见 `impl Drop for App`）。
+        // 要带上 display handle：GpuContext 的 instance 建时没有，wgpu 30 两边都没有就拒绝建 surface。
         unsafe {
-            let target = SurfaceTargetUnsafe::from_window(&*window)?;
+            let target = SurfaceTargetUnsafe::from_display_and_window(&*window, &*window)?;
             self.session.attach_window(
                 id,
                 target,
