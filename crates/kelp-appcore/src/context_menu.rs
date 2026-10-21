@@ -50,7 +50,7 @@ pub fn item(id: CommandId) -> Option<Item> {
     ITEMS.get(id as usize).copied()
 }
 
-fn id(item: Item) -> CommandId {
+pub(crate) fn id(item: Item) -> CommandId {
     ITEMS
         .iter()
         .position(|&i| i == item)

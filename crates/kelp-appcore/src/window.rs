@@ -16,8 +16,10 @@ pub struct Rect {
     pub h: f64,
 }
 
-/// 标题栏压在内容视图上的那一部分。前端在窗口尺寸、全屏状态变化时推送
-/// （`Session::set_titlebar`）；Swift 外壳在第 4 阶段改成原生标题栏后就不再需要。
+/// 标题栏压在内容视图上的那一部分，前端推送（`Session::set_titlebar`）：winit 前端每轮事件
+/// 之后推一次，因为进出全屏的动画结束、窗口刚显示时它会变，却没有 Resized；Swift 外壳在窗口
+/// 尺寸、全屏状态变化时推。窗口显示后至少要推一次（第一次推时定下网格）；第 4 阶段改成原生
+/// 标题栏、内容不再压在标题栏下面以后，推全 0（`Default`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TitlebarMetrics {
     /// 内容视图顶部被标题栏盖住的高度。全屏或者标题栏不和内容重叠时为 0。

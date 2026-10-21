@@ -355,6 +355,41 @@ impl Placements {
         }
     }
 
+    /// 屏幕 `alt` 上直接摆放的锚点（行的稳定编号, 列），去重。resize 时交给 PageList 跟踪。
+    pub(super) fn anchors(&self, alt: bool) -> Vec<(u64, u16)> {
+        let mut out: Vec<_> = self.screens[usize::from(alt)]
+            .by_anchor
+            .values()
+            .map(|&slot| {
+                let p = &self.entry(slot).p;
+                (p.anchor_row, p.col)
+            })
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// 内容 reflow 之后，屏幕 `alt` 上的直接摆放换到新锚点：`f` 收到旧的（行, 列），返回新的。
+    /// 按锚点和结束行的有序索引、紧凑数组都重建（和 `set_cell_px` 一样）。
+    pub(super) fn remap_anchors(&mut self, alt: bool, mut f: impl FnMut(u64, u16) -> (u64, u16)) {
+        let scr = &mut self.screens[usize::from(alt)];
+        scr.by_anchor.clear();
+        scr.by_end.clear();
+        scr.dense.clear();
+        for (slot, e) in self.slots.iter_mut().enumerate() {
+            let Some(e) = e else { continue };
+            if e.p.virtual_placement || e.p.alt != alt {
+                continue;
+            }
+            (e.p.anchor_row, e.p.col) = f(e.p.anchor_row, e.p.col);
+            scr.by_anchor.insert((e.p.anchor_row, e.p.seq), slot as u32);
+            scr.by_end.insert((e.end(), e.p.seq), slot as u32);
+            e.dense_pos = scr.dense.len() as u32;
+            scr.dense.push(e, slot as u32);
+        }
+    }
+
     pub(super) fn push(&mut self, mut p: Placement) {
         p.seq = self.next_seq;
         self.next_seq += 1;
@@ -609,7 +644,83 @@ impl Placements {
 
 #[cfg(test)]
 mod tests {
-    use super::IdSpace;
+    use super::super::Placement;
+    use super::{Hit, IdSpace, Placements};
+    use kelp_core::PixelRect;
+
+    /// 主屏上锚在 (row, col)、占 2×3 格的直接摆放。
+    fn placed(kitty_id: u32, row: u64, col: u16) -> Placement {
+        Placement {
+            kitty_id,
+            placement_id: 0,
+            alt: false,
+            virtual_placement: false,
+            anchor_row: row,
+            col,
+            offset_px: (0, 0),
+            req: (2, 3),
+            src: PixelRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 48,
+            },
+            z: 0,
+            seq: 0,
+        }
+    }
+
+    #[test]
+    fn remapped_anchors_rebuild_every_index() {
+        let mut p = Placements::default();
+        p.set_cell_px((8, 16));
+        p.push(placed(1, 10, 0));
+        p.push(placed(2, 10, 0));
+        p.push(placed(3, 20, 5));
+        let mut alt = placed(4, 10, 0);
+        alt.alt = true;
+        p.push(alt);
+        assert_eq!(p.anchors(false), [(10, 0), (20, 5)]);
+        // 两个锚点都挪：(10, 0) → (12, 3)，(20, 5) → (30, 1)。alt 上的不动。
+        p.remap_anchors(false, |row, col| match (row, col) {
+            (10, 0) => (12, 3),
+            (20, 5) => (30, 1),
+            other => other,
+        });
+        assert_eq!(p.anchors(false), [(12, 3), (30, 1)]);
+        assert_eq!(p.anchors(true), [(10, 0)]);
+        // 按锚点行：12 之前没有，13 之前有两个。
+        assert!(!p.any_anchored_before(false, 12));
+        assert!(p.any_anchored_before(false, 13));
+        // 按位置（紧凑数组）：新锚点覆盖的格子能删到，旧位置删不到。
+        assert_eq!(
+            p.remove_hits(
+                false,
+                Hit::Cell {
+                    row: 10,
+                    col: 0,
+                    z: None
+                }
+            ),
+            0
+        );
+        assert_eq!(
+            p.remove_hits(
+                false,
+                Hit::Cell {
+                    row: 32,
+                    col: 2,
+                    z: None
+                }
+            ),
+            1
+        );
+        // 按结束行（不含）：锚在 12、占 3 行的两个结束行是 15。
+        assert_eq!(p.remove_ending_by(false, 14), 0);
+        assert_eq!(p.remove_ending_by(false, 15), 2);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.anchors(true), [(10, 0)]);
+    }
 
     #[test]
     fn id_space_tracks_lowest_free_id() {

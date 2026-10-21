@@ -235,7 +235,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 |---|---|---|
 | pane（2576）、tabbar（1469）、config（1418）、shell_integration（897）、chrome（641）、bin_dir（558）、themes（467）、reload（438）、tabdrag（364）、scrollbar（329）、sanitize（305）、ipc（281）、attention（280）、tabs（251）、blink（244）、closing（241）、context_menu（228）、gpu_loss（162）、status（149）、probe（97）、fake_core（135，测试）、test_util（65，测试） | appcore | 原样搬过去。`shell_integration` 的开发回退路径用了 `CARGO_MANIFEST_DIR`（`shell_integration.rs:46`），`shell-integration/zsh/` 目录要一起搬 |
 | commands（1088） | appcore | `Chord` 里的 winit `Key` 和 `ModifiersState` 换成中立类型（`kelp_core` 的 Key 和 Mods） |
-| mouse（912） | appcore | `MouseScrollDelta` 和 `PhysicalPosition` 换成 `ScrollInput`（§3.4）。现在 mouse.rs 调 `kelp_platform::double_click_interval()` 自己数点击（`mouse.rs:161`）；改成接收前端给的 `click_count`（Swift 直接用 `NSEvent.clickCount`）；winit 前端不给，Session 按格子自己数，双击间隔由前端推送（第 7.4 步） |
+| mouse（912） | appcore | `MouseScrollDelta` 和 `PhysicalPosition` 换成 `ScrollInput`（§3.4）。现在 mouse.rs 调 `kelp_platform::double_click_interval()` 自己数点击（`mouse.rs:161`）；改成接收前端给的 `click_count`（Swift 直接用 `NSEvent.clickCount`）；winit 前端不给，Session 按格子自己数，双击间隔由前端推送（第 7.4 步）。前端给的次数折成 1、2、3 循环（`mouse::wrap_click_count`），和自己数时一样第四下回到单击。两边判断连击的依据不同：AppKit 的 clickCount 看时间和指针移动的距离、不看格子（kelp-f6 复查时指出，【未验证】），所以同一格里移动得远一点、或者跨格的小移动，两个前端的结果可能不一样 |
 | view_text（view-ext 分支新增） | 拆开 | `ViewText`（给 Services 和无障碍的可见文本、选区）进 appcore；`impl kelp_platform::ViewContent` 留在 winit 前端。Swift 经 `kelp_window_visible_text` 等查询拿文本（§3.4） |
 | keymap（409） | kelp-app（winit 前端） | `from_winit` 留在前端。左右 Option 和 US 布局字符这类规则，在 kelp-ffi 的 keycode 翻译里另外实现一份（§3.4） |
 | main（91） | kelp-app | `core_factory` 挪进 appcore，kelp-ffi 也要用 |
@@ -352,6 +352,7 @@ void          *kelp_window_userdata(kelp_window_t);
 Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.6）只有两种形式：
 
 - **效果**：所有通知都是效果，包括 `REQUEST_FRAME`、`SET_TITLE`、`SET_CURSOR_SHAPE`、`SET_IME_RECT`、`DOCK_BADGE` 这类不会转 run loop 的，以及 `SHOW_DIALOG`、`POPUP_MENU`、`REPLY_TERMINATE` 这类会转 run loop 或要等用户操作的。
+  - 效果分整个 app 的和某个窗口上的，窗口上的带 `WindowId`（划分见 §3.6）；
   - Session 在借用期间只把它们推进队列（appcore 的 `host::EffectQueue`）；
   - 每个 `kelp_*` 调用释放借用之后，由前端派发，这时 Swift 可以同步调回 `kelp_*`。
 - **同步调用**：只放两类。一是带返回值、必须当场回答的查询（剪贴板读）；二是 Session 之后还会读回来的外部状态的写入（剪贴板写，见 (e)）。
@@ -453,6 +454,7 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
   - Swift 恢复 display link（第 1 阶段则是下一轮 run loop），在回调里调 `kelp_window_frame`；
   - 返回 false 时 Swift 暂停 display link。
   - 也就是说，是否需要画帧由 Rust 决定，什么时候画由 Swift 的 display link 决定。
+  - 【待实现，1b】`Session::frame(win)` 现在不返回值（winit 前端按 `Session::tick` 给的时间定时画动画，用不上）。返回值"还要不要下一帧"的语义（动画、失败帧的重试和退避怎么折进去）到 1b 接 display link 时再定，第 7.5 步没有做。
 - **resize**：
   - Swift 在 `setFrameSize:` 或 `layout` 里调 `kelp_window_resize`，再在同一个调用栈里调 `kelp_window_frame`；
   - 这样新帧和窗口尺寸变化落在同一个 CA 事务里，和现在 `Resized` 的处理一样；
@@ -476,7 +478,8 @@ typedef struct {
 
 typedef struct {
     void (*wakeup)(void *app_ud);                                              // 任意线程
-    // 主线程。所有效果都走它，在借用释放后派发（§3.3），返回是否处理。可以调回 kelp_*
+    // 主线程。所有效果都走它，在借用释放后派发（§3.3），返回是否处理。可以调回 kelp_*。
+    // 窗口上的效果带那个窗口的 win_ud，整个 app 的效果 win_ud 是 NULL（见下）
     bool (*effect)(void *app_ud, void *win_ud, const kelp_effect_s *effect);
     // 主线程，同步查询，回调里禁止调回 kelp_*。剪贴板先看类型、再只读选中的一种（见下）
     kelp_clipboard_snapshot_s (*clipboard_snapshot)(void *app_ud);             // 只看类型，不读数据
@@ -504,17 +507,25 @@ typedef struct {
 | 类别 | 效果（tag） | 数据 | Swift 不处理时的兜底 |
 |---|---|---|---|
 | 帧 | `REQUEST_FRAME` | — | 无（必须处理） |
-| 窗口 | `SET_TITLE`、`SET_MIN_SIZE`、`TOGGLE_FULLSCREEN`、`SET_BACKGROUND`、`CLOSE_WINDOW`、`NEW_WINDOW`（预留） | 字符串、尺寸、颜色 | — |
+| 窗口 | `SET_TITLE`、`SET_MIN_SIZE`、`TOGGLE_FULLSCREEN`、`SET_APPEARANCE`、`SET_BACKGROUND`、`TITLEBAR_PRESS`、`CLOSE_WINDOW`、`NEW_WINDOW`（预留） | 字符串、尺寸、明暗、颜色 | — |
 | tab（第 4 阶段） | `TABS_CHANGED` | tab 列表快照：id、标题、状态、活动 tab、顺序（JSON） | Rust 继续自绘 tab 栏 |
 | 输入和指针 | `SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP` | | |
-| 提示框（排队） | `SHOW_DIALOG` | id、类型（confirm、notice、text_input）、文案、按钮（JSON） | 当作取消 |
+| 提示框（排队） | `SHOW_DIALOG`、`DISMISS_DIALOG` | id、类型（confirm、notice、text_input）、文案、按钮（JSON） | 当作取消 |
 | 菜单 | `POPUP_MENU`（排队；id、位置、项）、`MENU_STATE_CHANGED`（Swift 下次 validate 时重新查询） | JSON | — |
 | 剪贴板 | 写走同步调用 `clipboard_write`（不是效果，§3.3 (e)）；读走同步查询 `clipboard_snapshot` 和三个 `clipboard_read_*` | | 读失败当空 |
-| 外部 | `OPEN_URL`、`REVEAL_FILE`、`OPEN_TEXT_EDITOR` | 路径或 URL | Rust 自己 spawn `open` |
+| 外部 | `OPEN_URL`、`REVEAL_FILE`、`OPEN_TEXT_EDITOR`、`OPEN_SETTINGS_WINDOW` | 路径或 URL | Rust 自己 spawn `open` |
 | Dock 和通知 | `DOCK_BADGE`、`REQUEST_ATTENTION`、`BELL`、`NOTIFY`（预留） | | |
-| 退出 | `QUIT`（Rust 要求退出）、`REPLY_TERMINATE{ok}`（排队，回复 `applicationShouldTerminate`） | | |
+| 退出 | `QUIT`（Rust 要求退出）、`REPLY_TERMINATE{ok}`（排队，回复 `applicationShouldTerminate`）、`ACTIVATE`（系统发起的退出要确认时把 app 带到前面） | | |
 
-所有效果都排队（§3.3）；表里标"排队"的几项是原来就排队的，第 7 步起其余的也一样。
+所有效果都排队（§3.3）；表里标"排队"的几项是原来就排队的，第 7 步起其余的也一样。`REQUEST_FRAME` 例外，见下。
+
+**app 的效果和窗口的效果**（第 0 阶段第 7.5 步）。Rust 侧是 `Effect::App(AppEffect)` 和 `Effect::Window(WindowId, WindowEffect)`：
+
+- 整个 app 的（C 侧 `win_ud` 是 NULL）：`QUIT`、`REPLY_TERMINATE`、`ACTIVATE`、`DOCK_BADGE`、`REQUEST_ATTENTION`、`OPEN_TEXT_EDITOR`、`OPEN_SETTINGS_WINDOW`；
+- 某个窗口上的（带这个窗口的 `win_ud`）：`SET_TITLE`、`TOGGLE_FULLSCREEN`、`SET_MIN_SIZE`、`SET_APPEARANCE`、`SET_BACKGROUND`、`SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP`、`TITLEBAR_PRESS`、`POPUP_MENU`、`SHOW_DIALOG`、`DISMISS_DIALOG`。前端找不到这个窗口（已经关了）时丢掉，记 debug；
+- 判断的原则：要落在某个窗口、视图上的（窗口属性、view 上的指针和输入法、挂在窗口上的 sheet 和菜单）是窗口的；作用于整个进程或别的窗口的（Dock、退出、前台、设置窗口、外部程序）是 app 的。表里预留的效果到实现时按这条归类；
+- sheet 的状态机（appcore `dialog::Effect`）交出来的事按这条转换：挂上、收起是窗口的，`ACTIVATE` 是 app 的（`EffectQueue::push_sheets`）；
+- `REQUEST_FRAME` 属于窗口，但不排进队列：Session 在窗口上记一个标志，一轮里请求多少次都只算一次。前端每次派发完用 `Session::take_frame_wanted(win)` 取走，winit 前端取到时 `request_redraw`，kelp-ffi 取到时给这个窗口合成一个 `REQUEST_FRAME`。
 
 Swift 调进 Rust 的其他入口：
 
@@ -751,14 +762,14 @@ scripts/macos-dev.sh [debug|release] [--run]
     - 任何确认 sheet 开着时（比如 ⌘W 的），按 ⌘V、点菜单 Edit → Paste：都不起作用，sheet 不变，终端里没有粘进东西；改名 sheet 的输入框里按 ⌘V 照样粘进输入框；
     - 窗口最小化到 Dock 时触发确认替换（比如 `sleep` 在跑时按 ⌘W，sheet 出来前马上 ⌘M 最小化，再在 Dock 上右键 Quit；或者最小化后经 Window 菜单发 ⌘W 再 ⌘Q），然后还原窗口：只应该看到新的确认。【推断】（afb）旧 alert 还没挂上时，Rust 自己投的取消会让新确认先挂上，旧的随后才出现；点旧的不会执行，只是看着奇怪。实机真这样再改；
     - 配置文件里写一个不认识的键，保存三次（每次换个不同的错误）：最多先显示一个提示，收起后只再显示一个最新的，不会排出一串。【未验证】`Sheet::dismiss` 用 `endSheet:returnCode:` 收起 NSAlert 的 sheet 时完成回调照常调用（上面几条会看出来：收起后下一个 sheet 能出来）。
-- 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；第 7 步补 Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）。
+- 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）第 7.6 步已补，同时补了 ⌘C→⌘V、Copy link→⌘V 和帧请求按窗口分。要窗口的 Session 测试把一个不挂在窗口上的 CAMetalLayer 交给 `attach_window`，不开窗口、不抢焦点，但要有 Metal 设备（和 kelp-render 的 GPU 测试一样）。
 - kelp-platform 依赖 kelp-appcore（第 3 步）：菜单 spec 类型（`kelp_appcore::spec`）挪进 appcore 以后，kelp-platform 经这条依赖拿到，并照旧从自己的根导出。代价是单独编 kelp-platform 时要带上 appcore 的整棵依赖树（wgpu 等）。第 6 阶段 kelp-platform 的 AppKit 部分删掉时，这条依赖一起去掉。`tests/deps.rs` 把 kelp-platform 列为禁用包，appcore 不能反过来依赖它。
 - 日志 target：搬走的模块打日志时 target 从 `kelp_app::…` 变成 `kelp_appcore::…`（例如 `kelp_app::reload` 变成 `kelp_appcore::reload`）。`RUST_LOG=kelp_app::reload=debug` 这种指名到模块的写法要跟着改。`RUST_LOG=kelp_app=debug` 不受影响：env_filter 按字符串前缀匹配 target（env_filter 2.0.0 的 `directive.rs:17`），`kelp_appcore::…` 也以 `kelp_app` 开头。
 - alacritty 对照：pane 的端到端测试搬进了 kelp-appcore，在 alacritty 内核上跑对照要用 `cargo test -p kelp-appcore --features kelp-appcore/alacritty`（clippy 同样加一遍）。kelp-app 的 `alacritty` feature 只管 winit 前端用哪个内核。
 - 行为变化（第 4 步，orchestrator 已接受）：winit 前端自己数连击（第 7.4 步起是 Session 里的 `mouse::Clicks`，winit 不给 `click_count` 时用），网格上每一下左键都计数，和 `NSEvent.clickCount` 一样；以前只数走到选区的那些，发给程序（开着鼠标上报）的点击不计。看得出差别的情况：(1) 同一格上一次发给程序的点击之后，在双击间隔内紧跟一次 Shift+点击（或程序在中间关掉了上报），后一下现在算双击、选中一个词；(2) 两次同格的点击之间夹着一次落在别的格子、发给程序的点击，以前跳过它、仍可能算连击，现在它打断连击。
 - 回主线程的队列（第 5 步）：winit 前端也走 appcore 的 `MainQueue`，事件循环的用户事件只是一个叫醒信号（`EventLoop<()>`），`user_event` 里一次取走一批。行为变化（orchestrator 已接受）：以前每条消息各是一个 winit 事件，中间可能夹着窗口事件；现在同一批消息连着处理，处理时新发来的消息留到下一批。`UserEvent` 第 7.4 步随 Session 换成了 appcore 的 `session::MainMsg`。
 - 确认和提示（第 6 步）：winit 前端的确认和提示都走 appcore 的 `dialog::Sheets`，kelp-platform 的 runModal 版 `confirm` 已删。`UserEvent::DialogResult`、`SheetEnded` 第 7 步换成 `Session::dialog_result`、`sheet_ended`，Swift 外壳经 `kelp_dialog_result`、`kelp_sheet_ended` 调进来。别的平台没有原生 sheet：关 tab、退出直接放行，打开链接、粘贴、改名当取消（和以前一样），提示只写日志。
-- Session 和 winit 前端（第 7.3、7.4 步）：逻辑在 appcore 的 `session`（`Session`），kelp-app 的 `app.rs` 只剩 winit 前端：建窗口、把事件翻译成 `Session` 的调用、派发效果、菜单栏、sheet 的句柄。窗口的情况（标题栏几何、系统明暗、app 是否在前台、修饰键）由前端推送，Session 不再读 winit。7.3 先在 kelp-app 里拆开，7.4 整个搬进 appcore：渲染器由 `Session::attach_window(SurfaceTargetUnsafe…)` 建（appcore 的 `window` 模块重新导出 wgpu 的这个类型，前端不用直接依赖 wgpu）；双击间隔由前端推送；keylat 的计时点挪到前端，量到 `Session::key` 返回（以前量到 `Pane::key` 返回，多了写 PTY 之后的滚动和请求重画）。行为变化：菜单命令在"另一个窗口在前面"时怎么处理，改在菜单回调里当场判断（以前是消息处理时判断）；系统明暗每轮推一次（以前只在 ThemeChanged 时读），配置从固定主题改回跟随系统时用的是最新的明暗。
+- Session 和 winit 前端（第 7.3、7.4 步）：逻辑在 appcore 的 `session`（`Session`），kelp-app 的 `app.rs` 只剩 winit 前端：建窗口、把事件翻译成 `Session` 的调用、派发效果、菜单栏、sheet 的句柄。窗口的情况（标题栏几何、系统明暗、app 是否在前台、修饰键）由前端推送，Session 不再读 winit。7.3 先在 kelp-app 里拆开，7.4 整个搬进 appcore：渲染器由 `Session::attach_window(SurfaceTargetUnsafe…)` 建（appcore 的 `window` 模块重新导出 wgpu 的这个类型，前端不用直接依赖 wgpu）；双击间隔由前端推送；keylat 的计时点挪到前端，量到 `Session::key` 返回（以前量到 `Pane::key` 返回，多了写 PTY 之后的滚回底部、闪烁复位和请求重画，没进 pane 的键也记）。输出的标签从 "keyDown → PTY send" 改成 "keyDown → Session::key return"，和这之前的数字不能直接比。行为变化：菜单命令在"另一个窗口在前面"时怎么处理，改在菜单回调里当场判断（以前是消息处理时判断）；系统明暗每轮推一次（以前只在 ThemeChanged 时读），配置从固定主题改回跟随系统时用的是最新的明暗；菜单状态的快照（`sync_menu_state`）改在 `Session::tick` 之后抄（以前在 tick 中间、应用待处理网格之前），tick 后半段不改 tab 数和活动 tab，【推断】看不出差别。第 7.5 步把效果分成 app 的和窗口的（§3.6），窗口的带 `WindowId`；要画帧的标志挪到窗口上。
 - 版本号：`setup::term_config` 里的 `env!("CARGO_PKG_VERSION")` 搬进 appcore 以后读的是 kelp-appcore 的版本，所以 kelp-app 和 kelp-appcore 都用 `version.workspace = true`，保证一致。第 7.4 步起由调用方（前端）传入：`Session::new` 的 `version`，kelp-app 给自己的 `CARGO_PKG_VERSION`。
 
 **第 2 阶段要带上的 ime-fix 经验**（kelp-e2 在 winit 上修输入法时得到的）：

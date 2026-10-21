@@ -1,4 +1,7 @@
-//! 量按键延迟：从 view 的 keyDown 到按键编码好、交给 PTY 线程（`Pane::key` 返回）要多久。
+//! 量按键延迟：从 view 的 keyDown 到 `Session::key` 返回要多久。除了编码按键、交给 PTY 线程，
+//! 还包括之后的滚回底部、闪烁复位、请求重画；没进 pane 的键（比如被快捷键用掉的）也记。
+//! 第 7.4 步以前量到 `Pane::key` 返回（输出标的是 "keyDown → PTY send"），和现在的数字不能
+//! 直接比。
 //! 只在 `keylat` feature 下编译，不进产品构建。做法照 `experiments/app-shell-keylat`：
 //!
 //! - 窗口不显示（不 `set_visible(true)`、不 orderFront），激活策略 Prohibited，不抢焦点；
@@ -33,7 +36,7 @@ thread_local! {
     static SINK: Cell<f64> = const { Cell::new(0.0) };
 }
 
-/// `App::handle_key` 把按下交给 pane 之后调：记下从 keyDown 开始到这里的时间。
+/// 前端调完 `Session::key` 之后调：记下从 keyDown 开始到这里的时间。
 pub fn record() {
     if let Some(t0) = T0.with(Cell::take) {
         SINK.with(|s| s.set(t0.elapsed().as_secs_f64() * 1e6));
@@ -147,16 +150,19 @@ fn drive(ns_view: NonNull<c_void>) {
         to_pty.len()
     );
     println!(
-        "  keyDown → PTY send {:7.2} {:7.2} {:7.2}",
+        "  keyDown → Session::key return {:7.2} {:7.2} {:7.2}",
         pct(&mut to_pty, 0.5),
         pct(&mut to_pty, 0.9),
         pct(&mut to_pty, 0.99)
     );
     println!(
-        "  whole keyDown      {:7.2} {:7.2} {:7.2}",
+        "  whole keyDown                 {:7.2} {:7.2} {:7.2}",
         pct(&mut whole, 0.5),
         pct(&mut whole, 0.9),
         pct(&mut whole, 0.99)
+    );
+    println!(
+        "  (not comparable with the older \"keyDown → PTY send\" numbers, which stopped at Pane::key)"
     );
     assert!(!window.isVisible(), "keylat must not show the window");
     std::process::exit(0);

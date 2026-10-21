@@ -20,6 +20,7 @@ use kelp_core::{
 };
 
 use crate::base64;
+use crate::storage::FxHashMap;
 pub(crate) use command::Command;
 use store::{Hit, Images, Placements, Stored};
 
@@ -836,6 +837,18 @@ impl Graphics {
         let img = self.images.get(kitty_id)?;
         let g = p.geometry(cell_px);
         Some((img.data.clone(), g.cols, g.rows, p.z))
+    }
+
+    /// 屏幕 `alt` 上直接摆放的锚点（行的稳定编号, 列），去重。resize 时跟着内容换算。
+    pub(crate) fn anchors(&self, alt: bool) -> Vec<(u64, u16)> {
+        self.placements.anchors(alt)
+    }
+
+    /// reflow 之后把屏幕 `alt` 上的锚点换到新位置；`moved` 里没有的不动。
+    pub(crate) fn remap_anchors(&mut self, alt: bool, moved: &FxHashMap<(u64, u16), (u64, u16)>) {
+        self.placements.remap_anchors(alt, |row, col| {
+            moved.get(&(row, col)).copied().unwrap_or((row, col))
+        });
     }
 
     pub(crate) fn has_placements(&self) -> bool {
