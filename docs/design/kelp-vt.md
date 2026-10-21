@@ -204,7 +204,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 1. 默认打开 2027（orchestrator 定），和 Ghostty app 的默认一致。理由：两个 CLI 对 emoji 簇（VS16、ZWJ、肤色、国旗、keycap）都按 2 格算，只有打开才对得上；模型回复里 ⚠️ ✔️ 这类字符很常见；CLI 自己界面上用的单码点字符不受影响。代价（Ghostty 文档写明的同一个取舍）：zsh 的 zle、readline 按 wcwidth 逐码点算宽度，用户在提示符里输入带 VS16 或 ZWJ 的 emoji 时，光标会错位。
 2. 是否让宿主可配置（类似 Ghostty 的 `grapheme-width-method`）：要在 `TermConfig` 里加字段，属于跨 crate 接口，先和 orchestrator 对齐。现在没加，只定了默认值。
-3. DECRQM 按实际状态报 1 或 2（以前报 0，表示不认识）；`?2027l` 回到逐码点的算法；RIS、DECSTR 回到默认值。
+3. DECRQM 按实际状态报 1 或 2（以前报 0，表示不认识）；`?2027l` 回到逐码点的算法；RIS 回到默认值（开）。DECSTR 不复位 2027，和 libghostty 一样（`Terminal.zig` 的 `softReset` 只复位 `reset_modes` 里列出的模式，没有 2027）；单元测试 `decrqm_grapheme_cluster` 守着。
 4. 单码点宽度已经改成跟 libghostty（orchestrator 定，`gen_unicode.py` 移植 uucode 和 Ghostty 的宽度公式）。改之前 difftest 逐码点比出 50 个不一致：RI（kelp 1，libghostty 2）、U+2E3A/2E3B（1 对 2）、U+2028/2029（kelp 自己占一格，libghostty 挂到前一格）、U+115F（2 对 0，它是 default ignorable）、不是 Prepend 也不是 default ignorable 的 Cf，例如 U+FFF9（kelp 挂到前一格，libghostty 占 1 格）。现在由 `tests/widths.rs` 逐码点守着。取舍：
    - RI、U+2E3A/2E3B、U+115F、U+2028/2029 这 31 个码点跟 libghostty，不跟 unicode-width。【事实】Codex 编进的 0.2.1 和 kelp-render 用的 0.2.2 在这 31 个码点上宽度相同（本机逐码点比过：RI、U+2E3A/2E3B、U+2028/2029 都是 1，U+115F 是 2）。string-width 只测过 RI 和 U+2E3A，也和 unicode-width 相同（见上表）。单个 RI、长破折号、填充符和行分隔符在 CLI 输出里都很少见，跟主参照更简单。
    - 2027 关闭时国旗是两个宽字符，占 4 列，和 libghostty 一样；2027 打开时两个 RI 合成一个簇，占 2 列。所以宽度表和 2027 一起合入，中间不出现默认 4 列的国旗。

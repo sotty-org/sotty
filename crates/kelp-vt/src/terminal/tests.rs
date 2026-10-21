@@ -81,6 +81,34 @@ fn decrqm() {
     assert_eq!(replies(&mut t, "\x1b[4$p"), "\x1b[4;2$y");
 }
 
+/// DEC 2027 默认开；DECSTR 不复位它（libghostty 也一样，DECSTR 只复位 softReset 里列出的那些），
+/// RIS 回到默认的开。
+#[test]
+fn decrqm_grapheme_cluster() {
+    let mut t = term();
+    assert_eq!(replies(&mut t, "\x1b[?2027$p"), "\x1b[?2027;1$y", "默认");
+    assert_eq!(
+        replies(&mut t, "\x1b[?2027l\x1b[?2027$p"),
+        "\x1b[?2027;2$y",
+        "?2027l"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b[!p\x1b[?2027$p"),
+        "\x1b[?2027;2$y",
+        "DECSTR 之后不变"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b[?2027h\x1b[?2027$p"),
+        "\x1b[?2027;1$y",
+        "?2027h"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b[?2027l\x1bc\x1b[?2027$p"),
+        "\x1b[?2027;1$y",
+        "RIS 之后回到默认"
+    );
+}
+
 #[test]
 fn window_size_reports() {
     let mut t = term();
