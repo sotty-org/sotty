@@ -223,7 +223,7 @@ impl SettingsWindow {
                         "cursor.style",
                         "Cursor Style",
                         config::cursor_style_name(c.cursor.style),
-                        Some("Programs can still change it until they send \\e[0 q."),
+                        Some("Programs such as editors can still change it."),
                     ),
                     page.toggle("cursor.blink", "Blink Cursor", c.cursor.blink, None),
                 ]),

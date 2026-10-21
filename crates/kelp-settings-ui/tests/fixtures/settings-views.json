@@ -161,7 +161,7 @@
               {
                 "key": "cursor.style",
                 "kind": "choice",
-                "note": "Programs can still change it until they send \\e[0 q.",
+                "note": "Programs such as editors can still change it.",
                 "options": [
                   {
                     "title": "Block",
@@ -714,7 +714,7 @@
               {
                 "key": "cursor.style",
                 "kind": "choice",
-                "note": "Programs can still change it until they send \\e[0 q.",
+                "note": "Programs such as editors can still change it.",
                 "options": [
                   {
                     "title": "Block",
@@ -1251,7 +1251,7 @@
               {
                 "key": "cursor.style",
                 "kind": "choice",
-                "note": "Programs can still change it until they send \\e[0 q.",
+                "note": "Programs such as editors can still change it.",
                 "options": [
                   {
                     "title": "Block",
@@ -1788,7 +1788,7 @@
               {
                 "key": "cursor.style",
                 "kind": "choice",
-                "note": "Programs can still change it until they send \\e[0 q.",
+                "note": "Programs such as editors can still change it.",
                 "options": [
                   {
                     "title": "Block",
