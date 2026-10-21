@@ -90,6 +90,12 @@
 1. 选哪个：推荐 A2；其次 A1。B、C、F 不推荐。
 2. E 要不要做成可选配置（默认关）。
 
+## 决定
+
+2026-10-21 用户选 A2（"按A2吧，没事"）。E 不做。
+
+- 实现：`chrome.rs` 的布局不动，行数不变；`tabbar::build` 不再画那一条（没有标题、底色和分隔线），露出帧的清屏色，也就是终端的默认背景色。手动验证步骤见 `docs/design/kelp-shell.md` §7 第 6 项。
+
 ## 来源
 
 - Apple HIG, Windows：https://developer.apple.com/design/human-interface-guidelines/windows
