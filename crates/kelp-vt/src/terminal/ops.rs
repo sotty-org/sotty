@@ -265,10 +265,15 @@ impl State {
             .row
             .flags
             .insert(RowFlags::WRAPPED);
+        // 软折行不是行尾：133;I 的输入区折到下一行还是输入（libghostty 的 printWrap 同样在 index
+        // 前后保存、恢复语义区）。
+        let cursor = self.screen().cursor;
         self.index();
         let screen = self.screen_mut();
         screen.cursor.x = 0;
         screen.cursor.pending_wrap = false;
+        screen.cursor.semantic = cursor.semantic;
+        screen.cursor.input_ends_at_eol = cursor.input_ends_at_eol;
     }
 
     // ---------------------------------------------------------------- 光标
@@ -371,11 +376,16 @@ impl State {
             self.screen_mut().cursor.y += 1;
         }
         // 在提示符或输入区里换行、折行：新的光标行算提示符的续行。不少 shell 的续行不发 133;P;k=s，
-        // libghostty 的 index 也这样补（用错了由 133;C 纠正，见 `osc_semantic`）。
-        if self.screen().cursor.semantic != Semantic::Output {
-            let screen = self.screen_mut();
-            let y = screen.cursor.y;
-            screen.row_mut(y).row.flags.insert(RowFlags::PROMPT_CONT);
+        // libghostty 的 index 也这样补（用错了由 133;C 纠正，见 `osc_semantic`）。133;I 开始的输入区
+        // 到这里就结束了，回到输出，新行不标。
+        let screen = self.screen_mut();
+        if screen.cursor.semantic != Semantic::Output {
+            if screen.cursor.input_ends_at_eol {
+                screen.cursor.set_semantic(Semantic::Output);
+            } else {
+                let y = screen.cursor.y;
+                screen.row_mut(y).row.flags.insert(RowFlags::PROMPT_CONT);
+            }
         }
     }
 
@@ -613,6 +623,18 @@ impl State {
         self.graphics.clear_screen(alt, top, cell_px);
     }
 
+    /// 光标在不在提示符上，照 libghostty 的 `cursorIsAtPrompt`：alt screen 上总是否；光标行有提示符
+    /// 标记（133;A 的行或续行），或者光标的语义区是提示符或输入，就算在。
+    pub(crate) fn cursor_at_prompt(&self) -> bool {
+        if self.alt_active {
+            return false;
+        }
+        let screen = self.screen();
+        let c = screen.cursor;
+        let row = screen.pages.tail().rows[screen.row_index(c.y)];
+        c.semantic != Semantic::Output || row.flags.intersects(RowFlags::PROMPT_ROWS)
+    }
+
     /// ⌘K（宿主调用，不是控制序列），照 libghostty 的 `Termio.clearScreen`。alt screen 上不动；
     /// 否则清掉选区和 scrollback，再看光标：在提示符或输入区就整屏清空，由宿主让 shell 重画
     /// 提示符；不在就删掉光标行以上的行，光标行成为第 0 行，并删掉全部 kitty 图片。
@@ -622,10 +644,8 @@ impl State {
         }
         self.selection = None;
         self.erase_display(Erase::Scrollback);
-        let screen = self.screen();
-        let c = screen.cursor;
-        let row = screen.pages.tail().rows[screen.row_index(c.y)];
-        if c.semantic != Semantic::Output || row.flags.intersects(RowFlags::PROMPT_ROWS) {
+        let c = self.screen().cursor;
+        if self.cursor_at_prompt() {
             // 不走 ED 2 的提示符启发式，那会把屏幕推进刚清空的 scrollback（差异清单
             // clear-to-start-at-prompt）。
             let blank = self.blank();

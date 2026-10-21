@@ -15,6 +15,17 @@ pub(crate) struct Cursor {
     pub(crate) link: Option<u32>,
     /// OSC 133 当前所在的语义区。
     pub(crate) semantic: Semantic,
+    /// 133;I 开始的输入区：到行尾（下一次换行）就结束，回到输出。
+    pub(crate) input_ends_at_eol: bool,
+}
+
+impl Cursor {
+    /// 换语义区（libghostty 的 `cursorSetSemanticContent`）。133;I 的"到行尾结束"只对它自己开始的
+    /// 输入区有效，换别的语义区就清掉。
+    pub(crate) fn set_semantic(&mut self, semantic: Semantic) {
+        self.semantic = semantic;
+        self.input_ends_at_eol = false;
+    }
 }
 
 /// kitty 键盘协议的模式：当前 flags 加一个栈（push 时保存当前值）。主屏和 alt screen 各一份。

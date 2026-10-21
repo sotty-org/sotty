@@ -281,7 +281,12 @@ impl State {
         let (cols, rows) = (self.cols, self.rows);
         let screen = self.screen_mut();
         let saved = screen.saved.unwrap_or_default();
+        // OSC 133 的语义区不随 DECRC 恢复（libghostty 的 SavedCursor 里没有它）：语义区跟着 shell
+        // 的协议走，不是光标属性。恢复的话，输出里存、提示符里取会让 ⌘K 以为不在提示符上。
+        let current = screen.cursor;
         screen.cursor = saved.cursor;
+        screen.cursor.semantic = current.semantic;
+        screen.cursor.input_ends_at_eol = current.input_ends_at_eol;
         screen.cursor.x = screen.cursor.x.min(cols - 1);
         screen.cursor.y = screen.cursor.y.min(rows - 1);
         screen.charsets = saved.charsets;

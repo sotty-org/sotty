@@ -2097,12 +2097,109 @@ fn prompt_rows_follow_libghostty() {
         outcome("\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07\r\nout\r\n"),
         ClearOutcome::Cleared
     );
+    // 光标所在的行没有任何标记，只靠光标的语义区：只发 133;B 不发 A；在提示符区或输入区里用 CUP
+    // 挪到别的行。上面的用例里光标行都带着续行标记，只看行标记、或者不算输入区，都测不出来。
+    for input in [
+        "out\r\n\x1b]133;B\x07ls",
+        "\x1b]133;A\x07$ \x1b[4;3H",
+        "\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b[4;3H",
+    ] {
+        let mut t = term();
+        t.advance(input.as_bytes(), Instant::now());
+        let (_, y, _) = t.cursor_state();
+        let row = t.st.screen().row_index(y);
+        assert!(
+            !t.st.screen().pages.tail().rows[row]
+                .flags
+                .intersects(crate::storage::RowFlags::PROMPT_ROWS),
+            "{input:?}：光标行不该有标记"
+        );
+        assert_eq!(
+            t.clear_to_start(),
+            ClearOutcome::ClearedAtPrompt,
+            "{input:?}"
+        );
+    }
     // 续行不是提示符的起点：快照不报 PROMPT，跳转提示符也不停在这里。
     let mut t = term();
     t.advance(b"\x1b]133;A\x07line1\r\n> ", Instant::now());
     let s = snap(&mut t);
     assert!(s.rows[0].flags.contains(kelp_core::RowFlags::PROMPT));
     assert!(!s.rows[1].flags.contains(kelp_core::RowFlags::PROMPT));
+}
+
+/// 133;I 开始的输入区到行尾就结束：回车换行后光标回到输出区，⌘K 不再当成在提示符上；输入长到
+/// 软折行不算行尾。
+#[test]
+fn input_ending_at_eol_returns_to_output() {
+    use kelp_core::ClearOutcome;
+    let long = "x".repeat(25);
+    for (input, at_prompt) in [
+        ("\x1b]133;A\x07$ \x1b]133;I\x07ls".to_string(), true),
+        ("\x1b]133;A\x07$ \x1b]133;I\x07ls\r\n".to_string(), false),
+        (
+            "\x1b]133;A\x07$ \x1b]133;I\x07ls\r\nout\r\n".to_string(),
+            false,
+        ),
+        (format!("\x1b]133;A\x07$ \x1b]133;I\x07{long}"), true),
+        (format!("\x1b]133;A\x07$ \x1b]133;I\x07{long}\r\n"), false),
+        // B 换成到 133;C 才结束的输入区。
+        (
+            "\x1b]133;A\x07$ \x1b]133;I\x07\x1b]133;B\x07ls\r\n".to_string(),
+            true,
+        ),
+    ] {
+        let mut t = term();
+        t.advance(input.as_bytes(), Instant::now());
+        assert_eq!(t.cursor_at_prompt(), at_prompt, "{input:?}");
+        let expect = if at_prompt {
+            ClearOutcome::ClearedAtPrompt
+        } else {
+            ClearOutcome::Cleared
+        };
+        assert_eq!(t.clear_to_start(), expect, "{input:?}");
+    }
+}
+
+/// DECRC 不恢复 OSC 133 的语义区（libghostty 的 SavedCursor 里没有它）。
+#[test]
+fn restore_cursor_keeps_the_semantic_area() {
+    let mut t = term();
+    t.advance(
+        b"out\x1b7\r\n\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b8",
+        Instant::now(),
+    );
+    assert_eq!(t.cursor_state(), (3, 0, false));
+    assert!(t.cursor_at_prompt(), "回到第 0 行，但还在输入区里");
+    // 在 133;B 的输入区里保存，换成 133;I 以后恢复：恢复后仍然到行尾结束。
+    let mut t = term();
+    t.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b7\x1b]133;I\x07\x1b[3;1H\x1b8ls\r\n",
+        Instant::now(),
+    );
+    assert!(!t.cursor_at_prompt(), "133;I 的到行尾结束也不随 DECRC 变");
+}
+
+/// 133;A 先 fresh-line：光标不在第 0 列就回车换行，提示符从新的一行开始；pending wrap 时是硬换行。
+#[test]
+fn prompt_start_begins_a_fresh_line() {
+    for (input, lines, cursor) in [
+        ("out\x1b]133;A\x07$ ", ["out", "$"], (2, 1)),
+        ("out\r\n\x1b]133;A\x07$ ", ["out", "$"], (2, 1)),
+        ("\x1b]133;A\x07$ ", ["$", ""], (2, 0)),
+    ] {
+        let mut t = term();
+        t.advance(input.as_bytes(), Instant::now());
+        assert_eq!(screen_lines(&mut t)[..2], lines, "{input:?}");
+        let (x, y, _) = t.cursor_state();
+        assert_eq!((x, y), cursor, "{input:?}");
+    }
+    let mut t = term();
+    let full = "x".repeat(20);
+    t.advance(format!("{full}\x1b]133;A\x07$").as_bytes(), Instant::now());
+    let s = snap(&mut t);
+    assert!(!s.rows[0].flags.contains(kelp_core::RowFlags::WRAPPED));
+    assert!(s.rows[1].flags.contains(kelp_core::RowFlags::PROMPT));
 }
 
 #[test]

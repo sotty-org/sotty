@@ -211,6 +211,22 @@ impl Terminal {
         (c.x, c.y, c.pending_wrap)
     }
 
+    /// 光标在不在提示符上，⌘K 据此决定要不要让 shell 重画提示符（`clear_to_start`）。差分测试用。
+    pub fn cursor_at_prompt(&self) -> bool {
+        self.st.cursor_at_prompt()
+    }
+
+    /// 活动区第 `y` 行的 OSC 133 标记：(133;A 的行, 提示符的续行)。差分测试用。
+    pub fn row_prompt_marks(&self, y: u16) -> (bool, bool) {
+        use crate::storage::RowFlags;
+        let s = self.st.screen();
+        let flags = s.pages.tail().rows[s.row_index(y)].flags;
+        (
+            flags.contains(RowFlags::PROMPT),
+            flags.contains(RowFlags::PROMPT_CONT),
+        )
+    }
+
     /// scrollback 行数（当前屏幕）。
     pub fn history(&self) -> usize {
         if self.st.alt_active {

@@ -9,7 +9,7 @@ use kelp_core::{
 };
 use kelp_vt::Terminal;
 
-use crate::{Cell, Color, Cursor, Dump, Line, Reference, Style, Underline, Wide, attr};
+use crate::{Cell, Color, Cursor, Dump, Line, PromptRow, Reference, Style, Underline, Wide, attr};
 
 pub struct Kelp {
     term: Terminal,
@@ -45,6 +45,16 @@ impl Kelp {
 
     pub fn terminal(&mut self) -> &mut Terminal {
         &mut self.term
+    }
+
+    /// 活动区第 `y` 行的提示符标记，换算成 libghostty 的取值：133;A 的行即使先被标成了续行，也算
+    /// 提示符（libghostty 的 133;A 直接覆盖成提示符）。
+    pub fn prompt_row(&self, y: u16) -> PromptRow {
+        match self.term.row_prompt_marks(y) {
+            (true, _) => PromptRow::Prompt,
+            (false, true) => PromptRow::Continuation,
+            (false, false) => PromptRow::None,
+        }
     }
 }
 
