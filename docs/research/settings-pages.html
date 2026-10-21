@@ -95,15 +95,42 @@ kbd { font: inherit; }
 .radio.on { border: 4px solid var(--accent); }
 .off { opacity: .45; }
 .list { margin: 0; padding: 0 0 0 16px; } .list li { margin: 2px 0; }
-.foot { display: flex; justify-content: space-between; margin-top: 14px; }
+.foot { display: flex; justify-content: space-between; margin-top: 14px; position: sticky; bottom: 0; padding: 8px 10px;
+  border-radius: 10px; background: color-mix(in srgb, var(--bg) 70%, transparent); backdrop-filter: blur(18px); }
+
+/* ---- macOS 26+：Liquid Glass 的近似。真实效果由系统绘制（折射、高光、随背景变色），CSS 只能画个大概 ---- */
+.win.glass { border-radius: 22px;
+  background: linear-gradient(160deg, color-mix(in srgb, var(--bg) 92%, #8fb6ff) 0%, var(--bg) 45%, color-mix(in srgb, var(--bg) 94%, #ffc89a) 100%); }
+.win.glass .side { margin: 8px 0 8px 8px; border-radius: 16px; border: 0;
+  background: rgba(255,255,255,.42); backdrop-filter: blur(28px) saturate(1.8);
+  box-shadow: inset 0 0 0 .5px rgba(255,255,255,.75), inset 0 1px 0 rgba(255,255,255,.9), 0 6px 20px rgba(0,0,0,.10); }
+.win.glass.dark .side { background: rgba(70,70,76,.38);
+  box-shadow: inset 0 0 0 .5px rgba(255,255,255,.18), inset 0 1px 0 rgba(255,255,255,.14), 0 6px 20px rgba(0,0,0,.35); }
+.win.glass .lights { padding-left: 6px; }
+.win.glass .search input { border-radius: 999px; }
+.win.glass .nav li { border-radius: 10px; }
+.win.glass .group { border-radius: 14px; }
+.win.glass .row { min-height: 44px; padding: 9px 14px; }
+.win.glass select, .win.glass .btn, .win.glass input[type=number] { border-radius: 999px; padding-left: 10px; padding-right: 10px; }
+.win.glass .switch { width: 38px; height: 22px; border-radius: 11px; }
+.win.glass .switch::after { width: 26px; height: 18px; border-radius: 9px; }
+.win.glass .switch.on::after { left: 10px; }
+.win.glass .foot { border-radius: 999px; padding: 8px 12px;
+  background: rgba(255,255,255,.45); backdrop-filter: blur(24px) saturate(1.8);
+  box-shadow: inset 0 0 0 .5px rgba(255,255,255,.7), 0 4px 14px rgba(0,0,0,.10); }
+.win.glass.dark .foot { background: rgba(70,70,76,.4); box-shadow: inset 0 0 0 .5px rgba(255,255,255,.16), 0 4px 14px rgba(0,0,0,.35); }
+.disclaimer { border: 1px dashed var(--note-border); background: var(--note-bg); border-radius: 8px; padding: 6px 10px; margin: 8px 0; }
 </style>
 </head>
 <body>
 <main>
-  <h1>设置窗口：分页原型（第 2 版）</h1>
+  <h1>设置窗口：分页原型（第 3 版，Liquid Glass）</h1>
   <p class="note">照 macOS 系统设置的样子：左边半透明侧栏（红绿灯在里面、顶上搜索框、页面列表），右边大标题加分组卡片。左右两个窗口是同一份状态的浅色和深色，改一边另一边跟着变。黄色小框是给我们看的注释，真实界面里没有。</p>
   <p class="note">搜索：在侧栏的搜索框里输入，按设置项的标签、说明和关键词过滤，结果列在侧栏里；点一下（或回车选第一个）跳到那一页并高亮那一行。试试 "sidebar"、"size"、"split"、"dim"。</p>
+  <p class="note disclaimer"><b>近似效果，实际由系统绘制。</b>"macOS 26+" 是用 CSS 的 backdrop-filter 近似画的 Liquid Glass：侧栏是浮在内容上的玻璃面板，窗口和卡片圆角更大，下拉、按钮、搜索框是胶囊形。真实的折射、高光、随背景变色只有系统画得出来。切到 "macOS 14–15" 看退路的样子（我们打包的最低系统是 14）。按 Apple 的规范，表单卡片（内容层）不加玻璃。</p>
   <div class="bar">
+    <label><input type="radio" name="os" value="26" checked> macOS 26+（Liquid Glass）</label>
+    <label><input type="radio" name="os" value="14"> macOS 14–15</label>
     <label><input type="checkbox" id="opt-error"> 模拟 config.toml 有语法错误</label>
     <label><input type="checkbox" id="opt-anno" checked> 显示注释</label>
   </div>
@@ -148,7 +175,7 @@ const st = {
   follow: true, theme: "Kelp Dark", light: "Kelp Light", dark: "Kelp Dark",
   family: "Menlo", size: 13, cell_height: 1.0, fallback: ["Apple Color Emoji"],
   contrast: 1.1, bold_bright: false, blink: true, split_dim: 30, split_fill: "black", split_custom: "#1b2a4a",
-  source: 1, error: false, anno: true,
+  source: 1, error: false, anno: true, glass: true,
 };
 const log = [];
 function send(obj) { log.unshift(JSON.stringify(obj)); document.getElementById("log").textContent = log.slice(0, 40).join("\n"); }
@@ -267,8 +294,9 @@ function importPage() {
   <div class="stitle">Not imported</div>
   <div class="group"><div class="row"><ul class="list"><li>window-padding-x = 8: Kelp has no setting for this</li></ul></div></div>
   <p class="caption">Read from ~/.config/ghostty/config · Files to write: config.toml (backed up first), themes/ghostty-tidepool.toml (new)</p>
+  <p class="caption">&nbsp;</p><p class="caption">&nbsp;</p>
   <div class="foot"><button class="btn" data-act="open_settings_file">Open settings file</button><button class="btn primary" data-act="import">Import</button></div>
-  ${st.anno ? `<p class="caption">${anno("现有的 Import 页原样搬进来（settings-window.md §4），只是换成了卡片样式")}</p>` : ""}`;
+  ${st.anno ? `<p class="caption">${anno("现有的 Import 页搬进来，换成卡片样式。底部按钮条是我们自己加的浮层：26+ 用 .glassEffect，14–15 用 .regularMaterial")}</p>` : ""}`;
 }
 
 function sidebar() {
@@ -298,7 +326,11 @@ function render(host) {
 }
 
 function draw() {
-  for (const id of ["w-light", "w-dark"]) render(document.getElementById(id));
+  for (const id of ["w-light", "w-dark"]) {
+    const host = document.getElementById(id);
+    host.classList.toggle("glass", st.glass);
+    render(host);
+  }
 }
 
 let flashTimer;
@@ -376,6 +408,7 @@ document.addEventListener("change", (e) => {
   }
   const n = e.target.closest("[data-num]");
   if (n) { const v = Math.min(200, Math.max(4, Number(n.value) || 13)); set(n.dataset.key, v, n.dataset.num); }
+  if (e.target.name === "os") { st.glass = e.target.value === "26"; draw(); }
   if (e.target.id === "opt-error") { st.error = e.target.checked; draw(); }
   if (e.target.id === "opt-anno") { st.anno = e.target.checked; draw(); }
 });
@@ -383,6 +416,8 @@ document.addEventListener("change", (e) => {
 const hash = decodeURIComponent(location.hash.slice(1));
 if (PAGES.some((p) => p[0] === hash)) st.page = hash;
 if (hash.startsWith("q=")) st.query = hash.slice(2);
+if (hash === "classic" || hash.endsWith("&classic")) { st.glass = false; document.querySelector('input[name=os][value="14"]').checked = true; }
+for (const part of hash.split("&")) if (PAGES.some((p) => p[0] === part)) st.page = part;
 draw();
 if (hash.startsWith("jump=")) jump(hash.slice(5));
 </script>

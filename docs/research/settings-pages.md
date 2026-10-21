@@ -82,32 +82,66 @@ kelp-e2，2026-10-21。用户原话（kelp-f6 转述）："然后现在setting�
 
 ## 3. 原型
 
-`docs/research/settings-pages.html`（第 2 版）。照 macOS 系统设置的样子画：
+`docs/research/settings-pages.html`（第 3 版）。照 macOS 系统设置的样子画（第 2 版起），第 3 版按用户的要求用上 Liquid Glass（用户原话："现在apple 喜欢liquid glass，尽量用上呗"）：
 
-- 左边是半透明侧栏，红绿灯在侧栏里；顶上是搜索框，下面是页面列表，每项一个单色图标加名字，选中项用圆角高亮。
+- 左边是侧栏，红绿灯在侧栏里；顶上是搜索框，下面是页面列表，每项一个单色图标加名字，选中项用圆角高亮。
 - 右边是大号页面标题，下面是分组的圆角卡片：每行左边是标签、右边是控件，有说明的行在标签下面用小号灰字写一行；卡片之间有小标题。
 - 没有工具栏页签。UI 文案用 sentence case（参考截图里是 Title Case，照我们的规矩改了）。
-- 搜索按设置项的标签、说明、关键词和节名过滤，快捷键也能搜到。结果列在侧栏里，每条写"标签"和"页 › 节"；点一下，或者回车选第一个，跳到那一页并高亮那一行约 1.4 秒。地址里可以带 `#font`、`#q=split`、`#jump=size`。
-- 其他：语法错误的模拟、注释开关、页面下方的 action 日志，都和第 1 版一样。浅色、深色两个窗口共用一份状态。
-- 【实测，kelp-ac】用无头 Chrome 截过 5 页，加上搜索 "split" 和跳到 Size 两个状态，浅色、深色都正常。控件发出的 action 没有自动测，是看代码写的。
+- 搜索按设置项的标签、说明、关键词和节名过滤，快捷键也能搜到。结果列在侧栏里，每条写"标签"和"页 › 节"；点一下，或者回车选第一个，跳到那一页并高亮那一行约 1.4 秒。地址里可以带 `#font`、`#q=split`、`#jump=size`、`#general&classic`（14–15 的样子）。
+- 页面顶上可以在 "macOS 26+（Liquid Glass）" 和 "macOS 14–15" 之间切换。26+ 是用 CSS `backdrop-filter` 近似画的：侧栏是浮在内容上的玻璃面板，窗口和卡片的圆角更大、行更高，下拉、按钮、搜索框是胶囊形，开关更宽。页面上写明了"近似效果，实际由系统绘制"。
+- 其他：语法错误的模拟、注释开关、页面下方的 action 日志，都和前两版一样。浅色、深色两个窗口共用一份状态。
+- 【实测，kelp-ac】用无头 Chrome 截过 5 页（两种系统样式各截了几页），加上搜索 "split" 和跳到 Size 两个状态，浅色、深色都正常。控件发出的 action 没有自动测，是看代码写的。
 
-**每块对应的 SwiftUI 组件**（macOS 13 起都有，我们打包的最低版本是 14）：
+### 3.1 Liquid Glass 用在哪
 
-| 原型里的 | SwiftUI | 说明 |
-|---|---|---|
-| 整个窗口：侧栏加内容 | `NavigationSplitView { sidebar } detail: { page }` | 窗口用 `.windowStyle(.hiddenTitleBar)` 或者 NSWindow 的 `fullSizeContentView`，红绿灯就落在侧栏里；侧栏的半透明是 `NavigationSplitView` 自带的 sidebar 材质。【待验证】我们是用 `NSHostingController` 放进自己建的 NSWindow（settings-window.md §2.1），不是 SwiftUI 的 `Settings` scene，标题栏要自己设，实现时确认 |
-| 页面列表 | `List(selection: $page) { ForEach(pages) { Label(name, systemImage:) } }` | 选中项的圆角高亮是 `List` 的 sidebar 样式自带的 |
-| 图标 | SF Symbols：`gearshape`、`circle.lefthalf.filled`、`textformat`、`keyboard`、`square.and.arrow.down` | 单色，跟随强调色。原型里是照着画的 SVG |
-| 搜索框 | `.searchable(text: $query, placement: .sidebar)` | 有搜索词时，侧栏的 `List` 换成结果列表 |
-| 跳到一行并高亮 | `ScrollViewReader` 加 `proxy.scrollTo(id, anchor: .center)`，高亮用一个 `@State` 的 id 加 `.listRowBackground` 或 `.background` 动画 | 【待验证】`Form` 里的 `scrollTo` 在 macOS 14 上是否可靠，实现时先做个小验证 |
-| 大标题 | `.navigationTitle(name)`，或者 `Form` 上面放一个 `Text(name).font(.title2.bold())` | 系统设置是后一种的效果；`navigationTitle` 在 hidden title bar 下不显示，【推断】要用后一种 |
-| 分组卡片 | `Form { Section("Tabs") { … } }.formStyle(.grouped)` | 行之间的分隔线、卡片圆角、小标题都是 `.grouped` 自带的 |
-| 一行：标签加说明 | `LabeledContent { control } label: { Text(label); Text(desc).font(.caption).foregroundStyle(.secondary) }` | 开关、下拉直接用 `Toggle`、`Picker` 的 label 参数也行 |
-| 开关、下拉、滑块、数字框 | `Toggle`（`.switch`）、`Picker`（`.menu`）、`Slider`（`onEditingChanged` 为 false 时才发）、`TextField(value:format:)` 加 `Stepper` | 滑块松手才发，跟原型一样 |
-| 主题色块 | `Picker` 的每一项用 `HStack { swatch; Text(name) }`，色块是几个 `Rectangle().fill(Color(hex))` | 菜单里能不能显示自定义视图，【待验证】；不能就把色块放在 `Picker` 左边，原型就是这么画的 |
-| Dim color 的 Custom… | `ColorPicker`，只在选了 Custom 时出现 | |
-| 语法错误的横幅 | `Section` 里的 `Label(…, systemImage: "exclamationmark.triangle")` 加按钮，下面的 `Section` 用 `.disabled(true)` | |
-| Controls 页 | `Form` 里每个菜单一节，每行 `LabeledContent(title) { Text(shortcut).foregroundStyle(.secondary) }` | 只读 |
+**【事实】Apple 的原文**（2026-10-21 取自 developer.apple.com 文档站页面背后的 JSON；网页本身靠 JS 渲染，WebFetch 读不到正文）：
+
+- HIG Materials（[原页面](https://developer.apple.com/design/human-interface-guidelines/materials)）：
+  - "Liquid Glass forms a distinct functional layer for controls and navigation elements — like tab bars and sidebars — that floats above the content layer"
+  - "Don't use Liquid Glass in the content layer. … Instead, use standard materials for elements in the content layer, such as app backgrounds. An exception to this is for controls in the content layer with a transient interactive element like sliders and toggles; in these cases, the element takes on a Liquid Glass appearance to emphasize its interactivity when a person activates it."
+  - "Use Liquid Glass effects sparingly. Standard components from system frameworks pick up the appearance and behavior of this material automatically. If you apply Liquid Glass effects to a custom control, do so sparingly."
+- Adopting Liquid Glass（[原页面](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass)）：
+  - "If your app uses standard components from SwiftUI, UIKit, or AppKit, your interface picks up the latest look and feel on the latest platform releases … build your app with the latest SDKs"
+  - "Reduce your use of custom backgrounds in controls and navigation elements. … Make sure to check any custom backgrounds in elements like split views, tab bars, and toolbars."
+  - "organizational components like lists, tables, and forms have a larger row height and padding. Sections have an increased corner radius" 和 "Use SwiftUI forms with the grouped [form style] to automatically update your form layouts."
+  - "people can choose a preferred look for Liquid Glass in their device's settings, or turn on accessibility settings that reduce transparency or motion"
+
+**【事实】本机 SDK**（`xcrun --show-sdk-version` 是 27.0，系统 27.0.1）：
+
+- `NSGlassEffectView` 在 `AppKit/NSGlassEffectView.h` 里标着 `API_AVAILABLE(macos(26.0))`；
+- SwiftUICore 的 `glassEffect(_:in:)`、`GlassEffectContainer` 标着 `@available(… macOS 26.0 …)`；
+- SwiftUI 的 `GlassButtonStyle`（`.glass`）和 `.glassProminent` 也是 macOS 26.0。
+
+**对设置窗口的做法**：
+
+1. **表单卡片不加玻璃**，用 `Form` 的 `.grouped` 默认背景。卡片是内容层，HIG 原文不让在内容层用玻璃。
+2. 侧栏、搜索框、开关、滑块、按钮、下拉都用系统标准组件，不自己画背景。用新 SDK 编译后，在 26 及以上自动换成 Liquid Glass，在 14–15 上还是原来的样子，不用写两套代码。
+3. 自己加的东西只有一处要玻璃：Import 页底部浮在内容上的按钮条。写法是 `if #available(macOS 26, *) { .glassEffect(…) } else { .background(.regularMaterial) }`。搜索结果直接替换侧栏的列表，不另做浮层，所以不需要玻璃。
+4. 不提高最低系统版本（还是 14）。要提高需要用户定。
+5. "降低透明度"打开时，系统组件自己会退回不透明。自己加的那一处要用 `@Environment(\.accessibilityReduceTransparency)` 判断，打开时用不透明背景。【推断】系统的 `.glassEffect` 可能已经自己处理了，实现时验证。
+
+**【待定，和规矩冲突】节标题的大小写**：Adopting Liquid Glass 原文写 "Lists, tables, and forms optimize for legibility by adopting title-style capitalization for [section headers]… Make sure to update your section headers to title-style capitalization"。AGENTS.md 规定 UI copy 用 sentence case。这一版照我们的规矩写（"Settings file"，不写成 "Settings File"），要不要改请 kelp-f6 和用户定。
+
+### 3.2 每块对应的 SwiftUI 组件
+
+macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 SDK 26 及以上编译、跑在 macOS 26 及以上的效果。
+
+| 原型里的 | SwiftUI | 26+ 的样子 / 14–15 的退路 | 说明 |
+|---|---|---|---|
+| 整个窗口：侧栏加内容 | `NavigationSplitView { sidebar } detail: { page }` | 26+：侧栏是浮在内容上的玻璃面板，窗口圆角更大 / 14–15：贴边的半透明侧栏（vibrancy） | 系统自动换，不写分支。【待验证】我们是用 `NSHostingController` 放进自己建的 NSWindow（settings-window.md §2.1），不是 SwiftUI 的 `Settings` scene。红绿灯要落进侧栏，得用 `fullSizeContentView` 加透明标题栏，实现时确认两种系统上都对 |
+| 页面列表 | `List(selection: $page) { ForEach(pages) { Label(name, systemImage:) } }` | 26+：选中项圆角更大 / 14–15：原来的圆角高亮 | 系统自动换 |
+| 图标 | SF Symbols：`gearshape`、`circle.lefthalf.filled`、`textformat`、`keyboard`、`square.and.arrow.down` | 两边一样，单色，跟随强调色 | 原型里是照着画的 SVG |
+| 搜索框 | `.searchable(text: $query, placement: .sidebar)` | 26+：胶囊形 / 14–15：圆角矩形 | 系统自动换。有搜索词时，侧栏的 `List` 换成结果列表 |
+| 跳到一行并高亮 | `ScrollViewReader` 加 `proxy.scrollTo(id, anchor: .center)`；高亮用一个 `@State` 的 id，配 `.listRowBackground` 或 `.background` 的动画 | 两边一样，高亮色用强调色的淡色，不用玻璃 | 【待验证】`Form` 里的 `scrollTo` 在 macOS 14 上是否可靠，实现时先做个小验证 |
+| 大标题 | `Form` 上面放一个 `Text(name).font(.title2.bold())` | 两边一样 | `navigationTitle` 在隐藏标题栏时不显示，【推断】要用这种写法 |
+| 分组卡片 | `Form { Section("Tabs") { … } }.formStyle(.grouped)` | 26+：行更高、节的圆角更大，**不加玻璃** / 14–15：原来的 grouped 样式 | 系统自动换。卡片是内容层，见 3.1 |
+| 一行：标签加说明 | `LabeledContent { control } label: { Text(label); Text(desc).font(.caption).foregroundStyle(.secondary) }` | 两边一样 | 开关、下拉直接用 `Toggle`、`Picker` 的 label 参数也行 |
+| 开关、下拉、滑块、数字框 | `Toggle`（`.switch`）、`Picker`（`.menu`）、`Slider`（`onEditingChanged` 为 false 时才发）、`TextField(value:format:)` 加 `Stepper` | 26+：下拉和按钮是胶囊形，开关、滑块的钮在按下时变成玻璃 / 14–15：原来的样子 | 系统自动换。HIG 说的内容层例外就是这种：开关、滑块只在操作时变玻璃 |
+| 主题色块 | `Picker` 的每一项用 `HStack { swatch; Text(name) }`，色块是几个 `Rectangle().fill(Color(hex))` | 两边一样 | 【待验证】菜单里能不能显示自定义视图；不能的话，就把色块放在 `Picker` 左边，原型就是这么画的 |
+| Dim color 的 Custom… | `ColorPicker`，只在选了 Custom 时出现 | 系统自动换 | |
+| 语法错误的横幅 | `Section` 里放 `Label(…, systemImage: "exclamationmark.triangle")` 加按钮，下面的 `Section` 用 `.disabled(true)` | 两边一样，不加玻璃（内容层） | |
+| Controls 页 | `Form` 里每个菜单一节，每行 `LabeledContent(title) { Text(shortcut).foregroundStyle(.secondary) }` | 同"分组卡片" | 只读 |
+| Import 页底部按钮条 | `HStack { Button("Open settings file"); Spacer(); Button("Import").keyboardShortcut(.defaultAction) }`，放在 `.safeAreaInset(edge: .bottom)` 里 | 26+：`.glassEffect(.regular, in: .capsule)`，按钮用 `.buttonStyle(.glass)` 和 `.glassProminent` / 14–15：`.background(.regularMaterial)`，按钮用默认样式 | 唯一要写 `if #available(macOS 26, *)` 的地方：它是我们自己加的、浮在内容上的控件条 |
 
 ## 4. 接口
 
