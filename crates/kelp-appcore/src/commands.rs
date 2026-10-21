@@ -1014,7 +1014,7 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 MenuItemSpec::Command { id, .. } => action(*id),
-                MenuItemSpec::Separator => None,
+                MenuItemSpec::Separator | MenuItemSpec::TextEdit { .. } => None,
             })
             .collect();
         assert_eq!(&edit[..3], [Action::Copy, Action::Paste, Action::SelectAll]);
@@ -1041,7 +1041,7 @@ mod tests {
             .iter()
             .map(|item| match item {
                 MenuItemSpec::Command { id, .. } => action(*id),
-                MenuItemSpec::Separator => None,
+                MenuItemSpec::Separator | MenuItemSpec::TextEdit { .. } => None,
             })
             .collect();
         assert_eq!(
@@ -1572,7 +1572,7 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 MenuItemSpec::Command { id, shortcut, .. } => Some((action(*id), shortcut)),
-                MenuItemSpec::Separator => None,
+                MenuItemSpec::Separator | MenuItemSpec::TextEdit { .. } => None,
             })
             .collect();
         let at = actions
@@ -1634,6 +1634,59 @@ mod tests {
         );
         assert_eq!(title(Action::NewTab, true, true), None);
         assert_eq!(menu_item_title(CommandId::MAX, &Side(true)), None);
+    }
+
+    /// Mac 上带 Shift 的字母写成大写并且带上 SHIFT 位，反过来大写字母也一定带 SHIFT。AppKit 只认
+    /// Shift 之后的字符（Cmd+Shift+D 的字符是 "D"），菜单匹配又不看 Shift：写成 "d" 加 Shift，
+    /// 菜单项会被 Cmd+D 触发；写成 "D" 不带 Shift，Cmd+Shift+D 又会被 kelp-platform 当成只差
+    /// Shift 藏起来（kelp-shell.md §10.3），快捷键都会悄悄失效。
+    fn shifted_letter_is_consistent(key: &str, shift: bool) -> bool {
+        let mut chars = key.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if c.is_ascii_alphabetic() => c.is_ascii_uppercase() == shift,
+            _ => true,
+        }
+    }
+
+    #[test]
+    fn mac_shifted_letters_are_uppercase_with_shift() {
+        assert!(shifted_letter_is_consistent("D", true));
+        assert!(shifted_letter_is_consistent("d", false));
+        assert!(!shifted_letter_is_consistent("d", true));
+        assert!(!shifted_letter_is_consistent("D", false));
+        assert!(shifted_letter_is_consistent("{", true));
+        assert!(shifted_letter_is_consistent("\r", true));
+        for command in COMMANDS {
+            for chord in command.mac {
+                if let ChordKey::Char(key) = chord.key {
+                    assert!(
+                        shifted_letter_is_consistent(key, chord.mods.contains(Modifiers::SHIFT)),
+                        "{:?}: {key:?} {:?}",
+                        command.action,
+                        chord.mods
+                    );
+                }
+            }
+        }
+        let spec = menu_bar();
+        let items = spec
+            .menus
+            .iter()
+            .flat_map(|m| &m.items)
+            .chain(&spec.app_items);
+        for item in items {
+            if let MenuItemSpec::Command {
+                title,
+                shortcut: Some(k),
+                ..
+            } = item
+            {
+                assert!(
+                    shifted_letter_is_consistent(&k.key, k.shift),
+                    "{title}: {k:?}"
+                );
+            }
+        }
     }
 
     /// 菜单项用 HIG 的 title-style（AGENTS.md），随状态变的标题也一样。

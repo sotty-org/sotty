@@ -23,6 +23,8 @@ objc2-foundation = "0.3.2"
 arboard = "3.7.0"
 
 [dev-dependencies]
+# 测试里接住 ObjC 异常（tests/macos_menu.rs）。
+objc2 = { version = "0.6.5", features = ["exception"] }
 tempfile = "3.23.0"
 winit = "0.30.13"
 
@@ -50,4 +52,9 @@ harness = false
 # 输入法提交。合成调用直接交给不显示窗口里的视图；AppKit 要在主线程上用，同样自己写 main。
 [[test]]
 name = "macos_ime"
+harness = false
+
+# 就地编辑的输入框。合成的按键和点击直接交给不显示的窗口；AppKit 要在主线程上用，同样自己写 main。
+[[test]]
+name = "macos_inline_field"
 harness = false
