@@ -59,8 +59,8 @@ const SLOT_GAP: f32 = 3.0;
 const BYPASS_ICON: Icon = Icon::Unlocked;
 /// 悬停在 bypass 标记上时的原生 tooltip。
 pub const BYPASS_TOOLTIP: &str = "Permissions bypassed";
-pub const HIDE_SIDEBAR_TOOLTIP: &str = "Hide sidebar (⌃⌘S)";
-pub const SHOW_SIDEBAR_TOOLTIP: &str = "Show sidebar (⌃⌘S)";
+pub const HIDE_SIDEBAR_TOOLTIP: &str = "Hide Sidebar (⌃⌘S)";
+pub const SHOW_SIDEBAR_TOOLTIP: &str = "Show Sidebar (⌃⌘S)";
 
 /// tab 上显示的 agent 状态（设计草案 §6.4）。idle 和已读的 done 不显示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

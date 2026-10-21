@@ -86,12 +86,16 @@ pub enum When {
     MultipleTabs,
     /// 第 n 个（0 起）tab 存在。
     TabExists(usize),
+    /// tab 在左边或右边的侧栏里（上方布局没有侧栏可折叠）。
+    TabsOnSide,
 }
 
 /// 判断启用条件要用的状态。选区要锁内核才知道，所以做成按需查询。
 pub trait CommandState {
     fn tab_count(&self) -> usize;
     fn has_selection(&self) -> bool;
+    /// tab 在侧栏里（`tab_position` 是 left 或 right）。
+    fn tabs_on_side(&self) -> bool;
 }
 
 impl When {
@@ -102,6 +106,7 @@ impl When {
             When::HasTab => state.tab_count() > 0,
             When::MultipleTabs => state.tab_count() > 1,
             When::TabExists(i) => i < state.tab_count(),
+            When::TabsOnSide => state.tabs_on_side(),
         }
     }
 }
@@ -360,14 +365,18 @@ pub static COMMANDS: &[Command] = &[
         &[ch("f", CMD.union(CTRL))],
         &[],
     )),
-    // 侧栏的开关按钮做同一件事（tooltip 里写着这个快捷键）。
-    cmd(
-        A::ToggleSidebar,
-        "toggle_sidebar",
-        "Toggle sidebar",
-        Some(M::View),
-        &[ch("s", CMD.union(CTRL))],
-        &[],
+    // 侧栏的开关按钮做同一件事（tooltip 里写着这个快捷键）。tab 在上方时变灰，按键照样吃掉
+    // （kelp-f6 2026-10-21 定：和其他命令一致；Ctrl+Cmd 组合交给终端也发不出什么）。
+    when(
+        When::TabsOnSide,
+        cmd(
+            A::ToggleSidebar,
+            "toggle_sidebar",
+            "Toggle sidebar",
+            Some(M::View),
+            &[ch("s", CMD.union(CTRL))],
+            &[],
+        ),
     ),
     // 按住 Shift 时 logical key 可能已经是 `{` / `}`，两种都认；菜单上用带 Shift 的那个。
     repeats(when(
@@ -959,7 +968,7 @@ mod tests {
         }
     }
 
-    /// 测试用的状态：tab 数和有没有选区。
+    /// 测试用的状态：tab 数和有没有选区。tab 总在侧栏里（`TabsOnSide` 另用 [`Side`] 测）。
     struct State(usize, bool);
 
     impl CommandState for State {
@@ -968,6 +977,24 @@ mod tests {
         }
         fn has_selection(&self) -> bool {
             self.1
+        }
+        fn tabs_on_side(&self) -> bool {
+            true
+        }
+    }
+
+    /// tab 在不在侧栏里。
+    struct Side(bool);
+
+    impl CommandState for Side {
+        fn tab_count(&self) -> usize {
+            1
+        }
+        fn has_selection(&self) -> bool {
+            false
+        }
+        fn tabs_on_side(&self) -> bool {
+            self.0
         }
     }
 
@@ -1206,6 +1233,21 @@ mod tests {
             ("s", true, true, false)
         );
         assert!(!runs_on(Action::ToggleSidebar, true));
+        // tab 在上方时：菜单项变灰，按键吃掉，不交给终端（菜单的 key equivalent 本来也会吃掉）
+        let id = COMMANDS
+            .iter()
+            .position(|c| c.action == Action::ToggleSidebar)
+            .unwrap() as CommandId;
+        assert!(!menu_item_enabled(id, &Side(false), false));
+        assert!(menu_item_enabled(id, &Side(true), false));
+        assert_eq!(
+            dispatch(Platform::Mac, &ch("s"), mods, false, &Side(false)),
+            Dispatch::Swallow
+        );
+        assert_eq!(
+            dispatch(Platform::Mac, &ch("s"), mods, false, &Side(true)),
+            Dispatch::Run(Action::ToggleSidebar)
+        );
     }
 
     #[test]

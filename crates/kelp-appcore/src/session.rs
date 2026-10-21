@@ -344,6 +344,10 @@ impl CommandState for Session {
         self.active_pane()
             .is_some_and(|p| p.core().lock().has_selection())
     }
+
+    fn tabs_on_side(&self) -> bool {
+        self.config.window.tab_position != TabPlacement::Top
+    }
 }
 
 impl Session {
@@ -958,7 +962,8 @@ impl Session {
         }
     }
 
-    /// ⌃⌘S、侧栏开关：折叠或展开，宽度不动，记进状态文件。tab 在上方时什么也不做。
+    /// ⌃⌘S、侧栏开关：折叠或展开，宽度不动，记进状态文件。tab 在上方时什么也不做（菜单项
+    /// 这时是灰的，`When::TabsOnSide`）。
     fn toggle_sidebar(&mut self) {
         if self.config.window.tab_position == TabPlacement::Top {
             return;

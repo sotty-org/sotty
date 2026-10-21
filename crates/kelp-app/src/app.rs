@@ -186,6 +186,7 @@ pub struct App {
 #[derive(Default)]
 struct MenuState {
     tab_count: Cell<usize>,
+    tabs_on_side: Cell<bool>,
     active_core: RefCell<Option<SharedCore>>,
 }
 
@@ -193,6 +194,10 @@ struct MenuState {
 impl CommandState for MenuState {
     fn tab_count(&self) -> usize {
         self.tab_count.get()
+    }
+
+    fn tabs_on_side(&self) -> bool {
+        self.tabs_on_side.get()
     }
 
     fn has_selection(&self) -> bool {
@@ -344,6 +349,9 @@ impl App {
         self.menu_state
             .tab_count
             .set(CommandState::tab_count(&*self.session));
+        self.menu_state
+            .tabs_on_side
+            .set(CommandState::tabs_on_side(&*self.session));
         if let Ok(mut core) = self.menu_state.active_core.try_borrow_mut() {
             *core = self.session.active_core();
         }

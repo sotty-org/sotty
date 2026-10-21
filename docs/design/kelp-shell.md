@@ -228,7 +228,7 @@
 - **四种状态**（左右 × 展开、折叠），上方布局不受影响：
   - 展开：开关和 "+" 并排在侧栏头部靠终端那一端（开关在前），按钮 28×24 pt，离侧栏边 6 pt。
   - 折叠：侧栏宽度为 0，网格上方留出 A2 那一条（不画底色、标题和分隔线，和终端同色，兼做拖动区），开关和 "+" 挪到这一条里：左侧布局紧跟红绿灯，右侧布局在最右端（离窗口右边 8 pt）。
-  - 开关图标是圆角方框加一道竖条，竖条在侧栏那一边，右侧布局镜像（和 SF Symbols 的 sidebar.left、sidebar.right 一样）。kelp-render 没有这个图标，用描边矩形和细矩形拼，没改 kelp-render。悬停时按钮有圆角底色（`tab_hover_bg`），图标从 `text_dim` 变成 `text`。tooltip 是 "Hide sidebar (⌃⌘S)" 或 "Show sidebar (⌃⌘S)"。
+  - 开关图标是圆角方框加一道竖条，竖条在侧栏那一边，右侧布局镜像（和 SF Symbols 的 sidebar.left、sidebar.right 一样）。kelp-render 没有这个图标，用描边矩形和细矩形拼，没改 kelp-render。悬停时按钮有圆角底色（`tab_hover_bg`），图标从 `text_dim` 变成 `text`。tooltip 是 "Hide Sidebar (⌃⌘S)" 或 "Show Sidebar (⌃⌘S)"。
 - **行数变化**：左侧布局展开时网格从窗口顶边开始，折叠后上面多了那一条，网格矮一条的高度（约 2 行）；右侧布局展开时本来就有这一条，折叠只是变宽。
 - **窄窗口**：放不下两个按钮时先藏 "+"（还有 ⌘T），再窄连开关一起藏（还有 ⌃⌘S 和菜单）。左侧布局展开时，侧栏 ≥ 141 pt 两个都在，111–140 只有开关，再窄都没有；侧栏最窄 96 pt 时两个都藏。藏起来的按钮宽度为 0，不画、点不到。
 - **拖宽度**（`chrome::SidebarDrag`）：
@@ -236,7 +236,7 @@
   - 按下时记住指针离线多远，拖动时边缘跟着指针走，不跳。宽度夹在 160 和"这个窗口里侧栏最宽能画多宽"（`chrome::sidebar_limit`）之间，窗口窄时不存比画得出来更宽的值。
   - 拖到 120 pt（`COLLAPSE_BELOW`）以下就折叠，拖回来又展开，和 NSSplitView 一样；折叠后宽度保留按下时的值，展开时回到它（原型里回到的是 160，这里改成更有用的"拖之前的宽度"）。
   - 拖动时网格列数跟着变。发给程序的 resize 合并发送：每次移动只重排、记下新网格（`GridState`），画下一帧之前统一 resize 一次（`apply_pending_grid`），和拖窗口大小一样。【限制】reflow（`docs/design/kelp-vt-reflow.md`）还没做，改列数时超出的部分直接截断。
-- **⌃⌘S 和 View 菜单**：命令 `toggle_sidebar`，View 菜单的 "Toggle sidebar"，紧跟 Toggle full screen。和开关按钮一样只翻转折叠、宽度不动；tab 在上方时什么也不做。
+- **⌃⌘S 和 View 菜单**：命令 `toggle_sidebar`，View 菜单的 "Toggle sidebar"，紧跟 Toggle full screen。和开关按钮一样只翻转折叠、宽度不动。tab 在上方时菜单项变灰（`When::TabsOnSide`），⌃⌘S 照样被吃掉，不交给终端（kelp-f6 2026-10-21 定：和其他命令一致，变灰的菜单项本来也会吃掉 key equivalent，§10.3）。
 - **接线**（第 2 批，`session.rs`）：
   - 折叠状态并进 `ChromeInput::sidebar_collapsed`，只剩一个 `chrome::layout`；开关和分隔条并进 `tabbar::Hit`（`SidebarToggle`、`Grip`），分隔条拖动中的高亮并进 `TabBarModel::resizing_sidebar`，开关的 tooltip 并进 `tooltip_at`。
   - 光标：指针在分隔条上、或者正在拖时是左右箭头（`CursorShape::ColResize`，kelp-f6 让一起加上 `RowResize` 给以后分屏的横线用），离开后回到链接的手形或默认箭头。
@@ -486,7 +486,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 用 direnv 的话：`cd` 进一个有 `.envrc` 的目录再 `cd` 出来，`which kelp` 仍然找得到；
    - 配置里写 `[shell]` / `integration = false` 保存，新开的 tab 标题回到 Shell，已经开着的 tab 不变。
 21. 侧栏折叠和拖宽度（§4.2）。先备份 `~/.local/state/kelp/state.toml`（设了 `XDG_STATE_HOME` 的话是 `$XDG_STATE_HOME/kelp/state.toml`），没有就算了。左侧、右侧布局各试一遍：
-   - 侧栏头部有开关和 "+" 两个按钮。悬停开关：按钮有底色，过一会儿出现 tooltip "Hide sidebar (⌃⌘S)"。点它：侧栏收起，网格变宽；开关和 "+" 挪到网格上方那一条里（左侧布局紧跟红绿灯，右侧布局在最右端），tooltip 变成 "Show sidebar (⌃⌘S)"。再点一下展开，宽度和收起前一样；
+   - 侧栏头部有开关和 "+" 两个按钮。悬停开关：按钮有底色，过一会儿出现 tooltip "Hide Sidebar (⌃⌘S)"。点它：侧栏收起，网格变宽；开关和 "+" 挪到网格上方那一条里（左侧布局紧跟红绿灯，右侧布局在最右端），tooltip 变成 "Show Sidebar (⌃⌘S)"。再点一下展开，宽度和收起前一样；
    - 按 ⌃⌘S、点 View → Toggle sidebar，效果同上。按住 ⌃⌘S 不放，只切换一次；
    - 左侧布局收起、展开时 `tput lines` 差 1–2 行（网格上方多了、少了那一条）；右侧布局只变 `tput cols`；
    - 指针移到侧栏和网格之间那条竖线上，或者侧栏里紧挨着它的 8 pt：光标变成左右箭头，竖线变深。移到网格那一边就回到普通箭头；从这里直接移到网格里的超链接上，是手形；
@@ -499,7 +499,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 拖到一半按 Cmd+Tab 切走：侧栏停在当时的宽度，回来以后移动指针侧栏不再跟着走；
    - 拖到某个宽度、收起，然后退出 Kelp 再启动：侧栏是收起的；展开后是刚才的宽度。`cat` 状态文件：第一行是说明，`[sidebar]` 下有 `width`、`collapsed` 和 `config_width`。退出 Kelp，把 config.toml 的 `sidebar_width` 改成别的值再启动：侧栏是新配置的宽度，折叠状态照旧；
    - 在 config.toml 里改 `[window] sidebar_width = 300` 保存：侧栏变成 300。再拖成别的宽度，然后只改一个无关的设置保存：侧栏保持拖出来的宽度，不会回到 300（只有 sidebar_width 本身改了才以配置为准）；
-   - 改成 `tab_position = "top"`：没有开关和竖线；按 ⌃⌘S 什么也不变。改回 `"left"`：侧栏是之前的状态；
+   - 改成 `tab_position = "top"`：没有开关和竖线；View 菜单里 Toggle sidebar 是灰的，按 ⌃⌘S 什么也不变，终端里也收不到（比如 `cat -v` 不打印东西）。改回 `"left"`：侧栏是之前的状态；
    - 把窗口拖到很窄，侧栏被挤窄以后拖竖线：从画出来的位置开始拖，不跳；
    - 进原生全屏：开关和竖线照常能用；竖线跟着整个布局让开顶部的标题栏，从上到下都能按住拖；
    - 最后把备份的状态文件放回去（没有备份就删掉 `state.toml`）。
