@@ -61,15 +61,15 @@ mod macos {
             quit: (QUIT, key("q", true, false)),
             app_items: vec![
                 command(SETTINGS, "Settings…", key(",", true, false)),
-                command(RELOAD, "Reload configuration", key("<", true, true)),
+                command(RELOAD, "Reload Configuration", key("<", true, true)),
             ],
             menus: vec![
                 MenuSpec {
                     title: "Shell".into(),
                     role: MenuRole::Normal,
                     items: vec![
-                        command(NEW_TAB, "New tab", key("t", true, false)),
-                        command(CLOSE_TAB, "Close tab", key("w", true, false)),
+                        command(NEW_TAB, "New Tab", key("t", true, false)),
+                        command(CLOSE_TAB, "Close Tab", key("w", true, false)),
                         command(COPY, "Copy", key("c", true, false)),
                         command(ZOOM_PANE, "Zoom Pane", key("\r", true, true)),
                         command(MOVE_TAB_LEFT, "Move Tab Left", key("\u{F702}", true, true)),
@@ -81,10 +81,10 @@ mod macos {
                     role: MenuRole::Normal,
                     items: vec![
                         command(OPEN, "Open", key("\r", true, false)),
-                        command(PAGE_UP, "Scroll up one page", key("\u{F72C}", false, true)),
+                        command(PAGE_UP, "Scroll Up One Page", key("\u{F72C}", false, true)),
                         command(
                             FULL_SCREEN,
-                            "Toggle full screen",
+                            "Toggle Full Screen",
                             Some(KeyEquivalent {
                                 key: "f".into(),
                                 command: true,
@@ -100,7 +100,7 @@ mod macos {
                     role: MenuRole::Window,
                     items: vec![
                         MenuItemSpec::Separator,
-                        command(PREV_TAB, "Show previous tab", key("{", true, true)),
+                        command(PREV_TAB, "Show Previous Tab", key("{", true, true)),
                     ],
                 },
             ],
@@ -261,7 +261,7 @@ mod macos {
                     .map(|item| item.title().to_string())
             };
             let titles = (got(FULL_SCREEN), got(PAGE_UP));
-            let ok = titles == (Some(want.to_owned()), Some("Scroll up one page".to_owned()));
+            let ok = titles == (Some(want.to_owned()), Some("Scroll Up One Page".to_owned()));
             println!(
                 "{} full screen={state}: titles={titles:?}",
                 if ok { "ok  " } else { "FAIL" }

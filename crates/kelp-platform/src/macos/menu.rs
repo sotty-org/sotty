@@ -14,7 +14,7 @@
 //! （方向键、PageUp）实测 AppKit 会比 Shift，但这里不依赖这一点。所以主菜单是 `KelpMainMenu`，
 //! 匹配前把只差 Shift 的项暂时藏起来（见 [`shift_only_mismatch`]）。
 //!
-//! 正在输入框里打字时（比如 Rename tab 的 sheet），Cmd+C/V/X/A 要作用在输入框上，不能变成
+//! 正在输入框里打字时（比如 Rename Tab 的 sheet），Cmd+C/V/X/A 要作用在输入框上，不能变成
 //! 终端的复制粘贴：这时这几个快捷键改发标准的 `copy:` 等给 first responder（见
 //! [`text_editing_action`]）。
 
