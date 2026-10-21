@@ -6,7 +6,6 @@ mod keymap;
 mod mouse;
 mod pane;
 mod settings;
-mod shell_integration;
 mod view_text;
 
 // 第 0 阶段搬进 kelp-appcore 的模块（docs/design/macos-shell.md §5）。在这里引进来，其余代码里的
@@ -15,7 +14,7 @@ mod view_text;
 use kelp_appcore::bin_dir;
 use kelp_appcore::{
     attention, blink, chrome, closing, config, frame, gpu_loss, ipc, probe, reload, sanitize,
-    scrollbar, setup, status, tab_position, tabbar, tabdrag, tabs, themes,
+    scrollbar, setup, shell_integration, status, tab_position, tabbar, tabdrag, tabs, themes,
 };
 #[cfg(test)]
 use kelp_appcore::{fake_core, test_util};

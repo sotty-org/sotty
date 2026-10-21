@@ -433,7 +433,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
 20. zsh shell integration（`docs/design/shell-integration.md`；自动测试用临时 HOME 跑真实 zsh，下面这些要在用户自己的配置下看）。登录 shell 是 zsh，用 `cargo run -p kelp-app` 或打包好的 app：
    - 新 tab 的标题是 `~`；`cd /tmp` 后变成 `/tmp`；跑 `sleep 3` 时是 `sleep 3`，结束后回到目录；
    - `echo ${ZDOTDIR-unset}` 和在 Terminal.app 里一样；`env | grep -e KELP_INJECTION -e ZDOTDIR` 和 Terminal.app 里一样（只有你自己导出的 ZDOTDIR）；`history` 里有以前的记录，新敲的命令在 Terminal.app 里也能看到；
-   - 用 compinit 的话，开过几个 tab 之后：`ls -A Kelp.app/Contents/Resources/shell-integration/zsh`（`cargo run` 时是 `crates/kelp-app/shell-integration/zsh`）里只有四个启动文件和 LICENSE-vscode.txt，没有 `.zcompdump`；打包的 app 上 `codesign --verify --strict Kelp.app` 仍然通过；
+   - 用 compinit 的话，开过几个 tab 之后：`ls -A Kelp.app/Contents/Resources/shell-integration/zsh`（`cargo run` 时是 `crates/kelp-appcore/shell-integration/zsh`）里只有四个启动文件和 LICENSE-vscode.txt，没有 `.zcompdump`；打包的 app 上 `codesign --verify --strict Kelp.app` 仍然通过；
    - `cd /tmp` 后按 ⌘T：新 tab 的 `pwd` 是 `/tmp`（不是 `/private/tmp`）；
    - 跑 `seq 100`，再按 Ctrl+L：往上翻还能看到 1–100；
    - 用 oh-my-zsh 的话：标题是 oh-my-zsh 设的那种（`user@host: ~`），不是 Kelp 的 `~`；

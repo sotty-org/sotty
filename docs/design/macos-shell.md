@@ -554,6 +554,8 @@ scripts/macos-dev.sh [debug|release] [--run]
 - **build settings 放进 xcconfig**：`macos/Config/{Shared,Debug,Release}.xcconfig`（加上 `RustLibs.xcconfig`）。pbxproj 只放 target、文件和构建阶段，减少手改 pbxproj 的次数和冲突。
 - **资源由 Copy Files 阶段放进 bundle**：`kelp-cli` 放到 `Contents/MacOS/kelp-cli`，`shell-integration/` 放到 `Contents/Resources/`。
   - 这样现有 `bin_dir.rs` 和 `shell_integration.rs` 按 `Contents/MacOS` 判断路径的逻辑不用改（【事实】`bin_dir.rs:163-178`、`shell_integration.rs:55-67`）。
+  - Debug 构建也要拷：Xcode 编出来的程序在 `Kelp.app/Contents/MacOS` 里，`shell_integration` 只认 Resources 下的脚本，不回退到 crate 目录；漏拷不报错，只写一条 warn，新 tab 没有 shell integration。脚本目录是 `crates/kelp-appcore/shell-integration`，打算用 Run Script 跑 `ditto` 拷（声明输入和输出）；用文件夹引用的话会不会拷 `.zshrc` 这类点文件【待验证】。
+  - 要不要由宿主显式交资源目录和 kelp-cli 所在目录（代替按 `current_exe` 推断），第 1 阶段写 kelp-ffi 时由 kelp-e2 出短方案，和 kelp-99、orchestrator 一起定。
 - **工程文件格式**【推断】：pbxproj 不好 review、容易冲突。可选做法是用 XcodeGen（MIT）从 yaml 生成工程。它是构建期工具，要按规则问 orchestrator。v1 先手写一个最小工程，改动集中在 kelp-e2 一人手里。
 - **workspace 根目录照常能跑**：`cargo build`、`cargo test`、`cargo clippy` 不涉及 Swift。
   - `kelp-ffi` 的 `crate-type = ["staticlib", "rlib"]`，rlib 供 Rust 测试用；
@@ -641,7 +643,10 @@ scripts/macos-dev.sh [debug|release] [--run]
 
 - kelp-app 的 `main.rs` 用 `use kelp_appcore::{…}` 把搬走的模块引回来，其余文件里的 `crate::closing` 这类路径照用；第 7 步拆完 app.rs 以后改成直接写 `kelp_appcore::`。
 - kelp-appcore 的 `test-support` feature：给还留在 kelp-app 里的测试用（`config::parse`，第 3 批起还有 `test_util`、`fake_core`），kelp-app 只在 dev-dependencies 里打开。pane 和 app.rs 的测试搬过去以后删掉。
-- 搬模块的顺序：pane 用到 `mouse`，所以 pane 和 view_text 等第 4 步（mouse 换成中立类型）之后再搬；shell_integration 等资源路径和打包脚本对好后单独搬。
+- 搬模块的顺序：pane 用到 `mouse`，所以 pane 和 view_text 等第 4 步（mouse 换成中立类型）之后再搬；shell_integration 等资源路径和打包脚本对好后单独搬（已搬，脚本目录是 `crates/kelp-appcore/shell-integration`）。
+- 要用户手动验证的（开窗口，自动测试不做）：
+  - shell_integration 搬家：登录 shell 是 zsh，`cargo run -p kelp-app` 开一个 tab，跑 `print -r -- ${KELP_SHELL_INTEGRATION-unset} ${ZDOTDIR-unset}`：前一个不是 `unset`，后一个和 Terminal.app 里一样；`cd /tmp` 后按 ⌘T，新 tab 的 `pwd` 是 `/tmp`。
+  - 再用 `scripts/package-macos.sh` 打的包重复上一步（要验的是去掉符号表之后的包，脚本现在就会 strip），然后走一遍 `docs/design/kelp-shell.md` §7 第 20 条。
 - 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；第 7 步补 Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）。
 - 版本号：`setup::term_config` 里的 `env!("CARGO_PKG_VERSION")` 搬进 appcore 以后读的是 kelp-appcore 的版本，所以 kelp-app 和 kelp-appcore 都用 `version.workspace = true`，保证一致。第 7 步拆 Session 时改成由调用方（前端）传入。
 

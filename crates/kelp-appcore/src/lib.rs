@@ -23,6 +23,7 @@ pub mod reload;
 pub mod sanitize;
 pub mod scrollbar;
 pub mod setup;
+pub mod shell_integration;
 pub mod status;
 pub mod tab_position;
 pub mod tabbar;

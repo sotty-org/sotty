@@ -44,7 +44,7 @@ Ghostty kitty placeholder diacritics table (commit 765ea37)|kelp-vt|crates/kelp-
 Ghostty character width rule (commit 765ea37, src/build/uucode_config.zig WidthComponent)|kelp-vt|crates/kelp-vt/LICENSE-GHOSTTY
 uucode 0.2.0 (commit 9d55524, character width rule)|kelp-vt|crates/kelp-vt/LICENSE-uucode
 uucode 0.2.0 (commit 9d55524, grapheme break test cases)|kelp-vt|crates/kelp-vt/LICENSE-uucode
-VS Code shell integration scripts (commit 74481a3, zsh)|kelp-app|crates/kelp-app/shell-integration/zsh/LICENSE-vscode.txt
+VS Code shell integration scripts (commit 74481a3, zsh)|kelp-appcore|crates/kelp-appcore/shell-integration/zsh/LICENSE-vscode.txt
 '
 
 tmp=$(mktemp)

@@ -1139,6 +1139,7 @@ dependencies = [
  "kelp-import",
  "kelp-ipc",
  "kelp-render",
+ "kelp-term",
  "libc",
  "log",
  "notify",
