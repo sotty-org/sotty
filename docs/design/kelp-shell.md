@@ -242,14 +242,14 @@
   - 光标：指针在分隔条上、或者正在拖时是左右箭头（`CursorShape::ColResize`，kelp-f6 让一起加上 `RowResize` 给以后分屏的横线用），离开后回到链接的手形或默认箭头。
   - 拖动中只管拖：不更新悬停，不查链接，指针离开分隔条也继续拖。松开、或者拖到一半失焦，就停在当时的宽度。
   - 状态文件的路径在 `Session::new` 里定（单元测试里是 None，要用的测试自己给临时目录，不碰真实的 HOME），窗口建好时（`attach_window`）读一次。
-  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。
+  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。前端报了连击次数而且是单击时照常交给标题栏（点完开关马上拖窗口）。【限制】winit 前端不报连击次数，所以 winit 版在这个间隔里仍会吞掉单击；到 4a 标题栏和 tab 栏换成原生视图，Swift 直接拿到 clickCount，这个问题随之解决（kelp-f6 2026-10-21 定，记进 backlog）。
 - **状态文件**（kelp-f6 2026-10-21 定的方案，`state_file.rs`）：
   - 路径是 `$XDG_STATE_HOME/kelp/state.toml`，没设时是 `~/.local/state/kelp/state.toml`；`XDG_STATE_HOME` 不是绝对路径时按规范忽略。macOS 也一样，和配置走 XDG 一致。
   - 内容是第一行说明，加上 `[sidebar]` 下的 `width`（整数 pt）和 `collapsed`。
   - 优先级：配置里的 `sidebar_width` 只是默认值，它确实改了才以配置为准。运行中改的，热重载时比较新旧配置，改了就覆盖状态文件。关着 Kelp 时改的，靠文件里的 `config_width`（写入时配置的宽度，按原值写）判断：启动时配置和它不同，用配置的宽度（kelp-f6 2026-10-21 定）。折叠只存在状态文件里。
   - 拖动松手、切换折叠时各写一次，值没变就不写。目录不存在就建（0700），先写同目录的临时文件（`.state.toml.<pid>.tmp`，0600）再 rename，不 fsync（断电丢了只是回到配置的宽度）。【实测】本机 release 构建、负载 7–8 时写 2000 次：中位数约 0.11 ms，p99 约 0.23 ms，最慢约 0.7 ms，在主线程同步写可以。
   - 读不了、解析不了、值不对，都回退到配置的值，只记 debug 日志，不报配置问题。写失败只记 warn。
-  - 符号链接：临时文件的位置上已经有东西（上次崩溃留下的，或者指向别处的链接）就先删掉，再用 `create_new` 加 O_NOFOLLOW 新建，不顺着链接写到别的文件里；状态文件本身是链接时，rename 换掉的是链接。读用 O_NONBLOCK 打开、看句柄的类型：FIFO 不会挂住启动，也不读。
+  - 符号链接：临时文件的位置上已经有东西（上次崩溃留下的，或者指向别处的链接）就先删掉，再用 `create_new` 加 O_NOFOLLOW 新建，不顺着链接写到别的文件里（`create_new` 挡住删和建之间新放的硬链接和符号链接；O_NOFOLLOW 在有 `create_new` 时是多余的，留着作双保险。这两处只在那段竞争窗口里起作用，测试造不出来，变异检查也就抓不到：去掉 O_NOFOLLOW 是等价变异，去掉 `create_new` 不是）；状态文件本身是链接时，rename 换掉的是链接。读用 O_NONBLOCK 打开、看句柄的类型：FIFO 不会挂住启动，也不读。
 - **过渡用的接口**（第 2 批并掉，免得现在改 app.rs）：
   - `chrome::layout_sidebar(input, collapsed)`：第 2 批把折叠状态并进 `ChromeInput`，这个函数并进 `layout`。现在 app 用的 `layout` 给出的 `Chrome::sidebar` 是 None，画法和命中都和以前一样，只是侧栏头部的 "+" 换成了 28×24 的按钮。
   - `tabbar::SidebarHit`、`sidebar_hit`：app.rs 对 `Hit` 是穷举 match，第 2 批并进 `Hit`。
@@ -863,7 +863,7 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
   - 启用状态由 target 的 `validateMenuItem:` 按 `When` 问 app；输入框正在编辑时，Cmd+C/V/X/A 交给输入框（§10.6）。
   - **Undo、Redo**（kelp-f6 2026-10-21 定，给就地改名用）：spec 里是 `MenuItemSpec::TextEdit`，不进命令表、不占 `CommandId`。正在编辑文字（按键所在窗口的 first responder 是 NSText）并且 undo manager 能撤销（重做）时可用，菜单项从输入框开始沿响应链发 `undo:`、`redo:`。【实测】直接发给输入框会抛 `-[NSTextView undo:]: unrecognized selector`，实现在响应链上面的窗口。没在编辑时变灰，并且 `KelpMainMenu` 匹配前把它们的 key equivalent 藏起来（和只差 Shift 的项同一套），⌘Z 不被菜单吃掉，落到终端。进程内测试：`tests/macos_inline_field.rs` 的 `undo_and_redo_through_the_menu`。
   - 菜单项点击后回调 `(CommandId, is_repeat)`，app 发 `UserEvent::Command`，经 `dispatch_menu` 进 `App::perform`。
-- **键盘**：`app.rs` 的 `handle_key`，按 §10.3 的顺序走 `commands::dispatch`：命中且可用就执行，命中但不可用（或者是不该重复的自动重复）就吃掉，不命中再交给内核编码。子进程已退出时，按普通键会关掉 tab（`closes_exited_tab`），这条不走命令表。
+- **键盘**：`app.rs` 的 `handle_key`，按 §10.3 的顺序走 `commands::dispatch`：命中且可用就执行，命中但不可用（或者是不该重复的自动重复）就吃掉，不命中再交给内核编码。子进程已退出时，按普通键会关掉这个 pane，是最后一个 pane 时连 tab 一起关（`closes_exited_pane`），这条不走命令表。
 - **右键菜单**：`context_menu.rs`，见 §10.6。作用在被点的 tab 或链接上，所以不进命令表。
 - **执行**：`App::perform(action)` 一个 match 处理全部命令，菜单和键盘两条路径都汇到这里。
 - **Clear to Start**：`App::clear_to_start` 对活动 pane 调 `Pane::clear_to_start`，后者调 kelp-core 的 `clear_to_start`。
@@ -916,14 +916,14 @@ pub enum Place {
 
 - **启用条件是纯函数** `when.holds(&CommandContext)`。`CommandContext` 是 app 每次状态变化时更新的一份小快照：有没有选区、tab 数量、活动 tab 序号、指针下有没有链接、是否在组字。菜单、命令面板、键盘三条路径都读这一份。
 - **菜单项变灰**：kelp-platform 的 `KelpMenuTarget` 加上 `validateMenuItem:`，回调 app 给的 `Fn(CommandId) -> bool`，由 app 用上面那份快照回答。AppKit 在打开菜单和匹配 key equivalent 时都会调它。
-- **随状态变的菜单标题**（kelp-f6 2026-10-21 定）：开关类的命令写出按下去会怎样，不写 "Toggle …"。`commands::menu_item_title(id, state)` 给出当前标题，`None` 就用表里的 `title`：侧栏是 "Hide Sidebar" / "Show Sidebar"（`CommandState::sidebar_shown`），全屏是 "Enter Full Screen" / "Exit Full Screen"（`CommandState::is_full_screen`，按前端推来的标题栏几何）。`validateMenuItem:` 问完启用状态顺便问标题，变了就 `setTitle:`，不重建菜单。这两个标题已经是 title-style，表里的 `title` 还是 sentence case，等测试改完一起换。
+- **随状态变的菜单标题**（kelp-f6 2026-10-21 定）：开关类的命令写出按下去会怎样，不写 "Toggle …"。`commands::menu_item_title(id, state)` 给出当前标题，`None` 就用表里的 `title`：侧栏是 "Hide Sidebar" / "Show Sidebar"（`CommandState::sidebar_shown`），全屏是 "Enter Full Screen" / "Exit Full Screen"（`CommandState::is_full_screen`，按前端推来的标题栏几何）。`validateMenuItem:` 问完启用状态顺便问标题，变了就 `setTitle:`，不重建菜单。这些标题和表里的 `title` 一样是 title-style，`titles_are_title_style` 一起检查。
 - **右键菜单**：kelp-platform 新增 `popup_context_menu(ns_view, &[MenuItemSpec], at)`，复用 `MenuItemSpec` 和 `MenuTarget`，内容由 `places` 生成。Services 子菜单由系统补上（`ui-approaches.md` §3 第 2 点）。
 - **命令面板**：只读这张表（标题、id、当前快捷键、`when`），第一版不做 UI。
 - **哪些命令不进表**：
-  - 退出后按任意键关 tab（`closes_exited_tab`），它是 pane 的状态，不是命令；
+  - 退出后按任意键关 pane（最后一个 pane 时连 tab 一起关，`closes_exited_pane`），它是 pane 的状态，不是命令；
   - 鼠标操作，比如点 tab、拖窗口。
-- 第一批要补进表的：字号加减（Cmd+=、Cmd+-、Cmd+0，需要 kelp-31 的 `set_font_size` 或同类接口）、Select All、Toggle Full Screen、Open config。其他项等功能本身做出来再加。
-  - 已做：字号加减；Toggle Full Screen（View 菜单，⌃⌘F，走 winit 的 `set_fullscreen(Borderless)`，在 macOS 上就是 `toggleFullScreen:`）；Open config 做成应用菜单的 Settings…（⌘,）：用 `open -t` 在默认文本编辑器里打开配置文件，文件不存在时先用 `create_new` 写一份全部注释掉的模板（`config::template()`，由键表和 `Config::default()` 生成，测试保证两边对得上）。Select All 等 kelp-aa 的接口。
+- 第一批要补进表的：字号加减（Cmd+=、Cmd+-、Cmd+0，需要 kelp-31 的 `set_font_size` 或同类接口）、Select All、全屏、Open config。其他项等功能本身做出来再加。
+  - 已做：字号加减；全屏（View 菜单的 Enter/Exit Full Screen，⌃⌘F，走 winit 的 `set_fullscreen(Borderless)`，在 macOS 上就是 `toggleFullScreen:`）；Open config 做成应用菜单的 Settings…（⌘,）：用 `open -t` 在默认文本编辑器里打开配置文件，文件不存在时先用 `create_new` 写一份全部注释掉的模板（`config::template()`，由键表和 `Config::default()` 生成，测试保证两边对得上）。Select All 等 kelp-aa 的接口。
 
 ### 10.3 快捷键分发顺序
 
@@ -1061,6 +1061,11 @@ pub enum Place {
   - 如果用户的 `.zshrc` 重设了 PATH，这些 shell 里找不到 `kelp` 命令。
 - **zkbd 的键盘定义找不到**：`/etc/zshrc` 在注入期间到 Kelp 的目录里找 zkbd 文件。用 zkbd 的用户可以关掉集成（`[shell] integration = false`）。
 - **oh-my-zsh 或 `DISABLE_AUTO_TITLE=true`**：标题由 oh-my-zsh 或用户自己设，Kelp 不设；目录和提示符标记照常。
+- **powerlevel10k**：Kelp 打开 p10k 自己的提示符标记（`docs/design/shell-integration.md` §5），有这几点限制：
+  - 显式写了 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=false` 也会被打开，和 p10k 在 kitty、Warp、VS Code 里一样。要关掉用 `[shell] integration = false`；
+  - 开了 `setopt allexport` 时，打开 p10k 标记的开关（`__p9k_force_term_shell_integration`）会被导出（加 `+x` 也没用），tab 里嵌套的 zsh、tmux 里的 p10k 会继承它，也发标记；
+  - 用户在 `.zshrc` 里自己设了这个开关，又 unset 了 `KELP_SHELL_INTEGRATION` 时，Kelp 会把用户设的值一起 unset 掉；
+  - 依赖 p10k 的两个内部变量名（`__p9k_force_term_shell_integration`、`_POWERLEVEL9K_TERM_SHELL_INTEGRATION`，按 p10k d05a1b00 / 1.20.18）。p10k 改名以后，要么退回到只有第一个提示符有标记，要么 Kelp 和 p10k 两边都发。
 - **用户的 `.zlogin` 往 `precmd_functions` 最前面插 hook**（比如把 direnv 的 hook 写在 `.zlogin` 里）：那个 hook 会把 Kelp 加的 PATH 还原掉，`kelp` 命令要用 `$KELP_BIN_DIR/kelp`。
 - **Kelp 退出后**：还活着的 shell 里，`KELP_BIN_DIR`、`KELP_SOCKET` 指向的东西已经删了，`kelp` 命令失效。
 - **用户的 `.zprofile` 里 `setopt NO_RCS`**：zsh 读完 `.zprofile` 就停，`$ZDOTDIR` 留在 Kelp 的目录（不导出，子进程拿不到），没有集成。

@@ -18,11 +18,17 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::closing::CloseMany;
+use crate::pane_tree::PaneId;
 use crate::tabs::TabId;
 
 /// 确认以后要做的事，也就是确认的种类和目标。结果回来时调用方要重新校验前提（tab 还在不在等）。
 pub enum Pending {
     CloseTab(TabId),
+    /// 关 tab 里的一个 pane（tab 里还有别的 pane；最后一个 pane 问的是 `CloseTab`）。
+    ClosePane {
+        tab: TabId,
+        pane: PaneId,
+    },
     CloseTabs {
         ids: Vec<TabId>,
         kind: CloseMany,
@@ -32,8 +38,10 @@ pub enum Pending {
         reply_terminate: bool,
     },
     OpenLink(String),
+    /// 粘到发起时的那个 pane（`tab` 里的）。
     Paste {
         tab: TabId,
+        pane: PaneId,
         text: String,
     },
     /// `prefill`：sheet 打开时预填的标题。sheet 开着时程序可能改了标题，比对要用打开时的。
@@ -49,6 +57,11 @@ impl fmt::Debug for Pending {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Pending::CloseTab(tab) => f.debug_tuple("CloseTab").field(tab).finish(),
+            Pending::ClosePane { tab, pane } => f
+                .debug_struct("ClosePane")
+                .field("tab", tab)
+                .field("pane", pane)
+                .finish(),
             Pending::CloseTabs { ids, kind } => f
                 .debug_struct("CloseTabs")
                 .field("ids", ids)
@@ -62,9 +75,10 @@ impl fmt::Debug for Pending {
                 .debug_tuple("OpenLink")
                 .field(&format_args!("{}", crate::sanitize::uri_for_log(uri)))
                 .finish(),
-            Pending::Paste { tab, text } => f
+            Pending::Paste { tab, pane, text } => f
                 .debug_struct("Paste")
                 .field("tab", tab)
+                .field("pane", pane)
                 .field("text", &format_args!("<{} bytes>", text.len()))
                 .finish(),
             Pending::Rename { tab, prefill } => f
@@ -77,16 +91,17 @@ impl fmt::Debug for Pending {
 }
 
 impl Pending {
-    /// 种类和目标都相同。退出只有一个目标；粘贴看 tab，不看内容。
+    /// 种类和目标都相同。退出只有一个目标；粘贴看 pane，不看内容。
     fn same_as(&self, other: &Pending) -> bool {
         match (self, other) {
             (Pending::CloseTab(a), Pending::CloseTab(b)) => a == b,
+            (Pending::ClosePane { pane: a, .. }, Pending::ClosePane { pane: b, .. }) => a == b,
             (Pending::CloseTabs { ids: a, kind: ka }, Pending::CloseTabs { ids: b, kind: kb }) => {
                 ka == kb && a == b
             }
             (Pending::Quit { .. }, Pending::Quit { .. }) => true,
             (Pending::OpenLink(a), Pending::OpenLink(b)) => a == b,
-            (Pending::Paste { tab: a, .. }, Pending::Paste { tab: b, .. }) => a == b,
+            (Pending::Paste { pane: a, .. }, Pending::Paste { pane: b, .. }) => a == b,
             (Pending::Rename { tab: a, .. }, Pending::Rename { tab: b, .. }) => a == b,
             _ => false,
         }
@@ -95,9 +110,18 @@ impl Pending {
     /// 只针对一个 tab 的确认，tab 关掉以后就没有意义了。
     fn tab(&self) -> Option<TabId> {
         match self {
-            Pending::CloseTab(tab) | Pending::Paste { tab, .. } | Pending::Rename { tab, .. } => {
-                Some(*tab)
-            }
+            Pending::CloseTab(tab)
+            | Pending::ClosePane { tab, .. }
+            | Pending::Paste { tab, .. }
+            | Pending::Rename { tab, .. } => Some(*tab),
+            _ => None,
+        }
+    }
+
+    /// 只针对一个 pane 的确认，pane 关掉以后就没有意义了。
+    fn pane(&self) -> Option<PaneId> {
+        match self {
+            Pending::ClosePane { pane, .. } | Pending::Paste { pane, .. } => Some(*pane),
             _ => None,
         }
     }
@@ -106,9 +130,10 @@ impl Pending {
     /// 打开链接、粘贴宁可不做；改名没有输入框，等于取消。
     pub fn answer_without_ui(&self) -> Answer {
         match self {
-            Pending::CloseTab(_) | Pending::CloseTabs { .. } | Pending::Quit { .. } => {
-                Answer::Confirm
-            }
+            Pending::CloseTab(_)
+            | Pending::ClosePane { .. }
+            | Pending::CloseTabs { .. }
+            | Pending::Quit { .. } => Answer::Confirm,
             Pending::OpenLink(_) | Pending::Paste { .. } | Pending::Rename { .. } => Answer::Cancel,
         }
     }
@@ -309,6 +334,11 @@ impl Sheets {
         self.withdraw(|p| p.tab() == Some(tab))
     }
 
+    /// `pane` 关掉了（tab 还在）：同 [`tab_closed`](Self::tab_closed)，只撤针对这个 pane 的。
+    pub fn pane_closed(&mut self, pane: PaneId) -> (Option<Pending>, Vec<Effect>) {
+        self.withdraw(|p| p.pane() == Some(pane))
+    }
+
     /// 当前的确认符合 `drop` 时撤掉它（比如切走 tab 时撤掉粘贴），交回来按取消处理，已经显示
     /// 的收起。
     pub fn withdraw(
@@ -377,6 +407,10 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn pane() -> PaneId {
+        crate::pane_tree::PaneIds::default().alloc()
     }
 
     fn two_tabs() -> (TabId, TabId) {
@@ -631,6 +665,7 @@ mod tests {
                 .confirm(
                     Pending::Paste {
                         tab: a,
+                        pane: pane(),
                         text: "secret".to_owned(),
                     },
                     spec("paste"),
@@ -647,6 +682,29 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_pane_drops_only_the_confirms_about_it() {
+        let (a, _) = two_tabs();
+        let mut ids = crate::pane_tree::PaneIds::default();
+        let (p, q) = (ids.alloc(), ids.alloc());
+        let mut sheets = Sheets::default();
+        sheets.confirm(Pending::CloseTab(a), spec("close"));
+        assert!(sheets.pane_closed(p).0.is_none(), "not about a pane");
+        let mut sheets = Sheets::default();
+        let id = shown(
+            &sheets
+                .confirm(Pending::ClosePane { tab: a, pane: p }, spec("close"))
+                .effects,
+        )[0];
+        assert!(sheets.pane_closed(q).0.is_none());
+        let (dropped, effects) = sheets.pane_closed(p);
+        assert!(matches!(dropped, Some(Pending::ClosePane { pane, .. }) if pane == p));
+        assert_eq!(effects, [Effect::Dismiss(id)]);
+        // 关 tab 时也撤掉针对它里面 pane 的确认
+        sheets.confirm(Pending::ClosePane { tab: a, pane: q }, spec("close"));
+        assert!(sheets.tab_closed(a).0.is_some());
+    }
+
+    #[test]
     fn withdrawing_leaves_a_confirm_that_does_not_match() {
         let (a, _) = two_tabs();
         let mut sheets = Sheets::default();
@@ -660,6 +718,7 @@ mod tests {
         sheets.confirm(
             Pending::Paste {
                 tab: a,
+                pane: pane(),
                 text: String::new(),
             },
             spec("paste"),
@@ -674,6 +733,7 @@ mod tests {
         let (a, _) = two_tabs();
         let p = Pending::Paste {
             tab: a,
+            pane: pane(),
             text: "hunter2".to_owned(),
         };
         let shown = format!("{p:?}");
@@ -802,6 +862,14 @@ mod tests {
         let (a, _) = two_tabs();
         assert_eq!(Pending::CloseTab(a).answer_without_ui(), Answer::Confirm);
         assert_eq!(
+            Pending::ClosePane {
+                tab: a,
+                pane: pane()
+            }
+            .answer_without_ui(),
+            Answer::Confirm
+        );
+        assert_eq!(
             Pending::Quit {
                 reply_terminate: false
             }
@@ -815,6 +883,7 @@ mod tests {
         assert_eq!(
             Pending::Paste {
                 tab: a,
+                pane: pane(),
                 text: String::new()
             }
             .answer_without_ui(),

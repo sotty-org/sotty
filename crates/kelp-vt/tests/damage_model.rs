@@ -116,7 +116,15 @@ fn terminal(cols: u16, rows: u16, scrollback_bytes: usize) -> Terminal {
 fn run_seed(seed: u64) -> Option<String> {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let (mut cols, mut rows) = (20u16, 10u16);
-    let mut t = terminal(cols, rows, 4000 + rng.n(50_000) as usize);
+    // 五分之一没有 scrollback（上限 0），五分之一上限 1500 字节（不到一页，scrollback 只剩最后一页里
+    // 的行）。随机数照样取一次，其余种子的序列不变。
+    let limit = 4000 + rng.n(50_000) as usize;
+    let limit = match seed % 5 {
+        0 => 0,
+        1 => 1500,
+        _ => limit,
+    };
+    let mut t = terminal(cols, rows, limit);
     let mut snap = RenderSnapshot::default();
     let mut view: Vec<Row> = Vec::new();
     let mut log = Vec::new();

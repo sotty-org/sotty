@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use crate::pane_tree::{PaneId, PaneIds, PaneTree};
+use crate::pane_tree::{CloseOutcome, LayoutParams, PaneId, PaneIds, PaneTree, SplitDir};
 use crate::tabs::TabId;
 
 pub struct Panes<P> {
@@ -55,6 +55,46 @@ impl<P> Panes<P> {
 
     pub fn tree(&self, tab: TabId) -> Option<&PaneTree> {
         self.trees.get(&tab)
+    }
+
+    /// 改焦点、放大、挪分隔线用。增删 pane 走 [`split`](Self::split) 和 [`close`](Self::close)，
+    /// 树和 pane 表才对得上。
+    pub fn tree_mut(&mut self, tab: TabId) -> Option<&mut PaneTree> {
+        self.trees.get_mut(&tab)
+    }
+
+    /// 把 tab 的焦点 pane 一分为二，`new` 在 `dir` 那一边并拿到焦点（[`PaneTree::split`]）。
+    /// 放不下时什么都不改，返回 false。成功以后由调用方起好 pane，再 [`insert`](Self::insert)。
+    pub fn split(&mut self, tab: TabId, dir: SplitDir, new: PaneId, p: &LayoutParams) -> bool {
+        let Some(tree) = self.trees.get_mut(&tab) else {
+            return false;
+        };
+        let target = tree.focused();
+        tree.split(target, dir, new, p)
+    }
+
+    /// 放进 [`split`](Self::split) 分出来的 pane。
+    pub fn insert(&mut self, id: PaneId, pane: P) {
+        debug_assert!(self.tab_of(id).is_some(), "{id:?} is not in any tree");
+        self.panes.insert(id, pane);
+    }
+
+    /// 关掉一个 pane（[`PaneTree::close`]）。`Closed` 时把它交回来（drop 时挂断子进程），焦点
+    /// 给了兄弟子树里离它最近的 pane。`Last` 时什么都不动，由调用方关 tab
+    /// （[`remove_tab`](Self::remove_tab)）。
+    pub fn close(&mut self, id: PaneId) -> (CloseOutcome, Option<P>) {
+        let Some(tab) = self.tab_of(id) else {
+            return (CloseOutcome::NotFound, None);
+        };
+        let outcome = self
+            .trees
+            .get_mut(&tab)
+            .map_or(CloseOutcome::NotFound, |tree| tree.close(id));
+        let pane = match outcome {
+            CloseOutcome::Closed(_) => self.panes.remove(&id),
+            CloseOutcome::Last | CloseOutcome::NotFound => None,
+        };
+        (outcome, pane)
     }
 
     /// tab 的焦点 pane 的号。
@@ -169,6 +209,55 @@ mod tests {
         assert_eq!(panes.focused(a), None);
         assert_eq!(panes.remove_tab(a), Vec::<&str>::new(), "already gone");
         assert_eq!(panes.values().collect::<Vec<_>>(), [&"b"]);
+    }
+
+    fn params() -> LayoutParams {
+        LayoutParams {
+            area: kelp_render::ui::Rect::new(0.0, 0.0, 800.0, 600.0),
+            scale: 2.0,
+            divider: 1.0,
+            min: (90.0, 60.0),
+        }
+    }
+
+    #[test]
+    fn split_panes_join_the_tab_and_closing_hands_them_back() {
+        let (a, b) = two_tabs();
+        let mut panes = Panes::default();
+        let (pa, pb) = (panes.alloc(), panes.alloc());
+        panes.add_tab(a, pa, "a");
+        panes.add_tab(b, pb, "b");
+        let pc = panes.alloc();
+        assert!(panes.split(a, SplitDir::Right, pc, &params()));
+        panes.insert(pc, "c");
+        assert_eq!(panes.focused_id(a), Some(pc), "the new pane takes focus");
+        assert_eq!(panes.tab_of(pc), Some(a));
+        assert_eq!(panes.of_tab(a).collect::<Vec<_>>(), [&"a", &"c"]);
+
+        assert_eq!(panes.close(pc), (CloseOutcome::Closed(pa), Some("c")));
+        assert_eq!(panes.get(pc), None);
+        assert_eq!(panes.focused_id(a), Some(pa));
+        // 最后一个 pane 由调用方关 tab，这里不动
+        assert_eq!(panes.close(pa), (CloseOutcome::Last, None));
+        assert_eq!(panes.get(pa), Some(&"a"));
+        assert_eq!(panes.close(pc), (CloseOutcome::NotFound, None));
+        assert_eq!(panes.of_tab(b).collect::<Vec<_>>(), [&"b"]);
+    }
+
+    #[test]
+    fn a_split_without_room_changes_nothing() {
+        let (a, _) = two_tabs();
+        let mut panes = Panes::default();
+        let pa = panes.alloc();
+        panes.add_tab(a, pa, "a");
+        let tight = LayoutParams {
+            min: (500.0, 400.0),
+            ..params()
+        };
+        let pb = panes.alloc();
+        assert!(!panes.split(a, SplitDir::Down, pb, &tight));
+        assert_eq!(panes.tab_of(pb), None);
+        assert_eq!(panes.focused_id(a), Some(pa));
     }
 
     #[test]

@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 
-use super::{PageList, Tracked, page_cap};
+use super::{POOL_MAX, PageList, Tracked, page_cap};
 use crate::graphics::placeholder::PLACEHOLDER;
 use crate::storage::{Cell, Page, Row, RowFlags, Wide};
 
@@ -274,7 +274,8 @@ impl PageList {
         let mut stable = self.pruned;
         let first = self.pruned + hidden as u64;
         let mut skip = hidden;
-        // 逐页取出源页，写完就释放，峰值内存不到两份。
+        // 逐页取出源页，写完就释放；输出在写的过程中就按上限修剪（`prune_written`）。所以峰值是还没
+        // 释放的源页，加上不超过上限几页的输出。
         for src in std::mem::take(&mut self.pages) {
             for row in &src.rows {
                 if skip > 0 {
@@ -327,12 +328,47 @@ impl PageList {
     /// 在末尾追加一个空行，不管活动区是否在最后一页（reflow 写完后由 `gather_active` 收拾）。
     fn append_blank_row(&mut self) {
         if self.pages.back().is_none_or(Page::is_full) {
+            self.prune_written();
             let page = self.alloc_page();
             self.pages.push_back(page);
             self.accounted.push_back(0);
         }
         self.tail_mut().push_blank_row();
         self.total_rows += 1;
+    }
+
+    /// 写的过程中就按字节上限丢掉最老的页，不等写完再 `prune()`：变宽时每个旧行都变成一整行新宽度，
+    /// 写出来的字节可以是上限的几十倍。
+    ///
+    /// 只看"肯定是历史"的页：后面已经写出的行不少于屏幕行数，`gather_active` 和补行都碰不到它。这些页
+    /// 的字节和超过上限时，写完以后的 `prune()` 也一定会丢掉最老的那一页（最后的历史包含这些页，字节
+    /// 只会更多），所以结果和写完再修剪一样。丢掉的页放回池子，给后面的新页用。
+    fn prune_written(&mut self) {
+        let rows = self.rows as usize;
+        loop {
+            let mut after = self.total_rows;
+            let mut bytes = 0;
+            for page in &self.pages {
+                after -= page.rows.len();
+                if after < rows {
+                    break;
+                }
+                bytes += page.bytes();
+                if bytes > self.max_history_bytes {
+                    break;
+                }
+            }
+            if bytes <= self.max_history_bytes {
+                return;
+            }
+            let page = self.pages.pop_front().unwrap();
+            self.accounted.pop_front();
+            self.total_rows -= page.rows.len();
+            self.pruned += page.rows.len() as u64;
+            if self.pool.len() < POOL_MAX {
+                self.pool.push(page);
+            }
+        }
     }
 
     /// 稳定编号从 `top`（活动区顶行）到 `row` 的行（含两端）里有几个续行。`row` 在 `top` 之上时是 0。
