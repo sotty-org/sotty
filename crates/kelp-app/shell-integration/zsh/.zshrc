@@ -128,6 +128,26 @@ __kelp_update_prompt() {
 	fi
 }
 
+# Kelp: the app puts a `kelp` link to its command line tool in $KELP_BIN_DIR (it may be unset).
+# Put that directory in front of PATH once, at the first prompt: by then path_helper in
+# /etc/zprofile and every user file (.zshrc, .zlogin) has set PATH. Shells started from this one
+# inherit PATH and have no hooks, so they do not add it again. The directory and the PATH entries
+# are compared after :a (repeated slashes, . and .. removed; symlinks are not resolved), so an
+# entry the user wrote differently is not added twice. A directory with a colon in it would turn
+# into two PATH entries, so it is left out. The hook runs first among precmd_functions and then
+# removes itself: tools such as direnv record PATH in their own precmd and put that copy back
+# later, so PATH has to have the directory before they see it.
+__kelp_add_bin_dir() {
+	builtin emulate -L zsh
+	add-zsh-hook -d precmd __kelp_add_bin_dir
+	[[ -n ${KELP_BIN_DIR-} && -d $KELP_BIN_DIR ]] || builtin return 0
+	builtin local dir=${KELP_BIN_DIR:a}
+	[[ $dir != *:* ]] || builtin return 0
+	if (( ! ${${path:a}[(Ie)$dir]} )); then
+		path=("$dir" "${path[@]}")
+	fi
+}
+
 __kelp_precmd() {
 	builtin local __kelp_status="$?"
 	if (( __kelp_command_ran )); then
@@ -151,6 +171,8 @@ __kelp_preexec() {
 }
 add-zsh-hook precmd __kelp_precmd
 add-zsh-hook preexec __kelp_preexec
+add-zsh-hook precmd __kelp_add_bin_dir
+precmd_functions=(__kelp_add_bin_dir "${precmd_functions[@]:#__kelp_add_bin_dir}")
 
 # Kelp: VS Code only restores ZDOTDIR here for non-login shells; Kelp also restores it for login
 # shells once ZDOTDIR already points at the user's directory (zsh then skips our .zlogin).

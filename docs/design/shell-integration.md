@@ -14,7 +14,7 @@
 ## 1. 为什么做
 
 - 【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 第 74 行按 `/etc/zshrc_$TERM_PROGRAM` 加载）。Kelp 里默认的 zsh 什么都不发。
-- 【事实】kelp-vt 已经解析 OSC 133 A/B/C/D 和 OSC 7（`terminal/osc.rs`），app 已经在用：`PromptStart` 结束前台 agent 的状态，`CommandStart` 马上探测一次进程（`app.rs` 的 `CoreEvents` 处理）；kelp-vt 在提示符行上按 ^L 时把屏幕推进 scrollback（`ops.rs` 的 `erase_display`）；跳到上一个、下一个提示符（`ViewportScroll::PrevPrompt` / `NextPrompt`）。这些现在都因为没人发 OSC 133 而用不上。
+- 【事实】kelp-vt 已经解析 OSC 133 A/B/C/D/I 和 OSC 7（`terminal/osc.rs`；I 是 kelp-vt 新加的，2f4236d8，在 dev/kelp-vt-prompt-followups 上，还没合进 main；L/N/P 在做），app 已经在用：`PromptStart` 结束前台 agent 的状态，`CommandStart` 马上探测一次进程（`app.rs` 的 `CoreEvents` 处理）；kelp-vt 在提示符行上按 ^L 时把屏幕推进 scrollback（`ops.rs` 的 `erase_display`）；跳到上一个、下一个提示符（`ViewportScroll::PrevPrompt` / `NextPrompt`）。这些现在都因为没人发 OSC 133 而用不上。
 - 新 tab 的目录现在靠第二级（shell 进程的 cwd，`proc_pidinfo`），拿到的是物理路径（`/private/tmp`，不是用户 `cd` 进去的 `/tmp` 或符号链接）。有 OSC 7 以后用 shell 的 `$PWD`。
 - Clear（⌘K）在提示符上时要整屏清掉再让 shell 重画（kelp-f1 已定，照 Ghostty），前提是内核知道光标在提示符上，也就是要有 OSC 133。
 - 【推断】用户报的"放大后提示符停在中间"：kelp-vt 现在改尺寸时不看提示符标记（`git grep PROMPT` 只有 osc、screen、selection、snapshot 用到）。有了 OSC 133，内核才有条件在 reflow 时特殊处理提示符行，但这要 kelp-52 另外做，shell integration 本身不解决它。
@@ -81,6 +81,8 @@
 
 - **precmd**（每次显示提示符之前，排在用户的 hook 之后）：
   1. 先取 `$?`；
+  - 只在第一次：`$KELP_BIN_DIR` 有值、是目录、还不在 `$path` 里时（两边都用 `:a` 规范化后比较：去掉重复的 `/`、`.`、`..`，不解析符号链接，所以 `/var/…` 不会变成 `/private/var/…`），加到 `$path` 最前面。PATH 里原有的空项（等于当前目录）保留。目录名里有 `:` 时不加：放进 PATH 会变成两项。
+  - 这一步是一个单独的 hook，排在 `precmd_functions` 最前面，跑一次就把自己删掉。direnv 这类工具在自己的 precmd 里记下 PATH，离开目录时再放回去；Kelp 的目录要在它们记之前加好，否则会被还原掉（direnv 也把自己的 hook 放在最前面，Kelp 的脚本在用户的 `.zshrc` 之后才注册，所以排在它前面）。名叫 `precmd` 的函数总是先于 `precmd_functions` 运行，管不到。【实测】zsh 5.9 每个 hook 开始时 `$?` 都是上一条命令的状态，前面的 hook 返回什么不影响后面的。这个目录由 app 建（kelp-aa），里面的 `kelp` 软链接指向 app 里的 `kelp-cli`；app 自己不改子进程的 PATH（kelp-f6 定的）。放到第一次 precmd 再加（Otty 也是这样：【事实】kelp-f6 读过 Otty 的 `Contents/Resources/shell-integration/zsh/.zshenv`，Otty 的许可不清楚，所以只借鉴这个设计，没有拷贝它的代码；我（kelp-e2）没有看过。c04ea136 的提交说明写成"没有看过代码"，不准确，以这里为准），是因为到那时 `/etc/zprofile` 的 path_helper、用户的 `.zshrc` 和 `.zlogin` 都已经设完 PATH，不会被它们盖掉。之后的提示符不再加，所以用户自己拿掉以后不会回来；从这个 shell 启动的 shell 继承 PATH，没有 hook，不会再加一次。【限制】关掉 shell integration、用 bash 或 fish 时，`kelp` 不在 PATH 里，只能用 `$KELP_BIN_DIR/kelp`；嵌套的 shell（在 tab 里再敲 `zsh`）和 `exec zsh` 不加载集成，它们读用户的 `.zshrc`，`.zshrc` 里重设 PATH 时就找不到 `kelp` 了；app 退出后目录被删，还活着的 shell 里这个路径会失效（和 `KELP_SOCKET` 一样）。
   2. 上一轮执行过命令（preexec 置过标记）时发 `OSC 133;D;<退出码>`。直接按回车、Ctrl+C 清空输入时不发 D：kelp-vt 不要求成对，发了反而会多一次 `CommandFinished`；
   3. 发 OSC 7：`file://$HOST$PWD`，路径按 RFC 3986 百分号编码（空格、`%`、非 ASCII、控制字符）。kelp-vt 解码后拒绝带控制字符和 bidi 字符的路径；
   4. 标题：OSC 2 设成 `%~`（家目录缩写成 `~`）的展开结果，去掉控制字符；
@@ -142,8 +144,9 @@
    - 只按回车时没有 D。
    - 也可以把输出喂给 kelp-vt，断言 `TermEvent` 的顺序和 `Pane::cwd()`。
 4. **框架**：fixture 的 `.zshrc` 里加一个 precmd，每次重写 `PS1`（模拟 p10k），断言 B 仍然在提示符末尾、A 在开头、不重复；设 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=true` 时 Kelp 不发 133。
-5. **加载阶段不输出**：`.zshrc` 加载完之前 PTY 上没有任何 Kelp 发的字节（p10k instant prompt 的要求）。
-6. **手动验证**（写进 kelp-shell.md §7）：真实 Kelp 里默认 zsh、oh-my-zsh、p10k 各开一个 tab，看标题、⌘T 的目录、^L 后往上翻还能看到之前的输出；`echo $ZDOTDIR` 是空的；`history` 里有之前的记录。
+5. **PATH**：`KELP_BIN_DIR` 指向临时目录，用户的 `.zshrc` 把 PATH 整个重设、`.zlogin` 再往前加一项。断言第一个提示符时它在最前面，第二个提示符不重复，`zsh -c` 子进程里也只有一份，用户拿掉后不回来；非登录 shell 一样；用户已经放进 PATH 时不挪；没设、空值、不存在、是文件时 PATH 不动（`the_kelp_bin_dir_*`）。
+6. **加载阶段不输出**：`.zshrc` 加载完之前 PTY 上没有任何 Kelp 发的字节（p10k instant prompt 的要求）。
+7. **手动验证**（写进 kelp-shell.md §7）：真实 Kelp 里默认 zsh、oh-my-zsh、p10k 各开一个 tab，看标题、⌘T 的目录、^L 后往上翻还能看到之前的输出；`echo $ZDOTDIR` 是空的；`history` 里有之前的记录。
 
 ## 8. 会改变用户看到的什么（给用户确认）
 
@@ -162,7 +165,7 @@
 ## 9. 已知限制和待定
 
 - zkbd 的键盘定义（`/etc/zshrc` 第 25 行）在注入时会到 Kelp 的目录里找，找不到。【推断】用 zkbd 的人很少；修的话要在 `/etc/zshrc` 之前就还原 `ZDOTDIR`，那样 Kelp 就拿不到 `.zshrc` 这个挂 hook 的时机。v1 接受这个限制，写进文档。
-- `exec zsh` 之后这个 tab 没有集成（§5）。
+- `exec zsh` 之后这个 tab 没有集成（§5）。嵌套的 shell 和 `exec zsh` 都读用户自己的 `.zshrc`，如果它重设 PATH，`kelp` 命令就不在 PATH 里了（§4）。
 - **嵌套的 shell 不发序列**：`sudo -s`、在 tab 里再敲 `zsh`、tmux 里的 shell 都没有集成。这期间外层 shell 不会再发 OSC 7 和 133，于是：
   - Duplicate、⌘T 用的还是外层 shell 进嵌套 shell 之前发的目录；
   - 133 停在 C（外层 shell 认为命令还在跑），直到嵌套 shell 退出、外层回到提示符才发 D。在这期间，依赖"光标在提示符上"的功能（^L 推进 scrollback、⌘K 的 ClearedAtPrompt）都不会触发，按没有集成处理。

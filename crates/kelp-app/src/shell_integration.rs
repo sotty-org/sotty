@@ -141,7 +141,7 @@ mod tests {
         };
         let app = root.path().join("Kelp.app/Contents");
         let manifest = root.path().join("crate");
-        let exe = app.join("MacOS/kelp");
+        let exe = app.join("MacOS/Kelp");
         let other_exe = root.path().join("target/debug/kelp");
 
         assert_eq!(find_zsh_dir(Some(&exe), &manifest), None);
@@ -242,6 +242,17 @@ mod tests {
             /// 照 Kelp 的方式注入（`inherited` 是 Kelp 环境里的 ZDOTDIR），跑 `args`，依次输入
             /// `lines`，最后 `exit`。返回 PTY 上的全部输出。
             pub fn run(&self, inherited: Option<&Path>, args: &[&str], lines: &[&str]) -> Vec<u8> {
+                self.run_with(&[], inherited, args, lines)
+            }
+
+            /// 同 [`Home::run`]，另外把 `extra` 放进 zsh 的环境（Kelp 给 pane 设的其他变量）。
+            pub fn run_with(
+                &self,
+                extra: &[(&str, &str)],
+                inherited: Option<&Path>,
+                args: &[&str],
+                lines: &[&str],
+            ) -> Vec<u8> {
                 let dir = super::super::find_zsh_dir(None, Path::new(env!("CARGO_MANIFEST_DIR")));
                 let injected = super::super::env(
                     true,
@@ -262,6 +273,7 @@ mod tests {
                 if let Some(inherited) = inherited {
                     env_args.push(format!("ZDOTDIR={}", inherited.display()));
                 }
+                env_args.extend(extra.iter().map(|(k, v)| format!("{k}={v}")));
                 env_args.extend(injected.iter().map(|(k, v)| format!("{k}={v}")));
                 env_args.push(ZSH.to_owned());
                 env_args.extend(args.iter().map(|a| a.to_string()));
@@ -509,6 +521,185 @@ mod tests {
         assert_eq!(r[3], "", "no Kelp variables at all");
         assert_eq!(r[4], "0");
         assert!(!oscs(&out).iter().any(|s| s.starts_with("133;")));
+    }
+
+    /// `print` 出来的 PATH：`4$((1+1))<tag>|` 让结果行以 `42<tag>|` 开头，和回显的命令行区分开。
+    fn printed_path(out: &[u8], tag: &str) -> Vec<String> {
+        let text = String::from_utf8_lossy(out);
+        let marker = format!("42{tag}|");
+        let line = text
+            .split(['\r', '\n'])
+            .find_map(|l| l.split_once(&marker).map(|(_, rest)| rest.to_owned()))
+            .unwrap_or_else(|| panic!("no {marker} in {text:?}"));
+        line.split(':').map(str::to_owned).collect()
+    }
+
+    fn print_path(tag: &str) -> String {
+        format!("print -r -- \"4$((1+1)){tag}|$PATH\"")
+    }
+
+    /// $KELP_BIN_DIR 在第一个提示符时加到 PATH 最前面：用户的 .zshrc、.zlogin 重设 PATH 也盖不掉，
+    /// 之后的提示符不再加，子 shell 继承 PATH 但不再加一次。
+    #[test]
+    fn the_kelp_bin_dir_goes_first_in_path_once() {
+        let Some(home) = Home::new() else { return };
+        let bin = home.path().join("kelp-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let bin = bin.to_str().unwrap();
+        home.rc_files(
+            ".",
+            &[
+                (".zshrc", "PATH=/usr/bin:/bin:/usr/sbin"),
+                (".zlogin", "path=(/sbin $path)"),
+            ],
+        );
+        let child = format!("/bin/zsh -c '{}'", print_path("C"));
+        let out = home.run_with(
+            &[("KELP_BIN_DIR", bin)],
+            None,
+            LOGIN,
+            &[
+                &print_path("A"),
+                &print_path("B"),
+                &child,
+                "path=(${path:#$KELP_BIN_DIR})",
+                &print_path("D"),
+            ],
+        );
+        let expected = [bin, "/sbin", "/usr/bin", "/bin", "/usr/sbin"];
+        assert_eq!(printed_path(&out, "A"), expected);
+        assert_eq!(printed_path(&out, "B"), expected);
+        assert_eq!(printed_path(&out, "C"), expected);
+        // 用户自己拿掉以后，之后的提示符不再加回来。
+        assert_eq!(printed_path(&out, "D"), expected[1..]);
+        // 非登录 shell 不读 .zlogin，同样在最前面。
+        let out = home.run_with(&[("KELP_BIN_DIR", bin)], None, &["-i"], &[&print_path("A")]);
+        assert_eq!(
+            printed_path(&out, "A"),
+            [bin, "/usr/bin", "/bin", "/usr/sbin"]
+        );
+    }
+
+    /// 用户自己已经把它放进 PATH：不挪也不重复。没设、不是目录：PATH 不动。
+    #[test]
+    fn the_kelp_bin_dir_is_added_only_when_missing_and_present() {
+        let Some(home) = Home::new() else { return };
+        let bin = home.path().join("kelp-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let bin = bin.to_str().unwrap();
+        home.rc_files(".", &[(".zshrc", &format!("PATH=/usr/bin:{bin}:/bin"))]);
+        let run = |extra: &[(&str, &str)]| {
+            printed_path(&home.run_with(extra, None, LOGIN, &[&print_path("A")]), "A")
+        };
+        assert_eq!(run(&[("KELP_BIN_DIR", bin)]), ["/usr/bin", bin, "/bin"]);
+        assert_eq!(run(&[]), ["/usr/bin", bin, "/bin"]);
+        let missing = home.path().join("missing");
+        assert_eq!(
+            run(&[("KELP_BIN_DIR", missing.to_str().unwrap())]),
+            ["/usr/bin", bin, "/bin"]
+        );
+        let file = home.path().join("log");
+        assert_eq!(
+            run(&[("KELP_BIN_DIR", file.to_str().unwrap())]),
+            ["/usr/bin", bin, "/bin"]
+        );
+        assert_eq!(run(&[("KELP_BIN_DIR", "")]), ["/usr/bin", bin, "/bin"]);
+        // 写法不同（多了 //）的同一个目录：按规范化的路径比，已经在 PATH 里就不加。
+        let doubled = bin.replacen("/kelp-bin", "//kelp-bin", 1);
+        assert_eq!(
+            run(&[("KELP_BIN_DIR", &doubled)]),
+            ["/usr/bin", bin, "/bin"]
+        );
+    }
+
+    /// 加进 PATH 的是去掉 // 的路径，不解析符号链接。
+    #[test]
+    fn the_kelp_bin_dir_is_added_without_double_slashes() {
+        let Some(home) = Home::new() else { return };
+        let bin = home.path().join("kelp-bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink(&bin, home.path().join("link")).unwrap();
+        home.rc_files(".", &[(".zshrc", "PATH=/usr/bin:/bin")]);
+        let home_str = home.path().to_str().unwrap();
+        let given = format!("{home_str}//link/");
+        let out = home.run_with(
+            &[("KELP_BIN_DIR", &given)],
+            None,
+            LOGIN,
+            &[&print_path("A")],
+        );
+        assert_eq!(
+            printed_path(&out, "A"),
+            [&format!("{home_str}/link"), "/usr/bin", "/bin"]
+        );
+    }
+
+    /// PATH 里的空项（等于当前目录）原样保留。
+    #[test]
+    fn adding_the_kelp_bin_dir_keeps_empty_path_entries() {
+        let Some(home) = Home::new() else { return };
+        let bin = home.path().join("kelp-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let bin = bin.to_str().unwrap();
+        home.rc_files(".", &[(".zshrc", "PATH=:/usr/bin::/bin")]);
+        let out = home.run_with(&[("KELP_BIN_DIR", bin)], None, LOGIN, &[&print_path("A")]);
+        assert_eq!(printed_path(&out, "A"), [bin, "", "/usr/bin", "", "/bin"]);
+    }
+
+    /// 用户 PATH 里的那一项写法不同（`bin//`、`bin/.`）：规范化以后是同一个目录，不再加。
+    #[test]
+    fn the_kelp_bin_dir_written_differently_in_path_is_not_added() {
+        let Some(home) = Home::new() else { return };
+        let bin = home.path().join("kelp-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let bin = bin.to_str().unwrap();
+        for entry in [format!("{bin}//"), format!("{bin}/.")] {
+            home.rc_files(".", &[(".zshrc", &format!("PATH=/usr/bin:{entry}:/bin"))]);
+            let out = home.run_with(&[("KELP_BIN_DIR", bin)], None, LOGIN, &[&print_path("A")]);
+            assert_eq!(
+                printed_path(&out, "A"),
+                ["/usr/bin", entry.as_str(), "/bin"]
+            );
+        }
+    }
+
+    /// 目录名里有 `:`：放进 PATH 会变成两项，不加。
+    #[test]
+    fn a_kelp_bin_dir_with_a_colon_is_left_out() {
+        let Some(home) = Home::new() else { return };
+        let bin = home.path().join("kelp:bin");
+        std::fs::create_dir(&bin).unwrap();
+        home.rc_files(".", &[(".zshrc", "PATH=/usr/bin:/bin")]);
+        let out = home.run_with(
+            &[("KELP_BIN_DIR", bin.to_str().unwrap())],
+            None,
+            LOGIN,
+            &[&print_path("A")],
+        );
+        assert_eq!(printed_path(&out, "A"), ["/usr/bin", "/bin"]);
+    }
+
+    /// 像 direnv 那样，在自己的 precmd 里记下第一次看到的 PATH、之后放回去：Kelp 的目录要在它
+    /// 记之前就加好，否则第二个提示符起就没了。它把自己放在 precmd_functions 最前面，和 direnv
+    /// 的 hook 一样。
+    #[test]
+    fn a_precmd_that_restores_path_keeps_the_kelp_bin_dir() {
+        let Some(home) = Home::new() else { return };
+        let bin = home.path().join("kelp-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let bin = bin.to_str().unwrap();
+        let restore = r#"PATH=/usr/bin:/bin
+__restore_path() { if [[ -z ${saved_path-} ]]; then saved_path=$PATH; else PATH=$saved_path; fi }
+precmd_functions=(__restore_path ${precmd_functions[@]})"#;
+        home.rc_files(".", &[(".zshrc", restore)]);
+        let out = home.run_with(
+            &[("KELP_BIN_DIR", bin)],
+            None,
+            LOGIN,
+            &[&print_path("A"), &print_path("B")],
+        );
+        assert_eq!(printed_path(&out, "A"), [bin, "/usr/bin", "/bin"]);
+        assert_eq!(printed_path(&out, "B"), [bin, "/usr/bin", "/bin"]);
     }
 
     #[test]
