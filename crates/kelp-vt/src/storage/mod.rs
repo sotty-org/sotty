@@ -9,6 +9,7 @@
 //! 插入/删除行这些操作都在一页之内，只交换行元数据，样式 id 也不用跨页换算。
 
 mod cell;
+mod extra;
 mod fxhash;
 mod page;
 mod pagelist;

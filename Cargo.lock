@@ -1271,6 +1271,7 @@ dependencies = [
  "kelp-core",
  "memchr",
  "miniz_oxide 0.8.9",
+ "simdutf8",
  "vte",
 ]
 
