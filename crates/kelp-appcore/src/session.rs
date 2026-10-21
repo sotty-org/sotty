@@ -2349,10 +2349,13 @@ impl Session {
                     }
                 }
                 // 刚点过侧栏开关、还在双击间隔里：是双击的第二下，开关已经挪走了，什么也不做。
+                // 前端给了连击次数而且是单击（比如点完开关马上拖窗口），照常交给标题栏。winit
+                // 前端不给（None），只能按间隔判断。
                 None if self
                     .sidebar_toggled_at
                     .take()
-                    .is_some_and(|at| at.elapsed() < self.double_click) => {}
+                    .is_some_and(|at| at.elapsed() < self.double_click)
+                    && click_count.is_none_or(|n| n >= 2) => {}
                 None => self.titlebar_press(pos),
             }
             return;
@@ -6238,16 +6241,23 @@ mod tests {
         }
     }
 
-    /// 左键在 `at`（逻辑 pt，测试窗口的 scale 是 1）按下再松开。
+    /// 左键在 `at`（逻辑 pt，测试窗口的 scale 是 1）按下再松开。前端不给连击次数（winit）。
     #[cfg(target_os = "macos")]
     fn click_at(app: &mut Session, at: (f32, f32)) {
+        clicks_at(app, at, None);
+    }
+
+    /// 同 [`click_at`]，前端给了连击次数。
+    #[cfg(target_os = "macos")]
+    fn clicks_at(app: &mut Session, at: (f32, f32), count: Option<u8>) {
         app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
-        app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
-        app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+        app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, count);
+        app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, count);
     }
 
     /// 侧栏开关点了就换位置：双击时第二下落在拖动区上，不能当成双击标题栏（发 TitlebarPress，
     /// 平台层按 clickCount 2 缩放窗口）。展开、折叠两个方向都试；过了双击间隔再点那里，照常拖窗口。
+    /// 前端给了连击次数时只挡第二下：点完开关马上在那里单击（拖窗口）照常交给标题栏。
     #[test]
     #[cfg(target_os = "macos")]
     fn double_clicking_the_sidebar_toggle_does_not_zoom_the_window() {
@@ -6283,11 +6293,113 @@ mod tests {
             assert_eq!(presses(&mut h.app), 0, "collapsed={collapsed}");
             assert_eq!(h.app.sidebar.collapsed, collapsed);
         }
+        // 前端给连击次数：第二下（2）挡掉，单击（1）照常拖窗口。
+        for (count, want) in [(2, 0), (1, 1)] {
+            let at = toggle(&h.app);
+            clicks_at(&mut h.app, at, Some(1));
+            presses(&mut h.app);
+            clicks_at(&mut h.app, at, Some(count));
+            assert_eq!(presses(&mut h.app), want, "count={count}");
+        }
         h.app.set_double_click_interval(Duration::ZERO);
         let at = toggle(&h.app);
         click_at(&mut h.app, at);
         presses(&mut h.app);
         click_at(&mut h.app, at);
         assert_eq!(presses(&mut h.app), 1);
+    }
+
+    /// 分隔条：指针移上去变左右箭头、移开变回来；只按不拖不写状态文件；拖动时指针在哪里都不算
+    /// 悬停；拖到一半失焦就结束，之后移动指针侧栏不再跟着走。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_sidebar_grip_drag_lifecycle() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.toml");
+        app.state_path = Some(path.clone());
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let layout = |app: &Session| {
+            let w = app.window.as_ref().unwrap();
+            tab_layout(w, app.tabs.len(), app.tabs.active_index())
+        };
+        let cursors = |app: &mut Session| {
+            let mut shapes = Vec::new();
+            drain(app, |effect| {
+                if let Effect::Window(_, WindowEffect::SetCursor(shape)) = effect {
+                    shapes.push(shape);
+                }
+            });
+            shapes
+        };
+        let move_to = |app: &mut Session, (x, y): (f32, f32)| {
+            app.pointer_moved(WIN, (f64::from(x), f64::from(y)));
+        };
+        let press = |app: &mut Session, pressed| {
+            app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), pressed, None);
+        };
+        let g = layout(&h.app).grip;
+        assert!(g.w > 0.0);
+        let grip = (g.x + g.w / 2.0, g.y + g.h / 2.0);
+        let grid = (700.0, 300.0);
+
+        cursors(&mut h.app);
+        move_to(&mut h.app, grip);
+        assert_eq!(cursors(&mut h.app), [CursorShape::ColResize]);
+        move_to(&mut h.app, grid);
+        assert_eq!(cursors(&mut h.app), [CursorShape::Default]);
+
+        // 只按不拖：宽度没变，不写文件。
+        let before = h.app.sidebar;
+        move_to(&mut h.app, grip);
+        press(&mut h.app, true);
+        press(&mut h.app, false);
+        assert_eq!(h.app.sidebar, before);
+        assert!(!path.exists());
+
+        // 拖到最窄（夹到 MIN_SIDEBAR）以后指针在侧栏里的 tab 上：不算悬停。
+        let t = layout(&h.app).tabs[0].tab;
+        let over_tab = (140.0, t.y + t.h / 2.0);
+        cursors(&mut h.app);
+        press(&mut h.app, true);
+        move_to(&mut h.app, over_tab);
+        // 用户看到的：拖动中光标一直是左右箭头，不会切回普通箭头或手形。
+        assert!(
+            cursors(&mut h.app)
+                .iter()
+                .all(|shape| *shape == CursorShape::ColResize)
+        );
+        assert_eq!(h.app.sidebar.width, chrome::MIN_SIDEBAR);
+        assert!(!h.app.sidebar.collapsed);
+        assert!(chrome::contains(
+            layout(&h.app).tabs[0].tab,
+            over_tab.0,
+            over_tab.1
+        ));
+        // 还是按下时的分隔条，没换成指针下的 tab。
+        assert_eq!(h.app.window.as_ref().unwrap().tab_hover, Some(Hit::Grip));
+        press(&mut h.app, false);
+        assert_eq!(
+            state_file::load(&path).sidebar_width,
+            Some(chrome::MIN_SIDEBAR)
+        );
+
+        // 拖到一半失焦：拖动结束，之后移动指针侧栏不动。
+        let g = layout(&h.app).grip;
+        move_to(&mut h.app, (g.x + g.w / 2.0, g.y + g.h / 2.0));
+        press(&mut h.app, true);
+        move_to(&mut h.app, (250.0, 300.0));
+        let dragged = h.app.sidebar;
+        h.app.focus_changed(WIN, false);
+        move_to(&mut h.app, (350.0, 300.0));
+        assert_eq!(h.app.sidebar, dragged);
+        // 文件里的宽度取整到 pt。
+        assert_eq!(
+            state_file::load(&path).sidebar_width,
+            Some(dragged.width.round())
+        );
     }
 }

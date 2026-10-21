@@ -242,14 +242,14 @@
   - 光标：指针在分隔条上、或者正在拖时是左右箭头（`CursorShape::ColResize`，kelp-f6 让一起加上 `RowResize` 给以后分屏的横线用），离开后回到链接的手形或默认箭头。
   - 拖动中只管拖：不更新悬停，不查链接，指针离开分隔条也继续拖。松开、或者拖到一半失焦，就停在当时的宽度。
   - 状态文件的路径在 `Session::new` 里定（单元测试里是 None，要用的测试自己给临时目录，不碰真实的 HOME），窗口建好时（`attach_window`）读一次。
-  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。
+  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。前端报了连击次数而且是单击时照常交给标题栏（点完开关马上拖窗口）。【限制】winit 前端不报连击次数，所以 winit 版在这个间隔里仍会吞掉单击；到 4a 标题栏和 tab 栏换成原生视图，Swift 直接拿到 clickCount，这个问题随之解决（kelp-f6 2026-10-21 定，记进 backlog）。
 - **状态文件**（kelp-f6 2026-10-21 定的方案，`state_file.rs`）：
   - 路径是 `$XDG_STATE_HOME/kelp/state.toml`，没设时是 `~/.local/state/kelp/state.toml`；`XDG_STATE_HOME` 不是绝对路径时按规范忽略。macOS 也一样，和配置走 XDG 一致。
   - 内容是第一行说明，加上 `[sidebar]` 下的 `width`（整数 pt）和 `collapsed`。
   - 优先级：配置里的 `sidebar_width` 只是默认值，它确实改了才以配置为准。运行中改的，热重载时比较新旧配置，改了就覆盖状态文件。关着 Kelp 时改的，靠文件里的 `config_width`（写入时配置的宽度，按原值写）判断：启动时配置和它不同，用配置的宽度（kelp-f6 2026-10-21 定）。折叠只存在状态文件里。
   - 拖动松手、切换折叠时各写一次，值没变就不写。目录不存在就建（0700），先写同目录的临时文件（`.state.toml.<pid>.tmp`，0600）再 rename，不 fsync（断电丢了只是回到配置的宽度）。【实测】本机 release 构建、负载 7–8 时写 2000 次：中位数约 0.11 ms，p99 约 0.23 ms，最慢约 0.7 ms，在主线程同步写可以。
   - 读不了、解析不了、值不对，都回退到配置的值，只记 debug 日志，不报配置问题。写失败只记 warn。
-  - 符号链接：临时文件的位置上已经有东西（上次崩溃留下的，或者指向别处的链接）就先删掉，再用 `create_new` 加 O_NOFOLLOW 新建，不顺着链接写到别的文件里；状态文件本身是链接时，rename 换掉的是链接。读用 O_NONBLOCK 打开、看句柄的类型：FIFO 不会挂住启动，也不读。
+  - 符号链接：临时文件的位置上已经有东西（上次崩溃留下的，或者指向别处的链接）就先删掉，再用 `create_new` 加 O_NOFOLLOW 新建，不顺着链接写到别的文件里（`create_new` 挡住删和建之间新放的硬链接和符号链接；O_NOFOLLOW 在有 `create_new` 时是多余的，留着作双保险。这两处只在那段竞争窗口里起作用，测试造不出来，变异检查也就抓不到：去掉 O_NOFOLLOW 是等价变异，去掉 `create_new` 不是）；状态文件本身是链接时，rename 换掉的是链接。读用 O_NONBLOCK 打开、看句柄的类型：FIFO 不会挂住启动，也不读。
 - **过渡用的接口**（第 2 批并掉，免得现在改 app.rs）：
   - `chrome::layout_sidebar(input, collapsed)`：第 2 批把折叠状态并进 `ChromeInput`，这个函数并进 `layout`。现在 app 用的 `layout` 给出的 `Chrome::sidebar` 是 None，画法和命中都和以前一样，只是侧栏头部的 "+" 换成了 28×24 的按钮。
   - `tabbar::SidebarHit`、`sidebar_hit`：app.rs 对 `Hit` 是穷举 match，第 2 批并进 `Hit`。
@@ -852,7 +852,7 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 各条路径在哪里：
 
 - **菜单栏**：`kelp-platform/src/macos/menu.rs`。
-  - 应用菜单的 About、Services、Hide、Hide others、Show all、Quit 由平台生成，Window 菜单的 Minimize、Zoom、Bring all to front 由平台补上。
+  - 应用菜单的 About、Services、Hide、Hide Others、Show All、Quit 由平台生成，Window 菜单的 Minimize、Zoom、Bring All to Front 由平台补上。
   - **只有带 Cmd 的快捷键会装成 key equivalent**。【事实】给 Shift+PageUp 装了 key equivalent 之后，不带 Shift 的 PageUp 也会被菜单吃掉（`tests/macos_menu.rs`）。
   - 启用状态由 target 的 `validateMenuItem:` 按 `When` 问 app；输入框正在编辑时，Cmd+C/V/X/A 交给输入框（§10.6）。
   - 菜单项点击后回调 `(CommandId, is_repeat)`，app 发 `UserEvent::Command`，经 `dispatch_menu` 进 `App::perform`。
@@ -909,14 +909,14 @@ pub enum Place {
 
 - **启用条件是纯函数** `when.holds(&CommandContext)`。`CommandContext` 是 app 每次状态变化时更新的一份小快照：有没有选区、tab 数量、活动 tab 序号、指针下有没有链接、是否在组字。菜单、命令面板、键盘三条路径都读这一份。
 - **菜单项变灰**：kelp-platform 的 `KelpMenuTarget` 加上 `validateMenuItem:`，回调 app 给的 `Fn(CommandId) -> bool`，由 app 用上面那份快照回答。AppKit 在打开菜单和匹配 key equivalent 时都会调它。
-- **随状态变的菜单标题**（kelp-f6 2026-10-21 定）：开关类的命令写出按下去会怎样，不写 "Toggle …"。`commands::menu_item_title(id, state)` 给出当前标题，`None` 就用表里的 `title`：侧栏是 "Hide Sidebar" / "Show Sidebar"（`CommandState::sidebar_shown`），全屏是 "Enter Full Screen" / "Exit Full Screen"（`CommandState::is_full_screen`，按前端推来的标题栏几何）。`validateMenuItem:` 问完启用状态顺便问标题，变了就 `setTitle:`，不重建菜单。这两个标题已经是 title-style，表里的 `title` 还是 sentence case，等测试改完一起换。
+- **随状态变的菜单标题**（kelp-f6 2026-10-21 定）：开关类的命令写出按下去会怎样，不写 "Toggle …"。`commands::menu_item_title(id, state)` 给出当前标题，`None` 就用表里的 `title`：侧栏是 "Hide Sidebar" / "Show Sidebar"（`CommandState::sidebar_shown`），全屏是 "Enter Full Screen" / "Exit Full Screen"（`CommandState::is_full_screen`，按前端推来的标题栏几何）。`validateMenuItem:` 问完启用状态顺便问标题，变了就 `setTitle:`，不重建菜单。这些标题和表里的 `title` 一样是 title-style，`titles_are_title_style` 一起检查。
 - **右键菜单**：kelp-platform 新增 `popup_context_menu(ns_view, &[MenuItemSpec], at)`，复用 `MenuItemSpec` 和 `MenuTarget`，内容由 `places` 生成。Services 子菜单由系统补上（`ui-approaches.md` §3 第 2 点）。
 - **命令面板**：只读这张表（标题、id、当前快捷键、`when`），第一版不做 UI。
 - **哪些命令不进表**：
   - 退出后按任意键关 tab（`closes_exited_tab`），它是 pane 的状态，不是命令；
   - 鼠标操作，比如点 tab、拖窗口。
-- 第一批要补进表的：字号加减（Cmd+=、Cmd+-、Cmd+0，需要 kelp-31 的 `set_font_size` 或同类接口）、Select All、Toggle Full Screen、Open config。其他项等功能本身做出来再加。
-  - 已做：字号加减；Toggle Full Screen（View 菜单，⌃⌘F，走 winit 的 `set_fullscreen(Borderless)`，在 macOS 上就是 `toggleFullScreen:`）；Open config 做成应用菜单的 Settings…（⌘,）：用 `open -t` 在默认文本编辑器里打开配置文件，文件不存在时先用 `create_new` 写一份全部注释掉的模板（`config::template()`，由键表和 `Config::default()` 生成，测试保证两边对得上）。Select All 等 kelp-aa 的接口。
+- 第一批要补进表的：字号加减（Cmd+=、Cmd+-、Cmd+0，需要 kelp-31 的 `set_font_size` 或同类接口）、Select All、全屏、Open config。其他项等功能本身做出来再加。
+  - 已做：字号加减；全屏（View 菜单的 Enter/Exit Full Screen，⌃⌘F，走 winit 的 `set_fullscreen(Borderless)`，在 macOS 上就是 `toggleFullScreen:`）；Open config 做成应用菜单的 Settings…（⌘,）：用 `open -t` 在默认文本编辑器里打开配置文件，文件不存在时先用 `create_new` 写一份全部注释掉的模板（`config::template()`，由键表和 `Config::default()` 生成，测试保证两边对得上）。Select All 等 kelp-aa 的接口。
 
 ### 10.3 快捷键分发顺序
 
