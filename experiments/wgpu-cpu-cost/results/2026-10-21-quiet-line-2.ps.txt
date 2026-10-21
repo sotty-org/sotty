@@ -1,0 +1,6 @@
+ %CPU   PID COMM
+ 69.5 51629 /System/Library/PrivateFrameworks/WorkflowKit.framework/XPCServices/BackgroundShortcutRu
+ 24.5   411 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+ 23.9 32549 /System/Library/PrivateFrameworks/VoiceShortcuts.framework/Versions/A/Support/siriaction
+ 15.1   967 /Library/Input Methods/DoubaoIme.app/Contents/MacOS/DoubaoIme
+ 13.9 69632 /Applications/ego lite.app/Contents/MacOS/ego lite

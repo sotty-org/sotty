@@ -54,26 +54,34 @@
   - 场景是 400×120 格、4800×2880 像素；
   - 把每个样本按调用栈归到 kelp-render、wgpu、wgpu-core、wgpu-hal、Metal 驱动之一；
   - 不开窗口。
-- 条件：负载约 10，接交流电，有噪声，要在安静窗口复测。
+- 两次测量：
+  - 上午：负载约 10，接电源，每个场景 1 遍（`results/2026-10-21-{line,full}.*`）；
+  - 安静窗口（15:32）：负载约 2，接电源，每个场景 3 遍取中位数（`results/2026-10-21-quiet-*`，每遍开跑前的 `ps` 也存了）。安静窗口里其他会话都停了，但用户在用机器：WindowServer 一直占 11–42%，浏览器约 30%。
 
-【实测】每帧的 CPU 时间（µs/帧）：
+【实测】每帧的 CPU 时间（µs/帧）。安静窗口一列是 3 遍的中位数，括号里是 3 遍各自的值：
 
-| 场景 | kelp-render 自己的 CPU | wgpu（前端、core、hal 合计） | Metal 驱动（AGX/Metal/IOGPU） | GPU 等待（bench 里的 poll） |
-|---|---|---|---|---|
-| `line`（每帧改一行，接近打字） | 约 20 | 约 60（不算 poll 约 45） | 约 95 | 1338 µs（gpu_wait_p50） |
-| `full`（每帧整屏重建） | 约 750（几乎全在 `PaneView::build_row`，即建实例） | 约 90（不算 poll 约 65） | 约 115 | 1440 µs |
+| 场景 | 测量 | kelp-render 自己的 CPU | wgpu（前端、core、hal 合计） | Metal 驱动（AGX/Metal/IOGPU） | GPU 等待（gpu_wait_p50） |
+|---|---|---|---|---|---|
+| `line`（每帧改一行，接近打字） | 上午 | 约 20 | 约 60（不算 poll 约 45） | 约 95 | 1338 µs |
+| | 安静窗口 | 11（8、11、13） | 18（18、18、23）；不算 poll 13（10、13、14） | 29（29、21、31） | 1183–1205 µs |
+| `full`（每帧整屏重建） | 上午 | 约 750（几乎全在 `PaneView::build_row`，即建实例） | 约 90（不算 poll 约 65） | 约 115 | 1440 µs |
+| | 安静窗口 | 357（343、357、360） | 26（12、26、31） | 22（20、22、38） | 1230–1257 µs |
+
+- 安静窗口里 `full` 的第 3 遍明显受了干扰：开跑时 WindowServer 占 42%，这一遍只画了 1279 帧（另两遍 1762、1660），帧 p99 7.9 ms（另两遍约 5.8 ms），Metal 那一项 38 µs 也偏高。中位数不受它影响。
+- 两次差得多：安静窗口里每一项都只有上午的 1/4 到 1/2。【推断】主要是负载造成的，负载高时同样的工作要花更多 CPU 时间（频率、缓存、抢核）。依据是两次的渲染代码基本相同：上午的二进制是在基于 main 9a450ce4 的 swift-eval worktree 里编的，它已经包含两个 build 优化（6f072cd0、a9805314）；这次是 04183a20，渲染路径和 9a450ce4 一样。
+- 下面的推断都按上午的数字写，结论不变；按安静窗口的数字，wgpu 那部分更小。
 
 - **wgpu 每帧花在哪**【实测】：`present`（编码加提交）约 40–55 µs，其余在 `pane` 和 `begin_frame` 里，各几 µs。
 - **build+upload 的口径**【事实】：此前报的"5K 场景 build+upload 0.34 ms"属于上表 kelp-render 那一列（`full` 场景），wgpu 只占其中几 µs。
 - **frame p50 的构成**【推断】：此前报的 frame p50 1.8 ms，主要是 GPU 时间（gpu_wait 1.2–1.4 ms），不是 wgpu 在 CPU 上的开销。
-- **直接用 Metal 能省多少**【推断】：大约就是 wgpu 那一列，也就是每帧 45–90 µs。Metal 驱动那一列换成直接用 Metal 也还在，命令少了可能略降。
+- **直接用 Metal 能省多少**【推断】：大约就是 wgpu 那一列，也就是每帧 45–90 µs（安静窗口里 13–26 µs）。Metal 驱动那一列换成直接用 Metal 也还在，命令少了可能略降。
   - 在 120 Hz 一帧 8.3 ms 里，这部分不到 1%。
   - 在打字回显延迟里约 0.05–0.09 ms。端到端约 2 ms，外加一次 vsync 和一次合成，这点差别用户感觉不到。
-- **GPU 侧**【待验证】：
-  - 着色器同样的工作量，wgpu 和直接用 Metal 的 GPU 时间应该一样。
-  - 但 naga 把 WGSL 翻成 MSL 时，默认会给 storage buffer 的访问加越界检查（`grid/shader.wgsl:14` 的 `row_y`）。
-  - wgpu 30 有 `Device::create_shader_module_trusted`，可以关掉这些检查（【事实】`wgpu-30.0.1/src/api/device.rs:181`）。
-  - 改动小，GPU 时间用离屏 render-bench 就能 A/B，排进安静窗口。
+- **GPU 侧**：
+  - 着色器同样的工作量，wgpu 和直接用 Metal 的 GPU 时间应该一样【推断】。
+  - naga 把 WGSL 翻成 MSL 时会加越界检查，wgpu 30 有 `Device::create_shader_module_trusted` 可以关掉（【事实】`wgpu-30.0.1/src/api/device.rs:181`）。
+  - 【事实】对比生成的 MSL：检查只出现在 grid 和 ui 着色器的纹理读（`atlas.read` 多了 `min` 和尺寸查询）和 `row_y` 的一次下标；image 着色器完全一样。
+  - 【实测】安静窗口 A/B（14:53，接电源，负载 2.7–4.8）：grid 和 ui 改用 unchecked，和原版按 ABBA 交替 8 轮，400×120、4800×2880。同一轮配对差的中位数：`line` 的 gpu_wait p50 +0.004 ms（1.191 → 1.195），`full` 的 gpu_wait p50 +0.004 ms（1.223 → 1.227）、frame p50 +0.007 ms。关掉检查没有可测的收益，差值在 0.5% 以内。
 
 **present 路径在 wgpu 下能控制到什么程度**：
 
@@ -109,7 +117,7 @@
 
 1. display link（§1.2）；
 2. 用 `as_hal` 拿到 drawable，记录上屏时刻，用于延迟测量；
-3. 关掉着色器越界检查，待量。
+3. 关掉着色器越界检查：【实测】没有可测收益（见上面的 GPU 侧），建议不做，待 orchestrator 确认。
 
 满足下面任一条件时，再评估把 macOS 后端换成直接用 Metal：
 

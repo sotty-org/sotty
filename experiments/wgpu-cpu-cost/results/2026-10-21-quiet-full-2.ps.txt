@@ -1,0 +1,6 @@
+ %CPU   PID COMM
+ 16.8   411 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+ 16.7 69632 /Applications/ego lite.app/Contents/MacOS/ego lite
+ 11.5 69726 /Applications/ego lite.app/Contents/Frameworks/ego Framework.framework/Versions/0.6.0.16
+  9.0   967 /Library/Input Methods/DoubaoIme.app/Contents/MacOS/DoubaoIme
+  8.5   710 /Applications/WeChat.app/Contents/MacOS/WeChat

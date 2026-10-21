@@ -1,0 +1,6 @@
+ %CPU   PID COMM
+ 18.6 69632 /Applications/ego lite.app/Contents/MacOS/ego lite
+ 11.3 69726 /Applications/ego lite.app/Contents/Frameworks/ego Framework.framework/Versions/0.6.0.16
+ 11.0   411 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  9.9  3744 claude
+  9.8   710 /Applications/WeChat.app/Contents/MacOS/WeChat
