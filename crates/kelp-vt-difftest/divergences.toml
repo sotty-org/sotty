@@ -46,7 +46,7 @@ sequence = '> 中文输入框（正好 12 列，光标在行尾）后把 20 列�
 ghostty = "把这一行标成软换行，在下面补一个空的续行，光标移到续行的第 0 列，pending wrap = false"
 alacritty = "光标停在第 11 列，pending wrap = true，不补续行"
 kelp = "ghostty"
-reason = "跟主参照。reflow 慢路径照 libghostty 的 reflowRow / cursorForward 写，pending wrap 的 7 种情况（RESIZE_CASES 的 r14a–r14g，活动光标和保存的光标）都和 libghostty 一致。这一处会让之后所有行错开一行（Ink 式重绘按相对行数擦除），对 Claude Code 的实际影响还没用 resize 的录制会话确认"
+reason = "跟主参照。reflow 慢路径照 libghostty 的 reflowRow / cursorForward 写，pending wrap 的 7 种情况（RESIZE_CASES 的 r14a–r14g，活动光标和保存的光标）都和 libghostty 一致。这一处会让之后所有行错开一行（Ink 式重绘按相对行数擦除）。三份带 resize 的录制会话回放（claude-2 有 21 次 resize，codex-1 3 次，codex-2 15 次）kelp 和 libghostty 逐检查点一致；错开一行在两边是一样的，Claude Code 重绘后画面对不对没有单独看"
 status = "decided"
 found_by = "replay.rs replay_alacritty_vs_ghostty（合成录制，事件 2）"
 

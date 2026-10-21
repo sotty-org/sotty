@@ -157,7 +157,28 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 - 只对主屏、并且 DECAWM 开着时 reflow；alt screen 和 DECAWM 关时只截断（【事实】libghostty 相同，T:4142、4157）。
 - 行数变化的规则已经实现，和 libghostty 一致（divergences.toml 的 `shrink-rows-text-below-cursor`、`grow-rows-pull-history`）。
-- 改列数的 reflow 已经实现，视口和选区跟着内容走是方案文档的第 6 步。
+- 改列数的 reflow 已经实现（方案文档第 1–6 步）：整个 PageList 按逻辑行重排，光标、保存的光标、图片锚点、视口 pin、选区两端作为跟踪点一起换算。规则照 libghostty，差分测试比较屏幕、光标、每行的提示符和续行标记、scrollback 的每一格、视口顶行和选区两端。
+- resize 顺带改的状态，和 libghostty 一样：
+  - 结束同步输出；
+  - 列数变了时 tab stop 重置成每 8 列一个；
+  - 滚动区重置为全屏；
+  - 光标在提示符或输入区里时，清掉提示符交给 shell 重画（OSC 133;A 的 `redraw=`）。
+- 用户看得到的变化：
+  - 拖窗口时选区不再消失；
+  - 回看历史时拖窗口，看的位置不跳回底部；
+  - 切屏时清掉切进去的那个屏的选区。
+- 和 libghostty 有意不同的地方（都在 divergences.toml）：
+  - `block-selection-cleared-on-cols`：矩形选区在列数变了时清掉；
+  - `reflow-prune-bytes-immediately`：reflow 之后马上按字节上限修剪；
+  - `resize-noreflow-grow-clears-wrap`：不 reflow 的屏变宽时去掉软换行标记；
+  - `no-scrollback-ed2-prompt-rows`：没有 scrollback 时 ED 2 推出去的行不留到下一次 resize；
+  - `prompt-redraw-default-on`：缺省清提示符，和 Ghostty app 一样，C API 缺省不清。
+- 性能：5K、10 MiB scrollback 写满时单个 tab 一次 resize 的实测数字和 2 ms 目标的对比，见方案文档 §6.2.1。
+- 已知差异和没覆盖到的，见 §9 第 11 项。
+- §6.3 的现状：
+  - 【事实】专项语料里列的情形，由 `RESIZE_CASES` 里的 R 用例（R-26 没写）和 `reflow.rs` 的随机差分覆盖；
+  - 【事实】性质测试（proptest）、完整性检查、Ghostty 10-04 和 10-13 两个回归用例都没有写。随机差分逐格比 libghostty，覆盖了性质 1、3、4 想查的东西，但不是同一种检查；
+  - M3 退出前要不要补，由 orchestrator 定。
 - 尺寸夹在 2×1 到 2048×1024 之间（`clamp_size`）。最少 2 列是有意的：宽字符要占两格，1 列放不下。【事实】libghostty 允许 1 列，在 1 列里写宽字符时只写一个空的窄格并折行，宽字符本身丢掉（2026-10-21 用 difftest 试过 `a中b`）。实际的窗口不会窄到 1 列，所以不跟。
 
 ### 3.7 宽字符和 grapheme
@@ -560,8 +581,9 @@ cargo-fuzz（libFuzzer）的目标：
 | 6 | `RenderCell` 的 24 B 布局和 grapheme 编码 | 需要和 kelp-render（kelp-31）对齐 | 接口 crate 定稿时 |
 | 7 | `KeyEvent` 的字段（物理键、释放事件、IME） | 需要和 kelp-app（kelp-aa）对齐 | 接口 crate 定稿时 |
 | 8 | 往 experiments/vt-bench 里加 kelp-vt 引擎 | 要改 experiments/，需要 orchestrator 同意 | M0 |
-| 9 | 【已知问题，排在 reflow 之后】大屏幕上 scrollback 只用了大约一半的字节预算 | 【事实】400×120、10 MiB 时只留下 1738–1790 行，libghostty 同样的上限留下 2745–2791 行（`resize_bench`，2026-10-21）。原因：`page_cap(400,120)` = 248 行一页（794 KB），活动区必须整个在最后一页里，换页时活动区的 120 行搬走，旧页只剩 128 行却按整页计费，有效率约 52%；120×40 是 500 行一页，有效率 92%。要求：5K 下 10 MiB 至少装下约 2700 行，resize 和写入不退步。候选：(a) 旧页离开末尾时缩到实际行数；(d) 页容量按 rows 的倍数取，例如 max(60000/cols, rows×6)，要算清每页内存和拷贝开销；(b) 只改计费口径（不倾向）。先出小方案比较再动手，详见 `kelp-vt-reflow.md` §6.2 | reflow 第 7 步之后 |
+| 9 | 【已知问题，排在 reflow 之后】大屏幕上 scrollback 只用了大约一半的字节预算 | 【事实】400×120、10 MiB 时只留下 1738–1790 行，libghostty 同样的上限留下 2745–2791 行（`resize_bench`，2026-10-21）。原因：`page_cap(400,120)` = 248 行一页（794 KB），活动区必须整个在最后一页里，换页时活动区的 120 行搬走，旧页只剩 128 行却按整页计费，有效率约 52%；120×40 是 500 行一页，有效率 92%。要求：5K 下 10 MiB 至少装下约 2700 行，resize 和写入不退步。候选：(a) 旧页离开末尾时缩到实际行数；(d) 页容量按 rows 的倍数取，例如 max(60000/cols, rows×6)，要算清每页内存和拷贝开销；(b) 只改计费口径（不倾向）。先出小方案比较再动手，详见 `kelp-vt-reflow.md` §6.2 | reflow 第 7 步已完成，下一项就做这个 |
 | 10 | 【已知问题】kitty 图片在局部滚动区（DECSTBM）里不跟着内容调整 | 【事实】libghostty 在有边距的 index、SU/SD 前后调用 `scrollMarginsBegin` 调整摆放（Terminal.zig kittyScrollMarginsBegin）；kelp 的摆放按行的稳定编号记，局部滚动区原地转动时不动，从第 1 行开始、推进 scrollback 时，锚在滚动区下面的图片会显示到上面一行。【事实】复查员在 1ff0ed5d 上实测：滚动区下面状态栏那一行上的 kitty 摆放，LF 一次以后显示到了上面一行 | 和 reflow 的 R-26（kitty placeholder 跟着折行）一起排 |
+| 11 | reflow 的已知差异和没覆盖到的（方案文档 §4.4、§4.5、§5） | 【事实】已知差异：libghostty 修剪掉视口 pin 所在的页时，可能把视口改成 `.top`，kelp 保持 `Pin`。【推断】只在很极端的 resize 序列里才看得出来。kelp 的 LF 区域滚动挪视口 pin 时，libghostty 的"页里第一行"按整个屏幕的第一行算，是近似。【推断】按词选的选区被 reflow 折到两行时，kelp 只在本行内扩展，比 libghostty 短，差分没比扩展以后的边界。【事实】R-26（kitty placeholder 跟着折行）没写，差分框架里没有 kitty 图片的比较 | M3 收尾时一起看 |
 
 ---
 
