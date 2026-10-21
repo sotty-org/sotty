@@ -6673,8 +6673,14 @@ mod tests {
         let mut h = offscreen(session(&clip, Arc::new(NoWake)));
         let idle = open_fake_tab(&mut h.app, "exec sleep 30", None);
         let busy = split_fake(&mut h.app, idle.tab, "set -m; sleep 30; true");
+        // 等名字，不只等 is_running：fork 之后、exec 之前，前台组已经换了，组长还是 shell（实测报过 "bash"）。
         wait_until("sleep holds the foreground", || {
-            h.app.panes.get(busy.pane).is_some_and(Pane::is_running)
+            h.app
+                .panes
+                .get(busy.pane)
+                .and_then(Pane::running_process)
+                .as_deref()
+                == Some("sleep")
         });
         drain(&mut h.app, |_| {});
         h.app.perform(Action::Close);
