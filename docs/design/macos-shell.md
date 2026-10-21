@@ -443,9 +443,9 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
   - 【事实】wgpu 30 有两个入口：
     - `SurfaceTargetUnsafe::CoreAnimationLayer(ptr)` 直接用调用方给的 CAMetalLayer（wgpu-hal `metal/surface.rs:46-49`）；
     - `RawHandle(AppKitWindowHandle{ns_view})`：如果 view 的根 layer 是 CAMetalLayer 就直接用它，否则插一个子 layer，并用 KVO 跟踪父 layer 的 bounds 和 `contentsScale`（raw-window-metal `lib.rs:344-427`）。
-  - 第 1 阶段传 NSView。这和现在 winit 下的路径相同（子 layer 加 KVO），`gpu/layer.rs` 不用改。
+  - 第 1 阶段传 NSView，并且 TerminalView 用默认的 layer-backed NSView：不重写 `makeBackingLayer`，也不自己设 `layer`。这和现在 winit 下的路径相同（子 layer 加 KVO），`gpu/layer.rs` 不用改。
   - 第 1 阶段之后，Swift 的 view 在 `makeBackingLayer` 里返回 CAMetalLayer，改传 layer 指针。届时 `contentsScale` 由 Swift 在 `viewDidChangeBackingProperties` 里设置；这一步和 display link 一起做（§6 验证 1）。
-  - 【事实】`Renderer` 已经有接受 `SurfaceTargetUnsafe` 的构造函数 `Renderer::new_unsafe`（kelp-render 04183a20），`tests/surface_layer.rs` 覆盖了传 CAMetalLayer 这条路。
+  - 【事实】`Renderer` 已经有接受 `SurfaceTargetUnsafe` 的构造函数 `Renderer::new_unsafe`（kelp-render 04183a20），`tests/surface_layer.rs` 覆盖了传 CAMetalLayer 这条路；传 NSView 那条路由 `tests/surface_view.rs` 覆盖（54d93a0b，复查中）。
 - **不照搬 Ghostty 的渲染线程模型**：每个 surface 一个渲染线程、IOSurface 跨线程交换、`draw_mutex`，这些都是为渲染离开主线程服务的。Kelp 在主线程渲染，用不上。
 
 ### 3.6 Rust 到 Swift：host 回调和效果
@@ -619,7 +619,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 | 阶段 | 内容 | 验收 | 负责人建议 | 工作量 |
 |---|---|---|---|---|
 | **0 把核心从 winit 拆出来** | 按下面的 7 步顺序做 | 行为不变，只有 confirm 从模态框变成 sheet 是预期变化（用户手动走一遍 §5.1 的清单）；全部测试通过；依赖检查：`kelp-appcore` 的依赖图里没有 winit 和 objc2-app-kit（写成测试）；clippy 干净 | kelp-99（app），kelp-e2 配合 kelp-platform 调用点 | 2–3 周 |
-| **1 Swift 外壳最小可用** | `kelp-ffi`（句柄、tick、wakeup、frame、resize、scale、focus、occlusion、ASCII 按键、鼠标、滚动、效果派发）；`include/kelp.h`；`macos/` 工程（AppDelegate、一个窗口、TerminalView 传 NSView 给 wgpu）；`scripts/macos-dev.sh`；选择入口靠脚本，cargo 默认仍是 winit | 一个窗口一个 tab 能打字、滚动、选区复制、改尺寸、切换 Retina 和外接屏、退出；`kelp_abi_version` 校验；Swift 单元测试在进程内合成 NSEvent 走通按键和 resize | kelp-e2（Swift 和工程），kelp-99（kelp-ffi），kelp-b1（Renderer 接 `SurfaceTargetUnsafe` 已完成；resize 时同步画帧） | 2 周 |
+| **1 Swift 外壳最小可用** | `kelp-ffi`（句柄、tick、wakeup、frame、resize、scale、focus、occlusion、ASCII 按键、鼠标、滚动、效果派发）；`include/kelp.h`；`macos/` 工程（AppDelegate、一个窗口、TerminalView 用默认的 layer-backed NSView，传 NSView 给 wgpu，§3.5）；`scripts/macos-dev.sh`；选择入口靠脚本，cargo 默认仍是 winit | 一个窗口一个 tab 能打字、滚动、选区复制、改尺寸、切换 Retina 和外接屏、退出；`kelp_abi_version` 校验；Swift 单元测试在进程内合成 NSEvent 走通按键和 resize；§6 第 1 项剩下的手动部分并进这里：用户运行 Swift 版，窗口正常显示、改尺寸不拉伸不抖、在 Retina 和外接屏之间拖动后字不糊 | kelp-e2（Swift 和工程），kelp-99（kelp-ffi），kelp-b1（Renderer 接 `SurfaceTargetUnsafe` 已完成；resize 时同步画帧） | 2 周 |
 | 1b display link（可以和 2、3 并行） | `NSView.displayLink` 驱动 `kelp_window_frame`；按需启停；view 改成 CAMetalLayer backing layer | 安静窗口测量：持续输出时打字的 handler 到 present 的时间、帧节拍、空闲时 0 帧；用户手动看 ProMotion | 我 | 1 周 |
 | **2 输入法** | 完整的 NSTextInputClient（preedit、commit、`firstRect`、`selectedRange`、`attributedSubstring`）；keyDown 流程和 Ghostty 记下的坑；`performKeyEquivalent` 配合 `key_is_binding`；左右 Option；dead key；带上 ime-fix 的经验（见下） | 进程内测试：kelp-platform `macos_ime` 的 7 个场景改写成 Swift 进程内测试，另加控制字符；用户手动：拼音（含标点和鼠标点候选词）、日文、韩文、字符检视器、听写、dead key（`app-shell-architecture.md` §1.4 的清单） | kelp-e2，kelp-99 配合 | 1–1.5 周 |
 | **3 菜单、提示框、Dock、退出** | 按 `kelp_app_menu_spec` 建 NSMenu，加 validate；右键菜单；sheet 形式的确认、提示、改名；Dock 角标和跳动；`applicationShouldTerminate`；tooltip、光标形状；Services 和最低限度的无障碍；剪贴板改用 NSPasteboard；拖放 | §5.1 清单里第 3 阶段的各项全部可用；进程内测试覆盖菜单快捷键匹配（照 `tests/macos_menu.rs`） | kelp-e2 | 1.5–2 周 |
@@ -689,7 +689,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 
 | # | 验证 | 方法 | 什么时候做 |
 |---|---|---|---|
-| 1 | wgpu 在 Swift 给的 view 或 layer 上建 surface | 【实测，已完成一半】kelp-render 04183a20 加了 `Renderer::new_unsafe`；`tests/surface_layer.rs` 用一个不挂在窗口上的 CAMetalLayer 验证了 configure（尺寸、device、gravity、sRGB、drawable 数）、resize 后保持、并且真的 present 出帧。原因：wgpu 只在 layer 挂在窗口上时检查遮挡（wgpu-hal `metal/surface.rs:347-381`），被遮挡的隐藏窗口会返回 `Occluded`，单独的 layer 不会。剩下的一半：传 NSView（子 layer 加 KVO 那条路）和真实窗口里的上屏，交给用户手动跑一次 | 第 1 阶段开工前 |
+| 1 | wgpu 在 Swift 给的 view 或 layer 上建 surface | 【实测，已完成一半】kelp-render 04183a20 加了 `Renderer::new_unsafe`；`tests/surface_layer.rs` 用一个不挂在窗口上的 CAMetalLayer 验证了 configure（尺寸、device、gravity、sRGB、drawable 数）、resize 后保持、并且真的 present 出帧。原因：wgpu 只在 layer 挂在窗口上时检查遮挡（wgpu-hal `metal/surface.rs:347-381`），被遮挡的隐藏窗口会返回 `Occluded`，单独的 layer 不会。传 NSView（子 layer 加 KVO）那条路：`tests/surface_view.rs`（54d93a0b，复查中）用不在任何窗口里的 NSView 验证了子 layer 跟上 view 的尺寸和 scale，并且真的 present。【事实】现在的 winit 版走的也是这条路（winit 的 NSView 交给 raw-window-metal 的 `from_ns_view`），用户每天都在用。剩下的"Swift 窗口里上屏"不单独找用户跑，并进第 1 阶段的验收（§5） | 第 1 阶段开工前 |
 | 2 | display link 驱动 wgpu present 的帧时序 | 用 `NSView.displayLink` 驱动；记录 `target_ts`、handler 到 present 返回的时间；用 `as_hal` 在 drawable 上挂 `addPresentedHandler`（【待验证】能不能拿到）。需要可见窗口，交给用户手动跑，或者放进安静窗口 | 1b |
 | 3 | 嵌套 run loop 里的重入 | 进程内测试：在效果回调里同步调回 `kelp_*`；在 `validateMenuItem` 里查询；sheet 和菜单跟踪期间来 wakeup | 第 1 阶段，随 ffi 一起写 |
 | 4 | 头文件和 Rust 签名不同步 | §3.8 的布局断言和枚举比对 | 第 1 阶段 |
