@@ -1,8 +1,9 @@
 //! 分屏 chrome 走真实的离屏渲染（`docs/design/splits.md` §3）：2x2 分屏，左上是焦点 pane。
-//! 失焦变暗只让没有焦点的 pane 朝背景色褪，焦点 pane 不变；分隔线画在 pane 之间的缝里。
+//! 失焦变暗只让没有焦点的 pane 朝黑色变暗，焦点 pane 不变；分隔线画在 pane 之间的缝里。
 //!
 //! 对比图：`KELP_SPLIT_PREVIEW=<目录> cargo test -p kelp-appcore --test split_chrome -- --ignored`
-//! 写出深浅两套主题、五档 `unfocused_split_opacity` 的图，给用户按实际效果选默认值。
+//! 写出深浅两套主题、五档 `unfocused_split_opacity` 的图（黑色叠加），另外几个背景不是纯黑的深色
+//! 主题在 0.7 时黑色叠加和背景色叠加各一张，对比深色主题会不会变难看。
 #![cfg(target_os = "macos")]
 
 use std::path::Path;
@@ -14,7 +15,7 @@ use kelp_appcore::split_chrome;
 use kelp_core::{
     ClipboardPolicy, GridSize, Identity, RenderSnapshot, Rgb, TermConfig, TerminalCore,
 };
-use kelp_render::theme::Theme;
+use kelp_render::theme::{Theme, ThemeOverrides, builtin_themes};
 use kelp_render::ui::{Rect, UiList};
 use kelp_render::{
     FontConfig, FrameOutcome, GlyphConfig, GpuContext, PaneView, RenderConfig, Renderer,
@@ -44,7 +45,8 @@ impl Image {
         self.px[i..i + 4].try_into().unwrap()
     }
 
-    /// 矩形（逻辑像素，四边各往里缩 `inset` 个物理像素）里每个像素和 `bg` 的差加起来
+    /// 矩形（逻辑像素，四边各往里缩 `inset` 个物理像素）里每个像素和 `bg` 的差加起来。
+    /// `bg` 是黑色时就是 RGB 的总和
     fn ink(&self, r: Rect, inset: usize, bg: Rgb) -> u64 {
         let (x0, y0) = (
             (r.x * SCALE) as usize + inset,
@@ -80,8 +82,8 @@ struct Scene {
     bgs: Vec<Rgb>,
 }
 
-/// `dim` 给出变暗层的颜色；None 时用 pane 自己的背景色（实际的做法）
-fn render(theme: &Theme, opacity: f32, dim: Option<Rgb>) -> Scene {
+/// `fill` 是变暗层的颜色（`unfocused_split_fill`）
+fn render(theme: &Theme, opacity: f32, fill: Rgb) -> Scene {
     let cfg = RenderConfig {
         font: FontConfig {
             family: "Menlo".into(),
@@ -172,10 +174,7 @@ fn render(theme: &Theme, opacity: f32, dim: Option<Rgb>) -> Scene {
             bgs.push(snap.palette.bg);
             f.pane(view, snap, *rect);
         }
-        let bg_of = |id: PaneId| {
-            dim.unwrap_or_else(|| bgs[layout.panes.iter().position(|(p, _)| *p == id).unwrap()])
-        };
-        split_chrome::build(&mut ui, &layout, tree.focused(), bg_of, opacity, &colors);
+        split_chrome::build(&mut ui, &layout, tree.focused(), fill, opacity, &colors);
         f.ui(&mut ui);
         match f.present() {
             FrameOutcome::Presented(_) => break,
@@ -198,35 +197,45 @@ fn render(theme: &Theme, opacity: f32, dim: Option<Rgb>) -> Scene {
     }
 }
 
+const BLACK: Rgb = split_chrome::DEFAULT_UNFOCUSED_FILL;
+
+/// 深色、浅色主题都一样：盖一层 30% 的黑色，失焦 pane 每个像素剩约 70% 的亮度（包括背景）
 #[test]
-fn dimming_fades_only_the_unfocused_panes() {
-    let theme = Theme::dark();
-    let plain = render(&theme, 1.0, None);
-    let dim = render(&theme, 0.6, None);
-    for (k, &(id, rect)) in plain.layout.panes.iter().enumerate() {
-        // 缩进 3 px：不算 opacity = 1 时焦点 pane 四周的边框
-        let (before, after) = (
-            plain.img.ink(rect, 3, plain.bgs[k]),
-            dim.img.ink(rect, 3, dim.bgs[k]),
-        );
-        assert!(before > 0, "pane {k} 里要有字");
-        if id == plain.focused {
-            assert_eq!(before, after, "焦点 pane 不变");
-        } else {
-            // 盖一层 40% 的背景色：和背景的差剩下约 60%
-            let ratio = after as f64 / before as f64;
-            assert!((0.55..0.65).contains(&ratio), "pane {k}: {ratio}");
-        }
-    }
-    let sep = theme.ui.separator;
-    for scene in [&plain, &dim] {
-        for d in &scene.layout.dividers {
-            let (x, y) = (
-                ((d.rect.x + d.rect.w / 2.0) * SCALE) as usize,
-                ((d.rect.y + d.rect.h / 2.0) * SCALE) as usize,
+fn unfocused_panes_darken_toward_black() {
+    for theme in [Theme::dark(), Theme::light()] {
+        let plain = render(&theme, 1.0, BLACK);
+        let dim = render(&theme, 0.7, BLACK);
+        for (k, &(id, rect)) in plain.layout.panes.iter().enumerate() {
+            assert!(
+                plain.img.ink(rect, 3, plain.bgs[k]) > 0,
+                "pane {k} 里要有字"
             );
-            assert_eq!(scene.img.at(x, y), [sep.r, sep.g, sep.b, 255], "{d:?}");
+            // 缩进 3 px：不算 opacity = 1 时焦点 pane 四周的边框
+            let (before, after) = (plain.img.ink(rect, 3, BLACK), dim.img.ink(rect, 3, BLACK));
+            if id == plain.focused {
+                assert_eq!(before, after, "{}: 焦点 pane 不变", theme.name);
+            } else {
+                let ratio = after as f64 / before as f64;
+                assert!(
+                    (0.68..0.72).contains(&ratio),
+                    "{} pane {k}: {ratio}",
+                    theme.name
+                );
+            }
         }
+        assert_dividers(&theme, &plain);
+        assert_dividers(&theme, &dim);
+    }
+}
+
+fn assert_dividers(theme: &Theme, scene: &Scene) {
+    let sep = theme.ui.separator;
+    for d in &scene.layout.dividers {
+        let (x, y) = (
+            ((d.rect.x + d.rect.w / 2.0) * SCALE) as usize,
+            ((d.rect.y + d.rect.h / 2.0) * SCALE) as usize,
+        );
+        assert_eq!(scene.img.at(x, y), [sep.r, sep.g, sep.b, 255], "{d:?}");
     }
 }
 
@@ -244,8 +253,8 @@ fn write_png(path: &Path, img: &Image) {
         .unwrap();
 }
 
-/// 对比图：`<主题>-<opacity>.png`；浅色主题另外出一组用黑色变暗的（`light-black-<opacity>.png`），
-/// 看"变暗"在浅色主题上该朝背景色褪还是真的变暗
+/// 对比图：`<主题>-<opacity>.png`（黑色叠加）；`<自带主题>-{black,bg}-0.7.png` 是背景不是纯黑的
+/// 深色主题在 0.7 时用黑色、用背景色叠加的（Kelp Dark 的背景就是 #000000，两种一样）
 #[test]
 #[ignore = "只在 KELP_SPLIT_PREVIEW 指定目录时出对比图"]
 fn preview() {
@@ -254,18 +263,19 @@ fn preview() {
     };
     let dir = Path::new(&dir);
     std::fs::create_dir_all(dir).unwrap();
-    const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 };
-    for (name, theme, dim) in [
-        ("dark", Theme::dark(), None),
-        ("light", Theme::light(), None),
-        ("light-black", Theme::light(), Some(BLACK)),
-    ] {
+    for (name, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
         for opacity in [1.0, 0.85, 0.8, 0.7, 0.6] {
-            if dim.is_some() && opacity == 1.0 {
-                continue;
-            }
-            let scene = render(&theme, opacity, dim);
+            let scene = render(&theme, opacity, BLACK);
             write_png(&dir.join(format!("{name}-{opacity}.png")), &scene.img);
+        }
+    }
+    for name in ["Dracula", "Solarized Dark", "Catppuccin Mocha"] {
+        let src = builtin_themes().iter().find(|(n, _)| *n == name).unwrap().1;
+        let theme = Theme::from_toml(src, &ThemeOverrides::default()).unwrap().0;
+        let file = name.to_lowercase().replace(' ', "-");
+        for (kind, fill) in [("black", BLACK), ("bg", theme.terminal.bg)] {
+            let scene = render(&theme, 0.7, fill);
+            write_png(&dir.join(format!("{file}-{kind}-0.7.png")), &scene.img);
         }
     }
 }

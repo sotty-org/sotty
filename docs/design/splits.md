@@ -13,8 +13,10 @@
 
 **行为**
 
-- **失焦变暗**：
-  - 设置项 `window.unfocused_split_opacity`，默认 0.8，范围 0.15–1.0，1 表示不变暗。
+- **失焦变暗**（默认值由用户按对比图定："0.7 可以的，浅色主题也是变暗"）：
+  - 设置项 `window.unfocused_split_opacity`，默认 0.7，范围 0.15–1.0，1 表示不变暗。
+  - 设置项 `window.unfocused_split_fill`：变暗层的颜色，可选，默认黑色。深色、浅色主题都一样，叠加强度是 1 − opacity。
+  - 和 Ghostty 的差异：Ghostty 的 `unfocused-split-fill` 默认是背景色，浅色主题上没有焦点的 pane 只会变淡；Kelp 默认黑色，浅色主题上也是变暗。
   - 只有一个 pane 时不变暗。
 - **缩放字号**：v1 不支持单个 pane 缩放字号，⌘+ / ⌘- 照旧作用于整个窗口。原因是字形缓存是整个渲染器一份。
 - **新 pane 的工作目录**：和新 tab 一样，走 `new_tab_cwd`（`app.rs:3817`），从活动 pane 推断，推断不出就用家目录。
@@ -93,7 +95,7 @@
 画在 UI 层、由 appcore 生成 `UiList` 的（新文件，不动 `chrome.rs`）：
 
 - **分隔线**：1 pt，颜色取主题的 UI 颜色。可以拖动的范围比画出来的宽，两边各 3 pt。
-- **失焦变暗**：在没有焦点的 pane 上，盖一层这个 pane 默认背景色的半透明矩形，alpha = 1 − `unfocused_split_opacity`。
+- **失焦变暗**：在没有焦点的 pane 上，盖一层 `unfocused_split_fill` 色（默认黑色）的半透明矩形，alpha = 1 − `unfocused_split_opacity`。
 - **焦点框**：默认不画，只有 `unfocused_split_opacity = 1` 时才画（见 §1）。
 
 ## 4. appcore 接口
@@ -195,7 +197,7 @@ pub struct Divider {
 
 - 实现在 `crates/kelp-appcore/src/pane_tree.rs` 和 `split_chrome.rs`。
 - **chrome 的 `UiList` 生成**（`split_chrome::build`）：
-  - 输入：`Layout`、焦点 pane、每个 pane 的默认背景色、`unfocused_split_opacity`、主题的 UI 颜色；
+  - 输入：`Layout`、焦点 pane、`unfocused_split_fill`、`unfocused_split_opacity`、主题的 UI 颜色；
   - 输出：分隔线、变暗层和焦点框；
   - 只有一个 pane（或者放大）时输出为空。
 - **布局怎么交给渲染器**：不加新的渲染接口。app 每帧这样画：
@@ -232,7 +234,7 @@ pub struct Divider {
 |---|---|---|---|
 | 1 | 渲染端三处改动；golden 加一张 2x2 分屏图（焦点、空心光标、两种背景色、变暗） | kelp-b1 | 无 |
 | 2 | `pane_tree.rs` 和测试；分屏 chrome 的 `UiList` 生成和测试 | kelp-b1 | 无 |
-| 3 | app：pane 改成按 `PaneId` 存，画帧的循环，键盘、鼠标、IME 和焦点的路由，拖分隔线，命令表加分屏的命令，设置项 `window.unfocused_split_opacity`，按 pane 确认关闭，tab 标题和状态汇总 | kelp-99 | Session 拆分的第 7 步和粘贴的接线做完 |
+| 3 | app：pane 改成按 `PaneId` 存，画帧的循环，键盘、鼠标、IME 和焦点的路由，拖分隔线，命令表加分屏的命令，设置项 `window.unfocused_split_opacity` 和 `window.unfocused_split_fill` 的解析，按 pane 确认关闭，tab 标题和状态汇总 | kelp-99 | Session 拆分的第 7 步和粘贴的接线做完 |
 | 4 | Swift 外壳：一个 view、一个 surface 画所有 pane，不用改 | — | — |
 
 - 【推断】工作量：阶段 1 约 1 天，阶段 2 约 3 天，阶段 3 约 3–4 天。
