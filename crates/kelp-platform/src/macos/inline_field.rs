@@ -1,0 +1,259 @@
+//! 就地编辑：在 view 上按给定的矩形叠一个原生 NSTextField（给 tab 改名）。输入法、选区、
+//! 复制粘贴都是系统自带的。
+//!
+//! 结束方式和 Finder 改名一样：Return、Tab 提交，Esc 取消，输入框失去键盘焦点（点了别处）
+//! 提交。窗口失焦、切 tab、窗口 resize 这些 AppKit 不会结束编辑，由调用方调
+//! [`InlineField::commit`]；tab 被关时直接 drop，不回调。
+
+use std::cell::{Cell, OnceCell};
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
+use objc2::rc::Retained;
+use objc2::runtime::{NSObject, ProtocolObject, Sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSControl, NSControlTextEditingDelegate, NSFont, NSLineBreakMode, NSTextField,
+    NSTextFieldDelegate, NSTextView, NSView,
+};
+use objc2_foundation::{NSNotification, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+
+use crate::Rect;
+
+/// 编辑怎么结束的。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineEdit {
+    /// 提交，带输入框里的文字（可能是空串）。
+    Commit(String),
+    /// 取消（Esc，或者 [`InlineField::cancel`]）。
+    Cancel,
+}
+
+/// 输入框的字体：系统 UI 字体（SF），和自绘的 tab 标题一样。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InlineFieldFont {
+    /// 字号，pt。
+    pub size: f64,
+    /// NSFontWeight 的值：0 是 Regular，0.23 是 Medium，0.3 是 Semibold。
+    pub weight: f64,
+}
+
+type OnEnd = Box<dyn FnOnce(InlineEdit)>;
+
+pub(super) struct DelegateIvars {
+    on_end: Cell<Option<OnEnd>>,
+    field: OnceCell<Retained<NSTextField>>,
+    /// 编辑前的键盘焦点所在的视图，结束时还给它。
+    view: Retained<NSView>,
+}
+
+define_class!(
+    // SAFETY: NSObject 没有子类化要求；FieldDelegate 不实现 Drop。
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "KelpInlineFieldDelegate"]
+    #[ivars = DelegateIvars]
+    pub(super) struct FieldDelegate;
+
+    unsafe impl NSObjectProtocol for FieldDelegate {}
+
+    unsafe impl NSControlTextEditingDelegate for FieldDelegate {
+        /// Return 和 Tab 提交，Esc 取消。组字时这些键由输入法处理，不会到这里。
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn do_command(&self, _control: &NSControl, _text_view: &NSTextView, command: Sel) -> bool {
+            // 宏把方法体的值转成 BOOL，提前 return 的 bool 转不了，所以写成一个表达式。
+            match end_for(command) {
+                Some(commit) => {
+                    self.end(commit);
+                    true
+                }
+                None => false,
+            }
+        }
+
+        /// 输入框失去键盘焦点：点了别处，或者程序把焦点给了别的视图。
+        #[unsafe(method(controlTextDidEndEditing:))]
+        fn did_end_editing(&self, _notification: &NSNotification) {
+            self.end(true);
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for FieldDelegate {}
+);
+
+impl FieldDelegate {
+    /// 结束编辑：焦点还给原来的视图，移走输入框，再回调。只回调一次，之后什么也不做。
+    fn end(&self, commit: bool) {
+        let Some(on_end) = self.ivars().on_end.take() else {
+            return;
+        };
+        // 回调里调用方可能 drop 掉 InlineField，也就是这个 delegate；先留一个引用。
+        let _keep = self.retain();
+        let text = self.field().stringValue().to_string();
+        self.dismiss();
+        on_end(if commit {
+            InlineEdit::Commit(text)
+        } else {
+            InlineEdit::Cancel
+        });
+    }
+
+    /// 移走输入框。还在编辑时（焦点在输入框里）先把焦点还给原来的视图；焦点已经去了别处
+    /// （点了别的视图）就不抢回来。
+    fn dismiss(&self) {
+        let field = self.field();
+        if field.currentEditor().is_some()
+            && let Some(window) = field.window()
+        {
+            // 这会让输入框结束编辑，`controlTextDidEndEditing:` 进来时 on_end 已经取走了。
+            window.makeFirstResponder(Some(&self.ivars().view));
+        }
+        field.removeFromSuperview();
+    }
+
+    fn field(&self) -> &NSTextField {
+        self.ivars().field.get().expect("set right after init")
+    }
+}
+
+/// 编辑命令对应的结束方式：`Some(true)` 提交，`Some(false)` 取消，`None` 照常编辑。
+fn end_for(command: Sel) -> Option<bool> {
+    if command == sel!(insertNewline:)
+        || command == sel!(insertTab:)
+        || command == sel!(insertBacktab:)
+    {
+        Some(true)
+    } else if command == sel!(cancelOperation:) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// 正在进行的就地编辑。drop 时还没结束的话，移走输入框，**不回调**（比如 tab 被关了）。
+pub struct InlineField {
+    delegate: Retained<FieldDelegate>,
+}
+
+impl InlineField {
+    /// 从程序这边提交（窗口失焦、切 tab、resize）：和按 Return 一样回调
+    /// `InlineEdit::Commit`。已经结束了什么也不做。
+    pub fn commit(&self) {
+        self.delegate.end(true);
+    }
+
+    /// 从程序这边取消：回调 `InlineEdit::Cancel`。已经结束了什么也不做。
+    pub fn cancel(&self) {
+        self.delegate.end(false);
+    }
+}
+
+impl Drop for InlineField {
+    fn drop(&mut self) {
+        if self.delegate.ivars().on_end.take().is_some() {
+            self.delegate.dismiss();
+        }
+    }
+}
+
+/// 在 `ns_view` 上叠一个输入框开始就地编辑，键盘焦点给它，文字预填 `initial` 并全选。
+///
+/// `rect` 是自绘标题文字所在的矩形（逻辑 pt，原点在 view 左上角，y 向下）：输入框里文字的
+/// 左边和这个矩形的左边对齐，垂直方向居中对齐。输入框用系统的样式，不染主题色。
+///
+/// 结束时在主线程上调用一次 `on_end`（见 [`InlineEdit`] 和模块文档）。view 还不在窗口里、
+/// 或者不在主线程上时，当场调用 `on_end(InlineEdit::Cancel)`，返回 None。
+///
+/// # Safety
+///
+/// `ns_view` 必须指向一个活着的 NSView，并且活得比返回的 [`InlineField`] 长。
+pub unsafe fn inline_text_field(
+    ns_view: NonNull<c_void>,
+    rect: Rect,
+    font: InlineFieldFont,
+    initial: &str,
+    on_end: impl FnOnce(InlineEdit) + 'static,
+) -> Option<InlineField> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        on_end(InlineEdit::Cancel);
+        return None;
+    };
+    // SAFETY: 调用方保证这是一个活着的 NSView。
+    let view: &NSView = unsafe { ns_view.cast().as_ref() };
+    let Some(window) = view.window() else {
+        on_end(InlineEdit::Cancel);
+        return None;
+    };
+
+    let field = NSTextField::initWithFrame(mtm.alloc(), NSRect::ZERO);
+    field.setStringValue(&NSString::from_str(initial));
+    field.setFont(Some(&NSFont::systemFontOfSize_weight(
+        font.size,
+        font.weight,
+    )));
+    if let Some(cell) = field.cell() {
+        cell.setUsesSingleLineMode(true);
+        cell.setScrollable(true);
+        cell.setLineBreakMode(NSLineBreakMode::ByClipping);
+    }
+    field.setFrame(field_frame(&field, view, rect));
+
+    let delegate = FieldDelegate::alloc(mtm).set_ivars(DelegateIvars {
+        on_end: Cell::new(Some(Box::new(on_end))),
+        field: OnceCell::new(),
+        view: view.retain(),
+    });
+    // SAFETY: NSObject 的 init。
+    let delegate: Retained<FieldDelegate> = unsafe { msg_send![super(delegate), init] };
+    let _ = delegate.ivars().field.set(field.clone());
+    // SAFETY: delegate 由 InlineField 持有；输入框对 delegate 是弱引用，InlineField drop 时
+    // 先把输入框移走。
+    unsafe { field.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+
+    view.addSubview(&field);
+    // 成为第一响应者时 NSTextField 会全选文字。
+    window.makeFirstResponder(Some(&field));
+    Some(InlineField { delegate })
+}
+
+/// 输入框在 view 坐标里的 frame：文字左边对齐 `rect` 的左边，文字区域和 `rect` 垂直居中对齐。
+fn field_frame(field: &NSTextField, view: &NSView, rect: Rect) -> NSRect {
+    let height = field.fittingSize().height;
+    // 边框和文字之间的内边距：文字区域相对输入框左边的偏移。
+    let inset = field
+        .cell()
+        .map(|cell| {
+            cell.titleRectForBounds(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(rect.w.max(1.0) + 100.0, height),
+            ))
+            .origin
+            .x
+        })
+        .unwrap_or(0.0);
+    let top = rect.y + (rect.h - height) / 2.0;
+    let y = if view.isFlipped() {
+        top
+    } else {
+        view.bounds().size.height - top - height
+    };
+    NSRect::new(
+        NSPoint::new(rect.x - inset, y),
+        NSSize::new(rect.w + 2.0 * inset, height),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_and_tab_commit_and_escape_cancels() {
+        assert_eq!(end_for(sel!(insertNewline:)), Some(true));
+        assert_eq!(end_for(sel!(insertTab:)), Some(true));
+        assert_eq!(end_for(sel!(insertBacktab:)), Some(true));
+        assert_eq!(end_for(sel!(cancelOperation:)), Some(false));
+        assert_eq!(end_for(sel!(moveLeft:)), None);
+        assert_eq!(end_for(sel!(deleteBackward:)), None);
+    }
+}
