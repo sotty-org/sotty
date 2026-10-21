@@ -187,7 +187,7 @@ fn preview_writes_nothing() {
         out.starts_with("# Imported from Otty (config.toml)"),
         "{out}"
     );
-    assert!(err.contains("Not imported"), "{err}");
+    assert!(err.contains("Not Imported"), "{err}");
     assert!(err.contains("Nothing was written"), "{err}");
     assert!(files_under(home.path()).is_empty());
 }

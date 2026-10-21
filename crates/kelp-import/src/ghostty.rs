@@ -741,7 +741,7 @@ mod tests {
             }
             let report = import.report.to_string();
             if size.is_none() {
-                assert!(report.contains("Not imported"), "{value}: {report}");
+                assert!(report.contains("Not Imported"), "{value}: {report}");
             }
         }
     }
