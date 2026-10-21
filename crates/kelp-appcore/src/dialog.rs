@@ -170,6 +170,8 @@ pub enum NoticeKind {
     GpuLost,
     SettingsFailed,
     TabPositionFailed,
+    /// ⌘V 只有图片，但存不了（太大、写不了临时文件）。
+    PasteFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

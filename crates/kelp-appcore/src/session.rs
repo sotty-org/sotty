@@ -1,6 +1,6 @@
 //! 应用逻辑：tab 和 pane、命令、配置、渲染调度（`docs/design/macos-shell.md` §3）。和窗口系统
 //! 无关：前端（winit 的在 kelp-app 的 `app.rs`，以后 Swift 外壳经 kelp-ffi）把输入和窗口的情况
-//! 推进来，Session 把要窗口做的事排成效果（[`Effect`]），由前端在调用返回后派发。
+//! 推进来，Session 把要窗口做的事排成效果（[`crate::host::Effect`]），由前端在调用返回后派发。
 //!
 //! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 [`MainQueue`] 把唤醒和内核事件送回来。
 
@@ -39,6 +39,7 @@ use crate::context_menu::{self, Facts, Item};
 use crate::frame::{Wake, window_wake};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
+use crate::paste::{self, PasteSource};
 use crate::probe;
 use crate::reload;
 use crate::setup::{CoreFactory, render_config, term_config};
@@ -226,8 +227,10 @@ struct WindowState {
     #[cfg(target_os = "macos")]
     sheets: Sheets,
     /// 要画一帧（[`Session::redraw`]）。不排进效果队列：一轮里可能请求很多次，前端派发完
-    /// 取一次（[`Session::take_frame_wanted`]）。
+    /// 取一次（[`Session::take_frames_wanted`]）。
     frame_wanted: Cell<bool>,
+    /// 这一轮拖进来的文件（[`Session::file_dropped`]），tick 时一起粘贴。
+    dropped: Vec<PathBuf>,
 }
 
 pub struct Session {
@@ -333,6 +336,9 @@ pub struct Session {
     attention: crate::attention::Attention,
     #[cfg(target_os = "macos")]
     dock_badge: Option<String>,
+    /// ⌘V 只有图片时存的临时 PNG（[`paste::PasteStore`]），退出时删掉。
+    #[cfg(unix)]
+    paste_store: paste::PasteStore,
 }
 
 impl CommandState for Session {
@@ -429,6 +435,8 @@ impl Session {
             attention: Default::default(),
             #[cfg(target_os = "macos")]
             dock_badge: None,
+            #[cfg(unix)]
+            paste_store: paste::PasteStore::new(),
         }
     }
 
@@ -1419,20 +1427,169 @@ impl Session {
         self.host.clipboard_write(text);
     }
 
-    /// 粘贴。程序没开 bracketed paste、内容又可能被当成命令执行时（见
-    /// `kelp_core::paste_risk`），先挂一个确认 sheet，用户选了 Paste 才发出去。
+    /// 粘贴（⌘V）。先看剪贴板有哪些类型，按 文件 > 文本 > 图片 选来源、只读那一种
+    /// （[`paste::choose_and_read`]）：文件粘贴转义后的路径；只有图片时存成临时 PNG，粘贴它的
+    /// 路径（`docs/research/paste-image.md`）。最后都当作文本经 [`Session::paste_text`] 发出去。
     fn paste(&mut self) {
-        // 确认 sheet 挂着时菜单的 Paste 照样会来（sheet 是 key window，菜单不拦）：不接受，
-        // 免得有风险的粘贴换掉正在问的确认（换掉系统的退出就等于答复不退），或者没风险的
-        // 直接写进 sheet 后面的程序。改名输入框里的 ⌘V 走 text_editing_action，不经过这里。
+        if !self.can_paste() {
+            return;
+        }
+        let snapshot = self.host.clipboard_snapshot();
+        let host = &mut self.host;
+        #[cfg(unix)]
+        let store = &self.paste_store;
+        let read = paste::choose_and_read(snapshot.kinds, |source| match source {
+            PasteSource::Text => host.clipboard_read_text().map(Clip::Text),
+            PasteSource::FileUrls => {
+                let mut paths = host.clipboard_read_file_urls();
+                paths.retain(|p| p.is_absolute());
+                (!paths.is_empty()).then_some(Clip::Paths(paths))
+            }
+            PasteSource::Image => {
+                // 同一份剪贴板内容存过就直接用那个文件，不再读图（只有 TIFF 时要转 PNG，慢）。
+                #[cfg(unix)]
+                if let Some(path) = store.saved_for(snapshot.change_count) {
+                    return Some(Clip::Saved(path));
+                }
+                // 太大也算读到了：不再换别的来源（选到图片就说明没有文字和文件），提示用户。
+                match host.clipboard_read_png() {
+                    Ok(png) => png.map(Clip::Png),
+                    Err(err) => Some(Clip::Unusable(err)),
+                }
+            }
+        });
+        let text = match read {
+            Some((_, Clip::Text(text))) => text,
+            Some((_, Clip::Paths(paths))) => {
+                debug!("pasting {} files", paths.len());
+                paste::escape_paths(&paths)
+            }
+            Some((_, Clip::Png(png))) => {
+                match self.save_pasted_image(snapshot.change_count, &png) {
+                    Some(path) => paste::escape_paths(&[path]),
+                    None => return,
+                }
+            }
+            #[cfg(unix)]
+            Some((_, Clip::Saved(path))) => paste::escape_paths(&[path]),
+            Some((_, Clip::Unusable(err))) => {
+                self.image_unusable(err);
+                return;
+            }
+            None => {
+                debug!("nothing to paste in {:?}", snapshot.kinds);
+                return;
+            }
+        };
+        self.paste_text(text);
+    }
+
+    /// 现在能不能粘贴（⌘V、拖进文件）。没有活动的 pane、或者它的子进程已经退出（粘贴了也没
+    /// 人读）时，不读剪贴板、不存图。
+    ///
+    /// 确认 sheet 挂着时菜单的 Paste 照样会来（sheet 是 key window，菜单不拦）：不接受，
+    /// 免得有风险的粘贴换掉正在问的确认（换掉系统的退出就等于答复不退），或者没风险的
+    /// 直接写进 sheet 后面的程序。改名输入框里的 ⌘V 走 text_editing_action，不经过这里。
+    fn can_paste(&self) -> bool {
         #[cfg(target_os = "macos")]
         if self.window.as_ref().is_some_and(|w| w.sheets.asking()) {
             debug!("a confirm is open, ignoring paste");
+            return false;
+        }
+        self.active_pane().is_some_and(|pane| pane.exited.is_none())
+    }
+
+    /// 剪贴板里只有图片：存成临时文件（同一份剪贴板内容只存一次）。存不了时提示，返回 None。
+    #[cfg(unix)]
+    fn save_pasted_image(&mut self, change_count: Option<i64>, png: &[u8]) -> Option<PathBuf> {
+        match self.paste_store.save_png(change_count, png) {
+            Ok(path) => {
+                debug!("pasting an image of {} bytes as a file", png.len());
+                Some(path)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+                self.image_unusable(paste::PngError::TooLarge {
+                    bytes: png.len() as u64,
+                });
+                None
+            }
+            Err(err) => {
+                warn!("could not save the pasted image: {err}");
+                self.notice(
+                    NoticeKind::PasteFailed,
+                    "Could not paste the image",
+                    &err.to_string(),
+                );
+                None
+            }
+        }
+    }
+
+    /// 剪贴板里的图片太大（[`paste::PngError`]）：提示，不粘贴。贴了没反应又没提示最让人摸不着
+    /// 头脑。
+    ///
+    /// 大小按 Finder 的口径用十进制 MB（1 MB = 1 000 000 字节），和用户在 Finder 里看到的对得上。
+    /// 图片的大小向上取整、上限向下取整：刚过上限的图片显示的数字也比上限大。只有 TIFF、转换前
+    /// 就放弃时没有 PNG 的大小，不报数字，建议存成文件拖进来（拖放只粘贴路径，不读图片）。
+    fn image_unusable(&mut self, err: paste::PngError) {
+        debug!("clipboard image is unusable: {err:?}");
+        const MB: u64 = 1_000_000;
+        let body = match err {
+            paste::PngError::TooLarge { bytes } => format!(
+                "The image is about {} MB. Images up to {} MB can be pasted.",
+                bytes.div_ceil(MB),
+                paste::MAX_IMAGE_BYTES as u64 / MB
+            ),
+            paste::PngError::TooLargeToConvert => "The image is too large to convert for \
+                 pasting. Save it as a file and drag the file into the window instead."
+                .to_owned(),
+        };
+        self.notice(
+            NoticeKind::PasteFailed,
+            "Image is too large to paste",
+            &body,
+        );
+    }
+
+    /// 别的平台还没有存图的地方（[`paste::PasteStore`] 只在 unix 上）：只有图片时不粘贴。
+    #[cfg(not(unix))]
+    fn save_pasted_image(&mut self, _change_count: Option<i64>, png: &[u8]) -> Option<PathBuf> {
+        debug!(
+            "pasting images is not supported here, ignored {} bytes",
+            png.len()
+        );
+        None
+    }
+
+    /// 文件拖进了窗口，一个文件调一次。同一轮事件里拖进来的攒起来，
+    /// 到 [`Session::tick`] 合成一次粘贴（[`Session::paste_dropped`]）。
+    pub fn file_dropped(&mut self, win: WindowId, path: PathBuf) {
+        if !self.is_window(win) {
             return;
         }
-        let Some(text) = self.host.clipboard_read() else {
+        if let Some(w) = &mut self.window {
+            w.dropped.push(path);
+        }
+    }
+
+    /// 把攒下的拖放文件当作转义后的路径粘贴进活动 tab，用空格分隔（和 Finder 复制的文件一样）。
+    fn paste_dropped(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        if w.dropped.is_empty() {
             return;
-        };
+        }
+        let mut paths = std::mem::take(&mut w.dropped);
+        paths.retain(|p| p.is_absolute());
+        if paths.is_empty() || !self.can_paste() {
+            return;
+        }
+        debug!("pasting {} dropped files", paths.len());
+        self.paste_text(paste::escape_paths(&paths));
+    }
+
+    /// 把文字粘贴进活动 tab。程序没开 bracketed paste、内容又可能被当成命令执行时（见
+    /// `kelp_core::paste_risk`），先挂一个确认 sheet，用户选了 Paste 才发出去。
+    fn paste_text(&mut self, text: String) {
         let Some(tab) = self.tabs.active() else {
             return;
         };
@@ -2573,7 +2730,7 @@ impl Session {
         self.pop_up_context_menu(ContextTarget::Grid { tab, link }, &items, facts, pos)
     }
 
-    /// 在指针处弹右键菜单（前端派发 [`Effect::PopupMenu`] 时推到这一轮事件处理之后再弹，
+    /// 在指针处弹右键菜单（前端派发 [`WindowEffect::PopupMenu`] 时推到这一轮事件处理之后再弹，
     /// 不在这里转嵌套的 run loop、也不持有内核锁）。返回 false 表示这个平台还没有右键菜单，
     /// 这次按下照常处理。
     fn pop_up_context_menu(
@@ -2813,7 +2970,7 @@ impl Session {
     }
 
     /// 按需渲染：只有窗口可见时才请求重画（§1.3）。前端派发完效果取一次
-    /// （[`Session::take_frame_wanted`]）。
+    /// （[`Session::take_frames_wanted`]）。
     fn redraw(&self) {
         if let Some(w) = &self.window
             && !w.occluded
@@ -2934,7 +3091,7 @@ impl Session {
 
 /// 前端调进来的入口（`docs/design/macos-shell.md` §3.4）。窗口相关的都带 [`WindowId`]：不是
 /// 这个窗口的调用记一条 debug 后忽略。调用返回后前端派发效果（[`Session::effects`]），
-/// 要画一帧时（[`Session::take_frame_wanted`]）请求重画。
+/// 对要画一帧的窗口（[`Session::take_frames_wanted`]）请求重画。
 impl Session {
     /// 回主线程的队列的投递端：前端的原生回调（sheet 收起、菜单、终止请求）经它回来。
     pub fn main_tx(&self) -> MainSender<MainMsg> {
@@ -2946,12 +3103,16 @@ impl Session {
         &mut self.effects
     }
 
-    /// 这个窗口要不要画一帧（取走）：一轮里请求多少次都合成一次。Swift 外壳由 kelp-ffi 在
-    /// 派发完效果后合成一个 `REQUEST_FRAME`（§3.5）。
-    pub fn take_frame_wanted(&self, win: WindowId) -> bool {
-        self.window
-            .as_ref()
-            .is_some_and(|w| w.id == win && w.frame_wanted.take())
+    /// 要画一帧的窗口（取走），追加到 `out`：一轮里请求多少次都合成一次。一次调用可能弄脏
+    /// 别的窗口（重载配置、换主题），所以前端每次派发完都取一次，对列出的每个窗口请求重画；
+    /// Swift 外壳由 kelp-ffi 给每个合成一个 `REQUEST_FRAME`（§3.6）。
+    pub fn take_frames_wanted(&self, out: &mut Vec<WindowId>) {
+        out.extend(
+            self.window
+                .iter()
+                .filter(|w| w.frame_wanted.take())
+                .map(|w| w.id),
+        );
     }
 
     /// 窗口视图的 Services 和无障碍读的文字。前端把它交给自己的视图（view-ext）。
@@ -3058,24 +3219,30 @@ impl Session {
             #[cfg(target_os = "macos")]
             sheets: Sheets::default(),
             frame_wanted: Cell::new(false),
+            dropped: Vec::new(),
         });
         Ok(())
     }
 
     /// 窗口出来以后的启动：监视配置、进程探测、命令行工具目录、socket，然后开第一个 tab。
     /// `measuring`（keylat 量按键延迟）时不建命令行目录和 socket：那时进程用 `exit` 结束，
-    /// 走不到 [`Session::shutdown`] 的清理。
+    /// 走不到 [`Session::shutdown`] 的清理。哪几步跟着 `measuring` 走见 [`StartSteps`]。
     pub fn start(&mut self, measuring: bool) {
+        let steps = StartSteps::new(measuring);
         self.watch_config();
         let main_tx = self.main_tx.clone();
         self.prober = probe::Prober::spawn(move |result| {
             main_tx.send(MainMsg::AgentProbe(result));
         });
         #[cfg(unix)]
-        if !measuring {
+        if steps.bin_dir {
             self.bin_dir = bin_dir::setup();
         }
-        if !measuring {
+        #[cfg(unix)]
+        if steps.sweep_pastes {
+            self.sweep_pastes();
+        }
+        if steps.ipc {
             match ipc::start(self.tokens.clone(), ProxySink(self.main_tx.clone())) {
                 Ok(handle) => {
                     info!("listening on {}", handle.path().display());
@@ -3090,14 +3257,27 @@ impl Session {
         self.open_tab();
     }
 
-    /// 进程要退出了（系统退出时进程直接结束，Session 不会被 drop）：删掉 IPC 的 socket 文件和
-    /// 命令行工具的目录，放掉 pane（挂断子进程）。
+    /// 删掉崩溃的实例留下的粘贴图片（可能是敏感的截图）。
+    #[cfg(unix)]
+    fn sweep_pastes(&self) {
+        let swept = self.paste_store.sweep_dead();
+        if swept > 0 {
+            info!("removed pasted images left by {swept} exited instances");
+        }
+    }
+
+    /// 进程要退出了（系统退出时进程直接结束，Session 不会被 drop）：删掉 IPC 的 socket 文件、
+    /// 命令行工具的目录和粘贴存的图片，放掉 pane（挂断子进程）。
     pub fn shutdown(&mut self) {
         self.view_text.show(None);
         self.ipc = None;
         #[cfg(unix)]
         {
             self.bin_dir = None;
+        }
+        #[cfg(unix)]
+        if let Err(err) = self.paste_store.cleanup() {
+            warn!("could not remove pasted images: {err}");
         }
         self.panes.clear();
     }
@@ -3392,6 +3572,7 @@ impl Session {
     /// 每轮事件处理完调一次：处理到点的定时事情，同步 tab 栏、tooltip、Dock 等，返回下次要
     /// 醒来的时间（None 是只等事件）。
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
+        self.paste_dropped();
         // agent 的定时事情（融合窗口结束、补探测）不受窗口遮挡影响，单独排。
         if self.agent_wake_at.is_some_and(|t| t <= now) {
             self.agent_timers(now);
@@ -3463,6 +3644,31 @@ fn needs_another_frame(outcome: FrameOutcome) -> bool {
         FrameOutcome::NeedsRedraw(_)
             | FrameOutcome::Skipped(SkipReason::Reconfigured | SkipReason::Timeout)
     )
+}
+
+/// [`Session::start`] 里会在进程外留下东西的几步，`measuring` 时都不做：那时进程用 `exit`
+/// 结束，留下的东西没人清理；也不该动别的实例留下的文件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StartSteps {
+    /// 建命令行工具目录（顺带清掉死掉的实例留下的）。只有 unix 上有。
+    #[cfg_attr(not(unix), allow(dead_code))]
+    bin_dir: bool,
+    /// 开 agent 用的 socket。
+    ipc: bool,
+    /// 清掉死掉的实例留下的粘贴图片。只有 unix 上有。
+    #[cfg_attr(not(unix), allow(dead_code))]
+    sweep_pastes: bool,
+}
+
+impl StartSteps {
+    fn new(measuring: bool) -> StartSteps {
+        let on = !measuring;
+        StartSteps {
+            bin_dir: on,
+            ipc: on,
+            sweep_pastes: on,
+        }
+    }
 }
 
 /// 一次要告诉用户的配置问题（[`Session::report_problems`]）。装不上的字体的说明在后台补在后面，
@@ -3885,6 +4091,18 @@ fn new_tab_cwd(
     home: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
     source.or_else(|| home.filter(|p| p.is_dir()))
+}
+
+/// ⌘V 从剪贴板读到的内容（[`Session::paste`]）。Debug 里不带内容：可能是密码。
+enum Clip {
+    Text(String),
+    Paths(Vec<PathBuf>),
+    Png(Vec<u8>),
+    /// 这份剪贴板里的图片已经存过，是这个文件（[`paste::PasteStore::saved_for`]）。
+    #[cfg(unix)]
+    Saved(PathBuf),
+    /// 有图片，但不能粘贴（太大）。
+    Unusable(paste::PngError),
 }
 
 /// 右键菜单是在哪里弹的（菜单项要作用在它上面，不一定是活动 tab）。
@@ -5307,25 +5525,67 @@ mod tests {
         assert_eq!(link_action(":nothing"), LinkAction::Refuse);
     }
 
-    /// 剪贴板只记内容，以及每次读到了什么。
+    /// 剪贴板：文字、文件、图片各一份，记下每次读了文字读到什么、读了几次图片。写只写文字。
     #[derive(Default)]
     struct FakeClipboard {
+        change_count: i64,
         text: Option<String>,
+        files: Vec<PathBuf>,
+        png: Option<Vec<u8>>,
+        /// 读剪贴板里的图片时报这个错。
+        png_error: Option<paste::PngError>,
         reads: Vec<Option<String>>,
+        png_reads: usize,
     }
 
     struct FakeHost(Rc<std::cell::RefCell<FakeClipboard>>);
 
     impl Host for FakeHost {
-        fn clipboard_read(&mut self) -> Option<String> {
+        fn clipboard_snapshot(&mut self) -> paste::ClipboardSnapshot {
+            use paste::ClipboardKinds;
+            let clip = self.0.borrow();
+            let mut kinds = ClipboardKinds::empty();
+            if clip.text.is_some() {
+                kinds = kinds | ClipboardKinds::TEXT;
+            }
+            if !clip.files.is_empty() {
+                kinds = kinds | ClipboardKinds::FILE_URLS;
+            }
+            if clip.png.is_some() || clip.png_error.is_some() {
+                kinds = kinds | ClipboardKinds::PNG;
+            }
+            paste::ClipboardSnapshot {
+                change_count: Some(clip.change_count),
+                kinds,
+            }
+        }
+
+        fn clipboard_read_text(&mut self) -> Option<String> {
             let mut clip = self.0.borrow_mut();
             let text = clip.text.clone();
             clip.reads.push(text.clone());
             text
         }
 
+        fn clipboard_read_file_urls(&mut self) -> Vec<PathBuf> {
+            self.0.borrow().files.clone()
+        }
+
+        fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, paste::PngError> {
+            let mut clip = self.0.borrow_mut();
+            clip.png_reads += 1;
+            match clip.png_error {
+                Some(err) => Err(err),
+                None => Ok(clip.png.clone()),
+            }
+        }
+
         fn clipboard_write(&mut self, text: String) {
-            self.0.borrow_mut().text = Some(text);
+            let mut clip = self.0.borrow_mut();
+            clip.change_count += 1;
+            clip.text = Some(text);
+            clip.files.clear();
+            clip.png = None;
         }
     }
 
@@ -5346,7 +5606,8 @@ mod tests {
         }
     }
 
-    const WIN: WindowId = WindowId(1);
+    /// 不用前端会分配的 1：Session 里有人写死窗口号的话，测试能抓到。
+    const WIN: WindowId = WindowId(7);
 
     /// 剪贴板里原来是 "old"。
     fn clipboard() -> Rc<std::cell::RefCell<FakeClipboard>> {
@@ -5370,17 +5631,38 @@ mod tests {
         )
     }
 
-    /// 开一个 tab 并切过去：子进程是 `/bin/sh -c script`（不读用户的 rc、不写 shell 历史），
-    /// 内核是 [`FakeCore`]。返回 tab 和它的选区（测试设了，复制时读它）。
+    /// [`open_fake_tab`] 开的 tab：选区（测试设了，复制时读它）和内核收到的调用。
     #[cfg(unix)]
-    fn open_fake_tab(
-        app: &mut Session,
-        script: &str,
-        cwd: Option<PathBuf>,
-    ) -> (TabId, Arc<std::sync::Mutex<Option<String>>>) {
+    struct FakeTab {
+        tab: TabId,
+        selection: Arc<std::sync::Mutex<Option<String>>>,
+        calls: Arc<std::sync::Mutex<Vec<crate::fake_core::Call>>>,
+    }
+
+    #[cfg(unix)]
+    impl FakeTab {
+        /// 粘贴进来的文字，按顺序。
+        fn pasted(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|call| match call {
+                    crate::fake_core::Call::Paste(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// 开一个 tab 并切过去：子进程是 `/bin/sh -c script`（不读用户的 rc、不写 shell 历史），
+    /// 内核是 [`FakeCore`](crate::fake_core::FakeCore)。
+    #[cfg(unix)]
+    fn open_fake_tab(app: &mut Session, script: &str, cwd: Option<PathBuf>) -> FakeTab {
         let tab = app.tabs.open();
         let core = crate::fake_core::FakeCore::default();
         let selection = core.selection.clone();
+        let calls = core.calls.clone();
         let gate = WakeupGate::default();
         let listener = ProxyListener {
             tab,
@@ -5400,12 +5682,17 @@ mod tests {
         };
         let pane = Pane::spawn(Box::new(core), grid, options, gate, listener).unwrap();
         app.panes.insert(tab, pane);
-        (tab, selection)
+        FakeTab {
+            tab,
+            selection,
+            calls,
+        }
     }
 
     /// 窗口是一个不挂在任何窗口上的 CAMetalLayer：不开窗口、不抢焦点（kelp-render
-    /// `tests/surface_layer.rs` 的做法）。字段按声明顺序 drop：Session 先放掉指着 layer 的
-    /// 渲染器，layer 后放。
+    /// `tests/surface_layer.rs` 的做法）。wgpu-hal 建 surface 时自己 retain 了 layer
+    /// （wgpu-hal 30.0.1 `metal/surface.rs:46-48`），字段按声明顺序 drop（Session 先放掉
+    /// 渲染器、layer 后放）只是多一层保险。
     #[cfg(target_os = "macos")]
     struct Offscreen {
         app: Session,
@@ -5442,10 +5729,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn paste_right_after_a_clipboard_write_reads_the_new_text() {
         let clip = clipboard();
         let mut app = session(&clip, Arc::new(NoWake));
-        let tab = TabList::default().open();
+        let tab = open_fake_tab(&mut app, "exec sleep 30", None).tab;
         // 同一批消息里：程序用 OSC 52 写剪贴板，紧跟着用户按 ⌘V。写要在这一批里就生效。
         app.main_message(MainMsg::CoreEvents(
             tab,
@@ -5463,8 +5751,8 @@ mod tests {
     fn paste_right_after_a_copy_reads_the_selection() {
         let clip = clipboard();
         let mut app = session(&clip, Arc::new(NoWake));
-        let (_, selection) = open_fake_tab(&mut app, "exec sleep 30", None);
-        *selection.lock().unwrap() = Some("copied".into());
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        *fake.selection.lock().unwrap() = Some("copied".into());
         // ⌘C 紧跟 ⌘V（键盘和菜单都落到 perform）。
         app.perform(Action::Copy);
         app.perform(Action::Paste);
@@ -5472,10 +5760,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn paste_right_after_copy_link_reads_the_link() {
         let clip = clipboard();
         let mut app = session(&clip, Arc::new(NoWake));
-        let tab = app.tabs.open();
+        let tab = open_fake_tab(&mut app, "exec sleep 30", None).tab;
         // 在链接上右键弹了菜单，选了 Copy link，紧跟着 ⌘V。
         app.context_target = Some(ContextTarget::Grid {
             tab,
@@ -5489,15 +5778,316 @@ mod tests {
         );
     }
 
+    fn clipboard_with(
+        fill: impl FnOnce(&mut FakeClipboard),
+    ) -> Rc<std::cell::RefCell<FakeClipboard>> {
+        let mut clip = FakeClipboard {
+            change_count: 1,
+            ..Default::default()
+        };
+        fill(&mut clip);
+        Rc::new(std::cell::RefCell::new(clip))
+    }
+
+    /// 只有图片：存成临时 PNG，粘贴它转义后的路径；同一份剪贴板内容再粘贴用同一个文件；
+    /// 退出时删掉。
+    #[test]
+    #[cfg(unix)]
+    fn pasting_an_image_pastes_the_path_of_a_saved_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG fake".to_vec();
+        let clip = clipboard_with(|c| c.png = Some(png.clone()));
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        app.perform(Action::Paste);
+        let dir = tmp
+            .path()
+            .join(format!("Kelp/paste/{}", std::process::id()));
+        let saved: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert_eq!(std::fs::read(&saved[0]).unwrap(), png);
+        let path = paste::escape_paths(&saved);
+        assert_eq!(fake.pasted(), [path.clone(), path]);
+        assert_eq!(
+            clip.borrow().png_reads,
+            1,
+            "the second paste reuses the file"
+        );
+        app.shutdown();
+        assert!(!saved[0].exists(), "removed on quit");
+    }
+
+    /// 图片太大：不粘贴，在窗口上提示（贴了没反应又没提示是最糟的）。
     #[test]
     #[cfg(target_os = "macos")]
-    fn frame_requests_belong_to_their_window() {
+    fn a_too_large_image_is_reported() {
+        let clip =
+            clipboard_with(|c| c.png_error = Some(paste::PngError::TooLarge { bytes: 100 << 20 }));
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        assert_eq!(
+            notices(&mut h.app),
+            [(
+                "Image is too large to paste".to_owned(),
+                "The image is about 105 MB. Images up to 67 MB can be pasted.".to_owned()
+            )]
+        );
+        assert_eq!(fake.pasted(), Vec::<String>::new());
+    }
+
+    /// 派发到现在为止的效果，收下这个窗口弹出的提示（标题、正文）。
+    #[cfg(target_os = "macos")]
+    fn notices(app: &mut Session) -> Vec<(String, String)> {
+        let mut notices = Vec::new();
+        drain(app, |effect| {
+            if let Effect::Window(WIN, WindowEffect::ShowSheet { sheet, .. }) = effect
+                && let crate::dialog::SheetSpec::Notice(notice) = sheet
+            {
+                notices.push((notice.title, notice.body));
+            }
+        });
+        notices
+    }
+
+    /// 读出来的 PNG 超过上限（读的时候没报，比如平台估算偏小）：存图前拦下，一样提示。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_image_over_the_limit_is_not_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clip = clipboard_with(|c| c.png = Some(vec![0; paste::MAX_IMAGE_BYTES + 1]));
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        assert_eq!(
+            notices(&mut h.app),
+            [(
+                "Image is too large to paste".to_owned(),
+                "The image is about 68 MB. Images up to 67 MB can be pasted.".to_owned()
+            )]
+        );
+        assert_eq!(fake.pasted(), Vec::<String>::new());
+        assert!(!tmp.path().join("Kelp").exists(), "nothing written");
+    }
+
+    /// 存不了图（临时目录的位置是个普通文件）：不粘贴，提示。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_image_that_cannot_be_saved_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("file");
+        std::fs::write(&base, b"").unwrap();
+        let clip = clipboard_with(|c| c.png = Some(b"\x89PNG fake".to_vec()));
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.paste_store = paste::PasteStore::in_dir(&base, std::process::id());
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        let shown = notices(&mut h.app);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].0, "Could not paste the image");
+        assert!(!shown[0].1.is_empty());
+        assert_eq!(fake.pasted(), Vec::<String>::new());
+    }
+
+    /// 有风险的粘贴在等确认时，⌘V（菜单照样会来）和拖放都不读剪贴板、不粘贴：
+    /// 不能换掉正在问的确认，也不能绕过它写进程序。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn nothing_is_pasted_while_a_confirm_is_open() {
+        let clip = clipboard_with(|c| c.text = Some("echo hi\n".into()));
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        assert!(h.app.window.as_ref().unwrap().sheets.asking(), "asks first");
+        assert_eq!(clip.borrow().reads.len(), 1);
+
+        {
+            let mut c = clip.borrow_mut();
+            c.change_count += 1;
+            c.text = Some("ls".into());
+        }
+        h.app.perform(Action::Paste);
+        assert_eq!(
+            clip.borrow().reads.len(),
+            1,
+            "the clipboard is not read again"
+        );
+
+        h.app.file_dropped(WIN, "/tmp/a.png".into());
+        h.app.tick(Instant::now());
+        assert_eq!(fake.pasted(), Vec::<String>::new());
+        assert!(
+            h.app.window.as_ref().unwrap().sheets.asking(),
+            "still asking"
+        );
+    }
+
+    /// pane 的子进程已经退出：粘贴了也没人读，剪贴板不读、图不存。
+    #[test]
+    #[cfg(unix)]
+    fn nothing_is_read_for_an_exited_pane() {
+        let clip = clipboard_with(|c| {
+            c.text = Some("x".into());
+            c.png = Some(b"png".to_vec());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.main_message(MainMsg::ChildExit(fake.tab, None));
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().reads, []);
+        assert_eq!(clip.borrow().png_reads, 0);
+    }
+
+    /// 启动时清掉已经不在的实例留下的粘贴图片，自己的留着。`measuring` 时这几步都不做。
+    #[test]
+    #[cfg(unix)]
+    fn start_sweeps_pastes_left_by_dead_instances() {
+        assert_eq!(
+            StartSteps::new(false),
+            StartSteps {
+                bin_dir: true,
+                ipc: true,
+                sweep_pastes: true
+            }
+        );
+        assert_eq!(
+            StartSteps::new(true),
+            StartSteps {
+                bin_dir: false,
+                ipc: false,
+                sweep_pastes: false
+            }
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        // 一个已经结束、被收掉的进程的 pid（理论上可能被复用，概率可以忽略）。
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let own = std::process::id();
+        for pid in [dead, own] {
+            let mut left = paste::PasteStore::in_dir(tmp.path(), pid);
+            left.save_png(Some(1), b"png").unwrap();
+            std::mem::forget(left);
+        }
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), own);
+        app.sweep_pastes();
+        let root = tmp.path().join("Kelp/paste");
+        assert!(!root.join(dead.to_string()).exists());
+        assert!(root.join(own.to_string()).exists());
+    }
+
+    /// 只有 TIFF、太大不转：没有 PNG 的大小可报，提示里不写数字，建议拖文件进来。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_image_too_large_to_convert_is_reported_without_a_size() {
+        let clip = clipboard_with(|c| c.png_error = Some(paste::PngError::TooLargeToConvert));
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        assert_eq!(
+            notices(&mut h.app),
+            [(
+                "Image is too large to paste".to_owned(),
+                "The image is too large to convert for pasting. Save it as a file and drag the \
+                 file into the window instead."
+                    .to_owned()
+            )]
+        );
+        assert_eq!(fake.pasted(), Vec::<String>::new());
+    }
+
+    /// 有文字也有图（Numbers 复制单元格）：贴文字，图片根本不读。
+    #[test]
+    #[cfg(unix)]
+    fn text_wins_over_an_image_and_the_image_is_not_read() {
+        let clip = clipboard_with(|c| {
+            c.text = Some("a1".into());
+            c.png = Some(b"png".to_vec());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        assert_eq!(fake.pasted(), ["a1"]);
+        assert_eq!(clip.borrow().png_reads, 0);
+    }
+
+    /// Finder 复制的文件：贴转义后的路径，空格分隔；不是绝对路径的丢掉。
+    #[test]
+    #[cfg(unix)]
+    fn pasting_files_pastes_their_escaped_paths() {
+        let clip = clipboard_with(|c| {
+            c.text = Some("a b.png".into());
+            c.files = vec![
+                "/tmp/a b.png".into(),
+                "relative.png".into(),
+                "/tmp/c.png".into(),
+            ];
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        assert_eq!(fake.pasted(), ["/tmp/a\\ b.png /tmp/c.png"]);
+        assert_eq!(clip.borrow().reads, [], "the file name text is not read");
+    }
+
+    /// 没有 pane 可贴：剪贴板一样都不读（不会为它存图）。
+    #[test]
+    fn nothing_is_read_without_a_pane() {
+        let clip = clipboard_with(|c| {
+            c.text = Some("x".into());
+            c.png = Some(b"png".to_vec());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().reads, []);
+        assert_eq!(clip.borrow().png_reads, 0);
+    }
+
+    /// 一次拖进来几个文件（winit 一个文件一个事件）：攒到 tick 一次粘贴，空格分隔。别的窗口的
+    /// 不算。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn dropped_files_are_pasted_together_on_tick() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.file_dropped(WIN, "/tmp/a b.png".into());
+        h.app.file_dropped(WindowId(99), "/tmp/other.png".into());
+        h.app.file_dropped(WIN, "/tmp/c.png".into());
+        assert_eq!(fake.pasted(), Vec::<String>::new(), "not before tick");
+        h.app.tick(Instant::now());
+        assert_eq!(fake.pasted(), ["/tmp/a\\ b.png /tmp/c.png"]);
+        h.app.tick(Instant::now());
+        assert_eq!(fake.pasted().len(), 1, "pasted once");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn frame_requests_name_their_window() {
         let clip = clipboard();
         let h = offscreen(session(&clip, Arc::new(NoWake)));
         h.app.redraw();
-        assert!(!h.app.take_frame_wanted(WindowId(2)), "not that window");
-        assert!(h.app.take_frame_wanted(WIN));
-        assert!(!h.app.take_frame_wanted(WIN), "taken once");
+        h.app.redraw();
+        let mut wanted = Vec::new();
+        h.app.take_frames_wanted(&mut wanted);
+        assert_eq!(wanted, [WIN], "requested twice, drawn once");
+        wanted.clear();
+        h.app.take_frames_wanted(&mut wanted);
+        assert_eq!(wanted, [], "taken once");
     }
 
     /// 没有标题的 tab 有了输出：按 shell 的工作目录算出后备标题，经效果设成窗口标题。
