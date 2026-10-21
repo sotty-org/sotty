@@ -819,6 +819,26 @@ impl App {
         self.agent_changed(tab);
     }
 
+    /// 有输出、或者前台可能换了：没有标题的 pane 按需重算后备标题（`Pane::title_activity`，
+    /// 限频），变了就更新窗口标题和 tab 栏。
+    fn title_activity(&mut self, tab: TabId) {
+        let changed = self
+            .panes
+            .get_mut(&tab)
+            .is_some_and(|pane| pane.title_activity(Instant::now()));
+        if changed {
+            self.title_changed(tab);
+        }
+    }
+
+    /// 显示的标题变了：活动 tab 的话窗口标题跟着变；tab 栏显示每个 tab 的标题，后台 tab 也要重画。
+    fn title_changed(&mut self, tab: TabId) {
+        if self.tabs.active() == Some(tab) {
+            self.update_title();
+        }
+        self.redraw();
+    }
+
     /// 有输出、或者 shell 开始一条命令时，请求一次进程探测（每个 pane 每秒最多一次）。
     fn maybe_probe(&mut self, tab: TabId) {
         let Some(prober) = &self.prober else { return };
@@ -859,6 +879,14 @@ impl App {
             .collect();
         for tab in due {
             self.maybe_probe(tab);
+        }
+        let retitled: Vec<TabId> = self
+            .panes
+            .iter_mut()
+            .filter_map(|(&tab, pane)| pane.title_timer(now).then_some(tab))
+            .collect();
+        for tab in retitled {
+            self.title_changed(tab);
         }
         self.mark_active_seen();
         self.redraw();
@@ -1005,9 +1033,7 @@ impl App {
         let Some(w) = &self.window else { return };
         let title = self
             .active_pane()
-            .map(|pane| pane.title.as_str())
-            .filter(|t| !t.is_empty())
-            .unwrap_or("Kelp");
+            .map_or("Kelp", |pane| pane.title.as_str());
         w.window.set_title(title);
     }
 
@@ -1539,18 +1565,13 @@ impl App {
     }
 
     fn handle_core_events(&mut self, tab: TabId, events: Vec<TermEvent>) {
-        let active = self.tabs.active() == Some(tab);
         for event in events {
             match event {
                 TermEvent::Title(title) => {
                     if let Some(pane) = self.panes.get_mut(&tab) {
                         pane.set_title(&title);
                     }
-                    // tab 栏显示每个 tab 的标题，后台 tab 改标题也要重画。
-                    if active {
-                        self.update_title();
-                    }
-                    self.redraw();
+                    self.title_changed(tab);
                 }
                 TermEvent::ClipboardStore { kind, data } => self.store_clipboard(kind, data),
                 // 读取默认拒绝，不应答（§3.5）。
@@ -1572,6 +1593,7 @@ impl App {
                         pane.last_probe = None;
                     }
                     self.agent_changed(tab);
+                    self.title_activity(tab);
                 }
                 // 开始跑一条命令：可能就是 claude / codex，马上探测一次。
                 TermEvent::CommandStart => {
@@ -1579,6 +1601,7 @@ impl App {
                         pane.last_probe = None;
                     }
                     self.maybe_probe(tab);
+                    self.title_activity(tab);
                 }
                 other => debug!("{tab:?}: {other:?}"),
             }
@@ -1868,10 +1891,10 @@ impl App {
             .iter()
             .map(|id| {
                 let pane = self.panes.get(&id);
-                let title = pane
-                    .map(|p| p.title.clone())
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| "Shell".to_owned());
+                let title = pane.map_or_else(
+                    || crate::pane::DEFAULT_TITLE.to_owned(),
+                    |p| p.title.clone(),
+                );
                 TabItem {
                     title,
                     status: pane.and_then(|p| p.tab_status(now)),
@@ -2887,6 +2910,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // agent 在输出：顺便确认一下前台跑的是谁（限频）。
                 self.maybe_probe(tab);
+                self.title_activity(tab);
                 // 后台 tab 照常解析，但不画。活动 tab 有输出：光标重新开始闪。
                 if self.tabs.active() == Some(tab) {
                     self.blink.activity(Instant::now());
