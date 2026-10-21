@@ -815,6 +815,27 @@ mod store {
                 "{stamp}"
             );
         }
+
+        /// 基准（paste-image.md §12 的【待测】）：主线程上 `save_png` 写一张正好
+        /// [`MAX_IMAGE_BYTES`] 的图要多久。内容是随机字节，每次换一个 change_count，都新建文件。
+        /// 写在临时目录里，不碰 `$TMPDIR/Kelp`。
+        /// 跑法：`cargo test --release -p kelp-appcore --lib bench_save_png -- --ignored --nocapture`
+        #[test]
+        #[ignore = "benchmark"]
+        fn bench_save_png_at_the_limit() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut store = PasteStore::in_dir(tmp.path(), 42);
+            let mut png = vec![0u8; MAX_IMAGE_BYTES];
+            getrandom::fill(&mut png).unwrap();
+            let mut times = Vec::new();
+            for count in 0..5 {
+                let start = std::time::Instant::now();
+                let path = store.save_png(Some(count), &png).unwrap();
+                times.push(start.elapsed());
+                assert_eq!(fs::metadata(&path).unwrap().len(), MAX_IMAGE_BYTES as u64);
+            }
+            eprintln!("save_png {MAX_IMAGE_BYTES} bytes, 5 files: {times:?}");
+        }
     }
 }
 
