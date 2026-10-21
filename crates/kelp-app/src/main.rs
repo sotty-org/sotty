@@ -21,6 +21,7 @@ mod probe;
 mod reload;
 mod sanitize;
 mod scrollbar;
+mod settings;
 mod shell_integration;
 mod status;
 mod tabbar;
