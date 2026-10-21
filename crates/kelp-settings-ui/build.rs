@@ -9,9 +9,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// 没设 MACOSX_DEPLOYMENT_TARGET 时的最低系统，和 `scripts/package-macos.sh` 的 `min_macos`
-/// 相同（打包时它设这个变量）。
-const DEFAULT_MIN_MACOS: &str = "14.0";
+/// Swift 代码的最低系统：没设 MACOSX_DEPLOYMENT_TARGET 或者设得更低时用它。和
+/// `scripts/package-macos.sh` 的 `min_macos` 相同（打包时它设这个变量）。设得更低时 swiftc 编不过
+/// （`formStyle` 要 macOS 13），整个 kelp 都编不出来，所以往上抬，不跟着降。
+const MIN_MACOS: &str = "14.0";
 
 /// swiftc 最多跑这么久。卡住时（比如 Xcode 在等许可协议、模块缓存被锁）不让构建一直挂着。
 const SWIFTC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -47,11 +48,20 @@ fn main() {
     let sdk = xcrun(&["--sdk", "macosx", "--show-sdk-path"]);
     let swiftc = PathBuf::from(xcrun(&["--sdk", "macosx", "--find", "swiftc"]));
     println!("cargo:rerun-if-changed={}", swiftc.display());
+    // `xcode-select -s` 换的是这个链接，xcrun 找到的 swiftc 和 SDK 跟着变。
+    println!("cargo:rerun-if-changed=/var/db/xcode_select_link");
     println!("cargo:rerun-if-changed={sdk}/SDKSettings.json");
-    let min_macos = env::var("MACOSX_DEPLOYMENT_TARGET")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_MIN_MACOS.to_owned());
+    let min_macos = match env::var("MACOSX_DEPLOYMENT_TARGET") {
+        Ok(v) if !v.is_empty() && version(&v) >= version(MIN_MACOS) => v,
+        Ok(v) if !v.is_empty() => {
+            println!(
+                "cargo:warning=MACOSX_DEPLOYMENT_TARGET={v} is below what the settings window \
+                 needs; building its Swift code for macOS {MIN_MACOS}"
+            );
+            MIN_MACOS.to_owned()
+        }
+        _ => MIN_MACOS.to_owned(),
+    };
     let release = env::var("PROFILE").as_deref() == Ok("release");
 
     let mut cmd = Command::new(&swiftc);
@@ -108,6 +118,15 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) {
             Err(e) => panic!("could not wait for {cmd:?}: {e}"),
         }
     }
+}
+
+/// "13.5" → [13, 5, 0]，按数字比较（补齐三段，"14" 和 "14.0" 相等）。认不出的部分当 0。
+fn version(v: &str) -> [u32; 3] {
+    let mut out = [0; 3];
+    for (slot, part) in out.iter_mut().zip(v.trim().split('.')) {
+        *slot = part.parse().unwrap_or(0);
+    }
+    out
 }
 
 fn xcrun(args: &[&str]) -> String {
