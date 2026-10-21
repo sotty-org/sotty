@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::dialog::Sheets;
 use crate::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
 use crate::host::{AppEffect, CursorShape, EffectQueue, Host, WindowEffect};
-use crate::input::{HeldKeys, KeyInput, closes_exited_tab};
+use crate::input::{HeldKeys, KeyInput, closes_exited_pane};
 use crate::main_queue::{MainQueue, MainSender, Waker};
 use crate::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
 use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, KeyState, TermEvent, ViewportScroll};
@@ -33,18 +33,19 @@ use kelp_render::{
 use crate::bin_dir;
 use crate::chrome::{self, Chrome, ChromeInput, SidebarDrag, SidebarState, TabPlacement};
 use crate::commands::{self, Action, CommandState, Dispatch, Platform};
-use crate::config::{self, Config, ThemeSpec, WindowConfig};
+use crate::config::{self, Config, SplitFill, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
 use crate::frame::{Wake, window_wake};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
-use crate::pane_tree::PaneId;
+use crate::pane_tree::{Direction, Layout, LayoutParams, PaneId, PaneTree, SplitDir};
 use crate::panes::Panes;
 use crate::paste::{self, PasteSource};
 use crate::probe;
 use crate::reload;
 use crate::setup::{CoreFactory, render_config, term_config};
 use crate::shell_integration;
+use crate::split_chrome;
 use crate::state_file;
 use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
@@ -217,6 +218,10 @@ struct WindowState {
     status: Option<(Option<String>, Rect, UiColors)>,
     /// 浮层滚动条的绘制命令（每帧按状态重建，命令只有一两条）。
     scroll_ui: UiList,
+    /// 上一帧活动 tab 的布局（每帧重算，复用分配），和按它生成的分隔线、失焦变暗
+    /// （`split_chrome`，每帧重建）。
+    split_layout: Layout,
+    split_ui: UiList,
     /// GPU 设备丢了：提示过一次，之后不再画帧。
     gpu: crate::gpu_loss::GpuLoss,
     /// 前端推送的标题栏几何（[`Session::set_titlebar`]）。
@@ -317,10 +322,10 @@ pub struct Session {
     blink: crate::blink::Blink,
     /// 为光标和文字闪烁定的下一次醒来（两者较早的那个），到点重画。
     blink_wake_at: Option<Instant>,
-    /// 上一帧画出来的活动 pane 里有没有闪烁的字（SGR 5）：有才为文字闪烁定时醒来。
+    /// 上一帧画出来的 pane 里有没有闪烁的字（SGR 5）：有才为文字闪烁定时醒来。
     text_blinking: bool,
-    /// 上一帧画的是哪个 tab、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
-    scroll_seen: Option<(TabId, usize)>,
+    /// 上一帧的焦点 pane 是哪个、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
+    scroll_seen: Option<(PaneId, usize)>,
     /// 为 agent 定的下一次醒来（融合窗口结束、补探测）。到点后在 about_to_wait 里处理。
     agent_wake_at: Option<Instant>,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
@@ -335,7 +340,7 @@ pub struct Session {
     font_size: f32,
     /// Dock 图标：哪些 tab 跳过了，以及现在显示的角标（变了才设）。
     #[cfg(target_os = "macos")]
-    attention: crate::attention::Attention,
+    attention: crate::attention::Attention<PaneId>,
     #[cfg(target_os = "macos")]
     dock_badge: Option<String>,
     /// ⌘V 只有图片时存的临时 PNG（[`paste::PasteStore`]），退出时删掉。
@@ -442,23 +447,55 @@ impl Session {
         }
     }
 
-    /// 渲染器报告了新网格（窗口尺寸或 scale factor 变了）。
-    fn grid_changed(&mut self, grid: GridSize) {
+    /// 网格区域或格子大小可能变了（窗口尺寸、scale factor、字体），按现在的区域重算网格。
+    fn grid_changed(&mut self) {
         if let Some(w) = &mut self.window {
-            w.grid.update(grid);
+            w.sync_grid();
         }
         self.redraw();
     }
 
-    /// 把待处理的网格应用到所有 pane：先在锁内 reflow 内核，再通知子进程（§4.2）。
-    /// 后台 tab 也立即 resize，否则切过去时会先看到按旧尺寸画的一帧。返回是否 resize 了。
+    /// 某个 tab 的 pane 树改了布局：下一帧按新布局 resize 那些 pane，并重画。还原放大、关掉
+    /// 放大时的别的 pane 这类焦点没变的改动，也可能露出原来藏着的 pane，它的 done 算看过了。
+    fn panes_relaid(&mut self) {
+        if let Some(w) = &mut self.window {
+            w.grid.invalidate();
+        }
+        self.mark_active_seen();
+        self.redraw();
+    }
+
+    /// 把待处理的网格应用到所有 pane：每个 tab 按自己的布局给每个 pane 算网格，先在锁内
+    /// reflow 内核，再通知子进程（§4.2）。后台 tab 也立即 resize，否则切过去时会先看到按
+    /// 旧尺寸画的一帧。放大的 tab 只 resize 放大的 pane，别的等还原后再改。返回是否
+    /// resize 了。
     fn apply_pending_grid(&mut self) -> bool {
-        let Some(grid) = self.window.as_mut().and_then(|w| w.grid.take_pending()) else {
+        let Some(w) = &mut self.window else {
+            return false;
+        };
+        let Some(grid) = w.grid.take_pending() else {
             return false;
         };
         debug!("grid resized to {}x{}", grid.cols, grid.rows);
-        for pane in self.panes.values_mut() {
-            pane.resize(grid);
+        let params = layout_params(w);
+        let mut layout = Layout::default();
+        let mut sizes = Vec::new();
+        for tab in self.tabs.iter() {
+            let Some(tree) = self.panes.tree(tab) else {
+                continue;
+            };
+            tree.layout(&params, &mut layout);
+            sizes.extend(
+                layout
+                    .panes
+                    .iter()
+                    .map(|&(id, rect)| (id, w.renderer.grid_size_for(rect))),
+            );
+        }
+        for (id, size) in sizes {
+            if let Some(pane) = self.panes.get_mut(id) {
+                pane.resize(size);
+            }
         }
         true
     }
@@ -486,57 +523,11 @@ impl Session {
             .as_ref()
             .map(|w| w.grid.current())
             .expect("window before tabs");
-        if let Some(factory) = &self.core_factory {
-            // 终端的颜色和渲染器当前的主题一致。
-            let palette = self
-                .window
-                .as_ref()
-                .map(|w| w.renderer.theme().palette())
-                .unwrap_or_else(|| Theme::dark().palette());
-            let core = factory(&term_config(
-                grid,
-                self.clipboard_policy,
-                palette,
-                self.version,
-            ));
-            let gate = WakeupGate::default();
+        if self.core_factory.is_some() {
             let pane_id = self.panes.alloc();
-            let listener = ProxyListener {
-                pane: pane_id,
-                main_tx: self.main_tx.clone(),
-                gate: gate.clone(),
-            };
-            // hook 继承 KELP_SOCKET，就知道该连哪个实例（设计草案 §2.2、§6.1）。
-            let mut env: Vec<_> = self
-                .ipc
-                .as_ref()
-                .map(|h| ("KELP_SOCKET".to_owned(), h.path().display().to_string()))
-                .into_iter()
-                .collect();
-            // 命令行工具所在的目录，zsh 集成把它加进 PATH（app 不改 PATH，见 bin_dir）。
-            #[cfg(unix)]
-            env.extend(bin_dir::env_for(self.bin_dir.as_ref()));
-            // zsh 的 shell integration（docs/design/shell-integration.md）。
-            #[cfg(unix)]
-            env.extend(shell_integration::env(
-                self.config.shell.integration,
-                &kelp_term::pty::default_shell(),
-                shell_integration::zsh_dir(),
-                std::env::var_os("ZDOTDIR").as_deref(),
-            ));
-            let options = SpawnOptions {
-                env,
-                cwd,
-                ..Default::default()
-            };
-            match Pane::spawn(core, grid, options, gate, listener) {
-                Ok(pane) => {
-                    info!("pane {} started, pid {}", pane.pane_id, pane.child_pid());
-                    self.tokens.insert(&pane.pane_id, pane.token());
-                    self.panes.add_tab(id, pane_id, pane);
-                }
-                Err(err) => {
-                    warn!("failed to start shell: {err}");
+            match self.spawn_pane(pane_id, grid, cwd) {
+                Some(pane) => self.panes.add_tab(id, pane_id, pane),
+                None => {
                     self.tabs.close(id);
                     if self.tabs.is_empty() {
                         self.effects.push_app(AppEffect::Quit);
@@ -547,6 +538,218 @@ impl Session {
         }
         info!("opened {id:?}, {} tabs", self.tabs.len());
         self.tab_switched(previous);
+    }
+
+    /// 起一个 pane 的 shell（新 tab、分屏），`id` 是给它分好的号。没有内核后端、或者 shell
+    /// 起不来时是 None。
+    fn spawn_pane(
+        &mut self,
+        id: PaneId,
+        grid: GridSize,
+        cwd: Option<std::path::PathBuf>,
+    ) -> Option<Pane> {
+        let factory = self.core_factory.as_ref()?;
+        // 终端的颜色和渲染器当前的主题一致。
+        let palette = self
+            .window
+            .as_ref()
+            .map(|w| w.renderer.theme().palette())
+            .unwrap_or_else(|| Theme::dark().palette());
+        let core = factory(&term_config(
+            grid,
+            self.clipboard_policy,
+            palette,
+            self.version,
+        ));
+        let gate = WakeupGate::default();
+        let listener = ProxyListener {
+            pane: id,
+            main_tx: self.main_tx.clone(),
+            gate: gate.clone(),
+        };
+        // hook 继承 KELP_SOCKET，就知道该连哪个实例（设计草案 §2.2、§6.1）。
+        let mut env: Vec<_> = self
+            .ipc
+            .as_ref()
+            .map(|h| ("KELP_SOCKET".to_owned(), h.path().display().to_string()))
+            .into_iter()
+            .collect();
+        // 命令行工具所在的目录，zsh 集成把它加进 PATH（app 不改 PATH，见 bin_dir）。
+        #[cfg(unix)]
+        env.extend(bin_dir::env_for(self.bin_dir.as_ref()));
+        // zsh 的 shell integration（docs/design/shell-integration.md）。
+        #[cfg(unix)]
+        env.extend(shell_integration::env(
+            self.config.shell.integration,
+            &kelp_term::pty::default_shell(),
+            shell_integration::zsh_dir(),
+            std::env::var_os("ZDOTDIR").as_deref(),
+        ));
+        let options = SpawnOptions {
+            env,
+            cwd,
+            ..Default::default()
+        };
+        match Pane::spawn(core, grid, options, gate, listener) {
+            Ok(pane) => {
+                info!("pane {} started, pid {}", pane.pane_id, pane.child_pid());
+                self.tokens.insert(&pane.pane_id, pane.token());
+                Some(pane)
+            }
+            Err(err) => {
+                warn!("failed to start shell: {err}");
+                None
+            }
+        }
+    }
+
+    /// 把活动 tab 的焦点 pane 一分为二，新 pane 在 `dir` 那一边并拿到焦点。放不下（或者嵌套
+    /// 太深）时什么都不做，不响铃（splits.md §1）。新 pane 的工作目录和新 tab 一样按
+    /// [`new_tab_cwd`] 从原来的焦点 pane 取；改名作用于 tab，tab 改过名的话新 pane 也叫这个名字。
+    fn split(&mut self, dir: SplitDir) {
+        let Some(tab) = self.tabs.active() else {
+            return;
+        };
+        let Some(source) = self.panes.focused_id(tab) else {
+            return;
+        };
+        let Some(w) = &self.window else { return };
+        let params = layout_params(w);
+        let id = self.panes.alloc();
+        if !self.panes.split(tab, dir, id, &params) {
+            debug!("no room to split {source:?} {dir:?}");
+            return;
+        }
+        let mut layout = Layout::default();
+        if let Some(tree) = self.panes.tree(tab) {
+            tree.layout(&params, &mut layout);
+        }
+        let grid = layout
+            .rect_of(id)
+            .map_or(w.grid.current(), |rect| w.renderer.grid_size_for(rect));
+        let source_pane = self.panes.get(source);
+        let custom = source_pane.and_then(Pane::custom_title).map(str::to_owned);
+        let cwd = new_tab_cwd(
+            source_pane.and_then(Pane::working_dir),
+            std::env::var_os("HOME").map(std::path::PathBuf::from),
+        );
+        match self.spawn_pane(id, grid, cwd) {
+            Some(mut pane) => {
+                if custom.is_some() {
+                    pane.set_custom_title(custom.as_deref());
+                }
+                self.panes.insert(id, pane);
+            }
+            None => {
+                // 树回到分之前的样子，焦点也回到原来的 pane。
+                self.panes.close(id);
+                return;
+            }
+        }
+        info!("split {source:?} {dir:?} into {id:?}");
+        self.pane_focus_changed(tab, Some(source));
+        self.panes_relaid();
+    }
+
+    /// 对活动 tab 的 pane 树做一件事（切焦点、挪分隔线、等分、放大）。之后焦点换了就走
+    /// [`Session::pane_focus_changed`]，再按新布局 resize、重画（布局没变时 resize 什么也不发）。
+    fn with_active_tree(&mut self, f: impl FnOnce(&mut PaneTree, &LayoutParams)) {
+        let Some(tab) = self.tabs.active() else {
+            return;
+        };
+        let Some(w) = &self.window else { return };
+        let params = layout_params(w);
+        let Some(tree) = self.panes.tree_mut(tab) else {
+            return;
+        };
+        let previous = tree.focused();
+        f(tree, &params);
+        self.pane_focus_changed(tab, Some(previous));
+        self.panes_relaid();
+    }
+
+    /// tab 里的焦点 pane 换了（切换、分屏、关 pane）之后。`previous` 是原来的焦点 pane，已经
+    /// 关掉了也照样给。组字属于原来的 pane，取消掉（splits.md §5）；鼠标手势同理。活动 tab 的
+    /// 话给新旧 pane 发焦点上报、光标从亮开始、更新窗口标题。
+    fn pane_focus_changed(&mut self, tab: TabId, previous: Option<PaneId>) {
+        let current = self.panes.focused_id(tab);
+        if previous == current {
+            return;
+        }
+        if let Some(id) = previous {
+            self.cancel_composition_of(id);
+        }
+        if self.tabs.active() != Some(tab) {
+            return;
+        }
+        self.end_mouse_gesture(previous);
+        self.blink.activity(Instant::now());
+        let focused = self.window.as_ref().is_some_and(|w| w.focused);
+        if let Some(pane) = previous.and_then(|id| self.panes.get(id)) {
+            pane.focus(false);
+        }
+        if let Some(pane) = current.and_then(|id| self.panes.get(id)) {
+            pane.focus(focused);
+        }
+        self.mark_active_seen();
+        self.update_title();
+    }
+
+    /// ⌘W：关焦点 pane。tab 里只剩它时等于关 tab（[`Session::close_tab_asking`]），否则 pane 里
+    /// 有任务在跑时先问。
+    fn close_pane_asking(&mut self, id: PaneId) {
+        let Some(tab) = self.panes.tab_of(id) else {
+            return;
+        };
+        if self.panes.tree(tab).is_none_or(|tree| tree.len() <= 1) {
+            self.close_tab_asking(tab);
+            return;
+        }
+        match self.panes.get(id).and_then(Pane::running_process) {
+            Some(name) => {
+                let (title, body) = crate::closing::close_pane_prompt(&name);
+                self.ask(
+                    Pending::ClosePane { tab, pane: id },
+                    confirm_spec(title, body, "Close"),
+                );
+            }
+            None => self.close_pane(id),
+        }
+    }
+
+    /// 关一个 pane：tab 里还有别的 pane 时只关它，焦点给兄弟子树里离它最近的 pane，空出来的
+    /// 地方归兄弟；是最后一个时关 tab。已经不在了（确认期间自己关掉了）时什么都不做。
+    fn close_pane(&mut self, id: PaneId) {
+        let Some(tab) = self.panes.tab_of(id) else {
+            return;
+        };
+        if self.panes.tree(tab).is_none_or(|tree| tree.len() <= 1) {
+            self.close_tab(tab);
+            return;
+        }
+        let previous = self.panes.focused_id(tab);
+        // 组字、鼠标手势属于它的话先结束（pane 还在，ImeCancel 之类照常发）。
+        self.cancel_composition_of(id);
+        if previous == Some(id) && self.tabs.active() == Some(tab) {
+            self.end_mouse_gesture(Some(id));
+        }
+        // 针对这个 pane 的确认（关它、往里粘贴）没有意义了。
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &mut self.window {
+            let (dropped, effects) = w.sheets.pane_closed(id);
+            self.effects.push_sheets(w.id, effects);
+            if let Some(pending) = dropped {
+                debug!("dropped {pending:?} with its pane");
+            }
+        }
+        // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
+        let (outcome, pane) = self.panes.close(id);
+        if let Some(pane) = pane {
+            self.tokens.remove(&pane.pane_id);
+        }
+        info!("closed {id:?} in {tab:?}: {outcome:?}");
+        self.pane_focus_changed(tab, previous);
+        self.panes_relaid();
     }
 
     /// ⌘K：活动 pane 清到开头（[`Pane::clear_to_start`]）。没有活动 pane 时是 None。
@@ -560,10 +763,14 @@ impl Session {
         Some(outcome)
     }
 
-    /// Rename Tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
+    /// Rename Tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。名字作用于 tab：分屏时
+    /// tab 里每个 pane 都设上，焦点换到哪个 pane 都显示这个名字（分屏时新 pane 也跟着设）。
     fn rename_tab(&mut self, id: TabId, name: Option<&str>) {
-        if let Some(pane) = self.panes.focused_mut(id) {
-            pane.set_custom_title(name);
+        let ids = self.panes.tree(id).map(PaneTree::panes).unwrap_or_default();
+        for pane in ids {
+            if let Some(pane) = self.panes.get_mut(pane) {
+                pane.set_custom_title(name);
+            }
         }
         self.update_title();
         self.redraw();
@@ -638,7 +845,7 @@ impl Session {
                 self.cancel_composition(id);
             }
             // 拖动中切走：手势也属于原来那个 tab。等确认的粘贴同理，作废。
-            self.end_mouse_gesture(previous);
+            self.end_mouse_gesture(previous.and_then(|id| self.panes.focused_id(id)));
             #[cfg(target_os = "macos")]
             if let Some(w) = &mut self.window {
                 let (_, effects) = w.sheets.withdraw(|p| matches!(p, Pending::Paste { .. }));
@@ -657,13 +864,26 @@ impl Session {
         self.redraw();
     }
 
-    /// 用户看到了活动 tab（切过去、或者窗口重新拿到焦点）：它的 done 不再算未读。
+    /// 用户看到了活动 tab（切过去、窗口重新拿到焦点，或者布局变了露出了原来藏着的 pane）：
+    /// 它的 done 不再算未读。分屏时 tab 里画出来的 pane 都看得到（[`shown`]）。
     fn mark_active_seen(&mut self) {
         let focused = self.window.as_ref().is_some_and(|w| w.focused);
-        if let Some(pane) = self.tabs.active().and_then(|id| self.panes.focused_mut(id))
-            && focused
-        {
-            pane.mark_seen(Instant::now());
+        let Some(tree) = self.tabs.active().and_then(|id| self.panes.tree(id)) else {
+            return;
+        };
+        if !focused {
+            return;
+        }
+        let seen: Vec<PaneId> = tree
+            .panes()
+            .into_iter()
+            .filter(|&id| shown(tree, id))
+            .collect();
+        let now = Instant::now();
+        for id in seen {
+            if let Some(pane) = self.panes.get_mut(id) {
+                pane.mark_seen(now);
+            }
         }
     }
 
@@ -816,9 +1036,19 @@ impl Session {
         self.tabs
             .iter()
             .enumerate()
-            .filter_map(|(tab_index, id)| {
-                let pane = self.panes.focused(id)?;
-                Some(pane.session_info(tab_index, active == Some(id), reveal))
+            .flat_map(|(tab_index, tab)| {
+                // 分屏时列出每个 pane；active 是活动 tab 的焦点 pane。
+                let focused = self.panes.focused_id(tab);
+                self.panes
+                    .tree(tab)
+                    .map(PaneTree::panes)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(move |id| {
+                        let pane = self.panes.get(id)?;
+                        let active = active == Some(tab) && focused == Some(id);
+                        Some(pane.session_info(tab_index, active, reveal))
+                    })
             })
             .collect()
     }
@@ -896,7 +1126,14 @@ impl Session {
     /// 换了。所以在 `set_ime_allowed(false)` 排在后面的那个 `Ime::Disabled` 到来之前，
     /// 丢掉所有 Preedit/Commit，免得提交的字落进新 tab。
     fn cancel_composition(&mut self, tab: TabId) {
-        let Some(pane) = self.panes.focused_mut(tab) else {
+        if let Some(id) = self.panes.focused_id(tab) {
+            self.cancel_composition_of(id);
+        }
+    }
+
+    /// 输入法正在 `id` 上组字的话取消它（切走焦点、关掉 pane）。
+    fn cancel_composition_of(&mut self, id: PaneId) {
+        let Some(pane) = self.panes.get_mut(id) else {
             return;
         };
         if !pane.composing {
@@ -907,6 +1144,10 @@ impl Session {
         if let Some(w) = &self.window {
             self.effects.push_window(w.id, WindowEffect::ImeCancel);
         }
+    }
+
+    fn active_pane_id(&self) -> Option<PaneId> {
+        self.tabs.active().and_then(|id| self.panes.focused_id(id))
     }
 
     fn active_pane(&self) -> Option<&Pane> {
@@ -928,6 +1169,26 @@ impl Session {
         let previous = self.tabs.active();
         match action {
             Action::NewTab => self.open_tab(),
+            Action::Close => {
+                if let Some(id) = self.active_pane_id() {
+                    self.close_pane_asking(id);
+                }
+            }
+            Action::Split(dir) => self.split(dir),
+            Action::PrevPane => self.with_active_tree(|tree, _| tree.focus_cycle(-1)),
+            Action::NextPane => self.with_active_tree(|tree, _| tree.focus_cycle(1)),
+            Action::FocusPane(dir) => self.with_active_tree(|tree, p| {
+                tree.focus_dir(dir, p);
+            }),
+            Action::MoveDivider(dir) => {
+                if let Some(step) = self.window.as_ref().map(|w| divider_step(w, dir)) {
+                    self.with_active_tree(|tree, p| {
+                        tree.nudge(dir, step, p);
+                    });
+                }
+            }
+            Action::EqualizePanes => self.with_active_tree(|tree, p| tree.equalize(p)),
+            Action::ZoomPane => self.with_active_tree(|tree, _| tree.toggle_zoom()),
             Action::CloseTab => {
                 if let Some(id) = previous {
                     self.close_tab_asking(id);
@@ -1312,6 +1573,10 @@ impl Session {
             self.theme_problems = resolved.problems;
             self.apply_theme(resolved.theme);
         }
+        // 失焦变暗的设置每帧读，重画一帧就用上了。
+        if changes.window {
+            self.redraw();
+        }
         // tab_position 变了、sidebar_width 改了侧栏宽度（`reload_config` 里）都要重新划分窗口。
         self.relayout_if_changed();
         font
@@ -1361,8 +1626,7 @@ impl Session {
         w.status_ui = UiList::new(w.renderer.text_measurer());
         w.tab_bar = None;
         w.status = None;
-        let grid = w.renderer.grid_size_for(w.chrome.grid);
-        self.grid_changed(grid);
+        self.grid_changed();
     }
 
     /// 换字号，限制在配置允许的范围里。只记下要的字号，在 `about_to_wait` 里由
@@ -1394,28 +1658,38 @@ impl Session {
         use crate::attention::{TabView, badge_count, badge_label};
         let focused = self.window.as_ref().is_some_and(|w| w.focused);
         let active = self.tabs.active();
-        let views: Vec<TabView> = self
-            .tabs
-            .iter()
-            .filter_map(|tab| {
-                let pane = self.panes.focused(tab)?;
-                Some(TabView {
-                    tab,
+        // 分屏时角标按 tab 数、按 pane 判断，跳不跳按 pane 记（attention.rs）。用户看得到的
+        // pane 和 `mark_active_seen` 算已读的是同一批：活动 tab 里画出来的（[`shown`]），放大时
+        // 藏起来的 pane 算没在看。
+        let mut tabs = Vec::new();
+        let mut panes: Vec<TabView<PaneId>> = Vec::new();
+        for tab in self.tabs.iter() {
+            let Some(tree) = self.panes.tree(tab) else {
+                continue;
+            };
+            let start = panes.len();
+            for id in tree.panes() {
+                let Some(pane) = self.panes.get(id) else {
+                    continue;
+                };
+                panes.push(TabView {
+                    tab: id,
                     status: pane.tab_status(now),
-                    visible: focused && active == Some(tab),
+                    visible: focused && active == Some(tab) && shown(tree, id),
                     agent_done: pane
                         .agent
                         .status(now)
                         .is_some_and(|s| s.state == kelp_agents::AgentState::Done),
-                })
-            })
-            .collect();
-        let label = badge_label(badge_count(&views));
+                });
+            }
+            tabs.push(start..panes.len());
+        }
+        let label = badge_label(badge_count(tabs.into_iter().map(|r| &panes[r])));
         if label != self.dock_badge {
             self.effects.push_app(AppEffect::DockBadge(label.clone()));
             self.dock_badge = label;
         }
-        if self.attention.update(&views, self.app_active) {
+        if self.attention.update(&panes, self.app_active) {
             self.effects.push_app(AppEffect::RequestAttention);
         }
     }
@@ -1605,25 +1879,33 @@ impl Session {
         let Some(tab) = self.tabs.active() else {
             return;
         };
-        let Some(pane) = self.panes.focused(tab) else {
+        let Some(pane_id) = self.panes.focused_id(tab) else {
+            return;
+        };
+        let Some(pane) = self.panes.get(pane_id) else {
             return;
         };
         let bracketed = pane.core().lock().modes().bracketed_paste;
         match kelp_core::paste_risk(&text, bracketed) {
-            None => self.send_paste(tab, &text),
+            None => self.send_paste(pane_id, &text),
             Some(risk) => {
                 let (title, body) = paste_prompt(risk);
                 // 同一个 tab 已经在问了：sheet 挡着窗口，不再叠一个（dialog 忽略相同的请求）。
                 self.ask(
-                    Pending::Paste { tab, text },
+                    Pending::Paste {
+                        tab,
+                        pane: pane_id,
+                        text,
+                    },
                     confirm_spec(title, body.to_owned(), "Paste"),
                 );
             }
         }
     }
 
-    fn send_paste(&mut self, tab: TabId, text: &str) {
-        if let Some(pane) = self.panes.focused(tab)
+    /// 粘到 `id` 这个 pane：确认过的粘贴回到发起时的 pane，确认期间焦点换到别的 pane 也一样。
+    fn send_paste(&mut self, id: PaneId, text: &str) {
+        if let Some(pane) = self.panes.get(id)
             && pane.exited.is_none()
         {
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
@@ -1735,10 +2017,11 @@ impl Session {
         let Some(pane) = self.panes.get(pane_id) else {
             return;
         };
-        // 子进程退出后，按一个普通键关闭这个 tab。
+        // 子进程退出后，按一个普通键关掉这个 pane。分屏时只关它，兄弟 pane 里的程序照常跑；
+        // 最后一个 pane 时 `close_pane` 连 tab 一起关，和分屏之前一样。
         if pane.exited.is_some() {
-            if closes_exited_tab(&input) {
-                self.close_tab(id);
+            if closes_exited_pane(&input) {
+                self.close_pane(pane_id);
             }
             return;
         }
@@ -1810,12 +2093,24 @@ impl Session {
             w.tab_bar = Some(key);
         }
         let Some(w) = &mut self.window else { return };
-        let grid_rect = w.chrome.grid;
+        // 活动 tab 的布局（splits.md §4）：每个 pane 画在自己的矩形里，滚动条、状态条按焦点
+        // pane 的矩形摆。没有 pane 时（没有内核后端）布局是空的，按整个网格区域摆。
+        let active = self.tabs.active();
+        match active.and_then(|tab| self.panes.tree(tab)) {
+            Some(tree) => tree.layout(&layout_params(w), &mut w.split_layout),
+            None => {
+                w.split_layout.panes.clear();
+                w.split_layout.dividers.clear();
+            }
+        }
+        let focused = active.and_then(|tab| self.panes.focused_id(tab));
+        let grid_rect = focused
+            .and_then(|id| w.split_layout.rect_of(id))
+            .unwrap_or(w.chrome.grid);
 
-        let mut pane = self.tabs.active().and_then(|id| self.panes.focused_mut(id));
         // 悬停在链接上时，左下角显示它真实指向哪里（显示的文字可能是假的）。
-        let status_text = pane
-            .as_deref()
+        let status_text = focused
+            .and_then(|id| self.panes.get(id))
             .and_then(|p| p.hovered_link.as_ref())
             .map(|link| display_uri(&link.uri, 300));
         let status = (status_text, grid_rect, w.renderer.theme().ui.clone());
@@ -1825,27 +2120,54 @@ impl Session {
         }
 
         let colors = w.renderer.theme().ui.clone();
+        // 分隔线和失焦变暗（一个 pane 或放大时是空的）。"background" 每帧取主题背景，
+        // 换主题、跟随系统换明暗后自然跟上。
+        match focused {
+            Some(focused) => {
+                let window = &self.config.window;
+                let fill = match window.unfocused_split_fill {
+                    SplitFill::Color(color) => color,
+                    SplitFill::Background => w.renderer.theme().terminal.bg,
+                };
+                split_chrome::build(
+                    &mut w.split_ui,
+                    &w.split_layout,
+                    focused,
+                    fill,
+                    window.unfocused_split_opacity,
+                    &colors,
+                );
+            }
+            None => w.split_ui.clear(),
+        }
         let now = Instant::now();
-        let active = self.tabs.active();
         let mut frame = w.renderer.begin_frame();
         frame.ui(&mut w.tab_ui);
-        if let Some(pane) = pane.as_deref_mut() {
-            let blink = &self.blink;
-            pane.draw(
-                &mut frame,
-                w.chrome.grid,
-                |b| blink.on(b, now),
-                blink.text_on(now),
-            );
+        let blink = &self.blink;
+        let text_on = blink.text_on(now);
+        for &(id, rect) in &w.split_layout.panes {
+            let Some(pane) = self.panes.get_mut(id) else {
+                continue;
+            };
+            pane.view.set_focused(Some(id) == focused);
+            pane.draw(&mut frame, rect, |b| blink.on(b, now), text_on);
         }
-        self.text_blinking = crate::pane::text_blinking(pane.as_deref());
-        self.view_text.show(pane.as_deref());
-        // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
-        let scrollbar = pane.as_deref().and_then(|pane| {
+        frame.ui(&mut w.split_ui);
+        // 文字闪烁的相位所有 pane 共用：任何一个画出来的 pane 有闪烁的字就要定时醒来。
+        self.text_blinking = crate::pane::text_blinking(
+            w.split_layout
+                .panes
+                .iter()
+                .filter_map(|&(id, _)| self.panes.get(id)),
+        );
+        let pane = focused.and_then(|id| self.panes.get(id));
+        self.view_text.show(pane);
+        // 浮层滚动条：视口偏移和上一帧不同（同一个 pane）就是滚动过，显示一会儿。
+        let scrollbar = pane.and_then(|pane| {
             let viewport = pane.snapshot().viewport;
-            let seen = active.map(|tab| (tab, viewport.display_offset));
-            if let (Some((tab, before)), Some((now_tab, offset))) = (self.scroll_seen, seen)
-                && tab == now_tab
+            let seen = focused.map(|id| (id, viewport.display_offset));
+            if let (Some((id, before)), Some((now_id, offset))) = (self.scroll_seen, seen)
+                && id == now_id
                 && before != offset
             {
                 self.scrollbar.scrolled(now);
@@ -1908,12 +2230,13 @@ impl Session {
                 .iter()
                 .map(|id| {
                     let pane = self.panes.focused(id);
+                    let shown = self.tab_shown(id, now);
                     (
                         id,
+                        // 焦点换了 pane 时标题换了，title_generation 却可能碰巧相同。
+                        self.panes.focused_id(id),
                         pane.map_or(0, |p| p.title_generation),
-                        pane.is_some_and(|p| p.exited.is_some()),
-                        pane.and_then(|p| p.tab_status(now)),
-                        pane.is_some_and(Pane::bypass),
+                        shown,
                     )
                 })
                 .collect(),
@@ -1942,23 +2265,43 @@ impl Session {
         }
     }
 
-    /// tab 栏要显示的内容。标题用 Pane 里缓存的 OSC 0/2 标题（已经去掉了 agent 的状态字形）。
+    /// tab 上除了标题以外显示的东西，分屏时汇总 tab 里所有的 pane：状态取最要紧的
+    /// （[`TabStatus::summary`]），所有 pane 都退出了才算退出，有一个 pane 在绕过权限确认就标出来。
+    fn tab_shown(&self, tab: TabId, now: Instant) -> TabShown {
+        let mut shown = TabShown {
+            status: None,
+            exited: false,
+            bypass: false,
+        };
+        let mut any = false;
+        let mut all_exited = true;
+        for pane in self.panes.of_tab(tab) {
+            any = true;
+            shown.status = TabStatus::summary([shown.status, pane.tab_status(now)]);
+            all_exited &= pane.exited.is_some();
+            shown.bypass |= pane.bypass() && pane.exited.is_none();
+        }
+        shown.exited = any && all_exited;
+        shown
+    }
+
+    /// tab 栏要显示的内容。标题用焦点 pane 里缓存的 OSC 0/2 标题（已经去掉了 agent 的状态字形）。
     fn tab_bar_model(&self) -> TabBarModel {
         let now = Instant::now();
         let tabs = self
             .tabs
             .iter()
             .map(|id| {
-                let pane = self.panes.focused(id);
-                let title = pane.map_or_else(
+                let title = self.panes.focused(id).map_or_else(
                     || crate::pane::DEFAULT_TITLE.to_owned(),
                     |p| p.title.clone(),
                 );
+                let shown = self.tab_shown(id, now);
                 TabItem {
                     title,
-                    status: pane.and_then(|p| p.tab_status(now)),
-                    exited: pane.is_some_and(|p| p.exited.is_some()),
-                    bypass: pane.is_some_and(Pane::bypass),
+                    status: shown.status,
+                    exited: shown.exited,
+                    bypass: shown.bypass,
                 }
             })
             .collect();
@@ -2164,8 +2507,7 @@ impl Session {
         }
         w.chrome = chrome;
         w.tab_bar = None;
-        let grid = w.renderer.grid_size_for(w.chrome.grid);
-        self.grid_changed(grid);
+        self.grid_changed();
     }
 
     /// 在 tab 栏的拖动区（不在 tab、×、+ 上）按下左键：单击拖动窗口，双击按系统设置缩放或
@@ -2551,9 +2893,9 @@ impl Session {
         Some((point, pixel))
     }
 
-    /// 手势被打断（切 tab、关 tab、失焦）：结束它，停掉自动滚动。正在上报时给 `tab` 的程序
-    /// 补发还按着的键的 Release（`tab` 是 None 时那个 pane 已经不在了，不用发）。
-    fn end_mouse_gesture(&mut self, tab: Option<TabId>) {
+    /// 手势被打断（切 tab、切 pane、关 tab、失焦）：结束它，停掉自动滚动。正在上报时给 `pane`
+    /// 的程序补发还按着的键的 Release（`pane` 是 None 时那个 pane 已经不在了，不用发）。
+    fn end_mouse_gesture(&mut self, pane: Option<PaneId>) {
         self.autoscroll_at = None;
         self.scrollbar.drag = None;
         let outs = self.mouse.cancel();
@@ -2564,7 +2906,7 @@ impl Session {
             return;
         };
         let mods = self.mods;
-        if let Some(pane) = tab.and_then(|id| self.panes.focused(id)) {
+        if let Some(pane) = pane.and_then(|id| self.panes.get(id)) {
             pane.apply_mouse(&outs, point, pixel, mods);
         }
     }
@@ -2771,7 +3113,7 @@ impl Session {
             );
             self.context_target = Some(target);
             // 菜单接管鼠标，正在进行的手势收不到松开了：现在就结束。
-            self.end_mouse_gesture(self.tabs.active());
+            self.end_mouse_gesture(self.active_pane_id());
             self.tab_drag = None;
             self.pressed_close = None;
             self.redraw();
@@ -2878,7 +3220,8 @@ impl Session {
     /// 关 tab：里面还有任务在跑（前台不是 shell）就先问，用户选了 Close 才关。
     /// shell 空闲、子进程已经退出时直接关。
     fn close_tab_asking(&mut self, id: TabId) {
-        let Some(name) = self.panes.focused(id).and_then(Pane::running_process) else {
+        // 分屏后 tab 里任何一个 pane 有任务在跑都要问，不只是焦点 pane。
+        let Some(name) = self.panes.of_tab(id).find_map(Pane::running_process) else {
             self.close_tab(id);
             return;
         };
@@ -2889,7 +3232,12 @@ impl Session {
     /// 退出（⌘Q、关窗口；`reply_terminate` 时是 Dock 的 Quit、注销、关机）：有 tab 里还有
     /// 任务在跑就先问。系统发起的要答复系统；那时 app 可能在后台，[`Sheets`] 会先把它带到前面。
     fn quit_asking(&mut self, reply_terminate: bool) {
-        let busy = self.panes.values().filter(|p| p.is_running()).count();
+        // 文案说的是 tab：数有任务在跑的 tab，不数 pane。
+        let busy = self
+            .tabs
+            .iter()
+            .filter(|&id| self.panes.of_tab(id).any(Pane::is_running))
+            .count();
         match crate::closing::quit_prompt(busy) {
             Some((title, body)) => self.ask(
                 Pending::Quit { reply_terminate },
@@ -2930,6 +3278,11 @@ impl Session {
                     self.close_existing(vec![id]);
                 }
             }
+            Pending::ClosePane { pane, .. } => {
+                if yes {
+                    self.close_pane(pane);
+                }
+            }
             Pending::CloseTabs { ids, .. } => {
                 if yes {
                     self.close_existing(ids);
@@ -2949,9 +3302,9 @@ impl Session {
                     launch_link(&uri);
                 }
             }
-            Pending::Paste { tab, text } => {
+            Pending::Paste { tab, pane, text } => {
                 if paste_applies(tab, &answer, self.tabs.active()) {
-                    self.send_paste(tab, &text);
+                    self.send_paste(pane, &text);
                 }
             }
             Pending::Rename { tab, prefill } => {
@@ -3042,7 +3395,8 @@ impl Session {
                 if self
                     .tabs
                     .active()
-                    .is_some_and(|tab| self.panes.tab_of(id) == Some(tab))
+                    .and_then(|tab| self.panes.tree(tab))
+                    .is_some_and(|tree| tree.contains(id))
                 {
                     self.blink.activity(Instant::now());
                     self.redraw();
@@ -3170,6 +3524,11 @@ impl Session {
         size: (u32, u32),
         scale: f64,
     ) -> anyhow::Result<()> {
+        // wgpu 也会拒绝，但报的是 "No `DisplayHandle` is available"，看不出该改哪里。
+        anyhow::ensure!(
+            !crate::window::lacks_display_handle(&target),
+            "the surface target has no display handle; build it with window::surface_target"
+        );
         let resolved = self.select_theme(id);
         self.theme_problems = resolved.problems;
         let mut render = render_config(&self.config);
@@ -3213,10 +3572,11 @@ impl Session {
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
         let scroll_ui = UiList::new(renderer.text_measurer());
+        let split_ui = UiList::new(renderer.text_measurer());
         self.window = Some(WindowState {
             id,
             renderer,
-            grid: GridState::new(grid),
+            grid: GridState::new(grid, chrome.grid),
             chrome,
             chrome_input,
             titlebar,
@@ -3237,6 +3597,8 @@ impl Session {
             status_ui,
             status: None,
             scroll_ui,
+            split_layout: Layout::default(),
+            split_ui,
             gpu: Default::default(),
             #[cfg(target_os = "macos")]
             sheets: Sheets::default(),
@@ -3352,8 +3714,7 @@ impl Session {
         w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, config, sidebar);
         w.chrome = chrome::layout(&w.chrome_input);
         // 走 update：前端先调了 start 的话，已经开出来的 pane 也会在下一次 tick 改到这个网格。
-        let grid = w.renderer.grid_size_for(w.chrome.grid);
-        w.grid.update(grid);
+        let grid = w.sync_grid();
         info!(
             "window created, scale factor {}, grid {}x{}",
             w.scale, grid.cols, grid.rows
@@ -3385,7 +3746,7 @@ impl Session {
         if !focused {
             // 按着鼠标切走应用时可能收不到松开：结束手势，免得之后不按键移动也在
             // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
-            self.end_mouse_gesture(self.tabs.active());
+            self.end_mouse_gesture(self.active_pane_id());
             self.tab_drag = None;
             self.end_sidebar_drag();
             for (held, release) in self.held_keys.release_all() {
@@ -3521,8 +3882,7 @@ impl Session {
         }
         self.relayout();
         if let Some(w) = &mut self.window {
-            let grid = w.renderer.grid_size_for(w.chrome.grid);
-            w.grid.update(grid);
+            w.sync_grid();
         }
         // 当场画一帧，不等下一轮 tick：渲染端在改尺寸后的一小段时间里同步 present
         // （kelp-render gpu/layer.rs），只有在这个事件里画，新的一帧才和窗口的尺寸变化
@@ -3557,10 +3917,7 @@ impl Session {
                     w.scale = scale_factor;
                 }
                 self.relayout();
-                if let Some(w) = &self.window {
-                    let grid = w.renderer.grid_size_for(w.chrome.grid);
-                    self.grid_changed(grid);
-                }
+                self.grid_changed();
             }
             Some(Err(err)) => warn!("failed to apply scale factor {scale_factor}: {err:#}"),
             None => {}
@@ -4230,7 +4587,7 @@ impl FrameRetry {
 /// tab 栏上次构建时的输入，变了才重建。
 #[derive(Debug, PartialEq)]
 struct TabBarKey {
-    tabs: Vec<(TabId, u64, bool, Option<TabStatus>, bool)>,
+    tabs: Vec<(TabId, Option<PaneId>, u64, TabShown)>,
     active: usize,
     hovered: Option<Hit>,
     /// tab 栏的矩形和给红绿灯让出的起点。
@@ -4244,18 +4601,29 @@ struct TabBarKey {
     colors: UiColors,
 }
 
-/// 当前网格和是否有还没应用到 pane 的变化。拖动窗口时一轮事件里会来很多次 Resized，
-/// 只记下最后一个，统一应用一次。
+/// tab 上除了标题以外显示的东西（[`Session::tab_shown`]）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TabShown {
+    status: Option<TabStatus>,
+    exited: bool,
+    bypass: bool,
+}
+
+/// 整个网格区域的网格和矩形，以及是否有还没应用到 pane 的变化。拖动窗口时一轮事件里会来
+/// 很多次 Resized，只记下最后一个，统一应用一次。分屏时每个 pane 的网格按它在布局里的矩形
+/// 算，所以区域的矩形变了（网格没变）也算变化，pane 树改了布局也要 [`invalidate`](Self::invalidate)。
 #[derive(Debug)]
 struct GridState {
     current: GridSize,
+    area: Rect,
     pending: bool,
 }
 
 impl GridState {
-    fn new(grid: GridSize) -> Self {
+    fn new(grid: GridSize, area: Rect) -> Self {
         Self {
             current: grid,
+            area,
             pending: false,
         }
     }
@@ -4264,17 +4632,74 @@ impl GridState {
         self.current
     }
 
-    fn update(&mut self, grid: GridSize) {
-        if grid != self.current {
+    fn update(&mut self, grid: GridSize, area: Rect) {
+        if grid != self.current || area != self.area {
             self.current = grid;
+            self.area = area;
             self.pending = true;
         }
+    }
+
+    /// 网格区域没变，但某个 tab 的布局变了（分屏、关 pane、拖分隔线、放大）。
+    fn invalidate(&mut self) {
+        self.pending = true;
     }
 
     /// 有待应用的网格就取走它，同一个变化只返回一次。
     fn take_pending(&mut self) -> Option<GridSize> {
         std::mem::take(&mut self.pending).then_some(self.current)
     }
+}
+
+impl WindowState {
+    /// 按现在的网格区域和格子大小重算整个区域的网格，返回它。变了的话下一帧 resize pane。
+    fn sync_grid(&mut self) -> GridSize {
+        let grid = self.renderer.grid_size_for(self.chrome.grid);
+        self.grid.update(grid, self.chrome.grid);
+        grid
+    }
+}
+
+/// 用户看得到 tab 里的这个 pane：画出来了（放大时只有放大的那个）。
+fn shown(tree: &PaneTree, id: PaneId) -> bool {
+    !tree.zoomed() || tree.focused() == id
+}
+
+/// 分屏后一个 pane 至少要放下这么多列、行（splits.md §1）。
+const MIN_PANE_COLUMNS: u16 = 10;
+const MIN_PANE_ROWS: u16 = 3;
+/// 分隔线的粗细（逻辑 pt，splits.md §3）。
+const SPLIT_DIVIDER: f32 = 1.0;
+
+/// ⌘⌃方向键挪分隔线一次挪一格（逻辑 pt）：左右挪一列宽，上下挪一行高。
+fn divider_step(w: &WindowState, dir: Direction) -> f32 {
+    let m = w.renderer.cell_metrics();
+    let cell = match dir {
+        Direction::Left | Direction::Right => m.cell_w,
+        Direction::Up | Direction::Down => m.cell_h,
+    };
+    (f64::from(cell) / w.scale) as f32
+}
+
+/// 窗口现在的 pane 布局参数：整个网格区域、分隔线和 pane 的最小尺寸。
+fn layout_params(w: &WindowState) -> LayoutParams {
+    let m = w.renderer.cell_metrics();
+    LayoutParams {
+        area: w.chrome.grid,
+        scale: w.scale as f32,
+        divider: SPLIT_DIVIDER,
+        min: pane_min((m.cell_w, m.cell_h), w.scale),
+    }
+}
+
+/// pane 的最小尺寸（逻辑 pt）：[`MIN_PANE_COLUMNS`] 列 × [`MIN_PANE_ROWS`] 行加上两边的留白。
+/// 按物理像素算，和 `Renderer::grid_size_for` 的取整一致：留白先四舍五入成整像素，所以
+/// 布局给到这么大时一定放得下这么多格。
+fn pane_min(cell: (u16, u16), scale: f64) -> (f32, f32) {
+    let pad = (f64::from(RenderConfig::default().padding) * scale).round();
+    let side =
+        |count: u16, cell: u16| ((f64::from(count) * f64::from(cell) + 2.0 * pad) / scale) as f32;
+    (side(MIN_PANE_COLUMNS, cell.0), side(MIN_PANE_ROWS, cell.1))
 }
 
 /// 读标题栏几何，拼出 [`chrome::layout`] 的输入。网格的最小宽度按现在的格子宽度算，
@@ -5427,14 +5852,21 @@ mod tests {
 
     #[test]
     fn grid_changes_coalesce_and_apply_once() {
-        let mut grid = GridState::new(GRID);
-        grid.update(GRID);
+        let area = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut grid = GridState::new(GRID, area);
+        grid.update(GRID, area);
         assert_eq!(grid.take_pending(), None, "same size is not a change");
-        grid.update(GridSize { cols: 100, ..GRID });
-        grid.update(GridSize { cols: 120, ..GRID });
+        grid.update(GridSize { cols: 100, ..GRID }, area);
+        grid.update(GridSize { cols: 120, ..GRID }, area);
         assert_eq!(grid.take_pending(), Some(GridSize { cols: 120, ..GRID }));
         assert_eq!(grid.take_pending(), None, "applied once");
         assert_eq!(grid.current().cols, 120);
+        // 分屏的 pane 按区域的矩形分：网格没变、矩形变了也要重排
+        grid.update(GridSize { cols: 120, ..GRID }, Rect { w: 803.0, ..area });
+        assert!(grid.take_pending().is_some());
+        grid.invalidate();
+        assert!(grid.take_pending().is_some(), "a changed pane tree");
+        assert_eq!(grid.take_pending(), None);
     }
 
     #[test]
@@ -5683,6 +6115,40 @@ mod tests {
     #[cfg(unix)]
     fn open_fake_tab(app: &mut Session, script: &str, cwd: Option<PathBuf>) -> FakeTab {
         let tab = app.tabs.open();
+        let (pane, fake) = spawn_fake(app, tab, script, cwd);
+        app.panes.add_tab(tab, fake.pane, pane);
+        fake
+    }
+
+    /// 把 `tab` 的焦点 pane 往右分出一个 fake pane（同 [`open_fake_tab`]），焦点给它。有窗口时
+    /// 按窗口的布局分，没有时按 800×600 的区域。
+    #[cfg(unix)]
+    fn split_fake(app: &mut Session, tab: TabId, script: &str) -> FakeTab {
+        let (pane, fake) = spawn_fake(app, tab, script, None);
+        let params = app.window.as_ref().map_or(
+            LayoutParams {
+                area: Rect::new(0.0, 0.0, 800.0, 600.0),
+                scale: 2.0,
+                divider: SPLIT_DIVIDER,
+                min: (90.0, 60.0),
+            },
+            layout_params,
+        );
+        let previous = app.panes.focused_id(tab);
+        assert!(app.panes.split(tab, SplitDir::Right, fake.pane, &params));
+        app.panes.insert(fake.pane, pane);
+        app.pane_focus_changed(tab, previous);
+        app.panes_relaid();
+        fake
+    }
+
+    #[cfg(unix)]
+    fn spawn_fake(
+        app: &mut Session,
+        tab: TabId,
+        script: &str,
+        cwd: Option<PathBuf>,
+    ) -> (Pane, FakeTab) {
         let core = crate::fake_core::FakeCore::default();
         let selection = core.selection.clone();
         let calls = core.calls.clone();
@@ -5705,13 +6171,423 @@ mod tests {
             cell_height_px: 16,
         };
         let pane = Pane::spawn(Box::new(core), grid, options, gate, listener).unwrap();
-        app.panes.add_tab(tab, pane_id, pane);
-        FakeTab {
+        let fake = FakeTab {
             tab,
             pane: pane_id,
             selection,
             calls,
+        };
+        (pane, fake)
+    }
+
+    /// 等到 `done` 成立，最多 5 s（子进程起来、前台换人要一点时间）。
+    #[cfg(unix)]
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// 派发到现在为止的效果，收下这个窗口弹出的确认（id、标题、正文）。
+    #[cfg(target_os = "macos")]
+    fn confirms(app: &mut Session) -> Vec<(u64, String, String)> {
+        let mut confirms = Vec::new();
+        drain(app, |effect| {
+            if let Effect::Window(WIN, WindowEffect::ShowSheet { id, sheet }) = effect
+                && let crate::dialog::SheetSpec::Dialog(dialog) = sheet
+            {
+                confirms.push((id, dialog.title, dialog.body));
+            }
+        });
+        confirms
+    }
+
+    /// 分屏后关 tab：tab 里任何一个 pane 在跑任务都要问，不只是焦点 pane。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn closing_a_split_tab_asks_about_every_pane() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let busy = open_fake_tab(&mut h.app, "set -m; sleep 30; true", None);
+        let idle = split_fake(&mut h.app, busy.tab, "exec sleep 30");
+        assert_eq!(h.app.panes.focused_id(busy.tab), Some(idle.pane));
+        wait_until("sleep holds the foreground", || {
+            h.app.panes.get(busy.pane).is_some_and(Pane::is_running)
+        });
+        drain(&mut h.app, |_| {});
+        h.app.close_tab_asking(busy.tab);
+        let asked = confirms(&mut h.app);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].1, "Close tab?");
+        assert!(
+            h.app.tabs.iter().any(|t| t == busy.tab),
+            "kept until answered"
+        );
+    }
+
+    /// 退出的确认说的是 tab：一个 tab 里两个 pane 在跑任务，算一个 tab。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn quitting_counts_busy_tabs_not_panes() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let first = open_fake_tab(&mut h.app, "set -m; sleep 30; true", None);
+        let second = split_fake(&mut h.app, first.tab, "set -m; sleep 30; true");
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+        wait_until("both panes run sleep", || {
+            [first.pane, second.pane]
+                .iter()
+                .all(|&id| h.app.panes.get(id).is_some_and(Pane::is_running))
+        });
+        drain(&mut h.app, |_| {});
+        h.app.quit_asking(false);
+        let asked = confirms(&mut h.app);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(
+            (asked[0].1.as_str(), asked[0].2.as_str()),
+            ("Quit Kelp?", "1 tab has a running process.")
+        );
+    }
+
+    /// ⌘W 先关焦点 pane，焦点给兄弟；剩最后一个 pane 时关 tab。
+    #[test]
+    #[cfg(unix)]
+    fn close_takes_the_pane_then_the_tab() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let first = open_fake_tab(&mut app, "exec sleep 30", None);
+        let second = split_fake(&mut app, first.tab, "exec sleep 30");
+        app.perform(Action::Close);
+        assert!(app.panes.get(second.pane).is_none());
+        assert_eq!(app.panes.focused_id(first.tab), Some(first.pane));
+        assert!(app.tabs.iter().any(|t| t == first.tab));
+        app.perform(Action::Close);
+        assert!(app.tabs.is_empty());
+        assert!(app.panes.get(first.pane).is_none());
+    }
+
+    /// 不带修饰键的普通按键。
+    fn plain_key(c: char) -> KeyInput {
+        let key = kelp_core::Key::Char(c);
+        KeyInput {
+            event: kelp_core::KeyEvent {
+                logical: key,
+                unmodified: key,
+                base_layout: None,
+                location: kelp_core::KeyLocation::Standard,
+                state: KeyState::Press,
+                mods: kelp_core::Modifiers::empty(),
+                text: None,
+            },
+            mods: kelp_core::Modifiers::empty(),
+            physical: crate::input::PhysicalKeyId(0),
+            modifier_only: false,
+        }
+    }
+
+    /// 分屏时在已退出的 pane 里按普通键：只关这个 pane，兄弟 pane 还在、子进程没被挂断。最后
+    /// 一个 pane 照旧连 tab 一起关。
+    #[test]
+    fn a_key_in_an_exited_pane_closes_only_that_pane() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let left = open_fake_tab(&mut app, "exec sleep 30", None);
+        let right = split_fake(&mut app, left.tab, "exec sleep 30");
+        app.main_message(MainMsg::ChildExit(right.pane, None));
+        assert_eq!(app.panes.focused_id(left.tab), Some(right.pane));
+        app.handle_key(plain_key('a'));
+        assert!(app.panes.get(right.pane).is_none());
+        assert!(app.tabs.iter().any(|t| t == left.tab));
+        assert!(
+            app.panes.get(left.pane).is_some_and(|p| p.exited.is_none()),
+            "the sibling still runs"
+        );
+        app.main_message(MainMsg::ChildExit(left.pane, None));
+        app.handle_key(plain_key('a'));
+        assert!(app.tabs.is_empty());
+    }
+
+    /// 给 pane 报一个 agent 状态（像 hook 那样），走状态变了以后的处理。
+    fn report(app: &mut Session, pane: PaneId, state: kelp_agents::AgentState) {
+        let now = Instant::now();
+        assert!(
+            app.panes
+                .get_mut(pane)
+                .unwrap()
+                .agent
+                .on_report(Some(state), None, now)
+        );
+        app.pane_agent_changed(pane);
+    }
+
+    /// 现在的 Dock 角标。
+    #[cfg(target_os = "macos")]
+    fn badge(app: &mut Session) -> Option<String> {
+        app.sync_attention(Instant::now());
+        app.dock_badge.clone()
+    }
+
+    /// Dock 角标按 pane 判断：tab 里一个 pane 是 Error、另一个有没看过的 Done，这个 tab 算进
+    /// 角标（没有窗口，谁都不算正看着）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_dock_badge_counts_a_tab_by_its_panes() {
+        use kelp_agents::AgentState;
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let done = open_fake_tab(&mut app, "exec sleep 30", None);
+        let error = split_fake(&mut app, done.tab, "exec sleep 30");
+        report(&mut app, done.pane, AgentState::Done);
+        report(&mut app, error.pane, AgentState::Error(None));
+        assert_eq!(badge(&mut app).as_deref(), Some("1"));
+        report(&mut app, done.pane, AgentState::Blocked(None));
+        assert_eq!(badge(&mut app).as_deref(), Some("1"), "one tab, not two");
+    }
+
+    /// 放大时藏起来的 pane 算没在看：它的 Done 不算已读，进角标。还原放大（焦点没变）露出它
+    /// 以后就算看过了。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn panes_hidden_by_zoom_are_unseen_until_shown() {
+        use kelp_agents::AgentState;
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let hidden = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let zoomed = split_fake(&mut h.app, hidden.tab, "exec sleep 30");
+        h.app.perform(Action::ZoomPane);
+        report(&mut h.app, hidden.pane, AgentState::Done);
+        let status = |app: &Session| {
+            app.panes
+                .get(hidden.pane)
+                .unwrap()
+                .tab_status(Instant::now())
+        };
+        assert_eq!(status(&h.app), Some(TabStatus::Done));
+        assert_eq!(badge(&mut h.app).as_deref(), Some("1"));
+        h.app.perform(Action::ZoomPane);
+        assert_eq!(h.app.panes.focused_id(hidden.tab), Some(zoomed.pane));
+        assert_eq!(status(&h.app), None);
+        assert_eq!(badge(&mut h.app), None);
+    }
+
+    /// 放大时 ⌘W：关掉放大的 pane，退出放大，焦点给剩下的那个。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn closing_the_zoomed_pane_unzooms() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let first = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let second = split_fake(&mut h.app, first.tab, "exec sleep 30");
+        h.app.perform(Action::ZoomPane);
+        assert!(h.app.panes.tree(first.tab).unwrap().zoomed());
+        h.app.perform(Action::Close);
+        assert!(h.app.panes.get(second.pane).is_none());
+        let tree = h.app.panes.tree(first.tab).unwrap();
+        assert_eq!(
+            (tree.len(), tree.zoomed(), tree.focused()),
+            (1, false, first.pane)
+        );
+    }
+
+    /// pane 上挂着粘贴确认时整个 tab 关掉：确认撤掉，之后迟到的回答不往任何 pane 里粘。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn closing_the_tab_drops_a_paste_waiting_on_its_pane() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let other = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let left = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let right = split_fake(&mut h.app, left.tab, "exec sleep 30");
+        drain(&mut h.app, |_| {});
+        h.app.paste_text("ls\nrm x\n".to_owned());
+        let asked = confirms(&mut h.app);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        h.app.close_tab(left.tab);
+        let mut dismissed = false;
+        drain(&mut h.app, |effect| {
+            dismissed |= matches!(effect, Effect::Window(WIN, WindowEffect::DismissSheet(id)) if id == asked[0].0);
+        });
+        assert!(dismissed);
+        h.app.main_message(MainMsg::DialogResult {
+            id: asked[0].0,
+            answer: Answer::Confirm,
+        });
+        assert_eq!(other.pasted(), Vec::<String>::new());
+        assert!(h.app.panes.get(right.pane).is_none());
+    }
+
+    /// 关一个在跑任务的 pane（tab 里还有别的 pane）：问的是 pane，确认了只关它。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_busy_pane_asks_before_closing() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let idle = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let busy = split_fake(&mut h.app, idle.tab, "set -m; sleep 30; true");
+        wait_until("sleep holds the foreground", || {
+            h.app.panes.get(busy.pane).is_some_and(Pane::is_running)
+        });
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Close);
+        let asked = confirms(&mut h.app);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(
+            (asked[0].1.as_str(), asked[0].2.as_str()),
+            (
+                "Close pane?",
+                "A process is still running in this pane: sleep."
+            )
+        );
+        assert!(h.app.panes.get(busy.pane).is_some(), "kept until answered");
+        h.app.main_message(MainMsg::DialogResult {
+            id: asked[0].0,
+            answer: Answer::Confirm,
+        });
+        assert!(h.app.panes.get(busy.pane).is_none());
+        assert_eq!(h.app.panes.focused_id(idle.tab), Some(idle.pane));
+    }
+
+    /// 要确认的粘贴记住发起时的 pane：确认期间焦点换到别的 pane，也粘到原来那个。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_confirmed_paste_goes_to_the_pane_it_was_for() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let left = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let right = split_fake(&mut h.app, left.tab, "exec sleep 30");
+        drain(&mut h.app, |_| {});
+        h.app.paste_text("ls\nrm x\n".to_owned());
+        let asked = confirms(&mut h.app);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        h.app.perform(Action::PrevPane);
+        assert_eq!(h.app.panes.focused_id(left.tab), Some(left.pane));
+        h.app.main_message(MainMsg::DialogResult {
+            id: asked[0].0,
+            answer: Answer::Confirm,
+        });
+        assert_eq!(right.pasted(), ["ls\nrm x\n"]);
+        assert_eq!(left.pasted(), Vec::<String>::new());
+    }
+
+    /// 不带 display handle 的绘制目标：当场拒绝，说明该怎么改（不建渲染器，也不碰 view）。
+    #[test]
+    fn a_surface_target_without_a_display_handle_is_refused() {
+        use wgpu::rwh::{AppKitWindowHandle, RawWindowHandle};
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let target = SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: None,
+            raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(
+                std::ptr::NonNull::dangling(),
+            )),
+        };
+        // SAFETY: 检查在建 surface 之前，view 指针不会被用到。
+        let err = unsafe { app.attach_window(WIN, target, (800, 500), 2.0) }.unwrap_err();
+        assert!(err.to_string().contains("display handle"), "{err}");
+        assert!(app.window.is_none());
+    }
+
+    /// 只改了失焦变暗的设置（`[window]`）：要重画一帧，设置是画帧时读的。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn changing_split_dimming_redraws() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let mut wanted = Vec::new();
+        h.app.take_frames_wanted(&mut wanted);
+        wanted.clear();
+        h.app.config.window.unfocused_split_opacity = 0.5;
+        h.app.apply_config(&reload::Changes {
+            window: true,
+            ..Default::default()
+        });
+        h.app.take_frames_wanted(&mut wanted);
+        assert_eq!(wanted, [WIN]);
+    }
+
+    /// 改名作用于 tab：tab 里每个 pane 都显示这个名字，焦点换到哪个 pane 都一样。
+    #[test]
+    #[cfg(unix)]
+    fn renaming_names_every_pane_of_the_tab() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let first = open_fake_tab(&mut app, "exec sleep 30", None);
+        let second = split_fake(&mut app, first.tab, "exec sleep 30");
+        let other = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.rename_tab(first.tab, Some("work"));
+        let title = |p: PaneId| app.panes.get(p).map(|p| p.title.clone());
+        assert_eq!(title(first.pane).as_deref(), Some("work"));
+        assert_eq!(title(second.pane).as_deref(), Some("work"));
+        assert_ne!(title(other.pane).as_deref(), Some("work"));
+    }
+
+    /// session list 列出每个 pane；active 只给活动 tab 的焦点 pane。tab 上的"退出"要所有 pane
+    /// 都退出了才算。
+    #[test]
+    #[cfg(unix)]
+    fn split_tabs_list_every_pane() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let first = open_fake_tab(&mut app, "exec sleep 30", None);
+        let second = split_fake(&mut app, first.tab, "exec sleep 30");
+        let list = app.session_list(false);
+        let ids = |p: PaneId| app.panes.get(p).unwrap().pane_id.clone();
+        let shown: Vec<_> = list
+            .iter()
+            .map(|s| (s.pane_id.clone(), s.tab_index, s.active))
+            .collect();
+        assert_eq!(
+            shown,
+            [(ids(first.pane), 0, false), (ids(second.pane), 0, true)]
+        );
+        let now = Instant::now();
+        // 先退出树里靠后的那个：只看最后一个 pane 的话会错当成整个 tab 退出了
+        app.main_message(MainMsg::ChildExit(second.pane, None));
+        assert!(!app.tab_shown(first.tab, now).exited, "one pane still runs");
+        app.main_message(MainMsg::ChildExit(first.pane, None));
+        assert!(app.tab_shown(first.tab, now).exited);
+    }
+
+    /// 分屏以后每个 pane 按自己在布局里的矩形 resize，画帧时画出两个 pane 和一条分隔线。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn split_panes_are_sized_by_their_rects() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let left = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let right = split_fake(&mut h.app, left.tab, "exec sleep 30");
+        h.app.render();
+        let whole = h.app.window.as_ref().unwrap().grid.current();
+        let last_size = |fake: &FakeTab| {
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    crate::fake_core::Call::Resize(size) => Some(*size),
+                    _ => None,
+                })
+        };
+        let (l, r) = (last_size(&left).unwrap(), last_size(&right).unwrap());
+        assert_eq!((l.rows, r.rows), (whole.rows, whole.rows));
+        assert!(
+            l.cols >= MIN_PANE_COLUMNS && r.cols >= MIN_PANE_COLUMNS,
+            "{l:?} {r:?}"
+        );
+        assert!(l.cols + r.cols <= whole.cols, "{l:?} {r:?} in {whole:?}");
+        assert!(l.cols.abs_diff(r.cols) <= 1, "halves: {l:?} {r:?}");
+        let w = h.app.window.as_ref().unwrap();
+        assert_eq!(w.split_layout.panes.len(), 2);
+        assert_eq!(w.split_layout.dividers.len(), 1);
+        // 放大：只画焦点 pane，占满整个区域
+        h.app.perform(Action::ZoomPane);
+        h.app.render();
+        assert_eq!(last_size(&right).unwrap().cols, whole.cols);
+        let w = h.app.window.as_ref().unwrap();
+        assert_eq!(w.split_layout.panes.len(), 1);
     }
 
     /// 窗口是一个不挂在任何窗口上的 CAMetalLayer：不开窗口、不抢焦点（kelp-render

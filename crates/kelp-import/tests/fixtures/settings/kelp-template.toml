@@ -40,6 +40,12 @@
 # Width of the tab sidebar in points, when tabs are on the left or right.
 # sidebar_width = 220
 
+# How much of an unfocused split pane shows through its dimming, from 0.15 to 1 (no dimming).
+# unfocused_split_opacity = 0.7
+
+# Color that unfocused split panes are dimmed toward: "#rrggbb", or "background" for the theme's background.
+# unfocused_split_fill = "#000000"
+
 # [shell]
 
 # Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.

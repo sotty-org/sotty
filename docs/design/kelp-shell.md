@@ -856,7 +856,7 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
   - **只有带 Cmd 的快捷键会装成 key equivalent**。【事实】给 Shift+PageUp 装了 key equivalent 之后，不带 Shift 的 PageUp 也会被菜单吃掉（`tests/macos_menu.rs`）。
   - 启用状态由 target 的 `validateMenuItem:` 按 `When` 问 app；输入框正在编辑时，Cmd+C/V/X/A 交给输入框（§10.6）。
   - 菜单项点击后回调 `(CommandId, is_repeat)`，app 发 `UserEvent::Command`，经 `dispatch_menu` 进 `App::perform`。
-- **键盘**：`app.rs` 的 `handle_key`，按 §10.3 的顺序走 `commands::dispatch`：命中且可用就执行，命中但不可用（或者是不该重复的自动重复）就吃掉，不命中再交给内核编码。子进程已退出时，按普通键会关掉 tab（`closes_exited_tab`），这条不走命令表。
+- **键盘**：`app.rs` 的 `handle_key`，按 §10.3 的顺序走 `commands::dispatch`：命中且可用就执行，命中但不可用（或者是不该重复的自动重复）就吃掉，不命中再交给内核编码。子进程已退出时，按普通键会关掉这个 pane，是最后一个 pane 时连 tab 一起关（`closes_exited_pane`），这条不走命令表。
 - **右键菜单**：`context_menu.rs`，见 §10.6。作用在被点的 tab 或链接上，所以不进命令表。
 - **执行**：`App::perform(action)` 一个 match 处理全部命令，菜单和键盘两条路径都汇到这里。
 - **Clear to Start**：`App::clear_to_start` 对活动 pane 调 `Pane::clear_to_start`，后者调 kelp-core 的 `clear_to_start`。
@@ -913,7 +913,7 @@ pub enum Place {
 - **右键菜单**：kelp-platform 新增 `popup_context_menu(ns_view, &[MenuItemSpec], at)`，复用 `MenuItemSpec` 和 `MenuTarget`，内容由 `places` 生成。Services 子菜单由系统补上（`ui-approaches.md` §3 第 2 点）。
 - **命令面板**：只读这张表（标题、id、当前快捷键、`when`），第一版不做 UI。
 - **哪些命令不进表**：
-  - 退出后按任意键关 tab（`closes_exited_tab`），它是 pane 的状态，不是命令；
+  - 退出后按任意键关 pane（最后一个 pane 时连 tab 一起关，`closes_exited_pane`），它是 pane 的状态，不是命令；
   - 鼠标操作，比如点 tab、拖窗口。
 - 第一批要补进表的：字号加减（Cmd+=、Cmd+-、Cmd+0，需要 kelp-31 的 `set_font_size` 或同类接口）、Select All、全屏、Open config。其他项等功能本身做出来再加。
   - 已做：字号加减；全屏（View 菜单的 Enter/Exit Full Screen，⌃⌘F，走 winit 的 `set_fullscreen(Borderless)`，在 macOS 上就是 `toggleFullScreen:`）；Open config 做成应用菜单的 Settings…（⌘,）：用 `open -t` 在默认文本编辑器里打开配置文件，文件不存在时先用 `create_new` 写一份全部注释掉的模板（`config::template()`，由键表和 `Config::default()` 生成，测试保证两边对得上）。Select All 等 kelp-aa 的接口。

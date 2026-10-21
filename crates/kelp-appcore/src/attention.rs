@@ -15,14 +15,16 @@
 //!   （没读过的 Done 本来就算在里面）。
 
 use std::collections::HashMap;
+use std::hash::Hash;
 
 use crate::tabbar::TabStatus;
 use crate::tabs::TabId;
 
-/// 一个 tab 此刻的情况。
+/// 一个 tab 此刻的情况。分屏时"跳一下"按 pane 记（`K` 是 `PaneId`，`visible` 是它所在的 tab
+/// 的）：同一个 tab 里另一个 pane 新变成 Blocked 也算新的一次。角标照样按 tab 数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TabView {
-    pub tab: TabId,
+pub struct TabView<K = TabId> {
+    pub tab: K,
     /// tab 上显示的状态（Done 已读时是 None，见 `Pane::tab_status`）。
     pub status: Option<TabStatus>,
     /// 用户正看着它：活动 tab，并且窗口有焦点。
@@ -31,10 +33,16 @@ pub struct TabView {
     pub agent_done: bool,
 }
 
-/// 角标上的数。
-pub fn badge_count(tabs: &[TabView]) -> usize {
-    tabs.iter()
-        .filter(|t| !t.visible && matches!(t.status, Some(TabStatus::Blocked | TabStatus::Done)))
+/// 角标上的数：每一项是一个 tab 里的 pane（没分屏时只有一个）。tab 里有一个 pane 不在用户
+/// 眼前、状态是 Blocked 或者没看过的 Done，就算这个 tab。按 pane 判断，不看 tab 汇总出来的
+/// 那一个状态：汇总按显示的优先级取，以后改了优先级也不能让角标漏数。
+pub fn badge_count<'a, K: 'a>(tabs: impl IntoIterator<Item = &'a [TabView<K>]>) -> usize {
+    tabs.into_iter()
+        .filter(|panes| {
+            panes.iter().any(|p| {
+                !p.visible && matches!(p.status, Some(TabStatus::Blocked | TabStatus::Done))
+            })
+        })
         .count()
 }
 
@@ -43,10 +51,18 @@ pub fn badge_label(count: usize) -> Option<String> {
     (count > 0).then(|| count.to_string())
 }
 
-/// 记着每个 tab 跳过没有。
-#[derive(Debug, Default)]
-pub struct Attention {
-    tabs: HashMap<TabId, Mark>,
+/// 记着每个 tab（分屏时是每个 pane）跳过没有。
+#[derive(Debug)]
+pub struct Attention<K = TabId> {
+    tabs: HashMap<K, Mark>,
+}
+
+impl<K> Default for Attention<K> {
+    fn default() -> Self {
+        Attention {
+            tabs: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -72,9 +88,9 @@ impl Default for Mark {
     }
 }
 
-impl Attention {
+impl<K: Copy + Eq + Hash> Attention<K> {
     /// 按 tab 现在的情况更新，返回这次要不要跳。`app_active` 为 false 表示 Kelp 在后台。
-    pub fn update(&mut self, tabs: &[TabView], app_active: bool) -> bool {
+    pub fn update(&mut self, tabs: &[TabView<K>], app_active: bool) -> bool {
         self.tabs.retain(|id, _| tabs.iter().any(|t| t.tab == *id));
         let mut bounce = false;
         for t in tabs {
@@ -158,7 +174,7 @@ mod tests {
         }
 
         fn count(&self) -> usize {
-            badge_count(&self.views())
+            badge_count(self.views().chunks(1))
         }
 
         fn close(&mut self, i: usize) {
@@ -170,6 +186,26 @@ mod tests {
             }
             self.active = self.active.min(self.ids.len().saturating_sub(1));
         }
+    }
+
+    /// 分屏的 tab：有一个 pane 要算就算这个 tab，两个都要算也只算一次。Error 和没看过的 Done
+    /// 在同一个 tab 里时也算（不能只看汇总出来的那一个状态）。
+    #[test]
+    fn badge_counts_a_split_tab_once_when_any_pane_needs_attention() {
+        let pane = |status| TabView {
+            tab: 0u8,
+            status: Some(status),
+            visible: false,
+            agent_done: false,
+        };
+        let error_and_done = [pane(TabStatus::Error), pane(TabStatus::Done)];
+        let done_and_error = [pane(TabStatus::Done), pane(TabStatus::Error)];
+        let both_blocked = [pane(TabStatus::Blocked), pane(TabStatus::Blocked)];
+        let error_and_working = [pane(TabStatus::Error), pane(TabStatus::Working)];
+        assert_eq!(badge_count([&error_and_done[..]]), 1);
+        assert_eq!(badge_count([&done_and_error[..]]), 1);
+        assert_eq!(badge_count([&both_blocked[..]]), 1);
+        assert_eq!(badge_count([&error_and_working[..]]), 0);
     }
 
     #[test]
