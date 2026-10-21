@@ -337,4 +337,120 @@ mod tests {
         // 网址不算文件
         assert_eq!(read_file_urls(&pb.0), vec![file]);
     }
+
+    /// 不压缩的 RGBA TIFF（小端，一个 strip，alpha 不预乘）。`pixel(i)` 给第 i 个像素的
+    /// RGB，alpha 都是 255。
+    fn tiff_rgba(wide: u32, high: u32, mut pixel: impl FnMut(usize) -> [u8; 3]) -> Vec<u8> {
+        let len = wide as usize * high as usize * 4;
+        let bits_at = 8 + len as u32;
+        let ifd_at = bits_at + 8;
+        let mut out = Vec::with_capacity(len + 200);
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&ifd_at.to_le_bytes());
+        for i in 0..wide as usize * high as usize {
+            let [r, g, b] = pixel(i);
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+        for _ in 0..4 {
+            out.extend_from_slice(&8u16.to_le_bytes());
+        }
+        // (标签, 类型：3 是 SHORT、4 是 LONG, 个数, 值或偏移)，按标签升序。
+        let entries: [(u16, u16, u32, u32); 11] = [
+            (256, 4, 1, wide),
+            (257, 4, 1, high),
+            (258, 3, 4, bits_at),
+            (259, 3, 1, 1), // 不压缩
+            (262, 3, 1, 2), // RGB
+            (273, 4, 1, 8), // 像素从第 8 个字节开始
+            (277, 3, 1, 4), // 每个像素 4 个分量
+            (278, 4, 1, high),
+            (279, 4, 1, len as u32),
+            (284, 3, 1, 1), // 分量交错存放
+            (338, 3, 1, 2), // 第 4 个分量是不预乘的 alpha
+        ];
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, count, value) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn handmade_tiff_is_converted() {
+        let pb = Scratch::new();
+        pb.0.clearContents();
+        // SAFETY: 常量字符串。
+        let ty = unsafe { NSPasteboardTypeTIFF };
+        let tiff = tiff_rgba(3, 2, |i| [i as u8 * 40, 0, 255]);
+        assert!(pb.0.setData_forType(Some(&NSData::with_bytes(&tiff)), ty));
+        let png = read_png(&pb.0).unwrap().expect("converted");
+        let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png)).unwrap();
+        assert_eq!((rep.pixelsWide(), rep.pixelsHigh()), (3, 2));
+    }
+
+    /// 基准（paste-image.md §12 的【待测】）：剪贴板里只有 TIFF 时，`read_png`（读出来、转成
+    /// PNG、拷进 Rust）要多久。用私有的剪贴板，不碰用户的。8000×8000 是 TIFF 字节数上限
+    /// （[`MAX_TIFF_BYTES`]）以内最接近像素上限的方图；3024×1964 和 §5 实测的截图一样大，
+    /// 用来对照。内容：噪声（最难压缩，转完超过 [`MAX_IMAGE_BYTES`]，会报 TooLarge，但转换
+    /// 已经做完了）、每个分量只取 0 或 255 的噪声（压缩后应该在上限以内）、渐变（好压缩）。
+    /// 进程里同时有几份 256 MB 的数据，峰值内存在 1 GB 以上。
+    /// 跑法：`cargo test --release -p kelp-platform --lib bench_tiff -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_tiff_to_png_near_the_limit() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        type Content = fn(&mut dyn FnMut() -> u64, usize, u32) -> [u8; 3];
+        let noise: Content = |next, _, _| {
+            let [r, g, b, ..] = next().to_le_bytes();
+            [r, g, b]
+        };
+        let two_level: Content = |next, _, _| {
+            let bits = next();
+            [0, 1, 2].map(|k| if bits >> k & 1 == 1 { 255 } else { 0 })
+        };
+        let gradient: Content = |_, i, wide| {
+            let (x, y) = (i % wide as usize, i / wide as usize);
+            [(x / 32) as u8, (y / 32) as u8, ((x + y) / 64) as u8]
+        };
+        let cases: [(&str, u32, u32, Content); 4] = [
+            ("noise", 3024, 1964, noise),
+            ("noise", 8000, 8000, noise),
+            ("two-level noise", 8000, 8000, two_level),
+            ("gradient", 8000, 8000, gradient),
+        ];
+        for (name, wide, high, content) in cases {
+            let tiff = tiff_rgba(wide, high, |i| content(&mut next, i, wide));
+            assert!(tiff.len() <= MAX_TIFF_BYTES, "{}", tiff.len());
+            assert!(!too_many_pixels(wide as isize, high as isize));
+            let pb = Scratch::new();
+            pb.0.clearContents();
+            // SAFETY: 常量字符串。
+            let ty = unsafe { NSPasteboardTypeTIFF };
+            assert!(pb.0.setData_forType(Some(&NSData::with_bytes(&tiff)), ty));
+            drop(tiff);
+            let mut times = Vec::new();
+            let mut outcome = String::new();
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                let png = read_png(&pb.0);
+                times.push(start.elapsed());
+                outcome = match png {
+                    Ok(Some(png)) => format!("PNG {} bytes", png.len()),
+                    other => format!("{other:?}"),
+                };
+            }
+            eprintln!("{name} {wide}x{high}: {outcome}, read_png {times:?}");
+        }
+    }
 }
