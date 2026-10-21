@@ -311,6 +311,20 @@ fn prompt_marks_match_libghostty() {
             "续行时 resize 变矮",
             vec![f(format!("{fill}{A}$ {B}{x25}")), Step::Resize(20, 3), f(C)],
         ),
+        // 命令字母后面跟着别的字符（不是 `;`）：libghostty 整条忽略。
+        ("133;A 后面跟 $ 和空格", vec![f("\x1b]133;A$ \x07x")]),
+        ("133;A 后面跟字母", vec![f("\x1b]133;Ax\x07x")]),
+        (
+            "133;B 后面跟空格",
+            vec![f("\x1b]133;B \x07"), f(x25.clone())],
+        ),
+        (
+            "133;C 后面跟字母",
+            vec![f(format!("{A}$ {B}ls")), f("\x1b]133;Cx\x07"), f("\r\n")],
+        ),
+        ("133;L 带选项", vec![f("ab\x1b]133;L;x\x07")]),
+        // 合法的写法：分号后面的选项为空。
+        ("133;A 后面只有分号", vec![f("\x1b]133;A;\x07$ ")]),
     ];
     check(&cases);
 }

@@ -193,9 +193,14 @@ impl State {
     // ---------------------------------------------------------------- OSC 133
 
     fn osc_semantic(&mut self, params: &[&[u8]]) {
-        let Some(kind) = params.get(1).and_then(|p| p.first()) else {
+        // 命令正好一个字母，后面只能跟 `;` 和选项，L 不带选项；否则整条忽略（libghostty
+        // osc/parsers/semantic_prompt.zig）。宽松解析会把 "133;Ax" 这类当成提示符标记，弄乱命令边界。
+        let Some(&&[kind]) = params.get(1) else {
             return;
         };
+        if kind == b'L' && params.len() > 2 {
+            return;
+        }
         self.semantic_seen = true;
         match kind {
             // 133;N 是"可能先结束上一条命令的 A"；kelp 不跟踪嵌套的命令，和 libghostty 一样当成 A。
