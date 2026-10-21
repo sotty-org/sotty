@@ -81,6 +81,10 @@ impl State {
             let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
             let n = bytes.len().min(cols - x);
             let mut r = screen.row_mut(y);
+            // 第 0、1 列要写的格子里，只要有一格拆掉了从上一行折下来的宽字符就算（写窄字不会改动
+            // 另一格的宽窄，所以都按写入前的格子判断）。
+            let unwrapped =
+                y > 0 && x <= 1 && (x..(x + n).min(2)).any(|p| breaks_wrapped_wide(&r, p, 1));
             // 边界上的宽字符被盖掉一半时，另一半也要清掉。
             if r.cells[x].wide() == Wide::SpacerTail && x > 0 {
                 r.set(x - 1, Cell::BLANK);
@@ -100,6 +104,9 @@ impl State {
                     *cell = tmpl.with_char(b as char, Wide::Narrow);
                 }
                 r.extend_len(x + n);
+            }
+            if unwrapped {
+                self.clear_spacer_head_above(y);
             }
             self.preceding = Some(bytes[n - 1] as char);
             let screen = self.screen_mut();
@@ -158,7 +165,11 @@ impl State {
             let mut pending = false;
             let (mut c, mut w) = (first, w);
             let mut r = screen.row_mut(y);
+            let mut unwrapped = false;
             next = loop {
+                if x <= 1 && y > 0 {
+                    unwrapped |= breaks_wrapped_wide(&r, x, w);
+                }
                 write_char(&mut r, x, c, w, tmpl, link);
                 x += w;
                 if x >= cols {
@@ -182,6 +193,9 @@ impl State {
                     None => break None,
                 }
             };
+            if unwrapped {
+                self.clear_spacer_head_above(y);
+            }
             let cursor = &mut self.screen_mut().cursor;
             cursor.x = x as u16;
             cursor.pending_wrap = pending;
@@ -240,7 +254,11 @@ impl State {
         let link = screen.cursor.link;
         let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
         let mut r = screen.row_mut(y);
+        let unwrapped = x <= 1 && y > 0 && breaks_wrapped_wide(&r, x, width);
         write_char(&mut r, x, c, width, tmpl, link);
+        if unwrapped {
+            self.clear_spacer_head_above(y);
+        }
         let screen = self.screen_mut();
         if x + width >= cols {
             screen.cursor.x = (cols - 1) as u16;
@@ -324,9 +342,13 @@ impl State {
                 let (tmpl, link) = (screen.template(), screen.cursor.link);
                 row = screen.cursor.y;
                 let mut r = screen.row_mut(row);
+                let unwrapped = row > 0 && breaks_wrapped_wide(&r, 0, 2);
                 write_char(&mut r, 0, base, 2, tmpl, link);
                 for cp in extra.chars() {
                     r.append_grapheme(0, cp);
+                }
+                if unwrapped {
+                    self.clear_spacer_head_above(row);
                 }
                 col = 0;
                 self.after_widened(0);
@@ -335,11 +357,17 @@ impl State {
                 let screen = self.screen_mut();
                 let (tmpl, link) = (screen.template(), screen.cursor.link);
                 let mut r = screen.row_mut(y);
+                // 右半格落在第 1 列时，和写字一样要看会不会拆掉折下来的宽字符（libghostty 这里也走
+                // writeCell）。
+                let unwrapped = y > 0 && px == 0 && breaks_wrapped_wide(&r, 0, 2);
                 r.cells[px].set_wide(Wide::Wide);
                 clear_wide_at(&mut r, px + 1);
                 r.set(px + 1, tmpl.with_char('\0', Wide::SpacerTail));
                 if let Some(id) = link {
                     r.set_link(px + 1, id);
+                }
+                if unwrapped {
+                    self.clear_spacer_head_above(y);
                 }
                 self.after_widened(px);
             }
@@ -369,6 +397,16 @@ impl State {
         } else {
             cursor.x = (x + 2) as u16;
             cursor.pending_wrap = false;
+        }
+    }
+
+    /// 活动区第 `y` 行的上一行行尾是 spacer head 时改成窄格（见 `breaks_wrapped_wide`）。只改宽窄
+    /// 标记，内容和样式不动（libghostty 相同）。
+    fn clear_spacer_head_above(&mut self, y: u16) {
+        let cols = self.cols_usize();
+        let prev = self.screen_mut().row_mut(y - 1);
+        if prev.cells[cols - 1].wide() == Wide::SpacerHead {
+            prev.cells[cols - 1].set_wide(Wide::Narrow);
         }
     }
 
@@ -1048,6 +1086,19 @@ fn joins_single(c: char, pn: unicode::Props) -> bool {
         return false;
     }
     !unicode::is_break(&mut unicode::BreakState::start(pc), pc, pn)
+}
+
+/// 在第 0、1 列写一个 `width` 格的字符，会不会拆掉从上一行折下来的宽字符（这时上一行行尾的
+/// spacer head 要改成窄格）。照 libghostty `printCell` 的条件：窄字盖住宽字符首格，任何字盖住
+/// 尾格，或者宽字符的右半格落在第 1 列的宽字符首格上；换成另一个同样宽的字符时结构不变，不算。
+/// libghostty 不看上一行是不是软换行，也只看活动区里的上一行，调用方只在 `y > 0` 时调用。
+fn breaks_wrapped_wide(r: &RowMut<'_>, x: usize, width: usize) -> bool {
+    let cols = r.cells.len();
+    match r.cells[x].wide() {
+        Wide::Wide => width == 1 && x + 1 < cols,
+        Wide::SpacerTail => true,
+        _ => width == 2 && x == 0 && cols > 2 && r.cells[1].wide() == Wide::Wide,
+    }
 }
 
 /// 一个字符占几格。Latin-1 一律 1 格（和 libghostty 一致）。

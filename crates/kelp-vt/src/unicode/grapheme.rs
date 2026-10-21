@@ -44,15 +44,27 @@ impl BreakState {
 
     fn push_after(&mut self, prev: Gcb, next: Props, brk: bool) {
         let gcb = next.gcb();
-        self.emoji = match (self.emoji, gcb) {
+        // 断开时 `next` 开始一个新 cluster，前一个 cluster 的 emoji、GB9c 上下文不再适用（和 uucode
+        // 一样）。原先只有 RI 看 `brk`：肤色修饰符在不接的地方断开以后，后面的 ZWJ、Consonant
+        // 还会接着前面的状态。GB9c 的 Linker 自己就是 `next`（U+1CF5 这类 GCB 为 Other 的 Linker），
+        // 不受影响。
+        let (emoji, linked) = if brk {
+            (Emoji::None, false)
+        } else {
+            (self.emoji, self.linked)
+        };
+        self.emoji = match (emoji, gcb) {
             _ if next.extended_pictographic() => Emoji::Pict,
             (Emoji::Pict, Gcb::Extend) => Emoji::Pict,
             (Emoji::Pict, Gcb::Zwj) => Emoji::PictZwj,
             _ => Emoji::None,
         };
+        // 肤色修饰符的 InCB 是 Extend，uucode 把它单独归类、不延续 Linker 序列。这里不用单独判断：
+        // 修饰符只在 Emoji_Modifier_Base 或 Prepend 之后才接，UCD 18 里这两类都没有 InCB，`linked`
+        // 已经是 false；其他位置修饰符前面断开，上面清掉了。
         self.linked = match next.incb() {
             InCB::Linker => true,
-            InCB::Extend => self.linked,
+            InCB::Extend => linked,
             InCB::Consonant | InCB::None => false,
         };
         self.ri_odd = gcb == Gcb::RegionalIndicator
