@@ -258,6 +258,19 @@
           {
             "items": [
               {
+                "key": "selection.copy_on_select",
+                "kind": "toggle",
+                "note": "Selecting text with the mouse copies it to the clipboard.",
+                "problem": null,
+                "title": "Copy on Select",
+                "value": false
+              }
+            ],
+            "title": "Selection"
+          },
+          {
+            "items": [
+              {
                 "kind": "shortcut",
                 "title": "Settings…",
                 "value": "⌘,"
@@ -776,6 +789,19 @@
           {
             "items": [
               {
+                "key": "selection.copy_on_select",
+                "kind": "toggle",
+                "note": "Selecting text with the mouse copies it to the clipboard.",
+                "problem": null,
+                "title": "Copy on Select",
+                "value": false
+              }
+            ],
+            "title": "Selection"
+          },
+          {
+            "items": [
+              {
                 "kind": "shortcut",
                 "title": "Settings…",
                 "value": "⌘,"
@@ -1278,6 +1304,19 @@
           {
             "items": [
               {
+                "key": "selection.copy_on_select",
+                "kind": "toggle",
+                "note": "Selecting text with the mouse copies it to the clipboard.",
+                "problem": null,
+                "title": "Copy on Select",
+                "value": false
+              }
+            ],
+            "title": "Selection"
+          },
+          {
+            "items": [
+              {
                 "kind": "shortcut",
                 "title": "Settings…",
                 "value": "⌘,"
@@ -1777,6 +1816,19 @@
       {
         "id": "controls",
         "sections": [
+          {
+            "items": [
+              {
+                "key": "selection.copy_on_select",
+                "kind": "toggle",
+                "note": "Selecting text with the mouse copies it to the clipboard.",
+                "problem": null,
+                "title": "Copy on Select",
+                "value": false
+              }
+            ],
+            "title": "Selection"
+          },
           {
             "items": [
               {

@@ -42,6 +42,7 @@ pub struct Config {
     pub cursor: Cursor,
     pub window: WindowConfig,
     pub shell: ShellConfig,
+    pub selection: SelectionConfig,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +84,13 @@ pub struct ShellConfig {
     /// 给新开的 zsh 注入 shell integration（OSC 7、OSC 133、标题），见
     /// docs/design/shell-integration.md。只影响之后新开的 tab。
     pub integration: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionConfig {
+    /// 用鼠标选完（松开）时，把选区复制进系统剪贴板，和 ⌘C 一样。默认关：Terminal.app 不这么
+    /// 做，悄悄换掉剪贴板会让人意外。
+    pub copy_on_select: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +142,9 @@ impl Default for Config {
                 unfocused_split_fill: SplitFill::Color(split_chrome::DEFAULT_UNFOCUSED_FILL),
             },
             shell: ShellConfig { integration: true },
+            selection: SelectionConfig {
+                copy_on_select: false,
+            },
         }
     }
 }
@@ -157,6 +168,7 @@ const KNOWN: &[(&str, &[&str])] = &[
         ],
     ),
     ("shell", &["integration"]),
+    ("selection", &["copy_on_select"]),
 ];
 
 /// 一项设置能取的值。解析配置用这里的常量，设置窗口的控件用 [`limits`]，两边是同一份。
@@ -614,6 +626,11 @@ fn parse_full(
         config.shell.integration = integration;
     }
 
+    let selection = Section::new(&table, "selection", p);
+    if let Some(copy) = selection.boolean("copy_on_select", p) {
+        config.selection.copy_on_select = copy;
+    }
+
     for &(section, key) in &report.bad {
         restore(&mut config, previous, section, key);
     }
@@ -677,6 +694,8 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
         }
         ("shell", "") => c.shell = p.shell.clone(),
         ("shell", "integration") => c.shell.integration = p.shell.integration,
+        ("selection", "") => c.selection = p.selection.clone(),
+        ("selection", "copy_on_select") => c.selection.copy_on_select = p.selection.copy_on_select,
         _ => debug_assert!(false, "no previous value for {section}.{key}"),
     }
 }
@@ -957,6 +976,11 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
         "integration",
         "Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.",
     ),
+    (
+        "selection",
+        "copy_on_select",
+        "Selecting text with the mouse copies it to the clipboard.",
+    ),
 ];
 
 /// 配置文件的模板：每一项都注释掉，写的是默认值。由 [`TEMPLATE`] 和 `Config::default()`
@@ -1018,6 +1042,7 @@ fn default_text(c: &Config, section: &str, key: &str) -> String {
             string(&split_fill_name(c.window.unfocused_split_fill))
         }
         ("shell", "integration") => c.shell.integration.to_string(),
+        ("selection", "copy_on_select") => c.selection.copy_on_select.to_string(),
         _ => unreachable!("no template value for {section}.{key}"),
     }
 }
@@ -1646,6 +1671,35 @@ mod tests {
             "a bad section keeps it too"
         );
         assert_eq!(parse("[shell]\nintegrate = true\n").problems.len(), 1);
+    }
+
+    #[test]
+    fn copy_on_select_defaults_off_and_falls_back_when_mistyped() {
+        assert!(!Config::default().selection.copy_on_select);
+        let on = parse("[selection]\ncopy_on_select = true\n");
+        assert!(on.config.selection.copy_on_select);
+        assert!(on.problems.is_empty(), "{:?}", on.problems);
+        let bad = parse("[selection]\ncopy_on_select = \"yes\"\n");
+        assert!(!bad.config.selection.copy_on_select);
+        assert_eq!(bad.problems.len(), 1, "{:?}", bad.problems);
+        assert!(
+            bad.problems[0].contains("selection.copy_on_select"),
+            "{bad:?}"
+        );
+        let mut old = Config::default();
+        old.selection.copy_on_select = true;
+        let reloaded =
+            parse_text("[selection]\ncopy_on_select = 1\n", &old, KEEP_PREVIOUS).unwrap();
+        assert!(
+            reloaded.config.selection.copy_on_select,
+            "keeps the previous value"
+        );
+        let reloaded = parse_text("selection = 1\n", &old, KEEP_PREVIOUS).unwrap();
+        assert!(
+            reloaded.config.selection.copy_on_select,
+            "a bad section keeps it too"
+        );
+        assert_eq!(parse("[selection]\ncopy = true\n").problems.len(), 1);
     }
 
     #[test]

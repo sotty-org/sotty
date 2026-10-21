@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use kelp_core::{
     ClearOutcome, ClipboardKind, GridSize, HitInfo, KeyEvent, Modes, MouseEvent, Palette,
-    ProgramStatus, RenderSnapshot, SelectOp, TermEvent, TerminalCore, ViewPoint, ViewportScroll,
+    ProgramStatus, RenderSnapshot, SelectOp, SelectionSpan, TermEvent, TerminalCore, ViewPoint,
+    ViewportScroll,
 };
 
 /// app 对内核的一次调用（只记测试关心的几种）。
@@ -31,6 +32,8 @@ pub struct FakeCore {
     pub clear: Arc<Mutex<Option<ClearOutcome>>>,
     /// 选区的文字（`selection_text` 返回它），测试里设。
     pub selection: Arc<Mutex<Option<String>>>,
+    /// 快照里的选区（`snapshot` 写进去，`Pane::has_selection` 看它），测试里设。
+    pub span: Arc<Mutex<Option<SelectionSpan>>>,
     events: Vec<TermEvent>,
     /// 等 PTY 线程取走的应答。`set_palette` 放一行 `palette-set`，代替真内核的 997 通知。
     replies: Vec<u8>,
@@ -60,7 +63,9 @@ impl TerminalCore for FakeCore {
         self.calls.lock().unwrap().push(Call::Resize(size));
     }
 
-    fn snapshot(&mut self, _snap: &mut RenderSnapshot) {}
+    fn snapshot(&mut self, snap: &mut RenderSnapshot) {
+        snap.selection = *self.span.lock().unwrap();
+    }
 
     fn encode_key(&self, event: &KeyEvent, out: &mut Vec<u8>) -> bool {
         self.calls.lock().unwrap().push(Call::Key(event.clone()));

@@ -70,7 +70,7 @@ enum JSONValue: Codable, Equatable {
 }
 
 struct WindowState: Codable, Equatable {
-    /// 配置文件读不了、有语法错误：General 和 Appearance 的控件灰掉。
+    /// 配置文件读不了、有语法错误：能改的项（带 `key` 的）灰掉。
     var problem: String?
     /// 上一次改设置没成功的原因。
     var notice: String?

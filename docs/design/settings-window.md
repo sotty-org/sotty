@@ -220,3 +220,9 @@ pub enum ApplyError {
   5. 回车触发 Import；深色模式下的外观；窗口拉大拉小时预览区滚动、底部按钮不动。
   6. "Open Settings File" 照旧用编辑器打开配置文件。
   7. 打开 VoiceOver（⌘F5）：来源每一行读成一个按钮（名字和路径），选中的读出 "selected"；iTerm2 那一行的 "Choose File…" 能单独移到并按下（VO-空格）。预览里的 "Read From" 列出读过的文件。
+  8. 选中即复制（dev/kelp-copy-on-select）。进程内的测试只数到假剪贴板，下面这些写真的 NSPasteboard，要手动看：
+     - Controls 页打开 "Copy on Select"，config.toml 多出 `[selection] copy_on_select = true`；
+     - 在终端里拖选一段字，松开后到别的 app（比如 TextEdit）⌘V，粘出来的和 ⌘C 复制的一样；双击选词、三击选行、Shift 点击扩展选区，松开后也一样；
+     - 单击（不拖）不改剪贴板：先在别处复制一段字，回来单击一下网格，再去粘贴，还是原来那段；
+     - 跑 `vim`（`:set mouse=a`）时普通拖动交给 vim，不改剪贴板；按住 Shift 拖出来的选区松开后会复制；
+     - 关掉开关后拖选不改剪贴板，⌘C 照常复制。

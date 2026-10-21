@@ -353,6 +353,27 @@ pub fn convert(files: &[GhosttyFile], find_theme: &mut dyn FnMut(&str) -> Lookup
                 report.mapped(src, "text.bold_is_bright");
             }
             "bold-color" => report.skipped(src, "Kelp has no bold color setting"),
+            // 【事实】1.3.1 的 man 页：取值 false/true/clipboard，true "prefer to copy to the
+            // selection clipboard, otherwise … the system clipboard"，clipboard 两边都写。765ea37a
+            // （1.3.2-dev，Config.zig 的 `copy-on-select`、`compatCopyOnSelect`）改成
+            // none/primary/clipboard/both，true、false 兼容成 clipboard、none；macOS 上 primary
+            // 不起作用，both 只写系统剪贴板。【推断】macOS 上有 selection clipboard（765ea37a 里是
+            // 私有的 pasteboard），所以 1.3.1 的 true 不写系统剪贴板，和新版相反，不导入；其余取值
+            // 在两个版本里对系统剪贴板的效果一致。见 kelp-shell.md §9.3。
+            "copy-on-select" => match l.value.as_str() {
+                v @ ("none" | "false" | "primary" | "clipboard" | "both") => {
+                    let on = matches!(v, "clipboard" | "both");
+                    set_other(&mut settings, "selection", "copy_on_select", on.to_string());
+                    report.mapped(src, "selection.copy_on_select");
+                }
+                "true" => {
+                    report.skipped(src, "means different things in different Ghostty versions")
+                }
+                _ => report.skipped(
+                    src,
+                    "should be none, primary, clipboard, both, true or false",
+                ),
+            },
             _ => {
                 if let Some(&(_, target)) = TERMINAL_KEYS.iter().find(|(k, _)| *k == key) {
                     let c = ghostty_color(&l.value);
@@ -742,6 +763,45 @@ mod tests {
             let report = import.report.to_string();
             if size.is_none() {
                 assert!(report.contains("Not Imported"), "{value}: {report}");
+            }
+        }
+    }
+
+    /// 只有 macOS 上会写系统剪贴板的取值打开 copy_on_select；`true` 在 Ghostty 1.3 和 1.4 含义
+    /// 相反，不导入。
+    #[test]
+    fn copy_on_select_values() {
+        for (value, want) in [
+            ("clipboard", Some("true")),
+            ("both", Some("true")),
+            ("none", Some("false")),
+            ("false", Some("false")),
+            ("primary", Some("false")),
+            ("true", None),
+            ("yes", None),
+        ] {
+            let text = format!("copy-on-select = {value}\n");
+            let import = convert(&[file("/c/config", &text)], &mut |_| Lookup::NotFound);
+            let config = import.config_text(&[], crate::Origin::Command);
+            let report = import.report.to_string();
+            match want {
+                Some(want) => {
+                    let config = config.unwrap();
+                    assert!(
+                        config.contains(&format!("[selection]\ncopy_on_select = {want}\n")),
+                        "{value}: {config}"
+                    );
+                }
+                None => {
+                    assert!(
+                        config.is_none_or(|c| !c.contains("copy_on_select")),
+                        "{value}"
+                    );
+                    assert!(report.contains("Not Imported"), "{value}: {report}");
+                    if value == "true" {
+                        assert!(report.contains("different Ghostty versions"), "{report}");
+                    }
+                }
             }
         }
     }
