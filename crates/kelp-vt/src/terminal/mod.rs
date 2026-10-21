@@ -15,6 +15,7 @@ mod status;
 #[cfg(test)]
 mod tests;
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use kelp_core::{
@@ -137,27 +138,50 @@ impl State {
     /// resize 之后，主屏的光标在提示符或输入区里（不在命令输出里）、shell 会重画时，清掉提示符：
     /// `All` 从提示符的开头清到最后一行，`Last` 只清光标那一行。只清格子，行的标记（提示符、软换行）
     /// 不动，也不删行，shell 重画时要用这些位置（libghostty 的 `clearPromptForRedraw`，Screen.zig:2287）。
-    /// 往上找不到提示符的开头就不清。
+    /// 往上找不到提示符的开头就不清；提示符下面压着命令输出时也不清，见 `prompt_rows_hold_output`。
     fn clear_prompt_for_redraw(&mut self) {
-        let screen = &mut self.primary;
-        if self.prompt_redraw == PromptRedraw::Off || screen.cursor.semantic == Semantic::Output {
+        let Some(rows) = self.prompt_rows() else {
+            return;
+        };
+        if self.prompt_rows_hold_output(rows.clone()) {
             return;
         }
-        let pages = &mut screen.pages;
-        let row = pages.history() + screen.cursor.y as usize;
-        let start = match self.prompt_redraw {
-            PromptRedraw::Last => row,
-            _ => match selection::prompt_start(pages, row) {
-                Some(start) => start,
-                None => return,
-            },
-        };
-        let end = match self.prompt_redraw {
-            PromptRedraw::Last => row + 1,
-            _ => pages.history() + self.rows as usize,
-        };
+        let pages = &mut self.primary.pages;
         let cols = pages.cols() as usize;
-        pages.for_rows_mut(start..end, |mut r| r.fill(0, cols, Cell::BLANK));
+        pages.for_rows_mut(rows, |mut r| r.fill(0, cols, Cell::BLANK));
+    }
+
+    /// `clear_prompt_for_redraw` 要清的行（主屏整个屏幕的行号），不清时是 `None`。
+    fn prompt_rows(&self) -> Option<Range<usize>> {
+        let screen = &self.primary;
+        if self.prompt_redraw == PromptRedraw::Off || screen.cursor.semantic == Semantic::Output {
+            return None;
+        }
+        let pages = &screen.pages;
+        let row = pages.history() + screen.cursor.y as usize;
+        match self.prompt_redraw {
+            PromptRedraw::Last => Some(row..row + 1),
+            _ => {
+                let start = selection::prompt_start(pages, row)?;
+                Some(start..pages.history() + self.rows as usize)
+            }
+        }
+    }
+
+    /// 提示符开头那一行下面，有带命令输出文字的行。标记只丢了一半时会这样：133;D 之后只发了 B、没发 A，
+    /// 或者提示符那一行被 DL 删掉了，往上找到的是上一条命令的提示符，中间夹着那条命令的输出。这时不清：
+    /// libghostty 照清，会把输出清掉，这里有意不同（差异清单 prompt-redraw-keeps-output），丢输出比提示符
+    /// 没重画干净严重。开头那一行本身不查（`Last` 时要清的只有这一行，所以 `Last` 总是照清）：标记丢一半时
+    /// 输出在它下面，不在它上面（133;A 先 fresh-line）；查的话随机差分里和 libghostty 不一致的例子多一倍多。
+    fn prompt_rows_hold_output(&self, rows: Range<usize>) -> bool {
+        let pages = &self.primary.pages;
+        (rows.start + 1..rows.end).any(|i| {
+            pages.row(i).is_some_and(|(page, r)| {
+                page.cells(r)
+                    .iter()
+                    .any(|c| c.has_text() && c.semantic() == Semantic::Output)
+            })
+        })
     }
 
     /// 滚动视口，规则照 libghostty 的 `PageList.scroll`（PL:3296-3505）：只有进入或停在 `Pin` 时才挪
@@ -395,6 +419,15 @@ impl Terminal {
         let s = self.st.screen();
         let flags = s.pages.tail().rows[s.row_index(y)].flags;
         flags.contains(crate::storage::RowFlags::WRAP_CONT)
+    }
+
+    /// 现在 resize 的话，提示符会因为下面压着命令输出而不清（差异清单 prompt-redraw-keeps-output）。
+    /// resize 之后调用，说的就是刚才那次 resize 有没有因此不清：清了的话那些行已经空了。差分测试用。
+    #[doc(hidden)]
+    pub fn prompt_redraw_keeps_output(&self) -> bool {
+        self.st
+            .prompt_rows()
+            .is_some_and(|rows| self.st.prompt_rows_hold_output(rows))
     }
 
     /// 程序还没用 OSC 133;A 的 `redraw=` 声明过时，resize 要不要清掉提示符交给 shell 重画。缺省是要，

@@ -76,7 +76,7 @@
 
 - 【已核对】DECSTBM、DECSLRM 重置为全屏（T:4234-4239）。kelp 已经重置上下边距；DECSLRM 还没实现。
 - 【已核对】只要列数变了，tab stop 全部重建成每 8 列一个，自定义的丢掉；只改行数时保留（T:4123-4132）。kelp 以前保留原有的 tab stop、只给新增的列补默认值；第 6 步起照 libghostty 重置（§7 决定 3，用例 `cols_change_resets_tabs`、`narrow_widen_resets_tabs`）。
-- 【已核对】resize 后，如果主屏光标所在的语义区不是 output（在提示符或输入区里），清掉提示符和输入行，交给 shell 收到 SIGWINCH 后重画（`clearPromptForRedraw`，Scr:2194、2287-2345）。`redraw=1`（缺省）从提示符开头（PromptIterator 往上找，含光标行）清到最后一行，找不到开头就不清；`redraw=last` 只清光标那一行；`redraw=0` 不清。只把格子清成空格，不删行，行标记不动。`redraw=` 由 133;A 和 133;N 设置，值认不出时不改（T:2145、2169-2186，semantic_prompt.zig:208-214）。Terminal 缺省 `.true`（T:110），C API 改成 `.false`（c/terminal.zig:1044）。kelp 第 6 步照做，缺省清，和 C API 的差别登记为 `prompt-redraw-default-on`（§7 决定 1）。
+- 【已核对】resize 后，如果主屏光标所在的语义区不是 output（在提示符或输入区里），清掉提示符和输入行，交给 shell 收到 SIGWINCH 后重画（`clearPromptForRedraw`，Scr:2194、2287-2345）。`redraw=1`（缺省）从提示符开头（PromptIterator 往上找，含光标行）清到最后一行，找不到开头就不清；`redraw=last` 只清光标那一行；`redraw=0` 不清。只把格子清成空格，不删行，行标记不动。`redraw=` 由 133;A 和 133;N 设置，值认不出时不改（T:2145、2169-2186，semantic_prompt.zig:208-214）。Terminal 缺省 `.true`（T:110），C API 改成 `.false`（c/terminal.zig:1044）。kelp 第 6 步照做，缺省清，和 C API 的差别登记为 `prompt-redraw-default-on`（§7 决定 1）。【已核对】libghostty 清之前不看要清的行里有什么，标记只丢一半时会把上一条命令的输出清掉；kelp 这时不清，登记为 `prompt-redraw-keeps-output`（§7 决定 1）。
 - 【已核对】scrollback 上限：resize 结束时只按行数上限修剪（PL:1287, 1339），字节上限要等以后 `grow()` 需要新页时才检查。所以 reflow 后字节数可能暂时超过上限。kelp 按字节上限，打算 reflow 完马上修剪（§3.5）。
 
 ### 1.9 性能做法
@@ -387,7 +387,8 @@ kelp 的列变化现在只截断，不 reflow，所以下面 kelp 的列变化�
 1. **resize 后清掉提示符和输入行，交给 shell 重画**，跟 libghostty 一致，支持 OSC 133 的 `redraw=0`。
    - p10k 下 133 标记现在可能丢（kelp-e2 在修）。丢了的时候按"没有集成"处理，不清任何行，不能清错行。这一条要有测试。
    - 【事实】kelp 现在只集成了 zsh（`crates/kelp-appcore/shell-integration/zsh/.zshrc` 第 73 行），发的是不带参数的 `133;A`，按 libghostty 的规则就是"会重画"。【待验证】zsh 的 zle 收到 SIGWINCH 会重画提示符，在 Kelp 里手动确认，步骤见 §8 第 8 步。
-   - 【事实】第 6 步已实现（`State::clear_prompt_for_redraw`），缺省清，RIS 回到缺省。标记丢了时光标的语义区是 output（或往上找不到提示符开头），不清：用例 `prompt_redraw_marks_lost`、`prompt_redraw_in_output`。其余用例 `prompt_redraw_all`、`_last`、`_off`、`_unmarked_input_rows`、`_reset_by_ris`、`_into_scrollback`、`_while_on_alt`，随机差分的片段加了三种 `redraw=`。
+   - 【事实】第 6 步已实现（`State::clear_prompt_for_redraw`），缺省清，RIS 回到缺省。标记全丢了时光标的语义区是 output（或往上找不到提示符开头），不清：用例 `prompt_redraw_marks_lost`、`prompt_redraw_in_output`。其余用例 `prompt_redraw_all`、`_last`、`_off`、`_unmarked_input_rows`、`_reset_by_ris`、`_into_scrollback`、`_while_on_alt`，随机差分的片段加了三种 `redraw=`。
+   - 【事实】上一条只管标记全丢。只丢一半时（133;D 之后只发了 B 没发 A；提示符那一行被 DL 删掉，重写时没带 A），光标在输入区里，往上找到的是上一条命令的提示符，按 libghostty 的规则会把中间那条命令的输出一起清掉（ac7 第 35 轮复查发现）。kelp 改成：提示符开头那一行下面有带 output 语义文字的行，就不清，代价是这时旧提示符可能没重画干净。和 libghostty 不同，登记为 `prompt-redraw-keeps-output`。用例 `prompt_redraw_keeps_output_when_marks_half_lost`（difftest 的 tests/kelp.rs，同时断言 libghostty 清掉了）；随机差分遇到这种情形就停掉那一例（三个随机测试各 4000 例里停了 109–128 例），测试要求少于 200 例。
 2. **scrollback 字节上限在 reflow 之后立刻修剪**，登记成和 libghostty 的差异，理由是内存有界。
 3. **tab stop 在列数变化时重置成每 8 列一个**，跟 libghostty 一致。
 4. **普通选区跟着内容走，矩形选区在改列时清掉；回看时视口也跟着内容走**（§4.4、§4.5），和选区用同一套跟踪点。这是用户看得到的变化，kelp-f6 通知 kelp-99 和用户。

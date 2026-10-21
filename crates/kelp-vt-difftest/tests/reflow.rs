@@ -204,6 +204,7 @@ fn next_size(rng: &mut Rng, width: u16, widest: u16, fixed: bool) -> (u16, u16) 
 fn random(seed: u64, extra: Extra) {
     let mut rng = Rng(seed);
     let mut failures = Vec::new();
+    let mut kept = 0;
     // 最后 1000 例主屏没有 scrollback（上限 0）：排在后面，前 3000 例的随机序列不变。
     for i in 0..4000 {
         let none = i >= 3000;
@@ -229,7 +230,7 @@ fn random(seed: u64, extra: Extra) {
         let mut marked = first.contains("\x1b]133;");
         let mut since = first.clone();
         let mut bad = compare(&mut k, &mut g, none);
-        for _ in 0..1 + rng.below(5) {
+        'case: for _ in 0..1 + rng.below(5) {
             if bad.is_some() {
                 break;
             }
@@ -300,6 +301,12 @@ fn random(seed: u64, extra: Extra) {
                 k.resize(c, r);
                 g.resize(c, r);
                 log.push_str(&format!(" → {c}x{r}"));
+                // 提示符下面压着命令输出时 kelp 不清提示符，libghostty 清（差异清单
+                // prompt-redraw-keeps-output），这一例停。
+                if k.terminal().prompt_redraw_keeps_output() {
+                    kept += 1;
+                    break 'case;
+                }
                 // Block 选区改列数时 kelp 清掉（差异清单 block-selection-cleared-on-cols），这次 resize
                 // 时两端照样是跟踪点。libghostty 那边这时放掉跟踪点，之后的 resize 两边都没有它们。
                 if block && cols_changed {
@@ -340,6 +347,8 @@ fn random(seed: u64, extra: Extra) {
             }
         }
     }
+    // 随机输入里 OSC 133 的标记常常只发一半，停掉的例子不能多到让比较失去意义。
+    assert!(kept < 200, "{kept} 例因为提示符下面压着输出停了");
     assert!(
         failures.is_empty(),
         "和 libghostty 不一致：\n{}",

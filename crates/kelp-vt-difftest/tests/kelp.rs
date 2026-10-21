@@ -137,6 +137,40 @@ fn ghostty_10_13_pruned_cursor_page_keeps_pen() {
     }
 }
 
+/// OSC 133 的标记只丢了一半时 resize（差异清单 prompt-redraw-keeps-output）：往上找到的提示符开头是上一条
+/// 命令的，中间夹着它的输出。libghostty 从那里清到底，把输出清掉；kelp 不清。两种丢法：133;D 之后只发了
+/// B，没发 A；提示符那一行被 DL 删掉、重写时没带 A。
+#[test]
+fn prompt_redraw_keeps_output_when_marks_half_lost() {
+    const BASE: &str = "\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out1\r\nout2\r\n\x1b]133;D;0\x07";
+    for (name, tail, last) in [
+        ("只发 B", "\x1b]133;B\x07ech", "ech"),
+        (
+            "DL 删掉提示符",
+            "\x1b]133;A\x07$ \x1b]133;B\x07ech\r\x1b[M$ ech",
+            "$ ech",
+        ),
+    ] {
+        let mut k = Kelp::new(20, 8, 1 << 20);
+        let mut g = Ghostty::new(20, 8, Scrollback::Lines(1000));
+        let input = format!("{BASE}{tail}");
+        k.feed(input.as_bytes());
+        g.feed(input.as_bytes());
+        k.resize(30, 8);
+        g.resize(30, 8);
+        let lines = |d: kelp_vt_difftest::Dump| -> Vec<String> {
+            d.lines
+                .iter()
+                .map(|l| l.text().trim_end().to_owned())
+                .collect()
+        };
+        let (kl, gl) = (lines(k.dump()), lines(g.dump()));
+        assert!(k.terminal().prompt_redraw_keeps_output(), "{name}");
+        assert_eq!(kl[..4], ["$ ls", "out1", "out2", last], "{name}：kelp");
+        assert!(gl.iter().all(|l| l.is_empty()), "{name}：libghostty {gl:?}");
+    }
+}
+
 /// R-27：scrollback 跨好几页时软换行的行改列数，再改回来。每次都逐格比较屏幕和 scrollback。
 #[test]
 fn resize_long_scrollback_matches_ghostty() {

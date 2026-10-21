@@ -311,6 +311,16 @@ status = "decided"
 found_by = "viewport.rs block_selection_cleared_when_cols_change；reflow.rs random_reflow_selection_matches_libghostty"
 
 [[divergence]]
+id = "prompt-redraw-keeps-output"
+sequence = "OSC 133 的标记只丢一半（133;D 之后只发 B 没发 A，或提示符那一行被 DL 删掉、重写时没带 A），光标在输入区里，redraw=1 下 resize"
+ghostty = "clearPromptForRedraw 从往上找到的提示符开头清到最后一行，不看行里是什么（Screen.zig:2287-2345）。找到的是上一条命令的提示符，中间那条命令的输出一起清掉"
+alacritty = "未比较"
+kelp = "own"
+reason = "提示符开头那一行下面有带 output 语义文字的行时不清：丢输出比旧提示符没重画干净严重。开头那一行本身不查（redraw=last 只清光标那一行，所以总是照清），标记丢一半时输出在它下面；查的话随机差分里不一致的例子多一倍多。随机差分 resize 之后用 Terminal::prompt_redraw_keeps_output 识别出这种情形，停掉那一例"
+status = "decided"
+found_by = "ac7 第 35 轮复查（探针 b_without_a、dl_redraw）；kelp.rs prompt_redraw_keeps_output_when_marks_half_lost"
+
+[[divergence]]
 id = "prompt-redraw-default-on"
 sequence = "shell 没用 OSC 133;A 的 redraw= 声明过时，光标在提示符或输入区里 resize"
 ghostty = "Terminal 的 shell_redraws_prompt 缺省是 .true（Terminal.zig:110），Ghostty app 照这个清提示符；libghostty-vt 的 C API 建终端时改成 .false（c/terminal.zig:1044），不清。RIS 之后回到 .true"
