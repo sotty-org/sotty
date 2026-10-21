@@ -197,15 +197,15 @@ pub enum ApplyError {
 
 ### 4.1 实现
 
-- **分工**：页面的状态和文案在 kelp-app 的 `settings.rs`（`ImportPage`）：探测、预览、写入都经 kelp-import 的 `session`。它不依赖 winit 和 App，第 0 阶段可以整个搬进 appcore。SwiftUI（`kelp-settings-ui/swift/Settings.swift`）只画 Rust 给的 JSON，不拼文案。
+- **分工**：页面的状态和文案在 kelp-appcore 的 `settings` 模块（`settings/import.rs` 的 `ImportPage`）：探测、预览、写入都经 kelp-import 的 `session`。它不依赖窗口，kelp-app 只负责打开窗口、把事件交给它。SwiftUI（`kelp-settings-ui/swift/Settings.swift`）只画 Rust 给的 JSON，不拼文案。
 - **接口**：
   - Rust → Swift：整页状态的 JSON，打开时交给 `kelp_settings_open`，之后每处理完一个事件调 `kelp_settings_update`；
   - Swift → Rust：`{"action":"select","index":n}`、`{"action":"choose_file","path":…}`、`{"action":"import"}`、`{"action":"open_settings_file"}`，经回调交给 `ImportPage::handle`；
   - `ImportPage` 由回调持有，在回调里同步处理并更新界面。只有 "Open Settings File" 经 `UserEvent::SettingsEvent` 回到 App，照旧写模板、用编辑器打开。
 - **主线程上的耗时**【实测，debug 构建，机器负载约 15，用 kelp-import 的 Ghostty fixture 和完整模板】：打开时探测加预览加编 JSON 1.1–2.9 ms；点 Import（写入、重新预览、编 JSON）一次 33 ms。当时每个文件写完调 `sync_all`（macOS 上是 F_FULLFSYNC），一次 apply 写 4 个文件，sync 约占 13.5 ms。现在改成 `F_BARRIERFSYNC`（只保证在 rename 之前落盘，不保证持久，理由见 `kelp-import` 的 `write::fill`）。【实测】同样条件下连跑 20 轮 apply，两次对比：F_FULLFSYNC 中位数 16.2 / 15.2 ms（12.2–22.4），barrier 2.8 / 3.1 ms（2.2–4.0）；冷的第一轮两种都在 8–37 ms 之间。所以不挪后台线程。
 - **测试**：
-  - `settings.rs` 的单元测试（临时家目录，不读真实配置）：第一个找到的来源被预览；导入后状态行指向备份，备份是原文件，重做的预览没有改动、再点不再写；新建配置；预览后配置被改过时不写、预览按新文件重做、换来源时清掉结果行；语法错误挡住导入；选 `.itermcolors`（能导入主题、能再选回来）和坏掉的 `.itermcolors`；不适用的事件忽略；没有配置目录。
-  - **两边对 JSON 的理解一致**：`settings.rs` 的 `fixture` 测试把 5 份真实的状态写成 `kelp-settings-ui/tests/fixtures/import-views.json`：导入前、导入后、`config.toml` 有语法错误（`preview.notice`）、一个来源也没找到（`preview` 是 null）、没有配置目录时选了文件（`preview.error`）。临时目录和备份时间换成固定写法，和仓库里的逐字比较；改了字段时用 `KELP_UPDATE_FIXTURES=1` 重新生成。`tests/macos_settings.rs` 把每一份交给 Swift，再让 Swift 把解码出来的状态编回 JSON，和原文比较。比较前去掉 null（Swift 编码时省略空的可选字段），所以一直是 null 的字段改了名也比不出来；测试因此先检查 fixture 里每个字段至少有一次值不是 null。【实测】把 Swift 的 `notice`、`error`、`readFrom`、`preview` 分别改名，都被抓到；换回只有导入前后两份的旧 fixture，检查报 `.preview.notice` 一直是 null。抓不到的一种：Swift 多了 Rust 从来不给的字段。
+  - `settings/import.rs` 的单元测试（临时家目录，不读真实配置）：第一个找到的来源被预览；导入后状态行指向备份，备份是原文件，重做的预览没有改动、再点不再写；新建配置；预览后配置被改过时不写、预览按新文件重做、换来源时清掉结果行；语法错误挡住导入；选 `.itermcolors`（能导入主题、能再选回来）和坏掉的 `.itermcolors`；不适用的事件忽略；没有配置目录。
+  - **两边对 JSON 的理解一致**：`settings/import.rs` 的 `fixture` 测试把 5 份真实的状态写成 `kelp-settings-ui/tests/fixtures/import-views.json`：导入前、导入后、`config.toml` 有语法错误（`preview.notice`）、一个来源也没找到（`preview` 是 null）、没有配置目录时选了文件（`preview.error`）。临时目录和备份时间换成固定写法，和仓库里的逐字比较；改了字段时用 `KELP_UPDATE_FIXTURES=1` 重新生成。`tests/macos_settings.rs` 把每一份交给 Swift，再让 Swift 把解码出来的状态编回 JSON，和原文比较。比较前去掉 null（Swift 编码时省略空的可选字段），所以一直是 null 的字段改了名也比不出来；测试因此先检查 fixture 里每个字段至少有一次值不是 null。【实测】把 Swift 的 `notice`、`error`、`readFrom`、`preview` 分别改名，都被抓到；换回只有导入前后两份的旧 fixture，检查报 `.preview.notice` 一直是 null。抓不到的一种：Swift 多了 Rust 从来不给的字段。
   - `macos_settings.rs` 还检查：每个按钮背后的方法发出的事件；在回调里同步更新不死锁、不重复借用；再打开时换成新的状态和处理函数；认不出的 JSON 当成空页面。
   - 【实测】Swift 一侧变异 5 处，4 处被抓到；剩下那处（再打开时不换回调）是等价变异：两次给的都是同一个 C 函数，处理函数在 Rust 一侧换。
   - 【实测】用不显示的窗口截图（临时的测试入口，没有提交）看过浅色模式下导入前后的布局。深色模式截不出窗口背景，留给手动验证。

@@ -1,6 +1,6 @@
 // 设置窗口（docs/design/settings-window.md）。Rust 经 C ABI 调进来，见 src/lib.rs。
 //
-// 这里只负责画：显示什么由 Rust 决定（kelp-app 的 settings.rs），整页的状态编成 JSON 交过来
+// 这里只负责画：显示什么由 Rust 决定（kelp-appcore 的 settings 模块），整页的状态编成 JSON 交过来
 // （kelp_settings_open、kelp_settings_update）；按钮之类的操作编成 JSON 事件经回调发回去，Rust
 // 处理完再调 kelp_settings_update。给用户看的文案都在 Rust 一侧写好，这里不拼字符串。
 //

@@ -163,7 +163,7 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
 
 ### 4.1 现状
 
-【事实】（settings-window.md §4.1、`kelp-app/src/settings.rs`）`ImportPage` 是一个状态 JSON 加 4 种 action：`select`、`choose_file`、`import`、`open_settings_file`。状态由 Rust 拼好全部文案，Swift 只画。
+【事实】（settings-window.md §4.1、`kelp-appcore/src/settings/import.rs`）`ImportPage` 是一个状态 JSON 加 4 种 action：`select`、`choose_file`、`import`、`open_settings_file`。状态由 Rust 拼好全部文案，Swift 只画。
 
 ### 4.2 提议
 

@@ -1,4 +1,4 @@
-//! 在进程内建设置窗口（不显示），交给它 kelp-app 生成的整页状态，确认 Swift 解码出来的一致；
+//! 在进程内建设置窗口（不显示），交给它 kelp-appcore 生成的整页状态，确认 Swift 解码出来的一致；
 //! 调按钮背后的方法，检查事件经回调回到 Rust。
 //!
 //! 约束（和 kelp-platform 的 AppKit 测试相同）：拿到 NSApplication 后立刻把 activationPolicy
@@ -41,7 +41,7 @@ mod macos {
         info.ri_phys_footprint
     }
 
-    /// kelp-app 的 `settings::fixture` 生成的整页状态：导入前、导入后、配置有语法错误、没找到
+    /// kelp-appcore 的 `settings::import::fixture` 生成的整页状态：导入前、导入后、配置有语法错误、没找到
     /// 来源、没有配置目录。
     const VIEWS: &str = include_str!("fixtures/import-views.json");
 

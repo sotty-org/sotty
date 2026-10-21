@@ -24,7 +24,7 @@
             }
           ],
           "style": "imported",
-          "title": "Will be imported"
+          "title": "Will Be Imported"
         },
         {
           "rows": [],
@@ -40,7 +40,7 @@
             }
           ],
           "style": "skipped",
-          "title": "Not imported"
+          "title": "Not Imported"
         }
       ],
       "summary": null
@@ -48,7 +48,7 @@
     "sources": [
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Otty",
         "selected": false
@@ -64,7 +64,7 @@
         "choose": true,
         "detail": "Choose a .itermcolors file",
         "enabled": false,
-        "name": "iTerm2 color preset",
+        "name": "iTerm2 Color Preset",
         "selected": false
       }
     ],
@@ -84,7 +84,7 @@
         {
           "rows": [],
           "style": "imported",
-          "title": "Will be imported"
+          "title": "Will Be Imported"
         },
         {
           "rows": [],
@@ -100,7 +100,7 @@
             }
           ],
           "style": "skipped",
-          "title": "Not imported"
+          "title": "Not Imported"
         }
       ],
       "summary": "Nothing new to import: Kelp already has these settings."
@@ -108,7 +108,7 @@
     "sources": [
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Otty",
         "selected": false
@@ -124,7 +124,7 @@
         "choose": true,
         "detail": "Choose a .itermcolors file",
         "enabled": false,
-        "name": "iTerm2 color preset",
+        "name": "iTerm2 Color Preset",
         "selected": false
       }
     ],
@@ -157,7 +157,7 @@
             }
           ],
           "style": "imported",
-          "title": "Will be imported"
+          "title": "Will Be Imported"
         },
         {
           "rows": [],
@@ -173,7 +173,7 @@
             }
           ],
           "style": "skipped",
-          "title": "Not imported"
+          "title": "Not Imported"
         }
       ],
       "summary": null
@@ -181,7 +181,7 @@
     "sources": [
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Otty",
         "selected": false
@@ -197,7 +197,7 @@
         "choose": true,
         "detail": "Choose a .itermcolors file",
         "enabled": false,
-        "name": "iTerm2 color preset",
+        "name": "iTerm2 Color Preset",
         "selected": false
       }
     ],
@@ -209,14 +209,14 @@
     "sources": [
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Otty",
         "selected": false
       },
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Ghostty",
         "selected": false
@@ -225,7 +225,7 @@
         "choose": true,
         "detail": "Choose a .itermcolors file",
         "enabled": false,
-        "name": "iTerm2 color preset",
+        "name": "iTerm2 Color Preset",
         "selected": false
       }
     ],
@@ -239,14 +239,14 @@
     "sources": [
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Otty",
         "selected": false
       },
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Ghostty",
         "selected": false
@@ -255,7 +255,7 @@
         "choose": true,
         "detail": "/FIXTURES/Tidepool.itermcolors",
         "enabled": true,
-        "name": "iTerm2 color preset",
+        "name": "iTerm2 Color Preset",
         "selected": true
       }
     ],
