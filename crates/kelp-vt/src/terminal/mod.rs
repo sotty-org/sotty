@@ -146,6 +146,10 @@ impl State {
         if self.prompt_rows_hold_output(rows.clone()) {
             return;
         }
+        self.clear_rows(rows);
+    }
+
+    fn clear_rows(&mut self, rows: Range<usize>) {
         let pages = &mut self.primary.pages;
         let cols = pages.cols() as usize;
         pages.for_rows_mut(rows, |mut r| r.fill(0, cols, Cell::BLANK));
@@ -446,6 +450,16 @@ impl Terminal {
         self.st
             .prompt_rows()
             .is_some_and(|rows| self.st.prompt_rows_hold_output(rows))
+    }
+
+    /// 照 libghostty 清掉提示符，不管下面压没压着输出。随机差分在 [`Terminal::prompt_redraw_keeps_output`]
+    /// 之后调用，两边就一样了，可以接着比其余的部分。
+    #[doc(hidden)]
+    pub fn clear_prompt_ignoring_output(&mut self) {
+        if let Some(rows) = self.st.prompt_rows() {
+            self.st.clear_rows(rows);
+            self.st.full_damage = true;
+        }
     }
 
     /// 程序还没用 OSC 133;A 的 `redraw=` 声明过时，resize 要不要清掉提示符交给 shell 重画。缺省是要，

@@ -316,7 +316,7 @@ sequence = "OSC 133 的标记只丢一半，光标在输入区里，resize：133
 ghostty = "clearPromptForRedraw 从往上找到的提示符开头清到最后一行（redraw=last 时只清光标那一行），不看行里是什么（Screen.zig:2287-2345），那条命令的输出一起清掉"
 alacritty = "未比较"
 kelp = "own"
-reason = "要清的行里压着输出时不清：丢输出比旧提示符没重画干净严重。算压着输出的有三种：开头那一行下面的行里有 output 语义的文字；开头那一行里，第一个提示符或输入格之前有输出文字；开头那一行里，输入文字之后有输出文字。开头那一行的其余位置不查：133;A 可能写在原有的输出上，残留的文字照清（用例 prompt_redraw_over_stale_output），整行都查的话随机差分里不一致的例子多一倍多。随机差分 resize 之后用 Terminal::prompt_redraw_keeps_output 识别出这种情形，停掉那一例"
+reason = "要清的行里压着输出时不清：丢输出比旧提示符没重画干净严重。算压着输出的有三种：开头那一行下面的行里有 output 语义的文字；开头那一行里，第一个提示符或输入格之前有输出文字；开头那一行里，输入文字之后有输出文字。开头那一行的其余位置不查：133;A 可能写在原有的输出上，残留的文字照清（用例 prompt_redraw_over_stale_output），整行都查的话随机差分里不一致的例子多一倍多。随机差分 resize 之后用 Terminal::prompt_redraw_keeps_output 识别出这种情形，kelp 先用 clear_prompt_ignoring_output 照 libghostty 补清，比完这次 resize 再停掉那一例"
 status = "decided"
 found_by = "ac7 第 35、36 轮复查（探针 b_without_a、dl_redraw、output_on_prompt_row_b_only、last_output_on_cursor_row、p_on_output_row）；kelp.rs prompt_redraw_keeps_output_when_marks_half_lost"
 

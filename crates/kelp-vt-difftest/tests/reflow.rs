@@ -297,15 +297,18 @@ fn random(seed: u64, extra: Extra) {
                     (c, r) = next_size(&mut rng, width, widest, alt_used || !awm);
                 }
                 let cols_changed = c != width;
+                let resized = (c, r) != (width, g.dump().rows);
                 (width, widest) = (c, widest.max(c));
                 k.resize(c, r);
                 g.resize(c, r);
                 log.push_str(&format!(" → {c}x{r}"));
                 // 提示符下面压着命令输出时 kelp 不清提示符，libghostty 清（差异清单
-                // prompt-redraw-keeps-output），这一例停。
-                if k.terminal().prompt_redraw_keeps_output() {
+                // prompt-redraw-keeps-output）。kelp 这边照 libghostty 补清一遍，比完这次 resize 的其余
+                // 部分再停：之后的输入两边的起点不一样。尺寸没变时两边都不清。
+                let keeps = resized && k.terminal().prompt_redraw_keeps_output();
+                if keeps {
+                    k.terminal().clear_prompt_ignoring_output();
                     kept += 1;
-                    break 'case;
                 }
                 // Block 选区改列数时 kelp 清掉（差异清单 block-selection-cleared-on-cols），这次 resize
                 // 时两端照样是跟踪点。libghostty 那边这时放掉跟踪点，之后的 resize 两边都没有它们。
@@ -322,6 +325,9 @@ fn random(seed: u64, extra: Extra) {
                 if ks != gs {
                     bad = Some(format!("选区两端：kelp {ks:?}，libghostty {gs:?}"));
                     break;
+                }
+                if keeps {
+                    break 'case;
                 }
             }
             // 选区不跨过后面的输入：kelp 在滚动区里滚动时会挪或清选区，libghostty 的跟踪点没有这一套。
@@ -348,7 +354,7 @@ fn random(seed: u64, extra: Extra) {
         }
     }
     // 随机输入里 OSC 133 的标记常常只发一半，停掉的例子不能多到让比较失去意义（现在每个测试 4000 例里
-    // 停 209–242 例）。
+    // 停 213–241 例）。
     assert!(kept < 300, "{kept} 例因为提示符下面压着输出停了");
     assert!(
         failures.is_empty(),
