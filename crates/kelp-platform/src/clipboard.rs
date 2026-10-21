@@ -1,5 +1,5 @@
 //! 读系统剪贴板，给 Cmd+V 用（`docs/research/paste-image.md`）。先 [`clipboard_snapshot`] 看有哪些
-//! 类型，交给 `kelp_appcore::paste::choose` 选来源，再只读选中的那一种。
+//! 类型，再用 `kelp_appcore::paste::choose_and_read` 选来源、只读选中的那一种。
 //!
 //! macOS 用 NSPasteboard，能读文件、文本和图片。其他平台暂时用 arboard，只报文本。
 
@@ -38,7 +38,8 @@ mod fallback {
     }
 
     pub fn clipboard_read_text() -> Option<String> {
-        arboard::Clipboard::new().ok()?.get_text().ok()
+        let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
+        (!text.is_empty()).then_some(text)
     }
 
     pub fn clipboard_read_png() -> Option<Vec<u8>> {

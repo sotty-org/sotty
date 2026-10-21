@@ -1,8 +1,8 @@
 //! ⌘V 粘贴什么：按剪贴板里有的类型选来源，文件路径怎么转义，只有图片时存成临时 PNG
 //! （`docs/research/paste-image.md`）。
 //!
-//! 这里只有纯逻辑。读剪贴板在 kelp-platform（先 `clipboard_snapshot` 问类型，再按选中的来源
-//! 读），接线在前端：路径和文本最后都当作文本粘贴，走 `encode_paste`（bracketed paste）和
+//! 这里只有纯逻辑。读剪贴板在 kelp-platform：先 `clipboard_snapshot` 问类型，再用
+//! [`choose_and_read`] 选来源、只读选中的那一种。接线在前端：路径和文本最后都当作文本粘贴，走 `encode_paste`（bracketed paste）和
 //! [`kelp_core::paste_risk`]。
 
 use std::path::{Path, PathBuf};
@@ -95,6 +95,17 @@ pub enum PasteSource {
     Image,
 }
 
+impl PasteSource {
+    /// 这个来源对应的剪贴板类型。图片是 PNG 和 TIFF 两种。
+    pub const fn kinds(self) -> ClipboardKinds {
+        match self {
+            PasteSource::FileUrls => ClipboardKinds::FILE_URLS,
+            PasteSource::Text => ClipboardKinds::TEXT,
+            PasteSource::Image => ClipboardKinds::PNG.union(ClipboardKinds::TIFF),
+        }
+    }
+}
+
 /// 按 文件 URL > 文本 > 图片 的顺序选。Finder 复制文件时也会放文件名文本和图标，要的是路径；
 /// Numbers、Excel 复制单元格时会同时放文本和一张渲染好的图，要的是文本。
 pub fn choose(kinds: ClipboardKinds) -> Option<PasteSource> {
@@ -109,23 +120,47 @@ pub fn choose(kinds: ClipboardKinds) -> Option<PasteSource> {
     }
 }
 
+/// 按 [`choose`] 选来源，交给 `read` 读。读出来是空的（`read` 返回 `None`：剪贴板在看类型和
+/// 读之间变了、文件 URL 不是本地文件、图片转换失败或太大）就去掉这个来源再选。返回选中的来源
+/// 和读到的内容；都读不到时是 `None`。
+///
+/// 每一轮至少去掉一种类型，一共只有三种来源，最多读 3 次；循环上限是 4，防止以后改出死循环。
+pub fn choose_and_read<T>(
+    mut kinds: ClipboardKinds,
+    mut read: impl FnMut(PasteSource) -> Option<T>,
+) -> Option<(PasteSource, T)> {
+    for _ in 0..4 {
+        let source = choose(kinds)?;
+        if let Some(content) = read(source) {
+            return Some((source, content));
+        }
+        kinds = kinds.without(source.kinds());
+    }
+    None
+}
+
 /// 前面加反斜杠的字符：Ghostty 的那一组（`macos/Sources/Ghostty/Ghostty.Shell.swift`，只参考
 /// 了设计），再加 `~` 和 `^`，它们在 zsh 开了 `EXTENDED_GLOB` 时是通配符。Claude Code 把
 /// 任何 `\x` 都还原成 `x`，多转义几个不影响它认路径。
 const ESCAPED: &[char] = &[
     '\\', ' ', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', '`', '!', '#', '$', '&', ';',
-    '|', '*', '?', '\t', '~', '^',
+    '|', '*', '?', '~', '^',
 ];
 
-/// 把路径转义成能直接粘贴进 shell 的文本，多个路径用一个空格分隔。
+/// 把路径转义成能直接粘贴进 shell 的文本，多个路径用一个空格分隔。路径必须是绝对路径：
+/// Claude Code 靠"空格后面跟 `/`"切开多个路径。
 ///
 /// 一般情况每个特殊字符前加反斜杠，非 ASCII 原样保留。shell 和 Claude Code 都认这种写法：
 /// Claude Code 按"空格后面跟 `/`"切开多个路径，再去掉反斜杠（`docs/research/paste-image.md` §2）。
 ///
-/// 路径里有换行、其他控制字符、C1 控制字符、双向文本控制符，或者不是 UTF-8 时，反斜杠加换行
-/// 在 shell 里是续行，会把换行吃掉，所以这个路径改写成 `$'…'`（bash、zsh 都支持），这些字符
-/// 写成 `\n`、`\xHH`、`\uHHHH`。粘贴出去的文本里因此不会有真的换行和控制字符。Claude Code
-/// 不认这种写法，这样的文件名极少见，只保证在 shell 里对。
+/// 路径里有制表符、换行、其他控制字符、C1 控制字符、双向文本控制符，或者不是 UTF-8 时，改写成
+/// `$'…'`（bash、zsh 都支持；fish 不支持，会报解析错误，不会执行）：
+/// - 反斜杠加换行在 shell 里是续行，会把换行吃掉；交互式 bash 里真的制表符会触发补全；
+/// - 制表符、换行、回车写成 `\t`、`\n`、`\r`，其他字符逐个 UTF-8 字节写成 `\xHH`。不用
+///   `\uHHHH`：macOS 自带的 bash 3.2 不认，会原样留下 `\u` 而且不报错。
+///
+/// 粘贴出去的文本里因此不会有真的控制字符。Claude Code 不认 `$'…'`，这样的文件名极少见，
+/// 只保证在 shell 里对。
 pub fn escape_paths(paths: &[PathBuf]) -> String {
     paths
         .iter()
@@ -135,6 +170,7 @@ pub fn escape_paths(paths: &[PathBuf]) -> String {
 }
 
 fn escape_path(path: &Path) -> String {
+    debug_assert!(path.is_absolute(), "{}", path.display());
     let bytes = path_bytes(path);
     match std::str::from_utf8(&bytes) {
         Ok(s) if !s.chars().any(needs_ansi_c) => {
@@ -162,12 +198,12 @@ fn path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(path.to_string_lossy().into_owned().into_bytes())
 }
 
-/// 和 [`kelp_core::paste_risk`] 认的那几类一致，只是制表符不算：它照 Ghostty 的写法加反斜杠。
+/// [`kelp_core::paste_risk`] 认的那几类，加上制表符。
 fn needs_ansi_c(c: char) -> bool {
     matches!(
         c,
         '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    ) && c != '\t'
+    )
 }
 
 /// `$'…'` 写法。
@@ -182,11 +218,10 @@ fn ansi_c(bytes: &[u8]) -> String {
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
-                c if c.is_ascii_control() => {
-                    let _ = write!(out, "\\x{:02x}", c as u32);
-                }
                 c if needs_ansi_c(c) => {
-                    let _ = write!(out, "\\u{:04x}", c as u32);
+                    for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                        let _ = write!(out, "\\x{b:02x}");
+                    }
                 }
                 c => out.push(c),
             }
@@ -204,6 +239,7 @@ pub use store::{MAX_IMAGE_BYTES, PasteStore};
 
 #[cfg(unix)]
 mod store {
+    use std::ffi::OsString;
     use std::fs;
     use std::io::{self, Write};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -217,47 +253,54 @@ mod store {
     const PREFIX: &str = "kelp-paste-";
     const SUFFIX: &str = ".png";
 
-    /// 粘贴图片时存的临时文件：`$TMPDIR/Kelp/paste/<pid>/kelp-paste-<时间>-<随机>.png`。
+    /// 粘贴图片时存的临时文件：`<基目录>/<顶层>/paste/<pid>/kelp-paste-<时间>-<随机>.png`。
+    /// macOS 是 `$TMPDIR/Kelp`；其他 unix 是 `$XDG_RUNTIME_DIR/kelp`，没有这个变量时是
+    /// `/tmp/kelp-<uid>`。
     ///
     /// - 目录 0700、文件 0600，文件用 `O_CREAT | O_EXCL | O_NOFOLLOW` 新建。每一级目录都要是
-    ///   当前用户的、不是软链接，否则报错不写（Linux 上 `temp_dir()` 是大家共用的 `/tmp`）。
+    ///   当前用户的、不是软链接，否则报错不写（`/tmp` 大家共用，别人可能抢先建同名目录）。
     /// - 同一份剪贴板内容（`change_count` 相同）只存一次，再粘贴复用同一个文件。
-    /// - 截图可能有敏感内容：[`PasteStore::cleanup`] 或 drop 时删掉自己的目录，启动时用
-    ///   [`PasteStore::sweep_dead`] 删掉已经不在的进程留下的。不按时间删：用户可能刚把路径粘贴
-    ///   进 shell，正要拿它做事。只删长得像我们建的文件，别的东西不碰，目录也就留着。
+    /// - 截图可能有敏感内容：[`PasteStore::cleanup`] 或 drop 时删掉自己存过的文件，目录空了就
+    ///   删目录；启动时用 [`PasteStore::sweep_dead`] 删掉已经不在的进程留下的。不按时间删：
+    ///   用户可能刚把路径粘贴进 shell，正要拿它做事。别的东西不碰，目录也就留着。
     /// - 【事实】macOS 的 dirhelper 每天清一次 `$TMPDIR` 里三天以上的文件（见 `bin_dir`），
     ///   开了很久的实例存的图可能被它删掉；复用前会检查文件还在不在。
     /// - 目录在第一次存图时才建，不粘贴图片就什么都不留。
     pub struct PasteStore {
-        /// `$TMPDIR/Kelp/paste`，各个实例共用。
+        /// `<基目录>/<顶层>/paste`，各个实例共用。
         root: PathBuf,
         /// `root/<pid>`。
         dir: PathBuf,
         pid: u32,
         /// 上一次存的：(change_count, 文件)。
         last: Option<(i64, PathBuf)>,
-    }
-
-    impl Default for PasteStore {
-        fn default() -> Self {
-            Self::new()
-        }
+        /// 这个 store 存过、还没删的文件。清理时只删这些。
+        saved: Vec<PathBuf>,
     }
 
     impl PasteStore {
-        /// 本进程的存储，在 `std::env::temp_dir()` 下。
+        /// 本进程的存储，放在默认位置（见类型的说明）。每个进程一个：同一个进程的几个 store
+        /// 共用 `<pid>` 目录，互相不删对方的文件，但 change_count 复用和清理各管各的。
+        // 故意不实现 Default：每个进程一个，不想让 `..Default::default()` 之类的写法顺手多建一个。
+        #[allow(clippy::new_without_default)]
         pub fn new() -> PasteStore {
-            Self::in_dir(&std::env::temp_dir(), std::process::id())
+            let (base, top) = default_location();
+            Self::at(&base, &top, std::process::id())
         }
 
-        /// 在 `tmp` 下（代替 `$TMPDIR`），给进程 `pid` 用。测试用临时目录。
+        /// 在 `tmp/Kelp` 下（代替默认位置），给进程 `pid` 用。测试用临时目录。
         pub fn in_dir(tmp: &Path, pid: u32) -> PasteStore {
-            let root = tmp.join("Kelp").join("paste");
+            Self::at(tmp, "Kelp", pid)
+        }
+
+        fn at(base: &Path, top: &str, pid: u32) -> PasteStore {
+            let root = base.join(top).join("paste");
             PasteStore {
                 dir: root.join(pid.to_string()),
                 root,
                 pid,
                 last: None,
+                saved: Vec::new(),
             }
         }
 
@@ -282,13 +325,42 @@ mod store {
             self.ensure_dirs()?;
             let path = self.create(png)?;
             self.last = Some((change_count, path.clone()));
+            self.saved.push(path.clone());
             Ok(path)
         }
 
-        /// 删掉自己存的文件和目录。目录里有别的东西就留着目录。
+        /// 删掉这个 store 存过的文件，目录空了再删目录。目录里有别的东西就留着目录。
         pub fn cleanup(&mut self) -> io::Result<()> {
             self.last = None;
-            remove_ours(&self.dir)
+            // 删不掉的留在列表里，drop 时再试一次。
+            let mut first_err = None;
+            self.saved.retain(|path| {
+                if !is_our_file(path) {
+                    return false;
+                }
+                match fs::remove_file(path) {
+                    Ok(()) => false,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                    Err(err) => {
+                        first_err.get_or_insert(err);
+                        true
+                    }
+                }
+            });
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            match fs::remove_dir(&self.dir) {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    Ok(())
+                }
+                result => result,
+            }
         }
 
         /// 删掉已经不在的进程留下的 `<pid>` 目录（自己的不算），返回删了几个。启动时调一次。
@@ -296,11 +368,11 @@ mod store {
             sweep(&self.root, self.pid, crate::bin_dir::alive)
         }
 
-        /// 建 `Kelp`、`paste`、`<pid>` 三级目录（0700）。已经在的要是当前用户的目录、不是
+        /// 建 `<顶层>`、`paste`、`<pid>` 三级目录（0700）。已经在的要是当前用户的目录、不是
         /// 软链接；权限比 0700 宽的收紧。
         fn ensure_dirs(&self) -> io::Result<()> {
-            let kelp = self.root.parent().expect("root is <tmp>/Kelp/paste");
-            for dir in [kelp, &self.root, &self.dir] {
+            let top = self.root.parent().expect("root is <base>/<top>/paste");
+            for dir in [top, &self.root, &self.dir] {
                 match fs::DirBuilder::new().mode(0o700).create(dir) {
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -364,6 +436,28 @@ mod store {
         }
     }
 
+    /// 默认的 `(基目录, 顶层目录名)`。
+    fn default_location() -> (PathBuf, String) {
+        #[cfg(target_os = "macos")]
+        {
+            (std::env::temp_dir(), "Kelp".to_owned())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            runtime_location(std::env::var_os("XDG_RUNTIME_DIR"), euid())
+        }
+    }
+
+    /// macOS 以外：`$XDG_RUNTIME_DIR` 只有本用户能进，退出登录时系统会清掉，优先用；没有
+    /// （或者不是绝对路径）时用 `/tmp/kelp-<uid>`。
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    fn runtime_location(runtime_dir: Option<OsString>, uid: u32) -> (PathBuf, String) {
+        match runtime_dir.map(PathBuf::from) {
+            Some(dir) if dir.is_absolute() => (dir, "kelp".to_owned()),
+            _ => (PathBuf::from("/tmp"), format!("kelp-{uid}")),
+        }
+    }
+
     fn euid() -> u32 {
         // SAFETY: geteuid 没有前置条件。
         unsafe { libc::geteuid() }
@@ -378,7 +472,7 @@ mod store {
         named && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.uid() == euid())
     }
 
-    /// 删掉 `dir` 里我们存的文件，再删 `dir`。`dir` 不在算成功；不是当前用户的目录（或者是
+    /// 删掉 `dir` 里像是我们存的文件，再删 `dir`。给 [`sweep`] 用：那些进程已经不在了。`dir` 不在算成功；不是当前用户的目录（或者是
     /// 软链接）不碰；里面还有别的东西时目录留着，也算成功。
     fn remove_ours(dir: &Path) -> io::Result<()> {
         let meta = match fs::symlink_metadata(dir) {
@@ -551,6 +645,36 @@ mod store {
         }
 
         #[test]
+        fn two_stores_in_one_process_keep_each_others_files() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("Kelp/paste/42");
+            let mut a = PasteStore::in_dir(tmp.path(), 42);
+            let mut b = PasteStore::in_dir(tmp.path(), 42);
+            let from_a = a.save_png(1, PNG).unwrap();
+            let from_b = b.save_png(1, PNG).unwrap();
+            assert_ne!(from_a, from_b);
+            drop(a);
+            assert!(!from_a.exists());
+            assert!(from_b.exists(), "dropping one store keeps the other's file");
+            drop(b);
+            assert!(!dir.exists(), "the last store removes the empty directory");
+        }
+
+        #[test]
+        fn other_unix_prefers_the_runtime_dir() {
+            assert_eq!(
+                runtime_location(Some("/run/user/1000".into()), 1000),
+                (PathBuf::from("/run/user/1000"), "kelp".to_owned())
+            );
+            for unset in [None, Some("".into()), Some("relative".into())] {
+                assert_eq!(
+                    runtime_location(unset, 1000),
+                    (PathBuf::from("/tmp"), "kelp-1000".to_owned())
+                );
+            }
+        }
+
+        #[test]
         fn sweep_removes_dead_instances_only() {
             let tmp = tempfile::tempdir().unwrap();
             for pid in [10, 11, 12] {
@@ -616,6 +740,44 @@ mod tests {
     }
 
     #[test]
+    fn empty_reads_fall_through_to_the_next_source() {
+        use ClipboardKinds as K;
+        // 只有 TIFF，转换失败：读一次，什么都不粘贴
+        let mut calls = Vec::new();
+        let got = choose_and_read(K::TIFF, |source| {
+            calls.push(source);
+            None::<()>
+        });
+        assert_eq!(got, None);
+        assert_eq!(calls, [PasteSource::Image]);
+
+        // 文件 URL 读出来是空的（不是本地文件），退到文本
+        let mut calls = Vec::new();
+        let got = choose_and_read(K::FILE_URLS | K::TEXT | K::TIFF, |source| {
+            calls.push(source);
+            (source == PasteSource::Text).then_some("name.png")
+        });
+        assert_eq!(got, Some((PasteSource::Text, "name.png")));
+        assert_eq!(calls, [PasteSource::FileUrls, PasteSource::Text]);
+
+        // 全都读不到：每个来源只读一次
+        let mut calls = Vec::new();
+        let all = K::FILE_URLS | K::TEXT | K::PNG | K::TIFF;
+        assert_eq!(
+            choose_and_read(all, |source| {
+                calls.push(source);
+                None::<()>
+            }),
+            None
+        );
+        assert_eq!(
+            calls,
+            [PasteSource::FileUrls, PasteSource::Text, PasteSource::Image]
+        );
+        assert_eq!(PasteSource::Image.kinds(), K::PNG | K::TIFF);
+    }
+
+    #[test]
     fn kinds_debug_lists_the_flags() {
         let kinds = ClipboardKinds::TEXT | ClipboardKinds::PNG;
         assert_eq!(format!("{kinds:?}"), "{TEXT, PNG}");
@@ -657,11 +819,17 @@ mod tests {
             esc(&["/x/$HOME&`id`;|*?!#<>[]{}.png"]),
             r"/x/\$HOME\&\`id\`\;\|\*\?\!\#\<\>\[\]\{\}.png"
         );
-        assert_eq!(esc(&["/x/a\tb"]), "/x/a\\\tb");
         // zsh EXTENDED_GLOB 下的 ~ 和 ^
         assert_eq!(esc(&["/x/v~1^2.png"]), r"/x/v\~1\^2.png");
         // 非 ASCII 原样保留
         assert_eq!(esc(&["/x/测试 图.png"]), r"/x/测试\ 图.png");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "relative.png")]
+    fn relative_paths_are_a_bug() {
+        esc(&["relative.png"]);
     }
 
     #[test]
@@ -677,13 +845,64 @@ mod tests {
         // 引号和反斜杠在 $'…' 里另一种写法
         assert_eq!(esc(&["/x/it's\\\n"]), r"$'/x/it\'s\\\n'");
         // 双向文本控制符、C1 控制字符
-        assert_eq!(esc(&["/x/\u{202e}gnp.exe"]), "$'/x/\\u202egnp.exe'");
-        assert_eq!(esc(&["/x/\u{85}"]), r"$'/x/\u0085'");
+        assert_eq!(esc(&["/x/\u{202e}gnp.exe"]), r"$'/x/\xe2\x80\xaegnp.exe'");
+        assert_eq!(esc(&["/x/\u{85}"]), r"$'/x/\xc2\x85'");
+        // 制表符：交互式 bash 里真的制表符会触发补全
+        assert_eq!(esc(&["/x/a\tb"]), r"$'/x/a\tb'");
         // 和普通路径混在一起时只改有问题的那个
         assert_eq!(esc(&["/a b", "/c\nd"]), r"/a\ b $'/c\nd'");
         // 粘贴出去的文本里没有真的换行和控制字符
         let out = esc(&["/x/two\nlines", "/y/\u{1}"]);
         assert!(kelp_core::paste_risk(&out, false).is_none(), "{out}");
+    }
+
+    /// 转义结果交给真的 shell 还原，字节要和原来的一样。macOS 的 `/bin/bash` 是 3.2；zsh 开着
+    /// `EXTENDED_GLOB`。系统里没有的 shell 跳过。
+    #[cfg(unix)]
+    #[test]
+    fn shells_read_back_the_exact_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let raw: [&[u8]; 6] = [
+            b"/Users/me/Screen Shot (1).png",
+            b"/x/it's \"q\" $HOME `id` ;|&*?!#<>[]{}~^\\.png",
+            b"/x/two\nlines\r\t.png",
+            "/x/\u{202e}gnp.exe \u{85}\u{2066} 测试.png".as_bytes(),
+            b"/x/caf\xe9 \xff\x01\x1b\x7f.png",
+            b"/x/a\tb",
+        ];
+        let paths: Vec<PathBuf> = raw
+            .iter()
+            .map(|b| PathBuf::from(OsStr::from_bytes(b)))
+            .collect();
+        // 每个参数后面跟一个 \0
+        let script = format!("printf '%s\\0' {}", escape_paths(&paths));
+        let shells: [(&str, &[&str]); 2] = [
+            ("/bin/bash", &["--norc", "--noprofile", "-c"]),
+            ("/bin/zsh", &["-f", "-o", "extendedglob", "-c"]),
+        ];
+        for (shell, args) in shells {
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            let out = std::process::Command::new(shell)
+                .args(args)
+                .arg(&script)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let got: Vec<&[u8]> = out
+                .stdout
+                .strip_suffix(b"\0")
+                .unwrap_or(&out.stdout)
+                .split(|&b| b == 0)
+                .collect();
+            assert_eq!(got, raw, "{shell}: {script}");
+        }
     }
 
     #[cfg(unix)]

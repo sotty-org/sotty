@@ -3,12 +3,20 @@
 //!
 //! 图片直接取 PNG 字节：剪贴板有 PNG 时 0.5 ms 左右；只有 TIFF 时在这里用 AppKit 转成 PNG，
 //! 上层不碰 TIFF。不用 arboard 的 `get_image`：它只读 TIFF、解成 RGBA，存文件还得再编 PNG。
+//!
+//! 这里不要求主线程（`macos/mod.rs` 开头那条规矩的例外）：objc2-app-kit 没有把 NSPasteboard、
+//! NSBitmapImageRep 标成只能在主线程用（它们的方法不要 `MainThreadMarker`），Apple 也没有这样
+//! 要求；下面的测试就是在测试框架的工作线程上跑的。现在的调用方都在主线程上。
+//!
+//! 图片超过 [`MAX_IMAGE_BYTES`] 时在这里就放弃，返回 `None` 并记一条 warn，不把几百 MB 拷进
+//! Rust，也不去转换。
 
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use kelp_appcore::paste::{ClipboardKinds, ClipboardSnapshot};
+use kelp_appcore::paste::{ClipboardKinds, ClipboardSnapshot, MAX_IMAGE_BYTES};
+use log::warn;
 use objc2::ClassType;
 use objc2::rc::autoreleasepool;
 use objc2::runtime::AnyObject;
@@ -29,6 +37,7 @@ pub fn clipboard_read_file_urls() -> Vec<PathBuf> {
     read_file_urls(&NSPasteboard::generalPasteboard())
 }
 
+/// 剪贴板里的文本。没有或者是空字符串时是 `None`。
 pub fn clipboard_read_text() -> Option<String> {
     read_text(&NSPasteboard::generalPasteboard())
 }
@@ -94,7 +103,9 @@ fn read_text(pb: &NSPasteboard) -> Option<String> {
     autoreleasepool(|_| {
         // SAFETY: 常量字符串，进程里一直有效。
         let ty = unsafe { NSPasteboardTypeString };
-        pb.stringForType(ty).map(|s| s.to_string())
+        pb.stringForType(ty)
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
     })
 }
 
@@ -102,17 +113,38 @@ fn read_png(pb: &NSPasteboard) -> Option<Vec<u8>> {
     autoreleasepool(|_| {
         // SAFETY: 常量字符串，进程里一直有效。
         let (png, tiff) = unsafe { (NSPasteboardTypePNG, NSPasteboardTypeTIFF) };
-        if let Some(data) = pb.dataForType(png) {
+        if let Some(data) = pb.dataForType(png).filter(|data| data.length() > 0) {
+            if data.length() > MAX_IMAGE_BYTES {
+                warn!("clipboard PNG is {} bytes, over the limit", data.length());
+                return None;
+            }
             return Some(data.to_vec());
         }
         let data = pb.dataForType(tiff)?;
         let rep = NSBitmapImageRep::imageRepWithData(&data)?;
+        let (wide, high) = (rep.pixelsWide(), rep.pixelsHigh());
+        if too_many_pixels(wide, high) {
+            warn!("clipboard TIFF is {wide}x{high} pixels, too large to convert");
+            return None;
+        }
         // SAFETY: 空的属性字典，类型和文档要求的一致。
         let png = unsafe {
             rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
         }?;
+        if png.length() > MAX_IMAGE_BYTES {
+            warn!("converted PNG is {} bytes, over the limit", png.length());
+            return None;
+        }
         Some(png.to_vec())
     })
+}
+
+/// TIFF 转 PNG 之前按像素数估算，太大就不转。PNG 一般比 RGBA 原始数据小得多（截图常常小一个
+/// 数量级），所以按原始数据的 4 倍上限放行：6K 显示器的全屏截图（6016×3384，原始约 81 MB）
+/// 还能转，8K×8K 以上的不转。转完以后再按 [`MAX_IMAGE_BYTES`] 查一次实际大小。
+fn too_many_pixels(wide: isize, high: isize) -> bool {
+    let raw = (wide.max(0) as u128) * (high.max(0) as u128) * 4;
+    raw > 4 * MAX_IMAGE_BYTES as u128
 }
 
 #[cfg(test)]
@@ -177,6 +209,11 @@ mod tests {
         assert!(!snap.kinds.contains(ClipboardKinds::PNG), "{snap:?}");
         assert_ne!(snap.change_count, before);
         assert_eq!(read_text(&pb.0).as_deref(), Some("echo 你好"));
+
+        // 空字符串当成没有内容
+        pb.0.clearContents();
+        assert!(pb.0.setString_forType(&NSString::from_str(""), ty));
+        assert_eq!(read_text(&pb.0), None);
     }
 
     #[test]
@@ -209,10 +246,26 @@ mod tests {
     }
 
     #[test]
+    fn oversized_images_are_not_read() {
+        let pb = Scratch::new();
+        pb.0.clearContents();
+        // SAFETY: 常量字符串。
+        let ty = unsafe { NSPasteboardTypePNG };
+        let mut big = PNG.to_vec();
+        big.resize(MAX_IMAGE_BYTES + 1, 0);
+        assert!(pb.0.setData_forType(Some(&NSData::with_bytes(&big)), ty));
+        assert_eq!(read_png(&pb.0), None);
+
+        assert!(!too_many_pixels(6016, 3384));
+        assert!(!too_many_pixels(8192, 8192));
+        assert!(too_many_pixels(8192, 8193));
+        assert!(!too_many_pixels(-1, 5));
+    }
+
+    #[test]
     fn file_urls_keep_the_exact_path() {
-        let tmp = std::env::temp_dir().join(format!("kelp-clip-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let file = tmp.join("测试 图 (1).png");
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("测试 图 (1).png");
         std::fs::write(&file, PNG).unwrap();
 
         let pb = Scratch::new();
@@ -227,8 +280,6 @@ mod tests {
         let snap = snapshot(&pb.0);
         assert!(snap.kinds.contains(ClipboardKinds::FILE_URLS), "{snap:?}");
         // 网址不算文件
-        assert_eq!(read_file_urls(&pb.0), vec![file.clone()]);
-
-        std::fs::remove_dir_all(&tmp).unwrap();
+        assert_eq!(read_file_urls(&pb.0), vec![file]);
     }
 }

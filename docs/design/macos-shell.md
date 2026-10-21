@@ -461,13 +461,18 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
 
 ```c
 typedef struct {
+    int64_t change_count;   // NSPasteboard.changeCount，剪贴板每换一次内容就变
+    uint8_t kinds;          // 位标志：FILE_URLS=1、TEXT=2、PNG=4、TIFF=8
+} kelp_clipboard_snapshot_s;
+
+typedef struct {
     void (*wakeup)(void *app_ud);                                              // 任意线程
     // 主线程。同步通知和排队效果都走它（§3.3），返回是否处理。同步通知里禁止调回 kelp_*
     bool (*effect)(void *app_ud, void *win_ud, const kelp_effect_s *effect);
     // 主线程，同步查询，回调里禁止调回 kelp_*。剪贴板先看类型、再只读选中的一种（见下）
-    kelp_clipboard_snapshot_s (*clipboard_snapshot)(void *app_ud);             // {int64_t change_count; uint8_t kinds}，不读数据
-    kelp_string_s (*clipboard_read_text)(void *app_ud);                         // 以下三个由 Swift 分配，Rust 用完调 free_string
-    kelp_string_s (*clipboard_read_file_urls)(void *app_ud);                    // 本地文件路径的字节，以 \0 分隔
+    kelp_clipboard_snapshot_s (*clipboard_snapshot)(void *app_ud);             // 只看类型，不读数据
+    kelp_string_s (*clipboard_read_text)(void *app_ud);                         // UTF-8，不带结尾的 \0
+    kelp_string_s (*clipboard_read_file_urls)(void *app_ud);                    // 本地文件路径的字节，每条后面跟一个 \0
     kelp_string_s (*clipboard_read_png)(void *app_ud);                          // PNG 字节；只有 TIFF 时 Swift 转好
     void (*free_string)(void *app_ud, kelp_string_s);
 } kelp_host_s;
@@ -477,11 +482,15 @@ typedef struct {
 - 枚举值只追加、不重排，用测试比对 Rust 和 C 两边的定义。
 - 效果里的指针只在这次回调里有效。
 - 剪贴板读（粘贴图片，`docs/research/paste-image.md`）：
-  - `kinds` 是位标志，FILE_URLS=1、TEXT=2、PNG=4、TIFF=8，和 `kelp_appcore::paste::ClipboardKinds` 一致；
-  - Rust 先调 `clipboard_snapshot`，用 `paste::choose` 选来源（文件 > 文本 > 图片），只读选中的那一种。剪贴板里有文本时不碰图片数据；
-  - TIFF 只在平台层出现：只有 TIFF 时由 Swift（第 1 阶段之前是 kelp-platform 的 `clipboard_read_png`）用 `NSBitmapImageRep` 转成 PNG，appcore 不碰 TIFF，也不引入 image crate；
-  - 读出来为空（剪贴板在两次调用之间变了、转换失败）时，Rust 去掉这个来源再选一次；
-  - `kelp_string_s` 在这里当字节串用，不要求 UTF-8（文件路径和 PNG）。
+  - `kinds` 的位和 `kelp_appcore::paste::ClipboardKinds` 一致，Rust 用 `ClipboardKinds::from_bits` 读，不认识的位丢掉（以后 Swift 加了新类型，旧的 Rust 照样能用）；
+  - Rust 先调 `clipboard_snapshot`，再用 `paste::choose_and_read` 选来源（文件 > 文本 > 图片），只读选中的那一种。剪贴板里有文本时不碰图片数据；
+  - TIFF 只在平台层出现：只有 TIFF 时由 Swift（第 1 阶段之前是 kelp-platform 的 `clipboard_read_png`）用 `NSBitmapImageRep` 转成 PNG，appcore 不碰 TIFF，也不引入 image crate。图片超过 64 MiB（`paste::MAX_IMAGE_BYTES`）时 Swift 不拷贝、不转换，当作没有内容；
+  - 三个 `clipboard_read_*` 返回的 `kelp_string_s` 在这里当字节串用，由 Swift 分配：
+    - **没有内容一律返回 `{NULL, 0}`**，Rust 不调 `free_string`；
+    - `ptr` 不是 NULL 时，Rust 用完必须调一次 `free_string`，`len` 为 0 也一样（比如剪贴板里是空字符串）。Rust 把 `len` 为 0 也当成没有内容；
+    - 文本是 UTF-8。Rust 仍然校验，不合法时当成没有内容；
+    - 文件路径：每条路径的字节后面跟一个 `\0`，最后一条也跟（路径里不会有 `\0`）。只要本地文件（`NSPasteboardURLReadingFileURLsOnlyKey`），路径用 `fileSystemRepresentation`，不做 Unicode 规范化；
+  - 读出来没有内容（剪贴板在两次调用之间变了、文件 URL 不是本地文件、转换失败、太大）时，`choose_and_read` 去掉这个来源再选，最多读 3 次。
 
 | 类别 | 效果（tag） | 数据 | Swift 不处理时的兜底 |
 |---|---|---|---|
