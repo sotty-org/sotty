@@ -210,6 +210,7 @@ kelp 的做法（已实现）：
 - resize 时主屏把 `viewport_pin` 当作普通跟踪点交进去，reflow 里 `first` 的特例去掉了。pin 所在的行按"其他跟踪点"的规则延伸长度，变矮时它所在的空行也不去掉（§4.4 末尾）；不 reflow 时列夹到最后一列。`.pin` 时 pin 落进活动区就回到底部：`PageList::resize` 在 libghostty 查的两个中间位置也查，结果和最后的位置一起返回。
 - 跳提示符照上面 libghostty 的规则（`State::prompt_row`）。以前只看提示符行、不看续行，往下找不到时回到底部。
 - 视口状态照搬三种（`Viewport::{Active, Top, Pin}`），`viewport_offset` 不再存，由状态算出来：`Active` 是 0，`Top` 是 history，`Pin` 是 history 减 pin 的行号。新输出、修剪、resize 都不用再改 offset：以前写入时把 offset 加上滚出去的行数，现在 pin 用的是稳定编号，自然停在原来的内容上。在顶时 scrollback 变长也一直在顶，和 libghostty 的 `.top` 一样（以前 offset 只在大于 0 时才跟着加，history 为 0 时按"到顶"就停不住）。
+- 【已核对】LF 到滚动区底部、在原地转动滚动区时（整行宽、不进 scrollback 的那条路），libghostty 把区内的跟踪点跟着内容上移一行，顶行上的挪到滚动区上面那一行，是页里第一行的只把列归零（`cursorScrollRegionUp`，Scr:1393-1399；跨页的慢路径 PL:5404-5414 相同）。IL、DL、SU、SD 只交换行，跟踪点留在原位（T:3093-3101）。kelp 在 `rotate_rows` 里照做，只挪视口 pin；"页里第一行"按整个屏幕的第一行算。以前 pin 不动，回到底部后留在活动区里的 pin 和 libghostty 停在不同的行上，之后 reflow 时 scrollback 差一行（随机差分 `random_reflow_selection` 发现，用例 `pin_moves_with_region_scroll`）。选区不走这条，用 kelp 自己的 `rotate_selection`。
 - 切屏不动主屏的视口；在 alt screen 上滚动、ED 3 也不动它。主屏上的 ED 3 和 RIS 回到底部（`Active`）。主屏的 pin 在切到 alt 期间照样跟着主屏 resize。
 - 已知差异，暂不改（ac7 复查提出）：【已核对】libghostty 修剪掉 pin 所在的页时，如果视口行号的缓存还在，就把状态改成 `.top`；缓存失效时保持 `.pin`，pin 挪到新的第一页左上角（PL:4064-4090）。kelp 一直保持 `Pin`，用的时候把 pin 夹到第一行。【推断】两边看到的都是最顶上，只在后面的 resize 把所有行都拉进活动区时才分开：`.top` 之后来了新输出还停在顶上，kelp 的 pin 落进活动区，回到底部、跟随输出。要修剪掉 pin 所在的页，又要把 scrollback 全部拉回活动区，只有很极端的 resize 序列才会碰到。
 - 用户看得到的变化：回看时拖窗口，看的位置不再跳回底部；回看时进入全屏程序（vim 之类）再退出，回到原来看的位置，不再回到底部。要不要在按键、输出时回到底部由宿主决定。

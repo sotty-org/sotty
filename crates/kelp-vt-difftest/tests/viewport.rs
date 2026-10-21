@@ -393,6 +393,28 @@ fn selection_follows_content_through_resize() {
     ]);
 }
 
+/// LF 到滚动区底部时，区内的跟踪点跟着内容上移（libghostty 的 cursorScrollRegionUp）。视口 pin 回到
+/// 底部后留在活动区第 1 行的空行上；滚动区 2–4 行往上滚一行，pin 挪到第 0 行，那一行是上一行软换行
+/// 接下来的空行。变窄时 pin 所在的行至少写一格，上一行正好写满，于是多出一个空的续行。pin 不挪的话
+/// scrollback 少一行（随机差分 random_reflow_selection 发现的）。
+#[test]
+fn pin_moves_with_region_scroll() {
+    check(&[(
+        "lf_at_region_bottom",
+        vec![
+            Resize(15, 6),
+            feed("uvwxyz0123456789 \x1b]133;A\x07 \x1b]133;A\x07$"),
+            Resize(27, 1),
+            feed(" e3456789abcdefgh0123456789"),
+            Scroll(ViewportScroll::Pages(2)),
+            Resize(16, 5),
+            Resize(6, 10),
+            feed("\x1b[3;5H\x1b[T\x1b[?1049h\x1b[2;4r\x1b[?1049l\nhlo"),
+            Resize(3, 5),
+        ],
+    )]);
+}
+
 /// 选区和切屏、不 reflow、矩形选区的固定用例。
 #[test]
 fn selection_fixed_cases() {
