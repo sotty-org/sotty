@@ -115,9 +115,9 @@ struct Page {
 }
 
 struct PageList {
-    pages: VecDeque<PageId>, arena: Slab<Page>, pool: Vec<Page>,  // 修剪下来的页回到 pool 复用
-    total_rows: usize, bytes: usize, max_bytes: usize,
-    pins: Slab<Pin>,             // 被跟踪的位置：视口顶部、选区端点、提示符标记、搜索结果
+    pages: VecDeque<Page>, pool: Vec<Page>,  // 修剪下来的页回到 pool 复用
+    total_rows: usize, history_bytes: usize, max_history_bytes: usize,
+    pruned: u64,                 // 从最老一端丢掉过的行数，行的稳定编号从它算起（见下面的"位置"）
 }
 ```
 
@@ -125,7 +125,12 @@ struct PageList {
 - **页大小**：按字节确定，每页 cell 数据约 512 KiB（`rows_cap = 512 KiB / (cols × 8)`）。200 列时每页约 327 行。修剪粒度就是一页。
 - **内存估算**【推断】：200 列下每行 1600 B 的 cell 加 8 B 的 Row，1 万行约 15.4 MiB；再加样式、grapheme、元数据和当前未满的页，预计 17–20 MiB，低于 25 MiB 的目标。M1 做完必须用 vt-bench 的同一套方法实测。
 - **scrollback 只按字节限制**，默认 50 MiB（Ghostty 应用的默认值也是这个）。行数上限只作为可选的 UI 换算，**内部不实现按行修剪**，避免 libghostty 那条慢路径。
-- **Pin**：选区、视口、OSC 133 标记都用 `PinId` 引用 PageList 里的位置。页被修剪、发生 reflow 时，PageList 统一重映射这些 pin；pin 指向的内容被修剪后，标记为失效，不会悬空。
+- **位置**【事实，按现在的实现】：没有 Ghostty 那样的 pin 表，也没有 `PinId`。行用稳定编号：丢掉过的行数加上从最老一行起的下标，最老一行的编号是 `PageList::first_stable()`。写入和修剪都不改已有的编号。
+  - 视口 pin 存在 `Screen::viewport_pin`；选区两端存在 `State.selection`（anchor、head），按屏区分；kitty 图片的锚点按（行编号, 列）记在图片表里。
+  - OSC 133 的提示符标记是行标志（`RowFlags::PROMPT`、`PROMPT_CONT`）加格子上的语义区，跟着行和格子走，不是跟踪的位置。
+  - 修剪时不通知任何人：编号小于 `first_stable()` 就是已经修剪掉的。视口 pin 和选区用的时候夹到最老一行的行首；锚点在那之前的图片摆放不再画。不会悬空。
+  - resize 时把光标、保存的光标、图片锚点、视口 pin、选区两端作为 `Tracked { row, col }` 一起交给 `PageList::resize`，它返回新布局里的位置。
+  - 搜索还没做，没有要跟踪的搜索结果。
 
 ### 3.3 样式
 
