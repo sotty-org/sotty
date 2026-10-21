@@ -21,6 +21,10 @@ pub enum CursorShape {
     Default,
     /// 指着链接。
     Pointer,
+    /// 左右拖：侧栏的分隔条。
+    ColResize,
+    /// 上下拖：以后分屏的横向分隔线。
+    RowResize,
 }
 
 /// 交给前端的一件事。前端按顺序做，做完不回报（要回报的经各自的入口回来，比如 sheet）。
