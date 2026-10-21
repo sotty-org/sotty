@@ -1,7 +1,7 @@
 //! 右键菜单的内容：tab 上的、tab 栏空白处的和终端区域的（`docs/design/kelp-shell.md` §10.6）。
 //!
 //! 和命令表分开：这里的命令作用在被点的那个 tab、被点的那个链接上，不是活动 tab，所以不进
-//! 菜单栏、也没有自己的快捷键。和菜单栏行为完全一样的几项（New tab、Copy、Paste、Select all）
+//! 菜单栏、也没有自己的快捷键。和菜单栏行为完全一样的几项（New Tab、Copy、Paste、Select All）
 //! 显示命令表里的快捷键。
 
 use crate::chrome::TabPlacement;
@@ -15,7 +15,7 @@ pub enum Item {
     RenameTab,
     CloseTab,
     CloseOtherTabs,
-    /// Close tabs to the right；竖排时叫 Close tabs below。
+    /// Close Tabs to the Right；竖排时叫 Close Tabs Below。
     CloseTabsAfter,
     Copy,
     Paste,
@@ -60,21 +60,21 @@ pub(crate) fn id(item: Item) -> CommandId {
 /// tab 竖排（侧栏）时 "to the right" 说成 "below"。
 fn title(item: Item, vertical: bool) -> &'static str {
     match item {
-        Item::NewTab => "New tab",
-        Item::DuplicateTab => "Duplicate tab",
-        Item::RenameTab => "Rename tab…",
-        Item::CloseTab => "Close tab",
-        Item::CloseOtherTabs => "Close other tabs",
-        Item::CloseTabsAfter if vertical => "Close tabs below",
-        Item::CloseTabsAfter => "Close tabs to the right",
+        Item::NewTab => "New Tab",
+        Item::DuplicateTab => "Duplicate Tab",
+        Item::RenameTab => "Rename Tab…",
+        Item::CloseTab => "Close Tab",
+        Item::CloseOtherTabs => "Close Other Tabs",
+        Item::CloseTabsAfter if vertical => "Close Tabs Below",
+        Item::CloseTabsAfter => "Close Tabs to the Right",
         Item::Copy => "Copy",
         Item::Paste => "Paste",
-        Item::SelectAll => "Select all",
-        Item::OpenLink => "Open link",
-        Item::CopyLink => "Copy link",
-        Item::MoveTabsTop => "Move tabs to the top",
-        Item::MoveTabsLeft => "Move tabs to the left",
-        Item::MoveTabsRight => "Move tabs to the right",
+        Item::SelectAll => "Select All",
+        Item::OpenLink => "Open Link",
+        Item::CopyLink => "Copy Link",
+        Item::MoveTabsTop => "Move Tabs to the Top",
+        Item::MoveTabsLeft => "Move Tabs to the Left",
+        Item::MoveTabsRight => "Move Tabs to the Right",
     }
 }
 
@@ -187,6 +187,16 @@ mod tests {
             .collect()
     }
 
+    /// 右键菜单项用 HIG 的 title-style（AGENTS.md），竖排 tab 栏的说法也算。
+    #[test]
+    fn titles_are_title_style() {
+        for &i in ITEMS {
+            for vertical in [false, true] {
+                assert_eq!(crate::test_util::title_style(title(i, vertical)), Ok(()));
+            }
+        }
+    }
+
     #[test]
     fn ids_map_back_to_items() {
         for &i in ITEMS {
@@ -200,22 +210,22 @@ mod tests {
         assert_eq!(
             titles(&tab_menu(TabPlacement::Top)),
             [
-                "New tab",
-                "Duplicate tab",
-                "Rename tab…",
+                "New Tab",
+                "Duplicate Tab",
+                "Rename Tab…",
                 "-",
-                "Close tab",
-                "Close other tabs",
-                "Close tabs to the right",
+                "Close Tab",
+                "Close Other Tabs",
+                "Close Tabs to the Right",
                 "-",
-                "Move tabs to the left",
-                "Move tabs to the right",
+                "Move Tabs to the Left",
+                "Move Tabs to the Right",
             ]
         );
-        assert_eq!(titles(&tab_menu(TabPlacement::Left))[6], "Close tabs below");
+        assert_eq!(titles(&tab_menu(TabPlacement::Left))[6], "Close Tabs Below");
         assert_eq!(
             titles(&tab_menu(TabPlacement::Right))[6],
-            "Close tabs below"
+            "Close Tabs Below"
         );
     }
 
@@ -225,15 +235,15 @@ mod tests {
         let cases = [
             (
                 TabPlacement::Top,
-                ["Move tabs to the left", "Move tabs to the right"],
+                ["Move Tabs to the Left", "Move Tabs to the Right"],
             ),
             (
                 TabPlacement::Left,
-                ["Move tabs to the top", "Move tabs to the right"],
+                ["Move Tabs to the Top", "Move Tabs to the Right"],
             ),
             (
                 TabPlacement::Right,
-                ["Move tabs to the top", "Move tabs to the left"],
+                ["Move Tabs to the Top", "Move Tabs to the Left"],
             ),
         ];
         for (current, want) in cases {
@@ -252,10 +262,10 @@ mod tests {
 
     #[test]
     fn grid_menu_contents() {
-        assert_eq!(titles(&grid_menu(false)), ["Copy", "Paste", "Select all"]);
+        assert_eq!(titles(&grid_menu(false)), ["Copy", "Paste", "Select All"]);
         assert_eq!(
             titles(&grid_menu(true)),
-            ["Open link", "Copy link", "-", "Copy", "Paste", "Select all"]
+            ["Open Link", "Copy Link", "-", "Copy", "Paste", "Select All"]
         );
     }
 
@@ -269,7 +279,7 @@ mod tests {
             shortcut(tab_menu(TabPlacement::Top), 0).as_deref(),
             Some("t")
         );
-        // Close tab 关的是被点的 tab，不一定是 Cmd+W 关的活动 tab。
+        // Close Tab 关的是被点的 tab，不一定是 Cmd+W 关的活动 tab。
         assert_eq!(shortcut(tab_menu(TabPlacement::Top), 4), None);
         assert_eq!(shortcut(grid_menu(false), 0).as_deref(), Some("c"));
         assert_eq!(shortcut(grid_menu(false), 2).as_deref(), Some("a"));
@@ -290,16 +300,5 @@ mod tests {
             after: true,
         };
         assert!(ITEMS.iter().all(|&i| enabled(i, all)));
-    }
-
-    #[test]
-    fn titles_are_sentence_case() {
-        for &i in ITEMS {
-            for vertical in [false, true] {
-                let t = title(i, vertical);
-                assert!(!t.chars().skip(1).any(char::is_uppercase), "{t:?}");
-                assert!(!t.ends_with('!'));
-            }
-        }
     }
 }

@@ -5,7 +5,6 @@
 //! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 [`MainQueue`] 把唤醒和内核事件送回来。
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::rc::Rc;
@@ -39,6 +38,8 @@ use crate::context_menu::{self, Facts, Item};
 use crate::frame::{Wake, window_wake};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
+use crate::pane_tree::PaneId;
+use crate::panes::Panes;
 use crate::paste::{self, PasteSource};
 use crate::probe;
 use crate::reload;
@@ -54,11 +55,11 @@ use crate::view_text::ViewText;
 
 #[derive(Debug)]
 pub enum MainMsg {
-    /// 某个 tab 的内核有新内容，PTY 线程已经用 [`WakeupGate`] 合并过（§1.3）。
-    Wakeup(TabId),
+    /// 某个 pane 的内核有新内容，PTY 线程已经用 [`WakeupGate`] 合并过（§1.3）。
+    Wakeup(PaneId),
     /// 一批内核事件（不含 Damage），PTY 线程放锁后发出。
-    CoreEvents(TabId, Vec<TermEvent>),
-    ChildExit(TabId, Option<ExitStatus>),
+    CoreEvents(PaneId, Vec<TermEvent>),
+    ChildExit(PaneId, Option<ExitStatus>),
     /// 原生菜单项被选中，编号是命令表下标。
     /// 第二个字段表示是不是按住快捷键产生的自动重复。
     Command(crate::spec::CommandId, bool),
@@ -157,7 +158,7 @@ impl IpcSink for ProxySink {
 
 /// PTY 线程 → 主线程。
 struct ProxyListener {
-    tab: TabId,
+    pane: PaneId,
     main_tx: MainSender<MainMsg>,
     gate: WakeupGate,
 }
@@ -165,16 +166,16 @@ struct ProxyListener {
 impl PtyListener for ProxyListener {
     fn wakeup(&self) {
         if self.gate.arm() {
-            self.main_tx.send(MainMsg::Wakeup(self.tab));
+            self.main_tx.send(MainMsg::Wakeup(self.pane));
         }
     }
 
     fn events(&self, events: Vec<TermEvent>) {
-        self.main_tx.send(MainMsg::CoreEvents(self.tab, events));
+        self.main_tx.send(MainMsg::CoreEvents(self.pane, events));
     }
 
     fn child_exit(&self, status: Option<ExitStatus>) {
-        self.main_tx.send(MainMsg::ChildExit(self.tab, status));
+        self.main_tx.send(MainMsg::ChildExit(self.pane, status));
     }
 }
 
@@ -254,14 +255,15 @@ pub struct Session {
     theme_problems: Vec<String>,
     /// 已经提示过缺 Nerd Font。只在用户换了字体族或回退列表之后才会再提示（改字号不算）。
     nerd_font_noted: bool,
-    /// 监视配置和主题文件；起不来时为 None，只能用菜单的 Reload configuration。
+    /// 监视配置和主题文件；起不来时为 None，只能用菜单的 Reload Configuration。
     config_watch: Option<(reload::Targets, reload::Watcher)>,
     /// 文件变化的去抖，到点后在 about_to_wait 里重读。
     reload_debounce: reload::Debounce,
     core_factory: Option<CoreFactory>,
     window: Option<WindowState>,
     tabs: TabList,
-    panes: HashMap<TabId, Pane>,
+    /// 每个 tab 的 pane 树和所有 pane（[`Panes`]）。作用在 tab 上的操作落在它的焦点 pane 上。
+    panes: Panes<Pane>,
     /// 按着的修饰键（前端推送，[`Session::set_modifiers`]），鼠标和滚轮用。
     mods: kelp_core::Modifiers,
     /// 系统的明暗（前端推送，[`Session::set_system_appearance`]），主题跟随系统时用。
@@ -329,7 +331,7 @@ pub struct Session {
     #[cfg(unix)]
     bin_dir: Option<bin_dir::BinDir>,
     tokens: Tokens,
-    /// 运行时的字号（pt），Cmd+=/- 调的是它；Reset font size 回到 `config.font.size`。
+    /// 运行时的字号（pt），Cmd+=/- 调的是它；Reset Font Size 回到 `config.font.size`。
     font_size: f32,
     /// Dock 图标：哪些 tab 跳过了，以及现在显示的角标（变了才设）。
     #[cfg(target_os = "macos")]
@@ -403,7 +405,7 @@ impl Session {
             reload_debounce: reload::Debounce::default(),
             window: None,
             tabs: TabList::default(),
-            panes: HashMap::new(),
+            panes: Panes::default(),
             mods: kelp_core::Modifiers::empty(),
             system_appearance: Appearance::Dark,
             app_active: true,
@@ -465,7 +467,7 @@ impl Session {
         self.open_tab_in(None, None);
     }
 
-    /// 打开新 tab：`after` 给了就插在它右边（Duplicate tab、tab 右键的 New tab），否则插在
+    /// 打开新 tab：`after` 给了就插在它右边（Duplicate Tab、tab 右键的 New Tab），否则插在
     /// 活动 tab 右边。`cwd` 是新 shell 的工作目录；没给就按 [`new_tab_cwd`] 从 `after`（没有
     /// 就是活动 tab）取，第一个 tab 用主目录。总是显式给 shell 一个目录：从 Finder 启动时
     /// Kelp 自己的工作目录是 /，不能继承。
@@ -473,7 +475,7 @@ impl Session {
         let previous = self.tabs.active();
         let (id, source) = place_new_tab(&mut self.tabs, after);
         let cwd = cwd.or_else(|| {
-            let source = source.and_then(|id| self.panes.get(&id));
+            let source = source.and_then(|id| self.panes.focused(id));
             new_tab_cwd(
                 source.and_then(Pane::working_dir),
                 std::env::var_os("HOME").map(std::path::PathBuf::from),
@@ -498,8 +500,9 @@ impl Session {
                 self.version,
             ));
             let gate = WakeupGate::default();
+            let pane_id = self.panes.alloc();
             let listener = ProxyListener {
-                tab: id,
+                pane: pane_id,
                 main_tx: self.main_tx.clone(),
                 gate: gate.clone(),
             };
@@ -530,7 +533,7 @@ impl Session {
                 Ok(pane) => {
                     info!("pane {} started, pid {}", pane.pane_id, pane.child_pid());
                     self.tokens.insert(&pane.pane_id, pane.token());
-                    self.panes.insert(id, pane);
+                    self.panes.add_tab(id, pane_id, pane);
                 }
                 Err(err) => {
                     warn!("failed to start shell: {err}");
@@ -557,21 +560,21 @@ impl Session {
         Some(outcome)
     }
 
-    /// Rename tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
+    /// Rename Tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
     fn rename_tab(&mut self, id: TabId, name: Option<&str>) {
-        if let Some(pane) = self.panes.get_mut(&id) {
+        if let Some(pane) = self.panes.focused_mut(id) {
             pane.set_custom_title(name);
         }
         self.update_title();
         self.redraw();
     }
 
-    /// Close other tabs / Close tabs to the right（below）：要关的 tab 里有任务在跑时合成
+    /// Close Other Tabs / Close Tabs to the Right（below）：要关的 tab 里有任务在跑时合成
     /// 一次确认（不逐个问），确认了再逐个关。`ids` 来自 TabList::others / after。
     fn close_tabs(&mut self, ids: Vec<TabId>, kind: crate::closing::CloseMany) {
         let busy = ids
             .iter()
-            .filter(|id| self.panes.get(id).is_some_and(Pane::is_running))
+            .filter(|&&id| self.panes.of_tab(id).any(Pane::is_running))
             .count();
         match crate::closing::close_many_prompt(kind, busy) {
             Some((title, body)) => self.ask(
@@ -610,7 +613,7 @@ impl Session {
         }
         self.tabs.close(id);
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
-        if let Some(pane) = self.panes.remove(&id) {
+        for pane in self.panes.remove_tab(id) {
             self.tokens.remove(&pane.pane_id);
         }
         info!("closed {id:?}, {} tabs", self.tabs.len());
@@ -642,7 +645,7 @@ impl Session {
                 self.effects.push_sheets(w.id, effects);
             }
             let focused = self.window.as_ref().is_some_and(|w| w.focused);
-            if let Some(pane) = previous.and_then(|id| self.panes.get(&id)) {
+            if let Some(pane) = previous.and_then(|id| self.panes.focused(id)) {
                 pane.focus(false);
             }
             if let Some(pane) = self.active_pane() {
@@ -657,17 +660,16 @@ impl Session {
     /// 用户看到了活动 tab（切过去、或者窗口重新拿到焦点）：它的 done 不再算未读。
     fn mark_active_seen(&mut self) {
         let focused = self.window.as_ref().is_some_and(|w| w.focused);
-        if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id))
+        if let Some(pane) = self.tabs.active().and_then(|id| self.panes.focused_mut(id))
             && focused
         {
             pane.mark_seen(Instant::now());
         }
     }
 
-    fn tab_of_pane(&self, pane_id: &str) -> Option<TabId> {
-        self.tabs
-            .iter()
-            .find(|id| self.panes.get(id).is_some_and(|p| p.pane_id == pane_id))
+    /// agent 上报带的 `KELP_PANE_ID` 是哪个 pane。
+    fn pane_by_uuid(&self, pane_id: &str) -> Option<PaneId> {
+        self.panes.find(|p| p.pane_id == pane_id)
     }
 
     /// agent 状态变了之后：用户正看着这个 tab 时，done 直接算已读；然后重画 tab 栏。
@@ -678,13 +680,20 @@ impl Session {
         self.redraw();
     }
 
+    /// pane 的 agent 状态变了：按它所在的 tab 走 [`Session::agent_changed`]。
+    fn pane_agent_changed(&mut self, id: PaneId) {
+        if let Some(tab) = self.panes.tab_of(id) {
+            self.agent_changed(tab);
+        }
+    }
+
     fn handle_agent_event(&mut self, event: kelp_ipc::AgentEvent) {
-        let Some(tab) = self.tab_of_pane(&event.auth.pane_id) else {
+        let Some(id) = self.pane_by_uuid(&event.auth.pane_id) else {
             return;
         };
         let kind = kelp_agents::AgentKind::from_app(&event.agent);
         let outcome = kelp_agents::hooks::interpret(&kind, &event.event, &event.payload);
-        let Some(pane) = self.panes.get_mut(&tab) else {
+        let Some(pane) = self.panes.get_mut(id) else {
             return;
         };
         let accepted = pane
@@ -701,17 +710,24 @@ impl Session {
                 " (ignored: nested agent)"
             }
         );
-        self.agent_changed(tab);
+        self.pane_agent_changed(id);
     }
 
     /// 有输出、或者前台可能换了：没有标题的 pane 按需重算后备标题（`Pane::title_activity`，
     /// 限频），变了就更新窗口标题和 tab 栏。
-    fn title_activity(&mut self, tab: TabId) {
+    fn title_activity(&mut self, id: PaneId) {
         let changed = self
             .panes
-            .get_mut(&tab)
+            .get_mut(id)
             .is_some_and(|pane| pane.title_activity(Instant::now()));
         if changed {
+            self.pane_title_changed(id);
+        }
+    }
+
+    /// pane 显示的标题变了：按它所在的 tab 走 [`Session::title_changed`]。
+    fn pane_title_changed(&mut self, id: PaneId) {
+        if let Some(tab) = self.panes.tab_of(id) {
             self.title_changed(tab);
         }
     }
@@ -725,16 +741,16 @@ impl Session {
     }
 
     /// 有输出、或者 shell 开始一条命令时，请求一次进程探测（每个 pane 每秒最多一次）。
-    fn maybe_probe(&mut self, tab: TabId) {
+    fn maybe_probe(&mut self, id: PaneId) {
         let Some(prober) = &self.prober else { return };
-        let Some(pane) = self.panes.get_mut(&tab) else {
+        let Some(pane) = self.panes.get_mut(id) else {
             return;
         };
         // 限频时 Pane 记下推迟的这一次，间隔一到由 about_to_wait 补上（见 `agent_timers`）。
         if pane.want_probe(Instant::now())
             && let Some(pgid) = pane.foreground_pgid()
         {
-            prober.request(tab, pgid);
+            prober.request(id, pgid);
         }
     }
 
@@ -756,33 +772,29 @@ impl Session {
     }
 
     fn agent_timers(&mut self, now: Instant) {
-        let due: Vec<TabId> = self
+        let due: Vec<PaneId> = self
             .panes
             .iter()
             .filter(|(_, p)| p.probe_pending && probe::due(p.last_probe, now))
-            .map(|(&tab, _)| tab)
+            .map(|(id, _)| id)
             .collect();
-        for tab in due {
-            self.maybe_probe(tab);
+        for id in due {
+            self.maybe_probe(id);
         }
-        let retitled: Vec<TabId> = self
+        let retitled: Vec<PaneId> = self
             .panes
             .iter_mut()
-            .filter_map(|(&tab, pane)| pane.title_timer(now).then_some(tab))
+            .filter_map(|(id, pane)| pane.title_timer(now).then_some(id))
             .collect();
-        for tab in retitled {
-            self.title_changed(tab);
+        for id in retitled {
+            self.pane_title_changed(id);
         }
         self.mark_active_seen();
         self.redraw();
     }
 
     fn handle_agent_report(&mut self, report: kelp_ipc::AgentReport) {
-        let Some(tab) = self.tabs.iter().find(|id| {
-            self.panes
-                .get(id)
-                .is_some_and(|p| p.pane_id == report.auth.pane_id)
-        }) else {
+        let Some(id) = self.pane_by_uuid(&report.auth.pane_id) else {
             return;
         };
         let Some(state) =
@@ -791,12 +803,12 @@ impl Session {
             debug!("ignored agent.report with unknown state {:?}", report.state);
             return;
         };
-        if let Some(pane) = self.panes.get_mut(&tab) {
+        if let Some(pane) = self.panes.get_mut(id) {
             debug!("agent.report {} from pane {}", report.state, pane.pane_id);
             pane.agent
                 .on_report(state, report.agent_pid, Instant::now());
         }
-        self.agent_changed(tab);
+        self.pane_agent_changed(id);
     }
 
     fn session_list(&self, reveal: bool) -> Vec<kelp_ipc::SessionInfo> {
@@ -805,7 +817,7 @@ impl Session {
             .iter()
             .enumerate()
             .filter_map(|(tab_index, id)| {
-                let pane = self.panes.get(&id)?;
+                let pane = self.panes.focused(id)?;
                 Some(pane.session_info(tab_index, active == Some(id), reveal))
             })
             .collect()
@@ -884,7 +896,7 @@ impl Session {
     /// 换了。所以在 `set_ime_allowed(false)` 排在后面的那个 `Ime::Disabled` 到来之前，
     /// 丢掉所有 Preedit/Commit，免得提交的字落进新 tab。
     fn cancel_composition(&mut self, tab: TabId) {
-        let Some(pane) = self.panes.get_mut(&tab) else {
+        let Some(pane) = self.panes.focused_mut(tab) else {
             return;
         };
         if !pane.composing {
@@ -898,7 +910,7 @@ impl Session {
     }
 
     fn active_pane(&self) -> Option<&Pane> {
-        self.tabs.active().and_then(|id| self.panes.get(&id))
+        self.tabs.active().and_then(|id| self.panes.focused(id))
     }
 
     fn update_title(&mut self) {
@@ -948,7 +960,7 @@ impl Session {
                 self.paste();
             }
             Action::SelectAll => {
-                if let Some(pane) = previous.and_then(|id| self.panes.get_mut(&id)) {
+                if let Some(pane) = previous.and_then(|id| self.panes.focused_mut(id)) {
                     pane.select_all();
                     self.redraw();
                 }
@@ -1091,7 +1103,7 @@ impl Session {
         }
     }
 
-    /// 右键菜单的 "Move tabs to …"：写进配置文件，然后马上重载，不等文件监视。新位置由重载
+    /// 右键菜单的 "Move Tabs to …"：写进配置文件，然后马上重载，不等文件监视。新位置由重载
     /// 用上（`apply_config` 重新划分窗口，侧栏的宽度和折叠照 `self.sidebar`）。
     fn move_tabs(&mut self, placement: TabPlacement) {
         use crate::tab_position::SaveError;
@@ -1167,7 +1179,7 @@ impl Session {
     }
 
     /// 重读配置，只重建变了的部分（kelp-shell.md §9.2）。文件整份不可用时保留旧配置。
-    /// `manual` 是菜单的 Reload configuration：有问题时总要提示一次，让用户知道重载做了。
+    /// `manual` 是菜单的 Reload Configuration：有问题时总要提示一次，让用户知道重载做了。
     fn reload_config(&mut self, manual: bool) {
         let Some(path) = config::default_path() else {
             return;
@@ -1386,7 +1398,7 @@ impl Session {
             .tabs
             .iter()
             .filter_map(|tab| {
-                let pane = self.panes.get(&tab)?;
+                let pane = self.panes.focused(tab)?;
                 Some(TabView {
                     tab,
                     status: pane.tab_status(now),
@@ -1593,7 +1605,7 @@ impl Session {
         let Some(tab) = self.tabs.active() else {
             return;
         };
-        let Some(pane) = self.panes.get(&tab) else {
+        let Some(pane) = self.panes.focused(tab) else {
             return;
         };
         let bracketed = pane.core().lock().modes().bracketed_paste;
@@ -1611,7 +1623,7 @@ impl Session {
     }
 
     fn send_paste(&mut self, tab: TabId, text: &str) {
-        if let Some(pane) = self.panes.get(&tab)
+        if let Some(pane) = self.panes.focused(tab)
             && pane.exited.is_none()
         {
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
@@ -1621,46 +1633,46 @@ impl Session {
         }
     }
 
-    fn handle_core_events(&mut self, tab: TabId, events: Vec<TermEvent>) {
+    fn handle_core_events(&mut self, id: PaneId, events: Vec<TermEvent>) {
         for event in events {
             match event {
                 TermEvent::Title(title) => {
-                    if let Some(pane) = self.panes.get_mut(&tab) {
+                    if let Some(pane) = self.panes.get_mut(id) {
                         pane.set_title(&title);
                     }
-                    self.title_changed(tab);
+                    self.pane_title_changed(id);
                 }
                 TermEvent::ClipboardStore { kind, data } => self.store_clipboard(kind, data),
                 // 读取默认拒绝，不应答（§3.5）。
                 TermEvent::ClipboardLoad { kind } => {
-                    debug!("denied OSC 52 read of {kind:?} from {tab:?}");
+                    debug!("denied OSC 52 read of {kind:?} from {id:?}");
                 }
                 TermEvent::ProgramStatus(change) => {
                     if let Some(outcome) = kelp_agents::osc::interpret(&change)
-                        && let Some(pane) = self.panes.get_mut(&tab)
+                        && let Some(pane) = self.panes.get_mut(id)
                     {
                         pane.agent.on_osc(outcome, Instant::now());
-                        self.agent_changed(tab);
+                        self.pane_agent_changed(id);
                     }
                 }
                 // shell 重新显示提示符：前台的 agent 结束了。
                 TermEvent::PromptStart => {
-                    if let Some(pane) = self.panes.get_mut(&tab) {
+                    if let Some(pane) = self.panes.get_mut(id) {
                         pane.agent.on_prompt_start();
                         pane.last_probe = None;
                     }
-                    self.agent_changed(tab);
-                    self.title_activity(tab);
+                    self.pane_agent_changed(id);
+                    self.title_activity(id);
                 }
                 // 开始跑一条命令：可能就是 claude / codex，马上探测一次。
                 TermEvent::CommandStart => {
-                    if let Some(pane) = self.panes.get_mut(&tab) {
+                    if let Some(pane) = self.panes.get_mut(id) {
                         pane.last_probe = None;
                     }
-                    self.maybe_probe(tab);
-                    self.title_activity(tab);
+                    self.maybe_probe(id);
+                    self.title_activity(id);
                 }
-                other => debug!("{tab:?}: {other:?}"),
+                other => debug!("{id:?}: {other:?}"),
             }
         }
     }
@@ -1681,10 +1693,10 @@ impl Session {
         // 松开：只有按下交给过内核的键才把松开交给它，并且交给当时收到按下的 pane。
         // 被快捷键或原生菜单吃掉的按下从没交给内核，它们的松开也就不会发出去（review #7）。
         if input.event.state == KeyState::Release {
-            let Some((tab, pressed)) = self.held_keys.release(input.physical) else {
+            let Some((held, pressed)) = self.held_keys.release(input.physical) else {
                 return;
             };
-            if let Some(pane) = self.panes.get(&tab)
+            if let Some(pane) = self.panes.get(held)
                 && pane.exited.is_none()
             {
                 let mut release = input.event;
@@ -1717,7 +1729,10 @@ impl Session {
         }
 
         let Some(id) = self.tabs.active() else { return };
-        let Some(pane) = self.panes.get(&id) else {
+        let Some(pane_id) = self.panes.focused_id(id) else {
+            return;
+        };
+        let Some(pane) = self.panes.get(pane_id) else {
             return;
         };
         // 子进程退出后，按一个普通键关闭这个 tab。
@@ -1727,7 +1742,7 @@ impl Session {
             }
             return;
         }
-        self.held_keys.press(input.physical, id, &input.event);
+        self.held_keys.press(input.physical, pane_id, &input.event);
         let wrote = pane.key(&input.event);
         if wrote {
             // 内核不为主线程的调用发 Damage，滚回底部后要自己请求重画。
@@ -1750,7 +1765,7 @@ impl Session {
 
     /// 换掉活动 pane 的预编辑；None 是清掉。
     fn ime_preedit(&mut self, preedit: Option<Preedit>) {
-        if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id)) {
+        if let Some(pane) = self.tabs.active().and_then(|id| self.panes.focused_mut(id)) {
             pane.composing = preedit.is_some();
             pane.view.set_preedit(preedit);
             self.redraw();
@@ -1797,7 +1812,7 @@ impl Session {
         let Some(w) = &mut self.window else { return };
         let grid_rect = w.chrome.grid;
 
-        let mut pane = self.tabs.active().and_then(|id| self.panes.get_mut(&id));
+        let mut pane = self.tabs.active().and_then(|id| self.panes.focused_mut(id));
         // 悬停在链接上时，左下角显示它真实指向哪里（显示的文字可能是假的）。
         let status_text = pane
             .as_deref()
@@ -1892,7 +1907,7 @@ impl Session {
                 .tabs
                 .iter()
                 .map(|id| {
-                    let pane = self.panes.get(&id);
+                    let pane = self.panes.focused(id);
                     (
                         id,
                         pane.map_or(0, |p| p.title_generation),
@@ -1934,7 +1949,7 @@ impl Session {
             .tabs
             .iter()
             .map(|id| {
-                let pane = self.panes.get(&id);
+                let pane = self.panes.focused(id);
                 let title = pane.map_or_else(
                     || crate::pane::DEFAULT_TITLE.to_owned(),
                     |p| p.title.clone(),
@@ -2068,7 +2083,7 @@ impl Session {
             .iter()
             .map(|id| {
                 self.panes
-                    .get(&id)
+                    .focused(id)
                     .is_some_and(|p| p.exited.is_none() && p.bypass())
             })
             .collect();
@@ -2256,7 +2271,7 @@ impl Session {
 
     fn set_hover(&mut self, link: Option<kelp_core::Hyperlink>) {
         let Some(id) = self.tabs.active() else { return };
-        let Some(pane) = self.panes.get_mut(&id) else {
+        let Some(pane) = self.panes.focused_mut(id) else {
             return;
         };
         if pane.hovered_link.as_ref().map(|l| l.id) == link.as_ref().map(|l| l.id) {
@@ -2491,7 +2506,7 @@ impl Session {
             };
             let area = w.chrome.grid;
             let (_, y) = Self::logical(w, pos);
-            let Some(pane) = self.panes.get_mut(&tab) else {
+            let Some(pane) = self.panes.focused_mut(tab) else {
                 return true;
             };
             // 快照只在画的时候刷新；两帧之间可能来好几次移动，按最新的视口算差值。
@@ -2546,7 +2561,7 @@ impl Session {
             return;
         };
         let mods = self.mods;
-        if let Some(pane) = tab.and_then(|id| self.panes.get(&id)) {
+        if let Some(pane) = tab.and_then(|id| self.panes.focused(id)) {
             pane.apply_mouse(&outs, point, pixel, mods);
         }
     }
@@ -2716,7 +2731,7 @@ impl Session {
         self.tab_context_menu(pos) || self.bar_context_menu(pos)
     }
 
-    /// 在终端区域右键：弹 Copy / Paste / Select all，指针下有链接时加上链接的两项。
+    /// 在终端区域右键：弹 Copy / Paste / Select All，指针下有链接时加上链接的两项。
     fn grid_context_menu(&mut self, pos: (f64, f64), has_selection: bool) -> bool {
         let Some(tab) = self.tabs.active() else {
             return false;
@@ -2819,17 +2834,17 @@ impl Session {
         }
     }
 
-    /// Rename tab…：挂一个带输入框的 sheet，预填现在显示的标题。点了 Rename 由
+    /// Rename Tab…：挂一个带输入框的 sheet，预填现在显示的标题。点了 Rename 由
     /// [`Session::answered`] 改名。
     fn ask_rename(&mut self, tab: TabId) {
-        let Some(pane) = self.panes.get(&tab) else {
+        let Some(pane) = self.panes.focused(tab) else {
             return;
         };
         let prefill = pane.title.clone();
         let spec = DialogSpec {
             text: Some(prefill.clone()),
             ..confirm_spec(
-                "Rename tab",
+                "Rename Tab",
                 "Leave it empty to use the title the program sets.".to_owned(),
                 "Rename",
             )
@@ -2838,7 +2853,7 @@ impl Session {
     }
 
     fn renamed(&mut self, tab: TabId, name: &str, prefill: &str) {
-        let Some(pane) = self.panes.get(&tab) else {
+        let Some(pane) = self.panes.focused(tab) else {
             return;
         };
         if keeps_program_title(pane.custom_title(), prefill, name) {
@@ -2860,7 +2875,7 @@ impl Session {
     /// 关 tab：里面还有任务在跑（前台不是 shell）就先问，用户选了 Close 才关。
     /// shell 空闲、子进程已经退出时直接关。
     fn close_tab_asking(&mut self, id: TabId) {
-        let Some(name) = self.panes.get(&id).and_then(Pane::running_process) else {
+        let Some(name) = self.panes.focused(id).and_then(Pane::running_process) else {
             self.close_tab(id);
             return;
         };
@@ -3013,22 +3028,26 @@ impl Session {
     /// 后台线程和原生回调经 [`MainSender`] 发来的一条消息。
     fn main_message(&mut self, event: MainMsg) {
         match event {
-            MainMsg::Wakeup(tab) => {
-                if let Some(pane) = self.panes.get(&tab) {
+            MainMsg::Wakeup(id) => {
+                if let Some(pane) = self.panes.get(id) {
                     pane.wakeup.reset();
                 }
                 // agent 在输出：顺便确认一下前台跑的是谁（限频）。
-                self.maybe_probe(tab);
-                self.title_activity(tab);
+                self.maybe_probe(id);
+                self.title_activity(id);
                 // 后台 tab 照常解析，但不画。活动 tab 有输出：光标重新开始闪。
-                if self.tabs.active() == Some(tab) {
+                if self
+                    .tabs
+                    .active()
+                    .is_some_and(|tab| self.panes.tab_of(id) == Some(tab))
+                {
                     self.blink.activity(Instant::now());
                     self.redraw();
                 }
             }
-            MainMsg::CoreEvents(tab, events) => self.handle_core_events(tab, events),
-            MainMsg::ChildExit(tab, status) => {
-                if let Some(pane) = self.panes.get_mut(&tab) {
+            MainMsg::CoreEvents(id, events) => self.handle_core_events(id, events),
+            MainMsg::ChildExit(id, status) => {
+                if let Some(pane) = self.panes.get_mut(id) {
                     info!("pane {} exited: {status:?}", pane.pane_id);
                     pane.exited = Some(status);
                     pane.agent.on_child_exit();
@@ -3050,10 +3069,10 @@ impl Session {
             MainMsg::AgentReport(report) => self.handle_agent_report(report),
             // 原始 hook 事件的解析和状态融合是 kelp-agents 的事，接进来之前只记日志。
             MainMsg::AgentEvent(event) => self.handle_agent_event(event),
-            MainMsg::AgentProbe((tab, detected, session)) => {
-                if let Some(pane) = self.panes.get_mut(&tab) {
+            MainMsg::AgentProbe((id, detected, session)) => {
+                if let Some(pane) = self.panes.get_mut(id) {
                     pane.agent.on_detected(detected, session, Instant::now());
-                    self.agent_changed(tab);
+                    self.pane_agent_changed(id);
                 }
             }
             #[cfg(target_os = "macos")]
@@ -3366,8 +3385,8 @@ impl Session {
             self.end_mouse_gesture(self.tabs.active());
             self.tab_drag = None;
             self.end_sidebar_drag();
-            for (tab, release) in self.held_keys.release_all() {
-                if let Some(pane) = self.panes.get(&tab)
+            for (held, release) in self.held_keys.release_all() {
+                if let Some(pane) = self.panes.get(held)
                     && pane.exited.is_none()
                 {
                     pane.key(&release);
@@ -3987,7 +4006,7 @@ const NERD_FONT_MISSING: &str =
 const FONT_SIZE_STEP: f32 = 1.0;
 
 /// 在 `tabs` 里给新 tab 占位，返回新 tab 和取工作目录的来源 tab。`after` 是 tab 右键菜单里
-/// 被点的 tab（New tab、Duplicate tab）：插在它右边，目录也从它取，不是活动 tab。⌘T 没有
+/// 被点的 tab（New Tab、Duplicate Tab）：插在它右边，目录也从它取，不是活动 tab。⌘T 没有
 /// `after`：插在活动 tab 右边，从开之前的活动 tab 取。第一个 tab 没有来源。
 fn place_new_tab(tabs: &mut TabList, after: Option<TabId>) -> (TabId, Option<TabId>) {
     let source = after.or(tabs.active());
@@ -3998,7 +4017,7 @@ fn place_new_tab(tabs: &mut TabList, after: Option<TabId>) -> (TabId, Option<Tab
     (id, source)
 }
 
-/// tab 右键菜单的一项要做的事。都作用在被点的 tab 上，不是活动 tab。New tab 和 Duplicate
+/// tab 右键菜单的一项要做的事。都作用在被点的 tab 上，不是活动 tab。New Tab 和 Duplicate
 /// tab 现在做的事一样（kelp-shell.md §10.6）：在被点的 tab 右边开新 tab，目录从它取。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TabMenuAction {
@@ -4006,7 +4025,7 @@ enum TabMenuAction {
     Rename(TabId),
     Close(TabId),
     CloseOthers(TabId),
-    /// Close tabs to the right（竖排时 below）。
+    /// Close Tabs to the Right（竖排时 below）。
     CloseAfter(TabId),
 }
 
@@ -4041,7 +4060,7 @@ enum KeyCommand {
     Encode,
 }
 
-/// 按键路径上的命令分发。Clear to start 在这里直接做（`clear` 对活动 pane 清屏），不走
+/// 按键路径上的命令分发。Clear to Start 在这里直接做（`clear` 对活动 pane 清屏），不走
 /// perform：其他平台的 Ctrl+Shift+K 在 alt screen 上内核不清屏（Ignored），按键照普通按键
 /// 交给程序。macOS 上永远不交还（方案 A，见 perform 里 ClearToStart 的注释），⌘K 平时也
 /// 走不到这里，菜单的 key equivalent 先吃掉了。
@@ -4083,7 +4102,7 @@ fn blink_wake(
     cursor.into_iter().chain(text).min()
 }
 
-/// 新 tab（⌘T、New tab、Duplicate tab）的工作目录：来源 tab 的工作目录
+/// 新 tab（⌘T、New Tab、Duplicate Tab）的工作目录：来源 tab 的工作目录
 /// （[`Pane::working_dir`]），没有来源（第一个 tab）或者都读不到时用主目录。主目录也不在时
 /// 是 None（继承 Kelp 进程的）。
 fn new_tab_cwd(
@@ -5181,7 +5200,7 @@ mod tests {
         };
         let (mut tabs, [a, b, c]) = three();
         assert_eq!(tabs.active(), Some(a));
-        // 在非活动的 B 上右键选 New tab 或 Duplicate tab：插在 B 右边，从 B 取，不是活动的 A。
+        // 在非活动的 B 上右键选 New Tab 或 Duplicate Tab：插在 B 右边，从 B 取，不是活动的 A。
         for item in [Item::NewTab, Item::DuplicateTab] {
             let Some(TabMenuAction::OpenAfter(after)) = tab_menu_action(item, b) else {
                 panic!("{item:?} does not open a tab");
@@ -5234,7 +5253,7 @@ mod tests {
         }
     }
 
-    /// 按键路径：Clear to start 当场清屏；只有其他平台、alt screen 上没清（Ignored）时把键
+    /// 按键路径：Clear to Start 当场清屏；只有其他平台、alt screen 上没清（Ignored）时把键
     /// 交还给程序。macOS 上不交还，清了或者没有 pane 也不交还。别的命令不碰清屏。
     #[test]
     fn clear_to_start_hands_the_key_back_only_off_mac_when_ignored() {
@@ -5259,7 +5278,7 @@ mod tests {
         for outcome in [Some(Ignored), Some(Cleared), Some(ClearedAtPrompt), None] {
             assert_eq!(run(Platform::Mac, outcome), KeyCommand::Done, "{outcome:?}");
         }
-        let untouched = || -> Option<ClearOutcome> { panic!("only Clear to start clears") };
+        let untouched = || -> Option<ClearOutcome> { panic!("only Clear to Start clears") };
         for platform in [Platform::Mac, Platform::Other] {
             assert_eq!(
                 key_command(platform, Dispatch::Run(Action::Copy), untouched),
@@ -5635,6 +5654,7 @@ mod tests {
     #[cfg(unix)]
     struct FakeTab {
         tab: TabId,
+        pane: PaneId,
         selection: Arc<std::sync::Mutex<Option<String>>>,
         calls: Arc<std::sync::Mutex<Vec<crate::fake_core::Call>>>,
     }
@@ -5664,8 +5684,9 @@ mod tests {
         let selection = core.selection.clone();
         let calls = core.calls.clone();
         let gate = WakeupGate::default();
+        let pane_id = app.panes.alloc();
         let listener = ProxyListener {
-            tab,
+            pane: pane_id,
             main_tx: app.main_tx.clone(),
             gate: gate.clone(),
         };
@@ -5681,9 +5702,10 @@ mod tests {
             cell_height_px: 16,
         };
         let pane = Pane::spawn(Box::new(core), grid, options, gate, listener).unwrap();
-        app.panes.insert(tab, pane);
+        app.panes.add_tab(tab, pane_id, pane);
         FakeTab {
             tab,
+            pane: pane_id,
             selection,
             calls,
         }
@@ -5733,10 +5755,10 @@ mod tests {
     fn paste_right_after_a_clipboard_write_reads_the_new_text() {
         let clip = clipboard();
         let mut app = session(&clip, Arc::new(NoWake));
-        let tab = open_fake_tab(&mut app, "exec sleep 30", None).tab;
+        let pane = open_fake_tab(&mut app, "exec sleep 30", None).pane;
         // 同一批消息里：程序用 OSC 52 写剪贴板，紧跟着用户按 ⌘V。写要在这一批里就生效。
         app.main_message(MainMsg::CoreEvents(
-            tab,
+            pane,
             vec![TermEvent::ClipboardStore {
                 kind: ClipboardKind::Clipboard,
                 data: b"new".to_vec(),
@@ -5765,7 +5787,7 @@ mod tests {
         let clip = clipboard();
         let mut app = session(&clip, Arc::new(NoWake));
         let tab = open_fake_tab(&mut app, "exec sleep 30", None).tab;
-        // 在链接上右键弹了菜单，选了 Copy link，紧跟着 ⌘V。
+        // 在链接上右键弹了菜单，选了 Copy Link，紧跟着 ⌘V。
         app.context_target = Some(ContextTarget::Grid {
             tab,
             link: Some("https://example.com/a".into()),
@@ -5942,7 +5964,7 @@ mod tests {
         });
         let mut app = session(&clip, Arc::new(NoWake));
         let fake = open_fake_tab(&mut app, "exec sleep 30", None);
-        app.main_message(MainMsg::ChildExit(fake.tab, None));
+        app.main_message(MainMsg::ChildExit(fake.pane, None));
         app.perform(Action::Paste);
         assert_eq!(clip.borrow().reads, []);
         assert_eq!(clip.borrow().png_reads, 0);
@@ -6042,6 +6064,32 @@ mod tests {
         app.perform(Action::Paste);
         assert_eq!(fake.pasted(), ["/tmp/a\\ b.png /tmp/c.png"]);
         assert_eq!(clip.borrow().reads, [], "the file name text is not read");
+    }
+
+    /// PTY 线程的消息带的是 pane 的号：落在那个 pane 上，不是活动 tab 的 pane。
+    #[test]
+    #[cfg(unix)]
+    fn messages_reach_the_pane_they_name() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let back = open_fake_tab(&mut app, "exec sleep 30", None);
+        let front = open_fake_tab(&mut app, "exec sleep 30", None);
+        assert_eq!(app.tabs.active(), Some(front.tab));
+        app.main_message(MainMsg::CoreEvents(
+            back.pane,
+            vec![TermEvent::Title("from the back".into())],
+        ));
+        app.main_message(MainMsg::ChildExit(back.pane, None));
+        let title = |p: PaneId| app.panes.get(p).map(|p| p.title.clone());
+        assert_eq!(title(back.pane).as_deref(), Some("from the back"));
+        assert_ne!(title(front.pane).as_deref(), Some("from the back"));
+        assert!(app.panes.get(back.pane).unwrap().exited.is_some());
+        assert!(app.panes.get(front.pane).unwrap().exited.is_none());
+        // 关掉 tab 时它的 pane 一起放掉，之后迟到的消息找不到 pane，什么也不做。
+        app.close_tab(back.tab);
+        assert!(app.panes.get(back.pane).is_none());
+        app.main_message(MainMsg::ChildExit(back.pane, None));
+        assert!(app.panes.get(front.pane).unwrap().exited.is_none());
     }
 
     /// 没有 pane 可贴：剪贴板一样都不读（不会为它存图）。

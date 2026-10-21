@@ -16,7 +16,6 @@ kelp-ipc = { path = "../kelp-ipc" }
 kelp-platform = { path = "../kelp-platform" }
 kelp-render = { path = "../kelp-render" }
 kelp-settings-ui = { path = "../kelp-settings-ui" }
-kelp-term = { path = "../kelp-term" }
 kelp-vt = { path = "../kelp-vt" }
 serde_json = "1.0.154"
 log = "0.4.34"
@@ -32,8 +31,6 @@ objc2-foundation = { version = "0.3.2", optional = true }
 tempfile = "3.23.0"
 
 [features]
-# 用 alacritty 代替 kelp-vt 作内核，只做对照，不进产品构建。
-alacritty = ["kelp-term/alacritty"]
 # 量按键从 keyDown 到交给 PTY 的耗时（src/keylat.rs），不进产品构建。打开它（包括
 # --all-features）编出来的 app 不能日常用：SHELL 不是 cat 就 exit 2，窗口也不显示。
 keylat = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]

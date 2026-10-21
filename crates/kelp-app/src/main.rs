@@ -59,14 +59,8 @@ fn log_line(problem: &str) -> String {
     sanitize::clean(problem, 300)
 }
 
-/// 默认内核是 kelp-vt。开了 `alacritty` feature 时换成 alacritty，只用来对照，不进产品构建。
-#[cfg(feature = "alacritty")]
-fn core_factory() -> Option<setup::CoreFactory> {
-    use kelp_term::alacritty::AlacrittyTerminal;
-    Some(Box::new(|config| Box::new(AlacrittyTerminal::new(config))))
-}
-
-#[cfg(not(feature = "alacritty"))]
+/// 内核是 kelp-vt。和 alacritty 的对照在 kelp-appcore（`alacritty` feature 下的 pane 测试）和
+/// kelp-vt-difftest 里做，app 本身只编产品用的这一个，检查编的就是用户跑的。
 fn core_factory() -> Option<setup::CoreFactory> {
     Some(Box::new(|config| {
         Box::new(kelp_vt::Terminal::new(config.clone()))

@@ -63,3 +63,120 @@ mod tests {
         assert!(inner.is_err(), "panics inside the body propagate");
     }
 }
+
+/// HIG 的 title-style（菜单项、按钮、标题、tab 栏上的短标签，见 AGENTS.md）。不对时返回原因。
+///
+/// 规则（HIG Menus、Writing）：
+/// - 每个词首字母大写；第一个和最后一个词总是大写；
+/// - 冠词、并列连词、四个字母以内的介词小写（[`MINOR`]）；
+/// - 既能当介词又能当副词的词（[`EITHER`]），作短语动词的一部分时大写（"Set Up"、"Log In"、
+///   "Scroll Up One Page"），作介词时小写（"Move Tabs to the Top"），这里两种都接受；
+/// - 以小写字母开头的专名（[`LOWERCASE_NAMES`]，比如 macOS）照原样写，写成别的大小写算错；
+/// - 带连字符的词每段分开检查（"Pre-Installed"）；首尾规则只管标题的第一段和最后一段（"Up-to-Date"）；
+/// - 词两边的标点不算（"(zsh)"）；
+/// - 数字（"Select Tab 1"）不管；末尾的 "…" 和 "?" 不算词的一部分。
+pub fn title_style(title: &str) -> Result<(), String> {
+    if title.ends_with('!') {
+        return Err(format!("{title:?} ends with an exclamation mark"));
+    }
+    let words: Vec<&str> = title.trim_end_matches(['…', '?']).split(' ').collect();
+    let last = words.len() - 1;
+    for (i, word) in words.iter().enumerate() {
+        // 词两边的标点不算（"(zsh)"、"Tabs,"）
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        if word.is_empty() {
+            continue;
+        }
+        if let Some(name) = LOWERCASE_NAMES
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(word))
+        {
+            if name != &word {
+                return Err(format!("{title:?}: write {word:?} as {name:?}"));
+            }
+            continue;
+        }
+        let parts: Vec<&str> = word.split('-').collect();
+        for (j, part) in parts.iter().enumerate() {
+            let Some(first) = part.chars().next() else {
+                return Err(format!("{title:?}: {word:?} has an empty part"));
+            };
+            if !first.is_alphabetic() {
+                continue;
+            }
+            // 首尾规则只管整个标题的第一段和最后一段："Up-to-Date" 里的 "to" 照常小写
+            let edge = (i == 0 && j == 0) || (i == last && j == parts.len() - 1);
+            let lower = part.to_lowercase();
+            let ok = if edge {
+                first.is_uppercase()
+            } else if MINOR.contains(&lower.as_str()) {
+                first.is_lowercase()
+            } else if EITHER.contains(&lower.as_str()) {
+                true
+            } else {
+                first.is_uppercase()
+            };
+            if !ok {
+                return Err(format!("{title:?}: {part:?} has the wrong case"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 不在开头结尾时小写：冠词、并列连词、只能当介词的短介词（四个字母以内）。HIG 把 "from"、
+/// "with"、"into"、"onto"、"upon" 也算在小写的介词里。
+const MINOR: &[&str] = &[
+    "a", "an", "the", "and", "but", "or", "nor", "for", "so", "yet", "as", "at", "by", "of", "to",
+    "via", "per", "from", "with", "into", "onto", "upon",
+];
+
+/// 既能当介词又能当副词：作短语动词的一部分时大写，作介词时小写，两种都接受。
+const EITHER: &[&str] = &["in", "on", "up", "down", "out", "off", "over"];
+
+/// 以小写字母开头的专名，照原样写。
+const LOWERCASE_NAMES: &[&str] = &["macOS", "iCloud", "iTerm2", "zsh", "bash", "fish"];
+
+#[test]
+fn title_style_follows_the_hig_rules() {
+    for ok in [
+        "New Tab",
+        "Close Tabs to the Right",
+        "Move Tabs to the Top",
+        "Rename Tab…",
+        "Select Tab 1",
+        "Scroll Up One Page",
+        "Clear to Start",
+        "Bring All to Front",
+        "Paste",
+        "Import from iTerm2",
+        "Open in macOS",
+        "Log In",
+        "Sign in with Passkey",
+        "Built-In Themes",
+        "Built-in Display",
+        "Scroll to Top",
+        "Up-to-Date",
+        "Keep Up-to-Date",
+        "Use the Login Shell (zsh)",
+    ] {
+        assert_eq!(title_style(ok), Ok(()), "{ok}");
+    }
+    for bad in [
+        "New tab",
+        "Close Tabs To The Right",
+        "Scroll up one page",
+        "Done!",
+        // 最后一个词总是大写，小词也一样
+        "Something to",
+        "Import From iTerm2",
+        "Copy With Formatting",
+        "Pre-installed Themes",
+        "Macos Settings",
+        "Up-To-Date",
+        "Use the Login Shell (Zsh)",
+    ] {
+        assert!(title_style(bad).is_err(), "{bad}");
+    }
+    assert_eq!(title_style("Something To"), Ok(()));
+}

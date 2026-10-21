@@ -230,6 +230,7 @@ pub struct Divider {
   - `TabList` 不用改；
   - pane 树挂在 tab 上：`HashMap<TabId, PaneTree>` 加 `HashMap<PaneId, Pane>`；
   - `PaneId` 全局唯一，以后把 pane 拖到别的 tab 时不用换号。
+  - 【已做，3.1】这两张表在 `crates/kelp-appcore/src/panes.rs` 的 `Panes` 里，Session 只经它取 pane。作用在 tab 上的操作（键盘、粘贴、标题、tab 栏）落在 tab 的焦点 pane 上；PTY 线程的消息（`Wakeup`、`CoreEvents`、`ChildExit`）、进程探测的结果和按着的键（`HeldKeys`）按 `PaneId` 走，tab 层面的事再经 `Panes::tab_of` 找回 tab。确认框（关 tab、粘贴、改名）和 Dock 提醒还按 tab，按 pane 确认关闭在 3.4 做。
 
 ## 5. app 这一侧按 pane 存的状态
 
