@@ -158,11 +158,21 @@ pub enum ApplyError {
   - 新文件沿用原文件的权限。
   - 临时文件名带进程号和序号（`.config.toml.kelp-import-<pid>-<n>`），上次崩溃留下的同名文件不挡路；写不了时，报错里写的是临时文件本身的路径。
   - rename 换的是目录项：`config.toml` 有别的硬链接时，硬链接会断开，那个硬链接仍指向旧内容。
-  - 换行：原文件的换行全是 CRLF 时，新内容也全用 CRLF；否则整份用 LF，CRLF 和 LF 混用的文件里原有的 CRLF 行也会变成 LF。【实测】toml_edit 输出时把所有换行都写成 LF。
+  - 文件的样子（BOM、换行、末尾）：toml_edit 输出时去掉开头的 BOM、把所有换行写成 LF、给最后一行补上换行，所以输出后再和原文逐行对齐（Myers 差异，只比行的内容），改回原来的样子：
+    - 值都已经一样时不改写、不备份，文件一个字节也不动（即使只有主题是新的）；
+    - 没变的行原样用原文的，包括行尾；改过的行用被它换掉的那一行的行尾；新加的行用上一行的行尾（在最前面时用下一行的，都没有时用 LF）。CRLF 和 LF 混用的文件也逐行保留；
+    - 原来开头有 BOM 时保留；最后一行原来没有换行、末尾又没有追加新行时，仍然没有换行；
+    - 差异超过 2000 行时不逐行对齐，退回整份的规则（全是 CRLF 才用 CRLF），BOM 照样保留。改配置远到不了这么多；
+    - 【实测】release，机器负载约 21：42,000 行、537 KB 的配置改 40 处，合并约 50 ms，对齐另加 5–8 ms。
+- **给 kelp-app 别处用的部分**：读配置和合并（上面"保留注释""填进注释掉的位置"两条）在 `kelp_import::edit`，原子写在 `kelp_import::write`，kelp-app 改单个键（比如右键切换 tab 位置）时直接用，规则和 Import 一样：
+  - `edit::read(path) -> Result<Option<Config>, EditError>`：跟随符号链接，`Config { path, bytes }` 里的 `path` 是真实路径；文件不存在时 `None`；
+  - `edit::merge(base, snippet) -> Result<String, EditError>`：返回合并后的全文，换行的规则和 Import 一样（见上一条）；值都已经一样时原样返回 `base`，调用方比较一下就知道要不要写；
+  - `EditError`（`#[non_exhaustive]`）：`Syntax`（toml_edit 的完整说明，第一行是位置）、`NotUtf8`、`Snippet`（片段本身解析不了，是调用方的 bug，debug 构建里 `debug_assert` 失败）、`TooLarge`、`NotAFile`、`Io`。`Display` 是一句给用户看的话，不带 "before importing"；Import 页的说明由 session 自己拼，文案不变；
+  - `write::replace(path, bytes)`：原子替换已有文件，跟随符号链接、保留权限位，限制见上一条和它的文档；`write::install_new(path, bytes)`：只在不存在时写。
 - **体积**【实测，release，`MACOSX_DEPLOYMENT_TARGET=14.0`，和打包脚本一样一条命令同时构建 kelp-app 和 kelp-cli】：接上 Import 页（kelp-app 打开 feature `session`）之后，kelp-app 从 9,309,952 字节变成 10,054,976 字节，多 745,024 字节（约 8%，包括 toml_edit、session 和 Import 页的 Swift 代码）；`kelp` 命令从 1,053,280 字节变成 1,053,008 字节，基本不变。feature 统一让 kelp-cli 也编了 toml_edit，但它不调用 session，链接时去掉了。
 - **命令行**：`kelp import … --write` 保持现在"不碰已有 config.toml"的规则，还是另写 `config.imported.toml`。合并只由 UI 的"确认"触发：命令行没有交互确认这一步，悄悄改用户的配置不合适。【待定】要不要给命令行加 `--merge`。
 
-测试（`session.rs`、`commented.rs` 里，都用临时目录，不读用户真实的配置）：导入到模板的三种形状（全注释、解开 `[font]`、解开 `[text]`），结果再把剩下的注释全部解开也要能解析；模板的拷贝 `tests/fixtures/settings/kelp-template.toml` 由 kelp-app 的测试保证和 `config::template()` 一致；多行字符串里像表头的行不被采信；隔着空行的注释下面加根级键时保留空行；紧挨着下一个表头的注释算下一节的；备份失败、备份名用尽、临时文件写不了时什么也不写，报错指向临时文件；残留的同进程号临时文件不挡路；rename 前被改了不覆盖；换成内容相同的另一个链接算变了；预览后被建出来时主题也不写；备份权限、CRLF；新表和子表排在已有的表后面；探测（有、没有、Ghostty 的两个目录、目录不算）；预览不写文件；新建；合并后注释、空行、未知键、行尾注释都还在；新键追加到节末，新节在文件末尾；写法不同的相同值不算改动、不写；备份逐字节相同、同一秒重名换名；预览后被改过（包括被建出来）时报错且不写；符号链接写到目标；权限保留、临时文件不残留；语法错误和目录报 Blocked；重名主题换名后配置引用新名字，再导入一次时复用；.itermcolors 只写主题。
+测试（`session.rs`、`commented.rs` 里，都用临时目录，不读用户真实的配置）：导入到模板的三种形状（全注释、解开 `[font]`、解开 `[text]`），结果再把剩下的注释全部解开也要能解析；模板的拷贝 `tests/fixtures/settings/kelp-template.toml` 由 kelp-app 的测试保证和 `config::template()` 一致；多行字符串里像表头的行不被采信；隔着空行的注释下面加根级键时保留空行；紧挨着下一个表头的注释算下一节的；备份失败、备份名用尽、临时文件写不了时什么也不写，报错指向临时文件；残留的同进程号临时文件不挡路；rename 前被改了不覆盖；换成内容相同的另一个链接算变了；预览后被建出来时主题也不写；备份权限、CRLF；新表和子表排在已有的表后面；探测（有、没有、Ghostty 的两个目录、目录不算）；预览不写文件；新建；合并后注释、空行、未知键、行尾注释都还在；新键追加到节末，新节在文件末尾；写法不同的相同值不算改动、不写；只有主题是新的、配置有 BOM、混用换行或末尾没有换行时，配置不改写、不备份；值改了时其余字节（BOM、混用的换行、末尾没有换行）都不变；备份逐字节相同、同一秒重名换名；预览后被改过（包括被建出来）时报错且不写；符号链接写到目标；权限保留、临时文件不残留；语法错误和目录报 Blocked；重名主题换名后配置引用新名字，再导入一次时复用；.itermcolors 只写主题。
 
 ## 4. 窗口和交互
 

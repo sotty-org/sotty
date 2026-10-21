@@ -4,7 +4,9 @@
 //! - [`write`]：按 [`Import`] 写文件，不覆盖任何已有的文件；
 //! - `load`：读来源的文件、跟随 Ghostty 的 config-file，转成 [`Import`]，下面两个共用；
 //! - [`cli`]：`kelp import …` 的参数和流程，`kelp` 命令只把参数交过来；
-//! - `session`（feature `session`）：设置窗口的 Import 页用，确认后把设置合并进已有的 `config.toml`。
+//! - `session`（feature `session`）：设置窗口的 Import 页用，确认后把设置合并进已有的 `config.toml`；
+//! - `edit`（feature `session`）：读 `config.toml`、把一段配置合并进去，保留注释和格式。session 和
+//!   kelp-app 改单个键时共用。
 //!
 //! 这个 crate 链接进 `kelp` 命令（hook 每个事件都会启动一次），只依赖 toml 和 libc（`session`
 //! 另加 toml_edit，`kelp` 命令不打开），不依赖 kelp-render。自带主题的名单和配置目录的取法因此
@@ -15,6 +17,8 @@ mod color;
 #[cfg(feature = "session")]
 mod commented;
 mod common;
+#[cfg(feature = "session")]
+pub mod edit;
 pub mod ghostty;
 mod input;
 pub mod itermcolors;
