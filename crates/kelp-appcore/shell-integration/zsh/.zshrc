@@ -28,6 +28,18 @@ fi
 # as disable it by unsetting the variable.
 KELP_SHELL_INTEGRATION=1
 
+# Kelp: with this set to 1, powerlevel10k turns on its own OSC 133 marks (around its transient
+# prompt too) whatever POWERLEVEL9K_TERM_SHELL_INTEGRATION says. It is the switch p10k sets for
+# itself under kitty, Warp and VS Code (internal/p10k.zsh at d05a1b00, lines 7442-7443, 9123-9131
+# and 9532-9533). Set before the user's .zshrc so p10k reads it when it initializes; it is part of
+# p10k's hot reload signature, and re-sourcing ~/.p10k.zsh (unset -m 'POWERLEVEL9K_*') leaves it
+# alone. Kelp sets no POWERLEVEL9K_* itself: p10k only offers its configuration wizard when there
+# are none. Not exported. See docs/design/shell-integration.md.
+if (( ! ${+__p9k_force_term_shell_integration} )); then
+	typeset -gi __p9k_force_term_shell_integration=1
+	__kelp_p10k_forced=1
+fi
+
 # By default, zsh will set the $HISTFILE to the $ZDOTDIR location automatically. In the case of the
 # shell integration being injected, this means that the terminal will use a different history file
 # to other terminals. To fix this issue, set $HISTFILE back to the default location before ~/.zshrc
@@ -54,6 +66,10 @@ fi
 # Shell integration was disabled by the shell, exit without warning assuming either the shell has
 # explicitly disabled shell integration as it's incompatible or it implements the protocol.
 if [ -z "${KELP_SHELL_INTEGRATION-}" ]; then
+	# Kelp: the shell sends its own marks, so p10k is not asked to.
+	if [[ -n ${__kelp_p10k_forced-} ]]; then
+		builtin unset __p9k_force_term_shell_integration __kelp_p10k_forced
+	fi
 	# Kelp: still restore ZDOTDIR before leaving.
 	if [[ $options[login] = off || -n ${__kelp_rc_switched-} ]] && (( ${+functions[__kelp_finish_injection]} )); then
 		__kelp_finish_injection
@@ -74,22 +90,12 @@ __kelp_prompt_start=$'%{\e]133;A\a%}'
 __kelp_prompt_end=$'%{\e]133;B\a%}'
 
 # Kelp: powerlevel10k moves its precmd hook last and rebuilds PROMPT on every prompt, so the marks
-# Kelp adds to PS1 last only one prompt. With POWERLEVEL9K_TERM_SHELL_INTEGRATION=true it sends
-# OSC 133 itself (and handles its transient prompt), so Kelp turns that on when the user left it
-# unset and then stays quiet. An explicit false is kept: only the first prompt has marks then.
-# The check runs after the user's .zshrc and again in every precmd: re-sourcing ~/.p10k.zsh does
-# unset -m 'POWERLEVEL9K_*', and Kelp's precmd runs before p10k's from the second prompt on, so
-# the value is back before p10k compares it. See docs/design/shell-integration.md.
-__kelp_p10k() {
-	(( ${precmd_functions[(Ie)_p9k_precmd]} ))
-}
-__kelp_p10k_integration() {
-	if (( ! ${+POWERLEVEL9K_TERM_SHELL_INTEGRATION} )) && __kelp_p10k; then
-		typeset -g POWERLEVEL9K_TERM_SHELL_INTEGRATION=true
-	fi
-}
+# Kelp adds to PS1 last only one prompt; p10k sends them itself instead (see the switch above).
+# Kelp stays quiet while p10k is loaded (its precmd is there) and initialized with its marks on
+# (_POWERLEVEL9K_TERM_SHELL_INTEGRATION, set by its init at lines 7441-7443), and sends them itself
+# before that and after p10k is gone. Both names are p10k internals.
 __kelp_marks_wanted() {
-	[[ ${POWERLEVEL9K_TERM_SHELL_INTEGRATION-} != true ]] || ! __kelp_p10k
+	(( ! ${_POWERLEVEL9K_TERM_SHELL_INTEGRATION-0} || ! ${precmd_functions[(Ie)_p9k_precmd]} ))
 }
 
 # Kelp: leave the title to oh-my-zsh when it sets one, and to the user when DISABLE_AUTO_TITLE=true.
@@ -161,7 +167,6 @@ __kelp_add_bin_dir() {
 
 __kelp_precmd() {
 	builtin local __kelp_status="$?"
-	__kelp_p10k_integration
 	if (( __kelp_command_ran )); then
 		__kelp_semantic "D;$__kelp_status"
 	fi
@@ -181,7 +186,6 @@ __kelp_preexec() {
 	__kelp_semantic C
 	__kelp_title "$1"
 }
-__kelp_p10k_integration
 add-zsh-hook precmd __kelp_precmd
 add-zsh-hook preexec __kelp_preexec
 add-zsh-hook precmd __kelp_add_bin_dir
@@ -192,4 +196,4 @@ precmd_functions=(__kelp_add_bin_dir "${precmd_functions[@]:#__kelp_add_bin_dir}
 if [[ $options[login] = off || -n ${__kelp_rc_switched-} ]]; then
 	__kelp_finish_injection
 fi
-builtin unset __kelp_rc_switched
+builtin unset __kelp_rc_switched __kelp_p10k_forced
