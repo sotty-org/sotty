@@ -589,9 +589,10 @@ cargo-fuzz（libFuzzer）的目标：
 | 6 | `RenderCell` 的 24 B 布局和 grapheme 编码 | 需要和 kelp-render（kelp-31）对齐 | 接口 crate 定稿时 |
 | 7 | `KeyEvent` 的字段（物理键、释放事件、IME） | 需要和 kelp-app（kelp-aa）对齐 | 接口 crate 定稿时 |
 | 8 | 往 experiments/vt-bench 里加 kelp-vt 引擎 | 要改 experiments/，需要 orchestrator 同意 | M0 |
-| 9 | 【已知问题，排在 reflow 之后】大屏幕上 scrollback 只用了大约一半的字节预算 | 【事实】400×120、10 MiB 时只留下 1738–1790 行，libghostty 同样的上限留下 2745–2791 行（`resize_bench`，2026-10-21）。原因：`page_cap(400,120)` = 248 行一页（794 KB），活动区必须整个在最后一页里，换页时活动区的 120 行搬走，旧页只剩 128 行却按整页计费，有效率约 52%；120×40 是 500 行一页，有效率 92%。要求：5K 下 10 MiB 至少装下约 2700 行，resize 和写入不退步。候选：(a) 旧页离开末尾时缩到实际行数；(d) 页容量按 rows 的倍数取，例如 max(60000/cols, rows×6)，要算清每页内存和拷贝开销；(b) 只改计费口径（不倾向）。先出小方案比较再动手，详见 `kelp-vt-reflow.md` §6.2 | reflow 第 7 步已完成，下一项就做这个 |
+| 9 | 大屏幕上 scrollback 只用了大约一半的字节预算 | 【已做】方案 (a)：换页时如果拷的行数不超过原来搬的 1.2 倍，就把最后一页留着，历史行拷进一个大小正好的页；resize 留下的稀疏页原地缩。【事实】400×120、10 MiB 下（单元测试，短行）留下的行从 1682 到 3230，要求是至少 2700；写入不退步，数字和试过没用的做法见 `kelp-vt-reflow.md` §6.5。【事实】200×50 这类宽而矮的屏幕不走新路径（拷的行数是原来的 5 倍），有效率仍然约 84%，彻底解决靠第 12 项 | 已完成 |
 | 10 | 【已知问题】kitty 图片在局部滚动区（DECSTBM）里不跟着内容调整 | 【事实】libghostty 在有边距的 index、SU/SD 前后调用 `scrollMarginsBegin` 调整摆放（Terminal.zig kittyScrollMarginsBegin）；kelp 的摆放按行的稳定编号记，局部滚动区原地转动时不动，从第 1 行开始、推进 scrollback 时，锚在滚动区下面的图片会显示到上面一行。【事实】复查员在 1ff0ed5d 上实测：滚动区下面状态栏那一行上的 kitty 摆放，LF 一次以后显示到了上面一行 | 和 reflow 的 R-26（kitty placeholder 跟着折行）一起排 |
 | 11 | reflow 的已知差异和没覆盖到的（方案文档 §4.4、§4.5、§5） | 【事实】已知差异：libghostty 修剪掉视口 pin 所在的页时，可能把视口改成 `.top`，kelp 保持 `Pin`。【推断】只在很极端的 resize 序列里才看得出来。【已核对】kelp 的 LF 区域滚动挪视口 pin 时有一处和 libghostty 不同：滚动区的顶行正好是 libghostty 某一页的第一行、视口 pin 在这一行上时，libghostty 不挪 pin，只把列改成 0（Scr:1403，`p.y == 0`）；kelp 不知道 libghostty 的页怎么分，只在整个屏幕的第一行上这样做，别处照样往上挪一行。【推断】要 resize 之后视口停在回看位置、程序又在 DECSTBM 区域里滚动，并且碰上页边界才看得出来。【推断】按词选的选区被 reflow 折到两行时，kelp 只在本行内扩展，比 libghostty 短，差分没比扩展以后的边界。【事实】R-26（kitty placeholder 跟着折行）没写，差分框架里没有 kitty 图片的比较 | M3 收尾时一起看 |
+| 12 | 【长期】scrollback 有效率接近 100%（第 9 项没解决的部分） | 两个方向，都改动大：(e) 像 libghostty 那样让活动区可以跨两页，换页时一行都不用搬，但所有"活动区在最后一页"的假设都要改（`row_index`、`active_base`、`tail_mut` 的调用方）；(f) 历史页按每行的实际长度（`Row.len`）紧凑存，普通输出的行比屏幕窄得多，能多装好几倍，但 scrollback 里的行有时会被原地改写（例如清提示符），复杂度高 | 长期，未排期 |
 
 ---
 

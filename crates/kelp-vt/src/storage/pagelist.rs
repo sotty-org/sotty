@@ -11,6 +11,12 @@ mod reflow;
 const PAGE_CELLS: usize = 60_000;
 /// 池里最多留几页备用。
 const POOL_MAX: usize = 2;
+/// resize 留下的历史页空着的行超过容量的 1/SPARSE 时，原地缩到实际行数（`retire`）。取 8：只在 resize
+/// 时做一次，不在写入路径上；120×40 和 80×24 正常换页留下的空行（7.8%、3.1%）都不到这个比例。
+const SPARSE: usize = 8;
+/// 换页时把历史行拷进大小正好的页，拷的行数最多是原来搬的行数（活动区的 rows − 1 行）的
+/// COPY_TENTHS / 10 倍，见 [`copies_history`]。
+const COPY_TENTHS: usize = 12;
 
 /// resize 时要跟着内容走的位置（光标、保存的光标、图片锚点……）：行的稳定编号和列。
 /// `PageList::resize` 返回时它们是新布局里的位置；行号小于 `first_stable()` 表示那一行已经被修剪掉。
@@ -36,6 +42,27 @@ pub(crate) struct PageList {
     /// 从最老的一端丢掉过的行数。行的稳定编号 = `pruned` + 从最老一行起的下标，选区靠它跟着内容走。
     pruned: u64,
     next_serial: u64,
+}
+
+/// 页离开末尾、成为历史时调用：空着的行太多就缩到实际行数，见 [`SPARSE`]。
+fn retire(page: &mut Page) {
+    let (n, cap) = (page.rows.len(), page.cap() as usize);
+    if n > 0 && (cap - n) * SPARSE > cap {
+        page.shrink_to_rows();
+    }
+}
+
+/// 最后一页（容量 `cap` 行）写满、换页时，走不走"最后一页留着，把历史行拷进大小正好的页"这条路
+/// （`split_tail`）。原来的做法搬活动区的 rows − 1 行，旧页留下 n = cap − rows + 1 行当历史，空着的
+/// rows − 1 行照样占内存。拷历史行要拷 n 行，所以只在 n ≤ 1.2 × (rows − 1)、拷的和原来搬的差不多时走
+/// （数字见 kelp-vt-reflow.md §6.5）：
+/// - 400×120：每页 248 行，n = 129 ≤ 142.8，走。10 MiB 留下的行从 1682 到 3230；写入比原来快；
+/// - 250×81：每页 240 行，n = 160 > 96，不走。系数取 2 时走，写入慢 5%–12%；
+/// - 200×50：每页 300 行，n = 251 > 58.8，不走，有效率维持 84%（kelp-vt.md §9 第 9 项）；
+/// - 120×40、80×24：空着的不到 8%，不走。
+fn copies_history(cap: usize, rows: usize) -> bool {
+    let n = cap - (rows - 1);
+    n * 10 <= COPY_TENTHS * (rows - 1)
 }
 
 fn page_cap(cols: u16, rows: u16) -> u16 {
@@ -115,15 +142,34 @@ impl PageList {
     }
 
     fn alloc_page(&mut self) -> Page {
+        self.alloc_page_of(self.page_cap)
+    }
+
+    /// 容量为 `cap` 行的页，池里有同样大小的就复用（清空的代价只和写过的格子数成正比）。
+    fn alloc_page_of(&mut self, cap: u16) -> Page {
         let serial = self.next_serial;
         self.next_serial += 1;
-        match self.pool.pop() {
-            Some(mut p) if p.cols() == self.cols && p.cap() == self.page_cap => {
+        let cols = self.cols;
+        match self
+            .pool
+            .iter()
+            .position(|p| p.cols() == cols && p.cap() == cap)
+        {
+            Some(i) => {
+                let mut p = self.pool.swap_remove(i);
                 p.reset(serial);
                 p
             }
-            _ => Page::new(self.cols, self.page_cap, serial),
+            None => Page::new(cols, cap, serial),
         }
+    }
+
+    /// 修剪下来的页放回池子。池子满了就换掉最早放进去的，留下最近用得上的尺寸。
+    fn recycle(&mut self, page: Page) {
+        if self.pool.len() >= POOL_MAX {
+            self.pool.remove(0);
+        }
+        self.pool.push(page);
     }
 
     #[inline]
@@ -159,28 +205,45 @@ impl PageList {
 
     /// 整屏上滚一行：活动区顶上那一行进 scrollback，底部补一个空行。
     pub(crate) fn push_row(&mut self) {
-        if !self.tail().is_full() {
-            self.tail_mut().push_blank_row();
-        } else {
-            // 最后一页满了：开新页，把活动区除第一行外的行搬过去，第一行留在旧页里成为历史。
-            let mut page = self.alloc_page();
-            let keep = self.rows as usize - 1;
-            let tail = self.pages.back_mut().unwrap();
-            let start = tail.rows.len() - keep;
-            for i in start..tail.rows.len() {
-                let row = tail.rows[i];
-                page.copy_row_from(tail, &row);
-            }
-            tail.truncate(start);
-            let bytes = tail.bytes();
-            *self.accounted.back_mut().unwrap() = bytes;
-            self.history_bytes += bytes;
-            page.push_blank_row();
-            self.pages.push_back(page);
-            self.accounted.push_back(0);
+        if self.tail().is_full() {
+            self.split_tail();
         }
+        self.tail_mut().push_blank_row();
         self.total_rows += 1;
         self.prune();
+    }
+
+    /// 最后一页满了，活动区以上的行（加上活动区第一行，它马上要成为历史）离开最后一页，成为一页历史。
+    ///
+    /// 平常把活动区除第一行外的 rows − 1 行搬去新页，旧页留下当历史。大屏幕上每页的行数由
+    /// `rows × 2 + 8` 决定，这样旧页空出将近一半，scrollback 只装得下字节上限的一半（kelp-vt.md §9
+    /// 第 9 项）。[`copies_history`] 成立时反过来：最后一页留着，把历史行拷进一个大小正好的页。不在
+    /// 换页时缩旧页：那样新的最后一页每次都要新分配、清零，e_scroll 在 400×120 下慢三成（kelp-vt-reflow.md
+    /// §6.5，M1 也试过，见 kelp-vt.md 附：M1 结果）；大小正好的历史页从修剪下来的页里复用，只清写过的格子。
+    fn split_tail(&mut self) {
+        let cap = self.tail().cap() as usize;
+        let n = cap - (self.rows as usize - 1);
+        let page = if copies_history(cap, self.rows as usize) {
+            let mut page = self.alloc_page_of(n as u16);
+            let tail = self.pages.back_mut().unwrap();
+            page.copy_front_from(tail, n);
+            tail.remove_front(n);
+            page
+        } else {
+            let mut page = self.alloc_page();
+            let tail = self.pages.back_mut().unwrap();
+            for row in &tail.rows[n..] {
+                page.copy_row_from(tail, row);
+            }
+            tail.truncate(n);
+            std::mem::swap(tail, &mut page);
+            page
+        };
+        let bytes = page.bytes();
+        let at = self.pages.len() - 1;
+        self.pages.insert(at, page);
+        self.accounted.insert(at, bytes);
+        self.history_bytes += bytes;
     }
 
     fn prune(&mut self) {
@@ -189,9 +252,7 @@ impl PageList {
             self.history_bytes -= self.accounted.pop_front().unwrap();
             self.total_rows -= page.rows.len();
             self.pruned += page.rows.len() as u64;
-            if self.pool.len() < POOL_MAX {
-                self.pool.push(page);
-            }
+            self.recycle(page);
         }
         if self.max_history_bytes == 0 {
             // 没有 scrollback（alt screen）：最后一页满了才把活动区以上的行一次删掉。每滚一行就删的话，
@@ -536,6 +597,8 @@ impl PageList {
             if page.is_full()
                 || (remaining <= rows as usize && page.rows.len() + remaining > page.cap() as usize)
             {
+                // 为了让活动区落在最后一页而提前换页时，这一页没写满。
+                retire(&mut page);
                 let bytes = page.bytes();
                 next.history_bytes += bytes;
                 next.accounted.push_back(bytes);
@@ -923,6 +986,128 @@ mod tests {
         let want: Vec<String> = (n - rows as usize..n).map(|i| format!("{i}")).collect();
         assert_eq!(active(&l), want);
         l.check();
+    }
+
+    /// 大屏幕上 scrollback 用满字节上限（kelp-vt.md §9 第 9 项）：400×120、10 MiB 至少装 2700 行。
+    /// 页不缩时只有约 1700–1800 行。计费就是实际分配的格子：离开末尾的页没有空槽位。
+    #[test]
+    fn large_screen_scrollback_fills_byte_budget() {
+        let mut l = PageList::new(400, 120, 10 << 20);
+        for i in 0..20_000 {
+            write_line(&mut l, 119, &format!("{i}"));
+            l.push_row();
+        }
+        l.check();
+        assert!(l.history() >= 2700, "只留下 {} 行", l.history());
+        assert!(l.history_bytes <= l.max_history_bytes);
+        for p in l.pages.iter().take(l.pages.len() - 1) {
+            assert_eq!(p.rows.len(), p.cap() as usize);
+        }
+        // 中小屏幕不缩：页还是标准容量，能回 pool 复用。
+        let mut l = PageList::new(120, 40, 10 << 20);
+        for _ in 0..5_000 {
+            l.push_row();
+        }
+        l.check();
+        let cap = l.page_cap;
+        assert!(l.pages.iter().all(|p| p.cap() == cap));
+    }
+
+    /// 哪些尺寸换页时拷历史行（`copies_history`）。250×111 在边界上：每页 240 行，n = 130 ≤ 1.2 × 110
+    /// = 132。
+    #[test]
+    fn copies_history_only_where_copying_is_cheap() {
+        let at = |cols, rows| copies_history(page_cap(cols, rows) as usize, rows as usize);
+        assert!(at(400, 120));
+        assert!(at(250, 111));
+        // 少一行：n = 131 > 1.2 × 109 = 130.8。
+        assert!(!at(250, 110));
+        assert!(!at(250, 81));
+        assert!(!at(250, 70));
+        assert!(!at(200, 50));
+        assert!(!at(120, 40));
+        assert!(!at(80, 24));
+        assert!(!at(80, 1));
+    }
+
+    /// 大屏幕上换页时最后一页留着，活动区以上的行拷进一个大小正好的页（`split_tail`）。槽位转动过的行
+    /// （IL/DL 之后）也按顺序拷过去，格子、grapheme、超链接都跟着走。
+    #[test]
+    fn split_tail_copies_history_into_exact_page() {
+        // 每页 max(60000 / 1000, 60 × 2 + 8) = 128 行，n = 69 ≤ 1.2 × 59，走这条路。
+        let (cols, rows) = (1000u16, 60u16);
+        let mut l = PageList::new(cols, rows, usize::MAX);
+        let mut i = 0;
+        while !l.tail().is_full() {
+            write_line(&mut l, rows as usize - 1, &format!("{i}"));
+            l.push_row();
+            i += 1;
+        }
+        // 活动区最后一行写上内容，再和活动区第 0 行（换页后成为历史的最后一行）交换，像 IL/DL 转动过一样。
+        let (base, last) = (l.active_base(), l.tail().rows.len() - 1);
+        write_line(&mut l, rows as usize - 1, "moved e");
+        {
+            let mut r = l.tail_mut().row_mut(last);
+            r.append_grapheme(6, '\u{301}');
+            r.set_link(0, 7);
+        }
+        let want = line(l.tail(), &l.tail().rows[last]);
+        l.tail_mut().rows.swap(base, last);
+        let first: Vec<String> = l
+            .rows_from(0)
+            .take(base + 1)
+            .map(|(p, r)| line(p, r))
+            .collect();
+        let serial = l.tail().serial;
+        l.push_row();
+        l.check();
+        assert_eq!(l.tail().serial, serial, "最后一页没换");
+        let old = &l.pages[l.pages.len() - 2];
+        assert_eq!((old.cap() as usize, old.rows.len()), (base + 1, base + 1));
+        let copied: Vec<String> = old.rows.iter().map(|r| line(old, r)).collect();
+        assert_eq!(copied, first);
+        let r = old.rows[base];
+        assert_eq!(line(old, &r), want);
+        assert_eq!(old.grapheme_extra(&r, 6), Some("\u{301}"));
+        assert_eq!(old.link(&r, 0), Some(7));
+    }
+
+    /// resize 为了让活动区落在最后一页而提前换页（rebuild），或者把活动区搬进新页（reflow 的
+    /// `gather_active`）时，留下的历史页没写满，也要缩。
+    #[test]
+    fn resize_leaves_no_sparse_history_pages() {
+        let sparse = |l: &PageList| {
+            l.pages
+                .iter()
+                .take(l.pages.len() - 1)
+                .filter(|p| (p.cap() as usize - p.rows.len()) * SPARSE > p.cap() as usize)
+                .count()
+        };
+        let mut hits = (0, 0);
+        for n in (0..400).step_by(37) {
+            for reflow in [false, true] {
+                let mut l = PageList::new(600, 30, usize::MAX);
+                for i in 0..n {
+                    write_line(&mut l, 29, &format!("{i} {}", "x".repeat(i % 700)));
+                    l.push_row();
+                }
+                let mut cursor = Tracked {
+                    row: l.first_stable() + l.history() as u64 + 29,
+                    col: 0,
+                };
+                l.resize(500, 30, reflow, &mut cursor, &mut [], None);
+                l.check();
+                assert_eq!(sparse(&l), 0, "{n} 行，reflow {reflow}");
+                if l.pages.iter().any(|p| p.cap() < l.page_cap) {
+                    if reflow {
+                        hits.1 += 1;
+                    } else {
+                        hits.0 += 1;
+                    }
+                }
+            }
+        }
+        assert!(hits.0 > 0 && hits.1 > 0, "没测到提前换页：{hits:?}");
     }
 
     #[test]

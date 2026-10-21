@@ -90,6 +90,19 @@ impl StyleTable {
         true
     }
 
+    /// 登记一个确定不在表里的样式（从另一张表拷过来，那张表里的样式互不相同），不查表。满了就扩容：
+    /// 拷过来的样式数不超过那张表的，不会超过上限。
+    pub(crate) fn adopt(&mut self, style: Style) -> u16 {
+        debug_assert!(!style.is_default() && !self.index.contains_key(&style));
+        if self.styles.len() >= self.cap {
+            self.grow();
+        }
+        self.styles.push(style);
+        let id = self.styles.len() as u16;
+        self.index.insert(style, id);
+        id
+    }
+
     /// 用 `keep` 里的样式重建表（按旧 id 顺序），返回旧 id → 新 id 的映射（下标是旧 id）。
     pub(crate) fn rebuild(&mut self, used: &[bool]) -> Vec<u16> {
         let mut remap = vec![0u16; self.styles.len() + 1];
@@ -107,6 +120,16 @@ impl StyleTable {
             self.cap = (self.cap * 2).min(MAX_STYLE_CAP);
         }
         remap
+    }
+
+    /// 检查内部约定，测试用：不超过容量，反查表和 id 一一对应。
+    #[cfg(test)]
+    pub(crate) fn check(&self) {
+        assert!(self.styles.len() <= self.cap, "样式表超过容量");
+        assert_eq!(self.index.len(), self.styles.len());
+        for (i, style) in self.styles.iter().enumerate() {
+            assert_eq!(self.index.get(style), Some(&(i as u16 + 1)));
+        }
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
