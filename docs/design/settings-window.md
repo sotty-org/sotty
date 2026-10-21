@@ -158,6 +158,11 @@ pub enum ApplyError {
   - 新文件沿用原文件的权限。
   - 临时文件名带进程号和序号（`.config.toml.kelp-import-<pid>-<n>`），上次崩溃留下的同名文件不挡路；写不了时，报错里写的是临时文件本身的路径。
   - rename 换的是目录项：`config.toml` 有别的硬链接时，硬链接会断开，那个硬链接仍指向旧内容。
+- **给 kelp-app 别处用的部分**：读配置和合并（上面"保留注释""填进注释掉的位置"两条）在 `kelp_import::edit`，原子写在 `kelp_import::write`，kelp-app 改单个键（比如右键切换 tab 位置）时直接用，规则和 Import 一样：
+  - `edit::read(path) -> Result<Option<Config>, EditError>`：跟随符号链接，`Config { path, bytes }` 里的 `path` 是真实路径；文件不存在时 `None`；
+  - `edit::merge(base, snippet) -> Result<String, EditError>`：返回合并后的全文，CRLF 文件仍用 CRLF；
+  - `EditError`（`#[non_exhaustive]`）：`Syntax`（toml_edit 的完整说明，第一行是位置）、`NotUtf8`、`Snippet`（片段本身解析不了，是调用方的 bug，debug 构建里 `debug_assert` 失败）、`TooLarge`、`NotAFile`、`Io`。`Display` 是一句给用户看的话，不带 "before importing"；Import 页的说明由 session 自己拼，文案不变；
+  - `write::replace(path, bytes)`：原子替换已有文件，跟随符号链接、保留权限位；`write::install_new(path, bytes)`：只在不存在时写。
   - 换行：原文件的换行全是 CRLF 时，新内容也全用 CRLF；否则整份用 LF，CRLF 和 LF 混用的文件里原有的 CRLF 行也会变成 LF。【实测】toml_edit 输出时把所有换行都写成 LF。
 - **体积**【实测，release，`MACOSX_DEPLOYMENT_TARGET=14.0`，和打包脚本一样一条命令同时构建 kelp-app 和 kelp-cli】：接上 Import 页（kelp-app 打开 feature `session`）之后，kelp-app 从 9,309,952 字节变成 10,054,976 字节，多 745,024 字节（约 8%，包括 toml_edit、session 和 Import 页的 Swift 代码）；`kelp` 命令从 1,053,280 字节变成 1,053,008 字节，基本不变。feature 统一让 kelp-cli 也编了 toml_edit，但它不调用 session，链接时去掉了。
 - **命令行**：`kelp import … --write` 保持现在"不碰已有 config.toml"的规则，还是另写 `config.imported.toml`。合并只由 UI 的"确认"触发：命令行没有交互确认这一步，悄悄改用户的配置不合适。【待定】要不要给命令行加 `--merge`。

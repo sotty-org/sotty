@@ -14,12 +14,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use toml_edit::{DocumentMut, Item, TableLike, Value};
-
-use crate::input::{self, ReadError};
+use crate::edit::{Config, EditError, line_endings_like, merged};
 use crate::load::{self, Env};
 use crate::write::{self, Placed, StageError};
-use crate::{Import, Origin, Report, commented};
+use crate::{Import, Origin, Report};
 
 /// 备份文件名的序号最多试到这么多（同一秒里导入好几次）。
 const MAX_BACKUPS_PER_SECOND: u32 = 99;
@@ -111,14 +109,7 @@ pub enum ConfigPlan {
     Blocked { path: PathBuf, reason: String },
 }
 
-/// 一个键的改动。`key` 是点分的全名（`font.family`），值是 TOML 的写法（字符串带引号）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeyChange {
-    pub key: String,
-    /// None：新加的键。
-    pub old: Option<String>,
-    pub new: String,
-}
+pub use crate::edit::KeyChange;
 
 /// 预览的结果，[`apply`] 照它写。
 #[derive(Clone, Debug)]
@@ -129,16 +120,9 @@ pub struct Preview {
     pub themes: Vec<ThemePlan>,
     pub config: ConfigPlan,
     import: Import,
-    /// 预览时 `config.toml` 的内容（`Merge` 时）。
-    base: Option<Snapshot>,
-}
-
-/// 读到的 `config.toml`：真正的文件（跟随符号链接之后）和它的内容。比较时两样都比：换成另一个
-/// 内容相同的链接也算变了。
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Snapshot {
-    target: PathBuf,
-    bytes: Vec<u8>,
+    /// 预览时 `config.toml` 的真实路径和内容（`Merge` 时）。确认时两样都比：换成另一个内容相同
+    /// 的链接也算变了。
+    base: Option<Config>,
 }
 
 impl Preview {
@@ -189,7 +173,7 @@ pub fn preview(source: &Source, env: &Env, config_dir: &Path) -> Result<Preview,
         None => (ConfigPlan::Nothing, None),
         Some(text) => match read_config(&main) {
             Ok(None) => (ConfigPlan::Create { path: main }, None),
-            Ok(Some(snapshot)) => match merged(&snapshot.bytes, &text) {
+            Ok(Some(snapshot)) => match merged(&snapshot.bytes, &text).map_err(reason) {
                 Ok((_, changes)) => (
                     ConfigPlan::Merge {
                         path: main,
@@ -366,9 +350,9 @@ fn apply_with(
             let Pending { staged, backup } = p;
             if let Err(e) = staged.commit() {
                 let _ = fs::remove_file(&backup);
-                return Err(failed(&base.target, e, &applied));
+                return Err(failed(&base.path, e, &applied));
             }
-            applied.config = Some(base.target.clone());
+            applied.config = Some(base.path.clone());
             applied.backup = Some(backup);
         }
         _ => {}
@@ -384,7 +368,7 @@ struct Pending {
 
 /// 合并，写临时文件（权限和原文件相同）和备份。值都已经一样时返回 None。失败时什么也不留。
 fn prepare(
-    base: &Snapshot,
+    base: &Config,
     text: &str,
     config_dir: &Path,
     now: SystemTime,
@@ -394,13 +378,13 @@ fn prepare(
         reason,
         wrote: wrote_so_far.to_vec(),
     };
-    let (doc, _) = merged(&base.bytes, text).map_err(fail)?;
+    let (doc, _) = merged(&base.bytes, text).map_err(|e| fail(reason(e)))?;
     let doc = line_endings_like(&base.bytes, doc.to_string());
     if doc.as_bytes() == base.bytes {
         return Ok(None);
     }
-    let staged = write::stage(&base.target, doc.as_bytes()).map_err(|e| match e {
-        StageError::Read(e) => fail(format!("cannot read {}: {e}", load::shown(&base.target))),
+    let staged = write::stage(&base.path, doc.as_bytes()).map_err(|e| match e {
+        StageError::Read(e) => fail(format!("cannot read {}: {e}", load::shown(&base.path))),
         StageError::Write(path, e) => fail(format!("could not write {}: {e}", load::shown(&path))),
     })?;
     match backup(config_dir, &base.bytes, &staged.permissions, now) {
@@ -456,281 +440,20 @@ fn failed(path: &Path, err: io::Error, applied: &Applied) -> ApplyError {
     }
 }
 
-/// 原文件的换行全是 CRLF 时，新内容也用 CRLF（toml_edit 新加的行是 LF）。
-fn line_endings_like(base: &[u8], text: String) -> String {
-    let lf = base.iter().filter(|&&b| b == b'\n').count();
-    let crlf = base.windows(2).filter(|w| w == b"\r\n").count();
-    if lf > 0 && lf == crlf {
-        text.replace("\r\n", "\n").replace('\n', "\r\n")
-    } else {
-        text
-    }
+/// 读 `config.toml`（[`crate::edit::read`]），错误换成给用户看的说明。
+fn read_config(path: &Path) -> Result<Option<Config>, String> {
+    crate::edit::read(path).map_err(reason)
 }
 
-/// 读 `config.toml`：先跟随符号链接找到真正的文件，再读它。不存在时 Ok(None)；断掉的链接、
-/// 目录、读不了都是 Err。
-fn read_config(path: &Path) -> Result<Option<Snapshot>, String> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read config.toml: {e}")),
-        Ok(_) => {}
-    }
-    let target = fs::canonicalize(path).map_err(|e| format!("cannot read config.toml: {e}"))?;
-    let bytes = input::read_limited(&target).map_err(|e| match e {
-        ReadError::NotRegular => "config.toml is not a regular file".to_owned(),
-        ReadError::TooLarge => "config.toml is too large".to_owned(),
-        ReadError::Io(e) => format!("cannot read config.toml: {e}"),
-    })?;
-    Ok(Some(Snapshot { target, bytes }))
-}
-
-/// 把导入的配置片段合并进用户的 `config.toml`，返回合并后的文档和改动（按片段里的顺序）。
-///
-/// 先把值填进注释掉的位置（[`commented`]，Kelp 的模板就是全注释的），核对无误才用；剩下的
-/// 由 toml_edit 合并：已有的键改值，新键加在节末，新节加在文件末尾。
-fn merged(base: &[u8], imported: &str) -> Result<(DocumentMut, Vec<KeyChange>), String> {
-    let text = std::str::from_utf8(base).map_err(|_| "config.toml is not UTF-8 text".to_owned())?;
-    let original: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
-        let first = e.to_string();
-        let first = first.lines().next().unwrap_or("").trim().to_owned();
-        format!("config.toml has a syntax error ({first}); fix it before importing")
-    })?;
-    let imported: DocumentMut = imported
-        .parse()
-        .map_err(|e| format!("internal error: the imported settings do not parse: {e}"))?;
-    let mut leaves = Vec::new();
-    collect_leaves(imported.as_table(), "", &mut leaves);
-
-    let shown_values: Vec<String> = leaves.iter().map(|(_, _, item)| shown(item)).collect();
-    let wanted: Vec<commented::Leaf> = leaves
-        .iter()
-        .zip(&shown_values)
-        .map(|((section, key, _), value)| commented::Leaf {
-            section,
-            key,
-            value,
-        })
-        .collect();
-    let (filled, placed) =
-        commented::fill(text, &wanted, |section, key| has(&original, section, key));
-    let mut changes = Vec::new();
-    let mut doc = original;
-    if !placed.is_empty()
-        && let Some(checked) = checked_fill(text, &filled, placed.iter().map(|&i| &wanted[i]))
-    {
-        doc = checked;
-        for &i in &placed {
-            let (section, key, _) = &leaves[i];
-            changes.push(KeyChange {
-                key: dotted(section, key),
-                old: None,
-                new: shown_values[i].clone(),
-            });
+/// Import 页上的说明：语法错误时提示先改好再导入。
+fn reason(e: EditError) -> String {
+    match e {
+        EditError::Syntax(text) => {
+            let first = text.lines().next().unwrap_or("").trim();
+            format!("config.toml has a syntax error ({first}); fix it before importing")
         }
-    }
-    merge(doc.as_table_mut(), imported.as_table(), "", &mut changes);
-    after_trailing(&mut doc);
-    let order: Vec<String> = leaves.iter().map(|(s, k, _)| dotted(s, k)).collect();
-    changes.sort_by_key(|c| order.iter().position(|k| *k == c.key));
-    Ok((doc, changes))
-}
-
-/// 片段里的每个值：（表名，键，值），按片段里的顺序。行内表算一个值。
-fn collect_leaves(table: &dyn TableLike, section: &str, out: &mut Vec<(String, String, Item)>) {
-    for (key, item) in table.iter() {
-        if item.is_table() {
-            let inner = item.as_table_like().expect("a table");
-            collect_leaves(inner, &dotted(section, key), out);
-        } else {
-            out.push((section.to_owned(), key.to_owned(), item.clone()));
-        }
-    }
-}
-
-fn dotted(section: &str, key: &str) -> String {
-    if section.is_empty() {
-        key.to_owned()
-    } else {
-        format!("{section}.{key}")
-    }
-}
-
-/// 文档里有没有这个键（`key` 为 None 时：这个表）。
-fn has(doc: &DocumentMut, section: &str, key: Option<&str>) -> bool {
-    let mut table: &dyn TableLike = doc.as_table();
-    for part in section.split('.').filter(|p| !p.is_empty()) {
-        match table.get(part).and_then(Item::as_table_like) {
-            Some(inner) => table = inner,
-            None => return table.contains_key(part) && key.is_none(),
-        }
-    }
-    key.is_none_or(|key| table.contains_key(key))
-}
-
-/// 填好的文本要能解析，并且正好等于原文档加上这些值。按行判断表头可能被多行字符串、多行数组
-/// 骗到，这一步把那种情况挡掉。
-fn checked_fill<'a>(
-    original: &str,
-    filled: &str,
-    placed: impl Iterator<Item = &'a commented::Leaf<'a>>,
-) -> Option<DocumentMut> {
-    let doc: DocumentMut = filled.parse().ok()?;
-    let mut want: toml::Table = original.parse().ok()?;
-    for leaf in placed {
-        let mut table = &mut want;
-        for part in leaf.section.split('.').filter(|p| !p.is_empty()) {
-            table = table
-                .entry(part)
-                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-                .as_table_mut()?;
-        }
-        let mut value: toml::Table = format!("v = {}", leaf.value).parse().ok()?;
-        table.insert(leaf.key.to_owned(), value.remove("v")?);
-    }
-    let got: toml::Table = filled.parse().ok()?;
-    (got == want).then_some(doc)
-}
-
-/// 文档末尾的注释（toml_edit 记在 trailing 里，总是印在最后）挪到第一个新表的前面，新表就排在
-/// 文件的最末尾。Kelp 的模板最后是一段关于 `[colors.*]` 的说明，新加的 `[colors.terminal]` 应该
-/// 在它后面；全注释的模板里，没解开的节也都在 trailing 里。
-fn after_trailing(doc: &mut DocumentMut) {
-    let trailing = doc.trailing().as_str().unwrap_or("").to_owned();
-    if trailing.trim().is_empty() {
-        return;
-    }
-    let mut path = Vec::new();
-    if !first_new_table(doc.as_table(), &mut path) {
-        return;
-    }
-    let mut table = doc.as_table_mut();
-    for key in &path {
-        table = table[key.as_str()].as_table_mut().expect("found above");
-    }
-    let mut prefix = trailing;
-    if !prefix.ends_with('\n') {
-        prefix.push('\n');
-    }
-    prefix.push('\n');
-    table.decor_mut().set_prefix(prefix);
-    doc.set_trailing("");
-}
-
-/// 按输出的顺序找第一个新加的、会印出表头的表（新加的表没有位置），路径记在 `path`。
-fn first_new_table(table: &toml_edit::Table, path: &mut Vec<String>) -> bool {
-    for (key, item) in table.iter() {
-        let Some(inner) = item.as_table() else {
-            continue;
-        };
-        path.push(key.to_owned());
-        if (inner.position().is_none() && !inner.is_implicit()) || first_new_table(inner, path) {
-            return true;
-        }
-        path.pop();
-    }
-    false
-}
-
-/// 把 `src` 的键并进 `dst`：两边都是表的递归进去，其余的按值替换。替换已有的值时保留它的
-/// 前后空白和行尾注释。值相同的不算改动。
-fn merge(dst: &mut dyn TableLike, src: &dyn TableLike, prefix: &str, changes: &mut Vec<KeyChange>) {
-    for (key, item) in src.iter() {
-        let full = if prefix.is_empty() {
-            key.to_owned()
-        } else {
-            format!("{prefix}.{key}")
-        };
-        match dst.get_mut(key) {
-            Some(existing) if existing.is_table_like() && item.is_table_like() => {
-                let existing = existing.as_table_like_mut().expect("checked");
-                merge(
-                    existing,
-                    item.as_table_like().expect("checked"),
-                    &full,
-                    changes,
-                );
-            }
-            Some(existing) => {
-                let old = shown(existing);
-                if same(existing, item) {
-                    continue;
-                }
-                let mut new = item.clone();
-                if let (Some(old_value), Some(new_value)) =
-                    (existing.as_value(), new.as_value_mut())
-                {
-                    *new_value.decor_mut() = old_value.decor().clone();
-                }
-                *existing = new;
-                changes.push(KeyChange {
-                    key: full,
-                    old: Some(old),
-                    new: shown(item),
-                });
-            }
-            None => {
-                added(item, &full, changes);
-                let mut new = item.clone();
-                fresh(&mut new);
-                dst.insert(key, new);
-            }
-        }
-    }
-}
-
-/// 新加的键：表里的每个值各记一条。
-fn added(item: &Item, key: &str, changes: &mut Vec<KeyChange>) {
-    match item.as_table_like() {
-        Some(table) if !item.is_inline_table() => {
-            for (k, v) in table.iter() {
-                added(v, &format!("{key}.{k}"), changes);
-            }
-        }
-        _ => changes.push(KeyChange {
-            key: key.to_owned(),
-            old: None,
-            new: shown(item),
-        }),
-    }
-}
-
-/// 从另一个文档拿来的表带着它在那个文档里的位置和表头前的内容（片段开头的注释挂在第一个表上）。
-/// 位置清掉，让它排在用户文档里前一个表的后面；表头前只留一个空行。
-fn fresh(item: &mut Item) {
-    if let Some(table) = item.as_table_mut() {
-        table.set_position(None);
-        table.decor_mut().set_prefix("\n");
-        for (_, child) in table.iter_mut() {
-            fresh(child);
-        }
-    }
-}
-
-/// 值的 TOML 写法，不带前后空白和注释。
-fn shown(item: &Item) -> String {
-    match item.as_value() {
-        Some(v) => bare(v),
-        None => item.to_string().trim().to_owned(),
-    }
-}
-
-fn bare(v: &Value) -> String {
-    let mut v = v.clone();
-    v.decor_mut().clear();
-    v.to_string()
-}
-
-/// 两个值是不是一样：按 TOML 的值比，写法不同（空格、引号）不算。
-fn same(a: &Item, b: &Item) -> bool {
-    let parse = |item: &Item| {
-        format!("v = {}", shown(item))
-            .parse::<toml::Table>()
-            .ok()
-            .and_then(|mut t| t.remove("v"))
-    };
-    match (parse(a), parse(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
+        EditError::Snippet(e) => format!("internal error: the imported settings do not parse: {e}"),
+        e => e.to_string(),
     }
 }
 
@@ -1462,9 +1185,11 @@ padding = 4 # tight
         let ConfigPlan::Blocked { reason, .. } = &p.config else {
             panic!("{:?}", p.config);
         };
-        assert!(
-            reason.starts_with("config.toml has a syntax error"),
-            "{reason}"
+        // 文案由 session 自己拼（edit 的 Display 不带 "before importing"）。
+        assert_eq!(
+            reason,
+            "config.toml has a syntax error (TOML parse error at line 1, column 6); \
+             fix it before importing"
         );
         assert!(!p.has_changes());
         assert!(matches!(
