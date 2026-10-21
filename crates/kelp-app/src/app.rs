@@ -1675,10 +1675,11 @@ impl App {
             self.redraw();
             return;
         }
+        // 修饰键用 winit 原样给的，不用 `keymap::from_winit` 去掉右 Option 之后的。
         let dispatch = commands::dispatch(
             Platform::current(),
-            &event.logical_key,
-            self.modifiers.state(),
+            &keymap::key(&event.logical_key),
+            keymap::modifiers(self.modifiers.state()),
             event.repeat,
             self,
         );
