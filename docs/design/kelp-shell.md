@@ -428,6 +428,8 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 跑 `seq 100`，再按 Ctrl+L：往上翻还能看到 1–100；
    - 用 oh-my-zsh 的话：标题是 oh-my-zsh 设的那种（`user@host: ~`），不是 Kelp 的 `~`；
    - 用 powerlevel10k 的话：启动时没有 instant prompt 的警告；开 transient prompt 时回车几次，再 Ctrl+L，看上一个提示符有没有错位；
+   - `kelp` 命令在 PATH 里：`which kelp` 指向 `$KELP_BIN_DIR/kelp`，`echo $PATH | tr : '\n' | grep -c kelp` 是 1；用 oh-my-zsh、powerlevel10k（开着 instant prompt）时各看一遍；
+   - 用 direnv 的话：`cd` 进一个有 `.envrc` 的目录再 `cd` 出来，`which kelp` 仍然找得到；
    - 配置里写 `[shell]` / `integration = false` 保存，新开的 tab 标题回到 Shell，已经开着的 tab 不变。
 
 ## 8. 主题系统
