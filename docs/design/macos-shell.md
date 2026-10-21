@@ -531,6 +531,7 @@ Swift 调进 Rust 的其他入口：
 
 - `kelp_command(app, win, id)`：菜单项和右键菜单项被选中时调。
 - `kelp_command_enabled(app, win, id)`：`validateMenuItem` 时调。
+- `kelp_command_title(app, win, id) -> kelp_string_s`：也在 `validateMenuItem` 里调，和 `kelp_command_enabled` 并列。返回随状态变的标题（Hide/Show Sidebar、Enter/Exit Full Screen），空串表示用 spec 里的标题；和现在的不同时 Swift 才 `setTitle:`。Rust 侧是 `commands::menu_item_title`（`kelp-shell.md` §10.2）。
 - `kelp_app_menu_spec(app) -> kelp_string_s`：菜单的 JSON，第 3 阶段用。
 - `kelp_dialog_result`。
 - `kelp_app_should_terminate(app) -> NOW | CANCEL | LATER`。

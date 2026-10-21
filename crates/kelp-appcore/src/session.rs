@@ -348,6 +348,15 @@ impl CommandState for Session {
     fn tabs_on_side(&self) -> bool {
         self.config.window.tab_position != TabPlacement::Top
     }
+
+    fn sidebar_shown(&self) -> bool {
+        !self.sidebar.collapsed
+    }
+
+    /// 按前端最近推来的标题栏几何（[`Session::set_titlebar`]）。
+    fn is_full_screen(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| w.titlebar.fullscreen)
+    }
 }
 
 impl Session {
@@ -5551,8 +5560,10 @@ mod tests {
 
         let mut app = session(TabPlacement::Left);
         app.state_path = Some(path.clone());
+        assert!(app.sidebar_shown());
         app.perform(Action::ToggleSidebar);
         assert_eq!(app.sidebar, SidebarState::new(300.0, true));
+        assert!(!app.sidebar_shown());
         assert_eq!(
             state_file::load(&path),
             state_file::State::new(SidebarState::new(300.0, true), 300.0)
@@ -5567,6 +5578,26 @@ mod tests {
         top.perform(Action::ToggleSidebar);
         assert_eq!(top.sidebar, SidebarState::new(300.0, false));
         assert!(!top_path.exists());
+    }
+
+    /// 菜单的 Enter/Exit Full Screen 照前端推来的标题栏几何回答；没有窗口时不算全屏。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn full_screen_follows_the_pushed_titlebar() {
+        let clip = clipboard();
+        let app = session(&clip, Arc::new(NoWake));
+        assert!(!app.is_full_screen());
+        let mut h = offscreen(app);
+        for fullscreen in [true, false] {
+            h.app.set_titlebar(
+                WIN,
+                TitlebarMetrics {
+                    fullscreen,
+                    ..TitlebarMetrics::default()
+                },
+            );
+            assert_eq!(h.app.is_full_screen(), fullscreen);
+        }
     }
 
     /// 左键在 `at`（逻辑 pt，测试窗口的 scale 是 1）按下再松开。

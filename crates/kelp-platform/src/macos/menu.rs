@@ -3,7 +3,8 @@
 //! 菜单项的 target 是一个自定义的 `KelpMenuTarget` 对象，命令编号放在 item 的 tag 里。
 //! NSMenuItem 对 target 是弱引用，所以 [`MenuBar`] 要一直持有它。
 //!
-//! 菜单项是否可用由 target 的 `validateMenuItem:` 问 app。注意：变灰的菜单项照样会吃掉
+//! 菜单项是否可用由 target 的 `validateMenuItem:` 问 app，随状态变的标题（Hide/Show Sidebar）
+//! 也在那里问、在那里换。注意：变灰的菜单项照样会吃掉
 //! 它的 key equivalent（按键不会再到视图的 keyDown，`tests/macos_menu.rs` 有回归测试），
 //! 所以"不可用时把按键交给终端"的命令不能装 key equivalent（`docs/design/kelp-shell.md` §10.3）。
 //!
@@ -23,6 +24,7 @@ use crate::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole};
 pub(super) struct TargetIvars {
     on_command: Box<dyn Fn(CommandId, bool)>,
     is_enabled: Box<dyn Fn(CommandId) -> bool>,
+    title: Box<dyn Fn(CommandId) -> Option<&'static str>>,
 }
 
 define_class!(
@@ -51,10 +53,19 @@ define_class!(
         }
 
         /// AppKit 打开菜单、匹配 key equivalent 之前都会问；只问 target 是自己的那些项。
+        /// 标题随状态变的项在这里换标题，菜单打开时显示的总是当前的。
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            text_editing_action(self.mtm(), item).is_some()
-                || (self.ivars().is_enabled)(item.tag() as CommandId)
+            // 宏把方法体的值转成 BOOL，提前 return 的 bool 转不了，所以写成一个表达式。
+            text_editing_action(self.mtm(), item).is_some() || {
+                let id = item.tag() as CommandId;
+                if let Some(title) = (self.ivars().title)(id)
+                    && item.title().to_string() != title
+                {
+                    item.setTitle(&NSString::from_str(title));
+                }
+                (self.ivars().is_enabled)(id)
+            }
         }
     }
 );
@@ -64,10 +75,12 @@ impl MenuTarget {
         mtm: MainThreadMarker,
         on_command: Box<dyn Fn(CommandId, bool)>,
         is_enabled: Box<dyn Fn(CommandId) -> bool>,
+        title: Box<dyn Fn(CommandId) -> Option<&'static str>>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TargetIvars {
             on_command,
             is_enabled,
+            title,
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -88,15 +101,24 @@ impl MenuBar {
     /// `is_enabled` 回答某个命令现在可不可用，不可用的项变灰。AppKit 在主线程上同步调用它，
     /// 要快，不能阻塞。
     ///
+    /// `title` 回答随状态变的标题（比如 Hide/Show Sidebar），`None` 就用 spec 里的标题。和
+    /// `is_enabled` 一样在 `validateMenuItem:` 里同步调用。
+    ///
     /// 要在 NSApplication 完成启动之后调用（winit 里就是 `resumed`），并且事件循环要关掉
     /// winit 自带的默认菜单（`with_default_menu(false)`），否则会被它覆盖。
     pub fn install(
         spec: &MenuBarSpec,
         on_command: impl Fn(CommandId, bool) + 'static,
         is_enabled: impl Fn(CommandId) -> bool + 'static,
+        title: impl Fn(CommandId) -> Option<&'static str> + 'static,
     ) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
-        let target = MenuTarget::new(mtm, Box::new(on_command), Box::new(is_enabled));
+        let target = MenuTarget::new(
+            mtm,
+            Box::new(on_command),
+            Box::new(is_enabled),
+            Box::new(title),
+        );
         let app = NSApplication::sharedApplication(mtm);
 
         let menubar = NSMenu::new(mtm);

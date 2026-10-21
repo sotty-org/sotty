@@ -187,6 +187,8 @@ pub struct App {
 struct MenuState {
     tab_count: Cell<usize>,
     tabs_on_side: Cell<bool>,
+    sidebar_shown: Cell<bool>,
+    full_screen: Cell<bool>,
     active_core: RefCell<Option<SharedCore>>,
 }
 
@@ -198,6 +200,14 @@ impl CommandState for MenuState {
 
     fn tabs_on_side(&self) -> bool {
         self.tabs_on_side.get()
+    }
+
+    fn sidebar_shown(&self) -> bool {
+        self.sidebar_shown.get()
+    }
+
+    fn is_full_screen(&self) -> bool {
+        self.full_screen.get()
     }
 
     fn has_selection(&self) -> bool {
@@ -352,6 +362,12 @@ impl App {
         self.menu_state
             .tabs_on_side
             .set(CommandState::tabs_on_side(&*self.session));
+        self.menu_state
+            .sidebar_shown
+            .set(CommandState::sidebar_shown(&*self.session));
+        self.menu_state
+            .full_screen
+            .set(CommandState::is_full_screen(&*self.session));
         if let Ok(mut core) = self.menu_state.active_core.try_borrow_mut() {
             *core = self.session.active_core();
         }
@@ -617,10 +633,14 @@ impl App {
                     }
                     main_tx.send(MainMsg::Command(id, repeat));
                 },
-                move |id| {
-                    let elsewhere = view.is_some_and(kelp_platform::key_window_is_elsewhere);
-                    commands::menu_item_enabled(id, &*state, elsewhere)
+                {
+                    let state = state.clone();
+                    move |id| {
+                        let elsewhere = view.is_some_and(kelp_platform::key_window_is_elsewhere);
+                        commands::menu_item_enabled(id, &*state, elsewhere)
+                    }
                 },
+                move |id| commands::menu_item_title(id, &*state),
             );
             self.sync_menu_state();
         }
