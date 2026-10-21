@@ -23,6 +23,8 @@ objc2-foundation = "0.3.2"
 arboard = "3.7.0"
 
 [dev-dependencies]
+# 测试里接住 ObjC 异常（tests/macos_menu.rs）。
+objc2 = { version = "0.6.5", features = ["exception"] }
 tempfile = "3.23.0"
 winit = "0.30.13"
 

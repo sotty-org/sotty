@@ -89,17 +89,14 @@ define_class!(
     impl MainMenu {
         /// NSApp 把带 Command 的按键交给主菜单时调用。只差 Shift 的项先去掉 key equivalent，
         /// super 匹配完再装回去，所以它们既不会触发，也不会抢在严格匹配的项前面。
+        ///
+        /// 菜单回调在 super 里面同步执行，所以回调里不能同步开模态（`runModal` 之类）：模态期间
+        /// 藏起来的 key equivalent 一直装不回去。Kelp 的对话框都是不阻塞的 sheet。
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-            let hidden = hide_shift_only_mismatches(self, event);
+            let _restore = hide_shift_only_mismatches(self, event);
             // SAFETY: 调 NSMenu 自己的实现，参数原样传过去。
             let handled: bool = unsafe { msg_send![super(self), performKeyEquivalent: event] };
-            // 藏起来的项的 key 都等于事件的字符；修饰键没动过。
-            if let Some(key) = event.charactersIgnoringModifiers() {
-                for item in &hidden {
-                    item.setKeyEquivalent(&key);
-                }
-            }
             handled
         }
     }
@@ -112,10 +109,23 @@ impl MainMenu {
     }
 }
 
-/// 把各个菜单里和 `event` 只差 Shift 的项的 key equivalent 清掉，返回这些项。子菜单里的子菜单
-/// （Services）不是 Kelp 建的，不动。
-fn hide_shift_only_mismatches(menubar: &NSMenu, event: &NSEvent) -> Vec<Retained<NSMenuItem>> {
-    let mut hidden = Vec::new();
+/// 暂时清掉的 key equivalent，drop 时原样装回。super 里抛了 ObjC 异常时也会装回：方法是
+/// `extern "C-unwind"`，异常穿过这一帧时照样 drop；AppKit 记下异常接着跑，快捷键不会一直丢着。
+/// 修饰键没动过，只装回 key。
+struct HiddenKeys(Vec<(Retained<NSMenuItem>, Retained<NSString>)>);
+
+impl Drop for HiddenKeys {
+    fn drop(&mut self) {
+        for (item, key) in &self.0 {
+            item.setKeyEquivalent(key);
+        }
+    }
+}
+
+/// 把各个菜单里和 `event` 只差 Shift 的项的 key equivalent 清掉。子菜单里的子菜单（Services）
+/// 不是 Kelp 建的，不动。
+fn hide_shift_only_mismatches(menubar: &NSMenu, event: &NSEvent) -> HiddenKeys {
+    let mut hidden = HiddenKeys(Vec::new());
     // 菜单里装的项都带 Command（见 `entry_item`），不带 Command 的按键（平时打字）不用看。
     let flags = event.modifierFlags();
     if event.r#type() != NSEventType::KeyDown || !flags.contains(NSEventModifierFlags::Command) {
@@ -127,16 +137,17 @@ fn hide_shift_only_mismatches(menubar: &NSMenu, event: &NSEvent) -> Vec<Retained
     let key = key.to_string();
     for menu in menubar.itemArray().iter().filter_map(|top| top.submenu()) {
         for item in menu.itemArray().iter() {
+            let item_key = item.keyEquivalent();
             if !item.hasSubmenu()
                 && shift_only_mismatch(
-                    &item.keyEquivalent().to_string(),
+                    &item_key.to_string(),
                     item.keyEquivalentModifierMask(),
                     &key,
                     flags,
                 )
             {
                 item.setKeyEquivalent(&NSString::from_str(""));
-                hidden.push(item);
+                hidden.0.push((item, item_key));
             }
         }
     }
