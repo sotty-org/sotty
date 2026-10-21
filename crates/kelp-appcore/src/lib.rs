@@ -43,3 +43,4 @@ pub mod tabs;
 pub mod test_util;
 pub mod themes;
 pub mod view_text;
+pub mod window;

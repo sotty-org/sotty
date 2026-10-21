@@ -19,6 +19,7 @@ use kelp_appcore::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
 use kelp_appcore::host::{CursorShape, Effect, EffectQueue, Host};
 use kelp_appcore::input::{HeldKeys, KeyInput, closes_exited_tab};
 use kelp_appcore::main_queue::{MainQueue, MainSender, Waker};
+use kelp_appcore::window::TitlebarMetrics;
 use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, KeyState, TermEvent, ViewportScroll};
 use kelp_term::io::PtyListener;
 use log::{debug, error, info, warn};
@@ -238,6 +239,8 @@ struct WindowState {
     scroll_ui: UiList,
     /// GPU 设备丢了：提示过一次，之后不再画帧。
     gpu: crate::gpu_loss::GpuLoss,
+    /// 前端推送的标题栏几何（[`App::set_titlebar`]）。
+    titlebar: TitlebarMetrics,
     /// 窗口上的 sheet 排队（appcore `dialog`），和正在显示的那个确认框（用来从程序这边收起）。
     #[cfg(target_os = "macos")]
     sheets: Sheets,
@@ -384,6 +387,12 @@ pub struct App {
     tabs: TabList,
     panes: HashMap<TabId, Pane>,
     modifiers: Modifiers,
+    /// 按着的修饰键（前端推送，[`App::set_modifiers`]），鼠标和滚轮用。
+    mods: kelp_core::Modifiers,
+    /// 系统的明暗（前端推送，[`App::set_system_appearance`]），主题跟随系统时用。
+    system_appearance: Appearance,
+    /// app 在前台（前端推送，[`App::set_app_active`]），Dock 图标跳不跳看它。
+    app_active: bool,
     /// 按下已经交给内核、还没松开的键，以及收到按下的 tab。
     held_keys: HeldKeys,
     /// 鼠标指针在窗口里的物理像素位置，离开窗口时为 None。
@@ -510,6 +519,9 @@ impl App {
             tabs: TabList::default(),
             panes: HashMap::new(),
             modifiers: Modifiers::default(),
+            mods: kelp_core::Modifiers::empty(),
+            system_appearance: Appearance::Dark,
+            app_active: true,
             held_keys: HeldKeys::default(),
             pointer: None,
             pressed_close: None,
@@ -616,7 +628,7 @@ impl App {
         }
 
         // 窗口还隐藏着，先选好主题再交给渲染器，第一帧就是对的颜色（kelp-shell.md §8.4）。
-        let resolved = self.select_theme(&window);
+        let resolved = self.select_theme();
         self.theme_problems = resolved.problems;
         let mut render = render_config(&self.config);
         render.theme = resolved.theme;
@@ -635,12 +647,18 @@ impl App {
             }),
         )?;
         set_window_background(&window, renderer.theme());
+        // 选主题时排了窗口外观（Effect::SetAppearance），要在显示之前生效，self.window 还没设，
+        // 这里直接设。
+        if !matches!(self.config.theme, ThemeSpec::System { .. }) {
+            window.set_theme(Some(to_winit(renderer.theme().appearance())));
+        }
         // 先显示再读标题栏几何：显示前读到的可能还是旧的（之后有变化由
         // `relayout_if_changed` 兜底）。
         // keylat 量按键延迟时窗口不显示，免得抢焦点（src/keylat.rs）。
         #[cfg(not(all(feature = "keylat", target_os = "macos")))]
         window.set_visible(true);
-        let chrome_input = chrome_input(&window, &renderer, &self.config.window);
+        let titlebar = titlebar_of(&window);
+        let chrome_input = chrome_input(&titlebar, scale, &renderer, &self.config.window);
         let chrome = chrome::layout(&chrome_input);
         let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
@@ -658,6 +676,7 @@ impl App {
             grid: GridState::new(grid),
             chrome,
             chrome_input,
+            titlebar,
             resized_at: Instant::now(),
             scale,
             focused: true,
@@ -1055,25 +1074,22 @@ impl App {
             .collect()
     }
 
-    /// 按配置选主题（kelp-shell.md §8.4）。跟随系统时先把窗口的外观交还给系统，再读当前的
-    /// 明暗；固定一个主题时让窗口（红绿灯、原生控件）跟着主题的明暗走。winit 设了显式的外观
-    /// 之后不再发 `ThemeChanged`，正好只在跟随系统时收到它。
-    fn select_theme(&self, window: &Window) -> themes::Resolved {
+    /// 按配置选主题（kelp-shell.md §8.4）。跟随系统时用前端推送的系统明暗
+    /// （[`App::set_system_appearance`]），窗口外观交还给系统；固定一个主题时让窗口（红绿灯、
+    /// 原生控件）跟着主题的明暗走。
+    fn select_theme(&mut self) -> themes::Resolved {
         let user_dir = config::default_path().and_then(|p| p.parent().map(|d| d.join("themes")));
         let follow = matches!(self.config.theme, ThemeSpec::System { .. });
-        if follow {
-            window.set_theme(None);
-        }
         let resolved = themes::resolve(
             &self.config.theme,
-            to_appearance(window.theme()),
+            self.system_appearance,
             &self.config.colors,
             user_dir.as_deref(),
             kelp_render::theme::builtin_themes(),
         );
-        if !follow {
-            window.set_theme(Some(to_winit(resolved.theme.appearance())));
-        }
+        self.effects.push(Effect::SetAppearance(
+            (!follow).then(|| resolved.theme.appearance()),
+        ));
         resolved
     }
 
@@ -1102,8 +1118,10 @@ impl App {
         if !matches!(self.config.theme, ThemeSpec::System { .. }) {
             return;
         }
-        let Some(w) = &self.window else { return };
-        let resolved = self.select_theme(&w.window);
+        if self.window.is_none() {
+            return;
+        }
+        let resolved = self.select_theme();
         for problem in &resolved.problems {
             warn!("theme: {}", crate::sanitize::clean(problem, 300));
         }
@@ -1119,6 +1137,30 @@ impl App {
         let previous = std::mem::replace(&mut self.theme_problems, resolved.problems);
         self.notices.replace_theme(&previous, &self.theme_problems);
         self.apply_theme(resolved.theme);
+    }
+
+    /// 修饰键变了。
+    fn set_modifiers(&mut self, mods: kelp_core::Modifiers) {
+        self.mods = mods;
+    }
+
+    /// 系统的明暗。变了而且主题跟随系统时换主题。
+    fn set_system_appearance(&mut self, appearance: Appearance) {
+        if appearance != self.system_appearance {
+            self.system_appearance = appearance;
+            self.follow_system_appearance();
+        }
+    }
+
+    /// 标题栏几何。只记下来：窗口尺寸、scale 变化时的重排和每轮的 `relayout_if_changed` 用它。
+    fn set_titlebar(&mut self, metrics: TitlebarMetrics) {
+        if let Some(w) = &mut self.window {
+            w.titlebar = metrics;
+        }
+    }
+
+    fn set_app_active(&mut self, active: bool) {
+        self.app_active = active;
     }
 
     /// 取消某个 tab 上正在进行的组字：清掉渲染端的预编辑，让系统输入法丢掉 marked text
@@ -1484,8 +1526,8 @@ impl App {
         }
         // 主题每次都重新选：配置里的名字没变，主题文件的内容也可能变了。没变时 apply_theme
         // 什么也不做。
-        if let Some(w) = &self.window {
-            let resolved = self.select_theme(&w.window);
+        if self.window.is_some() {
+            let resolved = self.select_theme();
             self.theme_problems = resolved.problems;
             self.apply_theme(resolved.theme);
         }
@@ -1601,10 +1643,7 @@ impl App {
             self.effects.push(Effect::DockBadge(label.clone()));
             self.dock_badge = label;
         }
-        if self
-            .attention
-            .update(&views, kelp_platform::app_is_active())
-        {
+        if self.attention.update(&views, self.app_active) {
             self.effects.push(Effect::RequestAttention);
         }
     }
@@ -2157,7 +2196,7 @@ impl App {
     /// 窗口尺寸、全屏状态或 scale 变了：重读标题栏几何，重算各区域，tab 栏要重建。
     fn relayout(&mut self) {
         if let Some(w) = &mut self.window {
-            w.chrome_input = chrome_input(&w.window, &w.renderer, &self.config.window);
+            w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, &self.config.window);
             w.chrome = chrome::layout(&w.chrome_input);
             w.resized_at = Instant::now();
             w.tab_bar = None;
@@ -2170,7 +2209,7 @@ impl App {
         let Some(w) = &mut self.window else { return };
         let input = chrome::settled_input(
             &w.chrome_input,
-            chrome_input(&w.window, &w.renderer, &self.config.window),
+            chrome_input(&w.titlebar, w.scale, &w.renderer, &self.config.window),
             w.resized_at.elapsed(),
         );
         w.chrome_input = input;
@@ -2178,8 +2217,8 @@ impl App {
         let min_size = min_window_size(w);
         if min_size != w.min_size {
             w.min_size = min_size;
-            w.window
-                .set_min_inner_size(Some(LogicalSize::new(min_size.0, min_size.1)));
+            self.effects
+                .push(Effect::SetMinSize(min_size.0, min_size.1));
         }
         let chrome = chrome::layout(&input);
         if chrome == w.chrome {
@@ -2222,7 +2261,7 @@ impl App {
                 grid_center_px(origin, (m.cell_w, m.cell_h), w.grid.current())
             }
         };
-        let shift = self.modifiers.state().shift_key();
+        let shift = self.mods.contains(kelp_core::Modifiers::SHIFT);
         let m = w.renderer.cell_metrics();
         let lines = crate::mouse::wheel_lines(
             crate::mouse::vertical(delta, shift),
@@ -2231,7 +2270,7 @@ impl App {
         );
         let origin = grid_origin_px(w.chrome.grid, w.scale);
         let (point, pixel) = cell_clamped(pos, origin, (m.cell_w, m.cell_h), w.grid.current());
-        let mods = keymap::modifiers(self.modifiers.state());
+        let mods = self.mods;
         if self
             .active_pane()
             .is_some_and(|pane| pane.wheel(lines, point, pixel, mods))
@@ -2328,7 +2367,7 @@ impl App {
         }
         if self.in_chrome(pos) {
             // macOS 的惯例：Ctrl+点击等于右键。
-            if self.modifiers.state().control_key() && self.chrome_context_menu(pos) {
+            if self.mods.contains(kelp_core::Modifiers::CTRL) && self.chrome_context_menu(pos) {
                 self.tab_presses.interrupt();
                 return;
             }
@@ -2365,12 +2404,11 @@ impl App {
             }
             return;
         }
-        let mods = self.modifiers.state();
-        let wanted = if cfg!(target_os = "macos") {
-            mods.super_key()
+        let wanted = self.mods.contains(if cfg!(target_os = "macos") {
+            kelp_core::Modifiers::SUPER
         } else {
-            mods.control_key()
-        };
+            kelp_core::Modifiers::CTRL
+        });
         if !wanted {
             self.grid_press(kelp_core::MouseButton::Left);
             return;
@@ -2415,7 +2453,7 @@ impl App {
         };
         let modes = pane.core().lock().modes();
         let has_selection = pane.has_selection();
-        let mods = keymap::modifiers(self.modifiers.state());
+        let mods = self.mods;
         // 右键（Ctrl+左键）不进 Pointer：不清选区，菜单里的 Copy 才有东西可复制。
         if crate::mouse::context_click(button, &modes, mods) == Some(crate::mouse::RightClick::Menu)
             && self.grid_context_menu(pos, has_selection)
@@ -2567,7 +2605,7 @@ impl App {
         let Some((point, pixel)) = self.last_mouse_cell() else {
             return;
         };
-        let mods = keymap::modifiers(self.modifiers.state());
+        let mods = self.mods;
         if let Some(pane) = tab.and_then(|id| self.panes.get(&id)) {
             pane.apply_mouse(&outs, point, pixel, mods);
         }
@@ -2642,7 +2680,7 @@ impl App {
         if outs.is_empty() {
             return;
         }
-        let mods = keymap::modifiers(self.modifiers.state());
+        let mods = self.mods;
         if self
             .active_pane()
             .is_some_and(|pane| pane.apply_mouse(outs, point, pixel, mods))
@@ -3053,24 +3091,6 @@ impl App {
                 self.redraw();
             }
             UserEvent::Command(id, repeat) => {
-                // 设置窗口这类别的窗口在前面时，作用在终端上的命令不执行，⌘W 关的是它。
-                #[cfg(target_os = "macos")]
-                if let Some(action) = commands::action(id)
-                    && self
-                        .ns_view()
-                        .is_some_and(kelp_platform::key_window_is_elsewhere)
-                {
-                    match commands::elsewhere(action) {
-                        commands::Elsewhere::Run => {}
-                        commands::Elsewhere::CloseKeyWindow => {
-                            if commands::runs_on(action, repeat) {
-                                kelp_platform::close_key_window();
-                            }
-                            return;
-                        }
-                        commands::Elsewhere::Ignore => return,
-                    }
-                }
                 // 菜单的快捷键在自动重复时也会触发，和键盘路径用同一条规则过滤。菜单项变灰
                 // 时 AppKit 不会回调，这里再按 App 自己的状态查一次：菜单的快照可能晚一轮。
                 if let Dispatch::Run(action) = commands::dispatch_menu(id, repeat, self) {
@@ -3180,6 +3200,14 @@ impl App {
         }
     }
 
+    /// 把窗口现在的标题栏几何推给逻辑（[`App::set_titlebar`]）。
+    fn push_titlebar(&mut self) {
+        if let Some(w) = &self.window {
+            let metrics = titlebar_of(&w.window);
+            self.set_titlebar(metrics);
+        }
+    }
+
     fn apply(&mut self, event_loop: &ActiveEventLoop, effect: Effect) {
         let Some(w) = &mut self.window else {
             match effect {
@@ -3208,6 +3236,10 @@ impl App {
                 };
                 w.window.set_fullscreen(next);
             }
+            Effect::SetMinSize(width, height) => w
+                .window
+                .set_min_inner_size(Some(LogicalSize::new(width, height))),
+            Effect::SetAppearance(appearance) => w.window.set_theme(appearance.map(to_winit)),
             Effect::SetBackground(rgb) => {
                 #[cfg(target_os = "macos")]
                 if let Some(view) = ns_view {
@@ -3330,6 +3362,9 @@ impl App {
         event_loop.set_control_flow(ControlFlow::Wait);
         #[cfg(target_os = "macos")]
         kelp_platform::disable_automatic_window_tabbing();
+        if let Some(theme) = event_loop.system_theme() {
+            self.system_appearance = to_appearance(Some(theme));
+        }
         if let Err(err) = self.create_window(event_loop) {
             log::error!("failed to create window: {err:#}");
             self.effects.push(Effect::Quit);
@@ -3343,6 +3378,22 @@ impl App {
             self.menu_bar = kelp_platform::MenuBar::install(
                 &commands::menu_bar(),
                 move |id, repeat| {
+                    // 设置窗口这类别的窗口在前面时，作用在终端上的命令不执行，⌘W 关的是它。
+                    // 在菜单的回调里当场判断（前端的事），交给逻辑的只有要执行的命令。
+                    if let Some(action) = commands::action(id)
+                        && view.is_some_and(kelp_platform::key_window_is_elsewhere)
+                    {
+                        match commands::elsewhere(action) {
+                            commands::Elsewhere::Run => {}
+                            commands::Elsewhere::CloseKeyWindow => {
+                                if commands::runs_on(action, repeat) {
+                                    kelp_platform::close_key_window();
+                                }
+                                return;
+                            }
+                            commands::Elsewhere::Ignore => return,
+                        }
+                    }
                     main_tx.send(UserEvent::Command(id, repeat));
                 },
                 move |id| {
@@ -3417,7 +3468,10 @@ impl App {
                     self.mark_active_seen();
                 }
             }
-            WindowEvent::ThemeChanged(_) => self.follow_system_appearance(),
+            // 只在跟随系统时收到（设了显式外观的窗口 winit 不发），这时窗口的明暗就是系统的。
+            WindowEvent::ThemeChanged(theme) => {
+                self.set_system_appearance(to_appearance(Some(theme)));
+            }
             WindowEvent::Occluded(occluded) => {
                 if let Some(w) = &mut self.window {
                     w.occluded = occluded;
@@ -3429,7 +3483,10 @@ impl App {
                     self.redraw();
                 }
             }
-            WindowEvent::ModifiersChanged(mods) => self.modifiers = mods,
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods;
+                self.set_modifiers(keymap::modifiers(mods.state()));
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -3489,6 +3546,7 @@ impl App {
                 if let Some(w) = &mut self.window {
                     w.renderer.resize((size.width, size.height));
                 }
+                self.push_titlebar();
                 self.relayout();
                 if let Some(w) = &mut self.window {
                     let grid = w.renderer.grid_size_for(w.chrome.grid);
@@ -3522,6 +3580,7 @@ impl App {
                         if let Some(w) = &mut self.window {
                             w.scale = scale_factor;
                         }
+                        self.push_titlebar();
                         self.relayout();
                         if let Some(w) = &self.window {
                             let grid = w.renderer.grid_size_for(w.chrome.grid);
@@ -3575,6 +3634,14 @@ impl ApplicationHandler<()> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // 前端每轮推一次：标题栏几何可能在没有 Resized 的时候变（进出全屏的动画结束、窗口
+        // 刚显示出来）；系统明暗在窗口设了显式外观时没有 ThemeChanged，换回跟随系统时要用。
+        self.push_titlebar();
+        if let Some(theme) = event_loop.system_theme() {
+            self.set_system_appearance(to_appearance(Some(theme)));
+        }
+        #[cfg(target_os = "macos")]
+        self.set_app_active(kelp_platform::app_is_active());
         // agent 的定时事情（融合窗口结束、补探测）不受窗口遮挡影响，单独排。
         let now = Instant::now();
         if self.agent_wake_at.is_some_and(|t| t <= now) {
@@ -4313,46 +4380,49 @@ impl GridState {
 
 /// 读标题栏几何，拼出 [`chrome::layout`] 的输入。网格的最小宽度按现在的格子宽度算，
 /// 换字体、字号之后 `relayout_if_changed` 会跟着重排。
-fn chrome_input(window: &Window, renderer: &Renderer, config: &WindowConfig) -> ChromeInput {
-    let (titlebar_height, buttons, fullscreen) = titlebar(window);
+fn chrome_input(
+    titlebar: &TitlebarMetrics,
+    scale: f64,
+    renderer: &Renderer,
+    config: &WindowConfig,
+) -> ChromeInput {
+    let buttons = titlebar
+        .buttons
+        .map(|b| Rect::new(b.x as f32, b.y as f32, b.w as f32, b.h as f32));
     let window_rect = renderer.window_rect();
-    let scale = window.scale_factor() as f32;
-    let cell_w = f32::from(renderer.cell_metrics().cell_w) / scale;
+    let cell_w = f32::from(renderer.cell_metrics().cell_w) / scale as f32;
     let padding = RenderConfig::default().padding;
     ChromeInput {
         width: window_rect.w,
         height: window_rect.h,
         placement: config.tab_position,
-        titlebar_height,
-        fullscreen,
+        titlebar_height: titlebar.height as f32,
+        fullscreen: titlebar.fullscreen,
         buttons,
         sidebar_width: config.sidebar_width,
         min_grid_width: chrome::MIN_GRID_COLUMNS * cell_w + 2.0 * padding,
     }
 }
 
-/// 系统标题栏压在内容上的高度、红绿灯区域（逻辑 pt），和是不是在全屏里。
+/// 读标题栏几何（[`App::set_titlebar`] 推给逻辑）。
 #[cfg(target_os = "macos")]
-fn titlebar(window: &Window) -> (f32, Option<Rect>, bool) {
-    let metrics = window.window_handle().ok().and_then(|handle| {
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return None;
-        };
-        // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-        unsafe { kelp_platform::titlebar_metrics(handle.ns_view) }
-    });
-    let Some(m) = metrics else {
-        return (0.0, None, false);
-    };
-    let buttons = m
-        .buttons
-        .map(|b| Rect::new(b.x as f32, b.y as f32, b.w as f32, b.h as f32));
-    (m.height as f32, buttons, m.fullscreen)
+fn titlebar_of(window: &Window) -> TitlebarMetrics {
+    window
+        .window_handle()
+        .ok()
+        .and_then(|handle| {
+            let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+                return None;
+            };
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            unsafe { kelp_platform::titlebar_metrics(handle.ns_view) }
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(not(target_os = "macos"))]
-fn titlebar(_window: &Window) -> (f32, Option<Rect>, bool) {
-    (0.0, None, false)
+fn titlebar_of(_window: &Window) -> TitlebarMetrics {
+    TitlebarMetrics::default()
 }
 
 /// tab 栏（和竖排时的标题条）用的颜色：窗口失焦时底色换成 `chrome_inactive_bg`，像原生
