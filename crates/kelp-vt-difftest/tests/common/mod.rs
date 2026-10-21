@@ -389,6 +389,13 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         &[(12, 6)],
         b"x",
     ),
+    // redraw= 的值认不出时保持原来的值（semantic_prompt.zig:208-214），这里还是 1，照清。
+    (
+        "prompt_redraw_unknown_keeps",
+        b"out\r\n\x1b]133;A;redraw=1\x07$ \x1b]133;A;redraw=2\x07$ \x1b]133;B\x07echo hi",
+        &[(12, 6)],
+        b"x",
+    ),
     // 光标在命令输出里：不清。
     (
         "prompt_redraw_in_output",
