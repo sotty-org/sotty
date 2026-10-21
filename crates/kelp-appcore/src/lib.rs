@@ -34,6 +34,7 @@ pub mod scrollbar;
 pub mod setup;
 pub mod shell_integration;
 pub mod spec;
+pub mod state_file;
 pub mod status;
 pub mod tab_position;
 pub mod tabbar;

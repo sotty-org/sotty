@@ -169,6 +169,7 @@
   - Kelp 的 tab 是同一个窗口里的多个 pane，状态图标和侧栏布局 NSWindow tabbing 也给不了。
   - 推荐方案是：自己的 SwiftUI/AppKit tab 条加上原生标题栏（`NSTitlebarAccessoryViewController` 或 toolbar）。
 - **结论**：在第 4 阶段改成原生。之前的阶段沿用 Rust 自绘，Swift 只把标题栏几何推给 Rust。
+- 【待定】侧栏的宽度和折叠状态现在存在 Rust 侧的状态文件里（kelp-shell.md §4.2）。第 4 阶段如果用系统的窗口恢复（state restoration），这个文件要么继续作为 Rust 侧唯一的来源，要么迁过去，到时候再定。
 
 ### 1.5 其他
 
