@@ -14,10 +14,13 @@ pub struct PhysicalKeyId(pub u32);
 /// 一次按键。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyInput {
-    /// 交给内核编码的事件：按下、重复还是松开看 `state`；修饰键已经按 Option 的规则调整过
-    /// （右 Option 打出字符时去掉 ALT）。
+    /// 交给内核编码的事件：按下、重复还是松开看 `state`。它的 `mods` 只给内核编码用，已经按
+    /// Option 的规则调整过：只按着右 Option 并且打出了字符时去掉 ALT，否则 legacy 编码会在字符前
+    /// 多加一个 ESC。
     pub event: KeyEvent,
-    /// 原样的修饰键，查快捷键和判断要不要关 tab 用。
+    /// 用户实际按着的修饰键，没有调整过。查快捷键（`commands::dispatch`）和判断要不要关掉已退出
+    /// 的 tab（[`closes_exited_tab`]）都用它，不用 `event.mods`：右 Option+字符 的 ALT 被
+    /// 去掉以后，带右 Option 的组合会被误认成普通键。
     pub mods: Modifiers,
     pub physical: PhysicalKeyId,
     /// 单按修饰键产生的事件（Shift、Fn、Caps Lock 等；winit 为它们发 KeyboardInput，
