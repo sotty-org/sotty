@@ -202,7 +202,8 @@ pub struct Frame<'r> {
     animating: bool,
     /// 本帧所有 pane 的图片实例，present 时一次上传
     image_instances: Vec<ImageInstance>,
-    /// 本帧每个 pane 的底色矩形和颜色。和清屏色相同的不画；都相同时也不上传
+    /// 本帧背景和主题背景不同的 pane 的底色矩形和颜色。和清屏色相同的不画；都相同时也不上传。
+    /// 背景是主题背景的 pane 不记：清屏色只会是主题背景或唯一那个 pane 的背景，它都用不着底色
     fills: Vec<(UiInstance, Rgb)>,
     /// GPU 设备丢了：这一帧什么都不做，不碰 GPU
     lost: bool,
@@ -965,12 +966,12 @@ impl Frame<'_> {
         // 这个 pane 本帧要画，它引用的页本帧不能被后面的 pane 或 UI 淘汰（审查 #1）
         r.glyphs.touch_pages(pane.page_mask());
         // 默认背景的格子不画实例，露出来的是清屏色。清屏色要到 present 才定（只有一个 pane 时是它的
-        // 背景，多个时是主题背景），所以每个 pane 都记一个底色矩形，present 时只画和清屏色不同的
-        // （程序用 OSC 11 改过背景）。颜色相同时不多画一遍
+        // 背景，多个时是主题背景），所以背景不是主题背景的 pane（程序用 OSC 11 改过）记一个底色矩形，
+        // present 时只画和清屏色不同的。常见的单 pane、主题背景不记，这一帧不为底色分配
         let bg = CellColors::new(&snap.palette, snap.reverse_video, 1.0, false).default_bg();
         self.first_bg.get_or_insert(bg);
         self.panes += 1;
-        if scissor[2] > 0 && scissor[3] > 0 {
+        if bg != r.cfg.theme.terminal.bg && scissor[2] > 0 && scissor[3] > 0 {
             self.draws.push(Draw::Fill(self.fills.len() as u32));
             let rect = ui_draw::solid_px(scissor.map(|v| v as f32), [bg.r, bg.g, bg.b, 255]);
             self.fills.push((rect, bg));
@@ -1428,6 +1429,36 @@ mod tests {
             FrameOutcome::Skipped(SkipReason::DeviceLost)
         ));
         assert_eq!((r.anim_deadline, r.backoff.until), (None, None));
+    }
+
+    /// 背景是主题背景的 pane 不记底色矩形（单 pane 的常见情况不为底色分配），程序改过背景的才记
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_panes_off_the_theme_background_record_a_fill() {
+        let mut r = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            (64, 64),
+            1.0,
+            RenderConfig::default(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let theme_bg = r.cfg.theme.terminal.bg;
+        let mut snap = RenderSnapshot::default();
+        snap.reset(4, 2);
+        snap.palette.bg = theme_bg;
+        let mut other = snap.clone();
+        other.palette.bg = Rgb::new(48, 48, 96);
+        let (mut a, mut b) = (PaneView::default(), PaneView::default());
+        let half = |x| crate::ui::Rect::new(x, 0.0, 32.0, 64.0);
+        let mut f = r.begin_frame();
+        f.pane(&mut a, &mut snap, half(0.0));
+        assert!(f.fills.is_empty());
+        assert!(!f.draws.iter().any(|d| matches!(d, Draw::Fill(_))));
+        f.pane(&mut b, &mut other, half(32.0));
+        assert_eq!(f.fills.len(), 1);
+        assert_eq!(f.fills[0].1, other.palette.bg);
+        assert!(matches!(f.present(), FrameOutcome::Presented(_)));
     }
 
     /// pane 上传用的暂存块要在 GPU 用完以后回到池里复用。整屏每帧重建：
