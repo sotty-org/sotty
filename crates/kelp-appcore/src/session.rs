@@ -7683,8 +7683,16 @@ mod tests {
         grab(&mut h.app);
         let before = resizes();
 
-        // 过界：不收起、不 resize，处在待收起；画出来的边缘比最小宽度再往里退一点。
+        // 过界：不收起、不 resize，处在待收起；画出来的边缘比最小宽度再往里退一点。宽度没变，
+        // 也要重画出提示。
+        let frame_wanted = |app: &Session| {
+            let mut wins = Vec::new();
+            app.take_frames_wanted(&mut wins);
+            !wins.is_empty()
+        };
+        frame_wanted(&h.app);
         move_to(&mut h.app, 60.0);
+        assert!(frame_wanted(&h.app));
         assert_eq!(h.app.sidebar, SidebarState::new(chrome::MIN_SIDEBAR, false));
         let over = h.app.sidebar_collapsing.expect("collapsing");
         assert!(over > 0.0, "{over}");
@@ -7738,6 +7746,17 @@ mod tests {
         press(&mut h.app, false);
         assert!(h.app.sidebar.collapsed);
         assert!(h.app.sidebar_anim.is_none());
+
+        // 待收起时按 ⌃⌘S：拖动和待收起一起结束，再展开时不带着提示。
+        h.app.perform(Action::ToggleSidebar);
+        grab(&mut h.app);
+        move_to(&mut h.app, 60.0);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(h.app.sidebar.collapsed);
+        assert_eq!(h.app.sidebar_collapsing, None);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(!h.app.tab_bar_model().collapsing_sidebar);
+        assert!(h.app.sliding_chrome(Instant::now()).is_none());
     }
 
     /// 换成上方布局：侧栏没了，动画马上清掉，不等下一帧。
