@@ -284,7 +284,17 @@
               },
               {
                 "kind": "shortcut",
-                "title": "Close Tab",
+                "title": "Split Right",
+                "value": "⌘D"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Split Down",
+                "value": "⇧⌘D"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Close",
                 "value": "⌘W"
               }
             ],
@@ -376,6 +386,61 @@
                 "kind": "shortcut",
                 "title": "Show Next Tab",
                 "value": "⇧⌘}"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Previous Pane",
+                "value": "⌘["
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Next Pane",
+                "value": "⌘]"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane on the Left",
+                "value": "⌥⌘←"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane on the Right",
+                "value": "⌥⌘→"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane Above",
+                "value": "⌥⌘↑"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane Below",
+                "value": "⌥⌘↓"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Left",
+                "value": "⌃⌘←"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Right",
+                "value": "⌃⌘→"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Up",
+                "value": "⌃⌘↑"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Down",
+                "value": "⌃⌘↓"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Equalize Panes",
+                "value": "⌃⌘="
               },
               {
                 "kind": "shortcut",
@@ -737,7 +802,17 @@
               },
               {
                 "kind": "shortcut",
-                "title": "Close Tab",
+                "title": "Split Right",
+                "value": "⌘D"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Split Down",
+                "value": "⇧⌘D"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Close",
                 "value": "⌘W"
               }
             ],
@@ -829,6 +904,61 @@
                 "kind": "shortcut",
                 "title": "Show Next Tab",
                 "value": "⇧⌘}"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Previous Pane",
+                "value": "⌘["
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Next Pane",
+                "value": "⌘]"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane on the Left",
+                "value": "⌥⌘←"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane on the Right",
+                "value": "⌥⌘→"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane Above",
+                "value": "⌥⌘↑"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane Below",
+                "value": "⌥⌘↓"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Left",
+                "value": "⌃⌘←"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Right",
+                "value": "⌃⌘→"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Up",
+                "value": "⌃⌘↑"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Down",
+                "value": "⌃⌘↓"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Equalize Panes",
+                "value": "⌃⌘="
               },
               {
                 "kind": "shortcut",
@@ -1174,7 +1304,17 @@
               },
               {
                 "kind": "shortcut",
-                "title": "Close Tab",
+                "title": "Split Right",
+                "value": "⌘D"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Split Down",
+                "value": "⇧⌘D"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Close",
                 "value": "⌘W"
               }
             ],
@@ -1266,6 +1406,61 @@
                 "kind": "shortcut",
                 "title": "Show Next Tab",
                 "value": "⇧⌘}"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Previous Pane",
+                "value": "⌘["
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Next Pane",
+                "value": "⌘]"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane on the Left",
+                "value": "⌥⌘←"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane on the Right",
+                "value": "⌥⌘→"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane Above",
+                "value": "⌥⌘↑"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane Below",
+                "value": "⌥⌘↓"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Left",
+                "value": "⌃⌘←"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Right",
+                "value": "⌃⌘→"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Up",
+                "value": "⌃⌘↑"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Down",
+                "value": "⌃⌘↓"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Equalize Panes",
+                "value": "⌃⌘="
               },
               {
                 "kind": "shortcut",
@@ -1611,7 +1806,17 @@
               },
               {
                 "kind": "shortcut",
-                "title": "Close Tab",
+                "title": "Split Right",
+                "value": "⌘D"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Split Down",
+                "value": "⇧⌘D"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Close",
                 "value": "⌘W"
               }
             ],
@@ -1703,6 +1908,61 @@
                 "kind": "shortcut",
                 "title": "Show Next Tab",
                 "value": "⇧⌘}"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Previous Pane",
+                "value": "⌘["
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Next Pane",
+                "value": "⌘]"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane on the Left",
+                "value": "⌥⌘←"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane on the Right",
+                "value": "⌥⌘→"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane Above",
+                "value": "⌥⌘↑"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Select Pane Below",
+                "value": "⌥⌘↓"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Left",
+                "value": "⌃⌘←"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Right",
+                "value": "⌃⌘→"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Up",
+                "value": "⌃⌘↑"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Move Divider Down",
+                "value": "⌃⌘↓"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Equalize Panes",
+                "value": "⌃⌘="
               },
               {
                 "kind": "shortcut",

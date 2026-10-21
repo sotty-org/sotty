@@ -644,7 +644,10 @@ fn shortcut_text(key: &KeyEquivalent) -> String {
         "\u{F72D}" => text.push('⇟'),
         "\u{F700}" => text.push('↑'),
         "\u{F701}" => text.push('↓'),
+        "\u{F702}" => text.push('←'),
+        "\u{F703}" => text.push('→'),
         "\t" => text.push('⇥'),
+        "\r" => text.push('↩'),
         k => text.extend(k.chars().flat_map(char::to_uppercase)),
     }
     text
@@ -1279,6 +1282,34 @@ mod tests {
         assert_eq!(shortcut_text(&key("f", true, false, false)), "⌃⌘F");
         assert_eq!(shortcut_text(&key("\u{F72C}", false, true, true)), "⌥⇧⌘⇞");
         assert_eq!(shortcut_text(&key("\t", false, false, true)), "⇧⌘⇥");
+        assert_eq!(shortcut_text(&key("\u{F702}", false, true, false)), "⌥⌘←");
+        assert_eq!(shortcut_text(&key("\u{F703}", true, false, false)), "⌃⌘→");
+        assert_eq!(shortcut_text(&key("\r", false, false, false)), "⌘↩");
+    }
+
+    /// Controls 页上的快捷键都印得出来：AppKit 的功能键码位（私用区）和控制字符要换成符号，
+    /// 漏掉的话界面上只剩修饰键。
+    #[test]
+    fn every_shortcut_on_the_controls_page_is_printable() {
+        let view = Home::new(None).window().view();
+        let items: Vec<&Value> = view["pages"][2]["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s["items"].as_array().unwrap())
+            .collect();
+        assert!(items.len() > 30, "{items:?}");
+        for item in items {
+            let text = item["value"].as_str().unwrap();
+            let key = text.trim_start_matches(['⌃', '⌥', '⇧', '⌘']);
+            assert_eq!(key.chars().count(), 1, "{}: {text:?}", item["title"]);
+            assert!(
+                !key.chars()
+                    .any(|c| c.is_control() || ('\u{E000}'..='\u{F8FF}').contains(&c)),
+                "{}: {text:?}",
+                item["title"]
+            );
+        }
     }
 
     /// 滑块发来的浮点误差不写进文件；交给界面的范围也没有 f32 换成 f64 的尾巴。
