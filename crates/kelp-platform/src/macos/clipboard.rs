@@ -6,7 +6,8 @@
 //!
 //! 这里不要求主线程（`macos/mod.rs` 开头那条规矩的例外）：objc2-app-kit 没有把 NSPasteboard、
 //! NSBitmapImageRep 标成只能在主线程用（它们的方法不要 `MainThreadMarker`），Apple 也没有这样
-//! 要求；下面的测试就是在测试框架的工作线程上跑的。现在的调用方都在主线程上。
+//! 要求；下面的测试就是在测试框架的工作线程上跑的。粘贴图片时 `clipboard_read_png` 在后台线程上调，
+//! 可能和主线程上的其他调用同时进行（`docs/design/macos-shell.md` §3.6）。
 //!
 //! 图片超过 [`MAX_IMAGE_BYTES`] 时在这里就放弃，返回 [`PngError::TooLarge`]，只有 TIFF、
 //! 太大不转时返回 [`PngError::TooLargeToConvert`]（上层提示用户），并记一条 warn，不把几百 MB
@@ -394,14 +395,17 @@ mod tests {
     }
 
     /// 一个线程读、另一个线程同时写（异步粘贴就是这样用的，`macos-shell.md` §3.6）。苹果文档
-    /// 没说 NSPasteboard 能多线程用，这里实测：读的线程反复读图，写的线程轮流放 1×1 的 PNG 和
-    /// 只有 2×2 TIFF 的内容。读到的要么没有（刚清空，或者读的中途换了内容），要么是完整的某一版，
-    /// 不崩、不出半截数据。只放 PNG 时系统也会按需给出 TIFF：读的线程看 PNG 时刚好清空、看 TIFF
+    /// 没说 NSPasteboard 能多线程用，这里实测：写的线程轮流放 1×1 的 PNG 和只有 2×2 TIFF 的内容，
+    /// 一共 [`WRITES`] 次；读的线程一直读到写完。读到的要么没有（刚清空，或者读的中途换了内容），
+    /// 要么是完整的某一版，不崩、不出半截数据。只放 PNG 时系统也会按需给出 TIFF：读的线程看 PNG 时刚好清空、看 TIFF
     /// 时又放好了，读到的是那张 PNG 转出来的 1×1 图，也算完整的一版。
     #[test]
     fn reading_while_another_thread_writes() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        const WRITES: usize = 1000;
 
         let pb = Scratch::new();
         let tiff = tiff_rgba(2, 2, |_| [0, 128, 255]);
@@ -412,8 +416,10 @@ mod tests {
         assert!(pb.0.setData_forType(Some(&NSData::with_bytes(PNG)), png_ty));
         let name = pb.0.name().to_string();
         let done = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(AtomicUsize::new(1));
         let reader = {
             let done = done.clone();
+            let writes = writes.clone();
             std::thread::spawn(move || {
                 // 读的线程 panic 了也要让写的线程停下，不然测试卡住。
                 struct Finish(Arc<AtomicBool>);
@@ -426,7 +432,10 @@ mod tests {
                 let pb = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
                 // 没有、PNG、2×2 的 TIFF 转出来的、系统从 PNG 给的 TIFF 转出来的
                 let mut seen = [0usize; 4];
-                for _ in 0..300 {
+                // 读多快、写多快看机器和负载：按写的次数停，不按读的次数。
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while writes.load(Ordering::Relaxed) < WRITES {
+                    assert!(Instant::now() < deadline, "the writer is stuck");
                     match read_png(&pb) {
                         Ok(None) => seen[0] += 1,
                         Ok(Some(png)) if png == PNG => seen[1] += 1,
@@ -445,29 +454,32 @@ mod tests {
                 seen
             })
         };
-        let mut writes = 1usize;
         while !done.load(Ordering::Relaxed) {
+            let n = writes.load(Ordering::Relaxed);
             autoreleasepool(|_| {
                 pb.0.clearContents();
-                let ok = if writes.is_multiple_of(2) {
+                let ok = if n.is_multiple_of(2) {
                     pb.0.setData_forType(Some(&NSData::with_bytes(PNG)), png_ty)
                 } else {
                     pb.0.setData_forType(Some(&NSData::with_bytes(&tiff)), tiff_ty)
                 };
                 assert!(ok);
             });
-            writes += 1;
+            writes.store(n + 1, Ordering::Relaxed);
             // 不停地换的话，几乎每次读都会碰上中途换了内容，读到的全是没有。
-            std::thread::sleep(std::time::Duration::from_micros(500));
+            std::thread::sleep(Duration::from_micros(500));
         }
         let seen = reader.join().expect("the reader did not panic");
         eprintln!(
-            "{writes} writes; reads: none {}, PNG {}, TIFF {}, PNG as TIFF {}",
-            seen[0], seen[1], seen[2], seen[3]
+            "{} writes; reads: none {}, PNG {}, TIFF {}, PNG as TIFF {}",
+            writes.load(Ordering::Relaxed),
+            seen[0],
+            seen[1],
+            seen[2],
+            seen[3]
         );
-        // 两种内容都读到过，而且读的期间写了很多次，才算真的交错了。
+        // 两种内容都读到过，才算真的交错了。
         assert!(seen[1] > 0 && seen[2] > 0, "{seen:?}");
-        assert!(writes > 20, "{writes}");
     }
 
     /// 基准（paste-image.md §12，结果也记在那里）：剪贴板里只有 TIFF 时，`read_png`（读出来、
