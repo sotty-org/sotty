@@ -19,8 +19,8 @@ fn main() {
     use kelp_platform::{Backdrop, Rect, glass_available};
 
     let mtm = MainThreadMarker::new().expect("main thread");
-    NSApplication::sharedApplication(mtm)
-        .setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
     // SAFETY: 标准的初始化参数；窗口不显示，活到函数结束
     let window = unsafe {
@@ -118,6 +118,10 @@ fn main() {
 
     drop(backdrop);
     assert_eq!(view.subviews().len(), 0, "drop 时移走");
+    // 不弹窗、不抢焦点：窗口从头到尾没显示、没成为 key，app 没被激活
+    assert!(!window.isVisible());
+    assert!(!window.isKeyWindow());
+    assert!(!app.isActive());
     println!(
         "macos_backdrop: ok (glass available: {})",
         glass_available()
