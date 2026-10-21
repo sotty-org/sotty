@@ -529,7 +529,33 @@ impl Pane {
     /// 2. 用 OSC 7 报告的目录，只认本机的（[`Pane::cwd`]）。前台是 shell 时从这一步开始；
     /// 3. shell 进程此刻的工作目录（没装 shell integration 的 shell 不发 OSC 7）。
     pub fn working_dir(&self) -> Option<PathBuf> {
-        working_dir_of(self.foreground_cwd(), self.cwd(), self.shell_cwd())
+        working_dir_of(|| self.foreground_cwd(), || self.cwd(), || self.shell_cwd())
+    }
+
+    /// `session.list` 里这个 pane 的一项。`reveal` 为 false（调用方没带有效 token）时不给
+    /// 标题，也不去查工作目录。
+    pub fn session_info(
+        &self,
+        tab_index: usize,
+        active: bool,
+        reveal: bool,
+    ) -> kelp_ipc::SessionInfo {
+        kelp_ipc::SessionInfo {
+            pane_id: self.pane_id.clone(),
+            tab_index,
+            active,
+            title: if reveal {
+                self.title.clone()
+            } else {
+                String::new()
+            },
+            cwd: reveal
+                .then(|| self.working_dir())
+                .flatten()
+                .map(|p| p.to_string_lossy().into_owned()),
+            pid: self.child_pid(),
+            exited: self.exited.is_some(),
+        }
     }
 
     /// 光标该不该闪：程序要求闪烁并且光标可见。输入法组字（preedit）期间常亮，不跟着
@@ -713,20 +739,21 @@ pub enum Foreground {
 }
 
 /// [`Pane::working_dir`] 的取舍：`foreground` 是前台是谁（[`Pane::foreground_cwd`]），
-/// `reported` 是本机的 OSC 7（[`Pane::cwd`]），`shell` 是 shell 进程的目录。
+/// `reported` 是本机的 OSC 7（[`Pane::cwd`]），`shell` 是 shell 进程的目录。按顺序求值，
+/// 前一级找到了就不再算后面的（每一级都要查进程或者拿锁）。
 fn working_dir_of(
-    foreground: Foreground,
-    reported: Option<PathBuf>,
-    shell: Option<PathBuf>,
+    foreground: impl FnOnce() -> Foreground,
+    reported: impl FnOnce() -> Option<PathBuf>,
+    shell: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-    let program = match foreground {
+    let usable = |dir: Option<PathBuf>| dir.filter(|p| p.is_dir());
+    let program = || match foreground() {
         Foreground::Shell => None,
         Foreground::Program { cwd } => cwd,
     };
-    [program, reported, shell]
-        .into_iter()
-        .flatten()
-        .find(|p| p.is_dir())
+    usable(program())
+        .or_else(|| usable(reported()))
+        .or_else(|| usable(shell()))
 }
 
 /// pane 里的 shell 进程。自定义 shell 时就是 PTY 的子进程；macOS 默认 shell 外面套着
@@ -822,6 +849,11 @@ mod tests {
     }
 
     fn spawn(script: &str) -> Running {
+        spawn_in(script, None)
+    }
+
+    /// 同 [`spawn`]，子进程从 `cwd` 开始。
+    fn spawn_in(script: &str, cwd: Option<PathBuf>) -> Running {
         let gate = WakeupGate::default();
         let (wtx, wakeups) = mpsc::channel();
         let (ntx, notes) = mpsc::channel();
@@ -832,6 +864,7 @@ mod tests {
         };
         let options = SpawnOptions {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            cwd,
             ..Default::default()
         };
         let core = FakeCore::default();
@@ -2292,6 +2325,9 @@ mod tests {
         let gone = Some(reported.path().join("gone"));
         let busy = |cwd: &Option<PathBuf>| Foreground::Program { cwd: cwd.clone() };
         let idle = || Foreground::Shell;
+        let working_dir_of = |f: Foreground, r: Option<PathBuf>, s: Option<PathBuf>| {
+            working_dir_of(|| f, || r, || s)
+        };
 
         // 前台是 shell：本机的 OSC 7 优先。
         assert_eq!(working_dir_of(idle(), r.clone(), s.clone()), r);
@@ -2324,6 +2360,51 @@ mod tests {
             None,
             "no directory exists"
         );
+    }
+
+    /// `session.list` 的一项：带了有效 token（reveal）才有标题和工作目录，没带时不去查。
+    #[test]
+    fn session_info_reveals_title_and_directory_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        // 进程报的是解析过软链接的路径（/var → /private/var）。
+        let real = dir.path().canonicalize().unwrap();
+        let mut run = spawn_in("sleep 5", Some(dir.path().to_owned()));
+        run.pane.title = "build".into();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while run.pane.working_dir().is_none() {
+            assert!(std::time::Instant::now() < deadline, "no working directory");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let shown = run.pane.session_info(3, true, true);
+        assert_eq!(shown.pane_id, run.pane.pane_id);
+        assert_eq!((shown.tab_index, shown.active), (3, true));
+        assert_eq!(shown.title, "build");
+        assert_eq!(shown.cwd.as_deref(), real.to_str());
+        assert_eq!(shown.pid, run.pane.child_pid());
+        assert!(!shown.exited);
+        let hidden = run.pane.session_info(0, false, false);
+        assert_eq!((hidden.tab_index, hidden.active), (0, false));
+        assert_eq!(hidden.title, "");
+        assert_eq!(hidden.cwd, None);
+        assert_eq!(hidden.pid, shown.pid);
+    }
+
+    /// 前一级找到了，后面的不算；前一级的目录不能用，才往下算。
+    #[test]
+    fn the_working_dir_stops_at_the_first_usable_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = || Some(dir.path().to_owned());
+        let program = || Foreground::Program { cwd: here() };
+        assert_eq!(
+            working_dir_of(program, || unreachable!(), || unreachable!()),
+            here()
+        );
+        assert_eq!(
+            working_dir_of(|| Foreground::Shell, here, || unreachable!()),
+            here()
+        );
+        let gone = || Some(dir.path().join("gone"));
+        assert_eq!(working_dir_of(|| Foreground::Shell, gone, here), here());
     }
 
     #[test]

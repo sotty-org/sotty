@@ -42,8 +42,9 @@ impl Tokens {
 pub trait IpcSink: Send + Sync + 'static {
     fn agent_event(&self, event: AgentEvent);
     fn agent_report(&self, report: AgentReport);
-    /// 主线程汇总的会话列表；主线程没及时回复时返回 None。
-    fn session_list(&self) -> Option<Vec<SessionInfo>>;
+    /// 主线程汇总的会话列表；主线程没及时回复时返回 None。`reveal` 为 false（调用方没带有效
+    /// token）时不用算标题和工作目录，算了也会被清掉。
+    fn session_list(&self, reveal: bool) -> Option<Vec<SessionInfo>>;
 }
 
 /// 在默认运行目录下启动这个实例的 socket。
@@ -86,7 +87,7 @@ fn serve(server: Server, tokens: Tokens, sink: impl IpcSink) -> io::Result<Serve
         Request::SessionList { auth } => {
             let reveal = auth.as_ref().is_some_and(|a| tokens.authorized(a));
             Some(
-                sink.session_list()
+                sink.session_list(reveal)
                     .map(|mut list| {
                         if !reveal {
                             list.iter_mut().for_each(|s| {
@@ -138,6 +139,7 @@ mod tests {
 
     struct Recorder {
         reports: Mutex<Sender<AgentReport>>,
+        reveals: Mutex<Sender<bool>>,
     }
 
     impl IpcSink for Recorder {
@@ -147,7 +149,9 @@ mod tests {
             let _ = self.reports.lock().unwrap().send(report);
         }
 
-        fn session_list(&self) -> Option<Vec<SessionInfo>> {
+        /// 不管 `reveal` 都给标题和目录：看服务端自己会不会清掉。
+        fn session_list(&self, reveal: bool) -> Option<Vec<SessionInfo>> {
+            let _ = self.reveals.lock().unwrap().send(reveal);
             Some(vec![SessionInfo {
                 pane_id: "pane-1".into(),
                 tab_index: 0,
@@ -199,12 +203,14 @@ mod tests {
         let tokens = Tokens::default();
         tokens.insert("pane-1", "secret");
         let (tx, rx) = mpsc::channel();
+        let (reveal_tx, reveals) = mpsc::channel();
         let handle = start_in(
             tmp.path(),
             5001,
             tokens,
             Recorder {
                 reports: Mutex::new(tx),
+                reveals: Mutex::new(reveal_tx),
             },
         )
         .unwrap();
@@ -247,6 +253,8 @@ mod tests {
         let mine = list(serde_json::json!({"pane_id": "pane-1", "token": "secret"}));
         assert_eq!(mine[0]["title"], "Shell");
         assert_eq!(mine[0]["cwd"], "/Users/u/src");
+        // 主线程也知道哪几次不用算。
+        assert_eq!(reveals.try_iter().collect::<Vec<_>>(), [false, false, true]);
     }
 
     #[test]

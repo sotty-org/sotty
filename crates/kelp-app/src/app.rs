@@ -91,8 +91,9 @@ pub enum UserEvent {
     AgentReport(kelp_ipc::AgentReport),
     /// 进程探测线程的结果。
     AgentProbe(probe::ProbeResult),
-    /// `session.list`：主线程把会话列表发回给 IPC 线程。
-    SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>),
+    /// `session.list`：主线程把会话列表发回给 IPC 线程。`bool` 是要不要给标题和工作目录
+    /// （[`IpcSink::session_list`] 的 `reveal`）。
+    SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>, bool),
     /// 配置文件或者主题文件变了（notify 的线程发来，还没去抖）。
     ConfigChanged,
     /// Settings… 交给文本编辑器之后，`open` 在后台失败了，内容是给用户看的原因。
@@ -168,9 +169,9 @@ impl IpcSink for ProxySink {
         self.send(UserEvent::AgentReport(report));
     }
 
-    fn session_list(&self) -> Option<Vec<kelp_ipc::SessionInfo>> {
+    fn session_list(&self, reveal: bool) -> Option<Vec<kelp_ipc::SessionInfo>> {
         let (tx, rx) = mpsc::channel();
-        if !self.send(UserEvent::SessionList(tx)) {
+        if !self.send(UserEvent::SessionList(tx, reveal)) {
             return None;
         }
         rx.recv_timeout(Duration::from_secs(1)).ok()
@@ -861,22 +862,14 @@ impl App {
         self.agent_changed(tab);
     }
 
-    fn session_list(&self) -> Vec<kelp_ipc::SessionInfo> {
+    fn session_list(&self, reveal: bool) -> Vec<kelp_ipc::SessionInfo> {
         let active = self.tabs.active();
         self.tabs
             .iter()
             .enumerate()
             .filter_map(|(tab_index, id)| {
                 let pane = self.panes.get(&id)?;
-                Some(kelp_ipc::SessionInfo {
-                    pane_id: pane.pane_id.clone(),
-                    tab_index,
-                    active: active == Some(id),
-                    title: pane.title.clone(),
-                    cwd: pane.working_dir().map(|p| p.to_string_lossy().into_owned()),
-                    pid: pane.child_pid(),
-                    exited: pane.exited.is_some(),
-                })
+                Some(pane.session_info(tab_index, active == Some(id), reveal))
             })
             .collect()
     }
@@ -2854,8 +2847,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PasteDecision { id, paste } => self.paste_decided(id, paste),
             UserEvent::ContextCommand(id) => self.context_command(event_loop, id),
             UserEvent::RenameTab { tab, name, prefill } => self.renamed(tab, &name, &prefill),
-            UserEvent::SessionList(reply) => {
-                let _ = reply.send(self.session_list());
+            UserEvent::SessionList(reply, reveal) => {
+                let _ = reply.send(self.session_list(reveal));
             }
             UserEvent::ConfigChanged => self.reload_debounce.poke(Instant::now()),
             UserEvent::SettingsFailed(reason) => self.settings_failed(&reason),
