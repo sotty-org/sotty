@@ -16,8 +16,10 @@ mod macos {
 
     use kelp_platform::{KeyEquivalent, MenuBar, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec};
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType};
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSString};
+    use objc2_app_kit::{
+        NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSMenu,
+    };
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSException, NSPoint, NSString};
 
     const NEW_TAB: u32 = 1;
     const PREV_TAB: u32 = 2;
@@ -33,6 +35,8 @@ mod macos {
     const OPEN: u32 = 11; // Cmd+Return
     const MOVE_TAB_LEFT: u32 = 12; // Cmd+Shift+Left
     const PALETTE: u32 = 13; // Cmd+Shift+Space，is_enabled 说它不可用
+    const SPLIT_RIGHT: u32 = 14; // Cmd+D
+    const SPLIT_DOWN: u32 = 15; // Cmd+Shift+D，key 写大写 "D"
 
     fn key(key: &str, command: bool, shift: bool) -> Option<KeyEquivalent> {
         Some(KeyEquivalent {
@@ -74,6 +78,8 @@ mod macos {
                         command(ZOOM_PANE, "Zoom Pane", key("\r", true, true)),
                         command(MOVE_TAB_LEFT, "Move Tab Left", key("\u{F702}", true, true)),
                         command(PALETTE, "Show Palette", key(" ", true, true)),
+                        command(SPLIT_RIGHT, "Split Right", key("d", true, false)),
+                        command(SPLIT_DOWN, "Split Down", key("D", true, true)),
                     ],
                 },
                 MenuSpec {
@@ -109,9 +115,25 @@ mod macos {
         let sink = fired.clone();
         let full_screen = Rc::new(Cell::new(false));
         let shown = full_screen.clone();
+        let throw = Rc::new(Cell::new(false));
+        let thrower = throw.clone();
         let _menu = MenuBar::install(
             &spec,
-            move |id, repeat| sink.borrow_mut().push((id, repeat)),
+            move |id, repeat| {
+                sink.borrow_mut().push((id, repeat));
+                if id == OPEN && thrower.get() {
+                    // 模拟 AppKit 匹配途中抛 ObjC 异常。
+                    // SAFETY: userInfo 为空，名字和原因是字符串。
+                    let exception = unsafe {
+                        NSException::exceptionWithName_reason_userInfo(
+                            &NSString::from_str("KelpTest"),
+                            Some(&NSString::from_str("thrown from a menu command")),
+                            None,
+                        )
+                    };
+                    exception.raise();
+                }
+            },
             |id| id != COPY && id != PALETTE,
             move |id| match id {
                 FULL_SCREEN if shown.get() => Some("Exit Full Screen"),
@@ -176,6 +198,43 @@ mod macos {
             ),
             // 变灰的项本来会吃掉按键（见下面的 disabled Cmd+C），只差 Shift 时不能吃。
             (" ", " ", NSEventModifierFlags::Command, None),
+            // 字母带 Shift 时字符本身就是大写："D" 加 Shift 的项只认 Cmd+Shift+D。
+            ("d", "d", NSEventModifierFlags::Command, Some(SPLIT_RIGHT)),
+            (
+                "D",
+                "D",
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                Some(SPLIT_DOWN),
+            ),
+            // Caps Lock 开着（实测）：Cmd+D 照样是 Split Right，Cmd+Shift+D 照样是 Split Down。
+            // 不管字符是大写还是小写，只要没按 Shift 就不会是 Split Down：AppKit 开着 Caps Lock
+            // 时按小写匹配，只差 Shift 的 "D" 项也藏起来了。
+            (
+                "d",
+                "d",
+                NSEventModifierFlags::Command | NSEventModifierFlags::CapsLock,
+                Some(SPLIT_RIGHT),
+            ),
+            (
+                "D",
+                "d",
+                NSEventModifierFlags::Command | NSEventModifierFlags::CapsLock,
+                Some(SPLIT_RIGHT),
+            ),
+            (
+                "D",
+                "D",
+                NSEventModifierFlags::Command | NSEventModifierFlags::CapsLock,
+                Some(SPLIT_RIGHT),
+            ),
+            (
+                "D",
+                "D",
+                NSEventModifierFlags::Command
+                    | NSEventModifierFlags::Shift
+                    | NSEventModifierFlags::CapsLock,
+                Some(SPLIT_DOWN),
+            ),
             // 不带 Command 的快捷键不装到菜单上：给 Shift+PageUp 设 key equivalent 的话，
             // AppKit 连不带 Shift 的 PageUp 也会吃掉。这两种都要留给 app 和终端。
             ("\u{F72C}", "\u{F72C}", NSEventModifierFlags::Shift, None),
@@ -244,6 +303,61 @@ mod macos {
         if !ok {
             failures.push("disabled item".to_owned());
         }
+        // 变灰的 Cmd+Shift+Space 自己被按下时也一样吃掉；只差 Shift 时才放行（上面的用例）。
+        fired.borrow_mut().clear();
+        let event = key_event(
+            " ",
+            " ",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            false,
+        );
+        let handled = main_menu.performKeyEquivalent(&event);
+        let got = fired.borrow().clone();
+        let ok = handled && got.is_empty();
+        println!(
+            "{} disabled Cmd+Shift+Space: handled={handled} fired={got:?}",
+            if ok { "ok  " } else { "FAIL" }
+        );
+        if !ok {
+            failures.push("disabled exact item".to_owned());
+        }
+
+        // 真实的派发路径：NSApp 的 sendEvent: 要把带 Command 的按键交给主菜单的
+        // performKeyEquivalent:，也就是 KelpMainMenu 的那个。用 Cmd+Return 确认走到了：
+        // 只有经过它，排在前面的 Cmd+Shift+Return 才不会抢先。没有窗口，事件不会到别处。
+        fired.borrow_mut().clear();
+        app.sendEvent(&key_event("\r", "\r", NSEventModifierFlags::Command, false));
+        let got: Vec<u32> = fired.borrow().iter().map(|(id, _)| *id).collect();
+        let ok = got == [OPEN];
+        println!(
+            "{} NSApp sendEvent Cmd+Return: fired={got:?}",
+            if ok { "ok  " } else { "FAIL" }
+        );
+        if !ok {
+            failures.push("sendEvent".to_owned());
+        }
+
+        // 匹配途中抛了 ObjC 异常：AppKit 平时记日志接着跑，藏起来的 key equivalent 不能一直丢着。
+        // Cmd+Return 会先藏起 Cmd+Shift+Return，再触发 Open，Open 的回调抛异常。
+        fired.borrow_mut().clear();
+        throw.set(true);
+        let event = key_event("\r", "\r", NSEventModifierFlags::Command, false);
+        let caught = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
+            main_menu.performKeyEquivalent(&event)
+        }))
+        .is_err();
+        throw.set(false);
+        let zoom = shell_item(&main_menu, ZOOM_PANE)
+            .keyEquivalent()
+            .to_string();
+        let ok = caught && zoom == "\r";
+        println!(
+            "{} exception: caught={caught} Zoom Pane key={zoom:?}",
+            if ok { "ok  " } else { "FAIL" }
+        );
+        if !ok {
+            failures.push("exception".to_owned());
+        }
 
         // 随状态变的标题：菜单打开前 AppKit 会 validate（这里用 update 代替打开），标题换成
         // 回调给的；回调说 None 的项保持 spec 里的标题。
@@ -271,8 +385,110 @@ mod macos {
             }
         }
 
+        // 上面所有用例跑完，每一项的 key equivalent 和修饰键都和 spec 一样：藏起来的都装回了。
+        // 平台自己加的 Hide、Hide Others、Minimize 也一样。
+        let before = failures.len();
+        let mut installed = Vec::new();
+        let top: Vec<_> = main_menu
+            .itemArray()
+            .iter()
+            .filter_map(|item| item.submenu())
+            .collect();
+        let quit = command(QUIT, "Quit Kelp", spec.quit.1.clone());
+        let app_items = spec.app_items.iter().chain([&quit]);
+        let menus = std::iter::once((&top[0], app_items.collect::<Vec<_>>())).chain(
+            spec.menus
+                .iter()
+                .zip(&top[1..])
+                .map(|(m, ns)| (ns, m.items.iter().collect())),
+        );
+        for (ns, items) in menus {
+            for item in items {
+                let MenuItemSpec::Command { id, shortcut, .. } = item else {
+                    continue;
+                };
+                let want = match shortcut {
+                    Some(k) if k.command => (k.key.clone(), Some(mask(k))),
+                    _ => (String::new(), None),
+                };
+                installed.push((*id, ns.itemWithTag(*id as isize), want));
+            }
+        }
+        for (id, item, (key, mask)) in installed {
+            let item = item.unwrap_or_else(|| panic!("item {id} missing"));
+            let got = item.keyEquivalent().to_string();
+            let got_mask = item.keyEquivalentModifierMask();
+            let ok = got == key && mask.is_none_or(|m| m == got_mask);
+            if !ok {
+                println!("FAIL item {id}: key={got:?} mask={got_mask:?}, want {key:?} {mask:?}");
+                failures.push(format!("restored {id}"));
+            }
+        }
+        for (title, key, mask) in [
+            ("Hide Kelp", "h", NSEventModifierFlags::Command),
+            (
+                "Hide Others",
+                "h",
+                NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+            ),
+        ] {
+            let item = top[0]
+                .itemWithTitle(&NSString::from_str(title))
+                .expect(title);
+            let (got, got_mask) = (
+                item.keyEquivalent().to_string(),
+                item.keyEquivalentModifierMask(),
+            );
+            if got != key || got_mask != mask {
+                println!("FAIL {title}: key={got:?} mask={got_mask:?}, want {key:?} {mask:?}");
+                failures.push(format!("restored {title}"));
+            }
+        }
+        let window = top
+            .iter()
+            .find(|m| m.title().to_string() == "Window")
+            .unwrap();
+        let minimize = window
+            .itemWithTitle(&NSString::from_str("Minimize"))
+            .expect("Minimize");
+        if minimize.keyEquivalent().to_string() != "m" {
+            failures.push("restored Minimize".to_owned());
+        }
+        println!(
+            "{} every key equivalent matches the spec",
+            if failures.len() == before {
+                "ok  "
+            } else {
+                "FAIL"
+            }
+        );
+
         assert!(failures.is_empty(), "failed cases: {failures:?}");
-        println!("macos_menu: {} cases passed", cases.len() + 5);
+        println!("macos_menu: {} cases passed", cases.len() + 9);
+    }
+
+    fn mask(k: &KeyEquivalent) -> NSEventModifierFlags {
+        let mut mask = NSEventModifierFlags::empty();
+        for (on, flag) in [
+            (k.command, NSEventModifierFlags::Command),
+            (k.shift, NSEventModifierFlags::Shift),
+            (k.option, NSEventModifierFlags::Option),
+            (k.control, NSEventModifierFlags::Control),
+        ] {
+            if on {
+                mask |= flag;
+            }
+        }
+        mask
+    }
+
+    fn shell_item(main_menu: &NSMenu, id: u32) -> objc2::rc::Retained<objc2_app_kit::NSMenuItem> {
+        main_menu
+            .itemArray()
+            .iter()
+            .filter_map(|item| item.submenu())
+            .find_map(|menu| menu.itemWithTag(id as isize))
+            .expect("item")
     }
 
     fn arrow(flags: NSEventModifierFlags) -> NSEventModifierFlags {
