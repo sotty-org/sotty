@@ -90,6 +90,9 @@ pub struct SidebarChrome {
     pub collapsed: bool,
     /// 分隔条能按住拖的区域（[`GRIP_WIDTH`] 宽、和侧栏一样高，全在侧栏里）；折叠时没有。
     pub grip: Option<Rect>,
+    /// 只在侧栏滑进滑出的中途有（[`sliding`]）：折叠后网格上方那一条。开关和 "+" 跟着侧栏
+    /// 平移，到了折叠时在这一条里的位置就停住（`tabbar::layout_for`）。
+    pub parked: Option<Rect>,
 }
 
 /// 侧栏现在多宽、是否折叠。宽度是用户要的宽度：窗口窄时实际画出来的会更窄（见
@@ -243,6 +246,7 @@ pub fn layout(input: &ChromeInput) -> Chrome {
         Some(SidebarChrome {
             collapsed,
             grip: (!collapsed).then(|| Rect::new(x, 0.0, gw, h)),
+            parked: None,
         })
     };
     let gw = GRIP_WIDTH.min(sidebar);
@@ -340,20 +344,28 @@ pub fn min_size(input: &ChromeInput, min_grid_height: f32) -> (f32, f32) {
 }
 
 /// 侧栏展开、收起动画中途画出来的布局（[`crate::sidebar_anim`]），只用来画，点击照旧按
-/// `target` 算。
+/// `target` 算。`open`、`shut` 是同一个窗口展开和折叠时的布局，`target` 是其中之一。
 ///
-/// 网格在动画开始时就是最终尺寸（`target.grid`，PTY 只 resize 一次），动画只平移：侧栏用
-/// 展开时的布局 `open`，露出 `shown`（0–1）那么多。左侧布局时网格贴着侧栏的右边一起移，
-/// 超出窗口的部分被裁掉；右侧布局时网格不动，侧栏盖在它上面滑。平移量取整到物理像素
-/// （`scale`），pane 的矩形只是整体挪动，大小不会因为取整变。上方布局没有侧栏，原样返回
-/// `target`。
-pub fn sliding(target: &Chrome, open: &Chrome, shown: f32, scale: f32) -> Chrome {
-    let hidden = open.tab_strip.w * (1.0 - shown.clamp(0.0, 1.0));
-    let hidden = if scale.is_finite() && scale > 0.0 {
-        (hidden * scale).round() / scale
-    } else {
-        hidden
+/// 网格在动画开始时就是最终尺寸（`target.grid` 的宽高，PTY 只 resize 一次），动画只平移：
+/// - 侧栏用展开时的布局，露出 `shown`（0–1）那么多；
+/// - 网格的 x：左侧布局时贴着侧栏的右边一起移，超出窗口的部分被裁掉；右侧布局时不动，侧栏
+///   盖在它上面滑；
+/// - 网格的 y 按 `shown` 在两端之间走：左侧布局折叠后网格上方多一条，展开时网格从顶边开始；
+///   右侧布局两端一样，不动；
+/// - 开关和 "+" 跟着侧栏走，到了折叠时的位置停住（[`SidebarChrome::parked`]）。
+///
+/// 平移量取整到物理像素（`scale`），pane 的矩形只是整体挪动，大小不会因为取整变。上方布局
+/// 没有侧栏，原样返回 `target`。
+pub fn sliding(target: &Chrome, open: &Chrome, shut: &Chrome, shown: f32, scale: f32) -> Chrome {
+    let shown = shown.clamp(0.0, 1.0);
+    let snap = |v: f32| {
+        if scale.is_finite() && scale > 0.0 {
+            (v * scale).round() / scale
+        } else {
+            v
+        }
     };
+    let hidden = snap(open.tab_strip.w * (1.0 - shown));
     let dx = match open.placement {
         TabPlacement::Top => return target.clone(),
         TabPlacement::Left => -hidden,
@@ -361,15 +373,21 @@ pub fn sliding(target: &Chrome, open: &Chrome, shown: f32, scale: f32) -> Chrome
     };
     let mut chrome = open.clone();
     chrome.tab_strip.x += dx;
-    if let Some(grip) = chrome.sidebar.as_mut().and_then(|s| s.grip.as_mut()) {
-        grip.x += dx;
+    if let Some(side) = chrome.sidebar.as_mut() {
+        if let Some(grip) = side.grip.as_mut() {
+            grip.x += dx;
+        }
+        side.parked = shut.title_strip;
     }
-    chrome.grid = match open.placement {
-        TabPlacement::Left => Rect {
-            x: chrome.tab_strip.x + chrome.tab_strip.w,
-            ..target.grid
-        },
-        _ => target.grid,
+    let x = match open.placement {
+        TabPlacement::Left => chrome.tab_strip.x + chrome.tab_strip.w,
+        _ => target.grid.x,
+    };
+    let y = shut.grid.y + snap((open.grid.y - shut.grid.y) * shown);
+    chrome.grid = Rect {
+        x,
+        y,
+        ..target.grid
     };
     chrome
 }
@@ -868,7 +886,8 @@ mod tests {
                 c.sidebar,
                 Some(SidebarChrome {
                     collapsed: true,
-                    grip: None
+                    grip: None,
+                    parked: None,
                 })
             );
             assert!(c.in_chrome(500.0, 10.0) && c.in_drag(500.0, 10.0));
@@ -900,7 +919,8 @@ mod tests {
     }
 
     /// 动画中途：侧栏按露出的比例滑，宽度不变；网格是最终的尺寸，左侧布局贴着侧栏的右边，
-    /// 右侧布局不动。两端和展开、收起后的布局对得上。
+    /// 右侧布局不动。网格的 y 左侧布局在两端之间走，右侧布局不动。两端和展开、收起后的布局
+    /// 对得上。
     #[test]
     fn sliding_moves_the_sidebar_and_keeps_the_final_grid() {
         for placement in [TabPlacement::Left, TabPlacement::Right] {
@@ -908,17 +928,20 @@ mod tests {
             let (open, shut) = (layout_sidebar(&i, false), layout_sidebar(&i, true));
             for (target, name) in [(&open, "opening"), (&shut, "closing")] {
                 let case = format!("{placement:?} {name}");
-                let full = sliding(target, &open, 1.0, 2.0);
+                let full = sliding(target, &open, &shut, 1.0, 2.0);
                 assert_eq!(full.tab_strip, open.tab_strip, "{case}");
-                let half = sliding(target, &open, 0.5, 2.0);
+                assert_eq!((full.grid.x, full.grid.y), (open.grid.x, open.grid.y));
+                let half = sliding(target, &open, &shut, 0.5, 2.0);
                 assert_eq!(half.tab_strip.w, open.tab_strip.w, "{case}");
                 assert_eq!((half.grid.w, half.grid.h), (target.grid.w, target.grid.h));
-                let hidden = sliding(target, &open, 0.0, 2.0);
+                let hidden = sliding(target, &open, &shut, 0.0, 2.0);
+                assert_eq!(hidden.grid.y, shut.grid.y, "{case}");
                 match placement {
                     TabPlacement::Left => {
                         assert_eq!(half.tab_strip.x, -110.0, "{case}");
                         assert_eq!(half.grid.x, 110.0, "{case}");
-                        assert_eq!(half.grid.y, target.grid.y, "{case}");
+                        assert_eq!((open.grid.y, shut.grid.y), (0.0, 32.0));
+                        assert_eq!(half.grid.y, 16.0, "{case}");
                         assert_eq!(full.grid.x, 220.0, "{case}");
                         assert_eq!(hidden.tab_strip.x + hidden.tab_strip.w, 0.0, "{case}");
                         assert_eq!(hidden.grid.x, 0.0, "{case}");
@@ -927,25 +950,31 @@ mod tests {
                         assert_eq!(half.tab_strip.x, 890.0, "{case}");
                         assert_eq!(half.grid, target.grid, "{case}");
                         assert_eq!(hidden.tab_strip.x, 1000.0, "{case}");
+                        assert_eq!(hidden.grid, target.grid, "{case}");
                     }
                 }
                 let grip = |c: &Chrome| c.sidebar.unwrap().grip.unwrap().x - c.tab_strip.x;
                 assert_eq!(grip(&half), grip(&open), "{case}");
+                // 开关和 "+" 停靠的那一条就是折叠后网格上方那一条。
+                assert_eq!(half.sidebar.unwrap().parked, shut.title_strip, "{case}");
             }
         }
         let top = layout_sidebar(&input(TabPlacement::Top), false);
-        assert_eq!(sliding(&top, &top, 0.3, 2.0), top);
+        assert_eq!(sliding(&top, &top, &top, 0.3, 2.0), top);
     }
 
-    /// 平移量取整到物理像素：1x 时整点，2x 时半点。
+    /// 平移量取整到物理像素：1x 时整点，2x 时半点。网格的 y 也一样。
     #[test]
     fn sliding_snaps_to_physical_pixels() {
         let i = input(TabPlacement::Left);
         let (open, shut) = (layout_sidebar(&i, false), layout_sidebar(&i, true));
         // 藏起来 220 × (1 - 0.3018) ≈ 153.6 pt：1x 取整到 154，2x 取整到 153.5。
-        assert_eq!(sliding(&shut, &open, 0.3018, 1.0).tab_strip.x, -154.0);
-        assert_eq!(sliding(&shut, &open, 0.3018, 2.0).tab_strip.x, -153.5);
-        assert_eq!(sliding(&shut, &open, 0.3018, 2.0).grid.x, 220.0 - 153.5);
+        assert_eq!(sliding(&shut, &open, &shut, 0.3018, 1.0).tab_strip.x, -154.0);
+        let at_2x = sliding(&shut, &open, &shut, 0.3018, 2.0);
+        assert_eq!(at_2x.tab_strip.x, -153.5);
+        assert_eq!(at_2x.grid.x, 220.0 - 153.5);
+        // 网格的 y：32 - 32 × 0.3018 ≈ 22.34，2x 取整到 22.5。
+        assert_eq!(at_2x.grid.y, 22.5);
     }
 
     /// 分隔条是那条 1 pt 的线加上侧栏那一边的 8 pt，和侧栏一样高；它归外壳，网格上一点也不占。

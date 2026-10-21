@@ -2113,13 +2113,16 @@ impl Session {
             self.sidebar_anim = None;
             return None;
         }
-        let open = chrome::layout(&ChromeInput {
-            sidebar_collapsed: false,
-            ..w.chrome_input
-        });
+        let side = |collapsed| {
+            chrome::layout(&ChromeInput {
+                sidebar_collapsed: collapsed,
+                ..w.chrome_input
+            })
+        };
         Some(chrome::sliding(
             &w.chrome,
-            &open,
+            &side(false),
+            &side(true),
             anim.shown(now),
             w.scale as f32,
         ))
@@ -2530,6 +2533,9 @@ impl Session {
             w.chrome = chrome::layout(&w.chrome_input);
             w.resized_at = Instant::now();
             w.tab_bar = None;
+            if w.chrome.sidebar.is_none() {
+                self.sidebar_anim = None;
+            }
         }
     }
 
@@ -2559,6 +2565,10 @@ impl Session {
         let chrome = chrome::layout(&input);
         if chrome == w.chrome {
             return;
+        }
+        // 换成了上方布局：侧栏没了，动画也不要了，不等下一帧画的时候才清。
+        if chrome.sidebar.is_none() {
+            self.sidebar_anim = None;
         }
         w.chrome = chrome;
         w.tab_bar = None;
@@ -3630,6 +3640,7 @@ impl Session {
         let status_ui = UiList::new(renderer.text_measurer());
         let scroll_ui = UiList::new(renderer.text_measurer());
         let split_ui = UiList::new(renderer.text_measurer());
+        self.sidebar_anim = None;
         self.window = Some(WindowState {
             id,
             renderer,
@@ -3710,6 +3721,7 @@ impl Session {
     /// 进程要退出了（系统退出时进程直接结束，Session 不会被 drop）：删掉 IPC 的 socket 文件、
     /// 命令行工具的目录和粘贴存的图片，放掉 pane（挂断子进程）。
     pub fn shutdown(&mut self) {
+        self.sidebar_anim = None;
         self.view_text.show(None);
         self.ipc = None;
         #[cfg(unix)]
@@ -7249,6 +7261,88 @@ mod tests {
         assert_eq!(pane_x(&h.app), 0.0);
         assert!(!frame_wanted(&h.app));
         assert_eq!(resizes(), before + 3);
+    }
+
+    /// 滑动中途网格的位置：左侧布局的 x、y 都在两端之间走（y 不在第一帧就跳到终点）；右侧
+    /// 布局网格的 x、y 都不动，侧栏盖在网格上滑。大小一直是终点的。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_grid_moves_smoothly_while_the_sidebar_slides() {
+        let between = |v: f32, a: f32, b: f32| a.min(b) < v && v < a.max(b);
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let clip = clipboard();
+            let mut app = session(&clip, Arc::new(NoWake));
+            app.config.window.tab_position = placement;
+            let mut h = offscreen_at(app, (1000, 600), 1.0);
+            open_fake_tab(&mut h.app, "exec sleep 30", None);
+            let grid = |app: &Session| app.window.as_ref().unwrap().chrome.grid;
+            for collapse in [true, false] {
+                let case = format!("{placement:?} collapse {collapse}");
+                let from = grid(&h.app);
+                let t0 = Instant::now();
+                h.app.perform(Action::ToggleSidebar);
+                assert_eq!(h.app.sidebar.collapsed, collapse, "{case}");
+                let to = grid(&h.app);
+                let half = crate::sidebar_anim::DURATION / 2;
+                let mid = h.app.sliding_chrome(t0 + half).expect(&case).grid;
+                assert_eq!((mid.w, mid.h), (to.w, to.h), "{case}");
+                if placement == TabPlacement::Left {
+                    assert_ne!(from.y, to.y, "{case}");
+                    assert!(between(mid.y, from.y, to.y), "{case}: {mid:?}");
+                    assert!(between(mid.x, from.x, to.x), "{case}: {mid:?}");
+                } else {
+                    assert_eq!((from.x, from.y), (to.x, to.y), "{case}");
+                    assert_eq!((mid.x, mid.y), (to.x, to.y), "{case}");
+                }
+                // 放完：清掉动画，下一次切换从头开始。
+                assert!(h.app.sliding_chrome(t0 + 4 * half).is_none(), "{case}");
+            }
+        }
+    }
+
+    /// 侧栏还在滑时按住终点布局的分隔条：动画停在终点，拖动从那里开始。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn pressing_the_grip_while_sliding_starts_a_drag() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+        // 先直接收起（减弱动态效果），再展开：展开的动画还在放。
+        h.app.set_reduce_motion(true);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(h.app.sidebar.collapsed);
+        h.app.set_reduce_motion(false);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(h.app.sidebar_anim.is_some());
+        let g = {
+            let w = h.app.window.as_ref().unwrap();
+            tab_layout(w, h.app.tabs.len(), h.app.tabs.active_index()).grip
+        };
+        assert!(g.w > 0.0);
+        let at = (f64::from(g.x + g.w / 2.0), f64::from(g.y + g.h / 2.0));
+        h.app.pointer_moved(WIN, at);
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+        assert!(h.app.sidebar_anim.is_none());
+        assert!(h.app.sidebar_drag.is_some());
+    }
+
+    /// 换成上方布局：侧栏没了，动画马上清掉，不等下一帧。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn moving_the_tabs_to_the_top_drops_the_animation() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(h.app.sidebar_anim.is_some());
+        h.app.config.window.tab_position = TabPlacement::Top;
+        h.app.relayout_if_changed();
+        assert!(h.app.sidebar_anim.is_none());
     }
 
     /// 菜单的 Enter/Exit Full Screen 照前端推来的标题栏几何回答；没有窗口时不算全屏。

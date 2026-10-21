@@ -195,17 +195,18 @@ pub fn layout_for(chrome: &Chrome, count: usize, scroll: f32) -> Layout {
     l.grip = side.grip.unwrap_or_default();
     let left = chrome.placement == TabPlacement::Left;
     // 开关和加号靠终端那一端；折叠后在网格上方那一条里：左侧布局紧跟红绿灯，右侧布局在最右端。
-    let (toggle, plus) = match (side.collapsed, chrome.title_strip) {
-        (true, Some(t)) => {
-            let start = t.x + chrome.reserve_x.max(BUTTON_INSET);
-            let span = (start.min(t.x + t.w), t.x + t.w);
-            if left {
-                header_buttons(span, t.y, chrome.strip_height, Anchor::Start(0.0), true)
-            } else {
-                let anchor = Anchor::End(BUTTON_INSET_STRIP);
-                header_buttons(span, t.y, chrome.strip_height, anchor, true)
-            }
+    let parked = |t: Rect| {
+        let start = t.x + chrome.reserve_x.max(BUTTON_INSET);
+        let span = (start.min(t.x + t.w), t.x + t.w);
+        if left {
+            header_buttons(span, t.y, chrome.strip_height, Anchor::Start(0.0), true)
+        } else {
+            let anchor = Anchor::End(BUTTON_INSET_STRIP);
+            header_buttons(span, t.y, chrome.strip_height, anchor, true)
         }
+    };
+    let (toggle, plus) = match (side.collapsed, chrome.title_strip) {
+        (true, Some(t)) => parked(t),
         _ => {
             let (start, anchor) = if left {
                 (chrome.reserve_x, Anchor::End(BUTTON_INSET))
@@ -213,7 +214,18 @@ pub fn layout_for(chrome: &Chrome, count: usize, scroll: f32) -> Layout {
                 (0.0, Anchor::Start(BUTTON_INSET))
             };
             let span = (bar.x + start.clamp(0.0, bar.w), bar.x + bar.w);
-            header_buttons(span, bar.y, chrome.strip_height, anchor, true)
+            let (mut toggle, mut plus) =
+                header_buttons(span, bar.y, chrome.strip_height, anchor, true);
+            // 侧栏滑进滑出的中途：按钮跟着侧栏走，走到折叠时的位置就停住，不当场出现或消失。
+            if let Some(t) = side.parked {
+                let (at_toggle, at_plus) = parked(t);
+                let stop = |r: &mut Rect, at: Rect| {
+                    r.x = if left { r.x.max(at.x) } else { r.x.min(at.x) };
+                };
+                stop(&mut toggle, at_toggle);
+                stop(&mut plus, at_plus);
+            }
+            (toggle, plus)
         }
     };
     l.toggle = toggle;
@@ -1690,6 +1702,40 @@ mod tests {
             sidebar_collapsed: collapsed,
             min_grid_width: 300.0,
         })
+    }
+
+    /// 侧栏滑进滑出的中途，开关和 "+" 跟着侧栏走，走到折叠时的位置就停住：两端和展开、折叠
+    /// 时的位置一样，中间一路单调，不会当场出现或消失。
+    #[test]
+    fn header_buttons_ride_the_sidebar_and_park() {
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let (open, shut) = (
+                side_chrome(placement, 1000.0, false),
+                side_chrome(placement, 1000.0, true),
+            );
+            let (open_l, shut_l) = (layout_for(&open, 3, 0.0), layout_for(&shut, 3, 0.0));
+            let at = |shown: f32| {
+                let c = crate::chrome::sliding(&shut, &open, &shut, shown, 2.0);
+                let l = layout_for(&c, 3, 0.0);
+                (l.toggle, l.plus)
+            };
+            assert_eq!(at(1.0), (open_l.toggle, open_l.plus), "{placement:?}");
+            assert_eq!(at(0.0), (shut_l.toggle, shut_l.plus), "{placement:?}");
+            let mut last = at(1.0).0.x;
+            for k in (0..=20).rev() {
+                let (toggle, plus) = at(k as f32 / 20.0);
+                assert!(toggle.w > 0.0 && plus.w > 0.0, "{placement:?} {k}");
+                assert_eq!(plus.x - toggle.x, BUTTON_W + BUTTON_GAP);
+                let moved = toggle.x - last;
+                match placement {
+                    TabPlacement::Left => assert!(moved <= 0.0, "{k}: {moved}"),
+                    _ => assert!(moved >= 0.0, "{k}: {moved}"),
+                }
+                last = toggle.x;
+            }
+            // 中途已经停住：侧栏还露着一点，按钮已经在折叠时的位置。
+            assert_eq!(at(0.1), at(0.0), "{placement:?}");
+        }
     }
 
     const LIGHTS: Rect = Rect {
