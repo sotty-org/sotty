@@ -200,7 +200,7 @@ pub struct Frame<'r> {
 }
 
 impl Renderer {
-    /// `target` 通常是 `Arc<winit::Window>`；平台原生 UI 时也可以是 NSView 的句柄。`size` 是物理像素。
+    /// `target` 通常是 `Arc<winit::Window>`；宿主只有原生指针时用 [`Renderer::new_unsafe`]。`size` 是物理像素。
     pub fn new(
         ctx: Arc<GpuContext>,
         target: impl Into<wgpu::SurfaceTarget<'static>>,
@@ -213,6 +213,38 @@ impl Renderer {
             .instance
             .create_surface(target)
             .context("create_surface 失败")?;
+        Self::with_surface(ctx, surface, size, scale_factor, cfg, waker)
+    }
+
+    /// 宿主直接给原生指针时用：Swift 外壳把 NSView 或它的 CAMetalLayer 交过来（macos-shell.md §3.5）。
+    /// 其余同 [`Renderer::new`]。
+    ///
+    /// # Safety
+    ///
+    /// `target` 里的指针必须指向活着的对象（`CoreAnimationLayer` 要是 CAMetalLayer），并且在返回的
+    /// Renderer drop 之前一直有效。
+    pub unsafe fn new_unsafe(
+        ctx: Arc<GpuContext>,
+        target: wgpu::SurfaceTargetUnsafe,
+        size: (u32, u32),
+        scale_factor: f64,
+        cfg: RenderConfig,
+        waker: Waker,
+    ) -> anyhow::Result<Renderer> {
+        // SAFETY: 调用方保证 target 有效、活得比 Renderer 久
+        let surface =
+            unsafe { ctx.instance.create_surface_unsafe(target) }.context("create_surface 失败")?;
+        Self::with_surface(ctx, surface, size, scale_factor, cfg, waker)
+    }
+
+    fn with_surface(
+        ctx: Arc<GpuContext>,
+        surface: wgpu::Surface<'static>,
+        size: (u32, u32),
+        scale_factor: f64,
+        cfg: RenderConfig,
+        waker: Waker,
+    ) -> anyhow::Result<Renderer> {
         let caps = surface.get_capabilities(&ctx.adapter);
         // 非 sRGB 格式：在 sRGB 空间混合，观感接近 macOS 原生终端（render-proto 的结论）
         let format = caps

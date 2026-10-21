@@ -1,0 +1,76 @@
+//! 宿主直接交 CAMetalLayer 时（Swift 外壳，macos-shell.md §3.5）走 `Renderer::new_unsafe`：
+//! layer 按我们的配置设好、改尺寸后仍然保持，并且真的能取 drawable、present。
+//! 不开窗口：layer 不挂在任何窗口上，wgpu 也就不做遮挡检查，照样能取到 drawable。
+#![cfg(target_os = "macos")]
+
+use std::sync::Arc;
+
+use kelp_core::RenderSnapshot;
+use kelp_render::{FrameOutcome, GpuContext, PaneView, RenderConfig, Renderer};
+use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
+use objc2_quartz_core::{CAMetalLayer, kCAGravityTopLeft};
+
+/// 画一帧；字形还在 worker 里时（NeedsRedraw）再画，直到真正 present
+fn present_one(r: &mut Renderer) {
+    let mut snap = RenderSnapshot::default();
+    let grid = r.grid_size();
+    snap.reset(grid.cols, grid.rows);
+    let mut pane = PaneView::default();
+    for _ in 0..20 {
+        let rect = r.window_rect();
+        let mut f = r.begin_frame();
+        f.pane(&mut pane, &mut snap, rect);
+        match f.present() {
+            FrameOutcome::Presented(_) => return,
+            FrameOutcome::NeedsRedraw(_) => continue,
+            FrameOutcome::Skipped(why) => panic!("frame skipped: {why:?}"),
+        }
+    }
+    panic!("20 帧内没有 present");
+}
+
+fn assert_configured(layer: &CAMetalLayer, size: (u32, u32), latency: u32) {
+    let d = layer.drawableSize();
+    assert_eq!((d.width as u32, d.height as u32), size, "drawableSize");
+    assert!(layer.device().is_some(), "layer 没有设 device");
+    assert_eq!(&*layer.contentsGravity(), unsafe { kCAGravityTopLeft });
+    let cs = layer
+        .colorspace()
+        .and_then(|cs| CGColorSpace::name(Some(&cs)));
+    assert!(
+        cs.is_some_and(|n| &*n == unsafe { kCGColorSpaceSRGB }),
+        "colorspace 不是 sRGB"
+    );
+    // wgpu-hal 按 desired_maximum_frame_latency + 1 设 drawable 个数（macos-shell.md §1.1）
+    assert_eq!(layer.maximumDrawableCount(), latency as usize + 1);
+}
+
+#[test]
+fn renderer_drives_a_host_owned_metal_layer() {
+    let layer = CAMetalLayer::new();
+    let cfg = RenderConfig::default();
+    let latency = cfg.frame_latency;
+    let ptr = &*layer as *const CAMetalLayer as *mut std::ffi::c_void;
+    // SAFETY: layer 是 CAMetalLayer，活到函数结束，renderer 在它之前 drop
+    let mut r = unsafe {
+        Renderer::new_unsafe(
+            GpuContext::new().unwrap(),
+            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
+            (640, 400),
+            2.0,
+            cfg,
+            Arc::new(|| {}),
+        )
+    }
+    .unwrap();
+    assert_configured(&layer, (640, 400), latency);
+    assert!(!layer.presentsWithTransaction());
+    present_one(&mut r);
+
+    // 改尺寸：重新 configure 以后 gravity、colorspace 仍是我们的设置，并且进入同步 present
+    r.resize((800, 500));
+    assert_configured(&layer, (800, 500), latency);
+    assert!(layer.presentsWithTransaction());
+    present_one(&mut r);
+    drop(r);
+}
