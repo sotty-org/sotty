@@ -1,6 +1,6 @@
 #!/bin/sh
-# 打包 Kelp.app：release 构建的 app 和 `kelp` 命令行、Info.plist、占位图标、shell integration 脚本、
-# 第三方许可全文。
+# 打包 Kelp.app：release 构建的 app 和 `kelp` 命令行（去掉符号表）、Info.plist、图标、shell
+# integration 脚本、第三方许可全文；两个可执行文件的 dSYM 放在 Kelp.app 旁边。
 # 只做 ad-hoc 签名（不用证书、不公证），只打本机架构。
 # 用法：scripts/package-macos.sh [输出目录]，默认 <target 目录>/release/bundle。相对路径按调用时的
 # 当前目录算。
@@ -44,6 +44,16 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 # kelp-cli 的 `kelp` 软链接，zsh 集成把这个目录加进 PATH，用户自己配的 agent hook 调 `kelp`。
 cp "$target/release/kelp-app" "$app/Contents/MacOS/Kelp"
 cp "$target/release/kelp" "$app/Contents/MacOS/kelp-cli"
+
+# 去掉符号表，包小约 1.9 MB。先用 dsymutil 把符号存成 dSYM，放在输出目录里、不进 .app，崩溃时
+# 用它还原函数名（docs/design/kelp-shell.md §11）。release 没开调试信息，dSYM 里只有符号表、没有
+# 行号，dsymutil 会警告 "no debug symbols"，这是预期的，只在失败时才打印它的输出。strip 会让
+# 链接器的签名失效，所以放在 codesign 之前。
+for bin in Kelp kelp-cli; do
+    dsymutil "$app/Contents/MacOS/$bin" -o "$tmp/$bin.dSYM" 2>"$tmp/dsymutil.log" ||
+        { cat "$tmp/dsymutil.log" >&2; exit 1; }
+    strip "$app/Contents/MacOS/$bin"
+done
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -104,10 +114,13 @@ codesign --verify --strict "$app"
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.Kelp.app.XXXXXX")
 ditto "$app" "$stage/Kelp.app"
+ditto "$tmp/Kelp.dSYM" "$stage/Kelp.dSYM"
+ditto "$tmp/kelp-cli.dSYM" "$stage/kelp-cli.dSYM"
 codesign --verify --strict "$stage/Kelp.app"
-rm -rf "$final"
+rm -rf "$final" "$out/Kelp.dSYM" "$out/kelp-cli.dSYM"
 mv "$stage/Kelp.app" "$final"
+mv "$stage/Kelp.dSYM" "$stage/kelp-cli.dSYM" "$out/"
 app=$final
 # Finder 和 Dock 按修改时间刷新图标缓存。
 touch "$app"
-echo "wrote $app ($version)"
+echo "wrote $app ($version) and its dSYMs in $out"

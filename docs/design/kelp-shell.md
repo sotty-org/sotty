@@ -399,7 +399,8 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 打不开时要看得到：`d=$(mktemp -d); mkdir -p $d/kelp; ln -s $d/gone.toml $d/kelp/config.toml; XDG_CONFIG_HOME=$d cargo run -p kelp-app`，按 ⌘,：弹出 "Could not open the settings file"，说明里写着是指向不存在文件的符号链接，`$d` 里没有多出 `gone.toml`。把链接换成目录（`rm $d/kelp/config.toml; mkdir $d/kelp/config.toml`）再按 ⌘,：提示 "it is not a regular file"。
 17. 双击间隔：系统设置 → 鼠标（或触控板）里把"连按速度"调到最慢，重启 Kelp，在一个单词上慢慢点两下，应该选中整个单词；调回默认后，同样慢的两下只是单击。
 18. 打包好的 app（§11）：跑 `scripts/package-macos.sh`，在 Finder 里双击 `target/release/bundle/Kelp.app`。
-   - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是占位图标（深色圆角方块加绿色的 `>_`）；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；
+   - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是白底上绿色的像素 K；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；
+   - 可执行文件剥过符号表（§11）：开几个 tab、⌘, 打开设置窗口都正常；`target/release/bundle` 里 Kelp.app 旁边有 `Kelp.dSYM` 和 `kelp-cli.dSYM`；
    - `ls Kelp.app/Contents/MacOS` 里有 `Kelp` 和 `kelp-cli` 两个文件，`Kelp.app/Contents/MacOS/kelp-cli --help` 打印用法；活动监视器里进程名是 Kelp；
    - 在 Kelp 里跑 `locale`，`LC_CTYPE` 是 UTF-8；`echo $TERM_PROGRAM` 是 Kelp；
    - 在 Kelp 的 zsh 里跑 `whence -p kelp`：是 `$KELP_BIN_DIR/kelp`，`echo $path[1]` 就是 `$KELP_BIN_DIR`（要等 kelp-aa 建软链接的改动合进来）；`kelp session list` 能列出这个 Kelp 的 pane；`"/path/to/Kelp.app/Contents/MacOS/kelp-cli" session list` 结果一样；
@@ -924,6 +925,21 @@ pub enum Place {
   - `Contents/Info.plist`：脚本里生成，版本号取 kelp-app 的 Cargo 版本，`plutil -lint` 检查；
   - `Contents/Resources/Kelp.icns`：白色圆角方块上一个绿色的像素 K（用户选的白底版本），不用 sparkles。打包时直接拷 `assets/icon/Kelp.icns`。`assets/icon/` 里提交了各尺寸的 PNG 和 icns，由 `scripts/make-icon.py`（只用 Python 标准库，每个尺寸单独画，icns 用 `iconutil` 合成）生成，改了脚本要重新生成并一起提交；
   - `Contents/Resources/THIRD_PARTY_LICENSES.html`：`scripts/third-party-licenses.sh` 生成，包括 cargo-about 收集的依赖和登记过的 vendor、移植代码。
+- 符号表：
+  - 打包时先用 `dsymutil` 给 `Kelp` 和 `kelp-cli` 各生成一个 dSYM，再 `strip` 掉两个可执行文件的符号表，然后才签名（strip 会让链接器的签名失效）。dSYM 放在输出目录里 Kelp.app 的旁边（`Kelp.dSYM`、`kelp-cli.dSYM`），不进 .app。每次打包都换成新的，和这次的 Kelp.app 配套。
+  - release 没开调试信息（`[profile.release]` 没设 `debug`），所以 dSYM 里只有符号表：能还原函数名，没有文件名和行号。`dsymutil` 会警告 "no debug symbols in executable"，这是预期的，脚本只在它失败时打印输出。
+  - 崩溃时还原函数名：
+    1. 先确认 dSYM 和崩溃的是同一次构建：`dwarfdump --uuid Kelp.dSYM` 的 UUID 要和崩溃报告（`~/Library/Logs/DiagnosticReports/Kelp-*.ips`）里 `usedImages` 中 Kelp 那一项的 `uuid` 相同。不同就还原不了。【实测】同一个提交连打两次包，Kelp 的 UUID 不同（脚本每次都让两个 crate 重新链接），重新打包也拿不回旧的 dSYM。所以发给别人的每一版，都要把它的 dSYM 一起留下来。
+    2. 报告里的每一帧给的是 `imageIndex`（指向 `usedImages` 里的哪一项）和 `imageOffset`（十进制，相对这个映像开头的偏移）。挑出属于 Kelp 的帧，把偏移加上 `0x100000000`（arm64 可执行文件 `__TEXT` 的默认起点）换成十六进制，再跑 `atos -o Kelp.dSYM/Contents/Resources/DWARF/Kelp -arch arm64 -l 0x100000000 <地址…>`。【实测】`-l` 只认十六进制，传十进制的 `base` 时原样返回地址，不报错。kelp-cli 同理，用 `kelp-cli.dSYM`。
+    3. 还原出来的是 Rust 的 v0 改编名（`_RINv…`）。能看出 crate、模块和函数名，比如 `…8kelp_app3appNtB2H_3App13open_settings…`；要完整还原可以用 `rustfilt`。【待验证】本机没装 rustfilt，没试过。
+  - 【推断】剥过之后，进程自己打的 panic backtrace（`RUST_BACKTRACE`）里没有函数名，要按上面的步骤用 dSYM 还原。
+  - 【实测】打包（174859de 之上，arm64，macOS 27）：
+    - `Kelp` 从 10,054,976 字节降到 8,063,216 字节（少 1,991,760，约 20%）；`kelp-cli` 从 1,053,008 降到 861,088；
+    - 整个 Kelp.app（`du -k`）从 11,232 KB 降到 9,164 KB；dSYM 分别是 2,512 KB 和 268 KB；
+    - 剥过的 `Kelp` 用 `nm` 看只剩 758 个外部符号，dSYM 里有 17,437 个；dSYM 和可执行文件的 UUID 相同；
+    - `codesign --verify --strict` 通过；`minos` 仍是 14.0；剥过的 `kelp-cli --help` 照常运行；`atos` 能用 dSYM 还原出函数名；
+    - 再打一次包，旧的 dSYM 被换成新的，和新的 Kelp UUID 相同，输出目录里没有留下别的东西。
+  - 【待验证】剥过的 Kelp.app 启动、开 tab、开设置窗口：要弹窗口，留给手动验证（§7 第 18 条）。【限制】本机的 `atos` 对剥过、旁边没有 dSYM 的二进制也还原出了函数名，即使先把 dSYM 挪走、改到别的目录也一样。【推断】CoreSymbolication 按 UUID 缓存了之前读过的符号，所以这个现象不能说明二进制里还剩符号，以 `nm` 为准。
 - 签名：
   - 【实测】链接器只给可执行文件签了 ad-hoc 名，不包括 Info.plist 和资源，`codesign -v Kelp.app` 报 "code has no resources but signature indicates they must be present"，标识是每次构建都变的 `kelp_app-<hash>`；
   - 所以脚本最后用 `codesign --sign -` 重签整个包，标识变成 bundle id，`codesign --verify --strict` 通过。不用证书，不是 Developer ID 签名。
