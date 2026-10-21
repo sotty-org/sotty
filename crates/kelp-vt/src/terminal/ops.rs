@@ -137,9 +137,9 @@ impl State {
         // 连续几个码点接在同一个 cluster 上时，带着上一次的断字状态，不用每次从格子里重放。
         let mut tail = None;
         // 前一格是可打印 ASCII 时，多数字符不用找格子就知道接不上（见 `single_breaks_ascii`）。
-        // 只对这一段的第一个字符成立。
+        // 只对这一段的第一个字符成立。2027 关时用不到，先看 `clusters`，不去读光标。
         let mut after_ascii =
-            after_ascii && (autowrap || (self.screen().cursor.x as usize) < cols - 1);
+            clusters && after_ascii && (autowrap || (self.screen().cursor.x as usize) < cols - 1);
         while let Some(first) = next {
             let pf = unicode::props(first);
             let ascii_before = std::mem::take(&mut after_ascii);
