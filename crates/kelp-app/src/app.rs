@@ -1223,7 +1223,13 @@ impl App {
                 .map(drop)
         };
         let family = self.config.font.family.clone();
-        if let Some(report) = with_font_problems(report, missing_fonts, family, spawn) {
+        if let Some(report) = with_font_problems(
+            report,
+            missing_fonts,
+            family,
+            installed_font_families,
+            spawn,
+        ) {
             self.finish_problems(generation, report);
         }
     }
@@ -3388,20 +3394,20 @@ impl Begun {
 /// 在后台线程上把装不上的字体的说明补进报告（[`App::report_problems`]）。
 type FontJob = Box<dyn FnOnce() -> ProblemReport + Send>;
 
-/// 把装不上的字体的说明补进报告。猜写错的名字要列已安装的字体，交给 `spawn` 在后台跑；起不了
-/// 线程时（`spawn` 返回 Err）在这里补上不带猜名的说明，返回 Some 让调用方马上结束报告。
-/// 列字体时 panic 也退回不带猜名的说明。
+/// 把装不上的字体的说明补进报告。猜写错的名字要列已安装的字体（`installed`，正式代码里是
+/// [`installed_font_families`]），交给 `spawn` 在后台跑；起不了线程时（`spawn` 返回 Err）在这里
+/// 补上不带猜名的说明，返回 Some 让调用方马上结束报告。列字体时 panic 也退回不带猜名的说明。
 fn with_font_problems(
     report: ProblemReport,
     missing: Vec<String>,
     family: String,
+    installed: fn() -> Vec<String>,
     spawn: impl FnOnce(FontJob) -> std::io::Result<()>,
 ) -> Option<ProblemReport> {
     let fallback = (report.clone(), missing.clone(), family.clone());
     let job: FontJob = Box::new(move || {
         let mut report = report;
-        let hinted =
-            std::panic::catch_unwind(|| font_problems(&missing, &family, installed_font_families));
+        let hinted = std::panic::catch_unwind(|| font_problems(&missing, &family, installed));
         report.problems.extend(match hinted {
             Ok(problems) => problems,
             Err(_) => {
@@ -4632,6 +4638,7 @@ mod tests {
             report.clone(),
             missing.clone(),
             missing[0].clone(),
+            Vec::new,
             |_job| Err(std::io::Error::other("no threads")),
         )
         .unwrap();
@@ -4640,12 +4647,48 @@ mod tests {
             ["bad", "Font not found: No Such Font 13, using Menlo"]
         );
         let mut handed = None;
-        let started = with_font_problems(report, missing, "x".into(), |job| {
+        let started = with_font_problems(report, missing, "x".into(), Vec::new, |job| {
             handed = Some(job);
             Ok(())
         });
         assert!(started.is_none());
         assert!(handed.is_some());
+    }
+
+    /// 后台线程上的那份活：列已安装的字体用来猜名；列字体时 panic 不能把报告丢掉，退回不带
+    /// 猜名的说明（`with_font_problems` 里的 catch_unwind）。
+    #[test]
+    fn the_font_job_hints_and_survives_a_panicking_font_list() {
+        let missing = vec!["Menlo 13".to_owned()];
+        let report = problem_report(&["bad"], ReportKind::Startup);
+        let job = |installed: fn() -> Vec<String>| {
+            let mut handed = None;
+            let started = with_font_problems(
+                report.clone(),
+                missing.clone(),
+                "Menlo 13".into(),
+                installed,
+                |job| {
+                    handed = Some(job);
+                    Ok(())
+                },
+            );
+            assert!(started.is_none());
+            handed.expect("handed to the thread")()
+        };
+        let menlo = || vec!["Menlo".to_owned()];
+        assert_eq!(
+            job(menlo).problems,
+            [
+                "bad",
+                "Font not found: Menlo 13, using Menlo. Font names don't include a size; try \"Menlo\""
+            ]
+        );
+        let panics = || -> Vec<String> { panic!("listing fonts failed") };
+        assert_eq!(
+            job(panics).problems,
+            ["bad", "Font not found: Menlo 13, using Menlo"]
+        );
     }
 
     /// 配置里写了没装的字体：主字体说明改用了 Menlo，回退列表里的说明跳过了。
