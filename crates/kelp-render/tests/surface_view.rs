@@ -1,12 +1,59 @@
 //! 宿主给 NSView 时（macos-shell.md §3.5、§6 第 1 项）走 `Renderer::new_unsafe` 的 AppKit 句柄：
 //! wgpu 让 view 带上 layer，再插一个 CAMetalLayer 子 layer，用 KVO 跟着 view 的 bounds 和
 //! contentsScale。这里验证子 layer 按我们的配置设好、跟着 view 改尺寸和 scale，并且真的能 present。
-//! 不开窗口：view 不在任何窗口里，wgpu 也就不做遮挡检查。
+//! 不开窗口：view 不在任何窗口里，wgpu 也就不做遮挡检查。测试进程会建出 NSApplication，并在
+//! LaunchServices 注册成 BackgroundOnly（`lsappinfo` 实测；推断是 `setWantsLayer:` 引起的），
+//! 但不开窗口、不进 Dock、不成为前台。
 //!
 //! raw-window-metal 只能在主线程碰 NSView，所以这个测试不用默认 harness（Cargo.toml 里 `harness = false`）。
+//! `main` 开头自己处理 libtest 的参数，nextest、IDE 这类先 `--list` 再挑着跑的工具才不会出错。
+
+#[cfg(target_os = "macos")]
+const NAME: &str = "surface_view";
+
+/// 按 libtest 的参数决定要不要跑：`--list` 时按 libtest 的格式列出测试名后返回 false；
+/// `--ignored`（这里没有被忽略的测试）、过滤词不匹配、`--skip` 匹配时返回 false
+#[cfg(target_os = "macos")]
+fn should_run() -> bool {
+    let (mut list, mut ignored, mut exact) = (false, false, false);
+    let (mut filters, mut skips) = (Vec::new(), Vec::new());
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--list" => list = true,
+            "--ignored" => ignored = true,
+            "--exact" => exact = true,
+            "--skip" => skips.extend(it.next()),
+            "--format" | "--test-threads" | "--color" | "--logfile" | "--shuffle-seed" | "-Z" => {
+                it.next();
+            }
+            _ if a.starts_with('-') => {}
+            _ => filters.push(a),
+        }
+    }
+    let hit = |f: &String| {
+        if exact {
+            f == NAME
+        } else {
+            NAME.contains(f.as_str())
+        }
+    };
+    let selected =
+        !ignored && (filters.is_empty() || filters.iter().any(hit)) && !skips.iter().any(hit);
+    if list {
+        if selected {
+            println!("{NAME}: test");
+        }
+        return false;
+    }
+    selected
+}
 
 #[cfg(target_os = "macos")]
 fn main() {
+    if !should_run() {
+        return;
+    }
     use std::ptr::NonNull;
     use std::sync::Arc;
 
