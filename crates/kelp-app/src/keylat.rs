@@ -12,6 +12,9 @@
 //! SHELL=/bin/cat XDG_CONFIG_HOME=$(mktemp -d) ROUNDS=10 N=2000 \
 //!   cargo run -p kelp-app --release --features keylat
 //! ```
+//!
+//! 打开这个 feature 编出来的 app（包括 `--all-features`）只能用来量，不能当日常的 app 用：
+//! SHELL 不是 `cat` 就直接 `exit 2`，窗口也不显示，提示和确认的 sheet 不挂、只记日志。
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -155,5 +158,6 @@ fn drive(ns_view: NonNull<c_void>) {
         pct(&mut whole, 0.9),
         pct(&mut whole, 0.99)
     );
+    assert!(!window.isVisible(), "keylat must not show the window");
     std::process::exit(0);
 }

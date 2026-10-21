@@ -1,8 +1,8 @@
 //! 发给前端的效果，和前端回答的同步查询（`docs/design/macos-shell.md` §3.3、§3.6）。
 //!
 //! 通知一律排进 [`EffectQueue`]，在 Session 的调用返回、借用释放之后由前端派发
-//! （[`EffectQueue::drain`]）；按键写 PTY 这类热路径不是效果，留在 Session 里。带返回值的查询走
-//! [`Host`] 的同步方法。
+//! （[`EffectQueue::drain`]）；按键写 PTY 这类热路径不是效果，留在 Session 里。带返回值的查询，
+//! 以及 Session 之后还会读回来的外部状态的写入（剪贴板），走 [`Host`] 的同步方法。
 
 use std::path::PathBuf;
 
@@ -21,7 +21,7 @@ pub enum CursorShape {
 }
 
 /// 交给前端的一件事。前端按顺序做，做完不回报（要回报的经各自的入口回来，比如 sheet）。
-#[derive(Debug)]
+/// Debug 手写：标题只给字节数（可能含命令行参数、路径）。
 pub enum Effect {
     /// 要画一帧。前端合并：一轮里来多少次都只画一次。
     RequestFrame,
@@ -40,7 +40,6 @@ pub enum Effect {
     DockBadge(Option<String>),
     /// 让 Dock 图标跳一下（app 不在前台时有 tab 要用户处理）。
     RequestAttention,
-    ClipboardWrite(String),
     /// 用文本编辑器打开（Settings 里的 Open settings file）。打不开时前端经主线程队列报
     /// `SettingsFailed`。
     OpenTextEditor(PathBuf),
@@ -63,12 +62,44 @@ pub enum Effect {
     Quit,
 }
 
-/// 前端回答的同步查询。在 Session 被借用期间调用，所以实现里**不能回调 Session**
-/// （Swift 外壳是不能调回 `kelp_*`；kelp-ffi 在 debug 构建里检测到就 panic）。只放带返回值、
-/// 必须当场回答的东西，通知一律走 [`Effect`]。
+/// 前端当场回答的调用。在 Session 被借用期间调用，所以实现里**不能回调 Session**
+/// （Swift 外壳是不能调回 `kelp_*`；kelp-ffi 在 debug 构建里检测到就 panic），也不能转 run loop。
+/// 只放两类：带返回值、必须当场回答的查询；Session 之后还会读回来的外部状态的写入（排进队列
+/// 的话，同一批里先写后读会读到旧内容）。其余通知一律走 [`Effect`]。
 pub trait Host {
     /// 剪贴板里的文字。没有或者读不到时是 None（读失败由实现记日志）。
     fn clipboard_read(&mut self) -> Option<String>;
+    /// 把文字写进剪贴板（复制选区、OSC 52）。写失败由实现记日志。
+    fn clipboard_write(&mut self, text: String);
+}
+
+impl std::fmt::Debug for Effect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RequestFrame => f.write_str("RequestFrame"),
+            Self::SetTitle(title) => write!(f, "SetTitle({} bytes)", title.len()),
+            Self::ToggleFullscreen => f.write_str("ToggleFullscreen"),
+            Self::SetBackground(rgb) => f.debug_tuple("SetBackground").field(rgb).finish(),
+            Self::SetCursor(shape) => f.debug_tuple("SetCursor").field(shape).finish(),
+            Self::SetImeRect(rect) => f.debug_tuple("SetImeRect").field(rect).finish(),
+            Self::ImeCancel => f.write_str("ImeCancel"),
+            Self::SetTooltip(text) => f.debug_tuple("SetTooltip").field(text).finish(),
+            Self::DockBadge(label) => f.debug_tuple("DockBadge").field(label).finish(),
+            Self::RequestAttention => f.write_str("RequestAttention"),
+            Self::OpenTextEditor(path) => f.debug_tuple("OpenTextEditor").field(path).finish(),
+            Self::OpenSettingsWindow => f.write_str("OpenSettingsWindow"),
+            Self::TitlebarPress => f.write_str("TitlebarPress"),
+            Self::PopupMenu { items, at, facts } => f
+                .debug_struct("PopupMenu")
+                .field("items", items)
+                .field("at", at)
+                .field("facts", facts)
+                .finish(),
+            Self::Sheet(effect) => f.debug_tuple("Sheet").field(effect).finish(),
+            Self::ReplyTerminate(ok) => f.debug_tuple("ReplyTerminate").field(ok).finish(),
+            Self::Quit => f.write_str("Quit"),
+        }
+    }
 }
 
 /// 效果队列。Session 往里推，前端用 [`EffectQueue::drain`] 取到空。两块缓冲区交换着用，稳态下
@@ -203,6 +234,12 @@ mod tests {
                 q.batch.capacity()
             );
         }
+    }
+
+    #[test]
+    fn debug_output_hides_titles() {
+        let shown = format!("{:?}", Effect::SetTitle("ssh secret-host".into()));
+        assert_eq!(shown, "SetTitle(15 bytes)");
     }
 
     #[test]

@@ -3,12 +3,12 @@
 //! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 appcore 的 [`MainQueue`] 把唤醒和内核事件送回来。
 //! 渲染器还没接入，`RedrawRequested` 里只刷新快照。
 
+use std::cell::Cell;
 #[cfg(target_os = "macos")]
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitStatus;
-#[cfg(target_os = "macos")]
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -277,6 +277,18 @@ impl WindowState {
             _ => None,
         };
         let main_tx = main_tx.clone();
+        // keylat 量按键时窗口是隐藏的：挂 sheet 会把它带出来（缺字体之类的提示），只记日志，
+        // 当作已经收起。
+        let ns_view = if cfg!(feature = "keylat") {
+            let title = match &sheet {
+                SheetSpec::Dialog(d) => &d.title,
+                SheetSpec::Notice(n) => &n.title,
+            };
+            info!("keylat: not showing sheet {title:?}");
+            None
+        } else {
+            ns_view
+        };
         let Some(ns_view) = ns_view else {
             main_tx.send(match sheet {
                 SheetSpec::Dialog(_) => UserEvent::DialogResult {
@@ -350,8 +362,8 @@ pub struct App {
     /// 要画一帧（[`App::redraw`]）。不排进队列：一轮里可能请求很多次，派发时合成一次
     /// [`Effect::RequestFrame`]。
     frame_wanted: Cell<bool>,
-    /// 同步查询（剪贴板）的 winit 实现，剪贴板写也由它做。
-    host: WinitHost,
+    /// 同步调用（剪贴板读写）。winit 前端是 [`WinitHost`]，测试换成假的。
+    host: Box<dyn Host>,
     /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
     config: Config,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
@@ -472,6 +484,7 @@ impl App {
     /// `core_factory` 为 `None` 时只开窗口和 tab，不启动 shell（还没有可用的内核后端）。
     pub fn new(
         waker: Arc<dyn Waker>,
+        host: Box<dyn Host>,
         core_factory: Option<CoreFactory>,
         loaded: config::Loaded,
     ) -> Self {
@@ -482,7 +495,7 @@ impl App {
             main_batch: Vec::new(),
             effects: EffectQueue::default(),
             frame_wanted: Cell::new(false),
-            host: WinitHost::default(),
+            host,
             core_factory,
             font_size: loaded.config.font.size,
             blink: crate::blink::Blink::new(loaded.config.cursor.blink, Instant::now()),
@@ -1603,7 +1616,8 @@ impl App {
         }
     }
 
-    /// 没有选区时什么都不做：macOS 上 Cmd+C 不发 ^C（§3.5）。
+    /// 没有选区时什么都不做：macOS 上 Cmd+C 不发 ^C（§3.5）。写剪贴板是同步的
+    /// （[`Host::clipboard_write`]）：同一批里紧跟着的 ⌘V 要读到这次复制的内容。
     fn copy_selection(&mut self) {
         let Some(text) = self
             .active_pane()
@@ -1611,7 +1625,7 @@ impl App {
         else {
             return;
         };
-        self.effects.push(Effect::ClipboardWrite(text));
+        self.host.clipboard_write(text);
     }
 
     /// 粘贴。程序没开 bracketed paste、内容又可能被当成命令执行时（见
@@ -1712,7 +1726,7 @@ impl App {
             return;
         }
         let text = String::from_utf8_lossy(&data).into_owned();
-        self.effects.push(Effect::ClipboardWrite(text));
+        self.host.clipboard_write(text);
     }
 
     fn handle_key(&mut self, input: KeyInput) {
@@ -2815,7 +2829,7 @@ impl App {
                     (Item::SelectAll, _) => self.perform(Action::SelectAll),
                     (Item::OpenLink, Some(uri)) => self.open_link(&uri),
                     (Item::CopyLink, Some(uri)) => {
-                        self.effects.push(Effect::ClipboardWrite(uri.to_string()));
+                        self.host.clipboard_write(uri.to_string());
                     }
                     _ => {}
                 }
@@ -3111,8 +3125,7 @@ impl App {
     }
 }
 
-/// [`Host`] 的 winit 实现：剪贴板用 arboard，第一次用到时才打开。剪贴板写（[`Effect::ClipboardWrite`]）
-/// 也由它做。
+/// [`Host`] 的 winit 实现：剪贴板用 arboard，第一次用到时才打开。
 #[derive(Default)]
 pub struct WinitHost {
     clipboard: Option<arboard::Clipboard>,
@@ -3128,14 +3141,6 @@ impl WinitHost {
         }
         self.clipboard.as_mut()
     }
-
-    fn clipboard_write(&mut self, text: String) {
-        if let Some(clipboard) = self.clipboard()
-            && let Err(err) = clipboard.set_text(text)
-        {
-            warn!("copy failed: {err}");
-        }
-    }
 }
 
 impl Host for WinitHost {
@@ -3146,6 +3151,14 @@ impl Host for WinitHost {
                 debug!("nothing to paste: {err}");
                 None
             }
+        }
+    }
+
+    fn clipboard_write(&mut self, text: String) {
+        if let Some(clipboard) = self.clipboard()
+            && let Err(err) = clipboard.set_text(text)
+        {
+            warn!("copy failed: {err}");
         }
     }
 }
@@ -3175,7 +3188,6 @@ impl App {
                 Effect::ReplyTerminate(ok) => {
                     kelp_platform::reply_to_terminate(ok);
                 }
-                Effect::ClipboardWrite(text) => self.host.clipboard_write(text),
                 other => debug!("no window for {other:?}"),
             }
             return;
@@ -3186,7 +3198,8 @@ impl App {
             _ => None,
         };
         match effect {
-            Effect::RequestFrame => w.window.request_redraw(),
+            // 和 redraw() 一样合并：派发完由 flush 发一次。
+            Effect::RequestFrame => self.frame_wanted.set(true),
             Effect::SetTitle(title) => w.window.set_title(&title),
             Effect::ToggleFullscreen => {
                 let next = match w.window.fullscreen() {
@@ -3244,7 +3257,6 @@ impl App {
                 #[cfg(target_os = "macos")]
                 kelp_platform::request_attention();
             }
-            Effect::ClipboardWrite(text) => self.host.clipboard_write(text),
             Effect::OpenTextEditor(path) => {
                 let main_tx = self.main_tx.clone();
                 let opened = open_in_text_editor(&path, move |reason| {
@@ -3628,11 +3640,13 @@ impl ApplicationHandler<()> for App {
         self.flush(event_loop);
     }
 
-    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.redraw_if_due();
             self.redraw();
         }
+        // 定时到点的重画当场发出，不等这一轮的 about_to_wait。
+        self.flush(event_loop);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -5671,5 +5685,63 @@ mod tests {
         assert_eq!(link_action("no-scheme"), LinkAction::Refuse);
         assert_eq!(link_action("-a:b"), LinkAction::Refuse);
         assert_eq!(link_action(":nothing"), LinkAction::Refuse);
+    }
+
+    /// 剪贴板只记内容，以及每次读到了什么。
+    #[derive(Default)]
+    struct FakeClipboard {
+        text: Option<String>,
+        reads: Vec<Option<String>>,
+    }
+
+    struct FakeHost(Rc<std::cell::RefCell<FakeClipboard>>);
+
+    impl Host for FakeHost {
+        fn clipboard_read(&mut self) -> Option<String> {
+            let mut clip = self.0.borrow_mut();
+            let text = clip.text.clone();
+            clip.reads.push(text.clone());
+            text
+        }
+
+        fn clipboard_write(&mut self, text: String) {
+            self.0.borrow_mut().text = Some(text);
+        }
+    }
+
+    struct NoWake;
+
+    impl Waker for NoWake {
+        fn wake(&self) {}
+    }
+
+    #[test]
+    fn paste_right_after_a_clipboard_write_reads_the_new_text() {
+        use std::cell::RefCell;
+
+        let clip = Rc::new(RefCell::new(FakeClipboard {
+            text: Some("old".into()),
+            ..Default::default()
+        }));
+        let mut app = App::new(
+            Arc::new(NoWake),
+            Box::new(FakeHost(clip.clone())),
+            None,
+            config::Loaded {
+                config: Config::default(),
+                problems: Vec::new(),
+            },
+        );
+        let tab = TabList::default().open();
+        // 同一批消息里：程序用 OSC 52 写剪贴板，紧跟着用户按 ⌘V。写要在这一批里就生效。
+        app.main_message(UserEvent::CoreEvents(
+            tab,
+            vec![TermEvent::ClipboardStore {
+                kind: ClipboardKind::Clipboard,
+                data: b"new".to_vec(),
+            }],
+        ));
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().reads, [Some("new".to_owned())]);
     }
 }

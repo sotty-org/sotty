@@ -353,18 +353,19 @@ Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.
 - **效果**：所有通知都是效果，包括 `REQUEST_FRAME`、`SET_TITLE`、`SET_CURSOR_SHAPE`、`SET_IME_RECT`、`DOCK_BADGE` 这类不会转 run loop 的，以及 `SHOW_DIALOG`、`POPUP_MENU`、`REPLY_TERMINATE` 这类会转 run loop 或要等用户操作的。
   - Session 在借用期间只把它们推进队列（appcore 的 `host::EffectQueue`）；
   - 每个 `kelp_*` 调用释放借用之后，由前端派发，这时 Swift 可以同步调回 `kelp_*`。
-- **同步查询**：只放带返回值、必须当场回答的（现在只有剪贴板读）。
-  - 在 Session 被借用期间调用，**前端在查询里不能调回 `kelp_*`**，写进头文件注释，kelp-ffi 在 debug 构建里检测到就 panic；
+- **同步调用**：只放两类。一是带返回值、必须当场回答的查询（剪贴板读）；二是 Session 之后还会读回来的外部状态的写入（剪贴板写，见 (e)）。
+  - 在 Session 被借用期间调用，**前端在里面不能调回 `kelp_*`**，也不能转 run loop，写进头文件注释，kelp-ffi 在 debug 构建里检测到就 panic；
   - 剪贴板读是同步查询，没有 `CLIPBOARD_READ` 加 `kelp_clipboard_result` 的异步往返。
 
 **效果队列的规则**（第 0 阶段第 7 步，winit 前端也走同一套）：
 
 - (a) 派发一直取到队列为空。派发某个效果时前端调回 `kelp_*`，新产生的效果**追加到队尾**，由这一次派发接着取完，不嵌套派发。整体顺序就是产生的顺序。嵌套调用派发是前端的错：debug 构建断言（`nested effect dispatch`），release 构建直接返回，效果留给外层取。
 - (b) 效果的缓冲区两块交换着用，稳态下不分配内存（和 `MainQueue` 一样）。
-- (c) 同步查询见上：在借用期间调用，前端不能回调。
+- (c) 同步调用见上：在借用期间调用，前端不能回调。
 - (d) 按键写 PTY 不是效果，留在 Session 内部，按键的热路径不经过队列。
 - (e) 为什么不需要同步通知：Session 要的窗口几何（尺寸、缩放、标题栏度量）和全屏状态由前端推送进来，不用在借用期间去问；输入法的 `firstRectForCharacterRange` 由 Swift 用最近一次 `SET_IME_RECT` 缓存的值回答，不回调 Rust。所以通知晚到"这次调用返回之后"没有可见的差别，统一排队即可。
-- 派发效果和执行同步查询时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。
+  - 例外，原则是"**Session 自己之后还会读回来的外部状态，写入必须同步**"：现在只有剪贴板写（复制选区、OSC 52、右键 Copy link），是 Host 的同步方法 `clipboard_write`，不是效果。排进队列的话，同一批消息里先 ⌘C（或程序发 OSC 52）再 ⌘V，粘贴读到的是复制之前的内容（afb 复查 7.2 时发现）。剪贴板写不转 run loop、不回调 Session，符合 (c)。
+- 派发效果和执行同步调用时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。【待实现，kelp-ffi】
 
 **异步 confirm**（第 0 阶段就改，winit 前端也走同一套）：
 
@@ -507,7 +508,7 @@ typedef struct {
 | 输入和指针 | `SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP` | | |
 | 提示框（排队） | `SHOW_DIALOG` | id、类型（confirm、notice、text_input）、文案、按钮（JSON） | 当作取消 |
 | 菜单 | `POPUP_MENU`（排队；id、位置、项）、`MENU_STATE_CHANGED`（Swift 下次 validate 时重新查询） | JSON | — |
-| 剪贴板 | `CLIPBOARD_WRITE`（文字）；读走同步查询 `clipboard_snapshot` 和三个 `clipboard_read_*` | | 读失败当空 |
+| 剪贴板 | 写走同步调用 `clipboard_write`（不是效果，§3.3 (e)）；读走同步查询 `clipboard_snapshot` 和三个 `clipboard_read_*` | | 读失败当空 |
 | 外部 | `OPEN_URL`、`REVEAL_FILE`、`OPEN_TEXT_EDITOR` | 路径或 URL | Rust 自己 spawn `open` |
 | Dock 和通知 | `DOCK_BADGE`、`REQUEST_ATTENTION`、`BELL`、`NOTIFY`（预留） | | |
 | 退出 | `QUIT`（Rust 要求退出）、`REPLY_TERMINATE{ok}`（排队，回复 `applicationShouldTerminate`） | | |
