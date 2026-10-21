@@ -24,6 +24,7 @@ mod scrollbar;
 mod settings;
 mod shell_integration;
 mod status;
+mod tab_position;
 mod tabbar;
 mod tabdrag;
 mod tabs;

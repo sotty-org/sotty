@@ -416,7 +416,16 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 双击一个 tab：弹出同一个 Rename sheet；点 tab A、点一下终端、马上再点 A：不弹 sheet；点 A、右键终端（关掉菜单）、再点 A：也不弹；
    - 先在终端里复制一段文字，再打开 Rename sheet：在输入框里按 ⌘A 全选、⌘C、⌘X、⌘V 都作用在输入框上，终端里没有粘贴进任何东西；终端里没有选区（菜单栏的 Copy 是灰的）时，输入框里的 ⌘C 照样能用；
    - 在一个 tab 里跑 `sleep 100`，在另一个 tab 上选 Close other tabs：只问一次（"Close other tabs?"，"1 tab has a running process."），选 Close 后只剩被点的 tab；
-   - 改成竖排（`tab_position = "left"`），右键 tab：最后一项叫 Close tabs below，确认框的标题是 "Close tabs below?"；
+   - 改成竖排（`tab_position = "left"`），右键 tab：Close 那组的最后一项叫 Close tabs below，确认框的标题是 "Close tabs below?"；
+   - 挪 tab 栏（先备份自己的 `~/.config/kelp/config.toml`）：
+     - tab 在顶部时右键一个 tab：Close 那组下面是分隔线和 Move tabs to the left、Move tabs to the right；在 tab 栏空白处（最后一个 tab 和 + 之间、或者 + 上）右键：只有这两项；
+     - 行为变化：顶栏空白处 Ctrl+点击现在弹这个菜单（Ctrl+点击等于右键），按住 Ctrl 拖不动窗口；不按 Ctrl 时拖空白处照常移动窗口；
+     - 选 Move tabs to the left：tab 马上挪到左边的侧栏，宽度是 `sidebar_width`；配置文件里 `tab_position = "left"`，别的行、注释都没变（`git diff --no-index` 对比备份）；再右键：两项变成 Move tabs to the top、Move tabs to the right；
+     - 选 Move tabs to the right、再选 Move tabs to the top：每次都马上挪过去，配置文件里只有那一个值在变；
+     - 删掉（挪走）配置文件后选一项：文件按模板建出来，只有 `[window]` 和 `tab_position` 两行没被注释掉；
+     - 在配置文件里故意写错一行（比如 `[window` 少个括号）后选一项：tab 不动，弹出配置问题的提示（说有语法错误），文件没被改；
+     - 配置文件是指向别处（比如 dotfiles 目录）的符号链接时选一项：`ls -l` 看链接还在，改的是链接指向的文件；
+     - 在编辑器里开着配置文件、改一行但不存：挪 tab 栏照常；存了以后编辑器里的内容和磁盘一致（编辑器会提示文件在外面变了，这是预期的）；
    - 在网格上选中一段文字后右键：选区还在，菜单是 Copy、Paste、Select all，Copy 复制的是这段文字；没有选区时 Copy 是灰的；Select all 选中全部 scrollback；
    - `printf '\e]8;;https://example.com\e\\link\e]8;;\e\\\n'` 后在 link 上右键：最前面多出 Open link、Copy link；Copy link 后粘贴出来是 `https://example.com`；
    - 跑 `vim`（开着鼠标上报，`:set mouse=a`）时右键：交给 vim，不弹菜单；按住 Shift 右键才弹；
@@ -905,6 +914,14 @@ pub enum Place {
   - Close other tabs：只有一个 tab 时变灰；
   - Close tabs to the right（竖排时叫 Close tabs below）：右边（下面）没有 tab 时变灰。
   - 关闭类的操作碰到有任务在跑的 tab，合成一次确认（`closing::close_many_prompt`），不逐个问。
+  - 分隔线，然后是挪 tab 栏的两项（见下面"tab 栏菜单"）。
+- **tab 栏菜单**（2026-10-21，用户要的，方案 kelp-f6 定）：在 tab 栏的空白处（包括 +）右键或 Ctrl+点击，只有挪 tab 栏的两项。
+  - 只列另外两个位置，平铺，不做子菜单、不打勾：在顶部时是 Move tabs to the left、Move tabs to the right；在左边时是 Move tabs to the top、Move tabs to the right；在右边时是 Move tabs to the top、Move tabs to the left。
+  - 选了以后写进用户的配置文件（`tab_position.rs`），把 `[window] tab_position` 设成 `"top"`、`"left"` 或 `"right"`，然后马上重载，不等文件监视；新位置由重载用上，侧栏宽度照 `sidebar_width`。
+  - 只改这一个键（kelp-import 的 `edit::merge`）：键已经有了就只换值，保留注释和行尾注释；模板里注释掉的 `# tab_position = …` 就填那一行，`# [window]` 一起解开；都没有就加进 `[window]`，没有这一节就新建。
+  - 写用 `write::replace`（临时文件、barrier、rename）。配置文件是符号链接时写到它指向的真实文件，链接不动。配置文件不存在时先写出模板（`create_template`）再填。值已经是这个时不写。
+  - 配置文件有语法错误时不写，照手动重载报一次配置的问题。
+  - 从读文件到写之间用户在编辑器里存了文件（写之前再读一次，字节变了）：不写，弹 "Could not move the tabs"，"config.toml changed while saving; try again."。【事实】这不是原子的，只是把空档缩到一次读文件那么短。别的写不了的情况弹同一个标题，说明是 kelp-import 给的那句话。
 - **终端菜单**：在网格上右键（或 Ctrl+点击）。程序开着鼠标上报时右键交给程序，按住 Shift 才弹菜单（`mouse::context_click`）。
   - 指针下有链接时，最前面是 Open link、Copy link 和一条分隔线；
   - Copy（没有选区时变灰）、Paste、Select all。

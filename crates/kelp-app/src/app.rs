@@ -1176,6 +1176,42 @@ impl App {
         }
     }
 
+    /// 右键菜单的 "Move tabs to …"：写进配置文件，然后马上重载，不等文件监视。新位置由重载
+    /// 用上（`apply_config` 重新划分窗口，侧栏宽度照 `sidebar_width`）。
+    fn move_tabs(&mut self, placement: TabPlacement) {
+        use crate::tab_position::SaveError;
+        let Some(path) = config::default_path() else {
+            warn!("no config path: neither XDG_CONFIG_HOME nor HOME is set");
+            self.move_tabs_failed("Neither XDG_CONFIG_HOME nor HOME is set.");
+            return;
+        };
+        match crate::tab_position::save(&path, placement) {
+            Ok(()) => {
+                info!(
+                    "tab_position is now {}",
+                    config::tab_position_name(placement)
+                );
+                self.reload_config(false);
+            }
+            // 有语法错误时没写：照手动重载报一次配置的问题，用户知道要先修哪里。
+            Err(SaveError::Syntax) => self.reload_config(true),
+            Err(SaveError::Changed) => {
+                info!("{} changed while saving tab_position", path.display());
+                self.move_tabs_failed("config.toml changed while saving; try again.");
+            }
+            Err(SaveError::Other(reason)) => {
+                warn!("could not write {}: {reason}", path.display());
+                self.move_tabs_failed(&format!("{}: {reason}", path.display()));
+            }
+        }
+    }
+
+    fn move_tabs_failed(&self, detail: &str) {
+        if let Some(w) = &self.window {
+            show_alert(&w.window, "Could not move the tabs", detail);
+        }
+    }
+
     fn settings_failed(&self, detail: &str) {
         if let Some(w) = &self.window {
             show_alert(&w.window, "Could not open the settings file", detail);
@@ -2239,7 +2275,7 @@ impl App {
         }
         if self.in_chrome(pos) {
             // macOS 的惯例：Ctrl+点击等于右键。
-            if self.modifiers.state().control_key() && self.tab_context_menu(pos) {
+            if self.modifiers.state().control_key() && self.chrome_context_menu(pos) {
                 self.tab_presses.interrupt();
                 return;
             }
@@ -2308,7 +2344,7 @@ impl App {
         let Some(pos) = self.pointer else { return };
         if self.in_chrome(pos) {
             if button == kelp_core::MouseButton::Right {
-                self.tab_context_menu(pos);
+                self.chrome_context_menu(pos);
             }
             return;
         }
@@ -2595,9 +2631,14 @@ impl App {
 
     /// tab 竖排在侧栏里（"to the right" 要说成 "below"）。
     fn tabs_vertical(&self) -> bool {
+        self.tab_placement() != TabPlacement::Top
+    }
+
+    /// tab 栏现在画在哪里（没有窗口时按配置）。
+    fn tab_placement(&self) -> TabPlacement {
         self.window
             .as_ref()
-            .is_some_and(|w| w.chrome.placement != TabPlacement::Top)
+            .map_or(self.config.window.tab_position, |w| w.chrome.placement)
     }
 
     /// 在 tab（或它的 ×）上右键：弹 tab 菜单，不切换过去。返回 false 表示没点在 tab 上。
@@ -2613,8 +2654,26 @@ impl App {
             others: self.tabs.len() > 1,
             after: !self.tabs.after(tab).is_empty(),
         };
-        let items = context_menu::tab_menu(self.tabs_vertical());
+        let items = context_menu::tab_menu(self.tab_placement());
         self.pop_up_context_menu(ContextTarget::Tab(tab), &items, facts, pos)
+    }
+
+    /// 在 tab 栏的空白处（包括 +）右键：弹挪 tab 栏的两项。返回 false 表示不在 tab 栏里。
+    fn bar_context_menu(&mut self, pos: (f64, f64)) -> bool {
+        let in_strip = self.window.as_ref().is_some_and(|w| {
+            let (x, y) = Self::logical(w, pos);
+            chrome::contains(w.chrome.tab_strip, x, y)
+        });
+        if !in_strip {
+            return false;
+        }
+        let items = context_menu::bar_menu(self.tab_placement());
+        self.pop_up_context_menu(ContextTarget::TabBar, &items, Facts::default(), pos)
+    }
+
+    /// tab 栏里右键：在 tab 上是 tab 菜单，空白处是 tab 栏菜单。
+    fn chrome_context_menu(&mut self, pos: (f64, f64)) -> bool {
+        self.tab_context_menu(pos) || self.bar_context_menu(pos)
     }
 
     /// 在终端区域右键：弹 Copy / Paste / Select all，指针下有链接时加上链接的两项。
@@ -2681,7 +2740,13 @@ impl App {
             return;
         };
         debug!("context menu {item:?}");
+        // 挪 tab 栏不看点在哪个 tab 上，那个 tab 关掉了也照做。
+        if let Some(placement) = context_menu::placement(item) {
+            self.move_tabs(placement);
+            return;
+        }
         match target {
+            ContextTarget::TabBar => {}
             ContextTarget::Tab(tab) => {
                 if !self.tabs.iter().any(|t| t == tab) {
                     return;
@@ -3691,7 +3756,14 @@ fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuAction> {
         Item::CloseTab => TabMenuAction::Close(clicked),
         Item::CloseOtherTabs => TabMenuAction::CloseOthers(clicked),
         Item::CloseTabsAfter => TabMenuAction::CloseAfter(clicked),
-        Item::Copy | Item::Paste | Item::SelectAll | Item::OpenLink | Item::CopyLink => {
+        Item::Copy
+        | Item::Paste
+        | Item::SelectAll
+        | Item::OpenLink
+        | Item::CopyLink
+        | Item::MoveTabsTop
+        | Item::MoveTabsLeft
+        | Item::MoveTabsRight => {
             return None;
         }
     })
@@ -3825,6 +3897,8 @@ fn confirm_modal(title: &str, body: &str, confirm_label: &str) -> bool {
 #[derive(Clone, Debug)]
 enum ContextTarget {
     Tab(TabId),
+    /// tab 栏的空白处。
+    TabBar,
     /// 终端区域；`link` 是右键时指针下的链接。
     Grid {
         tab: TabId,
@@ -5079,12 +5153,16 @@ mod tests {
             tab_menu_action(Item::CloseTabsAfter, b),
             Some(TabMenuAction::CloseAfter(b))
         );
+        // 终端区域的几项，和不看被点的 tab 的挪 tab 栏
         for grid_only in [
             Item::Copy,
             Item::Paste,
             Item::SelectAll,
             Item::OpenLink,
             Item::CopyLink,
+            Item::MoveTabsTop,
+            Item::MoveTabsLeft,
+            Item::MoveTabsRight,
         ] {
             assert_eq!(tab_menu_action(grid_only, b), None, "{grid_only:?}");
         }

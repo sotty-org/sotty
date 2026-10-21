@@ -800,14 +800,19 @@ fn default_text(c: &Config, section: &str, key: &str) -> String {
         ("text", "minimum_contrast") => c.text.minimum_contrast.to_string(),
         ("text", "bold_is_bright") => c.text.bold_is_bright.to_string(),
         ("cursor", "blink") => c.cursor.blink.to_string(),
-        ("window", "tab_position") => string(match c.window.tab_position {
-            TabPlacement::Top => "top",
-            TabPlacement::Left => "left",
-            TabPlacement::Right => "right",
-        }),
+        ("window", "tab_position") => string(tab_position_name(c.window.tab_position)),
         ("window", "sidebar_width") => c.window.sidebar_width.to_string(),
         ("shell", "integration") => c.shell.integration.to_string(),
         _ => unreachable!("no template value for {section}.{key}"),
+    }
+}
+
+/// `[window] tab_position` 在配置文件里的写法。
+pub fn tab_position_name(placement: TabPlacement) -> &'static str {
+    match placement {
+        TabPlacement::Top => "top",
+        TabPlacement::Left => "left",
+        TabPlacement::Right => "right",
     }
 }
 
@@ -827,14 +832,15 @@ fn toml_string(s: &str) -> String {
 }
 
 /// 配置文件不存在时写出模板（已经有了就不动它）。返回是否新写了文件。模板先写进同目录的
-/// 临时文件，再放到 `path`：编辑器和热重载不会读到写了一半的模板。
+/// 临时文件，再放到 `path`（kelp-import 的 `write::install_new`）：编辑器和热重载不会读到写了
+/// 一半的模板。临时文件以点开头、不以 `.toml` 结尾，热重载不理它。
 /// 那里已经有东西、但不是能打开的普通文件（坏掉的符号链接、目录）时返回错误，原因写成给
 /// 用户看的话：交给文本编辑器之前就要知道，`open` 失败只能在后台发现。
 pub fn create_template(path: &Path) -> std::io::Result<bool> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    match install_new(path, template().as_bytes()) {
+    match kelp_import::write::install_new(path, template().as_bytes()) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             match std::fs::metadata(path) {
@@ -848,65 +854,6 @@ pub fn create_template(path: &Path) -> std::io::Result<bool> {
         }
         Err(err) => Err(err),
     }
-}
-
-/// 只在 `dest` 不存在时写它，写完才出现。已经存在（包括坏掉的符号链接）时返回
-/// `AlreadyExists`。临时文件的名字以点开头、不以 `.toml` 结尾，热重载不会把它当成配置。
-/// 和 kelp-import 的 `install_new` 是同一个做法。
-fn install_new(dest: &Path, content: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let dir = dest.parent().unwrap_or(Path::new("."));
-    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let mut n = 0;
-    let (tmp, mut file) = loop {
-        n += 1;
-        let tmp = dir.join(format!(".{name}.kelp-{}-{n}", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(file) => break (tmp, file),
-            // 上次崩溃留下的同名文件
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => {}
-            Err(err) => return Err(err),
-        }
-    };
-    let result = file
-        .write_all(content)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| rename_exclusive(&tmp, dest));
-    // rename 成功后临时文件已经不在了；失败或走 link 时都要删掉。
-    let _ = std::fs::remove_file(&tmp);
-    result
-}
-
-/// 目标不存在时才把 `from` 放到 `to`：不能用 `rename`，它会覆盖已有的配置。macOS 用
-/// `renamex_np(RENAME_EXCL)`；文件系统不支持（`ENOTSUP`、`EINVAL`）或别的系统时退回
-/// `link`，它在目标已存在时同样失败。
-fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let c = |p: &Path| {
-            CString::new(p.as_os_str().as_bytes()).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL")
-            })
-        };
-        let (f, t) = (c(from)?, c(to)?);
-        // SAFETY: 两个参数都是以 NUL 结尾的 C 字符串，调用期间活着。
-        let rc = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        if !matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
-            return Err(err);
-        }
-    }
-    std::fs::hard_link(from, to)
 }
 
 #[cfg(test)]
@@ -999,7 +946,7 @@ mod tests {
         let path = tmp.path().join("config.toml");
         let leftover = tmp
             .path()
-            .join(format!(".config.toml.kelp-{}-1", std::process::id()));
+            .join(format!(".config.toml.kelp-import-{}-1", std::process::id()));
         std::fs::write(&leftover, "half").unwrap();
         let names = || {
             let mut v: Vec<_> = std::fs::read_dir(tmp.path())

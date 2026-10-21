@@ -248,7 +248,7 @@ mod tests {
         assert!(!t.matches(&dir.join("sessions.json")));
         assert!(!t.matches(&dir.join("config.toml~")));
         // create_template 的临时文件
-        assert!(!t.matches(&dir.join(".config.toml.kelp-1-1")));
+        assert!(!t.matches(&dir.join(".config.toml.kelp-import-1-1")));
         assert!(!t.matches(&themes.join("README.md")));
         assert!(!t.matches(&themes.join("sub/nord.toml")));
         assert_eq!(t.dirs(), [dir.clone(), themes.clone()]);
