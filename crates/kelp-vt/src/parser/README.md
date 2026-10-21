@@ -34,7 +34,8 @@ P-6 的依据【事实】：
   | d_tui（每段平均 22 字节） | 2.78 | 2.81 | 2.82 |
 
   basic 本身更快，但 c_cjk 里 77% 的段在块尾切断了多字节字符，校验失败，要用 std 整段重来一遍，所以只快 1.5 倍。短于 64 字节的段 simdutf8 用标量实现，d_tui 几乎不变。
-- 一致性：`tests/utf8_validate.rs` 拿 std 当参照比较 Ok/Err、`valid_up_to`、`error_len`：2 字节以内穷举，3、4 字节按分界字节穷举，非法和截断序列放在 1–300 字节的合法前缀之后（跨 64 字节分块边界），加随机字节和改坏的合法文本。c_cjk、d_tui、a_ascii 按 1、7、4096、65536 字节切块后逐段比较也全部一致（`segments_of_a_file`，要用 `KELP_UTF8_FILE` 指定文件）。
+- 一致性：`tests/utf8_validate.rs` 拿 std 当参照比较 Ok/Err、`valid_up_to`、`error_len`：2 字节以内穷举，3、4 字节按分界字节穷举，非法和截断序列放在 1–300 字节和 2048、4096、65536 附近长度的合法前缀之后（跨 64 字节分块边界），64 KiB 块尾切断多字节字符，加随机字节和改坏的合法文本。c_cjk、d_tui、a_ascii 按 1、7、4096、65536 字节切块后逐段比较也全部一致（`segments_of_a_file`，要用 `KELP_UTF8_FILE` 指定文件）。
+- 【限制】以上都只在这台机器（aarch64，NEON）上跑过。x86 的 AVX2、SSE 4.2 路径（运行时检测）这里测不到，等 Windows/Linux CI 覆盖。
 - 【推断，没做】校验和 `print_unicode` 的解码各走一遍，合成一遍可以不加依赖，但要改 `Perform` 的接口或在内核里重写校验，先不做。
 - 测量噪声：跑 vt-bench 时进程会在 S 核和 E 核之间迁移，macOS 上又不能把进程绑在某个核上，所以吞吐数字只比较同一轮里交错跑的结果。用 `taskpolicy` 或 QoS user-interactive 让它尽量留在性能核上，能不能减小噪声【待验证，下一个测量窗口里和不加时对比】。P-6 在 vt-bench 上的数字也等那个窗口。
 

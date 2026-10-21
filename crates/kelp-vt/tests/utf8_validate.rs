@@ -177,6 +177,60 @@ fn bad_sequences_after_valid_prefixes() {
 }
 
 #[test]
+fn bad_sequences_after_long_prefixes() {
+    // 前缀长度在 2048、4096、65536 附近（x86 的实现按输入长度换路径），后面接非法或截断序列。
+    let mut ns = Vec::new();
+    for base in [2048, 4096] {
+        ns.extend((base - 66..=base + 2).step_by(4));
+        ns.extend([base - 64, base - 1, base, base + 1]);
+    }
+    ns.extend([
+        65536 - 65,
+        65536 - 64,
+        65536 - 63,
+        65536 - 2,
+        65536 - 1,
+        65536,
+        65537,
+    ]);
+    let suffix = valid_prefix(100, 5);
+    for n in ns {
+        let prefix = valid_prefix(n, n);
+        let mut buf = prefix.clone();
+        for bad in BAD {
+            buf.truncate(n);
+            buf.extend_from_slice(bad);
+            check(&buf);
+            buf.extend_from_slice(&suffix);
+            check(&buf);
+        }
+    }
+}
+
+#[test]
+fn chunk_end_cuts_a_character() {
+    // 64 KiB 的读块在多字节字符中间结束：每种字符长度、每个切点都有。校验必须报不完整
+    // （`error_len() == None`），解析器才会把尾巴留到下一块。
+    let mut cut = [0usize; 4];
+    for c in ['é', '中', '😀'] {
+        for lead in 0..4 {
+            let mut buf = vec![b'a'; 65536 - 4 + lead];
+            while buf.len() < 65536 + 4 {
+                let mut tmp = [0; 4];
+                buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+            }
+            let chunk = &buf[..65536];
+            check(chunk);
+            if let (false, _, None) = std_outcome(chunk) {
+                cut[c.len_utf8() - 1] += 1;
+            }
+        }
+    }
+    // 2 字节字符有 1 个切点，3 字节 2 个，4 字节 3 个；4 种前导长度里各至少碰到一次。
+    assert!(cut[1] > 0 && cut[2] > 0 && cut[3] > 0, "{cut:?}");
+}
+
+#[test]
 fn random_bytes() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     for _ in 0..20_000 {
