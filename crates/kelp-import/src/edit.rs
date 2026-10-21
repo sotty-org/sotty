@@ -563,10 +563,7 @@ fn header_comment_first(doc: &mut DocumentMut) {
     let Some(path) = first_header(doc.as_table()) else {
         return;
     };
-    let mut table = doc.as_table_mut();
-    for key in &path {
-        table = table[key.as_str()].as_table_mut().expect("found above");
-    }
+    let table = table_at(doc.as_table_mut(), &path);
     let prefix = prefix_text(table.decor());
     let (head, own) = split_section_comment(&prefix);
     table.decor_mut().set_prefix(format!("\n{own}"));
@@ -585,10 +582,7 @@ fn header_at_top(doc: &mut DocumentMut) {
     let Some(path) = first_header(doc.as_table()) else {
         return;
     };
-    let mut table = doc.as_table_mut();
-    for key in &path {
-        table = table[key.as_str()].as_table_mut().expect("found above");
-    }
+    let table = table_at(doc.as_table_mut(), &path);
     let prefix = prefix_text(table.decor());
     let trimmed = prefix.trim_start_matches(['\n', '\r']);
     if trimmed.len() != prefix.len() {
@@ -597,31 +591,52 @@ fn header_at_top(doc: &mut DocumentMut) {
     }
 }
 
-/// 按输出的顺序第一个印出表头的表（和 toml_edit 的 `Display` 一样按位置排，没有位置的接在前一个
-/// 后面），路径记成键的列表。
-fn first_header(root: &toml_edit::Table) -> Option<Vec<String>> {
+/// 表在文档里的路径：每一步是键，是表数组时再加上第几项。
+type TablePath = Vec<(String, Option<usize>)>;
+
+/// 按 [`TablePath`] 找到那个表。
+fn table_at<'a>(
+    root: &'a mut toml_edit::Table,
+    path: &[(String, Option<usize>)],
+) -> &'a mut toml_edit::Table {
+    let mut table = root;
+    for (key, index) in path {
+        let item = &mut table[key.as_str()];
+        table = match index {
+            Some(i) => item.as_array_of_tables_mut().and_then(|a| a.get_mut(*i)),
+            None => item.as_table_mut(),
+        }
+        .expect("found above");
+    }
+    table
+}
+
+/// 按输出的顺序第一个印出表头的表，包括 `[[…]]` 表数组的一项（和 toml_edit 的 `Display` 一样按
+/// 位置排，没有位置的接在前一个后面）。
+fn first_header(root: &toml_edit::Table) -> Option<TablePath> {
     fn visit(
         table: &toml_edit::Table,
-        path: &mut Vec<String>,
+        path: &mut TablePath,
         last: &mut isize,
-        out: &mut Vec<(isize, Vec<String>)>,
+        out: &mut Vec<(isize, TablePath)>,
     ) {
         for (key, item) in table.iter() {
-            let Some(inner) = item.as_table() else {
-                continue;
+            let tables: Vec<(Option<usize>, &toml_edit::Table)> = match item {
+                Item::Table(t) if !t.is_dotted() => vec![(None, t)],
+                Item::ArrayOfTables(a) => a.iter().enumerate().map(|(i, t)| (Some(i), t)).collect(),
+                _ => continue,
             };
-            if inner.is_dotted() {
-                continue;
+            for (index, inner) in tables {
+                path.push((key.to_owned(), index));
+                if let Some(pos) = inner.position() {
+                    *last = pos;
+                }
+                if !inner.is_implicit() {
+                    out.push((*last, path.clone()));
+                }
+                visit(inner, path, last, out);
+                path.pop();
             }
-            path.push(key.to_owned());
-            if let Some(pos) = inner.position() {
-                *last = pos;
-            }
-            if !inner.is_implicit() {
-                out.push((*last, path.clone()));
-            }
-            visit(inner, path, last, out);
-            path.pop();
         }
     }
     let mut out = Vec::new();
@@ -1367,6 +1382,26 @@ mod tests {
         ] {
             assert_eq!(merged_text(base, "theme = \"X\"\n"), want, "{base:?}");
         }
+    }
+
+    // 第一个表头是 `[[…]]` 表数组：根级加了值时文件开头的注释照样挪到值前面；唯一的根级值换成节时，
+    // 表数组前多出来的空行照样去掉。
+    #[test]
+    fn an_array_of_tables_counts_as_the_first_header() {
+        assert_eq!(
+            merged_text(
+                "# my notes\n\n[[profile]]\nname = \"a\"\n",
+                "theme = \"X\"\n"
+            ),
+            "# my notes\n\ntheme = \"X\"\n\n[[profile]]\nname = \"a\"\n"
+        );
+        assert_eq!(
+            merged_text(
+                "theme = \"X\"\n\n[[profile]]\nname = \"a\"\n",
+                "[theme]\nlight = \"A\"\n"
+            ),
+            "[[profile]]\nname = \"a\"\n\n[theme]\nlight = \"A\"\n"
+        );
     }
 
     // 根级已经有值：带过来的注释和上一个值之间空一行。
