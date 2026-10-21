@@ -317,10 +317,12 @@ fn opacity_changes_take_effect_on_the_next_frame() {
 }
 
 /// 分屏时 OSC 11 改过背景的 pane 先填自己的底色，这块底色也是默认背景，跟着透明；
-/// pane 之外露出的主题背景同样透明
+/// pane 之外露出的主题背景同样透明，两处的 alpha 完全一样。0.3 × 255 = 76.5，两处量化方式不同时
+/// 最容易差一个单位
 #[test]
 fn osc11_pane_fill_is_translucent_too() {
-    let mut r = renderer(BG, 0.5);
+    const A: f32 = 0.3;
+    let mut r = renderer(BG, A);
     let full = r.window_rect();
     let half_w = (full.w / 2.0).floor();
     let rects = [
@@ -342,16 +344,17 @@ fn osc11_pane_fill_is_translucent_too() {
     };
     let s = SCALE as f32;
     let px = |x: f32, y: f32| img.at((x * s) as usize, (y * s) as usize);
-    // 预乘值允许差 1：底色的 alpha 走 8 位顶点颜色（128/255），清屏色是 0.5
+    // alpha 量化到 1/255（77）；预乘的颜色允许差 1（GPU 的取整）
+    let a = (A * 255.0).round();
     let near = |got: [u8; 4], c: Rgb, what: &str| {
-        let half = |c: u8| (c as f32 * 0.5).round() as u8;
-        let want = [half(c.r), half(c.g), half(c.b), 128];
+        let pre = |c: u8| (c as f32 * a / 255.0).round() as u8;
+        let want = [pre(c.r), pre(c.g), pre(c.b), a as u8];
         assert!(
-            got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 1),
+            got[..3].iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 1) && got[3] == want[3],
             "{what}: {got:?}，应为 {want:?}"
         );
     };
-    // 底色替换清屏色，不叠在上面（叠的话 alpha 是 0.75）
+    // 底色替换清屏色，不叠在上面（叠的话 alpha 是 1 − 0.7² = 0.51）
     near(px(full.w - 2.0, full.h - 2.0), other, "OSC 11 的底色");
     // 两个 pane 之间的缝露出主题背景
     near(px(half_w, full.h - 2.0), BG, "pane 之间的缝");

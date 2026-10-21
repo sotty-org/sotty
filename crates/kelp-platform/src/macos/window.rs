@@ -5,8 +5,10 @@
 //! `with_fullsize_content_view`），标题栏区域的点击会进 winit 的视图，系统不再替我们拖窗口、
 //! 处理双击，所以由这里补上。入参都是 winit 给的 `ns_view`，也就是窗口的内容视图。
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -263,34 +265,41 @@ pub unsafe fn set_window_background(ns_view: NonNull<c_void>, rgb: [u8; 3], opac
     window.setBackgroundColor(Some(&color));
 }
 
-/// 透明背景这时要不要退回不透明（kelp-render.md §7.6）：`ns_view` 所在窗口在原生全屏里（全屏 Space
-/// 里窗口后面没有桌面，透明只会让画面变暗，Ghostty 也这样做），或者系统开了"减少透明度"
-/// （辅助功能 → 显示）。不在主线程、view 不在窗口里时只看"减少透明度"。
+/// `ns_view` 所在窗口在不在原生全屏里（styleMask 里有 FullScreen）。透明背景在全屏时退回不透明
+/// （kelp-render.md §7.6）：全屏 Space 里窗口后面没有桌面，透明只会让画面变暗，Ghostty 也这样做。
+/// 不在主线程、view 不在窗口里时是 false。
 ///
 /// # Safety
 ///
 /// `ns_view` 必须指向一个活着的 NSView。
-pub unsafe fn window_wants_opaque(ns_view: NonNull<c_void>) -> bool {
+pub unsafe fn in_native_fullscreen(ns_view: NonNull<c_void>) -> bool {
     if MainThreadMarker::new().is_none() {
-        return reduce_transparency();
+        return false;
     }
     // SAFETY: 调用方保证。
     let view = unsafe { view_ref(ns_view) };
-    let fullscreen = view
-        .window()
-        .is_some_and(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen));
-    fullscreen || reduce_transparency()
+    view.window()
+        .is_some_and(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen))
 }
 
 /// 系统设置 → 辅助功能 → 显示 → 减少透明度。
-pub fn reduce_transparency() -> bool {
+fn reduce_transparency() -> bool {
     NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
 }
 
-/// 辅助功能的显示选项（包括"减少透明度"）变化的观察者，drop 时注销。
+/// 辅助功能的显示选项（包括"减少透明度"）的观察者，drop 时注销。"减少透明度"建观察者时读一次，
+/// 之后只在通知里更新，前端每轮读缓存，不再问系统。
 pub struct DisplayOptionsObserver {
     center: Retained<NSNotificationCenter>,
     token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    reduce_transparency: Rc<Cell<bool>>,
+}
+
+impl DisplayOptionsObserver {
+    /// 系统开了"减少透明度"（缓存的值）。透明背景这时退回不透明（kelp-render.md §7.6）。
+    pub fn reduce_transparency(&self) -> bool {
+        self.reduce_transparency.get()
+    }
 }
 
 impl Drop for DisplayOptionsObserver {
@@ -301,11 +310,17 @@ impl Drop for DisplayOptionsObserver {
     }
 }
 
-/// 辅助功能的显示选项变了时，在主线程上调 `changed`。用户在系统设置里改的时候 Kelp 多半不在
-/// 前台，事件循环不一定醒，这个回调负责叫醒它，再由前端重新读 [`window_wants_opaque`]。
+/// 辅助功能的显示选项变了时，在主线程上更新缓存，再调 `changed`。用户在系统设置里改的时候
+/// Kelp 多半不在前台，事件循环不一定醒，`changed` 负责叫醒它，前端再读
+/// [`DisplayOptionsObserver::reduce_transparency`]。
 pub fn observe_display_options(changed: impl Fn() + 'static) -> DisplayOptionsObserver {
     let center = NSWorkspace::sharedWorkspace().notificationCenter();
-    let block = RcBlock::new(move |_: NonNull<NSNotification>| changed());
+    let cached = Rc::new(Cell::new(reduce_transparency()));
+    let update = cached.clone();
+    let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+        update.set(reduce_transparency());
+        changed();
+    });
     // SAFETY: 在 main queue 上回调，block 不会跑到别的线程；名字是 AppKit 的常量。
     let token = unsafe {
         center.addObserverForName_object_queue_usingBlock(
@@ -315,7 +330,11 @@ pub fn observe_display_options(changed: impl Fn() + 'static) -> DisplayOptionsOb
             &block,
         )
     };
-    DisplayOptionsObserver { center, token }
+    DisplayOptionsObserver {
+        center,
+        token,
+        reduce_transparency: cached,
+    }
 }
 
 /// key window 是不是 `ns_view` 所在窗口以外的窗口（比如设置窗口）。`ns_view` 所在窗口上的

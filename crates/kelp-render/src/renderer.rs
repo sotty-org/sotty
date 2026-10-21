@@ -111,12 +111,13 @@ fn alpha_mode_for(
     }
 }
 
-/// 默认背景实际画出来的 alpha：surface 是 Opaque 时是 1，离屏（`None`）和非 Opaque 时是配置的值
+/// 默认背景实际画出来的 alpha：surface 是 Opaque 时是 1，离屏（`None`）和非 Opaque 时是配置的值，
+/// 量化到 1/255。清屏色和底色矩形（8 位顶点颜色）都用它，两处的 alpha 才完全一样
 fn effective_alpha(mode: Option<wgpu::CompositeAlphaMode>, opacity: f32) -> f32 {
     if mode == Some(wgpu::CompositeAlphaMode::Opaque) {
         1.0
     } else {
-        opacity
+        (opacity * 255.0).round() / 255.0
     }
 }
 
@@ -191,8 +192,9 @@ pub struct Renderer {
     /// 帧序号，UI 缓存按它回收
     frame_no: u64,
     ui_pipeline: wgpu::RenderPipeline,
-    /// pane 底色用的替换（不混合）管线，背景透明时第一次要画底色才建。底色是透明的默认背景，
-    /// 混合的话会叠在同样透明的清屏色上，alpha 变成 1 − (1 − a)²；不透明时混合和替换一样，用 `ui_pipeline`
+    /// pane 底色用的替换（不混合）管线，不透明度小于 1 时建好（建渲染器时，或者
+    /// `set_background_opacity` 切过去时），不在画帧时现场编译。底色是透明的默认背景，混合的话会叠在
+    /// 同样透明的清屏色上，alpha 变成 1 − (1 − a)²；不透明时混合和替换一样，用 `ui_pipeline`
     fill_pipeline: Option<wgpu::RenderPipeline>,
     ui_text: Arc<UiTextSystem>,
     /// 交给 TextMeasurer 的 scale（f32 的位），scale 变化时更新
@@ -523,7 +525,7 @@ impl Renderer {
         // 还没画过 pane 时用主题背景色清屏
         let theme_bg = cfg.theme.terminal.bg;
         let belt = wgpu::util::StagingBelt::new(device.clone(), BELT_CHUNK);
-        let r = Renderer {
+        let mut r = Renderer {
             ctx,
             target,
             size,
@@ -557,6 +559,7 @@ impl Renderer {
             belt,
             fills: UiBuffer::default(),
         };
+        r.ensure_fill_pipeline();
         r.write_globals();
         Ok(r)
     }
@@ -668,6 +671,7 @@ impl Renderer {
             return;
         }
         self.cfg.background_opacity = opacity;
+        self.ensure_fill_pipeline();
         if let Target::Surface { surface, config } = &mut self.target {
             let caps = surface.get_capabilities(&self.ctx.adapter);
             let mode = alpha_mode_for(opacity, &caps.alpha_modes);
@@ -675,6 +679,18 @@ impl Renderer {
                 config.alpha_mode = mode;
                 configure_surface(surface, &self.ctx.device, config);
             }
+        }
+    }
+
+    /// 不透明度小于 1 时建好底色的替换管线（见 `fill_pipeline`）。建好以后不再释放：来回切换时不用重编
+    fn ensure_fill_pipeline(&mut self) {
+        if self.cfg.background_opacity < 1.0 && self.fill_pipeline.is_none() {
+            self.fill_pipeline = Some(ui_draw::pipeline(
+                &self.ctx.device,
+                &self.layout,
+                self.format,
+                None,
+            ));
         }
     }
 
@@ -1304,9 +1320,6 @@ impl Frame<'_> {
             r.fills.upload(device, &r.ctx.queue, &rects);
             r.fills.draw().expect("刚上传过").0
         });
-        if fill_buffer.is_some() && alpha < 1.0 && r.fill_pipeline.is_none() {
-            r.fill_pipeline = Some(ui_draw::pipeline(device, &r.layout, r.format, None));
-        }
         let fill_pipeline = match &r.fill_pipeline {
             Some(p) if alpha < 1.0 => p,
             _ => &r.ui_pipeline,
@@ -1533,11 +1546,37 @@ mod tests {
         assert_eq!(alpha_mode_for(0.5, &[M::Opaque, M::Inherit]), M::Opaque);
         // 退回 Opaque 时按 1 画，窗口也保持 opaque
         assert_eq!(effective_alpha(Some(M::Opaque), 0.5), 1.0);
-        assert_eq!(effective_alpha(Some(M::PostMultiplied), 0.5), 0.5);
-        assert_eq!(effective_alpha(None, 0.5), 0.5);
+        // 量化到 1/255，和底色矩形的 8 位 alpha 一致
+        assert_eq!(effective_alpha(Some(M::PostMultiplied), 0.5), 128.0 / 255.0);
+        assert_eq!(effective_alpha(None, 0.3), 77.0 / 255.0);
+        assert_eq!(effective_alpha(None, 1.0), 1.0);
+        assert_eq!(effective_alpha(None, 0.0), 0.0);
         assert_eq!(sanitize_opacity(f32::NAN), 1.0);
         assert_eq!(sanitize_opacity(-1.0), 0.0);
         assert_eq!(sanitize_opacity(2.0), 1.0);
+    }
+
+    /// 底色的替换管线在不透明度小于 1 时就建好（构造时或切换时），画帧时不现场编译；1 时不建
+    #[test]
+    fn fill_pipeline_is_built_before_the_first_translucent_frame() {
+        let new = |opacity| {
+            Renderer::new_offscreen(
+                GpuContext::new().unwrap(),
+                (64, 64),
+                1.0,
+                RenderConfig {
+                    background_opacity: opacity,
+                    ..Default::default()
+                },
+                Arc::new(|| {}),
+            )
+            .unwrap()
+        };
+        let mut r = new(1.0);
+        assert!(r.fill_pipeline.is_none());
+        r.set_background_opacity(0.5);
+        assert!(r.fill_pipeline.is_some());
+        assert!(new(0.8).fill_pipeline.is_some());
     }
 
     /// 设备丢了以后跳过的帧要清掉 spinner 的 deadline 和退避时间：只有正常 present 才更新它们，

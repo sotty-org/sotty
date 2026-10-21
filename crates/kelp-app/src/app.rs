@@ -182,7 +182,7 @@ pub struct App {
     /// 给菜单的 validateMenuItem 用的状态快照，每轮事件之后同步。
     #[cfg(target_os = "macos")]
     menu_state: Rc<MenuState>,
-    /// "减少透明度"之类的辅助功能显示选项变了时叫醒事件循环（`sync_force_opaque` 再去读）。
+    /// 缓存"减少透明度"，变了时叫醒事件循环（`sync_force_opaque` 再读缓存）。
     #[cfg(target_os = "macos")]
     display_options: Option<kelp_platform::DisplayOptionsObserver>,
 }
@@ -345,7 +345,7 @@ impl App {
         #[cfg(target_os = "macos")]
         {
             // 用户在系统设置里改"减少透明度"时 Kelp 多半不在前台，事件循环不一定醒，靠它叫醒。
-            // 发 RenderWake 只是为了叫醒（顺带重画一帧），about_to_wait 里再读。
+            // 发 RenderWake 只是为了叫醒（顺带重画一帧），about_to_wait 里再读它缓存的值。
             let main_tx = self.session.main_tx();
             self.display_options = Some(kelp_platform::observe_display_options(move || {
                 main_tx.send(MainMsg::RenderWake);
@@ -367,7 +367,7 @@ impl App {
     }
 
     /// 终端窗口的 NSView：比较指针（[`kelp_platform::key_window_is_elsewhere`]），以及查它所在窗口
-    /// 是不是全屏（[`kelp_platform::window_wants_opaque`]）。
+    /// 是不是全屏（[`kelp_platform::in_native_fullscreen`]）。
     #[cfg(target_os = "macos")]
     fn ns_view(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
         let handle = self.window.as_ref()?.window.window_handle().ok()?;
@@ -377,13 +377,17 @@ impl App {
         }
     }
 
-    /// 透明背景要不要暂时退回不透明（原生全屏、"减少透明度"），推给 Session。每轮推一次：
-    /// 进出全屏都有 Resized，"减少透明度"变了有 `display_options` 叫醒。
+    /// 透明背景要不要暂时退回不透明（原生全屏、"减少透明度"），推给 Session。每轮推一次，只读
+    /// 窗口的 styleMask 和缓存：进出全屏都有 Resized，"减少透明度"变了有 `display_options` 叫醒。
     #[cfg(target_os = "macos")]
     fn sync_force_opaque(&mut self) {
         if let (Some(id), Some(view)) = (self.window.as_ref().map(|w| w.id), self.ns_view()) {
+            let reduce = self
+                .display_options
+                .as_ref()
+                .is_some_and(|o| o.reduce_transparency());
             // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-            let opaque = unsafe { kelp_platform::window_wants_opaque(view) };
+            let opaque = reduce || unsafe { kelp_platform::in_native_fullscreen(view) };
             self.session.set_force_opaque(id, opaque);
         }
     }

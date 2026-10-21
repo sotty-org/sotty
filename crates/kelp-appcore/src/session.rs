@@ -6550,6 +6550,8 @@ mod tests {
         let clip = clipboard();
         let mut h = offscreen(session(&clip, Arc::new(NoWake)));
         let bg = h.app.window.as_ref().unwrap().renderer.theme().terminal.bg;
+        // 渲染器把 alpha 量化到 1/255
+        let q = |a: f32| (a * 255.0).round() / 255.0;
         let mut backgrounds = Vec::new();
         drain(&mut h.app, |_| {});
         assert!(h._layer.isOpaque(), "默认 1 时 layer 是 opaque");
@@ -6561,7 +6563,7 @@ mod tests {
             });
             assert_eq!(h._layer.isOpaque(), opaque, "{opacity}");
             let renderer = &h.app.window.as_ref().unwrap().renderer;
-            assert_eq!(renderer.background_alpha(), opacity);
+            assert_eq!(renderer.background_alpha(), q(opacity));
             let mut wanted = Vec::new();
             h.app.take_frames_wanted(&mut wanted);
             assert_eq!(wanted, [WIN], "{opacity}");
@@ -6572,7 +6574,7 @@ mod tests {
             });
         }
         let rgb = [bg.r, bg.g, bg.b];
-        assert_eq!(backgrounds, [(rgb, 0.8), (rgb, 1.0), (rgb, 0.5)]);
+        assert_eq!(backgrounds, [(rgb, q(0.8)), (rgb, 1.0), (rgb, q(0.5))]);
 
         // 原生全屏或"减少透明度"：退回不透明；期间改配置不切换；恢复后用最新的配置
         let mut sent = Vec::new();
@@ -6603,8 +6605,8 @@ mod tests {
             "没变时不重复切换"
         );
         assert_eq!(step(&mut h, None, 0.7), (true, 1.0), "退回期间改配置");
-        assert_eq!(step(&mut h, Some(false), 0.0), (false, 0.7));
-        assert_eq!(sent, [1.0, 0.7]);
+        assert_eq!(step(&mut h, Some(false), 0.0), (false, q(0.7)));
+        assert_eq!(sent, [1.0, q(0.7)]);
         // 别的窗口 id 不管
         h.app.set_force_opaque(WindowId(99), true);
         assert!(!h._layer.isOpaque());

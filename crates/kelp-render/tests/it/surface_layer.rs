@@ -104,7 +104,8 @@ fn transparent_background_makes_the_layer_non_opaque() {
         "wgpu 没有报告非 Opaque 模式"
     );
     assert!(!layer.isOpaque());
-    assert_eq!(r.background_alpha(), 0.9);
+    // 量化到 1/255
+    assert_eq!(r.background_alpha(), 230.0 / 255.0);
     present_one(&mut r);
 
     r.set_background_opacity(1.0);

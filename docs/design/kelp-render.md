@@ -688,13 +688,17 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 - **暂时退回不透明**（orchestrator 定）：两种情况下按 1 画，surface 和窗口都切回 Opaque。
   - 窗口在原生全屏里。全屏 Space 里窗口后面没有桌面，透明只会让画面变暗，还要多一份合成开销。Ghostty 也这样做。
   - 系统开了"减少透明度"（辅助功能 → 显示）。
-  - 实现：kelp-app 每轮 `about_to_wait` 调一次 kelp-platform `window_wants_opaque`（窗口 styleMask 里有没有全屏、`NSWorkspace.accessibilityDisplayShouldReduceTransparency`），结果交给 `Session::set_force_opaque`，没变时什么也不做。
-  - 进出全屏时都有 Resized，事件循环会醒。改"减少透明度"时 Kelp 多半不在前台，所以另外监听 `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`（main queue），收到通知时叫醒事件循环。
+  - 实现：kelp-app 每轮 `about_to_wait` 读两样东西，结果交给 `Session::set_force_opaque`，没变时什么也不做：
+    - 窗口的 styleMask 里有没有全屏（kelp-platform `in_native_fullscreen`）；
+    - "减少透明度"的缓存（`DisplayOptionsObserver::reduce_transparency`）。
+  - 每轮不问系统。"减少透明度"在建观察者时读一次 `NSWorkspace.accessibilityDisplayShouldReduceTransparency`，之后只在 `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`（main queue）里更新。改这个设置时 Kelp 多半不在前台，通知同时负责叫醒事件循环。进出全屏时都有 Resized，事件循环会醒。
   - 退回期间改配置不切换；恢复以后用最新的配置。
 - **混合：帧缓冲存预乘 alpha**。
   - 所有管线都用 `PREMULTIPLIED_ALPHA_BLENDING`，清屏色写成 (bg × a, a)。文字按覆盖率 c 画上去以后，像素是 (fg·c + bg·a·(1−c), c + a·(1−c))。合成器按预乘公式叠到桌面 D 上，得到 fg·c + (1−c)·(bg·a + D·(1−a))，正好是"文字画在半透明背景上"，边缘不发黑也不发白。
   - 【推断，依据是 Core Animation 按预乘 alpha 合成 layer 内容】wgpu 的 "PostMultiplied" 在 Metal 上实际按预乘合成，和我们写进去的数据对得上。别的平台的 PostMultiplied 可能真是直通 alpha，所以只在 macOS 上接受它。
-  - OSC 11 的底色用不混合的替换管线画（`fill_pipeline`，透明时第一次用到才建）。用混合管线的话，它会叠在同样透明的清屏色上，alpha 变成 1 − (1 − a)²。
+  - OSC 11 的底色用不混合的替换管线画（`fill_pipeline`）。用混合管线的话，它会叠在同样透明的清屏色上，alpha 变成 1 − (1 − a)²。这条管线在不透明度小于 1 时就建好（建渲染器时，或者 `set_background_opacity` 切过去时），不在画帧时现场编译；建好以后不释放。
+  - 默认背景的 alpha 量化到 1/255（`effective_alpha`）。底色矩形的颜色是 8 位顶点颜色，清屏色也用同一个量化后的值，两处才一样。
+  - 带 alpha 的 `[ui]` 颜色叠在透明的清屏色上会透出一点桌面。例如 overlay_background 的 alpha 是 240，在 a = 0 时会透出约 6%。现在先只记下，不处理。
 - **分屏变暗**：失焦变暗那层黑色半透明矩形画在透明背景上时，pane 会更暗、也更不透明（alpha 从 a 变成 a + (1−a)·d，d 是变暗的浓度）。这就是物理上"黑纱盖在玻璃上"的结果，暂时不另做处理。`unfocused_split_fill = "background"` 时，盖的是主题背景色本身（不乘 background_opacity），失焦的 pane 同样变得更不透明，看起来像盖了一层浓度为 d 的主题色。
 - **测试**（离屏，不开窗口）：
   - `tests/it/transparent.rs`：
