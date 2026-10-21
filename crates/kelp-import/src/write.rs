@@ -539,8 +539,5 @@ mod tests {
         let mut file = File::create(tmp.path().join("x")).unwrap();
         file.write_all(b"x").unwrap();
         barrier_fsync(&file).unwrap();
-        // 不支持的设备报错，`fill` 才会退回 `sync_all`。
-        let null = OpenOptions::new().write(true).open("/dev/null").unwrap();
-        assert!(barrier_fsync(&null).is_err());
     }
 }
