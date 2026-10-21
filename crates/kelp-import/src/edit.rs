@@ -685,7 +685,8 @@ fn after_trailing(doc: &mut DocumentMut) {
     doc.set_trailing("");
 }
 
-/// 按输出的顺序找第一个新加的、会印出表头的表（新加的表没有位置），路径记在 `path`。
+/// 按输出的顺序找第一个新加的、会印出表头的表（新加的表没有位置），路径记在 `path`。只按键记
+/// 路径、不看表数组：Kelp 的片段不会新建 `[[…]]`，[`after_trailing`] 也就只用到普通的表。
 fn first_new_table(table: &toml_edit::Table, path: &mut Vec<String>) -> bool {
     for (key, item) in table.iter() {
         let Some(inner) = item.as_table() else {

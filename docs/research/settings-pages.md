@@ -213,6 +213,9 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
   - 合并或写入失败（文件被改成语法错误、不是普通文件、没有写权限）：不写，状态里给 `problem`，那一项回到文件里的值。
   - **写之前再读一次**：照 `tab_position::save` 的做法（读 → 合并 → 再读一次、和第一次比 → `write::replace`），变了就报 `Changed`、不写，免得盖掉用户刚在编辑器里存的内容。建议把 `tab_position::save` 推广成 `config_write::set(path, snippet)`，右键菜单和设置窗口共用，`SaveError` 原样沿用。
   - **写完马上推状态，不等热重载**：Rust 在回调里同步处理 `set`，写成功后直接用合并后的全文 `config::parse` 出新的状态推给 Swift；之后文件监视触发的重载再推一次，内容相同，Swift 那边不会跳。【推断】不这样的话，从松手到热重载之间（监视的去抖时间）控件会先弹回旧值再跳到新值。
+- **Backlog**（优先级低，都不影响设置窗口和 Import 现在写出的文件）：
+  - 值换成节以后，`[[a.b]]` 和 `[a]` 之间的排版（ac9 复查时提出）。【待验证】具体的写法要问 ac9 要复现：我试了 4 种，输出都正常：根级值 `a = 1` 换成 `[a]`，后面有 `[[x.b]]`；`theme` 换成 `[theme]`，后面有 `[[theme2.b]]` 和 `[font]`；文件里有 `[[a.b]]`（`a` 是隐式的表），片段新加 `[a]`；行内表 `a` 加键，后面有 `[[a2.b]]`。
+  - 【实测】用户把一节写成行内表（`a = { c = 1 }`），片段写的是 `[a]` 节时，合并进行内表，印成 `a = { c = 2 , d = 3}`，逗号前多一个空格、括号前少一个。值是对的。
 - **以后要加的**（不在第一版）："恢复默认"要从文件里删掉一个键，kelp-import 现在没有这个操作，要加 `edit::remove(base, key)`；改快捷键要先有 kelp-shell.md §10.4 说的配置格式。
 - **代码放哪**：`settings.rs` 现在在 kelp-app。第 0 阶段已经把 Session 挪进了 appcore，设置窗口的状态（`SettingsWindow`，包含 `ImportPage`）也应该一起挪过去（kelp-f6 已定，见 4.0 第 7 条）。
 
@@ -234,6 +237,7 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
   - `theme` 项：`value` 是名字或 `{light, dark}`；`system` 是打开 "Match System Appearance" 时要写的值（固定的主题留在它自己那一边，另一边用默认的）；关掉时界面按当前明暗取 `value` 的一边。`themes` 列出自带主题加 `~/.config/kelp/themes/*.toml`，每个带明暗、背景、前景和 6 个调色板颜色。解析不了的主题文件不列。
   - 值每次 `view()` 都从文件读。`problem`：文件读不了、有语法错误、没有配置路径，这时两页的控件要灰掉。设置项的 `problem`：文件里这一项（或者这一节）不能用时 config.rs 的那句话，去掉了结尾的 "using the default"。
   - `set`：不认识的键、类型不对、超出 `limits` 的值、不在列表里的主题、空的或超过 256 个字符的名字、超过 16 个回退字体，都不写，`notice` 写 "Kelp can't set … to …."。片段合并后用 `config::parse_checked` 再读一遍，这一项有问题也不写，`notice` 是那句问题。数值最多写两位小数。
+  - Import 不经过这道检查：它走 `session::apply`，不调 `check_merged`。导入的值超出范围时，加载配置的规则照常处理：不能用的项（`Report::bad`）换回默认值或旧值，能夹回范围或截短的项（`Report::note`，侧栏宽度、回退字体）照用处理过的值，两种都报出问题。
   - 问题对到哪一项（ac9 复查后改）：`parse_checked` 给出 `config::Problem { key, text }` 的列表，`key` 是 `节.键`、整节时是节名、主题的一边是 `theme.light`。这份不截断；显示用的 `Loaded::problems` 最多 16 条，原来按句子前缀匹配，一份有 16 个以上未知键的文件会把这一项的问题挤掉，二次校验和红字都失效。现在设置项取键相同、在它下面一层、或者它所在整节的问题。
   - 主题名按 `themes::normalize` 之后比（和解析配置找主题的口径一样）：文件里写 `dracula`、Import 写的文件名 `harbor-night`，界面上都显示、写回列表里的写法（`Dracula`、`Harbor Night`），下拉里不多出一项。Import 本身写进配置的仍是文件名，读出来是同一个主题，没有改。
   - 备份：每个 `SettingsWindow` 第一次真正写文件之前，把原文写进 `config.backup-settings.toml`，权限和 config.toml 一样。值没变、被拒绝、原来没有文件时都不备份。写法是同目录的临时文件加 rename（`kelp_import::write::overwrite`），备份名是符号链接时换掉链接本身：原来断掉的链接会让每次写设置都报 "File exists"，好的链接会顺着把它指向的文件覆盖掉（ac9 实测）。
@@ -244,6 +248,7 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
   - 选了哪一页、搜索词、高亮的行是 Swift 自己的状态。搜索匹配页名，以及设置项的名字、说明和字符串值（快捷键、说明文字）。点结果换页，`ScrollViewReader.scrollTo` 滚到那一行，用 `listRowBackground` 高亮 1.5 秒。
   - 数值项：`stepper` 是数字框加步进器，回车、失焦、点步进器时发；`slider` 松手时才发，按步长取整。不用 `Slider` 的 `step` 参数，免得画出一排密密的刻度。数值在 Rust 给的范围里夹住。
   - 主字体只列等宽字体，回退字体列全部字体，都按名字排序。主题下拉的每一项带一张 NSImage 画的色块。
+  - 等宽的口径（kelp-f6 定）：字体族里只要有一个字重是等宽的就列出来。原来的写法只看第一个字重，CoreText 按 `traitMonoSpace` 查是逐个字重判断，口径不同；这台机器上两种结果相同。【实测，ac9 的机器】两种写法的集合相同，冷启动从 662 ms 降到 17 ms。
   - 列字体用 CoreText（ac9 复查时让量）。【实测，`swiftc -O` 的小程序，这台机器 207 个字体族，负载约 4.5，每种连跑 3–5 次】原来的写法是 `NSFontManager.availableFontFamilies`，再对每个字体族建一个 NSFont 看 `isFixedPitch`：列字体族 36–48 ms，筛等宽 53 ms，第一次跑一共 218 ms。换成 `CTFontManagerCopyAvailableFontFamilyNames` 只要 8.6–17.5 ms；换成 `CTFontCollection` 按 `traitMonoSpace` 查只要 5.0–8.4 ms。两种写法列出的字体族集合相同，等宽的都是 8 个。这一步在第一次打开 Appearance 页时在主线程上做。改完后 `macos_settings` 里"4 页各排一次"是 167–201 ms（3 次），改之前这一批里量到 301 ms（1 次），机器负载不同，只能算参考。
   - 唯一写 `if #available(macOS 26, *)` 的地方：Import 页底部浮着的按钮条。26 及以上用 `.glassEffect(.regular, in: .rect(cornerRadius: 16))`，按钮用 `.glass`、`.glassProminent`；14–15 用 `.regularMaterial`；"降低透明度"打开时用不透明的窗口背景。
 - 测试（`tests/macos_settings.rs`，进程内，窗口不显示）：
@@ -259,3 +264,4 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
   6. 在编辑器里把 `size` 改成 900 存盘，切回设置窗口：Size 下面出现红字 "font.size 900 is outside 4–200"。把文件改出语法错误：最上面出现红字（带行号），General、Appearance 的控件灰掉。
   7. 打开 Match System Appearance、切换深浅色、再关掉：留下的是当前外观对应的那个主题。
   8. Tab Position 改成 Left：General 页多出 Sidebar 那一行说明。
+  9. 装一个 Nerd Font（比如 JetBrainsMono Nerd Font），重新打开设置窗口：它出现在 Font 的下拉里。

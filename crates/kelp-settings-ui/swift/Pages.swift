@@ -307,6 +307,9 @@ struct SliderRow: View {
 
 /// 系统里的字体族：等宽的给主字体用，全部给回退字体用。第一次用到时才列，按名字排序。
 ///
+/// 等宽的口径：字体族里只要有一个字重是等宽的就列出来（终端的字体选择器里，有一个等宽字重
+/// 就该能选）。原来的写法只看第一个字重。
+///
 /// 用 CoreText 查：NSFontManager 列字体族、再逐个建 NSFont 看 isFixedPitch，207 个字体族要约
 /// 90 ms，CoreText 列全部加按等宽特征查一共约 14 ms，结果相同（settings-pages.md §4.4）。
 enum Fonts {
