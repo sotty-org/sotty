@@ -273,7 +273,7 @@ app 负责的手势：
 **做法**（`crates/kelp-platform/src/macos/view.rs`）：
 - 不改 winit 的类。运行时以 `WinitView` 为父类注册一个子类 `KelpWinitView`，然后用 `object_setClass` 把这一个视图实例换成子类，KVO 用的也是这个办法。
 - 子类只**新增或覆盖**这几个方法：`validRequestorForSendType:returnType:`、`writeSelectionToPasteboard:types:`、`isAccessibilityElement`、`accessibilityRole`（`AXTextArea`）、`accessibilityValue`（可见文本）、`accessibilitySelectedText`。
-- `NSTextInputClient` 的方法一个都不碰。不加实例变量，实例的内存布局不变。
+- `NSTextInputClient` 的方法一个都不碰（后来 §3.7 覆盖了 `keyDown:` 和 `insertText:replacementRange:`）。不加实例变量，实例的内存布局不变。
 - 实验程序是 `crates/kelp-platform/examples/view_extensions.rs`，可以带 `--no-patch` 跑对照组。
 
 **结果**（本机 macOS 27，winit 0.30.13）：
@@ -300,6 +300,48 @@ app 负责的手势：
 - 真实拼音组字没测到。这个进程里的输入源是 ABC，没有切到拼音；而切换输入源会改变用户的系统状态，所以没有自动去做。
 - 自动敲键的实验会抢焦点，当天出现过按键发到别的应用、用户的按键被实验窗口截走的情况，所以这类验证**只能手动做**，步骤见 `crates/kelp-platform/examples/view_extensions.rs` 文件头（拼音组字、Services 菜单、Accessibility Inspector、`--no-patch` 对照）。
 - 注意：模拟输入法提交之后，要像 `NSTextInputContext` 那样调用 `unmarkText`。不调的话，winit 会残留 marked text，下一次真实按键也会被当成提交（实验里第一次漏掉了这一步，出现过 `Commit("n")`）。
+
+### 3.7 输入法提交的修补（2026-10-21）
+
+背景和原因见 `docs/research/app-shell-architecture.md` §1.4：winit 0.30.13 的 `insertText:` 只在有 marked text 时才提交。
+
+**修补前**【实测】（`tests/macos_ime.rs` 在修补前的结果，和 §1.4 的实验一致）：
+- 不经组字的 `insertText:`，一个事件都没有。字符检视器、听写插入的字会丢。
+- 【推断】拼音的中文标点在 keyDown 里把 "." 换成 "。"，按同样的路径会丢掉 "。"，收到的是按键本身的 "."。
+
+**做法**（`crates/kelp-platform/src/macos/view.rs` 的 `key_down`、`insert_text`）：
+- `keyDown:` 记下事件的 `characters` 和 `charactersIgnoringModifiers`，再调 winit 的实现。
+- `insertText:` 满足下面三个条件时，先把文字设成 marked text，再调 winit 的实现，winit 就会发 `Commit`：
+  - 没有 marked text；
+  - 文字不是按键本身的字符；
+  - 文字不是控制字符。
+- 在 keyDown 外面提交之后，再设一次空的 marked text，把 winit 的状态从 Committed 拉回 Ground，下一个键就不会被吞（例如组字中用鼠标点候选词之后）。不用 `unmarkText`，因为它会让输入法丢弃组字。
+- 【实测】左 Option 当 Alt 时，winit 交给输入法的是 `charactersIgnoringModifiers`（"a"，不是 "å"），所以两种字符都要比较。只比 `characters` 的话，左 Option+A 会变成 `Commit("a")`。
+
+**app 侧收到的事件**：
+- 不经组字的提交，现在依次收到 `Preedit("。")`、`Preedit("")`、`Commit("。")`、`Preedit("")`。
+- 之前是 `Disabled` 状态时，最前面还会多一个 `Enabled`。
+- `handle_ime` 不用改。
+- **生效条件**：kelp-app 要对每个窗口的视图调用 `kelp_platform::extend_view`，在视图销毁前调用 `forget_view`。截至本节写成时，kelp-app 还没有接上。
+
+**测试**：`crates/kelp-platform/tests/macos_ime.rs`，用不显示的窗口，把合成调用直接交给视图。
+- 覆盖的场景：
+  - 普通键；
+  - 不经组字的插入（NSString 和 NSAttributedString）；
+  - 组字后在 keyDown 外面提交，再按一个键；
+  - 控制字符；
+  - 左 Option、右 Option。
+- 变异检查 7 处，都能抓到：
+  - 去掉"先设 marked text"；
+  - 去掉复位；
+  - 只比 `characters`；
+  - 不判断按键字符；
+  - 不判断控制字符；
+  - `keyDown:` 不记 `charactersIgnoringModifiers`；
+  - 不恢复上一次的 `keyDown:` 状态。
+- **测不到的**：keyDown 里输入法改写了字符（"." → "。"）。【实测】合成按键时，ABC 输入源插入的总是事件自己的 `characters`，造不出这种情况。所以"只在 keyDown 外面复位"这个条件也没有自动测试。
+
+**手动验证**：步骤见 `crates/kelp-platform/examples/view_extensions.rs` 文件头的第 6–9 步。
 
 ---
 

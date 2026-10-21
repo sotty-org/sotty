@@ -38,3 +38,8 @@ harness = false
 [[test]]
 name = "macos_dock"
 harness = false
+
+# 输入法提交。合成调用直接交给不显示窗口里的视图；AppKit 要在主线程上用，同样自己写 main。
+[[test]]
+name = "macos_ime"
+harness = false

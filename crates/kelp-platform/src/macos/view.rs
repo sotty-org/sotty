@@ -1,9 +1,11 @@
-//! 给 winit 的 NSView 补上 Services 和最低限度的无障碍（UI 调研 §5.2、§6 第 1 项）。
+//! 给 winit 的 NSView 补上 Services、最低限度的无障碍（UI 调研 §5.2、§6 第 1 项），并修补
+//! 输入法提交（app-shell-architecture.md §1.4）。
 //!
 //! winit 的视图类（`WinitView`）实现了 `NSTextInputClient`，但没有 Services 发送选区，也没有
 //! 无障碍。这里不改 winit 的类，而是在运行时给它建一个子类 `KelpWinitView`，只加方法，
 //! 然后把这一个视图实例的类换成子类（`object_setClass`，KVO 用的就是这个办法）。
-//! 子类继承 winit 的全部方法和实例变量布局，输入法相关的方法一个都不覆盖。
+//! 子类继承 winit 的全部方法和实例变量布局。输入法相关的只覆盖 `keyDown:` 和
+//! `insertText:replacementRange:`，两者都先做修补再调 winit 的实现。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,10 +18,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibilityTextAreaRole, NSApplication, NSPasteboard, NSPasteboardType,
+    NSAccessibilityTextAreaRole, NSApplication, NSEvent, NSPasteboard, NSPasteboardType,
     NSPasteboardTypeString,
 };
-use objc2_foundation::{NSArray, NSString};
+use objc2_foundation::{NSArray, NSAttributedString, NSNotFound, NSRange, NSString, NSUInteger};
 
 /// 视图要对外暴露的内容。由 app 实现，通常是锁内核读一下当前屏幕。
 pub trait ViewContent {
@@ -32,6 +34,9 @@ pub trait ViewContent {
 thread_local! {
     /// 视图指针 → 内容。只在主线程上访问。
     static CONTENT: RefCell<HashMap<usize, Rc<dyn ViewContent>>> = RefCell::new(HashMap::new());
+    /// 正在处理的按键事件的字符：`characters` 和 `charactersIgnoringModifiers`。
+    /// 不在 `keyDown:` 里时是 `None`。
+    static KEY_DOWN: RefCell<Option<[String; 2]>> = const { RefCell::new(None) };
 }
 
 /// 子类按 winit 的视图类缓存，同一个进程里只注册一次。
@@ -115,6 +120,11 @@ fn register_subclass(superclass: &'static AnyClass) -> &'static AnyClass {
             sel!(accessibilitySelectedText),
             selected_text as extern "C-unwind" fn(_, _) -> _,
         );
+        builder.add_method(sel!(keyDown:), key_down as extern "C-unwind" fn(_, _, _));
+        builder.add_method(
+            sel!(insertText:replacementRange:),
+            insert_text as extern "C-unwind" fn(_, _, _, _),
+        );
     }
     builder.register()
 }
@@ -183,6 +193,71 @@ extern "C-unwind" fn selected_text(this: &AnyObject, _sel: Sel) -> *mut AnyObjec
     match with_content(this, |c| c.selection_text()).flatten() {
         Some(text) => Retained::autorelease_return(NSString::from_str(&text)).cast(),
         None => std::ptr::null_mut(),
+    }
+}
+
+/// 记下按键的字符，再交给 winit。[`insert_text`] 靠它分辨"按键本身的字符"和输入法的提交。
+extern "C-unwind" fn key_down(this: &AnyObject, _sel: Sel, event: &NSEvent) {
+    let chars = |s: Option<Retained<NSString>>| s.map(|s| s.to_string()).unwrap_or_default();
+    let key = [
+        chars(event.characters()),
+        // 左 Option 当 Alt 时，winit 把事件换成不带 Option 的字符再交给输入法。
+        chars(event.charactersIgnoringModifiers()),
+    ];
+    // 嵌套调用或者 panic 时也恢复原值。
+    struct Restore(Option<[String; 2]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            KEY_DOWN.with(|k| *k.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(KEY_DOWN.with(|k| k.borrow_mut().replace(key)));
+    // SAFETY: 父类是 winit 的视图类，实现了 keyDown:。
+    unsafe {
+        let _: () = msg_send![super(this, superclass()), keyDown: event];
+    }
+}
+
+/// winit 0.30.13 的 `insertText:` 只在有 marked text 时提交，否则什么也不发（在 keyDown 里
+/// 时接着发按键本身的 `KeyboardInput`）。于是这些文字会丢：
+///
+/// - 字符检视器、听写：在 keyDown 外面、不经组字直接插入；
+/// - 拼音的中文标点：在 keyDown 里把 "." 换成 "。"，结果收到的是 "."。
+///
+/// 修法：没有 marked text、并且文字不是按键本身的字符时，先把它设成 marked text，winit 就走
+/// 自己的提交路径（发 `Commit`，keyDown 里也不再发 `KeyboardInput`）。普通按键（ABC 布局下
+/// 每个字符键都走这里）原样交给 winit，仍然是 `KeyboardInput`。
+///
+/// 在 keyDown 外面提交之后（包括组字中用鼠标点候选词），winit 把状态留在 Committed，要等下一个
+/// keyDown 才复位，那个键就被吞了。所以提交后再设一次空的 marked text，把状态拉回 Ground。
+/// 不用 `unmarkText`：它会让输入法丢弃组字。
+extern "C-unwind" fn insert_text(this: &AnyObject, _sel: Sel, string: &AnyObject, range: NSRange) {
+    // NSTextInputClient 保证参数是 NSString 或 NSAttributedString。
+    let text = match string.downcast_ref::<NSAttributedString>() {
+        Some(attributed) => attributed.string().to_string(),
+        None => string
+            .downcast_ref::<NSString>()
+            .map(NSString::to_string)
+            .unwrap_or_default(),
+    };
+    let key = KEY_DOWN.with(|k| k.borrow().clone());
+    let typed = key.as_ref().is_some_and(|k| k.contains(&text));
+    // winit 不提交控制字符；这时不能设 marked text，否则 app 会收到控制字符的预编辑。
+    let control = text.chars().next().is_some_and(char::is_control);
+    let none = NSRange::new(NSNotFound as NSUInteger, 0);
+    // SAFETY: 都是 winit 视图实现了的 NSTextInputClient 方法，参数类型和签名一致。
+    unsafe {
+        let marked: Bool = msg_send![this, hasMarkedText];
+        let commits = !control && (marked.as_bool() || !text.is_empty());
+        if commits && !marked.as_bool() && !typed {
+            let _: () = msg_send![this, setMarkedText: string, selectedRange: NSRange::new(text.encode_utf16().count(), 0), replacementRange: none];
+        }
+        let _: () =
+            msg_send![super(this, superclass()), insertText: string, replacementRange: range];
+        if commits && key.is_none() {
+            let _: () = msg_send![this, setMarkedText: &*NSString::new(), selectedRange: NSRange::new(0, 0), replacementRange: none];
+        }
     }
 }
 
