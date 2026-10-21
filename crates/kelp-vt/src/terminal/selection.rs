@@ -85,8 +85,9 @@ impl State {
             return None;
         }
         let mut start = top + 1;
+        // 跳到最后一行就停：最后一行是续行时它就是找到的提示符（libghostty 的 `down(1) orelse break`）。
         if mark(top)? != Mark::None {
-            while mark(start) == Some(Mark::Cont) {
+            while mark(start) == Some(Mark::Cont) && mark(start + 1).is_some() {
                 start += 1;
             }
         }

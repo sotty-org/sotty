@@ -40,6 +40,11 @@ fn content() -> String {
         .collect()
 }
 
+/// 一个折成 12 行的提示符，第一行以下都是续行。
+fn long_prompt() -> String {
+    format!("\x1b]133;A\x07{}", "p".repeat(COLS as usize * 12))
+}
+
 /// 每条命令前有 OSC 133 提示符，跳转提示符用。
 fn prompts() -> String {
     (0..12)
@@ -150,6 +155,29 @@ fn viewport_without_resize_matches_libghostty() {
                 Scroll(ViewportScroll::NextPrompt),
             ],
         ),
+        // 跳提示符时续行也算提示符（PromptIterator）：提示符折了 12 行，一直折到屏幕最后一行。往下跳时
+        // 跳过续行停在最后一行，它在活动区里，回到底部。
+        (
+            "next_prompt_continuation_to_bottom",
+            vec![
+                feed(long_prompt()),
+                Scroll(ViewportScroll::Top),
+                Scroll(ViewportScroll::NextPrompt),
+            ],
+        ),
+        (
+            "prompt_continuation_prev_next",
+            vec![
+                feed(content() + &long_prompt()),
+                Scroll(ViewportScroll::PrevPrompt),
+                Scroll(ViewportScroll::NextPrompt),
+            ],
+        ),
+        // 往下找不到提示符：不动。
+        (
+            "next_prompt_none_below",
+            vec![feed(content()), up(10), Scroll(ViewportScroll::NextPrompt)],
+        ),
         // 主屏的视口在 alt screen 上不动：在 alt screen 上滚动、ED 3，回到主屏时视口还在原处。
         (
             "through_alt_screen",
@@ -197,6 +225,35 @@ fn viewport_follows_content_through_resize() {
                 Resize(13, 6),
                 Resize(40, 8),
             ],
+        ),
+        // libghostty 在 resize 中途也查 pin 有没有落进活动区，落进去就回到底部，之后不再 pin 回去
+        // （PL:1523-1532、2943-2949）。变宽同时变矮：reflow 写完时（行数还是旧的）落进去。
+        (
+            "widen_and_shorten",
+            vec![feed(content()), up(1), Resize(37, 3)],
+        ),
+        (
+            "widen_and_shorten_more",
+            vec![feed(content()), up(2), Resize(60, 4)],
+        ),
+        // 变窄同时变高：先改行数，从 scrollback 拉回行时落进去，之后变窄又推回 scrollback。
+        (
+            "narrow_and_grow",
+            vec![feed(content()), up(3), Resize(9, 12)],
+        ),
+        (
+            "narrow_and_grow_less",
+            vec![feed(content()), up(2), Resize(11, 9)],
+        ),
+        // 变窄、光标下面是空行：reflow 写完时不写光标下面的空行，pin 落进活动区；之后按光标补回空行，
+        // pin 又回到 scrollback。
+        (
+            "narrow_blank_below_cursor",
+            vec![feed(content() + "\x1b[2J\x1b[Hx"), up(3), Resize(13, 6)],
+        ),
+        (
+            "narrow_erased_below_cursor",
+            vec![feed(content() + "\x1b[3;1H\x1b[J"), up(2), Resize(13, 6)],
         ),
         // resize 之后的滚动和新输出接着 pin 走。
         (

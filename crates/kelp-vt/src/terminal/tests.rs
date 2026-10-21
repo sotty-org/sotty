@@ -2695,3 +2695,32 @@ mod wrap_and_wide_fixes {
         assert_eq!(cell(&mut t, 0, 0).bg, BLUE);
     }
 }
+
+/// 不 reflow 的 resize 把视口 pin 的列夹到最后一列（libghostty 相同，PL:2837-2839）。之后的 reflow
+/// 本来也会按源行宽度夹（reflow.rs 的 `Writer::row`），所以差分测试看不出来，这里直接查。
+#[test]
+fn viewport_pin_column_clamped_without_reflow() {
+    use kelp_core::ViewportScroll;
+    let mut t = term();
+    let size = |cols| GridSize {
+        cols,
+        rows: 5,
+        cell_width_px: 9,
+        cell_height_px: 18,
+    };
+    // 每行 30 个字，20 列时折成两行。
+    let text: String = (0..20)
+        .map(|i| format!("{i:02}{}\r\n", "x".repeat(28)))
+        .collect();
+    t.advance(text.as_bytes(), Instant::now());
+    // 视口顶行停在一个续行上，变宽后它并进上一行，pin 的列是 20。
+    t.scroll_viewport(ViewportScroll::Lines(3));
+    t.resize(size(40));
+    let pin = t.st.primary.viewport_pin();
+    assert_eq!(pin.col, 20);
+    // 关掉 DECAWM 再变窄：不 reflow，列夹到 9。
+    t.advance(b"\x1b[?7l", Instant::now());
+    t.resize(size(10));
+    let clamped = t.st.primary.viewport_pin();
+    assert_eq!((clamped.row, clamped.col), (pin.row, 9));
+}
