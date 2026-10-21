@@ -1,26 +1,11 @@
 //! 右键菜单的 "Move tabs to …"：把 `[window] tab_position` 写进用户的配置文件，只改这一个键。
-//!
-//! 改值交给 kelp-import 的 `edit::merge`：键已经有了就只换值，保留注释和格式；模板里注释掉的
-//! `# tab_position = …` 就填那一行；都没有就加进 `[window]`，没有这一节就新建。写用
-//! `write::replace`：临时文件、barrier、rename，配置文件是符号链接时写到它指向的真实文件，
-//! 链接不动。
+//! 怎么合并、怎么写见 [`crate::config_write`]。
 
 use std::path::Path;
 
-use kelp_import::edit::{self, EditError};
-
 use crate::chrome::TabPlacement;
 use crate::config;
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum SaveError {
-    /// 配置文件有语法错误：不写，由重载报出具体的问题。
-    Syntax,
-    /// 读完到写之前文件变了（多半是用户在编辑器里存了）：不写，免得盖掉用户的改动。
-    Changed,
-    /// 别的原因，写成给用户看的话。
-    Other(String),
-}
+pub use crate::config_write::SaveError;
 
 /// 把 tab 栏的位置写进 `path`。文件不存在时先写出模板再填。
 pub fn save(path: &Path, placement: TabPlacement) -> Result<(), SaveError> {
@@ -33,39 +18,11 @@ fn save_with(
     placement: TabPlacement,
     before_check: impl FnOnce(),
 ) -> Result<(), SaveError> {
-    let config = match edit::read(path).map_err(read_error)? {
-        Some(config) => config,
-        None => {
-            config::create_template(path).map_err(|e| SaveError::Other(e.to_string()))?;
-            edit::read(path)
-                .map_err(read_error)?
-                .ok_or_else(|| SaveError::Other("the settings file disappeared".to_owned()))?
-        }
-    };
     let snippet = format!(
         "[window]\ntab_position = \"{}\"\n",
         config::tab_position_name(placement)
     );
-    let text = edit::merge(&config.bytes, &snippet).map_err(read_error)?;
-    if text.as_bytes() == config.bytes {
-        return Ok(());
-    }
-    // 不是原子的，只是把空档缩到一次读文件那么短。
-    before_check();
-    let now = edit::read(path).map_err(read_error)?;
-    if now.is_none_or(|now| now.bytes != config.bytes) {
-        return Err(SaveError::Changed);
-    }
-    kelp_import::write::replace(&config.path, text.as_bytes())
-        .map_err(|e| SaveError::Other(e.to_string()))
-}
-
-/// 语法错误单独分出来（交给重载报）；别的用 kelp-import 写好的那句话。
-fn read_error(err: EditError) -> SaveError {
-    match err {
-        EditError::Syntax(_) => SaveError::Syntax,
-        err => SaveError::Other(err.to_string()),
-    }
+    crate::config_write::set_with(path, &snippet, |_| Ok(()), before_check)
 }
 
 #[cfg(test)]
