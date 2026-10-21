@@ -1,8 +1,8 @@
 //! 正确性 golden（§8）：每类效果画成一张图（几个小画面上下拼起来），和 `tests/golden/` 里的参考图
 //! 逐像素比较。内容由 kelp-vt 解析 ANSI 得到，字体固定 Menlo 14 pt、2x。
 //!
-//! 参考图要等用户看过第一轮才提交，所以：
-//! - 没有参考图时，把这次的结果写到 `$CARGO_TARGET_TMPDIR/golden-candidates/`，测试照样通过；
+//! 参考图都经用户看过才提交（第一轮 2026-10-21 认可）。所以：
+//! - 没有参考图时（新加的画面），把这次的结果写到 `$CARGO_TARGET_TMPDIR/golden-candidates/`，测试照样通过；
 //! - 和参考图对不上时测试失败，这次的结果也写到那里，方便对比；
 //! - `KELP_UPDATE_GOLDEN=1` 时把结果写进 `tests/golden/`（用户认可以后再这么做）。
 #![cfg(target_os = "macos")]
