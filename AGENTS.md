@@ -17,6 +17,7 @@ Kelp 是 AI native 终端：Rust 宿主，渲染用自研 wgpu，内核是自研
 ## Workflow
 
 - `cargo build` 和 `cargo test` 在 workspace 根目录跑。`experiments/` 已经从 workspace 排除，日常构建不需要 Zig。
+- macOS 上构建需要 Xcode 或 Command Line Tools 里的 `swiftc`（`xcrun --find swiftc` 能找到即可）：设置窗口用 SwiftUI 写，`kelp-settings-ui` 的 build.rs 用它把 Swift 源码编成静态库。不引入第三方 Swift 包。
 - Commit messages: imperative summary line, body explains the why.
 
 ## 许可（第三方代码）

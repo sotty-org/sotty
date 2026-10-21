@@ -15,6 +15,7 @@ kelp-import = { path = "../kelp-import" }
 kelp-ipc = { path = "../kelp-ipc" }
 kelp-platform = { path = "../kelp-platform" }
 kelp-render = { path = "../kelp-render" }
+kelp-settings-ui = { path = "../kelp-settings-ui" }
 kelp-term = { path = "../kelp-term" }
 kelp-vt = { path = "../kelp-vt" }
 serde_json = "1.0.154"
