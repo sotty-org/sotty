@@ -481,7 +481,6 @@ impl State {
                 self.primary.pen_changed();
             }
         }
-        self.viewport_offset = 0;
         self.full_damage = true;
     }
 
@@ -529,7 +528,7 @@ impl State {
         self.cursor_shape = CursorShape::Block;
         self.cursor_blink = false;
         self.sync_since = None;
-        self.viewport_offset = 0;
+        self.viewport = super::Viewport::Active;
         self.preceding = None;
         self.modify_other_keys = 0;
         self.keypad_app = false;

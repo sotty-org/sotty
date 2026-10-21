@@ -752,12 +752,6 @@ impl State {
                 }
             }
             self.screen_mut().pen_changed();
-            // 用户在回看历史：视口钉在原来的内容上，新输出不把它往上推。
-            if self.viewport_offset > 0 && !self.alt_active {
-                let history = self.primary.pages.history();
-                self.viewport_offset = (self.viewport_offset + n as usize).min(history);
-                self.full_damage = true;
-            }
         } else {
             self.rotate_rows(top, bottom, n as i32, blank, keep_wrap);
         }
@@ -929,7 +923,9 @@ impl State {
                 self.graphics.prune(alt, scrollback, first, cell_px);
                 self.graphics.clear_history(alt, scrollback, top);
                 self.screen_mut().pages.clear_history();
-                self.viewport_offset = 0;
+                if !alt {
+                    self.viewport = super::Viewport::Active;
+                }
                 self.full_damage = true;
             }
         }

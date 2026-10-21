@@ -158,7 +158,7 @@ impl State {
             let viewport_top = if self.alt_active {
                 pages.history()
             } else {
-                pages.history() - self.viewport_offset.min(pages.history())
+                pages.history() - self.viewport_offset()
             };
             if old > 0
                 && self

@@ -28,7 +28,7 @@
 - 【已核对】空行如果带 prompt 标记，长度按 1 算，这样它一定会被写出来（PL:1676）。
 - 【已核对】行上有跟踪点时，长度至少延伸到跟踪点的列 + 1。光标也一样，所以光标前面的空白会跟着 reflow（PL:1711-1721）。
 - 【已核对】视口 pin（PageList 初始化时就在跟踪，PL:669-704）没滚动过视口时停在整个屏幕第一行的第 0 列，被删的行上的 pin 挪到剩下的第一行开头（eraseRows、erasePage）。所以第一行长度至少是 1，即使它是空的续行也单独占一行。kelp 在 reflow 里照这个效果处理第一行。
-- 【已核对】kelp 只模仿了视口从没滚动过的情形。滚动视口时 libghostty 把 pin 挪到视口顶行（PL:3325、3374、3392、3430-3454，列见 §4.5）；回到底部只把 `viewport` 改回 `.active`，pin 留在原处（PL:3314）。所以用户滚动过之后，pin 所在的那一行在 reflow 时长度至少是 1，是空行就不再延迟或丢掉。【事实】是空的续行时，这一格接在上一行后面写；上一行正好写满新的一行时，就多出一个只有空格的续行（`tests/viewport.rs` 的 `empty_continuation_pinned`：25 个 a、第二行擦空，滚到这一行再回到底部，变成 10 列后 libghostty 的 scrollback 比 kelp 多一行）。kelp 现在不跟踪这个 pin，第 6 步改（§4.5）。
+- 【已核对】第 6 步之前 kelp 只模仿了视口从没滚动过的情形，现在照搬了视口 pin（§4.5）。滚动视口时 libghostty 把 pin 挪到视口顶行（PL:3325、3374、3392、3430-3454，列见 §4.5）；回到底部只把 `viewport` 改回 `.active`，pin 留在原处（PL:3314）。所以用户滚动过之后，pin 所在的那一行在 reflow 时长度至少是 1，是空行就不再延迟或丢掉。【事实】是空的续行时，这一格接在上一行后面写；上一行正好写满新的一行时，就多出一个只有空格的续行（`tests/viewport.rs` 的 `empty_continuation_pinned`：25 个 a、第二行擦空，滚到这一行再回到底部，变成 10 列后 libghostty 的 scrollback 比 kelp 多一行）。第 6 步之后同一用例一致。
 
 ### 1.3 接回、重折和空行
 
@@ -88,7 +88,7 @@
 
 ## 2. kelp 现状（第 4 步之后）
 
-- 【事实】`Terminal::resize`（`terminal/mod.rs`）：主屏在 DECAWM 开时 reflow，alt screen 和 DECAWM 关时截断。光标、保存的光标、图片锚点作为跟踪点交给 `PageList::resize` 换算；光标落到活动区外放到 (0,0)，再按 pending wrap 的规则处理。视口还是回到底部、选区还是清掉（第 6 步改）。
+- 【事实】`Terminal::resize`（`terminal/mod.rs`）：主屏在 DECAWM 开时 reflow，alt screen 和 DECAWM 关时截断。光标、保存的光标、图片锚点作为跟踪点交给 `PageList::resize` 换算；光标落到活动区外放到 (0,0)，再按 pending wrap 的规则处理。第 6 步起视口跟着内容走（§4.5）；选区还是清掉（第 6 步第 3 个提交改）。
 - 【事实】`PageList::resize`（`storage/pagelist.rs`）：只改行数时原地改最后一页（第 2 步）；改列数并 reflow 时走 `pagelist/reflow.rs` 的写入器（逐页取出源页，写完就释放）；截断时重建，列少了清掉被切开的宽字符，列多了把原来最后一列的 spacer head 改成窄格、去掉软换行和续行标记（`resize-noreflow-grow-clears-wrap`）。最后 `prune()`。
 - 【事实】行标记新增 `WRAP_CONT`（续行），规则照 §1.3。写入、IL/DL/SU/SD/RI、ECH/DCH/EL 都按 libghostty 维护它。
 - 【事实】第 4 步顺带修的老问题（和 reflow 无关，随机差分发现）：1049 在已经处于目标屏时也保存、恢复光标，进 alt 时先清屏再拷光标（T:4917-4963）；ED2 的提示符判断跟 libghostty（semantic_prompt 不是 none 的最后一行）；spacer head 和清掉的半个宽字符用当前背景色；ECH 和 DCH 处理折行宽字符的 spacer head（splitCellBoundary）；换行进提示符续行时整个替换提示符标记。
@@ -195,22 +195,21 @@ kelp 的做法：
 libghostty 的做法：
 - 【已核对】视口有三种状态：`.active`（跟随底部）、`.top`、`.pin`（PL:690）。视口 pin 从 PageList 建立起就一直在跟踪（PL:668-704）。
 - 【已核对】只有进入或停在 `.pin` 时才挪动 pin（PL:3325、3374、3392、3432、3453）。滚到顶（`.top`）或者回到底部（`.active`）只改状态，pin 留在原处（PL:3314-3315、3331-3340、3440-3462）。
-- 【已核对】resize 后 pin 落进活动区，就切回 `.active`（PL:1329-1334、1527-1532、2947-2949）。
-- 所以视口 pin 同时决定了两件事：回看时视口顶行跟着内容走；pin 所在的行在 reflow 时长度至少是 1（§1.2）。kelp 现在"第一行至少写一格"的特例，其实就是从没滚动过时的 pin。
+- 【已核对】resize 后 pin 落进活动区，就切回 `.active`（PL:1329-1334、1527-1532、2947-2949）。查三次：resize 结束时；reflow 写完、补行之前（1527）；改行数时从 scrollback 拉回行之后（2947）。中途切回的，之后补行、reflow 又把 pin 推回 scrollback，也不再 pin 回去。所以变宽同时变矮、变窄同时变高时，只查最后的位置会漏掉（随机差分 `random_reflow_scrolled` 发现的）。
+- 【已核对】每个屏有自己的 PageList 和视口，`switchScreen` 不动视口（Terminal.zig:4826-4886）；`scrollViewport` 只滚当前屏（Terminal.zig:2821-2829），所以在 alt screen 上滚动、ED 3 只动 alt screen 的视口（ED 3 这条是推断，差分用例 `through_alt_screen` 和它一致）。回到主屏时视口还在原处。
+- 【已核对】跳提示符（`scrollPrompt`，PL:3510-3560；`PromptIterator`，PL:6239-6386）：续行也算提示符。往上从视口顶行的上一行找，碰到续行就往上找提示符的开头，或者没有标记的行下面那一行；往下从视口顶行的下一行找，视口顶行在提示符上时先跳过它的续行。找到的行在活动区就回到底部，找不到就不动。
+- 所以视口 pin 同时决定了两件事：回看时视口顶行跟着内容走；pin 所在的行在 reflow 时长度至少是 1（§1.2）。kelp 以前"第一行至少写一格"的特例，其实就是从没滚动过时的 pin。
 
-kelp 的做法：
-- 每个屏加一个 `viewport_pin: Tracked`（稳定编号 + 列），初始值是第一行第 0 列。规则照 libghostty：
+kelp 的做法（已实现）：
+- `Screen` 加 `viewport_pin: Tracked`（稳定编号 + 列），初始值是第一行第 0 列，RIS 重建屏幕时复位。只有主屏的 pin 会动；alt screen 没有 scrollback，视口总在底部。规则照 libghostty：
   - `scroll_viewport` 停在中间位置时（不在顶、也不在底），pin 的行设成视口顶行。【已核对】列：从 `.top`、`.active` 按行滚动时，从视口左上角（第 0 列）挪（PL:3470-3503）；已经在 `.pin` 时直接挪 pin，upOverflow、downOverflow 只改行、保留列，跨页时夹到最后一列（PL:7519-7590）；跳到提示符时用提示符的位置（PL:3554-3561）。所以列只在 resize 换算以后才可能不是 0；
   - `Top`、`Bottom`、滚回底部时 pin 不动；
   - pin 所在的行被修剪掉时，用的时候夹到第一行第 0 列（和选区端点一样）。
-- resize 时把 `viewport_pin` 当作普通跟踪点交进去，去掉 reflow 里 `first` 的特例。pin 所在的行就按"其他跟踪点"的规则延伸长度，第一行的效果不变，滚动过之后的效果也和 libghostty 一致。
-- `viewport_offset` 的换算：
-  - resize 前 `offset == 0`：之后还是 0；
-  - `offset == history`（在顶）：之后等于新的 history；
-  - 其余情况：用 pin 的新行号换算出 offset，pin 落进活动区就设成 0。
-  - kelp 不单独记 `.top` 状态。【推断】除了顶行被修剪的时候，`offset == history` 和 libghostty 的 `.top` 等价。
-- alt screen 没有 scrollback，offset 一直是 0；主屏的 pin 在切到 alt 期间照样跟着主屏 resize。
-- 用户看得到的变化：回看时拖窗口，看的位置不再跳回底部。
+- resize 时主屏把 `viewport_pin` 当作普通跟踪点交进去，reflow 里 `first` 的特例去掉了。pin 所在的行按"其他跟踪点"的规则延伸长度，变矮时它所在的空行也不去掉（§4.4 末尾）；不 reflow 时列夹到最后一列。`.pin` 时 pin 落进活动区就回到底部：`PageList::resize` 在 libghostty 查的两个中间位置也查，结果和最后的位置一起返回。
+- 跳提示符照上面 libghostty 的规则（`State::prompt_row`）。以前只看提示符行、不看续行，往下找不到时回到底部。
+- 视口状态照搬三种（`Viewport::{Active, Top, Pin}`），`viewport_offset` 不再存，由状态算出来：`Active` 是 0，`Top` 是 history，`Pin` 是 history 减 pin 的行号。新输出、修剪、resize 都不用再改 offset：以前写入时把 offset 加上滚出去的行数，现在 pin 用的是稳定编号，自然停在原来的内容上。在顶时 scrollback 变长也一直在顶，和 libghostty 的 `.top` 一样（以前 offset 只在大于 0 时才跟着加，history 为 0 时按"到顶"就停不住）。
+- 切屏不动主屏的视口；在 alt screen 上滚动、ED 3 也不动它。主屏上的 ED 3 和 RIS 回到底部（`Active`）。主屏的 pin 在切到 alt 期间照样跟着主屏 resize。
+- 用户看得到的变化：回看时拖窗口，看的位置不再跳回底部；回看时进入全屏程序（vim 之类）再退出，回到原来看的位置，不再回到底部。要不要在按键、输出时回到底部由宿主决定。
 
 ### 4.6 第 6 步的差分和提交
 

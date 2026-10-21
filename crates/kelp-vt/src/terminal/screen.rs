@@ -1,7 +1,7 @@
 //! 一个屏幕（主屏或 alt screen）：存储、光标、字符集、保存的光标。
 
 use crate::charset::Charsets;
-use crate::storage::{Cell, PageList, RowFlags, RowMut, Semantic, Style};
+use crate::storage::{Cell, PageList, RowFlags, RowMut, Semantic, Style, Tracked};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Cursor {
@@ -88,6 +88,10 @@ pub(crate) struct Screen {
     /// 自上次快照以来整屏上滚的行数（快照据此报告 scroll）。
     pub(crate) scrolled: i32,
     pub(crate) kitty: KittyKeyboard,
+    /// 视口 pin（libghostty 的 `viewport_pin`）：视口停在中间时是视口顶行；滚到顶或回到底部时留在
+    /// 原处。resize 时当作跟踪点，reflow 时它所在的行至少写一格。所在的行被修剪掉时按第一行第 0 列算
+    /// （[`Screen::viewport_pin`]）。alt screen 没有 scrollback，它的一直是第一行。
+    pub(crate) viewport_pin: Tracked,
 }
 
 impl Screen {
@@ -100,6 +104,18 @@ impl Screen {
             pen_cache: None,
             scrolled: 0,
             kitty: KittyKeyboard::default(),
+            viewport_pin: Tracked { row: 0, col: 0 },
+        }
+    }
+
+    /// 视口 pin，所在的行被修剪掉时挪到第一行第 0 列（libghostty 把被删的行上的 pin 挪到剩下的第一行
+    /// 开头）。
+    pub(crate) fn viewport_pin(&self) -> Tracked {
+        let first = self.pages.first_stable();
+        if self.viewport_pin.row < first {
+            Tracked { row: first, col: 0 }
+        } else {
+            self.viewport_pin
         }
     }
 

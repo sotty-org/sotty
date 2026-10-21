@@ -23,7 +23,7 @@ impl RowFlags {
     /// 本行写过 kitty 的 Unicode placeholder（U+10EEEE），快照时才需要扫这一行。
     pub(crate) const PLACEHOLDER: RowFlags = RowFlags(1 << 5);
     /// 提示符的续行：光标在提示符或输入区里换行、折行到的行（libghostty 的 `prompt_continuation`）。
-    /// 只用来判断光标在不在提示符上，跳转提示符、快照不看它。
+    /// 判断光标在不在提示符上、跳转提示符时用，快照不看它。
     pub(crate) const PROMPT_CONT: RowFlags = RowFlags(1 << 6);
     /// 续行：从上一行软换行接下来的行（libghostty 的 `wrap_continuation`）。一般和上一行的 WRAPPED
     /// 成对出现，但清屏、IL/DL 这类操作只清本行的标记，上一行的 WRAPPED 还留着（libghostty 相同）。

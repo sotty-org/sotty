@@ -31,9 +31,7 @@ impl Terminal {
         self.seq += 1;
         snap.source = (self.id, self.seq);
 
-        // scrollback 被修剪到 offset 以下时，视口实际停在最顶上。
-        let offset = self.st.viewport_offset.min(self.history());
-        self.st.viewport_offset = offset;
+        let offset = self.st.viewport_offset();
         let full = fresh || self.st.full_damage || offset > 0;
         if full {
             snap.reset(cols, rows);
@@ -98,7 +96,7 @@ impl Terminal {
     pub(super) fn hit(&self, point: ViewPoint) -> HitInfo {
         let screen = self.st.screen();
         let history = screen.pages.history();
-        let offset = self.st.viewport_offset.min(history);
+        let offset = self.st.viewport_offset();
         let Some((page, row)) = screen
             .pages
             .rows_from(history - offset + point.row as usize)
@@ -160,7 +158,7 @@ impl Terminal {
         let screen = st.screen();
         let pages = &screen.pages;
         let history = pages.history();
-        let offset = st.viewport_offset.min(history);
+        let offset = st.viewport_offset();
         let top = pages.first_stable() + (history - offset) as u64;
         let mut out = Vec::new();
         // 锚点所在的行已经被修剪掉的不画。增量快照刚 prune 过，snapshot_full 没有，两边都靠
@@ -247,7 +245,7 @@ impl Terminal {
     }
 
     fn write_meta(&self, snap: &mut RenderSnapshot) {
-        let offset = self.st.viewport_offset.min(self.history());
+        let offset = self.st.viewport_offset();
         let st = &self.st;
         let c = st.screen().cursor;
         let visible_row = c.y as usize + offset;

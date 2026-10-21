@@ -21,6 +21,14 @@ pub(crate) struct Selection {
 /// 选词时当作分隔符的字符（另外空白也是）。
 const WORD_SEPARATORS: &str = " \t\"'`()[]{}<>|,;│";
 
+/// 行上的 OSC 133 提示符标记。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    None,
+    Prompt,
+    Cont,
+}
+
 #[derive(PartialEq, Eq)]
 enum Class {
     Blank,
@@ -37,30 +45,62 @@ fn class(c: Option<char>) -> Class {
 }
 
 impl State {
-    /// 上一个（`dir = -1`）或下一个（`dir = 1`）OSC 133 提示符行放到视口顶上时的 `viewport_offset`。
-    pub(crate) fn prompt_offset(&self, dir: i32) -> Option<usize> {
+    /// 上一个（`dir = -1`）或下一个（`dir = 1`）OSC 133 提示符的第一行，行号是整个屏幕里的行号；找不到
+    /// 时返回 None。规则照 libghostty 的 `scrollPrompt` 和 `PromptIterator`（PL:3510-3560、6239-6386）：
+    /// 续行（`PROMPT_CONT`）也算提示符，往上碰到续行时往上找到提示符的开头，或者没有标记的行下面那一行；
+    /// 往下时如果视口顶行在提示符上，先跳过它的续行。
+    pub(crate) fn prompt_row(&self, dir: i32) -> Option<usize> {
         let pages = &self.screen().pages;
-        let history = pages.history();
-        let top = history - self.viewport_offset.min(history);
-        let is_prompt = |i: usize| {
-            pages
-                .row(i)
-                .is_some_and(|(_, r)| r.flags.contains(RowFlags::PROMPT))
+        let top = pages.history() - self.viewport_offset();
+        // 提示符行和续行互斥（写标记时先清掉另一个）。
+        let mark = |i: usize| {
+            pages.row(i).map(|(_, r)| {
+                if r.flags.contains(RowFlags::PROMPT) {
+                    Mark::Prompt
+                } else if r.flags.contains(RowFlags::PROMPT_CONT) {
+                    Mark::Cont
+                } else {
+                    Mark::None
+                }
+            })
         };
-        let found = if dir < 0 {
-            (0..top).rev().find(|&i| is_prompt(i))
-        } else {
-            (top + 1..=history).find(|&i| is_prompt(i))
-        };
-        // 往下找不到时回到底部。
-        found.map(|i| history - i).or((dir > 0).then_some(0))
+        if dir < 0 {
+            for i in (0..top).rev() {
+                match mark(i)? {
+                    Mark::None => {}
+                    Mark::Prompt => return Some(i),
+                    Mark::Cont => {
+                        for end in (1..=i).rev() {
+                            match mark(end - 1)? {
+                                Mark::None => return Some(end),
+                                Mark::Prompt => return Some(end - 1),
+                                Mark::Cont => {}
+                            }
+                        }
+                        // 上面没有行了（scrollback 修剪过）：就用这一行。
+                        return Some(i);
+                    }
+                }
+            }
+            return None;
+        }
+        let mut start = top + 1;
+        if mark(top)? != Mark::None {
+            while mark(start) == Some(Mark::Cont) {
+                start += 1;
+            }
+        }
+        (start..)
+            .map_while(|i| Some((i, mark(i)?)))
+            .find(|&(_, m)| m != Mark::None)
+            .map(|(i, _)| i)
     }
 
     /// 视口第 `row` 行的稳定编号。
     fn stable_row(&self, row: u16) -> u64 {
         let pages = &self.screen().pages;
         let history = pages.history();
-        let top = history - self.viewport_offset.min(history);
+        let top = history - self.viewport_offset();
         pages.first_stable() + (top + row as usize) as u64
     }
 

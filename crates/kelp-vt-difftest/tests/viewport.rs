@@ -150,12 +150,31 @@ fn viewport_without_resize_matches_libghostty() {
                 Scroll(ViewportScroll::NextPrompt),
             ],
         ),
+        // 主屏的视口在 alt screen 上不动：在 alt screen 上滚动、ED 3，回到主屏时视口还在原处。
+        (
+            "through_alt_screen",
+            vec![
+                feed(content()),
+                up(7),
+                feed("\x1b[?1049hvim\r\n"),
+                up(3),
+                feed("\x1b[3J"),
+                feed("\x1b[?1049l"),
+            ],
+        ),
+        (
+            "top_through_alt_screen",
+            vec![
+                feed(content()),
+                Scroll(ViewportScroll::Top),
+                feed("\x1b[?47h\x1b[2J\x1b[?47l"),
+            ],
+        ),
     ]);
 }
 
 /// R-29：回看时变窄、变宽、改行数，视口顶行跟着内容走；落进活动区就回到底部；在顶时还在顶。
 #[test]
-#[ignore = "kelp resize 后视口一律回到底部，第 6 步第 2 个提交改"]
 fn viewport_follows_content_through_resize() {
     check(&[
         ("narrow", vec![feed(content()), up(10), Resize(13, 6)]),
@@ -206,7 +225,6 @@ fn viewport_follows_content_through_resize() {
 /// 只有空的续行看得出来：没有跟踪点时它并进上一行，有跟踪点时写一个空格，上一行正好写满新的一行
 /// 时就多出一行。
 #[test]
-#[ignore = "kelp 只模仿了从没滚动过时的 pin（第一行第 0 列），第 6 步第 2 个提交改"]
 fn pin_left_behind_after_returning_to_bottom() {
     // 第 0 行 20 个 a 折到第 1 行，第 1 行擦成空的续行。
     let erased = format!("{}\x1b[2K\r\n{}", "a".repeat(25), content());

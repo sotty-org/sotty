@@ -60,8 +60,9 @@ pub(crate) struct State {
     sync_since: Option<Instant>,
     sync_timeout: Duration,
     now: Instant,
-    /// 视口底部离最新一行有多少行；0 表示跟随输出。
-    viewport_offset: usize,
+    /// 主屏的视口停在哪。alt screen 没有 scrollback，视口总在底部；在 alt screen 上滚动、切屏都不动它，
+    /// 回到主屏时视口还在原处（libghostty 每个屏各有自己的视口，switchScreen 不动它）。
+    viewport: Viewport,
     scrollback_bytes: usize,
     /// REP 重复的字符。
     preceding: Option<char>,
@@ -90,7 +91,127 @@ pub(crate) struct State {
     apc_overflow: bool,
 }
 
+/// 视口的三种状态，照 libghostty 的 `PageList.viewport`（PL:690）。视口位置由状态算出来，不单独存：
+/// `Pin` 时视口顶行是主屏的视口 pin，新输出、修剪都不用改它。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Viewport {
+    /// 跟随输出。
+    Active,
+    /// 停在最顶上，scrollback 变长、被修剪也一直在顶上。
+    Top,
+    /// 视口顶行是视口 pin 所在的行。
+    Pin,
+}
+
 impl State {
+    /// 视口底部离最新一行有多少行；0 表示跟随输出。
+    fn viewport_offset(&self) -> usize {
+        if self.alt_active {
+            return 0;
+        }
+        let pages = &self.primary.pages;
+        let history = pages.history();
+        match self.viewport {
+            Viewport::Active => 0,
+            Viewport::Top => history,
+            Viewport::Pin => {
+                let top = (self.primary.viewport_pin().row - pages.first_stable()) as usize;
+                history.saturating_sub(top)
+            }
+        }
+    }
+
+    /// 滚动视口，规则照 libghostty 的 `PageList.scroll`（PL:3296-3505）：只有进入或停在 `Pin` 时才挪
+    /// 视口 pin；滚到顶、回到底部只改状态，pin 留在原处。
+    fn scroll_viewport(&mut self, scroll: ViewportScroll) {
+        if self.alt_active {
+            return;
+        }
+        // 没有 scrollback 时视口总在底部（PL:3300）。
+        if !self.primary.pages.keeps_history() {
+            self.viewport = Viewport::Active;
+            return;
+        }
+        let pages = &self.primary.pages;
+        let (history, first) = (pages.history() as i64, pages.first_stable());
+        let last = history + self.rows as i64 - 1;
+        // 正数往上（往回看历史）。
+        let up = match scroll {
+            ViewportScroll::Lines(n) => n as i64,
+            ViewportScroll::Pages(n) => n as i64 * self.rows as i64,
+            ViewportScroll::Top => {
+                self.viewport = Viewport::Top;
+                return;
+            }
+            ViewportScroll::Bottom => {
+                self.viewport = Viewport::Active;
+                return;
+            }
+            ViewportScroll::PrevPrompt | ViewportScroll::NextPrompt => {
+                let dir = if scroll == ViewportScroll::PrevPrompt {
+                    -1
+                } else {
+                    1
+                };
+                // 提示符在活动区里就回到底部，否则 pin 到提示符那一行；找不到就不动（PL:3554-3561）。
+                match self.prompt_row(dir) {
+                    Some(row) if row as i64 >= history => self.viewport = Viewport::Active,
+                    Some(row) => {
+                        self.primary.viewport_pin = Tracked {
+                            row: first + row as u64,
+                            col: 0,
+                        };
+                        self.viewport = Viewport::Pin;
+                    }
+                    None => {}
+                }
+                return;
+            }
+        };
+        match self.viewport {
+            // 在顶上往上、在底部往下：不动。
+            Viewport::Top if up >= 0 => {}
+            Viewport::Active if up <= 0 => {}
+            // 已经 pin 住：只挪 pin 的行，列不变（upOverflow、downOverflow）。越过顶就到顶，进了活动区就
+            // 回到底部，这两种情况 pin 都不动。
+            Viewport::Pin => {
+                let pin = self.primary.viewport_pin();
+                let row = (pin.row - first) as i64 - up;
+                if row < 0 {
+                    self.viewport = Viewport::Top;
+                } else if row >= history {
+                    self.viewport = Viewport::Active;
+                } else if up != 0 {
+                    self.primary.viewport_pin = Tracked {
+                        row: first + row as u64,
+                        col: pin.col,
+                    };
+                }
+            }
+            // 从顶上或底部出发：从视口顶行的第 0 列挪，到头就停在头上。进了活动区算底部，停在第一行算
+            // 顶上，其余 pin 住（PL:3470-3503）。
+            Viewport::Top | Viewport::Active => {
+                let from = if self.viewport == Viewport::Top {
+                    0
+                } else {
+                    history
+                };
+                let row = (from - up).clamp(0, last);
+                if row >= history {
+                    self.viewport = Viewport::Active;
+                } else if row == 0 {
+                    self.viewport = Viewport::Top;
+                } else {
+                    self.primary.viewport_pin = Tracked {
+                        row: first + row as u64,
+                        col: 0,
+                    };
+                    self.viewport = Viewport::Pin;
+                }
+            }
+        }
+    }
+
     #[inline]
     fn screen(&self) -> &Screen {
         if self.alt_active {
@@ -180,7 +301,7 @@ impl Terminal {
                 sync_since: None,
                 sync_timeout: config.sync_timeout,
                 now: Instant::now(),
-                viewport_offset: 0,
+                viewport: Viewport::Active,
                 scrollback_bytes: config.scrollback_bytes,
                 preceding: None,
                 links: Default::default(),
@@ -239,8 +360,7 @@ impl Terminal {
     /// 视口顶行在整个屏幕（scrollback 加活动区）里的行号，和 libghostty 滚动条的 offset 一样。
     #[doc(hidden)]
     pub fn viewport_top(&self) -> usize {
-        let history = self.history();
-        history - self.st.viewport_offset.min(history)
+        self.history() - self.st.viewport_offset()
     }
 
     /// 选区的两端（anchor, head），不排序、不扩展，行号是整个屏幕里的行号。端点所在的行被修剪掉时
@@ -372,10 +492,30 @@ impl TerminalCore for Terminal {
             let anchors = st.graphics.anchors(alt);
             let first_anchor = tracked.len();
             tracked.extend(anchors.iter().map(|&(row, col)| Tracked { row, col }));
-            screen
-                .pages
-                .resize(cols, rows, reflow && !alt, &mut cursor, &mut tracked);
+            // 主屏的视口 pin 也是跟踪点：reflow 时它所在的行至少写一格，变矮时它所在的空行不去掉
+            // （PL:3222-3230）。从没滚动过时它在第一行第 0 列。
+            let pin_at = tracked.len();
+            if !alt {
+                tracked.push(screen.viewport_pin());
+            }
+            let pin = (!alt).then_some(pin_at);
+            let (_, pin_active) =
+                screen
+                    .pages
+                    .resize(cols, rows, reflow && !alt, &mut cursor, &mut tracked, pin);
             let top = active_top(&screen.pages);
+            if !alt {
+                // 不 reflow 时跟踪点的列不变，夹到最后一列（PL:2837-2839）。
+                let pin = tracked[pin_at];
+                screen.viewport_pin = Tracked {
+                    row: pin.row,
+                    col: pin.col.min(cols - 1),
+                };
+                // pin 落进了活动区（resize 中途或结束时）：回到底部（PL:1329-1334）。
+                if st.viewport == Viewport::Pin && (pin_active || pin.row >= top) {
+                    st.viewport = Viewport::Active;
+                }
+            }
             // 落到活动区以外（推进了 scrollback）的放到 (0,0)。之后如果有 pending wrap、而光标已经不在
             // 最后一列，取消 pending wrap 并右移一格；正好在最后一列（比如正好填满新的一行）时保留。
             // 这几条都跟 libghostty 的 `Screen.resize`。
@@ -404,7 +544,7 @@ impl TerminalCore for Terminal {
             }
             let moved: FxHashMap<(u64, u16), (u64, u16)> = anchors
                 .iter()
-                .zip(&tracked[first_anchor..])
+                .zip(&tracked[first_anchor..pin_at])
                 .map(|(&old, t)| (old, (t.row, t.col)))
                 .filter(|(old, new)| old != new)
                 .collect();
@@ -424,7 +564,6 @@ impl TerminalCore for Terminal {
         for (i, t) in st.tabs.iter_mut().enumerate().skip(old_cols) {
             *t = i % 8 == 0;
         }
-        st.viewport_offset = 0;
         st.selection = None;
         st.full_damage = true;
         st.events.push(TermEvent::Damage);
@@ -489,20 +628,9 @@ impl TerminalCore for Terminal {
     }
 
     fn scroll_viewport(&mut self, scroll: ViewportScroll) {
-        let history = self.history();
-        let rows = self.st.rows as i64;
-        let cur = self.st.viewport_offset as i64;
-        let next = match scroll {
-            ViewportScroll::Lines(n) => cur + n as i64,
-            ViewportScroll::Pages(n) => cur + n as i64 * rows,
-            ViewportScroll::Top => history as i64,
-            ViewportScroll::Bottom => 0,
-            ViewportScroll::PrevPrompt => self.st.prompt_offset(-1).map_or(cur, |o| o as i64),
-            ViewportScroll::NextPrompt => self.st.prompt_offset(1).map_or(cur, |o| o as i64),
-        }
-        .clamp(0, history as i64) as usize;
-        if next != self.st.viewport_offset {
-            self.st.viewport_offset = next;
+        let before = self.st.viewport_offset();
+        self.st.scroll_viewport(scroll);
+        if self.st.viewport_offset() != before {
             self.st.full_damage = true;
             self.st.events.push(TermEvent::Damage);
         }

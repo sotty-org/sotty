@@ -174,7 +174,6 @@ fn random_reflow_matches_libghostty() {
 
 /// 回看时 resize：视口顶行跟着内容走（R-29），滚动过的视口 pin 留在原处。
 #[test]
-#[ignore = "kelp resize 后视口一律回到底部，第 6 步第 2 个提交改"]
 fn random_reflow_scrolled_matches_libghostty() {
     random(0x51ce, Extra::Scroll);
 }
