@@ -410,8 +410,8 @@ fn hangup_ends_zsh_running_a_program_that_ignores_sighup() {
     hangup_ends_zsh(r#"sh -c 'trap "" HUP; echo PID=$$ RE""ADY; while :; do sleep 1; done'"#);
 }
 
-/// 子进程忽略 SIGHUP、又不碰 tty：挂断对它没用，PTY 线程会一直 wait（不发 SIGKILL）。
-/// 这时内核和 scrollback 要已经放掉，卡住的只剩线程本身。
+/// 子进程忽略 SIGHUP、又不碰 tty：挂断对它没用，PTY 线程会一直 wait。过了宽限期也不发
+/// SIGKILL（用户定的）。这时内核和 scrollback 要已经放掉，卡住的只剩线程本身。
 #[test]
 fn a_child_that_outlives_the_hangup_does_not_hold_the_core() {
     let Running {
@@ -432,9 +432,13 @@ fn a_child_that_outlives_the_hangup_does_not_hold_the_core() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let released = core.strong_count() == 0;
+    // 挂断之后等满宽限期（1 s）再多等一会儿：只记 warn，不发 SIGKILL，子进程还活着。
+    std::thread::sleep(Duration::from_millis(1500));
+    let alive = unsafe { libc::kill(child_pid as i32, 0) } == 0;
     let still_waiting = !thread.is_finished();
     unsafe { libc::killpg(child_pid as i32, libc::SIGKILL) };
     assert!(released, "the PTY thread still holds the core");
+    assert!(alive, "the child was killed after the grace period");
     assert!(still_waiting, "the child should have outlived the hangup");
     assert!(
         joins_within(&thread, TIMEOUT),

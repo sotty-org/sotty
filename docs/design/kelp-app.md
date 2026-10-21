@@ -478,7 +478,7 @@ struct Pane {
 - 关闭 tab：发 `PtyMsg::Shutdown` → PTY 线程退出 → drop 掉 `Pty` → 从 slotmap 移除。【事实】alacritty 的 `Pty::drop` 会给子进程发 `SIGHUP`，然后**阻塞调用** `child.wait()`（`tty/unix.rs` L309–L320）。所以 **drop 必须发生在 PTY 线程里，不能在主线程**，否则一个忽略 SIGHUP 的子进程会卡住 UI。主线程不 join PTY 线程，让它自己退出。如果前台进程不是 shell（说明有程序在跑），弹确认框。v1 先只在 Claude Code 或 Codex 运行时确认。
 - 挂断（2026-10-21，§9 #5）：
   - `Pty::drop` 的顺序是：发 SIGHUP，**关掉 master**，等子进程退出。上游 alacritty 是等完才关 master。关掉以后内核挂断终端：前台进程组收到 SIGHUP，读 tty 的进程拿到 EOF。
-  - 不发 SIGKILL。子进程忽略 SIGHUP、又不读写 tty 时（比如 `sh -c "trap '' HUP; sleep 600"`），PTY 线程会一直等到它自己退出。线程等待之前先放掉内核（连同 scrollback）和 listener，所以每个这样的 tab 只留下一个阻塞的线程。挂断 1 s 后子进程还没退出，记一条 warn（带 pid）。Ghostty（MIT，`src/termio/Exec.zig` 的 `killPid`）也是一直等，不强杀。
+  - 不发 SIGKILL。子进程忽略 SIGHUP、又不读写 tty 时（比如 `sh -c "trap '' HUP; sleep 600"`），PTY 线程会一直等到它自己退出。线程等待之前先放掉内核（连同 scrollback）和 listener，所以每个这样的 tab 只留下一个阻塞的线程。挂断 1 s 后子进程还没退出，记一条 warn（带 pid），之后也不发 SIGKILL（用户确认过；测试 `a_child_that_outlives_the_hangup_does_not_hold_the_core` 在 1.5 s 时检查子进程还活着）。Ghostty（MIT，`src/termio/Exec.zig` 的 `killPid`）也是一直等，不强杀。
   - app 退出时不等这些线程：没有任何地方 join PTY 线程，`main` 返回后进程直接结束。测试是 `pane.rs` 的 `quitting_does_not_wait_for_a_child_that_ignores_the_hangup`。
   - `Pane` 持有的 `ForegroundProbe` 是 master 的一份 dup，只要它还开着，挂断就会推迟。所以 probe 不能比 `Pane` 活得久。`Pane` 在主线程上 drop 时 probe 也一起关掉。
 

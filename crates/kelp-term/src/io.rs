@@ -204,12 +204,15 @@ where
         .expect("thread spawn works")
 }
 
+// Kelp: 字段按 drop 的顺序排：内核（连同 scrollback）和 listener 排在 `pty` 前面。`pty` 的
+// drop 会挂断子进程并阻塞 wait，子进程不理挂断时可能一直不返回，先放掉前两样，卡住的就只剩
+// 这个线程。panic 展开时也是这个顺序。
 struct PtyIo<T, H, L> {
-    poll: Arc<Poller>,
-    pty: T,
-    rx: Receiver<PtyMsg>,
     handler: Arc<FairMutex<H>>,
     listener: L,
+    pty: T,
+    poll: Arc<Poller>,
+    rx: Receiver<PtyMsg>,
     drain_on_exit: bool,
 }
 
@@ -323,18 +326,9 @@ where
 
         let _ = self.pty.deregister(&self.poll);
 
-        // Kelp: `Pty` 的 drop 会挂断子进程并阻塞 wait，必须留在本线程完成，所以这里显式
-        // drop，而不是像上游那样把它通过 JoinHandle 交还给调用方。子进程忽略挂断时 wait
-        // 可能一直不返回，所以先放掉内核（连同 scrollback）和 listener，卡住的只剩这个线程。
-        let PtyIo {
-            pty,
-            handler,
-            listener,
-            ..
-        } = self;
-        drop(handler);
-        drop(listener);
-        drop(pty);
+        // Kelp: `Pty` 的 drop 会挂断子进程并阻塞 wait，必须留在本线程完成，所以 `self` 在
+        // 这里 drop，而不是像上游那样把它通过 JoinHandle 交还给调用方。顺序见 `PtyIo` 的
+        // 字段。
     }
 
     /// 返回 `false` 表示收到了 `Shutdown`。
