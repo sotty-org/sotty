@@ -103,6 +103,10 @@
 ```rust
 pub struct PaneId(u64);
 
+/// 分配 PaneId，全局一份
+pub struct PaneIds { .. }
+impl PaneIds { pub fn alloc(&mut self) -> PaneId; }
+
 /// 子节点的排列方向：LeftRight 是左右排（竖分隔线），TopBottom 是上下排（横分隔线）
 pub enum Axis { LeftRight, TopBottom }
 
@@ -168,6 +172,14 @@ pub struct Layout {
     pub dividers: Vec<Divider>,
 }
 
+impl Layout {
+    /// 鼠标下的 pane；落在分隔线上时是 None
+    pub fn pane_at(&self, x: f32, y: f32) -> Option<PaneId>;
+    /// 鼠标下可以拖动的分隔线；交叉处取树里更深的那条
+    pub fn divider_at(&self, x: f32, y: f32) -> Option<&Divider>;
+    pub fn rect_of(&self, id: PaneId) -> Option<Rect>;
+}
+
 /// 分隔线在树里的编号（split 节点的路径），树改了以后会失效，拖动期间树不会变
 pub struct DividerId(..);
 
@@ -181,7 +193,8 @@ pub struct Divider {
 }
 ```
 
-- **chrome 的 `UiList` 生成**（新文件，例如 `split_chrome.rs`）：
+- 实现在 `crates/kelp-appcore/src/pane_tree.rs` 和 `split_chrome.rs`。
+- **chrome 的 `UiList` 生成**（`split_chrome::build`）：
   - 输入：`Layout`、焦点 pane、每个 pane 的默认背景色、`unfocused_split_opacity`、主题的 UI 颜色；
   - 输出：分隔线、变暗层和焦点框；
   - 只有一个 pane（或者放大）时输出为空。
