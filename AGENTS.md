@@ -16,6 +16,8 @@ Kelp 是 AI native 终端：Rust 宿主，渲染用自研 wgpu，内核是自研
   - **Title-style**：菜单项、按钮、窗口和页面标题、节标题、设置项的标签、tab 栏和侧栏上的短标签。规则（HIG Menus）：每个词首字母大写，冠词、并列连词、短介词除外；最后一个词总是大写。例："Hide Sidebar"、"Open Settings File"、"Close Confirmation"。
   - **Sentence-style**：完整的句子，包括设置项下面的说明、提示和错误信息、tooltip 里的解释。例："Drag the edge of the sidebar to resize it."
   - 同一类元素全 app 用同一种写法（HIG Writing："Choose a style for each UI element type and use it consistently"）。
+  - 提示框（alert）的标题：完整的句子用 sentence-style，带句末标点，例如 "Kelp couldn't paste the image."；短语用 title-style，不加标点。依据是 HIG Alerts。
+  - 命令行输出（`kelp` CLI、脚本打印的信息）不套 HIG 的大写规则，按普通句子写。
 
 ## Workflow
 
