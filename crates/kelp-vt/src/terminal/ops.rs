@@ -236,6 +236,8 @@ impl State {
             screen.cursor.y,
             screen.cursor.pending_wrap,
         );
+        // 折行待定时前一个字符就在光标下。DECAWM 关闭、写满最后一列时也是：挂到最后一格
+        // （divergences.toml 的 zero-width-at-edge-nowrap）。
         let left = if pending { 0 } else { 1 };
         if x < left {
             return;
@@ -251,6 +253,8 @@ impl State {
         let Some(base) = r.cells[col].codepoint() else {
             return;
         };
+        // VS15/VS16 只挂在 emoji 上，包括 Emoji_Modifier_Base（👍 这类；divergences.toml 的
+        // vs-after-modifier-base）。
         if matches!(c, '\u{fe0e}' | '\u{fe0f}') && !unicode::props(base).extended_pictographic() {
             return;
         }
