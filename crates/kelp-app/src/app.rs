@@ -609,6 +609,9 @@ impl App {
         }
         self.session
             .set_double_click_interval(crate::mouse_input::multi_click());
+        #[cfg(target_os = "macos")]
+        self.session
+            .set_reduce_motion(kelp_platform::reduce_motion());
         if let Err(err) = self.create_window(event_loop) {
             log::error!("failed to create window: {err:#}");
             event_loop.exit();
@@ -803,6 +806,9 @@ impl ApplicationHandler<()> for App {
         self.session.set_app_active(kelp_platform::app_is_active());
         self.session
             .set_double_click_interval(crate::mouse_input::multi_click());
+        #[cfg(target_os = "macos")]
+        self.session
+            .set_reduce_motion(kelp_platform::reduce_motion());
         let wake = self.session.tick(Instant::now());
         #[cfg(target_os = "macos")]
         self.sync_menu_state();

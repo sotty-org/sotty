@@ -45,6 +45,7 @@ use crate::probe;
 use crate::reload;
 use crate::setup::{CoreFactory, render_config, term_config};
 use crate::shell_integration;
+use crate::sidebar_anim::SidebarAnim;
 use crate::split_chrome;
 use crate::state_file;
 use crate::status;
@@ -292,6 +293,11 @@ pub struct Session {
     sidebar: SidebarState,
     /// 正在拖侧栏的分隔条。
     sidebar_drag: Option<SidebarDrag>,
+    /// 侧栏正在滑进滑出（⌃⌘S、开关、菜单切换时）；没在动时为 None。`sidebar` 已经是终点的
+    /// 状态，只有画帧时用到它（[`Session::sliding_chrome`]）。
+    sidebar_anim: Option<SidebarAnim>,
+    /// 系统设置的"减弱动态效果"（前端推送，[`Session::set_reduce_motion`]）：开着时侧栏直接到位。
+    reduce_motion: bool,
     /// 侧栏状态写到哪里（`state_file`），窗口建好时读一次（`attach_window`）。单元测试里是
     /// None，要用的测试自己给一个临时目录，不碰真实的 HOME。
     state_path: Option<PathBuf>,
@@ -393,6 +399,8 @@ impl Session {
             font_size: loaded.config.font.size,
             sidebar: SidebarState::new(loaded.config.window.sidebar_width, false),
             sidebar_drag: None,
+            sidebar_anim: None,
+            reduce_motion: false,
             state_path: if cfg!(test) {
                 None
             } else {
@@ -1254,12 +1262,19 @@ impl Session {
 
     /// ⌃⌘S、侧栏开关：折叠或展开，宽度不动，记进状态文件。tab 在上方时什么也不做（菜单项
     /// 这时是灰的，`When::TabsOnSide`）。
+    ///
+    /// 侧栏滑进滑出（`sidebar_anim`），网格马上 resize 到最终尺寸，PTY 只收到一次；还在滑时
+    /// 再按一次，从当前位置往回滑。系统开了减弱动态效果时直接到位。
     fn toggle_sidebar(&mut self) {
         if self.config.window.tab_position == TabPlacement::Top {
             return;
         }
         self.sidebar_drag = None;
-        self.set_sidebar(self.sidebar.toggled());
+        let next = self.sidebar.toggled();
+        self.sidebar_anim = (!self.reduce_motion && self.window.is_some()).then(|| {
+            SidebarAnim::toward(self.sidebar_anim.as_ref(), !next.collapsed, Instant::now())
+        });
+        self.set_sidebar(next);
         self.save_sidebar();
         // 开关换了位置（侧栏头部和网格上方那一条之间），指针下面换了东西。
         if let Some(pos) = self.pointer {
@@ -2072,8 +2087,46 @@ impl Session {
         }
     }
 
-    /// 画一帧。只能经 `render` 调（过了 GPU 那一关之后）。
+    /// 画一帧。只能经 `render` 调（过了 GPU 那一关之后）。侧栏正在滑时，这一帧按滑到一半的
+    /// 布局画（换进 `w.chrome`，画完换回来，点击照旧按终点的布局算），再要下一帧：Fifo 的
+    /// present 按显示器的刷新放行，所以动画跟着刷新率走，不用自己定时。
     fn paint(&mut self) {
+        let Some(sliding) = self.sliding_chrome(Instant::now()) else {
+            self.paint_frame();
+            return;
+        };
+        let w = self.window.as_mut().expect("sliding needs a window");
+        let target = std::mem::replace(&mut w.chrome, sliding);
+        self.paint_frame();
+        if let Some(w) = &mut self.window {
+            w.chrome = target;
+        }
+        self.redraw();
+    }
+
+    /// 侧栏动画中途这一帧要画的布局（[`chrome::sliding`]）。没在动、已经放完（顺手清掉）、或者
+    /// 换成了没有侧栏的上方布局时为 None，按 `w.chrome` 画。
+    fn sliding_chrome(&mut self, now: Instant) -> Option<Chrome> {
+        let anim = self.sidebar_anim?;
+        let w = self.window.as_ref()?;
+        if anim.finished(now) || w.chrome.sidebar.is_none() {
+            self.sidebar_anim = None;
+            return None;
+        }
+        let open = chrome::layout(&ChromeInput {
+            sidebar_collapsed: false,
+            ..w.chrome_input
+        });
+        Some(chrome::sliding(
+            &w.chrome,
+            &open,
+            anim.shown(now),
+            w.scale as f32,
+        ))
+    }
+
+    /// 按 `w.chrome` 画一帧。
+    fn paint_frame(&mut self) {
         debug_assert!(
             !self.window.as_ref().is_some_and(|w| w.gpu.lost()),
             "paint after the GPU device was lost"
@@ -2142,7 +2195,6 @@ impl Session {
         }
         let now = Instant::now();
         let mut frame = w.renderer.begin_frame();
-        frame.ui(&mut w.tab_ui);
         let blink = &self.blink;
         let text_on = blink.text_on(now);
         for &(id, rect) in &w.split_layout.panes {
@@ -2189,6 +2241,9 @@ impl Session {
         // 画在网格之上。
         frame.ui(&mut w.scroll_ui);
         frame.ui(&mut w.status_ui);
+        // tab 栏和侧栏最后画：侧栏滑进滑出时盖在网格上（右侧布局时网格不动），平时它们和
+        // 网格不重叠。
+        frame.ui(&mut w.tab_ui);
         let outcome = frame.present();
         if let FrameOutcome::Skipped(reason) = outcome {
             debug!("frame skipped: {reason:?}");
@@ -2683,6 +2738,8 @@ impl Session {
                     self.sidebar_toggled_at = Some(Instant::now());
                 }
                 Some(Hit::Grip) => {
+                    // 侧栏还在滑（展开快结束时就按住了分隔条）：停在终点，拖动从那里开始。
+                    self.sidebar_anim = None;
                     if let Some(w) = &self.window {
                         let (x, _) = Self::logical(w, pos);
                         self.sidebar_drag =
@@ -3677,6 +3734,11 @@ impl Session {
     /// 系统设置的双击间隔。
     pub fn set_double_click_interval(&mut self, interval: Duration) {
         self.double_click = interval;
+    }
+
+    /// 系统设置的"减弱动态效果"（辅助功能 → 显示）。开着时侧栏展开、收起不放动画。
+    pub fn set_reduce_motion(&mut self, reduce: bool) {
+        self.reduce_motion = reduce;
     }
 
     /// 修饰键变了。
@@ -7095,6 +7157,98 @@ mod tests {
         top.perform(Action::ToggleSidebar);
         assert_eq!(top.sidebar, SidebarState::new(300.0, false));
         assert!(!top_path.exists());
+    }
+
+    /// 侧栏滑进滑出：切换时网格马上 resize 到最终尺寸，PTY 只收到一次，动画中途只平移，每帧
+    /// 再要一帧；放完后按最终的布局画、不再要帧。还在滑时再按一次，从当前位置往回滑；系统开了
+    /// 减弱动态效果时直接到位。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_sidebar_slides_with_one_resize() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen(app);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        let resizes = || {
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| matches!(c, crate::fake_core::Call::Resize(_)))
+                .count()
+        };
+        let frame_wanted = |app: &Session| {
+            let mut wins = Vec::new();
+            app.take_frames_wanted(&mut wins);
+            !wins.is_empty()
+        };
+        let pane_x = |app: &Session| {
+            let w = app.window.as_ref().unwrap();
+            w.split_layout.rect_of(fake.pane).unwrap().x
+        };
+        // 先把字形画好：字形还在 worker 里时渲染器也会要下一帧，和动画要的分不开。
+        let settle = |app: &mut Session| {
+            for _ in 0..100 {
+                app.render();
+                if !frame_wanted(app) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("frames never settled");
+        };
+        settle(&mut h.app);
+        let before = resizes();
+        let open_x = pane_x(&h.app);
+        assert!(open_x > 100.0, "{open_x}");
+
+        // 收起：网格马上是最终尺寸（左侧布局收起后从 x 0 开始），画出来的还在侧栏右边。
+        h.app.perform(Action::ToggleSidebar);
+        // 切换本身要的那一帧先收掉，下面看的是画完这一帧以后动画自己要的。
+        assert!(frame_wanted(&h.app));
+        h.app.render();
+        assert_eq!(resizes(), before + 1);
+        assert!(h.app.sidebar_anim.is_some());
+        let w = h.app.window.as_ref().unwrap();
+        assert_eq!(w.chrome.grid.x, 0.0, "hit tests use the final layout");
+        let x = pane_x(&h.app);
+        assert!(x > 0.0 && x <= open_x, "{x}");
+        assert!(
+            frame_wanted(&h.app),
+            "asks for the next frame while sliding"
+        );
+
+        // 中途再按：从当前位置往回走，不跳到收起的那一端再出发。
+        let now = Instant::now();
+        let shown = h.app.sidebar_anim.unwrap().shown(now);
+        h.app.perform(Action::ToggleSidebar);
+        let back = h.app.sidebar_anim.unwrap();
+        assert!((back.shown(now) - shown).abs() < 0.05, "{shown}");
+        assert!(!back.finished(now));
+
+        // 放完：清掉动画，按最终的布局画，不再要帧；PTY 一共 resize 两次（两次切换各一次）。
+        let done = now + crate::sidebar_anim::DURATION;
+        assert!(h.app.sliding_chrome(done).is_none());
+        assert!(h.app.sidebar_anim.is_none());
+        // tick 里应用新网格时会要一帧，先收掉。
+        h.app.tick(Instant::now());
+        frame_wanted(&h.app);
+        h.app.render();
+        assert_eq!(pane_x(&h.app), open_x);
+        assert!(!frame_wanted(&h.app));
+        assert_eq!(resizes(), before + 2);
+
+        // 减弱动态效果：直接到位。
+        h.app.set_reduce_motion(true);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(h.app.sidebar_anim.is_none());
+        frame_wanted(&h.app);
+        h.app.render();
+        assert_eq!(pane_x(&h.app), 0.0);
+        assert!(!frame_wanted(&h.app));
+        assert_eq!(resizes(), before + 3);
     }
 
     /// 菜单的 Enter/Exit Full Screen 照前端推来的标题栏几何回答；没有窗口时不算全屏。

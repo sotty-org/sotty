@@ -21,7 +21,8 @@ pub use terminate::{handle_terminate_requests, reply_to_terminate, terminate_pen
 pub use view::{ViewContent, discard_marked_text, extend_view, forget_view, set_tooltip};
 pub use window::{
     close_key_window, double_click_action, double_click_interval, keep_window_still_on_drag,
-    key_window_is_elsewhere, set_window_background, titlebar_metrics, titlebar_mouse_down,
+    key_window_is_elsewhere, reduce_motion, set_window_background, titlebar_metrics,
+    titlebar_mouse_down,
 };
 
 /// 关掉 macOS 的自动窗口 tabbing。Kelp 的 tab 是自绘的；系统 tab 打开的话，Window 菜单里会多出
