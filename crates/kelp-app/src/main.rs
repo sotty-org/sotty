@@ -1,22 +1,12 @@
 mod app;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod attention;
 mod commands;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod context_menu;
-#[cfg(test)]
-mod fake_core;
-mod gpu_loss;
 mod keymap;
 mod mouse;
 mod pane;
 mod settings;
 mod shell_integration;
-mod status;
-mod tabbar;
-mod tabdrag;
-#[cfg(test)]
-mod test_util;
 mod view_text;
 
 // 第 0 阶段搬进 kelp-appcore 的模块（docs/design/macos-shell.md §5）。在这里引进来，其余代码里的
@@ -24,9 +14,11 @@ mod view_text;
 #[cfg(unix)]
 use kelp_appcore::bin_dir;
 use kelp_appcore::{
-    blink, chrome, closing, config, ipc, probe, reload, sanitize, scrollbar, tab_position, tabs,
-    themes,
+    attention, blink, chrome, closing, config, frame, gpu_loss, ipc, probe, reload, sanitize,
+    scrollbar, setup, status, tab_position, tabbar, tabdrag, tabs, themes,
 };
+#[cfg(test)]
+use kelp_appcore::{fake_core, test_util};
 
 use winit::event_loop::EventLoop;
 
@@ -65,13 +57,13 @@ fn log_line(problem: &str) -> String {
 
 /// 默认内核是 kelp-vt。开了 `alacritty` feature 时换成 alacritty，只用来对照，不进产品构建。
 #[cfg(feature = "alacritty")]
-fn core_factory() -> Option<app::CoreFactory> {
+fn core_factory() -> Option<setup::CoreFactory> {
     use kelp_term::alacritty::AlacrittyTerminal;
     Some(Box::new(|config| Box::new(AlacrittyTerminal::new(config))))
 }
 
 #[cfg(not(feature = "alacritty"))]
-fn core_factory() -> Option<app::CoreFactory> {
+fn core_factory() -> Option<setup::CoreFactory> {
     Some(Box::new(|config| {
         Box::new(kelp_vt::Terminal::new(config.clone()))
     }))

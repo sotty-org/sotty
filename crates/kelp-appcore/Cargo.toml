@@ -22,9 +22,11 @@ toml = { version = "1.1.8", default-features = false, features = ["std", "parse"
 
 [dev-dependencies]
 tempfile = "3.23.0"
+# gpu_loss 的测试要让设备丢失（device.destroy + poll），版本和 kelp-render 一致。
+wgpu = "30.0.1"
 
 [features]
-# 过渡用：给 kelp-app 的测试用的辅助（`config::parse` 等）。第 0 阶段把还在 kelp-app 里的测试
+# 过渡用：给 kelp-app 的测试用的辅助（`config::parse`、`test_util`、`fake_core`）。第 0 阶段把还在 kelp-app 里的测试
 # （pane、app.rs）搬过来以后删掉（docs/design/macos-shell.md §5）。kelp-app 只在
 # dev-dependencies 里打开它，不进正常构建。
 test-support = []

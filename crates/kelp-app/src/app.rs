@@ -13,10 +13,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use kelp_core::{
-    ClipboardKind, ClipboardPolicy, GridSize, Identity, Palette, TermConfig, TermEvent,
-    TerminalCore, ViewportScroll,
-};
+use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, TermEvent, ViewportScroll};
 use kelp_term::io::PtyListener;
 use log::{debug, error, info, warn};
 use winit::application::ApplicationHandler;
@@ -41,11 +38,13 @@ use crate::chrome::{self, Chrome, ChromeInput, TabPlacement};
 use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
+use crate::frame::{Wake, window_wake};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::keymap;
 use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
 use crate::probe;
 use crate::reload;
+use crate::setup::{CoreFactory, render_config, term_config};
 use crate::shell_integration;
 use crate::status;
 use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
@@ -53,26 +52,6 @@ use crate::tabdrag::{Release, TabDrag};
 use crate::tabs::{TabId, TabList};
 use crate::themes;
 use crate::view_text::ViewText;
-
-/// 按配置创建一个内核。联调期是 kelp-term 的 alacritty 后端，之后是 kelp-vt。
-pub type CoreFactory = Box<dyn Fn(&TermConfig) -> Box<dyn TerminalCore>>;
-
-/// 用户配置 → 渲染器配置。
-pub(crate) fn render_config(config: &Config) -> RenderConfig {
-    RenderConfig {
-        font: FontConfig {
-            family: config.font.family.clone(),
-            size_pt: config.font.size,
-            fallback: config.font.fallback.clone(),
-            cell_height: config.font.cell_height,
-            language: None,
-            thicken: false,
-        },
-        minimum_contrast: config.text.minimum_contrast,
-        bold_is_bright: config.text.bold_is_bright,
-        ..Default::default()
-    }
-}
 
 #[derive(Debug)]
 pub enum UserEvent {
@@ -3299,27 +3278,6 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-pub(crate) fn term_config(
-    size: GridSize,
-    clipboard: ClipboardPolicy,
-    palette: Palette,
-) -> TermConfig {
-    TermConfig {
-        // 和 Pane 交给 PTY 的一样夹过：TerminalCore::resize 的约定是内核按原样使用。
-        size: size.clamped(),
-        // libghostty 的经验：按字节限制才快（handoff §4）。默认 10 MiB，和 kelp-vt 再对。
-        scrollback_bytes: 10 << 20,
-        palette,
-        identity: Identity {
-            name: "Kelp".to_owned(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-        },
-        clipboard,
-        // 和 alacritty 一样用 150 ms。
-        sync_timeout: Duration::from_millis(150),
-    }
-}
-
 /// 这一帧之后要不要再画一帧（经 [`FrameRetry`] 决定马上画还是退避）。
 /// - NeedsRedraw：字形还在 worker 里，或者 present 超时、surface 失效后重试仍失败；
 /// - Skipped(Reconfigured | Timeout)：渲染器现在对外报成 NeedsRedraw，这里留着以防万一；
@@ -3330,50 +3288,6 @@ fn needs_another_frame(outcome: FrameOutcome) -> bool {
         FrameOutcome::NeedsRedraw(_)
             | FrameOutcome::Skipped(SkipReason::Reconfigured | SkipReason::Timeout)
     )
-}
-
-/// 事件循环接下来怎么等。
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Wake {
-    /// 到这个时间点再醒来画一帧（WaitUntil）。
-    At(Instant),
-    /// 时间点已经过去：现在就请求一帧，然后只等事件。不能拿过去的时间去 WaitUntil，
-    /// 那样会立刻到期、空转。
-    Now,
-    /// 没有动画，或者窗口被遮挡：只等事件，`Occluded(false)` 会触发重画。
-    Wait,
-}
-
-/// 窗口这一轮怎么等。`hidden`（被遮挡，或者 GPU 设备丢了）时只等事件，不去调用
-/// `animation`（渲染器的 next_wakeup）。
-pub(crate) fn window_wake(
-    hidden: bool,
-    animation: impl FnOnce() -> Option<Instant>,
-    retry: Option<Instant>,
-    now: Instant,
-) -> Wake {
-    if hidden {
-        return Wake::Wait;
-    }
-    wake_plan(false, animation(), retry, now)
-}
-
-/// 根据动画（tab 上的 spinner）和失败帧重试的时间点决定怎么等。动画的时间点读到时可能
-/// 已经过去了（它按帧开始时刻算下一格），这时必须马上画，否则 spinner 会停住。
-pub(crate) fn wake_plan(
-    occluded: bool,
-    animation: Option<Instant>,
-    retry: Option<Instant>,
-    now: Instant,
-) -> Wake {
-    if occluded {
-        return Wake::Wait;
-    }
-    match [animation, retry].into_iter().flatten().min() {
-        Some(t) if t > now => Wake::At(t),
-        Some(_) => Wake::Now,
-        None => Wake::Wait,
-    }
 }
 
 /// 一次要告诉用户的配置问题（[`App::report_problems`]）。装不上的字体的说明在后台补在后面，
@@ -4593,19 +4507,6 @@ mod tests {
     }
 
     #[test]
-    fn config_reaches_the_renderer_font() {
-        let mut config = Config::default();
-        config.font.family = "Maple Mono NF CN".to_owned();
-        config.font.size = 15.0;
-        let rc = render_config(&config);
-        assert_eq!(
-            (rc.font.family.as_str(), rc.font.size_pt),
-            ("Maple Mono NF CN", 15.0)
-        );
-        assert_eq!(render_config(&Config::default()).font.family, "Menlo");
-    }
-
-    #[test]
     fn inactive_windows_use_the_inactive_chrome_background() {
         let ui = Theme::light().ui;
         assert_eq!(chrome_colors(&ui, true), ui);
@@ -4633,22 +4534,6 @@ mod tests {
         assert_eq!(detail, format!("bad\n\n{KEPT_PREVIOUS}"));
         assert_eq!(config_problem_detail(&[], Some(KEPT_PREVIOUS)), "");
         assert_eq!(config_problem_detail(&["bad".into()], None), "bad");
-    }
-
-    /// 配置里的行高和 [text] 两项都交给渲染器（启动时；重载时走各自的 setter）。
-    #[test]
-    fn render_config_takes_cell_height_and_text() {
-        let c = crate::config::parse(
-            "[font]\ncell_height = 1.25\n[text]\nminimum_contrast = 4.5\nbold_is_bright = true\n",
-        )
-        .config;
-        let r = render_config(&c);
-        assert_eq!(r.font.cell_height, 1.25);
-        assert_eq!(r.minimum_contrast, 4.5);
-        assert!(r.bold_is_bright);
-        let d = render_config(&crate::config::Config::default());
-        assert_eq!(d.minimum_contrast, RenderConfig::default().minimum_contrast);
-        assert!(!d.bold_is_bright);
     }
 
     fn problem_report(problems: &[&str], kind: ReportKind) -> ProblemReport {
@@ -5339,55 +5224,6 @@ mod tests {
             wait_until(Some(soon), Some(later)),
             ControlFlow::WaitUntil(soon)
         );
-    }
-
-    /// 复查发现：设备丢失时转着的 spinner 让渲染器的 next_wakeup 一直报一个过去的时间。
-    /// 设备丢了（和被遮挡一样）就只等事件：不 Now、不定时，也根本不去问渲染器。
-    #[test]
-    fn a_lost_or_hidden_window_never_wakes_for_animation() {
-        let now = Instant::now();
-        let past = now - Duration::from_millis(10);
-        let later = now + Duration::from_millis(100);
-        let plan = window_wake(
-            true,
-            || panic!("must not ask the renderer when the device is lost"),
-            Some(past),
-            now,
-        );
-        assert_eq!(plan, Wake::Wait);
-        assert_eq!(
-            window_wake(true, || Some(later), Some(later), now),
-            Wake::Wait
-        );
-        // 正常的窗口照旧：过去的时间点马上画，以后的时间点定时。
-        assert_eq!(window_wake(false, || Some(past), None, now), Wake::Now);
-        assert_eq!(
-            window_wake(false, || Some(later), None, now),
-            Wake::At(later)
-        );
-    }
-
-    #[test]
-    fn wake_plan_redraws_now_for_past_deadlines_and_waits_when_hidden() {
-        let now = Instant::now();
-        let later = now + Duration::from_millis(125);
-        let past = now - Duration::from_millis(1);
-        assert_eq!(wake_plan(false, Some(later), None, now), Wake::At(later));
-        // spinner 的下一格已经过去：马上画，而不是 Wait（以前 spinner 会停在这里）。
-        assert_eq!(wake_plan(false, Some(past), None, now), Wake::Now);
-        assert_eq!(wake_plan(false, None, Some(later), now), Wake::At(later));
-        assert_eq!(
-            wake_plan(
-                false,
-                Some(later),
-                Some(now + Duration::from_millis(50)),
-                now
-            ),
-            Wake::At(now + Duration::from_millis(50))
-        );
-        assert_eq!(wake_plan(false, None, None, now), Wake::Wait);
-        // 被遮挡时不管有没有动画都只等事件。
-        assert_eq!(wake_plan(true, Some(past), Some(past), now), Wake::Wait);
     }
 
     #[test]

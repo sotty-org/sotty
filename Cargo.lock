@@ -1127,7 +1127,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "wgpu",
  "winit",
 ]
 
@@ -1147,6 +1146,7 @@ dependencies = [
  "tempfile",
  "toml",
  "unicode-normalization",
+ "wgpu",
 ]
 
 [[package]]

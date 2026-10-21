@@ -6,17 +6,28 @@
 //!
 //! 第 0 阶段（同一文档 §5）按步骤把 kelp-app 里和 winit 无关的部分搬进来。
 
+pub mod attention;
 #[cfg(unix)]
 pub mod bin_dir;
 pub mod blink;
 pub mod chrome;
 pub mod closing;
 pub mod config;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake_core;
+pub mod frame;
+pub mod gpu_loss;
 pub mod ipc;
 pub mod probe;
 pub mod reload;
 pub mod sanitize;
 pub mod scrollbar;
+pub mod setup;
+pub mod status;
 pub mod tab_position;
+pub mod tabbar;
+pub mod tabdrag;
 pub mod tabs;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_util;
 pub mod themes;
