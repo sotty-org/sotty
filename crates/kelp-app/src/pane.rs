@@ -2278,6 +2278,114 @@ mod tests {
         assert_eq!(seen, Some(true));
     }
 
+    /// ⌘K 端到端：真 PTY、kelp-vt、程序发真的 OSC 133。
+    /// - 提示符上（133;A/B 之后）：整屏清空，FF 在之后敲的键之前到程序；
+    /// - 命令在跑（133;C 之后）：只删光标行以上的，光标行成为第 0 行，不写 FF；
+    /// - alt screen：什么也不做，屏幕不动，不写 FF。
+    ///
+    /// 程序关掉回显、按字节读，把收到的字节以十六进制写进文件；每一段写完以后改标题，测试
+    /// 看到标题就知道前面的输出都进了内核、文件也写好了。各段最多等 10 s。
+    #[test]
+    fn clear_to_start_follows_real_osc_133_marks() {
+        use kelp_core::ClearOutcome::{Cleared, ClearedAtPrompt, Ignored};
+
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, _notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let out = tempfile::tempdir().unwrap();
+        let script = r#"
+            stty -icanon -echo min 1
+            printf 'old1\r\nold2\r\n\033]133;A\007$ \033]133;B\007\033]2;prompt\007'
+            dd bs=1 count=2 2>/dev/null | od -An -tx1 > "$1/prompt"
+            printf '\r\n\033]133;C\007out1\r\nout2\r\nrunning\033]2;running\007'
+            dd bs=1 count=1 2>/dev/null | od -An -tx1 > "$1/running"
+            printf '\r\n\033]133;D;0\007\033[?1049hfull screen\033]2;alt\007'
+            dd bs=1 count=1 2>/dev/null | od -An -tx1 > "$1/alt"
+            printf '\033]2;done\007'
+            sleep 30
+        "#;
+        let options = SpawnOptions {
+            shell: Some((
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    script.into(),
+                    "sh".into(),
+                    out.path().display().to_string(),
+                ],
+            )),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let wait_title = |pane: &Pane, title: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while pane.core().lock().title() != title {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "never reached {title:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let screen = |pane: &mut Pane| {
+            let snap = pane.refresh_snapshot();
+            let rows: Vec<String> = snap
+                .rows
+                .iter()
+                .map(|row| row.cells.iter().map(|c| c.ch).collect::<String>())
+                .map(|line| line.trim_end_matches([' ', '\0']).to_owned())
+                .collect();
+            (rows, snap.cursor.point.row)
+        };
+        // od 按列对齐，空白多少不一定。
+        let received = |name: &str| {
+            let text = std::fs::read_to_string(out.path().join(name)).unwrap();
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+
+        // 提示符上：整屏清空，写 FF。
+        wait_title(&pane, "prompt");
+        assert_eq!(pane.clear_to_start(), ClearedAtPrompt);
+        let (rows, _) = screen(&mut pane);
+        assert!(rows.iter().all(String::is_empty), "{rows:#?}");
+        pane.paste("x");
+
+        // 命令在跑：光标所在的 running 那一行成为第 0 行，上面的都没了，不写 FF。
+        wait_title(&pane, "running");
+        assert_eq!(received("prompt"), "0c 78");
+        let (rows, row) = screen(&mut pane);
+        assert!(row > 0 && rows[usize::from(row)] == "running", "{rows:#?}");
+        assert_eq!(pane.clear_to_start(), Cleared);
+        let (rows, row) = screen(&mut pane);
+        assert_eq!(row, 0);
+        assert_eq!(rows[0], "running");
+        assert!(rows[1..].iter().all(String::is_empty), "{rows:#?}");
+        pane.paste("y");
+
+        // alt screen：什么也不做。
+        wait_title(&pane, "alt");
+        assert_eq!(received("running"), "79");
+        let before = screen(&mut pane);
+        // 1049h 不挪光标，这一行不一定在第 0 行。
+        assert!(before.0.iter().any(|l| l == "full screen"), "{before:#?}");
+        assert_eq!(pane.clear_to_start(), Ignored);
+        assert_eq!(screen(&mut pane), before);
+        pane.paste("z");
+        wait_title(&pane, "done");
+        assert_eq!(received("alt"), "7a");
+    }
+
     /// 新 tab 取目录：前台是 shell 时报告 Shell；前台在跑别的程序时读它的目录（这里是子
     /// shell cd 进去之后 exec 的 sleep，和 shell 自己的目录不同）。最多等 10 s。
     #[test]
