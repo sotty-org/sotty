@@ -13,7 +13,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{DocumentMut, Item, TableLike, Value};
+use toml_edit::{Decor, DocumentMut, Item, TableLike, Value};
 
 use crate::commented;
 use crate::input::{self, ReadError};
@@ -460,7 +460,13 @@ pub(crate) fn merged(
             });
         }
     }
+    let had_root_values = has_root_values(doc.as_table());
     merge_tables(doc.as_table_mut(), imported.as_table(), "", &mut changes);
+    match (had_root_values, has_root_values(doc.as_table())) {
+        (false, true) => header_comment_first(&mut doc),
+        (true, false) => header_at_top(&mut doc),
+        _ => {}
+    }
     after_trailing(&mut doc);
     let order: Vec<String> = leaves.iter().map(|(s, k, _)| dotted(s, k)).collect();
     changes.sort_by_key(|c| order.iter().position(|k| *k == c.key));
@@ -521,6 +527,110 @@ fn checked_fill<'a>(
     }
     let got: toml::Table = filled.parse().ok()?;
     (got == want).then_some(doc)
+}
+
+/// 根级有没有印在第一个表头之前的值（普通的值，或者 `a.b = 1` 这种点号写法）。
+fn has_root_values(root: &toml_edit::Table) -> bool {
+    root.iter()
+        .any(|(_, item)| item.is_value() || item.as_table().is_some_and(|t| t.is_dotted()))
+}
+
+/// 根级原来没有值时，文件开头的注释记在第一个表头前面；toml_edit 把新加的根级值印在它上面，
+/// 文件就变成以 `theme = …` 开头、`# my notes` 跑到下面。这里照 `commented.rs` 的规则挪回来：
+/// 紧挨着表头、中间没有空行的那段注释算这一节的说明，留在表头前；再往前的（文件开头的注释）
+/// 挪到第一个根级值前面。值和表头之间留一个空行。
+fn header_comment_first(doc: &mut DocumentMut) {
+    let Some(first_key) = doc
+        .as_table()
+        .iter()
+        .find(|(_, item)| item.is_value())
+        .map(|(key, _)| key.to_owned())
+    else {
+        return;
+    };
+    let Some(path) = first_header(doc.as_table()) else {
+        return;
+    };
+    let mut table = doc.as_table_mut();
+    for key in &path {
+        table = table[key.as_str()].as_table_mut().expect("found above");
+    }
+    let prefix = prefix_text(table.decor());
+    let (head, own) = split_section_comment(&prefix);
+    table.decor_mut().set_prefix(format!("\n{own}"));
+    if !head.contains('#') {
+        return;
+    }
+    let mut key = doc.as_table_mut().key_mut(&first_key).expect("found above");
+    let decor = key.leaf_decor_mut();
+    let rest = prefix_text(decor);
+    decor.set_prefix(format!("{head}{rest}"));
+}
+
+/// 根级的值都没了（唯一的根级值换成了节）：第一个表头前原来隔开值的空行现在在文件最前面，
+/// 去掉。
+fn header_at_top(doc: &mut DocumentMut) {
+    let Some(path) = first_header(doc.as_table()) else {
+        return;
+    };
+    let mut table = doc.as_table_mut();
+    for key in &path {
+        table = table[key.as_str()].as_table_mut().expect("found above");
+    }
+    let prefix = prefix_text(table.decor());
+    let trimmed = prefix.trim_start_matches(['\n', '\r']);
+    if trimmed.len() != prefix.len() {
+        let trimmed = trimmed.to_owned();
+        table.decor_mut().set_prefix(trimmed);
+    }
+}
+
+/// 按输出的顺序第一个印出表头的表（和 toml_edit 的 `Display` 一样按位置排，没有位置的接在前一个
+/// 后面），路径记成键的列表。
+fn first_header(root: &toml_edit::Table) -> Option<Vec<String>> {
+    fn visit(
+        table: &toml_edit::Table,
+        path: &mut Vec<String>,
+        last: &mut isize,
+        out: &mut Vec<(isize, Vec<String>)>,
+    ) {
+        for (key, item) in table.iter() {
+            let Some(inner) = item.as_table() else {
+                continue;
+            };
+            if inner.is_dotted() {
+                continue;
+            }
+            path.push(key.to_owned());
+            if let Some(pos) = inner.position() {
+                *last = pos;
+            }
+            if !inner.is_implicit() {
+                out.push((*last, path.clone()));
+            }
+            visit(inner, path, last, out);
+            path.pop();
+        }
+    }
+    let mut out = Vec::new();
+    visit(root, &mut Vec::new(), &mut 0, &mut out);
+    // 稳定排序：位置相同时保持遍历的顺序，和 toml_edit 一样。
+    out.sort_by_key(|(pos, _)| *pos);
+    out.into_iter().next().map(|(_, path)| path)
+}
+
+/// 把表头前的内容分成两段：前面的（文件开头的注释和空行），和紧挨着表头、中间没有空行的那段注释。
+/// 表头前的缩进算在后一段里。
+fn split_section_comment(prefix: &str) -> (&str, &str) {
+    let body = prefix.trim_end_matches([' ', '\t']);
+    let mut start = body.len();
+    for line in body.split_inclusive('\n').rev() {
+        if !line.trim_start().starts_with('#') {
+            break;
+        }
+        start -= line.len();
+    }
+    prefix.split_at(start)
 }
 
 /// 文档末尾的注释（toml_edit 记在 trailing 里，总是印在最后）挪到第一个新表的前面，新表就排在
@@ -598,7 +708,13 @@ fn merge_tables(
                 {
                     *new_value.decor_mut() = old_value.decor().clone();
                 }
+                // 节和值互换（`[theme]` 节换成 `theme = "…"`）时，键的写法要重做，见 [`reshape`]。
+                let reshaped = existing.is_table() != new.is_table();
+                let table_prefix = existing.as_table().map(|t| prefix_text(t.decor()));
                 *existing = new;
+                if reshaped {
+                    reshape(dst, key, table_prefix);
+                }
                 changes.push(KeyChange {
                     key: full,
                     old: Some(old),
@@ -612,6 +728,56 @@ fn merge_tables(
                 dst.insert(key, new);
             }
         }
+    }
+}
+
+/// `key` 刚从节换成值或者反过来。键的空白是按旧写法记的：表头里的键两边没有空格，照用会印成
+/// `theme= "…"`，所以清掉用默认的。旧写法前面的注释跟着挪过去；`table_prefix` 是旧的节表头前的
+/// 内容，旧写法是值时为 None（注释在键上）。新的节和别的新表一样排到最后（[`fresh`]）。
+fn reshape(dst: &mut dyn TableLike, key: &str, table_prefix: Option<String>) {
+    let Some(mut k) = dst.key_mut(key) else {
+        return;
+    };
+    let decor = k.leaf_decor_mut();
+    let carried = comment_lines(&table_prefix.unwrap_or_else(|| prefix_text(decor)));
+    decor.clear();
+    match dst.get(key) {
+        Some(item) if item.is_table() => {
+            // 拿出来再放回去，排到表的最后：没有位置的表接在前一个表后面印，留在原处的话会印在
+            // 文件最前面。
+            let mut item = dst.remove(key).expect("checked");
+            fresh(&mut item);
+            if !carried.is_empty() {
+                let table = item.as_table_mut().expect("checked");
+                table.decor_mut().set_prefix(format!("\n{carried}"));
+            }
+            dst.insert(key, item);
+        }
+        _ if !carried.is_empty() => {
+            if let Some(mut k) = dst.key_mut(key) {
+                k.leaf_decor_mut().set_prefix(carried);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn prefix_text(decor: &Decor) -> String {
+    decor
+        .prefix()
+        .and_then(|p| p.as_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// 一段前缀里从第一行注释开始的部分（前面的空行去掉）；没有注释时为空。
+fn comment_lines(prefix: &str) -> String {
+    match prefix.find('#') {
+        Some(at) => {
+            let start = prefix[..at].rfind('\n').map_or(0, |i| i + 1);
+            prefix[start..].to_owned()
+        }
+        None => String::new(),
     }
 }
 
@@ -947,5 +1113,63 @@ mod tests {
         assert!(matches!(read(&big), Err(EditError::TooLarge)));
         fs::write(&big, vec![b'#'; input::MAX_BYTES as usize]).unwrap();
         assert!(read(&big).unwrap().is_some());
+    }
+
+    // 节换成值（设置窗口把 `[theme]` 节换成一个固定主题）：等号两边有空格，文件开头的注释还在
+    // 最前面，节前的注释跟着键走。
+    #[test]
+    fn a_section_replaced_by_a_value_reads_like_a_key() {
+        let base = "# my notes\n\n[font]\nsize = 14 # big\n\n# Follow the system\n[theme]\nlight = \"Kelp Light\"\ndark = \"Nord\"\n\n[cursor]\nblink = false\n";
+        assert_eq!(
+            merged_text(base, "theme = \"Dracula\"\n"),
+            "# my notes\n\n# Follow the system\ntheme = \"Dracula\"\n\n[font]\nsize = 14 # big\n\n[cursor]\nblink = false\n"
+        );
+    }
+
+    #[test]
+    fn a_new_root_value_goes_below_the_file_header_comment() {
+        let base = "# my notes\n\n[font]\nsize = 1\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "# my notes\n\ntheme = \"X\"\n\n[font]\nsize = 1\n"
+        );
+        // 紧挨着表头的注释是这一节的说明，留在表头前。
+        let base = "# my notes\n\n# Fonts\n[font]\nsize = 1\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "# my notes\n\ntheme = \"X\"\n\n# Fonts\n[font]\nsize = 1\n"
+        );
+        let base = "# Fonts\n[font]\nsize = 1\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "theme = \"X\"\n\n# Fonts\n[font]\nsize = 1\n"
+        );
+        // 已经有根级的值时不挪：注释记在那个值上，新值排在它后面。
+        let base = "# my notes\n\na = 1\n\n[font]\nsize = 1\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "# my notes\n\na = 1\ntheme = \"X\"\n\n[font]\nsize = 1\n"
+        );
+    }
+
+    #[test]
+    fn a_value_replaced_by_a_section_gets_a_plain_header() {
+        let base = "# mine\ntheme = \"X\"\n\n[font]\nsize = 1\n";
+        let out = merged_text(base, "[theme]\nlight = \"A\"\ndark = \"B\"\n");
+        assert_eq!(
+            out,
+            "[font]\nsize = 1\n\n# mine\n[theme]\nlight = \"A\"\ndark = \"B\"\n"
+        );
+    }
+
+    #[test]
+    fn switching_the_theme_back_and_forth_keeps_the_file_readable() {
+        let base = "# my notes\n\n[font]\nsize = 14\n\n[theme]\nlight = \"A\"\ndark = \"B\"\n";
+        let fixed = merged_text(base, "theme = \"X\"\n");
+        let back = merged_text(&fixed, "theme = { light = \"A\", dark = \"C\" }\n");
+        assert_eq!(
+            back,
+            "# my notes\n\ntheme = { light = \"A\", dark = \"C\" }\n\n[font]\nsize = 14\n"
+        );
     }
 }
