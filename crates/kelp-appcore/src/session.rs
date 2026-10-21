@@ -38,7 +38,9 @@ use crate::context_menu::{self, Facts, Item};
 use crate::frame::{Wake, window_wake};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
-use crate::pane_tree::{Direction, Layout, LayoutParams, PaneId, PaneTree, SplitDir};
+use crate::pane_tree::{
+    Axis, Direction, Divider, DividerId, Layout, LayoutParams, PaneId, PaneTree, SplitDir,
+};
 use crate::panes::Panes;
 use crate::paste::{self, PasteSource};
 use crate::probe;
@@ -282,7 +284,7 @@ pub struct Session {
     /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
     pressed_close: Option<TabId>,
     /// tab 上的双击（重命名）。
-    tab_presses: TabPresses,
+    tab_presses: DoublePress<TabId>,
     /// 最近一次弹出的右键菜单是在哪里点的。菜单关掉之后才发出选中的项，那时用它。
     context_target: Option<ContextTarget>,
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
@@ -295,8 +297,14 @@ pub struct Session {
     /// 侧栏状态写到哪里（`state_file`），窗口建好时读一次（`attach_window`）。单元测试里是
     /// None，要用的测试自己给一个临时目录，不碰真实的 HOME。
     state_path: Option<PathBuf>,
-    /// 指针现在是左右箭头（在分隔条上，或者正在拖它）。
-    grip_cursor: bool,
+    /// 指针现在是拖动用的箭头（在侧栏分隔条或分屏的分隔线上，或者正在拖它们），是哪一种。
+    grip_cursor: Option<CursorShape>,
+    /// 正在拖分屏的分隔线。
+    split_drag: Option<SplitDrag>,
+    /// 分隔线上的双击（等分），前端不给连击次数时自己数。
+    divider_presses: DoublePress<DividerId>,
+    /// 这次左键按下只是把焦点切到别的 pane（splits.md §1），对应的松开也不交给程序和选区。
+    focus_click: bool,
     /// 上次点侧栏开关的时间。开关点了就换位置（侧栏头部和网格上方那一条之间），双击的第二下会
     /// 落在拖动区上，不能当成双击标题栏去缩放窗口。
     sidebar_toggled_at: Option<Instant>,
@@ -398,7 +406,10 @@ impl Session {
             } else {
                 state_file::default_path()
             },
-            grip_cursor: false,
+            grip_cursor: None,
+            split_drag: None,
+            divider_presses: DoublePress::default(),
+            focus_click: false,
             sidebar_toggled_at: None,
             blink: crate::blink::Blink::new(loaded.config.cursor.blink, Instant::now()),
             config: loaded.config,
@@ -417,7 +428,7 @@ impl Session {
             held_keys: HeldKeys::default(),
             pointer: None,
             pressed_close: None,
-            tab_presses: TabPresses::default(),
+            tab_presses: DoublePress::default(),
             context_target: None,
             tab_drag: None,
             clipboard_policy: ClipboardPolicy::default(),
@@ -681,6 +692,8 @@ impl Session {
             return;
         }
         self.end_mouse_gesture(previous);
+        // 连击按格子数，换了 pane 同一个格子也不算连着点。
+        self.clicks = Default::default();
         self.blink.activity(Instant::now());
         let focused = self.window.as_ref().is_some_and(|w| w.focused);
         if let Some(pane) = previous.and_then(|id| self.panes.get(id)) {
@@ -741,6 +754,10 @@ impl Session {
             }
         }
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
+        // 树变了，拖着的分隔线的编号不再可靠。
+        if self.split_drag.is_some_and(|d| d.tab == tab) {
+            self.end_split_drag();
+        }
         let (outcome, pane) = self.panes.close(id);
         if let Some(pane) = pane {
             self.tokens.remove(&pane.pane_id);
@@ -1298,17 +1315,10 @@ impl Session {
         self.redraw();
     }
 
-    /// 指针在分隔条上、或者正在拖它时是左右箭头；离开后回到链接的手形或默认箭头。
+    /// 指针在侧栏分隔条、分屏的分隔线上，或者正在拖它们时是拖动的箭头；离开后回到链接的手形
+    /// 或默认箭头。
     fn update_grip_cursor(&mut self) {
-        let want = self.sidebar_drag.is_some()
-            || self
-                .window
-                .as_ref()
-                .zip(self.pointer)
-                .is_some_and(|(w, pos)| {
-                    let (x, y) = Self::logical(w, pos);
-                    w.chrome.in_grip(x, y)
-                });
+        let want = self.grip_shape();
         let Some(win) = self.window.as_ref().map(|w| w.id) else {
             return;
         };
@@ -1316,15 +1326,32 @@ impl Session {
             return;
         }
         self.grip_cursor = want;
-        let shape = if want {
-            CursorShape::ColResize
-        } else if self.active_pane().is_some_and(|p| p.hovered_link.is_some()) {
+        let shape = want.unwrap_or(if self.panes.values().any(|p| p.hovered_link.is_some()) {
             CursorShape::Pointer
         } else {
             CursorShape::Default
-        };
+        });
         self.effects
             .push_window(win, WindowEffect::SetCursor(shape));
+    }
+
+    /// 现在该是哪种拖动的箭头。拖选区、给程序上报拖动时经过分隔线不算。
+    fn grip_shape(&self) -> Option<CursorShape> {
+        if self.sidebar_drag.is_some() {
+            return Some(CursorShape::ColResize);
+        }
+        if let Some(drag) = self.split_drag {
+            return Some(resize_cursor(drag.axis));
+        }
+        let (w, pos) = self.window.as_ref().zip(self.pointer)?;
+        let (x, y) = Self::logical(w, pos);
+        if w.chrome.in_grip(x, y) {
+            return Some(CursorShape::ColResize);
+        }
+        if !self.mouse.idle() {
+            return None;
+        }
+        self.divider_under(pos).map(|d| resize_cursor(d.axis))
     }
 
     /// 设置窗口发回的事件。
@@ -2114,14 +2141,25 @@ impl Session {
             .and_then(|id| w.split_layout.rect_of(id))
             .unwrap_or(w.chrome.grid);
 
-        // 悬停在链接上时，左下角显示它真实指向哪里（显示的文字可能是假的）。
-        let status_text = focused
-            .and_then(|id| self.panes.get(id))
-            .and_then(|p| p.hovered_link.as_ref())
-            .map(|link| display_uri(&link.uri, 300));
-        let status = (status_text, grid_rect, w.renderer.theme().ui.clone());
+        // 悬停在链接上时，左下角显示它真实指向哪里（显示的文字可能是假的）。分屏时摆在链接
+        // 所在的 pane 里，不一定是焦点 pane。
+        let hovered = w.split_layout.panes.iter().find_map(|&(id, rect)| {
+            let link = self.panes.get(id)?.hovered_link.as_ref()?;
+            Some((display_uri(&link.uri, 300), rect))
+        });
+        let status_rect = hovered.as_ref().map_or(grid_rect, |&(_, rect)| rect);
+        let status = (
+            hovered.map(|(text, _)| text),
+            status_rect,
+            w.renderer.theme().ui.clone(),
+        );
         if w.status.as_ref() != Some(&status) {
-            status::build(&mut w.status_ui, status.0.as_deref(), grid_rect, &status.2);
+            status::build(
+                &mut w.status_ui,
+                status.0.as_deref(),
+                status_rect,
+                &status.2,
+            );
             w.status = Some(status);
         }
 
@@ -2357,6 +2395,11 @@ impl Session {
     /// 鼠标移动：在 tab 栏上就更新 tab 的悬停状态；在网格上就查格子下面的超链接。
     fn hover(&mut self, pos: (f64, f64)) {
         self.pointer = Some(pos);
+        // 拖分屏的分隔线时只管拖，和侧栏分隔条一样。
+        if let Some(drag) = self.split_drag {
+            self.drag_divider(drag, pos);
+            return;
+        }
         // 拖分隔条时只管拖：侧栏边缘跟着指针走，指针在哪里都不算悬停。
         if let (Some(drag), Some(w)) = (self.sidebar_drag, &self.window) {
             let (x, _) = Self::logical(w, pos);
@@ -2532,33 +2575,39 @@ impl Session {
 
     /// 滚轮和触控板：换成行数交给活动 pane（发给程序、方向键或滚视口，见 `Pane::wheel`）。
     /// 惯性滚动（Momentum）照常处理；视口到顶或到底以后 `Pane::wheel` 不再要求重画。
+    ///
+    /// 分屏时给指针下的 pane，不一定是焦点 pane（和 macOS 的滚动视图一样）。指针还没动过
+    /// （刚启动、刚切回窗口）或者在分隔线上时给焦点 pane，当作在它中间，不丢掉这一下。
     fn wheel(&mut self, delta: crate::mouse::ScrollDelta) {
-        let Some(w) = &self.window else { return };
-        // 指针还没动过（刚启动、刚切回窗口）时没有位置：当作在网格中间，不丢掉这一下。
-        let pos = match self.pointer {
-            Some(pos) if self.in_chrome(pos) => {
-                self.tab_wheel(pos, delta);
-                return;
-            }
-            Some(pos) => pos,
+        if let Some(pos) = self.pointer
+            && self.in_chrome(pos)
+        {
+            self.tab_wheel(pos, delta);
+            return;
+        }
+        let (g, pos) = match self
+            .pointer
+            .and_then(|pos| Some((self.pane_geom_at(pos)?, pos)))
+        {
+            Some(under) => under,
             None => {
-                let m = w.renderer.cell_metrics();
-                let origin = grid_origin_px(w.chrome.grid, w.scale);
-                grid_center_px(origin, (m.cell_w, m.cell_h), w.grid.current())
+                let Some(g) = self.active_pane_id().and_then(|id| self.pane_geom(id)) else {
+                    return;
+                };
+                (g, grid_center_px(g.origin, g.cell, g.grid))
             }
         };
         let shift = self.mods.contains(kelp_core::Modifiers::SHIFT);
-        let m = w.renderer.cell_metrics();
         let lines = crate::mouse::wheel_lines(
             crate::mouse::vertical(delta, shift),
-            f64::from(m.cell_h),
+            f64::from(g.cell.1),
             &mut self.pixel_scroll,
         );
-        let origin = grid_origin_px(w.chrome.grid, w.scale);
-        let (point, pixel) = cell_clamped(pos, origin, (m.cell_w, m.cell_h), w.grid.current());
+        let (point, pixel) = cell_clamped(pos, g.origin, g.cell, g.grid);
         let mods = self.mods;
         if self
-            .active_pane()
+            .panes
+            .get(g.id)
             .is_some_and(|pane| pane.wheel(lines, point, pixel, mods))
         {
             self.redraw();
@@ -2608,31 +2657,38 @@ impl Session {
         self.redraw();
     }
 
-    /// 指针所在格子上现在的超链接。每次都重新问内核，不用缓存：内容可能已经滚动了。
-    fn link_under(&self, pos: (f64, f64)) -> Option<kelp_core::Hyperlink> {
-        let w = self.window.as_ref()?;
-        let m = w.renderer.cell_metrics();
-        let origin = grid_origin_px(w.chrome.grid, w.scale);
-        let point = cell_at(pos, origin, (m.cell_w, m.cell_h), w.grid.current())?;
-        self.active_pane()?.link_at(point)
+    /// 指针所在格子上现在的超链接，和它在哪个 pane 里（分屏时不一定是焦点 pane）。每次都重新
+    /// 问内核，不用缓存：内容可能已经滚动了。
+    fn link_under(&self, pos: (f64, f64)) -> Option<(PaneId, kelp_core::Hyperlink)> {
+        let g = self.pane_geom_at(pos)?;
+        let point = cell_at(pos, g.origin, g.cell, g.grid)?;
+        Some((g.id, self.panes.get(g.id)?.link_at(point)?))
     }
 
-    fn set_hover(&mut self, link: Option<kelp_core::Hyperlink>) {
-        let Some(id) = self.tabs.active() else { return };
-        let Some(pane) = self.panes.focused_mut(id) else {
-            return;
-        };
-        if pane.hovered_link.as_ref().map(|l| l.id) == link.as_ref().map(|l| l.id) {
+    /// 悬停的链接记在它所在的 pane 上，别的 pane 的清掉（指针从一个 pane 挪到另一个）。
+    fn set_hover(&mut self, link: Option<(PaneId, kelp_core::Hyperlink)>) {
+        let mut changed = false;
+        for (id, pane) in self.panes.iter_mut() {
+            let want = link.as_ref().filter(|(at, _)| *at == id).map(|(_, l)| l);
+            if pane.hovered_link.as_ref().map(|l| l.id) == want.map(|l| l.id) {
+                continue;
+            }
+            pane.view.set_hovered_link(want.map(|l| l.id));
+            pane.hovered_link = want.cloned();
+            changed = true;
+        }
+        if !changed {
             return;
         }
-        pane.view.set_hovered_link(link.as_ref().map(|l| l.id));
         let shape = if link.is_some() {
             CursorShape::Pointer
         } else {
             CursorShape::Default
         };
-        pane.hovered_link = link;
-        if let Some(w) = &self.window {
+        // 在分隔条、分隔线上时拖动的箭头优先（`update_grip_cursor`）。
+        if let Some(w) = &self.window
+            && self.grip_cursor.is_none()
+        {
             self.effects
                 .push_window(w.id, WindowEffect::SetCursor(shape));
         }
@@ -2705,6 +2761,9 @@ impl Session {
             }
             return;
         }
+        if self.split_press(kelp_core::MouseButton::Left, click_count) {
+            return;
+        }
         let wanted = self.mods.contains(if cfg!(target_os = "macos") {
             kelp_core::Modifiers::SUPER
         } else {
@@ -2717,20 +2776,129 @@ impl Session {
         // 按点击这一刻指针下的内容来，不用悬停时缓存的链接：之后内容可能滚动过了。
         let link = self.pointer.and_then(|pos| self.link_under(pos));
         self.set_hover(link.clone());
-        if let Some(link) = link {
+        if let Some((_, link)) = link {
             self.open_link(&link.uri);
         }
     }
 
-    /// 指针所在的格子（贴到网格里）、相对网格原点的物理像素、指针相对网格顶边的像素和网格高度。
-    fn grid_point(&self, pos: (f64, f64)) -> Option<(ViewPoint, (u32, u32), f64, f64)> {
+    /// 网格上按下，先看分屏：按在分隔线上，左键开始拖（双击等分这一处），别的键什么也不做；
+    /// 按在别的 pane 上先把焦点切过去，左键这一下到此为止（和 Ghostty 一样，不交给程序、不
+    /// 开始选区，松开也吞掉），右键、中键照常交给它。返回 true 表示这次按下到此为止。
+    fn split_press(&mut self, button: kelp_core::MouseButton, click_count: Option<u8>) -> bool {
+        let Some(pos) = self.pointer else {
+            return false;
+        };
+        let left = button == kelp_core::MouseButton::Left;
+        if let Some(divider) = self.divider_under(pos) {
+            let Some(tab) = self.tabs.active().filter(|_| left) else {
+                return true;
+            };
+            let double = match click_count {
+                Some(n) => crate::mouse::wrap_click_count(n) == 2,
+                None => self
+                    .divider_presses
+                    .press(divider.id, Instant::now(), self.double_click),
+            };
+            if double {
+                self.with_active_tree(|tree, p| tree.equalize_at(divider.id, p));
+            } else {
+                self.split_drag = Some(SplitDrag {
+                    tab,
+                    divider: divider.id,
+                    axis: divider.axis,
+                });
+                self.update_grip_cursor();
+            }
+            return true;
+        }
+        self.divider_presses.interrupt();
+        let Some(id) = self.pane_under(pos) else {
+            return false;
+        };
+        if Some(id) == self.active_pane_id() {
+            return false;
+        }
+        self.with_active_tree(|tree, _| {
+            tree.focus(id);
+        });
+        self.focus_click = left;
+        left
+    }
+
+    /// 拖着分隔线移动：分隔线跟着指针走（受最小尺寸限制）。pane 的 resize 合并到下一帧，
+    /// 和侧栏拖宽度一样（`apply_pending_grid`）。
+    fn drag_divider(&mut self, drag: SplitDrag, pos: (f64, f64)) {
+        let Some(w) = &self.window else { return };
+        let (x, y) = Self::logical(w, pos);
+        let at = match drag.axis {
+            Axis::LeftRight => x,
+            Axis::TopBottom => y,
+        };
+        let params = layout_params(w);
+        let Some(tree) = self.panes.tree_mut(drag.tab) else {
+            return;
+        };
+        tree.drag(drag.divider, at, &params);
+        self.panes_relaid();
+    }
+
+    /// 松开分隔线（或者手势被打断）。
+    fn end_split_drag(&mut self) {
+        if self.split_drag.take().is_some() {
+            self.update_grip_cursor();
+        }
+    }
+
+    /// 活动 tab 现在的布局（逻辑 pt）。鼠标事件按树当场算，不用上一帧画的那份：树改了、
+    /// 还没画帧时也对。
+    fn active_layout(&self) -> Layout {
+        let mut layout = Layout::default();
+        if let Some(w) = &self.window
+            && let Some(tree) = self.tabs.active().and_then(|tab| self.panes.tree(tab))
+        {
+            tree.layout(&layout_params(w), &mut layout);
+        }
+        layout
+    }
+
+    /// 物理像素坐标下活动 tab 的哪个 pane。落在分隔线上、网格外时是 None。
+    fn pane_under(&self, pos: (f64, f64)) -> Option<PaneId> {
+        self.pane_geom_at(pos).map(|g| g.id)
+    }
+
+    fn pane_geom_at(&self, pos: (f64, f64)) -> Option<PaneGeom> {
         let w = self.window.as_ref()?;
-        let m = w.renderer.cell_metrics();
-        let grid = w.grid.current();
-        let origin = grid_origin_px(w.chrome.grid, w.scale);
-        let (point, pixel) = cell_clamped(pos, origin, (m.cell_w, m.cell_h), grid);
-        let y = pos.1 - f64::from(origin.1);
-        let height = f64::from(grid.rows) * f64::from(m.cell_h);
+        let (x, y) = Self::logical(w, pos);
+        let layout = self.active_layout();
+        let id = layout.pane_at(x, y)?;
+        Some(PaneGeom::new(w, id, layout.rect_of(id)?))
+    }
+
+    /// 活动 tab 里 `id` 的几何；不在活动 tab 里（或者放大时被藏起来）时是 None。
+    fn pane_geom(&self, id: PaneId) -> Option<PaneGeom> {
+        let w = self.window.as_ref()?;
+        Some(PaneGeom::new(w, id, self.active_layout().rect_of(id)?))
+    }
+
+    /// 物理像素坐标下可以拖的分隔线（比画出来的线宽，见 `pane_tree::DIVIDER_HIT`）。
+    fn divider_under(&self, pos: (f64, f64)) -> Option<Divider> {
+        let w = self.window.as_ref()?;
+        let (x, y) = Self::logical(w, pos);
+        if w.chrome.in_chrome(x, y) {
+            return None;
+        }
+        self.active_layout().divider_at(x, y).copied()
+    }
+
+    /// 指针所在的格子（贴到网格里）、相对网格原点的物理像素、指针相对网格顶边的像素和网格高度。
+    ///
+    /// 按焦点 pane 算：网格上的手势都在焦点 pane 里（按在别的 pane 上先切焦点，见
+    /// `split_press`），拖到它外面时贴到它的边上，所以选区不会跨 pane，自动滚动也按它的上下边。
+    fn grid_point(&self, pos: (f64, f64)) -> Option<(ViewPoint, (u32, u32), f64, f64)> {
+        let g = self.pane_geom(self.active_pane_id()?)?;
+        let (point, pixel) = cell_clamped(pos, g.origin, g.cell, g.grid);
+        let y = pos.1 - f64::from(g.origin.1);
+        let height = f64::from(g.grid.rows) * f64::from(g.cell.1);
         Some((point, pixel, y, height))
     }
 
@@ -2741,6 +2909,10 @@ impl Session {
             if button == kelp_core::MouseButton::Right {
                 self.chrome_context_menu(pos);
             }
+            return;
+        }
+        // 左键在 `click` 里已经看过分隔线和别的 pane。
+        if button != kelp_core::MouseButton::Left && self.split_press(button, click_count) {
             return;
         }
         if button == kelp_core::MouseButton::Left && self.scrollbar_press(pos) {
@@ -2777,6 +2949,9 @@ impl Session {
     }
 
     fn grid_release(&mut self, button: kelp_core::MouseButton) {
+        if button == kelp_core::MouseButton::Left && std::mem::take(&mut self.focus_click) {
+            return;
+        }
         if self.scrollbar.drag.take().is_some() {
             self.redraw();
             return;
@@ -2793,7 +2968,8 @@ impl Session {
         }
     }
 
-    /// 活动 pane 的网格区域（逻辑 pt）、指针的逻辑坐标、视口和行数：滚动条要的输入。
+    /// 焦点 pane 的矩形（逻辑 pt）、指针的逻辑坐标、视口和行数：滚动条要的输入。滚动条只画在
+    /// 焦点 pane 上。
     ///
     /// 右边缘这时不归滚动条时（见 `scrollbar::claims`：程序开着鼠标上报，滚动条又不是因为
     /// 刚滚动过而显示着）返回 None。
@@ -2808,8 +2984,9 @@ impl Session {
         if !crate::scrollbar::claims(reporting, self.scrollbar.scrolling(Instant::now())) {
             return None;
         }
+        let rect = self.pane_geom(self.active_pane_id()?)?.rect;
         Some((
-            w.chrome.grid,
+            rect,
             Self::logical(w, pos),
             pane.snapshot().viewport,
             pane.snapshot().rows_count,
@@ -2852,7 +3029,10 @@ impl Session {
             let Some(w) = self.window.as_ref() else {
                 return true;
             };
-            let area = w.chrome.grid;
+            let Some(area) = self.panes.focused_id(tab).and_then(|id| self.pane_geom(id)) else {
+                return true;
+            };
+            let area = area.rect;
             let (_, y) = Self::logical(w, pos);
             let Some(pane) = self.panes.focused_mut(tab) else {
                 return true;
@@ -2901,6 +3081,8 @@ impl Session {
     fn end_mouse_gesture(&mut self, pane: Option<PaneId>) {
         self.autoscroll_at = None;
         self.scrollbar.drag = None;
+        self.focus_click = false;
+        self.end_split_drag();
         let outs = self.mouse.cancel();
         if outs.is_empty() {
             return;
@@ -2917,6 +3099,11 @@ impl Session {
     /// 指针移动（在网格上，或者正拖着选区出了网格）。
     fn grid_move(&mut self, pos: (f64, f64)) {
         if self.scrollbar_move(pos) {
+            return;
+        }
+        // 没有手势时只给指针下的焦点 pane 报移动：指针在别的 pane、分隔线上时不报，贴到边上
+        // 的格子会让焦点 pane 的程序以为指针停在它的边上。
+        if self.mouse.idle() && self.pane_under(pos) != self.active_pane_id() {
             return;
         }
         let Some((point, pixel, y, height)) = self.grid_point(pos) else {
@@ -2950,9 +3137,10 @@ impl Session {
         let Some((_, pixel, y, height)) = self.grid_point(pos) else {
             return;
         };
-        let Some(w) = &self.window else { return };
-        let cell_h = f64::from(w.renderer.cell_metrics().cell_h);
-        let rows = w.grid.current().rows;
+        let Some(g) = self.active_pane_id().and_then(|id| self.pane_geom(id)) else {
+            return;
+        };
+        let (cell_h, rows) = (f64::from(g.cell.1), g.grid.rows);
         let lines = crate::mouse::autoscroll_lines(y, height, cell_h);
         if lines == 0 {
             return;
@@ -2996,6 +3184,7 @@ impl Session {
     /// 的 ×，松开时对不上，不会连关两个；按下后拖出去再松开也算取消。
     fn release_click(&mut self) {
         self.end_sidebar_drag();
+        self.end_split_drag();
         self.end_tab_drag();
         // 记的是 TabId 不是下标：按下和松开之间 tab 列表可能变了（比如别的 tab 退出关掉了），
         // 下标会指到另一个 tab 上。
@@ -3084,7 +3273,7 @@ impl Session {
         let Some(tab) = self.tabs.active() else {
             return false;
         };
-        let link = self.link_under(pos).map(|l| l.uri);
+        let link = self.link_under(pos).map(|(_, l)| l.uri);
         let items = context_menu::grid_menu(link.is_some());
         let facts = Facts {
             has_selection,
@@ -4507,20 +4696,27 @@ fn keeps_program_title(custom: Option<&str>, prefill: &str, name: &str) -> bool 
     custom.is_none() && crate::tabbar::display_title(name) == prefill
 }
 
-/// tab 上的双击（重命名）：同一个 tab 上两次按下，间隔不超过系统的双击间隔，中间没有点过
-/// 别处。
-#[derive(Debug, Default)]
-struct TabPresses {
-    last: Option<(TabId, Instant)>,
+/// tab 上的双击（重命名）、分隔线上的双击（等分）：同一个东西上两次按下，间隔不超过系统的
+/// 双击间隔，中间没有点过别处。
+#[derive(Debug)]
+struct DoublePress<K> {
+    last: Option<(K, Instant)>,
 }
 
-impl TabPresses {
-    /// 在 `tab` 上按下，返回这次是不是双击。三击不算第二次双击。
-    fn press(&mut self, tab: TabId, now: Instant, interval: Duration) -> bool {
+impl<K> Default for DoublePress<K> {
+    fn default() -> Self {
+        Self { last: None }
+    }
+}
+
+impl<K: PartialEq> DoublePress<K> {
+    /// 在 `key`（tab、分隔线）上按下，返回这次是不是双击。三击不算第二次双击。
+    fn press(&mut self, key: K, now: Instant, interval: Duration) -> bool {
         let double = self
             .last
-            .is_some_and(|(t, at)| t == tab && now.duration_since(at) <= interval);
-        self.last = if double { None } else { Some((tab, now)) };
+            .as_ref()
+            .is_some_and(|(k, at)| *k == key && now.duration_since(*at) <= interval);
+        self.last = if double { None } else { Some((key, now)) };
         double
     }
 
@@ -4660,6 +4856,46 @@ impl WindowState {
         let grid = self.renderer.grid_size_for(self.chrome.grid);
         self.grid.update(grid, self.chrome.grid);
         grid
+    }
+}
+
+/// 活动 tab 里一个 pane 的几何：布局里的矩形（逻辑 pt）、第一个格子左上角在窗口里的物理
+/// 像素、格子大小和网格（和 `apply_pending_grid` 按同一个矩形算）。鼠标按它换算格子。
+#[derive(Debug, Clone, Copy)]
+struct PaneGeom {
+    id: PaneId,
+    rect: Rect,
+    origin: (u32, u32),
+    cell: (u16, u16),
+    grid: GridSize,
+}
+
+impl PaneGeom {
+    fn new(w: &WindowState, id: PaneId, rect: Rect) -> Self {
+        let m = w.renderer.cell_metrics();
+        PaneGeom {
+            id,
+            rect,
+            origin: grid_origin_px(rect, w.scale),
+            cell: (m.cell_w, m.cell_h),
+            grid: w.renderer.grid_size_for(rect),
+        }
+    }
+}
+
+/// 正在拖的分隔线。拖动期间 tab 的树不变（关 pane 时结束拖动，见 `close_pane`），编号一直有效。
+#[derive(Debug, Clone, Copy)]
+struct SplitDrag {
+    tab: TabId,
+    divider: DividerId,
+    axis: Axis,
+}
+
+/// 分隔线上的箭头：左右排的 pane 之间是竖线，左右拖。
+fn resize_cursor(axis: Axis) -> CursorShape {
+    match axis {
+        Axis::LeftRight => CursorShape::ColResize,
+        Axis::TopBottom => CursorShape::RowResize,
     }
 }
 
@@ -5549,21 +5785,21 @@ mod tests {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let gap = ms(500);
-        let mut p = TabPresses::default();
+        let mut p = DoublePress::default();
         assert!(!p.press(a, t0, gap));
         assert!(p.press(a, t0 + ms(200), gap));
         // 三击不算第二次双击
         assert!(!p.press(a, t0 + ms(300), gap));
         // 换了 tab
-        let mut p = TabPresses::default();
+        let mut p = DoublePress::default();
         p.press(a, t0, gap);
         assert!(!p.press(b, t0 + ms(100), gap));
         // 太慢
-        let mut p = TabPresses::default();
+        let mut p = DoublePress::default();
         p.press(a, t0, gap);
         assert!(!p.press(a, t0 + ms(600), gap));
         // A、终端、A
-        let mut p = TabPresses::default();
+        let mut p = DoublePress::default();
         p.press(a, t0, gap);
         p.interrupt();
         assert!(!p.press(a, t0 + ms(200), gap));
@@ -6090,6 +6326,8 @@ mod tests {
         pane: PaneId,
         selection: Arc<std::sync::Mutex<Option<String>>>,
         calls: Arc<std::sync::Mutex<Vec<crate::fake_core::Call>>>,
+        /// 内核的模式（鼠标上报等），测试里设。
+        modes: Arc<std::sync::Mutex<kelp_core::Modes>>,
     }
 
     #[cfg(unix)]
@@ -6150,6 +6388,7 @@ mod tests {
         let core = crate::fake_core::FakeCore::default();
         let selection = core.selection.clone();
         let calls = core.calls.clone();
+        let modes = core.modes.clone();
         let gate = WakeupGate::default();
         let pane_id = app.panes.alloc();
         let listener = ProxyListener {
@@ -6174,6 +6413,7 @@ mod tests {
             pane: pane_id,
             selection,
             calls,
+            modes,
         };
         (pane, fake)
     }
@@ -6971,6 +7211,195 @@ mod tests {
         app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
         app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
         app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+    }
+
+    /// 选区和鼠标上报：fake 内核收到的 `Select`、`Mouse` 调用。
+    #[cfg(target_os = "macos")]
+    fn pointer_calls(fake: &FakeTab) -> Vec<crate::fake_core::Call> {
+        use crate::fake_core::Call;
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, Call::Select(_) | Call::Mouse(_)))
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn center(r: Rect) -> (f32, f32) {
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    /// 左右分屏（scale 1），焦点在右边新分出来的 pane。
+    #[cfg(target_os = "macos")]
+    fn split_window() -> (Offscreen, FakeTab, FakeTab) {
+        let clip = clipboard();
+        let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+        let left = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let right = split_fake(&mut h.app, left.tab, "exec sleep 30");
+        (h, left, right)
+    }
+
+    /// 点没有焦点的 pane：只把焦点切过去，这一下不交给程序、不开始选区（和 Ghostty 一样），
+    /// 松开也吞掉。再点一下才照常处理。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn clicking_an_unfocused_pane_only_moves_focus() {
+        use crate::fake_core::Call;
+        let (mut h, left, right) = split_window();
+        let at = center(h.app.active_layout().rect_of(left.pane).unwrap());
+        click_at(&mut h.app, at);
+        assert_eq!(h.app.panes.focused_id(left.tab), Some(left.pane));
+        assert_eq!(pointer_calls(&left), [], "the focus click goes nowhere");
+        assert_eq!(pointer_calls(&right), []);
+        click_at(&mut h.app, at);
+        assert_eq!(
+            pointer_calls(&left),
+            [Call::Select(kelp_core::SelectOp::Clear)]
+        );
+    }
+
+    /// 拖选区从哪个 pane 开始就留在哪个 pane：拖到别的 pane 上，端点贴在它的边上。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_drag_selection_stays_in_its_pane() {
+        use crate::fake_core::Call;
+        use kelp_core::SelectOp;
+        let (mut h, left, right) = split_window();
+        let layout = h.app.active_layout();
+        let (l, r) = (
+            layout.rect_of(left.pane).unwrap(),
+            layout.rect_of(right.pane).unwrap(),
+        );
+        let to = |app: &mut Session, (x, y): (f32, f32)| {
+            app.pointer_moved(WIN, (f64::from(x), f64::from(y)));
+        };
+        to(&mut h.app, (r.x + r.w / 2.0, r.y + r.h / 2.0));
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+        to(&mut h.app, center(l));
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+        let updates: Vec<_> = pointer_calls(&right)
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::Select(SelectOp::Update { point }) => Some(point),
+                _ => None,
+            })
+            .collect();
+        assert!(!updates.is_empty(), "{:?}", pointer_calls(&right));
+        assert!(updates.iter().all(|p| p.col == 0), "{updates:?}");
+        assert_eq!(pointer_calls(&left), []);
+        assert_eq!(h.app.panes.focused_id(left.tab), Some(right.pane));
+    }
+
+    /// 拖分隔线：指针在线上时是左右箭头，拖过去两边的 pane 跟着改尺寸，焦点不变。双击等分。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn dragging_and_double_clicking_the_divider() {
+        let (mut h, left, right) = split_window();
+        let layout = h.app.active_layout();
+        let divider = layout.dividers[0];
+        let before = layout.rect_of(left.pane).unwrap().w;
+        let at = center(divider.rect);
+        drain(&mut h.app, |_| {});
+        h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
+        let mut cursors = Vec::new();
+        drain(&mut h.app, |effect| {
+            if let Effect::Window(WIN, WindowEffect::SetCursor(shape)) = effect {
+                cursors.push(shape);
+            }
+        });
+        assert_eq!(cursors, [CursorShape::ColResize]);
+        // 拖的这一下和后面的双击分开算
+        h.app.set_double_click_interval(Duration::ZERO);
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+        h.app
+            .pointer_moved(WIN, (f64::from(at.0 + 100.0), f64::from(at.1)));
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+        let layout = h.app.active_layout();
+        let after = layout.rect_of(left.pane).unwrap().w;
+        assert!((after - before - 100.0).abs() <= 1.0, "{before} -> {after}");
+        assert_eq!(h.app.panes.focused_id(left.tab), Some(right.pane));
+        h.app.render();
+        let cols = |fake: &FakeTab| {
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    crate::fake_core::Call::Resize(size) => Some(size.cols),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(
+            cols(&left) > cols(&right),
+            "{} {}",
+            cols(&left),
+            cols(&right)
+        );
+        assert_eq!(pointer_calls(&left), []);
+        assert_eq!(pointer_calls(&right), []);
+
+        h.app.set_double_click_interval(Duration::from_secs(60));
+        let at = center(layout.dividers[0].rect);
+        click_at(&mut h.app, at);
+        click_at(&mut h.app, at);
+        let layout = h.app.active_layout();
+        let (l, r) = (
+            layout.rect_of(left.pane).unwrap().w,
+            layout.rect_of(right.pane).unwrap().w,
+        );
+        assert!((l - r).abs() <= 1.0, "{l} {r}");
+    }
+
+    /// 滚轮给指针下的 pane，不一定是焦点 pane。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_wheel_goes_to_the_pane_under_the_pointer() {
+        use crate::fake_core::Call;
+        let (mut h, left, right) = split_window();
+        for fake in [&left, &right] {
+            fake.modes.lock().unwrap().mouse = kelp_core::MouseTracking::Click;
+        }
+        let at = center(h.app.active_layout().rect_of(left.pane).unwrap());
+        h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
+        h.app
+            .scroll_wheel(WIN, crate::mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 });
+        assert!(
+            matches!(pointer_calls(&left)[..], [Call::Mouse(_)]),
+            "{:?}",
+            pointer_calls(&left)
+        );
+        assert_eq!(pointer_calls(&right), []);
+        assert_eq!(h.app.panes.focused_id(left.tab), Some(right.pane));
+    }
+
+    /// 没按键时的移动只报给指针下的焦点 pane：指针移到别的 pane 上，焦点 pane 不会收到贴在
+    /// 边上的格子。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn motion_reports_stay_with_the_pane_under_the_pointer() {
+        let (mut h, left, right) = split_window();
+        right.modes.lock().unwrap().mouse = kelp_core::MouseTracking::Motion;
+        let layout = h.app.active_layout();
+        let (l, r) = (
+            layout.rect_of(left.pane).unwrap(),
+            layout.rect_of(right.pane).unwrap(),
+        );
+        let at = center(r);
+        h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
+        let reported = pointer_calls(&right).len();
+        assert_eq!(reported, 1, "{:?}", pointer_calls(&right));
+        let at = center(l);
+        h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
+        assert_eq!(pointer_calls(&right).len(), reported);
+        assert_eq!(pointer_calls(&left), []);
     }
 
     /// 侧栏开关点了就换位置：双击时第二下落在拖动区上，不能当成双击标题栏（发 TitlebarPress，
