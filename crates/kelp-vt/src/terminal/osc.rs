@@ -172,7 +172,7 @@ impl State {
         }
     }
 
-    /// 只保留两个屏幕的页、光标和保存的光标里出现过的超链接 id。
+    /// 只保留两个屏幕的页和光标里出现过的超链接 id（保存的光标不带链接，见 save_cursor）。
     fn retain_used_links(&mut self) {
         let mut used = crate::storage::FxHashMap::<u32, ()>::default();
         for screen in [&self.primary, &self.alt] {
@@ -180,7 +180,6 @@ impl State {
                 .pages
                 .for_each_page(|p| used.extend(p.link_ids().map(|id| (id, ()))));
             used.extend(screen.cursor.link.map(|id| (id, ())));
-            used.extend(screen.saved.and_then(|s| s.cursor.link).map(|id| (id, ())));
         }
         let cells = self.link_cells();
         self.links.retain(|id| used.contains_key(&id), cells);
@@ -199,24 +198,20 @@ impl State {
         };
         self.semantic_seen = true;
         match kind {
-            b'A' => {
-                // 先 fresh-line：光标不在第 0 列就回车换行，提示符从新的一行开始（规范原文 "First do
-                // a fresh-line"，libghostty 的 semanticPromptFreshLine）。pending wrap 时光标在最后
-                // 一列，也换行，而且是硬换行，上一行不标软换行。
-                if self.screen().cursor.x != 0 {
-                    self.carriage_return();
-                    self.index();
-                }
-                let screen = self.screen_mut();
-                let y = screen.cursor.y;
-                screen.cursor.set_semantic(Semantic::Prompt);
-                screen.row_mut(y).row.flags.insert(RowFlags::PROMPT);
+            // 133;N 是"可能先结束上一条命令的 A"；kelp 不跟踪嵌套的命令，和 libghostty 一样当成 A。
+            b'A' | b'N' => {
+                self.semantic_fresh_line();
+                self.semantic_prompt_start(params);
                 self.events.push(TermEvent::PromptStart);
                 // 回到提示符说明前一个程序已经结束（OSC 7501 规范的生命周期规则）。
                 for change in self.status.end_of_program() {
                     self.events.push(TermEvent::ProgramStatus(change));
                 }
             }
+            b'L' => self.semantic_fresh_line(),
+            // 显式的提示符开始，可以跟在 A 后面，也可以单独出现（比如续行提示符 P;k=s）。不发
+            // PromptStart：它不表示上一个程序结束了。
+            b'P' => self.semantic_prompt_start(params),
             b'B' => self.screen_mut().cursor.set_semantic(Semantic::Input),
             // 输入区，到行尾就结束：不发 133;C 的 shell 用它，回车换行后光标回到输出区（libghostty 的
             // end_prompt_start_input_terminate_eol）。不认的话，命令运行时 ⌘K 会当成在提示符上，宿主往
@@ -249,6 +244,36 @@ impl State {
             }
             _ => {}
         }
+    }
+
+    /// 133;L，A 和 N 也先做一次：光标不在第 0 列就回车换行，提示符从新的一行开始（规范原文 "First
+    /// do a fresh-line"，libghostty 的 semanticPromptFreshLine）。pending wrap 时光标在最后一列，也
+    /// 换行，而且是硬换行，上一行不标软换行。
+    fn semantic_fresh_line(&mut self) {
+        if self.screen().cursor.x != 0 {
+            self.carriage_return();
+            self.index();
+        }
+    }
+
+    /// 光标进入提示符，光标行按 `k=` 标成提示符（i、r 和缺省）或续行（c、s），和 libghostty 的
+    /// cursorSetSemanticContent 一样。续行不算提示符的开头，跳转提示符时不停在那里。
+    fn semantic_prompt_start(&mut self, params: &[&[u8]]) {
+        let kind = params
+            .get(2..)
+            .unwrap_or_default()
+            .iter()
+            .find_map(|p| p.strip_prefix(b"k="));
+        let mark = match kind {
+            Some(b"c" | b"s") => RowFlags::PROMPT_CONT,
+            _ => RowFlags::PROMPT,
+        };
+        let screen = self.screen_mut();
+        let y = screen.cursor.y;
+        screen.cursor.set_semantic(Semantic::Prompt);
+        let flags = &mut screen.row_mut(y).row.flags;
+        flags.remove(RowFlags::PROMPT_ROWS);
+        flags.insert(mark);
     }
 
     // ---------------------------------------------------------------- OSC 52

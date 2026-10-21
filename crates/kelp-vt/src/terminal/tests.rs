@@ -340,6 +340,27 @@ fn semantic_prompts() {
     assert!(!snap.rows[1].flags.contains(kelp_core::RowFlags::PROMPT));
 }
 
+/// 133;N 和 A 一样发 PromptStart；P 和 L 不发。续行提示符（P;k=s、A;k=s）的行不是 PROMPT，跳转提示符
+/// 不停在那里。
+#[test]
+fn semantic_prompt_variants() {
+    let mut t = term();
+    assert_eq!(
+        events(&mut t, b"\x1b]133;N\x07$ "),
+        [TermEvent::PromptStart]
+    );
+    assert_eq!(
+        events(&mut t, b"\r\n\x1b]133;P;k=s\x07> \x1b]133;L\x07"),
+        []
+    );
+    t.advance(b"\x1b]133;A;k=c\x07> ", Instant::now());
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    let prompt = |y: usize| snap.rows[y].flags.contains(kelp_core::RowFlags::PROMPT);
+    assert!(prompt(0));
+    assert!(!prompt(1) && !prompt(2));
+}
+
 #[test]
 fn hyperlinks() {
     use kelp_core::{TerminalCore, ViewPoint};
@@ -368,6 +389,27 @@ fn hyperlinks() {
     // 覆盖写之后链接消失。
     t.advance(b"\r\x1b[2Cxx", Instant::now());
     assert!(t.hit_test(ViewPoint { row: 0, col: 2 }).hyperlink.is_none());
+}
+
+/// DECRC 不恢复超链接，保持当前的（和 libghostty 一致：它的 SavedCursor 里没有链接）。
+#[test]
+fn restoring_the_cursor_keeps_the_current_hyperlink() {
+    use kelp_core::{TerminalCore, ViewPoint};
+    let linked = |t: &mut Terminal, col| t.hit_test(ViewPoint { row: 0, col }).hyperlink.is_some();
+    let mut t = term();
+    // 链接里 DECSC，关掉链接再 DECRC：后面写的字不带链接。
+    t.advance(
+        b"\x1b]8;;https://a\x1b\\a\x1b7\x1b]8;;\x1b\\\x1b8b",
+        Instant::now(),
+    );
+    assert!(linked(&mut t, 0));
+    assert!(!linked(&mut t, 1));
+    // 链接外 DECSC，打开链接再 DECRC：后面写的字带链接。
+    t.advance(
+        b"\r\n\x1b[2J\x1b[H\x1b7\x1b]8;;https://b\x1b\\\x1b8c",
+        Instant::now(),
+    );
+    assert!(linked(&mut t, 0));
 }
 
 #[test]
