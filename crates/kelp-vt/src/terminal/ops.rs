@@ -153,6 +153,8 @@ impl State {
                 next = chars.next();
                 continue;
             }
+            // 下面会写字，可能盖掉缓存记的那一格（例如 Latin-1 盖掉最后一列），格子位置还对得上，
+            // 内容已经变了。
             tail = None;
             let w = if first as u32 <= 0xff {
                 1
@@ -335,6 +337,8 @@ impl State {
             left += 1;
         }
         let px = x - left;
+        // 连续两次接上码点也可能不是同一格：DECAWM 关时 cluster 变宽后光标停在最后一列，最后一列
+        // 原来有字，前一格就换成了那一格。
         let cached = tail.take().filter(|t| (t.row, t.col) == (y, px));
         let Some(base) = r.cells[px].codepoint() else {
             return false;

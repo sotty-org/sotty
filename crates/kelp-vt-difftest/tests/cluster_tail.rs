@@ -6,8 +6,9 @@
 //! - 接上以后 cluster 变宽、变窄、折到下一行（VS16、VS15、非零宽码点，行尾放不下）；
 //! - 码点被丢掉、格子没变（没有 emoji 变体的字符后面的 VS，DECAWM 关时行尾放不下的变宽）；
 //! - 码点数到上限后不再存（`MAX_GRAPHEME_CODEPOINTS`，长组合符串）；
-//! - DECAWM 关时，ASCII 段写完停在最后一列、而最后一列原来有 Prepend 或 Linker（`print_unicode`
-//!   的 `after_ascii` 提示不成立的位置）；
+//! - DECAWM 关时，ASCII 段写完或 cluster 变宽后光标停在最后一列、而最后一列原来有 Prepend 或
+//!   Linker：前一格换成了另一格（`print_unicode` 的 `after_ascii` 提示和缓存记的格子都对不上），
+//!   最后一列也可能被 Latin-1 盖掉；
 //! - cluster 中间夹着 Latin-1 字符、光标移动、换行、模式切换、插入模式和 2027 开关。
 
 use kelp_vt_difftest::kelp::Kelp;
@@ -54,6 +55,19 @@ const PIECES: &[&str] = &[
     "\x1b[?2027h",
 ];
 
+/// 接在最后一列附近的片段后面：容易接上前一格、让 cluster 变宽或被丢掉的码点，以及 Latin-1。
+const JOINERS: &[&str] = &[
+    "\u{93f}",   // ि SpacingMark
+    "\u{2764}",  // ❤
+    "\u{2733}",  // ✳
+    "\u{fe0f}",  // VS16
+    "\u{915}",   // क
+    "\u{e9}",    // é
+    "\u{1f44d}", // 👍
+    "\u{301}",
+    "中",
+];
+
 /// xorshift64*，种子固定。
 struct Rng(u64);
 
@@ -79,11 +93,16 @@ fn whole_feed_matches_per_char_feed() {
         let mut s = String::from("\x1b[?2027h");
         for _ in 0..1 + rng.below(40) {
             if rng.below(20) == 0 {
-                // 最后一列写 Prepend 或 Linker，回到倒数第二列写一个 ASCII 字符：DECAWM 关时光标停在
-                // 最后一列，下一个码点的前一格是最后一列原来的字，不是这个 ASCII 字符。
+                // 最后一列写 Prepend 或 Linker，回到倒数第二、三列写一个 ASCII 字符，再接几个容易接上
+                // 或变宽的码点。DECAWM 关时光标会停到最后一列，下一个码点的前一格是最后一列原来的字，
+                // 不是刚写或刚接上的那一格，缓存记的格子对不上；最后一列也可能被 Latin-1 盖掉。
                 let mark = ["\u{600}", "\u{1cf5}"][rng.below(2)];
-                let ascii = ["a", " "][rng.below(2)];
-                s.push_str(&format!("\x1b[{cols}G{mark}\x1b[{}G{ascii}", cols - 1));
+                let ascii = ["a", " ", "~"][rng.below(3)];
+                let back = 1 + rng.below(2) as u16;
+                s.push_str(&format!("\x1b[{cols}G{mark}\x1b[{}G{ascii}", cols - back));
+                for _ in 0..1 + rng.below(4) {
+                    s.push_str(JOINERS[rng.below(JOINERS.len())]);
+                }
             } else {
                 s.push_str(PIECES[rng.below(PIECES.len())]);
             }
