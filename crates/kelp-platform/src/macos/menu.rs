@@ -14,20 +14,22 @@
 //! （方向键、PageUp）实测 AppKit 会比 Shift，但这里不依赖这一点。所以主菜单是 `KelpMainMenu`，
 //! 匹配前把只差 Shift 的项暂时藏起来（见 [`shift_only_mismatch`]）。
 //!
-//! 正在输入框里打字时（比如 Rename Tab 的 sheet），Cmd+C/V/X/A 要作用在输入框上，不能变成
+//! 正在输入框里打字时（比如就地改名），Cmd+C/V/X/A 要作用在输入框上，不能变成
 //! 终端的复制粘贴：这时这几个快捷键改发标准的 `copy:` 等给 first responder（见
-//! [`text_editing_action`]）。
+//! [`text_editing_action`]）。Undo、Redo（[`MenuItemSpec::TextEdit`]）只给输入框用：没在编辑
+//! 文字时变灰，`KelpMainMenu` 匹配前把它们的 key equivalent 也藏起来，Cmd+Z 照常落到终端。
 
 use objc2::ClassType;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSText,
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSResponder,
+    NSText,
 };
 use objc2_foundation::{NSObjectProtocol, NSString};
 
-use crate::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole};
+use crate::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, TextAction};
 
 pub(super) struct TargetIvars {
     on_command: Box<dyn Fn(CommandId, bool)>,
@@ -60,12 +62,29 @@ define_class!(
             (self.ivars().on_command)(sender.tag() as CommandId, current_key_is_repeat(self.mtm()));
         }
 
+        /// Undo、Redo：发给正在编辑文字的输入框。
+        #[unsafe(method(performTextEdit:))]
+        fn perform_text_edit(&self, sender: &NSMenuItem) {
+            if let Some(responder) = editing_responder(self.mtm(), None) {
+                // undo:、redo: 不是输入框（NSTextView）实现的，是响应链上面的窗口经 undo manager
+                // 实现的（实测直接发给输入框会抛 unrecognized selector），所以从输入框开始沿响应链找。
+                // SAFETY: 两个都是标准的 action 方法，参数是发起的菜单项。
+                unsafe {
+                    responder.tryToPerform_with(text_action_selector(sender.tag()), Some(sender))
+                };
+            }
+        }
+
         /// AppKit 打开菜单、匹配 key equivalent 之前都会问；只问 target 是自己的那些项。
         /// 标题随状态变的项在这里换标题，菜单打开时显示的总是当前的。
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             // 宏把方法体的值转成 BOOL，提前 return 的 bool 转不了，所以写成一个表达式。
-            text_editing_action(self.mtm(), item).is_some() || {
+            if item.action() == Some(sel!(performTextEdit:)) {
+                text_edit_enabled(self.mtm(), item.tag())
+            } else if text_editing_action(self.mtm(), item).is_some() {
+                true
+            } else {
                 let id = item.tag() as CommandId;
                 if let Some(title) = (self.ivars().title)(id)
                     && item.title().to_string() != title
@@ -87,18 +106,17 @@ define_class!(
     struct MainMenu;
 
     impl MainMenu {
-        /// NSApp 把带 Command 的按键交给主菜单时调用。只差 Shift 的项先去掉 key equivalent，
-        /// super 匹配完再装回去，所以它们既不会触发，也不会抢在严格匹配的项前面。
+        /// NSApp 把带 Command 的按键交给主菜单时调用。只差 Shift 的项，以及没在编辑文字时的
+        /// Undo、Redo，先去掉 key equivalent，super 匹配完再装回去：它们既不会触发，也不会
+        /// 抢在严格匹配的项前面，变灰的 Undo 也不会吃掉 Cmd+Z。
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-            let hidden = hide_shift_only_mismatches(self, event);
+            let hidden = hide_key_equivalents(self, event);
             // SAFETY: 调 NSMenu 自己的实现，参数原样传过去。
             let handled: bool = unsafe { msg_send![super(self), performKeyEquivalent: event] };
-            // 藏起来的项的 key 都等于事件的字符；修饰键没动过。
-            if let Some(key) = event.charactersIgnoringModifiers() {
-                for item in &hidden {
-                    item.setKeyEquivalent(&key);
-                }
+            // 修饰键没动过，只装回 key。
+            for (item, key) in &hidden {
+                item.setKeyEquivalent(key);
             }
             handled
         }
@@ -112,9 +130,13 @@ impl MainMenu {
     }
 }
 
-/// 把各个菜单里和 `event` 只差 Shift 的项的 key equivalent 清掉，返回这些项。子菜单里的子菜单
-/// （Services）不是 Kelp 建的，不动。
-fn hide_shift_only_mismatches(menubar: &NSMenu, event: &NSEvent) -> Vec<Retained<NSMenuItem>> {
+/// 把各个菜单里这次不该匹配的项的 key equivalent 清掉，返回这些项和原来的 key：和 `event`
+/// 只差 Shift 的项；没在编辑文字时的 Undo、Redo。子菜单里的子菜单（Services）不是 Kelp 建的，
+/// 不动。
+fn hide_key_equivalents(
+    menubar: &NSMenu,
+    event: &NSEvent,
+) -> Vec<(Retained<NSMenuItem>, Retained<NSString>)> {
     let mut hidden = Vec::new();
     // 菜单里装的项都带 Command（见 `entry_item`），不带 Command 的按键（平时打字）不用看。
     let flags = event.modifierFlags();
@@ -125,18 +147,27 @@ fn hide_shift_only_mismatches(menubar: &NSMenu, event: &NSEvent) -> Vec<Retained
         return hidden;
     };
     let key = key.to_string();
+    let mtm = MainThreadMarker::from(menubar);
+    let mut editing = None;
     for menu in menubar.itemArray().iter().filter_map(|top| top.submenu()) {
         for item in menu.itemArray().iter() {
-            if !item.hasSubmenu()
-                && shift_only_mismatch(
-                    &item.keyEquivalent().to_string(),
+            let item_key = item.keyEquivalent();
+            if item.hasSubmenu() || item_key.length() == 0 {
+                continue;
+            }
+            let hide = if item.action() == Some(sel!(performTextEdit:)) {
+                !*editing.get_or_insert_with(|| editing_responder(mtm, Some(event)).is_some())
+            } else {
+                shift_only_mismatch(
+                    &item_key.to_string(),
                     item.keyEquivalentModifierMask(),
                     &key,
                     flags,
                 )
-            {
+            };
+            if hide {
                 item.setKeyEquivalent(&NSString::from_str(""));
-                hidden.push(item);
+                hidden.push((item, item_key));
             }
         }
     }
@@ -253,17 +284,61 @@ impl MenuBar {
     }
 }
 
-/// key 窗口里正在编辑文字（first responder 是 field editor 之类的 NSText）时，菜单项的快捷键
-/// 如果是标准的编辑快捷键，返回该发给输入框的方法；否则 None，照常走 app 的命令。
+/// 正在编辑文字时（first responder 是 field editor 之类的 NSText），菜单项的快捷键如果是标准的
+/// 编辑快捷键，返回该发给输入框的方法；否则 None，照常走 app 的命令。
 fn text_editing_action(mtm: MainThreadMarker, item: &NSMenuItem) -> Option<Sel> {
     let action = standard_edit_action(
         &item.keyEquivalent().to_string(),
         item.keyEquivalentModifierMask(),
     )?;
-    let responder = NSApplication::sharedApplication(mtm)
-        .keyWindow()?
-        .firstResponder()?;
-    responder.isKindOfClass(NSText::class()).then_some(action)
+    editing_responder(mtm, None).map(|_| action)
+}
+
+/// 正在编辑文字的输入框（first responder 是 NSText 时）。窗口取按键所在的窗口：`event`，没有就
+/// 取 NSApp 正在派发的事件，再没有（用鼠标打开菜单时）就取 key 窗口。真实按键所在的就是 key
+/// 窗口；按事件取，进程内测试用不显示的窗口也能走到。
+fn editing_responder(
+    mtm: MainThreadMarker,
+    event: Option<&NSEvent>,
+) -> Option<Retained<NSResponder>> {
+    let app = NSApplication::sharedApplication(mtm);
+    let window = event
+        .and_then(|e| e.window(mtm))
+        .or_else(|| app.currentEvent().and_then(|e| e.window(mtm)))
+        .or_else(|| app.keyWindow())?;
+    let responder = window.firstResponder()?;
+    responder
+        .isKindOfClass(NSText::class())
+        .then_some(responder)
+}
+
+/// Undo、Redo 项现在能不能用：正在编辑文字，并且有可撤销（可重做）的操作。
+fn text_edit_enabled(mtm: MainThreadMarker, tag: isize) -> bool {
+    editing_responder(mtm, None)
+        .and_then(|responder| responder.undoManager())
+        .is_some_and(|undo| {
+            if text_action_selector(tag) == sel!(redo:) {
+                undo.canRedo()
+            } else {
+                undo.canUndo()
+            }
+        })
+}
+
+/// TextEdit 项的 tag 存的是 [`TextAction`]。
+fn text_action_tag(action: TextAction) -> isize {
+    match action {
+        TextAction::Undo => 0,
+        TextAction::Redo => 1,
+    }
+}
+
+fn text_action_selector(tag: isize) -> Sel {
+    if tag == text_action_tag(TextAction::Redo) {
+        sel!(redo:)
+    } else {
+        sel!(undo:)
+    }
 }
 
 /// Cmd+C/V/X/A 对应的标准编辑方法。只认只按了 Cmd 的。
@@ -370,6 +445,21 @@ pub(super) fn entry_item(
             let ns_item = item(mtm, title, Some(sel!(performKelpCommand:)), key, mask);
             ns_item.setTag(*id as isize);
             // SAFETY: target 由 MenuBar 持有，活得比菜单项的使用期长。
+            unsafe { ns_item.setTarget(Some(target)) };
+            ns_item
+        }
+        MenuItemSpec::TextEdit {
+            title,
+            action,
+            shortcut,
+        } => {
+            let (key, mask) = match shortcut {
+                Some(k) if k.command => (k.key.as_str(), modifier_mask(k)),
+                _ => ("", empty()),
+            };
+            let ns_item = item(mtm, title, Some(sel!(performTextEdit:)), key, mask);
+            ns_item.setTag(text_action_tag(*action));
+            // SAFETY: 同上。
             unsafe { ns_item.setTarget(Some(target)) };
             ns_item
         }

@@ -13,7 +13,7 @@ pub use clipboard::{
     clipboard_read_text, clipboard_snapshot,
 };
 pub use kelp_appcore::spec::{
-    CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec,
+    CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec, TextAction,
 };
 pub use window::{DoubleClickAction, Rect, TitlebarMetrics, parse_double_click_action};
 

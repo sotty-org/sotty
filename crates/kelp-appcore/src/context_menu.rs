@@ -181,7 +181,9 @@ mod tests {
         items
             .iter()
             .map(|i| match i {
-                MenuItemSpec::Command { title, .. } => title.as_str(),
+                MenuItemSpec::Command { title, .. } | MenuItemSpec::TextEdit { title, .. } => {
+                    title.as_str()
+                }
                 MenuItemSpec::Separator => "-",
             })
             .collect()
@@ -272,7 +274,9 @@ mod tests {
     #[test]
     fn only_items_that_match_the_menu_bar_show_its_shortcut() {
         let shortcut = |items: Vec<MenuItemSpec>, at: usize| match &items[at] {
-            MenuItemSpec::Command { shortcut, .. } => shortcut.as_ref().map(|k| k.key.clone()),
+            MenuItemSpec::Command { shortcut, .. } | MenuItemSpec::TextEdit { shortcut, .. } => {
+                shortcut.as_ref().map(|k| k.key.clone())
+            }
             MenuItemSpec::Separator => panic!("separator"),
         };
         assert_eq!(

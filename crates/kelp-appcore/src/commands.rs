@@ -793,7 +793,7 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 MenuItemSpec::Command { id, .. } => action(*id),
-                MenuItemSpec::Separator => None,
+                MenuItemSpec::Separator | MenuItemSpec::TextEdit { .. } => None,
             })
             .collect();
         assert_eq!(&edit[..3], [Action::Copy, Action::Paste, Action::SelectAll]);
@@ -820,7 +820,7 @@ mod tests {
             .iter()
             .map(|item| match item {
                 MenuItemSpec::Command { id, .. } => action(*id),
-                MenuItemSpec::Separator => None,
+                MenuItemSpec::Separator | MenuItemSpec::TextEdit { .. } => None,
             })
             .collect();
         assert_eq!(
@@ -1272,7 +1272,7 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 MenuItemSpec::Command { id, shortcut, .. } => Some((action(*id), shortcut)),
-                MenuItemSpec::Separator => None,
+                MenuItemSpec::Separator | MenuItemSpec::TextEdit { .. } => None,
             })
             .collect();
         let at = actions

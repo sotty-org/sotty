@@ -21,15 +21,20 @@ mod macos {
     use std::ptr::NonNull;
     use std::rc::Rc;
 
-    use kelp_platform::{InlineEdit, InlineField, InlineFieldFont, Rect, inline_text_field};
+    use kelp_platform::{
+        InlineEdit, InlineField, InlineFieldFont, KeyEquivalent, MenuBar, MenuBarSpec,
+        MenuItemSpec, MenuRole, MenuSpec, Rect, TextAction, inline_text_field,
+    };
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, MainThreadOnly, define_class};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
+        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
         NSEventModifierFlags, NSEventType, NSResponder, NSTextField, NSView, NSWindow,
         NSWindowStyleMask,
     };
-    use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
+    use objc2_foundation::{
+        NSDate, NSDefaultRunLoopMode, NSPoint, NSRange, NSRect, NSSize, NSString,
+    };
 
     define_class!(
         /// 和 winit 的视图一样接受第一响应者。
@@ -127,11 +132,16 @@ mod macos {
             self.window.firstResponder().as_deref() == Some(view)
         }
 
-        fn key(&self, chars: &str, key_code: u16) {
-            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        fn key_event(
+            &self,
+            chars: &str,
+            flags: NSEventModifierFlags,
+            key_code: u16,
+        ) -> Retained<NSEvent> {
+            NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
                 NSEventType::KeyDown,
                 NSPoint::new(0.0, 0.0),
-                NSEventModifierFlags::empty(),
+                flags,
                 0.0,
                 self.window.windowNumber(),
                 None,
@@ -140,8 +150,35 @@ mod macos {
                 false,
                 key_code,
             )
-            .expect("key event");
-            self.window.sendEvent(&event);
+            .expect("key event")
+        }
+
+        fn key(&self, chars: &str, key_code: u16) {
+            self.window
+                .sendEvent(&self.key_event(chars, NSEventModifierFlags::empty(), key_code));
+        }
+
+        /// 带 Command 的按键交给主菜单，返回菜单吃没吃掉。事件先经 NSApp 的队列取出来，这样它
+        /// 就是 currentEvent，和真实派发时一样。
+        fn menu_key(&self, chars: &str, flags: NSEventModifierFlags, key_code: u16) -> bool {
+            let app = NSApplication::sharedApplication(MainThreadMarker::from(&*self.window));
+            app.postEvent_atStart(&self.key_event(chars, flags, key_code), true);
+            let event = app
+                .nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::Any,
+                    Some(&NSDate::distantPast()),
+                    unsafe { NSDefaultRunLoopMode },
+                    true,
+                )
+                .expect("posted event comes back");
+            app.mainMenu()
+                .expect("menu installed")
+                .performKeyEquivalent(&event)
+        }
+
+        fn editor_text(&self) -> Option<String> {
+            let editor = self.field()?.currentEditor()?;
+            Some(editor.string().to_string())
         }
 
         fn take(&self) -> Vec<InlineEdit> {
@@ -170,6 +207,7 @@ mod macos {
     const ESCAPE: u16 = 53;
     const DELETE: u16 = 51;
     const X: u16 = 7;
+    const Z: u16 = 6;
 
     fn starts_with_everything_selected(mtm: MainThreadMarker) {
         let f = Fixture::new(mtm, false);
@@ -309,6 +347,76 @@ mod macos {
         }
     }
 
+    /// Edit 菜单的 Undo、Redo 只对输入框起作用：编辑时 Cmd+Z 撤销、Shift+Cmd+Z 重做；没在编辑
+    /// 时变灰，Cmd+Z 也不被菜单吃掉，落到终端。
+    fn undo_and_redo_through_the_menu(mtm: MainThreadMarker) {
+        let f = Fixture::new(mtm, false);
+        let text_edit = |title: &str, action, key: &str, shift| MenuItemSpec::TextEdit {
+            title: title.into(),
+            action,
+            shortcut: Some(KeyEquivalent {
+                key: key.into(),
+                command: true,
+                shift,
+                option: false,
+                control: false,
+            }),
+        };
+        let spec = MenuBarSpec {
+            app_name: "Kelp".into(),
+            quit: (0, None),
+            app_items: Vec::new(),
+            menus: vec![MenuSpec {
+                title: "Edit".into(),
+                role: MenuRole::Normal,
+                items: vec![
+                    text_edit("Undo", TextAction::Undo, "z", false),
+                    text_edit("Redo", TextAction::Redo, "Z", true),
+                ],
+            }],
+        };
+        let _menu = MenuBar::install(&spec, |_, _| {}, |_| true, |_| None).expect("install");
+        let cmd = NSEventModifierFlags::Command;
+        let enabled = |title: &str| {
+            let edit = NSApplication::sharedApplication(mtm)
+                .mainMenu()
+                .expect("menu installed")
+                .itemArray()
+                .iter()
+                .filter_map(|item| item.submenu())
+                .find(|menu| menu.title().to_string() == "Edit")
+                .expect("Edit menu");
+            edit.update();
+            edit.itemWithTitle(&NSString::from_str(title))
+                .expect("item")
+                .isEnabled()
+        };
+
+        assert!(
+            !f.menu_key("z", cmd, Z),
+            "Cmd+Z went to the menu while not editing"
+        );
+        assert!(!enabled("Undo"));
+
+        let edit = f.start("zsh");
+        f.key("x", X);
+        assert_eq!(f.editor_text().as_deref(), Some("x"));
+        assert!(enabled("Undo"));
+        assert!(f.menu_key("z", cmd, Z));
+        assert_eq!(f.editor_text().as_deref(), Some("zsh"));
+        assert!(enabled("Redo"));
+        assert!(f.menu_key("Z", cmd | NSEventModifierFlags::Shift, Z));
+        assert_eq!(f.editor_text().as_deref(), Some("x"));
+
+        edit.commit();
+        assert_eq!(f.take(), [InlineEdit::Commit("x".into())]);
+        assert!(
+            !f.menu_key("z", cmd, Z),
+            "Cmd+Z went to the menu after editing"
+        );
+        assert!(!f.window.isVisible());
+    }
+
     type Case = (&'static str, fn(MainThreadMarker));
 
     pub fn run() {
@@ -340,6 +448,10 @@ mod macos {
                 a_view_without_a_window_cancels_at_once,
             ),
             ("text_lines_up_with_the_title", text_lines_up_with_the_title),
+            (
+                "undo_and_redo_through_the_menu",
+                undo_and_redo_through_the_menu,
+            ),
         ];
         for (name, case) in cases {
             case(mtm);
