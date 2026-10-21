@@ -151,6 +151,28 @@ impl Running {
     }
 }
 
+/// exec 失败（程序不存在）要报给调用方，不能当成功。std 用一个 CLOEXEC 管道把 exec 的错误报回
+/// 父进程，pre_exec 只给继承来的 fd 设 CLOEXEC、不 close 它们，这个管道才留得住
+/// （`pty/unix.rs` 的 `inherited_fd_end` 一带）。
+#[test]
+fn a_shell_that_cannot_start_is_an_error() {
+    let options = Options {
+        shell: Some(Shell::new(
+            "/nonexistent/kelp-test-shell".into(),
+            Vec::new(),
+        )),
+        ..Default::default()
+    };
+    match pty::new(&options, SIZE) {
+        Ok(pty) => {
+            let pid = pty.child().id();
+            io::drop_in_background(pty);
+            panic!("spawning a missing program succeeded (pid {pid})");
+        }
+        Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}"),
+    }
+}
+
 #[test]
 fn reads_output_and_reports_exit_code() {
     let (status, output) = spawn_sh("printf hello; exit 3", &[]).wait_exit();

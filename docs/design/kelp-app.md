@@ -150,7 +150,8 @@ impl PtyHandle { fn foreground_pgid(&self) -> Option<i32>; fn child_pid(&self) -
   - 字体是 mmap，不占 fd。
 - 【事实】真正的 .app 里（AppKit、窗口）还会不会多出别的 fd，没有在真窗口里看过。修法不挑来源，3 以上的全部关掉。
 - 修法：`kelp-term/src/pty/unix.rs` 的 pre_exec 里，用 fcntl 给 3 及以上的 fd 设 FD_CLOEXEC，exec 时一起关掉。
-  - 不用 posix_spawn 的 `POSIX_SPAWN_CLOEXEC_DEFAULT`：拿控制终端要在子进程里 `ioctl(TIOCSCTTY)`，posix_spawn 做不到。
+  - 不用 posix_spawn 的 `POSIX_SPAWN_CLOEXEC_DEFAULT`：拿控制终端要在子进程里 `ioctl(TIOCSCTTY)`，posix_spawn 做不到。【实测】（macOS 27.0.1，C 小程序，子进程是程序自己，开 `POSIX_SPAWN_SETSID`）：不管是 dup2 继承的 slave，还是在 file action 里按路径重新打开 slave，子进程都没有控制终端，打不开 `/dev/tty`，`tcgetpgrp` 返回 -1。子进程换成 `/bin/sh`（bash 3.2）时 `ps` 能看到控制终端。【推断】是 bash 自己拿的，不是 posix_spawn 给的（没查 bash 源码），不能依赖。
+  - exec 失败要报给调用方（测试 `a_shell_that_cannot_start_is_an_error`：程序不存在时 `pty::new` 返回 NotFound）。把 CLOEXEC 改成直接 close 的话，这个测试会失败，spawn 显得成功了。
   - 只设 CLOEXEC，不 close：std 用一个 CLOEXEC 管道把 exec 的错误报回父进程，关了它，exec 失败会被当成成功。
   - 扫的范围：父进程 spawn 前读一次 `/dev/fd` 取最大号，子进程扫到最大号再往上 64 个。新 fd 总是取最小的空闲号，读完到 fork 之间别的线程新开的 fd 不超过 64 个，就都在范围里。读不了 `/dev/fd` 时扫到 `getdtablesize()`。
   - 不一直扫到 `getdtablesize()`：【事实】从调高过上限的 shell 启动时（`ulimit -n` 是 1048576），getdtablesize 是 92160，spawn 的中位数从约 1 ms 涨到 10.3 ms（debug 构建，50 次）；launchd 给 GUI app 的默认 soft 上限是 256。
