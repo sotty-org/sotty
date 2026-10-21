@@ -80,7 +80,7 @@
 - 菜单标题（title-style）【已做，3.4】：Split Right / Down / Left / Up；Close（⌘W）；Select Previous Pane / Select Next Pane；Select Pane on the Left / on the Right / Above / Below；Move Divider Left / Right / Up / Down；Equalize Panes；Zoom Pane。
 - ⌘W 的菜单项叫 "Close"，和 iTerm2、Ghostty 一样：它关的是 pane，只剩一个 pane 时才关 tab。"Close Tab" 留在 Shell 菜单里，不配快捷键，不管有几个 pane 都关整个 tab。设置窗口在前面时，⌘W 关设置窗口（`commands::elsewhere` 的 `CloseKeyWindow` 跟着 ⌘W 挪到了 Close 上）。
 - 菜单上的 key equivalent【实测，进程内合成 NSEvent 走 `NSMenu::performKeyEquivalent`，kelp-platform `tests/macos_menu.rs` 的做法，没提交】：
-  - ⌘⇧D 要写成大写 "D" 加 Shift，写 "d" 加 Shift 匹配不上（和 "<"、"{" 一样）；
+  - ⌘⇧D 要写成大写 "D" 加 Shift。写成 "d" 加 Shift 的话，按 ⌘⇧D 匹配不上（和 "<"、"{" 一样），按 ⌘D 反而会触发它（AppKit 不检查事件少了 Shift，kelp-e2 实测）；
   - ⌘⌥方向键、⌘⌃方向键、⌘⌃= 不会和 ⌘↑、⌘= 互相抢：Option、Control 是严格比的；
   - AppKit 不检查事件少了 Shift：带 Shift 的 "{" 项，不带 Shift 的 "{" 事件也触发。所以 ⌘⇧↩ 装到菜单上的话，⌘↩ 也会放大。现在 Zoom Pane 的菜单项不显示快捷键，⌘⇧↩ 走键盘路径（`commands::key_equivalent`）。【待定】要在菜单上显示它，得由 kelp-platform 在 `NSMenuDelegate` 的 `menuHasKeyEquivalent:forEvent:target:action:` 里严格比较 Shift。
 - 【待定】别的平台：命令表（`commands.rs`）在别的平台用 Ctrl+Shift，分屏的键要到做 Windows/Linux 时再定。

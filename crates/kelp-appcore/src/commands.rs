@@ -259,8 +259,10 @@ pub static COMMANDS: &[Command] = &[
             &[],
         ),
     )),
-    // 菜单上写大写的 "D"：AppKit 拿 charactersIgnoringModifiers（不忽略 Shift，是 "D"）去比，
-    // 写 "d" 加 Shift 匹配不上（合成 NSEvent 实测，和 "<"、"{" 一样）。键盘路径不分大小写。
+    // 菜单上写大写的 "D"。AppKit 拿 charactersIgnoringModifiers 去比，它不忽略 Shift，按 ⇧⌘D 时
+    // 是 "D"；比的时候也不检查事件少了 Shift。所以写成 "d" 加 Shift 的话（合成 NSEvent 实测）：
+    // 按 ⇧⌘D 匹配不上（和 "<"、"{" 一样），按 ⌘D 反而会触发它（kelp-e2 实测）。键盘路径不分
+    // 大小写。
     when(
         When::HasTab,
         cmd(
