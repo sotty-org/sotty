@@ -19,7 +19,7 @@ use toml_edit::{DocumentMut, Item, TableLike, Value};
 use crate::input::{self, ReadError};
 use crate::load::{self, Env};
 use crate::write::{self, Placed};
-use crate::{Import, Origin, Report};
+use crate::{Import, Origin, Report, commented};
 
 /// 备份文件名的序号最多试到这么多（同一秒里导入好几次）。
 const MAX_BACKUPS_PER_SECOND: u32 = 99;
@@ -321,10 +321,13 @@ fn read_config(path: &Path) -> Result<Option<Vec<u8>>, String> {
     })
 }
 
-/// 把导入的配置片段合并进用户的 `config.toml`，返回合并后的文档和改动。
+/// 把导入的配置片段合并进用户的 `config.toml`，返回合并后的文档和改动（按片段里的顺序）。
+///
+/// 先把值填进注释掉的位置（[`commented`]，Kelp 的模板就是全注释的），核对无误才用；剩下的
+/// 由 toml_edit 合并：已有的键改值，新键加在节末，新节加在文件末尾。
 fn merged(base: &[u8], imported: &str) -> Result<(DocumentMut, Vec<KeyChange>), String> {
     let text = std::str::from_utf8(base).map_err(|_| "config.toml is not UTF-8 text".to_owned())?;
-    let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+    let original: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
         let first = e.to_string();
         let first = first.lines().next().unwrap_or("").trim().to_owned();
         format!("config.toml has a syntax error ({first}); fix it before importing")
@@ -332,9 +335,137 @@ fn merged(base: &[u8], imported: &str) -> Result<(DocumentMut, Vec<KeyChange>), 
     let imported: DocumentMut = imported
         .parse()
         .map_err(|e| format!("internal error: the imported settings do not parse: {e}"))?;
+    let mut leaves = Vec::new();
+    collect_leaves(imported.as_table(), "", &mut leaves);
+
+    let shown_values: Vec<String> = leaves.iter().map(|(_, _, item)| shown(item)).collect();
+    let wanted: Vec<commented::Leaf> = leaves
+        .iter()
+        .zip(&shown_values)
+        .map(|((section, key, _), value)| commented::Leaf {
+            section,
+            key,
+            value,
+        })
+        .collect();
+    let (filled, placed) =
+        commented::fill(text, &wanted, |section, key| has(&original, section, key));
     let mut changes = Vec::new();
+    let mut doc = original;
+    if !placed.is_empty()
+        && let Some(checked) = checked_fill(text, &filled, placed.iter().map(|&i| &wanted[i]))
+    {
+        doc = checked;
+        for &i in &placed {
+            let (section, key, _) = &leaves[i];
+            changes.push(KeyChange {
+                key: dotted(section, key),
+                old: None,
+                new: shown_values[i].clone(),
+            });
+        }
+    }
     merge(doc.as_table_mut(), imported.as_table(), "", &mut changes);
+    after_trailing(&mut doc);
+    let order: Vec<String> = leaves.iter().map(|(s, k, _)| dotted(s, k)).collect();
+    changes.sort_by_key(|c| order.iter().position(|k| *k == c.key));
     Ok((doc, changes))
+}
+
+/// 片段里的每个值：（表名，键，值），按片段里的顺序。行内表算一个值。
+fn collect_leaves(table: &dyn TableLike, section: &str, out: &mut Vec<(String, String, Item)>) {
+    for (key, item) in table.iter() {
+        if item.is_table() {
+            let inner = item.as_table_like().expect("a table");
+            collect_leaves(inner, &dotted(section, key), out);
+        } else {
+            out.push((section.to_owned(), key.to_owned(), item.clone()));
+        }
+    }
+}
+
+fn dotted(section: &str, key: &str) -> String {
+    if section.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{section}.{key}")
+    }
+}
+
+/// 文档里有没有这个键（`key` 为 None 时：这个表）。
+fn has(doc: &DocumentMut, section: &str, key: Option<&str>) -> bool {
+    let mut table: &dyn TableLike = doc.as_table();
+    for part in section.split('.').filter(|p| !p.is_empty()) {
+        match table.get(part).and_then(Item::as_table_like) {
+            Some(inner) => table = inner,
+            None => return table.contains_key(part) && key.is_none(),
+        }
+    }
+    key.is_none_or(|key| table.contains_key(key))
+}
+
+/// 填好的文本要能解析，并且正好等于原文档加上这些值。按行判断表头可能被多行字符串、多行数组
+/// 骗到，这一步把那种情况挡掉。
+fn checked_fill<'a>(
+    original: &str,
+    filled: &str,
+    placed: impl Iterator<Item = &'a commented::Leaf<'a>>,
+) -> Option<DocumentMut> {
+    let doc: DocumentMut = filled.parse().ok()?;
+    let mut want: toml::Table = original.parse().ok()?;
+    for leaf in placed {
+        let mut table = &mut want;
+        for part in leaf.section.split('.').filter(|p| !p.is_empty()) {
+            table = table
+                .entry(part)
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()?;
+        }
+        let mut value: toml::Table = format!("v = {}", leaf.value).parse().ok()?;
+        table.insert(leaf.key.to_owned(), value.remove("v")?);
+    }
+    let got: toml::Table = filled.parse().ok()?;
+    (got == want).then_some(doc)
+}
+
+/// 文档末尾的注释（toml_edit 记在 trailing 里，总是印在最后）挪到第一个新表的前面，新表就排在
+/// 文件的最末尾。Kelp 的模板最后是一段关于 `[colors.*]` 的说明，新加的 `[colors.terminal]` 应该
+/// 在它后面；全注释的模板里，没解开的节也都在 trailing 里。
+fn after_trailing(doc: &mut DocumentMut) {
+    let trailing = doc.trailing().as_str().unwrap_or("").to_owned();
+    if trailing.trim().is_empty() {
+        return;
+    }
+    let mut path = Vec::new();
+    if !first_new_table(doc.as_table(), &mut path) {
+        return;
+    }
+    let mut table = doc.as_table_mut();
+    for key in &path {
+        table = table[key.as_str()].as_table_mut().expect("found above");
+    }
+    let mut prefix = trailing;
+    if !prefix.ends_with('\n') {
+        prefix.push('\n');
+    }
+    prefix.push('\n');
+    table.decor_mut().set_prefix(prefix);
+    doc.set_trailing("");
+}
+
+/// 按输出的顺序找第一个新加的、会印出表头的表（新加的表没有位置），路径记在 `path`。
+fn first_new_table(table: &toml_edit::Table, path: &mut Vec<String>) -> bool {
+    for (key, item) in table.iter() {
+        let Some(inner) = item.as_table() else {
+            continue;
+        };
+        path.push(key.to_owned());
+        if (inner.position().is_none() && !inner.is_implicit()) || first_new_table(inner, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
 }
 
 /// 把 `src` 的键并进 `dst`：两边都是表的递归进去，其余的按值替换。替换已有的值时保留它的
@@ -712,6 +843,145 @@ padding = 4 # tight
         assert_eq!(
             fs::read_to_string(kelp.join("config.toml")).unwrap(),
             "theme = \"Nord\"\n\n[font]\nfamily = \"Menlo\"\n"
+        );
+    }
+
+    /// Kelp 自己写的模板（kelp-app 的 `config::template()`，那边有测试保证这份拷贝是新的）。
+    const TEMPLATE: &str = include_str!("../tests/fixtures/settings/kelp-template.toml");
+
+    /// 模板形状的测试导入的 Ghostty 配置：根级、[font]、[text] 各有值，还有模板里没有的
+    /// [colors.terminal]。
+    const GHOSTTY_FOR_TEMPLATE: &str = "theme = Nord\nfont-family = Menlo\nfont-size = 15\n\
+        bold-is-bright = true\ncursor-color = #ff0000\n";
+
+    /// `from` 在 `text` 里正好出现一次，换成 `to`。
+    fn swap(text: &str, from: &str, to: &str) -> String {
+        assert_eq!(text.matches(from).count(), 1, "{from:?} in\n{text}");
+        text.replacen(from, to, 1)
+    }
+
+    /// 导入到模板形状的 `original`，返回改动和结果；结果再照模板的说明把剩下的注释全部解开，
+    /// 要能解析（不能重复定义）。
+    fn import_into(original: &str) -> (Vec<KeyChange>, String) {
+        let (_tmp, env, kelp) = home(GHOSTTY_FOR_TEMPLATE);
+        with_config(&kelp, original);
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let ConfigPlan::Merge { changes, .. } = p.config.clone() else {
+            panic!("{:?}", p.config);
+        };
+        apply(&p, &kelp, noon()).unwrap();
+        let text = fs::read_to_string(kelp.join("config.toml")).unwrap();
+        let uncommented: String = text
+            .lines()
+            .map(|l| match l.strip_prefix("# ") {
+                Some(rest)
+                    if (rest.starts_with('[') && rest.ends_with(']') && !rest.contains(' '))
+                        || rest
+                            .split_once(" = ")
+                            .is_some_and(|(k, _)| !k.contains(' ')) =>
+                {
+                    format!("{rest}\n")
+                }
+                _ => format!("{l}\n"),
+            })
+            .collect();
+        if let Err(e) = uncommented.parse::<toml::Table>() {
+            panic!("{e}\n{uncommented}");
+        }
+        (changes, text)
+    }
+
+    /// 模板最后关于 `[colors.*]` 的说明，以及导入后加在它后面的新节。
+    const COLORS_NOTE: &str = "# [colors.terminal] and [colors.ui] override single colors of the theme,\n# with the same keys as a theme file.\n";
+    const NEW_COLORS: &str = "\n[colors.terminal]\ncursor = \"#ff0000\"\n";
+
+    #[test]
+    fn importing_into_the_commented_template_fills_in_its_lines() {
+        let (changes, text) = import_into(TEMPLATE);
+        assert_eq!(
+            changes,
+            [
+                change("theme", None, "\"Nord\""),
+                change("font.family", None, "\"Menlo\""),
+                change("font.size", None, "15"),
+                change("text.bold_is_bright", None, "true"),
+                change("colors.terminal.cursor", None, "\"#ff0000\""),
+            ]
+        );
+        let mut want = swap(
+            TEMPLATE,
+            "# theme = { light = \"Kelp Light\", dark = \"Kelp Dark\" }",
+            "theme = \"Nord\"",
+        );
+        want = swap(&want, "# [font]", "[font]");
+        want = swap(&want, "# family = \"Menlo\"", "family = \"Menlo\"");
+        want = swap(&want, "# size = 13", "size = 15");
+        want = swap(&want, "# [text]", "[text]");
+        want = swap(&want, "# bold_is_bright = false", "bold_is_bright = true");
+        assert!(want.ends_with(COLORS_NOTE));
+        assert_eq!(text, want + NEW_COLORS);
+    }
+
+    #[test]
+    fn importing_into_the_template_with_font_uncommented() {
+        let original = swap(TEMPLATE, "# [font]", "[font]");
+        let original = swap(&original, "# family = \"Menlo\"", "family = \"Monaco\"");
+        let (changes, text) = import_into(&original);
+        assert_eq!(
+            changes,
+            [
+                change("theme", None, "\"Nord\""),
+                change("font.family", Some("\"Monaco\""), "\"Menlo\""),
+                change("font.size", None, "15"),
+                change("text.bold_is_bright", None, "true"),
+                change("colors.terminal.cursor", None, "\"#ff0000\""),
+            ]
+        );
+        let mut want = swap(
+            &original,
+            "# theme = { light = \"Kelp Light\", dark = \"Kelp Dark\" }",
+            "theme = \"Nord\"",
+        );
+        want = swap(&want, "family = \"Monaco\"", "family = \"Menlo\"");
+        want = swap(&want, "# size = 13", "size = 15");
+        want = swap(&want, "# [text]", "[text]");
+        want = swap(&want, "# bold_is_bright = false", "bold_is_bright = true");
+        assert_eq!(text, want + NEW_COLORS);
+    }
+
+    #[test]
+    fn importing_into_the_template_with_text_uncommented() {
+        let original = swap(TEMPLATE, "# [text]", "[text]");
+        let original = swap(
+            &original,
+            "# minimum_contrast = 1.1",
+            "minimum_contrast = 3",
+        );
+        let (changes, text) = import_into(&original);
+        assert_eq!(changes.len(), 5, "{changes:?}");
+        let mut want = swap(
+            &original,
+            "# theme = { light = \"Kelp Light\", dark = \"Kelp Dark\" }",
+            "theme = \"Nord\"",
+        );
+        want = swap(&want, "# [font]", "[font]");
+        want = swap(&want, "# family = \"Menlo\"", "family = \"Menlo\"");
+        want = swap(&want, "# size = 13", "size = 15");
+        want = swap(&want, "# bold_is_bright = false", "bold_is_bright = true");
+        assert_eq!(text, want + NEW_COLORS);
+    }
+
+    /// 按行看像表头、其实在多行字符串里：填进去的结果和原文档对不上，不用，交给 toml_edit。
+    #[test]
+    fn a_header_inside_a_string_is_not_trusted() {
+        let (_tmp, env, kelp) = home("font-size = 15\n");
+        let original = "note = \"\"\"\n[font]\n\"\"\"\n";
+        with_config(&kelp, original);
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        apply(&p, &kelp, noon()).unwrap();
+        assert_eq!(
+            fs::read_to_string(kelp.join("config.toml")).unwrap(),
+            format!("{original}\n[font]\nsize = 15\n")
         );
     }
 

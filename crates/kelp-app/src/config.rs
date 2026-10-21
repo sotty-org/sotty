@@ -900,6 +900,15 @@ mod tests {
         assert!(uncommented.contains("\n[window]\n"));
     }
 
+    /// kelp-import 的设置窗口导入要往这个模板里填值，它的测试用的是一份拷贝。模板改了，
+    /// 把新的内容拷过去，再跑 kelp-import 的测试。
+    #[test]
+    fn kelp_import_has_the_current_template() {
+        let copy = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kelp-import/tests/fixtures/settings/kelp-template.toml");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), template());
+    }
+
     #[test]
     fn template_strings_round_trip() {
         for s in ["Menlo", "a \"b\" \\ c", "tab\there", "Kelp Light"] {

@@ -128,13 +128,20 @@ pub enum ApplyError { ChangedSincePreview, Blocked(String), Failed(String) }
 - **预览之后配置被改过**：`apply` 重新读一遍 `config.toml`，和预览时读到的不同（用户在编辑器里改过、热重载写过），就报 `ApplyError::ChangedSincePreview`，什么也不写。UI 提示用户重新预览。
 - **备份**：合并前把原文件拷成配置目录里的 `config.backup-<YYYYMMDD-HHMMSS>.toml`（本地时间）。用 `create_new`，同一秒里重名时加 `-2`。备份写失败就不往下写。值都已经一样时不备份、不改写。
 - **保留注释**：用 `toml_edit` 改文档，只动要改的键，其他内容原样保留：注释、空行、键的顺序、用户自己加的键。改已有的键时，保留它行尾的注释。新加的键追加到对应节的末尾，节不存在就在文件末尾新建。值相同但写法不同（单引号、空格）不算改动。
+- **填进注释掉的位置**（`commented.rs`）：Kelp 的模板（kelp-app 的 `config::template()`）把每节的表头和每一项都注释掉。toml_edit 看不到注释里的结构，只靠它的话，新的根级键会排到文件最前面，新节会把别的节的注释挤走；用户以后照模板说明解开注释时，还会重复定义。所以在 toml_edit 之前先按行处理文档里还没有的键：
+  - 同一节里有 `# key = …`：换成 `key = 值`；
+  - 这一节只有注释掉的表头 `# [sec]`：把表头解开（文档里已经用别的形式定义了这个表时不解开）；
+  - 没有可换的行：放在这一节的末尾；根级的键放在第一个表头（真的或注释掉的）之前。
+  - 按行判断表头会被多行字符串、多行数组骗到。所以填完后重新解析，和"原文档加上这些值"逐项比较，不一致就整步不用，退回只用 toml_edit。
+  - 新节放在文件最末尾：文件末尾的注释（模板最后那段关于 `[colors.*]` 的说明）挪到第一个新节的前面。
+  - `changes` 按导入片段里的顺序排。
   - `toml_edit`（0.25.17，`MIT OR Apache-2.0`）已经在 Cargo.lock 里。【实测】`cargo tree -i` 显示，它是 winit 在 Android 目标上的依赖链（android-activity → num_enum → proc-macro-crate）带进来的构建期依赖，macOS 构建现在不编译它。现在 kelp-import 把它作为可选依赖（feature `session`，toml_edit 的 features 只开 `parse`、`display`）；打开后 kelp-import 还会多依赖 toml_writer 和 indexmap（以及 indexmap 依赖的 equivalent、hashbrown）。【实测】`cargo deny check licenses` 通过。
 - **原子替换**：先写到同目录的临时文件，再 `rename` 覆盖。热重载不会读到写了一半的文件。
   - `config.toml` 是符号链接时（dotfiles 仓库常见），写到链接指向的文件，不把链接本身换成普通文件。临时文件放在链接指向的目录，备份放在配置目录。
   - 新文件沿用原文件的权限。
 - **命令行**：`kelp import … --write` 保持现在"不碰已有 config.toml"的规则，还是另写 `config.imported.toml`。合并只由 UI 的"确认"触发：命令行没有交互确认这一步，悄悄改用户的配置不合适。【待定】要不要给命令行加 `--merge`。
 
-测试（`session.rs` 里，都用临时目录，不读用户真实的配置）：探测（有、没有、Ghostty 的两个目录、目录不算）；预览不写文件；新建；合并后注释、空行、未知键、行尾注释都还在；新键追加到节末，新节在文件末尾；写法不同的相同值不算改动、不写；备份逐字节相同、同一秒重名换名；预览后被改过（包括被建出来）时报错且不写；符号链接写到目标；权限保留、临时文件不残留；语法错误和目录报 Blocked；重名主题换名后配置引用新名字，再导入一次时复用；.itermcolors 只写主题。
+测试（`session.rs`、`commented.rs` 里，都用临时目录，不读用户真实的配置）：导入到模板的三种形状（全注释、解开 `[font]`、解开 `[text]`），结果再把剩下的注释全部解开也要能解析；模板的拷贝 `tests/fixtures/settings/kelp-template.toml` 由 kelp-app 的测试保证和 `config::template()` 一致；多行字符串里像表头的行不被采信；探测（有、没有、Ghostty 的两个目录、目录不算）；预览不写文件；新建；合并后注释、空行、未知键、行尾注释都还在；新键追加到节末，新节在文件末尾；写法不同的相同值不算改动、不写；备份逐字节相同、同一秒重名换名；预览后被改过（包括被建出来）时报错且不写；符号链接写到目标；权限保留、临时文件不残留；语法错误和目录报 Blocked；重名主题换名后配置引用新名字，再导入一次时复用；.itermcolors 只写主题。
 
 ## 4. 窗口和交互（原型对应的内容）
 

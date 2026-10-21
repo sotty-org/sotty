@@ -12,6 +12,8 @@
 
 pub mod cli;
 mod color;
+#[cfg(feature = "session")]
+mod commented;
 mod common;
 pub mod ghostty;
 mod input;
