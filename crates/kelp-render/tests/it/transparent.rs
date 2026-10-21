@@ -327,11 +327,14 @@ fn opacity_changes_take_effect_on_the_next_frame() {
 }
 
 /// 分屏时 OSC 11 改过背景的 pane 先填自己的底色，这块底色也是默认背景，跟着透明；
-/// pane 之外露出的主题背景同样透明，两处的 alpha 完全一样。0.3 × 255 = 76.5，两处量化方式不同时
-/// 最容易差一个单位
+/// pane 之外露出的主题背景同样透明，两处的 alpha 完全一样。
+///
+/// 不透明度取 128.5/255，正好在两个 8 位值中间：【实测】（M5，2026-10-22）GPU 把清屏色的浮点 alpha
+/// 转成 8 位时，k + 0.5（k ≥ 128）取 k，CPU 的 `round` 取 k + 1。渲染器不先量化的话，清屏色是 128、
+/// 底色矩形是 129，这个测试就过不了。0.3 这类值两边都取到同一个数，守不住量化
 #[test]
 fn osc11_pane_fill_is_translucent_too() {
-    const A: f32 = 0.3;
+    const A: f32 = 128.5 / 255.0;
     let mut r = renderer(BG, A);
     let full = r.window_rect();
     let half_w = (full.w / 2.0).floor();
@@ -354,7 +357,7 @@ fn osc11_pane_fill_is_translucent_too() {
     };
     let s = SCALE as f32;
     let px = |x: f32, y: f32| img.at((x * s) as usize, (y * s) as usize);
-    // alpha 量化到 1/255（77）；预乘的颜色允许差 1（GPU 的取整）
+    // alpha 量化到 1/255（129）；预乘的颜色允许差 1（GPU 的取整）
     let a = (A * 255.0).round();
     let near = |got: [u8; 4], c: Rgb, what: &str| {
         let pre = |c: u8| (c as f32 * a / 255.0).round() as u8;

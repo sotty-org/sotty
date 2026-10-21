@@ -697,7 +697,9 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - 所有管线都用 `PREMULTIPLIED_ALPHA_BLENDING`，清屏色写成 (bg × a, a)。文字按覆盖率 c 画上去以后，像素是 (fg·c + bg·a·(1−c), c + a·(1−c))。合成器按预乘公式叠到桌面 D 上，得到 fg·c + (1−c)·(bg·a + D·(1−a))，正好是"文字画在半透明背景上"，边缘不发黑也不发白。
   - 【推断，依据是 Core Animation 按预乘 alpha 合成 layer 内容】wgpu 的 "PostMultiplied" 在 Metal 上实际按预乘合成，和我们写进去的数据对得上。别的平台的 PostMultiplied 可能真是直通 alpha，所以只在 macOS 上接受它。
   - OSC 11 的底色用不混合的替换管线画（`fill_pipeline`）。用混合管线的话，它会叠在同样透明的清屏色上，alpha 变成 1 − (1 − a)²。这条管线在不透明度小于 1 时就建好（建渲染器时，或者 `set_background_opacity` 切过去时），不在画帧时现场编译；建好以后不释放。
-  - 默认背景的 alpha 量化到 1/255（`effective_alpha`）。底色矩形的颜色是 8 位顶点颜色，清屏色也用同一个量化后的值，两处才一样。
+  - 不透明度一进渲染器就量化到 1/255（`sanitize_opacity`），之后 surface 用不用 Opaque、清屏色、底色矩形都按这个值判断。
+    - 底色矩形的颜色是 8 位顶点颜色，清屏色也用同一个量化后的值，两处才一样。【实测】GPU 把清屏色的浮点 alpha 转成 8 位时，k + 0.5（k ≥ 128）取 k，CPU 的 `round` 取 k + 1，不量化的话两处差 1（`osc11_pane_fill_is_translucent_too` 用 128.5/255 守住）。
+    - 比 254.5/255 大的值（例如 0.999）算 1：surface 是 Opaque，窗口也 opaque。以前 surface 按原值判断成透明、背景却按 1 画，两边不一致（复查 a5b 提出）。
   - 带 alpha 的 `[ui]` 颜色叠在透明的清屏色上会透出一点桌面。例如 overlay_background 的 alpha 是 240，在 a = 0 时会透出约 6%。现在先只记下，不处理。
 - **分屏变暗**：失焦变暗那层黑色半透明矩形画在透明背景上时，pane 会更暗、也更不透明（alpha 从 a 变成 a + (1−a)·d，d 是变暗的浓度）。这就是物理上"黑纱盖在玻璃上"的结果，暂时不另做处理。`unfocused_split_fill = "background"` 时，盖的是主题背景色本身（不乘 background_opacity），失焦的 pane 同样变得更不透明，看起来像盖了一层浓度为 d 的主题色。
 - **测试**（离屏，不开窗口）：
@@ -720,9 +722,9 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     - 没有差别，p99 的波动是噪声。透明只改了清屏色；这个 bench 每个格子都设了背景色，也走不到底色的替换管线。
   - 建替换管线的耗时：【实测，2026-10-22，M5，debug 构建，离屏】从 1 第一次切到 0.9 时 `set_background_opacity` 用 6.3–8.5 ms（5 个新进程各量一次），之后再切 0。这一下发生在启动或配置重载时，不在画帧里。Metal 的着色器缓存在进程之间可能是热的，冷启动可能更慢。
   - 不透明时和改动前完全一样：【实测】opacity 1 时，一个 pane、一个 pane 加 OSC 11、两个 pane 加 OSC 11 三个画面离屏渲染的 RGBA，和 d58b476d 逐字节相同。
-  - 窗口合成多出来的开销：`experiments/glass-bench`（配置见它的 README），用户 2026-10-21 用电池跑了一轮（`results/20261021-222931`，没测功耗，也没测接电源）。full 状态（每个 vsync 整屏重画）：
+  - 窗口合成多出来的开销：`experiments/glass-bench`（配置见它的 README），用户 2026-10-21 用电池跑了一轮（`results/20261021-222931`，没测功耗，也没测接电源）。full 状态（每个 vsync 整屏重画），每个配置 3 次，每次 60–61 s：
 
-    | 配置 | WindowServer CPU 中位数 | 每 1000 帧折算 |
+    | 配置 | WindowServer CPU 中位数 | 每 1000 帧折算（WindowServer CPU% ÷ (帧数 / 1000)） |
     |---|---|---|
     | A 纯色侧栏，不透明 | 35.0%（不可信，见下） | 6.4（只有 rep0 可信） |
     | B 玻璃侧栏在 Metal 层旁边 | 44.5% | 6.1–6.4 |
@@ -731,7 +733,10 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     | E 透明 0.9 + `NSGlassEffectView` | 32.3% | 4.4–4.6 |
     | T 透明 0.9，不模糊 | 39.2% | 5.0–5.4 |
 
-    - A 的 rep1、rep2 只上屏了 5004 和 3083 帧，最大帧间隔 8.3 和 16.7 ms。【推断】中途有帧没有上屏，原因不明，所以这两次不算。
+    - T 是按窗口背景 `.clear` 测的（glass-bench `main.swift:279`），Kelp 用的是 alpha 0.001 的白色，见 glass-bench README。
+    - A 的 rep1、rep2 只上屏了 5004 和 3083 帧（别的 full 都是 7069–7317 帧），最大帧间隔 8.3 和 16.7 ms。【推断】中途有帧没有上屏，原因不明，所以这两次不算。
+    - E 的 spinner rep1 只有 366 帧，别的 spinner 都是 479–488 帧，【推断】是同一类异常。
+    - 和直觉相反：按帧折算，D、E、T 比 A 低 17–32%（【实测】按 `runs.jsonl` 算：D 4.33–5.19、E 4.37–4.60、T 4.97–5.35，A rep0 6.41）。原因不明，而且基线 A 只有 1 次可信。
     - idle 和 spinner 两种状态，各配置的差别都在噪声里。
     - 【推断】玻璃侧栏和透明背景都没看到额外的合成开销。只有一轮、只用电池、机器上还有别的程序，不能当成结论。
 - **还没做**：

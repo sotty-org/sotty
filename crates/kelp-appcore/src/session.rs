@@ -3932,8 +3932,10 @@ impl Session {
         } else {
             self.config.window.background_opacity
         };
-        if w.renderer.background_opacity() != want {
-            w.renderer.set_background_opacity(want);
+        // 渲染器把值量化到 1/255（0.999 算 1），按量化后的值比，才不会每次都重发
+        let before = w.renderer.background_opacity();
+        w.renderer.set_background_opacity(want);
+        if w.renderer.background_opacity() != before {
             self.effects
                 .push_window(w.id, window_background(&w.renderer));
             self.redraw();
@@ -6900,6 +6902,33 @@ mod tests {
         // 别的窗口 id 不管
         h.app.set_force_opaque(WindowId(99), true);
         assert!(!h._layer.isOpaque());
+
+        // 0.999 量化以后是 1：layer、窗口和渲染器都按不透明，和 1 一样，不发窗口背景
+        h.app.config.window.background_opacity = 1.0;
+        h.app.apply_config(&reload::Changes {
+            window: true,
+            ..Default::default()
+        });
+        drain(&mut h.app, |_| {});
+        h.app.config.window.background_opacity = 0.999;
+        h.app.apply_config(&reload::Changes {
+            window: true,
+            ..Default::default()
+        });
+        assert!(h._layer.isOpaque());
+        assert_eq!(
+            h.app.window.as_ref().unwrap().renderer.background_alpha(),
+            1.0
+        );
+        drain(&mut h.app, |effect| {
+            assert!(
+                !matches!(
+                    effect,
+                    Effect::Window(_, WindowEffect::SetBackground { .. })
+                ),
+                "{effect:?}"
+            );
+        });
 
         // 只改了别的 [window] 设置：不再发窗口背景
         h.app.config.window.unfocused_split_opacity = 0.4;

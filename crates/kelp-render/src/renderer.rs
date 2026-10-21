@@ -118,22 +118,24 @@ fn alpha_mode_for(
     }
 }
 
-/// 默认背景实际画出来的 alpha：surface 是 Opaque 时是 1，离屏（`None`）和非 Opaque 时是配置的值，
-/// 量化到 1/255。清屏色和底色矩形（8 位顶点颜色）都用它，两处的 alpha 才完全一样
+/// 默认背景实际画出来的 alpha：surface 是 Opaque 时是 1，离屏（`None`）和非 Opaque 时是配置的值
+/// （已经由 [`sanitize_opacity`] 量化过）
 fn effective_alpha(mode: Option<wgpu::CompositeAlphaMode>, opacity: f32) -> f32 {
     if mode == Some(wgpu::CompositeAlphaMode::Opaque) {
         1.0
     } else {
-        (opacity * 255.0).round() / 255.0
+        opacity
     }
 }
 
-/// 夹到 0–1，不是数时当 1。配置解析已经检查过，这里只防直接调 API 的调用方。
+/// 夹到 0–1 并量化到 1/255，不是数时当 1。渲染器只存量化后的值，surface 用不用 Opaque、清屏色、
+/// 底色矩形（8 位顶点颜色）都按它判断，不会出现 0.999 时 surface 透明、背景却按 1 画的不一致。
+/// 配置解析已经检查过范围，这里只防直接调 API 的调用方。
 fn sanitize_opacity(opacity: f32) -> f32 {
     if opacity.is_nan() {
         1.0
     } else {
-        opacity.clamp(0.0, 1.0)
+        (opacity.clamp(0.0, 1.0) * 255.0).round() / 255.0
     }
 }
 
@@ -1600,11 +1602,17 @@ mod tests {
         );
         // 退回 Opaque 时按 1 画，窗口也保持 opaque
         assert_eq!(effective_alpha(Some(M::Opaque), 0.5), 1.0);
-        // 量化到 1/255，和底色矩形的 8 位 alpha 一致
-        assert_eq!(effective_alpha(Some(M::PostMultiplied), 0.5), 128.0 / 255.0);
-        assert_eq!(effective_alpha(None, 0.3), 77.0 / 255.0);
-        assert_eq!(effective_alpha(None, 1.0), 1.0);
-        assert_eq!(effective_alpha(None, 0.0), 0.0);
+        assert_eq!(effective_alpha(Some(M::PostMultiplied), 0.5), 0.5);
+        assert_eq!(effective_alpha(None, 0.3), 0.3);
+        // 量化到 1/255，和底色矩形的 8 位 alpha 一致；比 254.5/255 大的都算 1，surface 也就是 Opaque
+        assert_eq!(sanitize_opacity(0.5), 128.0 / 255.0);
+        assert_eq!(sanitize_opacity(0.3), 77.0 / 255.0);
+        assert_eq!(sanitize_opacity(0.999), 1.0);
+        assert_eq!(
+            alpha_mode_for(sanitize_opacity(0.999), false, &metal),
+            M::Opaque
+        );
+        assert_eq!(sanitize_opacity(0.998), 254.0 / 255.0);
         assert_eq!(sanitize_opacity(f32::NAN), 1.0);
         assert_eq!(sanitize_opacity(-1.0), 0.0);
         assert_eq!(sanitize_opacity(2.0), 1.0);
