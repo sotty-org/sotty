@@ -922,7 +922,7 @@ pub enum Place {
 - 内容：
   - `Contents/MacOS/Kelp`（`CFBundleExecutable`）和 `Contents/MacOS/kelp-cli`，打包时从 cargo 的 `kelp-app`、`kelp` 改名，cargo 的 bin 名不动。命名用 Otty 的 `-cli` 做法（用户选的）。v1 不做 hook 安装器，也不做 "Install command line tool"（往 `/usr/local/bin` 放链接）：app 启动时建 `$TMPDIR/kelp-<pid>/bin/kelp` 指向 `kelp-cli`，把目录放进 pane 的 `KELP_BIN_DIR`，退出时删掉（kelp-aa）；zsh 集成在第一个提示符时把它加到 PATH 最前面（shell-integration.md §4）。`Kelp` 和 `kelp-cli` 在大小写不敏感的文件系统上也不撞；
   - `Contents/Info.plist`：脚本里生成，版本号取 kelp-app 的 Cargo 版本，`plutil -lint` 检查；
-  - `Contents/Resources/Kelp.icns`：占位图标，深色圆角方块上一个绿色的 `>_`，不用 sparkles。`scripts/make-icon.py` 现画 1024 的 PNG（只用 Python 标准库），`sips` 缩成各个尺寸，`iconutil` 合成。仓库里不放图片；
+  - `Contents/Resources/Kelp.icns`：白色圆角方块上一个绿色的像素 K（用户选的白底版本），不用 sparkles。打包时直接拷 `assets/icon/Kelp.icns`。`assets/icon/` 里提交了各尺寸的 PNG 和 icns，由 `scripts/make-icon.py`（只用 Python 标准库，每个尺寸单独画，icns 用 `iconutil` 合成）生成，改了脚本要重新生成并一起提交；
   - `Contents/Resources/THIRD_PARTY_LICENSES.html`：`scripts/third-party-licenses.sh` 生成，包括 cargo-about 收集的依赖和登记过的 vendor、移植代码。
 - 签名：
   - 【实测】链接器只给可执行文件签了 ad-hoc 名，不包括 Info.plist 和资源，`codesign -v Kelp.app` 报 "code has no resources but signature indicates they must be present"，标识是每次构建都变的 `kelp_app-<hash>`；

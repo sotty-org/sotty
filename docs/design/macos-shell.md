@@ -595,7 +595,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 | `MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p kelp-app -p kelp-cli` | `cargo build --release -p kelp-ffi -p kelp-cli`，然后 `xcodebuild -configuration Release` |
 | `kelp-app` 改名为 `Contents/MacOS/Kelp` | 由 Xcode 产出 `Kelp`（`PRODUCT_NAME=Kelp`） |
 | 手写 Info.plist（bundle id `com.hjdmlabs.kelp`、版本号取自 `cargo pkgid`） | 交给 Xcode 的 Info.plist 和 build settings；版本号由脚本作为参数传给 xcodebuild（`MARKETING_VERSION`） |
-| 图标用 `make-icon.py`、`sips`、`iconutil` 生成 | 保留脚本，产物放进工程；或者以后换成 `Assets.xcassets` |
+| 拷 `assets/icon/Kelp.icns`（`make-icon.py` 生成、提交在仓库里） | 工程直接引用 `assets/icon/` 里的文件；或者以后换成 `Assets.xcassets` |
 | `cp -R shell-integration`、`kelp-cli` | Copy Files 阶段 |
 | 第三方许可 HTML | 不变；cargo-about 对准 kelp-ffi 和 kelp-cli 的依赖图。Swift 代码是我们自己写的，不新增条目 |
 | ad-hoc `codesign --sign -`，先签 kelp-cli 再签整个包，然后 `--verify --strict` | Xcode 设 `CODE_SIGN_IDENTITY=-`，kelp-cli 在 Copy Files 阶段勾选 "Code Sign On Copy"；脚本最后仍然跑 `codesign --verify --strict` |
