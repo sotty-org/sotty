@@ -5215,7 +5215,7 @@ mod tests {
     }
 
     /// 窗口是一个不挂在任何窗口上的 CAMetalLayer：不开窗口、不抢焦点（kelp-render
-    /// `tests/surface_layer.rs` 的做法）。字段按声明顺序 drop：Session 先放掉指着 layer 的
+    /// kelp-render `tests/it/surface_layer.rs` 的做法）。字段按声明顺序 drop：Session 先放掉指着 layer 的
     /// 渲染器，layer 后放。
     #[cfg(target_os = "macos")]
     struct Offscreen {
