@@ -28,6 +28,7 @@
 - 【已核对】空行如果带 prompt 标记，长度按 1 算，这样它一定会被写出来（PL:1676）。
 - 【已核对】行上有跟踪点时，长度至少延伸到跟踪点的列 + 1。光标也一样，所以光标前面的空白会跟着 reflow（PL:1711-1721）。
 - 【已核对】视口 pin（PageList 初始化时就在跟踪，PL:669-704）没滚动过视口时停在整个屏幕第一行的第 0 列，被删的行上的 pin 挪到剩下的第一行开头（eraseRows、erasePage）。所以第一行长度至少是 1，即使它是空的续行也单独占一行。kelp 在 reflow 里照这个效果处理第一行。
+- 【已核对】kelp 只模仿了视口从没滚动过的情形。滚动视口时 libghostty 把 pin 挪到视口顶行的第 0 列（PL:3325、3374、3392、3430-3454）；回到底部只把 `viewport` 改回 `.active`，pin 留在原处（PL:3314）。所以用户滚动过之后，pin 所在的那一行在 reflow 时长度至少是 1：它是空行就不再延迟或丢掉，是空的续行就单独占一行。kelp 不跟踪这个 pin，第一行以外不做这种处理。【推断】差别只出现在 pin 正好停在空行或空续行上、并且随后改列数的时候，内容不会丢，只是多出或少一个空行；没有用 difftest 验证。
 
 ### 1.3 接回、重折和空行
 
@@ -116,7 +117,7 @@ resize(cols, rows, cursor, tracked) -> ResizeOutcome
 
 新建一个 `Reflow` 结构，从最老的一行往后流式处理：
 
-- **源**：按顺序遍历所有页的行。上限为 0 时那些还没删掉的 hidden 行，照现在的做法跳过。
+- **源**：按顺序遍历所有页的行。上限为 0 时那些还没删掉的 hidden 行跳过：它们是以前滚动推出去的，libghostty 在没有 scrollback 时滚动就删行（Screen.zig cursorDownScroll 的 eraseRow）。变窄同时变矮时例外：libghostty 先按旧列数改行数，推出顶部的行进 history，和活动区一起 reflow，resize 末尾才 eraseHistory（Screen.zig resize）。所以 kelp 在这条路径上先删掉以前留下的 hidden 行，改行数和 reflow 期间临时按有 scrollback 处理，写完再恢复上限并修剪【已核对，difftest `resize_without_scrollback_matches_ghostty` 和随机差分的上限 0 档】。
 - **目标**：新的 PageList，页容量按新列数算。维护目标位置（当前目标行、列）和"欠着的空行数"。
 - **每个源行**：
   1. 算有效长度 `len`。

@@ -70,6 +70,39 @@ fn resize_cases_match_ghostty() {
     );
 }
 
+/// 主屏没有 scrollback 时变窄又变矮：改行数推出顶部的行要和活动区一起 reflow，接回折下来的续行；
+/// 以前滚动推出去的行不参加（libghostty 滚动时已经删了）。
+#[test]
+fn resize_without_scrollback_matches_ghostty() {
+    let mut failures = String::new();
+    for (before, sizes) in [
+        ("abcdefghijklmn\r\nx", &[(6, 2)][..]),
+        ("abcdefghijklmn\r\nx", &[(6, 2), (10, 3)]),
+        ("abcdefghijklmn\r\nx\r\ny\r\nz", &[(6, 2)]),
+        // 第一行 abcdefghij 已经滚出去了，klmnopqrst 是活动区第一行的续行。
+        ("abcdefghijklmnopqrstuvwxyz\r\nx", &[(6, 2)]),
+        ("abcdefghijklmnopqrstuvwxyz\r\nx", &[(6, 3)]),
+        ("abcdefghijklmnopqrstuvwxyz\r\nx", &[(20, 3)]),
+    ] {
+        let mut k = Kelp::new(10, 3, 0);
+        let mut g = Ghostty::new(10, 3, Scrollback::Bytes(0));
+        k.feed(before.as_bytes());
+        g.feed(before.as_bytes());
+        for &(c, r) in sizes {
+            k.resize(c, r);
+            g.resize(c, r);
+        }
+        let d = diff(&mut k, &mut g, Compare::default());
+        if !d.is_empty() {
+            failures.push_str(&format!("== {before:?} {sizes:?}\n"));
+            for x in d.iter().take(4) {
+                failures.push_str(&format!("  {x}\n"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "kelp ≠ ghostty：\n{failures}");
+}
+
 /// R-27：scrollback 跨好几页时软换行的行改列数，再改回来。每次都逐格比较屏幕和 scrollback。
 #[test]
 fn resize_long_scrollback_matches_ghostty() {

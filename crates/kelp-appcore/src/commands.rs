@@ -786,8 +786,8 @@ pub fn menu_item_enabled(
 }
 
 /// 随状态变的菜单标题，`None` 就用 [`Command::title`]。和 Finder、macOS 自己的全屏项一样
-/// 写出按下去会怎样，而不是 "Toggle …"。已经按 Apple HIG 写成 title-style（AGENTS.md），
-/// 不归 `titles_are_sentence_case` 管。
+/// 写出按下去会怎样，而不是 "Toggle …"。和表里的标题一样按 Apple HIG 写成 title-style
+/// （AGENTS.md），由 `titles_are_title_style` 检查。
 pub fn menu_item_title(id: CommandId, state: &dyn CommandState) -> Option<&'static str> {
     match action(id)? {
         Action::ToggleSidebar if state.sidebar_shown() => Some("Hide Sidebar"),
@@ -1636,11 +1636,22 @@ mod tests {
         assert_eq!(menu_item_title(CommandId::MAX, &Side(true)), None);
     }
 
-    /// 菜单项用 HIG 的 title-style（AGENTS.md）。
+    /// 菜单项用 HIG 的 title-style（AGENTS.md），随状态变的标题也一样。
     #[test]
     fn titles_are_title_style() {
         for command in COMMANDS {
             assert_eq!(crate::test_util::title_style(command.title), Ok(()));
+        }
+        for id in 0..COMMANDS.len() as CommandId {
+            for (sidebar, full_screen) in [(false, false), (true, true)] {
+                let look = Look {
+                    sidebar,
+                    full_screen,
+                };
+                if let Some(title) = menu_item_title(id, &look) {
+                    assert_eq!(crate::test_util::title_style(title), Ok(()));
+                }
+            }
         }
     }
 }

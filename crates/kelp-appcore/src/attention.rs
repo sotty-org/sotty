@@ -33,10 +33,16 @@ pub struct TabView<K = TabId> {
     pub agent_done: bool,
 }
 
-/// 角标上的数。
-pub fn badge_count<K>(tabs: &[TabView<K>]) -> usize {
-    tabs.iter()
-        .filter(|t| !t.visible && matches!(t.status, Some(TabStatus::Blocked | TabStatus::Done)))
+/// 角标上的数：每一项是一个 tab 里的 pane（没分屏时只有一个）。tab 里有一个 pane 不在用户
+/// 眼前、状态是 Blocked 或者没看过的 Done，就算这个 tab。按 pane 判断，不看 tab 汇总出来的
+/// 那一个状态：汇总按显示的优先级取，以后改了优先级也不能让角标漏数。
+pub fn badge_count<'a, K: 'a>(tabs: impl IntoIterator<Item = &'a [TabView<K>]>) -> usize {
+    tabs.into_iter()
+        .filter(|panes| {
+            panes.iter().any(|p| {
+                !p.visible && matches!(p.status, Some(TabStatus::Blocked | TabStatus::Done))
+            })
+        })
         .count()
 }
 
@@ -168,7 +174,7 @@ mod tests {
         }
 
         fn count(&self) -> usize {
-            badge_count(&self.views())
+            badge_count(self.views().chunks(1))
         }
 
         fn close(&mut self, i: usize) {
@@ -180,6 +186,26 @@ mod tests {
             }
             self.active = self.active.min(self.ids.len().saturating_sub(1));
         }
+    }
+
+    /// 分屏的 tab：有一个 pane 要算就算这个 tab，两个都要算也只算一次。Error 和没看过的 Done
+    /// 在同一个 tab 里时也算（不能只看汇总出来的那一个状态）。
+    #[test]
+    fn badge_counts_a_split_tab_once_when_any_pane_needs_attention() {
+        let pane = |status| TabView {
+            tab: 0u8,
+            status: Some(status),
+            visible: false,
+            agent_done: false,
+        };
+        let error_and_done = [pane(TabStatus::Error), pane(TabStatus::Done)];
+        let done_and_error = [pane(TabStatus::Done), pane(TabStatus::Error)];
+        let both_blocked = [pane(TabStatus::Blocked), pane(TabStatus::Blocked)];
+        let error_and_working = [pane(TabStatus::Error), pane(TabStatus::Working)];
+        assert_eq!(badge_count([&error_and_done[..]]), 1);
+        assert_eq!(badge_count([&done_and_error[..]]), 1);
+        assert_eq!(badge_count([&both_blocked[..]]), 1);
+        assert_eq!(badge_count([&error_and_working[..]]), 0);
     }
 
     #[test]

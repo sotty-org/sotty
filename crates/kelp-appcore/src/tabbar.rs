@@ -75,12 +75,13 @@ pub enum TabStatus {
 
 impl TabStatus {
     /// 分屏后 tab 上只显示一个状态，取 tab 里所有 pane 里最要紧的：等用户处理的 Blocked，
-    /// 然后是 Error、没看过的 Done，最后是 Working。
+    /// 然后是没看过的 Done、Error，最后是 Working。Done 排在 Error 前面：Error 看过了也不会
+    /// 消失，没看过的 Done 才是新消息，否则一个旧的 Error 会一直盖住它（kelp-f6 定）。
     pub fn summary(statuses: impl IntoIterator<Item = Option<TabStatus>>) -> Option<TabStatus> {
         statuses.into_iter().flatten().max_by_key(|s| match s {
             TabStatus::Working => 0,
-            TabStatus::Done => 1,
-            TabStatus::Error => 2,
+            TabStatus::Error => 1,
+            TabStatus::Done => 2,
             TabStatus::Blocked => 3,
         })
     }
@@ -865,7 +866,11 @@ mod tests {
         assert_eq!(TabStatus::summary([None, None]), None);
         assert_eq!(TabStatus::summary([Some(Working), None]), Some(Working));
         assert_eq!(TabStatus::summary([Some(Working), Some(Done)]), Some(Done));
-        assert_eq!(TabStatus::summary([Some(Error), Some(Done)]), Some(Error));
+        assert_eq!(TabStatus::summary([Some(Error), Some(Done)]), Some(Done));
+        assert_eq!(
+            TabStatus::summary([Some(Working), Some(Error)]),
+            Some(Error)
+        );
         assert_eq!(
             TabStatus::summary([Some(Done), Some(Blocked), Some(Error)]),
             Some(Blocked)

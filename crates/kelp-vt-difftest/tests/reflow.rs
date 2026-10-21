@@ -5,7 +5,7 @@
 //! 不 reflow（alt screen 或 DECAWM 关）时变宽，kelp 一律去掉软换行和续行标记；libghostty 只在页容量
 //! 不够、逐行 cloneRowFrom 时去掉，容量够时保留（divergences.toml 的 `resize-noreflow-grow-clears-wrap`）。
 //! 页的容量是建页时的列数，所以新宽度超过这一例出现过的所有宽度时两边一致；不超过时结果取决于页容量，
-//! 这一例到此为止。
+//! 只要有一块屏不 reflow（DECAWM 关，或者用过 alt screen，切回主屏以后它也还在），这一例就到此为止。
 
 #![cfg(feature = "ghostty")]
 
@@ -61,7 +61,14 @@ const PIECES: &[&str] = &[
     "\x1b[?7h",
     "\x1b[?1049h",
     "\x1b[?1049l",
+    "\x1b[?47h",
+    "\x1b[?47l",
+    "\x1b[?1047h",
+    "\x1b[?1047l",
 ];
+
+/// 切进 alt screen 的序列。用过 alt screen 以后，它就是一块不 reflow 的屏，切回主屏也还在。
+const ALT_ON: &[&str] = &["\x1b[?1049h", "\x1b[?47h", "\x1b[?1047h"];
 
 /// xorshift64*：不需要外部依赖，种子固定。
 struct Rng(u64);
@@ -95,9 +102,13 @@ fn autowrap(on: bool, input: &str) -> bool {
     }
 }
 
-/// 两边对不上的第一处，没有就是 None。
-fn compare(k: &mut Kelp, g: &mut Ghostty) -> Option<String> {
-    let opts = Compare::default();
+/// 两边对不上的第一处，没有就是 None。`none`：没有 scrollback，这时 libghostty 的 history 里可能留着
+/// 用户看不到的行（差异清单 no-scrollback-ed2-prompt-rows），只要求 kelp 的是空的。
+fn compare(k: &mut Kelp, g: &mut Ghostty, none: bool) -> Option<String> {
+    let opts = Compare {
+        history: !none,
+        ..Compare::default()
+    };
     if let Some(d) = diff(k, g, opts).first() {
         return Some(d.to_string());
     }
@@ -114,7 +125,11 @@ fn compare(k: &mut Kelp, g: &mut Ghostty) -> Option<String> {
             return Some(format!("第 {y} 行的续行标记：kelp {a}，libghostty {b}"));
         }
     }
-    let (kh, gh) = (k.history_lines(), g.history_lines());
+    let kh = k.history_lines();
+    if none {
+        return (!kh.is_empty()).then(|| format!("没有 scrollback，kelp 却有 {} 行", kh.len()));
+    }
+    let gh = g.history_lines();
     if kh.len() != gh.len() {
         return Some(format!(
             "scrollback 行数：kelp {}，libghostty {}",
@@ -132,36 +147,64 @@ fn compare(k: &mut Kelp, g: &mut Ghostty) -> Option<String> {
 fn random_reflow_matches_libghostty() {
     let mut rng = Rng(0x7e5f);
     let mut failures = Vec::new();
-    for _ in 0..3000 {
+    // 最后 1000 例主屏没有 scrollback（上限 0）：排在后面，前 3000 例的随机序列不变。
+    for i in 0..4000 {
+        let none = i >= 3000;
         let (cols, rows) = (2 + rng.below(30) as u16, 1 + rng.below(10) as u16);
         let first = input(&mut rng);
-        let mut k = Kelp::new(cols, rows, 1 << 20);
-        let mut g = Ghostty::new(cols, rows, Scrollback::Lines(10_000));
+        let (mut k, mut g) = if none {
+            (
+                Kelp::new(cols, rows, 0),
+                Ghostty::new(cols, rows, Scrollback::Bytes(0)),
+            )
+        } else {
+            (
+                Kelp::new(cols, rows, 1 << 20),
+                Ghostty::new(cols, rows, Scrollback::Lines(10_000)),
+            )
+        };
         k.feed(first.as_bytes());
         g.feed(first.as_bytes());
-        let mut log = format!("{cols}x{rows} {first:?}");
+        let sb = if none { " 无 scrollback" } else { "" };
+        let mut log = format!("{cols}x{rows}{sb} {first:?}");
         let (mut awm, mut width, mut widest) = (autowrap(true, &first), cols, cols);
-        let mut bad = compare(&mut k, &mut g);
+        let mut alt_used = ALT_ON.iter().any(|on| first.contains(on));
+        let mut since = first.clone();
+        let mut bad = compare(&mut k, &mut g, none);
         for _ in 0..1 + rng.below(5) {
             if bad.is_some() {
                 break;
             }
             let (c, r) = (2 + rng.below(39) as u16, 1 + rng.below(12) as u16);
-            if c > width && c <= widest && (k.terminal().is_alt_screen() || !awm) {
+            if c > width && c <= widest && (alt_used || !awm) {
                 break;
             }
+            // 没有 scrollback 时 libghostty 的 history 里还可能留着行（提示符下的 ED 2 推进去的），下一次
+            // resize 时它们参加 reflow 再删掉，kelp 不留（差异清单 no-scrollback-ed2-prompt-rows）。在
+            // alt screen 上时读不到主屏的 history，只要上次 resize 以来有过 ED 2 和 OSC 133 就停。
+            if none
+                && (!g.history_lines().is_empty()
+                    || (g.dump().alt_screen
+                        && since.contains("\x1b[2J")
+                        && since.contains("\x1b]133;")))
+            {
+                break;
+            }
+            since.clear();
             (width, widest) = (c, widest.max(c));
             k.resize(c, r);
             g.resize(c, r);
             log.push_str(&format!(" → {c}x{r}"));
-            bad = compare(&mut k, &mut g);
+            bad = compare(&mut k, &mut g, none);
             if bad.is_none() {
                 let more = input(&mut rng);
                 k.feed(more.as_bytes());
                 g.feed(more.as_bytes());
                 awm = autowrap(awm, &more);
+                alt_used |= ALT_ON.iter().any(|on| more.contains(on));
+                since.push_str(&more);
                 log.push_str(&format!(" {more:?}"));
-                bad = compare(&mut k, &mut g);
+                bad = compare(&mut k, &mut g, none);
             }
         }
         if let Some(d) = bad {

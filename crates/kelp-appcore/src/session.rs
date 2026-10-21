@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::dialog::Sheets;
 use crate::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
 use crate::host::{AppEffect, CursorShape, EffectQueue, Host, WindowEffect};
-use crate::input::{HeldKeys, KeyInput, closes_exited_tab};
+use crate::input::{HeldKeys, KeyInput, closes_exited_pane};
 use crate::main_queue::{MainQueue, MainSender, Waker};
 use crate::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
 use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, KeyState, TermEvent, ViewportScroll};
@@ -466,11 +466,13 @@ impl Session {
         self.redraw();
     }
 
-    /// 某个 tab 的 pane 树改了布局：下一帧按新布局 resize 那些 pane，并重画。
+    /// 某个 tab 的 pane 树改了布局：下一帧按新布局 resize 那些 pane，并重画。还原放大、关掉
+    /// 放大时的别的 pane 这类焦点没变的改动，也可能露出原来藏着的 pane，它的 done 算看过了。
     fn panes_relaid(&mut self) {
         if let Some(w) = &mut self.window {
             w.grid.invalidate();
         }
+        self.mark_active_seen();
         self.redraw();
     }
 
@@ -879,8 +881,8 @@ impl Session {
         self.redraw();
     }
 
-    /// 用户看到了活动 tab（切过去、或者窗口重新拿到焦点）：它的 done 不再算未读。
-    /// 分屏时 tab 里画出来的 pane 都看得到（放大时只有放大的那个）。
+    /// 用户看到了活动 tab（切过去、窗口重新拿到焦点，或者布局变了露出了原来藏着的 pane）：
+    /// 它的 done 不再算未读。分屏时 tab 里画出来的 pane 都看得到（[`shown`]）。
     fn mark_active_seen(&mut self) {
         let focused = self.window.as_ref().is_some_and(|w| w.focused);
         let Some(tree) = self.tabs.active().and_then(|id| self.panes.tree(id)) else {
@@ -889,11 +891,11 @@ impl Session {
         if !focused {
             return;
         }
-        let seen = if tree.zoomed() {
-            vec![tree.focused()]
-        } else {
-            tree.panes()
-        };
+        let seen: Vec<PaneId> = tree
+            .panes()
+            .into_iter()
+            .filter(|&id| shown(tree, id))
+            .collect();
         let now = Instant::now();
         for id in seen {
             if let Some(pane) = self.panes.get_mut(id) {
@@ -1683,42 +1685,33 @@ impl Session {
         use crate::attention::{TabView, badge_count, badge_label};
         let focused = self.window.as_ref().is_some_and(|w| w.focused);
         let active = self.tabs.active();
-        // 分屏时汇总 tab 里所有的 pane：角标按 tab 数，跳不跳按 pane 记（attention.rs）。
-        let mut tabs: Vec<TabView> = Vec::new();
+        // 分屏时角标按 tab 数、按 pane 判断，跳不跳按 pane 记（attention.rs）。用户看得到的
+        // pane 和 `mark_active_seen` 算已读的是同一批：活动 tab 里画出来的（[`shown`]），放大时
+        // 藏起来的 pane 算没在看。
+        let mut tabs = Vec::new();
         let mut panes: Vec<TabView<PaneId>> = Vec::new();
         for tab in self.tabs.iter() {
-            let visible = focused && active == Some(tab);
+            let Some(tree) = self.panes.tree(tab) else {
+                continue;
+            };
             let start = panes.len();
-            for id in self
-                .panes
-                .tree(tab)
-                .map(PaneTree::panes)
-                .unwrap_or_default()
-            {
+            for id in tree.panes() {
                 let Some(pane) = self.panes.get(id) else {
                     continue;
                 };
                 panes.push(TabView {
                     tab: id,
                     status: pane.tab_status(now),
-                    visible,
+                    visible: focused && active == Some(tab) && shown(tree, id),
                     agent_done: pane
                         .agent
                         .status(now)
                         .is_some_and(|s| s.state == kelp_agents::AgentState::Done),
                 });
             }
-            let of_tab = &panes[start..];
-            if !of_tab.is_empty() {
-                tabs.push(TabView {
-                    tab,
-                    status: TabStatus::summary(of_tab.iter().map(|v| v.status)),
-                    visible,
-                    agent_done: of_tab.iter().any(|v| v.agent_done),
-                });
-            }
+            tabs.push(start..panes.len());
         }
-        let label = badge_label(badge_count(&tabs));
+        let label = badge_label(badge_count(tabs.into_iter().map(|r| &panes[r])));
         if label != self.dock_badge {
             self.effects.push_app(AppEffect::DockBadge(label.clone()));
             self.dock_badge = label;
@@ -2051,10 +2044,11 @@ impl Session {
         let Some(pane) = self.panes.get(pane_id) else {
             return;
         };
-        // 子进程退出后，按一个普通键关闭这个 tab。
+        // 子进程退出后，按一个普通键关掉这个 pane。分屏时只关它，兄弟 pane 里的程序照常跑；
+        // 最后一个 pane 时 `close_pane` 连 tab 一起关，和分屏之前一样。
         if pane.exited.is_some() {
-            if closes_exited_tab(&input) {
-                self.close_tab(id);
+            if closes_exited_pane(&input) {
+                self.close_pane(pane_id);
             }
             return;
         }
@@ -2753,10 +2747,13 @@ impl Session {
                     }
                 }
                 // 刚点过侧栏开关、还在双击间隔里：是双击的第二下，开关已经挪走了，什么也不做。
+                // 前端给了连击次数而且是单击（比如点完开关马上拖窗口），照常交给标题栏。winit
+                // 前端不给（None），只能按间隔判断。
                 None if self
                     .sidebar_toggled_at
                     .take()
-                    .is_some_and(|at| at.elapsed() < self.double_click) => {}
+                    .is_some_and(|at| at.elapsed() < self.double_click)
+                    && click_count.is_none_or(|n| n >= 2) => {}
                 None => self.titlebar_press(pos),
             }
             return;
@@ -4899,6 +4896,11 @@ fn resize_cursor(axis: Axis) -> CursorShape {
     }
 }
 
+/// 用户看得到 tab 里的这个 pane：画出来了（放大时只有放大的那个）。
+fn shown(tree: &PaneTree, id: PaneId) -> bool {
+    !tree.zoomed() || tree.focused() == id
+}
+
 /// 分屏后一个 pane 至少要放下这么多列、行（splits.md §1）。
 const MIN_PANE_COLUMNS: u16 = 10;
 const MIN_PANE_ROWS: u16 = 3;
@@ -6506,6 +6508,156 @@ mod tests {
         assert!(app.panes.get(first.pane).is_none());
     }
 
+    /// 不带修饰键的普通按键。
+    fn plain_key(c: char) -> KeyInput {
+        let key = kelp_core::Key::Char(c);
+        KeyInput {
+            event: kelp_core::KeyEvent {
+                logical: key,
+                unmodified: key,
+                base_layout: None,
+                location: kelp_core::KeyLocation::Standard,
+                state: KeyState::Press,
+                mods: kelp_core::Modifiers::empty(),
+                text: None,
+            },
+            mods: kelp_core::Modifiers::empty(),
+            physical: crate::input::PhysicalKeyId(0),
+            modifier_only: false,
+        }
+    }
+
+    /// 分屏时在已退出的 pane 里按普通键：只关这个 pane，兄弟 pane 还在、子进程没被挂断。最后
+    /// 一个 pane 照旧连 tab 一起关。
+    #[test]
+    fn a_key_in_an_exited_pane_closes_only_that_pane() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let left = open_fake_tab(&mut app, "exec sleep 30", None);
+        let right = split_fake(&mut app, left.tab, "exec sleep 30");
+        app.main_message(MainMsg::ChildExit(right.pane, None));
+        assert_eq!(app.panes.focused_id(left.tab), Some(right.pane));
+        app.handle_key(plain_key('a'));
+        assert!(app.panes.get(right.pane).is_none());
+        assert!(app.tabs.iter().any(|t| t == left.tab));
+        assert!(
+            app.panes.get(left.pane).is_some_and(|p| p.exited.is_none()),
+            "the sibling still runs"
+        );
+        app.main_message(MainMsg::ChildExit(left.pane, None));
+        app.handle_key(plain_key('a'));
+        assert!(app.tabs.is_empty());
+    }
+
+    /// 给 pane 报一个 agent 状态（像 hook 那样），走状态变了以后的处理。
+    fn report(app: &mut Session, pane: PaneId, state: kelp_agents::AgentState) {
+        let now = Instant::now();
+        assert!(
+            app.panes
+                .get_mut(pane)
+                .unwrap()
+                .agent
+                .on_report(Some(state), None, now)
+        );
+        app.pane_agent_changed(pane);
+    }
+
+    /// 现在的 Dock 角标。
+    #[cfg(target_os = "macos")]
+    fn badge(app: &mut Session) -> Option<String> {
+        app.sync_attention(Instant::now());
+        app.dock_badge.clone()
+    }
+
+    /// Dock 角标按 pane 判断：tab 里一个 pane 是 Error、另一个有没看过的 Done，这个 tab 算进
+    /// 角标（没有窗口，谁都不算正看着）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_dock_badge_counts_a_tab_by_its_panes() {
+        use kelp_agents::AgentState;
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let done = open_fake_tab(&mut app, "exec sleep 30", None);
+        let error = split_fake(&mut app, done.tab, "exec sleep 30");
+        report(&mut app, done.pane, AgentState::Done);
+        report(&mut app, error.pane, AgentState::Error(None));
+        assert_eq!(badge(&mut app).as_deref(), Some("1"));
+        report(&mut app, done.pane, AgentState::Blocked(None));
+        assert_eq!(badge(&mut app).as_deref(), Some("1"), "one tab, not two");
+    }
+
+    /// 放大时藏起来的 pane 算没在看：它的 Done 不算已读，进角标。还原放大（焦点没变）露出它
+    /// 以后就算看过了。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn panes_hidden_by_zoom_are_unseen_until_shown() {
+        use kelp_agents::AgentState;
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let hidden = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let zoomed = split_fake(&mut h.app, hidden.tab, "exec sleep 30");
+        h.app.perform(Action::ZoomPane);
+        report(&mut h.app, hidden.pane, AgentState::Done);
+        let status = |app: &Session| {
+            app.panes
+                .get(hidden.pane)
+                .unwrap()
+                .tab_status(Instant::now())
+        };
+        assert_eq!(status(&h.app), Some(TabStatus::Done));
+        assert_eq!(badge(&mut h.app).as_deref(), Some("1"));
+        h.app.perform(Action::ZoomPane);
+        assert_eq!(h.app.panes.focused_id(hidden.tab), Some(zoomed.pane));
+        assert_eq!(status(&h.app), None);
+        assert_eq!(badge(&mut h.app), None);
+    }
+
+    /// 放大时 ⌘W：关掉放大的 pane，退出放大，焦点给剩下的那个。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn closing_the_zoomed_pane_unzooms() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let first = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let second = split_fake(&mut h.app, first.tab, "exec sleep 30");
+        h.app.perform(Action::ZoomPane);
+        assert!(h.app.panes.tree(first.tab).unwrap().zoomed());
+        h.app.perform(Action::Close);
+        assert!(h.app.panes.get(second.pane).is_none());
+        let tree = h.app.panes.tree(first.tab).unwrap();
+        assert_eq!(
+            (tree.len(), tree.zoomed(), tree.focused()),
+            (1, false, first.pane)
+        );
+    }
+
+    /// pane 上挂着粘贴确认时整个 tab 关掉：确认撤掉，之后迟到的回答不往任何 pane 里粘。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn closing_the_tab_drops_a_paste_waiting_on_its_pane() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let other = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let left = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let right = split_fake(&mut h.app, left.tab, "exec sleep 30");
+        drain(&mut h.app, |_| {});
+        h.app.paste_text("ls\nrm x\n".to_owned());
+        let asked = confirms(&mut h.app);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        h.app.close_tab(left.tab);
+        let mut dismissed = false;
+        drain(&mut h.app, |effect| {
+            dismissed |= matches!(effect, Effect::Window(WIN, WindowEffect::DismissSheet(id)) if id == asked[0].0);
+        });
+        assert!(dismissed);
+        h.app.main_message(MainMsg::DialogResult {
+            id: asked[0].0,
+            answer: Answer::Confirm,
+        });
+        assert_eq!(other.pasted(), Vec::<String>::new());
+        assert!(h.app.panes.get(right.pane).is_none());
+    }
+
     /// 关一个在跑任务的 pane（tab 里还有别的 pane）：问的是 pane，确认了只关它。
     #[test]
     #[cfg(target_os = "macos")]
@@ -7205,12 +7357,18 @@ mod tests {
         }
     }
 
-    /// 左键在 `at`（逻辑 pt，测试窗口的 scale 是 1）按下再松开。
+    /// 左键在 `at`（逻辑 pt，测试窗口的 scale 是 1）按下再松开。前端不给连击次数（winit）。
     #[cfg(target_os = "macos")]
     fn click_at(app: &mut Session, at: (f32, f32)) {
+        clicks_at(app, at, None);
+    }
+
+    /// 同 [`click_at`]，前端给了连击次数。
+    #[cfg(target_os = "macos")]
+    fn clicks_at(app: &mut Session, at: (f32, f32), count: Option<u8>) {
         app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
-        app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
-        app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+        app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, count);
+        app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, count);
     }
 
     /// 选区和鼠标上报：fake 内核收到的 `Select`、`Mouse` 调用。
@@ -7404,6 +7562,7 @@ mod tests {
 
     /// 侧栏开关点了就换位置：双击时第二下落在拖动区上，不能当成双击标题栏（发 TitlebarPress，
     /// 平台层按 clickCount 2 缩放窗口）。展开、折叠两个方向都试；过了双击间隔再点那里，照常拖窗口。
+    /// 前端给了连击次数时只挡第二下：点完开关马上在那里单击（拖窗口）照常交给标题栏。
     #[test]
     #[cfg(target_os = "macos")]
     fn double_clicking_the_sidebar_toggle_does_not_zoom_the_window() {
@@ -7439,11 +7598,113 @@ mod tests {
             assert_eq!(presses(&mut h.app), 0, "collapsed={collapsed}");
             assert_eq!(h.app.sidebar.collapsed, collapsed);
         }
+        // 前端给连击次数：第二下（2）挡掉，单击（1）照常拖窗口。
+        for (count, want) in [(2, 0), (1, 1)] {
+            let at = toggle(&h.app);
+            clicks_at(&mut h.app, at, Some(1));
+            presses(&mut h.app);
+            clicks_at(&mut h.app, at, Some(count));
+            assert_eq!(presses(&mut h.app), want, "count={count}");
+        }
         h.app.set_double_click_interval(Duration::ZERO);
         let at = toggle(&h.app);
         click_at(&mut h.app, at);
         presses(&mut h.app);
         click_at(&mut h.app, at);
         assert_eq!(presses(&mut h.app), 1);
+    }
+
+    /// 分隔条：指针移上去变左右箭头、移开变回来；只按不拖不写状态文件；拖动时指针在哪里都不算
+    /// 悬停；拖到一半失焦就结束，之后移动指针侧栏不再跟着走。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_sidebar_grip_drag_lifecycle() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.toml");
+        app.state_path = Some(path.clone());
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let layout = |app: &Session| {
+            let w = app.window.as_ref().unwrap();
+            tab_layout(w, app.tabs.len(), app.tabs.active_index())
+        };
+        let cursors = |app: &mut Session| {
+            let mut shapes = Vec::new();
+            drain(app, |effect| {
+                if let Effect::Window(_, WindowEffect::SetCursor(shape)) = effect {
+                    shapes.push(shape);
+                }
+            });
+            shapes
+        };
+        let move_to = |app: &mut Session, (x, y): (f32, f32)| {
+            app.pointer_moved(WIN, (f64::from(x), f64::from(y)));
+        };
+        let press = |app: &mut Session, pressed| {
+            app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), pressed, None);
+        };
+        let g = layout(&h.app).grip;
+        assert!(g.w > 0.0);
+        let grip = (g.x + g.w / 2.0, g.y + g.h / 2.0);
+        let grid = (700.0, 300.0);
+
+        cursors(&mut h.app);
+        move_to(&mut h.app, grip);
+        assert_eq!(cursors(&mut h.app), [CursorShape::ColResize]);
+        move_to(&mut h.app, grid);
+        assert_eq!(cursors(&mut h.app), [CursorShape::Default]);
+
+        // 只按不拖：宽度没变，不写文件。
+        let before = h.app.sidebar;
+        move_to(&mut h.app, grip);
+        press(&mut h.app, true);
+        press(&mut h.app, false);
+        assert_eq!(h.app.sidebar, before);
+        assert!(!path.exists());
+
+        // 拖到最窄（夹到 MIN_SIDEBAR）以后指针在侧栏里的 tab 上：不算悬停。
+        let t = layout(&h.app).tabs[0].tab;
+        let over_tab = (140.0, t.y + t.h / 2.0);
+        cursors(&mut h.app);
+        press(&mut h.app, true);
+        move_to(&mut h.app, over_tab);
+        // 用户看到的：拖动中光标一直是左右箭头，不会切回普通箭头或手形。
+        assert!(
+            cursors(&mut h.app)
+                .iter()
+                .all(|shape| *shape == CursorShape::ColResize)
+        );
+        assert_eq!(h.app.sidebar.width, chrome::MIN_SIDEBAR);
+        assert!(!h.app.sidebar.collapsed);
+        assert!(chrome::contains(
+            layout(&h.app).tabs[0].tab,
+            over_tab.0,
+            over_tab.1
+        ));
+        // 还是按下时的分隔条，没换成指针下的 tab。
+        assert_eq!(h.app.window.as_ref().unwrap().tab_hover, Some(Hit::Grip));
+        press(&mut h.app, false);
+        assert_eq!(
+            state_file::load(&path).sidebar_width,
+            Some(chrome::MIN_SIDEBAR)
+        );
+
+        // 拖到一半失焦：拖动结束，之后移动指针侧栏不动。
+        let g = layout(&h.app).grip;
+        move_to(&mut h.app, (g.x + g.w / 2.0, g.y + g.h / 2.0));
+        press(&mut h.app, true);
+        move_to(&mut h.app, (250.0, 300.0));
+        let dragged = h.app.sidebar;
+        h.app.focus_changed(WIN, false);
+        move_to(&mut h.app, (350.0, 300.0));
+        assert_eq!(h.app.sidebar, dragged);
+        // 文件里的宽度取整到 pt。
+        assert_eq!(
+            state_file::load(&path).sidebar_width,
+            Some(dragged.width.round())
+        );
     }
 }
