@@ -29,6 +29,7 @@ mod tabs;
 #[cfg(test)]
 mod test_util;
 mod themes;
+mod view_text;
 
 use winit::event_loop::EventLoop;
 
