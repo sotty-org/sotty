@@ -102,18 +102,18 @@ impl SettingsWindow {
         let snippet = snippet(key, value, &self.themes)
             .ok_or_else(|| format!("Kelp can't set {key} to {value}."))?;
         let backed_up = &mut self.backed_up;
-        let result = config_write::set_checked(&path, &snippet, |old, text| {
-            // 合并后的全文照启动时的规则再读一遍，这一项有问题就不写。
-            let loaded = config::parse_checked(text).map_err(|p| p.join("; "))?;
-            if let Some(problem) = problems_about(&loaded.problems, key).next() {
-                return Err(problem);
-            }
-            if let (Some(old), false) = (old, *backed_up) {
-                backup(&path, old)?;
-                *backed_up = true;
-            }
-            Ok(())
-        });
+        let result = config_write::set_checked(
+            &path,
+            &snippet,
+            |text| check_merged(text, key),
+            |old| {
+                if let (Some(old), false) = (old, *backed_up) {
+                    backup(&path, old)?;
+                    *backed_up = true;
+                }
+                Ok(())
+            },
+        );
         result.map_err(|err| match err {
             SaveError::Syntax => "Fix the syntax error in config.toml first.".to_owned(),
             SaveError::Changed => "config.toml changed while saving. Try again.".to_owned(),
@@ -125,7 +125,7 @@ impl SettingsWindow {
     pub fn view(&self) -> Value {
         let file = self.read();
         let (config, problems, problem) = match file {
-            Ok(loaded) => (loaded.config, loaded.problems, None),
+            Ok(checked) => (checked.config, checked.problems, None),
             Err(problem) => (Config::default(), Vec::new(), Some(problem)),
         };
         let page = Page {
@@ -147,13 +147,13 @@ impl SettingsWindow {
     }
 
     /// 现在文件里的配置。读不了、有语法错误时是给用户看的一句话。
-    fn read(&self) -> Result<config::Loaded, String> {
+    fn read(&self) -> Result<config::Checked, String> {
         let Some(path) = &self.path else {
             return Err("Neither XDG_CONFIG_HOME nor HOME is set.".to_owned());
         };
         let shown = display_path(path, &self.env);
         match config::read_file(path) {
-            Ok(None) => Ok(config::Loaded {
+            Ok(None) => Ok(config::Checked {
                 config: Config::default(),
                 problems: Vec::new(),
             }),
@@ -247,18 +247,21 @@ impl SettingsWindow {
 
     /// 主题：跟随系统时 `value` 是 `{light, dark}`，否则是名字。`system` 是打开 "Match System
     /// Appearance" 时要写的值；关掉时界面按当前的明暗取 `value` 的一边。
+    ///
+    /// 名字换成列表里的写法（文件里可能写的是 `dracula`），下拉里才选得中、不多出一项。
     fn theme_item(&self, page: &Page) -> Value {
+        let shown = |name: &str| {
+            listed_theme(&self.themes, name).map_or_else(|| name.to_owned(), |t| t.name.clone())
+        };
         let (value, system) = match &page.config.theme {
             ThemeSpec::System { light, dark } => {
-                let both = json!({ "light": light, "dark": dark });
+                let both = json!({ "light": shown(light), "dark": shown(dark) });
                 (both.clone(), both)
             }
             ThemeSpec::Fixed(name) => {
+                let name = shown(name);
                 // 固定的那个留在它自己那一边，另一边用默认的。
-                let dark = self
-                    .themes
-                    .iter()
-                    .find(|t| themes::normalize(&t.name) == themes::normalize(name))
+                let dark = listed_theme(&self.themes, &name)
                     .is_some_and(|t| t.theme.appearance == Appearance::Dark);
                 let system = if dark {
                     json!({ "light": config::DEFAULT_LIGHT_THEME, "dark": name })
@@ -290,7 +293,7 @@ impl SettingsWindow {
 /// 一页的设置项都从同一份配置和问题里取。
 struct Page<'a> {
     config: &'a Config,
-    problems: &'a [String],
+    problems: &'a [config::Problem],
 }
 
 impl Page<'_> {
@@ -389,17 +392,38 @@ fn capitalized(s: &str) -> String {
         .unwrap_or_default()
 }
 
-/// 问题是不是关于 `key`（`节.键`，或者顶层的 `theme`）的：`font.size 900 is outside …`、
-/// `2 font.fallback names are …`、`theme.light is empty`，以及整节不能用的 `font should be a table`。
-/// 返回的问题去掉了结尾"用什么值代替"的说明。
-fn problems_about<'a>(problems: &'a [String], key: &'a str) -> impl Iterator<Item = String> + 'a {
-    let section = key.split_once('.').map_or(key, |(s, _)| s);
-    config::problem_keys(problems).into_iter().filter(move |p| {
-        p.starts_with(&format!("{key} "))
-            || p.starts_with(&format!("{key}."))
-            || p.contains(&format!(" {key} "))
-            || (section != key && p.starts_with(&format!("{section} ")))
-    })
+/// `key`（`节.键`，或者顶层的 `theme`）这一项的问题：记在它上面的、记在它下面一层的
+/// （`theme.light`），和它所在的整节不能用的（`font should be a table`）。
+fn problems_about<'a>(
+    problems: &'a [config::Problem],
+    key: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    let under = |inner: &str, outer: &str| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.starts_with('.'))
+    };
+    problems
+        .iter()
+        .filter(move |p| p.key == key || under(&p.key, key) || under(key, &p.key))
+        .map(|p| p.text.clone())
+}
+
+/// 合并后的全文照启动时的规则再读一遍，`key` 这一项有问题就不写。显示的问题有条数上限，这里
+/// 用的是不截断的那份：文件里一堆不认识的键挤不掉这一项的问题。
+fn check_merged(text: &str, key: &str) -> Result<(), String> {
+    let checked = config::parse_checked(text).map_err(|p| p.join("; "))?;
+    match problems_about(&checked.problems, key).next() {
+        Some(problem) => Err(problem),
+        None => Ok(()),
+    }
+}
+
+/// 列出的主题里和 `name` 是同一个的。配置按 [`themes::normalize`] 之后的名字找主题，
+/// `dracula` 和 `Dracula` 是同一个。
+fn listed_theme<'a>(themes: &'a [ThemeEntry], name: &str) -> Option<&'a ThemeEntry> {
+    let key = themes::normalize(name);
+    themes.iter().find(|t| themes::normalize(&t.name) == key)
 }
 
 /// 设置项的值怎么写进配置。
@@ -413,7 +437,7 @@ enum Kind {
     Names,
     /// [`Limits::OneOf`] 里的一个。
     Choice,
-    /// 主题名，或者 `{ light, dark }`：必须是列出的主题。
+    /// 主题名，或者 `{ light, dark }`：必须是列出的主题，写成列表里的写法。
     Theme,
 }
 
@@ -434,17 +458,16 @@ const KEYS: &[(&str, Kind)] = &[
 /// `key = value` 转成要合并的 TOML 片段，比如 `[font]\nsize = 14\n`。不能写时是 None。
 fn snippet(key: &str, value: &Value, themes: &[ThemeEntry]) -> Option<String> {
     let &(_, kind) = KEYS.iter().find(|(k, _)| *k == key)?;
+    // 和解析配置的规则一样：不能是空的，不能太长。
     let name = |v: &Value| {
         v.as_str()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty() && s.chars().count() <= config::MAX_NAME_CHARS)
             .map(config::toml_string)
     };
     let theme = |v: &Value| {
-        let s = v.as_str()?;
-        themes
-            .iter()
-            .any(|t| t.name == s)
-            .then(|| config::toml_string(s))
+        Some(config::toml_string(
+            &listed_theme(themes, v.as_str()?)?.name,
+        ))
     };
     let text = match kind {
         Kind::Bool => value.as_bool()?.to_string(),
@@ -462,7 +485,8 @@ fn snippet(key: &str, value: &Value, themes: &[ThemeEntry]) -> Option<String> {
         Kind::Name => name(value)?,
         Kind::Names => {
             let names = value
-                .as_array()?
+                .as_array()
+                .filter(|list| list.len() <= config::MAX_FALLBACK)?
                 .iter()
                 .map(name)
                 .collect::<Option<Vec<_>>>()?;
@@ -501,16 +525,16 @@ fn number_text(n: f32) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
-/// 写进 [`BACKUP_NAME`]，覆盖上一份。
+/// 写进 [`BACKUP_NAME`]，覆盖上一份，权限和 config.toml 一样。备份名是符号链接时换掉的是链接
+/// 本身，不顺着它写到别的文件上。
 fn backup(config: &Path, bytes: &[u8]) -> Result<(), String> {
-    let path = config.with_file_name(BACKUP_NAME);
-    let result = match kelp_import::write::replace(&path, bytes) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            kelp_import::write::install_new(&path, bytes)
-        }
-        result => result,
-    };
-    result.map_err(|err| format!("Could not back up config.toml: {err}"))
+    let permissions = std::fs::metadata(config).ok().map(|m| m.permissions());
+    kelp_import::write::overwrite(
+        &config.with_file_name(BACKUP_NAME),
+        bytes,
+        permissions.as_ref(),
+    )
+    .map_err(|err| format!("Could not back up config.toml: {err}."))
 }
 
 /// 自带主题加 `user_dir` 里的 `*.toml`，按名字排序。用户的主题和自带的重名时用户的那个。
@@ -855,6 +879,10 @@ mod tests {
             ("font.size", json!(null)),
             ("font.family", json!("  ")),
             ("font.fallback", json!(["Menlo", 3])),
+            // 照解析配置的规则：名字最长 256 个字符，回退字体最多 16 个。
+            ("font.family", json!("x".repeat(300))),
+            ("font.fallback", json!(["x".repeat(300)])),
+            ("font.fallback", json!(vec!["Menlo"; 17])),
             ("window.tab_position", json!("bottom")),
             ("theme", json!("No Such Theme")),
             ("theme", json!({ "light": "Nord" })),
@@ -875,19 +903,85 @@ mod tests {
         assert_eq!(window.view()["notice"], Value::Null);
     }
 
-    /// 片段本身看不出来、照启动时的规则读才有问题的值（太长的字体名）：合并后的全文再读一遍时
-    /// 拦下，提示是 config.rs 的那句话。
+    /// 合并后的全文照启动时的规则再读一遍，这一项有问题就拦下，提示是 config.rs 的那句话。文件里
+    /// 不认识的键再多也挤不掉它：显示的问题最多 16 条，这里用的是不截断的那份。（片段这一层已经
+    /// 挡住了这些值，所以直接查 `check_merged`。）
     #[test]
     fn the_merged_file_is_checked_before_writing() {
-        let before = "[font]\nsize = 13\n";
-        let home = Home::new(Some(before));
-        let mut window = home.window();
-        set(&mut window, "font.family", json!("x".repeat(300)));
-        assert_eq!(home.text(), before);
-        assert_eq!(home.backup(), None);
+        let unknown: String = (0..40).map(|i| format!("unknown{i} = 1\n")).collect();
+        for (key, text, problem) in [
+            (
+                "font.family",
+                format!("{unknown}[font]\nfamily = \"{}\"\n", "x".repeat(300)),
+                "font.family is longer than 256 characters",
+            ),
+            (
+                "font.fallback",
+                format!(
+                    "{unknown}[font]\nfallback = [{}]\n",
+                    ["\"Menlo\""; 20].join(", ")
+                ),
+                "font.fallback lists 20 fonts; only the first 16 are used",
+            ),
+            (
+                "font.size",
+                format!("{unknown}[font]\nsize = 900\n"),
+                "font.size 900 is outside 4–200",
+            ),
+            (
+                "theme",
+                format!("theme = {{ light = \"\", dark = \"Nord\" }}\n{unknown}"),
+                "theme.light is empty",
+            ),
+        ] {
+            assert_eq!(check_merged(&text, key), Err(problem.to_owned()), "{key}");
+            let shown = config::parse(&text).problems;
+            assert!(
+                !shown.iter().any(|p| p.starts_with(problem)),
+                "{key}: the shown problems should have been cut: {shown:?}"
+            );
+        }
+        let fine = format!("{unknown}[font]\nsize = 14\n");
+        assert_eq!(check_merged(&fine, "font.size"), Ok(()));
+    }
+
+    /// 能改的每一项写错了，问题都对得到它身上，不沾别的项；整节写错时这一节的每一项都带着。
+    #[test]
+    fn every_setting_gets_its_own_problems() {
+        for &(key, _) in KEYS {
+            let (wrong, broken) = match key.split_once('.') {
+                Some((section, field)) => (
+                    format!("[{section}]\n{field} = {{}}\n"),
+                    format!("{section} = 1\n"),
+                ),
+                None => (format!("{key} = 1\n"), format!("{key} = {{ light = 1 }}\n")),
+            };
+            let checked = config::parse_checked(&wrong).unwrap();
+            assert_eq!(problems_about(&checked.problems, key).count(), 1, "{wrong}");
+            for &(other, _) in KEYS.iter().filter(|(k, _)| *k != key) {
+                assert_eq!(
+                    problems_about(&checked.problems, other).count(),
+                    0,
+                    "{other} in {wrong}"
+                );
+            }
+            let checked = config::parse_checked(&broken).unwrap();
+            assert_eq!(
+                problems_about(&checked.problems, key).count(),
+                1,
+                "{broken}"
+            );
+        }
+    }
+
+    /// 不认识的键再多，设置项下面的问题也照样显示。
+    #[test]
+    fn many_unknown_keys_do_not_hide_a_problem() {
+        let unknown: String = (0..40).map(|i| format!("unknown{i} = 1\n")).collect();
+        let home = Home::new(Some(&format!("{unknown}[font]\nsize = 900\n")));
         assert_eq!(
-            window.view()["notice"],
-            "font.family is longer than 256 characters"
+            item(&home.window().view(), "font.size")["problem"],
+            "font.size 900 is outside 4–200"
         );
     }
 
@@ -1026,6 +1120,125 @@ mod tests {
         assert_eq!(dracula["palette"].as_array().unwrap().len(), 6);
         set(&mut window, "theme", json!("My Nord"));
         assert_eq!(home.text(), "theme = \"My Nord\"\n");
+    }
+
+    /// 文件里的主题名和列表里的写法不同（手写的 `dracula`，Import 写的文件名 `harbor-night`），
+    /// 配置照样找得到：界面上选得中，写回去用列表里的写法。
+    #[test]
+    fn theme_names_match_the_way_the_config_finds_them() {
+        let home = Home::new(Some("theme = \"dracula\"\n"));
+        let mut window = home.window();
+        let theme = item(&window.view(), "theme");
+        assert_eq!(theme["value"], "Dracula");
+        assert_eq!(
+            theme["system"],
+            json!({ "light": "Kelp Light", "dark": "Dracula" })
+        );
+        set(&mut window, "theme", theme["system"].clone());
+        assert_eq!(window.view()["notice"], Value::Null);
+        assert_eq!(
+            home.text(),
+            "theme = { light = \"Kelp Light\", dark = \"Dracula\" }\n"
+        );
+        set(
+            &mut window,
+            "theme",
+            json!({ "light": "solarized light", "dark": "NORD" }),
+        );
+        assert_eq!(
+            home.text(),
+            "theme = { light = \"Solarized Light\", dark = \"Nord\" }\n"
+        );
+
+        let themes = home.dir.path().join(".config/kelp/themes");
+        fs::create_dir_all(&themes).unwrap();
+        let src = kelp_render::theme::builtin_themes()
+            .iter()
+            .find(|(n, _)| *n == "Nord")
+            .unwrap()
+            .1;
+        fs::write(
+            themes.join("harbor-night.toml"),
+            src.replacen("name = \"Nord\"", "name = \"Harbor Night\"", 1),
+        )
+        .unwrap();
+        fs::write(
+            home.config(),
+            "theme = { light = \"Kelp Light\", dark = \"harbor-night\" }\n",
+        )
+        .unwrap();
+        let mut window = home.window();
+        let theme = item(&window.view(), "theme");
+        assert_eq!(
+            theme["value"],
+            json!({ "light": "Kelp Light", "dark": "Harbor Night" })
+        );
+        set(&mut window, "theme", json!("harbor-night"));
+        assert_eq!(home.text(), "theme = \"Harbor Night\"\n");
+    }
+
+    /// 备份名是符号链接时换掉链接本身：断掉的链接挡不住写设置，好的链接指向的文件不被覆盖。
+    /// 备份的权限和 config.toml 一样。
+    #[test]
+    fn a_link_at_the_backup_name_is_replaced_not_followed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        for target in ["missing.toml", "mine.toml"] {
+            let home = Home::new(Some("[font]\nsize = 13\n"));
+            fs::set_permissions(home.config(), fs::Permissions::from_mode(0o600)).unwrap();
+            let dir = home.config().parent().unwrap().to_owned();
+            if target == "mine.toml" {
+                fs::write(dir.join(target), "keep me\n").unwrap();
+            }
+            symlink(dir.join(target), dir.join(BACKUP_NAME)).unwrap();
+            let mut window = home.window();
+            set(&mut window, "font.size", json!(14));
+            assert_eq!(window.view()["notice"], Value::Null, "{target}");
+            assert_eq!(home.text(), "[font]\nsize = 14\n");
+            let backup = fs::symlink_metadata(dir.join(BACKUP_NAME)).unwrap();
+            assert!(backup.is_file(), "{target}");
+            assert_eq!(backup.permissions().mode() & 0o7777, 0o600);
+            assert_eq!(home.backup().as_deref(), Some("[font]\nsize = 13\n"));
+            if target == "mine.toml" {
+                assert_eq!(fs::read_to_string(dir.join(target)).unwrap(), "keep me\n");
+            }
+        }
+    }
+
+    /// 页名、节名、设置项的名字、按钮和下拉的选项都是 title-style（AGENTS.md）。整句的说明不在
+    /// 其中（`note`、Import 页的 `intro`、`no_source`）。
+    #[test]
+    fn labels_are_title_style() {
+        fn walk(value: &Value, out: &mut Vec<String>) {
+            match value {
+                Value::Object(map) => {
+                    for (key, v) in map {
+                        match (key.as_str(), v) {
+                            // 主题的名字是数据，不是文案。
+                            ("themes", _) => {}
+                            ("title" | "button" | "name", Value::String(s)) => out.push(s.clone()),
+                            ("labels", Value::Object(labels)) => {
+                                for (label, text) in labels {
+                                    if !["intro", "no_source"].contains(&label.as_str()) {
+                                        out.extend(text.as_str().map(str::to_owned));
+                                    }
+                                }
+                            }
+                            (_, v) => walk(v, out),
+                        }
+                    }
+                }
+                Value::Array(list) => list.iter().for_each(|v| walk(v, out)),
+                _ => {}
+            }
+        }
+        let home = Home::new(Some("[window]\ntab_position = \"left\"\n"));
+        let mut labels = Vec::new();
+        walk(&home.window().view(), &mut labels);
+        assert!(labels.len() > 40, "{labels:?}");
+        for label in &labels {
+            assert_eq!(crate::test_util::title_style(label), Ok(()));
+        }
     }
 
     #[test]

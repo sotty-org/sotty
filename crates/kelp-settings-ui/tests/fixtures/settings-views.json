@@ -2,6 +2,17 @@
   {
     "import": {
       "can_import": false,
+      "labels": {
+        "choose_file": "Choose File…",
+        "files": "Files to Write",
+        "import": "Import",
+        "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+        "no_source": "No source selected.",
+        "open_settings_file": "Open Settings File",
+        "read_from": "Read From",
+        "reveal": "Show in Finder",
+        "title": "Import from Another Terminal"
+      },
       "preview": null,
       "sources": [
         {
@@ -428,6 +439,17 @@
   {
     "import": {
       "can_import": false,
+      "labels": {
+        "choose_file": "Choose File…",
+        "files": "Files to Write",
+        "import": "Import",
+        "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+        "no_source": "No source selected.",
+        "open_settings_file": "Open Settings File",
+        "read_from": "Read From",
+        "reveal": "Show in Finder",
+        "title": "Import from Another Terminal"
+      },
       "preview": null,
       "sources": [
         {
@@ -870,6 +892,17 @@
   {
     "import": {
       "can_import": false,
+      "labels": {
+        "choose_file": "Choose File…",
+        "files": "Files to Write",
+        "import": "Import",
+        "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+        "no_source": "No source selected.",
+        "open_settings_file": "Open Settings File",
+        "read_from": "Read From",
+        "reveal": "Show in Finder",
+        "title": "Import from Another Terminal"
+      },
       "preview": null,
       "sources": [
         {
@@ -1296,6 +1329,17 @@
   {
     "import": {
       "can_import": false,
+      "labels": {
+        "choose_file": "Choose File…",
+        "files": "Files to Write",
+        "import": "Import",
+        "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+        "no_source": "No source selected.",
+        "open_settings_file": "Open Settings File",
+        "read_from": "Read From",
+        "reveal": "Show in Finder",
+        "title": "Import from Another Terminal"
+      },
       "preview": null,
       "sources": [
         {

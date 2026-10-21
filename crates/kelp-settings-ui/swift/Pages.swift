@@ -3,6 +3,7 @@
 // （settings-pages.md §3.1、§3.2）。表单卡片是内容层，不加玻璃。
 
 import AppKit
+import CoreText
 import SwiftUI
 
 struct SettingsView: View {
@@ -304,17 +305,24 @@ struct SliderRow: View {
     }
 }
 
-/// 系统里的字体：等宽字体给主字体用，全部给回退字体用。第一次用到时才列。
+/// 系统里的字体族：等宽的给主字体用，全部给回退字体用。第一次用到时才列，按名字排序。
+///
+/// 用 CoreText 查：NSFontManager 列字体族、再逐个建 NSFont 看 isFixedPitch，207 个字体族要约
+/// 90 ms，CoreText 列全部加按等宽特征查一共约 14 ms，结果相同（settings-pages.md §4.4）。
 enum Fonts {
-    static let all: [String] = NSFontManager.shared.availableFontFamilies
+    static let all: [String] = sorted((CTFontManagerCopyAvailableFontFamilyNames() as? [String]) ?? [])
 
-    static let monospaced: [String] = all.filter { family in
-        guard
-            let member = NSFontManager.shared.availableMembers(ofFontFamily: family)?.first,
-            let name = member.first as? String,
-            let font = NSFont(name: name, size: 12)
-        else { return false }
-        return font.isFixedPitch
+    static let monospaced: [String] = {
+        let traits = [kCTFontSymbolicTrait: CTFontSymbolicTraits.traitMonoSpace.rawValue] as CFDictionary
+        let descriptor = CTFontDescriptorCreateWithAttributes([kCTFontTraitsAttribute: traits] as CFDictionary)
+        let collection = CTFontCollectionCreateWithFontDescriptors([descriptor] as CFArray, nil)
+        let found = CTFontCollectionCreateMatchingFontDescriptors(collection) as? [CTFontDescriptor] ?? []
+        let families = found.compactMap { CTFontDescriptorCopyAttribute($0, kCTFontFamilyNameAttribute) as? String }
+        return sorted(Array(Set(families)))
+    }()
+
+    private static func sorted(_ names: [String]) -> [String] {
+        names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 }
 

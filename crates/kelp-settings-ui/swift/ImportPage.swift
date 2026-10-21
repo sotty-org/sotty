@@ -10,16 +10,16 @@ struct ImportPageView: View {
     var window: () -> NSWindow?
 
     var body: some View {
+        let labels = model.state.import.labels
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text(title).font(.title2.bold())
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Import from Another Terminal").font(.headline)
-                    Text("Pick a source to see what would change. Nothing is written until you click Import.")
-                        .foregroundStyle(.secondary)
+                    Text(labels.title).font(.headline)
+                    Text(labels.intro).foregroundStyle(.secondary)
                 }
                 SourceList(model: model, choose: chooseFile)
-                PreviewView(preview: model.state.import.preview)
+                PreviewView(preview: model.state.import.preview, labels: labels)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(20)
@@ -74,7 +74,8 @@ struct ImportFooter: View {
     }
 
     private func bar(glass: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let labels = model.state.import.labels
+        return VStack(alignment: .leading, spacing: 10) {
             if let status = model.state.import.status {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     Text(status.text)
@@ -83,14 +84,14 @@ struct ImportFooter: View {
                         .textSelection(.enabled)
                     Spacer()
                     if status.reveal != nil {
-                        Button("Show in Finder", action: model.reveal)
+                        Button(labels.reveal, action: model.reveal)
                     }
                 }
             }
             HStack(spacing: 12) {
-                styled(Button("Open Settings File", action: model.openSettingsFile), glass: glass, prominent: false)
+                styled(Button(labels.openSettingsFile, action: model.openSettingsFile), glass: glass, prominent: false)
                 Spacer()
-                styled(Button("Import", action: model.importNow), glass: glass, prominent: true)
+                styled(Button(labels.import, action: model.importNow), glass: glass, prominent: true)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!model.state.import.canImport)
             }
@@ -146,7 +147,7 @@ struct SourceList: View {
                     .accessibilityAddTraits(source.selected ? [.isButton, .isSelected] : .isButton)
                     .accessibilityAction { if source.enabled { model.select(index) } }
                     if source.choose {
-                        Button("Choose File…", action: choose)
+                        Button(model.state.import.labels.chooseFile, action: choose)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -161,6 +162,7 @@ struct SourceList: View {
 
 struct PreviewView: View {
     var preview: ImportState.PreviewState?
+    var labels: ImportState.Labels
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -179,10 +181,10 @@ struct PreviewView: View {
                         SectionView(section: section)
                     }
                 }
-                FileList(title: "Read From", files: preview.readFrom ?? [])
-                FileList(title: "Files to Write", files: preview.files ?? [])
+                FileList(title: labels.readFrom, files: preview.readFrom ?? [])
+                FileList(title: labels.files, files: preview.files ?? [])
             } else {
-                Text("No source selected.").foregroundStyle(.secondary)
+                Text(labels.noSource).foregroundStyle(.secondary)
             }
         }
     }

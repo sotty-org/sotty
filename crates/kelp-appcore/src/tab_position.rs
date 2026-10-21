@@ -22,7 +22,7 @@ fn save_with(
         "[window]\ntab_position = \"{}\"\n",
         config::tab_position_name(placement)
     );
-    crate::config_write::set_with(path, &snippet, |_, _| Ok(()), before_check)
+    crate::config_write::set_with(path, &snippet, |_| Ok(()), |_| Ok(()), before_check)
 }
 
 #[cfg(test)]

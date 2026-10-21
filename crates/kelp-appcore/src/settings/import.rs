@@ -217,6 +217,17 @@ impl ImportPage {
             "choose": true,
         }));
         json!({
+            "labels": {
+                "title": "Import from Another Terminal",
+                "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+                "choose_file": "Choose File…",
+                "no_source": "No source selected.",
+                "read_from": "Read From",
+                "files": "Files to Write",
+                "reveal": "Show in Finder",
+                "open_settings_file": "Open Settings File",
+                "import": "Import",
+            },
             "sources": sources,
             "preview": self.preview.as_ref().map(|p| match p {
                 Ok(preview) => self.preview_view(preview),

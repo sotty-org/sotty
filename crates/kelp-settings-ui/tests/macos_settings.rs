@@ -267,11 +267,21 @@ mod macos {
             lay_out_every_page();
         }
 
-        // 认不出的 JSON 不崩，当成空窗口。
+        // 认不出的 JSON 不崩，当成空窗口（原因写进系统日志）。
         kelp_settings_ui::update("not json");
+        let labels =
+            "title intro choose_file no_source read_from files reveal open_settings_file import";
+        let empty: Value = labels
+            .split(' ')
+            .map(|k| (k.to_owned(), Value::from("")))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
         assert_eq!(
             serde_json::from_str::<Value>(&kelp_settings_ui::state_for_test()).unwrap(),
-            serde_json::json!({ "import": { "can_import": false, "sources": [] }, "pages": [] })
+            serde_json::json!({
+                "import": { "can_import": false, "labels": empty, "sources": [] },
+                "pages": [],
+            })
         );
         lay_out_every_page();
         assert!(all_hidden(), "a window became visible");

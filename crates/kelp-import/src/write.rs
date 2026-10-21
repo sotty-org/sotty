@@ -276,6 +276,23 @@ pub fn install_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+/// 把 `path` 换成一个内容是 `bytes` 的新文件：先写同一个目录里的临时文件，再 rename 过去，读的人
+/// 要么看到旧的，要么看到完整的新的。`path` 不存在时新建。和 [`replace`] 不同，`path` 是符号链接
+/// （断掉的也算）时换掉的是链接本身，不写到它指向的文件。`permissions` 是 None 时用新建文件的
+/// 默认权限。
+pub fn overwrite(
+    path: &Path,
+    bytes: &[u8],
+    permissions: Option<&fs::Permissions>,
+) -> io::Result<()> {
+    let tmp = temp_beside(path, bytes, permissions).map_err(with_path)?;
+    let result = fs::rename(&tmp, path);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// 原子地换掉已有文件的内容：读的人要么看到旧的，要么看到完整的新的。`path` 是符号链接时，先解析
 /// 到真实文件，写在真实文件旁边、rename 到它上面，链接本身不动。保留原文件的权限位；新文件是
 /// 当前用户新建的，属主是当前用户，扩展属性和 ACL 不保留。
@@ -615,6 +632,29 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(names(dir), ["config.toml", "link.toml", "reference"]);
+    }
+
+    /// 链接（好的、断的）换成文件，链接指向的文件不动；权限照给的设。
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_replaces_a_link_itself() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("target"), "mine").unwrap();
+        symlink(dir.join("target"), dir.join("good")).unwrap();
+        symlink(dir.join("missing"), dir.join("broken")).unwrap();
+        let mode = fs::Permissions::from_mode(0o600);
+        for name in ["good", "broken", "new"] {
+            overwrite(&dir.join(name), b"backup", Some(&mode)).unwrap();
+            let meta = fs::symlink_metadata(dir.join(name)).unwrap();
+            assert!(meta.is_file(), "{name}");
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o600, "{name}");
+            assert_eq!(fs::read(dir.join(name)).unwrap(), b"backup");
+        }
+        assert_eq!(fs::read(dir.join("target")).unwrap(), b"mine");
+        assert_eq!(names(dir), ["broken", "good", "new", "target"]);
     }
 
     #[cfg(unix)]

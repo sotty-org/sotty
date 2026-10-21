@@ -24,26 +24,30 @@ pub enum SaveError {
 /// 把 `snippet`（比如 `"[font]\nsize = 14\n"`）合并进 `path`。文件不存在时先写出模板再填。
 /// 值已经是这样时不碰文件。
 pub fn set(path: &Path, snippet: &str) -> Result<(), SaveError> {
-    set_checked(path, snippet, |_, _| Ok(()))
+    set_checked(path, snippet, |_| Ok(()), |_| Ok(()))
 }
 
-/// [`set`]，写之前先把原文和合并后的全文交给 `check`；它返回 `Err` 时不写，那句话成为
-/// [`SaveError::Other`]。原文是 `None`：文件原来不存在，刚写出了模板（拒绝时模板留着）。
+/// [`set`]，多两步，各自返回 `Err` 时都不写，那句话成为 [`SaveError::Other`]：
+/// - 合并完先把全文交给 `check`；
+/// - 确认文件这期间没变之后、写之前，把原文交给 `before_write`（备份用）。原文是 `None`：文件
+///   原来不存在，刚写出了模板（拒绝时模板留着）。
 pub fn set_checked(
     path: &Path,
     snippet: &str,
-    check: impl FnOnce(Option<&[u8]>, &str) -> Result<(), String>,
+    check: impl FnOnce(&str) -> Result<(), String>,
+    before_write: impl FnOnce(Option<&[u8]>) -> Result<(), String>,
 ) -> Result<(), SaveError> {
-    set_with(path, snippet, check, || {})
+    set_with(path, snippet, check, before_write, || {})
 }
 
-/// [`set_checked`]；`before_check` 在合并完、再读一次文件之前调用，测试用它模拟用户这时存了
-/// 文件。
+/// [`set_checked`]；`before_reread` 在 `check` 之后、再读一次文件之前调用，测试用它模拟用户
+/// 这时存了文件。
 pub(crate) fn set_with(
     path: &Path,
     snippet: &str,
-    check: impl FnOnce(Option<&[u8]>, &str) -> Result<(), String>,
-    before_check: impl FnOnce(),
+    check: impl FnOnce(&str) -> Result<(), String>,
+    before_write: impl FnOnce(Option<&[u8]>) -> Result<(), String>,
+    before_reread: impl FnOnce(),
 ) -> Result<(), SaveError> {
     let mut created = false;
     let config = match edit::read(path).map_err(read_error)? {
@@ -60,13 +64,14 @@ pub(crate) fn set_with(
     if text.as_bytes() == config.bytes {
         return Ok(());
     }
-    check((!created).then_some(&config.bytes[..]), &text).map_err(SaveError::Other)?;
-    // 不是原子的，只是把空档缩到一次读文件那么短。
-    before_check();
+    check(&text).map_err(SaveError::Other)?;
+    // 不是原子的，只是把空档缩到一次读文件（加上备份）那么短。
+    before_reread();
     let now = edit::read(path).map_err(read_error)?;
     if now.is_none_or(|now| now.bytes != config.bytes) {
         return Err(SaveError::Changed);
     }
+    before_write((!created).then_some(&config.bytes[..])).map_err(SaveError::Other)?;
     kelp_import::write::replace(&config.path, text.as_bytes())
         .map_err(|e| SaveError::Other(e.to_string()))
 }
@@ -89,12 +94,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("kelp/config.toml");
         let checked = std::cell::Cell::new(false);
-        set_checked(&path, "[font]\nsize = 15\n", |old, _| {
-            // 原来没有文件：没有原文可备份。
-            assert_eq!(old, None);
-            checked.set(true);
-            Ok(())
-        })
+        set_checked(
+            &path,
+            "[font]\nsize = 15\n",
+            |_| Ok(()),
+            |old| {
+                // 原来没有文件：没有原文可备份。
+                assert_eq!(old, None);
+                checked.set(true);
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(checked.get());
         let want = config::template()
@@ -115,11 +125,15 @@ mod tests {
         let before = "# mine\n[font]\nsize = 14\n";
         std::fs::write(&path, before).unwrap();
         let seen = std::cell::RefCell::new(String::new());
-        let result = set_checked(&path, "[font]\nsize = 900\n", |old, text| {
-            assert_eq!(old, Some(before.as_bytes()));
-            *seen.borrow_mut() = text.to_owned();
-            Err("font.size 900 is outside 4–200".to_owned())
-        });
+        let result = set_checked(
+            &path,
+            "[font]\nsize = 900\n",
+            |text| {
+                *seen.borrow_mut() = text.to_owned();
+                Err("font.size 900 is outside 4–200".to_owned())
+            },
+            |_| panic!("asked to back up a rejected change"),
+        );
         assert_eq!(
             result,
             Err(SaveError::Other(
@@ -136,6 +150,51 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.toml");
         std::fs::write(&path, "[font]\nsize = 14\n").unwrap();
-        set_checked(&path, "[font]\nsize = 14\n", |_, _| panic!("checked")).unwrap();
+        set_checked(
+            &path,
+            "[font]\nsize = 14\n",
+            |_| panic!("checked"),
+            |_| panic!("asked to back up"),
+        )
+        .unwrap();
+    }
+
+    /// 文件在检查之后变了：不写，也不让备份（备份的就不是写之前的那份了）。`before_write` 拿到的
+    /// 是原文，它拒绝时同样不写。
+    #[test]
+    fn a_file_changed_after_the_check_is_neither_backed_up_nor_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[font]\nsize = 14\n").unwrap();
+        let result = set_with(
+            &path,
+            "[font]\nsize = 15\n",
+            |_| Ok(()),
+            |_| panic!("asked to back up"),
+            || std::fs::write(&path, "[font]\nsize = 16\n").unwrap(),
+        );
+        assert_eq!(result, Err(SaveError::Changed));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[font]\nsize = 16\n"
+        );
+
+        let result = set_checked(
+            &path,
+            "[font]\nsize = 15\n",
+            |_| Ok(()),
+            |old| {
+                assert_eq!(old, Some(&b"[font]\nsize = 16\n"[..]));
+                Err("no room for the backup".to_owned())
+            },
+        );
+        assert_eq!(
+            result,
+            Err(SaveError::Other("no room for the backup".to_owned()))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[font]\nsize = 16\n"
+        );
     }
 }

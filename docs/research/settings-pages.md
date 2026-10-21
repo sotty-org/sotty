@@ -204,10 +204,11 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
       - **已修**（`edit.rs` 的 `reshape`、`header_comment_first`、`header_at_top`）：节和值互换时，清掉键按旧写法记的空白，旧写法前的注释跟着键走；根级原来没有值时，文件开头的注释（和表头隔着空行的那段）挪到新的根级值前面，紧挨着表头的注释留给那一节，和 `commented.rs` 的规则一致；唯一的根级值换成节时，去掉文件开头多出来的空行。测试见 `edit.rs` 末尾的 4 个，三处改动各自去掉时都有测试失败（变异检查）。
       - 已知的限制：值换成节（片段里写 `[theme]` 节）时，新节排在文件最后，原来值前面的注释跟着它走，包括文件开头的注释。设置窗口和 Import 生成的 `theme` 都是字符串或内联表，碰不到这种情况。
       - kelp-f6 复查后的补充（B1 和两处排版）：节换成值时只带走紧挨表头的那段注释，其余的留在原处（`leave_in_place`）；根级已有值时，带过来的注释前空一行；文件只有一段注释时，新值和它之间空一行（`commented.rs`）。测试见 `edit.rs` 末尾的 3 个，三处改动各自去掉时，都只有对应的那个测试失败。B2 只写进文档（settings-window.md §3）。
+      - ac9 复查后的补充（`leave_in_place`）：后面的表头也算 `[[…]]` 表数组的每一项，原来留下的注释会跳过它跑到文件末尾；被换掉的是第一节时，留下的注释（文件开头的注释，或者根级值后面的注释）放到换成的值前面，原来会跑到值后面。测试是 `edit.rs` 末尾新加的 3 个。
     - `[theme]` 节里只改 dark（片段写成内联表）：只换了 `dark` 那一行，节的写法不变。
     - 字符串改回 `{ light, dark }`、点号写法 `theme.light = …` 改成字符串、`fallback` 数组整个替换（行尾注释保留）：结果都正确。
   - 生效靠热重载：写完文件，现有的文件监视读到改动，走 `reload` 重新应用。设置窗口的状态在重载之后由 Rust 重新推一次。用户在编辑器里改了文件，窗口里的值也跟着变。
-  - **备份**：建议改单个键时不备份，和 "Move Tabs to …" 一样。理由是每次只改一个键，注释和格式都保留，用户在文件里一眼看得出改了什么；滑块、开关点几下就会攒出一堆备份文件。Import 一次改很多键，照旧先备份。kelp-ac 同意不备份：写入前会再读一次文件并比较（见下），不会盖掉用户的手改，最坏的结果只是一个键的值不对，在窗口里就能改回来。【待定】kelp-f6 定。
+  - **备份**：已定，见 4.0 第 5 条：不是每改一个键都备份，每次打开窗口后第一次写之前备份一次，名字固定。实现见 4.4。
   - **写的频率**：滑块只在松手时写，数字框在回车或失焦时写，开关和下拉每次改都写。【实测】Import 合并加写入一次 2–4 ms（settings-window.md §4.1，barrier fsync），主线程同步做可以。
   - 合并或写入失败（文件被改成语法错误、不是普通文件、没有写权限）：不写，状态里给 `problem`，那一项回到文件里的值。
   - **写之前再读一次**：照 `tab_position::save` 的做法（读 → 合并 → 再读一次、和第一次比 → `write::replace`），变了就报 `Changed`、不写，免得盖掉用户刚在编辑器里存的内容。建议把 `tab_position::save` 推广成 `config_write::set(path, snippet)`，右键菜单和设置窗口共用，`SaveError` 原样沿用。
@@ -226,21 +227,24 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
 【事实】下面是代码里实际的样子，和 4.2 不一致的地方以这里为准。
 
 - `config::limits(key)`（79efdfd4）：`Limits::Number { min, max, step }` 或 `Limits::OneOf(&[…])`。数值直接引用解析用的常量；测试检查范围两端能解析、往外一步有问题，`OneOf` 的取值和解析认的一致。
-- `config_write::set(path, snippet)`、`set_checked(path, snippet, check)`（7b745b5f）：从 `tab_position::save` 推广而来，`tab_position::save` 改成调用它，`SaveError` 原样重新导出。`check` 拿到原文（文件原来不存在时是 `None`）和合并后的全文，返回 `Err` 时不写。
+- `config_write::set(path, snippet)`、`set_checked(path, snippet, check, before_write)`（7b745b5f，ac9 复查后改了顺序）：从 `tab_position::save` 推广而来，`tab_position::save` 改成调用它，`SaveError` 原样重新导出。顺序是：合并 → `check(合并后的全文)` → 再读一次文件、和第一次比（变了报 `Changed`）→ `before_write(原文)`（文件原来不存在时是 `None`）→ 写。两个回调返回 `Err` 时都不写。备份放在 `before_write` 里，所以文件中途被改、这次没写时，也不会算成"已经备份过"。
 - `kelp_appcore::settings`：`ImportPage` 搬到 `settings/import.rs`（71a5f4c7）；`SettingsWindow` 是整个窗口。
   - 状态：`{ "problem", "notice", "pages": [general, appearance, controls], "import" }`。每页是 `{ id, title, sections: [{ title, items }] }`。
   - 设置项都带 `kind`、`title`，有键的带 `key`、`value`、`note`、`problem`。`kind` 有：`toggle`、`choice`（加 `options: [{value, title}]`）、`number`（加 `min`、`max`、`step`，来自 `limits`）、`font`、`font_list`、`theme`、`text`（只有说明）、`file`（设置文件的路径和按钮）、`shortcut`（Controls 页，`value` 是 "⌘C" 这样的写法）。
   - `theme` 项：`value` 是名字或 `{light, dark}`；`system` 是打开 "Match System Appearance" 时要写的值（固定的主题留在它自己那一边，另一边用默认的）；关掉时界面按当前明暗取 `value` 的一边。`themes` 列出自带主题加 `~/.config/kelp/themes/*.toml`，每个带明暗、背景、前景和 6 个调色板颜色。解析不了的主题文件不列。
   - 值每次 `view()` 都从文件读。`problem`：文件读不了、有语法错误、没有配置路径，这时两页的控件要灰掉。设置项的 `problem`：文件里这一项（或者这一节）不能用时 config.rs 的那句话，去掉了结尾的 "using the default"。
-  - `set`：不认识的键、类型不对、超出 `limits` 的值、不在列表里的主题，都不写，`notice` 写 "Kelp can't set … to …."。片段合并后用 `config::parse_checked` 再读一遍，这一项有问题也不写（例如超过 256 个字符的字体名），`notice` 是那句问题。数值最多写两位小数。
-  - 备份：每个 `SettingsWindow` 第一次真正写文件之前，把原文写进 `config.backup-settings.toml`。值没变、被拒绝、原来没有文件时都不备份。
+  - `set`：不认识的键、类型不对、超出 `limits` 的值、不在列表里的主题、空的或超过 256 个字符的名字、超过 16 个回退字体，都不写，`notice` 写 "Kelp can't set … to …."。片段合并后用 `config::parse_checked` 再读一遍，这一项有问题也不写，`notice` 是那句问题。数值最多写两位小数。
+  - 问题对到哪一项（ac9 复查后改）：`parse_checked` 给出 `config::Problem { key, text }` 的列表，`key` 是 `节.键`、整节时是节名、主题的一边是 `theme.light`。这份不截断；显示用的 `Loaded::problems` 最多 16 条，原来按句子前缀匹配，一份有 16 个以上未知键的文件会把这一项的问题挤掉，二次校验和红字都失效。现在设置项取键相同、在它下面一层、或者它所在整节的问题。
+  - 主题名按 `themes::normalize` 之后比（和解析配置找主题的口径一样）：文件里写 `dracula`、Import 写的文件名 `harbor-night`，界面上都显示、写回列表里的写法（`Dracula`、`Harbor Night`），下拉里不多出一项。Import 本身写进配置的仍是文件名，读出来是同一个主题，没有改。
+  - 备份：每个 `SettingsWindow` 第一次真正写文件之前，把原文写进 `config.backup-settings.toml`，权限和 config.toml 一样。值没变、被拒绝、原来没有文件时都不备份。写法是同目录的临时文件加 rename（`kelp_import::write::overwrite`），备份名是符号链接时换掉链接本身：原来断掉的链接会让每次写设置都报 "File exists"，好的链接会顺着把它指向的文件覆盖掉（ac9 实测）。
   - Controls 页由 `commands::menu_bar()` 生成，按菜单分节，只列有快捷键的项。【待验证】`⇧⌘<` 这类带 Shift 的符号键，和菜单栏上 AppKit 的写法是否一样。
   - 事件 `{"action":"refresh"}`：窗口每次成为 key window 时 Swift 发一次，Rust 重新读文件推状态。在编辑器里改了配置，切回设置窗口就能看到。【推断】两个窗口并排、设置窗口不是 key 时不会跟着变；要做到这一点，得在热重载时推一次状态，那是 Session 的接线（归 kelp-99）。
 - Swift（第 4 步）：`swift/` 拆成 4 个文件。`State.swift` 是 Codable 的状态；`Settings.swift` 是 model、窗口和 C ABI；`Pages.swift` 是侧栏、搜索和三页表单；`ImportPage.swift` 是 Import 页。
   - 窗口用 `NavigationSplitView`：侧栏是 `List` 加 `.searchable(placement: .sidebar)`，每页一个 `Form { Section }.formStyle(.grouped)`。NSWindow 加了 `fullSizeContentView`、透明标题栏、不显示标题。
   - 选了哪一页、搜索词、高亮的行是 Swift 自己的状态。搜索匹配页名，以及设置项的名字、说明和字符串值（快捷键、说明文字）。点结果换页，`ScrollViewReader.scrollTo` 滚到那一行，用 `listRowBackground` 高亮 1.5 秒。
   - 数值项：`stepper` 是数字框加步进器，回车、失焦、点步进器时发；`slider` 松手时才发，按步长取整。不用 `Slider` 的 `step` 参数，免得画出一排密密的刻度。数值在 Rust 给的范围里夹住。
-  - 主字体只列等宽字体（`NSFont.isFixedPitch`），回退字体列全部字体。主题下拉的每一项带一张 NSImage 画的色块。
+  - 主字体只列等宽字体，回退字体列全部字体，都按名字排序。主题下拉的每一项带一张 NSImage 画的色块。
+  - 列字体用 CoreText（ac9 复查时让量）。【实测，`swiftc -O` 的小程序，这台机器 207 个字体族，负载约 4.5，每种连跑 3–5 次】原来的写法是 `NSFontManager.availableFontFamilies`，再对每个字体族建一个 NSFont 看 `isFixedPitch`：列字体族 36–48 ms，筛等宽 53 ms，第一次跑一共 218 ms。换成 `CTFontManagerCopyAvailableFontFamilyNames` 只要 8.6–17.5 ms；换成 `CTFontCollection` 按 `traitMonoSpace` 查只要 5.0–8.4 ms。两种写法列出的字体族集合相同，等宽的都是 8 个。这一步在第一次打开 Appearance 页时在主线程上做。改完后 `macos_settings` 里"4 页各排一次"是 167–201 ms（3 次），改之前这一批里量到 301 ms（1 次），机器负载不同，只能算参考。
   - 唯一写 `if #available(macOS 26, *)` 的地方：Import 页底部浮着的按钮条。26 及以上用 `.glassEffect(.regular, in: .rect(cornerRadius: 16))`，按钮用 `.glass`、`.glassProminent`；14–15 用 `.regularMaterial`；"降低透明度"打开时用不透明的窗口背景。
 - 测试（`tests/macos_settings.rs`，进程内，窗口不显示）：
   - 整窗 fixture `settings-views.json`（4 份）和 Import 页 fixture（5 份）两两组合交给 Swift，解码再编回 JSON，和原文比较。比较前去掉 null，数都换成 f64。每一份都把 4 页各排一次版。

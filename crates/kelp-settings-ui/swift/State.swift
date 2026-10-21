@@ -77,10 +77,16 @@ struct WindowState: Codable, Equatable {
     var pages: [Page] = []
     var `import` = ImportState()
 
+    /// 解不开时（两边的形状对不上，是 bug）窗口是空的，原因写进系统日志。
     static func decode(_ json: String) -> WindowState {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return (try? decoder.decode(WindowState.self, from: Data(json.utf8))) ?? WindowState()
+        do {
+            return try decoder.decode(WindowState.self, from: Data(json.utf8))
+        } catch {
+            NSLog("Kelp settings window: can't decode the state from Rust: %@", "\(error)")
+            return WindowState()
+        }
     }
 }
 
@@ -178,6 +184,20 @@ struct ImportState: Codable, Equatable {
         var reveal: String?
     }
 
+    /// 页上固定的文案。
+    struct Labels: Codable, Equatable {
+        var title = ""
+        var intro = ""
+        var chooseFile = ""
+        var noSource = ""
+        var readFrom = ""
+        var files = ""
+        var reveal = ""
+        var openSettingsFile = ""
+        var `import` = ""
+    }
+
+    var labels = Labels()
     var sources: [SourceRow] = []
     var preview: PreviewState?
     var canImport = false

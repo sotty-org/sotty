@@ -1,6 +1,17 @@
 [
   {
     "can_import": true,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
     "preview": {
       "files": [
         "~/.config/kelp/config.toml (backed up first)"
@@ -72,6 +83,17 @@
   },
   {
     "can_import": false,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
     "preview": {
       "files": [
         "~/.config/kelp/config.toml (already has these values)"
@@ -136,6 +158,17 @@
   },
   {
     "can_import": false,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
     "preview": {
       "files": [],
       "notice": "~/.config/kelp/config.toml can't be changed: config.toml has a syntax error (TOML parse error at line 1, column 6); fix it before importing",
@@ -205,6 +238,17 @@
   },
   {
     "can_import": false,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
     "preview": null,
     "sources": [
       {
@@ -233,6 +277,17 @@
   },
   {
     "can_import": false,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
     "preview": {
       "error": "Neither XDG_CONFIG_HOME nor HOME is set."
     },

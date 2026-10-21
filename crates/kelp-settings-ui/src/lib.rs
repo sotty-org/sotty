@@ -45,6 +45,8 @@ mod macos {
         let json = unsafe { CStr::from_ptr(json) }.to_string_lossy();
         // 先取出来再调：处理函数里再调 `open` 时不会重复借用。
         let Some(mut handler) = HANDLER.with(|h| h.borrow_mut().take()) else {
+            // 处理上一个事件时 Swift 又同步发来一个（比如处理函数里的 update 让控件发了事件）。
+            log::warn!("settings window: dropped an event sent while another was handled: {json}");
             return;
         };
         handler(&json);
