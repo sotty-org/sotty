@@ -471,7 +471,7 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
 
 ```c
 typedef struct {
-    int64_t change_count;   // NSPasteboard.changeCount，剪贴板每换一次内容就变
+    int64_t change_count;   // NSPasteboard.changeCount，剪贴板每换一次内容就变。Rust 读成 Some
     uint8_t kinds;          // 位标志：FILE_URLS=1、TEXT=2、PNG=4、TIFF=8
 } kelp_clipboard_snapshot_s;
 
@@ -493,7 +493,9 @@ typedef struct {
 - 枚举值只追加、不重排，用测试比对 Rust 和 C 两边的定义。
 - 效果里的指针只在这次回调里有效。
 - 剪贴板读（粘贴图片，`docs/research/paste-image.md`）：
-  - Rust 侧是 `Host` 的 `clipboard_snapshot`、`clipboard_read_text`、`clipboard_read_file_urls`、`clipboard_read_png`，和下面的 C 接口一一对应；winit 前端用 kelp-platform 的同名函数实现。接线在 `Session::paste`（⌘V）和 `Session::file_dropped`（拖放，攒到 `tick` 一次粘贴）。没有活动的 pane 时剪贴板一样都不读；
+  - Rust 侧是 `Host` 的 `clipboard_snapshot`、`clipboard_read_text`、`clipboard_read_file_urls`、`clipboard_read_png`，和下面的 C 接口一一对应；winit 前端用 kelp-platform 的同名函数实现。接线在 `Session::paste`（⌘V）和 `Session::file_dropped`（拖放，攒到 `tick` 一次粘贴）。没有活动的 pane、它的子进程已经退出、或者有确认 sheet 在等回答时，剪贴板一样都不读；
+  - `ClipboardSnapshot::change_count` 在 Rust 侧是 `Option<i64>`：None 表示平台没有版本号，这时同一份图片不复用、每次都存一份（`PasteStore::saved_for`）。macOS 总有 `changeCount`，C 接口不用表示 None；
+  - `clipboard_read_text` 读第一个带文字的 item（和 arboard 3.7.0 `osx.rs:139-147` 一样），不拼接多个 item；
   - `kinds` 的位和 `kelp_appcore::paste::ClipboardKinds` 一致，Rust 用 `ClipboardKinds::from_bits` 读，不认识的位丢掉（以后 Swift 加了新类型，旧的 Rust 照样能用）；
   - Rust 先调 `clipboard_snapshot`，再用 `paste::choose_and_read` 选来源（文件 > 文本 > 图片），只读选中的那一种。剪贴板里有文本时不碰图片数据；
   - TIFF 只在平台层出现：只有 TIFF 时由 Swift（第 1 阶段之前是 kelp-platform 的 `clipboard_read_png`）用 `NSBitmapImageRep` 转成 PNG，appcore 不碰 TIFF，也不引入 image crate。图片超过 64 MiB（`paste::MAX_IMAGE_BYTES`）时 Swift 不拷贝、不转换，返回 `{NULL, 0}`，并把大小写进 `*too_large`（PNG 的字节数；只有 TIFF、按像素数就放弃时写估算的原始大小，宽 × 高 × 4）；其他情况不碰 `*too_large`，Rust 调用前把它置 0。Rust 侧对应 `Host::clipboard_read_png` 返回 `Err(PngError::TooLarge { bytes })`，Session 提示 "Image is too large to paste"（贴了没反应又没提示最让人摸不着头脑）；

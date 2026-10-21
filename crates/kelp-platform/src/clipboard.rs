@@ -21,14 +21,14 @@ mod fallback {
 
     use super::{ClipboardKinds, ClipboardSnapshot, PngError};
 
-    /// arboard 没有版本号，`change_count` 总是 0；只要剪贴板里有文本就报 TEXT。
+    /// arboard 没有版本号，`change_count` 是 None；只要剪贴板里有文本就报 TEXT。
     pub fn clipboard_snapshot() -> ClipboardSnapshot {
         let kinds = match clipboard_read_text() {
             Some(_) => ClipboardKinds::TEXT,
             None => ClipboardKinds::empty(),
         };
         ClipboardSnapshot {
-            change_count: 0,
+            change_count: None,
             kinds,
         }
     }

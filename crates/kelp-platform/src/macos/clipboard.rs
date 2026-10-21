@@ -67,7 +67,7 @@ fn snapshot(pb: &NSPasteboard) -> ClipboardSnapshot {
             }
         }
         ClipboardSnapshot {
-            change_count: pb.changeCount() as i64,
+            change_count: Some(pb.changeCount() as i64),
             kinds,
         }
     })
@@ -99,11 +99,16 @@ fn read_file_urls(pb: &NSPasteboard) -> Vec<PathBuf> {
     })
 }
 
+/// 第一个带文字的 item 的文字。剪贴板里有好几个 item 时，`NSPasteboard.stringForType` 会把
+/// 它们的文字拼起来；这里只取一个，和以前用 arboard 时一样（arboard 3.7.0
+/// `src/platform/osx.rs:139-147` 的注释说明了这一点，只参考了行为）。
 fn read_text(pb: &NSPasteboard) -> Option<String> {
     autoreleasepool(|_| {
         // SAFETY: 常量字符串，进程里一直有效。
         let ty = unsafe { NSPasteboardTypeString };
-        pb.stringForType(ty)
+        pb.pasteboardItems()?
+            .iter()
+            .find_map(|item| item.stringForType(ty))
             .map(|s| s.to_string())
             .filter(|s| !s.is_empty())
     })
@@ -230,6 +235,28 @@ mod tests {
         pb.0.clearContents();
         assert!(pb.0.setString_forType(&NSString::from_str(""), ty));
         assert_eq!(read_text(&pb.0), None);
+    }
+
+    /// 好几个 item 都有文字（比如一次复制了几段）：只读第一个，不拼起来。
+    #[test]
+    fn only_the_first_text_item_is_read() {
+        use objc2::runtime::ProtocolObject;
+        use objc2_app_kit::{NSPasteboardItem, NSPasteboardWriting};
+
+        let pb = Scratch::new();
+        pb.0.clearContents();
+        // SAFETY: 常量字符串。
+        let ty = unsafe { NSPasteboardTypeString };
+        let items: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|text| {
+                let item = NSPasteboardItem::new();
+                assert!(item.setString_forType(&NSString::from_str(text), ty));
+                ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item)
+            })
+            .collect();
+        assert!(pb.0.writeObjects(&NSArray::from_retained_slice(&items)));
+        assert_eq!(read_text(&pb.0).as_deref(), Some("first"));
     }
 
     #[test]
