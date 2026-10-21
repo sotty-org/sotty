@@ -293,6 +293,9 @@ pub struct Session {
     sidebar: SidebarState,
     /// 正在拖侧栏的分隔条。
     sidebar_drag: Option<SidebarDrag>,
+    /// 拖分隔条拖过了收起的界线：待收起，松手就收起（[`SidebarDrag::overshoot`]）。值是画出来
+    /// 的边缘比真实宽度再往里退多少（逻辑 pt），只用来画，`sidebar` 停在最小宽度。
+    sidebar_collapsing: Option<f32>,
     /// 侧栏正在滑进滑出（⌃⌘S、开关、菜单切换时）；没在动时为 None。`sidebar` 已经是终点的
     /// 状态，只有画帧时用到它（[`Session::sliding_chrome`]）。
     sidebar_anim: Option<SidebarAnim>,
@@ -399,6 +402,7 @@ impl Session {
             font_size: loaded.config.font.size,
             sidebar: SidebarState::new(loaded.config.window.sidebar_width, false),
             sidebar_drag: None,
+            sidebar_collapsing: None,
             sidebar_anim: None,
             reduce_motion: false,
             state_path: if cfg!(test) {
@@ -1270,6 +1274,7 @@ impl Session {
             return;
         }
         self.sidebar_drag = None;
+        self.sidebar_collapsing = None;
         let next = self.sidebar.toggled();
         self.sidebar_anim = (!self.reduce_motion && self.window.is_some()).then(|| {
             SidebarAnim::toward(self.sidebar_anim.as_ref(), !next.collapsed, Instant::now())
@@ -1302,11 +1307,28 @@ impl Session {
         }
     }
 
-    /// 松开分隔条（或者拖到一半失焦）：保留现在的宽度，变了就记进状态文件。
-    fn end_sidebar_drag(&mut self) {
+    /// 松开分隔条（`release` 为 true），或者拖到一半失焦、手势被取消：保留现在的宽度，变了就
+    /// 记进状态文件。待收起时松开才收起：从松手时画的位置滑过去（减弱动态效果时直接到位），
+    /// 宽度回到按下时的值；取消的话不收起，停在最小宽度。
+    fn end_sidebar_drag(&mut self, release: bool) {
         let Some(drag) = self.sidebar_drag.take() else {
             return;
         };
+        if let Some(over) = self.sidebar_collapsing.take()
+            && release
+        {
+            let now = Instant::now();
+            self.sidebar_anim = self
+                .window
+                .as_ref()
+                .filter(|_| !self.reduce_motion)
+                .map(|w| {
+                    let width = w.chrome.tab_strip.w;
+                    let shown = if width > 0.0 { (width - over) / width } else { 0.0 };
+                    SidebarAnim::starting_at(shown, false, now)
+                });
+            self.set_sidebar(drag.collapsed());
+        }
         // 只按了一下没拖动：值没变，不写。
         if drag.start() != self.sidebar {
             self.save_sidebar();
@@ -2101,18 +2123,34 @@ impl Session {
         if let Some(w) = &mut self.window {
             w.chrome = target;
         }
-        self.redraw();
+        // 待收起时画面跟着指针，指针动了才要下一帧。
+        if self.sidebar_anim.is_some() {
+            self.redraw();
+        }
     }
 
-    /// 侧栏动画中途这一帧要画的布局（[`chrome::sliding`]）。没在动、已经放完（顺手清掉）、或者
-    /// 换成了没有侧栏的上方布局时为 None，按 `w.chrome` 画。
+    /// 侧栏这一帧要画的布局（[`chrome::sliding`]）：动画中途，或者拖分隔条到了待收起（边缘按
+    /// 阻尼往里退，宽度不变）。都不是、动画已经放完（顺手清掉）、或者换成了没有侧栏的上方布局时
+    /// 为 None，按 `w.chrome` 画。
     fn sliding_chrome(&mut self, now: Instant) -> Option<Chrome> {
-        let anim = self.sidebar_anim?;
         let w = self.window.as_ref()?;
-        if anim.finished(now) || w.chrome.sidebar.is_none() {
-            self.sidebar_anim = None;
-            return None;
-        }
+        let shown = match (self.sidebar_collapsing, self.sidebar_anim) {
+            (Some(over), _) => {
+                let width = w.chrome.tab_strip.w;
+                if w.chrome.sidebar.is_none_or(|s| s.collapsed) || width <= 0.0 {
+                    return None;
+                }
+                ((width - over) / width).max(0.0)
+            }
+            (None, Some(anim)) => {
+                if anim.finished(now) || w.chrome.sidebar.is_none() {
+                    self.sidebar_anim = None;
+                    return None;
+                }
+                anim.shown(now)
+            }
+            (None, None) => return None,
+        };
         let side = |collapsed| {
             chrome::layout(&ChromeInput {
                 sidebar_collapsed: collapsed,
@@ -2123,7 +2161,7 @@ impl Session {
             &w.chrome,
             &side(false),
             &side(true),
-            anim.shown(now),
+            shown,
             w.scale as f32,
         ))
     }
@@ -2309,6 +2347,7 @@ impl Session {
             }),
             // 只有拖动时才算一次布局。
             resizing_sidebar: self.sidebar_drag.is_some(),
+            collapsing_sidebar: self.sidebar_collapsing.is_some(),
             drag: self
                 .dragged_tab()
                 .zip(self.window.as_ref())
@@ -2370,6 +2409,7 @@ impl Session {
             dragging: self.dragged_tab(),
             drop_slot: self.tab_drop_slot(),
             resizing_sidebar: self.sidebar_drag.is_some(),
+            collapsing_sidebar: self.sidebar_collapsing.is_some(),
         }
     }
 
@@ -2414,7 +2454,12 @@ impl Session {
             let (x, _) = Self::logical(w, pos);
             let input = &w.chrome_input;
             let next = drag.moved(input.width, x, chrome::sidebar_limit(input));
+            let collapsing = drag.overshoot(input.width, x);
             self.set_sidebar(next);
+            if collapsing != self.sidebar_collapsing {
+                self.sidebar_collapsing = collapsing;
+                self.redraw();
+            }
             return;
         }
         // 拖 tab 时只管拖：不更新悬停、不查链接。
@@ -3059,7 +3104,7 @@ impl Session {
     /// 鼠标松开：按下和松开落在同一个 × 上才关 tab。双击 × 时第二次按下落在的是下一个 tab
     /// 的 ×，松开时对不上，不会连关两个；按下后拖出去再松开也算取消。
     fn release_click(&mut self) {
-        self.end_sidebar_drag();
+        self.end_sidebar_drag(true);
         self.end_tab_drag();
         // 记的是 TabId 不是下标：按下和松开之间 tab 列表可能变了（比如别的 tab 退出关掉了），
         // 下标会指到另一个 tab 上。
@@ -3822,7 +3867,7 @@ impl Session {
             // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
             self.end_mouse_gesture(self.active_pane_id());
             self.tab_drag = None;
-            self.end_sidebar_drag();
+            self.end_sidebar_drag(false);
             for (held, release) in self.held_keys.release_all() {
                 if let Some(pane) = self.panes.get(held)
                     && pane.exited.is_none()
@@ -4669,6 +4714,8 @@ struct TabBarKey {
     scroll: f32,
     /// 正在拖侧栏的分隔条（分隔线高亮）。
     resizing_sidebar: bool,
+    /// 待收起（侧栏压暗、中间显示提示）。
+    collapsing_sidebar: bool,
     /// 拖动中的 tab 和它现在画在哪里（其他 tab 的位置由它推出来）。
     drag: Option<(usize, Option<Rect>)>,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
@@ -7327,6 +7374,119 @@ mod tests {
             .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
         assert!(h.app.sidebar_anim.is_none());
         assert!(h.app.sidebar_drag.is_some());
+    }
+
+    /// 拖分隔条过了收起的界线：先是待收起（宽度停在最小值、网格不 resize、侧栏压暗），松手才
+    /// 收起，从松手时画的位置滑过去；拖回界线以内就取消。失焦按没收起处理，停在最小宽度；减弱
+    /// 动态效果时松手直接到位。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn dragging_past_the_threshold_collapses_on_release() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.toml");
+        app.state_path = Some(path.clone());
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        let resizes = || {
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| matches!(c, crate::fake_core::Call::Resize(_)))
+                .count()
+        };
+        let move_to = |app: &mut Session, x: f32| {
+            app.pointer_moved(WIN, (f64::from(x), 300.0));
+        };
+        let press = |app: &mut Session, pressed| {
+            app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), pressed, None);
+        };
+        // 在分隔条上按下，拖到最窄（还没过界）。
+        let grab = |app: &mut Session| {
+            let g = {
+                let w = app.window.as_ref().unwrap();
+                tab_layout(w, app.tabs.len(), app.tabs.active_index()).grip
+            };
+            assert!(g.w > 0.0);
+            app.pointer_moved(
+                WIN,
+                (f64::from(g.x + g.w / 2.0), f64::from(g.y + g.h / 2.0)),
+            );
+            press(app, true);
+            move_to(app, 150.0);
+            assert_eq!(app.sidebar, SidebarState::new(chrome::MIN_SIDEBAR, false));
+            assert_eq!(app.sidebar_collapsing, None);
+            app.render();
+        };
+        let start = h.app.sidebar;
+        grab(&mut h.app);
+        let before = resizes();
+
+        // 过界：不收起、不 resize，处在待收起；画出来的边缘比最小宽度再往里退一点。
+        move_to(&mut h.app, 60.0);
+        assert_eq!(
+            h.app.sidebar,
+            SidebarState::new(chrome::MIN_SIDEBAR, false)
+        );
+        let over = h.app.sidebar_collapsing.expect("collapsing");
+        assert!(over > 0.0, "{over}");
+        assert!(h.app.tab_bar_model().collapsing_sidebar);
+        h.app.render();
+        assert_eq!(resizes(), before);
+        let drawn = h.app.sliding_chrome(Instant::now()).expect("drawn sliding");
+        let edge = drawn.tab_strip.x + drawn.tab_strip.w;
+        assert!((edge - (chrome::MIN_SIDEBAR - over)).abs() <= 1.0, "{edge}");
+
+        // 拖回界线以内：取消，按真实的布局画。
+        move_to(&mut h.app, 150.0);
+        assert_eq!(h.app.sidebar_collapsing, None);
+        assert!(!h.app.tab_bar_model().collapsing_sidebar);
+        assert!(h.app.sliding_chrome(Instant::now()).is_none());
+
+        // 再过界后松手：收起（宽度回到按下时的），从松手时画的位置滑过去，PTY 只 resize 一次。
+        move_to(&mut h.app, 60.0);
+        let shown = (chrome::MIN_SIDEBAR - over) / chrome::MIN_SIDEBAR;
+        let now = Instant::now();
+        press(&mut h.app, false);
+        assert_eq!(h.app.sidebar, SidebarState::new(start.width, true));
+        assert_eq!(h.app.sidebar_collapsing, None);
+        let anim = h.app.sidebar_anim.expect("collapse animation");
+        assert!((anim.shown(now) - shown).abs() < 0.05, "{shown}");
+        assert!(state_file::load(&path).sidebar_collapsed);
+        assert_eq!(state_file::load(&path).sidebar_width, Some(start.width));
+        h.app.render();
+        assert_eq!(resizes(), before + 1);
+
+        // 拖到待收起时失焦：不收起，停在最小宽度。
+        h.app.set_reduce_motion(true);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(!h.app.sidebar.collapsed);
+        grab(&mut h.app);
+        move_to(&mut h.app, 60.0);
+        assert!(h.app.sidebar_collapsing.is_some());
+        h.app.focus_changed(WIN, false);
+        assert_eq!(
+            h.app.sidebar,
+            SidebarState::new(chrome::MIN_SIDEBAR, false)
+        );
+        assert_eq!(h.app.sidebar_collapsing, None);
+        assert!(h.app.sidebar_anim.is_none());
+        assert_eq!(
+            state_file::load(&path).sidebar_width,
+            Some(chrome::MIN_SIDEBAR)
+        );
+
+        // 减弱动态效果：松手直接收起，没有动画。
+        h.app.focus_changed(WIN, true);
+        grab(&mut h.app);
+        move_to(&mut h.app, 60.0);
+        press(&mut h.app, false);
+        assert!(h.app.sidebar.collapsed);
+        assert!(h.app.sidebar_anim.is_none());
     }
 
     /// 换成上方布局：侧栏没了，动画马上清掉，不等下一帧。

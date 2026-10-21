@@ -1,5 +1,5 @@
 //! 侧栏展开、收起的动画：⌃⌘S、侧栏开关、菜单切换时侧栏滑进滑出，[`DURATION`] 长，ease-out。
-//! 拖分隔条不经过这里，照旧跟手。
+//! 拖分隔条时照旧跟手；拖到待收起再松手，从松手时画的位置收起（[`SidebarAnim::starting_at`]）。
 //!
 //! 这里只算"侧栏露出来多少"（0 是全藏、1 是全露），时间由调用方传入。网格在动画开始时就
 //! resize 到最终尺寸，画的时候只按这个比例平移（[`crate::chrome::sliding`]）。动画还没放完时
@@ -22,8 +22,19 @@ impl SidebarAnim {
     /// 开始往展开（`shown` 为 true）或收起走。`current` 是还没放完的那次动画，从它在 `now`
     /// 的位置出发；没有就从另一端出发。
     pub fn toward(current: Option<&SidebarAnim>, shown: bool, now: Instant) -> Self {
+        let from = current.map_or(if shown { 0.0 } else { 1.0 }, |anim| anim.shown(now));
+        Self::starting_at(from, shown, now)
+    }
+
+    /// 从侧栏露出 `from`（0–1）的地方开始往展开或收起走，比如拖分隔条到待收起时松手，侧栏
+    /// 画在半路上。时长按要走的距离折算。
+    pub fn starting_at(from: f32, shown: bool, now: Instant) -> Self {
         let to = if shown { 1.0 } else { 0.0 };
-        let from = current.map_or(1.0 - to, |anim| anim.shown(now));
+        let from = if from.is_finite() {
+            from.clamp(0.0, 1.0)
+        } else {
+            1.0 - to
+        };
         SidebarAnim {
             from,
             to,
@@ -103,6 +114,19 @@ mod tests {
         let again = SidebarAnim::toward(Some(&open), false, done);
         assert_eq!(again.shown(done), 1.0);
         assert!(!again.finished(done + 199 * MS));
+    }
+
+    /// 从半路出发（拖到待收起时松手）：第一帧就在那里，时长按剩下的距离折算。
+    #[test]
+    fn starting_midway_takes_the_rest_of_the_way() {
+        let t0 = Instant::now();
+        let close = SidebarAnim::starting_at(0.8, false, t0);
+        assert_eq!(close.shown(t0), 0.8);
+        assert!(!close.finished(t0 + DURATION.mul_f32(0.8) - MS));
+        assert!(close.finished(t0 + DURATION.mul_f32(0.8)));
+        assert_eq!(close.shown(t0 + DURATION), 0.0);
+        assert_eq!(SidebarAnim::starting_at(1.7, false, t0).shown(t0), 1.0);
+        assert_eq!(SidebarAnim::starting_at(f32::NAN, false, t0).shown(t0), 1.0);
     }
 
     /// 同一时刻切两次：回到出发点，没有距离也就没有动画。

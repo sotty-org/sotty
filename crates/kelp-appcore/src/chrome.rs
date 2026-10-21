@@ -26,8 +26,11 @@ pub const MAX_SIDEBAR: f32 = 400.0;
 /// 窗口太窄、网格不到 `min_grid_width` 时，侧栏最多缩到这么宽（还放得下状态图标、几个字和
 /// 关闭按钮），再窄就挤网格。
 pub const SQUEEZED_SIDEBAR: f32 = 96.0;
-/// 拖分隔条时侧栏宽度小于这个值就折叠（拖动中途拖回来又展开），像 NSSplitView。
+/// 拖分隔条时指针拖到侧栏宽度小于这个值的位置，就进入"待收起"：宽度停在最小值，提示松手
+/// 会收起，松手才收起；没松手拖回来就取消（[`SidebarDrag::overshoot`]）。
 pub const COLLAPSE_BELOW: f32 = 120.0;
+/// 待收起时画出来的侧栏边缘跟着指针走，但只走指针过界那段距离的这么多（阻尼）。
+pub const COLLAPSE_DAMPING: f32 = 0.3;
 /// 分隔条能按住拖的宽度：那条 1 pt 的线，加上侧栏那一边的 8 pt。不伸进网格：网格靠侧栏的
 /// 那一边在右侧布局时是滚动条的热区（kelp-f6 2026-10-21 定）。
 pub const GRIP_WIDTH: f32 = 9.0;
@@ -161,18 +164,13 @@ impl SidebarDrag {
 
     /// 指针移到 `x` 之后的侧栏状态。`limit` 是这个窗口里侧栏最宽能画多宽（[`sidebar_limit`]），
     /// 窗口窄时不把宽度存得比画得出来的还宽，免得窗口拉宽后侧栏突然变宽。
-    /// 拖到 [`COLLAPSE_BELOW`] 以下就折叠，宽度保留按下时的值，展开时回到它。
+    /// 拖动中从不折叠：拖到 [`COLLAPSE_BELOW`] 以下时宽度停在 [`MIN_SIDEBAR`]，是不是待收起
+    /// 看 [`SidebarDrag::overshoot`]。
     pub fn moved(&self, window_width: f32, x: f32, limit: f32) -> SidebarState {
         let Some(edge) = edge_distance(self.placement, window_width, x) else {
             return self.start;
         };
         let raw = edge - self.grab;
-        if raw < COLLAPSE_BELOW {
-            return SidebarState {
-                width: self.start.width,
-                collapsed: true,
-            };
-        }
         let max = if limit.is_finite() {
             limit.clamp(MIN_SIDEBAR, MAX_SIDEBAR)
         } else {
@@ -181,6 +179,22 @@ impl SidebarDrag {
         SidebarState {
             width: raw.clamp(MIN_SIDEBAR, max),
             collapsed: false,
+        }
+    }
+
+    /// 指针拖过了收起的界线（[`COLLAPSE_BELOW`]）：待收起，松手就收起（[`SidebarDrag::collapsed`]）。
+    /// 值是画出来的侧栏边缘比真实的宽度再往里退多少（逻辑 pt），按 [`COLLAPSE_DAMPING`] 打了折，
+    /// 只用来画。没过界时为 None。
+    pub fn overshoot(&self, window_width: f32, x: f32) -> Option<f32> {
+        let raw = edge_distance(self.placement, window_width, x)? - self.grab;
+        (raw < COLLAPSE_BELOW).then(|| (COLLAPSE_BELOW - raw) * COLLAPSE_DAMPING)
+    }
+
+    /// 待收起时松手：折叠，宽度保留按下时的值，展开时回到它。
+    pub fn collapsed(&self) -> SidebarState {
+        SidebarState {
+            width: self.start.width,
+            collapsed: true,
         }
     }
 }
@@ -1085,8 +1099,8 @@ mod tests {
         assert_eq!(t.toggled(), s);
     }
 
-    /// 拖分隔条：边缘跟着指针走（按下的位置不跳），夹在范围里；拖到 120 以下折叠，拖回来又展开；
-    /// 折叠后宽度是按下时的值，展开时回到它。右侧布局镜像。
+    /// 拖分隔条：边缘跟着指针走（按下的位置不跳），夹在范围里；拖到 120 以下是待收起，宽度停在
+    /// 最小值，拖回来就不是了；松手收起后宽度是按下时的值，展开时回到它。右侧布局镜像。
     #[test]
     fn dragging_the_grip() {
         let state = SidebarState::new(DEFAULT_SIDEBAR, false);
@@ -1110,7 +1124,17 @@ mod tests {
             d.moved(1000.0, 116.0, limit),
             SidebarState::new(MIN_SIDEBAR, false)
         );
-        let shut = d.moved(1000.0, 115.0, limit);
+        assert_eq!(d.overshoot(1000.0, 116.0), None);
+        // 过界：不折叠，宽度停在最小值；画出来的边缘按阻尼往里退。
+        assert_eq!(
+            d.moved(1000.0, 115.0, limit),
+            SidebarState::new(MIN_SIDEBAR, false)
+        );
+        assert_eq!(d.overshoot(1000.0, 115.0), Some(COLLAPSE_DAMPING));
+        assert_eq!(d.overshoot(1000.0, 16.0), Some(100.0 * COLLAPSE_DAMPING));
+        assert_eq!(d.overshoot(1000.0, 150.0), None, "dragged back");
+        assert_eq!(d.overshoot(1000.0, f32::NAN), None);
+        let shut = d.collapsed();
         assert_eq!(shut, SidebarState::new(DEFAULT_SIDEBAR, true));
         assert_eq!(
             shut.toggled(),
@@ -1136,7 +1160,8 @@ mod tests {
             d.moved(1000.0, 742.0, limit),
             SidebarState::new(260.0, false)
         );
-        assert!(d.moved(1000.0, 1000.0 - 117.0, limit).collapsed);
+        assert_eq!(d.overshoot(1000.0, 1000.0 - 117.0), Some(COLLAPSE_DAMPING));
+        assert_eq!(d.overshoot(1000.0, 1000.0 - 118.0), None);
 
         // 上方布局、折叠时：都没有分隔条可拖
         let top = layout_sidebar(&input(TabPlacement::Top), false);
@@ -1159,6 +1184,7 @@ mod tests {
         let d = SidebarDrag::press(state, &c, 450.0, 149.0).unwrap();
         // 往里拖 20：raw 130，夹到 160（画出来仍是 150）
         assert_eq!(d.moved(450.0, 129.0, sidebar_limit(&i)).width, MIN_SIDEBAR);
-        assert!(d.moved(450.0, 118.0, sidebar_limit(&i)).collapsed);
+        assert_eq!(d.overshoot(450.0, 129.0), None);
+        assert!(d.overshoot(450.0, 118.0).is_some());
     }
 }
