@@ -1721,6 +1721,19 @@ fn unicode_placeholders() {
             .flags
             .contains(CellFlags::IMAGE_PLACEHOLDER)
     );
+    // 改列数会重写每一行：快照只在带 PLACEHOLDER 标记的行上找占位符，reflow 要把标记带过去。
+    t.resize(GridSize {
+        cols: 10,
+        rows: 5,
+        cell_width_px: 9,
+        cell_height_px: 18,
+    });
+    let s = snap(&mut t);
+    assert_eq!(s.images.len(), 1, "reflow 之后图片还在");
+    assert_eq!(
+        (s.images[0].row, s.images[0].col, s.images[0].cols),
+        (0, 0, 4)
+    );
 }
 
 #[test]
@@ -2481,5 +2494,184 @@ fn image_without_scrollback_stays_until_fully_scrolled_off() {
         t.advance(b"\n", Instant::now());
         assert!(rows(&mut t).is_empty(), "{name}：整张滚出去了");
         assert!(t.kitty_placements().is_empty(), "{name}");
+    }
+}
+
+/// reflow 随机差分顺带修掉的 VT 老问题（1a000bba），每处一条确定性用例：差分框架的 dump 看不到 spacer
+/// head、续行标记这些细节，改回去时差分不一定报。
+mod wrap_and_wide_fixes {
+    use kelp_core::{CellFlags, Color};
+
+    use super::*;
+
+    fn sized(cols: u16, rows: u16) -> Terminal {
+        let mut c = config();
+        c.size.cols = cols;
+        c.size.rows = rows;
+        Terminal::new(c)
+    }
+
+    fn run(cols: u16, rows: u16, input: &str) -> Terminal {
+        let mut t = sized(cols, rows);
+        t.advance(input.as_bytes(), Instant::now());
+        t
+    }
+
+    fn cell(t: &mut Terminal, y: usize, x: usize) -> kelp_core::Cell {
+        let mut s = RenderSnapshot::default();
+        t.snapshot_full(&mut s);
+        s.rows[y].cells[x]
+    }
+
+    const BLUE: Color = Color::indexed(4);
+
+    #[test]
+    fn ascii_over_half_a_wide_char_clears_the_other_half_with_the_pen_bg() {
+        // 盖掉后半格：前半格清成当前背景色。
+        let mut t = run(20, 3, "中\x1b[1;2H\x1b[44mab");
+        assert_eq!(cell(&mut t, 0, 0).bg, BLUE);
+        // 写到宽字符前面一格为止、下一格是后半格：后半格清成当前背景色。
+        let mut t = run(20, 3, "a中\x1b[1;2H\x1b[44mb");
+        assert_eq!(cell(&mut t, 0, 2).bg, BLUE);
+    }
+
+    #[test]
+    fn wide_over_half_a_wide_char_clears_the_other_half_with_the_pen_bg() {
+        let mut t = run(20, 3, "中\x1b[1;2H\x1b[44m文");
+        assert_eq!(cell(&mut t, 0, 0).bg, BLUE);
+    }
+
+    #[test]
+    fn spacer_head_takes_the_pen() {
+        let mut t = run(20, 3, &format!("\x1b[44m{}中", "a".repeat(19)));
+        let c = cell(&mut t, 0, 19);
+        assert!(c.flags.contains(CellFlags::LEADING_WIDE_SPACER));
+        assert_eq!(c.bg, BLUE);
+    }
+
+    #[test]
+    fn vs16_widening_at_the_edge_leaves_a_spacer_head_with_the_pen() {
+        let mut t = run(
+            20,
+            3,
+            &format!("\x1b[44m{}\u{2764}\u{fe0f}", "a".repeat(19)),
+        );
+        let c = cell(&mut t, 0, 19);
+        assert!(c.flags.contains(CellFlags::LEADING_WIDE_SPACER));
+        assert_eq!(c.bg, BLUE);
+    }
+
+    #[test]
+    fn vs16_widening_over_a_wide_char_clears_it_with_the_pen_bg() {
+        let mut t = run(20, 3, "a中\x1b[1;1H\x1b[44m\u{2764}\u{fe0f}");
+        assert_eq!(cell(&mut t, 0, 2).bg, BLUE);
+    }
+
+    #[test]
+    fn wide_at_the_edge_of_two_columns_unwraps_the_row_above() {
+        // 2 列：中折到第 1 行，第 0 行行尾留 spacer head。在第 1 行最后一列写宽字符，盖掉了折下来的
+        // 中的后半格，上一行的 spacer head 要清掉。
+        let mut t = run(2, 3, "a中\x1b[2;2H文");
+        assert!(
+            !cell(&mut t, 0, 1)
+                .flags
+                .contains(CellFlags::LEADING_WIDE_SPACER)
+        );
+    }
+
+    #[test]
+    fn ech_at_a_wrapped_wide_char_clears_the_spacer_head_above() {
+        let mut t = run(3, 3, "ab中\x1b[2;1H\x1b[X");
+        assert!(
+            !cell(&mut t, 0, 2)
+                .flags
+                .contains(CellFlags::LEADING_WIDE_SPACER)
+        );
+    }
+
+    #[test]
+    fn dch_at_a_wrapped_wide_char_clears_the_spacer_head_above() {
+        let mut t = run(3, 3, "ab中\x1b[2;1H\x1b[P");
+        assert!(
+            !cell(&mut t, 0, 2)
+                .flags
+                .contains(CellFlags::LEADING_WIDE_SPACER)
+        );
+    }
+
+    #[test]
+    fn printing_past_the_edge_marks_the_continuation() {
+        let t = run(5, 3, "abcdefg");
+        assert!(!t.row_wrap_continuation(0));
+        assert!(t.row_wrap_continuation(1));
+    }
+
+    #[test]
+    fn el_ech_dch_end_the_wrap() {
+        for erase in ["\x1b[K", "\x1b[2K", "\x1b[X", "\x1b[P"] {
+            let t = run(5, 3, &format!("abcdefg\x1b[1;3H{erase}"));
+            assert!(!t.row_wrap_continuation(1), "{erase:?}");
+        }
+        // 行尾的 spacer head 跟着清掉（EL 本身就清整段，这里只有 ECH、DCH 要靠它）。
+        for erase in ["\x1b[X", "\x1b[P"] {
+            let mut t = run(3, 3, &format!("ab中\x1b[1;1H{erase}"));
+            assert!(
+                !cell(&mut t, 0, 2)
+                    .flags
+                    .contains(CellFlags::LEADING_WIDE_SPACER),
+                "{erase:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shifted_rows_lose_wrap_and_spacer_heads() {
+        // IL 把第 0、1 行往下挪：都不再是软换行或续行。SU、SD、RI、DL 走同一个函数。
+        let t = run(5, 4, "abcdefg\x1b[1;1H\x1b[L");
+        assert!(!t.row_wrap_continuation(2));
+        let mut t = run(3, 4, "ab中\x1b[1;1H\x1b[L");
+        let c = cell(&mut t, 1, 2);
+        assert!(!c.flags.contains(CellFlags::LEADING_WIDE_SPACER));
+    }
+
+    #[test]
+    fn lf_at_the_region_bottom_keeps_wrap() {
+        // 滚动区第 2–4 行，长行从第 2 行折到第 3 行；LF 让滚动区上移一行，续行标记跟着行走。
+        let t = run(5, 5, "\x1b[2;4r\x1b[2;1Habcdefg\x1b[4;1H\n");
+        assert!(t.row_wrap_continuation(1));
+    }
+
+    #[test]
+    fn ed2_pushes_into_scrollback_below_an_empty_prompt_row() {
+        // 最后一个有文字的行之下是带 133;A 标记的空行：在提示符下按 ^L，内容要进 scrollback。
+        let t = run(20, 4, "out\r\n\x1b]133;A\x07\x1b[2J");
+        assert!(t.history() > 0);
+        // 提示符行本身有文字：先看标记，照样算在提示符下。
+        let t = run(20, 4, "out\r\n\x1b]133;A\x07$ \x1b[2J");
+        assert!(t.history() > 0);
+    }
+
+    #[test]
+    fn newline_into_a_prompt_row_replaces_its_mark() {
+        // 第 1 行原来是 133;A 的行；光标回到第 0 行的提示符里换行，第 1 行改成提示符续行。
+        let t = run(20, 4, "\r\n\x1b]133;A\x07$ \x1b[1;1H\x1b]133;A\x07$ \r\n");
+        assert_eq!(t.row_prompt_marks(1), (false, true));
+    }
+
+    #[test]
+    fn decset_1049_in_the_target_screen_still_saves_and_restores() {
+        // 已经在主屏时 1049l 照样恢复光标。
+        let mut t = run(20, 5, "\x1b[2;2H\x1b7\x1b[4;4H\x1b[?1049l");
+        assert_eq!(snap(&mut t).cursor.point, ViewPoint { row: 1, col: 1 });
+        // 已经在 alt screen 时 1049h 照样保存光标。
+        let mut t = run(20, 5, "\x1b[?1049h\x1b[2;2H\x1b[?1049h\x1b[4;4H\x1b8");
+        assert_eq!(snap(&mut t).cursor.point, ViewPoint { row: 1, col: 1 });
+    }
+
+    #[test]
+    fn decset_1049_clears_with_the_alt_screen_pen() {
+        // 第二次进 alt screen：清屏用的是 alt screen 上次留下的样式（蓝底），之后才拷主屏的光标。
+        let mut t = run(20, 3, "\x1b[?1049h\x1b[44m\x1b[?1049l\x1b[m\x1b[?1049h");
+        assert_eq!(cell(&mut t, 0, 0).bg, BLUE);
     }
 }

@@ -197,20 +197,28 @@ impl PageList {
             // 没有 scrollback（alt screen）：最后一页满了才把活动区以上的行一次删掉。每滚一行就删的话，
             // 每次都要把整个活动区的行元数据挪一遍，less 这类在 alt 上逐行滚动的程序会慢一半以上
             // （复查实测）。删之前这些行对外不存在，见 `hidden`。
-            let base = self.active_base();
-            if base > 0 && self.tail().is_full() {
-                let tail = self.tail_mut();
-                let rows: Vec<Row> = tail.rows.drain(..base).collect();
-                for row in rows {
-                    // 借用 truncate 的清理逻辑：先放回末尾再截掉。
-                    tail.rows.push(row);
-                    let n = tail.rows.len();
-                    tail.truncate(n - 1);
-                }
-                self.total_rows -= base;
-                self.pruned += base as u64;
+            if self.tail().is_full() {
+                self.drop_hidden();
             }
         }
+    }
+
+    /// 删掉最后一页里活动区以上的行（上限为 0 时就是 `hidden` 的那些）。
+    fn drop_hidden(&mut self) {
+        let base = self.active_base();
+        if base == 0 {
+            return;
+        }
+        let tail = self.tail_mut();
+        let rows: Vec<Row> = tail.rows.drain(..base).collect();
+        for row in rows {
+            // 借用 truncate 的清理逻辑：先放回末尾再截掉。
+            tail.rows.push(row);
+            let n = tail.rows.len();
+            tail.truncate(n - 1);
+        }
+        self.total_rows -= base;
+        self.pruned += base as u64;
     }
 
     /// 清掉全部 scrollback（ED 3）。
@@ -327,10 +335,24 @@ impl PageList {
             let keep = self.keep_row(cursor, others);
             self.resize_rows(rows, cursor_row, keep)
         } else {
+            // 没有 scrollback 时 libghostty 滚动就删行，只有 resize 里改行数推出顶部的行留到 reflow
+            // 之后才删（Screen.zig resize 的 eraseHistory）：这些行要和活动区一起 reflow，接回从它们
+            // 折下来的续行。kelp 先删掉以前滚动留下的 `hidden` 行，改行数和 reflow 期间临时当作有
+            // scrollback，写完再恢复上限、修剪。
+            let none = !self.keeps_history();
+            if none {
+                self.prune();
+                self.drop_hidden();
+                self.max_history_bytes = usize::MAX;
+            }
             let keep = self.keep_row(cursor, others);
             let shift = self.resize_rows(rows, cursor_row, keep);
             let remaining = (rows as usize).saturating_sub(cursor_row as usize + 1);
             self.reflow_cols(cols, cursor, others, remaining);
+            if none {
+                self.max_history_bytes = 0;
+                self.prune();
+            }
             shift
         }
     }
@@ -557,7 +579,7 @@ fn fix_edge(page: &mut Page, i: usize, old_cols: u16, cols: u16) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Cell, Wide};
+    use super::super::{Cell, RowFlags, Wide};
     use super::*;
 
     fn write_line(list: &mut PageList, y: usize, text: &str) {
@@ -762,6 +784,115 @@ mod tests {
             in_place > 1000 && rebuilt > 20,
             "原地 {in_place} 次，重建 {rebuilt} 次"
         );
+    }
+
+    /// reflow 写的过程中就按上限丢页（`prune_written`），结果要和不限上限写完、再按上限 `prune()`
+    /// 完全一样：行的内容和标记、修剪掉的行数、跟踪点。
+    #[test]
+    fn reflow_prunes_while_writing_like_after() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rng = |k: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % k
+        };
+        let dump = |l: &PageList| {
+            let rows: Vec<(Vec<Option<char>>, bool, bool)> = l
+                .rows_from(0)
+                .map(|(p, r)| {
+                    let text = p.cells(r)[..r.len()]
+                        .iter()
+                        .map(|c| c.codepoint())
+                        .collect();
+                    (
+                        text,
+                        r.flags.contains(RowFlags::WRAPPED),
+                        r.flags.contains(RowFlags::WRAP_CONT),
+                    )
+                })
+                .collect();
+            (rows, l.pruned, l.first_stable(), l.history())
+        };
+        let mut pruned_early = 0;
+        for trial in 0..16 {
+            // 一页约 480 KB：上限不到一页（最老的页一写完就该丢，这时"后面至少一屏"的条件才起作用）、
+            // 一两页、好几页。上限 0 不在这里比：那时最后一页里还没删的行（`hidden`）不参与 reflow，
+            // 把 b 的上限放开就多出这些行。
+            let limit = [100_000, 600_000, 1_500_000, 3_000_000][trial % 4];
+            let cols = 4 + rng(20) as u16;
+            let rows = 2 + rng(8) as u16;
+            let mut a = PageList::new(cols, rows, limit);
+            let mut b = PageList::new(cols, rows, limit);
+            for i in 0..4000 + rng(8000) {
+                a.push_row();
+                b.push_row();
+                let y = rows as usize - 1;
+                let text = format!("{i}");
+                write_line(&mut a, y, &text);
+                write_line(&mut b, y, &text);
+                // 有的行软换行到下一行。
+                if rng(4) == 0 {
+                    for l in [&mut a, &mut b] {
+                        let base = l.active_base();
+                        l.tail_mut().rows[base + y].flags.insert(RowFlags::WRAPPED);
+                    }
+                }
+            }
+            b.max_history_bytes = usize::MAX;
+            let top = a.first_stable() + a.history() as u64;
+            let mut ca = Tracked {
+                row: top + rng(rows as u64),
+                col: rng(cols as u64) as u16,
+            };
+            let mut oa: Vec<Tracked> = (0..3)
+                .map(|_| Tracked {
+                    row: a.first_stable() + rng(a.history() as u64 + rows as u64),
+                    col: rng(cols as u64) as u16,
+                })
+                .collect();
+            let (mut cb, mut ob) = (ca, oa.clone());
+            let to = if rng(3) == 0 {
+                2 + rng(cols as u64) as u16
+            } else {
+                200 + rng(300) as u16
+            };
+            let first = a.pruned;
+            a.resize(to, rows, true, &mut ca, &mut oa);
+            b.resize(to, rows, true, &mut cb, &mut ob);
+            pruned_early += usize::from(a.pruned > first);
+            b.max_history_bytes = limit;
+            b.prune();
+            assert_eq!(
+                dump(&a),
+                dump(&b),
+                "第 {trial} 次：{cols} → {to} 列，上限 {limit}"
+            );
+            assert_eq!((ca, oa), (cb, ob), "第 {trial} 次的跟踪点");
+            a.check();
+        }
+        assert!(pruned_early > 8, "提前丢页只发生了 {pruned_early} 次");
+    }
+
+    /// 写到最后一行时正好开新页：前一页里还有活动区的 23 行，即使上限只有 1 字节也不能提前丢掉。
+    #[test]
+    fn reflow_keeps_active_rows_when_pruning_early() {
+        let (rows, to) = (24u16, 400u16);
+        let mut l = PageList::new(10, rows, 1);
+        // 开头 24 个空行，再写 cap + 1 - 24 行，变宽后一共 cap + 1 行。
+        let n = page_cap(to, rows) as usize + 1 - rows as usize;
+        for i in 0..n {
+            l.push_row();
+            write_line(&mut l, rows as usize - 1, &format!("{i}"));
+        }
+        let mut cursor = Tracked {
+            row: l.first_stable() + l.history() as u64 + rows as u64 - 1,
+            col: 0,
+        };
+        l.resize(to, rows, true, &mut cursor, &mut []);
+        let want: Vec<String> = (n - rows as usize..n).map(|i| format!("{i}")).collect();
+        assert_eq!(active(&l), want);
+        l.check();
     }
 
     #[test]

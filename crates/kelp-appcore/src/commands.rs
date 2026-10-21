@@ -6,12 +6,28 @@
 
 use kelp_core::{Key, Modifiers, NamedKey};
 
+use crate::pane_tree::{Direction, SplitDir};
 use crate::spec::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     NewTab,
+    /// ⌘W：关焦点 pane，tab 只剩这一个 pane 时关 tab（splits.md §1）。
+    Close,
     CloseTab,
+    /// 把焦点 pane 一分为二，新 pane 在这一边。
+    Split(SplitDir),
+    /// ⌘[ ⌘]：按树的顺序切换焦点 pane，首尾相接。
+    PrevPane,
+    NextPane,
+    /// ⌘⌥方向键：按方向切换焦点 pane。
+    FocusPane(Direction),
+    /// ⌘⌃方向键：把焦点 pane 在这个方向上最近的分隔线挪一格。
+    MoveDivider(Direction),
+    /// ⌘⌃=：等分整棵 pane 树。
+    EqualizePanes,
+    /// ⌘⇧↩：放大焦点 pane / 还原。
+    ZoomPane,
     /// 0 起的位置；`SelectLastTab` 对应 Cmd+9。
     SelectTab(usize),
     SelectLastTab,
@@ -136,6 +152,8 @@ const CMD: Modifiers = Modifiers::SUPER;
 const CMD_SHIFT: Modifiers = Modifiers::SUPER.union(Modifiers::SHIFT);
 const CTRL: Modifiers = Modifiers::CTRL;
 const CTRL_SHIFT: Modifiers = Modifiers::CTRL.union(Modifiers::SHIFT);
+const CMD_ALT: Modifiers = Modifiers::SUPER.union(Modifiers::ALT);
+const CMD_CTRL: Modifiers = Modifiers::SUPER.union(Modifiers::CTRL);
 const ALT: Modifiers = Modifiers::ALT;
 const SHIFT: Modifiers = Modifiers::SHIFT;
 
@@ -228,6 +246,66 @@ pub static COMMANDS: &[Command] = &[
         &[ch("t", CMD)],
         &[ch("t", CTRL_SHIFT)],
     ),
+    // 分屏（splits.md §2）。split left、up 只放菜单。其他平台的键做 Windows/Linux 时再定。
+    // 菜单项不按放不放得下禁用（§1），放不下时什么都不做。
+    after_separator(when(
+        When::HasTab,
+        cmd(
+            A::Split(SplitDir::Right),
+            "split_right",
+            "Split Right",
+            Some(M::Shell),
+            &[ch("d", CMD)],
+            &[],
+        ),
+    )),
+    // 菜单上写大写的 "D"：AppKit 拿 charactersIgnoringModifiers（不忽略 Shift，是 "D"）去比，
+    // 写 "d" 加 Shift 匹配不上（合成 NSEvent 实测，和 "<"、"{" 一样）。键盘路径不分大小写。
+    when(
+        When::HasTab,
+        cmd(
+            A::Split(SplitDir::Down),
+            "split_down",
+            "Split Down",
+            Some(M::Shell),
+            &[ch("D", CMD_SHIFT)],
+            &[],
+        ),
+    ),
+    when(
+        When::HasTab,
+        cmd(
+            A::Split(SplitDir::Left),
+            "split_left",
+            "Split Left",
+            Some(M::Shell),
+            &[],
+            &[],
+        ),
+    ),
+    when(
+        When::HasTab,
+        cmd(
+            A::Split(SplitDir::Up),
+            "split_up",
+            "Split Up",
+            Some(M::Shell),
+            &[],
+            &[],
+        ),
+    ),
+    // ⌘W 先关 pane，最后一个 pane 关掉时关 tab。Close Tab 不管有几个 pane 都关整个 tab。
+    after_separator(when(
+        When::HasTab,
+        cmd(
+            A::Close,
+            "close",
+            "Close",
+            Some(M::Shell),
+            &[ch("w", CMD)],
+            &[ch("w", CTRL_SHIFT)],
+        ),
+    )),
     when(
         When::HasTab,
         cmd(
@@ -235,8 +313,8 @@ pub static COMMANDS: &[Command] = &[
             "close_tab",
             "Close Tab",
             Some(M::Shell),
-            &[ch("w", CMD)],
-            &[ch("w", CTRL_SHIFT)],
+            &[],
+            &[],
         ),
     ),
     when(
@@ -405,6 +483,140 @@ pub static COMMANDS: &[Command] = &[
             &[named(NamedKey::Tab, CTRL)],
         ),
     )),
+    repeats(when(
+        When::HasTab,
+        after_separator(cmd(
+            A::PrevPane,
+            "previous_pane",
+            "Select Previous Pane",
+            Some(M::Window),
+            &[ch("[", CMD)],
+            &[],
+        )),
+    )),
+    repeats(when(
+        When::HasTab,
+        cmd(
+            A::NextPane,
+            "next_pane",
+            "Select Next Pane",
+            Some(M::Window),
+            &[ch("]", CMD)],
+            &[],
+        ),
+    )),
+    repeats(when(
+        When::HasTab,
+        cmd(
+            A::FocusPane(Direction::Left),
+            "select_pane_left",
+            "Select Pane on the Left",
+            Some(M::Window),
+            &[named(NamedKey::ArrowLeft, CMD_ALT)],
+            &[],
+        ),
+    )),
+    repeats(when(
+        When::HasTab,
+        cmd(
+            A::FocusPane(Direction::Right),
+            "select_pane_right",
+            "Select Pane on the Right",
+            Some(M::Window),
+            &[named(NamedKey::ArrowRight, CMD_ALT)],
+            &[],
+        ),
+    )),
+    repeats(when(
+        When::HasTab,
+        cmd(
+            A::FocusPane(Direction::Up),
+            "select_pane_above",
+            "Select Pane Above",
+            Some(M::Window),
+            &[named(NamedKey::ArrowUp, CMD_ALT)],
+            &[],
+        ),
+    )),
+    repeats(when(
+        When::HasTab,
+        cmd(
+            A::FocusPane(Direction::Down),
+            "select_pane_below",
+            "Select Pane Below",
+            Some(M::Window),
+            &[named(NamedKey::ArrowDown, CMD_ALT)],
+            &[],
+        ),
+    )),
+    // 一次一格，按住时跟着重复。
+    repeats(when(
+        When::HasTab,
+        after_separator(cmd(
+            A::MoveDivider(Direction::Left),
+            "move_divider_left",
+            "Move Divider Left",
+            Some(M::Window),
+            &[named(NamedKey::ArrowLeft, CMD_CTRL)],
+            &[],
+        )),
+    )),
+    repeats(when(
+        When::HasTab,
+        cmd(
+            A::MoveDivider(Direction::Right),
+            "move_divider_right",
+            "Move Divider Right",
+            Some(M::Window),
+            &[named(NamedKey::ArrowRight, CMD_CTRL)],
+            &[],
+        ),
+    )),
+    repeats(when(
+        When::HasTab,
+        cmd(
+            A::MoveDivider(Direction::Up),
+            "move_divider_up",
+            "Move Divider Up",
+            Some(M::Window),
+            &[named(NamedKey::ArrowUp, CMD_CTRL)],
+            &[],
+        ),
+    )),
+    repeats(when(
+        When::HasTab,
+        cmd(
+            A::MoveDivider(Direction::Down),
+            "move_divider_down",
+            "Move Divider Down",
+            Some(M::Window),
+            &[named(NamedKey::ArrowDown, CMD_CTRL)],
+            &[],
+        ),
+    )),
+    when(
+        When::HasTab,
+        cmd(
+            A::EqualizePanes,
+            "equalize_panes",
+            "Equalize Panes",
+            Some(M::Window),
+            &[ch("=", CMD_CTRL)],
+            &[],
+        ),
+    ),
+    // ⌘⇧↩ 不装到菜单上（见 key_equivalent），走键盘路径。
+    when(
+        When::HasTab,
+        cmd(
+            A::ZoomPane,
+            "zoom_pane",
+            "Zoom Pane",
+            Some(M::Window),
+            &[named(NamedKey::Enter, CMD_SHIFT)],
+            &[],
+        ),
+    ),
     when(
         When::TabExists(0),
         after_separator(cmd(
@@ -551,7 +763,7 @@ pub enum Elsewhere {
 pub fn elsewhere(action: Action) -> Elsewhere {
     match action {
         Action::OpenSettings | Action::ReloadConfiguration | Action::Quit => Elsewhere::Run,
-        Action::CloseTab => Elsewhere::CloseKeyWindow,
+        Action::Close => Elsewhere::CloseKeyWindow,
         _ => Elsewhere::Ignore,
     }
 }
@@ -574,8 +786,8 @@ pub fn menu_item_enabled(
 }
 
 /// 随状态变的菜单标题，`None` 就用 [`Command::title`]。和 Finder、macOS 自己的全屏项一样
-/// 写出按下去会怎样，而不是 "Toggle …"。已经按 Apple HIG 写成 title-style（AGENTS.md），
-/// 不归 `titles_are_sentence_case` 管。
+/// 写出按下去会怎样，而不是 "Toggle …"。和表里的标题一样按 Apple HIG 写成 title-style
+/// （AGENTS.md），由 `titles_are_title_style` 检查。
 pub fn menu_item_title(id: CommandId, state: &dyn CommandState) -> Option<&'static str> {
     match action(id)? {
         Action::ToggleSidebar if state.sidebar_shown() => Some("Hide Sidebar"),
@@ -719,6 +931,12 @@ pub fn menu_bar() -> MenuBarSpec {
 }
 
 fn key_equivalent(chord: &Chord) -> Option<KeyEquivalent> {
+    // AppKit 按字符匹配 key equivalent，事件少了 Shift 也算命中（合成 NSEvent 实测："{" 加
+    // Shift 的项，不带 Shift 的 "{" 也触发）。Shift 改变不了的键装上去的话，不带 Shift 的
+    // 那个组合也被菜单吃掉：⌘⇧↩ 会连 ⌘↩ 一起拿走。这种不显示在菜单上，留给键盘路径。
+    if chord.key == ChordKey::Named(NamedKey::Enter) && chord.mods.contains(Modifiers::SHIFT) {
+        return None;
+    }
     let key = match chord.key {
         ChordKey::Char(c) => c.to_owned(),
         // AppKit 的功能键码位（NSPageUpFunctionKey 等）。
@@ -726,6 +944,9 @@ fn key_equivalent(chord: &Chord) -> Option<KeyEquivalent> {
         ChordKey::Named(NamedKey::PageDown) => "\u{F72D}".to_owned(),
         ChordKey::Named(NamedKey::ArrowUp) => "\u{F700}".to_owned(),
         ChordKey::Named(NamedKey::ArrowDown) => "\u{F701}".to_owned(),
+        ChordKey::Named(NamedKey::ArrowLeft) => "\u{F702}".to_owned(),
+        ChordKey::Named(NamedKey::ArrowRight) => "\u{F703}".to_owned(),
+        ChordKey::Named(NamedKey::Enter) => "\r".to_owned(),
         ChordKey::Named(NamedKey::Tab) => "\t".to_owned(),
         ChordKey::Named(_) => return None,
     };
@@ -968,7 +1189,10 @@ mod tests {
     fn auto_repeat_never_opens_closes_or_quits() {
         for action in [
             Action::NewTab,
+            Action::Close,
             Action::CloseTab,
+            Action::Split(SplitDir::Right),
+            Action::ZoomPane,
             Action::Quit,
             Action::Paste,
         ] {
@@ -1184,10 +1408,14 @@ mod tests {
             assert_eq!(elsewhere(action), Elsewhere::Run);
             assert!(menu_item_enabled(id(action), &state, true));
         }
-        assert_eq!(elsewhere(Action::CloseTab), Elsewhere::CloseKeyWindow);
-        assert!(menu_item_enabled(id(Action::CloseTab), &state, true));
+        assert_eq!(elsewhere(Action::Close), Elsewhere::CloseKeyWindow);
+        assert!(menu_item_enabled(id(Action::Close), &state, true));
         for action in [
             Action::NewTab,
+            Action::CloseTab,
+            Action::Split(SplitDir::Right),
+            Action::NextPane,
+            Action::ZoomPane,
             Action::ClearToStart,
             Action::IncreaseFontSize,
             Action::DecreaseFontSize,
@@ -1253,6 +1481,78 @@ mod tests {
             ("f", true, true, false)
         );
         assert!(!runs_on(Action::ToggleFullScreen, true));
+    }
+
+    /// 分屏的快捷键（splits.md §2）。⌘W 关 pane，Close Tab 不再占 ⌘W。
+    #[test]
+    fn split_shortcuts() {
+        let mac = Platform::Mac;
+        let arrow = |key| Key::Named(key);
+        assert_eq!(
+            lookup(mac, &ch("d"), CMD),
+            Some(Action::Split(SplitDir::Right))
+        );
+        // 按住 Shift 时 logical key 可能是大写，也可能不是
+        for d in ["d", "D"] {
+            assert_eq!(
+                lookup(mac, &ch(d), CMD_SHIFT),
+                Some(Action::Split(SplitDir::Down))
+            );
+        }
+        assert_eq!(mac_shortcut(Action::Split(SplitDir::Left)), None);
+        assert_eq!(mac_shortcut(Action::Split(SplitDir::Up)), None);
+        assert_eq!(lookup(mac, &ch("w"), CMD), Some(Action::Close));
+        assert_eq!(mac_shortcut(Action::CloseTab), None);
+        assert_eq!(lookup(mac, &ch("["), CMD), Some(Action::PrevPane));
+        assert_eq!(lookup(mac, &ch("]"), CMD), Some(Action::NextPane));
+        // ⌘⇧[ 还是切 tab
+        assert_eq!(lookup(mac, &ch("["), CMD_SHIFT), Some(Action::PrevTab));
+        for (key, dir) in [
+            (NamedKey::ArrowLeft, Direction::Left),
+            (NamedKey::ArrowRight, Direction::Right),
+            (NamedKey::ArrowUp, Direction::Up),
+            (NamedKey::ArrowDown, Direction::Down),
+        ] {
+            assert_eq!(
+                lookup(mac, &arrow(key), CMD_ALT),
+                Some(Action::FocusPane(dir))
+            );
+            assert_eq!(
+                lookup(mac, &arrow(key), CMD_CTRL),
+                Some(Action::MoveDivider(dir))
+            );
+            assert!(
+                runs_on(Action::MoveDivider(dir), true),
+                "one cell per repeat"
+            );
+        }
+        // ⌘↑ 还是滚到顶
+        assert_eq!(
+            lookup(mac, &arrow(NamedKey::ArrowUp), CMD),
+            Some(Action::ScrollToTop)
+        );
+        assert_eq!(lookup(mac, &ch("="), CMD_CTRL), Some(Action::EqualizePanes));
+        assert_eq!(
+            lookup(mac, &arrow(NamedKey::Enter), CMD_SHIFT),
+            Some(Action::ZoomPane)
+        );
+        // 菜单上的 key equivalent：方向键、回车用 AppKit 的码位
+        let key = |action| mac_shortcut(action).map(|k| k.key);
+        assert_eq!(
+            key(Action::FocusPane(Direction::Left)).as_deref(),
+            Some("\u{F702}")
+        );
+        assert_eq!(
+            key(Action::MoveDivider(Direction::Right)).as_deref(),
+            Some("\u{F703}")
+        );
+        let down = mac_shortcut(Action::Split(SplitDir::Down)).unwrap();
+        assert_eq!(
+            (down.key.as_str(), down.command, down.shift),
+            ("D", true, true)
+        );
+        // ⌘⇧↩ 不装到菜单上，免得 ⌘↩ 也被菜单吃掉
+        assert_eq!(mac_shortcut(Action::ZoomPane), None);
     }
 
     /// ⌃⌘S，在 View 菜单里紧跟 Toggle Full Screen；按住不重复（不然会一直开开关关）。
@@ -1336,11 +1636,22 @@ mod tests {
         assert_eq!(menu_item_title(CommandId::MAX, &Side(true)), None);
     }
 
-    /// 菜单项用 HIG 的 title-style（AGENTS.md）。
+    /// 菜单项用 HIG 的 title-style（AGENTS.md），随状态变的标题也一样。
     #[test]
     fn titles_are_title_style() {
         for command in COMMANDS {
             assert_eq!(crate::test_util::title_style(command.title), Ok(()));
+        }
+        for id in 0..COMMANDS.len() as CommandId {
+            for (sidebar, full_screen) in [(false, false), (true, true)] {
+                let look = Look {
+                    sidebar,
+                    full_screen,
+                };
+                if let Some(title) = menu_item_title(id, &look) {
+                    assert_eq!(crate::test_util::title_style(title), Ok(()));
+                }
+            }
         }
     }
 }

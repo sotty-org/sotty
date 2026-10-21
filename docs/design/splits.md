@@ -73,6 +73,12 @@
 | 关闭 pane（最后一个时关 tab） | ⌘W | Shell |
 
 - orchestrator 已经核对过，这些键在 Kelp 里都没有被占用。
+- 菜单标题（title-style）【已做，3.4】：Split Right / Down / Left / Up；Close（⌘W）；Select Previous Pane / Select Next Pane；Select Pane on the Left / on the Right / Above / Below；Move Divider Left / Right / Up / Down；Equalize Panes；Zoom Pane。
+- ⌘W 的菜单项叫 "Close"，和 iTerm2、Ghostty 一样：它关的是 pane，只剩一个 pane 时才关 tab。"Close Tab" 留在 Shell 菜单里，不配快捷键，不管有几个 pane 都关整个 tab。设置窗口在前面时，⌘W 关设置窗口（`commands::elsewhere` 的 `CloseKeyWindow` 跟着 ⌘W 挪到了 Close 上）。
+- 菜单上的 key equivalent【实测，进程内合成 NSEvent 走 `NSMenu::performKeyEquivalent`，kelp-platform `tests/macos_menu.rs` 的做法，没提交】：
+  - ⌘⇧D 要写成大写 "D" 加 Shift，写 "d" 加 Shift 匹配不上（和 "<"、"{" 一样）；
+  - ⌘⌥方向键、⌘⌃方向键、⌘⌃= 不会和 ⌘↑、⌘= 互相抢：Option、Control 是严格比的；
+  - AppKit 不检查事件少了 Shift：带 Shift 的 "{" 项，不带 Shift 的 "{" 事件也触发。所以 ⌘⇧↩ 装到菜单上的话，⌘↩ 也会放大。现在 Zoom Pane 的菜单项不显示快捷键，⌘⇧↩ 走键盘路径（`commands::key_equivalent`）。【待定】要在菜单上显示它，得由 kelp-platform 在 `NSMenuDelegate` 的 `menuHasKeyEquivalent:forEvent:target:action:` 里严格比较 Shift。
 - 【待定】别的平台：命令表（`commands.rs`）在别的平台用 Ctrl+Shift，分屏的键要到做 Windows/Linux 时再定。
 - 方向键调整大小的规则：
   - 找焦点 pane 在这个方向上最近的、方向对得上的分隔线（← → 找 LeftRight，↑ ↓ 找 TopBottom）；
@@ -231,6 +237,19 @@ pub struct Divider {
   - pane 树挂在 tab 上：`HashMap<TabId, PaneTree>` 加 `HashMap<PaneId, Pane>`；
   - `PaneId` 全局唯一，以后把 pane 拖到别的 tab 时不用换号。
   - 【已做，3.1】这两张表在 `crates/kelp-appcore/src/panes.rs` 的 `Panes` 里，Session 只经它取 pane。作用在 tab 上的操作（键盘、粘贴、标题、tab 栏）落在 tab 的焦点 pane 上；PTY 线程的消息（`Wakeup`、`CoreEvents`、`ChildExit`）、进程探测的结果和按着的键（`HeldKeys`）按 `PaneId` 走，tab 层面的事再经 `Panes::tab_of` 找回 tab。确认框（关 tab、粘贴、改名）和 Dock 提醒还按 tab，按 pane 确认关闭在 3.4 做。
+  - 【已做，3.2–3.4】按 tab 和按 pane 分别是：
+    - 布局：每帧按活动 tab 的树算（`layout_params`：整个网格区域、1 pt 分隔线、最小 10 列 × 3 行加留白，按物理像素取整，和 `grid_size_for` 一致）。网格区域的矩形变了、或者树改了布局（`GridState::invalidate`），下一帧给所有 tab 的每个 pane 按自己的矩形 resize；放大的 tab 只 resize 放大的那个 pane。
+    - 关 tab 的确认看 tab 里所有的 pane，有一个在跑就问；退出的确认数的是有 pane 在跑的 tab 个数，文案说的是 tab。
+    - ⌘W 关 pane：tab 里还有别的 pane 时，pane 在跑就问 "Close pane?"（`Pending::ClosePane`）；只剩一个 pane 时走关 tab 的确认。pane 关掉时撤掉针对它的确认（`Sheets::pane_closed`）。
+    - 粘贴的确认记住发起时的 pane（`Pending::Paste` 带 `pane`），确认期间焦点换到别的 pane 也粘到原来那个；切走 tab 照旧作废。
+    - 改名作用于 tab：tab 里每个 pane 都设上这个名字，分屏出来的新 pane 也跟着设，所以焦点换到哪个 pane 都显示它。
+    - tab 栏：标题用焦点 pane 的；状态图标取所有 pane 里最要紧的（Blocked > 没看过的 Done > Error > Working，`TabStatus::summary`，kelp-f6 定：Error 看过了也不会消失，没看过的 Done 才是新消息，否则一个旧的 Error 会一直盖住它）；所有 pane 都退出了才算退出；有一个 pane 在绕过权限确认就标出来。
+    - Dock：角标按 tab 数、按 pane 判断：tab 里有一个用户看不到的 pane 是 Blocked 或没看过的 Done 就算这个 tab，不看汇总出来的那一个状态（`attention::badge_count`）。"跳一下"按 pane 记（`Attention<PaneId>`），同一个 tab 里另一个 pane 新变成 Blocked 也算新的一次。
+    - "用户看得到"在角标、跳一下和已读里是同一个定义（`session::shown`）：窗口有焦点、活动 tab 里画出来的 pane，放大时只有放大的那个，藏起来的算没在看。布局变了（还原放大、关 pane）也会把新露出来的 pane 的 Done 算已读，不只是切焦点的时候。
+    - 子进程退出的 pane 里按普通键只关这个 pane（`closes_exited_pane`），兄弟 pane 照常跑；最后一个 pane 时连 tab 一起关。
+    - session list 列出每一个 pane，`active` 只给活动 tab 的焦点 pane。
+    - 【待做，3.6 之后】热路径上的分配：`PaneTree::panes()` 每帧每个 tab 分配一次（经 `tab_bar_key`、`tab_shown`）；`sync_attention` 里是 O(P²)；`split_chrome::shapes` 每帧分配一个 Vec。给 `PaneTree` 加一个不分配的叶子迭代器，`shapes` 直接写进 `UiList`。
+    - tab 关掉以后才到的 OSC 52 照样写剪贴板（不改，和分屏之前一样）：`printf` 写完 OSC 52 紧接着 `exit` 这种用法要它生效。
 
 ## 5. app 这一侧按 pane 存的状态
 

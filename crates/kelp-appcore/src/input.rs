@@ -19,9 +19,9 @@ pub struct KeyInput {
     /// 的，否则 legacy 编码会在它前面多加一个 ESC）。别的平台、没打出可打印字符时和 `mods` 一样。
     pub event: KeyEvent,
     /// 用户实际按着的修饰键，没有调整过。查快捷键（`commands::dispatch`）和判断要不要关掉已退出
-    /// 的 tab（[`closes_exited_tab`]）都用它，不用 `event.mods`。用 `event.mods` 的话，右
+    /// 的 pane（[`closes_exited_pane`]）都用它，不用 `event.mods`。用 `event.mods` 的话，右
     /// Option+字符 的 ALT 已经去掉：带 Option 的快捷键查不到，而且这个组合会被当成普通键，把已
-    /// 退出的 tab 关掉。
+    /// 退出的 pane 关掉。
     pub mods: Modifiers,
     pub physical: PhysicalKeyId,
     /// 单按修饰键产生的事件（Shift、Fn、Caps Lock 等；winit 为它们发 KeyboardInput，
@@ -29,9 +29,10 @@ pub struct KeyInput {
     pub modifier_only: bool,
 }
 
-/// 子进程退出后，哪些按键会关掉 tab。单按修饰键不算，带 Cmd、Ctrl、Option 的组合也不算：
-/// 否则按 Cmd+T 时 Cmd 一按下 tab 就没了，Cmd+Tab 切到别的应用也会把它关掉。死键算普通键。
-pub fn closes_exited_tab(input: &KeyInput) -> bool {
+/// 子进程退出后，哪些按键会关掉这个 pane（最后一个 pane 时连 tab 一起关）。单按修饰键不算，
+/// 带 Cmd、Ctrl、Option 的组合也不算：否则按 Cmd+T 时 Cmd 一按下 pane 就没了，Cmd+Tab 切到
+/// 别的应用也会把它关掉。死键算普通键。
+pub fn closes_exited_pane(input: &KeyInput) -> bool {
     !input.modifier_only
         && !input
             .mods
@@ -92,31 +93,31 @@ mod tests {
     }
 
     #[test]
-    fn plain_keys_close_an_exited_tab_but_modifiers_and_chords_do_not() {
+    fn plain_keys_close_an_exited_pane_but_modifiers_and_chords_do_not() {
         let none = Modifiers::empty();
-        assert!(closes_exited_tab(&input(Key::Char('a'), none, false)));
-        assert!(closes_exited_tab(&input(
+        assert!(closes_exited_pane(&input(Key::Char('a'), none, false)));
+        assert!(closes_exited_pane(&input(
             Key::Named(NamedKey::Enter),
             none,
             false
         )));
-        assert!(closes_exited_tab(&input(
+        assert!(closes_exited_pane(&input(
             Key::Char('A'),
             Modifiers::SHIFT,
             false
         )));
         // 死键和认不出的键：前端给的是 Unidentified，不是单按修饰键，照样关。
-        assert!(closes_exited_tab(&input(Key::Unidentified, none, false)));
+        assert!(closes_exited_pane(&input(Key::Unidentified, none, false)));
         // 单按 Fn 也是 Unidentified，但前端标了 modifier_only。
-        assert!(!closes_exited_tab(&input(Key::Unidentified, none, true)));
-        assert!(!closes_exited_tab(&input(
+        assert!(!closes_exited_pane(&input(Key::Unidentified, none, true)));
+        assert!(!closes_exited_pane(&input(
             Key::Named(NamedKey::Shift),
             Modifiers::SHIFT,
             true
         )));
         for mods in [Modifiers::SUPER, Modifiers::CTRL, Modifiers::ALT] {
             assert!(
-                !closes_exited_tab(&input(Key::Char('t'), mods, false)),
+                !closes_exited_pane(&input(Key::Char('t'), mods, false)),
                 "{mods:?}"
             );
         }
