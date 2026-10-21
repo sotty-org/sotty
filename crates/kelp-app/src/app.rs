@@ -2963,6 +2963,8 @@ impl App {
         }
         let _ = spec;
         let answer = pending.answer_without_ui();
+        // 不静默：比如启动早期还没有窗口时的粘贴会被当作取消。Debug 不含粘贴原文。
+        debug!("no sheet to ask with, answering {pending:?} with {answer:?}");
         self.answered(event_loop, pending, answer);
     }
 
