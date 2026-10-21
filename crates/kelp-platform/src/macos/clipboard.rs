@@ -8,14 +8,14 @@
 //! NSBitmapImageRep 标成只能在主线程用（它们的方法不要 `MainThreadMarker`），Apple 也没有这样
 //! 要求；下面的测试就是在测试框架的工作线程上跑的。现在的调用方都在主线程上。
 //!
-//! 图片超过 [`MAX_IMAGE_BYTES`] 时在这里就放弃，返回 `None` 并记一条 warn，不把几百 MB 拷进
-//! Rust，也不去转换。
+//! 图片超过 [`MAX_IMAGE_BYTES`] 时在这里就放弃，返回 [`PngError::TooLarge`]（上层提示用户）
+//! 并记一条 warn，不把几百 MB 拷进 Rust，也不去转换。
 
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use kelp_appcore::paste::{ClipboardKinds, ClipboardSnapshot, MAX_IMAGE_BYTES};
+use kelp_appcore::paste::{ClipboardKinds, ClipboardSnapshot, MAX_IMAGE_BYTES, PngError};
 use log::warn;
 use objc2::ClassType;
 use objc2::rc::autoreleasepool;
@@ -43,7 +43,7 @@ pub fn clipboard_read_text() -> Option<String> {
 }
 
 /// 剪贴板里的图片，PNG 字节。只有 TIFF 时转成 PNG；转不了或者没有图片时是 `None`。
-pub fn clipboard_read_png() -> Option<Vec<u8>> {
+pub fn clipboard_read_png() -> Result<Option<Vec<u8>>, PngError> {
     read_png(&NSPasteboard::generalPasteboard())
 }
 
@@ -109,42 +109,58 @@ fn read_text(pb: &NSPasteboard) -> Option<String> {
     })
 }
 
-fn read_png(pb: &NSPasteboard) -> Option<Vec<u8>> {
+fn read_png(pb: &NSPasteboard) -> Result<Option<Vec<u8>>, PngError> {
     autoreleasepool(|_| {
         // SAFETY: 常量字符串，进程里一直有效。
         let (png, tiff) = unsafe { (NSPasteboardTypePNG, NSPasteboardTypeTIFF) };
         if let Some(data) = pb.dataForType(png).filter(|data| data.length() > 0) {
             if data.length() > MAX_IMAGE_BYTES {
                 warn!("clipboard PNG is {} bytes, over the limit", data.length());
-                return None;
+                return Err(too_large(data.length() as u64));
             }
-            return Some(data.to_vec());
+            return Ok(Some(data.to_vec()));
         }
-        let data = pb.dataForType(tiff)?;
-        let rep = NSBitmapImageRep::imageRepWithData(&data)?;
+        let Some(rep) = pb
+            .dataForType(tiff)
+            .and_then(|data| NSBitmapImageRep::imageRepWithData(&data))
+        else {
+            return Ok(None);
+        };
         let (wide, high) = (rep.pixelsWide(), rep.pixelsHigh());
         if too_many_pixels(wide, high) {
             warn!("clipboard TIFF is {wide}x{high} pixels, too large to convert");
-            return None;
+            return Err(too_large(raw_bytes(wide, high)));
         }
         // SAFETY: 空的属性字典，类型和文档要求的一致。
-        let png = unsafe {
+        let Some(png) = (unsafe {
             rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
-        }?;
+        }) else {
+            return Ok(None);
+        };
         if png.length() > MAX_IMAGE_BYTES {
             warn!("converted PNG is {} bytes, over the limit", png.length());
-            return None;
+            return Err(too_large(png.length() as u64));
         }
-        Some(png.to_vec())
+        Ok(Some(png.to_vec()))
     })
+}
+
+fn too_large(bytes: u64) -> PngError {
+    PngError::TooLarge { bytes }
+}
+
+/// 未压缩的 RGBA 像素数据有多大。
+fn raw_bytes(wide: isize, high: isize) -> u64 {
+    (wide.max(0) as u64)
+        .saturating_mul(high.max(0) as u64)
+        .saturating_mul(4)
 }
 
 /// TIFF 转 PNG 之前按像素数估算，太大就不转。PNG 一般比 RGBA 原始数据小得多（截图常常小一个
 /// 数量级），所以按原始数据的 4 倍上限放行：6K 显示器的全屏截图（6016×3384，原始约 81 MB）
 /// 还能转，8K×8K 以上的不转。转完以后再按 [`MAX_IMAGE_BYTES`] 查一次实际大小。
 fn too_many_pixels(wide: isize, high: isize) -> bool {
-    let raw = (wide.max(0) as u128) * (high.max(0) as u128) * 4;
-    raw > 4 * MAX_IMAGE_BYTES as u128
+    raw_bytes(wide, high) > 4 * MAX_IMAGE_BYTES as u64
 }
 
 #[cfg(test)]
@@ -192,7 +208,7 @@ mod tests {
         let snap = snapshot(&pb.0);
         assert!(snap.kinds.is_empty(), "{snap:?}");
         assert_eq!(read_text(&pb.0), None);
-        assert_eq!(read_png(&pb.0), None);
+        assert_eq!(read_png(&pb.0), Ok(None));
         assert!(read_file_urls(&pb.0).is_empty());
     }
 
@@ -226,7 +242,7 @@ mod tests {
         let snap = snapshot(&pb.0);
         assert!(snap.kinds.contains(ClipboardKinds::PNG), "{snap:?}");
         assert!(!snap.kinds.contains(ClipboardKinds::TEXT), "{snap:?}");
-        assert_eq!(read_png(&pb.0).as_deref(), Some(PNG));
+        assert_eq!(read_png(&pb.0).unwrap().as_deref(), Some(PNG));
     }
 
     #[test]
@@ -239,7 +255,7 @@ mod tests {
         let snap = snapshot(&pb.0);
         assert!(snap.kinds.contains(ClipboardKinds::TIFF), "{snap:?}");
         assert!(!snap.kinds.contains(ClipboardKinds::PNG), "{snap:?}");
-        let png = read_png(&pb.0).expect("converted");
+        let png = read_png(&pb.0).unwrap().expect("converted");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png)).unwrap();
         assert_eq!((rep.pixelsWide(), rep.pixelsHigh()), (1, 1));
@@ -254,7 +270,13 @@ mod tests {
         let mut big = PNG.to_vec();
         big.resize(MAX_IMAGE_BYTES + 1, 0);
         assert!(pb.0.setData_forType(Some(&NSData::with_bytes(&big)), ty));
-        assert_eq!(read_png(&pb.0), None);
+        // 太大要报出来（上层提示用户），不是当作没有图片。
+        assert_eq!(
+            read_png(&pb.0),
+            Err(PngError::TooLarge {
+                bytes: MAX_IMAGE_BYTES as u64 + 1
+            })
+        );
 
         assert!(!too_many_pixels(6016, 3384));
         assert!(!too_many_pixels(8192, 8192));

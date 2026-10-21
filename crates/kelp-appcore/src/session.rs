@@ -1319,7 +1319,11 @@ impl Session {
                 paths.retain(|p| p.is_absolute());
                 (!paths.is_empty()).then_some(Clip::Paths(paths))
             }
-            PasteSource::Image => host.clipboard_read_png().map(Clip::Png),
+            // 太大也算读到了：不再换别的来源（选到图片就说明没有文字和文件），提示用户。
+            PasteSource::Image => match host.clipboard_read_png() {
+                Ok(png) => png.map(Clip::Png),
+                Err(err) => Some(Clip::Unusable(err)),
+            },
         });
         let text = match read {
             Some((_, Clip::Text(text))) => text,
@@ -1332,6 +1336,10 @@ impl Session {
                     Some(path) => paste::escape_paths(&[path]),
                     None => return,
                 }
+            }
+            Some((_, Clip::Unusable(paste::PngError::TooLarge { bytes }))) => {
+                self.image_too_large(bytes);
+                return;
             }
             None => {
                 debug!("nothing to paste in {:?}", snapshot.kinds);
@@ -1364,11 +1372,7 @@ impl Session {
                 Some(path)
             }
             Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
-                self.notice(
-                    NoticeKind::PasteFailed,
-                    "Image is too large to paste",
-                    &err.to_string(),
-                );
+                self.image_too_large(png.len() as u64);
                 None
             }
             Err(err) => {
@@ -1381,6 +1385,23 @@ impl Session {
                 None
             }
         }
+    }
+
+    /// 剪贴板里的图片超过 [`paste::MAX_IMAGE_BYTES`]：提示，不粘贴。贴了没反应又没提示最让人
+    /// 摸不着头脑。
+    fn image_too_large(&mut self, bytes: u64) {
+        debug!("clipboard image of {bytes} bytes is over the limit");
+        let mb = |b: u64| b.div_ceil(1 << 20);
+        let body = format!(
+            "The image is about {} MB. Images up to {} MB can be pasted.",
+            mb(bytes),
+            mb(paste::MAX_IMAGE_BYTES as u64)
+        );
+        self.notice(
+            NoticeKind::PasteFailed,
+            "Image is too large to paste",
+            &body,
+        );
     }
 
     /// 别的平台还没有存图的地方（[`paste::PasteStore`] 只在 unix 上）：只有图片时不粘贴。
@@ -3838,6 +3859,8 @@ enum Clip {
     Text(String),
     Paths(Vec<PathBuf>),
     Png(Vec<u8>),
+    /// 有图片，但不能粘贴（太大）。
+    Unusable(paste::PngError),
 }
 
 /// 右键菜单是在哪里弹的（菜单项要作用在它上面，不一定是活动 tab）。
@@ -5260,6 +5283,8 @@ mod tests {
         text: Option<String>,
         files: Vec<PathBuf>,
         png: Option<Vec<u8>>,
+        /// 剪贴板里的图片有这么大，超过上限（读的时候报 TooLarge）。
+        png_too_large: Option<u64>,
         reads: Vec<Option<String>>,
         png_reads: usize,
     }
@@ -5277,7 +5302,7 @@ mod tests {
             if !clip.files.is_empty() {
                 kinds = kinds | ClipboardKinds::FILE_URLS;
             }
-            if clip.png.is_some() {
+            if clip.png.is_some() || clip.png_too_large.is_some() {
                 kinds = kinds | ClipboardKinds::PNG;
             }
             paste::ClipboardSnapshot {
@@ -5297,10 +5322,13 @@ mod tests {
             self.0.borrow().files.clone()
         }
 
-        fn clipboard_read_png(&mut self) -> Option<Vec<u8>> {
+        fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, paste::PngError> {
             let mut clip = self.0.borrow_mut();
             clip.png_reads += 1;
-            clip.png.clone()
+            match clip.png_too_large {
+                Some(bytes) => Err(paste::PngError::TooLarge { bytes }),
+                None => Ok(clip.png.clone()),
+            }
         }
 
         fn clipboard_write(&mut self, text: String) {
@@ -5532,6 +5560,33 @@ mod tests {
         assert_eq!(fake.pasted(), [path.clone(), path]);
         app.shutdown();
         assert!(!saved[0].exists(), "removed on quit");
+    }
+
+    /// 图片太大：不粘贴，在窗口上提示（贴了没反应又没提示是最糟的）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_too_large_image_is_reported() {
+        let clip = clipboard_with(|c| c.png_too_large = Some(100 << 20));
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        let mut notices = Vec::new();
+        drain(&mut h.app, |effect| {
+            if let Effect::Window(WIN, WindowEffect::ShowSheet { sheet, .. }) = effect
+                && let crate::dialog::SheetSpec::Notice(notice) = sheet
+            {
+                notices.push((notice.title, notice.body));
+            }
+        });
+        assert_eq!(
+            notices,
+            [(
+                "Image is too large to paste".to_owned(),
+                "The image is about 100 MB. Images up to 64 MB can be pasted.".to_owned()
+            )]
+        );
+        assert_eq!(fake.pasted(), Vec::<String>::new());
     }
 
     /// 有文字也有图（Numbers 复制单元格）：贴文字，图片根本不读。

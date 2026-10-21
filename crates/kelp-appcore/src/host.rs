@@ -11,7 +11,7 @@ use kelp_render::ui::Rect;
 
 use crate::context_menu::Facts;
 use crate::dialog::{self, SheetSpec};
-use crate::paste::ClipboardSnapshot;
+use crate::paste::{ClipboardSnapshot, PngError};
 use crate::spec::MenuItemSpec;
 use crate::window::WindowId;
 
@@ -104,9 +104,9 @@ pub trait Host {
     fn clipboard_read_text(&mut self) -> Option<String>;
     /// 剪贴板里的本地文件（Finder 复制的），绝对路径。没有时是空的。
     fn clipboard_read_file_urls(&mut self) -> Vec<PathBuf>;
-    /// 剪贴板里的图片，PNG 字节（只有 TIFF 时实现先转好）。没有、转不了、超过 64 MiB
-    /// （`paste::MAX_IMAGE_BYTES`）时是 None。
-    fn clipboard_read_png(&mut self) -> Option<Vec<u8>>;
+    /// 剪贴板里的图片，PNG 字节（只有 TIFF 时实现先转好）。没有、转不了时是 `Ok(None)`；超过
+    /// [`crate::paste::MAX_IMAGE_BYTES`] 时不拷贝、不转换，返回 [`PngError::TooLarge`]，Session 提示用户。
+    fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, PngError>;
     /// 把文字写进剪贴板（复制选区、OSC 52）。写失败由实现记日志。
     fn clipboard_write(&mut self, text: String);
 }

@@ -173,7 +173,8 @@
   - 路径里有"空格 + 盘符"（比如目录名里有 ` C:\`）。
   - Ghostty 用的是同一种转义，有一样的问题。shell 里都是对的，只影响 Claude Code 认图片。
 - fish 不支持 `$'…'`：路径里有控制字符时，粘贴出去的文本在 fish 里会报解析错误，不会执行，算安全失败。【待验证】见 §11 第 8 步。
-- 超过 64 MiB 的图片没有提示（和 §6 说的不一样）：平台层（kelp-platform，以后是 Swift，`macos-shell.md` §3.6）对太大的图片直接当作没有内容、只记一条 warn，Session 分不出"太大"和"没有"，⌘V 什么也不发。`PasteStore::save_png` 自己的上限检查报 "Image is too large to paste"，现在只在平台层没拦住时才会走到。要提示的话，Host 的 `clipboard_read_png` 要能报出"太大"。
+- 【已解决】接线的第一版里超过 64 MiB 的图片没有提示（平台层当作没有内容）。现在平台层返回 `PngError::TooLarge`，Session 提示 "Image is too large to paste"，和 §6 一致；Swift 侧的 C 接口照这个返回（`macos-shell.md` §3.6）。
+- 【待测】存图在主线程上同步写文件（`PasteStore::save_png`）。【推断】截图一般几 MB，毫秒级；64 MiB 上限时要多久没量过，等安静窗口和别的性能数字一起量，太慢再挪到后台线程。
 
 ## 来源
 

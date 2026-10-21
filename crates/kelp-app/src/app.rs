@@ -14,7 +14,7 @@ use std::time::Instant;
 use kelp_appcore::dialog::{Answer, SheetSpec};
 use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, Host, WindowEffect};
 use kelp_appcore::main_queue::{MainSender, Waker};
-use kelp_appcore::paste::ClipboardSnapshot;
+use kelp_appcore::paste::{ClipboardSnapshot, PngError};
 use kelp_appcore::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
 use kelp_core::Appearance;
 use log::{debug, info, warn};
@@ -726,7 +726,7 @@ impl Host for WinitHost {
         kelp_platform::clipboard_read_file_urls()
     }
 
-    fn clipboard_read_png(&mut self) -> Option<Vec<u8>> {
+    fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, PngError> {
         kelp_platform::clipboard_read_png()
     }
 

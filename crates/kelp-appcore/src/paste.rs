@@ -234,8 +234,19 @@ fn ansi_c(bytes: &[u8]) -> String {
     out
 }
 
+/// 一张图最多这么大，再大就不读、不存（`docs/research/paste-image.md` §6）。
+pub const MAX_IMAGE_BYTES: usize = 64 << 20;
+
+/// 剪贴板里的图片为什么不能粘贴（要告诉用户的那种；"没有图片"不是错误）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PngError {
+    /// 超过 [`MAX_IMAGE_BYTES`]。`bytes` 是 PNG 的大小；只有 TIFF、按像素数估算就放弃时，是
+    /// 估算的原始像素数据大小（宽 × 高 × 4）。
+    TooLarge { bytes: u64 },
+}
+
 #[cfg(unix)]
-pub use store::{MAX_IMAGE_BYTES, PasteStore};
+pub use store::PasteStore;
 
 #[cfg(unix)]
 mod store {
@@ -247,8 +258,7 @@ mod store {
 
     use log::warn;
 
-    /// 一张图最多这么大，再大就不存（`docs/research/paste-image.md` §6）。
-    pub const MAX_IMAGE_BYTES: usize = 64 << 20;
+    use super::MAX_IMAGE_BYTES;
 
     const PREFIX: &str = "kelp-paste-";
     const SUFFIX: &str = ".png";
