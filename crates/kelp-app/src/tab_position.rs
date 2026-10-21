@@ -113,6 +113,28 @@ mod tests {
         assert_eq!(placement_in(&path), TabPlacement::Right);
     }
 
+    /// 换值时只动那个值：BOM 留着，CRLF 和 LF 混用时每行的换行不变，最后一行没有换行的还是
+    /// 没有。
+    #[test]
+    fn changing_the_value_keeps_every_other_byte() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        for text in [
+            "\u{feff}# mine\n[window]\ntab_position = \"top\"\n",
+            "# mine\r\n[window]\ntab_position = \"top\"\r\nsidebar_width = 200\n",
+            "[window]\ntab_position = \"top\"",
+            "[window]\nsidebar_width = 200\ntab_position = \"top\" # here",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            save(&path, TabPlacement::Right).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                text.replace("\"top\"", "\"right\""),
+                "{text:?}"
+            );
+        }
+    }
+
     /// 没有 `[window]`：新建这一节，原来的内容不动。
     #[test]
     fn a_missing_section_is_added() {
@@ -169,14 +191,23 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
     }
 
-    /// 值已经是这个：不写（不碰文件，也就不触发文件监视）。
+    /// 值已经是这个：不写（不碰文件，也就不触发文件监视）。toml_edit 印出来和原文不一样的文件
+    /// （带 BOM、CRLF 和 LF 混用、最后一行没有换行）也一样。
     #[test]
     fn the_same_value_is_not_rewritten() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.toml");
-        std::fs::write(&path, "[window]\ntab_position = \"left\"\n").unwrap();
-        let called = std::cell::Cell::new(false);
-        save_with(&path, TabPlacement::Left, || called.set(true)).unwrap();
-        assert!(!called.get(), "went on to write");
+        for text in [
+            "[window]\ntab_position = \"left\"\n",
+            "\u{feff}[window]\ntab_position = \"left\"\n",
+            "# mine\r\n[window]\ntab_position = \"left\"\r\n",
+            "[window]\ntab_position = \"left\"",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let called = std::cell::Cell::new(false);
+            save_with(&path, TabPlacement::Left, || called.set(true)).unwrap();
+            assert!(!called.get(), "went on to write {text:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
     }
 }

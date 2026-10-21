@@ -418,6 +418,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 改成竖排（`tab_position = "left"`），右键 tab：Close 那组的最后一项叫 Close tabs below，确认框的标题是 "Close tabs below?"；
    - 挪 tab 栏（先备份自己的 `~/.config/kelp/config.toml`）：
      - tab 在顶部时右键一个 tab：Close 那组下面是分隔线和 Move tabs to the left、Move tabs to the right；在 tab 栏空白处（最后一个 tab 和 + 之间、或者 + 上）右键：只有这两项；
+     - 行为变化：顶栏空白处 Ctrl+点击现在弹这个菜单（Ctrl+点击等于右键），按住 Ctrl 拖不动窗口；不按 Ctrl 时拖空白处照常移动窗口；
      - 选 Move tabs to the left：tab 马上挪到左边的侧栏，宽度是 `sidebar_width`；配置文件里 `tab_position = "left"`，别的行、注释都没变（`git diff --no-index` 对比备份）；再右键：两项变成 Move tabs to the top、Move tabs to the right；
      - 选 Move tabs to the right、再选 Move tabs to the top：每次都马上挪过去，配置文件里只有那一个值在变；
      - 删掉（挪走）配置文件后选一项：文件按模板建出来，只有 `[window]` 和 `tab_position` 两行没被注释掉；
