@@ -120,8 +120,9 @@ pub struct KeyChange {
     pub new: String,
 }
 
-/// 差异超过这么多行时不逐行对齐，退回 [`line_endings_like`]。Myers 的记录是 O(D²) 个数，
-/// 2000 行约 16 MB；改一个配置文件远到不了这么多。
+/// 编辑步数超过这么多时不逐行对齐，退回 [`line_endings_like`]。一行改动算删一行加一行两步，
+/// 所以约是 1000 行改动；改一个配置文件远到不了这么多。Myers 的记录是 (D+1)² 个 isize，D 是
+/// 2000 时约 32 MB（ac9 实测 maxrss 多 36 MB）。
 const MAX_DIFF: usize = 2000;
 
 /// 让 toml_edit 输出的 `merged` 尽量保持 `base` 的样子。toml_edit 输出时去掉开头的 BOM、所有换行
@@ -132,6 +133,9 @@ const MAX_DIFF: usize = 2000;
 ///   LF）；
 /// - 原来最后一行没有换行、而且末尾没有追加新行时，仍然没有换行；
 /// - 原来开头有 BOM 时保留。
+///
+/// 限制：最短编辑不唯一时，一行内容没变的行（ac9 随机测 2 万次遇到 1 次，是表头）可能被对成
+/// "删掉再插入"，于是按新加的行取上一行的行尾，在混用换行的文件里会变。
 pub(crate) fn keep_layout(base: &str, merged: &str) -> String {
     let (bom, body) = match base.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
