@@ -4204,7 +4204,6 @@ fn chrome_input(window: &Window, renderer: &Renderer, config: &WindowConfig) -> 
         buttons,
         sidebar_width: config.sidebar_width,
         min_grid_width: chrome::MIN_GRID_COLUMNS * cell_w + 2.0 * padding,
-        title_strip: true,
     }
 }
 
@@ -4576,7 +4575,6 @@ mod tests {
             buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
             sidebar_width: chrome::DEFAULT_SIDEBAR,
             min_grid_width: 0.0,
-            title_strip: true,
         });
         assert_eq!((chrome.grid.y, chrome.grid.h), (32.0, 568.0));
         // 2x 屏：tab 栏 32 逻辑像素 = 64 物理像素，再加 6 逻辑像素的留白。

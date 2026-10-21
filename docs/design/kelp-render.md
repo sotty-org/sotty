@@ -162,7 +162,7 @@ pub struct CellMetrics {
 - 缓存两级：
   1. `(cluster 首码点的 script, style) → FaceId`：粗粒度命中，避免每个汉字都调一次 CoreText。
   2. `(GlyphKey) → Resolved`：精确结果。首码点命中 1 级缓存后，要用 `CTFontGetGlyphsForCharacters` 确认这个字体真有这个字，没有再走完整回退。
-- 回退字体字号：先和主字体同字号。CJK 字体在 Menlo 旁边偏大或偏小时，按 cap height / 汉字 ic 宽度做归一，作为 P1（Ghostty 已有这个做法，可参考）。
+- 回退字体字号：和主字体同字号，不做归一。测量和几种归一方法的对比见 `docs/research/cjk-fallback-size.md`；2026-10-21 用户定了不改，以后有人反馈再加 `[font] fallback_scale` 配置项。
 - 字形水平方向在 span 内居中，竖直方向共用主字体基线，沿用原型规则。
 
 ### 3.4 光栅化

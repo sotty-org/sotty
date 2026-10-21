@@ -133,6 +133,12 @@ pub const CASES: &[(&str, &[u8])] = &[
         "wide_at_edge_above_unwrapped",
         "0123456789abcdefgh中\r\n中\rx".as_bytes(),
     ),
+    // mode 2027、DECAWM 关：宽字符写到倒数第二列，光标停在最后一列，那一格的 Prepend 是下一个码点的
+    // 前一格，क 接上去（复查发现：批量写入原先拿刚写的 ⌚ 判断，把 क 写在了 Prepend 上）。
+    (
+        "nowrap_edge_cluster_after_batch",
+        "\x1b[?7l0123456789abcdefghi\u{600}\x1b[2D\u{231a}\u{915}\x1b[?7h".as_bytes(),
+    ),
     ("sgr_16", b"\x1b[1;31mred\x1b[0m \x1b[4;92mgreen\x1b[m"),
     (
         "sgr_256_rgb",
