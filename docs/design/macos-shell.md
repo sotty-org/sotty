@@ -453,6 +453,7 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
   - Swift 恢复 display link（第 1 阶段则是下一轮 run loop），在回调里调 `kelp_window_frame`；
   - 返回 false 时 Swift 暂停 display link。
   - 也就是说，是否需要画帧由 Rust 决定，什么时候画由 Swift 的 display link 决定。
+  - 【待实现，1b】`Session::frame(win)` 现在不返回值（winit 前端按 `Session::tick` 给的时间定时画动画，用不上）。返回值"还要不要下一帧"的语义（动画、失败帧的重试和退避怎么折进去）到 1b 接 display link 时再定，第 7.5 步没有做。
 - **resize**：
   - Swift 在 `setFrameSize:` 或 `layout` 里调 `kelp_window_resize`，再在同一个调用栈里调 `kelp_window_frame`；
   - 这样新帧和窗口尺寸变化落在同一个 CA 事务里，和现在 `Resized` 的处理一样；
@@ -760,7 +761,7 @@ scripts/macos-dev.sh [debug|release] [--run]
     - 任何确认 sheet 开着时（比如 ⌘W 的），按 ⌘V、点菜单 Edit → Paste：都不起作用，sheet 不变，终端里没有粘进东西；改名 sheet 的输入框里按 ⌘V 照样粘进输入框；
     - 窗口最小化到 Dock 时触发确认替换（比如 `sleep` 在跑时按 ⌘W，sheet 出来前马上 ⌘M 最小化，再在 Dock 上右键 Quit；或者最小化后经 Window 菜单发 ⌘W 再 ⌘Q），然后还原窗口：只应该看到新的确认。【推断】（afb）旧 alert 还没挂上时，Rust 自己投的取消会让新确认先挂上，旧的随后才出现；点旧的不会执行，只是看着奇怪。实机真这样再改；
     - 配置文件里写一个不认识的键，保存三次（每次换个不同的错误）：最多先显示一个提示，收起后只再显示一个最新的，不会排出一串。【未验证】`Sheet::dismiss` 用 `endSheet:returnCode:` 收起 NSAlert 的 sheet 时完成回调照常调用（上面几条会看出来：收起后下一个 sheet 能出来）。
-- 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；第 7 步补 Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）。
+- 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）第 7.6 步已补，同时补了 ⌘C→⌘V、Copy link→⌘V 和帧请求按窗口分。要窗口的 Session 测试把一个不挂在窗口上的 CAMetalLayer 交给 `attach_window`，不开窗口、不抢焦点，但要有 Metal 设备（和 kelp-render 的 GPU 测试一样）。
 - kelp-platform 依赖 kelp-appcore（第 3 步）：菜单 spec 类型（`kelp_appcore::spec`）挪进 appcore 以后，kelp-platform 经这条依赖拿到，并照旧从自己的根导出。代价是单独编 kelp-platform 时要带上 appcore 的整棵依赖树（wgpu 等）。第 6 阶段 kelp-platform 的 AppKit 部分删掉时，这条依赖一起去掉。`tests/deps.rs` 把 kelp-platform 列为禁用包，appcore 不能反过来依赖它。
 - 日志 target：搬走的模块打日志时 target 从 `kelp_app::…` 变成 `kelp_appcore::…`（例如 `kelp_app::reload` 变成 `kelp_appcore::reload`）。`RUST_LOG=kelp_app::reload=debug` 这种指名到模块的写法要跟着改。`RUST_LOG=kelp_app=debug` 不受影响：env_filter 按字符串前缀匹配 target（env_filter 2.0.0 的 `directive.rs:17`），`kelp_appcore::…` 也以 `kelp_app` 开头。
 - alacritty 对照：pane 的端到端测试搬进了 kelp-appcore，在 alacritty 内核上跑对照要用 `cargo test -p kelp-appcore --features kelp-appcore/alacritty`（clippy 同样加一遍）。kelp-app 的 `alacritty` feature 只管 winit 前端用哪个内核。

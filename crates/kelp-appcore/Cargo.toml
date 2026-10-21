@@ -32,6 +32,12 @@ toml = { version = "1.1.8", default-features = false, features = ["std", "parse"
 kelp-vt = { path = "../kelp-vt" }
 tempfile = "3.23.0"
 
+# Session 的测试把不挂在窗口上的 CAMetalLayer 交给 attach_window（不开窗口）。版本和 kelp-render
+# 一致，不引入新的 crate。
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6.5"
+objc2-quartz-core = "0.3.2"
+
 [features]
 # pane 的端到端测试另外在 alacritty 内核上跑一遍作对照，只给测试用。
 alacritty = ["kelp-term/alacritty"]

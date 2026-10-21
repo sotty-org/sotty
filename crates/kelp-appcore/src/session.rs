@@ -5140,22 +5140,37 @@ mod tests {
         }
     }
 
+    use crate::host::Effect;
+
     struct NoWake;
 
     impl Waker for NoWake {
         fn wake(&self) {}
     }
 
-    #[test]
-    fn paste_right_after_a_clipboard_write_reads_the_new_text() {
-        use std::cell::RefCell;
+    /// 主线程队列来了消息就通知测试（代替事件循环）。
+    struct ChanWake(mpsc::Sender<()>);
 
-        let clip = Rc::new(RefCell::new(FakeClipboard {
+    impl Waker for ChanWake {
+        fn wake(&self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    const WIN: WindowId = WindowId(1);
+
+    /// 剪贴板里原来是 "old"。
+    fn clipboard() -> Rc<std::cell::RefCell<FakeClipboard>> {
+        Rc::new(std::cell::RefCell::new(FakeClipboard {
             text: Some("old".into()),
             ..Default::default()
-        }));
-        let mut app = Session::new(
-            Arc::new(NoWake),
+        }))
+    }
+
+    /// 默认配置的 Session，没有窗口、没有内核工厂（tab 由 [`open_fake_tab`] 开）。
+    fn session(clip: &Rc<std::cell::RefCell<FakeClipboard>>, waker: Arc<dyn Waker>) -> Session {
+        Session::new(
+            waker,
             Box::new(FakeHost(clip.clone())),
             None,
             config::Loaded {
@@ -5163,7 +5178,78 @@ mod tests {
                 problems: Vec::new(),
             },
             "0.0.0",
-        );
+        )
+    }
+
+    /// 开一个 tab 并切过去：子进程是 `/bin/sh -c script`（不读用户的 rc、不写 shell 历史），
+    /// 内核是 [`FakeCore`]。返回 tab 和它的选区（测试设了，复制时读它）。
+    #[cfg(unix)]
+    fn open_fake_tab(
+        app: &mut Session,
+        script: &str,
+        cwd: Option<PathBuf>,
+    ) -> (TabId, Arc<std::sync::Mutex<Option<String>>>) {
+        let tab = app.tabs.open();
+        let core = crate::fake_core::FakeCore::default();
+        let selection = core.selection.clone();
+        let gate = WakeupGate::default();
+        let listener = ProxyListener {
+            tab,
+            main_tx: app.main_tx.clone(),
+            gate: gate.clone(),
+        };
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            cwd,
+            ..Default::default()
+        };
+        let grid = GridSize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        };
+        let pane = Pane::spawn(Box::new(core), grid, options, gate, listener).unwrap();
+        app.panes.insert(tab, pane);
+        (tab, selection)
+    }
+
+    /// 窗口是一个不挂在任何窗口上的 CAMetalLayer：不开窗口、不抢焦点（kelp-render
+    /// `tests/surface_layer.rs` 的做法）。字段按声明顺序 drop：Session 先放掉指着 layer 的
+    /// 渲染器，layer 后放。
+    #[cfg(target_os = "macos")]
+    struct Offscreen {
+        app: Session,
+        _layer: objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>,
+    }
+
+    #[cfg(target_os = "macos")]
+    fn offscreen(app: Session) -> Offscreen {
+        let mut app = app;
+        let layer = objc2_quartz_core::CAMetalLayer::new();
+        let ptr = &*layer as *const objc2_quartz_core::CAMetalLayer as *mut std::ffi::c_void;
+        // SAFETY: layer 放在 Offscreen 里，比 Session 晚 drop。
+        unsafe {
+            app.attach_window(
+                WIN,
+                SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
+                (800, 500),
+                2.0,
+            )
+        }
+        .unwrap();
+        Offscreen { app, _layer: layer }
+    }
+
+    /// 派发到现在为止的效果，交给 `apply`。
+    fn drain(app: &mut Session, mut apply: impl FnMut(Effect)) {
+        EffectQueue::drain(app, |app| &mut app.effects, |_, effect| apply(effect));
+    }
+
+    #[test]
+    fn paste_right_after_a_clipboard_write_reads_the_new_text() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
         let tab = TabList::default().open();
         // 同一批消息里：程序用 OSC 52 写剪贴板，紧跟着用户按 ⌘V。写要在这一批里就生效。
         app.main_message(MainMsg::CoreEvents(
@@ -5175,5 +5261,83 @@ mod tests {
         ));
         app.perform(Action::Paste);
         assert_eq!(clip.borrow().reads, [Some("new".to_owned())]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn paste_right_after_a_copy_reads_the_selection() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let (_, selection) = open_fake_tab(&mut app, "exec sleep 30", None);
+        *selection.lock().unwrap() = Some("copied".into());
+        // ⌘C 紧跟 ⌘V（键盘和菜单都落到 perform）。
+        app.perform(Action::Copy);
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().reads, [Some("copied".to_owned())]);
+    }
+
+    #[test]
+    fn paste_right_after_copy_link_reads_the_link() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let tab = app.tabs.open();
+        // 在链接上右键弹了菜单，选了 Copy link，紧跟着 ⌘V。
+        app.context_target = Some(ContextTarget::Grid {
+            tab,
+            link: Some("https://example.com/a".into()),
+        });
+        app.main_message(MainMsg::ContextCommand(context_menu::id(Item::CopyLink)));
+        app.perform(Action::Paste);
+        assert_eq!(
+            clip.borrow().reads,
+            [Some("https://example.com/a".to_owned())]
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn frame_requests_belong_to_their_window() {
+        let clip = clipboard();
+        let h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.redraw();
+        assert!(!h.app.take_frame_wanted(WindowId(2)), "not that window");
+        assert!(h.app.take_frame_wanted(WIN));
+        assert!(!h.app.take_frame_wanted(WIN), "taken once");
+    }
+
+    /// 没有标题的 tab 有了输出：按 shell 的工作目录算出后备标题，经效果设成窗口标题。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn output_brings_the_fallback_title_to_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let want = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
+        let clip = clipboard();
+        let (tx, wakes) = mpsc::channel();
+        let mut h = offscreen(session(&clip, Arc::new(ChanWake(tx))));
+        // attach_window 排的外观、背景色都是这个窗口的。
+        drain(&mut h.app, |effect| {
+            assert!(matches!(effect, Effect::Window(WIN, _)), "{effect:?}")
+        });
+        // 前台一直是 shell（exec 之后 sleep 就是它）：后备标题是工作目录的最后一段。
+        open_fake_tab(
+            &mut h.app,
+            "printf x; exec sleep 30",
+            Some(dir.path().into()),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut titles = Vec::new();
+        while !titles.contains(&want) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if wakes.recv_timeout(left).is_err() {
+                panic!("no title {want:?} from the output, got {titles:?}");
+            }
+            h.app.process_main_queue();
+            drain(&mut h.app, |effect| {
+                if let Effect::Window(win, WindowEffect::SetTitle(title)) = effect {
+                    assert_eq!(win, WIN);
+                    titles.push(title);
+                }
+            });
+        }
     }
 }
