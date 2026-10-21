@@ -35,7 +35,12 @@ min_macos=14.0
 # 稳定）。它只改源码路径，改不了 env!("CARGO_MANIFEST_DIR") 这类字面量，所以后面还要用 strings 检查。
 # 参数经 CARGO_ENCODED_RUSTFLAGS 传（\037 分隔，路径里有空格也不拆开）。它会盖掉 RUSTFLAGS 和
 # config 里的 rustflags，所以这些设了就不打包，免得悄悄丢掉用户的设置。
+# CARGO_HOME 是相对路径时 cargo 按自己的当前目录算，脚本已经 cd 到仓库根目录，照这个转成绝对路径。
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
+case $cargo_home in
+    /*) ;;
+    *) cargo_home="$PWD/$cargo_home" ;;
+esac
 # cargo 读的配置：当前目录和每一级上级目录的 .cargo/config.toml，再加 $CARGO_HOME 下的。
 rustflags_set_by() {
     dir=$PWD
@@ -55,13 +60,18 @@ set_by=$(rustflags_set_by | sort -u)
     echo "$set_by" | sed 's/^/  /' >&2
     exit 2
 }
+# 有几条规则都匹配时 rustc 用最后一条，所以越具体的越往后放：工作区在最前面（CARGO_HOME 可能在
+# 工作区里，工作区也可能就是 $HOME）。registry/src 先放一条兜底：全新安装或换了镜像以后，第一次
+# 打包时下面的索引目录还没建出来，没有兜底的话依赖路径不会改写，strings 检查就会失败。兜底的结果里
+# 留着 <镜像>-<哈希> 这一段，下次打包时才换成 index。
 flags=
 remap() { flags="$flags${flags:+$(printf '\037')}--remap-path-prefix=$1=$2"; }
+remap "$PWD/" ""
+remap "$cargo_home/registry/src/" /cargo/registry/src/
 for index in "$cargo_home"/registry/src/*/; do
     [ -d "$index" ] && remap "$index" /cargo/registry/src/index/
 done
 remap "$cargo_home/git/checkouts/" /cargo/git/checkouts/
-remap "$PWD/" ""
 
 # cargo 不把 MACOSX_DEPLOYMENT_TARGET 算进是否重编的判断，上次按别的值编过时不会重新链接。
 # 最低版本由最后的链接决定，所以只清掉这两个 crate，依赖不用重编（rustflags 变了 cargo 自己会重编）。
@@ -96,16 +106,18 @@ for bin in Kelp kelp-cli; do
     strip "$app/Contents/MacOS/$bin"
 done
 
-# 包里不能有本机的绝对路径（$HOME、工作区）。strings 把相邻的字符串连成一行，所以按子串找，
-# 报错时从路径开头打印一段。
+# 包里不能有本机的绝对路径（$HOME、工作区、CARGO_HOME）。strings 把相邻的字符串连成一行，所以按子串
+# 找，报错时从路径开头打印一段。
 # 放行一处，第 1 阶段删掉：shell_integration 开发时找脚本的回退路径是 env!("CARGO_MANIFEST_DIR")
-# 的字面量（crates/kelp-app，搬进 kelp-appcore 以后是 crates/kelp-appcore），remap 改不了它；第 1
-# 阶段这条回退只在 debug 构建里编译（docs/design/macos-shell.md）。只放行后面不跟 / 的，
-# 这个 crate 里的文件路径照样算。
+# 的字面量 <工作区>/crates/kelp-appcore，remap 改不了它；第 1 阶段这条回退只在 debug 构建里编译
+# （docs/design/macos-shell.md §3.9）。后面接着的字符一直到下一个 / 之前都是名字里能有的字符时
+# 不放行，所以 crates/kelp-appcore/src/…、crates/kelp-appcore-extra/… 这类照样算。
 for bin in Kelp kelp-cli; do
-    leaks=$(strings -a "$app/Contents/MacOS/$bin" | HOME_DIR=$HOME WORKSPACE=$PWD perl -ne '
-        s{\Q$ENV{WORKSPACE}\E/crates/kelp-app(?:core)?+(?!/)}{}g;
-        for my $dir ($ENV{HOME_DIR}, $ENV{WORKSPACE}) {
+    leaks=$(strings -a "$app/Contents/MacOS/$bin" |
+        HOME_DIR=$HOME WORKSPACE=$PWD CARGO_HOME_DIR=$cargo_home perl -ne '
+        chomp;
+        s{\Q$ENV{WORKSPACE}\E/crates/kelp-appcore(?![\w.-]*/)}{}g;
+        for my $dir ($ENV{HOME_DIR}, $ENV{WORKSPACE}, $ENV{CARGO_HOME_DIR}) {
             my $at = index($_, $dir);
             if ($at >= 0) { print substr($_, $at, 160), "\n"; last }
         }')

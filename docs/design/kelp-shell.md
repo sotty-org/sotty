@@ -959,9 +959,15 @@ pub enum Place {
   - 【待验证】剥过的 Kelp.app 启动、开 tab、开设置窗口：要弹窗口，留给手动验证（§7 第 18 条）。【限制】本机的 `atos` 对剥过、旁边没有 dSYM 的二进制也还原出了函数名，即使先把 dSYM 挪走、改到别的目录也一样。【推断】CoreSymbolication 按 UUID 缓存了之前读过的符号，所以这个现象不能说明二进制里还剩符号，以 `nm` 为准。
 - 源码路径：
   - 依赖 panic 时报的位置是源码的绝对路径，会编进二进制，strip 去不掉。【实测】remap 之前 strip 过的 `Kelp` 里，`strings -a` 能找到约 433 行 `$HOME/.cargo/registry/src/rsproxy.cn-…/<crate>/…`（naga 55、wgpu-core 44、regex-automata 39、winit 33……），带着用户名和用的镜像；`kelp-cli` 里 18 行。另外 1 行是 shell_integration 里 `env!("CARGO_MANIFEST_DIR")` 的字面量，是工作区的绝对路径。`/rustc/<哈希>/library/…` 是标准库自带的，已经被 rustc 重写过，不含本机信息。工作区自己的 crate 本来就是相对路径（`crates/…`）。
-  - 脚本用 `--remap-path-prefix` 把 `$CARGO_HOME/registry/src/<每个索引目录>/` 换成 `/cargo/registry/src/index/`，`$CARGO_HOME/git/checkouts/` 换成 `/cargo/git/checkouts/`，工作区根目录换成空（变成相对路径）。参数经 `CARGO_ENCODED_RUSTFLAGS` 传。【实测】cargo 1.98.1 上 `[profile.release] trim-paths` 还要 nightly 的 feature，不能用。
+  - 脚本用 `--remap-path-prefix` 改写，参数经 `CARGO_ENCODED_RUSTFLAGS` 传。几条规则都匹配时 rustc 用最后一条（【实测】），所以按从宽到窄排：
+    1. 工作区根目录换成空（变成相对路径）。放在最前面，CARGO_HOME 在工作区里、或者工作区就是 `$HOME` 时，后面更具体的规则照样生效；
+    2. `$CARGO_HOME/registry/src/` 换成 `/cargo/registry/src/`，兜底用：全新安装或换了镜像以后，第一次打包时索引目录还没建出来，没有这条的话依赖路径不会改写，strings 检查会失败。兜底的结果里留着 `<镜像>-<哈希>` 这一段，下次打包时换成 `index`（rustflags 变了，依赖会再全部重编一次）；
+    3. `$CARGO_HOME/registry/src/` 下每个已有的索引目录换成 `/cargo/registry/src/index/`；
+    4. `$CARGO_HOME/git/checkouts/` 换成 `/cargo/git/checkouts/`。
+    - CARGO_HOME 是相对路径时，脚本 cd 到仓库根目录以后按根目录转成绝对路径，和 cargo 的算法一致。
+  - 【实测】cargo 1.98.1 上 `[profile.release] trim-paths` 还要 nightly 的 feature，不能用。
   - `CARGO_ENCODED_RUSTFLAGS` 会盖掉 `RUSTFLAGS`、`CARGO_BUILD_RUSTFLAGS`、`CARGO_TARGET_<triple>_RUSTFLAGS` 和 config 里的 `rustflags`，所以这些设了任何一个，脚本就列出来并退出（退出码 2），不悄悄丢掉。【事实】现在仓库和本机的 cargo 配置都没设 rustflags。
-  - 【实测】remap 只改源码路径（panic 位置），改不了 `env!` 这类字面量。所以 strip 之后用 `strings -a` 扫两个可执行文件，有 `$HOME` 或工作区的绝对路径就打包失败。放行一处：工作区路径加 `/crates/kelp-app` 或 `/crates/kelp-appcore`，后面不跟 `/`，就是 shell_integration 的那个字面量。第 1 阶段把那条回退改成只在 debug 构建里编译以后，删掉这条放行。
+  - 【实测】remap 只改源码路径（panic 位置），改不了 `env!` 这类字面量。所以 strip 之后用 `strings -a` 扫两个可执行文件，有 `$HOME`、工作区或 CARGO_HOME 的绝对路径就打包失败（CARGO_HOME 不一定在 `$HOME` 下）。放行一处：`<工作区>/crates/kelp-appcore`，就是 shell_integration 的那个字面量；后面接着的字符一直到下一个 `/` 之前都是名字里能有的字符（字母、数字、`_`、`.`、`-`）时不放行，所以 `crates/kelp-appcore/src/…`、`kelp-appcore-extra/…`、`kelp-appcore.bak/…` 照样算。第 1 阶段把那条回退改成只在 debug 构建里编译以后，删掉这条放行。
   - 代价：
     - 【推断】rustflags 和平常的 release 构建不同，打包后再跑不带这些参数的 `cargo build --release`（或者反过来），依赖要全部重编一次。release 构建平常基本只有打包在用。
     - 【推断】dSYM 里依赖的源码路径也变成 `/cargo/registry/src/index/…`，以后开了调试信息、用 lldb 单步进依赖时找不到源码，要用 `settings set target.source-map` 映射回去。用 dSYM 还原函数名不受影响。
