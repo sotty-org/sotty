@@ -2140,20 +2140,35 @@ fn alt_screen_selection_does_not_reach_scrolled_off_rows() {
     assert_eq!(t.history(), 0);
 }
 
-/// alt screen 上的图片要整张滚出屏幕才删，还在屏幕上的下半截照画（差异清单 alt-image-scrolled-off）。
+/// 没有 scrollback 的屏幕上（alt screen，或者主屏的 scrollback 设成 0），图片要整张滚出屏幕才删，
+/// 还在屏幕上的下半截照画（差异清单 alt-image-scrolled-off）。修剪的三个入口都要按这个规则：快照、
+/// 图片命令、ED 3（复查发现主屏 scrollback 为 0 时仍按锚点修剪，图的上沿一滚出去整张就没了）。
 #[test]
-fn alt_screen_image_stays_until_fully_scrolled_off() {
-    let mut t = term();
-    // 1×54 像素，每格 9×18：占 1 列 3 行，锚在第 0 行。
-    t.advance(b"\x1b[?1049h\x1b[H", Instant::now());
-    replies(&mut t, &apc("a=T,f=32,s=1,v=54,i=9,C=1,q=2", &[1; 216]));
-    let rows = |t: &mut Terminal| snap(t).images.iter().map(|p| p.row).collect::<Vec<_>>();
-    assert_eq!(rows(&mut t), [0]);
-    t.advance(b"\x1b[5;1H\n", Instant::now());
-    assert_eq!(rows(&mut t), [-1], "滚出 1 行，下面 2 行还在屏幕上");
-    t.advance(b"\n", Instant::now());
-    assert_eq!(rows(&mut t), [-2]);
-    t.advance(b"\n", Instant::now());
-    assert!(rows(&mut t).is_empty(), "整张滚出去了");
-    assert!(t.kitty_placements().is_empty());
+fn image_without_scrollback_stays_until_fully_scrolled_off() {
+    let alt = term();
+    let no_scrollback = Terminal::new(TermConfig {
+        scrollback_bytes: 0,
+        ..config()
+    });
+    for (name, mut t, enter) in [
+        ("alt screen", alt, "\x1b[?1049h\x1b[H"),
+        ("主屏 scrollback 0", no_scrollback, "\x1b[H"),
+    ] {
+        // 1×54 像素，每格 9×18：占 1 列 3 行，锚在第 0 行。
+        t.advance(enter.as_bytes(), Instant::now());
+        replies(&mut t, &apc("a=T,f=32,s=1,v=54,i=9,C=1,q=2", &[1; 216]));
+        let rows = |t: &mut Terminal| snap(t).images.iter().map(|p| p.row).collect::<Vec<_>>();
+        assert_eq!(rows(&mut t), [0], "{name}");
+        t.advance(b"\x1b[5;1H\n", Instant::now());
+        assert_eq!(rows(&mut t), [-1], "{name}：滚出 1 行，下面 2 行还在屏幕上");
+        // 图片命令和 ED 3 也会修剪，同样不能删。
+        replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=10,q=2", &[0; 4]));
+        t.advance(b"\x1b[3J", Instant::now());
+        assert_eq!(t.kitty_placements().len(), 1, "{name}");
+        t.advance(b"\n", Instant::now());
+        assert_eq!(rows(&mut t), [-2], "{name}");
+        t.advance(b"\n", Instant::now());
+        assert!(rows(&mut t).is_empty(), "{name}：整张滚出去了");
+        assert!(t.kitty_placements().is_empty(), "{name}");
+    }
 }

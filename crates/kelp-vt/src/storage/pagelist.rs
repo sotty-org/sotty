@@ -68,11 +68,16 @@ impl PageList {
         self.pruned + self.hidden() as u64
     }
 
+    /// 有没有 scrollback：上限为 0 时没有（alt screen，或者主屏的 scrollback 设成了 0）。
+    pub(crate) fn keeps_history(&self) -> bool {
+        self.max_history_bytes > 0
+    }
+
     /// 没有 scrollback（上限为 0，alt screen）时，最后一页里活动区以上、还没删掉的行数。这些行
     /// 对外一律当作已经修剪掉：`history()`、`first_stable()`、`rows_from()` 都跳过它们，只是要等最后
     /// 一页满了才一次删掉（见 `prune`），每滚一行的开销才是 O(1)。
     fn hidden(&self) -> usize {
-        if self.max_history_bytes == 0 {
+        if !self.keeps_history() {
             self.total_rows - self.rows as usize
         } else {
             0

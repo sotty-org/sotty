@@ -74,10 +74,11 @@ impl Terminal {
         self.st.full_damage = false;
 
         // 图片摆放：整份算一遍，和上次不同才重写（比较 Arc 只比指针，很便宜）。
-        let first = self.st.screen().pages.first_stable();
+        let pages = &self.st.screen().pages;
+        let (scrollback, first) = (pages.keeps_history(), pages.first_stable());
         let alt = self.st.alt_active;
         let cell_px = self.st.cell_px;
-        self.st.graphics.prune(alt, first, cell_px);
+        self.st.graphics.prune(alt, scrollback, first, cell_px);
         let images = self.images();
         if snap.images != images {
             snap.images = images;
@@ -155,10 +156,15 @@ impl Terminal {
         let top = pages.first_stable() + (history - offset) as u64;
         let mut out = Vec::new();
         if st.graphics.has_placements() {
+            let min_anchor = if pages.keeps_history() {
+                pages.first_stable()
+            } else {
+                0
+            };
             st.graphics.visible(
                 st.alt_active,
                 top,
-                pages.first_stable(),
+                min_anchor,
                 st.rows,
                 st.cell_px,
                 &mut out,
