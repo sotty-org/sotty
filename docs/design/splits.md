@@ -1,0 +1,243 @@
+# 分屏
+
+2026-10-21，kelp-b1 执笔。下面的决定由 orchestrator（kelp-f6）在 2026-10-21 做出，用户可以推翻。渲染端的调研和测量见 `docs/research/split-render.md`。
+
+## 1. 决定
+
+**命名**
+
+- 树里子节点的排列方向：`Axis { LeftRight, TopBottom }`。不用 Row/Column，这两个词容易和 vertical/horizontal 混淆。
+- 用户动作按新 pane 出现的方向命名，和 Ghostty、Warp 一致：
+  - split right、split down 有快捷键；
+  - split left、split up 只放在菜单里。
+
+**行为**
+
+- **失焦变暗**：
+  - 设置项 `window.unfocused_split_opacity`，默认 0.8，范围 0.15–1.0，1 表示不变暗。
+  - 只有一个 pane 时不变暗。
+- **缩放字号**：v1 不支持单个 pane 缩放字号，⌘+ / ⌘- 照旧作用于整个窗口。原因是字形缓存是整个渲染器一份。
+- **新 pane 的工作目录**：和新 tab 一样，走 `new_tab_cwd`（`app.rs:3817`），从活动 pane 推断，推断不出就用家目录。
+- **放大（zoom）**：
+  - 放进 v1，⌘⇧↩ 切换；
+  - 放大时布局只返回一个 pane；
+  - 切换焦点、分屏、关闭任何一个 pane，都会先退出放大。
+- **切换焦点**：
+  - ⌘[ ⌘] 按树的顺序（叶子从左到右、从上到下），首尾相接；
+  - ⌘⌥方向键按方向。
+- **调整大小**：
+  - ⌘⌃方向键：每次一格；
+  - ⌘⌃= 和双击分隔线：等分。
+- **关闭**：
+  - ⌘W 先关当前 pane，最后一个 pane 关掉时关 tab；
+  - 有运行中进程时的确认按 pane 来，走 dialog 的 sheet 队列。
+- **鼠标**：
+  - 点击切换焦点；
+  - 焦点不跟随鼠标移动。
+- **拖分隔线**：拖动期间的 resize 要合并，和侧栏拖宽度用同一套（`grid_changed` / `apply_pending_grid`，`app.rs:570-579`）。
+- **最小 pane**：
+  - 10 列 × 3 行；
+  - 分屏后放不下就不执行，不响铃；
+  - 菜单项也不禁用，免得每次都要算。
+- **tab**：
+  - 标题用焦点 pane 的；
+  - 状态图标汇总所有 pane，有一个 pane 需要注意就显示。
+
+**以下几条是我补充的提案（未经 orchestrator 确认）**
+
+- **双击分隔线**：只等分这条分隔线所在的那个 split，以及它下面同方向的子树。⌘⌃= 等分整棵树。
+- **关闭后焦点给谁**：给兄弟子树里离被关 pane 最近的叶子。被关的是 a 时，给兄弟子树的第一个叶子；被关的是 b 时，给最后一个叶子。
+- **焦点框**：默认不画。
+  - 有失焦变暗、有焦点的 pane 是实心光标、没焦点的是空心框，这已经够了，Ghostty 也不画焦点框。
+  - `unfocused_split_opacity = 1` 时没有别的提示，这时在焦点 pane 四周画 1 pt 的强调色边框。
+
+## 2. 快捷键
+
+| 动作 | macOS | 菜单 |
+|---|---|---|
+| Split right | ⌘D | Shell |
+| Split down | ⌘⇧D | Shell |
+| Split left | 无 | Shell |
+| Split up | 无 | Shell |
+| 上一个 / 下一个 pane（树的顺序） | ⌘[ / ⌘] | Window |
+| 按方向切换 pane | ⌘⌥← → ↑ ↓ | Window |
+| 移动分隔线一格 | ⌘⌃← → ↑ ↓ | Window |
+| 等分 | ⌘⌃= | Window |
+| 放大 / 还原 | ⌘⇧↩ | Window |
+| 关闭 pane（最后一个时关 tab） | ⌘W | Shell |
+
+- orchestrator 已经核对过，这些键在 Kelp 里都没有被占用。
+- 【待定】别的平台：命令表（`commands.rs`）在别的平台用 Ctrl+Shift，分屏的键要到做 Windows/Linux 时再定。
+- 方向键调整大小的规则：
+  - 找焦点 pane 在这个方向上最近的、方向对得上的分隔线（← → 找 LeftRight，↑ ↓ 找 TopBottom）；
+  - 把分隔线往箭头方向移一格；
+  - 找不到这样的分隔线就不动。
+
+## 3. 渲染
+
+调研的结论（`split-render.md`）：
+
+- 渲染器已经能在一帧里画多个 pane（`Frame::pane(view, snap, rect)`），图集共用。
+- 【实测】5K 下 4 个 pane 同时整屏刷新，代价和 1 个 pane 相同。
+
+要改的三处（kelp-render）：
+
+1. **`PaneView::set_focused(bool)`**：
+   - 实际是否有焦点 = 窗口有焦点（`Renderer::set_focused`）且 pane 有焦点；
+   - 没有焦点的 pane 画空心框，不闪。
+2. **每个 pane 先用自己的默认背景色填满 `rect`**：
+   - padding 和"宽度除不尽格宽"的边缘因此跟着 pane 走；
+   - 现在露出的是第一个 pane 的清屏色，程序用 OSC 11 改过背景时就会错。
+3. **`Frame` 的统计改成所有 pane 的合计**：现在只剩最后一个 pane 的。
+
+画在 UI 层、由 appcore 生成 `UiList` 的（新文件，不动 `chrome.rs`）：
+
+- **分隔线**：1 pt，颜色取主题的 UI 颜色。可以拖动的范围比画出来的宽，两边各 3 pt。
+- **失焦变暗**：在没有焦点的 pane 上，盖一层这个 pane 默认背景色的半透明矩形，alpha = 1 − `unfocused_split_opacity`。
+- **焦点框**：见上面的提案。
+
+## 4. appcore 接口
+
+新文件 `crates/kelp-appcore/src/pane_tree.rs`。它是纯数据结构，不持有 PTY、内核和 `PaneView`，可以单独测试。
+
+```rust
+pub struct PaneId(u64);
+
+/// 子节点的排列方向：LeftRight 是左右排（竖分隔线），TopBottom 是上下排（横分隔线）
+pub enum Axis { LeftRight, TopBottom }
+
+/// 新 pane 出现在哪一边。Left、Up 时新 pane 放在 a 的位置
+pub enum SplitDir { Right, Down, Left, Up }
+
+pub enum Direction { Left, Right, Up, Down }
+
+/// 布局需要的参数，逻辑像素
+pub struct LayoutParams {
+    pub area: Rect,
+    /// 物理像素 / 逻辑像素。布局按物理像素取整，网格 origin 和分隔线都落在整像素上
+    pub scale: f32,
+    /// 分隔线的粗细
+    pub divider: f32,
+    /// 一个 pane 的最小尺寸（10 列 × 3 行，加上 padding），由 app 按格子大小算好
+    pub min: (f32, f32),
+}
+
+pub struct PaneTree { /* root、focused、zoomed */ }
+
+impl PaneTree {
+    pub fn new(first: PaneId) -> PaneTree;
+    pub fn focused(&self) -> PaneId;
+    pub fn len(&self) -> usize;
+    /// 树的顺序（叶子从左到右、从上到下）
+    pub fn panes(&self) -> impl Iterator<Item = PaneId>;
+
+    /// 把 target 一分为二，新 pane 在 dir 那一边，各占一半，焦点移到新 pane，并退出放大。
+    /// 分完以后有 pane 小于 min 时什么都不改，返回 false
+    pub fn split(&mut self, target: PaneId, dir: SplitDir, new: PaneId, p: &LayoutParams) -> bool;
+    /// 关掉一个 pane，兄弟占满它的位置，并退出放大。返回新的焦点；None 表示树空了（关 tab）
+    pub fn close(&mut self, id: PaneId) -> Option<PaneId>;
+
+    /// 切换焦点，并退出放大。id 不在树里时返回 false
+    pub fn focus(&mut self, id: PaneId) -> bool;
+    /// ⌘[ ⌘]：delta 为 1 是下一个，-1 是上一个，首尾相接
+    pub fn focus_cycle(&mut self, delta: isize);
+    /// ⌘⌥方向键：按几何位置找相邻的 pane。没有就返回 false
+    pub fn focus_dir(&mut self, dir: Direction, p: &LayoutParams) -> bool;
+
+    /// ⌘⌃方向键：把焦点 pane 在 dir 方向上最近的分隔线挪 step（逻辑像素，一格）。
+    /// 会让某个 pane 小于 min 时只挪到刚好不小于 min 的位置
+    pub fn nudge(&mut self, dir: Direction, step: f32, p: &LayoutParams) -> bool;
+    /// 拖分隔线：把它挪到 pos（沿着它的法线方向，逻辑像素），同样受 min 限制
+    pub fn drag(&mut self, divider: DividerId, pos: f32, p: &LayoutParams);
+    /// ⌘⌃=：整棵树等分（同方向嵌套的 split 按叶子数分）
+    pub fn equalize(&mut self);
+    /// 双击分隔线：只等分这个 split 和它下面同方向的子树
+    pub fn equalize_at(&mut self, divider: DividerId);
+
+    /// ⌘⇧↩：只有一个 pane 时不做任何事
+    pub fn toggle_zoom(&mut self);
+    pub fn zoomed(&self) -> bool;
+
+    /// 算布局。放大时只有焦点 pane，没有分隔线
+    pub fn layout(&self, p: &LayoutParams, out: &mut Layout);
+}
+
+pub struct Layout {
+    /// 树的顺序
+    pub panes: Vec<(PaneId, Rect)>,
+    pub dividers: Vec<Divider>,
+}
+
+/// 分隔线在树里的编号（split 节点的路径），树改了以后会失效，拖动期间树不会变
+pub struct DividerId(..);
+
+pub struct Divider {
+    pub id: DividerId,
+    pub axis: Axis,
+    /// 画出来的矩形
+    pub rect: Rect,
+    /// 可以拖动的范围（比 rect 宽）
+    pub hit: Rect,
+}
+```
+
+- **chrome 的 `UiList` 生成**（新文件，例如 `split_chrome.rs`）：
+  - 输入：`Layout`、焦点 pane、每个 pane 的默认背景色、`unfocused_split_opacity`、主题的 UI 颜色；
+  - 输出：分隔线、变暗层和焦点框；
+  - 只有一个 pane（或者放大）时输出为空。
+- **布局怎么交给渲染器**：不加新的渲染接口。app 每帧这样画：
+  1. `begin_frame`；
+  2. `ui(tab 栏)`；
+  3. 对 `layout.panes` 里的每一项：`view.set_focused(id == focused)`，然后 `pane.draw(&mut frame, rect, ..)`；
+  4. `ui(分屏 chrome)`；
+  5. `ui(滚动条)`、`ui(状态栏)`；
+  6. `present`。
+- **布局变了**（分屏、关闭、拖动、放大、改窗口尺寸）时：
+  - 对每个 pane 按新矩形调 `grid_size_for(rect)`；
+  - 再调 `core.resize`，和现在一样合并到下一帧。
+- **存放**：
+  - `TabList` 不用改；
+  - pane 树挂在 tab 上：`HashMap<TabId, PaneTree>` 加 `HashMap<PaneId, Pane>`；
+  - `PaneId` 全局唯一，以后把 pane 拖到别的 tab 时不用换号。
+
+## 5. app 这一侧按 pane 存的状态
+
+| 状态 | 分屏后 |
+|---|---|
+| 光标闪烁 | 只有焦点 pane 的光标闪；别的 pane 是空心框 |
+| 文字闪烁（SGR 5） | 所有可见 pane 共用一个相位；任何一个可见 pane 有闪烁的字，就要定时唤醒 |
+| 预编辑、IME 区域 | 只有焦点 pane 有预编辑。组字时切换焦点，要先结束组字，清掉旧 pane 的预编辑 |
+| 滚动条 | 状态按 pane 存，几何和点击测试按 pane 的矩形算 |
+| 选区、拖选 | 拖选限制在按下时的那个 pane 里，自动滚动按这个 pane 的矩形算；没有焦点的 pane 保留选区 |
+| 鼠标换算格子 | 先按布局找到鼠标下的 pane，再按它的矩形换算 |
+| 悬停链接的状态栏 | 按悬停的那个 pane 的矩形摆放 |
+| 无障碍文本 | 焦点 pane |
+
+## 6. 分阶段
+
+| 阶段 | 内容 | 谁 | 前提 |
+|---|---|---|---|
+| 1 | 渲染端三处改动；golden 加一张 2x2 分屏图（焦点、空心光标、两种背景色、变暗） | kelp-b1 | 无 |
+| 2 | `pane_tree.rs` 和测试；分屏 chrome 的 `UiList` 生成和测试 | kelp-b1 | 无 |
+| 3 | app：pane 改成按 `PaneId` 存，画帧的循环，键盘、鼠标、IME 和焦点的路由，拖分隔线，命令表加分屏的命令，设置项 `window.unfocused_split_opacity`，按 pane 确认关闭，tab 标题和状态汇总 | kelp-99 | Session 拆分的第 7 步和粘贴的接线做完 |
+| 4 | Swift 外壳：一个 view、一个 surface 画所有 pane，不用改 | — | — |
+
+- 【推断】工作量：阶段 1 约 1 天，阶段 2 约 3 天，阶段 3 约 3–4 天。
+- 放进电池那一轮测：
+  - 4 个 pane 时的帧 p99（安静窗口）；
+  - 一个 pane 在变时整窗重画的功耗。
+
+## 7. 验收
+
+- **自动**：
+  - `pane_tree` 的单元测试：分、关、焦点、放大、等分、最小尺寸、取整；
+  - chrome 生成的测试；
+  - 渲染的 golden 2x2 分屏图。
+- **用户手动**（窗口相关，不能自动做）：
+  1. ⌘D、⌘⇧D 各分一次，新 pane 的工作目录和原来的一样；
+  2. 失焦的 pane 变暗、光标是空心框；点击它，焦点切过去；
+  3. 拖分隔线，两边的程序（例如 `htop`）跟着改尺寸，不闪烁；
+  4. ⌘⌥方向键、⌘[ ⌘] 切换焦点；⌘⌃方向键、⌘⌃=、双击分隔线调整大小；
+  5. ⌘⇧↩ 放大和还原；放大时按 ⌘] 会退出放大；
+  6. 在一个 pane 里用中文输入法组字，切换焦点后预编辑消失，候选窗跟着焦点 pane；
+  7. ⌘W 逐个关闭 pane，有运行中进程的 pane 会先问；关掉最后一个时关 tab。
