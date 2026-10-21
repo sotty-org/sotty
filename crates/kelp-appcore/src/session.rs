@@ -1290,14 +1290,18 @@ impl Session {
         if self.config.window.tab_position == TabPlacement::Top {
             return;
         }
-        self.sidebar_drag = None;
-        self.sidebar_collapsing = None;
-        let next = self.sidebar.toggled();
-        self.sidebar_anim = (!self.reduce_motion && self.window.is_some()).then(|| {
-            SidebarAnim::toward(self.sidebar_anim.as_ref(), !next.collapsed, Instant::now())
-        });
-        self.set_sidebar(next);
-        self.save_sidebar();
+        if self.sidebar_collapsing.is_some() {
+            // 待收起时按：等于松手，从画出来的位置收起，宽度回到按下时的值。
+            self.end_sidebar_drag(true);
+        } else {
+            self.sidebar_drag = None;
+            let next = self.sidebar.toggled();
+            self.sidebar_anim = (!self.reduce_motion && self.window.is_some()).then(|| {
+                SidebarAnim::toward(self.sidebar_anim.as_ref(), !next.collapsed, Instant::now())
+            });
+            self.set_sidebar(next);
+            self.save_sidebar();
+        }
         // 开关换了位置（侧栏头部和网格上方那一条之间），指针下面换了东西。
         if let Some(pos) = self.pointer {
             self.hover(pos);
@@ -2626,9 +2630,16 @@ impl Session {
             w.resized_at = Instant::now();
             w.tab_bar = None;
             if w.chrome.sidebar.is_none() {
-                self.sidebar_anim = None;
+                self.sidebar_went_away();
             }
         }
+    }
+
+    /// 布局里没有侧栏了（tab 换到了上方）：侧栏的动画不要了，拖到一半的分隔条按取消处理
+    /// （不收起，留下拖到的宽度）。不等下一帧画的时候、或者松手时才发现。
+    fn sidebar_went_away(&mut self) {
+        self.sidebar_anim = None;
+        self.end_sidebar_drag(false);
     }
 
     /// 标题栏几何可能在没有 `Resized` 的时候变：进出全屏的动画结束、窗口刚显示出来。
@@ -2658,13 +2669,13 @@ impl Session {
         if chrome == w.chrome {
             return;
         }
-        // 换成了上方布局：侧栏没了，动画也不要了，不等下一帧画的时候才清。
-        if chrome.sidebar.is_none() {
-            self.sidebar_anim = None;
-        }
+        let gone = chrome.sidebar.is_none();
         w.chrome = chrome;
         w.tab_bar = None;
         self.grid_changed();
+        if gone {
+            self.sidebar_went_away();
+        }
     }
 
     /// 在 tab 栏的拖动区（不在 tab、×、+ 上）按下左键：单击拖动窗口，双击按系统设置缩放或
@@ -7747,16 +7758,30 @@ mod tests {
         assert!(h.app.sidebar.collapsed);
         assert!(h.app.sidebar_anim.is_none());
 
-        // 待收起时按 ⌃⌘S：拖动和待收起一起结束，再展开时不带着提示。
-        h.app.perform(Action::ToggleSidebar);
+        // 待收起时按 ⌃⌘S：等于松手，收起，宽度回到按下时的值（不是拖到的最小宽度）；再展开
+        // 时不带着提示。
+        h.app.set_sidebar(SidebarState::new(300.0, false));
         grab(&mut h.app);
         move_to(&mut h.app, 60.0);
         h.app.perform(Action::ToggleSidebar);
-        assert!(h.app.sidebar.collapsed);
+        assert_eq!(h.app.sidebar, SidebarState::new(300.0, true));
         assert_eq!(h.app.sidebar_collapsing, None);
+        assert_eq!(state_file::load(&path).sidebar_width, Some(300.0));
         h.app.perform(Action::ToggleSidebar);
+        assert_eq!(h.app.sidebar, SidebarState::new(300.0, false));
         assert!(!h.app.tab_bar_model().collapsing_sidebar);
         assert!(h.app.sliding_chrome(Instant::now()).is_none());
+
+        // 拖到待收起时配置热重载把 tab 换到上方：按取消处理，松手也不收起。
+        grab(&mut h.app);
+        move_to(&mut h.app, 60.0);
+        h.app.config.window.tab_position = TabPlacement::Top;
+        h.app.relayout_if_changed();
+        assert_eq!(h.app.sidebar_collapsing, None);
+        assert!(h.app.sidebar_drag.is_none());
+        press(&mut h.app, false);
+        assert_eq!(h.app.sidebar, SidebarState::new(chrome::MIN_SIDEBAR, false));
+        assert!(!state_file::load(&path).sidebar_collapsed);
     }
 
     /// 换成上方布局：侧栏没了，动画马上清掉，不等下一帧。

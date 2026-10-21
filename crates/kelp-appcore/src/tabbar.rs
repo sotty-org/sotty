@@ -629,18 +629,42 @@ fn faded(colors: &UiColors) -> UiColors {
         a: (f32::from(c.a) * COLLAPSE_DIM).round() as u8,
         ..c
     };
+    // 逐个列出、不用 `..`：UiColors 加了字段这里就编译不过，提醒决定新颜色要不要变淡。
+    let UiColors {
+        tab_bar_bg,
+        chrome_inactive_bg,
+        tab_active_bg,
+        tab_hover_bg,
+        close_hover_bg,
+        separator,
+        text,
+        text_dim,
+        accent,
+        status_blocked,
+        status_done,
+        status_error,
+        overlay_bg,
+        overlay_border,
+        overlay_text,
+    } = colors.clone();
     UiColors {
-        tab_active_bg: fade(colors.tab_active_bg),
-        tab_hover_bg: fade(colors.tab_hover_bg),
-        close_hover_bg: fade(colors.close_hover_bg),
-        separator: fade(colors.separator),
-        text: fade(colors.text),
-        text_dim: fade(colors.text_dim),
-        accent: fade(colors.accent),
-        status_blocked: fade(colors.status_blocked),
-        status_done: fade(colors.status_done),
-        status_error: fade(colors.status_error),
-        ..colors.clone()
+        // 底色不变：实底时内容和它混合，玻璃侧栏时它是透明的。
+        tab_bar_bg,
+        chrome_inactive_bg,
+        tab_active_bg: fade(tab_active_bg),
+        tab_hover_bg: fade(tab_hover_bg),
+        close_hover_bg: fade(close_hover_bg),
+        separator: fade(separator),
+        text: fade(text),
+        text_dim: fade(text_dim),
+        accent: fade(accent),
+        status_blocked: fade(status_blocked),
+        status_done: fade(status_done),
+        status_error: fade(status_error),
+        // 浮层不画在侧栏里。
+        overlay_bg,
+        overlay_border,
+        overlay_text,
     }
 }
 
