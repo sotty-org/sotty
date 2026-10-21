@@ -1,5 +1,5 @@
 //! 分屏：一帧画两个 pane（`docs/design/splits.md` §3）。只有活动 pane 画实心光标；每个 pane 的
-//! 底色跟着自己的调色板走；`FrameOutcome` 的统计是所有 pane 的合计。
+//! 底色跟着自己的调色板走，pane 之外露出主题背景；`FrameOutcome` 的统计是所有 pane 的合计。
 #![cfg(target_os = "macos")]
 
 use std::sync::Arc;
@@ -23,8 +23,9 @@ struct Split {
     cell: (usize, usize),
 }
 
-/// 左右两个 pane，每个 8x3 格，右边多出几个物理像素（除不尽格宽的边缘）
-fn split() -> Split {
+/// 左右两个 pane，每个 8x3 格，右边多出几个物理像素（除不尽格宽的边缘）。两个 pane 之间空出
+/// `gap` 个物理像素（相当于分隔线的位置）
+fn split(gap: u32) -> Split {
     let cfg = RenderConfig {
         font: FontConfig {
             family: "Menlo".into(),
@@ -53,9 +54,10 @@ fn split() -> Split {
     let pad = (PADDING * SCALE) as u32;
     let pane_w = 8 * m.cell_w as u32 + 2 * pad + 6;
     let pane_h = 3 * m.cell_h as u32 + 2 * pad;
-    r.resize((2 * pane_w, pane_h));
+    r.resize((2 * pane_w + gap, pane_h));
     let (w, h) = (pane_w as f32 / SCALE, pane_h as f32 / SCALE);
-    let rects = [Rect::new(0.0, 0.0, w, h), Rect::new(w, 0.0, w, h)];
+    let x1 = (pane_w + gap) as f32 / SCALE;
+    let rects = [Rect::new(0.0, 0.0, w, h), Rect::new(x1, 0.0, w, h)];
     for rect in rects {
         let g = r.grid_size_for(rect);
         assert_eq!((g.cols, g.rows), (8, 3));
@@ -64,7 +66,7 @@ fn split() -> Split {
     Split {
         r,
         rects,
-        origins: [(pad, pad), (pane_w as usize + pad, pad)],
+        origins: [(pad, pad), ((pane_w + gap) as usize + pad, pad)],
         cell: (m.cell_w as usize, m.cell_h as usize),
     }
 }
@@ -128,7 +130,7 @@ fn cursor_center(s: &Split, pane: usize) -> (usize, usize) {
 
 #[test]
 fn only_the_focused_pane_draws_a_solid_cursor() {
-    let mut s = split();
+    let mut s = split(0);
     let mut panes = [PaneView::default(), PaneView::default()];
     let mut snaps = [snapshot(DARK), snapshot(DARK)];
     panes[1].set_focused(false);
@@ -161,7 +163,7 @@ fn only_the_focused_pane_draws_a_solid_cursor() {
 
 #[test]
 fn each_pane_fills_its_rect_with_its_own_background() {
-    let mut s = split();
+    let mut s = split(0);
     let blue = Rgb {
         r: 10,
         g: 20,
@@ -195,7 +197,7 @@ fn each_pane_fills_its_rect_with_its_own_background() {
 
 #[test]
 fn frame_stats_add_up_all_panes() {
-    let mut s = split();
+    let mut s = split(0);
     let mut panes = [PaneView::default(), PaneView::default()];
     let mut snaps = [snapshot(DARK), snapshot(DARK)];
     let ([a, b], total) = frame(&mut s, &mut panes, &mut snaps);
@@ -203,4 +205,49 @@ fn frame_stats_add_up_all_panes() {
     assert_eq!(total.rows_rebuilt, 6, "{total:?}");
     assert_eq!(total.upload_bytes, a.upload_bytes + b.upload_bytes);
     assert!(total.full);
+
+    // 只有第一个 pane 整屏重建：合计仍然算整屏
+    snaps[0].damage.full = true;
+    let ([a, b], total) = frame(&mut s, &mut panes, &mut snaps);
+    assert!(a.full && !b.full, "{a:?} {b:?}");
+    assert!(total.full, "{total:?}");
+}
+
+/// 多个 pane 时清屏色是主题背景，不是第一个 pane 的：第一个 pane 被 OSC 11 改过背景，第二个
+/// 是主题色，第二个 pane 和两个 pane 之间的缝都露出主题色
+#[test]
+fn several_panes_clear_to_the_theme_background() {
+    let mut s = split(6);
+    let theme = s.r.theme().terminal.bg;
+    let blue = Rgb {
+        r: 10,
+        g: 20,
+        b: 120,
+    };
+    assert_ne!(theme, blue);
+    let mut panes = [PaneView::default(), PaneView::default()];
+    let mut snaps = [snapshot(blue), snapshot(theme)];
+    for snap in &mut snaps {
+        snap.cursor.visible = false;
+    }
+    frame(&mut s, &mut panes, &mut snaps);
+    let (cw, ch) = s.cell;
+    let (x0, y0) = s.origins[0];
+    assert_eq!(pixel(&s, (x0 + 5 * cw, y0 + ch)), blue, "第一个 pane");
+    let (x1, y1) = s.origins[1];
+    assert_eq!(pixel(&s, (x1 + 5 * cw, y1 + ch)), theme, "第二个 pane");
+    let gap = (s.rects[1].x * SCALE) as usize - 3;
+    assert_eq!(pixel(&s, (gap, y0 + ch)), theme, "pane 之间的缝");
+
+    // 只有一个 pane 时清屏色还是它自己的背景
+    let mut one = PaneView::default();
+    let rect = s.rects[0];
+    let mut f = s.r.begin_frame();
+    f.pane(&mut one, &mut snaps[0], rect);
+    f.present();
+    assert_eq!(
+        pixel(&s, (gap, y0 + ch)),
+        blue,
+        "一个 pane 时 rect 外面也是它的背景"
+    );
 }

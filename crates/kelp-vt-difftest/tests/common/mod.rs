@@ -180,6 +180,16 @@ pub const CASES: &[(&str, &[u8])] = &[
         "scroll_region",
         b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b[2;4r\x1b[4;1H\n\n\x1b[r",
     ),
+    // 滚动区从第 1 行开始、不到最后一行（底部有状态栏）：LF 和 SU 推出去的行进 scrollback，下面的行
+    // 不动，补出来的空行带当前背景色（libghostty 的 cursorScrollAbove）。
+    (
+        "top_region_lf_scrollback",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\nstatus\x1b[1;4r\x1b[4;1H\x1b[44m\n\nx\x1b[m\x1b[r",
+    ),
+    (
+        "top_region_su_scrollback",
+        b"1\r\n2\r\n3\r\nabcdefghijklmnopqrstuvw\r\nstatus\x1b[1;4r\x1b[2;2H\x1b[2Sx\x1b[r",
+    ),
     (
         "insert_delete",
         b"abcdef\x1b[1;3H\x1b[2@\x1b[1P\r\nxyz\x1b[1L\x1b[1M",
@@ -354,5 +364,199 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         "0123456中89".as_bytes(),
         &[(8, 6)],
         b"x",
+    ),
+    // 下面是 reflow 方案（docs/design/kelp-vt-reflow.md §5）的 R 用例。R-1、R-2、R-3、R-9 是上面的
+    // narrow_cols_no_wrap、narrow_cols_long_line、widen_cols_wrapped、narrow_cols_wide_char；R-27 在
+    // kelp.rs 的 resize_long_scrollback_matches_ghostty。
+    (
+        "r04_exact_fill_rejoin",
+        b"0123456789abcdefghijKLMNOPQRST",
+        &[(30, 6)],
+        b"x",
+    ),
+    (
+        "r05_narrow_then_wide",
+        b"0123456789abcdefghijKLMNOPQRSTUVWXYZ0123456789abcdefghij",
+        &[(5, 6), (40, 6)],
+        b"x",
+    ),
+    (
+        "r06_widen_pulls_history",
+        b"0123456789abcdefghijKLMN\r\n0123456789abcdefghijKLMN\r\n0123456789abcdefghijKLMN\r\n0123456789abcdefghijKLMN\r\n0123456789abcdefghijKLMN",
+        &[(30, 6)],
+        b"x",
+    ),
+    (
+        "r07_decawm_off_truncates",
+        b"\x1b[?7lhello world\r\n0123456789abcdefghij",
+        &[(10, 6), (30, 6)],
+        b"\x1b[?7hx",
+    ),
+    (
+        "r08_alt_truncates_primary_reflows",
+        b"0123456789abcdefghijKLMN\x1b[?1049halt 0123456789abcdef",
+        &[(10, 6)],
+        b"\x1b[?1049lx",
+    ),
+    (
+        "r10_widen_drops_spacer_head",
+        "0123456789abcdefghi中文".as_bytes(),
+        &[(30, 6)],
+        b"x",
+    ),
+    (
+        "r11_widen_wide_at_last_col",
+        "0123456789abcdefghijklmn中x".as_bytes(),
+        &[(25, 6)],
+        b"x",
+    ),
+    (
+        "r12_odd_cols_wide",
+        "a中b中c中d中e中f中g中h中i中".as_bytes(),
+        &[(7, 6), (9, 6), (11, 6), (20, 6)],
+        b"x",
+    ),
+    (
+        "r13_wide_styles",
+        "\x1b[1;31m中文\x1b[44m字符\x1b[m中\x1b[4m文字\x1b[m".as_bytes(),
+        &[(5, 6), (20, 6)],
+        b"x",
+    ),
+    // R-14：pending wrap 的几种情况，活动光标和保存的光标。
+    ("r14a_pending_widen", b"0123456789abcdefghij", &[(30, 6)], b"x"),
+    (
+        "r14b_pending_narrow_divisor",
+        b"0123456789abcdefghij",
+        &[(10, 6)],
+        b"x",
+    ),
+    (
+        "r14c_pending_narrow_other",
+        b"0123456789abcdefghij",
+        &[(7, 6)],
+        b"x",
+    ),
+    (
+        "r14d_pending_second_row",
+        b"0123456789abcdefghij0123456789abcdefghij",
+        &[(25, 6)],
+        b"x",
+    ),
+    (
+        "r14e_saved_pending_widen",
+        b"0123456789abcdefghij\x1b7\r\n",
+        &[(30, 6)],
+        b"\x1b8x",
+    ),
+    (
+        "r14f_saved_pending_narrow",
+        b"0123456789abcdefghij\x1b7\r\n",
+        &[(7, 6)],
+        b"\x1b8x",
+    ),
+    (
+        "r14g_pending_widen_then_narrow",
+        b"0123456789abcdefghij",
+        &[(30, 6), (20, 6)],
+        b"x",
+    ),
+    // alt screen 没有 scrollback：保存的光标被挤出顶部时，libghostty 删历史把它挪到第 0 行开头，
+    // pending wrap 照常处理（右移一格），不是清掉。
+    (
+        "r14h_saved_pending_pushed_off_alt",
+        b"\x1b[?1049h0123456789abcdefghij\x1b7\x1b[6;1Hx",
+        &[(20, 3)],
+        b"\x1b8y",
+    ),
+    (
+        "r15_cursor_mid_wrapped_widen",
+        b"0123456789abcdefghijKLMNOPQRST\x1b[1;5H",
+        &[(30, 6)],
+        b"X",
+    ),
+    (
+        "r15_cursor_mid_wrapped_narrow",
+        b"0123456789abcdefghijKLMNOPQRST\x1b[2;3H",
+        &[(7, 6)],
+        b"X",
+    ),
+    (
+        "r16_clear_then_narrow",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b[H\x1b[2J$ ",
+        &[(10, 6)],
+        b"x",
+    ),
+    (
+        "r17_cursor_not_last_row",
+        b"0123456789abcdefghijKLMN\r\nab\x1b[1;1H",
+        &[(10, 6)],
+        b"X",
+    ),
+    ("r18_cursor_in_blanks", b"ab\x1b[1;15H", &[(10, 6)], b"X"),
+    (
+        "r18_blanks_before_cursor_widen",
+        b"0123456789abcdefghijKL\x1b[2;8H",
+        &[(30, 6)],
+        b"X",
+    ),
+    (
+        "r19_cursor_pushed_up",
+        b"0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij\x1b[1;1H",
+        &[(5, 6)],
+        b"X",
+    ),
+    (
+        "r20_continuation_erased",
+        b"0123456789abcdefghijKLMN\x1b[2;1H\x1b[2K\r\nnext",
+        &[(30, 6)],
+        b"x",
+    ),
+    (
+        "r21_saved_cursor_in_blanks",
+        b"ab\x1b[1;15H\x1b7\r\n",
+        &[(10, 6)],
+        b"\x1b8X",
+    ),
+    (
+        "r22_graphemes",
+        "0123456789abcdefghe\u{301}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}xyz".as_bytes(),
+        &[(10, 6), (30, 6)],
+        b"x",
+    ),
+    (
+        "r23_hyperlink_across_wrap",
+        b"\x1b]8;id=1;http://a\x1b\\0123456789abcdefghijKLMN\x1b]8;;\x1b\\",
+        &[(7, 6), (30, 6)],
+        b"x",
+    ),
+    (
+        "r24_prompt_wraps",
+        b"\x1b]133;A\x07$ 0123456789abcdefghijKLMN\r\n\x1b]133;A\x07$ ",
+        &[(10, 6), (30, 6)],
+        b"x",
+    ),
+    (
+        "r25_bg_only_rows",
+        b"\x1b[44m\x1b[K\x1b[m\r\n\x1b[42m   \x1b[m\r\n\r\n",
+        &[(10, 4), (30, 6)],
+        b"x",
+    ),
+    (
+        "r28_trailing_blanks_absorb",
+        b"0123456789abcdefghij0123456789\r\n\r\nab\r\n\r\n\x1b[3;1H",
+        &[(10, 6)],
+        b"x",
+    ),
+    (
+        "r30_rows_and_cols_cursor_bottom",
+        b"0123456789abcdefghijKLMN\r\n1\r\n2\r\n3\r\n4",
+        &[(10, 3), (30, 9)],
+        b"x",
+    ),
+    (
+        "r30_rows_and_cols_cursor_top",
+        b"0123456789abcdefghijKLMN\r\n1\r\n2\r\n3\r\n4\x1b[H",
+        &[(10, 3), (30, 9)],
+        b"X",
     ),
 ];

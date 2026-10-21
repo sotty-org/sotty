@@ -78,10 +78,10 @@ impl std::fmt::Debug for ClipboardKinds {
 }
 
 /// 剪贴板的类型和版本号。`change_count` 是 `NSPasteboard.changeCount`，剪贴板每换一次内容
-/// 就变；没有这个概念的平台给 0。
+/// 就变；没有这个概念的平台给 None，这时同一张图不复用（[`PasteStore::save_png`]），每次重新存。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClipboardSnapshot {
-    pub change_count: i64,
+    pub change_count: Option<i64>,
     pub kinds: ClipboardKinds,
 }
 
@@ -234,8 +234,21 @@ fn ansi_c(bytes: &[u8]) -> String {
     out
 }
 
+/// 一张图最多这么大，再大就不读、不存（`docs/research/paste-image.md` §6）。
+pub const MAX_IMAGE_BYTES: usize = 64 << 20;
+
+/// 剪贴板里的图片为什么不能粘贴（要告诉用户的那种；"没有图片"不是错误）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PngError {
+    /// PNG 超过 [`MAX_IMAGE_BYTES`]。`bytes` 是 PNG 的大小，和存成文件后在 Finder 里看到的一样。
+    TooLarge { bytes: u64 },
+    /// 只有 TIFF，太大（字节数或者像素数），转 PNG 之前就放弃了。没有 PNG 的大小可报：TIFF 的
+    /// 字节数和估算的像素数据大小都不是用户会看到的文件大小。
+    TooLargeToConvert,
+}
+
 #[cfg(unix)]
-pub use store::{MAX_IMAGE_BYTES, PasteStore};
+pub use store::PasteStore;
 
 #[cfg(unix)]
 mod store {
@@ -247,8 +260,7 @@ mod store {
 
     use log::warn;
 
-    /// 一张图最多这么大，再大就不存（`docs/research/paste-image.md` §6）。
-    pub const MAX_IMAGE_BYTES: usize = 64 << 20;
+    use super::MAX_IMAGE_BYTES;
 
     const PREFIX: &str = "kelp-paste-";
     const SUFFIX: &str = ".png";
@@ -276,6 +288,9 @@ mod store {
         last: Option<(i64, PathBuf)>,
         /// 这个 store 存过、还没删的文件。清理时只删这些。
         saved: Vec<PathBuf>,
+        /// 建过 `<pid>` 目录（[`PasteStore::save_png`] 走到过建目录那一步）。没建过就不去删它：
+        /// 从没存过图的 store（测试里也是）不碰文件系统。
+        made_dir: bool,
     }
 
     impl PasteStore {
@@ -301,12 +316,24 @@ mod store {
                 pid,
                 last: None,
                 saved: Vec::new(),
+                made_dir: false,
             }
         }
 
-        /// 把 PNG 存成文件，返回路径。`change_count` 和上次一样、文件也还在，就直接返回上次的。
-        /// 超过 [`MAX_IMAGE_BYTES`] 返回 `FileTooLarge`。
-        pub fn save_png(&mut self, change_count: i64, png: &[u8]) -> io::Result<PathBuf> {
+        /// 这份剪贴板内容（`change_count`）存过、文件也还在，就是那个文件。调用方先问它，有就不用
+        /// 再从剪贴板读图（只有 TIFF 时读图要转 PNG，可能很慢）。`change_count` 是 None（平台
+        /// 没有版本号）时总是 None。
+        pub fn saved_for(&self, change_count: Option<i64>) -> Option<PathBuf> {
+            let count = change_count?;
+            self.last
+                .as_ref()
+                .filter(|(last, path)| *last == count && is_our_file(path))
+                .map(|(_, path)| path.clone())
+        }
+
+        /// 把 PNG 存成文件，返回路径。这份剪贴板内容存过（[`PasteStore::saved_for`]）就直接
+        /// 返回上次的。超过 [`MAX_IMAGE_BYTES`] 返回 `FileTooLarge`。
+        pub fn save_png(&mut self, change_count: Option<i64>, png: &[u8]) -> io::Result<PathBuf> {
             if png.len() > MAX_IMAGE_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::FileTooLarge,
@@ -316,15 +343,14 @@ mod store {
                     ),
                 ));
             }
-            if let Some((count, path)) = &self.last
-                && *count == change_count
-                && is_our_file(path)
-            {
-                return Ok(path.clone());
+            if let Some(path) = self.saved_for(change_count) {
+                return Ok(path);
             }
+            // 建目录做到一半失败也算：可能已经建了 `<pid>`，清理时要试着删。
+            self.made_dir = true;
             self.ensure_dirs()?;
             let path = self.create(png)?;
-            self.last = Some((change_count, path.clone()));
+            self.last = change_count.map(|count| (count, path.clone()));
             self.saved.push(path.clone());
             Ok(path)
         }
@@ -350,17 +376,17 @@ mod store {
             if let Some(err) = first_err {
                 return Err(err);
             }
-            match fs::remove_dir(&self.dir) {
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                    ) =>
-                {
-                    Ok(())
-                }
-                result => result,
+            if !self.made_dir {
+                return Ok(());
             }
+            match fs::remove_dir(&self.dir) {
+                Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => return Ok(()),
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+            // 目录已经删掉：drop 时不用再试（再存图会重新置上）。
+            self.made_dir = false;
+            Ok(())
         }
 
         /// 删掉已经不在的进程留下的 `<pid>` 目录（自己的不算），返回删了几个。启动时调一次。
@@ -569,7 +595,7 @@ mod store {
                 !tmp.path().join("Kelp").exists(),
                 "nothing is created before the first image"
             );
-            let path = store.save_png(1, PNG).unwrap();
+            let path = store.save_png(Some(1), PNG).unwrap();
             assert_eq!(fs::read(&path).unwrap(), PNG);
             assert_eq!(path.parent().unwrap(), tmp.path().join("Kelp/paste/42"));
             let name = path.file_name().unwrap().to_str().unwrap();
@@ -586,14 +612,61 @@ mod store {
         fn same_change_count_reuses_the_file() {
             let tmp = tempfile::tempdir().unwrap();
             let mut store = PasteStore::in_dir(tmp.path(), 42);
-            let first = store.save_png(7, PNG).unwrap();
-            assert_eq!(store.save_png(7, PNG).unwrap(), first);
-            let other = store.save_png(8, PNG).unwrap();
+            let first = store.save_png(Some(7), PNG).unwrap();
+            assert_eq!(store.save_png(Some(7), PNG).unwrap(), first);
+            let other = store.save_png(Some(8), PNG).unwrap();
             assert_ne!(other, first);
             // 文件被别人删了（比如 dirhelper），同一个 change_count 重新存
             fs::remove_file(&other).unwrap();
-            let again = store.save_png(8, PNG).unwrap();
+            let again = store.save_png(Some(8), PNG).unwrap();
             assert!(again.exists());
+        }
+
+        #[test]
+        fn without_a_change_count_nothing_is_reused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut store = PasteStore::in_dir(tmp.path(), 42);
+            let first = store.save_png(None, PNG).unwrap();
+            assert_eq!(store.saved_for(None), None);
+            assert_ne!(store.save_png(None, PNG).unwrap(), first);
+        }
+
+        #[test]
+        fn saved_for_finds_the_file_for_this_clipboard_only() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut store = PasteStore::in_dir(tmp.path(), 42);
+            assert_eq!(store.saved_for(Some(7)), None);
+            let path = store.save_png(Some(7), PNG).unwrap();
+            assert_eq!(store.saved_for(Some(7)), Some(path.clone()));
+            assert_eq!(store.saved_for(Some(8)), None);
+            // 文件没了（dirhelper 清掉）就不算。
+            fs::remove_file(&path).unwrap();
+            assert_eq!(store.saved_for(Some(7)), None);
+        }
+
+        /// 没存过图的 store 清理时不碰文件系统：`<pid>` 目录哪怕在（别的 store 建的），也不删。
+        #[test]
+        fn a_store_that_saved_nothing_leaves_the_directory_alone() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("Kelp/paste/42");
+            fs::create_dir_all(&dir).unwrap();
+            drop(PasteStore::in_dir(tmp.path(), 42));
+            assert!(dir.exists());
+        }
+
+        /// cleanup 删掉了目录以后，drop 不再去删：那时再出现的 `<pid>` 目录是同一进程里别的
+        /// store 建的。
+        #[test]
+        fn after_a_cleanup_drop_leaves_the_directory_alone() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut store = PasteStore::in_dir(tmp.path(), 42);
+            store.save_png(Some(1), PNG).unwrap();
+            store.cleanup().unwrap();
+            let dir = tmp.path().join("Kelp/paste/42");
+            assert!(!dir.exists());
+            fs::create_dir(&dir).unwrap();
+            drop(store);
+            assert!(dir.exists());
         }
 
         #[test]
@@ -601,10 +674,10 @@ mod store {
             let tmp = tempfile::tempdir().unwrap();
             let mut store = PasteStore::in_dir(tmp.path(), 42);
             let big = vec![0u8; MAX_IMAGE_BYTES + 1];
-            let err = store.save_png(1, &big).unwrap_err();
+            let err = store.save_png(Some(1), &big).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
             assert!(!tmp.path().join("Kelp").exists());
-            assert!(store.save_png(1, &big[..MAX_IMAGE_BYTES]).is_ok());
+            assert!(store.save_png(Some(1), &big[..MAX_IMAGE_BYTES]).is_ok());
         }
 
         #[test]
@@ -617,14 +690,14 @@ mod store {
             )
             .unwrap();
             let mut store = PasteStore::in_dir(tmp.path(), 42);
-            store.save_png(1, PNG).unwrap();
+            store.save_png(Some(1), PNG).unwrap();
             assert_eq!(mode(&tmp.path().join("Kelp/paste")), 0o700);
 
             // 别人事先把 <pid> 换成指向别处的软链接：不写
             let elsewhere = tempfile::tempdir().unwrap();
             std::os::unix::fs::symlink(elsewhere.path(), tmp.path().join("Kelp/paste/43")).unwrap();
             let mut store = PasteStore::in_dir(tmp.path(), 43);
-            let err = store.save_png(1, PNG).unwrap_err();
+            let err = store.save_png(Some(1), PNG).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
         }
@@ -635,19 +708,19 @@ mod store {
             let dir = tmp.path().join("Kelp/paste/42");
             {
                 let mut store = PasteStore::in_dir(tmp.path(), 42);
-                store.save_png(1, PNG).unwrap();
-                store.save_png(2, PNG).unwrap();
+                store.save_png(Some(1), PNG).unwrap();
+                store.save_png(Some(2), PNG).unwrap();
             }
             assert!(!dir.exists(), "drop removes the directory");
 
             let mut store = PasteStore::in_dir(tmp.path(), 42);
-            let ours = store.save_png(1, PNG).unwrap();
+            let ours = store.save_png(Some(1), PNG).unwrap();
             fs::write(dir.join("notes.txt"), "not ours").unwrap();
             store.cleanup().unwrap();
             assert!(!ours.exists());
             assert!(dir.join("notes.txt").exists(), "other files stay");
             // 清理以后还能接着存
-            assert!(store.save_png(1, PNG).unwrap().exists());
+            assert!(store.save_png(Some(1), PNG).unwrap().exists());
         }
 
         #[test]
@@ -656,8 +729,8 @@ mod store {
             let dir = tmp.path().join("Kelp/paste/42");
             let mut a = PasteStore::in_dir(tmp.path(), 42);
             let mut b = PasteStore::in_dir(tmp.path(), 42);
-            let from_a = a.save_png(1, PNG).unwrap();
-            let from_b = b.save_png(1, PNG).unwrap();
+            let from_a = a.save_png(Some(1), PNG).unwrap();
+            let from_b = b.save_png(Some(1), PNG).unwrap();
             assert_ne!(from_a, from_b);
             drop(a);
             assert!(!from_a.exists());
@@ -708,11 +781,11 @@ mod store {
             let tmp = tempfile::tempdir().unwrap();
             for pid in [10, 11, 12] {
                 PasteStore::in_dir(tmp.path(), pid)
-                    .save_png(1, PNG)
+                    .save_png(Some(1), PNG)
                     .unwrap();
                 // drop 会删掉；再存一份不 drop 的，模拟崩溃留下的
                 let mut kept = PasteStore::in_dir(tmp.path(), pid);
-                kept.save_png(1, PNG).unwrap();
+                kept.save_png(Some(1), PNG).unwrap();
                 std::mem::forget(kept);
             }
             let root = tmp.path().join("Kelp/paste");

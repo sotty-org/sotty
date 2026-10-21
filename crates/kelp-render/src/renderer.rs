@@ -191,7 +191,10 @@ pub struct Frame<'r> {
     r: &'r mut Renderer,
     encoder: Option<wgpu::CommandEncoder>,
     draws: Vec<Draw>,
-    clear: Option<Rgb>,
+    /// 第一个 pane 的默认背景；只有一个 pane 时用作清屏色
+    first_bg: Option<Rgb>,
+    /// 本帧画了几个 pane
+    panes: u32,
     stats: PaneStats,
     now: Instant,
     /// 本帧有 UI 字形放不进图集，需要再画一帧
@@ -199,8 +202,9 @@ pub struct Frame<'r> {
     animating: bool,
     /// 本帧所有 pane 的图片实例，present 时一次上传
     image_instances: Vec<ImageInstance>,
-    /// 本帧 pane 的底色矩形，present 时一次上传
-    fills: Vec<UiInstance>,
+    /// 本帧背景和主题背景不同的 pane 的底色矩形和颜色。和清屏色相同的不画；都相同时也不上传。
+    /// 背景是主题背景的 pane 不记：清屏色只会是主题背景或唯一那个 pane 的背景，它都用不着底色
+    fills: Vec<(UiInstance, Rgb)>,
     /// GPU 设备丢了：这一帧什么都不做，不碰 GPU
     lost: bool,
 }
@@ -664,6 +668,13 @@ impl Renderer {
             .min()
     }
 
+    /// 测试用：光栅化 worker 手上的字形都画完了（结果可能还没被取走，下一帧才上传）。
+    /// 测试要"结果已经到了"的那条路径时，用它代替固定的 sleep
+    #[doc(hidden)]
+    pub fn raster_workers_idle(&self) -> bool {
+        self.glyphs.workers_idle()
+    }
+
     /// app 收到 `WindowEvent::Occluded` 时告诉渲染器。被遮挡期间 `next_wakeup` 返回 None，
     /// 动画不再唤醒事件循环；恢复后 app 请求一帧即可。
     pub fn set_occluded(&mut self, occluded: bool) {
@@ -780,7 +791,8 @@ impl Renderer {
                 r: self,
                 encoder: None,
                 draws: Vec::new(),
-                clear: None,
+                first_bg: None,
+                panes: 0,
                 stats: PaneStats::default(),
                 now,
                 animating: false,
@@ -815,7 +827,8 @@ impl Renderer {
             r: self,
             encoder: Some(encoder),
             draws: Vec::new(),
-            clear: None,
+            first_bg: None,
+            panes: 0,
             stats: PaneStats::default(),
             now,
             animating: false,
@@ -895,6 +908,9 @@ impl Renderer {
 
 impl Frame<'_> {
     /// 吸收快照、建实例、上传 GPU，并清掉 `snap.damage`。`rect` 是逻辑像素，网格画在它里面（加 padding）。
+    ///
+    /// 背景和清屏色不同的 pane 会先用自己的背景色填满 `rect`，所以在它之前画的 UI 不能和 `rect` 重叠，
+    /// 否则会被盖掉。
     pub fn pane(
         &mut self,
         pane: &mut PaneView,
@@ -956,19 +972,16 @@ impl Frame<'_> {
         }
         // 这个 pane 本帧要画，它引用的页本帧不能被后面的 pane 或 UI 淘汰（审查 #1）
         r.glyphs.touch_pages(pane.page_mask());
-        // 清屏色取第一个 pane 的默认背景。之后的 pane 背景不同时（程序用 OSC 11 改过）先用自己的背景填满
-        // rect，否则 padding 和除不尽格宽的边缘露出的是第一个 pane 的颜色。颜色相同时不填，不多画一遍
+        // 默认背景的格子不画实例，露出来的是清屏色。清屏色要到 present 才定（只有一个 pane 时是它的
+        // 背景，多个时是主题背景），所以背景不是主题背景的 pane（程序用 OSC 11 改过）记一个底色矩形，
+        // present 时只画和清屏色不同的。常见的单 pane、主题背景不记，这一帧不为底色分配
         let bg = CellColors::new(&snap.palette, snap.reverse_video, 1.0, false).default_bg();
-        match self.clear {
-            None => self.clear = Some(bg),
-            Some(clear) if clear != bg && scissor[2] > 0 && scissor[3] > 0 => {
-                self.draws.push(Draw::Fill(self.fills.len() as u32));
-                self.fills.push(ui_draw::solid_px(
-                    scissor.map(|v| v as f32),
-                    [bg.r, bg.g, bg.b, 255],
-                ));
-            }
-            Some(_) => {}
+        self.first_bg.get_or_insert(bg);
+        self.panes += 1;
+        if bg != r.cfg.theme.terminal.bg && scissor[2] > 0 && scissor[3] > 0 {
+            self.draws.push(Draw::Fill(self.fills.len() as u32));
+            let rect = ui_draw::solid_px(scissor.map(|v| v as f32), [bg.r, bg.g, bg.b, 255]);
+            self.fills.push((rect, bg));
         }
         // 图片实例每帧按快照重算（摆放很少）；纹理还没就绪的这一帧先不画，解码线程完成时会叫醒 app
         let mut images: [Vec<(wgpu::BindGroup, u32)>; 3] = Default::default();
@@ -1100,8 +1113,15 @@ impl Frame<'_> {
             let n = (elapsed.as_secs_f64() / step.as_secs_f64()).floor() as u32 + 1;
             r.epoch + step * n
         });
-        let clear = self.clear.unwrap_or(r.last_clear);
+        // 只有一个 pane 时用它的背景（和以前一样）；多个 pane 时用主题背景，不随绘制顺序变，
+        // 分隔线下面和窗口边缘露出的也是主题色（orchestrator 定）。没有 pane 时沿用上一帧的
+        let clear = match (self.panes, self.first_bg) {
+            (1, Some(bg)) => bg,
+            (0, _) | (_, None) => r.last_clear,
+            _ => r.cfg.theme.terminal.bg,
+        };
         r.last_clear = clear;
+        let fill_bg = clear;
         let clear = wgpu::Color {
             r: clear.r as f64 / 255.0,
             g: clear.g as f64 / 255.0,
@@ -1165,8 +1185,9 @@ impl Frame<'_> {
                 .write_buffer(&buf, 0, bytemuck::cast_slice(&self.image_instances));
             buf
         });
-        let fill_buffer = (!self.fills.is_empty()).then(|| {
-            r.fills.upload(device, &r.ctx.queue, &self.fills);
+        let fill_buffer = self.fills.iter().any(|(_, bg)| *bg != fill_bg).then(|| {
+            let rects: Vec<UiInstance> = self.fills.iter().map(|(rect, _)| *rect).collect();
+            r.fills.upload(device, &r.ctx.queue, &rects);
             r.fills.draw().expect("刚上传过").0
         });
         {
@@ -1237,7 +1258,10 @@ impl Frame<'_> {
                         draw_grid(&mut pass, std::slice::from_ref(&grid.overlay));
                     }
                     Draw::Fill(i) => {
-                        let buffer = fill_buffer.as_ref().expect("有 Fill 就有底色矩形");
+                        if self.fills[*i as usize].1 == fill_bg {
+                            continue;
+                        }
+                        let buffer = fill_buffer.as_ref().expect("有和清屏色不同的底色就上传过");
                         pass.set_pipeline(&r.ui_pipeline);
                         pass.set_scissor_rect(0, 0, tw, th);
                         pass.set_vertex_buffer(0, buffer.slice(..));
@@ -1412,6 +1436,36 @@ mod tests {
             FrameOutcome::Skipped(SkipReason::DeviceLost)
         ));
         assert_eq!((r.anim_deadline, r.backoff.until), (None, None));
+    }
+
+    /// 背景是主题背景的 pane 不记底色矩形（单 pane 的常见情况不为底色分配），程序改过背景的才记
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_panes_off_the_theme_background_record_a_fill() {
+        let mut r = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            (64, 64),
+            1.0,
+            RenderConfig::default(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let theme_bg = r.cfg.theme.terminal.bg;
+        let mut snap = RenderSnapshot::default();
+        snap.reset(4, 2);
+        snap.palette.bg = theme_bg;
+        let mut other = snap.clone();
+        other.palette.bg = Rgb::new(48, 48, 96);
+        let (mut a, mut b) = (PaneView::default(), PaneView::default());
+        let half = |x| crate::ui::Rect::new(x, 0.0, 32.0, 64.0);
+        let mut f = r.begin_frame();
+        f.pane(&mut a, &mut snap, half(0.0));
+        assert!(f.fills.is_empty());
+        assert!(!f.draws.iter().any(|d| matches!(d, Draw::Fill(_))));
+        f.pane(&mut b, &mut other, half(32.0));
+        assert_eq!(f.fills.len(), 1);
+        assert_eq!(f.fills[0].1, other.palette.bg);
+        assert!(matches!(f.present(), FrameOutcome::Presented(_)));
     }
 
     /// pane 上传用的暂存块要在 GPU 用完以后回到池里复用。整屏每帧重建：

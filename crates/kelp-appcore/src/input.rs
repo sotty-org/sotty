@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use kelp_core::{KeyEvent, KeyState, Modifiers};
 
-use crate::tabs::TabId;
+use crate::pane_tree::PaneId;
 
 /// 物理键的编号，只用来配对按下和松开。macOS 上是原生的 keyCode（`NSEvent.keyCode`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -39,29 +39,29 @@ pub fn closes_exited_tab(input: &KeyInput) -> bool {
 }
 
 /// 按下已经交给内核的键。kitty 键盘协议要求按下和松开成对：只有按下发过的键才发松开，
-/// 而且发给当时收到按下的 tab。修饰键在松开时是什么状态无关紧要。
+/// 而且发给当时收到按下的 pane。修饰键在松开时是什么状态无关紧要。
 #[derive(Debug, Default)]
-pub struct HeldKeys(HashMap<PhysicalKeyId, (TabId, KeyEvent)>);
+pub struct HeldKeys(HashMap<PhysicalKeyId, (PaneId, KeyEvent)>);
 
 impl HeldKeys {
     /// 记下交给内核的按下事件本身，松开时沿用它算好的修饰键。
-    pub fn press(&mut self, key: PhysicalKeyId, tab: TabId, event: &KeyEvent) {
-        self.0.insert(key, (tab, event.clone()));
+    pub fn press(&mut self, key: PhysicalKeyId, pane: PaneId, event: &KeyEvent) {
+        self.0.insert(key, (pane, event.clone()));
     }
 
-    /// 这个键的按下发给过哪个 tab、当时的事件；没发过（被快捷键、菜单吃掉）就是 `None`。
-    pub fn release(&mut self, key: PhysicalKeyId) -> Option<(TabId, KeyEvent)> {
+    /// 这个键的按下发给过哪个 pane、当时的事件；没发过（被快捷键、菜单吃掉）就是 `None`。
+    pub fn release(&mut self, key: PhysicalKeyId) -> Option<(PaneId, KeyEvent)> {
         self.0.remove(&key)
     }
 
     /// 失焦时用：为每个还按着的键造一个松开事件，并清空记录。
-    pub fn release_all(&mut self) -> Vec<(TabId, KeyEvent)> {
+    pub fn release_all(&mut self) -> Vec<(PaneId, KeyEvent)> {
         self.0
             .drain()
-            .map(|(_, (tab, mut event))| {
+            .map(|(_, (pane, mut event))| {
                 event.state = KeyState::Release;
                 event.text = None;
-                (tab, event)
+                (pane, event)
             })
             .collect()
     }
@@ -72,7 +72,7 @@ mod tests {
     use kelp_core::{Key, KeyLocation, NamedKey};
 
     use super::*;
-    use crate::tabs::TabList;
+    use crate::pane_tree::PaneIds;
 
     fn input(key: Key, mods: Modifiers, modifier_only: bool) -> KeyInput {
         KeyInput {
@@ -124,8 +124,8 @@ mod tests {
 
     #[test]
     fn key_releases_pair_with_forwarded_presses() {
-        let mut tabs = TabList::default();
-        let (a, b) = (tabs.open(), tabs.open());
+        let mut ids = PaneIds::default();
+        let (a, b) = (ids.alloc(), ids.alloc());
         let t = PhysicalKeyId(0x11);
         let w = PhysicalKeyId(0x0d);
         let press = |mods| KeyEvent {
@@ -134,11 +134,11 @@ mod tests {
         };
         let mut held = HeldKeys::default();
 
-        // 先按 t（交给内核），再按 Cmd，然后松开 t：松开照样要发，发给收到按下的 tab，
+        // 先按 t（交给内核），再按 Cmd，然后松开 t：松开照样要发，发给收到按下的 pane，
         // 修饰键用按下时的（这里是空），不用松开时的 Cmd。
         held.press(t, a, &press(Modifiers::empty()));
-        let (tab, pressed) = held.release(t).unwrap();
-        assert_eq!((tab, pressed.mods), (a, Modifiers::empty()));
+        let (pane, pressed) = held.release(t).unwrap();
+        assert_eq!((pane, pressed.mods), (a, Modifiers::empty()));
         assert!(held.release(t).is_none(), "only once");
 
         // Cmd+W 的按下被快捷键或菜单吃掉，从没 press 过，松开也不发。
@@ -146,15 +146,15 @@ mod tests {
 
         // 按下发给 a，切到 b 之后才松开：松开仍然属于 a。
         held.press(t, a, &press(Modifiers::empty()));
-        assert_eq!(held.release(t).map(|(tab, _)| tab), Some(a));
+        assert_eq!(held.release(t).map(|(pane, _)| pane), Some(a));
 
         // 失焦：为还按着的键造松开事件，修饰键不变，不带文字；之后记录清空。
         held.press(t, b, &press(Modifiers::SHIFT));
         let released = held.release_all();
         assert_eq!(released.len(), 1);
-        let (tab, ev) = &released[0];
+        let (pane, ev) = &released[0];
         assert_eq!(
-            (*tab, ev.state, ev.mods, ev.text.clone()),
+            (*pane, ev.state, ev.mods, ev.text.clone()),
             (b, KeyState::Release, Modifiers::SHIFT, None)
         );
         assert!(held.release(t).is_none());

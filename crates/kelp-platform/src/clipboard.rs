@@ -3,7 +3,7 @@
 //!
 //! macOS 用 NSPasteboard，能读文件、文本和图片。其他平台暂时用 arboard，只报文本。
 
-pub use kelp_appcore::paste::{ClipboardKinds, ClipboardSnapshot};
+pub use kelp_appcore::paste::{ClipboardKinds, ClipboardSnapshot, PngError};
 
 #[cfg(target_os = "macos")]
 pub use crate::macos::clipboard::{
@@ -19,16 +19,16 @@ pub use fallback::{
 mod fallback {
     use std::path::PathBuf;
 
-    use super::{ClipboardKinds, ClipboardSnapshot};
+    use super::{ClipboardKinds, ClipboardSnapshot, PngError};
 
-    /// arboard 没有版本号，`change_count` 总是 0；只要剪贴板里有文本就报 TEXT。
+    /// arboard 没有版本号，`change_count` 是 None；只要剪贴板里有文本就报 TEXT。
     pub fn clipboard_snapshot() -> ClipboardSnapshot {
         let kinds = match clipboard_read_text() {
             Some(_) => ClipboardKinds::TEXT,
             None => ClipboardKinds::empty(),
         };
         ClipboardSnapshot {
-            change_count: 0,
+            change_count: None,
             kinds,
         }
     }
@@ -42,7 +42,7 @@ mod fallback {
         (!text.is_empty()).then_some(text)
     }
 
-    pub fn clipboard_read_png() -> Option<Vec<u8>> {
-        None
+    pub fn clipboard_read_png() -> Result<Option<Vec<u8>>, PngError> {
+        Ok(None)
     }
 }

@@ -11,7 +11,7 @@
 - 用户确认后才写入。写之前先备份 `config.toml`，写的时候保留用户配置里的注释；
 - 窗口里另放一个 "Open settings file" 按钮，保留现在 ⌘, 打开配置文件的功能。
 
-UI 文案用英文、sentence case，不用感叹号，不用 sparkles 图标。
+UI 文案用英文，大小写按 AGENTS.md（标题类 title-style，句子 sentence-style），不用感叹号，不用 sparkles 图标。
 
 ## 2. 技术选型
 
@@ -58,7 +58,7 @@ UI 文案用英文、sentence case，不用感叹号，不用 sparkles 图标。
   - swiftc 超过 10 分钟就杀掉，打印完整的命令。
   - 模块缓存放在 OUT_DIR 里，【实测】每个约 140 MB，debug 和 release 各一份。
   - 测试用的入口（`kelp_settings_test_open_settings_file`）只编进非 release 构建（`-D KELP_TEST_HOOKS`，Rust 一侧是 cfg `kelp_settings_test_hooks`）。所以 `cargo test --release -p kelp-settings-ui` 显示 0 个测试，这是设计如此，不代表测过；要用默认的 debug 构建跑。
-- 别的窗口在前面时：菜单项的 target 是 app 自己，不拦的话 ⌘W 会关掉终端的 tab。key window 不是终端窗口（或终端窗口上的 sheet）时，⌘W 关在前面的窗口；作用在终端上的命令变灰、不执行；Settings、Reload configuration、Quit 照常。规则在 kelp-app 的 `commands::elsewhere`，判断 key window 用 `kelp_platform::key_window_is_elsewhere`。
+- 别的窗口在前面时：菜单项的 target 是 app 自己，不拦的话 ⌘W 会关掉终端的 tab。key window 不是终端窗口（或终端窗口上的 sheet）时，⌘W 关在前面的窗口；作用在终端上的命令变灰、不执行；Settings、Reload Configuration、Quit 照常。规则在 kelp-app 的 `commands::elsewhere`，判断 key window 用 `kelp_platform::key_window_is_elsewhere`。
 - 桥接：Rust→Swift 是 `kelp_settings_open(json, callback, show)`（`@_cdecl`）；Swift→Rust 是一个 C 函数指针，参数是 JSON。字符串都由调用方拥有，只在那一次调用里有效，对方自己拷一份，谁也不释放对方的内存。回调在主线程上，Rust 一侧经 EventLoopProxy 发 `UserEvent::SettingsEvent` 回到 App。
 - 窗口：在 winit 的 NSApplication 里，用 `NSHostingController` 把 SwiftUI 的 `Form`（一个 Toggle、一个 "Open settings file" 按钮）放进 NSWindow，接在 ⌘, 上。按钮保留了原来 ⌘, 打开配置文件的功能。spike 的 Toggle 后来换成了 Import 页（§4）。
 

@@ -560,6 +560,7 @@ cargo-fuzz（libFuzzer）的目标：
 | 7 | `KeyEvent` 的字段（物理键、释放事件、IME） | 需要和 kelp-app（kelp-aa）对齐 | 接口 crate 定稿时 |
 | 8 | 往 experiments/vt-bench 里加 kelp-vt 引擎 | 要改 experiments/，需要 orchestrator 同意 | M0 |
 | 9 | 【已知问题，排在 reflow 之后】大屏幕上 scrollback 只用了大约一半的字节预算 | 【事实】400×120、10 MiB 时只留下 1738–1790 行，libghostty 同样的上限留下 2745–2791 行（`resize_bench`，2026-10-21）。原因：`page_cap(400,120)` = 248 行一页（794 KB），活动区必须整个在最后一页里，换页时活动区的 120 行搬走，旧页只剩 128 行却按整页计费，有效率约 52%；120×40 是 500 行一页，有效率 92%。要求：5K 下 10 MiB 至少装下约 2700 行，resize 和写入不退步。候选：(a) 旧页离开末尾时缩到实际行数；(d) 页容量按 rows 的倍数取，例如 max(60000/cols, rows×6)，要算清每页内存和拷贝开销；(b) 只改计费口径（不倾向）。先出小方案比较再动手，详见 `kelp-vt-reflow.md` §6.2 | reflow 第 7 步之后 |
+| 10 | 【已知问题】kitty 图片在局部滚动区（DECSTBM）里不跟着内容调整 | 【事实】libghostty 在有边距的 index、SU/SD 前后调用 `scrollMarginsBegin` 调整摆放（Terminal.zig kittyScrollMarginsBegin）；kelp 的摆放按行的稳定编号记，局部滚动区原地转动时不动，从第 1 行开始、推进 scrollback 时，锚在滚动区下面的图片会显示到上面一行【推断，未实测】 | 和 reflow 的 R-26（kitty placeholder 跟着折行）一起排 |
 
 ---
 

@@ -368,6 +368,11 @@ impl<B: FontBackend> Glyphs<B> {
         self.in_flight > 0 || !self.deferred.is_empty()
     }
 
+    /// worker 手上没有没画完的字形（结果可能还在通道里，下一帧才取）
+    pub fn workers_idle(&self) -> bool {
+        self.workers.idle()
+    }
+
     fn finish(&mut self, key: GlyphKey, out: RasterOutput) {
         if let Some(slot) = self.place(key, out) {
             self.set_slot(key, slot);

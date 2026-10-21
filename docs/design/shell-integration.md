@@ -192,7 +192,7 @@
 默认开启，用户在 Kelp 里用 zsh 时：
 
 1. **tab 和窗口标题**：现在没有程序设标题时，tab 显示 "Shell"、窗口显示 "Kelp"。开启后，在提示符下显示当前目录（比如 `~/src/kelp`），跑命令时显示命令行（比如 `vim notes.md`），命令结束回到目录。程序自己设的标题（vim、Claude Code）照样优先，因为它们是在命令执行期间设的。用 oh-my-zsh 的用户看到的还是 oh-my-zsh 设的标题。
-2. **新 tab 的目录**：⌘T、Duplicate tab 打开的目录是 shell 里的 `$PWD`，通过符号链接进入的目录保留链接路径，比如 `/tmp` 而不是 `/private/tmp`。
+2. **新 tab 的目录**：⌘T、Duplicate Tab 打开的目录是 shell 里的 `$PWD`，通过符号链接进入的目录保留链接路径，比如 `/tmp` 而不是 `/private/tmp`。
 3. **Ctrl+L**：在提示符下清屏时，之前的输出推进 scrollback，往上翻还能看到；现在是直接丢掉。【事实】这是 kelp-vt 已有的行为，只是要有提示符标记才会触发。
 4. **⌘K（Clear，待做）**：在提示符下整屏清掉，由 shell 重画提示符；没有集成时只清掉提示符以上的内容。
 5. **agent 状态**：Claude Code、Codex 退出回到提示符时，tab 上的状态马上结束（`PromptStart`）；开始跑一条命令时马上探测是不是 agent（`CommandStart` 清掉节流）。【事实】现在只在有输出时探测，每个 pane 每秒最多一次（`maybe_probe`），所以会慢一点，但不会错。

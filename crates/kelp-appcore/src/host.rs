@@ -10,8 +10,10 @@ use kelp_core::Appearance;
 use kelp_render::ui::Rect;
 
 use crate::context_menu::Facts;
-use crate::dialog;
+use crate::dialog::{self, SheetSpec};
+use crate::paste::{ClipboardSnapshot, PngError};
 use crate::spec::MenuItemSpec;
+use crate::window::WindowId;
 
 /// 指针形状。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,13 +21,45 @@ pub enum CursorShape {
     Default,
     /// 指着链接。
     Pointer,
+    /// 左右拖：侧栏的分隔条。
+    ColResize,
+    /// 上下拖：以后分屏的横向分隔线。
+    RowResize,
 }
 
 /// 交给前端的一件事。前端按顺序做，做完不回报（要回报的经各自的入口回来，比如 sheet）。
-/// Debug 手写：标题只给字节数（可能含命令行参数、路径）。
+/// 分两种：整个 app 的事，和某个窗口上的事（带 [`WindowId`]，前端找不到这个窗口时丢掉、记
+/// debug）。要画帧不是效果：Session 记在窗口上，前端每次派发完用
+/// [`crate::session::Session::take_frames_wanted`] 取，一轮里请求多少次都只画一次。
+#[derive(Debug)]
 pub enum Effect {
-    /// 要画一帧。前端合并：一轮里来多少次都只画一次。
-    RequestFrame,
+    App(AppEffect),
+    Window(WindowId, WindowEffect),
+}
+
+/// 整个 app 的事：Dock、退出、设置窗口、外部程序。
+#[derive(Debug)]
+pub enum AppEffect {
+    /// Dock 角标，None 是去掉。只在变化时发。
+    DockBadge(Option<String>),
+    /// 让 Dock 图标跳一下（app 不在前台时有 tab 要用户处理）。
+    RequestAttention,
+    /// 把 app 带到前面：系统发起的退出（Dock 的 Quit、注销）请求确认时，app 可能在后台
+    /// （[`dialog::Effect::Activate`]）。
+    Activate,
+    /// 用文本编辑器打开（Settings 里的 Open settings file）。打不开时前端经主线程队列报
+    /// `SettingsFailed`。
+    OpenTextEditor(PathBuf),
+    /// 打开设置窗口。前端开不了（不是 macOS）时改调 Session 的 open_settings_file。
+    OpenSettingsWindow,
+    /// 答复系统发起的退出（`applicationShouldTerminate` 返回过 later）。
+    ReplyTerminate(bool),
+    /// 退出 app。
+    Quit,
+}
+
+/// 一个窗口上的事。Debug 手写：标题只给字节数（可能含命令行参数、路径）。
+pub enum WindowEffect {
     SetTitle(String),
     ToggleFullscreen,
     /// 窗口的最小尺寸（逻辑 pt：宽、高）。只在变化时发。
@@ -41,15 +75,6 @@ pub enum Effect {
     ImeCancel,
     /// view 上的原生 tooltip，None 是去掉。只在变化时发。
     SetTooltip(Option<&'static str>),
-    /// Dock 角标，None 是去掉。只在变化时发。
-    DockBadge(Option<String>),
-    /// 让 Dock 图标跳一下（app 不在前台时有 tab 要用户处理）。
-    RequestAttention,
-    /// 用文本编辑器打开（Settings 里的 Open settings file）。打不开时前端经主线程队列报
-    /// `SettingsFailed`。
-    OpenTextEditor(PathBuf),
-    /// 打开设置窗口。前端开不了（不是 macOS）时改调 Session 的 open_settings_file。
-    OpenSettingsWindow,
     /// 在标题栏的拖动区按下：单击拖动窗口，双击按系统设置缩放。前端要在这次按下的事件处理
     /// 里同步做（AppKit 的当前事件就是这次按下）。
     TitlebarPress,
@@ -59,29 +84,41 @@ pub enum Effect {
         at: (f64, f64),
         facts: Facts,
     },
-    /// sheet 的挂上、收起和把 app 带到前面（[`dialog::Effect`]）。
-    Sheet(dialog::Effect),
-    /// 答复系统发起的退出（`applicationShouldTerminate` 返回过 later）。
-    ReplyTerminate(bool),
-    /// 退出 app。
-    Quit,
+    /// 挂上这个 sheet，收起时一定要回报一次（[`dialog::Effect::Show`] 的约定）。
+    ShowSheet {
+        id: u64,
+        sheet: SheetSpec,
+    },
+    /// 收起正在显示的这个确认框（[`dialog::Effect::Dismiss`] 的约定）。
+    DismissSheet(u64),
 }
 
 /// 前端当场回答的调用。在 Session 被借用期间调用，所以实现里**不能回调 Session**
 /// （Swift 外壳是不能调回 `kelp_*`；kelp-ffi 在 debug 构建里检测到就 panic），也不能转 run loop。
 /// 只放两类：带返回值、必须当场回答的查询；Session 之后还会读回来的外部状态的写入（排进队列
 /// 的话，同一批里先写后读会读到旧内容）。其余通知一律走 [`Effect`]。
+///
+/// 剪贴板先看类型（[`Host::clipboard_snapshot`]），再只读选中的那一种
+/// （[`crate::paste::choose_and_read`]，§3.6）。三个读都是"没有内容就是空"：剪贴板在两次调用
+/// 之间变了、文件 URL 不是本地文件、图片转换失败或太大，实现都当作没有，读失败由实现记日志。
 pub trait Host {
-    /// 剪贴板里的文字。没有或者读不到时是 None（读失败由实现记日志）。
-    fn clipboard_read(&mut self) -> Option<String>;
+    /// 剪贴板里有哪些类型，不读数据。
+    fn clipboard_snapshot(&mut self) -> ClipboardSnapshot;
+    /// 剪贴板里的文字。没有或者是空字符串时是 None。
+    fn clipboard_read_text(&mut self) -> Option<String>;
+    /// 剪贴板里的本地文件（Finder 复制的），绝对路径。没有时是空的。
+    fn clipboard_read_file_urls(&mut self) -> Vec<PathBuf>;
+    /// 剪贴板里的图片，PNG 字节（只有 TIFF 时实现先转好）。没有、转不了时是 `Ok(None)`；PNG 超过
+    /// [`crate::paste::MAX_IMAGE_BYTES`] 时不拷贝，返回 [`PngError::TooLarge`]；只有 TIFF、太大
+    /// 不转时返回 [`PngError::TooLargeToConvert`]。两种 Session 都提示用户。
+    fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, PngError>;
     /// 把文字写进剪贴板（复制选区、OSC 52）。写失败由实现记日志。
     fn clipboard_write(&mut self, text: String);
 }
 
-impl std::fmt::Debug for Effect {
+impl std::fmt::Debug for WindowEffect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::RequestFrame => f.write_str("RequestFrame"),
             Self::SetTitle(title) => write!(f, "SetTitle({} bytes)", title.len()),
             Self::ToggleFullscreen => f.write_str("ToggleFullscreen"),
             Self::SetMinSize(w, h) => f.debug_tuple("SetMinSize").field(w).field(h).finish(),
@@ -91,10 +128,6 @@ impl std::fmt::Debug for Effect {
             Self::SetImeRect(rect) => f.debug_tuple("SetImeRect").field(rect).finish(),
             Self::ImeCancel => f.write_str("ImeCancel"),
             Self::SetTooltip(text) => f.debug_tuple("SetTooltip").field(text).finish(),
-            Self::DockBadge(label) => f.debug_tuple("DockBadge").field(label).finish(),
-            Self::RequestAttention => f.write_str("RequestAttention"),
-            Self::OpenTextEditor(path) => f.debug_tuple("OpenTextEditor").field(path).finish(),
-            Self::OpenSettingsWindow => f.write_str("OpenSettingsWindow"),
             Self::TitlebarPress => f.write_str("TitlebarPress"),
             Self::PopupMenu { items, at, facts } => f
                 .debug_struct("PopupMenu")
@@ -102,9 +135,12 @@ impl std::fmt::Debug for Effect {
                 .field("at", at)
                 .field("facts", facts)
                 .finish(),
-            Self::Sheet(effect) => f.debug_tuple("Sheet").field(effect).finish(),
-            Self::ReplyTerminate(ok) => f.debug_tuple("ReplyTerminate").field(ok).finish(),
-            Self::Quit => f.write_str("Quit"),
+            Self::ShowSheet { id, sheet } => f
+                .debug_struct("ShowSheet")
+                .field("id", id)
+                .field("sheet", sheet)
+                .finish(),
+            Self::DismissSheet(id) => f.debug_tuple("DismissSheet").field(id).finish(),
         }
     }
 }
@@ -123,6 +159,27 @@ pub struct EffectQueue {
 impl EffectQueue {
     pub fn push(&mut self, effect: Effect) {
         self.queue.push(effect);
+    }
+
+    pub fn push_app(&mut self, effect: AppEffect) {
+        self.push(Effect::App(effect));
+    }
+
+    pub fn push_window(&mut self, win: WindowId, effect: WindowEffect) {
+        self.push(Effect::Window(win, effect));
+    }
+
+    /// [`dialog::Sheets`] 交出来的事：挂上、收起是这个窗口的，把 app 带到前面是整个 app 的。
+    pub fn push_sheets(&mut self, win: WindowId, effects: Vec<dialog::Effect>) {
+        for effect in effects {
+            self.push(match effect {
+                dialog::Effect::Show { id, sheet } => {
+                    Effect::Window(win, WindowEffect::ShowSheet { id, sheet })
+                }
+                dialog::Effect::Dismiss(id) => Effect::Window(win, WindowEffect::DismissSheet(id)),
+                dialog::Effect::Activate => Effect::App(AppEffect::Activate),
+            });
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -172,9 +229,15 @@ mod tests {
         applied: Vec<String>,
     }
 
+    const WIN: WindowId = WindowId(7);
+
+    fn set_title(title: &str) -> Effect {
+        Effect::Window(WIN, WindowEffect::SetTitle(title.into()))
+    }
+
     fn title(effect: &Effect) -> String {
         match effect {
-            Effect::SetTitle(t) => t.clone(),
+            Effect::Window(_, WindowEffect::SetTitle(t)) => t.clone(),
             other => format!("{other:?}"),
         }
     }
@@ -182,8 +245,8 @@ mod tests {
     #[test]
     fn effects_are_applied_in_order_until_the_queue_is_empty() {
         let mut front = Front::default();
-        front.effects.push(Effect::SetTitle("a".into()));
-        front.effects.push(Effect::SetTitle("b".into()));
+        front.effects.push(set_title("a"));
+        front.effects.push(set_title("b"));
         EffectQueue::drain(
             &mut front,
             |f| &mut f.effects,
@@ -191,7 +254,7 @@ mod tests {
                 let t = title(&effect);
                 // 前端处理 a 时调回 Session，又产生了一个效果：排在 b 后面，这一次就取到。
                 if t == "a" {
-                    f.effects.push(Effect::SetTitle("c".into()));
+                    f.effects.push(set_title("c"));
                 }
                 f.applied.push(t);
             },
@@ -206,7 +269,7 @@ mod tests {
         let mut first = None;
         for round in 0..3 {
             for _ in 0..8 {
-                front.effects.push(Effect::RequestFrame);
+                front.effects.push_app(AppEffect::RequestAttention);
             }
             let ptr = front.effects.queue.as_ptr();
             assert_eq!(*first.get_or_insert(ptr), ptr, "round {round} reallocated");
@@ -220,15 +283,15 @@ mod tests {
     fn both_buffers_are_kept_when_dispatch_reenters() {
         let mut front = Front::default();
         for round in 0..3 {
-            front.effects.push(Effect::RequestFrame);
+            front.effects.push_app(AppEffect::RequestAttention);
             // 派发时调回 Session，推了一批新效果：它们进的是另一块缓冲区，那块也要留下来。
             EffectQueue::drain(
                 &mut front,
                 |f| &mut f.effects,
                 |f, effect| {
-                    if matches!(effect, Effect::RequestFrame) {
+                    if matches!(effect, Effect::App(AppEffect::RequestAttention)) {
                         for _ in 0..8 {
-                            f.effects.push(Effect::RequestAttention);
+                            f.effects.push_window(WIN, WindowEffect::ImeCancel);
                         }
                     }
                 },
@@ -245,8 +308,27 @@ mod tests {
 
     #[test]
     fn debug_output_hides_titles() {
-        let shown = format!("{:?}", Effect::SetTitle("ssh secret-host".into()));
-        assert_eq!(shown, "SetTitle(15 bytes)");
+        let shown = format!("{:?}", set_title("ssh secret-host"));
+        assert_eq!(shown, "Window(WindowId(7), SetTitle(15 bytes))");
+    }
+
+    #[test]
+    fn sheet_effects_go_to_their_window_and_activation_to_the_app() {
+        let mut queue = EffectQueue::default();
+        let win = WindowId(7);
+        queue.push_sheets(
+            win,
+            vec![dialog::Effect::Activate, dialog::Effect::Dismiss(3)],
+        );
+        let mut seen = Vec::new();
+        EffectQueue::drain(&mut queue, |q| q, |_, effect| seen.push(effect));
+        assert!(matches!(
+            seen.as_slice(),
+            [
+                Effect::App(AppEffect::Activate),
+                Effect::Window(WindowId(7), WindowEffect::DismissSheet(3)),
+            ]
+        ));
     }
 
     #[test]
@@ -254,7 +336,7 @@ mod tests {
     #[should_panic(expected = "nested effect dispatch")]
     fn nested_dispatch_is_a_front_end_bug() {
         let mut front = Front::default();
-        front.effects.push(Effect::RequestFrame);
+        front.effects.push_app(AppEffect::RequestAttention);
         EffectQueue::drain(
             &mut front,
             |f| &mut f.effects,

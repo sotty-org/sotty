@@ -481,7 +481,7 @@ struct Pane {
     child_pid: u32,
     wakeup_pending: Arc<AtomicBool>,
     preedit: Option<Preedit>,
-    exited: Option<ExitStatus>,       // 子进程退出后 tab 保留，显示 "Process exited"，按任意键关闭
+    exited: Option<ExitStatus>,       // 子进程退出后 tab 保留，显示 "Process Exited"，按任意键关闭
     snapshot: RenderSnapshot,         // 每个 pane 一个可复用 buffer，减少分配
 }
 ```
@@ -489,7 +489,7 @@ struct Pane {
 - `TabId` 用 slotmap，这样 tab 在 UI 层面换窗口（原生方案里把 tab 拖出去）时 ID 不变。
 - `Pane` 单独作为一层，现在多一层间接，换来以后分屏时不用改 agent 集成和 IPC：它们都按 `pane_id` 寻址。
 - tab 标题（2026-10-21，`Pane::shown_title`）。显示的标题按优先级从高到低取第一个非空的：
-  1. 用户起的名字（Rename tab，`custom_title`）；
+  1. 用户起的名字（Rename Tab，`custom_title`）；
   2. 程序用 OSC 0/2 设的标题（`auto_title`）；
   3. 前台不是 shell 时，前台进程组组长的名字（vim、cargo、ssh）。按路径和 argv 取，认得出的 agent 用它的名字（Claude 的可执行文件名是版本号），别的用户的进程（`sudo`）用可执行文件名。组长先退出、组还在时（`true | sleep 30` 里的 true），用组里剩下的第一个进程；
   4. 前台是 shell 时，工作目录的最后一段，家目录显示 `~`，根目录显示 `/`。判断家目录只比路径、不碰文件系统（标题在主线程上算，目录可能在卡住的网络盘上）：目录等于 `$HOME` 原样，或者等于 `$HOME` 解析过符号链接的真实路径就算。真实路径缓存起来，`$HOME` 变了才重算。shell 进程的目录（`proc_pidinfo`）已经是真实路径，OSC 7 的 `$PWD` 通常和 `$HOME` 写法一样；经过别的符号链接报上来的家目录认不出，显示目录名。结尾的斜杠不影响 `Path` 的比较。【实测】debug 构建 2000 次，目录不是家目录时一次 `dir_label`（含取 `$HOME`）从中位数约 10 µs、p99 41–146 µs 降到中位数 292 ns、p99 约 400 ns；release 中位数 125 ns。【推断】`working_dir()` 里判断目录还在不在的 `is_dir` 仍是一次 stat，网络盘卡住时同样会卡主线程，新 tab 取目录也走它，这次没改。目录按 `working_dir()` 的顺序从本机的 OSC 7 开始取，ssh 里远端报的 OSC 7 不用；
@@ -604,7 +604,7 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
   3. app 转给 `kelp-agents` 的融合器，和 hook、进程探测的结果一起，按调研 §6.8 的优先级合成 `AgentState`；
   4. 结果写进 `Tab.agent`，刷新 `TabBarModel`。
 - 内核必须应答 `OSC 7501;?`，这条路径在 PTY 线程内完成（§1.4），app 不用管。
-- **显示**（遵守 AGENTS.md：No sparkles，朴素图标，英文 sentence case）：
+- **显示**（遵守 AGENTS.md：No sparkles，朴素图标，英文，大小写按 AGENTS.md）：
 
   | 状态 | tab 上的标记 | tooltip 文案 |
   |---|---|---|

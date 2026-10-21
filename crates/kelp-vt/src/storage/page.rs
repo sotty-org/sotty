@@ -25,6 +25,10 @@ impl RowFlags {
     /// 提示符的续行：光标在提示符或输入区里换行、折行到的行（libghostty 的 `prompt_continuation`）。
     /// 只用来判断光标在不在提示符上，跳转提示符、快照不看它。
     pub(crate) const PROMPT_CONT: RowFlags = RowFlags(1 << 6);
+    /// 续行：从上一行软换行接下来的行（libghostty 的 `wrap_continuation`）。一般和上一行的 WRAPPED
+    /// 成对出现，但清屏、IL/DL 这类操作只清本行的标记，上一行的 WRAPPED 还留着（libghostty 相同）。
+    /// reflow 按它判断空行要不要单独占一行。
+    pub(crate) const WRAP_CONT: RowFlags = RowFlags(1 << 7);
     /// 提示符所在的行或它的续行。
     pub(crate) const PROMPT_ROWS: RowFlags = RowFlags(Self::PROMPT.0 | Self::PROMPT_CONT.0);
     /// 格子有旁表数据（grapheme 或超链接）的行。
@@ -314,6 +318,44 @@ impl Page {
                     self.rows[i].flags.insert(RowFlags::LINK);
                 }
             }
+        }
+    }
+
+    /// reflow 用：在第 `i` 行的 `col` 写一格。这一格原来必须是空的、没有旁表数据（新行从左往右写）。
+    #[inline]
+    pub(crate) fn put(&mut self, i: usize, col: usize, cell: Cell) {
+        let row = &mut self.rows[i];
+        self.cells[row.off as usize + col] = cell;
+        if !cell.is_blank() && col >= row.len() {
+            row.len = col as u16 + 1;
+        }
+    }
+
+    /// 同 [`Page::put`]，grapheme 和超链接从 `src` 的 `(src_row, src_col)` 搬过来。样式 id 由调用方
+    /// 换算成本页的。
+    pub(crate) fn put_from(
+        &mut self,
+        i: usize,
+        col: usize,
+        cell: Cell,
+        src: &Page,
+        src_row: &Row,
+        src_col: usize,
+    ) {
+        self.put(i, col, cell);
+        let off = self.rows[i].off + col as u32;
+        let src_off = src_row.off + src_col as u32;
+        if cell.tag() == ContentTag::Grapheme
+            && let Some(extra) = src.side.graphemes.get(&src_off)
+        {
+            self.side.graphemes.insert(off, extra.clone());
+            self.rows[i].flags.insert(RowFlags::GRAPHEME);
+        }
+        if cell.has_link()
+            && let Some(&id) = src.side.links.get(&src_off)
+        {
+            self.side.links.insert(off, id);
+            self.rows[i].flags.insert(RowFlags::LINK);
         }
     }
 

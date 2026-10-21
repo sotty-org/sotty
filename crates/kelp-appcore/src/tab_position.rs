@@ -1,4 +1,4 @@
-//! 右键菜单的 "Move tabs to …"：把 `[window] tab_position` 写进用户的配置文件，只改这一个键。
+//! 右键菜单的 "Move Tabs to …"：把 `[window] tab_position` 写进用户的配置文件，只改这一个键。
 //!
 //! 改值交给 kelp-import 的 `edit::merge`：键已经有了就只换值，保留注释和格式；模板里注释掉的
 //! `# tab_position = …` 就填那一行；都没有就加进 `[window]`，没有这一节就新建。写用

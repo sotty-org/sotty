@@ -9,26 +9,26 @@ use kelp_agents::process::{self, DetectedAgent};
 use kelp_agents::sessions_file::{self, ClaudeSession};
 use log::warn;
 
-use crate::tabs::TabId;
+use crate::pane_tree::PaneId;
 
 /// 同一个 pane 两次探测之间至少隔这么久（有输出就探测，但不超过每秒一次）。
 pub const MIN_INTERVAL: Duration = Duration::from_secs(1);
 
-pub type ProbeResult = (TabId, Option<DetectedAgent>, Option<ClaudeSession>);
+pub type ProbeResult = (PaneId, Option<DetectedAgent>, Option<ClaudeSession>);
 
 pub struct Prober {
-    tx: Sender<(TabId, i32)>,
+    tx: Sender<(PaneId, i32)>,
 }
 
 impl Prober {
     /// 起探测线程。`on_result` 在探测线程上调用，app 里把结果经 `MainSender` 送回主线程。
     pub fn spawn(on_result: impl Fn(ProbeResult) + Send + 'static) -> Option<Prober> {
-        let (tx, rx) = mpsc::channel::<(TabId, i32)>();
+        let (tx, rx) = mpsc::channel::<(PaneId, i32)>();
         let spawned = std::thread::Builder::new()
             .name("kelp-agents".into())
             .spawn(move || {
                 let sessions_dir = sessions_file::default_dir();
-                while let Ok((tab, pgid)) = rx.recv() {
+                while let Ok((pane, pgid)) = rx.recv() {
                     let detected = process::foreground_agent(pgid);
                     let session = match (&detected, &sessions_dir) {
                         (Some(agent), Some(dir)) if agent.kind == AgentKind::Claude => {
@@ -36,7 +36,7 @@ impl Prober {
                         }
                         _ => None,
                     };
-                    on_result((tab, detected, session));
+                    on_result((pane, detected, session));
                 }
             });
         match spawned {
@@ -48,8 +48,8 @@ impl Prober {
         }
     }
 
-    pub fn request(&self, tab: TabId, pgid: i32) {
-        let _ = self.tx.send((tab, pgid));
+    pub fn request(&self, pane: PaneId, pgid: i32) {
+        let _ = self.tx.send((pane, pgid));
     }
 }
 
@@ -61,7 +61,7 @@ pub fn due(last: Option<Instant>, now: Instant) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tabs::TabList;
+    use crate::pane_tree::PaneIds;
 
     #[test]
     fn probes_at_most_once_per_interval() {
@@ -85,12 +85,12 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
-        let tab = TabList::default().open();
-        prober.request(tab, child.id() as i32);
-        let (got_tab, detected, session) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let pane = PaneIds::default().alloc();
+        prober.request(pane, child.id() as i32);
+        let (got_pane, detected, session) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         child.kill().unwrap();
         let _ = child.wait();
-        assert_eq!(got_tab, tab);
+        assert_eq!(got_pane, pane);
         assert!(detected.is_none());
         assert!(session.is_none());
     }

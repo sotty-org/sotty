@@ -410,6 +410,12 @@ impl Clicks {
     }
 }
 
+/// 前端给的连击次数（`NSEvent.clickCount`，连着点会一直往上数）折成 1、2、3 循环，和
+/// [`Clicks::press`] 一样：第四下回到单击。
+pub fn wrap_click_count(n: u8) -> u8 {
+    (n.max(1) - 1) % 3 + 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +438,13 @@ mod tests {
             clicks.press(ViewPoint { row: 0, col: 5 }, ms(2100), interval),
             1
         );
+    }
+
+    #[test]
+    fn click_counts_from_the_front_end_cycle_like_our_own() {
+        let wrapped: Vec<u8> = (0..=7).map(wrap_click_count).collect();
+        assert_eq!(wrapped, [1, 1, 2, 3, 1, 2, 3, 1]);
+        assert_eq!(wrap_click_count(u8::MAX), 3);
     }
 
     fn p(row: u16, col: u16) -> ViewPoint {
