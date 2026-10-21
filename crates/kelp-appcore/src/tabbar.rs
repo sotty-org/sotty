@@ -123,7 +123,7 @@ pub struct Layout {
     pub plus: Rect,
     /// 栏和网格之间的那条线：横排在栏底，竖排在侧栏靠网格的一边。
     pub border: Rect,
-    /// 竖排时网格上方的标题条，和标题文字开始的 x（右侧布局时要让开红绿灯）。
+    /// 右侧布局时网格上方的标题条，和标题文字开始的 x（要让开红绿灯）。
     pub title_strip: Option<(Rect, f32)>,
 }
 
@@ -879,7 +879,6 @@ mod tests {
             buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
             sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
             min_grid_width: 0.0,
-            title_strip: true,
         })
     }
 
@@ -986,9 +985,8 @@ mod tests {
         assert_eq!(left.bar, Rect::new(0.0, 0.0, 220.0, 640.0));
         // 分隔线在侧栏右边，挨着网格
         assert_eq!(left.border, Rect::new(219.0, 0.0, 1.0, 640.0));
-        let (strip, start) = left.title_strip.expect("title strip");
-        assert_eq!(strip, Rect::new(220.0, 0.0, 780.0, H));
-        assert_eq!(start, 220.0 + TITLE_STRIP_PAD);
+        // 网格从窗口顶边开始，上面没有标题条
+        assert_eq!(left.title_strip, None);
         // 加号在红绿灯右边
         assert!(left.plus.x >= 69.0 + crate::chrome::BUTTONS_GAP);
 
@@ -996,7 +994,8 @@ mod tests {
         assert_eq!(right.bar, Rect::new(780.0, 0.0, 220.0, 640.0));
         assert_eq!(right.border, Rect::new(780.0, 0.0, 1.0, 640.0));
         // 标题文字让开左上角的红绿灯
-        let (_, start) = right.title_strip.expect("title strip");
+        let (strip, start) = right.title_strip.expect("title strip");
+        assert_eq!(strip, Rect::new(0.0, 0.0, 780.0, H));
         assert_eq!(start, 69.0 + crate::chrome::BUTTONS_GAP);
         assert_eq!(right.plus.w, PLUS_WIDTH);
 
@@ -1042,7 +1041,8 @@ mod tests {
             dragging: None,
             drop_slot: None,
         };
-        let l = layout_for(&chrome(TabPlacement::Left, w, h), model.tabs.len(), 0.0);
+        // 右侧布局：侧栏加上网格上方的标题条（左侧布局没有标题条，侧栏的画法一样）
+        let l = layout_for(&chrome(TabPlacement::Right, w, h), model.tabs.len(), 0.0);
         let colors = kelp_render::theme::Theme::dark().ui;
         let mut ui = UiList::new(renderer.text_measurer());
         build(&mut ui, &model, &l, &colors);

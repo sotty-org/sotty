@@ -1,9 +1,11 @@
 //! 窗口里各区域的位置：tab 栏或侧栏、标题条、网格、拖动区、给红绿灯的让位
 //! （`docs/design/kelp-shell.md` §4）。全是纯函数，坐标是逻辑 pt，原点在窗口左上角。
 //!
-//! 窗口用透明标题栏加铺满内容，三种 tab 位置的顶部都留一条和系统标题栏一样高的横条：
-//! 上方布局时它就是 tab 栏，左右布局时是标题条（显示当前 pane 的标题，兼做拖动区）。
-//! 所以切换 tab 位置时网格顶边不变，行数不会跳。
+//! 窗口用透明标题栏加铺满内容，顶部留一条和系统标题栏一样高的横条，红绿灯在它的左端：
+//! - 上方布局：横条就是 tab 栏，网格在它下面；
+//! - 左侧布局：横条只有侧栏的头部（红绿灯和 "+"），网格从窗口顶边开始；
+//! - 右侧布局：网格上方留一条标题条（显示当前 pane 的标题，兼做拖动区），不然左上角的
+//!   红绿灯会压在网格上。
 
 use std::time::Duration;
 
@@ -49,9 +51,6 @@ pub struct ChromeInput {
     /// 网格至少要多宽（逻辑 pt，[`MIN_GRID_COLUMNS`] 列加留白）。窗口窄到侧栏加网格放不下时，
     /// 侧栏先从配置的宽度缩到 [`SQUEEZED_SIDEBAR`]，再不够才挤网格。0 表示不限。
     pub min_grid_width: f32,
-    /// 左侧布局时是否在网格上方留标题条。false 是"红绿灯放侧栏顶部、网格顶到窗口顶边"的
-    /// 备选（设计文档 §4）。右侧布局忽略它：红绿灯会压在网格上，必须留标题条。
-    pub title_strip: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -59,12 +58,12 @@ pub struct Chrome {
     pub placement: TabPlacement,
     /// tab 栏（上方）或整条侧栏（左右，包括顶部的头部）。
     pub tab_strip: Rect,
-    /// 顶部横条的高度：上方布局的 tab 栏高，左右布局的侧栏头部和标题条高。
+    /// 顶部横条的高度：上方布局的 tab 栏高，左右布局的侧栏头部高（右侧布局的标题条也是这么高）。
     pub strip_height: f32,
     /// 顶部横条里内容可以开始的 x：红绿灯右缘加间距，没有红绿灯时为 0。
     /// 上方布局时第一个 tab 从这里开始；右侧布局时标题文字从这里开始。
     pub reserve_x: f32,
-    /// 左右布局时网格上方的标题条。
+    /// 右侧布局时网格上方的标题条。
     pub title_strip: Option<Rect>,
     pub grid: Rect,
     /// 按下左键会拖动窗口的区域。落在 tab、关闭按钮、加号上的点击再由 `tabbar::hit` 排除。
@@ -131,32 +130,20 @@ pub fn layout(input: &ChromeInput) -> Chrome {
         }
         TabPlacement::Left => {
             let tab_strip = Rect::new(0.0, 0.0, sidebar, h);
+            // 红绿灯在侧栏头部里，网格从窗口顶边开始，只有侧栏头部能拖窗口。
             let header = Rect::new(0.0, 0.0, sidebar, strip);
-            let rest = w - sidebar;
-            if input.title_strip {
-                let title = Rect::new(sidebar, 0.0, rest, strip);
-                Chrome {
-                    placement: input.placement,
-                    tab_strip,
-                    strip_height: strip,
-                    reserve_x,
-                    title_strip: Some(title),
-                    grid: Rect::new(sidebar, strip, rest, h - strip),
-                    drag: vec![header, title],
-                }
-            } else {
-                Chrome {
-                    placement: input.placement,
-                    tab_strip,
-                    strip_height: strip,
-                    reserve_x,
-                    title_strip: None,
-                    grid: Rect::new(sidebar, 0.0, rest, h),
-                    drag: vec![header],
-                }
+            Chrome {
+                placement: input.placement,
+                tab_strip,
+                strip_height: strip,
+                reserve_x,
+                title_strip: None,
+                grid: Rect::new(sidebar, 0.0, w - sidebar, h),
+                drag: vec![header],
             }
         }
         TabPlacement::Right => {
+            // 红绿灯在窗口左上角，网格上方要留标题条让开它。
             let rest = w - sidebar;
             let tab_strip = Rect::new(rest, 0.0, sidebar, h);
             let header = Rect::new(rest, 0.0, sidebar, strip);
@@ -176,6 +163,7 @@ pub fn layout(input: &ChromeInput) -> Chrome {
 
 /// 窗口的最小尺寸（逻辑 pt）：网格留得下 `input.min_grid_width` 和 `min_grid_height`，竖排时
 /// 侧栏缩到 [`SQUEEZED_SIDEBAR`]。再窄的话网格只剩一两列，右侧布局时红绿灯还会压到侧栏上。
+/// 左侧布局的网格从窗口顶边开始，高度不用再加顶部横条，只要放得下侧栏头部。
 pub fn min_size(input: &ChromeInput, min_grid_height: f32) -> (f32, f32) {
     let finite = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
     let grid_w = finite(input.min_grid_width);
@@ -188,7 +176,11 @@ pub fn min_size(input: &ChromeInput, min_grid_height: f32) -> (f32, f32) {
     } else {
         FALLBACK_STRIP
     };
-    (width, strip + finite(min_grid_height))
+    let height = match input.placement {
+        TabPlacement::Left => finite(min_grid_height).max(strip),
+        TabPlacement::Top | TabPlacement::Right => strip + finite(min_grid_height),
+    };
+    (width, height)
 }
 
 impl Chrome {
@@ -257,7 +249,6 @@ mod tests {
             buttons: mac_buttons(),
             sidebar_width: DEFAULT_SIDEBAR,
             min_grid_width: 0.0,
-            title_strip: true,
         }
     }
 
@@ -318,13 +309,8 @@ mod tests {
     #[test]
     fn every_placement_tiles_the_window() {
         for placement in [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right] {
-            for title_strip in [true, false] {
-                let i = ChromeInput {
-                    title_strip,
-                    ..input(placement)
-                };
-                assert_tiles(&layout(&i), &i);
-            }
+            let i = input(placement);
+            assert_tiles(&layout(&i), &i);
         }
     }
 
@@ -340,62 +326,49 @@ mod tests {
     }
 
     #[test]
-    fn grid_top_is_the_same_in_every_placement() {
-        // 切换 tab 位置时网格行数不跳（设计文档 §4）
+    fn only_the_left_layout_starts_the_grid_at_the_top() {
+        // 左侧布局的红绿灯在侧栏头部，网格顶到窗口顶边；上方是 tab 栏，右侧要让开红绿灯
         let tops: Vec<f32> = [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right]
             .iter()
             .map(|&p| layout(&input(p)).grid.y)
             .collect();
-        assert_eq!(tops, [32.0, 32.0, 32.0]);
+        assert_eq!(tops, [32.0, 0.0, 32.0]);
     }
 
     #[test]
     fn side_layouts() {
         let left = layout(&input(TabPlacement::Left));
         assert_eq!(left.tab_strip, Rect::new(0.0, 0.0, 220.0, 640.0));
-        assert_eq!(left.title_strip, Some(Rect::new(220.0, 0.0, 780.0, 32.0)));
-        assert_eq!(left.grid, Rect::new(220.0, 32.0, 780.0, 608.0));
+        assert_eq!(left.title_strip, None);
+        assert_eq!(left.grid, Rect::new(220.0, 0.0, 780.0, 640.0));
+        // 只剩侧栏头部能拖窗口
+        assert_eq!(left.drag, vec![Rect::new(0.0, 0.0, 220.0, 32.0)]);
 
         let right = layout(&input(TabPlacement::Right));
         assert_eq!(right.tab_strip, Rect::new(780.0, 0.0, 220.0, 640.0));
         assert_eq!(right.title_strip, Some(Rect::new(0.0, 0.0, 780.0, 32.0)));
         assert_eq!(right.grid, Rect::new(0.0, 32.0, 780.0, 608.0));
-    }
-
-    #[test]
-    fn left_without_title_strip_starts_the_grid_at_the_top() {
-        let c = layout(&ChromeInput {
-            title_strip: false,
-            ..input(TabPlacement::Left)
-        });
-        assert_eq!(c.title_strip, None);
-        assert_eq!(c.grid, Rect::new(220.0, 0.0, 780.0, 640.0));
-        // 只剩侧栏头部能拖窗口
-        assert_eq!(c.drag, vec![Rect::new(0.0, 0.0, 220.0, 32.0)]);
-    }
-
-    #[test]
-    fn right_always_keeps_the_title_strip() {
-        // 红绿灯在窗口左上角，不留标题条就压在网格上了
-        let c = layout(&ChromeInput {
-            title_strip: false,
-            ..input(TabPlacement::Right)
-        });
-        assert!(c.title_strip.is_some());
-        assert_eq!(c.grid.y, 32.0);
-        let b = mac_buttons().unwrap();
-        assert_eq!(overlap(b, c.grid), 0.0);
+        // 标题条和侧栏头部都能拖窗口
+        let header = Rect::new(780.0, 0.0, 220.0, 32.0);
+        assert_eq!(right.drag, vec![Rect::new(0.0, 0.0, 780.0, 32.0), header]);
     }
 
     #[test]
     fn traffic_lights_never_cover_the_grid() {
         for placement in [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right] {
-            let c = layout(&input(placement));
-            assert_eq!(
-                overlap(mac_buttons().unwrap(), c.grid),
-                0.0,
-                "{placement:?}"
-            );
+            // 包括窗口窄到侧栏缩到最窄的时候：左侧布局的红绿灯还在侧栏头部里
+            for width in [1000.0, 350.0] {
+                let c = layout(&ChromeInput {
+                    width,
+                    min_grid_width: 300.0,
+                    ..input(placement)
+                });
+                assert_eq!(
+                    overlap(mac_buttons().unwrap(), c.grid),
+                    0.0,
+                    "{placement:?} {width}"
+                );
+            }
         }
     }
 
@@ -427,9 +400,9 @@ mod tests {
         assert_eq!(top.drag, vec![top.tab_strip]);
         let left = layout(&full(TabPlacement::Left));
         assert_eq!(left.tab_strip, Rect::new(0.0, 28.0, 220.0, 612.0));
-        assert_eq!(left.title_strip, Some(Rect::new(220.0, 28.0, 780.0, 32.0)));
-        assert_eq!(left.grid.y, 60.0);
-        assert!(left.drag.iter().all(|d| d.y >= 28.0));
+        assert_eq!(left.title_strip, None);
+        assert_eq!(left.grid, Rect::new(220.0, 28.0, 780.0, 612.0));
+        assert_eq!(left.drag, vec![Rect::new(0.0, 28.0, 220.0, FALLBACK_STRIP)]);
         // 标题栏没盖住内容（默认设置）：和窗口模式下的全屏一样，从顶边开始。
         let bare = layout(&ChromeInput {
             titlebar_height: 0.0,
@@ -437,6 +410,15 @@ mod tests {
         });
         assert_eq!(bare.tab_strip.y, 0.0);
         assert_eq!(bare.grid.y, FALLBACK_STRIP);
+        let bare_left = layout(&ChromeInput {
+            titlebar_height: 0.0,
+            ..full(TabPlacement::Left)
+        });
+        assert_eq!(bare_left.grid, Rect::new(220.0, 0.0, 780.0, 640.0));
+        assert_eq!(
+            bare_left.drag,
+            vec![Rect::new(0.0, 0.0, 220.0, FALLBACK_STRIP)]
+        );
     }
 
     /// 全屏时菜单栏滑出、收回不重排网格；刚进全屏那一阵的变化照常生效；窗口模式不受影响。
@@ -529,7 +511,13 @@ mod tests {
                 ..input(placement)
             };
             let (w, h) = min_size(&base, 70.0);
-            assert_eq!(h, 32.0 + 70.0, "{placement:?}");
+            // 左侧布局的网格顶到窗口顶边，不用再加顶部横条
+            let strip = if placement == TabPlacement::Left {
+                0.0
+            } else {
+                32.0
+            };
+            assert_eq!(h, strip + 70.0, "{placement:?}");
             let c = layout(&ChromeInput {
                 width: w,
                 height: h,
@@ -610,18 +598,21 @@ mod tests {
         assert_eq!(c.reserve_x, 0.0);
     }
 
-    /// 竖排时标题条也归外壳：在它上面按下是拖窗口，不能变成在网格上开始选区（复查意见）。
+    /// 右侧布局的标题条也归外壳：在它上面按下是拖窗口，不能变成在网格上开始选区（复查意见）。
+    /// 左侧布局没有标题条，网格顶上那一条就是网格：按下是选区，不拖窗口。
     #[test]
     fn title_strip_belongs_to_the_chrome() {
-        for placement in [TabPlacement::Left, TabPlacement::Right] {
-            let c = layout(&input(placement));
-            let t = c.title_strip.expect("side layouts keep a title strip");
-            let (x, y) = (t.x + t.w / 2.0, t.y + t.h / 2.0);
-            assert!(c.in_chrome(x, y), "{placement:?}");
-            assert!(c.in_drag(x, y), "{placement:?}");
-            let g = c.grid;
-            assert!(!c.in_chrome(g.x + 10.0, g.y + 10.0), "{placement:?}");
-        }
+        let c = layout(&input(TabPlacement::Right));
+        let t = c.title_strip.expect("the right layout keeps a title strip");
+        let (x, y) = (t.x + t.w / 2.0, t.y + t.h / 2.0);
+        assert!(c.in_chrome(x, y));
+        assert!(c.in_drag(x, y));
+        let g = c.grid;
+        assert!(!c.in_chrome(g.x + 10.0, g.y + 10.0));
+
+        let c = layout(&input(TabPlacement::Left));
+        assert!(!c.in_chrome(600.0, 10.0));
+        assert!(!c.in_drag(600.0, 10.0));
         // 上方布局：tab 栏是外壳，下面是网格
         let c = layout(&input(TabPlacement::Top));
         assert!(c.in_chrome(500.0, 10.0));
@@ -635,7 +626,11 @@ mod tests {
         assert!(!c.in_drag(500.0, 100.0));
         let c = layout(&input(TabPlacement::Left));
         assert!(c.in_drag(100.0, 10.0), "sidebar header");
-        assert!(c.in_drag(600.0, 10.0), "title strip");
+        assert!(!c.in_drag(600.0, 10.0), "top of the grid");
         assert!(!c.in_drag(100.0, 100.0), "tab rows");
+        let c = layout(&input(TabPlacement::Right));
+        assert!(c.in_drag(400.0, 10.0), "title strip");
+        assert!(c.in_drag(900.0, 10.0), "sidebar header");
+        assert!(!c.in_drag(900.0, 100.0), "tab rows");
     }
 }
