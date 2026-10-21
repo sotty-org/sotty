@@ -322,6 +322,7 @@ impl TerminalCore for Terminal {
     fn resize(&mut self, size: GridSize) {
         let (cols, rows) = clamp_size(size.cols, size.rows);
         self.st.cell_px = (size.cell_width_px, size.cell_height_px);
+        self.st.graphics.set_cell_px(self.st.cell_px);
         if (cols, rows) == (self.st.cols, self.st.rows) {
             return;
         }
