@@ -18,6 +18,15 @@ use kelp_term::alacritty::AlacrittyTerminal;
 const COLS: u16 = 20;
 const ROWS: u16 = 4;
 
+/// 等光栅化 worker 把交出去的字形都画完，结果留在通道里，下一帧才取
+fn wait_for_raster(r: &Renderer) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !r.raster_workers_idle() {
+        assert!(Instant::now() < deadline, "10 秒内光栅化没有完成");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn renderer_with(glyphs: GlyphConfig) -> Renderer {
     let cfg = RenderConfig {
         font: FontConfig {
@@ -211,7 +220,7 @@ fn ready_signal_survives_sync_held_frame() {
     let mut p = Pane::new(&r, "中文字符测试\r\n\r\n\r\n");
     p.term.snapshot(&mut p.snap);
     r.render(&mut p.view, &mut p.snap);
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for_raster(&r);
     // 结果到达的这一帧正好在同步输出中
     p.term.advance(b"\x1b[?2026h", Instant::now());
     p.term.snapshot(&mut p.snap);
@@ -219,7 +228,8 @@ fn ready_signal_survives_sync_held_frame() {
     let rect = r.window_rect();
     let mut f = r.begin_frame();
     f.pane(&mut p.view, &mut p.snap, rect);
-    f.present();
+    // 结果在这一帧全部取走（没有 backlog），否则没走到要测的路径
+    assert!(matches!(f.present(), FrameOutcome::Presented(_)));
     p.term.advance(b"\x1b[?2026l", Instant::now());
     let img = p.settle(&mut r);
     assert!(ink_first_row(&r, &img) > 300, "ESU 之后中文还是空白");
@@ -236,7 +246,7 @@ fn ready_signal_survives_tab_switch() {
     let mut b = Pane::new(&r, "hello");
     a.term.snapshot(&mut a.snap);
     r.render(&mut a.view, &mut a.snap);
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for_raster(&r);
     b.settle(&mut r);
     let img = a.settle(&mut r);
     assert!(ink_first_row(&r, &img) > 300, "切回 tab A 之后中文还是空白");
@@ -452,11 +462,11 @@ fn sync_held_pane_swaps_placeholders_when_glyphs_arrive() {
     p.term.advance(b"\x1b[?2026h", Instant::now());
     p.term.snapshot(&mut p.snap);
     assert!(p.snap.sync_held);
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for_raster(&r);
     let rect = r.window_rect();
     let mut f = r.begin_frame();
     f.pane(&mut p.view, &mut p.snap, rect);
-    f.present();
+    assert!(matches!(f.present(), FrameOutcome::Presented(_)));
     let img = r.read_offscreen().unwrap().2;
     assert!(
         ink_first_row(&r, &img) > 300,
