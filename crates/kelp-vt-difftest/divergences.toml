@@ -279,3 +279,23 @@ kelp = "ghostty"
 reason = "跟主参照（orchestrator 定）：底部有固定状态栏的程序（编辑器、agent CLI 的 TUI）滚出去的内容可以回看，比丢掉有用。kelp 原来只在滚动区是整屏时进 scrollback。没有 scrollback 的屏（alt）照旧原地转动滚动区，和 libghostty 相同。【待验证】xterm 的行为"
 status = "decided"
 found_by = "reflow 随机差分排查时读 libghostty 的 index 发现，实测确认"
+
+[[divergence]]
+id = "ri-top-keeps-pending-wrap"
+sequence = '3 列：abc\eM（光标在滚动区顶行、带 pending wrap 时 RI）'
+ghostty = "RI 在滚动区顶行时调 scrollDown，scrollDown 保存再恢复光标的 x、y 和 pending_wrap（Terminal.zig:2556-2566、2660-2666），pending wrap 保留。不在顶行时走 cursorUp，pending wrap 清掉"
+alacritty = "未比较"
+kelp = "own"
+reason = "老问题，只登记，没修：kelp 在顶行 RI 时也清掉 pending wrap（实测 3x3：kelp false，libghostty true；不在顶行的 \\r\\nabc\\eM 两边都是 false）。之后改成跟 ghostty"
+status = "open"
+found_by = "复查员探针；kelp-vt-difftest 上复现"
+
+[[divergence]]
+id = "rep-two-cols-pending-wrap"
+sequence = '2x1 屏幕：空格后 \e[3b'
+ghostty = "REP 按 printSlice 逐个写（Terminal.zig:542-564），第 4 个空格写在最后一列，pending wrap 为 true"
+alacritty = "未比较"
+kelp = "own"
+reason = "老问题，只登记，没修：kelp 写完后光标在第 1 列，pending wrap 为 false（实测）。屏幕文本和 scrollback 行数两边一样。原因还没查"
+status = "open"
+found_by = "复查员探针；kelp-vt-difftest 上复现"
