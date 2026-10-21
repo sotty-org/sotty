@@ -1,6 +1,6 @@
-# kelp-vt：改列数的 reflow（方案，未写代码）
+# kelp-vt：改列数的 reflow
 
-> 状态：方案，等 orchestrator 审。对应设计文档 §3.6、里程碑 M3。
+> 状态：第 1–4 步已实现（§8），第 5 步起未做。对应设计文档 §3.6、里程碑 M3。
 > 标注沿用设计文档：【事实】已读源码或实测；【推断】设计判断；【待验证】要用测试或测量确认。
 > §1 的 libghostty 规则由子 agent 读源码整理：【已核对】是我对照过源码的；【子 agent 报，未逐条核对】是还没有逐条对照的，实现到哪一条就核对哪一条，核对后改成【已核对】。同一条里引用的测试编号（T:16472 等）都还没核对。
 > libghostty 源码 @765ea37a（MIT），路径都相对 `experiments/.tools/ghostty/src/terminal/`：PL = `PageList.zig`，Scr = `Screen.zig`，T = `Terminal.zig`。只借鉴规则，不打算移植代码；如果实现时要逐段照搬，按 AGENTS.md 加文件头和 `Kelp:` 注释。
@@ -23,35 +23,39 @@
 
 ### 1.2 一行的有效长度
 
-- 【子 agent 报，未逐条核对】硬换行的行（没有 wrap 标记）从右往左裁掉"空"格（PL:1667-1677）；软换行的行不裁，整行都算。
+- 【已核对】硬换行的行（没有 wrap 标记）从右往左裁掉"空"格（PL:1667-1677）；软换行的行不裁，整行都算。
 - 【已核对】"空"：码点为 0 且 `wide == narrow`。带背景色的格子（`bg_color_palette` / `bg_color_rgb`）不算空，打印出来的空格（0x20）也不算空；不看样式 id（page.zig:2351-2363；空格那一句依赖 `hasText`，`hasText` 本身未核对）。
-- 【子 agent 报，未逐条核对】空行如果带 prompt 标记，长度按 1 算，这样它一定会被写出来（PL:1676）。
-- 【子 agent 报，未逐条核对】行上有跟踪点时，长度至少延伸到跟踪点的列 + 1。光标也一样，所以光标前面的空白会跟着 reflow（PL:1711-1721）。
+- 【已核对】空行如果带 prompt 标记，长度按 1 算，这样它一定会被写出来（PL:1676）。
+- 【已核对】行上有跟踪点时，长度至少延伸到跟踪点的列 + 1。光标也一样，所以光标前面的空白会跟着 reflow（PL:1711-1721）。
+- 【已核对】视口 pin（PageList 初始化时就在跟踪，PL:669-704）没滚动过视口时停在整个屏幕第一行的第 0 列，被删的行上的 pin 挪到剩下的第一行开头（eraseRows、erasePage）。所以第一行长度至少是 1，即使它是空的续行也单独占一行。kelp 在 reflow 里照这个效果处理第一行。
 
 ### 1.3 接回、重折和空行
 
-- 【子 agent 报，未逐条核对】目标位置在源行之间是连续的。源行带 wrap 时，下一行接着写在同一个目标位置后面，这就是"接回"。目标行写满时，把它标成 wrap，换到新行，新行标成续行，并复制行元数据（PL:1756-1761, 1851-1854）。
+- 【已核对】目标位置在源行之间是连续的。源行带 wrap 时，下一行接着写在同一个目标位置后面，这就是"接回"。目标行写满时，把它标成 wrap，换到新行，新行标成续行，并复制行元数据（PL:1756-1761, 1851-1854）。
 - 【子 agent 报，未逐条核对】硬换行的长行变窄时折成软换行，不截断（T:16493：`0123` 从 4 列变成 2 列，结果是 `01` / `23`）。
-- 【子 agent 报，未逐条核对】空行延迟写出：长度为 0 的行只计数，等后面遇到非空行才补写（PL:1723-1731）。所以末尾的空行不会写出来，之后靠 `grow()` 补到屏幕行数。这是"变窄时光标下方的空行不把内容推高"的主要机制。
-- 【子 agent 报，未逐条核对】空的续行直接丢掉，不计数（PL:1729）。
-- 【推断，待验证】这条规则有一个边界情况：续行被擦空、上一行的 wrap 标记还在时，下一条逻辑行可能被接到上一行后面。差分用例 R-20 专门测它，结果跟 libghostty。
+- 【已核对】空行延迟写出：长度为 0 的行只计数，等后面遇到非空行才补写（PL:1723-1731）。所以末尾的空行不会写出来，之后靠 `grow()` 补到屏幕行数。这是"变窄时光标下方的空行不把内容推高"的主要机制。
+- 【已核对】空的续行直接丢掉，不计数（PL:1729）。"续行"看的是行自己的 `wrap_continuation` 标记，不是上一行的 wrap：
+  - 折行时给新行标上（T:1828 printWrap）；ED 清行时整行元数据重置；IL、DL（SU、SD、RI 走它们）把挪动的行的 wrap 和续行都清掉，行尾的 spacer head 改成窄格（T:3075、3243，rowWillBeShifted T:2906）；
+  - LF 到滚动区底部（cursorScrollRegionUp）只重置补出来的空行，其他行的标记不动；
+  - DCH、ECH、EL 调 cursorResetWrap（Scr:1639）：去掉本行的 wrap 和下一行的续行，清掉行尾的 spacer head，本行自己的续行标记不动。
+- 【事实】续行被擦空、上一行的 wrap 还在时（R-20），结果和 libghostty 一致。
 
 ### 1.4 宽字符
 
-- 【子 agent 报，未逐条核对】宽字符落在目标行最后一列时，在这一格写 spacer head，宽字符折到下一行行首（PL:2166-2185）。
-- 【子 agent 报，未逐条核对】源里的 spacer head 一律丢掉，需要的话按上一条重新生成（PL:2211-2216）。spacer tail 原样复制。
+- 【已核对】宽字符落在目标行最后一列时，在这一格写 spacer head，宽字符折到下一行行首（PL:2166-2185）。
+- 【已核对】源里的 spacer head 一律丢掉，需要的话按上一条重新生成（PL:2211-2216）。spacer tail 原样复制。
 
 ### 1.5 旁表数据和行标记
 
 - 【子 agent 报，未逐条核对】grapheme、超链接、样式都按格子迁移到目标页。样式有"源页 + 源 id"的单项缓存（PL:2233-2516）。kitty 的 Unicode placeholder 行标记跟着格子走（PL:2237-2242）。
-- 【子 agent 报，未逐条核对】行的 prompt 标记在每个目标行开头和每次折行后都会复制，所以折出来的续行也带同样的标记（PL:1752, 1759, 2787-2789）。格子上的语义区随格子一起复制。
+- 【已核对】行的 prompt 标记（只有 semantic_prompt，copyRowMetadata）在每个目标行开头和每次折行后都会复制，所以折出来的续行也带同样的标记（PL:1752, 1759, 2787-2789）。格子上的语义区随格子一起复制。
 
 ### 1.6 光标和其他跟踪点
 
-- 【子 agent 报，未逐条核对】光标是一个跟踪点，随内容逐格搬迁；resize 之后再从这个点反推 x、y（Scr:2182, 914-954）。如果它不在活动区里（被推进了 scrollback），光标放到活动区 (0,0)。
+- 【已核对】光标是一个跟踪点，随内容逐格搬迁；resize 之后再从这个点反推 x、y（Scr:2182, 914-954）。如果它不在活动区里（被推进了 scrollback），光标放到活动区 (0,0)，然后照常处理下一条的 pending wrap。
 - 【已核对】pending wrap（Scr:2186-2189）：resize 前有 pending wrap、而新位置不在最后一列时，取消 pending wrap 并右移一格；正好填满新的一行时保留。T:16657 测了 7 种情况。
-- 【子 agent 报，未逐条核对】其他跟踪点在空白区时夹到当前目标行的最后一列：`min(x, cols-1-dst_x)`（PL:1700-1706），不延伸行的长度。保存的光标也是这样（T:13912：10 列时保存的光标在 x=9，变成 5 列后恢复再打字，结果是 `"    X"`）。
-- 【子 agent 报，未逐条核对】"光标不在最后一行"时有一套补行逻辑 `preserved_cursor`（PL:1361-1414, 1547-1581）：
+- 【已核对】其他跟踪点在空白区时夹到当前目标行的最后一列：`min(x, cols-1-dst_x)`（PL:1700-1706），不延伸行的长度。保存的光标也是这样（T:13912：10 列时保存的光标在 x=9，变成 5 列后恢复再打字，结果是 `"    X"`）。
+- 【已核对】"光标不在最后一行"时有一套补行逻辑 `preserved_cursor`（PL:1361-1414, 1547-1581）：
   - 先记下光标下方原来有几行，以及光标所在逻辑行前面有几个续行；
   - reflow 后按续行数的变化补空行，让光标在屏幕上的行号不变；
   - 典型场景：`clear` 之后光标在空屏幕顶上，这时缩列不该把 scrollback 拉下来（Scr:8783、PL:18370）。
@@ -59,19 +63,20 @@
 
 ### 1.7 行数变化
 
-- 【子 agent 报，未逐条核对】行数变少（PL:2873-2890）：
+- 【已核对】行数变少（PL:2873-2890）：
   - 从底部往上删"没有文字"的行，只有背景色的行也算没有文字；遇到有文字的行或有跟踪点的行（包括光标）就停；
   - 删不够的部分，顶上的行推进 scrollback。
-- 【子 agent 报，未逐条核对】行数变多：光标在原来的最后一行时才从 scrollback 拉回行，否则在底部补空行（测试 PL:16057、Scr:7571）。
+- 【已核对】行数变多：光标在原来的最后一行时才从 scrollback 拉回行，否则在底部补空行（测试 PL:16057、Scr:7571）。
 - kelp 已经实现这两条，差分一致（divergences.toml 里的 `shrink-rows-text-below-cursor`、`grow-rows-pull-history`）。
-- 区别【子 agent 报，未逐条核对】：libghostty 判断"有没有文字"用 `hasTextAny`，kelp 用"有没有非空格子"。两者对只有背景色的行判断不同。现有用例没覆盖到，加进 R-25。
+- 【已核对】libghostty 判断"有没有文字"用 `hasTextAny`，只有背景色的行算没有文字。kelp 原来看"有没有非空格子"，第 4 步改成 `has_text`，R-25 一致。
+- 【已核对】不 reflow 时先改列再改行（resizeWithoutReflow），删底部空行看的是截断之后的内容。
 
 ### 1.8 resize 顺带改的状态
 
 - 【子 agent 报，未逐条核对】DECSTBM、DECSLRM 重置为全屏（T:4234-4239）。kelp 已经重置上下边距；DECSLRM 还没实现。
 - 【已核对】只要列数变了，tab stop 全部重建成每 8 列一个，自定义的丢掉；只改行数时保留（T:4123-4132）。**kelp 现在保留原有的 tab stop，只给新增的列补默认值**，和 libghostty 不同，见 §7 决定 3。
 - 【子 agent 报，未逐条核对】resize 后，如果光标在提示符或输入区（语义区不是 output），清掉提示符和输入行，交给 shell 收到 SIGWINCH 后重画（`clearPromptForRedraw`，Scr:2194, 2287-2345）。默认从提示符开头清到底；shell 可以用 OSC 133 的 `redraw=0` 关掉。**kelp 没有这一步**，见 §7 决定 1。
-- 【子 agent 报，未逐条核对】scrollback 上限：resize 结束时只按行数上限修剪（PL:1287, 1339），字节上限要等以后 `grow()` 需要新页时才检查。所以 reflow 后字节数可能暂时超过上限。kelp 按字节上限，打算 reflow 完马上修剪（§3.5）。
+- 【已核对】scrollback 上限：resize 结束时只按行数上限修剪（PL:1287, 1339），字节上限要等以后 `grow()` 需要新页时才检查。所以 reflow 后字节数可能暂时超过上限。kelp 按字节上限，打算 reflow 完马上修剪（§3.5）。
 
 ### 1.9 性能做法
 
@@ -80,21 +85,13 @@
 - 【已核对】termio 把 resize 消息按 25 ms 合并（`src/termio/Thread.zig:30`）。
 - 【已核对】TODO：可见页以外的 reflow 推迟做（PL:1266），目前还没做。
 
-## 2. kelp 现状
+## 2. kelp 现状（第 4 步之后）
 
-- 【事实】`Terminal::resize`（`terminal/mod.rs`）：
-  - 对主屏和 alt 各调一次 `PageList::resize`；
-  - 光标 y 按返回的偏移平移，x 夹到新列数内；列数变了就清掉 pending wrap；
-  - 保存的光标同样平移；
-  - 视口回到底部（`viewport_offset = 0`），**选区直接清掉**（`selection = None`）；
-  - 整屏标脏。
-- 【事实】`PageList::resize`：把所有行收集起来，按新的页容量重新装页（`copy_row_from` 会换算样式 id、拷贝 grapheme 和超链接），列多了补空，少了截断（`clip_wide_at_edge` 清掉被切开的宽字符前半格），最后 `prune()`。
-- 【事实】行的稳定编号 = `pruned` + 从最老一行起的下标。这些东西按稳定编号记位置：
-  - 选区端点（`selection.rs`）；
-  - kitty 图片摆放的锚点（`graphics/store.rs` 的 `anchor_row` 和 `by_anchor` 等有序索引）；
-  - 快照里算出来的视口顶行。
-  reflow 会改变行数，这些位置都要重新换算。prompt 标记、PLACEHOLDER、WRAPPED 是行标记，随行一起走。
-- 【事实】差分现状：`RESIZE_CASES` 里改列数的 3 个用例（`narrow_cols_long_line`、`widen_cols_wrapped`、`narrow_cols_wide_char`）和 libghostty 不一致。测试目前只打印这 3 个，列数不变的用例必须一致。
+- 【事实】`Terminal::resize`（`terminal/mod.rs`）：主屏在 DECAWM 开时 reflow，alt screen 和 DECAWM 关时截断。光标、保存的光标、图片锚点作为跟踪点交给 `PageList::resize` 换算；光标落到活动区外放到 (0,0)，再按 pending wrap 的规则处理。视口还是回到底部、选区还是清掉（第 6 步改）。
+- 【事实】`PageList::resize`（`storage/pagelist.rs`）：只改行数时原地改最后一页（第 2 步）；改列数并 reflow 时走 `pagelist/reflow.rs` 的写入器（逐页取出源页，写完就释放）；截断时重建，列少了清掉被切开的宽字符，列多了把原来最后一列的 spacer head 改成窄格、去掉软换行和续行标记（`resize-noreflow-grow-clears-wrap`）。最后 `prune()`。
+- 【事实】行标记新增 `WRAP_CONT`（续行），规则照 §1.3。写入、IL/DL/SU/SD/RI、ECH/DCH/EL 都按 libghostty 维护它。
+- 【事实】第 4 步顺带修的老问题（和 reflow 无关，随机差分发现）：1049 在已经处于目标屏时也保存、恢复光标，进 alt 时先清屏再拷光标（T:4917-4963）；ED2 的提示符判断跟 libghostty（semantic_prompt 不是 none 的最后一行）；spacer head 和清掉的半个宽字符用当前背景色；ECH 和 DCH 处理折行宽字符的 spacer head（splitCellBoundary）；换行进提示符续行时整个替换提示符标记。
+- 【事实】差分：`RESIZE_CASES`（含 R 用例）全部和 libghostty 一致；`reflow.rs` 的随机差分 9 个种子各 3000 例全部一致，比较屏幕、光标、每行的提示符和续行标记、scrollback 的每一格。
 - 【事实】基准（`kelp-appcore` 的 `bench_resize_ten_full_tabs`，2026-10-21，负载约 11，只能当量级看）：
   - 10 个 tab，每个约 9700 行 × 120 列（10 MiB 上限写满），每次 resize 每个 tab 0.67–0.89 ms，10 个 tab 共 6.7–9.2 ms；
   - 这是"所有行拷一遍"的成本，只改行数也一样（现在只改行数也会重建整个 PageList）；
@@ -127,11 +124,11 @@ resize(cols, rows, cursor, tracked) -> ResizeOutcome
      - 软换行的行：`len = cols`。
      - 行上有跟踪点时，`len` 至少到跟踪点的列 + 1，但只有光标会这样延伸（见 §4）。
      - 空行带 PROMPT 标记时，`len = 1`。
-  2. `len == 0` 时：如果是续行（上一个源行带 WRAPPED），直接丢掉；否则"欠着的空行数 + 1"，然后处理下一行。
+  2. `len == 0` 时：如果是续行（带 WRAP_CONT），直接丢掉；否则"欠着的空行数 + 1"，然后处理下一行。
   3. 否则先补写欠着的空行，再写这一行的格子：
      - **快路径**：这一行是新逻辑行的开头、`len ≤ 新列数`、行上没有跟踪点。直接 `copy_row_from`，复制行标记，按新列数清掉列外的格子。scrollback 里绝大多数是短行（shell 输出、日志），都走这条，成本和现在一样。
      - **慢路径**：逐格写。连续同样式、没有 grapheme 和超链接、不是宽字符的格子，按段拷贝；样式用和 `copy_row_from` 一样的单项缓存换算。宽字符落在最后一列时写 spacer head 并折行；源里的 spacer head 跳过。
-     - **折行**：当前目标行标 WRAPPED，新开一行。kelp 没有单独的续行标记，靠上一行的 WRAPPED 判断。新行照 libghostty 原样复制源行的 PROMPT / PROMPT_CONT 标记（§1.5）。【待验证】一个 PROMPT 行折成两行后，两行都带 PROMPT，跳转提示符会停两次；libghostty 怎么处理，R-24 里比较。
+     - **折行**：当前目标行标 WRAPPED，新开一行并标 WRAP_CONT。新行照 libghostty 原样复制源行的 PROMPT / PROMPT_CONT 标记（§1.5）。R-24 和 libghostty 一致。
   4. 源行带 WRAPPED 时，目标位置不换行，下一源行接着写；否则逻辑行结束，下一个源行写进新的目标行。
 - **结束**：末尾欠着的空行不写；目标行数不够 `rows` 时在底部补空行（libghostty 的 `grow()`）；再执行 §4.3 的补行；最后 `prune()`。
 - **旁表数据**：grapheme（`Extra` 直接 clone，内联的不分配）和超链接 id 随格子搬；PLACEHOLDER 标记跟着格子所在的目标行。超链接 id 是终端级 `Links` 表里的 id，不用换算。
@@ -139,26 +136,23 @@ resize(cols, rows, cursor, tracked) -> ResizeOutcome
 ### 3.3 跟踪点
 
 ```rust
-struct Tracked { row: usize /* 源：从最老一行起的下标 */, col: u16, kind: Kind }
-enum Kind { Cursor, Saved, SelAnchor, SelHead, ViewportTop, Image(slot) }
+struct Tracked { row: u64 /* 行的稳定编号 */, col: u16 }
 ```
 
-- 调用前把所有需要换算的位置收集成一个 Vec，按 (row, col) 排序。重排时扫到对应的源行，就在写到那一格时记下目标的 (行, 列)。
-- 一个源行里通常 0–2 个跟踪点，所以每行只需要比较一次"下一个跟踪点在不在这一行"，代价可以忽略。
-- 结果按 kind 写回：
-  - 稳定编号 = 新的 `first_stable()` + 目标行下标。`pruned` 不变，所以最老一行的编号不变，后面的行整体重新编号。
-  - 图片锚点：重建 `by_anchor` 等有序索引。
+- 光标单独传，其他跟踪点（保存的光标、图片锚点）放在一个切片里，没有 kind，调用方按自己放进去的顺序取回。图片锚点按 (行, 列) 去重后再交进去。
+- 重排时按 (行, 编号) 排好序，扫到对应的源行，在写到那一格时记下目标位置。一个源行里通常 0–2 个跟踪点，代价可以忽略。
+- 稳定编号 = 新的 `first_stable()` + 目标行下标。`pruned` 不变，所以最老一行的编号不变，后面的行整体重新编号。图片锚点换算后重建 `by_anchor` 等有序索引。
 
 ### 3.4 alt screen 和 DECAWM 关
 
 - 照现在的做法截断，不 reflow（libghostty 相同）。
-- 截断落在宽字符中间时清掉宽字符前半格（`clip_wide_at_edge` 已经这样做）。
+- 截断落在宽字符中间时清掉宽字符前半格；变宽时原来最后一列的 spacer head 改成窄格，并去掉软换行和续行标记（`fix_edge`，见 §2）。
 
 ### 3.5 scrollback 字节上限
 
 - reflow 后行数变了，字节数也变了，照现在的做法马上 `prune()`。
 - 这和 libghostty 不同：它在 resize 时只按行数上限修剪，按字节修剪要等到下次写入。差分测试用很大的上限，不受影响。
-- 【推断】真实使用中，上限附近的最老几行在 kelp 里会早一点被删掉，看不出区别；如果要登记，就记成 `reflow-prune-bytes-immediately`。
+- 【推断】真实使用中，上限附近的最老几行在 kelp 里会早一点被删掉，看不出区别。已登记为 `reflow-prune-bytes-immediately`。
 
 ## 4. 光标、保存的光标、选区和视口的重新定位
 
@@ -166,7 +160,7 @@ enum Kind { Cursor, Saved, SelAnchor, SelHead, ViewportTop, Image(slot) }
 
 - 光标是跟踪点，它所在的行的长度要延伸到光标列 + 1，所以光标前面的空白也会 reflow（Scr:9033：10 列时光标在 x=9，变成 5 列后在 (4,1)）。
 - 光标落进 scrollback 时，放到活动区 (0,0)（libghostty 相同）。
-- pending wrap 按 §1.6 的规则处理，用 T:16657 的 7 种情况做专项用例 R-14。这也决定了 `reflow-cursor-at-exact-width` 那条差异（现在是 open）的最终行为。
+- pending wrap 按 §1.6 的规则处理，R-14 的 7 种情况都和 libghostty 一致，`reflow-cursor-at-exact-width` 已经关掉（跟 libghostty）。
 
 ### 4.2 保存的光标（DECSC）
 
@@ -184,14 +178,14 @@ enum Kind { Cursor, Saved, SelAnchor, SelHead, ViewportTop, Image(slot) }
 - 矩形选区在 reflow 后没有合理的语义，libghostty 也不修正。kelp 的做法：只改行数时保留；改了列数就清掉，避免选出乱的区域。见 §7 决定 4。
 - 这一项会改变用户看到的行为（拖窗口时选区不再消失），要 kelp-app 一起确认复制的行为。
 
-### 4.5 视口
+### 4.5 视口（第 6 步，和选区一起）
 
 - 回看时 resize：记下视口顶行作为跟踪点，reflow 后换算回 `viewport_offset`；顶行落进活动区就回到底部（libghostty 相同）。
 - 现在是 resize 一律回到底部。改了以后，用户在回看时拖窗口，看的位置不会跳。
 
 ## 5. 差分用例清单
 
-`kelp-vt-difftest/tests/common/mod.rs` 的 `RESIZE_CASES` 扩展成下面这些，全部要求和 libghostty 一致；做不到一致的要在 divergences.toml 登记。前缀 R- 只用于本文引用，括号里是参照的 libghostty 测试。
+`kelp-vt-difftest/tests/common/mod.rs` 的 `RESIZE_CASES` 扩展成下面这些，全部要求和 libghostty 一致；做不到一致的要在 divergences.toml 登记。用例名带编号（`r04_…`），括号里是参照的 libghostty 测试。【事实】除 R-26、R-29 外都已加上并一致；R-27 是 `kelp.rs` 的 `resize_long_scrollback_matches_ghostty`，逐格比较 scrollback。
 
 **基本**
 - R-1 变窄，没有软换行的短行：内容不变（PL:17676）。
@@ -225,18 +219,18 @@ enum Kind { Cursor, Saved, SelAnchor, SelHead, ViewportTop, Image(slot) }
 - R-23 超链接跨折行，OSC 8 的 id 不变；带样式的行跨页（PL:18456）。
 - R-24 OSC 133 标记：prompt 行折行后续行也带标记；带标记的空行不被丢掉（PL:17650、16891）。已有 `prompt_marks.rs` 的"续行时 resize 变窄 / 变宽"两条，扩展。
 - R-25 只有背景色的行和格子：变窄时不裁掉；行数变少时算不算空行（§1.7 的区别）。
-- R-26 kitty placeholder 跟着折行（PL:19190）；图片锚点在被折开的行上。
+- R-26 kitty placeholder 跟着折行（PL:19190）；图片锚点在被折开的行上。**还没写**：差分框架里没有 kitty 图片的比较。
 
 **scrollback 和视口**
 - R-27 scrollback 跨页的软换行（PL:16328、16545）。
 - R-28 变窄时尾部空行吸收折出来的行，中间的空行保留（PL:18218、18261）。
-- R-29 回看时 resize，视口跟着内容（PL:19448、Scr:8012）。kelp 的差分框架要能读 libghostty 的视口位置，【待验证】C API 有没有暴露。
+- R-29 回看时 resize，视口跟着内容（PL:19448、Scr:8012）。**还没写**，和第 6 步的视口一起做。kelp 的差分框架要能读 libghostty 的视口位置，【待验证】C API 有没有暴露。
 - R-30 同时改行数和列数，光标在底部 / 在顶部（PL:15873、15904）。
 
 **随机差分**（像 `clusters.rs` 那样）
 - 从一组片段里随机拼输入：短行、长行、宽字符、组合字符、ZWJ、背景色擦除、OSC 8、OSC 133、`clear`、光标移动、DECSC。
 - 再随机做 1–5 次 resize（列 2–40，行 1–12），每次之后都和 libghostty 比屏幕、scrollback 和光标，然后再写一段输入再比。
-- 每轮 3000 例，种子固定。
+- 每轮 3000 例，种子固定。【事实】实现在 `kelp-vt-difftest/tests/reflow.rs`；片段里还有 ECH、DCH、DECSTBM、IL、DL、SU、SD、ED3、DECAWM 开关、1049 开关。不 reflow 变宽、而新宽度不超过这一例出现过的最大宽度时，libghostty 的结果取决于页容量（`resize-noreflow-grow-clears-wrap`），这一例到此为止，约占 22%。
 
 **不变量**（单元测试，加进 `check()`）
 - 宽字符后面一定跟着 spacer tail；spacer head 只出现在软换行行的最后一列。
@@ -257,7 +251,7 @@ enum Kind { Cursor, Saved, SelAnchor, SelHead, ViewportTop, Image(slot) }
   - 慢路径按格处理，按段拷贝之后每格 1–2 ns；
   - 最坏情况是全是要折的长行，约 1.5–3 ms。
   - 所以"每个 tab ≤ 2 ms"对常见内容可行；对全是长行的最坏情况，要靠按段拷贝才能达标。
-- 只改行数改成增量以后（§3.1），应该从 0.7 ms 降到几微秒【推断】。
+- 只改行数改成增量以后（§3.1）：【事实】400×120、10 MiB 写满，中位数 0.17–0.21 µs，最大 0.75–9.5 µs（复查员的探针 review-probes/review29/）。
 
 ### 6.2 第 1 步实测：现状和 libghostty 比（2026-10-21）
 
@@ -277,7 +271,7 @@ kelp 的列变化现在只截断，不 reflow，所以下面 kelp 的列变化�
 
 - 两边按字节上限留下的行数不同：kelp 1738–1790 行，libghostty 2745–2791 行。"按每行"一列是除以各自的总行数（scrollback 加屏幕）以后再比。
 - 【事实】libghostty 自己就满足目标：常见内容 0.54–0.57 ms，最坏内容 2.6 ms（行数是 kelp 的 1.55 倍，按 kelp 的行数折算约 1.7 ms）。
-- 【事实】kelp 只改行数要 0.12–0.50 ms，libghostty 是 0（只动最后几行）。第 2 步改成原地改以后，同一个基准里三档内容都是几微秒（打印精度 0.001 ms 下中位数显示 0.000），和 libghostty 同一量级。
+- 【事实】kelp 只改行数要 0.12–0.50 ms，libghostty 是 0（只动最后几行）。第 2 步改成原地改以后，同一个基准里三档内容的中位数在打印精度 0.001 ms 下显示 0.000；复查员的探针测到中位数 0.17–0.21 µs、最大 0.75–9.5 µs（§6.1），和 libghostty 同一量级。
 - 【推断】reflow 写入器在 worst 上要做的事比整表拷贝多：逐格判断、折行、换算样式。只要每格的额外开销不超过拷贝本身的 3 倍，就还在 libghostty 的水平（按每行 0.51 → 约 1.5）。目标定为：按每行不慢于 libghostty，绝对值常见内容 ≤ 2 ms、最坏 ≤ 3 ms。
 
 **顺带发现：kelp 在大屏幕上只用了一半左右的 scrollback 预算**【事实，读代码 + 上面的行数】
@@ -318,7 +312,7 @@ kelp 的列变化现在只截断，不 reflow，所以下面 kelp 的列变化�
    - 【事实】kelp 现在只集成了 zsh（`crates/kelp-appcore/shell-integration/zsh/.zshrc` 第 73 行），发的是不带参数的 `133;A`，按 libghostty 的规则就是"会重画"。【待验证】zsh 的 zle 收到 SIGWINCH 会重画提示符，在 Kelp 里手动确认。
 2. **scrollback 字节上限在 reflow 之后立刻修剪**，登记成和 libghostty 的差异，理由是内存有界。
 3. **tab stop 在列数变化时重置成每 8 列一个**，跟 libghostty 一致。
-4. **普通选区跟着内容走，矩形选区在改列时清掉**。这是用户看得到的变化，kelp-f6 通知 kelp-99 和用户。
+4. **普通选区跟着内容走，矩形选区在改列时清掉；回看时视口也跟着内容走**（§4.4、§4.5），和选区用同一套跟踪点。这是用户看得到的变化，kelp-f6 通知 kelp-99 和用户。
 5. **app 层**：
    - 活动 tab 同步做，并按帧合并：同一帧里多次 resize 只做最后一次；
    - 后台 tab 等拖动停下（约 100 ms 没有新的 resize）后统一做，不等到切过去，因为后台 tab 里的 TUI 也要尽早拿到 SIGWINCH；
@@ -331,9 +325,9 @@ kelp 的列变化现在只截断，不 reflow，所以下面 kelp 的列变化�
 
 1. resize 基准（`examples/resize_bench.rs`），加上 libghostty 的参照数字。先拿到现状的数字。
 2. 只改行数时不重建 PageList（§3.1），行为不变，差分一致。
-3. 跟踪点框架：光标、保存的光标、选区、视口、图片锚点统一换算。这一步还不 reflow，行为不变。
-4. reflow 写入器的慢路径：先求正确，R-1 到 R-30 和随机差分全部一致（或登记差异）。
+3. 跟踪点框架：光标、保存的光标、图片锚点统一换算。这一步还不 reflow，行为不变。
+4. reflow 写入器的慢路径：先求正确，R-1 到 R-30 和随机差分全部一致（或登记差异）。`reflow-narrow-cursor-row`、`reflow-cursor-at-exact-width` 两条差异在这一步关掉。
 5. 快路径和按段拷贝：差分结果不变，基准达标。
-6. §7 定下来的几项（提示符重画、tab stop、选区），每项一个提交。
-7. 更新设计文档 §3.6、§9 和 divergences.toml；关掉 `reflow-narrow-cursor-row`、`reflow-cursor-at-exact-width` 两条 open 的差异。
+6. §7 定下来的几项（提示符重画、tab stop、选区和视口），每项一个提交。选区和视口用第 3 步的跟踪点。
+7. 更新设计文档 §3.6、§9 和 divergences.toml。
 8. 手动验证步骤交给用户：拖侧栏、分屏、回看时拖窗口、`clear` 之后缩窗口、Claude Code 和 Codex 运行时拖窗口。不自动开窗口，不注入事件。
