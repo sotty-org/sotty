@@ -201,7 +201,6 @@ impl State {
         if kind == b'L' && params.len() > 2 {
             return;
         }
-        self.semantic_seen = true;
         match kind {
             // 133;N 是"可能先结束上一条命令的 A"；kelp 不跟踪嵌套的命令，和 libghostty 一样当成 A。
             b'A' | b'N' => {
@@ -247,8 +246,10 @@ impl State {
                 self.events.push(TermEvent::CommandFinished { exit_code });
                 self.reset_keyboard_modes();
             }
-            _ => {}
+            // 不认识的字母，libghostty 整条判为 invalid：不算用过 OSC 133，快照不报语义区。
+            _ => return,
         }
+        self.semantic_seen = true;
     }
 
     /// 133;L，A 和 N 也先做一次：光标不在第 0 列就回车换行，提示符从新的一行开始（规范原文 "First

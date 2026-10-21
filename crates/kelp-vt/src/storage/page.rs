@@ -354,7 +354,7 @@ impl Page {
                 _ if sid == 0 => 0,
                 Some((s, ep, to)) if s == sid && ep == self.style_epoch => to,
                 _ => {
-                    self.extend_len(i, col, &cells[..k]);
+                    self.extend_len(i, col, k);
                     let to = map(self, sid);
                     last = Some((sid, self.style_epoch, to));
                     to
@@ -371,13 +371,15 @@ impl Page {
                 k += 1;
             }
         }
-        self.extend_len(i, col, &cells[..k]);
+        self.extend_len(i, col, k);
         k
     }
 
-    /// `written` 刚写到第 `i` 行从 `col` 起的位置：`len` 推到其中最后一个非空格子之后。
-    fn extend_len(&mut self, i: usize, col: usize, written: &[Cell]) {
-        if let Some(p) = written.iter().rposition(|c| !c.is_blank()) {
+    /// 第 `i` 行从 `col` 起刚写了 `n` 格：`len` 推到其中最后一个非空格子之后。按写进去的格子判断，和
+    /// [`Page::put`] 一样：样式表装不下、换算成 id 0 时，只有样式的格子写进去是全 0。
+    fn extend_len(&mut self, i: usize, col: usize, n: usize) {
+        let off = self.rows[i].off as usize + col;
+        if let Some(p) = self.cells[off..off + n].iter().rposition(|c| !c.is_blank()) {
             let row = &mut self.rows[i];
             if col + p + 1 > row.len() {
                 row.len = (col + p + 1) as u16;
@@ -723,6 +725,24 @@ mod tests {
         p.check();
         p.reset(2);
         assert!(p.rows.is_empty());
+        p.check();
+    }
+
+    /// 只有样式的格子换算成 id 0（样式表装不下）时，写进去是全 0，`len` 和逐格 `put` 一样不算它们。
+    #[test]
+    fn put_run_len_follows_written_cells() {
+        let cells = [
+            Cell::new('a', Wide::Narrow, 0),
+            Cell::BLANK.with_style(5),
+            Cell::BLANK.with_style(5),
+        ];
+        let mut p = Page::new(6, 2, 1);
+        let (i, j) = (p.push_blank_row(), p.push_blank_row());
+        assert_eq!(p.put_run(i, 1, &cells, |_, _| 0), 3);
+        for (k, &c) in cells.iter().enumerate() {
+            p.put(j, 1 + k, c.with_style(0));
+        }
+        assert_eq!((p.rows[i].len(), p.rows[j].len()), (2, 2));
         p.check();
     }
 

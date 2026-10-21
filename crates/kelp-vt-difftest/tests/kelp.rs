@@ -7,7 +7,7 @@ mod common;
 use common::*;
 use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
-use kelp_vt_difftest::{Compare, Reference, diff, diff_lines_of, feed_chunked};
+use kelp_vt_difftest::{Compare, Reference, diff, diff_lines_of, diff_with_history, feed_chunked};
 
 fn pair() -> (Kelp, Ghostty) {
     (
@@ -28,7 +28,7 @@ fn cases_match_ghostty() {
                 let (mut k, mut g) = pair();
                 feed_chunked(&mut k, &bytes, chunk);
                 g.feed(&bytes);
-                let d = diff(&mut k, &mut g, Compare::default());
+                let d = diff_with_history(&mut k, &mut g, Compare::default());
                 if d.is_empty() {
                     continue;
                 }
@@ -53,10 +53,10 @@ fn resize_cases_match_ghostty() {
             k.resize(c, r);
             g.resize(c, r);
         }
-        let d1 = diff(&mut k, &mut g, Compare::default());
+        let d1 = diff_with_history(&mut k, &mut g, Compare::default());
         k.feed(after);
         g.feed(after);
-        let d2 = diff(&mut k, &mut g, Compare::default());
+        let d2 = diff_with_history(&mut k, &mut g, Compare::default());
         if !d1.is_empty() || !d2.is_empty() {
             failures.push_str(&format!("== {name}\n"));
             for x in d1.iter().chain(&d2).take(6) {
@@ -92,7 +92,7 @@ fn resize_without_scrollback_matches_ghostty() {
             k.resize(c, r);
             g.resize(c, r);
         }
-        let d = diff(&mut k, &mut g, Compare::default());
+        let d = diff_with_history(&mut k, &mut g, Compare::default());
         if !d.is_empty() {
             failures.push_str(&format!("== {before:?} {sizes:?}\n"));
             for x in d.iter().take(4) {
@@ -214,7 +214,7 @@ fn dch_row0_after_history_head_across_pages() {
         g.feed(s.as_bytes());
         kelp.resize(COLS, ROWS + 1);
         g.resize(COLS, ROWS + 1);
-        if !diff(&mut kelp, &mut g, Compare::default()).is_empty() {
+        if !diff_with_history(&mut kelp, &mut g, Compare::default()).is_empty() {
             bad.push(k);
         }
     }

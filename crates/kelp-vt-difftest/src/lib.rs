@@ -173,6 +173,11 @@ pub trait Reference {
     fn style_mask(&self) -> u16 {
         attr::ALL
     }
+    /// scrollback 的每一行（从最老的一行起），格式同 `dump` 的 `lines`。读不出来的内核返回 None，
+    /// [`diff_with_history`] 就只比行数。
+    fn scrollback_lines(&mut self) -> Option<Vec<Line>> {
+        None
+    }
 }
 
 /// 比较哪些项。
@@ -228,6 +233,8 @@ pub enum Difference {
         a: Cell,
         b: Cell,
     },
+    /// scrollback 里的差异，行号从最老的一行起。
+    Scrollback(Box<Difference>),
 }
 
 impl fmt::Display for Difference {
@@ -242,6 +249,7 @@ impl fmt::Display for Difference {
             Difference::Cell { row, col, a, b } => {
                 write!(f, "({row}, {col}) 格子\n    {a:?}\n    {b:?}")
             }
+            Difference::Scrollback(d) => write!(f, "scrollback {d}"),
         }
     }
 }
@@ -252,6 +260,26 @@ pub fn diff(a: &mut dyn Reference, b: &mut dyn Reference, cmp: Compare) -> Vec<D
     b.settle();
     let mask = a.style_mask() & b.style_mask();
     diff_dumps(&a.dump().normalized(mask), &b.dump().normalized(mask), cmp)
+}
+
+/// 同 [`diff`]，`cmp.history` 时再逐格比较两边的 scrollback（两边都读得出来时，见
+/// [`Reference::scrollback_lines`]）。行数已经由 `diff` 比过，这里只比两边都有的行。
+pub fn diff_with_history(
+    a: &mut dyn Reference,
+    b: &mut dyn Reference,
+    cmp: Compare,
+) -> Vec<Difference> {
+    let mut out = diff(a, b, cmp);
+    if cmp.history
+        && let (Some(la), Some(lb)) = (a.scrollback_lines(), b.scrollback_lines())
+    {
+        out.extend(
+            diff_lines_of(a, &la, b, &lb, cmp)
+                .into_iter()
+                .map(|d| Difference::Scrollback(Box::new(d))),
+        );
+    }
+    out
 }
 
 pub fn diff_dumps(a: &Dump, b: &Dump, cmp: Compare) -> Vec<Difference> {

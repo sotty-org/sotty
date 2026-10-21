@@ -304,8 +304,9 @@ impl PageList {
         let mut stable = self.pruned;
         let first = self.pruned + hidden as u64;
         let mut skip = hidden;
-        // 逐页取出源页，写完就释放；输出在写的过程中就按上限修剪（`prune_written`）。所以峰值是还没
-        // 释放的源页，加上不超过上限几页的输出。
+        // 逐页取出源页，写完就释放；输出在写的过程中就按上限修剪（`prune_written`）。所以 resize 期间
+        // 额外分配的是不超过上限加几页的输出，约 1 倍上限；加上还没释放的源页（原来的 scrollback，也约
+        // 1 倍上限），总峰值约 2 倍上限加几页。
         for src in std::mem::take(&mut self.pages) {
             for row in &src.rows {
                 if skip > 0 {
@@ -370,19 +371,16 @@ impl PageList {
     /// 写的过程中就按字节上限丢掉最老的页，不等写完再 `prune()`：变宽时每个旧行都变成一整行新宽度，
     /// 写出来的字节可以是上限的几十倍。
     ///
-    /// 只看"肯定是历史"的页：后面已经写出的行不少于屏幕行数，`gather_active` 和补行都碰不到它。这些页
-    /// 的字节和超过上限时，写完以后的 `prune()` 也一定会丢掉最老的那一页（最后的历史包含这些页，字节
-    /// 只会更多），所以结果和写完再修剪一样。丢掉的页放回池子，给后面的新页用。
+    /// 只在最后一页写满、要换新页时调用。最后一页正在写，可能含活动区，不修剪；它前面的页后面至少还有
+    /// 一整页（`page_cap` ≥ 2×行数 + 8）的行，`gather_active` 和补行都碰不到，肯定是历史。这些页的字节
+    /// 和超过上限时，写完以后的 `prune()` 也一定会丢掉最老的那一页（最后的历史包含这些页，字节只会
+    /// 更多），所以结果和写完再修剪一样。丢掉的页放回池子，给后面的新页用。
     fn prune_written(&mut self) {
-        let rows = self.rows as usize;
+        debug_assert!(self.pages.back().is_none_or(Page::is_full));
         loop {
-            let mut after = self.total_rows;
+            let written = self.pages.len().saturating_sub(1);
             let mut bytes = 0;
-            for page in &self.pages {
-                after -= page.rows.len();
-                if after < rows {
-                    break;
-                }
+            for page in self.pages.iter().take(written) {
                 bytes += page.bytes();
                 if bytes > self.max_history_bytes {
                     break;
