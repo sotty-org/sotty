@@ -1,4 +1,4 @@
-//! 右键菜单的内容：tab 上的和终端区域的（`docs/design/kelp-shell.md` §10.6）。
+//! 右键菜单的内容：tab 上的、tab 栏空白处的和终端区域的（`docs/design/kelp-shell.md` §10.6）。
 //!
 //! 和命令表分开：这里的命令作用在被点的那个 tab、被点的那个链接上，不是活动 tab，所以不进
 //! 菜单栏、也没有自己的快捷键。和菜单栏行为完全一样的几项（New tab、Copy、Paste、Select all）
@@ -6,6 +6,7 @@
 
 use kelp_platform::{CommandId, MenuItemSpec};
 
+use crate::chrome::TabPlacement;
 use crate::commands::{self, Action};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,10 @@ pub enum Item {
     SelectAll,
     OpenLink,
     CopyLink,
+    /// 把 tab 栏挪到别的位置，写进配置（`[window] tab_position`）。
+    MoveTabsTop,
+    MoveTabsLeft,
+    MoveTabsRight,
 }
 
 /// 菜单项的编号就是这里的下标。
@@ -37,6 +42,9 @@ const ITEMS: &[Item] = &[
     Item::SelectAll,
     Item::OpenLink,
     Item::CopyLink,
+    Item::MoveTabsTop,
+    Item::MoveTabsLeft,
+    Item::MoveTabsRight,
 ];
 
 pub fn item(id: CommandId) -> Option<Item> {
@@ -65,7 +73,28 @@ fn title(item: Item, vertical: bool) -> &'static str {
         Item::SelectAll => "Select all",
         Item::OpenLink => "Open link",
         Item::CopyLink => "Copy link",
+        Item::MoveTabsTop => "Move tabs to the top",
+        Item::MoveTabsLeft => "Move tabs to the left",
+        Item::MoveTabsRight => "Move tabs to the right",
     }
+}
+
+/// 挪 tab 栏的项要挪到哪里。
+pub fn placement(item: Item) -> Option<TabPlacement> {
+    match item {
+        Item::MoveTabsTop => Some(TabPlacement::Top),
+        Item::MoveTabsLeft => Some(TabPlacement::Left),
+        Item::MoveTabsRight => Some(TabPlacement::Right),
+        _ => None,
+    }
+}
+
+/// 挪 tab 栏的两项：只列另外两个位置，不做子菜单、不打勾。
+fn move_entries(current: TabPlacement) -> impl Iterator<Item = MenuItemSpec> {
+    [Item::MoveTabsTop, Item::MoveTabsLeft, Item::MoveTabsRight]
+        .into_iter()
+        .filter(move |&i| placement(i) != Some(current))
+        .map(|i| entry(i, false))
 }
 
 /// 和菜单栏上的命令做的事一样时，显示那条命令的快捷键。
@@ -87,8 +116,9 @@ fn entry(item: Item, vertical: bool) -> MenuItemSpec {
     }
 }
 
-/// 在 tab 上右键。
-pub fn tab_menu(vertical: bool) -> Vec<MenuItemSpec> {
+/// 在 tab 上右键。`current` 是 tab 栏现在的位置。
+pub fn tab_menu(current: TabPlacement) -> Vec<MenuItemSpec> {
+    let vertical = current != TabPlacement::Top;
     let mut items: Vec<_> = [Item::NewTab, Item::DuplicateTab, Item::RenameTab]
         .into_iter()
         .map(|i| entry(i, vertical))
@@ -99,7 +129,14 @@ pub fn tab_menu(vertical: bool) -> Vec<MenuItemSpec> {
             .into_iter()
             .map(|i| entry(i, vertical)),
     );
+    items.push(MenuItemSpec::Separator);
+    items.extend(move_entries(current));
     items
+}
+
+/// 在 tab 栏的空白处右键：只有挪 tab 栏的两项。
+pub fn bar_menu(current: TabPlacement) -> Vec<MenuItemSpec> {
+    move_entries(current).collect()
 }
 
 /// 在终端区域右键。指针下有链接时，链接的两项放在最前面。
@@ -162,7 +199,7 @@ mod tests {
     #[test]
     fn tab_menu_contents() {
         assert_eq!(
-            titles(&tab_menu(false)),
+            titles(&tab_menu(TabPlacement::Top)),
             [
                 "New tab",
                 "Duplicate tab",
@@ -171,9 +208,47 @@ mod tests {
                 "Close tab",
                 "Close other tabs",
                 "Close tabs to the right",
+                "-",
+                "Move tabs to the left",
+                "Move tabs to the right",
             ]
         );
-        assert_eq!(titles(&tab_menu(true))[6], "Close tabs below");
+        assert_eq!(titles(&tab_menu(TabPlacement::Left))[6], "Close tabs below");
+        assert_eq!(
+            titles(&tab_menu(TabPlacement::Right))[6],
+            "Close tabs below"
+        );
+    }
+
+    /// 挪 tab 栏的项只列另外两个位置，tab 上和 tab 栏空白处一样。
+    #[test]
+    fn the_move_items_follow_the_current_placement() {
+        let cases = [
+            (
+                TabPlacement::Top,
+                ["Move tabs to the left", "Move tabs to the right"],
+            ),
+            (
+                TabPlacement::Left,
+                ["Move tabs to the top", "Move tabs to the right"],
+            ),
+            (
+                TabPlacement::Right,
+                ["Move tabs to the top", "Move tabs to the left"],
+            ),
+        ];
+        for (current, want) in cases {
+            assert_eq!(titles(&bar_menu(current)), want, "{current:?}");
+            assert_eq!(titles(&tab_menu(current))[8..], want, "{current:?}");
+        }
+        for (item, to) in [
+            (Item::MoveTabsTop, TabPlacement::Top),
+            (Item::MoveTabsLeft, TabPlacement::Left),
+            (Item::MoveTabsRight, TabPlacement::Right),
+        ] {
+            assert_eq!(placement(item), Some(to));
+        }
+        assert_eq!(placement(Item::CloseTab), None);
     }
 
     #[test]
@@ -191,9 +266,12 @@ mod tests {
             MenuItemSpec::Command { shortcut, .. } => shortcut.as_ref().map(|k| k.key.clone()),
             MenuItemSpec::Separator => panic!("separator"),
         };
-        assert_eq!(shortcut(tab_menu(false), 0).as_deref(), Some("t"));
+        assert_eq!(
+            shortcut(tab_menu(TabPlacement::Top), 0).as_deref(),
+            Some("t")
+        );
         // Close tab 关的是被点的 tab，不一定是 Cmd+W 关的活动 tab。
-        assert_eq!(shortcut(tab_menu(false), 4), None);
+        assert_eq!(shortcut(tab_menu(TabPlacement::Top), 4), None);
         assert_eq!(shortcut(grid_menu(false), 0).as_deref(), Some("c"));
         assert_eq!(shortcut(grid_menu(false), 2).as_deref(), Some("a"));
         assert_eq!(shortcut(grid_menu(true), 0), None);
