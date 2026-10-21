@@ -1,6 +1,6 @@
 //! 异步光栅化线程池。选字（resolve）和光栅化都在这里做，结果送回渲染线程，由渲染线程分配图集、上传。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -32,6 +32,10 @@ pub(super) struct Workers<B: FontBackend> {
     _fonts: std::marker::PhantomData<B>,
     /// 渲染线程排空结果之前只唤醒一次，避免一屏冷字形发几千次唤醒
     notified: Arc<AtomicBool>,
+    /// 交给 worker 的任务数，和 worker 处理完的（画完送出，或者取消后跳过）。两者相等时 worker
+    /// 手上没有活了，结果可能还在通道里没被取走
+    submitted: AtomicUsize,
+    finished: Arc<AtomicUsize>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -42,15 +46,17 @@ impl<B: FontBackend> Workers<B> {
         let (done_tx, done) = mpsc::channel();
         let job_rx = Arc::new(Mutex::new(job_rx));
         let notified = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicUsize::new(0));
         let threads = (0..count.max(1))
             .map(|i| {
-                let (fonts, job_rx, done_tx, notified, waker, cancelled) = (
+                let (fonts, job_rx, done_tx, notified, waker, cancelled, finished) = (
                     fonts.clone(),
                     job_rx.clone(),
                     done_tx.clone(),
                     notified.clone(),
                     waker.clone(),
                     cancelled.clone(),
+                    finished.clone(),
                 );
                 std::thread::Builder::new()
                     .name(format!("kelp-raster-{i}"))
@@ -61,6 +67,7 @@ impl<B: FontBackend> Workers<B> {
                                 break;
                             };
                             if cancelled.load(Ordering::Acquire) {
+                                finished.fetch_add(1, Ordering::Release);
                                 continue;
                             }
                             let resolved = fonts.resolve(&job.text, job.style);
@@ -68,6 +75,7 @@ impl<B: FontBackend> Workers<B> {
                             if done_tx.send(Done { key: job.key, out }).is_err() {
                                 break;
                             }
+                            finished.fetch_add(1, Ordering::Release);
                             if !notified.swap(true, Ordering::AcqRel) {
                                 waker();
                             }
@@ -82,14 +90,22 @@ impl<B: FontBackend> Workers<B> {
             cancelled,
             _fonts: std::marker::PhantomData,
             notified,
+            submitted: AtomicUsize::new(0),
+            finished,
             threads,
         }
     }
 
     pub fn submit(&self, job: Job) {
         if let Some(jobs) = &self.jobs {
+            self.submitted.fetch_add(1, Ordering::Relaxed);
             let _ = jobs.send(job);
         }
+    }
+
+    /// 交出去的任务 worker 都处理完了（测试用来代替固定的 sleep）
+    pub fn idle(&self) -> bool {
+        self.finished.load(Ordering::Acquire) == self.submitted.load(Ordering::Relaxed)
     }
 
     pub fn try_recv(&self) -> Option<Done> {

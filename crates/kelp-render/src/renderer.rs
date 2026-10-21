@@ -668,6 +668,13 @@ impl Renderer {
             .min()
     }
 
+    /// 测试用：光栅化 worker 手上的字形都画完了（结果可能还没被取走，下一帧才上传）。
+    /// 测试要"结果已经到了"的那条路径时，用它代替固定的 sleep
+    #[doc(hidden)]
+    pub fn raster_workers_idle(&self) -> bool {
+        self.glyphs.workers_idle()
+    }
+
     /// app 收到 `WindowEvent::Occluded` 时告诉渲染器。被遮挡期间 `next_wakeup` 返回 None，
     /// 动画不再唤醒事件循环；恢复后 app 请求一帧即可。
     pub fn set_occluded(&mut self, occluded: bool) {

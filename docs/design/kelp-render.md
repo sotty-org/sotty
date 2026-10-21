@@ -137,7 +137,7 @@ pub struct CellMetrics {
   - 主字体本身已经带粗体位（font.family 写成 "… Bold"、"… SemiBold" 等）时，粗体、粗斜体在主字体（粗斜体是它的斜体字重）上合成加粗，常规、斜体不合成（`Face::styled`）。判断用 `CTFontGetSymbolicTraits` 的粗体位，不用 weight ≥ Bold：【实测】Maple Mono NF CN 的 SemiBold（weight 0.3）、PingFangSC-Semibold 也带粗体位，向族里要粗体拿回的还是它自己，按 weight 判断会漏掉；Medium（0.2）不带粗体位，要粗体能拿到真 Bold。这条规则也用在回退字体上（回退字体同样经过 `Face::styled`）：【复查员实测】主字体是 HelveticaNeue-Medium 时，泰文、阿拉伯文和 → 的回退字体本身就是 Bold，这些字的粗体会在 Bold 上再合成，在预期内。测试：`bold_primary_still_gets_a_heavier_bold`（Menlo-Bold 的粗体墨迹比常规多，PingFangSC-Semibold 的粗体合成）、`regular_and_medium_primaries_use_the_real_bold`（Menlo、HelveticaNeue-Medium 四种样式取真字重、不合成）。
   - 斜体：文本矩阵加约 12° 的错切。
 - 度量：`CTFontGetAscent` / `GetDescent` / `GetLeading` 和 `CTFontGetUnderlinePosition` / `GetUnderlineThickness`；cell 宽用 `M` 的 advance 取整，口径与原型一致。
-- 行高：`FontConfig::cell_height`（`[font] cell_height`），浮点倍数，乘在上面算出的自然行高上，0.8–2.0，默认 1.0。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15。格子按倍数加高或压低，基线、下划线、删除线一起挪半个差值，字形在格子里垂直居中；框线、块元素、powerline 本来就按 `cell_h` 画，跟着新高度走，上下行接得上（`tests/cell_height.rs`）。设成小于 1（最低 0.8）时，重音符号和降部会伸进相邻的行，这是预期行为：字形按自然大小画，不裁剪也不缩小。
+- 行高：`FontConfig::cell_height`（`[font] cell_height`），浮点倍数，乘在上面算出的自然行高上，0.8–2.0，默认 1.0。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15。格子按倍数加高或压低，基线、下划线、删除线一起挪半个差值，字形在格子里垂直居中；框线、块元素、powerline 本来就按 `cell_h` 画，跟着新高度走，上下行接得上（`tests/it/cell_height.rs`）。设成小于 1（最低 0.8）时，重音符号和降部会伸进相邻的行，这是预期行为：字形按自然大小画，不裁剪也不缩小。
 
 ### 3.3 回退
 
@@ -250,7 +250,7 @@ enum Slot {
 - ASCII × 4 种样式用数组直接命中（原型做法）。其余用 FxHashMap。
 - 启动和换字体、换 scale 时（`Renderer::new`、`reload_fonts`），**同步预热**可打印 ASCII（`!`–`~`，94 个）× 4 种样式（`Glyphs::warm_ascii`），不占帧预算，结果在下一帧上传。不预热的话 1 ms 的同步预算对 ASCII 也生效，第一帧可能整屏的字都没画上（复查员实测）。非 ASCII 不预热，仍走预算和 worker：【推断】按 §3.6 C 实测的单字 35–40 µs 算，一屏 5000 个汉字同步画要 175–200 ms。
   - 【实测】2026-10-20，release，负载 12，Menlo 12pt，3 次：启动时（2x，含字体第一次使用）6.9–9.2 ms，换到 1x 时 2.9–4.3 ms。另测过只选字加光栅化（不进图集）：Menlo 13pt 一种样式 0.75–1.2 ms。
-  - 测试 `tests/scale.rs` 的 `ascii_is_ready_on_the_first_frame_after_startup_and_scale_change`：同步预算设成 0，启动和换 scale 以后的第一帧 4 种样式的 ASCII 都没有 Pending。去掉任一处预热或只预热一种样式，测试都失败。【实测】原型首帧 376 个字形，加上首次建回退表约 25 ms；CoreText 下的数字要重测。
+  - 测试 `tests/it/scale.rs` 的 `ascii_is_ready_on_the_first_frame_after_startup_and_scale_change`：同步预算设成 0，启动和换 scale 以后的第一帧 4 种样式的 ASCII 都没有 Pending。去掉任一处预热或只预热一种样式，测试都失败。【实测】原型首帧 376 个字形，加上首次建回退表约 25 ms；CoreText 下的数字要重测。
 
 ### 4.2 流程：同步预算 + 异步溢出
 
@@ -340,7 +340,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 - underline / bar / 空心 block：画在网格之后的浮层槽位里（纯色矩形）。宽字符上的光标是 2 格宽。
 - 闪烁【用户已定：跟随程序（DECSCUSR 1/3/5、mode 12），窗口失焦或 10 秒没有输入时停在常亮，配置里可以关】：计时、停闪的规则归 kelp-app，渲染端只提供相位 `PaneView::set_cursor_blink_on(bool)`（和 kelp-aa 对好的接口）。
   - false 时不画终端光标（实心块、竖线、下划线）；失焦时的空心框（失焦本来不闪）和输入法预编辑的插入点不受影响。
-  - 只有值变了才重画：实心块重建光标所在的那一行，竖线、下划线只改浮层，都不会整屏重建（`tests/cursor_blink.rs` 检查重建的行数）。
+  - 只有值变了才重画：实心块重建光标所在的那一行，竖线、下划线只改浮层，都不会整屏重建（`tests/it/cursor_blink.rs` 检查重建的行数）。
 - 文字闪烁（SGR 5）：和光标闪烁同一个周期，渲染端提供 `PaneView::set_text_blink_on(bool)` 和 `PaneView::has_blinking_text()`。
   - false 时带 BLINK 属性的字连同它的下划线、删除线都不画，背景照画。
   - 建行时记下每一行有没有看得见的闪烁文字（`blink_rows`，跟着滚动轮转）。相位变了只重建这些行，没有就什么都不重建。带闪烁属性的空格不算闪烁文字，带下划线、删除线或组合字符的算；只带超链接或下划线颜色的不算【orchestrator 已定，用户可推翻】。
@@ -350,7 +350,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
     - 和 `[cursor] blink` 无关：那是光标的偏好，SGR 5 是内容的属性。
     - 窗口失焦、被遮挡、GPU 丢失时停在"亮"，不唤醒（省电）。光标的 10 秒空闲停闪不用在文字上：屏上有闪烁字、窗口聚焦又可见时一直闪。
     - 【推断】光标相位归零以后，两者的翻转时刻会错开，光标和文字都在闪的时候，每个周期最多醒两次。
-  - `tests/text_blink.rs` 检查"灭"相位的画面、重建的行数、空格不算、滚动后行标记跟着走。
+  - `tests/it/text_blink.rs` 检查"灭"相位的画面、重建的行数、空格不算、滚动后行标记跟着走。
 
 ### 5.6 选区
 
@@ -397,7 +397,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 - **叠放**：每个 pane 按这个顺序画：BelowBackground 图片 → 背景 → BelowText 图片 → 下划线 / 字形 / 删除线 → AboveText 图片 → 光标浮层。默认背景色的格子没有背景实例，所以 BelowBackground 图片在这些格子里可见。同一层按快照的顺序画（内核已按 z 排好）。
 - **每帧重算**：图片实例每帧根据 `snap.images` 重新计算，一张图一次 draw。摆放很少，不需要做增量。
 - **placeholder**：带 `CellFlags::IMAGE_PLACEHOLDER` 的格子不画字形，背景照常画。内核没设标志时，字符是 U+10EEEE 的格子也不画字形（兜底，否则画成缺字方框）。
-- **测试**：离屏 golden 测试在 `tests/image.rs`。
+- **测试**：离屏 golden 测试在 `tests/it/image.rs`。
   - 覆盖：三种格式、三层遮挡、同层顺序、`src` / 偏移 / 像素尺寸、滚动和部分滚出视口、placeholder、TTL 淘汰后重新出现、显存上限、mip 过滤、坏 PNG。
   - 审查 #1–#4 的回归测试：超过纹理上限、显示尺寸和预算、重复解码结果、留白裁剪。
   - 复查的回归测试：累加器溢出、解码器 panic、只显示一小块、摆大后重解、可见图片的总预算、任务队列上限和取消、结果队列上限。
@@ -490,7 +490,7 @@ pub enum FrameOutcome {
     - 有多个 pane 时，用主题的 `terminal.bg`，不取某一个 pane 的颜色，免得结果随绘制顺序变化。分隔线下面和窗口边缘露出的也是主题色。
   - 背景和清屏色不同的 pane（程序用 OSC 11 改过），先用自己的背景色填满 `rect`，再画网格。颜色相同时不填，不多画一遍。
   - 约定：在 pane 之前画的 UI（`Frame::ui`）不能和 pane 的 `rect` 重叠，因为 pane 的底色会把它盖掉。
-  - 测试在 `tests/splits.rs`，golden 是 `splits.png`。
+  - 测试在 `tests/it/splits.rs`，golden 是 `splits.png`。
 
 `kelp-render` 只依赖 `wgpu`（它重新导出了 `raw-window-handle`），**不依赖 winit**。UI 已定为混合模式（`docs/design/kelp-core.md` 末尾）：窗口、菜单、通知、无障碍用原生，tab 栏、侧栏、会话面板用 wgpu 自绘，所以 Renderer 提供 §7.4 的 UI 图层。
 
@@ -498,7 +498,7 @@ pub enum FrameOutcome {
 
 - 创建：app 建窗口，先隐藏，拿到 `scale_factor` → `Renderer::new` → 用 `cell_metrics` 算出窗口尺寸 → `request_inner_size` → `set_visible(true)`。顺序沿用原型。
 - 换 scale factor（窗口移到另一块屏）：`Renderer::set_scale_factor` 按新 scale 重建字体和字形缓存、更新 UI 的测量用的 scale，并让 pane 整屏重建；app 随后还会收到 Resized，调 `resize`。
-  - 离屏测试（`tests/scale.rs`）：同一个渲染器 2x → 1x → 2x，每一步的画面都和直接按新 scale 新建的渲染器逐像素一样，换回 2x 和一开始的画面一样。画面里有网格文字（中文、emoji、框线）、图片、UI 文字和图标（UI 每次按当前的测量重建），另外各有一次带选区、带预编辑。不重建字体、不更新 UI 的 scale、不让 pane 重建，任何一项都会让测试失败。
+  - 离屏测试（`tests/it/scale.rs`）：同一个渲染器 2x → 1x → 2x，每一步的画面都和直接按新 scale 新建的渲染器逐像素一样，换回 2x 和一开始的画面一样。画面里有网格文字（中文、emoji、框线）、图片、UI 文字和图标（UI 每次按当前的测量重建），另外各有一次带选区、带预编辑。不重建字体、不更新 UI 的 scale、不让 pane 重建，任何一项都会让测试失败。
   - 偶发失败（2026-10 出现过一次 `scale_change_with_selection` 失败）已结案：【实测】新旧两个版本、负载 7–38、多进程并发，三个 `scale_change` 测试一共跑了 3066 次，没有再失败，原因不明。代码和测试都不改；失败时的诊断保留（8d2c414d：写明是同一个渲染器第二次画得不一样，还是两个新建渲染器的第一帧就不一样，并把两帧存成 PNG）。
   - 手动验证（交给用户）：
     1. 内置屏和外接屏（DELL S2725QC）都接上，在"系统设置 → 显示器"里看两块屏各自的分辨率设置；
@@ -553,7 +553,7 @@ pub enum FrameOutcome {
   - 测试：
     - `gpu` 模块的单元测试：`Log` 下故意写出界触发校验错误，不 panic、计数加 1，连续 6 次只记 1 条日志；`Panic` 下 `should_panic`；`device.destroy()` 之后能查到设备丢失、原因是 `Destroyed`；
     - 单元测试：设备丢失时登记的两个 waker 各被调一次，已经释放的不调，丢失之后才登记的立刻调；
-    - `tests/gpu_errors.rs`：`Log` 下离屏渲染器出错之后，计数加 1，下一帧和出错之前逐像素一样；离屏渲染器的设备被 destroy 后它的 waker 被调；
+    - `tests/it/gpu_errors.rs`：`Log` 下离屏渲染器出错之后，计数加 1，下一帧和出错之前逐像素一样；离屏渲染器的设备被 destroy 后它的 waker 被调；
     - 设备丢失以后（两种策略各一次）：带新字形、新图片的帧都返回 `Skipped(DeviceLost)`，不再增加错误数；直接丢弃 `Frame`、读回、改尺寸、换 scale 都不 panic；
     - destroy 之后马上画一帧要上传新字形的（`Log`）：不 panic，错误数增加；`atlas/upload.rs` 的单元测试：设备无效时 `flush` 返回 false，这批清空；`gpu` 的单元测试：`Panic` 策略下丢失以后的校验错误只计数。
     - 变异检查：去掉限频、计数、记下设备丢失、调 waker、渲染器登记 waker、丢失后登记立刻唤醒中的任何一项，把 Weak 换成强引用，把两种策略对调；去掉帧开头的跳过、把映射改回 `expect`、映射失败时不清空、不计数、丢失以后的错误照样 panic、读回去掉判断并改回 `expect`，都会让测试失败。
@@ -689,7 +689,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 | 11 | 内存 | 200x50 窗口 | max RSS ≤ 120 MB | 99 MB |
 | 12 | 滚动（P1） | 400x120 `cat` 大文件 | 每帧上传 ≤ 100 KB | 全量 3 MB |
 
-正确性用离屏截图做 golden 测试（`Renderer::read_offscreen` 读回像素，带容差比较），首轮由用户看图确认。`tests/golden.rs` 每类一张图：光标、下划线和删除线、组合字符、选区和属性、三种行高下的框线、中文。参考图放 `tests/golden/`，经用户看过才提交（第一轮 2026-10-21 认可并提交）：新加的画面没有参考图时测试通过，结果写到 `$CARGO_TARGET_TMPDIR/golden-candidates/`；对不上时测试失败，结果也写到那里；`KELP_UPDATE_GOLDEN=1` 重写参考图。组合字符那张直接构造快照，这是因为写它时 kelp-vt 还没做 mode 2027。【事实】现在 kelp-vt 已经实现 2027，默认开，DECRQM 按实际状态报 1（开）或 2（关）；这张图之后改成经内核输入。下面是检查点：
+正确性用离屏截图做 golden 测试（`Renderer::read_offscreen` 读回像素，带容差比较），首轮由用户看图确认。`tests/it/golden.rs` 每类一张图：光标、下划线和删除线、组合字符、选区和属性、三种行高下的框线、中文。参考图放 `tests/golden/`，经用户看过才提交（第一轮 2026-10-21 认可并提交）：新加的画面没有参考图时测试通过，结果写到 `$CARGO_TARGET_TMPDIR/golden-candidates/`；对不上时测试失败，结果也写到那里；`KELP_UPDATE_GOLDEN=1` 重写参考图。组合字符那张直接构造快照，这是因为写它时 kelp-vt 还没做 mode 2027。【事实】现在 kelp-vt 已经实现 2027，默认开，DECRQM 按实际状态报 1（开）或 2（关）；这张图之后改成经内核输入。下面是检查点：
 
 - 中文默认用 PingFang 并且不空白；简体字不混进日文字形。
 - 框线和块元素在行高 1.0 / 1.2 / 1.5 下上下左右都连续；圆角平滑。
@@ -752,7 +752,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 已经自动化的部分（离屏，不开窗口）：
 - A 帧率：渲染一帧的 CPU + GPU 时间由 `bench/run.sh` 测（§8.1 第 1–3 项）。Fifo 的节奏、实际的 120 FPS 和帧间隔尖峰要真实窗口，仍然手动。
 - B 空闲：`tests/idle.rs` 检查内容画完以后渲染器不再要求定时唤醒，它的线程 1 秒内几乎不占 CPU（实测约 0.15 ms，阈值 3 ms：每 1 ms 醒一次的线程实测 4.4 ms，能抓到）。"没有输入时 app 不出帧"由 kelp-app 的 wake_plan 测试保证。真实窗口里整个进程的 CPU 和唤醒次数仍然手动用 top 看。
-- C 改尺寸：`tests/resize.rs` 检查 surface 变大变小以后，已有的格子逐像素不变、锚定在左上角，新露出的区域是背景色，并且和按新尺寸新建的渲染器画出来的完全一样；还覆盖了真实拖动时的状态（surface 已经变大、快照还是旧尺寸）。背景色用非黑色，清屏漏掉时（新纹理零初始化是黑的）也能看出来。拖动时合成器层面的抖动、拉伸（CAMetalLayer）要真实窗口，仍然手动。
+- C 改尺寸：`tests/it/resize.rs` 检查 surface 变大变小以后，已有的格子逐像素不变、锚定在左上角，新露出的区域是背景色，并且和按新尺寸新建的渲染器画出来的完全一样；还覆盖了真实拖动时的状态（surface 已经变大、快照还是旧尺寸）。背景色用非黑色，清屏漏掉时（新纹理零初始化是黑的）也能看出来。拖动时合成器层面的抖动、拉伸（CAMetalLayer）要真实窗口，仍然手动。
 
 准备：
 - 接上电源，关闭低电量模式（低电量模式会把刷新率限制在 60 Hz）。
