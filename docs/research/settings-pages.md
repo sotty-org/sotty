@@ -46,7 +46,7 @@ kelp-e2，2026-10-21。用户原话（kelp-f6 转述）："然后现在setting�
 
 | 页 | 节 | 控件 | config 键 | 取值（`config.rs`） | 就地入口 |
 |---|---|---|---|---|---|
-| General | Tabs | Tab Position：下拉 Top / Left / Right；说明 "Also: right-click the tab bar." | `window.tab_position` | `"top"`、`"left"`、`"right"` | 【事实】tab 栏右键菜单的 "Move tabs to …"（`context_menu.rs:75-77`） |
+| General | Tabs | Tab Position：下拉 Top / Left / Right；说明 "Also: right-click the tab bar." | `window.tab_position` | `"top"`、`"left"`、`"right"` | 【事实】tab 栏右键菜单的 "Move Tabs to …"（`context_menu.rs:75-77`） |
 | General | Tabs | Sidebar：**不放控件**，只有一行说明 "Drag the edge of the sidebar to resize it. Press ⌃⌘S to hide or show it."；tab 在上面时不显示 | （`window.sidebar_width` 只当配置文件里的默认值） | — | 拖侧栏边缘、⌃⌘S。【事实】db595f0a 只有模型，还没接线，要等侧栏第 2 批 |
 | General | Shell | Shell Integration：开关，说明里写只影响新开的 tab | `shell.integration` | bool | 无 |
 | General | Settings file | 路径加 "Open Settings File" 按钮 | — | — | ⌘, 打开的就是这个窗口 |
@@ -196,7 +196,7 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
   - **取值规则只放在一处**（kelp-ac 的提议）：键名白名单就是 `KNOWN`；范围和类型不在 settings 里另写一份，而是合并以后用 `config::parse(合并后的全文)` 解析一遍，`config::problem_keys(problems)` 里出现了这个键就拒绝、不写。状态里给 Swift 的 min/max 直接引用 `config.rs` 的常量（`MIN_FONT_SIZE` 已经是 pub，`MIN_CELL_HEIGHT`、`MIN_CONTRAST` 和侧栏的 `chrome::MIN_SIDEBAR` 要改成 pub，或者由 config.rs 给一个 `range(key)`）。这是 appcore 的接口改动，要 kelp-f6 同意。
   - 文件里已经写了一个非法值（比如 `size = 900`）时，`Config` 里是默认值，`problems` 里有这个键。状态里这一项给 `"problem": "…"`（复用 config.rs 的那句话），Swift 在控件下面用红字写出来；用户在 GUI 里改一次就会把它换成合法值。
   - Import 的 4 种 action 不变。
-- **写回 config.toml**：走 kelp-import 现有的 `edit::read` → `edit::merge` → `write::replace`；文件不存在时，先按模板写出来再合并（`write::install_new`），和 tab 右键菜单的 "Move tabs to …"（`tab_position.rs`）是同一条路。
+- **写回 config.toml**：走 kelp-import 现有的 `edit::read` → `edit::merge` → `write::replace`；文件不存在时，先按模板写出来再合并（`write::install_new`），和 tab 右键菜单的 "Move Tabs to …"（`tab_position.rs`）是同一条路。
   - 【事实】`edit::merge` 用 toml_edit，只动要改的键：保留注释、空行、键的顺序和用户自己加的键；模板里注释掉的 `# key = …` 直接填进那一行；值相同的不写（settings-window.md §3）。
   - 【事实】`merge_tables` 在两边都是表时才递归进去，否则整个值替换。所以 `theme` 在字符串和 `{ light, dark }` 内联表之间切换，就是换一个值。
   - 【实测，kelp-ac，scratchpad 里的小程序直接调 `edit::merge`，基于 5da30936】
@@ -207,7 +207,7 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
     - `[theme]` 节里只改 dark（片段写成内联表）：只换了 `dark` 那一行，节的写法不变。
     - 字符串改回 `{ light, dark }`、点号写法 `theme.light = …` 改成字符串、`fallback` 数组整个替换（行尾注释保留）：结果都正确。
   - 生效靠热重载：写完文件，现有的文件监视读到改动，走 `reload` 重新应用。设置窗口的状态在重载之后由 Rust 重新推一次。用户在编辑器里改了文件，窗口里的值也跟着变。
-  - **备份**：建议改单个键时不备份，和 "Move tabs to …" 一样。理由是每次只改一个键，注释和格式都保留，用户在文件里一眼看得出改了什么；滑块、开关点几下就会攒出一堆备份文件。Import 一次改很多键，照旧先备份。kelp-ac 同意不备份：写入前会再读一次文件并比较（见下），不会盖掉用户的手改，最坏的结果只是一个键的值不对，在窗口里就能改回来。【待定】kelp-f6 定。
+  - **备份**：建议改单个键时不备份，和 "Move Tabs to …" 一样。理由是每次只改一个键，注释和格式都保留，用户在文件里一眼看得出改了什么；滑块、开关点几下就会攒出一堆备份文件。Import 一次改很多键，照旧先备份。kelp-ac 同意不备份：写入前会再读一次文件并比较（见下），不会盖掉用户的手改，最坏的结果只是一个键的值不对，在窗口里就能改回来。【待定】kelp-f6 定。
   - **写的频率**：滑块只在松手时写，数字框在回车或失焦时写，开关和下拉每次改都写。【实测】Import 合并加写入一次 2–4 ms（settings-window.md §4.1，barrier fsync），主线程同步做可以。
   - 合并或写入失败（文件被改成语法错误、不是普通文件、没有写权限）：不写，状态里给 `problem`，那一项回到文件里的值。
   - **写之前再读一次**：照 `tab_position::save` 的做法（读 → 合并 → 再读一次、和第一次比 → `write::replace`），变了就报 `Changed`、不写，免得盖掉用户刚在编辑器里存的内容。建议把 `tab_position::save` 推广成 `config_write::set(path, snippet)`，右键菜单和设置窗口共用，`SaveError` 原样沿用。

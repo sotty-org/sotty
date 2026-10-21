@@ -1,4 +1,4 @@
-//! 右键菜单的 "Move tabs to …"：把 `[window] tab_position` 写进用户的配置文件，只改这一个键。
+//! 右键菜单的 "Move Tabs to …"：把 `[window] tab_position` 写进用户的配置文件，只改这一个键。
 //! 怎么合并、怎么写见 [`crate::config_write`]。
 
 use std::path::Path;

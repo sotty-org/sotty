@@ -352,9 +352,9 @@ impl App {
 
     /// Settings…（⌘,）：打开设置窗口（kelp-settings-ui，SwiftUI）。窗口的状态和逻辑在
     /// [`settings::SettingsWindow`]，由窗口的回调持有，每次打开都重新读配置、重新探测导入来源。
-    /// 只有 "Open Settings File" 经 [`MainMsg::SettingsEvent`] 回到 [`Self::settings_event`]。改了
-    /// 设置写进配置文件，由热重载应用。不是 macOS 时直接打开配置文件。
-    /// 属于前端：派发 [`Effect::OpenSettingsWindow`] 时调。
+    /// 只有 "Open Settings File" 经 [`MainMsg::SettingsEvent`] 回到 Session 的 `settings_event`。
+    /// 改了设置写进配置文件，由热重载应用。不是 macOS 时直接打开配置文件。
+    /// 属于前端：派发 [`AppEffect::OpenSettingsWindow`] 时调。
     fn open_settings_window(&mut self) {
         let main_tx = self.session.main_tx();
         let mut window =

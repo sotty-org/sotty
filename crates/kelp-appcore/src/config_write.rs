@@ -1,4 +1,4 @@
-//! 把一段 TOML 写进用户的配置文件，只改片段里的键。右键菜单的 "Move tabs to …"
+//! 把一段 TOML 写进用户的配置文件，只改片段里的键。右键菜单的 "Move Tabs to …"
 //! （[`crate::tab_position`]）和设置窗口共用。
 //!
 //! 改值交给 kelp-import 的 `edit::merge`：键已经有了就只换值，保留注释和格式；模板里注释掉的
