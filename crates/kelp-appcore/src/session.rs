@@ -2663,7 +2663,7 @@ impl Session {
         let spec = DialogSpec {
             text: Some(prefill.clone()),
             ..confirm_spec(
-                "Rename tab",
+                "Rename Tab",
                 "Leave it empty to use the title the program sets.".to_owned(),
                 "Rename",
             )

@@ -365,7 +365,7 @@ Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.
 - (c) 同步调用见上：在借用期间调用，前端不能回调。
 - (d) 按键写 PTY 不是效果，留在 Session 内部，按键的热路径不经过队列。
 - (e) 为什么不需要同步通知：Session 要的窗口几何（尺寸、缩放、标题栏度量）和全屏状态由前端推送进来，不用在借用期间去问；输入法的 `firstRectForCharacterRange` 由 Swift 用最近一次 `SET_IME_RECT` 缓存的值回答，不回调 Rust。所以通知晚到"这次调用返回之后"没有可见的差别，统一排队即可。
-  - 例外，原则是"**Session 自己之后还会读回来的外部状态，写入必须同步**"：现在只有剪贴板写（复制选区、OSC 52、右键 Copy link），是 Host 的同步方法 `clipboard_write`，不是效果。排进队列的话，同一批消息里先 ⌘C（或程序发 OSC 52）再 ⌘V，粘贴读到的是复制之前的内容（afb 复查 7.2 时发现）。剪贴板写不转 run loop、不回调 Session，符合 (c)。
+  - 例外，原则是"**Session 自己之后还会读回来的外部状态，写入必须同步**"：现在只有剪贴板写（复制选区、OSC 52、右键 Copy Link），是 Host 的同步方法 `clipboard_write`，不是效果。排进队列的话，同一批消息里先 ⌘C（或程序发 OSC 52）再 ⌘V，粘贴读到的是复制之前的内容（afb 复查 7.2 时发现）。剪贴板写不转 run loop、不回调 Session，符合 (c)。
 - 派发效果和执行同步调用时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。【待实现，kelp-ffi】
 
 **异步 confirm**（第 0 阶段就改，winit 前端也走同一套）：
@@ -754,13 +754,13 @@ scripts/macos-dev.sh [debug|release] [--run]
   - 第 5 步（回主线程改走 `MainQueue`）：`cargo run -p kelp-app`，依次走一遍下面各项，每项对应一类改走队列的消息：
     - 打字、看输出（PTY 唤醒、内核事件），`exit` 后按一个键关掉 tab（子进程退出）；
     - ⌘T、⌘W 和菜单里的命令（菜单命令），tab 上的右键菜单（右键菜单命令）；
-    - Rename tab 的 sheet（改名结果），粘贴多行文字时的确认 sheet（粘贴确认）；
+    - Rename Tab 的 sheet（改名结果），粘贴多行文字时的确认 sheet（粘贴确认）；
     - 改配置文件（比如字号）后自动生效（配置监视、字体提示）；
     - Settings 里点 Open settings file（Settings 事件）；
     - 跑 `claude` 之类的 agent，tab 上的状态图标会变（IPC、进程探测）；
     - 有任务在跑时从 Dock 退出，先弹确认（terminate 请求）。
   - 第 6 步（确认全部改成 sheet）：`cargo run -p kelp-app`，开两个 tab，第 1 个跑 `sleep 600`：
-    - ⌘W、点 tab 上的 ×、tab 右键 Close、Close other tabs、⌘Q、点窗口的红色关闭按钮：确认都挂在窗口上（sheet），不再是屏幕中间的独立对话框。Esc 取消，回车不确认，点 Close/Quit 才执行；
+    - ⌘W、点 tab 上的 ×、tab 右键 Close、Close Other Tabs、⌘Q、点窗口的红色关闭按钮：确认都挂在窗口上（sheet），不再是屏幕中间的独立对话框。Esc 取消，回车不确认，点 Close/Quit 才执行；
     - 第 1 个 tab 的 ⌘W sheet 开着时按 ⌘Q：关 tab 的 sheet 收起，换成 "Quit Kelp?"；点 Cancel 后两个 tab 都在；
     - ⌘W sheet 开着时，在第 1 个 tab 里让 `sleep` 自己结束（另开终端 `pkill -f "sleep 600"`）：tab 关掉时 sheet 跟着收起；
     - 有任务在跑时切到别的 app，从 Dock 退出：Kelp 先来到前台，再弹 "Quit Kelp?"。【未验证】切回去之前先按过 ⌘Q、sheet 已经开着的情况：Dock 退出不再弹第二个，Kelp 来到前台，点 Quit 退出、点 Cancel 照常运行（系统的退出也被拒）；
@@ -769,7 +769,7 @@ scripts/macos-dev.sh [debug|release] [--run]
     - 任何确认 sheet 开着时（比如 ⌘W 的），按 ⌘V、点菜单 Edit → Paste：都不起作用，sheet 不变，终端里没有粘进东西；改名 sheet 的输入框里按 ⌘V 照样粘进输入框；
     - 窗口最小化到 Dock 时触发确认替换（比如 `sleep` 在跑时按 ⌘W，sheet 出来前马上 ⌘M 最小化，再在 Dock 上右键 Quit；或者最小化后经 Window 菜单发 ⌘W 再 ⌘Q），然后还原窗口：只应该看到新的确认。【推断】（afb）旧 alert 还没挂上时，Rust 自己投的取消会让新确认先挂上，旧的随后才出现；点旧的不会执行，只是看着奇怪。实机真这样再改；
     - 配置文件里写一个不认识的键，保存三次（每次换个不同的错误）：最多先显示一个提示，收起后只再显示一个最新的，不会排出一串。【未验证】`Sheet::dismiss` 用 `endSheet:returnCode:` 收起 NSAlert 的 sheet 时完成回调照常调用（上面几条会看出来：收起后下一个 sheet 能出来）。
-- 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）第 7.6 步已补，同时补了 ⌘C→⌘V、Copy link→⌘V 和帧请求按窗口分。要窗口的 Session 测试把一个不挂在窗口上的 CAMetalLayer 交给 `attach_window`，不开窗口、不抢焦点，但要有 Metal 设备（和 kelp-render 的 GPU 测试一样）。
+- 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）第 7.6 步已补，同时补了 ⌘C→⌘V、Copy Link→⌘V 和帧请求按窗口分。要窗口的 Session 测试把一个不挂在窗口上的 CAMetalLayer 交给 `attach_window`，不开窗口、不抢焦点，但要有 Metal 设备（和 kelp-render 的 GPU 测试一样）。
 - kelp-platform 依赖 kelp-appcore（第 3 步）：菜单 spec 类型（`kelp_appcore::spec`）挪进 appcore 以后，kelp-platform 经这条依赖拿到，并照旧从自己的根导出。代价是单独编 kelp-platform 时要带上 appcore 的整棵依赖树（wgpu 等）。第 6 阶段 kelp-platform 的 AppKit 部分删掉时，这条依赖一起去掉。`tests/deps.rs` 把 kelp-platform 列为禁用包，appcore 不能反过来依赖它。
 - 日志 target：搬走的模块打日志时 target 从 `kelp_app::…` 变成 `kelp_appcore::…`（例如 `kelp_app::reload` 变成 `kelp_appcore::reload`）。`RUST_LOG=kelp_app::reload=debug` 这种指名到模块的写法要跟着改。`RUST_LOG=kelp_app=debug` 不受影响：env_filter 按字符串前缀匹配 target（env_filter 2.0.0 的 `directive.rs:17`），`kelp_appcore::…` 也以 `kelp_app` 开头。
 - alacritty 对照：pane 的端到端测试搬进了 kelp-appcore，在 alacritty 内核上跑对照要用 `cargo test -p kelp-appcore --features kelp-appcore/alacritty`（clippy 同样加一遍）。kelp-app 的 `alacritty` feature 只管 winit 前端用哪个内核。
@@ -821,7 +821,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 | 鼠标上报，Shift 绕过 | `app.rs:2485` | Rust | 1 |
 | 滚轮和触控板按像素累计、1007 模式转方向键、tab 栏滚动 | `mouse.rs:44`、`:87`，`app.rs:2113` | Rust + Swift 传相位 | 1 |
 | 链接悬停、状态条显示 URI、⌘+点击打开（http、`file:` 在 Finder 显示、可疑链接先确认） | `app.rs:2151`、`:3947`、`:4090`，`status.rs` | Rust 判断，Swift 打开 | 1（确认框在 3） |
-| 右键菜单：tab 上的 New、Duplicate、Rename、Close、Close others、Close to the right；网格上的 Open link、Copy link、Copy、Paste、Select all；Ctrl+点击 | `context_menu.rs:91-121`，`mouse.rs:138` | Rust 给内容，Swift 弹出 | 3 |
+| 右键菜单：tab 上的 New、Duplicate、Rename、Close、Close others、Close to the right；网格上的 Open Link、Copy Link、Copy、Paste、Select All；Ctrl+点击 | `context_menu.rs:91-121`，`mouse.rs:138` | Rust 给内容，Swift 弹出 | 3 |
 | tab 栏：位置 top/left/right、`sidebar_width`、状态图标、bypass 挂锁加 tooltip、× 在松开时才关、+、双击改名、溢出平移、失焦变色 | `tabbar.rs`、`chrome.rs`，`app.rs:1946`、`:2195`、`:2500` | 第 1–3 阶段 Rust 自绘；第 4 阶段改原生 | 1/4 |
 | 拖动 tab 排序 | `tabdrag.rs` | 同上 | 1/4 |
 | 透明标题栏、内容铺满、红绿灯让位、拖动区单击拖窗口、双击按系统设置缩放或最小化、拖 tab 时窗口不动 | `app.rs:441-460`、`:2047`，`macos/window.rs` | Swift（窗口样式在第 1 阶段；拖动和双击在第 4 阶段改原生之前由 Swift 照现在的逻辑实现） | 1/4 |

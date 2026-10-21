@@ -445,7 +445,7 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         };
         let baseline = baseline(t);
         let title = if item.exited {
-            "Process exited"
+            "Process Exited"
         } else {
             &item.title
         };

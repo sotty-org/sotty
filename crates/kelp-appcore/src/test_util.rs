@@ -63,3 +63,62 @@ mod tests {
         assert!(inner.is_err(), "panics inside the body propagate");
     }
 }
+
+/// HIG 的 title-style（菜单项、按钮、标题、tab 栏上的短标签，见 AGENTS.md）：每个词首字母大写，
+/// 冠词、并列连词、四个字母以内的介词小写，除非是第一个或最后一个词。不对时返回原因。
+///
+/// 小写词表只收 Kelp 文案里会出现的；"Up"、"Down" 在 "Scroll Up One Page" 里是副词，不算介词，
+/// 照样大写。数字（"Select Tab 1"）不管。
+pub fn title_style(title: &str) -> Result<(), String> {
+    const MINOR: &[&str] = &[
+        "a", "an", "the", "and", "but", "or", "nor", "for", "to", "of", "in", "on", "at", "by",
+        "as", "via",
+    ];
+    if title.ends_with('!') {
+        return Err(format!("{title:?} ends with an exclamation mark"));
+    }
+    let words: Vec<&str> = title.trim_end_matches(['…', '?']).split(' ').collect();
+    let last = words.len() - 1;
+    for (i, word) in words.iter().enumerate() {
+        let Some(first) = word.chars().next() else {
+            return Err(format!("{title:?} has an empty word"));
+        };
+        if !first.is_alphabetic() {
+            continue;
+        }
+        let minor = MINOR.contains(&word.to_lowercase().as_str()) && i != 0 && i != last;
+        if minor != first.is_lowercase() {
+            let want = if minor { "lowercase" } else { "capitalized" };
+            return Err(format!("{title:?}: {word:?} should be {want}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn title_style_follows_the_hig_rules() {
+    for ok in [
+        "New Tab",
+        "Close Tabs to the Right",
+        "Move Tabs to the Top",
+        "Rename Tab…",
+        "Select Tab 1",
+        "Scroll Up One Page",
+        "Clear to Start",
+        "Bring All to Front",
+        "Paste",
+    ] {
+        assert_eq!(title_style(ok), Ok(()), "{ok}");
+    }
+    for bad in [
+        "New tab",
+        "Close Tabs To The Right",
+        "Scroll up one page",
+        "Done!",
+        // 最后一个词总是大写，小词也一样
+        "Something to",
+    ] {
+        assert!(title_style(bad).is_err(), "{bad}");
+    }
+    assert_eq!(title_style("Something To"), Ok(()));
+}
