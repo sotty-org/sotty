@@ -657,7 +657,10 @@ impl Parser {
             return 1;
         }
 
-        match str::from_utf8(&bytes[..plain_chars]) {
+        // Kelp: validate with simdutf8 (P-6). On CJK-heavy output `str::from_utf8` was
+        // 17% of the time; the `compat` flavour reports the same `valid_up_to` and
+        // `error_len` as std, so the error handling below is unchanged.
+        match simdutf8::compat::from_utf8(&bytes[..plain_chars]) {
             Ok(parsed) => {
                 Self::ground_dispatch(performer, parsed);
                 let mut processed = plain_chars;
