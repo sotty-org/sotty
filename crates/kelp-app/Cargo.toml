@@ -21,8 +21,6 @@ kelp-term = { path = "../kelp-term" }
 kelp-vt = { path = "../kelp-vt" }
 serde_json = "1.0.154"
 log = "0.4.34"
-# 配置热重载的文件监视（CC0-1.0，macOS 上走 FSEvents）。
-notify = "8.2.0"
 pollster = "1.0.1"
 winit = "0.30.13"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -31,6 +29,8 @@ libc = "0.2"
 [dev-dependencies]
 # 过渡用，见 kelp-appcore 的 test-support。
 kelp-appcore = { path = "../kelp-appcore", features = ["test-support"] }
+# pane 的 fd 测试开一个配置监视，看它的 fd 会不会漏给 shell。监视本身在 kelp-appcore 的 reload 里。
+notify = "8.2.0"
 tempfile = "3.23.0"
 
 [features]

@@ -3,7 +3,8 @@
 //! 过渡期它反过来依赖 kelp-appcore（拿菜单 spec），而且它的 macOS 部分就是 AppKit。
 //!
 //! 读 `cargo metadata` 的解析结果，从这两个 crate 出发，沿普通依赖和构建依赖走（dev 依赖不链进
-//! 产物，不算），所有平台都算。features 按整个 workspace 合并后的结果，只会多报、不会漏报。
+//! 产物，不算），所有平台都算。所有 feature 都打开（`--all-features`），可选依赖也算进去，只会多报、
+//! 不会漏报。`--locked`：manifest 和 Cargo.lock 对不上时直接失败，不去改写 Cargo.lock。
 
 use std::collections::{HashMap, VecDeque};
 use std::process::Command;
@@ -30,6 +31,8 @@ impl Graph {
                 "metadata",
                 "--format-version",
                 "1",
+                "--all-features",
+                "--locked",
                 "--manifest-path",
                 manifest,
             ])
