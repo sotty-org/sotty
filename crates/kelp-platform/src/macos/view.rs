@@ -204,7 +204,14 @@ extern "C-unwind" fn key_down(this: &AnyObject, _sel: Sel, event: &NSEvent) {
         // 左 Option 当 Alt 时，winit 把事件换成不带 Option 的字符再交给输入法。
         chars(event.charactersIgnoringModifiers()),
     ];
-    // 嵌套调用或者 panic 时也恢复原值。
+    // SAFETY: 父类是 winit 的视图类，实现了 keyDown:。
+    with_key(key, || unsafe {
+        let _: () = msg_send![super(this, superclass()), keyDown: event];
+    });
+}
+
+/// 在 `f` 里把 [`KEY_DOWN`] 设成 `key`，之后恢复原值，嵌套调用或者 panic 时也一样。
+fn with_key(key: [String; 2], f: impl FnOnce()) {
     struct Restore(Option<[String; 2]>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -213,10 +220,7 @@ extern "C-unwind" fn key_down(this: &AnyObject, _sel: Sel, event: &NSEvent) {
         }
     }
     let _restore = Restore(KEY_DOWN.with(|k| k.borrow_mut().replace(key)));
-    // SAFETY: 父类是 winit 的视图类，实现了 keyDown:。
-    unsafe {
-        let _: () = msg_send![super(this, superclass()), keyDown: event];
-    }
+    f();
 }
 
 /// winit 0.30.13 的 `insertText:` 只在有 marked text 时提交，否则什么也不发（在 keyDown 里
@@ -292,4 +296,30 @@ pub unsafe fn set_tooltip(ns_view: NonNull<c_void>, text: Option<&str>) {
     let view: &objc2_app_kit::NSView = unsafe { ns_view.cast().as_ref() };
     let text = text.map(objc2_foundation::NSString::from_str);
     view.setToolTip(text.as_deref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn current() -> Option<[String; 2]> {
+        KEY_DOWN.with(|k| k.borrow().clone())
+    }
+
+    fn key(c: &str) -> [String; 2] {
+        [c.to_owned(), c.to_owned()]
+    }
+
+    #[test]
+    fn a_nested_key_down_restores_the_outer_key() {
+        with_key(key("a"), || {
+            with_key(key("b"), || assert_eq!(current(), Some(key("b"))));
+            assert_eq!(current(), Some(key("a")));
+            let panicked =
+                std::panic::catch_unwind(|| with_key(key("c"), || panic!("in keyDown"))).is_err();
+            assert!(panicked);
+            assert_eq!(current(), Some(key("a")));
+        });
+        assert_eq!(current(), None);
+    }
 }

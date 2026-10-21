@@ -319,7 +319,8 @@ app 负责的手势：
 - 【实测】左 Option 当 Alt 时，winit 交给输入法的是 `charactersIgnoringModifiers`（"a"，不是 "å"），所以两种字符都要比较。只比 `characters` 的话，左 Option+A 会变成 `Commit("a")`。
 
 **app 侧收到的事件**：
-- 不经组字的提交，现在依次收到 `Preedit("。")`、`Preedit("")`、`Commit("。")`、`Preedit("")`。
+- 在 keyDown 外面、不经组字的提交（字符检视器、听写）：依次收到 `Preedit("。")`、`Preedit("")`、`Commit("。")`、`Preedit("")`，最后那个来自复位。
+- 在 keyDown 里、不经组字的提交（拼音的中文标点）：`Preedit("。")`、`Preedit("")`、`Commit("。")`，没有最后的 `Preedit("")`。keyDown 里不复位：winit 在 `interpretKeyEvents` 之后自己把 Committed 拉回 Ground（【事实】winit 0.30.13 `src/platform_impl/macos/view.rs` 的 `keyDown:`）。【推断】这个事件顺序是按源码推出来的，自动测试造不出这种情况（见下面"测不到的"）。
 - 之前是 `Disabled` 状态时，最前面还会多一个 `Enabled`。
 - `handle_ime` 不用改。
 - **生效条件**：kelp-app 要对每个窗口的视图调用 `kelp_platform::extend_view`，在视图销毁前调用 `forget_view`。截至本节写成时，kelp-app 还没有接上。
@@ -331,15 +332,18 @@ app 负责的手势：
   - 组字后在 keyDown 外面提交，再按一个键；
   - 控制字符；
   - 左 Option、右 Option。
-- 变异检查 7 处，都能抓到：
+- `view.rs` 的单元测试：嵌套的 `keyDown:` 返回、或者里面 panic 之后，恢复的是外层按键的字符，不是 `None`。
+- 变异检查 8 处，都能抓到：
   - 去掉"先设 marked text"；
   - 去掉复位；
   - 只比 `characters`；
   - 不判断按键字符；
   - 不判断控制字符；
   - `keyDown:` 不记 `charactersIgnoringModifiers`；
-  - 不恢复上一次的 `keyDown:` 状态。
-- **测不到的**：keyDown 里输入法改写了字符（"." → "。"）。【实测】合成按键时，ABC 输入源插入的总是事件自己的 `characters`，造不出这种情况。所以"只在 keyDown 外面复位"这个条件也没有自动测试。
+  - 不恢复上一次的 `keyDown:` 状态；
+  - 恢复成 `None` 而不是外层按键的字符（只有上面的单元测试抓得到）。
+- **测不到的**：keyDown 里输入法改写了字符（"." → "。"）。【实测】合成按键时，ABC 输入源插入的总是事件自己的 `characters`，造不出这种情况。"只在 keyDown 外面复位"这个条件有测试：改成 keyDown 里也复位时，普通键的 `KeyboardInput` 就没了，"plain key" 那一步会失败。
+- 复位用空的 marked text 而不用 `unmarkText`（`unmarkText` 会让输入法丢弃组字），只能手动验证：第 7 步。
 
 **手动验证**：步骤见 `crates/kelp-platform/examples/view_extensions.rs` 文件头的第 6–9 步。
 
