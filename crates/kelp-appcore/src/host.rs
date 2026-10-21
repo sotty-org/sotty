@@ -11,6 +11,7 @@ use kelp_render::ui::Rect;
 
 use crate::context_menu::Facts;
 use crate::dialog::{self, SheetSpec};
+use crate::paste::{ClipboardSnapshot, PngError};
 use crate::spec::MenuItemSpec;
 use crate::window::WindowId;
 
@@ -25,7 +26,7 @@ pub enum CursorShape {
 /// 交给前端的一件事。前端按顺序做，做完不回报（要回报的经各自的入口回来，比如 sheet）。
 /// 分两种：整个 app 的事，和某个窗口上的事（带 [`WindowId`]，前端找不到这个窗口时丢掉、记
 /// debug）。要画帧不是效果：Session 记在窗口上，前端每次派发完用
-/// [`crate::session::Session::take_frame_wanted`] 取，一轮里请求多少次都只画一次。
+/// [`crate::session::Session::take_frames_wanted`] 取，一轮里请求多少次都只画一次。
 #[derive(Debug)]
 pub enum Effect {
     App(AppEffect),
@@ -92,9 +93,21 @@ pub enum WindowEffect {
 /// （Swift 外壳是不能调回 `kelp_*`；kelp-ffi 在 debug 构建里检测到就 panic），也不能转 run loop。
 /// 只放两类：带返回值、必须当场回答的查询；Session 之后还会读回来的外部状态的写入（排进队列
 /// 的话，同一批里先写后读会读到旧内容）。其余通知一律走 [`Effect`]。
+///
+/// 剪贴板先看类型（[`Host::clipboard_snapshot`]），再只读选中的那一种
+/// （[`crate::paste::choose_and_read`]，§3.6）。三个读都是"没有内容就是空"：剪贴板在两次调用
+/// 之间变了、文件 URL 不是本地文件、图片转换失败或太大，实现都当作没有，读失败由实现记日志。
 pub trait Host {
-    /// 剪贴板里的文字。没有或者读不到时是 None（读失败由实现记日志）。
-    fn clipboard_read(&mut self) -> Option<String>;
+    /// 剪贴板里有哪些类型，不读数据。
+    fn clipboard_snapshot(&mut self) -> ClipboardSnapshot;
+    /// 剪贴板里的文字。没有或者是空字符串时是 None。
+    fn clipboard_read_text(&mut self) -> Option<String>;
+    /// 剪贴板里的本地文件（Finder 复制的），绝对路径。没有时是空的。
+    fn clipboard_read_file_urls(&mut self) -> Vec<PathBuf>;
+    /// 剪贴板里的图片，PNG 字节（只有 TIFF 时实现先转好）。没有、转不了时是 `Ok(None)`；PNG 超过
+    /// [`crate::paste::MAX_IMAGE_BYTES`] 时不拷贝，返回 [`PngError::TooLarge`]；只有 TIFF、太大
+    /// 不转时返回 [`PngError::TooLargeToConvert`]。两种 Session 都提示用户。
+    fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, PngError>;
     /// 把文字写进剪贴板（复制选区、OSC 52）。写失败由实现记日志。
     fn clipboard_write(&mut self, text: String);
 }
@@ -212,7 +225,7 @@ mod tests {
         applied: Vec<String>,
     }
 
-    const WIN: WindowId = WindowId(1);
+    const WIN: WindowId = WindowId(7);
 
     fn set_title(title: &str) -> Effect {
         Effect::Window(WIN, WindowEffect::SetTitle(title.into()))
@@ -292,7 +305,7 @@ mod tests {
     #[test]
     fn debug_output_hides_titles() {
         let shown = format!("{:?}", set_title("ssh secret-host"));
-        assert_eq!(shown, "Window(WindowId(1), SetTitle(15 bytes))");
+        assert_eq!(shown, "Window(WindowId(7), SetTitle(15 bytes))");
     }
 
     #[test]

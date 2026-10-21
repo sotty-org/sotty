@@ -472,9 +472,14 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
 
 ```c
 typedef struct {
-    int64_t change_count;   // NSPasteboard.changeCount，剪贴板每换一次内容就变
+    int64_t change_count;   // NSPasteboard.changeCount，剪贴板每换一次内容就变。Rust 读成 Some
     uint8_t kinds;          // 位标志：FILE_URLS=1、TEXT=2、PNG=4、TIFF=8
 } kelp_clipboard_snapshot_s;
+
+typedef struct {
+    uint8_t reason;         // 0 没拒绝；1 PNG 太大（bytes 是 PNG 的字节数）；2 只有 TIFF、太大不转
+    uint64_t bytes;
+} kelp_png_refused_s;
 
 typedef struct {
     void (*wakeup)(void *app_ud);                                              // 任意线程
@@ -485,7 +490,7 @@ typedef struct {
     kelp_clipboard_snapshot_s (*clipboard_snapshot)(void *app_ud);             // 只看类型，不读数据
     kelp_string_s (*clipboard_read_text)(void *app_ud);                         // UTF-8，不带结尾的 \0
     kelp_string_s (*clipboard_read_file_urls)(void *app_ud);                    // 本地文件路径的字节，每条后面跟一个 \0
-    kelp_string_s (*clipboard_read_png)(void *app_ud);                          // PNG 字节；只有 TIFF 时 Swift 转好
+    kelp_string_s (*clipboard_read_png)(void *app_ud, kelp_png_refused_s *refused); // PNG 字节；只有 TIFF 时 Swift 转好。太大见下
     void (*free_string)(void *app_ud, kelp_string_s);
 } kelp_host_s;
 ```
@@ -494,9 +499,12 @@ typedef struct {
 - 枚举值只追加、不重排，用测试比对 Rust 和 C 两边的定义。
 - 效果里的指针只在这次回调里有效。
 - 剪贴板读（粘贴图片，`docs/research/paste-image.md`）：
+  - Rust 侧是 `Host` 的 `clipboard_snapshot`、`clipboard_read_text`、`clipboard_read_file_urls`、`clipboard_read_png`，和下面的 C 接口一一对应；winit 前端用 kelp-platform 的同名函数实现。接线在 `Session::paste`（⌘V）和 `Session::file_dropped`（拖放，攒到 `tick` 一次粘贴）。没有活动的 pane、它的子进程已经退出、或者有确认 sheet 在等回答时，剪贴板一样都不读；
+  - `ClipboardSnapshot::change_count` 在 Rust 侧是 `Option<i64>`：None 表示平台没有版本号，这时同一份图片不复用、每次都存一份（`PasteStore::saved_for`）。macOS 总有 `changeCount`，C 接口不用表示 None；
+  - `clipboard_read_text` 读第一个带文字的 item（和 arboard 3.7.0 `osx.rs:139-147` 一样），不拼接多个 item；
   - `kinds` 的位和 `kelp_appcore::paste::ClipboardKinds` 一致，Rust 用 `ClipboardKinds::from_bits` 读，不认识的位丢掉（以后 Swift 加了新类型，旧的 Rust 照样能用）；
   - Rust 先调 `clipboard_snapshot`，再用 `paste::choose_and_read` 选来源（文件 > 文本 > 图片），只读选中的那一种。剪贴板里有文本时不碰图片数据；
-  - TIFF 只在平台层出现：只有 TIFF 时由 Swift（第 1 阶段之前是 kelp-platform 的 `clipboard_read_png`）用 `NSBitmapImageRep` 转成 PNG，appcore 不碰 TIFF，也不引入 image crate。大小上限：PNG 超过 64 MiB（`paste::MAX_IMAGE_BYTES`）时不拷贝；TIFF 的字节数，或者像素数×4，超过 4×64 MiB 时不转换；转换完的 PNG 再按 64 MiB 卡一次。超限都当作没有内容；
+  - TIFF 只在平台层出现：只有 TIFF 时由 Swift（第 1 阶段之前是 kelp-platform 的 `clipboard_read_png`）用 `NSBitmapImageRep` 转成 PNG，appcore 不碰 TIFF，也不引入 image crate。大小上限：PNG 超过 64 MiB（`paste::MAX_IMAGE_BYTES`）时不拷贝；TIFF 的字节数，或者像素数×4，超过 4×64 MiB 时不转换；转换完的 PNG 再按 64 MiB 卡一次。超限时 Swift 返回 `{NULL, 0}`，并填 `*refused`：PNG 超限（拷贝前的，或者转换完的）填 `reason = 1` 和 PNG 的字节数；TIFF 的字节数或像素数超限、转换前就放弃时填 `reason = 2`，不填大小（TIFF 的字节数和估算的像素数据大小都不是用户会看到的文件大小）。其他情况不碰 `*refused`，Rust 调用前把它置零，不认识的 `reason` 当作没拒绝。Rust 侧对应 `Host::clipboard_read_png` 返回 `Err(PngError::TooLarge { bytes })` 和 `Err(PngError::TooLargeToConvert)`，Session 都提示 "Image is too large to paste"（贴了没反应又没提示最让人摸不着头脑）：前者正文报十进制 MB 的大小和上限，后者不报数字，建议存成文件拖进窗口；
   - 三个 `clipboard_read_*` 返回的 `kelp_string_s` 在这里当字节串用，由 Swift 分配：
     - **没有内容一律返回 `{NULL, 0}`**，Rust 不调 `free_string`；
     - `ptr` 不是 NULL 时，Rust 用完必须调一次 `free_string`，`len` 为 0 也一样（比如剪贴板里是空字符串）。Rust 把 `len` 为 0 也当成没有内容；
@@ -525,7 +533,7 @@ typedef struct {
 - 某个窗口上的（带这个窗口的 `win_ud`）：`SET_TITLE`、`TOGGLE_FULLSCREEN`、`SET_MIN_SIZE`、`SET_APPEARANCE`、`SET_BACKGROUND`、`SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP`、`TITLEBAR_PRESS`、`POPUP_MENU`、`SHOW_DIALOG`、`DISMISS_DIALOG`。前端找不到这个窗口（已经关了）时丢掉，记 debug；
 - 判断的原则：要落在某个窗口、视图上的（窗口属性、view 上的指针和输入法、挂在窗口上的 sheet 和菜单）是窗口的；作用于整个进程或别的窗口的（Dock、退出、前台、设置窗口、外部程序）是 app 的。表里预留的效果到实现时按这条归类；
 - sheet 的状态机（appcore `dialog::Effect`）交出来的事按这条转换：挂上、收起是窗口的，`ACTIVATE` 是 app 的（`EffectQueue::push_sheets`）；
-- `REQUEST_FRAME` 属于窗口，但不排进队列：Session 在窗口上记一个标志，一轮里请求多少次都只算一次。前端每次派发完用 `Session::take_frame_wanted(win)` 取走，winit 前端取到时 `request_redraw`，kelp-ffi 取到时给这个窗口合成一个 `REQUEST_FRAME`。
+- `REQUEST_FRAME` 属于窗口，但不排进队列：Session 在每个窗口上记一个标志，一轮里请求多少次都只算一次。一次调用可能弄脏别的窗口（重载配置、换主题会让所有窗口都要重画），所以由 Session 给出"哪些窗口要画"：前端每次派发完调 `Session::take_frames_wanted(&mut Vec<WindowId>)`，取走所有窗口的标志（列表复用，稳态不分配）。winit 前端对列出的窗口 `request_redraw`；kelp-ffi 给每个列出的窗口合成一个 `REQUEST_FRAME`，带它的 `win_ud`。
 
 Swift 调进 Rust 的其他入口：
 
