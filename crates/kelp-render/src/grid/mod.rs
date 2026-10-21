@@ -721,7 +721,7 @@ impl PaneView {
         let (fg_seg, rest) = rest.split_at_mut(n);
         let over_row = &mut rest[base..base + cols];
         let under_row = &mut under_seg[base..base + cols];
-        // block 光标只可能在这一行
+        // block 光标只可能在这一行。行判断只是提前剪枝：`covers` 自己也判断行，去掉它结果不变，只是每格多算一次
         let cursor_here = cursor.block() && cursor.cursor.point.row as usize == r;
         for (c, ((cell, bg_out), fg_out)) in row
             .cells

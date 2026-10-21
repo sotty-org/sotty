@@ -491,3 +491,118 @@ fn huge_color_glyph_is_uploaded() {
     // 每个像素 alpha 都是 255
     assert_eq!(f.coverage(e), 1100 * 40 * 255, "超宽彩色字形没有正确上传");
 }
+
+/// ASCII 快表：页被淘汰之后不能再交出旧位置（那块地方已经给了别的字）
+#[test]
+fn ascii_fast_path_drops_glyphs_after_eviction() {
+    let mut f = fixture(GlyphConfig {
+        mask_page: 128,
+        mask_pages: 1,
+        sync_budget: Duration::from_secs(5),
+        ..Default::default()
+    });
+    let key = |f: &Fixture, c| f.glyphs.key_char(c, Style::REGULAR, 1);
+    let (a, b, c) = (key(&f, 'a'), key(&f, 'b'), key(&f, 'c'));
+    let mut old = Vec::new();
+    // 第一次 get 画字，第二次走快表
+    f.frame(|g| {
+        for k in [a, c] {
+            g.get(k);
+            old.push(ready(g.get(k)));
+        }
+    });
+    let mut evicted = false;
+    for ch in (0x4E00u32..0x4E00 + 80).filter_map(char::from_u32) {
+        let frame = f.frame(|g| {
+            let k = g.key(&ch.to_string(), Style::REGULAR, 2);
+            g.get(k);
+        });
+        if frame.evicted {
+            evicted = true;
+            break;
+        }
+    }
+    assert!(evicted, "一页满了应当淘汰");
+    let mut again = Vec::new();
+    f.frame(|g| {
+        // 淘汰之后直接查
+        again.push(ready(g.get(a)));
+        // 'b' 进快表、快表换到新的一代之后再查：'c' 的旧条目不能因此又变得可信
+        g.get(b);
+        g.get(b);
+        again.push(ready(g.get(c)));
+    });
+    for (old, again) in old.iter().zip(&again) {
+        assert_ne!(again.placement.generation, old.placement.generation);
+        assert!(f.coverage(*again) > 500);
+    }
+}
+
+/// 只有一页的图集：先画 'a' 并让它进快表，再一帧一个汉字把这一页正好填满（不淘汰）。
+/// 返回 'a' 的键和位置，以及下一个放不下的字的键
+fn page_full_after_ascii() -> (Fixture, GlyphKey, AtlasGlyph, GlyphKey) {
+    let cfg = || GlyphConfig {
+        mask_page: 128,
+        mask_pages: 1,
+        sync_budget: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let cjk = || (0x4E00u32..0x4E00 + 80).filter_map(char::from_u32);
+    let setup = |f: &mut Fixture| {
+        let a = f.glyphs.key_char('a', Style::REGULAR, 1);
+        let mut placed = None;
+        // 第一次 get 画字，第二次才进快表
+        f.frame(|g| {
+            g.get(a);
+            placed = Some(ready(g.get(a)));
+        });
+        (a, placed.unwrap())
+    };
+    // 先数出 'a' 之后这一页还放得下几个汉字（同一台机器、同一字体，结果确定）
+    let mut probe = fixture(cfg());
+    setup(&mut probe);
+    let fits = cjk()
+        .position(|c| {
+            probe
+                .frame(|g| {
+                    let k = g.key(&c.to_string(), Style::REGULAR, 2);
+                    g.get(k);
+                })
+                .evicted
+        })
+        .expect("一页满了应当淘汰");
+    let mut f = fixture(cfg());
+    let (a, placed) = setup(&mut f);
+    for c in cjk().take(fits) {
+        let frame = f.frame(|g| {
+            let k = g.key(&c.to_string(), Style::REGULAR, 2);
+            g.get(k);
+        });
+        assert!(!frame.evicted);
+    }
+    let next = cjk().nth(fits).unwrap().to_string();
+    let next = f.glyphs.key(&next, Style::REGULAR, 2);
+    (f, a, placed, next)
+}
+
+/// 快表命中只记下页位，不立即 touch：同一帧里后面的字要淘汰页时，命中过的页也不能被选中
+#[test]
+fn ascii_fast_path_hits_still_protect_their_page() {
+    let (mut f, a, placed, next) = page_full_after_ascii();
+    let frame = f.frame(|g| {
+        assert_eq!(ready(g.get(a)), placed);
+        assert_eq!(g.get(next), Lookup::Pending, "放不下的字应当等下一帧");
+    });
+    assert!(!frame.evicted, "本帧命中过的页被淘汰了");
+}
+
+/// 反过来：上一帧命中过、这一帧没用到的页，这一帧可以淘汰（命中记在命中的那一帧，不拖到下一次分配）
+#[test]
+fn ascii_fast_path_hits_count_for_their_own_frame() {
+    let (mut f, a, placed, next) = page_full_after_ascii();
+    f.frame(|g| assert_eq!(ready(g.get(a)), placed));
+    let mut got = None;
+    let frame = f.frame(|g| got = Some(g.get(next)));
+    assert!(frame.evicted, "这一页这一帧没人用，应当淘汰");
+    ready(got.unwrap());
+}

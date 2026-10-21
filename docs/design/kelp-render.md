@@ -303,7 +303,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 - 上传：对每个脏行，只有本行在这一段"原来有内容或现在有内容"时才上传这一段。打字时通常只传 bg + fg：200 列约 8 KB/行（原型 12.8 KB）。
 - 上传走渲染器的 `wgpu::util::StagingBelt`（每块 256 KiB，一次拷贝更大时按需分配更大的块），拷贝录进本帧的 encoder，submit 时挂上回收，GPU 用完回到池里复用。原来的 `queue.write_buffer` 每次调用都新建暂存缓冲，整屏 1.9 MB 要拷进全新的内存页，【实测】占整屏构建加上传的约三成。池只增不减：块用完回到池里，不释放。【推断】稳态只留下峰值时同时在飞的那几块，5K 整屏重建时大约 2 块各约 1 MB，不会无界增长。
 - 坐标和尺寸都是整数像素（origin、cell 尺寸、字形偏移都已取整），所以用 16 位整数存，画面和 f32 时逐像素一致；x 上限 32767 物理像素。
-- 还有一个小的**动态段**（容量 1024），放 IME 预编辑之外的浮层，例如以后的搜索高亮。第一版可以不启用。
+- 网格四段之后是 4 个**浮层槽**（`OVERLAY`）：非 block 光标、失焦时的空心框（4 条边）、IME 预编辑的插入点。原计划的动态段（容量 1024，放搜索高亮这类浮层）没有实现，以后做搜索高亮时再加。
 
 ### 5.2 行槽环形映射（滚动优化，P1）
 
@@ -414,7 +414,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 - 颜色不解析，渲染端用快照里的 `Palette` 解析（§5.3）。光标颜色只在 `Palette` 里。
 - `sync_held` 时内核什么都不写，渲染端跳过整帧。
 - 宽度由内核决定（WIDE / WIDE_SPACER），渲染端不重新计算宽度。
-- DECDWL / DECDHL 第一版不画；kitty graphics 和内嵌块以后作为单独的图层，不进 `Cell`。
+- DECDWL / DECDHL 第一版不画。kitty graphics 不进 `Cell`，走快照里的 `images`，单独成层（§5.9）；内嵌块以后也这样做。
 
 ### 6.4 alacritty 后端怎么映射
 
@@ -802,7 +802,7 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release --features alacritty
 | CoreText 冷字形成本 | 每字 35–40 µs，是 swash 的 2–4 倍 | 异步 worker + 同步预算；验收目标已调整 |
 | macOS 拖动改尺寸抖动 | §7.2 | 已改（contentsGravity topLeft、改尺寸后 300 ms 内同步上屏），效果等用户按 §8.2 C 手动确认 |
 | 连字 | 和"一格一字形"冲突 | 第一版不做；以后做行级 run shaping 加 run 级缓存 |
-| kitty graphics 和内嵌块 | AI native 内容 | 以后单独做图层和 pipeline，与网格共享 damage |
+| 内嵌块 | AI native 内容 | kitty graphics 已经单独成层（§5.9），每帧按快照重算；内嵌块以后照这个做，要不要和网格共享 damage 到时再定 |
 | 输入延迟 | 按键到上屏 | 对比基准已经装好：Ghostty 在 `/Applications/Ghostty.app`（brew），Alacritty 在 `~/.cargo/bin/alacritty`（源码编译，brew 包被禁用）。第一版做完后用同一方法测三者 |
 | 渲染线程 | 第一版在主线程渲染 | 实测主线程被阻塞再考虑独立渲染线程（Ghostty 是独立线程） |
 | 内核锁争用 | 主线程渲染时，PTY 线程解析大段输出会一直持有内核锁，`RedrawRequested` 里的 `snapshot_into` 会被卡住 | 内核按块解析，每块最多 64 KB（kelp-term io.rs 的 `MAX_LOCKED_READ`），块与块之间放一次锁。渲染端的测量见下 |

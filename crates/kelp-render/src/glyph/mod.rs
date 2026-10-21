@@ -164,6 +164,12 @@ pub struct Glyphs<B: FontBackend> {
     texts: Interner,
     /// ASCII × 4 种样式的快速路径（span 恒为 1）
     ascii: Vec<Option<Slot>>,
+    /// `ascii` 里 `get` 确认过有效的字形和它的页位（`touch_pages` 的格式），
+    /// 只在 `fast_epoch == atlas_epoch`（之后没有淘汰过页）时可信
+    fast: Vec<Option<(AtlasGlyph, u16)>>,
+    fast_epoch: u64,
+    /// 快速路径命中的页先记在这里，分配图集之前（`upload`）和下一帧开始时再真正 touch
+    touched: u16,
     map: FxMap<GlyphKey, Slot>,
     ui: FxMap<UiGlyphKey, Slot>,
     mask_alloc: PageAllocator,
@@ -213,6 +219,9 @@ impl<B: FontBackend> Glyphs<B> {
                 texts: Vec::new(),
             },
             ascii: vec![None; 4 * 128],
+            fast: vec![None; 4 * 128],
+            fast_epoch: 0,
+            touched: 0,
             map: FxMap::default(),
             ui: FxMap::default(),
             uploads: Uploads::default(),
@@ -299,7 +308,7 @@ impl<B: FontBackend> Glyphs<B> {
 
     fn remove_slot(&mut self, key: GlyphKey) {
         match Self::ascii_index(key) {
-            Some(i) => self.ascii[i] = None,
+            Some(i) => (self.ascii[i], self.fast[i]) = (None, None),
             None => {
                 self.map.remove(&key);
             }
@@ -308,7 +317,8 @@ impl<B: FontBackend> Glyphs<B> {
 
     fn set_slot(&mut self, key: GlyphKey, slot: Slot) {
         match Self::ascii_index(key) {
-            Some(i) => self.ascii[i] = Some(slot),
+            // 快表随槽一起作废。目前 Ready 的槽只在淘汰之后才会被改写（那时快表已经整体失效），这里是兜底
+            Some(i) => (self.ascii[i], self.fast[i]) = (Some(slot), None),
             None => {
                 self.map.insert(key, slot);
             }
@@ -318,6 +328,7 @@ impl<B: FontBackend> Glyphs<B> {
     /// 每帧构建实例之前调用：排空 worker 结果。返回本帧新画好的字形数，
     /// 大于 0 时调用方要重建之前画了占位的行。
     pub fn begin_frame(&mut self) -> usize {
+        self.flush_touched();
         self.frame += 1;
         self.current = GlyphFrame::default();
         self.workers.rearm();
@@ -365,7 +376,21 @@ impl<B: FontBackend> Glyphs<B> {
         }
     }
 
+    /// 整屏重建时每格都要查一次。ASCII 命中快表时只记下页位，不碰分配器
+    #[inline(always)]
     pub fn get(&mut self, key: GlyphKey) -> Lookup {
+        if let Some(i) = Self::ascii_index(key)
+            && self.fast_epoch == self.atlas_epoch
+            && let Some((g, bit)) = self.fast[i]
+        {
+            self.touched |= bit;
+            return Lookup::Ready(g);
+        }
+        self.get_slow(key)
+    }
+
+    #[inline(never)]
+    fn get_slow(&mut self, key: GlyphKey) -> Lookup {
         match self.slot(key) {
             Some(Slot::Ready(g)) => {
                 let alloc = if g.kind == GlyphKind::Color {
@@ -375,6 +400,19 @@ impl<B: FontBackend> Glyphs<B> {
                 };
                 if alloc.is_valid(g.placement) {
                     alloc.touch(g.placement.page, self.frame);
+                    if let Some(i) = Self::ascii_index(key) {
+                        if self.fast_epoch != self.atlas_epoch {
+                            self.fast.fill(None);
+                            self.fast_epoch = self.atlas_epoch;
+                        }
+                        let page = g.placement.page.min(7);
+                        let bit = if g.kind == GlyphKind::Color {
+                            1 << (8 + page)
+                        } else {
+                            1 << page
+                        };
+                        self.fast[i] = Some((g, bit));
+                    }
                     return Lookup::Ready(g);
                 }
             }
@@ -486,6 +524,8 @@ impl<B: FontBackend> Glyphs<B> {
         let Some(kind) = out.kind.filter(|_| !out.is_empty()) else {
             return Placed::Empty;
         };
+        // 分配可能淘汰本帧没 touch 过的页：快速路径命中过的页要先算上
+        self.flush_touched();
         let alloc = if kind == GlyphKind::Color {
             &mut self.color_alloc
         } else {
@@ -540,6 +580,11 @@ impl<B: FontBackend> Glyphs<B> {
                 self.color_alloc.touch(i, self.frame);
             }
         }
+    }
+
+    fn flush_touched(&mut self) {
+        let pages = std::mem::take(&mut self.touched);
+        self.touch_pages(pages);
     }
 
     pub fn evicted_this_frame(&self) -> bool {

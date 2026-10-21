@@ -5,6 +5,9 @@
 //!   render-bench cold --kind cjk|emoji|sym [--cols 200 --rows 50 --font-size 12 --offscreen 2800x1400]
 //!   render-bench startup
 //!   render-bench lock [--cols 200 --rows 50 --offscreen 2800x1400] [--mb 64]
+//!   render-bench fonts [--family Menlo] [--fallback 'PingFang SC,Foo'] [--font-size 12]
+//!
+//! `fonts`：字体初始化（`CoreTextFonts::new`）的耗时，进程里第一次和紧接着的第二次。
 //!
 //! `lock`：真实的 PTY 线程（kelp-term）+ kelp-vt 内核，子进程 `cat` 一个带颜色的大文件；主线程按
 //! 120 Hz 拿内核锁、取快照、离屏画一帧，记录拿锁的等待时间（§9 内核锁争用）。同一次运行里先跑一轮
@@ -32,6 +35,8 @@ struct Args {
     kind: String,
     secs: f32,
     mb: usize,
+    family: String,
+    fallback: Vec<String>,
 }
 
 fn args() -> Args {
@@ -45,6 +50,8 @@ fn args() -> Args {
         kind: "cjk".into(),
         secs: 4.0,
         mb: 64,
+        family: "Menlo".into(),
+        fallback: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     a.cmd = it.next().unwrap_or_else(|| "steady".into());
@@ -58,6 +65,9 @@ fn args() -> Args {
             "--mode" => a.mode = v(),
             "--kind" => a.kind = v(),
             "--mb" => a.mb = v().parse().unwrap(),
+            "--family" => a.family = v(),
+            // 逗号分隔
+            "--fallback" => a.fallback = v().split(',').map(String::from).collect(),
             "--offscreen" => {
                 let s = v();
                 let (w, h) = s.split_once('x').expect("--offscreen WxH");
@@ -345,6 +355,31 @@ fn startup(a: &Args, t_main: Instant) {
     );
 }
 
+/// 字体初始化（`CoreTextFonts::new`）的耗时：进程里第一次（冷）和紧接着第二次（热）
+fn fonts(a: &Args) {
+    let cfg = FontConfig {
+        family: a.family.clone(),
+        size_pt: a.font_pt,
+        fallback: a.fallback.clone(),
+        language: Some("zh-Hans".into()),
+        ..Default::default()
+    };
+    let t = Instant::now();
+    let fonts = kelp_render::PlatformFonts::new(&cfg, 2.0).unwrap();
+    let cold = t.elapsed();
+    let t = Instant::now();
+    kelp_render::PlatformFonts::new(&cfg, 2.0).unwrap();
+    let warm = t.elapsed();
+    println!(
+        "JSON {{\"cmd\":\"fonts\",\"family\":{:?},\"fallback\":{:?},\"missing\":{:?},\"cold_ms\":{:.2},\"warm_ms\":{:.2}}}",
+        a.family,
+        a.fallback,
+        fonts.missing(),
+        ms(cold),
+        ms(warm)
+    );
+}
+
 fn main() {
     let t_main = Instant::now();
     let a = args();
@@ -353,6 +388,7 @@ fn main() {
         "cold" => cold(&a),
         "startup" => startup(&a, t_main),
         "lock" => lock(&a),
+        "fonts" => fonts(&a),
         other => panic!("未知命令 {other}"),
     }
 }
