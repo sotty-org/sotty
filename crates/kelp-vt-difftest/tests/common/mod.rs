@@ -396,6 +396,14 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         &[(12, 6)],
         b"x",
     ),
+    // 133;A 写在一行原有的输出上（光标挪回那一行的第 0 列）：提示符后面残留的输出文字不算"压着输出"，
+    // 照清（差异清单 prompt-redraw-keeps-output 只查提示符之前和输入之后）。
+    (
+        "prompt_redraw_over_stale_output",
+        b"abcdefghij\r\n\x1b[A\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07",
+        &[(12, 6)],
+        b"x",
+    ),
     // 光标在命令输出里：不清。
     (
         "prompt_redraw_in_output",

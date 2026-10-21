@@ -312,13 +312,13 @@ found_by = "viewport.rs block_selection_cleared_when_cols_change；reflow.rs ran
 
 [[divergence]]
 id = "prompt-redraw-keeps-output"
-sequence = "OSC 133 的标记只丢一半（133;D 之后只发 B 没发 A，或提示符那一行被 DL 删掉、重写时没带 A），光标在输入区里，redraw=1 下 resize"
-ghostty = "clearPromptForRedraw 从往上找到的提示符开头清到最后一行，不看行里是什么（Screen.zig:2287-2345）。找到的是上一条命令的提示符，中间那条命令的输出一起清掉"
+sequence = "OSC 133 的标记只丢一半，光标在输入区里，resize：133;D 之后只发 B 没发 A；提示符那一行被 DL 删掉、重写时没带 A；133;C 没换行、输出接在命令后面，之后只发 B；输出末尾没换行就发 B（redraw=last）或 133;P"
+ghostty = "clearPromptForRedraw 从往上找到的提示符开头清到最后一行（redraw=last 时只清光标那一行），不看行里是什么（Screen.zig:2287-2345），那条命令的输出一起清掉"
 alacritty = "未比较"
 kelp = "own"
-reason = "提示符开头那一行下面有带 output 语义文字的行时不清：丢输出比旧提示符没重画干净严重。开头那一行本身不查（redraw=last 只清光标那一行，所以总是照清），标记丢一半时输出在它下面；查的话随机差分里不一致的例子多一倍多。随机差分 resize 之后用 Terminal::prompt_redraw_keeps_output 识别出这种情形，停掉那一例"
+reason = "要清的行里压着输出时不清：丢输出比旧提示符没重画干净严重。算压着输出的有三种：开头那一行下面的行里有 output 语义的文字；开头那一行里，第一个提示符或输入格之前有输出文字；开头那一行里，输入文字之后有输出文字。开头那一行的其余位置不查：133;A 可能写在原有的输出上，残留的文字照清（用例 prompt_redraw_over_stale_output），整行都查的话随机差分里不一致的例子多一倍多。随机差分 resize 之后用 Terminal::prompt_redraw_keeps_output 识别出这种情形，停掉那一例"
 status = "decided"
-found_by = "ac7 第 35 轮复查（探针 b_without_a、dl_redraw）；kelp.rs prompt_redraw_keeps_output_when_marks_half_lost"
+found_by = "ac7 第 35、36 轮复查（探针 b_without_a、dl_redraw、output_on_prompt_row_b_only、last_output_on_cursor_row、p_on_output_row）；kelp.rs prompt_redraw_keeps_output_when_marks_half_lost"
 
 [[divergence]]
 id = "prompt-redraw-default-on"

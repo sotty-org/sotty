@@ -168,20 +168,38 @@ impl State {
         }
     }
 
-    /// 提示符开头那一行下面，有带命令输出文字的行。标记只丢了一半时会这样：133;D 之后只发了 B、没发 A，
-    /// 或者提示符那一行被 DL 删掉了，往上找到的是上一条命令的提示符，中间夹着那条命令的输出。这时不清：
-    /// libghostty 照清，会把输出清掉，这里有意不同（差异清单 prompt-redraw-keeps-output），丢输出比提示符
-    /// 没重画干净严重。开头那一行本身不查（`Last` 时要清的只有这一行，所以 `Last` 总是照清）：标记丢一半时
-    /// 输出在它下面，不在它上面（133;A 先 fresh-line）；查的话随机差分里和 libghostty 不一致的例子多一倍多。
+    /// 要清的行里压着命令输出。标记只丢了一半时会这样，往上找到的提示符开头不是这次的，从那里清会把
+    /// 输出清掉。这时不清：libghostty 照清，这里有意不同（差异清单 prompt-redraw-keeps-output），丢输出比
+    /// 提示符没重画干净严重。算压着输出的有：
+    /// - 开头那一行下面的行里有输出文字：133;D 之后只发了 B、没发 A，或者提示符那一行被 DL 删掉了，中间
+    ///   夹着上一条命令的输出；
+    /// - 开头那一行里，第一个提示符或输入格之前有输出文字：输出末尾没换行就发了 B（`Last` 时光标那一行）
+    ///   或 133;P（P 不先 fresh-line）；
+    /// - 开头那一行里，输入文字之后有输出文字：133;C 没换行，命令的输出接在同一行上，之后只发了 B。
+    ///
+    /// 开头那一行的其余位置不查：133;A 写在第 0 列，后面可能残留着屏幕上原来的输出文字，查的话随机差分里
+    /// 和 libghostty 不一致的例子多一倍多。
     fn prompt_rows_hold_output(&self, rows: Range<usize>) -> bool {
         let pages = &self.primary.pages;
-        (rows.start + 1..rows.end).any(|i| {
-            pages.row(i).is_some_and(|(page, r)| {
-                page.cells(r)
-                    .iter()
-                    .any(|c| c.has_text() && c.semantic() == Semantic::Output)
+        let first = pages.row(rows.start).is_some_and(|(page, r)| {
+            let (mut prompt, mut input) = (false, false);
+            page.cells(r).iter().filter(|c| c.has_text()).any(|c| {
+                match c.semantic() {
+                    Semantic::Output => return !prompt || input,
+                    Semantic::Prompt => prompt = true,
+                    Semantic::Input => (prompt, input) = (true, true),
+                }
+                false
             })
-        })
+        });
+        first
+            || (rows.start + 1..rows.end).any(|i| {
+                pages.row(i).is_some_and(|(page, r)| {
+                    page.cells(r)
+                        .iter()
+                        .any(|c| c.has_text() && c.semantic() == Semantic::Output)
+                })
+            })
     }
 
     /// 滚动视口，规则照 libghostty 的 `PageList.scroll`（PL:3296-3505）：只有进入或停在 `Pin` 时才挪
