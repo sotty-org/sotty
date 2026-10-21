@@ -24,7 +24,7 @@ xcrun swiftc -O -target arm64-apple-macos26.0 -o target/glass-bench main.swift
 ./target/glass-bench --check
 
 power_src=$(pmset -g batt | head -1 | sed -E "s/.*'(.*)'.*/\1/")
-echo "电源: $power_src；结果写到 $OUT"
+echo "电源: ${power_src}；结果写到 $OUT"
 if [ "$POWER" = 1 ]; then
   sudo -v
   # sudo 的凭据默认 5 分钟过期，整轮要跑很久：后台每分钟续一次，脚本退出时停掉
