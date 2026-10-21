@@ -126,8 +126,6 @@ pub struct DialogSpec {
     pub cancel_label: String,
     /// 有输入框时的预填文字（全选）。
     pub text: Option<String>,
-    /// 显示之前先把 app 带到前面：只有系统发起的退出需要，那时 app 可能在后台。
-    pub activate: bool,
 }
 
 /// 只是告知的提示的种类，同一种合并（见模块文档）。
@@ -162,7 +160,8 @@ pub enum Effect {
     Show { id: u64, sheet: SheetSpec },
     /// 收起正在显示的这个确认框。它的结果照常回报（当作取消），id 已经过期，不会执行。
     Dismiss(u64),
-    /// 把 app 带到前面：系统发起的退出并进了已经显示的退出确认。
+    /// 把 app 带到前面：系统发起的退出（Dock 的 Quit、注销）请求确认时，app 可能在后台。
+    /// 不管它是马上显示、排在别的 sheet 后面，还是并进了已有的退出确认，都马上发。
     Activate,
 }
 
@@ -190,19 +189,20 @@ impl Sheets {
     /// 请求确认。
     pub fn confirm(&mut self, pending: Pending, spec: DialogSpec) -> Requested {
         let mut out = Requested::default();
+        let system_quit = matches!(
+            pending,
+            Pending::Quit {
+                reply_terminate: true
+            }
+        );
+        if system_quit {
+            out.effects.push(Effect::Activate);
+        }
         if let Some((_, current)) = &mut self.dialog
             && current.same_as(&pending)
         {
-            if let (
-                Pending::Quit { reply_terminate },
-                Pending::Quit {
-                    reply_terminate: true,
-                },
-            ) = (current, &pending)
-                && !*reply_terminate
-            {
-                *reply_terminate = true;
-                out.effects.push(Effect::Activate);
+            if let Pending::Quit { reply_terminate } = current {
+                *reply_terminate |= system_quit;
             }
             return out;
         }
@@ -260,7 +260,16 @@ impl Sheets {
 
     /// `tab` 关掉了：只针对它的确认就没有意义了，交回来按取消处理，已经显示的收起。
     pub fn tab_closed(&mut self, tab: TabId) -> (Option<Pending>, Vec<Effect>) {
-        let Some((id, pending)) = self.dialog.take_if(|(_, p)| p.tab() == Some(tab)) else {
+        self.withdraw(|p| p.tab() == Some(tab))
+    }
+
+    /// 当前的确认符合 `drop` 时撤掉它（比如切走 tab 时撤掉粘贴），交回来按取消处理，已经显示
+    /// 的收起。
+    pub fn withdraw(
+        &mut self,
+        drop: impl FnOnce(&Pending) -> bool,
+    ) -> (Option<Pending>, Vec<Effect>) {
+        let Some((id, pending)) = self.dialog.take_if(|(_, p)| drop(p)) else {
             return (None, Vec::new());
         };
         let effects = if self.showing == Some(id) {
@@ -304,7 +313,6 @@ mod tests {
             confirm_label: "OK".to_owned(),
             cancel_label: "Cancel".to_owned(),
             text: None,
-            activate: false,
         }
     }
 
@@ -454,10 +462,7 @@ mod tests {
             Pending::Quit {
                 reply_terminate: true,
             },
-            DialogSpec {
-                activate: true,
-                ..spec("quit")
-            },
+            spec("quit"),
         );
         assert!(r.replaced.is_none());
         assert_eq!(r.effects, [Effect::Activate]);
@@ -499,6 +504,30 @@ mod tests {
                 Answer::Cancel
             ))
         ));
+    }
+
+    #[test]
+    fn a_system_quit_brings_the_app_forward_even_while_queued() {
+        let mut sheets = Sheets::default();
+        let note = shown(&sheets.notice(notice(NoticeKind::Config, "bad key")))[0];
+        let r = sheets.confirm(
+            Pending::Quit {
+                reply_terminate: true,
+            },
+            spec("quit"),
+        );
+        // 提示挂着，确认排在后面；app 要先到前面，用户才看得见提示、关掉它。
+        assert_eq!(r.effects, [Effect::Activate]);
+        assert_eq!(shown(&sheets.ended(note)).len(), 1);
+        // ⌘Q 不带。
+        let mut sheets = Sheets::default();
+        let r = sheets.confirm(
+            Pending::Quit {
+                reply_terminate: false,
+            },
+            spec("quit"),
+        );
+        assert!(!r.effects.contains(&Effect::Activate));
     }
 
     #[test]
@@ -570,6 +599,29 @@ mod tests {
         assert_eq!(effects, [Effect::Dismiss(id)]);
         assert!(!sheets.asking());
         assert!(sheets.resolve(id, Answer::Confirm).0.is_none());
+    }
+
+    #[test]
+    fn withdrawing_leaves_a_confirm_that_does_not_match() {
+        let (a, _) = two_tabs();
+        let mut sheets = Sheets::default();
+        sheets.confirm(Pending::CloseTab(a), spec("close"));
+        let is_paste = |p: &Pending| matches!(p, Pending::Paste { .. });
+        assert!(sheets.withdraw(is_paste).0.is_none());
+        assert!(sheets.asking());
+        // 排队的（还没显示）撤掉时不用收起，也不会再显示。
+        let mut sheets = Sheets::default();
+        let note = shown(&sheets.notice(notice(NoticeKind::GpuLost, "gpu")))[0];
+        sheets.confirm(
+            Pending::Paste {
+                tab: a,
+                text: String::new(),
+            },
+            spec("paste"),
+        );
+        let (dropped, effects) = sheets.withdraw(is_paste);
+        assert!(dropped.is_some() && effects.is_empty());
+        assert!(sheets.ended(note).is_empty());
     }
 
     #[test]

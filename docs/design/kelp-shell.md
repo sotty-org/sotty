@@ -281,8 +281,8 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
 **规则：持有内核锁时不能进嵌套的 run loop**（复查意见）。`runModal`、`NSAlert.runModal`、同步的 `beginSheet` 等待之类会在当前调用里转一个新的 run loop，期间 winit 照常分发事件，我们的回调（按键、重画、PTY 唤醒）会在同一个主线程上、同一个调用栈里再去拿内核锁。内核锁是 `FairMutex`，不可重入，主线程等的是自己已经拿着的锁，就自锁了；跟 PTY 线程无关，单线程就能死锁。所以：
 
 - 拿着 `core.lock()` 的作用域里只做内核操作，不调任何可能弹窗、等用户的平台函数；
-- 要用户确认的事（比如 kelp-aa 的粘贴确认 `confirm_sheet`），用不阻塞的 sheet 加完成回调，回调里再重新拿锁；
-- 配置问题的提示（`show_notice`）也是不阻塞的，调用时不持锁。
+- 要用户确认的事（关 tab、退出、打开链接、粘贴、改名）都用不阻塞的 sheet 加完成回调。回调只往主线程队列投递结果，回到 `main_message` 以后再执行、再拿锁。一个窗口一次只挂一个 sheet，排队、替换和合并由 appcore 的 `dialog` 管（macos-shell.md §3.3）；
+- 只是告知的提示（配置问题、缺字体、GPU 丢失等）也是不阻塞的 sheet，同一种还在排队时只留最新的。
 
 ## 7. 测试和手动验证
 
