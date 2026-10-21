@@ -157,6 +157,49 @@ fn resize_and_compare(input: &str, sizes: &[(u16, u16)]) {
     }
 }
 
+/// REP 超过一屏的格子数（差异清单 rep-cap）：kelp 少推几行进 scrollback，但屏幕、光标、pending wrap
+/// 和 scrollback 最后几行都要和 libghostty 一样。之后再写一个宽字符和一个窄字符，pending wrap 不对
+/// 的话会盖掉最后一列。
+#[test]
+fn rep_over_the_cap_matches_ghostty() {
+    let mut failures = String::new();
+    for (cols, rows) in [(2u16, 1u16), (3, 2), (5, 3), (7, 2)] {
+        for c in ['m', '中'] {
+            for awm in ["", "\x1b[?7l"] {
+                let cap = cols as usize * rows as usize;
+                let per_row = cols as usize / if c == 'm' { 1 } else { 2 };
+                for n in cap.saturating_sub(1)..=cap + 2 * per_row + 1 {
+                    let s = format!("{awm}{c}\x1b[{n}b👨x");
+                    let mut k = Kelp::new(cols, rows, 1 << 20);
+                    let mut g = Ghostty::new(cols, rows, Scrollback::Lines(10_000));
+                    k.feed(s.as_bytes());
+                    g.feed(s.as_bytes());
+                    let opts = Compare {
+                        history: false,
+                        ..Compare::default()
+                    };
+                    let mut d: Vec<String> = diff(&mut k, &mut g, opts)
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect();
+                    let (kh, gh) = (k.history_lines(), g.history_lines());
+                    let tail = kh.len().min(gh.len()).min(rows as usize + 2);
+                    let (kt, gt) = (&kh[kh.len() - tail..], &gh[gh.len() - tail..]);
+                    d.extend(
+                        diff_lines_of(&k, kt, &g, gt, opts)
+                            .iter()
+                            .map(|x| format!("scrollback 末尾 {x}")),
+                    );
+                    if let Some(x) = d.first() {
+                        failures.push_str(&format!("== {cols}x{rows} {s:?}\n  {x}\n"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "kelp ≠ ghostty：\n{failures}");
+}
+
 /// DCH 在第 0 行、上一行是 scrollback 的最后一行时，那一行可能在上一页里（换页时活动区整个
 /// 搬进新页）。前面垫的行数扫过一次换页，每次都和 libghostty 比。
 #[test]

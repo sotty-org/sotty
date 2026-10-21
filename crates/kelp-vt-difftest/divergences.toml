@@ -146,7 +146,7 @@ sequence = 'a\e[65535b'
 ghostty = "重复 65535 次（批量写入，不设上限）"
 alacritty = ""
 kelp = "own"
-reason = "一次最多重复一屏的格子数（cols × rows）：屏幕内容完全一样，只是少往 scrollback 推几千行相同的行；不设上限时一段 64 KiB 的输入能占锁 2.4 s。M1 审查 8"
+reason = "超过一屏的格子数（cols × rows）时，多出来的部分按一行能放几个这个字符取余：屏幕、光标、pending wrap 和 scrollback 最后几行都和 libghostty 一样，只是少往 scrollback 推几千行相同的行；不设上限时一段 64 KiB 的输入能占锁 2.4 s。M1 审查 8。原来直接截到一屏的格子数，截掉的次数不是整行的倍数时光标和最后一行会错（2x1 屏 m\\e[3b 之后写宽字符，scrollback 里多出一个 spacer head；复查员探针 review30 su_1row），kelp.rs rep_over_the_cap_matches_ghostty 覆盖"
 status = "decided"
 found_by = "M1 审查"
 
@@ -287,16 +287,6 @@ ghostty = "RI 在滚动区顶行时调 scrollDown，scrollDown 保存再恢复�
 alacritty = "未比较"
 kelp = "own"
 reason = "老问题，只登记，没修：kelp 在顶行 RI 时也清掉 pending wrap（实测 3x3：kelp false，libghostty true；不在顶行的 \\r\\nabc\\eM 两边都是 false）。之后改成跟 ghostty"
-status = "open"
-found_by = "复查员探针；kelp-vt-difftest 上复现"
-
-[[divergence]]
-id = "rep-two-cols-pending-wrap"
-sequence = '2x1 屏幕：空格后 \e[3b'
-ghostty = "REP 按 printSlice 逐个写（Terminal.zig:542-564），第 4 个空格写在最后一列，pending wrap 为 true"
-alacritty = "未比较"
-kelp = "own"
-reason = "老问题，只登记，没修：kelp 写完后光标在第 1 列，pending wrap 为 false（实测）。屏幕文本和 scrollback 行数两边一样。原因还没查"
 status = "open"
 found_by = "复查员探针；kelp-vt-difftest 上复现"
 
