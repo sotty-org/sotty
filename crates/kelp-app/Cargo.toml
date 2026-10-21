@@ -17,7 +17,6 @@ kelp-platform = { path = "../kelp-platform" }
 kelp-render = { path = "../kelp-render" }
 kelp-settings-ui = { path = "../kelp-settings-ui" }
 kelp-vt = { path = "../kelp-vt" }
-serde_json = "1.0.154"
 log = "0.4.34"
 winit = "0.30.13"
 
@@ -26,9 +25,6 @@ winit = "0.30.13"
 objc2 = { version = "0.6.5", optional = true }
 objc2-app-kit = { version = "0.3.2", optional = true }
 objc2-foundation = { version = "0.3.2", optional = true }
-
-[dev-dependencies]
-tempfile = "3.23.0"
 
 [features]
 # 量按键从 keyDown 到交给 PTY 的耗时（src/keylat.rs），不进产品构建。打开它（包括

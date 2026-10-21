@@ -36,6 +36,7 @@ use kelp_appcore::context_menu;
 #[cfg(target_os = "macos")]
 use kelp_appcore::pane::SharedCore;
 use kelp_appcore::session::{MainMsg, Session};
+use kelp_appcore::settings;
 
 /// [`kelp_appcore::main_queue::MainQueue`] 的 winit 实现：叫醒事件循环，`user_event` 里取走消息。EventLoopProxy 不是
 /// Sync，放在锁里。
@@ -379,28 +380,26 @@ impl App {
         }
     }
 
-    /// Settings…（⌘,）：打开设置窗口（kelp-settings-ui，SwiftUI）。Import 页的状态和逻辑在
-    /// [`crate::settings::ImportPage`]，由窗口的回调持有，每次打开都重新探测。只有 "Open settings file"
-    /// 经 [`MainMsg::SettingsEvent`] 回到 Session 的 `settings_event`。不是 macOS 时直接打开配置文件。
+    /// Settings…（⌘,）：打开设置窗口（kelp-settings-ui，SwiftUI）。窗口的状态和逻辑在
+    /// [`settings::SettingsWindow`]，由窗口的回调持有，每次打开都重新读配置、重新探测导入来源。
+    /// 只有 "Open Settings File" 经 [`MainMsg::SettingsEvent`] 回到 Session 的 `settings_event`。
+    /// 改了设置写进配置文件，由热重载应用。不是 macOS 时直接打开配置文件。
     /// 属于前端：派发 [`AppEffect::OpenSettingsWindow`] 时调。
     fn open_settings_window(&mut self) {
         let main_tx = self.session.main_tx();
-        let config_dir =
-            config::default_path().and_then(|p| p.parent().map(std::path::Path::to_owned));
-        let mut page = crate::settings::ImportPage::new(kelp_import::Env::current(), config_dir);
-        let opened = kelp_settings_ui::open(&page.view().to_string(), move |event| {
-            match page.handle(event, std::time::SystemTime::now()) {
-                crate::settings::Effect::Update => {
-                    kelp_settings_ui::update(&page.view().to_string())
-                }
-                crate::settings::Effect::OpenSettingsFile => {
-                    main_tx.send(MainMsg::SettingsEvent(event.to_owned()));
-                }
-                crate::settings::Effect::Ignore => warn!(
-                    "unknown settings window event: {}",
-                    kelp_appcore::sanitize::clean(event, 200)
-                ),
+        let mut window =
+            settings::SettingsWindow::new(kelp_import::Env::current(), config::default_path());
+        let opened = kelp_settings_ui::open(&window.view().to_string(), move |event| match window
+            .handle(event, std::time::SystemTime::now())
+        {
+            settings::Effect::Update => kelp_settings_ui::update(&window.view().to_string()),
+            settings::Effect::OpenSettingsFile => {
+                main_tx.send(MainMsg::SettingsEvent(event.to_owned()));
             }
+            settings::Effect::Ignore => warn!(
+                "unknown settings window event: {}",
+                kelp_appcore::sanitize::clean(event, 200)
+            ),
         });
         if !opened {
             self.session.open_settings_file();

@@ -9,6 +9,7 @@ license.workspace = true
 # Tools 里的 swiftc 把 swift/ 编成静态库；不是 macOS 时什么都不编，`open` 什么都不做。只有
 # kelp-app 依赖它，`kelp` 命令不链接 Swift。
 [dependencies]
+log = "0.4.34"
 
 # AppKit 要在主线程上用，标准测试框架在工作线程上跑测试，所以自己写 main。
 [[test]]

@@ -4,7 +4,7 @@
 //! Rust 里，结果编成一份 JSON（[`ImportPage::view`]）交给界面；界面上的操作编成 JSON 事件发回来
 //! （[`ImportPage::handle`]）。给用户看的文案都在这里写好，界面不拼字符串。
 //!
-//! 不依赖 winit 和 App：读写文件都经 kelp-import 的 `session`，测试用临时目录。读写都在主线程上
+//! 不依赖窗口：读写文件都经 kelp-import 的 `session`，测试用临时目录。读写都在主线程上
 //! 做，文件只有几 KB。
 
 use std::path::{Path, PathBuf};
@@ -15,16 +15,7 @@ use kelp_import::write::Placed;
 use kelp_import::{Env, Kind};
 use serde_json::{Value, json};
 
-/// 界面上的操作之后要做什么。
-#[derive(Debug, PartialEq, Eq)]
-pub enum Effect {
-    /// 页面变了，把 [`ImportPage::view`] 交给界面。
-    Update,
-    /// "Open settings file"：交给 App，和以前的 ⌘, 一样。
-    OpenSettingsFile,
-    /// 认不出的事件，什么也不做。
-    Ignore,
-}
+use super::Effect;
 
 /// 写入之后在页面底部显示的一行。
 #[derive(Debug, PartialEq, Eq)]
@@ -216,7 +207,7 @@ impl ImportPage {
             })
             .collect();
         sources.push(json!({
-            "name": "iTerm2 color preset",
+            "name": "iTerm2 Color Preset",
             "detail": match &self.chosen {
                 Some(path) => self.shown(path),
                 None => "Choose a .itermcolors file".to_owned(),
@@ -226,6 +217,17 @@ impl ImportPage {
             "choose": true,
         }));
         json!({
+            "labels": {
+                "title": "Import from Another Terminal",
+                "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+                "choose_file": "Choose File…",
+                "no_source": "No source selected.",
+                "read_from": "Read From",
+                "files": "Files to Write",
+                "reveal": "Show in Finder",
+                "open_settings_file": "Open Settings File",
+                "import": "Import",
+            },
             "sources": sources,
             "preview": self.preview.as_ref().map(|p| match p {
                 Ok(preview) => self.preview_view(preview),
@@ -242,7 +244,7 @@ impl ImportPage {
 
     fn files_line(&self, files: &[PathBuf]) -> String {
         match files {
-            [] => "Not found".to_owned(),
+            [] => "Not Found".to_owned(),
             [one] => self.shown(one),
             [first, rest @ ..] => {
                 let more = if rest.len() == 1 { "file" } else { "files" };
@@ -322,9 +324,9 @@ impl ImportPage {
         }
         json!({
             "sections": [
-                { "title": "Will be imported", "style": "imported", "rows": imported },
+                { "title": "Will Be Imported", "style": "imported", "rows": imported },
                 { "title": "Approximate", "style": "approximate", "rows": approximate },
-                { "title": "Not imported", "style": "skipped", "rows": skipped },
+                { "title": "Not Imported", "style": "skipped", "rows": skipped },
             ],
             "read_from": preview.read_from,
             "files": files,
@@ -345,7 +347,7 @@ fn source_name(kind: SourceKind) -> &'static str {
     match kind {
         SourceKind::Otty => "Otty",
         SourceKind::Ghostty => "Ghostty",
-        SourceKind::ItermColors => "iTerm2 color preset",
+        SourceKind::ItermColors => "iTerm2 Color Preset",
     }
 }
 
@@ -434,8 +436,8 @@ mod tests {
             .iter()
             .map(|s| s["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["Otty", "Ghostty", "iTerm2 color preset"]);
-        assert_eq!(sources[0]["detail"], "Not found");
+        assert_eq!(names, ["Otty", "Ghostty", "iTerm2 Color Preset"]);
+        assert_eq!(sources[0]["detail"], "Not Found");
         assert_eq!(sources[0]["enabled"], false);
         assert_eq!(sources[1]["detail"], "~/.config/ghostty/config");
         assert_eq!(sources[1]["selected"], true);
@@ -659,7 +661,7 @@ mod tests {
 
 /// 界面拿到的 JSON 的样子，存成 kelp-settings-ui 测试用的 fixture：那边把它交给 Swift，确认
 /// Swift 解码出来的和这里给的一致。改了 [`ImportPage::view`] 的字段时，用
-/// `KELP_UPDATE_FIXTURES=1 cargo test -p kelp-app settings` 重新生成。
+/// `KELP_UPDATE_FIXTURES=1 cargo test -p kelp-appcore settings` 重新生成。
 ///
 /// 每个可选字段都至少在一份里有值：Swift 编码时省略空的可选字段，那边比较前去掉了 null，只有
 /// 出现过值的字段，改了名才比得出来。

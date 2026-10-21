@@ -84,6 +84,17 @@ pub(crate) fn fill(
                 if at > 0 && line_end(&lines[at - 1]).is_empty() {
                     lines[at - 1].push_str(eol);
                 }
+                // 文件里只有注释（没有表头，也没有值）：那是文件开头的说明，值和它隔开一个空行。
+                if leaf.section.is_empty()
+                    && headers.is_empty()
+                    && at == lines.len()
+                    && at > 0
+                    && is_comment(&lines[at - 1])
+                    && lines.iter().all(|l| is_comment(l) || l.trim().is_empty())
+                {
+                    lines.insert(at, eol.to_owned());
+                    at += 1;
+                }
                 lines.insert(at, line + eol);
                 // 后面紧跟着下一节（或者它的注释）时隔开一个空行。
                 if (apart || boundary < end) && at == boundary && at + 1 < lines.len() {

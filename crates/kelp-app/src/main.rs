@@ -3,7 +3,6 @@ mod app;
 mod keylat;
 mod keymap;
 mod mouse_input;
-mod settings;
 #[cfg(target_os = "macos")]
 mod view_content;
 
