@@ -8,6 +8,7 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
+use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{ClassType, MainThreadMarker, sel};
 use objc2_app_kit::{
@@ -243,4 +244,31 @@ pub unsafe fn set_window_background(ns_view: NonNull<c_void>, rgb: [u8; 3]) {
     window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
         r, g, b, 1.0,
     )));
+}
+
+/// key window 是不是 `ns_view` 所在窗口以外的窗口（比如设置窗口）。`ns_view` 所在窗口上的
+/// sheet 不算；没有 key window（app 不在前台时点菜单栏）也不算。只比较指针，不访问 `ns_view`。
+pub fn key_window_is_elsewhere(ns_view: NonNull<c_void>) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(key) = NSApplication::sharedApplication(mtm).keyWindow() else {
+        return false;
+    };
+    let hosts_view = |window: &NSWindow| {
+        window
+            .contentView()
+            .is_some_and(|view| std::ptr::eq(Retained::as_ptr(&view).cast(), ns_view.as_ptr()))
+    };
+    !(hosts_view(&key) || key.sheetParent().is_some_and(|parent| hosts_view(&parent)))
+}
+
+/// 关掉 key window，和点它的关闭按钮一样（`performClose:`，窗口可以拒绝）。
+pub fn close_key_window() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if let Some(key) = NSApplication::sharedApplication(mtm).keyWindow() {
+        key.performClose(None);
+    }
 }

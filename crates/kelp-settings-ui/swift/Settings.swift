@@ -12,11 +12,17 @@ import SwiftUI
 public typealias KelpSettingsCallback = @convention(c) (UnsafePointer<CChar>) -> Void
 
 final class SettingsModel: ObservableObject {
-    @Published var exampleSetting: Bool
-    let title: String
-    private let callback: KelpSettingsCallback
+    @Published var exampleSetting = false
+    @Published var title = "Settings"
+    private var callback: KelpSettingsCallback
 
     init(json: String, callback: @escaping KelpSettingsCallback) {
+        self.callback = callback
+        update(json: json, callback: callback)
+    }
+
+    /// 每次 open 都用新的参数：窗口关了只是隐藏，再打开时设置可能已经变了。
+    func update(json: String, callback: @escaping KelpSettingsCallback) {
         let object = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
         title = object?["title"] as? String ?? "Settings"
         exampleSetting = object?["example_setting"] as? Bool ?? false
@@ -60,7 +66,10 @@ struct SettingsView: View {
 public func kelpSettingsOpen(_ json: UnsafePointer<CChar>, _ callback: KelpSettingsCallback, _ show: Bool) {
     let text = String(cString: json)
     MainActor.assumeIsolated {
-        if settingsWindow == nil {
+        if let model = settingsModel {
+            model.update(json: text, callback: callback)
+            settingsWindow?.title = model.title
+        } else {
             let model = SettingsModel(json: text, callback: callback)
             settingsModel = model
             let controller = NSHostingController(rootView: SettingsView(model: model))
@@ -77,7 +86,8 @@ public func kelpSettingsOpen(_ json: UnsafePointer<CChar>, _ callback: KelpSetti
     }
 }
 
-/// 测试用：排好窗口的内容，把内容的大小写进 `width`、`height`，再调 "Open settings file" 按钮
+#if KELP_TEST_HOOKS
+/// 测试用（只在非 release 构建里有）：排好窗口的内容，把内容的大小写进 `width`、`height`，再调 "Open settings file" 按钮
 /// 的方法。SwiftUI 的按钮是自己画的（不是 NSButton），窗口不显示时辅助功能树也是空的，进程内
 /// 按不到它，所以直接调按钮背后的方法；按钮本身留给手动验证。窗口要先用 kelp_settings_open
 /// 建好，否则返回 false。必须在主线程上调。
@@ -95,3 +105,4 @@ public func kelpSettingsTestOpenSettingsFile(
         return true
     }
 }
+#endif

@@ -976,6 +976,16 @@ impl App {
         w.window.set_ime_allowed(true);
     }
 
+    /// 终端窗口的 NSView。只用来比较指针（[`kelp_platform::key_window_is_elsewhere`]）。
+    #[cfg(target_os = "macos")]
+    fn ns_view(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+        let handle = self.window.as_ref()?.window.window_handle().ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::AppKit(handle) => Some(handle.ns_view),
+            _ => None,
+        }
+    }
+
     fn active_pane(&self) -> Option<&Pane> {
         self.tabs.active().and_then(|id| self.panes.get(&id))
     }
@@ -2837,12 +2847,16 @@ impl ApplicationHandler<UserEvent> for App {
         {
             let proxy = self.proxy.clone();
             let state = self.menu_state.clone();
+            let view = self.ns_view();
             self.menu_bar = kelp_platform::MenuBar::install(
                 &commands::menu_bar(),
                 move |id, repeat| {
                     let _ = proxy.send_event(UserEvent::Command(id, repeat));
                 },
-                move |id| commands::menu_item_enabled(id, &*state),
+                move |id| {
+                    let elsewhere = view.is_some_and(kelp_platform::key_window_is_elsewhere);
+                    commands::menu_item_enabled(id, &*state, elsewhere)
+                },
             );
             self.sync_menu_state();
         }
@@ -2898,6 +2912,24 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             UserEvent::Command(id, repeat) => {
+                // 设置窗口这类别的窗口在前面时，作用在终端上的命令不执行，⌘W 关的是它。
+                #[cfg(target_os = "macos")]
+                if let Some(action) = commands::action(id)
+                    && self
+                        .ns_view()
+                        .is_some_and(kelp_platform::key_window_is_elsewhere)
+                {
+                    match commands::elsewhere(action) {
+                        commands::Elsewhere::Run => {}
+                        commands::Elsewhere::CloseKeyWindow => {
+                            if commands::runs_on(action, repeat) {
+                                kelp_platform::close_key_window();
+                            }
+                            return;
+                        }
+                        commands::Elsewhere::Ignore => return,
+                    }
+                }
                 // 菜单的快捷键在自动重复时也会触发，和键盘路径用同一条规则过滤。菜单项变灰
                 // 时 AppKit 不会回调，这里再按 App 自己的状态查一次：菜单的快照可能晚一轮。
                 if let Dispatch::Run(action) = commands::dispatch_menu(id, repeat, self) {

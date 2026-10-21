@@ -508,11 +508,41 @@ pub fn action(id: CommandId) -> Option<Action> {
     COMMANDS.get(id as usize).map(|c| c.action)
 }
 
-/// 菜单项现在是否可用（AppKit 的 validateMenuItem 问的就是这个）。
-pub fn menu_item_enabled(id: CommandId, state: &dyn CommandState) -> bool {
-    COMMANDS
-        .get(id as usize)
-        .is_some_and(|c| c.when.holds(state))
+/// key window 不是终端窗口（比如设置窗口在前面）时，菜单命令怎么处理。菜单项的 target 是
+/// app 自己，不管哪个窗口在前面都会派发过来，不拦下的话 ⌘W 会关掉终端的 tab。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elsewhere {
+    /// 和窗口无关的命令，照常执行。
+    Run,
+    /// 关掉 key window（⌘W 关的是在前面的那个窗口）。
+    CloseKeyWindow,
+    /// 作用在终端上的命令：不执行，菜单项变灰。
+    Ignore,
+}
+
+pub fn elsewhere(action: Action) -> Elsewhere {
+    match action {
+        Action::OpenSettings | Action::ReloadConfiguration | Action::Quit => Elsewhere::Run,
+        Action::CloseTab => Elsewhere::CloseKeyWindow,
+        _ => Elsewhere::Ignore,
+    }
+}
+
+/// 菜单项现在是否可用（AppKit 的 validateMenuItem 问的就是这个）。`key_window_elsewhere`：
+/// key window 不是终端窗口（见 [`Elsewhere`]）。
+pub fn menu_item_enabled(
+    id: CommandId,
+    state: &dyn CommandState,
+    key_window_elsewhere: bool,
+) -> bool {
+    let Some(command) = COMMANDS.get(id as usize) else {
+        return false;
+    };
+    match key_window_elsewhere.then(|| elsewhere(command.action)) {
+        None | Some(Elsewhere::Run) => command.when.holds(state),
+        Some(Elsewhere::CloseKeyWindow) => true,
+        Some(Elsewhere::Ignore) => false,
+    }
 }
 
 pub fn lookup(platform: Platform, key: &Key, mods: ModifiersState) -> Option<Action> {
@@ -1011,14 +1041,46 @@ mod tests {
                     assert_eq!(dispatch_menu(*menu_id, repeat, &state), want);
                 }
                 assert_eq!(
-                    menu_item_enabled(*menu_id, &state),
+                    menu_item_enabled(*menu_id, &state, false),
                     command.when.holds(&state)
                 );
             }
         }
         // 认不出的编号：吃掉，菜单项也不可用
         assert_eq!(dispatch_menu(9999, false, &state), Dispatch::Swallow);
-        assert!(!menu_item_enabled(9999, &state));
+        assert!(!menu_item_enabled(9999, &state, false));
+    }
+
+    /// 设置窗口在前面：⌘W 关它，作用在终端上的命令变灰，和窗口无关的照常可用。
+    #[test]
+    fn menu_items_while_another_window_is_key() {
+        let state = State(2, true);
+        let id =
+            |action: Action| COMMANDS.iter().position(|c| c.action == action).unwrap() as CommandId;
+        for action in [
+            Action::OpenSettings,
+            Action::ReloadConfiguration,
+            Action::Quit,
+        ] {
+            assert_eq!(elsewhere(action), Elsewhere::Run);
+            assert!(menu_item_enabled(id(action), &state, true));
+        }
+        assert_eq!(elsewhere(Action::CloseTab), Elsewhere::CloseKeyWindow);
+        assert!(menu_item_enabled(id(Action::CloseTab), &state, true));
+        for action in [
+            Action::NewTab,
+            Action::ClearToStart,
+            Action::IncreaseFontSize,
+            Action::DecreaseFontSize,
+            Action::ResetFontSize,
+            Action::Copy,
+            Action::Paste,
+            Action::ToggleFullScreen,
+        ] {
+            assert_eq!(elsewhere(action), Elsewhere::Ignore, "{action:?}");
+            assert!(menu_item_enabled(id(action), &state, false), "{action:?}");
+            assert!(!menu_item_enabled(id(action), &state, true), "{action:?}");
+        }
     }
 
     #[test]

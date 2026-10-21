@@ -5,15 +5,16 @@
 //!
 //! 顺便打印第一次建窗口的耗时和内存增量（`--nocapture` 时可见），给选型文档用。
 
-#[cfg(target_os = "macos")]
+// 测试用的入口只在非 release 构建里有（build.rs 设 `kelp_settings_test_hooks`）。
+#[cfg(all(target_os = "macos", kelp_settings_test_hooks))]
 fn main() {
     macos::run();
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", kelp_settings_test_hooks)))]
 fn main() {}
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", kelp_settings_test_hooks))]
 mod macos {
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -69,16 +70,20 @@ mod macos {
             [r#"{"action":"open_settings_file","example_setting":true}"#]
         );
 
-        // 再开一次：用已有的窗口，处理函数换成新的。
-        let second = Rc::new(RefCell::new(0));
-        let count = second.clone();
+        // 再开一次：用已有的窗口，处理函数换成新的，参数也用新的。
+        let second = Rc::new(RefCell::new(Vec::<String>::new()));
+        let sink = second.clone();
         let start = Instant::now();
-        assert!(kelp_settings_ui::prepare_hidden("{}", move |_| {
-            *count.borrow_mut() += 1
-        }));
+        assert!(kelp_settings_ui::prepare_hidden(
+            r#"{"example_setting":false}"#,
+            move |json| sink.borrow_mut().push(json.to_owned()),
+        ));
         assert!(kelp_settings_ui::open_settings_file_for_test().is_some());
         eprintln!("second open and click: {:?}", start.elapsed());
-        assert_eq!(*second.borrow(), 1);
+        assert_eq!(
+            *second.borrow(),
+            [r#"{"action":"open_settings_file","example_setting":false}"#]
+        );
         assert_eq!(events.borrow().len(), 1);
         assert!(all_hidden(), "a window became visible");
         eprintln!("macos_settings: ok");

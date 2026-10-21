@@ -17,6 +17,7 @@ mod macos {
 
     unsafe extern "C" {
         fn kelp_settings_open(json: *const c_char, callback: Callback, show: bool);
+        #[cfg(kelp_settings_test_hooks)]
         fn kelp_settings_test_open_settings_file(width: *mut f64, height: *mut f64) -> bool;
         fn pthread_main_np() -> c_int;
     }
@@ -55,6 +56,7 @@ mod macos {
         true
     }
 
+    #[cfg(kelp_settings_test_hooks)]
     pub fn open_settings_file_for_test() -> Option<(f64, f64)> {
         let (mut width, mut height) = (0.0, 0.0);
         // SAFETY: 窗口只能经 `open` 在主线程上建，没建时 Swift 返回 false；指针在调用期间有效。
@@ -93,7 +95,10 @@ pub fn prepare_hidden(json: &str, on_event: impl FnMut(&str) + 'static) -> bool 
 
 /// 测试用：排好窗口的内容，调 "Open settings file" 按钮背后的方法（SwiftUI 的按钮在进程内
 /// 按不到，见 Swift 一侧的说明）。窗口还没建时返回 None，否则返回内容的大小（点）。
+///
+/// 只在非 release 构建里有（build.rs 设 `kelp_settings_test_hooks`），发布的 app 不带这个入口。
 #[doc(hidden)]
+#[cfg(kelp_settings_test_hooks)]
 pub fn open_settings_file_for_test() -> Option<(f64, f64)> {
     #[cfg(target_os = "macos")]
     {
