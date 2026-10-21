@@ -702,6 +702,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 - 日志 target：搬走的模块打日志时 target 从 `kelp_app::…` 变成 `kelp_appcore::…`（例如 `kelp_app::reload` 变成 `kelp_appcore::reload`）。`RUST_LOG=kelp_app::reload=debug` 这种指名到模块的写法要跟着改。`RUST_LOG=kelp_app=debug` 不受影响：env_filter 按字符串前缀匹配 target（env_filter 2.0.0 的 `directive.rs:17`），`kelp_appcore::…` 也以 `kelp_app` 开头。
 - alacritty 对照：pane 的端到端测试搬进了 kelp-appcore，在 alacritty 内核上跑对照要用 `cargo test -p kelp-appcore --features kelp-appcore/alacritty`（clippy 同样加一遍）。kelp-app 的 `alacritty` feature 只管 winit 前端用哪个内核。
 - 行为变化（第 4 步，orchestrator 已接受）：winit 前端自己数连击（`mouse_input::Clicks`），网格上每一下左键都计数，和 `NSEvent.clickCount` 一样；以前只数走到选区的那些，发给程序（开着鼠标上报）的点击不计。看得出差别的情况：(1) 同一格上一次发给程序的点击之后，在双击间隔内紧跟一次 Shift+点击（或程序在中间关掉了上报），后一下现在算双击、选中一个词；(2) 两次同格的点击之间夹着一次落在别的格子、发给程序的点击，以前跳过它、仍可能算连击，现在它打断连击。
+- 回主线程的队列（第 5 步）：winit 前端也走 appcore 的 `MainQueue`，事件循环的用户事件只是一个叫醒信号（`EventLoop<()>`），`user_event` 里一次取走一批。行为变化（orchestrator 已接受）：以前每条消息各是一个 winit 事件，中间可能夹着窗口事件；现在同一批消息连着处理，处理时新发来的消息留到下一批。`UserEvent` 第 7 步随 Session 换成 appcore 的 `MainMsg`。
 - 版本号：`setup::term_config` 里的 `env!("CARGO_PKG_VERSION")` 搬进 appcore 以后读的是 kelp-appcore 的版本，所以 kelp-app 和 kelp-appcore 都用 `version.workspace = true`，保证一致。第 7 步拆 Session 时改成由调用方（前端）传入。
 
 **第 2 阶段要带上的 ime-fix 经验**（kelp-e2 在 winit 上修输入法时得到的）：

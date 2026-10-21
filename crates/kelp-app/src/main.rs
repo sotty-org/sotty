@@ -20,7 +20,7 @@ use winit::event_loop::EventLoop;
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let mut builder = EventLoop::<app::UserEvent>::with_user_event();
+    let mut builder = EventLoop::<()>::with_user_event();
     #[cfg(target_os = "macos")]
     {
         // 菜单栏由 kelp-platform 从命令表生成，不要 winit 自带的那个。
@@ -40,7 +40,8 @@ fn main() -> anyhow::Result<()> {
     for problem in &loaded.problems {
         log::warn!("config: {}", log_line(problem));
     }
-    let mut app = app::App::new(event_loop.create_proxy(), core_factory(), loaded);
+    let waker = app::ProxyWaker(std::sync::Mutex::new(event_loop.create_proxy()));
+    let mut app = app::App::new(std::sync::Arc::new(waker), core_factory(), loaded);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
