@@ -30,6 +30,8 @@ pub const CASES: &[(&str, &[u8])] = &[
     ("cjk", "中文字符和ｶﾀｶﾅ".as_bytes()),
     ("wide_at_edge", "0123456789abcdefghi中".as_bytes()),
     ("combining", "e\u{301}a\u{308}".as_bytes()),
+    // 插入模式下在宽字符首格上写字：宽字符整个往右挪，不清掉。
+    ("irm_over_wide", "ab中cd\x1b[3G\x1b[4hx\x1b[4l".as_bytes()),
     ("sgr_16", b"\x1b[1;31mred\x1b[0m \x1b[4;92mgreen\x1b[m"),
     (
         "sgr_256_rgb",

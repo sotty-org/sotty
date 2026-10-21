@@ -2312,6 +2312,57 @@ fn image_is_removed_once_its_anchor_row_is_pruned() {
     assert_eq!(t.st.graphics.placement_count(), 0, "快照 prune 时删掉了");
 }
 
+/// 虚拟摆放（Unicode placeholder，U=1）不按锚点修剪：它画在哪里由 placeholder 字符决定，和锚点行无关
+/// （复查员 ac7 的 review22 探针：原先把虚拟摆放也过滤掉，测试照样全过）。
+#[test]
+fn virtual_placement_survives_pruning_of_its_anchor_row() {
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 1,
+        ..config()
+    });
+    replies(
+        &mut t,
+        &apc("a=T,f=32,s=1,v=1,c=1,r=1,i=7,U=1,q=2", &[1; 4]),
+    );
+    let virt =
+        |t: &Terminal| -> Vec<bool> { t.kitty_placements().iter().map(|p| p.is_virtual).collect() };
+    assert_eq!(virt(&t), [true]);
+    let first = |t: &Terminal| t.st.primary.pages.first_stable();
+    while first(&t) == 0 {
+        t.advance(b"\x1b[5;1H\n", Instant::now());
+    }
+    assert_eq!(virt(&t), [true], "锚点行修剪掉、prune 之前");
+    let _ = snap(&mut t);
+    assert_eq!(virt(&t), [true], "快照 prune 之后");
+    assert_eq!(t.st.graphics.placement_count(), 1);
+}
+
+/// 只改格子像素（行列数不变）时，摆放的几何要马上按新尺寸重算，不能等下一次 prune：否则 prune 之前的
+/// 整份快照还按旧的结束行查，和增量快照不一致（复查员 ac7 的 review22 探针）。
+#[test]
+fn cell_px_change_applies_to_images_before_prune() {
+    use kelp_core::TerminalCore;
+    let mut t = term();
+    // 1×36 像素，不给 c/r：格高 18 时占 2 行，格高 3 时占 12 行。
+    replies(&mut t, &apc("a=T,f=32,s=1,v=36,i=3,C=1,q=2", &[1; 144]));
+    // 滚 6 行：按旧格高整张图已经滚出屏幕，按新格高下半截还在屏幕上。
+    t.advance(b"\x1b[5;1H\n\n\n\n\n\n", Instant::now());
+    assert!(snap(&mut t).images.is_empty());
+    t.resize(GridSize {
+        cols: 20,
+        rows: 5,
+        cell_width_px: 9,
+        cell_height_px: 3,
+    });
+    let mut full = RenderSnapshot::default();
+    t.snapshot_full(&mut full);
+    let rows =
+        |s: &RenderSnapshot| -> Vec<_> { s.images.iter().map(|p| (p.row, p.rows)).collect() };
+    let inc = snap(&mut t);
+    assert_eq!(rows(&full), rows(&inc), "整份快照和增量快照");
+    assert_eq!(rows(&inc).len(), 1, "下半截还在屏幕上");
+}
+
 /// 没有 scrollback 的屏幕上（alt screen，或者主屏的 scrollback 设成 0），图片要整张滚出屏幕才删，
 /// 还在屏幕上的下半截照画（差异清单 alt-image-scrolled-off）。修剪的三个入口都要按这个规则：快照、
 /// 图片命令、ED 3（复查发现主屏 scrollback 为 0 时仍按锚点修剪，图的上沿一滚出去整张就没了）。

@@ -726,7 +726,8 @@ impl State {
         let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
         screen.cursor.pending_wrap = false;
         let mut r = screen.row_mut(y);
-        clear_wide_at(&mut r, x);
+        // 光标在宽字符的右半格上才拆开它；在首格上时整个字符往右挪（libghostty 的 insertBlanks）。
+        split_wide_at(&mut r, x, blank);
         r.shift_right(x, cols, n.max(1) as usize, blank);
         repair_wide(&mut r, cols - 1, cols);
     }

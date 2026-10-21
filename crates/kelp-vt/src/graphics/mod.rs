@@ -762,6 +762,12 @@ impl Graphics {
         self.sync_unplaced();
     }
 
+    /// 格子像素尺寸变了：按新尺寸重算摆放的几何。resize 时马上调，不等下一次 `prune`，否则在那之前
+    /// 整份快照还按旧的结束行查摆放。
+    pub(crate) fn set_cell_px(&mut self, cell_px: (u16, u16)) {
+        self.placements.set_cell_px(cell_px);
+    }
+
     /// `alt` 屏幕上还有没有锚点早于 `first` 的直接摆放。有 scrollback 时 `prune` 之后应当没有。
     pub(crate) fn anchored_before(&self, alt: bool, first: u64) -> bool {
         self.placements.any_anchored_before(alt, first)
