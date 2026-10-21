@@ -2092,8 +2092,7 @@ mod tests {
                     let ink = |img: &[u8], r: Rect| {
                         let bg = colors.tab_bar_bg;
                         let (x0, y0) = ((r.x * scale) as u32, (r.y * scale) as u32);
-                        let (x1, y1) =
-                            (((r.x + r.w) * scale) as u32, ((r.y + r.h) * scale) as u32);
+                        let (x1, y1) = (((r.x + r.w) * scale) as u32, ((r.y + r.h) * scale) as u32);
                         (y0..y1)
                             .flat_map(|y| (x0..x1).map(move |x| ((y * pw + x) * 4) as usize))
                             .map(|i| {
@@ -2104,7 +2103,10 @@ mod tests {
                     };
                     for r in [l.toggle, l.plus, l.tabs[1].title] {
                         let (before, after) = (ink(&px, r), ink(&dim, r));
-                        assert!(before > 0 && after * 2 < before, "{what}: {before} -> {after}");
+                        assert!(
+                            before > 0 && after * 2 < before,
+                            "{what}: {before} -> {after}"
+                        );
                     }
                     let hint = collapse_hint_rect(&l);
                     assert_eq!(ink(&px, hint), 0, "{what}: hint area is empty");

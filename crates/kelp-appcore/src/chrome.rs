@@ -187,7 +187,7 @@ impl SidebarDrag {
     /// 只用来画。没过界时为 None。
     pub fn overshoot(&self, window_width: f32, x: f32) -> Option<f32> {
         let raw = edge_distance(self.placement, window_width, x)? - self.grab;
-        (raw < COLLAPSE_BELOW).then(|| (COLLAPSE_BELOW - raw) * COLLAPSE_DAMPING)
+        (raw < COLLAPSE_BELOW).then_some((COLLAPSE_BELOW - raw) * COLLAPSE_DAMPING)
     }
 
     /// 待收起时松手：折叠，宽度保留按下时的值，展开时回到它。
@@ -983,7 +983,10 @@ mod tests {
         let i = input(TabPlacement::Left);
         let (open, shut) = (layout_sidebar(&i, false), layout_sidebar(&i, true));
         // 藏起来 220 × (1 - 0.3018) ≈ 153.6 pt：1x 取整到 154，2x 取整到 153.5。
-        assert_eq!(sliding(&shut, &open, &shut, 0.3018, 1.0).tab_strip.x, -154.0);
+        assert_eq!(
+            sliding(&shut, &open, &shut, 0.3018, 1.0).tab_strip.x,
+            -154.0
+        );
         let at_2x = sliding(&shut, &open, &shut, 0.3018, 2.0);
         assert_eq!(at_2x.tab_strip.x, -153.5);
         assert_eq!(at_2x.grid.x, 220.0 - 153.5);

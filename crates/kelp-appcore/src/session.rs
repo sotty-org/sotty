@@ -1324,7 +1324,11 @@ impl Session {
                 .filter(|_| !self.reduce_motion)
                 .map(|w| {
                     let width = w.chrome.tab_strip.w;
-                    let shown = if width > 0.0 { (width - over) / width } else { 0.0 };
+                    let shown = if width > 0.0 {
+                        (width - over) / width
+                    } else {
+                        0.0
+                    };
                     SidebarAnim::starting_at(shown, false, now)
                 });
             self.set_sidebar(drag.collapsed());
@@ -7428,10 +7432,7 @@ mod tests {
 
         // 过界：不收起、不 resize，处在待收起；画出来的边缘比最小宽度再往里退一点。
         move_to(&mut h.app, 60.0);
-        assert_eq!(
-            h.app.sidebar,
-            SidebarState::new(chrome::MIN_SIDEBAR, false)
-        );
+        assert_eq!(h.app.sidebar, SidebarState::new(chrome::MIN_SIDEBAR, false));
         let over = h.app.sidebar_collapsing.expect("collapsing");
         assert!(over > 0.0, "{over}");
         assert!(h.app.tab_bar_model().collapsing_sidebar);
@@ -7469,10 +7470,7 @@ mod tests {
         move_to(&mut h.app, 60.0);
         assert!(h.app.sidebar_collapsing.is_some());
         h.app.focus_changed(WIN, false);
-        assert_eq!(
-            h.app.sidebar,
-            SidebarState::new(chrome::MIN_SIDEBAR, false)
-        );
+        assert_eq!(h.app.sidebar, SidebarState::new(chrome::MIN_SIDEBAR, false));
         assert_eq!(h.app.sidebar_collapsing, None);
         assert!(h.app.sidebar_anim.is_none());
         assert_eq!(
