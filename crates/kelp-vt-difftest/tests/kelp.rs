@@ -140,41 +140,55 @@ fn ghostty_10_13_pruned_cursor_page_keeps_pen() {
 /// OSC 133 的标记只丢了一半时 resize（差异清单 prompt-redraw-keeps-output）：要清的行里压着命令输出。
 /// libghostty 照清，把输出清掉；kelp 不清。前两例往上找到的提示符开头是上一条命令的，中间夹着它的输出
 /// （133;D 之后只发了 B；提示符那一行被 DL 删掉、重写时没带 A）。后三例输出在开头那一行上：133;C 没换行、
-/// 输出接在命令后面，之后只发 B；redraw=last、输出末尾没换行就发 B；输出末尾没换行就发 133;P。
+/// 输出接在命令后面，之后只发 B；redraw=last、输出末尾没换行就发 B；输出末尾没换行就发 133;P。最后一例
+/// 不是输出：133;A 写在一行原有的输出上、用户已经输入，残留的文字在输入后面，kelp 也不清（不丢东西，
+/// 只是提示符没重画干净）；还没输入时照清，见 RESIZE_CASES 的 prompt_redraw_over_stale_output。
 #[test]
 fn prompt_redraw_keeps_output_when_marks_half_lost() {
     const BASE: &str = "\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out1\r\nout2\r\n\x1b]133;D;0\x07";
-    let cases: [(&str, String, &[&str]); 5] = [
+    // （名字，输入，kelp 留下的行，libghostty 清掉的文字）
+    let cases: [(&str, String, &[&str], &str); 6] = [
         (
             "只发 B",
             format!("{BASE}\x1b]133;B\x07ech"),
             &["$ ls", "out1", "out2", "ech"],
+            "out1",
         ),
         (
             "DL 删掉提示符",
             format!("{BASE}\x1b]133;A\x07$ \x1b]133;B\x07ech\r\x1b[M$ ech"),
             &["$ ls", "out1", "out2", "$ ech"],
+            "out1",
         ),
         (
             "输出接在命令后面",
             "\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07ls\x1b]133;C\x07out1\x1b]133;D;0\x07\r\n\x1b]133;B\x07ech"
                 .into(),
             &["$ lsout1", "ech"],
+            "out1",
         ),
         (
             "redraw=last 输出没换行",
             "\x1b]133;A;redraw=last\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out1\x1b]133;D;0\x07\x1b]133;B\x07ech"
                 .into(),
             &["$ ls", "out1ech"],
+            "out1",
         ),
         (
             "输出没换行就发 P",
             "\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out1\x1b]133;D;0\x07\x1b]133;P\x07> \x1b]133;B\x07ech"
                 .into(),
             &["$ ls", "out1> ech"],
+            "out1",
+        ),
+        (
+            "残留文字后面有输入",
+            "abcdefghij\r\n\x1b[A\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07x".into(),
+            &["$ xdefghij"],
+            "defghij",
         ),
     ];
-    for (name, input, want) in cases {
+    for (name, input, want, gone) in cases {
         let mut k = Kelp::new(20, 8, 1 << 20);
         let mut g = Ghostty::new(20, 8, Scrollback::Lines(1000));
         k.feed(input.as_bytes());
@@ -191,7 +205,7 @@ fn prompt_redraw_keeps_output_when_marks_half_lost() {
         assert!(k.terminal().prompt_redraw_keeps_output(), "{name}");
         assert_eq!(kl[..want.len()], *want, "{name}：kelp");
         assert!(
-            gl.iter().all(|l| !l.contains("out1")),
+            gl.iter().all(|l| !l.contains(gone)),
             "{name}：libghostty {gl:?}"
         );
     }

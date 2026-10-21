@@ -396,11 +396,20 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         &[(12, 6)],
         b"x",
     ),
-    // 133;A 写在一行原有的输出上（光标挪回那一行的第 0 列）：提示符后面残留的输出文字不算"压着输出"，
-    // 照清（差异清单 prompt-redraw-keeps-output 只查提示符之前和输入之后）。
+    // 133;A 写在一行原有的输出上（光标挪回那一行的第 0 列），还没输入：提示符后面残留的输出文字不算
+    // "压着输出"，照清（差异清单 prompt-redraw-keeps-output 只查提示符之前和输入之后）。输入了以后
+    // kelp 不清，见 kelp.rs 的 prompt_redraw_keeps_output_when_marks_half_lost。
     (
         "prompt_redraw_over_stale_output",
         b"abcdefghij\r\n\x1b[A\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07",
+        &[(12, 6)],
+        b"x",
+    ),
+    // 提示符之后没输入就开始输出（133;C 不换行），之后只发 B：格子上和上一例残留的文字分不出来，两边
+    // 都清。
+    (
+        "prompt_redraw_output_after_empty_input",
+        b"\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07\x1b]133;C\x07OUT1\x1b]133;D;0\x07\r\n\x1b]133;B\x07ech",
         &[(12, 6)],
         b"x",
     ),

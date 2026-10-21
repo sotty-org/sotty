@@ -181,8 +181,10 @@ impl State {
     ///   或 133;P（P 不先 fresh-line）；
     /// - 开头那一行里，输入文字之后有输出文字：133;C 没换行，命令的输出接在同一行上，之后只发了 B。
     ///
-    /// 开头那一行的其余位置不查：133;A 写在第 0 列，后面可能残留着屏幕上原来的输出文字，查的话随机差分里
-    /// 和 libghostty 不一致的例子多一倍多。
+    /// 开头那一行的其余位置不查：133;A 可能写在一行原有的输出上，提示符后面残留着输出文字，还没输入时
+    /// 这些照清。用户输入了以后，残留的文字在输入后面，按第三条不清（libghostty 清）；这样不丢东西，只是
+    /// 提示符没重画干净。提示符之后没输入就开始输出（133;C 不换行）、之后只发 B 的，格子上和残留的文字
+    /// 分不出来，照清，和 libghostty 一样。
     fn prompt_rows_hold_output(&self, rows: Range<usize>) -> bool {
         let pages = &self.primary.pages;
         let first = pages.row(rows.start).is_some_and(|(page, r)| {
