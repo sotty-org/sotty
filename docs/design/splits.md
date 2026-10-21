@@ -42,7 +42,7 @@
 - **最小 pane**：
   - 10 列 × 3 行；
   - 分屏后放不下就不执行，不响铃；
-  - 拖分隔线和 ⌘⌃方向键也不能把任何一个 pane 压到最小以下，包括嵌套在里面的：被压小的那边，里面同方向的 split 会重新分；
+  - 拖分隔线、⌘⌃方向键、⌘⌃= 和双击分隔线等分，都不能把任何一个 pane 压到最小以下，包括嵌套在里面的：被压小的那边，里面同方向的 split 会重新分。等分时某处放不下就按最小尺寸来，不严格等分（orchestrator 定）；
   - 最多嵌套 32 层（`MAX_DEPTH`），再分像放不下一样不执行；
   - 菜单项也不禁用，免得每次都要算。
 - **tab**：
@@ -161,10 +161,10 @@ impl PaneTree {
     pub fn nudge(&mut self, dir: Direction, step: f32, p: &LayoutParams) -> bool;
     /// 拖分隔线：把它挪到 pos（沿着它的法线方向，逻辑像素），同样受 min 限制
     pub fn drag(&mut self, divider: DividerId, pos: f32, p: &LayoutParams);
-    /// ⌘⌃=：先退出放大，再把整棵树等分（同方向嵌套的 split 按叶子数分）
-    pub fn equalize(&mut self);
-    /// 双击分隔线：只等分这个 split 和它下面同方向的子树
-    pub fn equalize_at(&mut self, divider: DividerId);
+    /// ⌘⌃=：先退出放大，再把整棵树等分（同方向嵌套的 split 按叶子数分），不突破 min
+    pub fn equalize(&mut self, p: &LayoutParams);
+    /// 双击分隔线：只等分这个 split 和它下面同方向的子树，不突破 min
+    pub fn equalize_at(&mut self, divider: DividerId, p: &LayoutParams);
 
     /// ⌘⇧↩：只有一个 pane 时不做任何事
     pub fn toggle_zoom(&mut self);

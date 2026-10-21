@@ -702,19 +702,28 @@ impl PaneTree {
         Some(node)
     }
 
-    /// ⌘⌃=：先退出放大，再把整棵树等分（同方向嵌套的 split 按 pane 个数分）
-    pub fn equalize(&mut self) {
+    /// ⌘⌃=：先退出放大，再把整棵树等分（同方向嵌套的 split 按 pane 个数分）。等分会让某个
+    /// pane 小于 min 时（另一个方向的子树里排了好几个），那里按 min 来，不严格等分
+    pub fn equalize(&mut self, p: &LayoutParams) {
         self.zoomed = false;
         self.root.equalize(true);
+        self.fit(p);
     }
 
-    /// 双击分隔线：只等分这个 split 和它下面同方向的子树。也退出放大（放大时看不到分隔线，
-    /// 只是和 [`PaneTree::equalize`] 保持一致）
-    pub fn equalize_at(&mut self, divider: DividerId) {
+    /// 双击分隔线：只等分这个 split 和它下面同方向的子树，同样不突破 min。也退出放大（放大时
+    /// 看不到分隔线，只是和 [`PaneTree::equalize`] 保持一致）
+    pub fn equalize_at(&mut self, divider: DividerId, p: &LayoutParams) {
         self.zoomed = false;
         if let Some(node) = self.node_mut(divider) {
             node.equalize(false);
+            self.fit(p);
         }
+    }
+
+    /// 整棵树按 min 重新夹一遍
+    fn fit(&mut self, p: &LayoutParams) {
+        let m = Metrics::new(p);
+        self.root.fit(m.area, &m);
     }
 
     /// ⌘⇧↩：放大焦点 pane，或者还原。只有一个 pane 时不做任何事
@@ -1071,12 +1080,50 @@ mod tests {
         assert!(t.split(a, SplitDir::Right, b, &p));
         assert!(t.split(b, SplitDir::Right, c, &p));
         assert_eq!(rect(&t, &p, a).w, 399.5);
-        t.equalize();
+        t.equalize(&p);
         let widths: Vec<f32> = layout(&t, &p).panes.iter().map(|(_, r)| r.w).collect();
         // 1600 px 扣掉两条 2 px 的线，每个约 532 px
         for w in &widths {
             assert!((w - 266.0).abs() <= 0.5, "{widths:?}");
         }
+    }
+
+    #[test]
+    fn equalize_keeps_nested_panes_above_the_minimum() {
+        let p = params();
+        let mut ids = PaneIds::default();
+        let [a, b, c, d, e, f, g] = std::array::from_fn(|_| ids.alloc());
+        // A | B | (C / (D | F | E | G))：按 pane 个数等分时右边一列只有 1/3，放不下下面四个。
+        // 在宽一倍的窗口里分出来（每次分都要放得下），再在 800 点宽时等分
+        let wide = LayoutParams {
+            area: Rect::new(0.0, 0.0, 1600.0, 600.0),
+            ..p
+        };
+        let build = || {
+            let mut t = PaneTree::new(a);
+            assert!(t.split(a, SplitDir::Right, b, &wide));
+            assert!(t.split(b, SplitDir::Right, c, &wide));
+            assert!(t.split(c, SplitDir::Down, d, &wide));
+            assert!(t.split(d, SplitDir::Right, e, &wide));
+            assert!(t.split(d, SplitDir::Right, f, &wide));
+            assert!(t.split(e, SplitDir::Right, g, &wide));
+            t
+        };
+        let check = |t: &PaneTree, what: &str| {
+            let l = layout(t, &p);
+            for (id, r) in &l.panes {
+                assert!(r.w >= 90.0 && r.h >= 60.0, "{what}: {id:?} {r:?}");
+            }
+            // 右边一列刚好放下四个：4 × 90 + 3 条线
+            assert_eq!(l.rect_of(c).unwrap().w, 363.0, "{what}");
+        };
+        let mut t = build();
+        t.equalize(&p);
+        check(&t, "equalize");
+        let mut t = build();
+        let root = layout(&t, &p).dividers[0].id;
+        t.equalize_at(root, &p);
+        check(&t, "equalize_at");
     }
 
     #[test]
@@ -1098,7 +1145,7 @@ mod tests {
         t.drag(tb, 400.0, &p);
         t.drag(cd, 700.0, &p);
         let before = layout(&t, &p);
-        t.equalize_at(root);
+        t.equalize_at(root, &p);
         let after = layout(&t, &p);
         assert_eq!(after.panes[0].1.w, 399.5, "根等分了");
         // 下面的横线（不同方向）和它里面的竖线都没动：B、C 的高度不变，C 和 D 的比例不变
@@ -1106,7 +1153,7 @@ mod tests {
         assert_eq!(before.panes[2].1.h, after.panes[2].1.h);
         assert!(after.panes[2].1.w > after.panes[3].1.w * 2.0);
         // ⌘⌃= 全部等分。像素数是奇数时两边差 1 个物理像素（C | D 分 797 px）
-        t.equalize();
+        t.equalize(&p);
         let l = layout(&t, &p);
         assert_eq!(l.panes[1].1.h, l.panes[2].1.h);
         assert!((l.panes[2].1.w - l.panes[3].1.w).abs() <= 0.5, "{l:?}");
@@ -1167,11 +1214,11 @@ mod tests {
         assert!(!t.zoomed());
         assert!(!t.nudge(Direction::Left, 8.0, &p));
         t.toggle_zoom();
-        t.equalize();
+        t.equalize(&p);
         assert!(!t.zoomed());
         assert_eq!(rect(&t, &p, b).w, 399.5);
         t.toggle_zoom();
-        t.equalize_at(root);
+        t.equalize_at(root, &p);
         assert!(!t.zoomed());
     }
 
