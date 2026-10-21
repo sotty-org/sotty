@@ -4,6 +4,7 @@
 #[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
+use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use std::time::Instant;
 use kelp_appcore::dialog::{Answer, SheetSpec};
 use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, Host, WindowEffect};
 use kelp_appcore::main_queue::{MainSender, Waker};
+use kelp_appcore::paste::ClipboardSnapshot;
 use kelp_appcore::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
 use kelp_core::Appearance;
 use log::{debug, info, warn};
@@ -685,12 +687,15 @@ impl App {
                 self.session.scale_changed(id, scale_factor);
             }
             WindowEvent::RedrawRequested => self.session.frame(id),
+            // 一个文件一个事件；Session 攒到这一轮的 tick 再一起粘贴。
+            WindowEvent::DroppedFile(path) => self.session.file_dropped(id, path),
             _ => {}
         }
     }
 }
 
-/// [`Host`] 的 winit 实现：剪贴板用 arboard，第一次用到时才打开。
+/// [`Host`] 的 winit 实现：读剪贴板用 kelp-platform（macOS 是 NSPasteboard，能读文件和图片），
+/// 写用 arboard，第一次用到时才打开。
 #[derive(Default)]
 pub struct WinitHost {
     clipboard: Option<arboard::Clipboard>,
@@ -709,14 +714,20 @@ impl WinitHost {
 }
 
 impl Host for WinitHost {
-    fn clipboard_read(&mut self) -> Option<String> {
-        match self.clipboard()?.get_text() {
-            Ok(text) => Some(text),
-            Err(err) => {
-                debug!("nothing to paste: {err}");
-                None
-            }
-        }
+    fn clipboard_snapshot(&mut self) -> ClipboardSnapshot {
+        kelp_platform::clipboard_snapshot()
+    }
+
+    fn clipboard_read_text(&mut self) -> Option<String> {
+        kelp_platform::clipboard_read_text()
+    }
+
+    fn clipboard_read_file_urls(&mut self) -> Vec<PathBuf> {
+        kelp_platform::clipboard_read_file_urls()
+    }
+
+    fn clipboard_read_png(&mut self) -> Option<Vec<u8>> {
+        kelp_platform::clipboard_read_png()
     }
 
     fn clipboard_write(&mut self, text: String) {

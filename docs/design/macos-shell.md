@@ -493,6 +493,7 @@ typedef struct {
 - 枚举值只追加、不重排，用测试比对 Rust 和 C 两边的定义。
 - 效果里的指针只在这次回调里有效。
 - 剪贴板读（粘贴图片，`docs/research/paste-image.md`）：
+  - Rust 侧是 `Host` 的 `clipboard_snapshot`、`clipboard_read_text`、`clipboard_read_file_urls`、`clipboard_read_png`，和下面的 C 接口一一对应；winit 前端用 kelp-platform 的同名函数实现。接线在 `Session::paste`（⌘V）和 `Session::file_dropped`（拖放，攒到 `tick` 一次粘贴）。没有活动的 pane 时剪贴板一样都不读；
   - `kinds` 的位和 `kelp_appcore::paste::ClipboardKinds` 一致，Rust 用 `ClipboardKinds::from_bits` 读，不认识的位丢掉（以后 Swift 加了新类型，旧的 Rust 照样能用）；
   - Rust 先调 `clipboard_snapshot`，再用 `paste::choose_and_read` 选来源（文件 > 文本 > 图片），只读选中的那一种。剪贴板里有文本时不碰图片数据；
   - TIFF 只在平台层出现：只有 TIFF 时由 Swift（第 1 阶段之前是 kelp-platform 的 `clipboard_read_png`）用 `NSBitmapImageRep` 转成 PNG，appcore 不碰 TIFF，也不引入 image crate。图片超过 64 MiB（`paste::MAX_IMAGE_BYTES`）时 Swift 不拷贝、不转换，当作没有内容；
