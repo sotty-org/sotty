@@ -643,6 +643,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 - kelp-appcore 的 `test-support` feature：给还留在 kelp-app 里的测试用（`config::parse`，第 3 批起还有 `test_util`、`fake_core`），kelp-app 只在 dev-dependencies 里打开。pane 和 app.rs 的测试搬过去以后删掉。
 - 搬模块的顺序：pane 用到 `mouse`，所以 pane 和 view_text 等第 4 步（mouse 换成中立类型）之后再搬；shell_integration 等资源路径和打包脚本对好后单独搬。
 - 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；第 7 步补 Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）。
+- 版本号：`setup::term_config` 里的 `env!("CARGO_PKG_VERSION")` 搬进 appcore 以后读的是 kelp-appcore 的版本，所以 kelp-app 和 kelp-appcore 都用 `version.workspace = true`，保证一致。第 7 步拆 Session 时改成由调用方（前端）传入。
 
 **第 2 阶段要带上的 ime-fix 经验**（kelp-e2 在 winit 上修输入法时得到的）：
 
