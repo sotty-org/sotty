@@ -515,9 +515,10 @@ pub unsafe fn inline_text_field(ns_view, rect: Rect, font: InlineFieldFont, init
    - 正在改名时按 ⌘Tab 切到别的 app：提交，回来时输入框已经不在了；
    - 正在改名时拖窗口边缘 resize、切 tab（⌘⇧]）、在左侧布局拖侧栏的竖线、按 ⌃⌘S 收起侧栏、⌘T 新开 tab：都先提交，输入框不会停在错的位置；
    - 正在改 A 时双击 B：A 提交，B 开始改；
-   - 正在改名时在另一个 tab 里 `exit` 关掉它：不影响正在改的；关掉正在改的 tab 本身（右键 Close Tab）：输入框消失，没有改名；
+   - 先在另一个 tab 里跑 `sleep 5; exit`，马上回来双击当前 tab 开始改名：5 秒后那个 tab 的 shell 退出（显示 Process Exited），不影响正在改的；关掉正在改的 tab 本身（右键 Close Tab）：输入框消失，没有改名；
+   - 改名时按 ⌘↑、⌘↓：光标移到开头、结尾，不提交，终端不滚动；按 ⌥⌘ 方向键、⌃⌘ 方向键、⌃Tab：输入框里没有这些键的用处，照常执行命令（切 pane、调 pane 大小、切 tab），改名先提交；
    - 用拼音输入法在输入框里打字，按回车选词：只是把字上屏，不提交；再按一次回车才提交；
-   - 在输入框里打几个字后按 ⌘Z：撤销；⇧⌘Z：重做；Edit 菜单里 Undo、Redo 这时可用。不在改名时 Edit 菜单里两项是灰的，在终端里按 ⌘Z 不被菜单吃掉，和加这两项之前一样交给终端；
+   - 在输入框里打几个字后按 ⌘Z：撤销；⇧⌘Z：重做；Edit 菜单里 Undo、Redo 这时可用。改完 A 按回车、马上双击 B 开始改：Undo 是灰的，⌘Z 撤销不回 A 里打的字（进程内测试已覆盖，这里在真实窗口上再看一次）。不在改名时 Edit 菜单里两项是灰的，在终端里按 ⌘Z 不被菜单吃掉，和加这两项之前一样交给终端；
    - 【推断】未验证：设置窗口（SwiftUI）里的输入框按 ⌘Z、⇧⌘Z 能撤销、重做（Undo、Redo 只看 key 窗口的 first responder 是不是 NSText）。
 
 ## 8. 主题系统
@@ -1016,8 +1017,10 @@ pub enum Place {
   - 结束和 Finder 一样：Return、Tab 提交，Esc 取消，点了别处（输入框失去焦点）提交。AppKit 不会结束编辑的情况由 Session 发 `EndInlineEdit { keep: true }` 提交：执行任何命令、在窗口里按下鼠标、窗口失焦、切 tab、标题的矩形变了（resize、侧栏、tab 增减）。tab 被关掉时发 `keep: false`，输入框移走、不回报。
   - 结果经主线程队列回来（`MainMsg::InlineEditEnded`），按编号认领；认领不到的（已经丢掉的那次）不算。正在改一个时开始另一个，先提交前一个；Session 用列表记，前一个的结果晚到也认得。
   - 标题只露出一部分（侧栏或横排滚走了一截）时，先把 tab 滚到完整露出来再开始，和切换 tab 时露出活动 tab 是同一个算法（`tabbar::reveal`，kelp-f6 2026-10-22 定）。侧栏收起、或者矮得放不下一行时不开始。主菜单里没有 Rename Tab 命令，只有双击和右键菜单，这两处 tab 都至少露出一部分，所以不用"先展开侧栏"。
+  - 【限制】右键改名一个只露出一部分的后台 tab 时要先滚动：输入框立刻出现在滚动后的位置，tab 栏要等下一帧才画成滚动后的样子，所以输入框可能比标题早一帧到位（ac9 复查时读代码推断，未实测）。要对齐得等新布局画完那一帧再发 `BeginInlineEdit`，那样就多一种"登记了还没发出去"的状态，提交、关 tab、GPU 丢失、窗口被遮挡几条路都要各自处理，否则记录挂着、标题一直不画。只差一帧，先不做。双击总在看得见的标题上，不经过这里。
+  - kelp-app 开始新的输入框时，如果上一个还在（正常情况下 Session 先提交了，不会发生），丢掉它并给它的编号补发一次取消（`InlineEditEnded { text: None }`），免得 Session 一直等、那个 tab 的标题一直不画。
   - 别的平台还没有原生输入框：kelp-app 当场回报取消。
-- **输入框里的编辑快捷键**：菜单栏的 Copy、Paste、Select All 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。【推断】不这样做的话，改名时按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。Edit 菜单开头的 Undo、Redo 见 §10.1。
+- **输入框里的编辑快捷键**：菜单栏的 Copy、Paste、Select All 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。Command 加方向键（可以带 Shift）是输入框自己的移动和选中（⌘↑ 移到开头），这时 `KelpMainMenu` 匹配前把菜单里这样的项（Scroll to Top、Scroll to Bottom）藏起来，按键落到输入框（`text_navigation_key`，ac9 复查时提出）。带 Option、Control 的方向键和 ⌃Tab 输入框不用，照常执行命令，改名先提交。进程内测试：`tests/macos_inline_field.rs` 的 `command_arrows_stay_in_the_field`。【推断】不这样做的话，改名时按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。Edit 菜单开头的 Undo、Redo 见 §10.1。
 - **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
 - **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `place_new_tab`、`tab_menu_action`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
 - 【待验证】别的平台还没有右键菜单：`pop_up_context_menu` 返回 false，按下照常处理。

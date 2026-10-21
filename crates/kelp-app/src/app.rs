@@ -157,8 +157,16 @@ impl FrontWindow {
         font: kelp_platform::InlineFieldFont,
         text: &str,
     ) {
-        // 上一个应该已经结束了（Session 先提交再开始）；万一还在，静默丢掉。
-        drop(self.inline_edit.borrow_mut().take());
+        // 上一个应该已经结束了（Session 先提交再开始）；万一还在，丢掉输入框，按取消回报一次，
+        // 免得 Session 一直等它的结果、那个 tab 的标题一直不画。
+        let stale = self.inline_edit.borrow_mut().take();
+        if let Some((old, field)) = stale {
+            drop(field);
+            main_tx.send(MainMsg::InlineEditEnded {
+                id: old,
+                text: None,
+            });
+        }
         let main_tx = main_tx.clone();
         let Ok(RawWindowHandle::AppKit(handle)) = self.window.window_handle().map(|h| h.as_raw())
         else {

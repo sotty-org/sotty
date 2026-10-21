@@ -234,6 +234,8 @@ mod macos {
     const DELETE: u16 = 51;
     const X: u16 = 7;
     const Z: u16 = 6;
+    const Y: u16 = 16;
+    const UP: u16 = 126;
 
     fn starts_with_everything_selected(mtm: MainThreadMarker) {
         let f = Fixture::new(mtm, false);
@@ -518,6 +520,88 @@ mod macos {
             !f.menu_key("z", cmd, Z),
             "Cmd+Z went to the menu after editing"
         );
+
+        // 改完一个接着改下一个：上一次打的字撤销不回来。
+        let edit = f.start("vim");
+        assert!(!enabled("Undo"), "undo carried over from the last edit");
+        f.key("y", Y);
+        assert!(enabled("Undo"));
+        edit.commit();
+        assert_eq!(f.take(), [InlineEdit::Commit("y".into())]);
+        assert!(!f.window.isVisible());
+    }
+
+    /// 编辑时 ⌘↑ 是输入框的（移到开头），不被菜单的 Scroll to Top 拿走；没在编辑时照常是菜单的。
+    /// ⌥⌘↑ 输入框不用，编辑时也照常交给菜单。
+    fn command_arrows_stay_in_the_field(mtm: MainThreadMarker) {
+        const TOP: u32 = 1;
+        const PANE_UP: u32 = 2;
+        let f = Fixture::new(mtm, false);
+        let up = |option| KeyEquivalent {
+            key: "\u{F700}".into(),
+            command: true,
+            shift: false,
+            option,
+            control: false,
+        };
+        let spec = MenuBarSpec {
+            app_name: "Kelp".into(),
+            quit: (0, None),
+            app_items: Vec::new(),
+            menus: vec![MenuSpec {
+                title: "View".into(),
+                role: MenuRole::Normal,
+                items: vec![
+                    MenuItemSpec::Command {
+                        id: TOP,
+                        title: "Scroll to Top".into(),
+                        shortcut: Some(up(false)),
+                    },
+                    MenuItemSpec::Command {
+                        id: PANE_UP,
+                        title: "Select Pane Above".into(),
+                        shortcut: Some(up(true)),
+                    },
+                ],
+            }],
+        };
+        let fired = Rc::new(RefCell::new(Vec::new()));
+        let sink = fired.clone();
+        let _menu = MenuBar::install(
+            &spec,
+            move |id, _| sink.borrow_mut().push(id),
+            |_| true,
+            |_| None,
+        )
+        .expect("install");
+        // 方向键的事件带数字键盘和功能键位，和真实按键一样。
+        let arrow = NSEventModifierFlags::NumericPad | NSEventModifierFlags::Function;
+        let cmd = NSEventModifierFlags::Command | arrow;
+        let cmd_opt = cmd | NSEventModifierFlags::Option;
+
+        assert!(f.menu_key("\u{F700}", cmd, UP));
+        assert_eq!(*fired.borrow(), [TOP]);
+
+        let edit = f.start("zsh");
+        assert!(
+            !f.menu_key("\u{F700}", cmd, UP),
+            "Cmd+Up went to the menu while editing"
+        );
+        assert_eq!(*fired.borrow(), [TOP]);
+        // 菜单不要，按键落到输入框：光标移到开头，不再全选。
+        f.window.sendEvent(&f.key_event("\u{F700}", cmd, UP));
+        let editor = f
+            .field()
+            .and_then(|field| field.currentEditor())
+            .expect("editing");
+        assert_eq!(editor.selectedRange(), NSRange::new(0, 0));
+        assert!(f.menu_key("\u{F700}", cmd_opt, UP));
+        assert_eq!(*fired.borrow(), [TOP, PANE_UP]);
+
+        edit.commit();
+        assert_eq!(f.take(), [InlineEdit::Commit("zsh".into())]);
+        assert!(f.menu_key("\u{F700}", cmd, UP));
+        assert_eq!(*fired.borrow(), [TOP, PANE_UP, TOP]);
         assert!(!f.window.isVisible());
     }
 
@@ -567,6 +651,10 @@ mod macos {
             (
                 "undo_and_redo_through_the_menu",
                 undo_and_redo_through_the_menu,
+            ),
+            (
+                "command_arrows_stay_in_the_field",
+                command_arrows_stay_in_the_field,
             ),
         ];
         for (name, case) in cases {
