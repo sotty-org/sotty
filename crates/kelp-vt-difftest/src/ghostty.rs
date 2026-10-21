@@ -643,6 +643,37 @@ impl Ghostty {
         };
     }
 
+    /// 活动区 (`x`, `y`) 那一格的超链接，没有时返回 None。
+    pub fn hyperlink(&self, x: u16, y: u16) -> Option<String> {
+        let point = GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_ACTIVE,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate { x, y: y.into() },
+            },
+        };
+        let mut gref = GhosttyGridRef {
+            size: size_of::<GhosttyGridRef>(),
+            node: ptr::null_mut(),
+            x: 0,
+            y: 0,
+        };
+        let mut buf = vec![0u8; 4096];
+        let mut len = 0;
+        // SAFETY: grid ref 拿到后立刻读完，期间不修改终端；缓冲区和长度来自同一个 Vec。
+        unsafe {
+            check(
+                ghostty_terminal_grid_ref(self.t, point, &mut gref),
+                "ghostty_terminal_grid_ref",
+            );
+            check(
+                ghostty_grid_ref_hyperlink_uri(&gref, buf.as_mut_ptr(), buf.len(), &mut len),
+                "ghostty_grid_ref_hyperlink_uri",
+            );
+        }
+        buf.truncate(len);
+        (len > 0).then(|| String::from_utf8_lossy(&buf).into_owned())
+    }
+
     /// 清掉活动屏的选区。
     pub fn clear_selection(&mut self) {
         // SAFETY: SELECTION 传 NULL 表示清掉。

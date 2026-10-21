@@ -103,6 +103,40 @@ fn resize_without_scrollback_matches_ghostty() {
     assert!(failures.is_empty(), "kelp ≠ ghostty：\n{failures}");
 }
 
+/// Ghostty 65ff54c6（2026-10-13）：1 行的屏，LF 把光标所在的页修剪掉以后，光标还在用旧页上的样式和
+/// 超链接（libghostty 里是 use-after-free）。它的测试用行数上限 0：按页修剪，带超链接的粗体长行变宽后
+/// 一页装的行数比上限多，写满后整页被修剪。kelp 只有字节上限，上限 0 时滚出去的行马上删掉，和
+/// libghostty 的字节上限 0 一样，所以这里用字节上限：0，以及一个小上限（两边按页修剪的粒度不同，
+/// 只比活动区）。之后写的字要照样是粗体、带同一个超链接。
+#[test]
+fn ghostty_10_13_pruned_cursor_page_keeps_pen() {
+    for bytes in [0, 64 << 10] {
+        let mut k = Kelp::new(3, 1, bytes);
+        let mut g = Ghostty::new(3, 1, Scrollback::Bytes(bytes));
+        let input = format!("\x1b[1m\x1b]8;;http://example.com\x1b\\{}", "a".repeat(103));
+        k.feed(input.as_bytes());
+        g.feed(input.as_bytes());
+        k.resize(80, 1);
+        g.resize(80, 1);
+        // 足够把好几页写满、修剪掉。
+        let lf = "\n".repeat(50_000);
+        k.feed(lf.as_bytes());
+        g.feed(lf.as_bytes());
+        k.feed(b"b");
+        g.feed(b"b");
+        let opts = Compare {
+            history: bytes == 0,
+            ..Compare::default()
+        };
+        let d = diff_with_history(&mut k, &mut g, opts);
+        assert!(d.is_empty(), "上限 {bytes}：kelp ≠ ghostty：{}", d[0]);
+        let x = g.dump().cursor.col - 1;
+        let link = Some("http://example.com".to_string());
+        assert_eq!(g.hyperlink(x, 0), link, "上限 {bytes}：libghostty");
+        assert_eq!(k.hyperlink(x, 0), link, "上限 {bytes}：kelp");
+    }
+}
+
 /// R-27：scrollback 跨好几页时软换行的行改列数，再改回来。每次都逐格比较屏幕和 scrollback。
 #[test]
 fn resize_long_scrollback_matches_ghostty() {

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use kelp_core::{
     CellFlags, ColorKind, GridSize, Identity, Palette, RenderSnapshot, RowFlags, SelectOp,
-    TermConfig, TerminalCore, UnderlineStyle, ViewportScroll,
+    TermConfig, TerminalCore, UnderlineStyle, ViewPoint, ViewportScroll,
 };
 use kelp_vt::Terminal;
 
@@ -89,6 +89,12 @@ impl Kelp {
     /// 视口顶行在整个屏幕里的行号（libghostty 滚动条的 offset）。
     pub fn viewport_top(&self) -> usize {
         self.term.viewport_top()
+    }
+
+    /// 视口 (`x`, `y`) 那一格的超链接，没有时返回 None。
+    pub fn hyperlink(&self, x: u16, y: u16) -> Option<String> {
+        let hit = self.term.hit_test(ViewPoint { row: y, col: x });
+        hit.hyperlink.map(|h| h.uri.to_string())
     }
 
     pub fn select(&mut self, op: SelectOp) {

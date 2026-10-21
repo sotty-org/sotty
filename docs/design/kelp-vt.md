@@ -177,8 +177,10 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 - 已知差异和没覆盖到的，见 §9 第 11 项。
 - §6.3 的现状：
   - 【事实】专项语料里列的情形，由 `RESIZE_CASES` 里的 R 用例（R-26 没写）和 `reflow.rs` 的随机差分覆盖；
-  - 【事实】性质测试（proptest）、完整性检查、Ghostty 10-04 和 10-13 两个回归用例都没有写。随机差分逐格比 libghostty，覆盖了性质 1、3、4 想查的东西，但不是同一种检查；
-  - M3 退出前要不要补，由 orchestrator 定。
+  - 性质测试不写，不为它加 proptest 依赖（orchestrator 定）：随机差分逐格对照 libghostty，性质 1、3、4 想查的东西都比到了，只是检查方式不一样。完整性检查也没有写；
+  - Ghostty 10-04 和 10-13 两个回归用例照行为写成了 difftest 的固定用例，没有照抄代码：
+    - 10-04 是 Ghostty e6db5b63（10-04 提交）。不 reflow 时变窄，切开的宽字符的首格要清掉，之后 ICH、EL 1、IL 不能越界。用例是 `RESIZE_CASES` 的 `ghostty_10_04_cut_wide_head`、`_print`；
+    - 10-13 是 Ghostty 65ff54c6。1 行的屏，光标所在的页被修剪以后，新写的字仍然是粗体、带同一个超链接。用例是 `tests/kelp.rs` 的 `ghostty_10_13_pruned_cursor_page_keeps_pen`。Ghostty 自己的测试用行数上限 0，kelp 只有字节上限，所以这里用字节上限 0 和 64 KiB 两档。
 - 尺寸夹在 2×1 到 2048×1024 之间（`clamp_size`）。最少 2 列是有意的：宽字符要占两格，1 列放不下。【事实】libghostty 允许 1 列，在 1 列里写宽字符时只写一个空的窄格并折行，宽字符本身丢掉（2026-10-21 用 difftest 试过 `a中b`）。实际的窗口不会窄到 1 列，所以不跟。
 
 ### 3.7 宽字符和 grapheme
@@ -512,7 +514,8 @@ pub enum TermEvent {
   2. 任意 resize 序列之后，都能通过完整性检查；
   3. 光标对应的逻辑位置保持不变；
   4. 选区 pin 仍然有效，或者明确标记为失效。
-- 回归用例：Ghostty 10-04（缩窄时宽字符被切开）、10-13（scrollback 修剪和 pin 的关系）。
+- 回归用例：Ghostty 10-04（e6db5b63，缩窄时宽字符被切开）、10-13（65ff54c6，scrollback 修剪掉光标所在的页）。已写成 difftest 的固定用例，见 §3.6。
+- 性质测试：不加 proptest，由随机差分代替（§3.6）。
 
 ### 6.4 Fuzz
 

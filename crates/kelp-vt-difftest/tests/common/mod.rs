@@ -432,6 +432,20 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         &[(12, 6)],
         b"\x1b[?1049lx",
     ),
+    // Ghostty e6db5b63（2026-10-04）：不 reflow 时变窄，切开的宽字符的首格留在新的最后一列，之后把首格
+    // 和下一格配对的操作（ICH、EL 1、IL 时的行移位）越界。首格要和切掉的列一起清掉。
+    (
+        "ghostty_10_04_cut_wide_head",
+        "\x1b[?7laaaaaaaaaaaaaaaaaa一".as_bytes(),
+        &[(19, 6)],
+        b"\x1b[1;19H\x1b[@x\x1b[1;19H\x1b[1K\x1b[Ly",
+    ),
+    (
+        "ghostty_10_04_cut_wide_head_print",
+        "\x1b[?7laaaaaaaaaaaaaaaaaa一".as_bytes(),
+        &[(19, 6)],
+        "\x1b[1;19H中\x1b[1;18H中".as_bytes(),
+    ),
     ("narrow_cols_no_wrap", b"short\r\nline", &[(10, 6)], b"x"),
     (
         "narrow_cols_long_line",
