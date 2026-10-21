@@ -249,6 +249,24 @@ impl SettingsWindow {
                     page.number("text.minimum_contrast", "Minimum Contrast", c.text.minimum_contrast, RATIO, Some("1 turns it off.")),
                     page.toggle("text.bold_is_bright", "Show Bold Text in Bright Colors", c.text.bold_is_bright, None),
                 ]),
+                section("Window", vec![
+                    page.number("window.background_opacity", "Background Opacity", c.window.background_opacity, OPACITY, None),
+                    {
+                        let mut blur = page.toggle("window.background_blur", "Blur Background", c.window.background_blur, Some("Takes effect when the background is translucent."));
+                        // 不透明时模糊不起作用（全屏、减少透明度这些运行时的情况不管）。
+                        if c.window.background_opacity >= 1.0 {
+                            blur["disabled"] = json!(true);
+                        }
+                        blur
+                    },
+                    {
+                        let mut glass = page.toggle("sidebar.glass", "Liquid Glass Sidebar", c.sidebar.glass, Some("Applies when tabs are on the side. Needs macOS 26 or later."));
+                        // 系统版本由 Swift 判断。打开"减少透明度"时不灰：kelp 自动退回纯色，
+                        // 关掉以后又恢复，用户的设置不用动。
+                        glass["min_macos"] = json!(26);
+                        glass
+                    },
+                ]),
             ],
         })
     }
@@ -382,6 +400,11 @@ const RATIO: Shown = Shown {
     unit: "",
     decimals: 1,
 };
+const OPACITY: Shown = Shown {
+    control: "slider",
+    unit: "",
+    decimals: 2,
+};
 
 fn section(title: &str, items: Vec<Value>) -> Value {
     json!({ "title": title, "items": items })
@@ -461,6 +484,9 @@ const KEYS: &[(&str, Kind)] = &[
     ("cursor.blink", Kind::Bool),
     ("cursor.style", Kind::Choice),
     ("window.tab_position", Kind::Choice),
+    ("window.background_opacity", Kind::Number),
+    ("window.background_blur", Kind::Bool),
+    ("sidebar.glass", Kind::Bool),
     ("shell.integration", Kind::Bool),
     ("selection.copy_on_select", Kind::Bool),
 ];
@@ -777,6 +803,9 @@ mod tests {
                 "Fallback Fonts",
                 "Minimum Contrast",
                 "Show Bold Text in Bright Colors",
+                "Background Opacity",
+                "Blur Background",
+                "Liquid Glass Sidebar",
             ]
         );
         let tabs = item(&view, "window.tab_position");
@@ -873,6 +902,9 @@ mod tests {
             ("text.bold_is_bright", json!(true)),
             ("window.tab_position", json!("left")),
             ("cursor.style", json!("bar")),
+            ("window.background_opacity", json!(0.8)),
+            ("window.background_blur", json!(true)),
+            ("sidebar.glass", json!(false)),
             ("shell.integration", json!(false)),
             ("selection.copy_on_select", json!(true)),
             ("theme", json!("Nord")),
@@ -922,6 +954,7 @@ mod tests {
             ("font.fallback", json!(vec!["Menlo"; 17])),
             ("window.tab_position", json!("bottom")),
             ("cursor.style", json!("beam")),
+            ("window.background_opacity", json!(1.5)),
             ("theme", json!("No Such Theme")),
             ("theme", json!({ "light": "Nord" })),
             ("window.sidebar_width", json!(200)),
@@ -1094,6 +1127,32 @@ mod tests {
     }
 
     /// 侧栏的说明只在 tab 放在侧边时出现。
+    /// 不透明时 Blur Background 灰掉；Liquid Glass Sidebar 交给 Swift 按系统版本判断。
+    #[test]
+    fn blur_is_disabled_while_the_background_is_opaque() {
+        let home = Home::new(None);
+        let view = home.window().view();
+        assert_eq!(item(&view, "window.background_blur")["disabled"], true);
+        assert_eq!(item(&view, "sidebar.glass")["min_macos"], 26);
+        assert_eq!(item(&view, "sidebar.glass")["disabled"], Value::Null);
+        let opacity = item(&view, "window.background_opacity");
+        assert_eq!(
+            (
+                &opacity["min"],
+                &opacity["max"],
+                &opacity["step"],
+                &opacity["control"]
+            ),
+            (&json!(0.0), &json!(1.0), &json!(0.05), &json!("slider"))
+        );
+        let home = Home::new(Some("[window]\nbackground_opacity = 0.8\n"));
+        let view = home.window().view();
+        assert_eq!(
+            item(&view, "window.background_blur")["disabled"],
+            Value::Null
+        );
+    }
+
     #[test]
     fn the_sidebar_note_follows_the_tab_position() {
         let home = Home::new(Some("[window]\ntab_position = \"right\"\n"));

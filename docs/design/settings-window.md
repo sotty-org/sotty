@@ -230,3 +230,7 @@ pub enum ApplyError {
      - Appearance 页 Cursor 一节的 "Cursor Style" 改成 Bar，config.toml 多出 `[cursor] style = "bar"`；开着的每个 tab、每个分屏 pane 的光标马上变成竖线，新开的 tab 也是竖线；改成 Underline 同样；
      - 在一个 pane 里跑 `printf '\e[2 q'`（程序要方块），再把设置改成 Underline：这个 pane 仍是方块，别的 pane 变下划线；在这个 pane 里跑 `printf '\e[0 q'` 后变成下划线；
      - 跑 `vim`：插入模式的光标形状照 vim 的设置走，退出 vim 后回到设置的形状（vim 退出时会发 DECSCUSR 0 的话）。
+  10. Window 一节（dev/kelp-appearance-window）：
+     - 默认（不透明）时 "Blur Background" 是灰的；把 "Background Opacity" 拖到 0.8，松手后 config.toml 写进 `background_opacity = 0.8`，终端背景变半透明，"Blur Background" 变成可点；打开它，桌面在背景后面变模糊；拖回 1，它又灰掉；
+     - "Liquid Glass Sidebar"：macOS 26 及以上可点，以下是灰的；tab 放到左边或右边时，侧栏是玻璃。玻璃的绘制要等 dev/kelp-sidebar-anim 合进 main 才接上，在那之前只看开关能不能写进 `[sidebar] glass`；
+     - 打开系统设置里的"减少透明度"：开关不灰，侧栏和背景变成不透明；关掉后恢复。

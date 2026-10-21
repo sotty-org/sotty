@@ -222,8 +222,8 @@ public func kelpSettingsTestPerform(
 }
 
 /// 测试用：`what` 是 "state" 时，Swift 解码出来的状态再编成 JSON（snake_case）；是 "ui" 时，
-/// Swift 自己的状态（选中的页、高亮的行、搜索结果的 id）。写进 `buffer`（NUL 结尾），返回需要的
-/// 字节数（不含 NUL）。比 `capacity` 大时什么也不写。
+/// Swift 自己的状态（选中的页、高亮的行、搜索结果的 id、灰掉的行）。写进 `buffer`（NUL 结尾），
+/// 返回需要的字节数（不含 NUL）。比 `capacity` 大时什么也不写。
 @_cdecl("kelp_settings_test_state")
 public func kelpSettingsTestState(
     _ what: UnsafePointer<CChar>, _ buffer: UnsafeMutablePointer<CChar>, _ capacity: Int
@@ -237,6 +237,11 @@ public func kelpSettingsTestState(
                 "page": model.page ?? NSNull(),
                 "highlight": model.highlight ?? NSNull(),
                 "results": model.results.map(\.id),
+                "disabled": model.state.pages.flatMap { page in
+                    page.sections.flatMap { section in
+                        section.items.filter { isDisabled($0, in: model.state) }.map { rowID(page, section, $0) }
+                    }
+                },
             ]
             data = try? JSONSerialization.data(withJSONObject: ui, options: [.sortedKeys])
         } else {

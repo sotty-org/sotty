@@ -270,6 +270,43 @@
               }
             ],
             "title": "Text"
+          },
+          {
+            "items": [
+              {
+                "control": "slider",
+                "decimals": 2,
+                "key": "window.background_opacity",
+                "kind": "number",
+                "max": 1.0,
+                "min": 0.0,
+                "note": null,
+                "problem": null,
+                "step": 0.05,
+                "title": "Background Opacity",
+                "unit": "",
+                "value": 1.0
+              },
+              {
+                "disabled": true,
+                "key": "window.background_blur",
+                "kind": "toggle",
+                "note": "Takes effect when the background is translucent.",
+                "problem": null,
+                "title": "Blur Background",
+                "value": false
+              },
+              {
+                "key": "sidebar.glass",
+                "kind": "toggle",
+                "min_macos": 26,
+                "note": "Applies when tabs are on the side. Needs macOS 26 or later.",
+                "problem": null,
+                "title": "Liquid Glass Sidebar",
+                "value": true
+              }
+            ],
+            "title": "Window"
           }
         ],
         "title": "Appearance"
@@ -823,6 +860,43 @@
               }
             ],
             "title": "Text"
+          },
+          {
+            "items": [
+              {
+                "control": "slider",
+                "decimals": 2,
+                "key": "window.background_opacity",
+                "kind": "number",
+                "max": 1.0,
+                "min": 0.0,
+                "note": null,
+                "problem": null,
+                "step": 0.05,
+                "title": "Background Opacity",
+                "unit": "",
+                "value": 1.0
+              },
+              {
+                "disabled": true,
+                "key": "window.background_blur",
+                "kind": "toggle",
+                "note": "Takes effect when the background is translucent.",
+                "problem": null,
+                "title": "Blur Background",
+                "value": false
+              },
+              {
+                "key": "sidebar.glass",
+                "kind": "toggle",
+                "min_macos": 26,
+                "note": "Applies when tabs are on the side. Needs macOS 26 or later.",
+                "problem": null,
+                "title": "Liquid Glass Sidebar",
+                "value": true
+              }
+            ],
+            "title": "Window"
           }
         ],
         "title": "Appearance"
@@ -1360,6 +1434,43 @@
               }
             ],
             "title": "Text"
+          },
+          {
+            "items": [
+              {
+                "control": "slider",
+                "decimals": 2,
+                "key": "window.background_opacity",
+                "kind": "number",
+                "max": 1.0,
+                "min": 0.0,
+                "note": null,
+                "problem": null,
+                "step": 0.05,
+                "title": "Background Opacity",
+                "unit": "",
+                "value": 1.0
+              },
+              {
+                "disabled": true,
+                "key": "window.background_blur",
+                "kind": "toggle",
+                "note": "Takes effect when the background is translucent.",
+                "problem": null,
+                "title": "Blur Background",
+                "value": false
+              },
+              {
+                "key": "sidebar.glass",
+                "kind": "toggle",
+                "min_macos": 26,
+                "note": "Applies when tabs are on the side. Needs macOS 26 or later.",
+                "problem": null,
+                "title": "Liquid Glass Sidebar",
+                "value": true
+              }
+            ],
+            "title": "Window"
           }
         ],
         "title": "Appearance"
@@ -1897,6 +2008,43 @@
               }
             ],
             "title": "Text"
+          },
+          {
+            "items": [
+              {
+                "control": "slider",
+                "decimals": 2,
+                "key": "window.background_opacity",
+                "kind": "number",
+                "max": 1.0,
+                "min": 0.0,
+                "note": null,
+                "problem": null,
+                "step": 0.05,
+                "title": "Background Opacity",
+                "unit": "",
+                "value": 1.0
+              },
+              {
+                "disabled": true,
+                "key": "window.background_blur",
+                "kind": "toggle",
+                "note": "Takes effect when the background is translucent.",
+                "problem": null,
+                "title": "Blur Background",
+                "value": false
+              },
+              {
+                "key": "sidebar.glass",
+                "kind": "toggle",
+                "min_macos": 26,
+                "note": "Applies when tabs are on the side. Needs macOS 26 or later.",
+                "problem": null,
+                "title": "Liquid Glass Sidebar",
+                "value": true
+              }
+            ],
+            "title": "Window"
           }
         ],
         "title": "Appearance"
