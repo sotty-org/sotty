@@ -1,0 +1,49 @@
+# Kelp settings. Each setting below is commented out and shows its default value.
+# To change one, remove the leading "# " from it and from its [section] line.
+# Kelp applies changes when you save.
+
+# A theme name or path, or { light, dark } to follow the system appearance.
+# theme = { light = "Kelp Light", dark = "Kelp Dark" }
+
+# [font]
+
+# Font family name.
+# family = "Menlo"
+
+# Font size in points.
+# size = 13
+
+# Fonts to try, in order, for characters the main font lacks.
+# fallback = []
+
+# Line height, as a multiple of the font's own line height.
+# cell_height = 1
+
+# [text]
+
+# Minimum contrast between text and background, from 1 (off) to 21.
+# minimum_contrast = 1.1
+
+# Show bold text in colors 0–7 with the bright colors 8–15.
+# bold_is_bright = false
+
+# [cursor]
+
+# Blink the cursor.
+# blink = true
+
+# [window]
+
+# Where tabs go: top, left or right.
+# tab_position = "top"
+
+# Width of the tab sidebar in points, when tabs are on the left or right.
+# sidebar_width = 220
+
+# [shell]
+
+# Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.
+# integration = true
+
+# [colors.terminal] and [colors.ui] override single colors of the theme,
+# with the same keys as a theme file.

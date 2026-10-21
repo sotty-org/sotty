@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use kelp_import::cli::{Env, run};
 use kelp_import::otty::{self, OttyTheme};
-use kelp_import::{Kind, ThemeChoice, ThemeRef};
+use kelp_import::{Kind, Origin, ThemeChoice, ThemeRef};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/otty")
@@ -74,7 +74,7 @@ fn the_fixture_converts_as_documented() {
     );
     let stems = imp.wanted_stems();
     assert_eq!(stems, ["harbor-night", "nord-otty"]);
-    let text = imp.config_text(&stems).unwrap();
+    let text = imp.config_text(&stems, Origin::Command).unwrap();
     for line in [
         "theme = { light = \"harbor-night\", dark = \"nord-otty\" }",
         "family = \"Example Mono NF Medium\"",
@@ -95,7 +95,7 @@ fn the_fixture_converts_as_documented() {
     // 生成的配置是合法的 TOML。
     let _: toml::Table = text.parse().unwrap();
 
-    let nord = &imp.themes[1].text;
+    let nord = &imp.themes[1].body;
     assert!(nord.contains("name = \"Nord Otty\""), "{nord}");
     assert!(
         nord.contains("appearance = \"dark\""),
@@ -103,7 +103,7 @@ fn the_fixture_converts_as_documented() {
     );
     // [titlebar] 是 none，退到 [sidebar]。
     assert!(nord.contains("chrome_background = \"#3b4252\""), "{nord}");
-    let harbor = &imp.themes[0].text;
+    let harbor = &imp.themes[0].body;
     // rgba(255,255,255,0.10) 叠在 #0f1720 上。
     assert!(
         harbor.contains("chrome_background = \"#272f37\""),
@@ -115,7 +115,7 @@ fn the_fixture_converts_as_documented() {
         "{harbor}"
     );
     for t in &imp.themes {
-        let _: toml::Table = t.text.parse().unwrap();
+        let _: toml::Table = t.text(kelp_import::Origin::Command).parse().unwrap();
     }
 
     let find = |kind: Kind, needle: &str| {
@@ -162,7 +162,7 @@ fn bundled_theme_is_referenced_when_otty_has_no_file() {
     );
     assert!(imp.themes.is_empty());
     assert!(
-        imp.config_text(&[])
+        imp.config_text(&[], Origin::Command)
             .unwrap()
             .contains("theme = \"Dracula\"")
     );

@@ -2,27 +2,36 @@
 //!
 //! - [`otty`]、[`ghostty`]、[`itermcolors`]：纯函数，输入文件内容，输出 [`Import`]（配置片段、主题文件、报告）；
 //! - [`write`]：按 [`Import`] 写文件，不覆盖任何已有的文件；
-//! - [`cli`]：`kelp import …` 的参数和流程，`kelp` 命令只把参数交过来。
+//! - `load`：读来源的文件、跟随 Ghostty 的 config-file，转成 [`Import`]，下面两个共用；
+//! - [`cli`]：`kelp import …` 的参数和流程，`kelp` 命令只把参数交过来；
+//! - `session`（feature `session`）：设置窗口的 Import 页用，确认后把设置合并进已有的 `config.toml`。
 //!
-//! 这个 crate 链接进 `kelp` 命令（hook 每个事件都会启动一次），只依赖 toml 和 libc，不依赖
-//! kelp-render。自带主题的名单和配置目录的取法因此在这里各留一份，kelp-app 有测试保证一致。
+//! 这个 crate 链接进 `kelp` 命令（hook 每个事件都会启动一次），只依赖 toml 和 libc（`session`
+//! 另加 toml_edit，`kelp` 命令不打开），不依赖 kelp-render。自带主题的名单和配置目录的取法因此
+//! 在这里各留一份，kelp-app 有测试保证一致。
 
 pub mod cli;
 mod color;
+#[cfg(feature = "session")]
+mod commented;
 mod common;
 pub mod ghostty;
 mod input;
 pub mod itermcolors;
 mod lenient;
+mod load;
 pub mod otty;
 mod plist;
 mod report;
+#[cfg(feature = "session")]
+pub mod session;
 mod toml_out;
 pub mod write;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
+pub use load::Env;
 pub use report::{Entry, Kind, Report, is_bidi_control};
 
 /// Kelp 认的字号（pt），和 kelp-app 的 `config::MIN_FONT_SIZE..=MAX_FONT_SIZE` 相同。超出的值
@@ -133,22 +142,57 @@ pub struct Settings {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThemeFile {
     pub stem: String,
-    /// 文件的全部内容。
-    pub text: String,
+    /// 来源，写在文件头里，比如 `Otty (nord.ottytheme)`（已经清理过，可以放进注释）。
+    pub source: String,
+    /// 文件头之后的内容。
+    pub body: String,
+}
+
+impl ThemeFile {
+    /// 文件的全部内容。文件头说明从哪里导入、在哪里导入的。
+    pub fn text(&self, origin: Origin) -> String {
+        let by = match origin {
+            Origin::Command => "by `kelp import`",
+            Origin::Settings => "in Kelp settings",
+        };
+        format!("# Imported from {} {by}.\n\n{}", self.source, self.body)
+    }
+
+    /// 写的时候用的内容：先是 `origin` 的，再是另一种。已有的文件和哪一种相同都算同一个主题
+    /// （先用 `kelp import`、再在设置窗口里导入同一个主题时，不另写一份）。
+    pub(crate) fn texts(&self, origin: Origin) -> [String; 2] {
+        let other = match origin {
+            Origin::Command => Origin::Settings,
+            Origin::Settings => Origin::Command,
+        };
+        [self.text(origin), self.text(other)]
+    }
+}
+
+/// 谁在导入，决定配置片段开头的注释怎么写。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// `kelp import`：报告打印在终端里。
+    Command,
+    /// 设置窗口：报告在窗口里。
+    Settings,
 }
 
 impl Import {
     /// 按主题文件最终的名字（和 `themes` 一一对应）生成配置片段。只导入主题时为 None。
-    pub fn config_text(&self, stems: &[String]) -> Option<String> {
+    pub fn config_text(&self, stems: &[String], origin: Origin) -> Option<String> {
         let s = self.settings.as_ref()?;
         let name = |r: &ThemeRef| match r {
             ThemeRef::Builtin(name) => (*name).to_owned(),
             ThemeRef::File(i) => stems.get(*i).cloned().unwrap_or_default(),
         };
-        let mut out = format!(
-            "# Imported from {} by `kelp import`. Check the report printed with it for settings\n# that were changed or left out.\n",
-            s.source
-        );
+        let mut out = match origin {
+            Origin::Command => format!(
+                "# Imported from {} by `kelp import`. Check the report printed with it for settings\n# that were changed or left out.\n",
+                s.source
+            ),
+            Origin::Settings => format!("# Imported from {} in Kelp settings.\n", s.source),
+        };
         match &s.theme {
             Some(ThemeChoice::Fixed(r)) => {
                 out += &format!("theme = {}\n", toml_out::string(&name(r)));

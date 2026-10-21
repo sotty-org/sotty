@@ -1,0 +1,177 @@
+# Settings 窗口
+
+负责人：kelp-e2（kelp-22）。状态：选型已定（Swift + SwiftUI，用户 2026-10-21 定），最小验证在 dev/kelp-swift-spike 上（§2.1）。界面原型在 scratchpad 里（不进仓库），路径见给 orchestrator 的消息。
+
+## 1. 要做什么
+
+用户的要求，kelp-f6 转述：Settings…（⌘,）不再直接打开配置文件，改成打开一个设置窗口。第一版只做 Import 页：
+
+- 列出探测到的来源：Otty、Ghostty、iTerm2 的 `.itermcolors`；
+- 先给预览：哪些设置会导入、哪些会跳过，以及原因；
+- 用户确认后才写入。写之前先备份 `config.toml`，写的时候保留用户配置里的注释；
+- 窗口里另放一个 "Open settings file" 按钮，保留现在 ⌘, 打开配置文件的功能。
+
+UI 文案用英文、sentence case，不用感叹号，不用 sparkles 图标。
+
+## 2. 技术选型
+
+**已定：Swift + SwiftUI**（用户定）。下面先是最初比较的三种做法和当时的推荐，留作记录；为什么改成 SwiftUI、验证的结果见 §2.1。
+
+三种做法：
+
+- 原生 AppKit：用 objc2 写，放在 kelp-platform；
+- WKWebView 加载本地 HTML；
+- 用 wgpu 自己画。
+
+| | 原生 AppKit（objc2） | WKWebView + 本地 HTML | wgpu 自绘 |
+|---|---|---|---|
+| 外观 | 系统控件。深浅色、强调色、"增加对比度"、系统字号都自动跟随，和 Finder、系统设置看起来是一类东西 | 可以做得像，但不是系统控件。滚动条、焦点环、按钮按下的样子、`<select>` 弹出来的菜单都和原生有差别；深色模式要靠 `prefers-color-scheme` 自己配色 | 全部自己画。能和 tab 栏的风格一致，但不像系统设置 |
+| 输入法 | `NSTextField` 自带 | WebKit 自带 | 表单控件没有输入法。终端用的那套 `NSTextInputClient` 只服务网格，输入框得另做一份 |
+| 辅助功能（VoiceOver、键盘导航） | 自带。Tab 切换焦点、VoiceOver 读控件和标签 | WebKit 会把网页的 AX 树交给 VoiceOver。用语义化的 HTML 和 `<label>` 基本可用 | 没有。要自己实现 NSAccessibility 协议，工作量很大 |
+| 开发量【估计】 | 中等。objc2 写 AppKit 比较啰嗦：每个控件都是 unsafe 调用，按钮的 target/action 要用 `define_class!`，列表要写 data source。Import 页（来源列表、报告列表、三个按钮）大约 2–3 天；以后每加一页，都要继续写控件代码 | 页面本身最快，HTML/CSS 半天就能出样子。但要另做一个 Rust↔JS 的桥：`WKScriptMessageHandler` 收消息，`evaluateJavaScript` 回传，中间用 JSON，再加上安全限制（只加载打包进来的文件，禁止跳转和外部请求）。大约 2 天 | 最多。布局、滚动、列表、按钮、焦点、键盘导航、输入框都要从头写。超过一周 |
+| 启动开销 | 几乎为零：同一个进程里建几个 NSView | 【事实】WKWebView 在单独的 WebContent 进程里渲染，每个 web view 至少多一个进程。【待测】第一次打开要多久、多占多少内存，没量过；【推断】冷启动会有几百毫秒，内存多几十 MB | 同一个进程。要给新窗口建一个 wgpu surface，设备可以和终端窗口共用 |
+| 能不能离屏测试 | 能。【事实】kelp-platform 已经有建不显示的 NSWindow、在进程内合成 NSEvent 的测试（`tests/macos_titlebar.rs`、`tests/macos_menu.rs`），可以查控件的状态、调它的 action | 桥和数据可以用 Rust 单测；页面里的 JS 逻辑没有现成的测试设施（仓库里没有 JS 工具链）；要测页面，就得在 run loop 里起一个不显示的 WKWebView，异步等加载完 | 渲染能离屏（kelp-render 已有离屏测试），交互逻辑是纯 Rust，好测。缺的输入法和辅助功能本来就测不了 |
+| 新增依赖和许可 | 不新增 crate。objc2-app-kit 0.3.2 已在用（`Zlib OR Apache-2.0 OR MIT`），可能要打开更多 feature | 要加 objc2-web-kit。【推断】它和 objc2-app-kit 同属 objc2 项目，许可应该也是 `Zlib OR Apache-2.0 OR MIT`，在 deny.toml 的白名单里。这次没下载核对，加之前要跑 `cargo deny check licenses` | 不新增 |
+| 以后上 Windows、Linux | 每个平台各写一套（Win32/WinUI、GTK） | HTML 可以复用。Windows 用 WebView2，Linux 用 WebKitGTK，桥接每个平台写一份 | 一份代码三个平台都能用，但输入法和辅助功能在每个平台都要自己补 |
+| 参考 | 系统设置、Terminal.app、Ghostty 的设置都是原生的 | 【实测】Otty.app 的 `Contents/Resources/` 里有 `settings-ui.html`，它的可执行文件链接了 WebKit 和 SwiftUI。【推断】它的设置页是 web view 里的 HTML（只看了文件名和链接的库，没看代码） | — |
+
+**最初的推荐：原生 AppKit（objc2）。**（已被 §2.1 取代）
+
+1. 设置窗口用户不常开，最要紧的是像个 Mac app，而且对 VoiceOver、键盘、输入法都可用。原生在这几项上不用额外花功夫，另外两种都要补。
+2. 没有新依赖，不多起进程，测试的路子和 kelp-platform 现有的一样，可以在进程内离屏测。
+3. 难的部分不在 UI。来源探测、预览、备份、保留注释的合并，都放在 kelp-import 里，和平台无关（§3），UI 只负责显示结果和收集"确认"。以后上 Windows、Linux 时，UI 这层薄，重写的成本可控。
+4. 代价：每加一页设置都要写 objc2 控件代码，比写 HTML 慢。如果以后设置页会很多（外观、字体、快捷键编辑器……），并且很看重三个平台共用一份界面，WKWebView 更合适，这一点请用户定。
+
+### 2.1 改成 Swift + SwiftUI
+
+**为什么从 objc2 换过来。** 最初推荐原生 AppKit，看重的是系统控件、辅助功能、输入法都现成，代价是每个控件都要在 Rust 里写 unsafe 的 objc2 调用（§2 第 4 条）。SwiftUI 保留了前一半：它在 macOS 上的控件就是系统的控件，深浅色、强调色、VoiceOver、键盘导航、输入法都不用额外做。后一半没有了：一页设置是几十行声明式的代码，不再要 target/action、`define_class!`、data source。`Form` 的 `.grouped` 样式和系统设置看起来是同一类东西。代价是：
+
+- 构建要用 Xcode 或 Command Line Tools 里的 `swiftc`（AGENTS.md 已写）；
+- Rust 和 Swift 之间要手写一层 C ABI；
+- SwiftUI 的控件在进程内的测试里按不到（见下）。
+
+**做法**（`crates/kelp-settings-ui`，只有 kelp-app 依赖它，`kelp` 命令不链接 Swift）：
+
+- build.rs 用 `xcrun swiftc` 把 `swift/Settings.swift` 编成静态库放进 OUT_DIR。不是 macOS 时什么都不编。不用第三方 Swift 包，也不用 swift-bridge 这类生成绑定的 crate。
+  - 目标的最低系统取 `MACOSX_DEPLOYMENT_TARGET`，没设时用 14.0。
+  - 重编的条件：源码、`DEVELOPER_DIR`、`SDKROOT`、`MACOSX_DEPLOYMENT_TARGET`、swiftc 本身、SDK 的 `SDKSettings.json` 变了。
+  - swiftc 超过 10 分钟就杀掉，打印完整的命令。
+  - 模块缓存放在 OUT_DIR 里，【实测】每个约 140 MB，debug 和 release 各一份。
+  - 测试用的入口（`kelp_settings_test_open_settings_file`）只编进非 release 构建（`-D KELP_TEST_HOOKS`，Rust 一侧是 cfg `kelp_settings_test_hooks`）。
+- 别的窗口在前面时：菜单项的 target 是 app 自己，不拦的话 ⌘W 会关掉终端的 tab。key window 不是终端窗口（或终端窗口上的 sheet）时，⌘W 关在前面的窗口；作用在终端上的命令变灰、不执行；Settings、Reload configuration、Quit 照常。规则在 kelp-app 的 `commands::elsewhere`，判断 key window 用 `kelp_platform::key_window_is_elsewhere`。
+- 桥接：Rust→Swift 是 `kelp_settings_open(json, callback, show)`（`@_cdecl`）；Swift→Rust 是一个 C 函数指针，参数是 JSON。字符串都由调用方拥有，只在那一次调用里有效，对方自己拷一份，谁也不释放对方的内存。回调在主线程上，Rust 一侧经 EventLoopProxy 发 `UserEvent::SettingsEvent` 回到 App。
+- 窗口：在 winit 的 NSApplication 里，用 `NSHostingController` 把 SwiftUI 的 `Form`（一个 Toggle、一个 "Open settings file" 按钮）放进 NSWindow，接在 ⌘, 上。按钮保留了原来 ⌘, 打开配置文件的功能。
+
+**验证结果**（dev/kelp-swift-spike，9c37bebb）：
+
+- 【实测】`cargo build`、`cargo test --workspace --all-features`（66 组全部通过）、两种 clippy `-D warnings`、`cargo deny check licenses` 都通过。
+- 【实测】kelp-f6 的 run_checks.sh（orchestrator 放在自己 scratchpad 里的脚本，不在仓库里；在导出的副本上跑，共享 target，CARGO_INCREMENTAL=0）：fmt 通过，clippy 没有输出，874 个测试全部通过，licenses ok。`scripts/package-macos.sh` 打包成功，`codesign --verify --strict --deep` 通过；包里的 `kelp` 命令行没有任何 Swift 引用。
+- 【实测】release 二进制只链接 `/usr/lib/swift` 下的 Swift 库（绝对路径）和 `/System/Library/Frameworks` 下的 SwiftUI 等系统库，minos 14.0。Swift 运行时是系统自带的，不打包，third-party-licenses.sh 不用改。
+- **坑 1（rpath）**：日常的 debug 构建用 rustc 默认的最低系统 11.0 链接，SDK 的 `libswift_Concurrency.tbd` 带 `$ld$previous`，在 12.0 以下记成 `@rpath/libswift_Concurrency.dylib`，可执行文件启动时 dyld 找不到它。解决：kelp-settings-ui 和 kelp-app 的 build.rs 都加 rpath `/usr/lib/swift`（依赖 crate 的 link-arg 不会传给下游，所以 kelp-app 要自己加）。打包时最低系统是 14.0，记的是绝对路径，这条 rpath 用不上。另外不能把工具链 `usr/lib` 下给旧系统回退部署的目录加进库搜索路径（【实测】`libswift_Concurrency.dylib` 在 `usr/lib/swift-5.5/macosx`）：那里的同名 dylib 链进去以后同样变成 `@rpath`。
+  - 【实测，ac9】用 `.cargo/config.toml` 的 `[env] MACOSX_DEPLOYMENT_TARGET` 代替 rpath 不行：shell 里设的值会盖掉它，用 `--manifest-path` 从别的目录构建时也读不到。所以保留两处 rpath。
+- **坑 2（测试）**：SwiftUI 的按钮是自己画的，不是 NSButton。窗口不显示时，辅助功能树也是空的，所以进程内的测试按不到这个按钮。测试的做法：建窗口但不显示，排版，然后直接调用按钮背后的方法，检查 JSON 经回调回到了 Rust。按钮和方法之间那一行连线，留给手动验证。
+- **构建耗时**【实测，机器负载 12–17，其他会话也在构建，数字偏噪】：
+  - 干净的 debug 构建 kelp-app，交替各量两次：main 28.6 s、25.4 s，spike 26.3 s、36.3 s，差别在噪声之内。
+  - 从 `--timings` 看，Swift 那一步（build script）要 13.8 s，大部分是在 OUT_DIR 里给 SwiftUI 建模块缓存。它和 Rust 的 crate 并行编，两次都在 kelp-render 编完之前就结束了，不在关键路径上。
+  - 增量：只改 Swift 源码时 1.3–1.6 s（重编 Swift、重新链接 kelp-app）；改 app.rs 时 0.9–1.1 s，和 main 的 0.7–1.2 s 一样（Rust 改动不会触发 swiftc）。
+- **体积**【实测】：release 的 kelp-app 从 9,199,488 字节变成 9,287,440 字节，多 87,952 字节（约 86 KB）。
+- **第一次打开**【实测，release，测试进程里，建窗口不显示】：5 次中，建窗口 71–110 ms，加上排版 82–119 ms；进程内存（phys_footprint）多 11.7–12.1 MB；再打开（复用窗口）0.4–0.8 ms。【推断】测试进程里 AppKit 也是冷的，真正的 app 里 AppKit 已经起来了，应该会快一些，这个没量。第一次打开会让主线程停 100 ms 左右，只发生一次。【推断】可以接受，没有在真实 app 里量过用户的感受；如果要更快，可以在空闲时预先建好窗口。
+- 【待验证，交给用户手动跑】见 dev/kelp-swift-spike 的提交说明和给 orchestrator 的消息：⌘, 打开窗口；再按一次 ⌘, 时把窗口带到前面、不新建；Toggle 能切换；按 "Open settings file" 会在编辑器里打开配置文件；深色模式下的外观；关掉窗口后再按 ⌘, 能重新打开。另加（78424274 之后）：设置窗口在前面时，⌘W 关掉设置窗口、终端的 tab 还在；⌘T、⌘K、⌘+ 在菜单里是灰的、按了没反应；⌘, 和 ⌘Q 照常。
+
+【待定】iTerm2 的 `.itermcolors` 没有固定的存放位置，用户下载到哪里都有可能。我的建议是 Import 页给 iTerm2 放一个 "Choose file…" 按钮（NSOpenPanel），不去扫 `~/Downloads`。iTerm2 自己的配置（`com.googlecode.iterm2.plist` 里的配色和字体）是另一种格式，这一版不做。
+
+## 3. kelp-import 给 UI 用的 API
+
+`cli.rs` 是给命令行写的：结果直接打印到 stdout/stderr；写文件时不碰已有的 `config.toml`，另写一份 `config.imported.toml`。UI 需要结构化的数据，还要把设置合并进已有的 `config.toml`。读文件和转换挪到了 `load`，命令行和 UI 共用这一份，两条路径读到的内容一致。UI 用的接口放在 `kelp_import::session`，在 feature `session` 后面，只有 kelp-app 打开（`kelp` 命令不链接 toml_edit）。下面是已实现的接口（`crates/kelp-import/src/session.rs`）：
+
+```rust
+/// 探测用的环境：HOME、XDG_CONFIG_HOME。测试里注入临时目录。
+pub struct Env { pub home: Option<OsString>, pub xdg_config_home: Option<OsString> }
+
+pub enum SourceKind { Otty, Ghostty, ItermColors }
+
+/// 一个可以导入的来源。files 是探测到的文件，给用户看；空的表示没找到。
+pub struct Source { pub kind: SourceKind, pub files: Vec<PathBuf>, /* 内部：读哪个文件 */ }
+impl Source { pub fn found(&self) -> bool; }
+
+/// 探测 Otty、Ghostty 的默认配置，各返回一项。只看文件在不在，不解析。
+pub fn detect(env: &Env) -> Vec<Source>;
+/// 用户选的 .itermcolors。
+pub fn itermcolors_source(path: &Path) -> Source;
+/// 给用户看的路径，家目录写成 ~。
+pub fn display_path(path: &Path, env: &Env) -> String;
+
+/// 读来源并转换，再和配置目录里现有的文件比较。只读，不写任何文件。Err 是给用户看的说明。
+pub fn preview(source: &Source, env: &Env, config_dir: &Path) -> Result<Preview, String>;
+
+pub struct Preview {
+    pub report: Report,                 // 现有的：mapped / approximate / skipped + 原因
+    pub read_from: Vec<String>,         // 读过的文件（Ghostty 含 config-file 引用的）
+    pub themes: Vec<ThemePlan>,         // { path, reused, renamed }
+    pub config: ConfigPlan,
+    // 内部：导入结果、预览时 config.toml 的内容（apply 时用来检查有没有被改过）
+}
+impl Preview { pub fn has_changes(&self) -> bool; }   // false 时 Import 按钮灰着
+
+pub enum ConfigPlan {
+    Nothing,                                          // 只导入主题
+    Create { path: PathBuf },                         // 没有 config.toml：新建
+    Merge { path: PathBuf, changes: Vec<KeyChange> }, // changes 为空：值都已经一样
+    Blocked { path: PathBuf, reason: String },        // 语法错误、不是普通文件、读不了：不写
+}
+
+/// 一个键的改动：key 是点分的全名（"font.family"），值是 TOML 写法；old 为 None 表示新加的键。
+pub struct KeyChange { pub key: String, pub old: Option<String>, pub new: String }
+
+/// 按预览写入：检查 config.toml 没变 → 临时文件和备份 → 主题文件 → 再检查一次 → rename。
+pub fn apply(preview: &Preview, config_dir: &Path, now: SystemTime) -> Result<Applied, ApplyError>;
+pub struct Applied { pub themes: Vec<Placed>, pub config: Option<PathBuf>, pub backup: Option<PathBuf> }
+/// wrote：失败前已经新写的主题文件，UI 要告诉用户。config.toml 在任何错误下都没有被改。
+pub enum ApplyError {
+    ChangedSincePreview { wrote: Vec<PathBuf> },
+    Blocked(String),
+    Failed { reason: String, wrote: Vec<PathBuf> },
+}
+```
+
+写入规则：
+
+- **顺序**：先做所有不写文件的检查；再写好临时文件和备份（这时还没有替换任何东西，失败就删掉它们）；然后才写主题；最后 rename。所以 Create 冲突、备份名用尽、临时文件写不了时，主题都还没写。
+- **主题文件**：和现在一样，用 `create_new` 新建；重名但内容不同时换名（`-2`、`-3`……），内容相同时直接复用。文件头写明导入的地方（`by \`kelp import\`` 或 `in Kelp settings`）；已有的文件和两种文件头中任何一种的内容相同，都算同一个主题，直接复用。
+- **预览之后配置被改过**：`apply` 开始时重新读一遍 `config.toml`。和预览时不同（用户在编辑器里改过、热重载写过、换成了指向别处的链接），就报 `ApplyError::ChangedSincePreview`。比较的是两样：跟随链接后的真实路径，和文件内容。UI 提示用户重新预览。
+  - rename 之前再读一次、再比一次，变了就删掉临时文件和备份，报 `ChangedSincePreview`，并带上已经写好的主题。
+  - 剩下的窗口：这次比较和 rename 之间只隔几次系统调用。这期间别的程序写进去的内容会被覆盖，备份里也没有。
+- **备份**：合并前把原文件拷成配置目录里的 `config.backup-<YYYYMMDD-HHMMSS>.toml`（本地时间）。用 `create_new`，同一秒里重名时加 `-2`。权限和原文件相同。备份写失败就不往下写。值都已经一样时不备份、不改写。没有改写成功（后面任何一步失败）时，备份也删掉。
+- **保留注释**：用 `toml_edit` 改文档，只动要改的键，其他内容原样保留：注释、空行、键的顺序、用户自己加的键。改已有的键时，保留它行尾的注释。新加的键追加到对应节的末尾，节不存在就在文件末尾新建。值相同但写法不同（单引号、空格）不算改动。
+- **填进注释掉的位置**（`commented.rs`）：Kelp 的模板（kelp-app 的 `config::template()`）把每节的表头和每一项都注释掉。toml_edit 看不到注释里的结构，只靠它的话，新的根级键会排到文件最前面，新节会把别的节的注释挤走；用户以后照模板说明解开注释时，还会重复定义。所以在 toml_edit 之前先按行处理文档里还没有的键：
+  - 同一节里有 `# key = …`：换成 `key = 值`；
+  - 这一节只有注释掉的表头 `# [sec]`：把表头解开（文档里已经用别的形式定义了这个表时不解开）；
+  - 没有可换的行：放在这一节的末尾；根级的键放在第一个表头（真的或注释掉的）之前。
+  - 按行判断表头会被多行字符串、多行数组骗到。所以填完后重新解析，和"原文档加上这些值"逐项比较，不一致就整步不用，退回只用 toml_edit。
+  - 新节放在文件最末尾：文件末尾的注释（模板最后那段关于 `[colors.*]` 的说明）挪到第一个新节的前面。
+  - `changes` 按导入片段里的顺序排。
+  - `toml_edit`（0.25.17，`MIT OR Apache-2.0`）已经在 Cargo.lock 里。【实测】`cargo tree -i` 显示，它是 winit 在 Android 目标上的依赖链（android-activity → num_enum → proc-macro-crate）带进来的构建期依赖，macOS 构建现在不编译它。现在 kelp-import 把它作为可选依赖（feature `session`，toml_edit 的 features 只开 `parse`、`display`）；打开后 kelp-import 还会多依赖 toml_writer 和 indexmap（以及 indexmap 依赖的 equivalent、hashbrown）。【实测】`cargo deny check licenses` 通过。
+- **原子替换**：先写到同目录的临时文件，再 `rename` 覆盖。热重载不会读到写了一半的文件。
+  - `config.toml` 是符号链接时（dotfiles 仓库常见），写到链接指向的文件，不把链接本身换成普通文件。临时文件放在链接指向的目录，备份放在配置目录。
+  - 新文件沿用原文件的权限。
+  - 临时文件名带进程号和序号（`.config.toml.kelp-import-<pid>-<n>`），上次崩溃留下的同名文件不挡路；写不了时，报错里写的是临时文件本身的路径。
+  - rename 换的是目录项：`config.toml` 有别的硬链接时，硬链接会断开，那个硬链接仍指向旧内容。
+  - 换行：原文件的换行全是 CRLF 时，新内容也全用 CRLF；否则用 LF（toml_edit 新加的行是 LF）。
+- **体积**【待验证】：kelp-app 打开 feature `session` 之后，用 `scripts/package-macos.sh` 一条命令同时构建 kelp-app 和 kelp-cli 时，cargo 的 feature 统一会让 kelp-cli 也编进 toml_edit。接 UI 时实测两个包的体积。
+- **命令行**：`kelp import … --write` 保持现在"不碰已有 config.toml"的规则，还是另写 `config.imported.toml`。合并只由 UI 的"确认"触发：命令行没有交互确认这一步，悄悄改用户的配置不合适。【待定】要不要给命令行加 `--merge`。
+
+测试（`session.rs`、`commented.rs` 里，都用临时目录，不读用户真实的配置）：导入到模板的三种形状（全注释、解开 `[font]`、解开 `[text]`），结果再把剩下的注释全部解开也要能解析；模板的拷贝 `tests/fixtures/settings/kelp-template.toml` 由 kelp-app 的测试保证和 `config::template()` 一致；多行字符串里像表头的行不被采信；备份失败、备份名用尽、临时文件写不了时什么也不写，报错指向临时文件；残留的同进程号临时文件不挡路；rename 前被改了不覆盖；换成内容相同的另一个链接算变了；预览后被建出来时主题也不写；备份权限、CRLF；新表和子表排在已有的表后面；探测（有、没有、Ghostty 的两个目录、目录不算）；预览不写文件；新建；合并后注释、空行、未知键、行尾注释都还在；新键追加到节末，新节在文件末尾；写法不同的相同值不算改动、不写；备份逐字节相同、同一秒重名换名；预览后被改过（包括被建出来）时报错且不写；符号链接写到目标；权限保留、临时文件不残留；语法错误和目录报 Blocked；重名主题换名后配置引用新名字，再导入一次时复用；.itermcolors 只写主题。
+
+## 4. 窗口和交互（原型对应的内容）
+
+- 窗口：标题 "Settings"，工具栏式的页签。第一版只有 "Import" 一页。【待定】"General" 页放什么，以后再说。
+- Import 页从上到下：
+  1. 来源列表：每一行写来源名和它的文件路径（家目录缩写成 `~`）。没探测到的来源灰着显示 "Not found"；iTerm2 那一行是 "Choose file…" 按钮。
+  2. 选中一个来源后显示预览，分三组：
+     - "Will be imported"：键名，以及改成什么；改动已有的键时同时显示原值；
+     - "Approximate"：说明哪里不一样；
+     - "Not imported"：说明原因。
+     下面另列会新建的主题文件，以及"会先备份 config.toml"。
+  3. 底部按钮："Open settings file"（左侧，次要）、"Import"（右侧，默认按钮）。没有改动时 "Import" 灰着。
+- 点 "Import" 之后：成功时在页内显示 "Imported. Backup saved as config.backup-….toml"，并提供 "Show in Finder"；失败时显示原因，原文件不动。热重载会自动应用新配置。
+- ⌘, 打开这个窗口；窗口已经开着时，把它带到前面。

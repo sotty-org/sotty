@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::Import;
+use crate::{Import, Origin};
 
 /// 换名最多试到 `-99`。
 const MAX_SUFFIX: u32 = 99;
@@ -51,19 +51,19 @@ pub fn plan(import: &Import, config_dir: &Path) -> (Vec<String>, Option<PathBuf>
         .themes
         .iter()
         .map(|t| {
-            free_name(&themes_dir, &t.stem, t.text.as_bytes())
+            free_name(&themes_dir, &t.stem, &bytes(&t.texts(Origin::Command)))
                 .map(|(stem, _)| stem)
                 .unwrap_or_else(|_| t.stem.clone())
         })
         .collect::<Vec<_>>();
-    let config = import.config_text(&stems).map(|text| {
+    let config = import.config_text(&stems, Origin::Command).map(|text| {
         let main = config_dir.join("config.toml");
         if fs::symlink_metadata(&main).is_err()
             || same_content(&main, text.as_bytes()).unwrap_or(false)
         {
             main
         } else {
-            free_name(config_dir, "config.imported", text.as_bytes())
+            free_name(config_dir, "config.imported", &[text.as_bytes()])
                 .map(|(stem, _)| config_dir.join(format!("{stem}.toml")))
                 .unwrap_or_else(|_| config_dir.join("config.imported.toml"))
         }
@@ -83,7 +83,7 @@ pub fn write(import: &Import, config_dir: &Path) -> Written {
         return out;
     }
     for t in &import.themes {
-        match place(&themes_dir, &t.stem, t.text.as_bytes()) {
+        match place(&themes_dir, &t.stem, &bytes(&t.texts(Origin::Command))) {
             Ok((stem, placed)) => {
                 out.stems.push(stem);
                 out.themes.push(placed);
@@ -104,7 +104,7 @@ pub fn write(import: &Import, config_dir: &Path) -> Written {
     if !out.failed.is_empty() {
         return out;
     }
-    let Some(text) = import.config_text(&out.stems) else {
+    let Some(text) = import.config_text(&out.stems, Origin::Command) else {
         return out;
     };
     if let Err(err) = fs::create_dir_all(config_dir) {
@@ -120,7 +120,7 @@ pub fn write(import: &Import, config_dir: &Path) -> Written {
                 out.config = Some(Placed::Reused(main));
                 return out;
             }
-            match place(config_dir, "config.imported", text.as_bytes()) {
+            match place(config_dir, "config.imported", &[text.as_bytes()]) {
                 Ok((_, placed)) => out.config = Some(placed),
                 Err(err) => out.failed.push((
                     config_dir
@@ -136,15 +136,15 @@ pub fn write(import: &Import, config_dir: &Path) -> Written {
     out
 }
 
-/// 在 `dir` 里放 `<stem>.toml`：用 `create_new` 打开，已经存在时内容相同就用它，不同就换名。
-/// 返回最终的名字。
-fn place(dir: &Path, stem: &str, content: &[u8]) -> io::Result<(String, Placed)> {
+/// 在 `dir` 里放 `<stem>.toml`：用 `create_new` 打开，写 `contents[0]`；已经存在时和
+/// `contents` 里任何一个相同就用它，都不同就换名。返回最终的名字。
+pub(crate) fn place(dir: &Path, stem: &str, contents: &[&[u8]]) -> io::Result<(String, Placed)> {
     for n in 1..=MAX_SUFFIX {
         let name = candidate(stem, n);
         let path = dir.join(format!("{name}.toml"));
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => {
-                if let Err(err) = fill(file, content) {
+                if let Err(err) = fill(file, contents[0]) {
                     // 是这里新建的，删掉写了一半的文件。
                     let _ = fs::remove_file(&path);
                     return Err(err);
@@ -152,7 +152,7 @@ fn place(dir: &Path, stem: &str, content: &[u8]) -> io::Result<(String, Placed)>
                 return Ok((name, Placed::Wrote(path)));
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                if same_content(&path, content)? {
+                if same_as_any(&path, contents)? {
                     return Ok((name, Placed::Reused(path)));
                 }
             }
@@ -163,14 +163,14 @@ fn place(dir: &Path, stem: &str, content: &[u8]) -> io::Result<(String, Placed)>
 }
 
 /// [`place`] 的只读版本：会用哪个名字，那个文件是不是已经存在（内容相同）。
-fn free_name(dir: &Path, stem: &str, content: &[u8]) -> io::Result<(String, bool)> {
+pub(crate) fn free_name(dir: &Path, stem: &str, contents: &[&[u8]]) -> io::Result<(String, bool)> {
     for n in 1..=MAX_SUFFIX {
         let name = candidate(stem, n);
         let path = dir.join(format!("{name}.toml"));
         match fs::symlink_metadata(&path) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((name, false)),
             Err(err) => return Err(err),
-            Ok(_) if same_content(&path, content)? => return Ok((name, true)),
+            Ok(_) if same_as_any(&path, contents)? => return Ok((name, true)),
             Ok(_) => {}
         }
     }
@@ -191,14 +191,28 @@ fn no_free_name(stem: &str) -> io::Error {
     ))
 }
 
-fn fill(mut file: File, content: &[u8]) -> io::Result<()> {
+/// 字符串的字节，给 [`place`]、[`free_name`] 用。
+pub(crate) fn bytes(texts: &[String]) -> Vec<&[u8]> {
+    texts.iter().map(|t| t.as_bytes()).collect()
+}
+
+fn same_as_any(path: &Path, contents: &[&[u8]]) -> io::Result<bool> {
+    for content in contents {
+        if same_content(path, content)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn fill(mut file: File, content: &[u8]) -> io::Result<()> {
     file.write_all(content)?;
     file.sync_all()
 }
 
 /// 已有的文件和 `content` 逐字节相同。最多读 `content` 的长度加一个字节；读不了（比如是目录、
 /// FIFO、断掉的链接）算不同。
-fn same_content(path: &Path, content: &[u8]) -> io::Result<bool> {
+pub(crate) fn same_content(path: &Path, content: &[u8]) -> io::Result<bool> {
     // 不是普通文件（FIFO 打开时会一直等写端）也算不同。
     let Ok(file) = crate::input::open_regular(path) else {
         return Ok(false);
@@ -211,19 +225,57 @@ fn same_content(path: &Path, content: &[u8]) -> io::Result<bool> {
 }
 
 /// 只在 `dest` 不存在时写它，写完才出现（不会被读到一半）。已经存在时返回 `AlreadyExists`。
-fn install_new(dest: &Path, content: &[u8]) -> io::Result<()> {
-    let dir = dest.parent().unwrap_or(Path::new("."));
-    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = dir.join(format!(".{name}.kelp-import-{}", std::process::id()));
-    let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    if let Err(err) = fill(file, content) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
+pub(crate) fn install_new(dest: &Path, content: &[u8]) -> io::Result<()> {
+    let tmp = match temp_beside(dest, content, None) {
+        Ok(tmp) => tmp,
+        Err((tmp, err)) => {
+            return Err(io::Error::new(
+                err.kind(),
+                format!("{}: {err}", tmp.display()),
+            ));
+        }
+    };
     let result = rename_exclusive(&tmp, dest);
     // rename 成功后临时文件已经不在了；失败或走 link 时都要删掉。
     let _ = fs::remove_file(&tmp);
     result
+}
+
+/// 在 `dest` 的目录里新建一个隐藏的临时文件，设好权限（None：新建文件的默认权限），写入
+/// `content`。名字带进程号和序号，
+/// 上次崩溃留下的同名文件不挡路。失败时删掉写了一半的文件，返回出错的是哪个临时文件。
+pub(crate) fn temp_beside(
+    dest: &Path,
+    content: &[u8],
+    permissions: Option<&fs::Permissions>,
+) -> Result<PathBuf, (PathBuf, io::Error)> {
+    let dir = dest.parent().unwrap_or(Path::new("."));
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let mut last = None;
+    for n in 1..=MAX_SUFFIX {
+        let tmp = dir.join(format!(".{name}.kelp-import-{}-{n}", std::process::id()));
+        let file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last = Some(tmp);
+                continue;
+            }
+            Err(err) => return Err((tmp, err)),
+        };
+        let result = match permissions {
+            Some(p) => file.set_permissions(p.clone()),
+            None => Ok(()),
+        };
+        return match result.and_then(|()| fill(file, content)) {
+            Ok(()) => Ok(tmp),
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                Err((tmp, err))
+            }
+        };
+    }
+    let tmp = last.unwrap_or_else(|| dir.join(name));
+    Err((tmp, io::Error::other("too many leftover temporary files")))
 }
 
 /// 目标不存在时才把 `from` 放到 `to`。macOS 用 `renamex_np(RENAME_EXCL)`；文件系统不支持
@@ -266,7 +318,8 @@ mod tests {
             }),
             themes: vec![ThemeFile {
                 stem: "nord-otty".into(),
-                text: theme_text.into(),
+                source: "test".into(),
+                body: theme_text.into(),
             }],
             report: Default::default(),
         }
@@ -288,7 +341,7 @@ mod tests {
         assert!(config.contains("theme = \"nord-otty\""), "{config}");
         assert_eq!(
             fs::read_to_string(dir.join("themes/nord-otty.toml")).unwrap(),
-            "theme A\n"
+            "# Imported from test by `kelp import`.\n\ntheme A\n"
         );
         // 没有留下临时文件。
         let names: Vec<_> = fs::read_dir(&dir)
@@ -340,6 +393,20 @@ mod tests {
             w.config,
             Some(Placed::Wrote(dir.join("config.imported-2.toml")))
         );
+    }
+
+    /// 设置窗口导入过的同一个主题（文件头不同）：直接用，不另写一份。
+    #[test]
+    fn a_theme_imported_in_settings_is_reused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
+        let imp = import("theme A\n");
+        fs::create_dir(dir.join("themes")).unwrap();
+        let theme = dir.join("themes/nord-otty.toml");
+        fs::write(&theme, imp.themes[0].text(Origin::Settings)).unwrap();
+        assert_eq!(plan(&imp, &dir).0, ["nord-otty"]);
+        let w = write(&imp, &dir);
+        assert_eq!(w.themes, [Placed::Reused(theme)]);
     }
 
     #[test]
