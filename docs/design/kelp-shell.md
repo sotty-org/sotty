@@ -801,7 +801,7 @@ kelp import itermcolors PATH [--write]
 **输出**
 - 不加 `--write` 时**一个文件都不写**：stdout 打印生成的 `config.toml` 片段，stderr 打印报告和要写的主题文件清单。
 - 加 `--write`：主题写进 `<配置目录>/themes/`；配置文件不存在时写 `config.toml`，存在时写 `config.imported.toml`，让用户自己合并（theming §9.5 第 1 条）。配置目录和 `config::default_path` 的取法一样。
-- 报告分三栏：Mapped、Approximate、Not imported，每个源键一行（主题里不导入的按节合成一行）。文案英文、sentence case。输入文件里的值打印前转义控制字符、截短。
+- 报告分三栏：Mapped、Approximate、Not imported，每个源键一行（主题里不导入的按节合成一行）。文案英文，大小写按 AGENTS.md。输入文件里的值打印前转义控制字符、截短。
 
 **冲突：不覆盖任何已有文件，检查和写入之间不留空档**（复查意见）
 - `config.imported.toml` 和主题文件用 `OpenOptions::create_new`（`O_CREAT | O_EXCL`）打开。返回 `AlreadyExists` 时，已有文件和这次生成的逐字节相同就直接引用它；不同就换名（`-2`、`-3`……，最多到 `-99`）再试。不先用 `exists()` 判断。
@@ -827,9 +827,9 @@ kelp-f1 定的顺序，命令表扩展插在 2 之前：
 
 【事实】命令表在 `crates/kelp-app/src/commands.rs`：
 
-- `Action` 枚举，加上静态表 `COMMANDS: &[Command]`。每条命令有稳定的 `id`（snake_case）、标题（sentence case）、所在菜单 `MenuSlot`、`separator_before`、启用条件 `When`、是否跟着自动重复，以及 mac 和其他平台各一组快捷键。每组的第一个显示在菜单上，其余是别名。
+- `Action` 枚举，加上静态表 `COMMANDS: &[Command]`。每条命令有稳定的 `id`（snake_case）、标题（title-style，见 AGENTS.md）、所在菜单 `MenuSlot`、`separator_before`、启用条件 `When`、是否跟着自动重复，以及 mac 和其他平台各一组快捷键。每组的第一个显示在菜单上，其余是别名。
 - `lookup(platform, key, mods)` 要求修饰键完全相等才算命中（多按一个 Option 就不算，留给内核）。`menu_bar()` 从表生成 `MenuBarSpec`，`CommandId` 就是命令在表里的下标。
-- 测试：快捷键查找、平台差异、没有两条命令共用一个快捷键、菜单 id 能映射回命令、自动重复规则、启用条件、分发规则、标题是 sentence case。
+- 测试：快捷键查找、平台差异、没有两条命令共用一个快捷键、菜单 id 能映射回命令、自动重复规则、启用条件、分发规则、标题是 title-style。
 
 | 命令 | macOS | 其他平台 | 菜单 | 自动重复 |
 |---|---|---|---|---|
@@ -877,7 +877,7 @@ pub struct Command {
     /// 不能给用户用。命名照现行规则写成 snake_case（如 "new_tab"、"select_tab_1"），
     /// 最终风格等调研的导入一节（§5 待定）。
     pub id: &'static str,
-    pub title: &'static str,                 // 英文 sentence case，不带感叹号
+    pub title: &'static str,                 // 英文 title-style（见 AGENTS.md），不带感叹号
     pub mac: &'static [Chord],
     pub other: &'static [Chord],
     /// 什么时候可用。决定菜单项是否变灰、命令面板里是否列出、快捷键是否消费按键（§10.3）

@@ -341,7 +341,7 @@ iTerm2 那种"一个错就整体不生效"不可取。
 - **报错**：
   - 解析失败时保留旧配置（启动时就用默认值）；
   - 在窗口顶部用自绘浮层提示 "Config has 2 problems"，附 "Open config file" 按钮；
-  - 文案用英文 sentence case，不加感叹号；
+  - 文案用英文，大小写按 AGENTS.md，不加感叹号；
   - 另外提供 `kelp validate-config`（kelp-cli）。
 
 ### 10.2 主题文件 schema
