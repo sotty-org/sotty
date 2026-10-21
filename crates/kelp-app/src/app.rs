@@ -117,6 +117,8 @@ pub enum UserEvent {
     TerminateRequested,
     /// 缺字体的说明在后台算好了（[`App::report_problems`]）。代号不是最新的就丢掉。
     ConfigProblems(u64, ProblemReport),
+    /// 设置窗口（SwiftUI）发回的事件，JSON。
+    SettingsEvent(String),
 }
 
 /// 等用户确认的一次粘贴：确认之前切走或关掉了 tab，就作废，不会粘到别的 tab 里。
@@ -1051,7 +1053,7 @@ impl App {
             Action::DecreaseFontSize => self.set_font_size(self.font_size - FONT_SIZE_STEP),
             Action::ResetFontSize => self.set_font_size(self.config.font.size),
             Action::ReloadConfiguration => self.reload_config(true),
-            Action::OpenSettings => self.open_settings(),
+            Action::OpenSettings => self.open_settings_window(),
             Action::ToggleFullScreen => {
                 if let Some(w) = &self.window {
                     let next = match w.window.fullscreen() {
@@ -1064,7 +1066,32 @@ impl App {
         }
     }
 
-    /// Settings…：用文本编辑器打开配置文件。文件不存在时先写一份全部注释掉的模板，之后的修改
+    /// Settings…（⌘,）：打开设置窗口（kelp-settings-ui，SwiftUI）。窗口里的事件经
+    /// [`UserEvent::SettingsEvent`] 回到 [`Self::settings_event`]。不是 macOS 时直接打开配置文件。
+    fn open_settings_window(&self) {
+        let proxy = self.proxy.clone();
+        let json = serde_json::json!({ "title": "Settings", "example_setting": false });
+        let opened = kelp_settings_ui::open(&json.to_string(), move |event| {
+            let _ = proxy.send_event(UserEvent::SettingsEvent(event.to_owned()));
+        });
+        if !opened {
+            self.open_settings();
+        }
+    }
+
+    /// 设置窗口发回的事件。
+    fn settings_event(&self, json: &str) {
+        let event: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+        match event["action"].as_str() {
+            Some("open_settings_file") => self.open_settings(),
+            _ => warn!(
+                "unknown settings window event: {}",
+                crate::sanitize::clean(json, 200)
+            ),
+        }
+    }
+
+    /// "Open settings file"：用文本编辑器打开配置文件。文件不存在时先写一份全部注释掉的模板，之后的修改
     /// 由热重载接手。打不开时弹提示，不只写日志：`open` 在后台失败时经
     /// [`UserEvent::SettingsFailed`] 回到主线程再弹。
     fn open_settings(&self) {
@@ -2904,6 +2931,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.finish_problems(report);
                 }
             }
+            UserEvent::SettingsEvent(json) => self.settings_event(&json),
             UserEvent::TerminateRequested => {
                 // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
                 // 然后直接结束进程，run_app 不会返回。
