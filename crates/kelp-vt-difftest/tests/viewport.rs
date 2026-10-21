@@ -1,11 +1,11 @@
 //! 视口和选区跟着内容走：kelp-vt 对照 libghostty。回看历史时 resize，视口顶行要停在同一段内容上
-//! （R-29）；选区的两端和 libghostty 的跟踪点（选区用的是同一套机制）一样换算。每一步之后都比视口
-//! 顶行、视口里的行、活动区、scrollback 和选区两端。
+//! （R-29）；选区的两端和 libghostty 的选区一样换算。每一步之后都比视口顶行、视口里的行、活动区、
+//! scrollback 和选区两端。
 
 #![cfg(feature = "ghostty")]
 
 use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
-use kelp_vt_difftest::ghostty::{Ghostty, Pin, Scrollback};
+use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
 use kelp_vt_difftest::{Compare, Reference, diff_view};
 
@@ -16,8 +16,10 @@ enum Step {
     Feed(String),
     Resize(u16, u16),
     Scroll(ViewportScroll),
-    /// 在视口的两个位置 (行, 列) 之间建选区，libghostty 那边在同样的位置放两个跟踪点。
+    /// 在视口的两个位置 (行, 列) 之间建选区，libghostty 那边在同样的位置设选区（不按词、行扩展）。
     Select((u16, u16), (u16, u16), SelectionKind),
+    /// 进入（true）或离开 alt screen（1049）。
+    Alt(bool),
 }
 
 use Step::*;
@@ -56,7 +58,7 @@ fn prompts() -> String {
 fn run(name: &str, steps: &[Step]) -> Vec<String> {
     let mut k = Kelp::new(COLS, ROWS, 1 << 20);
     let mut g = Ghostty::new(COLS, ROWS, Scrollback::Lines(10_000));
-    let mut pins: Option<(Pin, Pin)> = None;
+    let mut block = false;
     let mut out = Vec::new();
     for (i, step) in steps.iter().enumerate() {
         match step {
@@ -65,8 +67,14 @@ fn run(name: &str, steps: &[Step]) -> Vec<String> {
                 g.feed(s.as_bytes());
             }
             &Resize(c, r) => {
+                let cols = g.dump().cols;
                 k.resize(c, r);
                 g.resize(c, r);
+                // Block 选区改列数时 kelp 清掉（差异清单 block-selection-cleared-on-cols）。libghostty
+                // 那边在 resize 之后清，resize 时选区照样是跟踪点。
+                if block && c != cols {
+                    g.clear_selection();
+                }
             }
             &Scroll(s) => {
                 k.scroll_viewport(s);
@@ -80,22 +88,24 @@ fn run(name: &str, steps: &[Step]) -> Vec<String> {
                     kind,
                 });
                 k.select(SelectOp::Update { point: point(b) });
-                pins = Some((
-                    g.track(top + a.0 as usize, a.1),
-                    g.track(top + b.0 as usize, b.1),
-                ));
+                let at = |(row, col): (u16, u16)| (top + row as usize, col);
+                block = kind == SelectionKind::Block;
+                g.select(at(a), at(b), block);
+            }
+            &Alt(on) => {
+                let s = if on { "\x1b[?1049h" } else { "\x1b[?1049l" };
+                k.feed(s.as_bytes());
+                g.feed(s.as_bytes());
             }
         }
         for d in diff_view(&mut k, &mut g, Compare::default()).iter().take(3) {
             out.push(format!("[{name}] 第 {i} 步：{d}"));
         }
-        if let Some((a, b)) = &pins {
-            let (ks, gs) = (k.selection_ends(), a.point().zip(b.point()));
-            if ks != gs {
-                out.push(format!(
-                    "[{name}] 第 {i} 步：选区两端 kelp {ks:?}，libghostty {gs:?}"
-                ));
-            }
+        let (ks, gs) = (k.selection_ends(), g.selection_ends());
+        if ks != gs {
+            out.push(format!(
+                "[{name}] 第 {i} 步：选区两端 kelp {ks:?}，libghostty {gs:?}"
+            ));
         }
     }
     out
@@ -379,6 +389,87 @@ fn selection_follows_content_through_resize() {
                 Resize(20, 9),
                 Resize(20, 4),
             ],
+        ),
+    ]);
+}
+
+/// LF 到滚动区底部时，区内的跟踪点跟着内容上移（libghostty 的 cursorScrollRegionUp）。视口 pin 回到
+/// 底部后留在活动区第 1 行的空行上；滚动区 2–4 行往上滚一行，pin 挪到第 0 行，那一行是上一行软换行
+/// 接下来的空行。变窄时 pin 所在的行至少写一格，上一行正好写满，于是多出一个空的续行。pin 不挪的话
+/// scrollback 少一行（随机差分 random_reflow_selection 发现的）。
+#[test]
+fn pin_moves_with_region_scroll() {
+    check(&[(
+        "lf_at_region_bottom",
+        vec![
+            Resize(15, 6),
+            feed("uvwxyz0123456789 \x1b]133;A\x07 \x1b]133;A\x07$"),
+            Resize(27, 1),
+            feed(" e3456789abcdefgh0123456789"),
+            Scroll(ViewportScroll::Pages(2)),
+            Resize(16, 5),
+            Resize(6, 10),
+            feed("\x1b[3;5H\x1b[T\x1b[?1049h\x1b[2;4r\x1b[?1049l\nhlo"),
+            Resize(3, 5),
+        ],
+    )]);
+}
+
+/// 选区和切屏、不 reflow、矩形选区的固定用例。
+#[test]
+fn selection_fixed_cases() {
+    use SelectionKind::{Block, Char};
+    check(&[
+        // 切屏时清掉切进去的那个屏的选区（libghostty 的 switchScreen，Terminal.zig:4870）：主屏的选区在
+        // alt screen 上看不到，回到主屏时清掉。
+        (
+            "alt_round_trip",
+            vec![
+                feed(content()),
+                Select((1, 2), (3, 5), Char),
+                Alt(true),
+                Alt(false),
+            ],
+        ),
+        // 主屏的选区在 alt screen 上时照样跟着主屏 resize，回来之后清掉。
+        (
+            "alt_resize_round_trip",
+            vec![
+                feed(content()),
+                Select((1, 2), (3, 5), Char),
+                Alt(true),
+                Resize(13, 6),
+                Resize(20, 4),
+                Alt(false),
+            ],
+        ),
+        // alt screen 上的选区只是 alt screen 的跟踪点：回到主屏后变矮，主屏光标下面的空行照样去掉。
+        (
+            "selected_on_alt",
+            vec![
+                feed("a\r\nb"),
+                Alt(true),
+                feed("x"),
+                Select((4, 0), (5, 3), Char),
+                Alt(false),
+                Resize(20, 3),
+                Alt(true),
+            ],
+        ),
+        // DECAWM 关：不 reflow，选区两端的列夹到最后一列。
+        (
+            "no_reflow_col_clamp",
+            vec![
+                feed(content()),
+                feed("\x1b[?7l"),
+                Select((1, 2), (3, 18), Char),
+                Resize(10, 6),
+            ],
+        ),
+        // 改列数时清掉的矩形选区也先作为跟踪点参加 resize：变矮时它所在的空行不去掉。
+        (
+            "block_blank_rows",
+            vec![feed("a\r\nb"), Select((3, 0), (5, 4), Block), Resize(15, 3)],
         ),
     ]);
 }

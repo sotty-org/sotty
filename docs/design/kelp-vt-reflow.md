@@ -180,11 +180,13 @@ libghostty 的做法：
 - 【已核对】Screen 的选区必须是 tracked selection（Screen.zig:58），两端是 PageList 的跟踪 pin，reflow 时和别的 pin 用同一套规则：在空白区夹到目标行行末，并把那一行的长度延伸到 pin 的列 + 1（§1.2、§1.6）。
 - 【已核对】不 reflow 时（alt screen、DECAWM 关），列数变少就把 pin 的列夹到最后一列（PL:2837-2839）。
 - 【已核对】pin 所在的行被修剪掉时，pin 挪到新的第一行开头（§1.2）。kelp 的 `selection_bounds` 已经这样夹。
+- 【已核对】每个屏各有一个选区。`switchScreen` 清掉切进去的那个屏的选区（Terminal.zig:4870），已经在目标屏上时什么都不做（4828）。所以主屏的选区在 alt screen 期间还在，照样跟着主屏 resize，回到主屏时清掉。
 
 kelp 的做法（已实现）：
 - 选区的 `anchor`、`head` 作为跟踪点交给 `PageList::resize`，已修剪的端点先夹到最早一行的行首。只交给选区所在的屏（`sel.alt`）。reflow 后写回；不 reflow 时把列夹到 `cols - 1`。
 - 矩形选区（`SelectionKind::Block`）在列数变了时清掉，只改行数时保留（§7 决定 4）。libghostty 保留矩形选区的两个 pin，所以登记差异 `block-selection-cleared-on-cols`。
-- 选词、选行的选区照样只记两个端点，扩展在读的时候做（现在就是这样），不用改。
+- 切屏时清掉切进去的那个屏的选区，和 libghostty 一样（`switch_screen`）。kelp 只有一个选区，`sel.alt` 记它属于哪个屏；在另一个屏上时不画也不复制。以前回到原来的屏时选区原样出现，在 alt screen 上 resize 过还会挪了位置再出现（ac7 复查发现）。宿主不自己清选区，有没有选区都问内核。
+- 选词、选行的选区照样只记两个端点，扩展在读的时候做（现在就是这样），不用改。【推断】libghostty 的 `selectWord`、`selectLine` 在建选区时就把两端定在词或行的边上，之后跟着 reflow 走；kelp 每次读的时候按新的折行重新扩展。选行时两边都是整个逻辑行。选词时，一个词被 reflow 折到两行，kelp 只在本行内扩展，会比 libghostty 短。差分没覆盖这一条：difftest 设的是两端不扩展的选区，比的是原始端点。
 - 拖选到一半时 resize：下一次 `SelectOp::Update` 用新的视口坐标，`anchor` 已经换算过，不用特殊处理。
 - 用户看得到的变化：拖窗口时选区不再消失，复制得到的是同样的文字（换行的位置按新的折行）。kelp-f6 通知 kelp-99。
 
@@ -208,6 +210,7 @@ kelp 的做法（已实现）：
 - resize 时主屏把 `viewport_pin` 当作普通跟踪点交进去，reflow 里 `first` 的特例去掉了。pin 所在的行按"其他跟踪点"的规则延伸长度，变矮时它所在的空行也不去掉（§4.4 末尾）；不 reflow 时列夹到最后一列。`.pin` 时 pin 落进活动区就回到底部：`PageList::resize` 在 libghostty 查的两个中间位置也查，结果和最后的位置一起返回。
 - 跳提示符照上面 libghostty 的规则（`State::prompt_row`）。以前只看提示符行、不看续行，往下找不到时回到底部。
 - 视口状态照搬三种（`Viewport::{Active, Top, Pin}`），`viewport_offset` 不再存，由状态算出来：`Active` 是 0，`Top` 是 history，`Pin` 是 history 减 pin 的行号。新输出、修剪、resize 都不用再改 offset：以前写入时把 offset 加上滚出去的行数，现在 pin 用的是稳定编号，自然停在原来的内容上。在顶时 scrollback 变长也一直在顶，和 libghostty 的 `.top` 一样（以前 offset 只在大于 0 时才跟着加，history 为 0 时按"到顶"就停不住）。
+- 【已核对】LF 到滚动区底部、在原地转动滚动区时（整行宽、不进 scrollback 的那条路），libghostty 把区内的跟踪点跟着内容上移一行，顶行上的挪到滚动区上面那一行，是页里第一行的只把列归零（`cursorScrollRegionUp`，Scr:1393-1399；跨页的慢路径 PL:5404-5414 相同）。IL、DL、SU、SD 只交换行，跟踪点留在原位（T:3093-3101）。kelp 在 `rotate_rows` 里照做，只挪视口 pin；"页里第一行"按整个屏幕的第一行算。以前 pin 不动，回到底部后留在活动区里的 pin 和 libghostty 停在不同的行上，之后 reflow 时 scrollback 差一行（随机差分 `random_reflow_selection` 发现，用例 `pin_moves_with_region_scroll`）。选区不走这条，用 kelp 自己的 `rotate_selection`。
 - 切屏不动主屏的视口；在 alt screen 上滚动、ED 3 也不动它。主屏上的 ED 3 和 RIS 回到底部（`Active`）。主屏的 pin 在切到 alt 期间照样跟着主屏 resize。
 - 已知差异，暂不改（ac7 复查提出）：【已核对】libghostty 修剪掉 pin 所在的页时，如果视口行号的缓存还在，就把状态改成 `.top`；缓存失效时保持 `.pin`，pin 挪到新的第一页左上角（PL:4064-4090）。kelp 一直保持 `Pin`，用的时候把 pin 夹到第一行。【推断】两边看到的都是最顶上，只在后面的 resize 把所有行都拉进活动区时才分开：`.top` 之后来了新输出还停在顶上，kelp 的 pin 落进活动区，回到底部、跟随输出。要修剪掉 pin 所在的页，又要把 scrollback 全部拉回活动区，只有很极端的 resize 序列才会碰到。
 - 用户看得到的变化：回看时拖窗口，看的位置不再跳回底部；回看时进入全屏程序（vim 之类）再退出，回到原来看的位置，不再回到底部。要不要在按键、输出时回到底部由宿主决定。
@@ -218,12 +221,14 @@ kelp 的做法（已实现）：
   - 滚动视口：`ghostty_terminal_scroll_viewport`；
   - 读视口位置：`GHOSTTY_TERMINAL_DATA_SCROLLBAR` 的 offset，等于视口顶行在整个屏幕里的行号；
   - 跟踪点：`ghostty_terminal_grid_ref_track` 和 `ghostty_tracked_grid_ref_point`（SCREEN 坐标），和选区 pin 是同一套机制，用来比较选区两端。
+  - 选区：`GHOSTTY_TERMINAL_OPT_SELECTION` 设、`GHOSTTY_TERMINAL_DATA_SELECTION` 读，再用 `ghostty_terminal_point_from_grid_ref` 换成 SCREEN 坐标。`tests/viewport.rs` 用 libghostty 真正的选区，所以切屏清选区这一条也比到了；随机差分还用跟踪点。
 - kelp 封装要给 difftest 加读选区端点、视口顶行的入口，和现在的 `prompt_row` 一样只给测试用，不改 kelp-core 的接口。
 - 用例：
   - R-29：回看时变窄、变宽，视口顶行落进活动区回到底部，在顶时 resize；
   - 滚动过再回到底部之后 resize：验证 §1.2 那条推断；
   - 选区端点在内容里、在空白区、跨折行，Block 选区改列和只改行；
-  - 随机差分加两种片段：滚动视口，以及在随机位置放两个跟踪点当选区。
+  - 随机差分加两种片段：滚动视口，以及在随机位置放两个跟踪点当选区。放了选区的那一轮连着 resize 1 到 3 次，每次都比两端；Block 选区改列时 kelp 清掉，libghostty 那边同时放掉跟踪点，否则后面的 resize 里两边的跟踪点不一样，去掉的空行数也不一样。选区不跨过后面的输入：kelp 在滚动区里滚动时会挪或清选区（`selection.rs` 的 `rotate_selection`），跟踪点没有这一套；
+  - 固定用例（ac7 复查补的，`viewport.rs` 的 `selection_fixed_cases`）：切屏来回、alt screen 上 resize 再回来、alt screen 上的选区不影响主屏变矮、DECAWM 关时列夹到最后一列、Block 选区改列时先参加 resize。已修剪的端点先夹到最早一行再参加 resize，这一条画出来看不出区别，由 kelp-vt 单元测试 `pruned_selection_start_clamped_through_resize` 直接查。
 - 提交顺序：
   1. difftest 封装和用例，先记下 kelp 现在的差别（不提交失败的测试，失败的先 ignore 并写明原因）；
   2. 视口 pin 和视口跟着内容走，去掉 `first` 特例；

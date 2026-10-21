@@ -187,6 +187,20 @@ fn random_reflow_selection_matches_libghostty() {
     random(0x5e1e, Extra::ScrollAndSelect);
 }
 
+/// 下一次 resize 的尺寸。`fixed`：有不 reflow 的屏（用过 alt screen 或 DECAWM 关）。这样的屏变宽、
+/// 又没超过以前最宽的列数时两边不一样（见文件开头），换一个宽度：变窄，或者比以前都宽。
+fn next_size(rng: &mut Rng, width: u16, widest: u16, fixed: bool) -> (u16, u16) {
+    let (mut c, r) = (2 + rng.below(39) as u16, 1 + rng.below(12) as u16);
+    if c > width && c <= widest && fixed {
+        c = if rng.below(2) == 0 {
+            2 + rng.below(width as usize - 1) as u16
+        } else {
+            widest + 1 + rng.below(8) as u16
+        };
+    }
+    (c, r)
+}
+
 fn random(seed: u64, extra: Extra) {
     let mut rng = Rng(seed);
     let mut failures = Vec::new();
@@ -219,16 +233,7 @@ fn random(seed: u64, extra: Extra) {
             if bad.is_some() {
                 break;
             }
-            let (mut c, r) = (2 + rng.below(39) as u16, 1 + rng.below(12) as u16);
-            // 不 reflow 的屏变宽、又没超过以前最宽的列数时两边不一样（见文件开头），换一个宽度：变窄，
-            // 或者比以前都宽。
-            if c > width && c <= widest && (alt_used || !awm) {
-                c = if rng.below(2) == 0 {
-                    2 + rng.below(width as usize - 1) as u16
-                } else {
-                    widest + 1 + rng.below(8) as u16
-                };
-            }
+            let (c, r) = next_size(&mut rng, width, widest, alt_used || !awm);
             // 没有 scrollback 时 libghostty 的 history 里还可能留着行（提示符下的 ED 2 推进去的），下一次
             // resize 时它们参加 reflow 再删掉，kelp 不留（差异清单 no-scrollback-ed2-prompt-rows）。在
             // alt screen 上时读不到主屏的 history：这一例里有过 OSC 133（标记可能早就在行上），上次 resize
@@ -282,24 +287,38 @@ fn random(seed: u64, extra: Extra) {
                 log.push_str(&format!(" 选区 {kind:?} {a:?}–{b:?}"));
             }
             since.clear();
-            let cols_changed = c != width;
-            (width, widest) = (c, widest.max(c));
-            k.resize(c, r);
-            g.resize(c, r);
-            log.push_str(&format!(" → {c}x{r}"));
-            bad = compare(&mut k, &mut g, none);
-            if bad.is_none()
-                && let Some((a, b, kind)) = sel
-            {
+            // 有选区时连着 resize 1 到 3 次，选区一直留着，每次都比两端。
+            let (mut c, mut r) = (c, r);
+            let mut block = sel.as_ref().is_some_and(|s| s.2 == SelectionKind::Block);
+            let times = if sel.is_some() { 1 + rng.below(3) } else { 1 };
+            for n in 0..times {
+                if n > 0 {
+                    (c, r) = next_size(&mut rng, width, widest, alt_used || !awm);
+                }
+                let cols_changed = c != width;
+                (width, widest) = (c, widest.max(c));
+                k.resize(c, r);
+                g.resize(c, r);
+                log.push_str(&format!(" → {c}x{r}"));
+                // Block 选区改列数时 kelp 清掉（差异清单 block-selection-cleared-on-cols），这次 resize
+                // 时两端照样是跟踪点。libghostty 那边这时放掉跟踪点，之后的 resize 两边都没有它们。
+                if block && cols_changed {
+                    sel = None;
+                    block = false;
+                }
+                bad = compare(&mut k, &mut g, none);
+                if bad.is_some() {
+                    break;
+                }
+                let gs = sel.as_ref().and_then(|(a, b, _)| a.point().zip(b.point()));
                 let ks = k.selection_ends();
-                let gs = if kind == SelectionKind::Block && cols_changed {
-                    None
-                } else {
-                    a.point().zip(b.point())
-                };
                 if ks != gs {
                     bad = Some(format!("选区两端：kelp {ks:?}，libghostty {gs:?}"));
+                    break;
                 }
+            }
+            // 选区不跨过后面的输入：kelp 在滚动区里滚动时会挪或清选区，libghostty 的跟踪点没有这一套。
+            if sel.take().is_some() {
                 k.select(SelectOp::Clear);
             }
             if bad.is_none() {

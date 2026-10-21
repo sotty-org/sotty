@@ -14,7 +14,7 @@ pub(crate) struct Selection {
     pub(super) anchor: Point,
     pub(super) head: Point,
     pub(super) kind: SelectionKind,
-    /// 建立选区时是不是在 alt screen：切屏后选区作废。
+    /// 选区属于哪个屏。在另一个屏上时不画也不复制，切回它的屏时清掉（`switch_screen`）。
     pub(super) alt: bool,
 }
 
