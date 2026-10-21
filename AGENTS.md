@@ -12,7 +12,10 @@ Kelp 是 AI native 终端：Rust 宿主，渲染用自研 wgpu，内核是自研
 ## UI conventions（沿用 Keel）
 
 - **No sparkles.** 任何地方都不用 Sparkles 这类"AI 魔法"图标。AI 功能用朴素、能说明用途的图标。
-- UI copy is English. Sentence case, no exclamation marks.
+- UI copy is English, no exclamation marks. Capitalization follows Apple HIG（2026-10-21 用户定，替换原来的全部 sentence case）：
+  - **Title-style**：菜单项、按钮、窗口和页面标题、节标题、设置项的标签、tab 栏和侧栏上的短标签。规则（HIG Menus）：每个词首字母大写，冠词、并列连词、短介词除外；最后一个词总是大写。例："Hide Sidebar"、"Open Settings File"、"Close Confirmation"。
+  - **Sentence-style**：完整的句子，包括设置项下面的说明、提示和错误信息、tooltip 里的解释。例："Drag the edge of the sidebar to resize it."
+  - 同一类元素全 app 用同一种写法（HIG Writing："Choose a style for each UI element type and use it consistently"）。
 
 ## Workflow
 

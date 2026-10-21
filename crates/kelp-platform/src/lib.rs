@@ -9,7 +9,7 @@ mod window;
 
 // 菜单 spec 的定义在 kelp-appcore（第 0 阶段第 3 步），这里照旧导出，调用方不用改。
 pub use clipboard::{
-    ClipboardKinds, ClipboardSnapshot, clipboard_read_file_urls, clipboard_read_png,
+    ClipboardKinds, ClipboardSnapshot, PngError, clipboard_read_file_urls, clipboard_read_png,
     clipboard_read_text, clipboard_snapshot,
 };
 pub use kelp_appcore::spec::{

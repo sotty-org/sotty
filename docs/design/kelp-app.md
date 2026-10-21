@@ -604,7 +604,7 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
   3. app 转给 `kelp-agents` 的融合器，和 hook、进程探测的结果一起，按调研 §6.8 的优先级合成 `AgentState`；
   4. 结果写进 `Tab.agent`，刷新 `TabBarModel`。
 - 内核必须应答 `OSC 7501;?`，这条路径在 PTY 线程内完成（§1.4），app 不用管。
-- **显示**（遵守 AGENTS.md：No sparkles，朴素图标，英文 sentence case）：
+- **显示**（遵守 AGENTS.md：No sparkles，朴素图标，英文，大小写按 AGENTS.md）：
 
   | 状态 | tab 上的标记 | tooltip 文案 |
   |---|---|---|

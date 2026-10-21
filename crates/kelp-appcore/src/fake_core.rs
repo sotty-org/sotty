@@ -17,6 +17,8 @@ pub enum Call {
     Mouse(MouseEvent),
     Key(KeyEvent),
     Resize(GridSize),
+    /// 粘贴进来的文字（`encode_paste`）。
+    Paste(String),
 }
 
 #[derive(Default)]
@@ -90,6 +92,10 @@ impl TerminalCore for FakeCore {
     }
 
     fn encode_paste(&self, text: &str, out: &mut Vec<u8>) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::Paste(text.to_owned()));
         out.extend_from_slice(text.as_bytes());
     }
 
