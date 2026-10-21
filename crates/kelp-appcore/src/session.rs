@@ -553,25 +553,32 @@ impl Session {
 
     /// 起一个 pane 的 shell（新 tab、分屏），`id` 是给它分好的号。没有内核后端、或者 shell
     /// 起不来时是 None。
+    /// 新 pane 的内核：颜色和渲染器当前的主题一致，光标形状用配置的。没有内核后端时 None。
+    fn new_core(&self, grid: GridSize) -> Option<Box<dyn kelp_core::TerminalCore>> {
+        let factory = self.core_factory.as_ref()?;
+        let palette = self
+            .window
+            .as_ref()
+            .map(|w| w.renderer.theme().palette())
+            .unwrap_or_else(|| Theme::dark().palette());
+        let mut core = factory(&term_config(
+            grid,
+            self.clipboard_policy,
+            palette,
+            self.version,
+        ));
+        // 在子进程起来之前设好，第一帧就是配置的形状。
+        core.set_default_cursor_shape(self.config.cursor.style);
+        Some(core)
+    }
+
     fn spawn_pane(
         &mut self,
         id: PaneId,
         grid: GridSize,
         cwd: Option<std::path::PathBuf>,
     ) -> Option<Pane> {
-        let factory = self.core_factory.as_ref()?;
-        // 终端的颜色和渲染器当前的主题一致。
-        let palette = self
-            .window
-            .as_ref()
-            .map(|w| w.renderer.theme().palette())
-            .unwrap_or_else(|| Theme::dark().palette());
-        let core = factory(&term_config(
-            grid,
-            self.clipboard_policy,
-            palette,
-            self.version,
-        ));
+        let core = self.new_core(grid)?;
         let gate = WakeupGate::default();
         let listener = ProxyListener {
             pane: id,
@@ -1585,12 +1592,18 @@ impl Session {
                 .set_bold_is_bright(self.config.text.bold_is_bright);
             self.redraw();
         }
-        // 光标闪烁的接线归 kelp-aa（光标逻辑在他那边），这里只记下变化。
         if changes.cursor {
-            debug!("cursor.blink is now {}", self.config.cursor.blink);
+            debug!(
+                "cursor.blink is now {}, cursor.style {:?}",
+                self.config.cursor.blink, self.config.cursor.style
+            );
             // 关掉时马上常亮、不再定时；打开时从亮开始。
             self.blink
                 .set_enabled(self.config.cursor.blink, Instant::now());
+            // 已经开着的 pane 也换；程序用 DECSCUSR 设过形状的由内核保留程序的。
+            for pane in self.panes.values() {
+                pane.set_default_cursor_shape(self.config.cursor.style);
+            }
             self.redraw();
         }
         // 主题每次都重新选：配置里的名字没变，主题文件的内容也可能变了。没变时 apply_theme
@@ -6769,6 +6782,80 @@ mod tests {
         });
         h.app.take_frames_wanted(&mut wanted);
         assert_eq!(wanted, [WIN]);
+    }
+
+    /// `[cursor] style`：新 pane 的内核一建好就拿到配置的形状；热重载时每个 tab 的每个 pane
+    /// 都换。程序用 DECSCUSR 设过形状的由内核保留（kelp-vt 的
+    /// `default_cursor_shape_applies_until_program_sets_one`），这里不重复测。
+    #[test]
+    #[cfg(unix)]
+    fn cursor_style_reaches_new_and_open_panes() {
+        use crate::fake_core::{Call, FakeCore};
+        use kelp_core::CursorShape;
+
+        let calls: Arc<std::sync::Mutex<Vec<Call>>> = Arc::default();
+        let shared = calls.clone();
+        let mut config = Config::default();
+        config.cursor.style = CursorShape::Bar;
+        let factory: crate::setup::CoreFactory = Box::new(move |_| {
+            let mut core = FakeCore::default();
+            core.calls = shared.clone();
+            Box::new(core)
+        });
+        let app = Session::new(
+            Arc::new(NoWake),
+            Box::new(FakeHost(Rc::default())),
+            Some(factory),
+            config::Loaded {
+                config,
+                problems: Vec::new(),
+            },
+            "0.0.0",
+        );
+        let grid = GridSize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        };
+        assert!(app.new_core(grid).is_some());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [Call::DefaultCursorShape(CursorShape::Bar)]
+        );
+
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let first = open_fake_tab(&mut app, "exec sleep 30", None);
+        let second = split_fake(&mut app, first.tab, "exec sleep 30");
+        let other = open_fake_tab(&mut app, "exec sleep 30", None);
+        let shapes = |t: &FakeTab| -> Vec<CursorShape> {
+            t.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|c| match c {
+                    Call::DefaultCursorShape(s) => Some(*s),
+                    _ => None,
+                })
+                .collect()
+        };
+        app.config.cursor.style = CursorShape::Underline;
+        app.apply_config(&reload::Changes {
+            cursor: true,
+            ..Default::default()
+        });
+        for t in [&first, &second, &other] {
+            assert_eq!(shapes(t), [CursorShape::Underline]);
+        }
+        // 别的设置变了不碰光标。
+        app.apply_config(&reload::Changes {
+            text: true,
+            ..Default::default()
+        });
+        for t in [&first, &second, &other] {
+            assert_eq!(shapes(t).len(), 1);
+        }
     }
 
     /// 改名作用于 tab：tab 里每个 pane 都显示这个名字，焦点换到哪个 pane 都一样。

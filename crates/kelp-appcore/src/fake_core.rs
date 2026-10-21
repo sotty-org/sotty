@@ -20,6 +20,8 @@ pub enum Call {
     Resize(GridSize),
     /// 粘贴进来的文字（`encode_paste`）。
     Paste(String),
+    /// `set_default_cursor_shape`
+    DefaultCursorShape(CursorShape),
 }
 
 #[derive(Default)]
@@ -126,7 +128,12 @@ impl TerminalCore for FakeCore {
         self.replies.extend_from_slice(b"palette-set\n");
     }
 
-    fn set_default_cursor_shape(&mut self, _shape: CursorShape) {}
+    fn set_default_cursor_shape(&mut self, shape: CursorShape) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::DefaultCursorShape(shape));
+    }
 
     fn clear_to_start(&mut self) -> ClearOutcome {
         self.clear.lock().unwrap().unwrap_or(ClearOutcome::Ignored)

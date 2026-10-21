@@ -226,3 +226,7 @@ pub enum ApplyError {
      - 单击（不拖）不改剪贴板：先在别处复制一段字，回来单击一下网格，再去粘贴，还是原来那段；
      - 跑 `vim`（`:set mouse=a`）时普通拖动交给 vim，不改剪贴板；按住 Shift 拖出来的选区松开后会复制；
      - 关掉开关后拖选不改剪贴板，⌘C 照常复制。
+  9. 光标样式（dev/kelp-cursor-style-app）。进程内的测试只数到假内核收到的调用，画出来的样子要手动看：
+     - Appearance 页 Cursor 一节的 "Cursor Style" 改成 Bar，config.toml 多出 `[cursor] style = "bar"`；开着的每个 tab、每个分屏 pane 的光标马上变成竖线，新开的 tab 也是竖线；改成 Underline 同样；
+     - 在一个 pane 里跑 `printf '\e[2 q'`（程序要方块），再把设置改成 Underline：这个 pane 仍是方块，别的 pane 变下划线；在这个 pane 里跑 `printf '\e[0 q'` 后变成下划线；
+     - 跑 `vim`：插入模式的光标形状照 vim 的设置走，退出 vim 后回到设置的形状（vim 退出时会发 DECSCUSR 0 的话）。
