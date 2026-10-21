@@ -15,14 +15,16 @@
 //!   （没读过的 Done 本来就算在里面）。
 
 use std::collections::HashMap;
+use std::hash::Hash;
 
 use crate::tabbar::TabStatus;
 use crate::tabs::TabId;
 
-/// 一个 tab 此刻的情况。
+/// 一个 tab 此刻的情况。分屏时"跳一下"按 pane 记（`K` 是 `PaneId`，`visible` 是它所在的 tab
+/// 的）：同一个 tab 里另一个 pane 新变成 Blocked 也算新的一次。角标照样按 tab 数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TabView {
-    pub tab: TabId,
+pub struct TabView<K = TabId> {
+    pub tab: K,
     /// tab 上显示的状态（Done 已读时是 None，见 `Pane::tab_status`）。
     pub status: Option<TabStatus>,
     /// 用户正看着它：活动 tab，并且窗口有焦点。
@@ -32,7 +34,7 @@ pub struct TabView {
 }
 
 /// 角标上的数。
-pub fn badge_count(tabs: &[TabView]) -> usize {
+pub fn badge_count<K>(tabs: &[TabView<K>]) -> usize {
     tabs.iter()
         .filter(|t| !t.visible && matches!(t.status, Some(TabStatus::Blocked | TabStatus::Done)))
         .count()
@@ -43,10 +45,18 @@ pub fn badge_label(count: usize) -> Option<String> {
     (count > 0).then(|| count.to_string())
 }
 
-/// 记着每个 tab 跳过没有。
-#[derive(Debug, Default)]
-pub struct Attention {
-    tabs: HashMap<TabId, Mark>,
+/// 记着每个 tab（分屏时是每个 pane）跳过没有。
+#[derive(Debug)]
+pub struct Attention<K = TabId> {
+    tabs: HashMap<K, Mark>,
+}
+
+impl<K> Default for Attention<K> {
+    fn default() -> Self {
+        Attention {
+            tabs: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -72,9 +82,9 @@ impl Default for Mark {
     }
 }
 
-impl Attention {
+impl<K: Copy + Eq + Hash> Attention<K> {
     /// 按 tab 现在的情况更新，返回这次要不要跳。`app_active` 为 false 表示 Kelp 在后台。
-    pub fn update(&mut self, tabs: &[TabView], app_active: bool) -> bool {
+    pub fn update(&mut self, tabs: &[TabView<K>], app_active: bool) -> bool {
         self.tabs.retain(|id, _| tabs.iter().any(|t| t.tab == *id));
         let mut bounce = false;
         for t in tabs {

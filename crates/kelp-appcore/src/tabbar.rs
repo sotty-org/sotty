@@ -56,6 +56,19 @@ pub enum TabStatus {
     Error,
 }
 
+impl TabStatus {
+    /// 分屏后 tab 上只显示一个状态，取 tab 里所有 pane 里最要紧的：等用户处理的 Blocked，
+    /// 然后是 Error、没看过的 Done，最后是 Working。
+    pub fn summary(statuses: impl IntoIterator<Item = Option<TabStatus>>) -> Option<TabStatus> {
+        statuses.into_iter().flatten().max_by_key(|s| match s {
+            TabStatus::Working => 0,
+            TabStatus::Done => 1,
+            TabStatus::Error => 2,
+            TabStatus::Blocked => 3,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabItem {
     pub title: String,
@@ -636,6 +649,19 @@ mod tests {
     }
 
     /// tooltip 是短语标签，不是句子：HIG 的 title-style（AGENTS.md）。
+    #[test]
+    fn a_split_tab_shows_its_most_urgent_status() {
+        use TabStatus::*;
+        assert_eq!(TabStatus::summary([None, None]), None);
+        assert_eq!(TabStatus::summary([Some(Working), None]), Some(Working));
+        assert_eq!(TabStatus::summary([Some(Working), Some(Done)]), Some(Done));
+        assert_eq!(TabStatus::summary([Some(Error), Some(Done)]), Some(Error));
+        assert_eq!(
+            TabStatus::summary([Some(Done), Some(Blocked), Some(Error)]),
+            Some(Blocked)
+        );
+    }
+
     #[test]
     fn the_bypass_tooltip_is_title_style() {
         assert_eq!(crate::test_util::title_style(BYPASS_TOOLTIP), Ok(()));

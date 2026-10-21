@@ -950,10 +950,10 @@ fn shell_pid(
     }
 }
 
-/// 这一帧画完以后屏上有没有闪烁的字（SGR 5），决定要不要为文字闪烁定时醒来。没有活动
-/// pane 时没有。
-pub fn text_blinking(drawn: Option<&Pane>) -> bool {
-    drawn.is_some_and(|pane| pane.view.has_blinking_text())
+/// 这一帧画完以后屏上有没有闪烁的字（SGR 5），决定要不要为文字闪烁定时醒来。分屏时任何
+/// 一个画出来的 pane 有就算（相位共用，splits.md §5）；一个 pane 都没画时没有。
+pub fn text_blinking<'a>(drawn: impl IntoIterator<Item = &'a Pane>) -> bool {
+    drawn.into_iter().any(|pane| pane.view.has_blinking_text())
 }
 
 #[cfg(test)]

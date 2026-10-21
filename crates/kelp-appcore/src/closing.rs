@@ -67,13 +67,21 @@ pub fn process_name(procs: &[ProcInfo], pgid: i32) -> Option<String> {
 
 /// 关一个 tab 的确认（标题、正文）。名字来自进程，显示前清理过；清理完是空的就不写名字。
 pub fn close_tab_prompt(name: &str) -> (&'static str, String) {
+    ("Close tab?", still_running("tab", name))
+}
+
+/// 分屏后关 tab 里的一个 pane 的确认，同 [`close_tab_prompt`]。
+pub fn close_pane_prompt(name: &str) -> (&'static str, String) {
+    ("Close pane?", still_running("pane", name))
+}
+
+fn still_running(place: &str, name: &str) -> String {
     let name = crate::sanitize::clean(name, 64);
-    let body = if name.trim().is_empty() {
-        "A process is still running in this tab.".to_owned()
+    if name.trim().is_empty() {
+        format!("A process is still running in this {place}.")
     } else {
-        format!("A process is still running in this tab: {name}.")
-    };
-    ("Close tab?", body)
+        format!("A process is still running in this {place}: {name}.")
+    }
 }
 
 /// tab 右键菜单里一次关好几个 tab 的命令。
@@ -208,6 +216,17 @@ mod tests {
         assert_eq!(
             close_tab_prompt("\u{1b}\u{202E}").1,
             "A process is still running in this tab."
+        );
+        assert_eq!(
+            close_pane_prompt("htop"),
+            (
+                "Close pane?",
+                "A process is still running in this pane: htop.".to_owned()
+            )
+        );
+        assert_eq!(
+            close_pane_prompt("\u{1b}").1,
+            "A process is still running in this pane."
         );
         assert_eq!(quit_prompt(0), None);
         assert_eq!(
