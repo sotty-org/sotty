@@ -197,20 +197,28 @@ impl PageList {
             // 没有 scrollback（alt screen）：最后一页满了才把活动区以上的行一次删掉。每滚一行就删的话，
             // 每次都要把整个活动区的行元数据挪一遍，less 这类在 alt 上逐行滚动的程序会慢一半以上
             // （复查实测）。删之前这些行对外不存在，见 `hidden`。
-            let base = self.active_base();
-            if base > 0 && self.tail().is_full() {
-                let tail = self.tail_mut();
-                let rows: Vec<Row> = tail.rows.drain(..base).collect();
-                for row in rows {
-                    // 借用 truncate 的清理逻辑：先放回末尾再截掉。
-                    tail.rows.push(row);
-                    let n = tail.rows.len();
-                    tail.truncate(n - 1);
-                }
-                self.total_rows -= base;
-                self.pruned += base as u64;
+            if self.tail().is_full() {
+                self.drop_hidden();
             }
         }
+    }
+
+    /// 删掉最后一页里活动区以上的行（上限为 0 时就是 `hidden` 的那些）。
+    fn drop_hidden(&mut self) {
+        let base = self.active_base();
+        if base == 0 {
+            return;
+        }
+        let tail = self.tail_mut();
+        let rows: Vec<Row> = tail.rows.drain(..base).collect();
+        for row in rows {
+            // 借用 truncate 的清理逻辑：先放回末尾再截掉。
+            tail.rows.push(row);
+            let n = tail.rows.len();
+            tail.truncate(n - 1);
+        }
+        self.total_rows -= base;
+        self.pruned += base as u64;
     }
 
     /// 清掉全部 scrollback（ED 3）。
@@ -327,10 +335,24 @@ impl PageList {
             let keep = self.keep_row(cursor, others);
             self.resize_rows(rows, cursor_row, keep)
         } else {
+            // 没有 scrollback 时 libghostty 滚动就删行，只有 resize 里改行数推出顶部的行留到 reflow
+            // 之后才删（Screen.zig resize 的 eraseHistory）：这些行要和活动区一起 reflow，接回从它们
+            // 折下来的续行。kelp 先删掉以前滚动留下的 `hidden` 行，改行数和 reflow 期间临时当作有
+            // scrollback，写完再恢复上限、修剪。
+            let none = !self.keeps_history();
+            if none {
+                self.prune();
+                self.drop_hidden();
+                self.max_history_bytes = usize::MAX;
+            }
             let keep = self.keep_row(cursor, others);
             let shift = self.resize_rows(rows, cursor_row, keep);
             let remaining = (rows as usize).saturating_sub(cursor_row as usize + 1);
             self.reflow_cols(cols, cursor, others, remaining);
+            if none {
+                self.max_history_bytes = 0;
+                self.prune();
+            }
             shift
         }
     }

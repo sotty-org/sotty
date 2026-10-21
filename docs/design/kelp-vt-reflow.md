@@ -117,7 +117,7 @@ resize(cols, rows, cursor, tracked) -> ResizeOutcome
 
 新建一个 `Reflow` 结构，从最老的一行往后流式处理：
 
-- **源**：按顺序遍历所有页的行。上限为 0 时那些还没删掉的 hidden 行，照现在的做法跳过。
+- **源**：按顺序遍历所有页的行。上限为 0 时那些还没删掉的 hidden 行跳过：它们是以前滚动推出去的，libghostty 在没有 scrollback 时滚动就删行（Screen.zig cursorDownScroll 的 eraseRow）。变窄同时变矮时例外：libghostty 先按旧列数改行数，推出顶部的行进 history，和活动区一起 reflow，resize 末尾才 eraseHistory（Screen.zig resize）。所以 kelp 在这条路径上先删掉以前留下的 hidden 行，改行数和 reflow 期间临时按有 scrollback 处理，写完再恢复上限并修剪【已核对，difftest `resize_without_scrollback_matches_ghostty` 和随机差分的上限 0 档】。
 - **目标**：新的 PageList，页容量按新列数算。维护目标位置（当前目标行、列）和"欠着的空行数"。
 - **每个源行**：
   1. 算有效长度 `len`。

@@ -299,3 +299,13 @@ kelp = "own"
 reason = "老问题，只登记，没修：kelp 写完后光标在第 1 列，pending wrap 为 false（实测）。屏幕文本和 scrollback 行数两边一样。原因还没查"
 status = "open"
 found_by = "复查员探针；kelp-vt-difftest 上复现"
+
+[[divergence]]
+id = "no-scrollback-ed2-prompt-rows"
+sequence = '主屏没有 scrollback（上限 0）：out\r\n\e]133;A\a$ \e[2J，之后再 resize'
+ghostty = "提示符下的 ED 2 照样把屏幕内容推进 history（ed2-scrollback 的启发式）。没有 scrollback 时滚动删的是活动区的行，碰不到这些行，它们一直留到下一次 resize：用户滚不到、滚动条也不算（PageList.zig:3300、3868），但会参加这次 resize 的 reflow，再被 eraseHistory 删掉（Screen.zig resize）。实测：变窄时光标被它们往下推了几行；在 alt screen 上 resize、回到主屏后，被 ED 2 清掉的内容又出现在屏幕上"
+alacritty = "未比较"
+kelp = "own"
+reason = "没有 scrollback 时 ED 2 清掉的内容就该没了。kelp 把推出去的行当作立刻删掉（hidden），history 一直是 0，之后的 resize 也不会把它们带回来。只在主屏 scrollback 设成 0、又用了 shell 集成的时候会碰到。reflow.rs 随机差分的上限 0 档遇到这种情况就停止这个用例"
+status = "decided"
+found_by = "reflow.rs random_reflow_matches_libghostty（上限 0 档）"
