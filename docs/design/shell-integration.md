@@ -1,6 +1,6 @@
 # zsh shell integration 设计草案
 
-> 状态：kelp-f1 已批准，按复查意见（a–g）修订，实现在 `crates/kelp-app/shell-integration/zsh/`。作者 kelp-22。
+> 状态：kelp-f1 已批准，按复查意见（a–g）修订，实现在 `crates/kelp-appcore/shell-integration/zsh/`（第 0 阶段从 kelp-app 搬过来，见 `docs/design/macos-shell.md` §5）。作者 kelp-22。
 > 标注：【事实】有源码、实测或一手资料支撑；【实测】本机实验结果（macOS 27.0.1，zsh 5.9）；【推断】没有直接证据；【待验证】需要原型或用户手动确认。
 
 ## 0. 结论速览
@@ -110,7 +110,7 @@
 ## 6. 配置、脚本位置和接口
 
 - **配置**：`[shell] integration = true`（默认）。设成 false 就完全不注入，和现在一样。改了只影响之后新开的 tab，已经在跑的 shell 不变（没法改）。`config.rs` 的 `KNOWN` 加 `("shell", &["integration"])`，`config::template()` 加一行注释掉的说明。
-- **脚本放在哪**：仓库里放在 `crates/kelp-app/shell-integration/zsh/`（四个启动文件和 `LICENSE-vscode.txt`）。运行时按顺序找：
+- **脚本放在哪**：仓库里放在 `crates/kelp-appcore/shell-integration/zsh/`（四个启动文件和 `LICENSE-vscode.txt`）。运行时按顺序找：
   1. 可执行文件在 `*.app/Contents/MacOS/` 里时，用 `../Resources/shell-integration/zsh`。`scripts/package-macos.sh` 负责把目录拷进 `Contents/Resources/`；
   2. 否则用编译时的 `env!("CARGO_MANIFEST_DIR")/shell-integration/zsh`（`cargo run`、测试）；
   3. 都找不到就不注入，写一条 warn 日志，不弹提示。

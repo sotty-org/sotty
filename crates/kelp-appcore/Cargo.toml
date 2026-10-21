@@ -21,6 +21,8 @@ unicode-normalization = "0.1.25"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 
 [dev-dependencies]
+# shell_integration 的测试经 PTY 跑真实的 zsh。pane 搬过来以后它变成普通依赖，这一项删掉。
+kelp-term = { path = "../kelp-term" }
 tempfile = "3.23.0"
 # gpu_loss 的测试要让设备丢失（device.destroy + poll），版本和 kelp-render 一致。
 wgpu = "30.0.1"

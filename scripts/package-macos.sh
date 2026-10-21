@@ -97,8 +97,13 @@ plutil -lint -s "$app/Contents/Info.plist"
 cp assets/icon/Kelp.icns "$app/Contents/Resources/Kelp.icns"
 
 # zsh 的 shell integration 脚本，app 在 Contents/Resources/shell-integration/zsh 里找
-# （docs/design/shell-integration.md §6）。cp -R 连同 .zshrc 这类点文件一起拷。
-cp -R crates/kelp-app/shell-integration "$app/Contents/Resources/shell-integration"
+# （docs/design/shell-integration.md §6）。cp -R 连同 .zshrc 这类点文件一起拷。少了哪个启动文件，
+# app 只写一条 warn、新 tab 不注入，所以在这里检查，缺了就打包失败。
+cp -R crates/kelp-appcore/shell-integration "$app/Contents/Resources/shell-integration"
+for file in .zshenv .zprofile .zshrc .zlogin; do
+    [ -f "$app/Contents/Resources/shell-integration/zsh/$file" ] ||
+        { echo "missing shell integration script: zsh/$file" >&2; exit 1; }
+done
 
 scripts/third-party-licenses.sh "$app/Contents/Resources/THIRD_PARTY_LICENSES.html"
 
