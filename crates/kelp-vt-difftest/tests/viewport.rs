@@ -393,10 +393,10 @@ fn selection_follows_content_through_resize() {
     ]);
 }
 
-/// 选区和切屏的固定用例。
+/// 选区和切屏、不 reflow、矩形选区的固定用例。
 #[test]
 fn selection_fixed_cases() {
-    use SelectionKind::Char;
+    use SelectionKind::{Block, Char};
     check(&[
         // 切屏时清掉切进去的那个屏的选区（libghostty 的 switchScreen，Terminal.zig:4870）：主屏的选区在
         // alt screen 上看不到，回到主屏时清掉。
@@ -433,6 +433,21 @@ fn selection_fixed_cases() {
                 Resize(20, 3),
                 Alt(true),
             ],
+        ),
+        // DECAWM 关：不 reflow，选区两端的列夹到最后一列。
+        (
+            "no_reflow_col_clamp",
+            vec![
+                feed(content()),
+                feed("\x1b[?7l"),
+                Select((1, 2), (3, 18), Char),
+                Resize(10, 6),
+            ],
+        ),
+        // 改列数时清掉的矩形选区也先作为跟踪点参加 resize：变矮时它所在的空行不去掉。
+        (
+            "block_blank_rows",
+            vec![feed("a\r\nb"), Select((3, 0), (5, 4), Block), Resize(15, 3)],
         ),
     ]);
 }

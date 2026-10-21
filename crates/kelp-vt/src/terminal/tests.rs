@@ -2724,3 +2724,44 @@ fn viewport_pin_column_clamped_without_reflow() {
     let clamped = t.st.primary.viewport_pin();
     assert_eq!((clamped.row, clamped.col), (pin.row, 9));
 }
+
+/// 起点所在的行已经修剪掉的选区参加 resize：起点先夹到最早一行的行首再换算，resize 之后还在最早
+/// 一行的行首（和画选区时的夹法一样）。
+#[test]
+fn pruned_selection_start_clamped_through_resize() {
+    use kelp_core::ViewportScroll;
+    use kelp_core::{SelectOp, SelectionKind, ViewPoint};
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 2 << 20,
+        ..config()
+    });
+    t.advance("old\r\n".repeat(20_000).as_bytes(), Instant::now());
+    t.scroll_viewport(ViewportScroll::Top);
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 0, col: 2 },
+        kind: SelectionKind::Char,
+    });
+    t.scroll_viewport(ViewportScroll::Bottom);
+    t.select(SelectOp::Update {
+        point: ViewPoint { row: 4, col: 3 },
+    });
+    let anchor = t.st.selection.unwrap().anchor.0;
+    let mut n = 0;
+    while t.st.screen().pages.first_stable() <= anchor {
+        t.advance(format!("\r\nnew{n}").as_bytes(), Instant::now());
+        n += 1;
+        assert!(n < 10_000);
+    }
+    // 只改行数（不 reflow）和变窄（reflow）。变宽时每行占的字节多，reflow 之后又会修剪，起点再次落在
+    // 修剪掉的行上，这里不比。
+    for (cols, rows) in [(20, 8), (12, 8)] {
+        t.resize(GridSize {
+            cols,
+            rows,
+            cell_width_px: 9,
+            cell_height_px: 18,
+        });
+        let first = t.st.screen().pages.first_stable();
+        assert_eq!(t.st.selection.unwrap().anchor, (first, 0), "{cols}x{rows}");
+    }
+}

@@ -186,7 +186,7 @@ kelp 的做法（已实现）：
 - 选区的 `anchor`、`head` 作为跟踪点交给 `PageList::resize`，已修剪的端点先夹到最早一行的行首。只交给选区所在的屏（`sel.alt`）。reflow 后写回；不 reflow 时把列夹到 `cols - 1`。
 - 矩形选区（`SelectionKind::Block`）在列数变了时清掉，只改行数时保留（§7 决定 4）。libghostty 保留矩形选区的两个 pin，所以登记差异 `block-selection-cleared-on-cols`。
 - 切屏时清掉切进去的那个屏的选区，和 libghostty 一样（`switch_screen`）。kelp 只有一个选区，`sel.alt` 记它属于哪个屏；在另一个屏上时不画也不复制。以前回到原来的屏时选区原样出现，在 alt screen 上 resize 过还会挪了位置再出现（ac7 复查发现）。宿主不自己清选区，有没有选区都问内核。
-- 选词、选行的选区照样只记两个端点，扩展在读的时候做（现在就是这样），不用改。
+- 选词、选行的选区照样只记两个端点，扩展在读的时候做（现在就是这样），不用改。【推断】libghostty 的 `selectWord`、`selectLine` 在建选区时就把两端定在词或行的边上，之后跟着 reflow 走；kelp 每次读的时候按新的折行重新扩展。选行时两边都是整个逻辑行。选词时，一个词被 reflow 折到两行，kelp 只在本行内扩展，会比 libghostty 短。差分没覆盖这一条：difftest 设的是两端不扩展的选区，比的是原始端点。
 - 拖选到一半时 resize：下一次 `SelectOp::Update` 用新的视口坐标，`anchor` 已经换算过，不用特殊处理。
 - 用户看得到的变化：拖窗口时选区不再消失，复制得到的是同样的文字（换行的位置按新的折行）。kelp-f6 通知 kelp-99。
 
@@ -226,7 +226,8 @@ kelp 的做法（已实现）：
   - R-29：回看时变窄、变宽，视口顶行落进活动区回到底部，在顶时 resize；
   - 滚动过再回到底部之后 resize：验证 §1.2 那条推断；
   - 选区端点在内容里、在空白区、跨折行，Block 选区改列和只改行；
-  - 随机差分加两种片段：滚动视口，以及在随机位置放两个跟踪点当选区。
+  - 随机差分加两种片段：滚动视口，以及在随机位置放两个跟踪点当选区。放了选区的那一轮连着 resize 1 到 3 次，每次都比两端；Block 选区改列时 kelp 清掉，libghostty 那边同时放掉跟踪点，否则后面的 resize 里两边的跟踪点不一样，去掉的空行数也不一样。选区不跨过后面的输入：kelp 在滚动区里滚动时会挪或清选区（`selection.rs` 的 `rotate_selection`），跟踪点没有这一套；
+  - 固定用例（ac7 复查补的，`viewport.rs` 的 `selection_fixed_cases`）：切屏来回、alt screen 上 resize 再回来、alt screen 上的选区不影响主屏变矮、DECAWM 关时列夹到最后一列、Block 选区改列时先参加 resize。已修剪的端点先夹到最早一行再参加 resize，这一条画出来看不出区别，由 kelp-vt 单元测试 `pruned_selection_start_clamped_through_resize` 直接查。
 - 提交顺序：
   1. difftest 封装和用例，先记下 kelp 现在的差别（不提交失败的测试，失败的先 ignore 并写明原因）；
   2. 视口 pin 和视口跟着内容走，去掉 `first` 特例；
