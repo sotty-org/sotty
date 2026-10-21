@@ -2516,6 +2516,8 @@ mod tests {
             assert_eq!(core.selection_text().as_deref(), Some(""));
         }
         assert_eq!(text.selection(), None);
+        // has_selection 只看内核有没有选区，不拼文本（view_text.rs 里说明了这点不一致）。
+        assert!(text.has_selection());
         pane.select_all();
         let selected = text.selection().unwrap();
         assert!(
@@ -2531,6 +2533,7 @@ mod tests {
         text.show(None);
         assert_eq!(text.visible(), "");
         assert_eq!(text.selection(), None);
+        assert!(!text.has_selection());
     }
 
     /// 新 tab 取目录：前台是 shell 时报告 Shell；前台在跑别的程序时读它的目录（这里是子

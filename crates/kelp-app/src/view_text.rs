@@ -23,6 +23,7 @@ impl ViewText {
         *self.active.borrow_mut() = pane.map(|p| (p.shared_snapshot(), p.core().clone()));
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn visible(&self) -> String {
         let active = self.active.borrow();
         // 正在画（快照借出去了）时问不到，给空串；AppKit 不会在我们画的时候回调，这里只是兜底。
@@ -32,10 +33,22 @@ impl ViewText {
             .unwrap_or_default()
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn selection(&self) -> Option<String> {
         let active = self.active.borrow();
         let (_, core) = active.as_ref()?;
         core.lock().selection_text().filter(|text| !text.is_empty())
+    }
+
+    /// 有没有选区，不拼选区文本（AppKit 判断 Services 能不能用时可能频繁地问）。只选中了空白
+    /// 时这里是 true、[`selection`](Self::selection) 是 None：Services 菜单亮着，选了也没有
+    /// 文字可发。为了便宜，接受这一点不一致。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn has_selection(&self) -> bool {
+        let active = self.active.borrow();
+        active
+            .as_ref()
+            .is_some_and(|(_, core)| core.lock().has_selection())
     }
 }
 
@@ -48,10 +61,15 @@ impl kelp_platform::ViewContent for ViewText {
     fn selection_text(&self) -> Option<String> {
         self.selection()
     }
+
+    fn has_selection(&self) -> bool {
+        ViewText::has_selection(self)
+    }
 }
 
 /// 快照里的可见文本，按行用 `\n` 连接，去掉行尾空白。宽字符的占位格、kitty 图片占位格不出字；
 /// 多码点的 cluster 整个输出。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn visible_text(snap: &RenderSnapshot) -> String {
     let lines: Vec<String> = snap.rows.iter().map(row_text).collect();
     lines.join("\n")
@@ -145,5 +163,6 @@ mod tests {
         let text = ViewText::default();
         assert_eq!(text.visible(), "");
         assert_eq!(text.selection(), None);
+        assert!(!text.has_selection());
     }
 }
