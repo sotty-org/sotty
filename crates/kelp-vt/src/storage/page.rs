@@ -321,6 +321,44 @@ impl Page {
         }
     }
 
+    /// reflow 用：在第 `i` 行的 `col` 写一格。这一格原来必须是空的、没有旁表数据（新行从左往右写）。
+    #[inline]
+    pub(crate) fn put(&mut self, i: usize, col: usize, cell: Cell) {
+        let row = &mut self.rows[i];
+        self.cells[row.off as usize + col] = cell;
+        if !cell.is_blank() && col >= row.len() {
+            row.len = col as u16 + 1;
+        }
+    }
+
+    /// 同 [`Page::put`]，grapheme 和超链接从 `src` 的 `(src_row, src_col)` 搬过来。样式 id 由调用方
+    /// 换算成本页的。
+    pub(crate) fn put_from(
+        &mut self,
+        i: usize,
+        col: usize,
+        cell: Cell,
+        src: &Page,
+        src_row: &Row,
+        src_col: usize,
+    ) {
+        self.put(i, col, cell);
+        let off = self.rows[i].off + col as u32;
+        let src_off = src_row.off + src_col as u32;
+        if cell.tag() == ContentTag::Grapheme
+            && let Some(extra) = src.side.graphemes.get(&src_off)
+        {
+            self.side.graphemes.insert(off, extra.clone());
+            self.rows[i].flags.insert(RowFlags::GRAPHEME);
+        }
+        if cell.has_link()
+            && let Some(&id) = src.side.links.get(&src_off)
+        {
+            self.side.links.insert(off, id);
+            self.rows[i].flags.insert(RowFlags::LINK);
+        }
+    }
+
     /// 登记样式。表满时：如果样式数已经接近本页写过的格子数（说明有很多样式已经没人用了），
     /// 压缩本页；否则直接扩容。这样压缩的代价（扫一遍本页格子）总能摊到至少同样多次新登记上，
     /// 一页里样式很多、但都还在用的情况（比如每个词一种真彩色）不会反复压缩。

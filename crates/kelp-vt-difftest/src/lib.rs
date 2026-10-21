@@ -129,18 +129,23 @@ impl Dump {
     /// 把空格子归一化：只保留背景色。
     fn normalized(&self, style_mask: u16) -> Dump {
         let mut d = self.clone();
-        for cell in d.lines.iter_mut().flat_map(|l| l.cells.iter_mut()) {
-            if cell.text.is_empty() || cell.text == " " {
-                cell.text.clear();
-                cell.style = Style {
-                    bg: cell.style.bg,
-                    ..Style::default()
-                };
-            } else {
-                cell.style.attrs &= style_mask;
-            }
-        }
+        normalize(&mut d.lines, style_mask);
         d
+    }
+}
+
+/// 见 `Dump::normalized`。
+fn normalize(lines: &mut [Line], style_mask: u16) {
+    for cell in lines.iter_mut().flat_map(|l| l.cells.iter_mut()) {
+        if cell.text.is_empty() || cell.text == " " {
+            cell.text.clear();
+            cell.style = Style {
+                bg: cell.style.bg,
+                ..Style::default()
+            };
+        } else {
+            cell.style.attrs &= style_mask;
+        }
     }
 }
 
@@ -276,7 +281,14 @@ pub fn diff_dumps(a: &Dump, b: &Dump, cmp: Compare) -> Vec<Difference> {
             b: b.history,
         });
     }
-    for (row, (la, lb)) in a.lines.iter().zip(&b.lines).enumerate() {
+    out.extend(diff_lines(&a.lines, &b.lines, cmp));
+    out
+}
+
+/// 逐行比较两组已经归一化的行（见 `diff_lines_of`），只比两边都有的行。文本不同的行只报文本差异。
+fn diff_lines(a: &[Line], b: &[Line], cmp: Compare) -> Vec<Difference> {
+    let mut out = Vec::new();
+    for (row, (la, lb)) in a.iter().zip(b).enumerate() {
         let row = row as u16;
         let (ta, tb) = (la.text(), lb.text());
         if ta != tb {
@@ -307,6 +319,22 @@ pub fn diff_dumps(a: &Dump, b: &Dump, cmp: Compare) -> Vec<Difference> {
         }
     }
     out
+}
+
+/// 比较两组行（例如两边的 scrollback），空格子按 `diff` 的规则归一化，样式只比两边都支持的属性。
+/// 行号从 0 起，是 `a`、`b` 里的下标。
+pub fn diff_lines_of(
+    a: &dyn Reference,
+    la: &[Line],
+    b: &dyn Reference,
+    lb: &[Line],
+    cmp: Compare,
+) -> Vec<Difference> {
+    let mask = a.style_mask() & b.style_mask();
+    let (mut la, mut lb) = (la.to_vec(), lb.to_vec());
+    normalize(&mut la, mask);
+    normalize(&mut lb, mask);
+    diff_lines(&la, &lb, cmp)
 }
 
 /// 把 `data` 按 `chunk` 字节一块喂进去，模拟 PTY 读取的粒度。
