@@ -1,5 +1,5 @@
 //! 实验：给 winit 的 NSView 补 Services 和无障碍之后，winit 自带的 NSTextInputClient
-//! （输入法）是否还正常。结论见 `docs/design/kelp-app.md` §3.6。
+//! （输入法）是否还正常，以及输入法提交的修补。结论见 `docs/design/kelp-app.md` §3.6、§3.7。
 //!
 //! ```sh
 //! cargo run -p kelp-platform --example view_extensions            # 打补丁
@@ -18,6 +18,19 @@
 //! 4. 用 Xcode 的 Accessibility Inspector 指向窗口：角色应该是 `AXTextArea`，值是两行示例文本。
 //! 5. 加 `--no-patch` 再做一遍作对照：输入法行为相同，Services 菜单里没有文本服务，
 //!    Accessibility Inspector 里看不到 text area。
+//!
+//! 输入法提交的修补（§3.7），仍在简体拼音下：
+//!
+//! 6. 用中文标点按 `.`：应该打印 `EVENT Commit("。")`，而不是 "." 的按键事件。
+//! 7. 输入 `zhong`，用鼠标点候选窗里的一个词：应该打印对应的 `Commit`。接着按回车，应该
+//!    打印回车的按键事件，不能被吞。再输入 `guo`，应该正常组字（打印 `Preedit`，候选窗出现）。
+//!    提交后的复位用空的 marked text、不用 `unmarkText`，就是为了不让输入法丢掉组字；这一点
+//!    只能手动验证。
+//! 8. 打开字符检视器（Ctrl+Cmd+空格，或 fn+E），双击一个 emoji：应该打印 `Commit`。接着按回车，
+//!    同样要有按键事件。
+//! 9. 如果开了听写，说一句话：应该打印 `Commit`。
+//!
+//! 第 6–9 步在 `--no-patch` 下：第 6、8、9 步没有 `Commit`；第 7 步的回车被吞掉。
 
 #[cfg(not(target_os = "macos"))]
 fn main() {}
