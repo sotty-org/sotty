@@ -300,7 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let cpu = cpuSeconds() - cpu0
                 let p = metal.presented
                 let gaps = zip(p.dropFirst(), p).map { ($0 - $1) * 1000 }
-                let r: [String: Any] = [
+                let fields: [String: Any] = [
                     "config": opts.config,
                     "state": opts.state,
                     "seconds": wall,
@@ -311,6 +311,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     "self_cpu_pct": cpu / wall * 100,
                     "os": ProcessInfo.processInfo.operatingSystemVersionString,
                 ]
+                // idle 只画一帧，没有间隔，百分位是 NaN；JSONSerialization 遇到 NaN 会抛异常，写成 null
+                let r = fields.mapValues { v -> Any in
+                    if let d = v as? Double, !d.isFinite { return NSNull() }
+                    return v
+                }
                 let json = String(data: try! JSONSerialization.data(withJSONObject: r, options: [.sortedKeys]), encoding: .utf8)!
                 print("RESULT", json)
                 fflush(stdout)

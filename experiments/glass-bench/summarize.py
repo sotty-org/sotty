@@ -39,7 +39,7 @@ for state in ["idle", "spinner", "full"]:
             continue
         cells = []
         for c in cols:
-            vals = [r[c] for r in rs if c in r and r[c] == r[c]]
+            vals = [r[c] for r in rs if r.get(c) is not None and r[c] == r[c]]
             if not vals:
                 cells.append(f"{'-':>26}")
                 continue
