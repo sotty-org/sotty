@@ -29,7 +29,7 @@ enum Emoji {
 ///
 /// 序列的第一个码点没有 `prev`：调用方直接用 `BreakState::default()` 加 `state.push(next)`。
 pub fn is_break(state: &mut BreakState, prev: Props, next: Props) -> bool {
-    let brk = decide(state, prev.gcb(), next);
+    let brk = decide(state, prev, next);
     state.push_after(prev.gcb(), next, brk);
     brk
 }
@@ -60,21 +60,26 @@ impl BreakState {
     }
 }
 
-fn decide(state: &BreakState, prev: Gcb, next: Props) -> bool {
+fn decide(state: &BreakState, prev_props: Props, next: Props) -> bool {
     use Gcb::*;
-    let next_gcb = next.gcb();
+    let (prev, next_gcb) = (prev_props.gcb(), next.gcb());
     match (prev, next_gcb) {
-        (CR, LF) => false,                                                           // GB3
-        (Control | CR | LF, _) | (_, Control | CR | LF) => true,                     // GB4, GB5
-        (L, L | V | LV | LVT) => false,                                              // GB6
-        (LV | V, V | T) => false,                                                    // GB7
-        (LVT | T, T) => false,                                                       // GB8
-        (_, Extend | Zwj) => false,                                                  // GB9
-        (_, SpacingMark) => false,                                                   // GB9a
-        (Prepend, _) => false,                                                       // GB9b
-        _ if state.linked && next.incb() == InCB::Consonant => false,                // GB9c
+        (CR, LF) => false,                                       // GB3
+        (Control | CR | LF, _) | (_, Control | CR | LF) => true, // GB4, GB5
+        (L, L | V | LV | LVT) => false,                          // GB6
+        (LV | V, V | T) => false,                                // GB7
+        (LVT | T, T) => false,                                   // GB8
+        // 肤色修饰符的 GCB 是 Extend，但只有紧跟在 Emoji_Modifier_Base 后面才算修饰（UTS #51
+        // ED-13），单独出现时按色块显示。和 uucode、libghostty 的 tailoring 一致：其他位置一律断开，
+        // 只有 GB9b 的 Prepend 例外。
+        (Prepend, _) if next.emoji_modifier() => false, // GB9b
+        (_, Extend) if next.emoji_modifier() => !prev_props.emoji_modifier_base(),
+        (_, Extend | Zwj) => false, // GB9
+        (_, SpacingMark) => false,  // GB9a
+        (Prepend, _) => false,      // GB9b
+        _ if state.linked && next.incb() == InCB::Consonant => false, // GB9c
         _ if state.emoji == Emoji::PictZwj && next.extended_pictographic() => false, // GB11
-        (RegionalIndicator, RegionalIndicator) => !state.ri_odd,                     // GB12, GB13
-        _ => true,                                                                   // GB999
+        (RegionalIndicator, RegionalIndicator) => !state.ri_odd, // GB12, GB13
+        _ => true,                  // GB999
     }
 }

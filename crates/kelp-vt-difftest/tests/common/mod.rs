@@ -62,6 +62,23 @@ pub const CASES: &[(&str, &[u8])] = &[
         "dch_wrapped_head_bg",
         "0123456789abcdefghi中x\x1b[2;1H\x1b[41m\x1b[P".as_bytes(),
     ),
+    // grapheme cluster（DEC 2027）：kelp.rs 在 2027 开、关下各跑一遍。
+    (
+        "zwj_family",
+        "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}x".as_bytes(),
+    ),
+    ("skin_tone", "\u{1f44d}\u{1f3fd} \u{1f3fd}x".as_bytes()),
+    (
+        "vs15_vs16",
+        "\u{2764}\u{fe0f}x \u{231a}\u{fe0e}y \u{2733}\u{fe0f}z".as_bytes(),
+    ),
+    ("flags", "\u{1f1fa}\u{1f1f8}\u{1f1ef} x".as_bytes()),
+    ("keycap", "1\u{fe0f}\u{20e3}#\u{20e3}x".as_bytes()),
+    // VS16 把最后一列的 ❤ 变宽：放不下，折到下一行。
+    (
+        "vs16_widen_at_edge",
+        "0123456789abcdefghi\u{2764}\u{fe0f}x".as_bytes(),
+    ),
     ("sgr_16", b"\x1b[1;31mred\x1b[0m \x1b[4;92mgreen\x1b[m"),
     (
         "sgr_256_rgb",

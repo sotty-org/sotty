@@ -91,6 +91,8 @@ impl Default for ModeSet {
         let mut m = ModeSet(0);
         m.set(Mode::Autowrap, true);
         m.set(Mode::CursorVisible, true);
+        // 和 Ghostty app 的默认（grapheme-width-method = unicode）一致，见设计文档 §3.7。
+        m.set(Mode::GraphemeCluster, true);
         m
     }
 }

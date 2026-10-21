@@ -886,7 +886,7 @@ fn rep_is_capped_and_batched() {
 #[test]
 fn unimplemented_modes_report_unrecognized() {
     let mut t = term();
-    assert_eq!(replies(&mut t, "\x1b[?2027h\x1b[?2027$p"), "\x1b[?2027;0$y");
+    assert_eq!(replies(&mut t, "\x1b[?3h\x1b[?3$p"), "\x1b[?3;0$y");
     assert_eq!(
         replies(&mut t, "\x1b[?1016h\x1b[?1016$p"),
         "\x1b[?1016;1$y",

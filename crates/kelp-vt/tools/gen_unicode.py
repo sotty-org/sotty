@@ -13,9 +13,14 @@ uucode 包里：experiments/.tools/ghostty/zig-pkg/uucode-*/ucd（UCD 18.0）。
     bit  6      Extended_Pictographic
     bits 7..9   Indic_Conjunct_Break（InCB）
     bit  9      有 emoji 变体序列（emoji-variation-sequences.txt 里出现过），VS15/VS16 可以改它的宽度
+    bit  10     在 grapheme cluster 里不占宽度（uucode 的 wcwidth_zero_in_grapheme）：mode 2027 下接到
+                cluster 上时不把它变宽（规则见 zero_in_grapheme）
+    bit  11     Emoji_Modifier_Base
+    bit  12     Emoji_Modifier（肤色修饰符）。断字时只有紧跟在 Emoji_Modifier_Base 后面才接上，
+                和 uucode、libghostty 一样（UAX #29 允许的 tailoring，依据是 UTS #51 ED-13）
 查表是两级：STAGE1[cp >> SHIFT] 给出块号，STAGE2[块号 << SHIFT | 低位] 是属性。
 
-宽度规则（cell_width）移植自两处，都是 MIT：
+宽度规则（cell_width、zero_in_grapheme）移植自两处，都是 MIT：
   - uucode（https://github.com/jacobsandlund/uucode）0.2.0，commit 9d55524，
     src/components.zig 的 Wcwidth（wcwidth_standalone、wcwidth_zero_in_grapheme）。
     Copyright (c) 2026 Jacob Sandlund。许可全文见 crate 根目录的 LICENSE-uucode。
@@ -133,12 +138,32 @@ def main(ucd):
             return 2
         return 1
 
+    emoji_modifier = [False] * MAX_CP
+    fill(emoji_modifier, parse(p("emoji", "emoji-data.txt"), "Emoji_Modifier"), lambda f: True)
+    emoji_modifier_base = [False] * MAX_CP
+    fill(emoji_modifier_base, parse(p("emoji", "emoji-data.txt"), "Emoji_Modifier_Base"),
+         lambda f: True)
+
+    def zero_in_grapheme(cp):
+        """接在 cluster 里时不占宽度：uucode 的 wcwidth_zero_in_grapheme。
+
+        Kelp: uucode 的条件里有"standalone 宽度为 0"，这里展开成 Cc、Cs、Zl、Zp 和
+        Default_Ignorable（U+00AD 除外，它的 standalone 是 1），和 cell_width 的前几支一样。
+        """
+        g = gc[cp]
+        standalone_zero = g in ("Cc", "Cs", "Zl", "Zp") or (cp != 0x00AD and di[cp])
+        return (standalone_zero or emoji_modifier[cp] or g in ("Mn", "Me")
+                or gcb[cp] in (GCB.index("V"), GCB.index("T"), GCB.index("Prepend")))
+
     props = [
         cell_width(cp)
         | gcb[cp] << 2
         | int(ext_pict[cp]) << 6
         | incb[cp] << 7
         | int(has_vs[cp]) << 9
+        | int(zero_in_grapheme(cp)) << 10
+        | int(emoji_modifier_base[cp]) << 11
+        | int(emoji_modifier[cp]) << 12
         for cp in range(MAX_CP)
     ]
 
