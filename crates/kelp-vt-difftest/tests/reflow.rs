@@ -50,6 +50,7 @@ const PIECES: &[&str] = &[
     "\x1b[3X",
     "\x1b[2P",
     "\x1b[2;4r",
+    "\x1b[1;3r",
     "\x1b[r",
     "\x1b[L",
     "\x1b[2M",

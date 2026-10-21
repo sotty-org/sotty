@@ -180,6 +180,16 @@ pub const CASES: &[(&str, &[u8])] = &[
         "scroll_region",
         b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b[2;4r\x1b[4;1H\n\n\x1b[r",
     ),
+    // 滚动区从第 1 行开始、不到最后一行（底部有状态栏）：LF 和 SU 推出去的行进 scrollback，下面的行
+    // 不动，补出来的空行带当前背景色（libghostty 的 cursorScrollAbove）。
+    (
+        "top_region_lf_scrollback",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\nstatus\x1b[1;4r\x1b[4;1H\x1b[44m\n\nx\x1b[m\x1b[r",
+    ),
+    (
+        "top_region_su_scrollback",
+        b"1\r\n2\r\n3\r\nabcdefghijklmnopqrstuvw\r\nstatus\x1b[1;4r\x1b[2;2H\x1b[2Sx\x1b[r",
+    ),
     (
         "insert_delete",
         b"abcdef\x1b[1;3H\x1b[2@\x1b[1P\r\nxyz\x1b[1L\x1b[1M",

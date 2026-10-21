@@ -1794,15 +1794,20 @@ fn selection_wide_edges_and_region_scrolls() {
         Some("中\n中")
     );
     let rows = "1\r\n2\r\n3\r\n4\r\n5";
-    // 滚动区是第 1–4 行（不含第 5 行），内容上移一行：选中的 "2" 跟着到第 0 行。
+    // 滚动区是第 2–4 行，内容上移一行：选中的 "3" 跟着到第 1 行。
     assert_eq!(
-        sel(rows, (1, 0), (1, 0), Line, "\x1b[1;4r\x1b[4;1H\n").as_deref(),
-        Some("2")
+        sel(rows, (2, 0), (2, 0), Line, "\x1b[2;4r\x1b[4;1H\n").as_deref(),
+        Some("3")
     );
     // 再多滚一行就移出了滚动区，选区作废。
     assert_eq!(
-        sel(rows, (1, 0), (1, 0), Line, "\x1b[1;4r\x1b[4;1H\n\n"),
+        sel(rows, (2, 0), (2, 0), Line, "\x1b[2;4r\x1b[4;1H\n\n"),
         None
+    );
+    // 滚动区从第 1 行开始时移出去的行进 scrollback，选区跟着进去，和整屏滚动一样。
+    assert_eq!(
+        sel(rows, (1, 0), (1, 0), Line, "\x1b[1;4r\x1b[4;1H\n\n").as_deref(),
+        Some("2")
     );
     // IL 在 "2" 上面插一行：选区跟着下移。
     assert_eq!(

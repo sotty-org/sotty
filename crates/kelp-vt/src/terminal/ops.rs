@@ -722,8 +722,12 @@ impl State {
 
     // ---------------------------------------------------------------- 滚动
 
-    /// 滚动区内容上移 `n` 行，底部补空行。滚动区是整屏时，移出去的行进 scrollback。`keep_wrap`
-    /// 见 `rotate_rows`。
+    /// 滚动区内容上移 `n` 行，底部补空行。`keep_wrap` 见 `rotate_rows`。
+    ///
+    /// 滚动区从第 0 行开始时，移出去的行进 scrollback：整屏的话整个活动区上移；不到最后一行的话
+    /// （底部有固定状态栏的程序），滚动区下面的行原地不动，空行补在滚动区底部。没有 scrollback 时
+    /// （alt screen，或上限是 0）只有整屏走这条路，其他情况原地转动滚动区。这些都跟 libghostty 的
+    /// index / scrollUp（cursorScrollAbove）。
     pub(crate) fn scroll_up(&mut self, n: u16, keep_wrap: bool) {
         let (top, bottom, rows) = (self.top, self.bottom, self.rows);
         let n = n.min(bottom - top + 1);
@@ -731,15 +735,30 @@ impl State {
             return;
         }
         let blank = self.blank();
-        if top == 0 && bottom == rows - 1 {
-            let screen = self.screen_mut();
+        let full = bottom == rows - 1;
+        if top == 0 && (full || self.screen().pages.keeps_history()) {
             for _ in 0..n {
+                let screen = self.screen_mut();
                 screen.pages.push_row();
+                if !full {
+                    // 新行在活动区最后一行：滚动区下面的行往下转一行回到原位，新行转到滚动区底部。
+                    self.rotate_rows(bottom, rows - 1, -1, blank, true);
+                    continue;
+                }
                 // 超过一屏快照就整份重写，计数饱和即可。
                 screen.scrolled = screen.scrolled.saturating_add(1).min(rows as i32);
                 if !blank.is_blank() {
                     let cols = screen.pages.cols() as usize;
                     screen.row_mut(rows - 1).fill(0, cols, blank);
+                }
+            }
+            if !full {
+                // 快照只对整屏滚动报 scroll（kelp-core 的约定），局部滚动区把区域里的行标脏。滚动区
+                // 底部和下面的行 `rotate_rows` 已经标过。
+                let screen = self.screen_mut();
+                let base = screen.row_index(0);
+                for row in &mut screen.pages.tail_mut().rows[base..base + bottom as usize] {
+                    row.flags.insert(RowFlags::DIRTY);
                 }
             }
             self.screen_mut().pen_changed();
