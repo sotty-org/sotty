@@ -17,7 +17,7 @@
 - **C ABI**（§3）。
   - 句柄以"窗口"为粒度（一个窗口对应一个 NSView 和一个 wgpu surface），pane 和 tab 由 Rust 管。
   - 所有 `kelp_*` 调用都在主线程，唯一例外是 `wakeup` 回调，可以从任意线程发出。
-  - Rust 发给 Swift 的效果先排队，借用释放之后再统一派发，避免重入。
+  - Rust 调 Swift 分两类：同步查询和通知（回调里禁止调回 `kelp_*`），以及会转 run loop 或等用户操作的排队效果（提示框、弹出菜单、退出），后者在借用释放后派发（§3.3）。
   - 提示框全部改成异步，不再用 `runModal`。
   - 头文件手写，配上布局断言测试，不用 cbindgen。
 - **构建**（§4）。
@@ -214,7 +214,8 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - 第 6 阶段之后，macOS 部分（AppKit 补丁）随 winit 的 macOS 路径一起删掉；
   - spec 类型提前挪进 `kelp-appcore`；
   - `open_in_text_editor` 是纯 Rust，也挪过去。
-- **kelp-settings-ui**（spike）：第 5 阶段把它的 Swift 代码并进 macOS 工程，这个 crate 随后删掉。在 B 下由 Swift 拥有窗口，不再需要 Rust 去开 Swift 窗口。
+- **kelp-settings-ui**（spike，41dbd28b、a8dc7cb4）：orchestrator 决定先合进 main，过渡期由 winit 前端用它开 Settings 和 Import。第 5 阶段把它的 Swift 代码并进 macOS 工程，这个 crate 随后删掉：在 B 下由 Swift 拥有窗口，不再需要 Rust 去开 Swift 窗口。过渡期它只链进 kelp-app，不能和 `libkelp_ffi.a` 一起链进 Swift app（§6 第 5 项）。
+- **依赖检查**：`kelp-appcore` 和 `kelp-ffi` 的依赖图里不能出现 `winit` 和 `objc2-app-kit`。用 `cargo metadata` 写成测试或检查脚本，第 0 阶段第 1 步就加上。
 
 ### 2.3 kelp-app 现有文件的归属
 
@@ -224,7 +225,8 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 |---|---|---|
 | pane（2576）、tabbar（1469）、config（1418）、shell_integration（897）、chrome（641）、bin_dir（558）、themes（467）、reload（438）、tabdrag（364）、scrollbar（329）、sanitize（305）、ipc（281）、attention（280）、tabs（251）、blink（244）、closing（241）、context_menu（228）、gpu_loss（162）、status（149）、probe（97）、fake_core（135，测试）、test_util（65，测试） | appcore | 原样搬过去。`shell_integration` 的开发回退路径用了 `CARGO_MANIFEST_DIR`（`shell_integration.rs:46`），`shell-integration/zsh/` 目录要一起搬 |
 | commands（1088） | appcore | `Chord` 里的 winit `Key` 和 `ModifiersState` 换成中立类型（`kelp_core` 的 Key 和 Mods） |
-| mouse（912） | appcore | `MouseScrollDelta` 和 `PhysicalPosition` 换成自己定义的 `ScrollDelta{lines\|pixels, phase, momentum}` |
+| mouse（912） | appcore | `MouseScrollDelta` 和 `PhysicalPosition` 换成 `ScrollInput`（§3.4）。现在 mouse.rs 调 `kelp_platform::double_click_interval()` 自己数点击（`mouse.rs:161`）；改成接收前端给的 `click_count`，winit 前端自己数（Swift 直接用 `NSEvent.clickCount`） |
+| view_text（view-ext 分支新增） | 拆开 | `ViewText`（给 Services 和无障碍的可见文本、选区）进 appcore；`impl kelp_platform::ViewContent` 留在 winit 前端。Swift 经 `kelp_window_visible_text` 等查询拿文本（§3.4） |
 | keymap（409） | kelp-app（winit 前端） | `from_winit` 留在前端。左右 Option 和 US 布局字符这类规则，在 kelp-ffi 的 keycode 翻译里另外实现一份（§3.4） |
 | main（91） | kelp-app | `core_factory` 挪进 appcore，kelp-ffi 也要用 |
 | app.rs（5021） | 拆开，见下表 | |
@@ -242,7 +244,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 | 955–975 | `cancel_composition`（`discard_marked_text` 加开关 IME，规避 winit 的问题） | 前端。appcore 发 `IME_CANCEL` 效果 |
 | 1098–1386 | 热重载、字体、字号、菜单快照、Dock | appcore；`sync_attention` 的推送改成效果 |
 | 1388–1560 | 滚动、剪贴板、粘贴确认、OSC 52 | appcore；剪贴板读写和 sheet 走 Host |
-| 1562–1665 | `handle_key`、`handle_ime` | appcore 接收中立的 `KeyInput` 和 `ImeInput`。winit 专用的 `ime_suppressed` 留在前端 |
+| 1562–1665 | `handle_key`、`handle_ime` | appcore 接收中立的 `KeyInput` 和 `ImeInput`。view-ext 分支把 IME 规则抽成了纯函数 `ime_step`，它进 appcore；winit 专用的 `ime_suppressed` 留在前端 |
 | 1667–1794 | `render`、`paint`（包括 `set_ime_cursor_area`） | appcore 的 `Session::frame(win)`；IME 矩形改成效果 |
 | 1796–2544 | tab 栏模型、悬停、链接、点击、网格鼠标、滚动条、自动滚动、拖 tab | appcore（坐标统一用物理像素，由前端换算） |
 | 1946–1981 | `update_tooltip` | 内容在 appcore 算，用 `SET_TOOLTIP` 效果交给前端 |
@@ -253,6 +255,27 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 | 3150–4133 | 自由函数 | 大多进 appcore。`show_notice`、`show_alert`、`core_button`、`wait_until`、`chrome_input`、`titlebar`、`to_winit`、`set_window_background` 留在前端 |
 | 4135–5021 | 37 个测试 | 进 appcore。3 个用到 winit 类型的测试（`:4697`、`:4805`、`:4883`）改用中立类型 |
 
+**kelp-platform 调用的去向**（【事实】main 上 app.rs 用到 19 种函数，加上 mouse.rs 的 `double_click_interval` 和 view-ext 的 `extend_view`/`forget_view`）：
+
+| 调用 | 在 appcore 里变成 | Swift 外壳里由谁做 |
+|---|---|---|
+| `confirm`（runModal）、`confirm_sheet`、`text_sheet`、`notice` | 排队效果 `SHOW_DIALOG` 加 `kelp_dialog_result`（§3.3） | NSAlert sheet |
+| `pop_up_menu` | 排队效果 `POPUP_MENU` | NSMenu |
+| `MenuBar::install` | `menu_spec()` 加 `command_enabled(id)` | 按 spec 建 NSMenu |
+| `handle_terminate_requests`、`reply_to_terminate` | `should_terminate()` 加排队效果 `REPLY_TERMINATE` | `applicationShouldTerminate` |
+| `set_dock_badge`、`request_attention` | 通知 `DOCK_BADGE`、`REQUEST_ATTENTION` | NSDockTile |
+| `app_is_active`（每轮 `about_to_wait` 拉取） | 改成推送：`kelp_app_set_active` | `applicationDidBecomeActive`/`ResignActive` |
+| `titlebar_metrics`（每轮拉取） | 改成推送：`kelp_window_set_titlebar` | 窗口和全屏通知 |
+| `titlebar_mouse_down`、`keep_window_still_on_drag` | 不需要（前端自己处理） | 第 4 阶段原生标题栏；之前由 Swift 照现在的逻辑实现 |
+| `set_window_background` | 通知 `SET_BACKGROUND` | NSWindow.backgroundColor |
+| `set_tooltip` | 通知 `SET_TOOLTIP` | `NSView.toolTip` |
+| `discard_marked_text` | 通知 `IME_CANCEL` | `inputContext.discardMarkedText` |
+| `disable_automatic_window_tabbing` | 不需要 | AppDelegate 启动时设 |
+| `open_in_text_editor` | 挪进 appcore（纯 Rust 进程调用），或通知 `OPEN_TEXT_EDITOR` | — |
+| `double_click_interval`（mouse.rs） | 不需要：前端给 `click_count` | `NSEvent.clickCount` |
+| `extend_view`、`forget_view`（view-ext） | `ViewText` 查询 | TerminalView 实现 Services 和无障碍，调 `kelp_window_*_text` |
+| 类型：`CommandId`、`MenuItemSpec`、`MenuBarSpec` 等 | 挪进 appcore | 经 JSON 拿到 |
+
 ### 2.4 最难解耦的几处（【推断】，排进第 0 阶段先做）
 
 1. **回到主线程的投递**：七类后台线程都靠 `EventLoopProxy` 回主线程，包括 PTY、IPC、notify、prober、渲染 waker、字体提示，以及 sheet、菜单、terminate 的回调。要换成 appcore 自己的队列，由宿主提供 `wake()`。
@@ -260,7 +283,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
    - `confirm()` 用 `runModal`，在 App 被借用时跑嵌套 run loop。用到它的有关 tab、关多个 tab、退出、打开链接（`app.rs:3524`、`:4109`）。
    - `validateMenuItem` 随时会回调。
    - 第 0 阶段先把 `confirm` 全部改成异步请求加结果回调。`confirm_sheet` 和 terminate 已经是这种形态。
-3. **按键模型**：`HeldKeys` 以 winit 的 `PhysicalKey` 为键，`commands::Chord` 和 `closes_exited_tab` 写在 winit 的类型上。要先定中立的 `KeyInput`（§3.4）。
+3. **按键模型**：`HeldKeys` 以 winit 的 `PhysicalKey` 为键，`commands::Chord` 和 `closes_exited_tab` 写在 winit 的类型上。要先定中立的 `KeyInput`（§3.4），`HeldKeys` 改用 `PhysicalKeyId`。
 4. **帧调度**：`about_to_wait`、`new_events`、`ControlFlow::WaitUntil` 要换成 `tick() -> Option<Instant>` 加 `frame()`。Resized 时要在同一个 CA 事务里同步画一帧（`app.rs:3106-3121`）。
 5. **几何从拉取改成推送**：`chrome_input` 现在每轮都从 ns_view 拉标题栏几何（`app.rs:3756-3797`），要改成前端在窗口和全屏通知里推送。
 
@@ -290,6 +313,7 @@ void          *kelp_window_userdata(kelp_window_t);
   - `surface_kind` 加指针：`NSVIEW`（第 1 阶段用，wgpu 自己挂一个 CAMetalLayer 子 layer，和现在一样）或 `CA_METAL_LAYER`（view 的 backing layer）；
   - 初始尺寸（点）和 scale；
   - 要恢复的 tab 列表（预留）。
+- **Session API 从第一天起按 `WindowId` 区分窗口**：现在只有一个窗口，但第 0 阶段拆出来的 `Session` 方法都带 `WindowId`，第 4 阶段做多窗口时不用再改签名。
 - **释放顺序**：
   - Swift 的 window controller 在 `windowWillClose` 里同步调 `kelp_window_free`；
   - 进程退出时，先释放全部 window，再调 `kelp_app_free`。
@@ -313,17 +337,34 @@ void          *kelp_window_userdata(kelp_window_t);
   - tick 和帧回调要注册在 common modes 里，这样菜单打开时、live resize 时、sheet 弹出时仍然能跑；
   - winit 的 observer 也注册在 common modes。
 
-### 3.3 效果派发和重入
+### 3.3 Host 调用的两类，以及重入
 
-- **规则**：
-  - Rust 在 `&mut Session` 借用期间产生的所有效果，先放进队列；
-  - 每个 `kelp_*` 调用在释放借用之后，依次调 `host.effect(app_ud, win_ud, const kelp_effect_s*)`；
-  - Swift 在效果回调里可以同步调回 `kelp_*`。这时 Rust 没有被借用，不会冲突。
-- **兜底**【推断】：如果 Swift 在 Rust 正借用时又调进来（比如 AppKit 在 Rust 调用栈里同步回调），Rust 检测到会话正忙，就把这次调用排队，等外层返回后再执行；查询类调用（`command_enabled`）读快照。这是兜底，正常路径用不到。
-- **不再用 `runModal`**：所有确认都改成"请求 id + 结果回调"。
-  - Rust 发 `SHOW_DIALOG{id, kind, ...}`；
-  - Swift 用 sheet 显示，用户选完后调 `kelp_dialog_result(win, id, button, text)`。
-  - 退出确认也走这条路：`applicationShouldTerminate` 返回 `.terminateLater`，Rust 用 `REPLY_TERMINATE{ok}` 效果回复。
+Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.6）分两类：
+
+- **同步调用**：查询（剪贴板读、是否在前台、等等）和不会转 run loop 的通知（`REQUEST_FRAME`、`SET_TITLE`、`SET_CURSOR_SHAPE`、`SET_IME_RECT`、`DOCK_BADGE` 等）。
+  - 在 Rust 调用栈里当场执行，可以带返回值；
+  - **回调里禁止调回 `kelp_*`**，写进头文件注释，debug 构建在 Rust 侧检测到重入就 panic；
+  - 剪贴板读也是同步查询，去掉原提案里 `CLIPBOARD_READ` 加 `kelp_clipboard_result` 的异步往返。
+- **排队效果**：只给会转 run loop 或要等用户操作的：`SHOW_DIALOG`、`POPUP_MENU`、`REPLY_TERMINATE`（以及以后同类的）。
+  - Rust 在借用期间只把它们放进队列；
+  - 每个 `kelp_*` 调用释放借用之后再派发，这时 Swift 可以同步调回 `kelp_*`。
+
+**效果队列的重入规则**：
+
+- 派发前先把队列**整体取走**，再逐个派发。
+- 派发某个效果时 Swift 调回 `kelp_*`（嵌套调用），嵌套调用产生的效果在**内层返回前**派发完。
+- 外层取走的剩余效果在内层返回后继续按原顺序派发。所以整体顺序是：外层前面的效果、内层产生的效果、外层剩余的效果。
+- 派发效果和执行 Host 查询时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。
+
+**异步 confirm**（第 0 阶段就改，winit 前端也走同一套）：
+
+- 所有确认都改成"请求 id + 结果回调"：Rust 发 `SHOW_DIALOG{id, kind, ...}`，前端用 sheet 显示，用户选完后调 `kelp_dialog_result(win, id, button, text)`。
+- 同一个窗口同时只有一个确认框：
+  - 新请求替换旧请求，旧请求按取消回复；
+  - 如果新请求和正在显示的种类、目标都相同，忽略新请求。
+- 结果回来时重新校验前提（比如要关的 tab 还在不在），不成立就当取消。
+- 退出确认也走这条路：`applicationShouldTerminate` 返回 `.terminateLater`，Rust 用排队效果 `REPLY_TERMINATE{ok}` 回复。
+- **预期的行为变化**：winit 前端里关 tab、退出、打开链接的确认从模态对话框（runModal）变成 sheet。
 
 ### 3.4 输入
 
@@ -344,7 +385,7 @@ void kelp_window_ime_preedit(kelp_window_t, const char *text, uint32_t cur_start
 void kelp_window_ime_commit(kelp_window_t, const char *text);
 bool kelp_window_ime_rect(kelp_window_t, double *x, double *y, double *w, double *h); // 点，左上原点
 void kelp_window_mouse_button(kelp_window_t, uint8_t state, uint8_t button, uint32_t mods,
-                              double x, double y, uint8_t click_count);              // 点，左上原点
+                              double x, double y, uint8_t click_count);              // 点，左上原点；click_count 来自 NSEvent
 void kelp_window_mouse_move(kelp_window_t, double x, double y, uint32_t mods);
 void kelp_window_mouse_exit(kelp_window_t);
 void kelp_window_scroll(kelp_window_t, double dx, double dy, uint8_t flags /* precise */,
@@ -355,11 +396,19 @@ void kelp_window_set_occluded(kelp_window_t, bool);
 void kelp_window_set_titlebar(kelp_window_t, const kelp_titlebar_s *); // 高度、红绿灯矩形、是否全屏
 void kelp_window_set_appearance(kelp_window_t, bool dark);
 void kelp_window_drop(kelp_window_t, const char *text, bool is_paths);
+void kelp_app_set_active(kelp_app_t, bool active);                  // 代替每轮拉取 app_is_active
+
+// 文本查询（Services、无障碍、第 2 阶段 NSTextInputClient 的 selectedRange / attributedSubstring）
+kelp_string_s kelp_window_visible_text(kelp_window_t);
+kelp_string_s kelp_window_selection_text(kelp_window_t);
+bool          kelp_window_selected_range(kelp_window_t, uint64_t *loc, uint64_t *len);   // 第 2 阶段定语义
+kelp_string_s kelp_window_text_in_range(kelp_window_t, uint64_t loc, uint64_t len);       // 同上
 ```
 
 - **按键**：
   - 照 Ghostty 传原生 keycode，由 Rust 用一张表映射到中立的物理键。macOS 的 keyCode 约 110 个，用 HIToolbox `Events.h` 里的常量手写，不拷 Chromium 的表。
-  - `HeldKeys` 改为以 keycode 为键。
+  - appcore 的中立类型（kelp-99 定，放 appcore，不进 kelp-core）：`KeyInput{event: kelp_core::KeyEvent, physical: PhysicalKeyId(u32), repeat}`、`ImeInput`、`PointerInput`、`ScrollInput{Lines|Pixels, phase, momentum}`。
+  - `HeldKeys` 改为以 `PhysicalKeyId` 为键。
   - 左 Option 当 Alt、右 Option 出字符的规则，由 Swift 算出 `consumed_mods`，Rust 再按配置判断。
 - **输入法**：commit 单独一个函数，不像 Ghostty 那样当作 keycode=0 的按键。Kelp 现在本来就把 `Ime::Commit` 和按键分开处理（`app.rs:1626-1665`）。
 - **Swift 的 keyDown 流程**：照 Ghostty `SurfaceView_AppKit.swift:1101-1270` 的结构，并照它注释里的坑处理：
@@ -396,7 +445,7 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
     - `RawHandle(AppKitWindowHandle{ns_view})`：如果 view 的根 layer 是 CAMetalLayer 就直接用它，否则插一个子 layer，并用 KVO 跟踪父 layer 的 bounds 和 `contentsScale`（raw-window-metal `lib.rs:344-427`）。
   - 第 1 阶段传 NSView。这和现在 winit 下的路径相同（子 layer 加 KVO），`gpu/layer.rs` 不用改。
   - 第 1 阶段之后，Swift 的 view 在 `makeBackingLayer` 里返回 CAMetalLayer，改传 layer 指针。届时 `contentsScale` 由 Swift 在 `viewDidChangeBackingProperties` 里设置；这一步和 display link 一起做（§6 验证 1）。
-  - `Renderer` 要新增一个构造函数，接受 `SurfaceTargetUnsafe`。现在只接受 `impl Into<SurfaceTarget<'static>>`（`renderer.rs:204-215`）。
+  - 【事实】`Renderer` 已经有接受 `SurfaceTargetUnsafe` 的构造函数 `Renderer::new_unsafe`（kelp-render 04183a20），`tests/surface_layer.rs` 覆盖了传 CAMetalLayer 这条路。
 - **不照搬 Ghostty 的渲染线程模型**：每个 surface 一个渲染线程、IOSurface 跨线程交换、`draw_mutex`，这些都是为渲染离开主线程服务的。Kelp 在主线程渲染，用不上。
 
 ### 3.6 Rust 到 Swift：host 回调和效果
@@ -404,11 +453,15 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
 ```c
 typedef struct {
     void (*wakeup)(void *app_ud);                                              // 任意线程
-    bool (*effect)(void *app_ud, void *win_ud, const kelp_effect_s *effect);  // 主线程，返回是否处理
+    // 主线程。同步通知和排队效果都走它（§3.3），返回是否处理。同步通知里禁止调回 kelp_*
+    bool (*effect)(void *app_ud, void *win_ud, const kelp_effect_s *effect);
+    // 主线程，同步查询，回调里禁止调回 kelp_*
+    kelp_string_s (*clipboard_read)(void *app_ud);                              // Swift 分配，Rust 用完调 free_string
+    void (*free_string)(void *app_ud, kelp_string_s);
 } kelp_host_s;
 ```
 
-- 只有两个函数指针。其余都是 `kelp_effect_s{tag, union}`，和 Ghostty 的 `action_cb` 一样。
+- 效果用 `kelp_effect_s{tag, union}`，和 Ghostty 的 `action_cb` 一样；查询各自一个函数指针，带返回值。
 - 枚举值只追加、不重排，用测试比对 Rust 和 C 两边的定义。
 - 效果里的指针只在这次回调里有效。
 
@@ -418,19 +471,21 @@ typedef struct {
 | 窗口 | `SET_TITLE`、`SET_MIN_SIZE`、`TOGGLE_FULLSCREEN`、`SET_BACKGROUND`、`CLOSE_WINDOW`、`NEW_WINDOW`（预留） | 字符串、尺寸、颜色 | — |
 | tab（第 4 阶段） | `TABS_CHANGED` | tab 列表快照：id、标题、状态、活动 tab、顺序（JSON） | Rust 继续自绘 tab 栏 |
 | 输入和指针 | `SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP` | | |
-| 提示框 | `SHOW_DIALOG` | id、类型（confirm、notice、text_input）、文案、按钮（JSON） | 当作取消 |
-| 菜单 | `POPUP_MENU`（id、位置、项）、`MENU_STATE_CHANGED`（Swift 下次 validate 时重新查询） | JSON | — |
-| 剪贴板 | `CLIPBOARD_WRITE`（文字）、`CLIPBOARD_READ`（请求 id，Swift 用 `kelp_clipboard_result` 回复） | | 读失败当空 |
+| 提示框（排队） | `SHOW_DIALOG` | id、类型（confirm、notice、text_input）、文案、按钮（JSON） | 当作取消 |
+| 菜单 | `POPUP_MENU`（排队；id、位置、项）、`MENU_STATE_CHANGED`（Swift 下次 validate 时重新查询） | JSON | — |
+| 剪贴板 | `CLIPBOARD_WRITE`（文字）；读走同步查询 `clipboard_read` | | 读失败当空 |
 | 外部 | `OPEN_URL`、`REVEAL_FILE`、`OPEN_TEXT_EDITOR` | 路径或 URL | Rust 自己 spawn `open` |
 | Dock 和通知 | `DOCK_BADGE`、`REQUEST_ATTENTION`、`BELL`、`NOTIFY`（预留） | | |
-| 退出 | `QUIT`（Rust 要求退出）、`REPLY_TERMINATE{ok}`（回复 `applicationShouldTerminate`） | | |
+| 退出 | `QUIT`（Rust 要求退出）、`REPLY_TERMINATE{ok}`（排队，回复 `applicationShouldTerminate`） | | |
+
+除了标"排队"的几项，其余效果都是同步通知。
 
 Swift 调进 Rust 的其他入口：
 
 - `kelp_command(app, win, id)`：菜单项和右键菜单项被选中时调。
 - `kelp_command_enabled(app, win, id)`：`validateMenuItem` 时调。
 - `kelp_app_menu_spec(app) -> kelp_string_s`：菜单的 JSON，第 3 阶段用。
-- `kelp_dialog_result`、`kelp_clipboard_result`。
+- `kelp_dialog_result`。
 - `kelp_app_should_terminate(app) -> NOW | CANCEL | LATER`。
 - `kelp_config_*`：给 Settings 用，沿用 kelp-f6 已定的接口（Swift 经 Rust 回调读写配置，走现有的 reload 路径）。
 
@@ -441,6 +496,8 @@ Swift 调进 Rust 的其他入口：
 - **效果里的数据**：只在回调期间有效；Swift 要留着就先拷成 `String` 或 `Data`。
 - **冷路径的结构化数据用 JSON**：菜单 spec、提示框、tab 快照、Settings 都属于这类，spike 已经是这种做法。热路径（按键、鼠标、帧）用 C 结构体。
 - **错误**：构造函数失败返回 NULL，并经日志说明原因；其他函数失败返回 false 或打日志。不设计错误码，和 Ghostty 一样。
+- **panic**：每个 `extern "C"` 函数都用 `catch_unwind` 包住。release 构建打日志后返回失败值（NULL、false、空字符串）；debug 构建保留 abort，让问题当场暴露。
+- **日志**：kelp-ffi 自己初始化 logger（现在由 kelp-app 的 `main.rs` 用 env_logger 初始化），在 `kelp_app_new` 里做一次。
 
 ### 3.8 头文件：手写还是生成
 
@@ -471,7 +528,7 @@ Swift 调进 Rust 的其他入口：
 
 | 方案 | 事实依据 | 结论 |
 |---|---|---|
-| (a) cargo 的 build.rs 调 swiftc，Rust 二进制是主程序 | spike 9c37bebb 已经跑通 | 不适合 B：入口和 AppDelegate 仍归 Rust/winit；没有资源编译、App Intents 元数据提取和 Swift 增量编译 |
+| (a) cargo 的 build.rs 调 swiftc，Rust 二进制是主程序 | spike（41dbd28b）已经跑通 | 不适合 B：入口和 AppDelegate 仍归 Rust/winit；没有资源编译、App Intents 元数据提取和 Swift 增量编译 |
 | (b) Xcode 工程做顶层，Build Phase 调 cargo | Ghostty 的工程**不**在 Build Phase 里调 zig（`project.pbxproj` 唯一的脚本阶段是 swiftlint） | 不推荐在 Build Phase 里调 cargo：Xcode 的环境里找 PATH 和 rustup 容易出问题，也会把 cargo 的输出混进 Xcode 日志 |
 | (b') SwiftPM（`swift build`） | 【实测】能链接 Rust staticlib，`swift test` 能跑 XCTest 和 swift-testing；**出不了 .app**，**不跑** App Intents 元数据提取 | 只适合跑 Swift 单元测试，不适合做出 app |
 | (c) **脚本串起来：先 cargo，再 xcodebuild**（Ghostty 的做法：先 `zig build` 出库，再 `xcodebuild`） | `macos/AGENTS.md:4-11`，`build.nu` | **推荐** |
@@ -480,14 +537,21 @@ Swift 调进 Rust 的其他入口：
 
 ```
 scripts/macos-dev.sh [debug|release] [--run]
-  1. MACOSX_DEPLOYMENT_TARGET=14.0 cargo build [--release] -p kelp-ffi -p kelp-cli
+  0. export MACOSX_DEPLOYMENT_TARGET=14.0
+  1. cargo build [--release] -p kelp-ffi
+     cargo build [--release] -p kelp-cli        # 分两次，避免 feature 统一把 toml_edit 等带进 kelp-cli
      → target/{debug,release}/libkelp_ffi.a、kelp
-  2. xcodebuild -project macos/Kelp.xcodeproj -scheme Kelp -configuration {Debug,Release}
+  2. cargo rustc [--release] -p kelp-ffi --lib -- --print native-static-libs
+     与 macos/Config/RustLibs.xcconfig 里的 OTHER_LDFLAGS 比对，不一致就报错退出
+  3. xcodebuild -project macos/Kelp.xcodeproj -scheme Kelp -configuration {Debug,Release}
+       -derivedDataPath $PWD/target/xcode/DerivedData
        KELP_RUST_LIB_DIR=$PWD/target/{debug,release} SYMROOT=$PWD/target/xcode
-  3. --run：执行 target/xcode/{Debug,Release}/Kelp.app/Contents/MacOS/Kelp
+  4. --run：执行 target/xcode/{Debug,Release}/Kelp.app/Contents/MacOS/Kelp
 ```
 
 - **Xcode 工程不调 cargo**：只按 `KELP_RUST_LIB_DIR` 链接 `libkelp_ffi.a`。
+- **系统库**：staticlib 不带它依赖的系统库，Xcode 链接时要补上。清单用 `cargo rustc -p kelp-ffi --lib -- --print native-static-libs` 生成，写进 xcconfig 的 `OTHER_LDFLAGS`；`macos-dev.sh` 每次比对，变了就报错，提醒更新 xcconfig。
+- **build settings 放进 xcconfig**：`macos/Config/{Shared,Debug,Release}.xcconfig`（加上 `RustLibs.xcconfig`）。pbxproj 只放 target、文件和构建阶段，减少手改 pbxproj 的次数和冲突。
 - **资源由 Copy Files 阶段放进 bundle**：`kelp-cli` 放到 `Contents/MacOS/kelp-cli`，`shell-integration/` 放到 `Contents/Resources/`。
   - 这样现有 `bin_dir.rs` 和 `shell_integration.rs` 按 `Contents/MacOS` 判断路径的逻辑不用改（【事实】`bin_dir.rs:163-178`、`shell_integration.rs:55-67`）。
 - **工程文件格式**【推断】：pbxproj 不好 review、容易冲突。可选做法是用 XcodeGen（MIT）从 yaml 生成工程。它是构建期工具，要按规则问 orchestrator。v1 先手写一个最小工程，改动集中在 kelp-e2 一人手里。
@@ -497,15 +561,19 @@ scripts/macos-dev.sh [debug|release] [--run]
 
 ### 4.2 Swift 侧的测试
 
-- **单元测试**：放在 Xcode 工程的单元测试 target 里，用 `xcodebuild test` 跑，脚本是 `scripts/macos-test.sh`。
+- **硬性规则：测试不能启动 app**。
+  - Xcode 默认的单元测试 bundle 带 `TEST_HOST=Kelp.app`，`xcodebuild test` 会启动整个 app、开窗口、抢焦点，违反 AGENTS.md。
+  - 所以 Swift 代码放进一个 framework 或静态库 target（例如 `KelpShell`），app target 只留 `@main` 入口；
+  - 测试 bundle 链接这个 framework，**不设** `TEST_HOST` 和 `BUNDLE_LOADER`，用 `@testable import KelpShell`。
+- **怎么跑**：`scripts/macos-test.sh` 调 `xcodebuild test`，同样带 `-derivedDataPath`。
 - **不开窗口的约束**：
   - 窗口只建不显示，activationPolicy 设成 Prohibited；
   - 用合成的 NSEvent 直接调自己的 view，不注入系统事件。这和 spike、keylat 的做法一样，符合 AGENTS.md。
-- **测试链接什么**：链接真的 `libkelp_ffi.a`，用离屏 renderer，或者一个假的 surface。
-- **按不到的 SwiftUI 控件**【事实】：SwiftUI 按钮在进程内按不到。spike 导出的测试入口会进 release 包，这是已知问题；按 `#if DEBUG` 收进测试构建。
+- **测试链接什么**：链接真的 `libkelp_ffi.a`。渲染可以用一个不挂在窗口上的 CAMetalLayer：wgpu 只在 layer 挂在窗口上时做遮挡检查，单独的 layer 能真的取 drawable 和 present（【实测】kelp-render 04183a20 的 `tests/surface_layer.rs`）。
+- **按不到的 SwiftUI 控件**【事实】：SwiftUI 按钮在进程内按不到，spike 为此导出了测试入口。"测试入口会进 release 包"的问题已经修了（a8dc7cb4，`#if KELP_TEST_HOOKS`）。
 - **不跑 Xcode UI 测试**：它要真实窗口和辅助功能权限，相关验证写成手动步骤交给用户。
 
-### 4.3 spike（9c37bebb）的经验
+### 4.3 spike（41dbd28b、a8dc7cb4）的经验
 
 - 【事实】**debug 构建 minos 11.0 时，`libswift_Concurrency` 被记成 `@rpath`**：
   - rustc 默认最低系统 11.0，链接器按 SDK 里的 `$ld$previous` 把它记成 `@rpath/libswift_Concurrency.dylib`，可执行文件没有 rpath 就启动不了。
@@ -513,11 +581,12 @@ scripts/macos-dev.sh [debug|release] [--run]
   - 【实测，本次调研的小实验】设 `MACOSX_DEPLOYMENT_TARGET=14.0` 后变成绝对路径 `/usr/lib/swift/...`。
   - 方案 (c) 的链接由 Xcode 做，最低系统统一为 14.0，这个坑就不存在了。cargo 一侧也统一设 14.0，让 Rust 目标文件的版本一致。
 - 【事实】**`cargo:rustc-link-arg` 不会传给下游 crate**：spike 里每个链接 Swift 代码的二进制都要自己写 build.rs 加 rpath。方案 (c) 下没有这个问题。
-- 【事实】**不能把工具链的 `lib/swift/macosx` 加进搜索路径**：那里有给旧系统回退部署用的 dylib，install name 是 `@rpath`。
+- 【事实】**不能把工具链里给旧系统回退部署的目录加进库搜索路径**：回退用的 dylib（install name 是 `@rpath`）在工具链的 `usr/lib/swift-5.5/macosx`（还有 `swift-5.0`、`swift-6.2`）；链进去以后同样变成 `@rpath`。工具链的 `usr/lib/swift/macosx` 里是 `libswiftCompatibility*.a` 这类静态兼容库，链接时要用（`docs/design/settings-window.md` 的坑 1）。
 - 【事实】**cargo 不把 `MACOSX_DEPLOYMENT_TARGET` 算进重编判断**：打包脚本因此先 `cargo clean -p`（`package-macos.sh:26-28`）。用 staticlib 时 cargo 没有链接这一步，影响变小，但脚本里仍然统一设置。
+- 【实测，ac9】**`.cargo/config.toml` 的 `[env] MACOSX_DEPLOYMENT_TARGET` 不可靠**：shell 里设的值会盖掉它，用 `--manifest-path` 从别的目录构建时也读不到。所以由脚本 `export`。
 - 【推断】**Rust 部分只能出一个 staticlib**：两个 staticlib 各带一份 std，同时链接会冲突。所以 Swift 只链接 `kelp-ffi`，其余 crate 都作为它的依赖进来。
 - 【推断】**build.rs 里的 rerun-if-changed 列表要写全**：声明以后，漏写的 `.swift` 文件不会重编。方案 (c) 下 Swift 由 Xcode 编，这个问题也随之消失。
-- 【事实】**模块缓存**：要指向构建目录，不要写到 `~/Library/Caches`。xcodebuild 的 `SYMROOT`、`OBJROOT` 也放进 `target/xcode`。
+- 【事实】**模块缓存**：要指向构建目录，不要写到 `~/Library/Caches`。xcodebuild 的 `SYMROOT`、`OBJROOT` 放进 `target/xcode`，但它们管不到模块缓存，要另加 `-derivedDataPath target/xcode/DerivedData`，否则写到 `~/Library/Developer/Xcode/DerivedData`。【待验证】加了以后缓存是否全部落在这里，第 1 阶段实测。
 
 ### 4.4 打包和签名
 
@@ -549,14 +618,30 @@ scripts/macos-dev.sh [debug|release] [--run]
 
 | 阶段 | 内容 | 验收 | 负责人建议 | 工作量 |
 |---|---|---|---|---|
-| **0 把核心从 winit 拆出来** | 新建 `kelp-appcore`，搬纯模块；从 app.rs 拆出 `Session`、`trait Host`、`MainQueue` 加 `Waker`、`tick()`、`frame()`；中立的 Key、Ime、Pointer、Scroll 类型；`confirm` 全部改成异步请求；kelp-app 变成 winit 前端，并实现 `Host` | 行为不变（用户手动走一遍 §6 的清单）；全部测试通过；`cargo tree -p kelp-appcore` 不含 winit（写成测试）；clippy 干净 | kelp-99（app），kelp-e2 配合 kelp-platform 调用点 | 2–3 周 |
-| **1 Swift 外壳最小可用** | `kelp-ffi`（句柄、tick、wakeup、frame、resize、scale、focus、occlusion、ASCII 按键、鼠标、滚动、效果派发）；`include/kelp.h`；`macos/` 工程（AppDelegate、一个窗口、TerminalView 传 NSView 给 wgpu）；`scripts/macos-dev.sh`；选择入口靠脚本，cargo 默认仍是 winit | 一个窗口一个 tab 能打字、滚动、选区复制、改尺寸、切换 Retina 和外接屏、退出；`kelp_abi_version` 校验；Swift 单元测试在进程内合成 NSEvent 走通按键和 resize | kelp-e2（Swift 和工程），kelp-99（kelp-ffi），我（Renderer 接 `SurfaceTargetUnsafe`、resize 时同步画帧） | 2 周 |
+| **0 把核心从 winit 拆出来** | 按下面的 7 步顺序做 | 行为不变，只有 confirm 从模态框变成 sheet 是预期变化（用户手动走一遍 §5.1 的清单）；全部测试通过；依赖检查：`kelp-appcore` 的依赖图里没有 winit 和 objc2-app-kit（写成测试）；clippy 干净 | kelp-99（app），kelp-e2 配合 kelp-platform 调用点 | 2–3 周 |
+| **1 Swift 外壳最小可用** | `kelp-ffi`（句柄、tick、wakeup、frame、resize、scale、focus、occlusion、ASCII 按键、鼠标、滚动、效果派发）；`include/kelp.h`；`macos/` 工程（AppDelegate、一个窗口、TerminalView 传 NSView 给 wgpu）；`scripts/macos-dev.sh`；选择入口靠脚本，cargo 默认仍是 winit | 一个窗口一个 tab 能打字、滚动、选区复制、改尺寸、切换 Retina 和外接屏、退出；`kelp_abi_version` 校验；Swift 单元测试在进程内合成 NSEvent 走通按键和 resize | kelp-e2（Swift 和工程），kelp-99（kelp-ffi），kelp-b1（Renderer 接 `SurfaceTargetUnsafe` 已完成；resize 时同步画帧） | 2 周 |
 | 1b display link（可以和 2、3 并行） | `NSView.displayLink` 驱动 `kelp_window_frame`；按需启停；view 改成 CAMetalLayer backing layer | 安静窗口测量：持续输出时打字的 handler 到 present 的时间、帧节拍、空闲时 0 帧；用户手动看 ProMotion | 我 | 1 周 |
-| **2 输入法** | 完整的 NSTextInputClient（preedit、commit、`firstRect`、`selectedRange`、`attributedSubstring`）；keyDown 流程和 Ghostty 记下的坑；`performKeyEquivalent` 配合 `key_is_binding`；左右 Option；dead key | 进程内测试：没有组字的提交、组字后提交、普通键、控制字符；用户手动：拼音（含标点和鼠标点候选词）、日文、韩文、字符检视器、听写、dead key（`app-shell-architecture.md` §1.4 的清单） | kelp-e2，kelp-99 配合 | 1–1.5 周 |
+| **2 输入法** | 完整的 NSTextInputClient（preedit、commit、`firstRect`、`selectedRange`、`attributedSubstring`）；keyDown 流程和 Ghostty 记下的坑；`performKeyEquivalent` 配合 `key_is_binding`；左右 Option；dead key；带上 ime-fix 的经验（见下） | 进程内测试：kelp-platform `macos_ime` 的 7 个场景改写成 Swift 进程内测试，另加控制字符；用户手动：拼音（含标点和鼠标点候选词）、日文、韩文、字符检视器、听写、dead key（`app-shell-architecture.md` §1.4 的清单） | kelp-e2，kelp-99 配合 | 1–1.5 周 |
 | **3 菜单、提示框、Dock、退出** | 按 `kelp_app_menu_spec` 建 NSMenu，加 validate；右键菜单；sheet 形式的确认、提示、改名；Dock 角标和跳动；`applicationShouldTerminate`；tooltip、光标形状；Services 和最低限度的无障碍；剪贴板改用 NSPasteboard；拖放 | §5.1 清单里第 3 阶段的各项全部可用；进程内测试覆盖菜单快捷键匹配（照 `tests/macos_menu.rs`） | kelp-e2 | 1.5–2 周 |
 | **4 tab 栏、标题栏、多窗口** | 原生 tab 栏和侧栏（§1.4），`TABS_CHANGED`；原生标题栏（删掉标题栏几何推送和拖动补丁）；全屏；Rust 侧支持多个窗口（现在只有一个窗口，`app.rs:2804`） | tab 状态图标、拖动排序、改名、溢出、左右侧栏都和现在一致；新建、关闭多个窗口；VoiceOver 能读 tab | kelp-e2（Swift），kelp-99（多窗口模型） | 3–4 周 |
 | **5 Settings** | 把 kelp-settings-ui 的 Swift 代码并进工程，接 `kelp_config_*`；删掉 kelp-settings-ui crate | ⌘, 打开 Settings；修改后走 reload 路径生效；cargo 构建不再需要 swiftc | kelp-e2 | 0.5–1 周（不含 Settings 页面本身的功能） |
 | **6 切换默认入口** | §5.1 清单全部通过；`package-macos.sh` 改成 Swift 顶层；删掉 kelp-platform 的 AppKit 部分和 kelp-app 的 macOS 补丁；文档和 AGENTS.md 的日常命令改掉 | 打包产物签名校验通过；用户用 Swift 版日常使用一周没有回退；Win/Linux 前端在 macOS 上仍能编译、能跑 | orchestrator 统筹，kelp-e2 负责打包 | 1 周 |
+
+**第 0 阶段的 7 步**（kelp-99 定，每步单独合进 main）：
+
+1. 建空的 `kelp-appcore` crate，同时加上依赖检查（不含 winit、objc2-app-kit）。
+2. 分批搬纯模块（§2.3 第一行那些），kelp-app 改成 `use kelp_appcore::...`。
+3. spec 类型（从 kelp-platform 挪过来）和 `commands`，`Chord` 换成中立类型。
+4. `mouse`：`ScrollInput`、`click_count`。
+5. `MainQueue` 加 `Waker`，代替 `EventLoopProxy`。
+6. `confirm` 全部改成异步（§3.3），winit 前端随之从 runModal 改成 sheet。
+7. 拆出 `Session` 和 `Host`。winit 前端也走同一套效果队列，这样 Swift 外壳接上时行为一致。
+
+**第 2 阶段要带上的 ime-fix 经验**（kelp-e2 在 winit 上修输入法时得到的）：
+
+- 不经组字的 `insertText` 也要当作提交（字符检视器、听写、中文标点）。
+- 在 keyDown 之外提交以后要复位组字状态；不能用 `unmarkText` 或 `discardMarkedText`，它们会让输入法丢弃组字。
+- 左 Option 当 Alt 时，交给 `interpretKeyEvents` 的事件先去掉 Option；判断"插入的文字是不是按键本身的字符"时，去掉前和去掉后的两种字符都要比较。
 
 【推断】合计约 12–16 人周，其中第 4 阶段占的比例最大；如果 tab 栏先不做原生，第 4 阶段减到 1–2 周。kelp-7e（vt）基本不受影响。只有第 2 阶段要和 kelp-7e 确认一件事：IME 预编辑的渲染仍然走 kelp-render，确认不需要内核配合。
 
@@ -604,7 +689,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 
 | # | 验证 | 方法 | 什么时候做 |
 |---|---|---|---|
-| 1 | wgpu 在 Swift 给的 view 或 layer 上建 surface | Swift 测试 target 里建隐藏窗口加自己的 NSView，分别传 NSView 和 CAMetalLayer 给 `kelp_window_new`，configure 后取 texture。**注意**：wgpu 取 drawable 前会检查窗口是否被遮挡，被遮挡时返回 `Occluded`（【事实】wgpu-hal `metal/surface.rs:347-381`），隐藏窗口很可能拿不到 drawable。所以自动测试只验证到 configure，present 交给用户手动跑一次 | 第 1 阶段开工前，0.5 天 |
+| 1 | wgpu 在 Swift 给的 view 或 layer 上建 surface | 【实测，已完成一半】kelp-render 04183a20 加了 `Renderer::new_unsafe`；`tests/surface_layer.rs` 用一个不挂在窗口上的 CAMetalLayer 验证了 configure（尺寸、device、gravity、sRGB、drawable 数）、resize 后保持、并且真的 present 出帧。原因：wgpu 只在 layer 挂在窗口上时检查遮挡（wgpu-hal `metal/surface.rs:347-381`），被遮挡的隐藏窗口会返回 `Occluded`，单独的 layer 不会。剩下的一半：传 NSView（子 layer 加 KVO 那条路）和真实窗口里的上屏，交给用户手动跑一次 | 第 1 阶段开工前 |
 | 2 | display link 驱动 wgpu present 的帧时序 | 用 `NSView.displayLink` 驱动；记录 `target_ts`、handler 到 present 返回的时间；用 `as_hal` 在 drawable 上挂 `addPresentedHandler`（【待验证】能不能拿到）。需要可见窗口，交给用户手动跑，或者放进安静窗口 | 1b |
 | 3 | 嵌套 run loop 里的重入 | 进程内测试：在效果回调里同步调回 `kelp_*`；在 `validateMenuItem` 里查询；sheet 和菜单跟踪期间来 wakeup | 第 1 阶段，随 ffi 一起写 |
 | 4 | 头文件和 Rust 签名不同步 | §3.8 的布局断言和枚举比对 | 第 1 阶段 |
@@ -636,12 +721,34 @@ scripts/macos-dev.sh [debug|release] [--run]
    - 第 5 阶段：kelp-e2；
    - 第 6 阶段：orchestrator 统筹，kelp-e2 负责打包。
 5. **第 4 阶段的 tab 栏和侧栏做原生**（§1.4）。
-6. **中立输入类型**（Key、Mods、ScrollDelta 等）：
-   - 如果放进 kelp-core，由 kelp-99 起草，orchestrator 批准后再合；
-   - 如果放进 kelp-appcore，由 kelp-99 自己定。
+6. **中立输入类型**（`KeyInput`、`ImeInput`、`PointerInput`、`ScrollInput`）：放进 kelp-appcore，不进 kelp-core，由 kelp-99 定（§3.4，见第 11 项）。
 7. **第 0 阶段开工前**，先把手上碰 app.rs 的分支都合掉：ime-fix 加 view-ext、problem-notices、pty-fds、pty-hangup、swift-spike。第 0 阶段期间，其他人改 app.rs 都要先经过 kelp-99。
 8. **Swift 语言模式**：先用 5。
 9. **渲染**：
    - v1 保留 wgpu，做 §1.1 列的三件原生化小事：display link、上屏时刻、着色器越界检查；
    - 改用直接 Metal 的触发条件照 §1.1；
    - 第 6 阶段的验收保留"用户用 Swift 版日常使用一周没有回退"这一条。
+10. **kelp-e2 的意见**（orchestrator 都同意）：
+    - 回退 dylib 的位置改正（`usr/lib/swift-5.5/macosx` 等），`usr/lib/swift/macosx` 的静态兼容库链接时要用（§4.3）；
+    - xcodebuild 加 `-derivedDataPath target/xcode/DerivedData`（§4.1、§4.3）；
+    - 测试不能启动 app：Swift 代码放进 framework，测试 bundle 不设 `TEST_HOST`/`BUNDLE_LOADER`，这是硬性规则（§4.2）；
+    - 测试入口进 release 包的问题已修（a8dc7cb4）；
+    - Rust 依赖的系统库由 `--print native-static-libs` 生成、写进 xcconfig，脚本每次比对（§4.1）；
+    - build settings 放进 `macos/Config/*.xcconfig`，pbxproj 只放 target、文件和阶段（§4.1）；
+    - kelp-ffi 和 kelp-cli 分两次 `cargo build`（§4.1）；
+    - `MACOSX_DEPLOYMENT_TARGET` 由脚本 export，不用 `.cargo/config.toml` 的 `[env]`（§4.3）；
+    - 第 2 阶段带上 ime-fix 的经验，`macos_ime` 的 7 个场景改写成 Swift 进程内测试（§5）。
+11. **kelp-99 的意见**（orchestrator 都同意）：
+    - mouse.rs 不再调 `double_click_interval`，appcore 接收 `click_count`（§2.3）；
+    - kelp-platform 调用逐个列出去向，"拉取"改成推送或同步查询，ABI 补 `kelp_app_set_active`（§2.3、§3.4）；
+    - `ViewText` 进 appcore，ABI 补可见文本、选区和第 2 阶段要的文本查询（§2.3、§3.4）；
+    - `ime_step` 进 appcore 的 `ImeInput`，`ime_suppressed` 留在 winit 前端（§2.3）；
+    - Host 分同步调用和排队效果两类，去掉剪贴板读的异步往返（§3.3、§3.6）；
+    - 效果队列的重入顺序和"不持内核锁"的规则（§3.3）；
+    - 异步 confirm 的替换、去重和重新校验规则，winit 前端改用 sheet 是预期变化（§3.3）；
+    - 中立输入类型放 appcore，不进 kelp-core（§3.4）；
+    - Session API 从第一天起按 `WindowId`（§3.1）；
+    - kelp-ffi 每个 extern 函数 `catch_unwind`，自己初始化 logger（§3.7）；
+    - 依赖检查同时排除 winit 和 objc2-app-kit（§2.2）；
+    - 第 0 阶段按 7 步做（§5）。
+12. **spike 先合进 main**，过渡期由 winit 前端用它开 Settings 和 Import，第 5 阶段并进 Swift 工程后删掉（§2.2）。
