@@ -324,7 +324,7 @@ impl State {
             screen.cursor.y,
             screen.cursor.pending_wrap,
         );
-        let r = screen.row_mut(y);
+        let mut r = screen.row_mut(y);
         // 前一格：折行待定时就是光标所在的格子。DECAWM 关闭时没有待定折行，最后一列有字就算前一格。
         let mut left = if autowrap {
             usize::from(!pending)
@@ -385,35 +385,35 @@ impl State {
             _ => None,
         };
         let is_wide = r.cells[px].wide() == Wide::Wide;
-        let (mut col, mut row) = (px, y);
-        match wide {
+        // 多数情况（接 ZWJ、肤色修饰符、宽字符后面的 VS16）在开头取的这一行上改完。cluster 由窄变宽时
+        // 右半格要用当前样式的模板，`template` 可能往页里登记样式，只能放开这一行、取完模板再取一次。
+        let (row, col, stored) = match wide {
             Some(true) if !is_wide && px == cols - 1 => {
                 // 最后一列放不下：本格换成 spacer head，cluster 搬到下一行行首。
                 if !autowrap {
                     *tail = Some(before);
                     return true;
                 }
-                let mut r = self.screen_mut().row_mut(y);
                 let extra = r.grapheme_extra(px).unwrap_or_default().to_owned();
                 r.set(px, cell_with_wide(Cell::BLANK, Wide::SpacerHead));
                 self.wrap();
                 let screen = self.screen_mut();
                 let (tmpl, link) = (screen.template(), screen.cursor.link);
-                row = screen.cursor.y;
+                let row = screen.cursor.y;
                 let mut r = screen.row_mut(row);
                 let unwrapped = row > 0 && breaks_wrapped_wide(&r, 0, 2);
                 write_char(&mut r, 0, base, 2, tmpl, link);
                 for cp in extra.chars() {
                     r.append_grapheme(0, cp);
                 }
+                let stored = r.append_grapheme(0, c);
                 if unwrapped {
                     self.clear_spacer_head_above(row);
                 }
-                col = 0;
                 self.after_widened(0);
+                (row, 0, stored)
             }
             Some(true) if !is_wide => {
-                let screen = self.screen_mut();
                 let (tmpl, link) = (screen.template(), screen.cursor.link);
                 let mut r = screen.row_mut(y);
                 // 右半格落在第 1 列时，和写字一样要看会不会拆掉折下来的宽字符（libghostty 这里也走
@@ -425,24 +425,25 @@ impl State {
                 if let Some(id) = link {
                     r.set_link(px + 1, id);
                 }
+                let stored = r.append_grapheme(px, c);
                 if unwrapped {
                     self.clear_spacer_head_above(y);
                 }
                 self.after_widened(px);
+                (y, px, stored)
             }
             Some(false) if is_wide => {
-                let screen = self.screen_mut();
-                let r = screen.row_mut(y);
                 r.cells[px].set_wide(Wide::Narrow);
                 if px + 1 < cols {
                     r.cells[px + 1].set_wide(Wide::Narrow);
                 }
+                let stored = r.append_grapheme(px, c);
                 screen.cursor.pending_wrap = false;
                 screen.cursor.x = (px + 1).min(cols - 1) as u16;
+                (y, px, stored)
             }
-            _ => {}
-        }
-        let stored = self.screen_mut().row_mut(row).append_grapheme(col, c);
+            _ => (y, px, r.append_grapheme(px, c)),
+        };
         *tail = Some(if stored {
             ClusterTail {
                 row,
