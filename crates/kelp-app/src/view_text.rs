@@ -1,4 +1,4 @@
-//! 给窗口视图的扩展（kelp-platform 的 `extend_view`：Services、无障碍）提供文字：活动 pane
+//! 给窗口视图的扩展（Services、无障碍）提供文字：活动 pane
 //! 最近一次画出来的可见文本，和内核里的选区。
 //!
 //! 可见文本读的是 pane 自己的那份快照（[`Pane::shared_snapshot`]），不另外向内核取：内核按
@@ -24,7 +24,7 @@ impl ViewText {
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn visible(&self) -> String {
+    pub fn visible(&self) -> String {
         let active = self.active.borrow();
         // 正在画（快照借出去了）时问不到，给空串；AppKit 不会在我们画的时候回调，这里只是兜底。
         active
@@ -34,7 +34,7 @@ impl ViewText {
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn selection(&self) -> Option<String> {
+    pub fn selection(&self) -> Option<String> {
         let active = self.active.borrow();
         let (_, core) = active.as_ref()?;
         core.lock().selection_text().filter(|text| !text.is_empty())
@@ -44,26 +44,11 @@ impl ViewText {
     /// 时这里是 true、[`selection`](Self::selection) 是 None：Services 菜单亮着，选了也没有
     /// 文字可发。为了便宜，接受这一点不一致。
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn has_selection(&self) -> bool {
+    pub fn has_selection(&self) -> bool {
         let active = self.active.borrow();
         active
             .as_ref()
             .is_some_and(|(_, core)| core.lock().has_selection())
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl kelp_platform::ViewContent for ViewText {
-    fn visible_text(&self) -> String {
-        self.visible()
-    }
-
-    fn selection_text(&self) -> Option<String> {
-        self.selection()
-    }
-
-    fn has_selection(&self) -> bool {
-        ViewText::has_selection(self)
     }
 }
 

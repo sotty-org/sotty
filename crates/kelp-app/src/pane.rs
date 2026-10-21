@@ -954,6 +954,12 @@ fn shell_pid(
     }
 }
 
+/// 这一帧画完以后屏上有没有闪烁的字（SGR 5），决定要不要为文字闪烁定时醒来。没有活动
+/// pane 时没有。
+pub fn text_blinking(drawn: Option<&Pane>) -> bool {
+    drawn.is_some_and(|pane| pane.view.has_blinking_text())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1816,10 +1822,10 @@ mod tests {
             assert!(pane.view.has_blinking_text());
             // 复查：app 画完以后据此决定要不要为文字闪烁醒来。有闪烁字的 pane 要醒，没有的
             // pane、没有活动 pane 都不醒（否则一直空转）。
-            assert!(crate::app::text_blinking(Some(&pane)));
+            assert!(text_blinking(Some(&pane)));
             draw(&mut plain, true);
-            assert!(!crate::app::text_blinking(Some(&plain)));
-            assert!(!crate::app::text_blinking(None));
+            assert!(!text_blinking(Some(&plain)));
+            assert!(!text_blinking(None));
             let hidden = draw(&mut pane, false);
             assert_ne!(lit, hidden, "the blinking text was not hidden");
             // 灭的时候字藏起来了，但还算有闪烁的字，app 才会醒来把它画亮。

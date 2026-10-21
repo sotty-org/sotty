@@ -4,6 +4,8 @@ mod mouse_input;
 mod pane;
 mod settings;
 mod shell_integration;
+#[cfg(target_os = "macos")]
+mod view_content;
 mod view_text;
 
 // 第 0 阶段搬进 kelp-appcore 的模块（docs/design/macos-shell.md §5）。在这里引进来，其余代码里的

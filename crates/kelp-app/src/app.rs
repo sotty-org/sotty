@@ -457,8 +457,10 @@ impl App {
             if let Ok(handle) = window.window_handle()
                 && let RawWindowHandle::AppKit(handle) = handle.as_raw()
                 // SAFETY: ns_view 来自活着的窗口，在主线程上调用；退出前在 exiting 里 forget_view。
-                && let Err(err) =
-                    unsafe { kelp_platform::extend_view(handle.ns_view, self.view_text.clone()) }
+                && let Err(err) = unsafe {
+                    let content = crate::view_content::Content(self.view_text.clone());
+                    kelp_platform::extend_view(handle.ns_view, Rc::new(content))
+                }
             {
                 let problem =
                     format!("Services, accessibility and input method fixes are off: {err}");
@@ -1803,7 +1805,7 @@ impl App {
                 blink.text_on(now),
             );
         }
-        self.text_blinking = text_blinking(pane.as_deref());
+        self.text_blinking = crate::pane::text_blinking(pane.as_deref());
         self.view_text.show(pane.as_deref());
         // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
         let scrollbar = pane.as_deref().and_then(|pane| {
@@ -3773,12 +3775,6 @@ fn key_command(
         Dispatch::Swallow => KeyCommand::Done,
         Dispatch::Unbound => KeyCommand::Encode,
     }
-}
-
-/// 这一帧画完以后屏上有没有闪烁的字（SGR 5），决定要不要为文字闪烁定时醒来。没有活动
-/// pane 时没有。
-pub(crate) fn text_blinking(drawn: Option<&Pane>) -> bool {
-    drawn.is_some_and(|pane| pane.view.has_blinking_text())
 }
 
 /// 闪烁下一次要醒来的时刻：光标（`blinking`）和闪烁的字（`has_text`，上一帧画出来的）
