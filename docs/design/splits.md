@@ -252,9 +252,10 @@ pub struct Divider {
     - "用户看得到"在角标、跳一下和已读里是同一个定义（`session::shown`）：窗口有焦点、活动 tab 里画出来的 pane，放大时只有放大的那个，藏起来的算没在看。布局变了（还原放大、关 pane）也会把新露出来的 pane 的 Done 算已读，不只是切焦点的时候。
     - 子进程退出的 pane 里按普通键只关这个 pane（`closes_exited_pane`），兄弟 pane 照常跑；最后一个 pane 时连 tab 一起关。
     - session list 列出每一个 pane，`active` 只给活动 tab 的焦点 pane。
-    - 【已做，3.5】鼠标（规则见 §1"鼠标"）：鼠标事件按活动 tab 的树当场算布局（`Session::active_layout`），不用上一帧画的那份，树改了还没画帧时也对。每个 pane 的格子换算按它的矩形（`PaneGeom`，和 `apply_pending_grid` 用同一个 `grid_size_for`）。分隔线：指针在可拖的范围里（画出来的线两边各 3 pt）时是左右或上下箭头；按下开始拖（`SplitDrag`，和侧栏分隔条一样只管拖），移动时 `PaneTree::drag`，resize 合并到下一帧；双击等分这一处（`equalize_at`，前端给了连击次数就用它，没给按分隔线自己数）；拖分隔线不改焦点。关 pane 时结束拖动，免得分隔线的编号指到别的 split 上。连击计数在焦点换了 pane 后重新开始。
+    - 【已做，3.5】鼠标（规则见 §1"鼠标"）：鼠标事件按活动 tab 的树当场算布局（`Session::active_layout`），不用上一帧画的那份，树改了还没画帧时也对。每个 pane 的格子换算按它的矩形（`PaneGeom`，和 `apply_pending_grid` 用同一个 `grid_size_for`）。分隔线：指针在可拖的范围里（画出来的线两边各 3 pt）时是左右或上下箭头；按下开始拖（`SplitDrag`，和侧栏分隔条一样只管拖），移动时 `PaneTree::drag`，挪动了才重排，resize 在这一轮事件结束时应用（`tick` 里的 `apply_pending_grid`，和侧栏拖宽度一样）；双击等分这一处（`equalize_at`）：两下都要按在同一条线上，自己数（前端给的 clickCount 跨目标累加，只用来再确认一次）；拖动过、点了 tab 栏或标题栏、按了右键或中键都打断计数；拖分隔线不改焦点。关 pane 时结束拖动，免得分隔线的编号指到别的 split 上。连击计数在焦点换了 pane 后重新开始。
+    - 【已知，不改】分隔线可拖的范围（两边各 3 pt）和左边 pane 滚动条最右边的 3 pt 重叠，重叠处按分隔线算。这是 3 pt 热区这条规则带来的，afb 复查时提出。
     - 【待做，3.6 之后】热路径上的分配：`PaneTree::panes()` 每帧每个 tab 分配一次（经 `tab_bar_key`、`tab_shown`）；`sync_attention` 里是 O(P²)；`split_chrome::shapes` 每帧分配一个 Vec。给 `PaneTree` 加一个不分配的叶子迭代器，`shapes` 直接写进 `UiList`。
-    - 【待做，3.6 之后】鼠标每次移动要算几遍活动 tab 的布局（悬停、箭头、移动上报各一遍，每遍分配两个 Vec）。pane 少的时候可以忽略，和每帧的分配一起改：同一轮事件里只算一次，或者布局缓存到树改了为止。
+    - 【待做，3.6 之后】鼠标每次移动要算几遍活动 tab 的布局（悬停、箭头、移动上报各一遍，每遍分配两个 Vec）；拖分隔线时每挪一次经 `panes_relaid` 调一次 `mark_active_seen`，也分配两个 Vec。pane 少的时候可以忽略，和每帧的分配一起改：同一轮事件里只算一次，或者布局缓存到树改了为止。
     - tab 关掉以后才到的 OSC 52 照样写剪贴板（不改，和分屏之前一样）：`printf` 写完 OSC 52 紧接着 `exit` 这种用法要它生效。
 
 ## 5. app 这一侧按 pane 存的状态

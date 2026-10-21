@@ -2692,6 +2692,8 @@ impl Session {
     /// tab 栏上：选中、关闭或新建 tab。网格上：Cmd+点击（其他平台 Ctrl+点击）打开悬停的链接，
     /// 不带修饰键的点击留给以后的选区和鼠标上报。
     fn click(&mut self, click_count: Option<u8>) {
+        // 上一次只切焦点的按下要是没等到松开（mouseUp 被系统吃掉），标记不能留到这一下。
+        self.focus_click = false;
         let Some(pos) = self.pointer else { return };
         let hit = if self.in_chrome(pos) {
             self.tab_bar_hit(pos)
@@ -2703,6 +2705,7 @@ impl Session {
             self.tab_presses.interrupt();
         }
         if self.in_chrome(pos) {
+            self.divider_presses.interrupt();
             // macOS 的惯例：Ctrl+点击等于右键。
             if self.mods.contains(kelp_core::Modifiers::CTRL) && self.chrome_context_menu(pos) {
                 self.tab_presses.interrupt();
@@ -2790,12 +2793,12 @@ impl Session {
             let Some(tab) = self.tabs.active().filter(|_| left) else {
                 return true;
             };
-            let double = match click_count {
-                Some(n) => crate::mouse::wrap_click_count(n) == 2,
-                None => self
-                    .divider_presses
-                    .press(divider.id, Instant::now(), self.double_click),
-            };
+            // 前端给的连击次数跨目标累加（点了 pane 再点线也是 2），所以总要自己确认是同一条线。
+            let same_divider =
+                self.divider_presses
+                    .press(divider.id, Instant::now(), self.double_click);
+            let double =
+                same_divider && click_count.is_none_or(|n| crate::mouse::wrap_click_count(n) == 2);
             if double {
                 self.with_active_tree(|tree, p| tree.equalize_at(divider.id, p));
             } else {
@@ -2822,8 +2825,8 @@ impl Session {
         left
     }
 
-    /// 拖着分隔线移动：分隔线跟着指针走（受最小尺寸限制）。pane 的 resize 合并到下一帧，
-    /// 和侧栏拖宽度一样（`apply_pending_grid`）。
+    /// 拖着分隔线移动：分隔线跟着指针走（受最小尺寸限制）。pane 的 resize 合并到这一轮事件
+    /// 结束时（`tick` 里的 `apply_pending_grid`），和侧栏拖宽度一样。
     fn drag_divider(&mut self, drag: SplitDrag, pos: (f64, f64)) {
         let Some(w) = &self.window else { return };
         let (x, y) = Self::logical(w, pos);
@@ -2835,8 +2838,11 @@ impl Session {
         let Some(tree) = self.panes.tree_mut(drag.tab) else {
             return;
         };
-        tree.drag(drag.divider, at, &params);
-        self.panes_relaid();
+        if tree.drag(drag.divider, at, &params) {
+            // 拖动过的这一下不算双击的第一下：拖完马上再点一下不该等分。
+            self.divider_presses.interrupt();
+            self.panes_relaid();
+        }
     }
 
     /// 松开分隔线（或者手势被打断）。
@@ -4047,8 +4053,9 @@ impl Session {
             }
             (button, pressed) => {
                 if pressed {
-                    // 右键、中键也打断 tab 上的双击。
+                    // 右键、中键也打断 tab 上、分隔线上的双击。
                     self.tab_presses.interrupt();
+                    self.divider_presses.interrupt();
                 }
                 if let Some(button) = button {
                     if pressed {
@@ -7558,6 +7565,168 @@ mod tests {
         h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
         assert_eq!(pointer_calls(&right).len(), reported);
         assert_eq!(pointer_calls(&left), []);
+    }
+
+    /// 分隔线的双击要两下都按在这条线上：拖完马上再点一下不算；前端给的连击次数跨目标累加，
+    /// 先点 pane 再点线（clickCount 2）也不算；中间点了 tab 栏也不算。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn only_two_presses_on_the_divider_make_a_double_click() {
+        use kelp_core::MouseButton::Left;
+        let (mut h, left, right) = split_window();
+        h.app.set_double_click_interval(Duration::from_secs(60));
+        let at = |(x, y): (f32, f32)| (f64::from(x), f64::from(y));
+        let click = |app: &mut Session, pos: (f32, f32), count: Option<u8>| {
+            app.pointer_moved(WIN, at(pos));
+            app.mouse_button(WIN, Some(Left), true, count);
+            app.mouse_button(WIN, Some(Left), false, count);
+        };
+        let divider = |app: &Session| center(app.active_layout().dividers[0].rect);
+        let even = |app: &Session| {
+            let layout = app.active_layout();
+            let (l, r) = (
+                layout.rect_of(left.pane).unwrap().w,
+                layout.rect_of(right.pane).unwrap().w,
+            );
+            (l - r).abs() <= 1.0
+        };
+        let drag = |app: &mut Session| {
+            let from = divider(app);
+            app.pointer_moved(WIN, at(from));
+            app.mouse_button(WIN, Some(Left), true, None);
+            app.pointer_moved(WIN, at((from.0 + 100.0, from.1)));
+            app.mouse_button(WIN, Some(Left), false, None);
+            assert!(!even(app));
+        };
+
+        drag(&mut h.app);
+        let d = divider(&h.app);
+        click(&mut h.app, d, None);
+        assert!(!even(&h.app), "the drag is not the first click");
+        let d = divider(&h.app);
+        click(&mut h.app, d, None);
+        assert!(even(&h.app));
+
+        drag(&mut h.app);
+        let l = h.app.active_layout().rect_of(left.pane).unwrap();
+        click(&mut h.app, center(l), Some(1));
+        let d = divider(&h.app);
+        click(&mut h.app, d, Some(2));
+        assert!(!even(&h.app), "clickCount 2 counted a click on a pane");
+
+        let tab = {
+            let w = h.app.window.as_ref().unwrap();
+            center(tab_layout(w, h.app.tabs.len(), h.app.tabs.active_index()).tabs[0].title)
+        };
+        click(&mut h.app, tab, None);
+        let d = divider(&h.app);
+        click(&mut h.app, d, None);
+        assert!(!even(&h.app), "a click on the tab bar in between");
+
+        // 右键按在线上（按在 pane 上的话 split_press 本来就会打断）
+        let d = divider(&h.app);
+        h.app.pointer_moved(WIN, at(d));
+        for pressed in [true, false] {
+            h.app
+                .mouse_button(WIN, Some(kelp_core::MouseButton::Right), pressed, None);
+        }
+        let d = divider(&h.app);
+        click(&mut h.app, d, None);
+        assert!(!even(&h.app), "a right click on the divider in between");
+    }
+
+    /// 只切焦点的那一下要是没等到松开（mouseUp 被系统吃掉），下一次点击照常：按下和松开都交给
+    /// 程序。中间窗口失焦一次也一样。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_lost_release_after_a_focus_click_does_not_eat_the_next_one() {
+        use crate::fake_core::Call;
+        use kelp_core::{MouseButton::Left, MouseEventKind};
+        let (mut h, left, _right) = split_window();
+        left.modes.lock().unwrap().mouse = kelp_core::MouseTracking::Click;
+        let kinds = |fake: &FakeTab| {
+            pointer_calls(fake)
+                .into_iter()
+                .filter_map(|c| match c {
+                    Call::Mouse(event) => Some(event.kind),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let at = center(h.app.active_layout().rect_of(left.pane).unwrap());
+        h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        assert_eq!(h.app.panes.focused_id(left.tab), Some(left.pane));
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app.mouse_button(WIN, Some(Left), false, None);
+        assert_eq!(
+            kinds(&left),
+            [MouseEventKind::Press(Left), MouseEventKind::Release(Left)]
+        );
+
+        h.app.perform(Action::NextPane);
+        assert_ne!(h.app.panes.focused_id(left.tab), Some(left.pane));
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app.focus_changed(WIN, false);
+        h.app.focus_changed(WIN, true);
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app.mouse_button(WIN, Some(Left), false, None);
+        assert_eq!(kinds(&left).len(), 4, "{:?}", kinds(&left));
+    }
+
+    /// scale 2、tab 在左边的侧栏里：网格不从窗口左上角开始，物理像素和逻辑 pt 要换算对。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn split_hit_tests_at_scale_two_beside_a_sidebar() {
+        use crate::fake_core::Call;
+        use kelp_core::{MouseButton::Left, SelectOp};
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (2000, 1200), 2.0);
+        let left = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let _right = split_fake(&mut h.app, left.tab, "exec sleep 30");
+        let px = |(x, y): (f32, f32)| (f64::from(x) * 2.0, f64::from(y) * 2.0);
+        let layout = h.app.active_layout();
+        let l = layout.rect_of(left.pane).unwrap();
+        assert!(l.x > 0.0, "the sidebar pushes the grid right: {l:?}");
+
+        drain(&mut h.app, |_| {});
+        h.app
+            .pointer_moved(WIN, px(center(layout.dividers[0].rect)));
+        let mut cursors = Vec::new();
+        drain(&mut h.app, |effect| {
+            if let Effect::Window(WIN, WindowEffect::SetCursor(shape)) = effect {
+                cursors.push(shape);
+            }
+        });
+        assert_eq!(cursors, [CursorShape::ColResize]);
+
+        h.app.pointer_moved(WIN, px(center(l)));
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app.mouse_button(WIN, Some(Left), false, None);
+        assert_eq!(h.app.panes.focused_id(left.tab), Some(left.pane));
+
+        // 第 1 行第 2 列按下，拖到第 5 列
+        let m = h.app.window.as_ref().unwrap().renderer.cell_metrics();
+        let pad = (f64::from(RenderConfig::default().padding) * 2.0).round();
+        let x0 = (f64::from(l.x) * 2.0).round() + pad;
+        let y = (f64::from(l.y) * 2.0).round() + pad + f64::from(m.cell_h) * 1.5;
+        let col = |c: f64| x0 + f64::from(m.cell_w) * (c + 0.5);
+        h.app.pointer_moved(WIN, (col(2.0), y));
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app.pointer_moved(WIN, (col(5.0), y));
+        h.app.mouse_button(WIN, Some(Left), false, None);
+        let points: Vec<_> = pointer_calls(&left)
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::Select(SelectOp::Start { point, .. } | SelectOp::Update { point }) => {
+                    Some((point.row, point.col))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(points, [(1, 2), (1, 5)]);
     }
 
     /// 侧栏开关点了就换位置：双击时第二下落在拖动区上，不能当成双击标题栏（发 TitlebarPress，
