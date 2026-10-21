@@ -32,7 +32,7 @@
 # Blink the cursor.
 # blink = true
 
-# Cursor shape: block, bar or underline. Programs can still change it.
+# Cursor shape: block, bar or underline. Programs can still change it until they send \e[0 q.
 # style = "block"
 
 # [window]

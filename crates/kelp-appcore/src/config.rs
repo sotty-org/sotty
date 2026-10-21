@@ -981,7 +981,7 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
     (
         "cursor",
         "style",
-        "Cursor shape: block, bar or underline. Programs can still change it.",
+        "Cursor shape: block, bar or underline. Programs can still change it until they send \\e[0 q.",
     ),
     (
         "window",

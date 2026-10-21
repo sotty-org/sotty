@@ -551,8 +551,6 @@ impl Session {
         self.tab_switched(previous);
     }
 
-    /// 起一个 pane 的 shell（新 tab、分屏），`id` 是给它分好的号。没有内核后端、或者 shell
-    /// 起不来时是 None。
     /// 新 pane 的内核：颜色和渲染器当前的主题一致，光标形状用配置的。没有内核后端时 None。
     fn new_core(&self, grid: GridSize) -> Option<Box<dyn kelp_core::TerminalCore>> {
         let factory = self.core_factory.as_ref()?;
@@ -572,6 +570,8 @@ impl Session {
         Some(core)
     }
 
+    /// 起一个 pane 的 shell（新 tab、分屏），`id` 是给它分好的号。没有内核后端、或者 shell
+    /// 起不来时是 None。
     fn spawn_pane(
         &mut self,
         id: PaneId,
@@ -6787,6 +6787,10 @@ mod tests {
     /// `[cursor] style`：新 pane 的内核一建好就拿到配置的形状；热重载时每个 tab 的每个 pane
     /// 都换。程序用 DECSCUSR 设过形状的由内核保留（kelp-vt 的
     /// `default_cursor_shape_applies_until_program_sets_one`），这里不重复测。
+    ///
+    /// 测不到的一处：`spawn_pane` 是否经过 `new_core`。`spawn_pane` 会起用户的默认 shell，测试里
+    /// 不调；假 pane 走的是 `spawn_fake`。这一处靠 `spawn_pane` 里只有 `new_core` 一条建内核的路，
+    /// 以及手动清单（settings-window.md 第 9 条：新开的 tab 也是设置的形状）。
     #[test]
     #[cfg(unix)]
     fn cursor_style_reaches_new_and_open_panes() {
