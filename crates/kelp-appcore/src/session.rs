@@ -6315,8 +6315,15 @@ mod tests {
         // 拖到最窄（夹到 MIN_SIDEBAR）以后指针在侧栏里的 tab 上：不算悬停。
         let t = layout(&h.app).tabs[0].tab;
         let over_tab = (140.0, t.y + t.h / 2.0);
+        cursors(&mut h.app);
         press(&mut h.app, true);
         move_to(&mut h.app, over_tab);
+        // 用户看到的：拖动中光标一直是左右箭头，不会切回普通箭头或手形。
+        assert!(
+            cursors(&mut h.app)
+                .iter()
+                .all(|shape| *shape == CursorShape::ColResize)
+        );
         assert_eq!(h.app.sidebar.width, chrome::MIN_SIDEBAR);
         assert!(!h.app.sidebar.collapsed);
         assert!(chrome::contains(

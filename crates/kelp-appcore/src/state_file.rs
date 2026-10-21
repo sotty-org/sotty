@@ -204,6 +204,8 @@ fn temp_path(path: &Path, pid: u32) -> io::Result<PathBuf> {
 /// 防的是删和建之间又被放了一个链接：`create_new`（O_CREAT | O_EXCL）挡住硬链接和符号链接，
 /// 去掉它就会打开别人的文件写进去。O_NOFOLLOW 在有 O_EXCL 时是多余的（POSIX：O_EXCL 遇到
 /// 符号链接一律失败），留着作双保险。两者都只在那段竞争窗口里起作用，测试造不出来。
+/// 它们只管路径的最后一段：中间的目录换成了链接挡不住。这要靠目录本身别人改不了：Kelp 建的
+/// 目录是 0700；已经存在的目录不查权限和属主，状态目录在用户自己的家目录下。
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
