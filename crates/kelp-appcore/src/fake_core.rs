@@ -27,6 +27,8 @@ pub struct FakeCore {
     pub modes: Arc<Mutex<Modes>>,
     /// `clear_to_start` 返回什么；None 时是 Ignored。
     pub clear: Arc<Mutex<Option<ClearOutcome>>>,
+    /// 选区的文字（`selection_text` 返回它），测试里设。
+    pub selection: Arc<Mutex<Option<String>>>,
     events: Vec<TermEvent>,
     /// 等 PTY 线程取走的应答。`set_palette` 放一行 `palette-set`，代替真内核的 997 通知。
     replies: Vec<u8>,
@@ -100,7 +102,7 @@ impl TerminalCore for FakeCore {
     }
 
     fn selection_text(&self) -> Option<String> {
-        None
+        self.selection.lock().unwrap().clone()
     }
 
     fn hit_test(&self, _point: ViewPoint) -> HitInfo {
