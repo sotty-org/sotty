@@ -370,6 +370,27 @@ fn hyperlinks() {
     assert!(t.hit_test(ViewPoint { row: 0, col: 2 }).hyperlink.is_none());
 }
 
+/// DECRC 不恢复超链接，保持当前的（和 libghostty 一致：它的 SavedCursor 里没有链接）。
+#[test]
+fn restoring_the_cursor_keeps_the_current_hyperlink() {
+    use kelp_core::{TerminalCore, ViewPoint};
+    let linked = |t: &mut Terminal, col| t.hit_test(ViewPoint { row: 0, col }).hyperlink.is_some();
+    let mut t = term();
+    // 链接里 DECSC，关掉链接再 DECRC：后面写的字不带链接。
+    t.advance(
+        b"\x1b]8;;https://a\x1b\\a\x1b7\x1b]8;;\x1b\\\x1b8b",
+        Instant::now(),
+    );
+    assert!(linked(&mut t, 0));
+    assert!(!linked(&mut t, 1));
+    // 链接外 DECSC，打开链接再 DECRC：后面写的字带链接。
+    t.advance(
+        b"\r\n\x1b[2J\x1b[H\x1b7\x1b]8;;https://b\x1b\\\x1b8c",
+        Instant::now(),
+    );
+    assert!(linked(&mut t, 0));
+}
+
 #[test]
 fn clipboard_policy() {
     use kelp_core::{ClipboardKind, TerminalCore};

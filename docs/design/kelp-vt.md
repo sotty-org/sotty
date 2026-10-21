@@ -174,7 +174,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 ### 3.8 Modes
 
-用一个 `ModeSet`（位图）同时保存当前值和默认值（DECSTR、RIS 时恢复），覆盖 ANSI 和 DEC 两套模式；DECRQM 直接查这个位图。DECSC/DECRC 和 1049 保存的光标状态包括：位置、样式、字符集、DECOM、DECAWM、pending wrap。kitty 键盘的 flags 栈**主屏和 alt screen 各一份**。
+用一个 `ModeSet`（位图）同时保存当前值和默认值（DECSTR、RIS 时恢复），覆盖 ANSI 和 DEC 两套模式；DECRQM 直接查这个位图。DECSC/DECRC 和 1049 保存的光标状态包括：位置、样式、字符集、DECOM、DECAWM、pending wrap；OSC 133 的语义区和 OSC 8 的超链接不保存，DECRC 后保持当前的值（和 libghostty 一致）。kitty 键盘的 flags 栈**主屏和 alt screen 各一份**。
 
 ---
 

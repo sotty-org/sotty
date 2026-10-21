@@ -4,7 +4,7 @@ use kelp_core::{CellFlags, Color, CursorShape, Rgb, TermEvent, UnderlineStyle};
 
 use super::State;
 use super::ops::Erase;
-use super::screen::Saved;
+use super::screen::{Cursor, Saved};
 use crate::charset::Charset;
 use crate::modes::{Mode, ModeSet};
 use crate::parser::{Params, Perform};
@@ -272,7 +272,11 @@ impl State {
         let origin = self.modes.get(Mode::Origin);
         let screen = self.screen_mut();
         screen.saved = Some(Saved {
-            cursor: screen.cursor,
+            // 超链接不随 DECRC 恢复（见 restore_cursor），存了也用不上，还得在回收链接表时留着它。
+            cursor: Cursor {
+                link: None,
+                ..screen.cursor
+            },
             charsets: screen.charsets,
             origin,
         });
@@ -282,12 +286,14 @@ impl State {
         let (cols, rows) = (self.cols, self.rows);
         let screen = self.screen_mut();
         let saved = screen.saved.unwrap_or_default();
-        // OSC 133 的语义区不随 DECRC 恢复（libghostty 的 SavedCursor 里没有它）：语义区跟着 shell
-        // 的协议走，不是光标属性。恢复的话，输出里存、提示符里取会让 ⌘K 以为不在提示符上。
+        // OSC 133 的语义区和 OSC 8 的超链接都不随 DECRC 恢复，保持当前的值（libghostty 的
+        // SavedCursor 里没有这两项）。语义区跟着 shell 的协议走，不是光标属性：恢复的话，输出里存、
+        // 提示符里取会让 ⌘K 以为不在提示符上。超链接也一样，由 OSC 8 的开和关决定。
         let current = screen.cursor;
         screen.cursor = saved.cursor;
         screen.cursor.semantic = current.semantic;
         screen.cursor.input_ends_at_eol = current.input_ends_at_eol;
+        screen.cursor.link = current.link;
         screen.cursor.x = screen.cursor.x.min(cols - 1);
         screen.cursor.y = screen.cursor.y.min(rows - 1);
         screen.charsets = saved.charsets;

@@ -172,7 +172,7 @@ impl State {
         }
     }
 
-    /// 只保留两个屏幕的页、光标和保存的光标里出现过的超链接 id。
+    /// 只保留两个屏幕的页和光标里出现过的超链接 id（保存的光标不带链接，见 save_cursor）。
     fn retain_used_links(&mut self) {
         let mut used = crate::storage::FxHashMap::<u32, ()>::default();
         for screen in [&self.primary, &self.alt] {
@@ -180,7 +180,6 @@ impl State {
                 .pages
                 .for_each_page(|p| used.extend(p.link_ids().map(|id| (id, ()))));
             used.extend(screen.cursor.link.map(|id| (id, ())));
-            used.extend(screen.saved.and_then(|s| s.cursor.link).map(|id| (id, ())));
         }
         let cells = self.link_cells();
         self.links.retain(|id| used.contains_key(&id), cells);
