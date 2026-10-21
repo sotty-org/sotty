@@ -315,6 +315,14 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         &[(20, 4)],
         b"\x1b8X",
     ),
+    // 第一行是空的续行：长行折到第 1 行，EL 清空第 1 行（续行标记不动），第 0 行推进 scrollback
+    // 再用 ED 3 删掉。libghostty 的视口 pin 落在这一行，reflow 时它单独占一行，不并进上一行。
+    (
+        "reflow_first_row_empty_continuation",
+        b"aaaaaaaaaaaaaaaaaaaaaaaaa\x1b[2K\r\nX\r\nY\r\nZ\r\nW\r\nV\x1b[3J",
+        &[(25, 6)],
+        b"x",
+    ),
     // alt screen 没有 scrollback：缩小时推出顶部的行丢掉，放大时在底部补空行。
     (
         "alt_shrink_then_grow_rows",
