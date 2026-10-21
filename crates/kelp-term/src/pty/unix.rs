@@ -238,9 +238,9 @@ fn default_shell_command(shell: &str, user: &str, home: &str) -> Command {
 //
 // app 里有 fd 不带 CLOEXEC：Metal 的 shader 缓存文件就是这样打开的，会以读写方式漏进每个
 // shell（docs/design/kelp-app.md §2.2）。不改用 posix_spawn 的 POSIX_SPAWN_CLOEXEC_DEFAULT：
-// 拿控制终端要在子进程里 ioctl(TIOCSCTTY)，posix_spawn 做不到。实测（macOS 27.0.1）：
-// POSIX_SPAWN_SETSID 之后不管是 dup2 继承的 slave 还是按路径重新打开，子进程都没有控制终端
-// （打不开 /dev/tty，tcgetpgrp 是 -1）。
+// 拿控制终端要在子进程里 ioctl(TIOCSCTTY)，posix_spawn 本身不给。实测（macOS 27.0.1，被 spawn
+// 的是测试程序自己，不经过 shell）：POSIX_SPAWN_SETSID 之后不管是 dup2 继承的 slave 还是按路径
+// 重新打开，子进程都没有控制终端（打不开 /dev/tty，tcgetpgrp 是 -1）。
 // 退路是在 pre_exec 里逐个设 CLOEXEC，可一直扫到 getdtablesize() 太慢：从调高过上限的 shell 里
 // 启动时上限是 92160，扫一遍约 10 ms，开一个 tab 主线程就卡这么久。
 //

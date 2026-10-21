@@ -577,7 +577,7 @@ impl Pane {
             pgid.and_then(|g| u32::try_from(g).ok())
                 .and_then(program_name)
         } else {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let home = home();
             working_dir_of(|| Foreground::Shell, || self.cwd(), || self.shell_cwd())
                 .map(|dir| dir_label(&dir, home.as_deref()))
         };
@@ -860,21 +860,66 @@ fn title_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool 
 
 /// 前台程序给人看的名字，按路径和 argv 取（认得出的 agent 用它的名字，见
 /// [`crate::closing::process_name`]）。别的用户的进程（`sudo vim` 里的 sudo）读得到路径、读不到
-/// argv，用可执行文件名。
-fn program_name(pid: u32) -> Option<String> {
-    kelp_agents::process::process(pid)
-        .and_then(|info| crate::closing::process_name(std::slice::from_ref(&info), pid as i32))
+/// argv，用可执行文件名。`pgid` 是前台进程组：平常只查组长；组长先退出、组还在时（`true |
+/// sleep 30` 里的 true）查整个组，用里面的第一个。
+fn program_name(pgid: u32) -> Option<String> {
+    let procs = match kelp_agents::process::process(pgid) {
+        Some(leader) => vec![leader],
+        None => kelp_agents::process::process_group(pgid as i32),
+    };
+    crate::closing::process_name(&procs, pgid as i32)
 }
 
-/// 目录在 tab 上的名字：家目录是 `~`，根目录是 `/`，其余是最后一段。
-fn dir_label(dir: &Path, home: Option<&Path>) -> String {
-    if home.is_some_and(|h| h == dir) {
+/// 目录在 tab 上的名字：家目录是 `~`，根目录是 `/`，其余是最后一段。不碰文件系统（标题在主线程
+/// 上算，目录可能在卡住的网络盘上）。
+fn dir_label(dir: &Path, home: Option<&Home>) -> String {
+    if home.is_some_and(|h| h.is(dir)) {
         return "~".to_owned();
     }
     dir.file_name().map_or_else(
         || dir.to_string_lossy().into_owned(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+/// 家目录的两种写法：`$HOME` 原样，和它解析过符号链接的真实路径。
+#[derive(Debug)]
+struct Home {
+    raw: PathBuf,
+    real: Option<PathBuf>,
+}
+
+impl Home {
+    fn resolve(raw: PathBuf) -> Self {
+        Home {
+            real: std::fs::canonicalize(&raw).ok(),
+            raw,
+        }
+    }
+
+    /// 只比路径，不碰文件系统。`Path` 按组成部分比，结尾的斜杠和中间的 `.` 不影响。shell 进程的
+    /// 目录（`proc_pidinfo` 的 vnode 路径）已经是真实路径，对上 `real`；OSC 7 报的是 shell 的
+    /// `$PWD`，在家目录时通常和 `$HOME` 写法一样，对上 `raw`。经过别的符号链接报上来的家目录
+    /// 认不出，显示目录名。
+    fn is(&self, dir: &Path) -> bool {
+        dir == self.raw || self.real.as_deref() == Some(dir)
+    }
+}
+
+/// 现在的 [`Home`]。解析符号链接要碰文件系统，所以缓存起来，`$HOME` 变了才重算。
+fn home() -> Option<Arc<Home>> {
+    static CACHE: std::sync::Mutex<Option<Arc<Home>>> = std::sync::Mutex::new(None);
+    let raw = PathBuf::from(std::env::var_os("HOME")?);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(home) = cache
+        .as_ref()
+        .filter(|h| h.raw.as_os_str() == raw.as_os_str())
+    {
+        return Some(Arc::clone(home));
+    }
+    let home = Arc::new(Home::resolve(raw));
+    *cache = Some(Arc::clone(&home));
+    Some(home)
 }
 
 /// [`Pane::working_dir`] 的取舍：`foreground` 是前台是谁（[`Pane::foreground_cwd`]），
@@ -2461,6 +2506,20 @@ mod tests {
         assert_eq!(run.pane.title_generation, generation);
     }
 
+    /// 前台组的组长先退出、组还在：用组里剩下的进程，不退回 Shell。管道的进程组以第一个进程
+    /// 为组长，`true` 马上退出，`sleep` 还在跑。
+    #[test]
+    fn title_level_3_survives_the_group_leader_exiting() {
+        let mut run = spawn("set -m; true | sleep 30; true");
+        settle_title(&mut run.pane, "sleep");
+        let pgid = run.pane.foreground_pgid().unwrap();
+        assert_eq!(
+            kelp_agents::process::process(pgid as u32),
+            None,
+            "the leader is still there"
+        );
+    }
+
     /// 第 4 级：前台是 shell 时用目录的最后一段（清理过），家目录是 `~`，根目录是 `/`。
     #[test]
     fn title_level_4_is_the_shell_directory() {
@@ -2474,11 +2533,45 @@ mod tests {
         let mut run = spawn_in("read x", Some(dir));
         settle_title(&mut run.pane, "srclle");
 
-        let home = Path::new("/Users/u");
-        assert_eq!(dir_label(home, Some(home)), "~");
-        assert_eq!(dir_label(&home.join("src"), Some(home)), "src");
-        assert_eq!(dir_label(Path::new("/"), Some(home)), "/");
-        assert_eq!(dir_label(home, None), "u");
+        let raw = Path::new("/Users/u");
+        let home = Home::resolve(raw.to_owned());
+        assert_eq!(dir_label(raw, Some(&home)), "~");
+        assert_eq!(dir_label(&raw.join("src"), Some(&home)), "src");
+        assert_eq!(dir_label(Path::new("/"), Some(&home)), "/");
+        assert_eq!(dir_label(raw, None), "u");
+        // $HOME 带结尾斜杠
+        let slash = Home::resolve("/Users/u/".into());
+        assert_eq!(dir_label(raw, Some(&slash)), "~");
+    }
+
+    /// 家目录经过符号链接（`$HOME` 是链接，或者 OSC 7 报的是链接）：解析以后再比。
+    #[test]
+    fn a_symlinked_home_is_still_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().canonicalize().unwrap().join("real-home");
+        let link = tmp.path().join("home-link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // $HOME 是链接：shell 进程的目录（真实路径）和 OSC 7 的 $PWD（链接）都认得出。
+        let home = Home::resolve(link.clone());
+        assert_eq!(dir_label(&real, Some(&home)), "~");
+        assert_eq!(dir_label(&link, Some(&home)), "~");
+        assert_eq!(dir_label(&real.join("."), Some(&home)), "~");
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        assert_eq!(dir_label(&other, Some(&home)), "other");
+        // $HOME 是真实路径、OSC 7 经过别的链接报上来：只比字符串，认不出（不碰文件系统）。
+        let home = Home::resolve(real.clone());
+        assert_eq!(dir_label(&link, Some(&home)), "home-link");
+    }
+
+    /// 解析过的家目录缓存起来，`$HOME` 没变时不再碰文件系统。
+    #[test]
+    fn the_resolved_home_is_cached() {
+        let (Some(a), Some(b)) = (home(), home()) else {
+            return;
+        };
+        assert!(Arc::ptr_eq(&a, &b));
     }
 
     /// 第 5 级：什么都没有时是 Shell。子进程退出后前台不会再变，也不再查。
@@ -2491,6 +2584,10 @@ mod tests {
         assert!(!run.pane.title_activity(std::time::Instant::now()));
         assert_eq!(run.pane.title, DEFAULT_TITLE);
         assert_eq!(run.pane.title_generation, 0);
+        assert_eq!(
+            run.pane.last_fallback, None,
+            "queried after the child exited"
+        );
     }
 
     /// 自定义名字压过后备标题；清掉后回到后备标题。

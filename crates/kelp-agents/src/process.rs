@@ -396,10 +396,14 @@ mod tests {
         assert_eq!(info.argv, ["/bin/sleep", "5"]);
         // 已经退出、被回收的进程查不到。
         assert_eq!(process(child.id()), None);
-        // 别的用户的进程：路径读得到，argv 读不到（launchd 是 root 的）。
+        // 别的用户的进程：路径读得到，argv 读不到（launchd 是 root 的）。root 读得到 argv，
+        // 跳过这一句。
         let launchd = process(1).unwrap();
         assert_eq!(launchd.exe, Path::new("/sbin/launchd"));
-        assert!(launchd.argv.is_empty(), "{:?}", launchd.argv);
+        // SAFETY: geteuid 没有前置条件。
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(launchd.argv.is_empty(), "{:?}", launchd.argv);
+        }
     }
 
     #[test]
