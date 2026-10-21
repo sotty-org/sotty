@@ -90,6 +90,10 @@ pub struct LayoutParams {
 /// 分隔线可以拖动的范围：画出来的线两边各加这么多（逻辑像素）
 pub const DIVIDER_HIT: f32 = 3.0;
 
+/// pane 在树里最多嵌套几层（根是第 0 层）。[`DividerId`] 用 u64 记路径，这里留足余量；
+/// 超过时 [`PaneTree::split`] 像空间不够一样拒绝
+pub const MAX_DEPTH: usize = 32;
+
 /// 分隔线在树里的编号：从根走到这个 split 节点的路径（第 k 位是 1 表示第 k 步走 b）。
 /// 树改了以后会失效；拖动期间树不会变。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,9 +144,13 @@ impl Layout {
             .map(|(id, _)| *id)
     }
 
-    /// 鼠标下可以拖动的分隔线。几条的拖动范围重叠时（交叉处）取最后一条，即树里更深的那条
+    /// 鼠标下可以拖动的分隔线。几条的拖动范围重叠时（交叉处）取树里最深的那条。`dividers` 按
+    /// 中序排（a 子树的线在父节点的线前面），不能按位置取
     pub fn divider_at(&self, x: f32, y: f32) -> Option<&Divider> {
-        self.dividers.iter().rev().find(|d| contains(d.hit, x, y))
+        self.dividers
+            .iter()
+            .filter(|d| contains(d.hit, x, y))
+            .max_by_key(|d| d.id.depth)
     }
 
     pub fn rect_of(&self, id: PaneId) -> Option<Rect> {
@@ -250,7 +258,8 @@ impl Metrics {
                 h: (y1 - y0).max(0.0),
             },
             div: (p.divider * s).round().max(1.0),
-            min: ((p.min.0 * s).ceil(), (p.min.1 * s).ceil()),
+            // min 常常是 app 用物理像素除以 scale 得来的，乘回去会多出一点浮点误差，ceil 就多 1 px
+            min: ((p.min.0 * s - 1e-3).ceil(), (p.min.1 * s - 1e-3).ceil()),
         }
     }
 
@@ -335,6 +344,22 @@ impl Node {
         }
     }
 
+    /// 一路往下，把同方向的 split 夹到两边都不小于最小长度（`rect` 是这个节点占的矩形）。挪分隔线
+    /// 以后用：只看子树合起来的最小长度不够，子树里的比例不变时，里面的 pane 照样会被压到最小以下
+    fn fit(&mut self, rect: Px, m: &Metrics) {
+        if let Node::Split { axis, ratio, a, b } = self {
+            let avail = (rect.len(*axis) - m.div).max(0.0);
+            let (lo, hi) = (a.min_len(*axis, m), avail - b.min_len(*axis, m));
+            let now = a_len(rect, *axis, *ratio, m.div);
+            if avail > 0.0 && lo <= hi && !(lo..=hi).contains(&now) {
+                *ratio = now.clamp(lo, hi) / avail;
+            }
+            let (ra, _, rb) = rect.cut(*axis, a_len(rect, *axis, *ratio, m.div), m.div);
+            a.fit(ra, m);
+            b.fit(rb, m);
+        }
+    }
+
     fn layout(&self, rect: Px, path: DividerId, m: &Metrics, s: f32, out: &mut Layout) {
         match self {
             Node::Leaf(id) => out.panes.push((*id, rect.logical(s))),
@@ -393,6 +418,17 @@ fn a_len(rect: Px, axis: Axis, ratio: f32, div: f32) -> f32 {
     (avail * ratio).round().clamp(0.0, avail)
 }
 
+/// [`PaneTree::close`] 的结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseOutcome {
+    /// 关掉了，带上新的焦点
+    Closed(PaneId),
+    /// 这是最后一个 pane：树不变，由调用方关 tab
+    Last,
+    /// id 不在树里（比如已经关过）：什么都不改，调用方也不要关 tab
+    NotFound,
+}
+
 /// 一个 tab 的 pane 树。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaneTree {
@@ -435,10 +471,15 @@ impl PaneTree {
     }
 
     /// 把 target 一分为二，新 pane 在 dir 那一边，各占一半，焦点移到新 pane，并退出放大。
-    /// 分完以后这两个 pane 有一个小于 min 时什么都不改，返回 false
+    /// 分完以后这两个 pane 有一个小于 min，或者嵌套超过 [`MAX_DEPTH`] 层时什么都不改，返回 false
     pub fn split(&mut self, target: PaneId, dir: SplitDir, new: PaneId, p: &LayoutParams) -> bool {
-        if self.contains(new) || !self.contains(target) {
+        if self.contains(new) {
             return false;
+        }
+        // 分完以后这两个 pane 在第 path.len() + 1 层
+        match self.root.path_to(target) {
+            Some(path) if path.len() < MAX_DEPTH => {}
+            _ => return false,
         }
         let before = self.root.clone();
         let Some(node) = find_leaf(&mut self.root, target) else {
@@ -475,12 +516,15 @@ impl PaneTree {
     }
 
     /// 关掉一个 pane，兄弟占满它的位置，并退出放大。关掉的是焦点 pane 时，焦点给兄弟子树里
-    /// 离它最近的叶子（它在 a 时给兄弟的第一个叶子，在 b 时给最后一个）。返回新的焦点；
-    /// None 表示这是最后一个 pane，树不变，由调用方关 tab（id 不在树里时也是 None）
-    pub fn close(&mut self, id: PaneId) -> Option<PaneId> {
-        let path = self.root.path_to(id)?;
-        let &(parent, in_b) = path.last()?;
-        let node = self.node_mut(parent)?;
+    /// 离它最近的叶子（它在 a 时给兄弟的第一个叶子，在 b 时给最后一个）
+    pub fn close(&mut self, id: PaneId) -> CloseOutcome {
+        let Some(path) = self.root.path_to(id) else {
+            return CloseOutcome::NotFound;
+        };
+        let Some(&(parent, in_b)) = path.last() else {
+            return CloseOutcome::Last;
+        };
+        let node = self.node_mut(parent).expect("路径上的 split 一定在树里");
         let Node::Split { a, b, .. } = std::mem::replace(node, Node::Leaf(id)) else {
             unreachable!("路径的最后一步是 split")
         };
@@ -495,7 +539,7 @@ impl PaneTree {
             self.focused = nearest;
         }
         self.zoomed = false;
-        Some(self.focused)
+        CloseOutcome::Closed(self.focused)
     }
 
     /// 切换焦点。焦点真的变了才退出放大（点放大中的 pane 不会退出）。id 不在树里时返回 false
@@ -519,7 +563,11 @@ impl PaneTree {
     }
 
     /// ⌘⌥方向键：按几何位置找 dir 那一边相邻的 pane（放大时按没放大的布局找）。
-    /// 先比间隔，近的优先；再比在另一个方向上和当前 pane 重叠的长度，长的优先。没有就返回 false
+    /// 只看在另一个方向上和当前 pane 重叠的 pane（两排竖线错开时，斜对角那个间隔可能更小，
+    /// 但不重叠，不能选）。先比间隔，近的优先；再比重叠的长度，长的优先。没有就返回 false
+    ///
+    /// 不先比重叠：重叠的 pane 里贴着当前 pane 的间隔都正好是一条分隔线宽，更远的那些被贴着的挡住了，
+    /// 先比重叠会越过近的选到远的
     pub fn focus_dir(&mut self, dir: Direction, p: &LayoutParams) -> bool {
         let mut layout = Layout::default();
         self.layout_all(p, &mut layout);
@@ -555,10 +603,17 @@ impl PaneTree {
         }
     }
 
-    /// ⌘⌃方向键：焦点 pane 在 dir 那一边最近的、方向对得上的分隔线往 dir 挪 step（逻辑像素，
-    /// 一格）。挪了会让某边小于 min 时只挪到刚好不小于 min；一点都挪不动或者没有这样的分隔线时
-    /// 返回 false
+    /// ⌘⌃方向键：先退出放大（不在用户看不到的时候改布局），再把焦点 pane 在 dir 那一边最近的、
+    /// 方向对得上的分隔线往 dir 挪 step（逻辑像素，一格）。挪了会让某个 pane 小于 min 时只挪到
+    /// 刚好不小于 min。返回布局变没变：退出了放大或者挪了线；没放大、又一点都挪不动或者没有
+    /// 这样的分隔线时返回 false
     pub fn nudge(&mut self, dir: Direction, step: f32, p: &LayoutParams) -> bool {
+        let unzoomed = std::mem::take(&mut self.zoomed);
+        let moved = self.nudge_divider(dir, step, p);
+        moved || unzoomed
+    }
+
+    fn nudge_divider(&mut self, dir: Direction, step: f32, p: &LayoutParams) -> bool {
         let Some(path) = self.root.path_to(self.focused) else {
             return false;
         };
@@ -598,7 +653,10 @@ impl PaneTree {
         let Some((axis, rect)) = self.split_rect(id, &m) else {
             return false;
         };
-        let Some(Node::Split { ratio, a, b, .. }) = self.node_mut(id) else {
+        let Some(node) = self.node_mut(id) else {
+            return false;
+        };
+        let Node::Split { ratio, a, b, .. } = node else {
             return false;
         };
         let avail = (rect.len(axis) - m.div).max(0.0);
@@ -612,6 +670,8 @@ impl PaneTree {
             return false;
         }
         *ratio = want / avail;
+        // 被压小的那边，里面同方向的 split 要重新分，免得某个 pane 小于 min
+        node.fit(rect, &m);
         true
     }
 
@@ -642,13 +702,16 @@ impl PaneTree {
         Some(node)
     }
 
-    /// ⌘⌃=：整棵树等分（同方向嵌套的 split 按 pane 个数分）
+    /// ⌘⌃=：先退出放大，再把整棵树等分（同方向嵌套的 split 按 pane 个数分）
     pub fn equalize(&mut self) {
+        self.zoomed = false;
         self.root.equalize(true);
     }
 
-    /// 双击分隔线：只等分这个 split 和它下面同方向的子树
+    /// 双击分隔线：只等分这个 split 和它下面同方向的子树。也退出放大（放大时看不到分隔线，
+    /// 只是和 [`PaneTree::equalize`] 保持一致）
     pub fn equalize_at(&mut self, divider: DividerId) {
+        self.zoomed = false;
         if let Some(node) = self.node_mut(divider) {
             node.equalize(false);
         }
@@ -815,16 +878,19 @@ mod tests {
         assert_eq!(t.panes(), vec![a, c, b, d]);
         // A 在 a 一边：焦点给兄弟（C）的第一个叶子
         t.focus(a);
-        assert_eq!(t.close(a), Some(c));
+        assert_eq!(t.close(a), CloseOutcome::Closed(c));
         assert_eq!(rect(&t, &p, c), Rect::new(0.0, 0.0, 399.5, 600.0));
         // 右边一列整个是 B / D；关 B（在 a 一边）→ D
         t.focus(b);
-        assert_eq!(t.close(b), Some(d));
+        assert_eq!(t.close(b), CloseOutcome::Closed(d));
         // 关 D（在 b 一边，兄弟是 C）→ C 的最后一个叶子
-        assert_eq!(t.close(d), Some(c));
+        assert_eq!(t.close(d), CloseOutcome::Closed(c));
         assert_eq!(layout(&t, &p).panes, vec![(c, p.area)]);
         // 最后一个：树不变，由调用方关 tab
-        assert_eq!(t.close(c), None);
+        assert_eq!(t.close(c), CloseOutcome::Last);
+        assert_eq!(t.panes(), vec![c]);
+        // 已经关过的 id 不是"最后一个"，不能让调用方关 tab
+        assert_eq!(t.close(d), CloseOutcome::NotFound);
         assert_eq!(t.panes(), vec![c]);
     }
 
@@ -834,10 +900,11 @@ mod tests {
         let mut ids = PaneIds::default();
         let (mut t, [a, b, c, d]) = grid(&mut ids, &p);
         t.focus(d);
-        assert_eq!(t.close(a), Some(d));
-        assert_eq!(t.close(b), Some(d));
+        assert_eq!(t.close(a), CloseOutcome::Closed(d));
+        assert_eq!(t.close(b), CloseOutcome::Closed(d));
         assert_eq!(t.panes(), vec![c, d]);
-        assert_eq!(t.close(PaneId(99)), None);
+        assert_eq!(t.close(PaneId(99)), CloseOutcome::NotFound);
+        assert_eq!(t.panes(), vec![c, d]);
     }
 
     #[test]
@@ -850,7 +917,7 @@ mod tests {
         assert!(t.split(a, SplitDir::Right, c, &p));
         assert!(t.split(a, SplitDir::Down, b, &p));
         t.focus(c);
-        assert_eq!(t.close(c), Some(b));
+        assert_eq!(t.close(c), CloseOutcome::Closed(b));
     }
 
     #[test]
@@ -907,6 +974,33 @@ mod tests {
         t.focus(a);
         assert!(t.focus_dir(Direction::Right, &p));
         assert_eq!(t.focused(), c);
+    }
+
+    #[test]
+    fn focus_dir_skips_a_diagonal_pane_that_does_not_overlap() {
+        let p = params();
+        let mut ids = PaneIds::default();
+        let (a, b, c, d) = (ids.alloc(), ids.alloc(), ids.alloc(), ids.alloc());
+        // 上排 A | B，下排 C | D，下排的竖线比上排左移 2 物理像素：
+        // D 的左边正好在 A 的右边（间隔 0），B 隔一条线（间隔 1 点），但 D 和 A 上下不重叠
+        let mut t = PaneTree::new(a);
+        assert!(t.split(a, SplitDir::Down, c, &p));
+        assert!(t.split(a, SplitDir::Right, b, &p));
+        assert!(t.split(c, SplitDir::Right, d, &p));
+        let l = layout(&t, &p);
+        let cd = l
+            .dividers
+            .iter()
+            .find(|x| x.axis == Axis::LeftRight && x.rect.y > 300.0)
+            .unwrap()
+            .id;
+        t.drag(cd, 399.0, &p);
+        let l = layout(&t, &p);
+        let (ra, rd) = (l.rect_of(a).unwrap(), l.rect_of(d).unwrap());
+        assert_eq!(rd.x, ra.x + ra.w, "场景没搭对: {l:?}");
+        t.focus(a);
+        assert!(t.focus_dir(Direction::Right, &p));
+        assert_eq!(t.focused(), b);
     }
 
     #[test]
@@ -1056,6 +1150,75 @@ mod tests {
     }
 
     #[test]
+    fn nudge_and_equalize_leave_zoom_first() {
+        let p = params();
+        let mut ids = PaneIds::default();
+        let (mut t, [a, b, _, _]) = grid(&mut ids, &p);
+        // 中序：A / C 的横线、根的竖线、B / D 的横线
+        let root = layout(&t, &p).dividers[1].id;
+        t.focus(a);
+        t.toggle_zoom();
+        assert!(t.nudge(Direction::Right, 8.0, &p));
+        assert!(!t.zoomed());
+        assert_eq!(rect(&t, &p, a).w, 407.5, "退出放大后照样挪");
+        // 挪不动（A 左边没有竖线），但退出了放大，布局变了
+        t.toggle_zoom();
+        assert!(t.nudge(Direction::Left, 8.0, &p));
+        assert!(!t.zoomed());
+        assert!(!t.nudge(Direction::Left, 8.0, &p));
+        t.toggle_zoom();
+        t.equalize();
+        assert!(!t.zoomed());
+        assert_eq!(rect(&t, &p, b).w, 399.5);
+        t.toggle_zoom();
+        t.equalize_at(root);
+        assert!(!t.zoomed());
+    }
+
+    #[test]
+    fn split_stops_at_the_maximum_depth() {
+        // 最小尺寸为 0，只受层数限制
+        let p = LayoutParams {
+            min: (0.0, 0.0),
+            ..params()
+        };
+        let mut ids = PaneIds::default();
+        let first = ids.alloc();
+        let mut t = PaneTree::new(first);
+        for i in 0..MAX_DEPTH {
+            let dir = if i % 2 == 0 {
+                SplitDir::Right
+            } else {
+                SplitDir::Down
+            };
+            assert!(t.split(t.focused(), dir, ids.alloc(), &p), "第 {i} 次");
+        }
+        let deepest = t.focused();
+        assert!(!t.split(deepest, SplitDir::Right, ids.alloc(), &p));
+        assert_eq!(t.len(), MAX_DEPTH + 1);
+        // 浅的 pane 照样能分；布局和分隔线编号都正常
+        assert!(t.split(first, SplitDir::Down, ids.alloc(), &p));
+        let l = layout(&t, &p);
+        assert_eq!(l.panes.len(), MAX_DEPTH + 2);
+        let mut seen: Vec<_> = l.dividers.iter().map(|d| d.id).collect();
+        seen.dedup();
+        assert_eq!(seen.len(), MAX_DEPTH + 1);
+    }
+
+    #[test]
+    fn min_size_survives_the_round_trip_through_scale() {
+        // app 按物理像素算好最小尺寸再除以 scale，乘回去不能因为浮点误差多出 1 px
+        for n in 100..400 {
+            let p = LayoutParams {
+                scale: 1.75,
+                min: (n as f32 / 1.75, n as f32 / 1.75),
+                ..params()
+            };
+            assert_eq!(Metrics::new(&p).min, (n as f32, n as f32), "n = {n}");
+        }
+    }
+
+    #[test]
     fn focus_dir_while_zoomed_uses_the_full_layout() {
         let p = params();
         let mut ids = PaneIds::default();
@@ -1121,13 +1284,51 @@ mod tests {
     fn divider_at_prefers_the_deeper_divider_where_they_cross() {
         let p = params();
         let mut ids = PaneIds::default();
-        let (mut t, [_, b, _, _]) = grid(&mut ids, &p);
+        let (t, [a, b, _, _]) = grid(&mut ids, &p);
         let l = layout(&t, &p);
-        // 右边一列的横线（B / D）在 y = 300 附近，靠近中间竖线的地方两者的拖动范围重叠
-        let d = l.divider_at(402.0, 300.0).unwrap();
-        assert_eq!(d.axis, Axis::TopBottom);
-        let id = d.id;
-        t.drag(id, 200.0, &p);
-        assert!(rect(&t, &p, b).h < 200.0);
+        // 两列各有一条横线，在 y = 300 附近，靠近中间竖线的地方和竖线的拖动范围重叠。
+        // 左右两边都要取横线：左边那条在 dividers 里排在根的竖线前面
+        for (x, pane) in [(402.0, b), (398.0, a)] {
+            let d = l.divider_at(x, 300.0).unwrap();
+            assert_eq!(d.axis, Axis::TopBottom, "x = {x}");
+            let mut t = t.clone();
+            t.drag(d.id, 200.0, &p);
+            assert!(rect(&t, &p, pane).h < 200.0, "x = {x}");
+        }
+        // 只在竖线的拖动范围里
+        assert_eq!(l.divider_at(398.0, 100.0).unwrap().axis, Axis::LeftRight);
+    }
+
+    #[test]
+    fn moving_a_divider_keeps_nested_panes_above_the_minimum() {
+        let p = params();
+        let mut ids = PaneIds::default();
+        let (a, b, c, d) = (ids.alloc(), ids.alloc(), ids.alloc(), ids.alloc());
+        // A | (B | C)：先把 C 压到最小，再把根的竖线拖到最右，B 也要停在最小
+        let mut t = PaneTree::new(a);
+        assert!(t.split(a, SplitDir::Right, b, &p));
+        assert!(t.split(b, SplitDir::Right, c, &p));
+        let (root, bc) = {
+            let l = layout(&t, &p);
+            (l.dividers[0].id, l.dividers[1].id)
+        };
+        t.drag(bc, 800.0, &p);
+        t.drag(root, 800.0, &p);
+        let widths: Vec<f32> = layout(&t, &p).panes.iter().map(|(_, r)| r.w).collect();
+        assert_eq!(widths, vec![618.0, 90.0, 90.0]);
+        // 隔着一层另一个方向的 split 也一样：A | (B / (C | D))
+        let mut t = PaneTree::new(a);
+        assert!(t.split(a, SplitDir::Right, b, &p));
+        assert!(t.split(b, SplitDir::Down, c, &p));
+        assert!(t.split(c, SplitDir::Right, d, &p));
+        let cd = layout(&t, &p).dividers[2].id;
+        t.drag(cd, 800.0, &p);
+        // nudge 走同一条路
+        t.focus(a);
+        while t.nudge(Direction::Right, 50.0, &p) {}
+        let l = layout(&t, &p);
+        assert_eq!(l.rect_of(c).unwrap().w, 90.0, "{l:?}");
+        assert_eq!(l.rect_of(d).unwrap().w, 90.0, "{l:?}");
+        assert_eq!(l.rect_of(a).unwrap().w, 618.0);
     }
 }

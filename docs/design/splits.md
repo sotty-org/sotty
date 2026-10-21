@@ -25,6 +25,7 @@
   - 放进 v1，⌘⇧↩ 切换；
   - 放大时布局只返回一个 pane；
   - 切换焦点、分屏、关闭任何一个 pane，都会先退出放大。
+  - ⌘⌃方向键、⌘⌃= 也先退出放大再执行，不在用户看不到的时候改布局（orchestrator 定）。`PaneTree::nudge`、`equalize` 自己会退出放大，app 不用另外处理。
 - **切换焦点**：
   - ⌘[ ⌘] 按树的顺序（叶子从左到右、从上到下），首尾相接；
   - ⌘⌥方向键按方向。
@@ -41,6 +42,8 @@
 - **最小 pane**：
   - 10 列 × 3 行；
   - 分屏后放不下就不执行，不响铃；
+  - 拖分隔线和 ⌘⌃方向键也不能把任何一个 pane 压到最小以下，包括嵌套在里面的：被压小的那边，里面同方向的 split 会重新分；
+  - 最多嵌套 32 层（`MAX_DEPTH`），再分像放不下一样不执行；
   - 菜单项也不禁用，免得每次都要算。
 - **tab**：
   - 标题用焦点 pane 的；
@@ -88,9 +91,9 @@
 1. **`PaneView::set_focused(bool)`**：
    - 实际是否有焦点 = 窗口有焦点（`Renderer::set_focused`）且 pane 有焦点；
    - 没有焦点的 pane 画空心框，不闪。
-2. **每个 pane 先用自己的默认背景色填满 `rect`**：
+2. **背景和清屏色不同的 pane，先用自己的默认背景色填满 `rect`**：
    - padding 和"宽度除不尽格宽"的边缘因此跟着 pane 走；
-   - 现在露出的是第一个 pane 的清屏色，程序用 OSC 11 改过背景时就会错。
+   - 清屏色：一个 pane 时用它的背景，多个 pane 时用主题的 `terminal.bg`（见 `kelp-render.md`）。所以只有程序用 OSC 11 改过背景的 pane 要填，背景是主题背景的 pane 不填，单 pane 的常见情况也不为此分配。
 3. **`Frame` 的统计改成所有 pane 的合计**：现在只剩最后一个 pane 的。
 
 画在 UI 层、由 appcore 生成 `UiList` 的（新文件，不动 `chrome.rs`）：
@@ -136,27 +139,29 @@ impl PaneTree {
     pub fn focused(&self) -> PaneId;
     pub fn len(&self) -> usize;
     /// 树的顺序（叶子从左到右、从上到下）
-    pub fn panes(&self) -> impl Iterator<Item = PaneId>;
+    pub fn panes(&self) -> Vec<PaneId>;
 
     /// 把 target 一分为二，新 pane 在 dir 那一边，各占一半，焦点移到新 pane，并退出放大。
-    /// 分完以后有 pane 小于 min 时什么都不改，返回 false
+    /// 分完以后有 pane 小于 min，或者嵌套超过 MAX_DEPTH（32）层时什么都不改，返回 false
     pub fn split(&mut self, target: PaneId, dir: SplitDir, new: PaneId, p: &LayoutParams) -> bool;
-    /// 关掉一个 pane，兄弟占满它的位置，并退出放大。返回新的焦点；None 表示树空了（关 tab）
-    pub fn close(&mut self, id: PaneId) -> Option<PaneId>;
+    /// 关掉一个 pane，兄弟占满它的位置，并退出放大
+    pub fn close(&mut self, id: PaneId) -> CloseOutcome;
 
     /// 切换焦点，并退出放大。id 不在树里时返回 false
     pub fn focus(&mut self, id: PaneId) -> bool;
     /// ⌘[ ⌘]：delta 为 1 是下一个，-1 是上一个，首尾相接
     pub fn focus_cycle(&mut self, delta: isize);
-    /// ⌘⌥方向键：按几何位置找相邻的 pane。没有就返回 false
+    /// ⌘⌥方向键：按几何位置找相邻的 pane：只看另一个方向上和当前 pane 重叠的，
+    /// 先比间隔（近的优先），再比重叠长度（长的优先）。没有就返回 false
     pub fn focus_dir(&mut self, dir: Direction, p: &LayoutParams) -> bool;
 
-    /// ⌘⌃方向键：把焦点 pane 在 dir 方向上最近的分隔线挪 step（逻辑像素，一格）。
-    /// 会让某个 pane 小于 min 时只挪到刚好不小于 min 的位置
+    /// ⌘⌃方向键：先退出放大，再把焦点 pane 在 dir 方向上最近的分隔线挪 step（逻辑像素，一格）。
+    /// 会让某个 pane（包括嵌套在里面的）小于 min 时只挪到刚好不小于 min 的位置。
+    /// 返回布局变没变（退出了放大或者挪了线）
     pub fn nudge(&mut self, dir: Direction, step: f32, p: &LayoutParams) -> bool;
     /// 拖分隔线：把它挪到 pos（沿着它的法线方向，逻辑像素），同样受 min 限制
     pub fn drag(&mut self, divider: DividerId, pos: f32, p: &LayoutParams);
-    /// ⌘⌃=：整棵树等分（同方向嵌套的 split 按叶子数分）
+    /// ⌘⌃=：先退出放大，再把整棵树等分（同方向嵌套的 split 按叶子数分）
     pub fn equalize(&mut self);
     /// 双击分隔线：只等分这个 split 和它下面同方向的子树
     pub fn equalize_at(&mut self, divider: DividerId);
@@ -169,6 +174,15 @@ impl PaneTree {
     pub fn layout(&self, p: &LayoutParams, out: &mut Layout);
 }
 
+pub enum CloseOutcome {
+    /// 关掉了，带上新的焦点
+    Closed(PaneId),
+    /// 这是最后一个 pane：树不变，由调用方关 tab
+    Last,
+    /// id 不在树里（比如已经关过）：什么都不改，调用方也不要关 tab
+    NotFound,
+}
+
 pub struct Layout {
     /// 树的顺序
     pub panes: Vec<(PaneId, Rect)>,
@@ -178,7 +192,7 @@ pub struct Layout {
 impl Layout {
     /// 鼠标下的 pane；落在分隔线上时是 None
     pub fn pane_at(&self, x: f32, y: f32) -> Option<PaneId>;
-    /// 鼠标下可以拖动的分隔线；交叉处取树里更深的那条
+    /// 鼠标下可以拖动的分隔线；交叉处取树里最深的那条（dividers 按中序排，不能按位置取）
     pub fn divider_at(&self, x: f32, y: f32) -> Option<&Divider>;
     pub fn rect_of(&self, id: PaneId) -> Option<Rect>;
 }
