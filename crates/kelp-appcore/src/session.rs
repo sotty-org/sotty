@@ -3416,18 +3416,34 @@ impl Session {
         }
     }
 
-    /// 双击 tab、右键菜单的 Rename Tab…：在 tab 标题上叠一个输入框就地改名，预填现在显示的
+    /// 双击 tab、右键菜单的 Rename Tab：在 tab 标题上叠一个输入框就地改名，预填现在显示的
     /// 标题并全选。清空后提交是恢复程序设的标题（[`Session::renamed`]）。
     ///
     /// 结束方式和 Finder 一样：Return 提交，Esc 取消；点了别处（[`Session::mouse_button`]）、
     /// 执行命令（[`Session::perform`]）、切 tab、窗口失焦、标题挪了位置（窗口 resize、侧栏、
     /// tab 增减），都由这边提交（[`Session::commit_renames`]）；tab 被关掉时直接丢掉。正在改
-    /// 别的 tab 时先提交那一个。标题看不见（侧栏收起了、滚出了视野）时不开始。
+    /// 别的 tab 时先提交那一个。标题只露出一部分（滚出了视野）时先把 tab 滚到完整露出来，
+    /// 和切换 tab 时一样；还是看不全（侧栏收起了、矮得放不下一行）就不开始。
     fn begin_rename(&mut self, tab: TabId) {
         self.commit_renames();
         let Some(prefill) = self.panes.focused(tab).map(|p| p.title.clone()) else {
             return;
         };
+        let Some(i) = self.tabs.iter().position(|t| t == tab) else {
+            return;
+        };
+        self.sync_tab_scroll();
+        let count = self.tabs.len();
+        let Some(w) = &mut self.window else { return };
+        let scroll = tabbar::reveal(&w.chrome, count, i, w.tab_scroll);
+        if scroll != w.tab_scroll {
+            w.tab_scroll = scroll;
+            // 指针下面换了一个 tab。
+            w.tab_hover = None;
+            if let Some(pos) = self.pointer {
+                self.hover(pos);
+            }
+        }
         let Some(w) = &self.window else { return };
         let layout = self.arranged_tab_layout(w);
         let Some(rect) = self
@@ -8126,10 +8142,10 @@ mod tests {
     }
 
     /// 后台 tab 的输入框用常规字重，和它画出来的标题一样；侧栏滚走、标题没有完整露出来的
-    /// tab 不开始编辑（没有主菜单的 Rename 命令，只从看得见的标题上发起）。
+    /// tab 先滚到完整露出来再开始编辑；侧栏矮得放不下一行时不开始。
     #[test]
     #[cfg(target_os = "macos")]
-    fn renaming_a_background_or_hidden_tab() {
+    fn renaming_a_background_or_scrolled_tab() {
         let clip = clipboard();
         let mut app = session(&clip, Arc::new(NoWake));
         app.config.window.tab_position = TabPlacement::Left;
@@ -8153,16 +8169,33 @@ mod tests {
             .main_message(MainMsg::InlineEditEnded { id, text: None });
         assert_eq!(h.app.renaming_tab(), None);
 
-        let hidden = tabs[0].tab;
-        {
-            let w = h.app.window.as_ref().unwrap();
-            let l = tab_layout(w, h.app.tabs.len(), h.app.tabs.active_index());
-            assert!(
-                !visible_in(l.area, l.tabs[0].title),
-                "the first tab is scrolled away"
-            );
+        let first = |app: &Session| {
+            let w = app.window.as_ref().unwrap();
+            let l = tab_layout(w, app.tabs.len(), app.tabs.active_index());
+            (l.area, l.tabs[0].title)
+        };
+        let (area, title) = first(&h.app);
+        assert!(!visible_in(area, title), "the first tab is scrolled away");
+        h.app.begin_rename(tabs[0].tab);
+        let (area, title) = first(&h.app);
+        assert!(visible_in(area, title), "scrolled into view");
+        match edits(&mut h.app).as_slice() {
+            [Edit::Begin(_, rect, ..)] => assert_eq!(*rect, title),
+            other => panic!("{other:?}"),
         }
-        h.app.begin_rename(hidden);
+        assert_eq!(h.app.renaming_tab(), Some(tabs[0].tab));
+
+        // 侧栏矮得放不下一行：滚也露不全，不开始。
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (1000, 50), 1.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None).tab;
+        h.app.render();
+        edits(&mut h.app);
+        let (area, title) = first(&h.app);
+        assert!(!visible_in(area, title), "{area:?} {title:?}");
+        h.app.begin_rename(tab);
         assert_eq!(edits(&mut h.app), []);
         assert_eq!(h.app.renaming_tab(), None);
     }

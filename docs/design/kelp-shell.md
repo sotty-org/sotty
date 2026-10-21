@@ -300,7 +300,7 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 /// 右键菜单：推到这一轮事件处理之后再弹，`at` 是 view 里的逻辑 pt（左上角原点）
 pub unsafe fn pop_up_menu(ns_view, items: &[MenuItemSpec], at: (f64, f64),
     on_command: impl Fn(CommandId), is_enabled: impl Fn(CommandId) -> bool);
-/// 就地编辑（Rename Tab…）：在 view 上按 rect 叠一个原生 NSTextField，结束时回调一次
+/// 就地编辑（Rename Tab）：在 view 上按 rect 叠一个原生 NSTextField，结束时回调一次
 pub unsafe fn inline_text_field(ns_view, rect: Rect, font: InlineFieldFont, initial: &str,
     on_end: impl FnOnce(InlineEdit)) -> Option<InlineField>;
 ```
@@ -450,10 +450,10 @@ pub unsafe fn inline_text_field(ns_view, rect: Rect, font: InlineFieldFont, init
    - 在 Kelp 的 zsh 里跑 `whence -p kelp`：是 `$KELP_BIN_DIR/kelp`，`echo $path[1]` 就是 `$KELP_BIN_DIR`（要等 kelp-aa 建软链接的改动合进来）；`kelp session list` 能列出这个 Kelp 的 pane；`"/path/to/Kelp.app/Contents/MacOS/kelp-cli" session list` 结果一样；
    - 按 ⌘Q 正常退出；再次双击能启动。
 19. 右键菜单（§10.6），开三个以上 tab：
-   - 在第二个 tab 上右键：菜单是 New Tab、Duplicate Tab、Rename Tab…、分隔线、Close Tab、Close Other Tabs、Close Tabs to the Right；活动 tab 没有切过去；Ctrl+点击 tab 弹同一个菜单；
+   - 在第二个 tab 上右键：菜单是 New Tab、Duplicate Tab、Rename Tab、分隔线、Close Tab、Close Other Tabs、Close Tabs to the Right；活动 tab 没有切过去；Ctrl+点击 tab 弹同一个菜单；
    - 在最后一个 tab 上右键：Close Tabs to the Right 是灰的；只剩一个 tab 时 Close Other Tabs 也是灰的；
    - 在一个 tab 里跑 `cd /tmp && printf '\e]7;file://%s%s\a' "$(hostname)" "$PWD"`（手动报告目录），右键它选 Duplicate Tab：新 tab 出现在它右边，`pwd` 是 `/private/tmp` 或 `/tmp`；在一个没有报告过目录的 tab 里 `cd /usr` 后 Duplicate，新 tab 在 `/usr`；再在活动 tab 以外的一个 tab 上右键选 New Tab，新 tab 的目录是被点那个 tab 的，不是活动 tab 的；
-   - Rename Tab…：标题上出现输入框（见第 24 项），预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
+   - Rename Tab：标题上出现输入框（见第 24 项），预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
    - Rename 时在名字两头多敲几个空格：tab 上的名字没有空格；原样确认预填的标题（两头加了空格也算）时，标题不变成自定义名字，之后程序改标题照样跟着变；
    - 在一个 tab 里跑 `sleep 2; printf '\e]2;after\a'`，马上开始 Rename，等标题变成 after 之后直接按回车：标题是 after，再跑 `printf '\e]2;again\a'` 时变成 again（没有被固定成名字）；
    - 双击一个 tab：标题上出现同一个输入框；点 tab A、点一下终端、马上再点 A：不出现输入框；点 A、右键终端（关掉菜单）、再点 A：也不出现；
@@ -991,7 +991,7 @@ pub enum Place {
 
 - **tab 菜单**：在 tab 或它的 × 上右键（或 Ctrl+点击）弹出，不切换到被点的 tab。
   - New Tab、Duplicate Tab：都在被点的 tab 右边开新 tab，工作目录从被点的 tab 取（不是活动 tab），规则见下面"新 tab 的目录"。【事实】两项现在做的事完全一样；以后 Duplicate 要不要多带点东西（比如自定义标题），待定；
-  - Rename Tab…：在 tab 标题上就地改名（见下面"就地改名"），预填现在显示的标题。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
+  - Rename Tab：在 tab 标题上就地改名（见下面"就地改名"），预填现在显示的标题。不带省略号：省略号表示接下来会弹出窗口、让用户补充信息，就地编辑不弹任何东西，和 Finder 的 Rename 一样（kelp-f6 2026-10-22 定）。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
   - 分隔线；
   - Close Tab；
   - Close Other Tabs：只有一个 tab 时变灰；
@@ -1015,7 +1015,7 @@ pub enum Place {
   - 做法：Session 发 `WindowEffect::BeginInlineEdit`（编号、标题的矩形、字号和粗细、预填文字），kelp-app 用 `kelp_platform::inline_text_field` 在 winit 的 view 上叠一个原生 NSTextField，输入法、选区、复制粘贴都是系统的。改名期间 tab 栏不画这个 tab 的标题（`TabBarModel::renaming`），其余照常画。
   - 结束和 Finder 一样：Return、Tab 提交，Esc 取消，点了别处（输入框失去焦点）提交。AppKit 不会结束编辑的情况由 Session 发 `EndInlineEdit { keep: true }` 提交：执行任何命令、在窗口里按下鼠标、窗口失焦、切 tab、标题的矩形变了（resize、侧栏、tab 增减）。tab 被关掉时发 `keep: false`，输入框移走、不回报。
   - 结果经主线程队列回来（`MainMsg::InlineEditEnded`），按编号认领；认领不到的（已经丢掉的那次）不算。正在改一个时开始另一个，先提交前一个；Session 用列表记，前一个的结果晚到也认得。
-  - 标题看不见时（侧栏收起、tab 在视野外）不开始。【限制】主菜单里没有 Rename Tab 命令，只有双击和右键菜单，这两处 tab 都看得见，所以没做"先展开侧栏、把 tab 滚进视野"。
+  - 标题只露出一部分（侧栏或横排滚走了一截）时，先把 tab 滚到完整露出来再开始，和切换 tab 时露出活动 tab 是同一个算法（`tabbar::reveal`，kelp-f6 2026-10-22 定）。侧栏收起、或者矮得放不下一行时不开始。主菜单里没有 Rename Tab 命令，只有双击和右键菜单，这两处 tab 都至少露出一部分，所以不用"先展开侧栏"。
   - 别的平台还没有原生输入框：kelp-app 当场回报取消。
 - **输入框里的编辑快捷键**：菜单栏的 Copy、Paste、Select All 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。【推断】不这样做的话，改名时按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。Edit 菜单开头的 Undo、Redo 见 §10.1。
 - **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
