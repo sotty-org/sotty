@@ -224,10 +224,13 @@ impl Renderer {
     ///   view 的根 layer 不是 CAMetalLayer 时，再插一个 CAMetalLayer 子 layer，用 KVO 跟着根 layer 的
     ///   bounds 和 contentsScale。
     ///
-    /// 这个 layer 的下列属性归 Renderer 管，宿主不要设：`device`、`pixelFormat`、`opaque`、
-    /// `framebufferOnly`、`maximumDrawableCount`、`drawableSize`、`displaySyncEnabled`、
-    /// `allowsNextDrawableTimeout`、`contentsGravity`、`colorspace`、`presentsWithTransaction`。
-    /// 前 8 个由 wgpu 的 configure 设；后 3 个由 `gpu::layer` 设（colorspace 每次 configure 后改回 sRGB）。
+    /// 这个 layer 的下列属性归 Renderer 管，宿主不要设：
+    /// - wgpu 每次 configure 时设：`device`、`pixelFormat`、`framebufferOnly`、`maximumDrawableCount`、
+    ///   `drawableSize`、`allowsNextDrawableTimeout`、`wantsExtendedDynamicRangeContent`（非 HDR 的配置
+    ///   会把它关掉）；`opaque` 只在 Opaque 或 PostMultiplied 模式下设；`displaySyncEnabled` 只在系统
+    ///   支持时设；
+    /// - `gpu::layer` 设：`contentsGravity`、`colorspace`（wgpu configure 后改回 sRGB）、
+    ///   `presentsWithTransaction`。
     ///
     /// # Safety
     ///
