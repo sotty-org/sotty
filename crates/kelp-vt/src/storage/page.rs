@@ -1,6 +1,7 @@
 //! 一页：固定容量的若干行，以及这些行共用的样式表、grapheme 表和超链接表。
 
 use super::cell::{Cell, ContentTag};
+use super::extra::Extra;
 use super::fxhash::FxHashMap;
 use super::style::StyleTable;
 
@@ -72,7 +73,7 @@ impl Row {
 #[derive(Default)]
 struct Side {
     /// 首码点之后的其余码点。
-    graphemes: FxHashMap<u32, String>,
+    graphemes: FxHashMap<u32, Extra>,
     /// 超链接 id（终端级的 `Links` 表里的 id）。
     links: FxHashMap<u32, u32>,
 }
@@ -96,7 +97,7 @@ impl Side {
     fn bytes(&self) -> usize {
         self.graphemes
             .values()
-            .map(|s| 32 + s.capacity())
+            .map(|e| 32 + e.heap_bytes())
             .sum::<usize>()
             + self.links.len() * 16
     }
@@ -238,7 +239,7 @@ impl Page {
         self.side
             .graphemes
             .get(&(row.off + col as u32))
-            .map(String::as_str)
+            .map(Extra::as_str)
     }
 
     /// 这一格的超链接 id。
@@ -303,7 +304,7 @@ impl Page {
                 {
                     self.side
                         .graphemes
-                        .insert(off + col as u32, extra.to_string());
+                        .insert(off + col as u32, Extra::from_str(extra));
                     self.rows[i].flags.insert(RowFlags::GRAPHEME);
                 }
                 if cell.has_link()
@@ -576,13 +577,12 @@ impl RowMut<'_> {
             .graphemes
             .entry(self.off + col as u32)
             .or_default();
-        if extra.chars().count() + 1 >= MAX_GRAPHEME_CODEPOINTS {
+        if !extra.push(c) {
             if extra.is_empty() {
                 self.side.graphemes.remove(&(self.off + col as u32));
             }
             return false;
         }
-        extra.push(c);
         self.cells[col].mark_grapheme();
         self.row.flags.insert(RowFlags::GRAPHEME);
         true
@@ -601,7 +601,7 @@ impl RowMut<'_> {
         self.side
             .graphemes
             .get(&(self.off + col as u32))
-            .map(String::as_str)
+            .map(Extra::as_str)
     }
 }
 
@@ -657,6 +657,47 @@ mod tests {
         assert_eq!(r.cells[3].codepoint(), Some('e'));
         r.shift_left(0, 6, 3, Cell::BLANK);
         assert_eq!(r.grapheme_extra(0), Some("\u{301}"));
+        p.check();
+    }
+
+    #[test]
+    fn inline_and_heap_graphemes_survive_moves() {
+        // 家庭簇首码点之后 21 字节（内联），英格兰旗之后 24 字节（在堆上）。
+        let family = "\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}";
+        let flag = "\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        let mut p = Page::new(8, 1, 1);
+        let i = p.push_blank_row();
+        let mut r = p.row_mut(i);
+        // 宽度和这里测的无关，都按单宽写，省掉 spacer。
+        r.set(1, Cell::new('\u{1f468}', Wide::Narrow, 0));
+        r.set(3, Cell::new('\u{1f3f4}', Wide::Narrow, 0));
+        for (col, s) in [(1, family), (3, flag)] {
+            assert!(s.chars().all(|c| r.append_grapheme(col, c)));
+        }
+        assert_eq!(p.side.bytes(), 32 + 32 + flag.len());
+        let mut r = p.row_mut(i);
+        r.shift_right(0, 8, 2, Cell::BLANK);
+        assert_eq!(
+            (r.grapheme_extra(3), r.grapheme_extra(5)),
+            (Some(family), Some(flag))
+        );
+        r.shift_left(0, 8, 3, Cell::BLANK);
+        assert_eq!(
+            (r.grapheme_extra(0), r.grapheme_extra(2)),
+            (Some(family), Some(flag))
+        );
+        p.check();
+        let row = p.rows[i];
+        let mut q = Page::new(8, 1, 2);
+        q.copy_row_from(&p, &row);
+        assert_eq!(q.grapheme_extra(&q.rows[0], 0), Some(family));
+        assert_eq!(q.grapheme_extra(&q.rows[0], 2), Some(flag));
+        q.check();
+        // 覆盖掉格子，表项跟着删掉。
+        let mut r = p.row_mut(i);
+        r.set(0, Cell::new('a', Wide::Narrow, 0));
+        r.set(2, Cell::new('b', Wide::Narrow, 0));
+        assert_eq!(p.side.bytes(), 0);
         p.check();
     }
 
