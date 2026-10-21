@@ -1,0 +1,5144 @@
+//! 应用逻辑：tab 和 pane、命令、配置、渲染调度（`docs/design/macos-shell.md` §3）。和窗口系统
+//! 无关：前端（winit 的在 `app.rs`，以后 Swift 外壳经 kelp-ffi）把输入和窗口的情况推进来，
+//! Session 把要窗口做的事排成效果（[`Effect`]），由前端在调用返回后派发。
+//!
+//! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 appcore 的 [`MainQueue`] 把唤醒和内核事件送回来。
+//! 第 7.4 步整个搬进 kelp-appcore。
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::ExitStatus;
+use std::rc::Rc;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+use kelp_appcore::dialog::{self, Sheets};
+use kelp_appcore::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
+use kelp_appcore::host::{CursorShape, Effect, EffectQueue, Host};
+use kelp_appcore::input::{HeldKeys, KeyInput, closes_exited_tab};
+use kelp_appcore::main_queue::{MainQueue, MainSender, Waker};
+use kelp_appcore::window::{TitlebarMetrics, WindowId};
+use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, KeyState, TermEvent, ViewportScroll};
+use kelp_term::io::PtyListener;
+use log::{debug, error, info, warn};
+
+use kelp_core::{Appearance, ViewPoint};
+use kelp_render::theme::{Theme, UiColors};
+use kelp_render::ui::{Rect, UiList};
+use kelp_render::{
+    FontConfig, FrameOutcome, GpuContext, Preedit, RenderConfig, Renderer, SkipReason,
+};
+
+#[cfg(unix)]
+use crate::bin_dir;
+use crate::chrome::{self, Chrome, ChromeInput, TabPlacement};
+use crate::commands::{self, Action, CommandState, Dispatch, Platform};
+use crate::config::{self, Config, ThemeSpec, WindowConfig};
+use crate::context_menu::{self, Facts, Item};
+use crate::frame::{Wake, window_wake};
+use crate::ipc::{self, IpcSink, Tokens};
+use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
+use crate::probe;
+use crate::reload;
+use crate::setup::{CoreFactory, render_config, term_config};
+use crate::shell_integration;
+use crate::status;
+use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
+use crate::tabdrag::{Release, TabDrag};
+use crate::tabs::{TabId, TabList};
+use crate::themes;
+use crate::view_text::ViewText;
+
+#[derive(Debug)]
+pub enum UserEvent {
+    /// 某个 tab 的内核有新内容，PTY 线程已经用 [`WakeupGate`] 合并过（§1.3）。
+    Wakeup(TabId),
+    /// 一批内核事件（不含 Damage），PTY 线程放锁后发出。
+    CoreEvents(TabId, Vec<TermEvent>),
+    ChildExit(TabId, Option<ExitStatus>),
+    /// 原生菜单项被选中，编号是命令表下标。
+    /// 第二个字段表示是不是按住快捷键产生的自动重复。
+    Command(kelp_platform::CommandId, bool),
+    /// 渲染器的字形 worker 光栅化完了，再画一帧。
+    RenderWake,
+    /// 校验过 token 的 hook 原始事件（IPC 线程发来）。
+    AgentEvent(kelp_ipc::AgentEvent),
+    /// 校验过 token 的状态上报。
+    AgentReport(kelp_ipc::AgentReport),
+    /// 进程探测线程的结果。
+    AgentProbe(probe::ProbeResult),
+    /// `session.list`：主线程把会话列表发回给 IPC 线程。`bool` 是要不要给标题和工作目录
+    /// （[`IpcSink::session_list`] 的 `reveal`）。
+    SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>, bool),
+    /// 配置文件或者主题文件变了（notify 的线程发来，还没去抖）。
+    ConfigChanged,
+    /// Settings… 交给文本编辑器之后，`open` 在后台失败了，内容是给用户看的原因。
+    SettingsFailed(String),
+    /// 确认 sheet 收起了（[`Sheets::resolve`]）。被程序收起的回答是取消。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    DialogResult {
+        id: u64,
+        answer: Answer,
+    },
+    /// 提示 sheet 收起了（[`Sheets::ended`]）。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    SheetEnded(u64),
+    /// 右键菜单的项被选中（编号见 `context_menu`），作用在弹菜单时记下的
+    /// [`ContextTarget`] 上。
+    ContextCommand(kelp_platform::CommandId),
+    /// 系统要退出（Dock 的 Quit、关机、注销），等 app 答复（kelp-shell.md §7）。
+    TerminateRequested,
+    /// 缺字体的说明在后台算好了（[`Session::report_problems`]）。代号不是最新的就丢掉。
+    ConfigProblems(u64, ProblemReport),
+    /// 设置窗口（SwiftUI）发回的事件，JSON。
+    SettingsEvent(String),
+}
+
+/// 粘贴确认回来时要不要发出去：用户选了粘贴，而且它的 tab 还是活动 tab（确认之前切走或者
+/// 关掉了 tab 就作废，不会粘到别的 tab 里）。
+fn paste_applies(tab: TabId, answer: &Answer, active: Option<TabId>) -> bool {
+    *answer == Answer::Confirm && active == Some(tab)
+}
+
+/// 没有输入框的确认框。
+fn confirm_spec(title: &str, body: String, confirm_label: &str) -> DialogSpec {
+    DialogSpec {
+        title: title.to_owned(),
+        body,
+        confirm_label: confirm_label.to_owned(),
+        cancel_label: "Cancel".to_owned(),
+        text: None,
+    }
+}
+
+/// 有风险的粘贴要问的话（标题、正文）。
+fn paste_prompt(risk: kelp_core::PasteRisk) -> (&'static str, &'static str) {
+    match risk {
+        kelp_core::PasteRisk::MultipleLines => (
+            "Paste multiple lines?",
+            "The shell may run each line as a command.",
+        ),
+        kelp_core::PasteRisk::ControlCharacters => (
+            "Paste text with control characters?",
+            "The text contains characters a program could treat as commands or that change how it looks.",
+        ),
+    }
+}
+
+/// IPC 线程 → 主线程。
+struct ProxySink(MainSender<UserEvent>);
+
+impl ProxySink {
+    fn send(&self, event: UserEvent) -> bool {
+        self.0.send(event)
+    }
+}
+
+impl IpcSink for ProxySink {
+    fn agent_event(&self, event: kelp_ipc::AgentEvent) {
+        self.send(UserEvent::AgentEvent(event));
+    }
+
+    fn agent_report(&self, report: kelp_ipc::AgentReport) {
+        self.send(UserEvent::AgentReport(report));
+    }
+
+    fn session_list(&self, reveal: bool) -> Option<Vec<kelp_ipc::SessionInfo>> {
+        let (tx, rx) = mpsc::channel();
+        if !self.send(UserEvent::SessionList(tx, reveal)) {
+            return None;
+        }
+        rx.recv_timeout(Duration::from_secs(1)).ok()
+    }
+}
+
+/// PTY 线程 → 主线程。
+struct ProxyListener {
+    tab: TabId,
+    main_tx: MainSender<UserEvent>,
+    gate: WakeupGate,
+}
+
+impl PtyListener for ProxyListener {
+    fn wakeup(&self) {
+        if self.gate.arm() {
+            self.main_tx.send(UserEvent::Wakeup(self.tab));
+        }
+    }
+
+    fn events(&self, events: Vec<TermEvent>) {
+        self.main_tx.send(UserEvent::CoreEvents(self.tab, events));
+    }
+
+    fn child_exit(&self, status: Option<ExitStatus>) {
+        self.main_tx.send(UserEvent::ChildExit(self.tab, status));
+    }
+}
+
+struct WindowState {
+    id: WindowId,
+    renderer: Renderer,
+    /// 渲染器按窗口尺寸和字体度量算出的网格，所有 pane 共用。
+    grid: GridState,
+    /// 窗口里各区域的位置（tab 栏、网格、拖动区），窗口尺寸、全屏、scale 变化时重算。
+    chrome: Chrome,
+    /// 算出 `chrome` 的输入，和上次 `Resized`（或 scale 变化）的时间：全屏时据此忽略菜单栏
+    /// 滑出造成的标题栏变化（`chrome::settled_input`）。
+    chrome_input: ChromeInput,
+    resized_at: Instant,
+    /// 渲染器正在用的 scale factor。物理像素和逻辑 pt 的换算都用它，不用
+    /// `window.scale_factor()`：`set_scale_factor` 失败时渲染器还停在旧值，两边要一致。
+    scale: f64,
+    focused: bool,
+    occluded: bool,
+    /// 失败帧的重试节奏。
+    retry: FrameRetry,
+    /// 上次交给 `set_ime_cursor_area` 的矩形，只在变化时再调（§3.2）。
+    ime_area: Option<Rect>,
+    /// tab 栏的绘制命令，和上次据以构建它的模型、布局。模型没变就不重建。
+    tab_ui: UiList,
+    tab_bar: Option<TabBarKey>,
+    /// 指针在 tab 栏上的位置（悬停的 tab、关闭按钮或加号）。
+    tab_hover: Option<Hit>,
+    /// tab 太多放不下时整排平移出去的长度（逻辑 pt），滚轮改它。活动 tab 或 tab 数变了
+    /// 之后（`tab_revealed` 对不上）先平移到露出活动 tab，见 [`tab_scroll`]。
+    tab_scroll: f32,
+    tab_revealed: Option<(usize, usize, Chrome)>,
+    /// 设给窗口的最小尺寸（逻辑 pt），只在变了时才调 winit。
+    min_size: (f32, f32),
+    /// 当前设在 view 上的原生 tooltip（见 `update_tooltip`），只在变化时才调 AppKit。
+    tooltip: Option<&'static str>,
+    /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
+    status_ui: UiList,
+    status: Option<(Option<String>, Rect, UiColors)>,
+    /// 浮层滚动条的绘制命令（每帧按状态重建，命令只有一两条）。
+    scroll_ui: UiList,
+    /// GPU 设备丢了：提示过一次，之后不再画帧。
+    gpu: crate::gpu_loss::GpuLoss,
+    /// 前端推送的标题栏几何（[`Session::set_titlebar`]）。
+    titlebar: TitlebarMetrics,
+    /// 收到过标题栏几何、按它排过版。窗口显示之后前端才推第一次（显示前读到的可能是旧的），
+    /// 那时才定下第一个网格。
+    laid_out: bool,
+    /// 窗口上的 sheet 排队（appcore `dialog`）。
+    #[cfg(target_os = "macos")]
+    sheets: Sheets,
+}
+
+/// [`Sheets`] 交出来的事排进效果队列，由前端派发。
+#[cfg(target_os = "macos")]
+fn push_sheet(queue: &mut EffectQueue, effects: Vec<dialog::Effect>) {
+    for effect in effects {
+        queue.push(Effect::Sheet(effect));
+    }
+}
+
+pub struct Session {
+    /// 后台线程和原生回调回到主线程的队列，`main_tx` 是它的投递端。
+    main_queue: MainQueue<UserEvent>,
+    main_tx: MainSender<UserEvent>,
+    /// `user_event` 取消息用的缓冲区，和队列交换着用，稳态下不分配。
+    main_batch: Vec<UserEvent>,
+    /// 发给前端的效果，前端在每次调用返回后派发（[`Session::effects`]）。
+    effects: EffectQueue,
+    /// 要画一帧（[`Session::redraw`]）。不排进队列：一轮里可能请求很多次，派发时合成一次
+    /// [`Effect::RequestFrame`]。
+    frame_wanted: Cell<bool>,
+    /// 同步调用（剪贴板读写）。winit 前端是 `app::WinitHost`，测试换成假的。
+    host: Box<dyn Host>,
+    /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
+    config: Config,
+    /// 读配置时发现的问题，窗口出来后告诉用户一次。
+    config_problems: Vec<String>,
+    /// 配置问题的提示：报过什么、哪一次报告是最新的（[`ProblemNotices`]）。
+    notices: ProblemNotices,
+    /// 上次选主题时的问题。报告在结束时才接上它（[`ProblemNotices::finish`]），系统换明暗时
+    /// 只换掉这一部分。
+    theme_problems: Vec<String>,
+    /// 已经提示过缺 Nerd Font。只在用户换了字体族或回退列表之后才会再提示（改字号不算）。
+    nerd_font_noted: bool,
+    /// 监视配置和主题文件；起不来时为 None，只能用菜单的 Reload configuration。
+    config_watch: Option<(reload::Targets, reload::Watcher)>,
+    /// 文件变化的去抖，到点后在 about_to_wait 里重读。
+    reload_debounce: reload::Debounce,
+    core_factory: Option<CoreFactory>,
+    window: Option<WindowState>,
+    tabs: TabList,
+    panes: HashMap<TabId, Pane>,
+    /// 按着的修饰键（前端推送，[`Session::set_modifiers`]），鼠标和滚轮用。
+    mods: kelp_core::Modifiers,
+    /// 系统的明暗（前端推送，[`Session::set_system_appearance`]），主题跟随系统时用。
+    system_appearance: Appearance,
+    /// app 在前台（前端推送，[`Session::set_app_active`]），Dock 图标跳不跳看它。
+    app_active: bool,
+    /// 按下已经交给内核、还没松开的键，以及收到按下的 tab。
+    held_keys: HeldKeys,
+    /// 鼠标指针在窗口里的物理像素位置，离开窗口时为 None。
+    pointer: Option<(f64, f64)>,
+    /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
+    pressed_close: Option<TabId>,
+    /// tab 上的双击（重命名）。
+    tab_presses: TabPresses,
+    /// 最近一次弹出的右键菜单是在哪里点的。菜单关掉之后才发出选中的项，那时用它。
+    context_target: Option<ContextTarget>,
+    /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
+    /// 确认那个位置上还是同一个 tab（期间可能有 tab 退出关掉了）。
+    tab_drag: Option<(TabDrag, TabId)>,
+    clipboard_policy: ClipboardPolicy,
+    /// 后台的 agent 进程探测；起不来时为 None，只靠 hook 和 OSC 7501。
+    prober: Option<probe::Prober>,
+    /// 触控板像素级滚动攒下的不满一行的余数。
+    pixel_scroll: crate::mouse::PixelScroll,
+    /// 网格上的鼠标手势：连击计数、正在拖的选区或正在上报给程序的按键。
+    mouse: crate::mouse::Pointer,
+    /// 网格上左键的连击计数，交给 `mouse`。
+    clicks: crate::mouse_input::Clicks,
+    /// 拖选区到网格外时，下一次自动滚动的时间。
+    autoscroll_at: Option<Instant>,
+    /// 浮层滚动条的显示状态（悬停、拖动、滚动后显示到什么时候）。
+    scrollbar: crate::scrollbar::Scrollbar,
+    /// 光标闪烁（跟着程序的 blinking；失焦、10 s 没有输入输出时常亮）。
+    blink: crate::blink::Blink,
+    /// 为光标和文字闪烁定的下一次醒来（两者较早的那个），到点重画。
+    blink_wake_at: Option<Instant>,
+    /// 上一帧画出来的活动 pane 里有没有闪烁的字（SGR 5）：有才为文字闪烁定时醒来。
+    text_blinking: bool,
+    /// 上一帧画的是哪个 tab、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
+    scroll_seen: Option<(TabId, usize)>,
+    /// 为 agent 定的下一次醒来（融合窗口结束、补探测）。到点后在 about_to_wait 里处理。
+    agent_wake_at: Option<Instant>,
+    /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
+    ipc: Option<kelp_ipc::ServerHandle>,
+    /// 窗口视图的 Services 和无障碍读的文字（活动 pane），见 view_text。
+    view_text: Rc<ViewText>,
+    /// 放命令行工具软链接的目录（`KELP_BIN_DIR`）；找不到工具或建不了时为 None。
+    #[cfg(unix)]
+    bin_dir: Option<bin_dir::BinDir>,
+    tokens: Tokens,
+    /// 运行时的字号（pt），Cmd+=/- 调的是它；Reset font size 回到 `config.font.size`。
+    font_size: f32,
+    /// Dock 图标：哪些 tab 跳过了，以及现在显示的角标（变了才设）。
+    #[cfg(target_os = "macos")]
+    attention: crate::attention::Attention,
+    #[cfg(target_os = "macos")]
+    dock_badge: Option<String>,
+}
+
+impl CommandState for Session {
+    fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    fn has_selection(&self) -> bool {
+        self.active_pane()
+            .is_some_and(|p| p.core().lock().has_selection())
+    }
+}
+
+impl Session {
+    /// `core_factory` 为 `None` 时只开窗口和 tab，不启动 shell（还没有可用的内核后端）。
+    pub fn new(
+        waker: Arc<dyn Waker>,
+        host: Box<dyn Host>,
+        core_factory: Option<CoreFactory>,
+        loaded: config::Loaded,
+    ) -> Self {
+        let main_queue = MainQueue::new(waker);
+        Self {
+            main_tx: main_queue.sender(),
+            main_queue,
+            main_batch: Vec::new(),
+            effects: EffectQueue::default(),
+            frame_wanted: Cell::new(false),
+            host,
+            core_factory,
+            font_size: loaded.config.font.size,
+            blink: crate::blink::Blink::new(loaded.config.cursor.blink, Instant::now()),
+            config: loaded.config,
+            notices: ProblemNotices::new(config::problem_keys(&loaded.problems)),
+            config_problems: loaded.problems,
+            theme_problems: Vec::new(),
+            nerd_font_noted: false,
+            config_watch: None,
+            reload_debounce: reload::Debounce::default(),
+            window: None,
+            tabs: TabList::default(),
+            panes: HashMap::new(),
+            mods: kelp_core::Modifiers::empty(),
+            system_appearance: Appearance::Dark,
+            app_active: true,
+            held_keys: HeldKeys::default(),
+            pointer: None,
+            pressed_close: None,
+            tab_presses: TabPresses::default(),
+            context_target: None,
+            tab_drag: None,
+            clipboard_policy: ClipboardPolicy::default(),
+            ipc: None,
+            view_text: Rc::default(),
+            #[cfg(unix)]
+            bin_dir: None,
+            prober: None,
+            agent_wake_at: None,
+            pixel_scroll: Default::default(),
+            mouse: Default::default(),
+            clicks: Default::default(),
+            autoscroll_at: None,
+            scrollbar: Default::default(),
+            blink_wake_at: None,
+            text_blinking: false,
+            scroll_seen: None,
+            tokens: Tokens::default(),
+            #[cfg(target_os = "macos")]
+            attention: Default::default(),
+            #[cfg(target_os = "macos")]
+            dock_badge: None,
+        }
+    }
+
+    /// 渲染器报告了新网格（窗口尺寸或 scale factor 变了）。
+    fn grid_changed(&mut self, grid: GridSize) {
+        if let Some(w) = &mut self.window {
+            w.grid.update(grid);
+        }
+        self.redraw();
+    }
+
+    /// 把待处理的网格应用到所有 pane：先在锁内 reflow 内核，再通知子进程（§4.2）。
+    /// 后台 tab 也立即 resize，否则切过去时会先看到按旧尺寸画的一帧。返回是否 resize 了。
+    fn apply_pending_grid(&mut self) -> bool {
+        let Some(grid) = self.window.as_mut().and_then(|w| w.grid.take_pending()) else {
+            return false;
+        };
+        debug!("grid resized to {}x{}", grid.cols, grid.rows);
+        for pane in self.panes.values_mut() {
+            pane.resize(grid);
+        }
+        true
+    }
+
+    fn open_tab(&mut self) {
+        self.open_tab_in(None, None);
+    }
+
+    /// 打开新 tab：`after` 给了就插在它右边（Duplicate tab、tab 右键的 New tab），否则插在
+    /// 活动 tab 右边。`cwd` 是新 shell 的工作目录；没给就按 [`new_tab_cwd`] 从 `after`（没有
+    /// 就是活动 tab）取，第一个 tab 用主目录。总是显式给 shell 一个目录：从 Finder 启动时
+    /// Kelp 自己的工作目录是 /，不能继承。
+    fn open_tab_in(&mut self, after: Option<TabId>, cwd: Option<std::path::PathBuf>) {
+        let previous = self.tabs.active();
+        let (id, source) = place_new_tab(&mut self.tabs, after);
+        let cwd = cwd.or_else(|| {
+            let source = source.and_then(|id| self.panes.get(&id));
+            new_tab_cwd(
+                source.and_then(Pane::working_dir),
+                std::env::var_os("HOME").map(std::path::PathBuf::from),
+            )
+        });
+        let grid = self
+            .window
+            .as_ref()
+            .map(|w| w.grid.current())
+            .expect("window before tabs");
+        if let Some(factory) = &self.core_factory {
+            // 终端的颜色和渲染器当前的主题一致。
+            let palette = self
+                .window
+                .as_ref()
+                .map(|w| w.renderer.theme().palette())
+                .unwrap_or_else(|| Theme::dark().palette());
+            let core = factory(&term_config(grid, self.clipboard_policy, palette));
+            let gate = WakeupGate::default();
+            let listener = ProxyListener {
+                tab: id,
+                main_tx: self.main_tx.clone(),
+                gate: gate.clone(),
+            };
+            // hook 继承 KELP_SOCKET，就知道该连哪个实例（设计草案 §2.2、§6.1）。
+            let mut env: Vec<_> = self
+                .ipc
+                .as_ref()
+                .map(|h| ("KELP_SOCKET".to_owned(), h.path().display().to_string()))
+                .into_iter()
+                .collect();
+            // 命令行工具所在的目录，zsh 集成把它加进 PATH（app 不改 PATH，见 bin_dir）。
+            #[cfg(unix)]
+            env.extend(bin_dir::env_for(self.bin_dir.as_ref()));
+            // zsh 的 shell integration（docs/design/shell-integration.md）。
+            #[cfg(unix)]
+            env.extend(shell_integration::env(
+                self.config.shell.integration,
+                &kelp_term::pty::default_shell(),
+                shell_integration::zsh_dir(),
+                std::env::var_os("ZDOTDIR").as_deref(),
+            ));
+            let options = SpawnOptions {
+                env,
+                cwd,
+                ..Default::default()
+            };
+            match Pane::spawn(core, grid, options, gate, listener) {
+                Ok(pane) => {
+                    info!("pane {} started, pid {}", pane.pane_id, pane.child_pid());
+                    self.tokens.insert(&pane.pane_id, pane.token());
+                    self.panes.insert(id, pane);
+                }
+                Err(err) => {
+                    warn!("failed to start shell: {err}");
+                    self.tabs.close(id);
+                    if self.tabs.is_empty() {
+                        self.effects.push(Effect::Quit);
+                    }
+                    return;
+                }
+            }
+        }
+        info!("opened {id:?}, {} tabs", self.tabs.len());
+        self.tab_switched(previous);
+    }
+
+    /// ⌘K：活动 pane 清到开头（[`Pane::clear_to_start`]）。没有活动 pane 时是 None。
+    fn clear_to_start(&mut self) -> Option<kelp_core::ClearOutcome> {
+        let pane = self.active_pane()?;
+        let outcome = pane.clear_to_start();
+        if outcome != kelp_core::ClearOutcome::Ignored {
+            // 清屏发生在主线程，PTY 线程不会因此唤醒，自己请求重画。
+            self.redraw();
+        }
+        Some(outcome)
+    }
+
+    /// Rename tab：`name` 为 None 或空就恢复程序设的标题。不切换 tab。
+    fn rename_tab(&mut self, id: TabId, name: Option<&str>) {
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.set_custom_title(name);
+        }
+        self.update_title();
+        self.redraw();
+    }
+
+    /// Close other tabs / Close tabs to the right（below）：要关的 tab 里有任务在跑时合成
+    /// 一次确认（不逐个问），确认了再逐个关。`ids` 来自 TabList::others / after。
+    fn close_tabs(&mut self, ids: Vec<TabId>, kind: crate::closing::CloseMany) {
+        let busy = ids
+            .iter()
+            .filter(|id| self.panes.get(id).is_some_and(Pane::is_running))
+            .count();
+        match crate::closing::close_many_prompt(kind, busy) {
+            Some((title, body)) => self.ask(
+                Pending::CloseTabs { ids, kind },
+                confirm_spec(title, body, "Close"),
+            ),
+            None => self.close_existing(ids),
+        }
+    }
+
+    /// 逐个关，已经不在的跳过（确认期间可能自己退出关掉了）。
+    fn close_existing(&mut self, ids: Vec<TabId>) {
+        for id in ids {
+            if self.tabs.iter().any(|t| t == id) {
+                self.close_tab(id);
+            }
+        }
+    }
+
+    fn close_tab(&mut self, id: TabId) {
+        // Cmd+W 关掉正在组字的 tab：之后走的是 tab_switched(None)，那里不会再取消它。
+        self.cancel_composition(id);
+        let previous = self.tabs.active();
+        // 拖动中关掉活动 tab：手势属于它，结束掉，后续的移动和松开不能落到下一个 pane 上。
+        if previous == Some(id) {
+            self.end_mouse_gesture(None);
+        }
+        // 针对这个 tab 的确认（关它、往里粘贴、给它改名）没有意义了。
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &mut self.window {
+            let (dropped, effects) = w.sheets.tab_closed(id);
+            push_sheet(&mut self.effects, effects);
+            if let Some(pending) = dropped {
+                debug!("dropped {pending:?} with its tab");
+            }
+        }
+        self.tabs.close(id);
+        // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
+        if let Some(pane) = self.panes.remove(&id) {
+            self.tokens.remove(&pane.pane_id);
+        }
+        info!("closed {id:?}, {} tabs", self.tabs.len());
+        // 关掉最后一个 tab 就关窗口；v1 只有一个窗口，所以直接退出。
+        if self.tabs.is_empty() {
+            self.effects.push(Effect::Quit);
+        } else if previous != Some(id) {
+            self.redraw();
+        } else {
+            self.tab_switched(None);
+        }
+    }
+
+    /// 切换 tab 之后：给新旧 pane 发焦点上报，更新标题，重画。
+    fn tab_switched(&mut self, previous: Option<TabId>) {
+        let current = self.tabs.active();
+        if previous != current {
+            // 换到别的 tab：光标从亮开始。
+            self.blink.activity(Instant::now());
+            // 正在组字时切走：组字属于原来那个 tab，取消它。
+            if let Some(id) = previous {
+                self.cancel_composition(id);
+            }
+            // 拖动中切走：手势也属于原来那个 tab。等确认的粘贴同理，作废。
+            self.end_mouse_gesture(previous);
+            #[cfg(target_os = "macos")]
+            if let Some(w) = &mut self.window {
+                let (_, effects) = w.sheets.withdraw(|p| matches!(p, Pending::Paste { .. }));
+                push_sheet(&mut self.effects, effects);
+            }
+            let focused = self.window.as_ref().is_some_and(|w| w.focused);
+            if let Some(pane) = previous.and_then(|id| self.panes.get(&id)) {
+                pane.focus(false);
+            }
+            if let Some(pane) = self.active_pane() {
+                pane.focus(focused);
+            }
+        }
+        self.mark_active_seen();
+        self.update_title();
+        self.redraw();
+    }
+
+    /// 用户看到了活动 tab（切过去、或者窗口重新拿到焦点）：它的 done 不再算未读。
+    fn mark_active_seen(&mut self) {
+        let focused = self.window.as_ref().is_some_and(|w| w.focused);
+        if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id))
+            && focused
+        {
+            pane.mark_seen(Instant::now());
+        }
+    }
+
+    fn tab_of_pane(&self, pane_id: &str) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|id| self.panes.get(id).is_some_and(|p| p.pane_id == pane_id))
+    }
+
+    /// agent 状态变了之后：用户正看着这个 tab 时，done 直接算已读；然后重画 tab 栏。
+    fn agent_changed(&mut self, tab: TabId) {
+        if self.tabs.active() == Some(tab) {
+            self.mark_active_seen();
+        }
+        self.redraw();
+    }
+
+    fn handle_agent_event(&mut self, event: kelp_ipc::AgentEvent) {
+        let Some(tab) = self.tab_of_pane(&event.auth.pane_id) else {
+            return;
+        };
+        let kind = kelp_agents::AgentKind::from_app(&event.agent);
+        let outcome = kelp_agents::hooks::interpret(&kind, &event.event, &event.payload);
+        let Some(pane) = self.panes.get_mut(&tab) else {
+            return;
+        };
+        let accepted = pane
+            .agent
+            .on_hook(kind, outcome, event.agent_pid, Instant::now());
+        debug!(
+            "agent.event {} {} from pane {}{}",
+            event.agent,
+            event.event,
+            pane.pane_id,
+            if accepted {
+                ""
+            } else {
+                " (ignored: nested agent)"
+            }
+        );
+        self.agent_changed(tab);
+    }
+
+    /// 有输出、或者前台可能换了：没有标题的 pane 按需重算后备标题（`Pane::title_activity`，
+    /// 限频），变了就更新窗口标题和 tab 栏。
+    fn title_activity(&mut self, tab: TabId) {
+        let changed = self
+            .panes
+            .get_mut(&tab)
+            .is_some_and(|pane| pane.title_activity(Instant::now()));
+        if changed {
+            self.title_changed(tab);
+        }
+    }
+
+    /// 显示的标题变了：活动 tab 的话窗口标题跟着变；tab 栏显示每个 tab 的标题，后台 tab 也要重画。
+    fn title_changed(&mut self, tab: TabId) {
+        if self.tabs.active() == Some(tab) {
+            self.update_title();
+        }
+        self.redraw();
+    }
+
+    /// 有输出、或者 shell 开始一条命令时，请求一次进程探测（每个 pane 每秒最多一次）。
+    fn maybe_probe(&mut self, tab: TabId) {
+        let Some(prober) = &self.prober else { return };
+        let Some(pane) = self.panes.get_mut(&tab) else {
+            return;
+        };
+        // 限频时 Pane 记下推迟的这一次，间隔一到由 about_to_wait 补上（见 `agent_timers`）。
+        if pane.want_probe(Instant::now())
+            && let Some(pgid) = pane.foreground_pgid()
+        {
+            prober.request(tab, pgid);
+        }
+    }
+
+    /// agent 的定时事情到点了：补上被推迟的探测；融合窗口结束让 tab 图标变了，重画
+    /// （tab 栏按状态缓存，状态变了才重建），用户正看着的那次 done 记为已读。
+    /// 除了渲染以外要按时醒来的事：agent 的定时（融合窗口、补探测）、拖选区的自动滚动和
+    /// 配置重载的去抖。
+    fn timers(&self) -> Option<Instant> {
+        [
+            self.agent_wake_at,
+            self.autoscroll_at,
+            self.reload_debounce.due(),
+            self.scrollbar.hide_at(),
+            self.blink_wake_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn agent_timers(&mut self, now: Instant) {
+        let due: Vec<TabId> = self
+            .panes
+            .iter()
+            .filter(|(_, p)| p.probe_pending && probe::due(p.last_probe, now))
+            .map(|(&tab, _)| tab)
+            .collect();
+        for tab in due {
+            self.maybe_probe(tab);
+        }
+        let retitled: Vec<TabId> = self
+            .panes
+            .iter_mut()
+            .filter_map(|(&tab, pane)| pane.title_timer(now).then_some(tab))
+            .collect();
+        for tab in retitled {
+            self.title_changed(tab);
+        }
+        self.mark_active_seen();
+        self.redraw();
+    }
+
+    fn handle_agent_report(&mut self, report: kelp_ipc::AgentReport) {
+        let Some(tab) = self.tabs.iter().find(|id| {
+            self.panes
+                .get(id)
+                .is_some_and(|p| p.pane_id == report.auth.pane_id)
+        }) else {
+            return;
+        };
+        let Some(state) =
+            ipc::report_state(&report.state, report.kind.as_deref(), report.msg.as_deref())
+        else {
+            debug!("ignored agent.report with unknown state {:?}", report.state);
+            return;
+        };
+        if let Some(pane) = self.panes.get_mut(&tab) {
+            debug!("agent.report {} from pane {}", report.state, pane.pane_id);
+            pane.agent
+                .on_report(state, report.agent_pid, Instant::now());
+        }
+        self.agent_changed(tab);
+    }
+
+    fn session_list(&self, reveal: bool) -> Vec<kelp_ipc::SessionInfo> {
+        let active = self.tabs.active();
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(tab_index, id)| {
+                let pane = self.panes.get(&id)?;
+                Some(pane.session_info(tab_index, active == Some(id), reveal))
+            })
+            .collect()
+    }
+
+    /// 按配置选主题（kelp-shell.md §8.4）。跟随系统时用前端推送的系统明暗
+    /// （[`Session::set_system_appearance`]），窗口外观交还给系统；固定一个主题时让窗口（红绿灯、
+    /// 原生控件）跟着主题的明暗走。
+    fn select_theme(&mut self) -> themes::Resolved {
+        let user_dir = config::default_path().and_then(|p| p.parent().map(|d| d.join("themes")));
+        let follow = matches!(self.config.theme, ThemeSpec::System { .. });
+        let resolved = themes::resolve(
+            &self.config.theme,
+            self.system_appearance,
+            &self.config.colors,
+            user_dir.as_deref(),
+            kelp_render::theme::builtin_themes(),
+        );
+        self.effects.push(Effect::SetAppearance(
+            (!follow).then(|| resolved.theme.appearance()),
+        ));
+        resolved
+    }
+
+    /// 换主题：渲染器先换，再让每个终端（包括后台 tab）换调色板并把应答送出去，最后作废
+    /// tab 栏和状态条的缓存。新旧主题相同时什么也不做，内核不会收到 `set_palette`，也就
+    /// 不会推送 997。
+    fn apply_theme(&mut self, theme: Theme) {
+        let Some(w) = &mut self.window else { return };
+        if *w.renderer.theme() == theme {
+            return;
+        }
+        let palette = theme.palette();
+        self.effects
+            .push(Effect::SetBackground(background_rgb(&theme)));
+        w.renderer.set_theme(theme);
+        w.tab_bar = None;
+        w.status = None;
+        for pane in self.panes.values() {
+            pane.set_palette(&palette);
+        }
+        self.redraw();
+    }
+
+    /// 系统在浅色和深色之间切换了。只有 `theme` 写成表（跟随系统）时才换主题。
+    fn follow_system_appearance(&mut self) {
+        if !matches!(self.config.theme, ThemeSpec::System { .. }) {
+            return;
+        }
+        if self.window.is_none() {
+            return;
+        }
+        let resolved = self.select_theme();
+        for problem in &resolved.problems {
+            warn!("theme: {}", crate::sanitize::clean(problem, 300));
+        }
+        // 比如只有深色那一边的主题文件找不到：切到深色时才会发现，这时提示一次。
+        if reload::should_report(&resolved.problems, &self.theme_problems, false) {
+            self.notice(
+                NoticeKind::Config,
+                SETTINGS_NOT_APPLIED,
+                &config_problem_detail(&resolved.problems, None),
+            );
+        }
+        // 配置本身的问题照旧，只换掉主题那部分，下次重载才能和它比。
+        let previous = std::mem::replace(&mut self.theme_problems, resolved.problems);
+        self.notices.replace_theme(&previous, &self.theme_problems);
+        self.apply_theme(resolved.theme);
+    }
+
+    /// 取消某个 tab 上正在进行的组字：清掉渲染端的预编辑，让系统输入法丢掉 marked text
+    /// （候选窗消失、不提交），再把 winit 的 IME 关一下再开，重置它自己的组字状态。
+    ///
+    /// 输入法丢弃组字时可能回调视图，产生的 Preedit/Commit 事件要排队，送到时活动 tab 已经
+    /// 换了。所以在 `set_ime_allowed(false)` 排在后面的那个 `Ime::Disabled` 到来之前，
+    /// 丢掉所有 Preedit/Commit，免得提交的字落进新 tab。
+    fn cancel_composition(&mut self, tab: TabId) {
+        let Some(pane) = self.panes.get_mut(&tab) else {
+            return;
+        };
+        if !pane.composing {
+            return;
+        }
+        pane.view.set_preedit(None);
+        pane.composing = false;
+        if self.window.is_some() {
+            self.effects.push(Effect::ImeCancel);
+        }
+    }
+
+    fn active_pane(&self) -> Option<&Pane> {
+        self.tabs.active().and_then(|id| self.panes.get(&id))
+    }
+
+    fn update_title(&mut self) {
+        if self.window.is_none() {
+            return;
+        }
+        let title = self
+            .active_pane()
+            .map_or("Kelp", |pane| pane.title.as_str())
+            .to_owned();
+        self.effects.push(Effect::SetTitle(title));
+    }
+
+    fn perform(&mut self, action: Action) {
+        debug!("command {}", commands::id(action));
+        let previous = self.tabs.active();
+        match action {
+            Action::NewTab => self.open_tab(),
+            Action::CloseTab => {
+                if let Some(id) = previous {
+                    self.close_tab_asking(id);
+                }
+            }
+            Action::SelectTab(idx) => {
+                self.tabs.select_index(idx);
+                self.tab_switched(previous);
+            }
+            Action::SelectLastTab => {
+                self.tabs.select_last();
+                self.tab_switched(previous);
+            }
+            Action::NextTab => {
+                self.tabs.cycle(1);
+                self.tab_switched(previous);
+            }
+            Action::PrevTab => {
+                self.tabs.cycle(-1);
+                self.tab_switched(previous);
+            }
+            Action::Quit => self.quit_asking(false),
+            Action::Copy => self.copy_selection(),
+            Action::Paste => {
+                // 菜单先于输入法拿到 Cmd+V。不先丢掉组字的话，粘贴的内容会插在组字前面
+                // （kelp-shell.md §10.3）。
+                if let Some(id) = previous {
+                    self.cancel_composition(id);
+                }
+                self.paste();
+            }
+            Action::SelectAll => {
+                if let Some(pane) = previous.and_then(|id| self.panes.get_mut(&id)) {
+                    pane.select_all();
+                    self.redraw();
+                }
+            }
+            // 菜单点击和 macOS 的 ⌘K 都走这里。alt screen 上内核返回 Ignored，什么也不做：
+            // Ghostty 这时把按键交还给程序，Kelp 在 macOS 上不交还，因为 Cmd 快捷键是菜单的
+            // key equivalent，按键已经被菜单吃掉，不经过 handle_key。其他平台的 Ctrl+Shift+K
+            // 走 handle_key，在那里交还。
+            Action::ClearToStart => {
+                self.clear_to_start();
+            }
+            Action::ScrollPageUp => self.scroll(ViewportScroll::Pages(1)),
+            Action::ScrollPageDown => self.scroll(ViewportScroll::Pages(-1)),
+            Action::ScrollToTop => self.scroll(ViewportScroll::Top),
+            Action::ScrollToBottom => self.scroll(ViewportScroll::Bottom),
+            Action::IncreaseFontSize => self.set_font_size(self.font_size + FONT_SIZE_STEP),
+            Action::DecreaseFontSize => self.set_font_size(self.font_size - FONT_SIZE_STEP),
+            Action::ResetFontSize => self.set_font_size(self.config.font.size),
+            Action::ReloadConfiguration => self.reload_config(true),
+            Action::OpenSettings => self.effects.push(Effect::OpenSettingsWindow),
+            Action::ToggleFullScreen => self.effects.push(Effect::ToggleFullscreen),
+        }
+    }
+
+    /// 设置窗口发回的事件。
+    fn settings_event(&mut self, json: &str) {
+        let event: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+        match event["action"].as_str() {
+            Some("open_settings_file") => self.open_settings_file(),
+            _ => warn!(
+                "unknown settings window event: {}",
+                crate::sanitize::clean(json, 200)
+            ),
+        }
+    }
+
+    /// "Open settings file"：用文本编辑器打开配置文件。文件不存在时先写一份全部注释掉的模板，之后的修改
+    /// 由热重载接手。打不开时弹提示，不只写日志：`open` 在后台失败时经
+    /// [`UserEvent::SettingsFailed`] 回到主线程再弹。
+    pub fn open_settings_file(&mut self) {
+        let Some(path) = config::default_path() else {
+            warn!("no config path: neither XDG_CONFIG_HOME nor HOME is set");
+            self.settings_failed("Neither XDG_CONFIG_HOME nor HOME is set.");
+            return;
+        };
+        match config::create_template(&path) {
+            Ok(created) => {
+                if created {
+                    info!("wrote a settings template to {}", path.display());
+                }
+                self.effects.push(Effect::OpenTextEditor(path));
+            }
+            Err(err) => {
+                warn!("could not open {}: {err}", path.display());
+                self.settings_failed(&format!("{}: {err}", path.display()));
+            }
+        }
+    }
+
+    /// 右键菜单的 "Move tabs to …"：写进配置文件，然后马上重载，不等文件监视。新位置由重载
+    /// 用上（`apply_config` 重新划分窗口，侧栏宽度照 `sidebar_width`）。
+    fn move_tabs(&mut self, placement: TabPlacement) {
+        use crate::tab_position::SaveError;
+        let Some(path) = config::default_path() else {
+            warn!("no config path: neither XDG_CONFIG_HOME nor HOME is set");
+            self.move_tabs_failed("Neither XDG_CONFIG_HOME nor HOME is set.");
+            return;
+        };
+        match crate::tab_position::save(&path, placement) {
+            Ok(()) => {
+                info!(
+                    "tab_position is now {}",
+                    config::tab_position_name(placement)
+                );
+                self.reload_config(false);
+            }
+            // 有语法错误时没写：照手动重载报一次配置的问题，用户知道要先修哪里。
+            Err(SaveError::Syntax) => self.reload_config(true),
+            Err(SaveError::Changed) => {
+                info!("{} changed while saving tab_position", path.display());
+                self.move_tabs_failed("config.toml changed while saving; try again.");
+            }
+            Err(SaveError::Other(reason)) => {
+                warn!("could not write {}: {reason}", path.display());
+                self.move_tabs_failed(&format!("{}: {reason}", path.display()));
+            }
+        }
+    }
+
+    fn move_tabs_failed(&mut self, detail: &str) {
+        self.notice(
+            NoticeKind::TabPositionFailed,
+            "Could not move the tabs",
+            detail,
+        );
+    }
+
+    pub fn settings_failed(&mut self, detail: &str) {
+        self.notice(
+            NoticeKind::SettingsFailed,
+            "Could not open the settings file",
+            detail,
+        );
+    }
+
+    /// 按当前配置（重新）开始监视配置文件和主题文件。要盯的路径没变时什么也不做。
+    fn watch_config(&mut self) {
+        let Some(path) = config::default_path() else {
+            return;
+        };
+        let theme_files: Vec<PathBuf> = match &self.config.theme {
+            ThemeSpec::Fixed(name) => vec![name.clone()],
+            ThemeSpec::System { light, dark } => vec![light.clone(), dark.clone()],
+        }
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .collect();
+        let themes_dir = path.parent().map(|dir| dir.join("themes"));
+        let targets = reload::Targets::new(&path, &theme_files, themes_dir.as_deref());
+        if self
+            .config_watch
+            .as_ref()
+            .is_some_and(|(t, _)| *t == targets)
+        {
+            return;
+        }
+        let main_tx = self.main_tx.clone();
+        let watcher = reload::watch(targets.clone(), move || {
+            main_tx.send(UserEvent::ConfigChanged);
+        });
+        self.config_watch = watcher.map(|w| (targets, w));
+    }
+
+    /// 重读配置，只重建变了的部分（kelp-shell.md §9.2）。文件整份不可用时保留旧配置。
+    /// `manual` 是菜单的 Reload configuration：有问题时总要提示一次，让用户知道重载做了。
+    fn reload_config(&mut self, manual: bool) {
+        let Some(path) = config::default_path() else {
+            return;
+        };
+        // 每条问题自己说了那一项怎么处理的（默认值还是旧值），只有整份没用上时才另加一句。
+        let (mut problems, font, closing) = match config::reload(&path, &self.config) {
+            // 多半是编辑器先截断再写，读在了中间：等写完的那个事件。
+            config::Reloaded::Empty if !manual => {
+                debug!("config file is empty; keeping the previous settings");
+                return;
+            }
+            config::Reloaded::Empty => (
+                vec![format!("{}: the file is empty", path.display())],
+                FontOutcome::default(),
+                Some(KEPT_PREVIOUS),
+            ),
+            config::Reloaded::Unusable(problems) => {
+                (problems, FontOutcome::default(), Some(KEPT_PREVIOUS))
+            }
+            config::Reloaded::Loaded(loaded) => {
+                let changes = reload::Changes::between(&self.config, &loaded.config);
+                self.config = loaded.config;
+                let font = self.apply_config(&changes);
+                (loaded.problems, font, None)
+            }
+        };
+        // 字体问题也算进来：字体换不上时配置会改回旧字体，之后每次保存都会再试一次、再报一次，
+        // 和上次一样就不弹。
+        problems.extend(font.problems);
+        let report = ProblemReport {
+            problems,
+            closing,
+            kind: ReportKind::Reload { manual },
+        };
+        self.report_problems(report, font.missing);
+        self.watch_config();
+    }
+
+    /// 告诉用户配置的问题，加上装不上的字体。有字体装不上时，猜写错的提示要列已安装的字体
+    /// （没加载过字体的进程里第一次要 0.8–2.7 s，见 [`installed_font_families`]），放到后台
+    /// 线程算，算完经 [`UserEvent::ConfigProblems`] 回到 [`Self::finish_problems`]。代号和取代的
+    /// 规则见 [`ProblemNotices`]。
+    fn report_problems(&mut self, report: ProblemReport, missing_fonts: Vec<String>) {
+        let begun = self.notices.begin(report.kind);
+        let generation = begun.generation;
+        let missing_fonts = begun.missing_fonts(missing_fonts, || {
+            self.window
+                .as_ref()
+                .map(|w| w.renderer.missing_fonts().to_vec())
+                .unwrap_or_default()
+        });
+        if missing_fonts.is_empty() {
+            self.finish_problems(generation, report);
+            return;
+        }
+        let main_tx = self.main_tx.clone();
+        let spawn = |job: FontJob| {
+            std::thread::Builder::new()
+                .name("kelp-font-hints".into())
+                .spawn(move || {
+                    let report = job();
+                    main_tx.send(UserEvent::ConfigProblems(generation, report));
+                })
+                .map(drop)
+        };
+        let family = self.config.font.family.clone();
+        if let Some(report) = with_font_problems(
+            report,
+            missing_fonts,
+            family,
+            installed_font_families,
+            spawn,
+        ) {
+            self.finish_problems(generation, report);
+        }
+    }
+
+    /// 报告齐了：接上现在的主题问题，该提示就提示（[`ProblemNotices::finish`]）。
+    fn finish_problems(&mut self, generation: u64, report: ProblemReport) {
+        let detail = self
+            .notices
+            .finish(generation, report, &self.theme_problems);
+        if let Some(detail) = detail {
+            self.notice(NoticeKind::Config, SETTINGS_NOT_APPLIED, &detail);
+        }
+    }
+
+    /// 把新配置里变了的部分用上。返回字体的问题；主题的问题记在 `theme_problems` 里。
+    fn apply_config(&mut self, changes: &reload::Changes) -> FontOutcome {
+        let mut font = FontOutcome::default();
+        // 配置里的字号没变时保留 Cmd+=/- 调过的字号。
+        if changes.font_size {
+            self.set_font_size(self.config.font.size);
+        }
+        if changes.font_face || changes.cell_height {
+            font = self.apply_font_face(changes.font_face);
+        }
+        if changes.text
+            && let Some(w) = &mut self.window
+        {
+            w.renderer
+                .set_minimum_contrast(self.config.text.minimum_contrast);
+            w.renderer
+                .set_bold_is_bright(self.config.text.bold_is_bright);
+            self.redraw();
+        }
+        // 光标闪烁的接线归 kelp-aa（光标逻辑在他那边），这里只记下变化。
+        if changes.cursor {
+            debug!("cursor.blink is now {}", self.config.cursor.blink);
+            // 关掉时马上常亮、不再定时；打开时从亮开始。
+            self.blink
+                .set_enabled(self.config.cursor.blink, Instant::now());
+            self.redraw();
+        }
+        // 主题每次都重新选：配置里的名字没变，主题文件的内容也可能变了。没变时 apply_theme
+        // 什么也不做。
+        if self.window.is_some() {
+            let resolved = self.select_theme();
+            self.theme_problems = resolved.problems;
+            self.apply_theme(resolved.theme);
+        }
+        // tab_position、sidebar_width 变了要重新划分窗口。
+        self.relayout_if_changed();
+        font
+    }
+
+    /// 换字体族、回退列表和行高（kelp-shell.md §9.2）。渲染器换不上时保持原样，这里报问题，
+    /// 并把配置里的这几项改回渲染器实际在用的，下次重载才会再试。`face_changed`：字体族或
+    /// 回退列表变了（不只是行高）。
+    fn apply_font_face(&mut self, face_changed: bool) -> FontOutcome {
+        let Some(w) = &mut self.window else {
+            return FontOutcome::default();
+        };
+        let font = FontConfig {
+            family: self.config.font.family.clone(),
+            fallback: self.config.font.fallback.clone(),
+            cell_height: self.config.font.cell_height,
+            size_pt: self.font_size,
+            ..w.renderer.font_config().clone()
+        };
+        if let Err(err) = w.renderer.set_font(font) {
+            let current = w.renderer.font_config();
+            self.config.font.family = current.family.clone();
+            self.config.font.fallback = current.fallback.clone();
+            self.config.font.cell_height = current.cell_height;
+            return FontOutcome {
+                problems: vec![format!("font: {err:#}; keeping the previous font")],
+                missing: Vec::new(),
+            };
+        }
+        let missing = w.renderer.missing_fonts().to_vec();
+        // 用户换了字体，可能就是为了装上 Nerd Font：新字体还缺的话再说一次。只改行高不算。
+        if face_changed {
+            self.nerd_font_noted = false;
+        }
+        self.fonts_changed();
+        FontOutcome {
+            problems: Vec::new(),
+            missing,
+        }
+    }
+
+    /// 渲染器换了字体之后：重建 UI 列表（它们按建的时候的字体度量排版，不重建的话下一帧
+    /// 还会按旧字体的尺寸画一次），作废缓存，按新的格子尺寸重算网格。
+    fn fonts_changed(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        w.tab_ui = UiList::new(w.renderer.text_measurer());
+        w.status_ui = UiList::new(w.renderer.text_measurer());
+        w.tab_bar = None;
+        w.status = None;
+        let grid = w.renderer.grid_size_for(w.chrome.grid);
+        self.grid_changed(grid);
+    }
+
+    /// 换字号，限制在配置允许的范围里。只记下要的字号，在 `about_to_wait` 里由
+    /// [`Self::apply_font_size`] 统一生效：按住 Cmd+= 自动重复时，一轮事件里的几次合成一次
+    /// 重建字体、reflow 和 SIGWINCH。
+    fn set_font_size(&mut self, size: f32) {
+        self.font_size = size.clamp(config::MIN_FONT_SIZE, config::MAX_FONT_SIZE);
+    }
+
+    /// 把 `font_size` 交给渲染器（和它正在用的不同时）。渲染器返回的是整窗的网格，不能直接
+    /// 用：网格只占 `chrome.grid` 那一块，要按它重算。失败时 `font_size` 退回渲染器的字号。
+    fn apply_font_size(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        let current = w.renderer.font_config().size_pt;
+        if self.font_size == current {
+            return;
+        }
+        if let Err(err) = w.renderer.set_font_size(self.font_size) {
+            warn!("failed to set font size {}: {err:#}", self.font_size);
+            self.font_size = current;
+            return;
+        }
+        self.fonts_changed();
+    }
+
+    /// Dock 图标的角标和"跳一下"（规则见 `attention.rs`）。
+    #[cfg(target_os = "macos")]
+    fn sync_attention(&mut self, now: Instant) {
+        use crate::attention::{TabView, badge_count, badge_label};
+        let focused = self.window.as_ref().is_some_and(|w| w.focused);
+        let active = self.tabs.active();
+        let views: Vec<TabView> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let pane = self.panes.get(&tab)?;
+                Some(TabView {
+                    tab,
+                    status: pane.tab_status(now),
+                    visible: focused && active == Some(tab),
+                    agent_done: pane
+                        .agent
+                        .status(now)
+                        .is_some_and(|s| s.state == kelp_agents::AgentState::Done),
+                })
+            })
+            .collect();
+        let label = badge_label(badge_count(&views));
+        if label != self.dock_badge {
+            self.effects.push(Effect::DockBadge(label.clone()));
+            self.dock_badge = label;
+        }
+        if self.attention.update(&views, self.app_active) {
+            self.effects.push(Effect::RequestAttention);
+        }
+    }
+
+    fn scroll(&self, scroll: ViewportScroll) {
+        if let Some(pane) = self.active_pane() {
+            pane.core().lock().scroll_viewport(scroll);
+            self.redraw();
+        }
+    }
+
+    /// 没有选区时什么都不做：macOS 上 Cmd+C 不发 ^C（§3.5）。写剪贴板是同步的
+    /// （[`Host::clipboard_write`]）：同一批里紧跟着的 ⌘V 要读到这次复制的内容。
+    fn copy_selection(&mut self) {
+        let Some(text) = self
+            .active_pane()
+            .and_then(|p| p.core().lock().selection_text())
+        else {
+            return;
+        };
+        self.host.clipboard_write(text);
+    }
+
+    /// 粘贴。程序没开 bracketed paste、内容又可能被当成命令执行时（见
+    /// `kelp_core::paste_risk`），先挂一个确认 sheet，用户选了 Paste 才发出去。
+    fn paste(&mut self) {
+        // 确认 sheet 挂着时菜单的 Paste 照样会来（sheet 是 key window，菜单不拦）：不接受，
+        // 免得有风险的粘贴换掉正在问的确认（换掉系统的退出就等于答复不退），或者没风险的
+        // 直接写进 sheet 后面的程序。改名输入框里的 ⌘V 走 text_editing_action，不经过这里。
+        #[cfg(target_os = "macos")]
+        if self.window.as_ref().is_some_and(|w| w.sheets.asking()) {
+            debug!("a confirm is open, ignoring paste");
+            return;
+        }
+        let Some(text) = self.host.clipboard_read() else {
+            return;
+        };
+        let Some(tab) = self.tabs.active() else {
+            return;
+        };
+        let Some(pane) = self.panes.get(&tab) else {
+            return;
+        };
+        let bracketed = pane.core().lock().modes().bracketed_paste;
+        match kelp_core::paste_risk(&text, bracketed) {
+            None => self.send_paste(tab, &text),
+            Some(risk) => {
+                let (title, body) = paste_prompt(risk);
+                // 同一个 tab 已经在问了：sheet 挡着窗口，不再叠一个（dialog 忽略相同的请求）。
+                self.ask(
+                    Pending::Paste { tab, text },
+                    confirm_spec(title, body.to_owned(), "Paste"),
+                );
+            }
+        }
+    }
+
+    fn send_paste(&mut self, tab: TabId, text: &str) {
+        if let Some(pane) = self.panes.get(&tab)
+            && pane.exited.is_none()
+        {
+            pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
+            pane.paste(text);
+            self.blink.activity(Instant::now());
+            self.redraw();
+        }
+    }
+
+    fn handle_core_events(&mut self, tab: TabId, events: Vec<TermEvent>) {
+        for event in events {
+            match event {
+                TermEvent::Title(title) => {
+                    if let Some(pane) = self.panes.get_mut(&tab) {
+                        pane.set_title(&title);
+                    }
+                    self.title_changed(tab);
+                }
+                TermEvent::ClipboardStore { kind, data } => self.store_clipboard(kind, data),
+                // 读取默认拒绝，不应答（§3.5）。
+                TermEvent::ClipboardLoad { kind } => {
+                    debug!("denied OSC 52 read of {kind:?} from {tab:?}");
+                }
+                TermEvent::ProgramStatus(change) => {
+                    if let Some(outcome) = kelp_agents::osc::interpret(&change)
+                        && let Some(pane) = self.panes.get_mut(&tab)
+                    {
+                        pane.agent.on_osc(outcome, Instant::now());
+                        self.agent_changed(tab);
+                    }
+                }
+                // shell 重新显示提示符：前台的 agent 结束了。
+                TermEvent::PromptStart => {
+                    if let Some(pane) = self.panes.get_mut(&tab) {
+                        pane.agent.on_prompt_start();
+                        pane.last_probe = None;
+                    }
+                    self.agent_changed(tab);
+                    self.title_activity(tab);
+                }
+                // 开始跑一条命令：可能就是 claude / codex，马上探测一次。
+                TermEvent::CommandStart => {
+                    if let Some(pane) = self.panes.get_mut(&tab) {
+                        pane.last_probe = None;
+                    }
+                    self.maybe_probe(tab);
+                    self.title_activity(tab);
+                }
+                other => debug!("{tab:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// OSC 52 写入：默认允许，超过上限丢弃（§3.5）。Linux 的 primary selection 以后再做。
+    fn store_clipboard(&mut self, kind: ClipboardKind, data: Vec<u8>) {
+        let policy = self.clipboard_policy;
+        if !policy.allow_write || data.len() > policy.max_bytes || kind != ClipboardKind::Clipboard
+        {
+            debug!("dropped OSC 52 write of {} bytes to {kind:?}", data.len());
+            return;
+        }
+        let text = String::from_utf8_lossy(&data).into_owned();
+        self.host.clipboard_write(text);
+    }
+
+    fn handle_key(&mut self, input: KeyInput) {
+        // 松开：只有按下交给过内核的键才把松开交给它，并且交给当时收到按下的 pane。
+        // 被快捷键或原生菜单吃掉的按下从没交给内核，它们的松开也就不会发出去（review #7）。
+        if input.event.state == KeyState::Release {
+            let Some((tab, pressed)) = self.held_keys.release(input.physical) else {
+                return;
+            };
+            if let Some(pane) = self.panes.get(&tab)
+                && pane.exited.is_none()
+            {
+                let mut release = input.event;
+                // 修饰键沿用按下时算好的：右 Option+a 按下时去掉了 ALT，松开时也不能再带上。
+                release.mods = pressed.mods;
+                pane.key(&release);
+            }
+            return;
+        }
+        // 拖着 tab 时按 Esc：取消拖动，tab 回到原位。这次按键不交给终端。
+        if input.event.logical == kelp_core::Key::Named(kelp_core::NamedKey::Escape)
+            && let Some((drag, _)) = &mut self.tab_drag
+            && drag.cancel()
+        {
+            self.redraw();
+            return;
+        }
+        // 修饰键用原样的，不用去掉右 Option 之后的。
+        let dispatch = commands::dispatch(
+            Platform::current(),
+            &input.event.logical,
+            input.mods,
+            input.event.state == KeyState::Repeat,
+            self,
+        );
+        match key_command(Platform::current(), dispatch, || self.clear_to_start()) {
+            KeyCommand::Perform(action) => return self.perform(action),
+            KeyCommand::Done => return,
+            KeyCommand::Encode => {}
+        }
+
+        let Some(id) = self.tabs.active() else { return };
+        let Some(pane) = self.panes.get(&id) else {
+            return;
+        };
+        // 子进程退出后，按一个普通键关闭这个 tab。
+        if pane.exited.is_some() {
+            if closes_exited_tab(&input) {
+                self.close_tab(id);
+            }
+            return;
+        }
+        self.held_keys.press(input.physical, id, &input.event);
+        let wrote = pane.key(&input.event);
+        #[cfg(all(feature = "keylat", target_os = "macos"))]
+        crate::keylat::record();
+        if wrote {
+            // 内核不为主线程的调用发 Damage，滚回底部后要自己请求重画。
+            pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
+            self.blink.activity(Instant::now());
+            self.redraw();
+        }
+    }
+
+    /// 输入法提交：清掉预编辑，把文字交给活动 pane。
+    fn ime_commit(&mut self, text: &str) {
+        self.ime_preedit(None);
+        if let Some(pane) = self.active_pane() {
+            pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
+            pane.commit_text(text);
+            self.blink.activity(Instant::now());
+            self.redraw();
+        }
+    }
+
+    /// 换掉活动 pane 的预编辑；None 是清掉。
+    fn ime_preedit(&mut self, preedit: Option<Preedit>) {
+        if let Some(pane) = self.tabs.active().and_then(|id| self.panes.get_mut(&id)) {
+            pane.composing = preedit.is_some();
+            pane.view.set_preedit(preedit);
+            self.redraw();
+        }
+    }
+
+    fn render(&mut self) {
+        // RedrawRequested 比 about_to_wait 先到。先应用新网格再取快照，这一帧就是新尺寸，
+        // 不用等子进程下一次输出（前台跑着 sleep、tail -f 时它可能一直不输出）。
+        self.apply_pending_grid();
+        // 每一帧先过 GPU 这一关：设备丢了就不再画（网格照样应用，子进程照样拿到新尺寸）。
+        // kelp-render 在设备丢失后上传字形会 panic，所以碰 GPU 的事都在 paint 里。
+        let Some(w) = &mut self.window else { return };
+        match w.gpu.gate(w.renderer.gpu_device_lost()) {
+            crate::gpu_loss::Gate::Draw => self.paint(),
+            crate::gpu_loss::Gate::Skip { newly_lost } => {
+                if let Some(reason) = newly_lost {
+                    Self::announce_gpu_loss(w, &mut self.effects, &reason);
+                }
+            }
+        }
+    }
+
+    /// 画一帧。只能经 `render` 调（过了 GPU 那一关之后）。
+    fn paint(&mut self) {
+        debug_assert!(
+            !self.window.as_ref().is_some_and(|w| w.gpu.lost()),
+            "paint after the GPU device was lost"
+        );
+        // 先比一个便宜的 key（tab、标题版本、退出状态、活动 tab、悬停、宽度），没变就不构建
+        // 模型、不克隆标题，也不碰任何 pane 的锁。
+        let key = self.tab_bar_key();
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.tab_bar.as_ref() != Some(&key))
+        {
+            let model = self.tab_bar_model();
+            let layout = self.arranged_tab_layout(self.window.as_ref().expect("checked above"));
+            let w = self.window.as_mut().expect("checked above");
+            tabbar::build(&mut w.tab_ui, &model, &layout, &key.colors);
+            w.tab_bar = Some(key);
+        }
+        let Some(w) = &mut self.window else { return };
+        let grid_rect = w.chrome.grid;
+
+        let mut pane = self.tabs.active().and_then(|id| self.panes.get_mut(&id));
+        // 悬停在链接上时，左下角显示它真实指向哪里（显示的文字可能是假的）。
+        let status_text = pane
+            .as_deref()
+            .and_then(|p| p.hovered_link.as_ref())
+            .map(|link| display_uri(&link.uri, 300));
+        let status = (status_text, grid_rect, w.renderer.theme().ui.clone());
+        if w.status.as_ref() != Some(&status) {
+            status::build(&mut w.status_ui, status.0.as_deref(), grid_rect, &status.2);
+            w.status = Some(status);
+        }
+
+        let colors = w.renderer.theme().ui.clone();
+        let now = Instant::now();
+        let active = self.tabs.active();
+        let mut frame = w.renderer.begin_frame();
+        frame.ui(&mut w.tab_ui);
+        if let Some(pane) = pane.as_deref_mut() {
+            let blink = &self.blink;
+            pane.draw(
+                &mut frame,
+                w.chrome.grid,
+                |b| blink.on(b, now),
+                blink.text_on(now),
+            );
+        }
+        self.text_blinking = crate::pane::text_blinking(pane.as_deref());
+        self.view_text.show(pane.as_deref());
+        // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
+        let scrollbar = pane.as_deref().and_then(|pane| {
+            let viewport = pane.snapshot().viewport;
+            let seen = active.map(|tab| (tab, viewport.display_offset));
+            if let (Some((tab, before)), Some((now_tab, offset))) = (self.scroll_seen, seen)
+                && tab == now_tab
+                && before != offset
+            {
+                self.scrollbar.scrolled(now);
+            }
+            self.scroll_seen = seen;
+            self.scrollbar
+                .visible(now)
+                .then(|| {
+                    crate::scrollbar::geometry(
+                        grid_rect,
+                        viewport,
+                        pane.snapshot().rows_count,
+                        self.scrollbar.thick(),
+                    )
+                })
+                .flatten()
+        });
+        crate::scrollbar::build(&mut w.scroll_ui, scrollbar, self.scrollbar.thick(), &colors);
+        // 画在网格之上。
+        frame.ui(&mut w.scroll_ui);
+        frame.ui(&mut w.status_ui);
+        let outcome = frame.present();
+        if let FrameOutcome::Skipped(reason) = outcome {
+            debug!("frame skipped: {reason:?}");
+        }
+        // 画帧失败时兜底查一次设备丢失（万一哪个后端的 lost 回调没来）。
+        if !matches!(outcome, FrameOutcome::Presented(_)) {
+            Self::check_gpu_of(w, &mut self.effects);
+        }
+        match outcome {
+            FrameOutcome::Presented(_) => w.retry.succeeded(),
+            // NeedsRedraw 有两种来源：字形还在 worker 里，或者 present 超时、surface 失效后重试
+            // 仍然失败，渲染器对外不区分。前几次马上重试，之后退避（等 about_to_wait 按
+            // retry.at 唤醒），免得一直失败时按刷新率空转；字形画好时 worker 会另外经
+            // RenderWake 唤醒，所以退避不会拖慢字形出现。
+            _ if needs_another_frame(outcome)
+                && !w.gpu.lost()
+                && w.retry.failed(Instant::now()) =>
+            {
+                self.frame_wanted.set(true);
+            }
+            _ => {}
+        }
+        // 候选窗位置由渲染端算：有预编辑时对准插入点，没有时对准终端光标所在的格子，
+        // 已经算上了网格区域的偏移（逻辑像素）。
+        let Some(pane) = pane else { return };
+        let area = w.renderer.ime_cursor_area(&pane.view);
+        if w.ime_area != Some(area) {
+            w.ime_area = Some(area);
+            self.effects.push(Effect::SetImeRect(area));
+        }
+    }
+
+    fn tab_bar_key(&self) -> TabBarKey {
+        let now = Instant::now();
+        TabBarKey {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|id| {
+                    let pane = self.panes.get(&id);
+                    (
+                        id,
+                        pane.map_or(0, |p| p.title_generation),
+                        pane.is_some_and(|p| p.exited.is_some()),
+                        pane.and_then(|p| p.tab_status(now)),
+                        pane.is_some_and(Pane::bypass),
+                    )
+                })
+                .collect(),
+            active: self.tabs.active_index(),
+            hovered: self.window.as_ref().and_then(|w| w.tab_hover),
+            bar: self.window.as_ref().map(|w| {
+                let c = &w.chrome;
+                (c.placement, c.tab_strip, c.reserve_x, c.title_strip)
+            }),
+            scroll: self.window.as_ref().map_or(0.0, |w| {
+                tab_scroll(w, self.tabs.len(), self.tabs.active_index())
+            }),
+            // 只有拖动时才算一次布局。
+            drag: self
+                .dragged_tab()
+                .zip(self.window.as_ref())
+                .map(|(from, w)| {
+                    let layout = self.arranged_tab_layout(w);
+                    (from, layout.tabs.get(from).map(|t| t.tab))
+                }),
+            colors: self.window.as_ref().map_or_else(
+                || Theme::dark().ui,
+                |w| chrome_colors(&w.renderer.theme().ui, w.focused),
+            ),
+        }
+    }
+
+    /// tab 栏要显示的内容。标题用 Pane 里缓存的 OSC 0/2 标题（已经去掉了 agent 的状态字形）。
+    fn tab_bar_model(&self) -> TabBarModel {
+        let now = Instant::now();
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|id| {
+                let pane = self.panes.get(&id);
+                let title = pane.map_or_else(
+                    || crate::pane::DEFAULT_TITLE.to_owned(),
+                    |p| p.title.clone(),
+                );
+                TabItem {
+                    title,
+                    status: pane.and_then(|p| p.tab_status(now)),
+                    exited: pane.is_some_and(|p| p.exited.is_some()),
+                    bypass: pane.is_some_and(Pane::bypass),
+                }
+            })
+            .collect();
+        TabBarModel {
+            tabs,
+            active: self.tabs.active_index(),
+            hovered: self.window.as_ref().and_then(|w| w.tab_hover),
+            dragging: self.dragged_tab(),
+            drop_slot: self.tab_drop_slot(),
+        }
+    }
+
+    /// 拖动中松手会落到的那一格（没让位时的位置）。
+    fn tab_drop_slot(&self) -> Option<Rect> {
+        let w = self.window.as_ref()?;
+        let drag = self.current_tab_drag()?;
+        let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
+        let slot = drag.drop_slot(&layout)?;
+        layout.tabs.get(slot).map(|t| t.tab)
+    }
+
+    /// 正在进行的 tab 按下或拖动，`from` 按 TabId 重新找过：拖动期间前面的 tab 可能关掉了，
+    /// 下标会变。被拖的 tab 自己没了时为 None。
+    fn current_tab_drag(&self) -> Option<TabDrag> {
+        let (drag, id) = self.tab_drag.as_ref()?;
+        let from = self.tabs.iter().position(|t| t == *id)?;
+        Some(drag.clone().with_from(from))
+    }
+
+    /// 正在拖动（已经过了阈值）的 tab 的位置。
+    fn dragged_tab(&self) -> Option<usize> {
+        self.current_tab_drag()
+            .filter(TabDrag::dragging)
+            .map(|drag| drag.from())
+    }
+
+    /// 要画的 tab 栏布局：拖动中其他 tab 让位、被拖的跟着指针；没在拖时就是普通布局。
+    fn arranged_tab_layout(&self, w: &WindowState) -> tabbar::Layout {
+        let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
+        match self.current_tab_drag() {
+            Some(drag) if drag.dragging() => drag.arrange(&layout),
+            _ => layout,
+        }
+    }
+
+    /// 鼠标移动：在 tab 栏上就更新 tab 的悬停状态；在网格上就查格子下面的超链接。
+    fn hover(&mut self, pos: (f64, f64)) {
+        self.pointer = Some(pos);
+        // 拖 tab 时只管拖：不更新悬停、不查链接。
+        if let (Some((drag, _)), Some(w)) = (&mut self.tab_drag, &mut self.window) {
+            let (x, y) = Self::logical(w, pos);
+            if drag.moved(x, y) {
+                w.tab_hover = None;
+                self.redraw();
+                return;
+            }
+        }
+        let tab_hit = self.tab_bar_hit(pos);
+        if let Some(w) = &mut self.window
+            && w.tab_hover != tab_hit
+        {
+            w.tab_hover = tab_hit;
+            self.redraw();
+        }
+        let in_bar = self.in_chrome(pos);
+        let link = if in_bar { None } else { self.link_under(pos) };
+        self.set_hover(link);
+        // 从滚动条热区直接移到 tab 栏、标题条、侧栏：悬停状态只在 grid_move 里更新，这里要
+        // 清掉，否则滚动条一直是粗的。
+        if in_bar && self.scrollbar.drag.is_none() && std::mem::take(&mut self.scrollbar.hover) {
+            self.redraw();
+        }
+        // 正在拖选区时，指针跑到 tab 栏上也要跟着（往上自动滚动）。
+        if !in_bar || self.mouse.selecting() || self.scrollbar.drag.is_some() {
+            self.grid_move(pos);
+        }
+    }
+
+    /// 画过 Nerd Font 图标、却没有一个字体能显示它时，提示一次。渲染器在画的时候才知道，
+    /// 没有回调，所以每轮事件之后查一下（只读一个标记）。
+    fn note_missing_nerd_font(&mut self) {
+        let Some(w) = &self.window else { return };
+        if self.nerd_font_noted || !w.renderer.nerd_font_missing() {
+            return;
+        }
+        self.nerd_font_noted = true;
+        warn!("config: {NERD_FONT_MISSING}");
+        self.notice(
+            NoticeKind::NerdFontMissing,
+            SETTINGS_NOT_APPLIED,
+            NERD_FONT_MISSING,
+        );
+    }
+
+    /// 按现在的指针位置、tab 布局和各 tab 的 bypass 标记设置原生 tooltip。每轮事件之后都调
+    /// （见 `about_to_wait`），所以 tab 关闭、切换、布局变化、agent 退出之后不会残留。
+    fn update_tooltip(&mut self) {
+        let Some(w) = &self.window else { return };
+        let scale = w.scale;
+        let pointer = self
+            .pointer
+            .map(|(x, y)| ((x / scale) as f32, (y / scale) as f32));
+        // 指针不在 tab 栏上（大多数时候）：不用算布局。动画期间这里每帧都会跑。
+        let in_bar = pointer.is_some_and(|(x, y)| chrome::contains(w.chrome.tab_strip, x, y));
+        if !in_bar && w.tooltip.is_none() {
+            return;
+        }
+        let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
+        let bypass: Vec<bool> = self
+            .tabs
+            .iter()
+            .map(|id| {
+                self.panes
+                    .get(&id)
+                    .is_some_and(|p| p.exited.is_none() && p.bypass())
+            })
+            .collect();
+        let want = tabbar::tooltip_at(&layout, &bypass, pointer);
+        if want == w.tooltip {
+            return;
+        }
+        self.effects.push(Effect::SetTooltip(want));
+        if let Some(w) = &mut self.window {
+            w.tooltip = want;
+        }
+    }
+
+    /// 物理像素坐标换成逻辑 pt。
+    fn logical(w: &WindowState, pos: (f64, f64)) -> (f32, f32) {
+        ((pos.0 / w.scale) as f32, (pos.1 / w.scale) as f32)
+    }
+
+    /// 物理像素坐标是否落在网格以外、归外壳的区域（tab 栏、侧栏、竖排时的标题条）。
+    fn in_chrome(&self, pos: (f64, f64)) -> bool {
+        self.window.as_ref().is_some_and(|w| {
+            let (x, y) = Self::logical(w, pos);
+            w.chrome.in_chrome(x, y)
+        })
+    }
+
+    /// 物理像素坐标落在 tab 栏的哪里。
+    fn tab_bar_hit(&self, pos: (f64, f64)) -> Option<Hit> {
+        let w = self.window.as_ref()?;
+        let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
+        let (x, y) = Self::logical(w, pos);
+        tabbar::hit(&layout, x, y)
+    }
+
+    /// 窗口尺寸、全屏状态或 scale 变了：重读标题栏几何，重算各区域，tab 栏要重建。
+    fn relayout(&mut self) {
+        if let Some(w) = &mut self.window {
+            w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, &self.config.window);
+            w.chrome = chrome::layout(&w.chrome_input);
+            w.resized_at = Instant::now();
+            w.tab_bar = None;
+        }
+    }
+
+    /// 标题栏几何可能在没有 `Resized` 的时候变：进出全屏的动画结束、窗口刚显示出来。
+    /// 每轮事件之后重读一次（几次 objc 调用），变了才重排、重算网格。
+    fn relayout_if_changed(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        let input = chrome::settled_input(
+            &w.chrome_input,
+            chrome_input(&w.titlebar, w.scale, &w.renderer, &self.config.window),
+            w.resized_at.elapsed(),
+        );
+        w.chrome_input = input;
+        // 字号和 tab 位置都会改最小尺寸，所以每次都算，变了才设。
+        let min_size = min_window_size(w);
+        if min_size != w.min_size {
+            w.min_size = min_size;
+            self.effects
+                .push(Effect::SetMinSize(min_size.0, min_size.1));
+        }
+        let chrome = chrome::layout(&input);
+        if chrome == w.chrome {
+            return;
+        }
+        w.chrome = chrome;
+        w.tab_bar = None;
+        let grid = w.renderer.grid_size_for(w.chrome.grid);
+        self.grid_changed(grid);
+    }
+
+    /// 在 tab 栏的拖动区（不在 tab、×、+ 上）按下左键：单击拖动窗口，双击按系统设置缩放或
+    /// 最小化（kelp-shell.md §2.4）。winit 在 mouseDown 里同步分发事件，这时 AppKit 的
+    /// 当前事件就是这次按下。Ctrl+点击在 macOS 上等于右键，由平台层判断后不拖。
+    ///
+    /// 开始拖动后，这次按下的 mouseUp 可能被系统吃掉，所以这里不记任何要等松开才清的状态
+    /// （`pressed_close` 之类），以后加按下时的状态也要遵守这一条。
+    fn titlebar_press(&mut self, pos: (f64, f64)) {
+        let Some(w) = &self.window else { return };
+        let (x, y) = Self::logical(w, pos);
+        if w.chrome.in_drag(x, y) {
+            self.effects.push(Effect::TitlebarPress);
+        }
+    }
+
+    /// 滚轮和触控板：换成行数交给活动 pane（发给程序、方向键或滚视口，见 `Pane::wheel`）。
+    /// 惯性滚动（Momentum）照常处理；视口到顶或到底以后 `Pane::wheel` 不再要求重画。
+    fn wheel(&mut self, delta: crate::mouse::ScrollDelta) {
+        let Some(w) = &self.window else { return };
+        // 指针还没动过（刚启动、刚切回窗口）时没有位置：当作在网格中间，不丢掉这一下。
+        let pos = match self.pointer {
+            Some(pos) if self.in_chrome(pos) => {
+                self.tab_wheel(pos, delta);
+                return;
+            }
+            Some(pos) => pos,
+            None => {
+                let m = w.renderer.cell_metrics();
+                let origin = grid_origin_px(w.chrome.grid, w.scale);
+                grid_center_px(origin, (m.cell_w, m.cell_h), w.grid.current())
+            }
+        };
+        let shift = self.mods.contains(kelp_core::Modifiers::SHIFT);
+        let m = w.renderer.cell_metrics();
+        let lines = crate::mouse::wheel_lines(
+            crate::mouse::vertical(delta, shift),
+            f64::from(m.cell_h),
+            &mut self.pixel_scroll,
+        );
+        let origin = grid_origin_px(w.chrome.grid, w.scale);
+        let (point, pixel) = cell_clamped(pos, origin, (m.cell_w, m.cell_h), w.grid.current());
+        let mods = self.mods;
+        if self
+            .active_pane()
+            .is_some_and(|pane| pane.wheel(lines, point, pixel, mods))
+        {
+            self.redraw();
+        }
+    }
+
+    /// 活动 tab、tab 数或窗口布局变了：平移到露出活动 tab，记下来，之后滚轮从这里接着滚。
+    /// 窗口变大时平移量也跟着夹到新的上限。
+    fn sync_tab_scroll(&mut self) {
+        let (count, active) = (self.tabs.len(), self.tabs.active_index());
+        let Some(w) = &mut self.window else { return };
+        if !revealed(w, count, active) {
+            w.tab_scroll = tab_scroll(w, count, active);
+            w.tab_revealed = Some((active, count, w.chrome.clone()));
+        }
+    }
+
+    /// 滚轮在 tab 栏（或侧栏）上：滚 tab 列表。竖直和水平的滚动都算，取大的那个（触控板
+    /// 横着划也能翻竖排的列表）。
+    /// 标题条上的滚动不处理。
+    fn tab_wheel(&mut self, pos: (f64, f64), delta: crate::mouse::ScrollDelta) {
+        self.sync_tab_scroll();
+        let (count, active) = (self.tabs.len(), self.tabs.active_index());
+        let Some(w) = &mut self.window else { return };
+        let (x, y) = Self::logical(w, pos);
+        if !chrome::contains(w.chrome.tab_strip, x, y) {
+            return;
+        }
+        let (dx, dy) = match delta {
+            crate::mouse::ScrollDelta::Lines { x, y } => {
+                (x * tabbar::ROW_HEIGHT, y * tabbar::ROW_HEIGHT)
+            }
+            crate::mouse::ScrollDelta::Pixels { x, y } => {
+                ((x / w.scale) as f32, (y / w.scale) as f32)
+            }
+        };
+        // winit 的正数是内容往下（往右）走，也就是往前翻。
+        let amount = if dx.abs() > dy.abs() { dx } else { dy };
+        let scroll = tabbar::scrolled(&w.chrome, count, tab_scroll(w, count, active), -amount);
+        if scroll == w.tab_scroll {
+            return;
+        }
+        w.tab_scroll = scroll;
+        // 指针下面换了一个 tab。
+        w.tab_hover = None;
+        self.hover(pos);
+        self.redraw();
+    }
+
+    /// 指针所在格子上现在的超链接。每次都重新问内核，不用缓存：内容可能已经滚动了。
+    fn link_under(&self, pos: (f64, f64)) -> Option<kelp_core::Hyperlink> {
+        let w = self.window.as_ref()?;
+        let m = w.renderer.cell_metrics();
+        let origin = grid_origin_px(w.chrome.grid, w.scale);
+        let point = cell_at(pos, origin, (m.cell_w, m.cell_h), w.grid.current())?;
+        self.active_pane()?.link_at(point)
+    }
+
+    fn set_hover(&mut self, link: Option<kelp_core::Hyperlink>) {
+        let Some(id) = self.tabs.active() else { return };
+        let Some(pane) = self.panes.get_mut(&id) else {
+            return;
+        };
+        if pane.hovered_link.as_ref().map(|l| l.id) == link.as_ref().map(|l| l.id) {
+            return;
+        }
+        pane.view.set_hovered_link(link.as_ref().map(|l| l.id));
+        let shape = if link.is_some() {
+            CursorShape::Pointer
+        } else {
+            CursorShape::Default
+        };
+        pane.hovered_link = link;
+        if self.window.is_some() {
+            self.effects.push(Effect::SetCursor(shape));
+        }
+        self.redraw();
+    }
+
+    /// tab 栏上：选中、关闭或新建 tab。网格上：Cmd+点击（其他平台 Ctrl+点击）打开悬停的链接，
+    /// 不带修饰键的点击留给以后的选区和鼠标上报。
+    fn click(&mut self) {
+        let Some(pos) = self.pointer else { return };
+        let hit = if self.in_chrome(pos) {
+            self.tab_bar_hit(pos)
+        } else {
+            None
+        };
+        // 点在 tab 以外（终端、tab 栏空白、×、+）就不算连击：A、终端、A 不是双击 A。
+        if !matches!(hit, Some(Hit::Tab(_))) {
+            self.tab_presses.interrupt();
+        }
+        if self.in_chrome(pos) {
+            // macOS 的惯例：Ctrl+点击等于右键。
+            if self.mods.contains(kelp_core::Modifiers::CTRL) && self.chrome_context_menu(pos) {
+                self.tab_presses.interrupt();
+                return;
+            }
+            let previous = self.tabs.active();
+            match hit {
+                Some(Hit::Tab(i)) => {
+                    let id = self.tabs.get(i);
+                    let double = id.is_some_and(|id| {
+                        self.tab_presses.press(
+                            id,
+                            Instant::now(),
+                            crate::mouse_input::multi_click(),
+                        )
+                    });
+                    self.tabs.select_index(i);
+                    self.tab_switched(previous);
+                    if double {
+                        if let Some(id) = id {
+                            self.ask_rename(id);
+                        }
+                        return;
+                    }
+                    // 按下就切换；同时记下来，移动过了阈值就是拖动排序。
+                    if let (Some(w), Some(id)) = (&self.window, self.tabs.get(i)) {
+                        let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
+                        let (x, y) = Self::logical(w, pos);
+                        self.tab_drag = Some((TabDrag::press(&layout, i, x, y), id));
+                    }
+                }
+                // 关闭在松开时才执行（见 `release_click`），按下只记下是哪个 ×。
+                Some(Hit::Close(i)) => self.pressed_close = self.tabs.get(i),
+                Some(Hit::Plus) => self.open_tab(),
+                None => self.titlebar_press(pos),
+            }
+            return;
+        }
+        let wanted = self.mods.contains(if cfg!(target_os = "macos") {
+            kelp_core::Modifiers::SUPER
+        } else {
+            kelp_core::Modifiers::CTRL
+        });
+        if !wanted {
+            self.grid_press(kelp_core::MouseButton::Left);
+            return;
+        }
+        // 按点击这一刻指针下的内容来，不用悬停时缓存的链接：之后内容可能滚动过了。
+        let link = self.pointer.and_then(|pos| self.link_under(pos));
+        self.set_hover(link.clone());
+        if let Some(link) = link {
+            self.open_link(&link.uri);
+        }
+    }
+
+    /// 指针所在的格子（贴到网格里）、相对网格原点的物理像素、指针相对网格顶边的像素和网格高度。
+    fn grid_point(&self, pos: (f64, f64)) -> Option<(ViewPoint, (u32, u32), f64, f64)> {
+        let w = self.window.as_ref()?;
+        let m = w.renderer.cell_metrics();
+        let grid = w.grid.current();
+        let origin = grid_origin_px(w.chrome.grid, w.scale);
+        let (point, pixel) = cell_clamped(pos, origin, (m.cell_w, m.cell_h), grid);
+        let y = pos.1 - f64::from(origin.1);
+        let height = f64::from(grid.rows) * f64::from(m.cell_h);
+        Some((point, pixel, y, height))
+    }
+
+    /// 网格上按下鼠标键：交给 `mouse::Pointer` 决定是上报给程序还是选区。
+    fn grid_press(&mut self, button: kelp_core::MouseButton) {
+        let Some(pos) = self.pointer else { return };
+        if self.in_chrome(pos) {
+            if button == kelp_core::MouseButton::Right {
+                self.chrome_context_menu(pos);
+            }
+            return;
+        }
+        if button == kelp_core::MouseButton::Left && self.scrollbar_press(pos) {
+            return;
+        }
+        let Some((point, pixel, _, _)) = self.grid_point(pos) else {
+            return;
+        };
+        let Some(pane) = self.active_pane() else {
+            return;
+        };
+        let modes = pane.core().lock().modes();
+        let has_selection = pane.has_selection();
+        let mods = self.mods;
+        // 右键（Ctrl+左键）不进 Pointer：不清选区，菜单里的 Copy 才有东西可复制。
+        if crate::mouse::context_click(button, &modes, mods) == Some(crate::mouse::RightClick::Menu)
+            && self.grid_context_menu(pos, has_selection)
+        {
+            return;
+        }
+        // 左键都算进连击，和 NSEvent.clickCount 一样，不管这一下是发给程序还是选区。
+        let clicks = if button == kelp_core::MouseButton::Left {
+            let interval = crate::mouse_input::multi_click();
+            self.clicks.press(point, Instant::now(), interval)
+        } else {
+            1
+        };
+        let outs = self
+            .mouse
+            .press(button, point, mods, &modes, has_selection, clicks);
+        self.apply_mouse(&outs, point, pixel);
+    }
+
+    fn grid_release(&mut self, button: kelp_core::MouseButton) {
+        if self.scrollbar.drag.take().is_some() {
+            self.redraw();
+            return;
+        }
+        let outs = self.mouse.release(button);
+        self.autoscroll_at = None;
+        // 先 CursorLeft 再松开时没有指针位置：报在最后按下或移动到的格子上。
+        let at = match self.pointer.and_then(|pos| self.grid_point(pos)) {
+            Some((point, pixel, _, _)) => Some((point, pixel)),
+            None => self.last_mouse_cell(),
+        };
+        if let Some((point, pixel)) = at {
+            self.apply_mouse(&outs, point, pixel);
+        }
+    }
+
+    /// 活动 pane 的网格区域（逻辑 pt）、指针的逻辑坐标、视口和行数：滚动条要的输入。
+    ///
+    /// 右边缘这时不归滚动条时（见 `scrollbar::claims`：程序开着鼠标上报，滚动条又不是因为
+    /// 刚滚动过而显示着）返回 None。
+    fn scrollbar_input(
+        &self,
+        pos: (f64, f64),
+    ) -> Option<(Rect, (f32, f32), kelp_core::Viewport, u16)> {
+        let w = self.window.as_ref()?;
+        let pane = self.active_pane()?;
+        // 用上一帧的模式，不为每次鼠标移动锁一次内核。
+        let reporting = pane.modes.mouse != kelp_core::MouseTracking::Off;
+        if !crate::scrollbar::claims(reporting, self.scrollbar.scrolling(Instant::now())) {
+            return None;
+        }
+        Some((
+            w.chrome.grid,
+            Self::logical(w, pos),
+            pane.snapshot().viewport,
+            pane.snapshot().rows_count,
+        ))
+    }
+
+    /// 在滚动条上按下：按在滑块上开始拖，按在轨道上翻一页。按在滚动条上的不开始选区、
+    /// 也不上报给程序（返回 true 表示这次按下归滚动条）。
+    fn scrollbar_press(&mut self, pos: (f64, f64)) -> bool {
+        let Some((area, (x, y), viewport, rows)) = self.scrollbar_input(pos) else {
+            return false;
+        };
+        let Some(hit) = crate::scrollbar::hit(area, viewport, rows, x, y) else {
+            return false;
+        };
+        match crate::scrollbar::page(hit) {
+            Some(scroll) => {
+                if let Some(pane) = self.active_pane() {
+                    pane.core().lock().scroll_viewport(scroll);
+                }
+                self.scrollbar.scrolled(Instant::now());
+            }
+            None => {
+                if let crate::scrollbar::Hit::Thumb { grab } = hit {
+                    self.scrollbar.drag = Some(grab);
+                }
+            }
+        }
+        self.redraw();
+        true
+    }
+
+    /// 指针移动：拖着滑块时滚视口；否则更新"指针在滚动条热区里"（显示、变粗）。返回 true
+    /// 表示这次移动归滚动条，不交给选区和上报。
+    fn scrollbar_move(&mut self, pos: (f64, f64)) -> bool {
+        if let Some(grab) = self.scrollbar.drag {
+            let Some(tab) = self.tabs.active() else {
+                return true;
+            };
+            let Some(w) = self.window.as_ref() else {
+                return true;
+            };
+            let area = w.chrome.grid;
+            let (_, y) = Self::logical(w, pos);
+            let Some(pane) = self.panes.get_mut(&tab) else {
+                return true;
+            };
+            // 快照只在画的时候刷新；两帧之间可能来好几次移动，按最新的视口算差值。
+            let (viewport, rows) = {
+                let snap = pane.refresh_snapshot();
+                (snap.viewport, snap.rows_count)
+            };
+            let lines = crate::scrollbar::drag_lines(area, viewport, rows, grab, y);
+            if lines != 0 {
+                pane.core()
+                    .lock()
+                    .scroll_viewport(ViewportScroll::Lines(lines));
+                self.redraw();
+            }
+            return true;
+        }
+        // 有手势在进行（拖选区、给程序上报的拖动）时，移动归手势，热区不算悬停。
+        let hover = self.mouse.idle()
+            && self
+                .scrollbar_input(pos)
+                .is_some_and(|(area, (x, y), viewport, rows)| {
+                    viewport.history > 0 && rows > 0 && crate::scrollbar::in_hot_zone(area, x, y)
+                });
+        if hover != self.scrollbar.hover {
+            self.scrollbar.hover = hover;
+            self.redraw();
+        }
+        hover
+    }
+
+    /// `mouse::Pointer` 记下的最后一个格子，和它左上角相对网格的物理像素。
+    fn last_mouse_cell(&self) -> Option<(ViewPoint, (u32, u32))> {
+        let point = self.mouse.last_point()?;
+        let m = self.window.as_ref()?.renderer.cell_metrics();
+        let pixel = (
+            u32::from(point.col) * u32::from(m.cell_w),
+            u32::from(point.row) * u32::from(m.cell_h),
+        );
+        Some((point, pixel))
+    }
+
+    /// 手势被打断（切 tab、关 tab、失焦）：结束它，停掉自动滚动。正在上报时给 `tab` 的程序
+    /// 补发还按着的键的 Release（`tab` 是 None 时那个 pane 已经不在了，不用发）。
+    fn end_mouse_gesture(&mut self, tab: Option<TabId>) {
+        self.autoscroll_at = None;
+        self.scrollbar.drag = None;
+        let outs = self.mouse.cancel();
+        if outs.is_empty() {
+            return;
+        }
+        let Some((point, pixel)) = self.last_mouse_cell() else {
+            return;
+        };
+        let mods = self.mods;
+        if let Some(pane) = tab.and_then(|id| self.panes.get(&id)) {
+            pane.apply_mouse(&outs, point, pixel, mods);
+        }
+    }
+
+    /// 指针移动（在网格上，或者正拖着选区出了网格）。
+    fn grid_move(&mut self, pos: (f64, f64)) {
+        if self.scrollbar_move(pos) {
+            return;
+        }
+        let Some((point, pixel, y, height)) = self.grid_point(pos) else {
+            return;
+        };
+        let Some(pane) = self.active_pane() else {
+            return;
+        };
+        let modes = pane.core().lock().modes();
+        let outs = self.mouse.moved(point, &modes);
+        self.apply_mouse(&outs, point, pixel);
+        // 拖出网格上下边缘：开始自动滚动（之后由 about_to_wait 按时推进）。
+        if self.mouse.selecting() && self.autoscroll_at.is_none() {
+            let cell_h = self
+                .window
+                .as_ref()
+                .map_or(0.0, |w| f64::from(w.renderer.cell_metrics().cell_h));
+            if crate::mouse::autoscroll_lines(y, height, cell_h) != 0 {
+                self.autoscroll_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// 拖选区停在网格外：滚一次视口，选区端点跟到边缘那一行，再定下一次。
+    fn autoscroll(&mut self, now: Instant) {
+        self.autoscroll_at = None;
+        if !self.mouse.selecting() {
+            return;
+        }
+        let Some(pos) = self.pointer else { return };
+        let Some((_, pixel, y, height)) = self.grid_point(pos) else {
+            return;
+        };
+        let Some(w) = &self.window else { return };
+        let cell_h = f64::from(w.renderer.cell_metrics().cell_h);
+        let rows = w.grid.current().rows;
+        let lines = crate::mouse::autoscroll_lines(y, height, cell_h);
+        if lines == 0 {
+            return;
+        }
+        // 视口已经到顶或到底：不滚、不改选区、不重画，也不再定时（指针再动时 grid_move
+        // 会重新开始）。
+        let Some(pane) = self.active_pane() else {
+            return;
+        };
+        if !crate::mouse::viewport_can_move(pane.snapshot().viewport, lines) {
+            return;
+        }
+        pane.core()
+            .lock()
+            .scroll_viewport(ViewportScroll::Lines(lines));
+        if let Some(out) = self.mouse.edge_update(rows, lines) {
+            let point = match out {
+                crate::mouse::Out::Select(kelp_core::SelectOp::Update { point }) => point,
+                _ => ViewPoint { row: 0, col: 0 },
+            };
+            self.apply_mouse(&[out], point, pixel);
+        }
+        self.autoscroll_at = Some(now + crate::mouse::AUTOSCROLL_EVERY);
+    }
+
+    /// 把鼠标手势的结果交给活动 pane：选区操作给内核，上报事件按当前修饰键编码给程序。
+    fn apply_mouse(&mut self, outs: &[crate::mouse::Out], point: ViewPoint, pixel: (u32, u32)) {
+        if outs.is_empty() {
+            return;
+        }
+        let mods = self.mods;
+        if self
+            .active_pane()
+            .is_some_and(|pane| pane.apply_mouse(outs, point, pixel, mods))
+        {
+            self.redraw();
+        }
+    }
+
+    /// 鼠标松开：按下和松开落在同一个 × 上才关 tab。双击 × 时第二次按下落在的是下一个 tab
+    /// 的 ×，松开时对不上，不会连关两个；按下后拖出去再松开也算取消。
+    fn release_click(&mut self) {
+        self.end_tab_drag();
+        // 记的是 TabId 不是下标：按下和松开之间 tab 列表可能变了（比如别的 tab 退出关掉了），
+        // 下标会指到另一个 tab 上。
+        let released = match self.pointer.and_then(|pos| self.tab_bar_hit(pos)) {
+            Some(Hit::Close(i)) => self.tabs.get(i),
+            _ => None,
+        };
+        if let Some(id) = close_on_release(self.pressed_close.take(), released) {
+            self.close_tab_asking(id);
+        }
+    }
+
+    /// 松开鼠标，结束 tab 上的按下：拖过阈值、落在 tab 栏里别的位置就挪过去；拖到外面或者
+    /// 放回原位什么也不做。
+    fn end_tab_drag(&mut self) {
+        let drag = self.current_tab_drag();
+        if self.tab_drag.take().is_none() {
+            return;
+        }
+        // 没拖起来就是单击，切换在按下时已经做了。
+        let Some(drag) = drag.filter(|d| d.dragging() || d.cancelled()) else {
+            return;
+        };
+        if let Some(w) = &self.window {
+            let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
+            if let Release::Move { from, to } = drag.release(&layout) {
+                self.tabs.move_tab(from, to);
+            }
+        }
+        // 松开的地方可能悬停在另一个 tab 上。
+        if let Some(pos) = self.pointer {
+            self.hover(pos);
+        }
+        self.redraw();
+    }
+
+    /// tab 竖排在侧栏里（"to the right" 要说成 "below"）。
+    fn tabs_vertical(&self) -> bool {
+        self.tab_placement() != TabPlacement::Top
+    }
+
+    /// tab 栏现在画在哪里（没有窗口时按配置）。
+    fn tab_placement(&self) -> TabPlacement {
+        self.window
+            .as_ref()
+            .map_or(self.config.window.tab_position, |w| w.chrome.placement)
+    }
+
+    /// 在 tab（或它的 ×）上右键：弹 tab 菜单，不切换过去。返回 false 表示没点在 tab 上。
+    fn tab_context_menu(&mut self, pos: (f64, f64)) -> bool {
+        let Some(Hit::Tab(i) | Hit::Close(i)) = self.tab_bar_hit(pos) else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get(i) else {
+            return false;
+        };
+        let facts = Facts {
+            has_selection: false,
+            others: self.tabs.len() > 1,
+            after: !self.tabs.after(tab).is_empty(),
+        };
+        let items = context_menu::tab_menu(self.tab_placement());
+        self.pop_up_context_menu(ContextTarget::Tab(tab), &items, facts, pos)
+    }
+
+    /// 在 tab 栏的空白处（包括 +）右键：弹挪 tab 栏的两项。返回 false 表示不在 tab 栏里。
+    fn bar_context_menu(&mut self, pos: (f64, f64)) -> bool {
+        let in_strip = self.window.as_ref().is_some_and(|w| {
+            let (x, y) = Self::logical(w, pos);
+            chrome::contains(w.chrome.tab_strip, x, y)
+        });
+        if !in_strip {
+            return false;
+        }
+        let items = context_menu::bar_menu(self.tab_placement());
+        self.pop_up_context_menu(ContextTarget::TabBar, &items, Facts::default(), pos)
+    }
+
+    /// tab 栏里右键：在 tab 上是 tab 菜单，空白处是 tab 栏菜单。
+    fn chrome_context_menu(&mut self, pos: (f64, f64)) -> bool {
+        self.tab_context_menu(pos) || self.bar_context_menu(pos)
+    }
+
+    /// 在终端区域右键：弹 Copy / Paste / Select all，指针下有链接时加上链接的两项。
+    fn grid_context_menu(&mut self, pos: (f64, f64), has_selection: bool) -> bool {
+        let Some(tab) = self.tabs.active() else {
+            return false;
+        };
+        let link = self.link_under(pos).map(|l| l.uri);
+        let items = context_menu::grid_menu(link.is_some());
+        let facts = Facts {
+            has_selection,
+            ..Facts::default()
+        };
+        self.pop_up_context_menu(ContextTarget::Grid { tab, link }, &items, facts, pos)
+    }
+
+    /// 在指针处弹右键菜单（`kelp_platform::pop_up_menu` 把它推到这一轮事件处理之后再弹，
+    /// 不在这里转嵌套的 run loop、也不持有内核锁）。返回 false 表示这个平台还没有右键菜单，
+    /// 这次按下照常处理。
+    fn pop_up_context_menu(
+        &mut self,
+        target: ContextTarget,
+        items: &[kelp_platform::MenuItemSpec],
+        facts: Facts,
+        pos: (f64, f64),
+    ) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &self.window {
+            let at = (pos.0 / w.scale, pos.1 / w.scale);
+            self.effects.push(Effect::PopupMenu {
+                items: items.to_vec(),
+                at,
+                facts,
+            });
+            self.context_target = Some(target);
+            // 菜单接管鼠标，正在进行的手势收不到松开了：现在就结束。
+            self.end_mouse_gesture(self.tabs.active());
+            self.tab_drag = None;
+            self.pressed_close = None;
+            self.redraw();
+            return true;
+        }
+        let _ = (target, items, facts, pos);
+        false
+    }
+
+    /// 右键菜单的项被选中。被点的 tab 已经关掉了（菜单开着时程序退出）就什么也不做。
+    fn context_command(&mut self, id: kelp_platform::CommandId) {
+        let (Some(item), Some(target)) = (context_menu::item(id), self.context_target.take())
+        else {
+            return;
+        };
+        debug!("context menu {item:?}");
+        // 挪 tab 栏不看点在哪个 tab 上，那个 tab 关掉了也照做。
+        if let Some(placement) = context_menu::placement(item) {
+            self.move_tabs(placement);
+            return;
+        }
+        match target {
+            ContextTarget::TabBar => {}
+            ContextTarget::Tab(tab) => {
+                if !self.tabs.iter().any(|t| t == tab) {
+                    return;
+                }
+                match tab_menu_action(item, tab) {
+                    Some(TabMenuAction::OpenAfter(tab)) => self.open_tab_in(Some(tab), None),
+                    Some(TabMenuAction::Rename(tab)) => self.ask_rename(tab),
+                    Some(TabMenuAction::Close(tab)) => self.close_tab_asking(tab),
+                    Some(TabMenuAction::CloseOthers(tab)) => {
+                        let ids = self.tabs.others(tab);
+                        self.close_tabs(ids, crate::closing::CloseMany::Others);
+                    }
+                    Some(TabMenuAction::CloseAfter(tab)) => {
+                        let ids = self.tabs.after(tab);
+                        let kind = if self.tabs_vertical() {
+                            crate::closing::CloseMany::Below
+                        } else {
+                            crate::closing::CloseMany::ToTheRight
+                        };
+                        self.close_tabs(ids, kind);
+                    }
+                    None => {}
+                }
+            }
+            ContextTarget::Grid { tab, link } => {
+                if self.tabs.active() != Some(tab) {
+                    return;
+                }
+                match (item, link) {
+                    (Item::Copy, _) => self.perform(Action::Copy),
+                    (Item::Paste, _) => self.perform(Action::Paste),
+                    (Item::SelectAll, _) => self.perform(Action::SelectAll),
+                    (Item::OpenLink, Some(uri)) => self.open_link(&uri),
+                    (Item::CopyLink, Some(uri)) => {
+                        self.host.clipboard_write(uri.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Rename tab…：挂一个带输入框的 sheet，预填现在显示的标题。点了 Rename 由
+    /// [`Session::answered`] 改名。
+    fn ask_rename(&mut self, tab: TabId) {
+        let Some(pane) = self.panes.get(&tab) else {
+            return;
+        };
+        let prefill = pane.title.clone();
+        let spec = DialogSpec {
+            text: Some(prefill.clone()),
+            ..confirm_spec(
+                "Rename tab",
+                "Leave it empty to use the title the program sets.".to_owned(),
+                "Rename",
+            )
+        };
+        self.ask(Pending::Rename { tab, prefill }, spec);
+    }
+
+    fn renamed(&mut self, tab: TabId, name: &str, prefill: &str) {
+        let Some(pane) = self.panes.get(&tab) else {
+            return;
+        };
+        if keeps_program_title(pane.custom_title(), prefill, name) {
+            return;
+        }
+        self.rename_tab(tab, Some(name));
+    }
+
+    /// 打开链接：要先问的（[`LinkAction::Confirm`]）问过再开。
+    fn open_link(&mut self, uri: &str) {
+        if let LinkAction::Confirm { scheme } = link_action(uri) {
+            let spec = confirm_spec("Open this link?", confirm_detail(uri, &scheme), "Open");
+            self.ask(Pending::OpenLink(uri.to_owned()), spec);
+        } else {
+            launch_link(uri);
+        }
+    }
+
+    /// 关 tab：里面还有任务在跑（前台不是 shell）就先问，用户选了 Close 才关。
+    /// shell 空闲、子进程已经退出时直接关。
+    fn close_tab_asking(&mut self, id: TabId) {
+        let Some(name) = self.panes.get(&id).and_then(Pane::running_process) else {
+            self.close_tab(id);
+            return;
+        };
+        let (title, body) = crate::closing::close_tab_prompt(&name);
+        self.ask(Pending::CloseTab(id), confirm_spec(title, body, "Close"));
+    }
+
+    /// 退出（⌘Q、关窗口；`reply_terminate` 时是 Dock 的 Quit、注销、关机）：有 tab 里还有
+    /// 任务在跑就先问。系统发起的要答复系统；那时 app 可能在后台，[`Sheets`] 会先把它带到前面。
+    fn quit_asking(&mut self, reply_terminate: bool) {
+        let busy = self.panes.values().filter(|p| p.is_running()).count();
+        match crate::closing::quit_prompt(busy) {
+            Some((title, body)) => self.ask(
+                Pending::Quit { reply_terminate },
+                confirm_spec(title, body, "Quit"),
+            ),
+            None => self.answered(Pending::Quit { reply_terminate }, Answer::Confirm),
+        }
+    }
+
+    /// 请求一个确认（appcore `dialog`）。窗口上一次只挂一个 sheet，排队和替换由 [`Sheets`]
+    /// 管；结果经 [`UserEvent::DialogResult`] 回到 [`Session::answered`]。没有窗口、或者没有原生
+    /// sheet（别的平台）时当场按 [`Pending::answer_without_ui`] 回答。
+    fn ask(&mut self, pending: Pending, spec: DialogSpec) {
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &mut self.window {
+            let requested = w.sheets.confirm(pending, spec);
+            push_sheet(&mut self.effects, requested.effects);
+            // 被换下的旧确认按取消处理（系统发起的退出要答复不退）。
+            if let Some(old) = requested.replaced {
+                self.answered(old, Answer::Cancel);
+            }
+            return;
+        }
+        let _ = spec;
+        let answer = pending.answer_without_ui();
+        // 不静默：比如启动早期还没有窗口时的粘贴会被当作取消。Debug 不含粘贴原文。
+        debug!("no sheet to ask with, answering {pending:?} with {answer:?}");
+        self.answered(pending, answer);
+    }
+
+    /// 确认有了回答。确认期间情况可能变了，执行之前重新校验前提：tab 还在不在、还是不是
+    /// 活动 tab。
+    fn answered(&mut self, pending: Pending, answer: Answer) {
+        let yes = answer == Answer::Confirm;
+        match pending {
+            Pending::CloseTab(id) => {
+                if yes {
+                    self.close_existing(vec![id]);
+                }
+            }
+            Pending::CloseTabs { ids, .. } => {
+                if yes {
+                    self.close_existing(ids);
+                }
+            }
+            Pending::Quit { reply_terminate } => {
+                if reply_terminate {
+                    // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
+                    // 然后直接结束进程，run_app 不会返回。
+                    self.effects.push(Effect::ReplyTerminate(yes));
+                } else if yes {
+                    self.effects.push(Effect::Quit);
+                }
+            }
+            Pending::OpenLink(uri) => {
+                if yes {
+                    launch_link(&uri);
+                }
+            }
+            Pending::Paste { tab, text } => {
+                if paste_applies(tab, &answer, self.tabs.active()) {
+                    self.send_paste(tab, &text);
+                }
+            }
+            Pending::Rename { tab, prefill } => {
+                if let Answer::Text(name) = answer {
+                    self.renamed(tab, &name, &prefill);
+                }
+            }
+        }
+    }
+
+    /// 告诉用户一件事（不用回答）。同一种还在排队时换成新的内容。别的平台还没有原生 sheet，
+    /// 只记日志。
+    fn notice(&mut self, kind: NoticeKind, title: &str, body: &str) {
+        let spec = NoticeSpec {
+            kind,
+            title: title.to_owned(),
+            body: body.to_owned(),
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &mut self.window {
+            push_sheet(&mut self.effects, w.sheets.notice(spec));
+        }
+        #[cfg(not(target_os = "macos"))]
+        info!("{}: {}", spec.title, spec.body);
+    }
+
+    /// 失败帧的定时重试到点了就清掉它并请求一帧。
+    fn redraw_if_due(&mut self) {
+        if let Some(w) = &mut self.window
+            && w.retry.take_due(Instant::now())
+        {
+            self.frame_wanted.set(true);
+        }
+    }
+
+    /// 按需渲染：只有窗口可见时才请求重画（§1.3）。派发效果时合成一次 [`Effect::RequestFrame`]。
+    fn redraw(&self) {
+        if let Some(w) = &self.window
+            && !w.occluded
+            && !w.gpu.lost()
+        {
+            self.frame_wanted.set(true);
+        }
+    }
+
+    /// GPU 设备丢了没有。第一次发现时记日志（原因只写日志），在窗口上挂一个不阻塞的提示，
+    /// 之后不再画帧。终端照常运行。
+    fn check_gpu(&mut self) {
+        if let Some(w) = &mut self.window {
+            Self::check_gpu_of(w, &mut self.effects);
+        }
+    }
+
+    fn check_gpu_of(w: &mut WindowState, effects: &mut EffectQueue) {
+        if let Some(reason) = w.gpu.observe(w.renderer.gpu_device_lost()) {
+            Self::announce_gpu_loss(w, effects, &reason);
+        }
+    }
+
+    /// 第一次发现设备丢失：记日志（原因只写日志），在窗口上挂一个不阻塞的提示。
+    fn announce_gpu_loss(w: &mut WindowState, effects: &mut EffectQueue, reason: &str) {
+        error!("GPU device lost, rendering stopped: {reason}");
+        #[cfg(target_os = "macos")]
+        push_sheet(
+            effects,
+            w.sheets.notice(NoticeSpec {
+                kind: NoticeKind::GpuLost,
+                title: crate::gpu_loss::TITLE.to_owned(),
+                body: crate::gpu_loss::BODY.to_owned(),
+            }),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let _ = (w, effects);
+    }
+
+    /// 后台线程和原生回调经 [`MainSender`] 发来的一条消息。
+    fn main_message(&mut self, event: UserEvent) {
+        match event {
+            UserEvent::Wakeup(tab) => {
+                if let Some(pane) = self.panes.get(&tab) {
+                    pane.wakeup.reset();
+                }
+                // agent 在输出：顺便确认一下前台跑的是谁（限频）。
+                self.maybe_probe(tab);
+                self.title_activity(tab);
+                // 后台 tab 照常解析，但不画。活动 tab 有输出：光标重新开始闪。
+                if self.tabs.active() == Some(tab) {
+                    self.blink.activity(Instant::now());
+                    self.redraw();
+                }
+            }
+            UserEvent::CoreEvents(tab, events) => self.handle_core_events(tab, events),
+            UserEvent::ChildExit(tab, status) => {
+                if let Some(pane) = self.panes.get_mut(&tab) {
+                    info!("pane {} exited: {status:?}", pane.pane_id);
+                    pane.exited = Some(status);
+                    pane.agent.on_child_exit();
+                }
+                self.redraw();
+            }
+            UserEvent::Command(id, repeat) => {
+                // 菜单的快捷键在自动重复时也会触发，和键盘路径用同一条规则过滤。菜单项变灰
+                // 时 AppKit 不会回调，这里再按 Session 自己的状态查一次：菜单的快照可能晚一轮。
+                if let Dispatch::Run(action) = commands::dispatch_menu(id, repeat, self) {
+                    self.perform(action);
+                }
+            }
+            // 字形、图片就绪会唤醒，GPU 设备丢失也会：先查一下是不是后者。
+            UserEvent::RenderWake => {
+                self.check_gpu();
+                self.redraw();
+            }
+            UserEvent::AgentReport(report) => self.handle_agent_report(report),
+            // 原始 hook 事件的解析和状态融合是 kelp-agents 的事，接进来之前只记日志。
+            UserEvent::AgentEvent(event) => self.handle_agent_event(event),
+            UserEvent::AgentProbe((tab, detected, session)) => {
+                if let Some(pane) = self.panes.get_mut(&tab) {
+                    pane.agent.on_detected(detected, session, Instant::now());
+                    self.agent_changed(tab);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            UserEvent::DialogResult { id, answer } => {
+                let Some(w) = &mut self.window else { return };
+                let (answered, effects) = w.sheets.resolve(id, answer);
+                push_sheet(&mut self.effects, effects);
+                if let Some((pending, answer)) = answered {
+                    self.answered(pending, answer);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            UserEvent::SheetEnded(id) => {
+                if let Some(w) = &mut self.window {
+                    let effects = w.sheets.ended(id);
+                    push_sheet(&mut self.effects, effects);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            UserEvent::DialogResult { .. } | UserEvent::SheetEnded(_) => {}
+            UserEvent::ContextCommand(id) => self.context_command(id),
+            UserEvent::SessionList(reply, reveal) => {
+                let _ = reply.send(self.session_list(reveal));
+            }
+            UserEvent::ConfigChanged => self.reload_debounce.poke(Instant::now()),
+            UserEvent::SettingsFailed(reason) => self.settings_failed(&reason),
+            UserEvent::ConfigProblems(generation, report) => {
+                self.finish_problems(generation, report);
+            }
+            UserEvent::SettingsEvent(json) => self.settings_event(&json),
+            UserEvent::TerminateRequested => self.quit_asking(true),
+        }
+    }
+}
+
+/// 前端调进来的入口（`docs/design/macos-shell.md` §3.4）。窗口相关的都带 [`WindowId`]：不是
+/// 这个窗口的调用记一条 debug 后忽略。调用返回后前端派发效果（[`Session::effects`]），
+/// 要画一帧时（[`Session::take_frame_wanted`]）请求重画。
+impl Session {
+    /// 回主线程的队列的投递端：前端的原生回调（sheet 收起、菜单、终止请求）经它回来。
+    pub fn main_tx(&self) -> MainSender<UserEvent> {
+        self.main_tx.clone()
+    }
+
+    /// 待派发的效果，前端用 [`EffectQueue::drain`] 取到空。
+    pub fn effects(&mut self) -> &mut EffectQueue {
+        &mut self.effects
+    }
+
+    /// 要不要画一帧（取走）：一轮里请求多少次都合成一次。
+    pub fn take_frame_wanted(&self) -> bool {
+        self.frame_wanted.take()
+    }
+
+    /// 要画一帧（前端派发 [`Effect::RequestFrame`] 时用），和 [`Session::redraw`] 一样合并。
+    pub fn request_frame(&self) {
+        self.frame_wanted.set(true);
+    }
+
+    /// 窗口视图的 Services 和无障碍读的文字。前端把它交给自己的视图（view-ext）。
+    pub fn view_text(&self) -> Rc<ViewText> {
+        self.view_text.clone()
+    }
+
+    /// 前端准备窗口时发现的问题（开发时才要看到），窗口出来后和配置问题一起提示。
+    pub fn note_problem(&mut self, problem: String) {
+        self.config_problems.push(problem);
+    }
+
+    /// 菜单的快照用：活动 tab 的内核（查有没有选区）。
+    pub fn active_core(&self) -> Option<SharedCore> {
+        self.active_pane().map(|p| p.core().clone())
+    }
+
+    /// 前端建好了窗口（还没显示）：先按配置和系统明暗选主题，再建渲染器，这样第一帧就是对的
+    /// 颜色（kelp-shell.md §8.4）。窗口外观和背景色排成效果，前端要在显示窗口之前派发。显示
+    /// 之后前端推一次标题栏几何（[`Session::set_titlebar`]），那时才定下第一个网格。
+    pub fn attach_window(
+        &mut self,
+        id: WindowId,
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        size: (u32, u32),
+        scale: f64,
+    ) -> anyhow::Result<()> {
+        let resolved = self.select_theme();
+        self.theme_problems = resolved.problems;
+        let mut render = render_config(&self.config);
+        render.theme = resolved.theme;
+
+        let main_tx = self.main_tx.clone();
+        let renderer = Renderer::new(
+            GpuContext::new()?,
+            target,
+            size,
+            scale,
+            render,
+            Arc::new(move || {
+                main_tx.send(UserEvent::RenderWake);
+            }),
+        )?;
+        self.effects
+            .push(Effect::SetBackground(background_rgb(renderer.theme())));
+        let titlebar = TitlebarMetrics::default();
+        let chrome_input = chrome_input(&titlebar, scale, &renderer, &self.config.window);
+        let chrome = chrome::layout(&chrome_input);
+        let grid = renderer.grid_size_for(chrome.grid);
+        let tab_ui = UiList::new(renderer.text_measurer());
+        let status_ui = UiList::new(renderer.text_measurer());
+        let scroll_ui = UiList::new(renderer.text_measurer());
+        self.window = Some(WindowState {
+            id,
+            renderer,
+            grid: GridState::new(grid),
+            chrome,
+            chrome_input,
+            titlebar,
+            laid_out: false,
+            resized_at: Instant::now(),
+            scale,
+            focused: true,
+            occluded: false,
+            ime_area: None,
+            retry: FrameRetry::default(),
+            tab_ui,
+            tab_bar: None,
+            tab_hover: None,
+            tab_scroll: 0.0,
+            tab_revealed: None,
+            min_size: (0.0, 0.0),
+            tooltip: None,
+            status_ui,
+            status: None,
+            scroll_ui,
+            gpu: Default::default(),
+            #[cfg(target_os = "macos")]
+            sheets: Sheets::default(),
+        });
+        Ok(())
+    }
+
+    /// 窗口出来以后的启动：监视配置、进程探测、命令行工具目录、socket，然后开第一个 tab。
+    /// `measuring`（keylat 量按键延迟）时不建命令行目录和 socket：那时进程用 `exit` 结束，
+    /// 走不到 [`Session::shutdown`] 的清理。
+    pub fn start(&mut self, measuring: bool) {
+        self.watch_config();
+        let main_tx = self.main_tx.clone();
+        self.prober = probe::Prober::spawn(move |result| {
+            main_tx.send(UserEvent::AgentProbe(result));
+        });
+        #[cfg(unix)]
+        if !measuring {
+            self.bin_dir = bin_dir::setup();
+        }
+        if !measuring {
+            match ipc::start(self.tokens.clone(), ProxySink(self.main_tx.clone())) {
+                Ok(handle) => {
+                    info!("listening on {}", handle.path().display());
+                    self.ipc = Some(handle);
+                }
+                Err(err) => warn!("agent integration is off, could not start the socket: {err}"),
+            }
+        }
+        if self.core_factory.is_none() {
+            warn!("no terminal backend available, tabs will not run a shell");
+        }
+        self.open_tab();
+    }
+
+    /// 进程要退出了（系统退出时进程直接结束，Session 不会被 drop）：删掉 IPC 的 socket 文件和
+    /// 命令行工具的目录，放掉 pane（挂断子进程）。
+    pub fn shutdown(&mut self) {
+        self.view_text.show(None);
+        self.ipc = None;
+        #[cfg(unix)]
+        {
+            self.bin_dir = None;
+        }
+        self.panes.clear();
+    }
+
+    fn is_window(&self, win: WindowId) -> bool {
+        let ours = self.window.as_ref().is_some_and(|w| w.id == win);
+        if !ours {
+            debug!("ignoring a call for {win:?}, not an open window");
+        }
+        ours
+    }
+
+    /// 修饰键变了。
+    pub fn set_modifiers(&mut self, mods: kelp_core::Modifiers) {
+        self.mods = mods;
+    }
+
+    /// 系统的明暗。变了而且主题跟随系统时换主题。
+    pub fn set_system_appearance(&mut self, appearance: Appearance) {
+        if appearance != self.system_appearance {
+            self.system_appearance = appearance;
+            self.follow_system_appearance();
+        }
+    }
+
+    pub fn set_app_active(&mut self, active: bool) {
+        self.app_active = active;
+    }
+
+    /// 标题栏几何。平时只记下来：窗口尺寸、scale 变化时的重排和每轮 [`Session::tick`] 里的
+    /// `relayout_if_changed` 用它。第一次推来时（窗口刚显示）定下第一个网格，并提示启动时的
+    /// 配置问题（sheet 要挂在已经显示的窗口上）。
+    pub fn set_titlebar(&mut self, win: WindowId, metrics: TitlebarMetrics) {
+        if !self.is_window(win) {
+            return;
+        }
+        let config = &self.config.window;
+        let Some(w) = &mut self.window else { return };
+        w.titlebar = metrics;
+        if w.laid_out {
+            return;
+        }
+        w.laid_out = true;
+        w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, config);
+        w.chrome = chrome::layout(&w.chrome_input);
+        let grid = w.renderer.grid_size_for(w.chrome.grid);
+        w.grid = GridState::new(grid);
+        info!(
+            "window created, scale factor {}, grid {}x{}",
+            w.scale, grid.cols, grid.rows
+        );
+        let missing_fonts = w.renderer.missing_fonts().to_vec();
+        let report = ProblemReport {
+            problems: std::mem::take(&mut self.config_problems),
+            closing: Some(STARTUP_CLOSING),
+            kind: ReportKind::Startup,
+        };
+        self.report_problems(report, missing_fonts);
+    }
+
+    /// 关窗口。v1 只有一个窗口：关窗口就是退出。
+    pub fn close_requested(&mut self, win: WindowId) {
+        if self.is_window(win) {
+            self.quit_asking(false);
+        }
+    }
+
+    pub fn focus_changed(&mut self, win: WindowId, focused: bool) {
+        if !self.is_window(win) {
+            return;
+        }
+        // 失焦时常亮；回到焦点重新开始闪，先亮。
+        self.blink.set_focused(focused, Instant::now());
+        // 失焦期间松开的键收不到事件。给每个还按着的键补发一次松开，否则开了 kitty
+        // 事件上报的程序（按 Cmd+Tab 切走时）会一直以为 Super 还按着。
+        if !focused {
+            // 按着鼠标切走应用时可能收不到松开：结束手势，免得之后不按键移动也在
+            // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
+            self.end_mouse_gesture(self.tabs.active());
+            self.tab_drag = None;
+            for (tab, release) in self.held_keys.release_all() {
+                if let Some(pane) = self.panes.get(&tab)
+                    && pane.exited.is_none()
+                {
+                    pane.key(&release);
+                }
+            }
+        }
+        if let Some(w) = &mut self.window {
+            w.focused = focused;
+            // 失焦时渲染器画空心光标。
+            w.renderer.set_focused(focused);
+        }
+        self.redraw();
+        if let Some(pane) = self.active_pane() {
+            pane.focus(focused);
+        }
+        if focused {
+            self.mark_active_seen();
+        }
+    }
+
+    pub fn occlusion_changed(&mut self, win: WindowId, occluded: bool) {
+        if !self.is_window(win) {
+            return;
+        }
+        if let Some(w) = &mut self.window {
+            w.occluded = occluded;
+            // 遮挡期间渲染器的 next_wakeup 返回 None，动画不会让事件循环空转。
+            w.renderer.set_occluded(occluded);
+        }
+        // 重新可见时补画一帧。
+        if !occluded {
+            self.redraw();
+        }
+    }
+
+    /// 一次按键（中立类型，前端翻译好）。
+    pub fn key(&mut self, win: WindowId, input: KeyInput) {
+        if self.is_window(win) {
+            self.handle_key(input);
+        }
+    }
+
+    /// 换掉活动 pane 的预编辑；None 是清掉。
+    pub fn preedit(&mut self, win: WindowId, preedit: Option<Preedit>) {
+        if self.is_window(win) {
+            self.ime_preedit(preedit);
+        }
+    }
+
+    /// 输入法提交。
+    pub fn commit_text(&mut self, win: WindowId, text: &str) {
+        if self.is_window(win) {
+            self.ime_commit(text);
+        }
+    }
+
+    /// 指针移动到 `pos`（物理像素，view 左上角原点）。
+    pub fn pointer_moved(&mut self, win: WindowId, pos: (f64, f64)) {
+        if self.is_window(win) {
+            self.hover(pos);
+        }
+    }
+
+    pub fn pointer_left(&mut self, win: WindowId) {
+        if !self.is_window(win) {
+            return;
+        }
+        self.pointer = None;
+        self.set_hover(None);
+        if std::mem::take(&mut self.scrollbar.hover) {
+            self.redraw();
+        }
+        if let Some(w) = &mut self.window
+            && w.tab_hover.take().is_some()
+        {
+            self.redraw();
+        }
+    }
+
+    pub fn scroll_wheel(&mut self, win: WindowId, delta: crate::mouse::ScrollDelta) {
+        if self.is_window(win) {
+            self.wheel(delta);
+        }
+    }
+
+    /// 鼠标按键。`button` 为 None 是内核不认识的键（只用来打断 tab 上的双击）。
+    pub fn mouse_button(
+        &mut self,
+        win: WindowId,
+        button: Option<kelp_core::MouseButton>,
+        pressed: bool,
+    ) {
+        if !self.is_window(win) {
+            return;
+        }
+        match (button, pressed) {
+            (Some(kelp_core::MouseButton::Left), true) => self.click(),
+            (Some(kelp_core::MouseButton::Left), false) => {
+                self.release_click();
+                self.grid_release(kelp_core::MouseButton::Left);
+            }
+            (button, pressed) => {
+                if pressed {
+                    // 右键、中键也打断 tab 上的双击。
+                    self.tab_presses.interrupt();
+                }
+                if let Some(button) = button {
+                    if pressed {
+                        self.grid_press(button);
+                    } else {
+                        self.grid_release(button);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 窗口尺寸变了（物理像素）。进出全屏也会来一次，前端在这之前推好标题栏几何。
+    pub fn resized(&mut self, win: WindowId, size: (u32, u32)) {
+        if !self.is_window(win) {
+            return;
+        }
+        if let Some(w) = &mut self.window {
+            w.renderer.resize(size);
+        }
+        self.relayout();
+        if let Some(w) = &mut self.window {
+            let grid = w.renderer.grid_size_for(w.chrome.grid);
+            w.grid.update(grid);
+        }
+        // 当场画一帧，不等下一轮 tick：渲染端在改尺寸后的一小段时间里同步 present
+        // （kelp-render gpu/layer.rs），只有在这个事件里画，新的一帧才和窗口的尺寸变化
+        // 落在同一个 Core Animation 事务里，拖动边缘时内容不会落后、抖动。render 开头
+        // 的 apply_pending_grid 让内核先 reflow、子进程收到新尺寸（行列数没变时
+        // Pane::resize 什么也不发），同时取走待处理的网格，tick 不会再为它
+        // 重画一次。这里也不调 grid_changed，免得再请求一帧。
+        // 窗口被遮挡时不画（redraw() 也这样判断）：这时 acquire 可能一直等到超时
+        // （每次约 1 s），只让内核 reflow、子进程拿到新尺寸。
+        // TODO: tab 很多、scrollback 很大时拖动可能卡：可以只同步 resize 活动 pane，
+        // 后台 pane 留到 tick。
+        if self.window.as_ref().is_some_and(|w| w.occluded) {
+            self.apply_pending_grid();
+        } else {
+            self.render();
+        }
+    }
+
+    /// scale factor 变了。前端在这之前推好标题栏几何；随后还会来一次 [`Session::resized`]。
+    pub fn scale_changed(&mut self, win: WindowId, scale_factor: f64) {
+        if !self.is_window(win) {
+            return;
+        }
+        info!("scale factor changed to {scale_factor}");
+        let applied = self
+            .window
+            .as_mut()
+            .map(|w| w.renderer.set_scale_factor(scale_factor));
+        match applied {
+            Some(Ok(_)) => {
+                if let Some(w) = &mut self.window {
+                    w.scale = scale_factor;
+                }
+                self.relayout();
+                if let Some(w) = &self.window {
+                    let grid = w.renderer.grid_size_for(w.chrome.grid);
+                    self.grid_changed(grid);
+                }
+            }
+            Some(Err(err)) => warn!("failed to apply scale factor {scale_factor}: {err:#}"),
+            None => {}
+        }
+    }
+
+    /// 画一帧。
+    pub fn frame(&mut self, win: WindowId) {
+        if self.is_window(win) {
+            self.render();
+        }
+    }
+
+    /// 前端被 [`MainQueue`] 的 waker 叫醒了：取走这一批，按发送顺序处理。处理时新发来的消息
+    /// 留到下一批。
+    pub fn process_main_queue(&mut self) {
+        let mut batch = std::mem::take(&mut self.main_batch);
+        self.main_queue.take_into(&mut batch);
+        for msg in batch.drain(..) {
+            self.main_message(msg);
+        }
+        self.main_batch = batch;
+    }
+
+    /// 定时的醒来到点了（前端按 [`Session::tick`] 给的时间定时）：失败帧的重试到点就重画。
+    pub fn timer_fired(&mut self) {
+        self.redraw_if_due();
+        self.redraw();
+    }
+
+    /// 每轮事件处理完调一次：处理到点的定时事情，同步 tab 栏、tooltip、Dock 等，返回下次要
+    /// 醒来的时间（None 是只等事件）。
+    pub fn tick(&mut self, now: Instant) -> Option<Instant> {
+        // agent 的定时事情（融合窗口结束、补探测）不受窗口遮挡影响，单独排。
+        if self.agent_wake_at.is_some_and(|t| t <= now) {
+            self.agent_timers(now);
+        }
+        if self.autoscroll_at.is_some_and(|t| t <= now) {
+            self.autoscroll(now);
+        }
+        // 滚动停下一秒：藏起滚动条（重画一次，之后不再定时）。
+        if self.scrollbar.expire(now) {
+            self.redraw();
+        }
+        // 光标或闪烁的字亮灭到了切换的时刻：重画（只改光标那一格、有闪烁字的那几行）。
+        if self.blink_wake_at.is_some_and(|t| t <= now) {
+            self.redraw();
+        }
+        let blinking = self.active_pane().is_some_and(Pane::cursor_blinks);
+        let paused = self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.occluded || w.gpu.lost());
+        self.blink_wake_at = blink_wake(&self.blink, blinking, self.text_blinking, paused, now);
+        self.agent_wake_at = self.panes.values().filter_map(|p| p.agent_wake(now)).min();
+        if self.reload_debounce.take_due(now) {
+            self.reload_config(false);
+        }
+        self.apply_font_size();
+        self.relayout_if_changed();
+        self.sync_tab_scroll();
+        self.update_tooltip();
+        self.note_missing_nerd_font();
+        #[cfg(target_os = "macos")]
+        self.sync_attention(now);
+        // 一轮事件里的多次 Resized 合并成一次 reflow；resize 完要重画，新露出的区域才会出现。
+        if self.apply_pending_grid() {
+            self.redraw();
+        }
+        // tab 上有 spinner 时，渲染器给出下一帧的时间；没有动画（或窗口被遮挡）时一直等事件。
+        // 窗口被遮挡时不画，渲染器给的动画时间也就不会往前走，照着它定时会空转、CPU 跑满。
+        // 这时只等事件，Occluded(false) 会触发重画。
+        let plan = self.window.as_ref().map_or(Wake::Wait, |w| {
+            // GPU 设备丢了以后和被遮挡一样：不画，动画、重试都不定时，而且根本不去问渲染器
+            // 的动画时间（设备丢失时转着的 spinner 会一直报一个已经过去的时间）。
+            window_wake(
+                w.occluded || w.gpu.lost(),
+                || w.renderer.next_wakeup(),
+                w.retry.at(),
+                Instant::now(),
+            )
+        });
+        match plan {
+            Wake::At(t) => next_wake(Some(t), self.timers()),
+            Wake::Now => {
+                self.redraw_if_due();
+                self.redraw();
+                next_wake(None, self.timers())
+            }
+            Wake::Wait => next_wake(None, self.timers()),
+        }
+    }
+}
+
+/// 这一帧之后要不要再画一帧（经 [`FrameRetry`] 决定马上画还是退避）。
+/// - NeedsRedraw：字形还在 worker 里，或者 present 超时、surface 失效后重试仍失败；
+/// - Skipped(Reconfigured | Timeout)：渲染器现在对外报成 NeedsRedraw，这里留着以防万一；
+/// - Occluded：等 `Occluded(false)` 再画；SyncHeld：内核同步输出结束时会发 Damage。
+fn needs_another_frame(outcome: FrameOutcome) -> bool {
+    matches!(
+        outcome,
+        FrameOutcome::NeedsRedraw(_)
+            | FrameOutcome::Skipped(SkipReason::Reconfigured | SkipReason::Timeout)
+    )
+}
+
+/// 一次要告诉用户的配置问题（[`Session::report_problems`]）。装不上的字体的说明在后台补在后面，
+/// 主题的问题在结束时接上（[`ProblemNotices::finish`]）。
+#[derive(Clone, Debug)]
+pub struct ProblemReport {
+    problems: Vec<String>,
+    /// 提示末尾的说明（[`STARTUP_CLOSING`]、[`KEPT_PREVIOUS`]）。
+    closing: Option<&'static str>,
+    kind: ReportKind,
+}
+
+/// 报告从哪里来，决定什么时候提示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportKind {
+    /// 启动：有问题就提示。
+    Startup,
+    /// 重载：有新问题，或者是手动重载（`manual`）时才提示。
+    Reload { manual: bool },
+}
+
+impl ReportKind {
+    /// 还没提示的 `self` 被 `newer` 取代：新报告接着 `self` 该有的提示。被取代的是启动报告时
+    /// 按启动的规则；手动重载被自动重载取代时仍按手动。否则"启动后几秒内配置文件变了"、
+    /// "手动 Reload 后紧跟着一次自动重载"时，该有的提示会丢。
+    fn absorb(self, newer: ReportKind) -> ReportKind {
+        match (self, newer) {
+            (ReportKind::Startup, _) | (_, ReportKind::Startup) => ReportKind::Startup,
+            (ReportKind::Reload { manual: a }, ReportKind::Reload { manual: b }) => {
+                ReportKind::Reload { manual: a || b }
+            }
+        }
+    }
+}
+
+/// 配置问题的提示，Session 之外可测：
+/// - 每次报告 [`begin`](Self::begin) 拿一个代号，结束时只认最新的代号，旧的结果（后台算完
+///   得晚的）直接丢掉；
+/// - 被取代的报告还没提示时，它的种类并进新报告（[`ReportKind::absorb`]）；
+/// - 记下报过的问题（[`config::problem_keys`] 的口径，去掉结尾说明），重载时问题没变就不弹。
+#[derive(Debug)]
+struct ProblemNotices {
+    latest: u64,
+    /// 最新那次报告还没结束时，它（并过被取代的）的种类。
+    pending: Option<ReportKind>,
+    reported: Vec<String>,
+}
+
+impl ProblemNotices {
+    /// `reported`：启动前已经算报过的问题（读配置时发现的）。
+    fn new(reported: Vec<String>) -> Self {
+        ProblemNotices {
+            latest: 0,
+            pending: None,
+            reported,
+        }
+    }
+
+    /// 开始一次报告。之前还没结束的报告就此作废。
+    fn begin(&mut self, kind: ReportKind) -> Begun {
+        self.latest += 1;
+        let merged = match self.pending {
+            Some(earlier) => earlier.absorb(kind),
+            None => kind,
+        };
+        self.pending = Some(merged);
+        Begun {
+            generation: self.latest,
+            takes_over_startup: merged == ReportKind::Startup && kind != ReportKind::Startup,
+        }
+    }
+
+    /// 结束一次报告：接上现在的主题问题 `theme`，记下报过的问题。要提示时返回提示的正文；
+    /// 代号不是最新的（已经被取代）时什么也不做，返回 None。
+    fn finish(
+        &mut self,
+        generation: u64,
+        report: ProblemReport,
+        theme: &[String],
+    ) -> Option<String> {
+        if generation != self.latest {
+            return None;
+        }
+        let kind = self.pending.take()?;
+        let mut problems = report.problems;
+        problems.extend(theme.iter().cloned());
+        let keys = config::problem_keys(&problems);
+        let show = match kind {
+            ReportKind::Startup => !problems.is_empty(),
+            ReportKind::Reload { manual } => reload::should_report(&keys, &self.reported, manual),
+        };
+        // 要不要提示看并过的种类；记日志、截断看这次报告自己从哪里来：启动时读配置已经记过、
+        // 截断过，重载的问题要在这里做（取代了启动报告的重载也一样）。
+        if let ReportKind::Reload { .. } = report.kind {
+            config::cap(&mut problems);
+            for problem in &problems {
+                warn!("config: {}", crate::sanitize::clean(problem, 300));
+            }
+        }
+        self.reported = keys;
+        show.then(|| config_problem_detail(&problems, report.closing))
+    }
+
+    /// 系统换了明暗、主题重新选过：报过的问题里换掉主题那部分，下次重载才能和它比。
+    fn replace_theme(&mut self, old: &[String], new: &[String]) {
+        self.reported = reload::replace_theme_problems(
+            &self.reported,
+            &config::problem_keys(old),
+            &config::problem_keys(new),
+        );
+    }
+}
+
+/// [`ProblemNotices::begin`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Begun {
+    generation: u64,
+    /// 取代了还没结束的启动报告。启动报告里装不上的字体会随它作废，这次要带上。
+    takes_over_startup: bool,
+}
+
+impl Begun {
+    /// 这次报告要说明的装不上的字体。重载没换字体时自己没有这一项（`own` 为空）；取代了
+    /// 启动报告时，改用渲染器现在装不上的（`current`），否则启动时的字体问题就丢了。
+    fn missing_fonts(self, own: Vec<String>, current: impl FnOnce() -> Vec<String>) -> Vec<String> {
+        if self.takes_over_startup && own.is_empty() {
+            current()
+        } else {
+            own
+        }
+    }
+}
+
+/// 在后台线程上把装不上的字体的说明补进报告（[`Session::report_problems`]）。
+type FontJob = Box<dyn FnOnce() -> ProblemReport + Send>;
+
+/// 把装不上的字体的说明补进报告。猜写错的名字要列已安装的字体（`installed`，正式代码里是
+/// [`installed_font_families`]），交给 `spawn` 在后台跑；起不了线程时（`spawn` 返回 Err）在这里
+/// 补上不带猜名的说明，返回 Some 让调用方马上结束报告。列字体时 panic 也退回不带猜名的说明。
+fn with_font_problems(
+    report: ProblemReport,
+    missing: Vec<String>,
+    family: String,
+    installed: fn() -> Vec<String>,
+    spawn: impl FnOnce(FontJob) -> std::io::Result<()>,
+) -> Option<ProblemReport> {
+    let fallback = (report.clone(), missing.clone(), family.clone());
+    let job: FontJob = Box::new(move || {
+        let mut report = report;
+        let hinted = std::panic::catch_unwind(|| font_problems(&missing, &family, installed));
+        report.problems.extend(match hinted {
+            Ok(problems) => problems,
+            Err(_) => {
+                warn!(
+                    "listing the installed fonts panicked; reporting missing fonts without hints"
+                );
+                font_problems(&missing, &family, Vec::new)
+            }
+        });
+        report
+    });
+    if let Err(err) = spawn(job) {
+        warn!("could not start the font hint thread: {err}");
+        let (mut report, missing, family) = fallback;
+        report
+            .problems
+            .extend(font_problems(&missing, &family, Vec::new));
+        return Some(report);
+    }
+    None
+}
+
+/// 换字体的结果：换不上的问题，以及渲染器装不上的字体（说明在 [`Session::report_problems`] 里算）。
+#[derive(Debug, Default)]
+struct FontOutcome {
+    problems: Vec<String>,
+    missing: Vec<String>,
+}
+
+/// 渲染器装不上的字体（主字体和回退列表里的）→ 给用户看的说明。主字体装不上时渲染器已经
+/// 改用 Menlo；回退列表里的直接跳过。`installed` 给出已安装的族名，只在有字体装不上时才调，
+/// 用来猜用户想写的是哪个字体（[`font_hint`]）。
+///
+/// 同一个字体既是 family 又在回退列表里时，渲染器会报两次：第一次按主字体说，之后的按
+/// 回退字体说（复查发现两条都说 "using Menlo"）。
+fn font_problems(
+    missing: &[String],
+    family: &str,
+    installed: impl FnOnce() -> Vec<String>,
+) -> Vec<String> {
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let installed = installed();
+    let mut family_reported = false;
+    missing
+        .iter()
+        .map(|name| {
+            let mut problem = if !family_reported && name.eq_ignore_ascii_case(family) {
+                family_reported = true;
+                format!("Font not found: {name}, using Menlo")
+            } else {
+                format!("Fallback font not found: {name}, skipped")
+            };
+            if let Some(hint) = font_hint(name, &installed) {
+                problem.push_str(". ");
+                problem.push_str(&hint);
+            }
+            problem
+        })
+        .collect()
+}
+
+/// 前缀匹配时最多列几个族名。
+const MAX_HINTED_FAMILIES: usize = 3;
+
+/// 找不到的字体名像是哪种写错了，None 时不知道。CoreText 认族名、全名和 PostScript 名，
+/// 下面两种写法它都找不到（docs/design/kelp-render.md）：
+/// - 结尾带字号，iTerm2 的写法："Maple Mono NF CN Medium 13"。去掉数字后是装了的字体才建议
+///   去掉字号：正好是族名，或者是族名后面跟着字重之类的词、又不是更长族名的开头；
+/// - 只写了族名的前面一段："Maple Mono"，装的是 "Maple Mono NF CN"。带字号时拿去掉数字的
+///   名字找。
+///
+/// 本地化的族名（"苹方-简"）对不上 `installed` 里的英文族名，不提示。
+fn font_hint(name: &str, installed: &[String]) -> Option<String> {
+    let mut name = name.trim();
+    let mut sized = false;
+    if let Some((rest, last)) = name.rsplit_once(' ')
+        && last.parse::<f64>().is_ok_and(f64::is_finite)
+    {
+        name = rest.trim_end();
+        sized = true;
+    }
+    if name.is_empty() {
+        return None;
+    }
+    let mut longer: Vec<&str> = installed
+        .iter()
+        .map(String::as_str)
+        .filter(|f| f.len() > name.len() && starts_with_words(f, name))
+        .collect();
+    let exact = installed.iter().any(|f| f.eq_ignore_ascii_case(name));
+    let styled = installed.iter().any(|f| starts_with_words(name, f));
+    if sized && (exact || (longer.is_empty() && styled)) {
+        return Some(format!("Font names don't include a size; try \"{name}\""));
+    }
+    if longer.is_empty() {
+        return None;
+    }
+    longer.sort_unstable_by_key(|f| (f.len(), *f));
+    longer.dedup();
+    let shown: Vec<String> = longer
+        .iter()
+        .take(MAX_HINTED_FAMILIES)
+        .map(|f| format!("\"{f}\""))
+        .collect();
+    let more = longer.len().saturating_sub(MAX_HINTED_FAMILIES);
+    let list = match more {
+        0 => shown.join(", "),
+        n => format!("{} and {n} more", shown.join(", ")),
+    };
+    Some(format!(
+        "Installed families starting with \"{name}\": {list}"
+    ))
+}
+
+/// `text` 是不是 `words` 本身，或者以 `words` 加空格开头，不分大小写（只比 ASCII）。
+fn starts_with_words(text: &str, words: &str) -> bool {
+    text.get(..words.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(words))
+        && (text.len() == words.len() || text[words.len()..].starts_with(' '))
+}
+
+/// 已安装字体的族名，给 [`font_problems`] 猜写错的字体名用。只在有字体装不上时调，在后台
+/// 线程上（[`Session::report_problems`]）。【实测】debug 构建，207 个族：先像渲染器那样建
+/// `CoreTextFonts` 再第一次调，6.5–11.7 ms；没加载过字体的进程里第一次 0.8–2.7 s（机器很忙时
+/// 量的）。kelp-b1 另外量到 42–54 ms。都可能超过一帧，所以不放在主线程。
+fn installed_font_families() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        kelp_render::installed_font_families()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// 提示框里的说明：最多列 [`MAX_SHOWN_PROBLEMS`] 条，每条清理过（里面可能引用了文件内容）。
+/// `closing` 另起一段，说明这些问题整体怎么处理的。
+fn config_problem_detail(problems: &[String], closing: Option<&str>) -> String {
+    let mut lines: Vec<String> = problems
+        .iter()
+        .take(MAX_SHOWN_PROBLEMS)
+        .map(|p| crate::sanitize::clean(p, 300))
+        .collect();
+    if problems.len() > MAX_SHOWN_PROBLEMS {
+        lines.push(format!("and {} more", problems.len() - MAX_SHOWN_PROBLEMS));
+    }
+    if let Some(closing) = closing.filter(|_| !problems.is_empty()) {
+        lines.push(String::new());
+        lines.push(closing.to_owned());
+    }
+    lines.join("\n")
+}
+
+const STARTUP_CLOSING: &str = "Kelp started with defaults where a setting could not be used.";
+const KEPT_PREVIOUS: &str = "Kelp kept the previous settings.";
+
+const SETTINGS_NOT_APPLIED: &str = "Some settings could not be applied";
+
+const MAX_SHOWN_PROBLEMS: usize = 8;
+const NERD_FONT_MISSING: &str =
+    "Some icons need a Nerd Font. Install one, or add one to font.fallback.";
+/// Cmd+= / Cmd+- 每次改多少 pt。
+const FONT_SIZE_STEP: f32 = 1.0;
+
+/// 在 `tabs` 里给新 tab 占位，返回新 tab 和取工作目录的来源 tab。`after` 是 tab 右键菜单里
+/// 被点的 tab（New tab、Duplicate tab）：插在它右边，目录也从它取，不是活动 tab。⌘T 没有
+/// `after`：插在活动 tab 右边，从开之前的活动 tab 取。第一个 tab 没有来源。
+fn place_new_tab(tabs: &mut TabList, after: Option<TabId>) -> (TabId, Option<TabId>) {
+    let source = after.or(tabs.active());
+    let id = match after {
+        Some(after) => tabs.open_after(after),
+        None => tabs.open(),
+    };
+    (id, source)
+}
+
+/// tab 右键菜单的一项要做的事。都作用在被点的 tab 上，不是活动 tab。New tab 和 Duplicate
+/// tab 现在做的事一样（kelp-shell.md §10.6）：在被点的 tab 右边开新 tab，目录从它取。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabMenuAction {
+    OpenAfter(TabId),
+    Rename(TabId),
+    Close(TabId),
+    CloseOthers(TabId),
+    /// Close tabs to the right（竖排时 below）。
+    CloseAfter(TabId),
+}
+
+fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuAction> {
+    Some(match item {
+        Item::NewTab | Item::DuplicateTab => TabMenuAction::OpenAfter(clicked),
+        Item::RenameTab => TabMenuAction::Rename(clicked),
+        Item::CloseTab => TabMenuAction::Close(clicked),
+        Item::CloseOtherTabs => TabMenuAction::CloseOthers(clicked),
+        Item::CloseTabsAfter => TabMenuAction::CloseAfter(clicked),
+        Item::Copy
+        | Item::Paste
+        | Item::SelectAll
+        | Item::OpenLink
+        | Item::CopyLink
+        | Item::MoveTabsTop
+        | Item::MoveTabsLeft
+        | Item::MoveTabsRight => {
+            return None;
+        }
+    })
+}
+
+/// 按键查过命令表以后怎么走（[`key_command`]）。
+#[derive(Debug, PartialEq, Eq)]
+enum KeyCommand {
+    /// 交给 `Session::perform`。
+    Perform(Action),
+    /// 处理完了（或者吃掉），不交给程序。
+    Done,
+    /// 照普通按键交给内核编码。
+    Encode,
+}
+
+/// 按键路径上的命令分发。Clear to start 在这里直接做（`clear` 对活动 pane 清屏），不走
+/// perform：其他平台的 Ctrl+Shift+K 在 alt screen 上内核不清屏（Ignored），按键照普通按键
+/// 交给程序。macOS 上永远不交还（方案 A，见 perform 里 ClearToStart 的注释），⌘K 平时也
+/// 走不到这里，菜单的 key equivalent 先吃掉了。
+fn key_command(
+    platform: Platform,
+    dispatch: Dispatch,
+    clear: impl FnOnce() -> Option<kelp_core::ClearOutcome>,
+) -> KeyCommand {
+    match dispatch {
+        Dispatch::Run(Action::ClearToStart) => {
+            let outcome = clear();
+            if platform == Platform::Other && outcome == Some(kelp_core::ClearOutcome::Ignored) {
+                KeyCommand::Encode
+            } else {
+                KeyCommand::Done
+            }
+        }
+        Dispatch::Run(action) => KeyCommand::Perform(action),
+        Dispatch::Swallow => KeyCommand::Done,
+        Dispatch::Unbound => KeyCommand::Encode,
+    }
+}
+
+/// 闪烁下一次要醒来的时刻：光标（`blinking`）和闪烁的字（`has_text`，上一帧画出来的）
+/// 两个翻转时刻里较早的那个，只占一个定时器。`paused`：窗口被遮挡（看不见，也不画）或者
+/// GPU 设备丢了（不再画）时不定时醒来；重新可见时那一帧会按当时的相位画，之后接着排。
+fn blink_wake(
+    blink: &crate::blink::Blink,
+    blinking: bool,
+    has_text: bool,
+    paused: bool,
+    now: Instant,
+) -> Option<Instant> {
+    if paused {
+        return None;
+    }
+    let cursor = blink.next_change(blinking, now);
+    let text = blink.next_text_change(has_text, now);
+    cursor.into_iter().chain(text).min()
+}
+
+/// 新 tab（⌘T、New tab、Duplicate tab）的工作目录：来源 tab 的工作目录
+/// （[`Pane::working_dir`]），没有来源（第一个 tab）或者都读不到时用主目录。主目录也不在时
+/// 是 None（继承 Kelp 进程的）。
+fn new_tab_cwd(
+    source: Option<std::path::PathBuf>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    source.or_else(|| home.filter(|p| p.is_dir()))
+}
+
+/// 右键菜单是在哪里弹的（菜单项要作用在它上面，不一定是活动 tab）。
+#[derive(Clone, Debug)]
+enum ContextTarget {
+    Tab(TabId),
+    /// tab 栏的空白处。
+    TabBar,
+    /// 终端区域；`link` 是右键时指针下的链接。
+    Grid {
+        tab: TabId,
+        link: Option<Arc<str>>,
+    },
+}
+
+/// Rename 的 sheet 原样确认了程序设的标题：不算起名字，否则之后程序再改标题就不跟着变了。
+/// `prefill` 是预填的 `pane.title`，已经是 [`crate::tabbar::display_title`] 处理过的样子；
+/// `name` 按存名字时的同一个函数处理后再比（`Pane::set_custom_title`），两边才一致。
+fn keeps_program_title(custom: Option<&str>, prefill: &str, name: &str) -> bool {
+    custom.is_none() && crate::tabbar::display_title(name) == prefill
+}
+
+/// tab 上的双击（重命名）：同一个 tab 上两次按下，间隔不超过系统的双击间隔，中间没有点过
+/// 别处。
+#[derive(Debug, Default)]
+struct TabPresses {
+    last: Option<(TabId, Instant)>,
+}
+
+impl TabPresses {
+    /// 在 `tab` 上按下，返回这次是不是双击。三击不算第二次双击。
+    fn press(&mut self, tab: TabId, now: Instant, interval: Duration) -> bool {
+        let double = self
+            .last
+            .is_some_and(|(t, at)| t == tab && now.duration_since(at) <= interval);
+        self.last = if double { None } else { Some((tab, now)) };
+        double
+    }
+
+    /// 点了别处（终端、tab 栏空白、右键）。
+    fn interrupt(&mut self) {
+        self.last = None;
+    }
+}
+
+/// 渲染要的醒来时间和其他定时取早的那个；都没有就只等事件。
+fn next_wake(render: Option<Instant>, timers: Option<Instant>) -> Option<Instant> {
+    render.into_iter().chain(timers).min()
+}
+
+/// 按下和松开都落在同一个 tab 的 × 上才关它。`released` 是松开时指针下那个 × 所属的 tab。
+fn close_on_release(pressed: Option<TabId>, released: Option<TabId>) -> Option<TabId> {
+    match (pressed, released) {
+        (Some(p), Some(r)) if p == r => Some(p),
+        _ => None,
+    }
+}
+
+/// 渲染失败（surface 失效、超时）之后多久再画：前 3 次立即重试，之后 50 ms 起翻倍，最多 1 s。
+/// 成功画出一帧就清零。
+#[derive(Debug, Default)]
+struct FrameRetry {
+    failures: u32,
+    at: Option<Instant>,
+}
+
+impl FrameRetry {
+    const IMMEDIATE: u32 = 3;
+
+    /// 记一次失败。返回 true 表示马上重画；false 表示等 `at()` 到了再画。
+    fn failed(&mut self, now: Instant) -> bool {
+        self.failures += 1;
+        if self.failures <= Self::IMMEDIATE {
+            self.at = None;
+            return true;
+        }
+        let exp = (self.failures - Self::IMMEDIATE - 1).min(5);
+        let delay = Duration::from_millis(50 << exp).min(Duration::from_secs(1));
+        self.at = Some(now + delay);
+        false
+    }
+
+    fn succeeded(&mut self) {
+        self.failures = 0;
+        self.at = None;
+    }
+
+    fn at(&self) -> Option<Instant> {
+        self.at
+    }
+
+    /// 定时的重试到点了：清掉时间点，返回 true 表示该画了。
+    fn take_due(&mut self, now: Instant) -> bool {
+        if self.at.is_some_and(|t| t <= now) {
+            self.at = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// tab 栏上次构建时的输入，变了才重建。
+#[derive(Debug, PartialEq)]
+struct TabBarKey {
+    tabs: Vec<(TabId, u64, bool, Option<TabStatus>, bool)>,
+    active: usize,
+    hovered: Option<Hit>,
+    /// tab 栏的矩形和给红绿灯让出的起点。
+    bar: Option<(TabPlacement, Rect, f32, Option<Rect>)>,
+    scroll: f32,
+    /// 拖动中的 tab 和它现在画在哪里（其他 tab 的位置由它推出来）。
+    drag: Option<(usize, Option<Rect>)>,
+    /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
+    colors: UiColors,
+}
+
+/// 当前网格和是否有还没应用到 pane 的变化。拖动窗口时一轮事件里会来很多次 Resized，
+/// 只记下最后一个，统一应用一次。
+#[derive(Debug)]
+struct GridState {
+    current: GridSize,
+    pending: bool,
+}
+
+impl GridState {
+    fn new(grid: GridSize) -> Self {
+        Self {
+            current: grid,
+            pending: false,
+        }
+    }
+
+    fn current(&self) -> GridSize {
+        self.current
+    }
+
+    fn update(&mut self, grid: GridSize) {
+        if grid != self.current {
+            self.current = grid;
+            self.pending = true;
+        }
+    }
+
+    /// 有待应用的网格就取走它，同一个变化只返回一次。
+    fn take_pending(&mut self) -> Option<GridSize> {
+        std::mem::take(&mut self.pending).then_some(self.current)
+    }
+}
+
+/// 读标题栏几何，拼出 [`chrome::layout`] 的输入。网格的最小宽度按现在的格子宽度算，
+/// 换字体、字号之后 `relayout_if_changed` 会跟着重排。
+fn chrome_input(
+    titlebar: &TitlebarMetrics,
+    scale: f64,
+    renderer: &Renderer,
+    config: &WindowConfig,
+) -> ChromeInput {
+    let buttons = titlebar
+        .buttons
+        .map(|b| Rect::new(b.x as f32, b.y as f32, b.w as f32, b.h as f32));
+    let window_rect = renderer.window_rect();
+    let cell_w = f32::from(renderer.cell_metrics().cell_w) / scale as f32;
+    let padding = RenderConfig::default().padding;
+    ChromeInput {
+        width: window_rect.w,
+        height: window_rect.h,
+        placement: config.tab_position,
+        titlebar_height: titlebar.height as f32,
+        fullscreen: titlebar.fullscreen,
+        buttons,
+        sidebar_width: config.sidebar_width,
+        min_grid_width: chrome::MIN_GRID_COLUMNS * cell_w + 2.0 * padding,
+    }
+}
+
+/// tab 栏（和竖排时的标题条）用的颜色：窗口失焦时底色换成 `chrome_inactive_bg`，像原生
+/// 标题栏那样降低和内容区的反差：浅色主题变淡，深色主题变暗（kelp-shell.md §8.5）。tab 的
+/// 文字颜色不变。
+fn chrome_colors(ui: &UiColors, focused: bool) -> UiColors {
+    let mut colors = ui.clone();
+    if !focused {
+        colors.tab_bar_bg = ui.chrome_inactive_bg;
+    }
+    colors
+}
+
+/// 窗口背景色用终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。
+fn background_rgb(theme: &Theme) -> [u8; 3] {
+    let bg = theme.terminal.bg;
+    [bg.r, bg.g, bg.b]
+}
+
+/// 上次露出活动 tab 之后，活动 tab、tab 数和布局都没变。
+fn revealed(w: &WindowState, count: usize, active: usize) -> bool {
+    matches!(&w.tab_revealed, Some((a, c, chrome)) if (*a, *c) == (active, count) && *chrome == w.chrome)
+}
+
+/// 窗口的最小尺寸：网格至少 [`chrome::MIN_GRID_COLUMNS`] 列、[`chrome::MIN_GRID_ROWS`] 行，
+/// 跟着现在的字号走。
+fn min_window_size(w: &WindowState) -> (f32, f32) {
+    let scale = w.scale as f32;
+    let cell_h = f32::from(w.renderer.cell_metrics().cell_h) / scale;
+    let padding = RenderConfig::default().padding;
+    chrome::min_size(
+        &w.chrome_input,
+        chrome::MIN_GRID_ROWS * cell_h + 2.0 * padding,
+    )
+}
+
+fn tab_layout(w: &WindowState, count: usize, active: usize) -> tabbar::Layout {
+    tabbar::layout_for(&w.chrome, count, tab_scroll(w, count, active))
+}
+
+/// tab 栏现在的平移量。活动 tab、tab 数或布局变了还没同步（[`Session::sync_tab_scroll`]）时，
+/// 按露出活动 tab 算，所以画出来的和点击时算的总是同一个布局。
+fn tab_scroll(w: &WindowState, count: usize, active: usize) -> f32 {
+    if revealed(w, count, active) {
+        w.tab_scroll
+    } else {
+        tabbar::reveal(&w.chrome, count, active, w.tab_scroll)
+    }
+}
+
+/// 第一个格子左上角在窗口里的物理像素坐标：网格区域的原点加上留白，算法和渲染器的
+/// `Frame::pane` 一致（逻辑坐标乘 scale 后四舍五入，再加四舍五入过的留白）。
+fn grid_origin_px(grid: Rect, scale_factor: f64) -> (u32, u32) {
+    let s = scale_factor as f32;
+    let pad = (RenderConfig::default().padding as f64 * scale_factor).round() as u32;
+    let x = (grid.x * s).round().max(0.0) as u32;
+    let y = (grid.y * s).round().max(0.0) as u32;
+    (x + pad, y + pad)
+}
+
+/// 窗口内的物理像素坐标 → 视口里的格子。`origin` 是第一个格子的左上角。落在留白、
+/// tab 栏或网格外面时返回 `None`。
+fn cell_at(
+    pos: (f64, f64),
+    origin: (u32, u32),
+    cell: (u16, u16),
+    grid: GridSize,
+) -> Option<ViewPoint> {
+    let x = pos.0 - f64::from(origin.0);
+    let y = pos.1 - f64::from(origin.1);
+    if x < 0.0 || y < 0.0 || cell.0 == 0 || cell.1 == 0 {
+        return None;
+    }
+    let col = (x / f64::from(cell.0)) as u32;
+    let row = (y / f64::from(cell.1)) as u32;
+    (col < u32::from(grid.cols) && row < u32::from(grid.rows)).then_some(ViewPoint {
+        row: row as u16,
+        col: col as u16,
+    })
+}
+
+/// 网格中心的物理像素坐标（窗口坐标）：没有指针位置时的滚轮事件当作发生在这里。
+fn grid_center_px(origin: (u32, u32), cell: (u16, u16), grid: GridSize) -> (f64, f64) {
+    (
+        f64::from(origin.0) + f64::from(cell.0) * f64::from(grid.cols) / 2.0,
+        f64::from(origin.1) + f64::from(cell.1) * f64::from(grid.rows) / 2.0,
+    )
+}
+
+/// 和 [`cell_at`] 一样，但指针在网格外（留白、窗口边上）时贴到最近的格子上；同时给出相对
+/// 网格原点的物理像素（SGR-Pixels 用）。滚轮上报和拖动选区要一个落在网格里的点。
+fn cell_clamped(
+    pos: (f64, f64),
+    origin: (u32, u32),
+    cell: (u16, u16),
+    grid: GridSize,
+) -> (ViewPoint, (u32, u32)) {
+    let x = (pos.0 - f64::from(origin.0)).max(0.0);
+    let y = (pos.1 - f64::from(origin.1)).max(0.0);
+    let index = |v: f64, size: u16, count: u16| {
+        let i = if size == 0 { 0.0 } else { v / f64::from(size) };
+        (i as u32).min(u32::from(count.saturating_sub(1))) as u16
+    };
+    (
+        ViewPoint {
+            row: index(y, cell.1, grid.rows),
+            col: index(x, cell.0, grid.cols),
+        },
+        (x as u32, y as u32),
+    )
+}
+
+/// Cmd+点击一个 OSC 8 链接时怎么处理。链接显示的文字和真实 URI 可以完全不同（显示成
+/// https，实际指向 `file:///…/X.app`），所以只按真实 URI 判断。
+#[derive(Debug, PartialEq, Eq)]
+enum LinkAction {
+    /// 不带 userinfo 的 http、https：直接交给浏览器。
+    Open,
+    /// 本机的 `file:` URI：只在 Finder 里显示，不打开，免得点一下就运行了 `.app` 或 `.command`。
+    Reveal(std::path::PathBuf),
+    /// 先弹确认框：其他合法的 scheme，或者 `https://github.com@evil.example/` 这种在 host 前面
+    /// 塞了 userinfo、看起来像别的网站的地址。
+    Confirm { scheme: String },
+    /// 解析不了的 URI，或者别的机器上的 `file:`。
+    Refuse,
+}
+
+fn link_action(uri: &str) -> LinkAction {
+    let Some((scheme, rest)) = uri.split_once(':') else {
+        return LinkAction::Refuse;
+    };
+    // RFC 3986：scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+    let valid = scheme
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    if !valid {
+        return LinkAction::Refuse;
+    }
+    let scheme = scheme.to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" if authority(rest).is_none() => LinkAction::Refuse,
+        // 没有 userinfo、`\`、非 ASCII 或百分号编码的 host，才直接打开。
+        "http" | "https" if web_link_concern(rest).is_none() => LinkAction::Open,
+        "file" => file_path(rest).map_or(LinkAction::Refuse, LinkAction::Reveal),
+        _ => LinkAction::Confirm { scheme },
+    }
+}
+
+/// `//` 之后、路径之前的部分。
+#[derive(Debug, PartialEq, Eq)]
+struct Authority<'a> {
+    userinfo: Option<&'a str>,
+    host: &'a str,
+}
+
+fn authority(rest: &str) -> Option<Authority<'_>> {
+    let after = rest.strip_prefix("//")?;
+    // 浏览器（WHATWG URL）把 http(s) 里的 `\` 当成 `/`，所以它也是 authority 的结束。
+    let end = after.find(['/', '?', '#', '\\']).unwrap_or(after.len());
+    let auth = &after[..end];
+    // userinfo 和 host 用最后一个 @ 分开（RFC 3986 里 host 不能含 @）。
+    let (userinfo, host) = match auth.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, auth),
+    };
+    (!host.is_empty()).then_some(Authority { userinfo, host })
+}
+
+/// RFC 3986 意义上的 authority 里出现了 `\`。`https://evil.example\@github.com/` 看起来是
+/// github.com，浏览器却会去 evil.example。
+fn authority_has_backslash(rest: &str) -> bool {
+    rest.strip_prefix("//").is_some_and(|after| {
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        after[..end].contains('\\')
+    })
+}
+
+/// 不能直接打开的 http(s) 地址的原因。
+fn web_link_concern(rest: &str) -> Option<&'static str> {
+    let auth = authority(rest)?;
+    if authority_has_backslash(rest) {
+        Some("backslash")
+    } else if auth.userinfo.is_some() {
+        Some("userinfo")
+    } else if !auth.host.is_ascii() || auth.host.contains('%') {
+        Some("host")
+    } else {
+        None
+    }
+}
+
+/// 给人看的 URI：去掉看不见的字符（bidi 控制符能把文字倒过来显示，零宽字符能藏东西），
+/// 限制组合字符叠加，过长截断。
+fn display_uri(uri: &str, max_chars: usize) -> String {
+    crate::sanitize::clean(uri, max_chars)
+}
+
+/// 确认框的说明文字：scheme、host 各占一行（host 用 punycode 显示），然后是完整（清理过的）
+/// URI，最后说明为什么要确认。
+fn confirm_detail(uri: &str, scheme: &str) -> String {
+    use crate::sanitize::display_host;
+
+    let rest = uri.split_once(':').map_or("", |(_, rest)| rest);
+    let auth = authority(rest);
+    let host = auth.as_ref().map(|a| display_host(a.host));
+    let mut lines = vec![format!("Scheme: {scheme}")];
+    if let Some(host) = &host {
+        lines.push(format!("Host: {}", display_uri(host, 120)));
+    }
+    lines.push(String::new());
+    lines.push(display_uri(uri, 300));
+    lines.push(String::new());
+    let goes_to = host
+        .as_deref()
+        .map(|h| display_uri(h, 120))
+        .unwrap_or_default();
+    lines.push(match (web_link_concern(rest), &auth) {
+        (Some("backslash"), _) => format!(
+            "The address contains a backslash, which browsers read as a slash. This link goes to {goes_to}."
+        ),
+        (Some("userinfo"), Some(Authority { userinfo: Some(user), .. })) => format!(
+            "The text before \"@\" ({}) is a user name, not the site. This link goes to {goes_to}.",
+            display_uri(user, 80)
+        ),
+        (Some("host"), _) => format!(
+            "The host name uses non-ASCII or encoded characters, which can imitate another site. It is shown above as {goes_to}."
+        ),
+        _ => format!("It will be handed to the app registered for \"{scheme}:\" links."),
+    });
+    lines.join("\n")
+}
+
+/// `file://[localhost]/path` 里的本机路径，百分号编码已解开。别的主机、相对路径、解码失败都返回 None。
+fn file_path(rest: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let after_slashes = rest.strip_prefix("//")?;
+    let (host, path) = after_slashes.split_at(after_slashes.find('/')?);
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let bytes = percent_decode(path)?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+        &bytes,
+    )))
+}
+
+fn percent_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hi = (bytes.next()? as char).to_digit(16)?;
+            let lo = (bytes.next()? as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+        } else {
+            out.push(b);
+        }
+    }
+    Some(out)
+}
+
+/// 要先问的（[`LinkAction::Confirm`]）问过以后再打开，其余的当场处理。
+fn launch_link(uri: &str) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    // 下面每种情况传给 open 的参数都以 scheme 或 `/` 开头，不会被当成命令行选项。
+    let result = match link_action(uri) {
+        LinkAction::Open => std::process::Command::new(opener).arg(uri).spawn(),
+        LinkAction::Reveal(path) if cfg!(target_os = "macos") => std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn(),
+        LinkAction::Reveal(_) => {
+            warn!(
+                "revealing file links is only supported on macOS: {}",
+                crate::sanitize::uri_for_log(uri)
+            );
+            return;
+        }
+        // 调用方已经问过了（[`Session::open_link`]）。
+        LinkAction::Confirm { .. } => std::process::Command::new(opener).arg(uri).spawn(),
+        LinkAction::Refuse => {
+            warn!(
+                "refused to open link: {}",
+                crate::sanitize::uri_for_log(uri)
+            );
+            return;
+        }
+    };
+    if let Err(err) = result {
+        warn!(
+            "failed to open {}: {err}",
+            crate::sanitize::uri_for_log(uri)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRID: GridSize = GridSize {
+        cols: 80,
+        rows: 24,
+        cell_width_px: 16,
+        cell_height_px: 32,
+    };
+
+    #[test]
+    fn grid_sits_below_the_tab_bar() {
+        // macOS 27 的透明标题栏：tab 栏 32 pt，红绿灯在 x 9..69（kelp-shell.md §2.2）。
+        let chrome = chrome::layout(&ChromeInput {
+            width: 800.0,
+            height: 600.0,
+            placement: TabPlacement::Top,
+            titlebar_height: 32.0,
+            fullscreen: false,
+            buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
+            sidebar_width: chrome::DEFAULT_SIDEBAR,
+            min_grid_width: 0.0,
+        });
+        assert_eq!((chrome.grid.y, chrome.grid.h), (32.0, 568.0));
+        // 2x 屏：tab 栏 32 逻辑像素 = 64 物理像素，再加 6 逻辑像素的留白。
+        let origin = grid_origin_px(chrome.grid, 2.0);
+        assert_eq!(origin, (12, 64 + 12));
+        // tab 栏里的点不落在任何格子上。
+        assert_eq!(cell_at((100.0, 40.0), origin, (16, 32), GRID), None);
+    }
+
+    /// 复查发现：指针没动过时第一下滚动被丢掉；现在按网格中心算。
+    #[test]
+    fn wheel_without_a_pointer_lands_mid_grid() {
+        let grid = GridSize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 10,
+            cell_height_px: 20,
+        };
+        let center = grid_center_px((12, 80), (10, 20), grid);
+        assert_eq!(center, (412.0, 320.0));
+        assert_eq!(
+            cell_clamped(center, (12, 80), (10, 20), grid).0,
+            ViewPoint { row: 12, col: 40 }
+        );
+    }
+
+    #[test]
+    fn cell_clamped_snaps_to_the_grid_edges() {
+        let grid = GridSize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 10,
+            cell_height_px: 20,
+        };
+        let origin = (12, 80);
+        let at = |x, y| cell_clamped((x, y), origin, (10, 20), grid).0;
+        assert_eq!(at(12.0 + 25.0, 80.0 + 45.0), ViewPoint { row: 2, col: 2 });
+        // 左上的留白和 tab 栏：第一个格子。
+        assert_eq!(at(0.0, 0.0), ViewPoint { row: 0, col: 0 });
+        // 窗口右下角以外：最后一个格子。
+        assert_eq!(at(5000.0, 5000.0), ViewPoint { row: 23, col: 79 });
+        assert_eq!(
+            cell_clamped((22.0, 100.0), origin, (10, 20), grid).1,
+            (10, 20)
+        );
+    }
+
+    #[test]
+    fn cell_at_maps_pixels_to_cells() {
+        assert_eq!(
+            cell_at((12.0, 12.0), (12, 12), (16, 32), GRID),
+            Some(ViewPoint { row: 0, col: 0 })
+        );
+        assert_eq!(
+            cell_at(
+                (12.0 + 16.0 * 3.5, 12.0 + 32.0 * 2.0),
+                (12, 12),
+                (16, 32),
+                GRID
+            ),
+            Some(ViewPoint { row: 2, col: 3 })
+        );
+        // 留白里、网格右边和下边之外都不算。
+        assert_eq!(cell_at((5.0, 50.0), (12, 12), (16, 32), GRID), None);
+        assert_eq!(
+            cell_at((12.0 + 16.0 * 80.0, 50.0), (12, 12), (16, 32), GRID),
+            None
+        );
+        assert_eq!(
+            cell_at((50.0, 12.0 + 32.0 * 24.0), (12, 12), (16, 32), GRID),
+            None
+        );
+    }
+
+    #[test]
+    fn inactive_windows_use_the_inactive_chrome_background() {
+        let ui = Theme::light().ui;
+        assert_eq!(chrome_colors(&ui, true), ui);
+        let inactive = chrome_colors(&ui, false);
+        assert_eq!(inactive.tab_bar_bg, ui.chrome_inactive_bg);
+        assert_eq!(inactive.text, ui.text);
+        assert_eq!(inactive.tab_active_bg, ui.tab_active_bg);
+    }
+
+    #[test]
+    fn config_problems_are_listed_cleaned_and_capped() {
+        let problems: Vec<String> = (0..10).map(|i| format!("problem {i}\u{202E}")).collect();
+        let detail = config_problem_detail(&problems, Some(STARTUP_CLOSING));
+        assert!(detail.starts_with("problem 0\nproblem 1\n"), "{detail}");
+        assert!(!detail.contains('\u{202E}'));
+        assert!(!detail.contains("problem 8"));
+        assert!(detail.contains("and 2 more"));
+        assert!(detail.ends_with(STARTUP_CLOSING));
+    }
+
+    /// 结语另起一段；没有问题时不出现结语。
+    #[test]
+    fn the_closing_is_a_separate_paragraph() {
+        let detail = config_problem_detail(&["bad".into()], Some(KEPT_PREVIOUS));
+        assert_eq!(detail, format!("bad\n\n{KEPT_PREVIOUS}"));
+        assert_eq!(config_problem_detail(&[], Some(KEPT_PREVIOUS)), "");
+        assert_eq!(config_problem_detail(&["bad".into()], None), "bad");
+    }
+
+    fn problem_report(problems: &[&str], kind: ReportKind) -> ProblemReport {
+        ProblemReport {
+            problems: problems.iter().map(|p| p.to_string()).collect(),
+            closing: None,
+            kind,
+        }
+    }
+
+    const AUTO: ReportKind = ReportKind::Reload { manual: false };
+    const MANUAL: ReportKind = ReportKind::Reload { manual: true };
+
+    /// 后台算完得晚的旧报告直接丢掉，最新的那次照常提示；同一次不会结束两次。
+    #[test]
+    fn a_superseded_report_is_dropped() {
+        let mut notices = ProblemNotices::new(Vec::new());
+        let old = notices.begin(AUTO).generation;
+        let new = notices.begin(AUTO).generation;
+        assert_eq!(
+            notices.finish(old, problem_report(&["old"], AUTO), &[]),
+            None
+        );
+        assert_eq!(
+            notices.finish(new, problem_report(&["new"], AUTO), &[]),
+            Some("new".to_owned())
+        );
+        assert_eq!(
+            notices.finish(new, problem_report(&["new"], AUTO), &[]),
+            None
+        );
+        // 被丢掉的那次没有记成报过。
+        assert_eq!(notices.reported, ["new"]);
+    }
+
+    /// 启动报告还在后台时配置文件变了：启动时就有的问题照样提示，不因为"已经报过"被吞掉。
+    #[test]
+    fn a_startup_report_taken_over_by_a_reload_still_shows() {
+        let mut notices = ProblemNotices::new(vec!["bad".to_owned()]);
+        let _startup = notices.begin(ReportKind::Startup).generation;
+        let reload = notices.begin(AUTO).generation;
+        assert_eq!(
+            notices.finish(reload, problem_report(&["bad"], AUTO), &[]),
+            Some("bad".to_owned())
+        );
+        // 之后的自动重载按重载的规则：问题没变就不弹。
+        let next = notices.begin(AUTO).generation;
+        assert_eq!(
+            notices.finish(next, problem_report(&["bad"], AUTO), &[]),
+            None
+        );
+    }
+
+    /// 手动 Reload 还在后台时又来了一次自动重载：仍按手动提示（问题没变也提示）。
+    #[test]
+    fn a_manual_reload_taken_over_by_an_automatic_one_still_shows() {
+        let mut notices = ProblemNotices::new(vec!["bad".to_owned()]);
+        let _manual = notices.begin(MANUAL).generation;
+        let auto = notices.begin(AUTO).generation;
+        assert_eq!(
+            notices.finish(auto, problem_report(&["bad"], AUTO), &[]),
+            Some("bad".to_owned())
+        );
+    }
+
+    /// 报告在后台时系统换了明暗：结束时接上的是换过之后的主题问题，换明暗记下的不会被晚到的
+    /// 结果盖掉。
+    #[test]
+    fn a_late_report_uses_the_theme_problems_of_its_finish() {
+        let mut notices = ProblemNotices::new(Vec::new());
+        let old_theme = vec!["theme light missing".to_owned()];
+        let new_theme = vec!["theme dark missing".to_owned()];
+        let generation = notices.begin(AUTO).generation;
+        notices.replace_theme(&old_theme, &new_theme);
+        notices.finish(generation, problem_report(&["font"], AUTO), &new_theme);
+        assert_eq!(notices.reported, ["font", "theme dark missing"]);
+        // 下次重载问题没变：不弹。
+        let next = notices.begin(AUTO).generation;
+        assert_eq!(
+            notices.finish(next, problem_report(&["font"], AUTO), &new_theme),
+            None
+        );
+    }
+
+    /// 启动报告还没结束时来了一次没换字体的重载：启动时装不上的字体改用渲染器现在的，不丢。
+    /// 自己带了字体问题的重载、不是取代启动报告的，都用自己的。
+    #[test]
+    fn a_reload_taking_over_startup_brings_the_current_missing_fonts() {
+        let current = || vec!["No Such Font".to_owned()];
+        let mut notices = ProblemNotices::new(Vec::new());
+        let startup = notices.begin(ReportKind::Startup);
+        assert!(!startup.takes_over_startup);
+        assert_eq!(startup.missing_fonts(vec![], current), Vec::<String>::new());
+
+        let reload = notices.begin(AUTO);
+        assert!(reload.takes_over_startup);
+        assert_eq!(reload.missing_fonts(vec![], current), ["No Such Font"]);
+        let own = vec!["Other Font".to_owned()];
+        assert_eq!(reload.missing_fonts(own.clone(), current), own);
+        // 又被一次重载取代：仍然带上。
+        let again = notices.begin(AUTO);
+        assert!(again.takes_over_startup);
+        notices.finish(again.generation, problem_report(&[], AUTO), &[]);
+        // 启动报告结束以后的重载按自己的。
+        let later = notices.begin(AUTO);
+        assert!(!later.takes_over_startup);
+        assert_eq!(later.missing_fonts(vec![], current), Vec::<String>::new());
+    }
+
+    /// 取代了启动报告的重载：按启动的规则提示，但截断按重载（启动时读配置已经截过，重载的
+    /// 问题只在这里截）。
+    #[test]
+    fn a_reload_taking_over_startup_is_capped_like_a_reload() {
+        let many: Vec<String> = (0..30).map(|i| format!("problem {i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let mut notices = ProblemNotices::new(Vec::new());
+        notices.begin(ReportKind::Startup);
+        let reload = notices.begin(AUTO).generation;
+        let detail = notices
+            .finish(reload, problem_report(&many, AUTO), &[])
+            .unwrap();
+        // 截到 16 条（15 条加 "and 15 more problems"），提示里显示 8 条，再说还有 8 条。
+        assert!(detail.ends_with("\nand 8 more"), "{detail}");
+    }
+
+    /// 没有待结束的报告时系统换了明暗：报过的问题里换掉主题那部分，之后问题没变的自动
+    /// 重载不弹。
+    #[test]
+    fn an_appearance_change_between_reports_keeps_quiet_reloads_quiet() {
+        let light = vec!["theme light missing".to_owned()];
+        let dark = vec!["theme dark missing".to_owned()];
+        let mut notices = ProblemNotices::new(Vec::new());
+        let first = notices.begin(AUTO).generation;
+        assert_eq!(
+            notices.finish(first, problem_report(&["font"], AUTO), &light),
+            Some("font\ntheme light missing".to_owned())
+        );
+        notices.replace_theme(&light, &dark);
+        assert_eq!(notices.reported, ["font", "theme dark missing"]);
+        let next = notices.begin(AUTO).generation;
+        assert_eq!(
+            notices.finish(next, problem_report(&["font"], AUTO), &dark),
+            None
+        );
+    }
+
+    /// 起不了后台线程：不猜名，照样把装不上的字体报上去；起得来时交给线程，这里不结束报告。
+    #[test]
+    fn font_problems_are_reported_without_the_thread_too() {
+        let missing = vec!["No Such Font 13".to_owned()];
+        let report = problem_report(&["bad"], ReportKind::Startup);
+        let failed = with_font_problems(
+            report.clone(),
+            missing.clone(),
+            missing[0].clone(),
+            Vec::new,
+            |_job| Err(std::io::Error::other("no threads")),
+        )
+        .unwrap();
+        assert_eq!(
+            failed.problems,
+            ["bad", "Font not found: No Such Font 13, using Menlo"]
+        );
+        let mut handed = None;
+        let started = with_font_problems(report, missing, "x".into(), Vec::new, |job| {
+            handed = Some(job);
+            Ok(())
+        });
+        assert!(started.is_none());
+        assert!(handed.is_some());
+    }
+
+    /// 后台线程上的那份活：列已安装的字体用来猜名；列字体时 panic 不能把报告丢掉，退回不带
+    /// 猜名的说明（`with_font_problems` 里的 catch_unwind）。
+    #[test]
+    fn the_font_job_hints_and_survives_a_panicking_font_list() {
+        let missing = vec!["Menlo 13".to_owned()];
+        let report = problem_report(&["bad"], ReportKind::Startup);
+        let job = |installed: fn() -> Vec<String>| {
+            let mut handed = None;
+            let started = with_font_problems(
+                report.clone(),
+                missing.clone(),
+                "Menlo 13".into(),
+                installed,
+                |job| {
+                    handed = Some(job);
+                    Ok(())
+                },
+            );
+            assert!(started.is_none());
+            handed.expect("handed to the thread")()
+        };
+        let menlo = || vec!["Menlo".to_owned()];
+        assert_eq!(
+            job(menlo).problems,
+            [
+                "bad",
+                "Font not found: Menlo 13, using Menlo. Font names don't include a size; try \"Menlo\""
+            ]
+        );
+        let panics = || -> Vec<String> { panic!("listing fonts failed") };
+        assert_eq!(
+            job(panics).problems,
+            ["bad", "Font not found: Menlo 13, using Menlo"]
+        );
+    }
+
+    /// 配置里写了没装的字体：主字体说明改用了 Menlo，回退列表里的说明跳过了。
+    #[test]
+    fn missing_fonts_become_problems() {
+        let none = Vec::new;
+        let missing = ["maple mono nf cn".to_owned(), "No Such Symbols".to_owned()];
+        assert_eq!(
+            font_problems(&missing, "Maple Mono NF CN", none),
+            [
+                "Font not found: maple mono nf cn, using Menlo",
+                "Fallback font not found: No Such Symbols, skipped"
+            ]
+        );
+        // 没有字体装不上时不去列已安装的字体。
+        let unused = || -> Vec<String> { panic!("listed installed fonts") };
+        assert!(font_problems(&[], "Menlo", unused).is_empty());
+        // 复查发现：同一个字体既是 family 又在回退列表里，只有第一条说改用 Menlo。
+        let twice = ["Maple".to_owned(), "maple".to_owned()];
+        assert_eq!(
+            font_problems(&twice, "Maple", none),
+            [
+                "Font not found: Maple, using Menlo",
+                "Fallback font not found: maple, skipped"
+            ]
+        );
+        // 只缺字体时也有内容可显示。
+        let detail = config_problem_detail(
+            &font_problems(&missing[1..], "Menlo", none),
+            Some(STARTUP_CLOSING),
+        );
+        assert!(
+            detail.starts_with("Fallback font not found: No Such Symbols"),
+            "{detail}"
+        );
+    }
+
+    /// 找不到的字体名带字号、只写了族名前面一段时，提示接在说明后面；主字体和回退字体都有。
+    #[test]
+    fn missing_fonts_get_hints() {
+        let installed = || {
+            [
+                "Menlo",
+                "Maple Mono NF CN",
+                "Maple Mono NF",
+                "PingFang SC",
+                "Maple Mono NF",
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        let missing = [
+            "Maple Mono NF CN Medium 13".to_owned(),
+            "maple mono".to_owned(),
+            "苹方-简".to_owned(),
+        ];
+        assert_eq!(
+            font_problems(&missing, "Maple Mono NF CN Medium 13", installed),
+            [
+                "Font not found: Maple Mono NF CN Medium 13, using Menlo. \
+                 Font names don't include a size; try \"Maple Mono NF CN Medium\"",
+                "Fallback font not found: maple mono, skipped. \
+                 Installed families starting with \"maple mono\": \"Maple Mono NF\", \"Maple Mono NF CN\"",
+                "Fallback font not found: 苹方-简, skipped",
+            ]
+        );
+    }
+
+    #[test]
+    fn font_hints() {
+        let installed: Vec<String> = [
+            "Menlo",
+            "Maple Mono",
+            "Maple Mono NF CN",
+            "Maple Mono NF",
+            "Maple Mono CN",
+            "Maple Mono Normal NF",
+            "MapleMonoX",
+            "PingFang SC",
+        ]
+        .map(String::from)
+        .to_vec();
+        let hint = |name| font_hint(name, &installed);
+        let size = |rest| Some(format!("Font names don't include a size; try \"{rest}\""));
+        let starting = |name, list| {
+            Some(format!(
+                "Installed families starting with \"{name}\": {list}"
+            ))
+        };
+        // 带字号：去掉后是族名，或者族名加字重，才建议去掉字号。
+        assert_eq!(hint("Menlo 13"), size("Menlo"));
+        assert_eq!(hint("menlo 13"), size("menlo"));
+        assert_eq!(
+            hint("Maple Mono NF CN Medium 12.5"),
+            size("Maple Mono NF CN Medium")
+        );
+        assert_eq!(hint(" Menlo  13 "), size("Menlo"));
+        // 族名本身装了，哪怕还有更长的族名以它开头。
+        assert_eq!(hint("Maple Mono NF 13"), size("Maple Mono NF"));
+        // 去掉字号后没装：按前缀找；什么也找不到就不提示。
+        assert_eq!(
+            hint("Maple Mono Normal 13"),
+            starting("Maple Mono Normal", "\"Maple Mono Normal NF\"")
+        );
+        assert_eq!(hint("PingFang 13"), starting("PingFang", "\"PingFang SC\""));
+        assert_eq!(hint("Monaco 13"), None);
+        assert_eq!(hint("Maple Mo 13"), None);
+        // 只有数字，或者结尾不是数字，都不算带字号。
+        assert_eq!(hint("13"), None);
+        assert_eq!(hint("Foo inf"), None);
+        assert_eq!(hint("Foo 13pt"), None);
+        // 前缀：按词对齐，不分大小写，短的在前，最多列 3 个。
+        assert_eq!(
+            hint("maple mono nf"),
+            starting("maple mono nf", "\"Maple Mono NF CN\"")
+        );
+        assert_eq!(
+            hint("Maple"),
+            starting(
+                "Maple",
+                "\"Maple Mono\", \"Maple Mono CN\", \"Maple Mono NF\" and 2 more"
+            )
+        );
+        assert_eq!(hint("Maple Mo"), None);
+        assert_eq!(hint("Ping"), None);
+        assert_eq!(hint("苹方-简"), None);
+        assert_eq!(hint("SF Mono"), None);
+        assert_eq!(hint(""), None);
+        assert_eq!(hint("Maple Mono NF CN Medium"), None);
+    }
+
+    /// 接线：提示用的是系统里真实的已安装列表（kelp-render 用 CoreText 列）。列表是空的话，
+    /// 下面两条都不会有提示。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hints_use_the_installed_fonts() {
+        let problems = font_problems(
+            &["Menlo 13".to_owned(), "PingFang".to_owned()],
+            "Menlo 13",
+            installed_font_families,
+        );
+        assert_eq!(
+            problems[0],
+            "Font not found: Menlo 13, using Menlo. Font names don't include a size; try \"Menlo\""
+        );
+        assert!(
+            problems[1].contains("Installed families starting with \"PingFang\": \"PingFang "),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn confirming_the_program_title_unchanged_is_not_a_rename() {
+        assert!(keeps_program_title(None, "vim", "vim"));
+        assert!(!keeps_program_title(None, "vim", "editor"));
+        assert!(!keeps_program_title(None, "vim", ""));
+        // 两头多敲了空格、带着 agent 的状态字形或看不见的字符，存下来也是 "vim"，算原样确认。
+        assert!(keeps_program_title(None, "vim", "  vim "));
+        assert!(keeps_program_title(None, "vim", "✳ vim"));
+        assert!(keeps_program_title(None, "vim", "v\u{200B}im"));
+        // 已经起过名字：原样确认就是保留这个名字，清空才恢复。
+        assert!(!keeps_program_title(Some("editor"), "editor", "editor"));
+    }
+
+    /// sheet 开着时程序把标题从 vim 改成了 bash：原样确认预填的 vim 不是起名字。只测了纯函数：
+    /// 打开 sheet 时记下 prefill、确认时把它交回 `renamed` 的接线没有自动测试（kelp-shell.md
+    /// §7 第 19 项手动验证）。
+    #[test]
+    fn keeps_program_title_compares_with_the_prefill() {
+        assert!(keeps_program_title(None, "vim", "vim"));
+        assert!(!keeps_program_title(None, "vim", "bash"));
+    }
+
+    #[test]
+    fn a_double_click_is_two_presses_on_one_tab_with_nothing_between() {
+        let mut list = TabList::default();
+        let (a, b) = (list.open(), list.open());
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let gap = ms(500);
+        let mut p = TabPresses::default();
+        assert!(!p.press(a, t0, gap));
+        assert!(p.press(a, t0 + ms(200), gap));
+        // 三击不算第二次双击
+        assert!(!p.press(a, t0 + ms(300), gap));
+        // 换了 tab
+        let mut p = TabPresses::default();
+        p.press(a, t0, gap);
+        assert!(!p.press(b, t0 + ms(100), gap));
+        // 太慢
+        let mut p = TabPresses::default();
+        p.press(a, t0, gap);
+        assert!(!p.press(a, t0 + ms(600), gap));
+        // A、终端、A
+        let mut p = TabPresses::default();
+        p.press(a, t0, gap);
+        p.interrupt();
+        assert!(!p.press(a, t0 + ms(200), gap));
+    }
+
+    #[test]
+    fn paste_prompts_use_the_agreed_copy() {
+        use kelp_core::PasteRisk;
+        assert_eq!(
+            paste_prompt(PasteRisk::MultipleLines),
+            (
+                "Paste multiple lines?",
+                "The shell may run each line as a command."
+            )
+        );
+        assert_eq!(
+            paste_prompt(PasteRisk::ControlCharacters),
+            (
+                "Paste text with control characters?",
+                "The text contains characters a program could treat as commands or that change how it looks."
+            )
+        );
+    }
+
+    /// 确认期间切走或关掉了 tab：都不粘。上一次 sheet 迟到的结果由 dialog 按 id 丢掉。
+    #[test]
+    fn a_confirmed_paste_only_goes_to_the_tab_it_was_for() {
+        let mut tabs = TabList::default();
+        let (a, b) = (tabs.open(), tabs.open());
+        assert!(paste_applies(a, &Answer::Confirm, Some(a)));
+        assert!(!paste_applies(a, &Answer::Cancel, Some(a)), "cancelled");
+        assert!(
+            !paste_applies(a, &Answer::Confirm, Some(b)),
+            "switched away"
+        );
+        assert!(!paste_applies(a, &Answer::Confirm, None), "closed");
+    }
+
+    /// 复查要求：窗口被遮挡、GPU 丢了时光标闪烁不定时唤醒。
+    #[test]
+    fn blinking_does_not_wake_a_paused_window() {
+        let now = Instant::now();
+        let blink = crate::blink::Blink::new(true, now);
+        assert!(blink_wake(&blink, true, false, false, now).is_some());
+        assert_eq!(blink_wake(&blink, true, true, true, now), None, "occluded");
+        assert_eq!(blink_wake(&blink, false, false, false, now), None, "steady");
+    }
+
+    #[test]
+    fn the_tab_menu_takes_the_directory_from_the_clicked_tab() {
+        // 第一个 tab：没有来源。
+        let mut first = TabList::default();
+        assert_eq!(place_new_tab(&mut first, None).1, None);
+        // A、B、C 三个 tab，活动的是 A。
+        let three = || {
+            let mut tabs = TabList::default();
+            let ids = [tabs.open(), tabs.open(), tabs.open()];
+            tabs.select_index(0);
+            (tabs, ids)
+        };
+        let (mut tabs, [a, b, c]) = three();
+        assert_eq!(tabs.active(), Some(a));
+        // 在非活动的 B 上右键选 New tab 或 Duplicate tab：插在 B 右边，从 B 取，不是活动的 A。
+        for item in [Item::NewTab, Item::DuplicateTab] {
+            let Some(TabMenuAction::OpenAfter(after)) = tab_menu_action(item, b) else {
+                panic!("{item:?} does not open a tab");
+            };
+            let (mut tabs, _) = three();
+            let (new, source) = place_new_tab(&mut tabs, Some(after));
+            assert_eq!(source, Some(b), "{item:?}");
+            let order: Vec<TabId> = tabs.iter().collect();
+            assert_eq!(order, [a, b, new, c], "{item:?}");
+        }
+        // ⌘T：插在活动 tab 右边，从活动 tab 取。
+        let (new, source) = place_new_tab(&mut tabs, None);
+        assert_eq!(source, Some(a));
+        assert_eq!(tabs.iter().collect::<Vec<_>>(), [a, new, b, c]);
+    }
+
+    #[test]
+    fn the_tab_menu_acts_on_the_clicked_tab() {
+        let mut tabs = TabList::default();
+        tabs.open();
+        let b = tabs.open();
+        assert_eq!(
+            tab_menu_action(Item::RenameTab, b),
+            Some(TabMenuAction::Rename(b))
+        );
+        assert_eq!(
+            tab_menu_action(Item::CloseTab, b),
+            Some(TabMenuAction::Close(b))
+        );
+        assert_eq!(
+            tab_menu_action(Item::CloseOtherTabs, b),
+            Some(TabMenuAction::CloseOthers(b))
+        );
+        assert_eq!(
+            tab_menu_action(Item::CloseTabsAfter, b),
+            Some(TabMenuAction::CloseAfter(b))
+        );
+        // 终端区域的几项，和不看被点的 tab 的挪 tab 栏
+        for grid_only in [
+            Item::Copy,
+            Item::Paste,
+            Item::SelectAll,
+            Item::OpenLink,
+            Item::CopyLink,
+            Item::MoveTabsTop,
+            Item::MoveTabsLeft,
+            Item::MoveTabsRight,
+        ] {
+            assert_eq!(tab_menu_action(grid_only, b), None, "{grid_only:?}");
+        }
+    }
+
+    /// 按键路径：Clear to start 当场清屏；只有其他平台、alt screen 上没清（Ignored）时把键
+    /// 交还给程序。macOS 上不交还，清了或者没有 pane 也不交还。别的命令不碰清屏。
+    #[test]
+    fn clear_to_start_hands_the_key_back_only_off_mac_when_ignored() {
+        use kelp_core::ClearOutcome::{self, Cleared, ClearedAtPrompt, Ignored};
+        let run = |platform, outcome: Option<ClearOutcome>| {
+            let mut cleared = 0;
+            let route = key_command(platform, Dispatch::Run(Action::ClearToStart), || {
+                cleared += 1;
+                outcome
+            });
+            assert_eq!(cleared, 1, "{platform:?} {outcome:?} must clear once");
+            route
+        };
+        assert_eq!(run(Platform::Other, Some(Ignored)), KeyCommand::Encode);
+        for outcome in [Some(Cleared), Some(ClearedAtPrompt), None] {
+            assert_eq!(
+                run(Platform::Other, outcome),
+                KeyCommand::Done,
+                "{outcome:?}"
+            );
+        }
+        for outcome in [Some(Ignored), Some(Cleared), Some(ClearedAtPrompt), None] {
+            assert_eq!(run(Platform::Mac, outcome), KeyCommand::Done, "{outcome:?}");
+        }
+        let untouched = || -> Option<ClearOutcome> { panic!("only Clear to start clears") };
+        for platform in [Platform::Mac, Platform::Other] {
+            assert_eq!(
+                key_command(platform, Dispatch::Run(Action::Copy), untouched),
+                KeyCommand::Perform(Action::Copy)
+            );
+            assert_eq!(
+                key_command(platform, Dispatch::Swallow, untouched),
+                KeyCommand::Done
+            );
+            assert_eq!(
+                key_command(platform, Dispatch::Unbound, untouched),
+                KeyCommand::Encode
+            );
+        }
+    }
+
+    /// SGR 5：光标和文字共用一个醒来时间，取两个翻转时刻里较早的那个。光标的相位随输入
+    /// 归零，文字的按固定时钟走，所以两者错开时一个周期醒两次。
+    #[test]
+    fn blinking_text_and_cursor_share_the_earlier_wake() {
+        let t = Instant::now();
+        let mut blink = crate::blink::Blink::new(true, t);
+        let ms = Duration::from_millis;
+        // 300 ms 时有输入：光标下次在 800 ms 翻转，文字在 500 ms。
+        blink.activity(t + ms(300));
+        let now = t + ms(300);
+        assert_eq!(
+            blink_wake(&blink, true, true, false, now),
+            Some(t + ms(500))
+        );
+        assert_eq!(
+            blink_wake(&blink, true, false, false, now),
+            Some(t + ms(800)),
+            "cursor only"
+        );
+        assert_eq!(
+            blink_wake(&blink, false, true, false, now),
+            Some(t + ms(500)),
+            "text only"
+        );
+        let now = t + ms(600);
+        assert_eq!(
+            blink_wake(&blink, true, true, false, now),
+            Some(t + ms(800))
+        );
+        // 只有闪烁的字：光标不闪也照样醒；被遮挡、GPU 丢了时不醒。
+        assert_eq!(blink_wake(&blink, false, true, true, now), None, "paused");
+        // 失焦：文字停在亮，不为它醒来。
+        blink.set_focused(false, now);
+        assert_eq!(
+            blink_wake(&blink, false, true, false, now),
+            None,
+            "unfocused"
+        );
+    }
+
+    #[test]
+    fn new_tabs_open_in_the_source_tab_directory_or_home() {
+        let source = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (s, h) = (Some(source.path().to_owned()), Some(home.path().to_owned()));
+        assert_eq!(new_tab_cwd(s.clone(), h.clone()), s);
+        // 来源 tab 各级都读不到，或者第一个 tab（没有来源）：主目录。
+        assert_eq!(new_tab_cwd(None, h.clone()), h);
+        assert_eq!(
+            new_tab_cwd(None, Some(home.path().join("gone"))),
+            None,
+            "no home either"
+        );
+    }
+
+    #[test]
+    fn agent_wakes_are_kept_even_without_animation() {
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(300);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(next_wake(None, None), None);
+        assert_eq!(next_wake(None, Some(soon)), Some(soon));
+        assert_eq!(next_wake(Some(later), Some(soon)), Some(soon));
+        assert_eq!(next_wake(Some(soon), Some(later)), Some(soon));
+    }
+
+    #[test]
+    fn close_needs_press_and_release_on_the_same_close_button() {
+        let mut tabs = TabList::default();
+        let (a, b) = (tabs.open(), tabs.open());
+        assert_eq!(close_on_release(Some(a), Some(a)), Some(a));
+        // 双击：第二次按下前 tab 已经少了一个，松开落在别的 tab 的 × 上。
+        assert_eq!(close_on_release(Some(a), Some(b)), None);
+        // 拖出去再松开、或者根本没在 × 上按下。
+        assert_eq!(close_on_release(Some(a), None), None);
+        assert_eq!(close_on_release(None, Some(b)), None);
+
+        // 按下和松开之间 a 前面的 tab 被关掉了：下标变了，但 TabId 还认得出是同一个 tab。
+        let mut tabs = TabList::default();
+        let (first, second) = (tabs.open(), tabs.open());
+        let pressed = tabs.get(1);
+        assert_eq!(pressed, Some(second));
+        tabs.close(first);
+        assert_eq!(close_on_release(pressed, tabs.get(0)), Some(second));
+    }
+
+    #[test]
+    fn failed_frames_retry_immediately_then_back_off() {
+        let mut retry = FrameRetry::default();
+        let now = Instant::now();
+        assert!(retry.failed(now));
+        assert!(retry.failed(now));
+        assert!(retry.failed(now));
+        assert!(!retry.failed(now));
+        assert_eq!(retry.at(), Some(now + Duration::from_millis(50)));
+        assert!(!retry.failed(now));
+        assert_eq!(retry.at(), Some(now + Duration::from_millis(100)));
+        for _ in 0..20 {
+            retry.failed(now);
+        }
+        assert_eq!(retry.at(), Some(now + Duration::from_secs(1)), "capped");
+        assert!(!retry.take_due(now));
+        assert!(retry.take_due(now + Duration::from_secs(1)));
+        assert_eq!(retry.at(), None);
+        retry.succeeded();
+        assert!(retry.failed(now), "reset after a presented frame");
+    }
+
+    #[test]
+    fn skipped_frames_that_lost_their_present_are_retried() {
+        let stats = kelp_render::PaneStats::default();
+        assert!(needs_another_frame(FrameOutcome::NeedsRedraw(stats)));
+        assert!(needs_another_frame(FrameOutcome::Skipped(
+            SkipReason::Reconfigured
+        )));
+        assert!(needs_another_frame(FrameOutcome::Skipped(
+            SkipReason::Timeout
+        )));
+        assert!(!needs_another_frame(FrameOutcome::Skipped(
+            SkipReason::Occluded
+        )));
+        assert!(!needs_another_frame(FrameOutcome::Skipped(
+            SkipReason::SyncHeld
+        )));
+        assert!(!needs_another_frame(FrameOutcome::Presented(stats)));
+    }
+
+    #[test]
+    fn grid_changes_coalesce_and_apply_once() {
+        let mut grid = GridState::new(GRID);
+        grid.update(GRID);
+        assert_eq!(grid.take_pending(), None, "same size is not a change");
+        grid.update(GridSize { cols: 100, ..GRID });
+        grid.update(GridSize { cols: 120, ..GRID });
+        assert_eq!(grid.take_pending(), Some(GridSize { cols: 120, ..GRID }));
+        assert_eq!(grid.take_pending(), None, "applied once");
+        assert_eq!(grid.current().cols, 120);
+    }
+
+    #[test]
+    fn web_links_with_userinfo_need_confirmation() {
+        assert_eq!(
+            link_action("https://github.com@evil.example/login"),
+            LinkAction::Confirm {
+                scheme: "https".into()
+            }
+        );
+        assert_eq!(
+            authority("//github.com@evil.example/x"),
+            Some(Authority {
+                userinfo: Some("github.com"),
+                host: "evil.example"
+            })
+        );
+        assert_eq!(link_action("https:///nohost"), LinkAction::Refuse);
+        let detail = confirm_detail("https://github.com@evil.example/login", "https");
+        assert!(
+            detail.starts_with("Scheme: https\nHost: evil.example\n"),
+            "{detail}"
+        );
+        assert!(detail.contains("goes to evil.example"), "{detail}");
+    }
+
+    #[test]
+    fn backslash_and_non_ascii_hosts_need_confirmation() {
+        // 看起来是 github.com，浏览器却去 evil.example。
+        let tricky = "https://evil.example\\@github.com/";
+        assert_eq!(
+            link_action(tricky),
+            LinkAction::Confirm {
+                scheme: "https".into()
+            }
+        );
+        let detail = confirm_detail(tricky, "https");
+        assert!(detail.contains("Host: evil.example\n"), "{detail}");
+        assert!(detail.contains("backslash"), "{detail}");
+        // 西里尔字母 а 冒充 apple.com：显示 punycode，并且要确认。
+        let homograph = "https://\u{0430}pple.com/";
+        assert_eq!(
+            link_action(homograph),
+            LinkAction::Confirm {
+                scheme: "https".into()
+            }
+        );
+        assert!(confirm_detail(homograph, "https").contains("Host: xn--pple-43d.com"));
+        assert_eq!(
+            link_action("https://ex%61mple.com/"),
+            LinkAction::Confirm {
+                scheme: "https".into()
+            }
+        );
+        // 路径里的反斜杠和非 ASCII 不影响 host。
+        assert_eq!(
+            link_action("https://example.com/a\\b/中文"),
+            LinkAction::Open
+        );
+    }
+
+    #[test]
+    fn displayed_uri_drops_bidi_and_control_characters() {
+        // U+202E 能把后面的文字倒过来显示，让 "exe.txt" 看起来像 "txt.exe"。
+        let tricky = "https://example.com/\u{202E}gpj.exe\u{2066}\u{2028}\n\u{7}x";
+        assert_eq!(display_uri(tricky, 300), "https://example.com/gpj.exex");
+        let long = format!("https://example.com/{}", "a".repeat(500));
+        let shown = display_uri(&long, 300);
+        assert_eq!(shown.chars().count(), 301);
+        assert!(shown.ends_with('…'));
+        let detail = confirm_detail("mailto:a@b.c\u{202E}", "mailto");
+        assert!(!detail.contains('\u{202E}'));
+        assert!(detail.starts_with("Scheme: mailto\n"), "{detail}");
+    }
+
+    #[test]
+    fn links_open_only_web_urls_directly() {
+        assert_eq!(link_action("https://example.com"), LinkAction::Open);
+        assert_eq!(link_action("HTTP://example.com"), LinkAction::Open);
+        // file: 只在 Finder 里显示，百分号编码要解开。
+        assert_eq!(
+            link_action("file:///Applications/X.app"),
+            LinkAction::Reveal("/Applications/X.app".into())
+        );
+        assert_eq!(
+            link_action("file://localhost/tmp/a%20b.command?x#y"),
+            LinkAction::Reveal("/tmp/a b.command".into())
+        );
+        // 别的主机、相对路径、坏编码、NUL 都拒绝。
+        assert_eq!(link_action("file://evil.example/tmp/x"), LinkAction::Refuse);
+        assert_eq!(link_action("file:relative"), LinkAction::Refuse);
+        assert_eq!(link_action("file:///tmp/%zz"), LinkAction::Refuse);
+        assert_eq!(link_action("file:///tmp/a%00b"), LinkAction::Refuse);
+        // 其他 scheme 要确认。
+        assert_eq!(
+            link_action("mailto:a@b.c"),
+            LinkAction::Confirm {
+                scheme: "mailto".into()
+            }
+        );
+        assert_eq!(
+            link_action("x-apple-systempreferences:com.apple.preference"),
+            LinkAction::Confirm {
+                scheme: "x-apple-systempreferences".into()
+            }
+        );
+        // 不是合法 URI 的直接拒绝。
+        assert_eq!(link_action("no-scheme"), LinkAction::Refuse);
+        assert_eq!(link_action("-a:b"), LinkAction::Refuse);
+        assert_eq!(link_action(":nothing"), LinkAction::Refuse);
+    }
+
+    /// 剪贴板只记内容，以及每次读到了什么。
+    #[derive(Default)]
+    struct FakeClipboard {
+        text: Option<String>,
+        reads: Vec<Option<String>>,
+    }
+
+    struct FakeHost(Rc<std::cell::RefCell<FakeClipboard>>);
+
+    impl Host for FakeHost {
+        fn clipboard_read(&mut self) -> Option<String> {
+            let mut clip = self.0.borrow_mut();
+            let text = clip.text.clone();
+            clip.reads.push(text.clone());
+            text
+        }
+
+        fn clipboard_write(&mut self, text: String) {
+            self.0.borrow_mut().text = Some(text);
+        }
+    }
+
+    struct NoWake;
+
+    impl Waker for NoWake {
+        fn wake(&self) {}
+    }
+
+    #[test]
+    fn paste_right_after_a_clipboard_write_reads_the_new_text() {
+        use std::cell::RefCell;
+
+        let clip = Rc::new(RefCell::new(FakeClipboard {
+            text: Some("old".into()),
+            ..Default::default()
+        }));
+        let mut app = Session::new(
+            Arc::new(NoWake),
+            Box::new(FakeHost(clip.clone())),
+            None,
+            config::Loaded {
+                config: Config::default(),
+                problems: Vec::new(),
+            },
+        );
+        let tab = TabList::default().open();
+        // 同一批消息里：程序用 OSC 52 写剪贴板，紧跟着用户按 ⌘V。写要在这一批里就生效。
+        app.main_message(UserEvent::CoreEvents(
+            tab,
+            vec![TermEvent::ClipboardStore {
+                kind: ClipboardKind::Clipboard,
+                data: b"new".to_vec(),
+            }],
+        ));
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().reads, [Some("new".to_owned())]);
+    }
+}

@@ -757,6 +757,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 - 行为变化（第 4 步，orchestrator 已接受）：winit 前端自己数连击（`mouse_input::Clicks`），网格上每一下左键都计数，和 `NSEvent.clickCount` 一样；以前只数走到选区的那些，发给程序（开着鼠标上报）的点击不计。看得出差别的情况：(1) 同一格上一次发给程序的点击之后，在双击间隔内紧跟一次 Shift+点击（或程序在中间关掉了上报），后一下现在算双击、选中一个词；(2) 两次同格的点击之间夹着一次落在别的格子、发给程序的点击，以前跳过它、仍可能算连击，现在它打断连击。
 - 回主线程的队列（第 5 步）：winit 前端也走 appcore 的 `MainQueue`，事件循环的用户事件只是一个叫醒信号（`EventLoop<()>`），`user_event` 里一次取走一批。行为变化（orchestrator 已接受）：以前每条消息各是一个 winit 事件，中间可能夹着窗口事件；现在同一批消息连着处理，处理时新发来的消息留到下一批。`UserEvent` 第 7 步随 Session 换成 appcore 的 `MainMsg`。
 - 确认和提示（第 6 步）：winit 前端的确认和提示都走 appcore 的 `dialog::Sheets`，kelp-platform 的 runModal 版 `confirm` 已删。`UserEvent::DialogResult`、`SheetEnded` 第 7 步换成 `Session::dialog_result`、`sheet_ended`，Swift 外壳经 `kelp_dialog_result`、`kelp_sheet_ended` 调进来。别的平台没有原生 sheet：关 tab、退出直接放行，打开链接、粘贴、改名当取消（和以前一样），提示只写日志。
+- Session 和 winit 前端（第 7.3 步）：逻辑在 kelp-app 的 `session.rs`（`Session`），`app.rs` 只剩 winit 前端：建窗口、把事件翻译成 `Session` 的调用、派发效果、菜单栏、sheet 的句柄。窗口的情况（标题栏几何、系统明暗、app 是否在前台、修饰键）由前端推送，Session 不再读 winit。第 7.4 步 `session.rs` 整个搬进 appcore（只改路径），kelp-app 为 `attach_window` 临时加的 wgpu 依赖随之去掉。行为变化：菜单命令在"另一个窗口在前面"时怎么处理，改在菜单回调里当场判断（以前是消息处理时判断）；系统明暗每轮推一次（以前只在 ThemeChanged 时读），配置从固定主题改回跟随系统时用的是最新的明暗。
 - 版本号：`setup::term_config` 里的 `env!("CARGO_PKG_VERSION")` 搬进 appcore 以后读的是 kelp-appcore 的版本，所以 kelp-app 和 kelp-appcore 都用 `version.workspace = true`，保证一致。第 7 步拆 Session 时改成由调用方（前端）传入。
 
 **第 2 阶段要带上的 ime-fix 经验**（kelp-e2 在 winit 上修输入法时得到的）：

@@ -21,6 +21,8 @@ kelp-vt = { path = "../kelp-vt" }
 serde_json = "1.0.154"
 log = "0.4.34"
 winit = "0.30.13"
+# Session::attach_window 收 wgpu 的 SurfaceTarget；第 7.4 步 Session 搬进 kelp-appcore 后去掉。
+wgpu = "30.0.1"
 
 # 只给 `keylat` feature 用（合成 NSEvent 量按键延迟）。
 [target.'cfg(target_os = "macos")'.dependencies]

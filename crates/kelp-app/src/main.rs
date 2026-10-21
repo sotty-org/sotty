@@ -3,6 +3,7 @@ mod app;
 mod keylat;
 mod keymap;
 mod mouse_input;
+mod session;
 mod settings;
 #[cfg(target_os = "macos")]
 mod view_content;
@@ -50,12 +51,13 @@ fn main() -> anyhow::Result<()> {
         log::warn!("config: {}", log_line(problem));
     }
     let waker = app::ProxyWaker(std::sync::Mutex::new(event_loop.create_proxy()));
-    let mut app = app::App::new(
+    let session = session::Session::new(
         std::sync::Arc::new(waker),
         Box::new(app::WinitHost::default()),
         core_factory(),
         loaded,
     );
+    let mut app = app::App::new(session);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
