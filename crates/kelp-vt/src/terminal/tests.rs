@@ -2312,6 +2312,31 @@ fn image_is_removed_once_its_anchor_row_is_pruned() {
     assert_eq!(t.st.graphics.placement_count(), 0, "快照 prune 时删掉了");
 }
 
+/// 虚拟摆放（Unicode placeholder，U=1）不按锚点修剪：它画在哪里由 placeholder 字符决定，和锚点行无关
+/// （复查员 ac7 的 review22 探针：原先把虚拟摆放也过滤掉，测试照样全过）。
+#[test]
+fn virtual_placement_survives_pruning_of_its_anchor_row() {
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 1,
+        ..config()
+    });
+    replies(
+        &mut t,
+        &apc("a=T,f=32,s=1,v=1,c=1,r=1,i=7,U=1,q=2", &[1; 4]),
+    );
+    let virt =
+        |t: &Terminal| -> Vec<bool> { t.kitty_placements().iter().map(|p| p.is_virtual).collect() };
+    assert_eq!(virt(&t), [true]);
+    let first = |t: &Terminal| t.st.primary.pages.first_stable();
+    while first(&t) == 0 {
+        t.advance(b"\x1b[5;1H\n", Instant::now());
+    }
+    assert_eq!(virt(&t), [true], "锚点行修剪掉、prune 之前");
+    let _ = snap(&mut t);
+    assert_eq!(virt(&t), [true], "快照 prune 之后");
+    assert_eq!(t.st.graphics.placement_count(), 1);
+}
+
 /// 只改格子像素（行列数不变）时，摆放的几何要马上按新尺寸重算，不能等下一次 prune：否则 prune 之前的
 /// 整份快照还按旧的结束行查，和增量快照不一致（复查员 ac7 的 review22 探针）。
 #[test]
