@@ -139,6 +139,29 @@ pub const CASES: &[(&str, &[u8])] = &[
         "nowrap_edge_cluster_after_batch",
         "\x1b[?7l0123456789abcdefghi\u{600}\x1b[2D\u{231a}\u{915}\x1b[?7h".as_bytes(),
     ),
+    // 同样在 DECAWM 关的最后一列：ASCII 写到倒数第二列，光标停在最后一列，前一格是最后一列原来的
+    // Prepend / Linker，不是刚写的空格。✳、क 接上去以后要变宽，放不下，丢掉（复查发现：ASCII 段
+    // 之后跳过 cluster 查找的提示在这里不成立）。
+    (
+        "nowrap_edge_prepend_after_ascii",
+        "\x1b[?7l0123456789abcdefghi\u{600}\x1b[19G \u{2733}\x1b[?7h".as_bytes(),
+    ),
+    (
+        "nowrap_edge_linker_after_ascii",
+        "\x1b[?7l0123456789abcdefghi\u{1cf5}\x1b[19G \u{915}\x1b[?7h".as_bytes(),
+    ),
+    // mode 2027 的断字上下文缓存（复查发现，现有测试抓不到）。DECAWM 关：ि 接上 ~ 原地变宽，光标到了
+    // 最后一列，❤ 的前一格是最后一列的 Prepend，不是刚变宽的那一格；缓存记的格子对不上时不能用。
+    (
+        "cluster_tail_other_cell",
+        "\x1b[?7l\x1b[20G\u{600}\x1b[18G~\u{93f}\u{2764}\x1b[?7h".as_bytes(),
+    ),
+    // DECAWM 关：FE0F 接不上最后一列的 Prepend，丢掉，缓存还记着那一格；é 接着盖掉了同一格，👍 要按
+    // é 判断，不能用 Prepend 的旧状态。缓存在没接上码点时要清空。
+    (
+        "cluster_tail_overwritten_cell",
+        "\x1b[?7l\x1b[99G\u{600}\x1b[18Gx\u{915}\u{fe0f}\u{e9}\u{1f44d}\x1b[?7h".as_bytes(),
+    ),
     ("sgr_16", b"\x1b[1;31mred\x1b[0m \x1b[4;92mgreen\x1b[m"),
     (
         "sgr_256_rgb",

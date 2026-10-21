@@ -2,9 +2,9 @@
 //!
 //! 横排在窗口顶部，和透明标题栏同一行（`docs/design/kelp-shell.md` §2–§4）：栏的矩形和
 //! 给红绿灯让出的起点由 [`crate::chrome`] 给出，栏高等于系统标题栏的高度。竖排时是左边或
-//! 右边的侧栏：顶部一条和标题栏一样高的头部放加号（左侧时还有红绿灯），下面一行一个 tab；
-//! 网格上方的标题条显示当前 tab 的标题。布局和命中测试是纯函数，画图只往 `UiList` 里写
-//! 命令；只有模型或布局变化时才重建。
+//! 右边的侧栏：顶部一条和标题栏一样高的头部放加号（左侧时还有红绿灯），下面一行一个 tab。
+//! 右侧布局时网格上方让给红绿灯的那一条（`Chrome::title_strip`）这里不画，见 [`build`]。
+//! 布局和命中测试是纯函数，画图只往 `UiList` 里写命令；只有模型或布局变化时才重建。
 //!
 //! tab 宽度按可用宽度均分再夹在上下限之间，不依赖 `measure_text` 的结果（它目前量出的
 //! 宽度和实际画出的对不上）；标题超长时交给渲染器用省略号截断。
@@ -32,8 +32,6 @@ const TITLE_PT: f32 = 12.0;
 pub const ROW_HEIGHT: f32 = 30.0;
 /// 竖排时 tab 背景离侧栏两边的距离。
 const SIDE_INSET: f32 = 6.0;
-/// 标题条里的文字离左边的距离（没有红绿灯要让时）。
-const TITLE_STRIP_PAD: f32 = 12.0;
 /// tab 底色和落脚点虚线框的圆角。
 const TAB_RADIUS: f32 = 6.0;
 /// 落脚点虚线框：线宽（逻辑 pt，渲染器取整到物理像素）、每段虚线的长度和间隔。
@@ -123,8 +121,6 @@ pub struct Layout {
     pub plus: Rect,
     /// 栏和网格之间的那条线：横排在栏底，竖排在侧栏靠网格的一边。
     pub border: Rect,
-    /// 右侧布局时网格上方的标题条，和标题文字开始的 x（要让开红绿灯）。
-    pub title_strip: Option<(Rect, f32)>,
 }
 
 /// 按 [`Chrome`] 给出的区域排 tab。`scroll` 是整排沿排列方向平移出去的长度（逻辑 pt），
@@ -136,16 +132,12 @@ pub fn layout_for(chrome: &Chrome, count: usize, scroll: f32) -> Layout {
         TabPlacement::Left => {
             let mut l = layout_vertical(bar, chrome.strip_height, chrome.reserve_x, count, scroll);
             l.border = Rect::new(bar.x + bar.w - 1.0, bar.y, 1.0, bar.h);
-            l.title_strip = chrome.title_strip.map(|t| (t, t.x + TITLE_STRIP_PAD));
             l
         }
         TabPlacement::Right => {
-            // 红绿灯在窗口左上角，压在标题条上，不在侧栏里。
+            // 红绿灯在窗口左上角，网格上方那一条里，不在侧栏里。
             let mut l = layout_vertical(bar, chrome.strip_height, 0.0, count, scroll);
             l.border = Rect::new(bar.x, bar.y, 1.0, bar.h);
-            l.title_strip = chrome
-                .title_strip
-                .map(|t| (t, (t.x + TITLE_STRIP_PAD).max(chrome.reserve_x)));
             l
         }
     }
@@ -232,7 +224,6 @@ pub fn layout(bar: Rect, start: f32, count: usize, scroll: f32) -> Layout {
         tabs,
         plus,
         border: Rect::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0),
-        title_strip: None,
     }
 }
 
@@ -262,7 +253,6 @@ pub fn layout_vertical(bar: Rect, header: f32, reserve: f32, count: usize, scrol
         tabs,
         plus: Rect::new(plus_x.max(bar.x), bar.y, plus_w, header),
         border: Rect::new(bar.x + bar.w - 1.0, bar.y, 1.0, bar.h),
-        title_strip: None,
     }
 }
 
@@ -356,6 +346,11 @@ pub fn display_title(raw: &str) -> String {
 
 /// 按模型重建 tab 栏的绘制命令。
 /// 颜色来自当前主题的 `UiColors`（`renderer.theme().ui`）。
+///
+/// 右侧布局时网格上方那一条（`Chrome::title_strip`）什么都不画：不显示标题，不画底色和
+/// 分隔线（`docs/research/right-sidebar-titlebar.md` 的 A2）。那里露出来的是这一帧的清屏色，
+/// 也就是终端的默认背景色，和网格四周的留白是同一种颜色，所以换主题、OSC 11 改背景、
+/// 反显时都跟着网格走，不会多出一条颜色略有差别的带子。它仍是拖动区（`chrome.rs`）。
 pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiColors) {
     ui.clear();
     ui.rect(
@@ -366,9 +361,6 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         },
     );
     ui.hairline(layout.border, colors.separator);
-    if let Some((strip, start)) = layout.title_strip {
-        title_strip(ui, model, strip, start, colors);
-    }
 
     ui.push_clip(layout.area);
     // 画在 tab 下面：被拖的 tab 盖住一部分，露出来的那部分告诉用户松手后落在哪。
@@ -595,52 +587,6 @@ fn dashes(len: f32) -> Vec<(f32, f32)> {
 /// 文字基线大致在垂直居中偏下，不依赖 measure_text 的 ascent。
 fn baseline(r: Rect) -> f32 {
     r.y + r.h / 2.0 + TITLE_PT * 0.36
-}
-
-/// 竖排时网格上方的标题条：底色和 tab 栏一样，显示当前 tab 的标题。
-fn title_strip(ui: &mut UiList, model: &TabBarModel, strip: Rect, start: f32, colors: &UiColors) {
-    ui.rect(
-        strip,
-        RectStyle {
-            fill: Some(colors.tab_bar_bg),
-            ..Default::default()
-        },
-    );
-    ui.hairline(
-        Rect::new(strip.x, strip.y + strip.h - 1.0, strip.w, 1.0),
-        colors.separator,
-    );
-    let Some(item) = model.tabs.get(model.active) else {
-        return;
-    };
-    let title = if item.exited {
-        "Process exited"
-    } else {
-        &item.title
-    };
-    let text = Rect::new(
-        start,
-        strip.y,
-        (strip.x + strip.w - TITLE_STRIP_PAD - start).max(0.0),
-        strip.h,
-    );
-    let style = TextStyle {
-        font: UiFont::System,
-        size_pt: TITLE_PT,
-        weight: Weight::Medium,
-        color: colors.text,
-    };
-    ui.push_clip(text);
-    ui.text(
-        [text.x, baseline(strip)],
-        title,
-        &style,
-        TextLayout {
-            max_width: Some(text.w),
-            overflow: Overflow::Ellipsis,
-        },
-    );
-    ui.pop_clip();
 }
 
 #[cfg(test)]
@@ -985,22 +931,16 @@ mod tests {
         assert_eq!(left.bar, Rect::new(0.0, 0.0, 220.0, 640.0));
         // 分隔线在侧栏右边，挨着网格
         assert_eq!(left.border, Rect::new(219.0, 0.0, 1.0, 640.0));
-        // 网格从窗口顶边开始，上面没有标题条
-        assert_eq!(left.title_strip, None);
         // 加号在红绿灯右边
         assert!(left.plus.x >= 69.0 + crate::chrome::BUTTONS_GAP);
 
         let right = layout_for(&chrome(TabPlacement::Right, 1000.0, 640.0), 2, 0.0);
         assert_eq!(right.bar, Rect::new(780.0, 0.0, 220.0, 640.0));
         assert_eq!(right.border, Rect::new(780.0, 0.0, 1.0, 640.0));
-        // 标题文字让开左上角的红绿灯
-        let (strip, start) = right.title_strip.expect("title strip");
-        assert_eq!(strip, Rect::new(0.0, 0.0, 780.0, H));
-        assert_eq!(start, 69.0 + crate::chrome::BUTTONS_GAP);
         assert_eq!(right.plus.w, PLUS_WIDTH);
 
         let top = layout_for(&chrome(TabPlacement::Top, 1000.0, 640.0), 2, 0.0);
-        assert!(!top.vertical && top.title_strip.is_none());
+        assert!(!top.vertical);
         assert_eq!(top.area.x, 69.0 + crate::chrome::BUTTONS_GAP);
     }
 
@@ -1041,9 +981,15 @@ mod tests {
             dragging: None,
             drop_slot: None,
         };
-        // 右侧布局：侧栏加上网格上方的标题条（左侧布局没有标题条，侧栏的画法一样）
-        let l = layout_for(&chrome(TabPlacement::Right, w, h), model.tabs.len(), 0.0);
-        let colors = kelp_render::theme::Theme::dark().ui;
+        // 右侧布局：侧栏，加上网格上方让给红绿灯的那一条（左侧布局没有这一条，侧栏的画法一样）
+        let c = chrome(TabPlacement::Right, w, h);
+        let l = layout_for(&c, model.tabs.len(), 0.0);
+        renderer.set_theme(kelp_render::theme::Theme::dark());
+        let colors = renderer.theme().ui.clone();
+        let term_bg = renderer.theme().terminal.bg;
+        let term_bg = Rgba::rgb(term_bg.r, term_bg.g, term_bg.b);
+        // 两种颜色一样的话，下面"那一条是终端背景色"的检查就什么也没测
+        assert_ne!(term_bg, colors.tab_bar_bg);
         let mut ui = UiList::new(renderer.text_measurer());
         build(&mut ui, &model, &l, &colors);
 
@@ -1075,11 +1021,21 @@ mod tests {
             at(other.x + SIDE_INSET + 4.0, other.y + 4.0),
             colors.tab_bar_bg
         );
-        let (strip, _) = l.title_strip.unwrap();
-        assert_eq!(
-            at(strip.x + strip.w - 4.0, strip.y + 4.0),
-            colors.tab_bar_bg
+        // 网格上方那一条：没有标题、底色和分隔线，每个像素都是清屏色，也就是终端的背景色
+        // （没有 pane 时清屏色取主题的终端背景，有 pane 时取 pane 的默认背景，见 renderer）
+        let strip = c.title_strip.expect("the right layout keeps the strip");
+        let (x0, y0) = ((strip.x * scale) as u32, (strip.y * scale) as u32);
+        let (x1, y1) = (
+            ((strip.x + strip.w) * scale) as u32,
+            ((strip.y + strip.h) * scale) as u32,
         );
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * pw + x) * 4) as usize;
+                let got = Rgba::rgb(px[i], px[i + 1], px[i + 2]);
+                assert_eq!(got, term_bg, "pixel ({x}, {y}) in the strip");
+            }
+        }
         // 侧栏和网格之间的分隔线
         assert_eq!(at(l.border.x + 0.25, 150.0), colors.separator);
     }

@@ -1,0 +1,19 @@
+主线程 Running 样本 141 个（每个约 1 ms），帧数 2282
+present(编码+提交)         73     32.0 µs/帧
+    Metal/驱动         54     23.7 µs/帧
+    wgpu-core        12      5.3 µs/帧
+    wgpu-hal          6      2.6 µs/帧
+    wgpu(前端)          1      0.4 µs/帧
+其余(造内容等)               34     14.9 µs/帧
+    bench 本身         15      6.6 µs/帧
+    Metal/驱动          9      3.9 µs/帧
+    kelp-render       9      3.9 µs/帧
+    wgpu-core         1      0.4 µs/帧
+poll(等 GPU)            22      9.6 µs/帧
+    wgpu-hal         15      6.6 µs/帧
+    wgpu-core         4      1.8 µs/帧
+    Metal/驱动          2      0.9 µs/帧
+    wgpu(前端)          1      0.4 µs/帧
+pane(建实例+上传)           12      5.3 µs/帧
+    kelp-render      10      4.4 µs/帧
+    wgpu-core         2      0.9 µs/帧

@@ -1,11 +1,15 @@
 //! 离屏压测，口径与 render-proto 的 `bench --offscreen` 一致，方便两边交错跑、直接对比（§8）。
 //! 不开窗口。每次运行输出一行 JSON（前缀 `JSON `）。
 //!
-//!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line|scroll [--secs 4]
+//!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line|scroll [--secs 4] [--panes 1|2|4]
 //!   render-bench cold --kind cjk|emoji|sym [--cols 200 --rows 50 --font-size 12 --offscreen 2800x1400]
 //!   render-bench startup
 //!   render-bench lock [--cols 200 --rows 50 --offscreen 2800x1400] [--mb 64]
 //!   render-bench fonts [--family Menlo] [--fallback 'PingFang SC,Foo'] [--font-size 12]
+//!
+//! `--panes`：分屏。2 是左右各一半，4 是 2x2；每个 pane 的网格按它的矩形算（`grid_size_for`），
+//! 这时不看 `--cols`、`--rows`。full、scroll 每帧所有 pane 都变（几个 pane 同时刷屏）；line 只改第一个
+//! pane 的一行（在一个 pane 里打字，别的不动）。
 //!
 //! `fonts`：字体初始化（`CoreTextFonts::new`）的耗时，进程里第一次和紧接着的第二次。
 //!
@@ -21,6 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kelp_core::{Cell, CellFlags, Color, RenderSnapshot, Rgb};
+use kelp_render::ui::Rect;
 use kelp_render::{FontConfig, FrameOutcome, GpuContext, PaneView, RenderConfig, Renderer};
 
 const WARMUP_FRAMES: u64 = 30;
@@ -37,6 +42,7 @@ struct Args {
     mb: usize,
     family: String,
     fallback: Vec<String>,
+    panes: usize,
 }
 
 fn args() -> Args {
@@ -52,6 +58,7 @@ fn args() -> Args {
         mb: 64,
         family: "Menlo".into(),
         fallback: Vec::new(),
+        panes: 1,
     };
     let mut it = std::env::args().skip(1);
     a.cmd = it.next().unwrap_or_else(|| "steady".into());
@@ -64,6 +71,7 @@ fn args() -> Args {
             "--secs" => a.secs = v().parse().unwrap(),
             "--mode" => a.mode = v(),
             "--kind" => a.kind = v(),
+            "--panes" => a.panes = v().parse().unwrap(),
             "--mb" => a.mb = v().parse().unwrap(),
             "--family" => a.family = v(),
             // 逗号分隔
@@ -154,15 +162,39 @@ fn steady(a: &Args) {
     let ctx = GpuContext::new().unwrap();
     let mut r = renderer(a, ctx.clone());
     let m = r.cell_metrics();
-    let mut snap = RenderSnapshot::default();
-    snap.reset(a.cols, a.rows);
-    let mut pane = PaneView::default();
     let pool: Vec<char> = (0x21u8..0x7f).map(|b| b as char).collect();
     let mut rng = Rng(0x1234_5678_9abc | 1);
-    for row in &mut snap.rows {
-        randomize_row(&mut row.cells, &mut rng, &pool);
-    }
-    let rect = r.window_rect();
+    let w = r.window_rect();
+    let (hw, hh) = (w.w / 2.0, w.h / 2.0);
+    let rects = match a.panes {
+        1 => vec![w],
+        2 => vec![Rect::new(0.0, 0.0, hw, w.h), Rect::new(hw, 0.0, hw, w.h)],
+        4 => vec![
+            Rect::new(0.0, 0.0, hw, hh),
+            Rect::new(hw, 0.0, hw, hh),
+            Rect::new(0.0, hh, hw, hh),
+            Rect::new(hw, hh, hw, hh),
+        ],
+        n => panic!("--panes 只支持 1、2、4，收到 {n}"),
+    };
+    let mut panes: Vec<(RenderSnapshot, PaneView, Rect)> = rects
+        .into_iter()
+        .map(|rect| {
+            let (cols, rows) = if a.panes == 1 {
+                (a.cols, a.rows)
+            } else {
+                let g = r.grid_size_for(rect);
+                (g.cols, g.rows)
+            };
+            let mut snap = RenderSnapshot::default();
+            snap.reset(cols, rows);
+            for row in &mut snap.rows {
+                randomize_row(&mut row.cells, &mut rng, &pool);
+            }
+            (snap, PaneView::default(), rect)
+        })
+        .collect();
+    let (cols, rows) = (panes[0].0.cols, panes[0].0.rows_count);
     let (mut frame, mut build, mut gpu, mut upload) = (Vec::new(), Vec::new(), Vec::new(), 0usize);
     let mut line = 0usize;
     let start = Instant::now();
@@ -177,30 +209,36 @@ fn steady(a: &Args) {
         }
         last = Some(t0);
         if n > 0 {
-            match a.mode.as_str() {
-                // cat 大文件：每帧整屏上移一行，底部露出一行新内容（走行槽滚动，§5.2）
-                "scroll" => {
-                    snap.scroll_rows(1);
-                    let last = a.rows as usize - 1;
-                    randomize_row(&mut snap.rows[last].cells, &mut rng, &pool);
-                }
-                "line" => {
-                    let rr = line % a.rows as usize;
-                    line += 1;
-                    randomize_row(&mut snap.rows[rr].cells, &mut rng, &pool);
-                    snap.damage.mark_row(rr);
-                }
-                _ => {
-                    for (rr, row) in snap.rows.iter_mut().enumerate() {
-                        randomize_row(&mut row.cells, &mut rng, &pool);
+            for (k, (snap, _, _)) in panes.iter_mut().enumerate() {
+                let rows = snap.rows_count as usize;
+                match a.mode.as_str() {
+                    // cat 大文件：每帧整屏上移一行，底部露出一行新内容（走行槽滚动，§5.2）
+                    "scroll" => {
+                        snap.scroll_rows(1);
+                        randomize_row(&mut snap.rows[rows - 1].cells, &mut rng, &pool);
+                    }
+                    "line" if k == 0 => {
+                        let rr = line % rows;
+                        line += 1;
+                        randomize_row(&mut snap.rows[rr].cells, &mut rng, &pool);
                         snap.damage.mark_row(rr);
+                    }
+                    "line" => {}
+                    _ => {
+                        for (rr, row) in snap.rows.iter_mut().enumerate() {
+                            randomize_row(&mut row.cells, &mut rng, &pool);
+                            snap.damage.mark_row(rr);
+                        }
                     }
                 }
             }
         }
         let tb = Instant::now();
         let mut f = r.begin_frame();
-        let st = f.pane(&mut pane, &mut snap, rect);
+        let mut bytes = 0;
+        for (snap, pane, rect) in &mut panes {
+            bytes += f.pane(pane, snap, *rect).upload_bytes;
+        }
         let bt = tb.elapsed();
         f.present();
         let tg = Instant::now();
@@ -214,17 +252,18 @@ fn steady(a: &Args) {
         if n > WARMUP_FRAMES {
             build.push(ms(bt));
             gpu.push(ms(gw));
-            upload += st.upload_bytes;
+            upload += bytes;
         }
         n += 1;
     }
     let frames = build.len().max(1);
     let fps = frame.len() as f64 / (frame.iter().sum::<f64>() / 1000.0).max(1e-9);
     println!(
-        "JSON {{\"cmd\":\"steady\",\"mode\":\"{}\",\"cols\":{},\"rows\":{},\"cell\":[{},{}],\"surface\":[{},{}],\"frames\":{},\"fps\":{:.1},\"frame_p50\":{:.3},\"frame_p99\":{:.3},\"build_upload_p50\":{:.4},\"build_upload_p99\":{:.4},\"gpu_wait_p50\":{:.3},\"upload_kb_per_frame\":{:.2}}}",
+        "JSON {{\"cmd\":\"steady\",\"mode\":\"{}\",\"panes\":{},\"cols\":{},\"rows\":{},\"cell\":[{},{}],\"surface\":[{},{}],\"frames\":{},\"fps\":{:.1},\"frame_p50\":{:.3},\"frame_p99\":{:.3},\"build_upload_p50\":{:.4},\"build_upload_p99\":{:.4},\"gpu_wait_p50\":{:.3},\"upload_kb_per_frame\":{:.2}}}",
         a.mode,
-        a.cols,
-        a.rows,
+        a.panes,
+        cols,
+        rows,
         m.cell_w,
         m.cell_h,
         a.size.0,
