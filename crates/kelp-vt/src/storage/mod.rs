@@ -20,5 +20,5 @@ pub(crate) use fxhash::FxHashMap;
 #[cfg(test)]
 pub(crate) use page::MAX_GRAPHEME_CODEPOINTS;
 pub(crate) use page::{Page, Row, RowFlags, RowMut};
-pub(crate) use pagelist::PageList;
+pub(crate) use pagelist::{PageList, Tracked};
 pub(crate) use style::Style;
