@@ -7,7 +7,7 @@
 //! - 同一节里有 `# key = …` 的注释行，换成 `key = 值`；
 //! - 节只有注释掉的表头时，把表头解开；
 //! - 没有注释行可换时，加在这一节的末尾（根级的键加在第一个表头之前）。
-//!   节末是一段隔着空行的注释时，加在空行后面。
+//!   节末是一段隔着空行的注释时，加在空行后面；紧挨着下一个表头的注释算下一节的，加在它前面。
 //!
 //! 只处理文档里还没有的键。按行判断表头会被多行字符串、多行数组骗到，所以调用方要核对
 //! 结果（`session` 里重新解析，和原文档加上这些值逐项比较），不对就不用。
@@ -65,21 +65,28 @@ pub(crate) fn fill(
         match (start..end).find(|&j| is_commented_key(&lines[j], leaf.key)) {
             Some(j) => lines[j] = line + line_end(&lines[j]),
             None => {
-                let mut at = end;
+                // 紧挨着下一个表头、中间没有空行的注释是在说下一节，值放在它前面。
+                let mut boundary = end;
+                if end < lines.len() {
+                    while boundary > start && is_comment(&lines[boundary - 1]) {
+                        boundary -= 1;
+                    }
+                }
+                let mut at = boundary;
                 while at > start && lines[at - 1].trim().is_empty() {
                     at -= 1;
                 }
-                // 前面是一段隔着空行的注释（比如文件开头的说明）：值放在空行后面，不贴到注释下面，
-                // 和下一节之间也留一个空行。
-                let apart = at < end && at > start && lines[at - 1].trim_start().starts_with('#');
+                // 前面是一段隔着空行的注释（比如文件开头的说明）：值放在空行后面，不贴到注释下面。
+                let apart = at < boundary && at > start && is_comment(&lines[at - 1]);
                 if apart {
-                    at = end;
+                    at = boundary;
                 }
                 if at > 0 && line_end(&lines[at - 1]).is_empty() {
                     lines[at - 1].push_str(eol);
                 }
                 lines.insert(at, line + eol);
-                if apart && at + 1 < lines.len() {
+                // 后面紧跟着下一节（或者它的注释）时隔开一个空行。
+                if (apart || boundary < end) && at == boundary && at + 1 < lines.len() {
                     lines.insert(at + 1, eol.to_owned());
                 }
             }
@@ -137,6 +144,10 @@ fn is_commented_key(line: &str, key: &str) -> bool {
         .strip_prefix('#')
         .and_then(|rest| rest.trim_start().strip_prefix(key))
         .is_some_and(|rest| rest.trim_start().starts_with('='))
+}
+
+fn is_comment(line: &str) -> bool {
+    line.trim_start().starts_with('#')
 }
 
 fn line_end(line: &str) -> &'static str {
@@ -222,9 +233,34 @@ mod tests {
         assert_eq!(out, "# my notes\n\ntheme = \"Nord\"\n\n# [font]\n");
         let (out, _) = fill("# my notes\n\n", &leaves, none);
         assert_eq!(out, "# my notes\n\ntheme = \"Nord\"\n");
-        // 紧挨着的注释还是一起：值加在它下面。
+    }
+
+    #[test]
+    fn a_comment_right_above_the_next_header_belongs_to_it() {
+        let has = |s: &str, k: Option<&str>| s == "font" && k.is_none_or(|k| k == "family");
+        let text = "[font]\nfamily = \"x\"\n\n# Text settings\n[text]\n";
+        let (out, _) = fill(text, &[leaf("font", "size", "15")], has);
+        assert_eq!(
+            out,
+            "[font]\nfamily = \"x\"\nsize = 15\n\n# Text settings\n[text]\n"
+        );
+        // 注释掉的表头也一样；中间没有空行时补一个。
+        let text = "[font]\nfamily = \"x\"\n# Text settings\n# [text]\n";
+        let (out, _) = fill(text, &[leaf("font", "size", "15")], has);
+        assert_eq!(
+            out,
+            "[font]\nfamily = \"x\"\nsize = 15\n\n# Text settings\n# [text]\n"
+        );
+        let leaves = [leaf("", "theme", "\"Nord\"")];
         let (out, _) = fill("# my notes\n[font]\n", &leaves, none);
-        assert_eq!(out, "# my notes\ntheme = \"Nord\"\n[font]\n");
+        assert_eq!(out, "theme = \"Nord\"\n\n# my notes\n[font]\n");
+        // 节末尾的注释后面没有表头：还是这一节的。
+        let (out, _) = fill(
+            "[font]\nfamily = \"x\"\n# end\n",
+            &[leaf("font", "size", "15")],
+            has,
+        );
+        assert_eq!(out, "[font]\nfamily = \"x\"\n# end\nsize = 15\n");
     }
 
     #[test]
