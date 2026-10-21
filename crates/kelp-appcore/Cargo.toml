@@ -6,7 +6,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+kelp-agents = { path = "../kelp-agents" }
+kelp-core = { path = "../kelp-core" }
+kelp-import = { path = "../kelp-import" }
+kelp-ipc = { path = "../kelp-ipc" }
+kelp-render = { path = "../kelp-render" }
+libc = "0.2"
+log = "0.4.34"
+serde_json = "1.0.154"
+unicode-normalization = "0.1.25"
 
 [dev-dependencies]
-# tests/deps.rs 读 `cargo metadata` 的输出。
-serde_json = "1.0.154"
+tempfile = "3.23.0"

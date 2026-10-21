@@ -1111,6 +1111,7 @@ dependencies = [
  "env_logger",
  "getrandom 0.3.4",
  "kelp-agents",
+ "kelp-appcore",
  "kelp-core",
  "kelp-import",
  "kelp-ipc",
@@ -1127,7 +1128,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
- "unicode-normalization",
  "wgpu",
  "winit",
 ]
@@ -1136,7 +1136,16 @@ dependencies = [
 name = "kelp-appcore"
 version = "0.1.0"
 dependencies = [
+ "kelp-agents",
+ "kelp-core",
+ "kelp-import",
+ "kelp-ipc",
+ "kelp-render",
+ "libc",
+ "log",
  "serde_json",
+ "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]

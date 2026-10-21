@@ -5,3 +5,13 @@
 //! `tests/deps.rs` 检查依赖图。
 //!
 //! 第 0 阶段（同一文档 §5）按步骤把 kelp-app 里和 winit 无关的部分搬进来。
+
+#[cfg(unix)]
+pub mod bin_dir;
+pub mod blink;
+pub mod closing;
+pub mod ipc;
+pub mod probe;
+pub mod sanitize;
+pub mod scrollbar;
+pub mod tabs;

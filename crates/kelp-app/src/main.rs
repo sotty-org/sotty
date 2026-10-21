@@ -1,11 +1,7 @@
 mod app;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod attention;
-#[cfg(unix)]
-mod bin_dir;
-mod blink;
 mod chrome;
-mod closing;
 mod commands;
 mod config;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -13,25 +9,26 @@ mod context_menu;
 #[cfg(test)]
 mod fake_core;
 mod gpu_loss;
-mod ipc;
 mod keymap;
 mod mouse;
 mod pane;
-mod probe;
 mod reload;
-mod sanitize;
-mod scrollbar;
 mod settings;
 mod shell_integration;
 mod status;
 mod tab_position;
 mod tabbar;
 mod tabdrag;
-mod tabs;
 #[cfg(test)]
 mod test_util;
 mod themes;
 mod view_text;
+
+// 第 0 阶段搬进 kelp-appcore 的模块（docs/design/macos-shell.md §5）。在这里引进来，其余代码里的
+// `crate::closing` 这类路径照用。
+#[cfg(unix)]
+use kelp_appcore::bin_dir;
+use kelp_appcore::{blink, closing, ipc, probe, sanitize, scrollbar, tabs};
 
 use winit::event_loop::EventLoop;
 
