@@ -533,6 +533,15 @@ impl Placements {
         self.remove_slots(slots)
     }
 
+    /// `alt` 屏幕上有没有锚点在 `to` 之前的直接摆放。
+    pub(super) fn any_anchored_before(&self, alt: bool, to: u64) -> bool {
+        self.screens[usize::from(alt)]
+            .by_anchor
+            .range(..(to, 0))
+            .next()
+            .is_some()
+    }
+
     /// 删掉 `alt` 屏幕上满足 `hit` 的直接摆放（按位置、按 z 删）。扫一遍紧凑数组；按行删时先用两个
     /// 有序索引看一眼：所有摆放都在这一行上面结束、或者都从这一行下面开始，就不可能有摆放覆盖它，
     /// 不用扫（常见的"在别处删"）。摆放分布在这一行的两边时仍然要扫。

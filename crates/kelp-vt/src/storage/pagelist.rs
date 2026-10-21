@@ -68,6 +68,16 @@ impl PageList {
         self.pruned + self.hidden() as u64
     }
 
+    /// 锚在哪一行之前的图片摆放不再画：有 scrollback 时是最老一行（更早的已经被修剪掉），没有
+    /// scrollback 时是 0（按结束行修剪，上半截滚出去的图照画，见 `Graphics::remove_above`）。
+    pub(crate) fn first_kept(&self) -> u64 {
+        if self.keeps_history() {
+            self.first_stable()
+        } else {
+            0
+        }
+    }
+
     /// 有没有 scrollback：上限为 0 时没有（alt screen，或者主屏的 scrollback 设成了 0）。
     pub(crate) fn keeps_history(&self) -> bool {
         self.max_history_bytes > 0

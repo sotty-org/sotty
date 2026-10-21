@@ -255,9 +255,12 @@ impl Terminal {
     pub fn kitty_placements(&self) -> Vec<crate::KittyPlacementInfo> {
         let pages = &self.st.screen().pages;
         let top = pages.first_stable() + pages.history() as u64;
-        self.st
-            .graphics
-            .placement_infos(self.st.alt_active, top, self.st.cell_px)
+        self.st.graphics.placement_infos(
+            self.st.alt_active,
+            top,
+            pages.first_kept(),
+            self.st.cell_px,
+        )
     }
 }
 
