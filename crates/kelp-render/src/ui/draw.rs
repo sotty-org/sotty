@@ -99,7 +99,6 @@ pub(crate) struct BuildCtx<'a, B: FontBackend> {
     pub phase: f32,
 }
 
-/// 逻辑像素矩形 → 物理像素，四条边各自四舍五入，相邻矩形之间不会有缝
 /// 不透明的实心矩形，物理像素 `[x, y, w, h]`（`Frame::pane` 给 pane 填底色用）
 pub(crate) fn solid_px(rect: [f32; 4], color: [u8; 4]) -> UiInstance {
     UiInstance {
@@ -111,6 +110,7 @@ pub(crate) fn solid_px(rect: [f32; 4], color: [u8; 4]) -> UiInstance {
     }
 }
 
+/// 逻辑像素矩形 → 物理像素，四条边各自四舍五入，相邻矩形之间不会有缝
 fn snap(r: Rect, s: f32) -> [f32; 4] {
     let (x0, y0) = ((r.x * s).round(), (r.y * s).round());
     let (x1, y1) = (((r.x + r.w) * s).round(), ((r.y + r.h) * s).round());

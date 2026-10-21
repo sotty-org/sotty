@@ -13,8 +13,11 @@
 
 **行为**
 
-- **失焦变暗**：
-  - 设置项 `window.unfocused_split_opacity`，默认 0.8，范围 0.15–1.0，1 表示不变暗。
+- **失焦变暗**（默认值由用户按对比图定："0.7 可以的，浅色主题也是变暗"）：
+  - 设置项 `window.unfocused_split_opacity`，默认 0.7，范围 0.15–1.0，1 表示不变暗。
+  - 设置项 `window.unfocused_split_fill`：变暗层的颜色，可选，默认 `"#000000"`。取值是 `"#rrggbb"` 或 `"background"`；`"background"` 跟当前主题的背景色（`theme.terminal.bg`），自动明暗切换时也跟着变。深色、浅色主题都一样，叠加强度是 1 − opacity。
+  - 所有失焦 pane 用同一种颜色：程序用 OSC 11 改过背景的 pane，也往主题背景压，不跟它自己的背景走。理由：多个 pane 时清屏已经用主题背景，这里跟着统一；程序改过背景的 pane 往主题背景压，照样看得出变暗；每个 pane 一种颜色要改接口，换来的差别很少有人注意到。
+  - 和 Ghostty 的差异：Ghostty 的 `unfocused-split-fill` 默认是背景色，浅色主题上没有焦点的 pane 只会变淡；Kelp 默认黑色，浅色主题上也是变暗。【事实】Ghostty 没设这一项时取配置里的 `background`，不跟 pane 用 OSC 11 改过的背景走，和 Kelp 的 `"background"` 一样（`src/config/Config.zig` 的 `unfocused-split-fill`，macOS 的 `Ghostty.Config.swift` 的 `unfocusedSplitFill`，commit 765ea37）。
   - 只有一个 pane 时不变暗。
 - **缩放字号**：v1 不支持单个 pane 缩放字号，⌘+ / ⌘- 照旧作用于整个窗口。原因是字形缓存是整个渲染器一份。
 - **新 pane 的工作目录**：和新 tab 一样，走 `new_tab_cwd`（`app.rs:3817`），从活动 pane 推断，推断不出就用家目录。
@@ -22,6 +25,7 @@
   - 放进 v1，⌘⇧↩ 切换；
   - 放大时布局只返回一个 pane；
   - 切换焦点、分屏、关闭任何一个 pane，都会先退出放大。
+  - ⌘⌃方向键、⌘⌃= 也先退出放大再执行，不在用户看不到的时候改布局（orchestrator 定）。`PaneTree::nudge`、`equalize` 自己会退出放大，app 不用另外处理。
 - **切换焦点**：
   - ⌘[ ⌘] 按树的顺序（叶子从左到右、从上到下），首尾相接；
   - ⌘⌥方向键按方向。
@@ -38,6 +42,8 @@
 - **最小 pane**：
   - 10 列 × 3 行；
   - 分屏后放不下就不执行，不响铃；
+  - 拖分隔线、⌘⌃方向键、⌘⌃= 和双击分隔线等分，都不能把任何一个 pane 压到最小以下，包括嵌套在里面的：被压小的那边，里面同方向的 split 会重新分。等分时某处放不下就按最小尺寸来，不严格等分（orchestrator 定）；
+  - 最多嵌套 32 层（`MAX_DEPTH`），再分像放不下一样不执行；
   - 菜单项也不禁用，免得每次都要算。
 - **tab**：
   - 标题用焦点 pane 的；
@@ -85,15 +91,15 @@
 1. **`PaneView::set_focused(bool)`**：
    - 实际是否有焦点 = 窗口有焦点（`Renderer::set_focused`）且 pane 有焦点；
    - 没有焦点的 pane 画空心框，不闪。
-2. **每个 pane 先用自己的默认背景色填满 `rect`**：
+2. **背景和清屏色不同的 pane，先用自己的默认背景色填满 `rect`**：
    - padding 和"宽度除不尽格宽"的边缘因此跟着 pane 走；
-   - 现在露出的是第一个 pane 的清屏色，程序用 OSC 11 改过背景时就会错。
+   - 清屏色：一个 pane 时用它的背景，多个 pane 时用主题的 `terminal.bg`（见 `kelp-render.md`）。所以只有程序用 OSC 11 改过背景的 pane 要填，背景是主题背景的 pane 不填，单 pane 的常见情况也不为此分配。
 3. **`Frame` 的统计改成所有 pane 的合计**：现在只剩最后一个 pane 的。
 
 画在 UI 层、由 appcore 生成 `UiList` 的（新文件，不动 `chrome.rs`）：
 
 - **分隔线**：1 pt，颜色取主题的 UI 颜色。可以拖动的范围比画出来的宽，两边各 3 pt。
-- **失焦变暗**：在没有焦点的 pane 上，盖一层这个 pane 默认背景色的半透明矩形，alpha = 1 − `unfocused_split_opacity`。
+- **失焦变暗**：在没有焦点的 pane 上，盖一层 `unfocused_split_fill` 色（默认黑色）的半透明矩形，alpha = 1 − `unfocused_split_opacity`。
 - **焦点框**：默认不画，只有 `unfocused_split_opacity = 1` 时才画（见 §1）。
 
 ## 4. appcore 接口
@@ -102,6 +108,10 @@
 
 ```rust
 pub struct PaneId(u64);
+
+/// 分配 PaneId，全局一份
+pub struct PaneIds { .. }
+impl PaneIds { pub fn alloc(&mut self) -> PaneId; }
 
 /// 子节点的排列方向：LeftRight 是左右排（竖分隔线），TopBottom 是上下排（横分隔线）
 pub enum Axis { LeftRight, TopBottom }
@@ -129,30 +139,32 @@ impl PaneTree {
     pub fn focused(&self) -> PaneId;
     pub fn len(&self) -> usize;
     /// 树的顺序（叶子从左到右、从上到下）
-    pub fn panes(&self) -> impl Iterator<Item = PaneId>;
+    pub fn panes(&self) -> Vec<PaneId>;
 
     /// 把 target 一分为二，新 pane 在 dir 那一边，各占一半，焦点移到新 pane，并退出放大。
-    /// 分完以后有 pane 小于 min 时什么都不改，返回 false
+    /// 分完以后有 pane 小于 min，或者嵌套超过 MAX_DEPTH（32）层时什么都不改，返回 false
     pub fn split(&mut self, target: PaneId, dir: SplitDir, new: PaneId, p: &LayoutParams) -> bool;
-    /// 关掉一个 pane，兄弟占满它的位置，并退出放大。返回新的焦点；None 表示树空了（关 tab）
-    pub fn close(&mut self, id: PaneId) -> Option<PaneId>;
+    /// 关掉一个 pane，兄弟占满它的位置，并退出放大
+    pub fn close(&mut self, id: PaneId) -> CloseOutcome;
 
     /// 切换焦点，并退出放大。id 不在树里时返回 false
     pub fn focus(&mut self, id: PaneId) -> bool;
     /// ⌘[ ⌘]：delta 为 1 是下一个，-1 是上一个，首尾相接
     pub fn focus_cycle(&mut self, delta: isize);
-    /// ⌘⌥方向键：按几何位置找相邻的 pane。没有就返回 false
+    /// ⌘⌥方向键：按几何位置找相邻的 pane：只看另一个方向上和当前 pane 重叠的，
+    /// 先比间隔（近的优先），再比重叠长度（长的优先）。没有就返回 false
     pub fn focus_dir(&mut self, dir: Direction, p: &LayoutParams) -> bool;
 
-    /// ⌘⌃方向键：把焦点 pane 在 dir 方向上最近的分隔线挪 step（逻辑像素，一格）。
-    /// 会让某个 pane 小于 min 时只挪到刚好不小于 min 的位置
+    /// ⌘⌃方向键：先退出放大，再把焦点 pane 在 dir 方向上最近的分隔线挪 step（逻辑像素，一格）。
+    /// 会让某个 pane（包括嵌套在里面的）小于 min 时只挪到刚好不小于 min 的位置。
+    /// 返回布局变没变（退出了放大或者挪了线）
     pub fn nudge(&mut self, dir: Direction, step: f32, p: &LayoutParams) -> bool;
     /// 拖分隔线：把它挪到 pos（沿着它的法线方向，逻辑像素），同样受 min 限制
     pub fn drag(&mut self, divider: DividerId, pos: f32, p: &LayoutParams);
-    /// ⌘⌃=：整棵树等分（同方向嵌套的 split 按叶子数分）
-    pub fn equalize(&mut self);
-    /// 双击分隔线：只等分这个 split 和它下面同方向的子树
-    pub fn equalize_at(&mut self, divider: DividerId);
+    /// ⌘⌃=：先退出放大，再把整棵树等分（同方向嵌套的 split 按叶子数分），不突破 min
+    pub fn equalize(&mut self, p: &LayoutParams);
+    /// 双击分隔线：只等分这个 split 和它下面同方向的子树，不突破 min
+    pub fn equalize_at(&mut self, divider: DividerId, p: &LayoutParams);
 
     /// ⌘⇧↩：只有一个 pane 时不做任何事
     pub fn toggle_zoom(&mut self);
@@ -162,10 +174,27 @@ impl PaneTree {
     pub fn layout(&self, p: &LayoutParams, out: &mut Layout);
 }
 
+pub enum CloseOutcome {
+    /// 关掉了，带上新的焦点
+    Closed(PaneId),
+    /// 这是最后一个 pane：树不变，由调用方关 tab
+    Last,
+    /// id 不在树里（比如已经关过）：什么都不改，调用方也不要关 tab
+    NotFound,
+}
+
 pub struct Layout {
     /// 树的顺序
     pub panes: Vec<(PaneId, Rect)>,
     pub dividers: Vec<Divider>,
+}
+
+impl Layout {
+    /// 鼠标下的 pane；落在分隔线上时是 None
+    pub fn pane_at(&self, x: f32, y: f32) -> Option<PaneId>;
+    /// 鼠标下可以拖动的分隔线；交叉处取树里最深的那条（dividers 按中序排，不能按位置取）
+    pub fn divider_at(&self, x: f32, y: f32) -> Option<&Divider>;
+    pub fn rect_of(&self, id: PaneId) -> Option<Rect>;
 }
 
 /// 分隔线在树里的编号（split 节点的路径），树改了以后会失效，拖动期间树不会变
@@ -181,8 +210,10 @@ pub struct Divider {
 }
 ```
 
-- **chrome 的 `UiList` 生成**（新文件，例如 `split_chrome.rs`）：
-  - 输入：`Layout`、焦点 pane、每个 pane 的默认背景色、`unfocused_split_opacity`、主题的 UI 颜色；
+- 实现在 `crates/kelp-appcore/src/pane_tree.rs` 和 `split_chrome.rs`。
+- **chrome 的 `UiList` 生成**（`split_chrome::build`）：
+  - 输入：`Layout`、焦点 pane、`unfocused_split_fill`、`unfocused_split_opacity`、主题的 UI 颜色；
+  - `unfocused_split_fill` 是一个 `Rgb`，所有失焦 pane 共用。设置是 `"background"` 时由 app 每帧用 `theme.terminal.bg` 解析成颜色再传进来，主题切换后自然跟上；
   - 输出：分隔线、变暗层和焦点框；
   - 只有一个 pane（或者放大）时输出为空。
 - **布局怎么交给渲染器**：不加新的渲染接口。app 每帧这样画：
@@ -219,7 +250,7 @@ pub struct Divider {
 |---|---|---|---|
 | 1 | 渲染端三处改动；golden 加一张 2x2 分屏图（焦点、空心光标、两种背景色、变暗） | kelp-b1 | 无 |
 | 2 | `pane_tree.rs` 和测试；分屏 chrome 的 `UiList` 生成和测试 | kelp-b1 | 无 |
-| 3 | app：pane 改成按 `PaneId` 存，画帧的循环，键盘、鼠标、IME 和焦点的路由，拖分隔线，命令表加分屏的命令，设置项 `window.unfocused_split_opacity`，按 pane 确认关闭，tab 标题和状态汇总 | kelp-99 | Session 拆分的第 7 步和粘贴的接线做完 |
+| 3 | app：pane 改成按 `PaneId` 存，画帧的循环，键盘、鼠标、IME 和焦点的路由，拖分隔线，命令表加分屏的命令，设置项 `window.unfocused_split_opacity` 和 `window.unfocused_split_fill` 的解析，按 pane 确认关闭，tab 标题和状态汇总 | kelp-99 | Session 拆分的第 7 步和粘贴的接线做完 |
 | 4 | Swift 外壳：一个 view、一个 surface 画所有 pane，不用改 | — | — |
 
 - 【推断】工作量：阶段 1 约 1 天，阶段 2 约 3 天，阶段 3 约 3–4 天。
@@ -241,3 +272,7 @@ pub struct Divider {
   5. ⌘⇧↩ 放大和还原；放大时按 ⌘] 会退出放大；
   6. 在一个 pane 里用中文输入法组字，切换焦点后预编辑消失，候选窗跟着焦点 pane；
   7. ⌘W 逐个关闭 pane，有运行中进程的 pane 会先问；关掉最后一个时关 tab。
+
+## 8. 已知限制
+
+- **等分不一定相等**（orchestrator 接受，不做更复杂的算法）：嵌套的 pane 按个数等分放不下时，等分从外到内逐层让出空间，外层的 pane 可能比被挤的那一侧宽。例如 800 点宽、最小 90 点的 A | B | (C / (D | E | F | G))，⌘⌃= 之后右边一列是 363 点（刚好放下四个），A 仍是 1/3 的 266.5 点，B 只剩 168.5 点。
