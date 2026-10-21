@@ -329,11 +329,9 @@ fn prompt_marks_match_libghostty() {
     check(&cases);
 }
 
-/// 改列数之后的行标记要跟着 reflow 走。kelp-vt 还没有 reflow（M3，差异清单
-/// reflow-narrow-cursor-row），做 reflow 时打开。【事实】libghostty 变宽时把 133;A 的行和续行合成
-/// 一行，合出来的行标成续行而不是提示符，做的时候要定跟不跟。
+/// 改列数之后的行标记要跟着 reflow 走。libghostty 变宽时把 133;A 的行和续行合成一行，合出来的行标成
+/// 续行而不是提示符；kelp 的 reflow 跟它一样。
 #[test]
-#[ignore = "等 M3 的 reflow"]
 fn prompt_marks_after_resize_match_libghostty() {
     let x25 = "x".repeat(25);
     let cases: Vec<(&str, Vec<Step>)> = vec![
