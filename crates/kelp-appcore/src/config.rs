@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::chrome::{self, TabPlacement};
+use crate::split_chrome;
 
 /// 配置文件大于这个就不读：正常的配置只有几百字节。
 const MAX_BYTES: u64 = 1 << 20;
@@ -89,6 +90,19 @@ pub struct WindowConfig {
     pub tab_position: TabPlacement,
     /// 竖排时侧栏的宽度，pt。
     pub sidebar_width: f32,
+    /// 分屏时没有焦点的 pane 留下多少（`docs/design/splits.md` §1），0.15–1，1 是不变暗。
+    pub unfocused_split_opacity: f32,
+    /// 变暗往哪个颜色压。
+    pub unfocused_split_fill: SplitFill,
+}
+
+/// `window.unfocused_split_fill`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitFill {
+    /// `"#rrggbb"`。
+    Color(kelp_core::Rgb),
+    /// `"background"`：当前主题的背景色，主题换了（包括跟随系统明暗）跟着变。
+    Background,
 }
 
 pub const DEFAULT_LIGHT_THEME: &str = "Kelp Light";
@@ -116,6 +130,8 @@ impl Default for Config {
             window: WindowConfig {
                 tab_position: TabPlacement::Top,
                 sidebar_width: chrome::DEFAULT_SIDEBAR,
+                unfocused_split_opacity: split_chrome::DEFAULT_UNFOCUSED_OPACITY,
+                unfocused_split_fill: SplitFill::Color(split_chrome::DEFAULT_UNFOCUSED_FILL),
             },
             shell: ShellConfig { integration: true },
         }
@@ -131,7 +147,15 @@ const KNOWN: &[(&str, &[&str])] = &[
     ("colors", &["terminal", "ui"]),
     ("text", &["minimum_contrast", "bold_is_bright"]),
     ("cursor", &["blink"]),
-    ("window", &["tab_position", "sidebar_width"]),
+    (
+        "window",
+        &[
+            "tab_position",
+            "sidebar_width",
+            "unfocused_split_opacity",
+            "unfocused_split_fill",
+        ],
+    ),
     ("shell", &["integration"]),
 ];
 
@@ -433,6 +457,37 @@ fn parse_text(text: &str, previous: &Config, keep: Keep) -> Result<Loaded, Vec<S
             config.window.sidebar_width = width;
         }
     }
+    if let Some(opacity) = window.number("unfocused_split_opacity", p) {
+        let min = split_chrome::MIN_UNFOCUSED_OPACITY;
+        if !opacity.is_finite() {
+            p.bad(
+                "window",
+                "unfocused_split_opacity",
+                "window.unfocused_split_opacity is not a number".to_owned(),
+            );
+        } else if !(min..=1.0).contains(&opacity) {
+            let clamped = opacity.clamp(min, 1.0);
+            p.problems.push(format!(
+                "window.unfocused_split_opacity {opacity} is outside {min}–1; using {clamped}"
+            ));
+            config.window.unfocused_split_opacity = clamped;
+        } else {
+            config.window.unfocused_split_opacity = opacity;
+        }
+    }
+    if let Some(fill) = window.string("unfocused_split_fill", p) {
+        match parse_split_fill(&fill) {
+            Some(fill) => config.window.unfocused_split_fill = fill,
+            None => p.bad(
+                "window",
+                "unfocused_split_fill",
+                format!(
+                    "window.unfocused_split_fill should be \"#rrggbb\" or \"background\", not `{}`",
+                    key_name(&fill)
+                ),
+            ),
+        }
+    }
 
     let shell = Section::new(&table, "shell", p);
     if let Some(integration) = shell.boolean("integration", p) {
@@ -482,6 +537,12 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
         ("window", "") => c.window = p.window.clone(),
         ("window", "tab_position") => c.window.tab_position = p.window.tab_position,
         ("window", "sidebar_width") => c.window.sidebar_width = p.window.sidebar_width,
+        ("window", "unfocused_split_opacity") => {
+            c.window.unfocused_split_opacity = p.window.unfocused_split_opacity
+        }
+        ("window", "unfocused_split_fill") => {
+            c.window.unfocused_split_fill = p.window.unfocused_split_fill
+        }
         ("shell", "") => c.shell = p.shell.clone(),
         ("shell", "integration") => c.shell.integration = p.shell.integration,
         _ => debug_assert!(false, "no previous value for {section}.{key}"),
@@ -742,6 +803,16 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
         "Width of the tab sidebar in points, when tabs are on the left or right.",
     ),
     (
+        "window",
+        "unfocused_split_opacity",
+        "How much of an unfocused split pane shows through its dimming, from 0.15 to 1 (no dimming).",
+    ),
+    (
+        "window",
+        "unfocused_split_fill",
+        "Color that unfocused split panes are dimmed toward: \"#rrggbb\", or \"background\" for the theme's background.",
+    ),
+    (
         "shell",
         "integration",
         "Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.",
@@ -802,8 +873,37 @@ fn default_text(c: &Config, section: &str, key: &str) -> String {
         ("cursor", "blink") => c.cursor.blink.to_string(),
         ("window", "tab_position") => string(tab_position_name(c.window.tab_position)),
         ("window", "sidebar_width") => c.window.sidebar_width.to_string(),
+        ("window", "unfocused_split_opacity") => c.window.unfocused_split_opacity.to_string(),
+        ("window", "unfocused_split_fill") => {
+            string(&split_fill_name(c.window.unfocused_split_fill))
+        }
         ("shell", "integration") => c.shell.integration.to_string(),
         _ => unreachable!("no template value for {section}.{key}"),
+    }
+}
+
+/// `window.unfocused_split_fill` 的值：`"#rrggbb"`（大小写都行）或 `"background"`。
+fn parse_split_fill(text: &str) -> Option<SplitFill> {
+    if text == "background" {
+        return Some(SplitFill::Background);
+    }
+    let hex = text.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some(SplitFill::Color(kelp_core::Rgb {
+        r: byte(0)?,
+        g: byte(2)?,
+        b: byte(4)?,
+    }))
+}
+
+/// `window.unfocused_split_fill` 在配置文件里的写法（不带引号）。
+fn split_fill_name(fill: SplitFill) -> String {
+    match fill {
+        SplitFill::Background => "background".to_owned(),
+        SplitFill::Color(c) => format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b),
     }
 }
 
@@ -1088,6 +1188,81 @@ mod tests {
         assert!(c.text.bold_is_bright);
         assert_eq!(c.window.tab_position, TabPlacement::Right);
         assert_eq!(c.window.sidebar_width, 260.0);
+    }
+
+    /// 分屏的失焦变暗（splits.md §1）：默认 0.7、黑色；透明度夹到 0.15–1；颜色只认
+    /// "#rrggbb" 和 "background"，写错时启动用默认值、重载保留旧值。
+    #[test]
+    fn split_dimming_settings() {
+        let defaults = Config::default().window;
+        assert_eq!(defaults.unfocused_split_opacity, 0.7);
+        assert_eq!(
+            defaults.unfocused_split_fill,
+            SplitFill::Color(kelp_core::Rgb { r: 0, g: 0, b: 0 })
+        );
+
+        let read = |text: &str| {
+            let loaded = parse(&format!("[window]\n{text}\n"));
+            (loaded.config.window, loaded.problems)
+        };
+        let (w, problems) =
+            read("unfocused_split_opacity = 0.5\nunfocused_split_fill = \"#1E2a3b\"");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(w.unfocused_split_opacity, 0.5);
+        assert_eq!(
+            w.unfocused_split_fill,
+            SplitFill::Color(kelp_core::Rgb {
+                r: 0x1e,
+                g: 0x2a,
+                b: 0x3b
+            })
+        );
+        let (w, _) = read("unfocused_split_fill = \"background\"\nunfocused_split_opacity = 1");
+        assert_eq!(w.unfocused_split_fill, SplitFill::Background);
+        assert_eq!(w.unfocused_split_opacity, 1.0);
+
+        // 超出范围夹进来，不是回到默认值
+        for (text, want) in [("0.05", 0.15), ("2", 1.0)] {
+            let (w, problems) = read(&format!("unfocused_split_opacity = {text}"));
+            assert_eq!(w.unfocused_split_opacity, want, "{text}");
+            assert_eq!(problems.len(), 1, "{problems:?}");
+        }
+        let (w, problems) = read("unfocused_split_opacity = nan");
+        assert_eq!(w.unfocused_split_opacity, 0.7);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+
+        for bad in [
+            "red",
+            "#12345",
+            "#1234567",
+            "#gg0000",
+            "Background",
+            "000000",
+        ] {
+            let (w, problems) = read(&format!("unfocused_split_fill = \"{bad}\""));
+            assert_eq!(
+                w.unfocused_split_fill, defaults.unfocused_split_fill,
+                "{bad}"
+            );
+            assert_eq!(problems.len(), 1, "{bad}: {problems:?}");
+            assert!(problems[0].contains("unfocused_split_fill"), "{problems:?}");
+        }
+
+        // 重载时写错：保留之前生效的值
+        let mut previous = Config::default();
+        previous.window.unfocused_split_fill = SplitFill::Background;
+        previous.window.unfocused_split_opacity = 0.4;
+        let reloaded = parse_text(
+            "[window]\nunfocused_split_fill = \"blue\"\nunfocused_split_opacity = \"dim\"\n",
+            &previous,
+            KEEP_PREVIOUS,
+        )
+        .unwrap();
+        assert_eq!(
+            reloaded.config.window.unfocused_split_fill,
+            SplitFill::Background
+        );
+        assert_eq!(reloaded.config.window.unfocused_split_opacity, 0.4);
     }
 
     #[test]
