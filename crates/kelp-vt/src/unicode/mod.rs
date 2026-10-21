@@ -188,6 +188,15 @@ pub fn width(c: char) -> u8 {
 mod tests {
     use super::*;
 
+    /// 批量写入在 ASCII 后面判断接不接时只用 `' '` 的属性，所有可打印 ASCII 都要一样。
+    #[test]
+    fn printable_ascii_props() {
+        for c in ' '..='~' {
+            let p = props(c);
+            assert_eq!((p.gcb(), p.incb()), (Gcb::Other, InCB::None), "{c:?}");
+        }
+    }
+
     /// 位集合的写法和按 GCB 逐个比较的写法，在所有出现过的属性组合上结果一样。
     #[test]
     fn single_breaks_before_matches_gcb_lists() {

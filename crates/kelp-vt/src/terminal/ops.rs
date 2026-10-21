@@ -52,7 +52,7 @@ impl State {
                     .iter()
                     .position(|&b| is_plain_ascii(b))
                     .map_or(bytes.len(), |n| i + n);
-                self.print_unicode(&s[i..run]);
+                self.print_unicode(&s[i..run], i > 0);
                 i = run;
             } else {
                 // s 是合法 UTF-8，i 总是落在字符边界上。
@@ -123,7 +123,10 @@ impl State {
     /// 一段非 ASCII 文本（中日韩、emoji……）。宽度 1 和 2 的字符在同一行里连续写，
     /// 不用每个字符都重新取行；零宽字符和行尾放不下的宽字符交给 `put_char`。
     /// 前提同 `print_ascii`。
-    fn print_unicode(&mut self, s: &str) {
+    ///
+    /// `after_ascii`：前面紧挨着刚用 `print_ascii` 写过字。这时光标前面那一格（`extend_cluster`
+    /// 找的前一格）就是最后写的 ASCII 字符。
+    fn print_unicode(&mut self, s: &str, after_ascii: bool) {
         let cols = self.cols_usize();
         let autowrap = self.modes.get(Mode::Autowrap);
         let clusters = self.modes.get(Mode::GraphemeCluster);
@@ -131,12 +134,17 @@ impl State {
         let mut next = chars.next();
         // 连续几个码点接在同一个 cluster 上时，带着上一次的断字状态，不用每次从格子里重放。
         let mut tail = None;
+        // 前一格是可打印 ASCII 时，多数字符不用找格子就知道接不上（见 `single_breaks_ascii`）。
+        // 只对这一段的第一个字符成立。
+        let mut after_ascii = after_ascii;
         while let Some(first) = next {
             let pf = unicode::props(first);
+            let ascii_before = std::mem::take(&mut after_ascii);
             // mode 2027 下，第一个字符可能接在光标前面那一格的 cluster 上。
             if clusters
                 && first as u32 > 0xff
                 && self.screen().cursor.x > 0
+                && !(ascii_before && single_breaks_ascii(pf))
                 && self.extend_cluster(first, pf, &mut tail)
             {
                 next = chars.next();
@@ -1128,6 +1136,14 @@ fn repair_wide(r: &mut RowMut<'_>, from: usize, to: usize, blank: Cell) {
             _ => {}
         }
     }
+}
+
+/// mode 2027：前一格是可打印 ASCII 时，后面接上属性为 `pn` 的码点是否一定断开。可打印 ASCII 的
+/// GCB 都是 Other、没有 InCB（测试 `printable_ascii_props`），和 `single_breaks_before` 的前一格
+/// 条件一致。
+#[inline]
+fn single_breaks_ascii(pn: unicode::Props) -> bool {
+    unicode::single_breaks_before(unicode::props(' '), pn)
 }
 
 /// mode 2027：刚写下的单码点 cluster（属性为 `pc`）后面接上属性为 `pn` 的码点时，是不是同一个
