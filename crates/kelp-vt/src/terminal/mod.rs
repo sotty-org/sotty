@@ -381,8 +381,9 @@ impl TerminalCore for Terminal {
             place(&mut screen.cursor, cursor);
             if let Some(saved) = &mut screen.saved {
                 let t = tracked[0];
-                // 保存的光标落到活动区以外时连 pending wrap 一起清掉。
-                if t.row < top || t.row >= top + rows as u64 {
+                // 保存的光标推进了 scrollback 时连 pending wrap 一起清掉。没有 scrollback 的屏上，
+                // libghostty 删掉历史时把被删行上的点挪到第 0 行开头，这时 pending wrap 照常处理。
+                if screen.pages.keeps_history() && (t.row < top || t.row >= top + rows as u64) {
                     saved.cursor.pending_wrap = false;
                 }
                 place(&mut saved.cursor, t);

@@ -450,6 +450,14 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         &[(30, 6), (20, 6)],
         b"x",
     ),
+    // alt screen 没有 scrollback：保存的光标被挤出顶部时，libghostty 删历史把它挪到第 0 行开头，
+    // pending wrap 照常处理（右移一格），不是清掉。
+    (
+        "r14h_saved_pending_pushed_off_alt",
+        b"\x1b[?1049h0123456789abcdefghij\x1b7\x1b[6;1Hx",
+        &[(20, 3)],
+        b"\x1b8y",
+    ),
     (
         "r15_cursor_mid_wrapped_widen",
         b"0123456789abcdefghijKLMNOPQRST\x1b[1;5H",
