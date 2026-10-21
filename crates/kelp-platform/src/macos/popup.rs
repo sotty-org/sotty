@@ -81,6 +81,8 @@ pub unsafe fn pop_up_menu(
         mtm,
         Box::new(move |id, _repeat| on_command(id)),
         Box::new(is_enabled),
+        // 右键菜单每次现建，标题建的时候就是当前的。
+        Box::new(|_| None),
     );
     let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(""));
     for item in items {

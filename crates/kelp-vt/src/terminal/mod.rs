@@ -228,6 +228,14 @@ impl Terminal {
         )
     }
 
+    /// 活动区第 `y` 行是不是从上一行软换行接下来的续行（libghostty 的 `wrap_continuation`）。差分测试用。
+    #[doc(hidden)]
+    pub fn row_wrap_continuation(&self, y: u16) -> bool {
+        let s = self.st.screen();
+        let flags = s.pages.tail().rows[s.row_index(y)].flags;
+        flags.contains(crate::storage::RowFlags::WRAP_CONT)
+    }
+
     /// scrollback 行数（当前屏幕）。
     pub fn history(&self) -> usize {
         if self.st.alt_active {
@@ -332,7 +340,8 @@ impl TerminalCore for Terminal {
         // SIGWINCH 后会整屏重画，旧的同步块没有意义了，而渲染端需要新尺寸的内容。
         st.sync_since = None;
         st.modes.set(Mode::SyncOutput, false);
-        let cols_changed = cols != st.cols;
+        // 只有主屏、并且 DECAWM 开着才 reflow（libghostty 相同）。
+        let reflow = st.modes.get(Mode::Autowrap);
         for (alt, screen) in [(false, &mut st.primary), (true, &mut st.alt)] {
             // 跟着内容走的位置用行的稳定编号记，交给 PageList 换算：光标、保存的光标、图片锚点。
             let active_top = |pages: &PageList| pages.first_stable() + pages.history() as u64;
@@ -341,7 +350,8 @@ impl TerminalCore for Terminal {
                 row: top + c.y as u64,
                 col: c.x,
             };
-            let mut tracked = vec![at(&screen.cursor)];
+            let mut cursor = at(&screen.cursor);
+            let mut tracked = Vec::new();
             if let Some(saved) = &screen.saved {
                 tracked.push(at(&saved.cursor));
             }
@@ -350,20 +360,33 @@ impl TerminalCore for Terminal {
             tracked.extend(anchors.iter().map(|&(row, col)| Tracked { row, col }));
             screen
                 .pages
-                .resize(cols, rows, screen.cursor.y, &mut tracked);
-            // 落到活动区以外的（推进了 scrollback，或者活动区变高后在它下面）夹到边上。
+                .resize(cols, rows, reflow && !alt, &mut cursor, &mut tracked);
             let top = active_top(&screen.pages);
+            // 落到活动区以外（推进了 scrollback）的放到 (0,0)。之后如果有 pending wrap、而光标已经不在
+            // 最后一列，取消 pending wrap 并右移一格；正好在最后一列（比如正好填满新的一行）时保留。
+            // 这几条都跟 libghostty 的 `Screen.resize`。
             let place = |c: &mut Cursor, t: Tracked| {
-                c.y = (t.row as i64 - top as i64).clamp(0, rows as i64 - 1) as u16;
-                c.x = t.col.min(cols - 1);
-                // 列数不变时 pending wrap 还成立；列数变了光标已不在行尾（M3 的 reflow 再细化）。
-                if cols_changed {
+                if t.row < top || t.row >= top + rows as u64 {
+                    c.x = 0;
+                    c.y = 0;
+                } else {
+                    c.y = (t.row - top) as u16;
+                    c.x = t.col.min(cols - 1);
+                }
+                if c.pending_wrap && c.x != cols - 1 {
                     c.pending_wrap = false;
+                    c.x += 1;
                 }
             };
-            place(&mut screen.cursor, tracked[0]);
+            place(&mut screen.cursor, cursor);
             if let Some(saved) = &mut screen.saved {
-                place(&mut saved.cursor, tracked[1]);
+                let t = tracked[0];
+                // 保存的光标推进了 scrollback 时连 pending wrap 一起清掉。没有 scrollback 的屏上，
+                // libghostty 删掉历史时把被删行上的点挪到第 0 行开头，这时 pending wrap 照常处理。
+                if screen.pages.keeps_history() && (t.row < top || t.row >= top + rows as u64) {
+                    saved.cursor.pending_wrap = false;
+                }
+                place(&mut saved.cursor, t);
             }
             let moved: FxHashMap<(u64, u16), (u64, u16)> = anchors
                 .iter()

@@ -201,7 +201,7 @@ mod macos {
             results
                 .as_array()
                 .unwrap()
-                .contains(&"controls/View/Increase font size".into()),
+                .contains(&"controls/View/Increase Font Size".into()),
             "{results}"
         );
         kelp_settings_ui::perform_for_test("search", "⌘C");

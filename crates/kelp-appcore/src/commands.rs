@@ -32,6 +32,8 @@ pub enum Action {
     OpenSettings,
     ReloadConfiguration,
     ToggleFullScreen,
+    /// 折叠、展开侧栏；tab 在上方时什么也不做。
+    ToggleSidebar,
     Quit,
 }
 
@@ -84,12 +86,20 @@ pub enum When {
     MultipleTabs,
     /// 第 n 个（0 起）tab 存在。
     TabExists(usize),
+    /// tab 在左边或右边的侧栏里（上方布局没有侧栏可折叠）。
+    TabsOnSide,
 }
 
 /// 判断启用条件要用的状态。选区要锁内核才知道，所以做成按需查询。
 pub trait CommandState {
     fn tab_count(&self) -> usize;
     fn has_selection(&self) -> bool;
+    /// tab 在侧栏里（`tab_position` 是 left 或 right）。
+    fn tabs_on_side(&self) -> bool;
+    /// 侧栏展开着（没折叠）。tab 在上方时也照折叠状态回答。
+    fn sidebar_shown(&self) -> bool;
+    /// 窗口在原生全屏里。
+    fn is_full_screen(&self) -> bool;
 }
 
 impl When {
@@ -100,6 +110,7 @@ impl When {
             When::HasTab => state.tab_count() > 0,
             When::MultipleTabs => state.tab_count() > 1,
             When::TabExists(i) => i < state.tab_count(),
+            When::TabsOnSide => state.tabs_on_side(),
         }
     }
 }
@@ -108,7 +119,7 @@ pub struct Command {
     pub action: Action,
     /// 稳定的名字，给以后的配置文件改快捷键、命令面板和日志用；表里的下标会随增删变化。
     pub id: &'static str,
-    /// 菜单里显示的标题（英文，sentence case）。
+    /// 菜单里显示的标题（英文，HIG 的 title-style，见 AGENTS.md）。
     pub title: &'static str,
     pub menu: Option<MenuSlot>,
     /// 菜单前面要不要加一条分隔线。
@@ -204,7 +215,7 @@ pub static COMMANDS: &[Command] = &[
     cmd(
         A::ReloadConfiguration,
         "reload_configuration",
-        "Reload configuration",
+        "Reload Configuration",
         Some(M::App),
         &[ch("<", CMD_SHIFT), ch(",", CMD_SHIFT)],
         &[ch("<", CTRL_SHIFT), ch(",", CTRL_SHIFT)],
@@ -212,7 +223,7 @@ pub static COMMANDS: &[Command] = &[
     cmd(
         A::NewTab,
         "new_tab",
-        "New tab",
+        "New Tab",
         Some(M::Shell),
         &[ch("t", CMD)],
         &[ch("t", CTRL_SHIFT)],
@@ -222,7 +233,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::CloseTab,
             "close_tab",
-            "Close tab",
+            "Close Tab",
             Some(M::Shell),
             &[ch("w", CMD)],
             &[ch("w", CTRL_SHIFT)],
@@ -257,7 +268,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::SelectAll,
             "select_all",
-            "Select all",
+            "Select All",
             Some(M::Edit),
             &[ch("a", CMD)],
             &[ch("a", CTRL_SHIFT)],
@@ -272,7 +283,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::ClearToStart,
             "clear_to_start",
-            "Clear to start",
+            "Clear to Start",
             Some(M::Edit),
             &[ch("k", CMD)],
             &[ch("k", CTRL_SHIFT)],
@@ -283,7 +294,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::ScrollPageUp,
             "scroll_page_up",
-            "Scroll up one page",
+            "Scroll Up One Page",
             Some(M::View),
             &[named(NamedKey::PageUp, SHIFT)],
             &[named(NamedKey::PageUp, SHIFT)],
@@ -294,7 +305,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::ScrollPageDown,
             "scroll_page_down",
-            "Scroll down one page",
+            "Scroll Down One Page",
             Some(M::View),
             &[named(NamedKey::PageDown, SHIFT)],
             &[named(NamedKey::PageDown, SHIFT)],
@@ -305,7 +316,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::ScrollToTop,
             "scroll_to_top",
-            "Scroll to top",
+            "Scroll to Top",
             Some(M::View),
             &[named(NamedKey::ArrowUp, CMD)],
             &[],
@@ -316,7 +327,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::ScrollToBottom,
             "scroll_to_bottom",
-            "Scroll to bottom",
+            "Scroll to Bottom",
             Some(M::View),
             &[named(NamedKey::ArrowDown, CMD)],
             &[],
@@ -327,7 +338,7 @@ pub static COMMANDS: &[Command] = &[
     repeats(after_separator(cmd(
         A::IncreaseFontSize,
         "increase_font_size",
-        "Increase font size",
+        "Increase Font Size",
         Some(M::View),
         &[ch("=", CMD), ch("+", CMD), ch("+", CMD_SHIFT)],
         &[],
@@ -335,7 +346,7 @@ pub static COMMANDS: &[Command] = &[
     repeats(cmd(
         A::DecreaseFontSize,
         "decrease_font_size",
-        "Decrease font size",
+        "Decrease Font Size",
         Some(M::View),
         &[ch("-", CMD)],
         &[],
@@ -343,7 +354,7 @@ pub static COMMANDS: &[Command] = &[
     cmd(
         A::ResetFontSize,
         "reset_font_size",
-        "Reset font size",
+        "Reset Font Size",
         Some(M::View),
         &[ch("0", CMD)],
         &[],
@@ -353,18 +364,31 @@ pub static COMMANDS: &[Command] = &[
     after_separator(cmd(
         A::ToggleFullScreen,
         "toggle_full_screen",
-        "Toggle full screen",
+        "Toggle Full Screen",
         Some(M::View),
         &[ch("f", CMD.union(CTRL))],
         &[],
     )),
+    // 侧栏的开关按钮做同一件事（tooltip 里写着这个快捷键）。tab 在上方时变灰，按键照样吃掉
+    // （kelp-f6 2026-10-21 定：和其他命令一致；Ctrl+Cmd 组合交给终端也发不出什么）。
+    when(
+        When::TabsOnSide,
+        cmd(
+            A::ToggleSidebar,
+            "toggle_sidebar",
+            "Toggle Sidebar",
+            Some(M::View),
+            &[ch("s", CMD.union(CTRL))],
+            &[],
+        ),
+    ),
     // 按住 Shift 时 logical key 可能已经是 `{` / `}`，两种都认；菜单上用带 Shift 的那个。
     repeats(when(
         When::MultipleTabs,
         cmd(
             A::PrevTab,
             "previous_tab",
-            "Show previous tab",
+            "Show Previous Tab",
             Some(M::Window),
             &[ch("{", CMD_SHIFT), ch("[", CMD_SHIFT)],
             &[named(NamedKey::Tab, CTRL_SHIFT)],
@@ -375,7 +399,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::NextTab,
             "next_tab",
-            "Show next tab",
+            "Show Next Tab",
             Some(M::Window),
             &[ch("}", CMD_SHIFT), ch("]", CMD_SHIFT)],
             &[named(NamedKey::Tab, CTRL)],
@@ -386,7 +410,7 @@ pub static COMMANDS: &[Command] = &[
         after_separator(cmd(
             A::SelectTab(0),
             "select_tab_1",
-            "Select tab 1",
+            "Select Tab 1",
             Some(M::Window),
             &[ch("1", CMD)],
             &[ch("1", ALT)],
@@ -397,7 +421,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::SelectTab(1),
             "select_tab_2",
-            "Select tab 2",
+            "Select Tab 2",
             Some(M::Window),
             &[ch("2", CMD)],
             &[ch("2", ALT)],
@@ -408,7 +432,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::SelectTab(2),
             "select_tab_3",
-            "Select tab 3",
+            "Select Tab 3",
             Some(M::Window),
             &[ch("3", CMD)],
             &[ch("3", ALT)],
@@ -419,7 +443,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::SelectTab(3),
             "select_tab_4",
-            "Select tab 4",
+            "Select Tab 4",
             Some(M::Window),
             &[ch("4", CMD)],
             &[ch("4", ALT)],
@@ -430,7 +454,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::SelectTab(4),
             "select_tab_5",
-            "Select tab 5",
+            "Select Tab 5",
             Some(M::Window),
             &[ch("5", CMD)],
             &[ch("5", ALT)],
@@ -441,7 +465,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::SelectTab(5),
             "select_tab_6",
-            "Select tab 6",
+            "Select Tab 6",
             Some(M::Window),
             &[ch("6", CMD)],
             &[ch("6", ALT)],
@@ -452,7 +476,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::SelectTab(6),
             "select_tab_7",
-            "Select tab 7",
+            "Select Tab 7",
             Some(M::Window),
             &[ch("7", CMD)],
             &[ch("7", ALT)],
@@ -463,7 +487,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::SelectTab(7),
             "select_tab_8",
-            "Select tab 8",
+            "Select Tab 8",
             Some(M::Window),
             &[ch("8", CMD)],
             &[ch("8", ALT)],
@@ -474,7 +498,7 @@ pub static COMMANDS: &[Command] = &[
         cmd(
             A::SelectLastTab,
             "select_last_tab",
-            "Select last tab",
+            "Select Last Tab",
             Some(M::Window),
             &[ch("9", CMD)],
             &[ch("9", ALT)],
@@ -546,6 +570,19 @@ pub fn menu_item_enabled(
         None | Some(Elsewhere::Run) => command.when.holds(state),
         Some(Elsewhere::CloseKeyWindow) => true,
         Some(Elsewhere::Ignore) => false,
+    }
+}
+
+/// 随状态变的菜单标题，`None` 就用 [`Command::title`]。和 Finder、macOS 自己的全屏项一样
+/// 写出按下去会怎样，而不是 "Toggle …"。已经按 Apple HIG 写成 title-style（AGENTS.md），
+/// 不归 `titles_are_sentence_case` 管。
+pub fn menu_item_title(id: CommandId, state: &dyn CommandState) -> Option<&'static str> {
+    match action(id)? {
+        Action::ToggleSidebar if state.sidebar_shown() => Some("Hide Sidebar"),
+        Action::ToggleSidebar => Some("Show Sidebar"),
+        Action::ToggleFullScreen if state.is_full_screen() => Some("Exit Full Screen"),
+        Action::ToggleFullScreen => Some("Enter Full Screen"),
+        _ => None,
     }
 }
 
@@ -762,7 +799,7 @@ mod tests {
         assert_eq!(&edit[..3], [Action::Copy, Action::Paste, Action::SelectAll]);
     }
 
-    /// Clear to start：Cmd+K / Ctrl+Shift+K，在 Edit 菜单里 Select all 后面，中间隔一条分隔线。
+    /// Clear to Start：Cmd+K / Ctrl+Shift+K，在 Edit 菜单里 Select All 后面，中间隔一条分隔线。
     #[test]
     fn clear_to_start_shortcuts_and_menu() {
         assert_eq!(
@@ -893,7 +930,7 @@ mod tests {
                 }
             }
         }
-        // 应用菜单：Settings…（Cmd+,）在前，Reload configuration（Cmd+Shift+,）在后。
+        // 应用菜单：Settings…（Cmd+,）在前，Reload Configuration（Cmd+Shift+,）在后。
         let app_items: Vec<_> = spec
             .app_items
             .iter()
@@ -919,7 +956,7 @@ mod tests {
             ..
         } = new_tab
         else {
-            panic!("New tab has no shortcut: {new_tab:?}");
+            panic!("New Tab has no shortcut: {new_tab:?}");
         };
         assert_eq!(
             (key.key.as_str(), key.command, key.shift),
@@ -948,7 +985,7 @@ mod tests {
         }
     }
 
-    /// 测试用的状态：tab 数和有没有选区。
+    /// 测试用的状态：tab 数和有没有选区。tab 总在侧栏里（`TabsOnSide` 另用 [`Side`] 测）。
     struct State(usize, bool);
 
     impl CommandState for State {
@@ -957,6 +994,60 @@ mod tests {
         }
         fn has_selection(&self) -> bool {
             self.1
+        }
+        fn tabs_on_side(&self) -> bool {
+            true
+        }
+        fn sidebar_shown(&self) -> bool {
+            true
+        }
+        fn is_full_screen(&self) -> bool {
+            false
+        }
+    }
+
+    /// tab 在不在侧栏里。
+    struct Side(bool);
+
+    impl CommandState for Side {
+        fn tab_count(&self) -> usize {
+            1
+        }
+        fn has_selection(&self) -> bool {
+            false
+        }
+        fn tabs_on_side(&self) -> bool {
+            self.0
+        }
+        fn sidebar_shown(&self) -> bool {
+            true
+        }
+        fn is_full_screen(&self) -> bool {
+            false
+        }
+    }
+
+    /// 侧栏展开没有、窗口全屏没有。
+    struct Look {
+        sidebar: bool,
+        full_screen: bool,
+    }
+
+    impl CommandState for Look {
+        fn tab_count(&self) -> usize {
+            1
+        }
+        fn has_selection(&self) -> bool {
+            false
+        }
+        fn tabs_on_side(&self) -> bool {
+            true
+        }
+        fn sidebar_shown(&self) -> bool {
+            self.sidebar
+        }
+        fn is_full_screen(&self) -> bool {
+            self.full_screen
         }
     }
 
@@ -1104,6 +1195,7 @@ mod tests {
             Action::Copy,
             Action::Paste,
             Action::ToggleFullScreen,
+            Action::ToggleSidebar,
         ] {
             assert_eq!(elsewhere(action), Elsewhere::Ignore, "{action:?}");
             assert!(menu_item_enabled(id(action), &state, false), "{action:?}");
@@ -1155,7 +1247,7 @@ mod tests {
                 } if action(*id) == Some(Action::ToggleFullScreen) => Some(key),
                 _ => None,
             })
-            .expect("View menu has Toggle full screen");
+            .expect("View menu has Toggle Full Screen");
         assert_eq!(
             (key.key.as_str(), key.command, key.control, key.shift),
             ("f", true, true, false)
@@ -1163,16 +1255,92 @@ mod tests {
         assert!(!runs_on(Action::ToggleFullScreen, true));
     }
 
+    /// ⌃⌘S，在 View 菜单里紧跟 Toggle Full Screen；按住不重复（不然会一直开开关关）。
     #[test]
-    fn titles_are_sentence_case() {
+    fn toggle_sidebar_uses_control_command_s() {
+        let mods = CMD.union(CTRL);
+        assert_eq!(
+            lookup(Platform::Mac, &ch("s"), mods),
+            Some(Action::ToggleSidebar)
+        );
+        assert_eq!(lookup(Platform::Mac, &ch("s"), CMD), None);
+        assert_eq!(lookup(Platform::Mac, &ch("s"), CTRL), None);
+        let spec = menu_bar();
+        let view = spec.menus.iter().find(|m| m.title == "View").unwrap();
+        let actions: Vec<_> = view
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItemSpec::Command { id, shortcut, .. } => Some((action(*id), shortcut)),
+                MenuItemSpec::Separator => None,
+            })
+            .collect();
+        let at = actions
+            .iter()
+            .position(|(a, _)| *a == Some(Action::ToggleSidebar))
+            .expect("View menu has Toggle Sidebar");
+        assert_eq!(actions[at - 1].0, Some(Action::ToggleFullScreen));
+        let key = actions[at].1.as_ref().unwrap();
+        assert_eq!(
+            (key.key.as_str(), key.command, key.control, key.shift),
+            ("s", true, true, false)
+        );
+        assert!(!runs_on(Action::ToggleSidebar, true));
+        // tab 在上方时：菜单项变灰，按键吃掉，不交给终端（菜单的 key equivalent 本来也会吃掉）
+        let id = COMMANDS
+            .iter()
+            .position(|c| c.action == Action::ToggleSidebar)
+            .unwrap() as CommandId;
+        assert!(!menu_item_enabled(id, &Side(false), false));
+        assert!(menu_item_enabled(id, &Side(true), false));
+        assert_eq!(
+            dispatch(Platform::Mac, &ch("s"), mods, false, &Side(false)),
+            Dispatch::Swallow
+        );
+        assert_eq!(
+            dispatch(Platform::Mac, &ch("s"), mods, false, &Side(true)),
+            Dispatch::Run(Action::ToggleSidebar)
+        );
+    }
+
+    /// 侧栏和全屏的菜单项写出按下去会怎样；其他项用表里的固定标题。
+    #[test]
+    fn sidebar_and_full_screen_titles_follow_the_state() {
+        let id = |a| COMMANDS.iter().position(|c| c.action == a).unwrap() as CommandId;
+        let title = |a, sidebar, full_screen| {
+            menu_item_title(
+                id(a),
+                &Look {
+                    sidebar,
+                    full_screen,
+                },
+            )
+        };
+        assert_eq!(
+            title(Action::ToggleSidebar, true, false),
+            Some("Hide Sidebar")
+        );
+        assert_eq!(
+            title(Action::ToggleSidebar, false, true),
+            Some("Show Sidebar")
+        );
+        assert_eq!(
+            title(Action::ToggleFullScreen, false, true),
+            Some("Exit Full Screen")
+        );
+        assert_eq!(
+            title(Action::ToggleFullScreen, true, false),
+            Some("Enter Full Screen")
+        );
+        assert_eq!(title(Action::NewTab, true, true), None);
+        assert_eq!(menu_item_title(CommandId::MAX, &Side(true)), None);
+    }
+
+    /// 菜单项用 HIG 的 title-style（AGENTS.md）。
+    #[test]
+    fn titles_are_title_style() {
         for command in COMMANDS {
-            let rest: String = command.title.chars().skip(1).collect();
-            assert!(
-                rest.chars().all(|c| !c.is_uppercase()),
-                "{:?} is not sentence case",
-                command.title
-            );
-            assert!(!command.title.ends_with('!'));
+            assert_eq!(crate::test_util::title_style(command.title), Ok(()));
         }
     }
 }

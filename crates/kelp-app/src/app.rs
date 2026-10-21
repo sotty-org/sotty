@@ -4,6 +4,7 @@
 #[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
+use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use std::time::Instant;
 use kelp_appcore::dialog::{Answer, SheetSpec};
 use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, Host, WindowEffect};
 use kelp_appcore::main_queue::{MainSender, Waker};
+use kelp_appcore::paste::{ClipboardSnapshot, PngError};
 use kelp_appcore::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
 use kelp_core::Appearance;
 use log::{debug, info, warn};
@@ -36,7 +38,7 @@ use kelp_appcore::pane::SharedCore;
 use kelp_appcore::session::{MainMsg, Session};
 use kelp_appcore::settings;
 
-/// [`MainQueue`] 的 winit 实现：叫醒事件循环，`user_event` 里取走消息。EventLoopProxy 不是
+/// [`kelp_appcore::main_queue::MainQueue`] 的 winit 实现：叫醒事件循环，`user_event` 里取走消息。EventLoopProxy 不是
 /// Sync，放在锁里。
 pub struct ProxyWaker(pub Mutex<EventLoopProxy<()>>);
 
@@ -173,6 +175,8 @@ pub struct App {
     modifiers: Modifiers,
     /// 刚取消了一次组字，正在丢弃它残留的 IME 事件（见 [`ime_step`]）。
     ime_suppressed: bool,
+    /// 要画帧的窗口（[`Session::take_frames_wanted`]），每轮复用。
+    frames: Vec<WindowId>,
     #[cfg(target_os = "macos")]
     menu_bar: Option<kelp_platform::MenuBar>,
     /// 给菜单的 validateMenuItem 用的状态快照，每轮事件之后同步。
@@ -187,6 +191,9 @@ pub struct App {
 #[derive(Default)]
 struct MenuState {
     tab_count: Cell<usize>,
+    tabs_on_side: Cell<bool>,
+    sidebar_shown: Cell<bool>,
+    full_screen: Cell<bool>,
     active_core: RefCell<Option<SharedCore>>,
 }
 
@@ -194,6 +201,18 @@ struct MenuState {
 impl CommandState for MenuState {
     fn tab_count(&self) -> usize {
         self.tab_count.get()
+    }
+
+    fn tabs_on_side(&self) -> bool {
+        self.tabs_on_side.get()
+    }
+
+    fn sidebar_shown(&self) -> bool {
+        self.sidebar_shown.get()
+    }
+
+    fn is_full_screen(&self) -> bool {
+        self.full_screen.get()
     }
 
     fn has_selection(&self) -> bool {
@@ -219,6 +238,7 @@ impl App {
             window: None,
             modifiers: Modifiers::default(),
             ime_suppressed: false,
+            frames: Vec::new(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
             #[cfg(target_os = "macos")]
@@ -299,10 +319,11 @@ impl App {
 
         let id = WindowId(1);
         let size = window.inner_size();
-        // SAFETY: window 放在 FrontWindow 里，App 的字段按声明顺序 drop，session（渲染器的
-        // surface）先于 window。
+        // SAFETY: window 放在 FrontWindow 里；App 的 Drop 先放掉 session（渲染器的 surface），
+        // 再放 window（见 `impl Drop for App`）。
+        // 要带上 display handle：GpuContext 的 instance 建时没有，wgpu 30 两边都没有就拒绝建 surface。
         unsafe {
-            let target = SurfaceTargetUnsafe::from_window(&*window)?;
+            let target = SurfaceTargetUnsafe::from_display_and_window(&*window, &*window)?;
             self.session.attach_window(
                 id,
                 target,
@@ -345,6 +366,15 @@ impl App {
         self.menu_state
             .tab_count
             .set(CommandState::tab_count(&*self.session));
+        self.menu_state
+            .tabs_on_side
+            .set(CommandState::tabs_on_side(&*self.session));
+        self.menu_state
+            .sidebar_shown
+            .set(CommandState::sidebar_shown(&*self.session));
+        self.menu_state
+            .full_screen
+            .set(CommandState::is_full_screen(&*self.session));
         if let Ok(mut core) = self.menu_state.active_core.try_borrow_mut() {
             *core = self.session.active_core();
         }
@@ -397,10 +427,12 @@ impl App {
                 Effect::Window(win, effect) => app.apply_window(win, effect),
             },
         );
-        if let Some(w) = &self.window
-            && self.session.take_frame_wanted(w.id)
-        {
-            w.window.request_redraw();
+        self.session.take_frames_wanted(&mut self.frames);
+        for win in self.frames.drain(..) {
+            match &self.window {
+                Some(w) if w.id == win => w.window.request_redraw(),
+                _ => debug!("no window {win:?} to redraw"),
+            }
         }
     }
 
@@ -486,6 +518,8 @@ impl App {
             WindowEffect::SetCursor(shape) => w.window.set_cursor(match shape {
                 CursorShape::Default => CursorIcon::Default,
                 CursorShape::Pointer => CursorIcon::Pointer,
+                CursorShape::ColResize => CursorIcon::ColResize,
+                CursorShape::RowResize => CursorIcon::RowResize,
             }),
             WindowEffect::SetImeRect(area) => w.window.set_ime_cursor_area(
                 LogicalPosition::new(area.x, area.y),
@@ -606,10 +640,14 @@ impl App {
                     }
                     main_tx.send(MainMsg::Command(id, repeat));
                 },
-                move |id| {
-                    let elsewhere = view.is_some_and(kelp_platform::key_window_is_elsewhere);
-                    commands::menu_item_enabled(id, &*state, elsewhere)
+                {
+                    let state = state.clone();
+                    move |id| {
+                        let elsewhere = view.is_some_and(kelp_platform::key_window_is_elsewhere);
+                        commands::menu_item_enabled(id, &*state, elsewhere)
+                    }
                 },
+                move |id| commands::menu_item_title(id, &*state),
             );
             self.sync_menu_state();
         }
@@ -679,12 +717,15 @@ impl App {
                 self.session.scale_changed(id, scale_factor);
             }
             WindowEvent::RedrawRequested => self.session.frame(id),
+            // 一个文件一个事件；Session 攒到这一轮的 tick 再一起粘贴。
+            WindowEvent::DroppedFile(path) => self.session.file_dropped(id, path),
             _ => {}
         }
     }
 }
 
-/// [`Host`] 的 winit 实现：剪贴板用 arboard，第一次用到时才打开。
+/// [`Host`] 的 winit 实现：读剪贴板用 kelp-platform（macOS 是 NSPasteboard，能读文件和图片），
+/// 写用 arboard，第一次用到时才打开。
 #[derive(Default)]
 pub struct WinitHost {
     clipboard: Option<arboard::Clipboard>,
@@ -703,14 +744,20 @@ impl WinitHost {
 }
 
 impl Host for WinitHost {
-    fn clipboard_read(&mut self) -> Option<String> {
-        match self.clipboard()?.get_text() {
-            Ok(text) => Some(text),
-            Err(err) => {
-                debug!("nothing to paste: {err}");
-                None
-            }
-        }
+    fn clipboard_snapshot(&mut self) -> ClipboardSnapshot {
+        kelp_platform::clipboard_snapshot()
+    }
+
+    fn clipboard_read_text(&mut self) -> Option<String> {
+        kelp_platform::clipboard_read_text()
+    }
+
+    fn clipboard_read_file_urls(&mut self) -> Vec<PathBuf> {
+        kelp_platform::clipboard_read_file_urls()
+    }
+
+    fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, PngError> {
+        kelp_platform::clipboard_read_png()
     }
 
     fn clipboard_write(&mut self, text: String) {
@@ -871,7 +918,7 @@ fn to_winit(appearance: Appearance) -> winit::window::Theme {
     }
 }
 
-/// 读标题栏几何（[`App::set_titlebar`] 推给逻辑）。
+/// 读标题栏几何（[`App::push_titlebar`] 推给 [`Session::set_titlebar`]）。
 #[cfg(target_os = "macos")]
 fn titlebar_of(window: &Window) -> TitlebarMetrics {
     window

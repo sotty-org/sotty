@@ -253,7 +253,7 @@
               },
               {
                 "kind": "shortcut",
-                "title": "Reload configuration",
+                "title": "Reload Configuration",
                 "value": "⇧⌘<"
               },
               {
@@ -268,12 +268,12 @@
             "items": [
               {
                 "kind": "shortcut",
-                "title": "New tab",
+                "title": "New Tab",
                 "value": "⌘T"
               },
               {
                 "kind": "shortcut",
-                "title": "Close tab",
+                "title": "Close Tab",
                 "value": "⌘W"
               }
             ],
@@ -293,12 +293,12 @@
               },
               {
                 "kind": "shortcut",
-                "title": "Select all",
+                "title": "Select All",
                 "value": "⌘A"
               },
               {
                 "kind": "shortcut",
-                "title": "Clear to start",
+                "title": "Clear to Start",
                 "value": "⌘K"
               }
             ],
@@ -308,43 +308,48 @@
             "items": [
               {
                 "kind": "shortcut",
-                "title": "Scroll up one page",
+                "title": "Scroll Up One Page",
                 "value": "⇧⇞"
               },
               {
                 "kind": "shortcut",
-                "title": "Scroll down one page",
+                "title": "Scroll Down One Page",
                 "value": "⇧⇟"
               },
               {
                 "kind": "shortcut",
-                "title": "Scroll to top",
+                "title": "Scroll to Top",
                 "value": "⌘↑"
               },
               {
                 "kind": "shortcut",
-                "title": "Scroll to bottom",
+                "title": "Scroll to Bottom",
                 "value": "⌘↓"
               },
               {
                 "kind": "shortcut",
-                "title": "Increase font size",
+                "title": "Increase Font Size",
                 "value": "⌘="
               },
               {
                 "kind": "shortcut",
-                "title": "Decrease font size",
+                "title": "Decrease Font Size",
                 "value": "⌘-"
               },
               {
                 "kind": "shortcut",
-                "title": "Reset font size",
+                "title": "Reset Font Size",
                 "value": "⌘0"
               },
               {
                 "kind": "shortcut",
-                "title": "Toggle full screen",
+                "title": "Toggle Full Screen",
                 "value": "⌃⌘F"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Toggle Sidebar",
+                "value": "⌃⌘S"
               }
             ],
             "title": "View"
@@ -353,57 +358,57 @@
             "items": [
               {
                 "kind": "shortcut",
-                "title": "Show previous tab",
+                "title": "Show Previous Tab",
                 "value": "⇧⌘{"
               },
               {
                 "kind": "shortcut",
-                "title": "Show next tab",
+                "title": "Show Next Tab",
                 "value": "⇧⌘}"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 1",
+                "title": "Select Tab 1",
                 "value": "⌘1"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 2",
+                "title": "Select Tab 2",
                 "value": "⌘2"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 3",
+                "title": "Select Tab 3",
                 "value": "⌘3"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 4",
+                "title": "Select Tab 4",
                 "value": "⌘4"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 5",
+                "title": "Select Tab 5",
                 "value": "⌘5"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 6",
+                "title": "Select Tab 6",
                 "value": "⌘6"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 7",
+                "title": "Select Tab 7",
                 "value": "⌘7"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 8",
+                "title": "Select Tab 8",
                 "value": "⌘8"
               },
               {
                 "kind": "shortcut",
-                "title": "Select last tab",
+                "title": "Select Last Tab",
                 "value": "⌘9"
               }
             ],
@@ -690,7 +695,7 @@
               },
               {
                 "kind": "shortcut",
-                "title": "Reload configuration",
+                "title": "Reload Configuration",
                 "value": "⇧⌘<"
               },
               {
@@ -705,12 +710,12 @@
             "items": [
               {
                 "kind": "shortcut",
-                "title": "New tab",
+                "title": "New Tab",
                 "value": "⌘T"
               },
               {
                 "kind": "shortcut",
-                "title": "Close tab",
+                "title": "Close Tab",
                 "value": "⌘W"
               }
             ],
@@ -730,12 +735,12 @@
               },
               {
                 "kind": "shortcut",
-                "title": "Select all",
+                "title": "Select All",
                 "value": "⌘A"
               },
               {
                 "kind": "shortcut",
-                "title": "Clear to start",
+                "title": "Clear to Start",
                 "value": "⌘K"
               }
             ],
@@ -745,43 +750,48 @@
             "items": [
               {
                 "kind": "shortcut",
-                "title": "Scroll up one page",
+                "title": "Scroll Up One Page",
                 "value": "⇧⇞"
               },
               {
                 "kind": "shortcut",
-                "title": "Scroll down one page",
+                "title": "Scroll Down One Page",
                 "value": "⇧⇟"
               },
               {
                 "kind": "shortcut",
-                "title": "Scroll to top",
+                "title": "Scroll to Top",
                 "value": "⌘↑"
               },
               {
                 "kind": "shortcut",
-                "title": "Scroll to bottom",
+                "title": "Scroll to Bottom",
                 "value": "⌘↓"
               },
               {
                 "kind": "shortcut",
-                "title": "Increase font size",
+                "title": "Increase Font Size",
                 "value": "⌘="
               },
               {
                 "kind": "shortcut",
-                "title": "Decrease font size",
+                "title": "Decrease Font Size",
                 "value": "⌘-"
               },
               {
                 "kind": "shortcut",
-                "title": "Reset font size",
+                "title": "Reset Font Size",
                 "value": "⌘0"
               },
               {
                 "kind": "shortcut",
-                "title": "Toggle full screen",
+                "title": "Toggle Full Screen",
                 "value": "⌃⌘F"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Toggle Sidebar",
+                "value": "⌃⌘S"
               }
             ],
             "title": "View"
@@ -790,57 +800,57 @@
             "items": [
               {
                 "kind": "shortcut",
-                "title": "Show previous tab",
+                "title": "Show Previous Tab",
                 "value": "⇧⌘{"
               },
               {
                 "kind": "shortcut",
-                "title": "Show next tab",
+                "title": "Show Next Tab",
                 "value": "⇧⌘}"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 1",
+                "title": "Select Tab 1",
                 "value": "⌘1"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 2",
+                "title": "Select Tab 2",
                 "value": "⌘2"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 3",
+                "title": "Select Tab 3",
                 "value": "⌘3"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 4",
+                "title": "Select Tab 4",
                 "value": "⌘4"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 5",
+                "title": "Select Tab 5",
                 "value": "⌘5"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 6",
+                "title": "Select Tab 6",
                 "value": "⌘6"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 7",
+                "title": "Select Tab 7",
                 "value": "⌘7"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 8",
+                "title": "Select Tab 8",
                 "value": "⌘8"
               },
               {
                 "kind": "shortcut",
-                "title": "Select last tab",
+                "title": "Select Last Tab",
                 "value": "⌘9"
               }
             ],
@@ -1111,7 +1121,7 @@
               },
               {
                 "kind": "shortcut",
-                "title": "Reload configuration",
+                "title": "Reload Configuration",
                 "value": "⇧⌘<"
               },
               {
@@ -1126,12 +1136,12 @@
             "items": [
               {
                 "kind": "shortcut",
-                "title": "New tab",
+                "title": "New Tab",
                 "value": "⌘T"
               },
               {
                 "kind": "shortcut",
-                "title": "Close tab",
+                "title": "Close Tab",
                 "value": "⌘W"
               }
             ],
@@ -1151,12 +1161,12 @@
               },
               {
                 "kind": "shortcut",
-                "title": "Select all",
+                "title": "Select All",
                 "value": "⌘A"
               },
               {
                 "kind": "shortcut",
-                "title": "Clear to start",
+                "title": "Clear to Start",
                 "value": "⌘K"
               }
             ],
@@ -1166,43 +1176,48 @@
             "items": [
               {
                 "kind": "shortcut",
-                "title": "Scroll up one page",
+                "title": "Scroll Up One Page",
                 "value": "⇧⇞"
               },
               {
                 "kind": "shortcut",
-                "title": "Scroll down one page",
+                "title": "Scroll Down One Page",
                 "value": "⇧⇟"
               },
               {
                 "kind": "shortcut",
-                "title": "Scroll to top",
+                "title": "Scroll to Top",
                 "value": "⌘↑"
               },
               {
                 "kind": "shortcut",
-                "title": "Scroll to bottom",
+                "title": "Scroll to Bottom",
                 "value": "⌘↓"
               },
               {
                 "kind": "shortcut",
-                "title": "Increase font size",
+                "title": "Increase Font Size",
                 "value": "⌘="
               },
               {
                 "kind": "shortcut",
-                "title": "Decrease font size",
+                "title": "Decrease Font Size",
                 "value": "⌘-"
               },
               {
                 "kind": "shortcut",
-                "title": "Reset font size",
+                "title": "Reset Font Size",
                 "value": "⌘0"
               },
               {
                 "kind": "shortcut",
-                "title": "Toggle full screen",
+                "title": "Toggle Full Screen",
                 "value": "⌃⌘F"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Toggle Sidebar",
+                "value": "⌃⌘S"
               }
             ],
             "title": "View"
@@ -1211,57 +1226,57 @@
             "items": [
               {
                 "kind": "shortcut",
-                "title": "Show previous tab",
+                "title": "Show Previous Tab",
                 "value": "⇧⌘{"
               },
               {
                 "kind": "shortcut",
-                "title": "Show next tab",
+                "title": "Show Next Tab",
                 "value": "⇧⌘}"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 1",
+                "title": "Select Tab 1",
                 "value": "⌘1"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 2",
+                "title": "Select Tab 2",
                 "value": "⌘2"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 3",
+                "title": "Select Tab 3",
                 "value": "⌘3"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 4",
+                "title": "Select Tab 4",
                 "value": "⌘4"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 5",
+                "title": "Select Tab 5",
                 "value": "⌘5"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 6",
+                "title": "Select Tab 6",
                 "value": "⌘6"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 7",
+                "title": "Select Tab 7",
                 "value": "⌘7"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 8",
+                "title": "Select Tab 8",
                 "value": "⌘8"
               },
               {
                 "kind": "shortcut",
-                "title": "Select last tab",
+                "title": "Select Last Tab",
                 "value": "⌘9"
               }
             ],
@@ -1532,7 +1547,7 @@
               },
               {
                 "kind": "shortcut",
-                "title": "Reload configuration",
+                "title": "Reload Configuration",
                 "value": "⇧⌘<"
               },
               {
@@ -1547,12 +1562,12 @@
             "items": [
               {
                 "kind": "shortcut",
-                "title": "New tab",
+                "title": "New Tab",
                 "value": "⌘T"
               },
               {
                 "kind": "shortcut",
-                "title": "Close tab",
+                "title": "Close Tab",
                 "value": "⌘W"
               }
             ],
@@ -1572,12 +1587,12 @@
               },
               {
                 "kind": "shortcut",
-                "title": "Select all",
+                "title": "Select All",
                 "value": "⌘A"
               },
               {
                 "kind": "shortcut",
-                "title": "Clear to start",
+                "title": "Clear to Start",
                 "value": "⌘K"
               }
             ],
@@ -1587,43 +1602,48 @@
             "items": [
               {
                 "kind": "shortcut",
-                "title": "Scroll up one page",
+                "title": "Scroll Up One Page",
                 "value": "⇧⇞"
               },
               {
                 "kind": "shortcut",
-                "title": "Scroll down one page",
+                "title": "Scroll Down One Page",
                 "value": "⇧⇟"
               },
               {
                 "kind": "shortcut",
-                "title": "Scroll to top",
+                "title": "Scroll to Top",
                 "value": "⌘↑"
               },
               {
                 "kind": "shortcut",
-                "title": "Scroll to bottom",
+                "title": "Scroll to Bottom",
                 "value": "⌘↓"
               },
               {
                 "kind": "shortcut",
-                "title": "Increase font size",
+                "title": "Increase Font Size",
                 "value": "⌘="
               },
               {
                 "kind": "shortcut",
-                "title": "Decrease font size",
+                "title": "Decrease Font Size",
                 "value": "⌘-"
               },
               {
                 "kind": "shortcut",
-                "title": "Reset font size",
+                "title": "Reset Font Size",
                 "value": "⌘0"
               },
               {
                 "kind": "shortcut",
-                "title": "Toggle full screen",
+                "title": "Toggle Full Screen",
                 "value": "⌃⌘F"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Toggle Sidebar",
+                "value": "⌃⌘S"
               }
             ],
             "title": "View"
@@ -1632,57 +1652,57 @@
             "items": [
               {
                 "kind": "shortcut",
-                "title": "Show previous tab",
+                "title": "Show Previous Tab",
                 "value": "⇧⌘{"
               },
               {
                 "kind": "shortcut",
-                "title": "Show next tab",
+                "title": "Show Next Tab",
                 "value": "⇧⌘}"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 1",
+                "title": "Select Tab 1",
                 "value": "⌘1"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 2",
+                "title": "Select Tab 2",
                 "value": "⌘2"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 3",
+                "title": "Select Tab 3",
                 "value": "⌘3"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 4",
+                "title": "Select Tab 4",
                 "value": "⌘4"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 5",
+                "title": "Select Tab 5",
                 "value": "⌘5"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 6",
+                "title": "Select Tab 6",
                 "value": "⌘6"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 7",
+                "title": "Select Tab 7",
                 "value": "⌘7"
               },
               {
                 "kind": "shortcut",
-                "title": "Select tab 8",
+                "title": "Select Tab 8",
                 "value": "⌘8"
               },
               {
                 "kind": "shortcut",
-                "title": "Select last tab",
+                "title": "Select Last Tab",
                 "value": "⌘9"
               }
             ],

@@ -65,7 +65,7 @@ pub struct Pane {
     pub modes: kelp_core::Modes,
     /// 渲染端为这个 pane 保存的实例缓存。切 tab 时把它和快照一起交给渲染器。
     pub view: kelp_render::PaneView,
-    /// 子进程退出后 tab 保留，显示 "Process exited"（设计草案 §4.5）。
+    /// 子进程退出后 tab 保留，显示 "Process Exited"（设计草案 §4.5）。
     pub exited: Option<Option<ExitStatus>>,
     /// 鼠标当前悬停的超链接，Cmd+点击时打开它。
     pub hovered_link: Option<kelp_core::Hyperlink>,
@@ -254,7 +254,7 @@ impl Pane {
     }
 
     /// 滚轮或触控板滚了 `lines` 行（正数往回看历史）：按模式发给程序、转成方向键，或者滚视口
-    /// （见 [`mouse::wheel_target`]）。`point`、`pixel` 是指针所在的格子和相对网格的物理像素，
+    /// （见 [`crate::mouse::wheel_target`]）。`point`、`pixel` 是指针所在的格子和相对网格的物理像素，
     /// 发给程序时用。返回视口有没有动，动了要重画；视口已经到顶或到底时不动（惯性滚动的尾巴）。
     pub fn wheel(
         &self,
@@ -516,7 +516,7 @@ impl Pane {
         self.refresh_title();
     }
 
-    /// 用户给 tab 起名字（Rename tab）；`None` 或者清理后为空，就恢复程序设的标题，程序也没
+    /// 用户给 tab 起名字（Rename Tab）；`None` 或者清理后为空，就恢复程序设的标题，程序也没
     /// 设过就用后备标题。
     pub fn set_custom_title(&mut self, name: Option<&str>) {
         self.custom_title = name
@@ -589,7 +589,7 @@ impl Pane {
     }
 
     /// 显示哪个标题，按优先级：
-    /// 1. 用户起的名字（Rename tab）；
+    /// 1. 用户起的名字（Rename Tab）；
     /// 2. 程序用 OSC 0/2 设的标题；
     /// 3. 前台不是 shell 时，前台程序的名字（vim、cargo、ssh）；
     /// 4. 前台是 shell 时，工作目录的最后一段，家目录显示 `~`；
@@ -1837,7 +1837,7 @@ mod tests {
     /// 内核要多久。只量内核的 resize（Pane::resize 另外只往 PTY 线程发一条消息）。kelp-vt 现在
     /// 改列数只截断、不 reflow（pagelist.rs 的 resize），开 `alacritty` feature 时同样量一遍
     /// alacritty（会 reflow）作对照。
-    /// 跑法：`cargo test --release -p kelp-app --features alacritty bench_resize -- --ignored --nocapture`
+    /// 跑法：`cargo test --release -p kelp-appcore --features kelp-appcore/alacritty bench_resize -- --ignored --nocapture`
     #[test]
     #[ignore = "benchmark"]
     fn bench_resize_ten_full_tabs() {
@@ -2439,7 +2439,7 @@ mod tests {
         assert_eq!(run.pane.tab_status(wake), None, "idle after the window");
     }
 
-    /// Rename tab：自定义标题优先显示；程序再改标题只记下来；清掉自定义标题就恢复程序的。
+    /// Rename Tab：自定义标题优先显示；程序再改标题只记下来；清掉自定义标题就恢复程序的。
     #[test]
     fn a_custom_title_wins_over_program_titles_until_cleared() {
         let mut run = spawn("sleep 1");
@@ -2480,15 +2480,6 @@ mod tests {
             pane.title_activity(now);
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    /// 第 1 级：用户起的名字。
-    #[test]
-    fn title_level_1_is_the_custom_name() {
-        let mut run = spawn("sleep 2");
-        run.pane.set_title("vim main.rs");
-        run.pane.set_custom_title(Some("server"));
-        assert_eq!(run.pane.title, "server");
     }
 
     /// 第 2 级：程序设的标题，有了它就不去查进程。

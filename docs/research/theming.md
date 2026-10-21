@@ -148,7 +148,7 @@ Kelp 的白名单是 MIT、Apache-2.0、BSD、ISC、Zlib（`deny.toml`）。
 
 本文对这一节没有异议，只补两点：
 1. **标题栏颜色 = 主题的 chrome 背景色**，也就是 tab 栏和侧栏的底色，不另设"titlebar 色"。标题栏区域本来就是我们自己画的，多一个 token 反而容易让两者不一致。
-2. 【推断】`NSWindow.backgroundColor` 建议用 chrome 背景色，不用终端背景色。live resize 时最先露出来的是窗口边缘，上边缘挨着 tab 栏，左右边缘挨着侧栏或终端。两种选择都会在某处略有色差，这一点交给用户看实际效果。
+2. ~~【推断】`NSWindow.backgroundColor` 建议用 chrome 背景色，不用终端背景色。~~ 被 `docs/research/liquid-glass.md` §4.2 取代：orchestrator 定 `NSWindow.backgroundColor` 一律用 `terminal.bg`，第 4a 阶段前后、macOS 26+ 和 14/15 都一样。理由：改尺寸时新露出来的是右边和下边，挨着终端网格，不是 tab 栏；26+ 的原生 chrome 上 chrome 背景色本来就不起作用；一条规则最简单。
 
 ---
 
@@ -336,7 +336,7 @@ iTerm2 那种"一个错就整体不生效"不可取。
 - **热重载**：
   - 监视主配置文件、`themes/` 目录和当前生效的主题文件，加 100 ms 去抖。
   - 重读后和旧的 `Config` 比较，只重建变化的部分（`config.rs` 的模块注释已经预留了这个做法）。
-  - 再加一个菜单命令 "Reload configuration"（⌘⇧,，和 Ghostty 一致）。
+  - 再加一个菜单命令 "Reload Configuration"（⌘⇧,，和 Ghostty 一致）。
   - 【待验证】文件监视用 FSEvents（kelp-platform）还是 `notify` crate，要先用 `cargo deny` 查 notify 的许可。
 - **报错**：
   - 解析失败时保留旧配置（启动时就用默认值）；

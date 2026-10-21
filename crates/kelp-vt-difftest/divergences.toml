@@ -46,8 +46,8 @@ sequence = '> 中文输入框（正好 12 列，光标在行尾）后把 20 列�
 ghostty = "把这一行标成软换行，在下面补一个空的续行，光标移到续行的第 0 列，pending wrap = false"
 alacritty = "光标停在第 11 列，pending wrap = true，不补续行"
 kelp = "ghostty"
-reason = "先跟主参照。这一处会让之后所有行错开一行（Ink 式重绘按相对行数擦除），对 Claude Code 的实际影响要用 resize 的录制会话确认"
-status = "open"
+reason = "跟主参照。reflow 慢路径照 libghostty 的 reflowRow / cursorForward 写，pending wrap 的 7 种情况（RESIZE_CASES 的 r14a–r14g，活动光标和保存的光标）都和 libghostty 一致。这一处会让之后所有行错开一行（Ink 式重绘按相对行数擦除），对 Claude Code 的实际影响还没用 resize 的录制会话确认"
+status = "decided"
 found_by = "replay.rs replay_alacritty_vs_ghostty（合成录制，事件 2）"
 
 [[divergence]]
@@ -76,8 +76,8 @@ sequence = '0123456789abcdefghij（20 列满一行），然后 20 列缩到 10 �
 ghostty = "reflow 成两行留在屏幕上，光标在第 1 行，scrollback 不变"
 alacritty = "reflow 后把第一段推进 scrollback，光标留在第 0 行"
 kelp = "ghostty"
-reason = "先跟主参照，M3 做 reflow 时细查规则"
-status = "open"
+reason = "跟主参照：libghostty 的 resizeCols 按 resize 前光标下方的行数补行，减去光标前面多出来的续行，光标下面有空间时不把内容推进 scrollback（PL resizeCols 的 preserved_cursor）。kelp 的 reflow 照这个规则补行，RESIZE_CASES 和 reflow.rs 的随机差分都一致"
+status = "decided"
 found_by = "references.rs report_resize_alacritty_vs_ghostty（narrow_cols_long_line、narrow_cols_wide_char）"
 
 [[divergence]]
@@ -245,7 +245,37 @@ id = "spacer-head-over-wrapped-tail-2-cols"
 sequence = '2 列屏幕：\e[2G가\e[2G가'
 ghostty = "第二个 가 在第 1 列放不下，要在第 1 列写 spacer head 再折行；那一格正好是第一个 가（从第 0 行折下来的）的尾格。spacer head 也走 writeCell（Terminal.zig:1586 writeCell(0, .spacer_head)），落在尾格上时清掉首格，并且因为 x <= 1、y > 0，把第 0 行行尾的 spacer head 改成窄格（Terminal.zig:1691-1714，commit 765ea37a）"
 alacritty = "未比较"
-kelp = "own"
-reason = "kelp 写 spacer head 时直接改格子，不经过 breaks_wrapped_wide，第 0 行行尾的 spacer head 留着。第 1 行的 가 已经没了，【推断】libghostty 的结果更一致。spacer head 只写在最后一列，最后一列要 <= 1 才会碰上，所以只在 2 列的屏幕上出现【事实，实测：同一组输入 3 列下和 libghostty 一致】。实际用不到 2 列的终端，先不修，main 上本来就有"
-status = "open"
+kelp = "ghostty"
+reason = "kelp 写 spacer head 也按 libghostty 的 writeCell 处理：盖在折行宽字符的尾格上时清掉首格，并把上一行行尾的 spacer head 改成窄格（reflow 第 4 步一起修的）。实测这组输入和 libghostty 一致"
+status = "decided"
 found_by = "复查探针 review25b（2 列 / 3 列对照 libghostty）"
+
+[[divergence]]
+id = "resize-noreflow-grow-clears-wrap"
+sequence = 'DECAWM 关（或在 alt screen 上）：20 列写一行折成两行，缩到 10 列，再放到 20 列'
+ghostty = "不 reflow 放宽时，页的容量够（之前这么宽过、页还在）就直接改页的列数，软换行和续行标记保留；容量不够时逐行 cloneRowFrom，部分拷贝把这两个标记取成新行的值，等于去掉（page.zig clonePartialRowFrom）。原来最后一列的 spacer head 两种情况都改成窄格"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp 一律去掉：行尾多出来的空格不是内容，标记留着的话，之后 DECAWM 打开或者退出 alt screen 再 reflow，会把这些空格当成内容折进去，凭空多出空行（reflow.rs 随机差分实测）。libghostty 去不去取决于页容量这个实现细节。新宽度超过这块屏幕出现过的所有宽度时两边一致"
+status = "decided"
+found_by = "reflow.rs random_reflow_matches_libghostty"
+
+[[divergence]]
+id = "reflow-prune-bytes-immediately"
+sequence = 'scrollback 接近字节上限时改列数'
+ghostty = "resize 时只按行数上限修剪（PageList.resize 末尾的 limits.enforce(.lines)），按字节修剪等下次写入"
+alacritty = "未比较"
+kelp = "own"
+reason = "reflow 之后行数和字节数都变了，kelp 马上按字节上限修剪（PageList::prune），账目在 resize 里就是对的。区别只在上限附近最老的几行早一点被删，差分测试用的上限很大，碰不到"
+status = "decided"
+found_by = "reflow 方案 §3.5（读 libghostty 源码）"
+
+[[divergence]]
+id = "top-margin-region-scrollback"
+sequence = '1\r\n2\r\n3\r\n4\r\n5\r\n6\e[1;4r\e[4;1H\r\n（滚动区从第 1 行开始、不到最后一行；SU 同理）'
+ghostty = "滚动区顶在第 0 行、屏幕有 scrollback 时，LF 到滚动区底部和 SU 都把移出顶部的行推进 scrollback（Terminal.zig index / scrollUp 的 cursorScrollAbove），滚动区下面的行不动"
+alacritty = "同 ghostty（CASES 的 top_region_lf_scrollback、top_region_su_scrollback 两个参照一致）"
+kelp = "ghostty"
+reason = "跟主参照（orchestrator 定）：底部有固定状态栏的程序（编辑器、agent CLI 的 TUI）滚出去的内容可以回看，比丢掉有用。kelp 原来只在滚动区是整屏时进 scrollback。没有 scrollback 的屏（alt）照旧原地转动滚动区，和 libghostty 相同。【待验证】xterm 的行为"
+status = "decided"
+found_by = "reflow 随机差分排查时读 libghostty 的 index 发现，实测确认"

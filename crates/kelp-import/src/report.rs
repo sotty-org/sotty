@@ -1,4 +1,4 @@
-//! 导入报告：每个源键一行，分 Mapped、Approximate、Not imported 三栏。
+//! 导入报告：每个源键一行，分 Mapped、Approximate、Not Imported 三栏。
 
 use std::fmt;
 
@@ -120,7 +120,7 @@ impl fmt::Display for Report {
         let sections = [
             (Kind::Mapped, "Mapped"),
             (Kind::Approximate, "Approximate"),
-            (Kind::Skipped, "Not imported"),
+            (Kind::Skipped, "Not Imported"),
         ];
         let mut first = true;
         for (kind, title) in sections {
@@ -204,7 +204,7 @@ mod tests {
         let text = r.to_string();
         assert_eq!(
             text,
-            "Mapped\n  font-size = 14 → font.size\n\nApproximate\n  x = a\\u{1b}[31mb → y (close enough)\n\nNot imported\n  font-thicken = true (no Kelp equivalent)\n"
+            "Mapped\n  font-size = 14 → font.size\n\nApproximate\n  x = a\\u{1b}[31mb → y (close enough)\n\nNot Imported\n  font-thicken = true (no Kelp equivalent)\n"
         );
         assert_eq!(clean("abcdef", 3), "abc…");
     }

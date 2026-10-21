@@ -408,8 +408,43 @@ impl Ghostty {
 
     /// 活动区第 `y` 行的提示符标记（`GHOSTTY_ROW_DATA_SEMANTIC_PROMPT`）。
     pub fn prompt_row(&self, y: u16) -> PromptRow {
-        // SAFETY: 同 `cell`：grid ref 拿到后立刻读完；SEMANTIC_PROMPT 的输出类型是
-        // GhosttyRowSemanticPrompt。
+        let mut v: GhosttyRowSemanticPrompt = 0;
+        // SAFETY: SEMANTIC_PROMPT 的输出类型是 GhosttyRowSemanticPrompt。
+        unsafe {
+            self.row_get(
+                y,
+                GHOSTTY_ROW_DATA_SEMANTIC_PROMPT,
+                &mut v as *mut GhosttyRowSemanticPrompt as *mut c_void,
+            )
+        };
+        match v {
+            GHOSTTY_ROW_SEMANTIC_PROMPT => PromptRow::Prompt,
+            GHOSTTY_ROW_SEMANTIC_PROMPT_CONTINUATION => PromptRow::Continuation,
+            _ => PromptRow::None,
+        }
+    }
+
+    /// 活动区第 `y` 行是不是续行（`GHOSTTY_ROW_DATA_WRAP_CONTINUATION`）。
+    pub fn wrap_continuation(&self, y: u16) -> bool {
+        let mut v = false;
+        // SAFETY: WRAP_CONTINUATION 的输出类型是 bool。
+        unsafe {
+            self.row_get(
+                y,
+                GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
+                &mut v as *mut bool as *mut c_void,
+            )
+        };
+        v
+    }
+
+    /// 读活动区第 `y` 行的一项行数据。
+    ///
+    /// # Safety
+    ///
+    /// `out` 要指向 `data` 对应的输出类型。
+    unsafe fn row_get(&self, y: u16, data: GhosttyRowData, out: *mut c_void) {
+        // SAFETY: 同 `cell`：grid ref 拿到后立刻读完；`out` 的类型由调用方保证。
         unsafe {
             let point = GhosttyPoint {
                 tag: GHOSTTY_POINT_TAG_ACTIVE,
@@ -432,29 +467,39 @@ impl Ghostty {
                 ghostty_grid_ref_row(&gref, &mut row),
                 "ghostty_grid_ref_row",
             );
-            let mut v: GhosttyRowSemanticPrompt = 0;
-            check(
-                ghostty_row_get(
-                    row,
-                    GHOSTTY_ROW_DATA_SEMANTIC_PROMPT,
-                    &mut v as *mut GhosttyRowSemanticPrompt as *mut c_void,
-                ),
-                "ghostty_row_get",
-            );
-            match v {
-                GHOSTTY_ROW_SEMANTIC_PROMPT => PromptRow::Prompt,
-                GHOSTTY_ROW_SEMANTIC_PROMPT_CONTINUATION => PromptRow::Continuation,
-                _ => PromptRow::None,
-            }
+            check(ghostty_row_get(row, data, out), "ghostty_row_get");
         }
     }
 
+    /// scrollback 的每一行（从最老的一行起），格式同 `dump` 的 `lines`。reflow 的差分测试用。
+    pub fn history_lines(&self) -> Vec<Line> {
+        // SAFETY: COLS 的输出类型是 u16。
+        let cols = unsafe { self.get::<u16>(GHOSTTY_TERMINAL_DATA_COLS) };
+        (0..self.history() as u16)
+            .map(|y| {
+                let mut wrapped = false;
+                let cells = (0..cols)
+                    .map(|x| {
+                        let (cell, wrap) = self.cell_at(GHOSTTY_POINT_TAG_HISTORY, x, y);
+                        wrapped = wrap;
+                        cell
+                    })
+                    .collect();
+                Line { cells, wrapped }
+            })
+            .collect()
+    }
+
     fn cell(&self, x: u16, y: u16) -> (Cell, bool) {
+        self.cell_at(GHOSTTY_POINT_TAG_ACTIVE, x, y)
+    }
+
+    fn cell_at(&self, tag: GhosttyPointTag, x: u16, y: u16) -> (Cell, bool) {
         // SAFETY: grid ref 只在两次修改之间有效；这里拿到后立刻读完，期间不修改终端。
         // 每个输出指针的类型都和头文件里 `Output type` 的说明一致。
         unsafe {
             let point = GhosttyPoint {
-                tag: GHOSTTY_POINT_TAG_ACTIVE,
+                tag,
                 value: GhosttyPointValue {
                     coordinate: GhosttyPointCoordinate { x, y: y as u32 },
                 },

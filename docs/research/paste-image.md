@@ -121,9 +121,9 @@
 - 拆成三块：
   - kelp-platform（macOS）：`pasteboard_snapshot()` 之类的函数，返回有哪些类型、文件 URL 列表、PNG 字节（只有 TIFF 时在这里转 PNG）。先查类型，有文本时不读图片。
   - kelp-appcore：纯逻辑——按 §7 选来源、按 §8 转义、临时文件的存放和清理（§6）。单元测试全在这里，不碰真实剪贴板。
-  - 接线（`paste()` 里调用前两块，拖放事件收集路径）：在 app.rs，第 7 步之后在 Session 里。
+  - 接线（`paste()` 里调用前两块，拖放事件收集路径）：在 app.rs，第 7 步之后在 Session 里。【已做】第 7 步之后在 Session 里接上：`Session::paste` 先 `Host::clipboard_snapshot` 再 `choose_and_read`，只有图片时用 `PasteStore` 存（只在 unix 上，别的平台只有图片时不粘贴、记 debug）；`Session::file_dropped` 把同一轮拖进来的文件攒在窗口上，`Session::tick` 一次粘贴；启动时 `sweep_dead`、退出时 `cleanup`。
 - 和第 0 阶段的关系【推断】：第 6 步正在改粘贴确认的调用点，第 7 步要把 `paste()` 搬进 Session、剪贴板读写走 Host。接线这一步要排在第 7 步之后，或者由 kelp-99 在第 7 步里一起做；前两块可以先做，不碰 app.rs。
-- 第 3 阶段换成 Swift 时，Host 的 `clipboard_read`（现在只返回文本，`macos-shell.md` §3.6）要扩成能返回文件 URL 和 PNG 字节；Rust 这边的选来源、转义、存文件逻辑不用变。
+- 第 3 阶段换成 Swift 时，Host 的剪贴板接口已经是 `clipboard_snapshot` 加三个 `clipboard_read_*`（和 `macos-shell.md` §3.6 的 C 接口一一对应），Swift 实现它们即可；Rust 这边的选来源、转义、存文件逻辑不用变。
 
 ## 10. 分工和接口（建议，kelp-f6 定）
 
@@ -158,6 +158,10 @@
 6. Safari 的"拷贝图像"：在 Safari 里右键一张网页图片选"拷贝图像"，运行 `osascript -e 'clipboard info'`，记下有哪些类型。如果同时带 URL 文本，Kelp 的 ⌘V 会按文本粘贴（贴出网址，不是图片），这是 §7 的优先级决定的，记下来就行。
 7. 剪贴板访问提示（macOS 27）：在别的 app 里复制一段文字、一张图片，各切回 Kelp 按一次 ⌘V，记下有没有弹出"允许 Kelp 访问剪贴板"之类的提示；有的话把文案和出现的时机记下来。
 8. fish（装了 fish 才做）：先在终端里运行 `touch ~/Desktop/a$'\t'b.png`（zsh 下）建一个文件名带制表符的文件，在 Finder 里选中它按 ⌘C；然后在 Kelp 里进 fish，按 ⌘V 再回车，看是不是报解析错误、没有执行任何东西。做完删掉这个文件。
+9. 截图：按 ⌘⌃⇧4 截一块屏幕到剪贴板，在 Kelp 的 zsh 里按 ⌘V，应该出现 `…/Kelp/paste/<pid>/kelp-paste-<时间>-<随机>.png` 这样的路径（不回车）；在前面补上 `open ` 回车能看到这张截图。再按一次 ⌘V，路径和上一次相同。在 Claude Code 里按 ⌘V，应该变成 `[Image #N]`。
+10. Finder 复制的文件：选中准备好的 `测试 图 (1).png` 按 ⌘C，在 Kelp 里按 ⌘V，应该是反斜杠转义的路径（`测试\ 图\ \(1\).png` 结尾），不是文件名。
+11. 拖放：从 Finder 同时选两个文件拖进 Kelp 窗口，应该一次出现两个转义后的路径，空格分隔；再单独拖一个进去，出现一个。
+12. 清理：做完第 9 步后 ⌘Q 退出 Kelp，运行 `ls "$TMPDIR/Kelp/paste"`，刚才那个进程的目录应该没有了（目录本身可能也没有了）。
 
 ## 12. 已知限制
 
@@ -169,6 +173,9 @@
   - 路径里有"空格 + 盘符"（比如目录名里有 ` C:\`）。
   - Ghostty 用的是同一种转义，有一样的问题。shell 里都是对的，只影响 Claude Code 认图片。
 - fish 不支持 `$'…'`：路径里有控制字符时，粘贴出去的文本在 fish 里会报解析错误，不会执行，算安全失败。【待验证】见 §11 第 8 步。
+- 【已解决】接线的第一版里超过 64 MiB 的图片没有提示（平台层当作没有内容）。现在平台层返回 `PngError::TooLarge`，Session 提示 "Image is too large to paste"，和 §6 一致；Swift 侧的 C 接口照这个返回（`macos-shell.md` §3.6）。
+- 【待测】存图在主线程上同步写文件（`PasteStore::save_png`）。【推断】截图一般几 MB，毫秒级；64 MiB 上限时要多久没量过，等安静窗口和别的性能数字一起量，太慢再挪到后台线程。
+- 【待测】剪贴板里只有 TIFF 时，转 PNG 也在主线程上（kelp-platform 的 `clipboard_read_png`）。§5 实测 3024×1964 要 41–68 ms；按像素数放行的上限是原始 RGBA 256 MiB（约 6700 万像素，是它的 11 倍）。【推断】按像素线性外推是 0.5–0.8 s，内容难压缩时更慢，复查员估计可能到秒级。和存图的耗时一起在安静窗口量（接近上限的合成 TIFF），超过 100 ms 就和存图一起挪到后台线程。同一份剪贴板第二次 ⌘V 不再读图、不再转换（`PasteStore::saved_for`）。
 
 ## 来源
 
