@@ -15,7 +15,7 @@ use kelp_appcore::dialog::{Answer, SheetSpec};
 use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, Host, WindowEffect};
 use kelp_appcore::main_queue::{MainSender, Waker};
 use kelp_appcore::paste::{ClipboardSnapshot, PngError};
-use kelp_appcore::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
+use kelp_appcore::window::{TitlebarMetrics, WindowId, surface_target};
 use kelp_core::Appearance;
 use log::{debug, info, warn};
 use winit::application::ApplicationHandler;
@@ -306,7 +306,8 @@ impl App {
         // SAFETY: window 放在 FrontWindow 里；App 的 Drop 先放掉 session（渲染器的 surface），
         // 再放 window（见 `impl Drop for App`）。
         unsafe {
-            let target = SurfaceTargetUnsafe::from_window(&*window)?;
+            // 要带 display handle，见 surface_target。
+            let target = surface_target(&*window)?;
             self.session.attach_window(
                 id,
                 target,

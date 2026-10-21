@@ -3361,6 +3361,11 @@ impl Session {
         size: (u32, u32),
         scale: f64,
     ) -> anyhow::Result<()> {
+        // wgpu 也会拒绝，但报的是 "No `DisplayHandle` is available"，看不出该改哪里。
+        anyhow::ensure!(
+            !crate::window::lacks_display_handle(&target),
+            "the surface target has no display handle; build it with window::surface_target"
+        );
         let resolved = self.select_theme(id);
         self.theme_problems = resolved.problems;
         let mut render = render_config(&self.config);
@@ -6123,6 +6128,24 @@ mod tests {
         });
         assert_eq!(right.pasted(), ["ls\nrm x\n"]);
         assert_eq!(left.pasted(), Vec::<String>::new());
+    }
+
+    /// 不带 display handle 的绘制目标：当场拒绝，说明该怎么改（不建渲染器，也不碰 view）。
+    #[test]
+    fn a_surface_target_without_a_display_handle_is_refused() {
+        use wgpu::rwh::{AppKitWindowHandle, RawWindowHandle};
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let target = SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: None,
+            raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(
+                std::ptr::NonNull::dangling(),
+            )),
+        };
+        // SAFETY: 检查在建 surface 之前，view 指针不会被用到。
+        let err = unsafe { app.attach_window(WIN, target, (800, 500), 2.0) }.unwrap_err();
+        assert!(err.to_string().contains("display handle"), "{err}");
+        assert!(app.window.is_none());
     }
 
     /// 只改了失焦变暗的设置（`[window]`）：要重画一帧，设置是画帧时读的。

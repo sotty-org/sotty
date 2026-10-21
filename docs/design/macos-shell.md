@@ -433,6 +433,10 @@ kelp_string_s kelp_window_text_in_range(kelp_window_t, uint64_t loc, uint64_t le
 - **Swift 的 keyDown 流程**：照 Ghostty `SurfaceView_AppKit.swift:1101-1270` 的结构，并照它注释里的坑处理：
   - mods 不变时复用原 NSEvent（否则韩文输入会坏）；
   - 用 `performKeyEquivalent` 配合 `key_is_binding` 区分菜单快捷键和终端输入；
+  - 菜单的 key equivalent【实测，进程内合成 NSEvent 走 `NSMenu::performKeyEquivalent`，照 kelp-platform `tests/macos_menu.rs` 的做法，2026-10-21 kelp-99】：
+    - AppKit 拿 `charactersIgnoringModifiers` 去比，它不忽略 Shift。所以带 Shift 的字母要写成大写（⇧⌘D 写 "D" 加 Shift，写 "d" 加 Shift 匹配不上），带 Shift 的符号写 Shift 之后的字符（"<"、"{"）。appcore 的命令表已经这样写，菜单照表里的字符建，不要再转小写。
+    - Option、Control 是严格比的：⌘⌥↑、⌘⌃↑ 不会和 ⌘↑ 互相抢，⌘⌃= 不会和 ⌘= 互相抢。
+    - 事件少了 Shift 照样命中：带 Shift 的 "{" 项，不带 Shift 的 "{" 事件也触发。Shift 改变不了的键（回车）因此不能带 Shift 装进菜单，否则 ⌘⇧↩ 会连 ⌘↩ 一起拿走。现在 Zoom Pane 的菜单项不显示快捷键，⌘⇧↩ 走键盘路径（`commands::key_equivalent`）。【待做，kelp-e2，p10k 之后】在 `menuHasKeyEquivalent:forEvent:target:action:` 或 `performKeyEquivalent` 里严格比较 Shift，做好后菜单再显示它（orchestrator 定）。
   - Cmd 组合键的 keyUp 用本地监视器补；
   - 关掉 `ApplePressAndHoldEnabled`；
   - 组字期间吞掉 C0 控制字符。
@@ -463,6 +467,7 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
   - 【事实】wgpu 30 有两个入口：
     - `SurfaceTargetUnsafe::CoreAnimationLayer(ptr)` 直接用调用方给的 CAMetalLayer（wgpu-hal `metal/surface.rs:46-49`）；
     - `RawHandle(AppKitWindowHandle{ns_view})`：如果 view 的根 layer 是 CAMetalLayer 就直接用它，否则插一个子 layer，并用 KVO 跟踪父 layer 的 bounds 和 `contentsScale`（raw-window-metal `lib.rs:344-427`）。
+  - **要带 display handle**：`GpuContext` 的 instance 建的时候没有 display handle，wgpu 30 在两边都没有时拒绝建 surface（`MissingDisplayHandle`，wgpu-core 30.0.1 `instance.rs:219`），app 一启动就退出。winit 前端用 `kelp_appcore::window::surface_target`（`from_display_and_window`）；Swift 外壳自己拼 `RawHandle` 时给 `raw_display_handle: Some(RawDisplayHandle::AppKit(..))`，照 kelp-render `tests/surface_view.rs:129`。`Session::attach_window` 收到没有 display handle 的 `RawHandle` 时当场报错，说明该怎么改。【事实】d2127225 把前端改成 `from_window`（不带 display handle）以后出过这个问题，7745664b 修的；测试不开真实窗口，当时没有抓到，现在 `window::tests` 和 `session::tests` 各有一条测试。
   - 第 1 阶段传 NSView，并且 TerminalView 用默认的 layer-backed NSView：不重写 `makeBackingLayer`，也不自己设 `layer`。这和现在 winit 下的路径相同（子 layer 加 KVO），`gpu/layer.rs` 不用改。
   - 第 1 阶段之后，Swift 的 view 在 `makeBackingLayer` 里返回 CAMetalLayer，改传 layer 指针。届时 `contentsScale` 由 Swift 在 `viewDidChangeBackingProperties` 里设置；这一步和 display link 一起做（§6 验证 1）。
   - 【事实】`Renderer` 已经有接受 `SurfaceTargetUnsafe` 的构造函数 `Renderer::new_unsafe`（kelp-render 04183a20），`tests/surface_layer.rs` 覆盖了传 CAMetalLayer 这条路；传 NSView 那条路由 `tests/surface_view.rs` 覆盖（54d93a0b，复查中）。
@@ -770,6 +775,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 - kelp-app 的 `main.rs` 用 `use kelp_appcore::{…}` 把搬走的模块引回来，其余文件里的 `crate::closing` 这类路径照用。第 7.4 步已经收掉：kelp-app 里直接写 `kelp_appcore::`。
 - 搬模块的顺序：pane 用到 `mouse`，所以 pane 和 view_text 等第 4 步（mouse 换成中立类型）之后再搬；shell_integration 等资源路径和打包脚本对好后单独搬。都已搬完：shell_integration 的脚本目录是 `crates/kelp-appcore/shell-integration`；pane 和 view_text 在第 4 步之后搬，`impl kelp_platform::ViewContent` 留在 kelp-app（`view_content::Content` 套一层，孤儿规则不允许直接给 appcore 的类型实现 kelp-platform 的 trait）。
 - 要用户手动验证的（开窗口，自动测试不做）：
+  - **每次合进 main 之后**：真实启动一次 `cargo run -p kelp-app --release`，窗口出来、能打字。自动测试不建真实窗口，建 surface、显示窗口这一段只有这样才走得到（d2127225 一启动就退出，测试全过）。
   - shell_integration 搬家：登录 shell 是 zsh，`cargo run -p kelp-app` 开一个 tab，跑 `print -r -- ${KELP_SHELL_INTEGRATION-unset} ${ZDOTDIR-unset}`：前一个不是 `unset`，后一个和 Terminal.app 里一样；`cd /tmp` 后按 ⌘T，新 tab 的 `pwd` 是 `/tmp`。
   - 再用 `scripts/package-macos.sh` 打的包重复上一步（要验的是去掉符号表之后的包，脚本现在就会 strip），然后走一遍 `docs/design/kelp-shell.md` §7 第 20 条。
   - 第 5 步（回主线程改走 `MainQueue`）：`cargo run -p kelp-app`，依次走一遍下面各项，每项对应一类改走队列的消息：
