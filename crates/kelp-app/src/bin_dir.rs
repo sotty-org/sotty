@@ -7,6 +7,13 @@
 //!   和用户的 rc 都会重设 PATH。
 //! - 退出时删掉目录；启动时顺便删掉已经不在的进程留下的。只删长得像我们建的：名字是
 //!   `kelp-<pid>`，里面只有 `bin/kelp` 一个软链接，属于当前用户。
+//! - 系统可能替我们删：【事实】launchd 的 `com.apple.bsd.dirhelper` 每天 03:35 跑一次，
+//!   环境变量 `CLEAN_FILES_OLDER_THAN_DAYS=3`，二进制里有 "Cleaning %s older than %ld days"
+//!   和 "/var/folders/"（macOS 27.0.1 上看的 plist 和 strings）。`$TMPDIR` 就在
+//!   `/var/folders/…/T/` 下。【推断，没验证】实例跑了三天以上，软链接可能被它删掉，之后
+//!   `$KELP_BIN_DIR/kelp` 找不到；它比的是哪个时间戳、碰不碰软链接都没查到。被删了一半的
+//!   目录不再像我们建的，退出和下次启动都不会删它。`com.apple.tmp_cleaner` 只清 `/tmp`，
+//!   不管这里。
 
 use std::fs;
 use std::io;
@@ -32,14 +39,25 @@ impl BinDir {
     /// 在 `tmp` 下建 `kelp-<pid>/bin/kelp`，指向 `cli`。同一个 pid 的旧目录（之前的进程崩溃了，
     /// pid 又被这次用上）长得像我们建的就先删掉；不像的不碰，返回错误。
     pub fn create(tmp: &Path, pid: u32, cli: &Path) -> io::Result<BinDir> {
+        Self::create_with(tmp, pid, cli, |target, link| {
+            std::os::unix::fs::symlink(target, link)
+        })
+    }
+
+    /// 同上，建软链接的函数由调用方给（测试用它造出建到一半失败的情况）。
+    fn create_with(
+        tmp: &Path,
+        pid: u32,
+        cli: &Path,
+        symlink: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<BinDir> {
         let root = tmp.join(format!("{PREFIX}{pid}"));
         if is_ours(&root) {
             remove(&root)?;
         }
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         let bin = root.join(BIN);
-        let made =
-            fs::create_dir(&bin).and_then(|()| std::os::unix::fs::symlink(cli, bin.join(LINK)));
+        let made = fs::create_dir(&bin).and_then(|()| symlink(cli, &bin.join(LINK)));
         if let Err(err) = made {
             // 建了一半：已经建的都是空目录，按顺序删掉。
             let _ = fs::remove_dir(&bin);
@@ -239,6 +257,23 @@ mod tests {
         assert_eq!(fs::read_to_string(stranger.join("notes")).unwrap(), "keep");
     }
 
+    /// 建到一半失败（软链接建不了）：已经建的目录都删掉，不留残骸。
+    #[test]
+    fn a_failed_link_leaves_nothing_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = fake_tool(tmp.path(), "kelp-cli");
+        let failed = BinDir::create_with(tmp.path(), 11, &tool, |target, link| {
+            assert_eq!(target, tool);
+            assert_eq!(link, tmp.path().join("kelp-11/bin/kelp"));
+            // 失败时 bin 已经建好了。
+            assert!(link.parent().unwrap().is_dir());
+            Err(io::Error::other("no links here"))
+        });
+        assert_eq!(failed.err().unwrap().to_string(), "no links here");
+        assert!(!tmp.path().join("kelp-11").exists());
+        assert!(tool.exists());
+    }
+
     /// 运行期间目录被改过：drop 时不删。
     #[test]
     fn a_changed_directory_is_left_alone_on_drop() {
@@ -319,6 +354,8 @@ mod tests {
     #[test]
     fn this_process_is_alive_and_a_reaped_child_is_not() {
         assert!(alive(std::process::id()));
+        // launchd（init）：别的用户的进程，kill 返回 EPERM，也算在。
+        assert!(alive(1));
         let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
         let pid = child.id();
         child.wait().unwrap();
