@@ -43,7 +43,7 @@ const SLOT_GAP: f32 = 3.0;
 /// 开着锁扣的挂锁：权限确认关掉了。
 const BYPASS_ICON: Icon = Icon::Unlocked;
 /// 悬停在 bypass 标记上时的原生 tooltip。
-pub const BYPASS_TOOLTIP: &str = "Permissions bypassed";
+pub const BYPASS_TOOLTIP: &str = "Permissions Bypassed";
 
 /// tab 上显示的 agent 状态（设计草案 §6.4）。idle 和已读的 done 不显示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -633,6 +633,12 @@ mod tests {
             drag: vec![],
         };
         layout_vertical(bar, H, reserve, count, reveal(&chrome, count, active, 0.0))
+    }
+
+    /// tooltip 是短语标签，不是句子：HIG 的 title-style（AGENTS.md）。
+    #[test]
+    fn the_bypass_tooltip_is_title_style() {
+        assert_eq!(crate::test_util::title_style(BYPASS_TOOLTIP), Ok(()));
     }
 
     #[test]
