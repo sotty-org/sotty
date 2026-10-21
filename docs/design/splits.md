@@ -36,8 +36,12 @@
   - ⌘W 先关当前 pane，最后一个 pane 关掉时关 tab；
   - 有运行中进程时的确认按 pane 来，走 dialog 的 sheet 队列。
 - **鼠标**：
-  - 点击切换焦点；
-  - 焦点不跟随鼠标移动。
+  - 点击切换焦点。左键点没有焦点的 pane 只切焦点，这一下按下和对应的松开都不交给程序、不开始选区；右键、中键先切焦点，再照常处理（右键菜单作用于新的焦点 pane）。【事实】左键这样做和 Ghostty 一致（`SurfaceView_AppKit.swift` 的 `localEventLeftMouseDown`，窗口已经是 key 时把这一下吃掉，并吞掉对应的 mouseUp，commit 765ea37）；
+  - 焦点不跟随鼠标移动；
+  - 滚轮给指针下的 pane，不一定是焦点 pane（macOS 的滚动视图也是这样）；指针在分隔线上或者没有位置时给焦点 pane；
+  - 悬停链接按指针下的 pane 查，状态条摆在链接所在的 pane 里；Cmd+点击先切焦点，再点一下才打开；
+  - 没按键时的移动上报（1003）只报给指针下的焦点 pane。和 Ghostty 不同：Ghostty 报给指针下的 surface，不管有没有焦点（`Surface.zig` 的 `cursorPosCallback` 不看焦点）。Kelp 只有一份鼠标手势状态，焦点以外的 pane 不收移动（kelp-99 提出，kelp-f6 2026-10-21 确认）；
+  - 按下以后的手势（拖选、给程序上报的拖动、自动滚动、滚动条）都属于焦点 pane，拖到它外面时坐标贴在它的边上，所以选区不跨 pane。
 - **拖分隔线**：拖动期间的 resize 要合并，和侧栏拖宽度用同一套（`grid_changed` / `apply_pending_grid`，`app.rs:570-579`）。
 - **最小 pane**：
   - 10 列 × 3 行；
@@ -76,7 +80,7 @@
 - 菜单标题（title-style）【已做，3.4】：Split Right / Down / Left / Up；Close（⌘W）；Select Previous Pane / Select Next Pane；Select Pane on the Left / on the Right / Above / Below；Move Divider Left / Right / Up / Down；Equalize Panes；Zoom Pane。
 - ⌘W 的菜单项叫 "Close"，和 iTerm2、Ghostty 一样：它关的是 pane，只剩一个 pane 时才关 tab。"Close Tab" 留在 Shell 菜单里，不配快捷键，不管有几个 pane 都关整个 tab。设置窗口在前面时，⌘W 关设置窗口（`commands::elsewhere` 的 `CloseKeyWindow` 跟着 ⌘W 挪到了 Close 上）。
 - 菜单上的 key equivalent【实测，进程内合成 NSEvent 走 `NSMenu::performKeyEquivalent`，kelp-platform `tests/macos_menu.rs` 的做法，没提交】：
-  - ⌘⇧D 要写成大写 "D" 加 Shift，写 "d" 加 Shift 匹配不上（和 "<"、"{" 一样）；
+  - ⌘⇧D 要写成大写 "D" 加 Shift。写成 "d" 加 Shift 的话，按 ⌘⇧D 匹配不上（和 "<"、"{" 一样），按 ⌘D 反而会触发它（AppKit 不检查事件少了 Shift，kelp-e2 实测）；
   - ⌘⌥方向键、⌘⌃方向键、⌘⌃= 不会和 ⌘↑、⌘= 互相抢：Option、Control 是严格比的；
   - AppKit 不检查事件少了 Shift：带 Shift 的 "{" 项，不带 Shift 的 "{" 事件也触发。所以 ⌘⇧↩ 装到菜单上的话，⌘↩ 也会放大。现在 Zoom Pane 的菜单项不显示快捷键，⌘⇧↩ 走键盘路径（`commands::key_equivalent`）。【待定】要在菜单上显示它，得由 kelp-platform 在 `NSMenuDelegate` 的 `menuHasKeyEquivalent:forEvent:target:action:` 里严格比较 Shift。
 - 【待定】别的平台：命令表（`commands.rs`）在别的平台用 Ctrl+Shift，分屏的键要到做 Windows/Linux 时再定。
@@ -248,7 +252,10 @@ pub struct Divider {
     - "用户看得到"在角标、跳一下和已读里是同一个定义（`session::shown`）：窗口有焦点、活动 tab 里画出来的 pane，放大时只有放大的那个，藏起来的算没在看。布局变了（还原放大、关 pane）也会把新露出来的 pane 的 Done 算已读，不只是切焦点的时候。
     - 子进程退出的 pane 里按普通键只关这个 pane（`closes_exited_pane`），兄弟 pane 照常跑；最后一个 pane 时连 tab 一起关。
     - session list 列出每一个 pane，`active` 只给活动 tab 的焦点 pane。
+    - 【已做，3.5】鼠标（规则见 §1"鼠标"）：鼠标事件按活动 tab 的树当场算布局（`Session::active_layout`），不用上一帧画的那份，树改了还没画帧时也对。每个 pane 的格子换算按它的矩形（`PaneGeom`，和 `apply_pending_grid` 用同一个 `grid_size_for`）。分隔线：指针在可拖的范围里（画出来的线两边各 3 pt）时是左右或上下箭头；按下开始拖（`SplitDrag`，和侧栏分隔条一样只管拖），移动时 `PaneTree::drag`，挪动了才重排，resize 在这一轮事件结束时应用（`tick` 里的 `apply_pending_grid`，和侧栏拖宽度一样）；双击等分这一处（`equalize_at`）：两下都要按在同一条线上，自己数（前端给的 clickCount 跨目标累加，只用来再确认一次）；拖动过、点了 tab 栏或标题栏、按了右键或中键都打断计数；拖分隔线不改焦点。关 pane 时结束拖动，免得分隔线的编号指到别的 split 上。连击计数在焦点换了 pane 后重新开始。
+    - 【已知，不改】分隔线可拖的范围（两边各 3 pt）和左边 pane 滚动条最右边的 3 pt 重叠，重叠处按分隔线算。这是 3 pt 热区这条规则带来的，afb 复查时提出。
     - 【待做，3.6 之后】热路径上的分配：`PaneTree::panes()` 每帧每个 tab 分配一次（经 `tab_bar_key`、`tab_shown`）；`sync_attention` 里是 O(P²)；`split_chrome::shapes` 每帧分配一个 Vec。给 `PaneTree` 加一个不分配的叶子迭代器，`shapes` 直接写进 `UiList`。
+    - 【待做，3.6 之后】鼠标每次移动要算几遍活动 tab 的布局（悬停、箭头、移动上报各一遍，每遍分配两个 Vec）；拖分隔线时每挪一次经 `panes_relaid` 调一次 `mark_active_seen`，也分配两个 Vec。pane 少的时候可以忽略，和每帧的分配一起改：同一轮事件里只算一次，或者布局缓存到树改了为止。
     - tab 关掉以后才到的 OSC 52 照样写剪贴板（不改，和分屏之前一样）：`printf` 写完 OSC 52 紧接着 `exit` 这种用法要它生效。
 
 ## 5. app 这一侧按 pane 存的状态
@@ -258,7 +265,7 @@ pub struct Divider {
 | 光标闪烁 | 只有焦点 pane 的光标闪；别的 pane 是空心框 |
 | 文字闪烁（SGR 5） | 所有可见 pane 共用一个相位；任何一个可见 pane 有闪烁的字，就要定时唤醒 |
 | 预编辑、IME 区域 | 只有焦点 pane 有预编辑。组字时切换焦点，要先结束组字，清掉旧 pane 的预编辑 |
-| 滚动条 | 状态按 pane 存，几何和点击测试按 pane 的矩形算 |
+| 滚动条 | 只画在焦点 pane 上，几何和点击测试按它的矩形算（【已做，3.5】状态只有一份：换焦点 pane 时 `scroll_seen` 认出是另一个 pane，不算滚动） |
 | 选区、拖选 | 拖选限制在按下时的那个 pane 里，自动滚动按这个 pane 的矩形算；没有焦点的 pane 保留选区 |
 | 鼠标换算格子 | 先按布局找到鼠标下的 pane，再按它的矩形换算 |
 | 悬停链接的状态栏 | 按悬停的那个 pane 的矩形摆放 |
@@ -284,12 +291,30 @@ pub struct Divider {
   - `pane_tree` 的单元测试：分、关、焦点、放大、等分、最小尺寸、取整；
   - chrome 生成的测试；
   - 渲染的 golden 2x2 分屏图。
-- **用户手动**（窗口相关，不能自动做）：
-  1. ⌘D、⌘⇧D 各分一次，新 pane 的工作目录和原来的一样；
-  2. 失焦的 pane 变暗、光标是空心框；点击它，焦点切过去；
-  3. 拖分隔线，两边的程序（例如 `htop`）跟着改尺寸，不闪烁；
-  4. ⌘⌥方向键、⌘[ ⌘] 切换焦点；⌘⌃方向键、⌘⌃=、双击分隔线调整大小；
-  5. ⌘⇧↩ 放大和还原；放大时按 ⌘] 会退出放大；
-  6. 在一个 pane 里用中文输入法组字，切换焦点后预编辑消失，候选窗跟着焦点 pane；
-  7. ⌘W 逐个关闭 pane，有运行中进程的 pane 会先问；关掉最后一个时关 tab。
-
+- **用户手动**（窗口相关，不能自动做）。先 `cargo run -p kelp-app --release`；每一步写了预期，和预期不同就记下步骤号：
+  1. **分屏**：⌘D 往右分，⇧⌘D 往下分。Shell 菜单里 Split Left、Split Up 各点一次。新 pane 拿到焦点，工作目录和原来那个一样（`pwd`）。
+  2. **放不下**：把窗口缩到很小，再按 ⌘D，什么都不发生，也不响铃。
+  3. **变暗**：失焦的 pane 变暗，光标是空心框，焦点 pane 的光标在闪。浅色主题下也是变暗。
+  4. **点击切焦点**：在一个失焦的 pane 里开 `vim`，`:set mouse=a`，回到别的 pane，再点 vim 那个 pane。焦点切过去，vim 的光标不动（这一下没发给 vim）；再点一下，vim 的光标才挪过去。
+  5. **分隔线**：指针移到竖线上变成左右箭头，移到横线上变成上下箭头。两边各开一个 `htop`，拖分隔线，两边跟着改尺寸、不闪烁，焦点不变。双击分隔线，两边等分。
+  6. **鼠标落点**：
+     - 在右边的 pane 里拖选区，一直拖到左边的 pane 上，选区停在右边 pane 的左边缘；
+     - 指针放在没有焦点的 pane 上滚滚轮，滚的是它，焦点不变；
+     - 右边 pane 里 `printf '\e]8;;https://example.com\e\\link\e]8;;\e\\\n'`，指针悬停在 link 上，左下角显示的地址摆在右边 pane 里；
+     - 焦点 pane 有滚动历史时，滚动条贴着它的右边，点轨道翻一页、拖滑块都滚它。
+  7. **键盘切焦点、调大小**：⌘⌥方向键按方向切，⌘[ ⌘] 按顺序切、首尾相接。⌘⌃方向键每次挪一格，⌘⌃= 整个 tab 等分。
+  8. **放大**：⇧⌘↩ 放大焦点 pane，再按一次还原。放大时按 ⌘] 先退出放大。
+  9. **输入法**：在一个 pane 里用中文输入法打到一半，按 ⌘]，预编辑消失；在新的焦点 pane 里组字，候选窗跟着它。
+  10. **关闭**：
+      - 在一个 pane 里跑 `sleep 100`，按 ⌘W，问 "Close pane?"；取消后什么都没关，确认后只关它；
+      - 没在跑任务的 pane，⌘W 直接关；
+      - 关到只剩一个 pane 时，⌘W 关 tab（有任务在跑就先问 tab）；
+      - Close Tab 菜单项一次关掉整个 tab，任何一个 pane 有任务在跑都会先问。
+  11. **退出的 pane**：在一个 pane 里 `exit`，再按任意字母键，只关这个 pane，兄弟 pane 里的程序照常跑。
+  12. **tab 级的东西**：
+      - Rename Tab 以后，⌘] 切到别的 pane，tab 名字不变；
+      - 往一个 pane 粘贴多行文字，弹出确认时按 ⌘] 换焦点，再确认，文字粘进原来那个 pane；
+      - 后台 tab 里一个 pane 跑完 agent（Done），Dock 角标加一，tab 图标是 Done；切过去以后角标消失。
+  13. **设置**：设置文件里 `[window]` 写 `unfocused_split_opacity = 0.4`，保存后立刻更暗，不用等输出。改成 `unfocused_split_fill = "background"`，再切换明暗外观，变暗层跟着主题背景走。改成 `1`，不变暗，焦点 pane 四周有一圈 1 pt 的强调色边框。
+  14. **尺寸跟着走**：拖窗口边、拖侧栏宽度、⌘+ ⌘- 改字号，每个 pane 里的 `tput cols; tput lines` 都跟着变，分隔线位置按比例保持。
+  15. 【待 vt 第 6 步合进 main】在一个 pane 里往回翻看历史、选中一段文字，再拖窗口：视口停在正在看的内容上，选区跟着内容走。
