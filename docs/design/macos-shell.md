@@ -368,11 +368,17 @@ Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.
 **异步 confirm**（第 0 阶段就改，winit 前端也走同一套）：
 
 - 所有确认都改成"请求 id + 结果回调"：Rust 发 `SHOW_DIALOG{id, kind, ...}`，前端用 sheet 显示，用户选完后调 `kelp_dialog_result(win, id, button, text)`。
-- 同一个窗口同时只有一个确认框：
-  - 新请求替换旧请求，旧请求按取消回复；
-  - 如果新请求和正在显示的种类、目标都相同，忽略新请求。
-- 结果回来时重新校验前提（比如要关的 tab 还在不在），不成立就当取消。
+- 同一个窗口同时只有一个确认框（正在显示或者在排队）：
+  - 新请求替换旧请求，旧请求按取消回复；旧的已经显示时发 `DISMISS_DIALOG{id}` 收起。发出以后 Rust 自己算它已经收起（winit 前端在收起后当场回报一次取消），不等前端的完成回调：回调万一不来，队列也不会卡住。前端的完成回调要是也来了，按重复处理，id 已经过期，没有副作用；
+  - 如果新请求和当前的种类、目标都相同，忽略新请求。例外：系统发起的退出遇上 ⌘Q 弹出的退出确认时并进去，确认结果同时答复系统。
+- 系统发起的退出一来就把 app 带到前面（效果 `ACTIVATE`），不管确认框是马上显示、排在提示后面，还是并进了已有的退出确认。
+- 结果回来时重新校验前提（比如要关的 tab 还在不在），不成立就当取消。tab 关掉时，针对它的确认（关它、往里粘贴、给它改名）收起，按取消处理；切走 tab 时撤掉粘贴确认。
 - 退出确认也走这条路：`applicationShouldTerminate` 返回 `.terminateLater`，Rust 用排队效果 `REPLY_TERMINATE{ok}` 回复。
+- 只是告知的提示（配置问题、缺字体、GPU 丢失、Settings 打不开、移动 tab 失败）和确认框排同一个队：一个窗口一次只挂一个 sheet，前端收起时回报，Rust 再发下一个，不依赖 AppKit 怎么排 sheet。同一种提示还在排队时用新的内容换掉旧的；正在显示的不动。
+- 回报的约定：确认框只经 `kelp_dialog_result(win, id, …)` 回报，提示只经 `kelp_sheet_ended(win, id)` 回报；用 `kelp_sheet_ended` 回报确认框是前端的错，debug 构建断言。sheet 的 id 在整个进程里递增，多窗口时 (窗口, id) 也不会撞号。
+- 确认在问时（正在显示或者在排队）不接受新的粘贴，记一条 debug：sheet 是 key window，菜单不会拦 Paste，不拦的话有风险的粘贴会换掉正在问的确认（换掉系统的退出就等于答复不退），没风险的会直接写进 sheet 后面的程序。改名输入框里的 ⌘V 走输入框自己的 `paste:`，不受影响。
+- 日志和 Debug 里不打粘贴原文、链接全文和改名的标题：粘贴、标题只给字节数，链接只给 scheme 和长度（`sanitize::uri_for_log`）。
+- 状态机在 appcore 的 `dialog`（`Sheets`），winit 前端已经接上（第 0 阶段第 6 步）。
 - **预期的行为变化**：winit 前端里关 tab、退出、打开链接的确认从模态对话框（runModal）变成 sheet。
 
 ### 3.4 输入
@@ -706,12 +712,30 @@ scripts/macos-dev.sh [debug|release] [--run]
 - 要用户手动验证的（开窗口，自动测试不做）：
   - shell_integration 搬家：登录 shell 是 zsh，`cargo run -p kelp-app` 开一个 tab，跑 `print -r -- ${KELP_SHELL_INTEGRATION-unset} ${ZDOTDIR-unset}`：前一个不是 `unset`，后一个和 Terminal.app 里一样；`cd /tmp` 后按 ⌘T，新 tab 的 `pwd` 是 `/tmp`。
   - 再用 `scripts/package-macos.sh` 打的包重复上一步（要验的是去掉符号表之后的包，脚本现在就会 strip），然后走一遍 `docs/design/kelp-shell.md` §7 第 20 条。
+  - 第 5 步（回主线程改走 `MainQueue`）：`cargo run -p kelp-app`，依次走一遍下面各项，每项对应一类改走队列的消息：
+    - 打字、看输出（PTY 唤醒、内核事件），`exit` 后按一个键关掉 tab（子进程退出）；
+    - ⌘T、⌘W 和菜单里的命令（菜单命令），tab 上的右键菜单（右键菜单命令）；
+    - Rename tab 的 sheet（改名结果），粘贴多行文字时的确认 sheet（粘贴确认）；
+    - 改配置文件（比如字号）后自动生效（配置监视、字体提示）；
+    - Settings 里点 Open settings file（Settings 事件）；
+    - 跑 `claude` 之类的 agent，tab 上的状态图标会变（IPC、进程探测）；
+    - 有任务在跑时从 Dock 退出，先弹确认（terminate 请求）。
+  - 第 6 步（确认全部改成 sheet）：`cargo run -p kelp-app`，开两个 tab，第 1 个跑 `sleep 600`：
+    - ⌘W、点 tab 上的 ×、tab 右键 Close、Close other tabs、⌘Q、点窗口的红色关闭按钮：确认都挂在窗口上（sheet），不再是屏幕中间的独立对话框。Esc 取消，回车不确认，点 Close/Quit 才执行；
+    - 第 1 个 tab 的 ⌘W sheet 开着时按 ⌘Q：关 tab 的 sheet 收起，换成 "Quit Kelp?"；点 Cancel 后两个 tab 都在；
+    - ⌘W sheet 开着时，在第 1 个 tab 里让 `sleep` 自己结束（另开终端 `pkill -f "sleep 600"`）：tab 关掉时 sheet 跟着收起；
+    - 有任务在跑时切到别的 app，从 Dock 退出：Kelp 先来到前台，再弹 "Quit Kelp?"。【未验证】切回去之前先按过 ⌘Q、sheet 已经开着的情况：Dock 退出不再弹第二个，Kelp 来到前台，点 Quit 退出、点 Cancel 照常运行（系统的退出也被拒）；
+    - 网格里 ⌘点击一个 `ssh://` 之类要先问的链接：弹 "Open this link?" sheet，Cancel 不打开；
+    - 粘贴多行文字的 sheet 开着时，用菜单 Window 切到第 2 个 tab（或 ⌘2）：sheet 收起，没粘到任何 tab 里；
+    - 任何确认 sheet 开着时（比如 ⌘W 的），按 ⌘V、点菜单 Edit → Paste：都不起作用，sheet 不变，终端里没有粘进东西；改名 sheet 的输入框里按 ⌘V 照样粘进输入框；
+    - 配置文件里写一个不认识的键，保存三次（每次换个不同的错误）：最多先显示一个提示，收起后只再显示一个最新的，不会排出一串。【未验证】`Sheet::dismiss` 用 `endSheet:returnCode:` 收起 NSAlert 的 sheet 时完成回调照常调用（上面几条会看出来：收起后下一个 sheet 能出来）。
 - 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；第 7 步补 Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）。
 - kelp-platform 依赖 kelp-appcore（第 3 步）：菜单 spec 类型（`kelp_appcore::spec`）挪进 appcore 以后，kelp-platform 经这条依赖拿到，并照旧从自己的根导出。代价是单独编 kelp-platform 时要带上 appcore 的整棵依赖树（wgpu 等）。第 6 阶段 kelp-platform 的 AppKit 部分删掉时，这条依赖一起去掉。`tests/deps.rs` 把 kelp-platform 列为禁用包，appcore 不能反过来依赖它。
 - 日志 target：搬走的模块打日志时 target 从 `kelp_app::…` 变成 `kelp_appcore::…`（例如 `kelp_app::reload` 变成 `kelp_appcore::reload`）。`RUST_LOG=kelp_app::reload=debug` 这种指名到模块的写法要跟着改。`RUST_LOG=kelp_app=debug` 不受影响：env_filter 按字符串前缀匹配 target（env_filter 2.0.0 的 `directive.rs:17`），`kelp_appcore::…` 也以 `kelp_app` 开头。
 - alacritty 对照：pane 的端到端测试搬进了 kelp-appcore，在 alacritty 内核上跑对照要用 `cargo test -p kelp-appcore --features kelp-appcore/alacritty`（clippy 同样加一遍）。kelp-app 的 `alacritty` feature 只管 winit 前端用哪个内核。
 - 行为变化（第 4 步，orchestrator 已接受）：winit 前端自己数连击（`mouse_input::Clicks`），网格上每一下左键都计数，和 `NSEvent.clickCount` 一样；以前只数走到选区的那些，发给程序（开着鼠标上报）的点击不计。看得出差别的情况：(1) 同一格上一次发给程序的点击之后，在双击间隔内紧跟一次 Shift+点击（或程序在中间关掉了上报），后一下现在算双击、选中一个词；(2) 两次同格的点击之间夹着一次落在别的格子、发给程序的点击，以前跳过它、仍可能算连击，现在它打断连击。
 - 回主线程的队列（第 5 步）：winit 前端也走 appcore 的 `MainQueue`，事件循环的用户事件只是一个叫醒信号（`EventLoop<()>`），`user_event` 里一次取走一批。行为变化（orchestrator 已接受）：以前每条消息各是一个 winit 事件，中间可能夹着窗口事件；现在同一批消息连着处理，处理时新发来的消息留到下一批。`UserEvent` 第 7 步随 Session 换成 appcore 的 `MainMsg`。
+- 确认和提示（第 6 步）：winit 前端的确认和提示都走 appcore 的 `dialog::Sheets`，kelp-platform 的 runModal 版 `confirm` 已删。`UserEvent::DialogResult`、`SheetEnded` 第 7 步换成 `Session::dialog_result`、`sheet_ended`，Swift 外壳经 `kelp_dialog_result`、`kelp_sheet_ended` 调进来。别的平台没有原生 sheet：关 tab、退出直接放行，打开链接、粘贴、改名当取消（和以前一样），提示只写日志。
 - 版本号：`setup::term_config` 里的 `env!("CARGO_PKG_VERSION")` 搬进 appcore 以后读的是 kelp-appcore 的版本，所以 kelp-app 和 kelp-appcore 都用 `version.workspace = true`，保证一致。第 7 步拆 Session 时改成由调用方（前端）传入。
 
 **第 2 阶段要带上的 ime-fix 经验**（kelp-e2 在 winit 上修输入法时得到的）：

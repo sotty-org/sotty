@@ -13,6 +13,9 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use kelp_appcore::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
+#[cfg(target_os = "macos")]
+use kelp_appcore::dialog::{Effect, SheetSpec, Sheets};
 use kelp_appcore::main_queue::{MainQueue, MainSender, Waker};
 use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, TermEvent, ViewportScroll};
 use kelp_term::io::PtyListener;
@@ -79,21 +82,18 @@ pub enum UserEvent {
     ConfigChanged,
     /// Settings… 交给文本编辑器之后，`open` 在后台失败了，内容是给用户看的原因。
     SettingsFailed(String),
-    /// 粘贴确认 sheet 的结果。`id` 对不上当前等待的那次粘贴时作废。
-    PasteDecision {
+    /// 确认 sheet 收起了（[`Sheets::resolve`]）。被程序收起的回答是取消。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    DialogResult {
         id: u64,
-        paste: bool,
+        answer: Answer,
     },
+    /// 提示 sheet 收起了（[`Sheets::ended`]）。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    SheetEnded(u64),
     /// 右键菜单的项被选中（编号见 `context_menu`），作用在弹菜单时记下的
     /// [`ContextTarget`] 上。
     ContextCommand(kelp_platform::CommandId),
-    /// Rename tab 的 sheet 点了 Rename。空字符串表示恢复程序设的标题。
-    RenameTab {
-        tab: TabId,
-        name: String,
-        /// sheet 打开时预填的标题。sheet 开着时程序可能改了标题，比对要用打开时的。
-        prefill: String,
-    },
     /// 系统要退出（Dock 的 Quit、关机、注销），等 app 答复（kelp-shell.md §7）。
     TerminateRequested,
     /// 缺字体的说明在后台算好了（[`App::report_problems`]）。代号不是最新的就丢掉。
@@ -102,19 +102,20 @@ pub enum UserEvent {
     SettingsEvent(String),
 }
 
-/// 等用户确认的一次粘贴：确认之前切走或关掉了 tab，就作废，不会粘到别的 tab 里。
-#[derive(Debug)]
-struct PendingPaste {
-    id: u64,
-    tab: TabId,
-    text: String,
+/// 粘贴确认回来时要不要发出去：用户选了粘贴，而且它的 tab 还是活动 tab（确认之前切走或者
+/// 关掉了 tab 就作废，不会粘到别的 tab 里）。
+fn paste_applies(tab: TabId, answer: &Answer, active: Option<TabId>) -> bool {
+    *answer == Answer::Confirm && active == Some(tab)
 }
 
-impl PendingPaste {
-    /// sheet 的结果 `id`、`paste` 到来时，这次粘贴要不要发出去：编号对得上、用户选了粘贴、
-    /// 而且它的 tab 还是活动 tab。
-    fn applies(&self, id: u64, paste: bool, active: Option<TabId>) -> bool {
-        self.id == id && paste && active == Some(self.tab)
+/// 没有输入框的确认框。
+fn dialog(title: &str, body: String, confirm_label: &str) -> DialogSpec {
+    DialogSpec {
+        title: title.to_owned(),
+        body,
+        confirm_label: confirm_label.to_owned(),
+        cancel_label: "Cancel".to_owned(),
+        text: None,
     }
 }
 
@@ -236,6 +237,101 @@ struct WindowState {
     scroll_ui: UiList,
     /// GPU 设备丢了：提示过一次，之后不再画帧。
     gpu: crate::gpu_loss::GpuLoss,
+    /// 窗口上的 sheet 排队（appcore `dialog`），和正在显示的那个确认框（用来从程序这边收起）。
+    #[cfg(target_os = "macos")]
+    sheets: Sheets,
+    #[cfg(target_os = "macos")]
+    sheet: Option<(u64, kelp_platform::Sheet)>,
+}
+
+#[cfg(target_os = "macos")]
+impl WindowState {
+    fn notice(&mut self, main_tx: &MainSender<UserEvent>, spec: NoticeSpec) {
+        let effects = self.sheets.notice(spec);
+        self.sheet_effects(main_tx, effects);
+    }
+
+    /// 执行 [`Sheets`] 交出来的事。sheet 收起时的回调只经 `main_tx` 投递，不同步调回来。
+    fn sheet_effects(&mut self, main_tx: &MainSender<UserEvent>, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Show { id, sheet } => self.show_sheet(main_tx, id, sheet),
+                Effect::Dismiss(id) => {
+                    if let Some((_, sheet)) = self.sheet.take_if(|(shown, _)| *shown == id) {
+                        sheet.dismiss();
+                    }
+                    // 不等完成回调：自己回报收起（[`Effect::Dismiss`] 的约定），回调万一不来
+                    // 队列也不会卡住。回调来了就是重复的那条，id 已经过期，什么也不做。
+                    main_tx.send(UserEvent::DialogResult {
+                        id,
+                        answer: Answer::Cancel,
+                    });
+                }
+                Effect::Activate => kelp_platform::bring_to_front(),
+            }
+        }
+    }
+
+    /// 挂上一个 sheet。挂不上（view 不在窗口里）时 kelp_platform 当场调回调，结果照样经
+    /// 队列回来，[`Sheets`] 接着显示下一个。
+    fn show_sheet(&mut self, main_tx: &MainSender<UserEvent>, id: u64, sheet: SheetSpec) {
+        let ns_view = match self.window.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::AppKit(handle)) => Some(handle.ns_view),
+            _ => None,
+        };
+        let main_tx = main_tx.clone();
+        let Some(ns_view) = ns_view else {
+            main_tx.send(match sheet {
+                SheetSpec::Dialog(_) => UserEvent::DialogResult {
+                    id,
+                    answer: Answer::Cancel,
+                },
+                SheetSpec::Notice(_) => UserEvent::SheetEnded(id),
+            });
+            return;
+        };
+        match sheet {
+            SheetSpec::Dialog(d) => {
+                // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+                let shown = unsafe {
+                    match &d.text {
+                        Some(initial) => kelp_platform::text_sheet(
+                            ns_view,
+                            &d.title,
+                            &d.body,
+                            initial,
+                            &d.confirm_label,
+                            &d.cancel_label,
+                            move |text| {
+                                let answer = text.map_or(Answer::Cancel, Answer::Text);
+                                main_tx.send(UserEvent::DialogResult { id, answer });
+                            },
+                        ),
+                        None => kelp_platform::confirm_sheet(
+                            ns_view,
+                            &d.title,
+                            &d.body,
+                            &d.confirm_label,
+                            &d.cancel_label,
+                            move |yes| {
+                                let answer = if yes { Answer::Confirm } else { Answer::Cancel };
+                                main_tx.send(UserEvent::DialogResult { id, answer });
+                            },
+                        ),
+                    }
+                };
+                self.sheet = shown.map(|sheet| (id, sheet));
+            }
+            SheetSpec::Notice(n) => {
+                // SAFETY: 同上。
+                unsafe {
+                    kelp_platform::notice(ns_view, &n.title, &n.body, move || {
+                        main_tx.send(UserEvent::SheetEnded(id));
+                    })
+                };
+            }
+        }
+    }
 }
 
 pub struct App {
@@ -301,9 +397,6 @@ pub struct App {
     text_blinking: bool,
     /// 上一帧画的是哪个 tab、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
     scroll_seen: Option<(TabId, usize)>,
-    /// 在等确认的那次粘贴，和给下一次编的号。
-    pending_paste: Option<PendingPaste>,
-    next_paste_id: u64,
     /// 为 agent 定的下一次醒来（融合窗口结束、补探测）。到点后在 about_to_wait 里处理。
     agent_wake_at: Option<Instant>,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
@@ -413,8 +506,6 @@ impl App {
             blink_wake_at: None,
             text_blinking: false,
             scroll_seen: None,
-            pending_paste: None,
-            next_paste_id: 0,
             tokens: Tokens::default(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
@@ -556,6 +647,10 @@ impl App {
             status: None,
             scroll_ui,
             gpu: Default::default(),
+            #[cfg(target_os = "macos")]
+            sheets: Sheets::default(),
+            #[cfg(target_os = "macos")]
+            sheet: None,
         });
         let report = ProblemReport {
             problems: std::mem::take(&mut self.config_problems),
@@ -693,7 +788,7 @@ impl App {
     }
 
     /// Close other tabs / Close tabs to the right（below）：要关的 tab 里有任务在跑时合成
-    /// 一次确认（不逐个问），然后逐个关。`ids` 来自 TabList::others / after。
+    /// 一次确认（不逐个问），确认了再逐个关。`ids` 来自 TabList::others / after。
     fn close_tabs(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -704,13 +799,22 @@ impl App {
             .iter()
             .filter(|id| self.panes.get(id).is_some_and(Pane::is_running))
             .count();
-        if let Some((title, body)) = crate::closing::close_many_prompt(kind, busy)
-            && !confirm_modal(title, &body, "Close")
-        {
-            return;
+        match crate::closing::close_many_prompt(kind, busy) {
+            Some((title, body)) => self.ask(
+                event_loop,
+                Pending::CloseTabs { ids, kind },
+                dialog(title, body, "Close"),
+            ),
+            None => self.close_existing(event_loop, ids),
         }
+    }
+
+    /// 逐个关，已经不在的跳过（确认期间可能自己退出关掉了）。
+    fn close_existing(&mut self, event_loop: &ActiveEventLoop, ids: Vec<TabId>) {
         for id in ids {
-            self.close_tab(event_loop, id);
+            if self.tabs.iter().any(|t| t == id) {
+                self.close_tab(event_loop, id);
+            }
         }
     }
 
@@ -722,8 +826,14 @@ impl App {
         if previous == Some(id) {
             self.end_mouse_gesture(None);
         }
-        if self.pending_paste.as_ref().is_some_and(|p| p.tab == id) {
-            self.pending_paste = None;
+        // 针对这个 tab 的确认（关它、往里粘贴、给它改名）没有意义了。
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &mut self.window {
+            let (dropped, effects) = w.sheets.tab_closed(id);
+            w.sheet_effects(&self.main_tx, effects);
+            if let Some(pending) = dropped {
+                debug!("dropped {pending:?} with its tab");
+            }
         }
         self.tabs.close(id);
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
@@ -753,7 +863,11 @@ impl App {
             }
             // 拖动中切走：手势也属于原来那个 tab。等确认的粘贴同理，作废。
             self.end_mouse_gesture(previous);
-            self.pending_paste = None;
+            #[cfg(target_os = "macos")]
+            if let Some(w) = &mut self.window {
+                let (_, effects) = w.sheets.withdraw(|p| matches!(p, Pending::Paste { .. }));
+                w.sheet_effects(&self.main_tx, effects);
+            }
             let focused = self.window.as_ref().is_some_and(|w| w.focused);
             if let Some(pane) = previous.and_then(|id| self.panes.get(&id)) {
                 pane.focus(false);
@@ -977,7 +1091,11 @@ impl App {
         }
         // 比如只有深色那一边的主题文件找不到：切到深色时才会发现，这时提示一次。
         if reload::should_report(&resolved.problems, &self.theme_problems, false) {
-            show_notice(&w.window, &config_problem_detail(&resolved.problems, None));
+            self.notice(
+                NoticeKind::Config,
+                SETTINGS_NOT_APPLIED,
+                &config_problem_detail(&resolved.problems, None),
+            );
         }
         // 配置本身的问题照旧，只换掉主题那部分，下次重载才能和它比。
         let previous = std::mem::replace(&mut self.theme_problems, resolved.problems);
@@ -1041,10 +1159,8 @@ impl App {
         match action {
             Action::NewTab => self.open_tab(event_loop),
             Action::CloseTab => {
-                if let Some(id) = previous
-                    && self.confirm_close_tab(id)
-                {
-                    self.close_tab(event_loop, id);
+                if let Some(id) = previous {
+                    self.close_tab_asking(event_loop, id);
                 }
             }
             Action::SelectTab(idx) => {
@@ -1063,11 +1179,7 @@ impl App {
                 self.tabs.cycle(-1);
                 self.tab_switched(previous);
             }
-            Action::Quit => {
-                if self.confirm_quit() {
-                    event_loop.exit();
-                }
-            }
+            Action::Quit => self.quit_asking(event_loop, false),
             Action::Copy => self.copy_selection(),
             Action::Paste => {
                 // 菜单先于输入法拿到 Cmd+V。不先丢掉组字的话，粘贴的内容会插在组字前面
@@ -1075,7 +1187,7 @@ impl App {
                 if let Some(id) = previous {
                     self.cancel_composition(id);
                 }
-                self.paste();
+                self.paste(event_loop);
             }
             Action::SelectAll => {
                 if let Some(pane) = previous.and_then(|id| self.panes.get_mut(&id)) {
@@ -1114,7 +1226,7 @@ impl App {
     /// Settings…（⌘,）：打开设置窗口（kelp-settings-ui，SwiftUI）。Import 页的状态和逻辑在
     /// [`crate::settings::ImportPage`]，由窗口的回调持有，每次打开都重新探测。只有 "Open settings file"
     /// 经 [`UserEvent::SettingsEvent`] 回到 [`Self::settings_event`]。不是 macOS 时直接打开配置文件。
-    fn open_settings_window(&self) {
+    fn open_settings_window(&mut self) {
         let main_tx = self.main_tx.clone();
         let config_dir =
             config::default_path().and_then(|p| p.parent().map(std::path::Path::to_owned));
@@ -1139,7 +1251,7 @@ impl App {
     }
 
     /// 设置窗口发回的事件。
-    fn settings_event(&self, json: &str) {
+    fn settings_event(&mut self, json: &str) {
         let event: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
         match event["action"].as_str() {
             Some("open_settings_file") => self.open_settings(),
@@ -1153,7 +1265,7 @@ impl App {
     /// "Open settings file"：用文本编辑器打开配置文件。文件不存在时先写一份全部注释掉的模板，之后的修改
     /// 由热重载接手。打不开时弹提示，不只写日志：`open` 在后台失败时经
     /// [`UserEvent::SettingsFailed`] 回到主线程再弹。
-    fn open_settings(&self) {
+    fn open_settings(&mut self) {
         let Some(path) = config::default_path() else {
             warn!("no config path: neither XDG_CONFIG_HOME nor HOME is set");
             self.settings_failed("Neither XDG_CONFIG_HOME nor HOME is set.");
@@ -1204,16 +1316,20 @@ impl App {
         }
     }
 
-    fn move_tabs_failed(&self, detail: &str) {
-        if let Some(w) = &self.window {
-            show_alert(&w.window, "Could not move the tabs", detail);
-        }
+    fn move_tabs_failed(&mut self, detail: &str) {
+        self.notice(
+            NoticeKind::TabPositionFailed,
+            "Could not move the tabs",
+            detail,
+        );
     }
 
-    fn settings_failed(&self, detail: &str) {
-        if let Some(w) = &self.window {
-            show_alert(&w.window, "Could not open the settings file", detail);
-        }
+    fn settings_failed(&mut self, detail: &str) {
+        self.notice(
+            NoticeKind::SettingsFailed,
+            "Could not open the settings file",
+            detail,
+        );
     }
 
     /// 按当前配置（重新）开始监视配置文件和主题文件。要盯的路径没变时什么也不做。
@@ -1329,10 +1445,8 @@ impl App {
         let detail = self
             .notices
             .finish(generation, report, &self.theme_problems);
-        if let Some(detail) = detail
-            && let Some(w) = &self.window
-        {
-            show_notice(&w.window, &detail);
+        if let Some(detail) = detail {
+            self.notice(NoticeKind::Config, SETTINGS_NOT_APPLIED, &detail);
         }
     }
 
@@ -1524,9 +1638,13 @@ impl App {
 
     /// 粘贴。程序没开 bracketed paste、内容又可能被当成命令执行时（见
     /// `kelp_core::paste_risk`），先挂一个确认 sheet，用户选了 Paste 才发出去。
-    fn paste(&mut self) {
-        // 已经有一次在等确认：sheet 挡着窗口，不再叠一个。
-        if self.pending_paste.is_some() {
+    fn paste(&mut self, event_loop: &ActiveEventLoop) {
+        // 确认 sheet 挂着时菜单的 Paste 照样会来（sheet 是 key window，菜单不拦）：不接受，
+        // 免得有风险的粘贴换掉正在问的确认（换掉系统的退出就等于答复不退），或者没风险的
+        // 直接写进 sheet 后面的程序。改名输入框里的 ⌘V 走 text_editing_action，不经过这里。
+        #[cfg(target_os = "macos")]
+        if self.window.as_ref().is_some_and(|w| w.sheets.asking()) {
+            debug!("a confirm is open, ignoring paste");
             return;
         }
         let text = match self.clipboard().map(|c| c.get_text()) {
@@ -1546,7 +1664,15 @@ impl App {
         let bracketed = pane.core().lock().modes().bracketed_paste;
         match kelp_core::paste_risk(&text, bracketed) {
             None => self.send_paste(tab, &text),
-            Some(risk) => self.ask_paste(tab, text, risk),
+            Some(risk) => {
+                let (title, body) = paste_prompt(risk);
+                // 同一个 tab 已经在问了：sheet 挡着窗口，不再叠一个（dialog 忽略相同的请求）。
+                self.ask(
+                    event_loop,
+                    Pending::Paste { tab, text },
+                    dialog(title, body.to_owned(), "Paste"),
+                );
+            }
         }
     }
 
@@ -1558,46 +1684,6 @@ impl App {
             pane.paste(text);
             self.blink.activity(Instant::now());
             self.redraw();
-        }
-    }
-
-    fn ask_paste(&mut self, tab: TabId, text: String, risk: kelp_core::PasteRisk) {
-        self.next_paste_id += 1;
-        let id = self.next_paste_id;
-        self.pending_paste = Some(PendingPaste { id, tab, text });
-        let (title, body) = paste_prompt(risk);
-        let main_tx = self.main_tx.clone();
-        let on_done = move |paste: bool| {
-            main_tx.send(UserEvent::PasteDecision { id, paste });
-        };
-        #[cfg(target_os = "macos")]
-        if let Some(w) = &self.window
-            && let Ok(handle) = w.window.window_handle()
-            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-        {
-            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-            unsafe {
-                kelp_platform::confirm_sheet(
-                    handle.ns_view,
-                    title,
-                    body,
-                    "Paste",
-                    "Cancel",
-                    on_done,
-                )
-            };
-            return;
-        }
-        // 没有原生 sheet（还没有窗口、或者别的平台）：当作取消，宁可不粘。
-        on_done(false);
-    }
-
-    fn paste_decided(&mut self, id: u64, paste: bool) {
-        let Some(pending) = self.pending_paste.take_if(|p| p.id == id) else {
-            return;
-        };
-        if pending.applies(id, paste, self.tabs.active()) {
-            self.send_paste(pending.tab, &pending.text);
         }
     }
 
@@ -1761,7 +1847,7 @@ impl App {
             crate::gpu_loss::Gate::Draw => self.paint(),
             crate::gpu_loss::Gate::Skip { newly_lost } => {
                 if let Some(reason) = newly_lost {
-                    Self::announce_gpu_loss(w, &reason);
+                    Self::announce_gpu_loss(w, &self.main_tx, &reason);
                 }
             }
         }
@@ -1851,7 +1937,7 @@ impl App {
         }
         // 画帧失败时兜底查一次设备丢失（万一哪个后端的 lost 回调没来）。
         if !matches!(outcome, FrameOutcome::Presented(_)) {
-            Self::check_gpu_of(w);
+            Self::check_gpu_of(w, &self.main_tx);
         }
         match outcome {
             FrameOutcome::Presented(_) => w.retry.succeeded(),
@@ -2025,7 +2111,11 @@ impl App {
         }
         self.nerd_font_noted = true;
         warn!("config: {NERD_FONT_MISSING}");
-        show_notice(&w.window, NERD_FONT_MISSING);
+        self.notice(
+            NoticeKind::NerdFontMissing,
+            SETTINGS_NOT_APPLIED,
+            NERD_FONT_MISSING,
+        );
     }
 
     /// 按现在的指针位置、tab 布局和各 tab 的 bypass 标记设置原生 tooltip。每轮事件之后都调
@@ -2290,7 +2380,7 @@ impl App {
                     self.tab_switched(previous);
                     if double {
                         if let Some(id) = id {
-                            self.ask_rename(id);
+                            self.ask_rename(event_loop, id);
                         }
                         return;
                     }
@@ -2322,7 +2412,7 @@ impl App {
         let link = self.pointer.and_then(|pos| self.link_under(pos));
         self.set_hover(link.clone());
         if let Some(link) = link {
-            open_link(&link.uri);
+            self.open_link(event_loop, &link.uri);
         }
     }
 
@@ -2604,10 +2694,8 @@ impl App {
             Some(Hit::Close(i)) => self.tabs.get(i),
             _ => None,
         };
-        if let Some(id) = close_on_release(self.pressed_close.take(), released)
-            && self.confirm_close_tab(id)
-        {
-            self.close_tab(event_loop, id);
+        if let Some(id) = close_on_release(self.pressed_close.take(), released) {
+            self.close_tab_asking(event_loop, id);
         }
     }
 
@@ -2761,12 +2849,8 @@ impl App {
                     Some(TabMenuAction::OpenAfter(tab)) => {
                         self.open_tab_in(event_loop, Some(tab), None)
                     }
-                    Some(TabMenuAction::Rename(tab)) => self.ask_rename(tab),
-                    Some(TabMenuAction::Close(tab)) => {
-                        if self.confirm_close_tab(tab) {
-                            self.close_tab(event_loop, tab);
-                        }
-                    }
+                    Some(TabMenuAction::Rename(tab)) => self.ask_rename(event_loop, tab),
+                    Some(TabMenuAction::Close(tab)) => self.close_tab_asking(event_loop, tab),
                     Some(TabMenuAction::CloseOthers(tab)) => {
                         let ids = self.tabs.others(tab);
                         self.close_tabs(event_loop, ids, crate::closing::CloseMany::Others);
@@ -2791,7 +2875,7 @@ impl App {
                     (Item::Copy, _) => self.perform(event_loop, Action::Copy),
                     (Item::Paste, _) => self.perform(event_loop, Action::Paste),
                     (Item::SelectAll, _) => self.perform(event_loop, Action::SelectAll),
-                    (Item::OpenLink, Some(uri)) => open_link(&uri),
+                    (Item::OpenLink, Some(uri)) => self.open_link(event_loop, &uri),
                     (Item::CopyLink, Some(uri)) => {
                         if let Some(clipboard) = self.clipboard()
                             && let Err(err) = clipboard.set_text(uri.to_string())
@@ -2806,38 +2890,21 @@ impl App {
     }
 
     /// Rename tab…：挂一个带输入框的 sheet，预填现在显示的标题。点了 Rename 由
-    /// [`UserEvent::RenameTab`] 回来改名。
-    fn ask_rename(&self, tab: TabId) {
+    /// [`App::answered`] 改名。
+    fn ask_rename(&mut self, event_loop: &ActiveEventLoop, tab: TabId) {
         let Some(pane) = self.panes.get(&tab) else {
             return;
         };
-        #[cfg(target_os = "macos")]
-        if let Some(w) = &self.window
-            && let Ok(handle) = w.window.window_handle()
-            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-        {
-            let main_tx = self.main_tx.clone();
-            let prefill = pane.title.clone();
-            let shown = prefill.clone();
-            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-            unsafe {
-                kelp_platform::text_sheet(
-                    handle.ns_view,
-                    "Rename tab",
-                    "Leave it empty to use the title the program sets.",
-                    &shown,
-                    "Rename",
-                    "Cancel",
-                    move |name| {
-                        if let Some(name) = name {
-                            main_tx.send(UserEvent::RenameTab { tab, name, prefill });
-                        }
-                    },
-                )
-            };
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = pane;
+        let prefill = pane.title.clone();
+        let spec = DialogSpec {
+            text: Some(prefill.clone()),
+            ..dialog(
+                "Rename tab",
+                "Leave it empty to use the title the program sets.".to_owned(),
+                "Rename",
+            )
+        };
+        self.ask(event_loop, Pending::Rename { tab, prefill }, spec);
     }
 
     fn renamed(&mut self, tab: TabId, name: &str, prefill: &str) {
@@ -2850,23 +2917,127 @@ impl App {
         self.rename_tab(tab, Some(name));
     }
 
-    /// 关 tab 之前：里面还有任务在跑（前台不是 shell）就先问，用户选了 Close 才关。
-    /// shell 空闲、子进程已经退出时直接关。
-    fn confirm_close_tab(&self, id: TabId) -> bool {
-        let Some(name) = self.panes.get(&id).and_then(Pane::running_process) else {
-            return true;
-        };
-        let (title, body) = crate::closing::close_tab_prompt(&name);
-        confirm_modal(title, &body, "Close")
+    /// 打开链接：要先问的（[`LinkAction::Confirm`]）问过再开。
+    fn open_link(&mut self, event_loop: &ActiveEventLoop, uri: &str) {
+        if let LinkAction::Confirm { scheme } = link_action(uri) {
+            let spec = dialog("Open this link?", confirm_detail(uri, &scheme), "Open");
+            self.ask(event_loop, Pending::OpenLink(uri.to_owned()), spec);
+        } else {
+            launch_link(uri);
+        }
     }
 
-    /// 退出（Cmd+Q、关窗口）之前：有 tab 里还有任务在跑就先问。
-    fn confirm_quit(&self) -> bool {
-        let busy = self.panes.values().filter(|p| p.is_running()).count();
-        let Some((title, body)) = crate::closing::quit_prompt(busy) else {
-            return true;
+    /// 关 tab：里面还有任务在跑（前台不是 shell）就先问，用户选了 Close 才关。
+    /// shell 空闲、子进程已经退出时直接关。
+    fn close_tab_asking(&mut self, event_loop: &ActiveEventLoop, id: TabId) {
+        let Some(name) = self.panes.get(&id).and_then(Pane::running_process) else {
+            self.close_tab(event_loop, id);
+            return;
         };
-        confirm_modal(title, &body, "Quit")
+        let (title, body) = crate::closing::close_tab_prompt(&name);
+        self.ask(
+            event_loop,
+            Pending::CloseTab(id),
+            dialog(title, body, "Close"),
+        );
+    }
+
+    /// 退出（⌘Q、关窗口；`reply_terminate` 时是 Dock 的 Quit、注销、关机）：有 tab 里还有
+    /// 任务在跑就先问。系统发起的要答复系统；那时 app 可能在后台，[`Sheets`] 会先把它带到前面。
+    fn quit_asking(&mut self, event_loop: &ActiveEventLoop, reply_terminate: bool) {
+        let busy = self.panes.values().filter(|p| p.is_running()).count();
+        match crate::closing::quit_prompt(busy) {
+            Some((title, body)) => self.ask(
+                event_loop,
+                Pending::Quit { reply_terminate },
+                dialog(title, body, "Quit"),
+            ),
+            None => self.answered(
+                event_loop,
+                Pending::Quit { reply_terminate },
+                Answer::Confirm,
+            ),
+        }
+    }
+
+    /// 请求一个确认（appcore `dialog`）。窗口上一次只挂一个 sheet，排队和替换由 [`Sheets`]
+    /// 管；结果经 [`UserEvent::DialogResult`] 回到 [`App::answered`]。没有窗口、或者没有原生
+    /// sheet（别的平台）时当场按 [`Pending::answer_without_ui`] 回答。
+    fn ask(&mut self, event_loop: &ActiveEventLoop, pending: Pending, spec: DialogSpec) {
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &mut self.window {
+            let requested = w.sheets.confirm(pending, spec);
+            w.sheet_effects(&self.main_tx, requested.effects);
+            // 被换下的旧确认按取消处理（系统发起的退出要答复不退）。
+            if let Some(old) = requested.replaced {
+                self.answered(event_loop, old, Answer::Cancel);
+            }
+            return;
+        }
+        let _ = spec;
+        let answer = pending.answer_without_ui();
+        // 不静默：比如启动早期还没有窗口时的粘贴会被当作取消。Debug 不含粘贴原文。
+        debug!("no sheet to ask with, answering {pending:?} with {answer:?}");
+        self.answered(event_loop, pending, answer);
+    }
+
+    /// 确认有了回答。确认期间情况可能变了，执行之前重新校验前提：tab 还在不在、还是不是
+    /// 活动 tab。
+    fn answered(&mut self, event_loop: &ActiveEventLoop, pending: Pending, answer: Answer) {
+        let yes = answer == Answer::Confirm;
+        match pending {
+            Pending::CloseTab(id) => {
+                if yes {
+                    self.close_existing(event_loop, vec![id]);
+                }
+            }
+            Pending::CloseTabs { ids, .. } => {
+                if yes {
+                    self.close_existing(event_loop, ids);
+                }
+            }
+            Pending::Quit { reply_terminate } => {
+                if reply_terminate {
+                    // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
+                    // 然后直接结束进程，run_app 不会返回。
+                    #[cfg(target_os = "macos")]
+                    kelp_platform::reply_to_terminate(yes);
+                } else if yes {
+                    event_loop.exit();
+                }
+            }
+            Pending::OpenLink(uri) => {
+                if yes {
+                    launch_link(&uri);
+                }
+            }
+            Pending::Paste { tab, text } => {
+                if paste_applies(tab, &answer, self.tabs.active()) {
+                    self.send_paste(tab, &text);
+                }
+            }
+            Pending::Rename { tab, prefill } => {
+                if let Answer::Text(name) = answer {
+                    self.renamed(tab, &name, &prefill);
+                }
+            }
+        }
+    }
+
+    /// 告诉用户一件事（不用回答）。同一种还在排队时换成新的内容。别的平台还没有原生 sheet，
+    /// 只记日志。
+    fn notice(&mut self, kind: NoticeKind, title: &str, body: &str) {
+        let spec = NoticeSpec {
+            kind,
+            title: title.to_owned(),
+            body: body.to_owned(),
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &mut self.window {
+            w.notice(&self.main_tx, spec);
+        }
+        #[cfg(not(target_os = "macos"))]
+        info!("{}: {}", spec.title, spec.body);
     }
 
     /// 失败帧的定时重试到点了就清掉它并请求一帧。
@@ -2892,32 +3063,30 @@ impl App {
     /// 之后不再画帧。终端照常运行。
     fn check_gpu(&mut self) {
         if let Some(w) = &mut self.window {
-            Self::check_gpu_of(w);
+            Self::check_gpu_of(w, &self.main_tx);
         }
     }
 
-    fn check_gpu_of(w: &mut WindowState) {
+    fn check_gpu_of(w: &mut WindowState, main_tx: &MainSender<UserEvent>) {
         if let Some(reason) = w.gpu.observe(w.renderer.gpu_device_lost()) {
-            Self::announce_gpu_loss(w, &reason);
+            Self::announce_gpu_loss(w, main_tx, &reason);
         }
     }
 
     /// 第一次发现设备丢失：记日志（原因只写日志），在窗口上挂一个不阻塞的提示。
-    fn announce_gpu_loss(w: &WindowState, reason: &str) {
+    fn announce_gpu_loss(w: &mut WindowState, main_tx: &MainSender<UserEvent>, reason: &str) {
         error!("GPU device lost, rendering stopped: {reason}");
         #[cfg(target_os = "macos")]
-        if let Ok(handle) = w.window.window_handle()
-            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-        {
-            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-            unsafe {
-                kelp_platform::notice(
-                    handle.ns_view,
-                    crate::gpu_loss::TITLE,
-                    crate::gpu_loss::BODY,
-                )
-            };
-        }
+        w.notice(
+            main_tx,
+            NoticeSpec {
+                kind: NoticeKind::GpuLost,
+                title: crate::gpu_loss::TITLE.to_owned(),
+                body: crate::gpu_loss::BODY.to_owned(),
+            },
+        );
+        #[cfg(not(target_os = "macos"))]
+        let _ = (w, main_tx);
     }
 
     /// 后台线程和原生回调经 [`MainSender`] 发来的一条消息。
@@ -2984,9 +3153,26 @@ impl App {
                     self.agent_changed(tab);
                 }
             }
-            UserEvent::PasteDecision { id, paste } => self.paste_decided(id, paste),
+            #[cfg(target_os = "macos")]
+            UserEvent::DialogResult { id, answer } => {
+                let Some(w) = &mut self.window else { return };
+                w.sheet.take_if(|(shown, _)| *shown == id);
+                let (answered, effects) = w.sheets.resolve(id, answer);
+                w.sheet_effects(&self.main_tx, effects);
+                if let Some((pending, answer)) = answered {
+                    self.answered(event_loop, pending, answer);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            UserEvent::SheetEnded(id) => {
+                if let Some(w) = &mut self.window {
+                    let effects = w.sheets.ended(id);
+                    w.sheet_effects(&self.main_tx, effects);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            UserEvent::DialogResult { .. } | UserEvent::SheetEnded(_) => {}
             UserEvent::ContextCommand(id) => self.context_command(event_loop, id),
-            UserEvent::RenameTab { tab, name, prefill } => self.renamed(tab, &name, &prefill),
             UserEvent::SessionList(reply, reveal) => {
                 let _ = reply.send(self.session_list(reveal));
             }
@@ -2996,12 +3182,7 @@ impl App {
                 self.finish_problems(generation, report);
             }
             UserEvent::SettingsEvent(json) => self.settings_event(&json),
-            UserEvent::TerminateRequested => {
-                // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
-                // 然后直接结束进程，run_app 不会返回。
-                #[cfg(target_os = "macos")]
-                kelp_platform::reply_to_terminate(self.confirm_quit());
-            }
+            UserEvent::TerminateRequested => self.quit_asking(event_loop, true),
         }
     }
 }
@@ -3162,11 +3343,7 @@ impl ApplicationHandler<()> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             // v1 只有一个窗口：关窗口就是退出。
-            WindowEvent::CloseRequested => {
-                if self.confirm_quit() {
-                    event_loop.exit();
-                }
-            }
+            WindowEvent::CloseRequested => self.quit_asking(event_loop, false),
             WindowEvent::Focused(focused) => {
                 // 失焦时常亮；回到焦点重新开始闪，先亮。
                 self.blink.set_focused(focused, Instant::now());
@@ -3631,23 +3808,7 @@ fn config_problem_detail(problems: &[String], closing: Option<&str>) -> String {
 const STARTUP_CLOSING: &str = "Kelp started with defaults where a setting could not be used.";
 const KEPT_PREVIOUS: &str = "Kelp kept the previous settings.";
 
-/// 在窗口上挂一个不阻塞的原生提示，说明哪些配置没能用上。
-fn show_notice(window: &Window, detail: &str) {
-    show_alert(window, "Some settings could not be applied", detail);
-}
-
-/// 在窗口上挂一个不阻塞的原生提示。
-fn show_alert(window: &Window, title: &str, detail: &str) {
-    #[cfg(target_os = "macos")]
-    if let Ok(handle) = window.window_handle()
-        && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-    {
-        // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-        unsafe { kelp_platform::notice(handle.ns_view, title, detail) };
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (window, title, detail);
-}
+const SETTINGS_NOT_APPLIED: &str = "Some settings could not be applied";
 
 fn open_in_text_editor(
     path: &std::path::Path,
@@ -3819,20 +3980,6 @@ fn new_tab_cwd(
     home: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
     source.or_else(|| home.filter(|p| p.is_dir()))
-}
-
-/// 模态确认框（kelp_platform::confirm）：Cancel 由 Esc 触发，回车不会确认。别的平台还没有
-/// 原生确认框，直接放行，和以前的行为一样。
-fn confirm_modal(title: &str, body: &str, confirm_label: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        kelp_platform::confirm(title, body, confirm_label, "Cancel")
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (title, body, confirm_label);
-        true
-    }
 }
 
 /// 右键菜单是在哪里弹的（菜单项要作用在它上面，不一定是活动 tab）。
@@ -4390,7 +4537,8 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn open_link(uri: &str) {
+/// 要先问的（[`LinkAction::Confirm`]）问过以后再打开，其余的当场处理。
+fn launch_link(uri: &str) {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
@@ -4404,34 +4552,27 @@ fn open_link(uri: &str) {
             .arg(path)
             .spawn(),
         LinkAction::Reveal(_) => {
-            warn!("revealing file links is only supported on macOS: {uri}");
+            warn!(
+                "revealing file links is only supported on macOS: {}",
+                crate::sanitize::uri_for_log(uri)
+            );
             return;
         }
-        LinkAction::Confirm { scheme } => {
-            #[cfg(target_os = "macos")]
-            let confirmed = kelp_platform::confirm(
-                "Open this link?",
-                &confirm_detail(uri, &scheme),
-                "Open",
-                "Cancel",
-            );
-            #[cfg(not(target_os = "macos"))]
-            let confirmed = {
-                let _ = scheme;
-                false
-            };
-            if !confirmed {
-                return;
-            }
-            std::process::Command::new(opener).arg(uri).spawn()
-        }
+        // 调用方已经问过了（[`App::open_link`]）。
+        LinkAction::Confirm { .. } => std::process::Command::new(opener).arg(uri).spawn(),
         LinkAction::Refuse => {
-            warn!("refused to open link: {uri}");
+            warn!(
+                "refused to open link: {}",
+                crate::sanitize::uri_for_log(uri)
+            );
             return;
         }
     };
     if let Err(err) = result {
-        warn!("failed to open {uri}: {err}");
+        warn!(
+            "failed to open {}: {err}",
+            crate::sanitize::uri_for_log(uri)
+        );
     }
 }
 
@@ -4985,21 +5126,18 @@ mod tests {
         );
     }
 
-    /// 确认期间切走或关掉了 tab、或者是上一次 sheet 迟到的结果：都不粘。
+    /// 确认期间切走或关掉了 tab：都不粘。上一次 sheet 迟到的结果由 dialog 按 id 丢掉。
     #[test]
     fn a_confirmed_paste_only_goes_to_the_tab_it_was_for() {
         let mut tabs = TabList::default();
         let (a, b) = (tabs.open(), tabs.open());
-        let pending = PendingPaste {
-            id: 7,
-            tab: a,
-            text: "ls\nrm x".into(),
-        };
-        assert!(pending.applies(7, true, Some(a)));
-        assert!(!pending.applies(7, false, Some(a)), "cancelled");
-        assert!(!pending.applies(7, true, Some(b)), "switched away");
-        assert!(!pending.applies(7, true, None), "closed");
-        assert!(!pending.applies(6, true, Some(a)), "stale sheet");
+        assert!(paste_applies(a, &Answer::Confirm, Some(a)));
+        assert!(!paste_applies(a, &Answer::Cancel, Some(a)), "cancelled");
+        assert!(
+            !paste_applies(a, &Answer::Confirm, Some(b)),
+            "switched away"
+        );
+        assert!(!paste_applies(a, &Answer::Confirm, None), "closed");
     }
 
     /// 复查要求：窗口被遮挡、GPU 丢了时光标闪烁不定时唤醒。

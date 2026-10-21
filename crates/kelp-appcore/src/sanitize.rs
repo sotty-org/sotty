@@ -202,9 +202,34 @@ fn punycode(input: &str) -> Option<String> {
     Some(out)
 }
 
+/// 写日志或 Debug 时代替链接全文：链接里可能带 token、用户名或者私密的路径，只留 scheme 和
+/// 长度。认不出 scheme 时 scheme 留空。
+pub fn uri_for_log(uri: &str) -> String {
+    let scheme = uri
+        .split_once(':')
+        .map(|(scheme, _)| scheme)
+        .filter(|s| {
+            s.starts_with(|c: char| c.is_ascii_alphabetic())
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+        })
+        .unwrap_or("");
+    format!("{scheme}: <{} bytes>", uri.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_in_logs_keep_only_the_scheme_and_length() {
+        assert_eq!(
+            uri_for_log("https://user:secret@example.com/x"),
+            "https: <33 bytes>"
+        );
+        assert_eq!(uri_for_log("/Users/me/private.txt"), ": <21 bytes>");
+        assert_eq!(uri_for_log("\u{1b}]8;;x:y"), ": <8 bytes>");
+    }
 
     #[test]
     fn invisible_characters_are_removed() {

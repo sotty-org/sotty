@@ -15,6 +15,7 @@ pub mod closing;
 pub mod commands;
 pub mod config;
 pub mod context_menu;
+pub mod dialog;
 #[cfg(test)]
 pub mod fake_core;
 pub mod frame;
