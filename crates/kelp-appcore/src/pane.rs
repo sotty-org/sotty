@@ -254,7 +254,7 @@ impl Pane {
     }
 
     /// 滚轮或触控板滚了 `lines` 行（正数往回看历史）：按模式发给程序、转成方向键，或者滚视口
-    /// （见 [`mouse::wheel_target`]）。`point`、`pixel` 是指针所在的格子和相对网格的物理像素，
+    /// （见 [`crate::mouse::wheel_target`]）。`point`、`pixel` 是指针所在的格子和相对网格的物理像素，
     /// 发给程序时用。返回视口有没有动，动了要重画；视口已经到顶或到底时不动（惯性滚动的尾巴）。
     pub fn wheel(
         &self,

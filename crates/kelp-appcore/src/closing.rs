@@ -38,7 +38,7 @@ pub fn is_busy(
 }
 
 /// 前台进程组里给人看的名字：认得出的 agent 用它的名字（Claude 的可执行文件名是版本号），
-/// 否则用组长进程的 argv[0]，再不行用可执行文件名。
+/// 否则用组长进程的 `argv[0]`，再不行用可执行文件名。
 pub fn process_name(procs: &[ProcInfo], pgid: i32) -> Option<String> {
     let leader = procs
         .iter()

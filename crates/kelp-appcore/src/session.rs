@@ -1,6 +1,6 @@
 //! 应用逻辑：tab 和 pane、命令、配置、渲染调度（`docs/design/macos-shell.md` §3）。和窗口系统
 //! 无关：前端（winit 的在 kelp-app 的 `app.rs`，以后 Swift 外壳经 kelp-ffi）把输入和窗口的情况
-//! 推进来，Session 把要窗口做的事排成效果（[`Effect`]），由前端在调用返回后派发。
+//! 推进来，Session 把要窗口做的事排成效果（[`crate::host::Effect`]），由前端在调用返回后派发。
 //!
 //! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 [`MainQueue`] 把唤醒和内核事件送回来。
 
@@ -225,7 +225,7 @@ struct WindowState {
     #[cfg(target_os = "macos")]
     sheets: Sheets,
     /// 要画一帧（[`Session::redraw`]）。不排进效果队列：一轮里可能请求很多次，前端派发完
-    /// 取一次（[`Session::take_frame_wanted`]）。
+    /// 取一次（[`Session::take_frames_wanted`]）。
     frame_wanted: Cell<bool>,
 }
 
@@ -2407,7 +2407,7 @@ impl Session {
         self.pop_up_context_menu(ContextTarget::Grid { tab, link }, &items, facts, pos)
     }
 
-    /// 在指针处弹右键菜单（前端派发 [`Effect::PopupMenu`] 时推到这一轮事件处理之后再弹，
+    /// 在指针处弹右键菜单（前端派发 [`WindowEffect::PopupMenu`] 时推到这一轮事件处理之后再弹，
     /// 不在这里转嵌套的 run loop、也不持有内核锁）。返回 false 表示这个平台还没有右键菜单，
     /// 这次按下照常处理。
     fn pop_up_context_menu(
@@ -2647,7 +2647,7 @@ impl Session {
     }
 
     /// 按需渲染：只有窗口可见时才请求重画（§1.3）。前端派发完效果取一次
-    /// （[`Session::take_frame_wanted`]）。
+    /// （[`Session::take_frames_wanted`]）。
     fn redraw(&self) {
         if let Some(w) = &self.window
             && !w.occluded
@@ -2768,7 +2768,7 @@ impl Session {
 
 /// 前端调进来的入口（`docs/design/macos-shell.md` §3.4）。窗口相关的都带 [`WindowId`]：不是
 /// 这个窗口的调用记一条 debug 后忽略。调用返回后前端派发效果（[`Session::effects`]），
-/// 要画一帧时（[`Session::take_frame_wanted`]）请求重画。
+/// 对要画一帧的窗口（[`Session::take_frames_wanted`]）请求重画。
 impl Session {
     /// 回主线程的队列的投递端：前端的原生回调（sheet 收起、菜单、终止请求）经它回来。
     pub fn main_tx(&self) -> MainSender<MainMsg> {
@@ -2780,12 +2780,16 @@ impl Session {
         &mut self.effects
     }
 
-    /// 这个窗口要不要画一帧（取走）：一轮里请求多少次都合成一次。Swift 外壳由 kelp-ffi 在
-    /// 派发完效果后合成一个 `REQUEST_FRAME`（§3.5）。
-    pub fn take_frame_wanted(&self, win: WindowId) -> bool {
-        self.window
-            .as_ref()
-            .is_some_and(|w| w.id == win && w.frame_wanted.take())
+    /// 要画一帧的窗口（取走），追加到 `out`：一轮里请求多少次都合成一次。一次调用可能弄脏
+    /// 别的窗口（重载配置、换主题），所以前端每次派发完都取一次，对列出的每个窗口请求重画；
+    /// Swift 外壳由 kelp-ffi 给每个合成一个 `REQUEST_FRAME`（§3.6）。
+    pub fn take_frames_wanted(&self, out: &mut Vec<WindowId>) {
+        out.extend(
+            self.window
+                .iter()
+                .filter(|w| w.frame_wanted.take())
+                .map(|w| w.id),
+        );
     }
 
     /// 窗口视图的 Services 和无障碍读的文字。前端把它交给自己的视图（view-ext）。
@@ -5157,7 +5161,8 @@ mod tests {
         }
     }
 
-    const WIN: WindowId = WindowId(1);
+    /// 不用前端会分配的 1：Session 里有人写死窗口号的话，测试能抓到。
+    const WIN: WindowId = WindowId(7);
 
     /// 剪贴板里原来是 "old"。
     fn clipboard() -> Rc<std::cell::RefCell<FakeClipboard>> {
@@ -5215,8 +5220,9 @@ mod tests {
     }
 
     /// 窗口是一个不挂在任何窗口上的 CAMetalLayer：不开窗口、不抢焦点（kelp-render
-    /// `tests/surface_layer.rs` 的做法）。字段按声明顺序 drop：Session 先放掉指着 layer 的
-    /// 渲染器，layer 后放。
+    /// `tests/surface_layer.rs` 的做法）。wgpu-hal 建 surface 时自己 retain 了 layer
+    /// （wgpu-hal 30.0.1 `metal/surface.rs:46-48`），字段按声明顺序 drop（Session 先放掉
+    /// 渲染器、layer 后放）只是多一层保险。
     #[cfg(target_os = "macos")]
     struct Offscreen {
         app: Session,
@@ -5296,13 +5302,17 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn frame_requests_belong_to_their_window() {
+    fn frame_requests_name_their_window() {
         let clip = clipboard();
         let h = offscreen(session(&clip, Arc::new(NoWake)));
         h.app.redraw();
-        assert!(!h.app.take_frame_wanted(WindowId(2)), "not that window");
-        assert!(h.app.take_frame_wanted(WIN));
-        assert!(!h.app.take_frame_wanted(WIN), "taken once");
+        h.app.redraw();
+        let mut wanted = Vec::new();
+        h.app.take_frames_wanted(&mut wanted);
+        assert_eq!(wanted, [WIN], "requested twice, drawn once");
+        wanted.clear();
+        h.app.take_frames_wanted(&mut wanted);
+        assert_eq!(wanted, [], "taken once");
     }
 
     /// 没有标题的 tab 有了输出：按 shell 的工作目录算出后备标题，经效果设成窗口标题。

@@ -25,7 +25,7 @@ pub enum CursorShape {
 /// 交给前端的一件事。前端按顺序做，做完不回报（要回报的经各自的入口回来，比如 sheet）。
 /// 分两种：整个 app 的事，和某个窗口上的事（带 [`WindowId`]，前端找不到这个窗口时丢掉、记
 /// debug）。要画帧不是效果：Session 记在窗口上，前端每次派发完用
-/// [`crate::session::Session::take_frame_wanted`] 取，一轮里请求多少次都只画一次。
+/// [`crate::session::Session::take_frames_wanted`] 取，一轮里请求多少次都只画一次。
 #[derive(Debug)]
 pub enum Effect {
     App(AppEffect),
@@ -212,7 +212,7 @@ mod tests {
         applied: Vec<String>,
     }
 
-    const WIN: WindowId = WindowId(1);
+    const WIN: WindowId = WindowId(7);
 
     fn set_title(title: &str) -> Effect {
         Effect::Window(WIN, WindowEffect::SetTitle(title.into()))
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn debug_output_hides_titles() {
         let shown = format!("{:?}", set_title("ssh secret-host"));
-        assert_eq!(shown, "Window(WindowId(1), SetTitle(15 bytes))");
+        assert_eq!(shown, "Window(WindowId(7), SetTitle(15 bytes))");
     }
 
     #[test]

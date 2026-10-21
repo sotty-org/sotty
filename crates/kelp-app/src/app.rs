@@ -35,7 +35,7 @@ use kelp_appcore::context_menu;
 use kelp_appcore::pane::SharedCore;
 use kelp_appcore::session::{MainMsg, Session};
 
-/// [`MainQueue`] 的 winit 实现：叫醒事件循环，`user_event` 里取走消息。EventLoopProxy 不是
+/// [`kelp_appcore::main_queue::MainQueue`] 的 winit 实现：叫醒事件循环，`user_event` 里取走消息。EventLoopProxy 不是
 /// Sync，放在锁里。
 pub struct ProxyWaker(pub Mutex<EventLoopProxy<()>>);
 
@@ -172,6 +172,8 @@ pub struct App {
     modifiers: Modifiers,
     /// 刚取消了一次组字，正在丢弃它残留的 IME 事件（见 [`ime_step`]）。
     ime_suppressed: bool,
+    /// 要画帧的窗口（[`Session::take_frames_wanted`]），每轮复用。
+    frames: Vec<WindowId>,
     #[cfg(target_os = "macos")]
     menu_bar: Option<kelp_platform::MenuBar>,
     /// 给菜单的 validateMenuItem 用的状态快照，每轮事件之后同步。
@@ -218,6 +220,7 @@ impl App {
             window: None,
             modifiers: Modifiers::default(),
             ime_suppressed: false,
+            frames: Vec::new(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
             #[cfg(target_os = "macos")]
@@ -298,8 +301,8 @@ impl App {
 
         let id = WindowId(1);
         let size = window.inner_size();
-        // SAFETY: window 放在 FrontWindow 里，App 的字段按声明顺序 drop，session（渲染器的
-        // surface）先于 window。
+        // SAFETY: window 放在 FrontWindow 里；App 的 Drop 先放掉 session（渲染器的 surface），
+        // 再放 window（见 `impl Drop for App`）。
         unsafe {
             let target = SurfaceTargetUnsafe::from_window(&*window)?;
             self.session.attach_window(
@@ -351,8 +354,8 @@ impl App {
 
     /// Settings…（⌘,）：打开设置窗口（kelp-settings-ui，SwiftUI）。Import 页的状态和逻辑在
     /// [`crate::settings::ImportPage`]，由窗口的回调持有，每次打开都重新探测。只有 "Open settings file"
-    /// 经 [`MainMsg::SettingsEvent`] 回到 [`Self::settings_event`]。不是 macOS 时直接打开配置文件。
-    /// 属于前端：派发 [`Effect::OpenSettingsWindow`] 时调。
+    /// 经 [`MainMsg::SettingsEvent`] 回到 Session 的 `settings_event`。不是 macOS 时直接打开配置文件。
+    /// 属于前端：派发 [`AppEffect::OpenSettingsWindow`] 时调。
     fn open_settings_window(&mut self) {
         let main_tx = self.session.main_tx();
         let config_dir =
@@ -398,10 +401,12 @@ impl App {
                 Effect::Window(win, effect) => app.apply_window(win, effect),
             },
         );
-        if let Some(w) = &self.window
-            && self.session.take_frame_wanted(w.id)
-        {
-            w.window.request_redraw();
+        self.session.take_frames_wanted(&mut self.frames);
+        for win in self.frames.drain(..) {
+            match &self.window {
+                Some(w) if w.id == win => w.window.request_redraw(),
+                _ => debug!("no window {win:?} to redraw"),
+            }
         }
     }
 
@@ -872,7 +877,7 @@ fn to_winit(appearance: Appearance) -> winit::window::Theme {
     }
 }
 
-/// 读标题栏几何（[`App::set_titlebar`] 推给逻辑）。
+/// 读标题栏几何（[`App::push_titlebar`] 推给 [`Session::set_titlebar`]）。
 #[cfg(target_os = "macos")]
 fn titlebar_of(window: &Window) -> TitlebarMetrics {
     window

@@ -524,7 +524,7 @@ typedef struct {
 - 某个窗口上的（带这个窗口的 `win_ud`）：`SET_TITLE`、`TOGGLE_FULLSCREEN`、`SET_MIN_SIZE`、`SET_APPEARANCE`、`SET_BACKGROUND`、`SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP`、`TITLEBAR_PRESS`、`POPUP_MENU`、`SHOW_DIALOG`、`DISMISS_DIALOG`。前端找不到这个窗口（已经关了）时丢掉，记 debug；
 - 判断的原则：要落在某个窗口、视图上的（窗口属性、view 上的指针和输入法、挂在窗口上的 sheet 和菜单）是窗口的；作用于整个进程或别的窗口的（Dock、退出、前台、设置窗口、外部程序）是 app 的。表里预留的效果到实现时按这条归类；
 - sheet 的状态机（appcore `dialog::Effect`）交出来的事按这条转换：挂上、收起是窗口的，`ACTIVATE` 是 app 的（`EffectQueue::push_sheets`）；
-- `REQUEST_FRAME` 属于窗口，但不排进队列：Session 在窗口上记一个标志，一轮里请求多少次都只算一次。前端每次派发完用 `Session::take_frame_wanted(win)` 取走，winit 前端取到时 `request_redraw`，kelp-ffi 取到时给这个窗口合成一个 `REQUEST_FRAME`。
+- `REQUEST_FRAME` 属于窗口，但不排进队列：Session 在每个窗口上记一个标志，一轮里请求多少次都只算一次。一次调用可能弄脏别的窗口（重载配置、换主题会让所有窗口都要重画），所以由 Session 给出"哪些窗口要画"：前端每次派发完调 `Session::take_frames_wanted(&mut Vec<WindowId>)`，取走所有窗口的标志（列表复用，稳态不分配）。winit 前端对列出的窗口 `request_redraw`；kelp-ffi 给每个列出的窗口合成一个 `REQUEST_FRAME`，带它的 `win_ud`。
 
 Swift 调进 Rust 的其他入口：
 
