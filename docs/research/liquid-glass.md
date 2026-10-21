@@ -163,4 +163,4 @@ orchestrator（kelp-f6）2026-10-21 定，用户可以推翻：
 还没定的：
 
 1. 透明背景做不做（§7），由 orchestrator 去问用户。
-2. 窗口背景色用什么：§4.2 第 1 条建议用终端背景色（`terminal.bg`），这样玻璃侧栏取样出来和终端连成一片；但 `docs/research/theming.md` §5 建议用 chrome 背景色，因为改尺寸时露出来的边缘挨着 tab 栏。两者冲突，要 orchestrator 定。【推断】第 4a 阶段以后 chrome 背景色在 26+ 上不起作用（第 1 条），所以 26+ 上用终端背景色更合适。
+2. （已定）窗口背景色：`NSWindow.backgroundColor` 一律用 `terminal.bg`，第 4a 阶段前后、26+ 和 14/15 都一样（orchestrator 定）。`docs/research/theming.md` §5 原来建议用 chrome 背景色，已标为被本文取代。
