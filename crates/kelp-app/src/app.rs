@@ -1,6 +1,6 @@
 //! winit 事件循环（设计草案 §1）。
 //!
-//! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，通过 [`EventLoopProxy`] 把唤醒和内核事件送回来。
+//! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 appcore 的 [`MainQueue`] 把唤醒和内核事件送回来。
 //! 渲染器还没接入，`RedrawRequested` 里只刷新快照。
 
 #[cfg(target_os = "macos")]
@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use kelp_appcore::main_queue::{MainQueue, MainSender, Waker};
 use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, TermEvent, ViewportScroll};
 use kelp_term::io::PtyListener;
 use log::{debug, error, info, warn};
@@ -131,16 +132,26 @@ fn paste_prompt(risk: kelp_core::PasteRisk) -> (&'static str, &'static str) {
     }
 }
 
-/// IPC 线程 → 主线程。EventLoopProxy 放在锁里，保证 Sync。
-struct ProxySink(Mutex<EventLoopProxy<UserEvent>>);
+/// [`MainQueue`] 的 winit 实现：叫醒事件循环，`user_event` 里取走消息。EventLoopProxy 不是
+/// Sync，放在锁里。
+pub struct ProxyWaker(pub Mutex<EventLoopProxy<()>>);
+
+impl Waker for ProxyWaker {
+    fn wake(&self) {
+        let _ = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send_event(());
+    }
+}
+
+/// IPC 线程 → 主线程。
+struct ProxySink(MainSender<UserEvent>);
 
 impl ProxySink {
     fn send(&self, event: UserEvent) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .send_event(event)
-            .is_ok()
+        self.0.send(event)
     }
 }
 
@@ -165,27 +176,23 @@ impl IpcSink for ProxySink {
 /// PTY 线程 → 主线程。
 struct ProxyListener {
     tab: TabId,
-    proxy: EventLoopProxy<UserEvent>,
+    main_tx: MainSender<UserEvent>,
     gate: WakeupGate,
 }
 
 impl PtyListener for ProxyListener {
     fn wakeup(&self) {
         if self.gate.arm() {
-            let _ = self.proxy.send_event(UserEvent::Wakeup(self.tab));
+            self.main_tx.send(UserEvent::Wakeup(self.tab));
         }
     }
 
     fn events(&self, events: Vec<TermEvent>) {
-        let _ = self
-            .proxy
-            .send_event(UserEvent::CoreEvents(self.tab, events));
+        self.main_tx.send(UserEvent::CoreEvents(self.tab, events));
     }
 
     fn child_exit(&self, status: Option<ExitStatus>) {
-        let _ = self
-            .proxy
-            .send_event(UserEvent::ChildExit(self.tab, status));
+        self.main_tx.send(UserEvent::ChildExit(self.tab, status));
     }
 }
 
@@ -232,7 +239,11 @@ struct WindowState {
 }
 
 pub struct App {
-    proxy: EventLoopProxy<UserEvent>,
+    /// 后台线程和原生回调回到主线程的队列，`main_tx` 是它的投递端。
+    main_queue: MainQueue<UserEvent>,
+    main_tx: MainSender<UserEvent>,
+    /// `user_event` 取消息用的缓冲区，和队列交换着用，稳态下不分配。
+    main_batch: Vec<UserEvent>,
     /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
     config: Config,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
@@ -356,12 +367,15 @@ impl CommandState for App {
 impl App {
     /// `core_factory` 为 `None` 时只开窗口和 tab，不启动 shell（还没有可用的内核后端）。
     pub fn new(
-        proxy: EventLoopProxy<UserEvent>,
+        waker: Arc<dyn Waker>,
         core_factory: Option<CoreFactory>,
         loaded: config::Loaded,
     ) -> Self {
+        let main_queue = MainQueue::new(waker);
         Self {
-            proxy,
+            main_tx: main_queue.sender(),
+            main_queue,
+            main_batch: Vec::new(),
             core_factory,
             font_size: loaded.config.font.size,
             blink: crate::blink::Blink::new(loaded.config.cursor.blink, Instant::now()),
@@ -457,8 +471,10 @@ impl App {
             if let Ok(handle) = window.window_handle()
                 && let RawWindowHandle::AppKit(handle) = handle.as_raw()
                 // SAFETY: ns_view 来自活着的窗口，在主线程上调用；退出前在 exiting 里 forget_view。
-                && let Err(err) =
-                    unsafe { kelp_platform::extend_view(handle.ns_view, self.view_text.clone()) }
+                && let Err(err) = unsafe {
+                    let content = crate::view_content::Content(self.view_text.clone());
+                    kelp_platform::extend_view(handle.ns_view, Rc::new(content))
+                }
             {
                 let problem =
                     format!("Services, accessibility and input method fixes are off: {err}");
@@ -469,9 +485,9 @@ impl App {
             }
             // Dock 的 Quit、关机、注销也要先问（kelp-shell.md §7）。放在这里是为了和上面一样，
             // 失败时赶得上下面的启动提示。
-            let proxy = self.proxy.clone();
+            let main_tx = self.main_tx.clone();
             if let Err(err) = kelp_platform::handle_terminate_requests(move || {
-                let _ = proxy.send_event(UserEvent::TerminateRequested);
+                main_tx.send(UserEvent::TerminateRequested);
             }) {
                 let problem =
                     format!("quitting from the Dock or at logout will not ask first: {err}");
@@ -490,7 +506,7 @@ impl App {
 
         let size = window.inner_size();
         let scale = window.scale_factor();
-        let proxy = self.proxy.clone();
+        let main_tx = self.main_tx.clone();
         let renderer = Renderer::new(
             GpuContext::new()?,
             window.clone(),
@@ -498,7 +514,7 @@ impl App {
             scale,
             render,
             Arc::new(move || {
-                let _ = proxy.send_event(UserEvent::RenderWake);
+                main_tx.send(UserEvent::RenderWake);
             }),
         )?;
         set_window_background(&window, renderer.theme());
@@ -610,7 +626,7 @@ impl App {
             let gate = WakeupGate::default();
             let listener = ProxyListener {
                 tab: id,
-                proxy: self.proxy.clone(),
+                main_tx: self.main_tx.clone(),
                 gate: gate.clone(),
             };
             // hook 继承 KELP_SOCKET，就知道该连哪个实例（设计草案 §2.2、§6.1）。
@@ -1099,7 +1115,7 @@ impl App {
     /// [`crate::settings::ImportPage`]，由窗口的回调持有，每次打开都重新探测。只有 "Open settings file"
     /// 经 [`UserEvent::SettingsEvent`] 回到 [`Self::settings_event`]。不是 macOS 时直接打开配置文件。
     fn open_settings_window(&self) {
-        let proxy = self.proxy.clone();
+        let main_tx = self.main_tx.clone();
         let config_dir =
             config::default_path().and_then(|p| p.parent().map(std::path::Path::to_owned));
         let mut page = crate::settings::ImportPage::new(kelp_import::Env::current(), config_dir);
@@ -1109,7 +1125,7 @@ impl App {
                     kelp_settings_ui::update(&page.view().to_string())
                 }
                 crate::settings::Effect::OpenSettingsFile => {
-                    let _ = proxy.send_event(UserEvent::SettingsEvent(event.to_owned()));
+                    main_tx.send(UserEvent::SettingsEvent(event.to_owned()));
                 }
                 crate::settings::Effect::Ignore => warn!(
                     "unknown settings window event: {}",
@@ -1143,13 +1159,13 @@ impl App {
             self.settings_failed("Neither XDG_CONFIG_HOME nor HOME is set.");
             return;
         };
-        let proxy = self.proxy.clone();
+        let main_tx = self.main_tx.clone();
         let result = config::create_template(&path).and_then(|created| {
             if created {
                 info!("wrote a settings template to {}", path.display());
             }
             open_in_text_editor(&path, move |reason| {
-                let _ = proxy.send_event(UserEvent::SettingsFailed(reason));
+                main_tx.send(UserEvent::SettingsFailed(reason));
             })
         });
         if let Err(err) = result {
@@ -1222,12 +1238,9 @@ impl App {
         {
             return;
         }
-        let proxy = Mutex::new(self.proxy.clone());
+        let main_tx = self.main_tx.clone();
         let watcher = reload::watch(targets.clone(), move || {
-            let _ = proxy
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .send_event(UserEvent::ConfigChanged);
+            main_tx.send(UserEvent::ConfigChanged);
         });
         self.config_watch = watcher.map(|w| (targets, w));
     }
@@ -1289,13 +1302,13 @@ impl App {
             self.finish_problems(generation, report);
             return;
         }
-        let proxy = self.proxy.clone();
+        let main_tx = self.main_tx.clone();
         let spawn = |job: FontJob| {
             std::thread::Builder::new()
                 .name("kelp-font-hints".into())
                 .spawn(move || {
                     let report = job();
-                    let _ = proxy.send_event(UserEvent::ConfigProblems(generation, report));
+                    main_tx.send(UserEvent::ConfigProblems(generation, report));
                 })
                 .map(drop)
         };
@@ -1553,9 +1566,9 @@ impl App {
         let id = self.next_paste_id;
         self.pending_paste = Some(PendingPaste { id, tab, text });
         let (title, body) = paste_prompt(risk);
-        let proxy = self.proxy.clone();
+        let main_tx = self.main_tx.clone();
         let on_done = move |paste: bool| {
-            let _ = proxy.send_event(UserEvent::PasteDecision { id, paste });
+            main_tx.send(UserEvent::PasteDecision { id, paste });
         };
         #[cfg(target_os = "macos")]
         if let Some(w) = &self.window
@@ -1803,7 +1816,7 @@ impl App {
                 blink.text_on(now),
             );
         }
-        self.text_blinking = text_blinking(pane.as_deref());
+        self.text_blinking = crate::pane::text_blinking(pane.as_deref());
         self.view_text.show(pane.as_deref());
         // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
         let scrollbar = pane.as_deref().and_then(|pane| {
@@ -2699,7 +2712,7 @@ impl App {
             && let RawWindowHandle::AppKit(handle) = handle.as_raw()
         {
             let at = (pos.0 / w.scale, pos.1 / w.scale);
-            let proxy = self.proxy.clone();
+            let main_tx = self.main_tx.clone();
             // SAFETY: ns_view 来自活着的窗口，在主线程上调用；窗口活过这一轮事件处理。
             unsafe {
                 kelp_platform::pop_up_menu(
@@ -2707,7 +2720,7 @@ impl App {
                     items,
                     at,
                     move |id| {
-                        let _ = proxy.send_event(UserEvent::ContextCommand(id));
+                        main_tx.send(UserEvent::ContextCommand(id));
                     },
                     move |id| {
                         context_menu::item(id).is_some_and(|i| context_menu::enabled(i, facts))
@@ -2803,7 +2816,7 @@ impl App {
             && let Ok(handle) = w.window.window_handle()
             && let RawWindowHandle::AppKit(handle) = handle.as_raw()
         {
-            let proxy = self.proxy.clone();
+            let main_tx = self.main_tx.clone();
             let prefill = pane.title.clone();
             let shown = prefill.clone();
             // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
@@ -2817,7 +2830,7 @@ impl App {
                     "Cancel",
                     move |name| {
                         if let Some(name) = name {
-                            let _ = proxy.send_event(UserEvent::RenameTab { tab, name, prefill });
+                            main_tx.send(UserEvent::RenameTab { tab, name, prefill });
                         }
                     },
                 )
@@ -2906,67 +2919,9 @@ impl App {
             };
         }
     }
-}
 
-impl ApplicationHandler<UserEvent> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-        event_loop.set_control_flow(ControlFlow::Wait);
-        #[cfg(target_os = "macos")]
-        kelp_platform::disable_automatic_window_tabbing();
-        if let Err(err) = self.create_window(event_loop) {
-            log::error!("failed to create window: {err:#}");
-            event_loop.exit();
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let proxy = self.proxy.clone();
-            let state = self.menu_state.clone();
-            let view = self.ns_view();
-            self.menu_bar = kelp_platform::MenuBar::install(
-                &commands::menu_bar(),
-                move |id, repeat| {
-                    let _ = proxy.send_event(UserEvent::Command(id, repeat));
-                },
-                move |id| {
-                    let elsewhere = view.is_some_and(kelp_platform::key_window_is_elsewhere);
-                    commands::menu_item_enabled(id, &*state, elsewhere)
-                },
-            );
-            self.sync_menu_state();
-        }
-        self.watch_config();
-        let proxy = Mutex::new(self.proxy.clone());
-        self.prober = probe::Prober::spawn(move |result| {
-            let _ = proxy
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .send_event(UserEvent::AgentProbe(result));
-        });
-        #[cfg(unix)]
-        {
-            self.bin_dir = bin_dir::setup();
-        }
-        match ipc::start(
-            self.tokens.clone(),
-            ProxySink(Mutex::new(self.proxy.clone())),
-        ) {
-            Ok(handle) => {
-                info!("listening on {}", handle.path().display());
-                self.ipc = Some(handle);
-            }
-            Err(err) => warn!("agent integration is off, could not start the socket: {err}"),
-        }
-        if self.core_factory.is_none() {
-            warn!("no terminal backend available, tabs will not run a shell");
-        }
-        self.open_tab(event_loop);
-    }
-
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+    /// 后台线程和原生回调经 [`MainSender`] 发来的一条消息。
+    fn main_message(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Wakeup(tab) => {
                 if let Some(pane) = self.panes.get(&tab) {
@@ -3048,6 +3003,69 @@ impl ApplicationHandler<UserEvent> for App {
                 kelp_platform::reply_to_terminate(self.confirm_quit());
             }
         }
+    }
+}
+
+impl ApplicationHandler<()> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+        #[cfg(target_os = "macos")]
+        kelp_platform::disable_automatic_window_tabbing();
+        if let Err(err) = self.create_window(event_loop) {
+            log::error!("failed to create window: {err:#}");
+            event_loop.exit();
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let main_tx = self.main_tx.clone();
+            let state = self.menu_state.clone();
+            let view = self.ns_view();
+            self.menu_bar = kelp_platform::MenuBar::install(
+                &commands::menu_bar(),
+                move |id, repeat| {
+                    main_tx.send(UserEvent::Command(id, repeat));
+                },
+                move |id| {
+                    let elsewhere = view.is_some_and(kelp_platform::key_window_is_elsewhere);
+                    commands::menu_item_enabled(id, &*state, elsewhere)
+                },
+            );
+            self.sync_menu_state();
+        }
+        self.watch_config();
+        let main_tx = self.main_tx.clone();
+        self.prober = probe::Prober::spawn(move |result| {
+            main_tx.send(UserEvent::AgentProbe(result));
+        });
+        #[cfg(unix)]
+        {
+            self.bin_dir = bin_dir::setup();
+        }
+        match ipc::start(self.tokens.clone(), ProxySink(self.main_tx.clone())) {
+            Ok(handle) => {
+                info!("listening on {}", handle.path().display());
+                self.ipc = Some(handle);
+            }
+            Err(err) => warn!("agent integration is off, could not start the socket: {err}"),
+        }
+        if self.core_factory.is_none() {
+            warn!("no terminal backend available, tabs will not run a shell");
+        }
+        self.open_tab(event_loop);
+    }
+
+    /// [`MainQueue`] 叫醒了主线程：取走这一批，按发送顺序处理。处理时新发来的消息留到下一批。
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, (): ()) {
+        let mut batch = std::mem::take(&mut self.main_batch);
+        self.main_queue.take_into(&mut batch);
+        for msg in batch.drain(..) {
+            self.main_message(event_loop, msg);
+        }
+        self.main_batch = batch;
     }
 
     /// 系统退出时 AppKit 直接结束进程，App 不会被 drop，所以要清理的东西在这里放掉：
@@ -3773,12 +3791,6 @@ fn key_command(
         Dispatch::Swallow => KeyCommand::Done,
         Dispatch::Unbound => KeyCommand::Encode,
     }
-}
-
-/// 这一帧画完以后屏上有没有闪烁的字（SGR 5），决定要不要为文字闪烁定时醒来。没有活动
-/// pane 时没有。
-pub(crate) fn text_blinking(drawn: Option<&Pane>) -> bool {
-    drawn.is_some_and(|pane| pane.view.has_blinking_text())
 }
 
 /// 闪烁下一次要醒来的时刻：光标（`blinking`）和闪烁的字（`has_text`，上一帧画出来的）

@@ -1,7 +1,7 @@
 //! app 这一侧的 IPC（设计草案 §6.1）：kelp-ipc 的服务端加上 pane token 校验。
 //!
 //! 服务端的处理函数跑在 IPC 的连接线程上。校验通过的消息经 [`IpcSink`] 交给主线程；
-//! app 里的实现是 EventLoopProxy，测试里换成一个记录下来的假实现。
+//! app 里的实现经 [`crate::main_queue::MainSender`] 回主线程，测试里换成一个记录下来的假实现。
 
 use std::collections::HashMap;
 use std::io;

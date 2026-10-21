@@ -426,10 +426,6 @@ impl Pane {
     /// `now` 时的 agent 状态，文字字段已经清理过。detail、name、session_id、出错原因、
     /// 别的 CLI 报的 app 名都来自终端里的程序（OSC 7501、会话文件、hook），要显示文字的地方
     /// 一律从这里取，不直接读 `agent`。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "tab 的 tooltip、会话面板显示文字时调用")
-    )]
     pub fn agent_status(&self, now: std::time::Instant) -> Option<kelp_agents::Status> {
         use crate::sanitize::detail_for_display;
         use kelp_agents::{AgentKind, AgentState};
@@ -952,6 +948,12 @@ fn shell_pid(
     } else {
         Some(child_pid)
     }
+}
+
+/// 这一帧画完以后屏上有没有闪烁的字（SGR 5），决定要不要为文字闪烁定时醒来。没有活动
+/// pane 时没有。
+pub fn text_blinking(drawn: Option<&Pane>) -> bool {
+    drawn.is_some_and(|pane| pane.view.has_blinking_text())
 }
 
 #[cfg(test)]
@@ -1816,10 +1818,10 @@ mod tests {
             assert!(pane.view.has_blinking_text());
             // 复查：app 画完以后据此决定要不要为文字闪烁醒来。有闪烁字的 pane 要醒，没有的
             // pane、没有活动 pane 都不醒（否则一直空转）。
-            assert!(crate::app::text_blinking(Some(&pane)));
+            assert!(text_blinking(Some(&pane)));
             draw(&mut plain, true);
-            assert!(!crate::app::text_blinking(Some(&plain)));
-            assert!(!crate::app::text_blinking(None));
+            assert!(!text_blinking(Some(&plain)));
+            assert!(!text_blinking(None));
             let hidden = draw(&mut pane, false);
             assert_ne!(lit, hidden, "the blinking text was not hidden");
             // 灭的时候字藏起来了，但还算有闪烁的字，app 才会醒来把它画亮。

@@ -21,7 +21,7 @@ pub struct Prober {
 }
 
 impl Prober {
-    /// 起探测线程。`on_result` 在探测线程上调用，app 里把结果经 EventLoopProxy 送回主线程。
+    /// 起探测线程。`on_result` 在探测线程上调用，app 里把结果经 `MainSender` 送回主线程。
     pub fn spawn(on_result: impl Fn(ProbeResult) + Send + 'static) -> Option<Prober> {
         let (tx, rx) = mpsc::channel::<(TabId, i32)>();
         let spawned = std::thread::Builder::new()

@@ -1,9 +1,9 @@
 mod app;
 mod keymap;
 mod mouse_input;
-mod pane;
 mod settings;
-mod view_text;
+#[cfg(target_os = "macos")]
+mod view_content;
 
 // 第 0 阶段搬进 kelp-appcore 的模块（docs/design/macos-shell.md §5）。在这里引进来，其余代码里的
 // `crate::closing` 这类路径照用。
@@ -11,18 +11,16 @@ mod view_text;
 use kelp_appcore::bin_dir;
 use kelp_appcore::{
     attention, blink, chrome, closing, commands, config, context_menu, frame, gpu_loss, ipc, mouse,
-    probe, reload, sanitize, scrollbar, setup, shell_integration, status, tab_position, tabbar,
-    tabdrag, tabs, themes,
+    pane, probe, reload, sanitize, scrollbar, setup, shell_integration, status, tab_position,
+    tabbar, tabdrag, tabs, themes, view_text,
 };
-#[cfg(test)]
-use kelp_appcore::{fake_core, test_util};
 
 use winit::event_loop::EventLoop;
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let mut builder = EventLoop::<app::UserEvent>::with_user_event();
+    let mut builder = EventLoop::<()>::with_user_event();
     #[cfg(target_os = "macos")]
     {
         // 菜单栏由 kelp-platform 从命令表生成，不要 winit 自带的那个。
@@ -42,7 +40,8 @@ fn main() -> anyhow::Result<()> {
     for problem in &loaded.problems {
         log::warn!("config: {}", log_line(problem));
     }
-    let mut app = app::App::new(event_loop.create_proxy(), core_factory(), loaded);
+    let waker = app::ProxyWaker(std::sync::Mutex::new(event_loop.create_proxy()));
+    let mut app = app::App::new(std::sync::Arc::new(waker), core_factory(), loaded);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
