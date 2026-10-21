@@ -752,6 +752,60 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 8. Kelp 开着、放在系统设置旁边，在系统设置 → 辅助功能 → 显示里打开"减少透明度"：Kelp 不用点它，背景立刻变成不透明；关掉后立刻恢复透明。
 9. 拖动窗口、改窗口大小，透明的地方点击不应穿透到下面的应用；窗口阴影正常。
 
+### 7.7 玻璃侧栏和背景模糊
+
+用户 2026-10-21 定：不再补测，直接做成设置项。方案由 orchestrator（kelp-f6）定，依据是 §7.6 里 glass-bench 那一轮的数字和 `docs/research/liquid-glass.md`。
+
+- **设置**（都热重载）：
+  - `[sidebar] glass`，默认 true。竖排 tab 的侧栏用 `NSGlassEffectView`（macOS 26 起）。系统没有这个类、或者开了"减少透明度"时，退回现在的纯色。
+  - `[window] background_blur`，默认 false。背景透明时，在终端下面垫一层 `NSVisualEffectView`（behind-window、`.underWindowBackground`、active，和 glass-bench 的配置 D 一样）。只在实际的不透明度小于 1 时开：不透明度是 1、原生全屏、"减少透明度"时都不开。
+  - 背景模糊不用 Liquid Glass。依据是 HIG：Liquid Glass 用在控件和导航层，内容层（包括 app 背景）用标准材质（liquid-glass.md §3）。
+  - glass = false、blur = false、opacity = 1 这一组设置下，渲染链路和改动前完全一样：不建背景容器，surface 仍是 Opaque。
+- **视图层级**：
+  - 【事实】winit 0.30 把窗口的 contentView 直接当成它的 WinitView 用（`window_delegate.rs` 的 `view()` 做的是 `Retained::cast`），所以不能把 contentView 换成我们自己的容器。
+  - 做法：在 WinitView 里加一个子 view 当背景容器（kelp-platform `Backdrop`）。
+    - 容器 layer 的 zPosition 是 −1，压在 wgpu 加的 CAMetalLayer 子 layer 下面。CAMetalLayer 的 zPosition 是默认的 0，raw-window-metal 不改它。
+    - `hitTest:` 返回 nil，点击照样落到 WinitView。容器是 flipped 的，矩形直接用 session 的逻辑坐标。
+    - 模糊视图在下，玻璃在上。容器第一次要用时才建，两样都不要时只是藏起来。
+  - 第 1 阶段 Swift 外壳上线后，这一层改由 Swift 的容器 view 建；接口不变，还是 `WindowEffect::SetBackdrop { blur, glass }`。第 4a 阶段侧栏原生化以后，玻璃侧栏这条路整个换掉。
+- **侧栏怎么透出玻璃**：Metal 层仍然铺满窗口（orchestrator 选的方案 a）。
+  - 侧栏的文字和图标也画在同一个 surface 里，做不到配置 B 那样 Metal 层只盖终端。要那样，得给侧栏单独一个 surface，两次 present，拖宽和滑动时两层还要同步。
+  - 开玻璃时，渲染器的 `see_through` 打开：不透明度是 1 时 surface 也不用 Opaque。窗口照旧 opaque，背景是 terminal.bg。
+  - 侧栏那块用 `Frame::clear_rect` 挖成 (0, 0, 0, 0)，用不混合的替换管线画。之后画的侧栏内容按预乘 alpha 叠上去。
+  - 网格不伸到侧栏下面（布局不变）。
+  - 【推断】玻璃在 Metal 层下面，取样的是静止的窗口背景（不透明时是 terminal.bg），不是终端内容，所以终端出帧不会让玻璃重新模糊。看起来和纯色差别可能不大，由用户手动看了再定（orchestrator）。
+- **滑动和拖宽时玻璃的 frame**（kelp-e2 提出的风险，orchestrator 让我评估缓解办法）：
+  - 【推断】NSView 的 frame 随 CA 事务提交，Metal 帧自己 present，两者可能差一帧。侧栏变宽时玻璃慢一帧，露出一条窗口背景色。
+  - 缓解：不透明度是 1 时，玻璃的 frame 往终端那一侧多伸出一段余量（定在接 session 时，按每帧最大位移取）。
+    - 网格在 Metal 里是不透明的，多出来的玻璃被盖住，看不见。
+    - 这样不论玻璃比 Metal 快还是慢一帧，洞下面都有玻璃。
+    - 代价：只是玻璃的面积大一点，它下面是静止的窗口背景。
+  - 不透明度小于 1 时终端是半透明的，多出来的玻璃会透出来，所以这时不伸，靠手动验收看抖不抖。
+  - 不行再考虑 `presentsWithTransaction`。
+- **前端每轮推给 Session**：
+  - `set_force_opaque`：原生全屏或"减少透明度"，见 §7.6；
+  - `set_glass_available`：`kelp_platform::glass_available()`（运行时查类，只查一次）并且没开"减少透明度"。
+- **测试**（不显示窗口）：
+  - kelp-render `tests/it/transparent.rs` 的 `clear_rect_leaves_a_hole_that_ui_draws_over`：
+    - 洞里全透明，原来的字也挖掉了；
+    - 不透明的 UI 照常画，半透明的 UI 按预乘叠在洞上；
+    - 洞外和不挖洞时逐像素一样；
+    - 不 `see_through` 时挖洞没有效果。
+  - `surface_layer.rs`：真的 CAMetalLayer 上，`see_through` 时不透明度是 1 也非 opaque，关掉后回到 opaque。
+  - kelp-platform `tests/macos_backdrop.rs`：view 放在不显示的窗口里（AppKit 要到 CA 事务提交时，才把子 view 的 layer 挂到父 layer 上）。检查这些：
+    - 容器 layer 和 Metal 层是兄弟，zPosition 是 −1；
+    - hitTest 落到 WinitView；
+    - 模糊铺满、在玻璃下面；
+    - 玻璃的 frame 跟着矩形走；
+    - 不重复建；
+    - 都不要时藏起来，drop 时移走。
+  - kelp-appcore `background_blur_follows_the_effective_opacity`：默认设置一次也不发；模糊跟着实际的不透明度和暂时退回不透明走；只在变化时发。
+  - 配置：`glass_and_blur_settings`。
+- **还没做**：
+  - 玻璃侧栏在 session 里的接线：`paint_frame` 里取这一帧的 `tab_strip`，挖洞，打开 `see_through`，发矩形。要等 kelp-e2 的 dev/kelp-sidebar-anim 合进 main，那边在改 `tabbar.rs` 和 `session.rs` 的同一块。
+  - glass = false、blur = false、opacity = 1 时和 main 的严格 A/B（逐字节）。
+  - 手动验收清单，写在接线那次提交里。
+
 ## 8. 第一版验收指标
 
 测量方法沿用原型：`examples/render-bench.rs` 加 `run.sh`，丢掉前 30 帧，统计 p50/p99，release 构建（thin LTO，codegen-units=1），记录 `/usr/bin/time -l`。原型基线是 M5 电池供电下的数据；验收要在同一台机器上，新旧两个程序轮流跑。

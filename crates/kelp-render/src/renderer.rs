@@ -62,6 +62,10 @@ pub struct RenderConfig {
     /// OSC 11 改过的 pane 底色）；程序用 SGR 设了背景的格子、文字、光标、选区和 UI 都不透明。
     /// 等于 1 时 surface 是 Opaque；小于 1 时换成非 Opaque 的 alpha mode，见 [`Renderer::set_background_opacity`]
     pub background_opacity: f32,
+    /// 宿主在 Metal 层下面垫了别的 view（玻璃侧栏，kelp-render.md §7.7）：不透明度是 1 时 surface 也
+    /// 不用 Opaque，要露出下面的地方用 [`Frame::clear_rect`] 挖成全透明。默认关，见
+    /// [`Renderer::set_see_through`]
+    pub see_through: bool,
 }
 
 impl Default for RenderConfig {
@@ -76,6 +80,7 @@ impl Default for RenderConfig {
             minimum_contrast: 1.1,
             bold_is_bright: false,
             background_opacity: 1.0,
+            see_through: false,
         }
     }
 }
@@ -99,12 +104,14 @@ fn transparent_alpha_mode(supported: &[wgpu::CompositeAlphaMode]) -> wgpu::Compo
         .unwrap_or(M::Opaque)
 }
 
-/// 不透明度为 `opacity` 时 surface 的 alpha mode：1 时一定是 Opaque，合成器不用为窗口做混合。
+/// 不透明度为 `opacity` 时 surface 的 alpha mode：1 且不 `see_through` 时一定是 Opaque，合成器不用
+/// 为这个 layer 做混合。
 fn alpha_mode_for(
     opacity: f32,
+    see_through: bool,
     supported: &[wgpu::CompositeAlphaMode],
 ) -> wgpu::CompositeAlphaMode {
-    if opacity >= 1.0 {
+    if opacity >= 1.0 && !see_through {
         wgpu::CompositeAlphaMode::Opaque
     } else {
         transparent_alpha_mode(supported)
@@ -262,8 +269,9 @@ pub struct Frame<'r> {
     /// 本帧所有 pane 的图片实例，present 时一次上传
     image_instances: Vec<ImageInstance>,
     /// 本帧背景和主题背景不同的 pane 的底色矩形和颜色。和清屏色相同的不画；都相同时也不上传。
-    /// 背景是主题背景的 pane 不记：清屏色只会是主题背景或唯一那个 pane 的背景，它都用不着底色
-    fills: Vec<(UiInstance, Rgb)>,
+    /// 背景是主题背景的 pane 不记：清屏色只会是主题背景或唯一那个 pane 的背景，它都用不着底色。
+    /// 颜色是 None 的是 [`Frame::clear_rect`] 挖的洞，总要画
+    fills: Vec<(UiInstance, Option<Rgb>)>,
     /// GPU 设备丢了：这一帧什么都不做，不碰 GPU
     lost: bool,
 }
@@ -350,7 +358,7 @@ impl Renderer {
             height: size.1.max(1),
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: cfg.frame_latency,
-            alpha_mode: alpha_mode_for(cfg.background_opacity, &caps.alpha_modes),
+            alpha_mode: alpha_mode_for(cfg.background_opacity, cfg.see_through, &caps.alpha_modes),
             view_formats: vec![],
             color_space: Default::default(),
         };
@@ -671,10 +679,28 @@ impl Renderer {
             return;
         }
         self.cfg.background_opacity = opacity;
+        self.sync_alpha_mode();
+    }
+
+    /// 见 `RenderConfig::see_through`。下一帧生效，app 要请求重画。surface 的 alpha mode 变了时
+    /// 重新 configure。
+    pub fn set_see_through(&mut self, on: bool) {
+        if on != self.cfg.see_through {
+            self.cfg.see_through = on;
+            self.sync_alpha_mode();
+        }
+    }
+
+    /// 按不透明度和 `see_through` 建替换管线、切 surface 的 alpha mode
+    fn sync_alpha_mode(&mut self) {
         self.ensure_fill_pipeline();
         if let Target::Surface { surface, config } = &mut self.target {
             let caps = surface.get_capabilities(&self.ctx.adapter);
-            let mode = alpha_mode_for(opacity, &caps.alpha_modes);
+            let mode = alpha_mode_for(
+                self.cfg.background_opacity,
+                self.cfg.see_through,
+                &caps.alpha_modes,
+            );
             if mode != config.alpha_mode {
                 config.alpha_mode = mode;
                 configure_surface(surface, &self.ctx.device, config);
@@ -682,9 +708,11 @@ impl Renderer {
         }
     }
 
-    /// 不透明度小于 1 时建好底色的替换管线（见 `fill_pipeline`）。建好以后不再释放：来回切换时不用重编
+    /// 不透明度小于 1 或 `see_through` 时建好替换管线（见 `fill_pipeline`）。建好以后不再释放：来回
+    /// 切换时不用重编
     fn ensure_fill_pipeline(&mut self) {
-        if self.cfg.background_opacity < 1.0 && self.fill_pipeline.is_none() {
+        let needed = self.cfg.background_opacity < 1.0 || self.cfg.see_through;
+        if needed && self.fill_pipeline.is_none() {
             self.fill_pipeline = Some(ui_draw::pipeline(
                 &self.ctx.device,
                 &self.layout,
@@ -1109,7 +1137,7 @@ impl Frame<'_> {
             // 底色也是默认背景，跟着 background_opacity 透明（颜色直通，shader 里预乘）
             let a = (r.background_alpha() * 255.0).round() as u8;
             let rect = ui_draw::solid_px(scissor.map(|v| v as f32), [bg.r, bg.g, bg.b, a]);
-            self.fills.push((rect, bg));
+            self.fills.push((rect, Some(bg)));
         }
         // 图片实例每帧按快照重算（摆放很少）；纹理还没就绪的这一帧先不画，解码线程完成时会叫醒 app
         let mut images: [Vec<(wgpu::BindGroup, u32)>; 3] = Default::default();
@@ -1144,6 +1172,20 @@ impl Frame<'_> {
         }
         self.stats.add(stats);
         stats
+    }
+
+    /// 把 `rect`（逻辑 pt）这块挖成全透明（0, 0, 0, 0），不混合，露出 Metal 层下面的 view（玻璃侧栏）。
+    /// 按调用顺序和 pane、UI 排在一起，之后画的 UI 照常叠在上面。只在 `see_through` 或不透明度小于 1
+    /// 时有用；surface 是 Opaque 时什么也不做
+    pub fn clear_rect(&mut self, rect: crate::ui::Rect) {
+        let cfg = &self.r.cfg;
+        if self.lost || (cfg.background_opacity >= 1.0 && !cfg.see_through) {
+            return;
+        }
+        let s = self.r.scale as f32;
+        let px = [rect.x * s, rect.y * s, rect.w * s, rect.h * s];
+        self.draws.push(Draw::Fill(self.fills.len() as u32));
+        self.fills.push((ui_draw::solid_px(px, [0, 0, 0, 0]), None));
     }
 
     /// 画 UI 图层（在之前的 pane 之上）。主体没变就复用上次的 GPU 数据，动画区每帧按时钟重建。
@@ -1315,11 +1357,15 @@ impl Frame<'_> {
                 .write_buffer(&buf, 0, bytemuck::cast_slice(&self.image_instances));
             buf
         });
-        let fill_buffer = self.fills.iter().any(|(_, bg)| *bg != fill_bg).then(|| {
-            let rects: Vec<UiInstance> = self.fills.iter().map(|(rect, _)| *rect).collect();
-            r.fills.upload(device, &r.ctx.queue, &rects);
-            r.fills.draw().expect("刚上传过").0
-        });
+        let fill_buffer = self
+            .fills
+            .iter()
+            .any(|(_, bg)| *bg != Some(fill_bg))
+            .then(|| {
+                let rects: Vec<UiInstance> = self.fills.iter().map(|(rect, _)| *rect).collect();
+                r.fills.upload(device, &r.ctx.queue, &rects);
+                r.fills.draw().expect("刚上传过").0
+            });
         let fill_pipeline = match &r.fill_pipeline {
             Some(p) if alpha < 1.0 => p,
             _ => &r.ui_pipeline,
@@ -1392,11 +1438,13 @@ impl Frame<'_> {
                         draw_grid(&mut pass, std::slice::from_ref(&grid.overlay));
                     }
                     Draw::Fill(i) => {
-                        if self.fills[*i as usize].1 == fill_bg {
-                            continue;
-                        }
+                        let pipeline = match self.fills[*i as usize].1 {
+                            Some(bg) if bg == fill_bg => continue,
+                            Some(_) => fill_pipeline,
+                            None => r.fill_pipeline.as_ref().expect("clear_rect 只在建好时记"),
+                        };
                         let buffer = fill_buffer.as_ref().expect("有和清屏色不同的底色就上传过");
-                        pass.set_pipeline(fill_pipeline);
+                        pass.set_pipeline(pipeline);
                         pass.set_scissor_rect(0, 0, tw, th);
                         pass.set_vertex_buffer(0, buffer.slice(..));
                         pass.draw(0..4, *i..*i + 1);
@@ -1533,17 +1581,23 @@ mod tests {
     fn alpha_mode_follows_opacity_and_capabilities() {
         use wgpu::CompositeAlphaMode as M;
         let metal = [M::Opaque, M::PostMultiplied];
-        assert_eq!(alpha_mode_for(1.0, &metal), M::Opaque);
+        assert_eq!(alpha_mode_for(1.0, false, &metal), M::Opaque);
         let want = if cfg!(target_os = "macos") {
             M::PostMultiplied
         } else {
             M::Opaque
         };
-        assert_eq!(alpha_mode_for(0.9, &metal), want);
-        assert_eq!(alpha_mode_for(0.0, &metal), want);
+        assert_eq!(alpha_mode_for(0.9, false, &metal), want);
+        assert_eq!(alpha_mode_for(0.0, false, &metal), want);
+        // 玻璃侧栏：不透明度是 1 也不能 Opaque
+        assert_eq!(alpha_mode_for(1.0, true, &metal), want);
+        assert_eq!(alpha_mode_for(0.5, true, &metal), want);
         let both = [M::Opaque, M::PostMultiplied, M::PreMultiplied];
-        assert_eq!(alpha_mode_for(0.5, &both), M::PreMultiplied);
-        assert_eq!(alpha_mode_for(0.5, &[M::Opaque, M::Inherit]), M::Opaque);
+        assert_eq!(alpha_mode_for(0.5, false, &both), M::PreMultiplied);
+        assert_eq!(
+            alpha_mode_for(0.5, false, &[M::Opaque, M::Inherit]),
+            M::Opaque
+        );
         // 退回 Opaque 时按 1 画，窗口也保持 opaque
         assert_eq!(effective_alpha(Some(M::Opaque), 0.5), 1.0);
         // 量化到 1/255，和底色矩形的 8 位 alpha 一致
@@ -1577,6 +1631,9 @@ mod tests {
         r.set_background_opacity(0.5);
         assert!(r.fill_pipeline.is_some());
         assert!(new(0.8).fill_pipeline.is_some());
+        let mut r = new(1.0);
+        r.set_see_through(true);
+        assert!(r.fill_pipeline.is_some());
     }
 
     /// 设备丢了以后跳过的帧要清掉 spinner 的 deadline 和退避时间：只有正常 present 才更新它们，
@@ -1650,7 +1707,7 @@ mod tests {
         assert!(!f.draws.iter().any(|d| matches!(d, Draw::Fill(_))));
         f.pane(&mut b, &mut other, half(32.0));
         assert_eq!(f.fills.len(), 1);
-        assert_eq!(f.fills[0].1, other.palette.bg);
+        assert_eq!(f.fills[0].1, Some(other.palette.bg));
         assert!(matches!(f.present(), FrameOutcome::Presented(_)));
     }
 

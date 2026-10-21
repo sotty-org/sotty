@@ -121,5 +121,16 @@ fn transparent_background_makes_the_layer_non_opaque() {
     assert_eq!(r.surface_alpha_mode(), Some(mode));
     assert!(!layer.isOpaque());
     present_one(&mut r);
+
+    // 玻璃侧栏：不透明度是 1 时 layer 也要非 opaque，默认背景照样按 1 画
+    r.set_background_opacity(1.0);
+    r.set_see_through(true);
+    assert_eq!(r.surface_alpha_mode(), Some(mode));
+    assert!(!layer.isOpaque());
+    assert_eq!(r.background_alpha(), 1.0);
+    present_one(&mut r);
+    r.set_see_through(false);
+    assert!(layer.isOpaque());
+    present_one(&mut r);
     drop(r);
 }

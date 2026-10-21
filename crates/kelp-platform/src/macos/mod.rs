@@ -1,6 +1,7 @@
 //! macOS 实现（objc2 + AppKit）。所有 AppKit 调用都要在主线程上，入口用 `MainThreadMarker` 保证。
 //! 例外：`clipboard` 只用 NSPasteboard 和 NSBitmapImageRep，不要求主线程（原因见那个模块）。
 
+mod backdrop;
 pub(crate) mod clipboard;
 mod dialog;
 mod dock;
@@ -12,6 +13,7 @@ mod terminate;
 mod view;
 mod window;
 
+pub use backdrop::{Backdrop, glass_available};
 pub use dialog::{Sheet, bring_to_front, confirm_sheet, notice, text_sheet};
 pub use dock::{app_is_active, dock_badge, request_attention, set_dock_badge};
 pub use inline_field::{InlineEdit, InlineField, InlineFieldFont, inline_text_field};

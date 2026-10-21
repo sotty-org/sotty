@@ -241,6 +241,10 @@ struct WindowState {
     dropped: Vec<PathBuf>,
     /// 透明背景暂时退回不透明：原生全屏，或者系统开了"减少透明度"（[`Session::set_force_opaque`]）。
     force_opaque: bool,
+    /// 能用玻璃侧栏：系统有 `NSGlassEffectView`，没开"减少透明度"（[`Session::set_glass_available`]）。
+    glass_available: bool,
+    /// 上次发出去的 [`WindowEffect::SetBackdrop`]，没发过时是默认的 (false, None)。
+    backdrop: (bool, Option<Rect>),
 }
 
 pub struct Session {
@@ -3800,6 +3804,8 @@ impl Session {
             frame_wanted: Cell::new(false),
             dropped: Vec::new(),
             force_opaque: false,
+            glass_available: false,
+            backdrop: (false, None),
         });
         Ok(())
     }
@@ -3904,8 +3910,21 @@ impl Session {
         }
     }
 
+    /// 能不能用玻璃侧栏（kelp-render.md §7.7）：系统有 `NSGlassEffectView`、没开"减少透明度"。
+    /// 前端每轮推，没变时什么也不做。
+    pub fn set_glass_available(&mut self, win: WindowId, on: bool) {
+        let Some(w) = self.window.as_mut().filter(|w| w.id == win) else {
+            return;
+        };
+        if w.glass_available != on {
+            w.glass_available = on;
+            self.sync_backdrop();
+            self.redraw();
+        }
+    }
+
     /// 把生效的背景不透明度（配置的值，暂时退回不透明时是 1）交给渲染器；变了就让窗口跟着切换
-    /// opaque，并重画一帧。
+    /// opaque，并重画一帧。模糊跟着不透明度走，一起同步。
     fn sync_background_opacity(&mut self) {
         let Some(w) = &mut self.window else { return };
         let want = if w.force_opaque {
@@ -3913,13 +3932,31 @@ impl Session {
         } else {
             self.config.window.background_opacity
         };
-        if w.renderer.background_opacity() == want {
-            return;
+        if w.renderer.background_opacity() != want {
+            w.renderer.set_background_opacity(want);
+            self.effects
+                .push_window(w.id, window_background(&w.renderer));
+            self.redraw();
         }
-        w.renderer.set_background_opacity(want);
-        self.effects
-            .push_window(w.id, window_background(&w.renderer));
-        self.redraw();
+        self.sync_backdrop();
+    }
+
+    /// Metal 层下面的背景（[`WindowEffect::SetBackdrop`]），和上次发的不同时才发。模糊只在默认背景
+    /// 实际透明时开（渲染器不支持透明、全屏、"减少透明度"时都不开）。
+    fn sync_backdrop(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        let blur = self.config.window.background_blur && w.renderer.background_alpha() < 1.0;
+        let want = (blur, None);
+        if w.backdrop != want {
+            w.backdrop = want;
+            self.effects.push_window(
+                w.id,
+                WindowEffect::SetBackdrop {
+                    blur: want.0,
+                    glass: want.1,
+                },
+            );
+        }
     }
 
     /// 标题栏几何。平时只记下来：窗口尺寸、scale 变化时的重排和每轮 [`Session::tick`] 里的
@@ -6879,6 +6916,41 @@ mod tests {
                 "{effect:?}"
             );
         });
+    }
+
+    /// 背景模糊（kelp-render.md §7.7）只在默认背景实际透明时开：配置打开、不透明度小于 1、没有暂时
+    /// 退回不透明。默认设置一次 SetBackdrop 也不发（前端也就不建这一层），之后只在变化时发。
+    #[test]
+    fn background_blur_follows_the_effective_opacity() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let backdrops = |h: &mut Offscreen| {
+            let mut sent = Vec::new();
+            drain(&mut h.app, |effect| {
+                if let Effect::Window(WIN, WindowEffect::SetBackdrop { blur, glass }) = effect {
+                    sent.push((blur, glass));
+                }
+            });
+            sent
+        };
+        assert_eq!(backdrops(&mut h), []);
+        let reload = |h: &mut Offscreen, blur: bool, opacity: f32| {
+            h.app.config.window.background_blur = blur;
+            h.app.config.window.background_opacity = opacity;
+            h.app.apply_config(&reload::Changes {
+                window: true,
+                ..Default::default()
+            });
+            backdrops(h)
+        };
+        assert_eq!(reload(&mut h, true, 1.0), [], "不透明时不模糊");
+        assert_eq!(reload(&mut h, true, 0.8), [(true, None)]);
+        assert_eq!(reload(&mut h, true, 0.6), [], "没变时不重发");
+        h.app.set_force_opaque(WIN, true);
+        assert_eq!(backdrops(&mut h), [(false, None)], "全屏、减少透明度");
+        h.app.set_force_opaque(WIN, false);
+        assert_eq!(backdrops(&mut h), [(true, None)]);
+        assert_eq!(reload(&mut h, false, 0.6), [(false, None)]);
     }
 
     /// 改名作用于 tab：tab 里每个 pane 都显示这个名字，焦点换到哪个 pane 都一样。

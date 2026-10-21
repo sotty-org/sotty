@@ -73,6 +73,13 @@ pub enum WindowEffect {
         rgb: [u8; 3],
         opacity: f32,
     },
+    /// Metal 层下面的背景（kelp-render.md §7.7）。`blur`：整个窗口下面垫一层模糊（只在背景透明时
+    /// 为 true）。`glass`：玻璃侧栏占的矩形，逻辑 pt，相对 view 左上角；None 时不显示。只在变化时发，
+    /// 两样都关时（默认）一次也不发，前端也就不建这一层。
+    SetBackdrop {
+        blur: bool,
+        glass: Option<Rect>,
+    },
     SetCursor(CursorShape),
     /// 输入法候选窗对准的位置，逻辑 pt，相对 view 左上角。只在变化时发。
     SetImeRect(Rect),
@@ -132,6 +139,11 @@ impl std::fmt::Debug for WindowEffect {
                 .debug_struct("SetBackground")
                 .field("rgb", rgb)
                 .field("opacity", opacity)
+                .finish(),
+            Self::SetBackdrop { blur, glass } => f
+                .debug_struct("SetBackdrop")
+                .field("blur", blur)
+                .field("glass", glass)
                 .finish(),
             Self::SetCursor(shape) => f.debug_tuple("SetCursor").field(shape).finish(),
             Self::SetImeRect(rect) => f.debug_tuple("SetImeRect").field(rect).finish(),

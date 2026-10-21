@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kelp_core::{Cell, Color, CursorShape, Palette, RenderSnapshot, Rgb, ViewPoint};
-use kelp_render::ui::Rect;
+use kelp_render::ui::{Rect, RectStyle, Rgba, UiList};
 use kelp_render::{
-    FontConfig, FrameOutcome, GlyphConfig, GpuContext, PaneView, RenderConfig, Renderer,
+    FontConfig, Frame, FrameOutcome, GlyphConfig, GpuContext, PaneView, RenderConfig, Renderer,
 };
 
 const SCALE: f64 = 2.0;
@@ -138,11 +138,21 @@ impl Image {
 }
 
 fn draw(r: &mut Renderer, snap: &mut RenderSnapshot) -> Image {
+    draw_with(r, snap, |_| {})
+}
+
+/// 画完 pane 以后再交给 `then` 往这一帧里加东西（挖洞、UI）
+fn draw_with(
+    r: &mut Renderer,
+    snap: &mut RenderSnapshot,
+    mut then: impl FnMut(&mut Frame),
+) -> Image {
     let mut pane = PaneView::default();
     for _ in 0..50 {
         let rect = r.window_rect();
         let mut f = r.begin_frame();
         f.pane(&mut pane, snap, rect);
+        then(&mut f);
         match f.present() {
             FrameOutcome::Presented(_) => {
                 let (w, _, px) = r.read_offscreen().unwrap();
@@ -374,4 +384,79 @@ fn block_cursor_stays_opaque() {
     let (cw, ch) = (m.cell_w as usize, m.cell_h as usize);
     let c = img.at(pad + 10 * cw + cw / 2, pad + ch + ch / 2);
     assert_eq!(c[3], 255, "光标 {c:?}");
+}
+
+/// 玻璃侧栏（kelp-render.md §7.7）：`see_through` 时不透明度是 1 也能把一块挖成全透明，之后画的 UI
+/// 按预乘叠在洞上；洞外和没挖洞时完全一样。不 `see_through`、不透明度也是 1 时挖洞什么也不做
+#[test]
+fn clear_rect_leaves_a_hole_that_ui_draws_over() {
+    // 逻辑 pt：左边 20 pt 宽的一条，盖住第一行开头的字
+    let hole = Rect::new(0.0, 0.0, 20.0, 30.0);
+    let (solid, half) = (Rgba::new(200, 100, 50, 255), Rgba::new(200, 100, 50, 128));
+    let paint = |f: &mut Frame, ui: &mut UiList| {
+        f.clear_rect(hole);
+        f.ui(ui);
+    };
+    let mut r = renderer(BG, 1.0);
+    let mut ui = UiList::new(r.text_measurer());
+    ui.rect(
+        Rect::new(2.0, 2.0, 6.0, 6.0),
+        RectStyle {
+            fill: Some(solid),
+            ..Default::default()
+        },
+    );
+    ui.rect(
+        Rect::new(10.0, 2.0, 6.0, 6.0),
+        RectStyle {
+            fill: Some(half),
+            ..Default::default()
+        },
+    );
+    let plain = draw_with(&mut r, &mut snapshot(BG), |f| f.ui(&mut ui));
+    // 不 see_through：surface 不透明，挖洞没有效果
+    let ignored = draw_with(&mut r, &mut snapshot(BG), |f| paint(f, &mut ui));
+    assert_eq!(max_diff(&ignored, &plain), 0);
+
+    r.set_see_through(true);
+    let img = draw_with(&mut r, &mut snapshot(BG), |f| paint(f, &mut ui));
+    let px = |x: f32, y: f32| img.at((x * SCALE as f32) as usize, (y * SCALE as f32) as usize);
+    // 洞里没有 UI 的地方全透明，原来的字也挖掉了
+    for y in 0..(30.0 * SCALE) as usize {
+        for x in 0..(20.0 * SCALE) as usize {
+            let inside = |rx: f32| {
+                (rx * 2.0..(rx + 6.0) * 2.0).contains(&(x as f32))
+                    && (4.0..16.0).contains(&(y as f32))
+            };
+            if !inside(2.0) && !inside(10.0) {
+                assert_eq!(img.at(x, y), [0, 0, 0, 0], "({x}, {y})");
+            }
+        }
+    }
+    // 不透明的 UI 照常；半透明的按预乘叠在洞上：(c·a, a)
+    assert_eq!(px(5.0, 5.0), [200, 100, 50, 255]);
+    let h = px(13.0, 5.0);
+    assert_eq!(h[3], 128, "{h:?}");
+    for (got, c) in h[..3].iter().zip([200u32, 100, 50]) {
+        assert!((*got as i32 - (c * 128 / 255) as i32).abs() <= 1, "{h:?}");
+    }
+    // 洞外和不挖洞时逐像素一样
+    let w = plain.w;
+    let hole_px = |i: usize| (i % w) < (20.0 * SCALE) as usize && (i / w) < (30.0 * SCALE) as usize;
+    for (i, (a, b)) in img
+        .px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(plain.px.as_chunks::<4>().0)
+        .enumerate()
+    {
+        if !hole_px(i) {
+            assert_eq!(a, b, "pixel {i}");
+        }
+    }
+    // 关掉以后回到不透明，挖洞又没效果
+    r.set_see_through(false);
+    let back = draw_with(&mut r, &mut snapshot(BG), |f| paint(f, &mut ui));
+    assert_eq!(max_diff(&back, &plain), 0);
 }

@@ -59,6 +59,9 @@ struct FrontWindow {
     /// sheet 的完成回调也要清掉它，所以放在共享的槽里（回调只拿弱引用）。
     #[cfg(target_os = "macos")]
     sheet: Rc<RefCell<Option<(u64, kelp_platform::Sheet)>>>,
+    /// Metal 层下面的模糊和玻璃侧栏（[`WindowEffect::SetBackdrop`]），第一次要用时才建。
+    #[cfg(target_os = "macos")]
+    backdrop: Option<kelp_platform::Backdrop>,
 }
 
 #[cfg(target_os = "macos")]
@@ -341,6 +344,8 @@ impl App {
             window,
             #[cfg(target_os = "macos")]
             sheet: Rc::default(),
+            #[cfg(target_os = "macos")]
+            backdrop: None,
         });
         #[cfg(target_os = "macos")]
         {
@@ -377,8 +382,9 @@ impl App {
         }
     }
 
-    /// 透明背景要不要暂时退回不透明（原生全屏、"减少透明度"），推给 Session。每轮推一次，只读
-    /// 窗口的 styleMask 和缓存：进出全屏都有 Resized，"减少透明度"变了有 `display_options` 叫醒。
+    /// 透明背景要不要暂时退回不透明（原生全屏、"减少透明度"），能不能用玻璃侧栏（系统有
+    /// `NSGlassEffectView`、没开"减少透明度"），推给 Session。每轮推一次，只读窗口的 styleMask 和
+    /// 缓存：进出全屏都有 Resized，"减少透明度"变了有 `display_options` 叫醒。
     #[cfg(target_os = "macos")]
     fn sync_force_opaque(&mut self) {
         if let (Some(id), Some(view)) = (self.window.as_ref().map(|w| w.id), self.ns_view()) {
@@ -389,6 +395,8 @@ impl App {
             // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
             let opaque = reduce || unsafe { kelp_platform::in_native_fullscreen(view) };
             self.session.set_force_opaque(id, opaque);
+            self.session
+                .set_glass_available(id, !reduce && kelp_platform::glass_available());
         }
     }
 
@@ -546,6 +554,26 @@ impl App {
                 }
                 #[cfg(not(target_os = "macos"))]
                 let _ = (rgb, opacity);
+            }
+            WindowEffect::SetBackdrop { blur, glass } => {
+                #[cfg(target_os = "macos")]
+                if let Some(view) = ns_view {
+                    if w.backdrop.is_none() {
+                        // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+                        w.backdrop = unsafe { kelp_platform::Backdrop::new(view) };
+                    }
+                    if let Some(b) = &mut w.backdrop {
+                        let glass = glass.map(|r| kelp_platform::Rect {
+                            x: r.x as f64,
+                            y: r.y as f64,
+                            w: r.w as f64,
+                            h: r.h as f64,
+                        });
+                        b.set(blur, glass);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = (blur, glass);
             }
             WindowEffect::SetCursor(shape) => w.window.set_cursor(match shape {
                 CursorShape::Default => CursorIcon::Default,

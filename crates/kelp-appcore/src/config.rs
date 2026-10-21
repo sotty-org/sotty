@@ -41,6 +41,7 @@ pub struct Config {
     pub text: Text,
     pub cursor: Cursor,
     pub window: WindowConfig,
+    pub sidebar: SidebarConfig,
     pub shell: ShellConfig,
 }
 
@@ -97,6 +98,16 @@ pub struct WindowConfig {
     /// 终端默认背景的不透明度，0–1，1 是不透明（kelp-render.md §7.6）。程序设了背景色的格子、
     /// 文字、tab 栏和侧栏不受影响。
     pub background_opacity: f32,
+    /// 背景透明时把后面的桌面模糊掉（`NSVisualEffectView`，kelp-render.md §7.7）。不透明度是 1、
+    /// 全屏或开了"减少透明度"时不起作用。
+    pub background_blur: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidebarConfig {
+    /// 竖排 tab 的侧栏用 Liquid Glass（`NSGlassEffectView`，macOS 26 起，kelp-render.md §7.7）。
+    /// 系统没有这个 API 或开了"减少透明度"时退回纯色。
+    pub glass: bool,
 }
 
 /// `window.unfocused_split_fill`。
@@ -136,7 +147,9 @@ impl Default for Config {
                 unfocused_split_opacity: split_chrome::DEFAULT_UNFOCUSED_OPACITY,
                 unfocused_split_fill: SplitFill::Color(split_chrome::DEFAULT_UNFOCUSED_FILL),
                 background_opacity: 1.0,
+                background_blur: false,
             },
+            sidebar: SidebarConfig { glass: true },
             shell: ShellConfig { integration: true },
         }
     }
@@ -159,8 +172,10 @@ const KNOWN: &[(&str, &[&str])] = &[
             "unfocused_split_opacity",
             "unfocused_split_fill",
             "background_opacity",
+            "background_blur",
         ],
     ),
+    ("sidebar", &["glass"]),
     ("shell", &["integration"]),
 ];
 
@@ -625,6 +640,9 @@ fn parse_full(
             config.window.background_opacity = opacity;
         }
     }
+    if let Some(blur) = window.boolean("background_blur", p) {
+        config.window.background_blur = blur;
+    }
     if let Some(fill) = window.string("unfocused_split_fill", p) {
         match parse_split_fill(&fill) {
             Some(fill) => config.window.unfocused_split_fill = fill,
@@ -637,6 +655,11 @@ fn parse_full(
                 ),
             ),
         }
+    }
+
+    let sidebar = Section::new(&table, "sidebar", p);
+    if let Some(glass) = sidebar.boolean("glass", p) {
+        config.sidebar.glass = glass;
     }
 
     let shell = Section::new(&table, "shell", p);
@@ -708,6 +731,9 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
         ("window", "background_opacity") => {
             c.window.background_opacity = p.window.background_opacity
         }
+        ("window", "background_blur") => c.window.background_blur = p.window.background_blur,
+        ("sidebar", "") => c.sidebar = p.sidebar.clone(),
+        ("sidebar", "glass") => c.sidebar.glass = p.sidebar.glass,
         ("shell", "") => c.shell = p.shell.clone(),
         ("shell", "integration") => c.shell.integration = p.shell.integration,
         _ => debug_assert!(false, "no previous value for {section}.{key}"),
@@ -991,6 +1017,16 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
         "Opacity of the terminal background, from 0 to 1 (opaque). Text and colored cells stay opaque.",
     ),
     (
+        "window",
+        "background_blur",
+        "Blur the desktop behind the terminal when background_opacity is below 1.",
+    ),
+    (
+        "sidebar",
+        "glass",
+        "Show the tab sidebar on Liquid Glass. Needs macOS 26 or later; without it, or with Reduce Transparency on, the sidebar is solid.",
+    ),
+    (
         "shell",
         "integration",
         "Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.",
@@ -1056,6 +1092,8 @@ fn default_text(c: &Config, section: &str, key: &str) -> String {
             string(&split_fill_name(c.window.unfocused_split_fill))
         }
         ("window", "background_opacity") => c.window.background_opacity.to_string(),
+        ("window", "background_blur") => c.window.background_blur.to_string(),
+        ("sidebar", "glass") => c.sidebar.glass.to_string(),
         ("shell", "integration") => c.shell.integration.to_string(),
         _ => unreachable!("no template value for {section}.{key}"),
     }
@@ -1527,6 +1565,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reloaded.config.window.background_opacity, 0.8);
+    }
+
+    /// 玻璃侧栏默认开，背景模糊默认关；写错类型时重载保留旧值，整节写错也一样。
+    #[test]
+    fn glass_and_blur_settings() {
+        let d = Config::default();
+        assert!(d.sidebar.glass);
+        assert!(!d.window.background_blur);
+        let loaded = parse("[window]\nbackground_blur = true\n[sidebar]\nglass = false\n");
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert!(loaded.config.window.background_blur);
+        assert!(!loaded.config.sidebar.glass);
+
+        let mut previous = Config::default();
+        previous.window.background_blur = true;
+        previous.sidebar.glass = false;
+        for text in [
+            "[window]\nbackground_blur = \"yes\"\n[sidebar]\nglass = 1\n",
+            "sidebar = 1\n[window]\nbackground_blur = 0\n",
+        ] {
+            let reloaded = parse_text(text, &previous, KEEP_PREVIOUS).unwrap();
+            assert!(reloaded.config.window.background_blur, "{text}");
+            assert!(!reloaded.config.sidebar.glass, "{text}");
+            assert_eq!(
+                reloaded.problems.len(),
+                2,
+                "{text}: {:?}",
+                reloaded.problems
+            );
+        }
+
+        let template = template();
+        assert!(template.contains("# [sidebar]\n"), "{template}");
+        assert!(template.contains("# glass = true\n"), "{template}");
+        assert!(
+            template.contains("# background_blur = false\n"),
+            "{template}"
+        );
     }
 
     #[test]

@@ -58,3 +58,8 @@ harness = false
 [[test]]
 name = "macos_inline_field"
 harness = false
+
+# Metal 层下面的背景容器（模糊、玻璃侧栏）。不开窗口，只查 view 和 layer 的结构；AppKit 要在主线程上用。
+[[test]]
+name = "macos_backdrop"
+harness = false
