@@ -1,0 +1,12 @@
+[package]
+name = "kelp-appcore"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+# tests/deps.rs 读 `cargo metadata` 的输出。
+serde_json = "1.0.154"

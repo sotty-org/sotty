@@ -1,0 +1,156 @@
+//! kelp-appcore 和 kelp-ffi 的依赖图里不能有 winit 和 objc2-app-kit（`docs/design/macos-shell.md`
+//! §2.2）：它们要能链进 Swift 外壳，那边由 AppKit 自己管窗口和事件循环。
+//!
+//! 读 `cargo metadata` 的解析结果，从这两个 crate 出发，沿普通依赖和构建依赖走（dev 依赖不链进
+//! 产物，不算），所有平台都算。features 按整个 workspace 合并后的结果，只会多报、不会漏报。
+
+use std::collections::{HashMap, VecDeque};
+use std::process::Command;
+
+use serde_json::Value;
+
+const FORBIDDEN: &[&str] = &["winit", "objc2-app-kit"];
+
+/// 要检查的 crate。kelp-ffi 第 1 阶段才建，建了以后自动检查。
+const CHECKED: &[&str] = &["kelp-appcore", "kelp-ffi"];
+
+struct Graph {
+    names: HashMap<String, String>,
+    /// 包 id → 普通依赖和构建依赖的包 id。
+    edges: HashMap<String, Vec<String>>,
+}
+
+impl Graph {
+    fn load() -> Graph {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml");
+        let out = Command::new(cargo)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--manifest-path",
+                manifest,
+            ])
+            .output()
+            .expect("run cargo metadata");
+        assert!(
+            out.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Graph::parse(&serde_json::from_slice(&out.stdout).expect("metadata is JSON"))
+    }
+
+    fn parse(meta: &Value) -> Graph {
+        let names = meta["packages"]
+            .as_array()
+            .expect("packages")
+            .iter()
+            .map(|p| (str_of(&p["id"]), str_of(&p["name"])))
+            .collect();
+        let edges = meta["resolve"]["nodes"]
+            .as_array()
+            .expect("resolve.nodes")
+            .iter()
+            .map(|node| {
+                let deps = node["deps"]
+                    .as_array()
+                    .expect("deps")
+                    .iter()
+                    .filter(|dep| {
+                        dep["dep_kinds"]
+                            .as_array()
+                            .expect("dep_kinds")
+                            .iter()
+                            .any(|k| k["kind"].as_str() != Some("dev"))
+                    })
+                    .map(|dep| str_of(&dep["pkg"]))
+                    .collect();
+                (str_of(&node["id"]), deps)
+            })
+            .collect();
+        Graph { names, edges }
+    }
+
+    fn id_of(&self, name: &str) -> Option<&str> {
+        self.names
+            .iter()
+            .find(|(_, n)| n.as_str() == name)
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// 从 `root` 能走到的禁用包，每个给出一条最短的依赖链（包名）。
+    fn forbidden_from(&self, root: &str) -> Vec<Vec<String>> {
+        let mut parent: HashMap<&str, &str> = HashMap::new();
+        let mut queue = VecDeque::from([root]);
+        let mut found = Vec::new();
+        while let Some(id) = queue.pop_front() {
+            if FORBIDDEN.contains(&self.names[id].as_str()) {
+                let mut chain = vec![self.names[id].clone()];
+                let mut at = id;
+                while let Some(&p) = parent.get(at) {
+                    chain.push(self.names[p].clone());
+                    at = p;
+                }
+                chain.reverse();
+                found.push(chain);
+                continue;
+            }
+            for dep in self.edges.get(id).into_iter().flatten() {
+                if dep != root && !parent.contains_key(dep.as_str()) {
+                    parent.insert(dep, id);
+                    queue.push_back(dep);
+                }
+            }
+        }
+        found
+    }
+}
+
+fn str_of(v: &Value) -> String {
+    v.as_str().expect("a string").to_owned()
+}
+
+#[test]
+fn appcore_and_ffi_do_not_depend_on_winit_or_appkit() {
+    let graph = Graph::load();
+    assert!(
+        graph.id_of("kelp-appcore").is_some(),
+        "kelp-appcore is not in the workspace"
+    );
+    for name in CHECKED {
+        let Some(id) = graph.id_of(name) else {
+            continue;
+        };
+        let found = graph.forbidden_from(id);
+        assert!(
+            found.is_empty(),
+            "{name} must not depend on {FORBIDDEN:?}:\n{}",
+            found
+                .iter()
+                .map(|chain| chain.join(" -> "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+}
+
+/// 检查本身要能抓到：winit 前端（kelp-app）就依赖 winit。
+#[test]
+fn the_check_finds_winit_in_the_winit_frontend() {
+    let graph = Graph::load();
+    let found = graph.forbidden_from(graph.id_of("kelp-app").expect("kelp-app"));
+    assert!(
+        found.iter().any(|chain| chain == &["kelp-app", "winit"]),
+        "{found:?}"
+    );
+}
+
+/// dev 依赖不算：kelp-render 的测试用 winit 和 objc2-app-kit 开窗口、建 NSView，产物里没有它们。
+#[test]
+fn dev_dependencies_do_not_count() {
+    let graph = Graph::load();
+    let found = graph.forbidden_from(graph.id_of("kelp-render").expect("kelp-render"));
+    assert!(found.is_empty(), "{found:?}");
+}
