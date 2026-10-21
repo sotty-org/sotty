@@ -485,7 +485,11 @@ pub enum FrameOutcome {
 
 - 一帧画几个 pane（分屏，`docs/design/splits.md`）时：
   - `FrameOutcome` 里的统计是所有 pane 的合计；
-  - 清屏色取第一个 pane 的默认背景。之后的 pane 背景不同时（程序用 OSC 11 改过），`Frame::pane` 先用它自己的背景色填满 `rect`。颜色相同时不填，不多画一遍。
+  - 清屏色（orchestrator 定）：
+    - 只有一个 pane 时，用这个 pane 的默认背景，和以前一样。
+    - 有多个 pane 时，用主题的 `terminal.bg`，不取某一个 pane 的颜色，免得结果随绘制顺序变化。分隔线下面和窗口边缘露出的也是主题色。
+  - 背景和清屏色不同的 pane（程序用 OSC 11 改过），先用自己的背景色填满 `rect`，再画网格。颜色相同时不填，不多画一遍。
+  - 约定：在 pane 之前画的 UI（`Frame::ui`）不能和 pane 的 `rect` 重叠，因为 pane 的底色会把它盖掉。
   - 测试在 `tests/splits.rs`，golden 是 `splits.png`。
 
 `kelp-render` 只依赖 `wgpu`（它重新导出了 `raw-window-handle`），**不依赖 winit**。UI 已定为混合模式（`docs/design/kelp-core.md` 末尾）：窗口、菜单、通知、无障碍用原生，tab 栏、侧栏、会话面板用 wgpu 自绘，所以 Renderer 提供 §7.4 的 UI 图层。
@@ -661,6 +665,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     "往 text 混"的 text 是明确写的 `ui.text`，没写就是 foreground。
   - 失焦时活动 tab 要认得出来：tab_active 和 chrome_background_inactive 的对比度至少 1.1。不够时调推导出来的那一方：优先调失焦底色（活动 tab 是主题的重点，而且常常已经是纯白、纯黑），先往远离活动 tab 的方向，到头不够再往另一边；失焦底色是主题写明的（或者怎么调都不够）才用同样的办法调活动 tab；两者都写明、调不开就记一条问题。失焦底色是推导色时一定能拉开：推到纯黑或纯白，和任何颜色的对比度都超过 4.5。Kelp Light 的中点 #f6f6f8 对白色活动 tab 只有约 1.08，会被拉到 1.1。
   - 对比度下限（WCAG）：text 对 chrome、tab_active 和失焦的 chrome ≥ 4.5，text_dim、accent、状态色对 chrome 和失焦的 chrome ≥ 3。推导出的颜色不够时调亮度，取刚好达标的最小调整：先往主题的方向（深色往白、浅色往黑），到头也不够（中灰背景，例如 #808080 上白字最多 3.9:1）再往另一边；两边都不够（text 要同时压在一深一浅两种背景上）就记一条 ThemeProblem。明确写的颜色不动，不够也只记问题。
+  - 已知差异：macOS 26+ 上第 4a 阶段改成原生 chrome（Liquid Glass）以后，玻璃不染主题色（orchestrator 定，跟 HIG，见 `docs/research/liquid-glass.md`）。`chrome_background`、`chrome_background_inactive`、`tab_active_background`、`tab_hover_background`、`border` 这些 tab 栏和侧栏的颜色在那里不起作用，只管 macOS 14/15 的退路和第 4a 阶段之前的自绘 tab 栏（Win/Linux 一直用）。终端的颜色（`terminal`）和分屏用到的 `separator`、`accent` 不受影响。
   - ThemeProblem 的 message 会原样显示给用户，用英文（小写开头的短句，不加句号），路径前缀由 app 加。
   - 明暗用 `kelp_core::Appearance`：`[meta] appearance`，没写时按背景亮度判断（`Appearance::from_background`），通过 `palette()` 交给内核应答 DSR 996。
 - 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。

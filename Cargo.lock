@@ -1145,6 +1145,7 @@ dependencies = [
  "notify",
  "objc2 0.6.5",
  "objc2-quartz-core 0.3.2",
+ "png",
  "serde_json",
  "tempfile",
  "toml",
