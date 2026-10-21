@@ -978,7 +978,7 @@ impl Session {
         }
     }
 
-    /// 右键菜单的 "Move tabs to …"：写进配置文件，然后马上重载，不等文件监视。新位置由重载
+    /// 右键菜单的 "Move Tabs to …"：写进配置文件，然后马上重载，不等文件监视。新位置由重载
     /// 用上（`apply_config` 重新划分窗口，侧栏宽度照 `sidebar_width`）。
     fn move_tabs(&mut self, placement: TabPlacement) {
         use crate::tab_position::SaveError;

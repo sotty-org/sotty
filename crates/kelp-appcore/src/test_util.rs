@@ -72,7 +72,8 @@ mod tests {
 /// - 既能当介词又能当副词的词（[`EITHER`]），作短语动词的一部分时大写（"Set Up"、"Log In"、
 ///   "Scroll Up One Page"），作介词时小写（"Move Tabs to the Top"），这里两种都接受；
 /// - 以小写字母开头的专名（[`LOWERCASE_NAMES`]，比如 macOS）照原样写，写成别的大小写算错；
-/// - 带连字符的词每段分开检查（"Built-In"）；
+/// - 带连字符的词每段分开检查（"Pre-Installed"）；首尾规则只管标题的第一段和最后一段（"Up-to-Date"）；
+/// - 词两边的标点不算（"(zsh)"）；
 /// - 数字（"Select Tab 1"）不管；末尾的 "…" 和 "?" 不算词的一部分。
 pub fn title_style(title: &str) -> Result<(), String> {
     if title.ends_with('!') {
@@ -81,26 +82,30 @@ pub fn title_style(title: &str) -> Result<(), String> {
     let words: Vec<&str> = title.trim_end_matches(['…', '?']).split(' ').collect();
     let last = words.len() - 1;
     for (i, word) in words.iter().enumerate() {
+        // 词两边的标点不算（"(zsh)"、"Tabs,"）
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
         if word.is_empty() {
-            return Err(format!("{title:?} has an empty word"));
+            continue;
         }
         if let Some(name) = LOWERCASE_NAMES
             .iter()
             .find(|name| name.eq_ignore_ascii_case(word))
         {
-            if name != word {
+            if name != &word {
                 return Err(format!("{title:?}: write {word:?} as {name:?}"));
             }
             continue;
         }
-        let edge = i == 0 || i == last;
-        for part in word.split('-') {
+        let parts: Vec<&str> = word.split('-').collect();
+        for (j, part) in parts.iter().enumerate() {
             let Some(first) = part.chars().next() else {
                 return Err(format!("{title:?}: {word:?} has an empty part"));
             };
             if !first.is_alphabetic() {
                 continue;
             }
+            // 首尾规则只管整个标题的第一段和最后一段："Up-to-Date" 里的 "to" 照常小写
+            let edge = (i == 0 && j == 0) || (i == last && j == parts.len() - 1);
             let lower = part.to_lowercase();
             let ok = if edge {
                 first.is_uppercase()
@@ -149,7 +154,11 @@ fn title_style_follows_the_hig_rules() {
         "Log In",
         "Sign in with Passkey",
         "Built-In Themes",
+        "Built-in Display",
         "Scroll to Top",
+        "Up-to-Date",
+        "Keep Up-to-Date",
+        "Use the Login Shell (zsh)",
     ] {
         assert_eq!(title_style(ok), Ok(()), "{ok}");
     }
@@ -162,8 +171,10 @@ fn title_style_follows_the_hig_rules() {
         "Something to",
         "Import From iTerm2",
         "Copy With Formatting",
-        "Built-in Themes",
+        "Pre-installed Themes",
         "Macos Settings",
+        "Up-To-Date",
+        "Use the Login Shell (Zsh)",
     ] {
         assert!(title_style(bad).is_err(), "{bad}");
     }
