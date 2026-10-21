@@ -204,7 +204,7 @@ fn pid_of(name: &str) -> Option<u32> {
 }
 
 /// 进程还在不在。不确定的（pid 超出范围、没权限发信号）都算在。
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return true;
     };

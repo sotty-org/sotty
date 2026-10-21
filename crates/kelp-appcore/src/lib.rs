@@ -23,6 +23,7 @@ pub mod ipc;
 pub mod main_queue;
 pub mod mouse;
 pub mod pane;
+pub mod paste;
 pub mod probe;
 pub mod reload;
 pub mod sanitize;

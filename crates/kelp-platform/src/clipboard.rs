@@ -1,0 +1,47 @@
+//! 读系统剪贴板，给 Cmd+V 用（`docs/research/paste-image.md`）。先 [`clipboard_snapshot`] 看有哪些
+//! 类型，交给 `kelp_appcore::paste::choose` 选来源，再只读选中的那一种。
+//!
+//! macOS 用 NSPasteboard，能读文件、文本和图片。其他平台暂时用 arboard，只报文本。
+
+pub use kelp_appcore::paste::{ClipboardKinds, ClipboardSnapshot};
+
+#[cfg(target_os = "macos")]
+pub use crate::macos::clipboard::{
+    clipboard_read_file_urls, clipboard_read_png, clipboard_read_text, clipboard_snapshot,
+};
+
+#[cfg(not(target_os = "macos"))]
+pub use fallback::{
+    clipboard_read_file_urls, clipboard_read_png, clipboard_read_text, clipboard_snapshot,
+};
+
+#[cfg(not(target_os = "macos"))]
+mod fallback {
+    use std::path::PathBuf;
+
+    use super::{ClipboardKinds, ClipboardSnapshot};
+
+    /// arboard 没有版本号，`change_count` 总是 0；只要剪贴板里有文本就报 TEXT。
+    pub fn clipboard_snapshot() -> ClipboardSnapshot {
+        let kinds = match clipboard_read_text() {
+            Some(_) => ClipboardKinds::TEXT,
+            None => ClipboardKinds::empty(),
+        };
+        ClipboardSnapshot {
+            change_count: 0,
+            kinds,
+        }
+    }
+
+    pub fn clipboard_read_file_urls() -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    pub fn clipboard_read_text() -> Option<String> {
+        arboard::Clipboard::new().ok()?.get_text().ok()
+    }
+
+    pub fn clipboard_read_png() -> Option<Vec<u8>> {
+        None
+    }
+}

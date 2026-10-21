@@ -1,5 +1,6 @@
 //! macOS 实现（objc2 + AppKit）。所有 AppKit 调用都要在主线程上，入口用 `MainThreadMarker` 保证。
 
+pub(crate) mod clipboard;
 mod dialog;
 mod dock;
 mod menu;
