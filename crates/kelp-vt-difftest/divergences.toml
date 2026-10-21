@@ -136,7 +136,7 @@ sequence = '没有 scrollback 的屏幕（alt screen，或者 scrollback 设成 
 ghostty = "【事实，difftest 实测，20x6、每格 8×16，alt screen 和 scrollback 0 字节的主屏都一样】锚点所在的行滚出屏幕以后，摆放被挪到左上角 (0,0) 不动，换行 3 次之后图整个滚出去了，摆放还在 (0,0)，图片也还在"
 alacritty = "不支持 kitty 图片"
 kelp = "own"
-reason = "摆放跟着内容上移（视口行号变成 -1、-2），还在屏幕上的下半截照画；整张图都滚出屏幕（结束行 ≤ 最老一行）时在下一次修剪删掉摆放，图片数据按没有摆放的图保留。钉在左上角会把图画在不相干的内容上。有 scrollback 的屏幕仍按锚点修剪（锚点所在的行被修剪掉就删）；按"有没有 scrollback"判断，不按"是不是 alt screen"（复查发现主屏 scrollback 为 0 时原先仍按锚点修剪）。orchestrator 定，用户可推翻"
+reason = "摆放跟着内容上移（视口行号变成 -1、-2），还在屏幕上的下半截照画；整张图都滚出屏幕（结束行 ≤ 最老一行）时在下一次修剪删掉摆放，图片数据按没有摆放的图保留。钉在左上角会把图画在不相干的内容上。有 scrollback 的屏幕仍按锚点修剪（锚点所在的行被修剪掉就删）；按“有没有 scrollback”判断，不按“是不是 alt screen”（复查发现主屏 scrollback 为 0 时原先仍按锚点修剪）。orchestrator 定，用户可推翻"
 status = "decided"
 found_by = "dev/kelp-vt-followups 复查：每滚一行就删行时，图片在第一次滚动后就没了"
 
@@ -219,3 +219,23 @@ kelp = "own"
 reason = "kelp 的行没有 wrap_continuation 标记，用“上一行 WRAPPED”代替；IL / DL 把行挪开以后两者不再等价，kelp 会把第 0 行的 spacer head 清掉。spacer head 显示为空格，屏幕上看不出区别"
 status = "decided"
 found_by = "dev/kelp-vt-dch 复查（随机差分）"
+
+[[divergence]]
+id = "zero-width-at-edge-nowrap"
+sequence = '20 列：\e[?2027l\e[?7l0123456789abcdefghiź'
+ghostty = "U+0301 挂到倒数第二格的 i 上：…ghíz。2027 关时零宽字符走 Terminal.zig:1500，left = wraparound 且 pending_wrap 时取 0、否则取 1；DECAWM 关时 print 写满最后一列照样设 pending_wrap（:1610），但这里不看它，挂到光标左边一格。2027 开时 libghostty 和 kelp 一样（实测）"
+alacritty = "未比较"
+kelp = "own"
+reason = "DECAWM 关、写满最后一列时，刚写的字就在光标下，组合字符应该挂到它上面：…ghiź。libghostty 自己在 2027 开时就是这样处理的（Terminal.zig:1302-1311：DECAWM 关、光标在最后一列时，看光标格里有没有字，有字就取 0）。2027 默认开，只有应用自己关掉 2027 才会碰到。orchestrator 定"
+status = "decided"
+found_by = "2027 实现时的随机 cluster 差分（clusters.rs）"
+
+[[divergence]]
+id = "vs-after-modifier-base"
+sequence = '\e[?2027l👍️'
+ghostty = "VS16 丢掉，👍 保持单个码点。2027 关时 VS15/VS16 只挂在 grapheme_break 为 extended_pictographic 的字符上（Terminal.zig:1524-1528）；uucode 把 Emoji_Modifier_Base（👍 这类）从 extended_pictographic 里分出来单独归成 emoji_modifier_base，所以这些字符后面的 VS 被丢掉"
+alacritty = "未比较"
+kelp = "own"
+reason = "👍 是 Extended_Pictographic，emoji-variation-sequences.txt 里也有 1F44D FE0E / FE0F，VS 应该挂上去。【事实，实测】2027 开时同样的输入，libghostty 会把 VS16 挂上去，和 kelp 一样。【推断】2027 关时丢掉是 uucode 归类带来的副作用，不是有意的。只影响 2027 关的情况。orchestrator 定"
+status = "decided"
+found_by = "2027 实现时的随机 cluster 差分（clusters.rs）"

@@ -105,6 +105,20 @@ impl Ghostty {
                 let p = value.map_or(ptr::null(), |v| v as *const usize as *const c_void);
                 check(ghostty_terminal_set(t, opt, p), "ghostty_terminal_set");
             };
+            // 2027 默认打开，RIS 之后也是开：和 Ghostty app（grapheme-width-method = unicode）、和
+            // kelp-vt 的默认一致。libghostty-vt 自己默认关。
+            let grapheme = GhosttyTerminalModeConfig {
+                mode: 2027,
+                value: true,
+            };
+            check(
+                ghostty_terminal_set(
+                    t,
+                    GHOSTTY_TERMINAL_OPT_MODE_DEFAULT,
+                    &grapheme as *const GhosttyTerminalModeConfig as *const c_void,
+                ),
+                "ghostty_terminal_set",
+            );
             match scrollback {
                 Scrollback::Bytes(n) => {
                     set(GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, None);

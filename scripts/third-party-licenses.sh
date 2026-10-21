@@ -34,6 +34,8 @@ onedark.vim (commit 47bec7a, One Dark theme)|kelp-render|crates/kelp-render/them
 Rosé Pine for Ghostty (commit d8b4ec0, Rosé Pine themes)|kelp-render|crates/kelp-render/themes/LICENSE-rose-pine
 Solarized (commit 62f656a, Solarized themes)|kelp-render|crates/kelp-render/themes/LICENSE-solarized
 Ghostty kitty placeholder diacritics table (commit 765ea37)|kelp-vt|crates/kelp-vt/LICENSE-GHOSTTY
+Ghostty character width rule (commit 765ea37, src/build/uucode_config.zig WidthComponent)|kelp-vt|crates/kelp-vt/LICENSE-GHOSTTY
+uucode 0.2.0 (commit 9d55524, character width rule)|kelp-vt|crates/kelp-vt/LICENSE-uucode
 VS Code shell integration scripts (commit 74481a3, zsh)|kelp-app|crates/kelp-app/shell-integration/zsh/LICENSE-vscode.txt
 '
 

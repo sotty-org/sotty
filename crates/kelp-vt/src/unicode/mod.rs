@@ -91,6 +91,25 @@ impl Props {
     pub fn has_emoji_variation(self) -> bool {
         self.0 & 1 << 9 != 0
     }
+
+    /// 接在 grapheme cluster 里时不占宽度（组合符、ZWJ、VS、肤色修饰符、韩文中声终声、Prepend 等）。
+    /// mode 2027 下，接上去的码点不是这一类，整个 cluster 就变成 2 格。
+    #[inline]
+    pub fn zero_in_grapheme(self) -> bool {
+        self.0 & 1 << 10 != 0
+    }
+
+    /// Emoji_Modifier_Base：后面可以跟肤色修饰符的 emoji，例如 👍。
+    #[inline]
+    pub fn emoji_modifier_base(self) -> bool {
+        self.0 & 1 << 11 != 0
+    }
+
+    /// Emoji_Modifier：肤色修饰符 U+1F3FB..U+1F3FF。
+    #[inline]
+    pub fn emoji_modifier(self) -> bool {
+        self.0 & 1 << 12 != 0
+    }
 }
 
 impl std::fmt::Debug for Props {
@@ -101,6 +120,9 @@ impl std::fmt::Debug for Props {
             .field("extended_pictographic", &self.extended_pictographic())
             .field("incb", &self.incb())
             .field("has_emoji_variation", &self.has_emoji_variation())
+            .field("zero_in_grapheme", &self.zero_in_grapheme())
+            .field("emoji_modifier_base", &self.emoji_modifier_base())
+            .field("emoji_modifier", &self.emoji_modifier())
             .finish()
     }
 }
@@ -111,6 +133,18 @@ pub fn props(c: char) -> Props {
     let block = tables::STAGE1[(cp >> tables::SHIFT) as usize] as usize;
     let low = (cp & ((1 << tables::SHIFT) - 1)) as usize;
     Props(tables::STAGE2[block << tables::SHIFT | low])
+}
+
+/// 不进断字状态机就能确定：单码点的 cluster `a` 和后面的 `b` 之间断开。覆盖批量写入里最常见的
+/// 情况：`b` 是 Other 或韩文音节、初声（L、LV、LVT），`a` 是 Other 或 LV、LVT、V、T，这些组合在
+/// UAX #29 里只能按 GB999 断开（GB6–GB8 只让 L 接音节、LV/V 接 V/T、LVT/T 接 T）。`a` 是 InCB
+/// Linker 时要排除：UCD 18 里有 GCB 为 Other 的 Linker（U+1CF5、U+1CF6），后面接 Consonant 时
+/// 按 GB9c 合并。
+#[inline]
+pub fn single_breaks_before(a: Props, b: Props) -> bool {
+    matches!(b.gcb(), Gcb::Other | Gcb::L | Gcb::LV | Gcb::LVT)
+        && matches!(a.gcb(), Gcb::Other | Gcb::LV | Gcb::LVT | Gcb::V | Gcb::T)
+        && a.incb() != InCB::Linker
 }
 
 /// 单个码点占几格。ASCII 走快路径，不查表。
@@ -127,6 +161,31 @@ pub fn width(c: char) -> u8 {
 mod tests {
     use super::*;
 
+    /// `single_breaks_before` 说断开的，断字状态机也必须断开。按属性值去重后两两检查。
+    #[test]
+    fn single_breaks_before_agrees_with_is_break() {
+        let seen: std::collections::BTreeSet<u16> = (0..=0x10ffff)
+            .filter_map(char::from_u32)
+            .map(|c| props(c).0)
+            .collect();
+        for &a in &seen {
+            for &b in &seen {
+                let (a, b) = (Props(a), Props(b));
+                if single_breaks_before(a, b) {
+                    assert!(
+                        is_break(&mut BreakState::start(a), a, b),
+                        "{:#06x} 后面接 {:#06x}",
+                        a.0,
+                        b.0
+                    );
+                }
+            }
+        }
+        // 快路径要覆盖 CJK 和韩文音节。
+        assert!(single_breaks_before(props('中'), props('文')));
+        assert!(single_breaks_before(props('가'), props('각')));
+    }
+
     #[test]
     fn widths() {
         let cases = [
@@ -137,6 +196,8 @@ mod tests {
             ('\u{ad}', 1),   // 软连字符
             ('\u{301}', 0),  // 组合重音
             ('\u{600}', 1),  // 阿拉伯数字符号：Prepend 的 Cf，可见
+            ('\u{fff9}', 1), // 行间注释符：不是 Default_Ignorable 的 Cf，可见
+            ('\u{2028}', 0), // 行分隔符
             ('\u{200b}', 0), // 零宽空格
             ('\u{200d}', 0), // ZWJ
             ('\u{fe0f}', 0), // VS16
@@ -145,13 +206,16 @@ mod tests {
             ('ｱ', 1), // 半角片假名
             ('한', 2),
             ('\u{1100}', 2), // 韩文初声
+            ('\u{115f}', 0), // 韩文初声填充符：Default_Ignorable
             ('\u{1160}', 0), // 韩文中声
             ('\u{11a8}', 0), // 韩文终声
             ('😀', 2),
             ('\u{2764}', 1),  // ❤ 默认文本呈现
-            ('\u{1f1e8}', 1), // 区域指示符单独出现
+            ('\u{1f1e8}', 2), // 区域指示符
             ('\u{2800}', 1),  // Braille spinner
             ('✳', 1),
+            ('\u{2e3a}', 2),  // 双连长破折号
+            ('\u{2e3b}', 2),  // 三连长破折号：封顶 2 格
             ('\u{20000}', 2), // CJK 扩展 B
             ('\u{3fffd}', 2), // 未分配但在 Wide 的 @missing 区间里
             ('\u{e000}', 1),  // 私用区
@@ -179,5 +243,22 @@ mod tests {
         assert_eq!(props('क').incb(), InCB::Consonant);
         assert!(props('\u{2764}').has_emoji_variation());
         assert!(!props('中').has_emoji_variation());
+        for c in [
+            '\u{301}',
+            '\u{200d}',
+            '\u{fe0f}',
+            '\u{1f3fb}',
+            '\u{1160}',
+            '\u{600}',
+        ] {
+            assert!(props(c).zero_in_grapheme(), "U+{:04X}", c as u32);
+        }
+        for c in ['a', '中', '\u{93f}', '\u{1f1e6}', '\u{ad}'] {
+            assert!(!props(c).zero_in_grapheme(), "U+{:04X}", c as u32);
+        }
+        assert!(
+            props('\u{1f44d}').emoji_modifier_base() && !props('\u{2764}').emoji_modifier_base()
+        );
+        assert!(props('\u{1f3fd}').emoji_modifier() && !props('\u{1f44d}').emoji_modifier());
     }
 }

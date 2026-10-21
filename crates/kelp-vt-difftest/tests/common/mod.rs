@@ -32,6 +32,53 @@ pub const CASES: &[(&str, &[u8])] = &[
     ("combining", "e\u{301}a\u{308}".as_bytes()),
     // 插入模式下在宽字符首格上写字：宽字符整个往右挪，不清掉。
     ("irm_over_wide", "ab中cd\x1b[3G\x1b[4hx\x1b[4l".as_bytes()),
+    // 光标在宽字符右半格上 ICH / 插入：宽字符拆掉。
+    ("ich_tail", "ab中cd\x1b[4G\x1b[@".as_bytes()),
+    (
+        "irm_wide_on_tail",
+        "ab中cd\x1b[4G\x1b[4h中\x1b[4l".as_bytes(),
+    ),
+    // 挪到行尾放不下的宽字符整个清掉，不留半个。
+    ("trunc_18", "0123456789abcdefgh中\x1b[1G\x1b[@".as_bytes()),
+    (
+        "irm_row_end",
+        "0123456789abcdefgh中\x1b[1G\x1b[4hZ\x1b[4l".as_bytes(),
+    ),
+    // 截断时留下的空格用光标当前的背景色（libghostty 的 clearCells）。
+    (
+        "trunc_17_bg",
+        "0123456789abcdefg中\x1b[1G\x1b[41m\x1b[2@".as_bytes(),
+    ),
+    (
+        "trunc_18_bg",
+        "0123456789abcdefgh中\x1b[1G\x1b[41m\x1b[@".as_bytes(),
+    ),
+    // DCH 拆宽字符、清上一行行尾的 spacer head 时也用光标的背景色。
+    (
+        "dch_split_end_bg",
+        "ab中cd\x1b[1G\x1b[41m\x1b[3P".as_bytes(),
+    ),
+    (
+        "dch_wrapped_head_bg",
+        "0123456789abcdefghi中x\x1b[2;1H\x1b[41m\x1b[P".as_bytes(),
+    ),
+    // grapheme cluster（DEC 2027）：kelp.rs 在 2027 开、关下各跑一遍。
+    (
+        "zwj_family",
+        "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}x".as_bytes(),
+    ),
+    ("skin_tone", "\u{1f44d}\u{1f3fd} \u{1f3fd}x".as_bytes()),
+    (
+        "vs15_vs16",
+        "\u{2764}\u{fe0f}x \u{231a}\u{fe0e}y \u{2733}\u{fe0f}z".as_bytes(),
+    ),
+    ("flags", "\u{1f1fa}\u{1f1f8}\u{1f1ef} x".as_bytes()),
+    ("keycap", "1\u{fe0f}\u{20e3}#\u{20e3}x".as_bytes()),
+    // VS16 把最后一列的 ❤ 变宽：放不下，折到下一行。
+    (
+        "vs16_widen_at_edge",
+        "0123456789abcdefghi\u{2764}\u{fe0f}x".as_bytes(),
+    ),
     ("sgr_16", b"\x1b[1;31mred\x1b[0m \x1b[4;92mgreen\x1b[m"),
     (
         "sgr_256_rgb",

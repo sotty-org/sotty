@@ -13,7 +13,21 @@ uucode 包里：experiments/.tools/ghostty/zig-pkg/uucode-*/ucd（UCD 18.0）。
     bit  6      Extended_Pictographic
     bits 7..9   Indic_Conjunct_Break（InCB）
     bit  9      有 emoji 变体序列（emoji-variation-sequences.txt 里出现过），VS15/VS16 可以改它的宽度
+    bit  10     在 grapheme cluster 里不占宽度（uucode 的 wcwidth_zero_in_grapheme）：mode 2027 下接到
+                cluster 上时不把它变宽（规则见 zero_in_grapheme）
+    bit  11     Emoji_Modifier_Base
+    bit  12     Emoji_Modifier（肤色修饰符）。断字时只有紧跟在 Emoji_Modifier_Base 后面才接上，
+                和 uucode、libghostty 一样（UAX #29 允许的 tailoring，依据是 UTS #51 ED-13）
 查表是两级：STAGE1[cp >> SHIFT] 给出块号，STAGE2[块号 << SHIFT | 低位] 是属性。
+
+宽度规则（cell_width、zero_in_grapheme）移植自两处，都是 MIT：
+  - uucode（https://github.com/jacobsandlund/uucode）0.2.0，commit 9d55524，
+    src/components.zig 的 Wcwidth（wcwidth_standalone、wcwidth_zero_in_grapheme）。
+    Copyright (c) 2026 Jacob Sandlund。许可全文见 crate 根目录的 LICENSE-uucode。
+  - Ghostty（https://github.com/ghostty-org/ghostty）commit 765ea37，
+    src/build/uucode_config.zig:85-126 的 WidthComponent（把上面两项合成一个宽度）。
+    Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors。许可全文见 crate 根目录的 LICENSE-GHOSTTY。
+改动标了 Kelp:。
 """
 
 import os
@@ -96,21 +110,50 @@ def main(ucd):
     fill(has_vs, parse(p("emoji", "emoji-variation-sequences.txt")), lambda f: True)
 
     def cell_width(cp):
-        """单个码点占几格（不考虑 grapheme 合并，合并后的宽度由运行时决定）。"""
+        """单个码点占几格（不考虑 grapheme 合并，合并后的宽度由运行时决定）。和 libghostty 逐码点一致。
+
+        Kelp: uucode 的两项和 Ghostty 的合成写成一个函数，直接给出 Ghostty 的宽度：
+          - uucode 先算 standalone 宽度，Ghostty 再对 zero_in_grapheme（Mn、Me、V、T、Prepend、
+            emoji modifier、standalone 为 0）且不是 Prepend、不是 emoji modifier 的码点取 0。
+            这里把 Prepend 提到 Mn/Me/V/T 前面返回 standalone；emoji modifier 是 Sk，不会落进取 0
+            的那一支，所以不用单独判断；
+          - U+2E3B 在 uucode 里是 3，Ghostty 封顶成 2，这里直接给 2；
+          - uucode 把 U+20E3 的 standalone 设成 2，但它是 Me，Ghostty 合成后是 0，这里不留这个特例；
+          - Prepend 用 GraphemeBreakProperty 的值（Ghostty 用 grapheme_break_no_control，对 Prepend 相同）。
+        """
         g = gc[cp]
-        if gcb[cp] == GCB.index("L"):  # 韩文初声（含 U+115F 填充符）：按 EAW
-            return 2 if eaw[cp] in ("W", "F") else 1
-        if g == "Cf" and gcb[cp] == GCB.index("Prepend"):  # 前置连接符，例如 U+0600：可见
-            return 1
+        if g in ("Cc", "Cs", "Zl", "Zp"):
+            return 0
         if cp == 0x00AD:  # 软连字符：沿用 wcwidth 的惯例，占 1 格
             return 1
-        if g in ("Mn", "Me", "Cf", "Cc", "Cs") or di[cp]:
+        if di[cp]:  # 含 U+115F 韩文初声填充符
             return 0
-        if gcb[cp] in (GCB.index("V"), GCB.index("T")):  # 韩文中声、终声
+        if gcb[cp] == GCB.index("Prepend"):  # Kelp: 提前判断。前置字符，例如 U+0600：可见
+            return 1
+        if g in ("Mn", "Me") or gcb[cp] in (GCB.index("V"), GCB.index("T")):  # 含韩文中声、终声
             return 0
-        if eaw[cp] in ("W", "F"):
+        if eaw[cp] in ("W", "F") or gcb[cp] == GCB.index("Regional_Indicator"):
+            return 2
+        if cp in (0x2E3A, 0x2E3B):  # 双连、三连长破折号。Kelp: 三连的直接给封顶后的 2
             return 2
         return 1
+
+    emoji_modifier = [False] * MAX_CP
+    fill(emoji_modifier, parse(p("emoji", "emoji-data.txt"), "Emoji_Modifier"), lambda f: True)
+    emoji_modifier_base = [False] * MAX_CP
+    fill(emoji_modifier_base, parse(p("emoji", "emoji-data.txt"), "Emoji_Modifier_Base"),
+         lambda f: True)
+
+    def zero_in_grapheme(cp):
+        """接在 cluster 里时不占宽度：uucode 的 wcwidth_zero_in_grapheme。
+
+        Kelp: uucode 的条件里有"standalone 宽度为 0"，这里展开成 Cc、Cs、Zl、Zp 和
+        Default_Ignorable（U+00AD 除外，它的 standalone 是 1），和 cell_width 的前几支一样。
+        """
+        g = gc[cp]
+        standalone_zero = g in ("Cc", "Cs", "Zl", "Zp") or (cp != 0x00AD and di[cp])
+        return (standalone_zero or emoji_modifier[cp] or g in ("Mn", "Me")
+                or gcb[cp] in (GCB.index("V"), GCB.index("T"), GCB.index("Prepend")))
 
     props = [
         cell_width(cp)
@@ -118,6 +161,9 @@ def main(ucd):
         | int(ext_pict[cp]) << 6
         | incb[cp] << 7
         | int(has_vs[cp]) << 9
+        | int(zero_in_grapheme(cp)) << 10
+        | int(emoji_modifier_base[cp]) << 11
+        | int(emoji_modifier[cp]) << 12
         for cp in range(MAX_CP)
     ]
 
@@ -147,6 +193,9 @@ def main(ucd):
     out = sys.stdout
     out.write("// 由 tools/gen_unicode.py 从 UCD %s 生成，不要手改。\n" % version)
     out.write("// 数据来自 Unicode Character Database，按 Unicode License v3 使用，许可全文见 crate 根目录的 LICENSE-UNICODE。\n")
+    out.write("// 宽度规则移植自 uucode 0.2.0（commit 9d55524，src/components.zig 的 Wcwidth，Copyright (c) 2026\n")
+    out.write("// Jacob Sandlund，MIT，见 LICENSE-uucode）和 Ghostty（commit 765ea37，src/build/uucode_config.zig 的\n")
+    out.write("// WidthComponent，Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors，MIT，见 LICENSE-GHOSTTY）。\n")
     out.write("// 表大小 %d 字节（STAGE1 %d 项，STAGE2 %d 块 × %d）。\n\n" % (total, len(stage1), len(index), 1 << shift))
     out.write("pub(super) const UNICODE_VERSION: &str = \"%s\";\n" % version)
     out.write("pub(super) const SHIFT: u32 = %d;\n\n" % shift)

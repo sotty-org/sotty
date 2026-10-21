@@ -594,7 +594,7 @@ impl RowMut<'_> {
         self.row.flags.insert(RowFlags::LINK);
     }
 
-    #[cfg(test)]
+    /// `col` 上首码点之后的其余码点。
     pub(crate) fn grapheme_extra(&self, col: usize) -> Option<&str> {
         self.side
             .graphemes

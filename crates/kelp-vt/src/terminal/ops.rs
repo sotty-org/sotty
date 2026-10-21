@@ -5,7 +5,7 @@ use kelp_core::ClearOutcome;
 
 use super::State;
 use crate::modes::Mode;
-use crate::storage::{Cell, RowFlags, RowMut, Semantic, Wide};
+use crate::storage::{Cell, ContentTag, RowFlags, RowMut, Semantic, Wide};
 use crate::unicode;
 
 /// ED / EL 的范围。
@@ -119,9 +119,19 @@ impl State {
     fn print_unicode(&mut self, s: &str) {
         let cols = self.cols_usize();
         let autowrap = self.modes.get(Mode::Autowrap);
+        let clusters = self.modes.get(Mode::GraphemeCluster);
         let mut chars = s.chars();
         let mut next = chars.next();
         while let Some(first) = next {
+            // mode 2027 下，第一个字符可能接在光标前面那一格的 cluster 上。
+            if clusters
+                && first as u32 > 0xff
+                && self.screen().cursor.x > 0
+                && self.extend_cluster(first)
+            {
+                next = chars.next();
+                continue;
+            }
             let w = char_width(first);
             if w == 0 || (w == 2 && self.screen().cursor.x as usize == cols - 1) {
                 self.put_char(first);
@@ -158,8 +168,13 @@ impl State {
                 }
                 match chars.next() {
                     Some(n) => {
-                        let nw = char_width(n);
-                        if nw == 0 || (nw == 2 && x == cols - 1) {
+                        let (nw, joins) = if n as u32 <= 0xff {
+                            (1, false)
+                        } else {
+                            let pn = unicode::props(n);
+                            (pn.width() as usize, clusters && joins_single(c, pn))
+                        };
+                        if nw == 0 || joins || (nw == 2 && x == cols - 1) {
                             break Some(n);
                         }
                         (c, w) = (n, nw);
@@ -181,9 +196,16 @@ impl State {
             return;
         }
         let c = self.screen_mut().charsets.take().map(c);
+        let clusters = self.modes.get(Mode::GraphemeCluster);
+        if clusters && c as u32 > 0xff && self.screen().cursor.x > 0 && self.extend_cluster(c) {
+            return;
+        }
         let width = char_width(c);
         if width == 0 {
-            self.attach_zero_width(c);
+            // mode 2027 下，接不上前一个 cluster 的零宽码点直接丢掉（libghostty 相同）。
+            if !clusters {
+                self.attach_zero_width(c);
+            }
             return;
         }
         self.preceding = Some(c);
@@ -228,6 +250,128 @@ impl State {
         }
     }
 
+    /// mode 2027：`c` 和光标前面那一格属于同一个 grapheme cluster 时接上去，按 libghostty 的规则
+    /// 改宽度（Terminal.print 的 grapheme 分支、graphemeWidthEffect）：
+    /// - VS16 让 cluster 变成 2 格，VS15 变成 1 格，只在前一个码点有 emoji 变体序列时有效，否则丢掉；
+    /// - 接上去的码点不是"在 cluster 里不占宽度"的那一类，cluster 变成 2 格；
+    /// - 最后一列放不下变宽的 cluster 时，留下 spacer head，整个 cluster 折到下一行。
+    ///
+    /// 返回 false 表示 `c` 开始一个新的 cluster，由调用方照常写。
+    fn extend_cluster(&mut self, c: char) -> bool {
+        let cols = self.cols_usize();
+        let autowrap = self.modes.get(Mode::Autowrap);
+        let screen = self.screen_mut();
+        let (x, y, pending) = (
+            screen.cursor.x as usize,
+            screen.cursor.y,
+            screen.cursor.pending_wrap,
+        );
+        let r = screen.row_mut(y);
+        // 前一格：折行待定时就是光标所在的格子。DECAWM 关闭时没有待定折行，最后一列有字就算前一格。
+        let mut left = if autowrap {
+            usize::from(!pending)
+        } else if x != cols - 1 {
+            1
+        } else {
+            usize::from(r.cells[x].codepoint().is_none())
+        };
+        if x > left && r.cells[x - left].wide() == Wide::SpacerTail {
+            left += 1;
+        }
+        let px = x - left;
+        let Some(base) = r.cells[px].codepoint() else {
+            return false;
+        };
+        // 前一格只有一个码点时，多数情况不用查 grapheme 表、进断字状态机就知道接不上。
+        let single = r.cells[px].tag() != ContentTag::Grapheme;
+        if single && unicode::single_breaks_before(unicode::props(base), unicode::props(c)) {
+            return false;
+        }
+        let extra = if single {
+            ""
+        } else {
+            r.grapheme_extra(px).unwrap_or_default()
+        };
+        let mut state = unicode::BreakState::start(unicode::props(base));
+        let mut last = base;
+        for cp in extra.chars() {
+            unicode::is_break(&mut state, unicode::props(last), unicode::props(cp));
+            last = cp;
+        }
+        if unicode::is_break(&mut state, unicode::props(last), unicode::props(c)) {
+            return false;
+        }
+        let wide = match c {
+            '\u{fe0e}' | '\u{fe0f}' if !unicode::props(last).has_emoji_variation() => return true,
+            '\u{fe0f}' => Some(true),
+            '\u{fe0e}' => Some(false),
+            _ if !unicode::props(c).zero_in_grapheme() => Some(true),
+            _ => None,
+        };
+        let is_wide = r.cells[px].wide() == Wide::Wide;
+        let (mut col, mut row) = (px, y);
+        match wide {
+            Some(true) if !is_wide && px == cols - 1 => {
+                // 最后一列放不下：本格换成 spacer head，cluster 搬到下一行行首。
+                if !autowrap {
+                    return true;
+                }
+                let extra = extra.to_owned();
+                let mut r = self.screen_mut().row_mut(y);
+                r.set(px, cell_with_wide(Cell::BLANK, Wide::SpacerHead));
+                self.wrap();
+                let screen = self.screen_mut();
+                let (tmpl, link) = (screen.template(), screen.cursor.link);
+                row = screen.cursor.y;
+                let mut r = screen.row_mut(row);
+                write_char(&mut r, 0, base, 2, tmpl, link);
+                for cp in extra.chars() {
+                    r.append_grapheme(0, cp);
+                }
+                col = 0;
+                self.after_widened(0);
+            }
+            Some(true) if !is_wide => {
+                let screen = self.screen_mut();
+                let (tmpl, link) = (screen.template(), screen.cursor.link);
+                let mut r = screen.row_mut(y);
+                r.cells[px].set_wide(Wide::Wide);
+                clear_wide_at(&mut r, px + 1);
+                r.set(px + 1, tmpl.with_char('\0', Wide::SpacerTail));
+                if let Some(id) = link {
+                    r.set_link(px + 1, id);
+                }
+                self.after_widened(px);
+            }
+            Some(false) if is_wide => {
+                let screen = self.screen_mut();
+                let r = screen.row_mut(y);
+                r.cells[px].set_wide(Wide::Narrow);
+                if px + 1 < cols {
+                    r.cells[px + 1].set_wide(Wide::Narrow);
+                }
+                screen.cursor.pending_wrap = false;
+                screen.cursor.x = (px + 1).min(cols - 1) as u16;
+            }
+            _ => {}
+        }
+        self.screen_mut().row_mut(row).append_grapheme(col, c);
+        true
+    }
+
+    /// 第 `x` 格的 cluster 刚变成 2 格：光标移到它的右半格之后，右半格在最后一列时折行待定。
+    fn after_widened(&mut self, x: usize) {
+        let cols = self.cols_usize();
+        let cursor = &mut self.screen_mut().cursor;
+        if x + 1 >= cols - 1 {
+            cursor.x = (cols - 1) as u16;
+            cursor.pending_wrap = true;
+        } else {
+            cursor.x = (x + 2) as u16;
+            cursor.pending_wrap = false;
+        }
+    }
+
     /// 组合字符、VS15/VS16、ZWJ 等：挂到前一个字符上。
     fn attach_zero_width(&mut self, c: char) {
         let screen = self.screen_mut();
@@ -236,6 +380,8 @@ impl State {
             screen.cursor.y,
             screen.cursor.pending_wrap,
         );
+        // 折行待定时前一个字符就在光标下。DECAWM 关闭、写满最后一列时也是：挂到最后一格
+        // （divergences.toml 的 zero-width-at-edge-nowrap）。
         let left = if pending { 0 } else { 1 };
         if x < left {
             return;
@@ -251,6 +397,8 @@ impl State {
         let Some(base) = r.cells[col].codepoint() else {
             return;
         };
+        // VS15/VS16 只挂在 emoji 上，包括 Emoji_Modifier_Base（👍 这类；divergences.toml 的
+        // vs-after-modifier-base）。
         if matches!(c, '\u{fe0e}' | '\u{fe0f}') && !unicode::props(base).extended_pictographic() {
             return;
         }
@@ -729,7 +877,7 @@ impl State {
         // 光标在宽字符的右半格上才拆开它；在首格上时整个字符往右挪（libghostty 的 insertBlanks）。
         split_wide_at(&mut r, x, blank);
         r.shift_right(x, cols, n.max(1) as usize, blank);
-        repair_wide(&mut r, cols - 1, cols);
+        repair_wide(&mut r, cols - 1, cols, blank);
     }
 
     /// DCH。删除区间的两条边界和行尾照 libghostty 的 `splitCellBoundary` 处理：只拆开会被切成
@@ -876,20 +1024,30 @@ fn clear_wide_at(r: &mut RowMut<'_>, x: usize) {
     }
 }
 
-/// `[from, to)` 里落单的宽字符半格清掉（插入删除之后用）。
-fn repair_wide(r: &mut RowMut<'_>, from: usize, to: usize) {
+/// `[from, to)` 里落单的宽字符半格换成 `blank`（插入删除之后用；libghostty 用光标的背景色清格子）。
+fn repair_wide(r: &mut RowMut<'_>, from: usize, to: usize, blank: Cell) {
     let cols = r.cells.len();
     for x in from..to.min(cols) {
         match r.cells[x].wide() {
             Wide::Wide if x + 1 >= cols || r.cells[x + 1].wide() != Wide::SpacerTail => {
-                r.set(x, Cell::BLANK)
+                r.set(x, blank)
             }
-            Wide::SpacerTail if x == 0 || r.cells[x - 1].wide() != Wide::Wide => {
-                r.set(x, Cell::BLANK)
-            }
+            Wide::SpacerTail if x == 0 || r.cells[x - 1].wide() != Wide::Wide => r.set(x, blank),
             _ => {}
         }
     }
+}
+
+/// mode 2027：刚写下的单码点 cluster `c` 后面接上属性为 `pn` 的码点时，是不是同一个 cluster。
+/// 批量写入时每个字符都要判断一次，大多数情况（CJK、大部分符号）不进断字状态机就能确定断开，
+/// 见 `unicode::single_breaks_before`。
+#[inline]
+fn joins_single(c: char, pn: unicode::Props) -> bool {
+    let pc = unicode::props(c);
+    if unicode::single_breaks_before(pc, pn) {
+        return false;
+    }
+    !unicode::is_break(&mut unicode::BreakState::start(pc), pc, pn)
 }
 
 /// 一个字符占几格。Latin-1 一律 1 格（和 libghostty 一致）。

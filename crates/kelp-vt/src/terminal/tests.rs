@@ -204,6 +204,43 @@ fn grapheme_cluster_length_is_capped() {
     assert!(cluster.starts_with("a\u{301}"));
 }
 
+/// 第 0 行各格的文本（含挂上去的组合字符），空格子跳过。
+fn row0_texts(t: &mut Terminal) -> Vec<String> {
+    let s = snap(t);
+    let row = &s.rows[0];
+    row.cells
+        .iter()
+        .filter(|c| c.ch != ' ' && c.ch != '\0')
+        .map(|c| {
+            row.grapheme(c)
+                .map_or_else(|| c.ch.to_string(), str::to_owned)
+        })
+        .collect()
+}
+
+/// DECAWM 关、写满最后一列以后的组合字符挂到最后一格（divergences.toml 的
+/// zero-width-at-edge-nowrap：libghostty 在 2027 关时挂到倒数第二格）。
+#[test]
+fn zero_width_at_edge_without_autowrap_joins_the_last_cell() {
+    let mut t = term();
+    t.advance(
+        "\x1b[?2027l\x1b[?7l0123456789abcdefghiz\u{301}".as_bytes(),
+        Instant::now(),
+    );
+    let texts = row0_texts(&mut t);
+    assert_eq!(texts.len(), 20);
+    assert_eq!(texts[18..], ["i", "z\u{301}"]);
+}
+
+/// VS16 挂到 Emoji_Modifier_Base（👍）上（divergences.toml 的 vs-after-modifier-base：libghostty
+/// 在 2027 关时丢掉它）。
+#[test]
+fn vs16_joins_an_emoji_modifier_base() {
+    let mut t = term();
+    t.advance("\x1b[?2027l\u{1f44d}\u{fe0f}x".as_bytes(), Instant::now());
+    assert_eq!(row0_texts(&mut t), ["\u{1f44d}\u{fe0f}", "x"]);
+}
+
 /// 回归（M1 审查阻塞问题 2）：大窗口里一页超过 65535 格，逐格真彩色会把 u16 的样式 id 用完。
 #[test]
 fn style_table_overflow_falls_back_instead_of_panicking() {
@@ -849,7 +886,7 @@ fn rep_is_capped_and_batched() {
 #[test]
 fn unimplemented_modes_report_unrecognized() {
     let mut t = term();
-    assert_eq!(replies(&mut t, "\x1b[?2027h\x1b[?2027$p"), "\x1b[?2027;0$y");
+    assert_eq!(replies(&mut t, "\x1b[?3h\x1b[?3$p"), "\x1b[?3;0$y");
     assert_eq!(
         replies(&mut t, "\x1b[?1016h\x1b[?1016$p"),
         "\x1b[?1016;1$y",
