@@ -13,7 +13,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{DocumentMut, Item, TableLike, Value};
+use toml_edit::{Decor, DocumentMut, Item, TableLike, Value};
 
 use crate::commented;
 use crate::input::{self, ReadError};
@@ -460,7 +460,25 @@ pub(crate) fn merged(
             });
         }
     }
-    merge_tables(doc.as_table_mut(), imported.as_table(), "", &mut changes);
+    let had_root_values = has_root_values(doc.as_table());
+    let mut left = Vec::new();
+    merge_tables(
+        doc.as_table_mut(),
+        imported.as_table(),
+        "",
+        &mut changes,
+        &mut left,
+    );
+    // 先放回留下的注释：被换掉的是第一节时，文件开头的注释要先落到下一个表头前，下面才会照
+    // 根级值的规则挪到最前面。
+    for (position, text, root_key) in left {
+        leave_in_place(&mut doc, position, &text, root_key.as_deref());
+    }
+    match (had_root_values, has_root_values(doc.as_table())) {
+        (false, true) => header_comment_first(&mut doc),
+        (true, false) => header_at_top(&mut doc),
+        _ => {}
+    }
     after_trailing(&mut doc);
     let order: Vec<String> = leaves.iter().map(|(s, k, _)| dotted(s, k)).collect();
     changes.sort_by_key(|c| order.iter().position(|k| *k == c.key));
@@ -523,6 +541,125 @@ fn checked_fill<'a>(
     (got == want).then_some(doc)
 }
 
+/// 根级有没有印在第一个表头之前的值（普通的值，或者 `a.b = 1` 这种点号写法）。
+fn has_root_values(root: &toml_edit::Table) -> bool {
+    root.iter()
+        .any(|(_, item)| item.is_value() || item.as_table().is_some_and(|t| t.is_dotted()))
+}
+
+/// 根级原来没有值时，文件开头的注释记在第一个表头前面；toml_edit 把新加的根级值印在它上面，
+/// 文件就变成以 `theme = …` 开头、`# my notes` 跑到下面。这里照 `commented.rs` 的规则挪回来：
+/// 紧挨着表头、中间没有空行的那段注释算这一节的说明，留在表头前；再往前的（文件开头的注释）
+/// 挪到第一个根级值前面。值和表头之间留一个空行。
+fn header_comment_first(doc: &mut DocumentMut) {
+    let Some(first_key) = doc
+        .as_table()
+        .iter()
+        .find(|(_, item)| item.is_value())
+        .map(|(key, _)| key.to_owned())
+    else {
+        return;
+    };
+    let Some(path) = first_header(doc.as_table()) else {
+        return;
+    };
+    let table = table_at(doc.as_table_mut(), &path);
+    let prefix = prefix_text(table.decor());
+    let (head, own) = split_section_comment(&prefix);
+    table.decor_mut().set_prefix(format!("\n{own}"));
+    if !head.contains('#') {
+        return;
+    }
+    let mut key = doc.as_table_mut().key_mut(&first_key).expect("found above");
+    let decor = key.leaf_decor_mut();
+    let rest = prefix_text(decor);
+    decor.set_prefix(format!("{head}{rest}"));
+}
+
+/// 根级的值都没了（唯一的根级值换成了节）：第一个表头前原来隔开值的空行现在在文件最前面，
+/// 去掉。
+fn header_at_top(doc: &mut DocumentMut) {
+    let Some(path) = first_header(doc.as_table()) else {
+        return;
+    };
+    let table = table_at(doc.as_table_mut(), &path);
+    let prefix = prefix_text(table.decor());
+    let trimmed = prefix.trim_start_matches(['\n', '\r']);
+    if trimmed.len() != prefix.len() {
+        let trimmed = trimmed.to_owned();
+        table.decor_mut().set_prefix(trimmed);
+    }
+}
+
+/// 表在文档里的路径：每一步是键，是表数组时再加上第几项。
+type TablePath = Vec<(String, Option<usize>)>;
+
+/// 按 [`TablePath`] 找到那个表。
+fn table_at<'a>(
+    root: &'a mut toml_edit::Table,
+    path: &[(String, Option<usize>)],
+) -> &'a mut toml_edit::Table {
+    let mut table = root;
+    for (key, index) in path {
+        let item = &mut table[key.as_str()];
+        table = match index {
+            Some(i) => item.as_array_of_tables_mut().and_then(|a| a.get_mut(*i)),
+            None => item.as_table_mut(),
+        }
+        .expect("found above");
+    }
+    table
+}
+
+/// 按输出的顺序第一个印出表头的表，包括 `[[…]]` 表数组的一项（和 toml_edit 的 `Display` 一样按
+/// 位置排，没有位置的接在前一个后面）。
+fn first_header(root: &toml_edit::Table) -> Option<TablePath> {
+    fn visit(
+        table: &toml_edit::Table,
+        path: &mut TablePath,
+        last: &mut isize,
+        out: &mut Vec<(isize, TablePath)>,
+    ) {
+        for (key, item) in table.iter() {
+            let tables: Vec<(Option<usize>, &toml_edit::Table)> = match item {
+                Item::Table(t) if !t.is_dotted() => vec![(None, t)],
+                Item::ArrayOfTables(a) => a.iter().enumerate().map(|(i, t)| (Some(i), t)).collect(),
+                _ => continue,
+            };
+            for (index, inner) in tables {
+                path.push((key.to_owned(), index));
+                if let Some(pos) = inner.position() {
+                    *last = pos;
+                }
+                if !inner.is_implicit() {
+                    out.push((*last, path.clone()));
+                }
+                visit(inner, path, last, out);
+                path.pop();
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(root, &mut Vec::new(), &mut 0, &mut out);
+    // 稳定排序：位置相同时保持遍历的顺序，和 toml_edit 一样。
+    out.sort_by_key(|(pos, _)| *pos);
+    out.into_iter().next().map(|(_, path)| path)
+}
+
+/// 把表头前的内容分成两段：前面的（文件开头的注释和空行），和紧挨着表头、中间没有空行的那段注释。
+/// 表头前的缩进算在后一段里。
+fn split_section_comment(prefix: &str) -> (&str, &str) {
+    let body = prefix.trim_end_matches([' ', '\t']);
+    let mut start = body.len();
+    for line in body.split_inclusive('\n').rev() {
+        if !line.trim_start().starts_with('#') {
+            break;
+        }
+        start -= line.len();
+    }
+    prefix.split_at(start)
+}
+
 /// 文档末尾的注释（toml_edit 记在 trailing 里，总是印在最后）挪到第一个新表的前面，新表就排在
 /// 文件的最末尾。Kelp 的模板最后是一段关于 `[colors.*]` 的说明，新加的 `[colors.terminal]` 应该
 /// 在它后面；全注释的模板里，没解开的节也都在 trailing 里。
@@ -548,7 +685,8 @@ fn after_trailing(doc: &mut DocumentMut) {
     doc.set_trailing("");
 }
 
-/// 按输出的顺序找第一个新加的、会印出表头的表（新加的表没有位置），路径记在 `path`。
+/// 按输出的顺序找第一个新加的、会印出表头的表（新加的表没有位置），路径记在 `path`。只按键记
+/// 路径、不看表数组：Kelp 的片段不会新建 `[[…]]`，[`after_trailing`] 也就只用到普通的表。
 fn first_new_table(table: &toml_edit::Table, path: &mut Vec<String>) -> bool {
     for (key, item) in table.iter() {
         let Some(inner) = item.as_table() else {
@@ -564,12 +702,14 @@ fn first_new_table(table: &toml_edit::Table, path: &mut Vec<String>) -> bool {
 }
 
 /// 把 `src` 的键并进 `dst`：两边都是表的递归进去，其余的按值替换。替换已有的值时保留它的
-/// 前后空白和行尾注释。值相同的不算改动。
+/// 前后空白和行尾注释。值相同的不算改动。节换成值时表头前不属于这一节的注释记进 `left`（旧节
+/// 的位置，注释，换成的值在根级时它的键），由调用方放回原处。
 fn merge_tables(
     dst: &mut dyn TableLike,
     src: &dyn TableLike,
     prefix: &str,
     changes: &mut Vec<KeyChange>,
+    left: &mut Vec<(Option<isize>, String, Option<String>)>,
 ) {
     for (key, item) in src.iter() {
         let full = if prefix.is_empty() {
@@ -585,6 +725,7 @@ fn merge_tables(
                     item.as_table_like().expect("checked"),
                     &full,
                     changes,
+                    left,
                 );
             }
             Some(existing) => {
@@ -598,7 +739,28 @@ fn merge_tables(
                 {
                     *new_value.decor_mut() = old_value.decor().clone();
                 }
+                // 节和值互换（`[theme]` 节换成 `theme = "…"`）时，键的写法要重做，见 [`reshape`]。
+                let reshaped = existing.is_table() != new.is_table();
+                let old_table = existing
+                    .as_table()
+                    .map(|t| (t.position(), prefix_text(t.decor())));
                 *existing = new;
+                if reshaped {
+                    let table_prefix = match old_table {
+                        Some((position, header)) => {
+                            // 紧挨着表头的那段注释是这一节的说明，跟着键走；再往前的（上一节末尾的
+                            // 注释，或者文件开头的注释）不是，留在原处。
+                            let (head, own) = split_section_comment(&header);
+                            if head.contains('#') {
+                                let root_key = prefix.is_empty().then(|| key.to_owned());
+                                left.push((position, head.to_owned(), root_key));
+                            }
+                            Some(own.to_owned())
+                        }
+                        None => None,
+                    };
+                    reshape(dst, key, table_prefix);
+                }
                 changes.push(KeyChange {
                     key: full,
                     old: Some(old),
@@ -612,6 +774,152 @@ fn merge_tables(
                 dst.insert(key, new);
             }
         }
+    }
+}
+
+/// `key` 刚从节换成值或者反过来。键的空白是按旧写法记的：表头里的键两边没有空格，照用会印成
+/// `theme= "…"`，所以清掉用默认的。旧写法前面的注释跟着挪过去；`table_prefix` 是旧的节表头前
+/// 紧挨着表头的那段注释，旧写法是值时为 None（注释在键上）。新的节和别的新表一样排到最后
+/// （[`fresh`]），值换成节时键上的注释跟着节走，包括文件开头的注释（这时它记在第一个键上）。
+/// 换成的值前面还有别的值时，带过来的注释前空一行，和上一个值隔开。
+fn reshape(dst: &mut dyn TableLike, key: &str, table_prefix: Option<String>) {
+    let Some(mut k) = dst.key_mut(key) else {
+        return;
+    };
+    let decor = k.leaf_decor_mut();
+    let carried = comment_lines(&table_prefix.unwrap_or_else(|| prefix_text(decor)));
+    decor.clear();
+    match dst.get(key) {
+        Some(item) if item.is_table() => {
+            // 拿出来再放回去，排到表的最后：没有位置的表接在前一个表后面印，留在原处的话会印在
+            // 文件最前面。
+            let mut item = dst.remove(key).expect("checked");
+            fresh(&mut item);
+            if !carried.is_empty() {
+                let table = item.as_table_mut().expect("checked");
+                table.decor_mut().set_prefix(format!("\n{carried}"));
+            }
+            dst.insert(key, item);
+        }
+        _ if !carried.is_empty() => {
+            let first = dst.iter().find(|(_, item)| item.is_value()).map(|(k, _)| k);
+            let carried = if first == Some(key) {
+                carried
+            } else {
+                format!("\n{carried}")
+            };
+            if let Some(mut k) = dst.key_mut(key) {
+                k.leaf_decor_mut().set_prefix(carried);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 被换成值的节表头前不属于它的注释（`text`）放回原处。`position` 是旧节的位置，没有位置时放到
+/// 文件末尾。
+/// - 旧节前面没有表头（它是第一节）：这段注释在根级的值后面，或者是文件开头的注释，放到换成的
+///   值 `root_key` 前面（它印在根级值的最后）；
+/// - 否则放到旧节后面第一个印出表头的表（包括 `[[…]]` 表数组的一项）前面，没有的话放到文件末尾。
+fn leave_in_place(
+    doc: &mut DocumentMut,
+    position: Option<isize>,
+    text: &str,
+    root_key: Option<&str>,
+) {
+    let mut headers = Vec::new();
+    header_positions(doc.as_table(), &mut headers);
+    let first = position.is_some_and(|at| headers.iter().all(|&pos| pos > at));
+    if first
+        && let Some(key) = root_key
+        && let Some(mut k) = doc.as_table_mut().key_mut(key)
+    {
+        let decor = k.leaf_decor_mut();
+        let rest = prefix_text(decor);
+        decor.set_prefix(format!("{text}{}", rest.trim_start_matches(['\n', '\r'])));
+        return;
+    }
+    let next = position.and_then(|at| headers.into_iter().filter(|&pos| pos > at).min());
+    match next.and_then(|pos| header_at_mut(doc.as_table_mut(), pos)) {
+        Some(table) => {
+            // 原来隔开旧节和这个表头的空行，留下的注释末尾已经有了。
+            let rest = prefix_text(table.decor());
+            let rest = rest.trim_start_matches(['\n', '\r']);
+            table.decor_mut().set_prefix(format!("{text}{rest}"));
+        }
+        None => {
+            let mut tail = text.trim_end_matches(['\n', '\r', ' ', '\t']).to_owned();
+            tail.push('\n');
+            tail.push_str(doc.trailing().as_str().unwrap_or(""));
+            doc.set_trailing(tail);
+        }
+    }
+}
+
+/// 印出表头的表（不是隐式的、不是点号写法，包括表数组的每一项）在文件里的位置。
+fn header_positions(table: &toml_edit::Table, out: &mut Vec<isize>) {
+    for (_, item) in table.iter() {
+        for inner in header_tables(item) {
+            if let Some(pos) = inner.position()
+                && !inner.is_implicit()
+            {
+                out.push(pos);
+            }
+            header_positions(inner, out);
+        }
+    }
+}
+
+/// `item` 下面一层可能印出表头的表：普通的表（点号写法的不算），或者表数组的每一项。
+fn header_tables(item: &Item) -> Vec<&toml_edit::Table> {
+    match item {
+        Item::Table(t) if !t.is_dotted() => vec![t],
+        Item::ArrayOfTables(a) => a.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 位置是 `pos` 的那个印出表头的表（见 [`header_positions`]）。
+fn header_at_mut(table: &mut toml_edit::Table, pos: isize) -> Option<&mut toml_edit::Table> {
+    let has = |t: &toml_edit::Table| {
+        let mut all = Vec::new();
+        header_positions(t, &mut all);
+        all.contains(&pos)
+    };
+    for (_, item) in table.iter_mut() {
+        let inner: Vec<&mut toml_edit::Table> = match item {
+            Item::Table(t) if !t.is_dotted() => vec![t],
+            Item::ArrayOfTables(a) => a.iter_mut().collect(),
+            _ => continue,
+        };
+        for t in inner {
+            if t.position() == Some(pos) && !t.is_implicit() {
+                return Some(t);
+            }
+            if has(t) {
+                return header_at_mut(t, pos);
+            }
+        }
+    }
+    None
+}
+
+fn prefix_text(decor: &Decor) -> String {
+    decor
+        .prefix()
+        .and_then(|p| p.as_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// 一段前缀里从第一行注释开始的部分（前面的空行去掉）；没有注释时为空。
+fn comment_lines(prefix: &str) -> String {
+    match prefix.find('#') {
+        Some(at) => {
+            let start = prefix[..at].rfind('\n').map_or(0, |i| i + 1);
+            prefix[start..].to_owned()
+        }
+        None => String::new(),
     }
 }
 
@@ -947,5 +1255,175 @@ mod tests {
         assert!(matches!(read(&big), Err(EditError::TooLarge)));
         fs::write(&big, vec![b'#'; input::MAX_BYTES as usize]).unwrap();
         assert!(read(&big).unwrap().is_some());
+    }
+
+    // 节换成值（设置窗口把 `[theme]` 节换成一个固定主题）：等号两边有空格，文件开头的注释还在
+    // 最前面，节前的注释跟着键走。
+    #[test]
+    fn a_section_replaced_by_a_value_reads_like_a_key() {
+        let base = "# my notes\n\n[font]\nsize = 14 # big\n\n# Follow the system\n[theme]\nlight = \"Kelp Light\"\ndark = \"Nord\"\n\n[cursor]\nblink = false\n";
+        assert_eq!(
+            merged_text(base, "theme = \"Dracula\"\n"),
+            "# my notes\n\n# Follow the system\ntheme = \"Dracula\"\n\n[font]\nsize = 14 # big\n\n[cursor]\nblink = false\n"
+        );
+    }
+
+    // `[theme]` 本身是第一节：文件开头的注释在它的表头前面，跟着键走，仍在最前面。
+    #[test]
+    fn a_first_section_replaced_by_a_value_keeps_the_file_header_on_top() {
+        let base = "# my notes\n\n[theme]\nlight = \"A\"\ndark = \"B\"\n\n[font]\nsize = 1\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "# my notes\n\ntheme = \"X\"\n\n[font]\nsize = 1\n"
+        );
+    }
+
+    #[test]
+    fn a_new_root_value_goes_below_the_file_header_comment() {
+        let base = "# my notes\n\n[font]\nsize = 1\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "# my notes\n\ntheme = \"X\"\n\n[font]\nsize = 1\n"
+        );
+        // 紧挨着表头的注释是这一节的说明，留在表头前。
+        let base = "# my notes\n\n# Fonts\n[font]\nsize = 1\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "# my notes\n\ntheme = \"X\"\n\n# Fonts\n[font]\nsize = 1\n"
+        );
+        let base = "# Fonts\n[font]\nsize = 1\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "theme = \"X\"\n\n# Fonts\n[font]\nsize = 1\n"
+        );
+        // 已经有根级的值时不挪：注释记在那个值上，新值排在它后面。
+        let base = "# my notes\n\na = 1\n\n[font]\nsize = 1\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "# my notes\n\na = 1\ntheme = \"X\"\n\n[font]\nsize = 1\n"
+        );
+    }
+
+    #[test]
+    fn a_value_replaced_by_a_section_gets_a_plain_header() {
+        let base = "# mine\ntheme = \"X\"\n\n[font]\nsize = 1\n";
+        let out = merged_text(base, "[theme]\nlight = \"A\"\ndark = \"B\"\n");
+        assert_eq!(
+            out,
+            "[font]\nsize = 1\n\n# mine\n[theme]\nlight = \"A\"\ndark = \"B\"\n"
+        );
+    }
+
+    #[test]
+    fn switching_the_theme_back_and_forth_keeps_the_file_readable() {
+        let base = "# my notes\n\n[font]\nsize = 14\n\n[theme]\nlight = \"A\"\ndark = \"B\"\n";
+        let fixed = merged_text(base, "theme = \"X\"\n");
+        let back = merged_text(&fixed, "theme = { light = \"A\", dark = \"C\" }\n");
+        assert_eq!(
+            back,
+            "# my notes\n\ntheme = { light = \"A\", dark = \"C\" }\n\n[font]\nsize = 14\n"
+        );
+    }
+
+    // 上一节末尾的注释不属于被换掉的节：留在原处（下一个表头前，或者文件末尾），只有紧挨着表头的
+    // 那段跟着键走。
+    #[test]
+    fn a_section_replaced_by_a_value_leaves_other_comments_in_place() {
+        let base = "[font]\nsize = 13\n# family = \"Menlo\"\n\n[theme]\nlight = \"A\"\ndark = \"B\"\n\n[cursor]\nblink = false\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "theme = \"X\"\n\n[font]\nsize = 13\n# family = \"Menlo\"\n\n[cursor]\nblink = false\n"
+        );
+        let base = "[font]\nsize = 13\n# family = \"Menlo\"\n\n# Follow the system\n[theme]\nlight = \"A\"\ndark = \"B\"\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "# Follow the system\ntheme = \"X\"\n\n[font]\nsize = 13\n# family = \"Menlo\"\n"
+        );
+    }
+
+    // 后面是 `[[…]]` 表数组：留下的注释放在它前面，不跑到文件末尾。
+    #[test]
+    fn a_comment_left_behind_goes_before_an_array_of_tables() {
+        let base = "[font]\nsize = 13\n# family = \"Menlo\"\n\n[theme]\nlight = \"A\"\ndark = \"B\"\n\n[[profile]]\nname = \"a\"\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "theme = \"X\"\n\n[font]\nsize = 13\n# family = \"Menlo\"\n\n[[profile]]\nname = \"a\"\n"
+        );
+    }
+
+    // 文件里只有被换掉的这一节：文件开头的注释还在最前面，不跑到值后面。
+    #[test]
+    fn the_header_comment_stays_on_top_when_the_only_section_becomes_a_value() {
+        for (base, want) in [
+            (
+                "# my config\n\n[theme]\nlight = \"A\"\ndark = \"B\"\n",
+                "# my config\n\ntheme = \"X\"\n",
+            ),
+            (
+                "# my config\n\n# Follow the system\n[theme]\nlight = \"A\"\ndark = \"B\"\n",
+                "# my config\n\n# Follow the system\ntheme = \"X\"\n",
+            ),
+        ] {
+            assert_eq!(merged_text(base, "theme = \"X\"\n"), want, "{base:?}");
+        }
+    }
+
+    // 根级已经有值、被换掉的是第一节：根级值后面的注释留在 theme 前面，后面有没有表都一样。
+    #[test]
+    fn a_comment_after_the_root_values_stays_above_the_new_value() {
+        for (base, want) in [
+            (
+                "a = 1\n# about a\n\n[theme]\nlight = \"A\"\ndark = \"B\"\n",
+                "a = 1\n# about a\n\ntheme = \"X\"\n",
+            ),
+            (
+                "a = 1\n# about a\n\n[theme]\nlight = \"A\"\ndark = \"B\"\n\n[font]\nsize = 13\n",
+                "a = 1\n# about a\n\ntheme = \"X\"\n\n[font]\nsize = 13\n",
+            ),
+        ] {
+            assert_eq!(merged_text(base, "theme = \"X\"\n"), want, "{base:?}");
+        }
+    }
+
+    // 第一个表头是 `[[…]]` 表数组：根级加了值时文件开头的注释照样挪到值前面；唯一的根级值换成节时，
+    // 表数组前多出来的空行照样去掉。
+    #[test]
+    fn an_array_of_tables_counts_as_the_first_header() {
+        assert_eq!(
+            merged_text(
+                "# my notes\n\n[[profile]]\nname = \"a\"\n",
+                "theme = \"X\"\n"
+            ),
+            "# my notes\n\ntheme = \"X\"\n\n[[profile]]\nname = \"a\"\n"
+        );
+        assert_eq!(
+            merged_text(
+                "theme = \"X\"\n\n[[profile]]\nname = \"a\"\n",
+                "[theme]\nlight = \"A\"\n"
+            ),
+            "[[profile]]\nname = \"a\"\n\n[theme]\nlight = \"A\"\n"
+        );
+    }
+
+    // 根级已经有值：带过来的注释和上一个值之间空一行。
+    #[test]
+    fn a_carried_comment_is_set_apart_from_the_value_above() {
+        let base = "a = 1\n\n# Follow the system\n[theme]\nlight = \"A\"\ndark = \"B\"\n";
+        assert_eq!(
+            merged_text(base, "theme = \"X\"\n"),
+            "a = 1\n\n# Follow the system\ntheme = \"X\"\n"
+        );
+    }
+
+    // 文件只有一段注释：新值不贴着它。
+    #[test]
+    fn a_value_below_a_comment_only_file_gets_a_blank_line() {
+        for base in ["# my notes\n", "# my notes\n\n", "# my notes"] {
+            assert_eq!(
+                merged_text(base, "theme = \"X\"\n"),
+                "# my notes\n\ntheme = \"X\"\n",
+                "{base:?}"
+            );
+        }
     }
 }

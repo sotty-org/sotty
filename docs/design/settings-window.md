@@ -9,7 +9,7 @@
 - 列出探测到的来源：Otty、Ghostty、iTerm2 的 `.itermcolors`；
 - 先给预览：哪些设置会导入、哪些会跳过，以及原因；
 - 用户确认后才写入。写之前先备份 `config.toml`，写的时候保留用户配置里的注释；
-- 窗口里另放一个 "Open settings file" 按钮，保留现在 ⌘, 打开配置文件的功能。
+- 窗口里另放一个 "Open Settings File" 按钮，保留现在 ⌘, 打开配置文件的功能。
 
 UI 文案用英文，大小写按 AGENTS.md（标题类 title-style，句子 sentence-style），不用感叹号，不用 sparkles 图标。
 
@@ -60,7 +60,7 @@ UI 文案用英文，大小写按 AGENTS.md（标题类 title-style，句子 sen
   - 测试用的入口（`kelp_settings_test_open_settings_file`）只编进非 release 构建（`-D KELP_TEST_HOOKS`，Rust 一侧是 cfg `kelp_settings_test_hooks`）。所以 `cargo test --release -p kelp-settings-ui` 显示 0 个测试，这是设计如此，不代表测过；要用默认的 debug 构建跑。
 - 别的窗口在前面时：菜单项的 target 是 app 自己，不拦的话 ⌘W 会关掉终端的 tab。key window 不是终端窗口（或终端窗口上的 sheet）时，⌘W 关在前面的窗口；作用在终端上的命令变灰、不执行；Settings、Reload Configuration、Quit 照常。规则在 kelp-app 的 `commands::elsewhere`，判断 key window 用 `kelp_platform::key_window_is_elsewhere`。
 - 桥接：Rust→Swift 是 `kelp_settings_open(json, callback, show)`（`@_cdecl`）；Swift→Rust 是一个 C 函数指针，参数是 JSON。字符串都由调用方拥有，只在那一次调用里有效，对方自己拷一份，谁也不释放对方的内存。回调在主线程上，Rust 一侧经 EventLoopProxy 发 `UserEvent::SettingsEvent` 回到 App。
-- 窗口：在 winit 的 NSApplication 里，用 `NSHostingController` 把 SwiftUI 的 `Form`（一个 Toggle、一个 "Open settings file" 按钮）放进 NSWindow，接在 ⌘, 上。按钮保留了原来 ⌘, 打开配置文件的功能。spike 的 Toggle 后来换成了 Import 页（§4）。
+- 窗口：在 winit 的 NSApplication 里，用 `NSHostingController` 把 SwiftUI 的 `Form`（一个 Toggle、一个 "Open Settings File" 按钮）放进 NSWindow，接在 ⌘, 上。按钮保留了原来 ⌘, 打开配置文件的功能。spike 的 Toggle 后来换成了 Import 页（§4）。
 
 **验证结果**（dev/kelp-swift-spike，9c37bebb，rebase 后是 41dbd28b）：
 
@@ -76,9 +76,9 @@ UI 文案用英文，大小写按 AGENTS.md（标题类 title-style，句子 sen
   - 增量：只改 Swift 源码时 1.3–1.6 s（重编 Swift、重新链接 kelp-app）；改 app.rs 时 0.9–1.1 s，和 main 的 0.7–1.2 s 一样（Rust 改动不会触发 swiftc）。
 - **体积**【实测】：release 的 kelp-app 从 9,199,488 字节变成 9,287,440 字节，多 87,952 字节（约 86 KB）。
 - **第一次打开**【实测，release，测试进程里，建窗口不显示】：5 次中，建窗口 71–110 ms，加上排版 82–119 ms；进程内存（phys_footprint）多 11.7–12.1 MB；再打开（复用窗口）0.4–0.8 ms。【推断】测试进程里 AppKit 也是冷的，真正的 app 里 AppKit 已经起来了，应该会快一些，这个没量。第一次打开会让主线程停 100 ms 左右，只发生一次。【推断】可以接受，没有在真实 app 里量过用户的感受；如果要更快，可以在空闲时预先建好窗口。
-- 【待验证，交给用户手动跑】见 dev/kelp-swift-spike 的提交说明和给 orchestrator 的消息：⌘, 打开窗口；再按一次 ⌘, 时把窗口带到前面、不新建；按 "Open settings file" 会在编辑器里打开配置文件；深色模式下的外观；关掉窗口后再按 ⌘, 能重新打开。另加（a8dc7cb4 之后）：设置窗口在前面时，⌘W 关掉设置窗口、终端的 tab 还在；⌘T、⌘K、⌘+ 在菜单里是灰的、按了没反应；⌘, 和 ⌘Q 照常。
+- 【待验证，交给用户手动跑】见 dev/kelp-swift-spike 的提交说明和给 orchestrator 的消息：⌘, 打开窗口；再按一次 ⌘, 时把窗口带到前面、不新建；按 "Open Settings File" 会在编辑器里打开配置文件；深色模式下的外观；关掉窗口后再按 ⌘, 能重新打开。另加（a8dc7cb4 之后）：设置窗口在前面时，⌘W 关掉设置窗口、终端的 tab 还在；⌘T、⌘K、⌘+ 在菜单里是灰的、按了没反应；⌘, 和 ⌘Q 照常。
 
-【待定】iTerm2 的 `.itermcolors` 没有固定的存放位置，用户下载到哪里都有可能。我的建议是 Import 页给 iTerm2 放一个 "Choose file…" 按钮（NSOpenPanel），不去扫 `~/Downloads`。iTerm2 自己的配置（`com.googlecode.iterm2.plist` 里的配色和字体）是另一种格式，这一版不做。
+【待定】iTerm2 的 `.itermcolors` 没有固定的存放位置，用户下载到哪里都有可能。我的建议是 Import 页给 iTerm2 放一个 "Choose File…" 按钮（NSOpenPanel），不去扫 `~/Downloads`。iTerm2 自己的配置（`com.googlecode.iterm2.plist` 里的配色和字体）是另一种格式，这一版不做。
 
 ## 3. kelp-import 给 UI 用的 API
 
@@ -143,6 +143,10 @@ pub enum ApplyError {
   - 剩下的窗口：这次比较和 rename 之间只隔几次系统调用，ac9 复查时实测为 0.13–0.30 ms。这期间别的程序写进去的内容会被覆盖，备份里也没有。
 - **备份**：合并前把原文件拷成配置目录里的 `config.backup-<YYYYMMDD-HHMMSS>.toml`（本地时间）。用 `create_new`，同一秒里重名时加 `-2`。权限和原文件相同。备份写失败就不往下写。值都已经一样时不备份、不改写。没有改写成功（后面任何一步失败）时，备份也删掉。
 - **保留注释**：用 `toml_edit` 改文档，只动要改的键，其他内容原样保留：注释、空行、键的顺序、用户自己加的键。改已有的键时，保留它行尾的注释。新加的键追加到对应节的末尾，节不存在就在文件末尾新建。值相同但写法不同（单引号、空格）不算改动。
+  - 节和值互换（用户写的是 `[theme]` 节，片段是 `theme = "…"`，或者反过来）时，整个换掉，键的空白用默认的（不然会印成 `theme= "…"`）。
+    - 节换成值：只有紧挨着表头、中间没有空行的那段注释是这一节的说明，跟着键走；再往前的（上一节末尾的注释、文件开头的注释）留在原处，也就是旧节后面第一个表头的前面，没有的话放到文件末尾。根级已经有别的值时，带过来的注释和上一个值之间空一行。
+    - 根级原来没有值时，文件开头的注释（和第一个表头隔着空行的那段）留在最前面，新的根级值排在它后面，和下面"填进注释掉的位置"的规则一致。文件里只有一段注释时，新值和它之间空一行。唯一的根级值换成节时，去掉文件开头多出来的空行。
+    - 值换成节：新节和别的新节一样排到文件最后，原来值前面的注释跟着它排到文件最后，**包括文件开头的注释**（这时它记在第一个根级值上）。所以设置窗口写 `theme` 时一律写成字符串或行内表（`theme = "…"`、`theme = { light = "…", dark = "…" }`），从不写 `[theme]` 节；Import 也一样。
 - **填进注释掉的位置**（`commented.rs`）：Kelp 的模板（kelp-app 的 `config::template()`）把每节的表头和每一项都注释掉。toml_edit 看不到注释里的结构，只靠它的话，新的根级键会排到文件最前面，新节会把别的节的注释挤走；用户以后照模板说明解开注释时，还会重复定义。所以在 toml_edit 之前先按行处理文档里还没有的键：
   - 同一节里有 `# key = …`：换成 `key = 值`；
   - 这一节只有注释掉的表头 `# [sec]`：把表头解开（文档里已经用别的形式定义了这个表时不解开）；
@@ -178,15 +182,15 @@ pub enum ApplyError {
 
 ## 4. 窗口和交互
 
-- 窗口：标题 "Settings"，可以改大小（最小 560×460）。原型里有工具栏式的页签，现在只有 Import 一页，页签没有用处，先不放，加第二页时再加。【待定】"General" 页放什么，以后再说。
+- 窗口：标题 "Settings"（标题栏透明、不显示标题），可以改大小（最小 700×480）。左边是侧栏，列出 General、Appearance、Controls、Import 四页，上面有搜索框。前三页的内容、接口和测试见 `docs/research/settings-pages.md` §4.4，这一节只讲 Import 页。
 - Import 页从上到下：
-  1. 来源列表：每一行写来源名和它的文件路径（家目录缩写成 `~`；Ghostty 读好几个文件时写 "… and 2 more files"）。没探测到的来源灰着显示 "Not found"，点了没反应；iTerm2 那一行带 "Choose file…" 按钮（NSOpenPanel，只能选 `.itermcolors`，挂在设置窗口上），选过的文件留在这一行，可以再选回来。打开窗口时选中第一个找到的来源。
+  1. 来源列表：每一行写来源名和它的文件路径（家目录缩写成 `~`；Ghostty 读好几个文件时写 "… and 2 more files"）。没探测到的来源灰着显示 "Not Found"，点了没反应；iTerm2 那一行带 "Choose File…" 按钮（NSOpenPanel，只能选 `.itermcolors`，挂在设置窗口上），选过的文件留在这一行，可以再选回来。打开窗口时选中第一个找到的来源。
   2. 预览，分三组，空的组不显示：
-     - "Will be imported"：合并进已有的 `config.toml` 时，列出真正会改的键，改已有的键写成 "原值 → 新值"；新建配置或者只写主题时没有原值，列出报告里对上的项，写成 "from 源里的写法"；
+     - "Will Be Imported"：合并进已有的 `config.toml` 时，列出真正会改的键，改已有的键写成 "原值 → 新值"；新建配置或者只写主题时没有原值，列出报告里对上的项，写成 "from 源里的写法"；
      - "Approximate"：键、源里的写法、哪里不一样；
-     - "Not imported"：源里的写法和原因。
-     下面的 "Read from" 列出这次读过的文件（Ghostty 包括 `config-file` 引用的），"Files to write" 列出会写的文件：主题（new、already there、名字被占用换了名），`config.toml`（new、backed up first、already has these values）。`config.toml` 有语法错误、读不了时，用红字说明不能改。没有可导入的内容时说明原因：来源里一项都对不上（"Nothing in this source can be imported."），或者值都已经一样（"Nothing new to import: Kelp already has these settings."）。
-  3. 底部："Open settings file"（左侧，次要）、"Import"（右侧，默认按钮，回车触发）。没有改动时 "Import" 灰着。
+     - "Not Imported"：源里的写法和原因。
+     下面的 "Read From" 列出这次读过的文件（Ghostty 包括 `config-file` 引用的），"Files to Write" 列出会写的文件：主题（new、already there、名字被占用换了名），`config.toml`（new、backed up first、already has these values）。`config.toml` 有语法错误、读不了时，用红字说明不能改。没有可导入的内容时说明原因：来源里一项都对不上（"Nothing in this source can be imported."），或者值都已经一样（"Nothing new to import: Kelp already has these settings."）。
+  3. 底部："Open Settings File"（左侧，次要）、"Import"（右侧，默认按钮，回车触发）。没有改动时 "Import" 灰着。
 - 点 "Import" 之后，按钮上面一行显示结果：
   - 成功："Imported. Backup saved as config.backup-….toml."，旁边 "Show in Finder" 选中备份；新建配置时只写 "Imported."，选中新文件。热重载会自动应用新配置。
   - 预览之后配置被改过："config.toml changed since the preview. Check the new preview and import again."。
@@ -196,23 +200,23 @@ pub enum ApplyError {
 
 ### 4.1 实现
 
-- **分工**：页面的状态和文案在 kelp-app 的 `settings.rs`（`ImportPage`）：探测、预览、写入都经 kelp-import 的 `session`。它不依赖 winit 和 App，第 0 阶段可以整个搬进 appcore。SwiftUI（`kelp-settings-ui/swift/Settings.swift`）只画 Rust 给的 JSON，不拼文案。
+- **分工**：页面的状态和文案在 kelp-appcore 的 `settings` 模块（`settings/import.rs` 的 `ImportPage`）：探测、预览、写入都经 kelp-import 的 `session`。它不依赖窗口，整窗的 `SettingsWindow` 把 Import 页的事件转给它，状态放在整窗 JSON 的 `import` 里；kelp-app 只负责打开窗口、把事件交给 `SettingsWindow`。SwiftUI（`kelp-settings-ui/swift/`，Import 页在 `ImportPage.swift`）只画 Rust 给的 JSON。
 - **接口**：
-  - Rust → Swift：整页状态的 JSON，打开时交给 `kelp_settings_open`，之后每处理完一个事件调 `kelp_settings_update`；
+  - Rust → Swift：整窗状态的 JSON，打开时交给 `kelp_settings_open`，之后每处理完一个事件调 `kelp_settings_update`；
   - Swift → Rust：`{"action":"select","index":n}`、`{"action":"choose_file","path":…}`、`{"action":"import"}`、`{"action":"open_settings_file"}`，经回调交给 `ImportPage::handle`；
-  - `ImportPage` 由回调持有，在回调里同步处理并更新界面。只有 "Open settings file" 经 `UserEvent::SettingsEvent` 回到 App，照旧写模板、用编辑器打开。
+  - `SettingsWindow`（包含 `ImportPage`）由回调持有，在回调里同步处理并更新界面。只有 "Open Settings File" 经 `UserEvent::SettingsEvent` 回到 App，照旧写模板、用编辑器打开。
 - **主线程上的耗时**【实测，debug 构建，机器负载约 15，用 kelp-import 的 Ghostty fixture 和完整模板】：打开时探测加预览加编 JSON 1.1–2.9 ms；点 Import（写入、重新预览、编 JSON）一次 33 ms。当时每个文件写完调 `sync_all`（macOS 上是 F_FULLFSYNC），一次 apply 写 4 个文件，sync 约占 13.5 ms。现在改成 `F_BARRIERFSYNC`（只保证在 rename 之前落盘，不保证持久，理由见 `kelp-import` 的 `write::fill`）。【实测】同样条件下连跑 20 轮 apply，两次对比：F_FULLFSYNC 中位数 16.2 / 15.2 ms（12.2–22.4），barrier 2.8 / 3.1 ms（2.2–4.0）；冷的第一轮两种都在 8–37 ms 之间。所以不挪后台线程。
 - **测试**：
-  - `settings.rs` 的单元测试（临时家目录，不读真实配置）：第一个找到的来源被预览；导入后状态行指向备份，备份是原文件，重做的预览没有改动、再点不再写；新建配置；预览后配置被改过时不写、预览按新文件重做、换来源时清掉结果行；语法错误挡住导入；选 `.itermcolors`（能导入主题、能再选回来）和坏掉的 `.itermcolors`；不适用的事件忽略；没有配置目录。
-  - **两边对 JSON 的理解一致**：`settings.rs` 的 `fixture` 测试把 5 份真实的状态写成 `kelp-settings-ui/tests/fixtures/import-views.json`：导入前、导入后、`config.toml` 有语法错误（`preview.notice`）、一个来源也没找到（`preview` 是 null）、没有配置目录时选了文件（`preview.error`）。临时目录和备份时间换成固定写法，和仓库里的逐字比较；改了字段时用 `KELP_UPDATE_FIXTURES=1` 重新生成。`tests/macos_settings.rs` 把每一份交给 Swift，再让 Swift 把解码出来的状态编回 JSON，和原文比较。比较前去掉 null（Swift 编码时省略空的可选字段），所以一直是 null 的字段改了名也比不出来；测试因此先检查 fixture 里每个字段至少有一次值不是 null。【实测】把 Swift 的 `notice`、`error`、`readFrom`、`preview` 分别改名，都被抓到；换回只有导入前后两份的旧 fixture，检查报 `.preview.notice` 一直是 null。抓不到的一种：Swift 多了 Rust 从来不给的字段。
+  - `settings/import.rs` 的单元测试（临时家目录，不读真实配置）：第一个找到的来源被预览；导入后状态行指向备份，备份是原文件，重做的预览没有改动、再点不再写；新建配置；预览后配置被改过时不写、预览按新文件重做、换来源时清掉结果行；语法错误挡住导入；选 `.itermcolors`（能导入主题、能再选回来）和坏掉的 `.itermcolors`；不适用的事件忽略；没有配置目录。
+  - **两边对 JSON 的理解一致**：`settings/import.rs` 的 `fixture` 测试把 5 份真实的状态写成 `kelp-settings-ui/tests/fixtures/import-views.json`：导入前、导入后、`config.toml` 有语法错误（`preview.notice`）、一个来源也没找到（`preview` 是 null）、没有配置目录时选了文件（`preview.error`）。临时目录和备份时间换成固定写法，和仓库里的逐字比较；改了字段时用 `KELP_UPDATE_FIXTURES=1` 重新生成。`tests/macos_settings.rs` 把每一份交给 Swift，再让 Swift 把解码出来的状态编回 JSON，和原文比较。比较前去掉 null（Swift 编码时省略空的可选字段），所以一直是 null 的字段改了名也比不出来；测试因此先检查 fixture 里每个字段至少有一次值不是 null。【实测】把 Swift 的 `notice`、`error`、`readFrom`、`preview` 分别改名，都被抓到；换回只有导入前后两份的旧 fixture，检查报 `.preview.notice` 一直是 null。抓不到的一种：Swift 多了 Rust 从来不给的字段。
   - `macos_settings.rs` 还检查：每个按钮背后的方法发出的事件；在回调里同步更新不死锁、不重复借用；再打开时换成新的状态和处理函数；认不出的 JSON 当成空页面。
   - 【实测】Swift 一侧变异 5 处，4 处被抓到；剩下那处（再打开时不换回调）是等价变异：两次给的都是同一个 C 函数，处理函数在 Rust 一侧换。
   - 【实测】用不显示的窗口截图（临时的测试入口，没有提交）看过浅色模式下导入前后的布局。深色模式截不出窗口背景，留给手动验证。
 - **手动验证**（交给用户，`cargo run -p kelp-app`）：
   1. ⌘, 打开设置窗口：列出 Otty、Ghostty、iTerm2 三行，本机有的来源显示路径并被选中，预览和 `kelp import` 命令行的报告一致。
-  2. 点没找到的来源没反应；点 "Choose file…" 弹出挂在设置窗口上的面板，只能选 `.itermcolors`；选了以后那一行显示路径并被选中。
+  2. 点没找到的来源没反应；点 "Choose File…" 弹出挂在设置窗口上的面板，只能选 `.itermcolors`；选了以后那一行显示路径并被选中。
   3. 点 Import：结果行显示备份文件名，"Show in Finder" 在 Finder 里选中备份；终端随即按新配置重绘（热重载）；Import 变灰。
   4. 预览之后用编辑器改一下 `config.toml` 再点 Import：显示 "config.toml changed since the preview…"，文件保持你改的样子。
   5. 回车触发 Import；深色模式下的外观；窗口拉大拉小时预览区滚动、底部按钮不动。
-  6. "Open settings file" 照旧用编辑器打开配置文件。
-  7. 打开 VoiceOver（⌘F5）：来源每一行读成一个按钮（名字和路径），选中的读出 "selected"；iTerm2 那一行的 "Choose file…" 能单独移到并按下（VO-空格）。预览里的 "Read from" 列出读过的文件。
+  6. "Open Settings File" 照旧用编辑器打开配置文件。
+  7. 打开 VoiceOver（⌘F5）：来源每一行读成一个按钮（名字和路径），选中的读出 "selected"；iTerm2 那一行的 "Choose File…" 能单独移到并按下（VO-空格）。预览里的 "Read From" 列出读过的文件。

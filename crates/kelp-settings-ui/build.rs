@@ -17,7 +17,12 @@ const MIN_MACOS: &str = "14.0";
 /// swiftc 最多跑这么久。卡住时（比如 Xcode 在等许可协议、模块缓存被锁）不让构建一直挂着。
 const SWIFTC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-const SOURCES: &[&str] = &["swift/Settings.swift"];
+const SOURCES: &[&str] = &[
+    "swift/Settings.swift",
+    "swift/State.swift",
+    "swift/Pages.swift",
+    "swift/ImportPage.swift",
+];
 
 /// 链接时的最低系统低于 12（rustc 默认 11.0，日常的 cargo build 就是这样）时，链接器按 SDK 里
 /// libswift_Concurrency.tbd 的 `$ld$previous` 记成 `@rpath/libswift_Concurrency.dylib`，

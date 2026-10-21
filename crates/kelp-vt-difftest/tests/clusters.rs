@@ -7,7 +7,7 @@
 use kelp_vt::unicode;
 use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
-use kelp_vt_difftest::{Compare, Reference, Wide, diff, feed_chunked};
+use kelp_vt_difftest::{Compare, Reference, Wide, diff_with_history, feed_chunked};
 
 const COLS: u16 = 7;
 const ROWS: u16 = 5;
@@ -141,7 +141,7 @@ fn check(mode: &str, seed: u64) {
         };
         feed_chunked(&mut k, s.as_bytes(), chunk);
         g.feed(s.as_bytes());
-        let d = diff(&mut k, &mut g, Compare::default());
+        let d = diff_with_history(&mut k, &mut g, Compare::default());
         if !d.is_empty() {
             failures.push(format!("{s:?}\n  {}", d[0]));
             if failures.len() >= 8 {

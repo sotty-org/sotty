@@ -1,6 +1,17 @@
 [
   {
     "can_import": true,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
     "preview": {
       "files": [
         "~/.config/kelp/config.toml (backed up first)"
@@ -24,7 +35,7 @@
             }
           ],
           "style": "imported",
-          "title": "Will be imported"
+          "title": "Will Be Imported"
         },
         {
           "rows": [],
@@ -40,7 +51,7 @@
             }
           ],
           "style": "skipped",
-          "title": "Not imported"
+          "title": "Not Imported"
         }
       ],
       "summary": null
@@ -48,7 +59,7 @@
     "sources": [
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Otty",
         "selected": false
@@ -64,7 +75,7 @@
         "choose": true,
         "detail": "Choose a .itermcolors file",
         "enabled": false,
-        "name": "iTerm2 color preset",
+        "name": "iTerm2 Color Preset",
         "selected": false
       }
     ],
@@ -72,6 +83,17 @@
   },
   {
     "can_import": false,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
     "preview": {
       "files": [
         "~/.config/kelp/config.toml (already has these values)"
@@ -84,7 +106,7 @@
         {
           "rows": [],
           "style": "imported",
-          "title": "Will be imported"
+          "title": "Will Be Imported"
         },
         {
           "rows": [],
@@ -100,7 +122,7 @@
             }
           ],
           "style": "skipped",
-          "title": "Not imported"
+          "title": "Not Imported"
         }
       ],
       "summary": "Nothing new to import: Kelp already has these settings."
@@ -108,7 +130,7 @@
     "sources": [
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Otty",
         "selected": false
@@ -124,7 +146,7 @@
         "choose": true,
         "detail": "Choose a .itermcolors file",
         "enabled": false,
-        "name": "iTerm2 color preset",
+        "name": "iTerm2 Color Preset",
         "selected": false
       }
     ],
@@ -136,6 +158,17 @@
   },
   {
     "can_import": false,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
     "preview": {
       "files": [],
       "notice": "~/.config/kelp/config.toml can't be changed: config.toml has a syntax error (TOML parse error at line 1, column 6); fix it before importing",
@@ -157,7 +190,7 @@
             }
           ],
           "style": "imported",
-          "title": "Will be imported"
+          "title": "Will Be Imported"
         },
         {
           "rows": [],
@@ -173,7 +206,7 @@
             }
           ],
           "style": "skipped",
-          "title": "Not imported"
+          "title": "Not Imported"
         }
       ],
       "summary": null
@@ -181,7 +214,7 @@
     "sources": [
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Otty",
         "selected": false
@@ -197,7 +230,7 @@
         "choose": true,
         "detail": "Choose a .itermcolors file",
         "enabled": false,
-        "name": "iTerm2 color preset",
+        "name": "iTerm2 Color Preset",
         "selected": false
       }
     ],
@@ -205,18 +238,29 @@
   },
   {
     "can_import": false,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
     "preview": null,
     "sources": [
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Otty",
         "selected": false
       },
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Ghostty",
         "selected": false
@@ -225,7 +269,7 @@
         "choose": true,
         "detail": "Choose a .itermcolors file",
         "enabled": false,
-        "name": "iTerm2 color preset",
+        "name": "iTerm2 Color Preset",
         "selected": false
       }
     ],
@@ -233,20 +277,31 @@
   },
   {
     "can_import": false,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
     "preview": {
       "error": "Neither XDG_CONFIG_HOME nor HOME is set."
     },
     "sources": [
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Otty",
         "selected": false
       },
       {
         "choose": false,
-        "detail": "Not found",
+        "detail": "Not Found",
         "enabled": false,
         "name": "Ghostty",
         "selected": false
@@ -255,7 +310,7 @@
         "choose": true,
         "detail": "/FIXTURES/Tidepool.itermcolors",
         "enabled": true,
-        "name": "iTerm2 color preset",
+        "name": "iTerm2 Color Preset",
         "selected": true
       }
     ],

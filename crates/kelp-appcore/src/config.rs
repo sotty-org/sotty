@@ -25,8 +25,8 @@ const MAX_CELL_HEIGHT: f32 = 2.0;
 const MIN_CONTRAST: f32 = 1.0;
 const MAX_CONTRAST: f32 = 21.0;
 /// 回退字体最多这么多个，字体名最多这么多个字符：再多不是正常配置，只会拖慢字体查找。
-const MAX_FALLBACK: usize = 16;
-const MAX_NAME_CHARS: usize = 256;
+pub const MAX_FALLBACK: usize = 16;
+pub const MAX_NAME_CHARS: usize = 256;
 /// 最多报告这么多条问题（一份乱写的文件能有上万个不认识的键），多的合成一条。
 pub const MAX_PROBLEMS: usize = 16;
 /// 问题里引用的键名最多保留这么多个字符。
@@ -159,11 +159,88 @@ const KNOWN: &[(&str, &[&str])] = &[
     ("shell", &["integration"]),
 ];
 
+/// 一项设置能取的值。解析配置用这里的常量，设置窗口的控件用 [`limits`]，两边是同一份。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Limits {
+    /// 数，闭区间。`step` 只是设置窗口里控件的步长，文件里写的值不用对齐它。
+    Number { min: f32, max: f32, step: f32 },
+    /// 只能是这几个字符串之一。
+    OneOf(&'static [&'static str]),
+}
+
+/// 有范围或取值限制的键（`节.键`）。没列的键只查类型。
+const LIMITS: &[(&str, Limits)] = &[
+    (
+        "font.size",
+        Limits::Number {
+            min: MIN_FONT_SIZE,
+            max: MAX_FONT_SIZE,
+            step: 1.0,
+        },
+    ),
+    (
+        "font.cell_height",
+        Limits::Number {
+            min: MIN_CELL_HEIGHT,
+            max: MAX_CELL_HEIGHT,
+            step: 0.05,
+        },
+    ),
+    (
+        "text.minimum_contrast",
+        Limits::Number {
+            min: MIN_CONTRAST,
+            max: MAX_CONTRAST,
+            step: 0.1,
+        },
+    ),
+    (
+        "window.tab_position",
+        Limits::OneOf(&["top", "left", "right"]),
+    ),
+    // 超出范围时夹到边上，不换回默认值。
+    (
+        "window.sidebar_width",
+        Limits::Number {
+            min: chrome::MIN_SIDEBAR,
+            max: chrome::MAX_SIDEBAR,
+            step: 1.0,
+        },
+    ),
+];
+
+/// `key` 写成 `节.键`，比如 `font.size`。没有限制的键（包括不认识的键）是 `None`。
+pub fn limits(key: &str) -> Option<Limits> {
+    LIMITS
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|&(_, limits)| limits)
+}
+
 /// 读配置的结果：用来启动的配置，加上要告诉用户的问题（空表示一切正常）。
 #[derive(Debug, PartialEq)]
 pub struct Loaded {
     pub config: Config,
     pub problems: Vec<String>,
+}
+
+/// [`parse_checked`] 的结果：配置，和每一项各自的问题。
+#[derive(Debug, PartialEq)]
+pub struct Checked {
+    pub config: Config,
+    /// 不截断（[`Loaded::problems`] 最多 [`MAX_PROBLEMS`] 条）。不认识的键不属于哪一项，不在
+    /// 这里。
+    pub problems: Vec<Problem>,
+}
+
+/// 关于某一项的问题。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    /// `节.键`；整节不能用时是节名。顶层的主题是 `theme`，表写法的一边是 `theme.light`、
+    /// `theme.dark`。
+    pub key: String,
+    /// 不带结尾"用什么值代替"的说明。
+    pub text: String,
 }
 
 /// `$XDG_CONFIG_HOME/kelp/config.toml`，没设（或者不是绝对路径）时 `~/.config/kelp/config.toml`。
@@ -319,6 +396,8 @@ const KEEP_PREVIOUS: Keep = Keep {
 struct Report {
     problems: Vec<String>,
     bad: Vec<(&'static str, &'static str)>,
+    /// 每条关于某一项的问题记在哪一项上（节名，键名，不带结尾说明的问题）。
+    about: Vec<(&'static str, &'static str, String)>,
     keep: Keep,
 }
 
@@ -331,7 +410,14 @@ impl Report {
             self.keep.one
         };
         self.problems.push(format!("{problem}; {tail}"));
+        self.about.push((section, key, problem));
         self.bad.push((section, key));
+    }
+
+    /// 记一条问题，这一项照样用（夹到范围里、去掉几个名字之后）。
+    fn note(&mut self, section: &'static str, key: &'static str, problem: String) {
+        self.problems.push(problem.clone());
+        self.about.push((section, key, problem));
     }
 }
 
@@ -344,12 +430,31 @@ pub fn parse(text: &str) -> Loaded {
     })
 }
 
+/// 启动时的规则解析配置文本，每一项的问题分开给。整份不可用（语法错误）时是 `Err`，里面是
+/// 问题。设置窗口用它显示文件里的值，并检查合并后的全文。
+pub fn parse_checked(text: &str) -> Result<Checked, Vec<String>> {
+    parse_full(text, &Config::default(), USE_DEFAULT).map(|(loaded, problems)| Checked {
+        config: loaded.config,
+        problems,
+    })
+}
+
 /// 没写的项用默认值；写了但不能用的项用 `previous` 的值（启动时它就是默认值）。
 fn parse_text(text: &str, previous: &Config, keep: Keep) -> Result<Loaded, Vec<String>> {
+    parse_full(text, previous, keep).map(|(loaded, _)| loaded)
+}
+
+/// [`parse_text`]，另外给出每一项的问题。
+fn parse_full(
+    text: &str,
+    previous: &Config,
+    keep: Keep,
+) -> Result<(Loaded, Vec<Problem>), Vec<String>> {
     let table: toml::Table = toml::from_str(text).map_err(|err| vec![err.message().to_owned()])?;
     let mut report = Report {
         problems: unknown_keys(&table),
         bad: Vec::new(),
+        about: Vec::new(),
         keep,
     };
     let mut config = Config::default();
@@ -375,7 +480,7 @@ fn parse_text(text: &str, previous: &Config, keep: Keep) -> Result<Loaded, Vec<S
         }
     }
     if let Some(fallback) = font.strings("fallback", p) {
-        config.font.fallback = fallback_names(fallback, &mut p.problems);
+        config.font.fallback = fallback_names(fallback, p);
     }
     if let Some(height) = font.number("cell_height", p) {
         if (MIN_CELL_HEIGHT..=MAX_CELL_HEIGHT).contains(&height) {
@@ -447,11 +552,15 @@ fn parse_text(text: &str, previous: &Config, keep: Keep) -> Result<Loaded, Vec<S
             );
         } else if !(chrome::MIN_SIDEBAR..=chrome::MAX_SIDEBAR).contains(&width) {
             let clamped = width.clamp(chrome::MIN_SIDEBAR, chrome::MAX_SIDEBAR);
-            p.problems.push(format!(
-                "window.sidebar_width {width} is outside {}–{}; using {clamped}",
-                chrome::MIN_SIDEBAR,
-                chrome::MAX_SIDEBAR
-            ));
+            p.note(
+                "window",
+                "sidebar_width",
+                format!(
+                    "window.sidebar_width {width} is outside {}–{}; using {clamped}",
+                    chrome::MIN_SIDEBAR,
+                    chrome::MAX_SIDEBAR
+                ),
+            );
             config.window.sidebar_width = clamped;
         } else {
             config.window.sidebar_width = width;
@@ -497,9 +606,21 @@ fn parse_text(text: &str, previous: &Config, keep: Keep) -> Result<Loaded, Vec<S
     for &(section, key) in &report.bad {
         restore(&mut config, previous, section, key);
     }
+    let about = report
+        .about
+        .into_iter()
+        .map(|(section, key, text)| Problem {
+            key: if key.is_empty() {
+                section.to_owned()
+            } else {
+                format!("{section}.{key}")
+            },
+            text,
+        })
+        .collect();
     let mut problems = report.problems;
     cap(&mut problems);
-    Ok(Loaded { config, problems })
+    Ok((Loaded { config, problems }, about))
 }
 
 /// 把不能用的一项（或一节）换回 `previous` 的值。
@@ -550,7 +671,7 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
 }
 
 /// 去掉空名字、过长的名字，最多留 [`MAX_FALLBACK`] 个。
-fn fallback_names(fallback: Vec<String>, problems: &mut Vec<String>) -> Vec<String> {
+fn fallback_names(fallback: Vec<String>, report: &mut Report) -> Vec<String> {
     let mut names: Vec<String> = fallback
         .into_iter()
         .filter(|name| !name.trim().is_empty())
@@ -558,16 +679,24 @@ fn fallback_names(fallback: Vec<String>, problems: &mut Vec<String>) -> Vec<Stri
     let before = names.len();
     names.retain(|name| name.chars().count() <= MAX_NAME_CHARS);
     if names.len() < before {
-        problems.push(format!(
-            "{} font.fallback names are longer than {MAX_NAME_CHARS} characters and are ignored",
-            before - names.len()
-        ));
+        report.note(
+            "font",
+            "fallback",
+            format!(
+                "{} font.fallback names are longer than {MAX_NAME_CHARS} characters and are ignored",
+                before - names.len()
+            ),
+        );
     }
     if names.len() > MAX_FALLBACK {
-        problems.push(format!(
-            "font.fallback lists {} fonts; only the first {MAX_FALLBACK} are used",
-            names.len()
-        ));
+        report.note(
+            "font",
+            "fallback",
+            format!(
+                "font.fallback lists {} fonts; only the first {MAX_FALLBACK} are used",
+                names.len()
+            ),
+        );
         names.truncate(MAX_FALLBACK);
     }
     names
@@ -917,7 +1046,7 @@ pub fn tab_position_name(placement: TabPlacement) -> &'static str {
 }
 
 /// TOML 的基本字符串（双引号）。
-fn toml_string(s: &str) -> String {
+pub(crate) fn toml_string(s: &str) -> String {
     let mut out = String::from('"');
     for c in s.chars() {
         match c {
@@ -958,6 +1087,55 @@ pub fn create_template(path: &Path) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+
+    /// 设置窗口按 [`limits`] 限制控件，解析按常量和 match 检查：两边要一致。范围两端能用，
+    /// 往外一步有问题；列出的字符串都能用，别的不行。
+    #[test]
+    fn limits_match_what_parsing_accepts() {
+        let problems = |section: &str, field: &str, value: &str| {
+            parse(&format!("[{section}]\n{field} = {value}\n")).problems
+        };
+        for &(key, limits) in LIMITS {
+            let (section, field) = key.split_once('.').unwrap();
+            assert!(
+                KNOWN
+                    .iter()
+                    .any(|(name, keys)| *name == section && keys.contains(&field)),
+                "`{key}` is not a known key"
+            );
+            match limits {
+                Limits::Number { min, max, step } => {
+                    assert!(min < max && step > 0.0 && step <= max - min, "{key}");
+                    for ok in [min, max] {
+                        assert_eq!(problems(section, field, &ok.to_string()), [] as [String; 0]);
+                    }
+                    for bad in [min - step, max + step] {
+                        assert!(
+                            !problems(section, field, &bad.to_string()).is_empty(),
+                            "{key} = {bad}"
+                        );
+                    }
+                }
+                Limits::OneOf(values) => {
+                    for value in values {
+                        assert_eq!(
+                            problems(section, field, &format!("\"{value}\"")),
+                            [] as [String; 0]
+                        );
+                    }
+                    assert!(!problems(section, field, "\"nowhere\"").is_empty(), "{key}");
+                }
+            }
+        }
+        let names =
+            [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right].map(tab_position_name);
+        let Some(Limits::OneOf(values)) = limits("window.tab_position") else {
+            panic!("window.tab_position has no values");
+        };
+        assert_eq!(values, names);
+        assert_eq!(limits("font.family"), None);
+        assert_eq!(limits("size"), None);
+    }
 
     /// 不写死哪些键是顶层的值：去掉注释的模板里，[`KNOWN`] 的每个名字都要出现。是表（`[font]`
     /// 这样的节，或者 `theme = { light, dark }` 这样的内联表）时，下面的每个键也要有。

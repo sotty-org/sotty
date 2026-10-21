@@ -140,6 +140,18 @@ impl Cell {
         self.0 = self.0 & !(0b11 << WIDE_SHIFT) | (wide as u64) << WIDE_SHIFT;
     }
 
+    /// 同 `wide() == Wide::SpacerHead`，不查表（reflow 按段拷贝的内层循环用）。
+    #[inline]
+    pub(crate) fn is_spacer_head(self) -> bool {
+        self.0 >> WIDE_SHIFT & 0b11 == Wide::SpacerHead as u64
+    }
+
+    #[inline]
+    pub(crate) fn with_style(mut self, id: u16) -> Cell {
+        self.set_style(id);
+        self
+    }
+
     #[inline]
     pub(crate) fn style(self) -> u16 {
         (self.0 >> STYLE_SHIFT) as u16

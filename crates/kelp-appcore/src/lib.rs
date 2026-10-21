@@ -14,6 +14,7 @@ pub mod chrome;
 pub mod closing;
 pub mod commands;
 pub mod config;
+pub mod config_write;
 pub mod context_menu;
 pub mod dialog;
 #[cfg(test)]
@@ -34,6 +35,7 @@ pub mod reload;
 pub mod sanitize;
 pub mod scrollbar;
 pub mod session;
+pub mod settings;
 pub mod setup;
 pub mod shell_integration;
 pub mod spec;
