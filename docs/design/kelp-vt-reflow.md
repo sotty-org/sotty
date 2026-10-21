@@ -48,7 +48,7 @@
 
 ### 1.5 旁表数据和行标记
 
-- 【已核对】grapheme、超链接、样式都按格子迁移到目标页（`reflowRow` 的逐格路径：grapheme PL:2261，超链接 PL:2317）。样式有"源页 + 源 id"的单项缓存（`style_cache`，PL:2063、2454）。kitty 的 Unicode placeholder 行标记跟着格子走（PL:2242-2245）。
+- 【已核对】grapheme、超链接、样式都按格子迁移到目标页（`reflowRow` 的逐格路径：grapheme PL:2261，超链接 PL:2317）。样式有"源页 + 源 id"的单项缓存（`style_cache`，PL:2063、2454）。kitty 的 Unicode placeholder 行标记跟着格子走（PL:2237-2242）。
 - 【已核对】行的 prompt 标记（只有 semantic_prompt，copyRowMetadata）在每个目标行开头和每次折行后都会复制，所以折出来的续行也带同样的标记（PL:1752, 1759, 2787-2789）。格子上的语义区随格子一起复制。
 
 ### 1.6 光标和其他跟踪点

@@ -306,7 +306,7 @@ sequence = "建好矩形选区（Block）后改变列数的 resize"
 ghostty = "选区的两个 pin 照常跟着内容走，矩形选区保留。reflow 之后两端落在不同的折行位置上，矩形框住的是另一块内容（Screen.zig:58，PageList resize）"
 alacritty = "未比较"
 kelp = "own"
-reason = "reflow 之后的矩形不再对应用户选的那块文字，复制出来的内容没有意义，所以列数一变就清掉。只改行数时不 reflow，和 libghostty 一样保留。清掉之前两端照样作为跟踪点参加这次 resize，变矮时去掉的空行数和 libghostty 相同（kelp-vt-reflow.md §4.4）"
+reason = "reflow 之后的矩形不再对应用户选的那块文字，复制出来的内容没有意义，所以列数一变就清掉。只改行数时不 reflow，和 libghostty 一样保留。清掉之前两端照样作为跟踪点参加这次 resize，变矮时去掉的空行数和 libghostty 相同（kelp-vt-reflow.md §4.4）。之后的几次 resize 里 libghostty 的两个 pin 还在、kelp 已经没有选区，变矮时去掉的空行数可能不同，测试有意不比这部分（random_reflow_selection_matches_libghostty 清掉之后两边都不再放跟踪点）"
 status = "decided"
 found_by = "viewport.rs block_selection_cleared_when_cols_change；reflow.rs random_reflow_selection_matches_libghostty"
 
