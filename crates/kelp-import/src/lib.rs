@@ -142,8 +142,31 @@ pub struct Settings {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThemeFile {
     pub stem: String,
-    /// 文件的全部内容。
-    pub text: String,
+    /// 来源，写在文件头里，比如 `Otty (nord.ottytheme)`（已经清理过，可以放进注释）。
+    pub source: String,
+    /// 文件头之后的内容。
+    pub body: String,
+}
+
+impl ThemeFile {
+    /// 文件的全部内容。文件头说明从哪里导入、在哪里导入的。
+    pub fn text(&self, origin: Origin) -> String {
+        let by = match origin {
+            Origin::Command => "by `kelp import`",
+            Origin::Settings => "in Kelp settings",
+        };
+        format!("# Imported from {} {by}.\n\n{}", self.source, self.body)
+    }
+
+    /// 写的时候用的内容：先是 `origin` 的，再是另一种。已有的文件和哪一种相同都算同一个主题
+    /// （先用 `kelp import`、再在设置窗口里导入同一个主题时，不另写一份）。
+    pub(crate) fn texts(&self, origin: Origin) -> [String; 2] {
+        let other = match origin {
+            Origin::Command => Origin::Settings,
+            Origin::Settings => Origin::Command,
+        };
+        [self.text(origin), self.text(other)]
+    }
 }
 
 /// 谁在导入，决定配置片段开头的注释怎么写。

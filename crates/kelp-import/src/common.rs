@@ -141,10 +141,10 @@ pub struct ThemeColors<'a> {
     pub ui: &'a [String],
 }
 
-/// Kelp 主题文件的全文。`origin` 写进文件头，比如 `Otty (nord.ottytheme)`（已经清理过）。
-pub fn theme_text(origin: &str, display: &str, appearance: &str, c: &ThemeColors) -> String {
+/// Kelp 主题文件文件头之后的内容（文件头由 [`crate::ThemeFile::text`] 按导入的地方加）。
+pub fn theme_body(display: &str, appearance: &str, c: &ThemeColors) -> String {
     let mut text = format!(
-        "# Imported from {origin} by `kelp import`.\n\n[meta]\nname = {}\nappearance = \"{appearance}\"\n\n[terminal]\n",
+        "[meta]\nname = {}\nappearance = \"{appearance}\"\n\n[terminal]\n",
         toml_out::string(display)
     );
     text += &format!("foreground = \"{}\"\n", c.foreground.hex());

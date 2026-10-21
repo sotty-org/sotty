@@ -116,17 +116,25 @@ pub enum ConfigPlan {
 /// 一个键的改动：key 是点分的全名（"font.family"），值是 TOML 写法；old 为 None 表示新加的键。
 pub struct KeyChange { pub key: String, pub old: Option<String>, pub new: String }
 
-/// 按预览写入：检查 config.toml 没变 → 主题文件 → 备份 → 合并写回。
+/// 按预览写入：检查 config.toml 没变 → 临时文件和备份 → 主题文件 → 再检查一次 → rename。
 pub fn apply(preview: &Preview, config_dir: &Path, now: SystemTime) -> Result<Applied, ApplyError>;
 pub struct Applied { pub themes: Vec<Placed>, pub config: Option<PathBuf>, pub backup: Option<PathBuf> }
-pub enum ApplyError { ChangedSincePreview, Blocked(String), Failed(String) }
+/// wrote：失败前已经新写的主题文件，UI 要告诉用户。config.toml 在任何错误下都没有被改。
+pub enum ApplyError {
+    ChangedSincePreview { wrote: Vec<PathBuf> },
+    Blocked(String),
+    Failed { reason: String, wrote: Vec<PathBuf> },
+}
 ```
 
 写入规则：
 
-- **主题文件**：和现在一样，用 `create_new` 新建；重名但内容不同时换名（`-2`、`-3`……），内容相同时直接复用。
-- **预览之后配置被改过**：`apply` 重新读一遍 `config.toml`，和预览时读到的不同（用户在编辑器里改过、热重载写过），就报 `ApplyError::ChangedSincePreview`，什么也不写。UI 提示用户重新预览。
-- **备份**：合并前把原文件拷成配置目录里的 `config.backup-<YYYYMMDD-HHMMSS>.toml`（本地时间）。用 `create_new`，同一秒里重名时加 `-2`。备份写失败就不往下写。值都已经一样时不备份、不改写。
+- **顺序**：先做所有不写文件的检查；再写好临时文件和备份（这时还没有替换任何东西，失败就删掉它们）；然后才写主题；最后 rename。所以 Create 冲突、备份名用尽、临时文件写不了时，主题都还没写。
+- **主题文件**：和现在一样，用 `create_new` 新建；重名但内容不同时换名（`-2`、`-3`……），内容相同时直接复用。文件头写明导入的地方（`by \`kelp import\`` 或 `in Kelp settings`）；已有的文件和两种文件头中任何一种的内容相同，都算同一个主题，直接复用。
+- **预览之后配置被改过**：`apply` 开始时重新读一遍 `config.toml`。和预览时不同（用户在编辑器里改过、热重载写过、换成了指向别处的链接），就报 `ApplyError::ChangedSincePreview`。比较的是两样：跟随链接后的真实路径，和文件内容。UI 提示用户重新预览。
+  - rename 之前再读一次、再比一次，变了就删掉临时文件和备份，报 `ChangedSincePreview`，并带上已经写好的主题。
+  - 剩下的窗口：这次比较和 rename 之间只隔几次系统调用。这期间别的程序写进去的内容会被覆盖，备份里也没有。
+- **备份**：合并前把原文件拷成配置目录里的 `config.backup-<YYYYMMDD-HHMMSS>.toml`（本地时间）。用 `create_new`，同一秒里重名时加 `-2`。权限和原文件相同。备份写失败就不往下写。值都已经一样时不备份、不改写。没有改写成功（后面任何一步失败）时，备份也删掉。
 - **保留注释**：用 `toml_edit` 改文档，只动要改的键，其他内容原样保留：注释、空行、键的顺序、用户自己加的键。改已有的键时，保留它行尾的注释。新加的键追加到对应节的末尾，节不存在就在文件末尾新建。值相同但写法不同（单引号、空格）不算改动。
 - **填进注释掉的位置**（`commented.rs`）：Kelp 的模板（kelp-app 的 `config::template()`）把每节的表头和每一项都注释掉。toml_edit 看不到注释里的结构，只靠它的话，新的根级键会排到文件最前面，新节会把别的节的注释挤走；用户以后照模板说明解开注释时，还会重复定义。所以在 toml_edit 之前先按行处理文档里还没有的键：
   - 同一节里有 `# key = …`：换成 `key = 值`；
@@ -139,9 +147,13 @@ pub enum ApplyError { ChangedSincePreview, Blocked(String), Failed(String) }
 - **原子替换**：先写到同目录的临时文件，再 `rename` 覆盖。热重载不会读到写了一半的文件。
   - `config.toml` 是符号链接时（dotfiles 仓库常见），写到链接指向的文件，不把链接本身换成普通文件。临时文件放在链接指向的目录，备份放在配置目录。
   - 新文件沿用原文件的权限。
+  - 临时文件名带进程号和序号（`.config.toml.kelp-import-<pid>-<n>`），上次崩溃留下的同名文件不挡路；写不了时，报错里写的是临时文件本身的路径。
+  - rename 换的是目录项：`config.toml` 有别的硬链接时，硬链接会断开，那个硬链接仍指向旧内容。
+  - 换行：原文件的换行全是 CRLF 时，新内容也全用 CRLF；否则用 LF（toml_edit 新加的行是 LF）。
+- **体积**【待验证】：kelp-app 打开 feature `session` 之后，用 `scripts/package-macos.sh` 一条命令同时构建 kelp-app 和 kelp-cli 时，cargo 的 feature 统一会让 kelp-cli 也编进 toml_edit。接 UI 时实测两个包的体积。
 - **命令行**：`kelp import … --write` 保持现在"不碰已有 config.toml"的规则，还是另写 `config.imported.toml`。合并只由 UI 的"确认"触发：命令行没有交互确认这一步，悄悄改用户的配置不合适。【待定】要不要给命令行加 `--merge`。
 
-测试（`session.rs`、`commented.rs` 里，都用临时目录，不读用户真实的配置）：导入到模板的三种形状（全注释、解开 `[font]`、解开 `[text]`），结果再把剩下的注释全部解开也要能解析；模板的拷贝 `tests/fixtures/settings/kelp-template.toml` 由 kelp-app 的测试保证和 `config::template()` 一致；多行字符串里像表头的行不被采信；探测（有、没有、Ghostty 的两个目录、目录不算）；预览不写文件；新建；合并后注释、空行、未知键、行尾注释都还在；新键追加到节末，新节在文件末尾；写法不同的相同值不算改动、不写；备份逐字节相同、同一秒重名换名；预览后被改过（包括被建出来）时报错且不写；符号链接写到目标；权限保留、临时文件不残留；语法错误和目录报 Blocked；重名主题换名后配置引用新名字，再导入一次时复用；.itermcolors 只写主题。
+测试（`session.rs`、`commented.rs` 里，都用临时目录，不读用户真实的配置）：导入到模板的三种形状（全注释、解开 `[font]`、解开 `[text]`），结果再把剩下的注释全部解开也要能解析；模板的拷贝 `tests/fixtures/settings/kelp-template.toml` 由 kelp-app 的测试保证和 `config::template()` 一致；多行字符串里像表头的行不被采信；备份失败、备份名用尽、临时文件写不了时什么也不写，报错指向临时文件；残留的同进程号临时文件不挡路；rename 前被改了不覆盖；换成内容相同的另一个链接算变了；预览后被建出来时主题也不写；备份权限、CRLF；新表和子表排在已有的表后面；探测（有、没有、Ghostty 的两个目录、目录不算）；预览不写文件；新建；合并后注释、空行、未知键、行尾注释都还在；新键追加到节末，新节在文件末尾；写法不同的相同值不算改动、不写；备份逐字节相同、同一秒重名换名；预览后被改过（包括被建出来）时报错且不写；符号链接写到目标；权限保留、临时文件不残留；语法错误和目录报 Blocked；重名主题换名后配置引用新名字，再导入一次时复用；.itermcolors 只写主题。
 
 ## 4. 窗口和交互（原型对应的内容）
 

@@ -156,7 +156,7 @@ fn preview(import: &Import, dir: &Path, out: &mut dyn Write, err: &mut dyn Write
         None => {
             // 只导入主题：stdout 是主题文件本身。
             for (t, stem) in import.themes.iter().zip(&stems) {
-                let _ = write!(out, "{}", t.text);
+                let _ = write!(out, "{}", t.text(Origin::Command));
                 let path = dir.join("themes").join(format!("{stem}.toml"));
                 let _ = writeln!(err, "Theme to write: {}", shown(&path));
             }

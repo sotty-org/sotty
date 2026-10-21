@@ -10,7 +10,7 @@
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -130,7 +130,15 @@ pub struct Preview {
     pub config: ConfigPlan,
     import: Import,
     /// 预览时 `config.toml` 的内容（`Merge` 时）。
-    base: Option<Vec<u8>>,
+    base: Option<Snapshot>,
+}
+
+/// 读到的 `config.toml`：真正的文件（跟随符号链接之后）和它的内容。比较时两样都比：换成另一个
+/// 内容相同的链接也算变了。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Snapshot {
+    target: PathBuf,
+    bytes: Vec<u8>,
 }
 
 impl Preview {
@@ -166,8 +174,9 @@ pub fn preview(source: &Source, env: &Env, config_dir: &Path) -> Result<Preview,
         .iter()
         .zip(&stems)
         .map(|(t, stem)| {
-            let reused = write::free_name(&themes_dir, stem, t.text.as_bytes())
-                .is_ok_and(|(name, same)| same && &name == stem);
+            let reused =
+                write::free_name(&themes_dir, stem, &write::bytes(&t.texts(Origin::Settings)))
+                    .is_ok_and(|(name, same)| same && &name == stem);
             ThemePlan {
                 path: themes_dir.join(format!("{stem}.toml")),
                 reused,
@@ -180,13 +189,13 @@ pub fn preview(source: &Source, env: &Env, config_dir: &Path) -> Result<Preview,
         None => (ConfigPlan::Nothing, None),
         Some(text) => match read_config(&main) {
             Ok(None) => (ConfigPlan::Create { path: main }, None),
-            Ok(Some(bytes)) => match merged(&bytes, &text) {
+            Ok(Some(snapshot)) => match merged(&snapshot.bytes, &text) {
                 Ok((_, changes)) => (
                     ConfigPlan::Merge {
                         path: main,
                         changes,
                     },
-                    Some(bytes),
+                    Some(snapshot),
                 ),
                 Err(reason) => (ConfigPlan::Blocked { path: main, reason }, None),
             },
@@ -215,110 +224,266 @@ pub struct Applied {
 
 #[derive(Debug)]
 pub enum ApplyError {
-    /// 预览之后 `config.toml` 被改过（或者被建出来了）：什么也没写，要重新预览。
-    ChangedSincePreview,
+    /// 预览之后 `config.toml` 被改过（或者被建出来了）：配置没有写，要重新预览。
+    ChangedSincePreview {
+        /// 已经新写的主题文件。只在最后一次确认（rename 之前）时发现才会有。
+        wrote: Vec<PathBuf>,
+    },
     /// `config.toml` 不能合并（[`ConfigPlan::Blocked`]）：什么也没写。
     Blocked(String),
-    /// 写的时候失败。`config.toml` 没有被改，主题文件可能已经写了一部分。
-    Failed(String),
+    /// 写的时候失败，`config.toml` 没有被改。
+    Failed {
+        reason: String,
+        /// 已经新写的主题文件（失败在写主题之后时）。
+        wrote: Vec<PathBuf>,
+    },
 }
 
 impl fmt::Display for ApplyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ApplyError::ChangedSincePreview => {
+            ApplyError::ChangedSincePreview { .. } => {
                 f.write_str("config.toml changed since the preview; preview again")
             }
-            ApplyError::Blocked(reason) | ApplyError::Failed(reason) => f.write_str(reason),
+            ApplyError::Blocked(reason) | ApplyError::Failed { reason, .. } => f.write_str(reason),
         }
     }
 }
 
-/// 按预览写入：先确认 `config.toml` 没变，再写主题，备份 `config.toml`，合并写回。`now` 用来
-/// 给备份起名。
+/// 按预览写入。顺序：
+///
+/// 1. 确认 `config.toml` 和预览时一样；
+/// 2. 合并，写好同目录的临时文件和备份（都还没替换任何东西），失败就删掉它们、什么也不留；
+/// 3. 写主题；
+/// 4. rename 之前再确认一次 `config.toml` 没变，再 rename。
+///
+/// 第 4 步的确认和 rename 之间还有一个很短的窗口（几次系统调用），这期间别的程序写的内容
+/// 会被覆盖，备份里也没有。`now` 用来给备份起名。
 pub fn apply(preview: &Preview, config_dir: &Path, now: SystemTime) -> Result<Applied, ApplyError> {
+    apply_with(preview, config_dir, now, || {})
+}
+
+/// [`apply`]，`before_rename` 在最后一次确认之前调用（测试在这里改 `config.toml`）。
+fn apply_with(
+    preview: &Preview,
+    config_dir: &Path,
+    now: SystemTime,
+    before_rename: impl FnOnce(),
+) -> Result<Applied, ApplyError> {
     let main = config_dir.join("config.toml");
     match &preview.config {
         ConfigPlan::Blocked { reason, .. } => return Err(ApplyError::Blocked(reason.clone())),
         ConfigPlan::Create { .. } if fs::symlink_metadata(&main).is_ok() => {
-            return Err(ApplyError::ChangedSincePreview);
+            return Err(ApplyError::ChangedSincePreview { wrote: Vec::new() });
         }
-        ConfigPlan::Merge { .. } => {
-            let now_bytes = read_config(&main).map_err(ApplyError::Failed)?;
-            if now_bytes.as_deref() != preview.base.as_deref() {
-                return Err(ApplyError::ChangedSincePreview);
-            }
-        }
+        ConfigPlan::Merge { .. } => unchanged(preview, &main, &[])?,
         _ => {}
     }
 
     let import = &preview.import;
+    let themes_dir = config_dir.join("themes");
+    let texts: Vec<[String; 2]> = import
+        .themes
+        .iter()
+        .map(|t| t.texts(Origin::Settings))
+        .collect();
+    // 主题会用的名字（只读）。写的时候名字被别的文件占了，会和这里不同。
+    let planned: Vec<String> = import
+        .themes
+        .iter()
+        .zip(&texts)
+        .map(|(t, texts)| {
+            write::free_name(&themes_dir, &t.stem, &write::bytes(texts))
+                .map_or_else(|_| t.stem.clone(), |(stem, _)| stem)
+        })
+        .collect();
+    let mut pending = match (&preview.config, &preview.base) {
+        (ConfigPlan::Merge { .. }, Some(base)) => {
+            match import.config_text(&planned, Origin::Settings) {
+                Some(text) => prepare(base, &text, config_dir, now, &[])?,
+                None => None,
+            }
+        }
+        _ => None,
+    };
+
     let mut applied = Applied {
         themes: Vec::new(),
         config: None,
         backup: None,
     };
-    let themes_dir = config_dir.join("themes");
-    if !import.themes.is_empty() {
-        fs::create_dir_all(&themes_dir).map_err(|e| failed(&themes_dir, e))?;
-    }
     let mut stems = Vec::new();
-    for t in &import.themes {
-        let (stem, placed) = write::place(&themes_dir, &t.stem, t.text.as_bytes())
-            .map_err(|e| failed(&themes_dir.join(format!("{}.toml", t.stem)), e))?;
-        stems.push(stem);
-        applied.themes.push(placed);
+    if !import.themes.is_empty()
+        && let Err(e) = fs::create_dir_all(&themes_dir)
+    {
+        discard(pending);
+        return Err(failed(&themes_dir, e, &applied));
+    }
+    for (t, texts) in import.themes.iter().zip(&texts) {
+        match write::place(&themes_dir, &t.stem, &write::bytes(texts)) {
+            Ok((stem, placed)) => {
+                stems.push(stem);
+                applied.themes.push(placed);
+            }
+            Err(e) => {
+                discard(pending);
+                let path = themes_dir.join(format!("{}.toml", t.stem));
+                return Err(failed(&path, e, &applied));
+            }
+        }
     }
     let Some(text) = import.config_text(&stems, Origin::Settings) else {
         return Ok(applied);
     };
-    match &preview.config {
-        ConfigPlan::Create { .. } => {
-            fs::create_dir_all(config_dir).map_err(|e| failed(config_dir, e))?;
+    match (&preview.config, &preview.base) {
+        (ConfigPlan::Create { .. }, _) => {
+            fs::create_dir_all(config_dir).map_err(|e| failed(config_dir, e, &applied))?;
             match write::install_new(&main, text.as_bytes()) {
                 Ok(()) => applied.config = Some(main),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    return Err(ApplyError::ChangedSincePreview);
+                    return Err(ApplyError::ChangedSincePreview {
+                        wrote: wrote(&applied),
+                    });
                 }
-                Err(e) => return Err(failed(&main, e)),
+                Err(e) => return Err(failed(&main, e, &applied)),
             }
         }
-        ConfigPlan::Merge { .. } => {
-            let base = preview.base.as_deref().unwrap_or_default();
-            // 主题的名字可能和预览时不同（这期间有别的文件占了名字），按实际的名字重新合并。
-            let (doc, _) = merged(base, &text).map_err(ApplyError::Failed)?;
-            let doc = doc.to_string();
+        (ConfigPlan::Merge { .. }, Some(base)) => {
+            // 主题的名字和预览时不同（这期间有别的文件占了名字）：按实际的名字重新合并。
+            if stems != planned {
+                discard(pending);
+                pending = prepare(base, &text, config_dir, now, &wrote(&applied))?;
+            }
             // 值都已经一样：不备份，不改写。
-            if doc.as_bytes() == base {
+            let Some(p) = pending else {
                 return Ok(applied);
+            };
+            before_rename();
+            if let Err(e) = unchanged(preview, &main, &wrote(&applied)) {
+                discard(Some(p));
+                return Err(e);
             }
-            let target = fs::canonicalize(&main).map_err(|e| failed(&main, e))?;
-            applied.backup =
-                Some(backup(config_dir, base, now).map_err(|e| failed(config_dir, e))?);
-            replace(&target, doc.as_bytes()).map_err(|e| failed(&target, e))?;
-            applied.config = Some(target);
+            if let Err(e) = fs::rename(&p.tmp, &base.target) {
+                let target = base.target.clone();
+                discard(Some(p));
+                return Err(failed(&target, e, &applied));
+            }
+            applied.config = Some(base.target.clone());
+            applied.backup = Some(p.backup);
         }
-        ConfigPlan::Nothing | ConfigPlan::Blocked { .. } => {}
+        _ => {}
     }
     Ok(applied)
 }
 
-fn failed(path: &Path, err: io::Error) -> ApplyError {
-    ApplyError::Failed(format!("could not write {}: {err}", load::shown(path)))
+/// 准备好、还没 rename 的改写。
+struct Pending {
+    /// 写好新内容的临时文件，和目标在同一个目录。
+    tmp: PathBuf,
+    backup: PathBuf,
 }
 
-/// 读 `config.toml`（跟随符号链接）。不存在时 Ok(None)；断掉的链接、目录、读不了都是 Err。
-fn read_config(path: &Path) -> Result<Option<Vec<u8>>, String> {
+/// 合并，写临时文件（权限和原文件相同）和备份。值都已经一样时返回 None。失败时什么也不留。
+fn prepare(
+    base: &Snapshot,
+    text: &str,
+    config_dir: &Path,
+    now: SystemTime,
+    wrote_so_far: &[PathBuf],
+) -> Result<Option<Pending>, ApplyError> {
+    let fail = |reason: String| ApplyError::Failed {
+        reason,
+        wrote: wrote_so_far.to_vec(),
+    };
+    let (doc, _) = merged(&base.bytes, text).map_err(fail)?;
+    let doc = line_endings_like(&base.bytes, doc.to_string());
+    if doc.as_bytes() == base.bytes {
+        return Ok(None);
+    }
+    let permissions = fs::metadata(&base.target)
+        .map_err(|e| fail(format!("cannot read {}: {e}", load::shown(&base.target))))?
+        .permissions();
+    let tmp = write::temp_beside(&base.target, doc.as_bytes(), Some(&permissions))
+        .map_err(|(path, e)| fail(format!("could not write {}: {e}", load::shown(&path))))?;
+    match backup(config_dir, &base.bytes, &permissions, now) {
+        Ok(backup) => Ok(Some(Pending { tmp, backup })),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(fail(format!(
+                "could not back up config.toml in {}: {e}",
+                load::shown(config_dir)
+            )))
+        }
+    }
+}
+
+/// 放弃准备好的改写：删掉临时文件和备份（备份是这次新建的，配置没改就用不着）。
+fn discard(pending: Option<Pending>) {
+    if let Some(p) = pending {
+        let _ = fs::remove_file(&p.tmp);
+        let _ = fs::remove_file(&p.backup);
+    }
+}
+
+/// `config.toml` 还和预览时一样：同一个文件（跟随链接之后），同样的内容。
+fn unchanged(preview: &Preview, main: &Path, wrote_so_far: &[PathBuf]) -> Result<(), ApplyError> {
+    let now = read_config(main).map_err(|reason| ApplyError::Failed {
+        reason,
+        wrote: wrote_so_far.to_vec(),
+    })?;
+    if now.as_ref() == preview.base.as_ref() {
+        Ok(())
+    } else {
+        Err(ApplyError::ChangedSincePreview {
+            wrote: wrote_so_far.to_vec(),
+        })
+    }
+}
+
+fn wrote(applied: &Applied) -> Vec<PathBuf> {
+    applied
+        .themes
+        .iter()
+        .filter_map(|p| match p {
+            Placed::Wrote(path) => Some(path.clone()),
+            Placed::Reused(_) => None,
+        })
+        .collect()
+}
+
+fn failed(path: &Path, err: io::Error, applied: &Applied) -> ApplyError {
+    ApplyError::Failed {
+        reason: format!("could not write {}: {err}", load::shown(path)),
+        wrote: wrote(applied),
+    }
+}
+
+/// 原文件的换行全是 CRLF 时，新内容也用 CRLF（toml_edit 新加的行是 LF）。
+fn line_endings_like(base: &[u8], text: String) -> String {
+    let lf = base.iter().filter(|&&b| b == b'\n').count();
+    let crlf = base.windows(2).filter(|w| w == b"\r\n").count();
+    if lf > 0 && lf == crlf {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text
+    }
+}
+
+/// 读 `config.toml`：先跟随符号链接找到真正的文件，再读它。不存在时 Ok(None)；断掉的链接、
+/// 目录、读不了都是 Err。
+fn read_config(path: &Path) -> Result<Option<Snapshot>, String> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read config.toml: {e}")),
         Ok(_) => {}
     }
-    input::read_limited(path).map(Some).map_err(|e| match e {
+    let target = fs::canonicalize(path).map_err(|e| format!("cannot read config.toml: {e}"))?;
+    let bytes = input::read_limited(&target).map_err(|e| match e {
         ReadError::NotRegular => "config.toml is not a regular file".to_owned(),
         ReadError::TooLarge => "config.toml is too large".to_owned(),
         ReadError::Io(e) => format!("cannot read config.toml: {e}"),
-    })
+    })?;
+    Ok(Some(Snapshot { target, bytes }))
 }
 
 /// 把导入的配置片段合并进用户的 `config.toml`，返回合并后的文档和改动（按片段里的顺序）。
@@ -572,7 +737,13 @@ fn same(a: &Item, b: &Item) -> bool {
 }
 
 /// 把 `content`（原来的 `config.toml`）存成 `config.backup-<本地时间>.toml`，不覆盖已有的文件。
-fn backup(dir: &Path, content: &[u8], now: SystemTime) -> io::Result<PathBuf> {
+/// 权限和原文件相同（里面可能有用户不想让别人读的东西）。
+fn backup(
+    dir: &Path,
+    content: &[u8],
+    permissions: &fs::Permissions,
+    now: SystemTime,
+) -> io::Result<PathBuf> {
     let stamp = local_stamp(now);
     for n in 1..=MAX_BACKUPS_PER_SECOND {
         let name = if n == 1 {
@@ -581,9 +752,13 @@ fn backup(dir: &Path, content: &[u8], now: SystemTime) -> io::Result<PathBuf> {
             format!("config.backup-{stamp}-{n}.toml")
         };
         let path = dir.join(name);
+        // 新建的文件是空的，先设好原文件的权限再写内容。
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => {
-                if let Err(err) = write::fill(file, content) {
+                if let Err(err) = file
+                    .set_permissions(permissions.clone())
+                    .and_then(|()| write::fill(file, content))
+                {
                     let _ = fs::remove_file(&path);
                     return Err(err);
                 }
@@ -619,27 +794,6 @@ fn local_stamp(now: SystemTime) -> String {
         tm.tm_min,
         tm.tm_sec
     )
-}
-
-/// 用 `content` 替换 `target`：先写同目录的临时文件（权限和原文件相同），再 rename 过去。
-fn replace(target: &Path, content: &[u8]) -> io::Result<()> {
-    let dir = target.parent().unwrap_or(Path::new("."));
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config.toml");
-    let tmp = dir.join(format!(".{name}.kelp-import-{}", std::process::id()));
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    let result = (|| {
-        file.set_permissions(fs::metadata(target)?.permissions())?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        fs::rename(&tmp, target)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
 }
 
 #[cfg(test)]
@@ -1019,6 +1173,11 @@ padding = 4 # tight
         assert_eq!(applied.backup.as_deref(), Some(backup.as_path()));
         assert_eq!(fs::read(&backup).unwrap(), original.as_bytes());
         assert_eq!(fs::read_to_string(&taken).unwrap(), "older");
+        // 原文件全是 CRLF：改写后也是。
+        assert_eq!(
+            fs::read_to_string(kelp.join("config.toml")).unwrap(),
+            original.replace("Monaco", "Menlo")
+        );
     }
 
     #[test]
@@ -1029,7 +1188,7 @@ padding = 4 # tight
         fs::write(kelp.join("config.toml"), "[font]\nfamily = \"Courier\"\n").unwrap();
         assert!(matches!(
             apply(&p, &kelp, noon()),
-            Err(ApplyError::ChangedSincePreview)
+            Err(ApplyError::ChangedSincePreview { wrote }) if wrote.is_empty()
         ));
         assert_eq!(
             fs::read_to_string(kelp.join("config.toml")).unwrap(),
@@ -1043,7 +1202,7 @@ padding = 4 # tight
         with_config(&kelp, "# mine\n");
         assert!(matches!(
             apply(&p, &kelp, noon()),
-            Err(ApplyError::ChangedSincePreview)
+            Err(ApplyError::ChangedSincePreview { wrote }) if wrote.is_empty()
         ));
         assert_eq!(
             fs::read_to_string(kelp.join("config.toml")).unwrap(),
@@ -1093,6 +1252,207 @@ padding = 4 # tight
         assert_eq!(
             names(&kelp),
             [format!("config.backup-{stamp}.toml"), "config.toml".into()]
+        );
+        // 备份的权限也和原文件相同。
+        let backup = kelp.join(format!("config.backup-{stamp}.toml"));
+        assert_eq!(
+            fs::metadata(backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    /// 一个链接到 dotfiles 目录的 config.toml，Ghostty 那边有一个主题和字体。返回（家目录，
+    /// 环境，配置目录，dotfiles 目录，链接指向的文件）。
+    fn linked_with_theme() -> (TempDir, Env, PathBuf, PathBuf, PathBuf) {
+        let (tmp, env, kelp) = home("theme = Harbor Night\nfont-family = Menlo\n");
+        let themes = tmp.path().join(".config/ghostty/themes");
+        fs::create_dir_all(&themes).unwrap();
+        fs::write(
+            themes.join("Harbor Night"),
+            include_str!("../tests/fixtures/ghostty/home/.config/ghostty/themes/Harbor Night"),
+        )
+        .unwrap();
+        let dotfiles = tmp.path().join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::create_dir_all(&kelp).unwrap();
+        let target = dotfiles.join("kelp.toml");
+        fs::write(&target, "[font]\nfamily = \"Monaco\"\n").unwrap();
+        symlink(&target, kelp.join("config.toml")).unwrap();
+        (tmp, env, kelp, dotfiles, target)
+    }
+
+    /// 目录只读，测完恢复（TempDir 才删得掉）。
+    struct ReadOnly(PathBuf);
+
+    impl ReadOnly {
+        fn new(dir: &Path) -> ReadOnly {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+            ReadOnly(dir.to_owned())
+        }
+    }
+
+    impl Drop for ReadOnly {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    /// 备份写不了：配置不改写，主题不写，临时文件不留。
+    #[test]
+    fn a_failed_backup_leaves_everything_alone() {
+        let (_tmp, env, kelp, dotfiles, target) = linked_with_theme();
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let _ro = ReadOnly::new(&kelp);
+        let Err(ApplyError::Failed { reason, wrote }) = apply(&p, &kelp, noon()) else {
+            panic!("the backup cannot be written");
+        };
+        assert!(
+            reason.starts_with("could not back up config.toml"),
+            "{reason}"
+        );
+        assert!(wrote.is_empty());
+        assert_eq!(names(&dotfiles), ["kelp.toml"]);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "[font]\nfamily = \"Monaco\"\n"
+        );
+        assert_eq!(names(&kelp), ["config.toml"]);
+    }
+
+    /// 备份的名字用完了：同样什么也不写。
+    #[test]
+    fn no_backup_name_left_writes_nothing() {
+        let (_tmp, env, kelp, dotfiles, _) = linked_with_theme();
+        let stamp = local_stamp(noon());
+        for n in 1..=MAX_BACKUPS_PER_SECOND {
+            let name = if n == 1 {
+                format!("config.backup-{stamp}.toml")
+            } else {
+                format!("config.backup-{stamp}-{n}.toml")
+            };
+            fs::write(kelp.join(name), "").unwrap();
+        }
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        assert!(matches!(
+            apply(&p, &kelp, noon()),
+            Err(ApplyError::Failed { wrote, .. }) if wrote.is_empty()
+        ));
+        assert!(!kelp.join("themes").exists());
+        assert_eq!(names(&dotfiles), ["kelp.toml"]);
+    }
+
+    /// 临时文件写不了：报错说的是临时文件本身。
+    #[test]
+    fn a_failed_temporary_file_is_named_in_the_error() {
+        let (_tmp, env, kelp, dotfiles, _) = linked_with_theme();
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let _ro = ReadOnly::new(&dotfiles);
+        let Err(ApplyError::Failed { reason, wrote }) = apply(&p, &kelp, noon()) else {
+            panic!("the temporary file cannot be written");
+        };
+        assert!(
+            reason.contains(&format!(".kelp.toml.kelp-import-{}-1", std::process::id())),
+            "{reason}"
+        );
+        assert!(wrote.is_empty());
+        assert_eq!(names(&kelp), ["config.toml"]);
+    }
+
+    /// 上次崩溃留下的同一个进程号的临时文件不挡路，也不被动。
+    #[test]
+    fn a_leftover_temporary_file_does_not_block() {
+        let (_tmp, env, kelp, dotfiles, target) = linked_with_theme();
+        let pid = std::process::id();
+        let leftovers = [
+            format!(".kelp.toml.kelp-import-{pid}"),
+            format!(".kelp.toml.kelp-import-{pid}-1"),
+        ];
+        for name in &leftovers {
+            fs::write(dotfiles.join(name), "leftover").unwrap();
+        }
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        apply(&p, &kelp, noon()).unwrap();
+        assert!(fs::read_to_string(&target).unwrap().contains("Menlo"));
+        let mut want: Vec<String> = leftovers.to_vec();
+        want.push("kelp.toml".into());
+        assert_eq!(names(&dotfiles), want);
+    }
+
+    /// 写完主题、rename 之前 config.toml 被改了：不覆盖，报告已经写了的主题，不留备份和临时文件。
+    #[test]
+    fn a_change_just_before_the_rename_is_not_overwritten() {
+        let (_tmp, env, kelp, dotfiles, target) = linked_with_theme();
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let result = apply_with(&p, &kelp, noon(), || {
+            fs::write(&target, "# saved in the editor\n").unwrap();
+        });
+        let Err(ApplyError::ChangedSincePreview { wrote }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(wrote, [p.themes[0].path.clone()]);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "# saved in the editor\n"
+        );
+        assert_eq!(names(&dotfiles), ["kelp.toml"]);
+        assert_eq!(names(&kelp), ["config.toml", "themes"]);
+    }
+
+    /// 预览之后链接换成指向另一个内容相同的文件：也算变了。
+    #[test]
+    fn a_relinked_config_with_the_same_content_counts_as_changed() {
+        let (_tmp, env, kelp, dotfiles, target) = linked_with_theme();
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let other = dotfiles.join("other.toml");
+        fs::copy(&target, &other).unwrap();
+        fs::remove_file(kelp.join("config.toml")).unwrap();
+        symlink(&other, kelp.join("config.toml")).unwrap();
+        assert!(matches!(
+            apply(&p, &kelp, noon()),
+            Err(ApplyError::ChangedSincePreview { wrote }) if wrote.is_empty()
+        ));
+        assert!(!kelp.join("themes").exists());
+    }
+
+    /// 新建 config.toml 时，预览之后它被建出来了：主题也不写。
+    #[test]
+    fn a_config_created_after_the_preview_stops_before_the_themes() {
+        let (_tmp, env, kelp, _, _) = linked_with_theme();
+        fs::remove_file(kelp.join("config.toml")).unwrap();
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        assert!(matches!(p.config, ConfigPlan::Create { .. }));
+        fs::write(kelp.join("config.toml"), "# mine\n").unwrap();
+        assert!(matches!(
+            apply(&p, &kelp, noon()),
+            Err(ApplyError::ChangedSincePreview { wrote }) if wrote.is_empty()
+        ));
+        assert_eq!(names(&kelp), ["config.toml"]);
+    }
+
+    /// 设置窗口写的主题文件头说的是设置窗口。
+    #[test]
+    fn themes_say_they_came_from_the_settings_window() {
+        let (_tmp, env, kelp, _, _) = linked_with_theme();
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        let applied = apply(&p, &kelp, noon()).unwrap();
+        let text = fs::read_to_string(applied.themes[0].path()).unwrap();
+        assert!(
+            text.starts_with("# Imported from Ghostty (") && text.contains(") in Kelp settings.\n"),
+            "{text}"
+        );
+    }
+
+    /// 新表排在已有的表后面（不沿用它在导入片段里的位置），子表也一样。
+    #[test]
+    fn new_tables_and_their_subtables_go_last() {
+        let (doc, _) = merged(
+            b"[a]\nx = 1\n\n[b]\ny = 2\n",
+            "# imported\n[c]\nz = 1\n\n# about d\n[c.d]\nw = 2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            doc.to_string(),
+            "[a]\nx = 1\n\n[b]\ny = 2\n\n[c]\nz = 1\n\n[c.d]\nw = 2\n"
         );
     }
 

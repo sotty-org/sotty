@@ -574,8 +574,7 @@ fn theme_file(file: &GhosttyFile, report: &mut Report) -> Option<ThemeFile> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| file.label.clone());
     let (display, stem) = common::theme_names(&name, " Ghostty", "imported-ghostty-theme");
-    let text = common::theme_text(
-        &format!("Ghostty ({label})"),
+    let body = common::theme_body(
         &display,
         appearance,
         &ThemeColors {
@@ -586,7 +585,11 @@ fn theme_file(file: &GhosttyFile, report: &mut Report) -> Option<ThemeFile> {
             ui: &[],
         },
     );
-    Some(ThemeFile { stem, text })
+    Some(ThemeFile {
+        stem,
+        source: format!("Ghostty ({label})"),
+        body,
+    })
 }
 
 fn entries(n: usize) -> String {

@@ -95,7 +95,7 @@ fn the_fixture_converts_as_documented() {
     // 生成的配置是合法的 TOML。
     let _: toml::Table = text.parse().unwrap();
 
-    let nord = &imp.themes[1].text;
+    let nord = &imp.themes[1].body;
     assert!(nord.contains("name = \"Nord Otty\""), "{nord}");
     assert!(
         nord.contains("appearance = \"dark\""),
@@ -103,7 +103,7 @@ fn the_fixture_converts_as_documented() {
     );
     // [titlebar] 是 none，退到 [sidebar]。
     assert!(nord.contains("chrome_background = \"#3b4252\""), "{nord}");
-    let harbor = &imp.themes[0].text;
+    let harbor = &imp.themes[0].body;
     // rgba(255,255,255,0.10) 叠在 #0f1720 上。
     assert!(
         harbor.contains("chrome_background = \"#272f37\""),
@@ -115,7 +115,7 @@ fn the_fixture_converts_as_documented() {
         "{harbor}"
     );
     for t in &imp.themes {
-        let _: toml::Table = t.text.parse().unwrap();
+        let _: toml::Table = t.text(kelp_import::Origin::Command).parse().unwrap();
     }
 
     let find = |kind: Kind, needle: &str| {

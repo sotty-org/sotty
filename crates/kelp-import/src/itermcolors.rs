@@ -302,8 +302,7 @@ fn theme(
     );
 
     let (display, stem) = common::theme_names(name, " iTerm2", "imported-itermcolors-theme");
-    let text = common::theme_text(
-        &format!("{label}{suffix}"),
+    let body = common::theme_body(
         &display,
         appearance,
         &ThemeColors {
@@ -314,7 +313,11 @@ fn theme(
             ui: &[],
         },
     );
-    Some(ThemeFile { stem, text })
+    Some(ThemeFile {
+        stem,
+        source: format!("{label}{suffix}"),
+        body,
+    })
 }
 
 /// 一个颜色 dict → sRGB 的颜色。分量缺了或者不在 0–1 里时 None。

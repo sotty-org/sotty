@@ -454,8 +454,7 @@ fn theme_file(theme: &OttyTheme, report: &mut Report) -> Option<ThemeFile> {
             break;
         }
     }
-    let text = common::theme_text(
-        &format!("Otty ({label})"),
+    let body = common::theme_body(
         &display,
         appearance,
         &ThemeColors {
@@ -481,7 +480,11 @@ fn theme_file(theme: &OttyTheme, report: &mut Report) -> Option<ThemeFile> {
         );
     }
 
-    Some(ThemeFile { stem, text })
+    Some(ThemeFile {
+        stem,
+        source: format!("Otty ({label})"),
+        body,
+    })
 }
 
 /// 表里没用上的键，按节（点分路径）分组。
