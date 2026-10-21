@@ -1976,9 +1976,8 @@ impl Session {
                     &err.to_string(),
                 );
             }
-            Err(ImageOutcome::Nothing | ImageOutcome::Saved(_)) => {
-                debug!("no image in the clipboard after all")
-            }
+            Err(ImageOutcome::Nothing) => debug!("no image in the clipboard after all"),
+            Err(ImageOutcome::Saved(_)) => unreachable!("a saved image is taken above"),
         }
     }
 
