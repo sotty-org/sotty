@@ -1041,10 +1041,12 @@ precmd_functions=(__restore_path ${precmd_functions[@]})"#;
     /// `internal/p10k.zsh` 模仿（只读过源码，见 shell-integration.md §5）：函数名是 `_p9k_precmd`；
     /// 配置开头 `unset -m 'POWERLEVEL9K_*'`（向导的模板都这样）；`POWERLEVEL9K_TERM_SHELL_INTEGRATION`
     /// 不在加载时读，而是在 precmd 里按值比较，变了就重新初始化（`__fw_inits` 记次数）；开着时
-    /// 自己在提示符两边加 133;A、133;B。
+    /// 自己在提示符两边加 133;A、133;B，命令前后发 `133;C;`、`133;D;<状态>`（真实 p10k 的 C 多一个
+    /// 分号，和 Kelp 的 `133;C` 分得开）。
     const P10K_STYLE: &str = r#"unset -m 'POWERLEVEL9K_*'
 typeset -gi __fw_inits=0 __fw_marks=0
 _p9k_precmd() {
+  local st=$?
   precmd_functions=(${precmd_functions:#_p9k_precmd} _p9k_precmd)
   local sig=${POWERLEVEL9K_TERM_SHELL_INTEGRATION-unset}
   if [[ $sig != ${__fw_sig-none} ]]; then
@@ -1053,44 +1055,142 @@ _p9k_precmd() {
     [[ $sig == true ]] && __fw_marks=1 || __fw_marks=0
   fi
   if (( __fw_marks )); then
+    (( __fw_ran )) && print -n $'\e]133;D;'$st$'\a'
     PS1=$'%{\e]133;A\a%}fw> %{\e]133;B\a%}'
   else
     PS1='fw> '
   fi
+  __fw_ran=0
 }
-precmd_functions+=(_p9k_precmd)"#;
+_p9k_preexec() {
+  __fw_ran=1
+  (( __fw_marks )) && print -n $'\e]133;C;\a'
+}
+precmd_functions+=(_p9k_precmd)
+preexec_functions+=(_p9k_preexec)"#;
 
-    /// 已知问题（shell-integration.md §5、§9）：p10k 风格的框架从第二个提示符起排在 Kelp 后面，
-    /// 把 Kelp 加在 PS1 上的标记重写掉，只有第一个提示符带 A、B。修好以后把断言改成每个都带。
+    /// 带标记的 p10k 风格提示符有几个。
+    fn marked_prompts(out: &[u8]) -> usize {
+        String::from_utf8_lossy(out)
+            .matches("\x1b]133;A\x07fw> \x1b]133;B\x07")
+            .count()
+    }
+
+    /// p10k 风格的框架从第二个提示符起排在 Kelp 后面，把 Kelp 加在 PS1 上的标记重写掉
+    /// （shell-integration.md §5）。用户没设 `POWERLEVEL9K_TERM_SHELL_INTEGRATION` 时 Kelp 在用户的
+    /// .zshrc 之后把它设成 true，由框架自己发 133，Kelp 不再发；框架只初始化一次。
     #[test]
-    fn a_p10k_style_framework_keeps_the_marks_only_on_the_first_prompt() {
+    fn a_p10k_style_framework_is_asked_to_send_the_marks() {
         let Some(home) = Home::new() else { return };
         home.rc_files(".", &[(".zshrc", P10K_STYLE)]);
+        let out = home.run(
+            None,
+            LOGIN,
+            &[
+                "",
+                "true",
+                "",
+                "false",
+                "print -r -- inits-$((__fw_inits*7))",
+            ],
+        );
+        let text = String::from_utf8_lossy(&out);
+        let prompts = text.matches("fw> ").count();
+        assert!(prompts >= 6, "{text:?}");
+        assert_eq!(marked_prompts(&out), prompts, "{text:?}");
+        assert!(text.contains("inits-7"), "{text:?}");
+        // C、D 都是框架的，Kelp 的一个也没有。C 有 4 个：三条命令，加上测试最后的 exit
+        let seq = oscs(&out);
+        assert_eq!(seq.iter().filter(|s| *s == "133;C;").count(), 4, "{seq:?}");
+        assert!(!seq.iter().any(|s| s == "133;C"), "{seq:?}");
+        // 跑了三条命令（空回车不算），两边都发的话会有 6 个 D
+        let ds: Vec<_> = seq.iter().filter(|s| s.starts_with("133;D")).collect();
+        assert_eq!(ds, ["133;D;0", "133;D;1", "133;D;0"], "{seq:?}");
+        assert_eq!(
+            seq.iter().filter(|s| *s == "133;A").count(),
+            prompts,
+            "{seq:?}"
+        );
+    }
+
+    /// 重新 source `~/.p10k.zsh` 会 `unset -m 'POWERLEVEL9K_*'`。Kelp 每个 precmd 再查一次，并且从
+    /// 第二个提示符起排在框架前面，框架比较时值没变：标记不丢，也不重新初始化。
+    #[test]
+    fn re_sourcing_the_p10k_config_keeps_the_marks() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[(".zshrc", P10K_STYLE)]);
+        let out = home.run(
+            None,
+            LOGIN,
+            &[
+                "true",
+                "unset -m 'POWERLEVEL9K_*'",
+                "true",
+                "print -r -- inits-$((__fw_inits*7))",
+            ],
+        );
+        let text = String::from_utf8_lossy(&out);
+        let prompts = text.matches("fw> ").count();
+        assert!(prompts >= 5, "{text:?}");
+        assert_eq!(marked_prompts(&out), prompts, "{text:?}");
+        assert!(text.contains("inits-7"), "{text:?}");
+    }
+
+    /// 用户显式写了 false（在 source 配置之后）：尊重它，Kelp 照旧自己发。框架从第二个提示符起
+    /// 重写 PS1，只有第一个提示符带 A、B（已知限制，kelp-shell.md §12）；C、D 照常是 Kelp 的。
+    #[test]
+    fn an_explicit_false_keeps_kelps_own_marks() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(
+            ".",
+            &[(
+                ".zshrc",
+                &format!("{P10K_STYLE}\nPOWERLEVEL9K_TERM_SHELL_INTEGRATION=false"),
+            )],
+        );
         let out = home.run(None, LOGIN, &["", "true", "", "true"]);
         let text = String::from_utf8_lossy(&out);
         assert!(text.matches("fw> ").count() >= 5, "{text:?}");
-        assert_eq!(
-            text.matches("\x1b]133;A\x07fw> \x1b]133;B\x07").count(),
-            1,
-            "{text:?}"
-        );
-        // C、D 不在 PS1 里，照常发
+        assert_eq!(marked_prompts(&out), 1, "{text:?}");
         let seq = oscs(&out);
+        // 两条命令，加上测试最后的 exit
         assert_eq!(seq.iter().filter(|s| *s == "133;C").count(), 3, "{seq:?}");
+        assert!(!seq.iter().any(|s| s == "133;C;"), "{seq:?}");
         assert!(seq.contains(&"133;D;0".to_owned()), "{seq:?}");
     }
 
     #[test]
     fn p10k_integration_and_title_opt_outs_are_respected() {
+        // p10k 在场并且开着自己的集成：Kelp 不发 133，目录和标题照发
         let Some(home) = Home::new() else { return };
         home.rc_files(
             ".",
-            &[(".zshrc", "POWERLEVEL9K_TERM_SHELL_INTEGRATION=true")],
+            &[(
+                ".zshrc",
+                "POWERLEVEL9K_TERM_SHELL_INTEGRATION=true\n_p9k_precmd() { }\nprecmd_functions+=(_p9k_precmd)",
+            )],
         );
         let seq = oscs(&home.run(None, LOGIN, &["true"]));
         assert!(!seq.iter().any(|s| s.starts_with("133;")), "{seq:?}");
         assert!(seq.iter().any(|s| s.starts_with("7;")), "{seq:?}");
         assert!(seq.iter().any(|s| s.starts_with("2;")), "{seq:?}");
+        // 没有 p10k 时这个变量不算数，Kelp 照发；没有 p10k 时 Kelp 也不替用户设它
+        let home = Home::new().unwrap();
+        home.rc_files(
+            ".",
+            &[(".zshrc", "POWERLEVEL9K_TERM_SHELL_INTEGRATION=true")],
+        );
+        let seq = oscs(&home.run(None, LOGIN, &["true"]));
+        assert!(seq.iter().any(|s| s == "133;A"), "{seq:?}");
+        assert!(seq.iter().any(|s| s == "133;C"), "{seq:?}");
+        let home = Home::new().unwrap();
+        home.rc_files(".", &[]);
+        let out = home.run(
+            None,
+            LOGIN,
+            &["print -r -- p9k-${+POWERLEVEL9K_TERM_SHELL_INTEGRATION}x"],
+        );
+        assert!(String::from_utf8_lossy(&out).contains("p9k-0x"));
 
         for opt_out in ["DISABLE_AUTO_TITLE=true", "omz_termsupport_precmd() { }"] {
             let home = Home::new().unwrap();

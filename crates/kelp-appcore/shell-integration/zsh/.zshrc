@@ -73,9 +73,23 @@ __kelp_command_ran=0
 __kelp_prompt_start=$'%{\e]133;A\a%}'
 __kelp_prompt_end=$'%{\e]133;B\a%}'
 
-# Kelp: powerlevel10k with POWERLEVEL9K_TERM_SHELL_INTEGRATION=true sends OSC 133 itself.
+# Kelp: powerlevel10k moves its precmd hook last and rebuilds PROMPT on every prompt, so the marks
+# Kelp adds to PS1 last only one prompt. With POWERLEVEL9K_TERM_SHELL_INTEGRATION=true it sends
+# OSC 133 itself (and handles its transient prompt), so Kelp turns that on when the user left it
+# unset and then stays quiet. An explicit false is kept: only the first prompt has marks then.
+# The check runs after the user's .zshrc and again in every precmd: re-sourcing ~/.p10k.zsh does
+# unset -m 'POWERLEVEL9K_*', and Kelp's precmd runs before p10k's from the second prompt on, so
+# the value is back before p10k compares it. See docs/design/shell-integration.md.
+__kelp_p10k() {
+	(( ${precmd_functions[(Ie)_p9k_precmd]} ))
+}
+__kelp_p10k_integration() {
+	if (( ! ${+POWERLEVEL9K_TERM_SHELL_INTEGRATION} )) && __kelp_p10k; then
+		typeset -g POWERLEVEL9K_TERM_SHELL_INTEGRATION=true
+	fi
+}
 __kelp_marks_wanted() {
-	[[ ${POWERLEVEL9K_TERM_SHELL_INTEGRATION-} != true ]]
+	[[ ${POWERLEVEL9K_TERM_SHELL_INTEGRATION-} != true ]] || ! __kelp_p10k
 }
 
 # Kelp: leave the title to oh-my-zsh when it sets one, and to the user when DISABLE_AUTO_TITLE=true.
@@ -147,6 +161,7 @@ __kelp_add_bin_dir() {
 
 __kelp_precmd() {
 	builtin local __kelp_status="$?"
+	__kelp_p10k_integration
 	if (( __kelp_command_ran )); then
 		__kelp_semantic "D;$__kelp_status"
 	fi
@@ -166,6 +181,7 @@ __kelp_preexec() {
 	__kelp_semantic C
 	__kelp_title "$1"
 }
+__kelp_p10k_integration
 add-zsh-hook precmd __kelp_precmd
 add-zsh-hook preexec __kelp_preexec
 add-zsh-hook precmd __kelp_add_bin_dir
