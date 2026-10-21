@@ -104,7 +104,7 @@ kbd { font: inherit; }
 <body>
 <main>
   <h1>设置窗口：分页原型</h1>
-  <p class="note">四页：General、Appearance、Controls、Import。页签是 macOS 设置窗口的工具栏样式（图标在上、名字在下，窗口标题跟着当前页）。左右两个窗口是同一份状态的浅色和深色，改一边另一边跟着变。黄色小框是给我们看的注释，真实界面里没有。控件只放现有的 config 键（<code>config.rs</code> 的 KNOWN）和分屏要新增的 <code>window.unfocused_split_fill</code>。</p>
+  <p class="note">四页：General、Appearance、Controls、Import。页签是 macOS 设置窗口的工具栏样式（图标在上、名字在下，窗口标题跟着当前页）。左右两个窗口是同一份状态的浅色和深色，改一边另一边跟着变。黄色小框是给我们看的注释，真实界面里没有。控件只放现有的 config 键（<code>config.rs</code> 的 KNOWN）和分屏要新增的 <code>window.unfocused_split_opacity</code>、<code>window.unfocused_split_fill</code>。</p>
   <div class="bar">
     <label><input type="checkbox" id="opt-error"> 模拟 config.toml 有语法错误</label>
     <label><input type="checkbox" id="opt-anno" checked> 显示注释</label>
@@ -123,12 +123,15 @@ const FONTS = ["Menlo", "Monaco", "SF Mono", "JetBrains Mono", "Fira Code", "Ios
 // 现有命令表（commands.rs 的 COMMANDS），按菜单分组；⌃⌘S 随侧栏第 2 批加入
 const KEYS = [
   ["Kelp", [["Settings…", "⌘,"], ["Reload configuration", "⇧⌘,"], ["Quit", "⌘Q"]]],
-  ["Shell", [["New tab", "⌘T"], ["Close tab", "⌘W"]]],
+  ["Shell", [["New tab", "⌘T"], ["Close tab", "⌘W"], ["Split right", "⌘D", "splits"], ["Split down", "⇧⌘D", "splits"],
+    ["Split left", "", "splits"], ["Split up", "", "splits"]]],
   ["Edit", [["Copy", "⌘C"], ["Paste", "⌘V"], ["Select all", "⌘A"], ["Clear to start", "⌘K"]]],
   ["View", [["Scroll up one page", "⇧Page Up"], ["Scroll down one page", "⇧Page Down"], ["Scroll to top", "⌘↑"],
     ["Scroll to bottom", "⌘↓"], ["Increase font size", "⌘="], ["Decrease font size", "⌘-"], ["Reset font size", "⌘0"],
-    ["Toggle full screen", "⌃⌘F"], ["Toggle sidebar", "⌃⌘S", "upcoming"]]],
-  ["Window", [["Show previous tab", "⇧⌘["], ["Show next tab", "⇧⌘]"], ["Select tab 1–8", "⌘1 – ⌘8"], ["Select last tab", "⌘9"]]],
+    ["Toggle full screen", "⌃⌘F"], ["Toggle sidebar", "⌃⌘S", "sidebar"]]],
+  ["Window", [["Show previous tab", "⇧⌘["], ["Show next tab", "⇧⌘]"], ["Select tab 1–8", "⌘1 – ⌘8"], ["Select last tab", "⌘9"],
+    ["Select previous split", "⌘[", "splits"], ["Select next split", "⌘]", "splits"], ["Select split in direction", "⌥⌘← → ↑ ↓", "splits"],
+    ["Move divider", "⌃⌘← → ↑ ↓", "splits"], ["Equalize splits", "⌃⌘=", "splits"], ["Zoom split", "⇧⌘↩", "splits"]]],
 ];
 const ICONS = {
   general: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M5.5 18.5l1.8-1.8M16.7 7.3l1.8-1.8"/><circle cx="12" cy="12" r="6.6"/></svg>`,
@@ -143,7 +146,7 @@ const st = {
   tab_position: "left", sidebar_width: 220, integration: true,
   follow: true, theme: "Kelp Dark", light: "Kelp Light", dark: "Kelp Dark",
   family: "Menlo", size: 13, cell_height: 1.0, fallback: ["Apple Color Emoji"],
-  contrast: 1.1, bold_bright: false, blink: true, split_fill: true,
+  contrast: 1.1, bold_bright: false, blink: true, split_dim: 30, split_fill: "black", split_custom: "#1b2a4a",
   filter: "", source: 1, error: false, anno: true,
 };
 const log = [];
@@ -154,6 +157,7 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 const anno = (t) => st.anno ? `<span class="anno badge">${t}</span>` : "";
 const sw = (on, field, key) => `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on}" data-toggle="${field}" data-key="${key}"></button>`;
 const row = (label, control, cls = "") => `<div class="row ${cls}"><div class="label">${label}</div>${control}</div>`;
+const dimText = (v) => v === 0 ? "Off" : `${v}%`;
 const themeOf = (n) => THEMES.find((t) => t[0] === n) || THEMES[0];
 function swatch(name) {
   const [, , bg, fg, pal] = themeOf(name);
@@ -219,7 +223,13 @@ function appearance() {
   <div class="group-title">Cursor</div>
   <div class="group">${row("Blink cursor", sw(st.blink, "blink", "cursor.blink"))}</div>
   <div class="group-title">Splits</div>
-  <div class="group">${row(`Dim unfocused splits ${anno("window.unfocused_split_fill：分屏那边新增的键，类型和文案等它定下来再对")}`, sw(st.split_fill, "split_fill", "window.unfocused_split_fill"))}</div>`;
+  <div class="group">
+    ${row(`Dim unfocused splits<small>How much darker splits without focus are drawn. Off draws a border around the focused split instead.</small>`,
+      `<input type="range" min="0" max="85" step="5" value="${st.split_dim}" data-range="split_dim" data-key="window.unfocused_split_opacity"><span class="val">${dimText(st.split_dim)}</span>`)}
+    ${row("Dim color", `<span style="display:inline-flex;gap:8px;align-items:center">${st.split_fill === "custom" ? `<input type="color" value="${st.split_custom}" data-color>` : ""}<select data-select="split_fill" data-key="window.unfocused_split_fill">${[["black", "Black"], ["background", "Theme background"], ["custom", "Custom…"]].map(([v, n]) =>
+      `<option value="${v}"${v === st.split_fill ? " selected" : ""}>${n}</option>`).join("")}</select></span>`, st.split_dim === 0 ? "disabled" : "")}
+  </div>
+  ${st.anno ? `<p class="caption">${anno("滑块显示变暗程度 = 1 − unfocused_split_opacity（0–85%，默认 30%，即 opacity 0.7），写回时换算成 opacity；0 写 1.0。颜色写 \"#000000\"、\"background\" 或 \"#rrggbb\"。都是分屏第 3 阶段新增的键")}</p>` : ""}</div>`;
 }
 
 function controls() {
@@ -228,7 +238,7 @@ function controls() {
     const rows = items.filter(([t]) => !f || t.toLowerCase().includes(f) || menu.toLowerCase().includes(f));
     if (!rows.length) return "";
     return `<div class="group-title">${menu}</div><div class="group"><table class="keys">${rows.map(([t, k, up]) =>
-      `<tr><td>${esc(t)}${up ? anno("随侧栏第 2 批加入") : ""}</td><td><kbd>${esc(k)}</kbd></td></tr>`).join("")}</table></div>`;
+      `<tr><td>${esc(t)}${up ? anno(up === "splits" ? "随分屏第 3 阶段加入" : "随侧栏第 2 批加入") : ""}</td><td><kbd>${esc(k || "—")}</kbd></td></tr>`).join("")}</table></div>`;
   }).join("");
   return `
   <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:4px">
@@ -302,18 +312,28 @@ document.addEventListener("click", (e) => {
 document.addEventListener("input", (e) => {
   const r = e.target.closest("[data-range]");
   if (r) { st[r.dataset.range] = Number(r.value); const v = r.nextElementSibling;
-    v.textContent = r.dataset.range === "sidebar_width" ? `${r.value} pt` : r.dataset.range === "cell_height" ? `${Number(r.value).toFixed(2)}×` : Number(r.value).toFixed(1); }
+    v.textContent = r.dataset.range === "sidebar_width" ? `${r.value} pt` : r.dataset.range === "cell_height" ? `${Number(r.value).toFixed(2)}×`
+      : r.dataset.range === "split_dim" ? dimText(Number(r.value)) : Number(r.value).toFixed(1); }
   const f = e.target.closest("[data-filter]");
   if (f) { st.filter = f.value; const pos = f.selectionStart; draw();
     for (const el of document.querySelectorAll("[data-filter]")) if (el.closest(".win") === f.closest(".win")) { el.focus(); el.setSelectionRange(pos, pos); } }
 });
 document.addEventListener("change", (e) => {
   const r = e.target.closest("[data-range]");
+  if (r && r.dataset.range === "split_dim") {
+    st.split_dim = Number(r.value); send({ action: "set", key: r.dataset.key, value: Math.round((1 - st.split_dim / 100) * 100) / 100 }); draw(); return;
+  }
   if (r) { set(r.dataset.key, Number(r.value), r.dataset.range); return; }
+  const c = e.target.closest("[data-color]");
+  if (c) { st.split_custom = c.value; send({ action: "set", key: "window.unfocused_split_fill", value: c.value }); draw(); return; }
   const s = e.target.closest("[data-select]");
   if (s) {
     const f = s.dataset.select;
     if (f === "light" || f === "dark") { st[f] = s.value; send({ action: "set", key: "theme", value: { light: st.light, dark: st.dark } }); draw(); return; }
+    if (f === "split_fill") {
+      st.split_fill = s.value;
+      send({ action: "set", key: s.dataset.key, value: { black: "#000000", background: "background", custom: st.split_custom }[s.value] }); draw(); return;
+    }
     set(s.dataset.key, s.value, f); return;
   }
   const n = e.target.closest("[data-num]");
