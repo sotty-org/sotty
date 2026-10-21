@@ -1721,6 +1721,16 @@ fn unicode_placeholders() {
             .flags
             .contains(CellFlags::IMAGE_PLACEHOLDER)
     );
+    // 改列数会重写每一行：快照只在带 PLACEHOLDER 标记的行上找占位符，reflow 要把标记带过去。
+    t.resize(GridSize {
+        cols: 10,
+        rows: 5,
+        cell_width_px: 9,
+        cell_height_px: 18,
+    });
+    let s = snap(&mut t);
+    assert_eq!(s.images.len(), 1, "reflow 之后图片还在");
+    assert_eq!((s.images[0].row, s.images[0].col, s.images[0].cols), (0, 0, 4));
 }
 
 #[test]
