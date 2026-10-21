@@ -485,7 +485,11 @@ pub enum FrameOutcome {
 
 - 一帧画几个 pane（分屏，`docs/design/splits.md`）时：
   - `FrameOutcome` 里的统计是所有 pane 的合计；
-  - 清屏色取第一个 pane 的默认背景。之后的 pane 背景不同时（程序用 OSC 11 改过），`Frame::pane` 先用它自己的背景色填满 `rect`。颜色相同时不填，不多画一遍。
+  - 清屏色（orchestrator 定）：
+    - 只有一个 pane 时，用这个 pane 的默认背景，和以前一样。
+    - 有多个 pane 时，用主题的 `terminal.bg`，不取某一个 pane 的颜色，免得结果随绘制顺序变化。分隔线下面和窗口边缘露出的也是主题色。
+  - 背景和清屏色不同的 pane（程序用 OSC 11 改过），先用自己的背景色填满 `rect`，再画网格。颜色相同时不填，不多画一遍。
+  - 约定：在 pane 之前画的 UI（`Frame::ui`）不能和 pane 的 `rect` 重叠，因为 pane 的底色会把它盖掉。
   - 测试在 `tests/splits.rs`，golden 是 `splits.png`。
 
 `kelp-render` 只依赖 `wgpu`（它重新导出了 `raw-window-handle`），**不依赖 winit**。UI 已定为混合模式（`docs/design/kelp-core.md` 末尾）：窗口、菜单、通知、无障碍用原生，tab 栏、侧栏、会话面板用 wgpu 自绘，所以 Renderer 提供 §7.4 的 UI 图层。
