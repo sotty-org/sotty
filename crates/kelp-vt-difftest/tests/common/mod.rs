@@ -44,6 +44,24 @@ pub const CASES: &[(&str, &[u8])] = &[
         "irm_row_end",
         "0123456789abcdefgh中\x1b[1G\x1b[4hZ\x1b[4l".as_bytes(),
     ),
+    // 截断时留下的空格用光标当前的背景色（libghostty 的 clearCells）。
+    (
+        "trunc_17_bg",
+        "0123456789abcdefg中\x1b[1G\x1b[41m\x1b[2@".as_bytes(),
+    ),
+    (
+        "trunc_18_bg",
+        "0123456789abcdefgh中\x1b[1G\x1b[41m\x1b[@".as_bytes(),
+    ),
+    // DCH 拆宽字符、清上一行行尾的 spacer head 时也用光标的背景色。
+    (
+        "dch_split_end_bg",
+        "ab中cd\x1b[1G\x1b[41m\x1b[3P".as_bytes(),
+    ),
+    (
+        "dch_wrapped_head_bg",
+        "0123456789abcdefghi中x\x1b[2;1H\x1b[41m\x1b[P".as_bytes(),
+    ),
     ("sgr_16", b"\x1b[1;31mred\x1b[0m \x1b[4;92mgreen\x1b[m"),
     (
         "sgr_256_rgb",

@@ -729,7 +729,7 @@ impl State {
         // 光标在宽字符的右半格上才拆开它；在首格上时整个字符往右挪（libghostty 的 insertBlanks）。
         split_wide_at(&mut r, x, blank);
         r.shift_right(x, cols, n.max(1) as usize, blank);
-        repair_wide(&mut r, cols - 1, cols);
+        repair_wide(&mut r, cols - 1, cols, blank);
     }
 
     /// DCH。删除区间的两条边界和行尾照 libghostty 的 `splitCellBoundary` 处理：只拆开会被切成
@@ -876,17 +876,15 @@ fn clear_wide_at(r: &mut RowMut<'_>, x: usize) {
     }
 }
 
-/// `[from, to)` 里落单的宽字符半格清掉（插入删除之后用）。
-fn repair_wide(r: &mut RowMut<'_>, from: usize, to: usize) {
+/// `[from, to)` 里落单的宽字符半格换成 `blank`（插入删除之后用；libghostty 用光标的背景色清格子）。
+fn repair_wide(r: &mut RowMut<'_>, from: usize, to: usize, blank: Cell) {
     let cols = r.cells.len();
     for x in from..to.min(cols) {
         match r.cells[x].wide() {
             Wide::Wide if x + 1 >= cols || r.cells[x + 1].wide() != Wide::SpacerTail => {
-                r.set(x, Cell::BLANK)
+                r.set(x, blank)
             }
-            Wide::SpacerTail if x == 0 || r.cells[x - 1].wide() != Wide::Wide => {
-                r.set(x, Cell::BLANK)
-            }
+            Wide::SpacerTail if x == 0 || r.cells[x - 1].wide() != Wide::Wide => r.set(x, blank),
             _ => {}
         }
     }
