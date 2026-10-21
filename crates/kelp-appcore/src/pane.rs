@@ -1668,6 +1668,7 @@ mod tests {
                 SIZE,
                 Default::default(),
                 kelp_render::theme::Theme::dark().palette(),
+                env!("CARGO_PKG_VERSION"),
             )
         };
         let gate = WakeupGate::default();
@@ -1764,6 +1765,7 @@ mod tests {
                 SIZE,
                 Default::default(),
                 kelp_render::theme::Theme::dark().palette(),
+                env!("CARGO_PKG_VERSION"),
             );
             let spawn_printing = |script: &str| {
                 let gate = WakeupGate::default();
@@ -1857,6 +1859,7 @@ mod tests {
                 size(120, 40),
                 Default::default(),
                 kelp_render::theme::Theme::dark().palette(),
+                env!("CARGO_PKG_VERSION"),
             );
             let now = std::time::Instant::now();
             let mut cores: Vec<Box<dyn TerminalCore>> = (0..10)
@@ -1942,6 +1945,7 @@ mod tests {
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
         );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
@@ -1977,6 +1981,7 @@ mod tests {
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
         );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
@@ -2027,6 +2032,7 @@ mod tests {
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
         );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
@@ -2077,6 +2083,7 @@ mod tests {
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
         );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
@@ -2121,6 +2128,7 @@ mod tests {
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
         );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
@@ -2163,6 +2171,7 @@ mod tests {
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
         );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
@@ -2250,6 +2259,7 @@ mod tests {
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
         );
         let mut core = make(&config);
         core.advance(b"\x1b[?2004h", std::time::Instant::now());
@@ -2282,8 +2292,11 @@ mod tests {
             },
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            "1.2.3",
         );
         assert_eq!((config.size.cols, config.size.rows), (MAX_COLS, MAX_ROWS));
+        // 版本号是调用方给的 app 的版本，不是 appcore 自己的。
+        assert_eq!(config.identity.version, "1.2.3");
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
         let (ntx, _notes) = mpsc::channel();
@@ -2300,6 +2313,7 @@ mod tests {
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
         ));
         let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
         pane.resize(GridSize {
@@ -2631,6 +2645,7 @@ mod tests {
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
         );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
@@ -2713,6 +2728,7 @@ mod tests {
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
         );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
@@ -2780,6 +2796,7 @@ mod tests {
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
         );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();
@@ -2880,6 +2897,7 @@ mod tests {
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
         );
         let gate = WakeupGate::default();
         let (wtx, _wakeups) = mpsc::channel();

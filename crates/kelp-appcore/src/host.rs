@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use kelp_core::Appearance;
 use kelp_render::ui::Rect;
 
 use crate::context_menu::Facts;
@@ -27,6 +28,10 @@ pub enum Effect {
     RequestFrame,
     SetTitle(String),
     ToggleFullscreen,
+    /// 窗口的最小尺寸（逻辑 pt：宽、高）。只在变化时发。
+    SetMinSize(f32, f32),
+    /// 窗口外观（红绿灯、原生控件的明暗）：None 交还给系统，跟随系统明暗。
+    SetAppearance(Option<Appearance>),
     /// 窗口背景色（终端背景色）：live resize 时露出来的边缘不闪白。
     SetBackground([u8; 3]),
     SetCursor(CursorShape),
@@ -79,6 +84,8 @@ impl std::fmt::Debug for Effect {
             Self::RequestFrame => f.write_str("RequestFrame"),
             Self::SetTitle(title) => write!(f, "SetTitle({} bytes)", title.len()),
             Self::ToggleFullscreen => f.write_str("ToggleFullscreen"),
+            Self::SetMinSize(w, h) => f.debug_tuple("SetMinSize").field(w).field(h).finish(),
+            Self::SetAppearance(a) => f.debug_tuple("SetAppearance").field(a).finish(),
             Self::SetBackground(rgb) => f.debug_tuple("SetBackground").field(rgb).finish(),
             Self::SetCursor(shape) => f.debug_tuple("SetCursor").field(shape).finish(),
             Self::SetImeRect(rect) => f.debug_tuple("SetImeRect").field(rect).finish(),

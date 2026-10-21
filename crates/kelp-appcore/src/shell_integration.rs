@@ -1024,7 +1024,7 @@ precmd_functions=(__restore_path ${precmd_functions[@]})"#;
     #[test]
     fn a_framework_that_rebuilds_ps1_is_wrapped_once_per_prompt() {
         let Some(home) = Home::new() else { return };
-        // 模拟 p10k：每次 precmd 都重写 PS1
+        // 框架的 precmd 每次都重写 PS1，排在 Kelp 前面。p10k 不是这样，见下一个测试。
         let rewrite = "fw() { PS1='fw> ' }; precmd_functions+=(fw)";
         home.rc_files(".", &[(".zshrc", rewrite)]);
         let out = home.run(None, LOGIN, &["true", "true"]);
@@ -1035,6 +1035,49 @@ precmd_functions=(__restore_path ${precmd_functions[@]})"#;
             "{text:?}"
         );
         assert!(text.matches("fw> ").count() >= 3, "{text:?}");
+    }
+
+    /// p10k 风格：precmd 每次把自己挪到最后，并整个重写 PS1。照 powerlevel10k d05a1b00 的
+    /// `internal/p10k.zsh` 模仿（只读过源码，见 shell-integration.md §5）：函数名是 `_p9k_precmd`；
+    /// 配置开头 `unset -m 'POWERLEVEL9K_*'`（向导的模板都这样）；`POWERLEVEL9K_TERM_SHELL_INTEGRATION`
+    /// 不在加载时读，而是在 precmd 里按值比较，变了就重新初始化（`__fw_inits` 记次数）；开着时
+    /// 自己在提示符两边加 133;A、133;B。
+    const P10K_STYLE: &str = r#"unset -m 'POWERLEVEL9K_*'
+typeset -gi __fw_inits=0 __fw_marks=0
+_p9k_precmd() {
+  precmd_functions=(${precmd_functions:#_p9k_precmd} _p9k_precmd)
+  local sig=${POWERLEVEL9K_TERM_SHELL_INTEGRATION-unset}
+  if [[ $sig != ${__fw_sig-none} ]]; then
+    typeset -g __fw_sig=$sig
+    (( ++__fw_inits ))
+    [[ $sig == true ]] && __fw_marks=1 || __fw_marks=0
+  fi
+  if (( __fw_marks )); then
+    PS1=$'%{\e]133;A\a%}fw> %{\e]133;B\a%}'
+  else
+    PS1='fw> '
+  fi
+}
+precmd_functions+=(_p9k_precmd)"#;
+
+    /// 已知问题（shell-integration.md §5、§9）：p10k 风格的框架从第二个提示符起排在 Kelp 后面，
+    /// 把 Kelp 加在 PS1 上的标记重写掉，只有第一个提示符带 A、B。修好以后把断言改成每个都带。
+    #[test]
+    fn a_p10k_style_framework_keeps_the_marks_only_on_the_first_prompt() {
+        let Some(home) = Home::new() else { return };
+        home.rc_files(".", &[(".zshrc", P10K_STYLE)]);
+        let out = home.run(None, LOGIN, &["", "true", "", "true"]);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.matches("fw> ").count() >= 5, "{text:?}");
+        assert_eq!(
+            text.matches("\x1b]133;A\x07fw> \x1b]133;B\x07").count(),
+            1,
+            "{text:?}"
+        );
+        // C、D 不在 PS1 里，照常发
+        let seq = oscs(&out);
+        assert_eq!(seq.iter().filter(|s| *s == "133;C").count(), 3, "{seq:?}");
+        assert!(seq.contains(&"133;D;0".to_owned()), "{seq:?}");
     }
 
     #[test]

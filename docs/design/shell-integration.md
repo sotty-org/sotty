@@ -201,7 +201,28 @@
 - **用户的 `.zprofile` 里 `setopt NO_RCS`**：zsh 读完 `.zprofile` 就停，Kelp 的 `.zshrc`、`.zlogin` 都不会读到，没有地方收尾，最后 `$ZDOTDIR` 停在 Kelp 的目录（不导出，不会泄漏给子进程），`KELP_*` 变量也留在 shell 里（同样不导出）。这是和普通 zsh 的已知差异，v1 不修（复查员 ac9b7c83 记录）。
 - **NO_UNSET**：用户的启动文件开了 `setopt nounset` 时，Kelp 脚本里所有可能读到未设变量的地方都写成 `${VAR-}`，后面的文件照常读（VS Code 原文在这里会报 "parameter not set"，后面的用户文件全都不读，HISTFILE 留在集成目录里）。测试 `nounset_in_the_users_files_does_not_stop_startup` 覆盖 `.zshenv`、`.zprofile` 两种，以及没有 `.zshrc`、读 Kelp 的 `.zlogin` 的情况；每个 PTY 测试结束时还检查集成目录里没有多出文件。
 - 【已做】`$PWD` 很长时，每个提示符多 0.46 ms（复查员实测），几乎都花在 `__kelp_update_cwd` 的逐字节百分号编码循环上。现在先用一个 glob 判断，只有安全字符时原样输出，否则用一次模式替换（ceea631b）。
-- 【跟进项】p10k 每个提示符把自己的 precmd 挪到最后、重建 PROMPT，Kelp 加在 PS1 上的 A、B 从第二个提示符起就没了（§5）。可能的改法【推断，没有试过】：在 `zle-line-init` 里检查并补上标记（p10k 自己也用这个 widget，要串起来）；或者像 p10k 那样，在每个 precmd 里把 `__kelp_precmd` 挪到最后（两边都这么做时，谁先注册谁就输，要看 p10k 的判断条件）；或者检测到 p10k 时提示用户打开 `POWERLEVEL9K_TERM_SHELL_INTEGRATION`。
+- 【跟进项，实验做完，待 kelp-f6 定】p10k 每个提示符把自己的 precmd 挪到最后、重建 PROMPT，Kelp 加在 PS1 上的 A、B 从第二个提示符起就没了（§5）。
+  - **测试**：`a_p10k_style_framework_keeps_the_marks_only_on_the_first_prompt` 用 p10k 风格的 fixture（`P10K_STYLE`：函数名 `_p9k_precmd`，每次把自己挪到最后、整个重写 PS1；开头 `unset -m 'POWERLEVEL9K_*'`；开关在 precmd 里按值比较，变了就重新初始化）刻画现状：只有第一个提示符带 A、B。修好以后把断言改成每个都带。
+  - **实验**【实测，模拟】：照 Kelp 的注入方式经 PTY 起 `zsh -l -i`，等每个提示符画完再发下一行，每种做法各一份改过的 `.zshrc`。fixture 同上，另有 p10k 风格加 `.p10k.zsh` 里显式写 false、普通 `PS1`、排在 Kelp 前面重写 PS1 的框架、用户自己的 `zle-line-init`。实验脚本在 kelp-e2 的 scratchpad（`p10kexp/`），没有进仓库。
+    | 做法 | p10k 风格，8 个提示符 | 显式 false | 中途重新 source `~/.p10k.zsh` | 非 p10k 用户 | 每个提示符多花 |
+    |---|---|---|---|---|---|
+    | 现状 | 只有第 1 个 | 只有第 1 个 | — | 全部都带 | — |
+    | (a) `zle-line-init` 里补上标记再 `zle reset-prompt`（`add-zle-hook-widget`） | 全部 | 全部 | 全部 | 全部，不触发 reset；用户的 `zle-line-init` 照常调用（7 次） | 每个提示符**多画一遍**（41 个提示符画了 81 次）；fixture 上 PTY 往返中位数多约 0.1 ms，真实 p10k 的提示符展开更重，没量 |
+    | (b) 每次 precmd 把 `__kelp_precmd` 挪到最后 | 全部 | 全部 | 全部 | 全部，不挪（0 次） | 约 1.2 µs；和 p10k **每个提示符都互相挪一次**（8 个提示符挪了 7 次） |
+    | (c) 用户的 `.zshrc` 之前设 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=true` | 只有第 1 个：被 `unset -m` 清掉 | 只有第 1 个 | — | 全部，但变量留在了非 p10k 用户的 shell 里 | — |
+    | (c) 用户的 `.zshrc` 之后、第一个提示符之前，p10k 在场（`precmd_functions` 里有 `_p9k_precmd`）且变量没设时设成 true，只设一次 | 全部，由 p10k 自己发 | 只有第 1 个（尊重 false） | 从重新 source 之后又只剩第 1 个 | 全部，不设变量 | 0 |
+    | **(c) 同上，并且每个 precmd 再查一次**（Kelp 的 precmd 排在 p10k 前面，先把变量设回去） | 全部，由 p10k 自己发；p10k 只初始化 1 次 | 只有第 1 个（尊重 false） | 全部，p10k 不重新初始化 | 全部，不设变量 | 约 1.2 µs |
+  - kelp-f6 要确认的三件事：
+    - 第一个提示符会不会多一次初始化：不会。【事实，powerlevel10k@d05a1b00 `internal/p10k.zsh`:7002-7052、8538-8565、9135-9147】p10k 加载时只挂 hook，第一次读配置在第一个 precmd 里；变量在那之前就设好了，第一次初始化就看到 true。【实测，模拟】fixture 的初始化计数是 1。真实 p10k 一次初始化的耗时没量（要运行 p10k）。
+    - `p10k reload` 和重新 source `~/.p10k.zsh`：【事实，同上:9464-9471】`p10k reload` 只是让下一个提示符重新初始化，不清变量，不受影响。重新 source `~/.p10k.zsh` 会 `unset -m` 掉这个变量：只设一次时，之后标记又丢；每个 precmd 再查一次时，Kelp 的 precmd 在 p10k 之前把它设回 true，p10k 比较时值没变，不重新初始化，标记不丢。
+    - "没设"和"显式 false"能区分：在 `.p10k.zsh` 被 source 之后才判断（用户的 `.zshrc` 跑完以后、以及每个 precmd 里），`unset -m` 之后模板里再写的 false 能看到，没写就是没设。区分不了的只有一种：用户在 source `.p10k.zsh` **之前**写了 false，它会被模板的 `unset -m` 清掉，Kelp 会把它当成没设；不过这种写法对 p10k 本来就不起作用（p10k 也看不到它）。
+  - 其他代价：
+    - (c) 开了以后由 p10k 发 133，Kelp 不发 A、B、C、D。【事实，§5】p10k 的 C 是 `133;C;`，kelp-vt 只看第二个参数的首字节，能认；p10k 在只按回车时也发 C 和 D（Kelp 自己不发），空回车会被当成一条空命令。变量 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=true` 会出现在 p10k 用户的 shell 里（不导出）。
+    - (c) 也顺带解决了下一条的大部分情况：用户没设时 Kelp 设成 true 并且不发，就不会两边都发。
+    - (b) 依赖 zsh 按开始时的副本依次调用 hook【实测，模拟：两边每个提示符都被调用到】，并且和 p10k 每个提示符互相挪；再有第三个"要排最后"的 hook 时，顺序就说不准了。
+    - (a) 每个提示符多画一遍，多行提示符和 p10k 自己包装的 `zle-line-init`（`_p9k_wrap_widgets`）怎么配合，要用真实 p10k 才看得出来。
+  - **推荐**【推断】：(c)，用户的 `.zshrc` 之后设一次，再在每个 precmd 里查一次。理由：不和 p10k 抢位置；p10k 自己的标记连 transient prompt 一起处理，行为可预期；每个提示符约 1 µs；非 p10k 用户完全不受影响。缺口是用户显式写了 false：保持现状，只有第一个提示符带标记，§12（kelp-shell.md）写进已知限制；需要的话以后再对这部分用户加 (b)。实现时 `__kelp_marks_wanted` 要改成"变量是 true **并且** p10k 在场"，否则非 p10k 用户手动设了这个变量时会丢掉标记。
+  - 待用户手动验证（收进 §5 的手动步骤）：真实 p10k 默认配置下每个提示符都有 A、B；transient prompt 打开时有没有错位；空回车被当成空命令时界面上有没有可见的差别。
 - 【跟进项】p10k 在 `ITERM_SHELL_INTEGRATION_INSTALLED=Yes`、kitty、Warp 时会强制自己发 133，Kelp 只看 `POWERLEVEL9K_TERM_SHELL_INTEGRATION`，这几种情况两边都发（§5）。
 - 已定（kelp-f1）：hook 部分移植 VS Code 的骨架（§2）；oh-my-zsh 在场或者 `DISABLE_AUTO_TITLE=true` 时 Kelp 不设标题（§5）。
 - 【待用户确认】§8 第 1 条：开启后默认显示目录和命令行作标题。

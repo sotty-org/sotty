@@ -7,15 +7,7 @@ mod settings;
 #[cfg(target_os = "macos")]
 mod view_content;
 
-// 第 0 阶段搬进 kelp-appcore 的模块（docs/design/macos-shell.md §5）。在这里引进来，其余代码里的
-// `crate::closing` 这类路径照用。
-#[cfg(unix)]
-use kelp_appcore::bin_dir;
-use kelp_appcore::{
-    attention, blink, chrome, closing, commands, config, context_menu, frame, gpu_loss, ipc, mouse,
-    pane, probe, reload, sanitize, scrollbar, setup, shell_integration, status, tab_position,
-    tabbar, tabdrag, tabs, themes, view_text,
-};
+use kelp_appcore::{config, sanitize, setup};
 
 use winit::event_loop::EventLoop;
 
@@ -50,12 +42,14 @@ fn main() -> anyhow::Result<()> {
         log::warn!("config: {}", log_line(problem));
     }
     let waker = app::ProxyWaker(std::sync::Mutex::new(event_loop.create_proxy()));
-    let mut app = app::App::new(
+    let session = kelp_appcore::session::Session::new(
         std::sync::Arc::new(waker),
         Box::new(app::WinitHost::default()),
         core_factory(),
         loaded,
+        env!("CARGO_PKG_VERSION"),
     );
+    let mut app = app::App::new(session);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

@@ -235,7 +235,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 |---|---|---|
 | pane（2576）、tabbar（1469）、config（1418）、shell_integration（897）、chrome（641）、bin_dir（558）、themes（467）、reload（438）、tabdrag（364）、scrollbar（329）、sanitize（305）、ipc（281）、attention（280）、tabs（251）、blink（244）、closing（241）、context_menu（228）、gpu_loss（162）、status（149）、probe（97）、fake_core（135，测试）、test_util（65，测试） | appcore | 原样搬过去。`shell_integration` 的开发回退路径用了 `CARGO_MANIFEST_DIR`（`shell_integration.rs:46`），`shell-integration/zsh/` 目录要一起搬 |
 | commands（1088） | appcore | `Chord` 里的 winit `Key` 和 `ModifiersState` 换成中立类型（`kelp_core` 的 Key 和 Mods） |
-| mouse（912） | appcore | `MouseScrollDelta` 和 `PhysicalPosition` 换成 `ScrollInput`（§3.4）。现在 mouse.rs 调 `kelp_platform::double_click_interval()` 自己数点击（`mouse.rs:161`）；改成接收前端给的 `click_count`，winit 前端自己数（Swift 直接用 `NSEvent.clickCount`） |
+| mouse（912） | appcore | `MouseScrollDelta` 和 `PhysicalPosition` 换成 `ScrollInput`（§3.4）。现在 mouse.rs 调 `kelp_platform::double_click_interval()` 自己数点击（`mouse.rs:161`）；改成接收前端给的 `click_count`（Swift 直接用 `NSEvent.clickCount`）；winit 前端不给，Session 按格子自己数，双击间隔由前端推送（第 7.4 步） |
 | view_text（view-ext 分支新增） | 拆开 | `ViewText`（给 Services 和无障碍的可见文本、选区）进 appcore；`impl kelp_platform::ViewContent` 留在 winit 前端。Swift 经 `kelp_window_visible_text` 等查询拿文本（§3.4） |
 | keymap（409） | kelp-app（winit 前端） | `from_winit` 留在前端。左右 Option 和 US 布局字符这类规则，在 kelp-ffi 的 keycode 翻译里另外实现一份（§3.4） |
 | main（91） | kelp-app | `core_factory` 挪进 appcore，kelp-ffi 也要用 |
@@ -728,7 +728,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 
 **第 0 阶段的过渡安排**（第 0 阶段结束前都要收掉）：
 
-- kelp-app 的 `main.rs` 用 `use kelp_appcore::{…}` 把搬走的模块引回来，其余文件里的 `crate::closing` 这类路径照用；第 7 步拆完 app.rs 以后改成直接写 `kelp_appcore::`。
+- kelp-app 的 `main.rs` 用 `use kelp_appcore::{…}` 把搬走的模块引回来，其余文件里的 `crate::closing` 这类路径照用。第 7.4 步已经收掉：kelp-app 里直接写 `kelp_appcore::`。
 - 搬模块的顺序：pane 用到 `mouse`，所以 pane 和 view_text 等第 4 步（mouse 换成中立类型）之后再搬；shell_integration 等资源路径和打包脚本对好后单独搬。都已搬完：shell_integration 的脚本目录是 `crates/kelp-appcore/shell-integration`；pane 和 view_text 在第 4 步之后搬，`impl kelp_platform::ViewContent` 留在 kelp-app（`view_content::Content` 套一层，孤儿规则不允许直接给 appcore 的类型实现 kelp-platform 的 trait）。
 - 要用户手动验证的（开窗口，自动测试不做）：
   - shell_integration 搬家：登录 shell 是 zsh，`cargo run -p kelp-app` 开一个 tab，跑 `print -r -- ${KELP_SHELL_INTEGRATION-unset} ${ZDOTDIR-unset}`：前一个不是 `unset`，后一个和 Terminal.app 里一样；`cd /tmp` 后按 ⌘T，新 tab 的 `pwd` 是 `/tmp`。
@@ -755,10 +755,11 @@ scripts/macos-dev.sh [debug|release] [--run]
 - kelp-platform 依赖 kelp-appcore（第 3 步）：菜单 spec 类型（`kelp_appcore::spec`）挪进 appcore 以后，kelp-platform 经这条依赖拿到，并照旧从自己的根导出。代价是单独编 kelp-platform 时要带上 appcore 的整棵依赖树（wgpu 等）。第 6 阶段 kelp-platform 的 AppKit 部分删掉时，这条依赖一起去掉。`tests/deps.rs` 把 kelp-platform 列为禁用包，appcore 不能反过来依赖它。
 - 日志 target：搬走的模块打日志时 target 从 `kelp_app::…` 变成 `kelp_appcore::…`（例如 `kelp_app::reload` 变成 `kelp_appcore::reload`）。`RUST_LOG=kelp_app::reload=debug` 这种指名到模块的写法要跟着改。`RUST_LOG=kelp_app=debug` 不受影响：env_filter 按字符串前缀匹配 target（env_filter 2.0.0 的 `directive.rs:17`），`kelp_appcore::…` 也以 `kelp_app` 开头。
 - alacritty 对照：pane 的端到端测试搬进了 kelp-appcore，在 alacritty 内核上跑对照要用 `cargo test -p kelp-appcore --features kelp-appcore/alacritty`（clippy 同样加一遍）。kelp-app 的 `alacritty` feature 只管 winit 前端用哪个内核。
-- 行为变化（第 4 步，orchestrator 已接受）：winit 前端自己数连击（`mouse_input::Clicks`），网格上每一下左键都计数，和 `NSEvent.clickCount` 一样；以前只数走到选区的那些，发给程序（开着鼠标上报）的点击不计。看得出差别的情况：(1) 同一格上一次发给程序的点击之后，在双击间隔内紧跟一次 Shift+点击（或程序在中间关掉了上报），后一下现在算双击、选中一个词；(2) 两次同格的点击之间夹着一次落在别的格子、发给程序的点击，以前跳过它、仍可能算连击，现在它打断连击。
-- 回主线程的队列（第 5 步）：winit 前端也走 appcore 的 `MainQueue`，事件循环的用户事件只是一个叫醒信号（`EventLoop<()>`），`user_event` 里一次取走一批。行为变化（orchestrator 已接受）：以前每条消息各是一个 winit 事件，中间可能夹着窗口事件；现在同一批消息连着处理，处理时新发来的消息留到下一批。`UserEvent` 第 7 步随 Session 换成 appcore 的 `MainMsg`。
+- 行为变化（第 4 步，orchestrator 已接受）：winit 前端自己数连击（第 7.4 步起是 Session 里的 `mouse::Clicks`，winit 不给 `click_count` 时用），网格上每一下左键都计数，和 `NSEvent.clickCount` 一样；以前只数走到选区的那些，发给程序（开着鼠标上报）的点击不计。看得出差别的情况：(1) 同一格上一次发给程序的点击之后，在双击间隔内紧跟一次 Shift+点击（或程序在中间关掉了上报），后一下现在算双击、选中一个词；(2) 两次同格的点击之间夹着一次落在别的格子、发给程序的点击，以前跳过它、仍可能算连击，现在它打断连击。
+- 回主线程的队列（第 5 步）：winit 前端也走 appcore 的 `MainQueue`，事件循环的用户事件只是一个叫醒信号（`EventLoop<()>`），`user_event` 里一次取走一批。行为变化（orchestrator 已接受）：以前每条消息各是一个 winit 事件，中间可能夹着窗口事件；现在同一批消息连着处理，处理时新发来的消息留到下一批。`UserEvent` 第 7.4 步随 Session 换成了 appcore 的 `session::MainMsg`。
 - 确认和提示（第 6 步）：winit 前端的确认和提示都走 appcore 的 `dialog::Sheets`，kelp-platform 的 runModal 版 `confirm` 已删。`UserEvent::DialogResult`、`SheetEnded` 第 7 步换成 `Session::dialog_result`、`sheet_ended`，Swift 外壳经 `kelp_dialog_result`、`kelp_sheet_ended` 调进来。别的平台没有原生 sheet：关 tab、退出直接放行，打开链接、粘贴、改名当取消（和以前一样），提示只写日志。
-- 版本号：`setup::term_config` 里的 `env!("CARGO_PKG_VERSION")` 搬进 appcore 以后读的是 kelp-appcore 的版本，所以 kelp-app 和 kelp-appcore 都用 `version.workspace = true`，保证一致。第 7 步拆 Session 时改成由调用方（前端）传入。
+- Session 和 winit 前端（第 7.3、7.4 步）：逻辑在 appcore 的 `session`（`Session`），kelp-app 的 `app.rs` 只剩 winit 前端：建窗口、把事件翻译成 `Session` 的调用、派发效果、菜单栏、sheet 的句柄。窗口的情况（标题栏几何、系统明暗、app 是否在前台、修饰键）由前端推送，Session 不再读 winit。7.3 先在 kelp-app 里拆开，7.4 整个搬进 appcore：渲染器由 `Session::attach_window(SurfaceTargetUnsafe…)` 建（appcore 的 `window` 模块重新导出 wgpu 的这个类型，前端不用直接依赖 wgpu）；双击间隔由前端推送；keylat 的计时点挪到前端，量到 `Session::key` 返回（以前量到 `Pane::key` 返回，多了写 PTY 之后的滚动和请求重画）。行为变化：菜单命令在"另一个窗口在前面"时怎么处理，改在菜单回调里当场判断（以前是消息处理时判断）；系统明暗每轮推一次（以前只在 ThemeChanged 时读），配置从固定主题改回跟随系统时用的是最新的明暗。
+- 版本号：`setup::term_config` 里的 `env!("CARGO_PKG_VERSION")` 搬进 appcore 以后读的是 kelp-appcore 的版本，所以 kelp-app 和 kelp-appcore 都用 `version.workspace = true`，保证一致。第 7.4 步起由调用方（前端）传入：`Session::new` 的 `version`，kelp-app 给自己的 `CARGO_PKG_VERSION`。
 
 **第 2 阶段要带上的 ime-fix 经验**（kelp-e2 在 winit 上修输入法时得到的）：
 

@@ -27,7 +27,12 @@ pub fn render_config(config: &Config) -> RenderConfig {
     }
 }
 
-pub fn term_config(size: GridSize, clipboard: ClipboardPolicy, palette: Palette) -> TermConfig {
+pub fn term_config(
+    size: GridSize,
+    clipboard: ClipboardPolicy,
+    palette: Palette,
+    version: &str,
+) -> TermConfig {
     TermConfig {
         // 和 Pane 交给 PTY 的一样夹过：TerminalCore::resize 的约定是内核按原样使用。
         size: size.clamped(),
@@ -36,7 +41,7 @@ pub fn term_config(size: GridSize, clipboard: ClipboardPolicy, palette: Palette)
         palette,
         identity: Identity {
             name: "Kelp".to_owned(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: version.to_owned(),
         },
         clipboard,
         // 和 alacritty 一样用 150 ms。
