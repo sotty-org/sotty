@@ -144,18 +144,30 @@ pub struct ThemeFile {
     pub text: String,
 }
 
+/// 谁在导入，决定配置片段开头的注释怎么写。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// `kelp import`：报告打印在终端里。
+    Command,
+    /// 设置窗口：报告在窗口里。
+    Settings,
+}
+
 impl Import {
     /// 按主题文件最终的名字（和 `themes` 一一对应）生成配置片段。只导入主题时为 None。
-    pub fn config_text(&self, stems: &[String]) -> Option<String> {
+    pub fn config_text(&self, stems: &[String], origin: Origin) -> Option<String> {
         let s = self.settings.as_ref()?;
         let name = |r: &ThemeRef| match r {
             ThemeRef::Builtin(name) => (*name).to_owned(),
             ThemeRef::File(i) => stems.get(*i).cloned().unwrap_or_default(),
         };
-        let mut out = format!(
-            "# Imported from {} by `kelp import`. Check the report printed with it for settings\n# that were changed or left out.\n",
-            s.source
-        );
+        let mut out = match origin {
+            Origin::Command => format!(
+                "# Imported from {} by `kelp import`. Check the report printed with it for settings\n# that were changed or left out.\n",
+                s.source
+            ),
+            Origin::Settings => format!("# Imported from {} in Kelp settings.\n", s.source),
+        };
         match &s.theme {
             Some(ThemeChoice::Fixed(r)) => {
                 out += &format!("theme = {}\n", toml_out::string(&name(r)));

@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use crate::load::{self, shown};
 use crate::report::clean;
 use crate::write::{self, Placed};
-use crate::{Import, config_dir};
+use crate::{Import, Origin, config_dir};
 
 pub use crate::load::Env;
 
@@ -133,7 +133,7 @@ fn use_with(stems: &[String]) -> Option<String> {
 fn preview(import: &Import, dir: &Path, out: &mut dyn Write, err: &mut dyn Write) {
     let (stems, config) = write::plan(import, dir);
     let _ = writeln!(err);
-    match import.config_text(&stems) {
+    match import.config_text(&stems, Origin::Command) {
         Some(text) => {
             let _ = write!(out, "{text}");
             for (t, stem) in import.themes.iter().zip(&stems) {

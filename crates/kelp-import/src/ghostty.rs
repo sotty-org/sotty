@@ -728,7 +728,7 @@ mod tests {
         ] {
             let text = format!("font-size = {value}\n");
             let import = convert(&[file("/c/config", &text)], &mut |_| Lookup::NotFound);
-            let config = import.config_text(&[]).unwrap();
+            let config = import.config_text(&[], crate::Origin::Command).unwrap();
             match size {
                 Some(size) => assert!(
                     config.lines().any(|l| l == format!("size = {size}")),

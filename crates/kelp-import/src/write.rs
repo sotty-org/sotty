@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::Import;
+use crate::{Import, Origin};
 
 /// 换名最多试到 `-99`。
 const MAX_SUFFIX: u32 = 99;
@@ -56,7 +56,7 @@ pub fn plan(import: &Import, config_dir: &Path) -> (Vec<String>, Option<PathBuf>
                 .unwrap_or_else(|_| t.stem.clone())
         })
         .collect::<Vec<_>>();
-    let config = import.config_text(&stems).map(|text| {
+    let config = import.config_text(&stems, Origin::Command).map(|text| {
         let main = config_dir.join("config.toml");
         if fs::symlink_metadata(&main).is_err()
             || same_content(&main, text.as_bytes()).unwrap_or(false)
@@ -104,7 +104,7 @@ pub fn write(import: &Import, config_dir: &Path) -> Written {
     if !out.failed.is_empty() {
         return out;
     }
-    let Some(text) = import.config_text(&out.stems) else {
+    let Some(text) = import.config_text(&out.stems, Origin::Command) else {
         return out;
     };
     if let Err(err) = fs::create_dir_all(config_dir) {

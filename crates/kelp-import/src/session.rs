@@ -19,7 +19,7 @@ use toml_edit::{DocumentMut, Item, TableLike, Value};
 use crate::input::{self, ReadError};
 use crate::load::{self, Env};
 use crate::write::{self, Placed};
-use crate::{Import, Report};
+use crate::{Import, Origin, Report};
 
 /// 备份文件名的序号最多试到这么多（同一秒里导入好几次）。
 const MAX_BACKUPS_PER_SECOND: u32 = 99;
@@ -176,7 +176,7 @@ pub fn preview(source: &Source, env: &Env, config_dir: &Path) -> Result<Preview,
         })
         .collect();
     let main = config_dir.join("config.toml");
-    let (config, base) = match import.config_text(&stems) {
+    let (config, base) = match import.config_text(&stems, Origin::Settings) {
         None => (ConfigPlan::Nothing, None),
         Some(text) => match read_config(&main) {
             Ok(None) => (ConfigPlan::Create { path: main }, None),
@@ -269,7 +269,7 @@ pub fn apply(preview: &Preview, config_dir: &Path, now: SystemTime) -> Result<Ap
         stems.push(stem);
         applied.themes.push(placed);
     }
-    let Some(text) = import.config_text(&stems) else {
+    let Some(text) = import.config_text(&stems, Origin::Settings) else {
         return Ok(applied);
     };
     match &preview.config {
@@ -377,7 +377,7 @@ fn merge(dst: &mut dyn TableLike, src: &dyn TableLike, prefix: &str, changes: &m
             None => {
                 added(item, &full, changes);
                 let mut new = item.clone();
-                unposition(&mut new);
+                fresh(&mut new);
                 dst.insert(key, new);
             }
         }
@@ -400,12 +400,14 @@ fn added(item: &Item, key: &str, changes: &mut Vec<KeyChange>) {
     }
 }
 
-/// 从另一个文档拿来的表带着它在那个文档里的位置，清掉，让它排在用户文档里前一个表的后面。
-fn unposition(item: &mut Item) {
+/// 从另一个文档拿来的表带着它在那个文档里的位置和表头前的内容（片段开头的注释挂在第一个表上）。
+/// 位置清掉，让它排在用户文档里前一个表的后面；表头前只留一个空行。
+fn fresh(item: &mut Item) {
     if let Some(table) = item.as_table_mut() {
         table.set_position(None);
+        table.decor_mut().set_prefix("\n");
         for (_, child) in table.iter_mut() {
-            unposition(child);
+            fresh(child);
         }
     }
 }
@@ -632,6 +634,13 @@ mod tests {
         assert_eq!(applied.backup, None);
         let text = fs::read_to_string(kelp.join("config.toml")).unwrap();
         assert!(text.contains("family = \"Menlo\""), "{text}");
+        // 开头的注释说的是设置窗口，不是 `kelp import`。
+        assert!(
+            text.starts_with(
+                "# Imported from Ghostty (~/.config/ghostty/config) in Kelp settings.\n"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
@@ -690,6 +699,19 @@ padding = 4 # tight
         assert_eq!(
             fs::read_to_string(kelp.join("config.toml")).unwrap(),
             "theme = \"Nord\"\n\n[font]\nfamily = \"Menlo\"\nsize = 15\n\n[window]\npadding = 4\n\n[text]\nbold_is_bright = true\n"
+        );
+    }
+
+    /// 导入片段开头的注释（"Imported from …"）挂在它的第一个表上，新建这个表时不能带进用户的文件。
+    #[test]
+    fn a_new_first_section_brings_no_comment_along() {
+        let (_tmp, env, kelp) = home("font-family = Menlo\n");
+        with_config(&kelp, "theme = \"Nord\"\n");
+        let p = preview(&ghostty(&env), &env, &kelp).unwrap();
+        apply(&p, &kelp, noon()).unwrap();
+        assert_eq!(
+            fs::read_to_string(kelp.join("config.toml")).unwrap(),
+            "theme = \"Nord\"\n\n[font]\nfamily = \"Menlo\"\n"
         );
     }
 

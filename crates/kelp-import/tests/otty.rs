@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use kelp_import::cli::{Env, run};
 use kelp_import::otty::{self, OttyTheme};
-use kelp_import::{Kind, ThemeChoice, ThemeRef};
+use kelp_import::{Kind, Origin, ThemeChoice, ThemeRef};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/otty")
@@ -74,7 +74,7 @@ fn the_fixture_converts_as_documented() {
     );
     let stems = imp.wanted_stems();
     assert_eq!(stems, ["harbor-night", "nord-otty"]);
-    let text = imp.config_text(&stems).unwrap();
+    let text = imp.config_text(&stems, Origin::Command).unwrap();
     for line in [
         "theme = { light = \"harbor-night\", dark = \"nord-otty\" }",
         "family = \"Example Mono NF Medium\"",
@@ -162,7 +162,7 @@ fn bundled_theme_is_referenced_when_otty_has_no_file() {
     );
     assert!(imp.themes.is_empty());
     assert!(
-        imp.config_text(&[])
+        imp.config_text(&[], Origin::Command)
             .unwrap()
             .contains("theme = \"Dracula\"")
     );
