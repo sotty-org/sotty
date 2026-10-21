@@ -7,6 +7,7 @@
 //! - 同一节里有 `# key = …` 的注释行，换成 `key = 值`；
 //! - 节只有注释掉的表头时，把表头解开；
 //! - 没有注释行可换时，加在这一节的末尾（根级的键加在第一个表头之前）。
+//!   节末是一段隔着空行的注释时，加在空行后面。
 //!
 //! 只处理文档里还没有的键。按行判断表头会被多行字符串、多行数组骗到，所以调用方要核对
 //! 结果（`session` 里重新解析，和原文档加上这些值逐项比较），不对就不用。
@@ -68,10 +69,19 @@ pub(crate) fn fill(
                 while at > start && lines[at - 1].trim().is_empty() {
                     at -= 1;
                 }
+                // 前面是一段隔着空行的注释（比如文件开头的说明）：值放在空行后面，不贴到注释下面，
+                // 和下一节之间也留一个空行。
+                let apart = at < end && at > start && lines[at - 1].trim_start().starts_with('#');
+                if apart {
+                    at = end;
+                }
                 if at > 0 && line_end(&lines[at - 1]).is_empty() {
                     lines[at - 1].push_str(eol);
                 }
                 lines.insert(at, line + eol);
+                if apart && at + 1 < lines.len() {
+                    lines.insert(at + 1, eol.to_owned());
+                }
             }
         }
         if let Some(h) = uncomment {
@@ -203,6 +213,18 @@ mod tests {
             leaf("cursor", "blink", "false"),
         ];
         assert_eq!(fill(text, &leaves, has), (text.to_owned(), vec![]));
+    }
+
+    #[test]
+    fn a_comment_set_apart_by_a_blank_line_keeps_it() {
+        let leaves = [leaf("", "theme", "\"Nord\"")];
+        let (out, _) = fill("# my notes\n\n# [font]\n", &leaves, none);
+        assert_eq!(out, "# my notes\n\ntheme = \"Nord\"\n\n# [font]\n");
+        let (out, _) = fill("# my notes\n\n", &leaves, none);
+        assert_eq!(out, "# my notes\n\ntheme = \"Nord\"\n");
+        // 紧挨着的注释还是一起：值加在它下面。
+        let (out, _) = fill("# my notes\n[font]\n", &leaves, none);
+        assert_eq!(out, "# my notes\ntheme = \"Nord\"\n[font]\n");
     }
 
     #[test]
