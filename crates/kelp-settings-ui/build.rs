@@ -99,6 +99,18 @@ fn main() {
     // usr/lib/swift-5.5/macosx）：那里的 dylib install name 是 @rpath，链进来以后可执行文件要
     // 另加 rpath 才能启动。
     println!("cargo:rustc-link-search=native={sdk}/usr/lib/swift");
+    // 【实测】Swift 代码引用 `___isPlatformVersionAtLeast`（Pages.swift 里 `.tag` 的不透明类型），
+    // 它在 compiler-rt 的 libclang_rt.osx.a 里。clang 链接时默认带这个库，rustc 传
+    // -nodefaultlibs 不带：release 构建的 kelp-app 链接时报 undefined symbol。debug 构建的库里
+    // 也有这个引用，链接却能过，原因没查。用 xcrun 找到的 clang 自带的那份，和 swiftc 同一个工具链。
+    let clang_rt = PathBuf::from(xcrun(&["--sdk", "macosx", "clang", "-print-resource-dir"]))
+        .join("lib/darwin");
+    println!(
+        "cargo:rerun-if-changed={}",
+        clang_rt.join("libclang_rt.osx.a").display()
+    );
+    println!("cargo:rustc-link-search=native={}", clang_rt.display());
+    println!("cargo:rustc-link-lib=static=clang_rt.osx");
     // 本 crate 的测试也要 rpath（原因见 RPATH）。依赖它的可执行文件由各自的 build.rs 加：
     // link-arg 不会传给下游的 crate。
     println!("cargo:rustc-link-arg=-Wl,-rpath,{RPATH}");
