@@ -75,7 +75,7 @@
 ### 1.8 resize 顺带改的状态
 
 - 【子 agent 报，未逐条核对】DECSTBM、DECSLRM 重置为全屏（T:4234-4239）。kelp 已经重置上下边距；DECSLRM 还没实现。
-- 【已核对】只要列数变了，tab stop 全部重建成每 8 列一个，自定义的丢掉；只改行数时保留（T:4123-4132）。**kelp 现在保留原有的 tab stop，只给新增的列补默认值**，和 libghostty 不同，见 §7 决定 3。
+- 【已核对】只要列数变了，tab stop 全部重建成每 8 列一个，自定义的丢掉；只改行数时保留（T:4123-4132）。kelp 以前保留原有的 tab stop、只给新增的列补默认值；第 6 步起照 libghostty 重置（§7 决定 3，用例 `cols_change_resets_tabs`、`narrow_widen_resets_tabs`）。
 - 【子 agent 报，未逐条核对】resize 后，如果光标在提示符或输入区（语义区不是 output），清掉提示符和输入行，交给 shell 收到 SIGWINCH 后重画（`clearPromptForRedraw`，Scr:2194, 2287-2345）。默认从提示符开头清到底；shell 可以用 OSC 133 的 `redraw=0` 关掉。**kelp 没有这一步**，见 §7 决定 1。
 - 【已核对】scrollback 上限：resize 结束时只按行数上限修剪（PL:1287, 1339），字节上限要等以后 `grow()` 需要新页时才检查。所以 reflow 后字节数可能暂时超过上限。kelp 按字节上限，打算 reflow 完马上修剪（§3.5）。
 

@@ -354,6 +354,19 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         &[(20, 8)],
         b"\tX",
     ),
+    // 列数变了，tab stop 重置成每 8 列一个：第 4 列设的 tab stop 没了，第一个 tab 跳到第 8 列。
+    (
+        "cols_change_resets_tabs",
+        b"\x1b[3g\x1b[5G\x1bH\r",
+        &[(30, 6)],
+        b"\tX",
+    ),
+    (
+        "narrow_widen_resets_tabs",
+        b"\x1b[3g\x1b[5G\x1bH\r",
+        &[(10, 6), (20, 6)],
+        b"\tX",
+    ),
     ("narrow_cols_no_wrap", b"short\r\nline", &[(10, 6)], b"x"),
     (
         "narrow_cols_long_line",

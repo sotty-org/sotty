@@ -580,11 +580,10 @@ impl TerminalCore for Terminal {
         st.rows = rows;
         st.top = 0;
         st.bottom = rows - 1;
-        // tab stop：已有的列保留，新增的列按默认每 8 列一个。
-        let old_cols = st.tabs.len();
-        st.tabs.resize(cols as usize, false);
-        for (i, t) in st.tabs.iter_mut().enumerate().skip(old_cols) {
-            *t = i % 8 == 0;
+        // 列数变了，tab stop 重置成每 8 列一个，程序设过的都丢掉；只改行数时不动（libghostty 的
+        // Terminal.resize 相同，§7 决定 3）。
+        if st.tabs.len() != cols as usize {
+            st.tabs = default_tabs(cols);
         }
         st.full_damage = true;
         st.events.push(TermEvent::Damage);
