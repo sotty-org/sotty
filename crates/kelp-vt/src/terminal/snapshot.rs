@@ -79,6 +79,10 @@ impl Terminal {
         let alt = self.st.alt_active;
         let cell_px = self.st.cell_px;
         self.st.graphics.prune(alt, scrollback, first, cell_px);
+        debug_assert!(
+            !scrollback || !self.st.graphics.anchored_before(alt, first),
+            "prune 之后还有锚点早于第 {first} 行的摆放"
+        );
         let images = self.images();
         if snap.images != images {
             snap.images = images;
@@ -155,16 +159,13 @@ impl Terminal {
         let offset = st.viewport_offset.min(history);
         let top = pages.first_stable() + (history - offset) as u64;
         let mut out = Vec::new();
+        // 锚点所在的行已经被修剪掉的不画。增量快照刚 prune 过，snapshot_full 没有，两边都靠
+        // visible 按 first_kept 过滤才一致。
         if st.graphics.has_placements() {
-            let min_anchor = if pages.keeps_history() {
-                pages.first_stable()
-            } else {
-                0
-            };
             st.graphics.visible(
                 st.alt_active,
                 top,
-                min_anchor,
+                pages.first_kept(),
                 st.rows,
                 st.cell_px,
                 &mut out,

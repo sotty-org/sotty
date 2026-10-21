@@ -2279,6 +2279,39 @@ fn alt_screen_selection_does_not_reach_scrolled_off_rows() {
     assert_eq!(t.history(), 0);
 }
 
+/// 有 scrollback 的主屏上，图片按锚点修剪：锚点所在的行被修剪掉，下半截还在 scrollback 里，也整张删掉，
+/// 翻回顶部时不画，prune 之前的整份快照和摆放列表也不报它（复查员 ac7 指出的测试缺口：原先只测了
+/// 没有 scrollback 的屏幕）。
+#[test]
+fn image_is_removed_once_its_anchor_row_is_pruned() {
+    use kelp_core::{TerminalCore, ViewportScroll};
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 1,
+        ..config()
+    });
+    // 1×1 像素，用 r= 拉成 4000 行高（一页约 3000 行，按页修剪），锚在第 0 行。
+    const H: u64 = 4000;
+    replies(
+        &mut t,
+        &apc("a=T,f=32,s=1,v=1,c=1,r=4000,i=1,C=1,q=2", &[1; 4]),
+    );
+    assert_eq!(t.kitty_placements().len(), 1);
+    // 逐行滚，直到第 0 行被修剪掉。
+    let first = |t: &Terminal| t.st.primary.pages.first_stable();
+    while first(&t) == 0 {
+        t.advance(b"\x1b[5;1H\n", Instant::now());
+    }
+    assert!(first(&t) < H, "图的下半截还在 scrollback 里：{}", first(&t));
+    t.scroll_viewport(ViewportScroll::Top);
+    // 还没 prune：整份快照不改状态，也不能画出锚点已经修剪掉的图（复查员 ac7 的 review21 探针）。
+    let mut full = RenderSnapshot::default();
+    t.snapshot_full(&mut full);
+    assert!(full.images.is_empty(), "prune 之前的整份快照");
+    assert!(t.kitty_placements().is_empty(), "prune 之前的摆放列表");
+    assert!(snap(&mut t).images.is_empty(), "翻回顶部也不画");
+    assert_eq!(t.st.graphics.placement_count(), 0, "快照 prune 时删掉了");
+}
+
 /// 没有 scrollback 的屏幕上（alt screen，或者主屏的 scrollback 设成 0），图片要整张滚出屏幕才删，
 /// 还在屏幕上的下半截照画（差异清单 alt-image-scrolled-off）。修剪的三个入口都要按这个规则：快照、
 /// 图片命令、ED 3（复查发现主屏 scrollback 为 0 时仍按锚点修剪，图的上沿一滚出去整张就没了）。

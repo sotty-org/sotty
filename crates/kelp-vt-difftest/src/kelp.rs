@@ -192,4 +192,5 @@ fn check_same(inc: &RenderSnapshot, full: &RenderSnapshot) {
         }
     }
     assert_eq!(inc.cursor, full.cursor, "增量快照的光标不一致");
+    assert_eq!(inc.images, full.images, "增量快照的图片不一致");
 }

@@ -762,6 +762,11 @@ impl Graphics {
         self.sync_unplaced();
     }
 
+    /// `alt` 屏幕上还有没有锚点早于 `first` 的直接摆放。有 scrollback 时 `prune` 之后应当没有。
+    pub(crate) fn anchored_before(&self, alt: bool, first: u64) -> bool {
+        self.placements.any_anchored_before(alt, first)
+    }
+
     /// RIS：图片和摆放全部清掉。
     pub(crate) fn reset(&mut self) {
         let policy = self.policy;
@@ -775,14 +780,15 @@ impl Graphics {
         self.pending.clear();
     }
 
-    /// 视口里的直接摆放。`top` 是视口第 0 行的稳定编号；锚点早于 `min_anchor` 的不算。有 scrollback
+    /// 视口里的直接摆放。`top` 是视口第 0 行的稳定编号；锚点早于 `first_kept` 的不算。有 scrollback
     /// 时调用方传最老一行的编号（锚点所在的行已经被修剪掉的不画），没有 scrollback 时传 0（还没整张
-    /// 滚出去的照画，见 `remove_above`）。
+    /// 滚出去的照画，见 `remove_above`）。增量快照刚 `prune` 过，这个过滤不会去掉什么；
+    /// `snapshot_full` 不改状态、不 prune，靠它和增量快照保持一致。
     pub(crate) fn visible(
         &self,
         alt: bool,
         top: u64,
-        min_anchor: u64,
+        first_kept: u64,
         rows: u16,
         cell_px: (u16, u16),
         out: &mut Vec<ImagePlacement>,
@@ -791,7 +797,7 @@ impl Graphics {
             .placements
             .on_rows(alt, top, top + rows as u64)
             .into_iter()
-            .filter(|(p, _)| p.anchor_row >= min_anchor)
+            .filter(|(p, _)| p.anchor_row >= first_kept)
         {
             let g = p.geometry(cell_px);
             let row = p.anchor_row as i64 - top as i64;
@@ -847,16 +853,18 @@ impl Graphics {
     }
 
     /// 差分测试用：`alt` 屏幕上的全部摆放（包括虚拟的、不在视口里的），`top` 是视口第 0 行的稳定编号。
+    /// 直接摆放按 `first_kept` 过滤，规则和 `visible` 相同：还没 prune 时也不报锚点已修剪的摆放。
     pub(crate) fn placement_infos(
         &self,
         alt: bool,
         top: u64,
+        first_kept: u64,
         cell_px: (u16, u16),
     ) -> Vec<KittyPlacementInfo> {
         let mut out: Vec<_> = self
             .placements
             .iter()
-            .filter(|p| p.alt == alt)
+            .filter(|p| p.alt == alt && (p.virtual_placement || p.anchor_row >= first_kept))
             .map(|p| {
                 let g = p.geometry(cell_px);
                 KittyPlacementInfo {
