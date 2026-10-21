@@ -2,10 +2,17 @@
 # 打包 Kelp.app：release 构建的 app 和 `kelp` 命令行（去掉符号表）、Info.plist、图标、shell
 # integration 脚本、第三方许可全文；两个可执行文件的 dSYM 放在 Kelp.app 旁边。
 # 只做 ad-hoc 签名（不用证书、不公证），只打本机架构。
-# 用法：scripts/package-macos.sh [输出目录]，默认 <target 目录>/release/bundle。相对路径按调用时的
+# 用法：scripts/package-macos.sh [输出目录]（-h 打印用法），默认 <target 目录>/release/bundle。相对路径按调用时的
 # 当前目录算。
 set -eu
 set -o pipefail
+usage() { echo "usage: $1 [output-directory]"; }
+# 以 - 开头的参数不当路径：`--help` 以前会被当成输出文件名写出来。真要用这种名字时写 ./-name。
+case ${1:-} in
+    -h | --help) usage "$0"; exit 0 ;;
+    -*) echo "$0: unknown option: $1" >&2; usage "$0" >&2; exit 2 ;;
+esac
+[ $# -le 1 ] || { echo "$0: too many arguments" >&2; usage "$0" >&2; exit 2; }
 out=${1:-}
 case $out in
     "" | /*) ;;
