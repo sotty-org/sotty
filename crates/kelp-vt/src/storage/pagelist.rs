@@ -44,12 +44,14 @@ pub(crate) struct PageList {
     next_serial: u64,
 }
 
-/// 页离开末尾、成为历史时调用：空着的行太多就缩到实际行数，见 [`SPARSE`]。
-fn retire(page: &mut Page) {
+/// 页离开末尾、成为历史时调用：空着的行太多就缩到实际行数，见 [`SPARSE`]。缩了返回 true。
+fn retire(page: &mut Page) -> bool {
     let (n, cap) = (page.rows.len(), page.cap() as usize);
-    if n > 0 && (cap - n) * SPARSE > cap {
+    let sparse = n > 0 && (cap - n) * SPARSE > cap;
+    if sparse {
         page.shrink_to_rows();
     }
+    sparse
 }
 
 /// 最后一页（容量 `cap` 行）写满、换页时，走不走"最后一页留着，把历史行拷进大小正好的页"这条路
@@ -521,8 +523,24 @@ impl PageList {
         for r in &mut self.tail_mut().rows[base..] {
             r.flags.insert(super::RowFlags::DIRTY);
         }
+        // 换到拷历史行的尺寸（例如 250×110 → 250×111）时，之前按原路径换页留下的半空历史页也缩，
+        // 不然要等修剪掉才释放。缩过一次以后再 resize 只是逐页看一眼。
+        if copies_history(cap, new_rows) {
+            self.retire_history();
+        }
         self.prune();
         Some(shift)
+    }
+
+    /// 把半空的历史页缩到实际行数，按缩完的字节数重新记账。
+    fn retire_history(&mut self) {
+        for i in 0..self.pages.len() - 1 {
+            if retire(&mut self.pages[i]) {
+                let bytes = self.pages[i].bytes();
+                self.history_bytes = self.history_bytes - self.accounted[i] + bytes;
+                self.accounted[i] = bytes;
+            }
+        }
     }
 
     /// 把所有行搬进新尺寸的页，见 `resize`。
@@ -1148,6 +1166,62 @@ mod tests {
             }
         }
         assert!(hits.0 > 0 && hits.1 > 0, "没测到提前换页：{hits:?}");
+    }
+
+    /// 只改行数、换到拷历史行的尺寸时，原路径留下的半空历史页也缩（ac7 第 38 轮：250×110 → 250×111
+    /// 之后 5 页一直半空）。换到不拷的尺寸时不缩：原路径的历史页本来就留着空行，缩了页池就用不上了。
+    #[test]
+    fn rows_only_resize_retires_sparse_history() {
+        let sparse = |l: &PageList| {
+            l.pages
+                .iter()
+                .take(l.pages.len() - 1)
+                .filter(|p| (p.cap() as usize - p.rows.len()) * SPARSE > p.cap() as usize)
+                .count()
+        };
+        let fill = |rows: u16| {
+            let mut l = PageList::new(250, rows, 10 << 20);
+            for i in 0..2_000 {
+                write_line(&mut l, rows as usize - 1, &format!("{i}"));
+                l.push_row();
+            }
+            l
+        };
+        let resize = |l: &mut PageList, rows: u16| {
+            let mut cursor = Tracked {
+                row: l.first_stable() + l.history() as u64 + l.rows as u64 - 1,
+                col: 0,
+            };
+            let serial = l.tail().serial;
+            l.resize(250, rows, false, &mut cursor, &mut [], None);
+            assert_eq!(l.tail().serial, serial, "只改行数，没有重建");
+            l.check();
+        };
+        let mut l = fill(110);
+        assert!(sparse(&l) >= 5);
+        let (history, bytes) = (l.history(), l.history_bytes);
+        resize(&mut l, 111);
+        assert_eq!(sparse(&l), 0);
+        assert_eq!(l.history(), history - 1, "拉回一行，其余都留着");
+        assert!(
+            l.history_bytes < bytes / 2 + bytes / 4,
+            "按缩完的字节数记账"
+        );
+        let real: usize = l
+            .pages
+            .iter()
+            .take(l.pages.len() - 1)
+            .map(Page::bytes)
+            .sum();
+        assert_eq!(l.history_bytes, real);
+
+        let mut l = fill(111);
+        resize(&mut l, 110);
+        assert_eq!(sparse(&l), 0, "拷历史行时留下的页本来就是满的");
+        let mut l = fill(70);
+        let before = sparse(&l);
+        resize(&mut l, 71);
+        assert_eq!(sparse(&l), before, "250×71 不拷历史行，不缩");
     }
 
     #[test]

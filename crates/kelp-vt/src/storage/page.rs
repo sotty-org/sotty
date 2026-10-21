@@ -178,9 +178,10 @@ impl Page {
             + self.side.bytes()
     }
 
-    /// 容量缩到现有的行数，多出来的格子还给分配器。页离开末尾、以后不会再加行时用（kelp-vt.md §9
-    /// 第 9 项）。占着前 `行数 × cols` 格以外槽位的行先挪进前面空着的槽位，再缩格子数组；按顺序写满的
-    /// 页不用挪，缩小时 realloc 原地完成（kelp-vt-reflow.md §6.5）。缩完页是满的。
+    /// 容量缩到现有的行数，多出来的格子还给分配器。resize 留下的历史页以后不会再加行，空着的行太多时
+    /// 用它缩（kelp-vt.md §9 第 9 项）。占着前 `行数 × cols` 格以外槽位的行先挪进前面空着的槽位，再缩
+    /// 格子数组。缩小时 realloc 原地完成，指针不变，中位数 250 ns（macOS arm64 实测，kelp-vt-reflow.md
+    /// §6.5）。缩完页是满的。
     pub(crate) fn shrink_to_rows(&mut self) {
         let cols = self.cols as usize;
         let n = self.rows.len();
