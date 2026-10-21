@@ -367,6 +367,71 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         &[(10, 6), (20, 6)],
         b"\tX",
     ),
+    // resize 时清掉提示符交给 shell 重画（§7 决定 1，libghostty 的 clearPromptForRedraw）。difftest 的
+    // kelp 和 libghostty-vt 一样缺省不清，下面用 redraw= 打开。
+    // 两行的提示符（第二行是续行）加输入：从提示符的开头清到最后一行。
+    (
+        "prompt_redraw_all",
+        b"out\r\n\x1b]133;A;redraw=1\x07$ dir\r\n> \x1b]133;B\x07echo hi",
+        &[(12, 6)],
+        b"x",
+    ),
+    // bash：只清光标那一行。光标挪回第一行，下面那一行留着。
+    (
+        "prompt_redraw_last",
+        b"out\r\n\x1b]133;A;redraw=last\x07$ dir\r\n> \x1b]133;B\x07echo hi\x1b[A",
+        &[(12, 6)],
+        b"x",
+    ),
+    (
+        "prompt_redraw_off",
+        b"out\r\n\x1b]133;A;redraw=0\x07$ \x1b]133;B\x07echo hi",
+        &[(12, 6)],
+        b"x",
+    ),
+    // 光标在命令输出里：不清。
+    (
+        "prompt_redraw_in_output",
+        b"\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07a b c",
+        &[(12, 6)],
+        b"x",
+    ),
+    // 标记丢了（p10k 从第二个提示符起不发 A、B，只剩 C、D）：D 之后光标在输出里，按没有集成处理，
+    // 上一个提示符和下面的输出都不清。
+    (
+        "prompt_redraw_marks_lost",
+        b"\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07a b\r\n\x1b]133;D;0\x07$ next",
+        &[(12, 6)],
+        b"x",
+    ),
+    // 输入区跨了几行、续行没有标记（Nu）：光标不在输出里，往上找到提示符的开头再清。
+    (
+        "prompt_redraw_unmarked_input_rows",
+        b"\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07one\r\ntwo\r\nthree",
+        &[(12, 6)],
+        b"x",
+    ),
+    // RIS 把 redraw=0 复位成缺省的"清"（libghostty 的 fullReset 重建 flags）。
+    (
+        "prompt_redraw_reset_by_ris",
+        b"\x1b]133;A;redraw=0\x07$ \x1bc\x1b]133;A\x07$ echo hi",
+        &[(12, 6)],
+        b"x",
+    ),
+    // 提示符很长，变窄后开头推进了 scrollback：scrollback 里的那几行也清。
+    (
+        "prompt_redraw_into_scrollback",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n\x1b]133;A;redraw=1\x07$ 0123456789abcdefghijklmnopqrstuvwxyz",
+        &[(5, 6)],
+        b"x",
+    ),
+    // 在 alt screen 上 resize：主屏照样清（光标在主屏的提示符上），回到主屏后比较。
+    (
+        "prompt_redraw_while_on_alt",
+        b"\x1b]133;A;redraw=1\x07$ vim\x1b[?1049hfull screen",
+        &[(12, 6)],
+        b"\x1b[?1049lx",
+    ),
     ("narrow_cols_no_wrap", b"short\r\nline", &[(10, 6)], b"x"),
     (
         "narrow_cols_long_line",

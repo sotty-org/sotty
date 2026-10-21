@@ -36,8 +36,12 @@ impl Kelp {
             clipboard: Default::default(),
             sync_timeout: Duration::from_secs(1),
         };
+        let mut term = Terminal::new(config);
+        // libghostty-vt 的 C API 缺省不在 resize 时清提示符，kelp 缺省清（差异清单
+        // prompt-redraw-default-on）。比较时对齐成不清，要比清的规则就发 133;A;redraw=1 或 last。
+        term.set_prompt_redraw(false);
         Self {
-            term: Terminal::new(config),
+            term,
             snap: RenderSnapshot::default(),
             now: Instant::now(),
         }

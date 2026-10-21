@@ -529,6 +529,7 @@ impl State {
         self.cursor_blink = false;
         self.sync_since = None;
         self.viewport = super::Viewport::Active;
+        self.prompt_redraw = super::PromptRedraw::All;
         self.preceding = None;
         self.modify_other_keys = 0;
         self.keypad_app = false;

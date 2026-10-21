@@ -206,6 +206,18 @@ impl State {
             b'A' | b'N' => {
                 self.semantic_fresh_line();
                 self.semantic_prompt_start(params);
+                // kitty 的扩展：shell 声明 resize 后会不会重画提示符。没写或者值不认识就不变。
+                let redraw = params
+                    .get(2..)
+                    .unwrap_or_default()
+                    .iter()
+                    .find_map(|p| p.strip_prefix(b"redraw="));
+                match redraw {
+                    Some(b"1") => self.prompt_redraw = super::PromptRedraw::All,
+                    Some(b"last") => self.prompt_redraw = super::PromptRedraw::Last,
+                    Some(b"0") => self.prompt_redraw = super::PromptRedraw::Off,
+                    _ => {}
+                }
                 self.events.push(TermEvent::PromptStart);
                 // 回到提示符说明前一个程序已经结束（OSC 7501 规范的生命周期规则）。
                 for change in self.status.end_of_program() {

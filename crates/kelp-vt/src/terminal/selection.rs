@@ -4,7 +4,7 @@
 use kelp_core::{SelectOp, SelectionKind, SelectionSpan, ViewPoint};
 
 use super::{State, Terminal};
-use crate::storage::{Page, Row, RowFlags, Wide};
+use crate::storage::{Page, PageList, Row, RowFlags, Wide};
 
 /// 选区端点：(行的稳定编号, 列)。
 type Point = (u64, u16);
@@ -20,6 +20,43 @@ pub(crate) struct Selection {
 
 /// 选词时当作分隔符的字符（另外空白也是）。
 const WORD_SEPARATORS: &str = " \t\"'`()[]{}<>|,;│";
+
+/// 第 `i` 行（整个屏幕里的行号）的提示符标记，没有这一行时返回 None。提示符行和续行互斥（写标记时
+/// 先清掉另一个）。
+fn mark(pages: &PageList, i: usize) -> Option<Mark> {
+    pages.row(i).map(|(_, r)| {
+        if r.flags.contains(RowFlags::PROMPT) {
+            Mark::Prompt
+        } else if r.flags.contains(RowFlags::PROMPT_CONT) {
+            Mark::Cont
+        } else {
+            Mark::None
+        }
+    })
+}
+
+/// 从第 `from` 行（含）往上找到的第一个提示符的开头，libghostty `PromptIterator.nextLeftUp` 的第一个
+/// 结果：碰到提示符行就是它；碰到续行，往上找到提示符的开头，或者没有标记的行下面那一行。
+pub(super) fn prompt_start(pages: &PageList, from: usize) -> Option<usize> {
+    for i in (0..=from).rev() {
+        match mark(pages, i)? {
+            Mark::None => {}
+            Mark::Prompt => return Some(i),
+            Mark::Cont => {
+                for end in (1..=i).rev() {
+                    match mark(pages, end - 1)? {
+                        Mark::None => return Some(end),
+                        Mark::Prompt => return Some(end - 1),
+                        Mark::Cont => {}
+                    }
+                }
+                // 上面没有行了（scrollback 修剪过）：就用这一行。
+                return Some(i);
+            }
+        }
+    }
+    None
+}
 
 /// 行上的 OSC 133 提示符标记。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,37 +89,9 @@ impl State {
     pub(crate) fn prompt_row(&self, dir: i32) -> Option<usize> {
         let pages = &self.screen().pages;
         let top = pages.history() - self.viewport_offset();
-        // 提示符行和续行互斥（写标记时先清掉另一个）。
-        let mark = |i: usize| {
-            pages.row(i).map(|(_, r)| {
-                if r.flags.contains(RowFlags::PROMPT) {
-                    Mark::Prompt
-                } else if r.flags.contains(RowFlags::PROMPT_CONT) {
-                    Mark::Cont
-                } else {
-                    Mark::None
-                }
-            })
-        };
+        let mark = |i| mark(pages, i);
         if dir < 0 {
-            for i in (0..top).rev() {
-                match mark(i)? {
-                    Mark::None => {}
-                    Mark::Prompt => return Some(i),
-                    Mark::Cont => {
-                        for end in (1..=i).rev() {
-                            match mark(end - 1)? {
-                                Mark::None => return Some(end),
-                                Mark::Prompt => return Some(end - 1),
-                                Mark::Cont => {}
-                            }
-                        }
-                        // 上面没有行了（scrollback 修剪过）：就用这一行。
-                        return Some(i);
-                    }
-                }
-            }
-            return None;
+            return prompt_start(pages, top.checked_sub(1)?);
         }
         let mut start = top + 1;
         // 跳到最后一行就停：最后一行是续行时它就是找到的提示符（libghostty 的 `down(1) orelse break`）。

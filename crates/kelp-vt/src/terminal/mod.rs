@@ -25,7 +25,7 @@ use kelp_core::{
 
 use crate::modes::{Mode, ModeSet};
 use crate::parser::Parser;
-use crate::storage::{FxHashMap, PageList, Tracked};
+use crate::storage::{Cell, FxHashMap, PageList, Semantic, Tracked};
 use screen::{Cursor, Screen};
 
 /// 解析器之外的全部状态。
@@ -60,6 +60,7 @@ pub(crate) struct State {
     sync_since: Option<Instant>,
     sync_timeout: Duration,
     now: Instant,
+    prompt_redraw: PromptRedraw,
     /// 主屏的视口停在哪。alt screen 没有 scrollback，视口总在底部；在 alt screen 上滚动、切屏都不动它，
     /// 回到主屏时视口还在原处（libghostty 每个屏各有自己的视口，switchScreen 不动它）。
     viewport: Viewport,
@@ -91,6 +92,18 @@ pub(crate) struct State {
     apc_overflow: bool,
 }
 
+/// OSC 133;A 的 `redraw=`：resize 之后 shell 会不会重画提示符（libghostty 的 `shell_redraws_prompt`，
+/// 缺省是会）。会的话 resize 时清掉提示符和输入行，见 `State::clear_prompt_for_redraw`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptRedraw {
+    /// 整个提示符都重画（`redraw=1`，缺省）。
+    All,
+    /// 只重画最后一行（`redraw=last`，bash）。
+    Last,
+    /// 不重画（`redraw=0`）。
+    Off,
+}
+
 /// 视口的三种状态，照 libghostty 的 `PageList.viewport`（PL:690）。视口位置由状态算出来，不单独存：
 /// `Pin` 时视口顶行是主屏的视口 pin，新输出、修剪都不用改它。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +132,32 @@ impl State {
                 history.saturating_sub(top)
             }
         }
+    }
+
+    /// resize 之后，主屏的光标在提示符或输入区里（不在命令输出里）、shell 会重画时，清掉提示符：
+    /// `All` 从提示符的开头清到最后一行，`Last` 只清光标那一行。只清格子，行的标记（提示符、软换行）
+    /// 不动，也不删行，shell 重画时要用这些位置（libghostty 的 `clearPromptForRedraw`，Screen.zig:2287）。
+    /// 往上找不到提示符的开头就不清。
+    fn clear_prompt_for_redraw(&mut self) {
+        let screen = &mut self.primary;
+        if self.prompt_redraw == PromptRedraw::Off || screen.cursor.semantic == Semantic::Output {
+            return;
+        }
+        let pages = &mut screen.pages;
+        let row = pages.history() + screen.cursor.y as usize;
+        let start = match self.prompt_redraw {
+            PromptRedraw::Last => row,
+            _ => match selection::prompt_start(pages, row) {
+                Some(start) => start,
+                None => return,
+            },
+        };
+        let end = match self.prompt_redraw {
+            PromptRedraw::Last => row + 1,
+            _ => pages.history() + self.rows as usize,
+        };
+        let cols = pages.cols() as usize;
+        pages.for_rows_mut(start..end, |mut r| r.fill(0, cols, Cell::BLANK));
     }
 
     /// 滚动视口，规则照 libghostty 的 `PageList.scroll`（PL:3296-3505）：只有进入或停在 `Pin` 时才挪
@@ -301,6 +340,7 @@ impl Terminal {
                 sync_since: None,
                 sync_timeout: config.sync_timeout,
                 now: Instant::now(),
+                prompt_redraw: PromptRedraw::All,
                 viewport: Viewport::Active,
                 scrollback_bytes: config.scrollback_bytes,
                 preceding: None,
@@ -355,6 +395,18 @@ impl Terminal {
         let s = self.st.screen();
         let flags = s.pages.tail().rows[s.row_index(y)].flags;
         flags.contains(crate::storage::RowFlags::WRAP_CONT)
+    }
+
+    /// 程序还没用 OSC 133;A 的 `redraw=` 声明过时，resize 要不要清掉提示符交给 shell 重画。缺省是要，
+    /// 和 Ghostty 一样；libghostty-vt 的 C API 缺省不要（c/terminal.zig:1044），差分测试用它对齐。
+    /// RIS 之后两边都回到"要"。
+    #[doc(hidden)]
+    pub fn set_prompt_redraw(&mut self, on: bool) {
+        self.st.prompt_redraw = if on {
+            PromptRedraw::All
+        } else {
+            PromptRedraw::Off
+        };
     }
 
     /// 视口顶行在整个屏幕（scrollback 加活动区）里的行号，和 libghostty 滚动条的 offset 一样。
@@ -580,6 +632,7 @@ impl TerminalCore for Terminal {
         st.rows = rows;
         st.top = 0;
         st.bottom = rows - 1;
+        st.clear_prompt_for_redraw();
         // 列数变了，tab stop 重置成每 8 列一个，程序设过的都丢掉；只改行数时不动（libghostty 的
         // Terminal.resize 相同，§7 决定 3）。
         if st.tabs.len() != cols as usize {

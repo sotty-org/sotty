@@ -309,3 +309,13 @@ kelp = "own"
 reason = "reflow 之后的矩形不再对应用户选的那块文字，复制出来的内容没有意义，所以列数一变就清掉。只改行数时不 reflow，和 libghostty 一样保留。清掉之前两端照样作为跟踪点参加这次 resize，变矮时去掉的空行数和 libghostty 相同（kelp-vt-reflow.md §4.4）"
 status = "decided"
 found_by = "viewport.rs block_selection_cleared_when_cols_change；reflow.rs random_reflow_selection_matches_libghostty"
+
+[[divergence]]
+id = "prompt-redraw-default-on"
+sequence = "shell 没用 OSC 133;A 的 redraw= 声明过时，光标在提示符或输入区里 resize"
+ghostty = "Terminal 的 shell_redraws_prompt 缺省是 .true（Terminal.zig:110），Ghostty app 照这个清提示符；libghostty-vt 的 C API 建终端时改成 .false（c/terminal.zig:1044），不清。RIS 之后回到 .true"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp 跟 Ghostty app 一样缺省清：Kelp 自带的 zsh 集成发不带参数的 133;A，zle 收到 SIGWINCH 会重画提示符，不清的话旧提示符按新宽度折行后留在屏幕上。差分测试里 Kelp::new 调 set_prompt_redraw(false) 对齐 C API，清的规则用 redraw=1、redraw=last 的用例和随机片段比"
+status = "decided"
+found_by = "kelp-vt-reflow.md §7 决定 1；c/terminal.zig 阅读"

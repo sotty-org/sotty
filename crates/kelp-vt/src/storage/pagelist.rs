@@ -282,6 +282,30 @@ impl PageList {
         self.pages.iter().for_each(&mut f);
     }
 
+    /// 第 `rows` 范围里的行（0 是最老的 scrollback 行），按从老到新的顺序各调一次 `f`。
+    pub(crate) fn for_rows_mut(
+        &mut self,
+        rows: std::ops::Range<usize>,
+        mut f: impl FnMut(RowMut<'_>),
+    ) {
+        let (mut skip, mut n) = (rows.start + self.hidden(), rows.len());
+        for page in &mut self.pages {
+            let len = page.rows.len();
+            if skip >= len {
+                skip -= len;
+                continue;
+            }
+            for i in skip..len.min(skip + n) {
+                f(page.row_mut(i));
+            }
+            n -= len.min(skip + n) - skip;
+            skip = 0;
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
     /// 按从老到新的顺序，从第 `start` 行（0 是最老的 scrollback 行）开始迭代。
     pub(crate) fn rows_from(&self, start: usize) -> impl Iterator<Item = (&Page, &Row)> {
         let mut skip = start + self.hidden();

@@ -2724,3 +2724,31 @@ fn viewport_pin_column_clamped_without_reflow() {
     let clamped = t.st.primary.viewport_pin();
     assert_eq!((clamped.row, clamped.col), (pin.row, 9));
 }
+
+#[test]
+fn prompt_cleared_on_resize_by_default() {
+    let mut t = term();
+    let size = |cols| GridSize {
+        cols,
+        rows: 5,
+        cell_width_px: 9,
+        cell_height_px: 18,
+    };
+    let row = |t: &mut Terminal, y: usize| -> String {
+        let s = snap(t);
+        let text: String = s.rows[y].cells.iter().map(|c| c.ch).collect();
+        text.trim_end_matches([' ', '\0']).to_owned()
+    };
+    // Kelp 的 zsh 集成发不带参数的 133;A：没声明 redraw=，缺省按会重画处理，清掉提示符和输入。
+    t.advance(
+        b"out\r\n\x1b]133;A\x07$ \x1b]133;B\x07echo hi",
+        Instant::now(),
+    );
+    t.resize(size(40));
+    assert_eq!(row(&mut t, 0), "out");
+    assert_eq!(row(&mut t, 1), "");
+    // 光标回到命令输出里，再 resize 就不清。
+    t.advance(b"\x1b]133;C\x07\r\nresult", Instant::now());
+    t.resize(size(30));
+    assert_eq!(row(&mut t, 2), "result");
+}
