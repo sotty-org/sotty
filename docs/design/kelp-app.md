@@ -319,6 +319,19 @@ app 负责的手势：
 - 自动敲键的实验会抢焦点，当天出现过按键发到别的应用、用户的按键被实验窗口截走的情况，所以这类验证**只能手动做**，步骤见 `crates/kelp-platform/examples/view_extensions.rs` 文件头（拼音组字、Services 菜单、Accessibility Inspector、`--no-patch` 对照）。
 - 注意：模拟输入法提交之后，要像 `NSTextInputContext` 那样调用 `unmarkText`。不调的话，winit 会残留 marked text，下一次真实按键也会被当成提交（实验里第一次漏掉了这一步，出现过 `Commit("n")`）。
 
+**接进 kelp-app**（2026-10-21）：
+- `create_window` 在开始收键盘事件之前调 `extend_view`，失败时记 warn（debug 构建还会弹启动提示）；`exiting` 里调 `forget_view`。窗口只在进程退出时销毁，所以没有别的地方要调。
+- 文字来源是 `view_text.rs` 的 `ViewText`，`paint` 每帧把它指向活动 pane：
+  - 可见文本读 pane 自己那份快照（`Pane::shared_snapshot`），也就是最近一次画出来的内容。不另外向内核取快照：内核按快照的 `source` 做增量，换一份快照去取，渲染端那份下一帧就得整份重写。
+  - 每行去掉行尾空白，宽字符的占位格和 kitty 图片占位格不出字，多码点 cluster 整个输出，行之间用 `\n` 连接。
+  - 选区从内核取（`selection_text`），只选中空白时不报。
+- `handle_ime` 的规则抽成了 `ime_step`。输入法修补之后，不经组字的提交会多出 Preedit 事件（§3.7），测试 `a_commit_without_composing_is_committed_once` 确认文字只提交一次，最后没有残留的预编辑。
+- 要手动验证的：
+  - Services 菜单在有选区时可用；
+  - Accessibility Inspector 能读到可见文本；
+  - 拼音组字和 Option 组合键照常；
+  - 步骤见 `crates/kelp-platform/examples/view_extensions.rs` 文件头，这次换成在 Kelp 本身里做。
+
 ### 3.7 输入法提交的修补（2026-10-21）
 
 背景和原因见 `docs/research/app-shell-architecture.md` §1.4：winit 0.30.13 的 `insertText:` 只在有 marked text 时才提交。
@@ -341,7 +354,7 @@ app 负责的手势：
 - 在 keyDown 里、不经组字的提交（拼音的中文标点）：`Preedit("。")`、`Preedit("")`、`Commit("。")`，没有最后的 `Preedit("")`。keyDown 里不复位：winit 在 `interpretKeyEvents` 之后自己把 Committed 拉回 Ground（【事实】winit 0.30.13 `src/platform_impl/macos/view.rs` 的 `keyDown:`）。【推断】这个事件顺序是按源码推出来的，自动测试造不出这种情况（见下面"测不到的"）。
 - 之前是 `Disabled` 状态时，最前面还会多一个 `Enabled`。
 - `handle_ime` 不用改。
-- **生效条件**：kelp-app 要对每个窗口的视图调用 `kelp_platform::extend_view`，在视图销毁前调用 `forget_view`。截至本节写成时，kelp-app 还没有接上。
+- **生效条件**：kelp-app 要对每个窗口的视图调用 `kelp_platform::extend_view`，在视图销毁前调用 `forget_view`。kelp-app 在 `create_window` 和 `exiting` 里接上了（§3.6「接进 kelp-app」）。
 
 **测试**：`crates/kelp-platform/tests/macos_ime.rs`，用不显示的窗口，把合成调用直接交给视图。
 - 覆盖的场景：

@@ -2,10 +2,12 @@
 //!
 //! 内核放在 `FairMutex` 里，PTY 线程解析时加锁，主线程编码输入、取快照时短暂加锁。
 
+use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitStatus;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -54,8 +56,10 @@ pub struct Pane {
     login_wrapped: bool,
     size: GridSize,
     pub wakeup: WakeupGate,
-    /// 每个 pane 一份可复用的快照，渲染端吸收完自己清 damage。
-    pub snapshot: RenderSnapshot,
+    /// 每个 pane 一份可复用的快照，渲染端吸收完自己清 damage。和视图扩展共用
+    /// （[`Pane::shared_snapshot`]）：Services 和无障碍读最近一次画出来的内容，不另外取快照，
+    /// 不打乱内核按 `source` 做的增量。
+    snapshot: Rc<RefCell<RenderSnapshot>>,
     /// 上次取快照时内核的模式，和快照一起更新。鼠标移动这类高频、允许稍旧的判断用它，不用
     /// 每次都锁内核。
     pub modes: kelp_core::Modes,
@@ -137,7 +141,7 @@ impl Pane {
             login_wrapped,
             size,
             wakeup,
-            snapshot: RenderSnapshot::default(),
+            snapshot: Default::default(),
             modes: kelp_core::Modes::default(),
             view: kelp_render::PaneView::default(),
             exited: None,
@@ -281,7 +285,7 @@ impl Pane {
                 false
             }
             WheelTarget::Viewport => {
-                if !mouse::viewport_can_move(self.snapshot.viewport, lines) {
+                if !mouse::viewport_can_move(self.snapshot.borrow().viewport, lines) {
                     return false;
                 }
                 self.core
@@ -331,8 +335,8 @@ impl Pane {
         use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
         let rows = self.size.rows.max(1);
         let mut core = self.core.lock();
-        core.snapshot(&mut self.snapshot);
-        let offset = self.snapshot.viewport.display_offset;
+        core.snapshot(&mut self.snapshot.borrow_mut());
+        let offset = self.snapshot.borrow().viewport.display_offset;
         core.scroll_viewport(ViewportScroll::Top);
         core.select(SelectOp::Start {
             point: ViewPoint { row: 0, col: 0 },
@@ -354,7 +358,7 @@ impl Pane {
 
     /// 上次画出来的快照里有没有选区（Shift+点击扩展选区时用，不用为它锁内核）。
     pub fn has_selection(&self) -> bool {
-        self.snapshot.selection.is_some()
+        self.snapshot.borrow().selection.is_some()
     }
 
     pub fn paste(&self, text: &str) {
@@ -391,11 +395,21 @@ impl Pane {
     }
 
     /// 锁内把变化写进快照，放锁后由调用方交给渲染端。
-    pub fn refresh_snapshot(&mut self) -> &RenderSnapshot {
+    pub fn refresh_snapshot(&mut self) -> Ref<'_, RenderSnapshot> {
         let mut core = self.core.lock();
-        core.snapshot(&mut self.snapshot);
+        core.snapshot(&mut self.snapshot.borrow_mut());
         self.modes = core.modes();
-        &self.snapshot
+        self.snapshot.borrow()
+    }
+
+    /// 上次取的快照，不碰内核。
+    pub fn snapshot(&self) -> Ref<'_, RenderSnapshot> {
+        self.snapshot.borrow()
+    }
+
+    /// 和视图扩展共用的快照（见字段的说明）。
+    pub fn shared_snapshot(&self) -> Rc<RefCell<RenderSnapshot>> {
+        self.snapshot.clone()
     }
 
     /// `now` 时的 agent 状态，文字字段已经清理过。detail、name、session_id、出错原因、
@@ -561,7 +575,7 @@ impl Pane {
     /// 光标该不该闪：程序要求闪烁并且光标可见。输入法组字（preedit）期间常亮，不跟着
     /// 相位灭掉，免得组字时光标时有时无。
     pub fn cursor_blinks(&self) -> bool {
-        let cursor = self.snapshot.cursor;
+        let cursor = self.snapshot.borrow().cursor;
         cursor.blinking && cursor.visible && !self.composing
     }
 
@@ -596,7 +610,7 @@ impl Pane {
     ) {
         self.prepare_draw(blink_on);
         self.view.set_text_blink_on(text_on);
-        frame.pane(&mut self.view, &mut self.snapshot, rect);
+        frame.pane(&mut self.view, &mut self.snapshot.borrow_mut(), rect);
     }
 
     /// 先刷新快照，再按这一帧的快照决定光标亮灭：反过来的话程序刚打开或关掉闪烁的那一帧
@@ -902,12 +916,12 @@ mod tests {
             Modifiers, MouseEventKind, MouseTracking, ViewPoint, Viewport, ViewportScroll,
         };
 
-        let mut run = spawn("sleep 2");
+        let run = spawn("sleep 2");
         let at = ViewPoint { row: 3, col: 5 };
         let take = |run: &Running| std::mem::take(&mut *run.calls.lock().unwrap());
 
         // 有 scrollback、视口在底部：往上滚 3 行，要重画。
-        run.pane.snapshot.viewport = Viewport {
+        run.pane.snapshot.borrow_mut().viewport = Viewport {
             display_offset: 0,
             history: 50,
         };
@@ -1445,8 +1459,8 @@ mod tests {
         assert!(pane.key(&key(Key::Named(NamedKey::Enter), "\r")));
         wait_exit(&notes);
 
-        let snap = pane.refresh_snapshot();
-        let screen: Vec<String> = snap
+        let screen: Vec<String> = pane
+            .refresh_snapshot()
             .rows
             .iter()
             .map(|row| row.cells.iter().map(|c| c.ch).collect::<String>())
@@ -1488,7 +1502,7 @@ mod tests {
             }
         }
         assert!(presented, "{name}: renderer never presented");
-        assert!(pane.snapshot.damage.is_empty());
+        assert!(pane.snapshot().damage.is_empty());
         let (_, _, pixels) = renderer.read_offscreen().unwrap();
         let colors: std::collections::HashSet<_> =
             pixels.chunks(4).map(|p| [p[0], p[1], p[2]]).collect();
@@ -1702,6 +1716,7 @@ mod tests {
         let mut pane = Pane::spawn(make(&config), SIZE, options, gate, listener).unwrap();
         let snap = pane.refresh_snapshot();
         assert_eq!((snap.cols, snap.rows_count), (80, 24), "{name}");
+        drop(snap);
 
         pane.resize(GridSize {
             cols: 100,
@@ -2267,13 +2282,13 @@ mod tests {
     #[test]
     fn the_cursor_stays_lit_while_composing() {
         let mut run = spawn("sleep 1");
-        run.pane.snapshot.cursor.blinking = true;
-        run.pane.snapshot.cursor.visible = true;
+        run.pane.snapshot.borrow_mut().cursor.blinking = true;
+        run.pane.snapshot.borrow_mut().cursor.visible = true;
         assert!(run.pane.cursor_blinks());
         run.pane.composing = true;
         assert!(!run.pane.cursor_blinks(), "composing");
         run.pane.composing = false;
-        run.pane.snapshot.cursor.visible = false;
+        run.pane.snapshot.borrow_mut().cursor.visible = false;
         assert!(!run.pane.cursor_blinks(), "hidden");
     }
 
@@ -2443,6 +2458,82 @@ mod tests {
         pane.paste("z");
         wait_title(&pane, "done");
         assert_eq!(received("alt"), "7a");
+    }
+
+    /// 视图扩展读到的文字：可见文本是 pane 最近一次取的快照（不另外向内核取），选区来自内核。
+    #[test]
+    fn view_text_reads_the_drawn_snapshot_and_the_core_selection() {
+        let config = crate::app::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, _notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let script = "printf 'hello\\r\\n\\344\\270\\255 world\\033]2;ready\\007'; read x; printf '\\r\\nlater\\033]2;later\\007'; sleep 30";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let wait_title = |pane: &Pane, title: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while pane.core().lock().title() != title {
+                assert!(std::time::Instant::now() < deadline, "never saw {title:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let text = crate::view_text::ViewText::default();
+        text.show(Some(&pane));
+        wait_title(&pane, "ready");
+        // 还没取过快照：读到的是空的视口，不去问内核。
+        assert!(text.visible().trim().is_empty(), "{:?}", text.visible());
+        pane.refresh_snapshot();
+        assert!(
+            text.visible().starts_with("hello\n中 world\n"),
+            "{:?}",
+            text.visible()
+        );
+        assert_eq!(text.selection(), None);
+        // 只选中了空白：内核给空串，不报选区（Services 菜单不该亮）。
+        {
+            use kelp_core::{SelectOp, SelectionKind, ViewPoint};
+            let mut core = pane.core().lock();
+            core.select(SelectOp::Start {
+                point: ViewPoint { row: 5, col: 0 },
+                kind: SelectionKind::Char,
+            });
+            core.select(SelectOp::Update {
+                point: ViewPoint { row: 5, col: 3 },
+            });
+            assert_eq!(core.selection_text().as_deref(), Some(""));
+        }
+        assert_eq!(text.selection(), None);
+        // has_selection 只看内核有没有选区，不拼文本（view_text.rs 里说明了这点不一致）。
+        assert!(text.has_selection());
+        pane.select_all();
+        let selected = text.selection().unwrap();
+        assert!(
+            selected.contains("hello") && selected.contains("中 world"),
+            "{selected:?}"
+        );
+        // 后来的输出：取了快照才看得到。
+        pane.paste("go\r");
+        wait_title(&pane, "later");
+        assert!(!text.visible().contains("later"));
+        pane.refresh_snapshot();
+        assert!(text.visible().contains("later"), "{:?}", text.visible());
+        text.show(None);
+        assert_eq!(text.visible(), "");
+        assert_eq!(text.selection(), None);
+        assert!(!text.has_selection());
     }
 
     /// 新 tab 取目录：前台是 shell 时报告 Shell；前台在跑别的程序时读它的目录（这里是子

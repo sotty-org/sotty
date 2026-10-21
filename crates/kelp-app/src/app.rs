@@ -52,6 +52,7 @@ use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabdrag::{Release, TabDrag};
 use crate::tabs::{TabId, TabList};
 use crate::themes;
+use crate::view_text::ViewText;
 
 /// 按配置创建一个内核。联调期是 kelp-term 的 alacritty 后端，之后是 kelp-vt。
 pub type CoreFactory = Box<dyn Fn(&TermConfig) -> Box<dyn TerminalCore>>;
@@ -315,6 +316,8 @@ pub struct App {
     agent_wake_at: Option<Instant>,
     /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
     ipc: Option<kelp_ipc::ServerHandle>,
+    /// 窗口视图的 Services 和无障碍读的文字（活动 pane），见 view_text。
+    view_text: Rc<ViewText>,
     /// 放命令行工具软链接的目录（`KELP_BIN_DIR`）；找不到工具或建不了时为 None。
     #[cfg(unix)]
     bin_dir: Option<bin_dir::BinDir>,
@@ -402,6 +405,7 @@ impl App {
             clipboard: None,
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
+            view_text: Rc::default(),
             #[cfg(unix)]
             bin_dir: None,
             prober: None,
@@ -462,6 +466,21 @@ impl App {
                 warn!("{problem}");
                 // 多半是升级 winit 后它的视图自己实现了这个方法（kelp-shell.md §2.4）。开发时
                 // 要看得见，不能只留一条日志；发布版不打扰用户。
+                if cfg!(debug_assertions) {
+                    self.config_problems.push(problem);
+                }
+            }
+            // 视图换成 kelp-platform 的子类：Services、无障碍（§3.6）和输入法的修补（§3.7）都靠它。
+            // 要在开始收键盘事件之前。
+            if let Ok(handle) = window.window_handle()
+                && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+                // SAFETY: ns_view 来自活着的窗口，在主线程上调用；退出前在 exiting 里 forget_view。
+                && let Err(err) =
+                    unsafe { kelp_platform::extend_view(handle.ns_view, self.view_text.clone()) }
+            {
+                let problem =
+                    format!("Services, accessibility and input method fixes are off: {err}");
+                warn!("{problem}");
                 if cfg!(debug_assertions) {
                     self.config_problems.push(problem);
                 }
@@ -1647,25 +1666,10 @@ impl App {
     }
 
     fn handle_ime(&mut self, ime: Ime) {
-        if self.ime_suppressed {
-            // 见 cancel_composition：取消组字之后、Disabled 到来之前的 IME 事件属于被取消的组字。
-            // Enabled 表示新一次组字开始了（万一 Disabled 没来，也不能一直丢下去），照常处理。
-            match ime {
-                Ime::Disabled => {
-                    self.ime_suppressed = false;
-                    return;
-                }
-                Ime::Enabled => self.ime_suppressed = false,
-                _ => return,
-            }
-        }
-        match ime {
-            // 预编辑只在渲染端合成，盖在光标所在行上，不写进内核（kelp-render §5.8）。
-            Ime::Preedit(text, cursor) => {
-                let preedit = (!text.is_empty()).then_some(Preedit { text, cursor });
-                self.set_preedit(preedit);
-            }
-            Ime::Commit(text) => {
+        match ime_step(&mut self.ime_suppressed, ime) {
+            ImeStep::Ignore => {}
+            ImeStep::Preedit(preedit) => self.set_preedit(preedit),
+            ImeStep::Commit(text) => {
                 self.set_preedit(None);
                 if let Some(pane) = self.active_pane() {
                     pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
@@ -1674,8 +1678,6 @@ impl App {
                     self.redraw();
                 }
             }
-            Ime::Disabled => self.set_preedit(None),
-            Ime::Enabled => {}
         }
     }
 
@@ -1754,9 +1756,10 @@ impl App {
             );
         }
         self.text_blinking = text_blinking(pane.as_deref());
+        self.view_text.show(pane.as_deref());
         // 浮层滚动条：视口偏移和上一帧不同（同一个 tab）就是滚动过，显示一会儿。
         let scrollbar = pane.as_deref().and_then(|pane| {
-            let viewport = pane.snapshot.viewport;
+            let viewport = pane.snapshot().viewport;
             let seen = active.map(|tab| (tab, viewport.display_offset));
             if let (Some((tab, before)), Some((now_tab, offset))) = (self.scroll_seen, seen)
                 && tab == now_tab
@@ -1771,7 +1774,7 @@ impl App {
                     crate::scrollbar::geometry(
                         grid_rect,
                         viewport,
-                        pane.snapshot.rows_count,
+                        pane.snapshot().rows_count,
                         self.scrollbar.thick(),
                     )
                 })
@@ -2339,8 +2342,8 @@ impl App {
         Some((
             w.chrome.grid,
             Self::logical(w, pos),
-            pane.snapshot.viewport,
-            pane.snapshot.rows_count,
+            pane.snapshot().viewport,
+            pane.snapshot().rows_count,
         ))
     }
 
@@ -2386,8 +2389,10 @@ impl App {
                 return true;
             };
             // 快照只在画的时候刷新；两帧之间可能来好几次移动，按最新的视口算差值。
-            let snap = pane.refresh_snapshot();
-            let (viewport, rows) = (snap.viewport, snap.rows_count);
+            let (viewport, rows) = {
+                let snap = pane.refresh_snapshot();
+                (snap.viewport, snap.rows_count)
+            };
             let lines = crate::scrollbar::drag_lines(area, viewport, rows, grab, y);
             if lines != 0 {
                 pane.core()
@@ -2488,7 +2493,7 @@ impl App {
         let Some(pane) = self.active_pane() else {
             return;
         };
-        if !crate::mouse::viewport_can_move(pane.snapshot.viewport, lines) {
+        if !crate::mouse::viewport_can_move(pane.snapshot().viewport, lines) {
             return;
         }
         pane.core()
@@ -2960,6 +2965,14 @@ impl ApplicationHandler<UserEvent> for App {
     /// 系统退出时 AppKit 直接结束进程，App 不会被 drop，所以要清理的东西在这里放掉：
     /// IPC 的 socket 文件、命令行工具的目录，以及 pane（挂断子进程）。正常退出时也会先经过这里。
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &self.window
+            && let Ok(handle) = w.window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            kelp_platform::forget_view(handle.ns_view);
+        }
+        self.view_text.show(None);
         self.ipc = None;
         #[cfg(unix)]
         {
@@ -3652,6 +3665,44 @@ fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuAction> {
             return None;
         }
     })
+}
+
+/// 一个 IME 事件要做的事（[`ime_step`]）。
+#[derive(Clone, Debug, PartialEq)]
+enum ImeStep {
+    Ignore,
+    /// 换掉预编辑；None 是清掉。
+    Preedit(Option<Preedit>),
+    /// 清掉预编辑，提交这段文字。
+    Commit(String),
+}
+
+/// `handle_ime` 的规则。`suppressed` 见 cancel_composition：取消组字之后、Disabled 到来之前的
+/// IME 事件属于被取消的组字，丢掉；Enabled 表示新一次组字开始了（万一 Disabled 没来，也不能
+/// 一直丢下去），照常处理。
+///
+/// 预编辑只在渲染端合成，盖在光标所在行上，不写进内核（kelp-render §5.8）。kelp-platform 修补
+/// winit 之后（kelp-app.md §3.7），不经组字的提交也会先来一个 Preedit：
+/// `Preedit("。")`、`Preedit("")`、`Commit("。")`、`Preedit("")`，只提交一次。
+fn ime_step(suppressed: &mut bool, ime: Ime) -> ImeStep {
+    if *suppressed {
+        match ime {
+            Ime::Disabled => {
+                *suppressed = false;
+                return ImeStep::Ignore;
+            }
+            Ime::Enabled => *suppressed = false,
+            _ => return ImeStep::Ignore,
+        }
+    }
+    match ime {
+        Ime::Preedit(text, cursor) => {
+            ImeStep::Preedit((!text.is_empty()).then_some(Preedit { text, cursor }))
+        }
+        Ime::Commit(text) => ImeStep::Commit(text),
+        Ime::Disabled => ImeStep::Preedit(None),
+        Ime::Enabled => ImeStep::Ignore,
+    }
 }
 
 /// 按键查过命令表以后怎么走（[`key_command`]）。
@@ -4967,6 +5018,56 @@ mod tests {
         ] {
             assert_eq!(tab_menu_action(grid_only, b), None, "{grid_only:?}");
         }
+    }
+
+    /// 输入法修补之后不经组字的提交（kelp-e2 实测的序列）：预编辑出现又清掉，文字只提交一次，
+    /// 最后没有残留的预编辑。前面多一个 Enabled（之前是 Disabled）也一样，并且结束取消状态。
+    #[test]
+    fn a_commit_without_composing_is_committed_once() {
+        let sequence = |events: Vec<Ime>, suppressed: bool| {
+            let mut suppressed = suppressed;
+            let steps: Vec<_> = events
+                .into_iter()
+                .map(|e| ime_step(&mut suppressed, e))
+                .collect();
+            (steps, suppressed)
+        };
+        let fix = || {
+            vec![
+                Ime::Preedit("。".into(), Some((3, 3))),
+                Ime::Preedit(String::new(), None),
+                Ime::Commit("。".into()),
+                Ime::Preedit(String::new(), None),
+            ]
+        };
+        let expected = vec![
+            ImeStep::Preedit(Some(Preedit {
+                text: "。".into(),
+                cursor: Some((3, 3)),
+            })),
+            ImeStep::Preedit(None),
+            ImeStep::Commit("。".into()),
+            ImeStep::Preedit(None),
+        ];
+        assert_eq!(sequence(fix(), false), (expected.clone(), false));
+        let mut enabled = vec![Ime::Enabled];
+        enabled.extend(fix());
+        let mut with_enabled = vec![ImeStep::Ignore];
+        with_enabled.extend(expected);
+        assert_eq!(
+            sequence(enabled.clone(), false),
+            (with_enabled.clone(), false)
+        );
+        // 取消组字之后：Enabled 结束取消状态，后面照常。
+        assert_eq!(sequence(enabled, true), (with_enabled, false));
+        // 没有 Enabled 时，取消状态下这一串都丢掉，直到 Disabled。
+        let mut cancelled = fix();
+        cancelled.push(Ime::Disabled);
+        cancelled.push(Ime::Commit("x".into()));
+        let (steps, suppressed) = sequence(cancelled, true);
+        assert_eq!(steps[..5], [const { ImeStep::Ignore }; 5]);
+        assert_eq!(steps[5], ImeStep::Commit("x".into()));
+        assert!(!suppressed);
     }
 
     /// 按键路径：Clear to start 当场清屏；只有其他平台、alt screen 上没清（Ignored）时把键

@@ -27,7 +27,9 @@ mod macos {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool, NSObject};
     use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView};
+    use objc2_app_kit::{
+        NSEvent, NSEventModifierFlags, NSEventType, NSPasteboardTypeString, NSView,
+    };
     use objc2_foundation::{
         NSAttributedString, NSNotFound, NSObjectNSDelayedPerforming, NSPoint, NSRange, NSString,
         NSUInteger,
@@ -61,6 +63,10 @@ mod macos {
         }
         fn selection_text(&self) -> Option<String> {
             None
+        }
+        // 和 selection_text 故意不一致：用来确认 Services 只问 has_selection。
+        fn has_selection(&self) -> bool {
+            true
         }
     }
 
@@ -212,6 +218,19 @@ mod macos {
             &["key å"],
         );
         step("key after option", &a, &["key a"]);
+
+        // Services 判断视图能不能当发送方时只问 has_selection（AppKit 可能频繁调它），不去拼
+        // 选区文本。Content 的 has_selection 是 true、selection_text 是 None：按
+        // selection_text 判断的话会交给父类，返回的就不是这个视图。
+        // SAFETY: NSResponder 的 validRequestorForSendType:returnType:。
+        let requestor: *mut AnyObject = unsafe {
+            msg_send![&*view, validRequestorForSendType: NSPasteboardTypeString, returnType: None::<&NSString>]
+        };
+        assert_eq!(
+            requestor.cast_const(),
+            Retained::as_ptr(&view).cast::<AnyObject>(),
+            "services should ask has_selection"
+        );
 
         println!("macos_ime: ok");
     }

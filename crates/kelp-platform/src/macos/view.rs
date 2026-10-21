@@ -29,6 +29,11 @@ pub trait ViewContent {
     fn visible_text(&self) -> String;
     /// 当前选区的文本。Services 发送选区和无障碍的 selected text 用它。
     fn selection_text(&self) -> Option<String>;
+    /// 有没有选区。AppKit 判断 Services 能不能用时会调它（`validRequestorForSendType:`），
+    /// 可能很频繁，实现方应该给一个不用拼出选区文本的便宜答案。默认按 `selection_text` 判断。
+    fn has_selection(&self) -> bool {
+        self.selection_text().is_some()
+    }
 }
 
 thread_local! {
@@ -150,7 +155,7 @@ extern "C-unwind" fn valid_requestor(
     return_type: Option<&NSString>,
 ) -> *mut AnyObject {
     let wants_text = send_type.is_some_and(|t| t == unsafe { NSPasteboardTypeString });
-    let has_selection = with_content(this, |c| c.selection_text().is_some()).unwrap_or(false);
+    let has_selection = with_content(this, |c| c.has_selection()).unwrap_or(false);
     if wants_text && return_type.is_none() && has_selection {
         return this as *const AnyObject as *mut AnyObject;
     }
