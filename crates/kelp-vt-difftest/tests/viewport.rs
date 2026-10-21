@@ -1,0 +1,329 @@
+//! 视口和选区跟着内容走：kelp-vt 对照 libghostty。回看历史时 resize，视口顶行要停在同一段内容上
+//! （R-29）；选区的两端和 libghostty 的跟踪点（选区用的是同一套机制）一样换算。每一步之后都比视口
+//! 顶行、视口里的行、活动区、scrollback 和选区两端。
+
+#![cfg(feature = "ghostty")]
+
+use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
+use kelp_vt_difftest::ghostty::{Ghostty, Pin, Scrollback};
+use kelp_vt_difftest::kelp::Kelp;
+use kelp_vt_difftest::{Compare, Reference, diff_view};
+
+const COLS: u16 = 20;
+const ROWS: u16 = 6;
+
+enum Step {
+    Feed(String),
+    Resize(u16, u16),
+    Scroll(ViewportScroll),
+    /// 在视口的两个位置 (行, 列) 之间建选区，libghostty 那边在同样的位置放两个跟踪点。
+    Select((u16, u16), (u16, u16), SelectionKind),
+}
+
+use Step::*;
+
+fn feed(s: impl Into<String>) -> Step {
+    Feed(s.into())
+}
+
+fn up(n: i32) -> Step {
+    Scroll(ViewportScroll::Lines(n))
+}
+
+/// 40 行长短不一的内容：有的跨两三行，每 7 行一个空行。
+fn content() -> String {
+    (0..40)
+        .map(|i| match i % 7 {
+            3 => "\r\n".to_string(),
+            _ => format!("{i:02} {}\r\n", "abcdefghij".repeat(i % 4)),
+        })
+        .collect()
+}
+
+/// 每条命令前有 OSC 133 提示符，跳转提示符用。
+fn prompts() -> String {
+    (0..12)
+        .map(|i| format!("\x1b]133;A\x07$ cmd{i}\r\n{}\r\nout\r\n", "x".repeat(i * 3)))
+        .collect()
+}
+
+/// 跑一组用例，返回和 libghostty 不一致的地方。
+fn run(name: &str, steps: &[Step]) -> Vec<String> {
+    let mut k = Kelp::new(COLS, ROWS, 1 << 20);
+    let mut g = Ghostty::new(COLS, ROWS, Scrollback::Lines(10_000));
+    let mut pins: Option<(Pin, Pin)> = None;
+    let mut out = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        match step {
+            Feed(s) => {
+                k.feed(s.as_bytes());
+                g.feed(s.as_bytes());
+            }
+            &Resize(c, r) => {
+                k.resize(c, r);
+                g.resize(c, r);
+            }
+            &Scroll(s) => {
+                k.scroll_viewport(s);
+                g.scroll_viewport(s);
+            }
+            &Select(a, b, kind) => {
+                let top = g.viewport_top();
+                let point = |(row, col)| ViewPoint { row, col };
+                k.select(SelectOp::Start {
+                    point: point(a),
+                    kind,
+                });
+                k.select(SelectOp::Update { point: point(b) });
+                pins = Some((
+                    g.track(top + a.0 as usize, a.1),
+                    g.track(top + b.0 as usize, b.1),
+                ));
+            }
+        }
+        for d in diff_view(&mut k, &mut g, Compare::default()).iter().take(3) {
+            out.push(format!("[{name}] 第 {i} 步：{d}"));
+        }
+        if let Some((a, b)) = &pins {
+            let (ks, gs) = (k.selection_ends(), a.point().zip(b.point()));
+            if ks != gs {
+                out.push(format!(
+                    "[{name}] 第 {i} 步：选区两端 kelp {ks:?}，libghostty {gs:?}"
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn check(cases: &[(&str, Vec<Step>)]) {
+    let failures: Vec<String> = cases
+        .iter()
+        .flat_map(|(name, steps)| run(name, steps))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "和 libghostty 不一致：\n{}",
+        failures.join("\n")
+    );
+}
+
+/// 回看时 resize 之前和之后都没滚动：这些现在就要一致。
+#[test]
+fn viewport_without_resize_matches_libghostty() {
+    check(&[
+        (
+            "up_and_back",
+            vec![feed(content()), up(10), up(-4), up(-20)],
+        ),
+        (
+            "top_then_down",
+            vec![feed(content()), Scroll(ViewportScroll::Top), up(-3)],
+        ),
+        (
+            "pages",
+            vec![
+                feed(content()),
+                Scroll(ViewportScroll::Pages(2)),
+                Scroll(ViewportScroll::Pages(-1)),
+            ],
+        ),
+        // 回看时有新输出：视口停在原来的内容上；在顶时还在顶。
+        (
+            "output_while_up",
+            vec![feed(content()), up(5), feed(content())],
+        ),
+        (
+            "output_at_top",
+            vec![
+                feed(content()),
+                Scroll(ViewportScroll::Top),
+                feed(content()),
+            ],
+        ),
+        (
+            "prompt_jumps",
+            vec![
+                feed(prompts()),
+                Scroll(ViewportScroll::PrevPrompt),
+                Scroll(ViewportScroll::PrevPrompt),
+                Scroll(ViewportScroll::NextPrompt),
+            ],
+        ),
+    ]);
+}
+
+/// R-29：回看时变窄、变宽、改行数，视口顶行跟着内容走；落进活动区就回到底部；在顶时还在顶。
+#[test]
+#[ignore = "kelp resize 后视口一律回到底部，第 6 步第 2 个提交改"]
+fn viewport_follows_content_through_resize() {
+    check(&[
+        ("narrow", vec![feed(content()), up(10), Resize(13, 6)]),
+        ("widen", vec![feed(content()), up(10), Resize(37, 6)]),
+        (
+            "narrow_widen",
+            vec![feed(content()), up(15), Resize(9, 6), Resize(31, 6)],
+        ),
+        (
+            "rows_only",
+            vec![feed(content()), up(10), Resize(20, 10), Resize(20, 3)],
+        ),
+        // 视口顶行变宽后落进活动区：回到底部。
+        ("into_active", vec![feed(content()), up(2), Resize(60, 6)]),
+        (
+            "at_top",
+            vec![
+                feed(content()),
+                Scroll(ViewportScroll::Top),
+                Resize(13, 6),
+                Resize(40, 8),
+            ],
+        ),
+        // resize 之后的滚动和新输出接着 pin 走。
+        (
+            "then_scroll_and_output",
+            vec![
+                feed(content()),
+                up(10),
+                Resize(13, 6),
+                up(-3),
+                feed(content()),
+            ],
+        ),
+        (
+            "prompt_jump_then_resize",
+            vec![
+                feed(prompts()),
+                Scroll(ViewportScroll::PrevPrompt),
+                Scroll(ViewportScroll::PrevPrompt),
+                Resize(11, 5),
+            ],
+        ),
+    ]);
+}
+
+/// 滚动过再回到底部：libghostty 的视口 pin 留在原处，reflow 时那一行照"有跟踪点"处理（§1.2 的推断）。
+/// 只有空的续行看得出来：没有跟踪点时它并进上一行，有跟踪点时写一个空格，上一行正好写满新的一行
+/// 时就多出一行。
+#[test]
+#[ignore = "kelp 只模仿了从没滚动过时的 pin（第一行第 0 列），第 6 步第 2 个提交改"]
+fn pin_left_behind_after_returning_to_bottom() {
+    // 第 0 行 20 个 a 折到第 1 行，第 1 行擦成空的续行。
+    let erased = format!("{}\x1b[2K\r\n{}", "a".repeat(25), content());
+    check(&[
+        (
+            "empty_continuation_pinned",
+            vec![
+                feed(erased.clone()),
+                Scroll(ViewportScroll::Top),
+                up(-1),
+                Scroll(ViewportScroll::Bottom),
+                Resize(10, 6),
+            ],
+        ),
+        (
+            "empty_continuation_pinned_while_up",
+            vec![
+                feed(erased),
+                Scroll(ViewportScroll::Top),
+                up(-1),
+                Resize(10, 6),
+            ],
+        ),
+        (
+            "empty_row_pinned",
+            // 第 3 行是空行：滚到它在视口顶上，再回到底部，变宽再变窄。
+            vec![
+                feed(content()),
+                up(40),
+                up(-7),
+                Scroll(ViewportScroll::Bottom),
+                Resize(37, 6),
+                Resize(9, 6),
+            ],
+        ),
+        (
+            "top_then_bottom",
+            vec![
+                feed(content()),
+                up(20),
+                Scroll(ViewportScroll::Top),
+                Scroll(ViewportScroll::Bottom),
+                Resize(9, 6),
+            ],
+        ),
+    ]);
+}
+
+/// 选区两端跟着内容走：在内容里、在行尾以后的空白区、跨软换行。
+#[test]
+#[ignore = "kelp resize 时清掉选区，第 6 步第 3 个提交改"]
+fn selection_follows_content_through_resize() {
+    use SelectionKind::{Block, Char, Line};
+    check(&[
+        (
+            "in_text",
+            vec![
+                feed(content()),
+                Select((1, 2), (3, 5), Char),
+                Resize(13, 6),
+                Resize(37, 6),
+            ],
+        ),
+        (
+            "in_blank",
+            vec![
+                feed(content()),
+                Select((0, 18), (4, 19), Char),
+                Resize(9, 6),
+                Resize(30, 6),
+            ],
+        ),
+        (
+            "across_wrap",
+            vec![
+                feed(content()),
+                up(6),
+                Select((0, 0), (5, 19), Line),
+                Resize(11, 6),
+            ],
+        ),
+        (
+            "scrolled_out",
+            vec![
+                feed(content()),
+                Select((0, 1), (2, 3), Char),
+                feed(content()),
+                Resize(13, 6),
+            ],
+        ),
+        (
+            "block_rows_only",
+            vec![
+                feed(content()),
+                Select((1, 2), (4, 6), Block),
+                Resize(20, 9),
+                Resize(20, 4),
+            ],
+        ),
+    ]);
+}
+
+/// Block 选区在列数变了时清掉（差异清单 block-selection-cleared-on-cols）：libghostty 保留两个 pin，
+/// reflow 后的矩形会选到乱的区域。
+#[test]
+#[ignore = "第 6 步第 3 个提交实现"]
+fn block_selection_cleared_when_cols_change() {
+    let mut k = Kelp::new(COLS, ROWS, 1 << 20);
+    k.feed(content().as_bytes());
+    let point = |row, col| ViewPoint { row, col };
+    k.select(SelectOp::Start {
+        point: point(1, 2),
+        kind: SelectionKind::Block,
+    });
+    k.select(SelectOp::Update { point: point(4, 6) });
+    k.resize(COLS, ROWS + 2);
+    assert!(k.selection_ends().is_some(), "只改行数时保留");
+    k.resize(COLS - 5, ROWS + 2);
+    assert_eq!(k.selection_ends(), None, "改列数时清掉");
+}

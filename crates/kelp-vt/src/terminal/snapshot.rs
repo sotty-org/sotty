@@ -131,12 +131,16 @@ impl Terminal {
 
     /// 不看 damage、不改任何状态，整份写一份快照。给测试和诊断用：增量快照必须和它一致。
     pub fn snapshot_full(&self, snap: &mut RenderSnapshot) {
+        self.snapshot_from(self.viewport_top(), snap);
+    }
+
+    /// 同 [`Terminal::snapshot_full`]，但行从整个屏幕（scrollback 加活动区）的第 `start` 行起，不管
+    /// 视口在哪。差分测试读 scrollback 用，读的时候不用滚动视口。
+    #[doc(hidden)]
+    pub fn snapshot_from(&self, start: usize, snap: &mut RenderSnapshot) {
         let (cols, rows) = (self.st.cols, self.st.rows);
         snap.reset(cols, rows);
         let screen = self.st.screen();
-        let history = screen.pages.history();
-        let offset = self.st.viewport_offset.min(history);
-        let start = history - offset;
         for (y, (page, row)) in screen
             .pages
             .rows_from(start)

@@ -10,9 +10,10 @@
 
 #![cfg(feature = "ghostty")]
 
-use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
+use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
+use kelp_vt_difftest::ghostty::{Ghostty, Pin, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
-use kelp_vt_difftest::{Compare, Reference, diff, diff_lines_of};
+use kelp_vt_difftest::{Compare, Reference, diff, diff_view};
 
 const PIECES: &[&str] = &[
     "a",
@@ -104,13 +105,21 @@ fn autowrap(on: bool, input: &str) -> bool {
 }
 
 /// 两边对不上的第一处，没有就是 None。`none`：没有 scrollback，这时 libghostty 的 history 里可能留着
-/// 用户看不到的行（差异清单 no-scrollback-ed2-prompt-rows），只要求 kelp 的是空的。
+/// 用户看不到的行（差异清单 no-scrollback-ed2-prompt-rows），只要求 kelp 的是空的，视口在底部。
 fn compare(k: &mut Kelp, g: &mut Ghostty, none: bool) -> Option<String> {
-    let opts = Compare {
-        history: !none,
-        ..Compare::default()
-    };
-    if let Some(d) = diff(k, g, opts).first() {
+    if none {
+        let opts = Compare {
+            history: false,
+            ..Compare::default()
+        };
+        if let Some(d) = diff(k, g, opts).first() {
+            return Some(d.to_string());
+        }
+        // libghostty 的滚动条 offset 和 history 行数不总是对得上（看不见的行），只看视口是不是活动区。
+        if k.viewport_top() != 0 || g.viewport_lines() != g.dump().lines {
+            return Some("没有 scrollback，视口不在底部".into());
+        }
+    } else if let Some(d) = diff_view(k, g, Compare::default()).first() {
         return Some(d.to_string());
     }
     let rows = g.dump().rows;
@@ -127,26 +136,58 @@ fn compare(k: &mut Kelp, g: &mut Ghostty, none: bool) -> Option<String> {
         }
     }
     let kh = k.history_lines();
-    if none {
-        return (!kh.is_empty()).then(|| format!("没有 scrollback，kelp 却有 {} 行", kh.len()));
-    }
-    let gh = g.history_lines();
-    if kh.len() != gh.len() {
-        return Some(format!(
-            "scrollback 行数：kelp {}，libghostty {}",
-            kh.len(),
-            gh.len()
-        ));
-    }
-    if let Some(d) = diff_lines_of(k, &kh, g, &gh, opts).first() {
-        return Some(format!("scrollback {d}"));
+    if none && !kh.is_empty() {
+        return Some(format!("没有 scrollback，kelp 却有 {} 行", kh.len()));
     }
     None
 }
 
+/// 随机滚动视口（有 scrollback 时），不滚动时是 None。
+fn scroll(rng: &mut Rng, rows: u16) -> Option<ViewportScroll> {
+    let n = 1 + rng.below(2 * rows as usize + 3) as i32;
+    Some(match rng.below(9) {
+        0 | 1 => ViewportScroll::Lines(n),
+        2 => ViewportScroll::Lines(-n),
+        3 => ViewportScroll::Pages(1 + rng.below(2) as i32),
+        4 => ViewportScroll::Top,
+        5 => ViewportScroll::Bottom,
+        6 => ViewportScroll::PrevPrompt,
+        7 => ViewportScroll::NextPrompt,
+        _ => return None,
+    })
+}
+
+/// resize 之前随机加进来的操作。
+#[derive(Clone, Copy, PartialEq)]
+enum Extra {
+    None,
+    /// 滚动视口。
+    Scroll,
+    /// 滚动视口，并在视口里随机放一个选区，resize 之后比较两端。
+    ScrollAndSelect,
+}
+
 #[test]
 fn random_reflow_matches_libghostty() {
-    let mut rng = Rng(0x7e5f);
+    random(0x7e5f, Extra::None);
+}
+
+/// 回看时 resize：视口顶行跟着内容走（R-29），滚动过的视口 pin 留在原处。
+#[test]
+#[ignore = "kelp resize 后视口一律回到底部，第 6 步第 2 个提交改"]
+fn random_reflow_scrolled_matches_libghostty() {
+    random(0x51ce, Extra::Scroll);
+}
+
+/// 选区两端跟着内容走。Block 选区在列数变了时清掉（差异清单 block-selection-cleared-on-cols）。
+#[test]
+#[ignore = "kelp resize 时清掉选区，第 6 步第 3 个提交改"]
+fn random_reflow_selection_matches_libghostty() {
+    random(0x5e1e, Extra::ScrollAndSelect);
+}
+
+fn random(seed: u64, extra: Extra) {
+    let mut rng = Rng(seed);
     let mut failures = Vec::new();
     // 最后 1000 例主屏没有 scrollback（上限 0）：排在后面，前 3000 例的随机序列不变。
     for i in 0..4000 {
@@ -202,12 +243,64 @@ fn random_reflow_matches_libghostty() {
             {
                 break;
             }
+            if extra != Extra::None
+                && let Some(s) = scroll(&mut rng, r)
+            {
+                k.scroll_viewport(s);
+                g.scroll_viewport(s);
+                log.push_str(&format!(" 滚动 {s:?}"));
+                bad = compare(&mut k, &mut g, none);
+                if bad.is_some() {
+                    break;
+                }
+            }
+            // 没有 scrollback 时 libghostty 的 history 里可能留着看不见的行，屏幕行号对不上，不放选区。
+            let mut sel: Option<(Pin, Pin, SelectionKind)> = None;
+            if extra == Extra::ScrollAndSelect && !none && rng.below(2) == 0 {
+                let (rows, top) = (g.dump().rows, g.viewport_top());
+                let mut point = || {
+                    (
+                        rng.below(rows as usize) as u16,
+                        rng.below(width as usize) as u16,
+                    )
+                };
+                let (a, b) = (point(), point());
+                let kind = [
+                    SelectionKind::Char,
+                    SelectionKind::Line,
+                    SelectionKind::Block,
+                ][rng.below(3)];
+                let at = |(row, col)| ViewPoint { row, col };
+                k.select(SelectOp::Start { point: at(a), kind });
+                k.select(SelectOp::Update { point: at(b) });
+                sel = Some((
+                    g.track(top + a.0 as usize, a.1),
+                    g.track(top + b.0 as usize, b.1),
+                    kind,
+                ));
+                log.push_str(&format!(" 选区 {kind:?} {a:?}–{b:?}"));
+            }
             since.clear();
+            let cols_changed = c != width;
             (width, widest) = (c, widest.max(c));
             k.resize(c, r);
             g.resize(c, r);
             log.push_str(&format!(" → {c}x{r}"));
             bad = compare(&mut k, &mut g, none);
+            if bad.is_none()
+                && let Some((a, b, kind)) = sel
+            {
+                let ks = k.selection_ends();
+                let gs = if kind == SelectionKind::Block && cols_changed {
+                    None
+                } else {
+                    a.point().zip(b.point())
+                };
+                if ks != gs {
+                    bad = Some(format!("选区两端：kelp {ks:?}，libghostty {gs:?}"));
+                }
+                k.select(SelectOp::Clear);
+            }
             if bad.is_none() {
                 let more = input(&mut rng);
                 k.feed(more.as_bytes());

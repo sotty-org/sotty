@@ -91,6 +91,20 @@ impl State {
         }
     }
 
+    /// 见 [`Terminal::selection_ends`]。
+    pub(super) fn selection_ends(&self) -> Option<((usize, u16), (usize, u16))> {
+        let sel = self.selection?;
+        if sel.alt != self.alt_active {
+            return None;
+        }
+        let first = self.screen().pages.first_stable();
+        let at = |p: Point| match p.0.checked_sub(first) {
+            Some(row) => (row as usize, p.1),
+            None => (0, 0),
+        };
+        Some((at(sel.anchor), at(sel.head)))
+    }
+
     /// 选区的两端（已排序、已按选词 / 选行扩展），选区作废时返回 None。
     fn selection_bounds(&self) -> Option<(Point, Point, bool)> {
         let sel = self.selection?;

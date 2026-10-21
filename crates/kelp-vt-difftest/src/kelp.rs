@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use kelp_core::{
-    CellFlags, ColorKind, GridSize, Identity, Palette, RenderSnapshot, RowFlags, TermConfig,
-    TerminalCore, UnderlineStyle, ViewportScroll,
+    CellFlags, ColorKind, GridSize, Identity, Palette, RenderSnapshot, RowFlags, SelectOp,
+    TermConfig, TerminalCore, UnderlineStyle, ViewportScroll,
 };
 use kelp_vt::Terminal;
 
@@ -57,23 +57,43 @@ impl Kelp {
         }
     }
 
-    /// scrollback 的每一行（从最老的一行起），格式同 `dump` 的 `lines`：把视口滚上去取整份快照，
-    /// 取完滚回底部。reflow 的差分测试用。
+    /// scrollback 的每一行（从最老的一行起），格式同 `dump` 的 `lines`。按屏幕行号整份取快照，不滚动
+    /// 视口。
     pub fn history_lines(&mut self) -> Vec<Line> {
         let history = self.term.history();
         let mut out = Vec::with_capacity(history);
+        let mut snap = RenderSnapshot::default();
         while out.len() < history {
-            let offset = history - out.len();
-            self.term.scroll_viewport(ViewportScroll::Bottom);
-            self.term
-                .scroll_viewport(ViewportScroll::Lines(offset as i32));
-            let mut snap = RenderSnapshot::default();
-            self.term.snapshot_full(&mut snap);
-            let n = offset.min(snap.rows.len());
+            self.term.snapshot_from(out.len(), &mut snap);
+            let n = (history - out.len()).min(snap.rows.len());
             out.extend(snap.rows[..n].iter().map(line));
         }
-        self.term.scroll_viewport(ViewportScroll::Bottom);
         out
+    }
+
+    /// 活动区的每一行，不管视口在哪（`dump` 的 `lines` 是视口）。
+    pub fn active_lines(&self) -> Vec<Line> {
+        let mut snap = RenderSnapshot::default();
+        self.term.snapshot_from(self.term.history(), &mut snap);
+        snap.rows.iter().map(line).collect()
+    }
+
+    pub fn scroll_viewport(&mut self, scroll: ViewportScroll) {
+        self.term.scroll_viewport(scroll);
+    }
+
+    /// 视口顶行在整个屏幕里的行号（libghostty 滚动条的 offset）。
+    pub fn viewport_top(&self) -> usize {
+        self.term.viewport_top()
+    }
+
+    pub fn select(&mut self, op: SelectOp) {
+        self.term.select(op);
+    }
+
+    /// 选区的两端 (anchor, head)，行号是整个屏幕里的行号。
+    pub fn selection_ends(&self) -> Option<((usize, u16), (usize, u16))> {
+        self.term.selection_ends()
     }
 
     /// 活动区第 `y` 行是不是续行（从上一行软换行接下来）。

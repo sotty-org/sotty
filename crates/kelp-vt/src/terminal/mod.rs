@@ -236,6 +236,20 @@ impl Terminal {
         flags.contains(crate::storage::RowFlags::WRAP_CONT)
     }
 
+    /// 视口顶行在整个屏幕（scrollback 加活动区）里的行号，和 libghostty 滚动条的 offset 一样。
+    #[doc(hidden)]
+    pub fn viewport_top(&self) -> usize {
+        let history = self.history();
+        history - self.st.viewport_offset.min(history)
+    }
+
+    /// 选区的两端（anchor, head），不排序、不扩展，行号是整个屏幕里的行号。端点所在的行被修剪掉时
+    /// 夹到 (0, 0)，选区作废时返回 None。差分测试用。
+    #[doc(hidden)]
+    pub fn selection_ends(&self) -> Option<((usize, u16), (usize, u16))> {
+        self.st.selection_ends()
+    }
+
     /// scrollback 行数（当前屏幕）。
     pub fn history(&self) -> usize {
         if self.st.alt_active {
