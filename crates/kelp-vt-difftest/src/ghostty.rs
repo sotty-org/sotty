@@ -393,6 +393,12 @@ impl Ghostty {
         v
     }
 
+    /// scrollback 行数，不像 `dump` 那样把内容读出来。基准用。
+    pub fn history(&self) -> usize {
+        // SAFETY: SCROLLBACK_ROWS 的输出类型是 usize。
+        unsafe { self.get::<usize>(GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS) }
+    }
+
     /// 光标在不在提示符上（`cursorIsAtPrompt`：alt screen 上总是否；光标行有提示符标记，或者
     /// 光标的语义区是提示符或输入，就算在）。⌘K 据此决定要不要让 shell 重画提示符。
     pub fn cursor_at_prompt(&self) -> bool {
