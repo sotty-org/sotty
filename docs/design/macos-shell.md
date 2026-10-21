@@ -697,6 +697,14 @@ scripts/macos-dev.sh [debug|release] [--run]
 - 要用户手动验证的（开窗口，自动测试不做）：
   - shell_integration 搬家：登录 shell 是 zsh，`cargo run -p kelp-app` 开一个 tab，跑 `print -r -- ${KELP_SHELL_INTEGRATION-unset} ${ZDOTDIR-unset}`：前一个不是 `unset`，后一个和 Terminal.app 里一样；`cd /tmp` 后按 ⌘T，新 tab 的 `pwd` 是 `/tmp`。
   - 再用 `scripts/package-macos.sh` 打的包重复上一步（要验的是去掉符号表之后的包，脚本现在就会 strip），然后走一遍 `docs/design/kelp-shell.md` §7 第 20 条。
+  - 第 5 步（回主线程改走 `MainQueue`）：`cargo run -p kelp-app`，依次走一遍下面各项，每项对应一类改走队列的消息：
+    - 打字、看输出（PTY 唤醒、内核事件），`exit` 后按一个键关掉 tab（子进程退出）；
+    - ⌘T、⌘W 和菜单里的命令（菜单命令），tab 上的右键菜单（右键菜单命令）；
+    - Rename tab 的 sheet（改名结果），粘贴多行文字时的确认 sheet（粘贴确认）；
+    - 改配置文件（比如字号）后自动生效（配置监视、字体提示）；
+    - Settings 里点 Open settings file（Settings 事件）；
+    - 跑 `claude` 之类的 agent，tab 上的状态图标会变（IPC、进程探测）；
+    - 有任务在跑时从 Dock 退出，先弹确认（terminate 请求）。
 - 一并处理：取工作目录（`working_dir_of` 里的 `is_dir`）不在主线程碰文件系统，挪到后台线程或者只用缓存、后台刷新；第 7 步补 Session 层的测试"有输出 → 后备标题 → 窗口标题"（`title_activity`）。
 - kelp-platform 依赖 kelp-appcore（第 3 步）：菜单 spec 类型（`kelp_appcore::spec`）挪进 appcore 以后，kelp-platform 经这条依赖拿到，并照旧从自己的根导出。代价是单独编 kelp-platform 时要带上 appcore 的整棵依赖树（wgpu 等）。第 6 阶段 kelp-platform 的 AppKit 部分删掉时，这条依赖一起去掉。`tests/deps.rs` 把 kelp-platform 列为禁用包，appcore 不能反过来依赖它。
 - 日志 target：搬走的模块打日志时 target 从 `kelp_app::…` 变成 `kelp_appcore::…`（例如 `kelp_app::reload` 变成 `kelp_appcore::reload`）。`RUST_LOG=kelp_app::reload=debug` 这种指名到模块的写法要跟着改。`RUST_LOG=kelp_app=debug` 不受影响：env_filter 按字符串前缀匹配 target（env_filter 2.0.0 的 `directive.rs:17`），`kelp_appcore::…` 也以 `kelp_app` 开头。
