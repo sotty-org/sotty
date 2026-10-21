@@ -15,7 +15,7 @@
 
 - **失焦变暗**（默认值由用户按对比图定："0.7 可以的，浅色主题也是变暗"）：
   - 设置项 `window.unfocused_split_opacity`，默认 0.7，范围 0.15–1.0，1 表示不变暗。
-  - 设置项 `window.unfocused_split_fill`：变暗层的颜色，可选，默认黑色。深色、浅色主题都一样，叠加强度是 1 − opacity。
+  - 设置项 `window.unfocused_split_fill`：变暗层的颜色，可选，默认 `"#000000"`。取值是 `"#rrggbb"` 或 `"background"`；`"background"` 跟当前主题的背景色，自动明暗切换时也跟着变。深色、浅色主题都一样，叠加强度是 1 − opacity。
   - 和 Ghostty 的差异：Ghostty 的 `unfocused-split-fill` 默认是背景色，浅色主题上没有焦点的 pane 只会变淡；Kelp 默认黑色，浅色主题上也是变暗。
   - 只有一个 pane 时不变暗。
 - **缩放字号**：v1 不支持单个 pane 缩放字号，⌘+ / ⌘- 照旧作用于整个窗口。原因是字形缓存是整个渲染器一份。
