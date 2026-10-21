@@ -15,6 +15,7 @@ use kelp_core::{
     ClipboardPolicy, GridSize, Identity, Palette, RenderSnapshot, SelectOp, SelectionKind,
     TermConfig, TerminalCore, ViewPoint,
 };
+use kelp_render::ui::Rect;
 use kelp_render::{
     FontConfig, FrameOutcome, GlyphConfig, GpuContext, PaneView, RenderConfig, Renderer,
 };
@@ -50,12 +51,12 @@ struct Image {
     px: Vec<u8>,
 }
 
-fn render(shot: &Shot) -> Image {
+fn renderer(cell_height: f32) -> Renderer {
     let cfg = RenderConfig {
         font: FontConfig {
             family: "Menlo".into(),
             size_pt: 14.0,
-            cell_height: shot.cell_height,
+            cell_height,
             fallback: Vec::new(),
             language: Some("zh-Hans".into()),
             thicken: false,
@@ -67,26 +68,23 @@ fn render(shot: &Shot) -> Image {
         },
         ..Default::default()
     };
-    let mut r = Renderer::new_offscreen(
+    Renderer::new_offscreen(
         GpuContext::new().unwrap(),
         (1, 1),
         2.0,
         cfg,
         Arc::new(|| {}),
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// 内核，`feed` 已经喂进去
+fn terminal(r: &Renderer, cols: u16, rows: u16, feed: &str) -> kelp_vt::Terminal {
     let m = r.cell_metrics();
-    let pad = 8;
-    let grid = r.resize((
-        shot.cols as u32 * m.cell_w as u32 + 2 * pad,
-        shot.rows as u32 * m.cell_h as u32 + 2 * pad,
-    ));
-    assert_eq!((grid.cols, grid.rows), (shot.cols, shot.rows));
-    r.set_focused(shot.focused);
     let mut term = kelp_vt::Terminal::new(TermConfig {
         size: GridSize {
-            cols: shot.cols,
-            rows: shot.rows,
+            cols,
+            rows,
             cell_width_px: m.cell_w,
             cell_height_px: m.cell_h,
         },
@@ -99,7 +97,30 @@ fn render(shot: &Shot) -> Image {
         clipboard: ClipboardPolicy::default(),
         sync_timeout: Duration::from_millis(150),
     });
-    term.advance(shot.feed.as_bytes(), Instant::now());
+    term.advance(feed.as_bytes(), Instant::now());
+    term
+}
+
+fn read(r: &Renderer) -> Image {
+    let (w, h, px) = r.read_offscreen().unwrap();
+    Image {
+        w: w as usize,
+        h: h as usize,
+        px,
+    }
+}
+
+fn render(shot: &Shot) -> Image {
+    let mut r = renderer(shot.cell_height);
+    let m = r.cell_metrics();
+    let pad = 8;
+    let grid = r.resize((
+        shot.cols as u32 * m.cell_w as u32 + 2 * pad,
+        shot.rows as u32 * m.cell_h as u32 + 2 * pad,
+    ));
+    assert_eq!((grid.cols, grid.rows), (shot.cols, shot.rows));
+    r.set_focused(shot.focused);
+    let mut term = terminal(&r, shot.cols, shot.rows, &shot.feed);
     if let Some((a, b)) = shot.select {
         term.select(SelectOp::Start {
             point: a,
@@ -120,12 +141,7 @@ fn render(shot: &Shot) -> Image {
             other => panic!("渲染没有完成: {other:?}"),
         }
     }
-    let (w, h, px) = r.read_offscreen().unwrap();
-    Image {
-        w: w as usize,
-        h: h as usize,
-        px,
-    }
+    read(&r)
 }
 
 /// 上下拼起来，中间隔 4 px 的灰线，宽度不够的右边补灰
@@ -174,7 +190,10 @@ fn candidate(name: &str) -> PathBuf {
 /// 和参考图比较，每通道容差 2（不同 GPU 的抗锯齿可能差一点）
 fn golden(name: &str, shots: &[Shot]) {
     let images: Vec<Image> = shots.iter().map(render).collect();
-    let img = stack(&images);
+    compare(name, stack(&images));
+}
+
+fn compare(name: &str, img: Image) {
     let reference = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
         .join(name);
@@ -311,4 +330,58 @@ fn cjk() {
             "骨 直 关 门 写 次 海 返 说\r\n中英混排 mixed 文字 1234",
         )],
     );
+}
+
+/// 2x2 分屏（splits.md §3）：左上是活动 pane，实心光标；另外三个是空心框。右下的程序用 OSC 11
+/// 改了背景，整个 pane（含 padding 和右边除不尽格宽的边缘）都是它自己的背景色。pane 之间没有
+/// 分隔线（分隔线和变暗在 UI 层，由 appcore 画）
+#[test]
+fn splits() {
+    let mut r = renderer(1.0);
+    let m = r.cell_metrics();
+    let (cols, rows) = (12u16, 3u16);
+    let pad = 8;
+    let w = cols as u32 * m.cell_w as u32 + 2 * pad + 6;
+    let h = rows as u32 * m.cell_h as u32 + 2 * pad;
+    r.resize((2 * w, 2 * h));
+    let (lw, lh) = (w as f32 / 2.0, h as f32 / 2.0);
+    let feeds = [
+        "focused\r\n$ ls\x1b[2;5H",
+        "\x1b[4 qbar\r\n\x1b[32mgreen\x1b[0m",
+        "\x1b[6 q中文\r\nabc",
+        "\x1b]11;rgb:30/30/60\x1b\\osc 11\r\nbg",
+    ];
+    let mut panes: Vec<_> = feeds
+        .iter()
+        .enumerate()
+        .map(|(k, feed)| {
+            let rect = Rect::new((k % 2) as f32 * lw, (k / 2) as f32 * lh, lw, lh);
+            let g = r.grid_size_for(rect);
+            assert_eq!((g.cols, g.rows), (cols, rows));
+            let mut view = PaneView::default();
+            view.set_focused(k == 0);
+            (
+                terminal(&r, cols, rows, feed),
+                RenderSnapshot::default(),
+                view,
+                rect,
+            )
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut f = r.begin_frame();
+        for (term, snap, view, rect) in &mut panes {
+            term.snapshot(snap);
+            f.pane(view, snap, *rect);
+        }
+        match f.present() {
+            FrameOutcome::Presented(_) => break,
+            FrameOutcome::NeedsRedraw(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            other => panic!("渲染没有完成: {other:?}"),
+        }
+    }
+    compare("splits.png", read(&r));
 }

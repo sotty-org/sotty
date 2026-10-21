@@ -335,6 +335,16 @@ pub struct PaneStats {
     pub upload_bytes: usize,
 }
 
+impl PaneStats {
+    /// 一帧里几个 pane 的合计：行数、字节相加，有一个整屏重建就算整屏
+    pub(crate) fn add(&mut self, other: PaneStats) {
+        self.rows_rebuilt += other.rows_rebuilt;
+        self.pending_rows += other.pending_rows;
+        self.full |= other.full;
+        self.upload_bytes += other.upload_bytes;
+    }
+}
+
 /// 一个 pane 的 GPU 数据：实例缓冲、脏行、上次画的光标和选区。切 tab 时换一个 PaneView。
 #[derive(Default)]
 pub struct PaneView {
@@ -361,6 +371,8 @@ pub struct PaneView {
     hovered_drawn: Option<HyperlinkId>,
     /// app 的光标闪烁处在"灭"相位
     blink_off: bool,
+    /// 分屏时不是活动 pane（`set_focused(false)`）。默认 false，只有一个 pane 时不用管
+    unfocused: bool,
     /// 文字闪烁（SGR 5）处在"灭"相位，和建行时用的相位。两者不同时重建 `blink_rows` 标出的行
     text_blink_off: bool,
     text_blink_drawn: bool,
@@ -431,6 +443,12 @@ impl PaneView {
         self.deco_gpu = vec![[false; 2]; rows];
         self.deco_new = vec![[false; 2]; rows];
         self.upload_all = true;
+    }
+
+    /// 分屏时这个 pane 是不是活动 pane。光标按"窗口有焦点（`Renderer::set_focused`）且是活动 pane"
+    /// 画：不是时画空心框、不闪。只有值变了才重画光标
+    pub fn set_focused(&mut self, focused: bool) {
+        self.unfocused = !focused;
     }
 
     /// 光标闪烁的相位，由 app 的定时器驱动（程序要求闪烁时每 0.5 s 切一次；失焦、10 s 没有输入时停在常亮）。
@@ -558,7 +576,7 @@ impl PaneView {
         // 渲染端自己的变化：光标、选区、字形就绪
         let cursor = CursorState {
             cursor: snap.cursor,
-            focused: ctx.focused,
+            focused: ctx.focused && !self.unfocused,
             blink_off: self.blink_off,
         };
         if self.cursor != Some(cursor) {

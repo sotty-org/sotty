@@ -20,7 +20,7 @@ use crate::gpu::GpuContext;
 use crate::grid::{BuildCtx, CellColors, CellInstance, GridDraw, PaneStats, PaneView};
 use crate::image::{self, ImageConfig, ImageInstance, ImageStats, Images};
 use crate::theme::Theme;
-use crate::ui::draw::{self as ui_draw, SPINNER_FPS, UiCache};
+use crate::ui::draw::{self as ui_draw, SPINNER_FPS, UiBuffer, UiCache, UiInstance};
 use crate::ui::{Rect, TextLayout, TextMeasurer, TextMetrics, TextStyle, UiList};
 
 #[cfg(target_os = "macos")]
@@ -158,6 +158,8 @@ pub struct Renderer {
     image_pipeline: wgpu::RenderPipeline,
     /// pane 实例上传用的暂存缓冲，帧与帧之间复用（`PaneView::upload`）
     belt: wgpu::util::StagingBelt,
+    /// 本帧 pane 底色矩形的 GPU 缓冲（`Frame::pane`），帧与帧之间复用
+    fills: UiBuffer,
 }
 
 /// StagingBelt 每块的大小：打字时一帧的上传只占一小块；整屏重建时一次拷贝更大，belt 按需分配更大的块，
@@ -180,6 +182,8 @@ enum Draw {
         buffer: wgpu::Buffer,
         count: u32,
     },
+    /// pane 的底色，本帧底色矩形里的下标
+    Fill(u32),
 }
 
 /// 一帧。见模块文档。
@@ -195,6 +199,8 @@ pub struct Frame<'r> {
     animating: bool,
     /// 本帧所有 pane 的图片实例，present 时一次上传
     image_instances: Vec<ImageInstance>,
+    /// 本帧 pane 的底色矩形，present 时一次上传
+    fills: Vec<UiInstance>,
     /// GPU 设备丢了：这一帧什么都不做，不碰 GPU
     lost: bool,
 }
@@ -480,6 +486,7 @@ impl Renderer {
             images,
             image_pipeline,
             belt,
+            fills: UiBuffer::default(),
         };
         r.write_globals();
         Ok(r)
@@ -779,6 +786,7 @@ impl Renderer {
                 animating: false,
                 incomplete: false,
                 image_instances: Vec::new(),
+                fills: Vec::new(),
                 lost: true,
             };
         }
@@ -813,6 +821,7 @@ impl Renderer {
             animating: false,
             incomplete: false,
             image_instances: Vec::new(),
+            fills: Vec::new(),
             lost: false,
         }
     }
@@ -947,9 +956,19 @@ impl Frame<'_> {
         }
         // 这个 pane 本帧要画，它引用的页本帧不能被后面的 pane 或 UI 淘汰（审查 #1）
         r.glyphs.touch_pages(pane.page_mask());
-        if self.clear.is_none() {
-            self.clear =
-                Some(CellColors::new(&snap.palette, snap.reverse_video, 1.0, false).default_bg());
+        // 清屏色取第一个 pane 的默认背景。之后的 pane 背景不同时（程序用 OSC 11 改过）先用自己的背景填满
+        // rect，否则 padding 和除不尽格宽的边缘露出的是第一个 pane 的颜色。颜色相同时不填，不多画一遍
+        let bg = CellColors::new(&snap.palette, snap.reverse_video, 1.0, false).default_bg();
+        match self.clear {
+            None => self.clear = Some(bg),
+            Some(clear) if clear != bg && scissor[2] > 0 && scissor[3] > 0 => {
+                self.draws.push(Draw::Fill(self.fills.len() as u32));
+                self.fills.push(ui_draw::solid_px(
+                    scissor.map(|v| v as f32),
+                    [bg.r, bg.g, bg.b, 255],
+                ));
+            }
+            Some(_) => {}
         }
         // 图片实例每帧按快照重算（摆放很少）；纹理还没就绪的这一帧先不画，解码线程完成时会叫醒 app
         let mut images: [Vec<(wgpu::BindGroup, u32)>; 3] = Default::default();
@@ -982,7 +1001,7 @@ impl Frame<'_> {
                 image_scissor,
             });
         }
-        self.stats = stats;
+        self.stats.add(stats);
         stats
     }
 
@@ -1146,6 +1165,10 @@ impl Frame<'_> {
                 .write_buffer(&buf, 0, bytemuck::cast_slice(&self.image_instances));
             buf
         });
+        let fill_buffer = (!self.fills.is_empty()).then(|| {
+            r.fills.upload(device, &r.ctx.queue, &self.fills);
+            r.fills.draw().expect("刚上传过").0
+        });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame pass"),
@@ -1212,6 +1235,13 @@ impl Frame<'_> {
                         draw_grid(&mut pass, &grid.text);
                         draw_images(&mut pass, &images[2]);
                         draw_grid(&mut pass, std::slice::from_ref(&grid.overlay));
+                    }
+                    Draw::Fill(i) => {
+                        let buffer = fill_buffer.as_ref().expect("有 Fill 就有底色矩形");
+                        pass.set_pipeline(&r.ui_pipeline);
+                        pass.set_scissor_rect(0, 0, tw, th);
+                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.draw(0..4, *i..*i + 1);
                     }
                     Draw::Ui { buffer, count } => {
                         pass.set_pipeline(&r.ui_pipeline);
