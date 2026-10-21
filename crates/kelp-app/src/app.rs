@@ -1163,7 +1163,14 @@ impl App {
     /// 线程算，算完经 [`UserEvent::ConfigProblems`] 回到 [`Self::finish_problems`]。代号和取代的
     /// 规则见 [`ProblemNotices`]。
     fn report_problems(&mut self, report: ProblemReport, missing_fonts: Vec<String>) {
-        let generation = self.notices.begin(report.kind);
+        let begun = self.notices.begin(report.kind);
+        let generation = begun.generation;
+        let missing_fonts = begun.missing_fonts(missing_fonts, || {
+            self.window
+                .as_ref()
+                .map(|w| w.renderer.missing_fonts().to_vec())
+                .unwrap_or_default()
+        });
         if missing_fonts.is_empty() {
             self.finish_problems(generation, report);
             return;
@@ -3243,14 +3250,18 @@ impl ProblemNotices {
         }
     }
 
-    /// 开始一次报告，返回它的代号。之前还没结束的报告就此作废。
-    fn begin(&mut self, kind: ReportKind) -> u64 {
+    /// 开始一次报告。之前还没结束的报告就此作废。
+    fn begin(&mut self, kind: ReportKind) -> Begun {
         self.latest += 1;
-        self.pending = Some(match self.pending {
+        let merged = match self.pending {
             Some(earlier) => earlier.absorb(kind),
             None => kind,
-        });
-        self.latest
+        };
+        self.pending = Some(merged);
+        Begun {
+            generation: self.latest,
+            takes_over_startup: merged == ReportKind::Startup && kind != ReportKind::Startup,
+        }
     }
 
     /// 结束一次报告：接上现在的主题问题 `theme`，记下报过的问题。要提示时返回提示的正文；
@@ -3270,15 +3281,16 @@ impl ProblemNotices {
         let keys = config::problem_keys(&problems);
         let show = match kind {
             ReportKind::Startup => !problems.is_empty(),
-            ReportKind::Reload { manual } => {
-                let show = reload::should_report(&keys, &self.reported, manual);
-                config::cap(&mut problems);
-                for problem in &problems {
-                    warn!("config: {}", crate::sanitize::clean(problem, 300));
-                }
-                show
-            }
+            ReportKind::Reload { manual } => reload::should_report(&keys, &self.reported, manual),
         };
+        // 要不要提示看并过的种类；记日志、截断看这次报告自己从哪里来：启动时读配置已经记过、
+        // 截断过，重载的问题要在这里做（取代了启动报告的重载也一样）。
+        if let ReportKind::Reload { .. } = report.kind {
+            config::cap(&mut problems);
+            for problem in &problems {
+                warn!("config: {}", crate::sanitize::clean(problem, 300));
+            }
+        }
         self.reported = keys;
         show.then(|| config_problem_detail(&problems, report.closing))
     }
@@ -3290,6 +3302,26 @@ impl ProblemNotices {
             &config::problem_keys(old),
             &config::problem_keys(new),
         );
+    }
+}
+
+/// [`ProblemNotices::begin`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Begun {
+    generation: u64,
+    /// 取代了还没结束的启动报告。启动报告里装不上的字体会随它作废，这次要带上。
+    takes_over_startup: bool,
+}
+
+impl Begun {
+    /// 这次报告要说明的装不上的字体。重载没换字体时自己没有这一项（`own` 为空）；取代了
+    /// 启动报告时，改用渲染器现在装不上的（`current`），否则启动时的字体问题就丢了。
+    fn missing_fonts(self, own: Vec<String>, current: impl FnOnce() -> Vec<String>) -> Vec<String> {
+        if self.takes_over_startup && own.is_empty() {
+            current()
+        } else {
+            own
+        }
     }
 }
 
@@ -3312,7 +3344,12 @@ fn with_font_problems(
             std::panic::catch_unwind(|| font_problems(&missing, &family, installed_font_families));
         report.problems.extend(match hinted {
             Ok(problems) => problems,
-            Err(_) => font_problems(&missing, &family, Vec::new),
+            Err(_) => {
+                warn!(
+                    "listing the installed fonts panicked; reporting missing fonts without hints"
+                );
+                font_problems(&missing, &family, Vec::new)
+            }
         });
         report
     });
@@ -4397,8 +4434,8 @@ mod tests {
     #[test]
     fn a_superseded_report_is_dropped() {
         let mut notices = ProblemNotices::new(Vec::new());
-        let old = notices.begin(AUTO);
-        let new = notices.begin(AUTO);
+        let old = notices.begin(AUTO).generation;
+        let new = notices.begin(AUTO).generation;
         assert_eq!(
             notices.finish(old, problem_report(&["old"], AUTO), &[]),
             None
@@ -4419,14 +4456,14 @@ mod tests {
     #[test]
     fn a_startup_report_taken_over_by_a_reload_still_shows() {
         let mut notices = ProblemNotices::new(vec!["bad".to_owned()]);
-        let _startup = notices.begin(ReportKind::Startup);
-        let reload = notices.begin(AUTO);
+        let _startup = notices.begin(ReportKind::Startup).generation;
+        let reload = notices.begin(AUTO).generation;
         assert_eq!(
             notices.finish(reload, problem_report(&["bad"], AUTO), &[]),
             Some("bad".to_owned())
         );
         // 之后的自动重载按重载的规则：问题没变就不弹。
-        let next = notices.begin(AUTO);
+        let next = notices.begin(AUTO).generation;
         assert_eq!(
             notices.finish(next, problem_report(&["bad"], AUTO), &[]),
             None
@@ -4437,8 +4474,8 @@ mod tests {
     #[test]
     fn a_manual_reload_taken_over_by_an_automatic_one_still_shows() {
         let mut notices = ProblemNotices::new(vec!["bad".to_owned()]);
-        let _manual = notices.begin(MANUAL);
-        let auto = notices.begin(AUTO);
+        let _manual = notices.begin(MANUAL).generation;
+        let auto = notices.begin(AUTO).generation;
         assert_eq!(
             notices.finish(auto, problem_report(&["bad"], AUTO), &[]),
             Some("bad".to_owned())
@@ -4452,14 +4489,76 @@ mod tests {
         let mut notices = ProblemNotices::new(Vec::new());
         let old_theme = vec!["theme light missing".to_owned()];
         let new_theme = vec!["theme dark missing".to_owned()];
-        let generation = notices.begin(AUTO);
+        let generation = notices.begin(AUTO).generation;
         notices.replace_theme(&old_theme, &new_theme);
         notices.finish(generation, problem_report(&["font"], AUTO), &new_theme);
         assert_eq!(notices.reported, ["font", "theme dark missing"]);
         // 下次重载问题没变：不弹。
-        let next = notices.begin(AUTO);
+        let next = notices.begin(AUTO).generation;
         assert_eq!(
             notices.finish(next, problem_report(&["font"], AUTO), &new_theme),
+            None
+        );
+    }
+
+    /// 启动报告还没结束时来了一次没换字体的重载：启动时装不上的字体改用渲染器现在的，不丢。
+    /// 自己带了字体问题的重载、不是取代启动报告的，都用自己的。
+    #[test]
+    fn a_reload_taking_over_startup_brings_the_current_missing_fonts() {
+        let current = || vec!["No Such Font".to_owned()];
+        let mut notices = ProblemNotices::new(Vec::new());
+        let startup = notices.begin(ReportKind::Startup);
+        assert!(!startup.takes_over_startup);
+        assert_eq!(startup.missing_fonts(vec![], current), Vec::<String>::new());
+
+        let reload = notices.begin(AUTO);
+        assert!(reload.takes_over_startup);
+        assert_eq!(reload.missing_fonts(vec![], current), ["No Such Font"]);
+        let own = vec!["Other Font".to_owned()];
+        assert_eq!(reload.missing_fonts(own.clone(), current), own);
+        // 又被一次重载取代：仍然带上。
+        let again = notices.begin(AUTO);
+        assert!(again.takes_over_startup);
+        notices.finish(again.generation, problem_report(&[], AUTO), &[]);
+        // 启动报告结束以后的重载按自己的。
+        let later = notices.begin(AUTO);
+        assert!(!later.takes_over_startup);
+        assert_eq!(later.missing_fonts(vec![], current), Vec::<String>::new());
+    }
+
+    /// 取代了启动报告的重载：按启动的规则提示，但截断按重载（启动时读配置已经截过，重载的
+    /// 问题只在这里截）。
+    #[test]
+    fn a_reload_taking_over_startup_is_capped_like_a_reload() {
+        let many: Vec<String> = (0..30).map(|i| format!("problem {i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let mut notices = ProblemNotices::new(Vec::new());
+        notices.begin(ReportKind::Startup);
+        let reload = notices.begin(AUTO).generation;
+        let detail = notices
+            .finish(reload, problem_report(&many, AUTO), &[])
+            .unwrap();
+        // 截到 16 条（15 条加 "and 15 more problems"），提示里显示 8 条，再说还有 8 条。
+        assert!(detail.ends_with("\nand 8 more"), "{detail}");
+    }
+
+    /// 没有待结束的报告时系统换了明暗：报过的问题里换掉主题那部分，之后问题没变的自动
+    /// 重载不弹。
+    #[test]
+    fn an_appearance_change_between_reports_keeps_quiet_reloads_quiet() {
+        let light = vec!["theme light missing".to_owned()];
+        let dark = vec!["theme dark missing".to_owned()];
+        let mut notices = ProblemNotices::new(Vec::new());
+        let first = notices.begin(AUTO).generation;
+        assert_eq!(
+            notices.finish(first, problem_report(&["font"], AUTO), &light),
+            Some("font\ntheme light missing".to_owned())
+        );
+        notices.replace_theme(&light, &dark);
+        assert_eq!(notices.reported, ["font", "theme dark missing"]);
+        let next = notices.begin(AUTO).generation;
+        assert_eq!(
+            notices.finish(next, problem_report(&["font"], AUTO), &dark),
             None
         );
     }
