@@ -93,7 +93,7 @@ pub enum TermEvent {
     ClipboardLoad {
         kind: ClipboardKind,
     },
-    /// OSC 133;A。
+    /// OSC 133;A 或 133;N。
     PromptStart,
     /// OSC 133;C。
     CommandStart,

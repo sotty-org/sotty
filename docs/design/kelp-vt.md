@@ -224,7 +224,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
   - 带链接的格子比上次回收时少了八分之一；
   - 被拒的新链接攒够 max(4096, 存活数)。
 - **取舍【决定，orchestrator】：屏幕上的链接优先。** 表满而且链接都还在用时，scrollback 里最老的那一半带链接格子去掉链接（文字保留，只是不能点了），再回收一次。这样持续输出 `ls --hyperlink` 一类内容时，屏幕上的新链接一直能点；代价是翻得很远的旧链接会失效。用户往回翻着看的时候，视口第一行所在的页及之后的页不动，正在看的链接不会失效；视口太靠前、前面带链接的格子不够一半时，这次少去一些，表仍然放不下的新链接按原来的退避处理。每做一次都让 scrollback 里带链接的格子减半，所以仍然是摊还的。
-| 133 A/B/C/D | P0 | 在 cell 和 row 上标记 prompt/input/output；D 带退出码时产生 `CommandFinished` 事件；A 触发 OSC 7501 的生命周期规则，D 触发 kitty 键盘栈的兜底重置；支持 `aid=`、`k=`，以及 `cmdline_url=`（P1） |
+| 133 A/B/C/D/I/L/N/P | P0 | 在 cell 和 row 上标记 prompt/input/output；D 带退出码时产生 `CommandFinished` 事件；A 触发 OSC 7501 的生命周期规则，D 触发 kitty 键盘栈的兜底重置。照 libghostty：L 只做 fresh-line，N 当成 A，P 开始提示符；A、N、P 的 `k=c`、`k=s` 把行标成续行，不标成提示符。`aid=` 和 `cmdline_url=` 还不认（P1） |
 | 52 剪贴板 | 写 P0，读 P1 | 写入产生 `ClipboardStore` 事件，是否授权由 app 决定；读取默认关闭，打开后产生 `ClipboardLoad` 事件，app 调用 `reply_clipboard` 回写 |
 | 10/11/12 查询和设置 | P0 | 查询直接由内核用当前主题应答（实现成本极低）。【推断，待录制验证】CLI 启动时会查背景色来识别主题，不应答可能导致超时或猜错。104/110/111/112 重置 P0 |
 | 4 调色板查询和设置 | P1 | |

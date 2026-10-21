@@ -51,10 +51,11 @@ fn run(name: &str, steps: &[Step]) -> Vec<String> {
         let km: Vec<_> = (0..rows).map(|y| k.prompt_row(y)).collect();
         let gm: Vec<_> = (0..rows).map(|y| g.prompt_row(y)).collect();
         let (ka, ga) = (k.terminal().cursor_at_prompt(), g.cursor_at_prompt());
-        if km != gm || ka != ga {
+        // 光标位置也比：133;L、A 的 fresh-line 只体现在光标上。
+        let (kc, gc) = (k.dump().cursor, g.dump().cursor);
+        if km != gm || ka != ga || kc != gc {
             diffs.push(format!(
-                "[{name}] 第 {i} 步：kelp 光标 {:?} 在提示符上 {ka} 行 {km:?}；libghostty 在提示符上 {ga} 行 {gm:?}",
-                k.terminal().cursor_state()
+                "[{name}] 第 {i} 步：kelp 光标 {kc:?} 在提示符上 {ka} 行 {km:?}；libghostty 光标 {gc:?} 在提示符上 {ga} 行 {gm:?}"
             ));
         }
     }
@@ -249,6 +250,28 @@ fn prompt_marks_match_libghostty() {
         ),
         // 133;A 先 fresh-line，提示符标在新的一行上。
         ("输出没换行就 A", vec![f("out"), f(format!("{A}$ {B}"))]),
+        // 133;L 只做 fresh-line；133;N 当成 A；P 和 A 的 k=c、k=s 把光标行标成续行。用例来自复查员的
+        // review19 探针。
+        ("133;L", vec![f("out"), f("\x1b]133;L\x07"), f("x")]),
+        (
+            "133;N",
+            vec![f("out"), f("\x1b]133;N\x07$ "), f(format!("{B}ls\r\n"))],
+        ),
+        (
+            "A;k=s 当续行提示符",
+            vec![
+                f(format!("{A}$ {B}for\r\n")),
+                f("\x1b]133;A;k=s\x07> "),
+                f(format!("{B}do")),
+            ],
+        ),
+        ("A;k=c", vec![f("\x1b]133;A;k=c\x07> ")]),
+        // P 换回提示符，I 的"到行尾结束"随之失效，换行后还在提示符上。
+        (
+            "I 后 P;k=s 再换行",
+            vec![f(format!("{A}$ {I}ls\x1b]133;P;k=s\x07> ")), f("\r\n")],
+        ),
+        ("P 后换行", vec![f("\x1b]133;P\x07$ "), f("\r\n"), f(C)]),
         (
             "alt 屏",
             vec![
@@ -283,18 +306,22 @@ fn prompt_marks_match_libghostty() {
                 f("\x1b[2;1H\x1b[2K"),
             ],
         ),
+        // 只改行数不 reflow，现在就一致。
+        (
+            "续行时 resize 变矮",
+            vec![f(format!("{fill}{A}$ {B}{x25}")), Step::Resize(20, 3), f(C)],
+        ),
     ];
     check(&cases);
 }
 
-/// resize 之后的行标记要跟着 reflow 走。kelp-vt 还没有 reflow（M3，差异清单
+/// 改列数之后的行标记要跟着 reflow 走。kelp-vt 还没有 reflow（M3，差异清单
 /// reflow-narrow-cursor-row），做 reflow 时打开。【事实】libghostty 变宽时把 133;A 的行和续行合成
 /// 一行，合出来的行标成续行而不是提示符，做的时候要定跟不跟。
 #[test]
 #[ignore = "等 M3 的 reflow"]
 fn prompt_marks_after_resize_match_libghostty() {
     let x25 = "x".repeat(25);
-    let fill: String = (0..8).map(|i| format!("o{i}\r\n")).collect();
     let cases: Vec<(&str, Vec<Step>)> = vec![
         (
             "续行时 resize 变窄",
@@ -303,10 +330,6 @@ fn prompt_marks_after_resize_match_libghostty() {
         (
             "续行时 resize 变宽",
             vec![f(format!("{A}$ {B}{x25}")), Step::Resize(40, 6), f(C)],
-        ),
-        (
-            "续行时 resize 变矮",
-            vec![f(format!("{fill}{A}$ {B}{x25}")), Step::Resize(20, 3), f(C)],
         ),
     ];
     check(&cases);
