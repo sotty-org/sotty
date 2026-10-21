@@ -290,7 +290,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
 
 | 测试 | 位置 | 内容 |
 |---|---|---|
-| 区域划分 | `kelp-app/src/chrome.rs` 单元测试 | 三种位置下各区域互不重叠、拼起来覆盖整个窗口；拖动区和网格不相交；红绿灯不和任何 tab 重叠；全屏时让位收回，标题栏一直盖着时整个布局往下让开，菜单栏滑出时不重排；窗口比侧栏还窄时不出现负宽度；NaN、无穷大的输入换成默认值 |
+| 区域划分 | `kelp-appcore/src/chrome.rs` 单元测试 | 三种位置下各区域互不重叠、拼起来覆盖整个窗口；拖动区和网格不相交；红绿灯不和任何 tab 重叠；全屏时让位收回，标题栏一直盖着时整个布局往下让开，菜单栏滑出时不重排；窗口比侧栏还窄时不出现负宽度；NaN、无穷大的输入换成默认值 |
 | tab 布局 | `tabbar.rs` 单元测试 | 竖排的命中测试、滚动、活动 tab 完整露出 |
 | 双击设置解析 | `kelp-platform` 单元测试 | `Maximize` / `Minimize` / `None` / 缺失 / 旧键 / 未知值 |
 | 标题栏几何 | `kelp-platform/tests/macos_titlebar.rs`（harness = false，主线程） | 用**不显示**的 NSWindow 跑 `titlebar_metrics`：高度等于 `contentLayoutRect` 推出来的值，按钮在标题栏内并且垂直居中；内容视图换成翻转的视图（winit 的视图就是翻转的）时结果不变；标题栏空白处的 hitTest 落在 content view 上（系统行为变了会第一时间发现） |
@@ -386,7 +386,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
 14. `kelp import itermcolors`（§9.3）：自动测试只用 fixture，下面两步需要人眼看。
    - 找一个 `Color Space` 是 P3 的预设（iTerm2-Color-Schemes 里有几百个），`XDG_CONFIG_HOME=$(mktemp -d) cargo run -q -p kelp-cli -- import itermcolors <文件> --write`，用写出的主题启动 Kelp，和 iTerm2 里同一个预设并排比较，颜色应该看不出差别（超出 sRGB 的几种颜色在广色域屏幕上 iTerm2 会更艳）。
    - 装了 iTerm2 的话：把一个没写 `Color Space` 的预设导入 iTerm2，和 Kelp 导入的并排比较，颜色应该看不出差别（两边都按 Calibrated 读）。
-15. Dock 角标和跳动（规则见 `crates/kelp-app/src/attention.rs`；自动测试只覆盖纯逻辑和角标读回，跳动没法自动查）。用打包好的 Kelp 或 `cargo run`，开 3 个 tab，第 2、3 个各跑一个 Claude Code：
+15. Dock 角标和跳动（规则见 `crates/kelp-appcore/src/attention.rs`；自动测试只覆盖纯逻辑和角标读回，跳动没法自动查）。用打包好的 Kelp 或 `cargo run`，开 3 个 tab，第 2、3 个各跑一个 Claude Code：
    - 停在第 1 个 tab，让第 2 个 tab 的 Claude Code 弹出权限确认（Blocked）：Dock 图标出现角标 1，图标不跳（Kelp 在前台）。
    - 切到别的 app：不跳（第 2 个 tab 是在前台时 Blocked 的）。再让第 3 个 tab 进入 Blocked：角标变 2，Dock 图标跳一次就停。第 3 个 tab 回答完、又进入 Blocked：不再跳。
    - 回到 Kelp、切到第 3 个 tab 看一眼，再切回第 1 个、切到别的 app，让它再进入 Blocked：跳一次。

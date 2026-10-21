@@ -414,7 +414,7 @@ cols = max(content.w / cell_w, 2)，rows = max(content.h / cell_h, 1)
 - 视口偏移（`display_offset`）放在内核，原因同选区。app 调用 `core.scroll_viewport(Scroll::Lines(n) | PageUp | PageDown | Top | Bottom)`。
 - 回到底部的时机：用户按键（交给内核编码的那类）、粘贴、IME 提交。滚动到上面时**有新输出不跳回底部**（alacritty 的默认行为）。
 - scrollback 上限由内核配置。【事实】libghostty 只有按字节限制才快（handoff.md §4）。建议 kelp-vt 也按字节计，app 默认给 10 MiB，具体数值和开发人员 1 商量。
-- 滚动条：浮层式，和 macOS 默认的一样（`crates/kelp-app/src/scrollbar.rs`）。
+- 滚动条：浮层式，和 macOS 默认的一样（`crates/kelp-appcore/src/scrollbar.rs`）。
   - 平时隐藏；视口偏移变化（滚轮、触控板、翻页、拖动）后在 pane 右边缘显示一条细滑块，停下 1 秒后直接消失，不做淡出动画，所以空闲时只多一次定时唤醒。
   - 指针移到右边缘 14 pt 以内时显示并变粗（6 pt → 10 pt），可以拖动滑块；点滑块以外的轨道翻一页，对应 macOS"点按滚动条时：跳到下一页"这个系统默认选项。
   - 画在网格上面，不占列宽。数据来自快照的 `viewport.display_offset` 和 `history`，history 为 0（alt screen、还没有 scrollback）时不显示。
@@ -425,7 +425,7 @@ cols = max(content.w / cell_w, 2)，rows = max(content.h / cell_h, 1)
 
 ### 4.4.1 关闭前确认
 
-- 关 tab（Cmd+W、×）、关窗口、Cmd+Q 之前，如果 tab 里还有任务在跑就先问（`crates/kelp-app/src/closing.rs`）。"在跑"的判断：PTY 的前台进程组不是 shell 自己。macOS 的默认 shell 由 `/usr/bin/login` 启动，pane 的子进程是 login，这时"前台组长的父进程是 login"也算 shell 空闲。
+- 关 tab（Cmd+W、×）、关窗口、Cmd+Q 之前，如果 tab 里还有任务在跑就先问（`crates/kelp-appcore/src/closing.rs`）。"在跑"的判断：PTY 的前台进程组不是 shell 自己。macOS 的默认 shell 由 `/usr/bin/login` 启动，pane 的子进程是 login，这时"前台组长的父进程是 login"也算 shell 空闲。
 - 取舍：后台作业（`&`、Ctrl+Z 挂起的）不在前台，判为空闲，关 tab 时会收到 SIGHUP；shell 里 `exec` 成别的程序后，那个程序会被当成 shell，漏判。
 - 从 Dock 退出、关机、注销走 `applicationShouldTerminate`，由 kelp-platform 接管后再加确认。
 

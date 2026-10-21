@@ -1,0 +1,33 @@
+//! Kelp 的应用核心：会话、tab 和 pane、命令、配置、渲染调度，和具体的窗口系统无关。
+//!
+//! winit 前端（kelp-app）和以后的 Swift 外壳（经 kelp-ffi）都建在它上面
+//! （`docs/design/macos-shell.md` §2.2）。这里不能依赖 winit 和 objc2-app-kit，
+//! `tests/deps.rs` 检查依赖图。
+//!
+//! 第 0 阶段（同一文档 §5）按步骤把 kelp-app 里和 winit 无关的部分搬进来。
+
+pub mod attention;
+#[cfg(unix)]
+pub mod bin_dir;
+pub mod blink;
+pub mod chrome;
+pub mod closing;
+pub mod config;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake_core;
+pub mod frame;
+pub mod gpu_loss;
+pub mod ipc;
+pub mod probe;
+pub mod reload;
+pub mod sanitize;
+pub mod scrollbar;
+pub mod setup;
+pub mod status;
+pub mod tab_position;
+pub mod tabbar;
+pub mod tabdrag;
+pub mod tabs;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_util;
+pub mod themes;

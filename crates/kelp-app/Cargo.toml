@@ -1,7 +1,7 @@
 [package]
 name = "kelp-app"
 publish = false
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 
 [dependencies]
@@ -10,6 +10,7 @@ arboard = "3.7.0"
 env_logger = "0.11.11"
 getrandom = "0.3.4"
 kelp-agents = { path = "../kelp-agents" }
+kelp-appcore = { path = "../kelp-appcore" }
 kelp-core = { path = "../kelp-core" }
 kelp-import = { path = "../kelp-import", features = ["session"] }
 kelp-ipc = { path = "../kelp-ipc" }
@@ -19,20 +20,17 @@ kelp-settings-ui = { path = "../kelp-settings-ui" }
 kelp-term = { path = "../kelp-term" }
 kelp-vt = { path = "../kelp-vt" }
 serde_json = "1.0.154"
-unicode-normalization = "0.1.25"
 log = "0.4.34"
 # 配置热重载的文件监视（CC0-1.0，macOS 上走 FSEvents）。
 notify = "8.2.0"
 pollster = "1.0.1"
 winit = "0.30.13"
 serde = { version = "1.0.229", features = ["derive"] }
-# 只读不写：不要 display（toml_writer）。
-toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 libc = "0.2"
 
 [dev-dependencies]
-# gpu_loss 的测试要让设备丢失（device.destroy + poll），版本和 kelp-render 一致。
-wgpu = "30.0.1"
+# 过渡用，见 kelp-appcore 的 test-support。
+kelp-appcore = { path = "../kelp-appcore", features = ["test-support"] }
 tempfile = "3.23.0"
 
 [features]

@@ -53,7 +53,6 @@ pub fn start(tokens: Tokens, sink: impl IpcSink) -> io::Result<ServerHandle> {
 }
 
 /// 同上，目录和 pid 由调用方给（测试用）。
-#[cfg_attr(not(test), expect(dead_code, reason = "测试用"))]
 pub fn start_in(
     dir: &Path,
     pid: u32,

@@ -107,7 +107,7 @@ mod tests {
                 ctx.clone(),
                 (64, 64),
                 2.0,
-                crate::app::render_config(&crate::config::Config::default()),
+                crate::setup::render_config(&crate::config::Config::default()),
                 Arc::new(move || {
                     w.fetch_add(1, Ordering::SeqCst);
                 }),
@@ -137,7 +137,7 @@ mod tests {
                 ctx.clone(),
                 (64, 64),
                 2.0,
-                crate::app::render_config(&crate::config::Config::default()),
+                crate::setup::render_config(&crate::config::Config::default()),
                 Arc::new(|| {}),
             )
             .unwrap();

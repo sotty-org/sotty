@@ -1025,7 +1025,7 @@ mod tests {
             GpuContext::new().unwrap(),
             ((w * scale) as u32, (h * scale) as u32),
             f64::from(scale),
-            crate::app::render_config(&crate::config::Config::default()),
+            crate::setup::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
@@ -1105,7 +1105,7 @@ mod tests {
             GpuContext::new().unwrap(),
             ((w * scale) as u32, (h * scale) as u32),
             f64::from(scale),
-            crate::app::render_config(&crate::config::Config::default()),
+            crate::setup::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
@@ -1257,7 +1257,7 @@ mod tests {
             GpuContext::new().unwrap(),
             ((w * scale) as u32, (h * scale) as u32),
             f64::from(scale),
-            crate::app::render_config(&crate::config::Config::default()),
+            crate::setup::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
@@ -1372,7 +1372,7 @@ mod tests {
             GpuContext::new().unwrap(),
             ((w * scale) as u32, (H * scale) as u32),
             f64::from(scale),
-            crate::app::render_config(&crate::config::Config::default()),
+            crate::setup::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
@@ -1426,12 +1426,12 @@ mod tests {
             // 真实循环里 present 和 about_to_wait 之间还要处理别的事件。故意等过一格（1/8 s），
             // 让读到的动画时间点一定已经过去：这正是 spinner 停住的情况。
             std::thread::sleep(Duration::from_millis(130));
-            match crate::app::wake_plan(false, renderer.next_wakeup(), None, Instant::now()) {
-                crate::app::Wake::At(t) => {
+            match crate::frame::wake_plan(false, renderer.next_wakeup(), None, Instant::now()) {
+                crate::frame::Wake::At(t) => {
                     std::thread::sleep(t.saturating_duration_since(Instant::now()))
                 }
-                crate::app::Wake::Now => {}
-                crate::app::Wake::Wait => panic!("spinner stopped after {} frames", frames + 1),
+                crate::frame::Wake::Now => {}
+                crate::frame::Wake::Wait => panic!("spinner stopped after {} frames", frames + 1),
             }
         }
         // 每一帧之后都还要求下一次唤醒（上面没有 panic），画面也确实在变。

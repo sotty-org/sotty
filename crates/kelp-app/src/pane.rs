@@ -1547,7 +1547,7 @@ mod tests {
             ctx,
             (400, 200),
             2.0,
-            crate::app::render_config(&crate::config::Config::default()),
+            crate::setup::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
@@ -1665,7 +1665,7 @@ mod tests {
 
         let config = TermConfig {
             size: SIZE,
-            ..crate::app::term_config(
+            ..crate::setup::term_config(
                 SIZE,
                 Default::default(),
                 kelp_render::theme::Theme::dark().palette(),
@@ -1723,7 +1723,7 @@ mod tests {
             ctx,
             (800, 400),
             2.0,
-            crate::app::render_config(&crate::config::Config::default()),
+            crate::setup::render_config(&crate::config::Config::default()),
             Arc::new(|| {}),
         )
         .unwrap();
@@ -1761,7 +1761,7 @@ mod tests {
     #[test]
     fn blinking_text_follows_the_phase_given_to_draw() {
         crate::test_util::with_deadline("sgr 5", crate::test_util::GPU_DEADLINE, || {
-            let config = crate::app::term_config(
+            let config = crate::setup::term_config(
                 SIZE,
                 Default::default(),
                 kelp_render::theme::Theme::dark().palette(),
@@ -1792,7 +1792,7 @@ mod tests {
                 ctx,
                 (800, 400),
                 2.0,
-                crate::app::render_config(&crate::config::Config::default()),
+                crate::setup::render_config(&crate::config::Config::default()),
                 Arc::new(|| {}),
             )
             .unwrap();
@@ -1854,7 +1854,7 @@ mod tests {
             );
         }
         for (name, make) in backends() {
-            let config = crate::app::term_config(
+            let config = crate::setup::term_config(
                 size(120, 40),
                 Default::default(),
                 kelp_render::theme::Theme::dark().palette(),
@@ -1939,7 +1939,7 @@ mod tests {
 
     /// review #3：resize 之后，不等子进程输出，下一份快照就是新尺寸。
     fn resized_snapshot(name: &str, make: MakeCore) {
-        let config = crate::app::term_config(
+        let config = crate::setup::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
@@ -1974,7 +1974,7 @@ mod tests {
     fn link_lookup_after_scroll(name: &str, make: MakeCore) {
         use kelp_core::ViewPoint;
 
-        let config = crate::app::term_config(
+        let config = crate::setup::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
@@ -2024,7 +2024,7 @@ mod tests {
     fn wheel_scrolls_back_through_real_scrollback_on(make: MakeCore) {
         use kelp_core::{Modifiers, ViewPoint};
 
-        let config = crate::app::term_config(
+        let config = crate::setup::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
@@ -2074,7 +2074,7 @@ mod tests {
     }
 
     fn select_all_on(make: MakeCore) {
-        let config = crate::app::term_config(
+        let config = crate::setup::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
@@ -2118,7 +2118,7 @@ mod tests {
     }
 
     fn scrollbar_hides_on_the_alternate_screen_on(make: MakeCore) {
-        let config = crate::app::term_config(
+        let config = crate::setup::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
@@ -2160,7 +2160,7 @@ mod tests {
 
         use crate::mouse::Pointer;
 
-        let config = crate::app::term_config(
+        let config = crate::setup::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
@@ -2249,7 +2249,7 @@ mod tests {
     }
 
     fn bracketed_paste_filters_the_end_marker_on(make: MakeCore) {
-        let config = crate::app::term_config(
+        let config = crate::setup::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
@@ -2277,7 +2277,7 @@ mod tests {
     fn oversized_resize_reaches_a_real_core_clamped_on(make: MakeCore) {
         use kelp_core::{MAX_COLS, MAX_ROWS};
 
-        let config = crate::app::term_config(
+        let config = crate::setup::term_config(
             GridSize {
                 cols: 60_000,
                 rows: 30_000,
@@ -2299,7 +2299,7 @@ mod tests {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
             ..Default::default()
         };
-        let core = make(&crate::app::term_config(
+        let core = make(&crate::setup::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
@@ -2630,7 +2630,7 @@ mod tests {
 
     /// 子进程最后报告的 OSC 7（`printf` 的格式串）经过 kelp-vt 之后，`Pane::cwd` 看到什么。
     fn osc7_cwd(reports: &str) -> Option<PathBuf> {
-        let config = crate::app::term_config(
+        let config = crate::setup::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
@@ -2712,7 +2712,7 @@ mod tests {
     /// 看到 blinking，不能按上一帧（还没闪）的快照。
     #[test]
     fn blinking_is_decided_on_the_fresh_snapshot() {
-        let config = crate::app::term_config(
+        let config = crate::setup::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
@@ -2779,7 +2779,7 @@ mod tests {
     fn clear_to_start_follows_real_osc_133_marks() {
         use kelp_core::ClearOutcome::{Cleared, ClearedAtPrompt, Ignored};
 
-        let config = crate::app::term_config(
+        let config = crate::setup::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
@@ -2879,7 +2879,7 @@ mod tests {
     /// 视图扩展读到的文字：可见文本是 pane 最近一次取的快照（不另外向内核取），选区来自内核。
     #[test]
     fn view_text_reads_the_drawn_snapshot_and_the_core_selection() {
-        let config = crate::app::term_config(
+        let config = crate::setup::term_config(
             SIZE,
             Default::default(),
             kelp_render::theme::Theme::dark().palette(),
