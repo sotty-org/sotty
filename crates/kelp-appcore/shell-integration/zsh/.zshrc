@@ -103,11 +103,12 @@ __kelp_title() {
 # Kelp: OSC 7 replaces VS Code's 633;P;Cwd. The path is percent-encoded byte by byte; letters,
 # digits and -._~/ stay as they are. Most paths have nothing to encode, so check that with one
 # glob first; otherwise encode with one substitution. Walking the bytes in a loop cost about
-# 0.5 ms per prompt for a 256-byte path.
+# 0.5 ms per prompt for a 256-byte path. (#m) sets MATCH, MBEGIN and MEND; keep them local so a
+# user's integer or read-only MATCH neither breaks the encoding nor gets overwritten.
 __kelp_update_cwd() {
 	builtin emulate -L zsh
 	builtin setopt extended_glob
-	builtin local LC_ALL=C url=$PWD
+	builtin local LC_ALL=C url=$PWD MATCH MBEGIN MEND
 	if [[ $url == *[^A-Za-z0-9/._~-]* ]]; then
 		url=${url//(#m)[^A-Za-z0-9\/._~-]/%${(l:2::0:)$(( [##16] #MATCH ))}}
 	fi
