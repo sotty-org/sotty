@@ -466,7 +466,7 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
     - `RawHandle(AppKitWindowHandle{ns_view})`：如果 view 的根 layer 是 CAMetalLayer 就直接用它，否则插一个子 layer，并用 KVO 跟踪父 layer 的 bounds 和 `contentsScale`（raw-window-metal `lib.rs:344-427`）。
   - 第 1 阶段传 NSView，并且 TerminalView 用默认的 layer-backed NSView：不重写 `makeBackingLayer`，也不自己设 `layer`。这和现在 winit 下的路径相同（子 layer 加 KVO），`gpu/layer.rs` 不用改。
   - 第 1 阶段之后，Swift 的 view 在 `makeBackingLayer` 里返回 CAMetalLayer，改传 layer 指针。届时 `contentsScale` 由 Swift 在 `viewDidChangeBackingProperties` 里设置；这一步和 display link 一起做（§6 验证 1）。
-  - 【事实】`Renderer` 已经有接受 `SurfaceTargetUnsafe` 的构造函数 `Renderer::new_unsafe`（kelp-render 04183a20），`tests/surface_layer.rs` 覆盖了传 CAMetalLayer 这条路；传 NSView 那条路由 `tests/surface_view.rs` 覆盖（54d93a0b，复查中）。
+  - 【事实】`Renderer` 已经有接受 `SurfaceTargetUnsafe` 的构造函数 `Renderer::new_unsafe`（kelp-render 04183a20），`crates/kelp-render/tests/it/surface_layer.rs` 覆盖了传 CAMetalLayer 这条路；传 NSView 那条路由 `tests/surface_view.rs` 覆盖（54d93a0b，复查中）。
 - **不照搬 Ghostty 的渲染线程模型**：每个 surface 一个渲染线程、IOSurface 跨线程交换、`draw_mutex`，这些都是为渲染离开主线程服务的。Kelp 在主线程渲染，用不上。
 
 ### 3.6 Rust 到 Swift：host 回调和效果
@@ -679,7 +679,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 - **不开窗口的约束**：
   - 窗口只建不显示，activationPolicy 设成 Prohibited；
   - 用合成的 NSEvent 直接调自己的 view，不注入系统事件。这和 spike、keylat 的做法一样，符合 AGENTS.md。
-- **测试链接什么**：链接真的 `libkelp_ffi.a`。渲染可以用一个不挂在窗口上的 CAMetalLayer：wgpu 只在 layer 挂在窗口上时做遮挡检查，单独的 layer 能真的取 drawable 和 present（【实测】kelp-render 04183a20 的 `tests/surface_layer.rs`）。
+- **测试链接什么**：链接真的 `libkelp_ffi.a`。渲染可以用一个不挂在窗口上的 CAMetalLayer：wgpu 只在 layer 挂在窗口上时做遮挡检查，单独的 layer 能真的取 drawable 和 present（【实测】kelp-render 04183a20 的 `crates/kelp-render/tests/it/surface_layer.rs`）。
 - **按不到的 SwiftUI 控件**【事实】：SwiftUI 按钮在进程内按不到，spike 为此导出了测试入口。"测试入口会进 release 包"的问题已经修了（a8dc7cb4，`#if KELP_TEST_HOOKS`）。
 - **不跑 Xcode UI 测试**：它要真实窗口和辅助功能权限，相关验证写成手动步骤交给用户。
 
@@ -873,7 +873,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 
 | # | 验证 | 方法 | 什么时候做 |
 |---|---|---|---|
-| 1 | wgpu 在 Swift 给的 view 或 layer 上建 surface | 【实测，已完成一半】kelp-render 04183a20 加了 `Renderer::new_unsafe`；`tests/surface_layer.rs` 用一个不挂在窗口上的 CAMetalLayer 验证了 configure（尺寸、device、gravity、sRGB、drawable 数）、resize 后保持、并且真的 present 出帧。原因：wgpu 只在 layer 挂在窗口上时检查遮挡（wgpu-hal `metal/surface.rs:347-381`），被遮挡的隐藏窗口会返回 `Occluded`，单独的 layer 不会。传 NSView（子 layer 加 KVO）那条路：`tests/surface_view.rs`（54d93a0b，复查中）用不在任何窗口里的 NSView 验证了子 layer 跟上 view 的尺寸和 scale，并且真的 present。【事实】现在的 winit 版走的也是这条路（winit 的 NSView 交给 raw-window-metal 的 `from_ns_view`），用户每天都在用。剩下的"Swift 窗口里上屏"不单独找用户跑，并进第 1 阶段的验收（§5） | 第 1 阶段开工前 |
+| 1 | wgpu 在 Swift 给的 view 或 layer 上建 surface | 【实测，已完成一半】kelp-render 04183a20 加了 `Renderer::new_unsafe`；`crates/kelp-render/tests/it/surface_layer.rs` 用一个不挂在窗口上的 CAMetalLayer 验证了 configure（尺寸、device、gravity、sRGB、drawable 数）、resize 后保持、并且真的 present 出帧。原因：wgpu 只在 layer 挂在窗口上时检查遮挡（wgpu-hal `metal/surface.rs:347-381`），被遮挡的隐藏窗口会返回 `Occluded`，单独的 layer 不会。传 NSView（子 layer 加 KVO）那条路：`tests/surface_view.rs`（54d93a0b，复查中）用不在任何窗口里的 NSView 验证了子 layer 跟上 view 的尺寸和 scale，并且真的 present。【事实】现在的 winit 版走的也是这条路（winit 的 NSView 交给 raw-window-metal 的 `from_ns_view`），用户每天都在用。剩下的"Swift 窗口里上屏"不单独找用户跑，并进第 1 阶段的验收（§5） | 第 1 阶段开工前 |
 | 2 | display link 驱动 wgpu present 的帧时序 | 用 `NSView.displayLink` 驱动；记录 `target_ts`、handler 到 present 返回的时间；用 `as_hal` 在 drawable 上挂 `addPresentedHandler`（【待验证】能不能拿到）。需要可见窗口，交给用户手动跑，或者放进安静窗口 | 1b |
 | 3 | 嵌套 run loop 里的重入 | 进程内测试：在效果回调里同步调回 `kelp_*`；在 `validateMenuItem` 里查询；sheet 和菜单跟踪期间来 wakeup | 第 1 阶段，随 ffi 一起写 |
 | 4 | 头文件和 Rust 签名不同步 | §3.8 的布局断言和枚举比对 | 第 1 阶段 |

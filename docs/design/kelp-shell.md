@@ -242,7 +242,7 @@
   - 光标：指针在分隔条上、或者正在拖时是左右箭头（`CursorShape::ColResize`，kelp-f6 让一起加上 `RowResize` 给以后分屏的横线用），离开后回到链接的手形或默认箭头。
   - 拖动中只管拖：不更新悬停，不查链接，指针离开分隔条也继续拖。松开、或者拖到一半失焦，就停在当时的宽度。
   - 状态文件的路径在 `Session::new` 里定（单元测试里是 None，要用的测试自己给临时目录，不碰真实的 HOME），窗口建好时（`attach_window`）读一次。
-  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。
+  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。前端报了连击次数而且是单击时照常交给标题栏（点完开关马上拖窗口）。【限制】winit 前端不报连击次数，所以 winit 版在这个间隔里仍会吞掉单击；到 4a 标题栏和 tab 栏换成原生视图，Swift 直接拿到 clickCount，这个问题随之解决（kelp-f6 2026-10-21 定，记进 backlog）。
 - **状态文件**（kelp-f6 2026-10-21 定的方案，`state_file.rs`）：
   - 路径是 `$XDG_STATE_HOME/kelp/state.toml`，没设时是 `~/.local/state/kelp/state.toml`；`XDG_STATE_HOME` 不是绝对路径时按规范忽略。macOS 也一样，和配置走 XDG 一致。
   - 内容是第一行说明，加上 `[sidebar]` 下的 `width`（整数 pt）和 `collapsed`。
