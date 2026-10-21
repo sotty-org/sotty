@@ -8,6 +8,12 @@
 //! 它的 key equivalent（按键不会再到视图的 keyDown，`tests/macos_menu.rs` 有回归测试），
 //! 所以"不可用时把按键交给终端"的命令不能装 key equivalent（`docs/design/kelp-shell.md` §10.3）。
 //!
+//! AppKit 匹配 key equivalent 时不看 Shift：菜单里装了 Cmd+Shift+Return，按 Cmd+Return 也会触发，
+//! 而且排在前面的这一项会抢在正好是 Cmd+Return 的项前面。字母和符号靠字符本身区分（Cmd+Shift+T
+//! 的字符是 "T"），出问题的是 Return、空格这些按不按 Shift 字符都一样的键。事件带 Function 位时
+//! （方向键、PageUp）实测 AppKit 会比 Shift，但这里不依赖这一点。所以主菜单是 `KelpMainMenu`，
+//! 匹配前把只差 Shift 的项暂时藏起来（见 [`shift_only_mismatch`]）。
+//!
 //! 正在输入框里打字时（比如 Rename tab 的 sheet），Cmd+C/V/X/A 要作用在输入框上，不能变成
 //! 终端的复制粘贴：这时这几个快捷键改发标准的 `copy:` 等给 first responder（见
 //! [`text_editing_action`]）。
@@ -16,7 +22,9 @@ use objc2::ClassType;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSText};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSText,
+};
 use objc2_foundation::{NSObjectProtocol, NSString};
 
 use crate::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole};
@@ -70,6 +78,89 @@ define_class!(
     }
 );
 
+define_class!(
+    // SAFETY: NSMenu 允许子类化；只重写 performKeyEquivalent:，最后还是交给 super。
+    // KelpMainMenu 不实现 Drop。
+    #[unsafe(super(NSMenu))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "KelpMainMenu"]
+    struct MainMenu;
+
+    impl MainMenu {
+        /// NSApp 把带 Command 的按键交给主菜单时调用。只差 Shift 的项先去掉 key equivalent，
+        /// super 匹配完再装回去，所以它们既不会触发，也不会抢在严格匹配的项前面。
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let hidden = hide_shift_only_mismatches(self, event);
+            // SAFETY: 调 NSMenu 自己的实现，参数原样传过去。
+            let handled: bool = unsafe { msg_send![super(self), performKeyEquivalent: event] };
+            // 藏起来的项的 key 都等于事件的字符；修饰键没动过。
+            if let Some(key) = event.charactersIgnoringModifiers() {
+                for item in &hidden {
+                    item.setKeyEquivalent(&key);
+                }
+            }
+            handled
+        }
+    }
+);
+
+impl MainMenu {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// 把各个菜单里和 `event` 只差 Shift 的项的 key equivalent 清掉，返回这些项。子菜单里的子菜单
+/// （Services）不是 Kelp 建的，不动。
+fn hide_shift_only_mismatches(menubar: &NSMenu, event: &NSEvent) -> Vec<Retained<NSMenuItem>> {
+    let mut hidden = Vec::new();
+    // 菜单里装的项都带 Command（见 `entry_item`），不带 Command 的按键（平时打字）不用看。
+    let flags = event.modifierFlags();
+    if event.r#type() != NSEventType::KeyDown || !flags.contains(NSEventModifierFlags::Command) {
+        return hidden;
+    }
+    let Some(key) = event.charactersIgnoringModifiers() else {
+        return hidden;
+    };
+    let key = key.to_string();
+    for menu in menubar.itemArray().iter().filter_map(|top| top.submenu()) {
+        for item in menu.itemArray().iter() {
+            if !item.hasSubmenu()
+                && shift_only_mismatch(
+                    &item.keyEquivalent().to_string(),
+                    item.keyEquivalentModifierMask(),
+                    &key,
+                    flags,
+                )
+            {
+                item.setKeyEquivalent(&NSString::from_str(""));
+                hidden.push(item);
+            }
+        }
+    }
+    hidden
+}
+
+/// 菜单项的 key equivalent 和按键是不是只差 Shift：AppKit 会把这种当成匹配，Kelp 不要。
+/// 键要逐字相等（AppKit 本来就这样比），Command、Option、Control 要相同；事件里的
+/// Caps Lock、数字键盘、功能键这些位不算。
+fn shift_only_mismatch(
+    item_key: &str,
+    item_mask: NSEventModifierFlags,
+    event_key: &str,
+    event_flags: NSEventModifierFlags,
+) -> bool {
+    let relevant = NSEventModifierFlags::Command
+        | NSEventModifierFlags::Shift
+        | NSEventModifierFlags::Option
+        | NSEventModifierFlags::Control;
+    !item_key.is_empty()
+        && item_key == event_key
+        && (item_mask & relevant) ^ (event_flags & relevant) == NSEventModifierFlags::Shift
+}
+
 impl MenuTarget {
     pub(super) fn new(
         mtm: MainThreadMarker,
@@ -89,7 +180,7 @@ impl MenuTarget {
 /// 已安装的菜单栏。drop 之后菜单项还在，但点击不再有反应，所以 app 要一直持有它。
 pub struct MenuBar {
     _target: Retained<MenuTarget>,
-    _menu: Retained<NSMenu>,
+    _menu: Retained<MainMenu>,
 }
 
 impl MenuBar {
@@ -121,7 +212,7 @@ impl MenuBar {
         );
         let app = NSApplication::sharedApplication(mtm);
 
-        let menubar = NSMenu::new(mtm);
+        let menubar = MainMenu::new(mtm);
         menubar.addItem(&submenu_item(mtm, &app_menu(mtm, &app, &target, spec)));
         for menu in &spec.menus {
             let ns_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(&menu.title));
@@ -341,6 +432,32 @@ fn empty() -> NSEventModifierFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_shift_difference_is_a_mismatch() {
+        let cmd = NSEventModifierFlags::Command;
+        let shift = NSEventModifierFlags::Shift;
+        let ret = "\r";
+        assert!(shift_only_mismatch(ret, cmd | shift, ret, cmd));
+        assert!(shift_only_mismatch(ret, cmd, ret, cmd | shift));
+        assert!(!shift_only_mismatch(ret, cmd | shift, ret, cmd | shift));
+        // 方向键的事件带 NumericPad 和 Function 位，Caps Lock 也可能开着，这些不算。
+        let pad = NSEventModifierFlags::NumericPad
+            | NSEventModifierFlags::Function
+            | NSEventModifierFlags::CapsLock;
+        assert!(!shift_only_mismatch("\u{F702}", cmd, "\u{F702}", cmd | pad));
+        assert!(shift_only_mismatch(
+            "\u{F702}",
+            cmd | shift,
+            "\u{F702}",
+            cmd | pad
+        ));
+        // 差的不只是 Shift，或者键不同，都轮不到这里管（AppKit 自己就不会匹配）。
+        let opt = NSEventModifierFlags::Option;
+        assert!(!shift_only_mismatch("k", cmd | opt | shift, "k", cmd));
+        assert!(!shift_only_mismatch("D", cmd | shift, "d", cmd));
+        assert!(!shift_only_mismatch("", cmd | shift, "", cmd));
+    }
 
     #[test]
     fn standard_edit_shortcuts() {
