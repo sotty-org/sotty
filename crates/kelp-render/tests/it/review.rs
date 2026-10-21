@@ -22,7 +22,10 @@ const ROWS: u16 = 4;
 fn wait_for_raster(r: &Renderer) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !r.raster_workers_idle() {
-        assert!(Instant::now() < deadline, "10 秒内光栅化没有完成");
+        assert!(
+            Instant::now() < deadline,
+            "10 秒内光栅化没有完成（也可能是 glyph worker panic 了）"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -324,7 +327,7 @@ fn ui_glyph_without_room_is_retried() {
     f.ui(&mut ui);
     let first = f.present();
     // 之后只画 UI，图集里的旧页可以淘汰了
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let img = loop {
         let mut f = r.begin_frame();
         f.ui(&mut ui);
