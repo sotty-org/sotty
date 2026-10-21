@@ -10,6 +10,8 @@ kelp-core = { path = "../kelp-core" }
 memchr = "2.8.3"
 # kitty graphics 的 o=z（zlib）解压，带输出上限。
 miniz_oxide = "0.8.9"
+# ground 状态整段文本的 UTF-8 校验（解析器补丁 P-6）。
+simdutf8 = "0.1.5"
 
 [dev-dependencies]
 # 只给 examples/parser_bench.rs 做对照：上游 vte 和 fork 的吞吐对比。

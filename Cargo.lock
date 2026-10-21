@@ -1193,12 +1193,14 @@ dependencies = [
 name = "kelp-platform"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "block2 0.6.2",
  "kelp-appcore",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "tempfile",
  "winit",
 ]
 
@@ -1274,6 +1276,7 @@ dependencies = [
  "kelp-core",
  "memchr",
  "miniz_oxide 0.8.9",
+ "simdutf8",
  "vte",
 ]
 

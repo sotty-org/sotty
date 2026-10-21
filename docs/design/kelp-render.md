@@ -466,9 +466,11 @@ impl Renderer {
     pub fn render(&mut self, pane: &mut PaneView, snap: &mut RenderSnapshot) -> FrameOutcome;
 }
 
-/// 每个 pane 一个：实例缓冲、脏行、上次画的光标、选区和悬停链接。切 tab 时换一个，以后的分屏也一样。
+/// 每个 pane 一个：实例缓冲、脏行、上次画的光标、选区和悬停链接。切 tab 时换一个，分屏时每个 pane 一个。
 impl PaneView {
     pub fn set_hovered_link(&mut self, link: Option<HyperlinkId>);  // id 来自 TerminalCore::hit_test
+    /// 分屏时是不是活动 pane，默认是。实际有没有焦点 = Renderer::set_focused 且这里是 true（splits.md §3）
+    pub fn set_focused(&mut self, focused: bool);
     pub fn set_cursor_blink_on(&mut self, on: bool);
     pub fn set_text_blink_on(&mut self, on: bool);              // SGR 5，和光标同周期
     pub fn has_blinking_text(&self) -> bool;                     // 没有就不安排文字闪烁的唤醒
@@ -480,6 +482,11 @@ pub enum FrameOutcome {
     NeedsRedraw(PaneStats),         // 画了，但还有字形在 worker 里，请再请求一帧
 }
 ```
+
+- 一帧画几个 pane（分屏，`docs/design/splits.md`）时：
+  - `FrameOutcome` 里的统计是所有 pane 的合计；
+  - 清屏色取第一个 pane 的默认背景。之后的 pane 背景不同时（程序用 OSC 11 改过），`Frame::pane` 先用它自己的背景色填满 `rect`。颜色相同时不填，不多画一遍。
+  - 测试在 `tests/splits.rs`，golden 是 `splits.png`。
 
 `kelp-render` 只依赖 `wgpu`（它重新导出了 `raw-window-handle`），**不依赖 winit**。UI 已定为混合模式（`docs/design/kelp-core.md` 末尾）：窗口、菜单、通知、无障碍用原生，tab 栏、侧栏、会话面板用 wgpu 自绘，所以 Renderer 提供 §7.4 的 UI 图层。
 

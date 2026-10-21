@@ -1,0 +1,206 @@
+//! 分屏：一帧画两个 pane（`docs/design/splits.md` §3）。只有活动 pane 画实心光标；每个 pane 的
+//! 底色跟着自己的调色板走；`FrameOutcome` 的统计是所有 pane 的合计。
+#![cfg(target_os = "macos")]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use kelp_core::{Cell, CursorShape, Palette, RenderSnapshot, Rgb, ViewPoint};
+use kelp_render::ui::Rect;
+use kelp_render::{
+    FontConfig, FrameOutcome, GlyphConfig, GpuContext, PaneStats, PaneView, RenderConfig, Renderer,
+};
+
+const SCALE: f32 = 2.0;
+/// 逻辑像素
+const PADDING: f32 = 4.0;
+
+struct Split {
+    r: Renderer,
+    rects: [Rect; 2],
+    /// 第一个格子的左上角，物理像素
+    origins: [(usize, usize); 2],
+    cell: (usize, usize),
+}
+
+/// 左右两个 pane，每个 8x3 格，右边多出几个物理像素（除不尽格宽的边缘）
+fn split() -> Split {
+    let cfg = RenderConfig {
+        font: FontConfig {
+            family: "Menlo".into(),
+            size_pt: 12.0,
+            cell_height: 1.0,
+            fallback: Vec::new(),
+            language: None,
+            thicken: false,
+        },
+        padding: PADDING,
+        glyphs: GlyphConfig {
+            sync_budget: Duration::from_secs(5),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut r = Renderer::new_offscreen(
+        GpuContext::new().unwrap(),
+        (1, 1),
+        SCALE as f64,
+        cfg,
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let m = r.cell_metrics();
+    let pad = (PADDING * SCALE) as u32;
+    let pane_w = 8 * m.cell_w as u32 + 2 * pad + 6;
+    let pane_h = 3 * m.cell_h as u32 + 2 * pad;
+    r.resize((2 * pane_w, pane_h));
+    let (w, h) = (pane_w as f32 / SCALE, pane_h as f32 / SCALE);
+    let rects = [Rect::new(0.0, 0.0, w, h), Rect::new(w, 0.0, w, h)];
+    for rect in rects {
+        let g = r.grid_size_for(rect);
+        assert_eq!((g.cols, g.rows), (8, 3));
+    }
+    let pad = pad as usize;
+    Split {
+        r,
+        rects,
+        origins: [(pad, pad), (pane_w as usize + pad, pad)],
+        cell: (m.cell_w as usize, m.cell_h as usize),
+    }
+}
+
+fn snapshot(bg: Rgb) -> RenderSnapshot {
+    let mut s = RenderSnapshot::default();
+    s.reset(8, 3);
+    s.palette = Palette {
+        bg,
+        fg: Rgb {
+            r: 230,
+            g: 230,
+            b: 230,
+        },
+        cursor: None,
+        ..Palette::xterm()
+    };
+    s.rows[0].cells[0] = Cell {
+        ch: 'a',
+        ..Cell::BLANK
+    };
+    s.cursor.visible = true;
+    s.cursor.shape = CursorShape::Block;
+    s.cursor.point = ViewPoint { row: 1, col: 2 };
+    s
+}
+
+const DARK: Rgb = Rgb { r: 0, g: 0, b: 0 };
+
+/// 画一帧，返回每个 pane 的统计和整帧的统计
+fn frame(
+    s: &mut Split,
+    panes: &mut [PaneView; 2],
+    snaps: &mut [RenderSnapshot; 2],
+) -> ([PaneStats; 2], PaneStats) {
+    let mut f = s.r.begin_frame();
+    let a = f.pane(&mut panes[0], &mut snaps[0], s.rects[0]);
+    let b = f.pane(&mut panes[1], &mut snaps[1], s.rects[1]);
+    match f.present() {
+        FrameOutcome::Presented(st) | FrameOutcome::NeedsRedraw(st) => ([a, b], st),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn pixel(s: &Split, (x, y): (usize, usize)) -> Rgb {
+    let (w, _, px) = s.r.read_offscreen().unwrap();
+    let i = (y * w as usize + x) * 4;
+    Rgb {
+        r: px[i],
+        g: px[i + 1],
+        b: px[i + 2],
+    }
+}
+
+/// 第 `pane` 个 pane 里光标格子的中心
+fn cursor_center(s: &Split, pane: usize) -> (usize, usize) {
+    let (x0, y0) = s.origins[pane];
+    let (cw, ch) = s.cell;
+    (x0 + 2 * cw + cw / 2, y0 + ch + ch / 2)
+}
+
+#[test]
+fn only_the_focused_pane_draws_a_solid_cursor() {
+    let mut s = split();
+    let mut panes = [PaneView::default(), PaneView::default()];
+    let mut snaps = [snapshot(DARK), snapshot(DARK)];
+    panes[1].set_focused(false);
+    frame(&mut s, &mut panes, &mut snaps);
+    // 实心块把格子填成光标色（前景色）；空心框只有边，格子中心还是背景
+    assert!(
+        pixel(&s, cursor_center(&s, 0)).g > 200,
+        "活动 pane 是实心块"
+    );
+    assert_eq!(
+        pixel(&s, cursor_center(&s, 1)),
+        DARK,
+        "另一个 pane 是空心框"
+    );
+    let (x0, y0) = s.origins[1];
+    let (cw, ch) = s.cell;
+    assert!(
+        pixel(&s, (x0 + 2 * cw + cw / 2, y0 + ch)).g > 200,
+        "空心框的上边要画出来"
+    );
+
+    // 焦点换过去：只重建光标那一行
+    panes[0].set_focused(false);
+    panes[1].set_focused(true);
+    let ([a, b], _) = frame(&mut s, &mut panes, &mut snaps);
+    assert_eq!(pixel(&s, cursor_center(&s, 0)), DARK);
+    assert!(pixel(&s, cursor_center(&s, 1)).g > 200);
+    assert_eq!((a.rows_rebuilt, b.rows_rebuilt), (1, 1), "{a:?} {b:?}");
+}
+
+#[test]
+fn each_pane_fills_its_rect_with_its_own_background() {
+    let mut s = split();
+    let blue = Rgb {
+        r: 10,
+        g: 20,
+        b: 120,
+    };
+    let red = Rgb {
+        r: 150,
+        g: 30,
+        b: 30,
+    };
+    let mut panes = [PaneView::default(), PaneView::default()];
+    let mut snaps = [snapshot(blue), snapshot(red)];
+    for snap in &mut snaps {
+        snap.cursor.visible = false;
+    }
+    frame(&mut s, &mut panes, &mut snaps);
+    let (cw, ch) = s.cell;
+    for (k, bg) in [(0, blue), (1, red)] {
+        let (x0, y0) = s.origins[k];
+        // padding 的左上角、空白格子、右边除不尽格宽的边缘
+        let right = (s.rects[k].x + s.rects[k].w) * SCALE;
+        for p in [
+            (x0 - 1, y0 - 1),
+            (x0 + 5 * cw + cw / 2, y0 + 2 * ch + ch / 2),
+            (right as usize - 2, y0 + ch),
+        ] {
+            assert_eq!(pixel(&s, p), bg, "pane {k} 的 {p:?}");
+        }
+    }
+}
+
+#[test]
+fn frame_stats_add_up_all_panes() {
+    let mut s = split();
+    let mut panes = [PaneView::default(), PaneView::default()];
+    let mut snaps = [snapshot(DARK), snapshot(DARK)];
+    let ([a, b], total) = frame(&mut s, &mut panes, &mut snaps);
+    assert_eq!((a.rows_rebuilt, b.rows_rebuilt), (3, 3), "第一帧整屏重建");
+    assert_eq!(total.rows_rebuilt, 6, "{total:?}");
+    assert_eq!(total.upload_bytes, a.upload_bytes + b.upload_bytes);
+    assert!(total.full);
+}
