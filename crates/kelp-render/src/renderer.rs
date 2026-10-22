@@ -219,6 +219,10 @@ pub struct Renderer {
     backoff: Backoff,
     /// 改尺寸后在这个时刻之前同步 present（gpu/layer.rs），之后切回异步
     resize_sync_until: Option<Instant>,
+    /// 宿主要求同步 present（[`Renderer::set_present_with_transaction`]）
+    transaction_present: bool,
+    /// 上一帧给 layer 设的 `presentsWithTransaction`，变了才再设（`resize` 会直接把它设成 true）
+    present_sync: bool,
     /// app 用 `set_occluded` 告知的遮挡状态
     hidden: bool,
     last_clear: Rgb,
@@ -562,6 +566,8 @@ impl Renderer {
             occluded: false,
             backoff: Backoff::default(),
             resize_sync_until: None,
+            transaction_present: false,
+            present_sync: false,
             hidden: false,
             last_clear: theme_bg,
             images,
@@ -682,6 +688,13 @@ impl Renderer {
         }
         self.cfg.background_opacity = opacity;
         self.sync_alpha_mode();
+    }
+
+    /// 宿主在 Metal 层下面摆了跟着画面动的 view（玻璃侧栏滑动、拖宽时，kelp-render.md §7.7）：打开时
+    /// present 走 Core Animation 事务，和同一轮里改的 view frame 一起上屏。和改尺寸时的同步 present
+    /// 共用 `presentsWithTransaction`，两边都不要了才切回异步。下一帧生效
+    pub fn set_present_with_transaction(&mut self, on: bool) {
+        self.transaction_present = on;
     }
 
     /// 见 `RenderConfig::see_through`。下一帧生效，app 要请求重画。surface 的 alpha mode 变了时
@@ -972,18 +985,20 @@ impl Renderer {
                 lost: true,
             };
         }
-        // 改尺寸停下来一会儿以后切回异步 present
+        // 改尺寸停下来一会儿、宿主也不要同步时切回异步 present
         if let Some(t) = self.resize_sync_until
             && now >= t
         {
             self.resize_sync_until = None;
-            #[cfg(target_os = "macos")]
-            if let Target::Surface { surface, .. } = &self.target {
-                crate::gpu::layer::with_layer(surface, |l| {
-                    crate::gpu::layer::set_resizing(l, false)
-                });
-            }
         }
+        let sync = self.resize_sync_until.is_some() || self.transaction_present;
+        #[cfg(target_os = "macos")]
+        if sync != self.present_sync
+            && let Target::Surface { surface, .. } = &self.target
+        {
+            crate::gpu::layer::with_layer(surface, |l| crate::gpu::layer::set_resizing(l, sync));
+        }
+        self.present_sync = sync;
         self.glyphs.begin_frame();
         self.images.begin_frame(&self.ctx.device, &self.ctx.queue);
         self.frame_no += 1;

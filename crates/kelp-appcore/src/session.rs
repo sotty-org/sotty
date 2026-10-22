@@ -309,8 +309,10 @@ struct WindowState {
     glass_available: bool,
     /// 上次发出去的 [`WindowEffect::SetBackdrop`]，没发过时是默认的 (false, None)。
     backdrop: (bool, Option<Rect>),
-    /// 玻璃侧栏开着时侧栏的矩形，画帧时挖空它露出下面的玻璃（[`Session::sync_backdrop`]）。
+    /// 这一帧挖空的侧栏矩形，露出下面的玻璃（[`Session::sync_backdrop`]）。
     glass: Option<Rect>,
+    /// 让渲染器打开了 `see_through`。
+    see_through: bool,
 }
 
 pub struct Session {
@@ -4245,6 +4247,7 @@ impl Session {
             glass_available: false,
             backdrop: (false, None),
             glass: None,
+            see_through: false,
         });
         Ok(())
     }
@@ -4363,13 +4366,13 @@ impl Session {
         };
         if w.glass_available != on {
             w.glass_available = on;
-            self.sync_backdrop();
+            // 画帧时按那一帧的布局同步（[`Session::sync_backdrop`]）
             self.redraw();
         }
     }
 
     /// 把生效的背景不透明度（配置的值，暂时退回不透明时是 1）交给渲染器；变了就让窗口跟着切换
-    /// opaque，并重画一帧。模糊跟着不透明度走，一起同步。
+    /// opaque，并重画一帧。模糊跟着不透明度走，画帧时同步（[`Session::sync_backdrop`]）。
     fn sync_background_opacity(&mut self) {
         let Some(w) = &mut self.window else { return };
         let want = if w.force_opaque {
@@ -4385,27 +4388,69 @@ impl Session {
                 .push_window(w.id, window_background(&w.renderer));
             self.redraw();
         }
-        self.sync_backdrop();
     }
 
-    /// Metal 层下面的背景（[`WindowEffect::SetBackdrop`]），和上次发的不同时才发。模糊只在默认背景
-    /// 实际透明时开（渲染器不支持透明、全屏、"减少透明度"时都不开）。
+    /// Metal 层下面的背景（[`WindowEffect::SetBackdrop`]），和上次发的不同时才发。只在画帧开头调：
+    /// 这时 `w.chrome` 是这一帧画的布局，侧栏可能滑到一半。别处改了相关状态只要求重画。
     ///
-    /// 玻璃侧栏按 `w.chrome` 定：画帧时那是这一帧画的布局，侧栏可能滑到一半。设置开着、前端说能用、
-    /// 侧栏展开着时，渲染器打开 `see_through`；它真的透得出去时记下 `w.glass`，画帧时挖空侧栏。
+    /// 模糊只在默认背景实际透明时开（渲染器不支持透明、全屏、"减少透明度"时都不开）。
+    ///
+    /// 玻璃侧栏：设置开着、前端说能用、侧栏展开着时要玻璃。渲染器打开 `see_through`、真的透得出去时
+    /// 记下 `w.glass`，这一帧挖空侧栏。layer 的 opaque 随 CA 事务生效，可能比 Metal 帧晚一步，洞被
+    /// 当成不透明合成就是一帧黑（【推断】，a5b 复查提出）。所以 opaque 和非 opaque 之间切换时隔一帧
+    /// 实底：打开时这一帧先切非 opaque、不挖洞，下一帧再挖；关掉时这一帧先画实底、玻璃留着，下一帧
+    /// 再切回 opaque、撤掉玻璃。
+    ///
+    /// 侧栏滑动、拖动时玻璃的 frame 每帧在变，这时 present 走 CA 事务（渲染器的
+    /// `set_present_with_transaction`），和同一轮里发出的 frame 一起上屏。
     fn sync_backdrop(&mut self) {
+        let moving = self.sidebar_anim.is_some()
+            || self.sidebar_drag.is_some()
+            || self.sidebar_collapsing.is_some();
         let Some(w) = &mut self.window else { return };
         let strip = w.chrome.tab_strip;
-        let wanted = self.config.window.sidebar_glass
+        let wanted = (self.config.window.sidebar_glass
             && w.glass_available
             && w.chrome.sidebar.is_some()
             // 折叠时侧栏宽 0
-            && strip.w > 0.0;
-        w.renderer.set_see_through(wanted);
-        w.glass = (wanted && w.renderer.see_through()).then_some(strip);
+            && strip.w > 0.0)
+            .then_some(strip);
+        let mut again = false;
+        let hole = match wanted {
+            Some(strip) if w.see_through => w.renderer.see_through().then_some(strip),
+            Some(_) => {
+                w.renderer.set_see_through(true);
+                w.see_through = true;
+                again = true;
+                None
+            }
+            None if w.glass.is_some() => {
+                again = true;
+                None
+            }
+            None => {
+                w.renderer.set_see_through(false);
+                w.see_through = false;
+                None
+            }
+        };
+        w.glass = hole;
         let opaque = w.renderer.background_alpha() >= 1.0;
         let blur = self.config.window.background_blur && !opaque;
-        let glass = w.glass.map(|r| glass_frame(r, w.chrome.placement, opaque));
+        let glass = match wanted {
+            // 洞还没挖的那一帧，玻璃在实底下面，看不见
+            Some(strip) => w
+                .renderer
+                .see_through()
+                .then(|| glass_frame(strip, w.chrome.placement, opaque)),
+            None if again => w.backdrop.1,
+            None => None,
+        };
+        w.renderer
+            .set_present_with_transaction(moving && glass.is_some());
+        if again {
+            w.frame_wanted.set(true);
+        }
         let want = (blur, glass);
         if w.backdrop != want {
             w.backdrop = want;
@@ -6978,6 +7023,8 @@ mod tests {
         modes: Arc<std::sync::Mutex<kelp_core::Modes>>,
         /// 快照里的选区，画下一帧时进快照。
         span: Arc<std::sync::Mutex<Option<kelp_core::SelectionSpan>>>,
+        /// OSC 11 改过的默认背景色，画下一帧时进快照。
+        bg: Arc<std::sync::Mutex<Option<kelp_core::Rgb>>>,
     }
 
     #[cfg(unix)]
@@ -7040,6 +7087,7 @@ mod tests {
         let calls = core.calls.clone();
         let modes = core.modes.clone();
         let span = core.span.clone();
+        let bg = core.bg.clone();
         let gate = WakeupGate::default();
         let pane_id = app.panes.alloc();
         let listener = ProxyListener {
@@ -7066,6 +7114,7 @@ mod tests {
             calls,
             modes,
             span,
+            bg,
         };
         (pane, fake)
     }
@@ -7595,12 +7644,14 @@ mod tests {
     }
 
     /// 背景模糊（kelp-render.md §7.7）只在默认背景实际透明时开：配置打开、不透明度小于 1、没有暂时
-    /// 退回不透明。默认设置一次 SetBackdrop 也不发（前端也就不建这一层），之后只在变化时发。
+    /// 退回不透明。默认设置一次 SetBackdrop 也不发（前端也就不建这一层），之后只在变化时发。画帧时
+    /// 才同步。
     #[test]
     fn background_blur_follows_the_effective_opacity() {
         let clip = clipboard();
         let mut h = offscreen(session(&clip, Arc::new(NoWake)));
         let backdrops = |h: &mut Offscreen| {
+            h.app.render();
             let mut sent = Vec::new();
             drain(&mut h.app, |effect| {
                 if let Effect::Window(WIN, WindowEffect::SetBackdrop { blur, glass }) = effect {
@@ -7631,7 +7682,8 @@ mod tests {
 
     /// 玻璃侧栏（kelp-render.md §7.7）：设置开着、前端说能用、侧栏展开时，layer 改成非 opaque，玻璃
     /// 的 frame 跟着这一帧画的侧栏走（拖到待收起时侧栏往外退），侧栏不画底色。任何一个条件不满足，
-    /// 都回到纯色侧栏和 opaque 的 layer。只在变化时发 SetBackdrop。
+    /// 都回到纯色侧栏和 opaque 的 layer。opaque 和非 opaque 之间切换时隔一帧实底，并要下一帧。
+    /// 只在变化时发 SetBackdrop；侧栏在动时 present 走 CA 事务。
     #[test]
     #[cfg(target_os = "macos")]
     fn the_glass_sidebar_follows_the_drawn_strip() {
@@ -7646,8 +7698,17 @@ mod tests {
             w: r.w + GLASS_MARGIN,
             ..r
         };
-        // 画一帧，返回这一帧发的 SetBackdrop、layer 是否 opaque、侧栏底色的 alpha
+        let solid = {
+            let w = h.app.window.as_ref().unwrap();
+            chrome_colors(&w.renderer.theme().ui, w.focused, false)
+                .tab_bar_bg
+                .a
+        };
+        assert_ne!(solid, 0);
+        // 画一帧，返回这一帧发的 SetBackdrop、layer 是否 opaque、侧栏底色的 alpha，以及画完后要不要
+        // 下一帧（别的原因也可能要，所以只在切换时检查）
         let step = |h: &mut Offscreen| {
+            h.app.take_frames_wanted(&mut Vec::new());
             h.app.render();
             let mut sent = Vec::new();
             drain(&mut h.app, |effect| {
@@ -7657,30 +7718,45 @@ mod tests {
             });
             let w = h.app.window.as_ref().unwrap();
             let bg = w.tab_bar.as_ref().unwrap().colors.tab_bar_bg.a;
-            (sent, h._layer.isOpaque(), bg)
+            let mut wanted = Vec::new();
+            h.app.take_frames_wanted(&mut wanted);
+            ((sent, h._layer.isOpaque(), bg), wanted == [WIN])
         };
-        let solid = {
-            let w = h.app.window.as_ref().unwrap();
-            chrome_colors(&w.renderer.theme().ui, w.focused, false)
-                .tab_bar_bg
-                .a
+        // 打开：先切非 opaque、发玻璃，侧栏还是实底；下一帧挖洞
+        let turn_on = |h: &mut Offscreen, frame: Rect, case: &str| {
+            let (first, again) = step(h);
+            assert_eq!(first, (vec![(false, Some(frame))], false, solid), "{case}");
+            assert!(again, "{case}");
+            assert_eq!(step(h).0, (vec![], false, 0), "{case}");
         };
-        assert_ne!(solid, 0);
-        assert_eq!(step(&mut h), (vec![], true, solid), "前端还没说能用");
+        // 关掉：先画实底、玻璃留着；下一帧切回 opaque、撤掉玻璃
+        let turn_off = |h: &mut Offscreen, case: &str| {
+            let (first, again) = step(h);
+            assert_eq!(first, (vec![], false, solid), "{case}");
+            assert!(again, "{case}");
+            assert_eq!(step(h).0, (vec![(false, None)], true, solid), "{case}");
+        };
+        assert_eq!(step(&mut h).0, (vec![], true, solid), "前端还没说能用");
 
         h.app.set_glass_available(WIN, true);
-        assert_eq!(step(&mut h), (vec![(false, Some(margin(strip)))], false, 0));
-        assert_eq!(step(&mut h), (vec![], false, 0), "没变时不重发");
+        turn_on(&mut h, margin(strip), "能用了");
+        assert_eq!(step(&mut h).0, (vec![], false, 0), "没变时不重发");
+        assert!(!h._layer.presentsWithTransaction());
 
-        // 拖到待收起：侧栏往外退 50，宽度不变
+        // 拖到待收起：侧栏往外退 50，宽度不变；在动，present 走事务
         h.app.sidebar_collapsing = Some(50.0);
         let out = Rect {
             x: strip.x - 50.0,
             ..strip
         };
-        assert_eq!(step(&mut h), (vec![(false, Some(margin(out)))], false, 0));
+        assert_eq!(step(&mut h).0, (vec![(false, Some(margin(out)))], false, 0));
+        assert!(h._layer.presentsWithTransaction());
         h.app.sidebar_collapsing = None;
-        assert_eq!(step(&mut h), (vec![(false, Some(margin(strip)))], false, 0));
+        assert_eq!(
+            step(&mut h).0,
+            (vec![(false, Some(margin(strip)))], false, 0)
+        );
+        assert!(!h._layer.presentsWithTransaction());
 
         // 背景透明：不伸余量，模糊照常
         h.app.config.window.background_blur = true;
@@ -7689,20 +7765,20 @@ mod tests {
             window: true,
             ..Default::default()
         });
-        assert_eq!(step(&mut h), (vec![(true, Some(strip))], false, 0));
+        assert_eq!(step(&mut h).0, (vec![(true, Some(strip))], false, 0));
         h.app.config.window.background_blur = false;
         h.app.config.window.background_opacity = 1.0;
         h.app.apply_config(&reload::Changes {
             window: true,
             ..Default::default()
         });
-        assert_eq!(step(&mut h), (vec![(false, Some(margin(strip)))], false, 0));
+        assert_eq!(
+            step(&mut h).0,
+            (vec![(false, Some(margin(strip)))], false, 0)
+        );
 
         // 设置热重载，并要一帧
-        for (glass, want) in [
-            (false, (vec![(false, None)], true, solid)),
-            (true, (vec![(false, Some(margin(strip)))], false, 0)),
-        ] {
+        let reload = |h: &mut Offscreen, glass: bool| {
             h.app.take_frames_wanted(&mut Vec::new());
             h.app.config.window.sidebar_glass = glass;
             h.app.apply_config(&reload::Changes {
@@ -7712,21 +7788,31 @@ mod tests {
             let mut wanted = Vec::new();
             h.app.take_frames_wanted(&mut wanted);
             assert_eq!(wanted, [WIN], "{glass}");
-            assert_eq!(step(&mut h), want, "{glass}");
-        }
+        };
+        reload(&mut h, false);
+        turn_off(&mut h, "设置关掉");
+        reload(&mut h, true);
+        turn_on(&mut h, margin(strip), "设置打开");
 
         // 收起（直接到位）、展开
         h.app.set_reduce_motion(true);
         h.app.perform(Action::ToggleSidebar);
-        assert_eq!(step(&mut h), (vec![(false, None)], true, solid));
+        turn_off(&mut h, "收起");
         h.app.perform(Action::ToggleSidebar);
-        assert_eq!(step(&mut h), (vec![(false, Some(margin(strip)))], false, 0));
+        turn_on(&mut h, margin(strip), "展开");
 
-        // "减少透明度"：前端说不能用了
+        // "减少透明度"：前端说不能用了。画帧之外只要求重画，等画帧时按那一帧的布局同步
         h.app.set_glass_available(WIN, false);
-        assert_eq!(step(&mut h), (vec![(false, None)], true, solid));
+        assert!(h.app.window.as_ref().unwrap().glass.is_some());
+        turn_off(&mut h, "减少透明度");
         h.app.set_glass_available(WIN, true);
-        step(&mut h);
+        turn_on(&mut h, margin(strip), "恢复");
+
+        // 关到一半又打开：layer 还是非 opaque，直接挖洞
+        h.app.set_glass_available(WIN, false);
+        assert_eq!(step(&mut h).0, (vec![], false, solid));
+        h.app.set_glass_available(WIN, true);
+        assert_eq!(step(&mut h).0, (vec![], false, 0));
 
         // 上方布局没有侧栏
         h.app.config.window.tab_position = TabPlacement::Top;
@@ -7734,7 +7820,7 @@ mod tests {
             window: true,
             ..Default::default()
         });
-        assert_eq!(step(&mut h), (vec![(false, None)], true, solid));
+        turn_off(&mut h, "上方布局");
     }
 
     /// 玻璃侧栏开着时，画帧把侧栏挖空：侧栏里没画东西的地方全透明，网格照样不透明。关掉后侧栏
@@ -7781,9 +7867,100 @@ mod tests {
         };
         assert_eq!(alphas(&mut h), [255, 255]);
         h.app.set_glass_available(WIN, true);
+        // 第一帧先切非 opaque，侧栏还是实底
+        assert_eq!(alphas(&mut h), [255, 255]);
         assert_eq!(alphas(&mut h), [0, 255]);
         h.app.set_glass_available(WIN, false);
         assert_eq!(alphas(&mut h), [255, 255]);
+        assert_eq!(alphas(&mut h), [255, 255]);
+    }
+
+    /// 玻璃关掉或者用不了时，画出来的和没有玻璃时逐字节一样（a5b 复查：一次性的 A/B 换成留在仓库里
+    /// 的测试）。左、右、上三种布局，不透明度 1 和 0.5，各画四帧：平时、窗口失焦、拖到待收起 50 pt、
+    /// 收起。两个 tab，活动的那个分屏，失焦的 pane 有选区，另一个 pane 用 OSC 11 换了背景。
+    /// 不透明度 1 时整帧没有透明的像素。对照：玻璃打开时左右布局的第一帧不一样，说明比得出差别。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn glass_off_draws_exactly_like_no_glass() {
+        let frames = |placement: TabPlacement, opacity: f32, glass: bool, available: bool| {
+            let clip = clipboard();
+            let mut app = session(&clip, Arc::new(NoWake));
+            app.config.window.tab_position = placement;
+            app.config.window.background_opacity = opacity;
+            app.config.window.sidebar_glass = glass;
+            app.config.cursor.blink = false;
+            let mut h = offscreen_at(app, (1000, 600), 1.0);
+            open_fake_tab(&mut h.app, "exec sleep 30", None);
+            let first = open_fake_tab(&mut h.app, "exec sleep 30", None);
+            let second = split_fake(&mut h.app, first.tab, "exec sleep 30");
+            *first.span.lock().unwrap() = Some(kelp_core::SelectionSpan {
+                start: kelp_core::ViewPoint { col: 0, row: 0 },
+                end: kelp_core::ViewPoint { col: 6, row: 1 },
+                rectangular: false,
+            });
+            *second.bg.lock().unwrap() = Some(kelp_core::Rgb::new(40, 60, 90));
+            let mut cfg = crate::setup::render_config(&h.app.config);
+            // 字形同步画完，几次画帧之间不差字
+            cfg.glyphs.sync_budget = Duration::from_secs(5);
+            let w = h.app.window.as_mut().unwrap();
+            w.renderer = Renderer::new_offscreen(
+                GpuContext::new().unwrap(),
+                (1000, 600),
+                1.0,
+                cfg,
+                Arc::new(|| {}),
+            )
+            .unwrap();
+            h.app.fonts_changed();
+            h.app.set_glass_available(WIN, available);
+            let mut out = Vec::new();
+            let mut shot = |h: &mut Offscreen| {
+                // 两帧：玻璃打开时第二帧才挖洞
+                for _ in 0..2 {
+                    h.app.render();
+                }
+                let w = h.app.window.as_ref().unwrap();
+                out.push(w.renderer.read_offscreen().unwrap().2);
+            };
+            shot(&mut h);
+            h.app.focus_changed(WIN, false);
+            shot(&mut h);
+            h.app.focus_changed(WIN, true);
+            h.app.sidebar_collapsing = Some(50.0);
+            shot(&mut h);
+            h.app.sidebar_collapsing = None;
+            h.app.set_reduce_motion(true);
+            h.app.perform(Action::ToggleSidebar);
+            shot(&mut h);
+            out
+        };
+        for placement in [TabPlacement::Left, TabPlacement::Right, TabPlacement::Top] {
+            for opacity in [1.0, 0.5] {
+                let case = format!("{placement:?} opacity {opacity}");
+                let plain = frames(placement, opacity, false, false);
+                if opacity == 1.0 {
+                    for (i, px) in plain.iter().enumerate() {
+                        assert!(
+                            px.chunks(4).all(|p| p[3] == 255),
+                            "{case} frame {i} has transparent pixels"
+                        );
+                    }
+                }
+                for (glass, available) in [(false, true), (true, false)] {
+                    let got = frames(placement, opacity, glass, available);
+                    for (i, (a, b)) in plain.iter().zip(&got).enumerate() {
+                        assert!(
+                            a == b,
+                            "{case} glass {glass} available {available}: frame {i} differs"
+                        );
+                    }
+                }
+                if opacity == 1.0 && placement != TabPlacement::Top {
+                    let on = frames(placement, opacity, true, true);
+                    assert!(on[0] != plain[0], "{case}: glass on should differ");
+                }
+            }
+        }
     }
 
     /// 改名作用于 tab：tab 里每个 pane 都显示这个名字，焦点换到哪个 pane 都一样。

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use kelp_core::{
     ClearOutcome, ClipboardKind, CursorShape, GridSize, HitInfo, KeyEvent, Modes, MouseEvent,
-    Palette, ProgramStatus, RenderSnapshot, SelectOp, SelectionSpan, TermEvent, TerminalCore,
+    Palette, ProgramStatus, RenderSnapshot, Rgb, SelectOp, SelectionSpan, TermEvent, TerminalCore,
     ViewPoint, ViewportScroll,
 };
 
@@ -36,6 +36,8 @@ pub struct FakeCore {
     pub selection: Arc<Mutex<Option<String>>>,
     /// 快照里的选区（`snapshot` 写进去，`Pane::has_selection` 看它），测试里设。
     pub span: Arc<Mutex<Option<SelectionSpan>>>,
+    /// 程序用 OSC 11 改过的默认背景色，测试里设；None 时快照的调色板不动。
+    pub bg: Arc<Mutex<Option<Rgb>>>,
     events: Vec<TermEvent>,
     /// 等 PTY 线程取走的应答。`set_palette` 放一行 `palette-set`，代替真内核的 997 通知。
     replies: Vec<u8>,
@@ -67,6 +69,9 @@ impl TerminalCore for FakeCore {
 
     fn snapshot(&mut self, snap: &mut RenderSnapshot) {
         snap.selection = *self.span.lock().unwrap();
+        if let Some(bg) = *self.bg.lock().unwrap() {
+            snap.palette.bg = bg;
+        }
     }
 
     fn encode_key(&self, event: &KeyEvent, out: &mut Vec<u8>) -> bool {

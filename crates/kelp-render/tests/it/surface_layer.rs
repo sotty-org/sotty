@@ -75,6 +75,62 @@ fn renderer_drives_a_host_owned_metal_layer() {
     drop(r);
 }
 
+/// 宿主要求同步 present（玻璃侧栏滑动、拖宽时）：和改尺寸的同步 present 共用一个开关，两边都不要了
+/// 才切回异步，都在下一帧生效
+#[test]
+fn the_host_can_ask_for_presents_in_the_transaction() {
+    let layer = CAMetalLayer::new();
+    let ptr = &*layer as *const CAMetalLayer as *mut std::ffi::c_void;
+    // SAFETY: layer 是 CAMetalLayer，活到函数结束，renderer 在它之前 drop
+    let mut r = unsafe {
+        Renderer::new_unsafe(
+            GpuContext::new().unwrap(),
+            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
+            (320, 200),
+            2.0,
+            RenderConfig::default(),
+            Arc::new(|| {}),
+        )
+    }
+    .unwrap();
+    let after_resize_sync = || std::thread::sleep(std::time::Duration::from_millis(350));
+    present_one(&mut r);
+    assert!(!layer.presentsWithTransaction());
+
+    // 只有改尺寸：同步期过了切回异步
+    r.resize((400, 250));
+    present_one(&mut r);
+    assert!(layer.presentsWithTransaction());
+    after_resize_sync();
+    present_one(&mut r);
+    assert!(!layer.presentsWithTransaction());
+    r.set_present_with_transaction(true);
+    assert!(!layer.presentsWithTransaction(), "下一帧才生效");
+    present_one(&mut r);
+    assert!(layer.presentsWithTransaction());
+
+    // 改尺寸的同步期过了，宿主还要：保持
+    r.resize((320, 200));
+    after_resize_sync();
+    present_one(&mut r);
+    assert!(layer.presentsWithTransaction());
+    r.set_present_with_transaction(false);
+    present_one(&mut r);
+    assert!(!layer.presentsWithTransaction());
+
+    // 宿主不要了，改尺寸的同步期还没过：保持到过期
+    r.set_present_with_transaction(true);
+    present_one(&mut r);
+    r.resize((400, 250));
+    r.set_present_with_transaction(false);
+    present_one(&mut r);
+    assert!(layer.presentsWithTransaction());
+    after_resize_sync();
+    present_one(&mut r);
+    assert!(!layer.presentsWithTransaction());
+    drop(r);
+}
+
 /// 透明背景：wgpu 实际报告的非 Opaque 模式让 layer 变成非 opaque，照样能 present；
 /// 不透明度回到 1 时 layer 回到 opaque（和默认的路径一样）
 #[test]
