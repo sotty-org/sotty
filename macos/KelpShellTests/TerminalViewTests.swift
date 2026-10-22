@@ -217,7 +217,7 @@ final class TerminalViewTests: XCTestCase {
     /// 有文件 URL 只交文件；没有时交第一项文字；只有图片、file promise、空的都不收。位置换成原点
     /// 在左上角。pasteboard 是私有的，不碰通用剪贴板。
     func testDropsFilesOrText() {
-        XCTAssertEqual(Set(view.registeredDraggedTypes), [.fileURL, .string])
+        XCTAssertEqual(Set(view.registeredDraggedTypes), [.fileURL, .URL, .string])
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let drag = Drag(board, at: NSPoint(x: 30, y: 260))
@@ -254,6 +254,16 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertEqual(link.entered, .copy)
         XCTAssertTrue(link.taken)
         XCTAssertEqual(recorder.drops, ["text 30,40 https://example.com/a"])
+        // 只带 URL、不带文字：交 URL 的文字。
+        recorder.drops = []
+        let bare = offer {
+            let item = NSPasteboardItem()
+            item.setString("https://example.com/b", forType: .URL)
+            board.writeObjects([item])
+        }
+        XCTAssertEqual(bare.entered, .copy)
+        XCTAssertTrue(bare.taken)
+        XCTAssertEqual(recorder.drops, ["text 30,40 https://example.com/b"])
 
         recorder.drops = []
         let image = offer { board.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png) }
@@ -277,5 +287,31 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertFalse(offer { board.setString("echo hi", forType: .string) }.taken)
         XCTAssertFalse(offer { board.writeObjects([URL(fileURLWithPath: "/tmp") as NSURL]) }.taken)
         XCTAssertEqual(recorder.drops.count, 2)
+    }
+
+    /// attachedSheet 由测试指定：真的挂 sheet 会显示窗口。
+    final class SheetWindow: NSWindow {
+        var shownSheet: NSWindow?
+        override var attachedSheet: NSWindow? { shownSheet }
+    }
+
+    /// 开着 sheet（确认、提示）时 Rust 不收：拖到上面指针不带 + 号。
+    func testNoDropWhileASheetIsOpen() {
+        let sheetWindow = SheetWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled],
+            backing: .buffered, defer: false)
+        sheetWindow.isReleasedWhenClosed = false
+        defer { sheetWindow.close() }
+        sheetWindow.contentView = view
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.setString("echo hi", forType: .string)
+        let drag = Drag(board, at: NSPoint(x: 30, y: 260))
+        XCTAssertEqual(view.draggingEntered(drag), .copy)
+        sheetWindow.shownSheet = NSWindow()
+        XCTAssertEqual(view.draggingEntered(drag), [])
+        XCTAssertEqual(view.draggingUpdated(drag), [])
+        XCTAssertFalse(sheetWindow.isVisible)
     }
 }
