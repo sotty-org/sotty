@@ -368,6 +368,7 @@ esac
         ime_text_reaches_the_shell(&env);
         menus_and_text_queries(&env);
         quit_from_the_menu_asks_once(&env);
+        drops_paste_escaped_paths_and_text(&env);
 
         assert_not_fell_through();
         // 配置和状态都在 argv_json 给的目录里，假 HOME 下面没有建出 XDG 的目录。
@@ -995,6 +996,44 @@ esac
         let seen = wait_for(app, EFFECT_QUIT);
         assert!(seen.iter().all(|s| s.ok.is_none()), "{seen:?}");
         assert_eq!(unsafe { kelp_app_should_terminate(app) }, TERMINATE_NOW);
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+    }
+
+    /// 拖放（`include/kelp.h` 的 `kelp_window_drop_files`、`drop_text`）：拖进来的路径转义后
+    /// 粘贴，shell 按它建出来的文件就是原来那个路径；拖进来的文字照粘贴处理。
+    fn drops_paste_escaped_paths_and_text(env: &Env) {
+        env.set_mode("idle");
+        let (app, win, layer) = started(env, &env.args, 0x5B);
+        let dir = env.root.join("drop dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("it's a file");
+        let path = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        let paths = [std::ptr::null(), path.as_ptr()];
+        unsafe {
+            // 坏的输入：什么也不做。
+            kelp_window_drop_files(win, 400.0, 300.0, std::ptr::null(), 3);
+            kelp_window_drop_files(win, 400.0, 300.0, paths.as_ptr(), 0);
+            kelp_window_drop_files(win, f64::NAN, 300.0, paths.as_ptr(), 2);
+            kelp_window_drop_text(win, 400.0, 300.0, std::ptr::null());
+            kelp_window_drop_text(win, 400.0, 300.0, c"\xff".as_ptr());
+
+            kelp_window_ime_commit(win, c"touch ".as_ptr());
+            kelp_window_drop_files(win, 400.0, 300.0, paths.as_ptr(), paths.len());
+            kelp_window_ime_commit(win, c"\n".as_ptr());
+        }
+        tick_until(app, "the dropped path to be touched", || file.exists());
+
+        let marker = env.root.join("dropped-text");
+        let line = std::ffi::CString::new(format!(": > '{}'", marker.display())).unwrap();
+        unsafe {
+            kelp_window_drop_text(win, 400.0, 300.0, line.as_ptr());
+            kelp_window_ime_commit(win, c"\n".as_ptr());
+        }
+        tick_until(app, "the dropped text to run", || marker.exists());
         unsafe {
             kelp_window_free(win);
             kelp_app_free(app);
