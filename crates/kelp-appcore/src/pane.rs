@@ -496,11 +496,21 @@ impl Pane {
     /// 标记。session 比较前后两次，没变就不重画。不比状态的 `since`：进程探测每次都刷新它，
     /// 画出来的只有 done 看没看过跟它有关，那一点已经在 tab 图标里。
     pub fn agent_view(&self, now: std::time::Instant) -> AgentView {
+        // 逐个字段解构：Status 加了字段时编译器会提醒，要想一想它画不画出来。
+        let status = self.agent.status(now).map(|s| {
+            let kelp_agents::Status {
+                agent,
+                state,
+                since: _,
+                detail,
+                bypass: _,
+                session_id,
+                name,
+            } = s;
+            (agent, state, detail, session_id, name)
+        });
         AgentView {
-            status: self
-                .agent
-                .status(now)
-                .map(|s| (s.agent, s.state, s.detail, s.session_id, s.name)),
+            status,
             icon: self.tab_status(now),
             bypass: self.bypass(),
         }
@@ -1005,7 +1015,8 @@ pub struct AgentView {
     bypass: bool,
 }
 
-/// [`kelp_agents::Status`] 去掉 `since`：agent、状态、detail、session id、name。
+/// [`kelp_agents::Status`] 去掉 `since` 和 `bypass`（bypass 在 [`AgentView`] 里另算）：agent、
+/// 状态、detail、session id、name。
 type ShownStatus = (
     Option<kelp_agents::AgentKind>,
     kelp_agents::AgentState,

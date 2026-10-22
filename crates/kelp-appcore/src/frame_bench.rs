@@ -16,8 +16,10 @@
 //! 用：15 个并发的自检里一个过了 15 秒 cat 还在前台，另一个 Quit 时前台是 shell、紧接着又起了
 //! 一个 cat。【推断】Ctrl-C 落在两次 cat 之间，循环没停。所以 cat 失败就 `break`，前台被占着时
 //! 补按 Ctrl-C，回到 shell 也要稳一会儿才 Quit。每一步都有上限（[`SETTLE_MAX`]
-//! 等），到了照样往下走：打的字到上限还没回显时多记一条 `unechoed`，Quit 时还有任务在跑会弹出
-//! 确认，自检据此失败，开窗口测量的数据里也看得出来。
+//! 等），到了照样往下走：提示符到上限还没出来时多记一条 `unsettled`，打的字到上限还没回显时多记
+//! 一条 `unechoed`，Quit 时还有任务在跑会弹出确认。自检据此失败，开窗口测量的数据里也看得出来。
+//! 每一步都等到上限时，完整的时间表要约 96 秒（`experiments/frame-bench/run.sh` 的时限要比它长，
+//! 有测试看着）。
 //!
 //! 另设 `KELP_FRAME_BENCH_QUICK` 时用短得多的时间表（几秒跑完），给开窗口测量之前的无窗口自检
 //! 用（kelp-ffi 的 `tests/frame_bench.rs`）。
@@ -89,6 +91,8 @@ pub(crate) struct Look {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Settle,
+    /// 等到上限也没有提示符，记过了 `unsettled`。
+    Unsettled,
     Idle,
     Typing(u32),
     /// 打完了，等回显。
@@ -161,13 +165,20 @@ impl Bench {
         let step = match self.phase {
             Phase::Settle => {
                 let l = look();
-                if (l.busy || l.last_line.is_empty()) && waited < SETTLE_MAX {
+                let settled = !l.busy && !l.last_line.is_empty();
+                if !settled && waited < SETTLE_MAX {
                     self.next = now + POLL;
                     return None;
                 }
-                self.enter(Phase::Idle, now, self.t.idle);
-                Step::Run(Some("idle"), Vec::new())
+                if settled {
+                    self.start_idle(now)
+                } else {
+                    // 记一条；下一步（已经到点）照常开始空闲。
+                    self.phase = Phase::Unsettled;
+                    Step::Run(Some("unsettled"), Vec::new())
+                }
             }
+            Phase::Unsettled => self.start_idle(now),
             Phase::Idle => {
                 self.enter(Phase::Typing(0), now, self.t.type_every);
                 Step::Run(Some("typing"), Vec::new())
@@ -228,6 +239,11 @@ impl Bench {
             Phase::Done => return None,
         };
         Some(step)
+    }
+
+    fn start_idle(&mut self, now: Instant) -> Step {
+        self.enter(Phase::Idle, now, self.t.idle);
+        Step::Run(Some("idle"), Vec::new())
     }
 
     /// Ctrl-U 清掉这一行，打出 cat 的循环。
@@ -490,5 +506,44 @@ mod tests {
         }
         assert_eq!(interrupts.len(), 3, "{interrupts:?}");
         assert!((1.0..1.1).contains(&interrupts[0]), "{interrupts:?}");
+    }
+
+    /// shell 什么都不做时，等 shell 的每一步都等到上限，各记一条，照样走完。完整的时间表这时
+    /// 最长（约 96 秒），run.sh 的时限（`limit=` 那一行）要再留出启动、退出的余量。
+    #[test]
+    fn run_sh_outlasts_the_slowest_full_script() {
+        let t0 = Instant::now();
+        let mut bench = Bench::new("/tmp/f".into(), FULL, t0);
+        let stuck = |_: Instant| Look {
+            busy: true,
+            last_line: String::new(),
+        };
+        let (marks, _, _, end) = marks_and_keys(&mut bench, t0, stuck);
+        assert_eq!(
+            marks,
+            [
+                "unsettled",
+                "idle",
+                "typing",
+                "unechoed",
+                "cat",
+                "cat_end",
+                "quit"
+            ]
+        );
+        let slowest = end.duration_since(t0);
+        assert!(
+            (Duration::from_secs(96)..Duration::from_secs(97)).contains(&slowest),
+            "{slowest:?}"
+        );
+        let limit: u64 = include_str!("../../../experiments/frame-bench/run.sh")
+            .lines()
+            .find_map(|l| l.strip_prefix("limit="))
+            .and_then(|s| s.parse().ok())
+            .expect("run.sh sets limit=<seconds>");
+        assert!(
+            slowest + Duration::from_secs(15) <= Duration::from_secs(limit),
+            "{slowest:?} against run.sh's {limit} s"
+        );
     }
 }

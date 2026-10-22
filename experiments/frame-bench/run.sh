@@ -20,6 +20,10 @@ target=$(cargo metadata --format-version 1 --no-deps |
 winit=$target/release/kelp-app
 swift=$target/xcode/Release/Kelp.app/Contents/MacOS/Kelp
 
+# 每个前端最多跑多久（秒）。时间表在 shell 一直不响应时最长约 96 秒（kelp-appcore frame_bench.rs，
+# 单元测试读这一行，确认留够了余量）。
+limit=120
+
 # 临时目录（run 才建）。提前退出时和锁一起清掉。
 tmp=
 take_lock() {
@@ -83,12 +87,12 @@ run)
             XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state-$name" \
             KELP_FRAME_BENCH="$file" RUST_LOG=info "$@" >"$out/$name.log" 2>&1 &
         local pid=$! i
-        for i in $(seq 900); do
+        for i in $(seq $((limit * 10))); do
             kill -0 "$pid" 2>/dev/null || break
             sleep 0.1
         done
         if kill -0 "$pid" 2>/dev/null; then
-            echo "$name: still running after 90 s, killing it" | tee -a "$out/runs.txt"
+            echo "$name: still running after $limit s, killing it" | tee -a "$out/runs.txt"
             kill "$pid"
             sleep 2
             kill -9 "$pid" 2>/dev/null || true
