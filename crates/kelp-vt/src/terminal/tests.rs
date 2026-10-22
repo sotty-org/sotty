@@ -3018,3 +3018,39 @@ fn armed_anchor_dropped_when_its_row_is_gone() {
     assert!(!t.has_selection(), "ED 3");
     assert_eq!(snap(&mut t).selection, None, "ED 3");
 }
+
+/// 没生效的起点跟着 IL、DL、局部滚动区里的 LF 走，和已生效的选区一样：被挪出动的那一段就丢掉。
+#[test]
+fn armed_anchor_follows_region_scrolls() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let p = |row, col| ViewPoint { row, col };
+    let after = |row, extra: &str, to: (u16, u16)| {
+        let mut t = term();
+        t.advance(b"a\r\nb\r\nSTART\r\nd\r\ne", Instant::now());
+        t.select(SelectOp::Arm {
+            point: p(row, 0),
+            kind: SelectionKind::Char,
+        });
+        t.advance(extra.as_bytes(), Instant::now());
+        t.select(SelectOp::Update {
+            point: p(to.0, to.1),
+        });
+        t.selection_text()
+    };
+    // 滚动区是第 2–4 行，LF 到底部：START 从第 2 行上移到第 1 行。
+    assert_eq!(
+        after(2, "\x1b[2;4r\x1b[4;1H\n", (1, 4)).as_deref(),
+        Some("START"),
+        "局部滚动"
+    );
+    // IL 在第 1 行插一行：START 下移到第 3 行。
+    assert_eq!(
+        after(2, "\x1b[2;1H\x1b[L", (3, 4)).as_deref(),
+        Some("START"),
+        "IL"
+    );
+    // DL 删掉 START 那一行：丢掉。
+    assert_eq!(after(2, "\x1b[3;1H\x1b[M", (3, 1)), None, "DL");
+    // IL 把最后一行的 e 推出屏幕：丢掉。
+    assert_eq!(after(4, "\x1b[1;1H\x1b[L", (3, 1)), None, "IL 推出底部");
+}
