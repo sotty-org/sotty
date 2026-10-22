@@ -10315,7 +10315,11 @@ mod tests {
         let mut h = offscreen(app);
         let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
         let t0 = Instant::now() - Duration::from_secs(100);
-        h.app.bench = Some(crate::frame_bench::Bench::new("/tmp/f".into(), t0));
+        h.app.bench = Some(crate::frame_bench::Bench::new(
+            "/tmp/f".into(),
+            crate::frame_bench::FULL,
+            t0,
+        ));
         // idle、typing、60 个字母，然后是 cat 那一步。
         for _ in 0..63 {
             let at = h.app.bench.as_ref().unwrap().wake().unwrap();
