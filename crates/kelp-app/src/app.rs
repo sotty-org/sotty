@@ -238,6 +238,10 @@ pub struct App {
     modifiers: Modifiers,
     /// 刚取消了一次组字，正在丢弃它残留的 IME 事件（见 [`ime_step`]）。
     ime_suppressed: bool,
+    /// 最近一次 `CursorMoved` 的位置（物理像素）。winit 在每次 `MouseInput` 按下之前都先发一次，
+    /// 位置就是这次按下的；读连击次数时用它核对当前事件就是这次按下（见 [`App::click_count`]）。
+    #[cfg(target_os = "macos")]
+    cursor: Option<(f64, f64)>,
     /// 要画帧的窗口（[`Session::take_frames_wanted`]），每轮复用。
     frames: Vec<WindowId>,
     #[cfg(target_os = "macos")]
@@ -304,6 +308,8 @@ impl App {
             window: None,
             modifiers: Modifiers::default(),
             ime_suppressed: false,
+            #[cfg(target_os = "macos")]
+            cursor: None,
             frames: Vec::new(),
             #[cfg(target_os = "macos")]
             menu_bar: None,
@@ -446,16 +452,28 @@ impl App {
 
     /// 这次鼠标按下的连击次数。winit 的 `MouseInput` 不带它，macOS 上读当前事件的
     /// `NSEvent.clickCount`，和 Swift 外壳一样交给 Session。读不到（别的平台、当前事件不是这次
-    /// 按下）时是 None，Session 按格子自己数。
-    fn click_count(&self) -> Option<u8> {
+    /// 按下：键或位置对不上）时是 None，Session 按格子自己数。
+    fn click_count(&self, button: MouseButton) -> Option<u8> {
         #[cfg(target_os = "macos")]
         {
             let view = self.ns_view()?;
+            // winit 按 `NSEvent.buttonNumber` 分键（0 左、1 右、2 中、3 后退、4 前进，其余 Other）。
+            let number = match button {
+                MouseButton::Left => 0,
+                MouseButton::Right => 1,
+                MouseButton::Middle => 2,
+                MouseButton::Back => 3,
+                MouseButton::Forward => 4,
+                MouseButton::Other(n) => n as isize,
+            };
             // SAFETY: ns_view 来自活着的窗口，winit 在主线程上分发事件。
-            unsafe { kelp_platform::current_click_count(view) }
+            unsafe { kelp_platform::current_click_count(view, number, self.cursor?) }
         }
         #[cfg(not(target_os = "macos"))]
-        None
+        {
+            let _ = button;
+            None
+        }
     }
 
     /// 透明背景要不要暂时退回不透明（原生全屏、"减少透明度"），能不能用玻璃侧栏（系统有
@@ -877,6 +895,10 @@ impl App {
             }
             WindowEvent::Ime(ime) => self.handle_ime(id, ime),
             WindowEvent::CursorMoved { position, .. } => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.cursor = Some((position.x, position.y));
+                }
                 self.session.pointer_moved(id, (position.x, position.y));
             }
             WindowEvent::CursorLeft { .. } => self.session.pointer_left(id),
@@ -885,7 +907,11 @@ impl App {
                 .scroll_wheel(id, crate::mouse_input::scroll_delta(delta)),
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
-                let clicks = if pressed { self.click_count() } else { None };
+                let clicks = if pressed {
+                    self.click_count(button)
+                } else {
+                    None
+                };
                 self.session
                     .mouse_button(id, core_button(button), pressed, clicks);
             }

@@ -152,14 +152,24 @@ pub unsafe fn titlebar_mouse_down(ns_view: NonNull<c_void>) {
 /// 它。winit 0.30.13 在 `mouseDown:` 里同步分发 `MouseInput`，这时 `NSApp.currentEvent` 就是
 /// 这次按下（`tests/macos_click_count.rs`）。
 ///
-/// 当前事件不是 `ns_view` 所在窗口的鼠标按下时返回 None，调用方自己数：没有当前事件、事件不是从
-/// NSApp 的队列取出来的（直接调视图的 `mouseDown:`）、或者 winit 正在处理别的事件，把这次推迟到
-/// 之后再分发（这时当前事件已经换了，如果换成的恰好也是这个窗口的按下，读到的是它的次数）。
+/// winit 正在处理别的事件时（处理器里进了嵌套的事件循环），按下会推迟到处理器返回以后再分发，
+/// 那时当前事件已经换成嵌套期间最后取出的那个（【实测】，同一个测试）。所以要核对当前事件就是
+/// winit 报的这次按下：`button` 是 winit 报的键换回的 `buttonNumber`（winit 按它分左右中键），
+/// `at` 是 winit 在这次 `MouseInput` 之前发的 `CursorMoved` 的位置（视图里的物理像素，winit 用
+/// 这次按下的 `locationInWindow` 算的）。两个都对上才算；推迟的按下读到的是同一个位置、同一个键
+/// 的另一次按下时仍然对得上，那两下本来就在连击，后果最小。
+///
+/// 对不上、或者当前事件不是 `ns_view` 所在窗口的鼠标按下时返回 None，调用方自己数：没有当前
+/// 事件、事件不是从 NSApp 的队列取出来的（直接调视图的 `mouseDown:`）、或者上面说的推迟。
 ///
 /// # Safety
 ///
 /// `ns_view` 必须指向一个活着的 NSView。
-pub unsafe fn current_click_count(ns_view: NonNull<c_void>) -> Option<u8> {
+pub unsafe fn current_click_count(
+    ns_view: NonNull<c_void>,
+    button: isize,
+    at: (f64, f64),
+) -> Option<u8> {
     let mtm = MainThreadMarker::new()?;
     // SAFETY: 调用方保证。
     let view = unsafe { view_ref(ns_view) };
@@ -169,7 +179,13 @@ pub unsafe fn current_click_count(ns_view: NonNull<c_void>) -> Option<u8> {
         event.r#type(),
         NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
     );
-    if !down || event.window(mtm).as_deref() != Some(&*window) {
+    if !down || event.window(mtm).as_deref() != Some(&*window) || event.buttonNumber() != button {
+        return None;
+    }
+    // 和 winit 的算法一样（视图坐标乘 backingScaleFactor），应该完全相等；留半个像素的余量。
+    let p = view.convertPoint_fromView(event.locationInWindow(), None);
+    let scale = window.backingScaleFactor();
+    if (p.x * scale - at.0).abs() > 0.5 || (p.y * scale - at.1).abs() > 0.5 {
         return None;
     }
     Some(event.clickCount().clamp(1, u8::MAX.into()) as u8)
