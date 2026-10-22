@@ -135,8 +135,9 @@ impl Payload {
         self.received += n;
     }
 
-    /// 占着多少内存：解出来的数据，以及压缩时还没解压的字节（`raw_at` 之前已经解压过的不算，它们和
-    /// 剩下的一起放掉）。
+    /// 计入总上限的字节数：解出来的数据，加上压缩时还没解压的字节。这是上限的口径，不是实际占的
+    /// 内存：`raw_at` 之前已经解压过的字节还留在 `raw` 里（和剩下的一起放掉），`Vec` 多出来的容量也
+    /// 不算。
     pub(super) fn held(&self) -> usize {
         self.data.len() + self.raw.len() - self.raw_at
     }

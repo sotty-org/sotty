@@ -12297,6 +12297,27 @@ mod tests {
         assert_eq!(set_title(&mut h.app, "top"), ["top"]);
     }
 
+    /// 标题出栈回到"程序没设过"（kelp-vt 推一个空标题，见 `title_pop_returns_to_never_set`）：
+    /// tab 退回后备的名字，不是空标题，也不留着出栈前的标题。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_title_popped_back_to_unset_falls_back() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let fallback = h.app.panes.get(tab.pane).unwrap().title.clone();
+        assert!(!fallback.is_empty());
+        for t in ["nvim", ""] {
+            h.app.main_message(MainMsg::CoreEvents(
+                tab.pane,
+                vec![TermEvent::Title(t.into())],
+            ));
+        }
+        let title = &h.app.panes.get(tab.pane).unwrap().title;
+        assert!(!title.is_empty());
+        assert_ne!(title, "nvim");
+    }
+
     /// 编辑期间程序改了标题（OSC 2）：标题位置不变，不打断编辑；原样提交预填的标题不算起名字，
     /// 之后显示程序的新标题。
     #[test]

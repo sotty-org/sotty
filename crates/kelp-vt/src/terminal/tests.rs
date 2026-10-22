@@ -160,6 +160,208 @@ fn xtgettcap_over_the_limit_is_dropped() {
     );
 }
 
+/// 同一条请求里重复的名字只答一次：1 MiB 的请求塞满同一个名字，应答还是一条；整张表各问两遍，
+/// 应答和各问一遍一样，不超过 1.4 KB。
+#[test]
+fn xtgettcap_answers_each_name_once_per_request() {
+    let mut t = term();
+    let one = replies(&mut t, &format!("\x1bP+q{}\x1b\\", hex("Setulc")));
+    let name = format!("{};", hex("Setulc"));
+    let many = name.repeat(((1 << 20) - 1) / name.len());
+    assert_eq!(replies(&mut t, &format!("\x1bP+q{many}\x1b\\")), one);
+
+    let names: Vec<_> = super::tcap::CAPS.iter().map(|(n, _)| hex(n)).collect();
+    let all = replies(&mut t, &format!("\x1bP+q{}\x1b\\", names.join(";")));
+    let twice = format!("{0};{0}", names.join(";"));
+    assert_eq!(replies(&mut t, &format!("\x1bP+q{twice}\x1b\\")), all);
+    assert!(all.len() < 1400, "{}", all.len());
+    // 下一条请求重新算。
+    assert_eq!(
+        replies(&mut t, &format!("\x1bP+q{}\x1b\\", hex("Setulc"))),
+        one
+    );
+}
+
+/// `tparm` 的参数。
+#[derive(Clone)]
+enum Param {
+    Int(i64),
+    Str(&'static str),
+}
+
+/// 只实现能力表里用到的 tparm：`%p` `%d` `%s` `%{n}` `%i` 算术、`%? %t %e %;`。转义只认 `\E`
+/// 和三位八进制。
+fn tparm(src: &str, params: &[Param]) -> Vec<u8> {
+    use Param::{Int, Str};
+    let mut b = Vec::new();
+    let s = src.as_bytes();
+    let mut i = 0;
+    while i < s.len() {
+        match (s[i], s.get(i + 1)) {
+            (b'\\', Some(b'E')) => {
+                b.push(0x1b);
+                i += 2;
+            }
+            (b'\\', Some(b'0'..=b'7')) => {
+                b.push(u8::from_str_radix(&src[i + 1..i + 4], 8).unwrap());
+                i += 4;
+            }
+            (c, _) => {
+                b.push(c);
+                i += 1;
+            }
+        }
+    }
+    // 跳到同一层的 `%e`（`to_else`）或 `%;`。
+    let skip = |mut i: usize, to_else: bool| {
+        let mut depth = 0;
+        while i + 1 < b.len() {
+            if b[i] != b'%' {
+                i += 1;
+                continue;
+            }
+            i += 2;
+            match b[i - 1] {
+                b'?' => depth += 1,
+                b';' if depth == 0 => return i,
+                b';' => depth -= 1,
+                b'e' if depth == 0 && to_else => return i,
+                _ => {}
+            }
+        }
+        i
+    };
+    let mut params = params.to_vec();
+    let mut stack = Vec::new();
+    let int = |p: Option<Param>| match p {
+        Some(Int(v)) => v,
+        _ => panic!("要整数"),
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let c = b[i + 1];
+        i += 2;
+        match c {
+            b'p' => {
+                stack.push(params[(b[i] - b'1') as usize].clone());
+                i += 1;
+            }
+            b'd' => out.extend(int(stack.pop()).to_string().bytes()),
+            b's' => match stack.pop() {
+                Some(Str(s)) => out.extend(s.bytes()),
+                _ => panic!("要字符串"),
+            },
+            b'{' => {
+                let end = i + b[i..].iter().position(|&x| x == b'}').unwrap();
+                let n = std::str::from_utf8(&b[i..end]).unwrap().parse().unwrap();
+                stack.push(Int(n));
+                i = end + 1;
+            }
+            b'/' | b'&' | b'-' | b'+' => {
+                let (y, x) = (int(stack.pop()), int(stack.pop()));
+                stack.push(Int(match c {
+                    b'/' => x / y,
+                    b'&' => x & y,
+                    b'-' => x - y,
+                    _ => x + y,
+                }));
+            }
+            b'i' => {
+                for p in params.iter_mut().take(2) {
+                    if let Int(v) = p {
+                        *v += 1;
+                    }
+                }
+            }
+            b'?' | b';' => {}
+            b't' if int(stack.pop()) == 0 => i = skip(i, true),
+            b't' => {}
+            b'e' => i = skip(i, false),
+            _ => panic!("不支持 %{}", c as char),
+        }
+    }
+    out
+}
+
+/// 能力表的值展开以后喂回 kelp-vt，效果和能力的含义一致；应答解回来和表一致。
+#[test]
+fn xtgettcap_values_work_when_fed_back() {
+    use Param::{Int, Str};
+    use kelp_core::{ClipboardKind, ColorKind};
+    let unhex = |h: &str| -> String {
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap() as char)
+            .collect()
+    };
+    let mut t = term();
+    for (name, value) in super::tcap::CAPS {
+        let r = replies(&mut t, &format!("\x1bP+q{}\x1b\\", hex(name)));
+        let body = r
+            .strip_prefix("\x1bP1+r")
+            .unwrap()
+            .strip_suffix("\x1b\\")
+            .unwrap();
+        let (k, v) = match body.split_once('=') {
+            Some((k, v)) => (k, Some(unhex(v))),
+            None => (body, None),
+        };
+        assert_eq!(unhex(k), *name);
+        assert_eq!(v.as_deref(), *value, "{name}");
+    }
+    let cap = |name: &str| {
+        let (_, v) = super::tcap::CAPS.iter().find(|(n, _)| *n == name).unwrap();
+        v.unwrap()
+    };
+    let feed = |t: &mut Terminal, b: &[u8]| t.advance(b, Instant::now());
+
+    feed(&mut t, &tparm(cap("setrgbf"), &[Int(10), Int(20), Int(30)]));
+    feed(&mut t, &tparm(cap("setrgbb"), &[Int(1), Int(2), Int(255)]));
+    let pen = &t.st.screen().cursor.pen;
+    assert!(matches!(pen.fg.kind(), ColorKind::Rgb(c) if (c.r, c.g, c.b) == (10, 20, 30)));
+    assert!(matches!(pen.bg.kind(), ColorKind::Rgb(c) if (c.r, c.g, c.b) == (1, 2, 255)));
+
+    for n in 0..=5 {
+        feed(&mut t, b"\x1b[0m");
+        feed(&mut t, &tparm(cap("Smulx"), &[Int(n)]));
+        assert_eq!(t.st.screen().cursor.pen.flags.underline() as i64, n);
+    }
+
+    feed(&mut t, &tparm(cap("Setulc"), &[Int(0x0a141e)]));
+    let ul = t.st.screen().cursor.pen.underline_color.kind();
+    assert!(matches!(ul, ColorKind::Rgb(c) if (c.r, c.g, c.b) == (10, 20, 30)));
+
+    feed(&mut t, &tparm(cap("Sync"), &[Int(1)]));
+    assert_eq!(replies(&mut t, "\x1b[?2026$p"), "\x1b[?2026;1$y");
+    feed(&mut t, &tparm(cap("Sync"), &[Int(2)]));
+    assert_eq!(replies(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
+
+    // hpa 的参数从 0 数。
+    feed(&mut t, b"\x1b[3;1H");
+    feed(&mut t, &tparm(cap("hpa"), &[Int(4)]));
+    assert_eq!(replies(&mut t, "\x1b[6n"), "\x1b[3;5R");
+
+    let mut t = term();
+    feed(&mut t, b"A\r\nB\r\nC");
+    feed(&mut t, &tparm(cap("indn"), &[Int(2)]));
+    assert_eq!(row0_texts(&mut t), ["C"]);
+
+    let s = tparm(cap("Ms"), &[Str("c"), Str("aGk=")]);
+    assert_eq!(
+        events(&mut term(), &s),
+        [TermEvent::ClipboardStore {
+            kind: ClipboardKind::Clipboard,
+            data: b"hi".to_vec(),
+        }]
+    );
+}
+
 /// DECRQSS。SGR 的写法由 kelp-vt-difftest 对照 libghostty；这里核对其余几项和不认识的。
 #[test]
 fn decrqss() {
@@ -262,6 +464,95 @@ fn claude_probe_sequence() {
     let mut snap = RenderSnapshot::default();
     t.snapshot(&mut snap);
     assert!(snap.images.is_empty());
+}
+
+/// XTWINOPS 22/23 只关心标题事件。
+fn title_events(t: &mut Terminal, input: &str) -> Vec<TermEvent> {
+    let mut ev = events(t, input.as_bytes());
+    ev.retain(|e| matches!(e, TermEvent::Title(_) | TermEvent::IconTitle(_)));
+    ev
+}
+
+/// 像 Neovim 那样：shell 还没设过标题时入栈，设标题，退出时出栈。回到"没设过"：标题清空（app
+/// 退回后备的名字），不是留着 nvim 的标题。
+///
+/// 栈里"没设过"存成 None。现在把它改成存空串测不出来（等价变异）：kelp-vt 的空标题就是没设过，
+/// app 收到空标题也退回后备的名字。类型上分开，是为了以后区分空标题和没设过时不用改栈。
+#[test]
+fn title_pop_returns_to_never_set() {
+    use TermEvent::{IconTitle, Title};
+    let mut t = term();
+    assert_eq!(title_events(&mut t, "\x1b[22;0;0t"), []);
+    assert_eq!(
+        title_events(&mut t, "\x1b]2;nvim\x07"),
+        [Title("nvim".into())]
+    );
+    assert_eq!(title_events(&mut t, "\x1b[23;0;0t"), [Title(String::new())]);
+    assert_eq!(t.title(), "");
+    // OSC 0 设了两种标题，入栈两种都存，出栈两种都恢复。
+    title_events(&mut t, "\x1b]0;zsh\x07");
+    title_events(&mut t, "\x1b[22;0t\x1b]0;vim\x07");
+    assert_eq!(
+        title_events(&mut t, "\x1b[23;0t"),
+        [IconTitle("zsh".into()), Title("zsh".into())]
+    );
+    assert_eq!(t.title(), "zsh");
+}
+
+/// 恢复的和当前一样时不推事件；栈空的时候出栈什么都不做。
+#[test]
+fn title_pop_is_quiet_when_nothing_changes() {
+    let mut t = term();
+    title_events(&mut t, "\x1b]2;zsh\x07");
+    assert_eq!(title_events(&mut t, "\x1b[22;2t\x1b[23;2t"), []);
+    assert_eq!(title_events(&mut t, "\x1b[23;0t\x1b[23;2t"), []);
+    assert_eq!(t.title(), "zsh");
+}
+
+/// 栈最多 10 层，满了丢最老的；RIS 清空栈。
+#[test]
+fn title_stack_keeps_the_newest_ten() {
+    let mut t = term();
+    for n in 0..12 {
+        title_events(&mut t, &format!("\x1b]2;t{n}\x07\x1b[22;2t"));
+    }
+    for n in (2..12).rev() {
+        title_events(&mut t, "\x1b]2;other\x07");
+        assert_eq!(
+            title_events(&mut t, "\x1b[23;2t"),
+            [TermEvent::Title(format!("t{n}"))]
+        );
+    }
+    title_events(&mut t, "\x1b]2;other\x07");
+    assert_eq!(title_events(&mut t, "\x1b[23;2t"), [], "只留了 10 层");
+
+    title_events(&mut t, "\x1b[22;2t\x1bc\x1b]2;after\x07");
+    assert_eq!(title_events(&mut t, "\x1b[23;2t"), [], "RIS 清空了栈");
+    assert_eq!(t.title(), "after");
+}
+
+/// 只入栈窗口标题（2）时出栈不动 icon 标题；1（只有 icon 标题）、指定栈位置的第三个参数、多余的
+/// 参数都忽略；只写 22 当作 22;0。
+#[test]
+fn title_stack_parameters() {
+    use TermEvent::{IconTitle, Title};
+    let mut t = term();
+    title_events(&mut t, "\x1b]0;a\x07\x1b[22;2t\x1b]0;b\x07");
+    assert_eq!(title_events(&mut t, "\x1b[23;2t"), [Title("a".into())]);
+    assert_eq!(t.st.icon_title, "b");
+
+    for ignored in ["\x1b[22;1t", "\x1b[22;0;3t", "\x1b[22;0;0;0t"] {
+        let mut t = term();
+        title_events(&mut t, &format!("\x1b]0;a\x07{ignored}\x1b]0;b\x07"));
+        assert_eq!(title_events(&mut t, "\x1b[23;0t"), [], "{ignored:?}");
+    }
+
+    let mut t = term();
+    title_events(&mut t, "\x1b]0;a\x07\x1b[22t\x1b]0;b\x07");
+    assert_eq!(
+        title_events(&mut t, "\x1b[23t"),
+        [IconTitle("a".into()), Title("a".into())]
+    );
 }
 
 #[test]
