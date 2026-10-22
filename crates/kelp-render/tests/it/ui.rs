@@ -381,9 +381,14 @@ fn icon_row(scale: f64) -> (usize, usize, Vec<u8>, Vec<[usize; 4]>) {
         Icon::Chevron,
         Icon::Dot,
         Icon::Warning,
-        Icon::Unlocked,
+        Icon::Check,
     ];
-    let (w, h) = (ICONS.len() as f32 * 20.0 + 4.0, 24.0);
+    icons_drawn(scale, &ICONS)
+}
+
+/// 把 `icons` 排成一排画出来，返回值同 [`icon_row`]。
+fn icons_drawn(scale: f64, icons: &[Icon]) -> (usize, usize, Vec<u8>, Vec<[usize; 4]>) {
+    let (w, h) = (icons.len() as f32 * 20.0 + 4.0, 24.0);
     let (pw, ph) = ((w as f64 * scale) as u32, (h as f64 * scale) as u32);
     let mut r = Renderer::new_offscreen(
         GpuContext::new().unwrap(),
@@ -404,7 +409,7 @@ fn icon_row(scale: f64) -> (usize, usize, Vec<u8>, Vec<[usize; 4]>) {
     );
     let s = scale as f32;
     let mut rects = Vec::new();
-    for (i, icon) in ICONS.into_iter().enumerate() {
+    for (i, &icon) in icons.iter().enumerate() {
         let rect = Rect::new(8.0 + i as f32 * 20.0, 6.0, 12.0, 12.0);
         ui.icon(rect, icon, colors.text_dim);
         rects.push([
@@ -463,63 +468,36 @@ fn golden(name: &str, w: usize, h: usize, img: &[u8]) {
     assert_eq!(bad, 0, "{name} 有 {bad} 个像素和参考图不同");
 }
 
+/// tab 栏用的图标在 1x 和 2x 下都和参考图一致。
 #[test]
-fn unlocked_icon_is_open_and_crisp_at_1x_and_2x() {
+fn icons_match_the_golden_images_at_1x_and_2x() {
     for (scale, name) in [(1.0, "icons_1x.png"), (2.0, "icons_2x.png")] {
-        let (w, _, img, rects) = icon_row(scale);
-        let theme = RenderConfig::default().theme.ui;
-        let at = |x: usize, y: usize| {
-            let i = (y * w + x) * 4;
-            Rgba::new(img[i], img[i + 1], img[i + 2], 255)
-        };
-        let [x0, y0, iw, ih] = *rects.last().unwrap();
-        let inked = |x: usize, y: usize| at(x, y) != theme.tab_bar_bg;
-        // 和其他图标一样占满 12 pt 的高度，不画出框
-        let rows: Vec<usize> = (y0 - 2..y0 + ih + 2)
-            .filter(|&y| (x0 - 2..x0 + iw + 2).any(|x| inked(x, y)))
-            .collect();
-        assert_eq!(
-            (rows[0], *rows.last().unwrap()),
-            (y0, y0 + ih - 1),
-            "{scale}x 锁的高度没有对齐图标框"
-        );
-        // 锁扣的两条腿：左右两半里，上半部分墨迹最多的一列
-        let leg = |xs: std::ops::Range<usize>| {
-            xs.max_by_key(|&x| (y0..y0 + ih / 2).filter(|&y| inked(x, y)).count())
-                .unwrap()
-        };
-        let (left, right) = (leg(x0..x0 + iw / 2), leg(x0 + iw / 2..x0 + iw));
-        let column = |x: usize| -> Vec<bool> { (y0..y0 + ih).map(|y| inked(x, y)).collect() };
-        // 左腿一直连到锁体
-        let l = column(left);
-        let (first, last) = (
-            l.iter().position(|&v| v).unwrap(),
-            l.iter().rposition(|&v| v).unwrap(),
-        );
-        assert!(
-            l[first..=last].iter().all(|&v| v),
-            "{scale}x 左腿和锁体断开了"
-        );
-        // 右腿和锁体之间至少留 2 pt 的缝，表示锁是开的
-        let r = column(right);
-        let first = r.iter().position(|&v| v).unwrap();
-        let last = r.iter().rposition(|&v| v).unwrap();
-        let gap = r[first..=last].iter().filter(|&&v| !v).count();
-        assert!(
-            gap >= 2 * scale as usize,
-            "{scale}x 右腿下面的缝只有 {gap} 像素"
-        );
-        // 竖线有满覆盖的像素（没有被抗锯齿糊成两列半透明）
-        assert!(
-            (y0..y0 + ih).any(|y| at(left, y)
-                == Rgba {
-                    a: 255,
-                    ..theme.text_dim
-                }),
-            "{scale}x 左腿没有满覆盖的像素"
-        );
+        let (w, _, img, _) = icon_row(scale);
         save_sized(name, w, &img);
         golden(name, w, img.len() / 4 / w, &img);
+    }
+}
+
+/// 勾：底点偏左，右边那一笔比左边高，看得出是勾而不是 V 或者叉。
+#[test]
+fn check_icon_is_a_tick_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, rects) = icons_drawn(scale, &[Icon::Check]);
+        let theme = RenderConfig::default().theme.ui;
+        let [x0, y0, iw, ih] = rects[0];
+        let inked = |x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            Rgba::new(img[i], img[i + 1], img[i + 2], 255) != theme.tab_bar_bg
+        };
+        // 每一列墨迹最上面的一行
+        let tops: Vec<(usize, usize)> = (x0..x0 + iw)
+            .filter_map(|x| (y0..y0 + ih).find(|&y| inked(x, y)).map(|y| (x, y)))
+            .collect();
+        assert!(tops.len() >= iw / 2, "{scale}x 勾几乎没画出来: {tops:?}");
+        let (bottom_x, _) = *tops.iter().max_by_key(|&&(_, y)| y).unwrap();
+        let (left, right) = (tops[0], *tops.last().unwrap());
+        assert!(bottom_x < x0 + iw / 2, "{scale}x 底点不在左半边: {tops:?}");
+        assert!(right.1 < left.1, "{scale}x 右边那一笔不比左边高: {tops:?}");
     }
 }
 
