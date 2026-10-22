@@ -426,6 +426,8 @@ esac
 
     /// 拿着内核锁调进来（说明有一处拿着锁调了 Swift，Swift 又调回来）时，debug 构建里 entry
     /// 当场报出来。entry 要在主线程上调，panic 又出不了 `extern "C"`，所以放在子进程里看它怎么死。
+    /// 子进程 abort，macOS 每次会在 ~/Library/Logs/DiagnosticReports 留一份 `ffi-*.ips`（实测，
+    /// 2026-10-22）。只在 debug 构建跑。
     fn entry_rejects_a_held_terminal_lock() {
         if !cfg!(debug_assertions) {
             return;
