@@ -863,6 +863,13 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - `RuntimeTests` 加了 1 个，用真库和临时配置（不透明度 0.8、模糊开）：Native 在 `windowWillEnterFullScreen` 之后退回不透明、撤掉模糊；Drawn 不变。
     - 变异 bar63 共 19 处，各自都有测试失败：不处理 `SET_BACKDROP`、模糊盖在终端上、模糊关不掉、每次重建、模糊接点击、模糊或父 view 能拖窗口、模糊不跟着改尺寸、within-window、那一条不能拖、那一条或侧栏不上色、新侧栏不上色、那一条铺满整栏、半透明的侧栏报 opaque、颜色不带不透明度、不处理 WillEnter、Drawn 也在 WillEnter 报、Drawn 的终端不铺满。
     - 推"减少透明度"的两处读的是系统的真实设置，自动测试测不到，留给 §5.2 的手动步骤。
+- 4a-3 之前的实验：toolbar 里的 tab 条会不会被套上胶囊（2026-10-22，macOS 27.0.1，SDK 是 Xcode 自带的 MacOSX.sdk）。
+  - 做法：一个不显示的窗口（activationPolicy 设成 prohibited，不 orderFront），挂上 toolbar，里面一个 400×28 的自定义 view 做 item，再加一个只有图标的 +。布局以后打印 theme frame 下面的 view 层级。
+  - 【实测】默认（`unified` 和 `unifiedCompact` 都一样）：自定义 view 的祖先依次是 `ContentHolderView`、`NSGlassEffectView`、`NSToolbarPlatterView`（400×36），也就是系统套上了一个玻璃胶囊。设 `isNavigational` 也一样。
+  - 【实测】`item.isBordered = false`：没有 `NSToolbarPlatterView` 和 `NSGlassEffectView`，自定义 view 直接放在 toolbar 的 `NSGlassContainerView` 里。头文件说 `bordered` 只管没有自定义 view 的 item，这里对自定义 view 也起作用。【待验证】macOS 26.x 上是不是也这样；画出来是什么样子要用户看（只看了 view 层级，没看像素）。
+  - 【实测】titlebar accessory（`layoutAttribute = .bottom`）：放在 `NSTitlebarAccessoryContainerView` 里，没有玻璃。
+  - SDK 里 macOS 26 新加的 toolbar 接口只有 `style`（plain、prominent）、`backgroundTintColor`、`badge`，没有关掉共用玻璃背景的开关。
+  - 结论（【推断】，待 kelp-f6 定）：tab 条留在 toolbar 里，item 设 `isBordered = false`，不用退到 titlebar accessory。
 
 ### 3.7 字符串、内存、错误
 
