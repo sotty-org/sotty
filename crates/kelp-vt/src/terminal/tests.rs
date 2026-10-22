@@ -2833,6 +2833,35 @@ fn selection_survives_pruning_of_its_start() {
     assert_eq!(t.selection_text(), first_char, "剩下最早一行行首那一格");
 }
 
+/// 选词、选行的两端选的时候就定下，整个选区都被 scrollback 修剪掉以后两端都夹到最早一行的行首，只剩
+/// 那一格，和 libghostty 一样（不再按最早一行重新扩展）。
+#[test]
+fn selection_pruned_away_keeps_one_cell() {
+    use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
+    for kind in [SelectionKind::Word, SelectionKind::Line] {
+        let mut t = Terminal::new(TermConfig {
+            scrollback_bytes: 2 << 20,
+            ..config()
+        });
+        t.advance("old\r\n".repeat(20_000).as_bytes(), Instant::now());
+        t.scroll_viewport(ViewportScroll::Top);
+        t.select(SelectOp::Start {
+            point: ViewPoint { row: 0, col: 1 },
+            kind,
+        });
+        let row = t.st.selection.unwrap().anchor.0;
+        while t.st.screen().pages.first_stable() <= row {
+            t.advance("xyz\r\n".repeat(1000).as_bytes(), Instant::now());
+        }
+        // 最早一行可能还是 old，也可能是 xyz，看修剪到哪里。
+        let first = t.st.screen().pages.first_stable();
+        let (page, r) = t.st.row_at(first).unwrap();
+        let oldest = page.cells(r)[0].codepoint().map(String::from);
+        assert!(oldest.is_some());
+        assert_eq!(t.selection_text(), oldest, "{kind:?}");
+    }
+}
+
 /// has_selection 不拼字符串，但每个阶段都要和 selection_text().is_some() 一致。
 #[test]
 fn has_selection_agrees_with_selection_text() {

@@ -253,11 +253,8 @@ impl State {
             }
             SelectionKind::Word | SelectionKind::Line => {
                 let (s, e) = sel.ends.or_else(|| self.ends(sel.kind, start, end))?;
+                // 两端被修剪掉时夹到最早一行的行首，和 libghostty 一样：整个选区都被修剪掉时只剩左上角一格。
                 (start, end) = (clamp(s), clamp(e));
-                // 选行的行尾被修剪掉时也选到行尾。
-                if sel.kind == SelectionKind::Line {
-                    end.1 = self.cols - 1;
-                }
             }
         }
         // 端点落在宽字符的右半格上时，把整个字符包进来：起点挪到左半格，终点挪到右半格。
