@@ -381,7 +381,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 ### 5.8 IME 预编辑
 
 - app 把 winit `Ime::Preedit(text, cursor_range)` 原样交给渲染端：`renderer.set_preedit(Option<Preedit>)`。
-- 绘制：在光标位置用预编辑文本覆盖网格（只在渲染端的构建阶段替换，不写回内核）。宽度按 `unicode-width` 计算。【事实】这和网格的宽度规则不是同一套，少数情况下宽度和插入点会和上屏后不一样（`docs/research/preedit-width.md`）；Swift 第 2 阶段改成由内核给出每簇的宽度（macos-shell.md §5）。整段画细下划线，选中的子句画粗下划线，预编辑里的插入点画 bar 光标。
+- 绘制：在光标位置用预编辑文本覆盖网格（只在渲染端的构建阶段替换，不写回内核）。簇和每簇的宽度由内核给（`TerminalCore::measure_text`，appcore 在预编辑变化时量一次，放进 `Preedit::clusters`），和上屏以后网格的写法一致，`docs/research/preedit-width.md` 里的差异不再有。开头宽 0 的簇（组合符打头）按 1 格排；插入点落在簇中间时算到簇的终点。整段画细下划线，选中的子句画粗下划线，预编辑里的插入点画 bar 光标。
 - 超出行尾时整体左移，保证插入点可见；第一版不折行。
 - 渲染端返回插入点的像素矩形：`renderer.ime_cursor_area() -> PxRect`，app 再调用 `Window::set_ime_cursor_area`，候选窗就会跟着走。
 

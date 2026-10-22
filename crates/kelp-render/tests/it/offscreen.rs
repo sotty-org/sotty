@@ -267,17 +267,14 @@ fn hovered_hyperlink_is_underlined() {
 
 #[test]
 fn preedit_overlays_cursor_row_and_reports_ime_area() {
-    use kelp_render::Preedit;
     use kelp_render::ui::Rect;
     let mut s = scene();
     s.feed("$ ");
     let p = Palette::xterm();
     s.frame();
     // "zhong" 5 格 + "文" 2 格，插入点在末尾
-    s.pane.set_preedit(Some(Preedit {
-        text: "zhong文".into(),
-        cursor: Some((8, 8)),
-    }));
+    s.pane
+        .set_preedit(Some(crate::preedit("zhong文", Some((8, 8)))));
     let (w, px) = s.frame();
     save("preedit.png", w, &px);
     for col in 2..9 {
@@ -328,14 +325,10 @@ fn preedit_overlays_cursor_row_and_reports_ime_area() {
 
 #[test]
 fn ime_area_follows_grid_rect_offset() {
-    use kelp_render::Preedit;
     use kelp_render::ui::Rect;
     let mut s = scene();
     s.feed("ab");
-    s.pane.set_preedit(Some(Preedit {
-        text: "x".into(),
-        cursor: Some((1, 1)),
-    }));
+    s.pane.set_preedit(Some(crate::preedit("x", Some((1, 1)))));
     let rect = Rect::new(10.0, 30.0, 300.0, 100.0);
     s.term.snapshot(&mut s.snap);
     let mut f = s.renderer.begin_frame();
@@ -430,14 +423,11 @@ impl Scene {
 /// 复查 #1：别的行有 damage 时，预编辑的插入点和候选窗位置不能跳回终端光标
 #[test]
 fn preedit_caret_stays_when_other_rows_change() {
-    use kelp_render::Preedit;
     let mut s = scene();
     s.feed("$ ");
     s.frame();
-    s.pane.set_preedit(Some(Preedit {
-        text: "zhongwen".into(),
-        cursor: Some((8, 8)),
-    }));
+    s.pane
+        .set_preedit(Some(crate::preedit("zhongwen", Some((8, 8)))));
     s.frame();
     let before = s.renderer.ime_cursor_area(&s.pane);
     // 只让第 3 行变化（光标先移过去写字再回来，模拟 spinner 行刷新）

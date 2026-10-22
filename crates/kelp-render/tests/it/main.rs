@@ -21,3 +21,32 @@ mod text_blink;
 mod theme;
 mod transparent;
 mod ui;
+
+/// 预编辑，簇和宽度用 kelp-vt 量（mode 2027 开着），和 appcore 填 `clusters` 的方式一样。
+fn preedit(text: &str, cursor: Option<(usize, usize)>) -> kelp_render::Preedit {
+    use kelp_core::{ClipboardPolicy, GridSize, Identity, Palette, TermConfig, TerminalCore};
+    let mut term = kelp_vt::Terminal::new(TermConfig {
+        size: GridSize {
+            cols: 80,
+            rows: 4,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        },
+        scrollback_bytes: 0,
+        palette: Palette::xterm(),
+        identity: Identity {
+            name: "Kelp".into(),
+            version: "0".into(),
+        },
+        clipboard: ClipboardPolicy::default(),
+        sync_timeout: std::time::Duration::from_millis(150),
+    });
+    term.advance(b"\x1b[?2027h", std::time::Instant::now());
+    let mut clusters = Vec::new();
+    term.measure_text(text, &mut clusters);
+    kelp_render::Preedit {
+        text: text.into(),
+        cursor,
+        clusters,
+    }
+}

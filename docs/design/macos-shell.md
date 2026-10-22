@@ -1078,6 +1078,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - kelp-core 的 `TerminalCore` 加 `measure_text`，按当前 2027 状态返回每簇的结束字节和宽度；
   - kelp-vt 把 `extend_cluster` 里算宽度的部分抽成纯函数，`print` 和 `measure_text` 共用；alacritty 后端按它自己的逐字符宽度实现；
   - appcore 收到预编辑时调一次，结果随预编辑交给 kelp-render；kelp-render 的 `compose()` 用给定的簇，去掉 unicode-width 依赖。
+  - 【已做】2026-10-22，dev/kelp-preedit-clusters：kelp-render 那段 kelp-b1 做（`Preedit::clusters`，没量过时 debug 下断言）；appcore 在 `Session::ime_preedit` 里持内核锁量一次，组字途中 2027 变了不重算。测试 `preedit_clusters_come_from_the_core` 用真的 kelp-vt，量出的簇进了 view，画一帧走到 compose。
 - 【推断】约 2.5 人天：kelp-vt 1 天（kelp-7e），kelp-core 0.5 小时，appcore 0.5 天（kelp-99），kelp-render 0.5 天（kelp-b1）。
 
 【推断】合计约 12–16 人周，其中第 4 阶段（4a 加 4b）占的比例最大；4a 是原生 tab 栏和侧栏，约 2–2.5 周，4b 多窗口约 1–1.5 周。kelp-7e（vt）基本不受影响，只有第 2 阶段要配合：预编辑的宽度改由内核给出（`measure_text`，见上），约 1 天。

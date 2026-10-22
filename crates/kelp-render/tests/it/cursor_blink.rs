@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use kelp_core::{Cell, CursorShape, RenderSnapshot, ViewPoint};
 use kelp_render::{
-    CellMetrics, FontConfig, FrameOutcome, GlyphConfig, GpuContext, PaneStats, PaneView, Preedit,
+    CellMetrics, FontConfig, FrameOutcome, GlyphConfig, GpuContext, PaneStats, PaneView,
     RenderConfig, Renderer,
 };
 
@@ -134,10 +134,7 @@ fn hollow_cursor_and_preedit_caret_ignore_the_blink_phase() {
     // 有预编辑：插入点照画，亮灭两个相位的画面完全一样
     r.set_focused(true);
     pane.set_cursor_blink_on(true);
-    pane.set_preedit(Some(Preedit {
-        text: "中".into(),
-        cursor: None,
-    }));
+    pane.set_preedit(Some(crate::preedit("中", None)));
     let on = shot(&mut r, &mut pane, &mut snap);
     pane.set_cursor_blink_on(false);
     assert_eq!(
