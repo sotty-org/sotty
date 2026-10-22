@@ -221,7 +221,7 @@ pub struct Renderer {
     resize_sync_until: Option<Instant>,
     /// 宿主要求同步 present（[`Renderer::set_present_with_transaction`]）
     transaction_present: bool,
-    /// 上一帧给 layer 设的 `presentsWithTransaction`，变了才再设（`resize` 会直接把它设成 true）
+    /// layer 上现在的 `presentsWithTransaction`（`begin_frame` 和 `resize` 设），变了才再设
     present_sync: bool,
     /// app 用 `set_occluded` 告知的遮挡状态
     hidden: bool,
@@ -877,6 +877,8 @@ impl Renderer {
                         crate::gpu::layer::with_layer(surface, |l| {
                             crate::gpu::layer::set_resizing(l, true)
                         });
+                        // 同步期里一帧都没画时（窗口被遮挡），过期后 begin_frame 也要把它关掉
+                        self.present_sync = true;
                         self.resize_sync_until =
                             Some(Instant::now() + crate::gpu::layer::RESIZE_SYNC);
                     }

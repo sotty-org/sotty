@@ -97,6 +97,18 @@ fn the_host_can_ask_for_presents_in_the_transaction() {
     present_one(&mut r);
     assert!(!layer.presentsWithTransaction());
 
+    // 改尺寸后同步期里一帧都没画（窗口被遮挡时就是这样）：过期后第一帧切回异步
+    r.resize((400, 250));
+    assert!(layer.presentsWithTransaction());
+    after_resize_sync();
+    for _ in 0..3 {
+        present_one(&mut r);
+        assert!(!layer.presentsWithTransaction());
+    }
+    r.resize((320, 200));
+    after_resize_sync();
+    present_one(&mut r);
+
     // 只有改尺寸：同步期过了切回异步
     r.resize((400, 250));
     present_one(&mut r);
