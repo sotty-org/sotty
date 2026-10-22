@@ -7,6 +7,7 @@
 
 mod command;
 mod diacritics;
+mod payload;
 pub(crate) mod placeholder;
 mod png;
 mod store;
@@ -19,9 +20,9 @@ use kelp_core::{
     ImageData, ImageFormat, ImageId, ImageLayer, ImagePlacement, ImagePolicy, PixelRect,
 };
 
-use crate::base64;
 use crate::storage::FxHashMap;
 pub(crate) use command::Command;
+use payload::Payload;
 #[cfg(test)]
 pub(crate) use store::DENSE_SCANNED;
 use store::{Hit, Images, Placements, Stored};
@@ -149,10 +150,23 @@ fn geometry(req: (u32, u32), src: PixelRect, offset: (u16, u16), cell_px: (u16, 
     }
 }
 
-struct Pending {
+pub(crate) struct Pending {
     cmd: Command,
-    /// 已经收到的 base64 文本（最后一块到了再一起解码）。
-    text: Vec<u8>,
+    /// 已经收到的数据，每块到了就解码（解压）。
+    payload: Payload,
+}
+
+/// 一条很长的 APC 收到一半、控制数据已经收全时，后面的 payload 交给谁（`Graphics::stream_begin`）。
+/// 边收边解，不用把整条 APC 攒起来，最后一次解。
+pub(crate) enum Stream {
+    /// 控制数据不对，或者图片功能关着：整条丢掉，和攒起来再处理的结果一样。
+    Discard,
+    /// 不是传输（摆放、删除……），payload 用不上：丢掉 payload，结束时照常执行。
+    Other(Command),
+    /// 一次新传输（`a=t/T/q`）。
+    New(Box<Pending>),
+    /// 分块传输的后续块。`over`：收到这里已经超过进行中传输的总上限。
+    Continue { chunk: Command, over: bool },
 }
 
 /// 执行命令时需要的终端状态。
@@ -296,8 +310,9 @@ impl Graphics {
                 if cmd.more {
                     return self.start_chunk(cmd);
                 }
-                let text = std::mem::take(&mut { cmd.payload.clone() });
-                self.finish_transmission(cmd, text, ctx)
+                let mut payload = self.payload_for(&cmd);
+                payload.push(&cmd.payload);
+                self.finish_transmission(cmd, payload, ctx)
             }
             b'p' => self.display(&cmd, ctx),
             b'd' => {
@@ -314,6 +329,83 @@ impl Graphics {
         }
     }
 
+    /// 一条很长的 APC 的控制数据收全了（`control` 是 `G` 和 `;` 之间的部分）：按 `command` 和 `run` 的
+    /// 规则决定后面的 payload 交给谁。之后每收一段调 `stream_feed`，APC 结束时调 `stream_end`。
+    pub(crate) fn stream_begin(&mut self, control: &[u8]) -> Stream {
+        if !self.policy.enabled {
+            return Stream::Discard;
+        }
+        let Ok(cmd) = Command::parse(control) else {
+            return Stream::Discard;
+        };
+        if cmd.image_id != 0 && cmd.image_number != 0 {
+            return Stream::Other(cmd);
+        }
+        if !cmd.is_chunk_start() && self.pending_for(&cmd).is_some() {
+            return Stream::Continue {
+                chunk: cmd,
+                over: false,
+            };
+        }
+        match cmd.action {
+            b't' | b'T' | b'q' => {
+                let payload = self.payload_for(&cmd);
+                Stream::New(Box::new(Pending { cmd, payload }))
+            }
+            _ => Stream::Other(cmd),
+        }
+    }
+
+    /// 一段 payload（base64 文本）。
+    pub(crate) fn stream_feed(&mut self, s: &mut Stream, text: &[u8]) {
+        match s {
+            Stream::Discard | Stream::Other(_) => {}
+            // 分块传输的第一块超过上限时，收完会报 EFBIG（`start_pending`），不用再解。
+            Stream::New(p)
+                if p.cmd.more && p.payload.received + text.len() > self.max_payload_text() =>
+            {
+                p.payload.skip(text.len());
+            }
+            Stream::New(p) => p.payload.push(text),
+            Stream::Continue { over: true, .. } => {}
+            Stream::Continue { chunk, over } => {
+                if let Some(i) = self.pending_for(chunk) {
+                    *over = !self.feed_pending(i, text);
+                }
+            }
+        }
+    }
+
+    /// APC 结束：`rest` 是最后一段 payload。结果和整条 APC 交给 `command` 相同。
+    pub(crate) fn stream_end(&mut self, mut s: Stream, rest: &[u8], ctx: &Ctx) -> Outcome {
+        self.stream_feed(&mut s, rest);
+        self.placements.set_cell_px(ctx.cell_px);
+        let out = match s {
+            Stream::Discard => Outcome::default(),
+            Stream::Other(cmd) => self.run(cmd, ctx),
+            Stream::New(p) if p.cmd.more => self.start_pending(*p),
+            Stream::New(p) => {
+                let Pending { cmd, payload } = *p;
+                self.finish_transmission(cmd, payload, ctx)
+            }
+            Stream::Continue { chunk, over } => match self.pending_for(&chunk) {
+                Some(i) => self.end_chunk(i, chunk, over, ctx),
+                None => self.run(chunk, ctx),
+            },
+        };
+        self.sync_unplaced();
+        out
+    }
+
+    /// APC 超过上限、整条丢掉时：分块传输的这一块已经交了一部分，这次传输接不上了，丢掉。
+    pub(crate) fn stream_abort(&mut self, s: Stream) {
+        if let Stream::Continue { chunk, .. } = s
+            && let Some(i) = self.pending_for(&chunk)
+        {
+            self.pending.remove(i);
+        }
+    }
+
     fn pending_for(&self, cmd: &Command) -> Option<usize> {
         if cmd.image_id == 0 && cmd.image_number == 0 {
             return self.pending.len().checked_sub(1);
@@ -324,21 +416,53 @@ impl Graphics {
         })
     }
 
-    /// 所有进行中的分块传输已经攒了多少 base64 文本。
+    /// 所有进行中的分块传输已经收了多少 base64 文本。
     fn in_flight(&self) -> usize {
-        self.pending.iter().map(|p| p.text.len()).sum()
+        self.pending.iter().map(|p| p.payload.received).sum()
+    }
+
+    /// 这条命令要传的数据的解码器。RGB、RGBA 按宽高算出大小（`load` 里同样的校验通过时），用来预留空间
+    /// 和定解压上限。
+    fn payload_for(&self, cmd: &Command) -> Payload {
+        let channels = match cmd.format {
+            24 => 3,
+            32 => 4,
+            _ => 0,
+        };
+        let max_dim = self.policy.max_dimension;
+        let expected = (channels > 0
+            && cmd.width > 0
+            && cmd.height > 0
+            && cmd.width <= max_dim
+            && cmd.height <= max_dim)
+            .then(|| cmd.width as usize * cmd.height as usize * channels);
+        Payload::new(
+            cmd.medium == b'd',
+            cmd.zlib,
+            expected,
+            self.policy.max_total_bytes,
+        )
     }
 
     fn start_chunk(&mut self, cmd: Command) -> Outcome {
-        if cmd.payload.len() > self.max_payload_text() {
+        let mut payload = self.payload_for(&cmd);
+        payload.push(&cmd.payload);
+        self.start_pending(Pending { cmd, payload })
+    }
+
+    /// 分块传输的第一块收完了：记进进行中的传输。
+    fn start_pending(&mut self, p: Pending) -> Outcome {
+        let cmd = &p.cmd;
+        let size = p.payload.received;
+        if size > self.max_payload_text() {
             return Outcome {
-                reply: reply(&cmd, cmd.image_id, "EFBIG: image too large"),
+                reply: reply(cmd, cmd.image_id, "EFBIG: image too large"),
                 ..Default::default()
             };
         }
         // 同一张图重新开始传输：丢掉旧的半截。
         if let Some(i) = self
-            .pending_for(&cmd)
+            .pending_for(cmd)
             .filter(|_| cmd.image_id != 0 || cmd.image_number != 0)
         {
             self.pending.remove(i);
@@ -347,13 +471,10 @@ impl Graphics {
             self.pending.remove(0);
         }
         // 进行中的传输合起来也不能超过总上限，否则几个并发传输各自攒到上限就是好几倍的内存。
-        while !self.pending.is_empty()
-            && self.in_flight() + cmd.payload.len() > self.max_payload_text()
-        {
+        while !self.pending.is_empty() && self.in_flight() + size > self.max_payload_text() {
             self.pending.remove(0);
         }
-        let text = cmd.payload.clone();
-        self.pending.push(Pending { cmd, text });
+        self.pending.push(p);
         Outcome::default()
     }
 
@@ -363,29 +484,41 @@ impl Graphics {
     }
 
     fn continue_chunk(&mut self, i: usize, chunk: Command, ctx: &Ctx) -> Outcome {
-        let limit = self.max_payload_text();
-        let in_flight = self.in_flight();
-        let p = &mut self.pending[i];
-        if in_flight + chunk.payload.len() > limit {
+        let over = !self.feed_pending(i, &chunk.payload);
+        self.end_chunk(i, chunk, over, ctx)
+    }
+
+    /// 分块传输的后续块里的一段文本交给第 `i` 个进行中的传输。合起来超过总上限时不收，返回 false。
+    fn feed_pending(&mut self, i: usize, text: &[u8]) -> bool {
+        if self.in_flight() + text.len() > self.max_payload_text() {
+            return false;
+        }
+        self.pending[i].payload.push(text);
+        true
+    }
+
+    /// 分块传输的一个后续块收完了。`over`：这一块让进行中的传输合起来超过了总上限。
+    fn end_chunk(&mut self, i: usize, chunk: Command, over: bool, ctx: &Ctx) -> Outcome {
+        if over {
             let p = self.pending.remove(i);
             return Outcome {
                 reply: reply(&p.cmd, p.cmd.image_id, "EFBIG: image too large"),
                 ..Default::default()
             };
         }
-        p.text.extend_from_slice(&chunk.payload);
+        let p = &mut self.pending[i];
         if chunk.quiet != 0 {
             p.cmd.quiet = chunk.quiet;
         }
         if chunk.more {
             return Outcome::default();
         }
-        let Pending { cmd, text } = self.pending.remove(i);
-        self.finish_transmission(cmd, text, ctx)
+        let Pending { cmd, payload } = self.pending.remove(i);
+        self.finish_transmission(cmd, payload, ctx)
     }
 
-    fn finish_transmission(&mut self, cmd: Command, text: Vec<u8>, ctx: &Ctx) -> Outcome {
-        let data = match self.load(&cmd, &text) {
+    fn finish_transmission(&mut self, cmd: Command, payload: Payload, ctx: &Ctx) -> Outcome {
+        let data = match self.load(&cmd, payload) {
             Ok(d) => d,
             Err(msg) => {
                 return Outcome {
@@ -433,18 +566,15 @@ impl Graphics {
     }
 
     /// 解出图片数据并校验，不保存。
-    fn load(&self, cmd: &Command, text: &[u8]) -> Result<ImageData, Error> {
-        let raw = match cmd.medium {
-            b'd' => {
-                let mut out = Vec::with_capacity(text.len() / 4 * 3);
-                base64::decode_lenient_into(&mut out, text).ok_or("EINVAL: invalid data")?;
-                out
-            }
+    fn load(&self, cmd: &Command, payload: Payload) -> Result<ImageData, Error> {
+        match cmd.medium {
+            b'd' if payload.invalid() => return Err("EINVAL: invalid data"),
+            b'd' => {}
             b'f' | b't' if !self.policy.allow_file => return Err("EINVAL: unsupported medium"),
             b's' if !self.policy.allow_shared_memory => return Err("EINVAL: unsupported medium"),
             // 允许了也还没实现（需要宿主提供文件和共享内存的读取，持锁时不能做 IO）。
             _ => return Err("EINVAL: unsupported medium"),
-        };
+        }
         let (format, channels) = match cmd.format {
             24 => (ImageFormat::Rgb, 3),
             32 => (ImageFormat::Rgba, 4),
@@ -463,13 +593,8 @@ impl Graphics {
         } else {
             None
         };
-        let bytes = if cmd.zlib {
-            let limit = expected.unwrap_or(max).min(max);
-            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw, limit)
-                .map_err(|_| "EINVAL: decompression failed")?
-        } else {
-            raw
-        };
+        // 压缩的数据在收的时候已经解压了（上限见 `payload_for`），这里只看结果。
+        let bytes = payload.finish()?;
         if bytes.len() > max {
             return Err("EFBIG: image too large");
         }
@@ -909,6 +1034,16 @@ impl Graphics {
     #[cfg(test)]
     pub(crate) fn in_flight_text(&self) -> (usize, usize) {
         (self.in_flight(), self.max_payload_text())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+        png::dimensions(data)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_bytes(&self, kitty_id: u32) -> Option<Arc<[u8]>> {
+        self.images.get(kitty_id).map(|s| s.data.data.clone())
     }
 
     #[cfg(test)]

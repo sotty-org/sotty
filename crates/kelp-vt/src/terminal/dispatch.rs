@@ -174,29 +174,74 @@ impl Perform for State {
     }
 
     fn apc_start(&mut self) {
-        self.apc = Some(Vec::new());
+        self.apc = Some(Apc::default());
         self.apc_overflow = false;
     }
 
     fn apc_put(&mut self, byte: u8) {
         let limit = self.graphics.max_apc_bytes();
-        if let Some(buf) = &mut self.apc {
-            // 只收 kitty graphics（以 G 开头）；其他 APC 第一个字节就放弃。
-            if (buf.is_empty() && byte != b'G') || buf.len() >= limit {
-                self.apc_overflow = true;
-                self.apc = None;
-                return;
+        let Some(apc) = &mut self.apc else {
+            return;
+        };
+        // 只收 kitty graphics（以 G 开头）；其他 APC 第一个字节就放弃。
+        if (apc.len == 0 && byte != b'G') || apc.len >= limit {
+            if let Some(s) = apc.stream.take() {
+                self.graphics.stream_abort(s);
             }
-            buf.push(byte);
+            self.apc_overflow = true;
+            self.apc = None;
+            return;
+        }
+        apc.len += 1;
+        apc.buf.push(byte);
+        if apc.buf.len() >= APC_STREAM_BLOCK && (apc.stream.is_some() || !apc.tried) {
+            match &mut apc.stream {
+                Some(s) => self.graphics.stream_feed(s, &apc.buf),
+                None => {
+                    // 控制数据在第一个 `;` 之前。第一段里没有 `;` 的（控制数据不会这么长）照旧攒起来。
+                    apc.tried = true;
+                    let Some(semi) = apc.buf.iter().position(|&b| b == b';') else {
+                        return;
+                    };
+                    let mut s = self.graphics.stream_begin(&apc.buf[1..semi]);
+                    self.graphics.stream_feed(&mut s, &apc.buf[semi + 1..]);
+                    apc.stream = Some(s);
+                }
+            }
+            apc.buf.clear();
         }
     }
 
     fn apc_end(&mut self) {
-        let Some(buf) = self.apc.take() else { return };
-        if !self.apc_overflow && buf.first() == Some(&b'G') {
-            self.kitty_graphics(&buf[1..]);
+        let Some(apc) = self.apc.take() else { return };
+        match apc.stream {
+            Some(s) => {
+                let ctx = self.graphics_ctx();
+                let out = self.graphics.stream_end(s, &apc.buf, &ctx);
+                self.apply_graphics(out);
+            }
+            None if !self.apc_overflow && apc.buf.first() == Some(&b'G') => {
+                self.kitty_graphics(&apc.buf[1..]);
+            }
+            None => {}
         }
     }
+}
+
+/// payload 攒到这么长就交给图片仓库边收边解（PTY 线程每次持锁最多处理 64 KiB）。
+const APC_STREAM_BLOCK: usize = 64 << 10;
+
+/// 正在收的 APC。
+#[derive(Default)]
+pub(super) struct Apc {
+    /// 收到、还没交出去的字节。payload 很长时，控制数据收全以后每攒够 `APC_STREAM_BLOCK` 就交给图片
+    /// 仓库边收边解（`stream`），不用把整条攒起来、结束时一次解几百 MiB。
+    buf: Vec<u8>,
+    /// 整条一共收了多少字节（算上限）。
+    len: usize,
+    stream: Option<crate::graphics::Stream>,
+    /// 已经试过开始边收边解。
+    tried: bool,
 }
 
 fn erase_kind(n: u16) -> Option<Erase> {
@@ -212,19 +257,29 @@ fn erase_kind(n: u16) -> Option<Erase> {
 impl State {
     /// 一条 kitty graphics 命令：交给图片仓库，再按结果写应答、移动光标。
     fn kitty_graphics(&mut self, body: &[u8]) {
+        let ctx = self.graphics_ctx();
+        let out = self.graphics.command(body, &ctx);
+        self.apply_graphics(out);
+    }
+
+    /// 执行图片命令前：修剪被淘汰的摆放，备好命令要用的终端状态。
+    fn graphics_ctx(&mut self) -> crate::graphics::Ctx {
         let alt = self.alt_active;
         let pages = &self.screen().pages;
         let (scrollback, first) = (pages.keeps_history(), pages.first_stable());
         self.graphics.prune(alt, scrollback, first, self.cell_px);
         let c = self.screen().cursor;
-        let ctx = crate::graphics::Ctx {
+        crate::graphics::Ctx {
             alt,
             cursor: (self.active_stable(c.y), c.x),
             active_top: self.active_stable(0),
             cols: self.cols,
             cell_px: self.cell_px,
-        };
-        let out = self.graphics.command(body, &ctx);
+        }
+    }
+
+    /// 图片命令的结果：写应答、移动光标。
+    fn apply_graphics(&mut self, out: crate::graphics::Outcome) {
         if let Some(r) = out.reply {
             self.reply(&r);
         }

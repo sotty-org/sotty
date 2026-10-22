@@ -2016,6 +2016,232 @@ fn in_flight_chunks_share_the_byte_limit() {
     assert_eq!(t.st.graphics.image_count(), 1);
 }
 
+/// 一条 APC 超过 `max_apc_bytes` 时整条静默丢掉，已经开始边收边解的也一样，之后的命令照常。分块传输的
+/// 中间一块超长时，前面收到的那部分已经解进去、退不回来，整个传输作废。
+#[test]
+fn oversized_streamed_apc_is_dropped() {
+    use kelp_core::ImagePolicy;
+    let mut t = term();
+    t.set_image_policy(ImagePolicy {
+        max_total_bytes: 100 << 10,
+        ..ImagePolicy::default()
+    });
+    let long = b64(&[0; 150 << 10]);
+    assert_eq!(
+        replies(
+            &mut t,
+            &format!("\x1b_Ga=t,f=32,s=160,v=240,i=1;{long}\x1b\\")
+        ),
+        ""
+    );
+    assert_eq!(t.st.graphics.image_count(), 0);
+    assert_eq!(
+        replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=2", &[0; 4])),
+        "\x1b_Gi=2;OK\x1b\\"
+    );
+
+    let first = b64(&[0; 3 << 10]);
+    let r = replies(
+        &mut t,
+        &format!("\x1b_Ga=t,f=32,s=32,v=32,i=3,m=1;{first}\x1b\\"),
+    );
+    assert_eq!(r, "");
+    assert_eq!(replies(&mut t, &format!("\x1b_Gi=3,m=1;{long}\x1b\\")), "");
+    assert_eq!(
+        replies(&mut t, &format!("\x1b_Gi=3,m=0;{first}\x1b\\")),
+        "\x1b_Gi=3;EINVAL: dimensions required\x1b\\",
+        "前面的传输作废：最后一块当成一条新的、没有宽高的传输"
+    );
+    assert_eq!(t.st.graphics.image_count(), 1);
+}
+
+/// 改成边收边解（`graphics/payload.rs`）之前 `load` 的做法：整段 base64 一次宽松解码，再
+/// `decompress_to_vec_zlib_with_limit`，然后同样的校验。当参照，返回数据或应答里的错误。
+fn one_shot_load(
+    medium: u8,
+    format: u32,
+    (w, h): (u32, u32),
+    zlib: bool,
+    text: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    let policy = kelp_core::ImagePolicy::default();
+    if medium != b'd' {
+        return Err("EINVAL: unsupported medium");
+    }
+    let raw = crate::base64::lenient_reference(text).ok_or("EINVAL: invalid data")?;
+    let channels = match format {
+        24 => 3,
+        32 => 4,
+        100 => 0,
+        _ => return Err("EINVAL: unsupported format"),
+    };
+    let max = policy.max_total_bytes;
+    let expected = if channels > 0 {
+        if w == 0 || h == 0 {
+            return Err("EINVAL: dimensions required");
+        }
+        if w > policy.max_dimension || h > policy.max_dimension {
+            return Err("EINVAL: dimensions too large");
+        }
+        Some(w as usize * h as usize * channels)
+    } else {
+        None
+    };
+    let bytes = if zlib {
+        let limit = expected.unwrap_or(max).min(max);
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw, limit)
+            .map_err(|_| "EINVAL: decompression failed")?
+    } else {
+        raw
+    };
+    if bytes.len() > max {
+        return Err("EFBIG: image too large");
+    }
+    match expected {
+        Some(n) if bytes.len() != n => Err("EINVAL: invalid data"),
+        Some(_) => Ok(bytes),
+        None => {
+            let (pw, ph) =
+                crate::graphics::Graphics::png_dimensions(&bytes).ok_or("EINVAL: invalid data")?;
+            if pw > policy.max_dimension || ph > policy.max_dimension {
+                return Err("EINVAL: dimensions too large");
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+/// 边收边解和原来整段一次解的结果相同：随机的格式、尺寸、zlib（正常、截断、改坏、解出来超过声明的
+/// 大小）、base64（夹着空白、`=`，偶尔有非法字符），一条 APC 发完或随机分块，再随机切开交给终端（有的
+/// payload 超过 64 KiB，走一条 APC 边收边解的路径）。比应答和存下的数据。
+#[test]
+fn incremental_image_decoding_matches_one_shot() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rng = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n.max(1)
+    };
+    let (mut ok, mut streamed) = (0, 0);
+    for case in 0..600 {
+        let format = [24, 32, 32, 100, 77][rng(5) as usize];
+        let big = rng(5) == 0;
+        let side = |r: u64| {
+            if big {
+                120 + r as u32 % 60
+            } else {
+                r as u32 % 40
+            }
+        };
+        let (w, h) = match rng(20) {
+            0 => (0, side(rng(100))),
+            1 => (9000, 1),
+            _ => (1 + side(rng(100)), 1 + side(rng(100))),
+        };
+        let channels = if format == 24 { 3 } else { 4 };
+        let mut data: Vec<u8> = if format == 100 {
+            let mut png = vec![
+                0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 13,
+            ];
+            png.extend_from_slice(b"IHDR");
+            png.extend_from_slice(&w.to_be_bytes());
+            png.extend_from_slice(&h.to_be_bytes());
+            png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+            png
+        } else {
+            let n = w as usize * h as usize * channels;
+            let n = (n.min(200_000) as i64 + [0, 0, 0, -1, 1][rng(5) as usize]).max(0);
+            (0..n).map(|_| rng(4) as u8 * 60).collect()
+        };
+        let zlib = rng(3) == 0;
+        if zlib {
+            data = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+            match rng(8) {
+                0 if data.len() > 2 => {
+                    data.truncate(data.len() - 1 - rng(data.len() as u64 / 2) as usize)
+                }
+                1 if !data.is_empty() => {
+                    let i = rng(data.len() as u64) as usize;
+                    data[i] ^= 1 << rng(8);
+                }
+                _ => {}
+            }
+        }
+        let medium = if rng(30) == 0 { b'f' } else { b'd' };
+        let mut text = crate::base64::encode(&data).into_bytes();
+        for _ in 0..rng(4) {
+            let at = rng(text.len() as u64 + 1) as usize;
+            let c = match rng(20) {
+                0 => b'!',
+                1..=6 => b'=',
+                _ => b"\n \r\t"[rng(4) as usize],
+            };
+            text.insert(at, c);
+        }
+        let id = 1 + case;
+        let mut control = format!("a=t,f={format},s={w},v={h},i={id},t={}", medium as char);
+        if zlib {
+            control.push_str(",o=z");
+        }
+        let mut input = Vec::new();
+        if rng(2) == 0 {
+            input.extend_from_slice(format!("\x1b_G{control};").as_bytes());
+            input.extend_from_slice(&text);
+            input.extend_from_slice(b"\x1b\\");
+            streamed += usize::from(text.len() >= 64 << 10);
+        } else {
+            let mut rest = &text[..];
+            let mut first = true;
+            loop {
+                let n = (1 + rng(if big { 90_000 } else { 300 }) as usize).min(rest.len());
+                let (part, tail) = rest.split_at(n);
+                rest = tail;
+                let more = u8::from(!rest.is_empty());
+                let head = if first {
+                    format!("\x1b_G{control},m={more};")
+                } else {
+                    format!("\x1b_Gi={id},m={more};")
+                };
+                first = false;
+                input.extend_from_slice(head.as_bytes());
+                input.extend_from_slice(part);
+                input.extend_from_slice(b"\x1b\\");
+                streamed += usize::from(part.len() >= 64 << 10);
+                if rest.is_empty() {
+                    break;
+                }
+            }
+        }
+        let mut t = term();
+        let mut at = &input[..];
+        while !at.is_empty() {
+            let most = if rng(2) == 0 { 50 } else { 100_000 };
+            let n = (1 + rng(most) as usize).min(at.len());
+            t.advance(&at[..n], Instant::now());
+            at = &at[n..];
+        }
+        let mut out = Vec::new();
+        t.take_replies(&mut out);
+        let want = one_shot_load(medium, format, (w, h), zlib, &text);
+        let msg = match &want {
+            Ok(_) => "OK",
+            Err(e) => e,
+        };
+        let what = format!("第 {case} 例：{control}，{} 字节 base64", text.len());
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            format!("\x1b_Gi={id};{msg}\x1b\\"),
+            "{what}"
+        );
+        let stored = t.st.graphics.image_bytes(id as u32);
+        assert_eq!(stored.as_deref(), want.as_deref().ok(), "{what}");
+        ok += usize::from(want.is_ok());
+    }
+    assert!(ok > 150, "成功的只有 {ok} 例");
+    assert!(streamed > 20, "边收边解的长 payload 只有 {streamed} 段");
+}
+
 /// OSC 7 的主机名和路径一起更新：裸路径、空主机名时主机名清掉；被拒的 OSC 7 两个都不动。
 #[test]
 fn cwd_host_follows_accepted_osc7() {
