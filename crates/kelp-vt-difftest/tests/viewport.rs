@@ -518,3 +518,86 @@ fn block_selection_cleared_when_cols_change() {
     k.resize(COLS - 5, ROWS + 2);
     assert_eq!(k.selection_ends(), None, "改列数时清掉");
 }
+
+/// IL、DL、SU、SD 和局部滚动区里的 LF 挪动选区所在的行（差异清单 selection-follows-region-scroll）：
+/// kelp 的选区跟着内容走，内容移出那一段、或者选区只有一部分在那一段里时清掉；libghostty 的
+/// IL、DL、SU、SD 不动选区，LF 把那一段里的端点跟着内容上移，顶行上的挪到滚动区上面一行。
+/// 选区两端的行号是整个屏幕里的行号：scrollback 是第 0–6 行，活动区是第 7–12 行。
+#[test]
+fn region_scroll_selection_differs_from_libghostty() {
+    type Ends = Option<((usize, u16), (usize, u16))>;
+    // （名字，选区两端，输入，kelp 之后的两端，libghostty 之后的两端）
+    type Case = (&'static str, (usize, usize), &'static str, Ends, Ends);
+    let text: String = (0..12).map(|i| format!("line{i}\r\n")).collect::<String>() + "last";
+    let cases: [Case; 6] = [
+        (
+            "IL，两头都在动的那一段里",
+            (8, 9),
+            "\x1b[1;1H\x1b[L",
+            Some(((9, 0), (10, 3))),
+            Some(((8, 0), (9, 3))),
+        ),
+        (
+            "SD，两头都在动的那一段里",
+            (8, 9),
+            "\x1b[T",
+            Some(((9, 0), (10, 3))),
+            Some(((8, 0), (9, 3))),
+        ),
+        (
+            "DL 把选区推出去",
+            (7, 8),
+            "\x1b[1;1H\x1b[M",
+            None,
+            Some(((7, 0), (8, 3))),
+        ),
+        (
+            "一头在 scrollback，IL",
+            (5, 9),
+            "\x1b[3;1H\x1b[L",
+            None,
+            Some(((5, 0), (9, 3))),
+        ),
+        (
+            "滚动区夹在选区中间",
+            (7, 12),
+            "\x1b[2;5r\x1b[3;1H\x1b[L",
+            None,
+            Some(((7, 0), (12, 3))),
+        ),
+        (
+            "滚动区里 LF，一头在顶行",
+            (8, 10),
+            "\x1b[2;5r\x1b[5;1H\n",
+            None,
+            Some(((7, 0), (9, 3))),
+        ),
+    ];
+    for (name, (a, b), input, want_k, want_g) in cases {
+        let mut k = Kelp::new(COLS, ROWS, 1 << 20);
+        let mut g = Ghostty::new(COLS, ROWS, Scrollback::Lines(10_000));
+        k.feed(text.as_bytes());
+        g.feed(text.as_bytes());
+        k.scroll_viewport(ViewportScroll::Lines(
+            (k.viewport_top() as i32 - a as i32).max(0),
+        ));
+        let top = k.viewport_top();
+        let point = |row: usize, col| ViewPoint {
+            row: (row - top) as u16,
+            col,
+        };
+        k.select(SelectOp::Start {
+            point: point(a, 0),
+            kind: SelectionKind::Char,
+        });
+        k.select(SelectOp::Update { point: point(b, 3) });
+        g.select((a, 0), (b, 3), false);
+        let before = Some(((a, 0), (b, 3)));
+        assert_eq!(k.selection_ends(), before, "{name}：kelp 选好");
+        assert_eq!(g.selection_ends(), before, "{name}：libghostty 选好");
+        k.feed(input.as_bytes());
+        g.feed(input.as_bytes());
+        assert_eq!(k.selection_ends(), want_k, "{name}：kelp");
+        assert_eq!(g.selection_ends(), want_g, "{name}：libghostty");
+    }
+}
