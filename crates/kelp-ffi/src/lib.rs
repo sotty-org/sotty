@@ -51,6 +51,16 @@ pub fn is_main_thread() -> bool {
     }
 }
 
+/// 违反调用约定、继续下去会留下悬空指针时：debug 构建 panic，release 构建记日志后 abort
+/// （和"窗口没关就 kelp_app_free"一样）。
+fn misuse(what: &str) -> ! {
+    if cfg!(debug_assertions) {
+        panic!("{what}");
+    }
+    error!("{what}; aborting");
+    std::process::abort();
+}
+
 /// 句柄 → App。NULL 时记日志。
 ///
 /// # Safety
@@ -144,13 +154,12 @@ pub unsafe extern "C" fn kelp_app_free(app: *mut App) {
         let Some(a) = (unsafe { app_ref(app, "kelp_app_free") }) else {
             return;
         };
-        // 派发循环还在用这个 App：释放了它，回调返回后就是悬空的（§3.3）。
+        // 派发循环或同步回调还在用这个 App：释放了它，回调返回后就是悬空的（§3.3）。
         if a.is_dispatching() {
-            if cfg!(debug_assertions) {
-                panic!("kelp_app_free called during effect dispatch");
-            }
-            error!("kelp_app_free called during effect dispatch; not freed");
-            return;
+            misuse("kelp_app_free called during effect dispatch");
+        }
+        if a.session_in_use() {
+            misuse("kelp_app_free called back from a synchronous host callback");
         }
         if a.window_count() > 0 {
             error!("kelp_app_free with windows still open; free them first");
@@ -172,6 +181,13 @@ pub unsafe extern "C" fn kelp_app_start(app: *mut App) {
         let Some(a) = (unsafe { app_ref(app, "kelp_app_start") }) else {
             return;
         };
+        if !a.note_started() {
+            if cfg!(debug_assertions) {
+                panic!("kelp_app_start called twice");
+            }
+            warn!("kelp_app_start called twice; ignored");
+            return;
+        }
         if !a.ready_to_start() {
             if cfg!(debug_assertions) {
                 panic!("kelp_app_start before kelp_window_new and kelp_window_set_titlebar");
@@ -354,6 +370,10 @@ pub unsafe extern "C" fn kelp_window_free(win: *mut Window) {
         let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_free") }) else {
             return;
         };
+        // 借不到 Session 就放不掉渲染器，它还指着 Swift 接下来要释放的 view。
+        if a.session_in_use() {
+            misuse("kelp_window_free called back from a synchronous host callback");
+        }
         a.detach_window(id);
         // SAFETY: 句柄来自 Box::into_raw，这里是唯一一次释放。
         drop(unsafe { Box::from_raw(win) });
@@ -678,82 +698,75 @@ pub unsafe extern "C" fn kelp_window_scroll(
 
 #[cfg(test)]
 mod tests {
-    /// 头文件声明的每个函数 Rust 都有（少了的话 Swift 链接时才报），反过来也一样。函数指针列在
-    /// 这里，名字写错或者函数不存在时编译不过。
+    use std::ffi::{c_char, c_void};
+
+    use crate::abi::tests::{CType, fn_type};
+    use crate::abi::*;
+    use crate::{App, Window};
+
+    /// 导出的函数：名字、C 的函数指针类型。Rust 的签名写在这里，和函数本身对不上时编译不过；
+    /// C 的类型由这些 Rust 类型拼出来，再让 C 编译器和头文件的声明比
+    /// （[`the_c_compiler_agrees_with_the_signatures`]）。
+    macro_rules! signatures {
+        ($($name:ident: fn($($a:ty),*) -> $r:ty;)*) => {{
+            $(let _: unsafe extern "C" fn($($a),*) -> $r = super::$name;)*
+            vec![$((stringify!($name), fn_type(<$r as CType>::c(), &[$(<$a as CType>::c()),*]))),*]
+        }};
+    }
+
+    fn exported() -> Vec<(&'static str, String)> {
+        signatures! {
+            kelp_abi_version: fn() -> u32;
+            kelp_app_new: fn(*const KelpHost, *mut c_void, *const c_char) -> *mut App;
+            kelp_app_free: fn(*mut App) -> ();
+            kelp_app_start: fn(*mut App) -> ();
+            kelp_app_tick: fn(*mut App, *mut f64) -> bool;
+            kelp_app_should_terminate: fn(*mut App) -> u8;
+            kelp_app_set_system_appearance: fn(*mut App, bool) -> ();
+            kelp_app_set_active: fn(*mut App, bool) -> ();
+            kelp_app_set_double_click_interval: fn(*mut App, f64) -> ();
+            kelp_app_set_reduce_motion: fn(*mut App, bool) -> ();
+            kelp_window_new: fn(*mut App, *const KelpWindowConfig, *mut c_void) -> *mut Window;
+            kelp_window_free: fn(*mut Window) -> ();
+            kelp_window_userdata: fn(*mut Window) -> *mut c_void;
+            kelp_window_frame: fn(*mut Window, f64) -> bool;
+            kelp_window_resize: fn(*mut Window, f64, f64, f64) -> ();
+            kelp_window_set_titlebar: fn(*mut Window, *const KelpTitlebar) -> ();
+            kelp_window_close_requested: fn(*mut Window) -> ();
+            kelp_dialog_result: fn(*mut Window, u64, u8) -> ();
+            kelp_sheet_ended: fn(*mut Window, u64) -> ();
+            kelp_window_set_focus: fn(*mut Window, bool) -> ();
+            kelp_window_set_occluded: fn(*mut Window, bool) -> ();
+            kelp_window_key: fn(*mut Window, *const KelpKey) -> bool;
+            kelp_window_mouse_button: fn(*mut Window, u8, u8, u32, f64, f64, u8) -> ();
+            kelp_window_mouse_move: fn(*mut Window, f64, f64, u32) -> ();
+            kelp_window_mouse_exit: fn(*mut Window) -> ();
+            kelp_window_scroll: fn(*mut Window, f64, f64, f64, f64, u8, u8, u8, u32) -> ();
+        }
+    }
+
+    /// 头文件声明的每个函数 Rust 都有（少了的话 Swift 链接时才报），反过来也一样。
     #[test]
     fn every_declared_function_is_exported() {
-        let exported: &[(&str, *const ())] = &[
-            ("kelp_abi_version", super::kelp_abi_version as *const ()),
-            ("kelp_app_new", super::kelp_app_new as *const ()),
-            ("kelp_app_free", super::kelp_app_free as *const ()),
-            ("kelp_app_start", super::kelp_app_start as *const ()),
-            ("kelp_app_tick", super::kelp_app_tick as *const ()),
-            (
-                "kelp_app_should_terminate",
-                super::kelp_app_should_terminate as *const (),
-            ),
-            (
-                "kelp_app_set_system_appearance",
-                super::kelp_app_set_system_appearance as *const (),
-            ),
-            (
-                "kelp_app_set_active",
-                super::kelp_app_set_active as *const (),
-            ),
-            (
-                "kelp_app_set_double_click_interval",
-                super::kelp_app_set_double_click_interval as *const (),
-            ),
-            (
-                "kelp_app_set_reduce_motion",
-                super::kelp_app_set_reduce_motion as *const (),
-            ),
-            ("kelp_window_new", super::kelp_window_new as *const ()),
-            ("kelp_window_free", super::kelp_window_free as *const ()),
-            (
-                "kelp_window_userdata",
-                super::kelp_window_userdata as *const (),
-            ),
-            ("kelp_window_frame", super::kelp_window_frame as *const ()),
-            ("kelp_window_resize", super::kelp_window_resize as *const ()),
-            (
-                "kelp_window_set_titlebar",
-                super::kelp_window_set_titlebar as *const (),
-            ),
-            (
-                "kelp_window_close_requested",
-                super::kelp_window_close_requested as *const (),
-            ),
-            ("kelp_dialog_result", super::kelp_dialog_result as *const ()),
-            ("kelp_sheet_ended", super::kelp_sheet_ended as *const ()),
-            (
-                "kelp_window_set_focus",
-                super::kelp_window_set_focus as *const (),
-            ),
-            (
-                "kelp_window_set_occluded",
-                super::kelp_window_set_occluded as *const (),
-            ),
-            ("kelp_window_key", super::kelp_window_key as *const ()),
-            (
-                "kelp_window_mouse_button",
-                super::kelp_window_mouse_button as *const (),
-            ),
-            (
-                "kelp_window_mouse_move",
-                super::kelp_window_mouse_move as *const (),
-            ),
-            (
-                "kelp_window_mouse_exit",
-                super::kelp_window_mouse_exit as *const (),
-            ),
-            ("kelp_window_scroll", super::kelp_window_scroll as *const ()),
-        ];
-        let mut rust: Vec<&str> = exported.iter().map(|(n, _)| *n).collect();
+        let mut rust: Vec<&str> = exported().iter().map(|(n, _)| *n).collect();
         let mut header = declared();
         rust.sort_unstable();
         header.sort_unstable();
         assert_eq!(header, rust);
+    }
+
+    /// 参数和返回值的类型：C 编译器按头文件的声明核对。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_c_compiler_agrees_with_the_signatures() {
+        use crate::abi::tests::{check_with_cc, same_type, static_assert};
+
+        let mut src = String::new();
+        for (name, ty) in exported() {
+            let declared = format!("__typeof__(&{name})");
+            src += &static_assert(&same_type(&declared, &ty), &format!("{name}: {ty}"));
+        }
+        check_with_cc(&src);
     }
 
     /// 头文件里声明的函数名：不在注释里、紧跟着 `(` 的 `kelp_` 开头的名字。

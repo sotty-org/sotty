@@ -241,85 +241,233 @@ pub const MOUSE_PRESS: u8 = 1;
 pub const SCROLL_PRECISE: u8 = 1;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::mem::{align_of, offset_of, size_of};
 
     use super::*;
 
     const HEADER: &str = include_str!("../include/kelp.h");
 
-    /// 一个结构体的布局：头文件里的名字、大小、对齐、每个字段的偏移。
+    /// Rust 类型在头文件里的写法，C 编译器用 `__builtin_types_compatible_p` 和头文件核对。
+    /// 函数指针由参数和返回值拼出来，所以 Rust 这边改了签名，C 那边比的也跟着变。
+    pub(crate) trait CType {
+        fn c() -> String;
+    }
+
+    macro_rules! c_types {
+        ($($t:ty => $c:literal),* $(,)?) => {
+            $(impl CType for $t {
+                fn c() -> String {
+                    $c.to_owned()
+                }
+            })*
+        };
+    }
+
+    c_types! {
+        () => "void",
+        bool => "bool",
+        u8 => "uint8_t",
+        u16 => "uint16_t",
+        u32 => "uint32_t",
+        u64 => "uint64_t",
+        i64 => "int64_t",
+        f32 => "float",
+        f64 => "double",
+        usize => "size_t",
+        *const u8 => "const uint8_t *",
+        *const c_char => "const char *",
+        *mut c_void => "void *",
+        *mut f64 => "double *",
+        KelpString => "kelp_string_s",
+        KelpRect => "kelp_rect_s",
+        KelpSize => "kelp_size_s",
+        KelpBackground => "kelp_background_s",
+        KelpBackdrop => "kelp_backdrop_s",
+        KelpDialog => "kelp_dialog_s",
+        KelpClipboardSnapshot => "kelp_clipboard_snapshot_s",
+        *const KelpHost => "const kelp_host_s *",
+        *const KelpEffect => "const kelp_effect_s *",
+        *mut KelpPngRefused => "kelp_png_refused_s *",
+        *const KelpWindowConfig => "const kelp_window_config_s *",
+        *const KelpTitlebar => "const kelp_titlebar_s *",
+        *const KelpKey => "const kelp_key_s *",
+        *mut crate::App => "kelp_app_t",
+        *mut crate::Window => "kelp_window_t",
+    }
+
+    /// `R (*)(A, B)`；没有参数时是 `(void)`。
+    pub(crate) fn fn_type(ret: String, args: &[String]) -> String {
+        let args = if args.is_empty() {
+            "void".to_owned()
+        } else {
+            args.join(", ")
+        };
+        format!("{ret} (*)({args})")
+    }
+
+    macro_rules! fn_ptr_c_types {
+        ($(($($a:ident),*)),*) => {
+            $(impl<R: CType, $($a: CType),*> CType for Option<unsafe extern "C" fn($($a),*) -> R> {
+                fn c() -> String {
+                    fn_type(R::c(), &[$($a::c()),*])
+                }
+            })*
+        };
+    }
+
+    fn_ptr_c_types!((A), (A, B), (A, B, C));
+
+    /// `kelp_effect_s` 的 data 是匿名 union，没有类型名：只核对它的各项（[`union_members`]）。
+    impl CType for EffectData {
+        fn c() -> String {
+            String::new()
+        }
+    }
+
+    /// 一个结构体的布局：头文件里的名字、大小、对齐、每个字段的偏移和类型。
     struct Layout {
         name: &'static str,
         size: usize,
         align: usize,
-        fields: Vec<(&'static str, usize)>,
+        fields: Vec<(&'static str, usize, String)>,
     }
 
     macro_rules! layout {
-        ($c:literal, $t:ty, [$($f:ident),*]) => {
+        ($c:literal, $t:ty, [$($f:ident: $ft:ty),* $(,)?]) => {{
+            // 字段的 Rust 类型写错时编译不过。
+            $(let _: fn(&$t) -> &$ft = |s| &s.$f;)*
             Layout {
                 name: $c,
                 size: size_of::<$t>(),
                 align: align_of::<$t>(),
-                fields: vec![$((stringify!($f), offset_of!($t, $f))),*],
+                fields: vec![$((stringify!($f), offset_of!($t, $f), <$ft as CType>::c())),*],
             }
-        };
+        }};
     }
 
     fn layouts() -> Vec<Layout> {
         vec![
-            layout!("kelp_string_s", KelpString, [ptr, len]),
-            layout!("kelp_rect_s", KelpRect, [x, y, w, h]),
-            layout!("kelp_size_s", KelpSize, [w, h]),
-            layout!("kelp_background_s", KelpBackground, [r, g, b, opacity]),
-            layout!("kelp_backdrop_s", KelpBackdrop, [blur, has_glass, glass]),
-            layout!("kelp_dialog_s", KelpDialog, [id, json]),
-            layout!("kelp_effect_s", KelpEffect, [tag, data]),
+            layout!("kelp_string_s", KelpString, [ptr: *const u8, len: usize]),
+            layout!("kelp_rect_s", KelpRect, [x: f64, y: f64, w: f64, h: f64]),
+            layout!("kelp_size_s", KelpSize, [w: f64, h: f64]),
+            layout!(
+                "kelp_background_s",
+                KelpBackground,
+                [r: u8, g: u8, b: u8, opacity: f32]
+            ),
+            layout!(
+                "kelp_backdrop_s",
+                KelpBackdrop,
+                [blur: bool, has_glass: bool, glass: KelpRect]
+            ),
+            layout!("kelp_dialog_s", KelpDialog, [id: u64, json: KelpString]),
+            layout!("kelp_effect_s", KelpEffect, [tag: u32, data: EffectData]),
             layout!(
                 "kelp_clipboard_snapshot_s",
                 KelpClipboardSnapshot,
-                [change_count, kinds]
+                [change_count: i64, kinds: u8]
             ),
-            layout!("kelp_png_refused_s", KelpPngRefused, [reason, bytes]),
+            layout!("kelp_png_refused_s", KelpPngRefused, [reason: u8, bytes: u64]),
             layout!(
                 "kelp_host_s",
                 KelpHost,
                 [
-                    wakeup,
-                    effect,
-                    clipboard_snapshot,
-                    clipboard_read_text,
-                    clipboard_read_file_urls,
-                    clipboard_read_png,
-                    free_string,
-                    clipboard_write
+                    wakeup: Option<WakeupFn>,
+                    effect: Option<EffectFn>,
+                    clipboard_snapshot: Option<SnapshotFn>,
+                    clipboard_read_text: Option<ReadFn>,
+                    clipboard_read_file_urls: Option<ReadFn>,
+                    clipboard_read_png: Option<ReadPngFn>,
+                    free_string: Option<FreeStringFn>,
+                    clipboard_write: Option<WriteFn>,
                 ]
             ),
             layout!(
                 "kelp_window_config_s",
                 KelpWindowConfig,
-                [surface_kind, surface, width, height, scale]
+                [surface_kind: u32, surface: *mut c_void, width: f64, height: f64, scale: f64]
             ),
             layout!(
                 "kelp_titlebar_s",
                 KelpTitlebar,
-                [height, has_buttons, fullscreen, buttons]
+                [height: f64, has_buttons: bool, fullscreen: bool, buttons: KelpRect]
             ),
             layout!(
                 "kelp_key_s",
                 KelpKey,
                 [
-                    action,
-                    mods,
-                    consumed_mods,
-                    keycode,
-                    text,
-                    unshifted_codepoint,
-                    composing
+                    action: u8,
+                    mods: u32,
+                    consumed_mods: u32,
+                    keycode: u16,
+                    text: *const c_char,
+                    unshifted_codepoint: u32,
+                    composing: bool,
                 ]
             ),
         ]
+    }
+
+    /// `kelp_effect_s.data` 的各项：名字和类型。
+    fn union_members() -> Vec<(&'static str, String)> {
+        macro_rules! members {
+            ($($f:ident: $ft:ty),* $(,)?) => {{
+                // SAFETY: 只取地址、不读。类型写错时编译不过。
+                $(let _: fn(&EffectData) -> &$ft = |d| unsafe { &d.$f };)*
+                vec![$((stringify!($f), <$ft as CType>::c())),*]
+            }};
+        }
+        members![
+            string: KelpString,
+            size: KelpSize,
+            appearance: u8,
+            background: KelpBackground,
+            backdrop: KelpBackdrop,
+            cursor: u8,
+            rect: KelpRect,
+            ok: bool,
+            dialog: KelpDialog,
+            id: u64,
+        ]
+    }
+
+    /// 用 cc 对 `src`（会先 include 头文件）做语法检查，里面的 `_Static_assert` 不成立时失败。
+    /// macOS 上有 Xcode 或 Command Line Tools。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_with_cc(asserts: &str) {
+        let src = format!("#include <stddef.h>\n#include \"kelp.h\"\n{asserts}");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("check.c");
+        std::fs::write(&file, src).unwrap();
+        let include = concat!(env!("CARGO_MANIFEST_DIR"), "/include");
+        let out = std::process::Command::new("cc")
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Werror",
+                "-fsyntax-only",
+                "-I",
+                include,
+            ])
+            .arg(&file)
+            .output()
+            .expect("run cc");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// `_Static_assert` 一条：`expr` 成立。
+    pub(crate) fn static_assert(expr: &str, what: &str) -> String {
+        format!("_Static_assert({expr}, \"{what}\");\n")
+    }
+
+    /// 两个类型相容（`__builtin_types_compatible_p`，clang 和 gcc 都有）。
+    pub(crate) fn same_type(a: &str, b: &str) -> String {
+        format!("__builtin_types_compatible_p({a}, {b})")
     }
 
     /// 头文件里的常量（枚举值和 #define），名字去掉 `KELP_` 以外和 Rust 一一对应。
@@ -395,7 +543,11 @@ mod tests {
 
     /// 头文件里布局注释的写法：`kelp_effect_s: size 48, align 8; tag 0, data 8`。
     fn comment_of(l: &Layout) -> String {
-        let fields: Vec<String> = l.fields.iter().map(|(f, o)| format!("{f} {o}")).collect();
+        let fields: Vec<String> = l
+            .fields
+            .iter()
+            .map(|(f, o, _)| format!("{f} {o}"))
+            .collect();
         format!(
             "{}: size {}, align {}; {}",
             l.name,
@@ -483,45 +635,33 @@ mod tests {
         assert_eq!(header, rust);
     }
 
-    /// 布局注释只说明 Rust 和注释一致；再让 C 编译器按头文件本身核对一遍：生成一份
-    /// `_Static_assert` 的 C 文件，用 cc 做语法检查（macOS 上有 Xcode 或 Command Line Tools）。
+    /// 布局注释只说明 Rust 和注释一致；再让 C 编译器按头文件本身核对一遍：大小、对齐、偏移、
+    /// 字段类型、union 各项的类型、常量。
     #[test]
     #[cfg(target_os = "macos")]
     fn the_c_compiler_agrees_with_the_layouts_and_constants() {
-        let mut src = String::from("#include <stddef.h>\n#include \"kelp.h\"\n");
+        let mut src = String::new();
         for l in layouts() {
             let t = l.name;
-            src += &format!(
-                "_Static_assert(sizeof({t}) == {} && _Alignof({t}) == {}, \"{t}\");\n",
-                l.size, l.align
+            src += &static_assert(
+                &format!("sizeof({t}) == {} && _Alignof({t}) == {}", l.size, l.align),
+                t,
             );
-            for (f, o) in &l.fields {
-                src += &format!("_Static_assert(offsetof({t}, {f}) == {o}, \"{t}.{f}\");\n");
+            for (f, o, ty) in &l.fields {
+                src += &static_assert(&format!("offsetof({t}, {f}) == {o}"), &format!("{t}.{f}"));
+                if !ty.is_empty() {
+                    let field = format!("__typeof__((({t} *)0)->{f})");
+                    src += &static_assert(&same_type(&field, ty), &format!("{t}.{f}: {ty}"));
+                }
             }
         }
-        for (name, v) in constants() {
-            src += &format!("_Static_assert({name} == {v}, \"{name}\");\n");
+        for (f, ty) in union_members() {
+            let member = format!("__typeof__(((kelp_effect_s *)0)->data.{f})");
+            src += &static_assert(&same_type(&member, &ty), &format!("data.{f}: {ty}"));
         }
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("layout.c");
-        std::fs::write(&file, src).unwrap();
-        let include = concat!(env!("CARGO_MANIFEST_DIR"), "/include");
-        let out = std::process::Command::new("cc")
-            .args([
-                "-std=c11",
-                "-Wall",
-                "-Werror",
-                "-fsyntax-only",
-                "-I",
-                include,
-            ])
-            .arg(&file)
-            .output()
-            .expect("run cc");
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        for (name, v) in constants() {
+            src += &static_assert(&format!("{name} == {v}"), name);
+        }
+        check_with_cc(&src);
     }
 }

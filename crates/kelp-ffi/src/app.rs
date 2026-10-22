@@ -27,9 +27,11 @@ use crate::host::{FfiHost, FfiWaker, HostFns};
 /// `argv_json` 里认的键（`include/kelp.h` 的 `kelp_app_new`）。
 #[derive(Debug, Default, PartialEq)]
 pub struct Args {
-    /// 配置文件和用户主题所在的目录（`<config_dir>/config.toml`）。没有时走 XDG 默认路径。
+    /// 配置文件和用户主题所在的目录（`<config_dir>/config.toml`）。没有时走 XDG 默认路径
+    /// （单元测试里没有配置文件）。
     pub config_dir: Option<PathBuf>,
-    /// 侧栏状态文件所在的目录（`<state_dir>/state.toml`）。没有时走 XDG 默认路径。
+    /// 侧栏状态文件所在的目录（`<state_dir>/state.toml`）。没有时走 XDG 默认路径（单元测试里
+    /// 不读写状态文件）。
     pub state_dir: Option<PathBuf>,
     /// `"paths": {"resources_dir", "cli_path"}`（§3.9）：bundle 的 Resources 目录和命令行工具。
     pub resources_dir: Option<PathBuf>,
@@ -37,7 +39,8 @@ pub struct Args {
 }
 
 impl Args {
-    /// 解析不了、不是对象、值不是字符串时 warn，当作没给。不认识的键忽略（以后的版本可能多给）。
+    /// 解析不了、不是对象、值不是字符串或者不是绝对路径时 warn，当作没给。不认识的键忽略（以后的
+    /// 版本可能多给）。
     pub fn parse(json: Option<&str>) -> Args {
         let Some(json) = json else {
             return Args::default();
@@ -56,6 +59,11 @@ impl Args {
         let path = |obj: &serde_json::Map<String, serde_json::Value>, key: &str| match obj.get(key)
         {
             None | Some(serde_json::Value::Null) => None,
+            // 相对路径会按进程的 cwd 解析（从 Finder 打开时是 /），不是 Swift 想要的地方。
+            Some(serde_json::Value::String(s)) if PathBuf::from(s).is_relative() => {
+                warn!("argv_json: `{key}` is not an absolute path; ignored");
+                None
+            }
             Some(serde_json::Value::String(s)) => Some(PathBuf::from(s)),
             Some(_) => {
                 warn!("argv_json: `{key}` is not a string; ignored");
@@ -107,6 +115,7 @@ pub struct App {
     quitting: Cell<bool>,
     /// 调用顺序的检查（debug 构建断言，`include/kelp.h` 开头的顺序）。
     appearance_given: Cell<bool>,
+    started: Cell<bool>,
     titlebar_given: Cell<bool>,
 }
 
@@ -123,7 +132,14 @@ impl App {
             .config_dir
             .as_ref()
             .map(|dir| dir.join("config.toml"))
-            .or_else(config::default_path);
+            // 单元测试不退回用户的真实配置（appcore 的 cfg!(test) 管不到这个 crate）。
+            .or_else(|| {
+                if cfg!(test) {
+                    None
+                } else {
+                    config::default_path()
+                }
+            });
         // 配置有问题时不失败：用默认值启动，问题记日志（键名来自文件，清理后再记）。
         let loaded = config_path.as_deref().map_or_else(
             || config::Loaded {
@@ -147,8 +163,10 @@ impl App {
         if let Some(path) = config_path {
             session.set_config_path(path);
         }
-        if let Some(dir) = &args.state_dir {
-            session.set_state_path(Some(dir.join("state.toml")));
+        match &args.state_dir {
+            Some(dir) => session.set_state_path(Some(dir.join("state.toml"))),
+            None if cfg!(test) => session.set_state_path(None),
+            None => {}
         }
         App {
             main_tx: session.main_tx(),
@@ -163,6 +181,7 @@ impl App {
             deadline: Cell::new(None),
             quitting: Cell::new(false),
             appearance_given: Cell::new(false),
+            started: Cell::new(false),
             titlebar_given: Cell::new(false),
         }
     }
@@ -186,9 +205,14 @@ impl App {
     /// about_to_wait）。
     pub fn call<R>(&self, fallback: R, f: impl FnOnce(&mut Session) -> R) -> R {
         let out = self.with_session(fallback, f);
+        self.settle();
+        out
+    }
+
+    /// 调完 Session 之后：派发效果，再请求一次 tick。
+    fn settle(&self) {
         self.flush();
         self.waker.wake();
-        out
     }
 
     /// 在窗口上调 Session，窗口的记录（scale、指针）一起给。窗口不在了时什么也不做。
@@ -210,11 +234,13 @@ impl App {
                 pointer: w.pointer,
             }
         };
-        let out = self.call(fallback, |s| f(s, &mut view));
+        let out = self.with_session(fallback, |s| f(s, &mut view));
+        // 先写回再派发：效果回调里嵌套的 call_window 读到的是新值，它写的值也不会被这里盖掉。
         if let Some(w) = self.windows.borrow_mut().iter_mut().find(|w| w.id == id) {
             w.scale = view.scale;
             w.pointer = view.pointer;
         }
+        self.settle();
         out
     }
 
@@ -232,6 +258,17 @@ impl App {
 
     pub fn note_titlebar(&self) {
         self.titlebar_given.set(true);
+    }
+
+    /// `kelp_app_start` 只调一次：第二次会再起一套配置监视、进程探测和 socket，再开一个 tab。
+    /// 返回这次是不是第一次。
+    pub fn note_started(&self) -> bool {
+        !self.started.replace(true)
+    }
+
+    /// Session 正被借着：Swift 在同步回调（剪贴板）里调回了 `kelp_*`。
+    pub fn session_in_use(&self) -> bool {
+        self.session.try_borrow_mut().is_err()
     }
 
     /// `kelp_app_start` 之前要有窗口，并且推过标题栏几何（`attach_window` 的调用顺序）。
@@ -350,6 +387,9 @@ impl App {
         if self.dispatching.replace(true) {
             return;
         }
+        // 派发中途 panic（release 构建由 entry 接住）也要复位，否则之后再也不派发，
+        // kelp_app_free 也一直拒绝释放。
+        let _reset = Reset(&self.dispatching);
         let mut batch = self.batch.take();
         let mut frames = self.frames.take();
         loop {
@@ -379,7 +419,6 @@ impl App {
         frames.clear();
         self.batch.replace(batch);
         self.frames.replace(frames);
-        self.dispatching.set(false);
     }
 
     fn window_ud(&self, id: WindowId) -> Option<*mut c_void> {
@@ -437,6 +476,15 @@ impl App {
         if !handled {
             debug!("the host did not handle {what:?}");
         }
+    }
+}
+
+/// drop 时把标志放回 false。
+struct Reset<'a>(&'a Cell<bool>);
+
+impl Drop for Reset<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 
@@ -610,7 +658,16 @@ mod tests {
     use crate::abi::{KelpClipboardSnapshot, KelpHost, KelpPngRefused};
 
     unsafe extern "C" fn wakeup(_: *mut c_void) {}
+    thread_local! {
+        /// 收到效果时在这个窗口上嵌套调一次 call_window，把 scale 改成 3。
+        static NESTED: Cell<Option<(*const App, WindowId)>> = const { Cell::new(None) };
+    }
+
     unsafe extern "C" fn effect(_: *mut c_void, _: *mut c_void, _: *const KelpEffect) -> bool {
+        if let Some((app, id)) = NESTED.take() {
+            // SAFETY: 测试里 app 活过整个派发。
+            unsafe { &*app }.call_window(id, (), |_, w| w.scale = 3.0);
+        }
         true
     }
     unsafe extern "C" fn snapshot(_: *mut c_void) -> KelpClipboardSnapshot {
@@ -656,6 +713,48 @@ mod tests {
         app.with_session((), |_| app.with_session((), |_| ()));
     }
 
+    /// 效果回调里嵌套的 call_window 改了 scale：外层先写回、再派发，不会把新值盖掉。
+    #[test]
+    fn a_nested_call_window_keeps_its_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let id = WindowId(1);
+        app.windows.borrow_mut().push(WindowEntry {
+            id,
+            ud: std::ptr::null_mut(),
+            scale: 2.0,
+            pointer: None,
+        });
+        NESTED.set(Some((&raw const app, id)));
+        app.call_window(id, (), |s, _| {
+            s.effects().push_app(AppEffect::RequestAttention);
+        });
+        assert!(NESTED.take().is_none(), "no effect was dispatched");
+        assert_eq!(app.windows.borrow()[0].scale, 3.0);
+    }
+
+    /// 派发中途 panic 之后标志复位：之后还能派发，kelp_app_free 也不会一直拒绝。
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_panic_during_dispatch_resets_the_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        // 借着 Session 时 flush 里的 with_session 会 panic（debug 构建）。
+        let held = app.session.borrow_mut();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.flush()));
+        drop(held);
+        assert!(caught.is_err());
+        assert!(!app.is_dispatching());
+    }
+
+    #[test]
+    fn start_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        assert!(app.note_started());
+        assert!(!app.note_started());
+    }
+
     /// 派发中被调回时不嵌套派发，效果留给外层（这里没有外层，留在队列里）。
     #[test]
     fn a_flush_inside_a_dispatch_leaves_the_effects_queued() {
@@ -695,6 +794,13 @@ mod tests {
         assert_eq!(Args::parse(Some("not json")), Args::default());
         assert_eq!(Args::parse(Some("[1]")), Args::default());
         assert_eq!(Args::parse(Some(r#"{"config_dir": 3}"#)), Args::default());
+        // 相对路径不认。
+        assert_eq!(
+            Args::parse(Some(
+                r#"{"config_dir": "c", "state_dir": "./s", "paths": {"resources_dir": "r"}}"#
+            )),
+            Args::default()
+        );
     }
 
     #[test]
