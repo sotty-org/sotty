@@ -161,14 +161,14 @@ impl Screen {
         r
     }
 
-    /// 活动区第 `y` 行的上一行，`y` 是 0 时取 scrollback 的最后一行；顺带标脏。
+    /// 活动区第 `y` 行的上一行，`y` 是 0 时取 scrollback 的最后一行。不标脏：调用方多半只是看一眼行尾，
+    /// 真的改了才标（否则快照要白白重写这一行）。
     pub(crate) fn row_above_mut(&mut self, y: u16) -> Option<RowMut<'_>> {
         if y > 0 {
-            return Some(self.row_mut(y - 1));
+            let base = self.pages.active_base();
+            return Some(self.pages.tail_mut().row_mut(base + y as usize - 1));
         }
-        let r = self.pages.row_above_active_mut()?;
-        r.row.flags.insert(RowFlags::DIRTY);
-        Some(r)
+        self.pages.row_above_active_mut()
     }
 
     /// 活动区第 `y` 行在最后一页里的下标。

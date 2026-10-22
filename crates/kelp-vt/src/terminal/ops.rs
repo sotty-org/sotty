@@ -482,13 +482,15 @@ impl State {
         }
     }
 
-    /// 活动区第 `y` 行的上一行行尾是 spacer head 时改成窄格（见 `breaks_wrapped_wide`）。只改宽窄
-    /// 标记，内容和样式不动（libghostty 相同）。
+    /// 活动区第 `y` 行（`y > 0`）的上一行行尾是 spacer head 时改成窄格（见 `breaks_wrapped_wide`）。
+    /// 只改宽窄标记，内容和样式不动（libghostty 相同）。
     fn clear_spacer_head_above(&mut self, y: u16) {
         let cols = self.cols_usize();
-        let prev = self.screen_mut().row_mut(y - 1);
-        if prev.cells[cols - 1].wide() == Wide::SpacerHead {
+        if let Some(prev) = self.screen_mut().row_above_mut(y)
+            && prev.cells[cols - 1].wide() == Wide::SpacerHead
+        {
             prev.cells[cols - 1].set_wide(Wide::Narrow);
+            prev.row.flags.insert(RowFlags::DIRTY);
         }
     }
 
@@ -1102,6 +1104,7 @@ impl State {
             && prev.cells[cols - 1].wide() == Wide::SpacerHead
         {
             prev.set(cols - 1, blank);
+            prev.row.flags.insert(RowFlags::DIRTY);
         }
     }
 
