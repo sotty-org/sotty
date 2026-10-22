@@ -287,7 +287,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 | 协议 | 优先级 | 要点 |
 |---|---|---|
-| DEC 2026 同步输出 | P0 | 用模式加 render-hold 实现，**不缓冲字节**（Ghostty 的做法；alacritty 的 `Processor` 是缓冲字节）。持有期间快照报告 `held`，不更新内容。超时后强制放行：【事实】Ghostty 是 1000 ms（`termio/Thread.zig` 的 `sync_reset_ms`），alacritty 是 150 ms。我先定为 1000 ms 并做成可配置，【待验证】用 Claude Code 的录制会话确认没有闪烁 |
+| DEC 2026 同步输出 | P0 | 用模式加 render-hold 实现，**不缓冲字节**（Ghostty 的做法；alacritty 的 `Processor` 是缓冲字节）。持有期间快照报告 `held`，不更新内容。超时后强制放行：【事实】Ghostty 是 1000 ms（`termio/Thread.zig` 的 `sync_reset_ms`），alacritty 是 150 ms。超时由宿主配置（`TermConfig.sync_timeout`）。【事实】Kelp app 用 150 ms，和 alacritty 一样（`kelp-appcore/src/setup.rs`）。【未核对】没找到用录制会话确认不闪烁的记录 |
 | bracketed paste（2004） | P0 | `encode_paste` 负责包裹，同时**删掉粘贴文本里的 `ESC[201~`**，防止注入。是否是"不安全粘贴"（含换行）只给出判断，由 app 决定要不要弹确认 |
 | focus（1004） | P0 | `encode_focus`。Claude Code 和 Codex 的"失焦才通知"依赖它 |
 | 鼠标 | P0 | 1000/1002/1003 跟踪模式，1006 SGR 编码，9（X10）；P1：1005（UTF-8）、1015（urxvt）；P2：1016（SGR 像素） |
@@ -582,13 +582,13 @@ cargo-fuzz（libFuzzer）的目标：
 | # | 问题 | 当前判断 | 何时决定 |
 |---|---|---|---|
 | 1 | 宽度计算要和 Claude Code（Bun.stringWidth）、Codex（unicode-width 0.2）一致，默认开不开 2027 | 已定，见 §3.7：2027 已实现，默认开。单码点宽度跟 libghostty：RI、U+2E3A/2E3B、U+115F、U+2028/2029 跟 libghostty 不跟 unicode-width；2027 关闭时国旗占 4 列，和 libghostty 一致（§3.7 决定 4）。还没定的：Bun.stringWidth 的实测【待验证】；宿主要不要能配置 2027（§3.7 决定 2）；c_cjk 开 2027 时低于 alacritty（§3.7 性能） | M3 |
-| 2 | DEC 2026 超时取 1000 ms（Ghostty）还是 150 ms（alacritty） | 先定 1000 ms，可配置 | M2 录制验证 |
+| 2 | DEC 2026 超时取 1000 ms（Ghostty）还是 150 ms（alacritty） | 【事实】已实现，宿主通过 `TermConfig.sync_timeout` 配置；Kelp app 用 150 ms（`kelp-appcore/src/setup.rs`）。【未核对】没找到用录制会话确认不闪烁的记录 | 已完成 |
 | 3 | safe 的多块 Page 能否达到内存目标；SGR 密集负载能否 ≥ alacritty（Ghostty 在这一项是输的） | 【推断】可以，§3.2、§3.3 有估算和对策 | M1 实测；不达标就先优化样式路径，再考虑单块页 |
 | 4 | vte fork 的维护：上游有改动时要合并 | 每季度 diff 一次；补丁尽量向上游提 PR | 持续 |
 | 5 | 差分参照本身有 bug（libghostty 近期还在修存储边界问题） | 差异清单允许"我们是对的"，但要有规范或 xterm 行为作依据 | 持续 |
-| 6 | `RenderCell` 的 24 B 布局和 grapheme 编码 | 需要和 kelp-render（kelp-31）对齐 | 接口 crate 定稿时 |
-| 7 | `KeyEvent` 的字段（物理键、释放事件、IME） | 需要和 kelp-app（kelp-aa）对齐 | 接口 crate 定稿时 |
-| 8 | 往 experiments/vt-bench 里加 kelp-vt 引擎 | 要改 experiments/，需要 orchestrator 同意 | M0 |
+| 6 | `RenderCell` 的 24 B 布局和 grapheme 编码 | 【事实】接口 crate 已定：`kelp-core` 的 `Cell` 是 16 字节（`grid.rs` 里有编译期断言），多码点 grapheme、下划线颜色、超链接放在行内的 `extras` 表里。§5.2 的草案不再更新 | 已完成 |
+| 7 | `KeyEvent` 的字段（物理键、释放事件、IME） | 【事实】接口 crate 已定：`kelp-core/src/input.rs` 的 `KeyEvent` | 已完成 |
+| 8 | 往 experiments/vt-bench 里加 kelp-vt 引擎 | 【事实】已加：`experiments/vt-bench/Cargo.toml` 依赖 kelp-vt 和 kelp-core | 已完成 |
 | 9 | 大屏幕上 scrollback 只用了大约一半的字节预算 | 【已做】方案 (a)：换页时如果拷的行数不超过原来搬的 1.2 倍，就把最后一页留着，历史行拷进一个大小正好的页；resize 留下的稀疏页原地缩。【事实】400×120、10 MiB 下（单元测试，短行）留下的行从 1682 到 3230，要求是至少 2700。【事实】写入：走新路径的尺寸（400×120、250×111）e_scroll、a_ascii、b_sgr 都变快；其余尺寸相对 fa7d9a43 在 −1.1% 到 +4.2% 之间，变慢的几项【推断】是噪声；b598f298 把原路径也改成整段拷，相对 835455ca 在 −0.6% 到 +13.8% 之间。数字和试过没用的做法见 `kelp-vt-reflow.md` §6.5。【事实】200×50 这类宽而矮的屏幕不走新路径（拷的行数是原来的 5 倍），有效率仍然约 84%，彻底解决靠第 12 项 | 已完成 |
 | 10 | 【已知问题】kitty 图片在局部滚动区（DECSTBM）里不跟着内容调整 | 【事实】libghostty 在有边距的 index、SU/SD 前后调用 `scrollMarginsBegin` 调整摆放（Terminal.zig kittyScrollMarginsBegin）；kelp 的摆放按行的稳定编号记，局部滚动区原地转动时不动，从第 1 行开始、推进 scrollback 时，锚在滚动区下面的图片会显示到上面一行。【事实】复查员在 1ff0ed5d 上实测：滚动区下面状态栏那一行上的 kitty 摆放，LF 一次以后显示到了上面一行 | 和 reflow 的 R-26（kitty placeholder 跟着折行）一起排 |
 | 11 | reflow 的已知差异和没覆盖到的（方案文档 §4.4、§4.5、§5） | 【事实】已知差异：libghostty 修剪掉视口 pin 所在的页时，可能把视口改成 `.top`，kelp 保持 `Pin`。【推断】只在很极端的 resize 序列里才看得出来。【已核对】kelp 的 LF 区域滚动挪视口 pin 时有一处和 libghostty 不同：滚动区的顶行正好是 libghostty 某一页的第一行、视口 pin 在这一行上时，libghostty 不挪 pin，只把列改成 0（Scr:1403，`p.y == 0`）；kelp 不知道 libghostty 的页怎么分，只在整个屏幕的第一行上这样做，别处照样往上挪一行。【推断】要 resize 之后视口停在回看位置、程序又在 DECSTBM 区域里滚动，并且碰上页边界才看得出来。【推断】按词选的选区被 reflow 折到两行时，kelp 只在本行内扩展，比 libghostty 短，差分没比扩展以后的边界。【事实】R-26（kitty placeholder 跟着折行）没写，差分框架里没有 kitty 图片的比较 | M3 收尾时一起看 |
