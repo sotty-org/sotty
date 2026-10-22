@@ -3254,7 +3254,9 @@ impl Session {
         // 先 CursorLeft 再松开时没有指针位置：报在最后按下或移动到的格子上。
         let at = match self.pointer.and_then(|pos| self.grid_point(pos)) {
             Some((point, pixel, _, _)) => Some((point, pixel)),
-            None => self.last_mouse_cell(),
+            None => self
+                .active_pane_id()
+                .and_then(|id| self.last_mouse_cell(id)),
         };
         if let Some((point, pixel)) = at {
             self.apply_mouse(&outs, point, pixel);
@@ -3361,9 +3363,15 @@ impl Session {
         hover
     }
 
-    /// `mouse::Pointer` 记下的最后一个格子，和它左上角相对网格的物理像素。
-    fn last_mouse_cell(&self) -> Option<(ViewPoint, (u32, u32))> {
-        let point = self.mouse.last_point()?;
+    /// `mouse::Pointer` 记下的最后一个格子，和它左上角相对网格的物理像素。格子夹到 `pane`
+    /// 现在的网格里：记下以后网格可能变小了（改字号、拖分隔线），不能报出网格以外的格子。
+    fn last_mouse_cell(&self, pane: PaneId) -> Option<(ViewPoint, (u32, u32))> {
+        let last = self.mouse.last_point()?;
+        let size = self.panes.get(pane)?.size();
+        let point = ViewPoint {
+            row: last.row.min(size.rows.saturating_sub(1)),
+            col: last.col.min(size.cols.saturating_sub(1)),
+        };
         let m = self.window.as_ref()?.renderer.cell_metrics();
         let pixel = (
             u32::from(point.col) * u32::from(m.cell_w),
@@ -3383,11 +3391,12 @@ impl Session {
         if outs.is_empty() {
             return;
         }
-        let Some((point, pixel)) = self.last_mouse_cell() else {
+        let Some((id, (point, pixel))) = pane.and_then(|id| Some((id, self.last_mouse_cell(id)?)))
+        else {
             return;
         };
         let mods = self.mods;
-        if let Some(pane) = pane.and_then(|id| self.panes.get(id)) {
+        if let Some(pane) = self.panes.get(id) {
             pane.apply_mouse(&outs, point, pixel, mods);
         }
     }
@@ -8554,9 +8563,16 @@ mod tests {
         assert_eq!(pointer_calls(&left), [], "the focus click goes nowhere");
         assert_eq!(pointer_calls(&right), []);
         click_at(&mut h.app, at);
-        assert_eq!(
-            pointer_calls(&left),
-            [Call::Select(kelp_core::SelectOp::Clear)]
+        let calls = pointer_calls(&left);
+        assert!(
+            matches!(
+                calls[..],
+                [Call::Select(kelp_core::SelectOp::Arm {
+                    kind: kelp_core::SelectionKind::Char,
+                    ..
+                })]
+            ),
+            "{calls:?}"
         );
     }
 
@@ -8812,6 +8828,49 @@ mod tests {
         assert!(!even(&h.app), "a right click on the divider in between");
     }
 
+    /// 按着键时网格变小了，然后手势被打断（失焦）：补发的 Release 报在现在的网格里，不报出
+    /// 网格以外的格子。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_release_after_the_grid_shrank_stays_on_the_grid() {
+        use crate::fake_core::Call;
+        use kelp_core::MouseButton::Left;
+        let clip = clipboard_with(|_| {});
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        fake.modes.lock().unwrap().mouse = kelp_core::MouseTracking::Click;
+        let g = h.app.pane_geom(fake.pane).unwrap();
+        let corner = (
+            f64::from(g.origin.0) + f64::from(g.grid.cols) * f64::from(g.cell.0) - 1.0,
+            f64::from(g.origin.1) + f64::from(g.grid.rows) * f64::from(g.cell.1) - 1.0,
+        );
+        h.app.pointer_moved(WIN, corner);
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app.resized(WIN, (400, 250));
+        let size = h.app.panes.get(fake.pane).unwrap().size();
+        assert!(
+            size.rows < g.grid.rows && size.cols < g.grid.cols,
+            "{size:?}"
+        );
+        h.app.focus_changed(WIN, false);
+        let released: Vec<_> = pointer_calls(&fake)
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::Mouse(e) if e.kind == kelp_core::MouseEventKind::Release(Left) => {
+                    Some(e.point)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            released,
+            [ViewPoint {
+                row: size.rows - 1,
+                col: size.cols - 1
+            }]
+        );
+    }
+
     /// 只切焦点的那一下要是没等到松开（mouseUp 被系统吃掉），下一次点击照常：按下和松开都交给
     /// 程序。中间窗口失焦一次也一样。
     #[test]
@@ -8897,7 +8956,7 @@ mod tests {
         let points: Vec<_> = pointer_calls(&left)
             .into_iter()
             .filter_map(|c| match c {
-                Call::Select(SelectOp::Start { point, .. } | SelectOp::Update { point }) => {
+                Call::Select(SelectOp::Arm { point, .. } | SelectOp::Update { point }) => {
                     Some((point.row, point.col))
                 }
                 _ => None,

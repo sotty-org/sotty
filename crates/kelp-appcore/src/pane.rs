@@ -418,6 +418,11 @@ impl Pane {
         self.snapshot.borrow()
     }
 
+    /// 现在的网格尺寸（最近一次交给内核和 PTY 的）。
+    pub fn size(&self) -> GridSize {
+        self.size
+    }
+
     /// 上次取的快照，不碰内核。
     pub fn snapshot(&self) -> Ref<'_, RenderSnapshot> {
         self.snapshot.borrow()
@@ -1252,8 +1257,7 @@ mod tests {
         assert_eq!(
             take(&run),
             [
-                Call::Select(SelectOp::Clear),
-                Call::Select(SelectOp::Start {
+                Call::Select(SelectOp::Arm {
                     point: p(0, 2),
                     kind: SelectionKind::Char
                 }),
