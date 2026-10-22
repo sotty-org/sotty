@@ -535,6 +535,13 @@ impl Terminal {
         self.st.selection_ends()
     }
 
+    /// 选区排好序、按选词 / 选行扩展以后的两端 (start, end)，行号是整个屏幕里的行号；选区作废或还没
+    /// 生效时返回 None。差分测试用。
+    #[doc(hidden)]
+    pub fn selection_bounds(&self) -> Option<((usize, u16), (usize, u16))> {
+        self.st.selection_bounds_screen()
+    }
+
     /// scrollback 行数（当前屏幕）。
     pub fn history(&self) -> usize {
         if self.st.alt_active {

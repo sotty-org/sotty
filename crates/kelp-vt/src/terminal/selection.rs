@@ -182,6 +182,14 @@ impl State {
         Some((at(sel.anchor), at(sel.head)))
     }
 
+    /// `selection_bounds` 的两端换成整个屏幕里的行号（差分测试用）。
+    pub(super) fn selection_bounds_screen(&self) -> Option<((usize, u16), (usize, u16))> {
+        let (start, end, _) = self.selection_bounds()?;
+        let first = self.screen().pages.first_stable();
+        let at = |p: Point| ((p.0 - first) as usize, p.1);
+        Some((at(start), at(end)))
+    }
+
     /// 选区的两端（已排序、已按选词 / 选行扩展），选区作废或还没生效时返回 None。
     fn selection_bounds(&self) -> Option<(Point, Point, bool)> {
         let sel = self.selection?;
