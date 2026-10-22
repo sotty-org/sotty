@@ -618,21 +618,36 @@ impl App {
                 let _ = (rgb, opacity);
             }
             WindowEffect::SetBackdrop { blur, glass } => {
+                // session 只在变化时发、不重发，所以这里放弃一次就要留下记录。
                 #[cfg(target_os = "macos")]
                 if let Some(view) = ns_view {
                     if w.backdrop.is_none() {
                         // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
                         w.backdrop = unsafe { kelp_platform::Backdrop::new(view) };
                     }
-                    if let Some(b) = &mut w.backdrop {
-                        let glass = glass.map(|r| kelp_platform::Rect {
-                            x: r.x as f64,
-                            y: r.y as f64,
-                            w: r.w as f64,
-                            h: r.h as f64,
-                        });
-                        b.set(blur, glass);
+                    match &mut w.backdrop {
+                        Some(b) => {
+                            let rect = glass.map(|r| kelp_platform::Rect {
+                                x: r.x as f64,
+                                y: r.y as f64,
+                                w: r.w as f64,
+                                h: r.h as f64,
+                            });
+                            // session 只在 glass_available() 时要玻璃，两边应该一致
+                            if b.set(blur, rect) != glass.is_some() {
+                                warn!(
+                                    "glass sidebar: wanted {glass:?} but the glass view is not shown"
+                                );
+                            }
+                        }
+                        None => warn!(
+                            "backdrop: no view off the main thread; dropped blur {blur}, glass {glass:?}"
+                        ),
                     }
+                } else {
+                    warn!(
+                        "backdrop: the window has no AppKit view; dropped blur {blur}, glass {glass:?}"
+                    );
                 }
                 #[cfg(not(target_os = "macos"))]
                 let _ = (blur, glass);
