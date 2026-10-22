@@ -727,7 +727,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - 所有管线都用 `PREMULTIPLIED_ALPHA_BLENDING`，清屏色写成 (bg × a, a)。文字按覆盖率 c 画上去以后，像素是 (fg·c + bg·a·(1−c), c + a·(1−c))。合成器按预乘公式叠到桌面 D 上，得到 fg·c + (1−c)·(bg·a + D·(1−a))，正好是"文字画在半透明背景上"，边缘不发黑也不发白。
   - 【推断，依据是 Core Animation 按预乘 alpha 合成 layer 内容】wgpu 的 "PostMultiplied" 在 Metal 上实际按预乘合成，和我们写进去的数据对得上。别的平台的 PostMultiplied 可能真是直通 alpha，所以只在 macOS 上接受它。
   - OSC 11 的底色用不混合的替换管线画（`fill_pipeline`）。用混合管线的话，它会叠在同样透明的清屏色上，alpha 变成 1 − (1 − a)²。这条管线在不透明度小于 1 时就建好（建渲染器时，或者 `set_background_opacity` 切过去时），不在画帧时现场编译；建好以后不释放。
-  - 不透明度一进渲染器就量化到 1/255（`quantize_opacity`，kelp-render 导出，设置窗口也用它），之后 surface 用不用 Opaque、清屏色、底色矩形都按这个值判断。
+  - 不透明度一进渲染器就量化到 1/255（`quantize_opacity`，在不分平台的 `opacity.rs` 里，kelp-render 导出，设置窗口也用它），之后 surface 用不用 Opaque、清屏色、底色矩形都按这个值判断。
     - 底色矩形的颜色是 8 位顶点颜色，清屏色也用同一个量化后的值，两处才一样。【实测】GPU 把清屏色的浮点 alpha 转成 8 位时，k + 0.5（k ≥ 128）取 k，CPU 的 `round` 取 k + 1，不量化的话两处差 1（`osc11_pane_fill_is_translucent_too` 用 128.5/255 守住）。
     - 比 254.5/255 大的值（例如 0.999）算 1：surface 是 Opaque，窗口也 opaque。以前 surface 按原值判断成透明、背景却按 1 画，两边不一致（复查 a5b 提出）。
   - 带 alpha 的 `[ui]` 颜色叠在透明的清屏色上会透出一点桌面。例如 overlay_background 的 alpha 是 240，在 a = 0 时会透出约 6%。现在先只记下，不处理。
