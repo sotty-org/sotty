@@ -16,6 +16,8 @@ final class NativeChromeTests: XCTestCase {
 
     override func setUp() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
+        // 拖分隔条的测试从 NSApp 的事件队列取事件：别的测试漏下的先清掉。
+        while NSApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) != nil {}
         controller = TerminalWindowController(
             contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .native)
         chrome = try XCTUnwrap(controller.chromeController)
@@ -59,6 +61,11 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertTrue(controller.view.window === window)
         XCTAssertTrue(window.firstResponder === controller.view)
         XCTAssertEqual(behaviors, ["default"])
+        // kelp_window_new 读的是这时的尺寸：建好就已经布局过。
+        XCTAssertEqual(
+            controller.view.frame.maxY, chrome.view.convert(window.contentLayoutRect, from: nil).maxY,
+            accuracy: 0.5, "laid out before kelp_window_new")
+        XCTAssertLessThan(controller.view.frame.height, 400, "the titlebar is not part of the grid")
         window.layoutIfNeeded()
         let frame = controller.view.convert(controller.view.bounds, to: nil)
         let layout = window.contentLayoutRect
@@ -128,22 +135,57 @@ final class NativeChromeTests: XCTestCase {
 
     /// 拖分隔条：途中不报，松手时报一次新的宽度。分隔条的跟踪循环从 NSApp 取事件，拖动和松开
     /// 先投递进去，再把按下交给 split view。
+    /// split view 坐标里 x 处的鼠标事件。
+    func mouse(_ type: NSEvent.EventType, _ x: CGFloat) -> NSEvent {
+        let split = chrome.splitView
+        return NSEvent.mouseEvent(
+            with: type, location: split.convert(NSPoint(x: x, y: 200), to: nil), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: controller.window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+
+    /// 先把拖动和松开投递给 NSApp，再把按下交给 view：按下的跟踪循环从 NSApp 取后面的事件。
+    func press(_ view: NSView, at x: CGFloat, dragTo xs: [CGFloat]) {
+        for to in xs { NSApp.postEvent(mouse(.leftMouseDragged, to), atStart: false) }
+        NSApp.postEvent(mouse(.leftMouseUp, xs.last ?? x), atStart: false)
+        view.mouseDown(with: mouse(.leftMouseDown, x))
+        // 没有跟踪循环取走的（点在分隔条以外）清掉。
+        while NSApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) != nil {}
+    }
+
     func testDraggingTheDividerIsReportedOnRelease() {
         layout(KELP_TAB_POSITION_LEFT)
-        let split = chrome.splitView
-        let x = chrome.sidebarWidth + split.dividerThickness / 2
-        func event(_ type: NSEvent.EventType, _ x: CGFloat) -> NSEvent {
-            NSEvent.mouseEvent(
-                with: type, location: split.convert(NSPoint(x: x, y: 200), to: nil), modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: controller.window.windowNumber,
-                context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
-        }
-        NSApp.postEvent(event(.leftMouseDragged, x + 30), atStart: false)
-        NSApp.postEvent(event(.leftMouseDragged, x + 60), atStart: false)
-        NSApp.postEvent(event(.leftMouseUp, x + 60), atStart: false)
-        split.mouseDown(with: event(.leftMouseDown, x))
+        let x = chrome.sidebarWidth + chrome.splitView.dividerThickness / 2
+        press(chrome.splitView, at: x, dragTo: [x + 30, x + 60])
         XCTAssertEqual(chrome.sidebarWidth, 280, accuracy: 0.5)
         XCTAssertEqual(reported, ["280 expanded"])
+        // 拖到最窄以下折叠：报拖之前展开的宽度。
+        press(chrome.splitView, at: 280, dragTo: [200, 100, 20])
+        XCTAssertEqual(chrome.sidebarItem?.isCollapsed, true)
+        XCTAssertEqual(reported, ["280 expanded", "280 collapsed"])
+    }
+
+    /// 侧栏没变就不报：点在侧栏中间（直接交给 split view，或者沿响应链从侧栏的 view 交过去）、
+    /// 点了分隔条不拖。
+    func testPressesThatChangeNothingAreNotReported() {
+        layout(KELP_TAB_POSITION_RIGHT, width: 1000)
+        let sidebar = chrome.sidebarItem!.viewController.view
+        let middle = 800 - chrome.sidebarWidth / 2
+        press(chrome.splitView, at: middle, dragTo: [middle - 40])
+        press(sidebar, at: middle, dragTo: [middle - 40])
+        let divider = 800 - chrome.sidebarWidth
+        press(chrome.splitView, at: divider, dragTo: [])
+        XCTAssertEqual(chrome.sidebarWidth, 400, accuracy: 0.5)
+        XCTAssertEqual(reported, [])
+    }
+
+    /// 不是用户改的宽度不记：程序挪了分隔条以后 toggle，报的还是按布局设的宽度。
+    func testOnlyTheUsersWidthIsRemembered() {
+        layout(KELP_TAB_POSITION_LEFT, width: 300)
+        chrome.splitView.setPosition(150, ofDividerAt: 0)
+        XCTAssertEqual(chrome.sidebarWidth, 150, accuracy: 0.5)
+        chrome.toggleSidebar(nil)
+        XCTAssertEqual(reported, ["300 collapsed"])
     }
 
     /// Native 时 SET_MIN_SIZE 只管终端区：窗口的最小尺寸由约束合出来，加上侧栏的最小宽度和标题栏。

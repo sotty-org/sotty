@@ -75,8 +75,11 @@ final class ChromeController: NSSplitViewController {
     var sidebarChanged: (CGFloat, Bool) -> Void = { _, _ in }
     private var minWidth: NSLayoutConstraint!
     private var minHeight: NSLayoutConstraint!
-    /// 侧栏展开时的宽度。折叠以后回报它，不报折叠后的 0。
+    /// 侧栏展开时的宽度。折叠以后回报它，不报折叠后的 0。只在按布局设好、用户拖完分隔条时更新：
+    /// 折叠动画途中、窗口变窄挤小侧栏这类不是用户改的宽度不记。
     private var expandedWidth: CGFloat = 0
+    /// 按下分隔条时侧栏的宽度和折叠，松手时比较。
+    private var dragStart: (width: CGFloat, collapsed: Bool)?
 
     init(terminal: TerminalView, size: NSSize) {
         self.terminal = terminal
@@ -87,7 +90,8 @@ final class ChromeController: NSSplitViewController {
         let split = ChromeSplitView()
         split.isVertical = true
         split.dividerStyle = .thin
-        split.dragEnded = { [weak self] in self?.reportSidebar() }
+        split.dragBegan = { [weak self] in self?.dragStart = self?.sidebarState }
+        split.dragEnded = { [weak self] in self?.endDrag() }
         splitView = split
         // 终端顶到标题栏下面（safe area）：右侧栏时上面那条是终端背景色，拖动和双击交给系统
         // （right-sidebar-titlebar.md 的 A2）；左侧栏时侧栏铺满窗口高度，红绿灯在侧栏上。
@@ -95,6 +99,10 @@ final class ChromeController: NSSplitViewController {
         pane.view.addSubview(terminal)
         minWidth = terminal.widthAnchor.constraint(greaterThanOrEqualToConstant: 0)
         minHeight = terminal.heightAnchor.constraint(greaterThanOrEqualToConstant: 0)
+        // 不用 required：全屏时窗口尺寸固定，字号很大时满足不了，AppKit 会报 unsatisfiable。999 仍然
+        // 高于拖窗口边缘的优先级（dragThatCanResizeWindow），照样挡住用户把窗口拖小。
+        minWidth.priority = .init(999)
+        minHeight.priority = .init(999)
         NSLayoutConstraint.activate([
             terminal.leadingAnchor.constraint(equalTo: pane.view.leadingAnchor),
             terminal.trailingAnchor.constraint(equalTo: pane.view.trailingAnchor),
@@ -213,11 +221,17 @@ final class ChromeController: NSSplitViewController {
         reportSidebar()
     }
 
-    /// 拖动分隔条的途中也会来：只记下展开时的宽度，松手时（ChromeSplitView.dragEnded）才回报。
-    override func splitViewDidResizeSubviews(_ notification: Notification) {
-        super.splitViewDidResizeSubviews(notification)
-        let width = sidebarWidth
-        if width > 0 { expandedWidth = width }
+    private var sidebarState: (width: CGFloat, collapsed: Bool)? {
+        sidebarItem.map { (sidebarWidth, $0.isCollapsed) }
+    }
+
+    /// 松手：侧栏和按下时比变了才回报。点在分隔条以外（事件沿响应链交到 split view）、只点不拖
+    /// 都不报。拖到折叠时报的是拖之前展开的宽度。
+    private func endDrag() {
+        defer { dragStart = nil }
+        guard let start = dragStart, let now = sidebarState, now != start else { return }
+        if !now.collapsed { expandedWidth = now.width }
+        reportSidebar()
     }
 
     private func reportSidebar() {
@@ -226,11 +240,14 @@ final class ChromeController: NSSplitViewController {
     }
 }
 
-/// 分隔条的拖动在 mouseDown 里跟踪到松手才返回：返回后回报一次。
+/// 分隔条的拖动在 mouseDown 里跟踪到松手才返回。按下前后各通知一次，由 ChromeController 判断
+/// 侧栏变了没有。
 final class ChromeSplitView: NSSplitView {
+    var dragBegan: () -> Void = {}
     var dragEnded: () -> Void = {}
 
     override func mouseDown(with event: NSEvent) {
+        dragBegan()
         super.mouseDown(with: event)
         dragEnded()
     }
