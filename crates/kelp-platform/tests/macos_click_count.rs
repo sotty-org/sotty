@@ -38,6 +38,8 @@ mod macos {
     thread_local! {
         static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
         static VIEW: Cell<Option<NonNull<c_void>>> = const { Cell::new(None) };
+        /// 另一个不显示的窗口：它的按下不算这个窗口的。
+        static OTHER: RefCell<Option<Window>> = const { RefCell::new(None) };
         /// 每次 `MouseInput` 按下时读到的连击次数，按顺序。
         static GOT: RefCell<Vec<Option<u8>>> = const { RefCell::new(Vec::new()) };
     }
@@ -69,9 +71,18 @@ mod macos {
             let ns_view: NonNull<c_void> = handle.ns_view;
             VIEW.with(|v| v.set(Some(ns_view)));
             WINDOW.with(|w| *w.borrow_mut() = Some(window));
+            let other = event_loop
+                .create_window(Window::default_attributes().with_visible(false))
+                .expect("other window");
+            let RawWindowHandle::AppKit(handle) = other.window_handle().expect("handle").as_raw()
+            else {
+                panic!("not an AppKit window");
+            };
+            let other_view: NonNull<c_void> = handle.ns_view;
+            OTHER.with(|w| *w.borrow_mut() = Some(other));
             let mtm = MainThreadMarker::new().expect("main thread");
             later(mtm, move || {
-                let ok = std::panic::catch_unwind(|| check(ns_view)).is_ok();
+                let ok = std::panic::catch_unwind(|| check(ns_view, other_view)).is_ok();
                 std::process::exit(if ok { 0 } else { 1 });
             });
         }
@@ -91,7 +102,7 @@ mod macos {
         }
     }
 
-    fn check(ns_view: NonNull<c_void>) {
+    fn check(ns_view: NonNull<c_void>, other_view: NonNull<c_void>) {
         let mtm = MainThreadMarker::new().expect("main thread");
         // SAFETY: 视图还活着（窗口在 WINDOW 里）。
         let view: Retained<NSView> =
@@ -107,8 +118,7 @@ mod macos {
         let bounds = view.bounds();
         let center = NSPoint::new(bounds.size.width / 2.0, bounds.size.height / 2.0);
         let location = view.convertPoint_toView(center, None);
-        let number = window.windowNumber();
-        let mouse = |kind: NSEventType, clicks: isize| {
+        let mouse_in = |number: isize, kind: NSEventType, clicks: isize| {
             NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
                 kind,
                 location,
@@ -122,21 +132,26 @@ mod macos {
             )
             .expect("mouse event")
         };
+        let mouse =
+            |kind: NSEventType, clicks: isize| mouse_in(window.windowNumber(), kind, clicks);
+        // 放进 NSApp 的队列再取出来，取出来的就是 currentEvent。
+        let dequeue = |event: &NSEvent| {
+            app.postEvent_atStart(event, true);
+            app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::Any,
+                Some(&NSDate::distantPast()),
+                // SAFETY: AppKit 导出的常量。
+                unsafe { NSDefaultRunLoopMode },
+                true,
+            )
+            .expect("posted event comes back")
+        };
         // 和真实派发一样从 NSApp 的队列取出来，这时它就是 currentEvent；再交给视图的
         // mouseDown: / mouseUp: 等，也就是窗口最后做的那一步。【实测】不显示的窗口经 NSApp 或
         // 窗口的 sendEvent: 都收不到鼠标事件（事件的 window 就是这个窗口），所以跳过路由，直接
         // 交给视图。路由本身不换 currentEvent（【推断】，currentEvent 是从队列取出的那个事件）。
         let deliver = |kind: NSEventType, clicks: isize| {
-            app.postEvent_atStart(&mouse(kind, clicks), true);
-            let event = app
-                .nextEventMatchingMask_untilDate_inMode_dequeue(
-                    NSEventMask::Any,
-                    Some(&NSDate::distantPast()),
-                    // SAFETY: AppKit 导出的常量。
-                    unsafe { NSDefaultRunLoopMode },
-                    true,
-                )
-                .expect("posted event comes back");
+            let event = dequeue(&mouse(kind, clicks));
             assert_eq!(event.r#type(), kind, "the posted event is the one dequeued");
             assert!(event.window(mtm).as_deref() == Some(&*window));
             // SAFETY: 这几个方法都接一个 NSEvent。
@@ -165,6 +180,27 @@ mod macos {
         unsafe {
             let _: () = msg_send![&*view, mouseDown: &*direct];
             let _: () = msg_send![&*view, mouseUp: &*mouse(NSEventType::LeftMouseUp, 2)];
+        }
+
+        // 当前事件是另一个窗口的按下：这个窗口读不到，那个窗口读得到（确认事件真的属于它）。
+        // SAFETY: 视图还活着（窗口在 OTHER 里）。
+        let other: Retained<NSView> =
+            unsafe { Retained::retain(other_view.cast::<NSView>().as_ptr()) }.expect("view");
+        let other_window = other.window().expect("other window");
+        assert!(
+            !other_window.isVisible(),
+            "the other window must stay hidden"
+        );
+        let event = dequeue(&mouse_in(
+            other_window.windowNumber(),
+            NSEventType::LeftMouseDown,
+            2,
+        ));
+        assert!(event.window(mtm).as_deref() == Some(&*other_window));
+        // SAFETY: 两个视图都还活着。
+        unsafe {
+            assert_eq!(kelp_platform::current_click_count(ns_view), None);
+            assert_eq!(kelp_platform::current_click_count(other_view), Some(2));
         }
 
         let got = GOT.with(|g| g.take());
