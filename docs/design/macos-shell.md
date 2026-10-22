@@ -301,6 +301,27 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 
 ## 3. C ABI 提案
 
+【已做】第一组函数（建窗口、画帧、输入、tick）在 `crates/kelp-ffi/include/kelp.h`，以头文件为准；结构体布局和常量由 kelp-ffi 的测试核对（§3.8）。和下面草案的差异（kelp-f6 同意，2026-10-22）：
+
+- 新增 `kelp_app_start(app)`，对应 `Session::start`。调用顺序：`kelp_app_new` → `kelp_app_set_system_appearance` → `kelp_window_new`（返回前派发外观和背景色）→ 显示窗口 → `kelp_window_set_titlebar` → `kelp_app_start`，顺序错了 debug 构建 panic。
+- 系统明暗在 app 上：`kelp_app_set_system_appearance(app, dark)`，代替 §3.4 的 `kelp_window_set_appearance`；另有 `kelp_app_set_double_click_interval`、`kelp_app_set_reduce_motion`。
+- `kelp_window_scroll` 带指针位置 `x, y`：winit 的 scrollWheel 也先更新指针，Session 按它决定滚哪个 pane。
+- `kelp_app_tick(app, double *delay_s) -> bool`，给的是相对秒数。输入类的 `kelp_*` 自己请求一次 wakeup，tick 在这一轮事件处理完之后跑（相当于 winit 的 about_to_wait）。
+- `kelp_window_resize` 里已经画好这一帧，之后不调 `kelp_window_frame`（§3.5）。
+- 按键的 text 规则照 winit 0.30.13：没按 Ctrl、⌘ 时是 `characters`，按着时是 `charactersIgnoringModifiers`；右 Option 规则用 `consumed_mods` 的 ALT 表达。
+- argv_json 另认 `config_dir`、`state_dir`（进程内测试用临时目录）。
+- `kelp_app_free` 不能在效果回调里调；`QUIT` 收到后投到下一轮 run loop 再释放。
+- 【已做】第二组（手动验收之前，ABI 版本 2；kelp-f6 同意，2026-10-22）：
+  - `SHOW_DIALOG` 的数据是 `kelp_dialog_s{id, json}`。JSON 有两种：确认框 `{"kind":"confirm","title","body","confirm","cancel"}`，提示 `{"kind":"notice","title","body"}`。
+  - sheet 收起时回报：确认框调 `kelp_dialog_result(win, id, answer)`，提示调 `kelp_sheet_ended(win, id)`。这两个函数只往主线程队列发消息，任何回调里都能调，包括挂不上 sheet 时在 `SHOW_DIALOG` 的效果回调里当场回报。
+  - `DISMISS_DIALOG` 的数据是 `data.id`。kelp-ffi 发出它以后，替 Swift 报一次取消，和 winit 前端的做法一样。
+  - `kelp_app_should_terminate`：问过了（发过 `QUIT`）或者没有任务在跑时，返回 NOW；否则返回 LATER，确认框和 `REPLY_TERMINATE` 都在调用返回之后的 tick 里发。
+    - 【事实】Apple 文档：返回 LATER 后，AppKit 在 `NSModalPanelRunLoopMode` 里跑 run loop（`NSApplication.TerminateReply.terminateLater` 页）。
+    - 【事实】Cocoa 的 common modes 默认包含 default、modal、event tracking 三种（《Threading Programming Guide》Run Loops 一章）。
+    - 所以 wakeup 的 source 和 tick 的定时器要注册在 common modes 上，头文件里写了。
+  - `kelp_window_close_requested`：转给 `Session::close_requested`。
+- 之后：输入法、菜单命令、文本查询。
+
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
 
 ### 3.1 句柄和生命周期
@@ -341,7 +362,7 @@ void          *kelp_window_userdata(kelp_window_t);
   - `host.wakeup(app_ud)` 可以从**任意线程**调，其余回调都在主线程、在某个 `kelp_*` 调用的末尾触发。
   - 后台线程（PTY、IPC、notify、prober、字体提示）只往 appcore 的 MainQueue 推消息，然后调 `wakeup`。
   - Rust 用一个原子标志合并 wakeup：上一次还没被 tick 消费时不再调。这一点不照搬 Ghostty，它每次都投一个 `main.async`。
-- **Swift 收到 wakeup 之后**：用 `CFRunLoopSource` 加 `CFRunLoopWakeUp`（或 `DispatchQueue.main.async`），在主线程调 `kelp_app_tick(app, &next_deadline)`。
+- **Swift 收到 wakeup 之后**：用 `CFRunLoopSource` 加 `CFRunLoopWakeUp`（或 `DispatchQueue.main.async`），在主线程调 `kelp_app_tick(app, &delay_s)`。
   - tick 依次处理 MainQueue、计时器（闪烁、agent、去抖、自动滚动）、待生效的网格变化；
   - 返回下次要醒来的时间，Swift 用一个 `CFRunLoopTimer` 定时。
   - 这一步替代 winit 的 `about_to_wait` 加 `WaitUntil`。
@@ -369,7 +390,8 @@ Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.
 - (d) 按键写 PTY 不是效果，留在 Session 内部，按键的热路径不经过队列。
 - (e) 为什么不需要同步通知：Session 要的窗口几何（尺寸、缩放、标题栏度量）和全屏状态由前端推送进来，不用在借用期间去问；输入法的 `firstRectForCharacterRange` 由 Swift 用最近一次 `SET_IME_RECT` 缓存的值回答，不回调 Rust。所以通知晚到"这次调用返回之后"没有可见的差别，统一排队即可。
   - 例外，原则是"**Session 自己之后还会读回来的外部状态，写入必须同步**"：现在只有剪贴板写（复制选区、OSC 52、右键 Copy Link），是 Host 的同步方法 `clipboard_write`，不是效果。排进队列的话，同一批消息里先 ⌘C（或程序发 OSC 52）再 ⌘V，粘贴读到的是复制之前的内容（afb 复查 7.2 时发现）。剪贴板写不转 run loop、不回调 Session，符合 (c)。
-- 派发效果和执行同步调用时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。【待实现，kelp-ffi】
+- 派发效果和执行同步调用时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。【待做，kelp-ffi，第 1 阶段结束前】appcore 没有现成的检测手段时，退一步在 kelp-ffi 用 thread_local 计数包住效果派发和同步查询。
+- 【已做】kelp-ffi：Session 放在 `RefCell` 里，同步回调期间调回 `kelp_*` 借不到，debug 构建 panic；派发中被调回时不嵌套派发；`tests/ffi.rs` 在主线程上经 C ABI 覆盖重入、在效果回调里释放窗口、wakeup 合并。
 
 **异步 confirm**（第 0 阶段就改，winit 前端也走同一套）：
 
@@ -409,13 +431,13 @@ void kelp_window_mouse_button(kelp_window_t, uint8_t state, uint8_t button, uint
                               double x, double y, uint8_t click_count);              // 点，左上原点；click_count 来自 NSEvent
 void kelp_window_mouse_move(kelp_window_t, double x, double y, uint32_t mods);
 void kelp_window_mouse_exit(kelp_window_t);
-void kelp_window_scroll(kelp_window_t, double dx, double dy, uint8_t flags /* precise */,
-                        uint8_t phase, uint8_t momentum_phase, uint32_t mods);
+void kelp_window_scroll(kelp_window_t, double x, double y, double dx, double dy,
+                        uint8_t flags /* precise */, uint8_t phase, uint8_t momentum_phase, uint32_t mods);
 void kelp_window_resize(kelp_window_t, double w_pt, double h_pt, double scale);
 void kelp_window_set_focus(kelp_window_t, bool);
 void kelp_window_set_occluded(kelp_window_t, bool);
 void kelp_window_set_titlebar(kelp_window_t, const kelp_titlebar_s *); // 高度、红绿灯矩形、是否全屏
-void kelp_window_set_appearance(kelp_window_t, bool dark);
+void kelp_app_set_system_appearance(kelp_app_t, bool dark);         // 系统明暗是 app 级的
 void kelp_window_drop(kelp_window_t, const char *text, bool is_paths);
 void kelp_app_set_active(kelp_app_t, bool active);                  // 代替每轮拉取 app_is_active
 

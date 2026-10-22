@@ -1,0 +1,812 @@
+//! Swift 外壳调 kelp-appcore 的 C ABI（`docs/design/macos-shell.md` §3）。头文件是手写的
+//! `include/kelp.h`，结构体布局和常量由 [`abi`] 的测试和它核对。
+//!
+//! 每个 `extern "C"` 函数都经 [`entry`]：检查主线程（§3.2），release 构建里接住 panic 返回失败值
+//! （§3.7）。debug 构建不接：panic 穿出 `extern "C"` 时进程 abort，问题当场暴露。
+
+pub mod abi;
+mod app;
+mod host;
+pub mod keys;
+
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::NonNull;
+
+use kelp_appcore::mouse::ScrollDelta;
+use kelp_appcore::window::{Rect, SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
+use kelp_core::Appearance;
+use log::{error, warn};
+
+use crate::abi::{KelpHost, KelpKey, KelpTitlebar, KelpWindowConfig};
+pub use crate::app::{App, Window};
+use crate::host::HostFns;
+
+/// 每个 `extern "C"` 函数的外壳。
+fn entry<R>(name: &'static str, fallback: R, f: impl FnOnce() -> R) -> R {
+    if !is_main_thread() {
+        if cfg!(debug_assertions) {
+            panic!("{name} must be called on the main thread");
+        }
+        error!("{name} called off the main thread; ignored");
+        return fallback;
+    }
+    // Swift 调进来时（包括在效果回调里调 kelp_dialog_result）Rust 不该拿着内核的锁：那说明
+    // 有一处拿着锁调了 Swift。
+    host::assert_no_kernel_lock(name);
+    if cfg!(debug_assertions) {
+        return f();
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        error!("{name} panicked");
+        fallback
+    })
+}
+
+pub fn is_main_thread() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: 没有参数，只读线程的属性。
+        unsafe { libc::pthread_main_np() == 1 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// 违反调用约定、继续下去会留下悬空指针时：debug 构建 panic，release 构建记日志后 abort
+/// （和"窗口没关就 kelp_app_free"一样）。
+fn misuse(what: &str) -> ! {
+    if cfg!(debug_assertions) {
+        panic!("{what}");
+    }
+    error!("{what}; aborting");
+    std::process::abort();
+}
+
+/// 句柄 → App。NULL 时记日志。
+///
+/// # Safety
+///
+/// `app` 是 `kelp_app_new` 返回的、还没释放的句柄，或者 NULL。
+unsafe fn app_ref<'a>(app: *mut App, name: &str) -> Option<&'a App> {
+    // SAFETY: 调用方保证。
+    let app = unsafe { app.as_ref() };
+    if app.is_none() {
+        warn!("{name}: the app is NULL");
+    }
+    app
+}
+
+/// 句柄 → (App, 窗口编号)。不留着 `&Window`：Swift 可能在效果回调里释放这个窗口。
+///
+/// # Safety
+///
+/// `win` 是 `kelp_window_new` 返回的、还没释放的句柄，或者 NULL。
+unsafe fn window_ref<'a>(win: *mut Window, name: &str) -> Option<(&'a App, WindowId)> {
+    // SAFETY: 调用方保证。
+    let Some(w) = (unsafe { win.as_ref() }) else {
+        warn!("{name}: the window is NULL");
+        return None;
+    };
+    // SAFETY: 窗口都在 App 释放之前释放（kelp_app_free 检查）。
+    Some((unsafe { &*w.app }, w.id))
+}
+
+fn finite(values: &[f64]) -> bool {
+    values.iter().all(|v| v.is_finite())
+}
+
+/// 日志：和 winit 前端一样默认 info，`RUST_LOG` 可以改。宿主已经装了 logger 时什么也不做。
+fn init_logger() {
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .try_init();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kelp_abi_version() -> u32 {
+    abi::ABI_VERSION
+}
+
+/// # Safety
+///
+/// `host` 指着一个 `kelp_host_s`（调用期间有效）；`argv_json` 是 NULL 或者以 \0 结尾的字符串。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_new(
+    host: *const KelpHost,
+    app_ud: *mut c_void,
+    argv_json: *const c_char,
+) -> *mut App {
+    entry("kelp_app_new", std::ptr::null_mut(), || {
+        init_logger();
+        // SAFETY: 调用方保证。
+        let Some(host) = (unsafe { host.as_ref() }) else {
+            error!("kelp_app_new: the host is NULL");
+            return std::ptr::null_mut();
+        };
+        let fns = match HostFns::new(host, app_ud) {
+            Ok(fns) => fns,
+            Err(missing) => {
+                error!("kelp_app_new: host.{missing} is NULL");
+                return std::ptr::null_mut();
+            }
+        };
+        let json = if argv_json.is_null() {
+            None
+        } else {
+            // SAFETY: 调用方保证以 \0 结尾。
+            match unsafe { CStr::from_ptr(argv_json) }.to_str() {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    warn!("argv_json is not UTF-8; ignored");
+                    None
+                }
+            }
+        };
+        Box::into_raw(Box::new(App::new(fns, &app::Args::parse(json))))
+    })
+}
+
+/// # Safety
+///
+/// `app` 是 `kelp_app_new` 返回的、还没释放的句柄，或者 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_free(app: *mut App) {
+    entry("kelp_app_free", (), || {
+        // SAFETY: 调用方保证。
+        let Some(a) = (unsafe { app_ref(app, "kelp_app_free") }) else {
+            return;
+        };
+        // 派发循环或同步回调还在用这个 App：释放了它，回调返回后就是悬空的（§3.3）。
+        if a.is_dispatching() {
+            misuse("kelp_app_free called during effect dispatch");
+        }
+        if a.session_in_use() {
+            misuse("kelp_app_free called back from a synchronous host callback");
+        }
+        if a.window_count() > 0 {
+            error!("kelp_app_free with windows still open; free them first");
+            std::process::abort();
+        }
+        a.shutdown();
+        // SAFETY: 句柄来自 Box::into_raw，这里是唯一一次释放。
+        drop(unsafe { Box::from_raw(app) });
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_start(app: *mut App) {
+    entry("kelp_app_start", (), || {
+        // SAFETY: 调用方保证。
+        let Some(a) = (unsafe { app_ref(app, "kelp_app_start") }) else {
+            return;
+        };
+        if !a.note_started() {
+            if cfg!(debug_assertions) {
+                panic!("kelp_app_start called twice");
+            }
+            warn!("kelp_app_start called twice; ignored");
+            return;
+        }
+        if !a.ready_to_start() {
+            if cfg!(debug_assertions) {
+                panic!("kelp_app_start before kelp_window_new and kelp_window_set_titlebar");
+            }
+            warn!("kelp_app_start before kelp_window_new and kelp_window_set_titlebar");
+        }
+        a.call((), |s| s.start(false));
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]；`delay_s` 是 NULL 或者可写的 double。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_tick(app: *mut App, delay_s: *mut f64) -> bool {
+    entry("kelp_app_tick", false, || {
+        // SAFETY: 调用方保证。
+        let Some(a) = (unsafe { app_ref(app, "kelp_app_tick") }) else {
+            return false;
+        };
+        let Some(delay) = a.tick() else {
+            return false;
+        };
+        // SAFETY: 调用方保证。
+        if let Some(out) = unsafe { delay_s.as_mut() } {
+            *out = delay.as_secs_f64();
+        }
+        true
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_should_terminate(app: *mut App) -> u8 {
+    // 出错时放行：拦着不让退比多问一次更糟（注销、关机会被卡住）。
+    entry("kelp_app_should_terminate", abi::TERMINATE_NOW, || {
+        // SAFETY: 调用方保证。
+        unsafe { app_ref(app, "kelp_app_should_terminate") }
+            .map_or(abi::TERMINATE_NOW, App::should_terminate)
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_set_system_appearance(app: *mut App, dark: bool) {
+    entry("kelp_app_set_system_appearance", (), || {
+        // SAFETY: 调用方保证。
+        let Some(a) = (unsafe { app_ref(app, "kelp_app_set_system_appearance") }) else {
+            return;
+        };
+        a.note_appearance();
+        let appearance = if dark {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        };
+        a.call((), |s| s.set_system_appearance(appearance));
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_set_active(app: *mut App, active: bool) {
+    entry("kelp_app_set_active", (), || {
+        // SAFETY: 调用方保证。
+        if let Some(a) = unsafe { app_ref(app, "kelp_app_set_active") } {
+            a.call((), |s| s.set_app_active(active));
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_set_double_click_interval(app: *mut App, seconds: f64) {
+    entry("kelp_app_set_double_click_interval", (), || {
+        // SAFETY: 调用方保证。
+        let Some(a) = (unsafe { app_ref(app, "kelp_app_set_double_click_interval") }) else {
+            return;
+        };
+        match std::time::Duration::try_from_secs_f64(seconds) {
+            Ok(interval) => a.call((), |s| s.set_double_click_interval(interval)),
+            Err(_) => warn!("kelp_app_set_double_click_interval: {seconds} is not a duration"),
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_set_reduce_motion(app: *mut App, reduce: bool) {
+    entry("kelp_app_set_reduce_motion", (), || {
+        // SAFETY: 调用方保证。
+        if let Some(a) = unsafe { app_ref(app, "kelp_app_set_reduce_motion") } {
+            a.call((), |s| s.set_reduce_motion(reduce));
+        }
+    })
+}
+
+/// # Safety
+///
+/// `app` 同 [`kelp_app_free`]；`cfg` 指着一个 `kelp_window_config_s`，里面的视图或 layer 活到
+/// [`kelp_window_free`] 返回。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_new(
+    app: *mut App,
+    cfg: *const KelpWindowConfig,
+    win_ud: *mut c_void,
+) -> *mut Window {
+    entry("kelp_window_new", std::ptr::null_mut(), || {
+        // SAFETY: 调用方保证。
+        let Some(a) = (unsafe { app_ref(app, "kelp_window_new") }) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: 调用方保证。
+        let Some(cfg) = (unsafe { cfg.as_ref() }) else {
+            error!("kelp_window_new: the config is NULL");
+            return std::ptr::null_mut();
+        };
+        if !finite(&[cfg.width, cfg.height, cfg.scale]) || cfg.scale <= 0.0 {
+            error!("kelp_window_new: bad size or scale {cfg:?}");
+            return std::ptr::null_mut();
+        }
+        let Some(target) = surface_target(cfg) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: 调用方保证视图或 layer 活到 kelp_window_free（那里 detach）。
+        match unsafe { a.attach_window(target, (cfg.width, cfg.height), cfg.scale, win_ud) } {
+            Some(id) => Box::into_raw(Box::new(Window {
+                app,
+                id,
+                ud: win_ud,
+            })),
+            None => std::ptr::null_mut(),
+        }
+    })
+}
+
+/// Swift 给的视图或 layer → wgpu 的绘制目标。NSView 要带上 display handle（§3.5）。
+fn surface_target(cfg: &KelpWindowConfig) -> Option<SurfaceTargetUnsafe> {
+    use raw_window_handle::{
+        AppKitDisplayHandle, AppKitWindowHandle, RawDisplayHandle, RawWindowHandle,
+    };
+
+    let Some(surface) = NonNull::new(cfg.surface) else {
+        error!("kelp_window_new: the surface is NULL");
+        return None;
+    };
+    match cfg.surface_kind {
+        abi::SURFACE_NSVIEW => Some(SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(RawDisplayHandle::AppKit(AppKitDisplayHandle::new())),
+            raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(surface)),
+        }),
+        #[cfg(target_os = "macos")]
+        abi::SURFACE_CA_METAL_LAYER => {
+            Some(SurfaceTargetUnsafe::CoreAnimationLayer(surface.as_ptr()))
+        }
+        kind => {
+            error!("kelp_window_new: unknown surface kind {kind}");
+            None
+        }
+    }
+}
+
+/// # Safety
+///
+/// `win` 是 `kelp_window_new` 返回的、还没释放的句柄，或者 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_free(win: *mut Window) {
+    entry("kelp_window_free", (), || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_free") }) else {
+            return;
+        };
+        // 借不到 Session 就放不掉渲染器，它还指着 Swift 接下来要释放的 view。
+        if a.session_in_use() {
+            misuse("kelp_window_free called back from a synchronous host callback");
+        }
+        a.detach_window(id);
+        // SAFETY: 句柄来自 Box::into_raw，这里是唯一一次释放。
+        drop(unsafe { Box::from_raw(win) });
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_userdata(win: *mut Window) -> *mut c_void {
+    entry("kelp_window_userdata", std::ptr::null_mut(), || {
+        // SAFETY: 调用方保证。
+        unsafe { win.as_ref() }.map_or(std::ptr::null_mut(), |w| w.ud)
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_frame(win: *mut Window, _target_ts: f64) -> bool {
+    entry("kelp_window_frame", false, || {
+        // SAFETY: 调用方保证。
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_frame") } {
+            a.call_window(id, (), |s, _| s.frame(id));
+        }
+        // 第 1 阶段：要画会再发 REQUEST_FRAME（§3.5，返回值的语义到接 display link 时再定）。
+        false
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_resize(win: *mut Window, w_pt: f64, h_pt: f64, scale: f64) {
+    entry("kelp_window_resize", (), || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_resize") }) else {
+            return;
+        };
+        if !finite(&[w_pt, h_pt, scale]) || scale <= 0.0 {
+            warn!("kelp_window_resize: bad size or scale ({w_pt}, {h_pt}, {scale})");
+            return;
+        }
+        a.call_window(id, (), |s, w| {
+            w.scale = scale;
+            s.resize_view(id, (w_pt, h_pt), scale);
+        });
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]；`titlebar` 指着一个 `kelp_titlebar_s`（调用期间有效）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_set_titlebar(win: *mut Window, titlebar: *const KelpTitlebar) {
+    entry("kelp_window_set_titlebar", (), || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_set_titlebar") }) else {
+            return;
+        };
+        // SAFETY: 调用方保证。
+        let Some(t) = (unsafe { titlebar.as_ref() }) else {
+            warn!("kelp_window_set_titlebar: the titlebar is NULL");
+            return;
+        };
+        let metrics = TitlebarMetrics {
+            height: t.height,
+            buttons: t.has_buttons.then_some(Rect {
+                x: t.buttons.x,
+                y: t.buttons.y,
+                w: t.buttons.w,
+                h: t.buttons.h,
+            }),
+            fullscreen: t.fullscreen,
+        };
+        a.note_titlebar();
+        a.call_window(id, (), |s, _| s.set_titlebar(id, metrics));
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_close_requested(win: *mut Window) {
+    entry("kelp_window_close_requested", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_close_requested") } {
+            a.call_window(id, (), |s, _| s.close_requested(id));
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。可以在任何回调里调。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_dialog_result(win: *mut Window, id: u64, answer: u8) {
+    entry("kelp_dialog_result", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, _)) = unsafe { window_ref(win, "kelp_dialog_result") } {
+            a.dialog_result(id, answer);
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。可以在任何回调里调。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_sheet_ended(win: *mut Window, id: u64) {
+    entry("kelp_sheet_ended", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, _)) = unsafe { window_ref(win, "kelp_sheet_ended") } {
+            a.sheet_ended(id);
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_set_focus(win: *mut Window, focused: bool) {
+    entry("kelp_window_set_focus", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_set_focus") } {
+            a.call_window(id, (), |s, _| s.focus_changed(id, focused));
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_set_occluded(win: *mut Window, occluded: bool) {
+    entry("kelp_window_set_occluded", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_set_occluded") } {
+            a.call_window(id, (), |s, _| s.occlusion_changed(id, occluded));
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]；`key` 指着一个 `kelp_key_s`，`text` 是 NULL 或者以 \0 结尾的字符串
+/// （调用期间有效）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_key(win: *mut Window, key: *const KelpKey) -> bool {
+    entry("kelp_window_key", false, || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_key") }) else {
+            return false;
+        };
+        // SAFETY: 调用方保证。
+        let Some(key) = (unsafe { key.as_ref() }) else {
+            warn!("kelp_window_key: the key is NULL");
+            return false;
+        };
+        let text = if key.text.is_null() {
+            None
+        } else {
+            // SAFETY: 调用方保证以 \0 结尾。
+            match unsafe { CStr::from_ptr(key.text) }.to_str() {
+                Ok(t) => Some(t),
+                Err(_) => {
+                    warn!("kelp_window_key: the text is not UTF-8; ignored");
+                    None
+                }
+            }
+        };
+        let parts = keys::Parts {
+            action: key.action,
+            mods: key.mods,
+            consumed_mods: key.consumed_mods,
+            keycode: key.keycode,
+            text,
+            unshifted_codepoint: key.unshifted_codepoint,
+        };
+        let Some(input) = keys::key_input(&parts) else {
+            warn!("kelp_window_key: unknown action {}", key.action);
+            return false;
+        };
+        // 组字期间的按下交给输入法，不给终端；松开照常（Session 只给发过按下的键发松开）。
+        let to_core = !(key.composing && key.action != abi::ACTION_RELEASE);
+        a.call_window(id, false, |s, _| {
+            s.set_modifiers(input.mods);
+            if to_core {
+                s.key(id, input);
+            }
+            true
+        })
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_mouse_button(
+    win: *mut Window,
+    state: u8,
+    button: u8,
+    mods: u32,
+    x: f64,
+    y: f64,
+    click_count: u8,
+) {
+    entry("kelp_window_mouse_button", (), || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_mouse_button") }) else {
+            return;
+        };
+        if !finite(&[x, y]) {
+            return;
+        }
+        let pressed = state == abi::MOUSE_PRESS;
+        // NSEvent.buttonNumber；winit 在 macOS 上也是这样对应的。
+        let button = match button {
+            0 => Some(kelp_core::MouseButton::Left),
+            1 => Some(kelp_core::MouseButton::Right),
+            2 => Some(kelp_core::MouseButton::Middle),
+            3 => Some(kelp_core::MouseButton::Back),
+            4 => Some(kelp_core::MouseButton::Forward),
+            _ => None,
+        };
+        let clicks = (pressed && click_count > 0).then_some(click_count);
+        a.call_window(id, (), |s, w| {
+            s.set_modifiers(keys::modifiers(mods));
+            // 按下的位置要是最新的（winit 先发 CursorMoved 再发 MouseInput）。
+            w.move_pointer(s, (x, y), false);
+            s.mouse_button(id, button, pressed, clicks);
+        });
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_mouse_move(win: *mut Window, x: f64, y: f64, mods: u32) {
+    entry("kelp_window_mouse_move", (), || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_mouse_move") }) else {
+            return;
+        };
+        if !finite(&[x, y]) {
+            return;
+        }
+        a.call_window(id, (), |s, w| {
+            s.set_modifiers(keys::modifiers(mods));
+            w.move_pointer(s, (x, y), true);
+        });
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_mouse_exit(win: *mut Window) {
+    entry("kelp_window_mouse_exit", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_mouse_exit") } {
+            a.call_window(id, (), |s, w| {
+                w.pointer = None;
+                s.pointer_left(id);
+            });
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)] // 照头文件，一个 NSEvent 的字段
+pub unsafe extern "C" fn kelp_window_scroll(
+    win: *mut Window,
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+    flags: u8,
+    _phase: u8,
+    _momentum_phase: u8,
+    mods: u32,
+) {
+    entry("kelp_window_scroll", (), || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_scroll") }) else {
+            return;
+        };
+        if !finite(&[x, y, dx, dy]) {
+            return;
+        }
+        a.call_window(id, (), |s, w| {
+            s.set_modifiers(keys::modifiers(mods));
+            // winit 的 scrollWheel 也先更新指针位置（滚的是指针下面的 pane）。
+            w.move_pointer(s, (x, y), true);
+            // 和 winit 一样：精确滚动是点，换成像素；否则是格数。
+            let delta = if flags & abi::SCROLL_PRECISE != 0 {
+                ScrollDelta::Pixels {
+                    x: dx * w.scale,
+                    y: dy * w.scale,
+                }
+            } else {
+                ScrollDelta::Lines {
+                    x: dx as f32,
+                    y: dy as f32,
+                }
+            };
+            s.scroll_wheel(id, delta);
+        });
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::{c_char, c_void};
+
+    use crate::abi::tests::{CType, fn_type};
+    use crate::abi::*;
+    use crate::{App, Window};
+
+    /// 导出的函数：名字、C 的函数指针类型。Rust 的签名写在这里，和函数本身对不上时编译不过；
+    /// C 的类型由这些 Rust 类型拼出来，再让 C 编译器和头文件的声明比
+    /// （[`the_c_compiler_agrees_with_the_signatures`]）。
+    macro_rules! signatures {
+        ($($name:ident: fn($($a:ty),*) -> $r:ty;)*) => {{
+            $(let _: unsafe extern "C" fn($($a),*) -> $r = super::$name;)*
+            vec![$((stringify!($name), fn_type(<$r as CType>::c(), &[$(<$a as CType>::c()),*]))),*]
+        }};
+    }
+
+    fn exported() -> Vec<(&'static str, String)> {
+        signatures! {
+            kelp_abi_version: fn() -> u32;
+            kelp_app_new: fn(*const KelpHost, *mut c_void, *const c_char) -> *mut App;
+            kelp_app_free: fn(*mut App) -> ();
+            kelp_app_start: fn(*mut App) -> ();
+            kelp_app_tick: fn(*mut App, *mut f64) -> bool;
+            kelp_app_should_terminate: fn(*mut App) -> u8;
+            kelp_app_set_system_appearance: fn(*mut App, bool) -> ();
+            kelp_app_set_active: fn(*mut App, bool) -> ();
+            kelp_app_set_double_click_interval: fn(*mut App, f64) -> ();
+            kelp_app_set_reduce_motion: fn(*mut App, bool) -> ();
+            kelp_window_new: fn(*mut App, *const KelpWindowConfig, *mut c_void) -> *mut Window;
+            kelp_window_free: fn(*mut Window) -> ();
+            kelp_window_userdata: fn(*mut Window) -> *mut c_void;
+            kelp_window_frame: fn(*mut Window, f64) -> bool;
+            kelp_window_resize: fn(*mut Window, f64, f64, f64) -> ();
+            kelp_window_set_titlebar: fn(*mut Window, *const KelpTitlebar) -> ();
+            kelp_window_close_requested: fn(*mut Window) -> ();
+            kelp_dialog_result: fn(*mut Window, u64, u8) -> ();
+            kelp_sheet_ended: fn(*mut Window, u64) -> ();
+            kelp_window_set_focus: fn(*mut Window, bool) -> ();
+            kelp_window_set_occluded: fn(*mut Window, bool) -> ();
+            kelp_window_key: fn(*mut Window, *const KelpKey) -> bool;
+            kelp_window_mouse_button: fn(*mut Window, u8, u8, u32, f64, f64, u8) -> ();
+            kelp_window_mouse_move: fn(*mut Window, f64, f64, u32) -> ();
+            kelp_window_mouse_exit: fn(*mut Window) -> ();
+            kelp_window_scroll: fn(*mut Window, f64, f64, f64, f64, u8, u8, u8, u32) -> ();
+        }
+    }
+
+    /// 头文件声明的每个函数 Rust 都有（少了的话 Swift 链接时才报），反过来也一样。
+    #[test]
+    fn every_declared_function_is_exported() {
+        let mut rust: Vec<&str> = exported().iter().map(|(n, _)| *n).collect();
+        let mut header = declared();
+        rust.sort_unstable();
+        header.sort_unstable();
+        assert_eq!(header, rust);
+    }
+
+    /// 参数和返回值的类型：C 编译器按头文件的声明核对。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_c_compiler_agrees_with_the_signatures() {
+        use crate::abi::tests::{check_with_cc, same_type, static_assert};
+
+        let mut src = String::new();
+        for (name, ty) in exported() {
+            let declared = format!("__typeof__(&{name})");
+            src += &static_assert(&same_type(&declared, &ty), &format!("{name}: {ty}"));
+        }
+        check_with_cc(&src);
+    }
+
+    /// 头文件里声明的函数名：不在注释里、紧跟着 `(` 的 `kelp_` 开头的名字。
+    fn declared() -> Vec<&'static str> {
+        let header = include_str!("../include/kelp.h");
+        let mut out = Vec::new();
+        let mut in_comment = false;
+        for line in header.lines() {
+            let mut code = line;
+            if in_comment {
+                match code.split_once("*/") {
+                    Some((_, rest)) => {
+                        in_comment = false;
+                        code = rest;
+                    }
+                    None => continue,
+                }
+            }
+            let code = match code.split_once("/*") {
+                Some((before, rest)) => {
+                    in_comment = !rest.contains("*/");
+                    before
+                }
+                None => code,
+            };
+            for (i, _) in code.match_indices("kelp_") {
+                let name: &str = code[i..]
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                let after = &code[i + name.len()..];
+                let before = &code[..i];
+                if after.starts_with('(') && !before.ends_with("(*") {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+}

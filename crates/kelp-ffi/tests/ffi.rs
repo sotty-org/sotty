@@ -1,0 +1,740 @@
+//! 经 C ABI 跑 kelp-ffi，和 Swift 外壳一样调（`docs/design/macos-shell.md` §6 第 3 项）。
+//!
+//! 除 `kelp_abi_version` 外都要在主线程调，所以不用默认的测试 harness（它在子线程上跑），
+//! `main` 里按顺序跑各项。不开窗口：绘制目标是不挂在窗口上的 CAMetalLayer 和 NSView。
+//!
+//! 隔离：
+//! - Kelp 自己：进程开始时把 HOME、TMPDIR 换到临时目录（只有这个测试进程受影响），argv_json
+//!   再把配置和状态目录指到临时目录。不读用户的配置，不写用户的状态文件和 `$TMPDIR/Kelp`。
+//!   最后检查假 HOME 下面没有建出 XDG 的配置和状态目录。
+//! - tab 里的 zsh：macOS 上默认 shell 经 `/usr/bin/login -flp` 启动，login 会把 HOME 改回
+//!   passwd 里的真实目录（[`a_new_tab_gets_the_paths_from_the_host`] 断言了这一点）。所以不读
+//!   用户的 rc、不写用户的历史，靠的不是 HOME，而是 ZDOTDIR：
+//!   - Kelp 把 ZDOTDIR 指到 argv_json 给的资源目录，那里放的是假 `.zshrc`；
+//!   - 假 `.zshrc` 记下 HISTFILE（/etc/zshrc 设成 `${ZDOTDIR:-$HOME}/.zsh_history`），测试断言它
+//!     在临时目录下，然后 unset，这个 zsh 不存历史；
+//!   - 进程的 ZDOTDIR 也指到临时目录里的一份兜底 rc：Kelp 的 ZDOTDIR 要是丢了，zsh 读到的是它
+//!     而不是 `~/.zshrc`，它写一个标记就退出，测试当场失败。
+
+#[cfg(target_os = "macos")]
+fn main() {
+    macos::run();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::cell::RefCell;
+    use std::ffi::{CString, c_void};
+    use std::path::{Path, PathBuf};
+    use std::ptr::{NonNull, null_mut};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use kelp_ffi::abi::*;
+    use kelp_ffi::*;
+    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSView;
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_quartz_core::CAMetalLayer;
+
+    /// 收到的一个效果：种类、窗口的 ud、带的数据（背景色、sheet、收起的 id、答复）、派发的
+    /// 嵌套深度。
+    #[derive(Clone, Debug)]
+    struct Seen {
+        tag: u32,
+        win_ud: usize,
+        rgb: Option<[u8; 3]>,
+        dialog: Option<(u64, serde_json::Value)>,
+        id: Option<u64>,
+        ok: Option<bool>,
+        depth: usize,
+    }
+
+    type Hook = Box<dyn FnMut(&Seen)>;
+
+    thread_local! {
+        static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
+        static DEPTH: RefCell<usize> = const { RefCell::new(0) };
+        /// 收到效果时额外做的事（调回 kelp_*）。取出来调、调完放回，回调里的回调不会撞上借用。
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static WRITTEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    static WAKES: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn wakeup(_: *mut c_void) {
+        WAKES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn effect(_: *mut c_void, win_ud: *mut c_void, e: *const KelpEffect) -> bool {
+        let e = unsafe { &*e };
+        let depth = DEPTH.with_borrow_mut(|d| {
+            *d += 1;
+            *d
+        });
+        let rgb = (e.tag == EFFECT_SET_BACKGROUND).then(|| {
+            let b = unsafe { e.data.background };
+            [b.r, b.g, b.b]
+        });
+        let dialog = (e.tag == EFFECT_SHOW_DIALOG).then(|| {
+            let d = unsafe { e.data.dialog };
+            let json = unsafe { std::slice::from_raw_parts(d.json.ptr, d.json.len) };
+            (d.id, serde_json::from_slice(json).unwrap())
+        });
+        let seen = Seen {
+            tag: e.tag,
+            win_ud: win_ud as usize,
+            rgb,
+            dialog,
+            // 只在 tag 对得上时读 union：别的效果的字节当 bool 读是 UB。
+            id: if e.tag == EFFECT_DISMISS_DIALOG {
+                Some(unsafe { e.data.id })
+            } else {
+                None
+            },
+            ok: if e.tag == EFFECT_REPLY_TERMINATE {
+                Some(unsafe { e.data.ok })
+            } else {
+                None
+            },
+            depth,
+        };
+        SEEN.with_borrow_mut(|s| s.push(seen.clone()));
+        if let Some(mut hook) = HOOK.take() {
+            hook(&seen);
+            HOOK.with_borrow_mut(|h| {
+                if h.is_none() {
+                    *h = Some(hook);
+                }
+            });
+        }
+        DEPTH.with_borrow_mut(|d| *d -= 1);
+        true
+    }
+
+    unsafe extern "C" fn snapshot(_: *mut c_void) -> KelpClipboardSnapshot {
+        KelpClipboardSnapshot::default()
+    }
+
+    unsafe extern "C" fn read_nothing(_: *mut c_void) -> KelpString {
+        KelpString::NULL
+    }
+
+    unsafe extern "C" fn read_png(_: *mut c_void, _: *mut KelpPngRefused) -> KelpString {
+        KelpString::NULL
+    }
+
+    unsafe extern "C" fn free_string(_: *mut c_void, _: KelpString) {
+        panic!("nothing was allocated");
+    }
+
+    unsafe extern "C" fn write(_: *mut c_void, text: KelpString) {
+        let bytes = unsafe { std::slice::from_raw_parts(text.ptr, text.len) };
+        WRITTEN.with_borrow_mut(|w| w.push(String::from_utf8_lossy(bytes).into_owned()));
+    }
+
+    fn host() -> KelpHost {
+        KelpHost {
+            wakeup: Some(wakeup),
+            effect: Some(effect),
+            clipboard_snapshot: Some(snapshot),
+            clipboard_read_text: Some(read_nothing),
+            clipboard_read_file_urls: Some(read_nothing),
+            clipboard_read_png: Some(read_png),
+            free_string: Some(free_string),
+            clipboard_write: Some(write),
+        }
+    }
+
+    fn take_seen() -> Vec<Seen> {
+        SEEN.with_borrow_mut(std::mem::take)
+    }
+
+    fn set_hook(hook: impl FnMut(&Seen) + 'static) {
+        HOOK.with_borrow_mut(|h| *h = Some(Box::new(hook)));
+    }
+
+    fn clear_hook() {
+        HOOK.with_borrow_mut(|h| *h = None);
+    }
+
+    /// 临时目录里的一套环境。
+    struct Env {
+        root: PathBuf,
+        args: CString,
+    }
+
+    impl Env {
+        fn home(&self) -> PathBuf {
+            self.root.join("home")
+        }
+
+        fn env_out(&self) -> PathBuf {
+            self.root.join("tab-env.txt")
+        }
+
+        fn ready(&self) -> PathBuf {
+            self.root.join("ready")
+        }
+
+        /// 最近一个 tab 的假 `.zshrc` 看到的 HISTFILE，断言它在临时目录下。
+        fn assert_history_is_ours(&self) {
+            let path = self.root.join("histfile");
+            let histfile = std::fs::read_to_string(&path).unwrap();
+            let histfile = histfile.trim_end();
+            let zsh = self.root.join("res/shell-integration/zsh/.zsh_history");
+            assert_eq!(
+                Path::new(histfile),
+                zsh,
+                "HISTFILE is not under the fake ZDOTDIR"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+
+        /// 下一个 tab 的假 `.zshrc` 做什么：`env` 写出环境后退出，`idle` 停在提示符，`busy`
+        /// 在前台跑一个任务。写好 `ready` 时已经是这个状态。
+        fn set_mode(&self, mode: &str) {
+            let _ = std::fs::remove_file(self.ready());
+            std::fs::write(self.root.join("mode"), mode).unwrap();
+        }
+    }
+
+    /// 进程级的环境变量在这里一次设好（这时只有主线程）。资源目录里放一份假的 `.zshrc`：
+    /// 新 tab 的 zsh 读到它，把环境写进文件就退出。
+    fn setup(root: &Path) -> Env {
+        let home = root.join("home");
+        let tmp = root.join("tmp");
+        let zsh = root.join("res/shell-integration/zsh");
+        let cli = root.join("bin/kelp-cli");
+        for dir in [&home, &tmp, &zsh, &cli.parent().unwrap().to_owned()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let out = root.join("tab-env.txt");
+        // 先记下 HISTFILE 再 unset。busy：sh 在自己的进程组里、拿到终端以后才写 ready，然后换成
+        // sleep。
+        std::fs::write(
+            zsh.join(".zshrc"),
+            r#"print -r -- "$HISTFILE" > "$KELP_FFI_TEST_HISTFILE"
+unset HISTFILE
+case "$(cat "$KELP_FFI_TEST_MODE" 2>/dev/null)" in
+idle) : > "$KELP_FFI_TEST_READY" ;;
+busy) set -m; /bin/sh -c ': > "$1"; exec sleep 30' sh "$KELP_FFI_TEST_READY" ;;
+*) env > "$KELP_FFI_TEST_OUT.part" && mv "$KELP_FFI_TEST_OUT.part" "$KELP_FFI_TEST_OUT"; exit ;;
+esac
+"#,
+        )
+        .unwrap();
+        // 兜底：Kelp 的 ZDOTDIR 丢了时 zsh 读这里（见文件开头）。
+        let fallback = root.join("fallback-zdotdir");
+        std::fs::create_dir_all(&fallback).unwrap();
+        std::fs::write(
+            fallback.join(".zshrc"),
+            "unset HISTFILE\n: > \"$KELP_FFI_TEST_FELL_THROUGH\"\nexit\n",
+        )
+        .unwrap();
+        std::fs::write(&cli, "#!/bin/sh\n").unwrap();
+        // SAFETY: 还没有别的线程。
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("TMPDIR", &tmp);
+            std::env::set_var("SHELL", "/bin/zsh");
+            std::env::set_var("KELP_FFI_TEST_OUT", &out);
+            std::env::set_var("KELP_FFI_TEST_MODE", root.join("mode"));
+            std::env::set_var("KELP_FFI_TEST_READY", root.join("ready"));
+            std::env::set_var("KELP_FFI_TEST_HISTFILE", root.join("histfile"));
+            std::env::set_var("KELP_FFI_TEST_FELL_THROUGH", root.join("fell-through"));
+            std::env::set_var("ZDOTDIR", &fallback);
+            std::env::remove_var("XDG_CONFIG_HOME");
+            std::env::remove_var("XDG_STATE_HOME");
+        }
+        Env {
+            root: root.to_owned(),
+            args: args(root, &root.join("config")),
+        }
+    }
+
+    fn args(root: &Path, config_dir: &Path) -> CString {
+        let args = serde_json::json!({
+            "config_dir": config_dir,
+            "state_dir": root.join("state"),
+            "paths": {
+                "resources_dir": root.join("res"),
+                "cli_path": root.join("bin/kelp-cli"),
+            },
+        });
+        CString::new(args.to_string()).unwrap()
+    }
+
+    fn new_app(env: &Env) -> *mut App {
+        new_app_with(&env.args)
+    }
+
+    fn new_app_with(args: &CString) -> *mut App {
+        let host = host();
+        let app = unsafe { kelp_app_new(&host, null_mut(), args.as_ptr()) };
+        assert!(!app.is_null());
+        app
+    }
+
+    /// tab 里的 zsh 读的是兜底 rc，不是 Kelp 给的假 rc（见文件开头）。
+    fn assert_not_fell_through() {
+        let marker = std::env::var_os("KELP_FFI_TEST_FELL_THROUGH").unwrap();
+        assert!(
+            !Path::new(&marker).exists(),
+            "the tab's zsh lost Kelp's ZDOTDIR and read the fallback rc"
+        );
+    }
+
+    /// 调 tick 直到 `done`，最多 20 秒。
+    fn tick_until(app: *mut App, what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert_not_fell_through();
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            unsafe { kelp_app_tick(app, null_mut()) };
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 等到收到 `tag`，交回这期间收到的全部效果。
+    fn wait_for(app: *mut App, tag: u32) -> Vec<Seen> {
+        let mut seen = Vec::new();
+        tick_until(app, &format!("effect {tag}"), || {
+            seen.extend(take_seen());
+            seen.iter().any(|s| s.tag == tag)
+        });
+        seen
+    }
+
+    /// 等下一个 sheet，交回它的 id 和 JSON。
+    fn wait_dialog(app: *mut App) -> (u64, serde_json::Value) {
+        let seen = wait_for(app, EFFECT_SHOW_DIALOG);
+        let dialogs: Vec<_> = seen.iter().filter_map(|s| s.dialog.clone()).collect();
+        assert_eq!(dialogs.len(), 1, "one sheet at a time: {seen:?}");
+        dialogs.into_iter().next().unwrap()
+    }
+
+    fn layer_window(app: *mut App, layer: &CAMetalLayer, ud: usize) -> *mut Window {
+        let cfg = KelpWindowConfig {
+            surface_kind: SURFACE_CA_METAL_LAYER,
+            surface: layer as *const CAMetalLayer as *mut c_void,
+            width: 800.0,
+            height: 500.0,
+            scale: 2.0,
+        };
+        let win = unsafe { kelp_window_new(app, &cfg, ud as *mut c_void) };
+        assert!(!win.is_null());
+        win
+    }
+
+    fn titlebar(win: *mut Window) {
+        let t = KelpTitlebar {
+            height: 28.0,
+            has_buttons: true,
+            fullscreen: false,
+            buttons: KelpRect {
+                x: 8.0,
+                y: 6.0,
+                w: 52.0,
+                h: 16.0,
+            },
+        };
+        unsafe { kelp_window_set_titlebar(win, &t) };
+    }
+
+    pub fn run() {
+        assert!(is_main_thread(), "run the ffi test on the main thread");
+        let root = tempfile::tempdir().unwrap();
+        let env = setup(root.path());
+
+        version_and_bad_hosts(&env);
+        wakeups_are_coalesced(&env);
+        effects_reenter_without_nesting(&env);
+        a_window_can_be_freed_from_its_own_effect(&env);
+        an_nsview_is_a_surface(&env);
+        a_new_tab_gets_the_paths_from_the_host(&env);
+        quitting_asks_only_while_something_runs(&env);
+
+        assert_not_fell_through();
+        // 配置和状态都在 argv_json 给的目录里，假 HOME 下面没有建出 XDG 的目录。
+        let home = env.home();
+        assert!(!home.join(".config").exists(), "wrote under ~/.config");
+        assert!(!home.join(".local").exists(), "wrote under ~/.local");
+        println!("ffi: ok");
+    }
+
+    fn version_and_bad_hosts(env: &Env) {
+        assert_eq!(kelp_abi_version(), ABI_VERSION);
+        assert!(unsafe { kelp_app_new(std::ptr::null(), null_mut(), env.args.as_ptr()) }.is_null());
+        let mut host = host();
+        host.clipboard_write = None;
+        assert!(unsafe { kelp_app_new(&host, null_mut(), env.args.as_ptr()) }.is_null());
+        // argv_json 可以是 NULL，也可以是坏的（当作没给）。这两个不建窗口，不读写文件。
+        for args in [None, Some(c"not json")] {
+            let host = self::host();
+            let ptr = args.map_or(std::ptr::null(), |a| a.as_ptr());
+            let app = unsafe { kelp_app_new(&host, null_mut(), ptr) };
+            assert!(!app.is_null());
+            unsafe { kelp_app_free(app) };
+        }
+        unsafe { kelp_app_free(null_mut()) };
+    }
+
+    /// 上一次 wakeup 还没被 tick 消费时不再调；tick 之后再有事才再调。
+    fn wakeups_are_coalesced(env: &Env) {
+        let app = new_app(env);
+        WAKES.store(0, Ordering::SeqCst);
+        for _ in 0..3 {
+            unsafe { kelp_app_set_active(app, false) };
+        }
+        assert_eq!(WAKES.load(Ordering::SeqCst), 1);
+        let mut delay = -1.0;
+        unsafe { kelp_app_tick(app, &mut delay) };
+        unsafe { kelp_app_set_reduce_motion(app, true) };
+        assert_eq!(WAKES.load(Ordering::SeqCst), 2);
+        unsafe { kelp_app_free(app) };
+        // 释放之后后台线程再叫也不会调到宿主（这里没有后台线程，只确认不再增加）。
+        assert_eq!(WAKES.load(Ordering::SeqCst), 2);
+    }
+
+    /// §3.3 (a)：效果回调里同步调回 kelp_*，新产生的效果排在队尾，由同一次派发接着取完，
+    /// 回调不会嵌套。主题跟随系统（默认配置），换系统明暗会换窗口背景色。
+    fn effects_reenter_without_nesting(env: &Env) {
+        let app = new_app(env);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let layer = CAMetalLayer::new();
+        take_seen();
+        let win = layer_window(app, &layer, 0x51);
+        let first = take_seen();
+        // 建窗口时派发的外观和背景色带着这个窗口的 ud。
+        let bg: Vec<_> = first
+            .iter()
+            .filter(|s| s.tag == EFFECT_SET_BACKGROUND)
+            .collect();
+        assert_eq!(bg.len(), 1, "{first:?}");
+        assert_eq!(bg[0].win_ud, 0x51);
+        let dark = bg[0].rgb.unwrap();
+
+        // 换到浅色：收到浅色的背景色时，在回调里换回深色。深色的背景色要在这次回调返回之后、
+        // 同一次派发里收到，而不是在回调里面嵌套派发。
+        let mut switched = false;
+        set_hook(move |seen| {
+            if seen.tag == EFFECT_SET_BACKGROUND && !switched {
+                switched = true;
+                unsafe { kelp_app_set_system_appearance(app, true) };
+                let now = SEEN
+                    .with_borrow(|s| s.iter().filter(|s| s.tag == EFFECT_SET_BACKGROUND).count());
+                assert_eq!(now, 1, "nested dispatch");
+            }
+        });
+        unsafe { kelp_app_set_system_appearance(app, false) };
+        clear_hook();
+        let seen = take_seen();
+        assert!(seen.iter().all(|s| s.depth == 1), "nested: {seen:?}");
+        let colors: Vec<_> = seen.iter().filter_map(|s| s.rgb).collect();
+        assert_eq!(colors.len(), 2, "{seen:?}");
+        assert_ne!(colors[0], dark, "{colors:?}");
+        assert_eq!(colors[1], dark, "{colors:?}");
+
+        unsafe { kelp_window_free(win) };
+        unsafe { kelp_app_free(app) };
+        drop(layer);
+    }
+
+    /// 效果回调里释放窗口（Swift 收到关窗时就这样做）：派发接着走，给这个窗口的效果丢掉。
+    fn a_window_can_be_freed_from_its_own_effect(env: &Env) {
+        let app = new_app(env);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let layer = CAMetalLayer::new();
+        let win = layer_window(app, &layer, 0x52);
+        titlebar(win);
+        take_seen();
+        let handle = win as usize;
+        let freed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = freed.clone();
+        set_hook(move |seen| {
+            if seen.win_ud == 0x52 && !flag.get() {
+                flag.set(true);
+                unsafe { kelp_window_free(handle as *mut Window) };
+            }
+        });
+        unsafe { kelp_app_set_system_appearance(app, false) };
+        clear_hook();
+        let seen = take_seen();
+        assert!(freed.get(), "no window effect arrived: {seen:?}");
+        // 外观之后还有背景色要发给这个窗口：窗口在第一个效果里就释放了，它们都要丢掉。
+        assert!(
+            seen.iter().all(|s| s.tag != EFFECT_SET_BACKGROUND),
+            "{seen:?}"
+        );
+        // 释放之后没有再收到带这个 ud 的效果。
+        let after: Vec<_> = seen
+            .iter()
+            .skip_while(|s| s.win_ud != 0x52)
+            .skip(1)
+            .filter(|s| s.win_ud == 0x52)
+            .collect();
+        assert!(after.is_empty(), "{after:?}");
+        unsafe { kelp_app_free(app) };
+    }
+
+    /// Swift 第 1 阶段传 NSView（wgpu 在它上面插一个 CAMetalLayer）。要带 display handle，否则
+    /// attach_window 报错、kelp_window_new 返回 NULL。
+    fn an_nsview_is_a_surface(env: &Env) {
+        let mtm = MainThreadMarker::new().unwrap();
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(320.0, 200.0));
+        let view = NSView::initWithFrame(mtm.alloc(), rect);
+        let app = new_app(env);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let cfg = KelpWindowConfig {
+            surface_kind: SURFACE_NSVIEW,
+            surface: NonNull::from(&*view).cast().as_ptr(),
+            width: 320.0,
+            height: 200.0,
+            scale: 2.0,
+        };
+        let win = unsafe { kelp_window_new(app, &cfg, 0x53 as *mut c_void) };
+        assert!(!win.is_null());
+        assert_eq!(unsafe { kelp_window_userdata(win) } as usize, 0x53);
+        // 只支持一个窗口。
+        let second = unsafe { kelp_window_new(app, &cfg, null_mut()) };
+        assert!(second.is_null());
+        titlebar(win);
+        view.setFrameSize(CGSize::new(400.0, 250.0));
+        unsafe { kelp_window_resize(win, 400.0, 250.0, 2.0) };
+        assert!(!unsafe { kelp_window_frame(win, 0.0) });
+        unsafe { kelp_window_free(win) };
+        unsafe { kelp_app_free(app) };
+        drop(view);
+    }
+
+    /// §3.9：argv_json 给的资源目录和命令行工具进了新 tab 的环境（ZDOTDIR、KELP_BIN_DIR）。
+    /// 只开 PTY：zsh 读假的 .zshrc，写完环境就退出。顺带把输入的入口都走一遍。
+    fn a_new_tab_gets_the_paths_from_the_host(env: &Env) {
+        env.set_mode("env");
+        let app = new_app(env);
+        unsafe {
+            kelp_app_set_system_appearance(app, true);
+            kelp_app_set_double_click_interval(app, 0.4);
+        }
+        let layer = CAMetalLayer::new();
+        let win = layer_window(app, &layer, 0x54);
+        titlebar(win);
+        unsafe { kelp_app_start(app) };
+
+        let out = env.env_out();
+        tick_until(app, "the tab's environment", || out.exists());
+        let text = std::fs::read_to_string(&out).unwrap();
+        let var = |name: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(&format!("{name}=")))
+                .map(str::to_owned)
+        };
+        let zsh = env.root.join("res/shell-integration/zsh");
+        assert_eq!(var("ZDOTDIR").as_deref(), zsh.to_str(), "{text}");
+        // login 把 HOME 改回了真实目录：tab 的隔离只能靠 ZDOTDIR（见文件开头）。这里变了的话
+        // 要一起改文件开头的说明。
+        assert_eq!(var("HOME"), passwd_home(), "{text}");
+        env.assert_history_is_ours();
+        let bin = var("KELP_BIN_DIR").unwrap_or_else(|| panic!("no KELP_BIN_DIR: {text}"));
+        let tmp = std::fs::canonicalize(env.root.join("tmp")).unwrap();
+        let bin = std::fs::canonicalize(&bin).unwrap();
+        assert!(
+            bin.starts_with(&tmp),
+            "{} is not under {}",
+            bin.display(),
+            tmp.display()
+        );
+
+        // 输入的入口：按键、鼠标、滚动、焦点、遮挡。只确认走得通（不 panic）。
+        let a = c"a";
+        let key = KelpKey {
+            action: ACTION_PRESS,
+            mods: 0,
+            consumed_mods: 0,
+            keycode: 0,
+            text: a.as_ptr(),
+            unshifted_codepoint: 'a'.into(),
+            composing: false,
+        };
+        unsafe {
+            assert!(kelp_window_key(win, &key));
+            kelp_window_key(
+                win,
+                &KelpKey {
+                    action: ACTION_RELEASE,
+                    ..key
+                },
+            );
+            kelp_window_mouse_move(win, 100.0, 120.0, 0);
+            kelp_window_mouse_button(win, MOUSE_PRESS, 0, 0, 100.0, 120.0, 1);
+            kelp_window_mouse_button(win, MOUSE_RELEASE, 0, 0, 100.0, 120.0, 0);
+            kelp_window_scroll(win, 100.0, 120.0, 0.0, -12.5, SCROLL_PRECISE, 0, 0, 0);
+            kelp_window_scroll(win, 100.0, 120.0, 0.0, 1.0, 0, 0, 0, 0);
+            kelp_window_mouse_exit(win);
+            kelp_window_set_focus(win, false);
+            kelp_window_set_occluded(win, true);
+            kelp_window_set_occluded(win, false);
+            kelp_app_tick(app, std::ptr::null_mut());
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+    }
+
+    /// passwd 里当前用户的 home（login 给 shell 的 HOME）。
+    fn passwd_home() -> Option<String> {
+        // SAFETY: 单线程调用；返回的指针在下一次 getpw* 之前有效，这里当场拷走。
+        let pw = unsafe { libc::getpwuid(libc::getuid()) };
+        if pw.is_null() {
+            return None;
+        }
+        let dir = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) };
+        Some(dir.to_string_lossy().into_owned())
+    }
+
+    /// 一个开着 tab 的窗口，等 tab 的 shell 写好 `ready`。
+    fn started(
+        env: &Env,
+        args: &CString,
+        ud: usize,
+    ) -> (*mut App, *mut Window, Retained<CAMetalLayer>) {
+        let app = new_app_with(args);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let layer = CAMetalLayer::new();
+        let win = layer_window(app, &layer, ud);
+        titlebar(win);
+        unsafe { kelp_app_start(app) };
+        let ready = env.ready();
+        tick_until(app, "the shell", || ready.exists());
+        env.assert_history_is_ours();
+        (app, win, layer)
+    }
+
+    fn quit_dialog() -> serde_json::Value {
+        serde_json::json!({
+            "kind": "confirm",
+            "title": "Quit Kelp?",
+            "body": "1 tab has a running process.",
+            "confirm": "Quit",
+            "cancel": "Cancel",
+        })
+    }
+
+    /// 关窗、⌘Q、Dock 的 Quit（`docs/design/macos-shell.md` §3.3）：没有任务在跑时当场退；有
+    /// 任务在跑时先问。sheet 一次一个，Swift 收起一个回报一次，Rust 再发下一个。
+    fn quitting_asks_only_while_something_runs(env: &Env) {
+        // 空闲：shell 停在提示符。should_terminate 当场放行，关窗直接 QUIT。
+        env.set_mode("idle");
+        let (app, win, layer) = started(env, &env.args, 0x55);
+        assert_eq!(unsafe { kelp_app_should_terminate(app) }, TERMINATE_NOW);
+        take_seen();
+        unsafe { kelp_window_close_requested(win) };
+        let seen = take_seen();
+        assert!(seen.iter().any(|s| s.tag == EFFECT_QUIT), "{seen:?}");
+        assert!(seen.iter().all(|s| s.tag != EFFECT_SHOW_DIALOG), "{seen:?}");
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+
+        // 有任务在跑，配置里还有一个不认识的键：启动时先弹提示。
+        env.set_mode("busy");
+        let config = env.root.join("config-unknown-key");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.toml"), "no_such_key = 1\n").unwrap();
+        let (app, win, layer) = started(env, &args(&env.root, &config), 0x56);
+        let (notice, json) = wait_dialog(app);
+        assert_eq!(json["kind"], "notice", "{json}");
+
+        // Dock 的 Quit：LATER，这次调用里什么也不发。下一次 tick 把 app 带到前面，确认框排在
+        // 提示后面，还不显示。
+        assert_eq!(unsafe { kelp_app_should_terminate(app) }, TERMINATE_LATER);
+        let seen = take_seen();
+        assert!(seen.is_empty(), "{seen:?}");
+        let seen = wait_for(app, EFFECT_ACTIVATE);
+        assert!(seen.iter().all(|s| s.tag != EFFECT_SHOW_DIALOG), "{seen:?}");
+
+        // 收起提示（缺字体时可能还有一条），接着就是退出的确认框。
+        let mut titles = vec![json["title"].clone()];
+        let mut shown = notice;
+        let (quit, json) = loop {
+            unsafe { kelp_sheet_ended(win, shown) };
+            let (id, json) = wait_dialog(app);
+            if json["kind"] != "notice" {
+                break (id, json);
+            }
+            titles.push(json["title"].clone());
+            shown = id;
+        };
+        assert!(
+            titles.contains(&"Kelp couldn't apply some settings.".into()),
+            "{titles:?}"
+        );
+        assert_eq!(json, quit_dialog());
+
+        // ⌘W 要关 tab：换掉退出确认。Rust 发 DISMISS_DIALOG、按取消答复系统，自己回报收起，
+        // 下一次 tick 弹关 tab 的确认（不用等 Swift 的完成回调）。
+        let w = c"w";
+        let cmd_w = KelpKey {
+            action: ACTION_PRESS,
+            mods: MOD_SUPER,
+            consumed_mods: 0,
+            keycode: 13,
+            text: w.as_ptr(),
+            unshifted_codepoint: 'w'.into(),
+            composing: false,
+        };
+        unsafe { kelp_window_key(win, &cmd_w) };
+        let seen = take_seen();
+        let dismissed: Vec<_> = seen.iter().filter_map(|s| s.id).collect();
+        assert_eq!(dismissed, [quit], "{seen:?}");
+        let replies: Vec<_> = seen.iter().filter_map(|s| s.ok).collect();
+        assert_eq!(replies, [false], "{seen:?}");
+        let (close, json) = wait_dialog(app);
+        assert_ne!(close, quit);
+        assert_eq!(json["kind"], "confirm", "{json}");
+        assert_ne!(json["title"], "Quit Kelp?", "{json}");
+
+        // 取消关 tab：什么也不发生。之后 Swift 的完成回调晚到的那次（过期的 id）也没有副作用。
+        unsafe {
+            kelp_dialog_result(win, close, ANSWER_CANCEL);
+            kelp_dialog_result(win, quit, ANSWER_CANCEL);
+            kelp_app_tick(app, null_mut());
+        }
+        let seen = take_seen();
+        assert!(
+            seen.iter()
+                .all(|s| s.tag != EFFECT_QUIT && s.tag != EFFECT_SHOW_DIALOG),
+            "{seen:?}"
+        );
+
+        // 关窗：问。在 SHOW_DIALOG 的效果回调里当场确认（挂不上时就这样回报），下一次 tick
+        // 收到 QUIT。之后的 applicationShouldTerminate: 不再问。
+        let handle = win as usize;
+        set_hook(move |seen| {
+            if let Some((id, _)) = &seen.dialog {
+                unsafe { kelp_dialog_result(handle as *mut Window, *id, ANSWER_CONFIRM) };
+            }
+        });
+        unsafe { kelp_window_close_requested(win) };
+        clear_hook();
+        let seen = take_seen();
+        let dialogs: Vec<_> = seen.iter().filter_map(|s| s.dialog.clone()).collect();
+        assert_eq!(dialogs.len(), 1, "{seen:?}");
+        assert_eq!(dialogs[0].1, quit_dialog());
+        assert!(seen.iter().all(|s| s.tag != EFFECT_QUIT), "{seen:?}");
+        wait_for(app, EFFECT_QUIT);
+        assert_eq!(unsafe { kelp_app_should_terminate(app) }, TERMINATE_NOW);
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+    }
+}

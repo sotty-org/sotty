@@ -4,7 +4,62 @@
 
 //! 公平锁：PTY 线程和主线程共享内核时用（设计草案 §1.2）。
 
+use std::cell::Cell;
+use std::ops::{Deref, DerefMut};
+
 use parking_lot::{Mutex, MutexGuard};
+
+// Kelp: debug 构建里数这个线程拿着几把内核锁（[`held_here`]）。
+thread_local! {
+    static HELD: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Kelp: 这个线程现在拿着几把 [`FairMutex`] 的数据锁（不算 lease）。只在 debug 构建里数，
+/// release 构建总是 0。主线程调宿主（Swift 外壳）之前断言为 0：宿主在回调里可能转 run loop
+/// 或者调回来，拿着锁会卡住 PTY 线程，或者在同一把锁上自己等自己。
+pub fn held_here() -> usize {
+    if cfg!(debug_assertions) {
+        HELD.get()
+    } else {
+        0
+    }
+}
+
+/// Kelp: [`FairMutex`] 的数据锁的守卫，debug 构建里顺带计数（[`held_here`]）。
+pub struct Guard<'a, T> {
+    inner: MutexGuard<'a, T>,
+}
+
+impl<'a, T> Guard<'a, T> {
+    fn new(inner: MutexGuard<'a, T>) -> Self {
+        if cfg!(debug_assertions) {
+            HELD.set(HELD.get() + 1);
+        }
+        Guard { inner }
+    }
+}
+
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {
+        if cfg!(debug_assertions) {
+            HELD.set(HELD.get() - 1);
+        }
+    }
+}
+
+impl<T> Deref for Guard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> DerefMut for Guard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
 
 /// A fair mutex.
 ///
@@ -32,20 +87,62 @@ impl<T> FairMutex<T> {
     }
 
     /// Lock the mutex.
-    pub fn lock(&self) -> MutexGuard<'_, T> {
+    // Kelp: the three locking methods return a counting Guard.
+    pub fn lock(&self) -> Guard<'_, T> {
         // Must bind to a temporary or the lock will be freed before going
         // into data.lock().
         let _next = self.next.lock();
-        self.data.lock()
+        Guard::new(self.data.lock())
     }
 
     /// Unfairly lock the mutex.
-    pub fn lock_unfair(&self) -> MutexGuard<'_, T> {
-        self.data.lock()
+    pub fn lock_unfair(&self) -> Guard<'_, T> {
+        Guard::new(self.data.lock())
     }
 
     /// Unfairly try to lock the mutex.
-    pub fn try_lock_unfair(&self) -> Option<MutexGuard<'_, T>> {
-        self.data.try_lock()
+    pub fn try_lock_unfair(&self) -> Option<Guard<'_, T>> {
+        self.data.try_lock().map(Guard::new)
+    }
+}
+
+// Kelp: tests for the counting guard.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn guards_count_while_they_live() {
+        let a = FairMutex::new(1);
+        let b = FairMutex::new(2);
+        assert_eq!(held_here(), 0);
+        let ga = a.lock();
+        let gb = b.lock_unfair();
+        assert_eq!(held_here(), 2);
+        drop(ga);
+        assert_eq!(held_here(), 1);
+        drop(gb);
+        let gc = a.try_lock_unfair().unwrap();
+        assert_eq!(held_here(), 1);
+        // 拿不到时不算。
+        assert!(a.try_lock_unfair().is_none());
+        assert_eq!(held_here(), 1);
+        drop(gc);
+        // lease 不是数据锁。
+        let _lease = a.lease();
+        assert_eq!(held_here(), 0);
+    }
+
+    /// 别的线程拿着锁不算在这个线程上。
+    #[test]
+    #[cfg(debug_assertions)]
+    fn the_count_is_per_thread() {
+        let m = std::sync::Arc::new(FairMutex::new(()));
+        let g = m.lock();
+        let other = std::thread::spawn(held_here).join().unwrap();
+        assert_eq!(other, 0);
+        assert_eq!(held_here(), 1);
+        drop(g);
     }
 }
