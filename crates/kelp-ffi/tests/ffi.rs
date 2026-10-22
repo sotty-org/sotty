@@ -395,6 +395,7 @@ esac
         ime_text_reaches_the_shell(&env);
         menus_and_text_queries(&env);
         quit_from_the_menu_asks_once(&env);
+        drops_paste_escaped_paths_and_text(&env);
         native_tabs_through_the_c_abi(&env);
 
         assert_not_fell_through();
@@ -1158,6 +1159,95 @@ esac
         let seen = wait_for(app, EFFECT_QUIT);
         assert!(seen.iter().all(|s| s.ok.is_none()), "{seen:?}");
         assert_eq!(unsafe { kelp_app_should_terminate(app) }, TERMINATE_NOW);
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+    }
+
+    /// 拖放（`include/kelp.h` 的 `kelp_window_drop_files`、`drop_text`）：拖进来的路径转义后
+    /// 粘贴，shell 按它建出来的文件就是原来那个路径；拖进来的文字照粘贴处理。分屏时落点按 scale
+    /// 换算后落进右边的 pane；坏的一批整批不粘，返回 false。
+    fn drops_paste_escaped_paths_and_text(env: &Env) {
+        env.set_mode("idle");
+        let (app, win, layer) = started(env, &env.args, 0x5B);
+        // 左右分屏，焦点在右边的新 pane。窗口宽 800 pt、scale 2：落点 (600, 300) 在右边；
+        // 不乘 scale 的话当成 600 px = 300 pt，会落进左边。
+        let menu: serde_json::Value =
+            serde_json::from_str(&take_string(unsafe { kelp_app_menu_spec(app) }).unwrap())
+                .unwrap();
+        let split = id_of(&commands(&menu), "Split Right");
+        env.set_mode("idle");
+        unsafe { kelp_app_command(app, split, false, false) };
+        let ready = env.ready();
+        tick_until(app, "the second pane's shell", || ready.exists());
+        let (x, y) = (600.0, 300.0);
+
+        let dir = env.root.join("drop dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("it's a file");
+        let path = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        let other =
+            std::ffi::CString::new(dir.join("other").as_os_str().as_encoded_bytes()).unwrap();
+        unsafe {
+            // 坏的输入：一个都不粘，返回 false。
+            assert!(!kelp_window_drop_files(win, x, y, std::ptr::null(), 3));
+            assert!(!kelp_window_drop_files(
+                win,
+                x,
+                y,
+                [path.as_ptr()].as_ptr(),
+                0
+            ));
+            assert!(!kelp_window_drop_files(
+                win,
+                f64::NAN,
+                y,
+                [path.as_ptr()].as_ptr(),
+                1
+            ));
+            assert!(!kelp_window_drop_files(
+                win,
+                x,
+                y,
+                [other.as_ptr(), std::ptr::null()].as_ptr(),
+                2
+            ));
+            assert!(!kelp_window_drop_files(
+                win,
+                x,
+                y,
+                [other.as_ptr(), c"relative".as_ptr()].as_ptr(),
+                2
+            ));
+            assert!(!kelp_window_drop_text(win, x, y, std::ptr::null()));
+            assert!(!kelp_window_drop_text(win, x, y, c"\xff".as_ptr()));
+
+            // 打字进的是焦点 pane（右边），路径也要落进右边，touch 才会建出文件。
+            kelp_window_ime_commit(win, c"touch ".as_ptr());
+            assert!(kelp_window_drop_files(
+                win,
+                x,
+                y,
+                [path.as_ptr()].as_ptr(),
+                1
+            ));
+            kelp_window_ime_commit(win, c"\n".as_ptr());
+        }
+        tick_until(app, "the dropped path to be touched", || file.exists());
+        assert!(
+            !dir.join("other").exists(),
+            "the rejected batch was not pasted"
+        );
+
+        let marker = env.root.join("dropped-text");
+        let line = std::ffi::CString::new(format!(": > '{}'", marker.display())).unwrap();
+        unsafe {
+            assert!(kelp_window_drop_text(win, x, y, line.as_ptr()));
+            kelp_window_ime_commit(win, c"\n".as_ptr());
+        }
+        tick_until(app, "the dropped text to run", || marker.exists());
         unsafe {
             kelp_window_free(win);
             kelp_app_free(app);

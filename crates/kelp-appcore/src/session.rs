@@ -2101,12 +2101,20 @@ impl Session {
     /// 免得有风险的粘贴换掉正在问的确认（换掉系统的退出就等于答复不退），或者没风险的
     /// 直接写进 sheet 后面的程序。改名输入框里的 ⌘V 走 text_editing_action，不经过这里。
     fn can_paste(&self) -> bool {
+        self.active_pane_id()
+            .is_some_and(|pane| self.can_paste_into(pane))
+    }
+
+    /// 能不能往 `pane` 里粘贴：窗口上没有开着的确认，pane 还没退出。
+    fn can_paste_into(&self, pane: PaneId) -> bool {
         #[cfg(target_os = "macos")]
         if self.window.as_ref().is_some_and(|w| w.sheets.asking()) {
             debug!("a confirm is open, ignoring paste");
             return false;
         }
-        self.active_pane().is_some_and(|pane| pane.exited.is_none())
+        self.panes
+            .get(pane)
+            .is_some_and(|pane| pane.exited.is_none())
     }
 
     /// 剪贴板里只有图片：在读图线程上读出来（只有 TIFF 时转成 PNG）、存成临时文件，存好了
@@ -2318,6 +2326,55 @@ impl Session {
         }
         debug!("pasting {} dropped files", paths.len());
         self.paste_text(paste::escape_paths(&paths));
+    }
+
+    /// 文件拖到窗口上松开（Swift 外壳的 `kelp_window_drop_files`）：转义后的路径用空格分隔，
+    /// 当场粘贴进落点下面的 pane（[`Session::drop_target`]），不改焦点。返回粘了没有（挂上
+    /// 确认也算）。有一个不是绝对路径就整批不粘：少粘一个参数，后面接 rm、mv 时看不出来。
+    pub fn files_dropped_at(
+        &mut self,
+        win: WindowId,
+        pos: (f64, f64),
+        paths: Vec<PathBuf>,
+    ) -> bool {
+        if !self.is_window(win) || paths.is_empty() {
+            return false;
+        }
+        let relative = paths.iter().filter(|p| !p.is_absolute()).count();
+        if relative > 0 {
+            debug!(
+                "{relative} of {} dropped paths are relative; none pasted",
+                paths.len()
+            );
+            return false;
+        }
+        let Some(pane) = self.drop_target(pos) else {
+            return false;
+        };
+        debug!("pasting {} dropped files", paths.len());
+        self.paste_text_into(pane, paste::escape_paths(&paths));
+        true
+    }
+
+    /// 文字拖到窗口上松开（`kelp_window_drop_text`）：和粘贴一样，开着 bracketed paste 时包起来，
+    /// 有风险时先确认；落点和返回值同 [`Session::files_dropped_at`]。
+    pub fn text_dropped_at(&mut self, win: WindowId, pos: (f64, f64), text: String) -> bool {
+        if !self.is_window(win) || text.is_empty() {
+            return false;
+        }
+        let Some(pane) = self.drop_target(pos) else {
+            return false;
+        };
+        debug!("pasting {} dropped bytes", text.len());
+        self.paste_text_into(pane, text);
+        true
+    }
+
+    /// 拖放粘进哪个 pane：落点（物理像素）下面的；落在分隔线、tab 栏、网格外时是活动 pane。
+    /// 不能粘贴时是 None。
+    fn drop_target(&self, pos: (f64, f64)) -> Option<PaneId> {
+        let pane = self.pane_under(pos).or_else(|| self.active_pane_id())?;
+        self.can_paste_into(pane).then_some(pane)
     }
 
     /// 把文字粘贴进活动 tab。程序没开 bracketed paste、内容又可能被当成命令执行时（见
@@ -9903,6 +9960,71 @@ mod tests {
         assert_eq!(fake.pasted(), ["/tmp/a\\ b.png /tmp/c.png"]);
         h.app.tick(Instant::now());
         assert_eq!(fake.pasted().len(), 1, "pasted once");
+    }
+
+    /// Swift 的拖放（`kelp_window_drop_files`、`drop_text`）：落在哪个 pane 就当场粘进哪个，
+    /// 不改焦点；落在分隔线上时粘进焦点 pane。相对路径、空的、别的窗口的都不算。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn drops_go_to_the_pane_under_the_pointer() {
+        let (mut h, left, right) = split_window();
+        let l = h.app.active_layout().rect_of(left.pane).unwrap();
+        let r = h.app.active_layout().rect_of(right.pane).unwrap();
+        let (x, y) = center(l);
+        let at = (f64::from(x), f64::from(y));
+        assert!(!h.app.files_dropped_at(
+            WIN,
+            at,
+            vec!["/tmp/a b.png".into(), "rel.png".into(), "/tmp/c".into()],
+        ));
+        assert_eq!(
+            left.pasted(),
+            Vec::<String>::new(),
+            "a relative path drops the batch"
+        );
+        assert!(
+            h.app
+                .files_dropped_at(WIN, at, vec!["/tmp/a b.png".into(), "/tmp/c".into()])
+        );
+        assert_eq!(left.pasted(), ["/tmp/a\\ b.png /tmp/c"]);
+        assert_eq!(right.pasted(), Vec::<String>::new());
+        assert_eq!(
+            h.app.panes.focused_id(left.tab),
+            Some(right.pane),
+            "the focus stays"
+        );
+
+        let divider = (f64::from((l.x + l.w + r.x) / 2.0), at.1);
+        assert!(h.app.text_dropped_at(WIN, divider, "echo hi".into()));
+        assert_eq!(right.pasted(), ["echo hi"]);
+
+        assert!(
+            !h.app
+                .files_dropped_at(WindowId(99), at, vec!["/tmp/x".into()])
+        );
+        assert!(!h.app.files_dropped_at(WIN, at, vec!["x".into()]));
+        assert!(!h.app.files_dropped_at(WIN, at, Vec::new()));
+        assert!(!h.app.text_dropped_at(WIN, at, String::new()));
+        assert_eq!(left.pasted().len(), 1);
+    }
+
+    /// 拖进来的文字和粘贴一样：有风险时先确认；确认开着时再拖什么都不粘。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn dropped_text_is_guarded_like_a_paste() {
+        let (mut h, left, _right) = split_window();
+        let (x, y) = center(h.app.active_layout().rect_of(left.pane).unwrap());
+        let at = (f64::from(x), f64::from(y));
+        drain(&mut h.app, |_| {});
+        assert!(
+            h.app.text_dropped_at(WIN, at, "rm -rf ~/x\n".into()),
+            "asking counts"
+        );
+        assert!(h.app.window.as_ref().unwrap().sheets.asking(), "asks first");
+        assert_eq!(left.pasted(), Vec::<String>::new());
+        assert!(!h.app.files_dropped_at(WIN, at, vec!["/tmp/a".into()]));
+        assert!(!h.app.text_dropped_at(WIN, at, "ls".into()));
+        assert_eq!(left.pasted(), Vec::<String>::new());
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 pub mod abi;
 mod app;
+mod drop;
 mod host;
 mod ime;
 pub mod keys;
@@ -875,6 +876,65 @@ pub unsafe extern "C" fn kelp_window_sidebar_changed(
 
 /// # Safety
 ///
+/// 同 [`kelp_window_free`]；`paths` 是 NULL 或者 `count` 个 NULL 或以 \0 结尾的字符串（调用期间
+/// 有效）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_drop_files(
+    win: *mut Window,
+    x: f64,
+    y: f64,
+    paths: *const *const c_char,
+    count: usize,
+) -> bool {
+    entry("kelp_window_drop_files", false, || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_drop_files") }) else {
+            return false;
+        };
+        if !finite(&[x, y]) {
+            return false;
+        }
+        // SAFETY: 调用方保证。
+        let Some(paths) = (unsafe { drop::paths(paths, count) }) else {
+            return false;
+        };
+        a.call_window(id, false, |s, w| {
+            s.files_dropped_at(id, (x * w.scale, y * w.scale), paths)
+        })
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]；`text` 是 NULL 或者以 \0 结尾的字符串（调用期间有效）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_drop_text(
+    win: *mut Window,
+    x: f64,
+    y: f64,
+    text: *const c_char,
+) -> bool {
+    entry("kelp_window_drop_text", false, || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_drop_text") }) else {
+            return false;
+        };
+        if !finite(&[x, y]) {
+            return false;
+        }
+        // 不是 UTF-8 时 c_text 记 warn（不带原文）给 None。
+        // SAFETY: 调用方保证。
+        let Some(text) = (unsafe { c_text(text, "kelp_window_drop_text") }) else {
+            return false;
+        };
+        a.call_window(id, false, |s, w| {
+            s.text_dropped_at(id, (x * w.scale, y * w.scale), text.to_owned())
+        })
+    })
+}
+
+/// # Safety
+///
 /// 同 [`kelp_window_free`]。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kelp_window_mouse_exit(win: *mut Window) {
@@ -1131,6 +1191,8 @@ mod tests {
             kelp_window_mouse_button: fn(*mut Window, u8, u8, u32, f64, f64, u8) -> ();
             kelp_window_mouse_move: fn(*mut Window, f64, f64, u32) -> ();
             kelp_window_mouse_exit: fn(*mut Window) -> ();
+            kelp_window_drop_files: fn(*mut Window, f64, f64, *const *const c_char, usize) -> bool;
+            kelp_window_drop_text: fn(*mut Window, f64, f64, *const c_char) -> bool;
             kelp_tab_select: fn(*mut Window, u64) -> ();
             kelp_tab_close: fn(*mut Window, u64) -> ();
             kelp_tab_new: fn(*mut Window) -> ();

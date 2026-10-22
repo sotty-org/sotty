@@ -342,6 +342,7 @@ pub(crate) mod tests {
         usize => "size_t",
         *const u8 => "const uint8_t *",
         *const c_char => "const char *",
+        *const *const c_char => "const char *const *",
         *mut c_void => "void *",
         *mut f64 => "double *",
         KelpString => "kelp_string_s",

@@ -662,6 +662,33 @@ void kelp_window_mouse_move(kelp_window_t win, double x, double y, uint32_t mods
 void kelp_window_mouse_exit(kelp_window_t win);
 
 /*
+ * 拖放：东西拖到 view 上松开（performDragOperation:）。x、y 是松开的位置，和鼠标函数一样。
+ * Rust 粘进落点下面的 pane（落在分隔线、tab 栏、网格外时是焦点 pane，落在别的 tab 的标签上
+ * 也是当前 tab 的），不改焦点；和 ⌘V 一样，窗口上开着确认、或者那个 pane 已经退出时不粘。
+ * 返回粘了没有（有风险、挂上了确认也算 true），performDragOperation 照它返回。
+ * - Swift 注册 .fileURL 和 .string。draggingEntered/Updated 只在 pasteboard 里有其中一种时
+ *   返回 .copy，否则返回 []（指针不显示可以放）。
+ * - 有文件 URL 就只交文件（Finder 拖文件时也带文字），用 readObjects(forClasses: [NSURL.self],
+ *   options: [.urlReadingFileURLsOnly: true]) 取，一次交完：kelp_window_drop_files。
+ * - 没有文件 URL、有文字时交第一项文字（别的 app 里选中的文字、浏览器拖出来的链接）：
+ *   kelp_window_drop_text。
+ * - 第一版不收：只有图片数据的（从浏览器拖一张图）和 file promise（Mail 附件、照片、截图
+ *   缩略图）。performDragOperation 返回 false。
+ * - 就地改名的输入框开着时，拖到它上面的由 NSTextField 自己接，不经过这里。
+ */
+/* paths 是 count 个以 \0 结尾的文件系统路径（URL.withUnsafeFileSystemRepresentation），数组和
+ * 字符串只在调用期间有效，Rust 当场拷走。粘贴的是转义后的路径，用空格分隔，和 Finder 复制
+ * 文件后粘贴一样：空格和 shell 的特殊字符前加反斜杠；有控制字符、双向控制符或者不是 UTF-8 的
+ * 写成 $'…'（只保证 POSIX 类 shell：bash、zsh、ksh）。整批收或者整批不收：超过 1024 个，或者
+ * 有一个是 NULL、空串、长度达到 PATH_MAX、不是绝对路径时一个都不粘，返回 false，只记一条
+ * debug（只记个数）。少粘一个参数，后面接 rm、mv 时看不出来。 */
+bool kelp_window_drop_files(kelp_window_t win, double x, double y, const char *const *paths,
+                            size_t count);
+/* text 是 UTF-8（不是的话不粘，记 warn），只在调用期间有效。和粘贴一样处理：开着 bracketed
+ * paste 时包起来；没开、内容又有风险（多行等）时先挂确认 sheet。 */
+bool kelp_window_drop_text(kelp_window_t win, double x, double y, const char *text);
+
+/*
  * 原生 tab 栏和侧栏（KELP_CHROME_NATIVE，macos-shell.md §3.6 第 4a 阶段）。都在主线程上调，
  * 不能在同步回调里调（效果回调里可以）。id 是 TABS_CHANGED 里的编号；id 已经不在列表里（快照
  * 之后 tab 关了）时什么也不做，记 debug。调用里改了的 tab 列表在这次调用返回前就发出新的
