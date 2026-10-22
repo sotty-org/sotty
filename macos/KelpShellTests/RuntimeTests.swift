@@ -215,19 +215,44 @@ final class RuntimeTests: XCTestCase {
 
     /// 路径数组和文字交给真库，Rust 当场拷走。没开 tab（没有 pane），Rust 什么都不粘、返回 false；
     /// 这里看的是 C 数组和字符串的生命周期对不对（debug 构建的 Rust 读坏指针会崩），以及超过上限、
-    /// 太长、不是 UTF-8 的路径照样交得过去。
+    /// 太长的路径照样交得过去。
     func testDropsReachTheLibrary() throws {
         let (runtime, controller) = try open()
         defer { runtime.shutdown() }
         let at = CGPoint(x: 10, y: 10)
-        let latin1: [CChar] = [0x2F, 0x74, 0x6D, 0x70, 0x2F, -0x19, 0]  // "/tmp/" 加 0xE7
-        let odd = URL(fileURLWithFileSystemRepresentation: latin1, isDirectory: false, relativeTo: nil)
-        XCTAssertFalse(controller.dropFiles([URL(fileURLWithPath: "/tmp/a b"), odd], at: at))
+        XCTAssertFalse(controller.dropFiles([URL(fileURLWithPath: "/tmp/a b"), URL(fileURLWithPath: "/tmp/a\nb")], at: at))
         XCTAssertFalse(controller.dropFiles((0..<1100).map { URL(fileURLWithPath: "/tmp/\($0)") }, at: at))
         XCTAssertFalse(controller.dropFiles([URL(fileURLWithPath: "/" + String(repeating: "x", count: 1100))], at: at))
         XCTAssertFalse(controller.dropFiles([], at: .zero))
         XCTAssertFalse(controller.dropText("echo dropped\n", at: at))
         runtime.tick()
         XCTAssertEqual(runtime.windows.count, 1)
+    }
+
+    /// 交给 Rust 的路径数组：个数、顺序、每个路径的字节（空格、换行、中文原样交，超过上限的也照交，
+    /// 由 Rust 拒收）。换掉 C 函数读回数组，Rust 那边由 kelp-ffi 的测试开 tab 验证。
+    func testDropsHandTheLibraryEveryPath() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        let original = TerminalWindowController.dropFilesC
+        defer { TerminalWindowController.dropFilesC = original }
+        var calls: [(win: kelp_window_t, at: CGPoint, paths: [[UInt8]])] = []
+        TerminalWindowController.dropFilesC = { win, x, y, paths, count in
+            let bytes = (0..<count).map { i -> [UInt8] in
+                guard let p = paths?[i] else { return [] }
+                return UnsafeRawBufferPointer(start: p, count: strlen(p)).map { $0 }
+            }
+            calls.append((win, CGPoint(x: x, y: y), bytes))
+            return true
+        }
+        let paths = ["/tmp/a b", "/tmp/a\nb", "/tmp/测试"]
+        XCTAssertTrue(controller.dropFiles(paths.map { URL(fileURLWithPath: $0) }, at: CGPoint(x: 10, y: 20)))
+        XCTAssertTrue(controller.dropFiles((0..<1100).map { URL(fileURLWithPath: "/tmp/\($0)") }, at: .zero))
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.first?.win, controller.handle)
+        XCTAssertEqual(calls.first?.at, CGPoint(x: 10, y: 20))
+        XCTAssertEqual(calls.first?.paths, paths.map { Array($0.utf8) })
+        XCTAssertEqual(calls.last?.paths.count, 1100)
+        XCTAssertEqual(calls.last?.paths.last, Array("/tmp/1099".utf8))
     }
 }
