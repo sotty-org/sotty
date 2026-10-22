@@ -482,13 +482,50 @@ esac
             None
         );
 
+        // OPEN_TEXT_EDITOR 的效果回调里调回 kelp_config_*：派发时设置的状态已经放开了。只调一次，
+        // 不然回调里的 open_settings_file 又派发 OPEN_TEXT_EDITOR，一直递归下去。
         take_seen();
+        let nested = std::rc::Rc::new(RefCell::new(None));
+        let out = nested.clone();
+        let mut once = true;
+        set_hook(move |seen| {
+            if seen.tag == EFFECT_OPEN_TEXT_EDITOR && std::mem::take(&mut once) {
+                let refreshed = config_event(app, br#"{"action":"refresh"}"#);
+                let reopened = config_json(unsafe { kelp_config_open(app) });
+                *out.borrow_mut() = Some((refreshed, reopened));
+            }
+        });
         assert_eq!(
             config_event(app, br#"{"action":"open_settings_file"}"#),
             None
         );
+        clear_hook();
         let tags: Vec<u32> = take_seen().iter().map(|s| s.tag).collect();
         assert_eq!(tags, [EFFECT_OPEN_TEXT_EDITOR]);
+        let (refreshed, reopened) = nested.take().expect("the hook ran");
+        assert!(refreshed.is_some(), "refresh from the effect callback");
+        assert!(
+            reopened.is_some(),
+            "kelp_config_open from the effect callback"
+        );
+
+        // 开着时再 kelp_config_open 换成新的一次：备份过的标记清零，下一次写又备份。
+        let backup = config.join(kelp_appcore::settings::BACKUP_NAME);
+        assert!(!backup.exists(), "the first write had no file to back up");
+        config_event(app, br#"{"action":"set","key":"font.size","value":16}"#).unwrap();
+        config_event(app, br#"{"action":"set","key":"font.size","value":17}"#).unwrap();
+        let backed = std::fs::read_to_string(&backup).unwrap();
+        assert!(
+            backed.contains("size = 15"),
+            "only the first write backs up: {backed}"
+        );
+        config_json(unsafe { kelp_config_open(app) }).unwrap();
+        config_event(app, br#"{"action":"set","key":"font.size","value":18}"#).unwrap();
+        let backed = std::fs::read_to_string(&backup).unwrap();
+        assert!(
+            backed.contains("size = 17"),
+            "open again backs up again: {backed}"
+        );
 
         unsafe { kelp_config_close(app) };
         assert_eq!(config_event(app, set), None, "an event after close");

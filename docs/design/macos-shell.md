@@ -1377,6 +1377,13 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 编辑时用鼠标点 Edit > Paste：粘进输入框，不粘进终端。打几个字以后用鼠标点 Edit > Undo：撤销的是输入框里的输入。
   - 用拼音在输入框里打中文：候选窗贴在输入框旁边，选词以后文字进输入框，不进终端。
   - 编辑时让这个 tab 自己结束（另开终端 `pkill -f "sleep 600"`）：输入框消失，app 照常可用。
+- 设置窗口（第 5 阶段）：
+  - ⌘,：Settings 窗口打开，在最前面，是 key window。
+  - 改 Font 一节的 Size：终端里的字跟着变。
+  - 窗口开着时在编辑器里改 config.toml 并保存，再点回设置窗口：显示的是文件里的新值。
+  - ⌘W 关掉设置窗口，再按 ⌘,：重新打开，显示的是文件里当前的值。
+  - Open Settings File：用文本编辑器打开 config.toml。
+  - Import 页的 Choose File：选文件的面板以 sheet 的形式挂在设置窗口上，不是单独的窗口。
 
 ## 6. 风险和要先做的小验证
 
