@@ -375,16 +375,21 @@ enum MenuKeys {
         return action
     }
 
-    /// 正在编辑文字的输入框（first responder 是 NSText）。窗口取按键所在的窗口，没有就取 NSApp
-    /// 正在派发的事件的窗口，再没有（用鼠标打开菜单时）就取 key window。按事件取，测试里不显示的
-    /// 窗口也能走到。
+    /// 正在编辑文字的输入框（first responder 是 NSText）。窗口取按键所在的窗口：传进来的事件，或者
+    /// NSApp 正在派发的 keyDown。不是按键时取 key window：用鼠标点菜单时，当前事件是菜单跟踪的鼠标
+    /// 事件，它的窗口不是正在编辑的那个，按它找的话 Edit > Paste 会粘进终端（afb 复查）。按事件
+    /// 取，测试里不显示的窗口也能走到。
     static func editingResponder(for event: NSEvent? = nil) -> NSResponder? {
+        let key = NSApp.currentEvent.flatMap { $0.type == .keyDown ? $0 : nil }
         guard
-            let window = event?.window ?? NSApp.currentEvent?.window ?? NSApp.keyWindow,
+            let window = event?.window ?? key?.window ?? keyWindow(),
             let responder = window.firstResponder, responder is NSText
         else { return nil }
         return responder
     }
+
+    /// key window。测试里窗口不能成为 key window，换成正在编辑的窗口。
+    static var keyWindow: @MainActor () -> NSWindow? = { NSApp.keyWindow }
 
     /// 正在派发的事件是不是按键的自动重复。用鼠标点菜单时当前事件不是按键，isARepeat 只能对按键
     /// 调（否则抛异常），所以先看类型。

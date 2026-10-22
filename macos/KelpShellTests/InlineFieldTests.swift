@@ -314,6 +314,35 @@ final class InlineFieldTests: XCTestCase {
         XCTAssertEqual(commands.fired, [1, 2, 1])
     }
 
+    /// 用鼠标点 Edit 菜单：当前事件是菜单跟踪的鼠标事件，它的窗口不是正在编辑的那个。要按 key
+    /// window 找输入框，否则 Paste 会交给 Rust、粘进终端（afb 复查）。测试里窗口不能成为 key
+    /// window，key window 换成正在编辑的窗口。不执行 paste:，只看分给谁。
+    func testMenuClicksFindTheFieldInTheKeyWindow() throws {
+        let commands = Commands()
+        let menu = try menu(
+            #"""
+            [{"kind": "command", "id": 7, "title": "Paste", "shortcut": {"key": "v", "shift": false, "option": false, "control": false}}]
+            """#, commands: commands)
+        _ = try start("zsh")
+        let other = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 100), styleMask: [.titled],
+            backing: .buffered, defer: false)
+        other.isReleasedWhenClosed = false
+        defer { other.close() }
+        let keyWindow = MenuKeys.keyWindow
+        MenuKeys.keyWindow = { [unowned self] in window }
+        defer { MenuKeys.keyWindow = keyWindow }
+        let click = NSEvent.mouseEvent(
+            with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: other.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+            pressure: 0)!
+        XCTAssertEqual(try MenuBarTests.dequeued(click).window, other)
+        let paste = try XCTUnwrap(
+            menu.items.compactMap(\.submenu).first { $0.title == "Edit" }?.item(withTag: 7))
+        XCTAssertEqual(MenuKeys.textEditingAction(for: paste), #selector(NSText.paste(_:)))
+        XCTAssertTrue(MenuKeys.editingResponder() === field?.currentEditor())
+    }
+
     /// 编辑时只带 ⌘ 的 A 发 selectAll: 给输入框，不交给 Rust。⌘C 这些同样改路，只核对选的方法
     /// （真的执行会写系统剪贴板）。
     func testStandardEditKeysGoToTheField() throws {

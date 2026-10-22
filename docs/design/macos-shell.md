@@ -373,6 +373,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - `role` 为 window 的菜单：前面加 Minimize（⌘M）、Zoom、分隔线，后面加分隔线、Bring All to Front，设成 `NSApp.windowsMenu`。
     - 主菜单是 NSMenu 的子类，重写 `performKeyEquivalent:`，交给 super 之前先暂时清掉这几类项的 key equivalent，super 返回后装回：和按键只差 Shift 的项（AppKit 不比 Shift，⌘⇧↩ 会连 ⌘↩ 一起拿走）；没在编辑文字时的 Undo、Redo（否则变灰的 Undo 会吃掉终端的 ⌘Z）；正在编辑文字时只带 ⌘ 的方向键项（⌘↑ 等留给输入框）。
     - 正在编辑文字（first responder 是 NSText）时，只带 ⌘ 的 C、V、X、A 项改发 `copy:`、`paste:`、`cut:`、`selectAll:` 给响应链，不调 `kelp_app_command`，validate 也直接返回 true。
+    - Swift 侧判断"正在编辑文字"时（`MenuKeys.editingResponder`），只有当前事件是 keyDown 才看它的窗口，其他情况看 key window。用鼠标点菜单时，当前事件是菜单跟踪的鼠标事件，它的窗口不是正在编辑的那个；按它找的话，Edit > Paste 会粘进终端（afb 复查）。
     - Undo、Redo 从输入框沿响应链找 `undo:`、`redo:`（输入框自己不实现，直接发会抛 unrecognized selector），能不能用看它的 undoManager。
 - 【已做】afb 复查第四组的建议（ABI 不变；kelp-f6 定，2026-10-22）：
   - ⌘Q 走 `kelp_app_command` 的端到端测试（ffi.rs 的 `quit_from_the_menu_asks_once`）：自动重复不执行，按下时先问，确认以后发 `QUIT`、不发 `REPLY_TERMINATE`，之后 `kelp_app_should_terminate` 返回 NOW。
@@ -397,11 +398,11 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - 覆盖面：
       - `MenuBarTests`：快捷键匹配，用例照 `tests/macos_menu.rs`。
       - `ContextMenuTests`：项、能不能用、选中的回报、位置换算。
-      - `InlineFieldTests`：输入框本身；另有一个用例经窗口控制器按效果开始和结束编辑，覆盖 id 对不上、上一个还在、keep 为 false、Return、Esc、关窗。
+      - `InlineFieldTests`：输入框本身；另有一个用例经窗口控制器按效果开始和结束编辑，覆盖 id 对不上、上一个还在、keep 为 false、Return、Esc、关窗。还有一个用例让鼠标事件成为当前事件，它的窗口里没有输入框，key window 换成正在编辑的窗口：Paste 分给输入框，不交给 Rust。
       - `RuntimeTests` 用真库测：spec 解得开、建得出菜单；validate 拷得出 "Enter Full Screen"；不认识的 id 不能用；Quit 走 `kelp_app_command`，自动重复不执行，下一次 tick 以后调 terminate。
       - `TerminalViewTests` 测 Services，用私有 pasteboard。
     - 变异 bar58 共 12 处，各自都有测试失败：`isElsewhere` 取反、没有 key window 时算 elsewhere、repeat 不传、标题不拷、上一个输入框不回报、END 不看 id、keep 为 false 也提交、关窗时不移走输入框、结束后不清槽、Services 不看 returnType、不看选区、`writeSelection` 不看 types。
-  - 【实测】进程内探针（不显示的窗口，不是 key window）：⌘.、⌃↩、⌃/、⌘Esc、⌘K、⌃Tab 交给 `window.performKeyEquivalent` 都返回 false，`window.sendEvent` 以后 TerminalView 都收到了 keyDown，没有变成 `cancelOperation:` 吞掉。【限制】`NSApp.sendEvent` 在真的 key window 上会不会另做处理，进程内测不到，放进 §5.2。
+  - 【实测】进程内探针（不显示的窗口，不是 key window）：⌘.、⌃↩、⌃/、⌘Esc、⌘K、⌃Tab 交给 `window.performKeyEquivalent` 都返回 false，`window.sendEvent` 以后 TerminalView 都收到了 keyDown，没有变成 `cancelOperation:` 吞掉。其中 ⌘K 能到 TerminalView，只是因为探针绕过了主菜单：真实 app 里它是菜单上的 Clear to Start（`commands.rs:365-371`），由菜单接住，不交给终端（afb 复查）。【限制】`NSApp.sendEvent` 在真的 key window 上会不会另做处理，进程内测不到，放进 §5.2。
   - 【限制】没有自动测试覆盖的：
     - 弹出右键菜单：`popUp` 会真的显示菜单。
     - sheet 是 key window 时的 `key_window_elsewhere`，以及 `CLOSE_KEY_WINDOW`：都要 key window。
@@ -1181,6 +1182,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - 双击 tab 标题：出现输入框，文字全选，位置和 tab 标题对齐。
   - 结束方式：Return 提交，Tab 提交，Esc 取消，点终端区域提交，用快捷键切 tab 也提交。
   - 编辑时 ⌘A、⌘C、⌘V、⌘Z 作用在输入框里，⌘← 和 ⌘→ 在输入框里移动光标，不执行 Kelp 的命令。
+  - 编辑时用鼠标点 Edit > Paste：粘进输入框，不粘进终端。打几个字以后用鼠标点 Edit > Undo：撤销的是输入框里的输入。
   - 用拼音在输入框里打中文：候选窗贴在输入框旁边，选词以后文字进输入框，不进终端。
   - 编辑时让这个 tab 自己结束（另开终端 `pkill -f "sleep 600"`）：输入框消失，app 照常可用。
 
