@@ -19,10 +19,15 @@ pub(crate) struct Selection {
     /// `SelectOp::Arm` 记下、还没被 `Update` 生效的起点（`head` 和 `anchor` 相同）。照样跟着内容走，
     /// 但不画也不复制。
     pub(super) armed: bool,
+    /// 选词时扩展好的两端 (start, end)：`Start` / `Update` 时算一次，之后和 anchor、head 一样跟着内容走，
+    /// 和 libghostty 一样在选的时候定下词的两端。每一帧的快照不用再扩展一遍（很长的折行上要扫上千行）。
+    /// 不是选词、或者还没生效时是 None。
+    pub(super) word: Option<(Point, Point)>,
 }
 
-/// 选词时当作分隔符的字符（另外空白也是）。
-const WORD_SEPARATORS: &str = " \t\"'`()[]{}<>|,;│";
+/// 选词时往前、往后各最多扫这么多格（至少一整屏），限住很长的折行（压缩过的 JSON 之类）上双击、拖动
+/// 的开销：扫一格约几 ns，见 `examples/word_select_bench.rs`。
+pub(super) const WORD_MAX_CELLS: usize = 64 * 1024;
 
 /// 第 `i` 行（整个屏幕里的行号）的提示符标记，没有这一行时返回 None。提示符行和续行互斥（写标记时
 /// 先清掉另一个）。
@@ -76,10 +81,28 @@ enum Class {
     Word,
 }
 
+/// 选词时 `x` 那一格算哪个字：宽字符的右半格算左半格的字；行尾的 SpacerHead 算下一行（`next`）开头
+/// 那个宽字符，和 libghostty 的 `selectWordCodepoint` 一样。
+fn word_char(page: &Page, row: &Row, x: usize, next: Option<(&Page, &Row)>) -> Option<char> {
+    let cells = page.cells(row);
+    match cells[x].wide() {
+        Wide::SpacerTail if x > 0 => cells[x - 1].codepoint(),
+        Wide::SpacerHead => next
+            .map(|(p, r)| p.cells(r)[0])
+            .filter(|c| c.wide() == Wide::Wide)
+            .and_then(|c| c.codepoint()),
+        _ => cells[x].codepoint(),
+    }
+}
+
 fn class(c: Option<char>) -> Class {
     match c {
         None | Some(' ') => Class::Blank,
-        Some(c) if WORD_SEPARATORS.contains(c) => Class::Separator(c),
+        // 选词时当作分隔符的字符（另外空白也是）。
+        Some(
+            c @ ('\t' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '|'
+            | ',' | ';' | '│'),
+        ) => Class::Separator(c),
         Some(_) => Class::Word,
     }
 }
@@ -136,12 +159,14 @@ impl State {
         match op {
             SelectOp::Start { point, kind } | SelectOp::Arm { point, kind } => {
                 let p = self.point(point);
+                let armed = matches!(op, SelectOp::Arm { .. });
                 self.selection = Some(Selection {
                     anchor: p,
                     head: p,
                     kind,
                     alt: self.alt_active,
-                    armed: matches!(op, SelectOp::Arm { .. }),
+                    armed,
+                    word: (kind == SelectionKind::Word && !armed).then(|| self.word_ends(p, p)),
                 });
             }
             SelectOp::Update { point } => {
@@ -163,6 +188,13 @@ impl State {
                 }
                 sel.head = p;
                 sel.armed = false;
+                if sel.kind == SelectionKind::Word {
+                    let (anchor, head) = (sel.anchor, sel.head);
+                    let word = self.word_ends(anchor, head);
+                    if let Some(sel) = &mut self.selection {
+                        sel.word = Some(word);
+                    }
+                }
             }
             SelectOp::Clear => self.selection = None,
         }
@@ -180,6 +212,14 @@ impl State {
             None => (0, 0),
         };
         Some((at(sel.anchor), at(sel.head)))
+    }
+
+    /// `selection_bounds` 的两端换成整个屏幕里的行号（差分测试用）。
+    pub(super) fn selection_bounds_screen(&self) -> Option<((usize, u16), (usize, u16))> {
+        let (start, end, _) = self.selection_bounds()?;
+        let first = self.screen().pages.first_stable();
+        let at = |p: Point| ((p.0 - first) as usize, p.1);
+        Some((at(start), at(end)))
     }
 
     /// 选区的两端（已排序、已按选词 / 选行扩展），选区作废或还没生效时返回 None。
@@ -223,8 +263,10 @@ impl State {
                 end.1 = self.cols - 1;
             }
             SelectionKind::Word => {
-                start.1 = self.word_edge(start, -1);
-                end.1 = self.word_edge(end, 1);
+                (start, end) = match sel.word {
+                    Some((s, e)) => (clamp(s), clamp(e)),
+                    None => self.word_ends(start, end),
+                };
             }
         }
         // 端点落在宽字符的右半格上时，把整个字符包进来：起点挪到左半格，终点挪到右半格。
@@ -254,46 +296,96 @@ impl State {
         if sel.alt != self.alt_active {
             return;
         }
-        let inside = |p: Point| (top..=bottom).contains(&p.0);
-        let (lo, hi) = (sel.anchor.0.min(sel.head.0), sel.anchor.0.max(sel.head.0));
-        match (inside(sel.anchor), inside(sel.head)) {
-            (true, true) => {
-                let shift = |p: &mut Point| {
-                    let row = p.0 as i64 - n as i64;
-                    let ok = (top as i64..=bottom as i64).contains(&row);
-                    p.0 = row.max(0) as u64;
-                    ok
-                };
-                if !(shift(&mut sel.anchor) & shift(&mut sel.head)) {
-                    self.selection = None;
-                }
+        let inside = |p: &Point| (top..=bottom).contains(&p.0);
+        let mut word = sel.word.map(|(s, e)| [s, e]);
+        let mut points: Vec<&mut Point> = [&mut sel.anchor, &mut sel.head]
+            .into_iter()
+            .chain(word.iter_mut().flatten())
+            .collect();
+        let lo = points.iter().map(|p| p.0).min().unwrap_or(0);
+        let hi = points.iter().map(|p| p.0).max().unwrap_or(0);
+        if points.iter().all(|p| inside(p)) {
+            let mut ok = true;
+            for p in &mut points {
+                let row = p.0 as i64 - n as i64;
+                ok &= (top as i64..=bottom as i64).contains(&row);
+                p.0 = row.max(0) as u64;
             }
-            (false, false) if hi < top || lo > bottom => {}
-            _ => self.selection = None,
+            sel.word = word.map(|[s, e]| (s, e));
+            if !ok {
+                self.selection = None;
+            }
+        } else if points.iter().any(|p| inside(p)) || (hi >= top && lo <= bottom) {
+            self.selection = None;
         }
     }
 
-    /// 从 `p` 往左（-1）或往右（1）扩到同一类字符的边上（只在本行内）。
-    fn word_edge(&self, p: Point, dir: i32) -> u16 {
-        let Some((page, row)) = self.row_at(p.0) else {
-            return p.1;
+    /// 选词：`a`、`b` 两点所在的词连起来的两端 (start, end)。端点所在的行被修剪掉时先夹到最早一行的行首。
+    fn word_ends(&self, a: Point, b: Point) -> (Point, Point) {
+        let first = self.screen().pages.first_stable();
+        let clamp = |p: Point| if p.0 < first { (first, 0) } else { p };
+        let (a, b) = (clamp(a), clamp(b));
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        (self.word_edge(start, -1), self.word_edge(end, 1))
+    }
+
+    /// 从 `p` 往前（-1）或往后（1）扩到同一类字符的边上。一行软换行到下一行时接着扩，和 libghostty 的
+    /// `selectWord` 一样；最多跨 `WORD_MAX_CELLS` 格那么多行。
+    fn word_edge(&self, p: Point, dir: i32) -> Point {
+        let pages = &self.screen().pages;
+        let Some(i) = p.0.checked_sub(pages.first_stable()) else {
+            return p;
         };
-        let cells = page.cells(row);
-        let char_at = |x: usize| {
-            let mut x = x;
-            if cells[x].wide() == Wide::SpacerTail && x > 0 {
-                x -= 1;
-            }
-            cells[x].codepoint()
+        let i = i as usize;
+        let Some((page, row)) = pages.row(i) else {
+            return p;
         };
-        let target = class(char_at(p.1 as usize));
-        let mut x = p.1 as i32;
-        loop {
-            let next = x + dir;
-            if next < 0 || next >= cells.len() as i32 || class(char_at(next as usize)) != target {
-                return x as u16;
+        let target = class(word_char(page, row, p.1 as usize, pages.row(i + 1)));
+        let (mut stable, mut x, mut prev) = (p.0, p.1 as usize, p);
+        let max_rows = (self.rows as usize).max(WORD_MAX_CELLS / self.cols as usize);
+        if dir > 0 {
+            let mut rows = pages.rows_from(i + 1).take(max_rows).peekable();
+            let (mut page, mut row) = (page, row);
+            loop {
+                x += 1;
+                if x >= page.cells(row).len() {
+                    if !row.flags.contains(RowFlags::WRAPPED) {
+                        return prev;
+                    }
+                    let Some(next) = rows.next() else {
+                        return prev;
+                    };
+                    (page, row) = next;
+                    (stable, x) = (stable + 1, 0);
+                }
+                if class(word_char(page, row, x, rows.peek().copied())) != target {
+                    return prev;
+                }
+                prev = (stable, x as u16);
             }
-            x = next;
+        } else {
+            let mut rows = pages.rows_back_from(i).skip(1).take(max_rows);
+            // 当前行的下一行：行尾的 SpacerHead 要看它。
+            let (mut page, mut row, mut below) = (page, row, None);
+            loop {
+                if x == 0 {
+                    let Some(above) = rows.next() else {
+                        return prev;
+                    };
+                    if !above.1.flags.contains(RowFlags::WRAPPED) {
+                        return prev;
+                    }
+                    below = Some((page, row));
+                    (page, row) = above;
+                    (stable, x) = (stable - 1, page.cells(row).len() - 1);
+                } else {
+                    x -= 1;
+                }
+                if class(word_char(page, row, x, below)) != target {
+                    return prev;
+                }
+                prev = (stable, x as u16);
+            }
         }
     }
 

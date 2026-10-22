@@ -535,6 +535,13 @@ impl Terminal {
         self.st.selection_ends()
     }
 
+    /// 选区排好序、按选词 / 选行扩展以后的两端 (start, end)，行号是整个屏幕里的行号；选区作废或还没
+    /// 生效时返回 None。差分测试用。
+    #[doc(hidden)]
+    pub fn selection_bounds(&self) -> Option<((usize, u16), (usize, u16))> {
+        self.st.selection_bounds_screen()
+    }
+
     /// scrollback 行数（当前屏幕）。
     pub fn history(&self) -> usize {
         if self.st.alt_active {
@@ -671,7 +678,12 @@ impl TerminalCore for Terminal {
             if let Some(s) = sel {
                 let first = screen.pages.first_stable();
                 let clamp = |p: (u64, u16)| if p.0 < first { (first, 0) } else { p };
-                for (row, col) in [clamp(s.anchor), clamp(s.head)] {
+                let word = s.word.map(|(a, b)| [a, b]);
+                for (row, col) in [s.anchor, s.head]
+                    .into_iter()
+                    .chain(word.into_iter().flatten())
+                {
+                    let (row, col) = clamp((row, col));
                     tracked.push(Tracked { row, col });
                 }
             }
@@ -699,6 +711,9 @@ impl TerminalCore for Terminal {
                 let end = |t: Tracked| (t.row, t.col.min(cols - 1));
                 sel.anchor = end(tracked[sel_at]);
                 sel.head = end(tracked[sel_at + 1]);
+                if sel.word.is_some() {
+                    sel.word = Some((end(tracked[sel_at + 2]), end(tracked[sel_at + 3])));
+                }
                 // Block 选区在列数变了时清掉：reflow 之后矩形框住的是另一块内容
                 // （差异清单 block-selection-cleared-on-cols）。
                 if s.kind == SelectionKind::Block && cols != st.cols {
