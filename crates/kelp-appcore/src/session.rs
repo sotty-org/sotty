@@ -2878,7 +2878,8 @@ impl Session {
 
     /// 原生 tab 栏（Native）：布局或 tab 列表和上次发出的不同就发出去。kelp-ffi 每次派发效果前调，
     /// 所以每次调用最多发一次，Swift 调完 `kelp_tab_select` 当场就收到新的活动 tab。比的时候只比
-    /// 编号和版本（[`Session::tab_key`]），不克隆标题、不分配。Drawn 时什么也不做。
+    /// 编号和版本（[`Session::tab_key`]），不克隆标题；`tab_shown` 每个 tab 收集一次 pane 的状态。
+    /// Drawn 时什么也不做。
     pub fn sync_native_chrome(&mut self) {
         let Some(w) = self
             .window

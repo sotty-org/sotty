@@ -688,9 +688,9 @@ Swift 调进 Rust 的其他入口：
 - `tooltip`：状态图标上的 tooltip，status 为 null 时也是 null。可能两行（第二行 "Permissions bypassed"）。文案在 Rust 里，Swift 不拼。VoiceOver：label 用 title，value 用 tooltip。
 - `exited`：所有 pane 的子进程都退出了，标题用淡色。
 - 快照的规则：标题取焦点 pane 的，状态汇总所有 pane（现在的 `tab_bar_model`）。
-- 什么时候算：kelp-ffi 每次派发效果前调 `Session::sync_tabs(win)`，和上次发出去的逐项比（比的时候不分配），不同才发。所以每个 `kelp_*` 调用最多发一次。
+- 什么时候算：kelp-ffi 每次派发效果前调 `Session::sync_native_chrome`（草案里叫 `sync_tabs(win)`），和上次发出去的逐项比，不同才发。比的时候不克隆标题，但 `tab_shown` 每个 tab 会收集一次 pane 的状态（一个小 Vec，和自绘 tab 栏每帧的 `TabBarKey` 一样）。所以每个 `kelp_*` 调用最多发一次。
   - 不按"每轮 tick 最多一次"：`kelp_tab_select` 之后要马上发出新的 active，等到下一次 tick 原生 tab 栏会慢一拍。频率的上限一样由"没变不发"挡住。
-  - 【推断】每次调用比一遍的代价是 tab 数 × 一次字符串比较，微秒级；做完在 Kelp 里量一次打字时的耗时。
+  - 每次调用比一遍的代价见第 4 节的【实测】：每个 tab 约 70 ns。
 - Swift 收到后整份替换自己的模型；hover、拖动中、就地编辑中这些状态都在 Swift 那边，不在快照里。
 
 `kelp_tab_layout_s`：
@@ -756,7 +756,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - 状态的 tooltip 用 `TabStatus::tooltip(bypass)`，和自绘 tab 栏一样。
 - kelp-ffi：结构体、常量、三个效果、八个函数，头文件和布局、常量、签名的核对测试。
 - 测试【实测】：appcore 的 `native_*` 6 个（网格铺满、不画 tab 栏、最小尺寸只算网格、标题栏几何不算数、全屏状态照记；建窗口时发布局和空列表、没变不发、改名和选中和挪动各发一次、选中在同一次调用里发出、不在列表里的 id 和别的窗口什么都不做、Drawn 不发；agent 状态变了发、带上状态和 tooltip，没变不再发；prefill 规则；菜单的 Rename Tab 走 `BeginTabRename`、右键菜单不带位置；侧栏回报夹范围、存盘、不回声、Hide Sidebar 不做动画）；kelp-ffi 的 `native_tab_effects_have_c_forms`（JSON、布局、改名、anchor）和端到端的 `native_tabs_through_the_c_abi`（不认识的 chrome 值返回 NULL，八个调用都走一遍）。
-- 【待做】量打字时 `sync_native_chrome` 的耗时（kelp-f6 要求保留这一条）。
+- 【实测】`sync_native_chrome` 没变时（打字时的情况）的耗时：临时的 ignored 单元测试，release 构建，每个 tab 一个 pane、都在 Working，连调 2 万次取平均，跑 5 轮。2026-10-22，Apple M5，loadavg 约 7.8：1 个 tab 中位数 166 ns（最小 71），10 个 676 ns，50 个 3.8 µs。大约每个 tab 70 ns，和 tab 数成正比。【推断】打一个键 Swift 调几次 `kelp_*`，50 个 tab 时每键十几 µs，相对 8.3 ms 的帧预算可以不管；以后要省，先去掉 `tab_shown` 里的 Vec。测试没提交。量的是 fake core；【事实，读代码】`tab_status`、`bypass` 只读 pane 里记的 agent 状态，不拿内核锁，【推断】所以换成真实内核耗时也一样。
 
 **5. 对齐时定下的**（2026-10-22）：
 
