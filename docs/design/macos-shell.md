@@ -632,6 +632,7 @@ Swift 调进 Rust 的其他入口：
   5. 第 6 阶段换成 xcodebuild 以后，`cargo build -p kelp-ffi -p kelp-cli` 照样带上 `package-macos.sh` 的 `--remap-path-prefix` 参数。
 - **分工**：
   - kelp-e2：kelp-appcore 的 `Paths`、`bin_dir::setup` 的签名和两边的单元测试；Swift 端取 Bundle 路径；Xcode 的拷贝阶段（§4.1）；
+    - 【已做】`Paths`（`kelp-appcore/src/paths.rs`）、`bin_dir::setup(cli)`、`find_zsh_dir` 的回退做成参数（release 构建传 None），`package-macos.sh` 的放行已删。过渡：Session 在 `new` 里先用 `Paths::infer()` 填，由 kelp-99 改成从参数传；
   - kelp-99：kelp-ffi 解析 `argv_json` 里的 `paths`，Session 持有 `Paths`；
   - 先定下 `Paths` 的签名，两边并行做。
 - **测试**（都不开窗口，只用临时目录，不碰 HOME）：

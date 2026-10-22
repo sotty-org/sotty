@@ -123,30 +123,17 @@ pub fn env_for(dir: Option<&BinDir>) -> Option<(String, String)> {
     Some((ENV.to_owned(), dir.path().display().to_string()))
 }
 
-/// 启动时：先清掉已经不在的进程留下的目录，再建自己的。找不到命令行工具、或者建不了，返回
-/// None，子进程不设 `KELP_BIN_DIR`。
-pub fn setup() -> Option<BinDir> {
+/// 启动时：先清掉已经不在的进程留下的目录，再建自己的，指向 `cli`（[`crate::paths::Paths`]）。
+/// 没有命令行工具、或者建不了，返回 None，子进程不设 `KELP_BIN_DIR`。没有工具的 warn 由
+/// `Paths` 写过了。
+pub fn setup(cli: Option<&Path>) -> Option<BinDir> {
     let tmp = std::env::temp_dir();
     let pid = std::process::id();
     let swept = sweep(&tmp, pid, alive);
     if swept > 0 {
         info!("removed {swept} stale command line directories");
     }
-    let exe = match std::env::current_exe().and_then(fs::canonicalize) {
-        Ok(exe) => exe,
-        Err(err) => {
-            warn!("command line tool not linked, cannot locate the app: {err}");
-            return None;
-        }
-    };
-    let Some(cli) = find_cli(&exe) else {
-        warn!(
-            "command line tool not found next to {}; {ENV} is not set",
-            exe.display()
-        );
-        return None;
-    };
-    match BinDir::create(&tmp, pid, &cli) {
+    match BinDir::create(&tmp, pid, cli?) {
         Ok(dir) => {
             info!("command line tool linked in {}", dir.path().display());
             Some(dir)
@@ -160,20 +147,20 @@ pub fn setup() -> Option<BinDir> {
 
 /// 命令行工具：`exe` 同目录下的 `kelp-cli`（打包后），没有就找 `kelp`（`cargo run`）。是
 /// `exe` 自己的不算：目录不分大小写时，打包后的 `kelp` 就是主程序 `Kelp`。
-fn find_cli(exe: &Path) -> Option<PathBuf> {
+pub(crate) fn find_cli(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
     let me = fs::metadata(exe).ok();
     ["kelp-cli", "kelp"]
         .into_iter()
         .map(|name| dir.join(name))
-        .find(|path| {
-            fs::metadata(path).is_ok_and(|meta| {
-                meta.is_file()
-                    && !me
-                        .as_ref()
-                        .is_some_and(|me| (me.dev(), me.ino()) == (meta.dev(), meta.ino()))
-            })
-        })
+        .find(|path| is_other_file(path, me.as_ref()))
+}
+
+/// `path` 是普通文件（跟着软链接看），并且和 `me`（本进程的可执行文件）不是同一个文件。
+pub(crate) fn is_other_file(path: &Path, me: Option<&fs::Metadata>) -> bool {
+    fs::metadata(path).is_ok_and(|meta| {
+        meta.is_file() && !me.is_some_and(|me| (me.dev(), me.ino()) == (meta.dev(), meta.ino()))
+    })
 }
 
 /// 删掉 `tmp` 下已经不在的进程留下的 `kelp-<pid>`（自己的 pid 不算）。返回删了几个。

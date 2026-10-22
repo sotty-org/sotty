@@ -149,10 +149,12 @@
 ## 6. 配置、脚本位置和接口
 
 - **配置**：`[shell] integration = true`（默认）。设成 false 就完全不注入，和现在一样。改了只影响之后新开的 tab，已经在跑的 shell 不变（没法改）。`config.rs` 的 `KNOWN` 加 `("shell", &["integration"])`，`config::template()` 加一行注释掉的说明。
-- **脚本放在哪**：仓库里放在 `crates/kelp-appcore/shell-integration/zsh/`（四个启动文件和 `LICENSE-vscode.txt`）。运行时按顺序找：
-  1. 可执行文件在 `*.app/Contents/MacOS/` 里时，用 `../Resources/shell-integration/zsh`。`scripts/package-macos.sh` 负责把目录拷进 `Contents/Resources/`；
-  2. 否则用编译时的 `env!("CARGO_MANIFEST_DIR")/shell-integration/zsh`（`cargo run`、测试）；
-  3. 都找不到就不注入，写一条 warn 日志，不弹提示。
+- **脚本放在哪**：仓库里放在 `crates/kelp-appcore/shell-integration/zsh/`（四个启动文件和 `LICENSE-vscode.txt`）。运行时的位置由 appcore 的 `Paths` 给出（`docs/design/macos-shell.md` §3.9）：
+  - Swift 外壳把 bundle 的 Resources 目录交进来（`Paths::from_host`），用它下面的 `shell-integration/zsh`，不合格不回退；
+  - winit 前端按可执行文件的位置推断（`Paths::infer`）：
+    1. 可执行文件在 `*.app/Contents/MacOS/` 里时，用 `../Resources/shell-integration/zsh`。`scripts/package-macos.sh` 负责把目录拷进 `Contents/Resources/`；
+    2. 否则，debug 构建用编译时的 `env!("CARGO_MANIFEST_DIR")/shell-integration/zsh`（`cargo run`、测试）；release 构建没有这条回退，二进制里不带本机路径；
+  - 都找不到就不注入，写一条 warn 日志，不弹提示。
   - 【备选】把脚本用 `include_str!` 编进二进制，启动时写到 `~/Library/Caches/Kelp/shell-integration/<内容哈希>/`。好处是开发版二进制挪了位置也能用，坏处是每台机器多一份缓存文件。我倾向上面的做法，和 Ghostty 的 resources 目录一样。
 - **和 spawn 的接口**（kelp-aa 的 `pane.rs`、`open_tab_in`）：
   - 新模块 `shell_integration.rs`（我写），一个纯函数：`fn env(enabled: bool, shell: &Path, dir: Option<&Path>, inherited_zdotdir: Option<&OsStr>) -> Vec<(String, String)>`，返回要加的环境变量，不注入时为空。没设 `ZDOTDIR` 时换成 `$HOME` 这一步放在 `.zshenv` 里做，所以不用传 HOME。空的 `ZDOTDIR` 当作没设；路径不是 UTF-8 时不注入。

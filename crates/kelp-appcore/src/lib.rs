@@ -30,6 +30,7 @@ pub mod pane;
 pub mod pane_tree;
 pub mod panes;
 pub mod paste;
+pub mod paths;
 pub mod probe;
 pub mod reload;
 pub mod sanitize;

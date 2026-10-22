@@ -43,6 +43,7 @@ use crate::pane_tree::{
 };
 use crate::panes::Panes;
 use crate::paste::{self, PasteSource};
+use crate::paths::Paths;
 use crate::probe;
 use crate::reload;
 use crate::setup::{CoreFactory, render_config, term_config};
@@ -526,6 +527,8 @@ pub struct Session {
     /// 放命令行工具软链接的目录（`KELP_BIN_DIR`）；找不到工具或建不了时为 None。
     #[cfg(unix)]
     bin_dir: Option<bin_dir::BinDir>,
+    /// shell integration 脚本和命令行工具在哪（`paths`）。
+    paths: Paths,
     tokens: Tokens,
     /// 运行时的字号（pt），Cmd+=/- 调的是它；Reset Font Size 回到 `config.font.size`。
     font_size: f32,
@@ -633,6 +636,7 @@ impl Session {
             view_text: Rc::default(),
             #[cfg(unix)]
             bin_dir: None,
+            paths: Paths::infer(),
             prober: None,
             agent_wake_at: None,
             pixel_scroll: Default::default(),
@@ -803,7 +807,7 @@ impl Session {
         env.extend(shell_integration::env(
             self.config.shell.integration,
             &kelp_term::pty::default_shell(),
-            shell_integration::zsh_dir(),
+            self.paths.zsh_dir.as_deref(),
             std::env::var_os("ZDOTDIR").as_deref(),
         ));
         let options = SpawnOptions {
@@ -4461,7 +4465,7 @@ impl Session {
         });
         #[cfg(unix)]
         if steps.bin_dir {
-            self.bin_dir = bin_dir::setup();
+            self.bin_dir = bin_dir::setup(self.paths.cli.as_deref());
         }
         #[cfg(unix)]
         if steps.sweep_pastes {

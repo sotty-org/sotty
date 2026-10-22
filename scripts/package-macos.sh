@@ -108,15 +108,10 @@ done
 
 # 包里不能有本机的绝对路径（$HOME、工作区、CARGO_HOME）。strings 把相邻的字符串连成一行，所以按子串
 # 找，报错时从路径开头打印一段。
-# 放行一处，第 1 阶段删掉：shell_integration 开发时找脚本的回退路径是 env!("CARGO_MANIFEST_DIR")
-# 的字面量 <工作区>/crates/kelp-appcore，remap 改不了它；第 1 阶段这条回退只在 debug 构建里编译
-# （docs/design/macos-shell.md §3.9）。后面接着的字符一直到下一个 / 之前都是名字里能有的字符时
-# 不放行，所以 crates/kelp-appcore/src/…、crates/kelp-appcore-extra/… 这类照样算。
 for bin in Kelp kelp-cli; do
     leaks=$(strings -a "$app/Contents/MacOS/$bin" |
         HOME_DIR=$HOME WORKSPACE=$PWD CARGO_HOME_DIR=$cargo_home perl -ne '
         chomp;
-        s{\Q$ENV{WORKSPACE}\E/crates/kelp-appcore(?![\w.-]*/)}{}g;
         for my $dir ($ENV{HOME_DIR}, $ENV{WORKSPACE}, $ENV{CARGO_HOME_DIR}) {
             my $at = index($_, $dir);
             if ($at >= 0) { print substr($_, $at, 160), "\n"; last }
