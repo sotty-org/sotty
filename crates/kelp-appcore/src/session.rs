@@ -398,8 +398,20 @@ struct WindowState {
     backdrop: (bool, Option<Rect>),
     /// 这一帧挖空的侧栏矩形，露出下面的玻璃（[`Session::sync_backdrop`]）。
     glass: Option<Rect>,
-    /// 让渲染器打开了 `see_through`。
+    /// 玻璃侧栏要渲染器打开 `see_through`。
     see_through: bool,
+    /// 背景刚从透明回到不透明，layer 和窗口还没切（[`Session::sync_background_opacity`]）。
+    opaque_hold: OpaqueHold,
+}
+
+/// 背景从透明回到不透明时，layer 和窗口晚一帧切成 opaque（[`Session::sync_background_opacity`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpaqueHold {
+    Off,
+    /// 改了，还没按不透明画过。
+    Pending,
+    /// 已经按不透明画了一帧，下一帧切。
+    Drawn,
 }
 
 pub struct Session {
@@ -4387,6 +4399,7 @@ impl Session {
             backdrop: (false, None),
             glass: None,
             see_through: false,
+            opaque_hold: OpaqueHold::Off,
         });
         Ok(())
     }
@@ -4517,6 +4530,11 @@ impl Session {
 
     /// 把生效的背景不透明度（配置的值，暂时退回不透明时是 1）交给渲染器；变了就让窗口跟着切换
     /// opaque，并重画一帧。模糊跟着不透明度走，画帧时同步（[`Session::sync_backdrop`]）。
+    ///
+    /// 从透明回到不透明时晚一帧切（kelp-render.md §7.6）：屏上那一帧的默认背景是预乘过的半透明色，
+    /// layer 的 opaque 随 CA 事务生效，可能比新的一帧先到，这时那一帧被当成不透明合成，暗一帧
+    /// （【推断】，a5b 复查提出）。所以先让渲染器保持非 opaque（`see_through`）按不透明画一帧，下一帧
+    /// 再切 layer、发窗口背景、撤模糊。变透明时没有这个问题，当场切。
     fn sync_background_opacity(&mut self) {
         let Some(w) = &mut self.window else { return };
         let want = if w.force_opaque {
@@ -4524,12 +4542,27 @@ impl Session {
         } else {
             self.config.window.background_opacity
         };
+        let was_transparent = w.renderer.background_alpha() < 1.0;
+        if was_transparent {
+            // 先撑住非 opaque，回到 1 时 set_background_opacity 就不会当场切成 Opaque
+            w.renderer.set_see_through(true);
+        }
         // 渲染器把值量化到 1/255（0.999 算 1），按量化后的值比，才不会每次都重发
         let before = w.renderer.background_opacity();
         w.renderer.set_background_opacity(want);
-        if w.renderer.background_opacity() != before {
-            self.effects
-                .push_window(w.id, window_background(&w.renderer));
+        let changed = w.renderer.background_opacity() != before;
+        if changed {
+            if was_transparent && w.renderer.background_opacity() >= 1.0 {
+                w.opaque_hold = OpaqueHold::Pending;
+            } else {
+                w.opaque_hold = OpaqueHold::Off;
+                self.effects
+                    .push_window(w.id, window_background(&w.renderer));
+            }
+        }
+        w.renderer
+            .set_see_through(w.see_through || w.opaque_hold != OpaqueHold::Off);
+        if changed {
             self.redraw();
         }
     }
@@ -4552,6 +4585,20 @@ impl Session {
             || self.sidebar_drag.is_some()
             || self.sidebar_collapsing.is_some();
         let Some(w) = &mut self.window else { return };
+        // 背景回到不透明（[`Session::sync_background_opacity`]）：这一帧按不透明画，下一帧再切
+        let mut again = false;
+        match w.opaque_hold {
+            OpaqueHold::Off => {}
+            OpaqueHold::Pending => {
+                w.opaque_hold = OpaqueHold::Drawn;
+                again = true;
+            }
+            OpaqueHold::Drawn => {
+                w.opaque_hold = OpaqueHold::Off;
+                self.effects
+                    .push_window(w.id, window_background(&w.renderer));
+            }
+        }
         let strip = w.chrome.tab_strip;
         let wanted = (self.config.window.sidebar_glass
             && w.glass_available
@@ -4559,11 +4606,9 @@ impl Session {
             // 折叠时侧栏宽 0
             && strip.w > 0.0)
             .then_some(strip);
-        let mut again = false;
         let hole = match wanted {
             Some(strip) if w.see_through => w.renderer.see_through().then_some(strip),
             Some(_) => {
-                w.renderer.set_see_through(true);
                 w.see_through = true;
                 again = true;
                 None
@@ -4573,14 +4618,16 @@ impl Session {
                 None
             }
             None => {
-                w.renderer.set_see_through(false);
                 w.see_through = false;
                 None
             }
         };
+        let holding = w.opaque_hold != OpaqueHold::Off;
+        w.renderer.set_see_through(w.see_through || holding);
         w.glass = hole;
         let opaque = w.renderer.background_alpha() >= 1.0;
-        let blur = self.config.window.background_blur && !opaque;
+        // 回到不透明还没切的那一帧，模糊留着
+        let blur = self.config.window.background_blur && (!opaque || holding);
         let glass = match wanted {
             // 洞还没挖的那一帧，玻璃在实底下面，看不见
             Some(strip) => w
@@ -7684,7 +7731,8 @@ mod tests {
     }
 
     /// 背景不透明度热重载：渲染器、layer 和窗口背景一起在 1 和小于 1 之间来回切，并重画一帧。
-    /// layer 是真的 CAMetalLayer（不挂在窗口上），opaque 由 wgpu 按 alpha mode 设。
+    /// layer 是真的 CAMetalLayer（不挂在窗口上），opaque 由 wgpu 按 alpha mode 设。回到 1 时晚一帧
+    /// 切（`going_opaque_draws_one_opaque_frame_before_the_layer_turns_opaque`），这里每次都画两帧再看。
     #[test]
     #[cfg(target_os = "macos")]
     fn background_opacity_reloads_without_restart() {
@@ -7702,12 +7750,14 @@ mod tests {
                 window: true,
                 ..Default::default()
             });
-            assert_eq!(h._layer.isOpaque(), opaque, "{opacity}");
-            let renderer = &h.app.window.as_ref().unwrap().renderer;
-            assert_eq!(renderer.background_alpha(), q(opacity));
             let mut wanted = Vec::new();
             h.app.take_frames_wanted(&mut wanted);
             assert_eq!(wanted, [WIN], "{opacity}");
+            h.app.render();
+            h.app.render();
+            assert_eq!(h._layer.isOpaque(), opaque, "{opacity}");
+            let renderer = &h.app.window.as_ref().unwrap().renderer;
+            assert_eq!(renderer.background_alpha(), q(opacity));
             drain(&mut h.app, |effect| {
                 if let Effect::Window(WIN, WindowEffect::SetBackground { rgb, opacity }) = effect {
                     backgrounds.push((rgb, opacity));
@@ -7729,6 +7779,8 @@ mod tests {
                     ..Default::default()
                 });
             }
+            h.app.render();
+            h.app.render();
             drain(&mut h.app, |effect| {
                 if let Effect::Window(WIN, WindowEffect::SetBackground { opacity, .. }) = effect {
                     sent.push(opacity);
@@ -7758,6 +7810,8 @@ mod tests {
             window: true,
             ..Default::default()
         });
+        h.app.render();
+        h.app.render();
         drain(&mut h.app, |_| {});
         h.app.config.window.background_opacity = 0.999;
         h.app.apply_config(&reload::Changes {
@@ -7796,6 +7850,97 @@ mod tests {
         });
     }
 
+    /// 背景从透明回到不透明（kelp-render.md §7.6）：layer 和窗口先保持非 opaque，按不透明画一帧，
+    /// 下一帧再切成 opaque、发窗口背景、撤掉模糊。layer 的 opaque 随 CA 事务生效，屏上那一帧还是
+    /// 预乘过的半透明背景时就被当成不透明合成，会暗一帧（【推断】，a5b 复查提出）。配置改回 1、进
+    /// 全屏或"减少透明度"都走这条路；反过来变透明时没有这个问题，当场切。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn going_opaque_draws_one_opaque_frame_before_the_layer_turns_opaque() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let q = |a: f32| (a * 255.0).round() / 255.0;
+        let set_opacity = |h: &mut Offscreen, opacity: f32| {
+            h.app.config.window.background_opacity = opacity;
+            h.app.apply_config(&reload::Changes {
+                window: true,
+                ..Default::default()
+            });
+        };
+        // 发出去的窗口背景不透明度和模糊开关；layer 是否 opaque；渲染器按多少 alpha 画；要不要下一帧
+        let look = |h: &mut Offscreen| {
+            let mut backgrounds = Vec::new();
+            let mut blur = Vec::new();
+            drain(&mut h.app, |effect| match effect {
+                Effect::Window(WIN, WindowEffect::SetBackground { opacity, .. }) => {
+                    backgrounds.push(opacity)
+                }
+                Effect::Window(WIN, WindowEffect::SetBackdrop { blur: on, .. }) => blur.push(on),
+                _ => {}
+            });
+            let alpha = h.app.window.as_ref().unwrap().renderer.background_alpha();
+            let mut wanted = Vec::new();
+            h.app.take_frames_wanted(&mut wanted);
+            (
+                backgrounds,
+                blur,
+                h._layer.isOpaque(),
+                alpha,
+                wanted == [WIN],
+            )
+        };
+        let frame = |h: &mut Offscreen| {
+            h.app.take_frames_wanted(&mut Vec::new());
+            h.app.render();
+            look(h)
+        };
+        h.app.config.window.background_blur = true;
+        set_opacity(&mut h, 0.5);
+        frame(&mut h);
+        assert!(!h._layer.isOpaque());
+
+        for how in ["config", "force opaque"] {
+            match how {
+                "config" => set_opacity(&mut h, 1.0),
+                _ => h.app.set_force_opaque(WIN, true),
+            }
+            // 改的当下什么都不切，只要一帧
+            assert_eq!(look(&mut h), (vec![], vec![], false, 1.0, true), "{how}");
+            // 第一帧按不透明画，layer 和窗口还是非 opaque，模糊留着，再要一帧
+            assert_eq!(frame(&mut h), (vec![], vec![], false, 1.0, true), "{how}");
+            // 第二帧才切
+            assert_eq!(
+                frame(&mut h),
+                (vec![1.0], vec![false], true, 1.0, false),
+                "{how}"
+            );
+            // 变透明：当场切
+            match how {
+                "config" => set_opacity(&mut h, 0.5),
+                _ => h.app.set_force_opaque(WIN, false),
+            }
+            assert_eq!(
+                look(&mut h),
+                (vec![q(0.5)], vec![], false, q(0.5), true),
+                "{how}"
+            );
+            assert_eq!(
+                frame(&mut h),
+                (vec![], vec![true], false, q(0.5), false),
+                "{how}"
+            );
+        }
+
+        // 切到一半又改回透明：直接回去，不切 opaque
+        set_opacity(&mut h, 1.0);
+        frame(&mut h);
+        set_opacity(&mut h, 0.5);
+        assert!(!look(&mut h).2);
+        for _ in 0..2 {
+            assert!(!frame(&mut h).2);
+        }
+    }
+
     /// 背景模糊（kelp-render.md §7.7）只在默认背景实际透明时开：配置打开、不透明度小于 1、没有暂时
     /// 退回不透明。默认设置一次 SetBackdrop 也不发（前端也就不建这一层），之后只在变化时发。画帧时
     /// 才同步。
@@ -7804,6 +7949,8 @@ mod tests {
         let clip = clipboard();
         let mut h = offscreen(session(&clip, Arc::new(NoWake)));
         let backdrops = |h: &mut Offscreen| {
+            // 回到不透明时第二帧才撤模糊
+            h.app.render();
             h.app.render();
             let mut sent = Vec::new();
             drain(&mut h.app, |effect| {
