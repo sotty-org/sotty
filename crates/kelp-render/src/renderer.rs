@@ -230,6 +230,8 @@ pub struct Renderer {
     configures: u32,
     /// layer 上现在的 `presentsWithTransaction`（`begin_frame` 和 `resize` 设），变了才再设
     present_sync: bool,
+    /// 网格在 pane 的矩形里居中（[`Renderer::set_center_grid`]）
+    center_grid: bool,
     /// app 用 `set_occluded` 告知的遮挡状态
     hidden: bool,
     last_clear: Rgb,
@@ -576,6 +578,7 @@ impl Renderer {
             transaction_present: false,
             configures: 0,
             present_sync: false,
+            center_grid: true,
             hidden: false,
             last_clear: theme_bg,
             images,
@@ -651,8 +654,16 @@ impl Renderer {
         }
     }
 
-    /// `rect`（逻辑像素）里第一个格子的左上角，物理像素。放下整行整列以后剩下的空白上下、左右
-    /// 平分，奇数的那 1 px 给底边和右边。app 把指针换算成格子时用它，和 [`Frame::pane`] 画的位置一致
+    /// 网格居中（默认），还是贴着 pane 的左上角、余量都留在右边和底边。用户拖窗口边缘改尺寸时
+    /// app 关掉居中，松手再打开：居中时内容会跟着拖动锯齿状地挪（kelp-render.md §5）。下一帧生效，
+    /// 原点变了 pane 会整屏重建
+    pub fn set_center_grid(&mut self, center: bool) {
+        self.center_grid = center;
+    }
+
+    /// `rect`（逻辑像素）里第一个格子的左上角，物理像素。居中时放下整行整列以后剩下的空白上下、
+    /// 左右平分，奇数的那 1 px 给底边和右边。app 把指针换算成格子时用它，和 [`Frame::pane`] 画的
+    /// 位置一致
     pub fn grid_origin_for(&self, rect: Rect) -> (u32, u32) {
         let [x, y] = self.grid_origin_px(rect);
         (x.max(0.0) as u32, y.max(0.0) as u32)
@@ -665,6 +676,9 @@ impl Renderer {
         let g = self.grid_size_for(rect);
         // 和 `grid_size_for` 一样按四舍五入过的宽高算
         let spare = |len: f32, n: u16, cell: u16| {
+            if !self.center_grid {
+                return 0.0;
+            }
             (((len * s).round() - 2.0 * pad - f32::from(n) * f32::from(cell)).max(0.0) / 2.0)
                 .floor()
         };
@@ -918,8 +932,7 @@ impl Renderer {
                         });
                         // 同步期里一帧都没画时（窗口被遮挡），过期后 begin_frame 也要把它关掉
                         self.present_sync = true;
-                        self.resize_sync_until =
-                            Some(Instant::now() + crate::gpu::layer::RESIZE_SYNC);
+                        self.resize_sync_until = Some(Instant::now() + crate::RESIZE_SYNC);
                     }
                 }
                 Target::Offscreen { texture } => {

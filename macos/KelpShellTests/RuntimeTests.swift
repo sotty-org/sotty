@@ -124,6 +124,32 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(frames, 3, "stops when no more frames are wanted")
     }
 
+    /// 拖窗口边缘结束时 Rust 要一帧（网格回到居中的位置）；开始时不要，下一次改尺寸当场画。
+    func testTheEndOfALiveResizeAsksForAFrame() throws {
+        let saved = TerminalWindowController.usesDisplayLink
+        TerminalWindowController.usesDisplayLink = false
+        defer { TerminalWindowController.usesDisplayLink = saved }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        controller.pushGeometry()
+        var frames = 0
+        controller.drawFrame = { _ in
+            frames += 1
+            return false
+        }
+        _ = CFRunLoopRunInMode(.defaultMode, 0.2, false)
+        frames = 0
+        controller.liveResize(true)
+        _ = CFRunLoopRunInMode(.defaultMode, 0.1, false)
+        XCTAssertEqual(frames, 0, "the next resize draws")
+        controller.liveResize(false)
+        let deadline = Date(timeIntervalSinceNow: 2)
+        while frames == 0 && Date() < deadline {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+        }
+        XCTAssertEqual(frames, 1)
+    }
+
     /// REPLY_TERMINATE 的答复也在下一轮做（ok 时 AppKit 接着调 applicationWillTerminate），而且
     /// 要在 modalPanel mode 里跑得到：返回 later 以后 AppKit 在这个 mode 里等答复。
     func testTheTerminateReplyComesOnTheNextTurn() throws {

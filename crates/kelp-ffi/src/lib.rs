@@ -477,6 +477,19 @@ pub unsafe extern "C" fn kelp_window_resize(win: *mut Window, w_pt: f64, h_pt: f
 
 /// # Safety
 ///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_live_resize(win: *mut Window, active: bool) {
+    entry("kelp_window_live_resize", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_live_resize") } {
+            a.call_window(id, (), |s, _| s.set_live_resize(id, active));
+        }
+    })
+}
+
+/// # Safety
+///
 /// 同 [`kelp_window_free`]；`titlebar` 指着一个 `kelp_titlebar_s`（调用期间有效）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kelp_window_set_titlebar(win: *mut Window, titlebar: *const KelpTitlebar) {
@@ -1178,6 +1191,7 @@ mod tests {
             kelp_window_userdata: fn(*mut Window) -> *mut c_void;
             kelp_window_frame: fn(*mut Window, f64) -> bool;
             kelp_window_resize: fn(*mut Window, f64, f64, f64) -> ();
+            kelp_window_live_resize: fn(*mut Window, bool) -> ();
             kelp_window_set_titlebar: fn(*mut Window, *const KelpTitlebar) -> ();
             kelp_window_close_requested: fn(*mut Window) -> ();
             kelp_dialog_result: fn(*mut App, u64, u8) -> ();

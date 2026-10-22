@@ -348,6 +348,10 @@ struct WindowState {
     /// 滑出造成的标题栏变化（`chrome::settled_input`）。
     chrome_input: ChromeInput,
     resized_at: Instant,
+    /// 用户正在拖窗口边缘改尺寸（[`Session::set_live_resize`]）：这期间网格不居中。
+    live_resize: bool,
+    /// 拖动期间下一次回来看拖动结束了没有（winit 没有结束的事件，见 `set_live_resize`）。
+    live_resize_check: Option<Instant>,
     /// 渲染器正在用的 scale factor。物理像素和逻辑 pt 的换算都用它，不用
     /// `window.scale_factor()`：`set_scale_factor` 失败时渲染器还停在旧值，两边要一致。
     scale: f64,
@@ -1252,6 +1256,7 @@ impl Session {
             self.reload_debounce.due(),
             self.scrollbar.hide_at(),
             self.blink_wake_at,
+            self.window.as_ref().and_then(|w| w.live_resize_check),
             #[cfg(feature = "frame-stats")]
             self.bench
                 .as_ref()
@@ -4776,6 +4781,8 @@ impl Session {
             titlebar,
             laid_out: false,
             resized_at: Instant::now(),
+            live_resize: false,
+            live_resize_check: None,
             scale,
             focused: true,
             occluded: false,
@@ -4997,6 +5004,28 @@ impl Session {
         if w.force_opaque != on {
             w.force_opaque = on;
             self.sync_background_opacity();
+        }
+    }
+
+    /// 用户在不在拖窗口边缘改尺寸（kelp-render.md §5）。拖动期间网格贴着 pane 的左上角，不然居中
+    /// 会让内容跟着拖动锯齿状地挪；结束时重新居中，要一帧。没变时什么也不做。
+    ///
+    /// Swift 外壳在 viewWillStartLiveResize 和 viewDidEndLiveResize 里调（`kelp_window_live_resize`）。
+    /// winit 没有这两个事件：前端在 Resized 里和每轮推一次 `NSView.inLiveResize`，拖动期间
+    /// [`Session::tick`] 每隔 [`kelp_render::RESIZE_SYNC`] 醒一次，松手以后没有别的事件也能读到
+    /// 拖动结束。进出全屏、缩放按钮这些不是拖动的改尺寸照旧居中。
+    pub fn set_live_resize(&mut self, win: WindowId, active: bool) {
+        if !self.is_window(win) {
+            return;
+        }
+        let Some(w) = self.window.as_mut().filter(|w| w.live_resize != active) else {
+            return;
+        };
+        w.live_resize = active;
+        w.renderer.set_center_grid(!active);
+        if !active {
+            w.live_resize_check = None;
+            self.redraw();
         }
     }
 
@@ -5359,6 +5388,9 @@ impl Session {
         }
         if let Some(w) = &mut self.window {
             w.renderer.resize(size);
+            if w.live_resize {
+                w.live_resize_check = Some(Instant::now() + kelp_render::RESIZE_SYNC);
+            }
         }
         self.relayout();
         if let Some(w) = &mut self.window {
@@ -5461,6 +5493,13 @@ impl Session {
         }
         if self.autoscroll_at.is_some_and(|t| t <= now) {
             self.autoscroll(now);
+        }
+        // 拖窗口边缘期间定时回来：前端在 tick 之前已经推过这一轮的拖动状态，松手了的话
+        // `set_live_resize` 已经清掉定时；还在拖（停在那里不动）就接着定时。
+        if let Some(w) = &mut self.window
+            && w.live_resize_check.is_some_and(|t| t <= now)
+        {
+            w.live_resize_check = w.live_resize.then(|| now + kelp_render::RESIZE_SYNC);
         }
         // 滚动停下一秒：藏起滚动条（重画一次，之后不再定时）。
         if self.scrollbar.expire(now) {
@@ -11448,6 +11487,61 @@ mod tests {
         h.app.mouse_button(WIN, Some(Left), true, None);
         h.app.mouse_button(WIN, Some(Left), false, None);
         assert_eq!(kinds(&left).len(), 4, "{:?}", kinds(&left));
+    }
+
+    /// 拖窗口边缘期间网格贴左上角（指针换算格子用同一个原点），松手重新居中并要一帧。拖动期间
+    /// 每次改尺寸都定一个 RESIZE_SYNC 之后的唤醒；到点还在拖就接着定，松手以后不再定。不是拖动的
+    /// 改尺寸照旧居中，也不定时。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_grid_hugs_the_top_left_while_the_window_edge_is_dragged() {
+        let clip = clipboard();
+        let app = session(&clip, Arc::new(NoWake));
+        let mut h = offscreen_at(app, (2000, 1200), 2.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let pad = (kelp_render::DEFAULT_PADDING * 2.0).round() as u32;
+        let origin = |app: &Session| {
+            let rect = app.active_layout().rect_of(tab.pane).unwrap();
+            let corner = (
+                (rect.x * 2.0).round() as u32 + pad,
+                (rect.y * 2.0).round() as u32 + pad,
+            );
+            let at = app.pane_geom(tab.pane).unwrap().origin;
+            assert_eq!(
+                at,
+                app.window.as_ref().unwrap().renderer.grid_origin_for(rect)
+            );
+            at == corner
+        };
+        let check = |app: &Session| app.window.as_ref().unwrap().live_resize_check;
+        let wanted = |app: &Session| {
+            let mut v = Vec::new();
+            app.take_frames_wanted(&mut v);
+            !v.is_empty()
+        };
+        assert!(!origin(&h.app), "this size leaves spare room, centered");
+
+        h.app.set_live_resize(WIN, true);
+        h.app.resized(WIN, (2010, 1214));
+        assert!(origin(&h.app), "top left while dragging");
+        let at = check(&h.app).expect("comes back to see if the drag ended");
+        assert!(h.app.timers().is_some_and(|t| t <= at));
+        // 停在那里不动：到点还在拖，接着定时。
+        h.app.tick(at);
+        assert!(check(&h.app).is_some_and(|t| t > at));
+        wanted(&h.app);
+
+        h.app.set_live_resize(WIN, false);
+        assert!(!origin(&h.app), "centered again");
+        assert!(wanted(&h.app), "redraws at the new place");
+        assert_eq!(check(&h.app), None);
+        h.app.set_live_resize(WIN, false);
+        assert!(!wanted(&h.app), "nothing changed");
+
+        // 不是拖动的改尺寸（全屏、缩放按钮）：居中，不定时。
+        h.app.resized(WIN, (2030, 1222));
+        assert!(!origin(&h.app));
+        assert_eq!(check(&h.app), None);
     }
 
     /// scale 2、tab 在左边的侧栏里：网格不从窗口左上角开始，物理像素和逻辑 pt 要换算对。

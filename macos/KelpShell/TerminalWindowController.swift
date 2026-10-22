@@ -190,6 +190,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         kelp_window_key_began(handle)
     }
 
+    func liveResize(_ active: Bool) {
+        guard let handle else { return }
+        kelp_window_live_resize(handle, active)
+    }
+
     var hasSelection: Bool {
         guard let handle else { return false }
         return kelp_window_has_selection(handle)

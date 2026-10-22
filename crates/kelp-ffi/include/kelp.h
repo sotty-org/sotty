@@ -33,7 +33,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 7
+#define KELP_ABI_VERSION 8
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -528,6 +528,12 @@ bool kelp_window_frame(kelp_window_t win, double target_ts);
  * 四舍五入。
  */
 void kelp_window_resize(kelp_window_t win, double w_pt, double h_pt, double scale);
+
+/* 用户开始或结束拖动窗口边缘改尺寸：TerminalView 的 viewWillStartLiveResize 里传 true，
+ * viewDidEndLiveResize 里传 false。拖动期间网格贴着 pane 的左上角（不居中），结束时重新居中，
+ * 并经 REQUEST_FRAME 要一帧（kelp-render.md §5）。状态没变时什么也不做；不调它时一直居中。
+ * 窗口在拖动中被释放（kelp_window_free）时不用再调 false。 */
+void kelp_window_live_resize(kelp_window_t win, bool active);
 
 /* 标题栏压在内容视图上的部分。点，原点在 view 左上角。 */
 /* kelp_titlebar_s: size 48, align 8; height 0, has_buttons 8, fullscreen 9, buttons 16 */
