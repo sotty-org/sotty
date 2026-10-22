@@ -8,6 +8,8 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::rc::Rc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -158,15 +160,26 @@ struct ImageJob {
 
 #[cfg(unix)]
 impl ImageJob {
-    /// 读出来（只有 TIFF 时转成 PNG）、存成文件。中途 panic 了也给一个结果：读图线程后面还
-    /// 排着别的 ⌘V，这一次也不该一直挂在 [`Session::image_pastes`] 里。
-    fn run(self) -> ImageRead {
+    /// 读出来（只有 TIFF 时转成 PNG）、存成文件。`alive` 是假的（Session 已经释放或者
+    /// `shutdown` 了）时返回 None：还没开始的不读，读完的不存（`PasteStore` 可能已经清理过，
+    /// 存的话会把目录建回来）。
+    ///
+    /// 中途 panic 了也给一个结果：读图线程后面还排着别的 ⌘V，这一次也不该一直挂在
+    /// [`Session::image_pastes`] 里。`catch_unwind` 只接得住 Rust 的 panic：`saver.save` 写到
+    /// 一半 panic 时留下没登记的半截文件，等下次启动的 `sweep_dead` 删；读图回调里的 ObjC 异常、
+    /// Swift 那边的崩溃接不住。
+    fn run(self, alive: &AtomicBool) -> Option<ImageRead> {
+        let wanted = || alive.load(Ordering::Acquire);
+        if !wanted() {
+            return None;
+        }
         let ImageJob { id, read, saver } = self;
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || match read() {
-                Ok(None) => ImageOutcome::Nothing,
-                Err(err) => ImageOutcome::Unusable(err),
-                Ok(Some(png)) => match saver.save(&png) {
+                Ok(None) => Some(ImageOutcome::Nothing),
+                Err(err) => Some(ImageOutcome::Unusable(err)),
+                Ok(Some(_)) if !wanted() => None,
+                Ok(Some(png)) => Some(match saver.save(&png) {
                     Ok(path) => ImageOutcome::Saved(SavedImage(Some(path))),
                     Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
                         ImageOutcome::Unusable(paste::PngError::TooLarge {
@@ -174,14 +187,51 @@ impl ImageJob {
                         })
                     }
                     Err(err) => ImageOutcome::Failed(err),
-                },
+                }),
             }))
             .unwrap_or_else(|_| {
-                ImageOutcome::Failed(std::io::Error::other(
+                Some(ImageOutcome::Failed(std::io::Error::other(
                     "Kelp couldn't read the image from the clipboard.",
-                ))
-            });
-        ImageRead { id, outcome }
+                )))
+            })?;
+        Some(ImageRead { id, outcome })
+    }
+}
+
+/// 读图线程（[`Session::send_image_job`]）。析构时（Session 释放、[`Session::shutdown`]）
+/// 告诉线程不要再读：排着的任务丢掉，正在读的读完不存。
+#[cfg(unix)]
+struct ImageWorker {
+    tx: mpsc::Sender<ImageJob>,
+    alive: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+impl ImageWorker {
+    fn start(main_tx: MainSender<MainMsg>) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<ImageJob>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let wanted = alive.clone();
+        std::thread::Builder::new()
+            .name("kelp-paste-image".into())
+            .spawn(move || {
+                // 发送端没了、排着的也取完了才退出；不要了的任务 run 直接丢掉，不白读剪贴板、
+                // 不白转 TIFF。
+                for job in rx {
+                    if let Some(read) = job.run(&wanted) {
+                        // 送不到（Session 已经没了）时消息丢掉，存好的文件由 SavedImage 删掉。
+                        main_tx.send(MainMsg::ImageRead(read));
+                    }
+                }
+            })?;
+        Ok(ImageWorker { tx, alive })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ImageWorker {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
     }
 }
 
@@ -465,7 +515,7 @@ pub struct Session {
     next_image_paste: u64,
     /// 读图线程，第一次只有图片的 ⌘V 时才起（[`Session::send_image_job`]）。
     #[cfg(unix)]
-    image_worker: Option<std::sync::mpsc::Sender<ImageJob>>,
+    image_worker: Option<ImageWorker>,
 }
 
 impl CommandState for Session {
@@ -2014,31 +2064,50 @@ impl Session {
 
     /// 交给读图线程，还没有就起一个。只有一个线程：连按 ⌘V 粘贴几张不同的图，不会一次起好几个
     /// 线程、同时转好几张大图（一张 8000² 的 TIFF 峰值约 1.75 GB），结果也按按下的顺序回来。
-    /// 线程意外退出了（发不进去）这次就算失败，下次再起一个。
+    ///
+    /// 线程意外退出了（发不进去）：排在它那里的读图跟着丢了，它们的记录永远等不到结果，之后
+    /// 同一份剪贴板的 ⌘V 都会合并进去、再也粘不出来。所以清掉这些记录、提示一次，起新线程重发
+    /// 这一次。
     #[cfg(unix)]
     fn send_image_job(&mut self, job: ImageJob) -> std::io::Result<()> {
-        let worker = match self.image_worker.take() {
-            Some(worker) => worker,
-            None => {
-                let (tx, rx) = std::sync::mpsc::channel::<ImageJob>();
-                let main_tx = self.main_tx.clone();
-                std::thread::Builder::new()
-                    .name("kelp-paste-image".into())
-                    .spawn(move || {
-                        // Session 释放了（发送端没了）就退出。
-                        for job in rx {
-                            // 送不到（Session 已经没了）时消息丢掉，存好的文件由 SavedImage 删掉。
-                            main_tx.send(MainMsg::ImageRead(job.run()));
-                        }
-                    })?;
-                tx
-            }
+        let job = match &self.image_worker {
+            Some(worker) => match worker.tx.send(job) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(job)) => {
+                    self.image_worker = None;
+                    self.image_reader_lost();
+                    job
+                }
+            },
+            None => job,
         };
+        let worker = ImageWorker::start(self.main_tx.clone())?;
         worker
+            .tx
             .send(job)
             .map_err(|_| std::io::Error::other("the image reader has stopped"))?;
         self.image_worker = Some(worker);
         Ok(())
+    }
+
+    /// 读图线程意外没了（[`Session::send_image_job`]）：排在它那里的读图作废，提示一次。
+    /// 它已经读完、结果还在主线程队列里没处理的也一起作废（结果到了找不到记录，存好的文件由
+    /// `SavedImage` 删掉）。
+    #[cfg(unix)]
+    fn image_reader_lost(&mut self) {
+        let lost = std::mem::take(&mut self.image_pastes);
+        if lost.is_empty() {
+            return;
+        }
+        warn!(
+            "the image reader stopped, {} image pastes are lost",
+            lost.len()
+        );
+        self.notice(
+            NoticeKind::PasteFailed,
+            "Could not paste the image",
+            "Kelp stopped reading the image. Paste it again.",
+        );
     }
 
     /// 后台读完图片（[`Session::read_image_later`]）。粘贴进按过 ⌘V 的每个 pane，切到别的 tab
@@ -4202,6 +4271,11 @@ impl Session {
         #[cfg(unix)]
         {
             self.bin_dir = None;
+        }
+        // 先让读图线程停下：清理之后它不会再存图，把目录建回来。
+        #[cfg(unix)]
+        {
+            self.image_worker = None;
         }
         #[cfg(unix)]
         if let Err(err) = self.paste_store.cleanup() {
@@ -6624,6 +6698,8 @@ mod tests {
         png_gate: Option<Gate>,
         /// 设了的话，后台读图时 panic。
         png_panic: bool,
+        /// 后台真的开始读了几次（任务交出去以后，读图线程调到它才算）。
+        png_started: Arc<std::sync::atomic::AtomicUsize>,
         reads: Vec<Option<String>>,
         png_reads: usize,
     }
@@ -6689,7 +6765,9 @@ mod tests {
             };
             let gate = clip.png_gate.clone();
             let panic = clip.png_panic;
+            let started = clip.png_started.clone();
             Box::new(move || {
+                started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let Some(gate) = gate {
                     gate.wait();
                 }
@@ -7683,6 +7761,96 @@ mod tests {
         finish_image_pastes(&mut h.app);
         let pasted = fake.pasted();
         assert_eq!(pasted.len(), 1, "{pasted:?}");
+    }
+
+    /// 读图线程意外没了（发不进去）：排在它那里的读图作废，提示一次，记录清掉（不然之后都在
+    /// 等它），起新线程读这一次。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_lost_image_reader_is_replaced_and_its_pastes_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG one".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        // 线程没了：换成一个收不到的发送端（原来的线程收到"不要了"，读完第一张也不存）。
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        h.app.image_worker = Some(ImageWorker {
+            tx,
+            alive: Arc::new(AtomicBool::new(true)),
+        });
+        {
+            let mut c = clip.borrow_mut();
+            c.change_count += 1;
+            c.png = Some(b"\x89PNG two".to_vec());
+            c.png_gate = None;
+        }
+        h.app.perform(Action::Paste);
+        assert_eq!(
+            notices(&mut h.app),
+            [(
+                "Could not paste the image".to_owned(),
+                "Kelp stopped reading the image. Paste it again.".to_owned()
+            )]
+        );
+        gate.open();
+        finish_image_pastes(&mut h.app);
+        let dir = tmp
+            .path()
+            .join(format!("Kelp/paste/{}", std::process::id()));
+        let saved: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert_eq!(std::fs::read(&saved[0]).unwrap(), b"\x89PNG two");
+        assert_eq!(fake.pasted(), [paste::escape_paths(&saved)]);
+    }
+
+    /// 退出（`shutdown`）以后读图线程不再干活：排着的不读，正在读的读完不存，不会把清理掉的
+    /// 目录建回来。
+    #[test]
+    #[cfg(unix)]
+    fn image_reads_stop_after_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG one".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let started = clip.borrow().png_started.clone();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        {
+            let mut c = clip.borrow_mut();
+            c.change_count += 1;
+            c.png = Some(b"\x89PNG two".to_vec());
+            c.png_gate = None;
+        }
+        app.perform(Action::Paste);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while started.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the first read never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.shutdown();
+        gate.open();
+        // 给读图线程一点时间：没停下的话第二张会读，第一张会存。
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !tmp.path().join("Kelp").exists(),
+            "nothing written after shutdown"
+        );
     }
 
     /// 剪贴板换了图再按 ⌘V：只有一个读图线程，后一张等前一张读完才读，按按下的顺序粘贴。
