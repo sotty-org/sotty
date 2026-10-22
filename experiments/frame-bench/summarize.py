@@ -7,6 +7,10 @@
 
 窗口被点成 key（focused 到 unfocused，光标闪烁会带来帧）或者被遮挡（occluded 到 visible，不画帧）
 的时段是干扰：测量时用户可能点到窗口。这些时段从每一段里去掉，"去掉的秒数"一列标出去掉了多少。
+
+frame 记录带 `win`（窗口编号）时，帧的几列按窗口分行；按键、CPU、tick、唤醒是整个进程的，只写在
+每段的第一行。唤醒取自 mark 上的累计计数（`wk` 中断唤醒，`idlew` 把 CPU 从空闲里叫醒的，top 的
+IDLEW），所以只在段的两头都是 mark 时才有。
 """
 
 import json
@@ -78,13 +82,47 @@ def clean(start, end, bad):
     return pieces
 
 
-def cpu_at(records, t):
-    """t 之前最后一条带 cpu 的记录的 cpu。"""
+def value_at(records, t, key):
+    """t 之前最后一条带 key 的记录的值。"""
     best = None
     for r in records:
-        if "cpu" in r and r["t"] <= t:
-            best = r["cpu"]
+        if key in r and r["t"] <= t:
+            best = r[key]
     return best
+
+
+def rate(records, pieces, secs, key):
+    """各个干净区间里 key 的累计值涨了多少，按秒平均。区间两头有一头读不到就是 None。"""
+    used = []
+    for a, b in pieces:
+        v0, v1 = value_at(records, a, key), value_at(records, b, key)
+        if v0 is None or v1 is None:
+            return None
+        used.append(v1 - v0)
+    return sum(used) / secs if used and secs > 0 else None
+
+
+def frame_columns(frames, pieces):
+    """一个窗口（或者不分窗口时全部）的帧在这一段里的几列。"""
+    shown = [r for r in frames if r["ok"]]
+    slack = [r["slack"] for r in frames if "slack" in r]
+    # 帧间隔只在同一个干净区间里算，不跨过去掉的时段。
+    gaps = [
+        b["t"] - a["t"]
+        for a0, a1 in pieces
+        for piece in [[r for r in shown if a0 <= r["t"] < a1]]
+        for a, b in zip(piece, piece[1:])
+    ]
+    return {
+        "frames": len(shown),
+        "failed": len(frames) - len(shown),
+        "gap50": pct(gaps, 50),
+        "gap99": pct(gaps, 99),
+        "dur50": pct([r["dur"] for r in frames], 50),
+        "dur99": pct([r["dur"] for r in frames], 99),
+        "slack50": pct(slack, 50),
+        "late": sum(1 for s in slack if s < 0),
+    }
 
 
 def summarize(path):
@@ -92,27 +130,15 @@ def summarize(path):
     frontend = next((r.get("frontend") for r in records if r["ev"] == "start"), "?")
     rows = []
     bad = disturbed(records, max(r["t"] for r in records))
+    # 记录里出现过的窗口；frame 不带 win 时只有 None 一个。
+    wins = sorted({r.get("win") for r in records if r["ev"] == "frame"}, key=str) or [None]
     for name, start, end in phases(records):
         pieces = clean(start, end, bad)
         inside = [r for r in records if any(a <= r["t"] < b for a, b in pieces)]
         frames = [r for r in inside if r["ev"] == "frame"]
-        shown = [r for r in frames if r["ok"]]
         keys = [r["lat"] for r in inside if r["ev"] == "key"]
-        slack = [r["slack"] for r in frames if "slack" in r]
-        # 帧间隔只在同一个干净区间里算，不跨过去掉的时段。
-        gaps = [
-            b["t"] - a["t"]
-            for a0, a1 in pieces
-            for piece in [[r for r in shown if a0 <= r["t"] < a1]]
-            for a, b in zip(piece, piece[1:])
-        ]
         secs = sum(b - a for a, b in pieces) / 1e6
-        used = []
-        for a, b in pieces:
-            c0, c1 = cpu_at(records, a), cpu_at(records, b)
-            if c0 is not None and c1 is not None:
-                used.append(c1 - c0)
-        cpu = sum(used) / 1e4 / secs if used and secs > 0 else None
+        cpu = rate(records, pieces, secs, "cpu")
         # 一条记录的 ticks 是从上一条带 ticks 的记录（按写入的顺序，key 记录不带）起数的：上一条也在
         # 同一个干净区间里才算。
         ticks = 0
@@ -120,58 +146,80 @@ def summarize(path):
         for prev, r in zip(counted, counted[1:]):
             if any(a <= prev["t"] and r["t"] < b for a, b in pieces):
                 ticks += r.get("ticks", 0)
-        rows.append(
-            {
-                "phase": name,
-                "secs": secs,
-                "dropped": (end - start) / 1e6 - secs,
-                "fps": len(shown) / secs if secs > 0 else 0,
-                "failed": len(frames) - len(shown),
-                "gap50": pct(gaps, 50),
-                "gap99": pct(gaps, 99),
-                "dur50": pct([r["dur"] for r in frames], 50),
-                "dur99": pct([r["dur"] for r in frames], 99),
-                "keys": len(keys),
-                "key50": pct(keys, 50),
-                "key90": pct(keys, 90),
-                "key99": pct(keys, 99),
-                "slack50": pct(slack, 50),
-                "late": sum(1 for s in slack if s < 0),
-                "cpu": cpu,
-                "ticks_s": ticks / secs if secs > 0 else 0,
-            }
-        )
+        process = {
+            "keys": len(keys),
+            "key50": pct(keys, 50),
+            "key90": pct(keys, 90),
+            "key99": pct(keys, 99),
+            "cpu": None if cpu is None else cpu / 1e4,
+            "ticks_s": ticks / secs if secs > 0 else 0,
+            "wk_s": rate(records, pieces, secs, "wk"),
+            "idlew_s": rate(records, pieces, secs, "idlew"),
+        }
+        for i, win in enumerate(wins):
+            row = frame_columns([r for r in frames if r.get("win") == win], pieces)
+            row.update(
+                phase=name,
+                win="-" if win is None else str(win),
+                secs=secs,
+                dropped=(end - start) / 1e6 - secs,
+                fps=row["frames"] / secs if secs > 0 else 0,
+                process=process if i == 0 else None,
+            )
+            rows.append(row)
     marks = [r["name"] for r in records if r["ev"] == "mark"]
     return frontend, rows, marks
 
 
 def main(paths):
     print(
-        "| 文件 | 段 | 秒 | 去掉的秒数 | 上屏帧/秒 | 没上屏的帧 | 帧间隔 p50/p99 ms | 画一帧 p50/p99 ms "
-        "| 键数 | 按键到上屏 p50/p90/p99 ms | slack p50 ms（晚了的帧） | CPU % | tick/秒 |"
+        "| 文件 | 段 | 窗口 | 秒 | 去掉的秒数 | 上屏帧/秒 | 没上屏的帧 | 帧间隔 p50/p99 ms "
+        "| 画一帧 p50/p99 ms | slack p50 ms（晚了的帧） | 键数 | 按键到上屏 p50/p90/p99 ms | CPU % "
+        "| tick/秒 | 唤醒/秒 中断（空闲） |"
     )
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     notes = []
+    waits = []
     for path in paths:
         frontend, rows, marks = summarize(path)
         name = path.rsplit("/", 1)[-1]
         for r in rows:
-            cpu = "-" if r["cpu"] is None else f"{r['cpu']:.2f}"
             slack = "-" if r["slack50"] is None else f"{ms(r['slack50'])}（{r['late']}）"
+            p = r["process"]
+            if p is None:
+                process = "〃 | 〃 | 〃 | 〃 | 〃"
+            else:
+                cpu = "-" if p["cpu"] is None else f"{p['cpu']:.2f}"
+                wake = (
+                    "-"
+                    if p["wk_s"] is None
+                    else f"{p['wk_s']:.1f}（{p['idlew_s']:.1f}）"
+                )
+                process = (
+                    f"{p['keys']} | {ms(p['key50'])} / {ms(p['key90'])} / {ms(p['key99'])} "
+                    f"| {cpu} | {p['ticks_s']:.1f} | {wake}"
+                )
             print(
-                f"| {name}（{frontend}） | {r['phase']} | {r['secs']:.1f} | {r['dropped']:.1f} "
-                f"| {r['fps']:.1f} "
+                f"| {name}（{frontend}） | {r['phase']} | {r['win']} | {r['secs']:.1f} "
+                f"| {r['dropped']:.1f} | {r['fps']:.1f} "
                 f"| {r['failed']} | {ms(r['gap50'])} / {ms(r['gap99'])} "
-                f"| {ms(r['dur50'])} / {ms(r['dur99'])} | {r['keys']} "
-                f"| {ms(r['key50'])} / {ms(r['key90'])} / {ms(r['key99'])} "
-                f"| {slack} | {cpu} | {r['ticks_s']:.1f} |"
+                f"| {ms(r['dur50'])} / {ms(r['dur99'])} | {slack} | {process} |"
             )
         state = [m for m in marks if m in ("occluded", "visible", "focused", "unfocused")]
         if state:
             notes.append(f"- {name}: {', '.join(state)}")
+        stuck = [m for m in marks if m in ("unsettled", "unechoed")]
+        if stuck:
+            waits.append(f"- {name}: {', '.join(stuck)}")
     if notes:
         print("\n窗口状态变化（focused、occluded 的时段已经从各段里去掉）：")
         print("\n".join(notes))
+    if waits:
+        print(
+            "\n脚本等 shell 等到了上限（unsettled：没等到提示符；unechoed：打的字没回显），"
+            "这些文件的数字不可信："
+        )
+        print("\n".join(waits))
 
 
 if __name__ == "__main__":

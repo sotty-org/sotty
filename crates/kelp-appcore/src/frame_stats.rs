@@ -144,9 +144,14 @@ impl FrameStats {
         let t = self.us(Instant::now());
         let cpu = cpu_us();
         let ticks = std::mem::take(&mut self.ticks);
-        self.line(format_args!(
-            r#"{{"ev":"mark","t":{t},"name":"{name}","cpu":{cpu},"ticks":{ticks}}}"#
-        ));
+        match wakeups() {
+            Some((idle, interrupt)) => self.line(format_args!(
+                r#"{{"ev":"mark","t":{t},"name":"{name}","cpu":{cpu},"ticks":{ticks},"wk":{interrupt},"idlew":{idle}}}"#
+            )),
+            None => self.line(format_args!(
+                r#"{{"ev":"mark","t":{t},"name":"{name}","cpu":{cpu},"ticks":{ticks}}}"#
+            )),
+        }
     }
 
     pub(crate) fn flush(&mut self) {
@@ -210,6 +215,30 @@ fn cpu_us() -> i64 {
     }
     let us = |tv: libc::timeval| tv.tv_sec * 1_000_000 + i64::from(tv.tv_usec);
     us(usage.ru_utime) + us(usage.ru_stime)
+}
+
+/// 进程到现在的唤醒次数（累计）：(把 CPU 从空闲里叫醒的, 所有中断唤醒)，取自
+/// `proc_pid_rusage` 的 `ri_pkg_idle_wkups`、`ri_interrupt_wkups`（top 的 IDLEW 是前一个）。
+/// 【实测】每 100 ms 睡醒一次的进程每 2 秒中断唤醒 19–20 次，空闲唤醒 0；每 1 ms 一次的
+/// 1579–1604 次，空闲唤醒 9–196 次（系统负载 5–10）。空闲唤醒只在 CPU 本来闲着时才算，随系统负载
+/// 变，只当旁证；中断唤醒和定时器一一对应。
+#[cfg(target_os = "macos")]
+fn wakeups() -> Option<(u64, u64)> {
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // SAFETY: flavor 是 V2，缓冲区就是 rusage_info_v2，只写它。
+    let ok = unsafe {
+        libc::proc_pid_rusage(
+            std::process::id() as libc::c_int,
+            libc::RUSAGE_INFO_V2,
+            (&raw mut info).cast(),
+        )
+    } == 0;
+    ok.then_some((info.ri_pkg_idle_wkups, info.ri_interrupt_wkups))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wakeups() -> Option<(u64, u64)> {
+    None
 }
 
 /// `CLOCK_UPTIME_RAW`，秒：和 `CACurrentMediaTime`（display link 的时间戳）同一个时基。
@@ -287,6 +316,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// mark 带着进程累计的唤醒次数：两条 mark 之间睡醒 50 次，中断唤醒至少多出 50 次。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn marks_count_the_wakeups_in_between() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stats = FrameStats::new();
+        stats.open(Some(&dir.path().join("state.toml")), "swift");
+        stats.mark("idle");
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        stats.mark("typing");
+        drop(stats);
+        let lines = lines(dir.path());
+        let count = |name: &str, key: &str| {
+            let mark = lines.iter().find(|l| l["name"] == name).unwrap();
+            mark[key]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{key} in {mark}"))
+        };
+        let woke = count("typing", "wk") - count("idle", "wk");
+        assert!(woke >= 50, "{woke}");
+        assert!(count("typing", "idlew") >= count("idle", "idlew"));
     }
 
     #[test]
