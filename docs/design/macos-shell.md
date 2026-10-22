@@ -1168,7 +1168,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - Rust 执行时发 app 效果 `NEW_WINDOW = 29`，ABI 版本加 1。
   - Swift 收到后建 NSWindow 和 view，调 `kelp_window_new`（chrome 按配置填），显示，`set_titlebar`。
   - Rust 在这个窗口第一次 `set_titlebar`（定下网格时）发现它没有 tab，就开一个 tab。第一个窗口仍由 `kelp_app_start` 开 tab，两条路不重复。
-- 新窗口第一个 tab 的工作目录：和 New Tab 用同一套规则，从 key window 的焦点 pane 取。没有 key window 时用 home。
+- 新窗口第一个 tab 的工作目录：和 New Tab 用同一套规则，从发出 New Window 的那个窗口的焦点 pane 取；没有窗口时用 home。经 seed 传给新窗口，见第 9 节（原来写的是从 key window 取，第 9 节改了）。
 - `kelp_window_new` 不再拒绝第二个窗口。窗口大小沿用 Swift 的默认值；状态文件里没有窗口尺寸，4b 不加。
 - `CLOSE_WINDOW = 25` 已经预留，4b 开始用：Rust 判定一个窗口要关时发它。Swift 收到后关窗，再调 `kelp_window_free`。
 
@@ -1249,6 +1249,76 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
    - kelp-ffi：ffi.rs 端到端开两个窗口、关一个。
    - Swift：kelp-e2 写进程内测试。
 4. kelp-e2 的 Swift 部分：处理 `NEW_WINDOW` 和 `CLOSE_WINDOW`，管多个 window controller，Window 菜单。ABI 定了就能并行。
+
+**9. 第 2 步的细化**（kelp-d9 起草，kelp-f6 定，2026-10-22；代码等第 1 步合进 main 再动）
+
+- **seed：新窗口一开始放什么**
+  - Session 记 `window_seeds: HashMap<u64, (Seed, Instant)>`。`Seed` 有两种：
+    - `Cwd(Option<PathBuf>)`：开一个 tab，工作目录是这个，None 时用 home；
+    - `Tab(TabId)`：把这个 tab 挪过来，不另开 tab（4a-6 拖出窗口开新窗口时用，见下面"窗口之间移动 tab"）。
+  - 发 `NEW_WINDOW` 时分配一个 seed id，从 1 开始递增，0 表示没有。效果数据用 `data.id`。
+  - `kelp_window_config_s` 末尾加 `uint64_t seed`：size 56，seed 在 48。Swift 建窗口时把收到的 id 原样传回来；Swift 自己开的窗口传 0，开一个工作目录在 home 的 tab。
+  - attach 成功时按 id 取走 seed，id 不在表里时按 0 处理。attach 失败时 Rust 按 id 丢掉那个 seed，Swift 关掉那个 NSWindow。不依赖"收到效果就当场建窗口"这个顺序（kelp-f6 定）。
+  - 上限：同时最多 8 个；超过 10 s 没取走的，在下次分配时丢掉，记 warn。建窗口一直失败时，表不会一直涨。
+  - `Seed::Tab` 的 tab 在被取走之前一直留在原来的窗口里，不会悬空。
+    - seed 过期：tab 不动。
+    - 原来的窗口先关了：tab 跟着它一起关。新窗口 attach 时找不到这个 tab，就开一个工作目录在 home 的 tab。
+  - seed 在新窗口第一次定下网格时生效（`laid_out` 从 false 变成 true，这时还没有 tab）。第一个窗口仍由 `Session::start` 开 tab，两条路不重复。
+- **`Action::NewWindow`**
+  - 范围是 app，菜单 File 下的 "New Window"，⌘N。
+  - 用 `perform_app` 执行：
+    - 从窗口来的命令：`Seed::Cwd(那个窗口焦点 pane 的工作目录)`，取法照 `new_tab_cwd`；
+    - 没有窗口时：`Seed::Cwd(None)`。
+  - 前端说明能不能开新窗口，菜单校验用：Swift 能，winit 不能，在 winit 下这一项灰掉。
+  - 效果号用下一个空号（29 或 30，和 4a-6 的 `BEGIN_PANE_DRAG` 谁先合谁拿）。和 `kelp_window_command`、`kelp_window_validate_command`、`kelp_window_config_s.seed` 放在同一个 ABI 版本里。
+- **关单个窗口**
+  - `close_requested(win)` 只数这个窗口里忙着的 tab（`busy_tab_count_in(win)`）：
+    - 是 0 就直接 `close_window(win)`；
+    - 不是 0 就在这个窗口上挂 `Pending::CloseWindow(win)`。标题是完整的句子，用 sentence-style 加问号，例如 "Close this window?"；按钮用 title-style。最终文案由 kelp-d9 和 kelp-e2 定。
+  - `close_window(win)`：
+    - 关掉这个窗口的所有 tab 和 pane（drop 时 PTY 线程挂断子进程，主线程不等）；
+    - 撤掉这个窗口上挂着的其他确认，按取消回答；
+    - 不是最后一个窗口：发 `CLOSE_WINDOW`；
+    - 是最后一个窗口：直接按"已确认退出"处理，不再问一次。
+  - 关掉一个窗口的最后一个 tab：还有别的窗口时 `close_window(win)`，不用确认；只剩它时照旧退出。【事实】现在发 Quit 的有两处：开 tab 失败、关 tab。
+  - ⌘Q 和系统发起的退出：数所有窗口（`busy_tab_count` 已经是这样）。确认挂在 key window 上，没有 key window 时挂在第一个窗口上（`quit_asking` 现在用的是 `first_id()`）。
+  - `detach_window` 兜底：关掉这个窗口还剩的 tab 和 pane。这样已经脱离窗口的 tab 就不会被 `busy_tab_count` 漏掉。
+  - `held_keys` 按窗口记，失焦时只松开那个窗口的键。
+- **窗口之间移动 tab**（为 4a-6 跨窗口拖放做准备，第 2 步只做 Session 这一层）
+  - `Session::move_tab(tab, dst, index)`：
+    - index 是插在哪一格（0..=n），和 `kelp_pane_move_to_tab` 的含义一样；
+    - pane 和树按全局的 TabId、PaneId 存，只是换一个 TabList，PTY 不重启。
+  - 源窗口里跟这个 tab 有关的状态要清掉：
+    - `pressed_close`、`tab_presses`、`tab_drag`；
+    - 这个 tab 的就地改名：结束编辑；
+    - 属于它的 `Pending::CloseTab`、`ClosePane`：撤掉，按取消回答；
+    - `split_drag`、选区拖动、`autoscroll_at`、`scroll_seen`；
+    - 被移走的是活动 tab、而且有预编辑时，取消预编辑；
+    - 指着它的 `context_target` 清掉。
+  - 源窗口空了：`close_window(src)`。这时什么都没关，不用确认。
+  - 目标窗口：relayout，pane 按目标窗口的网格 resize；新来的 tab 成为活动 tab；两个窗口各自发 `TABS_CHANGED`。
+  - 内嵌图片：【读源码】每帧的 `ImagePlacement` 都带着 `Arc<ImageData>`，目标窗口的 renderer 第一次画时自己解码，不用迁移纹理。【推断】移过去的第一帧图片可能空一下。
+  - ABI（`kelp_tab_move_to_window`、拖出窗口开新窗口）放到 4a-6 再加（kelp-f6 定）。`kelp_pane_move_to_tab` 按全局的 PaneId 找 pane，到时候放开跨窗口就行，签名不用改。
+- **第 2 步新增的测试**（第 8 节的照做）：
+  - seed：
+    - 取到对的工作目录；
+    - id 为 0 和未知 id 都开 home；
+    - attach 失败时丢掉 seed；
+    - 上限和过期；
+    - `Seed::Tab` 把 tab 挪过来；tab 已经关了时开 home。
+  - 关窗口：
+    - 只数这个窗口的 tab；
+    - 取消以后什么都不关；
+    - 关最后一个 tab 时只关这个窗口，或者退出；
+    - detach 兜底。
+  - 退出：确认挂在 key window 上。
+  - `move_tab`：
+    - PaneId 和进程不变；
+    - 源窗口的状态被清掉，空了就关掉；
+    - index 的换算；
+    - 两个窗口都发 `TABS_CHANGED`。
+  - kelp-ffi 的 ffi.rs 端到端开两个窗口、关一个，跑完用 ps 对比 login 的数量。
+  - 每一项都做变异核对。【推断】Rust 部分 2.5–3 天。
 
 **第 0 阶段的 7 步**（kelp-99 定，每步单独合进 main）：
 
