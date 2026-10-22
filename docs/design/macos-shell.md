@@ -881,7 +881,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - New Tab 在每个位置都有（侧栏里不放，和 kelp-ac 定的），点了调 `kelp_tab_new`。
   - tab 条只给宽度的下限（≥ 120）。【实测】这样 toolbar 把它当成能伸缩的 item，填满红绿灯和 New Tab 之间（800 pt 的窗口里是 x 96–728）；给了想要的宽度（低优先级的 `== 10000`）时，整个被挤进溢出菜单。
   - 每个窗口的 toolbar 用不同的 identifier。【实测】identifier 一样时 AppKit 会互相同步，另一个窗口插 item 时这里也跟着插，再插就抛 `NSInternalInconsistencyException`（从 Rust 的效果回调里抛出时进程 abort）。不让用户自定义、不存配置，所以 identifier 不用固定。
-- 4a-6 计划草稿【待定】：把 pane 拆出来变成 tab。
+- 4a-6 计划（kelp-f6 同意了下面四步，2026-10-22；ABI 草案【待定】，等 kelp-d9 对齐）：把 pane 拆出来变成 tab。
   - 分工：Rust 侧由 kelp-d9 在 4b-vec 之后做，加一个调用，大致是 `kelp_pane_move_to_tab(win, pane, index)`，ABI 版本号谁先合谁拿。Swift 侧归 kelp-e2。
   - 第一步，不拖：菜单命令 "Move Pane to New Tab"，pane 的右键菜单里也放一项。这两处都是 Rust 的菜单 spec 和右键菜单内容（`POPUP_MENU`），Swift 不用改。tab 只有一个 pane 时这一项灰掉。
   - 第二步，拖动的起点。在终端区按下拖动本来是选文字，所以要另一个起点。别人的做法（只读了文档和发布说明，没看代码）：
@@ -893,6 +893,26 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 要 kelp-d9 一起定的 ABI：`BEGIN_PANE_DRAG` 效果、`kelp_pane_move_to_tab`、菜单命令。
   - 第三步，接收：侧栏的列表（NSTableView 的拖放，只收插在两行之间，不收落在某一行上）和顶部 tab 条，接 Kelp 自定义的 pasteboard 类型（内容是窗口和 pane id），松手时调 `kelp_pane_move_to_tab`。别的窗口的 pane 先不收；拖到窗口外面松手就取消，pane 滑回原处。等 4b 做完，再支持拖到别的窗口、拖出窗口开新窗口。
   - 只在 Native 下做，Drawn 不做（Mac first）。
+  - kelp-f6 补充：抓手不能挡住终端内容，只在鼠标靠近时显示，盖在 pane 的边距上，不压文字。尺寸由 kelp-e2 和 kelp-d9 定。
+  - ABI 草案（kelp-e2 起草，【待定】，等 kelp-d9 对齐；编号和 ABI 版本号谁先合谁拿）：
+    ```c
+    /* 把 pane 从它的 tab 里拆出来，成为新 tab，插在 index（夹到最后），新 tab 成为活动 tab。
+     * pane 是它的 tab 里唯一的 pane 时，等于把这个 tab 挪到 index（kelp_tab_move）。pane 不在这个
+     * 窗口里时什么都不做，记 debug。 */
+    void kelp_pane_move_to_tab(kelp_window_t win, uint64_t pane, size_t index);
+
+    /* KELP_EFFECT_BEGIN_PANE_DRAG（下一个空的号，现在是 29）：在抓手上按下了。只在
+     * kelp_window_mouse_button 的按下里同步发出，Swift 当场用这次 mouseDown 调
+     * beginDraggingSession。发出时 Rust 已经把这次按下当成结束：不选文字、不报给程序，之后
+     * 收不到 mouseUp 也不会以为键还按着（拖动期间 AppKit 不把鼠标事件交给 view）。 */
+    typedef struct {
+        uint64_t pane;
+        kelp_rect_s rect;   /* pane 在 view 里的矩形，pt，左上角为原点。拖动图像用 */
+    } kelp_pane_drag_s;
+    ```
+    - 菜单命令 Move Pane to New Tab：Rust 的菜单 spec 里加一项（和分屏的命令放在一起），pane 的右键菜单（`POPUP_MENU`）里也加；tab 只有一个 pane 时灰掉。新 tab 插在当前 tab 后面。
+    - 抓手只在 Native 下由 Rust 画。尺寸和位置在 pane 的上边距里，鼠标进到 pane 顶边附近时显示（距离【待定】）。
+    - Swift 侧：pasteboard 类型 `com.kelp.pane`，内容是 pane id；`NSDraggingSource` 是发起拖动的那个窗口，接收方只收同一个窗口的（4b 之前）。拖动图像先用 pane 的标题画一个圆角矩形，不截 Metal 的画面：【事实】Kelp 给 surface 配的 usage 只有 `RENDER_ATTACHMENT`（kelp-render `renderer.rs`），【推断】wgpu 这时把 `framebufferOnly` 设成 true，drawable 读不回来。要 pane 的画面做拖动图像，得让 Rust 另画一份离屏的（renderer 里已有带 `COPY_SRC` 的离屏纹理），第一版不做。
   - 来源：[Ghostty 1.3.0 发布说明](https://ghostty.org/docs/install/release-notes/1-3-0)、[1.3.1 发布说明](https://ghostty.org/docs/install/release-notes/1-3-1)、[Ghostty PR #10090](https://github.com/ghostty-org/ghostty/pull/10090)、[iTerm2 General Usage](https://iterm2.com/documentation-general-usage.html)、[iTerm2 issue #4714](https://gitlab.com/gnachman/iterm2/-/issues/4714)、[2011 年的博客](https://marc-abramowitz.com/archives/2011/12/19/iterm2-how-to-unsplit-a-pane-back-to-a-tab-or-window/)、[Apple Terminal 快捷键](https://support.apple.com/guide/terminal/trmlshtcts)。
 
 ### 3.7 字符串、内存、错误
