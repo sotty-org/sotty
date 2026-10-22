@@ -282,7 +282,7 @@
   - 换成上方布局、换窗口、退出时，`sidebar_anim` 当场清掉，不等下一帧画的时候才清。
 - **收起时点击按终点算**：收起的 200 ms 里，点击、悬停按终点（已收起）的布局算，点在还看得见的侧栏 tab 上会落进终端。这是有意的：动画很短，按画面算点击要让命中测试也跟着动画走，不值得。
 - **跟着显示器刷新走**：动画中途每画完一帧就再要一帧，不自己定时。surface 用 Fifo，present 按刷新率放行。窗口被遮挡时不画，回来时动画已经过点，直接画终点。
-- **减弱动态效果**：系统开了"减弱动态效果"时直接到位。前端每轮事件读一次 `NSWorkspace.accessibilityDisplayShouldReduceMotion`（`kelp_platform::reduce_motion`），推给 `Session::set_reduce_motion`。【实测】release 构建下，第一次读约 2 ms（建 NSWorkspace），之后每次约 8 ns。
+- **减弱动态效果**：系统开了"减弱动态效果"时直接到位。前端每轮事件把缓存的值（`DisplayOptionsObserver::reduce_motion`）推给 `Session::set_reduce_motion`。缓存和"减少透明度"共用一个观察者（kelp-render.md §7.6）：建观察者时读一次 `NSWorkspace.accessibilityDisplayShouldReduceMotion`，之后只在 `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification` 里更新，SDK 的 NSAccessibility.h 写明这个选项变了也发这个通知（kelp-f6 2026-10-22 定）。以前是每轮现查，【实测】release 下第一次约 2 ms，之后每次约 8 ns；改成缓存是为了和"减少透明度"一致，不是为了性能。
 - **性能**【实测】：
   - 条件：4K 离屏（3840×2160，2x），网格 211×68，每个 pane 都是真实的 kelp-vt 内核，铺满一屏带颜色的字。量的是 `render()` 这一帧在主线程上的 CPU 时间（`CLOCK_THREAD_CPUTIME_ID`），包括侧栏重建和网格实例整份重建，不含等 drawable 的时间。
   - 离屏时墙钟每帧约 8.2 ms，被 drawable 的节奏卡住，静止帧也一样，所以改量 CPU 时间。
@@ -550,7 +550,7 @@ pub unsafe fn inline_text_field(ns_view, rect: Rect, font: InlineFieldFont, init
    - ⌘T 新开 tab，⌘W 关掉当前 tab；⌘⇧] 和 ⌘⇧[ 切换 tab；
    - ⌘, 打开 Settings，⌘⇧, 重载配置（会提示），两个不串；
    - 分屏（命令表里有了以后）：⌘D 和 ⌘⇧D 各做各的，Caps Lock 开着时按 ⌘D 也不会变成 ⌘⇧D 的那个；
-   - Zoom Pane 的 ⌘⇧↩ 挂进菜单以后：按 ⌘⇧↩ 放大 pane；只按 ⌘↩ 不放大，菜单栏标题不闪。
+   - Window 菜单里 Zoom Pane 显示 ⌘⇧↩；按 ⌘⇧↩ 放大 pane；只按 ⌘↩ 不放大，菜单栏标题不闪。
 23. 侧栏展开、收起的动画（§4.3）。左侧、右侧布局各试一遍：
    - 点开关、按 ⌃⌘S、点 View 菜单里的那一项：侧栏滑进滑出，大约 0.2 秒，开头快、收尾慢，不闪、不跳；
    - 左侧布局：网格贴着侧栏的右边一起移，中间不露缝；网格的上边也是慢慢移的（收起时下移、展开时上移一条），第一帧不跳；开关和 "+" 跟着侧栏走，停在红绿灯右边，不会突然出现或消失；

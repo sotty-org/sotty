@@ -231,11 +231,6 @@ pub fn double_click_interval() -> std::time::Duration {
     std::time::Duration::from_secs_f64(secs.clamp(0.1, 5.0))
 }
 
-/// 系统设置里的"减弱动态效果"（辅助功能 → 显示）。开着时界面上的动画直接到位。
-pub fn reduce_motion() -> bool {
-    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
-}
-
 /// 设置窗口背景色（sRGB）。内容还没画出来时（比如 live resize 的边缘）露出的就是它，
 /// 设成主题的终端背景色，避免闪一下系统默认的白色或灰色。
 ///
@@ -287,23 +282,40 @@ pub unsafe fn in_native_fullscreen(ns_view: NonNull<c_void>) -> bool {
         .is_some_and(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen))
 }
 
-/// 系统设置 → 辅助功能 → 显示 → 减少透明度。
-fn reduce_transparency() -> bool {
-    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
+/// Kelp 用到的辅助功能显示选项（系统设置 → 辅助功能 → 显示）。
+#[derive(Clone, Copy)]
+struct DisplayOptions {
+    reduce_transparency: bool,
+    reduce_motion: bool,
 }
 
-/// 辅助功能的显示选项（包括"减少透明度"）的观察者，drop 时注销。"减少透明度"建观察者时读一次，
+impl DisplayOptions {
+    fn read() -> Self {
+        let workspace = NSWorkspace::sharedWorkspace();
+        Self {
+            reduce_transparency: workspace.accessibilityDisplayShouldReduceTransparency(),
+            reduce_motion: workspace.accessibilityDisplayShouldReduceMotion(),
+        }
+    }
+}
+
+/// 辅助功能的显示选项（"减少透明度"、"减弱动态效果"）的观察者，drop 时注销。建观察者时读一次，
 /// 之后只在通知里更新，前端每轮读缓存，不再问系统。
 pub struct DisplayOptionsObserver {
     center: Retained<NSNotificationCenter>,
     token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
-    reduce_transparency: Rc<Cell<bool>>,
+    options: Rc<Cell<DisplayOptions>>,
 }
 
 impl DisplayOptionsObserver {
     /// 系统开了"减少透明度"（缓存的值）。透明背景这时退回不透明（kelp-render.md §7.6）。
     pub fn reduce_transparency(&self) -> bool {
-        self.reduce_transparency.get()
+        self.options.get().reduce_transparency
+    }
+
+    /// 系统开了"减弱动态效果"（缓存的值）。界面上的动画这时直接到位（kelp-shell.md §4.3）。
+    pub fn reduce_motion(&self) -> bool {
+        self.options.get().reduce_motion
     }
 }
 
@@ -317,13 +329,14 @@ impl Drop for DisplayOptionsObserver {
 
 /// 辅助功能的显示选项变了时，在主线程上更新缓存，再调 `changed`。用户在系统设置里改的时候
 /// Kelp 多半不在前台，事件循环不一定醒，`changed` 负责叫醒它，前端再读
-/// [`DisplayOptionsObserver::reduce_transparency`]。
+/// [`DisplayOptionsObserver::reduce_transparency`]、[`DisplayOptionsObserver::reduce_motion`]。
+/// 两个选项变了都发同一个通知（SDK 的 NSAccessibility.h）。
 pub fn observe_display_options(changed: impl Fn() + 'static) -> DisplayOptionsObserver {
     let center = NSWorkspace::sharedWorkspace().notificationCenter();
-    let cached = Rc::new(Cell::new(reduce_transparency()));
+    let cached = Rc::new(Cell::new(DisplayOptions::read()));
     let update = cached.clone();
     let block = RcBlock::new(move |_: NonNull<NSNotification>| {
-        update.set(reduce_transparency());
+        update.set(DisplayOptions::read());
         changed();
     });
     // SAFETY: 在 main queue 上回调，block 不会跑到别的线程；名字是 AppKit 的常量。
@@ -338,7 +351,7 @@ pub fn observe_display_options(changed: impl Fn() + 'static) -> DisplayOptionsOb
     DisplayOptionsObserver {
         center,
         token,
-        reduce_transparency: cached,
+        options: cached,
     }
 }
 

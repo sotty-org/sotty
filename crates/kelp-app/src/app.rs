@@ -242,7 +242,7 @@ pub struct App {
     /// 给菜单的 validateMenuItem 用的状态快照，每轮事件之后同步。
     #[cfg(target_os = "macos")]
     menu_state: Rc<MenuState>,
-    /// 缓存"减少透明度"，变了时叫醒事件循环（`sync_force_opaque` 再读缓存）。
+    /// 缓存"减少透明度"和"减弱动态效果"，变了时叫醒事件循环（`about_to_wait` 再读缓存）。
     #[cfg(target_os = "macos")]
     display_options: Option<kelp_platform::DisplayOptionsObserver>,
 }
@@ -406,7 +406,7 @@ impl App {
         });
         #[cfg(target_os = "macos")]
         {
-            // 用户在系统设置里改"减少透明度"时 Kelp 多半不在前台，事件循环不一定醒，靠它叫醒。
+            // 用户在系统设置里改"减少透明度"、"减弱动态效果"时 Kelp 多半不在前台，事件循环不一定醒，靠它叫醒。
             // 发 RenderWake 只是为了叫醒（顺带重画一帧），about_to_wait 里再读它缓存的值。
             let main_tx = self.session.main_tx();
             self.display_options = Some(kelp_platform::observe_display_options(move || {
@@ -736,9 +736,6 @@ impl App {
         }
         self.session
             .set_double_click_interval(crate::mouse_input::multi_click());
-        #[cfg(target_os = "macos")]
-        self.session
-            .set_reduce_motion(kelp_platform::reduce_motion());
         if let Err(err) = self.create_window(event_loop) {
             log::error!("failed to create window: {err:#}");
             event_loop.exit();
@@ -937,8 +934,9 @@ impl ApplicationHandler<()> for App {
         self.session
             .set_double_click_interval(crate::mouse_input::multi_click());
         #[cfg(target_os = "macos")]
-        self.session
-            .set_reduce_motion(kelp_platform::reduce_motion());
+        if let Some(options) = &self.display_options {
+            self.session.set_reduce_motion(options.reduce_motion());
+        }
         let wake = self.session.tick(Instant::now());
         #[cfg(target_os = "macos")]
         self.sync_menu_state();

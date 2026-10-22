@@ -331,3 +331,42 @@ fn dch_row0_after_history_head_across_pages() {
     }
     assert!(bad.is_empty(), "垫这么多行时 kelp ≠ ghostty：{bad:?}");
 }
+
+/// 计数参数显式写 0（差异清单 zero-count-as-one）：kelp 跟 xterm 和 alacritty 按 1 处理，libghostty 对这几个
+/// 什么都不做。写 1 时两边一致，所以差别只在 0 上。libghostty 改成按 1 处理时第二个断言会失败，那时删掉这条差异。
+#[test]
+fn zero_count_is_one() {
+    let mut setup: String = (0..10)
+        .map(|i| format!("{i}abcdefghijklmnop\r\n"))
+        .collect();
+    setup.push_str("tail\x1b[3;8H");
+    let run = |op: &str| {
+        let s = format!("{setup}{op}Q");
+        let (mut k, mut g) = pair();
+        k.feed(s.as_bytes());
+        g.feed(s.as_bytes());
+        (k, g)
+    };
+    let (_, mut untouched) = run("");
+    for f in ['I', 'L', 'M', 'P', 'S', 'T', 'Z', 'a', 'e'] {
+        let (mut k0, mut g0) = run(&format!("\x1b[0{f}"));
+        let (mut k1, mut g1) = run(&format!("\x1b[1{f}"));
+        let none = |d: Vec<_>| d.is_empty();
+        assert!(
+            none(diff_with_history(&mut k0, &mut k1, Compare::default())),
+            "CSI 0 {f}：kelp 和 CSI 1 {f} 一样"
+        );
+        assert!(
+            none(diff_with_history(
+                &mut g0,
+                &mut untouched,
+                Compare::default()
+            )),
+            "CSI 0 {f}：libghostty 什么都不做"
+        );
+        assert!(
+            none(diff_with_history(&mut k1, &mut g1, Compare::default())),
+            "CSI 1 {f}：kelp 和 libghostty 一样"
+        );
+    }
+}

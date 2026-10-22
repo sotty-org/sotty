@@ -438,7 +438,7 @@ kelp_string_s kelp_window_text_in_range(kelp_window_t, uint64_t loc, uint64_t le
   - 菜单的 key equivalent【实测，进程内合成 NSEvent 走 `NSMenu::performKeyEquivalent`，照 kelp-platform `tests/macos_menu.rs` 的做法，2026-10-21 kelp-99】：
     - AppKit 拿 `charactersIgnoringModifiers` 去比，它不忽略 Shift。所以带 Shift 的字母要写成大写（⇧⌘D 写 "D" 加 Shift。写成 "d" 加 Shift 的话，按 ⇧⌘D 匹配不上，按 ⌘D 反而会触发它，因为 AppKit 也不检查事件少了 Shift），带 Shift 的符号写 Shift 之后的字符（"<"、"{"）。appcore 的命令表已经这样写，菜单照表里的字符建，不要再转小写。
     - Option、Control 是严格比的：⌘⌥↑、⌘⌃↑ 不会和 ⌘↑ 互相抢，⌘⌃= 不会和 ⌘= 互相抢。
-    - 事件少了 Shift 照样命中：带 Shift 的 "{" 项，不带 Shift 的 "{" 事件也触发。Shift 改变不了的键（回车）因此不能带 Shift 装进菜单，否则 ⌘⇧↩ 会连 ⌘↩ 一起拿走。现在 Zoom Pane 的菜单项不显示快捷键，⌘⇧↩ 走键盘路径（`commands::key_equivalent`）。【待做，kelp-e2，p10k 之后】在 `menuHasKeyEquivalent:forEvent:target:action:` 或 `performKeyEquivalent` 里严格比较 Shift，做好后菜单再显示它（orchestrator 定）。
+    - 事件少了 Shift 照样命中：带 Shift 的 "{" 项，不带 Shift 的 "{" 事件也触发。Shift 改变不了的键（回车）带 Shift 装进菜单的话，⌘⇧↩ 会连 ⌘↩ 一起拿走。【已做】kelp-platform 的 `KelpMainMenu` 在 `performKeyEquivalent:` 里严格比较 Shift（kelp-shell.md §10.3"修饰键严格匹配"），Zoom Pane 的菜单项因此显示 ⌘⇧↩。
   - Cmd 组合键的 keyUp 用本地监视器补；
   - 关掉 `ApplePressAndHoldEnabled`；
   - 组字期间吞掉 C0 控制字符。

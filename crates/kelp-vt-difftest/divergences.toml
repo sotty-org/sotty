@@ -329,3 +329,23 @@ kelp = "own"
 reason = "kelp 跟 Ghostty app 一样缺省清：Kelp 自带的 zsh 集成发不带参数的 133;A，zle 收到 SIGWINCH 会重画提示符，不清的话旧提示符按新宽度折行后留在屏幕上。差分测试里 Kelp::new 调 set_prompt_redraw(false) 对齐 C API，清的规则用 redraw=1、redraw=last 的用例和随机片段比"
 status = "decided"
 found_by = "kelp-vt-reflow.md §7 决定 1；c/terminal.zig 阅读"
+
+[[divergence]]
+id = "zero-count-as-one"
+sequence = '\e[0S（同样有 \e[0T、0L、0M、0P、0I、0Z、0a、0e）'
+ghostty = "参数照原样往下传，0 就什么都不做：SU、SD、IL、DL、DCH、CHT、CBT、HPR、VPR（stream.zig 只在没写参数时补 1；insertLines、deleteLines 开头 count == 0 就返回，scrollUp 的循环跑 0 次）。同一个文件里 ICH 用 @max(1, …)，光标移动（CUU、CUD、CUF、CUB、CNL、CPL、CHA、CUP）写 0 也按 1"
+alacritty = "按 1 处理（vte 0.15 ansi.rs 的 next_param_or：参数是 0 时用缺省值）"
+kelp = "alacritty"
+reason = "跟 xterm：xterm 412 的 charproc.c 对这九个都用 one_if_default（use_default_value，参数 ≤ 0 时按 1），ctlseqs 写的也是 default = 1。libghostty 自己的 ICH 和光标移动也把 0 当 1，只有这九个不当，【推断】是漏掉了。kelp 原来就按 1，不改代码，只登记。开发人员 1 按 xterm 定，orchestrator 可推翻"
+status = "decided"
+found_by = "backlog（SU/SD）；逐个控制序列试参数 0 的探针（和 libghostty、alacritty、写 1 时比）多找出另外七个；kelp.rs zero_count_is_one 覆盖（和 libghostty、写 1 时比）"
+
+[[divergence]]
+id = "selection-follows-region-scroll"
+sequence = '选中第 2–3 行，之后 \e[1;1H\e[L（同样有 DL、SD、SU，以及 DECSTBM 局部滚动区里到底部的 LF）'
+ghostty = "IL、DL、SD 和不推进 scrollback 的 SU 只交换行，选区的两个 pin 留在原来的屏幕位置上，不清（Terminal.zig insertLines / deleteLines），选区框住的变成挪进来的别的内容。局部滚动区里到底部的 LF 把区内的 pin 跟着内容上移，顶行上的挪到滚动区上面那一行（Screen.zig cursorScrollRegionUp）。选区只有一头在动的那一段里、或者动的那一段夹在选区中间时也保留"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp 的选区是用户选中的那段文字，内容挪了就跟着挪（kelp-render.md 的锚点约定）；端点被挪出那一段，或者选区只有一部分在那一段里（一头在 scrollback、另一头在活动区也算），选中的文字已经不连续或者被删掉，就清掉，复制不出错的内容。整屏滚动和从第 1 行开始的局部滚动推进 scrollback 时，两边一样。M2 审查问题 6 定的（selection.rs rotate_selection，tests.rs selection_wide_edges_and_region_scrolls）"
+status = "decided"
+found_by = "backlog（IL、DL 清掉 scrollback 里的选区）；viewport.rs region_scroll_selection_differs_from_libghostty"
