@@ -320,7 +320,13 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - 【事实】Cocoa 的 common modes 默认包含 default、modal、event tracking 三种（《Threading Programming Guide》Run Loops 一章）。
     - 所以 wakeup 的 source 和 tick 的定时器要注册在 common modes 上，头文件里写了。
   - `kelp_window_close_requested`：转给 `Session::close_requested`。
-- 之后：输入法、菜单命令、文本查询。
+- 【已做】第三组：输入法（ABI 版本 3；kelp-f6 同意，2026-10-22）。
+  - 只做 `kelp_window_ime_preedit(win, text, sel_location, sel_length)` 和 `kelp_window_ime_commit(win, text)`。`key_is_binding` 放到菜单那组。
+  - 不加草案里的 `kelp_window_ime_rect` 查询：Swift 记下最近一次 `SET_IME_RECT`，在 firstRect 里用。这个矩形有预编辑时是插入点所在的格子，没有时是光标格子，每帧画完后才算。所以 setMarkedText 之后马上来的 firstRect 拿到的是上一帧的位置：第一次输入时是光标格子，也就是预编辑开始的地方。
+  - selectedRange 原样传 UTF-16 的值，由 Rust 换成字节偏移：越界的截到末尾，NSNotFound 时插入点在末尾，落在代理对中间的往前取整。replacementRange 不传，因为终端里没有可以替换的已提交文本。
+  - commit 的文字原样写给 pane：换行就是回车，不加 bracketed paste。【事实】Ghostty 也是这样：`insertText` 把提交的文字当作按键发出（SurfaceView_AppKit.swift:2120-2123，Ghostty 765ea37a），编码器在 legacy 和 kitty 模式下都直接写 UTF-8（key_encode.zig:549、197-200）。kelp-vt 的 `encode_text` 也是原样写，所以没有差异要登记。
+  - IME_CANCEL：Rust 已经清掉了预编辑。约定 Swift 在 discardMarkedText 期间忽略输入法同步回调的 setMarkedText 和 insertText，对应 winit 前端的 `ime_suppressed`。
+- 之后：菜单命令（含 `key_is_binding`）、文本查询。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
 
