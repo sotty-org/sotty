@@ -91,6 +91,12 @@ pub enum MainMsg {
     /// 提示 sheet 收起了（[`Sheets::ended`]）。
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     SheetEnded(u64),
+    /// 就地改名结束了（[`WindowEffect::BeginInlineEdit`] 的 `id`）：提交时带输入框里的文字，
+    /// 取消时为 None。已经丢掉的编辑回来的结果不算。
+    InlineEditEnded {
+        id: u64,
+        text: Option<String>,
+    },
     /// 右键菜单的项被选中（编号见 `context_menu`），作用在弹菜单时记下的
     /// [`ContextTarget`] 上。
     ContextCommand(crate::spec::CommandId),
@@ -164,14 +170,12 @@ fn paste_applies(tab: TabId, answer: &Answer, active: Option<TabId>) -> bool {
     *answer == Answer::Confirm && active == Some(tab)
 }
 
-/// 没有输入框的确认框。
 fn confirm_spec(title: &str, body: String, confirm_label: &str) -> DialogSpec {
     DialogSpec {
         title: title.to_owned(),
         body,
         confirm_label: confirm_label.to_owned(),
         cancel_label: "Cancel".to_owned(),
-        text: None,
     }
 }
 
@@ -268,6 +272,9 @@ struct WindowState {
     /// 之后（`tab_revealed` 对不上）先平移到露出活动 tab，见 [`tab_scroll`]。
     tab_scroll: f32,
     tab_revealed: Option<(usize, usize, Chrome)>,
+    /// 就地改名（[`Session::begin_rename`]）：开始了、还没收到结果的编辑。通常最多一个；提交了
+    /// 一个、结果还在路上时又开始下一个，会有两个。最后一个是正在编辑的。
+    renames: Vec<Renaming>,
     /// 设给窗口的最小尺寸（逻辑 pt），只在变了时才调 winit。
     min_size: (f32, f32),
     /// 当前设在 view 上的原生 tooltip（见 `update_tooltip`），只在变化时才调 AppKit。
@@ -344,6 +351,8 @@ pub struct Session {
     pressed_close: Option<TabId>,
     /// tab 上的双击（重命名）。
     tab_presses: DoublePress<TabId>,
+    /// 上一次就地改名的编号（[`WindowEffect::BeginInlineEdit`] 的 `id`）。
+    inline_edit_id: u64,
     /// 最近一次弹出的右键菜单是在哪里点的。菜单关掉之后才发出选中的项，那时用它。
     context_target: Option<ContextTarget>,
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
@@ -504,6 +513,7 @@ impl Session {
             pointer: None,
             pressed_close: None,
             tab_presses: DoublePress::default(),
+            inline_edit_id: 0,
             context_target: None,
             tab_drag: None,
             clipboard_policy: ClipboardPolicy::default(),
@@ -912,7 +922,8 @@ impl Session {
         if previous == Some(id) {
             self.end_mouse_gesture(None);
         }
-        // 针对这个 tab 的确认（关它、往里粘贴、给它改名）没有意义了。
+        // 它的就地改名，和针对它的确认（关它、往里粘贴），都没有意义了。
+        self.discard_renames(id);
         #[cfg(target_os = "macos")]
         if let Some(w) = &mut self.window {
             let (dropped, effects) = w.sheets.tab_closed(id);
@@ -941,6 +952,7 @@ impl Session {
     fn tab_switched(&mut self, previous: Option<TabId>) {
         let current = self.tabs.active();
         if previous != current {
+            self.commit_renames();
             // 换到别的 tab：光标从亮开始。
             self.blink.activity(Instant::now());
             // 正在组字时切走：组字属于原来那个 tab，取消它。
@@ -1269,6 +1281,9 @@ impl Session {
 
     fn perform(&mut self, action: Action) {
         debug!("command {}", commands::id(action));
+        // 命令（菜单、快捷键）来了，就地改名先提交：编辑时的复制粘贴不经过这里（菜单直接发给
+        // 输入框）。
+        self.commit_renames();
         let previous = self.tabs.active();
         match action {
             Action::NewTab => self.open_tab(),
@@ -2376,9 +2391,19 @@ impl Session {
         {
             let model = self.tab_bar_model();
             let layout = self.arranged_tab_layout(self.window.as_ref().expect("checked above"));
+            // 正在改名的标题挪了位置（窗口 resize、侧栏、tab 增减、滚动）：输入框不跟着挪，按
+            // Finder 的习惯提交。标题文字变了（程序发了 OSC 2）位置不变，不打断。
+            let moved = self.window.as_ref().is_some_and(|w| {
+                w.renames
+                    .iter()
+                    .any(|r| !r.ending && self.title_rect(&layout, r.tab) != Some(r.rect))
+            });
             let w = self.window.as_mut().expect("checked above");
             tabbar::build(&mut w.tab_ui, &model, &layout, &key.colors);
             w.tab_bar = Some(key);
+            if moved {
+                self.commit_renames();
+            }
         }
         let Some(w) = &mut self.window else { return };
         // 活动 tab 的布局（splits.md §4）：每个 pane 画在自己的矩形里，滚动条、状态条按焦点
@@ -2552,6 +2577,7 @@ impl Session {
             }),
             // 只有拖动时才算一次布局。
             resizing_sidebar: self.sidebar_drag.is_some(),
+            renaming: self.renaming_tab(),
             collapsing_sidebar: self.sidebar_collapsing.is_some(),
             drag: self
                 .dragged_tab()
@@ -2614,8 +2640,17 @@ impl Session {
             dragging: self.dragged_tab(),
             drop_slot: self.tab_drop_slot(),
             resizing_sidebar: self.sidebar_drag.is_some(),
+            renaming: self
+                .renaming_tab()
+                .and_then(|tab| self.tabs.iter().position(|t| t == tab)),
             collapsing_sidebar: self.sidebar_collapsing.is_some(),
         }
+    }
+
+    /// 正在就地改名的 tab：输入框盖在它的标题上，标题不画。提交了、结果还没回来时也算，免得
+    /// 旧标题闪一下。
+    fn renaming_tab(&self) -> Option<TabId> {
+        self.window.as_ref()?.renames.last().map(|r| r.tab)
     }
 
     /// 拖动中松手会落到的那一格（没让位时的位置）。
@@ -3007,7 +3042,7 @@ impl Session {
                     self.tab_switched(previous);
                     if double {
                         if let Some(id) = id {
-                            self.ask_rename(id);
+                            self.begin_rename(id);
                         }
                         return;
                     }
@@ -3631,7 +3666,7 @@ impl Session {
                 }
                 match tab_menu_action(item, tab) {
                     Some(TabMenuAction::OpenAfter(tab)) => self.open_tab_in(Some(tab), None),
-                    Some(TabMenuAction::Rename(tab)) => self.ask_rename(tab),
+                    Some(TabMenuAction::Rename(tab)) => self.begin_rename(tab),
                     Some(TabMenuAction::Close(tab)) => self.close_tab_asking(tab),
                     Some(TabMenuAction::CloseOthers(tab)) => {
                         let ids = self.tabs.others(tab);
@@ -3667,22 +3702,128 @@ impl Session {
         }
     }
 
-    /// Rename Tab…：挂一个带输入框的 sheet，预填现在显示的标题。点了 Rename 由
-    /// [`Session::answered`] 改名。
-    fn ask_rename(&mut self, tab: TabId) {
-        let Some(pane) = self.panes.focused(tab) else {
+    /// 双击 tab、右键菜单的 Rename Tab：在 tab 标题上叠一个输入框就地改名，预填现在显示的
+    /// 标题并全选。清空后提交是恢复程序设的标题（[`Session::renamed`]）。
+    ///
+    /// 结束方式和 Finder 一样：Return 提交，Esc 取消；点了别处（[`Session::mouse_button`]）、
+    /// 执行命令（[`Session::perform`]）、切 tab、窗口失焦、标题挪了位置（窗口 resize、侧栏、
+    /// tab 增减），都由这边提交（[`Session::commit_renames`]）；tab 被关掉时直接丢掉。正在改
+    /// 别的 tab 时先提交那一个。标题只露出一部分（滚出了视野）时先把 tab 滚到完整露出来，
+    /// 和切换 tab 时一样；还是看不全（侧栏收起了、矮得放不下一行）就不开始。侧栏还在滑、或者
+    /// 拖到了待收起时 tab 不画在最终的位置上（[`Session::sliding_chrome`]），输入框对不上，下一帧
+    /// 也会因为标题挪了位置被提交，也不开始。
+    fn begin_rename(&mut self, tab: TabId) {
+        self.commit_renames();
+        if self.sliding_chrome(Instant::now()).is_some() {
+            return;
+        }
+        let Some(prefill) = self.panes.focused(tab).map(|p| p.title.clone()) else {
             return;
         };
-        let prefill = pane.title.clone();
-        let spec = DialogSpec {
-            text: Some(prefill.clone()),
-            ..confirm_spec(
-                "Rename Tab",
-                "Leave it empty to use the title the program sets.".to_owned(),
-                "Rename",
-            )
+        let Some(i) = self.tabs.iter().position(|t| t == tab) else {
+            return;
         };
-        self.ask(Pending::Rename { tab, prefill }, spec);
+        self.sync_tab_scroll();
+        let count = self.tabs.len();
+        let Some(w) = &mut self.window else { return };
+        let scroll = tabbar::reveal(&w.chrome, count, i, w.tab_scroll);
+        if scroll != w.tab_scroll {
+            w.tab_scroll = scroll;
+            // 指针下面换了一个 tab。
+            w.tab_hover = None;
+            if let Some(pos) = self.pointer {
+                self.hover(pos);
+            }
+        }
+        let Some(w) = &self.window else { return };
+        let layout = self.arranged_tab_layout(w);
+        let Some(rect) = self
+            .title_rect(&layout, tab)
+            .filter(|r| r.w > 0.0 && visible_in(layout.area, *r))
+        else {
+            return;
+        };
+        let active = self.tabs.active() == Some(tab);
+        self.inline_edit_id += 1;
+        let id = self.inline_edit_id;
+        let w = self.window.as_mut().expect("checked above");
+        w.renames.push(Renaming {
+            id,
+            tab,
+            prefill: prefill.clone(),
+            rect,
+            ending: false,
+        });
+        self.effects.push_window(
+            w.id,
+            WindowEffect::BeginInlineEdit {
+                id,
+                rect,
+                font_size: tabbar::TITLE_PT,
+                font_weight: tabbar::title_font_weight(active),
+                text: prefill,
+            },
+        );
+        self.redraw();
+    }
+
+    /// 从这边提交正在进行的就地改名。结果照常经主线程队列回来（[`MainMsg::InlineEditEnded`]），
+    /// 那时才改名；已经在提交的不再发。
+    fn commit_renames(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        for r in w.renames.iter_mut().filter(|r| !r.ending) {
+            r.ending = true;
+            self.effects.push_window(
+                w.id,
+                WindowEffect::EndInlineEdit {
+                    id: r.id,
+                    keep: true,
+                },
+            );
+        }
+    }
+
+    /// `tab` 要关了：它的就地改名丢掉，前端移走输入框、不回报。
+    fn discard_renames(&mut self, tab: TabId) {
+        let Some(w) = &mut self.window else { return };
+        let effects = &mut self.effects;
+        w.renames.retain(|r| {
+            let keep = r.tab != tab;
+            if !keep {
+                effects.push_window(
+                    w.id,
+                    WindowEffect::EndInlineEdit {
+                        id: r.id,
+                        keep: false,
+                    },
+                );
+            }
+            keep
+        });
+    }
+
+    /// 就地改名结束了：提交就改名，取消什么也不做。编号对不上的（tab 关掉时丢掉的那次）不算。
+    fn inline_edit_ended(&mut self, id: u64, text: Option<String>) {
+        let Some(w) = &mut self.window else { return };
+        let Some(i) = w.renames.iter().position(|r| r.id == id) else {
+            debug!("inline edit {id} ended after it was dropped");
+            return;
+        };
+        let r = w.renames.remove(i);
+        if let Some(name) = text {
+            self.renamed(r.tab, &name, &r.prefill);
+        }
+        self.redraw();
+    }
+
+    /// `tab` 的标题在 `layout` 里画在哪（有 bypass 标记时右边让给它）。tab 不在了时为 None。
+    fn title_rect(&self, layout: &tabbar::Layout, tab: TabId) -> Option<Rect> {
+        let i = self.tabs.iter().position(|t| t == tab)?;
+        let bypass = {
+            let shown = self.tab_shown(tab, Instant::now());
+            shown.bypass && !shown.exited
+        };
+        layout.tabs.get(i).map(|t| t.title_for(bypass))
     }
 
     fn renamed(&mut self, tab: TabId, name: &str, prefill: &str) {
@@ -3793,11 +3934,6 @@ impl Session {
             Pending::Paste { tab, pane, text } => {
                 if paste_applies(tab, &answer, self.tabs.active()) {
                     self.send_paste(pane, &text);
-                }
-            }
-            Pending::Rename { tab, prefill } => {
-                if let Answer::Text(name) = answer {
-                    self.renamed(tab, &name, &prefill);
                 }
             }
         }
@@ -3938,6 +4074,7 @@ impl Session {
             }
             #[cfg(not(target_os = "macos"))]
             MainMsg::DialogResult { .. } | MainMsg::SheetEnded(_) => {}
+            MainMsg::InlineEditEnded { id, text } => self.inline_edit_ended(id, text),
             MainMsg::ContextCommand(id) => self.context_command(id),
             MainMsg::SessionList(reply, reveal) => {
                 let _ = reply.send(self.session_list(reveal));
@@ -4080,6 +4217,7 @@ impl Session {
             tab_hover: None,
             tab_scroll: 0.0,
             tab_revealed: None,
+            renames: Vec::new(),
             min_size: (0.0, 0.0),
             tooltip: None,
             status_ui,
@@ -4269,6 +4407,7 @@ impl Session {
         // 失焦期间松开的键收不到事件。给每个还按着的键补发一次松开，否则开了 kitty
         // 事件上报的程序（按 Cmd+Tab 切走时）会一直以为 Super 还按着。
         if !focused {
+            self.commit_renames();
             // 按着鼠标切走应用时可能收不到松开：结束手势，免得之后不按键移动也在
             // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
             self.end_mouse_gesture(self.active_pane_id());
@@ -4374,6 +4513,10 @@ impl Session {
     ) {
         if !self.is_window(win) {
             return;
+        }
+        // 点了别处：就地改名提交。点在输入框上的按下由输入框自己收，到不了这里。
+        if pressed {
+            self.commit_renames();
         }
         match (button, pressed) {
             (Some(kelp_core::MouseButton::Left), true) => self.click(click_count),
@@ -5022,11 +5165,30 @@ enum ContextTarget {
     },
 }
 
-/// Rename 的 sheet 原样确认了程序设的标题：不算起名字，否则之后程序再改标题就不跟着变了。
+/// 就地改名原样提交了程序设的标题：不算起名字，否则之后程序再改标题就不跟着变了。
 /// `prefill` 是预填的 `pane.title`，已经是 [`crate::tabbar::display_title`] 处理过的样子；
 /// `name` 按存名字时的同一个函数处理后再比（`Pane::set_custom_title`），两边才一致。
 fn keeps_program_title(custom: Option<&str>, prefill: &str, name: &str) -> bool {
     custom.is_none() && crate::tabbar::display_title(name) == prefill
+}
+
+/// 一次就地改名（[`Session::begin_rename`]）。
+#[derive(Debug)]
+struct Renaming {
+    /// [`WindowEffect::BeginInlineEdit`] 的编号，结果按它认领。
+    id: u64,
+    tab: TabId,
+    /// 预填的标题。编辑期间程序可能改了标题，原样提交算不算起名字要和它比（[`keeps_program_title`]）。
+    prefill: String,
+    /// 输入框叠在哪（标题的矩形）。标题挪了位置就提交。
+    rect: Rect,
+    /// 已经让前端提交了，结果还在路上：标题照样不画，不再提交一次。
+    ending: bool,
+}
+
+/// `r` 整个在 `area`（tab 栏露出来的区域）里面。
+fn visible_in(area: Rect, r: Rect) -> bool {
+    r.x >= area.x && r.y >= area.y && r.x + r.w <= area.x + area.w && r.y + r.h <= area.y + area.h
 }
 
 /// tab 上的双击（重命名）、分隔线上的双击（等分）：同一个东西上两次按下，间隔不超过系统的
@@ -5127,6 +5289,8 @@ struct TabBarKey {
     scroll: f32,
     /// 正在拖侧栏的分隔条（分隔线高亮）。
     resizing_sidebar: bool,
+    /// 正在就地改名的 tab（不画它的标题）。
+    renaming: Option<TabId>,
     /// 待收起（侧栏压暗、中间显示提示）。
     collapsing_sidebar: bool,
     /// 拖动中的 tab 和它现在画在哪里（其他 tab 的位置由它推出来）。
@@ -6113,9 +6277,8 @@ mod tests {
         assert!(!keeps_program_title(Some("editor"), "editor", "editor"));
     }
 
-    /// sheet 开着时程序把标题从 vim 改成了 bash：原样确认预填的 vim 不是起名字。只测了纯函数：
-    /// 打开 sheet 时记下 prefill、确认时把它交回 `renamed` 的接线没有自动测试（kelp-shell.md
-    /// §7 第 19 项手动验证）。
+    /// 编辑期间程序把标题从 vim 改成了 bash：原样提交预填的 vim 不是起名字。接线见
+    /// `renaming_keeps_the_program_title_when_unchanged`。
     #[test]
     fn keeps_program_title_compares_with_the_prefill() {
         assert!(keeps_program_title(None, "vim", "vim"));
@@ -8958,6 +9121,359 @@ mod tests {
         presses(&mut h.app);
         click_at(&mut h.app, at);
         assert_eq!(presses(&mut h.app), 1);
+    }
+
+    /// 就地改名的效果：开始（编号、矩形、字号、字重、预填）和结束（编号、是否提交）。
+    #[cfg(target_os = "macos")]
+    #[derive(Debug, PartialEq)]
+    enum Edit {
+        Begin(u64, Rect, f32, f32, String),
+        End(u64, bool),
+    }
+
+    /// 派发到现在为止的效果，收下就地改名的那些。
+    #[cfg(target_os = "macos")]
+    fn edits(app: &mut Session) -> Vec<Edit> {
+        let mut out = Vec::new();
+        drain(app, |effect| match effect {
+            Effect::Window(
+                WIN,
+                WindowEffect::BeginInlineEdit {
+                    id,
+                    rect,
+                    font_size,
+                    font_weight,
+                    text,
+                },
+            ) => out.push(Edit::Begin(id, rect, font_size, font_weight, text)),
+            Effect::Window(WIN, WindowEffect::EndInlineEdit { id, keep }) => {
+                out.push(Edit::End(id, keep))
+            }
+            _ => {}
+        });
+        out
+    }
+
+    /// 开始一次就地改名，返回编号。
+    #[cfg(target_os = "macos")]
+    fn begin(app: &mut Session, tab: TabId) -> u64 {
+        app.begin_rename(tab);
+        match edits(app).as_slice() {
+            [Edit::Begin(id, ..)] => *id,
+            other => panic!("expected one Begin, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn visible_in_needs_every_edge_inside() {
+        let area = Rect::new(10.0, 20.0, 100.0, 50.0);
+        assert!(visible_in(area, Rect::new(10.0, 20.0, 100.0, 50.0)));
+        assert!(visible_in(area, Rect::new(30.0, 30.0, 20.0, 10.0)));
+        for r in [
+            Rect::new(9.0, 30.0, 20.0, 10.0),
+            Rect::new(91.0, 30.0, 20.0, 10.0),
+            Rect::new(30.0, 19.0, 20.0, 10.0),
+            Rect::new(30.0, 61.0, 20.0, 10.0),
+        ] {
+            assert!(!visible_in(area, r), "{r:?}");
+        }
+    }
+
+    /// 后台 tab 的输入框用常规字重，和它画出来的标题一样；侧栏滚走、标题没有完整露出来的
+    /// tab 先滚到完整露出来再开始编辑；侧栏矮得放不下一行时不开始。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn renaming_a_background_or_scrolled_tab() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (1000, 300), 1.0);
+        let tabs = (0..14)
+            .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None))
+            .collect::<Vec<_>>();
+        h.app.render();
+        edits(&mut h.app);
+
+        let back = tabs[tabs.len() - 2].tab;
+        h.app.begin_rename(back);
+        let id = match edits(&mut h.app).as_slice() {
+            [Edit::Begin(id, _, _, weight, _)] => {
+                assert_eq!(*weight, tabbar::title_font_weight(false));
+                *id
+            }
+            other => panic!("{other:?}"),
+        };
+        h.app
+            .main_message(MainMsg::InlineEditEnded { id, text: None });
+        assert_eq!(h.app.renaming_tab(), None);
+
+        let first = |app: &Session| {
+            let w = app.window.as_ref().unwrap();
+            let l = tab_layout(w, app.tabs.len(), app.tabs.active_index());
+            (l.area, l.tabs[0].title)
+        };
+        let (area, title) = first(&h.app);
+        assert!(!visible_in(area, title), "the first tab is scrolled away");
+        h.app.begin_rename(tabs[0].tab);
+        let (area, title) = first(&h.app);
+        assert!(visible_in(area, title), "scrolled into view");
+        match edits(&mut h.app).as_slice() {
+            [Edit::Begin(_, rect, ..)] => assert_eq!(*rect, title),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.app.renaming_tab(), Some(tabs[0].tab));
+
+        // 侧栏矮得放不下一行：滚也露不全，不开始。
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (1000, 50), 1.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None).tab;
+        h.app.render();
+        edits(&mut h.app);
+        let (area, title) = first(&h.app);
+        assert!(!visible_in(area, title), "{area:?} {title:?}");
+        h.app.begin_rename(tab);
+        assert_eq!(edits(&mut h.app), []);
+        assert_eq!(h.app.renaming_tab(), None);
+    }
+
+    /// 侧栏还在滑时（[`SidebarAnim`]）tab 画在半路，输入框只能按最终位置摆，下一帧就因为
+    /// 标题挪了位置被提交：不开始。滑完就能改，之后照常画帧也不提交。拖分隔条到了待收起时
+    /// 也一样。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn renaming_waits_for_the_sidebar_to_stop_sliding() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None).tab;
+        h.app.set_reduce_motion(true);
+        h.app.perform(Action::ToggleSidebar);
+        h.app.render();
+        edits(&mut h.app);
+
+        // 展开（收起时 tab 不露出来，本来就不开始）。
+        h.app.set_reduce_motion(false);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(h.app.sidebar_anim.is_some());
+        h.app.begin_rename(tab);
+        assert_eq!(edits(&mut h.app), []);
+        assert_eq!(h.app.renaming_tab(), None);
+
+        let done = Instant::now() + crate::sidebar_anim::DURATION;
+        assert!(h.app.sliding_chrome(done).is_none());
+        let id = begin(&mut h.app, tab);
+        h.app.render();
+        assert_eq!(edits(&mut h.app), []);
+        assert_eq!(h.app.renaming_tab(), Some(tab));
+        h.app
+            .main_message(MainMsg::InlineEditEnded { id, text: None });
+
+        // 拖分隔条到了待收起：侧栏的边缘往里退了一截，tab 也不在最终的位置上。
+        h.app.sidebar_collapsing = Some(10.0);
+        h.app.begin_rename(tab);
+        assert_eq!(edits(&mut h.app), []);
+        assert_eq!(h.app.renaming_tab(), None);
+        h.app.sidebar_collapsing = None;
+        begin(&mut h.app, tab);
+    }
+
+    /// 双击 tab 标题：在标题上叠输入框，预填标题、字号和字重和画出来的一样（活动 tab 是
+    /// Medium）；编辑时这个 tab 的标题不画。提交的名字设到 tab 上，标题恢复画。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn double_clicking_a_tab_renames_it_in_place() {
+        let clip = clipboard();
+        let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+        let first = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.main_message(MainMsg::CoreEvents(
+            first.pane,
+            vec![TermEvent::Title("vim".into())],
+        ));
+        h.app.render();
+        let title = {
+            let w = h.app.window.as_ref().unwrap();
+            tab_layout(w, h.app.tabs.len(), h.app.tabs.active_index()).tabs[0].title
+        };
+        let at = (title.x + 4.0, title.y + title.h / 2.0);
+        edits(&mut h.app);
+        click_at(&mut h.app, at);
+        assert_eq!(h.app.tabs.active(), Some(first.tab));
+        assert_eq!(edits(&mut h.app), []);
+        click_at(&mut h.app, at);
+        let id = match edits(&mut h.app).as_slice() {
+            [Edit::Begin(id, rect, size, weight, text)] => {
+                assert_eq!(*rect, title);
+                assert_eq!((*size, *weight), (tabbar::TITLE_PT, 0.23));
+                assert_eq!(text, "vim");
+                *id
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(h.app.renaming_tab(), Some(first.tab));
+        assert_eq!(h.app.tab_bar_model().renaming, Some(0));
+
+        h.app.main_message(MainMsg::InlineEditEnded {
+            id,
+            text: Some("work".into()),
+        });
+        let pane = h.app.panes.get(first.pane).unwrap();
+        assert_eq!(pane.title, "work");
+        assert_eq!(h.app.renaming_tab(), None);
+        assert_eq!(h.app.tab_bar_model().renaming, None);
+    }
+
+    /// 和 Finder 一样，点了别处、执行命令、切 tab、窗口失焦、标题挪了位置都提交；每次编辑只发
+    /// 一次提交。Esc（取消）不改名；清空后提交恢复程序设的标题。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn renaming_ends_like_finder() {
+        let clip = clipboard();
+        let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+        let back = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let front = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        let ends = |app: &mut Session| {
+            edits(app)
+                .into_iter()
+                .filter(|e| matches!(e, Edit::End(..)))
+                .collect::<Vec<_>>()
+        };
+        let title = |app: &Session, p: PaneId| app.panes.get(p).unwrap().title.clone();
+
+        // 点了网格
+        let id = begin(&mut h.app, front.tab);
+        let grid = h.app.window.as_ref().unwrap().chrome.grid;
+        click_at(&mut h.app, (grid.x + 100.0, grid.y + 100.0));
+        assert_eq!(ends(&mut h.app), [Edit::End(id, true)]);
+        // 结果回来之前再点一下：已经在提交了，不再发。
+        click_at(&mut h.app, (grid.x + 100.0, grid.y + 100.0));
+        assert_eq!(ends(&mut h.app), []);
+        h.app.main_message(MainMsg::InlineEditEnded {
+            id,
+            text: Some("one".into()),
+        });
+        assert_eq!(title(&h.app, front.pane), "one");
+
+        // 执行命令（菜单、快捷键）
+        let id = begin(&mut h.app, front.tab);
+        h.app.perform(Action::ResetFontSize);
+        assert_eq!(ends(&mut h.app), [Edit::End(id, true)]);
+        // Esc：取消，不改名
+        h.app
+            .main_message(MainMsg::InlineEditEnded { id, text: None });
+        assert_eq!(title(&h.app, front.pane), "one");
+
+        // 窗口失焦
+        let id = begin(&mut h.app, front.tab);
+        h.app.focus_changed(WIN, false);
+        assert_eq!(ends(&mut h.app), [Edit::End(id, true)]);
+        h.app.focus_changed(WIN, true);
+        // 清空后提交：恢复程序设的标题
+        h.app.main_message(MainMsg::InlineEditEnded {
+            id,
+            text: Some(String::new()),
+        });
+        assert_ne!(title(&h.app, front.pane), "one");
+
+        // 切 tab（这里改的是后面那个 tab，切走的是活动 tab：只要切换就提交）
+        let id = begin(&mut h.app, back.tab);
+        let previous = h.app.tabs.active();
+        h.app.tabs.select_index(0);
+        h.app.tab_switched(previous);
+        assert_eq!(ends(&mut h.app), [Edit::End(id, true)]);
+        h.app
+            .main_message(MainMsg::InlineEditEnded { id, text: None });
+
+        // 标题挪了位置（窗口变窄，tab 跟着变窄）：画下一帧时提交
+        let id = begin(&mut h.app, front.tab);
+        h.app.render();
+        assert_eq!(ends(&mut h.app), [], "nothing moved yet");
+        h.app.resized(WIN, (400, 600));
+        h.app.tick(Instant::now());
+        h.app.render();
+        assert_eq!(ends(&mut h.app), [Edit::End(id, true)]);
+        h.app
+            .main_message(MainMsg::InlineEditEnded { id, text: None });
+    }
+
+    /// 编辑期间程序改了标题（OSC 2）：标题位置不变，不打断编辑；原样提交预填的标题不算起名字，
+    /// 之后显示程序的新标题。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn renaming_keeps_the_program_title_when_unchanged() {
+        let clip = clipboard();
+        let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let set_title = |app: &mut Session, t: &str| {
+            app.main_message(MainMsg::CoreEvents(
+                tab.pane,
+                vec![TermEvent::Title(t.into())],
+            ));
+        };
+        set_title(&mut h.app, "vim");
+        h.app.render();
+        let id = begin(&mut h.app, tab.tab);
+        set_title(&mut h.app, "bash");
+        h.app.render();
+        assert_eq!(edits(&mut h.app), [], "a new title does not end the edit");
+        h.app.main_message(MainMsg::InlineEditEnded {
+            id,
+            text: Some("vim".into()),
+        });
+        let pane = h.app.panes.get(tab.pane).unwrap();
+        assert_eq!(pane.custom_title(), None);
+        assert_eq!(pane.title, "bash");
+        // 程序之后再改，照样跟着变。
+        set_title(&mut h.app, "top");
+        assert_eq!(h.app.panes.get(tab.pane).unwrap().title, "top");
+    }
+
+    /// 被改名的 tab 关掉了：输入框丢掉、不回报；万一结果已经在路上，编号对不上，不算。改另一个
+    /// tab 时先提交这一个，它的结果晚到也照样生效。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn renaming_results_are_claimed_by_id() {
+        let clip = clipboard();
+        let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let c = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+
+        // 先改 a，再改 b：a 先提交，结果晚到
+        let first = begin(&mut h.app, a.tab);
+        h.app.begin_rename(b.tab);
+        let second = match edits(&mut h.app).as_slice() {
+            [Edit::End(id, true), Edit::Begin(next, ..)] if *id == first => *next,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(first, second);
+        assert_eq!(h.app.renaming_tab(), Some(b.tab));
+        h.app.main_message(MainMsg::InlineEditEnded {
+            id: first,
+            text: Some("alpha".into()),
+        });
+        assert_eq!(h.app.panes.get(a.pane).unwrap().title, "alpha");
+        assert_eq!(h.app.renaming_tab(), Some(b.tab));
+
+        // b 关掉：丢掉，不提交
+        h.app.close_tab(b.tab);
+        assert_eq!(edits(&mut h.app), [Edit::End(second, false)]);
+        assert_eq!(h.app.renaming_tab(), None);
+        // 过期的结果（前端在丢掉之前已经发出）：不算，也不会落到别的 tab 上
+        h.app.main_message(MainMsg::InlineEditEnded {
+            id: second,
+            text: Some("beta".into()),
+        });
+        assert_ne!(h.app.panes.get(c.pane).unwrap().title, "beta");
+        assert_ne!(h.app.panes.get(a.pane).unwrap().title, "beta");
+        // 没在编辑时，关 tab 不发结束
+        h.app.close_tab(c.tab);
+        assert_eq!(edits(&mut h.app), []);
     }
 
     /// 分隔条：指针移上去变左右箭头、移开变回来；只按不拖不写状态文件；拖动时指针在哪里都不算

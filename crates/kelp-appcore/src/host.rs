@@ -96,6 +96,23 @@ pub enum WindowEffect {
     },
     /// 收起正在显示的这个确认框（[`dialog::Effect::Dismiss`] 的约定）。
     DismissSheet(u64),
+    /// 就地改 tab 的名字：在 `rect`（逻辑 pt，view 左上角原点，tab 标题文字所在的矩形）上叠一个
+    /// 输入框，预填 `text` 并全选，字体是系统 UI 字体的 `font_size` pt、NSFontWeight
+    /// `font_weight`。结束时（Return、Tab 提交，Esc 取消，点了别处提交）经主线程队列回报一次
+    /// [`crate::session::MainMsg::InlineEditEnded`]，带上 `id`。
+    BeginInlineEdit {
+        id: u64,
+        rect: Rect,
+        font_size: f32,
+        font_weight: f32,
+        text: String,
+    },
+    /// 结束这次就地编辑：`keep` 时提交（结果照常经队列回报），否则丢掉输入框、不回报（tab 被关
+    /// 了）。已经结束了就什么也不做。
+    EndInlineEdit {
+        id: u64,
+        keep: bool,
+    },
 }
 
 /// [`Host::clipboard_png_reader`] 给的任务，在后台线程上跑。
@@ -158,6 +175,26 @@ impl std::fmt::Debug for WindowEffect {
                 .field("sheet", sheet)
                 .finish(),
             Self::DismissSheet(id) => f.debug_tuple("DismissSheet").field(id).finish(),
+            // 预填的是程序设的标题，可能带路径、主机名：只给字节数。
+            Self::BeginInlineEdit {
+                id,
+                rect,
+                font_size,
+                font_weight,
+                text,
+            } => f
+                .debug_struct("BeginInlineEdit")
+                .field("id", id)
+                .field("rect", rect)
+                .field("font_size", font_size)
+                .field("font_weight", font_weight)
+                .field("text", &format_args!("<{} bytes>", text.len()))
+                .finish(),
+            Self::EndInlineEdit { id, keep } => f
+                .debug_struct("EndInlineEdit")
+                .field("id", id)
+                .field("keep", keep)
+                .finish(),
         }
     }
 }

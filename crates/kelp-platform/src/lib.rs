@@ -29,5 +29,5 @@ pub use macos::{
     in_native_fullscreen, inline_text_field, keep_window_still_on_drag, key_window_is_elsewhere,
     notice, observe_display_options, open_in_text_editor, pop_up_menu, reply_to_terminate,
     request_attention, set_dock_badge, set_tooltip, set_window_background, terminate_pending,
-    text_sheet, titlebar_metrics, titlebar_mouse_down,
+    titlebar_metrics, titlebar_mouse_down,
 };

@@ -18,6 +18,8 @@
 //! 终端的复制粘贴：这时这几个快捷键改发标准的 `copy:` 等给 first responder（见
 //! [`text_editing_action`]）。Undo、Redo（[`MenuItemSpec::TextEdit`]）只给输入框用：没在编辑
 //! 文字时变灰，`KelpMainMenu` 匹配前把它们的 key equivalent 也藏起来，Cmd+Z 照常落到终端。
+//! 反过来，编辑文字时 Command 加方向键（⌘↑ 移到开头等）是输入框自己的，菜单里的 Scroll to Top
+//! 之类先藏起来（见 [`text_navigation_key`]）。
 
 use objc2::ClassType;
 use objc2::rc::Retained;
@@ -144,7 +146,7 @@ impl Drop for HiddenKeys {
 }
 
 /// 把各个菜单里这次不该匹配的项的 key equivalent 清掉：和 `event` 只差 Shift 的项；没在编辑
-/// 文字时的 Undo、Redo。子菜单里的子菜单（Services）不是 Kelp 建的，不动。
+/// 文字时的 Undo、Redo；正在编辑文字时 Command 加方向键的项（[`text_navigation_key`]）。子菜单里的子菜单（Services）不是 Kelp 建的，不动。
 fn hide_key_equivalents(menubar: &NSMenu, event: &NSEvent) -> HiddenKeys {
     let mut hidden = HiddenKeys(Vec::new());
     // 菜单里装的项都带 Command（见 `entry_item`），不带 Command 的按键（平时打字）不用看。
@@ -158,6 +160,8 @@ fn hide_key_equivalents(menubar: &NSMenu, event: &NSEvent) -> HiddenKeys {
     let key = key.to_string();
     let mtm = MainThreadMarker::from(menubar);
     let mut editing = None;
+    let mut is_editing =
+        || *editing.get_or_insert_with(|| editing_responder(mtm, Some(event)).is_some());
     for menu in menubar.itemArray().iter().filter_map(|top| top.submenu()) {
         for item in menu.itemArray().iter() {
             let item_key = item.keyEquivalent();
@@ -165,7 +169,9 @@ fn hide_key_equivalents(menubar: &NSMenu, event: &NSEvent) -> HiddenKeys {
                 continue;
             }
             let hide = if item.action() == Some(sel!(performTextEdit:)) {
-                !*editing.get_or_insert_with(|| editing_responder(mtm, Some(event)).is_some())
+                !is_editing()
+            } else if text_navigation_key(&item_key.to_string(), item.keyEquivalentModifierMask()) {
+                is_editing()
             } else {
                 shift_only_mismatch(
                     &item_key.to_string(),
@@ -181,6 +187,17 @@ fn hide_key_equivalents(menubar: &NSMenu, event: &NSEvent) -> HiddenKeys {
         }
     }
     hidden
+}
+
+/// 输入框自己用的 Command 加方向键（按 Shift 是连带选中）：⌘↑、⌘↓ 移到开头、结尾，⌘←、⌘→
+/// 移到行首、行尾（NSStandardKeyBindingResponding）。正在编辑文字时这些项先藏起来，按键落到
+/// 输入框，不会变成 Scroll to Top 之类、顺带提交改名。带 Option、Control 的（⌥⌘、⌃⌘ 方向键）
+/// 输入框不用，照常执行命令（执行命令会提交改名）。
+fn text_navigation_key(item_key: &str, item_mask: NSEventModifierFlags) -> bool {
+    let arrow = matches!(item_key, "\u{F700}" | "\u{F701}" | "\u{F702}" | "\u{F703}");
+    arrow
+        && item_mask.contains(NSEventModifierFlags::Command)
+        && !item_mask.intersects(NSEventModifierFlags::Option | NSEventModifierFlags::Control)
 }
 
 /// 菜单项的 key equivalent 和按键是不是只差 Shift：AppKit 会把这种当成匹配，Kelp 不要。
@@ -531,6 +548,24 @@ fn empty() -> NSEventModifierFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_arrows_belong_to_text_fields() {
+        let cmd = NSEventModifierFlags::Command;
+        let up = "\u{F700}";
+        assert!(text_navigation_key(up, cmd));
+        assert!(text_navigation_key(
+            "\u{F703}",
+            cmd | NSEventModifierFlags::Shift
+        ));
+        assert!(!text_navigation_key(up, cmd | NSEventModifierFlags::Option));
+        assert!(!text_navigation_key(
+            up,
+            cmd | NSEventModifierFlags::Control
+        ));
+        assert!(!text_navigation_key(up, NSEventModifierFlags::Shift));
+        assert!(!text_navigation_key("\t", cmd));
+    }
 
     #[test]
     fn only_a_shift_difference_is_a_mismatch() {

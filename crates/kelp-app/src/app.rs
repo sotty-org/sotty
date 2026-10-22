@@ -54,13 +54,17 @@ impl Waker for ProxyWaker {
     }
 }
 
-/// 前端这边的窗口：winit 的窗口，和正在显示的确认 sheet（用来从程序这边收起）。
+/// 前端这边的窗口：winit 的窗口，正在显示的确认 sheet 和就地改名的输入框（用来从程序这边
+/// 收起）。
 struct FrontWindow {
     id: WindowId,
     window: Arc<Window>,
     /// sheet 的完成回调也要清掉它，所以放在共享的槽里（回调只拿弱引用）。
     #[cfg(target_os = "macos")]
     sheet: Rc<RefCell<Option<(u64, kelp_platform::Sheet)>>>,
+    /// 就地改名的输入框（[`WindowEffect::BeginInlineEdit`]），带编号。结束时的回调也清它。
+    #[cfg(target_os = "macos")]
+    inline_edit: Rc<RefCell<Option<(u64, kelp_platform::InlineField)>>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -116,33 +120,18 @@ impl FrontWindow {
             SheetSpec::Dialog(d) => {
                 // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
                 let shown = unsafe {
-                    match &d.text {
-                        Some(initial) => kelp_platform::text_sheet(
-                            ns_view,
-                            &d.title,
-                            &d.body,
-                            initial,
-                            &d.confirm_label,
-                            &d.cancel_label,
-                            move |text| {
-                                forget_sheet(&slot, id);
-                                let answer = text.map_or(Answer::Cancel, Answer::Text);
-                                main_tx.send(MainMsg::DialogResult { id, answer });
-                            },
-                        ),
-                        None => kelp_platform::confirm_sheet(
-                            ns_view,
-                            &d.title,
-                            &d.body,
-                            &d.confirm_label,
-                            &d.cancel_label,
-                            move |yes| {
-                                forget_sheet(&slot, id);
-                                let answer = if yes { Answer::Confirm } else { Answer::Cancel };
-                                main_tx.send(MainMsg::DialogResult { id, answer });
-                            },
-                        ),
-                    }
+                    kelp_platform::confirm_sheet(
+                        ns_view,
+                        &d.title,
+                        &d.body,
+                        &d.confirm_label,
+                        &d.cancel_label,
+                        move |yes| {
+                            forget_sheet(&slot, id);
+                            let answer = if yes { Answer::Confirm } else { Answer::Cancel };
+                            main_tx.send(MainMsg::DialogResult { id, answer });
+                        },
+                    )
                 };
                 *self.sheet.borrow_mut() = shown.map(|sheet| (id, sheet));
             }
@@ -154,6 +143,75 @@ impl FrontWindow {
                     })
                 };
             }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl FrontWindow {
+    /// 在 tab 标题上叠输入框就地改名。结束时（Return、Tab、Esc、点了别处）经 `main_tx` 回报一次；
+    /// 叠不上（view 不在窗口里）时 kelp_platform 当场回调取消，结果照样经队列回来。
+    fn begin_inline_edit(
+        &mut self,
+        main_tx: &MainSender<MainMsg>,
+        id: u64,
+        rect: kelp_render::ui::Rect,
+        font: kelp_platform::InlineFieldFont,
+        text: &str,
+    ) {
+        // 上一个应该已经结束了（Session 先提交再开始）；万一还在，丢掉输入框，按取消回报一次，
+        // 免得 Session 一直等它的结果、那个 tab 的标题一直不画。
+        let stale = self.inline_edit.borrow_mut().take();
+        if let Some((old, field)) = stale {
+            drop(field);
+            main_tx.send(MainMsg::InlineEditEnded {
+                id: old,
+                text: None,
+            });
+        }
+        let main_tx = main_tx.clone();
+        let Ok(RawWindowHandle::AppKit(handle)) = self.window.window_handle().map(|h| h.as_raw())
+        else {
+            main_tx.send(MainMsg::InlineEditEnded { id, text: None });
+            return;
+        };
+        let slot = Rc::downgrade(&self.inline_edit);
+        let rect = kelp_platform::Rect {
+            x: f64::from(rect.x),
+            y: f64::from(rect.y),
+            w: f64::from(rect.w),
+            h: f64::from(rect.h),
+        };
+        // SAFETY: ns_view 来自活着的窗口，在主线程上调用；winit 的视图接受第一响应者。
+        let field = unsafe {
+            kelp_platform::inline_text_field(handle.ns_view, rect, font, text, move |how| {
+                // 回调可能在下面 `end_inline_edit` 借着槽的时候来（程序提交），那时槽已经取空。
+                if let Some(slot) = slot.upgrade()
+                    && let Ok(mut edit) = slot.try_borrow_mut()
+                {
+                    edit.take_if(|(shown, _)| *shown == id);
+                }
+                let text = match how {
+                    kelp_platform::InlineEdit::Commit(text) => Some(text),
+                    kelp_platform::InlineEdit::Cancel => None,
+                };
+                main_tx.send(MainMsg::InlineEditEnded { id, text });
+            })
+        };
+        *self.inline_edit.borrow_mut() = field.map(|field| (id, field));
+    }
+
+    /// 结束就地改名：`keep` 时提交（回调照常回报），否则丢掉、不回报。已经结束了什么也不做。
+    fn end_inline_edit(&mut self, id: u64, keep: bool) {
+        // 先取出来、放掉借用：提交时回调当场就来，它也要借这个槽。
+        let edit = self
+            .inline_edit
+            .borrow_mut()
+            .take_if(|(shown, _)| *shown == id);
+        if let Some((_, field)) = edit
+            && keep
+        {
+            field.commit();
         }
     }
 }
@@ -343,6 +401,8 @@ impl App {
             window,
             #[cfg(target_os = "macos")]
             sheet: Rc::default(),
+            #[cfg(target_os = "macos")]
+            inline_edit: Rc::default(),
         });
         #[cfg(target_os = "macos")]
         {
@@ -626,6 +686,39 @@ impl App {
                 w.dismiss_sheet(&self.session.main_tx(), id);
                 #[cfg(not(target_os = "macos"))]
                 let _ = id;
+            }
+            WindowEffect::BeginInlineEdit {
+                id,
+                rect,
+                font_size,
+                font_weight,
+                text,
+            } => {
+                #[cfg(target_os = "macos")]
+                w.begin_inline_edit(
+                    &self.session.main_tx(),
+                    id,
+                    rect,
+                    kelp_platform::InlineFieldFont {
+                        size: f64::from(font_size),
+                        weight: f64::from(font_weight),
+                    },
+                    &text,
+                );
+                // 别的平台还没有原生输入框：当场取消，Session 不会一直等着。
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (rect, font_size, font_weight, text);
+                    self.session
+                        .main_tx()
+                        .send(MainMsg::InlineEditEnded { id, text: None });
+                }
+            }
+            WindowEffect::EndInlineEdit { id, keep } => {
+                #[cfg(target_os = "macos")]
+                w.end_inline_edit(id, keep);
+                #[cfg(not(target_os = "macos"))]
+                let _ = (id, keep);
             }
         }
     }

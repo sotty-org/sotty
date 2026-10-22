@@ -12,7 +12,7 @@ mod terminate;
 mod view;
 mod window;
 
-pub use dialog::{Sheet, bring_to_front, confirm_sheet, notice, text_sheet};
+pub use dialog::{Sheet, bring_to_front, confirm_sheet, notice};
 pub use dock::{app_is_active, dock_badge, request_attention, set_dock_badge};
 pub use inline_field::{InlineEdit, InlineField, InlineFieldFont, inline_text_field};
 pub use open::open_in_text_editor;
