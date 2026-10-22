@@ -104,4 +104,18 @@ final class RuntimeTests: XCTestCase {
         }
         XCTAssertEqual(replies, [true, false])
     }
+
+    /// 按着 ⌘ 时 AppKit 不把 keyUp 交给 view：监视器取下来交给 view，吞掉；别的照常走。
+    func testCommandKeyUpsAreHandedToTheView() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        func keyUp(_ flags: NSEvent.ModifierFlags) -> NSEvent {
+            NSEvent.keyEvent(
+                with: .keyUp, location: .zero, modifierFlags: flags, timestamp: 0,
+                windowNumber: controller.window.windowNumber, context: nil, characters: "c",
+                charactersIgnoringModifiers: "c", isARepeat: false, keyCode: 8)!
+        }
+        XCTAssertTrue(controller.takeCommandKeyUp(keyUp(.command)))
+        XCTAssertFalse(controller.takeCommandKeyUp(keyUp([])), "passed on")
+    }
 }
