@@ -2316,33 +2316,45 @@ impl Session {
     }
 
     /// 文件拖到窗口上松开（Swift 外壳的 `kelp_window_drop_files`）：转义后的路径用空格分隔，
-    /// 当场粘贴进落点下面的 pane（[`Session::drop_target`]），不改焦点。只收绝对路径。
-    pub fn files_dropped_at(&mut self, win: WindowId, pos: (f64, f64), mut paths: Vec<PathBuf>) {
-        if !self.is_window(win) {
-            return;
+    /// 当场粘贴进落点下面的 pane（[`Session::drop_target`]），不改焦点。返回粘了没有（挂上
+    /// 确认也算）。有一个不是绝对路径就整批不粘：少粘一个参数，后面接 rm、mv 时看不出来。
+    pub fn files_dropped_at(
+        &mut self,
+        win: WindowId,
+        pos: (f64, f64),
+        paths: Vec<PathBuf>,
+    ) -> bool {
+        if !self.is_window(win) || paths.is_empty() {
+            return false;
         }
-        paths.retain(|p| p.is_absolute());
-        if paths.is_empty() {
-            return;
+        let relative = paths.iter().filter(|p| !p.is_absolute()).count();
+        if relative > 0 {
+            debug!(
+                "{relative} of {} dropped paths are relative; none pasted",
+                paths.len()
+            );
+            return false;
         }
         let Some(pane) = self.drop_target(pos) else {
-            return;
+            return false;
         };
         debug!("pasting {} dropped files", paths.len());
         self.paste_text_into(pane, paste::escape_paths(&paths));
+        true
     }
 
     /// 文字拖到窗口上松开（`kelp_window_drop_text`）：和粘贴一样，开着 bracketed paste 时包起来，
-    /// 有风险时先确认；落点同 [`Session::files_dropped_at`]。
-    pub fn text_dropped_at(&mut self, win: WindowId, pos: (f64, f64), text: String) {
+    /// 有风险时先确认；落点和返回值同 [`Session::files_dropped_at`]。
+    pub fn text_dropped_at(&mut self, win: WindowId, pos: (f64, f64), text: String) -> bool {
         if !self.is_window(win) || text.is_empty() {
-            return;
+            return false;
         }
         let Some(pane) = self.drop_target(pos) else {
-            return;
+            return false;
         };
         debug!("pasting {} dropped bytes", text.len());
         self.paste_text_into(pane, text);
+        true
     }
 
     /// 拖放粘进哪个 pane：落点（物理像素）下面的；落在分隔线、tab 栏、网格外时是活动 pane。
@@ -9625,10 +9637,19 @@ mod tests {
         let r = h.app.active_layout().rect_of(right.pane).unwrap();
         let (x, y) = center(l);
         let at = (f64::from(x), f64::from(y));
-        h.app.files_dropped_at(
+        assert!(!h.app.files_dropped_at(
             WIN,
             at,
             vec!["/tmp/a b.png".into(), "rel.png".into(), "/tmp/c".into()],
+        ));
+        assert_eq!(
+            left.pasted(),
+            Vec::<String>::new(),
+            "a relative path drops the batch"
+        );
+        assert!(
+            h.app
+                .files_dropped_at(WIN, at, vec!["/tmp/a b.png".into(), "/tmp/c".into()])
         );
         assert_eq!(left.pasted(), ["/tmp/a\\ b.png /tmp/c"]);
         assert_eq!(right.pasted(), Vec::<String>::new());
@@ -9639,14 +9660,16 @@ mod tests {
         );
 
         let divider = (f64::from((l.x + l.w + r.x) / 2.0), at.1);
-        h.app.text_dropped_at(WIN, divider, "echo hi".into());
+        assert!(h.app.text_dropped_at(WIN, divider, "echo hi".into()));
         assert_eq!(right.pasted(), ["echo hi"]);
 
-        h.app
-            .files_dropped_at(WindowId(99), at, vec!["/tmp/x".into()]);
-        h.app.files_dropped_at(WIN, at, vec!["x".into()]);
-        h.app.files_dropped_at(WIN, at, Vec::new());
-        h.app.text_dropped_at(WIN, at, String::new());
+        assert!(
+            !h.app
+                .files_dropped_at(WindowId(99), at, vec!["/tmp/x".into()])
+        );
+        assert!(!h.app.files_dropped_at(WIN, at, vec!["x".into()]));
+        assert!(!h.app.files_dropped_at(WIN, at, Vec::new()));
+        assert!(!h.app.text_dropped_at(WIN, at, String::new()));
         assert_eq!(left.pasted().len(), 1);
     }
 
@@ -9658,11 +9681,14 @@ mod tests {
         let (x, y) = center(h.app.active_layout().rect_of(left.pane).unwrap());
         let at = (f64::from(x), f64::from(y));
         drain(&mut h.app, |_| {});
-        h.app.text_dropped_at(WIN, at, "rm -rf ~/x\n".into());
+        assert!(
+            h.app.text_dropped_at(WIN, at, "rm -rf ~/x\n".into()),
+            "asking counts"
+        );
         assert!(h.app.window.as_ref().unwrap().sheets.asking(), "asks first");
         assert_eq!(left.pasted(), Vec::<String>::new());
-        h.app.files_dropped_at(WIN, at, vec!["/tmp/a".into()]);
-        h.app.text_dropped_at(WIN, at, "ls".into());
+        assert!(!h.app.files_dropped_at(WIN, at, vec!["/tmp/a".into()]));
+        assert!(!h.app.text_dropped_at(WIN, at, "ls".into()));
         assert_eq!(left.pasted(), Vec::<String>::new());
     }
 

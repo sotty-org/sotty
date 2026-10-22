@@ -177,7 +177,7 @@
 | 项 | 结论 | 依据 |
 |---|---|---|
 | 剪贴板 | 原生（Swift 的 `NSPasteboard`） | 【事实】现在用 arboard，它在 macOS 上底层也是 NSPasteboard。放到 Swift 是为了和 Services、拖放共用一套类型处理（文件 URL、富文本）。OSC 52 的读写策略仍由 Rust 定（`clipboard_policy`）。winit 前端的写继续用 arboard；读（粘贴文件、文本、图片）改用 kelp-platform 的 NSPasteboard 实现，接口和 §3.6 的 Host 查询一一对应 |
-| 拖放 | 原生（`NSDraggingDestination`） | 【事实】winit 只给文件路径：winit 前端把转义后的路径粘进焦点 pane（`Session::file_dropped`）。Swift 外壳交文件路径或文字（`kelp_window_drop_files`、`drop_text`，ABI 6，见 §3 拖放那一条），Rust 按落点选 pane，走粘贴的路径，文字按不可信粘贴处理 |
+| 拖放 | 原生（`NSDraggingDestination`） | 【事实】winit 只给文件路径：winit 前端把转义后的路径粘进焦点 pane（`Session::file_dropped`）。Swift 外壳交文件路径或文字（`kelp_window_drop_files`、`drop_text`，ABI 6，见 §3 开头和草案的差异列表里"【已做】拖放"那一条），Rust 按落点选 pane，走粘贴的路径，文字按不可信粘贴处理 |
 | 系统通知 | 原生（`UNUserNotificationCenter`） | 【事实】现在没有。以后用于 agent 完成、bell 等，Rust 发 `NOTIFY` 效果 |
 | 滚动 | 惯性和相位用原生事件；滚动模型保留 Rust 的 | 【事实】NSEvent 本身带 `phase` 和 `momentumPhase`，系统已经算好了惯性，Swift 原样传给 Rust（§3.4）。【推断】NSScrollView 的弹性回弹要求一个和内容一样高的文档视图，套不上 GPU 画的 scrollback；要做回弹，可以由 Rust 按相位自己算 |
 | 滚动条 | 先保留自绘；之后可以评估 `NSScroller` overlay | 【推断】原生 overlay 滚动条的外观和隐藏规则跟系统一致，但要和网格像素对齐，优先级低 |
@@ -383,7 +383,9 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - `kelp_window_drop_files(win, x, y, paths, count)` 和 `kelp_window_drop_text(win, x, y, text)`。有文件 URL 只交文件，没有时交第一项文字，由 Swift 判断。
   - 文件：和 winit 前端一样粘贴转义后的路径（`paste::escape_paths`）。文字：和粘贴一样，bracketed paste、有风险先确认。
   - 粘进落点下面的 pane（`Session::files_dropped_at`、`text_dropped_at`），落在分隔线、tab 栏、网格外时是焦点 pane；不改焦点，和 Terminal、iTerm 一样（kelp-f6 定）。当场粘贴，不像 winit 前端那样攒到 tick：winit 拿不到松开的位置，照旧粘进焦点 pane。
-  - 上限（kelp-f6 定）：一次最多 1024 个文件，路径长度达到 PATH_MAX 的跳过，只记 debug 和个数。
+  - 上限（kelp-f6 定）：整批收或者整批不收。超过 1024 个文件，或者有一个路径是 NULL、空串、长度达到 PATH_MAX、不是绝对路径时一个都不粘，只记一条 debug（只记个数）。原来定的是跳过坏的、粘剩下的，ac9 复查时指出少粘一个参数、后面接 `rm`、`mv` 时看不出来，改了。
+  - 两个函数返回 bool：粘了（有风险、挂上了确认也算）返回 true；被拒、确认开着、pane 已退出返回 false。Swift 的 `performDragOperation` 照它返回。
+  - `$'…'` 的转义只保证 POSIX 类 shell（bash、zsh、ksh）。
   - 第一版不收只有图片数据的拖放和 file promise。【推断】file promise 以后可以由 Swift 先接到临时目录，再走 `drop_files`；纯图片数据可以复用 ⌘V 存图片那条路。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
@@ -992,6 +994,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - 打字和输出：`ls`、`seq 1000`；`sleep 10` 时 ⌃C 能中断；方向键翻历史。（输入法见下面"输入法（第三组）"。）
 - 滚动：触控板滚动和惯性；`seq 1000` 之后往回翻。
 - 选区复制：拖选一段，⌘C，在别的 app 里粘贴，内容一致。
+- 拖放（第 3 阶段）：从 Finder 拖一个名字带空格的文件到分屏的另一个 pane 上，路径转义后粘进那个 pane，焦点不变；拖到别的 tab 的标签上，粘进的还是当前 tab 的焦点 pane（不切 tab）；从别的 app 拖一段多行文字进来：在 zsh 提示符下（开着 bracketed paste）贴进命令行、不执行；先跑 `cat`（没开 bracketed paste）再拖，先问再粘。
 - 改尺寸：拖窗口边缘和角，内容不拉伸、不抖、不落后；绿灯进出全屏后 tab 栏位置对。有外接屏时在 Retina 和外接屏之间拖动，字不糊。
 - 标题栏：拖 tab 栏空白处能移动窗口；双击空白处按系统设置缩放（或最小化）。
 - shell integration：`print -r -- $KELP_SHELL_INTEGRATION $KELP_BIN_DIR` 两个都有值；`kelp --help` 能跑。
