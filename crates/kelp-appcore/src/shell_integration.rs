@@ -195,6 +195,40 @@ mod tests {
         );
     }
 
+    /// Xcode 工程的 Run Script 逐个文件拷脚本，输入输出也逐个声明（脚本沙盒只让碰声明过的）。
+    /// 这里加了文件、工程没跟着改，Swift 外壳的包里就少文件，只有打包后才会发现。
+    #[test]
+    fn the_xcode_project_copies_every_script() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let pbxproj =
+            std::fs::read_to_string(manifest.join("../../macos/Kelp.xcodeproj/project.pbxproj"))
+                .unwrap();
+        let mut files: Vec<String> = std::fs::read_dir(manifest.join("shell-integration/zsh"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        // shellScript 在 pbxproj 里是一行带转义的字符串：`for file in a b c; do`。
+        let list = pbxproj
+            .split_once("for file in ")
+            .and_then(|(_, rest)| rest.split_once("; do"))
+            .unwrap()
+            .0;
+        let mut copied: Vec<&str> = list.split_whitespace().collect();
+        copied.sort();
+        assert_eq!(copied, files);
+        for file in &files {
+            for declared in [
+                format!("\"$(SRCROOT)/../crates/kelp-appcore/shell-integration/zsh/{file}\""),
+                format!(
+                    "\"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/zsh/{file}\""
+                ),
+            ] {
+                assert!(pbxproj.contains(&declared), "{declared} is not declared");
+            }
+        }
+    }
+
     /// 用真实的 zsh 经 PTY 跑。`env -i` 起一个干净的环境：HOME 是临时目录，不读用户的 rc，
     /// 也不继承跑测试的终端的 `TERM_PROGRAM`、`ZDOTDIR`。
     mod zsh {

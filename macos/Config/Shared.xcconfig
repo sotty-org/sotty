@@ -1,0 +1,38 @@
+// 所有 target 共用的设置（docs/design/macos-shell.md §4.1）。build settings 都放在 xcconfig 里，
+// pbxproj 只放 target、文件和构建阶段。Debug.xcconfig、Release.xcconfig 引用这个文件。
+
+#include "RustLibs.xcconfig"
+
+SDKROOT = macosx
+MACOSX_DEPLOYMENT_TARGET = 14.0
+// Rust 只编了本机架构（scripts/macos-dev.sh），Swift 也只编本机架构。
+ARCHS = $(NATIVE_ARCH_ACTUAL)
+SWIFT_VERSION = 5.0
+SWIFT_TREAT_WARNINGS_AS_ERRORS = YES
+GCC_TREAT_WARNINGS_AS_ERRORS = YES
+ALWAYS_SEARCH_USER_PATHS = NO
+CLANG_ENABLE_MODULES = YES
+DEAD_CODE_STRIPPING = YES
+// 不用 SwiftUI 预览：Debug 构建不要另出 Kelp.debug.dylib 和 __preview.dylib。
+ENABLE_DEBUG_DYLIB = NO
+// 嵌进 app 的 KelpShell.framework 拷贝时已经签过名，Xcode 不会再 strip，只报警告。
+COPY_PHASE_STRIP = NO
+
+// ad-hoc 签名，和 package-macos.sh 一样不用证书。
+CODE_SIGN_IDENTITY = -
+CODE_SIGN_STYLE = Manual
+DEVELOPMENT_TEAM =
+
+// Run Script 阶段只能读写声明过的输入和输出。
+ENABLE_USER_SCRIPT_SANDBOXING = YES
+
+// Rust 的产物和头文件。KELP_RUST_LIB_DIR 由 scripts/macos-dev.sh 按 cargo 的 target 目录传进来，
+// 这里的值只是在 Xcode 里直接打开工程时的默认值。
+KELP_RUST_LIB_DIR = $(SRCROOT)/../target/$(KELP_RUST_PROFILE)
+KELP_FFI_INCLUDE_DIR = $(SRCROOT)/../crates/kelp-ffi/include
+// C 头文件经 KelpShell/CKelp 的 module map 引进 Swift，module map 里的头文件再 #include <kelp.h>。
+SWIFT_INCLUDE_PATHS = $(SRCROOT)/KelpShell/CKelp
+HEADER_SEARCH_PATHS = $(KELP_FFI_INCLUDE_DIR)
+
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = $(MARKETING_VERSION)

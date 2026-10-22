@@ -1,0 +1,515 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		C7AB03910DC147AFEDF883B4 /* KelpMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F47F5A343ED442531E1F827 /* KelpMain.swift */; };
+		FC3E64FAB78A51A8A53070BD /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD608FCF61F42F17B2F30650 /* AppDelegate.swift */; };
+		10962B046B9424EAD7E392E3 /* Runtime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49371BFBB91F2DCC5A6A95CE /* Runtime.swift */; };
+		CD0272072353A20D7B4ADF4C /* TerminalWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC6E5B0D2057204C8DD24502 /* TerminalWindowController.swift */; };
+		C1F9F8AEA3112E837C965C5B /* TerminalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D841FE0447B998549CA13769 /* TerminalView.swift */; };
+		227623F8DEF885AA67C7CD0A /* KeyTranslation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6755581E7E8158533F7C921E /* KeyTranslation.swift */; };
+		D166FC0E48A6E304992C5C49 /* Clipboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B12FB4990FC7A7C7F9B5EB79 /* Clipboard.swift */; };
+		3A319D28452F861D8DC0831C /* TickDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05DDBAA8B3849B29F10CE99A /* TickDriver.swift */; };
+		4031A17807584AE675E1217B /* Dialog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 598363FE18771D2C3BD9860E /* Dialog.swift */; };
+		32B183DFF4DA6F4C224879B6 /* KeyTranslationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 468883915BBA8FCD3928492A /* KeyTranslationTests.swift */; };
+		BEE543798E97D1EEC7735334 /* TerminalViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */; };
+		6A366B0555D4BA8261EBEB14 /* ClipboardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BC3A8115D67B1B125C1A54E /* ClipboardTests.swift */; };
+		73AC6D0876ED0478644D3A29 /* BundleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4050445D77ECCBF3C7395FEE /* BundleTests.swift */; };
+		F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */; };
+		62B1770072580C06994171F0 /* TickDriverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DADB2EC483AA8F9DD5F70F81 /* TickDriverTests.swift */; };
+		67362C4C56FDDB1EDA8FDA57 /* DialogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4104DB3784DA2097B6900730 /* DialogTests.swift */; };
+		C721C86CBC10F28B94ED4DB7 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30109DD01DCEB6586C6B8884 /* main.swift */; };
+		57BC8D6D8A394EB35212B5D2 /* Kelp.icns in Resources */ = {isa = PBXBuildFile; fileRef = 7D582E39530E3B18BFDA6C12 /* Kelp.icns */; };
+		8AD0F93DAF0415AC8667EDA9 /* KelpShell.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8A1F53BFAFEC83A3896FEBC3 /* KelpShell.framework */; };
+		F5802A410F3257B9764E4C5A /* KelpShell.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 8A1F53BFAFEC83A3896FEBC3 /* KelpShell.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		6790EC31728CA428FC8605D0 /* KelpShell.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8A1F53BFAFEC83A3896FEBC3 /* KelpShell.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		A902766B6C5928C6C0511EAC /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 9B487898C566AF8CE2EE9BA8 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 4A4DACAFFB291C37C7F349AB;
+			remoteInfo = KelpShell;
+		};
+		A1165D790F43528AC28ACF60 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 9B487898C566AF8CE2EE9BA8 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 4A4DACAFFB291C37C7F349AB;
+			remoteInfo = KelpShell;
+		};
+		A69EBEF303D96D2740781FBD /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 9B487898C566AF8CE2EE9BA8 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 4459E551CB9574739F1627FB;
+			remoteInfo = Kelp;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		07C9B06890CAE2AE4974FD9C /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				F5802A410F3257B9764E4C5A /* KelpShell.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		4F47F5A343ED442531E1F827 /* KelpMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KelpMain.swift; sourceTree = "<group>"; };
+		CD608FCF61F42F17B2F30650 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		49371BFBB91F2DCC5A6A95CE /* Runtime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Runtime.swift; sourceTree = "<group>"; };
+		EC6E5B0D2057204C8DD24502 /* TerminalWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalWindowController.swift; sourceTree = "<group>"; };
+		D841FE0447B998549CA13769 /* TerminalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalView.swift; sourceTree = "<group>"; };
+		6755581E7E8158533F7C921E /* KeyTranslation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTranslation.swift; sourceTree = "<group>"; };
+		B12FB4990FC7A7C7F9B5EB79 /* Clipboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Clipboard.swift; sourceTree = "<group>"; };
+		05DDBAA8B3849B29F10CE99A /* TickDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TickDriver.swift; sourceTree = "<group>"; };
+		598363FE18771D2C3BD9860E /* Dialog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dialog.swift; sourceTree = "<group>"; };
+		468883915BBA8FCD3928492A /* KeyTranslationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTranslationTests.swift; sourceTree = "<group>"; };
+		53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalViewTests.swift; sourceTree = "<group>"; };
+		8BC3A8115D67B1B125C1A54E /* ClipboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardTests.swift; sourceTree = "<group>"; };
+		4050445D77ECCBF3C7395FEE /* BundleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BundleTests.swift; sourceTree = "<group>"; };
+		5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeTests.swift; sourceTree = "<group>"; };
+		DADB2EC483AA8F9DD5F70F81 /* TickDriverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TickDriverTests.swift; sourceTree = "<group>"; };
+		4104DB3784DA2097B6900730 /* DialogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DialogTests.swift; sourceTree = "<group>"; };
+		30109DD01DCEB6586C6B8884 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		3B3DD26F92C322C0F7F83327 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		C3E679408BAF4E2D5F36F285 /* module.modulemap */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.module-map"; path = module.modulemap; sourceTree = "<group>"; };
+		E97DF63E5B60D63836D3940B /* CKelp.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CKelp.h; sourceTree = "<group>"; };
+		E91F066E0B2B1ABCF7FB2F13 /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
+		02686DC0873B4DD98DDF1192 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
+		7E4DCEC817A2B5FAB38AD6C3 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
+		876746407D433E16284FD3B2 /* RustLibs.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = RustLibs.xcconfig; sourceTree = "<group>"; };
+		CB0E617C96FF0AB8B484DE11 /* App.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App.xcconfig; sourceTree = "<group>"; };
+		9816FA81A5A154DA0644BFAB /* KelpShell.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = KelpShell.xcconfig; sourceTree = "<group>"; };
+		96ABADA1199D5882CEAF097E /* KelpShellTests.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = KelpShellTests.xcconfig; sourceTree = "<group>"; };
+		7D582E39530E3B18BFDA6C12 /* Kelp.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; name = Kelp.icns; path = "../assets/icon/Kelp.icns"; sourceTree = SOURCE_ROOT; };
+		DB44BD6FBD9C1F543799F6D5 /* Kelp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Kelp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		8A1F53BFAFEC83A3896FEBC3 /* KelpShell.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = KelpShell.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		5B7442C0FECB09B3823A4529 /* KelpShellTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = KelpShellTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		8923430D67627C251F6B74B7 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8AD0F93DAF0415AC8667EDA9 /* KelpShell.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		08BE063CFFEE4428D36D77CC /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		3CFE8209B0FB12E85CFA7EED /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6790EC31728CA428FC8605D0 /* KelpShell.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		ED0A62D3F19F8C10AF5A4BEA /* root */ = {
+			isa = PBXGroup;
+			children = (
+				3607325771613F98AF94094F /* App */,
+				7BF16EC49BE2DD791C0815FB /* KelpShell */,
+				61E8326856F2EEFCD36D4FA6 /* KelpShellTests */,
+				444E0748187572CED35ADDD5 /* Config */,
+				F95EDDD2DADCAE9153BC2813 /* Resources */,
+				8490544523E38B6C92653E7A /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		3607325771613F98AF94094F /* App */ = {
+			isa = PBXGroup;
+			children = (
+				30109DD01DCEB6586C6B8884 /* main.swift */,
+				3B3DD26F92C322C0F7F83327 /* Info.plist */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		7BF16EC49BE2DD791C0815FB /* KelpShell */ = {
+			isa = PBXGroup;
+			children = (
+				4F47F5A343ED442531E1F827 /* KelpMain.swift */,
+				CD608FCF61F42F17B2F30650 /* AppDelegate.swift */,
+				49371BFBB91F2DCC5A6A95CE /* Runtime.swift */,
+				EC6E5B0D2057204C8DD24502 /* TerminalWindowController.swift */,
+				D841FE0447B998549CA13769 /* TerminalView.swift */,
+				6755581E7E8158533F7C921E /* KeyTranslation.swift */,
+				B12FB4990FC7A7C7F9B5EB79 /* Clipboard.swift */,
+				05DDBAA8B3849B29F10CE99A /* TickDriver.swift */,
+				598363FE18771D2C3BD9860E /* Dialog.swift */,
+				453F4F15B3C1B62AFCC7E5B2 /* CKelp */,
+			);
+			path = KelpShell;
+			sourceTree = "<group>";
+		};
+		453F4F15B3C1B62AFCC7E5B2 /* CKelp */ = {
+			isa = PBXGroup;
+			children = (
+				C3E679408BAF4E2D5F36F285 /* module.modulemap */,
+				E97DF63E5B60D63836D3940B /* CKelp.h */,
+			);
+			path = CKelp;
+			sourceTree = "<group>";
+		};
+		61E8326856F2EEFCD36D4FA6 /* KelpShellTests */ = {
+			isa = PBXGroup;
+			children = (
+				468883915BBA8FCD3928492A /* KeyTranslationTests.swift */,
+				53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */,
+				8BC3A8115D67B1B125C1A54E /* ClipboardTests.swift */,
+				4050445D77ECCBF3C7395FEE /* BundleTests.swift */,
+				5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */,
+				DADB2EC483AA8F9DD5F70F81 /* TickDriverTests.swift */,
+				4104DB3784DA2097B6900730 /* DialogTests.swift */,
+			);
+			path = KelpShellTests;
+			sourceTree = "<group>";
+		};
+		444E0748187572CED35ADDD5 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				E91F066E0B2B1ABCF7FB2F13 /* Shared.xcconfig */,
+				02686DC0873B4DD98DDF1192 /* Debug.xcconfig */,
+				7E4DCEC817A2B5FAB38AD6C3 /* Release.xcconfig */,
+				876746407D433E16284FD3B2 /* RustLibs.xcconfig */,
+				CB0E617C96FF0AB8B484DE11 /* App.xcconfig */,
+				9816FA81A5A154DA0644BFAB /* KelpShell.xcconfig */,
+				96ABADA1199D5882CEAF097E /* KelpShellTests.xcconfig */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		F95EDDD2DADCAE9153BC2813 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				7D582E39530E3B18BFDA6C12 /* Kelp.icns */,
+			);
+			name = Resources;
+			sourceTree = "<group>";
+		};
+		8490544523E38B6C92653E7A /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				DB44BD6FBD9C1F543799F6D5 /* Kelp.app */,
+				8A1F53BFAFEC83A3896FEBC3 /* KelpShell.framework */,
+				5B7442C0FECB09B3823A4529 /* KelpShellTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		4459E551CB9574739F1627FB /* Kelp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F95D337049D80047DB07626C /* Build configuration list for PBXNativeTarget "Kelp" */;
+			buildPhases = (
+				E264B8027C9CDF317CEA5181 /* Sources */,
+				8923430D67627C251F6B74B7 /* Frameworks */,
+				D55A18FC4409FD7D1F87B945 /* Resources */,
+				07C9B06890CAE2AE4974FD9C /* Embed Frameworks */,
+				68180C28BB016303F571C199 /* Copy Command Line Tool and Shell Integration */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				FBB472C10C7F52A1B22CAF60 /* PBXTargetDependency */,
+			);
+			name = Kelp;
+			productName = Kelp;
+			productReference = DB44BD6FBD9C1F543799F6D5 /* Kelp.app */;
+			productType = "com.apple.product-type.application";
+		};
+		4A4DACAFFB291C37C7F349AB /* KelpShell */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = DC96830B0F0EF09654E29D34 /* Build configuration list for PBXNativeTarget "KelpShell" */;
+			buildPhases = (
+				858D4195EB08297962FA4B7E /* Sources */,
+				08BE063CFFEE4428D36D77CC /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = KelpShell;
+			productName = KelpShell;
+			productReference = 8A1F53BFAFEC83A3896FEBC3 /* KelpShell.framework */;
+			productType = "com.apple.product-type.framework";
+		};
+		F3306956F03A4937E463F6E5 /* KelpShellTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0B003150514E76302BD2947E /* Build configuration list for PBXNativeTarget "KelpShellTests" */;
+			buildPhases = (
+				F1FC35EDD938E349FB30043B /* Sources */,
+				3CFE8209B0FB12E85CFA7EED /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				C2DE9586F7FA4476A6769756 /* PBXTargetDependency */,
+				4EEC9B47C650580BA1CAD750 /* PBXTargetDependency */,
+			);
+			name = KelpShellTests;
+			productName = KelpShellTests;
+			productReference = 5B7442C0FECB09B3823A4529 /* KelpShellTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		9B487898C566AF8CE2EE9BA8 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2710;
+				LastUpgradeCheck = 2710;
+			};
+			buildConfigurationList = 95EE913AD5D6A2AA22221386 /* Build configuration list for PBXProject "Kelp" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = ED0A62D3F19F8C10AF5A4BEA;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 8490544523E38B6C92653E7A /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				4459E551CB9574739F1627FB /* Kelp */,
+				4A4DACAFFB291C37C7F349AB /* KelpShell */,
+				F3306956F03A4937E463F6E5 /* KelpShellTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		D55A18FC4409FD7D1F87B945 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				57BC8D6D8A394EB35212B5D2 /* Kelp.icns in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		68180C28BB016303F571C199 /* Copy Command Line Tool and Shell Integration */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(KELP_RUST_LIB_DIR)/kelp",
+				"$(SRCROOT)/../crates/kelp-appcore/shell-integration/zsh/.zshenv",
+				"$(SRCROOT)/../crates/kelp-appcore/shell-integration/zsh/.zprofile",
+				"$(SRCROOT)/../crates/kelp-appcore/shell-integration/zsh/.zshrc",
+				"$(SRCROOT)/../crates/kelp-appcore/shell-integration/zsh/.zlogin",
+				"$(SRCROOT)/../crates/kelp-appcore/shell-integration/zsh/LICENSE-vscode.txt",
+			);
+			name = "Copy Command Line Tool and Shell Integration";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/kelp-cli",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/zsh/.zshenv",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/zsh/.zprofile",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/zsh/.zshrc",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/zsh/.zlogin",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/zsh/LICENSE-vscode.txt",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# 命令行工具和 zsh 的 shell integration 脚本放进 app（docs/design/macos-shell.md §3.9、§4.1）。\n# Copy Files 阶段不能改名，cargo 编出来的是 kelp，包里要叫 kelp-cli（主程序叫 Kelp，APFS 默认不分\n# 大小写）。输入和输出逐个文件声明（脚本沙盒只让碰声明过的）；shell-integration/zsh 加了文件时，\n# 这里和 project.pbxproj 的输入输出都要加，kelp-appcore 的测试会检查。\nset -eu\ncli=\"$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/kelp-cli\"\n# 要在 app 整体签名之前签好里面的可执行文件。codesign 会在文件旁边写临时文件，沙盒不让在包里写\n# 没声明的文件，所以先在 TEMP_DIR 里签好再拷进去。先删再拷：沙盒里 ditto 不能覆盖已有的文件。\nsigned=\"$TEMP_DIR/kelp-cli\"\nrm -f \"$signed\" \"$cli\"\ncp \"$KELP_RUST_LIB_DIR/kelp\" \"$signed\"\ncodesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --timestamp=none \"$signed\"\ncp \"$signed\" \"$cli\"\nsrc=\"$SRCROOT/../crates/kelp-appcore/shell-integration/zsh\"\ndst=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/shell-integration/zsh\"\nmkdir -p \"$dst\"\nfor file in .zshenv .zprofile .zshrc .zlogin LICENSE-vscode.txt; do\n    rm -f \"$dst/$file\"\n    cp \"$src/$file\" \"$dst/$file\"\ndone\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		E264B8027C9CDF317CEA5181 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C721C86CBC10F28B94ED4DB7 /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		858D4195EB08297962FA4B7E /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C7AB03910DC147AFEDF883B4 /* KelpMain.swift in Sources */,
+				FC3E64FAB78A51A8A53070BD /* AppDelegate.swift in Sources */,
+				10962B046B9424EAD7E392E3 /* Runtime.swift in Sources */,
+				CD0272072353A20D7B4ADF4C /* TerminalWindowController.swift in Sources */,
+				C1F9F8AEA3112E837C965C5B /* TerminalView.swift in Sources */,
+				227623F8DEF885AA67C7CD0A /* KeyTranslation.swift in Sources */,
+				D166FC0E48A6E304992C5C49 /* Clipboard.swift in Sources */,
+				3A319D28452F861D8DC0831C /* TickDriver.swift in Sources */,
+				4031A17807584AE675E1217B /* Dialog.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F1FC35EDD938E349FB30043B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				32B183DFF4DA6F4C224879B6 /* KeyTranslationTests.swift in Sources */,
+				BEE543798E97D1EEC7735334 /* TerminalViewTests.swift in Sources */,
+				6A366B0555D4BA8261EBEB14 /* ClipboardTests.swift in Sources */,
+				73AC6D0876ED0478644D3A29 /* BundleTests.swift in Sources */,
+				F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */,
+				62B1770072580C06994171F0 /* TickDriverTests.swift in Sources */,
+				67362C4C56FDDB1EDA8FDA57 /* DialogTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		FBB472C10C7F52A1B22CAF60 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 4A4DACAFFB291C37C7F349AB /* KelpShell */;
+			targetProxy = A902766B6C5928C6C0511EAC /* PBXContainerItemProxy */;
+		};
+		C2DE9586F7FA4476A6769756 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 4A4DACAFFB291C37C7F349AB /* KelpShell */;
+			targetProxy = A1165D790F43528AC28ACF60 /* PBXContainerItemProxy */;
+		};
+		4EEC9B47C650580BA1CAD750 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 4459E551CB9574739F1627FB /* Kelp */;
+			targetProxy = A69EBEF303D96D2740781FBD /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		142C61D791DB6C9522982F1E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 02686DC0873B4DD98DDF1192 /* Debug.xcconfig */;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		2258CF2CED688F5E850B5188 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = CB0E617C96FF0AB8B484DE11 /* App.xcconfig */;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		E74E75D39F21F77D64E55A97 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 9816FA81A5A154DA0644BFAB /* KelpShell.xcconfig */;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		114C8179EB935187F3926FA9 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 96ABADA1199D5882CEAF097E /* KelpShellTests.xcconfig */;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		B8621A3984F4596F5900F4E6 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7E4DCEC817A2B5FAB38AD6C3 /* Release.xcconfig */;
+			buildSettings = {
+			};
+			name = Release;
+		};
+		8C5240D44C9067CFD5EE3506 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = CB0E617C96FF0AB8B484DE11 /* App.xcconfig */;
+			buildSettings = {
+			};
+			name = Release;
+		};
+		0C22DF80A6CCFF6765A40DBE /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 9816FA81A5A154DA0644BFAB /* KelpShell.xcconfig */;
+			buildSettings = {
+			};
+			name = Release;
+		};
+		4C8E598AA717C290B4568242 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 96ABADA1199D5882CEAF097E /* KelpShellTests.xcconfig */;
+			buildSettings = {
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		95EE913AD5D6A2AA22221386 /* Build configuration list for PBXProject "Kelp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				142C61D791DB6C9522982F1E /* Debug */,
+				B8621A3984F4596F5900F4E6 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F95D337049D80047DB07626C /* Build configuration list for PBXNativeTarget "Kelp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2258CF2CED688F5E850B5188 /* Debug */,
+				8C5240D44C9067CFD5EE3506 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		DC96830B0F0EF09654E29D34 /* Build configuration list for PBXNativeTarget "KelpShell" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E74E75D39F21F77D64E55A97 /* Debug */,
+				0C22DF80A6CCFF6765A40DBE /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		0B003150514E76302BD2947E /* Build configuration list for PBXNativeTarget "KelpShellTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				114C8179EB935187F3926FA9 /* Debug */,
+				4C8E598AA717C290B4568242 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 9B487898C566AF8CE2EE9BA8 /* Project object */;
+}

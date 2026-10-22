@@ -310,6 +310,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 - `kelp_window_resize` 里已经画好这一帧，之后不调 `kelp_window_frame`（§3.5）。
 - 按键的 text 规则照 winit 0.30.13：没按 Ctrl、⌘ 时是 `characters`，按着时是 `charactersIgnoringModifiers`；右 Option 规则用 `consumed_mods` 的 ALT 表达。
 - argv_json 另认 `config_dir`、`state_dir`（进程内测试用临时目录）。
+- Swift 外壳和头文件的一处差异：kelp.h 说在 `windowWillClose` 里调 `kelp_window_free`，第 1 阶段 Swift 在 `applicationWillTerminate` 里统一释放（`Runtime.shutdown`）。这一阶段只有一个窗口，关窗就是退出，没有影响；多窗口时改到 `windowWillClose`。
 - `kelp_app_free` 不能在效果回调里调；`QUIT` 收到后投到下一轮 run loop 再释放。
 - 【已做】第二组（手动验收之前，ABI 版本 2；kelp-f6 同意，2026-10-22）：
   - `SHOW_DIALOG` 的数据是 `kelp_dialog_s{id, json}`。JSON 有两种：确认框 `{"kind":"confirm","title","body","confirm","cancel"}`，提示 `{"kind":"notice","title","body"}`。
@@ -320,6 +321,12 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - 【事实】Cocoa 的 common modes 默认包含 default、modal、event tracking 三种（《Threading Programming Guide》Run Loops 一章）。
     - 所以 wakeup 的 source 和 tick 的定时器要注册在 common modes 上，头文件里写了。
   - `kelp_window_close_requested`：转给 `Session::close_requested`。
+  - Swift 侧（`macos/KelpShell/Dialog.swift`、`Runtime.swift`）：
+    - 挂不上就当场回报（确认框按取消）：窗口不在屏幕上也没有最小化、挂着别人的 sheet、JSON 不对。窗口释放以后收起的 sheet 不再回报。
+    - 挂着的是自己刚收起的 sheet（DISMISS 之后、或者用户刚点了按钮，收起动画还没完）时，新来的先记下，等完成回调或 `didEndSheet` 通知时再挂（ac9 复查：否则挂着粘贴确认时按 ⌘Q，退出确认会被当场答成不退）。
+    - `TITLEBAR_PRESS` 的拖动和双击缩放也放到下一轮：`performDrag` 可能要等拖完才返回，在派发里调的话拖动期间效果都排在后面，期间跑到的 `QUIT` 块会在派发途中释放 app。
+    - `QUIT`、`REPLY_TERMINATE` 和帧请求都用 `CFRunLoopPerformBlock` 投到 common modes 的下一轮：不在派发途中释放 app，返回 LATER 以后 modalPanel mode 里也能跑。
+    - 【实测】`DialogTests`、`TickDriverTests` 覆盖按钮和快捷键、结果映射、当场回报、modalPanel 下的下一轮；变异 4 处都被抓到。ac9 复查后补了：两处 `CFRunLoopWakeUp` 各有一个"长超时睡着、别的线程唤醒"的用例；`REPLY_TERMINATE` 的答复可注入，测 true 和 false 都在下一轮、modalPanel mode 里调；挂、等、拒的判断；变异 bar54 共 4 处，各自都有测试失败。`Runtime` 的 deinit 断言调过 `shutdown`。`RuntimeTests` 用真库测没有任务时关窗：`Runtime.terminate` 换成记录调用的闭包（真的 terminate 会退掉 xctest 进程），断言派发途中不调、下一轮调一次、之后不再调；改成派发途中直接调、或者忽略 QUIT，测试都失败。sheet 挂上以后的交互没法在不开窗口的测试里做，留给手动验收。
 - 之后：输入法、菜单命令、文本查询。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
@@ -366,9 +373,9 @@ void          *kelp_window_userdata(kelp_window_t);
   - tick 依次处理 MainQueue、计时器（闪烁、agent、去抖、自动滚动）、待生效的网格变化；
   - 返回下次要醒来的时间，Swift 用一个 `CFRunLoopTimer` 定时。
   - 这一步替代 winit 的 `about_to_wait` 加 `WaitUntil`。
-- **run loop mode**【推断】：
-  - tick 和帧回调要注册在 common modes 里，这样菜单打开时、live resize 时、sheet 弹出时仍然能跑；
-  - winit 的 observer 也注册在 common modes。
+- **run loop mode**：
+  - tick 和帧回调要注册在 common modes 里，这样菜单打开时、live resize 时（eventTracking）、sheet 弹出时和 `applicationShouldTerminate` 返回 later 之后（modalPanel）仍然能跑；只注册在 default mode 的话，退出确认会卡住。winit 的 observer 也注册在 common modes。
+  - 【实测】`macos/KelpShell/TickDriver.swift` 的 source 和 timer 都在 common modes；`TickDriverTests` 在 eventTracking、modalPanel 下跑主 run loop，signal（包括从别的线程）和定时都能唤醒 tick。改成只注册 default mode 时 3 个测试失败。
 
 ### 3.3 Host 调用：效果队列和同步查询，以及重入
 
@@ -684,25 +691,35 @@ Swift 调进 Rust 的其他入口：
 推荐流程：
 
 ```
-scripts/macos-dev.sh [debug|release] [--run]
-  0. export MACOSX_DEPLOYMENT_TARGET=14.0
-  1. cargo build [--release] -p kelp-ffi
+scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
+  0. export MACOSX_DEPLOYMENT_TARGET=14.0；target 目录取自 cargo metadata（认 CARGO_TARGET_DIR）
+  1. cargo rustc [--release] -p kelp-ffi --lib -- --print native-static-libs   # 出 libkelp_ffi.a，顺带打印系统库
      cargo build [--release] -p kelp-cli        # 分两次，避免 feature 统一把 toml_edit 等带进 kelp-cli
-     → target/{debug,release}/libkelp_ffi.a、kelp
-  2. cargo rustc [--release] -p kelp-ffi --lib -- --print native-static-libs
-     与 macos/Config/RustLibs.xcconfig 里的 OTHER_LDFLAGS 比对，不一致就报错退出
+     → $target/{debug,release}/libkelp_ffi.a、kelp
+  2. 系统库清单与 macos/Config/RustLibs.xcconfig 的 KELP_RUST_NATIVE_LIBS 比对，不一致就报错退出；
+     --update-libs 时改写 xcconfig
   3. xcodebuild -project macos/Kelp.xcodeproj -scheme Kelp -configuration {Debug,Release}
-       -derivedDataPath $PWD/target/xcode/DerivedData
-       KELP_RUST_LIB_DIR=$PWD/target/{debug,release} SYMROOT=$PWD/target/xcode
-  4. --run：执行 target/xcode/{Debug,Release}/Kelp.app/Contents/MacOS/Kelp
+       -derivedDataPath $target/xcode/DerivedData -destination platform=macOS
+       SYMROOT=$target/xcode OBJROOT=$target/xcode/DerivedData/Build/Intermediates.noindex
+       KELP_RUST_LIB_DIR=$target/{debug,release} MARKETING_VERSION=<kelp-app 的版本>
+       build | test
+  4. --run：执行 $target/xcode/{Debug,Release}/Kelp.app/Contents/MacOS/Kelp
 ```
+
+- 【实测】kelp-ffi 没重编时，cargo 回放缓存的输出，`--print native-static-libs` 的结果照样有；脚本另存一份在 `$target/xcode/native-static-libs-<profile>.txt` 兜底。debug 和 release 的清单一样。
+- 【实测】`OBJROOT` 要显式给：xcodebuild 把 `-derivedDataPath` 里的 `/private/tmp/...` 规整成 `/tmp/...`，Run Script 的沙盒按 `/tmp/...` 放行，内核看到的是 `/private/tmp/...`，脚本连自己的脚本文件都读不了（"Operation not permitted"）。作为 build setting 传的路径保持原样。target 在仓库里时不受影响。
+- 【实测】本机的 destination 报成 `arch:arm64e`，`-destination platform=macOS,arch=arm64` 匹配不上，所以只写 `platform=macOS`。
+- 【实测】路径带空格：xcconfig 里 `OTHER_LDFLAGS` 的 `libkelp_ffi.a` 路径要加引号，否则在空格处被拆成两个参数，链接失败（ac9 复查发现）。加了以后，仓库路径（ac9）、Rust 产物和 Xcode 产物的目录（kelp-e2）带空格时都能构建，测试全过。往 build setting 里加路径时照这样加引号。
 
 - **Xcode 工程不调 cargo**：只按 `KELP_RUST_LIB_DIR` 链接 `libkelp_ffi.a`。
 - **系统库**：staticlib 不带它依赖的系统库，Xcode 链接时要补上。清单用 `cargo rustc -p kelp-ffi --lib -- --print native-static-libs` 生成，写进 xcconfig 的 `OTHER_LDFLAGS`；`macos-dev.sh` 每次比对，变了就报错，提醒更新 xcconfig。
 - **build settings 放进 xcconfig**：`macos/Config/{Shared,Debug,Release}.xcconfig`（加上 `RustLibs.xcconfig`）。pbxproj 只放 target、文件和构建阶段，减少手改 pbxproj 的次数和冲突。
-- **资源放进 bundle**：`kelp-cli` 由 Copy Files 阶段放到 `Contents/MacOS/kelp-cli`；`shell-integration/` 由 Run Script 跑 `ditto` 放到 `Contents/Resources/`（见下面第二条）。
+- **资源放进 bundle**：一个 Run Script 阶段（"Copy Command Line Tool and Shell Integration"）把 `kelp` 拷成 `Contents/MacOS/kelp-cli`、把 zsh 脚本拷到 `Contents/Resources/shell-integration/zsh/`。
+  - 【实测】Copy Files 阶段不能改名，所以 kelp-cli 也走 Run Script。
+  - 【实测】脚本沙盒（`ENABLE_USER_SCRIPT_SANDBOXING=YES`）只让读写声明过的输入输出和 `TEMP_DIR`：`ditto` 覆盖已有文件报 "Operation not permitted"，所以先 `rm` 再 `cp`；`codesign` 要在文件旁边写临时文件，所以先在 `TEMP_DIR` 里签好再拷进包。
+  - zsh 脚本逐个文件声明、逐个拷，点文件不会漏。kelp-appcore 的 `the_xcode_project_copies_every_script` 检查 pbxproj 的拷贝列表和输入输出声明跟 `shell-integration/zsh` 目录一致。
   - 路径由宿主经 `kelp_app_new` 显式交给 appcore（§3.9），不再靠 `bin_dir.rs` 和 `shell_integration.rs` 按 `Contents/MacOS` 推断；winit 前端照旧推断。
-  - Debug 构建也要拷：Xcode 编出来的程序在 `Kelp.app/Contents/MacOS` 里，`shell_integration` 只认 Resources 下的脚本，不回退到 crate 目录；漏拷不报错，只写一条 warn，新 tab 没有 shell integration。脚本目录是 `crates/kelp-appcore/shell-integration`，打算用 Run Script 跑 `ditto` 拷（声明输入和输出）；用文件夹引用的话会不会拷 `.zshrc` 这类点文件【待验证】。
+  - Debug 构建也要拷：Xcode 编出来的程序在 `Kelp.app/Contents/MacOS` 里，`shell_integration` 只认 Resources 下的脚本，不回退到 crate 目录；漏拷不报错，只写一条 warn，新 tab 没有 shell integration。
   - 宿主给的路径不合格时只 warn、不回退（§3.9），所以 Xcode 的拷贝阶段漏了，Swift 进程内测试会先发现。
 - **工程文件格式**【推断】：pbxproj 不好 review、容易冲突。可选做法是用 XcodeGen（MIT）从 yaml 生成工程。它是构建期工具，要按规则问 orchestrator。v1 先手写一个最小工程，改动集中在 kelp-e2 一人手里。
 - **workspace 根目录照常能跑**：`cargo build`、`cargo test`、`cargo clippy` 不涉及 Swift。
@@ -715,7 +732,7 @@ scripts/macos-dev.sh [debug|release] [--run]
   - Xcode 默认的单元测试 bundle 带 `TEST_HOST=Kelp.app`，`xcodebuild test` 会启动整个 app、开窗口、抢焦点，违反 AGENTS.md。
   - 所以 Swift 代码放进一个 framework 或静态库 target（例如 `KelpShell`），app target 只留 `@main` 入口；
   - 测试 bundle 链接这个 framework，**不设** `TEST_HOST` 和 `BUNDLE_LOADER`，用 `@testable import KelpShell`。
-- **怎么跑**：`scripts/macos-test.sh` 调 `xcodebuild test`，同样带 `-derivedDataPath`。
+- **怎么跑**：`scripts/macos-test.sh`，即 `scripts/macos-dev.sh debug --test`，最后打印通过、失败、跳过的个数（取自 `$target/xcode/TestResults.xcresult`）。【实测】链接真的 `libkelp_ffi.a`，40 个测试全部通过、0 跳过（2026-10-22）。
 - **不开窗口的约束**：
   - 窗口只建不显示，activationPolicy 设成 Prohibited；
   - 用合成的 NSEvent 直接调自己的 view，不注入系统事件。这和 spike、keylat 的做法一样，符合 AGENTS.md。
@@ -736,7 +753,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 - 【实测，ac9】**`.cargo/config.toml` 的 `[env] MACOSX_DEPLOYMENT_TARGET` 不可靠**：shell 里设的值会盖掉它，用 `--manifest-path` 从别的目录构建时也读不到。所以由脚本 `export`。
 - 【推断】**Rust 部分只能出一个 staticlib**：两个 staticlib 各带一份 std，同时链接会冲突。所以 Swift 只链接 `kelp-ffi`，其余 crate 都作为它的依赖进来。
 - 【推断】**build.rs 里的 rerun-if-changed 列表要写全**：声明以后，漏写的 `.swift` 文件不会重编。方案 (c) 下 Swift 由 Xcode 编，这个问题也随之消失。
-- 【事实】**模块缓存**：要指向构建目录，不要写到 `~/Library/Caches`。xcodebuild 的 `SYMROOT`、`OBJROOT` 放进 `target/xcode`，但它们管不到模块缓存，要另加 `-derivedDataPath target/xcode/DerivedData`，否则写到 `~/Library/Developer/Xcode/DerivedData`。【待验证】加了以后缓存是否全部落在这里，第 1 阶段实测。
+- 【事实】**模块缓存**：要指向构建目录，不要写到 `~/Library/Caches`。xcodebuild 的 `SYMROOT`、`OBJROOT` 放进 `target/xcode`，但它们管不到模块缓存，要另加 `-derivedDataPath target/xcode/DerivedData`，否则写到 `~/Library/Developer/Xcode/DerivedData`。【实测】加了以后都落在这里，`~/Library/Developer/Xcode/DerivedData/Kelp-*` 没有出现。Swift 运行库链的是 `/usr/lib/swift` 下的绝对路径。【实测，ac9】xcodebuild 会在 `$XDG_CONFIG_HOME`（没设时是 `~/.config`）下建 `swiftpm/` 目录，这是 Xcode 自己的行为，和 Kelp 无关。
 
 ### 4.4 打包和签名
 
@@ -746,9 +763,9 @@ scripts/macos-dev.sh [debug|release] [--run]
 | `kelp-app` 改名为 `Contents/MacOS/Kelp` | 由 Xcode 产出 `Kelp`（`PRODUCT_NAME=Kelp`） |
 | 手写 Info.plist（bundle id `com.hjdmlabs.kelp`、版本号取自 `cargo pkgid`） | 交给 Xcode 的 Info.plist 和 build settings；版本号由脚本作为参数传给 xcodebuild（`MARKETING_VERSION`） |
 | 拷 `assets/icon/Kelp.icns`（`make-icon.py` 生成、提交在仓库里） | 工程直接引用 `assets/icon/` 里的文件；或者以后换成 `Assets.xcassets` |
-| `cp -R shell-integration`、`kelp-cli` | `kelp-cli` 用 Copy Files 阶段，`shell-integration` 用 Run Script 跑 `ditto`（§4.1、§3.9） |
+| `cp -R shell-integration`、`kelp-cli` | 一个 Run Script 阶段拷两样（§4.1、§3.9） |
 | 第三方许可 HTML | 不变；cargo-about 对准 kelp-ffi 和 kelp-cli 的依赖图。Swift 代码是我们自己写的，不新增条目 |
-| ad-hoc `codesign --sign -`，先签 kelp-cli 再签整个包，然后 `--verify --strict` | Xcode 设 `CODE_SIGN_IDENTITY=-`，kelp-cli 在 Copy Files 阶段勾选 "Code Sign On Copy"；脚本最后仍然跑 `codesign --verify --strict` |
+| ad-hoc `codesign --sign -`，先签 kelp-cli 再签整个包，然后 `--verify --strict` | Xcode 设 `CODE_SIGN_IDENTITY=-`，kelp-cli 由 Run Script 用 `EXPANDED_CODE_SIGN_IDENTITY` 签；【实测】Release 包 `codesign --verify --strict --deep` 通过 |
 | 用 mktemp、ditto、mv 原子替换 | 不变 |
 
 以后上 Developer ID 和公证时，用 `xcodebuild archive` 加 `-exportArchive` 再加 `notarytool`。这是方案 (c) 选 Xcode 的一个理由。
@@ -909,6 +926,32 @@ scripts/macos-dev.sh [debug|release] [--run]
 | ⌘,：写模板后用文本编辑器打开 | `app.rs:1070-1095` | 第 1–4 阶段照旧；第 5 阶段换成 Settings 窗口 | 3/5 |
 | Services 和无障碍 | 【事实】现在没有接上（`extend_view` 没有调用点） | Swift view | 3（新增） |
 | 非 macOS 平台降级（confirm 直接放行、没有右键菜单等） | `app.rs:3529`、`:1487` | winit 前端保持不变 | — |
+
+### 5.2 第 1 阶段的手动验收（Swift 外壳，交给用户）
+
+自动测试不开窗口，下面这些只能手动看。用 `scripts/macos-dev.sh release --run` 启动（debug 也行，慢一些）；登录 shell 是 zsh。
+
+- 启动：窗口在屏幕中间，tab 栏在透明标题栏这一条里，红绿灯不压住 tab。
+- 打字和输出：`ls`、`seq 1000`；`sleep 10` 时 ⌃C 能中断；方向键翻历史。（中文输入是第 2 阶段的事，这里不验。）
+- 滚动：触控板滚动和惯性；`seq 1000` 之后往回翻。
+- 选区复制：拖选一段，⌘C，在别的 app 里粘贴，内容一致。
+- 改尺寸：拖窗口边缘和角，内容不拉伸、不抖、不落后；绿灯进出全屏后 tab 栏位置对。有外接屏时在 Retina 和外接屏之间拖动，字不糊。
+- 标题栏：拖 tab 栏空白处能移动窗口；双击空白处按系统设置缩放（或最小化）。
+- shell integration：`print -r -- $KELP_SHELL_INTEGRATION $KELP_BIN_DIR` 两个都有值；`kelp --help` 能跑。
+- 外观：主题跟随系统时，切换系统的浅色和深色，Kelp 跟着变。
+- 退出和关窗（第二组）：
+  - 空闲时 ⌘Q：直接退出，不问。
+  - 跑 `while :; do date; sleep 1; done`，按 ⌘Q：窗口上挂出确认 sheet（不是屏幕中间的对话框）；sheet 开着时 `date` 的输出照常刷新（modalPanel mode 下 tick 在跑）；Esc 取消、回车不确认；点 Cancel 后照常运行，再 ⌘Q 点 Quit 后退出。
+  - 同样有任务在跑时点红色关闭按钮：先问；Cancel 后窗口还在。
+  - 有任务在跑时切到别的 app，从 Dock 右键 Quit：Kelp 来到前台再问；Quit 退出，Cancel 照常运行。
+  - 最后一个 tab 里 `exit`：app 退出。
+  - 一边跑 `while :; do date; sleep 0.2; done`，一边做下面的事，输出都照常刷新：拖 tab 栏空白处移动窗口；打开菜单停在那里；拖窗口边缘改大小。
+  - 快速单击 tab 栏空白处几次：窗口不会粘在鼠标上跟着走。【推断，kelp-f6】拖动放到了下一轮（§3 第二组的 Swift 侧），快速单击时，下一轮执行时 mouseUp 可能已经进了队列，performDrag 拿到的是过时的 mouseDown。推断这只会让这次拖动不发生，没有别的后果，这一步顺带确认。
+  - 挂着粘贴确认（粘贴多行文字）时按 ⌘Q：粘贴确认收起，换成退出确认，不会被直接答成不退。
+  - 挂着关 tab 的确认时，让这个 tab 自己结束（另开终端 `pkill -f "sleep 600"`）：sheet 跟着收起，app 照常可用。
+  - 挂着确认时点红色关闭按钮：不会再叠一个确认，也不会卡住。
+  - 窗口最小化到 Dock 时来一个提示（比如在配置文件里写一个不认识的键并保存），还原窗口后能看到提示，点 OK 收起。
+- 提示：配置文件里写一个不认识的键并保存，窗口上挂出提示 sheet，只有 OK。
 
 ## 6. 风险和要先做的小验证
 
