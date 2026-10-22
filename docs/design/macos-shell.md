@@ -1158,6 +1158,9 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - 没有测试（第 1 步的变异核对漏掉，kelp-f6 定第 2 步碰到时再补）：
   - PTY 的 Wakeup 落在窗口的活动 tab 时重启光标闪烁（`w.blink.activity`），去掉它测试照过；
   - `tick` 里拖选区自动滚动的到点判断（`autoscroll_at` 和 `now` 比），改成反向比较测试照过。
+  - 窗口失焦时清掉拖到一半的 tab（`tab_drag`），去掉测试照过（a5b 复查）；
+  - `timers()` 算进各窗口的 `blink_wake_at`，漏掉测试照过（a5b 复查）。
+- 第 2 步允许单独关一个窗口以后，`busy_tab_count` 要重新看：现在只数还在窗口里的 tab，窗口 detach 以后它的 tab 不算进退出确认（a5b 复查）。现在没有影响：Swift 只在 applicationWillTerminate 里释放窗口。
 
 **2. 新建窗口：`NEW_WINDOW`**
 

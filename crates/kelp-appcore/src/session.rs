@@ -977,7 +977,9 @@ impl Session {
         after: Option<TabId>,
         cwd: Option<std::path::PathBuf>,
     ) {
+        // 生产代码里窗口都有视图（[`WindowState`]），走到这里是调用方给错了窗口。
         let Some(grid) = self.windows.view(win).map(|w| w.grid.current()) else {
+            warn!("no tab opened: {win:?} has no view");
             return;
         };
         let id = self.tab_ids.alloc();
@@ -1796,7 +1798,12 @@ impl Session {
             Action::SelectLastTab => self.switch_tab(win, TabList::select_last),
             Action::NextTab => self.switch_tab(win, |tabs| tabs.cycle(1)),
             Action::PrevTab => self.switch_tab(win, |tabs| tabs.cycle(-1)),
-            Action::Quit => self.quit_asking(false),
+            Action::Quit
+            | Action::IncreaseFontSize
+            | Action::DecreaseFontSize
+            | Action::ResetFontSize
+            | Action::ReloadConfiguration
+            | Action::OpenSettings => self.perform_app(action),
             Action::Copy => self.copy_selection(win),
             Action::Paste => {
                 // 菜单先于输入法拿到 Cmd+V。不先丢掉组字的话，粘贴的内容会插在组字前面
@@ -1823,11 +1830,6 @@ impl Session {
             Action::ScrollPageDown => self.scroll(win, ViewportScroll::Pages(-1)),
             Action::ScrollToTop => self.scroll(win, ViewportScroll::Top),
             Action::ScrollToBottom => self.scroll(win, ViewportScroll::Bottom),
-            Action::IncreaseFontSize => self.set_font_size(self.font_size + FONT_SIZE_STEP),
-            Action::DecreaseFontSize => self.set_font_size(self.font_size - FONT_SIZE_STEP),
-            Action::ResetFontSize => self.set_font_size(self.config.font.size),
-            Action::ReloadConfiguration => self.reload_config(true),
-            Action::OpenSettings => self.effects.push_app(AppEffect::OpenSettingsWindow),
             Action::ToggleFullScreen => {
                 if let Some(w) = self.windows.view(win) {
                     self.effects
@@ -1835,6 +1837,20 @@ impl Session {
                 }
             }
             Action::ToggleSidebar => self.toggle_sidebar(win),
+        }
+    }
+
+    /// 和窗口无关的命令：退出、字号（整个 app 一个）、重载配置、打开 Settings。没有窗口时菜单
+    /// 命令也走这里（[`MainMsg::Command`]），要窗口的命令那时记一条 debug 丢掉。
+    fn perform_app(&mut self, action: Action) {
+        match action {
+            Action::Quit => self.quit_asking(false),
+            Action::IncreaseFontSize => self.set_font_size(self.font_size + FONT_SIZE_STEP),
+            Action::DecreaseFontSize => self.set_font_size(self.font_size - FONT_SIZE_STEP),
+            Action::ResetFontSize => self.set_font_size(self.config.font.size),
+            Action::ReloadConfiguration => self.reload_config(true),
+            Action::OpenSettings => self.effects.push_app(AppEffect::OpenSettingsWindow),
+            other => debug!("{} needs a window; dropped", commands::id(other)),
         }
     }
 
@@ -2151,6 +2167,7 @@ impl Session {
     fn report_problems(&mut self, report: ProblemReport, missing_fonts: Vec<String>) {
         let begun = self.notices.begin(report.kind);
         let generation = begun.generation;
+        // 取第一个窗口的：各窗口用同一份字体配置（第 4b 阶段第 2 步再看要不要按窗口）。
         let missing_fonts = begun.missing_fonts(missing_fonts, || {
             self.windows
                 .views()
@@ -5187,19 +5204,16 @@ impl Session {
             }
             MainMsg::Command(id, repeat) => {
                 // 菜单命令还不带窗口，落在第一个窗口上（第 4b 阶段第 2 步改成带窗口）。没有窗口
-                // 时丢掉：现在两个前端都是窗口没了就退出。
-                let Some(win) = self.windows.first_id() else {
-                    debug!("menu command {id} with no window; dropped");
-                    return;
-                };
+                // 时（例如还没开窗口就按 ⌘,）只做和窗口无关的命令。
+                let win = self.windows.first_id();
                 // 菜单的快捷键在自动重复时也会触发，和键盘路径用同一条规则过滤。菜单项变灰
                 // 时 AppKit 不会回调，这里再按 Session 自己的状态查一次：菜单的快照可能晚一轮。
-                let state = WindowCommands {
-                    session: self,
-                    win: Some(win),
-                };
+                let state = WindowCommands { session: self, win };
                 if let Dispatch::Run(action) = commands::dispatch_menu(id, repeat, &state) {
-                    self.perform(win, action);
+                    match win {
+                        Some(win) => self.perform(win, action),
+                        None => self.perform_app(action),
+                    }
                 }
             }
             // 字形、图片就绪会唤醒，GPU 设备丢失也会：先查一下是不是后者。
@@ -9396,6 +9410,24 @@ mod tests {
         assert_eq!(opened, [path]);
     }
 
+    /// 还没有窗口时的菜单命令：⌘, 照样打开 Settings；要窗口的命令（New Tab）丢掉，不开 tab。
+    #[test]
+    fn app_commands_run_without_a_window() {
+        let menu_id = |action| {
+            (0..)
+                .find(|&id| commands::action(id) == Some(action))
+                .unwrap()
+        };
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.main_message(MainMsg::Command(menu_id(Action::NewTab), false));
+        app.main_message(MainMsg::Command(menu_id(Action::OpenSettings), false));
+        let mut effects = Vec::new();
+        drain(&mut app, |effect| effects.push(format!("{effect:?}")));
+        assert_eq!(effects, ["App(OpenSettingsWindow)"]);
+        assert_eq!(app.panes.values().count(), 0);
+    }
+
     /// 不带 display handle 的绘制目标：当场拒绝，说明该怎么改（不建渲染器，也不碰 view）。
     #[test]
     fn a_surface_target_without_a_display_handle_is_refused() {
@@ -10320,7 +10352,19 @@ mod tests {
             },
         ));
 
+        // 挪 tab 栏的几项不看目标是哪个窗口，只靠 detach 清掉菜单的目标挡住。配置写到临时目录。
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        h.app.set_config_path(config.clone());
+
         h.app.detach_window(WIN);
+        h.app.main_message(MainMsg::ContextCommand(context_menu::id(
+            Item::MoveTabsLeft,
+        )));
+        assert!(
+            !config.exists(),
+            "moved the tabs after the window went away"
+        );
         h.app
             .main_message(MainMsg::ContextCommand(context_menu::id(Item::CopyLink)));
         h.app.main_message(MainMsg::InlineEditEnded {
