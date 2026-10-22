@@ -58,7 +58,8 @@ final class Runtime {
     /// 建窗口和它的渲染器，窗口还隐藏着。kelp_window_new 返回前已经派发了外观和背景色。
     func openWindow(contentSize: NSSize) -> TerminalWindowController? {
         guard let app else { return nil }
-        let controller = TerminalWindowController(contentSize: contentSize, runtime: self)
+        let controller = TerminalWindowController(
+            contentSize: contentSize, runtime: self, chrome: WindowChrome.preferred)
         let view = controller.view
         var config = kelp_window_config_s(
             surface_kind: UInt32(KELP_SURFACE_CA_METAL_LAYER.rawValue),
@@ -66,7 +67,7 @@ final class Runtime {
             width: view.bounds.width,
             height: view.bounds.height,
             scale: view.scale,
-            chrome: UInt32(KELP_CHROME_DRAWN.rawValue))
+            chrome: controller.chrome.cValue)
         // 先放进列表：kelp_window_new 里就会派发带这个 win_ud 的效果。
         windows.append(controller)
         guard

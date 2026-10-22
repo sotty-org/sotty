@@ -8,7 +8,12 @@ import CKelp
 final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput {
     let window: NSWindow
     let view: TerminalView
+    let chrome: WindowChrome
+    /// Native 时窗口的内容（终端一栏和侧栏）。Drawn 时 nil，view 直接是窗口的 contentView。
+    private(set) var chromeController: ChromeController?
     private(set) var handle: kelp_window_t?
+    /// Native 时推过标题栏（kelp_window_set_titlebar）没有。第一次在第一次 resize 之前推。
+    private var nativeTitlebarPushed = false
     private var framePending = false
     /// 按 vsync 画帧（§1.2）。nil 时走第 1 阶段的"下一轮 run loop 画"：display link 默认开不开
     /// 要等测量（`defaults write <bundle id> KelpDisplayLink -bool NO` 或启动参数
@@ -37,11 +42,19 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         }
     }
 
+    /// 用户改了侧栏（Native）：宽度（点）和折叠（kelp_window_sidebar_changed）。测试换成记录的闭包。
+    lazy var sidebarChanged: @MainActor (CGFloat, Bool) -> Void = { [unowned self] width, collapsed in
+        guard let handle = self.handle else { return }
+        kelp_window_sidebar_changed(handle, Float(width), collapsed)
+    }
+
     /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
     /// runtime 给对话框、右键菜单和就地编辑回报用。
-    init(contentSize: NSSize, runtime: Runtime?) {
-        // 透明标题栏、内容铺满：标题栏这一条显示 Rust 画的 tab 栏；标题文字隐藏，但标题照样设，
-        // Window 菜单和 Mission Control 要用（和 winit 前端一样，kelp-shell.md §2）。
+    init(contentSize: NSSize, runtime: Runtime?, chrome: WindowChrome = .drawn) {
+        // 透明标题栏、内容铺满：Drawn 时标题栏这一条显示 Rust 画的 tab 栏，Native 时左侧栏铺到
+        // 窗口顶边、终端顶到标题栏下面。标题文字隐藏，但标题照样设，Window 菜单和 Mission Control
+        // 要用（和 winit 前端一样，kelp-shell.md §2）。
+        self.chrome = chrome
         window = NSWindow(
             contentRect: NSRect(origin: .zero, size: contentSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -55,7 +68,16 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         window.titleVisibility = .hidden
         window.tabbingMode = .disallowed
         window.isReleasedWhenClosed = false
-        window.contentView = view
+        switch chrome {
+        case .drawn:
+            window.contentView = view
+        case .native:
+            let controller = ChromeController(terminal: view, size: contentSize)
+            controller.sidebarChanged = { [unowned self] in self.sidebarChanged($0, $1) }
+            chromeController = controller
+            window.contentViewController = controller
+            window.setContentSize(contentSize)
+        }
         window.initialFirstResponder = view
         window.makeFirstResponder(view)
         window.delegate = self
@@ -117,7 +139,19 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
 
     /// 标题栏几何和 view 的尺寸都推给 Rust。窗口显示以后、全屏切换以后调。
     func pushGeometry() {
+        if chrome == .native { pushNativeTitlebar() }
         resize(size: view.bounds.size, scale: view.scale)
+    }
+
+    /// Native：标题栏不盖在 view 上，几何传 0，只报全屏（菜单的 Enter/Exit Full Screen 按它显示）。
+    /// 第一次调用定下网格，所以第一次 resize 之前也要推（kelp.h 的 kelp_window_set_titlebar）。
+    private func pushNativeTitlebar() {
+        guard let handle else { return }
+        nativeTitlebarPushed = true
+        var titlebar = kelp_titlebar_s(
+            height: 0, has_buttons: false, fullscreen: window.styleMask.contains(.fullScreen),
+            buttons: kelp_rect_s(x: 0, y: 0, w: 0, h: 0))
+        kelp_window_set_titlebar(handle, &titlebar)
     }
 
     // MARK: TerminalInput
@@ -233,14 +267,20 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         return true
     }
 
-    /// 先推标题栏几何再推尺寸（kelp.h：set_titlebar 在 resize 之前）。resize 里 Rust 已经画好这一帧，
+    /// Drawn 时先推标题栏几何再推尺寸（kelp.h：set_titlebar 在 resize 之前）；Native 时标题栏只在
+    /// 显示后和进出全屏时推（pushGeometry），这里只补第一次。resize 里 Rust 已经画好这一帧，
     /// 和尺寸变化落在同一个 CA 事务里，这里不再调 kelp_window_frame：改尺寸后的一段时间里 Rust 把
     /// layer 的 presentsWithTransaction 打开（kelp-render gpu/layer.rs 的 RESIZE_SYNC），present 同步
     /// 提交进当前事务。
     func resize(size: CGSize, scale: CGFloat) {
         guard let handle else { return }
-        var titlebar = titlebarMetrics()
-        kelp_window_set_titlebar(handle, &titlebar)
+        switch chrome {
+        case .drawn:
+            var titlebar = titlebarMetrics()
+            kelp_window_set_titlebar(handle, &titlebar)
+        case .native:
+            if !nativeTitlebarPushed { pushNativeTitlebar() }
+        }
         kelp_window_resize(handle, size.width, size.height, scale)
     }
 
@@ -282,7 +322,13 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_TOGGLE_FULLSCREEN:
             window.toggleFullScreen(nil)
         case KELP_EFFECT_SET_MIN_SIZE:
-            window.contentMinSize = NSSize(width: data.size.w, height: data.size.h)
+            let size = NSSize(width: data.size.w, height: data.size.h)
+            // Native 时只是终端区的：窗口的最小尺寸由 AppKit 按约束合出来（加上侧栏和标题栏）。
+            if let chromeController {
+                chromeController.setTerminalMinSize(size)
+            } else {
+                window.contentMinSize = size
+            }
         case KELP_EFFECT_SET_APPEARANCE:
             switch kelp_appearance_e(rawValue: UInt32(data.appearance)) {
             case KELP_APPEARANCE_LIGHT: window.appearance = NSAppearance(named: .aqua)
@@ -315,6 +361,12 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             if let edit = data.inline_edit { beginInlineEdit(edit.pointee) }
         case KELP_EFFECT_END_INLINE_EDIT:
             endInlineEdit(id: data.inline_edit_end.id, keep: data.inline_edit_end.keep)
+        case KELP_EFFECT_TAB_LAYOUT_CHANGED:
+            // 建窗口时（窗口还没显示）不做折叠动画。
+            chromeController?.apply(TabLayout(data.tab_layout), animate: window.isVisible)
+        case KELP_EFFECT_TABS_CHANGED, KELP_EFFECT_BEGIN_TAB_RENAME:
+            // tab 列表和就地改名在第 4a 阶段后面几批接上。
+            break
         default:
             // SET_BACKDROP（第 4a 阶段）。
             return false

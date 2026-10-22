@@ -211,6 +211,26 @@ final class RuntimeTests: XCTestCase {
         XCTAssertTrue(Runtime.isElsewhere(other, terminals: [terminal]))
     }
 
+    // MARK: Native chrome
+
+    /// Native 的窗口：kelp_window_new 返回前 Rust 已经发了布局，Swift 按它摆好 split view；推标题栏
+    /// （只报全屏）和尺寸、回报侧栏都走得通。别的用例都是 Drawn 的窗口。
+    func testANativeWindowGetsItsLayoutFromTheLibrary() throws {
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        WindowChrome.preferred = .native
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        XCTAssertEqual(controller.chrome, .native)
+        let chrome = try XCTUnwrap(controller.chromeController)
+        let layout = try XCTUnwrap(chrome.layout, "TAB_LAYOUT_CHANGED before kelp_window_new returned")
+        XCTAssertGreaterThan(layout.maxWidth, layout.minWidth)
+        controller.pushGeometry()
+        controller.sidebarChanged(layout.width, true)
+        runtime.tick()
+        XCTAssertEqual(runtime.windows.count, 1)
+    }
+
     // MARK: 拖放
 
     /// 路径数组和文字交给真库，Rust 当场拷走。没开 tab（没有 pane），Rust 什么都不粘、返回 false；
