@@ -396,7 +396,7 @@ mod tests {
 
     /// 一个线程读、另一个线程同时写（异步粘贴就是这样用的，`macos-shell.md` §3.6）。苹果文档
     /// 没说 NSPasteboard 能多线程用，这里实测：写的线程轮流放 1×1 的 PNG 和只有 2×2 TIFF 的内容，
-    /// 一共 [`WRITES`] 次；读的线程一直读到写完。读到的要么没有（刚清空，或者读的中途换了内容），
+    /// 至少 [`WRITES`] 次；读的线程一直读到写够、两种内容也都读到过。读到的要么没有（刚清空，或者读的中途换了内容），
     /// 要么是完整的某一版，不崩、不出半截数据。只放 PNG 时系统也会按需给出 TIFF：读的线程看 PNG 时刚好清空、看 TIFF
     /// 时又放好了，读到的是那张 PNG 转出来的 1×1 图，也算完整的一版。
     #[test]
@@ -432,10 +432,15 @@ mod tests {
                 let pb = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
                 // 没有、PNG、2×2 的 TIFF 转出来的、系统从 PNG 给的 TIFF 转出来的
                 let mut seen = [0usize; 4];
-                // 读多快、写多快看机器和负载：按写的次数停，不按读的次数。
+                // 读多快、写多快看机器和负载：按写的次数停，不按读的次数。只看写的次数还不够：
+                // 机器忙时读的线程可能排不上，等它跑起来已经写够了，一次也没读到，所以还要等两种
+                // 内容都读到过。
                 let deadline = Instant::now() + Duration::from_secs(60);
-                while writes.load(Ordering::Relaxed) < WRITES {
-                    assert!(Instant::now() < deadline, "the writer is stuck");
+                while writes.load(Ordering::Relaxed) < WRITES || seen[1] == 0 || seen[2] == 0 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "did not read both kinds in 60 s: {seen:?}"
+                    );
                     match read_png(&pb) {
                         Ok(None) => seen[0] += 1,
                         Ok(Some(png)) if png == PNG => seen[1] += 1,
