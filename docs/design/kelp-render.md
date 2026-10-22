@@ -873,7 +873,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - 【实测】这一轮的变异：
     - session 7 个都被抓到：第一帧就挖洞、关掉时不画实底那一帧、切换时不要下一帧、不在动也走事务、从不走事务、关掉那一帧就撤玻璃、在画帧之外同步。
     - 渲染器 1 个被抓到：不看宿主的同步请求。
-    - 另一个"`resize` 里不记 `present_sync`"抓不到。查下来下一帧会自己补上，这行是多余的，已经删掉。
+    - 另一个"`resize` 里不记 `present_sync`"当时没抓到，我误判成等价变异、把那行删了（c8dc8a34）。a5b 跟进复查指出这是回归：改尺寸后 300 ms 里一帧都没画时（窗口被遮挡），`begin_frame` 看到两边都是 false，不再去设 layer，`presentsWithTransaction` 就一直开着，之后每帧都在主线程上等。已经恢复那行，`the_host_can_ask_for_presents_in_the_transaction` 加了这个场景（改尺寸、等过同步期、画三帧都是异步）。【实测】再删掉那行，这个测试失败。
 - **手动验收**（窗口相关，交给用户。用 macOS 26，竖排 tab 放左边，默认设置）：
   1. 侧栏是玻璃。在浅色、深色主题下各看一次，和 `[window] sidebar_glass = false` 对比。窗口失焦后再看一次。
   2. 用 ⌃⌘S 和侧栏开关反复展开、收起。看滑动途中侧栏靠网格的那条边，有没有闪出一条窗口背景色。
@@ -882,7 +882,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   5. `background_opacity = 0.8`，在浅色桌面上分别看 `background_blur` 开和关。这时玻璃不加余量，重复 2、3，看抖不抖。
   6. 打开系统设置里的"减少透明度"：侧栏马上变成实底。关掉后回到玻璃。
   7. 进出原生全屏，看侧栏和网格。
-  8. 改配置文件，或者在 Settings 里切 "Liquid Glass Sidebar"：不用重启就生效。
+  8. 改配置文件里的 `sidebar_glass`：不用重启就生效。Settings 里的 "Liquid Glass Sidebar" 开关在 kelp-ac 的 appearance-window 分支上，要等它合进 main 才能这样试。
   9. 把 tab 放到上面：和改动前一样。
   10. 玻璃开着、模糊也开着（`background_opacity` 小于 1）时，按住 tab 拖动：tab 重排，窗口不动。标题栏空白处照样能拖窗口。
   11. 玻璃开着时双击 tab 改名，浅色、深色主题各一次，不透明度 1 和小于 1 各一次。看两点：
@@ -1059,7 +1059,7 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release
 | CoreText 线程安全和 objc2 绑定覆盖 | §3.4 | 已验证（§3.6 C）：可以共享，绑定没标 Send/Sync，用 newtype 包一层。objc2-core-text 0.3.2 已覆盖需要的 API |
 | alpha-only 上下文里的 font smoothing | 影响和原生终端观感是否一致 | 已验证（§3.6 B）：生效。`font_thicken` 默认关 |
 | CoreText 冷字形成本 | 每字 35–40 µs，是 swash 的 2–4 倍 | 异步 worker + 同步预算；验收目标已调整 |
-| macOS 拖动改尺寸抖动 | §7.2 | 已改（8ea7c9fb：contentsGravity topLeft、改尺寸后 300 ms 内同步上屏；`Session::resized` 在 `Resized` 里当场画一帧）。用户按 §8.2 C 的手动确认还没做 |
+| macOS 拖动改尺寸抖动 | §7.2 | 已改：8ea7c9fb 把 contentsGravity 设成 topLeft、改尺寸后 300 ms 内同步上屏；132e9874 让 `Session::resized` 在 `Resized` 里当场画一帧。用户按 §8.2 C 的手动确认还没做 |
 | 连字 | 和"一格一字形"冲突 | 第一版不做；以后做行级 run shaping 加 run 级缓存 |
 | 内嵌块 | AI native 内容 | kitty graphics 已经单独成层（§5.9），每帧按快照重算；内嵌块以后照这个做，要不要和网格共享 damage 到时再定 |
 | 输入延迟 | 按键到上屏 | 对比基准已经装好：Ghostty 在 `/Applications/Ghostty.app`（brew），Alacritty 在 `~/.cargo/bin/alacritty`（源码编译，brew 包被禁用）。第一版做完后用同一方法测三者 |
