@@ -18,9 +18,9 @@ fn the_cursor_blink_asks_for_a_frame_when_it_flips() {
     let clip = clipboard();
     let mut h = offscreen(session(&clip, Arc::new(NoWake)));
     let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
-    h.app.render();
+    h.app.render(WIN);
     let t0 = Instant::now();
-    h.app.blink = crate::blink::Blink::new(true, t0);
+    ws_mut(&mut h.app).blink = crate::blink::Blink::new(true, t0);
     // 程序要闪烁的光标（DECSCUSR 1）。tick 不取快照，这里设的一直留到下一帧。
     {
         let snapshot = h.app.panes.get(tab.pane).unwrap().shared_snapshot();
@@ -31,7 +31,7 @@ fn the_cursor_blink_asks_for_a_frame_when_it_flips() {
     h.app.tick(t0);
     wanted(&h.app);
     let flip = t0 + crate::blink::PERIOD;
-    assert_eq!(h.app.blink_wake_at, Some(flip));
+    assert_eq!(ws(&h.app).blink_wake_at, Some(flip));
     h.app.tick(flip - Duration::from_millis(1));
     assert!(!wanted(&h.app), "before the flip");
     h.app.tick(flip);
@@ -45,12 +45,15 @@ fn the_scrollbar_asks_for_a_frame_when_it_hides() {
     let clip = clipboard();
     let mut h = offscreen(session(&clip, Arc::new(NoWake)));
     open_fake_tab(&mut h.app, "exec sleep 30", None);
-    h.app.render();
+    h.app.render(WIN);
     let t0 = Instant::now();
-    h.app.scrollbar.scrolled(t0);
+    ws_mut(&mut h.app).scrollbar.scrolled(t0);
     h.app.tick(t0);
     wanted(&h.app);
-    let hide = h.app.scrollbar.hide_at().expect("shown after a scroll");
+    let hide = ws(&h.app)
+        .scrollbar
+        .hide_at()
+        .expect("shown after a scroll");
     h.app.tick(hide - Duration::from_millis(1));
     assert!(!wanted(&h.app), "still showing");
     h.app.tick(hide);
@@ -70,8 +73,8 @@ fn a_working_tab_asks_for_the_spinners_next_frame() {
     let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
     report(&mut h.app, tab.pane, AgentState::Working);
     for _ in 0..50 {
-        h.app.render();
-        let w = h.app.window.as_ref().unwrap();
+        h.app.render(WIN);
+        let w = h.app.windows.view(WIN).unwrap();
         if w.retry.at().is_none() {
             break;
         }
@@ -79,7 +82,7 @@ fn a_working_tab_asks_for_the_spinners_next_frame() {
             w.renderer.raster_workers_idle()
         });
     }
-    let w = h.app.window.as_ref().unwrap();
+    let w = h.app.windows.view(WIN).unwrap();
     assert_eq!(w.retry.at(), None, "a frame still wants a retry");
     let due = w.renderer.next_wakeup().expect("the spinner animates");
     wanted(&h.app);
