@@ -1400,7 +1400,9 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - 菜单命令分流：key window（终端窗口上挂的 sheet 算它的，看 `sheetParent`）是终端窗口时调 `kelp_window_command`、`kelp_window_validate_command`；别的窗口是 key（Settings、About），或者没有 key window 时调 `kelp_app_*`。没有 key window 时不退回第一个窗口，照第 4 节走 app：【推断】app 不在前台时点菜单栏会先激活，key window 跟着回来，实际碰不到。窗口已经 detach（关窗途中）时不发命令。
 - `NEW_WINDOW`、`CLOSE_WINDOW` 先不处理：回调返回 false，Rust 记 debug（"the host did not handle"）。所以 New Window（⌘N）现在选了没反应。
 - 测试：`RuntimeTests` 两条路各覆盖一次（没有 key window 时 New Tab 灰掉、Quit 能用；终端窗口是 key 时 New Tab 能用、标题随状态变，New Tab 开出第二个 tab 以后 Show Previous Tab 才能用）；`SettingsTests` 改成 ABI 11 的规则（设置窗口在前面时字号是 app 的命令，没有终端窗口时 New Tab 开新窗口）。
-- 【实测】变异 bar69 共 4 处，各自都有测试失败：选中的命令总走 app、校验总走 app、没有 key window 时退回第一个窗口、别的窗口当成终端窗口。看 `sheetParent` 那一步没有测试：在测试里挂 sheet 要把窗口显示出来。
+- 【实测】变异 bar69 共 5 处，各自都有测试失败：选中的命令总走 app、校验总走 app、没有 key window 时退回第一个窗口、别的窗口当成终端窗口、不看 `sheetParent`。最后这一处是复查（ac9）指出的：sheet 不真的挂上，用改了 `sheetParent` 的 NSWindow 子类当 key window。
+- New Window（⌘N）在 `NEW_WINDOW` 接上之前能点、点了没反应。没灰掉：Swift 只拿得到命令的 id 和标题，要灰掉得按标题认，或者改 Rust（kelp-ffi 建 app 时 `set_can_open_windows(true)`，改成 false 还会让"没有窗口时 New Tab 开新窗口"一起灰掉）。等接上 `NEW_WINDOW` 那一步一起解决。
+- 留到接 `NEW_WINDOW`、`CLOSE_WINDOW` 那一步（复查 ac9，【推断】）：窗口 detach 以后如果还是 key window，校验在 `handle` 为 nil 时返回 false，Quit、Settings… 也跟着灰掉，多窗口关窗途中会碰到。改法是 `handle` 为 nil 时退回 app 那条路，关窗以后把控制器从 `windows` 里拿掉。
 
 ### 5.1 现有功能对照清单（迁完不能丢）
 

@@ -456,14 +456,38 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(quits, 1)
     }
 
-    /// 菜单命令作用的终端窗口是 key window；别的窗口是 key、没有 key window 时没有（命令走 app）。
+    /// 挂在别的窗口上的 sheet：不真的挂上（挂 sheet 要显示窗口），改 sheetParent。
+    final class SheetForTest: NSWindow {
+        var parentForTest: NSWindow?
+        override var sheetParent: NSWindow? { parentForTest }
+    }
+
+    /// 菜单命令作用的终端窗口是 key window，终端窗口上挂的 sheet 算它的；别的窗口是 key、没有 key
+    /// window 时没有（命令走 app）。
     func testMenuCommandsGoToTheKeyTerminal() throws {
         let (runtime, controller) = try open()
         defer { runtime.shutdown() }
         let other = NSWindow()
+        let sheet = SheetForTest()
+        sheet.parentForTest = controller.window
         XCTAssertTrue(Runtime.terminal(for: controller.window, in: runtime.windows) === controller)
+        XCTAssertTrue(Runtime.terminal(for: sheet, in: runtime.windows) === controller)
         XCTAssertNil(Runtime.terminal(for: other, in: runtime.windows))
         XCTAssertNil(Runtime.terminal(for: nil, in: runtime.windows))
+
+        // sheet 是 key 时校验走窗口：有终端窗口时 New Tab 只在窗口那条路上能用。
+        let spec = try XCTUnwrap(runtime.menuSpec())
+        var newTab: UInt32?
+        for case let .command(id, title, _, _) in spec.menus.flatMap(\.items) where title == "New Tab" {
+            newTab = id
+        }
+        let id = try XCTUnwrap(newTab)
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { sheet }
+        XCTAssertTrue(runtime.validate(id).enabled)
+        MenuKeys.keyWindow = { other }
+        XCTAssertFalse(runtime.validate(id).enabled)
     }
 
     // MARK: Native chrome
