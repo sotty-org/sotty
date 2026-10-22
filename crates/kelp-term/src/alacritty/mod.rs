@@ -495,7 +495,10 @@ impl TerminalCore for AlacrittyTerminal {
             SelectOp::Update { point } => {
                 let p = self.point(point);
                 if let Some(sel) = self.term.selection.as_mut() {
+                    // 两头的格子都算进选区（和 kelp-vt 一样），不按指针在格子的左半还是右半：
+                    // 往回拖时起点在后面，`include_all` 按方向换两头的 Side。
                     sel.update(p, Side::Right);
+                    sel.include_all();
                     self.armed = false;
                 }
             }
