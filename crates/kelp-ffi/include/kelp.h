@@ -743,8 +743,8 @@ void kelp_window_scroll(kelp_window_t win, double x, double y, double dx, double
 
 /* 释放 Rust 分配的字符串（kelp_app_menu_spec、kelp_window_selection_text、
  * kelp_window_visible_text、kelp_config_open、kelp_config_event 的返回值），原样传回 ptr 和
- * len。{NULL, 0} 什么也不做。任意线程，任何回调里都可以调。拿错了的后果见上面"字符串"一节：debug 构建当场中止，release 构建
- * 不查。 */
+ * len。{NULL, 0} 什么也不做。任意线程，任何回调里都可以调。拿错了的后果见上面"字符串"一节：
+ * debug 构建当场中止，release 构建不查。 */
 void kelp_string_free(kelp_string_s s);
 
 /*
@@ -871,8 +871,9 @@ kelp_string_s kelp_window_visible_text(kelp_window_t win);
 kelp_string_s kelp_config_open(kelp_app_t app);
 /* 界面发来的事件，以 \0 结尾的 JSON，只在调用期间有效。要刷新时返回新的整窗状态，否则
  * {NULL, 0}。"Open Settings File" 由 Rust 处理，效果（OPEN_TEXT_EDITOR，打不开时 SHOW_DIALOG）
- * 在这次调用返回前派发，这时返回 {NULL, 0}；在效果回调里调时，效果排在当前回调之后派发。没有 kelp_config_open 过、json 是 NULL 或不是
- * UTF-8、认不出的事件，都返回 {NULL, 0}，记 debug（不记原文：里面可能有路径）。 */
+ * 在这次调用返回前派发，这时返回 {NULL, 0}；在效果回调里调时，效果排在当前回调之后派发。
+ * 没有 kelp_config_open 过、json 是 NULL 或不是 UTF-8、认不出的事件，都返回 {NULL, 0}，记
+ * debug（不记原文：里面可能有路径）。 */
 kelp_string_s kelp_config_event(kelp_app_t app, const char *json);
 /* 设置窗口关了：丢掉状态。之后的 kelp_config_event 返回 {NULL, 0}，再打开先调
  * kelp_config_open。 */

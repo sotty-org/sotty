@@ -9,18 +9,46 @@ import XCTest
 
 @testable import KelpShell
 
+/// 失去第一响应者时调 `onResign`：模拟 Size 这类失去焦点才提交的输入框。不是 view：加进
+/// NSHostingView 里 SwiftUI 会报不支持。
+final class ResignProbe: NSResponder {
+    var onResign: () -> Void = {}
+    override var acceptsFirstResponder: Bool { true }
+    override func resignFirstResponder() -> Bool {
+        onResign()
+        onResign = {}
+        return super.resignFirstResponder()
+    }
+}
+
 @MainActor
 final class SettingsTests: XCTestCase {
     var dir: URL!
+    /// setUp 前的 HOME 和 XDG_CONFIG_HOME，tearDown 里还原。
+    var savedEnv: [String: String?] = [:]
 
     override func setUp() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("kelp-settings-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let home = dir.appendingPathComponent("home")
+        // kelp_config_open 按进程的 HOME 探测导入来源：换成临时目录，不去读用户真实的 Otty、
+        // Ghostty 配置。里面放一份空的 Otty 配置，测试看探测到的是这一份。
+        let otty = home.appendingPathComponent(".config/otty")
+        try FileManager.default.createDirectory(at: otty, withIntermediateDirectories: true)
+        FileManager.default.createFile(
+            atPath: otty.appendingPathComponent("config.toml").path, contents: Data())
+        for name in ["HOME", "XDG_CONFIG_HOME"] {
+            savedEnv[name] = ProcessInfo.processInfo.environment[name]
+        }
+        setenv("HOME", home.path, 1)
+        unsetenv("XDG_CONFIG_HOME")
     }
 
     override func tearDown() async throws {
+        for (name, value) in savedEnv {
+            if let value { setenv(name, value, 1) } else { unsetenv(name) }
+        }
         try? FileManager.default.removeItem(at: dir)
     }
 
@@ -72,6 +100,8 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(settings.isOpen)
         XCTAssertFalse(model.state.pages.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: configFile.path))
+        // 探测用的是 setUp 换的 HOME：只找到那份 Otty 配置。
+        XCTAssertEqual(model.state.import.sources.filter(\.enabled).map(\.name), ["Otty"])
 
         model.set("font.size", 15.0)
         let text = try String(contentsOf: configFile, encoding: .utf8)
@@ -83,16 +113,23 @@ final class SettingsTests: XCTestCase {
         model.refresh()
         XCTAssertEqual(value(model, "font.size"), .number(15))
 
+        // ⌘W 时输入框里还没提交的值：关窗前失去焦点时提交，照样写进文件。
+        let probe = ResignProbe()
+        XCTAssertTrue(window.makeFirstResponder(probe))
+        probe.onResign = { model.set("font.size", 14.0) }
         window.close()
         XCTAssertFalse(settings.isOpen)
+        let closedText = try String(contentsOf: configFile, encoding: .utf8)
+        XCTAssertTrue(closedText.contains("size = 14"), "lost the value committed on close")
         model.set("font.size", 16.0)
-        XCTAssertEqual(try String(contentsOf: configFile, encoding: .utf8), text, "wrote after close")
+        XCTAssertEqual(
+            try String(contentsOf: configFile, encoding: .utf8), closedText, "wrote after close")
 
         // 再打开：同一个窗口，状态是重新读的。
         settings.open()
         XCTAssertTrue(settings.isOpen)
         XCTAssertTrue(settings.window === window)
-        XCTAssertEqual(value(model, "font.size"), .number(15))
+        XCTAssertEqual(value(model, "font.size"), .number(14))
         XCTAssertFalse(window.isVisible)
     }
 

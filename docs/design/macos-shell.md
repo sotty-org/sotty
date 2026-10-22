@@ -1382,6 +1382,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 改 Font 一节的 Size：终端里的字跟着变。
   - 窗口开着时在编辑器里改 config.toml 并保存，再点回设置窗口：显示的是文件里的新值。
   - ⌘W 关掉设置窗口，再按 ⌘,：重新打开，显示的是文件里当前的值。
+  - 在 Size 里输入一个新值，不按回车直接 ⌘W，再按 ⌘,：新值保存了。【推断】关窗前先 `makeFirstResponder(nil)`，SwiftUI 的输入框失去焦点时提交；SettingsTests 用的是模拟的响应者，不是真的 SwiftUI 输入框。
   - Open Settings File：用文本编辑器打开 config.toml。
   - Import 页的 Choose File：选文件的面板以 sheet 的形式挂在设置窗口上，不是单独的窗口。
 

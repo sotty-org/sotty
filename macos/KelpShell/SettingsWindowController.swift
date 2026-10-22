@@ -18,9 +18,17 @@ final class SettingsWindowController {
     private(set) var isOpen = false
     /// 打开时显示窗口。测试设成 false：只建不显示，不抢焦点。
     var showsWindow = true
+    /// 窗口上两个通知观察者的 token，deinit 里注销。
+    private var observers: [NSObjectProtocol] = []
 
     init(runtime: Runtime) {
         self.runtime = runtime
+    }
+
+    deinit {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     /// 打开设置窗口；已经开着时重新取状态、带到前面。
@@ -39,16 +47,22 @@ final class SettingsWindowController {
             let window = makeSettingsWindow(model: model)
             let center = NotificationCenter.default
             // 回到前面时：配置文件可能在编辑器里改过。
-            center.addObserver(
-                forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.model?.refresh() }
-            }
-            center.addObserver(
-                forName: NSWindow.willCloseNotification, object: window, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.closed() }
-            }
+            observers.append(
+                center.addObserver(
+                    forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.model?.refresh() }
+                })
+            // Size 这类输入框失去焦点才提交：⌘W 时先让它当场提交，再丢掉 Rust 那边的状态。
+            observers.append(
+                center.addObserver(
+                    forName: NSWindow.willCloseNotification, object: window, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.window?.makeFirstResponder(nil)
+                        self?.closed()
+                    }
+                })
             self.model = model
             self.window = window
         }
