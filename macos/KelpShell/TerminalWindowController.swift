@@ -209,9 +209,13 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         defer { copies.forEach { free($0) } }
         let paths = copies.map { UnsafePointer($0) }
         return paths.withUnsafeBufferPointer {
-            kelp_window_drop_files(handle, point.x, point.y, $0.baseAddress, $0.count)
+            Self.dropFilesC(handle, point.x, point.y, $0.baseAddress, $0.count)
         }
     }
+
+    /// kelp_window_drop_files。测试换成读回路径数组的闭包：真库没开 tab 时一律拒收，看不出交了什么。
+    static var dropFilesC: (kelp_window_t, Double, Double, UnsafePointer<UnsafePointer<CChar>?>?, Int) -> Bool =
+        kelp_window_drop_files
 
     /// 文字里有 NUL 时 withCString 会在那里截断（C 字符串），拖进来的文字里几乎不会有，不另外处理。
     func dropText(_ text: String, at point: CGPoint) -> Bool {

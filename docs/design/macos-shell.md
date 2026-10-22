@@ -424,13 +424,14 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - `$'…'` 的转义只保证 POSIX 类 shell（bash、zsh、ksh）。
   - 第一版不收只有图片数据的拖放和 file promise。【推断】file promise 以后可以由 Swift 先接到临时目录，再走 `drop_files`；纯图片数据可以复用 ⌘V 存图片那条路。
   - Swift 侧（`macos/KelpShell/Drop.swift`，2026-10-22）：
-    - `TerminalView` 注册 `.fileURL` 和 `.string`。`draggingEntered`、`draggingUpdated` 只看类型，不读内容：有文件 URL，或者有文字并且不是 file promise 时返回 `.copy`，否则返回 `[]`。
-    - `performDragOperation` 才读内容：有文件 URL 就只交文件，否则交第一项文字。空文字不交；只有图片数据的不交；file promise 连带它的文字也不交，因为那段文字多半是文件名，粘进去不是用户想要的。坐标换成原点在左上角，返回 Rust 的结果。
+    - `TerminalView` 注册 `.fileURL`、`.URL` 和 `.string`。`draggingEntered`、`draggingUpdated` 只看类型，不读内容，也不问 Rust：有文件 URL，或者有文字或 URL 并且不是 file promise 时返回 `.copy`，否则返回 `[]`。窗口开着 sheet（确认、提示）时返回 `[]`，Rust 这时也不收（ac9 复查）。别的拒收（pane 已退出、路径不合要求）要等松开才知道，指针照样带 + 号，松开后弹回。
+    - `performDragOperation` 才读内容：有文件 URL 就只交文件，否则交第一项文字，没有文字时交 URL 的 `absoluteString`（只带 URL 的拖动，ac9 复查）。空文字不交；只有图片数据的不交；file promise 连带它的文字也不交，因为那段文字多半是文件名，粘进去不是用户想要的。坐标换成原点在左上角，只有它返回 Rust 的结果。
     - 路径用 `withUnsafeFileSystemRepresentation` 取，各拷一份 C 字符串，调完释放。
-    - 【实测】macos-test 71 passed, 0 failed。
-      - `TerminalViewTests` 用私有 pasteboard 和一个只实现了 pasteboard、位置两样的 `NSDraggingInfo`，覆盖这些情况：文字、Finder 文件（同时带文字）、浏览器链接（URL 加文字）、只有图片、file promise 带文字、空文字、空 pasteboard、Rust 返回 false。
-      - `RuntimeTests` 把路径数组和文字交给真库：超过 1024 个、太长、不是 UTF-8 的都交得过去，没有 pane 时返回 false。
-      - 变异 bar59 共 11 处，各自都有测试失败。
+    - 【实测】APFS 不允许不是 UTF-8 的文件名（`touch` 报 Illegal byte sequence）。用这样的字节构造 `URL` 时，`URL(fileURLWithFileSystemRepresentation:)` 当场把它换成 U+FFFD，交给 Rust 的就不是原来的路径了。【限制】【待验证】非 APFS 的卷（SMB、NFS）上如果真有这样的文件，拖进来粘的路径是错的；Finder 给的 URL 是不是也这样，没有验证。
+    - 【实测】macos-test 110 passed, 0 failed（ac9 复查后的跟进，2026-10-22）。
+      - `TerminalViewTests` 用私有 pasteboard 和一个只实现了 pasteboard、位置两样的 `NSDraggingInfo`，覆盖这些情况：文字、Finder 文件（同时带文字）、浏览器链接（URL 加文字）、只带 URL、只有图片、file promise 带文字、空文字、空 pasteboard、Rust 返回 false、开着 sheet（窗口子类指定 `attachedSheet`，不真的挂 sheet）。
+      - `RuntimeTests` 把路径数组和文字交给真库：超过 1024 个、太长的都交得过去，没有 pane 时返回 false。这只能说明指针和 C 字符串的生命周期没问题，看不出交了什么，所以另有一个用例把 `kelp_window_drop_files` 换成读回数组的闭包（`TerminalWindowController.dropFilesC`），核对 handle、坐标、个数、顺序和每个路径的字节（含空格、换行、中文）。开着 tab 时 Rust 粘什么、超过上限时拒收，由 kelp-ffi 的 `drops_paste_escaped_paths_and_text` 验证：Swift 测试里开 tab 要起 login zsh，得在进程级改 HOME、SHELL、ZDOTDIR，不在 xctest 里做。
+      - 变异 bar59 共 11 处，跟进时的 bar61 共 6 处（count 改成 0、少交最后一个路径、不看 sheet、不注册 `.URL`、`accepts` 不认 `.URL`、`read` 不读 URL），各自都有测试失败。
     - 【限制】真的拖动（系统的拖动会话、指针上的 + 号、拖到后台窗口）进程内做不了，放进 §5.2。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
@@ -1163,6 +1164,9 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - 从浏览器的地址栏或页面上拖一个链接进来：粘进链接的地址。【待验证】如果某个浏览器拖链接时只带 URL、不带文字，指针不会带 + 号，记下是哪个浏览器。
   - 从别的 app（备忘录、浏览器）拖一段文字进来：文字粘进去。拖多行文字、并且没开 bracketed paste 时（比如在 `cat` 里），先挂确认 sheet。
   - 拖到 Kelp 上方时指针带 + 号；从 Mail 拖附件、从照片拖照片时不带，松开后什么也不粘。从浏览器拖一张图片：记下粘进了什么（【推断】浏览器通常同时带图片地址的文字，会粘进地址）。
+  - 落在 tab 栏上，或者另一个 tab 的标签上：粘进当前 tab 的焦点 pane，不切 tab。
+  - 文件名带换行的文件（在终端里用 `touch $'/tmp/a\nb'` 建）：粘进来的是 `$'…'` 形式，前面加 `ls ` 回车能找到这个文件。
+  - 有确认 sheet 开着时（比如先拖一段多行文字进 `cat`，不回答）再拖文件进来：指针不带 + 号，松开后弹回，什么都不粘。
   - Kelp 在后台时从 Finder 拖文件进去：照样粘进去。记下 Kelp 有没有跳到前台（【推断】不会：Swift 和 Rust 都不激活 app）。
   - 就地改 tab 名字时拖一段文字到输入框上：文字进输入框，不进终端。
 - 退出和关窗（第二组）：

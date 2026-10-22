@@ -7,11 +7,11 @@ import AppKit
 enum DropContent: Equatable {
     /// 文件 URL。有它时只交文件：Finder 拖文件时也带文字。
     case files([URL])
-    /// 第一项文字（别的 app 里选中的文字、浏览器拖出来的链接）。
+    /// 第一项文字（别的 app 里选中的文字、浏览器拖出来的链接）。只带 URL、不带文字时是 URL 的文字。
     case text(String)
 
     /// TerminalView 注册的类型。
-    static let types: [NSPasteboard.PasteboardType] = [.fileURL, .string]
+    static let types: [NSPasteboard.PasteboardType] = [.fileURL, .URL, .string]
 
     private static let fileURLsOnly: [NSPasteboard.ReadingOptionKey: Any] = [
         .urlReadingFileURLsOnly: true
@@ -20,7 +20,7 @@ enum DropContent: Equatable {
     /// 能不能放。拖动途中每次移动都问，只看类型，不读内容。
     static func accepts(_ board: NSPasteboard) -> Bool {
         if board.canReadObject(forClasses: [NSURL.self], options: fileURLsOnly) { return true }
-        return !isPromise(board) && board.availableType(from: [.string]) != nil
+        return !isPromise(board) && board.availableType(from: [.string, .URL]) != nil
     }
 
     /// 松开时读内容。没有能放的（空的文字也算没有）时 nil。
@@ -30,10 +30,13 @@ enum DropContent: Equatable {
         {
             return .files(urls)
         }
-        guard !isPromise(board), let text = board.string(forType: .string), !text.isEmpty else {
-            return nil
+        guard !isPromise(board) else { return nil }
+        if let text = board.string(forType: .string), !text.isEmpty { return .text(text) }
+        // 只带 URL、不带文字的拖动（【待验证】有没有浏览器这样拖）：交 URL 的文字。
+        if let url = (board.readObjects(forClasses: [NSURL.self]) as? [URL])?.first {
+            return .text(url.absoluteString)
         }
-        return .text(text)
+        return nil
     }
 
     /// file promise（Mail 附件、照片）：文件要等放下以后才写出来，第一版不收。它带着的文字（文件名
@@ -48,11 +51,17 @@ enum DropContent: Equatable {
 
 extension TerminalView {
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        DropContent.accepts(sender.draggingPasteboard) ? .copy : []
+        dropOperation(sender)
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        DropContent.accepts(sender.draggingPasteboard) ? .copy : []
+        dropOperation(sender)
+    }
+
+    /// 开着 sheet（确认、提示）时 Rust 不收，指针也不带 + 号。别的拒收（pane 已退出、路径不合
+    /// 要求）要等松开才知道。
+    private func dropOperation(_ sender: NSDraggingInfo) -> NSDragOperation {
+        window?.attachedSheet == nil && DropContent.accepts(sender.draggingPasteboard) ? .copy : []
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
