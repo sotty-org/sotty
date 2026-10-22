@@ -221,6 +221,8 @@ pub struct Renderer {
     resize_sync_until: Option<Instant>,
     /// 宿主要求同步 present（[`Renderer::set_present_with_transaction`]）
     transaction_present: bool,
+    /// 建好以后 surface 又 configure 了几次（测试用，见 `surface_configure_count`）
+    configures: u32,
     /// layer 上现在的 `presentsWithTransaction`（`begin_frame` 和 `resize` 设），变了才再设
     present_sync: bool,
     /// app 用 `set_occluded` 告知的遮挡状态
@@ -567,6 +569,7 @@ impl Renderer {
             backoff: Backoff::default(),
             resize_sync_until: None,
             transaction_present: false,
+            configures: 0,
             present_sync: false,
             hidden: false,
             last_clear: theme_bg,
@@ -719,6 +722,7 @@ impl Renderer {
             if mode != config.alpha_mode {
                 config.alpha_mode = mode;
                 configure_surface(surface, &self.ctx.device, config);
+                self.configures += 1;
             }
         }
     }
@@ -773,6 +777,12 @@ impl Renderer {
             Target::Surface { config, .. } => Some(config.alpha_mode),
             Target::Offscreen { .. } => None,
         }
+    }
+
+    /// 建好以后窗口 surface 又 configure 了几次（测试用）
+    #[doc(hidden)]
+    pub fn surface_configure_count(&self) -> u32 {
+        self.configures
     }
 
     /// 发布构建里记下的 wgpu 错误总数（debug 构建遇到错误直接 panic）。见 `gpu::GpuErrorPolicy`
@@ -872,6 +882,7 @@ impl Renderer {
                     config.width = size.0.max(1);
                     config.height = size.1.max(1);
                     configure_surface(surface, &self.ctx.device, config);
+                    self.configures += 1;
                     #[cfg(target_os = "macos")]
                     {
                         crate::gpu::layer::with_layer(surface, |l| {
@@ -1350,7 +1361,10 @@ impl Frame<'_> {
                         wgpu::CurrentSurfaceTexture::Timeout => Acquired::Timeout,
                         _ => Acquired::Invalid,
                     },
-                    || configure_surface(surface, device, config),
+                    || {
+                        configure_surface(surface, device, config);
+                        r.configures += 1;
+                    },
                 );
                 match got {
                     Ok(t) => {

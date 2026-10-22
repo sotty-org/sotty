@@ -702,6 +702,10 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - 反过来变透明时，屏上那一帧本来就不透明，被当成非 opaque 合成也一样，所以当场切。
   - 【实测】离屏测试 `going_opaque_draws_one_opaque_frame_before_the_layer_turns_opaque`（真的 CAMetalLayer）：改动前，改回 1 的当下 layer 就是 opaque、窗口背景已经发出，测试失败。会不会真的暗一帧，取决于合成器，离屏看不到，交给手动看。
   - 【实测】6 个变异都被抓到：当场切、不要下一帧、切的那一帧不发窗口背景、模糊不留、`see_through` 不看这个状态、第一帧就切。
+  - a5b 复查补的两处（2026-10-22）：
+    - 改的当下 surface 一次也不 configure（每次 configure 都要重设 layer）。不透明度改成 1 之前先打开 `see_through`，否则会先切到 Opaque、再切回来，多两次 configure，画面结果不变。测试用渲染器的 configure 计数（`surface_configure_count`）守住。
+    - 窗口背景和上次发的一样时不重发（`send_background`）。例如 0.5 → 1 → 0.5：1 还在等下一帧、没有发出去，回到 0.5 时窗口本来就是 0.5。
+  - 【实测】这两处的 4 个变异都被抓到：去掉先开 `see_through`、总是发、发了不记、alpha mode 切换时不计数。
   - 手动验收：`background_opacity` 在 0.5 和 1 之间来回改（存配置文件），以及进出原生全屏、开关"减少透明度"，看切回不透明的那一下有没有一帧变暗。
 - **混合：帧缓冲存预乘 alpha**。
   - 所有管线都用 `PREMULTIPLIED_ALPHA_BLENDING`，清屏色写成 (bg × a, a)。文字按覆盖率 c 画上去以后，像素是 (fg·c + bg·a·(1−c), c + a·(1−c))。合成器按预乘公式叠到桌面 D 上，得到 fg·c + (1−c)·(bg·a + D·(1−a))，正好是"文字画在半透明背景上"，边缘不发黑也不发白。
@@ -986,6 +990,35 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - 下划线段、删除线段整段为空时不画：5K 整屏的 GPU 时间从原型的 1.8 倍降到 1.06 倍；
   - 单字符直接用 char 做字形键，没有装饰的行不再写空槽：构建从 1.94 倍降到 1.52 倍。
 - 第 4 项（窗口 Fifo 帧率）、第 5 项（空闲 0 帧）需要真实窗口，按 AGENTS.md 交给用户手动测，步骤见 §8.2。第 9 项（淘汰时没有单帧卡顿）不计时（负载高时计时测试会误报），改成数光栅化次数（`glyph::tests::eviction_drops_one_page_and_redraws_lazily`）：每帧只画这一帧新出现的字，淘汰发生的那一帧也一样，被淘汰的字不在那一帧补画；只淘汰最久没用的一页，另一页上的字再取时不重画；被淘汰的字下次用到时各重画一次，并且仍受每帧同步预算约束（§4.2）。原型的卡顿来自整个图集清空后当场全部重画，把淘汰改成清空所有页、或者淘汰时清空字形表，测试都会失败。第 12 项（滚动）是行槽优化之后补测的（新渲染器自己前后对比，原型没有滚动场景；3 轮交错，负载约 7–8），需要内核报 `scroll_up`：kelp-vt 会报，alacritty 后端不报，仍然整屏标脏。
+
+**每帧的堆分配（2026-10-22，debug 构建）**
+
+【实测】用临时测试数（计数用的全局分配器，测完删了）：真的 CAMetalLayer，不挂窗口，1 个 pane，1600x1000 @2x，内容不变；预热 30 帧、等 400 ms 过了 resize 同步期，再数 100 帧，每帧都一样。
+
+- 整帧 111 次，其中 `Frame::present()` 104 次。
+- 打开 objc2 的 `disable-encoding-assertions` feature 后，整帧 90 次、present 83 次。差的 21 次是 objc2 每次 msg_send 检查方法签名编码时的分配。【事实】这个检查在 objc2 0.6.5 里是 `#[cfg(debug_assertions)]`，release 不做。wgpu-hal 30 用的就是 objc2 0.6.5。
+- 用 backtrace 记一帧的全部分配，按调用的 wgpu API 归类（含上面 objc2 的 21 次）：
+
+| wgpu 调用 | 次数 |
+|---|---|
+| `CommandEncoder::finish` | 44 |
+| `Queue::submit` | 22 |
+| `Queue::present` | 16 |
+| `Surface::get_current_texture` | 6 |
+| `Texture::create_view` | 4 |
+| `begin_render_pass` | 3 |
+| `map_async` / `map_buffer_on_submit`（StagingBelt 回收） | 3 / 2 |
+| `set_bind_group`、`set_vertex_buffer`、`draw` | 3 |
+| 其他 | 2 |
+
+- 去掉 objc2 那部分后，大头在 wgpu_core 的资源追踪：`TextureStateSet`、`BufferTracker`、`ResourceMetadata` 的 `set_size` 和 `BitVec::grow` 约 20 次；另外 hal 的 `end_encoding` 6 次，`submit_pending_submission` 9 次。【推断】这是 wgpu_core 每个 encoder 和 usage scope 都按资源数量重新扩容追踪表造成的，我们这边绕不开，只能改上游。
+- 算在我们头上的只有 StagingBelt 回收的 5 次。【实测】内容不变的帧没有重建任何行，但每帧仍上传 80 字节：`PaneView::upload` 末尾的 `write(SEGMENTS * n..len)` 无条件重传光标等绝对位置的实例，于是 belt 每帧都要关一块、挂一次 map 回调。
+
+结论：不改。
+
+- objc2 的 feature 不开：它只影响 debug，开了还会关掉一项安全检查。
+- 末尾实例没变时也不跳过上传：真实场景里会重画的帧大多正好是光标在变（闪烁、打字），能省的很少，不值得多维护一个状态。
+- 【推断】release 下每帧约 83 次，没实测。按 120 Hz 算每秒约 1 万次小分配，macOS malloc 每次几十 ns 的话，占一个核不到 0.1%；分配耗时也没实测。
 
 ### 8.2 手动验收（第 4、5 项和 §7.2，交给用户）
 

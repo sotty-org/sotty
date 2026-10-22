@@ -10,6 +10,7 @@
 mod file;
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 pub use kelp_core::Appearance;
 use kelp_core::{Palette, Rgb};
@@ -173,7 +174,7 @@ pub fn builtin_themes() -> &'static [(&'static str, &'static str)] {
 
 /// sRGB 分量 → 线性亮度的查表。网格每格都可能要算对比度，不能每次 powf
 pub(crate) fn linear_lut() -> &'static [f32; 256] {
-    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
     LUT.get_or_init(|| {
         std::array::from_fn(|i| {
             let v = i as f32 / 255.0;
@@ -316,14 +317,18 @@ impl Theme {
     /// 默认的深色主题：终端是 xterm 默认调色板，4 号蓝、12 号亮蓝调亮过
     /// （xterm 的 #0000EE 在黑底上对比度只有 2.2:1，换成 #4466FF；#5C5CFF 比它暗，换成 #7F95FF）
     pub fn dark() -> Theme {
-        Self::builtin(KELP_DARK)
+        static DARK: OnceLock<Theme> = OnceLock::new();
+        DARK.get_or_init(|| Self::builtin(KELP_DARK)).clone()
     }
 
     /// 默认的浅色主题。ANSI 色在白底上调暗了亮色，保证可读
     pub fn light() -> Theme {
-        Self::builtin(KELP_LIGHT)
+        static LIGHT: OnceLock<Theme> = OnceLock::new();
+        LIGHT.get_or_init(|| Self::builtin(KELP_LIGHT)).clone()
     }
 
+    /// 只在第一次用到时解析，之后 `dark()`、`light()` 都 clone 缓存的那份。【实测】debug 下解析一次
+    /// 约 110 µs、160 次分配，clone 约 0.1 µs、1 次分配；`RenderConfig::default()` 和不少测试都会调
     fn builtin(src: &str) -> Theme {
         let (theme, problems) =
             file::parse(src, &ThemeOverrides::default()).expect("自带主题解析失败");
@@ -906,6 +911,19 @@ overlay_text = "#cdd6f4"
             let (t, problems) = Theme::from_toml(src, &none()).unwrap();
             assert!(problems.is_empty(), "{name}: {problems:?}");
             assert_eq!(&t.name, name);
+        }
+    }
+
+    #[test]
+    fn cached_builtin_themes_match_a_fresh_parse() {
+        for (theme, src) in [
+            (Theme::dark as fn() -> Theme, KELP_DARK),
+            (Theme::light, KELP_LIGHT),
+        ] {
+            let (parsed, _) = Theme::from_toml(src, &none()).unwrap();
+            // 第一次是解析出来的，第二次是缓存的 clone
+            assert_eq!(theme(), parsed);
+            assert_eq!(theme(), parsed);
         }
     }
 }
