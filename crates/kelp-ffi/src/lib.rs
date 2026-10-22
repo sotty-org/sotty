@@ -527,6 +527,9 @@ pub unsafe extern "C" fn kelp_window_set_focus(win: *mut Window, focused: bool) 
     entry("kelp_window_set_focus", (), || {
         // SAFETY: 调用方保证。
         if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_set_focus") } {
+            if focused {
+                a.reopen_ime(id);
+            }
             a.call_window(id, (), |s, _| s.focus_changed(id, focused));
         }
     })
@@ -602,10 +605,26 @@ pub unsafe extern "C" fn kelp_window_ime_preedit(
         let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_ime_preedit") }) else {
             return;
         };
+        if !a.ime_open(id) {
+            return;
+        }
         // SAFETY: 调用方保证。
         let text = unsafe { c_text(text, "kelp_window_ime_preedit") };
         let preedit = ime::preedit(text, sel_location, sel_length);
         a.call_window(id, (), |s, _| s.preedit(id, preedit));
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_key_began(win: *mut Window) {
+    entry("kelp_window_key_began", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_key_began") } {
+            a.reopen_ime(id);
+        }
     })
 }
 
@@ -619,6 +638,9 @@ pub unsafe extern "C" fn kelp_window_ime_commit(win: *mut Window, text: *const c
         let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_ime_commit") }) else {
             return;
         };
+        if !a.ime_open(id) {
+            return;
+        }
         // SAFETY: 调用方保证。
         let Some(text) = (unsafe { c_text(text, "kelp_window_ime_commit") }) else {
             return;
@@ -661,6 +683,9 @@ pub unsafe extern "C" fn kelp_window_mouse_button(
             _ => None,
         };
         let clicks = (pressed && click_count > 0).then_some(click_count);
+        if pressed {
+            a.reopen_ime(id);
+        }
         a.call_window(id, (), |s, w| {
             s.set_modifiers(keys::modifiers(mods));
             // 按下的位置要是最新的（winit 先发 CursorMoved 再发 MouseInput）。
@@ -795,6 +820,7 @@ mod tests {
             kelp_window_key: fn(*mut Window, *const KelpKey) -> bool;
             kelp_window_ime_preedit: fn(*mut Window, *const c_char, u64, u64) -> ();
             kelp_window_ime_commit: fn(*mut Window, *const c_char) -> ();
+            kelp_window_key_began: fn(*mut Window) -> ();
             kelp_window_mouse_button: fn(*mut Window, u8, u8, u32, f64, f64, u8) -> ();
             kelp_window_mouse_move: fn(*mut Window, f64, f64, u32) -> ();
             kelp_window_mouse_exit: fn(*mut Window) -> ();

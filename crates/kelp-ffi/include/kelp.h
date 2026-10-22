@@ -32,7 +32,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 3
+#define KELP_ABI_VERSION 4
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -114,9 +114,21 @@ typedef enum {
     KELP_EFFECT_SET_IME_RECT = 16,
     /* 窗口：取消组字（切走 tab、关掉 pane 时）。Rust 已经清掉了预编辑，Swift 调
      * inputContext.discardMarkedText、清掉自己存的 marked text，不用再调
-     * kelp_window_ime_preedit。约定：discardMarkedText 期间输入法同步回调的 setMarkedText 和
-     * insertText 都忽略（用一个标志包住这次调用）：那是被取消的组字，交给 Rust 会落进切换后
-     * 的 tab。 */
+     * kelp_window_ime_preedit。之后输入法再给的预编辑和提交是被取消的那次组字的，交给 Rust
+     * 会落进切换后的 tab，两层挡住：
+     * - Swift：discardMarkedText 期间输入法同步回调的 setMarkedText 和 insertText 都忽略（用一个
+     *   标志包住这次调用）。
+     * - Rust：派发这个效果之前就关上这个窗口的 kelp_window_ime_preedit 和
+     *   kelp_window_ime_commit，丢掉（第三方输入法可能在 discard 之后异步再调 insertText），
+     *   到下面的恢复点再开：kelp_window_key_began（keyDown、flagsChanged 开头）、
+     *   kelp_window_set_focus(true)、kelp_window_mouse_button 的按下。恢复时丢过的话记一条
+     *   debug，只记次数。
+     * 代价：不经过这些恢复点的插入，在取消之后的第一次会被丢掉。【推断，没测】字符检视器的
+     * 面板不会成为 key window，点 emoji 也不让 view 收到鼠标按下，所以"组字时切 tab、接着不
+     * 打字直接用字符检视器"会丢这一次；松开修饰键（flagsChanged）以后才到的异步提交则不再挡。
+     * Swift 漏调 kelp_window_key_began 的话，取消组字以后输入法的输入一直被丢，直到窗口重新拿
+     * 到焦点或者鼠标按下。
+     * winit 前端的 ime_suppressed 不一样：它从取消一直挡到 winit 发 Ime::Disabled。 */
     KELP_EFFECT_IME_CANCEL = 17,
     /* 窗口：view 上的 tooltip。data.string，ptr 为 NULL 时去掉。只在变化时发。 */
     KELP_EFFECT_SET_TOOLTIP = 18,
@@ -468,13 +480,22 @@ void kelp_window_ime_preedit(kelp_window_t win, const char *text, uint64_t sel_l
  * 符号面板、听写）。keyDown 里不组字时的 insertText 走 kelp_window_key 的 text，不调这里。
  * Rust 先清掉预编辑，把视口滚到底，再把文字的字节原样写给活动 pane：不当作按键，不走快捷键，
  * 也不按粘贴处理（不加 bracketed paste）。所以文字里的换行就是回车，shell 会执行这一行；
- * Ghostty 也是原样发（src/input/key_encode.zig 的 legacy、kitty 都直接写 UTF-8）。
+ * Ghostty 也是原样发（765ea37a 的 src/input/key_encode.zig：legacy 和 kitty 都直接写
+ * UTF-8，197-200、549；文字里有控制字符或者开着 report_all 时 kitty 走的是 225-232，没有对应
+ * 键的纯文字事件同样原样写出）。
  * NULL、空串、不是 UTF-8 时什么也不做。
  *
  * 这两个函数和别的输入一样：可以在效果回调里调（效果排在队尾，不嵌套派发），不能在同步回调
  * （clipboard_*）里调。
  */
 void kelp_window_ime_commit(kelp_window_t win, const char *text);
+
+/*
+ * 一次按键开始了：keyDown（KeyTranslation 之后、interpretKeyEvents 之前）和 flagsChanged 的
+ * 开头调，KeyTranslation 给不出字段、直接 return 的按键不调。现在只用来结束 IME_CANCEL 之后的
+ * 屏蔽（见 IME_CANCEL），不交给终端。
+ */
+void kelp_window_key_began(kelp_window_t win);
 
 typedef enum {
     KELP_MOUSE_RELEASE = 0,

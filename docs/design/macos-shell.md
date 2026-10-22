@@ -325,6 +325,11 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - 只往队列发消息的函数传 app 和 id，作用在某个窗口上的同步调用才传 window：`kelp_dialog_result(app, id, answer)`、`kelp_sheet_ended(app, id)`。窗口释放以后 sheet 的完成回调晚到时，不会用到已经释放的窗口句柄；id 对应的窗口已经不在时 Session 记 warn 后丢掉。
   - `kelp_window_free` 时窗口上挂着的确认按取消回答（`Session::detach_window`），等着答复的系统退出在返回前收到 `REPLY_TERMINATE(false)`。以前确认连同窗口一起丢掉，AppKit 会一直等 LATER 的答复。
   - 持锁断言下放到 appcore：Session 手里的 Host 包一层 `host::Unlocked`，每次调用前断言这个线程没拿着终端内核的锁，appcore 自己的测试也能查到。kelp-ffi 里的断言保留。
+- 【已做】afb 复查 IME 那组的建议（ABI 版本 4；kelp-f6 同意，2026-10-22）：
+  - kelp-ffi 派发 `IME_CANCEL` 之前关上这个窗口的 `kelp_window_ime_preedit` 和 `kelp_window_ime_commit`，之后来的都丢掉，到恢复点再开。恢复点：新增的 `kelp_window_key_began(win)`（Swift 在 keyDown 的 interpretKeyEvents 之前、flagsChanged 的开头调）、`kelp_window_set_focus(true)`、鼠标按下。恢复时丢过的话记一条 debug，只记次数。
+  - 恢复点放在 keyDown 开头，不用"下一次 `kelp_window_key`"：Swift 先 interpretKeyEvents 再调 `kelp_window_key`，新组字的第一下 setMarkedText 会被丢；输入法在 keyDown 里直接插入标点时 Swift 只调 commit、不调 `kelp_window_key`，屏蔽就一直不解除。
+  - 代价【推断，没测】：不经过恢复点的插入在取消后第一次会被丢（字符检视器）；松开修饰键以后才到的异步提交不再挡。漏调 `key_began` 的后果是输入法的输入一直被丢，直到拿到焦点或鼠标按下。都写在头文件 `IME_CANCEL` 的注释里。kelp-e2 在手动清单里加两步：第三方输入法组字到一半按 ⌘} 切 tab；切 tab 后直接用字符检视器。
+  - 头文件里 Ghostty kitty 编码的引用补上 `key_encode.zig:225-232`（文字里有控制字符或开着 report_all 时走的分支，同样原样写出）。
   - Swift 侧（`macos/KelpShell/Dialog.swift`、`Runtime.swift`）：
     - 挂不上就当场回报（确认框按取消）：窗口不在屏幕上也没有最小化、挂着别人的 sheet、JSON 不对。回报传 app 句柄，不传窗口：窗口释放以后收起的 sheet 照样回报，Rust 发现 id 对应的窗口已经没了就丢掉；app 释放以后不再回报。
     - 挂着的是自己刚收起的 sheet（DISMISS 之后、或者用户刚点了按钮，收起动画还没完）时，新来的先记下，等完成回调或 `didEndSheet` 通知时再挂（ac9 复查：否则挂着粘贴确认时按 ⌘Q，退出确认会被当场答成不退）。
@@ -336,7 +341,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - 不加草案里的 `kelp_window_ime_rect` 查询：Swift 记下最近一次 `SET_IME_RECT`，在 firstRect 里用。这个矩形有预编辑时是插入点所在的格子，没有时是光标格子，每帧画完后才算。所以 setMarkedText 之后马上来的 firstRect 拿到的是上一帧的位置：第一次输入时是光标格子，也就是预编辑开始的地方。
   - selectedRange 原样传 UTF-16 的值，由 Rust 换成字节偏移：越界的截到末尾，NSNotFound 时插入点在末尾，落在代理对中间的往前取整。replacementRange 不传，因为终端里没有可以替换的已提交文本。
   - commit 的文字原样写给 pane：换行就是回车，不加 bracketed paste。【事实】Ghostty 也是这样：`insertText` 把提交的文字当作按键发出（SurfaceView_AppKit.swift:2120-2123，Ghostty 765ea37a），编码器在 legacy 和 kitty 模式下都直接写 UTF-8（key_encode.zig:549、197-200）。kelp-vt 的 `encode_text` 也是原样写，所以没有差异要登记。
-  - IME_CANCEL：Rust 已经清掉了预编辑。约定 Swift 在 discardMarkedText 期间忽略输入法同步回调的 setMarkedText 和 insertText，对应 winit 前端的 `ime_suppressed`。
+  - IME_CANCEL：Rust 已经清掉了预编辑。约定 Swift 在 discardMarkedText 期间忽略输入法同步回调的 setMarkedText 和 insertText。这比 winit 前端的 `ime_suppressed` 窄（winit 一直挡到 Ime::Disabled），第三方输入法在 discard 之后异步调 insertText 就挡不住，所以 ABI 4 在 Rust 侧另加了一层（见下面 afb 复查第二轮那一条）。
 - 之后：菜单命令（含 `key_is_binding`）、文本查询。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
