@@ -2,6 +2,7 @@
 //!
 //! 解析器和状态分开放：`Parser::advance(&mut State, bytes)`，`State` 实现 `Perform`。
 
+mod checksum;
 mod dcs;
 mod dispatch;
 mod keys;
@@ -110,6 +111,10 @@ pub(crate) struct State {
     apc_overflow: bool,
     /// 正在收的 DCS（XTGETTCAP、DECRQSS）。
     dcs: Option<dcs::Dcs>,
+    /// 应答 DECRQCRA，见 [`Terminal::set_checksum_reports`]。
+    checksum_reports: bool,
+    /// XTCHECKSUM 选的算法。
+    checksum: checksum::Flags,
 }
 
 /// OSC 133;A 的 `redraw=`：resize 之后 shell 会不会重画提示符（libghostty 的 `shell_redraws_prompt`，
@@ -431,6 +436,8 @@ impl Terminal {
                 apc: None,
                 apc_overflow: false,
                 dcs: None,
+                checksum_reports: false,
+                checksum: Default::default(),
             },
         }
     }
@@ -500,6 +507,12 @@ impl Terminal {
         } else {
             PromptRedraw::Off
         };
+    }
+
+    /// 应答 DECRQCRA（矩形区域的校验和），默认不应答：程序可以一格一格地算校验和，把屏幕上的内容
+    /// （包括别的程序的输出）读回去。不应答时 XTCHECKSUM 也忽略。RIS 不改这一项。
+    pub fn set_checksum_reports(&mut self, on: bool) {
+        self.st.checksum_reports = on;
     }
 
     /// ED 3 之后紧跟着的 ED 2 照 libghostty 走提示符启发式（差异清单 ed2-after-ed3）。随机差分打开它，
