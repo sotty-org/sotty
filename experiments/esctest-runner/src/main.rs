@@ -23,23 +23,31 @@ mod engine;
 const COLS: u16 = 80;
 const ROWS: u16 = 25;
 
-const USAGE: &str = "usage: esctest-runner [--engine NAME] [--esctest DIR] [--out DIR] [--deadline SECS] [--one-process] [-- ESCTEST-ARGS...]
+const USAGE: &str = "usage: esctest-runner [--engine NAME] [--esctest DIR] [--out DIR] [--deadline SECS] [--test-timeout SECS] [--one-process] [-- ESCTEST-ARGS...]
+       esctest-runner --compare DIR DIR
 
-  --engine NAME    kelp (default) or alacritty
-  --esctest DIR    esctest2 checkout (default: experiments/.tools/esctest2)
-  --out DIR        where esctest.log and summary.tsv go (default: experiments/esctest-runner/results/ENGINE)
-  --deadline SECS  give up after this many seconds in total (default: 3600)
-  --one-process    run all tests in one esctest instead of one esctest per test
+  --engine NAME        kelp (default) or alacritty
+  --esctest DIR        esctest2 checkout (default: experiments/.tools/esctest2)
+  --out DIR            where esctest.log and summary.tsv go (default: experiments/esctest-runner/results/ENGINE)
+  --deadline SECS      stop after this many seconds in total and write what has run (default: 3600)
+  --test-timeout SECS  kill a test's esctest after this many seconds (default: 60)
+  --one-process        run all tests in one esctest instead of one esctest per test
+  --compare DIR DIR    compare two result directories, also on the tests that send no DECRQCRA
 
 Arguments after -- go to esctest.py. The runner always adds --logfile and --no-print-logs,
 and --expected-terminal=xterm, --timeout=0.2 and --xterm-checksum=334 unless given.";
+
+/// 运行器自己写进 esctest.log 的行的开头，summarize 靠它认出来。
+const MARK: &str = "esctest-runner: ";
 
 struct Args {
     engine: String,
     esctest: PathBuf,
     out: Option<PathBuf>,
     deadline: Duration,
+    test_timeout: Duration,
     one_process: bool,
+    compare: Option<(PathBuf, PathBuf)>,
     extra: Vec<OsString>,
 }
 
@@ -50,7 +58,9 @@ fn parse_args() -> Result<Args, String> {
         esctest: here.join("../.tools/esctest2"),
         out: None,
         deadline: Duration::from_secs(3600),
+        test_timeout: Duration::from_secs(60),
         one_process: false,
+        compare: None,
         extra: Vec::new(),
     };
     let mut it = std::env::args_os().skip(1);
@@ -65,15 +75,23 @@ fn parse_args() -> Result<Args, String> {
             }
             Some("--esctest") => args.esctest = value("--esctest")?.into(),
             Some("--out") => args.out = Some(value("--out")?.into()),
-            Some("--deadline") => {
-                let v = value("--deadline")?;
+            Some(flag @ ("--deadline" | "--test-timeout")) => {
+                let v = value(flag)?;
                 let secs = v
                     .to_str()
                     .and_then(|s| s.parse().ok())
-                    .ok_or(format!("bad --deadline: {v:?}"))?;
-                args.deadline = Duration::from_secs(secs);
+                    .ok_or(format!("bad {flag}: {v:?}"))?;
+                if flag == "--deadline" {
+                    args.deadline = Duration::from_secs(secs);
+                } else {
+                    args.test_timeout = Duration::from_secs(secs);
+                }
             }
             Some("--one-process") => args.one_process = true,
+            Some("--compare") => {
+                let a = value("--compare")?.into();
+                args.compare = Some((a, value("--compare")?.into()));
+            }
             Some("-h" | "--help") => return Err(String::new()),
             Some("--") => {
                 args.extra.extend(it);
@@ -99,7 +117,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(&args) {
+    let result = match &args.compare {
+        Some((a, b)) => compare(a, b),
+        None => run(&args),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("esctest-runner: {e}");
@@ -145,50 +167,106 @@ fn run(args: &Args) -> io::Result<()> {
     let deadline = started + args.deadline;
     let log = out.join("esctest.log");
     let summary = out.join("summary.tsv");
+    let past_deadline = || {
+        io::Error::other(format!(
+            "the {} s deadline passed; unfinished tests are counted as such",
+            args.deadline.as_secs()
+        ))
+    };
     if args.one_process {
-        run_esctest(&args.engine, &esc_args, &log, deadline)?;
+        let run = run_esctest(&args.engine, &esc_args, &log, deadline)?;
+        if let Some(why) = &run.killed {
+            // 正在跑的测试日志里只有开头，本来就记成没跑完；这一行只是留下原因。
+            writeln!(
+                fs::OpenOptions::new().append(true).open(&log)?,
+                "{MARK}{why}"
+            )?;
+        }
         eprintln!(
             "{} ran esctest in {:.0} s",
             args.engine,
             started.elapsed().as_secs_f64()
         );
-        return summarize(&log, &summary, true);
+        summarize(&log, &summary, true)?;
+        return match run.killed {
+            Some(why) => Err(io::Error::other(why)),
+            None => Ok(()),
+        };
     }
 
     let list = out.join("list.log");
-    run_esctest(&args.engine, &esc_args, &list, deadline)?;
-    let names = test_names(&list)?;
+    if let Some(why) = run_esctest(&args.engine, &esc_args, &list, deadline)?.killed {
+        return Err(io::Error::other(format!(
+            "listing the tests did not finish: {why}"
+        )));
+    }
+    let list_text = fs::read_to_string(&list)?;
+    let names = test_names(&list_text);
+    // 测试名是从日志里认出来的；和 esctest 自己数的个数对不上，就是日志格式变了或者有测试没认出来。
+    match esctest_tally(&list_text) {
+        Some(n) if n == names.len() => {}
+        n => {
+            return Err(io::Error::other(format!(
+                "found {} test names in {} but esctest counted {n:?}",
+                names.len(),
+                list.display()
+            )));
+        }
+    }
     let one = out.join("one.log");
     let mut all = fs::File::create(&log)?;
+    let mut ran = 0;
     for name in &names {
+        if Instant::now() >= deadline {
+            writeln!(
+                all,
+                "Run test: {name}\n{MARK}unfinished: not run, deadline passed"
+            )?;
+            continue;
+        }
+        ran += 1;
         let mut a = esc_args.clone();
         // 放在最后，盖过 ESCTEST-ARGS 里的 --include。测试名里只有字母、数字、下划线和点。
         a.push(format!("--include=^{}$", name.replace('.', "\\.")).into());
-        run_esctest(&args.engine, &a, &one, deadline)?;
+        let limit = deadline.min(Instant::now() + args.test_timeout);
+        let run = run_esctest(&args.engine, &a, &one, limit)?;
         let text = fs::read_to_string(&one).unwrap_or_default();
         if !text.contains("Run test: ") {
             // esctest 没跑到这个测试就退出了，记成没跑完。
             writeln!(all, "Run test: {name}")?;
         }
         all.write_all(text.as_bytes())?;
+        if run.checksum {
+            writeln!(all, "{MARK}sent DECRQCRA")?;
+        }
+        if let Some(why) = run.killed {
+            writeln!(all, "{MARK}unfinished: {why}")?;
+        }
     }
     let _ = fs::remove_file(&one);
     eprintln!(
-        "{} ran {} tests, one esctest each, in {:.0} s",
+        "{} ran {ran} of {} tests, one esctest each, in {:.0} s",
         args.engine,
         names.len(),
         started.elapsed().as_secs_f64()
     );
-    summarize(&log, &summary, false)
+    summarize(&log, &summary, false)?;
+    if ran < names.len() {
+        return Err(past_deadline());
+    }
+    Ok(())
 }
 
-/// 在新的 PTY 里用新的内核跑一次 esctest，日志写到 `log`。
-fn run_esctest(
-    engine: &str,
-    esc_args: &[OsString],
-    log: &Path,
-    deadline: Instant,
-) -> io::Result<()> {
+/// 一次 esctest 的结局。
+struct Run {
+    /// 运行器停掉了它（超时、写 PTY 出错），原因写在这里。
+    killed: Option<String>,
+    /// esctest 发过 DECRQCRA（靠校验和读屏幕）。
+    checksum: bool,
+}
+
+/// 在新的 PTY 里用新的内核跑一次 esctest，日志写到 `log`。过了 `limit` 还没退出就 kill 掉。
+fn run_esctest(engine: &str, esc_args: &[OsString], log: &Path, limit: Instant) -> io::Result<Run> {
     let mut engine = engine::new(engine, COLS, ROWS).expect("run checks the engine name");
     let _ = fs::remove_file(log);
     let mut logfile = OsString::from("--logfile=");
@@ -205,11 +283,20 @@ fn run_esctest(
     set_nonblocking(&master)?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut pending: Vec<u8> = Vec::new();
+    let mut checksum = ChecksumScan::default();
+    let started = Instant::now();
+    let stop = |child: &mut std::process::Child, why: String, checksum: &ChecksumScan| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Ok(Run {
+            killed: Some(why),
+            checksum: checksum.seen,
+        })
+    };
     loop {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::other("deadline passed; esctest killed"));
+        if Instant::now() > limit {
+            let why = format!("killed after {:.0} s", started.elapsed().as_secs_f64());
+            return stop(&mut child, why, &checksum);
         }
         let (readable, writable) = wait(&master, !pending.is_empty(), 100)?;
         if writable {
@@ -219,7 +306,9 @@ fn run_esctest(
             if n > 0 {
                 pending.drain(..n as usize);
             } else if !retry(n) {
-                return Err(io::Error::last_os_error());
+                // 多半是 EIO：esctest 那一侧已经关了，应答没送到，这个测试的结果不可信。
+                let why = format!("writing a reply failed: {}", io::Error::last_os_error());
+                return stop(&mut child, why, &checksum);
             }
         }
         if !readable {
@@ -231,6 +320,7 @@ fn run_esctest(
         // SAFETY: buf 是有效的可写缓冲区。
         let n = unsafe { libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         if n > 0 {
+            checksum.scan(&buf[..n as usize]);
             engine.feed(&buf[..n as usize], &mut pending);
         } else if !retry(n) {
             // 子进程那一侧全关了：macOS 上读主端返回 EIO 或 0。
@@ -238,16 +328,57 @@ fn run_esctest(
         }
     }
     child.wait()?;
-    Ok(())
+    Ok(Run {
+        killed: None,
+        checksum: checksum.seen,
+    })
+}
+
+/// 在 esctest 的输出里找 DECRQCRA（`CSI Pi;Pg;Pt;Pl;Pb;Pr * y`），只认 7 位的 CSI。序列可能被
+/// 切在两次 read 之间，状态跨 read 保留。
+#[derive(Default)]
+struct ChecksumScan {
+    /// 0：其他；1：刚读到 ESC；2：在 CSI 的参数里；3：参数后面读到了 `*`。
+    state: u8,
+    seen: bool,
+}
+
+impl ChecksumScan {
+    fn scan(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state = match (self.state, b) {
+                (_, 0x1b) => 1,
+                (1, b'[') => 2,
+                (2, b'0'..=b'9' | b';') => 2,
+                (2, b'*') => 3,
+                (3, b'y') => {
+                    self.seen = true;
+                    0
+                }
+                _ => 0,
+            };
+        }
+    }
 }
 
 /// 日志里按顺序出现的测试名。
-fn test_names(log: &Path) -> io::Result<Vec<String>> {
-    Ok(fs::read_to_string(log)?
-        .lines()
+fn test_names(log: &str) -> Vec<String> {
+    log.lines()
         .filter_map(|l| l.strip_prefix("Run test: "))
         .map(str::to_string)
-        .collect())
+        .collect()
+}
+
+/// esctest 最后一行（`*** N tests passed, M known bugs, K TESTS FAILED ***`）里的总数。跳过的测试
+/// esctest 算在 known bug 里。
+fn esctest_tally(log: &str) -> Option<usize> {
+    let line = log
+        .lines()
+        .rfind(|l| l.starts_with("*** ") && l.ends_with(" ***"))?;
+    line.split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<usize>().ok())
+        .sum()
 }
 
 fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -342,19 +473,32 @@ fn retry(n: isize) -> bool {
 enum Outcome {
     Passed,
     Failed,
+    /// esctest 的已知问题清单里记着 xterm 这里会失败，被测内核却通过了，esctest 报成失败
+    /// （"Should have failed"）。不算内核的错，分诊时单独看。
+    ShouldHaveFailed,
     /// esctest 的已知问题清单里记着这个终端会失败，也确实失败了。
     KnownBug,
     /// 需要的能力没打开（例如 --options 里没给），esctest 跳过。
     Skipped,
-    /// 日志里只有开头没有结果：esctest 中途退出了。
+    /// 没有结果：esctest 中途退出、超时被 kill、应答写不进去，或者总时限到了没跑。
     Unfinished,
 }
+
+const OUTCOMES: [Outcome; 6] = [
+    Outcome::Passed,
+    Outcome::Failed,
+    Outcome::ShouldHaveFailed,
+    Outcome::KnownBug,
+    Outcome::Skipped,
+    Outcome::Unfinished,
+];
 
 impl Outcome {
     fn name(self) -> &'static str {
         match self {
             Outcome::Passed => "passed",
             Outcome::Failed => "failed",
+            Outcome::ShouldHaveFailed => "should-have-failed",
             Outcome::KnownBug => "known-bug",
             Outcome::Skipped => "skipped",
             Outcome::Unfinished => "unfinished",
@@ -362,15 +506,33 @@ impl Outcome {
     }
 }
 
-/// 从日志里按顺序读出 (测试名, 结果)，写成 TSV，并打印各类的个数。`esctest_total` 时也打印 esctest
-/// 自己最后的计数（只有一个 esctest 时才是全部测试的）。
-fn summarize(log: &Path, out: &Path, esctest_total: bool) -> io::Result<()> {
+/// 从日志里按顺序读出每个测试的结果，写成 TSV（测试名、结果、发没发 DECRQCRA），并打印各类的个数。
+/// `one_process` 时日志是一个 esctest 写的：分不清 DECRQCRA 是哪个测试发的，第三列写 `-`；测试个数
+/// 要和 esctest 最后一行的计数对上。
+fn summarize(log: &Path, out: &Path, one_process: bool) -> io::Result<()> {
     let text = fs::read_to_string(log)?;
-    let mut results: Vec<(String, Outcome)> = Vec::new();
-    let mut tail = String::new();
+    // (测试名, 结果, 发过 DECRQCRA)
+    let mut results: Vec<(String, Outcome, bool)> = Vec::new();
     for line in text.lines() {
         if let Some(name) = line.strip_prefix("Run test: ") {
-            results.push((name.to_string(), Outcome::Unfinished));
+            results.push((name.to_string(), Outcome::Unfinished, false));
+            continue;
+        }
+        let Some(last) = results.last_mut() else {
+            continue;
+        };
+        if let Some(note) = line.strip_prefix(MARK) {
+            if note == "sent DECRQCRA" {
+                last.2 = true;
+            } else if note.starts_with("unfinished: ") {
+                last.1 = Outcome::Unfinished;
+            }
+            continue;
+        }
+        if last.1 == Outcome::Failed
+            && line.starts_with("esctypes.InternalError: Should have failed")
+        {
+            last.1 = Outcome::ShouldHaveFailed;
             continue;
         }
         let outcome = if line == "Passed." {
@@ -382,37 +544,150 @@ fn summarize(log: &Path, out: &Path, esctest_total: bool) -> io::Result<()> {
         } else if line.starts_with("*** TEST ") && line.ends_with(" FAILED:") {
             Outcome::Failed
         } else {
-            if line.starts_with("*** ") {
-                tail = line.to_string();
-            }
             continue;
         };
-        if let Some(last) = results.last_mut()
-            && last.1 == Outcome::Unfinished
-        {
+        if last.1 == Outcome::Unfinished {
             last.1 = outcome;
         }
     }
     let mut tsv = String::new();
-    for (name, outcome) in &results {
-        tsv.push_str(&format!("{name}\t{}\n", outcome.name()));
+    for (name, outcome, checksum) in &results {
+        let checksum = match (one_process, checksum) {
+            (true, _) => "-",
+            (false, true) => "yes",
+            (false, false) => "no",
+        };
+        tsv.push_str(&format!("{name}\t{}\t{checksum}\n", outcome.name()));
     }
     fs::write(out, tsv)?;
-    let count = |o| results.iter().filter(|r| r.1 == o).count();
+    let count = |o, rs: &[&(String, Outcome, bool)]| rs.iter().filter(|r| r.1 == o).count();
+    let all: Vec<_> = results.iter().collect();
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{} tests", results.len())?;
-    for o in [
-        Outcome::Passed,
-        Outcome::Failed,
-        Outcome::KnownBug,
-        Outcome::Skipped,
-        Outcome::Unfinished,
-    ] {
-        writeln!(stdout, "  {:<10} {}", o.name(), count(o))?;
+    for o in OUTCOMES {
+        writeln!(stdout, "  {:<18} {}", o.name(), count(o, &all))?;
     }
-    if esctest_total && !tail.is_empty() {
-        writeln!(stdout, "esctest: {tail}")?;
+    if !one_process {
+        let plain: Vec<_> = results.iter().filter(|r| !r.2).collect();
+        writeln!(
+            stdout,
+            "{} tests send no DECRQCRA, {} of them passed",
+            plain.len(),
+            count(Outcome::Passed, &plain)
+        )?;
     }
     writeln!(stdout, "per-test results: {}", out.display())?;
+    if one_process {
+        match esctest_tally(&text) {
+            None => {}
+            Some(n) if n == results.len() => {}
+            Some(n) => {
+                return Err(io::Error::other(format!(
+                    "found {} tests in {} but esctest counted {n}",
+                    results.len(),
+                    log.display()
+                )));
+            }
+        }
+    }
     Ok(())
+}
+
+/// 比较两个引擎的 summary.tsv：全部测试上、和两边都没发 DECRQCRA 的测试上各通过几个，再列出 `b`
+/// 通过而 `a` 没通过的测试。alacritty 没有 DECRQCRA，靠校验和读屏幕的测试它都超时失败，所以只看
+/// 全部测试时它的基线偏低。
+fn compare(a: &Path, b: &Path) -> io::Result<()> {
+    // (测试名, 结果, 发没发 DECRQCRA)
+    type Row = (String, String, String);
+    let read = |dir: &Path| -> io::Result<Vec<Row>> {
+        let path = dir.join("summary.tsv");
+        fs::read_to_string(&path)?
+            .lines()
+            .map(|l| {
+                let mut f = l.split('\t').map(str::to_string);
+                match (f.next(), f.next(), f.next()) {
+                    (Some(n), Some(o), Some(c)) if c != "-" => Ok((n, o, c)),
+                    _ => Err(io::Error::other(format!(
+                        "{}: expected name, result and yes/no per line (not --one-process): {l:?}",
+                        path.display()
+                    ))),
+                }
+            })
+            .collect()
+    };
+    let (ra, rb) = (read(a)?, read(b)?);
+    if ra.len() != rb.len() || ra.iter().zip(&rb).any(|(x, y)| x.0 != y.0) {
+        return Err(io::Error::other("the two runs have different tests"));
+    }
+    let name = |d: &Path| {
+        d.file_name()
+            .map_or(d.display().to_string(), |n| n.to_string_lossy().into())
+    };
+    let (na, nb) = (name(a), name(b));
+    let both: Vec<_> = ra.iter().zip(&rb).collect();
+    let plain: Vec<_> = both
+        .iter()
+        .filter(|(x, y)| x.2 == "no" && y.2 == "no")
+        .copied()
+        .collect();
+    let passed = |rs: &[(&Row, &Row)]| {
+        let a = rs.iter().filter(|(x, _)| x.1 == "passed").count();
+        let b = rs.iter().filter(|(_, y)| y.1 == "passed").count();
+        (a, b)
+    };
+    let mut stdout = io::stdout().lock();
+    let w = na.len().max(6);
+    writeln!(stdout, "{:<28} {na:>w$} {nb:>w$}", "passed")?;
+    let (pa, pb) = passed(&both);
+    writeln!(
+        stdout,
+        "{:<28} {pa:>w$} {pb:>w$}",
+        format!("all {} tests", both.len())
+    )?;
+    let (pa, pb) = passed(&plain);
+    writeln!(
+        stdout,
+        "{:<28} {pa:>w$} {pb:>w$}",
+        format!("{} with no DECRQCRA", plain.len())
+    )?;
+    writeln!(stdout, "passed in {nb}, not in {na}:")?;
+    for (x, y) in &both {
+        if y.1 == "passed" && x.1 != "passed" {
+            writeln!(stdout, "  {}\t{}", x.0, x.1)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_scan_finds_decrqcra_split_across_reads() {
+        let mut s = ChecksumScan::default();
+        s.scan(b"\x1b[1;1;1;1;1");
+        s.scan(b";1*");
+        assert!(!s.seen);
+        s.scan(b"y");
+        assert!(s.seen);
+    }
+
+    #[test]
+    fn checksum_scan_ignores_other_sequences() {
+        let mut s = ChecksumScan::default();
+        // XTCHECKSUM（CSI Ps # y）、DECRQM、不在 CSI 里的 `*y`。
+        s.scan(b"\x1b[1#y\x1b[?69$p*y\x1b[1;2H*y");
+        assert!(!s.seen);
+    }
+
+    #[test]
+    fn tally_sums_the_last_count_line() {
+        let log = "Run test: A.test_a\nPassed.\n\
+                   *** 330 tests passed, 41 known bugs, 196 TESTS FAILED ***\n";
+        assert_eq!(esctest_tally(log), Some(567));
+        let log = "*** 1 test passed, 0 known bugs, 0 tests failed ***\n";
+        assert_eq!(esctest_tally(log), Some(1));
+        assert_eq!(esctest_tally("*** TEST A.test_a FAILED:\n"), None);
+    }
 }

@@ -510,7 +510,7 @@ pub enum TermEvent {
 |---|---|
 | vt-bench | 6 个合成负载（`gen.rs`，固定种子） |
 | 录制会话 | PTY 录制器由 orchestrator 负责（handoff §6），要能应答 `OSC 7501;?`。至少录 Claude Code、Codex、vim、less、htop、tmux、git log、`cargo build`、`ls --color`，各录 2 段以上，覆盖 resize |
-| esctest2（GPL-2.0，只当外部程序运行） | `experiments/esctest-runner`：在 PTY 里跑 esctest，输出喂给 kelp-vt 或 alacritty_terminal，应答写回；每个测试单独一个 esctest 和一个新内核，免得前一个测试没读走的应答把后面的带坏。用法和设置见它的 README。【事实】2026-10-22，esctest2 2798f12、567 个测试：kelp 通过 281，alacritty 通过 117；alacritty 通过而 kelp 没通过的只有 DECID（ESC Z）。kelp 失败的 245 个里，70 个用到 DECSLRM，29 个是没实现的矩形操作和 DECIC/DECDC |
+| esctest2（GPL-2.0，只当外部程序运行） | `experiments/esctest-runner`：在 PTY 里跑 esctest，输出喂给 kelp-vt 或 alacritty_terminal，应答写回；每个测试单独一个 esctest 和一个新内核，免得前一个测试没读走的应答把后面的带坏。用法和设置见它的 README。【事实】2026-10-23，esctest2 2798f12、567 个测试、main 268516c8：kelp 通过 330，alacritty 通过 117。alacritty 没有 DECRQCRA，靠校验和读屏幕的测试它都超时失败，所以 117 是偏弱的基线；只看两边都没发 DECRQCRA 的 327 个测试，kelp 通过 155，alacritty 117。alacritty 通过而 kelp 没通过的只有 DECSCL level 3 那一个（kelp 和 libghostty 都不实现 DECSCL）。kelp 另有 2 个 should-have-failed（esctest 记着 xterm 会失败、kelp 却通过）。对比用 `esctest-runner --compare` |
 | vttest | 用脚本模拟按键走完各个菜单，每一屏导出截图（文本加属性的 HTML），人工检查后存为 golden |
 | fuzz 找到的最小化用例 | 全部转成回归测试 |
 
