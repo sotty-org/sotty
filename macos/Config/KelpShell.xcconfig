@@ -1,0 +1,11 @@
+// KelpShell.framework：Swift 外壳的全部代码，加上 Rust 的 libkelp_ffi.a。Rust 只链进这一处：
+// app 和测试都经这个 framework 用它，进程里只有一份 Rust（§4.3、§6 第 5 项）。
+
+PRODUCT_NAME = KelpShell
+PRODUCT_BUNDLE_IDENTIFIER = com.hjdmlabs.kelp.shell
+GENERATE_INFOPLIST_FILE = YES
+DEFINES_MODULE = YES
+SKIP_INSTALL = YES
+DYLIB_INSTALL_NAME_BASE = @rpath
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/../Frameworks @loader_path/Frameworks
+OTHER_LDFLAGS = $(inherited) $(KELP_RUST_LIB_DIR)/libkelp_ffi.a $(KELP_RUST_NATIVE_LIBS)

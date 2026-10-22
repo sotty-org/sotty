@@ -357,9 +357,9 @@ void          *kelp_window_userdata(kelp_window_t);
   - tick 依次处理 MainQueue、计时器（闪烁、agent、去抖、自动滚动）、待生效的网格变化；
   - 返回下次要醒来的时间，Swift 用一个 `CFRunLoopTimer` 定时。
   - 这一步替代 winit 的 `about_to_wait` 加 `WaitUntil`。
-- **run loop mode**【推断】：
-  - tick 和帧回调要注册在 common modes 里，这样菜单打开时、live resize 时、sheet 弹出时仍然能跑；
-  - winit 的 observer 也注册在 common modes。
+- **run loop mode**：
+  - tick 和帧回调要注册在 common modes 里，这样菜单打开时、live resize 时（eventTracking）、sheet 弹出时和 `applicationShouldTerminate` 返回 later 之后（modalPanel）仍然能跑；只注册在 default mode 的话，退出确认会卡住。winit 的 observer 也注册在 common modes。
+  - 【实测】`macos/KelpShell/TickDriver.swift` 的 source 和 timer 都在 common modes；`TickDriverTests` 在 eventTracking、modalPanel 下跑主 run loop，signal（包括从别的线程）和定时都能唤醒 tick。改成只注册 default mode 时 3 个测试失败。
 
 ### 3.3 Host 调用：效果队列和同步查询，以及重入
 
@@ -675,25 +675,34 @@ Swift 调进 Rust 的其他入口：
 推荐流程：
 
 ```
-scripts/macos-dev.sh [debug|release] [--run]
-  0. export MACOSX_DEPLOYMENT_TARGET=14.0
-  1. cargo build [--release] -p kelp-ffi
+scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
+  0. export MACOSX_DEPLOYMENT_TARGET=14.0；target 目录取自 cargo metadata（认 CARGO_TARGET_DIR）
+  1. cargo rustc [--release] -p kelp-ffi --lib -- --print native-static-libs   # 出 libkelp_ffi.a，顺带打印系统库
      cargo build [--release] -p kelp-cli        # 分两次，避免 feature 统一把 toml_edit 等带进 kelp-cli
-     → target/{debug,release}/libkelp_ffi.a、kelp
-  2. cargo rustc [--release] -p kelp-ffi --lib -- --print native-static-libs
-     与 macos/Config/RustLibs.xcconfig 里的 OTHER_LDFLAGS 比对，不一致就报错退出
+     → $target/{debug,release}/libkelp_ffi.a、kelp
+  2. 系统库清单与 macos/Config/RustLibs.xcconfig 的 KELP_RUST_NATIVE_LIBS 比对，不一致就报错退出；
+     --update-libs 时改写 xcconfig
   3. xcodebuild -project macos/Kelp.xcodeproj -scheme Kelp -configuration {Debug,Release}
-       -derivedDataPath $PWD/target/xcode/DerivedData
-       KELP_RUST_LIB_DIR=$PWD/target/{debug,release} SYMROOT=$PWD/target/xcode
-  4. --run：执行 target/xcode/{Debug,Release}/Kelp.app/Contents/MacOS/Kelp
+       -derivedDataPath $target/xcode/DerivedData -destination platform=macOS
+       SYMROOT=$target/xcode OBJROOT=$target/xcode/DerivedData/Build/Intermediates.noindex
+       KELP_RUST_LIB_DIR=$target/{debug,release} MARKETING_VERSION=<kelp-app 的版本>
+       build | test
+  4. --run：执行 $target/xcode/{Debug,Release}/Kelp.app/Contents/MacOS/Kelp
 ```
+
+- 【实测】kelp-ffi 没重编时，cargo 回放缓存的输出，`--print native-static-libs` 的结果照样有；脚本另存一份在 `$target/xcode/native-static-libs-<profile>.txt` 兜底。debug 和 release 的清单一样。
+- 【实测】`OBJROOT` 要显式给：xcodebuild 把 `-derivedDataPath` 里的 `/private/tmp/...` 规整成 `/tmp/...`，Run Script 的沙盒按 `/tmp/...` 放行，内核看到的是 `/private/tmp/...`，脚本连自己的脚本文件都读不了（"Operation not permitted"）。作为 build setting 传的路径保持原样。target 在仓库里时不受影响。
+- 【实测】本机的 destination 报成 `arch:arm64e`，`-destination platform=macOS,arch=arm64` 匹配不上，所以只写 `platform=macOS`。
 
 - **Xcode 工程不调 cargo**：只按 `KELP_RUST_LIB_DIR` 链接 `libkelp_ffi.a`。
 - **系统库**：staticlib 不带它依赖的系统库，Xcode 链接时要补上。清单用 `cargo rustc -p kelp-ffi --lib -- --print native-static-libs` 生成，写进 xcconfig 的 `OTHER_LDFLAGS`；`macos-dev.sh` 每次比对，变了就报错，提醒更新 xcconfig。
 - **build settings 放进 xcconfig**：`macos/Config/{Shared,Debug,Release}.xcconfig`（加上 `RustLibs.xcconfig`）。pbxproj 只放 target、文件和构建阶段，减少手改 pbxproj 的次数和冲突。
-- **资源放进 bundle**：`kelp-cli` 由 Copy Files 阶段放到 `Contents/MacOS/kelp-cli`；`shell-integration/` 由 Run Script 跑 `ditto` 放到 `Contents/Resources/`（见下面第二条）。
+- **资源放进 bundle**：一个 Run Script 阶段（"Copy Command Line Tool and Shell Integration"）把 `kelp` 拷成 `Contents/MacOS/kelp-cli`、把 zsh 脚本拷到 `Contents/Resources/shell-integration/zsh/`。
+  - 【实测】Copy Files 阶段不能改名，所以 kelp-cli 也走 Run Script。
+  - 【实测】脚本沙盒（`ENABLE_USER_SCRIPT_SANDBOXING=YES`）只让读写声明过的输入输出和 `TEMP_DIR`：`ditto` 覆盖已有文件报 "Operation not permitted"，所以先 `rm` 再 `cp`；`codesign` 要在文件旁边写临时文件，所以先在 `TEMP_DIR` 里签好再拷进包。
+  - zsh 脚本逐个文件声明、逐个拷，点文件不会漏。kelp-appcore 的 `the_xcode_project_copies_every_script` 检查 pbxproj 的拷贝列表和输入输出声明跟 `shell-integration/zsh` 目录一致。
   - 路径由宿主经 `kelp_app_new` 显式交给 appcore（§3.9），不再靠 `bin_dir.rs` 和 `shell_integration.rs` 按 `Contents/MacOS` 推断；winit 前端照旧推断。
-  - Debug 构建也要拷：Xcode 编出来的程序在 `Kelp.app/Contents/MacOS` 里，`shell_integration` 只认 Resources 下的脚本，不回退到 crate 目录；漏拷不报错，只写一条 warn，新 tab 没有 shell integration。脚本目录是 `crates/kelp-appcore/shell-integration`，打算用 Run Script 跑 `ditto` 拷（声明输入和输出）；用文件夹引用的话会不会拷 `.zshrc` 这类点文件【待验证】。
+  - Debug 构建也要拷：Xcode 编出来的程序在 `Kelp.app/Contents/MacOS` 里，`shell_integration` 只认 Resources 下的脚本，不回退到 crate 目录；漏拷不报错，只写一条 warn，新 tab 没有 shell integration。
   - 宿主给的路径不合格时只 warn、不回退（§3.9），所以 Xcode 的拷贝阶段漏了，Swift 进程内测试会先发现。
 - **工程文件格式**【推断】：pbxproj 不好 review、容易冲突。可选做法是用 XcodeGen（MIT）从 yaml 生成工程。它是构建期工具，要按规则问 orchestrator。v1 先手写一个最小工程，改动集中在 kelp-e2 一人手里。
 - **workspace 根目录照常能跑**：`cargo build`、`cargo test`、`cargo clippy` 不涉及 Swift。
@@ -706,7 +715,7 @@ scripts/macos-dev.sh [debug|release] [--run]
   - Xcode 默认的单元测试 bundle 带 `TEST_HOST=Kelp.app`，`xcodebuild test` 会启动整个 app、开窗口、抢焦点，违反 AGENTS.md。
   - 所以 Swift 代码放进一个 framework 或静态库 target（例如 `KelpShell`），app target 只留 `@main` 入口；
   - 测试 bundle 链接这个 framework，**不设** `TEST_HOST` 和 `BUNDLE_LOADER`，用 `@testable import KelpShell`。
-- **怎么跑**：`scripts/macos-test.sh` 调 `xcodebuild test`，同样带 `-derivedDataPath`。
+- **怎么跑**：`scripts/macos-test.sh`，即 `scripts/macos-dev.sh debug --test`。【实测】链接真的 `libkelp_ffi.a`，27 个测试全部通过、0 跳过（2026-10-22）。
 - **不开窗口的约束**：
   - 窗口只建不显示，activationPolicy 设成 Prohibited；
   - 用合成的 NSEvent 直接调自己的 view，不注入系统事件。这和 spike、keylat 的做法一样，符合 AGENTS.md。
@@ -727,7 +736,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 - 【实测，ac9】**`.cargo/config.toml` 的 `[env] MACOSX_DEPLOYMENT_TARGET` 不可靠**：shell 里设的值会盖掉它，用 `--manifest-path` 从别的目录构建时也读不到。所以由脚本 `export`。
 - 【推断】**Rust 部分只能出一个 staticlib**：两个 staticlib 各带一份 std，同时链接会冲突。所以 Swift 只链接 `kelp-ffi`，其余 crate 都作为它的依赖进来。
 - 【推断】**build.rs 里的 rerun-if-changed 列表要写全**：声明以后，漏写的 `.swift` 文件不会重编。方案 (c) 下 Swift 由 Xcode 编，这个问题也随之消失。
-- 【事实】**模块缓存**：要指向构建目录，不要写到 `~/Library/Caches`。xcodebuild 的 `SYMROOT`、`OBJROOT` 放进 `target/xcode`，但它们管不到模块缓存，要另加 `-derivedDataPath target/xcode/DerivedData`，否则写到 `~/Library/Developer/Xcode/DerivedData`。【待验证】加了以后缓存是否全部落在这里，第 1 阶段实测。
+- 【事实】**模块缓存**：要指向构建目录，不要写到 `~/Library/Caches`。xcodebuild 的 `SYMROOT`、`OBJROOT` 放进 `target/xcode`，但它们管不到模块缓存，要另加 `-derivedDataPath target/xcode/DerivedData`，否则写到 `~/Library/Developer/Xcode/DerivedData`。【实测】加了以后都落在这里，`~/Library/Developer/Xcode/DerivedData/Kelp-*` 没有出现。Swift 运行库链的是 `/usr/lib/swift` 下的绝对路径。
 
 ### 4.4 打包和签名
 
@@ -737,9 +746,9 @@ scripts/macos-dev.sh [debug|release] [--run]
 | `kelp-app` 改名为 `Contents/MacOS/Kelp` | 由 Xcode 产出 `Kelp`（`PRODUCT_NAME=Kelp`） |
 | 手写 Info.plist（bundle id `com.hjdmlabs.kelp`、版本号取自 `cargo pkgid`） | 交给 Xcode 的 Info.plist 和 build settings；版本号由脚本作为参数传给 xcodebuild（`MARKETING_VERSION`） |
 | 拷 `assets/icon/Kelp.icns`（`make-icon.py` 生成、提交在仓库里） | 工程直接引用 `assets/icon/` 里的文件；或者以后换成 `Assets.xcassets` |
-| `cp -R shell-integration`、`kelp-cli` | `kelp-cli` 用 Copy Files 阶段，`shell-integration` 用 Run Script 跑 `ditto`（§4.1、§3.9） |
+| `cp -R shell-integration`、`kelp-cli` | 一个 Run Script 阶段拷两样（§4.1、§3.9） |
 | 第三方许可 HTML | 不变；cargo-about 对准 kelp-ffi 和 kelp-cli 的依赖图。Swift 代码是我们自己写的，不新增条目 |
-| ad-hoc `codesign --sign -`，先签 kelp-cli 再签整个包，然后 `--verify --strict` | Xcode 设 `CODE_SIGN_IDENTITY=-`，kelp-cli 在 Copy Files 阶段勾选 "Code Sign On Copy"；脚本最后仍然跑 `codesign --verify --strict` |
+| ad-hoc `codesign --sign -`，先签 kelp-cli 再签整个包，然后 `--verify --strict` | Xcode 设 `CODE_SIGN_IDENTITY=-`，kelp-cli 由 Run Script 用 `EXPANDED_CODE_SIGN_IDENTITY` 签；【实测】Release 包 `codesign --verify --strict --deep` 通过 |
 | 用 mktemp、ditto、mv 原子替换 | 不变 |
 
 以后上 Developer ID 和公证时，用 `xcodebuild archive` 加 `-exportArchive` 再加 `notarytool`。这是方案 (c) 选 Xcode 的一个理由。

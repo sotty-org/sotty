@@ -1,0 +1,283 @@
+// 一个终端窗口：NSWindow、TerminalView 和 Rust 的 kelp_window_t。把 view 的输入、窗口的焦点和
+// 遮挡交给 Rust，执行 Rust 发来的窗口效果（docs/design/macos-shell.md §3.4–§3.6）。
+
+import AppKit
+import CKelp
+
+@MainActor
+final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput {
+    let window: NSWindow
+    let view: TerminalView
+    private(set) var handle: kelp_window_t?
+    private var framePending = false
+    /// 最近一次 SET_IME_RECT，第 2 阶段 firstRectForCharacterRange 用它回答。
+    private(set) var imeRect: NSRect?
+
+    /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
+    init(contentSize: NSSize) {
+        // 透明标题栏、内容铺满：标题栏这一条显示 Rust 画的 tab 栏；标题文字隐藏，但标题照样设，
+        // Window 菜单和 Mission Control 要用（和 winit 前端一样，kelp-shell.md §2）。
+        window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: contentSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false)
+        view = TerminalView(frame: NSRect(origin: .zero, size: contentSize))
+        super.init()
+        window.title = "Kelp"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.tabbingMode = .disallowed
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.initialFirstResponder = view
+        window.makeFirstResponder(view)
+        window.delegate = self
+        view.input = self
+    }
+
+    func attach(_ handle: kelp_window_t) {
+        self.handle = handle
+    }
+
+    /// 释放 Rust 的窗口，再关掉 NSWindow。返回后 Rust 不会再发带这个窗口的效果。
+    func detach() {
+        if let handle {
+            self.handle = nil
+            kelp_window_free(handle)
+        }
+        view.input = nil
+        window.delegate = nil
+        window.close()
+    }
+
+    /// 标题栏几何和 view 的尺寸都推给 Rust。窗口显示以后、全屏切换以后调。
+    func pushGeometry() {
+        resize(size: view.bounds.size, scale: view.scale)
+    }
+
+    // MARK: TerminalInput
+
+    func key(_ key: KeyFields) {
+        guard let handle else { return }
+        let send = { (text: UnsafePointer<CChar>?) in
+            var key = kelp_key_s(
+                action: key.action,
+                mods: key.mods,
+                consumed_mods: key.consumedMods,
+                keycode: key.keycode,
+                text: text,
+                unshifted_codepoint: key.unshiftedCodepoint,
+                composing: false)
+            _ = kelp_window_key(handle, &key)
+        }
+        if let text = key.text {
+            text.withCString(send)
+        } else {
+            send(nil)
+        }
+    }
+
+    func mouseButton(press: Bool, button: UInt8, mods: UInt32, at point: CGPoint, clickCount: UInt8) {
+        guard let handle else { return }
+        let state = press ? KELP_MOUSE_PRESS : KELP_MOUSE_RELEASE
+        kelp_window_mouse_button(
+            handle, UInt8(state.rawValue), button, mods, point.x, point.y, clickCount)
+    }
+
+    func mouseMove(at point: CGPoint, mods: UInt32) {
+        guard let handle else { return }
+        kelp_window_mouse_move(handle, point.x, point.y, mods)
+    }
+
+    func mouseExit() {
+        guard let handle else { return }
+        kelp_window_mouse_exit(handle)
+    }
+
+    func scroll(
+        at point: CGPoint, dx: Double, dy: Double, precise: Bool, phase: UInt8,
+        momentumPhase: UInt8, mods: UInt32
+    ) {
+        guard let handle else { return }
+        let flags = precise ? UInt8(KELP_SCROLL_PRECISE) : 0
+        kelp_window_scroll(handle, point.x, point.y, dx, dy, flags, phase, momentumPhase, mods)
+    }
+
+    /// 先推标题栏几何再推尺寸（kelp.h：set_titlebar 在 resize 之前）。resize 里 Rust 已经画好这一帧，
+    /// 和尺寸变化落在同一个 CA 事务里，这里不再调 kelp_window_frame。
+    func resize(size: CGSize, scale: CGFloat) {
+        guard let handle else { return }
+        var titlebar = titlebarMetrics()
+        kelp_window_set_titlebar(handle, &titlebar)
+        kelp_window_resize(handle, size.width, size.height, scale)
+    }
+
+    // MARK: NSWindowDelegate
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if let handle { kelp_window_set_focus(handle, true) }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if let handle { kelp_window_set_focus(handle, false) }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if let handle {
+            kelp_window_set_occluded(handle, !window.occlusionState.contains(.visible))
+        }
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) { pushGeometry() }
+    func windowDidExitFullScreen(_ notification: Notification) { pushGeometry() }
+
+    /// 第 1 阶段只有一个窗口，关窗就是退出。有进程在跑时先问，等 kelp-ffi 的第二组
+    /// （close_requested、SHOW_DIALOG）。
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        NSApp.terminate(nil)
+        return false
+    }
+
+    // MARK: 窗口效果
+
+    func handle(effect: kelp_effect_s) -> Bool {
+        let data = effect.data
+        switch kelp_effect_tag_e(rawValue: effect.tag) {
+        case KELP_EFFECT_REQUEST_FRAME:
+            requestFrame()
+        case KELP_EFFECT_SET_TITLE:
+            window.title = Clipboard.string(data.string)
+        case KELP_EFFECT_TOGGLE_FULLSCREEN:
+            window.toggleFullScreen(nil)
+        case KELP_EFFECT_SET_MIN_SIZE:
+            window.contentMinSize = NSSize(width: data.size.w, height: data.size.h)
+        case KELP_EFFECT_SET_APPEARANCE:
+            switch kelp_appearance_e(rawValue: UInt32(data.appearance)) {
+            case KELP_APPEARANCE_LIGHT: window.appearance = NSAppearance(named: .aqua)
+            case KELP_APPEARANCE_DARK: window.appearance = NSAppearance(named: .darkAqua)
+            default: window.appearance = nil
+            }
+        case KELP_EFFECT_SET_BACKGROUND:
+            setBackground(data.background)
+        case KELP_EFFECT_SET_CURSOR:
+            cursor(data.cursor).set()
+        case KELP_EFFECT_SET_TOOLTIP:
+            view.toolTip = data.string.ptr == nil ? nil : Clipboard.string(data.string)
+        case KELP_EFFECT_SET_IME_RECT:
+            let r = data.rect
+            imeRect = NSRect(x: r.x, y: r.y, width: r.w, height: r.h)
+        case KELP_EFFECT_TITLEBAR_PRESS:
+            titlebarPress()
+        default:
+            // SET_BACKDROP（第 4a 阶段）、IME_CANCEL（第 2 阶段）、预留的效果。
+            return false
+        }
+        return true
+    }
+
+    /// 同一轮 run loop 里的请求合成一次，在下一轮画（之后换成 display link，§3.5）。
+    private func requestFrame() {
+        guard !framePending else { return }
+        framePending = true
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.framePending = false
+                if let handle = self.handle {
+                    _ = kelp_window_frame(handle, 0)
+                }
+            }
+        }
+    }
+
+    /// 内容还没画出来时（live resize 的边缘）露出的是窗口背景，设成主题的背景色。不透明度小于 1
+    /// 时窗口非 opaque，背景几乎全透明：完全透明的像素上点击会穿透到下面的窗口（和 kelp-platform
+    /// 的 set_window_background 一样）。
+    private func setBackground(_ bg: kelp_background_s) {
+        let transparent = bg.opacity < 1
+        let color =
+            transparent
+            ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.001)
+            : NSColor(
+                srgbRed: CGFloat(bg.r) / 255, green: CGFloat(bg.g) / 255,
+                blue: CGFloat(bg.b) / 255, alpha: 1)
+        if window.isOpaque == transparent {
+            window.isOpaque = !transparent
+            // 非 opaque 窗口的阴影按内容的 alpha 算，切换后重算。
+            window.invalidateShadow()
+        }
+        window.backgroundColor = color
+    }
+
+    private func cursor(_ raw: UInt8) -> NSCursor {
+        switch kelp_cursor_e(rawValue: UInt32(raw)) {
+        case KELP_CURSOR_POINTER: return .pointingHand
+        case KELP_CURSOR_COL_RESIZE: return .resizeLeftRight
+        case KELP_CURSOR_ROW_RESIZE: return .resizeUpDown
+        default: return .arrow
+        }
+    }
+
+    /// 在 Rust 画的标题栏的拖动区按下了。这时还在 mouseDown 的处理里（kelp_window_mouse_button 的
+    /// 派发），NSApp.currentEvent 就是这次按下：双击按系统设置缩放或最小化，否则开始拖窗口。
+    private func titlebarPress() {
+        guard !window.styleMask.contains(.fullScreen),
+            let event = NSApp.currentEvent,
+            event.type == .leftMouseDown,
+            event.window === window,
+            !event.modifierFlags.contains(.control)
+        else { return }
+        if event.clickCount == 2 {
+            switch Self.doubleClickAction() {
+            case "Minimize": window.miniaturize(nil)
+            case "None", "Do Nothing": break
+            default: window.zoom(nil)
+            }
+        } else {
+            window.performDrag(with: event)
+        }
+    }
+
+    /// 系统设置里"连按窗口标题栏"的动作（和 kelp-platform 的 parse_double_click_action 一样）。
+    static func doubleClickAction() -> String {
+        let defaults = UserDefaults.standard
+        if let value = defaults.string(forKey: "AppleActionOnDoubleClick") {
+            return value
+        }
+        return defaults.bool(forKey: "AppleMiniaturizeOnDoubleClick") ? "Minimize" : "Maximize"
+    }
+
+    // MARK: 标题栏几何
+
+    /// 标题栏压在内容视图上的部分（和 kelp-platform 的 titlebar_metrics 一样）。点，原点在 view
+    /// 左上角。
+    func titlebarMetrics() -> kelp_titlebar_s {
+        // contentLayoutRect 是窗口里不被标题栏挡住的部分，换到 view 里，它的顶边到 view 顶边的距离
+        // 就是标题栏盖住的高度。全屏时也照样读（"全屏时始终显示菜单栏"时标题栏会一直压在内容上）。
+        let layout = view.convert(window.contentLayoutRect, from: nil)
+        let height = max(view.bounds.maxY - layout.maxY, 0)
+        var buttons: NSRect?
+        for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            // 全屏时按钮挪到系统另建的标题栏窗口里，坐标换不到这个 view 上，不算。
+            guard let button = window.standardWindowButton(kind), !button.isHidden,
+                button.window === window
+            else { continue }
+            let r = topLeft(button.convert(button.bounds, to: view))
+            buttons = buttons.map { $0.union(r) } ?? r
+        }
+        // 标准标题栏时按钮在内容视图上方（y 为负），不压在内容上。
+        let shown = buttons.flatMap { $0.maxY > 0 ? $0 : nil }
+        let rect = shown ?? .zero
+        return kelp_titlebar_s(
+            height: height,
+            has_buttons: shown != nil,
+            fullscreen: window.styleMask.contains(.fullScreen),
+            buttons: kelp_rect_s(
+                x: rect.origin.x, y: rect.origin.y, w: rect.width, h: rect.height))
+    }
+
+    private func topLeft(_ r: NSRect) -> NSRect {
+        NSRect(x: r.minX, y: view.bounds.height - r.maxY, width: r.width, height: r.height)
+    }
+}

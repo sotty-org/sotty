@@ -1,0 +1,12 @@
+#include "Shared.xcconfig"
+
+KELP_RUST_PROFILE = debug
+// 和打包的 Kelp（com.hjdmlabs.kelp）分开，两个同时开着时 Dock 和 LaunchServices 不会混。
+KELP_BUNDLE_ID_SUFFIX = .debug
+
+ONLY_ACTIVE_ARCH = YES
+SWIFT_OPTIMIZATION_LEVEL = -Onone
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG
+GCC_OPTIMIZATION_LEVEL = 0
+DEBUG_INFORMATION_FORMAT = dwarf
+ENABLE_TESTABILITY = YES

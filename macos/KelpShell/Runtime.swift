@@ -1,0 +1,173 @@
+// 持有 kelp_app_t：host 回调、wakeup 和 tick 的 run loop 接线、app 效果的派发
+// （docs/design/macos-shell.md §3.2、§3.3、§3.6）。
+
+import AppKit
+import CKelp
+
+/// host 回调拿到的 app_ud 指向它。wakeup 可能在任意线程上调，只碰 driver：它在 kelp_app_new
+/// 之前设好，之后不变，Rust 的后台线程都是 kelp_app_new 以后才起的。runtime 只在主线程上用。
+final class HostContext {
+    fileprivate(set) var driver: TickDriver?
+    weak var runtime: Runtime?
+}
+
+@MainActor
+final class Runtime {
+    private(set) var app: kelp_app_t?
+    let context = HostContext()
+    private(set) var windows: [TerminalWindowController] = []
+
+    /// 建 app。kelp_app_new 失败时返回 nil（原因 Rust 写进日志）。ABI 版本由调用方先比过。
+    init?(argvJSON: String) {
+        context.driver = TickDriver { [weak self] in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        context.runtime = self
+
+        var host = Self.host
+        let app = argvJSON.withCString { argv in
+            kelp_app_new(&host, Unmanaged.passUnretained(context).toOpaque(), argv)
+        }
+        guard let app else {
+            invalidate()
+            return nil
+        }
+        self.app = app
+    }
+
+    /// 系统状态里 Rust 要的几项。第一次要在建窗口之前调（kelp.h：建窗口时按明暗选主题）。
+    func pushSystemState() {
+        guard let app else { return }
+        kelp_app_set_system_appearance(app, NSApp.effectiveAppearance.isDark)
+        kelp_app_set_double_click_interval(app, NSEvent.doubleClickInterval)
+        kelp_app_set_reduce_motion(app, NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        kelp_app_set_active(app, NSApp.isActive)
+    }
+
+    /// 建窗口和它的渲染器，窗口还隐藏着。kelp_window_new 返回前已经派发了外观和背景色。
+    func openWindow(contentSize: NSSize) -> TerminalWindowController? {
+        guard let app else { return nil }
+        let controller = TerminalWindowController(contentSize: contentSize)
+        let view = controller.view
+        var config = kelp_window_config_s(
+            surface_kind: UInt32(KELP_SURFACE_NSVIEW.rawValue),
+            surface: Unmanaged.passUnretained(view).toOpaque(),
+            width: view.bounds.width,
+            height: view.bounds.height,
+            scale: view.scale)
+        // 先放进列表：kelp_window_new 里就会派发带这个 win_ud 的效果。
+        windows.append(controller)
+        guard
+            let handle = kelp_window_new(
+                app, &config, Unmanaged.passUnretained(controller).toOpaque())
+        else {
+            windows.removeAll { $0 === controller }
+            return nil
+        }
+        controller.attach(handle)
+        return controller
+    }
+
+    /// 第一个窗口显示出来、推过标题栏几何之后调一次：开第一个 tab 等。
+    func start() {
+        guard let app else { return }
+        kelp_app_start(app)
+    }
+
+    func tick() {
+        guard let app else { return }
+        var delay = 0.0
+        let again = kelp_app_tick(app, &delay)
+        context.driver?.schedule(after: again ? delay : nil)
+    }
+
+    /// 释放全部窗口和 app。之后不会再有回调（后台线程上可能还有一个 clipboard_read_png，它不碰 app）。
+    func shutdown() {
+        for window in windows {
+            window.detach()
+        }
+        windows.removeAll()
+        if let app {
+            kelp_app_free(app)
+            self.app = nil
+        }
+        invalidate()
+    }
+
+    private func invalidate() {
+        context.driver?.invalidate()
+    }
+
+    // MARK: app 效果
+
+    func handle(appEffect effect: kelp_effect_s) -> Bool {
+        switch kelp_effect_tag_e(rawValue: effect.tag) {
+        case KELP_EFFECT_QUIT:
+            // 不在派发途中退出：applicationWillTerminate 里的 kelp_app_free 不能在派发循环里调。
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        case KELP_EFFECT_ACTIVATE:
+            NSApp.activate()
+        case KELP_EFFECT_DOCK_BADGE:
+            let label = effect.data.string.ptr == nil ? nil : Clipboard.string(effect.data.string)
+            NSApp.dockTile.badgeLabel = label
+        case KELP_EFFECT_REQUEST_ATTENTION:
+            // 只跳一次。app 在前台时系统什么也不做。
+            NSApp.requestUserAttention(.informationalRequest)
+        case KELP_EFFECT_OPEN_TEXT_EDITOR:
+            openInTextEditor(effect.data.string)
+        default:
+            // REPLY_TERMINATE、OPEN_SETTINGS_WINDOW 在后面的阶段接。
+            return false
+        }
+        return true
+    }
+
+    /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。
+    private func openInTextEditor(_ path: kelp_string_s) {
+        guard let ptr = path.ptr, path.len > 0 else { return }
+        let url = ptr.withMemoryRebound(to: CChar.self, capacity: path.len) {
+            URL(
+                fileURLWithFileSystemRepresentation: $0, isDirectory: false, relativeTo: nil)
+        }
+        let workspace = NSWorkspace.shared
+        guard let editor = workspace.urlForApplication(toOpen: .plainText) else {
+            workspace.open(url)
+            return
+        }
+        workspace.open(
+            [url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    // MARK: host 回调
+
+    /// C 回调表。闭包都不捕获上下文；能在任意线程调的几个不碰 app 对象。
+    nonisolated static let host = kelp_host_s(
+        wakeup: { ud in
+            guard let ud else { return }
+            Unmanaged<HostContext>.fromOpaque(ud).takeUnretainedValue().driver?.signal()
+        },
+        effect: { ud, winUd, effect in
+            guard let ud, let effect else { return false }
+            return MainActor.assumeIsolated {
+                if let winUd {
+                    let window = Unmanaged<TerminalWindowController>.fromOpaque(winUd)
+                        .takeUnretainedValue()
+                    return window.handle(effect: effect.pointee)
+                }
+                let context = Unmanaged<HostContext>.fromOpaque(ud).takeUnretainedValue()
+                return context.runtime?.handle(appEffect: effect.pointee) ?? false
+            }
+        },
+        clipboard_snapshot: { _ in Clipboard.snapshot(.general) },
+        clipboard_read_text: { _ in Clipboard.readText(.general) },
+        clipboard_read_file_urls: { _ in Clipboard.readFileURLs(.general) },
+        clipboard_read_png: { _, refused in Clipboard.readPNG(.general, refused: refused) },
+        free_string: { _, s in Clipboard.free(s) },
+        clipboard_write: { _, text in Clipboard.write(.general, text: text) })
+}
+
+extension NSAppearance {
+    var isDark: Bool {
+        bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    }
+}
