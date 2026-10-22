@@ -2960,9 +2960,26 @@ impl Session {
         }
     }
 
-    /// 原生 tab 栏传回来的 tab 现在在第几个。窗口不对、tab 已经关了（快照之后）时是 None，记 debug。
-    fn native_tab_index(&self, win: WindowId, tab: TabId, what: &str) -> Option<usize> {
+    /// 原生 tab 栏和侧栏的调用（`kelp_tab_*`、`kelp_window_sidebar_changed`）只在 Native 下算数。
+    /// Drawn 下 tab 栏和侧栏归 Rust 自己画，误调了什么也不做（不改侧栏、不写状态文件），记 debug。
+    fn native_call(&self, win: WindowId, what: &str) -> bool {
         if !self.is_window(win) {
+            return false;
+        }
+        let native = self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.chrome_mode == ChromeMode::Native);
+        if !native {
+            debug!("{what}: ignored with drawn chrome");
+        }
+        native
+    }
+
+    /// 原生 tab 栏传回来的 tab 现在在第几个。窗口不对、不是 Native、tab 已经关了（快照之后）时是
+    /// None，记 debug。
+    fn native_tab_index(&self, win: WindowId, tab: TabId, what: &str) -> Option<usize> {
+        if !self.native_call(win, what) {
             return None;
         }
         let i = self.tabs.iter().position(|t| t == tab);
@@ -2991,7 +3008,7 @@ impl Session {
 
     /// 原生 tab 栏上的 +（`kelp_tab_new`），同菜单的 New Tab。
     pub fn tab_new(&mut self, win: WindowId) {
-        if self.is_window(win) {
+        if self.native_call(win, "new tab") {
             self.open_tab();
         }
     }
@@ -3024,7 +3041,7 @@ impl Session {
 
     /// 原生 tab 栏的空白处右键（`kelp_tab_bar_context_menu`）。
     pub fn tab_bar_context_menu_native(&mut self, win: WindowId) {
-        if self.is_window(win) {
+        if self.native_call(win, "tab bar context menu") {
             self.open_bar_menu(None);
         }
     }
@@ -3032,7 +3049,7 @@ impl Session {
     /// 用户在原生侧栏上改了宽度或折叠状态（`kelp_window_sidebar_changed`）：夹到范围里，存进状态
     /// 文件。前端已经是这个样子，不用再发 `TabLayoutChanged`；夹过范围的话下次同步时发回去。
     pub fn sidebar_changed(&mut self, win: WindowId, width: f32, collapsed: bool) {
-        if !self.is_window(win) {
+        if !self.native_call(win, "sidebar changed") {
             return;
         }
         let next = SidebarState::new(width, collapsed);
@@ -7910,6 +7927,75 @@ mod tests {
             h.app.tabs.iter().any(|t| t == busy.tab),
             "kept until answered"
         );
+    }
+
+    /// Native：原生 tab 栏上点 × 关一个在跑任务的 tab，和 ⌘W 一样先问，答之前 tab 还在。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_close_asks_about_a_busy_tab() {
+        let mut h = native_window(TabPlacement::Top);
+        let busy = open_fake_tab(&mut h.app, "set -m; sleep 30; true", None);
+        wait_until("sleep holds the foreground", || {
+            h.app.panes.get(busy.pane).is_some_and(Pane::is_running)
+        });
+        drain(&mut h.app, |_| {});
+        h.app.tab_close(WIN, busy.tab);
+        let asked = confirms(&mut h.app);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].1, "Close tab?");
+        assert!(
+            h.app.tabs.iter().any(|t| t == busy.tab),
+            "kept until answered"
+        );
+    }
+
+    /// Drawn：原生 tab 栏和侧栏的调用一律不算数：tab 不选、不关、不开、不挪、不改名，不弹菜单，
+    /// 侧栏不变，也不写状态文件。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn drawn_chrome_ignores_native_tab_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kelp/state.toml");
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.state_path = Some(path.clone());
+        let first = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let second = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let tabs = |app: &Session| (app.tabs.iter().collect::<Vec<_>>(), app.tabs.active());
+        let before = tabs(&h.app);
+        let sidebar = h.app.sidebar;
+        drain(&mut h.app, |_| {});
+
+        h.app.tab_select(WIN, first.tab);
+        h.app.tab_close(WIN, second.tab);
+        h.app.tab_new(WIN);
+        h.app.tab_move(WIN, first.tab, 1);
+        h.app.tab_renamed(WIN, first.tab, "renamed", "");
+        h.app.tab_context_menu_native(WIN, first.tab);
+        h.app.tab_bar_context_menu_native(WIN);
+        h.app.sidebar_changed(WIN, 250.0, !sidebar.collapsed);
+
+        assert_eq!(tabs(&h.app), before);
+        assert_eq!(
+            h.app.panes.focused(first.tab).and_then(Pane::custom_title),
+            None,
+            "not renamed"
+        );
+        assert_eq!(h.app.sidebar, sidebar);
+        assert!(!path.exists(), "state file untouched");
+        let mut shown = Vec::new();
+        drain(&mut h.app, |effect| {
+            if let Effect::Window(
+                _,
+                e @ (WindowEffect::PopupMenu { .. }
+                | WindowEffect::ShowSheet { .. }
+                | WindowEffect::BeginTabRename(_)),
+            ) = effect
+            {
+                shown.push(format!("{e:?}"));
+            }
+        });
+        assert_eq!(shown, Vec::<String>::new());
     }
 
     /// 退出的确认说的是 tab：一个 tab 里两个 pane 在跑任务，算一个 tab。
