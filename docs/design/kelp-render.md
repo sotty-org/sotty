@@ -740,7 +740,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     - idle 和 spinner 两种状态，各配置的差别都在噪声里。
     - 【推断】玻璃侧栏和透明背景都没看到额外的合成开销。只有一轮、只用电池、机器上还有别的程序，不能当成结论。
 - **还没做**：
-  - 模糊。以后做的话只用公开 API（`NSVisualEffectView` 或 `NSGlassEffectView`），不用 `CGSSetWindowBackgroundBlurRadius` 这类私有 API。
+  - 模糊已经做了（`window.background_blur`，见 §7.7）。
   - Swift 外壳（macos-shell.md）的窗口要做同样的切换。
   - Import 映射 Ghostty 的 `background-opacity`。
   - Settings 里的滑杆。
@@ -805,11 +805,53 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     - 不重复建；
     - 都不要时藏起来，drop 时移走。
   - kelp-appcore `background_blur_follows_the_effective_opacity`：默认设置一次也不发；模糊跟着实际的不透明度和暂时退回不透明走；只在变化时发。
-  - 配置：`glass_and_blur_settings`。
+  - kelp-appcore `the_glass_sidebar_follows_the_drawn_strip`（真的 CAMetalLayer）：
+    - 前端说能用以后 layer 改成非 opaque，玻璃的 frame 是侧栏加余量，侧栏底色的 alpha 是 0；
+    - 拖到待收起时 frame 跟着侧栏往外退；
+    - 背景透明时不加余量；
+    - 设置热重载并要一帧；收起、展开、"减少透明度"、上方布局都回到实底和 opaque 的 layer；
+    - 只在变化时发。
+  - kelp-appcore `the_glass_sidebar_is_cut_out_of_the_frame`：把渲染器换成离屏的读回像素。侧栏里没画东西的地方 alpha 是 0，网格是 255；关掉后侧栏回到 255。
+  - kelp-appcore `the_glass_reaches_toward_the_grid_only_when_opaque`：余量的方向（左侧布局往右、右侧布局往左），透明时和上方布局不伸。
+- **session 接线**（dev/kelp-sidebar-anim 合进 main 以后做）：
+  - `Session::sync_backdrop` 在每帧开头调一次。这时 `w.chrome` 是这一帧画的布局（`paint` 换进来的），侧栏可能滑到一半，x 可能是负的。
+  - 玻璃侧栏的条件：`[sidebar] glass` 开着、前端说能用（`set_glass_available`）、竖排侧栏（上方布局没有侧栏）、侧栏宽度大于 0（折叠时是 0）。满足时渲染器打开 `see_through`。
+  - 渲染器的 `see_through()` 报告它真的透得出去（surface 不是 Opaque），这时才记下 `w.glass`。之后画帧在画 tab 栏之前 `clear_rect(tab_strip)`，侧栏底色 `tab_bar_bg` 的 alpha 置 0，失焦时也一样。侧栏的 tab、按钮、分隔线照常画在洞上。
+  - 【推断】平台不支持透明、surface 退回 Opaque 时，挖洞只会挖出黑色，所以 `clear_rect` 改成看 surface 实际的 alpha mode。macOS 的 Metal 总是支持 PostMultiplied，这条退路在 macOS 上测不到。
+  - 条件不满足时 `see_through` 关掉，surface 回到 Opaque。所以侧栏收起以后和不开玻璃一样，不多一层混合。
+  - 余量 `GLASS_MARGIN` 定为 100 pt：滑动是三次 ease-out，起点的速度是平均的 3 倍；侧栏最宽 400 pt，一次滑完 200 ms；60 Hz 时一帧最多移 3 × 400 ÷ 12 = 100 pt。拖分隔条跟着指针走，一般比这慢。
+- **检查结果**（dev/kelp-glass-sidebar 的 aadff291，只跑了单个 crate）：
+  - 【实测】`cargo fmt --check` 和 render、appcore、platform、app 四个 crate 的 clippy `-D warnings` 都干净。kelp-render、kelp-appcore、kelp-platform 的测试全过。全量 workspace 检查等 orchestrator 排。
+  - 【实测】和 main（73412846）的严格 A/B：
+    - 方法：一个临时的 session 测试，换上离屏渲染器，开两个 tab，左、右、上三种布局各画一帧，逐字节比。
+    - 结果：glass = false（前端说能用），以及 glass = true（前端说不能用），这两组和 main 都逐字节一样。分支上同一组设置跑两次，结果也一样。
+    - 对照：glass 打开时，左右布局各有约 24 万个像素不同（alpha 变成 0，约等于 2 倍 scale 下侧栏的面积），上方布局没有差别。说明这个比法能看出差别。
+  - 【实测】11 个变异都被测试抓到（scratchpad 里的 `mut_wire.py`）：
+    - 不挖洞；
+    - 侧栏底色不透明；
+    - 不看宽度；
+    - 不看布局；
+    - 画帧时不同步；
+    - 余量反了；
+    - 右侧余量方向错；
+    - 不处理设置重载；
+    - 不看前端能不能用；
+    - `clear_rect` 不看 alpha mode；
+    - `see_through()` 用 `||`。
+- **手动验收**（窗口相关，交给用户。用 macOS 26，竖排 tab 放左边，默认设置）：
+  1. 侧栏是玻璃。在浅色、深色主题下各看一次，和 `[sidebar] glass = false` 对比。窗口失焦后再看一次。
+  2. 用 ⌃⌘S 和侧栏开关反复展开、收起。看滑动途中侧栏靠网格的那条边，有没有闪出一条窗口背景色。
+  3. 快速拖侧栏的分隔条改宽度。拖到待收起，松手，再拖回来。看玻璃跟不跟手，有没有缝。
+  4. 把 tab 放到右边，重复 2、3。
+  5. `background_opacity = 0.8`，在浅色桌面上分别看 `background_blur` 开和关。这时玻璃不加余量，重复 2、3，看抖不抖。
+  6. 打开系统设置里的"减少透明度"：侧栏马上变成实底。关掉后回到玻璃。
+  7. 进出原生全屏，看侧栏和网格。
+  8. 改配置文件，或者在 Settings 里切 "Liquid Glass Sidebar"：不用重启就生效。
+  9. 把 tab 放到上面：和改动前一样。
 - **还没做**：
-  - 玻璃侧栏在 session 里的接线：`paint_frame` 里取这一帧的 `tab_strip`，挖洞，打开 `see_through`，发矩形。要等 kelp-e2 的 dev/kelp-sidebar-anim 合进 main，那边在改 `tabbar.rs` 和 `session.rs` 的同一块。
-  - glass = false、blur = false、opacity = 1 时和 main 的严格 A/B（逐字节）。
-  - 手动验收清单，写在接线那次提交里。
+  - 以上手动验收。
+  - 玻璃对耗电的影响：等 glass-bench 的耗电那一轮。
+  - 配置：`glass_and_blur_settings`。
 
 ## 8. 第一版验收指标
 
