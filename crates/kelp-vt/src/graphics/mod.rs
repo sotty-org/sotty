@@ -22,6 +22,8 @@ use kelp_core::{
 use crate::base64;
 use crate::storage::FxHashMap;
 pub(crate) use command::Command;
+#[cfg(test)]
+pub(crate) use store::DENSE_SCANNED;
 use store::{Hit, Images, Placements, Stored};
 
 /// 同时进行中的分块传输最多几个，再多就丢掉最老的。
