@@ -1166,17 +1166,28 @@ impl State {
         self.put_str(&buf);
     }
 
-    /// DECALN：整屏填 E，光标回原点，滚动区复位。
+    /// DECALN：整屏填 E，光标回原点，滚动区复位，关掉 DECOM。SGR 属性清掉、前景和背景色留着（xterm 的
+    /// resetRendition 和 libghostty 的 decaln 一样）。E 用这个样式，照 libghostty；xterm 填的 E 是默认色、
+    /// 不带属性（`ScrnFillRectangle` 的 keepColors 是 False）。
     pub(crate) fn screen_alignment(&mut self) {
         let (cols, rows) = (self.cols_usize(), self.rows);
         self.top = 0;
         self.bottom = rows - 1;
+        self.modes.set(Mode::Origin, false);
         let screen = self.screen_mut();
+        let pen = screen.cursor.pen;
+        screen.cursor.pen = crate::storage::Style {
+            fg: pen.fg,
+            bg: pen.bg,
+            ..Default::default()
+        };
+        screen.pen_changed();
+        let e = Cell::new('E', Wide::Narrow, screen.pen_id());
         for y in 0..rows {
             let mut r = screen.row_mut(y);
             r.fill(0, cols, Cell::BLANK);
             for x in 0..cols {
-                r.set(x, Cell::new('E', Wide::Narrow, 0));
+                r.set(x, e);
             }
             r.row.flags.remove(RowFlags::WRAPPED);
         }

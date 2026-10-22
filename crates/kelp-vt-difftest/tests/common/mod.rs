@@ -234,6 +234,10 @@ pub const CASES: &[(&str, &[u8])] = &[
         "ed2_prompt_mid_screen",
         b"\x1b]133;A\x07$ x\r\n\x1b]133;C\x07out\r\n\x1b]133;A\x07$ \x1b[2J",
     ),
+    // DECALN 清掉 SGR 属性、留下前景和背景色，并关掉 DECOM（xterm 的 resetRendition，libghostty 同样）。
+    // E 用这个样式是照 libghostty，xterm 填的 E 是默认色。DECRQCRA 的差分测试发现。
+    ("decaln_resets_pen", b"\x1b[1;4;7;31;42;58;5;3m\x1b#8x"),
+    ("decaln_resets_origin", b"\x1b[2;4r\x1b[?6h\x1b#8\x1b[3;2Hx"),
 ];
 
 /// 带 resize 的用例：(名字, 先喂的字节, 依次改成的尺寸, 之后再喂的字节)。
