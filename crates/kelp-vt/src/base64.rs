@@ -65,8 +65,10 @@ pub(crate) struct Decoder {
 
 impl Decoder {
     /// 解码 `input` 追加到 `out`。遇到非法字符返回 None，之后这个解码器不该再用。
+    ///
+    /// 不预先 `reserve`：按宽高预留好、正好放得下的 `out`（`Payload`）多要几个字节就会翻倍，256 MiB 的图
+    /// 收尾时 realloc 到 512 MiB，搬不了家时要拷一遍（几十 ms）。容量不够时 `extend_from_slice` 照样按倍数长。
     pub(crate) fn feed(&mut self, out: &mut Vec<u8>, input: &[u8]) -> Option<()> {
-        out.reserve(input.len() / 4 * 3 + 3);
         let mut i = 0;
         loop {
             // 快路径：没有剩下的位时，连着 4 个字母表里的字符直接拼成 3 字节。
@@ -194,6 +196,25 @@ mod tests {
             d.feed(&mut out, p)?;
         }
         Some(out)
+    }
+
+    #[test]
+    fn exact_capacity_is_not_outgrown() {
+        // 12 个字节正好 16 个字符；加上填充和空白也一样。
+        for text in [
+            &b"AAAAAAAAAAAAAAAA"[..],
+            b"AAAAAAAA AAAAAAAA",
+            b"AAAAAAAAAAAAAA==AA==",
+        ] {
+            let mut out = Vec::with_capacity(12);
+            let n = if text.contains(&b'=') { 11 } else { 12 };
+            let mut d = Decoder::default();
+            for part in text.chunks(5) {
+                d.feed(&mut out, part).unwrap();
+            }
+            assert_eq!(out.len(), n, "{}", String::from_utf8_lossy(text));
+            assert_eq!(out.capacity(), 12, "{}", String::from_utf8_lossy(text));
+        }
     }
 
     #[test]

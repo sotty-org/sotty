@@ -331,6 +331,19 @@ pub unsafe extern "C" fn kelp_app_set_reduce_motion(app: *mut App, reduce: bool)
 
 /// # Safety
 ///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_set_reduce_transparency(app: *mut App, reduce: bool) {
+    entry("kelp_app_set_reduce_transparency", (), || {
+        // SAFETY: 调用方保证。
+        if let Some(a) = unsafe { app_ref(app, "kelp_app_set_reduce_transparency") } {
+            a.call((), |s| s.set_reduce_transparency(reduce));
+        }
+    })
+}
+
+/// # Safety
+///
 /// `app` 同 [`kelp_app_free`]；`cfg` 指着一个 `kelp_window_config_s`，里面的视图或 layer 活到
 /// [`kelp_window_free`] 返回。
 #[unsafe(no_mangle)]
@@ -1220,6 +1233,7 @@ mod tests {
             kelp_app_set_active: fn(*mut App, bool) -> ();
             kelp_app_set_double_click_interval: fn(*mut App, f64) -> ();
             kelp_app_set_reduce_motion: fn(*mut App, bool) -> ();
+            kelp_app_set_reduce_transparency: fn(*mut App, bool) -> ();
             kelp_window_new: fn(*mut App, *const KelpWindowConfig, *mut c_void) -> *mut Window;
             kelp_window_free: fn(*mut Window) -> ();
             kelp_window_userdata: fn(*mut Window) -> *mut c_void;
