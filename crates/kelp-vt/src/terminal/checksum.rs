@@ -20,7 +20,8 @@ use super::screen::Screen;
 use crate::parser::Params;
 use crate::storage::{Cell, Style, Wide};
 
-/// XTCHECKSUM（`CSI Ps # y`）的位，即 xterm 的 `CSBITS`。0 是 DEC 的算法，RIS 和 DECSTR 恢复成 0。
+/// XTCHECKSUM（`CSI Ps # y`）的位，即 xterm 的 `CSBITS`。0 是 DEC 的算法；RIS 和 DECSTR 恢复成
+/// [`super::Terminal::set_checksum_default`] 设的值，默认 0。
 ///
 /// xterm 的文档有两处和代码不一致，照代码：文档说 8 是"不算没初始化的格子"，代码里没有这一位时跳过、
 /// 有这一位时按空格算；man page 列的 32（不把格子的值截成 7 位）`xtermCheckRect` 从来不看。
@@ -326,6 +327,21 @@ mod tests {
         }
         // RIS 不关应答。
         assert!(t.st.checksum_reports);
+    }
+
+    #[test]
+    fn resets_restore_the_configured_checksum() {
+        let mut t = term();
+        t.set_checksum_default(POSITIVE);
+        assert_eq!(feed(&mut t, "a\x1b[1;1*y"), "\x1bP1!~0061\x1b\\");
+        for reset in ["\x1bc", "\x1b[!p"] {
+            feed(&mut t, &format!("\x1b[0#y{reset}"));
+            assert_eq!(
+                feed(&mut t, "\x1b[2J\x1b[Ha\x1b[1;1*y"),
+                "\x1bP1!~0061\x1b\\",
+                "{reset:?}"
+            );
+        }
     }
 
     #[test]

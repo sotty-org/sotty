@@ -637,7 +637,7 @@ impl State {
         screen.saved = None;
         self.cursor_shape = None;
         self.cursor_blink = false;
-        self.checksum = Default::default();
+        self.checksum = self.checksum_default;
         // xterm 的软重置也恢复 256 色调色板（libghostty 同样），OSC 10/11/12 的颜色不动。
         if self.palette.indexed != self.default_palette.indexed {
             self.palette.indexed = self.default_palette.indexed;
@@ -678,7 +678,7 @@ impl State {
         self.graphics.reset();
         self.apc = None;
         self.selection = None;
-        self.checksum = Default::default();
+        self.checksum = self.checksum_default;
         self.full_damage = true;
     }
 

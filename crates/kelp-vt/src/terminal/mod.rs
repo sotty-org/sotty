@@ -115,6 +115,8 @@ pub(crate) struct State {
     checksum_reports: bool,
     /// XTCHECKSUM 选的算法。
     checksum: checksum::Flags,
+    /// RIS、DECSTR 恢复成的算法，见 [`Terminal::set_checksum_default`]。
+    checksum_default: checksum::Flags,
 }
 
 /// OSC 133;A 的 `redraw=`：resize 之后 shell 会不会重画提示符（libghostty 的 `shell_redraws_prompt`，
@@ -438,6 +440,7 @@ impl Terminal {
                 dcs: None,
                 checksum_reports: false,
                 checksum: Default::default(),
+                checksum_default: Default::default(),
             },
         }
     }
@@ -516,6 +519,13 @@ impl Terminal {
     /// 200×50 的屏幕上 1 MiB 的请求要算 4.62 s，攒下 2.9 MB 应答。
     pub fn set_checksum_reports(&mut self, on: bool) {
         self.st.checksum_reports = on;
+    }
+
+    /// DECRQCRA 默认的算法，取值和 XTCHECKSUM（`CSI Ps # y`）一样，默认 0（DEC 的算法）。相当于 xterm 的
+    /// `checksumExtension` 资源：马上生效，RIS 和 DECSTR 也恢复成它。esctest 要求设成 23。
+    pub fn set_checksum_default(&mut self, bits: u16) {
+        self.st.checksum_default = checksum::Flags::from_bits(bits);
+        self.st.checksum = self.st.checksum_default;
     }
 
     /// ED 3 之后紧跟着的 ED 2 照 libghostty 走提示符启发式（差异清单 ed2-after-ed3）。随机差分打开它，
