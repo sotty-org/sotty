@@ -33,7 +33,13 @@ pub(crate) struct Placed {
 /// 时是调用方没量，debug 下报错；release 退回每个字符一格。
 fn clusters(p: &Preedit) -> Vec<Cluster> {
     let covers = covers(p);
-    debug_assert!(covers, "preedit clusters don't cover the text: {p:?}");
+    // 只打字节数和簇数，不打文字：预编辑是用户正在打的内容，可能是密码。
+    debug_assert!(
+        covers,
+        "preedit clusters don't cover the text: {} bytes, {} clusters",
+        p.text.len(),
+        p.clusters.len()
+    );
     if !covers {
         return p
             .text
@@ -357,15 +363,21 @@ mod tests {
         assert!(!covers(&p("ab", &[1, 3])), "past the end");
     }
 
-    /// 没量过是调用方的错，debug 下报出来。
+    /// 没量过是调用方的错，debug 下报出来；报错里没有预编辑的文字。
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "preedit clusters don't cover the text")]
-    fn unmeasured_text_is_caught() {
+    fn unmeasured_text_is_caught_without_printing_it() {
         let p = Preedit {
-            text: "中".into(),
+            text: "hunter2".into(),
             ..Preedit::default()
         };
-        compose(&mut row(10), &p, 0);
+        let err = std::panic::catch_unwind(|| compose(&mut row(10), &p, 0)).unwrap_err();
+        let msg = err.downcast_ref::<String>().expect("formatted message");
+        assert!(
+            msg.contains("preedit clusters don't cover the text"),
+            "{msg}"
+        );
+        assert!(msg.contains("7 bytes, 0 clusters"), "{msg}");
+        assert!(!msg.contains("hunter2"), "{msg}");
     }
 }
