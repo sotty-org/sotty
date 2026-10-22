@@ -4936,8 +4936,23 @@ impl Session {
     /// 测量的时间表到点了：记 mark、合成按键，最后退出。
     #[cfg(feature = "frame-stats")]
     fn run_bench(&mut self, now: Instant) {
-        use crate::frame_bench::Step;
-        let Some(step) = self.bench.as_mut().and_then(|b| b.step(now)) else {
+        use crate::frame_bench::{Look, Step};
+        let Some(mut bench) = self.bench.take() else {
+            return;
+        };
+        let step = bench.step(now, || Look {
+            busy: self.active_pane().is_some_and(Pane::is_running),
+            last_line: self
+                .view_text
+                .visible()
+                .lines()
+                .rev()
+                .find(|l| !l.is_empty())
+                .unwrap_or_default()
+                .to_owned(),
+        });
+        self.bench = Some(bench);
+        let Some(step) = step else {
             return;
         };
         match step {
@@ -10667,8 +10682,9 @@ mod tests {
             crate::frame_bench::FULL,
             t0,
         ));
-        // idle、typing、60 个字母，然后是 cat 那一步。
-        for _ in 0..63 {
+        // idle、typing、60 个字母，然后是 cat 那一步。这个 pane 不出提示符、不回显，等提示符和
+        // 等回显都等到上限（时间是拨过去的，不用真等）。
+        while !h.app.bench.as_ref().unwrap().started_cat() {
             let at = h.app.bench.as_ref().unwrap().wake().unwrap();
             h.app.run_bench(at);
         }
@@ -10696,7 +10712,7 @@ mod tests {
                 .count()
         };
         // Ctrl-U、命令、回车在 cat 段；60 个字母在打字段。
-        let command = "while :; do cat '/tmp/f'; done".len();
+        let command = "while :; do cat '/tmp/f' || break; done".len();
         assert_eq!((keys(false), keys(true)), (60, command + 2), "{lines:?}");
     }
 

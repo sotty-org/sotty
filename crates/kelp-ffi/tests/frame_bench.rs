@@ -4,7 +4,7 @@
 //! （`KELP_FRAME_BENCH_QUICK`），绘制目标是不挂在窗口上的 CAMetalLayer：tab 里是真的 zsh，
 //! cat 的是真的文件。跑完检查记下的数据能用：
 //! - mark 齐全、按顺序；
-//! - 打字：合成的键真到了 shell（回显回来，有延迟记录）；
+//! - 打字：合成的键真到了 shell（打的字回显到了屏幕上，没有 `unechoed`）；
 //! - cat：PTY 线程真解析了大量输出（kelp-term `lock-stats` 记的字节数，只在测试里打开）；
 //! - 退出时没有东西还在跑（Ctrl-C 停住了 cat，Quit 不用确认）。
 //!
@@ -46,12 +46,10 @@ mod macos {
     use kelp_ffi::*;
     use objc2_quartz_core::CAMetalLayer;
 
-    /// 打字段至少这么多比例的键要等到回显。这一条几乎拦不住什么：键没到 shell 时，提示符之类
-    /// 别的输出也会把键标成"有输出"（实测字符键不带 text 时 20 个里有 17 个），照样过 90%。
-    const ECHOED: f64 = 0.9;
-    /// 回显的 p90 不能超过这个（毫秒）。真正抓住"键没到 shell"的是这一条，不要放宽：那时被标成
-    /// "有输出"的键时间是散的，最长到 1 秒；真的回显在十几毫秒。
-    const ECHO_P90_MS: f64 = 100.0;
+    // 不按回显的比例和延迟判断键到没到 shell：键没到时，提示符之类别的输出也会把键标成"有输出"
+    // （实测字符键不带 text 时 20 个里有 17 个）；延迟的 p90 倒是分得开（真的回显十几毫秒，没到
+    // 的散到 1 秒），但机器负载高时真的回显也会变慢，放进全量检查会误报。改由脚本看屏幕：打的
+    // 字到上限还没回显就记 `unechoed`。延迟只打印出来。
     /// cat 段 PTY 线程至少要解析这么多字节（只有回显和提示符时是几 KB）。
     const CAT_BYTES: usize = 1 << 20;
 
@@ -148,10 +146,11 @@ mod macos {
 
     /// 像 Swift 外壳那样跑：每轮 tick，要帧时画一帧（按 120 Hz 的间隔），直到 Quit。
     fn drive(app: *mut App, win: *mut Window, root: &Path) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // 脚本里等 shell 的几步各有上限（加起来约 1 分钟），负载高时也走得完。
+        let deadline = Instant::now() + Duration::from_secs(90);
         let mut want_frame = false;
         loop {
-            assert!(Instant::now() < deadline, "the script did not quit in 30 s");
+            assert!(Instant::now() < deadline, "the script did not quit in 90 s");
             assert_not_fell_through(root);
             unsafe { kelp_app_tick(app, null_mut()) };
             let effects = take_effects();
@@ -267,6 +266,10 @@ mod macos {
             .map(|l| (l["name"].as_str().unwrap(), l["t"].as_u64().unwrap()))
             .collect();
         let names: Vec<&str> = marks.iter().map(|(n, _)| *n).collect();
+        assert!(
+            !names.contains(&"unechoed"),
+            "the typed letters never showed up after the prompt: the keys don't reach the shell"
+        );
         assert_eq!(
             names,
             ["idle", "typing", "cat", "cat_end", "quit", "exit"],
@@ -284,13 +287,11 @@ mod macos {
         // 打字段：Ctrl-U、命令和回车是 cat 那一步按的，算在 cat 段。QUICK 打 20 个字母。
         let mut typed = keys(at("typing"), at("cat"));
         typed.sort_unstable();
-        let ms = |p: f64| typed[((typed.len() - 1) as f64 * p).round() as usize] as f64 / 1000.0;
-        assert!(
-            typed.len() as f64 >= 20.0 * ECHOED && ms(0.9) <= ECHO_P90_MS,
-            "{} of 20 typed keys got output, p90 {:.0} ms: the keys don't reach the shell",
-            typed.len(),
-            if typed.is_empty() { f64::NAN } else { ms(0.9) },
-        );
+        let ms = |p: f64| {
+            typed
+                .get(((typed.len().max(1) - 1) as f64 * p).round() as usize)
+                .map_or(f64::NAN, |&us| us as f64 / 1000.0)
+        };
         assert!(
             cat_bytes >= CAT_BYTES,
             "the PTY thread parsed only {cat_bytes} bytes: the cat loop didn't run"
