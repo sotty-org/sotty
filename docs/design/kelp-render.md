@@ -1118,13 +1118,16 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release
 **B. 空闲（第 5 项：渲染 0 帧，CPU 约 0）**
 1. 停止输出后，确认 tab 栏上没有转圈图标（没有 agent 在运行）。
 2. 把鼠标移出 Kelp 窗口，不再碰它，等 15 秒。【事实】光标默认闪烁（`[cursor] blink`），10 秒内没有键盘输入也没有 PTY 输出就停在常亮、不再定时唤醒（kelp-app `blink.rs` 的 `IDLE_STOP`），要等它停下再测。
-3. 在系统终端里运行（采 11 次，每秒一次）：
-   `top -l 11 -s 1 -pid $(pgrep -x kelp-app) -stats pid,cpu,idlew`
+3. 在系统终端里，在仓库根目录下同时运行这两条（都是每秒采一次，采 10 秒）：
+   - `top -l 11 -s 1 -pid $(pgrep -x kelp-app) -stats pid,cpu,idlew`
+   - `python3 -I experiments/frame-bench/wakeups.py $(pgrep -x kelp-app) 1 10`
 4. 记录：
-   - 第 2–11 次采样的 %CPU；
-   - IDLEW 从第 2 次到第 11 次增加了多少。这一列是累计的空闲唤醒次数，增加量就是这 10 秒内被唤醒的次数。
+   - top 第 2–11 次采样的 %CPU；
+   - wakeups.py 最后一行的中断唤醒/秒（interrupt）和空闲唤醒/秒（idle）；
+   - top 的 IDLEW 从第 2 次到第 11 次增加了多少（累计值，增加量就是这 10 秒内的空闲唤醒次数）。
 5. 同时看 HUD：如果 10 秒内帧间隔曲线和数字完全不动，说明没有提交新帧。
-6. 通过标准：%CPU 基本是 0.0，IDLEW 几乎不增加，HUD 不刷新。
+6. 通过标准：%CPU 基本是 0.0，HUD 不刷新，中断唤醒每秒不超过 1 次（【推断】空闲时只剩不定时的唤醒，还没有实测的基线，第一次的结果记下来作为基线）。
+   - 空闲唤醒（IDLEW）只当旁证，不作判据：它只在 CPU 本来闲着、被这个进程叫醒时才算，随系统负载变动。【实测】同一个每 1 ms 睡醒一次的进程，系统负载 5–10 时每 2 秒的空闲唤醒在 9 到 196 次之间，差了 20 倍；中断唤醒稳定在 1579–1604 次。
 
 **C. 拖动改尺寸（§7.2 待验证项）**
 
@@ -1169,7 +1172,7 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release
    - 自己 KVO 监听这个 layer 的 contentsScale，一变就先把 gravity 切回 resize，下次 configure 之后再恢复 topLeft；
    - 每次 present 前检查 drawableSize 和 bounds × contentsScale 是否对得上，对不上时用 resize gravity。
 
-回报格式：A 的 FPS 和尖峰次数；B 的 %CPU 和 IDLEW 增加量（直接贴 top 的输出）；C 看到的现象（没有就写"无"），第 5 项写方向和帧数。另外附上机型和 macOS 版本。
+回报格式：A 的 FPS 和尖峰次数；B 的 %CPU、中断唤醒/秒和 IDLEW 增加量（直接贴 top 和 wakeups.py 的输出）；C 看到的现象（没有就写"无"），第 5 项写方向和帧数。另外附上机型和 macOS 版本。
 
 ## 9. 风险与后续
 

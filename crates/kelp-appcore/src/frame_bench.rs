@@ -3,13 +3,15 @@
 //! 队列，也不经过前端的 view），数据由 [`crate::frame_stats`] 记下，最后自己退出：
 //!
 //! 1. 等 shell 起来：至少 3 秒，而且屏幕上有了提示符、前台没有别的任务；
-//! 2. 空闲 20 秒；
+//! 2. 空闲 25 秒：前 10 秒光标可能还在闪（停闪见 `blink::IDLE_STOP`），第 10 秒记一条 `idle_steady`，
+//!    汇总的空闲段从它算起；
 //! 3. 停在提示符上打字：60 个键，每 150 ms 一个；等打的字都回显到屏幕上，然后 Ctrl-U 清掉这一行；
 //! 4. `while :; do cat <文件> || break; done` 持续输出 12 秒，期间每 100 ms 打一个键，然后 Ctrl-C；
 //! 5. 等输出停下来：至少 1.5 秒，而且前台回到 shell 已经 0.5 秒，Quit。前台还被占着时每秒再按
 //!    一次 Ctrl-C。
 //!
-//! 每段开始时记一条 `mark`（`idle`、`typing`、`cat`、`cat_end`、`quit`），汇总按它们切段。
+//! 每段开始时记一条 `mark`（`idle`、`idle_steady`、`typing`、`cat`、`cat_end`、`quit`），汇总按它们
+//! 切段。
 //!
 //! "等 shell"的几步不按固定时间：机器负载高时 zsh 起得慢、Ctrl-C 以后 cat 退得慢，固定时间会让
 //! Quit 撞上还没停的任务、要确认（自检里实测过偶发失败）。【实测】负载高时一次 Ctrl-C 偶尔不管
@@ -18,7 +20,7 @@
 //! 补按 Ctrl-C，回到 shell 也要稳一会儿才 Quit。每一步都有上限（[`SETTLE_MAX`]
 //! 等），到了照样往下走：提示符到上限还没出来时多记一条 `unsettled`，打的字到上限还没回显时多记
 //! 一条 `unechoed`，Quit 时还有任务在跑会弹出确认。自检据此失败，开窗口测量的数据里也看得出来。
-//! 每一步都等到上限时，完整的时间表要约 96 秒（`experiments/frame-bench/run.sh` 的时限要比它长，
+//! 每一步都等到上限时，完整的时间表要约 101 秒（`experiments/frame-bench/run.sh` 的时限要比它长，
 //! 有测试看着）。
 //!
 //! 另设 `KELP_FRAME_BENCH_QUICK` 时用短得多的时间表（几秒跑完），给开窗口测量之前的无窗口自检
@@ -37,6 +39,8 @@ use crate::input::{KeyInput, PhysicalKeyId};
 pub(crate) struct Timings {
     settle: Duration,
     idle: Duration,
+    /// 空闲开始以后多久记 `idle_steady`。
+    warmup: Duration,
     typed: u32,
     type_every: Duration,
     cat: Duration,
@@ -44,10 +48,11 @@ pub(crate) struct Timings {
     drain: Duration,
 }
 
-/// 开窗口测量用的，约 46 秒。
+/// 开窗口测量用的，约 51 秒。
 pub(crate) const FULL: Timings = Timings {
     settle: Duration::from_secs(3),
-    idle: Duration::from_secs(20),
+    idle: Duration::from_secs(25),
+    warmup: Duration::from_secs(10),
     typed: 60,
     type_every: Duration::from_millis(150),
     cat: Duration::from_secs(12),
@@ -59,6 +64,7 @@ pub(crate) const FULL: Timings = Timings {
 pub(crate) const QUICK: Timings = Timings {
     settle: Duration::from_secs(2),
     idle: Duration::from_secs(1),
+    warmup: Duration::from_millis(500),
     typed: 20,
     type_every: Duration::from_millis(50),
     cat: Duration::from_secs(2),
@@ -94,6 +100,8 @@ enum Phase {
     /// 等到上限也没有提示符，记过了 `unsettled`。
     Unsettled,
     Idle,
+    /// 记过了 `idle_steady`。
+    Steady,
     Typing(u32),
     /// 打完了，等回显。
     Echo,
@@ -180,6 +188,11 @@ impl Bench {
             }
             Phase::Unsettled => self.start_idle(now),
             Phase::Idle => {
+                self.phase = Phase::Steady;
+                self.next = now + self.t.idle.saturating_sub(self.t.warmup);
+                Step::Run(Some("idle_steady"), Vec::new())
+            }
+            Phase::Steady => {
                 self.enter(Phase::Typing(0), now, self.t.type_every);
                 Step::Run(Some("typing"), Vec::new())
             }
@@ -242,7 +255,7 @@ impl Bench {
     }
 
     fn start_idle(&mut self, now: Instant) -> Step {
-        self.enter(Phase::Idle, now, self.t.idle);
+        self.enter(Phase::Idle, now, self.t.warmup);
         Step::Run(Some("idle"), Vec::new())
     }
 
@@ -401,17 +414,20 @@ mod tests {
         assert_eq!(step("cat_end").as_slice(), b"\x03");
     }
 
-    /// 两份时间表都按顺序走完每一段再退出。完整的约 46 秒（字母 60 个、cat 期间约 120 个键），
+    /// 两份时间表都按顺序走完每一段再退出。完整的约 51 秒（字母 60 个、cat 期间约 120 个键），
     /// 自检的约 7 秒（字母 20 个、cat 期间约 20 个键）。
     #[test]
     fn the_script_runs_its_phases_in_order_then_quits() {
-        let cases = [(FULL, 115..=121, 45.5..47.5), (QUICK, 18..=21, 7.0..8.0)];
+        let cases = [(FULL, 115..=121, 50.5..52.5), (QUICK, 18..=21, 7.0..8.0)];
         for (t, during, secs) in cases {
             let t0 = Instant::now();
             let mut bench = Bench::new("/tmp/it's".into(), t, t0);
             assert_eq!(bench.step(t0, || ready(t)), None, "not due yet");
             let (marks, keys, typed, end) = marks_and_keys(&mut bench, t0, |_| ready(t));
-            assert_eq!(marks, ["idle", "typing", "cat", "cat_end", "quit"]);
+            assert_eq!(
+                marks,
+                ["idle", "idle_steady", "typing", "cat", "cat_end", "quit"]
+            );
             // 路径里的单引号按 shell 的写法转义。
             assert_eq!(typed, r"while :; do cat '/tmp/it'\''s' || break; done");
             let command = typed.len();
@@ -460,7 +476,10 @@ mod tests {
             l
         });
         let names: Vec<&str> = marks.iter().map(|(m, _)| *m).collect();
-        assert_eq!(names, ["idle", "typing", "cat", "cat_end", "quit"]);
+        assert_eq!(
+            names,
+            ["idle", "idle_steady", "typing", "cat", "cat_end", "quit"]
+        );
         assert!((5.0..5.1).contains(&when(&marks, "idle")), "{marks:?}");
         let quit = when(&marks, "quit");
         assert!((12.5..12.6).contains(&quit), "{marks:?}");
@@ -473,7 +492,15 @@ mod tests {
         let names: Vec<&str> = marks.iter().map(|(m, _)| *m).collect();
         assert_eq!(
             names,
-            ["idle", "typing", "unechoed", "cat", "cat_end", "quit"]
+            [
+                "idle",
+                "idle_steady",
+                "typing",
+                "unechoed",
+                "cat",
+                "cat_end",
+                "quit"
+            ]
         );
         let typed_for = when(&marks, "unechoed") - when(&marks, "typing");
         assert!(typed_for >= ECHO_MAX.as_secs_f64(), "{marks:?}");
@@ -509,7 +536,7 @@ mod tests {
     }
 
     /// shell 什么都不做时，等 shell 的每一步都等到上限，各记一条，照样走完。完整的时间表这时
-    /// 最长（约 96 秒），run.sh 的时限（`limit=` 那一行）要再留出启动、退出的余量。
+    /// 最长（约 101 秒），run.sh 的时限（`limit=` 那一行）要再留出启动、退出的余量。
     #[test]
     fn run_sh_outlasts_the_slowest_full_script() {
         let t0 = Instant::now();
@@ -524,6 +551,7 @@ mod tests {
             [
                 "unsettled",
                 "idle",
+                "idle_steady",
                 "typing",
                 "unechoed",
                 "cat",
@@ -533,7 +561,7 @@ mod tests {
         );
         let slowest = end.duration_since(t0);
         assert!(
-            (Duration::from_secs(96)..Duration::from_secs(97)).contains(&slowest),
+            (Duration::from_secs(101)..Duration::from_secs(102)).contains(&slowest),
             "{slowest:?}"
         );
         let limit: u64 = include_str!("../../../experiments/frame-bench/run.sh")

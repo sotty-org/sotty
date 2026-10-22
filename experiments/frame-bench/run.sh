@@ -1,7 +1,9 @@
 #!/bin/bash
-# 1b 的一次性帧测量（docs/design/macos-shell.md §1.2）：winit、Swift（display link）、Swift（第 1 阶段的
-# "下一轮 run loop"）各跑一遍 kelp-appcore frame_bench 的时间表（约 46 秒：空闲 20 秒、提示符上打
-# 60 个键、cat 大文件 12 秒期间每 100 ms 一个键），frame_stats 记下数据，最后 summarize.py 汇总。
+# 1b 的一次性帧测量（docs/design/macos-shell.md §1.2）：跑 kelp-appcore frame_bench 的时间表（约 51 秒：
+# 空闲 25 秒、提示符上打 60 个键、cat 大文件 12 秒期间每 100 ms 一个键），frame_stats 记下数据，最后
+# summarize.py 汇总。winit 跑一遍作参照；Swift 的 display link 和第 1 阶段的"下一轮 run loop"各跑两遍，
+# 顺序交错（link、runloop、runloop、link），抵消机器状态随时间的漂移。每遍开始时把电源和屏幕刷新率
+# 记进 runs.txt：没接电源或者开了 Low Power Mode 的那一遍不进判据。
 #
 #   experiments/frame-bench/run.sh build   只构建 release（不开窗口）
 #   experiments/frame-bench/run.sh check   无窗口自检（kelp-ffi tests/frame_bench.rs）。跑起来约 10 秒，
@@ -20,7 +22,7 @@ target=$(cargo metadata --format-version 1 --no-deps |
 winit=$target/release/kelp-app
 swift=$target/xcode/Release/Kelp.app/Contents/MacOS/Kelp
 
-# 每个前端最多跑多久（秒）。时间表在 shell 一直不响应时最长约 96 秒（kelp-appcore frame_bench.rs，
+# 每个前端最多跑多久（秒）。时间表在 shell 一直不响应时最长约 101 秒（kelp-appcore frame_bench.rs，
 # 单元测试读这一行，确认留够了余量）。
 limit=120
 
@@ -36,6 +38,14 @@ take_lock() {
 # Kelp 相关条目（只列文件名）。
 library_kelp() {
     ls ~/Library/Preferences ~/Library/"Saved Application State" 2>/dev/null | grep -i kelp || true
+}
+
+# 这一遍的机器状态：电源、Low Power Mode、各个屏幕的分辨率和刷新率（有的屏幕不报刷新率）。
+machine_state() {
+    pmset -g batt | head -1
+    pmset -g | grep -i lowpowermode || echo "lowpowermode: not reported"
+    system_profiler SPDisplaysDataType 2>/dev/null |
+        grep -E "Display Type|Resolution|UI Looks like|Main Display" || echo "displays: not reported"
 }
 
 # 无窗口自检：经 C ABI 跑几秒的短时间表，检查按键到了 shell、cat 真有输出。只覆盖 Swift 外壳走的
@@ -82,6 +92,7 @@ run)
         shift
         mkdir -p "$tmp/state-$name"
         echo "$(date +%T) $name: loadavg $(sysctl -n vm.loadavg)" | tee -a "$out/runs.txt"
+        machine_state | sed 's/^ */    /' | tee -a "$out/runs.txt"
         env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin USER="$USER" LOGNAME="$LOGNAME" LANG=en_US.UTF-8 \
             HOME="$tmp/home" ZDOTDIR="$tmp/zdot" SHELL=/bin/zsh TMPDIR="$tmp/tmp/" \
             XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state-$name" \
@@ -107,8 +118,10 @@ run)
         fi
     }
     run_one winit "$winit"
-    run_one swift-link "$swift"
-    run_one swift-runloop "$swift" -KelpDisplayLink NO
+    run_one swift-link-1 "$swift"
+    run_one swift-runloop-1 "$swift" -KelpDisplayLink NO
+    run_one swift-runloop-2 "$swift" -KelpDisplayLink NO
+    run_one swift-link-2 "$swift"
     rm -rf "$tmp"
     tmp=
     library_kelp >"$out/library-after.txt"

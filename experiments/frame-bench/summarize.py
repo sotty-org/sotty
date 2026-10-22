@@ -3,7 +3,8 @@
     python3 -I summarize.py a.jsonl b.jsonl ...
 
 有 frame_bench 的 mark（idle、typing、cat、cat_end）时按它们切段，各段分别给数字；日常使用记下的
-文件没有这些 mark，整个文件算一段（"all"）。输出 Markdown 表格。
+文件没有这些 mark，整个文件算一段（"all"）。有 idle_steady 时空闲段从它算起（前面光标可能还在闪），
+旧文件没有它，照旧从 idle 算。输出 Markdown 表格。
 
 窗口被点成 key（focused 到 unfocused，光标闪烁会带来帧）或者被遮挡（occluded 到 visible，不画帧）
 的时段是干扰：测量时用户可能点到窗口。这些时段从每一段里去掉，"去掉的秒数"一列标出去掉了多少。
@@ -41,7 +42,7 @@ def phases(records):
     if "idle" not in marks:
         return [("all", 0, end)]
     return [
-        ("idle", marks["idle"], marks.get("typing", end)),
+        ("idle", marks.get("idle_steady", marks["idle"]), marks.get("typing", end)),
         ("typing", marks.get("typing", end), marks.get("cat", end)),
         ("cat", marks.get("cat", end), marks.get("cat_end", end)),
     ]
