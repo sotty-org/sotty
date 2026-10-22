@@ -12,9 +12,11 @@ use std::time::Instant;
 
 #[cfg(target_os = "macos")]
 use kelp_appcore::dialog::{Answer, SheetSpec};
-use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, Host, WindowEffect};
+use kelp_appcore::host::{
+    AppEffect, CursorShape, Effect, EffectQueue, Host, PngReader, WindowEffect,
+};
 use kelp_appcore::main_queue::{MainSender, Waker};
-use kelp_appcore::paste::{ClipboardSnapshot, PngError};
+use kelp_appcore::paste::ClipboardSnapshot;
 use kelp_appcore::window::{TitlebarMetrics, WindowId, surface_target};
 use kelp_core::Appearance;
 use log::{debug, info, warn};
@@ -52,7 +54,8 @@ impl Waker for ProxyWaker {
     }
 }
 
-/// 前端这边的窗口：winit 的窗口，和正在显示的确认 sheet（用来从程序这边收起）。
+/// 前端这边的窗口：winit 的窗口，正在显示的确认 sheet 和就地改名的输入框（用来从程序这边
+/// 收起）。
 struct FrontWindow {
     id: WindowId,
     window: Arc<Window>,
@@ -62,6 +65,9 @@ struct FrontWindow {
     /// Metal 层下面的模糊和玻璃侧栏（[`WindowEffect::SetBackdrop`]），第一次要用时才建。
     #[cfg(target_os = "macos")]
     backdrop: Option<kelp_platform::Backdrop>,
+    /// 就地改名的输入框（[`WindowEffect::BeginInlineEdit`]），带编号。结束时的回调也清它。
+    #[cfg(target_os = "macos")]
+    inline_edit: Rc<RefCell<Option<(u64, kelp_platform::InlineField)>>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -117,33 +123,18 @@ impl FrontWindow {
             SheetSpec::Dialog(d) => {
                 // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
                 let shown = unsafe {
-                    match &d.text {
-                        Some(initial) => kelp_platform::text_sheet(
-                            ns_view,
-                            &d.title,
-                            &d.body,
-                            initial,
-                            &d.confirm_label,
-                            &d.cancel_label,
-                            move |text| {
-                                forget_sheet(&slot, id);
-                                let answer = text.map_or(Answer::Cancel, Answer::Text);
-                                main_tx.send(MainMsg::DialogResult { id, answer });
-                            },
-                        ),
-                        None => kelp_platform::confirm_sheet(
-                            ns_view,
-                            &d.title,
-                            &d.body,
-                            &d.confirm_label,
-                            &d.cancel_label,
-                            move |yes| {
-                                forget_sheet(&slot, id);
-                                let answer = if yes { Answer::Confirm } else { Answer::Cancel };
-                                main_tx.send(MainMsg::DialogResult { id, answer });
-                            },
-                        ),
-                    }
+                    kelp_platform::confirm_sheet(
+                        ns_view,
+                        &d.title,
+                        &d.body,
+                        &d.confirm_label,
+                        &d.cancel_label,
+                        move |yes| {
+                            forget_sheet(&slot, id);
+                            let answer = if yes { Answer::Confirm } else { Answer::Cancel };
+                            main_tx.send(MainMsg::DialogResult { id, answer });
+                        },
+                    )
                 };
                 *self.sheet.borrow_mut() = shown.map(|sheet| (id, sheet));
             }
@@ -155,6 +146,75 @@ impl FrontWindow {
                     })
                 };
             }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl FrontWindow {
+    /// 在 tab 标题上叠输入框就地改名。结束时（Return、Tab、Esc、点了别处）经 `main_tx` 回报一次；
+    /// 叠不上（view 不在窗口里）时 kelp_platform 当场回调取消，结果照样经队列回来。
+    fn begin_inline_edit(
+        &mut self,
+        main_tx: &MainSender<MainMsg>,
+        id: u64,
+        rect: kelp_render::ui::Rect,
+        font: kelp_platform::InlineFieldFont,
+        text: &str,
+    ) {
+        // 上一个应该已经结束了（Session 先提交再开始）；万一还在，丢掉输入框，按取消回报一次，
+        // 免得 Session 一直等它的结果、那个 tab 的标题一直不画。
+        let stale = self.inline_edit.borrow_mut().take();
+        if let Some((old, field)) = stale {
+            drop(field);
+            main_tx.send(MainMsg::InlineEditEnded {
+                id: old,
+                text: None,
+            });
+        }
+        let main_tx = main_tx.clone();
+        let Ok(RawWindowHandle::AppKit(handle)) = self.window.window_handle().map(|h| h.as_raw())
+        else {
+            main_tx.send(MainMsg::InlineEditEnded { id, text: None });
+            return;
+        };
+        let slot = Rc::downgrade(&self.inline_edit);
+        let rect = kelp_platform::Rect {
+            x: f64::from(rect.x),
+            y: f64::from(rect.y),
+            w: f64::from(rect.w),
+            h: f64::from(rect.h),
+        };
+        // SAFETY: ns_view 来自活着的窗口，在主线程上调用；winit 的视图接受第一响应者。
+        let field = unsafe {
+            kelp_platform::inline_text_field(handle.ns_view, rect, font, text, move |how| {
+                // 回调可能在下面 `end_inline_edit` 借着槽的时候来（程序提交），那时槽已经取空。
+                if let Some(slot) = slot.upgrade()
+                    && let Ok(mut edit) = slot.try_borrow_mut()
+                {
+                    edit.take_if(|(shown, _)| *shown == id);
+                }
+                let text = match how {
+                    kelp_platform::InlineEdit::Commit(text) => Some(text),
+                    kelp_platform::InlineEdit::Cancel => None,
+                };
+                main_tx.send(MainMsg::InlineEditEnded { id, text });
+            })
+        };
+        *self.inline_edit.borrow_mut() = field.map(|field| (id, field));
+    }
+
+    /// 结束就地改名：`keep` 时提交（回调照常回报），否则丢掉、不回报。已经结束了什么也不做。
+    fn end_inline_edit(&mut self, id: u64, keep: bool) {
+        // 先取出来、放掉借用：提交时回调当场就来，它也要借这个槽。
+        let edit = self
+            .inline_edit
+            .borrow_mut()
+            .take_if(|(shown, _)| *shown == id);
+        if let Some((_, field)) = edit
+            && keep
+        {
+            field.commit();
         }
     }
 }
@@ -185,7 +245,7 @@ pub struct App {
     /// 给菜单的 validateMenuItem 用的状态快照，每轮事件之后同步。
     #[cfg(target_os = "macos")]
     menu_state: Rc<MenuState>,
-    /// 缓存"减少透明度"，变了时叫醒事件循环（`sync_force_opaque` 再读缓存）。
+    /// 缓存"减少透明度"和"减弱动态效果"，变了时叫醒事件循环（`about_to_wait` 再读缓存）。
     #[cfg(target_os = "macos")]
     display_options: Option<kelp_platform::DisplayOptionsObserver>,
 }
@@ -346,10 +406,12 @@ impl App {
             sheet: Rc::default(),
             #[cfg(target_os = "macos")]
             backdrop: None,
+            #[cfg(target_os = "macos")]
+            inline_edit: Rc::default(),
         });
         #[cfg(target_os = "macos")]
         {
-            // 用户在系统设置里改"减少透明度"时 Kelp 多半不在前台，事件循环不一定醒，靠它叫醒。
+            // 用户在系统设置里改"减少透明度"、"减弱动态效果"时 Kelp 多半不在前台，事件循环不一定醒，靠它叫醒。
             // 发 RenderWake 只是为了叫醒（顺带重画一帧），about_to_wait 里再读它缓存的值。
             let main_tx = self.session.main_tx();
             self.display_options = Some(kelp_platform::observe_display_options(move || {
@@ -380,6 +442,20 @@ impl App {
             RawWindowHandle::AppKit(handle) => Some(handle.ns_view),
             _ => None,
         }
+    }
+
+    /// 这次鼠标按下的连击次数。winit 的 `MouseInput` 不带它，macOS 上读当前事件的
+    /// `NSEvent.clickCount`，和 Swift 外壳一样交给 Session。读不到（别的平台、当前事件不是这次
+    /// 按下）时是 None，Session 按格子自己数。
+    fn click_count(&self) -> Option<u8> {
+        #[cfg(target_os = "macos")]
+        {
+            let view = self.ns_view()?;
+            // SAFETY: ns_view 来自活着的窗口，winit 在主线程上分发事件。
+            unsafe { kelp_platform::current_click_count(view) }
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
     }
 
     /// 透明背景要不要暂时退回不透明（原生全屏、"减少透明度"），能不能用玻璃侧栏（系统有
@@ -556,21 +632,36 @@ impl App {
                 let _ = (rgb, opacity);
             }
             WindowEffect::SetBackdrop { blur, glass } => {
+                // session 只在变化时发、不重发，所以这里放弃一次就要留下记录。
                 #[cfg(target_os = "macos")]
                 if let Some(view) = ns_view {
                     if w.backdrop.is_none() {
                         // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
                         w.backdrop = unsafe { kelp_platform::Backdrop::new(view) };
                     }
-                    if let Some(b) = &mut w.backdrop {
-                        let glass = glass.map(|r| kelp_platform::Rect {
-                            x: r.x as f64,
-                            y: r.y as f64,
-                            w: r.w as f64,
-                            h: r.h as f64,
-                        });
-                        b.set(blur, glass);
+                    match &mut w.backdrop {
+                        Some(b) => {
+                            let rect = glass.map(|r| kelp_platform::Rect {
+                                x: r.x as f64,
+                                y: r.y as f64,
+                                w: r.w as f64,
+                                h: r.h as f64,
+                            });
+                            // session 只在 glass_available() 时要玻璃，两边应该一致
+                            if b.set(blur, rect) != glass.is_some() {
+                                warn!(
+                                    "glass sidebar: wanted {glass:?} but the glass view is not shown"
+                                );
+                            }
+                        }
+                        None => warn!(
+                            "backdrop: no view off the main thread; dropped blur {blur}, glass {glass:?}"
+                        ),
                     }
+                } else {
+                    warn!(
+                        "backdrop: the window has no AppKit view; dropped blur {blur}, glass {glass:?}"
+                    );
                 }
                 #[cfg(not(target_os = "macos"))]
                 let _ = (blur, glass);
@@ -652,6 +743,39 @@ impl App {
                 w.dismiss_sheet(&self.session.main_tx(), id);
                 #[cfg(not(target_os = "macos"))]
                 let _ = id;
+            }
+            WindowEffect::BeginInlineEdit {
+                id,
+                rect,
+                font_size,
+                font_weight,
+                text,
+            } => {
+                #[cfg(target_os = "macos")]
+                w.begin_inline_edit(
+                    &self.session.main_tx(),
+                    id,
+                    rect,
+                    kelp_platform::InlineFieldFont {
+                        size: f64::from(font_size),
+                        weight: f64::from(font_weight),
+                    },
+                    &text,
+                );
+                // 别的平台还没有原生输入框：当场取消，Session 不会一直等着。
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (rect, font_size, font_weight, text);
+                    self.session
+                        .main_tx()
+                        .send(MainMsg::InlineEditEnded { id, text: None });
+                }
+            }
+            WindowEffect::EndInlineEdit { id, keep } => {
+                #[cfg(target_os = "macos")]
+                w.end_inline_edit(id, keep);
+                #[cfg(not(target_os = "macos"))]
+                let _ = (id, keep);
             }
         }
     }
@@ -759,13 +883,12 @@ impl App {
             WindowEvent::MouseWheel { delta, .. } => self
                 .session
                 .scroll_wheel(id, crate::mouse_input::scroll_delta(delta)),
-            // winit 不给连击次数（最后的 None）：Session 按格子自己数。
-            WindowEvent::MouseInput { state, button, .. } => self.session.mouse_button(
-                id,
-                core_button(button),
-                state == ElementState::Pressed,
-                None,
-            ),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                let clicks = if pressed { self.click_count() } else { None };
+                self.session
+                    .mouse_button(id, core_button(button), pressed, clicks);
+            }
             WindowEvent::Resized(size) => {
                 // 进出全屏也会来一次 Resized，红绿灯的让位跟着重读。
                 self.push_titlebar();
@@ -816,8 +939,9 @@ impl Host for WinitHost {
         kelp_platform::clipboard_read_file_urls()
     }
 
-    fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, PngError> {
-        kelp_platform::clipboard_read_png()
+    fn clipboard_png_reader(&mut self) -> PngReader {
+        // kelp-platform 读剪贴板不要求主线程（macos/clipboard.rs 开头）。
+        Box::new(kelp_platform::clipboard_read_png)
     }
 
     fn clipboard_write(&mut self, text: String) {
@@ -865,6 +989,10 @@ impl ApplicationHandler<()> for App {
         self.sync_force_opaque();
         self.session
             .set_double_click_interval(crate::mouse_input::multi_click());
+        #[cfg(target_os = "macos")]
+        if let Some(options) = &self.display_options {
+            self.session.set_reduce_motion(options.reduce_motion());
+        }
         let wake = self.session.tick(Instant::now());
         #[cfg(target_os = "macos")]
         self.sync_menu_state();

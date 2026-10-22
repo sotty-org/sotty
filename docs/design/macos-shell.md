@@ -236,7 +236,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 |---|---|---|
 | pane（2576）、tabbar（1469）、config（1418）、shell_integration（897）、chrome（641）、bin_dir（558）、themes（467）、reload（438）、tabdrag（364）、scrollbar（329）、sanitize（305）、ipc（281）、attention（280）、tabs（251）、blink（244）、closing（241）、context_menu（228）、gpu_loss（162）、status（149）、probe（97）、fake_core（135，测试）、test_util（65，测试） | appcore | 原样搬过去。`shell_integration` 的开发回退路径用了 `CARGO_MANIFEST_DIR`（`shell_integration.rs:46`），`shell-integration/zsh/` 目录要一起搬 |
 | commands（1088） | appcore | `Chord` 里的 winit `Key` 和 `ModifiersState` 换成中立类型（`kelp_core` 的 Key 和 Mods） |
-| mouse（912） | appcore | `MouseScrollDelta` 和 `PhysicalPosition` 换成 `ScrollInput`（§3.4）。现在 mouse.rs 调 `kelp_platform::double_click_interval()` 自己数点击（`mouse.rs:161`）；改成接收前端给的 `click_count`（Swift 直接用 `NSEvent.clickCount`）；winit 前端不给，Session 按格子自己数，双击间隔由前端推送（第 7.4 步）。前端给的次数折成 1、2、3 循环（`mouse::wrap_click_count`），和自己数时一样第四下回到单击。两边判断连击的依据不同：AppKit 的 clickCount 看时间和指针移动的距离、不看格子（kelp-f6 复查时指出，【未验证】），所以同一格里移动得远一点、或者跨格的小移动，两个前端的结果可能不一样 |
+| mouse（912） | appcore | `MouseScrollDelta` 和 `PhysicalPosition` 换成 `ScrollInput`（§3.4）。现在 mouse.rs 调 `kelp_platform::double_click_interval()` 自己数点击（`mouse.rs:161`）；改成接收前端给的 `click_count`（Swift 直接用 `NSEvent.clickCount`）；winit 前端原先不给，Session 按格子自己数，双击间隔由前端推送（第 7.4 步）；现在 macOS 上 winit 前端也读 `NSApp.currentEvent.clickCount`（`kelp_platform::current_click_count`，kelp-shell.md §4.2），读不到和别的平台仍按格子自己数。前端给的次数折成 1、2、3 循环（`mouse::wrap_click_count`），和自己数时一样第四下回到单击。两边判断连击的依据不同：AppKit 的 clickCount 看时间和指针移动的距离、不看格子（kelp-f6 复查时指出，【未验证】），所以同一格里移动得远一点、或者跨格的小移动，两个前端的结果可能不一样 |
 | view_text（view-ext 分支新增） | 拆开 | `ViewText`（给 Services 和无障碍的可见文本、选区）进 appcore；`impl kelp_platform::ViewContent` 留在 winit 前端。Swift 经 `kelp_window_visible_text` 等查询拿文本（§3.4） |
 | keymap（409） | kelp-app（winit 前端） | `from_winit` 留在前端。左右 Option 和 US 布局字符这类规则，在 kelp-ffi 的 keycode 翻译里另外实现一份（§3.4） |
 | main（91） | kelp-app | `core_factory` 挪进 appcore，kelp-ffi 也要用 |
@@ -270,7 +270,8 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 
 | 调用 | 在 appcore 里变成 | Swift 外壳里由谁做 |
 |---|---|---|
-| `confirm`（runModal）、`confirm_sheet`、`text_sheet`、`notice` | 排队效果 `SHOW_DIALOG` 加 `kelp_dialog_result`（§3.3） | NSAlert sheet |
+| `confirm`（runModal）、`confirm_sheet`、`notice` | 排队效果 `SHOW_DIALOG` 加 `kelp_dialog_result`（§3.3） | NSAlert sheet |
+| `inline_text_field`（就地改名，替换了原来改名用的 `text_sheet`） | 效果 `WindowEffect::BeginInlineEdit`、`EndInlineEdit`，结果经 `MainMsg::InlineEditEnded` 回来 | 叠在终端 view 上的 NSTextField |
 | `pop_up_menu` | 排队效果 `POPUP_MENU` | NSMenu |
 | `MenuBar::install` | `menu_spec()` 加 `command_enabled(id)` | 按 spec 建 NSMenu |
 | `handle_terminate_requests`、`reply_to_terminate` | `should_terminate()` 加排队效果 `REPLY_TERMINATE` | `applicationShouldTerminate` |
@@ -437,7 +438,7 @@ kelp_string_s kelp_window_text_in_range(kelp_window_t, uint64_t loc, uint64_t le
   - 菜单的 key equivalent【实测，进程内合成 NSEvent 走 `NSMenu::performKeyEquivalent`，照 kelp-platform `tests/macos_menu.rs` 的做法，2026-10-21 kelp-99】：
     - AppKit 拿 `charactersIgnoringModifiers` 去比，它不忽略 Shift。所以带 Shift 的字母要写成大写（⇧⌘D 写 "D" 加 Shift。写成 "d" 加 Shift 的话，按 ⇧⌘D 匹配不上，按 ⌘D 反而会触发它，因为 AppKit 也不检查事件少了 Shift），带 Shift 的符号写 Shift 之后的字符（"<"、"{"）。appcore 的命令表已经这样写，菜单照表里的字符建，不要再转小写。
     - Option、Control 是严格比的：⌘⌥↑、⌘⌃↑ 不会和 ⌘↑ 互相抢，⌘⌃= 不会和 ⌘= 互相抢。
-    - 事件少了 Shift 照样命中：带 Shift 的 "{" 项，不带 Shift 的 "{" 事件也触发。Shift 改变不了的键（回车）因此不能带 Shift 装进菜单，否则 ⌘⇧↩ 会连 ⌘↩ 一起拿走。现在 Zoom Pane 的菜单项不显示快捷键，⌘⇧↩ 走键盘路径（`commands::key_equivalent`）。【待做，kelp-e2，p10k 之后】在 `menuHasKeyEquivalent:forEvent:target:action:` 或 `performKeyEquivalent` 里严格比较 Shift，做好后菜单再显示它（orchestrator 定）。
+    - 事件少了 Shift 照样命中：带 Shift 的 "{" 项，不带 Shift 的 "{" 事件也触发。Shift 改变不了的键（回车）带 Shift 装进菜单的话，⌘⇧↩ 会连 ⌘↩ 一起拿走。【已做】kelp-platform 的 `KelpMainMenu` 在 `performKeyEquivalent:` 里严格比较 Shift（kelp-shell.md §10.3"修饰键严格匹配"），Zoom Pane 的菜单项因此显示 ⌘⇧↩。
   - Cmd 组合键的 keyUp 用本地监视器补；
   - 关掉 `ApplePressAndHoldEnabled`；
   - 组字期间吞掉 C0 控制字符。
@@ -492,12 +493,13 @@ typedef struct {
     // 主线程。所有效果都走它，在借用释放后派发（§3.3），返回是否处理。可以调回 kelp_*。
     // 窗口上的效果带那个窗口的 win_ud，整个 app 的效果 win_ud 是 NULL（见下）
     bool (*effect)(void *app_ud, void *win_ud, const kelp_effect_s *effect);
-    // 主线程，同步查询，回调里禁止调回 kelp_*。剪贴板先看类型、再只读选中的一种（见下）
+    // 同步查询，回调里禁止调回 kelp_*。剪贴板先看类型、再只读选中的一种（见下）。
+    // 前三个在主线程；clipboard_read_png 和 free_string 在任意线程（见下）
     kelp_clipboard_snapshot_s (*clipboard_snapshot)(void *app_ud);             // 只看类型，不读数据
     kelp_string_s (*clipboard_read_text)(void *app_ud);                         // UTF-8，不带结尾的 \0
     kelp_string_s (*clipboard_read_file_urls)(void *app_ud);                    // 本地文件路径的字节，每条后面跟一个 \0
-    kelp_string_s (*clipboard_read_png)(void *app_ud, kelp_png_refused_s *refused); // PNG 字节；只有 TIFF 时 Swift 转好。太大见下
-    void (*free_string)(void *app_ud, kelp_string_s);
+    kelp_string_s (*clipboard_read_png)(void *app_ud, kelp_png_refused_s *refused); // 任意线程。PNG 字节；只有 TIFF 时 Swift 转好。太大见下
+    void (*free_string)(void *app_ud, kelp_string_s);                           // 任意线程
 } kelp_host_s;
 ```
 
@@ -505,18 +507,26 @@ typedef struct {
 - 枚举值只追加、不重排，用测试比对 Rust 和 C 两边的定义。
 - 效果里的指针只在这次回调里有效。
 - 剪贴板读（粘贴图片，`docs/research/paste-image.md`）：
-  - Rust 侧是 `Host` 的 `clipboard_snapshot`、`clipboard_read_text`、`clipboard_read_file_urls`、`clipboard_read_png`，和下面的 C 接口一一对应；winit 前端用 kelp-platform 的同名函数实现。接线在 `Session::paste`（⌘V）和 `Session::file_dropped`（拖放，攒到 `tick` 一次粘贴）。没有活动的 pane、它的子进程已经退出、或者有确认 sheet 在等回答时，剪贴板一样都不读；
+  - Rust 侧是 `Host` 的 `clipboard_snapshot`、`clipboard_read_text`、`clipboard_read_file_urls`、`clipboard_png_reader`，和下面的 C 接口一一对应（`clipboard_png_reader` 返回一个调 `clipboard_read_png` 的任务）；winit 前端用 kelp-platform 的同名函数实现。接线在 `Session::paste`（⌘V）和 `Session::file_dropped`（拖放，攒到 `tick` 一次粘贴）。没有活动的 pane、它的子进程已经退出、或者有确认 sheet 在等回答时，剪贴板一样都不读；
   - `ClipboardSnapshot::change_count` 在 Rust 侧是 `Option<i64>`：None 表示平台没有版本号，这时同一份图片不复用、每次都存一份（`PasteStore::saved_for`）。macOS 总有 `changeCount`，C 接口不用表示 None；
   - `clipboard_read_text` 读第一个带文字的 item（和 arboard 3.7.0 `osx.rs:139-147` 一样），不拼接多个 item；
   - `kinds` 的位和 `kelp_appcore::paste::ClipboardKinds` 一致，Rust 用 `ClipboardKinds::from_bits` 读，不认识的位丢掉（以后 Swift 加了新类型，旧的 Rust 照样能用）；
   - Rust 先调 `clipboard_snapshot`，再用 `paste::choose_and_read` 选来源（文件 > 文本 > 图片），只读选中的那一种。剪贴板里有文本时不碰图片数据；
-  - TIFF 只在平台层出现：只有 TIFF 时由 Swift（第 1 阶段之前是 kelp-platform 的 `clipboard_read_png`）用 `NSBitmapImageRep` 转成 PNG，appcore 不碰 TIFF，也不引入 image crate。大小上限：PNG 超过 64 MiB（`paste::MAX_IMAGE_BYTES`）时不拷贝；TIFF 的字节数，或者像素数×4，超过 4×64 MiB 时不转换；转换完的 PNG 再按 64 MiB 卡一次。超限时 Swift 返回 `{NULL, 0}`，并填 `*refused`：PNG 超限（拷贝前的，或者转换完的）填 `reason = 1` 和 PNG 的字节数；TIFF 的字节数或像素数超限、转换前就放弃时填 `reason = 2`，不填大小（TIFF 的字节数和估算的像素数据大小都不是用户会看到的文件大小）。其他情况不碰 `*refused`，Rust 调用前把它置零；非 0 但不认识的 `reason` 当作 2（宁可报一个不带数字的"太大"，也不要按了 ⌘V 没反应又没提示；版本对不上本来由 `kelp_abi_version` 挡住）。Rust 侧对应 `Host::clipboard_read_png` 返回 `Err(PngError::TooLarge { bytes })` 和 `Err(PngError::TooLargeToConvert)`，Session 都提示 "Image is too large to paste"（贴了没反应又没提示最让人摸不着头脑）：前者正文报十进制 MB 的大小和上限，后者不报数字，建议存成文件拖进窗口；
+  - TIFF 只在平台层出现：只有 TIFF 时由 Swift（第 1 阶段之前是 kelp-platform 的 `clipboard_read_png`）用 `NSBitmapImageRep` 转成 PNG，appcore 不碰 TIFF，也不引入 image crate。大小上限：PNG 超过 64 MiB（`paste::MAX_IMAGE_BYTES`）时不拷贝；TIFF 的字节数，或者像素数×4，超过 4×64 MiB 时不转换；转换完的 PNG 再按 64 MiB 卡一次。超限时 Swift 返回 `{NULL, 0}`，并填 `*refused`：PNG 超限（拷贝前的，或者转换完的）填 `reason = 1` 和 PNG 的字节数；TIFF 的字节数或像素数超限、转换前就放弃时填 `reason = 2`，不填大小（TIFF 的字节数和估算的像素数据大小都不是用户会看到的文件大小）。其他情况不碰 `*refused`，Rust 调用前把它置零；非 0 但不认识的 `reason` 当作 2（宁可报一个不带数字的"太大"，也不要按了 ⌘V 没反应又没提示；版本对不上本来由 `kelp_abi_version` 挡住）。Rust 侧对应 `Host::clipboard_png_reader` 的任务返回 `Err(PngError::TooLarge { bytes })` 和 `Err(PngError::TooLargeToConvert)`，Session 都提示 "The image is too large to paste."（贴了没反应又没提示最让人摸不着头脑）：前者正文报十进制 MB 的大小和上限，后者不报数字，建议存成文件拖进窗口；
   - 三个 `clipboard_read_*` 返回的 `kelp_string_s` 在这里当字节串用，由 Swift 分配：
     - **没有内容一律返回 `{NULL, 0}`**，Rust 不调 `free_string`；
     - `ptr` 不是 NULL 时，Rust 用完必须调一次 `free_string`，`len` 为 0 也一样（比如剪贴板里是空字符串）。Rust 把 `len` 为 0 也当成没有内容；
     - 文本是 UTF-8。Rust 仍然校验，不合法时当成没有内容；
     - 文件路径：每条路径的字节后面跟一个 `\0`，最后一条也跟（路径里不会有 `\0`）。只要本地文件（`NSPasteboardURLReadingFileURLsOnlyKey`），路径用 `fileSystemRepresentation`，不做 Unicode 规范化；
   - 读出来没有内容（剪贴板在两次调用之间变了、文件 URL 不是本地文件、转换失败、太大）时，`choose_and_read` 去掉这个来源再选，最多读 3 次。
+  - **读图片在后台线程上**（`paste-image.md` §12：只有 TIFF 时转 PNG 最慢要 4 s）。Rust 在主线程上看完类型、选中图片以后，起一个后台线程调 `clipboard_read_png`，读完、存好文件再回主线程粘贴路径。约定（kelp-e2 同意，2026-10-22）：
+    - `clipboard_read_png` 和 `free_string` 可能在任意线程上调，可能和主线程上的剪贴板调用（`clipboard_snapshot`、⌘C 的写）同时进行，也可能几个 `clipboard_read_png` 同时进行（两份不同的剪贴板内容各按一次 ⌘V）。现在 Rust 只有一个读图线程，`clipboard_read_png` 之间不会同时进行，但 Swift 不要依赖这一点。`kelp_app_free` 之后不会再开始新的读，但可能还有一个 `clipboard_read_png` 在进行（或者刚开始），它返回的字符串照常用 `free_string` 释放：这两个回调不依赖 `app_ud`（见下），`kelp_app_free` 之后调到也安全；
+    - 苹果文档没说 NSPasteboard 能多线程用。【实测】kelp-platform 的 `reading_while_another_thread_writes`：私有 pasteboard，读和写都在测试框架的工作线程上（没测主线程写，也没测别的进程写）。写的线程轮流写 1×1 的 PNG 和只有 2×2 TIFF 的内容，每次间隔 0.5 ms，一共 1000 次；读的线程一直读到写完。2026-10-22，Apple M5，debug 构建：我跑了 8 轮（开跑前不久 loadavg 约 10，每轮 0.84–0.88 s），每轮读 1.1–3.0 万次，其中 1×1 的 TIFF 36–187 次；afb 复跑 8 轮（kelp-f6 转述，loadavg 2.7–4，每轮 0.83–0.91 s），每轮读 2.1–3.2 万次，1×1 的 TIFF 10–222 次。16 轮都过，没有崩，也没有读到半截数据：读到的要么是没有，要么是完整的某一版。1×1 的 TIFF 就是只放了 PNG 时系统按需给出的 TIFF。不加间隔、一直写的时候，几乎每次读都返回没有。【推断】一直写时返回没有，是因为读的中途内容变了，NSPasteboard 就返回 nil。读到 1×1 TIFF，是读的一方看 PNG 时刚好被清空、看 TIFF 时内容又放好了。这两点苹果文档都没写，是从现象推的；
+    - 回调里包 `autoreleasepool {}`：Rust 的后台线程上没有 pool，NSData、TIFF 这些 autorelease 对象会攒到线程退出才释放，转大图时峰值内存多出好几份图的大小；
+    - 这两个回调不得依赖 `app_ud` 指向的对象：Swift 的 app 对象是 `@MainActor`，在后台线程上用它违反隔离。写成 nonisolated 的顶层函数，只碰 `NSPasteboard.general` 和 `NSBitmapImageRep`；
+    - `free_string` 用 malloc/free 配对，不经过共享的表。四个读共用它，主线程的三个读返回的字符串也这样分配；
+    - Kelp 写剪贴板一律立即写入，不用延迟提供数据（`NSPasteboardItemDataProvider`、`addTypes:owner:`）。否则后台读剪贴板时系统要回主线程向 Kelp 要数据，主线程如果在等这次读就死锁了【推断，未实测】；
+    - 看类型和后台读之间剪贴板可能换了内容，读到的是新内容。Rust 照样粘贴，存好的文件按看类型时的 `changeCount` 记（`PasteStore::saved_for`）。`changeCount` 只增不减，旧的不会再出现，所以不会被错用。Swift 不用比对。
 
 | 类别 | 效果（tag） | 数据 | Swift 不处理时的兜底 |
 |---|---|---|---|

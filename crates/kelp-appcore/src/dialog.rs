@@ -44,15 +44,9 @@ pub enum Pending {
         pane: PaneId,
         text: String,
     },
-    /// `prefill`：sheet 打开时预填的标题。sheet 开着时程序可能改了标题，比对要用打开时的。
-    Rename {
-        tab: TabId,
-        prefill: String,
-    },
 }
 
-/// 粘贴的原文可能是密码，链接里可能带 token，改名的预填是程序设的标题（可能带路径、主机名）：
-/// Debug 只给字节数，链接另给 scheme。
+/// 粘贴的原文可能是密码，链接里可能带 token：Debug 只给字节数，链接另给 scheme。
 impl fmt::Debug for Pending {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -81,11 +75,6 @@ impl fmt::Debug for Pending {
                 .field("pane", pane)
                 .field("text", &format_args!("<{} bytes>", text.len()))
                 .finish(),
-            Pending::Rename { tab, prefill } => f
-                .debug_struct("Rename")
-                .field("tab", tab)
-                .field("prefill", &format_args!("<{} bytes>", prefill.len()))
-                .finish(),
         }
     }
 }
@@ -102,7 +91,6 @@ impl Pending {
             (Pending::Quit { .. }, Pending::Quit { .. }) => true,
             (Pending::OpenLink(a), Pending::OpenLink(b)) => a == b,
             (Pending::Paste { pane: a, .. }, Pending::Paste { pane: b, .. }) => a == b,
-            (Pending::Rename { tab: a, .. }, Pending::Rename { tab: b, .. }) => a == b,
             _ => false,
         }
     }
@@ -112,8 +100,7 @@ impl Pending {
         match self {
             Pending::CloseTab(tab)
             | Pending::ClosePane { tab, .. }
-            | Pending::Paste { tab, .. }
-            | Pending::Rename { tab, .. } => Some(*tab),
+            | Pending::Paste { tab, .. } => Some(*tab),
             _ => None,
         }
     }
@@ -127,49 +114,34 @@ impl Pending {
     }
 
     /// 前端没有原生 sheet 时（不是 macOS）怎么回答，和以前一样：关 tab、退出直接放行；
-    /// 打开链接、粘贴宁可不做；改名没有输入框，等于取消。
+    /// 打开链接、粘贴宁可不做。
     pub fn answer_without_ui(&self) -> Answer {
         match self {
             Pending::CloseTab(_)
             | Pending::ClosePane { .. }
             | Pending::CloseTabs { .. }
             | Pending::Quit { .. } => Answer::Confirm,
-            Pending::OpenLink(_) | Pending::Paste { .. } | Pending::Rename { .. } => Answer::Cancel,
+            Pending::OpenLink(_) | Pending::Paste { .. } => Answer::Cancel,
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
     Confirm,
     Cancel,
-    /// 带输入框的确认（改名）点了确认，内容是输入框里的文字。
-    Text(String),
 }
 
-/// 输入框里的文字和 [`Pending`] 一样只给字节数。
-impl fmt::Debug for Answer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Answer::Confirm => f.write_str("Confirm"),
-            Answer::Cancel => f.write_str("Cancel"),
-            Answer::Text(text) => write!(f, "Text(<{} bytes>)", text.len()),
-        }
-    }
-}
-
-/// 确认框的样子。取消由 Esc 触发；没有输入框时回车不确认。
+/// 确认框的样子。取消由 Esc 触发，回车不确认。
 #[derive(Clone, PartialEq, Eq)]
 pub struct DialogSpec {
     pub title: String,
     pub body: String,
     pub confirm_label: String,
     pub cancel_label: String,
-    /// 有输入框时的预填文字（全选）。
-    pub text: Option<String>,
 }
 
-/// 正文里可能有链接全文（打开链接的确认），输入框预填的是标题：和 [`Pending`] 一样只给字节数。
+/// 正文里可能有链接全文（打开链接的确认）：和 [`Pending`] 一样只给字节数。
 /// [`SheetSpec`]、[`Effect`] 的 Debug 经过这里，也不会带出原文。
 impl fmt::Debug for DialogSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -178,10 +150,6 @@ impl fmt::Debug for DialogSpec {
             .field("body", &format_args!("<{} bytes>", self.body.len()))
             .field("confirm_label", &self.confirm_label)
             .field("cancel_label", &self.cancel_label)
-            .field(
-                "text",
-                &self.text.as_ref().map(|t| format!("<{} bytes>", t.len())),
-            )
             .finish()
     }
 }
@@ -287,7 +255,17 @@ impl Sheets {
     }
 
     /// 请求一个提示。同一种还在排队时换成新的内容。
+    ///
+    /// Kelp 的 notice 标题约定用完整的句子，sentence-style，带句号（"Kelp couldn't paste the
+    /// image."）。这比 AGENTS.md 严：AGENTS.md 也允许短语标题用 title-style、不加标点，但 notice
+    /// 不用这种写法，下面的 debug_assert 会拦住。确认框（[`Sheets::confirm`]）不受
+    /// 这条约束。
     pub fn notice(&mut self, spec: NoticeSpec) -> Vec<Effect> {
+        debug_assert!(
+            spec.title.ends_with('.'),
+            "a notice title is a sentence: {:?}",
+            spec.title
+        );
         let queued = self.waiting.iter_mut().find_map(|(_, sheet)| match sheet {
             SheetSpec::Notice(n) if n.kind == spec.kind => Some(n),
             _ => None,
@@ -387,14 +365,13 @@ mod tests {
             body: String::new(),
             confirm_label: "OK".to_owned(),
             cancel_label: "Cancel".to_owned(),
-            text: None,
         }
     }
 
     fn notice(kind: NoticeKind, body: &str) -> NoticeSpec {
         NoticeSpec {
             kind,
-            title: "Note".to_owned(),
+            title: "Kelp noted something.".to_owned(),
             body: body.to_owned(),
         }
     }
@@ -742,48 +719,24 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_hides_links_and_titles() {
-        let (a, _) = two_tabs();
+    fn debug_output_hides_links() {
         let link = format!(
             "{:?}",
             Pending::OpenLink("https://x.example/?token=abc123".to_owned())
         );
         assert!(!link.contains("abc123"), "{link}");
         assert!(link.contains("https: <31 bytes>"), "{link}");
-        let rename = format!(
-            "{:?}",
-            Pending::Rename {
-                tab: a,
-                prefill: "me@secret-host:~/clients/acme".to_owned(),
-            }
-        );
-        assert!(!rename.contains("secret"), "{rename}");
-        let typed = format!("{:?}", Answer::Text("acme deal".to_owned()));
-        assert_eq!(typed, "Text(<9 bytes>)");
-        // 交给前端的效果里也一样：正文有链接全文，输入框预填标题。
+        // 交给前端的效果里也一样：正文有链接全文。
         let effect = Effect::Show {
             id: 1,
             sheet: SheetSpec::Dialog(DialogSpec {
-                text: Some("me@secret-host".to_owned()),
+                body: "https://x.example/?token=abc123".to_owned(),
                 ..spec("Open this link?")
             }),
         };
-        let mut with_body = effect.clone();
-        if let Effect::Show {
-            sheet: SheetSpec::Dialog(d),
-            ..
-        } = &mut with_body
-        {
-            d.body = "https://x.example/?token=abc123".to_owned();
-        }
-        for e in [effect, with_body] {
-            let shown = format!("{e:?}");
-            assert!(
-                !shown.contains("secret") && !shown.contains("abc123"),
-                "{shown}"
-            );
-            assert!(shown.contains("Open this link?"), "{shown}");
-        }
+        let shown = format!("{effect:?}");
+        assert!(!shown.contains("abc123"), "{shown}");
+        assert!(shown.contains("Open this link?"), "{shown}");
     }
 
     /// 收起旧确认以后，Rust 自己回报一次（前端在 Dismiss 之后当场投递）；完成回调要是也来了，

@@ -118,22 +118,24 @@ fn alpha_mode_for(
     }
 }
 
-/// 默认背景实际画出来的 alpha：surface 是 Opaque 时是 1，离屏（`None`）和非 Opaque 时是配置的值，
-/// 量化到 1/255。清屏色和底色矩形（8 位顶点颜色）都用它，两处的 alpha 才完全一样
+/// 默认背景实际画出来的 alpha：surface 是 Opaque 时是 1，离屏（`None`）和非 Opaque 时是配置的值
+/// （已经由 [`sanitize_opacity`] 量化过）
 fn effective_alpha(mode: Option<wgpu::CompositeAlphaMode>, opacity: f32) -> f32 {
     if mode == Some(wgpu::CompositeAlphaMode::Opaque) {
         1.0
     } else {
-        (opacity * 255.0).round() / 255.0
+        opacity
     }
 }
 
-/// 夹到 0–1，不是数时当 1。配置解析已经检查过，这里只防直接调 API 的调用方。
+/// 夹到 0–1 并量化到 1/255，不是数时当 1。渲染器只存量化后的值，surface 用不用 Opaque、清屏色、
+/// 底色矩形（8 位顶点颜色）都按它判断，不会出现 0.999 时 surface 透明、背景却按 1 画的不一致。
+/// 配置解析已经检查过范围，这里只防直接调 API 的调用方。
 fn sanitize_opacity(opacity: f32) -> f32 {
     if opacity.is_nan() {
         1.0
     } else {
-        opacity.clamp(0.0, 1.0)
+        (opacity.clamp(0.0, 1.0) * 255.0).round() / 255.0
     }
 }
 
@@ -217,6 +219,10 @@ pub struct Renderer {
     backoff: Backoff,
     /// 改尺寸后在这个时刻之前同步 present（gpu/layer.rs），之后切回异步
     resize_sync_until: Option<Instant>,
+    /// 宿主要求同步 present（[`Renderer::set_present_with_transaction`]）
+    transaction_present: bool,
+    /// layer 上现在的 `presentsWithTransaction`（`begin_frame` 和 `resize` 设），变了才再设
+    present_sync: bool,
     /// app 用 `set_occluded` 告知的遮挡状态
     hidden: bool,
     last_clear: Rgb,
@@ -560,6 +566,8 @@ impl Renderer {
             occluded: false,
             backoff: Backoff::default(),
             resize_sync_until: None,
+            transaction_present: false,
+            present_sync: false,
             hidden: false,
             last_clear: theme_bg,
             images,
@@ -682,6 +690,13 @@ impl Renderer {
         self.sync_alpha_mode();
     }
 
+    /// 宿主在 Metal 层下面摆了跟着画面动的 view（玻璃侧栏滑动、拖宽时，kelp-render.md §7.7）：打开时
+    /// present 走 Core Animation 事务，和同一轮里改的 view frame 一起上屏。和改尺寸时的同步 present
+    /// 共用 `presentsWithTransaction`，两边都不要了才切回异步。下一帧生效
+    pub fn set_present_with_transaction(&mut self, on: bool) {
+        self.transaction_present = on;
+    }
+
     /// 见 `RenderConfig::see_through`。下一帧生效，app 要请求重画。surface 的 alpha mode 变了时
     /// 重新 configure。
     pub fn set_see_through(&mut self, on: bool) {
@@ -735,6 +750,20 @@ impl Renderer {
             Target::Offscreen { .. } => None,
         };
         effective_alpha(mode, self.cfg.background_opacity)
+    }
+
+    /// `see_through` 打开了，surface 也真的不是 Opaque（平台不支持透明时退回 Opaque，挖洞只会挖出
+    /// 黑色）。宿主按它决定挖不挖洞、垫不垫玻璃。离屏渲染器只看配置
+    pub fn see_through(&self) -> bool {
+        self.cfg.see_through && self.shows_alpha()
+    }
+
+    /// 帧缓冲里的 alpha 会被合成器用上：窗口 surface 不是 Opaque。离屏渲染器按配置算
+    fn shows_alpha(&self) -> bool {
+        match &self.target {
+            Target::Surface { config, .. } => config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
+            Target::Offscreen { .. } => self.cfg.background_opacity < 1.0 || self.cfg.see_through,
+        }
     }
 
     /// 窗口 surface 当前的 alpha mode，离屏渲染器是 None（测试用）
@@ -848,6 +877,8 @@ impl Renderer {
                         crate::gpu::layer::with_layer(surface, |l| {
                             crate::gpu::layer::set_resizing(l, true)
                         });
+                        // 同步期里一帧都没画时（窗口被遮挡），过期后 begin_frame 也要把它关掉
+                        self.present_sync = true;
                         self.resize_sync_until =
                             Some(Instant::now() + crate::gpu::layer::RESIZE_SYNC);
                     }
@@ -956,18 +987,20 @@ impl Renderer {
                 lost: true,
             };
         }
-        // 改尺寸停下来一会儿以后切回异步 present
+        // 改尺寸停下来一会儿、宿主也不要同步时切回异步 present
         if let Some(t) = self.resize_sync_until
             && now >= t
         {
             self.resize_sync_until = None;
-            #[cfg(target_os = "macos")]
-            if let Target::Surface { surface, .. } = &self.target {
-                crate::gpu::layer::with_layer(surface, |l| {
-                    crate::gpu::layer::set_resizing(l, false)
-                });
-            }
         }
+        let sync = self.resize_sync_until.is_some() || self.transaction_present;
+        #[cfg(target_os = "macos")]
+        if sync != self.present_sync
+            && let Target::Surface { surface, .. } = &self.target
+        {
+            crate::gpu::layer::with_layer(surface, |l| crate::gpu::layer::set_resizing(l, sync));
+        }
+        self.present_sync = sync;
         self.glyphs.begin_frame();
         self.images.begin_frame(&self.ctx.device, &self.ctx.queue);
         self.frame_no += 1;
@@ -1176,10 +1209,9 @@ impl Frame<'_> {
 
     /// 把 `rect`（逻辑 pt）这块挖成全透明（0, 0, 0, 0），不混合，露出 Metal 层下面的 view（玻璃侧栏）。
     /// 按调用顺序和 pane、UI 排在一起，之后画的 UI 照常叠在上面。只在 `see_through` 或不透明度小于 1
-    /// 时有用；surface 是 Opaque 时什么也不做
+    /// 时有用；surface 是 Opaque 时（包括平台不支持透明、退回 Opaque）什么也不做
     pub fn clear_rect(&mut self, rect: crate::ui::Rect) {
-        let cfg = &self.r.cfg;
-        if self.lost || (cfg.background_opacity >= 1.0 && !cfg.see_through) {
+        if self.lost || !self.r.shows_alpha() {
             return;
         }
         let s = self.r.scale as f32;
@@ -1600,11 +1632,17 @@ mod tests {
         );
         // 退回 Opaque 时按 1 画，窗口也保持 opaque
         assert_eq!(effective_alpha(Some(M::Opaque), 0.5), 1.0);
-        // 量化到 1/255，和底色矩形的 8 位 alpha 一致
-        assert_eq!(effective_alpha(Some(M::PostMultiplied), 0.5), 128.0 / 255.0);
-        assert_eq!(effective_alpha(None, 0.3), 77.0 / 255.0);
-        assert_eq!(effective_alpha(None, 1.0), 1.0);
-        assert_eq!(effective_alpha(None, 0.0), 0.0);
+        assert_eq!(effective_alpha(Some(M::PostMultiplied), 0.5), 0.5);
+        assert_eq!(effective_alpha(None, 0.3), 0.3);
+        // 量化到 1/255，和底色矩形的 8 位 alpha 一致；比 254.5/255 大的都算 1，surface 也就是 Opaque
+        assert_eq!(sanitize_opacity(0.5), 128.0 / 255.0);
+        assert_eq!(sanitize_opacity(0.3), 77.0 / 255.0);
+        assert_eq!(sanitize_opacity(0.999), 1.0);
+        assert_eq!(
+            alpha_mode_for(sanitize_opacity(0.999), false, &metal),
+            M::Opaque
+        );
+        assert_eq!(sanitize_opacity(0.998), 254.0 / 255.0);
         assert_eq!(sanitize_opacity(f32::NAN), 1.0);
         assert_eq!(sanitize_opacity(-1.0), 0.0);
         assert_eq!(sanitize_opacity(2.0), 1.0);

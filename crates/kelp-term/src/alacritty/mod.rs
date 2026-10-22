@@ -82,6 +82,12 @@ pub struct AlacrittyTerminal {
     title: String,
     links: RefCell<LinkTable>,
     damaged: Vec<usize>,
+    /// `term.selection` 是 `SelectOp::Arm` 记下的、还没生效的起点：不画、不复制。起点放在
+    /// alacritty 的选区里，滚动、resize 时由它跟着内容挪（挪不了时它自己清掉）。
+    ///
+    /// alacritty 的 `clear_line`（EL）会丢掉和光标行相交的选区，Arm 的起点也跟着丢：在提示符
+    /// 那一行按下、shell 接着重画这一行时，再拖就选不上了。只影响这个对照后端。
+    armed: bool,
 }
 
 const _: () = {
@@ -125,6 +131,7 @@ impl AlacrittyTerminal {
             title: String::new(),
             links: RefCell::default(),
             damaged: Vec::new(),
+            armed: false,
         }
     }
 
@@ -269,6 +276,9 @@ impl AlacrittyTerminal {
     }
 
     fn selection(&self) -> Option<SelectionSpan> {
+        if self.armed {
+            return None;
+        }
         let range = self.term.selection.as_ref()?.to_range(&self.term)?;
         let offset = self.term.grid().display_offset() as i32;
         let rows = self.term.screen_lines() as i32;
@@ -472,7 +482,7 @@ impl TerminalCore for AlacrittyTerminal {
 
     fn select(&mut self, op: SelectOp) {
         match op {
-            SelectOp::Start { point, kind } => {
+            SelectOp::Start { point, kind } | SelectOp::Arm { point, kind } => {
                 let ty = match kind {
                     SelectionKind::Char => SelectionType::Simple,
                     SelectionKind::Word => SelectionType::Semantic,
@@ -480,28 +490,38 @@ impl TerminalCore for AlacrittyTerminal {
                     SelectionKind::Block => SelectionType::Block,
                 };
                 self.term.selection = Some(Selection::new(ty, self.point(point), Side::Left));
+                self.armed = matches!(op, SelectOp::Arm { .. });
             }
             SelectOp::Update { point } => {
                 let p = self.point(point);
                 if let Some(sel) = self.term.selection.as_mut() {
                     sel.update(p, Side::Right);
+                    self.armed = false;
                 }
             }
-            SelectOp::Clear => self.term.selection = None,
+            SelectOp::Clear => {
+                self.term.selection = None;
+                self.armed = false;
+            }
         }
     }
 
     fn selection_text(&self) -> Option<String> {
+        if self.armed {
+            return None;
+        }
         self.term.selection_to_string()
     }
 
     /// 和 `selection_to_string` 用同一个判断（选区存在、能换算成非空范围），但不拼字符串。
     fn has_selection(&self) -> bool {
-        self.term
-            .selection
-            .as_ref()
-            .and_then(|s| s.to_range(&self.term))
-            .is_some()
+        !self.armed
+            && self
+                .term
+                .selection
+                .as_ref()
+                .and_then(|s| s.to_range(&self.term))
+                .is_some()
     }
 
     fn hit_test(&self, point: ViewPoint) -> HitInfo {
@@ -561,6 +581,7 @@ impl TerminalCore for AlacrittyTerminal {
             return ClearOutcome::Ignored;
         }
         self.term.selection = None;
+        self.armed = false;
         self.term.clear_screen(ClearMode::Saved);
         ClearOutcome::Cleared
     }

@@ -1,5 +1,5 @@
-//! winit 前端的鼠标输入：滚动量换成 [`ScrollDelta`]，读系统的双击间隔（推给 Session，网格上的
-//! 连击由它数，见 `docs/design/macos-shell.md` §2.3）。
+//! winit 前端的鼠标输入：滚动量换成 [`ScrollDelta`]，读系统的双击间隔（推给 Session：前端读不到
+//! 连击次数时由它数，见 `docs/design/macos-shell.md` §2.3）。
 
 use std::time::Duration;
 

@@ -490,6 +490,244 @@ impl Ghostty {
             .collect()
     }
 
+    /// 按 kelp 的 [`kelp_core::ViewportScroll`] 滚动视口：kelp 的 `Lines` 正数往上，libghostty 的 delta
+    /// 负数往上。
+    pub fn scroll_viewport(&mut self, scroll: kelp_core::ViewportScroll) {
+        use kelp_core::ViewportScroll as S;
+        // SAFETY: ROWS 的输出类型是 u16。
+        let rows = unsafe { self.get::<u16>(GHOSTTY_TERMINAL_DATA_ROWS) } as isize;
+        let (tag, value) = match scroll {
+            S::Lines(n) => (
+                GHOSTTY_SCROLL_VIEWPORT_DELTA,
+                GhosttyTerminalScrollViewportValue { delta: -n as isize },
+            ),
+            S::Pages(n) => (
+                GHOSTTY_SCROLL_VIEWPORT_DELTA,
+                GhosttyTerminalScrollViewportValue {
+                    delta: -n as isize * rows,
+                },
+            ),
+            S::Top => (
+                GHOSTTY_SCROLL_VIEWPORT_TOP,
+                GhosttyTerminalScrollViewportValue { delta: 0 },
+            ),
+            S::Bottom => (
+                GHOSTTY_SCROLL_VIEWPORT_BOTTOM,
+                GhosttyTerminalScrollViewportValue { delta: 0 },
+            ),
+            S::PrevPrompt => (
+                GHOSTTY_SCROLL_VIEWPORT_DELTA_PROMPT,
+                GhosttyTerminalScrollViewportValue { delta_prompt: -1 },
+            ),
+            S::NextPrompt => (
+                GHOSTTY_SCROLL_VIEWPORT_DELTA_PROMPT,
+                GhosttyTerminalScrollViewportValue { delta_prompt: 1 },
+            ),
+        };
+        // SAFETY: 句柄有效，联合体按 tag 填了对应的字段。
+        unsafe {
+            ghostty_terminal_scroll_viewport(self.t, GhosttyTerminalScrollViewport { tag, value })
+        }
+    }
+
+    /// 视口顶行在整个屏幕里的行号（滚动条的 offset）。
+    pub fn viewport_top(&self) -> usize {
+        let mut bar = GhosttyTerminalScrollbar {
+            total: 0,
+            offset: 0,
+            len: 0,
+        };
+        // SAFETY: SCROLLBAR 的输出类型是 GhosttyTerminalScrollbar。
+        unsafe {
+            check(
+                ghostty_terminal_get(
+                    self.t,
+                    GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                    &mut bar as *mut GhosttyTerminalScrollbar as *mut c_void,
+                ),
+                "ghostty_terminal_get",
+            )
+        };
+        bar.offset as usize
+    }
+
+    /// 视口里的每一行，格式同 `dump` 的 `lines`（`dump` 读的是活动区）。
+    pub fn viewport_lines(&self) -> Vec<Line> {
+        // SAFETY: COLS、ROWS 的输出类型是 u16。
+        let (cols, rows) = unsafe {
+            (
+                self.get::<u16>(GHOSTTY_TERMINAL_DATA_COLS),
+                self.get::<u16>(GHOSTTY_TERMINAL_DATA_ROWS),
+            )
+        };
+        (0..rows as u32)
+            .map(|y| {
+                let mut wrapped = false;
+                let cells = (0..cols)
+                    .map(|x| {
+                        let (cell, wrap) = self.cell_at(GHOSTTY_POINT_TAG_VIEWPORT, x, y);
+                        wrapped = wrap;
+                        cell
+                    })
+                    .collect();
+                Line { cells, wrapped }
+            })
+            .collect()
+    }
+
+    /// 在整个屏幕的 (`row`, `col`) 放一个跟踪点，和 libghostty 的选区端点是同一套机制。
+    pub fn track(&mut self, row: usize, col: u16) -> Pin {
+        let point = GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_SCREEN,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate {
+                    x: col,
+                    y: row as u32,
+                },
+            },
+        };
+        let mut r: GhosttyTrackedGridRef = ptr::null_mut();
+        // SAFETY: 句柄有效，输出指针可写。
+        unsafe {
+            check(
+                ghostty_terminal_grid_ref_track(self.t, point, &mut r),
+                "ghostty_terminal_grid_ref_track",
+            )
+        };
+        Pin(r)
+    }
+
+    /// 把活动屏的选区设成整个屏幕里 `a` 到 `b`（行, 列），`rectangle` 是矩形选区。
+    pub fn select(&mut self, a: (usize, u16), b: (usize, u16), rectangle: bool) {
+        let gref = |(row, col): (usize, u16)| {
+            let point = GhosttyPoint {
+                tag: GHOSTTY_POINT_TAG_SCREEN,
+                value: GhosttyPointValue {
+                    coordinate: GhosttyPointCoordinate {
+                        x: col,
+                        y: row as u32,
+                    },
+                },
+            };
+            let mut r = GhosttyGridRef {
+                size: size_of::<GhosttyGridRef>(),
+                node: ptr::null_mut(),
+                x: 0,
+                y: 0,
+            };
+            // SAFETY: 句柄有效，输出指针可写。
+            unsafe {
+                check(
+                    ghostty_terminal_grid_ref(self.t, point, &mut r),
+                    "ghostty_terminal_grid_ref",
+                )
+            };
+            r
+        };
+        let sel = GhosttySelection {
+            size: size_of::<GhosttySelection>(),
+            start: gref(a),
+            end: gref(b),
+            rectangle,
+        };
+        // SAFETY: SELECTION 的输入类型是 GhosttySelection*；grid ref 是刚取的，期间没有修改终端。
+        unsafe {
+            check(
+                ghostty_terminal_set(
+                    self.t,
+                    GHOSTTY_TERMINAL_OPT_SELECTION,
+                    &sel as *const GhosttySelection as *const c_void,
+                ),
+                "ghostty_terminal_set",
+            )
+        };
+    }
+
+    /// 活动区 (`x`, `y`) 那一格的超链接，没有时返回 None。
+    pub fn hyperlink(&self, x: u16, y: u16) -> Option<String> {
+        let point = GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_ACTIVE,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate { x, y: y.into() },
+            },
+        };
+        let mut gref = GhosttyGridRef {
+            size: size_of::<GhosttyGridRef>(),
+            node: ptr::null_mut(),
+            x: 0,
+            y: 0,
+        };
+        let mut buf = vec![0u8; 4096];
+        let mut len = 0;
+        // SAFETY: grid ref 拿到后立刻读完，期间不修改终端；缓冲区和长度来自同一个 Vec。
+        unsafe {
+            check(
+                ghostty_terminal_grid_ref(self.t, point, &mut gref),
+                "ghostty_terminal_grid_ref",
+            );
+            check(
+                ghostty_grid_ref_hyperlink_uri(&gref, buf.as_mut_ptr(), buf.len(), &mut len),
+                "ghostty_grid_ref_hyperlink_uri",
+            );
+        }
+        buf.truncate(len);
+        (len > 0).then(|| String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    /// 清掉活动屏的选区。
+    pub fn clear_selection(&mut self) {
+        // SAFETY: SELECTION 传 NULL 表示清掉。
+        unsafe {
+            check(
+                ghostty_terminal_set(self.t, GHOSTTY_TERMINAL_OPT_SELECTION, ptr::null()),
+                "ghostty_terminal_set",
+            )
+        };
+    }
+
+    /// 活动屏选区的两端 (start, end)，行号是整个屏幕里的行号；没有选区时返回 None。
+    pub fn selection_ends(&self) -> Option<((usize, u16), (usize, u16))> {
+        let empty = GhosttyGridRef {
+            size: size_of::<GhosttyGridRef>(),
+            node: ptr::null_mut(),
+            x: 0,
+            y: 0,
+        };
+        let mut sel = GhosttySelection {
+            size: size_of::<GhosttySelection>(),
+            start: empty,
+            end: empty,
+            rectangle: false,
+        };
+        // SAFETY: SELECTION 的输出类型是 GhosttySelection；拿到的 grid ref 在下一次修改终端之前有效，
+        // 这里立刻换算成坐标。
+        unsafe {
+            let rc = ghostty_terminal_get(
+                self.t,
+                GHOSTTY_TERMINAL_DATA_SELECTION,
+                &mut sel as *mut GhosttySelection as *mut c_void,
+            );
+            if rc == GHOSTTY_NO_VALUE {
+                return None;
+            }
+            check(rc, "ghostty_terminal_get");
+            let point = |r: &GhosttyGridRef| {
+                let mut c = GhosttyPointCoordinate { x: 0, y: 0 };
+                check(
+                    ghostty_terminal_point_from_grid_ref(
+                        self.t,
+                        r,
+                        GHOSTTY_POINT_TAG_SCREEN,
+                        &mut c,
+                    ),
+                    "ghostty_terminal_point_from_grid_ref",
+                );
+                (c.y as usize, c.x)
+            };
+            Some((point(&sel.start), point(&sel.end)))
+        }
+    }
+
     fn cell(&self, x: u16, y: u16) -> (Cell, bool) {
         self.cell_at(GHOSTTY_POINT_TAG_ACTIVE, x, y.into())
     }
@@ -627,6 +865,27 @@ fn style_color(c: &GhosttyStyleColor) -> Color {
             }
             _ => Color::Default,
         }
+    }
+}
+
+/// [`Ghostty::track`] 放的跟踪点。
+pub struct Pin(GhosttyTrackedGridRef);
+
+impl Pin {
+    /// 现在在整个屏幕里的 (行, 列)，没有值时返回 None。
+    pub fn point(&self) -> Option<(usize, u16)> {
+        let mut c = GhosttyPointCoordinate { x: 0, y: 0 };
+        // SAFETY: 句柄由 ghostty_terminal_grid_ref_track 创建，还没释放；输出指针可写。
+        let rc =
+            unsafe { ghostty_tracked_grid_ref_point(self.0, GHOSTTY_POINT_TAG_SCREEN, &mut c) };
+        (rc == GHOSTTY_SUCCESS).then_some((c.y as usize, c.x))
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        // SAFETY: 只释放一次；头文件允许在终端释放之后再释放。
+        unsafe { ghostty_tracked_grid_ref_free(self.0) }
     }
 }
 

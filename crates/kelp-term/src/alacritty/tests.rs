@@ -467,6 +467,78 @@ fn has_selection_agrees_with_selection_text() {
     assert!(!agree(&t));
 }
 
+/// `SelectOp::Arm` 记下的起点：第一个 Update 之前不画、不复制。按下以后来了输出、滚了视口，
+/// 起点还在按下的那个字上；第一个 Update 让它生效。Start 和 Clear 丢掉没生效的起点。
+#[test]
+fn an_armed_anchor_follows_content_until_the_first_update() {
+    let arm = |t: &mut AlacrittyTerminal, row, col| {
+        t.select(SelectOp::Arm {
+            point: ViewPoint { row, col },
+            kind: SelectionKind::Char,
+        })
+    };
+    let update = |t: &mut AlacrittyTerminal, row, col| {
+        t.select(SelectOp::Update {
+            point: ViewPoint { row, col },
+        })
+    };
+    let shown = |t: &mut AlacrittyTerminal| {
+        let mut s = RenderSnapshot::default();
+        t.snapshot(&mut s);
+        s.selection.is_some()
+    };
+
+    // 在 "l1" 上按下，来了两行输出，拖到现在显示 "l4" 的第 2 行。
+    let mut t = term(20, 5);
+    feed(&mut t, "l0\r\nl1\r\nl2\r\nl3\r\nl4");
+    arm(&mut t, 1, 0);
+    assert_eq!(t.selection_text(), None);
+    assert!(!t.has_selection());
+    assert!(!shown(&mut t));
+    feed(&mut t, "\r\nl5\r\nl6");
+    update(&mut t, 2, 1);
+    assert_eq!(t.selection_text().as_deref(), Some("l1\nl2\nl3\nl4"));
+    assert!(t.has_selection());
+    assert!(shown(&mut t));
+
+    // 在 "l3" 上按下，视口往回滚两行，拖到现在显示 "l4" 的第 4 行。
+    let mut t = term(20, 5);
+    feed(&mut t, "l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6");
+    arm(&mut t, 1, 0);
+    t.scroll_viewport(ViewportScroll::Lines(2));
+    update(&mut t, 4, 1);
+    assert_eq!(t.selection_text().as_deref(), Some("l3\nl4"));
+
+    // 哪种选区都一样：起点还没生效时不画、不复制（alacritty 的单个格子的 Char 选区本来就是空的，
+    // 整行的不是）。
+    for kind in [
+        SelectionKind::Line,
+        SelectionKind::Block,
+        SelectionKind::Word,
+    ] {
+        t.select(SelectOp::Arm {
+            point: ViewPoint { row: 1, col: 0 },
+            kind,
+        });
+        assert_eq!(t.selection_text(), None, "{kind:?}");
+        assert!(!t.has_selection(), "{kind:?}");
+        assert!(!shown(&mut t), "{kind:?}");
+    }
+
+    // Clear 丢掉起点，之后的 Update 什么也不做；Start 换掉起点。
+    arm(&mut t, 0, 0);
+    t.select(SelectOp::Clear);
+    update(&mut t, 1, 1);
+    assert_eq!(t.selection_text(), None);
+    arm(&mut t, 0, 0);
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 1, col: 0 },
+        kind: SelectionKind::Char,
+    });
+    update(&mut t, 1, 1);
+    assert_eq!(t.selection_text().as_deref(), Some("l1"));
+}
+
 #[test]
 fn clear_to_start_drops_scrollback_and_selection() {
     let mut t = term(20, 3);

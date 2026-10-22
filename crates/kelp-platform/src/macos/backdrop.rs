@@ -8,6 +8,10 @@
 //! WinitView。第 1 阶段的 Swift 外壳上线后，这一层改由 Swift 的容器 view 建。
 //!
 //! 容器第一次要用时才建；模糊和玻璃都不要时只是藏起来。
+//!
+//! 容器、模糊和玻璃的 `mouseDownCanMoveWindow` 都返回 NO。【推断】透明标题栏加铺满内容时，不透明
+//! 为否的 view 默认是 YES，系统可能把它们占的地方当成拖窗口的区域，按住 tab 拖动又会变成拖窗口
+//! （见 `keep_window_still_on_drag`）。
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -26,7 +30,7 @@ use objc2_foundation::{NSObject, NSPoint, NSRect};
 use crate::Rect;
 
 define_class!(
-    // SAFETY: NSView 子类只覆盖了下面两个方法，没有 ivars，不实现 Drop。
+    // SAFETY: NSView 子类只覆盖了下面三个方法，没有 ivars，不实现 Drop。
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "KelpBackdropView"]
@@ -44,6 +48,42 @@ define_class!(
         fn is_flipped(&self) -> bool {
             true
         }
+
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
+        }
+    }
+);
+
+define_class!(
+    // SAFETY: 只覆盖 `mouseDownCanMoveWindow`，没有 ivars，不实现 Drop。
+    #[unsafe(super(NSVisualEffectView, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "KelpBackdropBlur"]
+    struct BackdropBlur;
+
+    impl BackdropBlur {
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
+        }
+    }
+);
+
+define_class!(
+    // SAFETY: 只覆盖 `mouseDownCanMoveWindow`，没有 ivars，不实现 Drop。类第一次用到时才注册，
+    // 只在 [`glass_available`] 时用，所以老系统上没有父类也不会注册失败。
+    #[unsafe(super(NSGlassEffectView, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "KelpBackdropGlass"]
+    struct BackdropGlass;
+
+    impl BackdropGlass {
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
+        }
     }
 );
 
@@ -56,8 +96,8 @@ pub fn glass_available() -> bool {
 /// 一个窗口的背景容器。drop 时从 view 里移走。
 pub struct Backdrop {
     container: Retained<BackdropView>,
-    blur: Option<Retained<NSVisualEffectView>>,
-    glass: Option<Retained<NSGlassEffectView>>,
+    blur: Option<Retained<BackdropBlur>>,
+    glass: Option<Retained<BackdropGlass>>,
 }
 
 impl Backdrop {
@@ -93,10 +133,9 @@ impl Backdrop {
     pub fn set(&mut self, blur: bool, glass: Option<Rect>) -> bool {
         let mtm = MainThreadMarker::from(&*self.container);
         if blur && self.blur.is_none() {
-            let v = NSVisualEffectView::initWithFrame(
-                NSVisualEffectView::alloc(mtm),
-                self.container.bounds(),
-            );
+            let this = BackdropBlur::alloc(mtm).set_ivars(());
+            let v: Retained<BackdropBlur> =
+                unsafe { msg_send![super(this), initWithFrame: self.container.bounds()] };
             v.setAutoresizingMask(
                 NSAutoresizingMaskOptions::ViewWidthSizable
                     | NSAutoresizingMaskOptions::ViewHeightSizable,
@@ -114,7 +153,8 @@ impl Backdrop {
             v.setHidden(!blur);
         }
         if glass.is_some() && self.glass.is_none() && glass_available() {
-            let g = NSGlassEffectView::new(mtm);
+            let this = BackdropGlass::alloc(mtm).set_ivars(());
+            let g: Retained<BackdropGlass> = unsafe { msg_send![super(this), init] };
             g.setStyle(NSGlassEffectViewStyle::Regular);
             self.container.addSubview(&g);
             self.glass = Some(g);

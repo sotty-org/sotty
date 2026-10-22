@@ -234,7 +234,16 @@
 - **拖宽度**（`chrome::SidebarDrag`）：
   - 分隔条能按住的区域是那条 1 pt 的线加上侧栏那一边的 8 pt（`GRIP_WIDTH` = 9），和侧栏一样高，不伸进网格：右侧布局时网格靠侧栏的那一边是滚动条的热区（复查发现两者重叠，kelp-f6 2026-10-21 定改成只往侧栏那边伸）。它和靠它那个头部按钮的边上 3 pt 重叠，那里点到的是按钮。它归外壳：按下拖宽度，不开始选区（`Chrome::in_grip`、`in_chrome`）。
   - 按下时记住指针离线多远，拖动时边缘跟着指针走，不跳。宽度夹在 160 和"这个窗口里侧栏最宽能画多宽"（`chrome::sidebar_limit`）之间，窗口窄时不存比画得出来更宽的值。
-  - 拖到 120 pt（`COLLAPSE_BELOW`）以下就折叠，拖回来又展开，和 NSSplitView 一样；折叠后宽度保留按下时的值，展开时回到它（原型里回到的是 160，这里改成更有用的"拖之前的宽度"）。
+  - 拖到 120 pt（`COLLAPSE_BELOW`）以下是"待收起"，松手才折叠（2026-10-21 用户要的，原话"到一定窄的阈值的时候，可以给个收起的提示，这样用户就知道松手就会收起了，而不是现在直接过去就收起"；交互是 kelp-f6 定的）。以前是过界当场折叠、拖回来又展开，像 NSSplitView。折叠后宽度保留按下时的值，展开时回到它（原型里回到的是 160，这里改成更有用的"拖之前的宽度"）。
+  - 待收起时（`SidebarDrag::overshoot`、`Session::sidebar_collapsing`）：
+    - 真实的宽度停在 160 pt（`MIN_SIDEBAR`），网格不再 resize，PTY 一次都不多收；
+    - 画面上侧栏的边缘继续跟手，但只走指针过界那段距离的 0.3（`COLLAPSE_DAMPING`），用动画那套只平移的布局（`chrome::sliding`，§4.3）。所以左侧布局时网格的上边、开关和 "+" 也按同一个比例走一点，松手后的收起动画从这里接着走，不跳；
+    - 整条侧栏的内容（tab、开关、"+"、分隔线）变淡：颜色的不透明度乘 0.4，底色不变（`tabbar::faded`）。tab 列表正中画一个放大两倍的侧栏开关图标，用不变淡的 text 色（`tabbar::collapse_hint`）。不加文字，用户觉得不够明显再说。
+    - 不盖一层底色来压暗：玻璃侧栏（`[window] sidebar_glass`，kelp-b1 在做）的底色是透明的，盖一层就成了一块色块。实底时两种看起来一样，都是内容和底色按 0.4 混合（2026-10-22 和 kelp-b1 对过）。
+  - 待收起时松手：从松手时画的位置用 200 ms ease-out 收起（`SidebarAnim::starting_at`），开了减弱动态效果就直接到位。没松手拖回界线以内：提示消失，照常拖。
+  - 待收起时按 ⌃⌘S：等于松手，收起，宽度回到按下时的值（afb 复查发现以前存成了最小宽度）。
+  - 拖到一半配置热重载把 tab 换到上方：和失焦一样按取消处理（`Session::sidebar_went_away`）。
+  - 拖到一半失焦（手势被取消）：按没收起处理，停在最小宽度。状态文件里的宽度一直是真实的宽度，待收起时画出来的位置不写进去。
   - 拖动时网格列数跟着变。发给程序的 resize 合并发送：每次移动只重排、记下新网格（`GridState`），画下一帧之前统一 resize 一次（`apply_pending_grid`），和拖窗口大小一样。【限制】reflow（`docs/design/kelp-vt-reflow.md`）还没做，改列数时超出的部分直接截断。
 - **⌃⌘S 和 View 菜单**：命令 `toggle_sidebar`，在 View 菜单里紧跟全屏那一项。菜单标题随状态变：展开时是 "Hide Sidebar"，收起时是 "Show Sidebar"（像 Finder；全屏那一项同样是 "Enter Full Screen" / "Exit Full Screen"，§10.2）。和开关按钮一样只翻转折叠、宽度不动。tab 在上方时菜单项变灰（`When::TabsOnSide`），⌃⌘S 照样被吃掉，不交给终端（kelp-f6 2026-10-21 定：和其他命令一致，变灰的菜单项本来也会吃掉 key equivalent，§10.3）。
 - **接线**（第 2 批，`session.rs`）：
@@ -242,7 +251,7 @@
   - 光标：指针在分隔条上、或者正在拖时是左右箭头（`CursorShape::ColResize`，kelp-f6 让一起加上 `RowResize` 给以后分屏的横线用），离开后回到链接的手形或默认箭头。
   - 拖动中只管拖：不更新悬停，不查链接，指针离开分隔条也继续拖。松开、或者拖到一半失焦，就停在当时的宽度。
   - 状态文件的路径在 `Session::new` 里定（单元测试里是 None，要用的测试自己给临时目录，不碰真实的 HOME），窗口建好时（`attach_window`）读一次。
-  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。前端报了连击次数而且是单击时照常交给标题栏（点完开关马上拖窗口）。【限制】winit 前端不报连击次数，所以 winit 版在这个间隔里仍会吞掉单击；到 4a 标题栏和 tab 栏换成原生视图，Swift 直接拿到 clickCount，这个问题随之解决（kelp-f6 2026-10-21 定，记进 backlog）。
+  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。前端报了连击次数而且是单击时照常交给标题栏（点完开关马上拖窗口）。原先 winit 前端不报连击次数，这个间隔里拖动区上的单击也被吞掉（不只是开关原来的位置）。【已做】macOS 上 winit 前端在 `MouseInput` 时读 `NSApp.currentEvent` 的 `clickCount`（`kelp_platform::current_click_count`），和 Swift 外壳一样交给 Session；当前事件不是这个窗口的鼠标按下时读不到，回退 None，Session 按格子自己数。别的平台仍是 None。【实测】（`kelp-platform/tests/macos_click_count.rs`，进程内合成 NSEvent，不显示窗口）winit 0.30.13 在 `mouseDown:` 里同步分发 `MouseInput`，这时 `currentEvent` 就是从 NSApp 队列取出的这次按下；不从队列取、直接交给视图时读到 None。不显示的窗口经 `NSApp sendEvent:` 或窗口的 `sendEvent:` 都收不到合成的鼠标事件，所以测试跳过路由、把取出的事件直接交给视图的 `mouseDown:`，路由这一步【未验证】。【事实，读 winit 源码】winit 正在处理别的事件时（重入）会把这次推迟到之后分发，这时当前事件已经换了；Kelp 的事件处理里不开嵌套事件循环，【推断】碰不到。这同时修了另外两处：在没有焦点的 pane 上双击选词（第一下只切焦点，原先 winit 版的第二下被当成单击），以及两下之间跨过格子边界的双击。手动验证见 §7 第 25 项。
 - **状态文件**（kelp-f6 2026-10-21 定的方案，`state_file.rs`）：
   - 路径是 `$XDG_STATE_HOME/kelp/state.toml`，没设时是 `~/.local/state/kelp/state.toml`；`XDG_STATE_HOME` 不是绝对路径时按规范忽略。macOS 也一样，和配置走 XDG 一致。
   - 内容是第一行说明，加上 `[sidebar]` 下的 `width`（整数 pt）和 `collapsed`。
@@ -250,12 +259,46 @@
   - 拖动松手、切换折叠时各写一次，值没变就不写。目录不存在就建（0700），先写同目录的临时文件（`.state.toml.<pid>.tmp`，0600）再 rename，不 fsync（断电丢了只是回到配置的宽度）。【实测】本机 release 构建、负载 7–8 时写 2000 次：中位数约 0.11 ms，p99 约 0.23 ms，最慢约 0.7 ms，在主线程同步写可以。
   - 读不了、解析不了、值不对，都回退到配置的值，只记 debug 日志，不报配置问题。写失败只记 warn。
   - 符号链接：临时文件的位置上已经有东西（上次崩溃留下的，或者指向别处的链接）就先删掉，再用 `create_new` 加 O_NOFOLLOW 新建，不顺着链接写到别的文件里（`create_new` 挡住删和建之间新放的硬链接和符号链接；O_NOFOLLOW 在有 `create_new` 时是多余的，留着作双保险。这两处只在那段竞争窗口里起作用，测试造不出来，变异检查也就抓不到：去掉 O_NOFOLLOW 是等价变异，去掉 `create_new` 不是）；状态文件本身是链接时，rename 换掉的是链接。读用 O_NONBLOCK 打开、看句柄的类型：FIFO 不会挂住启动，也不读。
+  - 权限和属主（kelp-f6 2026-10-22 定，`check_dir`）：读和写之前，从 `/` 沿着给出的路径逐级 lstat。上级的属主要是自己或 root，组和其他人不能写，带 sticky 位的公共目录（`/tmp`）例外；状态目录本身只能是自己的，组和其他人不能写，sticky 也不行。途中的软链接本身的属主要是自己或 root，再对它指向的那一串同样逐级查（相对路径按链接所在的目录算），最多跟 40 次。不先 canonicalize：链接放在别人能写的目录里时，canonicalize 以后查的是链接指向的真实路径，全能过，对方却随时能换掉链接。读到的文件再对句柄查一次属主。
+    - 不过就不读（用配置的值）也不写，每个进程只记一次 warn，不弹提示框：ssh 对 `~/.ssh/config` 严格（"must have strict permissions"）是因为它能执行命令，状态文件丢了只是回到配置的宽度。组可写的家目录也算不安全，和 sshd 的 StrictModes 一样。
+    - 已经存在的目录不改权限，照 XDG Base Directory 0.8："If the destination directory exists already the permissions should not be changed"。粘贴图片的临时目录（`paste.rs`）在 `$TMPDIR` 里、整棵是 Kelp 自己的，所以会收紧，两处不同。
+    - 【限制】测试拿不到 root，造不出属主是别人的目录、链接和文件：这几条判断在纯函数（`trusted_ancestor`、`trusted_leaf`、`trusted_link`）上测，`check_dir` 里调用链接属主、文件属主那两处的变异抓不到；查 `/` 本身那一步在真实系统上总能过，也抓不到。
 - **过渡用的接口**（第 2 批并掉，免得现在改 app.rs）：
   - `chrome::layout_sidebar(input, collapsed)`：第 2 批把折叠状态并进 `ChromeInput`，这个函数并进 `layout`。现在 app 用的 `layout` 给出的 `Chrome::sidebar` 是 None，画法和命中都和以前一样，只是侧栏头部的 "+" 换成了 28×24 的按钮。
   - `tabbar::SidebarHit`、`sidebar_hit`：app.rs 对 `Hit` 是穷举 match，第 2 批并进 `Hit`。
   - `tabbar::SidebarView`、`build_sidebar`：第 2 批把悬停和拖动状态并进 `TabBarModel`，函数并进 `build`。
 - 手动验证的步骤随第 2 批写进 §7。
 
+
+### 4.3 侧栏展开、收起的动画
+
+用户 2026-10-21 提的需求（原话"展开收起sider不够丝滑呀，能不能做个动画"），方案是 kelp-f6 定的。
+
+- **范围**：只有开关按钮、⌃⌘S、View 菜单这三种切换有动画（`Session::toggle_sidebar`）。拖分隔条照旧跟手；拖到 120 pt 以下是待收起，松手时从画出来的位置收起，也是这套动画（§4.2）。按住分隔条时如果侧栏还在滑，直接停在终点，从那里开始拖。
+- **节奏**（`sidebar_anim.rs`）：200 ms，三次 ease-out。动画只记"侧栏露出来多少"（0–1）。还在滑时再按一次，就从当前位置往回滑，不跳回端点；时长按剩下的距离折算，速度和完整的一次一样。
+- **只平移，不逐帧 resize**：
+  - 切换时 `sidebar` 马上变成终点的状态，网格当场 resize 到最终尺寸，PTY 只收到一次 SIGWINCH，动画中途不 reflow。
+  - 画帧时用 `chrome::sliding` 算这一帧的布局，暂时换进 `w.chrome`，画完再换回来；点击、悬停照旧按终点的布局算。
+  - 侧栏用展开时的布局，按露出的比例平移，平移量取整到物理像素。左侧布局时网格贴着侧栏的右边一起移，超出窗口的部分被裁掉。右侧布局时网格不动（它的原点本来就是 0），侧栏盖在网格上滑。
+  - 所以 tab 栏和侧栏改成每帧最后画；平时它们和网格不重叠，顺序没有影响。
+  - 网格的 y 也跟着同一条曲线走（kelp-f6 复查时定）：左侧布局折叠后网格上方多一条，收起时网格从顶边慢慢下移到那一条下面，展开时反过来；网格的大小仍是终点的，所以还是只平移。右侧布局两端的 y 一样，不动。
+  - 开关和 "+" 跟着侧栏平移，走到折叠时在网格上方那一条里的位置就停住（`SidebarChrome::parked`，`tabbar::layout_for`）：收起时被侧栏带到红绿灯右边（右侧布局是带到最右端）停下，展开时在那里等侧栏过来再一起走。所以它们不会当场出现或消失。选平移不选淡入淡出：只动位置，不用给 tab 栏加透明度。
+  - 换成上方布局、换窗口、退出时，`sidebar_anim` 当场清掉，不等下一帧画的时候才清。
+- **收起时点击按终点算**：收起的 200 ms 里，点击、悬停按终点（已收起）的布局算，点在还看得见的侧栏 tab 上会落进终端。这是有意的：动画很短，按画面算点击要让命中测试也跟着动画走，不值得。
+- **跟着显示器刷新走**：动画中途每画完一帧就再要一帧，不自己定时。surface 用 Fifo，present 按刷新率放行。窗口被遮挡时不画，回来时动画已经过点，直接画终点。
+- **减弱动态效果**：系统开了"减弱动态效果"时直接到位。前端每轮事件把缓存的值（`DisplayOptionsObserver::reduce_motion`）推给 `Session::set_reduce_motion`。缓存和"减少透明度"共用一个观察者（kelp-render.md §7.6）：建观察者时读一次 `NSWorkspace.accessibilityDisplayShouldReduceMotion`，之后只在 `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification` 里更新，SDK 的 NSAccessibility.h 写明这个选项变了也发这个通知（kelp-f6 2026-10-22 定）。以前是每轮现查，【实测】release 下第一次约 2 ms，之后每次约 8 ns；改成缓存是为了和"减少透明度"一致，不是为了性能。
+- **性能**【实测】：
+  - 条件：4K 离屏（3840×2160，2x），网格 211×68，每个 pane 都是真实的 kelp-vt 内核，铺满一屏带颜色的字。量的是 `render()` 这一帧在主线程上的 CPU 时间（`CLOCK_THREAD_CPUTIME_ID`），包括侧栏重建和网格实例整份重建，不含等 drawable 的时间。
+  - 离屏时墙钟每帧约 8.2 ms，被 drawable 的节奏卡住，静止帧也一样，所以改量 CPU 时间。
+  - 负载 8–14 下跑了三轮，取值范围：
+
+    | | 静止重画 p50 | 滑动中 p50 | 滑动中 p99 | 滑动中最慢 | 切换后第一帧（含 resize）p50 |
+    |---|---|---|---|---|---|
+    | 1 个 pane | 0.23–0.38 ms | 0.41–0.86 ms | 0.92–1.92 ms | 1.18–2.15 ms | 0.60–1.20 ms |
+    | 4 个 pane | 0.24–0.42 ms | 0.43–0.80 ms | 0.96–1.85 ms | 1.19–1.98 ms | 0.79–1.43 ms |
+
+  - p99 都在 2 ms 以内，只有第一轮单 pane 的最慢一帧是 2.15 ms。1 个和 4 个 pane 差不多，【推断】开销跟着格子总数走，不随 pane 数线性增加。
+  - 测量代码是临时加在 session.rs 测试里的，没有提交。
 ## 5. 配置项（定稿见 §9.1）
 
 接在 kelp-aa 的 `config.rs` 上，需要改 `KNOWN`、`RawConfig`、`Config` 三处：
@@ -300,9 +343,9 @@ pub unsafe fn set_window_background(ns_view, rgb: [u8; 3]);
 /// 右键菜单：推到这一轮事件处理之后再弹，`at` 是 view 里的逻辑 pt（左上角原点）
 pub unsafe fn pop_up_menu(ns_view, items: &[MenuItemSpec], at: (f64, f64),
     on_command: impl Fn(CommandId), is_enabled: impl Fn(CommandId) -> bool);
-/// 带一个输入框的 sheet（Rename Tab…），不阻塞；确认给 Some(文字)，取消给 None
-pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cancel_label,
-    on_done: impl FnOnce(Option<String>));
+/// 就地编辑（Rename Tab）：在 view 上按 rect 叠一个原生 NSTextField，结束时回调一次
+pub unsafe fn inline_text_field(ns_view, rect: Rect, font: InlineFieldFont, initial: &str,
+    on_end: impl FnOnce(InlineEdit)) -> Option<InlineField>;
 ```
 
 - 不新增外观 API：winit 的 `set_theme` 够用。
@@ -311,7 +354,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
 **规则：持有内核锁时不能进嵌套的 run loop**（复查意见）。`runModal`、`NSAlert.runModal`、同步的 `beginSheet` 等待之类会在当前调用里转一个新的 run loop，期间 winit 照常分发事件，我们的回调（按键、重画、PTY 唤醒）会在同一个主线程上、同一个调用栈里再去拿内核锁。内核锁是 `FairMutex`，不可重入，主线程等的是自己已经拿着的锁，就自锁了；跟 PTY 线程无关，单线程就能死锁。所以：
 
 - 拿着 `core.lock()` 的作用域里只做内核操作，不调任何可能弹窗、等用户的平台函数；
-- 要用户确认的事（关 tab、退出、打开链接、粘贴、改名）都用不阻塞的 sheet 加完成回调。回调只往主线程队列投递结果，回到 `main_message` 以后再执行、再拿锁。一个窗口一次只挂一个 sheet，排队、替换和合并由 appcore 的 `dialog` 管（macos-shell.md §3.3）；
+- 要用户确认的事（关 tab、退出、打开链接、粘贴）都用不阻塞的 sheet 加完成回调。回调只往主线程队列投递结果，回到 `main_message` 以后再执行、再拿锁。一个窗口一次只挂一个 sheet，排队、替换和合并由 appcore 的 `dialog` 管（macos-shell.md §3.3）；
 - 只是告知的提示（配置问题、缺字体、GPU 丢失等）也是不阻塞的 sheet，同一种还在排队时只留最新的。
 
 ## 7. 测试和手动验证
@@ -440,7 +483,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - View 菜单里有 "Enter Full Screen"，按 ⌃⌘F 进入原生全屏，再按一次退出；全屏时这一项是 "Exit Full Screen"。用绿色按钮进的全屏，菜单也是 "Exit Full Screen"，⌃⌘F 也能退出。看 View 菜单里有没有系统自己加的另一个 "Enter Full Screen"，有的话两项重复，告诉我。【待验证】
    - 用空的配置目录启动，不碰真实配置：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -p kelp-app`。按 ⌘,：默认文本编辑器打开一份新文件，每项都注释掉；去掉 `[font]` 和 `size = 13` 前面的 `# `，改成 16 保存，字号马上变大。
    - 文件已经存在时按 ⌘,：打开的是原来的文件，内容不变。
-   - 打不开时要看得到：`d=$(mktemp -d); mkdir -p $d/kelp; ln -s $d/gone.toml $d/kelp/config.toml; XDG_CONFIG_HOME=$d cargo run -p kelp-app`，按 ⌘,：弹出 "Could not open the settings file"，说明里写着是指向不存在文件的符号链接，`$d` 里没有多出 `gone.toml`。把链接换成目录（`rm $d/kelp/config.toml; mkdir $d/kelp/config.toml`）再按 ⌘,：提示 "it is not a regular file"。
+   - 打不开时要看得到：`d=$(mktemp -d); mkdir -p $d/kelp; ln -s $d/gone.toml $d/kelp/config.toml; XDG_CONFIG_HOME=$d cargo run -p kelp-app`，按 ⌘,：弹出 "Kelp couldn't open the settings file."，说明里写着是指向不存在文件的符号链接，`$d` 里没有多出 `gone.toml`。把链接换成目录（`rm $d/kelp/config.toml; mkdir $d/kelp/config.toml`）再按 ⌘,：提示 "it is not a regular file"。
 17. 双击间隔：系统设置 → 鼠标（或触控板）里把"连按速度"调到最慢，重启 Kelp，在一个单词上慢慢点两下，应该选中整个单词；调回默认后，同样慢的两下只是单击。
 18. 打包好的 app（§11）：跑 `scripts/package-macos.sh`，在 Finder 里双击 `target/release/bundle/Kelp.app`。
    - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是白底上绿色的像素 K；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；
@@ -450,15 +493,14 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 在 Kelp 的 zsh 里跑 `whence -p kelp`：是 `$KELP_BIN_DIR/kelp`，`echo $path[1]` 就是 `$KELP_BIN_DIR`（要等 kelp-aa 建软链接的改动合进来）；`kelp session list` 能列出这个 Kelp 的 pane；`"/path/to/Kelp.app/Contents/MacOS/kelp-cli" session list` 结果一样；
    - 按 ⌘Q 正常退出；再次双击能启动。
 19. 右键菜单（§10.6），开三个以上 tab：
-   - 在第二个 tab 上右键：菜单是 New Tab、Duplicate Tab、Rename Tab…、分隔线、Close Tab、Close Other Tabs、Close Tabs to the Right；活动 tab 没有切过去；Ctrl+点击 tab 弹同一个菜单；
+   - 在第二个 tab 上右键：菜单是 New Tab、Duplicate Tab、Rename Tab、分隔线、Close Tab、Close Other Tabs、Close Tabs to the Right；活动 tab 没有切过去；Ctrl+点击 tab 弹同一个菜单；
    - 在最后一个 tab 上右键：Close Tabs to the Right 是灰的；只剩一个 tab 时 Close Other Tabs 也是灰的；
    - 在一个 tab 里跑 `cd /tmp && printf '\e]7;file://%s%s\a' "$(hostname)" "$PWD"`（手动报告目录），右键它选 Duplicate Tab：新 tab 出现在它右边，`pwd` 是 `/private/tmp` 或 `/tmp`；在一个没有报告过目录的 tab 里 `cd /usr` 后 Duplicate，新 tab 在 `/usr`；再在活动 tab 以外的一个 tab 上右键选 New Tab，新 tab 的目录是被点那个 tab 的，不是活动 tab 的；
-   - Rename Tab…：sheet 里预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
+   - Rename Tab：标题上出现输入框（见第 24 项），预填当前标题，全选后输入 `build` 回车，tab 和窗口标题都变成 build；在这个 tab 里跑 `printf '\e]2;other\a'`，标题仍是 build；再 Rename、清空后回车，标题变回 other；按 Esc 取消时什么也不变；
    - Rename 时在名字两头多敲几个空格：tab 上的名字没有空格；原样确认预填的标题（两头加了空格也算）时，标题不变成自定义名字，之后程序改标题照样跟着变；
-   - 在一个 tab 里跑 `sleep 2; printf '\e]2;after\a'`，马上打开 Rename sheet，等标题变成 after 之后直接按回车：标题是 after，再跑 `printf '\e]2;again\a'` 时变成 again（没有被固定成名字）；
-   - 用拼音输入法在 Rename 的输入框里打字，按回车选词：只是把字上屏，sheet 不关，标题不变；再按一次回车才确认；
-   - 双击一个 tab：弹出同一个 Rename sheet；点 tab A、点一下终端、马上再点 A：不弹 sheet；点 A、右键终端（关掉菜单）、再点 A：也不弹；
-   - 先在终端里复制一段文字，再打开 Rename sheet：在输入框里按 ⌘A 全选、⌘C、⌘X、⌘V 都作用在输入框上，终端里没有粘贴进任何东西；终端里没有选区（菜单栏的 Copy 是灰的）时，输入框里的 ⌘C 照样能用；
+   - 在一个 tab 里跑 `sleep 2; printf '\e]2;after\a'`，马上开始 Rename，等标题变成 after 之后直接按回车：标题是 after，再跑 `printf '\e]2;again\a'` 时变成 again（没有被固定成名字）；
+   - 双击一个 tab：标题上出现同一个输入框；点 tab A、点一下终端、马上再点 A：不出现输入框；点 A、右键终端（关掉菜单）、再点 A：也不出现；
+   - 先在终端里复制一段文字，再开始 Rename：在输入框里按 ⌘A 全选、⌘C、⌘X、⌘V 都作用在输入框上，终端里没有粘贴进任何东西；终端里没有选区（菜单栏的 Copy 是灰的）时，输入框里的 ⌘C 照样能用；
    - 在一个 tab 里跑 `sleep 100`，在另一个 tab 上选 Close Other Tabs：只问一次（"Close other tabs?"，"1 tab has a running process."），选 Close 后只剩被点的 tab；
    - 改成竖排（`tab_position = "left"`），右键 tab：Close 那组的最后一项叫 Close Tabs Below，确认框的标题是 "Close tabs below?"；
    - 挪 tab 栏（先备份自己的 `~/.config/kelp/config.toml`）：
@@ -494,7 +536,12 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 快速双击侧栏开关（收起、展开两种状态各试一次）：侧栏只切换一次，窗口不缩放、不最小化（系统设置里双击标题栏设成缩放时最容易看出来）；
    - 按住竖线拖：侧栏边缘跟着指针走，按下时不跳；拖的过程中指针离开竖线、甚至拖到窗口外，照样跟着。宽度最窄 160 pt、最宽 400 pt；
    - 在终端里先跑 `trap 'echo WINCH $(tput cols)' WINCH; while :; do sleep 1; done` 再拖：打印出的列数跟着变，拖得快时也不会每个像素都打印一次（一帧最多一次）。【限制】reflow 还没做，变窄时右边超出的字会被截掉；
-   - 往外拖到侧栏不到 120 pt：侧栏收起；不松手拖回来又展开。收起后松手，再点开关展开：回到按下之前的宽度；
+   - 往外拖到侧栏不到 120 pt：侧栏不收起，停在最窄，边缘只跟着指针走一小段；整条侧栏的内容变淡（浅色主题下是变浅），中间出现侧栏开关的图标。看提示够不够明显，一眼能不能看出"松手就收起"；
+   - 玻璃侧栏做好以后（`[window] sidebar_glass`）：开着玻璃拖到待收起，浅色、深色主题各看一次；再把 opacity 调到 1 以下、背后放一张浅色桌面看一次。变淡的 tab 和中间的图标都要看得清，侧栏上不多出一块颜色；
+   - 这时在终端里跑着上面的 WINCH 打印：过界以后再怎么拖都不打印；
+   - 不松手拖回来：提示消失，照常调宽度。再拖过去松手：侧栏从画出来的位置滑走收起。再点开关展开：回到按下之前的宽度；
+   - 拖到待收起时按 ⌘Tab 切走：侧栏不收起，停在最窄；
+   - 拖到待收起时按 ⌃⌘S：侧栏收起。再按一次展开：回到按下之前的宽度，不是最窄；
    - 在竖线上只按一下不拖：什么也不变，网格里不出现选区；
    - 拖到一半按 Cmd+Tab 切走：侧栏停在当时的宽度，回来以后移动指针侧栏不再跟着走；
    - 拖到某个宽度、收起，然后退出 Kelp 再启动：侧栏是收起的；展开后是刚才的宽度。`cat` 状态文件：第一行是说明，`[sidebar]` 下有 `width`、`collapsed` 和 `config_width`。退出 Kelp，把 config.toml 的 `sidebar_width` 改成别的值再启动：侧栏是新配置的宽度，折叠状态照旧；
@@ -507,7 +554,40 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - ⌘T 新开 tab，⌘W 关掉当前 tab；⌘⇧] 和 ⌘⇧[ 切换 tab；
    - ⌘, 打开 Settings，⌘⇧, 重载配置（会提示），两个不串；
    - 分屏（命令表里有了以后）：⌘D 和 ⌘⇧D 各做各的，Caps Lock 开着时按 ⌘D 也不会变成 ⌘⇧D 的那个；
-   - Zoom Pane 的 ⌘⇧↩ 挂进菜单以后：按 ⌘⇧↩ 放大 pane；只按 ⌘↩ 不放大，菜单栏标题不闪。
+   - Window 菜单里 Zoom Pane 显示 ⌘⇧↩；按 ⌘⇧↩ 放大 pane；只按 ⌘↩ 不放大，菜单栏标题不闪。
+23. 侧栏展开、收起的动画（§4.3）。左侧、右侧布局各试一遍：
+   - 点开关、按 ⌃⌘S、点 View 菜单里的那一项：侧栏滑进滑出，大约 0.2 秒，开头快、收尾慢，不闪、不跳；
+   - 左侧布局：网格贴着侧栏的右边一起移，中间不露缝；网格的上边也是慢慢移的（收起时下移、展开时上移一条），第一帧不跳；开关和 "+" 跟着侧栏走，停在红绿灯右边，不会突然出现或消失；
+   - 右侧布局：网格不动，侧栏盖在网格上滑，滑过的地方露出底下的字；开关和 "+" 跟着侧栏走，停在最右端；
+   - 右侧布局下，在终端里滚动让滚动条出现，马上切换：滚动条被侧栏盖住，不会画在侧栏上面；
+   - 分屏以后在右侧布局切换：pane 之间的分隔线和失焦 pane 变暗的那层都在侧栏下面，不会盖到侧栏上；
+   - 在终端里先跑 `trap 'echo WINCH $(tput cols)x$(tput lines)' WINCH; while :; do sleep 1; done`，再切换：每切换一次只打印一行；
+   - 快速连按两次 ⌃⌘S（第二次在侧栏还在滑的时候）：侧栏从半路折回去，不跳到一端再出发；
+   - 分屏成 2–4 个 pane 再切换：分隔线、失焦变暗跟着网格一起移；
+   - 拖分隔条：侧栏照旧跟着指针走，没有动画。拖到 120 pt 以下松手，侧栏从松手时的位置滑走，不跳；开着减弱动态效果时直接收起；
+   - 系统设置 → 辅助功能 → 显示 → 打开"减弱动态效果"，回到 Kelp 再切换：侧栏直接到位。关掉以后，又有动画了；
+   - 120 Hz 的屏幕（ProMotion）上看：动画和系统的动画一样顺；
+   - 上方布局（`tab_position = "top"`）：⌃⌘S 什么也不变。
+24. 就地改名（§10.6"就地改名"），开三个以上 tab，顶部和左侧布局各做一遍：
+   - 双击一个 tab：标题原地变成输入框，文字全选，字的位置、字号、粗细和原来的标题对得上，没有跳；tab 栏别的部分（图标、×、其他 tab）不动；
+   - 输入 `build` 后点终端：提交，标题变成 build，键盘焦点回到终端（敲字进终端）；
+   - 再双击，输入一些字后按 Esc：输入框消失，标题不变；按 Tab：提交；
+   - 清空后按回车：恢复程序设的标题；
+   - 正在改名时按 ⌘Tab 切到别的 app：提交，回来时输入框已经不在了；
+   - 正在改名时拖窗口边缘 resize、切 tab（⌘⇧]）、在左侧布局拖侧栏的竖线、按 ⌃⌘S 收起侧栏、⌘T 新开 tab：都先提交，输入框不会停在错的位置；
+   - 正在改 A 时双击 B：A 提交，B 开始改；
+   - 左侧布局下按 ⌃⌘S 收起再展开，侧栏还在滑的时候双击一个 tab：不开始改名；滑完再双击，能改；
+   - 先在另一个 tab 里跑 `sleep 5; exit`，马上回来双击当前 tab 开始改名：5 秒后那个 tab 的 shell 退出（显示 Process Exited），不影响正在改的；关掉正在改的 tab 本身（右键 Close Tab）：输入框消失，没有改名；
+   - 改名时按 ⌘↑、⌘↓：光标移到开头、结尾，不提交，终端不滚动；按 ⌥⌘ 方向键、⌃⌘ 方向键、⌃Tab：输入框里没有这些键的用处，照常执行命令（切 pane、调 pane 大小、切 tab），改名先提交；
+   - 用拼音输入法在输入框里打字，按回车选词：只是把字上屏，不提交；再按一次回车才提交；
+   - 在输入框里打几个字后按 ⌘Z：撤销；⇧⌘Z：重做；Edit 菜单里 Undo、Redo 这时可用。改完 A 按回车、马上双击 B 开始改：Undo 是灰的，⌘Z 撤销不回 A 里打的字（进程内测试已覆盖，这里在真实窗口上再看一次）。不在改名时 Edit 菜单里两项是灰的，在终端里按 ⌘Z 不被菜单吃掉，和加这两项之前一样交给终端；
+   - 【推断】未验证：设置窗口（SwiftUI）里的输入框按 ⌘Z、⇧⌘Z 能撤销、重做（Undo、Redo 只看 key 窗口的 first responder 是不是 NSText）。
+25. winit 前端的连击次数（§4.2 侧栏开关那一条）。用 `cargo run -p kelp-app`：
+   - 左侧布局下点侧栏开关，马上按住标题栏空白处拖：窗口跟着走（原先这一下被吞掉）；双击开关：只开关一次，窗口不缩放；
+   - ⌘D 分屏，焦点在右边，在左边 pane 的一个词上双击：焦点切到左边，这个词被选中；
+   - 在一个词上双击，两下之间手往旁边挪一点（不超过半个字宽，但跨过格子边界）：仍然选中词；
+   - 双击标题栏空白处：按系统设置缩放（或最小化、不动作），和改之前一样；
+   - 点侧栏开关或 tab，马上在网格上点一下；点分屏的分隔条，马上在紧挨着它的网格上点一下：都不当成双击选词。【未验证】AppKit 的 clickCount 跨区域会不会接着数；Session 拿到前端给的次数就照用，不看上一下点在哪里，所以接着数的话这里会选词（Swift 外壳也一样）。
 
 ## 8. 主题系统
 
@@ -667,12 +747,13 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | `[text] minimum_contrast` | 浮点数，1–21 | 1.1 | 换成默认值 |
 | `[text] bold_is_bright` | 布尔 | false | 换成默认值 |
 | `[cursor] blink` | 布尔 | true | 换成默认值（重载时保留旧值） |
-| `[cursor] style` | `"block"` / `"bar"` / `"underline"`；程序用 DECSCUSR 设过的优先，DECSCUSR 0 回到这个值 | `"block"` | 换成默认值（重载时保留旧值） |
+| `[cursor] style` | `"block"` / `"bar"` / `"underline"`；程序用 DECSCUSR 1–6 设过的优先，DECSCUSR 0、DECSTR、RIS 回到这个值（见下） | `"block"` | 换成默认值（重载时保留旧值） |
 | `[selection] copy_on_select` | 布尔，松开鼠标时把选区复制进系统剪贴板（和 ⌘C 一样）；拖的途中不复制；拖到一半窗口失焦时手势结束（`focus_changed`），这次不复制，选区留在屏幕上 | false | 换成默认值 |
 | `[window] tab_position` | `"top"` / `"left"` / `"right"` | `"top"` | 换成默认值 |
 | `[window] sidebar_width` | 数字，160–400（pt） | 220 | 超出范围时夹到范围内，并报问题 |
 | `[font] cell_height` | 浮点倍数，0.8–2.0，乘在字体的自然行高上 | 1.0 | 换成默认值 |
 
+- **光标形状谁说了算**（kelp-f6 2026-10-22 定，以后可以改）：程序发了 `\e[1 q` 或 `\e[2 q`（方块）以后，这个 pane 就以程序为准，`[cursor] style` 改了也不跟着变，直到程序发 `\e[0 q`、DECSTR 或 RIS。这和 xterm 一致：1 和 2 是程序明确要的方块，不当成复位。【事实】xterm-256color 的 terminfo 里 `Se=\E[2 q`，按 Se 复位光标的程序退出时会把 pane 留在"程序设过方块"的状态；本机没有 nvim、tmux，它们退出时发什么【待验证】。用户在 vimrc 或 zsh 里用 `\e[2 q` 恢复方块也会这样，建议改成 `\e[0 q`。用 Kelp 自己的 terminfo（Se 写成 `\E[0 q`）要解决 ssh 到远程时没有这份 terminfo 的问题，记进 backlog。
 - `cell_height` 用倍数，和 WezTerm 的 `line_height` 一样。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15；Ghostty 的整数（px）写法没法无损换算，列进"未映射"。度量由 kelp-31 实现，单位已告知他。
 - 字符串值都照 `MAX_NAME_CHARS` 限长（a63d413）。
 - **类型错误只影响所在的那一节**。现在 `RawConfig` 整体反序列化，任何一处类型错都会让整份配置回到默认值。键多了以后，`tab_position = 1` 这样的错就会把字体也重置掉。所以改成按节反序列化：哪一节类型错，就只有那一节用默认值，其他节照常生效，并报一条问题。这一处改动在 kelp-aa 的 `config.rs` 上，动手前先告诉他。
@@ -777,7 +858,7 @@ kelp import itermcolors PATH [--write]
   - `minimum-contrast`（1–21）→ `[text] minimum_contrast`，算"近似"：Kelp 只调命名色，不动真彩色；
   - `bold-is-bright = true/false` 和 `bold-color = bright`（1.2 起的写法）→ `[text] bold_is_bright`；`bold-color` 是颜色时不导入；
   - `cursor-style-blink = true/false` → `[cursor] blink`；
-  - `cursor-style` 的 `block`、`bar`、`underline` → `[cursor] style`；`block_hollow` 不导入（Kelp 没有空心光标）。取值以 Ghostty 1.3.1 的 man 页为准；
+  - `cursor-style` 的 `block`、`bar`、`underline` → `[cursor] style`；`block_hollow` 不导入（Kelp 没有空心光标）。取值以 Ghostty 1.3.1 的 man 页为准。【事实】同一页还写着：Ghostty 的 shell integration 在提示符处总是把光标设成 bar，不管 `cursor-style` 配的是什么（可以用 `shell-integration-features = no-cursor` 关掉）。所以 Ghostty 用户导入以后，提示符处的光标可能从竖线变成方块，这不是导入出了问题；
   - `copy-on-select` → `[selection] copy_on_select`：`clipboard`、`both` → true，`none`、`false`、`primary` → false；`true` 不导入。【事实】Ghostty 1.3.1（本机 Ghostty.app 的 man 页）的取值是 false/true/clipboard，原话："`true` will prefer to copy to the selection clipboard, otherwise it will copy to the system clipboard"，"`clipboard` will always copy text to the selection clipboard as well as the system clipboard"，"The default value is true on Linux and macOS"。dfccdb2d（2026-05-07）之后的 main（765ea37a 标 1.3.2-dev）改成 none/primary/clipboard/both，`true`、`false` 兼容成 clipboard、none，macOS 上 primary 不起作用、both 只写系统剪贴板。macOS 上的 selection clipboard 是一块私有的 pasteboard `com.mitchellh.ghostty.selection`，出处是 765ea37a 的 `NSPasteboard+Extension.swift:32`；本地没有 v1.3.1 的 tag，没核对 1.3.1 的源码。【推断】1.3.1 在 macOS 上也有 selection clipboard，所以 `true` 写的是那块私有 pasteboard，不写系统剪贴板，和新版的意思相反，不猜；其余取值在两个版本里对系统剪贴板的效果一致；
   - `cursor-color`、`cursor-text`、`selection-*` 写成 `cell-foreground`、`cell-background` 时不导入；X11 颜色名、`rgb:` 写法不导入（要带 X11 颜色表，需要时再说）；
   - 值为空表示 Ghostty 的默认值，不导入；其他键（`keybind`、`background-opacity`、`window-padding-*`、`font-style*`……）列进报告。
@@ -982,7 +1063,7 @@ pub enum Place {
 
 - **tab 菜单**：在 tab 或它的 × 上右键（或 Ctrl+点击）弹出，不切换到被点的 tab。
   - New Tab、Duplicate Tab：都在被点的 tab 右边开新 tab，工作目录从被点的 tab 取（不是活动 tab），规则见下面"新 tab 的目录"。【事实】两项现在做的事完全一样；以后 Duplicate 要不要多带点东西（比如自定义标题），待定；
-  - Rename Tab…：原生 sheet 加输入框，预填现在显示的标题。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
+  - Rename Tab：在 tab 标题上就地改名（见下面"就地改名"），预填现在显示的标题。不带省略号：省略号表示接下来会弹出窗口、让用户补充信息，就地编辑不弹任何东西，和 Finder 的 Rename 一样（kelp-f6 2026-10-22 定）。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
   - 分隔线；
   - Close Tab；
   - Close Other Tabs：只有一个 tab 时变灰；
@@ -995,14 +1076,22 @@ pub enum Place {
   - 只改这一个键（kelp-import 的 `edit::merge`）：键已经有了就只换值，保留注释和行尾注释；模板里注释掉的 `# tab_position = …` 就填那一行，`# [window]` 一起解开；都没有就加进 `[window]`，没有这一节就新建。
   - 写用 `write::replace`（临时文件、barrier、rename）。配置文件是符号链接时写到它指向的真实文件，链接不动。配置文件不存在时先写出模板（`create_template`）再填。值已经是这个时不写。
   - 配置文件有语法错误时不写，照手动重载报一次配置的问题。
-  - 从读文件到写之间用户在编辑器里存了文件（写之前再读一次，字节变了）：不写，弹 "Could not move the tabs"，"config.toml changed while saving; try again."。【事实】这不是原子的，只是把空档缩到一次读文件那么短。别的写不了的情况弹同一个标题，说明是 kelp-import 给的那句话。
+  - 从读文件到写之间用户在编辑器里存了文件（写之前再读一次，字节变了）：不写，弹 "Kelp couldn't move the tabs."，"config.toml changed while saving; try again."。【事实】这不是原子的，只是把空档缩到一次读文件那么短。别的写不了的情况弹同一个标题，说明是 kelp-import 给的那句话。
 - **终端菜单**：在网格上右键（或 Ctrl+点击）。程序开着鼠标上报时右键交给程序，按住 Shift 才弹菜单（`mouse::context_click`）。
   - 指针下有链接时，最前面是 Open Link、Copy Link 和一条分隔线；
   - Copy（没有选区时变灰）、Paste、Select All。
   - 右键不进 `mouse::Pointer`，所以不清选区，Copy 能复制刚选的内容。
 - **快捷键的显示**：和菜单栏做同一件事的项（New Tab、Copy、Paste、Select All）显示菜单栏的快捷键。Close Tab 不显示 ⌘W：它关的是被点的 tab，⌘W 关的是活动 tab。
 - **和 run loop 的关系**：弹菜单会转一个嵌套的 run loop，所以 `kelp_platform::pop_up_menu` 把弹出推到这一轮事件处理之后（`performSelector:withObject:afterDelay:0`），菜单项选中时只发一个 `UserEvent::ContextCommand` 给自己，不在菜单回调里改状态，也不持有内核锁（§6 的规则）。弹菜单之前结束正在进行的鼠标手势（选区拖动、tab 拖动、按住 ×），因为菜单接管了鼠标，它们收不到松开。
-- **sheet 里的编辑快捷键**：菜单栏的 Copy、Paste、Select All 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。【推断】不这样做的话，Rename sheet 里按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。
+- **就地改名**（kelp-f6 定，2026-10-21，替换原来的 Rename sheet）：
+  - 做法：Session 发 `WindowEffect::BeginInlineEdit`（编号、标题的矩形、字号和粗细、预填文字），kelp-app 用 `kelp_platform::inline_text_field` 在 winit 的 view 上叠一个原生 NSTextField，输入法、选区、复制粘贴都是系统的。改名期间 tab 栏不画这个 tab 的标题（`TabBarModel::renaming`），其余照常画。
+  - 结束和 Finder 一样：Return、Tab 提交，Esc 取消，点了别处（输入框失去焦点）提交。AppKit 不会结束编辑的情况由 Session 发 `EndInlineEdit { keep: true }` 提交：执行任何命令、在窗口里按下鼠标、窗口失焦、切 tab、标题的矩形变了（resize、侧栏、tab 增减）。tab 被关掉时发 `keep: false`，输入框移走、不回报。
+  - 结果经主线程队列回来（`MainMsg::InlineEditEnded`），按编号认领；认领不到的（已经丢掉的那次）不算。正在改一个时开始另一个，先提交前一个；Session 用列表记，前一个的结果晚到也认得。
+  - 标题只露出一部分（侧栏或横排滚走了一截）时，先把 tab 滚到完整露出来再开始，和切换 tab 时露出活动 tab 是同一个算法（`tabbar::reveal`，kelp-f6 2026-10-22 定）。侧栏收起、或者矮得放不下一行时不开始。侧栏还在滑（§4.3）、或者拖分隔条到了待收起时也不开始：tab 这时画在半路，输入框只能按最终的位置摆，下一帧又会因为标题挪了位置被提交（合并侧栏动画时发现，`renaming_waits_for_the_sidebar_to_stop_sliding`）。主菜单里没有 Rename Tab 命令，只有双击和右键菜单，这两处 tab 都至少露出一部分，所以不用"先展开侧栏"。
+  - 【限制】右键改名一个只露出一部分的后台 tab 时要先滚动：输入框立刻出现在滚动后的位置，tab 栏要等下一帧才画成滚动后的样子，所以输入框可能比标题早一帧到位（ac9 复查时读代码推断，未实测）。要对齐得等新布局画完那一帧再发 `BeginInlineEdit`，那样就多一种"登记了还没发出去"的状态，提交、关 tab、GPU 丢失、窗口被遮挡几条路都要各自处理，否则记录挂着、标题一直不画。只差一帧，先不做。双击总在看得见的标题上，不经过这里。
+  - kelp-app 开始新的输入框时，如果上一个还在（正常情况下 Session 先提交了，不会发生），丢掉它并给它的编号补发一次取消（`InlineEditEnded { text: None }`），免得 Session 一直等、那个 tab 的标题一直不画。
+  - 别的平台还没有原生输入框：kelp-app 当场回报取消。
+- **输入框里的编辑快捷键**：菜单栏的 Copy、Paste、Select All 发的是 Kelp 自己的命令（作用在终端上），AppKit 又是先拿菜单匹配快捷键。所以输入框正在编辑时（key 窗口的 first responder 是 NSText），菜单项上的 ⌘C/⌘V/⌘X/⌘A 改发标准的 `copy:`、`paste:`、`cut:`、`selectAll:` 给输入框，并且这时总是可用（`kelp-platform` 的 `menu.rs`）。Command 加方向键（可以带 Shift）是输入框自己的移动和选中（⌘↑ 移到开头），这时 `KelpMainMenu` 匹配前把菜单里这样的项（Scroll to Top、Scroll to Bottom）藏起来，按键落到输入框（`text_navigation_key`，ac9 复查时提出）。带 Option、Control 的方向键和 ⌃Tab 输入框不用，照常执行命令，改名先提交。进程内测试：`tests/macos_inline_field.rs` 的 `command_arrows_stay_in_the_field`。【推断】不这样做的话，改名时按 ⌘V 会把剪贴板粘进终端；还没手动验证过（§7 第 19 项）。Edit 菜单开头的 Undo、Redo 见 §10.1。
 - **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
 - **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `place_new_tab`、`tab_menu_action`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
 - 【待验证】别的平台还没有右键菜单：`pop_up_context_menu` 返回 false，按下照常处理。

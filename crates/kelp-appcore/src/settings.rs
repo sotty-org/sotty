@@ -223,7 +223,7 @@ impl SettingsWindow {
                         "cursor.style",
                         "Cursor Style",
                         config::cursor_style_name(c.cursor.style),
-                        None,
+                        Some("Programs such as editors can still change it."),
                     ),
                     page.toggle("cursor.blink", "Blink Cursor", c.cursor.blink, None),
                 ]),
@@ -260,7 +260,7 @@ impl SettingsWindow {
                         blur
                     },
                     {
-                        let mut glass = page.toggle("sidebar.glass", "Liquid Glass Sidebar", c.sidebar.glass, Some("Applies when tabs are on the side. Needs macOS 26 or later."));
+                        let mut glass = page.toggle("window.sidebar_glass", "Liquid Glass Sidebar", c.window.sidebar_glass, Some("Applies when tabs are on the side. Needs macOS 26 or later."));
                         // 系统版本由 Swift 判断。打开"减少透明度"时不灰：kelp 自动退回纯色，
                         // 关掉以后又恢复，用户的设置不用动。
                         glass["min_macos"] = json!(26);
@@ -486,7 +486,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("window.tab_position", Kind::Choice),
     ("window.background_opacity", Kind::Number),
     ("window.background_blur", Kind::Bool),
-    ("sidebar.glass", Kind::Bool),
+    ("window.sidebar_glass", Kind::Bool),
     ("shell.integration", Kind::Bool),
     ("selection.copy_on_select", Kind::Bool),
 ];
@@ -904,7 +904,7 @@ mod tests {
             ("cursor.style", json!("bar")),
             ("window.background_opacity", json!(0.8)),
             ("window.background_blur", json!(true)),
-            ("sidebar.glass", json!(false)),
+            ("window.sidebar_glass", json!(false)),
             ("shell.integration", json!(false)),
             ("selection.copy_on_select", json!(true)),
             ("theme", json!("Nord")),
@@ -1126,15 +1126,14 @@ mod tests {
         );
     }
 
-    /// 侧栏的说明只在 tab 放在侧边时出现。
     /// 不透明时 Blur Background 灰掉；Liquid Glass Sidebar 交给 Swift 按系统版本判断。
     #[test]
     fn blur_is_disabled_while_the_background_is_opaque() {
         let home = Home::new(None);
         let view = home.window().view();
         assert_eq!(item(&view, "window.background_blur")["disabled"], true);
-        assert_eq!(item(&view, "sidebar.glass")["min_macos"], 26);
-        assert_eq!(item(&view, "sidebar.glass")["disabled"], Value::Null);
+        assert_eq!(item(&view, "window.sidebar_glass")["min_macos"], 26);
+        assert_eq!(item(&view, "window.sidebar_glass")["disabled"], Value::Null);
         let opacity = item(&view, "window.background_opacity");
         assert_eq!(
             (
@@ -1153,6 +1152,35 @@ mod tests {
         );
     }
 
+    /// Window 一节的三个控件写进同一个 `[window]` 节，不另起 `[sidebar]`。
+    #[test]
+    fn window_controls_share_the_window_table() {
+        let home = Home::new(Some("[font]\nsize = 13\n"));
+        let mut window = home.window();
+        for (key, value) in [
+            ("window.background_opacity", json!(0.8)),
+            ("window.background_blur", json!(true)),
+            ("window.sidebar_glass", json!(false)),
+        ] {
+            set(&mut window, key, value);
+            assert_eq!(window.view()["notice"], Value::Null, "{key}");
+        }
+        let text = home.text();
+        let parsed: toml::Table = text.parse().unwrap();
+        assert_eq!(
+            parsed["window"],
+            toml::Value::Table(
+                "background_opacity = 0.8\nbackground_blur = true\nsidebar_glass = false\n"
+                    .parse()
+                    .unwrap()
+            ),
+            "{text}"
+        );
+        assert_eq!(text.matches("[window]").count(), 1, "{text}");
+        assert!(!text.contains("[sidebar]"), "{text}");
+    }
+
+    /// 侧栏的说明只在 tab 放在侧边时出现。
     #[test]
     fn the_sidebar_note_follows_the_tab_position() {
         let home = Home::new(Some("[window]\ntab_position = \"right\"\n"));

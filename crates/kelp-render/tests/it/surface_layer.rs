@@ -75,6 +75,74 @@ fn renderer_drives_a_host_owned_metal_layer() {
     drop(r);
 }
 
+/// 宿主要求同步 present（玻璃侧栏滑动、拖宽时）：和改尺寸的同步 present 共用一个开关，两边都不要了
+/// 才切回异步，都在下一帧生效
+#[test]
+fn the_host_can_ask_for_presents_in_the_transaction() {
+    let layer = CAMetalLayer::new();
+    let ptr = &*layer as *const CAMetalLayer as *mut std::ffi::c_void;
+    // SAFETY: layer 是 CAMetalLayer，活到函数结束，renderer 在它之前 drop
+    let mut r = unsafe {
+        Renderer::new_unsafe(
+            GpuContext::new().unwrap(),
+            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
+            (320, 200),
+            2.0,
+            RenderConfig::default(),
+            Arc::new(|| {}),
+        )
+    }
+    .unwrap();
+    let after_resize_sync = || std::thread::sleep(std::time::Duration::from_millis(350));
+    present_one(&mut r);
+    assert!(!layer.presentsWithTransaction());
+
+    // 改尺寸后同步期里一帧都没画（窗口被遮挡时就是这样）：过期后第一帧切回异步
+    r.resize((400, 250));
+    assert!(layer.presentsWithTransaction());
+    after_resize_sync();
+    for _ in 0..3 {
+        present_one(&mut r);
+        assert!(!layer.presentsWithTransaction());
+    }
+    r.resize((320, 200));
+    after_resize_sync();
+    present_one(&mut r);
+
+    // 只有改尺寸：同步期过了切回异步
+    r.resize((400, 250));
+    present_one(&mut r);
+    assert!(layer.presentsWithTransaction());
+    after_resize_sync();
+    present_one(&mut r);
+    assert!(!layer.presentsWithTransaction());
+    r.set_present_with_transaction(true);
+    assert!(!layer.presentsWithTransaction(), "下一帧才生效");
+    present_one(&mut r);
+    assert!(layer.presentsWithTransaction());
+
+    // 改尺寸的同步期过了，宿主还要：保持
+    r.resize((320, 200));
+    after_resize_sync();
+    present_one(&mut r);
+    assert!(layer.presentsWithTransaction());
+    r.set_present_with_transaction(false);
+    present_one(&mut r);
+    assert!(!layer.presentsWithTransaction());
+
+    // 宿主不要了，改尺寸的同步期还没过：保持到过期
+    r.set_present_with_transaction(true);
+    present_one(&mut r);
+    r.resize((400, 250));
+    r.set_present_with_transaction(false);
+    present_one(&mut r);
+    assert!(layer.presentsWithTransaction());
+    after_resize_sync();
+    present_one(&mut r);
+    assert!(!layer.presentsWithTransaction());
+    drop(r);
+}
+
 /// 透明背景：wgpu 实际报告的非 Opaque 模式让 layer 变成非 opaque，照样能 present；
 /// 不透明度回到 1 时 layer 回到 opaque（和默认的路径一样）
 #[test]
@@ -120,17 +188,21 @@ fn transparent_background_makes_the_layer_non_opaque() {
     r.set_background_opacity(0.3);
     assert_eq!(r.surface_alpha_mode(), Some(mode));
     assert!(!layer.isOpaque());
+    assert!(!r.see_through(), "透明但没打开 see_through");
     present_one(&mut r);
 
     // 玻璃侧栏：不透明度是 1 时 layer 也要非 opaque，默认背景照样按 1 画
     r.set_background_opacity(1.0);
+    assert!(!r.see_through());
     r.set_see_through(true);
     assert_eq!(r.surface_alpha_mode(), Some(mode));
     assert!(!layer.isOpaque());
     assert_eq!(r.background_alpha(), 1.0);
+    assert!(r.see_through());
     present_one(&mut r);
     r.set_see_through(false);
     assert!(layer.isOpaque());
+    assert!(!r.see_through());
     present_one(&mut r);
     drop(r);
 }

@@ -161,7 +161,7 @@
               {
                 "key": "cursor.style",
                 "kind": "choice",
-                "note": null,
+                "note": "Programs such as editors can still change it.",
                 "options": [
                   {
                     "title": "Block",
@@ -297,7 +297,7 @@
                 "value": false
               },
               {
-                "key": "sidebar.glass",
+                "key": "window.sidebar_glass",
                 "kind": "toggle",
                 "min_macos": 26,
                 "note": "Applies when tabs are on the side. Needs macOS 26 or later.",
@@ -513,6 +513,11 @@
                 "kind": "shortcut",
                 "title": "Equalize Panes",
                 "value": "⌃⌘="
+              },
+              {
+                "kind": "shortcut",
+                "title": "Zoom Pane",
+                "value": "⇧⌘↩"
               },
               {
                 "kind": "shortcut",
@@ -751,7 +756,7 @@
               {
                 "key": "cursor.style",
                 "kind": "choice",
-                "note": null,
+                "note": "Programs such as editors can still change it.",
                 "options": [
                   {
                     "title": "Block",
@@ -887,7 +892,7 @@
                 "value": false
               },
               {
-                "key": "sidebar.glass",
+                "key": "window.sidebar_glass",
                 "kind": "toggle",
                 "min_macos": 26,
                 "note": "Applies when tabs are on the side. Needs macOS 26 or later.",
@@ -1103,6 +1108,11 @@
                 "kind": "shortcut",
                 "title": "Equalize Panes",
                 "value": "⌃⌘="
+              },
+              {
+                "kind": "shortcut",
+                "title": "Zoom Pane",
+                "value": "⇧⌘↩"
               },
               {
                 "kind": "shortcut",
@@ -1325,7 +1335,7 @@
               {
                 "key": "cursor.style",
                 "kind": "choice",
-                "note": null,
+                "note": "Programs such as editors can still change it.",
                 "options": [
                   {
                     "title": "Block",
@@ -1461,7 +1471,7 @@
                 "value": false
               },
               {
-                "key": "sidebar.glass",
+                "key": "window.sidebar_glass",
                 "kind": "toggle",
                 "min_macos": 26,
                 "note": "Applies when tabs are on the side. Needs macOS 26 or later.",
@@ -1677,6 +1687,11 @@
                 "kind": "shortcut",
                 "title": "Equalize Panes",
                 "value": "⌃⌘="
+              },
+              {
+                "kind": "shortcut",
+                "title": "Zoom Pane",
+                "value": "⇧⌘↩"
               },
               {
                 "kind": "shortcut",
@@ -1899,7 +1914,7 @@
               {
                 "key": "cursor.style",
                 "kind": "choice",
-                "note": null,
+                "note": "Programs such as editors can still change it.",
                 "options": [
                   {
                     "title": "Block",
@@ -2035,7 +2050,7 @@
                 "value": false
               },
               {
-                "key": "sidebar.glass",
+                "key": "window.sidebar_glass",
                 "kind": "toggle",
                 "min_macos": 26,
                 "note": "Applies when tabs are on the side. Needs macOS 26 or later.",
@@ -2251,6 +2266,11 @@
                 "kind": "shortcut",
                 "title": "Equalize Panes",
                 "value": "⌃⌘="
+              },
+              {
+                "kind": "shortcut",
+                "title": "Zoom Pane",
+                "value": "⇧⌘↩"
               },
               {
                 "kind": "shortcut",

@@ -174,6 +174,17 @@ fn title_and_bell_events() {
     assert_eq!(t.title(), "win");
 }
 
+/// resize 结束同步更新，格子数没变、只改像素尺寸时也结束（和 libghostty 一样）。
+#[test]
+fn resize_ends_sync_output_even_without_grid_change() {
+    let mut t = term();
+    let mut size = config().size;
+    t.advance(b"\x1b[?2026h", Instant::now());
+    size.cell_width_px += 1;
+    t.resize(size);
+    assert_eq!(replies(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
+}
+
 #[test]
 fn sync_output_holds_snapshot_until_esu_or_timeout() {
     let mut t = term();
@@ -2697,6 +2708,104 @@ mod wrap_and_wide_fixes {
     }
 }
 
+/// 不 reflow 的 resize 把视口 pin 的列夹到最后一列（libghostty 相同，PL:2837-2839）。之后的 reflow
+/// 本来也会按源行宽度夹（reflow.rs 的 `Writer::row`），所以差分测试看不出来，这里直接查。
+#[test]
+fn viewport_pin_column_clamped_without_reflow() {
+    use kelp_core::ViewportScroll;
+    let mut t = term();
+    let size = |cols| GridSize {
+        cols,
+        rows: 5,
+        cell_width_px: 9,
+        cell_height_px: 18,
+    };
+    // 每行 30 个字，20 列时折成两行。
+    let text: String = (0..20)
+        .map(|i| format!("{i:02}{}\r\n", "x".repeat(28)))
+        .collect();
+    t.advance(text.as_bytes(), Instant::now());
+    // 视口顶行停在一个续行上，变宽后它并进上一行，pin 的列是 20。
+    t.scroll_viewport(ViewportScroll::Lines(3));
+    t.resize(size(40));
+    let pin = t.st.primary.viewport_pin();
+    assert_eq!(pin.col, 20);
+    // 关掉 DECAWM 再变窄：不 reflow，列夹到 9。
+    t.advance(b"\x1b[?7l", Instant::now());
+    t.resize(size(10));
+    let clamped = t.st.primary.viewport_pin();
+    assert_eq!((clamped.row, clamped.col), (pin.row, 9));
+}
+
+#[test]
+fn prompt_cleared_on_resize_by_default() {
+    let mut t = term();
+    let size = |cols| GridSize {
+        cols,
+        rows: 5,
+        cell_width_px: 9,
+        cell_height_px: 18,
+    };
+    let row = |t: &mut Terminal, y: usize| -> String {
+        let s = snap(t);
+        let text: String = s.rows[y].cells.iter().map(|c| c.ch).collect();
+        text.trim_end_matches([' ', '\0']).to_owned()
+    };
+    // Kelp 的 zsh 集成发不带参数的 133;A：没声明 redraw=，缺省按会重画处理，清掉提示符和输入。
+    t.advance(
+        b"out\r\n\x1b]133;A\x07$ \x1b]133;B\x07echo hi",
+        Instant::now(),
+    );
+    t.resize(size(40));
+    assert_eq!(row(&mut t, 0), "out");
+    assert_eq!(row(&mut t, 1), "");
+    // 光标回到命令输出里，再 resize 就不清。
+    t.advance(b"\x1b]133;C\x07\r\nresult", Instant::now());
+    t.resize(size(30));
+    assert_eq!(row(&mut t, 2), "result");
+}
+
+/// 起点所在的行已经修剪掉的选区参加 resize：起点先夹到最早一行的行首再换算，resize 之后还在最早
+/// 一行的行首（和画选区时的夹法一样）。
+#[test]
+fn pruned_selection_start_clamped_through_resize() {
+    use kelp_core::ViewportScroll;
+    use kelp_core::{SelectOp, SelectionKind, ViewPoint};
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 2 << 20,
+        ..config()
+    });
+    t.advance("old\r\n".repeat(20_000).as_bytes(), Instant::now());
+    t.scroll_viewport(ViewportScroll::Top);
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 0, col: 2 },
+        kind: SelectionKind::Char,
+    });
+    t.scroll_viewport(ViewportScroll::Bottom);
+    t.select(SelectOp::Update {
+        point: ViewPoint { row: 4, col: 3 },
+    });
+    let anchor = t.st.selection.unwrap().anchor.0;
+    let mut n = 0;
+    while t.st.screen().pages.first_stable() <= anchor {
+        t.advance(format!("\r\nnew{n}").as_bytes(), Instant::now());
+        n += 1;
+        assert!(n < 10_000);
+    }
+    // 只改行数（不 reflow）和变窄（reflow）。变宽时每行占的字节多，reflow 之后又会修剪，起点再次落在
+    // 修剪掉的行上，这里不比。
+    for (cols, rows) in [(20, 8), (12, 8)] {
+        t.resize(GridSize {
+            cols,
+            rows,
+            cell_width_px: 9,
+            cell_height_px: 18,
+        });
+        let first = t.st.screen().pages.first_stable();
+        assert_eq!(t.st.selection.unwrap().anchor, (first, 0), "{cols}x{rows}");
+    }
+}
+
 /// 快照里的光标形状和闪烁。
 fn cursor_style(t: &mut Terminal) -> (CursorShape, bool) {
     let mut snap = RenderSnapshot::default();
@@ -2757,4 +2866,191 @@ fn soft_and_full_reset_return_to_default_cursor_shape() {
         set_default_shape(&mut t, Underline);
         assert_eq!(cursor_style(&mut t), (Underline, false), "{reset:?}");
     }
+}
+
+/// `SelectOp::Arm` 记下的起点跟着内容走：按下以后来了输出、滚了视口、reflow，第一个 `Update` 选的
+/// 仍是按下时指着的字。
+#[test]
+fn armed_anchor_follows_content() {
+    use kelp_core::{SelectOp, SelectionKind, ViewportScroll};
+    let p = |row, col| ViewPoint { row, col };
+    let arm = |t: &mut Terminal, row, col| {
+        t.select(SelectOp::Arm {
+            point: p(row, col),
+            kind: SelectionKind::Char,
+        })
+    };
+    // 输出两行：dd 从第 3 行上移到第 1 行。
+    let mut t = term();
+    t.advance(b"aa\r\nbb\r\ncc\r\ndd\r\nee", Instant::now());
+    arm(&mut t, 3, 0);
+    t.advance(b"\r\nff\r\ngg", Instant::now());
+    t.select(SelectOp::Update { point: p(1, 1) });
+    assert_eq!(t.selection_text().as_deref(), Some("dd"), "输出");
+    // 往回滚两行：l5 从视口第 0 行下移到第 2 行。
+    let mut t = term();
+    let lines: String = (0..10).map(|i| format!("l{i}\r\n")).collect();
+    t.advance(lines.trim_end().as_bytes(), Instant::now());
+    arm(&mut t, 0, 0);
+    t.scroll_viewport(ViewportScroll::Lines(2));
+    t.select(SelectOp::Update { point: p(2, 1) });
+    assert_eq!(t.selection_text().as_deref(), Some("l5"), "滚动");
+    // 20 → 10 列：第 14 列的 e 折到第 1 行第 4 列。
+    let mut t = term();
+    t.advance(b"0123456789abcdef", Instant::now());
+    arm(&mut t, 0, 14);
+    t.resize(GridSize {
+        cols: 10,
+        ..config().size
+    });
+    t.select(SelectOp::Update { point: p(1, 5) });
+    assert_eq!(t.selection_text().as_deref(), Some("ef"), "reflow");
+}
+
+/// 只 `Arm` 不 `Update`：不画、不能复制。`Clear` 和 `Start` 丢掉没生效的起点；Block 起点遇到列数
+/// 变化丢掉，只改行数时留着。
+#[test]
+fn armed_anchor_is_not_a_selection_until_update() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let p = |row, col| ViewPoint { row, col };
+    let armed = |kind| {
+        let mut t = term();
+        t.advance(b"aa\r\nbb\r\ncc", Instant::now());
+        t.select(SelectOp::Arm {
+            point: p(0, 0),
+            kind,
+        });
+        t
+    };
+    let mut t = armed(SelectionKind::Char);
+    assert_eq!(snap(&mut t).selection, None);
+    assert_eq!(t.selection_text(), None);
+    assert!(!t.has_selection());
+    t.select(SelectOp::Update { point: p(1, 1) });
+    assert!(snap(&mut t).selection.is_some());
+    assert_eq!(t.selection_text().as_deref(), Some("aa\nbb"));
+    assert!(t.has_selection());
+
+    let mut t = armed(SelectionKind::Char);
+    t.select(SelectOp::Clear);
+    t.select(SelectOp::Update { point: p(1, 1) });
+    assert!(!t.has_selection(), "Clear 之后");
+
+    let mut t = armed(SelectionKind::Char);
+    t.select(SelectOp::Start {
+        point: p(2, 0),
+        kind: SelectionKind::Char,
+    });
+    t.select(SelectOp::Update { point: p(2, 1) });
+    assert_eq!(t.selection_text().as_deref(), Some("cc"), "Start 换掉起点");
+
+    let mut t = armed(SelectionKind::Block);
+    t.resize(GridSize {
+        rows: 6,
+        ..config().size
+    });
+    t.select(SelectOp::Update { point: p(1, 1) });
+    assert_eq!(t.selection_text().as_deref(), Some("aa\nbb"), "只改行数");
+    let mut t = armed(SelectionKind::Block);
+    t.resize(GridSize {
+        cols: 15,
+        ..config().size
+    });
+    t.select(SelectOp::Update { point: p(1, 1) });
+    assert!(!t.has_selection(), "Block 遇到列数变化");
+}
+
+/// 宿主在 resize 之前算的点行号可能出界（5 行变 3 行后发来第 4 行）：夹到最后一行，快照和复制一致。
+#[test]
+fn select_point_past_last_row_is_clamped() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let p = |row, col| ViewPoint { row, col };
+    let mut t = term();
+    t.advance(b"a\r\nb\r\nc\r\nd\r\ne", Instant::now());
+    t.resize(GridSize {
+        rows: 3,
+        ..config().size
+    });
+    t.select(SelectOp::Start {
+        point: p(0, 0),
+        kind: SelectionKind::Char,
+    });
+    t.select(SelectOp::Update { point: p(4, 0) });
+    let span = snap(&mut t).selection.expect("快照里有选区");
+    assert_eq!(span.end, p(2, 0));
+    assert_eq!(t.selection_text().as_deref(), Some("c\nd\ne"));
+}
+
+/// 没生效的起点所在的行被修剪掉、或被 ED 3 清掉时跟不住：之后的 `Update` 什么也不做（已生效的选区
+/// 这时夹到最早一行，见 `selection.rs` 的 `selection_bounds`）。
+#[test]
+fn armed_anchor_dropped_when_its_row_is_gone() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let p = |row, col| ViewPoint { row, col };
+    let lines: String = (0..3100).map(|i| format!("\r\nx{i}")).collect();
+    for kind in [
+        SelectionKind::Char,
+        SelectionKind::Line,
+        SelectionKind::Word,
+    ] {
+        let mut t = Terminal::new(TermConfig {
+            scrollback_bytes: 1,
+            ..config()
+        });
+        t.advance(b"START\r\nb\r\nc", Instant::now());
+        t.select(SelectOp::Arm {
+            point: p(0, 0),
+            kind,
+        });
+        t.advance(lines.as_bytes(), Instant::now());
+        t.select(SelectOp::Update { point: p(4, 1) });
+        assert!(!t.has_selection(), "修剪，{kind:?}");
+        assert_eq!(t.selection_text(), None, "修剪，{kind:?}");
+    }
+    let mut t = term();
+    t.advance(b"START\r\nb\r\nc\r\nd\r\ne", Instant::now());
+    t.select(SelectOp::Arm {
+        point: p(0, 0),
+        kind: SelectionKind::Char,
+    });
+    t.advance(b"\r\nf\r\ng\r\nh\r\n\x1b[3J", Instant::now());
+    t.select(SelectOp::Update { point: p(4, 1) });
+    assert!(!t.has_selection(), "ED 3");
+    assert_eq!(snap(&mut t).selection, None, "ED 3");
+}
+
+/// 没生效的起点跟着 IL、DL、局部滚动区里的 LF 走，和已生效的选区一样：被挪出动的那一段就丢掉。
+#[test]
+fn armed_anchor_follows_region_scrolls() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let p = |row, col| ViewPoint { row, col };
+    let after = |row, extra: &str, to: (u16, u16)| {
+        let mut t = term();
+        t.advance(b"a\r\nb\r\nSTART\r\nd\r\ne", Instant::now());
+        t.select(SelectOp::Arm {
+            point: p(row, 0),
+            kind: SelectionKind::Char,
+        });
+        t.advance(extra.as_bytes(), Instant::now());
+        t.select(SelectOp::Update {
+            point: p(to.0, to.1),
+        });
+        t.selection_text()
+    };
+    // 滚动区是第 2–4 行，LF 到底部：START 从第 2 行上移到第 1 行。
+    assert_eq!(
+        after(2, "\x1b[2;4r\x1b[4;1H\n", (1, 4)).as_deref(),
+        Some("START"),
+        "局部滚动"
+    );
+    // IL 在第 1 行插一行：START 下移到第 3 行。
+    assert_eq!(
+        after(2, "\x1b[2;1H\x1b[L", (3, 4)).as_deref(),
+        Some("START"),
+        "IL"
+    );
+    // DL 删掉 START 那一行：丢掉。
+    assert_eq!(after(2, "\x1b[3;1H\x1b[M", (3, 1)), None, "DL");
+    // IL 把最后一行的 e 推出屏幕：丢掉。
+    assert_eq!(after(4, "\x1b[1;1H\x1b[L", (3, 1)), None, "IL 推出底部");
 }

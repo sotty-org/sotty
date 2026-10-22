@@ -15,17 +15,18 @@ mod status;
 #[cfg(test)]
 mod tests;
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use kelp_core::{
     ClearOutcome, ClipboardKind, CursorShape, GridSize, HitInfo, Identity, KeyEvent, Modes,
-    MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, SelectOp, TermConfig,
-    TermEvent, TerminalCore, ViewPoint, ViewportScroll,
+    MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, SelectOp, SelectionKind,
+    TermConfig, TermEvent, TerminalCore, ViewPoint, ViewportScroll,
 };
 
 use crate::modes::{Mode, ModeSet};
 use crate::parser::Parser;
-use crate::storage::{FxHashMap, PageList, Tracked};
+use crate::storage::{Cell, FxHashMap, PageList, Semantic, Tracked};
 use screen::{Cursor, Screen};
 
 /// 解析器之外的全部状态。
@@ -64,8 +65,10 @@ pub(crate) struct State {
     sync_since: Option<Instant>,
     sync_timeout: Duration,
     now: Instant,
-    /// 视口底部离最新一行有多少行；0 表示跟随输出。
-    viewport_offset: usize,
+    prompt_redraw: PromptRedraw,
+    /// 主屏的视口停在哪。alt screen 没有 scrollback，视口总在底部；在 alt screen 上滚动、切屏都不动它，
+    /// 回到主屏时视口还在原处（libghostty 每个屏各有自己的视口，switchScreen 不动它）。
+    viewport: Viewport,
     scrollback_bytes: usize,
     /// REP 重复的字符。
     preceding: Option<char>,
@@ -94,7 +97,212 @@ pub(crate) struct State {
     apc_overflow: bool,
 }
 
+/// OSC 133;A 的 `redraw=`：resize 之后 shell 会不会重画提示符（libghostty 的 `shell_redraws_prompt`，
+/// 缺省是会）。会的话 resize 时清掉提示符和输入行，见 `State::clear_prompt_for_redraw`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptRedraw {
+    /// 整个提示符都重画（`redraw=1`，缺省）。
+    All,
+    /// 只重画最后一行（`redraw=last`，bash）。
+    Last,
+    /// 不重画（`redraw=0`）。
+    Off,
+}
+
+/// 视口的三种状态，照 libghostty 的 `PageList.viewport`（PL:690）。视口位置由状态算出来，不单独存：
+/// `Pin` 时视口顶行是主屏的视口 pin，新输出、修剪都不用改它。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Viewport {
+    /// 跟随输出。
+    Active,
+    /// 停在最顶上，scrollback 变长、被修剪也一直在顶上。
+    Top,
+    /// 视口顶行是视口 pin 所在的行。
+    Pin,
+}
+
 impl State {
+    /// 视口底部离最新一行有多少行；0 表示跟随输出。
+    fn viewport_offset(&self) -> usize {
+        if self.alt_active {
+            return 0;
+        }
+        let pages = &self.primary.pages;
+        let history = pages.history();
+        match self.viewport {
+            Viewport::Active => 0,
+            Viewport::Top => history,
+            Viewport::Pin => {
+                let top = (self.primary.viewport_pin().row - pages.first_stable()) as usize;
+                history.saturating_sub(top)
+            }
+        }
+    }
+
+    /// resize 之后，主屏的光标在提示符或输入区里（不在命令输出里）、shell 会重画时，清掉提示符：
+    /// `All` 从提示符的开头清到最后一行，`Last` 只清光标那一行。只清格子，行的标记（提示符、软换行）
+    /// 不动，也不删行，shell 重画时要用这些位置（libghostty 的 `clearPromptForRedraw`，Screen.zig:2287）。
+    /// 往上找不到提示符的开头就不清；提示符下面压着命令输出时也不清，见 `prompt_rows_hold_output`。
+    fn clear_prompt_for_redraw(&mut self) {
+        let Some(rows) = self.prompt_rows() else {
+            return;
+        };
+        if self.prompt_rows_hold_output(rows.clone()) {
+            return;
+        }
+        self.clear_rows(rows);
+    }
+
+    fn clear_rows(&mut self, rows: Range<usize>) {
+        let pages = &mut self.primary.pages;
+        let cols = pages.cols() as usize;
+        pages.for_rows_mut(rows, |mut r| r.fill(0, cols, Cell::BLANK));
+    }
+
+    /// `clear_prompt_for_redraw` 要清的行（主屏整个屏幕的行号），不清时是 `None`。
+    fn prompt_rows(&self) -> Option<Range<usize>> {
+        let screen = &self.primary;
+        if self.prompt_redraw == PromptRedraw::Off || screen.cursor.semantic == Semantic::Output {
+            return None;
+        }
+        let pages = &screen.pages;
+        let row = pages.history() + screen.cursor.y as usize;
+        match self.prompt_redraw {
+            PromptRedraw::Last => Some(row..row + 1),
+            _ => {
+                let start = selection::prompt_start(pages, row)?;
+                Some(start..pages.history() + self.rows as usize)
+            }
+        }
+    }
+
+    /// 要清的行里压着命令输出。标记只丢了一半时会这样，往上找到的提示符开头不是这次的，从那里清会把
+    /// 输出清掉。这时不清：libghostty 照清，这里有意不同（差异清单 prompt-redraw-keeps-output），丢输出比
+    /// 提示符没重画干净严重。算压着输出的有：
+    /// - 开头那一行下面的行里有输出文字：133;D 之后只发了 B、没发 A，或者提示符那一行被 DL 删掉了，中间
+    ///   夹着上一条命令的输出；
+    /// - 开头那一行里，第一个提示符或输入格之前有输出文字：输出末尾没换行就发了 B（`Last` 时光标那一行）
+    ///   或 133;P（P 不先 fresh-line）；
+    /// - 开头那一行里，输入文字之后有输出文字：133;C 没换行，命令的输出接在同一行上，之后只发了 B。
+    ///
+    /// 开头那一行的其余位置不查：133;A 可能写在一行原有的输出上，提示符后面残留着输出文字，还没输入时
+    /// 这些照清。用户输入了以后，残留的文字在输入后面，按第三条不清（libghostty 清）；这样不丢东西，只是
+    /// 提示符没重画干净。提示符之后没输入就开始输出（133;C 不换行）、之后只发 B 的，格子上和残留的文字
+    /// 分不出来，照清，和 libghostty 一样。
+    fn prompt_rows_hold_output(&self, rows: Range<usize>) -> bool {
+        let pages = &self.primary.pages;
+        let first = pages.row(rows.start).is_some_and(|(page, r)| {
+            let (mut prompt, mut input) = (false, false);
+            page.cells(r).iter().filter(|c| c.has_text()).any(|c| {
+                match c.semantic() {
+                    Semantic::Output => return !prompt || input,
+                    Semantic::Prompt => prompt = true,
+                    Semantic::Input => (prompt, input) = (true, true),
+                }
+                false
+            })
+        });
+        first
+            || (rows.start + 1..rows.end).any(|i| {
+                pages.row(i).is_some_and(|(page, r)| {
+                    page.cells(r)
+                        .iter()
+                        .any(|c| c.has_text() && c.semantic() == Semantic::Output)
+                })
+            })
+    }
+
+    /// 滚动视口，规则照 libghostty 的 `PageList.scroll`（PL:3296-3505）：只有进入或停在 `Pin` 时才挪
+    /// 视口 pin；滚到顶、回到底部只改状态，pin 留在原处。
+    fn scroll_viewport(&mut self, scroll: ViewportScroll) {
+        if self.alt_active {
+            return;
+        }
+        // 没有 scrollback 时视口总在底部（PL:3300）。
+        if !self.primary.pages.keeps_history() {
+            self.viewport = Viewport::Active;
+            return;
+        }
+        let pages = &self.primary.pages;
+        let (history, first) = (pages.history() as i64, pages.first_stable());
+        let last = history + self.rows as i64 - 1;
+        // 正数往上（往回看历史）。
+        let up = match scroll {
+            ViewportScroll::Lines(n) => n as i64,
+            ViewportScroll::Pages(n) => n as i64 * self.rows as i64,
+            ViewportScroll::Top => {
+                self.viewport = Viewport::Top;
+                return;
+            }
+            ViewportScroll::Bottom => {
+                self.viewport = Viewport::Active;
+                return;
+            }
+            ViewportScroll::PrevPrompt | ViewportScroll::NextPrompt => {
+                let dir = if scroll == ViewportScroll::PrevPrompt {
+                    -1
+                } else {
+                    1
+                };
+                // 提示符在活动区里就回到底部，否则 pin 到提示符那一行；找不到就不动（PL:3554-3561）。
+                match self.prompt_row(dir) {
+                    Some(row) if row as i64 >= history => self.viewport = Viewport::Active,
+                    Some(row) => {
+                        self.primary.viewport_pin = Tracked {
+                            row: first + row as u64,
+                            col: 0,
+                        };
+                        self.viewport = Viewport::Pin;
+                    }
+                    None => {}
+                }
+                return;
+            }
+        };
+        match self.viewport {
+            // 在顶上往上、在底部往下：不动。
+            Viewport::Top if up >= 0 => {}
+            Viewport::Active if up <= 0 => {}
+            // 已经 pin 住：只挪 pin 的行，列不变（upOverflow、downOverflow）。越过顶就到顶，进了活动区就
+            // 回到底部，这两种情况 pin 都不动。
+            Viewport::Pin => {
+                let pin = self.primary.viewport_pin();
+                let row = (pin.row - first) as i64 - up;
+                if row < 0 {
+                    self.viewport = Viewport::Top;
+                } else if row >= history {
+                    self.viewport = Viewport::Active;
+                } else if up != 0 {
+                    self.primary.viewport_pin = Tracked {
+                        row: first + row as u64,
+                        col: pin.col,
+                    };
+                }
+            }
+            // 从顶上或底部出发：从视口顶行的第 0 列挪，到头就停在头上。进了活动区算底部，停在第一行算
+            // 顶上，其余 pin 住（PL:3470-3503）。
+            Viewport::Top | Viewport::Active => {
+                let from = if self.viewport == Viewport::Top {
+                    0
+                } else {
+                    history
+                };
+                let row = (from - up).clamp(0, last);
+                if row >= history {
+                    self.viewport = Viewport::Active;
+                } else if row == 0 {
+                    self.viewport = Viewport::Top;
+                } else {
+                    self.primary.viewport_pin = Tracked {
+                        row: first + row as u64,
+                        col: 0,
+                    };
+                    self.viewport = Viewport::Pin;
+                }
+            }
+        }
+    }
+
     #[inline]
     fn screen(&self) -> &Screen {
         if self.alt_active {
@@ -185,7 +393,8 @@ impl Terminal {
                 sync_since: None,
                 sync_timeout: config.sync_timeout,
                 now: Instant::now(),
-                viewport_offset: 0,
+                prompt_redraw: PromptRedraw::All,
+                viewport: Viewport::Active,
                 scrollback_bytes: config.scrollback_bytes,
                 preceding: None,
                 links: Default::default(),
@@ -239,6 +448,50 @@ impl Terminal {
         let s = self.st.screen();
         let flags = s.pages.tail().rows[s.row_index(y)].flags;
         flags.contains(crate::storage::RowFlags::WRAP_CONT)
+    }
+
+    /// 现在 resize 的话，提示符会因为下面压着命令输出而不清（差异清单 prompt-redraw-keeps-output）。
+    /// resize 之后调用，说的就是刚才那次 resize 有没有因此不清：清了的话那些行已经空了。差分测试用。
+    #[doc(hidden)]
+    pub fn prompt_redraw_keeps_output(&self) -> bool {
+        self.st
+            .prompt_rows()
+            .is_some_and(|rows| self.st.prompt_rows_hold_output(rows))
+    }
+
+    /// 照 libghostty 清掉提示符，不管下面压没压着输出。随机差分在 [`Terminal::prompt_redraw_keeps_output`]
+    /// 之后调用，两边就一样了，可以接着比其余的部分。
+    #[doc(hidden)]
+    pub fn clear_prompt_ignoring_output(&mut self) {
+        if let Some(rows) = self.st.prompt_rows() {
+            self.st.clear_rows(rows);
+            self.st.full_damage = true;
+        }
+    }
+
+    /// 程序还没用 OSC 133;A 的 `redraw=` 声明过时，resize 要不要清掉提示符交给 shell 重画。缺省是要，
+    /// 和 Ghostty 一样；libghostty-vt 的 C API 缺省不要（c/terminal.zig:1044），差分测试用它对齐。
+    /// RIS 之后两边都回到"要"。
+    #[doc(hidden)]
+    pub fn set_prompt_redraw(&mut self, on: bool) {
+        self.st.prompt_redraw = if on {
+            PromptRedraw::All
+        } else {
+            PromptRedraw::Off
+        };
+    }
+
+    /// 视口顶行在整个屏幕（scrollback 加活动区）里的行号，和 libghostty 滚动条的 offset 一样。
+    #[doc(hidden)]
+    pub fn viewport_top(&self) -> usize {
+        self.history() - self.st.viewport_offset()
+    }
+
+    /// 选区的两端（anchor, head），不排序、不扩展，行号是整个屏幕里的行号。端点所在的行被修剪掉时
+    /// 夹到 (0, 0)，选区作废时返回 None。`Arm` 记下、还没生效的起点也返回（两端相同）。差分测试用。
+    #[doc(hidden)]
+    pub fn selection_ends(&self) -> Option<((usize, u16), (usize, u16))> {
+        self.st.selection_ends()
     }
 
     /// scrollback 行数（当前屏幕）。
@@ -337,14 +590,15 @@ impl TerminalCore for Terminal {
         let (cols, rows) = clamp_size(size.cols, size.rows);
         self.st.cell_px = (size.cell_width_px, size.cell_height_px);
         self.st.graphics.set_cell_px(self.st.cell_px);
+        // resize 结束同步更新（libghostty 的 ghostty_terminal_resize 也这样做）：程序收到
+        // SIGWINCH 后会整屏重画，旧的同步块没有意义了，而渲染端需要新尺寸的内容。格子数没变、只改了
+        // 像素尺寸时也结束（Terminal.zig:4116，在尺寸没变提前返回之前）。
+        self.st.sync_since = None;
+        self.st.modes.set(Mode::SyncOutput, false);
         if (cols, rows) == (self.st.cols, self.st.rows) {
             return;
         }
         let st = &mut self.st;
-        // resize 结束同步更新（libghostty 的 ghostty_terminal_resize 也这样做）：程序收到
-        // SIGWINCH 后会整屏重画，旧的同步块没有意义了，而渲染端需要新尺寸的内容。
-        st.sync_since = None;
-        st.modes.set(Mode::SyncOutput, false);
         // 只有主屏、并且 DECAWM 开着才 reflow（libghostty 相同）。
         let reflow = st.modes.get(Mode::Autowrap);
         for (alt, screen) in [(false, &mut st.primary), (true, &mut st.alt)] {
@@ -363,10 +617,52 @@ impl TerminalCore for Terminal {
             let anchors = st.graphics.anchors(alt);
             let first_anchor = tracked.len();
             tracked.extend(anchors.iter().map(|&(row, col)| Tracked { row, col }));
-            screen
-                .pages
-                .resize(cols, rows, reflow && !alt, &mut cursor, &mut tracked);
+            // 主屏的视口 pin 也是跟踪点：reflow 时它所在的行至少写一格，变矮时它所在的空行不去掉
+            // （PL:3222-3230）。从没滚动过时它在第一行第 0 列。
+            let pin_at = tracked.len();
+            if !alt {
+                tracked.push(screen.viewport_pin());
+            }
+            // 选区两端也跟着内容走（libghostty 的选区就是两个跟踪点）。已修剪的端点先夹到最早一行的行首，
+            // 和画选区时一样。
+            let sel_at = tracked.len();
+            let sel = st.selection.filter(|s| s.alt == alt);
+            if let Some(s) = sel {
+                let first = screen.pages.first_stable();
+                let clamp = |p: (u64, u16)| if p.0 < first { (first, 0) } else { p };
+                for (row, col) in [clamp(s.anchor), clamp(s.head)] {
+                    tracked.push(Tracked { row, col });
+                }
+            }
+            let pin = (!alt).then_some(pin_at);
+            let (_, pin_active) =
+                screen
+                    .pages
+                    .resize(cols, rows, reflow && !alt, &mut cursor, &mut tracked, pin);
             let top = active_top(&screen.pages);
+            if !alt {
+                // 不 reflow 时跟踪点的列不变，夹到最后一列（PL:2837-2839）。
+                let pin = tracked[pin_at];
+                screen.viewport_pin = Tracked {
+                    row: pin.row,
+                    col: pin.col.min(cols - 1),
+                };
+                // pin 落进了活动区（resize 中途或结束时）：回到底部（PL:1329-1334）。
+                if st.viewport == Viewport::Pin && (pin_active || pin.row >= top) {
+                    st.viewport = Viewport::Active;
+                }
+            }
+            if let (Some(sel), Some(s)) = (&mut st.selection, sel) {
+                // 不 reflow 时列不变，夹到最后一列。
+                let end = |t: Tracked| (t.row, t.col.min(cols - 1));
+                sel.anchor = end(tracked[sel_at]);
+                sel.head = end(tracked[sel_at + 1]);
+                // Block 选区在列数变了时清掉：reflow 之后矩形框住的是另一块内容
+                // （差异清单 block-selection-cleared-on-cols）。
+                if s.kind == SelectionKind::Block && cols != st.cols {
+                    st.selection = None;
+                }
+            }
             // 落到活动区以外（推进了 scrollback）的放到 (0,0)。之后如果有 pending wrap、而光标已经不在
             // 最后一列，取消 pending wrap 并右移一格；正好在最后一列（比如正好填满新的一行）时保留。
             // 这几条都跟 libghostty 的 `Screen.resize`。
@@ -395,7 +691,7 @@ impl TerminalCore for Terminal {
             }
             let moved: FxHashMap<(u64, u16), (u64, u16)> = anchors
                 .iter()
-                .zip(&tracked[first_anchor..])
+                .zip(&tracked[first_anchor..pin_at])
                 .map(|(&old, t)| (old, (t.row, t.col)))
                 .filter(|(old, new)| old != new)
                 .collect();
@@ -409,14 +705,12 @@ impl TerminalCore for Terminal {
         st.rows = rows;
         st.top = 0;
         st.bottom = rows - 1;
-        // tab stop：已有的列保留，新增的列按默认每 8 列一个。
-        let old_cols = st.tabs.len();
-        st.tabs.resize(cols as usize, false);
-        for (i, t) in st.tabs.iter_mut().enumerate().skip(old_cols) {
-            *t = i % 8 == 0;
+        st.clear_prompt_for_redraw();
+        // 列数变了，tab stop 重置成每 8 列一个，程序设过的都丢掉；只改行数时不动（libghostty 的
+        // Terminal.resize 相同，§7 决定 3）。
+        if st.tabs.len() != cols as usize {
+            st.tabs = default_tabs(cols);
         }
-        st.viewport_offset = 0;
-        st.selection = None;
         st.full_damage = true;
         st.events.push(TermEvent::Damage);
     }
@@ -480,20 +774,9 @@ impl TerminalCore for Terminal {
     }
 
     fn scroll_viewport(&mut self, scroll: ViewportScroll) {
-        let history = self.history();
-        let rows = self.st.rows as i64;
-        let cur = self.st.viewport_offset as i64;
-        let next = match scroll {
-            ViewportScroll::Lines(n) => cur + n as i64,
-            ViewportScroll::Pages(n) => cur + n as i64 * rows,
-            ViewportScroll::Top => history as i64,
-            ViewportScroll::Bottom => 0,
-            ViewportScroll::PrevPrompt => self.st.prompt_offset(-1).map_or(cur, |o| o as i64),
-            ViewportScroll::NextPrompt => self.st.prompt_offset(1).map_or(cur, |o| o as i64),
-        }
-        .clamp(0, history as i64) as usize;
-        if next != self.st.viewport_offset {
-            self.st.viewport_offset = next;
+        let before = self.st.viewport_offset();
+        self.st.scroll_viewport(scroll);
+        if self.st.viewport_offset() != before {
             self.st.full_damage = true;
             self.st.events.push(TermEvent::Damage);
         }

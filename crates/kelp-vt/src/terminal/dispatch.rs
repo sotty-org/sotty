@@ -457,6 +457,11 @@ impl State {
             }
             return;
         }
+        // 每个屏各有一个选区，切过去时清掉那个屏的；离开的屏的选区留着，照样跟着 resize，等切回去再清
+        // （libghostty 的 switchScreen，Terminal.zig:4870）。
+        if self.selection.is_some_and(|s| s.alt == on) {
+            self.selection = None;
+        }
         if on {
             if mode == Mode::AltScreenSave {
                 self.save_cursor();
@@ -483,7 +488,6 @@ impl State {
                 self.primary.pen_changed();
             }
         }
-        self.viewport_offset = 0;
         self.full_damage = true;
     }
 
@@ -531,7 +535,8 @@ impl State {
         self.cursor_shape = None;
         self.cursor_blink = false;
         self.sync_since = None;
-        self.viewport_offset = 0;
+        self.viewport = super::Viewport::Active;
+        self.prompt_redraw = super::PromptRedraw::All;
         self.preceding = None;
         self.modify_other_keys = 0;
         self.keypad_app = false;

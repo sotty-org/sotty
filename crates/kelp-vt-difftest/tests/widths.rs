@@ -6,7 +6,7 @@
 
 use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
-use kelp_vt_difftest::{Line, Reference, Wide};
+use kelp_vt_difftest::{Compare, Line, Reference, Wide, diff_dumps_of};
 
 const COLS: u16 = 8;
 const ROWS: u16 = 128;
@@ -56,6 +56,12 @@ fn check(mode: &str) {
             if k != g {
                 bad.push((*c, k, g));
             }
+        }
+        // 字宽一致时，整屏的格子、光标也要一致。两边都没有 scrollback（上限 0），不用比。
+        if bad.is_empty()
+            && let Some(d) = diff_dumps_of(&kelp, &dk, &ghostty, &dg, Compare::default()).first()
+        {
+            panic!("{mode:?}：{d}");
         }
     }
     let report: String = bad

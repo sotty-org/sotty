@@ -82,7 +82,7 @@
 - 菜单上的 key equivalent【实测，进程内合成 NSEvent 走 `NSMenu::performKeyEquivalent`，kelp-platform `tests/macos_menu.rs` 的做法，没提交】：
   - ⌘⇧D 要写成大写 "D" 加 Shift。写成 "d" 加 Shift 的话，按 ⌘⇧D 匹配不上（和 "<"、"{" 一样），按 ⌘D 反而会触发它（AppKit 不检查事件少了 Shift，kelp-e2 实测）；
   - ⌘⌥方向键、⌘⌃方向键、⌘⌃= 不会和 ⌘↑、⌘= 互相抢：Option、Control 是严格比的；
-  - AppKit 不检查事件少了 Shift：带 Shift 的 "{" 项，不带 Shift 的 "{" 事件也触发。所以 ⌘⇧↩ 装到菜单上的话，⌘↩ 也会放大。现在 Zoom Pane 的菜单项不显示快捷键，⌘⇧↩ 走键盘路径（`commands::key_equivalent`）。【待定】要在菜单上显示它，得由 kelp-platform 在 `NSMenuDelegate` 的 `menuHasKeyEquivalent:forEvent:target:action:` 里严格比较 Shift。
+  - AppKit 不检查事件少了 Shift：带 Shift 的 "{" 项，不带 Shift 的 "{" 事件也触发。所以 ⌘⇧↩ 装到菜单上的话，⌘↩ 也会放大。【已做】kelp-platform 的 `KelpMainMenu` 严格比较 Shift（kelp-shell.md §10.3），Zoom Pane 的菜单项显示 ⌘⇧↩。
 - 【待定】别的平台：命令表（`commands.rs`）在别的平台用 Ctrl+Shift，分屏的键要到做 Windows/Linux 时再定。
 - 方向键调整大小的规则：
   - 找焦点 pane 在这个方向上最近的、方向对得上的分隔线（← → 找 LeftRight，↑ ↓ 找 TopBottom）；
