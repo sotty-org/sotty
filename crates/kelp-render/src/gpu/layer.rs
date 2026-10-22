@@ -8,9 +8,6 @@
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_quartz_core::{CAMetalLayer, kCAGravityTopLeft};
 
-/// 改尺寸后保持同步 present 的时长：拖动是一串连续的尺寸变化，停下来以后再切回异步
-pub(crate) const RESIZE_SYNC: std::time::Duration = std::time::Duration::from_millis(300);
-
 /// 每次 `surface.configure` 之后调用（wgpu 的 configure 会把 colorspace 改回 nil）：
 /// - 新尺寸的帧画出来之前，旧帧贴在左上角显示，不拉伸；
 /// - colorspace 设成 sRGB：我们的颜色（主题、真彩色、图片纹理）都是按 sRGB 写的。SDK 头文件

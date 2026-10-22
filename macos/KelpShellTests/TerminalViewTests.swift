@@ -14,6 +14,7 @@ final class Recorder: TerminalInput {
     var buttons: [(press: Bool, button: UInt8, point: CGPoint, clicks: UInt8)] = []
     var moves: [CGPoint] = []
     var resizes: [(size: CGSize, scale: CGFloat)] = []
+    var liveResizes: [Bool] = []
     var onResize: () -> Void = {}
     /// 按键、预编辑、提交按顺序记成一行行文字（TextInputTests 用）。
     var log: [String] = []
@@ -63,6 +64,7 @@ final class Recorder: TerminalInput {
         resizes.append((size, scale))
         onResize()
     }
+    func liveResize(_ active: Bool) { liveResizes.append(active) }
 }
 
 @MainActor
@@ -143,6 +145,14 @@ final class TerminalViewTests: XCTestCase {
         view.viewDidChangeBackingProperties()
         XCTAssertEqual(view.metalLayer.contentsScale, window.backingScaleFactor)
         XCTAssertEqual(seen, window.backingScaleFactor, "set before Rust is told")
+    }
+
+    /// 拖窗口边缘的开始和结束交给 Rust（拖动期间网格贴左上角）。真的拖动要用户来做，这里直接调
+    /// AppKit 会调的那两个方法。
+    func testLiveResizeStartAndEndReachRust() {
+        view.viewWillStartLiveResize()
+        view.viewDidEndLiveResize()
+        XCTAssertEqual(recorder.liveResizes, [true, false])
     }
 
     func testMousePositionsAreTopLeftPoints() {

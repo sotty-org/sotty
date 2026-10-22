@@ -308,6 +308,21 @@ pub unsafe fn set_window_background(ns_view: NonNull<c_void>, rgb: [u8; 3], opac
     window.setBackgroundColor(Some(&color));
 }
 
+/// 用户是不是正在拖窗口边缘改尺寸（`NSView.inLiveResize`）。winit 没有 live resize 开始和结束的
+/// 事件，app 每轮读它：拖动期间网格不居中（kelp-render.md §5）。进出全屏、缩放按钮改尺寸时是
+/// false。不在主线程时是 false。
+///
+/// # Safety
+///
+/// `ns_view` 必须指向一个活着的 NSView。
+pub unsafe fn in_live_resize(ns_view: NonNull<c_void>) -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    // SAFETY: 调用方保证。
+    unsafe { view_ref(ns_view) }.inLiveResize()
+}
+
 /// Kelp 用到的辅助功能显示选项（系统设置 → 辅助功能 → 显示）。
 #[derive(Clone, Copy)]
 struct DisplayOptions {
