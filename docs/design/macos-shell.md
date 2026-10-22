@@ -501,7 +501,7 @@ Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.
 - (d) 按键写 PTY 不是效果，留在 Session 内部，按键的热路径不经过队列。
 - (e) 为什么不需要同步通知：Session 要的窗口几何（尺寸、缩放、标题栏度量）和全屏状态由前端推送进来，不用在借用期间去问；输入法的 `firstRectForCharacterRange` 由 Swift 用最近一次 `SET_IME_RECT` 缓存的值回答，不回调 Rust。所以通知晚到"这次调用返回之后"没有可见的差别，统一排队即可。
   - 例外，原则是"**Session 自己之后还会读回来的外部状态，写入必须同步**"：现在只有剪贴板写（复制选区、OSC 52、右键 Copy Link），是 Host 的同步方法 `clipboard_write`，不是效果。排进队列的话，同一批消息里先 ⌘C（或程序发 OSC 52）再 ⌘V，粘贴读到的是复制之前的内容（afb 复查 7.2 时发现）。剪贴板写不转 run loop、不回调 Session，符合 (c)。
-- 派发效果和执行同步调用时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。【已做】kelp-term 的 `sync::FairMutex` 拿锁时给本线程计数（`sync::held_here`），两处断言它是 0：appcore 里 Session 手里的 Host 包了一层 `host::Unlocked`，每次调 Host 前断言；kelp-ffi 派发效果前断言（`host::assert_no_kernel_lock`）。两边各有拿着锁调用时 panic 的测试。
+- 派发效果和执行同步调用时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。【已做】kelp-term 的 `sync::FairMutex` 拿锁时给本线程计数（`sync::held_here`），两处断言它是 0：appcore 里 Session 手里的 Host 包了一层 `host::Unlocked`，每次调 Host 前断言；kelp-ffi 派发效果前、每个 `kelp_*` 的 `entry` 里（Swift 调进来时）都断言（`host::assert_no_kernel_lock`）。两边各有拿着锁调用时 panic 的测试；`entry` 那一处要在主线程上调，panic 又出不了 `extern "C"`，所以 ffi.rs 的 `entry_rejects_a_held_terminal_lock` 起一个子进程，断言它拿着锁调 `kelp_window_has_selection` 时 abort，stderr 里有断言的消息（只在 debug 构建跑）。
 - 【已做】kelp-ffi：Session 放在 `RefCell` 里，同步回调期间调回 `kelp_*` 借不到，debug 构建 panic；派发中被调回时不嵌套派发；`tests/ffi.rs` 在主线程上经 C ABI 覆盖重入、在效果回调里释放窗口、wakeup 合并。
 
 **异步 confirm**（第 0 阶段就改，winit 前端也走同一套）：
