@@ -625,7 +625,7 @@ ui.text(origin /* 基线左端 */, "zsh — ~/项目", &TextStyle { font: UiFont
         TextLayout { max_width: Some(160.0), overflow: Overflow::Ellipsis });
 ui.push_clip(rect); /* ... */ ui.pop_clip();
 ui.hairline(rect, color);                          // 恰好 1 物理像素宽的分隔线
-ui.icon(rect, Icon::Close, color);                 // Close、Plus、Chevron、Dot、Warning（三角加叹号）、Unlocked（打开的挂锁，bypass 标记）
+ui.icon(rect, Icon::Close, color);                 // Close、Plus、Chevron、Dot、Warning（三角加叹号）、Unlocked（打开的挂锁，tab 栏现在不用）、Check（勾，看过的 done）
 let anim = ui.animated();                          // 动画区：单独的子列表
 anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时钟推进，见下
 ```
@@ -641,9 +641,10 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   | working | `Icon::Spinner`（3/4 圆弧，8 fps），放在动画区 |
   | blocked | `Icon::Dot`，强调色 |
   | done 且未读 | `Icon::Dot`，中性色 |
+  | done 已读 | `Icon::Check`，text_dim |
   | error | `Icon::Warning`（三角加叹号）：不只靠颜色区分，照顾色弱用户 |
   | 带进度 | tab 底部用 `rect` 画进度线 |
-  | idle、done 已读 | 不画 |
+  | idle | 不画 |
 
 - 阴影、渐变第一版不做。
 - **IME 预编辑按 pane**：`pane.set_preedit(Option<Preedit>)`；`renderer.ime_cursor_area(&pane) -> Rect`（逻辑像素，已经计入 grid_rect 的偏移和预编辑的宽度），app 直接交给 `Window::set_ime_cursor_area`。

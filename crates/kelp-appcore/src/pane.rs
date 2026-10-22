@@ -488,16 +488,17 @@ impl Pane {
             .min()
     }
 
-    /// tab 上的状态图标。idle 不显示；done 被看过以后不再显示。只用状态本身、不显示文字，
-    /// 所以直接读 `agent`，不必每帧每个 tab 都清理一遍文字。
+    /// tab 上的状态图标。idle 不显示；done 被看过以后换成淡色的勾（DoneSeen），到下一轮开始
+    /// 或者状态被清掉为止。只用状态本身、不显示文字，所以直接读 `agent`，不必每帧每个 tab 都
+    /// 清理一遍文字。
     pub fn tab_status(&self, now: std::time::Instant) -> Option<crate::tabbar::TabStatus> {
         use crate::tabbar::TabStatus;
         use kelp_agents::AgentState;
         let status = self.agent.status(now)?;
         match status.state {
             AgentState::Working => Some(TabStatus::Working),
-            AgentState::Blocked(_) => Some(TabStatus::Blocked),
-            AgentState::Done if self.done_seen == Some(status.since) => None,
+            AgentState::Blocked(reason) => Some(TabStatus::Blocked(reason)),
+            AgentState::Done if self.done_seen == Some(status.since) => Some(TabStatus::DoneSeen),
             AgentState::Done => Some(TabStatus::Done),
             AgentState::Error(_) => Some(TabStatus::Error),
             AgentState::Idle => None,
@@ -2451,19 +2452,38 @@ mod tests {
         run.pane
             .agent
             .on_report(Some(AgentState::Blocked(None)), None, t0);
-        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Blocked));
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Blocked(None)));
+        // 原因带到 tab 上（tooltip 分三种）。
+        let permission = Some(kelp_agents::BlockedReason::Permission);
+        run.pane
+            .agent
+            .on_report(Some(AgentState::Blocked(permission)), None, t0);
+        assert_eq!(
+            run.pane.tab_status(now),
+            Some(TabStatus::Blocked(permission))
+        );
         run.pane.agent.on_report(Some(AgentState::Idle), None, t0);
         assert_eq!(run.pane.tab_status(now), None, "idle shows nothing");
 
         run.pane.agent.on_report(Some(AgentState::Done), None, t0);
         assert_eq!(run.pane.tab_status(now), Some(TabStatus::Done));
         run.pane.mark_seen(now);
-        assert_eq!(run.pane.tab_status(now), None, "seen");
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::DoneSeen), "seen");
         // 下一轮又做完了：新的一次 done 要重新提醒。
+        let t1 = t0 + Duration::from_secs(5);
+        run.pane.agent.on_report(Some(AgentState::Done), None, t1);
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Done));
+        // 看过的勾留到下一轮开始，或者状态被清掉。
+        run.pane.mark_seen(now);
+        let t2 = t1 + Duration::from_secs(5);
         run.pane
             .agent
-            .on_report(Some(AgentState::Done), None, t0 + Duration::from_secs(5));
-        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Done));
+            .on_report(Some(AgentState::Working), None, t2);
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Working));
+        run.pane.agent.on_report(Some(AgentState::Done), None, t2);
+        run.pane.mark_seen(now);
+        run.pane.agent.on_report(Some(AgentState::Idle), None, t2);
+        assert_eq!(run.pane.tab_status(now), None, "cleared");
     }
 
     /// 审查要求：detail、name、session_id 在第一个显示它们的地方之前先清理。

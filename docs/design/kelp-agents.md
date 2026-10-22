@@ -98,9 +98,9 @@ tab 上的图标和以后的通知、会话面板都从这里派生，所以 age
 
 ## 5. 显示（在 kelp-app）
 
-- tab 图标：Working → spinner；Blocked（不管原因）→ 圆点；Done → 圆点（另一种颜色）；Error → 三角叹号；Idle 不显示（设计草案 §6.4）。
-- **bypass 标记**：前台的 agent 带着绕过权限确认的参数启动时，标题右边、关闭按钮左边显示一个图标（Icon::Unlocked，开着锁扣的挂锁，颜色 text_dim），悬停在图标上（只有图标本身）显示原生 tooltip "Permissions Bypassed"。只看进程探测到的 argv，不读任何配置文件；和状态无关，没有任何状态信号时也显示，agent 退出时消失。tooltip 每轮事件之后按指针位置和当前布局重算，tab 关闭、切换后不残留。
-- **done 的已读**：按这次 done 开始的时间记录"看过了"。tab 在用户眼前（活动 tab 且窗口有焦点）时自动标记；同一次 done 不再显示，下一轮的 done 时间不同，会重新提醒。不用"看过就清状态"，因为状态本身还要给会话面板、`session list` 用。
+- **tab 图标**（用户 2026-10-22 定，图标、tooltip 和布局的全表见 kelp-app.md §6.4）：图标在 tab 右边、关闭按钮左边，标题从左边内边距直接开始。Working → spinner；Blocked（不管原因）→ 圆点；没看过的 Done → 圆点（另一种颜色）；看过的 Done → 淡色的勾（`Icon::Check`，text_dim）；Error → 三角叹号；Idle 不显示，标题可以占到图标的位置。
+- **bypass**：前台的 agent 带着绕过权限确认的参数启动时，不再单独画图标（原来的挂锁去掉了，用户觉得用处不大），只在有状态图标时写进图标的 tooltip，另起一行 "Permissions bypassed"。Idle 时没有图标，bypass 也看不出来。只看进程探测到的 argv，不读任何配置文件；agent 退出后不再说。tooltip 每轮事件之后按指针位置和当前布局重算，tab 关闭、切换后不残留。
+- **done 的已读**：按这次 done 开始的时间记录"看过了"。tab 在用户眼前（活动 tab 且窗口有焦点）时自动标记；看过以后圆点换成淡色的勾，直到下一轮开始（Working）或者状态被清掉才消失；下一轮的 done 时间不同，会重新用圆点提醒。规则 4 不变：agent 退出时保留 Done / Error，勾也跟着留下。不用"看过就清状态"，因为状态本身还要给会话面板、`session list` 用。
 - detail（比如 Claude 的 "approve Bash: python3 x.py"）、name、session_id 都来自终端里的程序或它写的文件，显示前必须清理：去掉控制字符和 bidi 等看不见的字符、把换行压成空格、截断（`sanitize::detail_for_display`）。app 里读状态一律经过 `Pane::agent_status(now)`，它返回清理过的副本。tooltip 以后再接。
 
 ## 6. 没做的

@@ -2947,7 +2947,7 @@ impl Session {
         );
     }
 
-    /// 按现在的指针位置、tab 布局和各 tab 的 bypass 标记设置原生 tooltip。每轮事件之后都调
+    /// 按现在的指针位置、tab 布局和各 tab 的状态设置原生 tooltip。每轮事件之后都调
     /// （见 `about_to_wait`），所以 tab 关闭、切换、布局变化、agent 退出之后不会残留。
     fn update_tooltip(&mut self) {
         let Some(w) = &self.window else { return };
@@ -2962,16 +2962,23 @@ impl Session {
             return;
         }
         let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
-        let bypass: Vec<bool> = self
+        // 和 tab 栏画的同一份汇总（`tab_shown`），图标画出来是什么，tooltip 就说什么。
+        let now = Instant::now();
+        let tips: Vec<Option<&'static str>> = self
             .tabs
             .iter()
             .map(|id| {
-                self.panes
-                    .focused(id)
-                    .is_some_and(|p| p.exited.is_none() && p.bypass())
+                let shown = self.tab_shown(id, now);
+                TabItem {
+                    title: String::new(),
+                    status: shown.status,
+                    exited: shown.exited,
+                    bypass: shown.bypass,
+                }
+                .tooltip()
             })
             .collect();
-        let want = tabbar::tooltip_at(&layout, &bypass, pointer);
+        let want = tabbar::tooltip_at(&layout, &tips, pointer);
         if want == w.tooltip {
             return;
         }
@@ -4042,14 +4049,12 @@ impl Session {
         self.redraw();
     }
 
-    /// `tab` 的标题在 `layout` 里画在哪（有 bypass 标记时右边让给它）。tab 不在了时为 None。
+    /// 就地改名的输入框放在 `tab` 的标题区的哪里。tab 不在了时为 None。一直给状态图标留着
+    /// 位置：agent 的状态随时会变，图标出现、消失时输入框不挪，也就不会因为"标题挪了位置"
+    /// 被提交。
     fn title_rect(&self, layout: &tabbar::Layout, tab: TabId) -> Option<Rect> {
         let i = self.tabs.iter().position(|t| t == tab)?;
-        let bypass = {
-            let shown = self.tab_shown(tab, Instant::now());
-            shown.bypass && !shown.exited
-        };
-        layout.tabs.get(i).map(|t| t.title_for(bypass))
+        layout.tabs.get(i).map(|t| t.title_for(true))
     }
 
     fn renamed(&mut self, tab: TabId, name: &str, prefill: &str) {
@@ -7597,6 +7602,47 @@ mod tests {
         assert_eq!(badge(&mut app).as_deref(), Some("1"), "one tab, not two");
     }
 
+    /// 状态图标的 tooltip 按 tab 栏画的那份汇总：有状态时说状态，agent 绕过权限确认时加一行；
+    /// Idle 时没有图标，也就没有 tooltip，bypass 看不出来。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_status_icon_tooltip_mentions_bypass() {
+        use kelp_agents::AgentState;
+        use kelp_agents::process::DetectedAgent;
+        let clip = clipboard();
+        let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        // 不再 render、tick：那会跑进程探测，发现不是 agent，把状态清掉。
+        let detected = DetectedAgent {
+            kind: kelp_agents::AgentKind::Claude,
+            pid: 10,
+            version: None,
+            bypass: true,
+        };
+        h.app.panes.get_mut(tab.pane).unwrap().agent.on_detected(
+            Some(detected),
+            None,
+            Instant::now(),
+        );
+        report(&mut h.app, tab.pane, AgentState::Working);
+        let icon = {
+            let w = h.app.window.as_ref().unwrap();
+            tab_layout(w, h.app.tabs.len(), h.app.tabs.active_index()).tabs[0].icon
+        };
+        h.app.pointer = Some((
+            f64::from(icon.x + icon.w / 2.0),
+            f64::from(icon.y + icon.h / 2.0),
+        ));
+        let tip = |app: &mut Session| {
+            app.update_tooltip();
+            app.window.as_ref().unwrap().tooltip
+        };
+        assert_eq!(tip(&mut h.app), Some("Working\nPermissions bypassed"));
+        report(&mut h.app, tab.pane, AgentState::Idle);
+        assert_eq!(tip(&mut h.app), None);
+    }
+
     /// 放大时藏起来的 pane 算没在看：它的 Done 不算已读，进角标。还原放大（焦点没变）露出它
     /// 以后就算看过了。
     #[test]
@@ -7619,7 +7665,7 @@ mod tests {
         assert_eq!(badge(&mut h.app).as_deref(), Some("1"));
         h.app.perform(Action::ZoomPane);
         assert_eq!(h.app.panes.focused_id(hidden.tab), Some(zoomed.pane));
-        assert_eq!(status(&h.app), None);
+        assert_eq!(status(&h.app), Some(TabStatus::DoneSeen));
         assert_eq!(badge(&mut h.app), None);
     }
 
@@ -10797,7 +10843,7 @@ mod tests {
         let first = |app: &Session| {
             let w = app.window.as_ref().unwrap();
             let l = tab_layout(w, app.tabs.len(), app.tabs.active_index());
-            (l.area, l.tabs[0].title)
+            (l.area, l.tabs[0].title_for(true))
         };
         let (area, title) = first(&h.app);
         assert!(!visible_in(area, title), "the first tab is scrolled away");
@@ -10883,7 +10929,7 @@ mod tests {
         h.app.render();
         let title = {
             let w = h.app.window.as_ref().unwrap();
-            tab_layout(w, h.app.tabs.len(), h.app.tabs.active_index()).tabs[0].title
+            tab_layout(w, h.app.tabs.len(), h.app.tabs.active_index()).tabs[0].title_for(true)
         };
         let at = (title.x + 4.0, title.y + title.h / 2.0);
         edits(&mut h.app);
@@ -10911,6 +10957,30 @@ mod tests {
         assert_eq!(pane.title, "work");
         assert_eq!(h.app.renaming_tab(), None);
         assert_eq!(h.app.tab_bar_model().renaming, None);
+    }
+
+    /// 改名时 agent 的状态变了，状态图标出现又消失：输入框不挪，不提交。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn renaming_survives_a_status_change() {
+        use kelp_agents::AgentState;
+        let clip = clipboard();
+        let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        let id = begin(&mut h.app, tab.tab);
+        for state in [AgentState::Working, AgentState::Idle] {
+            report(&mut h.app, tab.pane, state);
+            h.app.tick(Instant::now());
+            h.app.render();
+            assert!(
+                !edits(&mut h.app).iter().any(|e| matches!(e, Edit::End(..))),
+                "rename ended"
+            );
+        }
+        assert_eq!(h.app.renaming_tab(), Some(tab.tab));
+        h.app
+            .main_message(MainMsg::InlineEditEnded { id, text: None });
     }
 
     /// 和 Finder 一样，点了别处、执行命令、切 tab、窗口失焦、标题挪了位置都提交；每次编辑只发
@@ -10988,8 +11058,10 @@ mod tests {
     }
 
     /// 端到端（真 kelp-vt、真 PTY）：Claude Code 风格的标题，先 `Claude Code`，过一会儿换成
-    /// 会话主题，主题那一条是单独的一块输出，之后不再有输出（录制 claude-2.kelprec 里就是这样，
-    /// 2.1.304 的 OSC 0 以 BEL 结尾，前后不在同步更新块里）。tab 上显示的要是主题。
+    /// 会话主题，主题那一条是单独的一块输出，之后不再有输出。tab 上显示的要是主题。标题字符串
+    /// 是照 Claude Code 的格式造的（✳ 前缀、主题、" | 用户名"），不是录制里的原样；"OSC 0 以
+    /// BEL 结尾、前后不在同步更新块里、之后没有输出"是看录制 claude-2.kelprec（2.1.304）时的
+    /// 观察，【待验证】没有逐字节核对。
     #[test]
     #[cfg(target_os = "macos")]
     fn an_agent_title_set_after_the_last_output_reaches_the_tab() {

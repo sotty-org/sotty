@@ -383,7 +383,12 @@ fn icon_row(scale: f64) -> (usize, usize, Vec<u8>, Vec<[usize; 4]>) {
         Icon::Warning,
         Icon::Unlocked,
     ];
-    let (w, h) = (ICONS.len() as f32 * 20.0 + 4.0, 24.0);
+    icons_drawn(scale, &ICONS)
+}
+
+/// 把 `icons` 排成一排画出来，返回值同 [`icon_row`]。
+fn icons_drawn(scale: f64, icons: &[Icon]) -> (usize, usize, Vec<u8>, Vec<[usize; 4]>) {
+    let (w, h) = (icons.len() as f32 * 20.0 + 4.0, 24.0);
     let (pw, ph) = ((w as f64 * scale) as u32, (h as f64 * scale) as u32);
     let mut r = Renderer::new_offscreen(
         GpuContext::new().unwrap(),
@@ -404,7 +409,7 @@ fn icon_row(scale: f64) -> (usize, usize, Vec<u8>, Vec<[usize; 4]>) {
     );
     let s = scale as f32;
     let mut rects = Vec::new();
-    for (i, icon) in ICONS.into_iter().enumerate() {
+    for (i, &icon) in icons.iter().enumerate() {
         let rect = Rect::new(8.0 + i as f32 * 20.0, 6.0, 12.0, 12.0);
         ui.icon(rect, icon, colors.text_dim);
         rects.push([
@@ -520,6 +525,29 @@ fn unlocked_icon_is_open_and_crisp_at_1x_and_2x() {
         );
         save_sized(name, w, &img);
         golden(name, w, img.len() / 4 / w, &img);
+    }
+}
+
+/// 勾：底点偏左，右边那一笔比左边高，看得出是勾而不是 V 或者叉。
+#[test]
+fn check_icon_is_a_tick_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, rects) = icons_drawn(scale, &[Icon::Check]);
+        let theme = RenderConfig::default().theme.ui;
+        let [x0, y0, iw, ih] = rects[0];
+        let inked = |x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            Rgba::new(img[i], img[i + 1], img[i + 2], 255) != theme.tab_bar_bg
+        };
+        // 每一列墨迹最上面的一行
+        let tops: Vec<(usize, usize)> = (x0..x0 + iw)
+            .filter_map(|x| (y0..y0 + ih).find(|&y| inked(x, y)).map(|y| (x, y)))
+            .collect();
+        assert!(tops.len() >= iw / 2, "{scale}x 勾几乎没画出来: {tops:?}");
+        let (bottom_x, _) = *tops.iter().max_by_key(|&&(_, y)| y).unwrap();
+        let (left, right) = (tops[0], *tops.last().unwrap());
+        assert!(bottom_x < x0 + iw / 2, "{scale}x 底点不在左半边: {tops:?}");
+        assert!(right.1 < left.1, "{scale}x 右边那一笔不比左边高: {tops:?}");
     }
 }
 

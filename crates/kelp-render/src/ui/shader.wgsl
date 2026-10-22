@@ -42,6 +42,7 @@ const UNLOCKED: u32 = 6u;
 const CLOSE: u32 = 7u;
 const PLUS: u32 = 8u;
 const CHEVRON: u32 = 9u;
+const CHECK: u32 = 10u;
 const TAU: f32 = 6.2831853;
 
 @vertex
@@ -172,6 +173,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let a = vec2<f32>(-k, -k * 0.4);
         let b = vec2<f32>(0.0, k * 0.4);
         let c = vec2<f32>(k, -k * 0.4);
+        d = min(sd_segment(q, a, b), sd_segment(q, b, c));
+    } else if (kind == CHECK) {
+        // 短边从左边往下到偏左的底点，长边从底点往右上
+        let a = vec2<f32>(-k, 0.0);
+        let b = vec2<f32>(-k * 0.3, k * 0.7);
+        let c = vec2<f32>(k, -k * 0.65);
         d = min(sd_segment(q, a, b), sd_segment(q, b, c));
     }
     return premul(in.color, cov(d - sw * 0.5));
