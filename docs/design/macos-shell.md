@@ -627,13 +627,14 @@ Swift 调进 Rust 的其他入口：
      - `resources_dir/shell-integration/zsh/.zshrc` 要存在；
      - `cli_path` 要是普通文件，而且不是 `current_exe` 自己；
      - 不合格就写一条 warn，warn 里带上宿主给的路径，值记成 None，不再按 `current_exe` 推断，和现在"在 .app 里不回退"的规则一致。
-  4. **`CARGO_MANIFEST_DIR` 回退只在 `debug_assertions` 下编译**：
-     - release 构建不在 .app 里运行时（比如 `cargo run --release`）没有 shell integration，warn 写明原因是"release 构建只在 app bundle 里找脚本"；
-     - 性能测量用打好的包，或者用 shell integration 有没有都一样的负载，所以不受影响；
+  4. **`CARGO_MANIFEST_DIR` 回退不进打包构建**（2026-10-22 kelp-f6 改定，原来是"只在 `debug_assertions` 下编译"）：
+     - 原来的做法会让用户日常用的 `cargo run -p kelp-app --release`（不在 .app 里）没有 shell integration，所以改看是不是打包构建：`package-macos.sh` 构建时设 `KELP_PACKAGED=1`，`option_env!("KELP_PACKAGED")` 为 None 时才编进 crate 目录；
+     - 打包构建不在 .app 里运行时没有 shell integration，warn 写明原因是"打包构建只在 app bundle 里找脚本"；
      - 做完以后删掉 `package-macos.sh` 里 strings 检查对这一处的放行。
   5. 第 6 阶段换成 xcodebuild 以后，`cargo build -p kelp-ffi -p kelp-cli` 照样带上 `package-macos.sh` 的 `--remap-path-prefix` 参数。
 - **分工**：
   - kelp-e2：kelp-appcore 的 `Paths`、`bin_dir::setup` 的签名和两边的单元测试；Swift 端取 Bundle 路径；Xcode 的拷贝阶段（§4.1）；
+    - 【已做】`Paths`（`kelp-appcore/src/paths.rs`）、`bin_dir::setup(cli)`、`find_zsh_dir` 的回退做成参数（打包构建传 None，见第 4 条的改动），`package-macos.sh` 的放行已删。过渡：Session 在 `new` 里先用 `Paths::infer()` 填，由 kelp-99 改成从参数传；
   - kelp-99：kelp-ffi 解析 `argv_json` 里的 `paths`，Session 持有 `Paths`；
   - 先定下 `Paths` 的签名，两边并行做。
 - **测试**（都不开窗口，只用临时目录，不碰 HOME）：
@@ -955,4 +956,4 @@ scripts/macos-dev.sh [debug|release] [--run]
     - 第 0 阶段按 7 步做（§5）。
 12. **spike 先合进 main**，过渡期由 winit 前端用它开 Settings 和 Import，第 5 阶段并进 Swift 工程后删掉（§2.2）。
 13. **预编辑宽度**：第 2 阶段由内核给出（`TerminalCore::measure_text`，按当前 2027 状态返回每簇的结束字节和宽度），不单独修 kelp-render 的 `clusters()`。接口原则上批准，签名到第 2 阶段再定（§5、`docs/research/preedit-width.md`）。
-14. **资源路径由宿主显式传入**（§3.9）：appcore 的 `Paths`，经 `argv_json` 传，不加 C 结构体，不用全局 `set_dir`；宿主给的路径不合格时 warn、不回退；`CARGO_MANIFEST_DIR` 回退只在 debug 构建里编译。分工：kelp-e2 做 appcore、Swift 和 Xcode 部分，kelp-99 做 kelp-ffi 和 Session 部分。
+14. **资源路径由宿主显式传入**（§3.9）：appcore 的 `Paths`，经 `argv_json` 传，不加 C 结构体，不用全局 `set_dir`；宿主给的路径不合格时 warn、不回退；`CARGO_MANIFEST_DIR` 回退不进打包构建（`KELP_PACKAGED`）。分工：kelp-e2 做 appcore、Swift 和 Xcode 部分，kelp-99 做 kelp-ffi 和 Session 部分。
