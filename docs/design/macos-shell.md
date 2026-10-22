@@ -314,13 +314,17 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 - `kelp_app_free` 不能在效果回调里调；`QUIT` 收到后投到下一轮 run loop 再释放。
 - 【已做】第二组（手动验收之前，ABI 版本 2；kelp-f6 同意，2026-10-22）：
   - `SHOW_DIALOG` 的数据是 `kelp_dialog_s{id, json}`。JSON 有两种：确认框 `{"kind":"confirm","title","body","confirm","cancel"}`，提示 `{"kind":"notice","title","body"}`。
-  - sheet 收起时回报：确认框调 `kelp_dialog_result(win, id, answer)`，提示调 `kelp_sheet_ended(win, id)`。这两个函数只往主线程队列发消息，任何回调里都能调，包括挂不上 sheet 时在 `SHOW_DIALOG` 的效果回调里当场回报。
+  - sheet 收起时回报：确认框调 `kelp_dialog_result(app, id, answer)`，提示调 `kelp_sheet_ended(app, id)`（ABI 3 起传 app，见下一条）。这两个函数只往主线程队列发消息，任何回调里都能调，包括挂不上 sheet 时在 `SHOW_DIALOG` 的效果回调里当场回报。
   - `DISMISS_DIALOG` 的数据是 `data.id`。kelp-ffi 发出它以后，替 Swift 报一次取消，和 winit 前端的做法一样。
   - `kelp_app_should_terminate`：问过了（发过 `QUIT`）或者没有任务在跑时，返回 NOW；否则返回 LATER，确认框和 `REPLY_TERMINATE` 都在调用返回之后的 tick 里发。
     - 【事实】Apple 文档：返回 LATER 后，AppKit 在 `NSModalPanelRunLoopMode` 里跑 run loop（`NSApplication.TerminateReply.terminateLater` 页）。
     - 【事实】Cocoa 的 common modes 默认包含 default、modal、event tracking 三种（《Threading Programming Guide》Run Loops 一章）。
     - 所以 wakeup 的 source 和 tick 的定时器要注册在 common modes 上，头文件里写了。
   - `kelp_window_close_requested`：转给 `Session::close_requested`。
+- 【已做】afb 复查第二轮的建议（ABI 版本 3；kelp-f6 同意，2026-10-22）：
+  - 只往队列发消息的函数传 app 和 id，作用在某个窗口上的同步调用才传 window：`kelp_dialog_result(app, id, answer)`、`kelp_sheet_ended(app, id)`。窗口释放以后 sheet 的完成回调晚到时，不会用到已经释放的窗口句柄；id 对应的窗口已经不在时 Session 记 warn 后丢掉。
+  - `kelp_window_free` 时窗口上挂着的确认按取消回答（`Session::detach_window`），等着答复的系统退出在返回前收到 `REPLY_TERMINATE(false)`。以前确认连同窗口一起丢掉，AppKit 会一直等 LATER 的答复。
+  - 持锁断言下放到 appcore：Session 手里的 Host 包一层 `host::Unlocked`，每次调用前断言这个线程没拿着终端内核的锁，appcore 自己的测试也能查到。kelp-ffi 里的断言保留。
   - Swift 侧（`macos/KelpShell/Dialog.swift`、`Runtime.swift`）：
     - 挂不上就当场回报（确认框按取消）：窗口不在屏幕上也没有最小化、挂着别人的 sheet、JSON 不对。回报传 app 句柄，不传窗口：窗口释放以后收起的 sheet 照样回报，Rust 发现 id 对应的窗口已经没了就丢掉；app 释放以后不再回报。
     - 挂着的是自己刚收起的 sheet（DISMISS 之后、或者用户刚点了按钮，收起动画还没完）时，新来的先记下，等完成回调或 `didEndSheet` 通知时再挂（ac9 复查：否则挂着粘贴确认时按 ⌘Q，退出确认会被当场答成不退）。
@@ -410,7 +414,7 @@ Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.
 - 结果回来时重新校验前提（比如要关的 tab 还在不在），不成立就当取消。tab 关掉时，针对它的确认（关它、往里粘贴、给它改名）收起，按取消处理；切走 tab 时撤掉粘贴确认。
 - 退出确认也走这条路：`applicationShouldTerminate` 返回 `.terminateLater`，Rust 用排队效果 `REPLY_TERMINATE{ok}` 回复。
 - 只是告知的提示（配置问题、缺字体、GPU 丢失、Settings 打不开、移动 tab 失败）和确认框排同一个队：一个窗口一次只挂一个 sheet，前端收起时回报，Rust 再发下一个，不依赖 AppKit 怎么排 sheet。同一种提示还在排队时用新的内容换掉旧的；正在显示的不动。
-- 回报的约定：确认框只经 `kelp_dialog_result(win, id, …)` 回报，提示只经 `kelp_sheet_ended(win, id)` 回报；用 `kelp_sheet_ended` 回报确认框是前端的错，debug 构建断言。sheet 的 id 在整个进程里递增，多窗口时 (窗口, id) 也不会撞号。
+- 回报的约定：确认框只经 `kelp_dialog_result(app, id, …)` 回报，提示只经 `kelp_sheet_ended(app, id)` 回报；用 `kelp_sheet_ended` 回报确认框是前端的错，debug 构建断言。sheet 的 id 在整个进程里递增，多窗口时 (窗口, id) 也不会撞号。
 - 确认在问时（正在显示或者在排队）不接受新的粘贴，记一条 debug：sheet 是 key window，菜单不会拦 Paste，不拦的话有风险的粘贴会换掉正在问的确认（换掉系统的退出就等于答复不退），没风险的会直接写进 sheet 后面的程序。改名输入框里的 ⌘V 走输入框自己的 `paste:`，不受影响。
 - 日志和 Debug 里不打粘贴原文、链接全文和改名的标题：粘贴、标题只给字节数，链接只给 scheme 和长度（`sanitize::uri_for_log`）。
 - 状态机在 appcore 的 `dialog`（`Sheets`），winit 前端已经接上（第 0 阶段第 6 步）。

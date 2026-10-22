@@ -475,12 +475,12 @@ pub unsafe extern "C" fn kelp_window_close_requested(win: *mut Window) {
 
 /// # Safety
 ///
-/// 同 [`kelp_window_free`]。可以在任何回调里调。
+/// 同 [`kelp_app_free`]。可以在任何回调里调，窗口释放以后也可以。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_dialog_result(win: *mut Window, id: u64, answer: u8) {
+pub unsafe extern "C" fn kelp_dialog_result(app: *mut App, id: u64, answer: u8) {
     entry("kelp_dialog_result", (), || {
         // SAFETY: 调用方保证。
-        if let Some((a, _)) = unsafe { window_ref(win, "kelp_dialog_result") } {
+        if let Some(a) = unsafe { app_ref(app, "kelp_dialog_result") } {
             a.dialog_result(id, answer);
         }
     })
@@ -488,12 +488,12 @@ pub unsafe extern "C" fn kelp_dialog_result(win: *mut Window, id: u64, answer: u
 
 /// # Safety
 ///
-/// 同 [`kelp_window_free`]。可以在任何回调里调。
+/// 同 [`kelp_dialog_result`]。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_sheet_ended(win: *mut Window, id: u64) {
+pub unsafe extern "C" fn kelp_sheet_ended(app: *mut App, id: u64) {
     entry("kelp_sheet_ended", (), || {
         // SAFETY: 调用方保证。
-        if let Some((a, _)) = unsafe { window_ref(win, "kelp_sheet_ended") } {
+        if let Some(a) = unsafe { app_ref(app, "kelp_sheet_ended") } {
             a.sheet_ended(id);
         }
     })
@@ -736,8 +736,8 @@ mod tests {
             kelp_window_resize: fn(*mut Window, f64, f64, f64) -> ();
             kelp_window_set_titlebar: fn(*mut Window, *const KelpTitlebar) -> ();
             kelp_window_close_requested: fn(*mut Window) -> ();
-            kelp_dialog_result: fn(*mut Window, u64, u8) -> ();
-            kelp_sheet_ended: fn(*mut Window, u64) -> ();
+            kelp_dialog_result: fn(*mut App, u64, u8) -> ();
+            kelp_sheet_ended: fn(*mut App, u64) -> ();
             kelp_window_set_focus: fn(*mut Window, bool) -> ();
             kelp_window_set_occluded: fn(*mut Window, bool) -> ();
             kelp_window_key: fn(*mut Window, *const KelpKey) -> bool;

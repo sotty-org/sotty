@@ -324,10 +324,12 @@ impl App {
         Some(id)
     }
 
-    /// 同步放掉窗口的渲染器（`kelp_window_free`）。之后给它的效果丢掉。
+    /// 同步放掉窗口的渲染器（`kelp_window_free`）。之后给它的效果丢掉。窗口上挂着的确认
+    /// Session 按取消回答，系统发起的退出因此有一个 REPLY_TERMINATE，当场派发。
     pub fn detach_window(&self, id: WindowId) {
         self.with_session((), |s| s.detach_window(id));
         self.windows.borrow_mut().retain(|w| w.id != id);
+        self.settle();
     }
 
     /// 后台线程的消息、到点的定时事情、每轮的同步（`kelp_app_tick`）。返回距下次醒来的时间。

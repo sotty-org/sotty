@@ -664,7 +664,7 @@ esac
         let mut titles = vec![json["title"].clone()];
         let mut shown = notice;
         let (quit, json) = loop {
-            unsafe { kelp_sheet_ended(win, shown) };
+            unsafe { kelp_sheet_ended(app, shown) };
             let (id, json) = wait_dialog(app);
             if json["kind"] != "notice" {
                 break (id, json);
@@ -703,8 +703,8 @@ esac
 
         // 取消关 tab：什么也不发生。之后 Swift 的完成回调晚到的那次（过期的 id）也没有副作用。
         unsafe {
-            kelp_dialog_result(win, close, ANSWER_CANCEL);
-            kelp_dialog_result(win, quit, ANSWER_CANCEL);
+            kelp_dialog_result(app, close, ANSWER_CANCEL);
+            kelp_dialog_result(app, quit, ANSWER_CANCEL);
             kelp_app_tick(app, null_mut());
         }
         let seen = take_seen();
@@ -716,10 +716,10 @@ esac
 
         // 关窗：问。在 SHOW_DIALOG 的效果回调里当场确认（挂不上时就这样回报），下一次 tick
         // 收到 QUIT。之后的 applicationShouldTerminate: 不再问。
-        let handle = win as usize;
+        let handle = app as usize;
         set_hook(move |seen| {
             if let Some((id, _)) = &seen.dialog {
-                unsafe { kelp_dialog_result(handle as *mut Window, *id, ANSWER_CONFIRM) };
+                unsafe { kelp_dialog_result(handle as *mut App, *id, ANSWER_CONFIRM) };
             }
         });
         unsafe { kelp_window_close_requested(win) };
@@ -735,6 +735,29 @@ esac
             kelp_window_free(win);
             kelp_app_free(app);
         }
+        drop(layer);
+
+        // Dock 的 Quit 在等确认时窗口被释放：kelp_window_free 里当场答复不退。之后 sheet 的
+        // 完成回调晚到（传 app，窗口已经没了）：Rust 丢掉，不 panic，也不退出。
+        env.set_mode("busy");
+        let (app, win, layer) = started(env, &env.args, 0x57);
+        assert_eq!(unsafe { kelp_app_should_terminate(app) }, TERMINATE_LATER);
+        let (quit, json) = wait_dialog(app);
+        assert_eq!(json, quit_dialog());
+        take_seen();
+        unsafe { kelp_window_free(win) };
+        let seen = take_seen();
+        let replies: Vec<_> = seen.iter().filter_map(|s| s.ok).collect();
+        assert_eq!(replies, [false], "{seen:?}");
+        unsafe {
+            kelp_dialog_result(app, quit, ANSWER_CONFIRM);
+            kelp_sheet_ended(app, quit + 1);
+            kelp_app_tick(app, null_mut());
+        }
+        let seen = take_seen();
+        assert!(seen.iter().all(|s| s.ok.is_none()), "{seen:?}");
+        assert!(seen.iter().all(|s| s.tag != EFFECT_QUIT), "{seen:?}");
+        unsafe { kelp_app_free(app) };
         drop(layer);
     }
 }

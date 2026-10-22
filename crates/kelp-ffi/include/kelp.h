@@ -12,6 +12,9 @@
  * - 同步回调（clipboard_*）在 Rust 借用内部状态期间调用：里面不能调回 kelp_*，也不能转
  *   run loop。debug 构建检测到就 panic。kelp_dialog_result 和 kelp_sheet_ended 例外：它们只往
  *   队列里发消息，任何回调里都可以调。
+ * - 句柄：只往队列里发消息的函数传 app（kelp_app_t）和 id，作用在某个窗口上的同步调用才传
+ *   window（kelp_window_t）。这样窗口释放以后迟到的回报（sheet 的完成回调等）不会用到已经
+ *   释放的窗口句柄；id 对应的窗口已经不在时 Rust 记 warn 后丢掉。
  * - 传进来的指针（字符串、结构体）只在这次调用期间有效，Rust 要用会自己拷贝。效果里的指针只在
  *   这次 effect 回调期间有效。
  * - 枚举值和结构体只追加、不重排。改了 ABI 就加 KELP_ABI_VERSION。
@@ -29,7 +32,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 2
+#define KELP_ABI_VERSION 3
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -342,7 +345,8 @@ typedef struct {
 kelp_window_t kelp_window_new(kelp_app_t app, const kelp_window_config_s *cfg, void *win_ud);
 /* 同步释放渲染器。返回后不会再有带这个 win_ud 的回调，view 可以释放了。在
  * windowWillClose 里调。效果回调里可以调；同步回调里不行（渲染器放不掉）：debug 构建 panic，
- * release 构建 abort。 */
+ * release 构建 abort。窗口上挂着的确认按取消回答：等着答复的系统退出在返回前收到
+ * REPLY_TERMINATE(ok = false)（在效果回调里调时，由外层这次派发接着发）。 */
 void kelp_window_free(kelp_window_t win);
 void *kelp_window_userdata(kelp_window_t win);
 
@@ -382,11 +386,13 @@ void kelp_window_close_requested(kelp_window_t win);
 
 /* 确认框收起了，answer 是 KELP_ANSWER_*（不认识的值按取消）。sheet 的完成回调里调，挂不上时
  * 在 SHOW_DIALOG 的效果回调里调。只往队列里发消息，不碰内部状态，所以任何回调里都可以调；
- * Rust 在下一次 tick 处理，接着可能发下一个 SHOW_DIALOG。 */
-void kelp_dialog_result(kelp_window_t win, uint64_t id, uint8_t answer);
-/* 提示收起了。和 kelp_dialog_result 一样只发消息。用它回报确认框是 Swift 的错，debug 构建在
- * 下一次 tick 时 panic。 */
-void kelp_sheet_ended(kelp_window_t win, uint64_t id);
+ * Rust 在下一次 tick 处理，接着可能发下一个 SHOW_DIALOG。窗口释放以后也可以调：
+ * kelp_window_free 时挂着的确认 Rust 已经按取消回答了（系统发起的退出答复不退），迟到的回报
+ * Rust 记 warn 后丢掉。 */
+void kelp_dialog_result(kelp_app_t app, uint64_t id, uint8_t answer);
+/* 提示收起了。和 kelp_dialog_result 一样只发消息，窗口释放以后也可以调。用它回报确认框是
+ * Swift 的错，debug 构建在下一次 tick 时 panic。 */
+void kelp_sheet_ended(kelp_app_t app, uint64_t id);
 
 /* 窗口是不是 key window（windowDidBecomeKey / DidResignKey）。 */
 void kelp_window_set_focus(kelp_window_t win, bool focused);
