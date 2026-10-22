@@ -242,7 +242,8 @@ impl State {
         }
         self.scrollback_erased = false;
         // REP 重复的是收到的字符，按那时的字符集重新转换（xterm 的 lastchar、libghostty 的
-        // previous_char 都是转换之前的）。
+        // previous_char 都是转换之前的）。挂着 SS2/SS3 时 REP 会用掉这次切换，这一点只和 libghostty
+        // 一致：xterm 的 REP 直接用 GL，不碰单次切换（charproc.c CASE_REP）。
         let raw = c;
         let c = self.screen_mut().charsets.take().map(c);
         let clusters = self.modes.get(Mode::GraphemeCluster);

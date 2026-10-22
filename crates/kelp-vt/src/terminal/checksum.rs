@@ -306,6 +306,14 @@ mod tests {
     }
 
     #[test]
+    fn trim_keeps_only_the_first_cell_of_the_rect() {
+        // 第一行一格都没写过，第一格的"算空格"也不带到第二行：第二行开头的空格照样省略。
+        let mut t = term();
+        feed(&mut t, "\x1b[2;1H a");
+        assert_eq!(sum(&mut t, POSITIVE, "1;1;2;10"), chars("a"));
+    }
+
+    #[test]
     fn resets_restore_the_dec_checksum() {
         let mut t = term();
         for reset in ["\x1bc", "\x1b[!p"] {

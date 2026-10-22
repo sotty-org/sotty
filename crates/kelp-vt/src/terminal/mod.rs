@@ -511,6 +511,9 @@ impl Terminal {
 
     /// 应答 DECRQCRA（矩形区域的校验和），默认不应答：程序可以一格一格地算校验和，把屏幕上的内容
     /// （包括别的程序的输出）读回去。不应答时 XTCHECKSUM 也忽略。RIS 不改这一项。
+    ///
+    /// 只给一致性测试（esctest、差分测试）打开。一条请求只有几个字节，算的量却和矩形一样大：复查员实测
+    /// 200×50 的屏幕上 1 MiB 的请求要算 4.62 s，攒下 2.9 MB 应答。
     pub fn set_checksum_reports(&mut self, on: bool) {
         self.st.checksum_reports = on;
     }
