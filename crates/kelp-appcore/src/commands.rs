@@ -607,7 +607,6 @@ pub static COMMANDS: &[Command] = &[
             &[],
         ),
     ),
-    // ⌘⇧↩ 不装到菜单上（见 key_equivalent），走键盘路径。
     when(
         When::HasTab,
         cmd(
@@ -933,12 +932,6 @@ pub fn menu_bar() -> MenuBarSpec {
 }
 
 fn key_equivalent(chord: &Chord) -> Option<KeyEquivalent> {
-    // AppKit 按字符匹配 key equivalent，事件少了 Shift 也算命中（合成 NSEvent 实测："{" 加
-    // Shift 的项，不带 Shift 的 "{" 也触发）。Shift 改变不了的键装上去的话，不带 Shift 的
-    // 那个组合也被菜单吃掉：⌘⇧↩ 会连 ⌘↩ 一起拿走。这种不显示在菜单上，留给键盘路径。
-    if chord.key == ChordKey::Named(NamedKey::Enter) && chord.mods.contains(Modifiers::SHIFT) {
-        return None;
-    }
     let key = match chord.key {
         ChordKey::Char(c) => c.to_owned(),
         // AppKit 的功能键码位（NSPageUpFunctionKey 等）。
@@ -1553,8 +1546,19 @@ mod tests {
             (down.key.as_str(), down.command, down.shift),
             ("D", true, true)
         );
-        // ⌘⇧↩ 不装到菜单上，免得 ⌘↩ 也被菜单吃掉
-        assert_eq!(mac_shortcut(Action::ZoomPane), None);
+        // ⌘⇧↩ 也装到菜单上。AppKit 不比 Shift，⌘↩ 不被它吃掉靠 kelp-platform 的
+        // KelpMainMenu 严格比较（tests/macos_menu.rs）。
+        let zoom = mac_shortcut(Action::ZoomPane).unwrap();
+        assert_eq!(
+            (
+                zoom.key.as_str(),
+                zoom.command,
+                zoom.shift,
+                zoom.option,
+                zoom.control
+            ),
+            ("\r", true, true, false, false)
+        );
     }
 
     /// ⌃⌘S，在 View 菜单里紧跟 Toggle Full Screen；按住不重复（不然会一直开开关关）。
