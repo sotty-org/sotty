@@ -40,8 +40,8 @@ public func kelpSettingsOpen(_ json: UnsafePointer<CChar>, _ callback: KelpSetti
             }
             settingsWindow = window
         }
-        if show {
-            settingsWindow?.makeKeyAndOrderFront(nil)
+        if show, let settingsWindow {
+            showSettingsWindow(settingsWindow)
         }
     }
 }

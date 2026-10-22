@@ -66,8 +66,8 @@ final class SettingsWindowController {
             self.model = model
             self.window = window
         }
-        if showsWindow {
-            window?.makeKeyAndOrderFront(nil)
+        if showsWindow, let window {
+            showSettingsWindow(window)
         }
     }
 

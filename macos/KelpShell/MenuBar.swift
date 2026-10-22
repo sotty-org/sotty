@@ -388,7 +388,8 @@ enum MenuKeys {
         return responder
     }
 
-    /// key window。测试里窗口不能成为 key window，换成正在编辑的窗口。
+    /// key window（Runtime 判断 key window 是不是终端窗口也用它）。测试里窗口不能成为 key
+    /// window，换成要当 key window 的那个。
     static var keyWindow: @MainActor () -> NSWindow? = { NSApp.keyWindow }
 
     /// 正在派发的事件是不是按键的自动重复。用鼠标点菜单时当前事件不是按键，isARepeat 只能对按键
