@@ -13,7 +13,7 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationSplitView {
-            Sidebar(model: model)
+            SettingsSidebar(model: model)
                 .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 260)
         } detail: {
             detail
@@ -47,7 +47,7 @@ private func icon(_ page: String) -> String {
     }
 }
 
-struct Sidebar: View {
+struct SettingsSidebar: View {
     @ObservedObject var model: SettingsModel
 
     var body: some View {

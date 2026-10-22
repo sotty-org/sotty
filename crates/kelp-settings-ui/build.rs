@@ -1,4 +1,7 @@
-//! 用 swiftc 把 `swift/` 编成静态库，链接进最终的可执行文件。不是 macOS 时什么都不做。
+//! 用 swiftc 把设置窗口的 Swift 代码编成静态库，链接进最终的可执行文件。不是 macOS 时什么都不做。
+//! 窗口和界面在 `macos/KelpShell/` 下，和 Swift 外壳共用一份源码（[`SOURCES`]）；这个 crate 自己
+//! 只有 `swift/Settings.swift` 里的 C 入口。第 6 阶段 winit 前端退役时，这个 crate 连同 build.rs
+//! 一起删掉（`docs/design/macos-shell.md` §5）。
 //!
 //! Swift 运行时和 SwiftUI 都是系统自带的（`/usr/lib/swift`、`/System/Library/Frameworks`），
 //! 不打包进 app。Swift 的目标文件里带着自动链接的指令，链接器按它找到这些库；这里只给出
@@ -17,11 +20,14 @@ const MIN_MACOS: &str = "14.0";
 /// swiftc 最多跑这么久。卡住时（比如 Xcode 在等许可协议、模块缓存被锁）不让构建一直挂着。
 const SWIFTC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
+/// 相对 crate 目录。除了入口，都是和 Swift 外壳共用的文件：它们不 import CKelp（外壳的 C 模块），
+/// 这里也就不需要它。外壳里新加的设置窗口文件要加进这个列表。
 const SOURCES: &[&str] = &[
     "swift/Settings.swift",
-    "swift/State.swift",
-    "swift/Pages.swift",
-    "swift/ImportPage.swift",
+    "../../macos/KelpShell/SettingsModel.swift",
+    "../../macos/KelpShell/SettingsState.swift",
+    "../../macos/KelpShell/SettingsPages.swift",
+    "../../macos/KelpShell/SettingsImportPage.swift",
 ];
 
 /// 链接时的最低系统低于 12（rustc 默认 11.0，日常的 cargo build 就是这样）时，链接器按 SDK 里

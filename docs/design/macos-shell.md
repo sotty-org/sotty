@@ -225,7 +225,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - 第 6 阶段之后，macOS 部分（AppKit 补丁）随 winit 的 macOS 路径一起删掉；
   - spec 类型提前挪进 `kelp-appcore`；
   - `open_in_text_editor` 是纯 Rust，也挪过去。
-- **kelp-settings-ui**（spike，41dbd28b、a8dc7cb4）：orchestrator 决定先合进 main，过渡期由 winit 前端用它开 Settings 和 Import。第 5 阶段把它的 Swift 代码并进 macOS 工程，这个 crate 随后删掉：在 B 下由 Swift 拥有窗口，不再需要 Rust 去开 Swift 窗口。过渡期它只链进 kelp-app，不能和 `libkelp_ffi.a` 一起链进 Swift app（§6 第 5 项）。
+- **kelp-settings-ui**（spike，41dbd28b、a8dc7cb4）：orchestrator 决定先合进 main，过渡期由 winit 前端用它开 Settings 和 Import。第 5 阶段把它的 Swift 代码并进 macOS 工程（已做：源码在 `macos/KelpShell/Settings*.swift`，这个 crate 的 build.rs 直接编那几个共用文件，过渡期只有一份源码），这个 crate 第 6 阶段随 winit 前端一起删掉（orchestrator 定）：在 B 下由 Swift 拥有窗口，不再需要 Rust 去开 Swift 窗口。过渡期它只链进 kelp-app，不能和 `libkelp_ffi.a` 一起链进 Swift app（§6 第 5 项）。
 - **依赖检查**：`kelp-appcore` 和 `kelp-ffi` 的依赖图里不能出现 `winit` 和 `objc2-app-kit`。用 `cargo metadata` 写成测试或检查脚本，第 0 阶段第 1 步就加上。
 
 ### 2.3 kelp-app 现有文件的归属
@@ -1019,7 +1019,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 | **3 菜单、提示框、Dock、退出** | 按 `kelp_app_menu_spec` 建 NSMenu，加 validate；右键菜单；sheet 形式的确认、提示、改名；Dock 角标和跳动；`applicationShouldTerminate`；tooltip、光标形状；Services 和最低限度的无障碍；剪贴板改用 NSPasteboard；拖放 | §5.1 清单里第 3 阶段的各项全部可用；进程内测试覆盖菜单快捷键匹配（照 `tests/macos_menu.rs`） | kelp-e2 | 1.5–2 周 |
 | **4a tab 栏、侧栏、标题栏原生化（玻璃）** | 原生 tab 栏和侧栏（§1.4），`TABS_CHANGED` 和 tab 操作的 ABI（选中、新建、关闭、改名、拖动排序、右键菜单）；tab 位置和 `sidebar_width` 随配置推给 Swift；原生标题栏（删掉标题栏几何推送和拖动补丁）；全屏；macOS 26+ 用系统组件得到 Liquid Glass，14/15 退回 `NSVisualEffectView` 或纯色（`docs/research/liquid-glass.md`）；Session 在 Swift 前端不再生成 tab 栏的 UiList | tab 状态图标（图标、位置、tooltip 和已读的勾照 kelp-app.md §6.4）、拖动排序、改名、溢出、左右侧栏都和现在一致；VoiceOver 能读 tab；改尺寸时原生 tab 栏和 Metal 内容对齐（§6 第 9 项）；安静窗口测量玻璃侧栏放在 Metal 层旁边相对纯色的代价（liquid-glass.md §5 的 B 对 A） | kelp-e2（Swift），kelp-99（`TABS_CHANGED` 和 tab 的 ABI） | 2–2.5 周 |
 | **4b 多窗口** | Rust 侧支持多个窗口（现在只有一个窗口，`app.rs:2804`；Session API 已经按 `WindowId`，§3.1）；`NEW_WINDOW` 效果；每个窗口一套 4a 的 tab 栏和侧栏 | 新建、关闭多个窗口；每个窗口的 tab、焦点、菜单状态各自正确；退出时按窗口确认 | kelp-99（多窗口模型），kelp-e2（Swift） | 1–1.5 周 |
-| **5 Settings** | 把 kelp-settings-ui 的 Swift 代码并进工程，接 `kelp_config_*`；删掉 kelp-settings-ui crate | ⌘, 打开 Settings；修改后走 reload 路径生效；cargo 构建不再需要 swiftc | kelp-e2 | 0.5–1 周（不含 Settings 页面本身的功能） |
+| **5 Settings** | 把 kelp-settings-ui 的 Swift 代码并进工程，接 `kelp_config_*`（§3.6）；kelp-settings-ui crate 留给 winit 前端，第 6 阶段再删 | ⌘, 打开 Settings；修改后走 reload 路径生效；第 6 阶段删掉 crate 后 cargo 构建不再需要 swiftc | kelp-e2 | 0.5–1 周（不含 Settings 页面本身的功能） |
 | **6 切换默认入口** | §5.1 清单全部通过；`package-macos.sh` 改成 Swift 顶层；删掉 kelp-platform 的 AppKit 部分和 kelp-app 的 macOS 补丁；文档和 AGENTS.md 的日常命令改掉 | 打包产物签名校验通过；用户用 Swift 版日常使用一周没有回退；Win/Linux 前端在 macOS 上仍能编译、能跑 | orchestrator 统筹，kelp-e2 负责打包 | 1 周 |
 
 **4a 和第 1–3 阶段的依赖**（kelp-b1 整理，kelp-99 已确认并补充）：

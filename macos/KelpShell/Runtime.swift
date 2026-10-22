@@ -16,6 +16,8 @@ final class Runtime {
     private(set) var app: kelp_app_t?
     let context = HostContext()
     private(set) var windows: [TerminalWindowController] = []
+    /// 设置窗口（⌘, 的 OPEN_SETTINGS_WINDOW），第一次打开时建。
+    private(set) lazy var settings = SettingsWindowController(runtime: self)
     /// QUIT、REPLY_TERMINATE 时调。测试换成记录调用的闭包：真的 terminate 会把 xctest 进程退掉。
     var terminate: @MainActor () -> Void = { NSApp.terminate(nil) }
     var replyToTerminate: @MainActor (Bool) -> Void = {
@@ -95,6 +97,7 @@ final class Runtime {
 
     /// 释放全部窗口和 app。之后不会再有回调（后台线程上可能还有一个 clipboard_read_png，它不碰 app）。
     func shutdown() {
+        settings.shutdown()
         for window in windows {
             window.detach()
         }
@@ -156,8 +159,9 @@ final class Runtime {
             NSApp.requestUserAttention(.informationalRequest)
         case KELP_EFFECT_OPEN_TEXT_EDITOR:
             openInTextEditor(effect.data.string)
+        case KELP_EFFECT_OPEN_SETTINGS_WINDOW:
+            settings.open()
         default:
-            // OPEN_SETTINGS_WINDOW 在后面的阶段接。
             return false
         }
         return true

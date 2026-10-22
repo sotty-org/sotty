@@ -1,10 +1,6 @@
-// 设置窗口（docs/design/settings-window.md、docs/research/settings-pages.md）。Rust 经 C ABI 调
-// 进来，见 src/lib.rs。
-//
-// 这里只负责画：显示什么由 Rust 决定（kelp-appcore 的 settings 模块），整窗的状态编成 JSON 交过来
-// （kelp_settings_open、kelp_settings_update）；改设置、按按钮之类的操作编成 JSON 事件经回调发
-// 回去，Rust 处理完再调 kelp_settings_update。给用户看的文案都在 Rust 一侧写好，这里不拼字符串。
-// 只有侧栏选了哪一页、搜索框里的字是 Swift 自己的状态。
+// kelp-settings-ui 的入口：Rust（winit 前端）经 C ABI 调进来开设置窗口，见 src/lib.rs。窗口和界面
+// 在 macos/KelpShell/ 下和 Swift 外壳共用（SettingsModel.swift 等，build.rs 一起编），这里只有
+// @_cdecl 的入口和测试钩子。第 6 阶段随这个 crate 一起删掉（docs/design/macos-shell.md §5）。
 //
 // 字符串的内存：两个方向都是"调用方拥有，只在这次调用里有效"。
 // - Rust → Swift：`json` 是 Rust 的 CString，调用返回前 Swift 用 String(cString:) 拷一份；
@@ -17,119 +13,9 @@ import SwiftUI
 /// Rust 给的回调，参数是一段 JSON（UTF-8，NUL 结尾）。
 public typealias KelpSettingsCallback = @convention(c) (UnsafePointer<CChar>) -> Void
 
-/// 搜索结果的一行：一页，或者某页里的一个设置项。
-struct SearchResult: Identifiable, Equatable {
-    /// 设置项是 [`rowID`]，整页是页的 id。
-    var id: String
-    var page: String
-    var pageTitle: String
-    var title: String
-}
-
-/// 表单里一行的 id，搜索结果跳过去时用。
-func rowID(_ page: Page, _ section: PageSection, _ item: Item) -> String {
-    "\(page.id)/\(section.title)/\(item.title)"
-}
-
-final class SettingsModel: ObservableObject {
-    @Published var state = WindowState()
-    /// 侧栏选中的页。
-    @Published var page: String? = "general"
-    @Published var query = ""
-    /// 从搜索结果跳过去的那一行，高亮一会儿。
-    @Published var highlight: String?
-    private var callback: KelpSettingsCallback
-
-    init(json: String, callback: @escaping KelpSettingsCallback) {
-        self.callback = callback
-        update(json: json, callback: callback)
-    }
-
-    /// 每次 open 都用新的状态和回调：窗口关了只是隐藏，再打开时 Rust 会重新读配置、重新探测。
-    func update(json: String, callback: @escaping KelpSettingsCallback) {
-        self.callback = callback
-        update(json: json)
-    }
-
-    func update(json: String) {
-        let next = WindowState.decode(json)
-        if next != state {
-            state = next
-        }
-    }
-
-    /// 改一项。`value` 是 Bool、Double、String、[String] 或 [String: String]。
-    func set(_ key: String, _ value: Any) {
-        send(["action": "set", "key": key, "value": value])
-        // Rust 拒绝时状态不变，控件也要回到原值：强制重画一次。
-        objectWillChange.send()
-    }
-
-    /// 窗口回到前面时：配置文件可能在编辑器里改过。
-    func refresh() {
-        send(["action": "refresh"])
-    }
-
-    func select(_ index: Int) {
-        send(["action": "select", "index": index])
-    }
-
-    func chooseFile(_ path: String) {
-        send(["action": "choose_file", "path": path])
-    }
-
-    func importNow() {
-        send(["action": "import"])
-    }
-
-    /// "Open Settings File" 按钮。
-    func openSettingsFile() {
-        send(["action": "open_settings_file"])
-    }
-
-    func reveal() {
-        guard let path = state.import.status?.reveal else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-    }
-
-    /// 搜索框里的字出现在页名、设置项的名字、说明或值（快捷键、说明文字）里的。
-    var results: [SearchResult] {
-        let query = query.trimmingCharacters(in: .whitespaces)
-        guard !query.isEmpty else { return [] }
-        let matches = { (text: String?) in text?.localizedCaseInsensitiveContains(query) ?? false }
-        var results: [SearchResult] = []
-        for page in state.pages {
-            if matches(page.title) {
-                results.append(SearchResult(id: page.id, page: page.id, pageTitle: page.title, title: page.title))
-            }
-            for section in page.sections {
-                for item in section.items
-                where matches(item.title) || matches(item.note) || matches(item.value?.string) {
-                    results.append(SearchResult(
-                        id: rowID(page, section, item), page: page.id, pageTitle: page.title, title: item.title))
-                }
-            }
-        }
-        return results
-    }
-
-    /// 点了搜索结果：换到那一页，滚到那一行并高亮。
-    func jump(_ result: SearchResult) {
-        page = result.page
-        guard result.id != result.page else { return }
-        highlight = result.id
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            if self?.highlight == result.id { self?.highlight = nil }
-        }
-    }
-
-    private func send(_ event: [String: Any]) {
-        guard
-            let data = try? JSONSerialization.data(withJSONObject: event, options: [.sortedKeys]),
-            let text = String(data: data, encoding: .utf8)
-        else { return }
-        text.withCString { callback($0) }
-    }
+/// 事件经 Rust 的回调交回去。Rust 在回调里调 kelp_settings_update 给新的状态。
+private func sender(_ callback: @escaping KelpSettingsCallback) -> (String) -> Void {
+    { text in text.withCString { callback($0) } }
 }
 
 @MainActor private var settingsWindow: NSWindow?
@@ -142,19 +28,11 @@ public func kelpSettingsOpen(_ json: UnsafePointer<CChar>, _ callback: KelpSetti
     let text = String(cString: json)
     MainActor.assumeIsolated {
         if let model = settingsModel {
-            model.update(json: text, callback: callback)
+            model.update(json: text, send: sender(callback))
         } else {
-            let model = SettingsModel(json: text, callback: callback)
+            let model = SettingsModel(json: text, send: sender(callback))
             settingsModel = model
-            let controller = NSHostingController(rootView: SettingsView(model: model, window: { settingsWindow }))
-            let window = NSWindow(contentViewController: controller)
-            window.title = "Settings"
-            // 侧栏一直通到窗口顶上，红绿灯落在侧栏里，和系统设置一样。
-            window.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
-            window.titlebarAppearsTransparent = true
-            window.titleVisibility = .hidden
-            window.isReleasedWhenClosed = false
-            window.center()
+            let window = makeSettingsWindow(model: model)
             NotificationCenter.default.addObserver(
                 forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main
             ) { _ in
