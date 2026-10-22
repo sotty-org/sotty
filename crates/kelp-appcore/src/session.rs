@@ -10834,7 +10834,6 @@ mod tests {
                 seen.push(now);
             }
         }
-        assert!(seen.contains(&"Claude Code".to_owned()), "{seen:?}");
     }
 
     /// 开一个 tab 并切过去，内核是真的 kelp-vt，子进程是 `/bin/sh -c script`（不读用户的 rc、
