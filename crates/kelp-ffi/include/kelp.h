@@ -823,9 +823,10 @@ void kelp_inline_edit_ended(kelp_app_t app, uint64_t id, const char *text);
 /*
  * Services 和无障碍用，查的是活动 pane。返回的字符串 Rust 分配，用完调 kelp_string_free；
  * 没有时是 {NULL, 0}。效果回调里可以调，同步回调里不行。
- * - has_selection：不拼文字（validRequestor 会频繁地问），但要锁一下活动 pane 的内核：没人
- *   争抢时很快，PTY 线程正拿着锁（大量输出）时主线程要等它放。只选中了空白时是 true，
- *   selection_text 却是 {NULL, 0}。
+ * - has_selection：读上一帧画出来的快照里有没有选区，不拼文字，也不拿内核的锁（validRequestor
+ *   会在主线程上频繁地问）。所以最多落后一帧；选区整个滚出了屏幕时是 false（快照里的选区只算
+ *   屏幕上的部分）；窗口没在画时停在最后画的那一帧。只选中了空白时是 true，selection_text
+ *   却是 {NULL, 0}。菜单的 Copy 能不能点不走这里，仍然看内核。
  * - selection_text：选区的文字（writeSelectionToPasteboard）。拿着活动 pane 的内核锁拼选区
  *   文字（和 ⌘C 是同一条路径），选区越大拿锁越久。【实测，release 构建，2026-10-22，机器负载
  *   7.5–8.7】选中整个视口：200x50 约 0.1 ms，1000x300 约 0.9 ms；Select All 加满回滚

@@ -408,7 +408,13 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - sheet 是 key window 时的 `key_window_elsewhere`，以及 `CLOSE_KEY_WINDOW`：都要 key window。
     - 菜单在 `applicationWillFinishLaunching` 里建：要启动 app。
     - 这些都放进 §5.2。
-  - 【待验证】`validRequestor` 被问得有多频繁。`has_selection` 要锁活动 pane 的内核，问得多的话按事件缓存结果。
+  - 【待验证】`validRequestor` 被问得有多频繁。`has_selection` 已经改成不拿内核锁（下一条），问得再多也不卡主线程。
+- 【已做】`kelp_window_has_selection` 不再拿内核锁（ABI 不变；kelp-f6 定，2026-10-22）：
+  - 原因【实测，afb】：复查菜单的 Swift 侧时，大量输出下这个调用 p99 2.1 ms、最长 4.0 ms，在主线程上（Services 的 `validRequestor` 会调）。
+  - 改成读活动 pane 上一帧画出来的快照里的 `selection`（`ViewText::has_selection`），和 `visible_text` 一样。和内核的 `has_selection` 不一致的地方：最多落后一帧，窗口没在画时停在最后一帧；选区整个滚出视口时是 false（快照里的选区截在视口里），Services 不亮（kelp-f6 接受，kelp-core 不加字段）。
+  - 菜单校验 Copy 的 `Session::has_selection` 不改，仍然读内核：⌘C 要先过菜单校验，读快照的话选完再滚走，⌘C 会没反应。
+  - 耗时【实测】：pane.rs 的 ignored 测试 `has_selection_latency_under_output`，release；子进程 `exec yes`，主线程每 8 ms 取一次快照，中间问 2 万次。2026-10-22，Apple M5，loadavg 9.5–14。改前 3 次：p99 94–117 µs，p999 0.19–0.33 ms，最长 0.76–1.6 ms（更早单独跑的一次 p99 257 µs、最长 50 ms）。改后 3 次：p99 84–125 ns，最长 9–12 µs。p50 是 0–41 ns，在计时器的分辨率附近。
+  - 测试：`view_text_reads_the_drawn_snapshot_and_the_core_selection` 加了：取快照前后、清掉选区、再全选各落后一帧；另一个线程拿着内核锁 2 s 时 500 ms 内返回。ffi.rs 里 Select All 之后先画一帧再问。
 - 【已做】拖放（ABI 版本 6；kelp-f6、kelp-e2 同意，2026-10-22）：
   - `kelp_window_drop_files(win, x, y, paths, count)` 和 `kelp_window_drop_text(win, x, y, text)`。有文件 URL 只交文件，没有时交第一项文字，由 Swift 判断。
   - 文件：和 winit 前端一样粘贴转义后的路径（`paste::escape_paths`）。文字：和粘贴一样，bracketed paste、有风险先确认。

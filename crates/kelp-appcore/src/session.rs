@@ -573,6 +573,9 @@ impl CommandState for Session {
         self.tabs.len()
     }
 
+    /// Copy 的菜单校验用，读内核，不像 `ViewText::has_selection` 那样读快照：⌘C 先过菜单校验，
+    /// 快照里的选区截在视口里，选完再滚走的话 ⌘C 会被判成不能点、复制没反应。这比大量输出时
+    /// 偶尔等几 ms 的锁更糟。
     fn has_selection(&self) -> bool {
         self.active_pane()
             .is_some_and(|p| p.core().lock().has_selection())

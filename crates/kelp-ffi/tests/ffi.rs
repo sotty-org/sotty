@@ -1366,7 +1366,9 @@ esac
                 COMMAND_DONE
             );
         }
+        // has_selection 也读上一帧画的快照：画了这一帧才看得到选区。
         tick_until(app, "Select All", || unsafe {
+            kelp_window_frame(win, 0.0);
             kelp_window_has_selection(win)
         });
         let selected = take_string(unsafe { kelp_window_selection_text(win) }).unwrap();

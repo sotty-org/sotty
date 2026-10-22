@@ -3047,7 +3047,8 @@ mod tests {
         assert_eq!(received("alt"), "7a");
     }
 
-    /// 视图扩展读到的文字：可见文本是 pane 最近一次取的快照（不另外向内核取），选区来自内核。
+    /// 视图扩展读到的文字：可见文本和有没有选区是 pane 最近一次取的快照（不另外向内核取），
+    /// 选区文字来自内核。
     #[test]
     fn view_text_reads_the_drawn_snapshot_and_the_core_selection() {
         let config = crate::setup::term_config(
@@ -3104,9 +3105,38 @@ mod tests {
             assert_eq!(core.selection_text().as_deref(), Some(""));
         }
         assert_eq!(text.selection(), None);
-        // has_selection 只看内核有没有选区，不拼文本（view_text.rs 里说明了这点不一致）。
+        // has_selection 看快照：取快照以前还没有；取了以后有，不拼文本（view_text.rs 里说明了这点
+        // 不一致）。
+        assert!(!text.has_selection(), "one frame behind");
+        pane.refresh_snapshot();
         assert!(text.has_selection());
+        // 拿着内核锁（像 PTY 线程在处理大量输出）时照样答，不等锁。
+        {
+            let core = pane.core().clone();
+            let (locked_tx, locked) = mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let _guard = core.lock();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(2));
+            });
+            locked.recv().unwrap();
+            let t = std::time::Instant::now();
+            assert!(text.has_selection());
+            assert!(
+                t.elapsed() < Duration::from_millis(500),
+                "waited {:?} for the core lock",
+                t.elapsed()
+            );
+            holder.join().unwrap();
+        }
+        pane.core().lock().select(kelp_core::SelectOp::Clear);
+        assert!(text.has_selection(), "one frame behind");
+        pane.refresh_snapshot();
+        assert!(!text.has_selection(), "cleared");
         pane.select_all();
+        assert!(!text.has_selection(), "one frame behind");
+        pane.refresh_snapshot();
+        assert!(text.has_selection());
         let selected = text.selection().unwrap();
         assert!(
             selected.contains("hello") && selected.contains("中 world"),
@@ -3122,6 +3152,66 @@ mod tests {
         assert_eq!(text.visible(), "");
         assert_eq!(text.selection(), None);
         assert!(!text.has_selection());
+    }
+
+    /// 量 `ViewText::has_selection` 在大量输出时的耗时：子进程是 `yes`，主线程每 8 ms 取一次快照
+    /// （像画帧那样），中间问 has_selection。release 下手动跑：
+    /// `cargo test --release -p kelp-appcore --lib has_selection_latency -- --ignored --nocapture`。
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn has_selection_latency_under_output() {
+        let config = crate::setup::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, _notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let options = SpawnOptions {
+            shell: Some((
+                "/bin/sh".into(),
+                vec!["-c".into(), "exec yes 'kelp has_selection latency'".into()],
+            )),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let text = crate::view_text::ViewText::default();
+        text.show(Some(&pane));
+        std::thread::sleep(Duration::from_millis(300));
+        pane.select_all();
+        let mut samples = Vec::new();
+        let start = std::time::Instant::now();
+        let mut next_frame = start;
+        while samples.len() < 20_000 {
+            let now = std::time::Instant::now();
+            if now >= next_frame {
+                pane.refresh_snapshot();
+                next_frame = now + Duration::from_millis(8);
+            }
+            let t = std::time::Instant::now();
+            std::hint::black_box(text.has_selection());
+            samples.push(t.elapsed());
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        samples.sort();
+        let at = |q: f64| samples[((samples.len() - 1) as f64 * q) as usize];
+        eprintln!(
+            "has_selection n={} p50={:?} p99={:?} p999={:?} max={:?} over {:?}",
+            samples.len(),
+            at(0.5),
+            at(0.99),
+            at(0.999),
+            samples[samples.len() - 1],
+            start.elapsed()
+        );
     }
 
     /// 新 tab 取目录：前台是 shell 时报告 Shell；前台在跑别的程序时读它的目录（这里是子
