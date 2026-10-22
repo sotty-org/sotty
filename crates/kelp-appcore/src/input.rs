@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use kelp_core::{KeyEvent, KeyState, Modifiers};
+use kelp_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers};
 
 use crate::pane_tree::PaneId;
 
@@ -42,27 +42,57 @@ pub fn closes_exited_pane(input: &KeyInput) -> bool {
 /// 按下已经交给内核的键。kitty 键盘协议要求按下和松开成对：只有按下发过的键才发松开，
 /// 而且发给当时收到按下的 pane。修饰键在松开时是什么状态无关紧要。
 #[derive(Debug, Default)]
-pub struct HeldKeys(HashMap<PhysicalKeyId, (PaneId, KeyEvent)>);
+pub struct HeldKeys(HashMap<PhysicalKeyId, Held>);
+
+/// 交给内核的按下事件里，松开时还要用的部分。不存文字：松开不带文字，按键时也就不用为它
+/// 再分配一份。
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    pane: PaneId,
+    logical: Key,
+    unmodified: Key,
+    base_layout: Option<char>,
+    location: KeyLocation,
+    mods: Modifiers,
+}
 
 impl HeldKeys {
-    /// 记下交给内核的按下事件本身，松开时沿用它算好的修饰键。
+    /// 记下交给内核的按下事件，松开时沿用它算好的修饰键。
     pub fn press(&mut self, key: PhysicalKeyId, pane: PaneId, event: &KeyEvent) {
-        self.0.insert(key, (pane, event.clone()));
+        self.0.insert(
+            key,
+            Held {
+                pane,
+                logical: event.logical,
+                unmodified: event.unmodified,
+                base_layout: event.base_layout,
+                location: event.location,
+                mods: event.mods,
+            },
+        );
     }
 
-    /// 这个键的按下发给过哪个 pane、当时的事件；没发过（被快捷键、菜单吃掉）就是 `None`。
-    pub fn release(&mut self, key: PhysicalKeyId) -> Option<(PaneId, KeyEvent)> {
-        self.0.remove(&key)
+    /// 这个键的按下发给过哪个 pane、当时交给内核的修饰键；没发过（被快捷键、菜单吃掉）就是
+    /// `None`。
+    pub fn release(&mut self, key: PhysicalKeyId) -> Option<(PaneId, Modifiers)> {
+        self.0.remove(&key).map(|held| (held.pane, held.mods))
     }
 
-    /// 失焦时用：为每个还按着的键造一个松开事件，并清空记录。
+    /// 失焦时用：为每个还按着的键造一个松开事件（不带文字），并清空记录。
     pub fn release_all(&mut self) -> Vec<(PaneId, KeyEvent)> {
         self.0
             .drain()
-            .map(|(_, (pane, mut event))| {
-                event.state = KeyState::Release;
-                event.text = None;
-                (pane, event)
+            .map(|(_, held)| {
+                let event = KeyEvent {
+                    logical: held.logical,
+                    unmodified: held.unmodified,
+                    base_layout: held.base_layout,
+                    location: held.location,
+                    state: KeyState::Release,
+                    mods: held.mods,
+                    text: None,
+                };
+                (held.pane, event)
             })
             .collect()
     }
@@ -138,8 +168,7 @@ mod tests {
         // 先按 t（交给内核），再按 Cmd，然后松开 t：松开照样要发，发给收到按下的 pane，
         // 修饰键用按下时的（这里是空），不用松开时的 Cmd。
         held.press(t, a, &press(Modifiers::empty()));
-        let (pane, pressed) = held.release(t).unwrap();
-        assert_eq!((pane, pressed.mods), (a, Modifiers::empty()));
+        assert_eq!(held.release(t), Some((a, Modifiers::empty())));
         assert!(held.release(t).is_none(), "only once");
 
         // Cmd+W 的按下被快捷键或菜单吃掉，从没 press 过，松开也不发。
@@ -154,9 +183,14 @@ mod tests {
         let released = held.release_all();
         assert_eq!(released.len(), 1);
         let (pane, ev) = &released[0];
+        assert_eq!(*pane, b);
         assert_eq!(
-            (*pane, ev.state, ev.mods, ev.text.clone()),
-            (b, KeyState::Release, Modifiers::SHIFT, None)
+            *ev,
+            KeyEvent {
+                state: KeyState::Release,
+                text: None,
+                ..press(Modifiers::SHIFT)
+            }
         );
         assert!(held.release(t).is_none());
     }

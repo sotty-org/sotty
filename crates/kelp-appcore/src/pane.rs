@@ -514,11 +514,12 @@ impl Pane {
     }
 
     /// 程序用 OSC 0/2 设的标题。有自定义标题时只记下来，不改显示。程序把标题清空时换成
-    /// 后备标题（限频，可能要等下一次补算）。
-    pub fn set_title(&mut self, raw: &str) {
+    /// 后备标题（限频，可能要等下一次补算）。返回显示的标题变了没有：shell 每次出提示符都
+    /// 可能发一遍同样的标题。
+    pub fn set_title(&mut self, raw: &str) -> bool {
         self.auto_title = crate::tabbar::display_title(raw);
-        self.title_activity(std::time::Instant::now());
-        self.refresh_title();
+        let fallback = self.title_activity(std::time::Instant::now());
+        self.refresh_title() || fallback
     }
 
     /// 用户给 tab 起名字（Rename Tab）；`None` 或者清理后为空，就恢复程序设的标题，程序也没

@@ -2309,10 +2309,14 @@ impl Session {
         for event in events {
             match event {
                 TermEvent::Title(title) => {
-                    if let Some(pane) = self.panes.get_mut(id) {
-                        pane.set_title(&title);
+                    // 显示的没变（同样的标题又发了一遍）就不重设窗口标题、不重画。
+                    if self
+                        .panes
+                        .get_mut(id)
+                        .is_some_and(|pane| pane.set_title(&title))
+                    {
+                        self.pane_title_changed(id);
                     }
-                    self.pane_title_changed(id);
                 }
                 TermEvent::ClipboardStore { kind, data } => self.store_clipboard(kind, data),
                 // 读取默认拒绝，不应答（§3.5）。
@@ -2365,7 +2369,7 @@ impl Session {
         // 松开：只有按下交给过内核的键才把松开交给它，并且交给当时收到按下的 pane。
         // 被快捷键或原生菜单吃掉的按下从没交给内核，它们的松开也就不会发出去（review #7）。
         if input.event.state == KeyState::Release {
-            let Some((held, pressed)) = self.held_keys.release(input.physical) else {
+            let Some((held, mods)) = self.held_keys.release(input.physical) else {
                 return;
             };
             if let Some(pane) = self.panes.get(held)
@@ -2373,7 +2377,7 @@ impl Session {
             {
                 let mut release = input.event;
                 // 修饰键沿用按下时算好的：右 Option+a 按下时去掉了 ALT，松开时也不能再带上。
-                release.mods = pressed.mods;
+                release.mods = mods;
                 pane.key(&release);
             }
             return;
@@ -10388,6 +10392,31 @@ mod tests {
         assert_eq!(ends(&mut h.app), [Edit::End(id, true)]);
         h.app
             .main_message(MainMsg::InlineEditEnded { id, text: None });
+    }
+
+    /// 程序把同样的标题又发了一遍（shell 每次出提示符都发）：窗口标题不重设。变了照常设。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_repeated_program_title_does_not_reset_the_window_title() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let set_title = |app: &mut Session, t: &str| {
+            app.main_message(MainMsg::CoreEvents(
+                tab.pane,
+                vec![TermEvent::Title(t.into())],
+            ));
+            let mut titles = Vec::new();
+            drain(app, |effect| {
+                if let Effect::Window(WIN, WindowEffect::SetTitle(t)) = effect {
+                    titles.push(t);
+                }
+            });
+            titles
+        };
+        assert_eq!(set_title(&mut h.app, "vim"), ["vim"]);
+        assert_eq!(set_title(&mut h.app, "vim"), Vec::<String>::new());
+        assert_eq!(set_title(&mut h.app, "top"), ["top"]);
     }
 
     /// 编辑期间程序改了标题（OSC 2）：标题位置不变，不打断编辑；原样提交预填的标题不算起名字，
