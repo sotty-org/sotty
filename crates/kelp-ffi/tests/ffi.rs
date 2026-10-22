@@ -760,6 +760,22 @@ esac
         assert!(seen.iter().all(|s| s.tag != EFFECT_QUIT), "{seen:?}");
         unsafe { kelp_app_free(app) };
         drop(layer);
+
+        // 用户刚点了确认，回报还在队列里，窗口就被释放：按用户的回答退出，不当成取消。
+        env.set_mode("busy");
+        let (app, win, layer) = started(env, &env.args, 0x57);
+        assert_eq!(unsafe { kelp_app_should_terminate(app) }, TERMINATE_LATER);
+        let (quit, _) = wait_dialog(app);
+        take_seen();
+        unsafe {
+            kelp_dialog_result(app, quit, ANSWER_CONFIRM);
+            kelp_window_free(win);
+        }
+        let seen = take_seen();
+        let replies: Vec<_> = seen.iter().filter_map(|s| s.ok).collect();
+        assert_eq!(replies, [true], "{seen:?}");
+        unsafe { kelp_app_free(app) };
+        drop(layer);
     }
 
     /// 输入法：预编辑只画在渲染端，不进 PTY；提交的文字原样写给 shell，里面的换行就是回车

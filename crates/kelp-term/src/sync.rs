@@ -2,6 +2,8 @@
 // Copyright Alacritty contributors. Licensed under the Apache License, Version 2.0;
 // see pty/LICENSE-APACHE. Modified for Kelp; changes are marked "Kelp:".
 
+// Kelp: 模块文档换成了中文。上游是 "Synchronization types. Most importantly, a fair mutex is
+// included."
 //! 公平锁：PTY 线程和主线程共享内核时用（设计草案 §1.2）。
 
 // Kelp: 下面三个给计数的 Guard 用。
