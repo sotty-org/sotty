@@ -42,6 +42,8 @@ pub(crate) struct PageList {
     /// 从最老的一端丢掉过的行数。行的稳定编号 = `pruned` + 从最老一行起的下标，选区靠它跟着内容走。
     pruned: u64,
     next_serial: u64,
+    /// `Page::copy_rows_from` 的样式 id 查数组，换页时重用。
+    remap: Vec<u16>,
 }
 
 /// 页离开末尾、成为历史时调用：空着的行太多就缩到实际行数，见 [`SPARSE`]。缩了返回 true。
@@ -87,6 +89,7 @@ impl PageList {
             total_rows: 0,
             pruned: 0,
             next_serial: 1,
+            remap: Vec::new(),
         };
         let mut page = list.alloc_page();
         for _ in 0..rows {
@@ -228,13 +231,13 @@ impl PageList {
         let page = if copies_history(cap, self.rows as usize) {
             let mut page = self.alloc_page_of(n as u16);
             let tail = self.pages.back_mut().unwrap();
-            page.copy_rows_from(tail, &tail.rows[..n]);
+            page.copy_rows_from(tail, &tail.rows[..n], &mut self.remap);
             tail.remove_front(n);
             page
         } else {
             let mut page = self.alloc_page();
             let tail = self.pages.back_mut().unwrap();
-            page.copy_rows_from(tail, &tail.rows[n..]);
+            page.copy_rows_from(tail, &tail.rows[n..], &mut self.remap);
             tail.truncate(n);
             std::mem::swap(tail, &mut page);
             page
@@ -603,6 +606,7 @@ impl PageList {
             total_rows: 0,
             pruned: self.pruned + hidden as u64,
             next_serial: self.next_serial,
+            remap: Vec::new(),
         };
         let mut page = next.alloc_page();
         let blank_rows = rows as usize - active_len.min(rows as usize);
