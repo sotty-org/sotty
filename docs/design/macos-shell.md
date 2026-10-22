@@ -357,7 +357,28 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - 长按字母照常连发，不弹重音字符的选择框：`ApplePressAndHoldEnabled` 用 `UserDefaults.register` 设成 false，只在进程内存里，用户自己设了的照用户的。
     - 【实测】输入上下文不活动时，`discardMarkedText` 不同步回调 `setMarkedText` 和 `insertText`，0.3 秒内也没有回调（进程内的探针）。【限制】真实输入法在活动时会不会回调，进程内测不到，放进 §5.2 的手动步骤。【事实】Ghostty 765ea37a 从不调 `discardMarkedText`。
     - 【实测】`TextInputTests` 把 `macos_ime` 的场景改写成 Swift，另加拼音组字和提交、退格结束组字、组字中的控制字符、标点、⌃C、方向键重放、取消组字、`firstRect`、长按的默认值。真的输入法进程内走不到（它只和活动 app 的 key window 打交道），所以 keyDown 里的输入法换成模拟的闭包，按真实输入法的方式回调。变异 bar55 共 15 处，各自都有测试失败：两处 `imeSuppressed` 的判断、↓→↑ 重放、带修饰键的 ← 重放、组字中的控制字符（按下的和输入法攒下的）、keyDown 外的控制字符、`composing` 不设、"刚结束组字"不算组字、取消后不清本地预编辑、`firstRect` 不翻转、宽度不归零、左 Option 不去掉、keyUp 监视器不看 ⌘、长按的默认值。【限制】窗口控制器里把这些转给 C 函数的几行（`imePreedit`、`imeCommit`、`kelp_key_s` 的 `composing`、`IME_CANCEL` 的分派）没有测试覆盖：不调 `kelp_app_start` 就没有 pane，Rust 那边看不到结果。
-- 之后：菜单命令（含 `key_is_binding`）、文本查询。
+- 【已做】第四组：菜单、右键菜单、就地改名、文本查询（ABI 版本 5，排在 review2 的 4 之后；kelp-f6 同意，2026-10-22）。
+  - `kelp_app_menu_spec(app)` 返回菜单栏的 JSON，Rust 分配，用完调新增的 `kelp_string_free`。只放带 ⌘ 的快捷键，Rust 先滤掉不带 ⌘ 的（Shift+PageUp 由 `kelp_window_key` 匹配）。
+  - 菜单项选中调 `kelp_app_command(app, id, repeat, key_window_elsewhere)`，`validateMenuItem` 里调 `kelp_app_validate_command(app, id, key_window_elsewhere, &title)`，标题和能不能用一次问完。"在前面的是别的窗口"由 Swift 判断、作为参数传进来，Rust 按 `commands::elsewhere` 决定执行、关掉 key window 还是不执行（和 winit 前端一样）。`kelp_app_command` 只往队列发 `MainMsg::Command`，任何回调里都能调。
+  - ⌘Q 改走 `kelp_app_command`，不再直接调 `NSApp.terminate`：和别的菜单项一条路，按住 ⌘Q 的自动重复由 Rust 滤掉，问过以后发 `QUIT`，这时 `kelp_app_should_terminate` 返回 NOW。Dock 的 Quit、注销照旧走 `kelp_app_should_terminate`。第二组的头文件注释一起改了。
+  - 右键菜单：`POPUP_MENU` 的数据是 `kelp_popup_menu_s{x, y, json}`，每项带 `enabled`（弹出时按 `context_menu::enabled` 算好），Swift 不再回调。选中调 `kelp_app_context_command(app, id)`，只发消息，窗口释放以后也可以调：`Session::detach_window` 清掉弹菜单时记下的目标，之后才到的选择丢掉，记 debug（预期的路径，和 sheet 晚到的回报一样）。Swift 不能在效果回调里同步弹出：popUp 转嵌套 run loop，期间的效果要等它返回才派发，终端停止刷新。
+  - 就地改名：`BEGIN_INLINE_EDIT` 的数据是指向 `kelp_inline_edit_s{id, rect, font_size, font_weight, text}` 的指针（64 字节，按值放进 union 会把 `kelp_effect_s` 从 48 撑到 72），`END_INLINE_EDIT` 是 `{id, keep}`。结束时 `kelp_inline_edit_ended(app, id, text 或 NULL)`，只发消息；窗口已经释放时 Session 丢掉，记 debug，text 不是 UTF-8 时按取消。这两个函数传 app，按第二组的通则：只发消息的传 app。
+  - 文本查询：`kelp_window_has_selection`、`kelp_window_selection_text`、`kelp_window_visible_text`，对应 appcore 的 `ViewText`，给 Services 和无障碍用。草案里的 `selected_range`、`text_in_range` 不做：第三组的 NSTextInputClient 不需要它们（Swift 自己记 marked text）。
+  - 不加 `key_is_binding`：
+    - 【事实】macOS 命令表里带 ⌘ 的快捷键都在菜单上（Quit 经 `quit` 字段）；不带 ⌘ 的只有 Shift+PageUp、Shift+PageDown，到 keyDown 由 `Session::key` 匹配（`commands.rs`）。
+    - 【事实】变灰的菜单项照样吃掉它的 key equivalent（kelp-platform `menu.rs` 的模块注释，回归测试在 `tests/macos_menu.rs`）。菜单没匹配上的 ⌘ 键落到 keyDown，由 `Session::key` 判断是交给终端还是吞掉。
+    - 【推断】Ghostty 要 `key_is_binding`，是因为它的快捷键可以绑到任意组合（包括不在菜单上的 ⌃ 组合），要抢在输入法和 AppKit 的 doCommand 前面。Kelp 的快捷键现在不能配置，没有这个需求，等可以配置时再加。
+  - Swift 建菜单照 kelp-platform 的 `macos/menu.rs`：
+    - 应用菜单：About（`orderFrontStandardAboutPanel:`）、分隔线、`app_items` 加分隔线（空就不加）、Services（`NSApp.servicesMenu`）、分隔线、Hide（⌘H）、Hide Others（⌥⌘H）、Show All、分隔线、Quit。
+    - `role` 为 window 的菜单：前面加 Minimize（⌘M）、Zoom、分隔线，后面加分隔线、Bring All to Front，设成 `NSApp.windowsMenu`。
+    - 主菜单是 NSMenu 的子类，重写 `performKeyEquivalent:`，交给 super 之前先暂时清掉这几类项的 key equivalent，super 返回后装回：和按键只差 Shift 的项（AppKit 不比 Shift，⌘⇧↩ 会连 ⌘↩ 一起拿走）；没在编辑文字时的 Undo、Redo（否则变灰的 Undo 会吃掉终端的 ⌘Z）；正在编辑文字时只带 ⌘ 的方向键项（⌘↑ 等留给输入框）。
+    - 正在编辑文字（first responder 是 NSText）时，只带 ⌘ 的 C、V、X、A 项改发 `copy:`、`paste:`、`cut:`、`selectAll:` 给响应链，不调 `kelp_app_command`，validate 也直接返回 true。
+    - Undo、Redo 从输入框沿响应链找 `undo:`、`redo:`（输入框自己不实现，直接发会抛 unrecognized selector），能不能用看它的 undoManager。
+- 【已做】afb 复查第四组的建议（ABI 不变；kelp-f6 定，2026-10-22）：
+  - ⌘Q 走 `kelp_app_command` 的端到端测试（ffi.rs 的 `quit_from_the_menu_asks_once`）：自动重复不执行，按下时先问，确认以后发 `QUIT`、不发 `REPLY_TERMINATE`，之后 `kelp_app_should_terminate` 返回 NOW。
+  - 释放函数拿错：host.rs 的"clipboard_read_* 交回了 Rust 的字符串"补了 debug 构建的单元测试。头文件写明 release 构建不查：两边底层现在都是 malloc/free，不会崩，但仍是未定义行为。
+  - 头文件的文本查询：`has_selection` 也锁活动 pane 的内核；`selection_text` 在 Select All 加满回滚时拿锁几毫秒（afb 实测 2.4–3.6 ms，机器负载 7.5–8.7）；`visible_text` 的耗时改成两次测量的范围。
+  - 窗口没了以后晚到的右键菜单选择、就地编辑结果记 debug，和 sheet 晚到的回报一样。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
 
@@ -427,7 +448,7 @@ Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.
 - (d) 按键写 PTY 不是效果，留在 Session 内部，按键的热路径不经过队列。
 - (e) 为什么不需要同步通知：Session 要的窗口几何（尺寸、缩放、标题栏度量）和全屏状态由前端推送进来，不用在借用期间去问；输入法的 `firstRectForCharacterRange` 由 Swift 用最近一次 `SET_IME_RECT` 缓存的值回答，不回调 Rust。所以通知晚到"这次调用返回之后"没有可见的差别，统一排队即可。
   - 例外，原则是"**Session 自己之后还会读回来的外部状态，写入必须同步**"：现在只有剪贴板写（复制选区、OSC 52、右键 Copy Link），是 Host 的同步方法 `clipboard_write`，不是效果。排进队列的话，同一批消息里先 ⌘C（或程序发 OSC 52）再 ⌘V，粘贴读到的是复制之前的内容（afb 复查 7.2 时发现）。剪贴板写不转 run loop、不回调 Session，符合 (c)。
-- 派发效果和执行同步调用时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。【待做，kelp-ffi，第 1 阶段结束前】appcore 没有现成的检测手段时，退一步在 kelp-ffi 用 thread_local 计数包住效果派发和同步查询。
+- 派发效果和执行同步调用时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。【已做】kelp-term 的 `sync::FairMutex` 拿锁时给本线程计数（`sync::held_here`），两处断言它是 0：appcore 里 Session 手里的 Host 包了一层 `host::Unlocked`，每次调 Host 前断言；kelp-ffi 派发效果前断言（`host::assert_no_kernel_lock`）。两边各有拿着锁调用时 panic 的测试。
 - 【已做】kelp-ffi：Session 放在 `RefCell` 里，同步回调期间调回 `kelp_*` 借不到，debug 构建 panic；派发中被调回时不嵌套派发；`tests/ffi.rs` 在主线程上经 C ABI 覆盖重入、在效果回调里释放窗口、wakeup 合并。
 
 **异步 confirm**（第 0 阶段就改，winit 前端也走同一套）：
@@ -998,7 +1019,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - 组字时切 tab 以后先不打字，直接用字符检视器插入一个 emoji：记下 emoji 有没有出现。【推断】Rust 要等到下一次按键（`kelp_window_key_began`）、窗口重新拿到焦点或者鼠标按下，才停止丢弃输入法的提交，所以这一次插入可能被丢掉。这是已知的代价，比被取消的字落进别的 tab 轻。
   - 听写（系统设置里打开了的话）：组字时切 tab 以后先不打字，直接按 fn 听写，说的话出现在新 tab 里。再把听写快捷键改成"按两下 Control"做一次：【推断】第一次听写的文字会被丢，记下实际结果。
   - 长按字母：在提示符后按住 `a` 两秒，连续打出一串 `a`，不弹重音字符的选择框。
-  - ⌘ 组合键松开：`printf '\e[>3u'; cat -v` 打开 kitty 键盘协议（报告按下和松开），按一下 ⌘J，应该看到两段序列，第二段带 `:3`（松开）；⌃C 结束后跑 `printf '\e[<u'` 恢复。【待验证】⌘J 没有被 Kelp 占用。
+  - ⌘ 组合键松开：`printf '\e[>3u'; cat -v` 打开 kitty 键盘协议（报告按下和松开），按一下 ⌘J，应该看到两段序列，第二段带 `:3`（松开）；⌃C 结束后跑 `printf '\e[<u'` 恢复。⌘J 没有被 Kelp 占用（【事实】`commands.rs` 的命令表里没有 ⌘J）。
 
 ## 6. 风险和要先做的小验证
 

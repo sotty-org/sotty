@@ -9,6 +9,8 @@ mod app;
 mod host;
 mod ime;
 pub mod keys;
+mod menu;
+pub mod strings;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
@@ -18,9 +20,10 @@ use kelp_appcore::window::{Rect, SurfaceTargetUnsafe, TitlebarMetrics, WindowId}
 use kelp_core::Appearance;
 use log::{error, warn};
 
-use crate::abi::{KelpHost, KelpKey, KelpTitlebar, KelpWindowConfig};
+use crate::abi::{KelpHost, KelpKey, KelpString, KelpTitlebar, KelpWindowConfig};
 pub use crate::app::{App, Window};
 use crate::host::HostFns;
+use kelp_appcore::view_text::ViewText;
 
 /// 每个 `extern "C"` 函数的外壳。
 fn entry<R>(name: &'static str, fallback: R, f: impl FnOnce() -> R) -> R {
@@ -217,7 +220,11 @@ pub unsafe extern "C" fn kelp_app_start(app: *mut App) {
             }
             warn!("kelp_app_start before kelp_window_new and kelp_window_set_titlebar");
         }
-        a.call((), |s| s.start(false));
+        a.call((), |s| {
+            #[cfg(feature = "frame-stats")]
+            s.record_frame_stats("swift");
+            s.start(false);
+        });
     })
 }
 
@@ -421,11 +428,17 @@ pub unsafe extern "C" fn kelp_window_userdata(win: *mut Window) -> *mut c_void {
 pub unsafe extern "C" fn kelp_window_frame(win: *mut Window, _target_ts: f64) -> bool {
     entry("kelp_window_frame", false, || {
         // SAFETY: 调用方保证。
-        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_frame") } {
-            a.call_window(id, (), |s, _| s.frame(id));
-        }
-        // 第 1 阶段：要画会再发 REQUEST_FRAME（§3.5，返回值的语义到接 display link 时再定）。
-        false
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_frame") }) else {
+            return false;
+        };
+        // 标志要在闭包里、settle 之前取走：settle 的 flush 最后会把还留着的标志合成 REQUEST_FRAME
+        // （§3.5）。之后派发效果时嵌套的调用又要帧的话，照样会发，Swift 当成"确保在跑"。
+        a.call_window(id, false, |s, _| {
+            #[cfg(feature = "frame-stats")]
+            s.frame_stats_vsync(_target_ts);
+            s.frame(id);
+            s.take_frame_wanted(id)
+        })
     })
 }
 
@@ -776,6 +789,155 @@ pub unsafe extern "C" fn kelp_window_scroll(
     })
 }
 
+/// 释放 Rust 分配的字符串。任意线程，所以不经 [`entry`]。
+///
+/// # Safety
+///
+/// `s` 是 kelp_* 返回的、还没释放的字符串，或者 `{NULL, 0}`。debug 构建会检查。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_string_free(s: KelpString) {
+    // SAFETY: 调用方保证；debug 构建里不是 Rust 交出去的返回 false，不碰内存。
+    if !unsafe { strings::take_back(s) } {
+        misuse("kelp_string_free got a string that Rust did not allocate or already freed");
+    }
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_menu_spec(app: *mut App) -> KelpString {
+    entry("kelp_app_menu_spec", KelpString::NULL, || {
+        // SAFETY: 调用方保证。
+        if unsafe { app_ref(app, "kelp_app_menu_spec") }.is_none() {
+            return KelpString::NULL;
+        }
+        strings::give(menu::bar_json(&kelp_appcore::commands::menu_bar()).into_bytes())
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。可以在任何回调里调。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_command(
+    app: *mut App,
+    id: u32,
+    repeat: bool,
+    key_window_elsewhere: bool,
+) -> u8 {
+    entry("kelp_app_command", abi::COMMAND_DONE, || {
+        // SAFETY: 调用方保证。
+        match unsafe { app_ref(app, "kelp_app_command") } {
+            Some(a) => a.command(id, repeat, key_window_elsewhere),
+            None => abi::COMMAND_DONE,
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]；`title` 指着一个可写的 `kelp_string_s`，或者是 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_validate_command(
+    app: *mut App,
+    id: u32,
+    key_window_elsewhere: bool,
+    title: *mut KelpString,
+) -> bool {
+    entry("kelp_app_validate_command", false, || {
+        // SAFETY: 调用方保证。
+        let Some(a) = (unsafe { app_ref(app, "kelp_app_validate_command") }) else {
+            return false;
+        };
+        let (enabled, changed) = a.validate_command(id, key_window_elsewhere);
+        // SAFETY: 调用方保证；标题是静态的，比约定的"下一次调用 kelp_* 之前"活得久。
+        if let Some(title) = unsafe { title.as_mut() } {
+            *title = changed.map_or(KelpString::NULL, |t| KelpString::borrow(t.as_bytes()));
+        }
+        enabled
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。可以在任何回调里调。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_context_command(app: *mut App, id: u32) {
+    entry("kelp_app_context_command", (), || {
+        // SAFETY: 调用方保证。
+        if let Some(a) = unsafe { app_ref(app, "kelp_app_context_command") } {
+            a.context_command(id);
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]；`text` 是 NULL 或者以 \0 结尾的字符串（调用期间有效）。可以在任何
+/// 回调里调。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_inline_edit_ended(app: *mut App, id: u64, text: *const c_char) {
+    entry("kelp_inline_edit_ended", (), || {
+        // SAFETY: 调用方保证。
+        let Some(a) = (unsafe { app_ref(app, "kelp_inline_edit_ended") }) else {
+            return;
+        };
+        // 不是 UTF-8 时 c_text 给 None，按取消。
+        // SAFETY: 调用方保证。
+        let text = unsafe { c_text(text, "kelp_inline_edit_ended") };
+        a.inline_edit_ended(id, text.map(str::to_owned));
+    })
+}
+
+/// 窗口所在 App 的文字来源。
+///
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+unsafe fn view_text(win: *mut Window, name: &str) -> Option<std::rc::Rc<ViewText>> {
+    // SAFETY: 调用方保证。
+    let (a, _) = unsafe { window_ref(win, name) }?;
+    a.view_text()
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_has_selection(win: *mut Window) -> bool {
+    entry("kelp_window_has_selection", false, || {
+        // SAFETY: 调用方保证。
+        unsafe { view_text(win, "kelp_window_has_selection") }.is_some_and(|v| v.has_selection())
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_selection_text(win: *mut Window) -> KelpString {
+    entry("kelp_window_selection_text", KelpString::NULL, || {
+        // SAFETY: 调用方保证。
+        unsafe { view_text(win, "kelp_window_selection_text") }
+            .and_then(|v| v.selection())
+            .map_or(KelpString::NULL, |t| strings::give(t.into_bytes()))
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_visible_text(win: *mut Window) -> KelpString {
+    entry("kelp_window_visible_text", KelpString::NULL, || {
+        // SAFETY: 调用方保证。
+        unsafe { view_text(win, "kelp_window_visible_text") }.map_or(KelpString::NULL, |v| {
+            strings::give(v.visible().into_bytes())
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{c_char, c_void};
@@ -825,6 +987,15 @@ mod tests {
             kelp_window_mouse_move: fn(*mut Window, f64, f64, u32) -> ();
             kelp_window_mouse_exit: fn(*mut Window) -> ();
             kelp_window_scroll: fn(*mut Window, f64, f64, f64, f64, u8, u8, u8, u32) -> ();
+            kelp_string_free: fn(KelpString) -> ();
+            kelp_app_menu_spec: fn(*mut App) -> KelpString;
+            kelp_app_command: fn(*mut App, u32, bool, bool) -> u8;
+            kelp_app_validate_command: fn(*mut App, u32, bool, *mut KelpString) -> bool;
+            kelp_app_context_command: fn(*mut App, u32) -> ();
+            kelp_inline_edit_ended: fn(*mut App, u64, *const c_char) -> ();
+            kelp_window_has_selection: fn(*mut Window) -> bool;
+            kelp_window_selection_text: fn(*mut Window) -> KelpString;
+            kelp_window_visible_text: fn(*mut Window) -> KelpString;
         }
     }
 

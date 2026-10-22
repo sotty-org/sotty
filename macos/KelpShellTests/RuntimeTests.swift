@@ -83,6 +83,47 @@ final class RuntimeTests: XCTestCase {
         XCTAssertTrue(controller.window.delegate === controller, "the window stays open")
     }
 
+    /// REQUEST_FRAME 让 display link 跑起来，等下一个 vsync（窗口不显示，系统不会真的回调）。关窗时
+    /// 先停掉它再释放 Rust 的窗口。
+    func testAFrameRequestStartsTheDisplayLink() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        XCTAssertNotNil(controller.frameLinkRunning)
+        var request = kelp_effect_s()
+        request.tag = KELP_EFFECT_REQUEST_FRAME.rawValue
+        XCTAssertTrue(controller.handle(effect: request))
+        XCTAssertEqual(controller.frameLinkRunning, true)
+        controller.detach()
+        XCTAssertNil(controller.frameLinkRunning)
+    }
+
+    /// 关掉 display link 时走第 1 阶段的路：下一轮 run loop 画。
+    func testWithoutTheDisplayLinkFramesComeOnTheNextTurn() throws {
+        let saved = TerminalWindowController.usesDisplayLink
+        TerminalWindowController.usesDisplayLink = false
+        defer { TerminalWindowController.usesDisplayLink = saved }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        XCTAssertNil(controller.frameLinkRunning)
+        controller.pushGeometry()
+        var request = kelp_effect_s()
+        request.tag = KELP_EFFECT_REQUEST_FRAME.rawValue
+        // kelp_window_frame 返回 true（侧栏还在滑）时接着在下一轮画，返回 false 就停。
+        var frames = 0
+        controller.drawFrame = { _ in
+            frames += 1
+            return frames < 3
+        }
+        XCTAssertTrue(controller.handle(effect: request))
+        let deadline = Date(timeIntervalSinceNow: 2)
+        while frames < 3 && Date() < deadline {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+        }
+        XCTAssertEqual(frames, 3)
+        _ = CFRunLoopRunInMode(.defaultMode, 0.1, false)
+        XCTAssertEqual(frames, 3, "stops when no more frames are wanted")
+    }
+
     /// REPLY_TERMINATE 的答复也在下一轮做（ok 时 AppKit 接着调 applicationWillTerminate），而且
     /// 要在 modalPanel mode 里跑得到：返回 later 以后 AppKit 在这个 mode 里等答复。
     func testTheTerminateReplyComesOnTheNextTurn() throws {

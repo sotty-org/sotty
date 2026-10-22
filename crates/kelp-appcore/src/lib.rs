@@ -20,6 +20,10 @@ pub mod dialog;
 #[cfg(test)]
 pub mod fake_core;
 pub mod frame;
+#[cfg(feature = "frame-stats")]
+mod frame_bench;
+#[cfg(feature = "frame-stats")]
+mod frame_stats;
 pub mod gpu_loss;
 pub mod host;
 pub mod input;
