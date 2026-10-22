@@ -486,6 +486,11 @@ impl PaneView {
         }
     }
 
+    /// 正在显示的预编辑（空文字已经当作 None）。
+    pub fn preedit(&self) -> Option<&Preedit> {
+        self.preedit.as_ref()
+    }
+
     /// 网格左上角（物理像素）和输入法候选窗要对齐的格子，给 `Renderer::ime_cursor_area` 用
     pub(crate) fn ime_cell(&self) -> ([f32; 2], (u16, u16, u16)) {
         (self.origin, self.ime_cell)
@@ -1207,6 +1212,21 @@ fn is_graphics_element(ch: char) -> bool {
 mod tests {
     use super::*;
     use kelp_core::ViewPoint;
+
+    /// 空文字的预编辑当作没有；`preedit()` 读到的是交进来的那份（appcore 的测试用它查 clusters）。
+    #[test]
+    fn the_preedit_reads_back_and_empty_text_clears_it() {
+        let mut pane = PaneView::default();
+        let p = Preedit {
+            text: "a".into(),
+            cursor: None,
+            clusters: vec![kelp_core::TextCluster { end: 1, width: 1 }],
+        };
+        pane.set_preedit(Some(p.clone()));
+        assert_eq!(pane.preedit(), Some(&p));
+        pane.set_preedit(Some(Preedit::default()));
+        assert_eq!(pane.preedit(), None);
+    }
 
     /// 设备丢了、暂存块映射不出来：这次上传整个丢掉、计一次错误，下次整块重传（行槽表也是）
     #[cfg(target_os = "macos")]

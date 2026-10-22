@@ -1259,7 +1259,6 @@ dependencies = [
  "tiny-skia",
  "toml",
  "unicode-script",
- "unicode-width",
  "wgpu",
  "winit",
 ]

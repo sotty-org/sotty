@@ -1110,9 +1110,11 @@ fn ime_step(suppressed: &mut bool, ime: Ime) -> ImeStep {
         }
     }
     match ime {
-        Ime::Preedit(text, cursor) => {
-            ImeStep::Preedit((!text.is_empty()).then_some(Preedit { text, cursor }))
-        }
+        Ime::Preedit(text, cursor) => ImeStep::Preedit((!text.is_empty()).then_some(Preedit {
+            text,
+            cursor,
+            clusters: Vec::new(),
+        })),
         Ime::Commit(text) => ImeStep::Commit(text),
         Ime::Disabled => ImeStep::Preedit(None),
         Ime::Enabled => ImeStep::Ignore,
@@ -1197,6 +1199,7 @@ mod tests {
             ImeStep::Preedit(Some(Preedit {
                 text: "。".into(),
                 cursor: Some((3, 3)),
+                clusters: Vec::new(),
             })),
             ImeStep::Preedit(None),
             ImeStep::Commit("。".into()),

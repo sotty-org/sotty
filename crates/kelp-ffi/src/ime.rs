@@ -4,11 +4,13 @@
 use kelp_render::Preedit;
 
 /// `kelp_window_ime_preedit` 的参数 → Session 的预编辑。没有文字或者是空串时是 None（清掉）。
+/// `clusters` 由 appcore 量。
 pub fn preedit(text: Option<&str>, location: u64, length: u64) -> Option<Preedit> {
     let text = text.filter(|t| !t.is_empty())?;
     Some(Preedit {
         text: text.to_owned(),
         cursor: Some(byte_range(text, location, length)),
+        clusters: Vec::new(),
     })
 }
 
@@ -52,6 +54,7 @@ mod tests {
             Some(Preedit {
                 text: "你好".into(),
                 cursor: Some((3, 6)),
+                clusters: Vec::new(),
             })
         );
     }
