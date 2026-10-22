@@ -225,10 +225,10 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 - 【事实】Claude Code 2.1.304 调的是 `Bun.stringWidth(s, {ambiguousIsNarrow: true})`。【待验证】它和 npm 的 string-width 7.2.0 结果是否相同：本机没有 bun，表里最后一列只是近似。如果 Bun 的结果也是这样，Claude Code 就把 ✳ ⏺ ✔ 算成 2，和所有终端都对不上，开不开 2027 都一样。
 - 【事实】三份录像（codex-1、claude-2、codex-2）里，两个 CLI 都没有设置或查询 2027，输出里也没有 VS15、VS16、ZWJ、肤色修饰符、RI 或 keycap，非 ASCII 字符全是单码点（CJK、Braille spinner、框线、✳ ⏺ ❯ ✔、Nerd Font 私用区）。这些字符开不开 2027 宽度都一样。
 
-**决定**（1、3、4、5 已实现；2 没做）
+**决定**（1、3、4、5 已实现；2 定为不做）
 
 1. 默认打开 2027（orchestrator 定），和 Ghostty app 的默认一致。理由：两个 CLI 对 emoji 簇（VS16、ZWJ、肤色、国旗、keycap）都按 2 格算，只有打开才对得上；模型回复里 ⚠️ ✔️ 这类字符很常见；CLI 自己界面上用的单码点字符不受影响。代价（Ghostty 文档写明的同一个取舍）：zsh 的 zle、readline 按 wcwidth 逐码点算宽度，用户在提示符里输入带 VS16 或 ZWJ 的 emoji 时，光标会错位。
-2. 是否让宿主可配置（类似 Ghostty 的 `grapheme-width-method`）：要在 `TermConfig` 里加字段，属于跨 crate 接口，先和 orchestrator 对齐。现在没加，只定了默认值。
+2. 是否让宿主可配置（类似 Ghostty 的 `grapheme-width-method`）：orchestrator 2026-10-22 定为不加，`TermConfig` 里没有这个字段，程序要关可以发 `?2027l`。
 3. DECRQM 按实际状态报 1 或 2（以前报 0，表示不认识）；`?2027l` 回到逐码点的算法；RIS 回到默认值（开）。DECSTR 不复位 2027，和 libghostty 一样（`Terminal.zig` 的 `softReset` 只复位 `reset_modes` 里列出的模式，没有 2027）；单元测试 `decrqm_grapheme_cluster` 守着。
 4. 单码点宽度已经改成跟 libghostty（orchestrator 定，`gen_unicode.py` 移植 uucode 和 Ghostty 的宽度公式）。改之前 difftest 逐码点比出 50 个不一致：RI（kelp 1，libghostty 2）、U+2E3A/2E3B（1 对 2）、U+2028/2029（kelp 自己占一格，libghostty 挂到前一格）、U+115F（2 对 0，它是 default ignorable）、不是 Prepend 也不是 default ignorable 的 Cf，例如 U+FFF9（kelp 挂到前一格，libghostty 占 1 格）。现在由 `tests/widths.rs` 逐码点守着。取舍：
    - RI、U+2E3A/2E3B、U+115F、U+2028/2029 这 31 个码点跟 libghostty，不跟 unicode-width。【事实】Codex 编进的 0.2.1 和 kelp-render 用的 0.2.2 在这 31 个码点上宽度相同（本机逐码点比过：RI、U+2E3A/2E3B、U+2028/2029 都是 1，U+115F 是 2）。string-width 只测过 RI 和 U+2E3A，也和 unicode-width 相同（见上表）。单个 RI、长破折号、填充符和行分隔符在 CLI 输出里都很少见，跟主参照更简单。
@@ -256,7 +256,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 - ASCII 走 `print_ascii`，不做 clustering。非 ASCII 的批量写入里，每个字符都要判断能不能接上前一个字符：`unicode::single_breaks_before` 不进断字状态机，就能判断 CJK、假名、韩文音节和大多数符号一定断开（单元测试按属性值两两比对过断字状态机）。
 - c_cjk 里 3% 是 emoji 簇（ZWJ 序列、肤色、VS16），差距有一半来自这些簇：每接一个码点，都要查一次 grapheme 表、重放一遍断字状态、再追加一次。libghostty 开 2027 也慢约 16%，比例和 kelp 差不多。
-- 【待定】c_cjk 在 2027 开时低于 §8 e 条的目标（≥ alacritty），要 orchestrator 决定接受，还是继续优化（例如缓存上一个簇的断字状态，省掉重放）。
+- 【已定】c_cjk 在 2027 开时低于 §8 e 条的目标（≥ alacritty）：orchestrator 2026-10-22 定为先接受，以后有用户反馈再优化（例如缓存上一个簇的断字状态，省掉重放）。
 
 ### 3.8 Modes
 
@@ -581,7 +581,7 @@ cargo-fuzz（libFuzzer）的目标：
 
 | # | 问题 | 当前判断 | 何时决定 |
 |---|---|---|---|
-| 1 | 宽度计算要和 Claude Code（Bun.stringWidth）、Codex（unicode-width 0.2）一致，默认开不开 2027 | 已定，见 §3.7：2027 已实现，默认开。单码点宽度跟 libghostty：RI、U+2E3A/2E3B、U+115F、U+2028/2029 跟 libghostty 不跟 unicode-width；2027 关闭时国旗占 4 列，和 libghostty 一致（§3.7 决定 4）。还没定的：Bun.stringWidth 的实测【待验证】；宿主要不要能配置 2027（§3.7 决定 2）；c_cjk 开 2027 时低于 alacritty（§3.7 性能） | M3 |
+| 1 | 宽度计算要和 Claude Code（Bun.stringWidth）、Codex（unicode-width 0.2）一致，默认开不开 2027 | 已定，见 §3.7：2027 已实现，默认开。单码点宽度跟 libghostty：RI、U+2E3A/2E3B、U+115F、U+2028/2029 跟 libghostty 不跟 unicode-width；2027 关闭时国旗占 4 列，和 libghostty 一致（§3.7 决定 4）。宿主不能配置 2027（§3.7 决定 2）；c_cjk 开 2027 时低于 alacritty，先接受（§3.7 性能）。Bun.stringWidth 的实测【待验证】，不排期 | 已定 |
 | 2 | DEC 2026 超时取 1000 ms（Ghostty）还是 150 ms（alacritty） | 【事实】已实现，宿主通过 `TermConfig.sync_timeout` 配置；Kelp app 用 150 ms（`kelp-appcore/src/setup.rs`）。【未核对】没找到用录制会话确认不闪烁的记录 | 已完成 |
 | 3 | safe 的多块 Page 能否达到内存目标；SGR 密集负载能否 ≥ alacritty（Ghostty 在这一项是输的） | 【推断】可以，§3.2、§3.3 有估算和对策 | M1 实测；不达标就先优化样式路径，再考虑单块页 |
 | 4 | vte fork 的维护：上游有改动时要合并 | 每季度 diff 一次；补丁尽量向上游提 PR | 持续 |
