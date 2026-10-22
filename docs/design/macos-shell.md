@@ -1153,14 +1153,14 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - `WindowState` 是窗口自己的模型，就是上面列的 tab、侧栏、指针和手势、闪烁、`view_text`；
 - 里面的 `view: Option<View>` 是接上的视图，即原来的 `WindowState`：渲染器、布局、sheet、画帧用的缓存。
 - 生产代码里 `view` 总是 Some（`attach_window` 建）。没有视图的窗口只能用 cfg(test) 的 `headless_window` 建，不开窗口也能测 tab 和 pane。生产代码取视图只走 `Windows::view`、`view_mut`，None 时按"没有这个窗口"返回，不 unwrap。
-- 还不带窗口的入口先落在第一个窗口上：菜单命令、菜单校验、`active_core`、退出确认、提示、`start` 开第一个 tab、帧测量。窗口失焦时 `held_keys` 仍然全部松开。这几处代码里注明第 2 步改。
+- 还不带窗口的入口先落在第一个窗口上：菜单命令、菜单校验、`active_core`、退出确认、提示、`start` 开第一个 tab、帧测量。窗口失焦时 `held_keys` 仍然全部松开。【第 2 步已改】菜单命令和校验带窗口；退出确认挂 key window；提示挂 key window 或第一个不在关的窗口；`held_keys` 按窗口记。仍取第一个窗口的：`start`、没有 key window 时的退出确认、winit 的 `active_core`、帧测量。
 - `detach_window` 把窗口连同它的 tab 列表一起去掉，pane 留到 `shutdown`（现在接着就是退出）。
-- 没有测试（第 1 步的变异核对漏掉，kelp-f6 定第 2 步碰到时再补）：
+- 没有测试（第 1 步的变异核对漏掉，kelp-f6 定第 2 步碰到时再补）。【第 2 步已补】下面四项都有了测试：
   - PTY 的 Wakeup 落在窗口的活动 tab 时重启光标闪烁（`w.blink.activity`），去掉它测试照过；
   - `tick` 里拖选区自动滚动的到点判断（`autoscroll_at` 和 `now` 比），改成反向比较测试照过。
   - 窗口失焦时清掉拖到一半的 tab（`tab_drag`），去掉测试照过（a5b 复查）；
   - `timers()` 算进各窗口的 `blink_wake_at`，漏掉测试照过（a5b 复查）。
-- 第 2 步允许单独关一个窗口以后，`busy_tab_count` 要重新看：现在只数还在窗口里的 tab，窗口 detach 以后它的 tab 不算进退出确认（a5b 复查）。现在没有影响：Swift 只在 applicationWillTerminate 里释放窗口。
+- 第 2 步允许单独关一个窗口以后，`busy_tab_count` 要重新看：现在只数还在窗口里的 tab，窗口 detach 以后它的 tab 不算进退出确认（a5b 复查）。现在没有影响：Swift 只在 applicationWillTerminate 里释放窗口。【第 2 步已改】`detach_window` 兜底关掉窗口剩下的 tab 和 pane，脱离窗口的 tab 不会漏数。
 
 **2. 新建窗口：`NEW_WINDOW`**
 

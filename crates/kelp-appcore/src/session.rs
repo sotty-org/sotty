@@ -632,8 +632,8 @@ impl Windows {
             .map(|w| w.id)
     }
 
-    /// 第一个窗口。只给还不带窗口的入口用（菜单命令、退出确认、提示），第 4b 阶段第 2 步
-    /// 换成调用方给的窗口。
+    /// 第一个窗口。只给确实没有窗口可依的地方用：start 开第一个 tab、没有 key window 时的
+    /// 退出确认、winit 前端的菜单快照、帧测量。
     fn first_id(&self) -> Option<WindowId> {
         self.0.first().map(|w| w.id)
     }
@@ -2323,7 +2323,7 @@ impl Session {
     fn report_problems(&mut self, report: ProblemReport, missing_fonts: Vec<String>) {
         let begun = self.notices.begin(report.kind);
         let generation = begun.generation;
-        // 取第一个窗口的：各窗口用同一份字体配置（第 4b 阶段第 2 步再看要不要按窗口）。
+        // 取第一个窗口的：各窗口用同一份字体配置，装不上的字体也一样，不用按窗口分。
         let missing_fonts = begun.missing_fonts(missing_fonts, || {
             self.windows
                 .views()
@@ -5523,8 +5523,8 @@ impl Session {
         self.config_problems.push(problem);
     }
 
-    /// 菜单的快照用：活动 tab 的内核（查有没有选区）。按第一个窗口（第 4b 阶段第 2 步改成
-    /// 调用方给的窗口）。
+    /// winit 前端的菜单快照用：活动 tab 的内核（查有没有选区）。winit 只有一个窗口，取第一个；
+    /// Swift 外壳按窗口问（[`Session::menu_item`]），不用它。
     pub fn active_core(&self) -> Option<SharedCore> {
         let win = self.windows.first_id()?;
         self.active_pane(win).map(|p| p.core().clone())
@@ -14713,5 +14713,76 @@ mod tests {
                 .any(|e| e.contains("ShowSheet") || e.contains("Quit"))
         );
         assert!(h.app.panes.get(a.pane).is_some(), "nothing closed");
+    }
+
+    // ---- 第 1 步变异核对漏掉的四处（macos-shell.md 第 4b 阶段第 1 节） ----
+
+    /// PTY 输出落在窗口的活动 tab：光标重新开始闪；后台 tab 的输出不算。
+    #[test]
+    #[cfg(unix)]
+    fn output_in_the_active_tab_restarts_the_blink() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let background = open_fake_tab(&mut app, "exec sleep 30", None);
+        let active = open_fake_tab(&mut app, "exec sleep 30", None);
+        assert_eq!(ws(&app).tabs.active(), Some(active.tab));
+        // 很久没有输入：已经停在常亮，不再定时。
+        let idle = |app: &mut Session| {
+            let old = Instant::now()
+                .checked_sub(crate::blink::IDLE_STOP + Duration::from_secs(1))
+                .unwrap();
+            ws_mut(app).blink = crate::blink::Blink::new(true, old);
+        };
+        let blinking = |app: &Session| ws(app).blink.next_change(true, Instant::now()).is_some();
+        idle(&mut app);
+        app.main_message(MainMsg::Wakeup(background.pane));
+        assert!(!blinking(&app), "a background tab's output");
+        app.main_message(MainMsg::Wakeup(active.pane));
+        assert!(blinking(&app));
+    }
+
+    /// 拖选区的自动滚动到点才推进：没到点时定时不动，到点了才跑（这里没在拖，跑完就清掉）。
+    #[test]
+    fn autoscroll_runs_only_when_due() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.headless_window(WIN);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        ws_mut(&mut app).autoscroll_at = Some(later);
+        app.window_timers(WIN, now);
+        assert_eq!(ws(&app).autoscroll_at, Some(later), "not due yet");
+        ws_mut(&mut app).autoscroll_at = Some(now);
+        app.window_timers(WIN, now);
+        assert_eq!(ws(&app).autoscroll_at, None, "ran");
+    }
+
+    /// 窗口失焦时拖到一半的 tab 回到原位：松开收不到，不能一直挂着。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn losing_focus_drops_a_tab_drag() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let first = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let layout = {
+            let w = ws(&h.app);
+            w.tab_layout(w.view.as_ref().unwrap())
+        };
+        ws_mut(&mut h.app).tab_drag = Some((TabDrag::press(&layout, 0, 10.0, 10.0), first.tab));
+        h.app.focus_changed(WIN, false);
+        assert!(ws(&h.app).tab_drag.is_none());
+    }
+
+    /// 光标闪烁的下一次切换算进 Session 要醒来的时间。
+    #[test]
+    fn the_blink_wakes_the_session() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.headless_window(WIN);
+        assert_eq!(app.timers(), None);
+        let at = Instant::now() + Duration::from_millis(250);
+        ws_mut(&mut app).blink_wake_at = Some(at);
+        assert_eq!(app.timers(), Some(at));
     }
 }
