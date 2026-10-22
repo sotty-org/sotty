@@ -282,7 +282,7 @@
   - 换成上方布局、换窗口、退出时，`sidebar_anim` 当场清掉，不等下一帧画的时候才清。
 - **收起时点击按终点算**：收起的 200 ms 里，点击、悬停按终点（已收起）的布局算，点在还看得见的侧栏 tab 上会落进终端。这是有意的：动画很短，按画面算点击要让命中测试也跟着动画走，不值得。
 - **跟着显示器刷新走**：动画中途每画完一帧就再要一帧，不自己定时。surface 用 Fifo，present 按刷新率放行。窗口被遮挡时不画，回来时动画已经过点，直接画终点。
-- **减弱动态效果**：系统开了"减弱动态效果"时直接到位。前端每轮事件读一次 `NSWorkspace.accessibilityDisplayShouldReduceMotion`（`kelp_platform::reduce_motion`），推给 `Session::set_reduce_motion`。【实测】release 构建下，第一次读约 2 ms（建 NSWorkspace），之后每次约 8 ns。
+- **减弱动态效果**：系统开了"减弱动态效果"时直接到位。前端每轮事件把缓存的值（`DisplayOptionsObserver::reduce_motion`）推给 `Session::set_reduce_motion`。缓存和"减少透明度"共用一个观察者（kelp-render.md §7.6）：建观察者时读一次 `NSWorkspace.accessibilityDisplayShouldReduceMotion`，之后只在 `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification` 里更新，SDK 的 NSAccessibility.h 写明这个选项变了也发这个通知（kelp-f6 2026-10-22 定）。以前是每轮现查，【实测】release 下第一次约 2 ms，之后每次约 8 ns；改成缓存是为了和"减少透明度"一致，不是为了性能。
 - **性能**【实测】：
   - 条件：4K 离屏（3840×2160，2x），网格 211×68，每个 pane 都是真实的 kelp-vt 内核，铺满一屏带颜色的字。量的是 `render()` 这一帧在主线程上的 CPU 时间（`CLOCK_THREAD_CPUTIME_ID`），包括侧栏重建和网格实例整份重建，不含等 drawable 的时间。
   - 离屏时墙钟每帧约 8.2 ms，被 drawable 的节奏卡住，静止帧也一样，所以改量 CPU 时间。
