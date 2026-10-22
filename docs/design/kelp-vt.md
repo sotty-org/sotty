@@ -335,7 +335,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | OSC 10/11/12 | P0 | `rgb:rrrr/gggg/bbbb`，终止符与查询一致 |
 | DSR、DECXCPR | P0 | |
 | XTWINOPS 14/16/18（像素和格子尺寸） | P1 | 需要 app 提供 cell 的像素尺寸（`resize` 会带上） |
-| XTGETTCAP（`DCS + q`）、DECRQSS（`DCS $ q`：`m`、`r`、` q`、`s`） | P1 | neovim 等程序会查 `Tc`/`RGB` |
+| XTGETTCAP（`DCS + q`）、DECRQSS（`DCS $ q`：`m`、`r`、` q`、`s`） | P1 | 已实现（`terminal/dcs.rs`、`tcap.rs`）。XTGETTCAP 的名单和理由见 `docs/research/terminfo.md` §2.3，不认识的名字不回。DECRQSS 和 libghostty 逐字一致（`kelp-vt-difftest/tests/dcs.rs`，其中随机 SGR 500 例）；不认识的设置回 `DCS 0 $ r ST`，超过两个字节的不回 |
 | DECRQCRA（矩形校验和） | P1，测试用 | **esctest 靠它读回屏幕内容**。【事实】Ghostty 实现了（`xt_checksum.zig`）。产品构建里默认关闭 |
 
 所有应答都放在 `reply/` 模块里，每条都有单元测试（agent-cli-integration §6.11 的要求）。
@@ -745,7 +745,7 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
 - 按位置删（`d=c/p/q/x/y/z`）是二维查询，扫当前屏幕的紧凑数组：字段分开存，判断是向量化的比较循环。按行、按格删（`c/p/q/y`）先用两个有序索引判断：所有摆放都在这一行之上结束、或者都在这一行之下开始，就不扫（常见的"在别处删"）。【限制】摆放分布在这一行两边、只是没有覆盖它时，仍然要扫，代价和摆放数成正比，上限下每块 64 KiB 约 3–10 ms。
 - 实测（release，机器负载约 20）：上限下每种情形每块 64 KiB 的占锁，ED 2 ≤ 3.4 ms，ED 3 ≤ 1.2 ms，按 id / 范围删 ≤ 1.7 ms，同一张图带不同 `p=` 反复摆放约 1 ms，按位置删 3–9.4 ms（`d=c` 最慢）。回归测试是 `graphics_commands_at_the_caps_stay_fast`：同一块输入和没有图片的终端比耗时之比（上限 30 倍，实测 debug ≤ 5.6、release ≤ 3.5；原先是几百到上千倍），不用绝对阈值，机器负载高时不误报；没有索引的 `d=x/z` 只设秒级上限。
 
-**还没做的（P1，按计划之后补）**：DCS（XTGETTCAP、DECRQSS）、OSC 99、DECSLRM。
+**还没做的（P1，按计划之后补）**：OSC 99、DECSLRM。
 
 **大图边收边解**（M3）：原先最后一块到了才把整段 base64 一起解码、zlib 解压，持锁时一次处理几百 MiB。现在：
 - 每收到一段 base64 就解码（`base64::Decoder`，没凑满一组的位留到下一段），`o=z` 时接着用 miniz_oxide 的流式 `inflate` 解压（`graphics/payload.rs`），最后一块到了只剩收尾。

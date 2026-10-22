@@ -2,6 +2,7 @@
 //!
 //! 解析器和状态分开放：`Parser::advance(&mut State, bytes)`，`State` 实现 `Perform`。
 
+mod dcs;
 mod dispatch;
 mod keys;
 mod links;
@@ -13,6 +14,7 @@ mod screen;
 mod selection;
 mod snapshot;
 mod status;
+mod tcap;
 #[cfg(test)]
 mod tests;
 
@@ -104,6 +106,8 @@ pub(crate) struct State {
     /// 正在收的 APC（kitty graphics 的 `G...`）；超过上限后不再收，结束时整条丢弃。
     apc: Option<dispatch::Apc>,
     apc_overflow: bool,
+    /// 正在收的 DCS（XTGETTCAP、DECRQSS）。
+    dcs: Option<dcs::Dcs>,
 }
 
 /// OSC 133;A 的 `redraw=`：resize 之后 shell 会不会重画提示符（libghostty 的 `shell_redraws_prompt`，
@@ -423,6 +427,7 @@ impl Terminal {
                 graphics: Default::default(),
                 apc: None,
                 apc_overflow: false,
+                dcs: None,
             },
         }
     }

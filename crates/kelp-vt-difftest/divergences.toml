@@ -469,3 +469,13 @@ kelp = "own"
 reason = "kelp 往前、往后各最多扫 64Ki 格那么多行（至少一整屏，selection.rs WORD_MAX_CELLS），限住双击和拖动时持锁的时间：【事实】release 构建，5000 行的长词上双击 p50 约 110 µs、p99 低于 300 µs（examples/word_select_bench.rs，80x24 和 400x120）。普通 URL、路径远小于这个上限，和 libghostty 一样整个选中（words.rs word_bounds_match_libghostty）"
 status = "decided"
 found_by = "orchestrator 要求（A6）"
+
+[[divergence]]
+id = "xtgettcap-caps"
+sequence = '\eP+q544E\e\\（查 TN），以及别的能力名'
+ghostty = "按 xterm-ghostty 的条目回答（terminfo/Source.zig 的 xtgettcapMap），TN 回嵌入方配置的名字，没配置时不回"
+alacritty = "不支持 DCS"
+kelp = "own"
+reason = "Kelp 的 TERM 是 xterm-256color：TN 回 xterm-256color，其余只回有程序会查的名字和 kelp-vt 真正支持的扩展能力，值见 terminal/tcap.rs，理由见 docs/research/terminfo.md §2.3。两边一致的部分：每个名字单独一条应答，不认识的名字、格式错的请求都不回（tests/dcs.rs xtgettcap_unknown_names_are_skipped）"
+status = "decided"
+found_by = "A1（tests/dcs.rs）"

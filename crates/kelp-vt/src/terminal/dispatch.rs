@@ -173,6 +173,22 @@ impl Perform for State {
         self.osc(params, bell_terminated);
     }
 
+    fn hook(&mut self, _params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        self.dcs = Some(super::dcs::Dcs::hook(intermediates, ignore, action));
+    }
+
+    fn put(&mut self, byte: u8) {
+        if let Some(dcs) = &mut self.dcs {
+            dcs.put(byte);
+        }
+    }
+
+    fn unhook(&mut self) {
+        if let Some(dcs) = self.dcs.take() {
+            self.finish_dcs(dcs);
+        }
+    }
+
     fn apc_start(&mut self) {
         self.apc = Some(Apc::default());
         self.apc_overflow = false;
