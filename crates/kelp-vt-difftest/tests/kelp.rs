@@ -458,8 +458,9 @@ fn clear_after_ed3_keeps_scrollback_empty() {
 }
 
 /// `clear` 之后缩窄窗口，历史不进屏幕（差异清单 reflow-keeps-history-out）。一次缩到 40 列、逐列拖到
-/// 40 列、再拖回 80 列，屏幕上都只有提示符。不带 ED 3 的 clear 留着 scrollback：缩窄后它照样都在
-/// scrollback 里，libghostty 把它的末尾几行拉进了屏幕；拖回 80 列后和 clear 之后一样。
+/// 40 列、再拖回 80 列、缩窄同时变高，屏幕上都只有提示符。不带 ED 3 的 clear 留着 scrollback：缩窄后
+/// 它照样都在 scrollback 里，libghostty 把它的末尾几行拉进了屏幕；拖回 80 列后和 clear 之后一样。只
+/// 变高时光标在顶上，两边都不从 scrollback 拉行。
 #[test]
 fn clear_then_narrow_keeps_history_off_screen() {
     let narrow: Vec<(u16, u16)> = vec![(40, 24)];
@@ -474,7 +475,13 @@ fn clear_then_narrow_keeps_history_off_screen() {
         lines.iter().map(|l| l.text()).collect()
     };
     for after in [&b"\x1b[3J\x1b[H\x1b[2J"[..], b"\x1b[H\x1b[2J"] {
-        for (name, sizes) in [("缩到 40", &narrow), ("拖到 40", &drag), ("拖回 80", &back)] {
+        for (name, sizes) in [
+            ("缩到 40", &narrow),
+            ("拖到 40", &drag),
+            ("拖回 80", &back),
+            ("缩窄同时变高", &vec![(40, 30)]),
+            ("只变高", &vec![(80, 30)]),
+        ] {
             let what = format!("{:?} {name}", String::from_utf8_lossy(after));
             let (mut k, mut g) = (
                 Kelp::new(80, 24, 1 << 20),
@@ -495,7 +502,10 @@ fn clear_then_narrow_keeps_history_off_screen() {
                 "{what}"
             );
             let kh = text(&k.history_lines());
-            if name == "拖回 80" || before.is_empty() {
+            if name == "只变高" {
+                assert_eq!(texts(&g.dump()), only_prompt, "{what}");
+            }
+            if matches!(name, "拖回 80" | "只变高") || before.is_empty() {
                 assert_eq!(kh, before, "{what}");
                 continue;
             }

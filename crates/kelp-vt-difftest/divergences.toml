@@ -382,7 +382,7 @@ found_by = "viewport.rs block_selection_cleared_when_cols_change；reflow.rs ran
 
 [[divergence]]
 id = "reflow-keeps-history-out"
-sequence = '光标下面有空行时改列数，scrollback 末尾的行折行后有续行。例：40 条命令之后在提示符下 \e[H\e[2J，80x24 缩到 40 列'
+sequence = '光标下面有空行时改列数，scrollback 末尾的行折行后有续行。例：40 条命令之后在提示符下 \e[H\e[2J，80x24 缩到 40 列。行列同时变时一样，例如 80x24 改成 40x30 或 40x20；只改行数时 clear 之后光标在顶上，两边都不从 scrollback 拉行'
 ghostty = "光标下方补行（PageList.zig:1548-1580）从光标往上数到活动区顶行的续行，减掉多出来的再补空行。数的时候末尾的空行还没补，活动区往上盖住了 scrollback 末尾的行，它们的续行也算了进去，补少了，历史被拉进屏幕：一次缩到 40 列漏进 8 行；逐列拖到 40 列整屏都是历史；再拖回 80 列，屏幕上是 clear 之前的 23 行"
 alacritty = ""
 kelp = "own"
