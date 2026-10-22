@@ -1751,10 +1751,6 @@ impl Session {
             self.sync_background_opacity();
             self.redraw();
         }
-        if changes.sidebar {
-            self.sync_backdrop();
-            self.redraw();
-        }
         // tab_position 变了、sidebar_width 改了侧栏宽度（`reload_config` 里）都要重新划分窗口。
         self.relayout_if_changed();
         font
@@ -4400,7 +4396,7 @@ impl Session {
     fn sync_backdrop(&mut self) {
         let Some(w) = &mut self.window else { return };
         let strip = w.chrome.tab_strip;
-        let wanted = self.config.sidebar.glass
+        let wanted = self.config.window.sidebar_glass
             && w.glass_available
             && w.chrome.sidebar.is_some()
             // 折叠时侧栏宽 0
@@ -7708,9 +7704,9 @@ mod tests {
             (true, (vec![(false, Some(margin(strip)))], false, 0)),
         ] {
             h.app.take_frames_wanted(&mut Vec::new());
-            h.app.config.sidebar.glass = glass;
+            h.app.config.window.sidebar_glass = glass;
             h.app.apply_config(&reload::Changes {
-                sidebar: true,
+                window: true,
                 ..Default::default()
             });
             let mut wanted = Vec::new();

@@ -762,7 +762,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 用户 2026-10-21 定：不再补测，直接做成设置项。方案由 orchestrator（kelp-f6）定，依据是 §7.6 里 glass-bench 那一轮的数字和 `docs/research/liquid-glass.md`。
 
 - **设置**（都热重载）：
-  - `[sidebar] glass`，默认 true。竖排 tab 的侧栏用 `NSGlassEffectView`（macOS 26 起）。系统没有这个类、或者开了"减少透明度"时，退回现在的纯色。
+  - `[window] sidebar_glass`，默认 true。竖排 tab 的侧栏用 `NSGlassEffectView`（macOS 26 起）。系统没有这个类、或者开了"减少透明度"时，退回现在的纯色。
   - `[window] background_blur`，默认 false。背景透明时，在终端下面垫一层 `NSVisualEffectView`（behind-window、`.underWindowBackground`、active，和 glass-bench 的配置 D 一样）。只在实际的不透明度小于 1 时开：不透明度是 1、原生全屏、"减少透明度"时都不开。
   - 背景模糊不用 Liquid Glass。依据是 HIG：Liquid Glass 用在控件和导航层，内容层（包括 app 背景）用标准材质（liquid-glass.md §3）。
   - glass = false、blur = false、opacity = 1 这一组设置下，渲染链路和改动前完全一样：不建背景容器，surface 仍是 Opaque。
@@ -771,6 +771,10 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - 做法：在 WinitView 里加一个子 view 当背景容器（kelp-platform `Backdrop`）。
     - 容器 layer 的 zPosition 是 −1，压在 wgpu 加的 CAMetalLayer 子 layer 下面。CAMetalLayer 的 zPosition 是默认的 0，raw-window-metal 不改它。
     - `hitTest:` 返回 nil，点击照样落到 WinitView。容器是 flipped 的，矩形直接用 session 的逻辑坐标。
+    - 容器、模糊和玻璃三个 view 都用自己的子类，`mouseDownCanMoveWindow` 返回 NO。
+      - 【实测】不覆盖时，这三个 view 默认都是 YES（`macos_backdrop.rs` 去掉任何一个覆盖都会失败）。
+      - 【推断】透明标题栏加铺满内容时，系统可能把它们占的地方当成拖窗口的区域，按住 tab 拖动又会变成拖窗口（`keep_window_still_on_drag` 修过的那个问题）。是不是真会这样没在真实窗口里验证，见手动验收第 10 条。
+      - 玻璃的子类第一次用到时才注册，只在系统有 `NSGlassEffectView` 时用，老系统上不会因为没有父类而注册失败。
     - 模糊视图在下，玻璃在上。容器第一次要用时才建，两样都不要时只是藏起来。
   - 第 1 阶段 Swift 外壳上线后，这一层改由 Swift 的容器 view 建；接口不变，还是 `WindowEffect::SetBackdrop { blur, glass }`。第 4a 阶段侧栏原生化以后，玻璃侧栏这条路整个换掉。
 - **侧栏怎么透出玻璃**：Metal 层仍然铺满窗口（orchestrator 选的方案 a）。
@@ -815,7 +819,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - kelp-appcore `the_glass_reaches_toward_the_grid_only_when_opaque`：余量的方向（左侧布局往右、右侧布局往左），透明时和上方布局不伸。
 - **session 接线**（dev/kelp-sidebar-anim 合进 main 以后做）：
   - `Session::sync_backdrop` 在每帧开头调一次。这时 `w.chrome` 是这一帧画的布局（`paint` 换进来的），侧栏可能滑到一半，x 可能是负的。
-  - 玻璃侧栏的条件：`[sidebar] glass` 开着、前端说能用（`set_glass_available`）、竖排侧栏（上方布局没有侧栏）、侧栏宽度大于 0（折叠时是 0）。满足时渲染器打开 `see_through`。
+  - 玻璃侧栏的条件：`[window] sidebar_glass` 开着、前端说能用（`set_glass_available`）、竖排侧栏（上方布局没有侧栏）、侧栏宽度大于 0（折叠时是 0）。满足时渲染器打开 `see_through`。
   - 渲染器的 `see_through()` 报告它真的透得出去（surface 不是 Opaque），这时才记下 `w.glass`。之后画帧在画 tab 栏之前 `clear_rect(tab_strip)`，侧栏底色 `tab_bar_bg` 的 alpha 置 0，失焦时也一样。侧栏的 tab、按钮、分隔线照常画在洞上。
   - 【推断】平台不支持透明、surface 退回 Opaque 时，挖洞只会挖出黑色，所以 `clear_rect` 改成看 surface 实际的 alpha mode。macOS 的 Metal 总是支持 PostMultiplied，这条退路在 macOS 上测不到。
   - 条件不满足时 `see_through` 关掉，surface 回到 Opaque。所以侧栏收起以后和不开玻璃一样，不多一层混合。
@@ -839,7 +843,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     - `clear_rect` 不看 alpha mode；
     - `see_through()` 用 `||`。
 - **手动验收**（窗口相关，交给用户。用 macOS 26，竖排 tab 放左边，默认设置）：
-  1. 侧栏是玻璃。在浅色、深色主题下各看一次，和 `[sidebar] glass = false` 对比。窗口失焦后再看一次。
+  1. 侧栏是玻璃。在浅色、深色主题下各看一次，和 `[window] sidebar_glass = false` 对比。窗口失焦后再看一次。
   2. 用 ⌃⌘S 和侧栏开关反复展开、收起。看滑动途中侧栏靠网格的那条边，有没有闪出一条窗口背景色。
   3. 快速拖侧栏的分隔条改宽度。拖到待收起，松手，再拖回来。看玻璃跟不跟手，有没有缝。
   4. 把 tab 放到右边，重复 2、3。
@@ -848,6 +852,15 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   7. 进出原生全屏，看侧栏和网格。
   8. 改配置文件，或者在 Settings 里切 "Liquid Glass Sidebar"：不用重启就生效。
   9. 把 tab 放到上面：和改动前一样。
+  10. 玻璃开着、模糊也开着（`background_opacity` 小于 1）时，按住 tab 拖动：tab 重排，窗口不动。标题栏空白处照样能拖窗口。
+  11. 玻璃开着时双击 tab 改名，浅色、深色主题各一次，不透明度 1 和小于 1 各一次。看两点：
+      - 不透明的输入框在玻璃上会不会太突兀；
+      - 输入框的字号、字重和旁边 tab 的标题对不对得上。
+  12. 玻璃开着时，把分隔条拖到 120 pt 以下但不松手。看这几点：
+      - 内容变淡（alpha 乘 0.4）以后在玻璃上还认得出，中间的提示图标够显眼；
+      - 玻璃边缘跟着侧栏往外退，不露缝。背景透明时玻璃不伸余量，这种情况要特别看一下。
+      - 松手后侧栏收起，滑走的过程中玻璃跟着走。
+  13. 改名进行中，打开或关掉 `[window] sidebar_glass`：输入框不消失、位置不变，改名不会被提交。
 - **还没做**：
   - 以上手动验收。
   - 玻璃对耗电的影响：等 glass-bench 的耗电那一轮。
