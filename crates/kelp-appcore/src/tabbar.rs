@@ -32,6 +32,10 @@ const SIDEBAR_ICON_H: f32 = 12.0;
 const SIDEBAR_ICON_STROKE: f32 = 1.25;
 /// 竖条离方框边的距离。
 const SIDEBAR_ICON_BAR: f32 = 4.5;
+/// 待收起时侧栏内容的不透明度乘多少（[`faded`]）。
+const COLLAPSE_DIM: f32 = 0.4;
+/// 待收起时侧栏中间的提示图标是开关图标的几倍大。
+const COLLAPSE_HINT_SCALE: f32 = 2.0;
 const MAX_TAB_WIDTH: f32 = 240.0;
 /// 再窄就放不下状态图标、标题和关闭按钮了；tab 太多时超出的部分被裁掉。
 const MIN_TAB_WIDTH: f32 = 72.0;
@@ -118,6 +122,8 @@ pub struct TabBarModel {
     pub drop_slot: Option<Rect>,
     /// 正在拖分隔条：分隔线一直高亮，指针离开分隔条也一样。
     pub resizing_sidebar: bool,
+    /// 拖分隔条到了待收起（`chrome::COLLAPSE_BELOW`）：侧栏压暗，中间显示开关的图标，松手就收起。
+    pub collapsing_sidebar: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -195,17 +201,18 @@ pub fn layout_for(chrome: &Chrome, count: usize, scroll: f32) -> Layout {
     l.grip = side.grip.unwrap_or_default();
     let left = chrome.placement == TabPlacement::Left;
     // 开关和加号靠终端那一端；折叠后在网格上方那一条里：左侧布局紧跟红绿灯，右侧布局在最右端。
-    let (toggle, plus) = match (side.collapsed, chrome.title_strip) {
-        (true, Some(t)) => {
-            let start = t.x + chrome.reserve_x.max(BUTTON_INSET);
-            let span = (start.min(t.x + t.w), t.x + t.w);
-            if left {
-                header_buttons(span, t.y, chrome.strip_height, Anchor::Start(0.0), true)
-            } else {
-                let anchor = Anchor::End(BUTTON_INSET_STRIP);
-                header_buttons(span, t.y, chrome.strip_height, anchor, true)
-            }
+    let parked = |t: Rect| {
+        let start = t.x + chrome.reserve_x.max(BUTTON_INSET);
+        let span = (start.min(t.x + t.w), t.x + t.w);
+        if left {
+            header_buttons(span, t.y, chrome.strip_height, Anchor::Start(0.0), true)
+        } else {
+            let anchor = Anchor::End(BUTTON_INSET_STRIP);
+            header_buttons(span, t.y, chrome.strip_height, anchor, true)
         }
+    };
+    let (toggle, plus) = match (side.collapsed, chrome.title_strip) {
+        (true, Some(t)) => parked(t),
         _ => {
             let (start, anchor) = if left {
                 (chrome.reserve_x, Anchor::End(BUTTON_INSET))
@@ -213,7 +220,18 @@ pub fn layout_for(chrome: &Chrome, count: usize, scroll: f32) -> Layout {
                 (0.0, Anchor::Start(BUTTON_INSET))
             };
             let span = (bar.x + start.clamp(0.0, bar.w), bar.x + bar.w);
-            header_buttons(span, bar.y, chrome.strip_height, anchor, true)
+            let (mut toggle, mut plus) =
+                header_buttons(span, bar.y, chrome.strip_height, anchor, true);
+            // 侧栏滑进滑出的中途：按钮跟着侧栏走，走到折叠时的位置就停住，不当场出现或消失。
+            if let Some(t) = side.parked {
+                let (at_toggle, at_plus) = parked(t);
+                let stop = |r: &mut Rect, at: Rect| {
+                    r.x = if left { r.x.max(at.x) } else { r.x.min(at.x) };
+                };
+                stop(&mut toggle, at_toggle);
+                stop(&mut plus, at_plus);
+            }
+            (toggle, plus)
         }
     };
     l.toggle = toggle;
@@ -493,6 +511,10 @@ pub fn display_title(raw: &str) -> String {
 /// 侧栏折叠时只画网格上方那一条里的开关和加号，那一条本身照样不画（A2）。
 pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiColors) {
     ui.clear();
+    let hint = model.collapsing_sidebar && layout.vertical && !layout.collapsed;
+    let faded = hint.then(|| faded(colors));
+    let base = colors;
+    let colors = faded.as_ref().unwrap_or(base);
     if !layout.collapsed {
         build_bar(ui, model, layout, colors);
     }
@@ -505,7 +527,7 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             } else {
                 colors.text_dim
             };
-            sidebar_icon(ui, layout.toggle, layout.right, color);
+            sidebar_icon(ui, layout.toggle, layout.right, color, 1.0);
         }
         if layout.plus.w > 0.0 {
             let hovered = model.hovered == Some(Hit::Plus);
@@ -516,6 +538,9 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
                 colors.text_dim
             };
             ui.icon(centered(layout.plus, ICON, ICON), Icon::Plus, color);
+        }
+        if hint {
+            collapse_hint(ui, layout, base);
         }
         return;
     }
@@ -568,31 +593,100 @@ fn header_button(ui: &mut UiList, r: Rect, hovered: bool, colors: &UiColors) {
 
 /// 侧栏开关的图标：圆角方框，靠侧栏那一边一道竖条，右侧布局镜像（和 SF Symbols 的
 /// sidebar.left、sidebar.right 一样）。kelp-render 没有这个图标，用描边矩形和细矩形拼。
-fn sidebar_icon(ui: &mut UiList, button: Rect, right: bool, color: Rgba) {
-    let b = centered(button, SIDEBAR_ICON_W, SIDEBAR_ICON_H);
+fn sidebar_icon(ui: &mut UiList, button: Rect, right: bool, color: Rgba, scale: f32) {
+    let b = centered(button, SIDEBAR_ICON_W * scale, SIDEBAR_ICON_H * scale);
+    let stroke = SIDEBAR_ICON_STROKE * scale;
     ui.rect(
         b,
         RectStyle {
             fill: None,
             border: Some(Border {
-                width: SIDEBAR_ICON_STROKE,
+                width: stroke,
                 color,
             }),
-            radius: 2.5,
+            radius: 2.5 * scale,
         },
     );
     let x = if right {
-        b.x + b.w - SIDEBAR_ICON_BAR - SIDEBAR_ICON_STROKE
+        b.x + b.w - SIDEBAR_ICON_BAR * scale - stroke
     } else {
-        b.x + SIDEBAR_ICON_BAR
+        b.x + SIDEBAR_ICON_BAR * scale
     };
     ui.rect(
-        Rect::new(x, b.y, SIDEBAR_ICON_STROKE, b.h),
+        Rect::new(x, b.y, stroke, b.h),
         RectStyle {
             fill: Some(color),
             ..Default::default()
         },
     );
+}
+
+/// 拖分隔条到了待收起时侧栏里的内容（tab、开关、加号、分隔线）用的颜色：不透明度乘
+/// [`COLLAPSE_DIM`]，底色不变。是让内容变淡而不是盖一层底色：实底时两种看起来一样，
+/// 玻璃侧栏的底色是透明的，盖一层就成了一块色块。
+fn faded(colors: &UiColors) -> UiColors {
+    let fade = |c: Rgba| Rgba {
+        a: (f32::from(c.a) * COLLAPSE_DIM).round() as u8,
+        ..c
+    };
+    // 逐个列出、不用 `..`：UiColors 加了字段这里就编译不过，提醒决定新颜色要不要变淡。
+    let UiColors {
+        tab_bar_bg,
+        chrome_inactive_bg,
+        tab_active_bg,
+        tab_hover_bg,
+        close_hover_bg,
+        separator,
+        text,
+        text_dim,
+        accent,
+        status_blocked,
+        status_done,
+        status_error,
+        overlay_bg,
+        overlay_border,
+        overlay_text,
+    } = colors.clone();
+    UiColors {
+        // 底色不变：实底时内容和它混合，玻璃侧栏时它是透明的。
+        tab_bar_bg,
+        chrome_inactive_bg,
+        tab_active_bg: fade(tab_active_bg),
+        tab_hover_bg: fade(tab_hover_bg),
+        close_hover_bg: fade(close_hover_bg),
+        separator: fade(separator),
+        text: fade(text),
+        text_dim: fade(text_dim),
+        accent: fade(accent),
+        status_blocked: fade(status_blocked),
+        status_done: fade(status_done),
+        status_error: fade(status_error),
+        // 浮层不画在侧栏里。
+        overlay_bg,
+        overlay_border,
+        overlay_text,
+    }
+}
+
+/// 待收起：侧栏的内容已经按 [`faded`] 变淡，中间再画一个放大的开关图标，告诉用户松手就
+/// 收起。不加文字。
+fn collapse_hint(ui: &mut UiList, layout: &Layout, colors: &UiColors) {
+    sidebar_icon(
+        ui,
+        collapse_hint_rect(layout),
+        layout.right,
+        colors.text,
+        COLLAPSE_HINT_SCALE,
+    );
+}
+
+/// 待收起时提示图标画在哪：tab 列表那一块的正中。
+fn collapse_hint_rect(layout: &Layout) -> Rect {
+    centered(
+        layout.area,
+        SIDEBAR_ICON_W * COLLAPSE_HINT_SCALE,
+        SIDEBAR_ICON_H * COLLAPSE_HINT_SCALE,
+    )
 }
 
 /// 栏的底色、分隔线和 tab。
@@ -1231,6 +1325,7 @@ mod tests {
             dragging: None,
             drop_slot: None,
             resizing_sidebar: false,
+            collapsing_sidebar: false,
         };
         // 右侧布局：侧栏，加上网格上方让给红绿灯的那一条（左侧布局没有这一条，侧栏的画法一样）
         let c = chrome(TabPlacement::Right, w, h);
@@ -1338,6 +1433,7 @@ mod tests {
             dragging: None,
             drop_slot: None,
             resizing_sidebar: false,
+            collapsing_sidebar: false,
         };
         let l = layout(model.tabs.len(), w, model.active);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -1490,6 +1586,7 @@ mod tests {
             dragging: Some(1),
             drop_slot: None,
             resizing_sidebar: false,
+            collapsing_sidebar: false,
         };
         for colors in [
             kelp_render::theme::Theme::dark().ui,
@@ -1605,6 +1702,7 @@ mod tests {
             dragging: None,
             drop_slot: None,
             resizing_sidebar: false,
+            collapsing_sidebar: false,
         };
         let l = layout(model.tabs.len(), w, model.active);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -1690,6 +1788,40 @@ mod tests {
             sidebar_collapsed: collapsed,
             min_grid_width: 300.0,
         })
+    }
+
+    /// 侧栏滑进滑出的中途，开关和 "+" 跟着侧栏走，走到折叠时的位置就停住：两端和展开、折叠
+    /// 时的位置一样，中间一路单调，不会当场出现或消失。
+    #[test]
+    fn header_buttons_ride_the_sidebar_and_park() {
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let (open, shut) = (
+                side_chrome(placement, 1000.0, false),
+                side_chrome(placement, 1000.0, true),
+            );
+            let (open_l, shut_l) = (layout_for(&open, 3, 0.0), layout_for(&shut, 3, 0.0));
+            let at = |shown: f32| {
+                let c = crate::chrome::sliding(&shut, &open, &shut, shown, 2.0);
+                let l = layout_for(&c, 3, 0.0);
+                (l.toggle, l.plus)
+            };
+            assert_eq!(at(1.0), (open_l.toggle, open_l.plus), "{placement:?}");
+            assert_eq!(at(0.0), (shut_l.toggle, shut_l.plus), "{placement:?}");
+            let mut last = at(1.0).0.x;
+            for k in (0..=20).rev() {
+                let (toggle, plus) = at(k as f32 / 20.0);
+                assert!(toggle.w > 0.0 && plus.w > 0.0, "{placement:?} {k}");
+                assert_eq!(plus.x - toggle.x, BUTTON_W + BUTTON_GAP);
+                let moved = toggle.x - last;
+                match placement {
+                    TabPlacement::Left => assert!(moved <= 0.0, "{k}: {moved}"),
+                    _ => assert!(moved >= 0.0, "{k}: {moved}"),
+                }
+                last = toggle.x;
+            }
+            // 中途已经停住：侧栏还露着一点，按钮已经在折叠时的位置。
+            assert_eq!(at(0.1), at(0.0), "{placement:?}");
+        }
     }
 
     const LIGHTS: Rect = Rect {
@@ -1893,15 +2025,21 @@ mod tests {
             dragging: None,
             drop_slot: None,
             resizing_sidebar: false,
+            collapsing_sidebar: false,
         };
-        let mut render = |l: &Layout, hovered: Option<Hit>, resizing_sidebar: bool| {
+        let mut render = |l: &Layout,
+                          hovered: Option<Hit>,
+                          resizing_sidebar: bool,
+                          collapsing,
+                          colors: &UiColors| {
             let model = TabBarModel {
                 hovered,
                 resizing_sidebar,
+                collapsing_sidebar: collapsing,
                 ..model.clone()
             };
             let mut ui = UiList::new(renderer.text_measurer());
-            build(&mut ui, &model, l, &colors);
+            build(&mut ui, &model, l, colors);
             let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
             for _ in 0..200 {
                 let mut frame = renderer.begin_frame();
@@ -1933,7 +2071,7 @@ mod tests {
                 let what = format!("{placement:?} collapsed={collapsed}");
                 let c = side_chrome(placement, collapsed);
                 let l = layout_for(&c, model.tabs.len(), 0.0);
-                let (pw, _, px) = render(&l, None, false);
+                let (pw, _, px) = render(&l, None, false, false, &colors);
                 let at = |x: f32, y: f32| {
                     let i = (((y * scale) as u32 * pw + (x * scale) as u32) * 4) as usize;
                     Rgba::rgb(px[i], px[i + 1], px[i + 2])
@@ -1992,16 +2130,96 @@ mod tests {
                         "{what}"
                     );
                     assert_eq!(at(l.border.x + 0.25, 150.0), colors.separator, "{what}");
+                    // 待收起：开关、加号、tab 都压暗（离底色的差距少一大半），tab 列表正中出现
+                    // 放大的开关图标。
+                    let (_, _, dim) = render(&l, None, true, true, &colors);
+                    let ink = |img: &[u8], r: Rect| {
+                        let bg = colors.tab_bar_bg;
+                        let (x0, y0) = ((r.x * scale) as u32, (r.y * scale) as u32);
+                        let (x1, y1) = (((r.x + r.w) * scale) as u32, ((r.y + r.h) * scale) as u32);
+                        (y0..y1)
+                            .flat_map(|y| (x0..x1).map(move |x| ((y * pw + x) * 4) as usize))
+                            .map(|i| {
+                                let d = |c: u8, b: u8| u64::from(c.abs_diff(b));
+                                d(img[i], bg.r) + d(img[i + 1], bg.g) + d(img[i + 2], bg.b)
+                            })
+                            .sum::<u64>()
+                    };
+                    for r in [l.toggle, l.plus, l.tabs[1].title] {
+                        let (before, after) = (ink(&px, r), ink(&dim, r));
+                        assert!(
+                            before > 0 && after * 2 < before,
+                            "{what}: {before} -> {after}"
+                        );
+                    }
+                    let hint = collapse_hint_rect(&l);
+                    assert_eq!(ink(&px, hint), 0, "{what}: hint area is empty");
+                    assert!(ink(&dim, hint) > 0, "{what}: hint not drawn");
+                    // 提示图标在 tab 列表那一块的正中，比开关图标大：有墨的列跨过的宽度超过开关
+                    // 图标的 1.5 倍。
+                    let (area, center) = (l.area, |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0));
+                    let (dx, dy) = (
+                        center(hint).0 - center(area).0,
+                        center(hint).1 - center(area).1,
+                    );
+                    assert!(dx.abs() < 0.5 && dy.abs() < 0.5, "{what}: {dx}, {dy}");
+                    let inked_cols = (0..(hint.w * scale) as u32)
+                        .filter(|&c| {
+                            let col =
+                                Rect::new(hint.x + c as f32 / scale, hint.y, 1.0 / scale, hint.h);
+                            ink(&dim, col) > 0
+                        })
+                        .collect::<Vec<_>>();
+                    let span = (inked_cols.last().unwrap() - inked_cols[0] + 1) as f32 / scale;
+                    assert!(
+                        span > SIDEBAR_ICON_W * 1.5,
+                        "{what}: hint is {span} pt wide"
+                    );
+                    // 提示图标本身不变淡：最深的像素和悬停时的开关图标（同样是 text 色）差不多深。
+                    let peak = |img: &[u8], r: Rect| {
+                        let bg = colors.tab_bar_bg;
+                        let (x0, y0) = ((r.x * scale) as u32, (r.y * scale) as u32);
+                        let (x1, y1) = (((r.x + r.w) * scale) as u32, ((r.y + r.h) * scale) as u32);
+                        (y0..y1)
+                            .flat_map(|y| (x0..x1).map(move |x| ((y * pw + x) * 4) as usize))
+                            .map(|i| {
+                                let d = |c: u8, b: u8| u32::from(c.abs_diff(b));
+                                d(img[i], bg.r) + d(img[i + 1], bg.g) + d(img[i + 2], bg.b)
+                            })
+                            .max()
+                            .unwrap_or(0)
+                    };
+                    let (_, _, lit) = render(&l, Some(Hit::SidebarToggle), false, false, &colors);
+                    let (strong, plain) = (peak(&dim, hint), peak(&lit, l.toggle));
+                    assert!(
+                        strong * 10 >= plain * 9,
+                        "{what}: hint {strong} vs toggle {plain}"
+                    );
+                    // 玻璃侧栏（底色透明）：待收起不在空白处多盖一层颜色。
+                    let glass = UiColors {
+                        tab_bar_bg: Rgba::new(0, 0, 0, 0),
+                        ..colors.clone()
+                    };
+                    let blank = |img: &[u8]| {
+                        let i = (((h - 4.0) * scale) as u32 * pw
+                            + ((bar.x + bar.w / 2.0) * scale) as u32)
+                            * 4;
+                        let i = i as usize;
+                        Rgba::rgb(img[i], img[i + 1], img[i + 2])
+                    };
+                    let (_, _, clear) = render(&l, None, true, false, &glass);
+                    let (_, _, glass_dim) = render(&l, None, true, true, &glass);
+                    assert_eq!(blank(&glass_dim), blank(&clear), "{what}: glass is veiled");
                     // 悬停在分隔条上、拖动时：分隔线加深；别的地方不变
                     for (hovered, resizing) in [(Some(Hit::Grip), false), (None, true)] {
-                        let (_, _, hot) = render(&l, hovered, resizing);
+                        let (_, _, hot) = render(&l, hovered, resizing, false, &colors);
                         let i =
                             ((150 * scale as u32 * pw + (l.border.x * scale) as u32) * 4) as usize;
                         assert_eq!(Rgba::rgb(hot[i], hot[i + 1], hot[i + 2]), colors.text_dim);
                     }
                 }
                 // 悬停开关：按钮的角上是悬停底色
-                let (_, _, hot) = render(&l, Some(Hit::SidebarToggle), false);
+                let (_, _, hot) = render(&l, Some(Hit::SidebarToggle), false, false, &colors);
                 let t = l.toggle;
                 let i = ((((t.y + t.h / 2.0) * scale) as u32 * pw + ((t.x + 2.0) * scale) as u32)
                     * 4) as usize;
