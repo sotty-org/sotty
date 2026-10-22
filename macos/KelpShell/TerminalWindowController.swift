@@ -10,6 +10,15 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     let view: TerminalView
     private(set) var handle: kelp_window_t?
     private var framePending = false
+    /// 按 vsync 画帧（§1.2）。nil 时走第 1 阶段的"下一轮 run loop 画"：display link 默认开不开
+    /// 要等测量（`defaults write <bundle id> KelpDisplayLink -bool NO` 或启动参数
+    /// `-KelpDisplayLink NO` 关掉）。
+    private var frameLink: FrameLink?
+    /// 画一帧（kelp_window_frame），返回下一帧还要不要画。两条路都经过它；测试换成计数的闭包。
+    lazy var drawFrame: (CFTimeInterval) -> Bool = { [unowned self] ts in
+        guard let handle = self.handle else { return false }
+        return kelp_window_frame(handle, ts)
+    }
     /// 最近一次 SET_IME_RECT，firstRectForCharacterRange 用它回答。
     private(set) var imeRect: NSRect?
     private var keyUpMonitor: Any?
@@ -57,10 +66,24 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
 
     func attach(_ handle: kelp_window_t) {
         self.handle = handle
+        if Self.usesDisplayLink {
+            frameLink = FrameLink(view: view) { [weak self] ts in
+                self?.drawFrame(ts) ?? false
+            }
+        }
     }
+
+    /// 建窗口时读一次。测试直接改它，不写 defaults。
+    static var usesDisplayLink =
+        UserDefaults.standard.object(forKey: "KelpDisplayLink") as? Bool ?? true
+
+    /// display link 在跑（等下一个 vsync 画）；nil 是没用 display link。测试用。
+    var frameLinkRunning: Bool? { frameLink?.isRunning }
 
     /// 释放 Rust 的窗口，再关掉 NSWindow。返回后 Rust 不会再发带这个窗口的效果。
     func detach() {
+        frameLink?.invalidate()
+        frameLink = nil
         if let handle {
             self.handle = nil
             kelp_window_free(handle)
@@ -161,7 +184,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     }
 
     /// 先推标题栏几何再推尺寸（kelp.h：set_titlebar 在 resize 之前）。resize 里 Rust 已经画好这一帧，
-    /// 和尺寸变化落在同一个 CA 事务里，这里不再调 kelp_window_frame。
+    /// 和尺寸变化落在同一个 CA 事务里，这里不再调 kelp_window_frame：改尺寸后的一段时间里 Rust 把
+    /// layer 的 presentsWithTransaction 打开（kelp-render gpu/layer.rs 的 RESIZE_SYNC），present 同步
+    /// 提交进当前事务。
     func resize(size: CGSize, scale: CGFloat) {
         guard let handle else { return }
         var titlebar = titlebarMetrics()
@@ -239,15 +264,20 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         return true
     }
 
-    /// 同一轮 run loop 里的请求合成一次，在下一轮画（之后换成 display link，§3.5）。
+    /// 有 display link 时在下一个 vsync 画；没有时同一轮 run loop 里的请求合成一次，在下一轮画。
     private func requestFrame() {
+        if let frameLink {
+            frameLink.resume()
+            return
+        }
         guard !framePending else { return }
         framePending = true
         Runtime.nextTurn { [weak self] in
             guard let self else { return }
             self.framePending = false
-            if let handle = self.handle {
-                _ = kelp_window_frame(handle, 0)
+            // 返回 true 时 Rust 不另发 REQUEST_FRAME（标志已经取走），这里自己排下一轮。
+            if self.drawFrame(0) {
+                self.requestFrame()
             }
         }
     }

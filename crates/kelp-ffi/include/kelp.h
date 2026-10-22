@@ -70,8 +70,10 @@ typedef struct {
  * 标了"预留"的第 1 阶段 Rust 不发，数据格式到时候再定。
  */
 typedef enum {
-    /* 窗口：内容脏了，下一轮 run loop（之后是 display link）调 kelp_window_frame。
-     * 一轮里请求多少次都只发一次。 */
+    /* 窗口：内容脏了，要画一帧。Swift 恢复 display link，在下一个 vsync 的回调里调
+     * kelp_window_frame（关掉 display link 时是下一轮 run loop）。一轮里请求多少次都只发一次。
+     * display link 正在跑时也可能收到（派发效果时嵌套的调用又要了帧），当成"确保在跑"，
+     * 不要因此在同一个 vsync 里多画一帧。 */
     KELP_EFFECT_REQUEST_FRAME = 1,
     /* app：退出（已经问过了）。Swift 在下一轮 run loop 调 NSApp.terminate（kelp_app_free 不能在
      * 派发中调）：kelp_app_should_terminate 这时返回 NOW，不会再问一次；
@@ -345,9 +347,11 @@ void kelp_app_set_reduce_motion(kelp_app_t app, bool reduce);
 
 typedef enum {
     /* view 是默认的 layer-backed NSView：不重写 makeBackingLayer，也不自己设 layer。
-     * wgpu 在它的 layer 上插一个 CAMetalLayer 子 layer。第 1 阶段用这个。 */
+     * wgpu 在它的 layer 上插一个 CAMetalLayer 子 layer，并用 KVO 跟着 view 的尺寸和 scale。 */
     KELP_SURFACE_NSVIEW = 1,
-    /* CAMetalLayer，wgpu 直接用。和 display link 一起做（§3.5），先只给测试用。 */
+    /* CAMetalLayer，wgpu 直接用。Swift 外壳用这个：view 在 makeBackingLayer 里返回它（§3.5）。
+     * contentsScale 由宿主设（viewDidChangeBackingProperties 里，在 kelp_window_resize 之前），
+     * drawableSize 由 Rust 在改尺寸时设。 */
     KELP_SURFACE_CA_METAL_LAYER = 2,
 } kelp_surface_kind_e;
 
@@ -376,9 +380,13 @@ void kelp_window_free(kelp_window_t win);
 void *kelp_window_userdata(kelp_window_t win);
 
 /*
- * 画一帧（收到 REQUEST_FRAME 后的下一轮 run loop 调；之后接 display link）。target_ts 是
- * display link 的目标显示时间（秒），第 1 阶段传 0。返回是否还要下一帧，第 1 阶段总是
- * false：要画会再发 REQUEST_FRAME。
+ * 画一帧：收到 REQUEST_FRAME 后，在 display link 的回调里调（关掉 display link 时是下一轮
+ * run loop）。target_ts 是 CADisplayLink.targetTimestamp（秒，CACurrentMediaTime 的时基），
+ * 没有 display link 时传 0；现在只用于测量。
+ * 返回 true：下一个 vsync 还要画（侧栏逐帧滑动、失败帧马上重试），display link 接着跑
+ * （关掉 display link 时排到下一轮 run loop），这时 Rust 不另发 REQUEST_FRAME。
+ * 返回 false：暂停 display link。自己有节拍的动画（tab 上的 spinner、光标闪烁）和退避后的
+ * 重试按 kelp_app_tick 给的时间定时，到点再发 REQUEST_FRAME。
  */
 bool kelp_window_frame(kelp_window_t win, double target_ts);
 
