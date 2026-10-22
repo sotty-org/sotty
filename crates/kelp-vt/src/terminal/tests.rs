@@ -3229,12 +3229,29 @@ fn grid_columns(t: &mut Terminal, text: &str) -> usize {
     c.x as usize + usize::from(c.pending_wrap)
 }
 
+/// 第 0 行前 `cols` 列各格的文本（含挂上去的码点），宽字符的右半格跳过。空格不跳过。
+fn row0_cells(t: &mut Terminal, cols: usize) -> Vec<String> {
+    let s = snap(t);
+    let row = &s.rows[0];
+    row.cells[..cols]
+        .iter()
+        .filter(|c| !c.flags.contains(kelp_core::CellFlags::WIDE_SPACER))
+        .map(|c| {
+            row.grapheme(c)
+                .map_or_else(|| c.ch.to_string(), str::to_owned)
+        })
+        .collect()
+}
+
 /// `measure_text` 和"喂进终端读光标列"一致：在每个簇的结尾比一次列数，再比格子数，以及每格以哪个码点
-/// 开头（簇切得对）。2027 开、关各一套。码点从容易出错的一批里挑，四分之一从整个码点空间随机取。
+/// 开头（簇切得对）。2027 开、关各一套。码点从容易出错的一批里挑（含空格，拼音的预编辑常带空格；含 BEL，
+/// 控制字符夹在簇中间时不打断簇），四分之一从整个码点空间随机取。
 #[test]
 fn measure_text_matches_the_grid() {
     const POOL: &[char] = &[
         'a',
+        ' ',
+        '\x07',
         '1',
         '#',
         '\u{e9}',
@@ -3309,7 +3326,7 @@ fn measure_text_matches_the_grid() {
                             break POOL[rng(POOL.len() as u64) as usize];
                         }
                         match char::from_u32(0xa0 + rng(0x10_ff60) as u32) {
-                            Some(c) if !c.is_control() && c != ' ' => break c,
+                            Some(c) if !c.is_control() => break c,
                             _ => {}
                         }
                     }
@@ -3329,8 +3346,8 @@ fn measure_text_matches_the_grid() {
                 start = c.end;
             }
             assert_eq!(start, text.len(), "{what}");
-            grid_columns(&mut t, &text);
-            let cells = row0_texts(&mut t);
+            let cols = grid_columns(&mut t, &text);
+            let cells = row0_cells(&mut t, cols);
             let firsts: Vec<_> = out
                 .iter()
                 .scan(0, |s, c| Some((std::mem::replace(s, c.end), c)))
@@ -3372,6 +3389,9 @@ fn measure_text_rows_from_the_preedit_research() {
         ("\u{1f1e8}", 2, 2, 1),
         ("中\u{200d}文", 4, 4, 2),
         ("\u{2e3a}", 2, 2, 1),
+        // 控制字符夹在簇中间：网格里它不写字，前后照样连成一个簇。
+        ("\u{2764}\x07\u{fe0f}", 2, 1, 1),
+        ("\u{1f1e8}\x07\u{1f1f3}", 2, 4, 1),
     ];
     let mut t = wide_term();
     let mut out = Vec::new();
