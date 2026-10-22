@@ -286,6 +286,23 @@ enum Slot {
 - 1.5 倍、矩形的边落在半个像素上时，`grid_origin_for` 和画出来的第一个格子也对得上（`tests/it/splits.rs` 的 `the_grid_origin_matches_the_drawing_at_one_and_a_half`）。这时左右的余量可能差 −1 到 +2 px，是取整造成的【推断，a5b 复查时的估算，没量过】，不处理。
 - 分屏时每个 pane 在自己的矩形里各自居中，分隔线两边的留白可能差几个像素。
 - 代价：拖动改窗口大小时，窗口每变 2 px 内容挪 1 px，多放下一行或一列时再往回跳半格。以前只有底边和右边在变。拖动期间先贴顶、松手再居中的办法这次没做。
+- **拖动改尺寸时内容锯齿挪动**（backlog，2026-10-22 调查，只读代码加离屏计算，没开窗口）：
+  - 【实测】离屏渲染器，2x，按 1 pt 一步扫窗口的宽和高，看 `grid_origin_for`。默认字体的格子是 16×31 px：
+    - 宽 604→611 pt 时原点 12→19 px，每 1 pt 右移 1 px；到 612 pt 多出一列，跳回 12 px。
+    - 高 415→430 pt 时原点 12→27 px，每 1 pt 下移 1 px；到 431 pt 多出一行，跳回 12 px。
+    - 也就是内容以拖动速度的一半跟着走，每多一列往回跳约 3.5 pt，每多一行往回跳约 7.5 pt。纵向更明显。Menlo 12 pt（14×28 px）也一样，幅度分别是 3 pt 和 6.5 pt。
+  - 【事实】两条路径都在改尺寸的事件里当场画新尺寸的一帧，不等 tick，也不等 vsync：
+    - winit：`WindowEvent::Resized` → `Session::resized` → `render()`（kelp-app `app.rs`）。
+    - Swift：`TerminalView.setFrameSize` → `kelp_window_resize` → `Session::resize_view` → `resized` → `render()`。
+    - `Renderer::resize` 打开 `presentsWithTransaction`，保持 300 ms（`RESIZE_SYNC`），所以这一帧和窗口尺寸的变化在同一个 CA 事务里提交。
+  - 【事实】display link 不管改尺寸那一帧，`resize_view` 直接画。之后 zsh 收到 SIGWINCH 重画提示符，这类输出才经 REQUEST_FRAME 等下一个 vsync。这些帧只改内容，不改位置。
+  - 【事实】只移动窗口（拖标题栏）时两条路径都不改尺寸、也不重画：winit 的 `Moved` 落在 `_ => {}`，Swift 没有接 `windowDidMove`。所以锯齿只会出现在改尺寸时。
+  - 【推断】原因是居中公式本身：`spare = floor((宽 − 2·留白 − 列数·格宽) / 2)`。就算每一帧都按时、按新尺寸画对，原点也是一条锯齿线，和 present 同不同步无关。
+  - 【推断】`contentsGravity = topLeft` 只在旧帧露出来时起作用：旧帧贴左上角，带着旧的居中偏移；新帧居中，两者差一段挪动量。同步 present 起作用的话旧帧不会露出来，在真实窗口里是否如此还没确认（§8.2 C 没做）。所以手动看时要分清两种现象：连续的锯齿是公式造成的；单独闪一下的错位，说明同步没起作用。
+  - 可选的做法（没做，由 orchestrator 定）：
+    - a. 拖动期间网格贴左上角，余量留在右边和底边，松手再居中。Swift 能用 `viewDidEndLiveResize` 判断松手；winit 没有对应的事件，只能等 `RESIZE_SYNC` 过期。松手时跳一次，最多半格。我推荐这个。
+    - b. 默认不居中，做成设置项。ghostty 和 alacritty 都是这样，默认关（见上）。这等于退回用户报过的“下面的空间留太大了”。
+    - `contentResizeIncrements` 不行，理由见下一条。
 - 没用 `contentResizeIncrements`（Terminal.app 那样按格子改窗口大小）：全屏、窗口平铺时窗口大小由系统定，分屏时只能对齐一个 pane，拖侧栏宽度也会让横向对不齐。【推断】它只能补充居中，代替不了。
 - 【实测】测试 `splits::the_grid_is_centered_where_grid_origin_for_says`：余量左右 7 px、上下 5 px 时，实心块光标正好从 `grid_origin_for` 报的位置开始画（左 3 px、上 2 px）。session 的 `split_hit_tests_at_scale_two_beside_a_sidebar` 断言 `PaneGeom` 的原点和渲染器给的一样，而且这个尺寸下确实有余量。4 个变异都被抓到：画的时候仍贴左上角、余量不平分、奇数的 1 px 给顶边、session 自己按左上角算。
 - 手动验收见 §8.2 C。
