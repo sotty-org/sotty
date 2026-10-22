@@ -479,6 +479,11 @@
               },
               {
                 "kind": "shortcut",
+                "title": "Zoom Pane",
+                "value": "⇧⌘↩"
+              },
+              {
+                "kind": "shortcut",
                 "title": "Select Tab 1",
                 "value": "⌘1"
               },
@@ -1032,6 +1037,11 @@
               },
               {
                 "kind": "shortcut",
+                "title": "Zoom Pane",
+                "value": "⇧⌘↩"
+              },
+              {
+                "kind": "shortcut",
                 "title": "Select Tab 1",
                 "value": "⌘1"
               },
@@ -1569,6 +1579,11 @@
               },
               {
                 "kind": "shortcut",
+                "title": "Zoom Pane",
+                "value": "⇧⌘↩"
+              },
+              {
+                "kind": "shortcut",
                 "title": "Select Tab 1",
                 "value": "⌘1"
               },
@@ -2103,6 +2118,11 @@
                 "kind": "shortcut",
                 "title": "Equalize Panes",
                 "value": "⌃⌘="
+              },
+              {
+                "kind": "shortcut",
+                "title": "Zoom Pane",
+                "value": "⇧⌘↩"
               },
               {
                 "kind": "shortcut",
