@@ -18,6 +18,9 @@ static ALLOC: kelp_alloc::BigAlloc = kelp_alloc::BigAlloc;
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    if let Err(e) = kelp_alloc::start_reclaimer() {
+        log::warn!("alloc: no background unmapping, big frees unmap in place: {e}");
+    }
 
     let mut builder = EventLoop::<()>::with_user_event();
     #[cfg(target_os = "macos")]

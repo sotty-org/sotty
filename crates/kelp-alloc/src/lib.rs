@@ -13,9 +13,9 @@
 //!   第 2 张以后停在 228 MiB。
 //!
 //! 代价：大块每次都是新页，第一次写要缺页清零；释放时 `munmap` 写过的页，256 MiB 要 2–7 ms（系统
-//! malloc 放进缓存，µs 级）。`realloc` 缩小时原地还掉尾部的页；变大时先在原映射后面接着要页，后面被占了
-//! 才搬到新的映射再拷一遍。以后可以用 `mach_vm_remap` 搬页表代替拷贝（Linux 上是 `mremap`），或者把
-//! `munmap` 挪到后台线程。
+//! malloc 放进缓存，µs 级）。图片这样的大块是在持终端锁时释放的，所以 `start_reclaimer` 起一个后台线程，
+//! `RECLAIM_AT` 以上的 `munmap` 交给它做。`realloc` 缩小时原地还掉尾部的页；变大时先在原映射后面接着要页，
+//! 后面被占了才搬到新的映射再拷一遍。以后可以用 `mach_vm_remap` 搬页表代替拷贝（Linux 上是 `mremap`）。
 //!
 //! 只在 Unix 上走 `mmap`；别的平台全部交给 `System`。
 
@@ -24,8 +24,20 @@ use std::alloc::{GlobalAlloc, Layout, System};
 /// 从这么大起直接向系统要页：xzone 从这里起按 huge chunk 处理、放进上面说的缓存。
 pub const BIG: usize = 2 << 20;
 
+/// 从这么大起，`start_reclaimer` 以后的 `munmap` 交给后台线程。小一些的当场还：4 MiB 写过的页
+/// `munmap` 约 20–70 µs，交出去省不了多少。
+pub const RECLAIM_AT: usize = 16 << 20;
+
 /// 见模块文档。
 pub struct BigAlloc;
+
+/// 起后台线程，之后 `RECLAIM_AT` 以上的块释放时只把地址和长度交给它，由它 `munmap`，持锁的路径上不用
+/// 等。进程里调一次（kelp-app 的 `main`、kelp-ffi 的 `kelp_app_new`），多调的什么也不做。不调时（单元
+/// 测试、别的进程）当场 `munmap`。不在分配器里自己起线程：分配器在进程退出、TLS 析构、`fork` 之后也会被
+/// 调，那时起线程不安全。
+pub fn start_reclaimer() -> std::io::Result<()> {
+    reclaim::start()
+}
 
 /// 这个大小和对齐的块是不是自己映射的页。分配、释放、`realloc` 都按它分流，所以同一块内存不管经过几次
 /// `realloc`，释放时都回到分配它的那一边。对齐超过一页时 `mmap` 保证不了，交给 `System`。
@@ -59,7 +71,7 @@ unsafe impl GlobalAlloc for BigAlloc {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if is_big(layout) {
             // SAFETY: `ptr` 是 `map(layout.size())` 返回的，还没释放（`GlobalAlloc::dealloc` 的约定）。
-            unsafe { pages::unmap(ptr, layout.size()) }
+            unsafe { reclaim::release(ptr, layout.size()) }
         } else {
             // SAFETY: `ptr` 是 System 按这个 `layout` 分配的。
             unsafe { System.dealloc(ptr, layout) }
@@ -79,7 +91,7 @@ unsafe impl GlobalAlloc for BigAlloc {
                     Some(n) if Some(n) < old_len => {
                         // 缩小：原地还掉尾部的页。
                         // SAFETY: `[ptr + n, ptr + old_len)` 是这块映射的尾部，按页对齐，调用方不再用它。
-                        unsafe { pages::unmap(ptr.add(n), layout.size() - n) };
+                        unsafe { reclaim::release(ptr.add(n), layout.size() - n) };
                         ptr
                     }
                     // 变大：先试着在原映射后面接着要页，接上了就不用拷。
@@ -227,6 +239,163 @@ mod pages {
     }
 }
 
+/// 后台 `munmap`：释放的线程把（地址, 长度）放进一个固定大小的静态环，后台线程取出来还掉。环满了、或者
+/// 没起后台线程时当场还。
+///
+/// 环用 pthread 的互斥锁和条件变量：静态初始化，不分配内存（这里就在分配器里面），Unix 上都有，以后上
+/// Linux 不用换。持锁只是放进、取出几个数，`munmap` 在锁外做。
+#[cfg(unix)]
+mod reclaim {
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// 环里最多攒这么多块。后台线程一次全取走，正常时攒不满；满了说明后台线程跟不上，当场还。
+    const SLOTS: usize = 64;
+
+    pub(super) struct Ring {
+        lock: UnsafeCell<libc::pthread_mutex_t>,
+        ready: UnsafeCell<libc::pthread_cond_t>,
+        /// 攒着的块和块数，只在拿着 `lock` 时读写。
+        data: UnsafeCell<([(usize, usize); SLOTS], usize)>,
+    }
+
+    // SAFETY: `lock`、`ready` 是给多线程用的 pthread 对象，`data` 只在拿着 `lock` 时读写。
+    unsafe impl Sync for Ring {}
+
+    impl Ring {
+        pub(super) const fn new() -> Ring {
+            Ring {
+                lock: UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER),
+                ready: UnsafeCell::new(libc::PTHREAD_COND_INITIALIZER),
+                data: UnsafeCell::new(([(0, 0); SLOTS], 0)),
+            }
+        }
+
+        /// 放进一块，唤醒后台线程。满了返回 false。
+        pub(super) fn push(&self, addr: usize, len: usize) -> bool {
+            // SAFETY: `lock` 是静态初始化的互斥锁，地址不变。
+            if unsafe { libc::pthread_mutex_lock(self.lock.get()) } != 0 {
+                return false;
+            }
+            // SAFETY: 拿着 `lock`，没有别人碰 `data`。
+            let (slots, n) = unsafe { &mut *self.data.get() };
+            let ok = *n < SLOTS;
+            if ok {
+                slots[*n] = (addr, len);
+                *n += 1;
+                // SAFETY: 静态初始化的条件变量。
+                unsafe { libc::pthread_cond_signal(self.ready.get()) };
+            }
+            // SAFETY: 上面拿到的锁。
+            unsafe { libc::pthread_mutex_unlock(self.lock.get()) };
+            ok
+        }
+
+        /// 等到环里有东西，全部取到 `out`，返回取了几块。
+        pub(super) fn take(&self, out: &mut [(usize, usize); SLOTS]) -> usize {
+            // SAFETY: 同 `push`。
+            if unsafe { libc::pthread_mutex_lock(self.lock.get()) } != 0 {
+                return 0;
+            }
+            // SAFETY: 拿着 `lock` 时读 `data`；`pthread_cond_wait` 时把锁交出去，醒来时重新拿到，所以每次
+            // 都重新借。
+            while unsafe { (*self.data.get()).1 } == 0 {
+                unsafe { libc::pthread_cond_wait(self.ready.get(), self.lock.get()) };
+            }
+            // SAFETY: 拿着 `lock`。
+            let (slots, n) = unsafe { &mut *self.data.get() };
+            let taken = *n;
+            out[..taken].copy_from_slice(&slots[..taken]);
+            *n = 0;
+            // SAFETY: 上面拿到的锁。
+            unsafe { libc::pthread_mutex_unlock(self.lock.get()) };
+            taken
+        }
+    }
+
+    pub(super) static RING: Ring = Ring::new();
+    /// 后台线程起来了。`fork` 出来的子进程里清掉（子进程没有这个线程，环的锁也可能停在被拿着的状态）。
+    pub(super) static RUNNING: AtomicBool = AtomicBool::new(false);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn start() -> std::io::Result<()> {
+        if STARTED.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        extern "C" fn in_child() {
+            RUNNING.store(false, Ordering::Relaxed);
+        }
+        // SAFETY: 只登记一个不分配内存、不拿锁的回调。
+        let r = unsafe { libc::pthread_atfork(None, None, Some(in_child)) };
+        if r != 0 {
+            STARTED.store(false, Ordering::Release);
+            return Err(std::io::Error::from_raw_os_error(r));
+        }
+        let spawned = std::thread::Builder::new()
+            .name("kelp-reclaim".into())
+            .spawn(|| serve(&RING));
+        match spawned {
+            Ok(_) => {
+                RUNNING.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(e) => {
+                STARTED.store(false, Ordering::Release);
+                Err(e)
+            }
+        }
+    }
+
+    /// 后台线程：一直取、一直还。
+    pub(super) fn serve(ring: &Ring) -> ! {
+        let mut out = [(0, 0); SLOTS];
+        loop {
+            let n = ring.take(&mut out);
+            for &(addr, len) in &out[..n] {
+                // SAFETY: 放进环的是交出来、之后没人再用的整页映射（`defer`）。
+                unsafe { libc::munmap(addr as *mut libc::c_void, len) };
+            }
+        }
+    }
+
+    /// 还掉 `map` 得到的从 `ptr` 起 `len` 字节：`RECLAIM_AT` 以上、后台线程在跑时交给它，否则当场还。
+    ///
+    /// # Safety
+    /// 同 `pages::unmap`。
+    pub(super) unsafe fn release(ptr: *mut u8, len: usize) {
+        let running = RUNNING.load(Ordering::Acquire);
+        // SAFETY: 调用方保证。
+        unsafe { defer(&RING, running, ptr, len) }
+    }
+
+    /// `release` 的实现，环和"后台线程在跑"由调用方给（测试用自己的环）。
+    ///
+    /// # Safety
+    /// 同 `pages::unmap`。
+    pub(super) unsafe fn defer(ring: &Ring, running: bool, ptr: *mut u8, len: usize) {
+        if running
+            && len >= super::RECLAIM_AT
+            && let Some(rounded) = super::pages::round(len)
+            && ring.push(ptr as usize, rounded)
+        {
+            return;
+        }
+        // SAFETY: 调用方保证。
+        unsafe { super::pages::unmap(ptr, len) }
+    }
+}
+
+#[cfg(not(unix))]
+mod reclaim {
+    pub(super) fn start() -> std::io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) unsafe fn release(_: *mut u8, _: usize) {
+        unreachable!("is_big 在非 Unix 上总是 false")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +523,8 @@ mod tests {
             assert_eq!(BigAlloc.realloc(p, l, 3 * BIG - 1), p, "同样多页");
             let q = BigAlloc.realloc(p, layout(3 * BIG - 1, 8), 2 * BIG + 1);
             assert_eq!(q, p, "缩小原地");
+            #[cfg(unix)]
+            assert!(!mapped_at(p.add(2 * BIG + page), BIG - page), "尾部还掉了");
             check(q, 2 * BIG + 1, 3);
             assert_eq!(
                 BigAlloc.realloc(q, layout(2 * BIG + 1, 8), 2 * BIG + page),
@@ -409,6 +580,102 @@ mod tests {
             }
         }
         assert!(in_place);
+    }
+
+    fn mapped_at(p: *mut u8, len: usize) -> bool {
+        // SAFETY: msync 只查这段地址，没映射时返回 ENOMEM。
+        unsafe { libc::msync(p.cast(), len, libc::MS_ASYNC) == 0 }
+    }
+
+    /// 后台线程在跑、环有空位时，`RECLAIM_AT` 以上的块交给环，不当场还；小块、没起后台线程时当场还。
+    #[cfg(unix)]
+    #[test]
+    fn big_frees_go_to_the_ring_when_the_reclaimer_runs() {
+        static RING: reclaim::Ring = reclaim::Ring::new();
+        let mut out = [(0, 0); 64];
+        for (len, running, deferred) in [
+            (RECLAIM_AT, true, true),
+            (RECLAIM_AT - 1, true, false),
+            (RECLAIM_AT, false, false),
+        ] {
+            let p = pages::map(len);
+            assert!(!p.is_null());
+            // SAFETY: `p` 是刚映射的 `len` 字节，交出去以后不再用。
+            unsafe { reclaim::defer(&RING, running, p, len) };
+            assert_eq!(
+                mapped_at(p, len),
+                deferred,
+                "{len} 字节，后台线程 {running}"
+            );
+            if deferred {
+                assert_eq!(RING.take(&mut out), 1);
+                assert_eq!(out[0], (p as usize, pages::round(len).unwrap()));
+                // SAFETY: 环里取出来的就是这块映射。
+                unsafe { pages::unmap(p, len) };
+            }
+        }
+    }
+
+    /// 后台线程在跑时，`dealloc` 把大块交给全局的环。这里只把标记打开、不起线程，自己从环里取出来还掉；
+    /// 别的测试没有这么大的块，不会混进来。
+    #[cfg(unix)]
+    #[test]
+    fn dealloc_hands_big_blocks_to_the_reclaimer() {
+        use std::sync::atomic::Ordering;
+        let l = layout(RECLAIM_AT, 8);
+        reclaim::RUNNING.store(true, Ordering::Release);
+        // SAFETY: 大小非零，按同一个 layout 释放；交出去以后只从环里取出来还掉。
+        unsafe {
+            let p = BigAlloc.alloc(l);
+            BigAlloc.dealloc(p, l);
+            reclaim::RUNNING.store(false, Ordering::Release);
+            assert!(mapped_at(p, RECLAIM_AT), "交给了环，还没还");
+            let mut out = [(0, 0); 64];
+            assert_eq!(reclaim::RING.take(&mut out), 1);
+            assert_eq!(out[0].0, p as usize);
+            pages::unmap(p, RECLAIM_AT);
+        }
+    }
+
+    /// 环满了（后台线程跟不上）就当场还，不丢、不等。
+    #[cfg(unix)]
+    #[test]
+    fn a_full_ring_unmaps_on_the_spot() {
+        static RING: reclaim::Ring = reclaim::Ring::new();
+        let page = pages::size();
+        let mut held = Vec::new();
+        while RING.push(0, page) {
+            held.push(());
+        }
+        assert_eq!(held.len(), 64);
+        let p = pages::map(RECLAIM_AT);
+        // SAFETY: `p` 是刚映射的，交出去以后不再用。
+        unsafe { reclaim::defer(&RING, true, p, RECLAIM_AT) };
+        assert!(!mapped_at(p, RECLAIM_AT), "环满了，当场还");
+        let mut out = [(0, 0); 64];
+        assert_eq!(RING.take(&mut out), 64);
+        assert!(out.iter().all(|&(a, _)| a == 0), "环里还是原来那些");
+        assert!(RING.push(1, page));
+        assert_eq!(RING.take(&mut out), 1, "取完就空了");
+    }
+
+    /// 后台线程取出来就还掉。
+    #[cfg(unix)]
+    #[test]
+    fn the_reclaimer_unmaps_what_it_takes() {
+        static RING: reclaim::Ring = reclaim::Ring::new();
+        std::thread::spawn(|| reclaim::serve(&RING));
+        let p = pages::map(RECLAIM_AT);
+        // SAFETY: 同上。
+        unsafe { reclaim::defer(&RING, true, p, RECLAIM_AT) };
+        let t = std::time::Instant::now();
+        while mapped_at(p, RECLAIM_AT) {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(10),
+                "后台线程没还"
+            );
+            std::thread::yield_now();
+        }
     }
 
     /// 对齐不超过一页的大块自己映射，地址按页对齐；超过一页的交给 System，跨过分界线 realloc 也一直在

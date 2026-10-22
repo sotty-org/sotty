@@ -9,6 +9,16 @@
 
 - `realloc` 在 2 MiB 线两边都走同一套判断（`is_big(layout)`）：两边都是小块交给 `System.realloc`；都是大块时，页数不变就原地返回，缩小就原地还掉尾部的页，变大先把原映射的末尾当提示地址再 `mmap` 一段（不带 `MAP_FIXED`，拿到的不是那个地址就还回去），接不上才搬；跨过分界线的一律分配、拷贝、释放。
 - 对齐超过一页的块 `mmap` 保证不了，交给 `System`。非 Unix 平台全部交给 `System`。
+- **后台释放**（见下面"代价"里持锁释放那一条）：
+  - kelp-app 的 `main` 和 kelp-ffi 的 `kelp_app_new` 各调一次 `start_reclaimer()`，起一个后台线程 `kelp-reclaim`。之后 16 MiB（`RECLAIM_AT`）以上的块释放时，只把（地址, 长度）放进一个 64 格的静态环，由后台线程 `munmap`。环满了、或者没调 `start_reclaimer`（单元测试、别的进程）就当场 `munmap`。`realloc` 缩小时还掉的尾部也走这条路。
+  - 线程要显式启动，不在分配器里懒启动。分配器在进程退出、TLS 析构、`fork` 之后也会被调，那时起线程不好推。
+  - 环用 pthread 的互斥锁和条件变量：
+    - 能静态初始化，不分配内存（这段代码就在分配器里面）；
+    - Unix 上都有，以后上 Linux 不用换；
+    - dispatch semaphore 只有 Apple 平台有，而且要调 `dispatch_semaphore_create` 才能拿到；futex 和 ulock 不可移植。
+    - 持锁只放进、取出几个数，`munmap` 在锁外做。
+  - `fork` 出来的子进程里没有后台线程，环的锁也可能停在被父进程别的线程拿着的状态。所以 `start_reclaimer` 用 `pthread_atfork` 登记了一个回调，在子进程里把"后台线程在跑"清掉，子进程当场 `munmap`（测试 `a_forked_child_unmaps_on_the_spot`）。
+  - 16 MiB 这个门槛：4 MiB 写过的页当场 `munmap` 只要约 20–70 µs，交出去省不了多少。
 - kelp.h 的注释补了一句：大块是 `mmap` 的，交给 `free()` 会崩，Rust 给出的字符串一律用 `kelp_string_free` 释放。ABI 没变。
 
 ## 为什么
@@ -69,11 +79,12 @@
   - 【实测】`free_lock` 探针（8192² 的图，传、同 id 替换、删除，各 3 次，负载 13–18）：替换和删除各释放一次 256 MiB，都在持锁时，不显示的在 `advance` 里，显示的在 `snapshot` 里。BigAlloc 每次 4–54 ms，同样的负载下 System 0.5–31 µs。
   - 【实测】不压缩的 PNG 按倍数增长时，原地接不上就搬家，也是在 `advance` 里持锁做的。
   - 【推断】持锁期间渲染线程拿不到快照，换一张大图、删一张大图会卡一到几帧。这一项比原来差，System 命中缓存时是 µs 级。
+  - 加了后台释放以后重跑（3 次，负载 10–15）：持锁时的释放 BigAlloc 加后台线程是 42 ns–11 µs，不起后台线程是 2.1–41 ms，System 是 0.3–40 µs。
+- **footprint 回落晚一点**【实测】：起了后台线程以后，小程序 `drop` 完马上读 footprint，还是 84–128 MiB；过 24–32 ms 后台线程还完，回到 2 MiB（grow）和 1 MiB（cap），和当场还的结果一样。紧凑的循环里，上一轮释放的块还没还掉，所以 8 轮中途的峰值是 127–128 MiB，当场还是 64–65 MiB。ac7 探针第 1 张、第 6 张后的 footprint 是 179、227 MiB，和当场还一样。
 - **变大有时要搬**：后面的地址空着时原地接上（单独测从 64 KiB 倍增到 256 MiB，3 次合计 86–241 µs，搬 1–2 次，都在 2 MiB 以下）。后面被占了才搬，image_bench 插桩里搬一次 128–256 MiB 要 11–23 ms（负载约 15）。加原地接上之前，同样倍增到 256 MiB 要 41–56 ms、搬 8 次。单独测时，系统 malloc 合计 88–167 µs、搬 2 次，和现在差不多。
 - 对齐超过一页的大块仍然走系统 malloc，原来的问题在这类块上还在。代码和依赖里有没有这样的分配，没有核对。
 
 ## 以后可以改的
 
 - 搬家时不拷贝：macOS 上用 `mach_vm_remap` 把页表搬到新地址，Linux 上用 `mremap`。
-- `munmap` 挪到后台线程，持锁的路径上只把地址和长度交出去。上面查到替换、删除大图都是持锁释放，这一项值得做。
 - 想直接用 Mach 接口时，原地扩展可以换成 `mach_vm_allocate` 加 `VM_FLAGS_FIXED`，xzone 自己的 huge chunk 就是这么做的。【推断】效果和现在的提示地址 `mmap` 一样，只是失败时不用多映射一次、再还回去。

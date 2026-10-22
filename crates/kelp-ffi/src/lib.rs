@@ -150,6 +150,9 @@ pub unsafe extern "C" fn kelp_app_new(
 ) -> *mut App {
     entry("kelp_app_new", std::ptr::null_mut(), || {
         init_logger();
+        if let Err(e) = kelp_alloc::start_reclaimer() {
+            warn!("alloc: no background unmapping, big frees unmap in place: {e}");
+        }
         // SAFETY: 调用方保证。
         let Some(host) = (unsafe { host.as_ref() }) else {
             error!("kelp_app_new: the host is NULL");
