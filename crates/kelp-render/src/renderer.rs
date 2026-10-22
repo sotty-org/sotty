@@ -41,8 +41,8 @@ fn configure_surface(
 /// `read_offscreen` 等 GPU 交回结果的上限
 const READBACK_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 网格四周的默认留白（逻辑像素），[`RenderConfig::default`] 用的就是它。要在每帧、每次指针
-/// 移动时知道留白的地方用这个常量：`RenderConfig::default()` 每次都要解析一遍内置主题。
+/// 网格四周的默认留白（逻辑像素），[`RenderConfig::default`] 用的就是它。app 算最小尺寸这类不问
+/// 渲染器的地方用这个常量。第一个格子的实际位置还要加上居中的余量，见 [`Renderer::grid_origin_for`]。
 pub const DEFAULT_PADDING: f32 = 6.0;
 
 #[derive(Clone, Debug)]
@@ -651,6 +651,29 @@ impl Renderer {
         }
     }
 
+    /// `rect`（逻辑像素）里第一个格子的左上角，物理像素。放下整行整列以后剩下的空白上下、左右
+    /// 平分，奇数的那 1 px 给底边和右边。app 把指针换算成格子时用它，和 [`Frame::pane`] 画的位置一致
+    pub fn grid_origin_for(&self, rect: Rect) -> (u32, u32) {
+        let [x, y] = self.grid_origin_px(rect);
+        (x.max(0.0) as u32, y.max(0.0) as u32)
+    }
+
+    fn grid_origin_px(&self, rect: Rect) -> [f32; 2] {
+        let m = self.cell_metrics();
+        let s = self.scale as f32;
+        let pad = self.padding_px();
+        let g = self.grid_size_for(rect);
+        // 和 `grid_size_for` 一样按四舍五入过的宽高算
+        let spare = |len: f32, n: u16, cell: u16| {
+            (((len * s).round() - 2.0 * pad - f32::from(n) * f32::from(cell)).max(0.0) / 2.0)
+                .floor()
+        };
+        [
+            (rect.x * s).round() + pad + spare(rect.w, g.cols, m.cell_w),
+            (rect.y * s).round() + pad + spare(rect.h, g.rows, m.cell_h),
+        ]
+    }
+
     /// 整个 surface，逻辑像素
     pub fn window_rect(&self) -> Rect {
         let s = self.scale as f32;
@@ -1125,7 +1148,6 @@ impl Frame<'_> {
         }
         let r = &mut *self.r;
         let s = r.scale as f32;
-        let pad = r.padding_px();
         let (x0, y0) = ((rect.x * s).round(), (rect.y * s).round());
         let (x1, y1) = (
             ((rect.x + rect.w) * s).round(),
@@ -1140,7 +1162,7 @@ impl Frame<'_> {
             clamp(y1, th).saturating_sub(clamp(y0, th)),
         ];
         let mut stats = PaneStats::default();
-        let origin = [x0 + pad, y0 + pad];
+        let origin = r.grid_origin_px(rect);
         // 同步输出中内核没写快照，平时不用动；但如果图集页被淘汰过（别的 pane 干的）、或者度量和位置变了，
         // 已有的实例会画错字（复查 #3）。这时用快照里现有的行整屏重建。快照里残留的 damage（同步开始前
         // 没吸收的滚动）也在这次吸收掉，要清掉，否则同步结束后同一次滚动会再用一次，行就错位了。

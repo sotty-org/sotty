@@ -83,8 +83,8 @@ mod tests {
         assert!(!d.bold_is_bright);
     }
 
-    /// Session 算布局、指针落在哪一格时用 `DEFAULT_PADDING`，不问渲染器：渲染器拿到的留白必须
-    /// 就是它，配置哪天能改留白了，这里先失败。
+    /// Session 算 pane 和窗口的最小尺寸时用 `DEFAULT_PADDING`，不问渲染器：渲染器拿到的留白必须
+    /// 就是它，配置哪天能改留白了，这里先失败。（指针落在哪一格问渲染器的 `grid_origin_for`。）
     #[test]
     fn the_renderer_gets_the_padding_session_lays_out_with() {
         let c = crate::config::Config::default();

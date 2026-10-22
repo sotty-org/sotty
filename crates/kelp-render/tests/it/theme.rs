@@ -158,9 +158,10 @@ fn light_theme_drives_grid_and_ui_colors() {
             light.ui.tab_bar_bg.b
         )
     );
-    // 终端文字是深色：第一行文字区里最暗的像素接近前景色
+    // 终端文字是深色：第一行文字区里最暗的像素接近前景色（网格在余量里居中，第一行最多往下
+    // 挪半行，所以多看几个像素）
     let darkest = (0..300)
-        .flat_map(|x| (0..14).map(move |y| (x as f32 / 2.0 + 4.0, BAR + 6.0 + y as f32 / 2.0)))
+        .flat_map(|x| (0..40).map(move |y| (x as f32 / 2.0 + 4.0, BAR + 6.0 + y as f32 / 2.0)))
         .map(|(x, y)| px(&img, x, y))
         .map(|c| c.r as u32 + c.g as u32 + c.b as u32)
         .min()
