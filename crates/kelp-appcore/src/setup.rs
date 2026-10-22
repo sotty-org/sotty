@@ -82,4 +82,12 @@ mod tests {
         assert_eq!(d.minimum_contrast, RenderConfig::default().minimum_contrast);
         assert!(!d.bold_is_bright);
     }
+
+    /// Session 算布局、指针落在哪一格时用 `DEFAULT_PADDING`，不问渲染器：渲染器拿到的留白必须
+    /// 就是它，配置哪天能改留白了，这里先失败。
+    #[test]
+    fn the_renderer_gets_the_padding_session_lays_out_with() {
+        let c = crate::config::Config::default();
+        assert_eq!(render_config(&c).padding, kelp_render::DEFAULT_PADDING);
+    }
 }

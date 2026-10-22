@@ -41,6 +41,10 @@ fn configure_surface(
 /// `read_offscreen` 等 GPU 交回结果的上限
 const READBACK_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 网格四周的默认留白（逻辑像素），[`RenderConfig::default`] 用的就是它。要在每帧、每次指针
+/// 移动时知道留白的地方用这个常量：`RenderConfig::default()` 每次都要解析一遍内置主题。
+pub const DEFAULT_PADDING: f32 = 6.0;
+
 #[derive(Clone, Debug)]
 pub struct RenderConfig {
     pub font: FontConfig,
@@ -73,7 +77,7 @@ impl Default for RenderConfig {
         RenderConfig {
             font: FontConfig::default(),
             theme: Theme::default(),
-            padding: 6.0,
+            padding: DEFAULT_PADDING,
             glyphs: GlyphConfig::default(),
             frame_latency: 2,
             images: ImageConfig::default(),

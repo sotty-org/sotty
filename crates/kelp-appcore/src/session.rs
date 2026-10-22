@@ -27,9 +27,7 @@ use log::{debug, error, info, warn};
 use kelp_core::{Appearance, ViewPoint};
 use kelp_render::theme::{Theme, UiColors};
 use kelp_render::ui::{Rect, UiList};
-use kelp_render::{
-    FontConfig, FrameOutcome, GpuContext, Preedit, RenderConfig, Renderer, SkipReason,
-};
+use kelp_render::{FontConfig, FrameOutcome, GpuContext, Preedit, Renderer, SkipReason};
 
 #[cfg(unix)]
 use crate::bin_dir;
@@ -2324,10 +2322,14 @@ impl Session {
         for event in events {
             match event {
                 TermEvent::Title(title) => {
-                    if let Some(pane) = self.panes.get_mut(id) {
-                        pane.set_title(&title);
+                    // 显示的没变（同样的标题又发了一遍）就不重设窗口标题、不重画。
+                    if self
+                        .panes
+                        .get_mut(id)
+                        .is_some_and(|pane| pane.set_title(&title))
+                    {
+                        self.pane_title_changed(id);
                     }
-                    self.pane_title_changed(id);
                 }
                 TermEvent::ClipboardStore { kind, data } => self.store_clipboard(kind, data),
                 // 读取默认拒绝，不应答（§3.5）。
@@ -2380,7 +2382,7 @@ impl Session {
         // 松开：只有按下交给过内核的键才把松开交给它，并且交给当时收到按下的 pane。
         // 被快捷键或原生菜单吃掉的按下从没交给内核，它们的松开也就不会发出去（review #7）。
         if input.event.state == KeyState::Release {
-            let Some((held, pressed)) = self.held_keys.release(input.physical) else {
+            let Some((held, mods)) = self.held_keys.release(input.physical) else {
                 return;
             };
             if let Some(pane) = self.panes.get(held)
@@ -2388,7 +2390,7 @@ impl Session {
             {
                 let mut release = input.event;
                 // 修饰键沿用按下时算好的：右 Option+a 按下时去掉了 ALT，松开时也不能再带上。
-                release.mods = pressed.mods;
+                release.mods = mods;
                 pane.key(&release);
             }
             return;
@@ -5744,7 +5746,7 @@ fn layout_params(w: &WindowState) -> LayoutParams {
 /// 按物理像素算，和 `Renderer::grid_size_for` 的取整一致：留白先四舍五入成整像素，所以
 /// 布局给到这么大时一定放得下这么多格。
 fn pane_min(cell: (u16, u16), scale: f64) -> (f32, f32) {
-    let pad = (f64::from(RenderConfig::default().padding) * scale).round();
+    let pad = (f64::from(kelp_render::DEFAULT_PADDING) * scale).round();
     let side =
         |count: u16, cell: u16| ((f64::from(count) * f64::from(cell) + 2.0 * pad) / scale) as f32;
     (side(MIN_PANE_COLUMNS, cell.0), side(MIN_PANE_ROWS, cell.1))
@@ -5765,7 +5767,7 @@ fn chrome_input(
         .map(|b| Rect::new(b.x as f32, b.y as f32, b.w as f32, b.h as f32));
     let window_rect = renderer.window_rect();
     let cell_w = f32::from(renderer.cell_metrics().cell_w) / scale as f32;
-    let padding = RenderConfig::default().padding;
+    let padding = kelp_render::DEFAULT_PADDING;
     ChromeInput {
         width: window_rect.w,
         height: window_rect.h,
@@ -5852,7 +5854,7 @@ fn revealed(w: &WindowState, count: usize, active: usize) -> bool {
 fn min_window_size(w: &WindowState) -> (f32, f32) {
     let scale = w.scale as f32;
     let cell_h = f32::from(w.renderer.cell_metrics().cell_h) / scale;
-    let padding = RenderConfig::default().padding;
+    let padding = kelp_render::DEFAULT_PADDING;
     chrome::min_size(
         &w.chrome_input,
         chrome::MIN_GRID_ROWS * cell_h + 2.0 * padding,
@@ -5877,7 +5879,7 @@ fn tab_scroll(w: &WindowState, count: usize, active: usize) -> f32 {
 /// `Frame::pane` 一致（逻辑坐标乘 scale 后四舍五入，再加四舍五入过的留白）。
 fn grid_origin_px(grid: Rect, scale_factor: f64) -> (u32, u32) {
     let s = scale_factor as f32;
-    let pad = (RenderConfig::default().padding as f64 * scale_factor).round() as u32;
+    let pad = (kelp_render::DEFAULT_PADDING as f64 * scale_factor).round() as u32;
     let x = (grid.x * s).round().max(0.0) as u32;
     let y = (grid.y * s).round().max(0.0) as u32;
     (x + pad, y + pad)
@@ -10222,7 +10224,7 @@ mod tests {
 
         // 第 1 行第 2 列按下，拖到第 5 列
         let m = h.app.window.as_ref().unwrap().renderer.cell_metrics();
-        let pad = (f64::from(RenderConfig::default().padding) * 2.0).round();
+        let pad = (f64::from(kelp_render::DEFAULT_PADDING) * 2.0).round();
         let x0 = (f64::from(l.x) * 2.0).round() + pad;
         let y = (f64::from(l.y) * 2.0).round() + pad + f64::from(m.cell_h) * 1.5;
         let col = |c: f64| x0 + f64::from(m.cell_w) * (c + 0.5);
@@ -10571,6 +10573,31 @@ mod tests {
         assert_eq!(ends(&mut h.app), [Edit::End(id, true)]);
         h.app
             .main_message(MainMsg::InlineEditEnded { id, text: None });
+    }
+
+    /// 程序把同样的标题又发了一遍（shell 每次出提示符都发）：窗口标题不重设。变了照常设。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_repeated_program_title_does_not_reset_the_window_title() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let set_title = |app: &mut Session, t: &str| {
+            app.main_message(MainMsg::CoreEvents(
+                tab.pane,
+                vec![TermEvent::Title(t.into())],
+            ));
+            let mut titles = Vec::new();
+            drain(app, |effect| {
+                if let Effect::Window(WIN, WindowEffect::SetTitle(t)) = effect {
+                    titles.push(t);
+                }
+            });
+            titles
+        };
+        assert_eq!(set_title(&mut h.app, "vim"), ["vim"]);
+        assert_eq!(set_title(&mut h.app, "vim"), Vec::<String>::new());
+        assert_eq!(set_title(&mut h.app, "top"), ["top"]);
     }
 
     /// 编辑期间程序改了标题（OSC 2）：标题位置不变，不打断编辑；原样提交预填的标题不算起名字，
