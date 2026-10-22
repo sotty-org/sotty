@@ -739,6 +739,20 @@ impl Renderer {
         effective_alpha(mode, self.cfg.background_opacity)
     }
 
+    /// `see_through` 打开了，surface 也真的不是 Opaque（平台不支持透明时退回 Opaque，挖洞只会挖出
+    /// 黑色）。宿主按它决定挖不挖洞、垫不垫玻璃。离屏渲染器只看配置
+    pub fn see_through(&self) -> bool {
+        self.cfg.see_through && self.shows_alpha()
+    }
+
+    /// 帧缓冲里的 alpha 会被合成器用上：窗口 surface 不是 Opaque。离屏渲染器按配置算
+    fn shows_alpha(&self) -> bool {
+        match &self.target {
+            Target::Surface { config, .. } => config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
+            Target::Offscreen { .. } => self.cfg.background_opacity < 1.0 || self.cfg.see_through,
+        }
+    }
+
     /// 窗口 surface 当前的 alpha mode，离屏渲染器是 None（测试用）
     #[doc(hidden)]
     pub fn surface_alpha_mode(&self) -> Option<wgpu::CompositeAlphaMode> {
@@ -1178,10 +1192,9 @@ impl Frame<'_> {
 
     /// 把 `rect`（逻辑 pt）这块挖成全透明（0, 0, 0, 0），不混合，露出 Metal 层下面的 view（玻璃侧栏）。
     /// 按调用顺序和 pane、UI 排在一起，之后画的 UI 照常叠在上面。只在 `see_through` 或不透明度小于 1
-    /// 时有用；surface 是 Opaque 时什么也不做
+    /// 时有用；surface 是 Opaque 时（包括平台不支持透明、退回 Opaque）什么也不做
     pub fn clear_rect(&mut self, rect: crate::ui::Rect) {
-        let cfg = &self.r.cfg;
-        if self.lost || (cfg.background_opacity >= 1.0 && !cfg.see_through) {
+        if self.lost || !self.r.shows_alpha() {
             return;
         }
         let s = self.r.scale as f32;
