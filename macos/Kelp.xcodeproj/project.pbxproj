@@ -17,6 +17,7 @@
 		C7AB03910DC147AFEDF883B4 /* KelpMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F47F5A343ED442531E1F827 /* KelpMain.swift */; };
 		227623F8DEF885AA67C7CD0A /* KeyTranslation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6755581E7E8158533F7C921E /* KeyTranslation.swift */; };
 		AA84BCDAD5082195F4E63674 /* MenuBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CF1FC0C160A931D7F098BEF /* MenuBar.swift */; };
+		E0EF15246259BAF96F906100 /* NativeChrome.swift in Sources */ = {isa = PBXBuildFile; fileRef = DED9FC7C9711AADCD0B2BAFC /* NativeChrome.swift */; };
 		10962B046B9424EAD7E392E3 /* Runtime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49371BFBB91F2DCC5A6A95CE /* Runtime.swift */; };
 		5C02281EF108D32D17E4F3F0 /* SettingsImportPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D690A99DC220880362E2842 /* SettingsImportPage.swift */; };
 		453B0335ABCC9415B13B9EB6 /* SettingsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0D9EC236AE49CB29A562F1 /* SettingsModel.swift */; };
@@ -35,6 +36,7 @@
 		BA4F0E9610ED518BF01569F3 /* InlineFieldTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 184DD359D9EDA3F93C2D8106 /* InlineFieldTests.swift */; };
 		32B183DFF4DA6F4C224879B6 /* KeyTranslationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 468883915BBA8FCD3928492A /* KeyTranslationTests.swift */; };
 		75179EECF8C58F3F6B4A4372 /* MenuBarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E374D24044F5972C63DA5BE /* MenuBarTests.swift */; };
+		62BE1CE76B2127CDE0DEADA1 /* NativeChromeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2414C3D55A9B518E2FC10559 /* NativeChromeTests.swift */; };
 		F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */; };
 		2863BD57752114DB62278ADF /* SettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */; };
 		BEE543798E97D1EEC7735334 /* TerminalViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */; };
@@ -96,6 +98,7 @@
 		4F47F5A343ED442531E1F827 /* KelpMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KelpMain.swift; sourceTree = "<group>"; };
 		6755581E7E8158533F7C921E /* KeyTranslation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTranslation.swift; sourceTree = "<group>"; };
 		5CF1FC0C160A931D7F098BEF /* MenuBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBar.swift; sourceTree = "<group>"; };
+		DED9FC7C9711AADCD0B2BAFC /* NativeChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeChrome.swift; sourceTree = "<group>"; };
 		49371BFBB91F2DCC5A6A95CE /* Runtime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Runtime.swift; sourceTree = "<group>"; };
 		7D690A99DC220880362E2842 /* SettingsImportPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsImportPage.swift; sourceTree = "<group>"; };
 		DC0D9EC236AE49CB29A562F1 /* SettingsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsModel.swift; sourceTree = "<group>"; };
@@ -114,6 +117,7 @@
 		184DD359D9EDA3F93C2D8106 /* InlineFieldTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineFieldTests.swift; sourceTree = "<group>"; };
 		468883915BBA8FCD3928492A /* KeyTranslationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTranslationTests.swift; sourceTree = "<group>"; };
 		4E374D24044F5972C63DA5BE /* MenuBarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarTests.swift; sourceTree = "<group>"; };
+		2414C3D55A9B518E2FC10559 /* NativeChromeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeChromeTests.swift; sourceTree = "<group>"; };
 		5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeTests.swift; sourceTree = "<group>"; };
 		90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsTests.swift; sourceTree = "<group>"; };
 		53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalViewTests.swift; sourceTree = "<group>"; };
@@ -197,6 +201,7 @@
 				4F47F5A343ED442531E1F827 /* KelpMain.swift */,
 				6755581E7E8158533F7C921E /* KeyTranslation.swift */,
 				5CF1FC0C160A931D7F098BEF /* MenuBar.swift */,
+				DED9FC7C9711AADCD0B2BAFC /* NativeChrome.swift */,
 				49371BFBB91F2DCC5A6A95CE /* Runtime.swift */,
 				7D690A99DC220880362E2842 /* SettingsImportPage.swift */,
 				DC0D9EC236AE49CB29A562F1 /* SettingsModel.swift */,
@@ -232,6 +237,7 @@
 				184DD359D9EDA3F93C2D8106 /* InlineFieldTests.swift */,
 				468883915BBA8FCD3928492A /* KeyTranslationTests.swift */,
 				4E374D24044F5972C63DA5BE /* MenuBarTests.swift */,
+				2414C3D55A9B518E2FC10559 /* NativeChromeTests.swift */,
 				5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */,
 				90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */,
 				53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */,
@@ -428,6 +434,7 @@
 				C7AB03910DC147AFEDF883B4 /* KelpMain.swift in Sources */,
 				227623F8DEF885AA67C7CD0A /* KeyTranslation.swift in Sources */,
 				AA84BCDAD5082195F4E63674 /* MenuBar.swift in Sources */,
+				E0EF15246259BAF96F906100 /* NativeChrome.swift in Sources */,
 				10962B046B9424EAD7E392E3 /* Runtime.swift in Sources */,
 				5C02281EF108D32D17E4F3F0 /* SettingsImportPage.swift in Sources */,
 				453B0335ABCC9415B13B9EB6 /* SettingsModel.swift in Sources */,
@@ -453,6 +460,7 @@
 				BA4F0E9610ED518BF01569F3 /* InlineFieldTests.swift in Sources */,
 				32B183DFF4DA6F4C224879B6 /* KeyTranslationTests.swift in Sources */,
 				75179EECF8C58F3F6B4A4372 /* MenuBarTests.swift in Sources */,
+				62BE1CE76B2127CDE0DEADA1 /* NativeChromeTests.swift in Sources */,
 				F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */,
 				2863BD57752114DB62278ADF /* SettingsTests.swift in Sources */,
 				BEE543798E97D1EEC7735334 /* TerminalViewTests.swift in Sources */,

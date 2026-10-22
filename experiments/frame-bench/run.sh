@@ -4,7 +4,8 @@
 # 60 个键、cat 大文件 12 秒期间每 100 ms 一个键），frame_stats 记下数据，最后 summarize.py 汇总。
 #
 #   experiments/frame-bench/run.sh build   只构建 release（不开窗口）
-#   experiments/frame-bench/run.sh run     开窗口量。窗口会出现在屏幕上，要事先得到用户授权
+#   experiments/frame-bench/run.sh check   无窗口自检（kelp-ffi tests/frame_bench.rs，约 10 秒）
+#   experiments/frame-bench/run.sh run     先自检，过了才开窗口量。窗口会出现在屏幕上，要事先得到用户授权
 #
 # 窗口显示但不抢焦点：activation policy 是 accessory、不激活、orderFrontRegardless、不 makeKey。按键
 # 在 Session 里合成，不经过系统事件队列。shell 用临时的 HOME、ZDOTDIR（.zshrc 里 unset HISTFILE），
@@ -32,7 +33,16 @@ library_kelp() {
     ls ~/Library/Preferences ~/Library/"Saved Application State" 2>/dev/null | grep -i kelp || true
 }
 
+# 无窗口自检：经 C ABI 跑几秒的短时间表，检查按键到了 shell、cat 真有输出。只覆盖 Swift 外壳走的
+# kelp-ffi 这条路，winit 的 kelp-app 不在内。
+check() {
+    cargo test -p kelp-ffi --features frame-stats --test frame_bench
+}
+
 case ${1-} in
+check)
+    check
+    ;;
 build)
     take_lock
     cargo build -p kelp-app --release --features frame-stats
@@ -44,6 +54,7 @@ run)
     mkdir -p "$out"
     [ -z "$(ls -A "$out")" ] || { echo "$out is not empty" >&2; exit 2; }
     [ -x "$winit" ] && [ -x "$swift" ] || { echo "run '$0 build' first" >&2; exit 2; }
+    check || { echo "the windowless check failed, not opening any window" >&2; exit 1; }
     take_lock
     until awk '{ exit !($2 < 4) }' <<<"$(sysctl -n vm.loadavg)"; do
         echo "waiting for loadavg < 4: $(sysctl -n vm.loadavg)"
@@ -100,7 +111,7 @@ run)
     python3 -I "$here/summarize.py" "$out"/*.jsonl | tee "$out/summary.md"
     ;;
 *)
-    echo "usage: $0 build | run" >&2
+    echo "usage: $0 build | check | run" >&2
     exit 2
     ;;
 esac

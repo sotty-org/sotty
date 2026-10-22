@@ -54,9 +54,8 @@ typedef struct kelp_window_s *kelp_window_t; /* 一个窗口（NSView + surface�
  * - 拿错释放函数：debug 构建查两种，kelp_string_free 收到的不是 Rust 分配、还没释放的（Swift
  *   分配的、释放过的、len 改过的），以及 clipboard_read_* 交回了 Rust 的字符串；查到时 panic，
  *   在 extern "C" 里变成进程中止（先打印原因）。Swift 拿 Rust 的字符串去 free() 的错 Rust 查
- *   不到。release 构建都不查：现在两边底层都是 malloc/free（Rust 用 std 的 System 分配器，
- *   没有设 global_allocator），拿错了也不会崩，但仍然是未定义行为，换了分配器、或者释放两次
- *   就会出问题。
+ *   不到。release 构建都不查。拿错了是未定义行为：Rust 的全局分配器（kelp-alloc）把 2 MiB 以上
+ *   的块直接 mmap，交给 free() 会崩；小块底层仍是 malloc，拿错了不一定当场崩。
  */
 /* kelp_string_s: size 16, align 8; ptr 0, len 8 */
 typedef struct {
@@ -534,6 +533,12 @@ bool kelp_window_frame(kelp_window_t win, double target_ts);
  * 四舍五入。
  */
 void kelp_window_resize(kelp_window_t win, double w_pt, double h_pt, double scale);
+
+/* 用户开始或结束拖动窗口边缘改尺寸：TerminalView 的 viewWillStartLiveResize 里传 true，
+ * viewDidEndLiveResize 里传 false。拖动期间网格贴着 pane 的左上角（不居中），结束时重新居中，
+ * 并经 REQUEST_FRAME 要一帧（kelp-render.md §5）。状态没变时什么也不做；不调它时一直居中。
+ * 窗口在拖动中被释放（kelp_window_free）时不用再调 false。 */
+void kelp_window_live_resize(kelp_window_t win, bool active);
 
 /* 标题栏压在内容视图上的部分。点，原点在 view 左上角。 */
 /* kelp_titlebar_s: size 48, align 8; height 0, has_buttons 8, fullscreen 9, buttons 16 */

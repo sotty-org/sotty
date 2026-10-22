@@ -750,8 +750,9 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
 - 结果和错误跟原来一次解完相同。`incremental_image_decoding_matches_one_shot` 拿原来的做法当参照，随机生成格式、尺寸、zlib（正常、截断、改坏、超过声明的大小）、带空白和 `=` 的 base64，一条 APC 或随机分块，再随机切开喂，比应答和存下的数据。其中 400 例把总上限调到几 KB 到 150 KB，走到 APC 上限和 EFBIG。
 - 一条 APC 超过 `max_apc_bytes` 时照旧整条静默丢掉。分块传输的中间一块超长时，前面收到的那部分已经解进去了、退不回来，所以整个传输作废（原来是这一块丢掉、传输还在），测试见 `oversized_streamed_apc_is_dropped`。
 - 解出来的数据占着内存，总上限按它算（A3 复查）：进行中的传输占的（`Payload::held`，解出来的字节）合起来不超过 `max_total_bytes`，正在收的新传输也算在内，峰值是一倍上限，加上最多一个 64 KiB 的解压缓冲。原先只算 base64 文本，`o=z` 时几 KB 的压缩数据就能让每个没收完的传输各占一份上限（ac7 实测 RSS 从 66 MiB 涨到 386 MiB）。
-  - 新传输放不下时先挤掉最老的进行中传输，挤完还放不下就作废，收完报 EFBIG；后续块放不下时这个传输当场报 EFBIG 并作废，不挤别的（先开始的先收完）。
-  - 测试：`in_flight_zlib_transfers_share_the_byte_limit`（中途多占也不超过 64 KiB，靠测试专用的 `OVERSHOOT` 计数，不看墙钟）、`in_flight_limit_drops_the_growing_transfer_and_new_ones_evict`、`chunked_transfer_limits_are_inclusive`（两种上限都是"等于时收下"）、`invalid_base64_after_the_limit_is_still_reported`。
+  - 新传输放不下时挤掉进行中的传输，挤到放得下为止：先挤同一张图的旧传输（分块传输的第一块收完时本来就要替换掉它），再从最老的挤起。挤完还放不下就作废，收完报 EFBIG。新传输自己解出来的就已经超过总上限时不挤，直接作废（A3 复审）。这里只看解出来的字节：`o=z` 解压停在中途时，加上还留着的压缩输入会超过上限，但挤掉别的以后照样解得完（A3 跟进复审，ac7 的探针在上限 1 MiB 时 165 组里有 24 组误报 EFBIG）。后续块放不下时这个传输当场报 EFBIG 并作废，不挤别的（先开始的先收完）。
+  - 已知限制：一条 APC 边收边解时，挤掉别的传输以后，这条 APC 仍可能因为超过 `max_apc_bytes` 被整条丢掉，结果两个都没了（ac7 的探针：上限 100K，一条 120K 的 PNG）。挤的时候还不知道这条 APC 有多长，挡不住。同一张图重新开始分块传输时也一样：先挤掉了它的旧传输，这条 APC 再被丢掉，旧的那半截也没了（原来要等新的第一块收完、`start_pending` 时才删旧的）。
+  - 测试：`in_flight_zlib_transfers_share_the_byte_limit`（中途多占也不超过 64 KiB，靠测试专用的 `OVERSHOOT` 计数，不看墙钟）、`in_flight_limit_drops_the_growing_transfer_and_new_ones_evict`、`chunked_transfer_limits_are_inclusive`（两种上限都是"等于时收下"）、`invalid_base64_after_the_limit_is_still_reported`；挤的顺序和次数见 `new_transfers_evict_the_oldest_until_they_fit`、`restarting_a_transfer_evicts_its_old_one_first`、`a_transfer_over_the_limit_by_itself_evicts_nothing`、`a_zlib_transfer_stopped_midway_evicts_and_fits`、`a_new_transfer_without_an_id_evicts_the_oldest`、`a_whole_transfer_does_not_evict_its_chunked_namesake_first`，`Payload` 的 `held` 和 `exceed` 见 `payload.rs` 的单元测试。
 - 实测【事实】（`examples/image_bench.rs`：8192² RGBA，按 64 KiB 一块交给终端；release，机器负载约 7，改前改后各跑两次）：
 
   | 传法 | 最坏一块，改前 | 最坏一块，改后 | 总计，改前 | 总计，改后 |
@@ -764,5 +765,5 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
   - M2 复查记的最坏一块是 460–490 ms，比这里改前的数字小。当时的探针源码已经不在了，差在哪里没有核对。
   - 上表"改后"的最后一块剩下的主要是一次拷贝：解出来的 `Vec<u8>`（256 MiB）拷进 `ImageData.data: Arc<[u8]>`，插桩实测 6.7–110 ms，抖动大。kelp-vt 里不用 unsafe，这次拷贝省不掉，所以把 kelp-core 的 `ImageData.data` 改成了 `Arc<Vec<u8>>`，解出来的 `Vec` 直接包进去。改完重跑三次（负载 6–9）：最后一块一条 APC 0.11–1.2 ms、分块 0.08–1.2 ms、分块加 zlib 0.19–0.31 ms、不压缩的 PNG 0.09–0.11 ms；这时最慢的块都在中间，是负载造成的抖动（最多约 18 ms）。
   - 【推断】不压缩的 PNG 按倍数增长，`Vec` 的容量最多是长度的两倍，多出来的部分没写过，只占虚拟内存，不占物理页。没有做 `shrink_to_fit`：缩小时分配器可能再拷一遍。
-  - 修完内存上限以后重跑（负载 7–13，三到五次）：最后一块一条 APC 26–40 ms、分块 7.6–17 ms、分块加 zlib 5.6–17 ms，和上表同一量级。
+  - 修完内存上限以后重跑（负载 7–13，三到五次）：最后一块一条 APC 26–40 ms、分块 7.6–17 ms、分块加 zlib 5.6–17 ms，和上表同一量级。【已查明，2026-10-22】原因是 `base64::Decoder::feed` 每段多 `reserve` 几个字节：按宽高精确预留的缓冲在最后一段被撑破，`Vec` 翻倍到 512 MiB，持锁时搬家拷贝。去掉以后（b6e70d08，负载 7–8，三次）最后一块是 66–286 µs（分块加 zlib 有一次 4.2 ms）。
   - 不压缩的 PNG（f=100）事先不知道大小，缓冲按倍数增长，长到几十、上百 MiB 时有一次大的拷贝。8192² 大小的 PNG 一条 APC 跑五次，中间块最慢 0.4–37 ms；同样负载下预先分配、不会重新分配的 f=32 中间块也出现过 79 ms。看不出和负载的抖动有区别，先不处理。

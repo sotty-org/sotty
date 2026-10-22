@@ -1,5 +1,6 @@
 // 链接真的 libkelp_ffi.a：建 app 和窗口，按键和改尺寸走到 Rust 里。配置和状态文件都在临时目录，
-// 不调 kelp_app_start（不开 tab、不建命令行目录和 socket）。窗口只建不显示。
+// 除了空闲测试都不调 kelp_app_start（不开 tab、不建命令行目录和 socket）；空闲测试开一个真的 zsh，
+// 环境和 rc 都换到临时目录（isolateShell）。窗口只建不显示。
 
 import AppKit
 import CKelp
@@ -10,6 +11,8 @@ import XCTest
 @MainActor
 final class RuntimeTests: XCTestCase {
     var dir: URL!
+    /// isolateShell 设的资源目录，open() 用它。
+    var resourcesDir: URL?
 
     override func setUp() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
@@ -28,10 +31,19 @@ final class RuntimeTests: XCTestCase {
 
     /// 建 app 和一个窗口（只建不显示）。用完要调 runtime.shutdown()。
     func open() throws -> (Runtime, TerminalWindowController) {
-        let argv = HostPaths.argvJSON(
+        var argv = HostPaths.argvJSON(
             bundle: Bundle(for: Self.self),
             configDir: dir.appendingPathComponent("config"),
             stateDir: dir.appendingPathComponent("state"))
+        if let resourcesDir {
+            // isolateShell 的资源目录：换掉 paths.resources_dir。
+            var json = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(argv.utf8)) as? [String: Any])
+            var paths = json["paths"] as? [String: Any] ?? [:]
+            paths["resources_dir"] = resourcesDir.path
+            json["paths"] = paths
+            argv = String(decoding: try JSONSerialization.data(withJSONObject: json), as: UTF8.self)
+        }
         let runtime = try XCTUnwrap(Runtime(argvJSON: argv))
         runtime.pushSystemState()
         let controller = runtime.openWindow(contentSize: NSSize(width: 480, height: 320))
@@ -124,6 +136,138 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(frames, 3, "stops when no more frames are wanted")
     }
 
+    /// 拖窗口边缘结束时 Rust 要一帧（网格回到居中的位置）；开始时不要，下一次改尺寸当场画。
+    func testTheEndOfALiveResizeAsksForAFrame() throws {
+        let saved = TerminalWindowController.usesDisplayLink
+        TerminalWindowController.usesDisplayLink = false
+        defer { TerminalWindowController.usesDisplayLink = saved }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        controller.pushGeometry()
+        var frames = 0
+        controller.drawFrame = { _ in
+            frames += 1
+            return false
+        }
+        _ = CFRunLoopRunInMode(.defaultMode, 0.2, false)
+        frames = 0
+        controller.liveResize(true)
+        _ = CFRunLoopRunInMode(.defaultMode, 0.1, false)
+        XCTAssertEqual(frames, 0, "the next resize draws")
+        controller.liveResize(false)
+        let deadline = Date(timeIntervalSinceNow: 2)
+        while frames == 0 && Date() < deadline {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+        }
+        XCTAssertEqual(frames, 1)
+    }
+
+    /// 保底：view 的结束事件没到时，窗口的 windowDidEndLiveResize 也告诉 Rust 拖完了。
+    func testTheWindowsEndOfALiveResizeReachesRust() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        let original = TerminalWindowController.liveResizeC
+        defer { TerminalWindowController.liveResizeC = original }
+        var calls: [(win: kelp_window_t, active: Bool)] = []
+        TerminalWindowController.liveResizeC = { calls.append(($0, $1)) }
+        controller.windowDidEndLiveResize(
+            Notification(name: NSWindow.didEndLiveResizeNotification, object: controller.window))
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.win, controller.handle)
+        XCTAssertEqual(calls.first?.active, false)
+    }
+
+    /// 空闲的 tab 不出帧，主线程也几乎不占 CPU：display link 和下一轮 run loop 两种画法各跑一遍，
+    /// tab 里是真的 zsh。窗口不显示，display link 不会真的回调，所以比不出两种画法在屏幕上的差别；
+    /// 抓的是"没事也在转"：tick 的定时器停不下来、下一轮画帧停不下来。
+    func testAnIdleTabCostsNothingInEitherFramePath() throws {
+        let saved = TerminalWindowController.usesDisplayLink
+        defer { TerminalWindowController.usesDisplayLink = saved }
+        let restore = try isolateShell()
+        defer { restore() }
+        for link in [true, false] {
+            TerminalWindowController.usesDisplayLink = link
+            let (runtime, controller) = try open()
+            defer { runtime.shutdown() }
+            runtime.terminate = {}
+            controller.pushGeometry()
+            let draw = controller.drawFrame
+            var frames = 0
+            controller.drawFrame = {
+                frames += 1
+                return draw($0)
+            }
+            runtime.start()
+            // 等 shell 起来、提示符画完：连续 1 秒不画帧、主线程几乎不占 CPU（负载高时 zsh 起得慢，
+            // 固定等几秒不够）。最多等 15 秒。
+            let settleBy = Date(timeIntervalSinceNow: 15)
+            var quiet = 0
+            while quiet < 4 && Date() < settleBy {
+                let (n, ms) = (frames, threadCPU())
+                _ = CFRunLoopRunInMode(.defaultMode, 0.25, false)
+                quiet = frames == n && threadCPU() - ms < 0.5 ? quiet + 1 : 0
+            }
+            XCTAssertEqual(quiet, 4, "display link \(link): never settled")
+            let fellThrough = dir.appendingPathComponent("fell-through").path
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: fellThrough), "zsh read the fallback rc")
+
+            frames = 0
+            let cpu = threadCPU()
+            let start = Date()
+            while Date().timeIntervalSince(start) < 3 {
+                _ = CFRunLoopRunInMode(.defaultMode, 3 - Date().timeIntervalSince(start), false)
+            }
+            let ms = threadCPU() - cpu
+            NSLog("idle 3 s, display link \(link): \(frames) frames, main thread CPU \(ms) ms")
+            XCTAssertEqual(frames, 0, "display link \(link): frames while idle")
+            // 实测 0.03–0.24 ms；tick 每 10 ms 醒一次时约 18 ms。
+            XCTAssertLessThan(ms, 3, "display link \(link): main thread CPU while idle")
+        }
+    }
+
+    /// 这个线程用掉的 CPU 时间，毫秒。
+    func threadCPU() -> Double {
+        Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1e6
+    }
+
+    /// kelp_app_start 开的 tab 跑真的 zsh：HOME、TMPDIR 换到临时目录，zsh 读资源目录里的假 .zshrc
+    /// （不读用户的 rc、不存历史，光标不闪）；ZDOTDIR 兜底指到一份写标记就退出的 rc。返回恢复环境
+    /// 变量的闭包。open() 之后用这里的资源目录。
+    func isolateShell() throws -> () -> Void {
+        let fm = FileManager.default
+        let zsh = dir.appendingPathComponent("res/shell-integration/zsh")
+        let fallback = dir.appendingPathComponent("fallback-zdotdir")
+        let config = dir.appendingPathComponent("config")
+        let home = dir.appendingPathComponent("home")
+        let tmp = dir.appendingPathComponent("tmp")
+        for d in [zsh, fallback, config, home, tmp] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        try "unset HISTFILE\nPS1='%# '\n".write(
+            to: zsh.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
+        let marker = dir.appendingPathComponent("fell-through").path
+        try "unset HISTFILE\n: > '\(marker)'\nexit\n".write(
+            to: fallback.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
+        try "[cursor]\nblink = false\n".write(
+            to: config.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+        resourcesDir = dir.appendingPathComponent("res")
+        let env = [
+            "HOME": home.path,
+            "TMPDIR": tmp.path + "/",
+            "SHELL": "/bin/zsh",
+            "ZDOTDIR": fallback.path,
+        ]
+        let old = env.keys.map { ($0, ProcessInfo.processInfo.environment[$0]) }
+        for (k, v) in env { setenv(k, v, 1) }
+        return { [weak self] in
+            self?.resourcesDir = nil
+            for (k, v) in old {
+                if let v { setenv(k, v, 1) } else { unsetenv(k) }
+            }
+        }
+    }
+
     /// REPLY_TERMINATE 的答复也在下一轮做（ok 时 AppKit 接着调 applicationWillTerminate），而且
     /// 要在 modalPanel mode 里跑得到：返回 later 以后 AppKit 在这个 mode 里等答复。
     func testTheTerminateReplyComesOnTheNextTurn() throws {
@@ -209,6 +353,26 @@ final class RuntimeTests: XCTestCase {
         XCTAssertFalse(Runtime.isElsewhere(nil, terminals: [terminal]))
         XCTAssertFalse(Runtime.isElsewhere(terminal, terminals: [terminal]))
         XCTAssertTrue(Runtime.isElsewhere(other, terminals: [terminal]))
+    }
+
+    // MARK: Native chrome
+
+    /// Native 的窗口：kelp_window_new 返回前 Rust 已经发了布局，Swift 按它摆好 split view；推标题栏
+    /// （只报全屏）和尺寸、回报侧栏都走得通。别的用例都是 Drawn 的窗口。
+    func testANativeWindowGetsItsLayoutFromTheLibrary() throws {
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        WindowChrome.preferred = .native
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        XCTAssertEqual(controller.chrome, .native)
+        let chrome = try XCTUnwrap(controller.chromeController)
+        let layout = try XCTUnwrap(chrome.layout, "TAB_LAYOUT_CHANGED before kelp_window_new returned")
+        XCTAssertGreaterThan(layout.maxWidth, layout.minWidth)
+        controller.pushGeometry()
+        controller.sidebarChanged(layout.width, true)
+        runtime.tick()
+        XCTAssertEqual(runtime.windows.count, 1)
     }
 
     // MARK: 拖放

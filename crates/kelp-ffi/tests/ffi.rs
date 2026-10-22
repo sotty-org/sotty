@@ -405,6 +405,7 @@ esac
         quitting_asks_only_while_something_runs(&env);
         the_display_link_draws_on_while_the_sidebar_slides(&env);
         ime_text_reaches_the_shell(&env);
+        live_resize_holds_the_grid_until_the_drag_ends(&env);
         menus_and_text_queries(&env);
         quit_from_the_menu_asks_once(&env);
         drops_paste_escaped_paths_and_text(&env);
@@ -1209,6 +1210,40 @@ esac
         let replies: Vec<_> = seen.iter().filter_map(|s| s.ok).collect();
         assert_eq!(replies, [true], "{seen:?}");
         unsafe { kelp_app_free(app) };
+        drop(layer);
+    }
+
+    /// 拖窗口边缘：开始时不要帧（下一次 kelp_window_resize 当场画），结束时要一帧，网格回到居中的
+    /// 位置。状态没变时什么也不发；NULL 窗口什么也不做。
+    fn live_resize_holds_the_grid_until_the_drag_ends(env: &Env) {
+        let app = new_app_with(&env.args);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let layer = CAMetalLayer::new();
+        let win = layer_window(app, &layer, 0x5a);
+        titlebar(win);
+        let frames = || {
+            take_seen()
+                .iter()
+                .filter(|s| s.tag == EFFECT_REQUEST_FRAME && s.win_ud == 0x5a)
+                .count()
+        };
+        unsafe {
+            kelp_window_resize(win, 400.0, 250.0, 2.0);
+            frames();
+            kelp_window_live_resize(win, true);
+            assert_eq!(frames(), 0, "the next resize draws");
+            kelp_window_resize(win, 411.0, 263.0, 2.0);
+            frames();
+            kelp_window_live_resize(win, true);
+            assert_eq!(frames(), 0, "unchanged");
+            kelp_window_live_resize(win, false);
+            assert_eq!(frames(), 1, "redraws centered");
+            kelp_window_live_resize(win, false);
+            assert_eq!(frames(), 0, "unchanged");
+            kelp_window_live_resize(null_mut(), true);
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
         drop(layer);
     }
 

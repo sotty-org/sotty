@@ -29,6 +29,10 @@ pub use crate::app::{App, Window};
 use crate::host::HostFns;
 use kelp_appcore::view_text::ViewText;
 
+/// 大块直接向系统要页，释放了马上还（见 kelp-alloc）。Swift 外壳链接的静态库里也是它。
+#[global_allocator]
+static ALLOC: kelp_alloc::BigAlloc = kelp_alloc::BigAlloc;
+
 /// 每个 `extern "C"` 函数的外壳。
 fn entry<R>(name: &'static str, fallback: R, f: impl FnOnce() -> R) -> R {
     if !is_main_thread() {
@@ -146,6 +150,9 @@ pub unsafe extern "C" fn kelp_app_new(
 ) -> *mut App {
     entry("kelp_app_new", std::ptr::null_mut(), || {
         init_logger();
+        if let Err(e) = kelp_alloc::start_reclaimer() {
+            warn!("alloc: no background unmapping, big frees unmap in place: {e}");
+        }
         // SAFETY: 调用方保证。
         let Some(host) = (unsafe { host.as_ref() }) else {
             error!("kelp_app_new: the host is NULL");
@@ -485,6 +492,19 @@ pub unsafe extern "C" fn kelp_window_resize(win: *mut Window, w_pt: f64, h_pt: f
             w.scale = scale;
             s.resize_view(id, (w_pt, h_pt), scale);
         });
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_live_resize(win: *mut Window, active: bool) {
+    entry("kelp_window_live_resize", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_live_resize") } {
+            a.call_window(id, (), |s, _| s.set_live_resize(id, active));
+        }
     })
 }
 
@@ -1239,6 +1259,7 @@ mod tests {
             kelp_window_userdata: fn(*mut Window) -> *mut c_void;
             kelp_window_frame: fn(*mut Window, f64) -> bool;
             kelp_window_resize: fn(*mut Window, f64, f64, f64) -> ();
+            kelp_window_live_resize: fn(*mut Window, bool) -> ();
             kelp_window_set_titlebar: fn(*mut Window, *const KelpTitlebar) -> ();
             kelp_window_close_requested: fn(*mut Window) -> ();
             kelp_dialog_result: fn(*mut App, u64, u8) -> ();
