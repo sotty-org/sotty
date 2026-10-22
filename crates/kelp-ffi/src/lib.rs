@@ -371,7 +371,8 @@ pub unsafe extern "C" fn kelp_window_new(
         };
         // SAFETY: 调用方保证。
         let win = unsafe { window_new(a, app, cfg, win_ud) };
-        // 返回 NULL 的每一条路都丢掉 seed（kelp.h）：Swift 不会再用这个 id 建窗口。
+        // 返回 NULL 时丢掉 seed（kelp.h）：Swift 不会再用这个 id 建窗口。panic 被接住时走不到这里，
+        // 在同步回调里调用时 drop_seed 拿不到 Session，这两种 seed 都等 SEED_TTL 过期。
         if win.is_null() {
             a.drop_seed(cfg.seed);
         }

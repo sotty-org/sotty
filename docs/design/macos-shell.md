@@ -1153,7 +1153,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - `WindowState` 是窗口自己的模型，就是上面列的 tab、侧栏、指针和手势、闪烁、`view_text`；
 - 里面的 `view: Option<View>` 是接上的视图，即原来的 `WindowState`：渲染器、布局、sheet、画帧用的缓存。
 - 生产代码里 `view` 总是 Some（`attach_window` 建）。没有视图的窗口只能用 cfg(test) 的 `headless_window` 建，不开窗口也能测 tab 和 pane。生产代码取视图只走 `Windows::view`、`view_mut`，None 时按"没有这个窗口"返回，不 unwrap。
-- 还不带窗口的入口先落在第一个窗口上：菜单命令、菜单校验、`active_core`、退出确认、提示、`start` 开第一个 tab、帧测量。窗口失焦时 `held_keys` 仍然全部松开。【第 2 步已改】菜单命令和校验带窗口；退出确认挂 key window；提示挂 key window 或第一个不在关的窗口；`held_keys` 按窗口记。仍取第一个窗口的：`start`、没有 key window 时的退出确认、winit 的 `active_core`、帧测量。
+- 还不带窗口的入口先落在第一个窗口上：菜单命令、菜单校验、`active_core`、退出确认、提示、`start` 开第一个 tab、帧测量。窗口失焦时 `held_keys` 仍然全部松开。【第 2 步已改】菜单命令和校验带窗口；退出确认挂 key window；提示挂 key window 或第一个不在关的窗口；`held_keys` 按窗口记。仍取第一个窗口的：`start`、winit 的 `active_core`、帧测量；没有 key window 时的退出确认挂在第一个不在关的窗口上。
 - `detach_window` 把窗口连同它的 tab 列表一起去掉，pane 留到 `shutdown`（现在接着就是退出）。
 - 没有测试（第 1 步的变异核对漏掉，kelp-f6 定第 2 步碰到时再补）。【第 2 步已补】下面四项都有了测试：
   - PTY 的 Wakeup 落在窗口的活动 tab 时重启光标闪烁（`w.blink.activity`），去掉它测试照过；
@@ -1277,7 +1277,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
     - 不是 0 就在这个窗口上挂 `Pending::CloseWindow(win)`：标题 "Close window?"，正文 `running_tabs(这个窗口里在跑的 tab 数)`，按钮 "Close"，和 `closing.rs` 的 "Close tab?"、"Quit Kelp?" 一致（kelp-e2 提，kelp-f6 定）。
   - `close_window(win)`：
     - 关掉这个窗口的所有 tab 和 pane（drop 时 PTY 线程挂断子进程，主线程不等）；
-    - 撤掉这个窗口上挂着的其他确认，按取消回答；
+    - 撤掉这个窗口上挂着的其他确认，按取消回答。例外是退出确认（`Pending::Quit`）：它是整个 app 的，按取消回答会让系统发起的退出被答复不退（Kelp 拦下注销、关机）。还有别的窗口时在那里重新问（这个窗口的 tab 已经关了，不算进去）；没有别的窗口时按确认回答（afb 复查提出）；
     - 不是最后一个窗口：发 `CLOSE_WINDOW`；
     - 是最后一个窗口：直接按"已确认退出"处理，不再问一次。
   - 关掉一个窗口的最后一个 tab：还有别的窗口时 `close_window(win)`，不用确认；只剩它时照旧退出。【事实】现在发 Quit 的有两处：开 tab 失败、关 tab。
