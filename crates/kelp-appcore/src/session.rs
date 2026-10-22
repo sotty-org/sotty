@@ -4666,8 +4666,9 @@ impl Session {
                 if let Some(mark) = mark {
                     self.stats.mark(mark);
                 }
+                // 按下的时刻取当下（在 mark 之后），这一步的按键算进 mark 开始的那一段。
                 for key in keys {
-                    self.stats.key(now);
+                    self.stats.key(Instant::now());
                     self.handle_key(key);
                 }
             }
@@ -10004,6 +10005,53 @@ mod tests {
         assert!(count("frame") >= 2, "{text}");
         assert_eq!(count("key"), 1, "{text}");
         assert!(text.contains(r#""frontend":"winit""#), "{text}");
+    }
+
+    /// bench 一步里先记 mark 再按键：命令那一串键算进 cat 段，不算进前面的打字段。时间表在过去
+    /// 跑（tick 给的 now 早于记 mark 的时刻），按键的时刻要取当下，不能用 tick 的 now。
+    #[test]
+    #[cfg(feature = "frame-stats")]
+    fn bench_keys_belong_to_the_phase_their_step_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.state_path = Some(dir.path().join("state.toml"));
+        app.record_frame_stats("winit");
+        let mut h = offscreen(app);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let t0 = Instant::now() - Duration::from_secs(100);
+        h.app.bench = Some(crate::frame_bench::Bench::new("/tmp/f".into(), t0));
+        // idle、typing、60 个字母，然后是 cat 那一步。
+        for _ in 0..63 {
+            let at = h.app.bench.as_ref().unwrap().wake().unwrap();
+            h.app.run_bench(at);
+        }
+        h.app.main_message(MainMsg::Wakeup(fake.pane));
+        h.app.render();
+        h.app.shutdown();
+        let file = std::fs::read_dir(dir.path().join("frame-stats"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let cat = lines.iter().find(|l| l["name"] == "cat").expect("cat mark")["t"]
+            .as_u64()
+            .unwrap();
+        let keys = |after: bool| {
+            lines
+                .iter()
+                .filter(|l| l["ev"] == "key" && (l["t"].as_u64().unwrap() >= cat) == after)
+                .count()
+        };
+        // Ctrl-U、命令、回车在 cat 段；60 个字母在打字段。
+        let command = "while :; do cat '/tmp/f'; done".len();
+        assert_eq!((keys(false), keys(true)), (60, command + 2), "{lines:?}");
     }
 
     /// 滑动中途网格的位置：左侧布局的 x、y 都在两端之间走（y 不在第一帧就跳到终点）；右侧
