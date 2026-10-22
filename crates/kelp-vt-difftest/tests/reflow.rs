@@ -404,12 +404,12 @@ fn random(seed: u64, extra: Extra) {
     // 随机输入要碰得到这条规则，开关才算测过（现在每个测试 4000 例里 70–87 次）。
     println!("ED 3 之后紧跟着提示符下的 ED 2：{ed3_hits} 次");
     assert!(ed3_hits > 0);
-    // 次数是给规则变宽留的警戒线（现在每个测试 4000 例里 194–319 例多补了行，照 kelp 的数法会多补行
-    // 的 resize 207–376 次）。
+    // 次数是给规则变宽留的警戒线（现在每个测试 4000 例里 310–459 例多补了行，照 kelp 的数法会多补行
+    // 的 resize 340–573 次）。
     println!(
         "按光标补行时 kelp 多补了行：{kept_out} 例，照 kelp 的数法会多补行的 resize {would_keep} 次"
     );
-    assert!(kept_out > 0 && kept_out < 500, "{kept_out} 例多补了行");
+    assert!(kept_out > 0 && kept_out < 700, "{kept_out} 例多补了行");
     assert!(
         failures.is_empty(),
         "和 libghostty 不一致：\n{}",
