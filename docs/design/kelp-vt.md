@@ -326,7 +326,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 | 查询 | 优先级 | 应答 |
 |---|---|---|
-| DA1 `CSI c` | P0 | `CSI ? 62 ; 22 ; 52 c`（VT220、ANSI 颜色、剪贴板）。【事实】这和 Ghostty 的 `Primary` 编码格式相同，Ghostty 默认只报 `62;22` |
+| DA1 `CSI c` | P0 | `CSI ? 62 ; 22 ; 52 c`（VT220、ANSI 颜色、剪贴板）。DECID（`ESC Z`）是它的旧写法，答法一样，和 xterm、libghostty 相同。【事实】这和 Ghostty 的 `Primary` 编码格式相同，Ghostty 默认只报 `62;22` |
 | DA2 `CSI > c` | P0 | `CSI > 1 ; <版本号> ; 0 c` |
 | XTVERSION `CSI > q` | P0 | `DCS > \| Kelp <版本> ST` |
 | DECRQM `CSI ? n $ p` / `CSI n $ p` | P0 | 查 `ModeSet`：1 设置、2 重置、0 不认识；2026 和 2027 必须正确 |
