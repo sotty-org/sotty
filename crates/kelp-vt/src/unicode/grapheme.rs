@@ -76,9 +76,11 @@ fn decide(state: &BreakState, prev_props: Props, next: Props) -> bool {
     use Gcb::*;
     let (prev, next_gcb) = (prev_props.gcb(), next.gcb());
     // GB3–GB5（CR、LF、Control 前后断开）不用：Control、CR、LF 按 Other 处理，和 libghostty 用的
-    // uucode grapheme_break_no_control 一样（components.zig:2685）。C0、C1 不进打印路径，剩下的
-    // Control 是 U+00AD、U+200B、U+2028 这类格式字符；xterm 不分 cluster，零宽字符照样接在前一格
-    // 上（charproc.c 的 addXtermCombining），libghostty 也接。按 GB4/GB5 断开的话，mode 2027 下组合字符接不上、被丢掉。
+    // uucode grapheme_break_no_control 一样（components.zig:2685）。C0、C1 不进打印路径；预编辑的
+    // `measure`（terminal/measure.rs）也先用 `is_control` 把 Cc 挑出去，不调 `is_break`。剩下的
+    // Control 是 U+00AD、U+200B、U+2028 这类格式字符：xterm 不分 cluster，零宽字符照样接在前一格
+    // 上（charproc.c 的 addXtermCombining），libghostty 也接。按 GB4/GB5 断开的话，mode 2027 下
+    // 组合字符接不上、被丢掉。
     match (prev, next_gcb) {
         (L, L | V | LV | LVT) => false, // GB6
         (LV | V, V | T) => false,       // GB7
