@@ -16,6 +16,9 @@ pub(crate) struct Selection {
     pub(super) kind: SelectionKind,
     /// 选区属于哪个屏。在另一个屏上时不画也不复制，切回它的屏时清掉（`switch_screen`）。
     pub(super) alt: bool,
+    /// `SelectOp::Arm` 记下、还没被 `Update` 生效的起点（`head` 和 `anchor` 相同）。照样跟着内容走，
+    /// 但不画也不复制。
+    pub(super) armed: bool,
 }
 
 /// 选词时当作分隔符的字符（另外空白也是）。
@@ -106,6 +109,15 @@ impl State {
             .map(|(i, _)| i)
     }
 
+    /// 视口里的一点换成选区端点，行和列都夹到屏幕里：resize 前后宿主发来的点可能出界，出界的行
+    /// 号在快照里画得出选区，`selection_text` 却取不到那一行。
+    fn point(&self, p: ViewPoint) -> Point {
+        (
+            self.stable_row(p.row.min(self.rows - 1)),
+            p.col.min(self.cols - 1),
+        )
+    }
+
     /// 视口第 `row` 行的稳定编号。
     fn stable_row(&self, row: u16) -> u64 {
         let pages = &self.screen().pages;
@@ -122,20 +134,35 @@ impl State {
 
     pub(crate) fn select(&mut self, op: SelectOp) {
         match op {
-            SelectOp::Start { point, kind } => {
-                let p = (self.stable_row(point.row), point.col.min(self.cols - 1));
+            SelectOp::Start { point, kind } | SelectOp::Arm { point, kind } => {
+                let p = self.point(point);
                 self.selection = Some(Selection {
                     anchor: p,
                     head: p,
                     kind,
                     alt: self.alt_active,
+                    armed: matches!(op, SelectOp::Arm { .. }),
                 });
             }
             SelectOp::Update { point } => {
-                let p = (self.stable_row(point.row), point.col.min(self.cols - 1));
-                if let Some(sel) = &mut self.selection {
-                    sel.head = p;
+                let p = self.point(point);
+                let Some(sel) = &mut self.selection else {
+                    return;
+                };
+                // 没生效的起点所在的行被修剪掉、或被 ED 3 清掉了：跟不住，丢掉。稳定编号只增不减，
+                // 所以生效以前起点在最早一行之前，就是这一行没了。已生效的选区照 libghostty 夹到
+                // 最早一行（`selection_bounds`）。
+                let pages = if sel.alt {
+                    &self.alt.pages
+                } else {
+                    &self.primary.pages
+                };
+                if sel.armed && sel.anchor.0 < pages.first_stable() {
+                    self.selection = None;
+                    return;
                 }
+                sel.head = p;
+                sel.armed = false;
             }
             SelectOp::Clear => self.selection = None,
         }
@@ -155,10 +182,10 @@ impl State {
         Some((at(sel.anchor), at(sel.head)))
     }
 
-    /// 选区的两端（已排序、已按选词 / 选行扩展），选区作废时返回 None。
+    /// 选区的两端（已排序、已按选词 / 选行扩展），选区作废或还没生效时返回 None。
     fn selection_bounds(&self) -> Option<(Point, Point, bool)> {
         let sel = self.selection?;
-        if sel.alt != self.alt_active {
+        if sel.alt != self.alt_active || sel.armed {
             return None;
         }
         let first = self.screen().pages.first_stable();

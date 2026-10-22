@@ -3248,8 +3248,12 @@ impl Session {
         let Some(pane) = self.active_pane() else {
             return;
         };
-        let modes = pane.core().lock().modes();
-        let has_selection = pane.has_selection();
+        // 有没有选区现问内核，不看上一帧的快照：单击的 Arm 清掉了旧选区、下一帧还没画出来时，
+        // 快照里还留着它，这时 Shift+点击会发 Update，让还没生效的起点生效。
+        let (modes, has_selection) = {
+            let core = pane.core().lock();
+            (core.modes(), core.has_selection())
+        };
         let mods = self.mods;
         // 右键（Ctrl+左键）不进 Pointer：不清选区，菜单里的 Copy 才有东西可复制。
         if crate::mouse::context_click(button, &modes, mods) == Some(crate::mouse::RightClick::Menu)
@@ -3289,7 +3293,9 @@ impl Session {
         // 先 CursorLeft 再松开时没有指针位置：报在最后按下或移动到的格子上。
         let at = match self.pointer.and_then(|pos| self.grid_point(pos)) {
             Some((point, pixel, _, _)) => Some((point, pixel)),
-            None => self.last_mouse_cell(),
+            None => self
+                .active_pane_id()
+                .and_then(|id| self.last_mouse_cell(id)),
         };
         if let Some((point, pixel)) = at {
             self.apply_mouse(&outs, point, pixel);
@@ -3396,9 +3402,15 @@ impl Session {
         hover
     }
 
-    /// `mouse::Pointer` 记下的最后一个格子，和它左上角相对网格的物理像素。
-    fn last_mouse_cell(&self) -> Option<(ViewPoint, (u32, u32))> {
-        let point = self.mouse.last_point()?;
+    /// `mouse::Pointer` 记下的最后一个格子，和它左上角相对网格的物理像素。格子夹到 `pane`
+    /// 现在的网格里：记下以后网格可能变小了（改字号、拖分隔线），不能报出网格以外的格子。
+    fn last_mouse_cell(&self, pane: PaneId) -> Option<(ViewPoint, (u32, u32))> {
+        let last = self.mouse.last_point()?;
+        let size = self.panes.get(pane)?.size();
+        let point = ViewPoint {
+            row: last.row.min(size.rows.saturating_sub(1)),
+            col: last.col.min(size.cols.saturating_sub(1)),
+        };
         let m = self.window.as_ref()?.renderer.cell_metrics();
         let pixel = (
             u32::from(point.col) * u32::from(m.cell_w),
@@ -3418,11 +3430,12 @@ impl Session {
         if outs.is_empty() {
             return;
         }
-        let Some((point, pixel)) = self.last_mouse_cell() else {
+        let Some((id, (point, pixel))) = pane.and_then(|id| Some((id, self.last_mouse_cell(id)?)))
+        else {
             return;
         };
         let mods = self.mods;
-        if let Some(pane) = pane.and_then(|id| self.panes.get(id)) {
+        if let Some(pane) = self.panes.get(id) {
             pane.apply_mouse(&outs, point, pixel, mods);
         }
     }
@@ -8577,6 +8590,51 @@ mod tests {
         }
     }
 
+    /// Shift+点击扩不扩选区，现问内核，不看上一帧的快照：单击用 Arm 清掉了旧选区、下一帧还没
+    /// 画出来时又 Shift+点击，要重新 Arm，不能发 Update 让还没生效的起点生效。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn shift_click_asks_the_core_whether_there_is_a_selection() {
+        use crate::fake_core::Call;
+        use kelp_core::SelectOp;
+
+        let clip = clipboard();
+        let app = session(&clip, Arc::new(NoWake));
+        let mut h = offscreen_at(app, (800, 500), 1.0);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let grid = h.app.window.as_ref().unwrap().chrome.grid;
+        let (x, y) = (grid.x + 20.0, grid.y + grid.h / 2.0);
+        // 上一帧画的时候有选区。
+        *fake.selection.lock().unwrap() = Some("picked".into());
+        *fake.span.lock().unwrap() = Some(kelp_core::SelectionSpan {
+            start: kelp_core::ViewPoint { col: 0, row: 0 },
+            end: kelp_core::ViewPoint { col: 4, row: 0 },
+            rectangular: false,
+        });
+        h.app.render();
+        // 单击把它清掉了（假内核不管 Arm，这里手动清），快照还是上一帧的。
+        clicks_at(&mut h.app, (x, y), Some(1));
+        *fake.selection.lock().unwrap() = None;
+        fake.calls.lock().unwrap().clear();
+        h.app.set_modifiers(kelp_core::Modifiers::SHIFT);
+        clicks_at(&mut h.app, (x + 40.0, y), Some(1));
+        let calls = pointer_calls(&fake);
+        assert!(
+            matches!(calls.as_slice(), [Call::Select(SelectOp::Arm { .. })]),
+            "{calls:?}"
+        );
+
+        // 内核里有选区：照常扩展。
+        *fake.selection.lock().unwrap() = Some("picked".into());
+        fake.calls.lock().unwrap().clear();
+        clicks_at(&mut h.app, (x + 80.0, y), Some(1));
+        let calls = pointer_calls(&fake);
+        assert!(
+            matches!(calls.as_slice(), [Call::Select(SelectOp::Update { .. })]),
+            "{calls:?}"
+        );
+    }
+
     /// 左键在 `at`（逻辑 pt，测试窗口的 scale 是 1）按下再松开。前端不给连击次数（winit）。
     #[cfg(target_os = "macos")]
     fn click_at(app: &mut Session, at: (f32, f32)) {
@@ -8628,19 +8686,10 @@ mod tests {
             assert_eq!(writes(&clip), i64::from(count), "clicks={count}");
         }
 
-        // Shift 点击扩展已有的选区。扩不扩看快照里有没有选区，先画一帧把它放进快照。
-        *fake.span.lock().unwrap() = Some(kelp_core::SelectionSpan {
-            start: kelp_core::ViewPoint { col: 0, row: 0 },
-            end: kelp_core::ViewPoint { col: 4, row: 0 },
-            rectangular: false,
-        });
-        h.app.render();
+        // Shift 点击扩展已有的选区（假内核有选区文字，就算有选区）。
         h.app.set_modifiers(kelp_core::Modifiers::SHIFT);
         clicks_at(&mut h.app, (x + 40.0, y), Some(1));
         assert_eq!(writes(&clip), 4);
-        // 后面按住 Shift 拖的那一步要走拖选，不走扩展。
-        *fake.span.lock().unwrap() = None;
-        h.app.render();
 
         // 松开时没有选区（文字为空）：不碰剪贴板。
         *fake.selection.lock().unwrap() = None;
@@ -8717,9 +8766,16 @@ mod tests {
         assert_eq!(pointer_calls(&left), [], "the focus click goes nowhere");
         assert_eq!(pointer_calls(&right), []);
         click_at(&mut h.app, at);
-        assert_eq!(
-            pointer_calls(&left),
-            [Call::Select(kelp_core::SelectOp::Clear)]
+        let calls = pointer_calls(&left);
+        assert!(
+            matches!(
+                calls[..],
+                [Call::Select(kelp_core::SelectOp::Arm {
+                    kind: kelp_core::SelectionKind::Char,
+                    ..
+                })]
+            ),
+            "{calls:?}"
         );
     }
 
@@ -8975,6 +9031,49 @@ mod tests {
         assert!(!even(&h.app), "a right click on the divider in between");
     }
 
+    /// 按着键时网格变小了，然后手势被打断（失焦）：补发的 Release 报在现在的网格里，不报出
+    /// 网格以外的格子。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_release_after_the_grid_shrank_stays_on_the_grid() {
+        use crate::fake_core::Call;
+        use kelp_core::MouseButton::Left;
+        let clip = clipboard_with(|_| {});
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        fake.modes.lock().unwrap().mouse = kelp_core::MouseTracking::Click;
+        let g = h.app.pane_geom(fake.pane).unwrap();
+        let corner = (
+            f64::from(g.origin.0) + f64::from(g.grid.cols) * f64::from(g.cell.0) - 1.0,
+            f64::from(g.origin.1) + f64::from(g.grid.rows) * f64::from(g.cell.1) - 1.0,
+        );
+        h.app.pointer_moved(WIN, corner);
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app.resized(WIN, (400, 250));
+        let size = h.app.panes.get(fake.pane).unwrap().size();
+        assert!(
+            size.rows < g.grid.rows && size.cols < g.grid.cols,
+            "{size:?}"
+        );
+        h.app.focus_changed(WIN, false);
+        let released: Vec<_> = pointer_calls(&fake)
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::Mouse(e) if e.kind == kelp_core::MouseEventKind::Release(Left) => {
+                    Some(e.point)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            released,
+            [ViewPoint {
+                row: size.rows - 1,
+                col: size.cols - 1
+            }]
+        );
+    }
+
     /// 只切焦点的那一下要是没等到松开（mouseUp 被系统吃掉），下一次点击照常：按下和松开都交给
     /// 程序。中间窗口失焦一次也一样。
     #[test]
@@ -9060,7 +9159,7 @@ mod tests {
         let points: Vec<_> = pointer_calls(&left)
             .into_iter()
             .filter_map(|c| match c {
-                Call::Select(SelectOp::Start { point, .. } | SelectOp::Update { point }) => {
+                Call::Select(SelectOp::Arm { point, .. } | SelectOp::Update { point }) => {
                     Some((point.row, point.col))
                 }
                 _ => None,
