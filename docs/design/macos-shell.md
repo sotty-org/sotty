@@ -1170,7 +1170,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - Rust 在这个窗口第一次 `set_titlebar`（定下网格时）发现它没有 tab，就开一个 tab。第一个窗口仍由 `kelp_app_start` 开 tab，两条路不重复。
 - 新窗口第一个 tab 的工作目录：和 New Tab 用同一套规则，从发出 New Window 的那个窗口的焦点 pane 取；没有窗口时用 home。经 seed 传给新窗口，见第 9 节（原来写的是从 key window 取，第 9 节改了）。
 - `kelp_window_new` 不再拒绝第二个窗口。窗口大小沿用 Swift 的默认值；状态文件里没有窗口尺寸，4b 不加。
-- `CLOSE_WINDOW = 25` 已经预留，4b 开始用：Rust 判定一个窗口要关时发它。Swift 收到后关窗，再调 `kelp_window_free`。
+- `CLOSE_WINDOW = 25` 已经预留，4b 开始用：Rust 判定一个窗口要关时发它。Swift 在效果回调里先调 `kelp_window_free`，再 `close()`（surface 要活到 free 返回；`close()` 不再走 windowShouldClose），然后把 controller 拿掉（kelp-e2 提，kelp-f6 同意）。
 
 **3. 每个窗口的 tab 和焦点**
 
@@ -1194,7 +1194,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - Swift 的终端窗口在 responder chain 上接住菜单命令，调 `kelp_window_*`。
   - responder chain 上没有终端窗口时（Settings 或 About 是 key、没有窗口、Dock 菜单），由 app delegate 调 `kelp_app_*`。
 - 命令表给每个命令标上范围：
-  - app 的：New Window、Settings…、Reload Configuration、Quit；
+  - app 的：New Window、Settings…、Reload Configuration、Quit，以及字号的三项（字号整个 app 一个，4b-vec 起）。代码里只有 `commands::is_app` 这一份名单；
   - 其余都是窗口的。
 - `kelp_app_*` 遇到窗口的命令照现在 `key_window_elsewhere` 的规则：不执行，校验返回 false，Close 返回 `CLOSE_KEY_WINDOW`。
 - `kelp_window_*` 遇到 app 的命令照常执行。这样 Swift 的窗口可以把所有命令都转过来，不用自己分。
@@ -1265,16 +1265,16 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
     - 原来的窗口先关了：tab 跟着它一起关。新窗口 attach 时找不到这个 tab，就开一个工作目录在 home 的 tab。
   - seed 在新窗口第一次定下网格时生效（`laid_out` 从 false 变成 true，这时还没有 tab）。第一个窗口仍由 `Session::start` 开 tab，两条路不重复。
 - **`Action::NewWindow`**
-  - 范围是 app，菜单 File 下的 "New Window"，⌘N。
+  - 范围是 app，Shell 菜单里 New Tab 前面的 "New Window"，⌘N（Kelp 没有 File 菜单，Shell 菜单的位置相当于它）。
   - 用 `perform_app` 执行：
     - 从窗口来的命令：`Seed::Cwd(那个窗口焦点 pane 的工作目录)`，取法照 `new_tab_cwd`；
     - 没有窗口时：`Seed::Cwd(None)`。
   - 前端说明能不能开新窗口，菜单校验用：Swift 能，winit 不能，在 winit 下这一项灰掉。
-  - 效果号用下一个空号（29 或 30，和 4a-6 的 `BEGIN_PANE_DRAG` 谁先合谁拿）。和 `kelp_window_command`、`kelp_window_validate_command`、`kelp_window_config_s.seed` 放在同一个 ABI 版本里。
+  - 效果号 29（`KELP_EFFECT_NEW_WINDOW`）：4a-6 的 `BEGIN_PANE_DRAG` 还没合，29 给了 NEW_WINDOW，`BEGIN_PANE_DRAG` 用下一个空号（kelp-f6 定）。和 `kelp_window_command`、`kelp_window_validate_command`、`kelp_window_config_s.seed` 放在同一个 ABI 版本里。
 - **关单个窗口**
   - `close_requested(win)` 只数这个窗口里忙着的 tab（`busy_tab_count_in(win)`）：
     - 是 0 就直接 `close_window(win)`；
-    - 不是 0 就在这个窗口上挂 `Pending::CloseWindow(win)`。标题是完整的句子，用 sentence-style 加问号，例如 "Close this window?"；按钮用 title-style。最终文案由 kelp-d9 和 kelp-e2 定。
+    - 不是 0 就在这个窗口上挂 `Pending::CloseWindow(win)`：标题 "Close window?"，正文 `running_tabs(这个窗口里在跑的 tab 数)`，按钮 "Close"，和 `closing.rs` 的 "Close tab?"、"Quit Kelp?" 一致（kelp-e2 提，kelp-f6 定）。
   - `close_window(win)`：
     - 关掉这个窗口的所有 tab 和 pane（drop 时 PTY 线程挂断子进程，主线程不等）；
     - 撤掉这个窗口上挂着的其他确认，按取消回答；

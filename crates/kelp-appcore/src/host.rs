@@ -57,6 +57,9 @@ pub enum AppEffect {
     OpenSettingsWindow,
     /// 答复系统发起的退出（`applicationShouldTerminate` 返回过 later）。
     ReplyTerminate(bool),
+    /// 开一个新窗口（New Window）。数字是 seed：前端建窗口时原样交回
+    /// [`crate::session::Session::attach_window`]，Session 按它决定新窗口里放什么。
+    NewWindow(u64),
     /// 退出 app。
     Quit,
 }
@@ -135,6 +138,9 @@ pub enum WindowEffect {
     /// 在这个 tab 上开始就地改名（Native；菜单的 Rename Tab）。结果经
     /// [`crate::session::Session::tab_renamed`] 回来。
     BeginTabRename(TabId),
+    /// 关掉这个窗口：tab 已经关好，该问的也问过了。前端关窗，再
+    /// [`crate::session::Session::detach_window`]。关最后一个窗口时发的是 [`AppEffect::Quit`]。
+    Close,
 }
 
 /// 原生 tab 栏上的一个 tab（[`WindowEffect::TabsChanged`]）。
@@ -267,6 +273,7 @@ impl std::fmt::Debug for WindowEffect {
             Self::ImeCancel => f.write_str("ImeCancel"),
             Self::SetTooltip(text) => f.debug_tuple("SetTooltip").field(text).finish(),
             Self::TitlebarPress => f.write_str("TitlebarPress"),
+            Self::Close => f.write_str("Close"),
             Self::PopupMenu { items, at, facts } => f
                 .debug_struct("PopupMenu")
                 .field("items", items)

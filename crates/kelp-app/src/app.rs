@@ -287,6 +287,19 @@ impl CommandState for MenuState {
         self.full_screen.get()
     }
 
+    /// winit 前端只有一个窗口（macos-shell.md 第 4b 阶段第 6 节）。
+    fn can_open_windows(&self) -> bool {
+        false
+    }
+
+    fn has_window(&self) -> bool {
+        true
+    }
+
+    fn can_open_tab(&self) -> bool {
+        true
+    }
+
     fn has_selection(&self) -> bool {
         // 同步时正借着（理论上不会和菜单回调重叠）就当作有，宁可多一次空操作，也不让 Cmd+C 变灰。
         self.active_core.try_borrow().map_or(true, |core| {
@@ -389,6 +402,7 @@ impl App {
                 (size.width, size.height),
                 window.scale_factor(),
                 ChromeMode::Drawn,
+                0,
             )?;
         }
         // 视图换成 kelp-platform 的子类：Services、无障碍（§3.6）和输入法的修补（§3.7）都靠它。
@@ -518,18 +532,13 @@ impl App {
     /// 把菜单回调要用的状态抄过去（见 [`MenuState`]）。
     #[cfg(target_os = "macos")]
     fn sync_menu_state(&self) {
-        self.menu_state
-            .tab_count
-            .set(CommandState::tab_count(&*self.session));
-        self.menu_state
-            .tabs_on_side
-            .set(CommandState::tabs_on_side(&*self.session));
-        self.menu_state
-            .sidebar_shown
-            .set(CommandState::sidebar_shown(&*self.session));
-        self.menu_state
-            .full_screen
-            .set(CommandState::is_full_screen(&*self.session));
+        let state = self
+            .session
+            .command_state(self.window.as_ref().map(|w| w.id));
+        self.menu_state.tab_count.set(state.tab_count());
+        self.menu_state.tabs_on_side.set(state.tabs_on_side());
+        self.menu_state.sidebar_shown.set(state.sidebar_shown());
+        self.menu_state.full_screen.set(state.is_full_screen());
         if let Ok(mut core) = self.menu_state.active_core.try_borrow_mut() {
             *core = self.session.active_core();
         }
@@ -635,6 +644,8 @@ impl App {
                 let _ = ok;
             }
             AppEffect::Quit => event_loop.exit(),
+            // winit 前端只有一个窗口（`set_can_open_windows` 没调），Session 不发。
+            AppEffect::NewWindow(seed) => debug!("new window {seed} ignored"),
         }
     }
 
@@ -825,6 +836,8 @@ impl App {
             WindowEffect::TabsChanged { .. }
             | WindowEffect::TabLayoutChanged(_)
             | WindowEffect::BeginTabRename(_) => {}
+            // 只有一个窗口时 Session 发 Quit，不发这个。
+            WindowEffect::Close => debug!("close window ignored"),
         }
     }
 
@@ -851,6 +864,7 @@ impl App {
             let main_tx = self.session.main_tx();
             let state = self.menu_state.clone();
             let view = self.ns_view();
+            let win = self.window.as_ref().map(|w| w.id);
             self.menu_bar = kelp_platform::MenuBar::install(
                 &commands::menu_bar(),
                 move |id, repeat| {
@@ -870,7 +884,7 @@ impl App {
                             commands::Elsewhere::Ignore => return,
                         }
                     }
-                    main_tx.send(MainMsg::Command(id, repeat));
+                    main_tx.send(MainMsg::Command(win, id, repeat));
                 },
                 {
                     let state = state.clone();

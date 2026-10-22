@@ -179,6 +179,7 @@ impl App {
             Paths::from_host(args.resources_dir.as_deref(), args.cli_path.as_deref()),
             env!("CARGO_PKG_VERSION"),
         );
+        session.set_can_open_windows(true);
         if let Some(path) = &config_path {
             session.set_config_path(path.clone());
         }
@@ -377,6 +378,7 @@ impl App {
         size_pt: (f64, f64),
         scale: f64,
         mode: ChromeMode,
+        seed: u64,
         ud: *mut c_void,
     ) -> Option<WindowId> {
         if !self.appearance_given.get() {
@@ -384,10 +386,6 @@ impl App {
                 panic!("kelp_window_new before kelp_app_set_system_appearance");
             }
             warn!("kelp_window_new before kelp_app_set_system_appearance");
-        }
-        if self.window_count() > 0 {
-            error!("kelp_window_new: only one window is supported for now");
-            return None;
         }
         let id = WindowId(self.next_window.get());
         // 和 winit 一样四舍五入（dpi 的 LogicalSize::to_physical）。
@@ -397,7 +395,7 @@ impl App {
         );
         // SAFETY: 调用方保证 target 活到 detach_window。
         let attached = self.with_session(None, |s| {
-            Some(unsafe { s.attach_window(id, target, px, scale, mode) })
+            Some(unsafe { s.attach_window(id, target, px, scale, mode, seed) })
         })?;
         if let Err(err) = attached {
             error!("kelp_window_new: {err:#}");
@@ -477,8 +475,12 @@ impl App {
 
     /// 菜单栏的命令（`kelp_app_command`）。key window 不是终端窗口时按命令决定（和 winit 前端
     /// 一样，`commands::elsewhere`），其余只发消息，任何回调里都可以调。
-    pub fn command(&self, id: CommandId, repeat: bool, key_window_elsewhere: bool) -> u8 {
-        if key_window_elsewhere && let Some(action) = commands::action(id) {
+    /// 菜单命令（`kelp_window_command` 带窗口，`kelp_app_command` 不带）。不带窗口时，窗口的
+    /// 命令一律按"在别处"处理（[`commands::Elsewhere`]）：不执行，Close 让 Swift 关 key window。
+    pub fn command(&self, win: Option<WindowId>, id: CommandId, repeat: bool) -> u8 {
+        if win.is_none()
+            && let Some(action) = commands::action(id)
+        {
             match commands::elsewhere(action) {
                 Elsewhere::Run => {}
                 Elsewhere::CloseKeyWindow if commands::runs_on(action, repeat) => {
@@ -487,23 +489,24 @@ impl App {
                 Elsewhere::CloseKeyWindow | Elsewhere::Ignore => return abi::COMMAND_DONE,
             }
         }
-        self.main_tx.send(MainMsg::Command(id, repeat));
+        self.main_tx.send(MainMsg::Command(win, id, repeat));
         abi::COMMAND_DONE
     }
 
     /// validateMenuItem（`kelp_app_validate_command`）：能不能用，和随状态变的标题。要借
     /// Session，同步回调里不能调。
+    /// 不带窗口时按"在别处"求值，同 [`App::command`]。
     pub fn validate_command(
         &self,
+        win: Option<WindowId>,
         id: CommandId,
-        key_window_elsewhere: bool,
     ) -> (bool, Option<&'static str>) {
-        self.with_session((false, None), |s| {
-            (
-                commands::menu_item_enabled(id, &*s, key_window_elsewhere),
-                commands::menu_item_title(id, &*s),
-            )
-        })
+        self.with_session((false, None), |s| s.menu_item(win, id, win.is_none()))
+    }
+
+    /// `kelp_window_new` 在交给 Session 之前就失败了：丢掉这个窗口的 seed。
+    pub fn drop_seed(&self, seed: u64) {
+        self.with_session((), |s| s.drop_seed(seed));
     }
 
     /// 右键菜单的项被选中（`kelp_app_context_command`）。只发消息。
@@ -701,6 +704,11 @@ fn app_effect(e: &AppEffect) -> (u32, EffectData) {
             (abi::EFFECT_REPLY_TERMINATE, d)
         }
         AppEffect::Quit => (abi::EFFECT_QUIT, none()),
+        AppEffect::NewWindow(seed) => {
+            let mut d = none();
+            d.id = *seed;
+            (abi::EFFECT_NEW_WINDOW, d)
+        }
     }
 }
 
@@ -846,6 +854,7 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             abi::EFFECT_SET_TOOLTIP
         }
         WindowEffect::TitlebarPress => abi::EFFECT_TITLEBAR_PRESS,
+        WindowEffect::Close => abi::EFFECT_CLOSE_WINDOW,
         WindowEffect::ShowSheet { id, sheet } => {
             scratch.json = sheet_json(sheet);
             d.dialog = abi::KelpDialog {

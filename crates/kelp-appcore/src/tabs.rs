@@ -58,6 +58,11 @@ impl TabList {
         }
     }
 
+    /// 把别的窗口挪来的 tab `id` 插在第 `at` 个前面（超出时放到最后），并切过去。
+    pub fn insert(&mut self, at: usize, id: TabId) {
+        self.insert_at(at.min(self.order.len()), id);
+    }
+
     fn insert_at(&mut self, at: usize, id: TabId) {
         self.order.insert(at, id);
         self.active = at;
