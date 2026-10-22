@@ -44,6 +44,8 @@ fn cases() -> Vec<(&'static str, String)> {
             "\x1b[?69h\x1bP$qs\x1b\\\x1b[?69l\x1bP$qs\x1b\\",
         ),
         c("decscusr-default", "\x1bP$q q\x1b\\"),
+        c("decscusr-0", "\x1b[2 q\x1b[0 q\x1bP$q q\x1b\\"),
+        c("decscusr-0-after-blink", "\x1b[5 q\x1b[0 q\x1bP$q q\x1b\\"),
         // 不认识的、空的、超过两个字节的。
         c("unknown-1", "\x1bP$qx\x1b\\"),
         c("unknown-2", "\x1bP$q m\x1b\\\x1bP$qmm\x1b\\"),

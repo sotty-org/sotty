@@ -479,3 +479,23 @@ kelp = "own"
 reason = "Kelp 的 TERM 是 xterm-256color：TN 回 xterm-256color，其余只回有程序会查的名字和 kelp-vt 真正支持的扩展能力，值见 terminal/tcap.rs，理由见 docs/research/terminfo.md §2.3。两边一致的部分：每个名字单独一条应答，不认识的名字、格式错的请求都不回（tests/dcs.rs xtgettcap_unknown_names_are_skipped）"
 status = "decided"
 found_by = "A1（tests/dcs.rs）"
+
+[[divergence]]
+id = "cursor-blink-default"
+sequence = '\e[2 q\e[0 q（以及 RIS、DECSTR）'
+ghostty = "有默认闪烁这个输入（default_cursor_blink，嵌入方配置，默认 false）。DECSCUSR 0、RIS、DECSTR 都回到配置的默认形状和默认闪烁"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp-vt 没有默认闪烁这个输入：启动时、RIS、DECSTR、DECSCUSR 0 之后都是配置的默认形状加不闪，和 libghostty 在默认配置下的行为一样（tests/dcs.rs decscusr-0）。[cursor] blink 是 kelp-appcore 里的总开关，关掉时程序要求闪也不闪，不是默认闪烁。启动时就闪会改变用户看到的默认行为，没做（orchestrator 2026-10-22 定）"
+status = "decided"
+found_by = "A1（tests/dcs.rs decscusr-0）"
+
+[[divergence]]
+id = "cursor-blink-mode-12"
+sequence = '\e[?12h、\e[?12l，之后 \eP$q q\e\\'
+ghostty = "?12h/l 打开、关掉光标闪烁，DECRQSS 的 ' q' 跟着变"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp-vt 的模式 12 只记录（DECRQM 能查到），闪烁只由 DECSCUSR 决定。没有程序因此出问题的报告，以后需要再改"
+status = "decided"
+found_by = "A1（读 libghostty Terminal.zig 的 setCursorStyle 时发现）"

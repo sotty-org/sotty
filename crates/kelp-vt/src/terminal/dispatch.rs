@@ -373,9 +373,10 @@ impl State {
     }
 
     fn set_cursor_style(&mut self, n: u16) {
-        // 0 回到默认形状（用户配置），闪烁照旧。
+        // 0 回到启动时的样子：默认形状（用户配置），不闪，和 RIS、DECSTR 一样。libghostty 回到配置的
+        // 默认闪烁（默认不闪）；kelp-vt 没有这个输入（差异清单 cursor-blink-default）。
         let (shape, blink) = match n {
-            0 => (None, true),
+            0 => (None, false),
             1 => (Some(CursorShape::Block), true),
             2 => (Some(CursorShape::Block), false),
             3 => (Some(CursorShape::Underline), true),

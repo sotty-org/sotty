@@ -3730,18 +3730,40 @@ fn default_cursor_shape_applies_until_program_sets_one() {
     assert_eq!(cursor_style(&mut t), (Underline, true));
     assert_eq!(set_default_shape(&mut t, Block), []);
     assert_eq!(cursor_style(&mut t), (Underline, true));
-    // DECSCUSR 0 回到默认形状（闪烁照旧是开），之后默认值的变化又会生效。
+    // DECSCUSR 0 回到默认形状、不闪，之后默认值的变化又会生效。
     events(&mut t, b"\x1b[0 q");
-    assert_eq!(cursor_style(&mut t), (Block, true));
+    assert_eq!(cursor_style(&mut t), (Block, false));
     assert_eq!(
         set_default_shape(&mut t, Underline),
         [TermEvent::CursorShapeChanged]
     );
-    assert_eq!(cursor_style(&mut t), (Underline, true));
+    assert_eq!(cursor_style(&mut t), (Underline, false));
     // 程序设成和默认一样的形状也算设过。
     events(&mut t, b"\x1b[4 q");
     set_default_shape(&mut t, Bar);
     assert_eq!(cursor_style(&mut t), (Underline, false));
+}
+
+/// DECSCUSR 0 之后和刚启动、RIS 之后一样：默认形状，不闪。两种默认形状都看，之前闪和不闪都看。
+#[test]
+fn decscusr_0_returns_to_the_startup_cursor() {
+    use CursorShape::{Bar, Block};
+    for default in [Block, Bar] {
+        let mut fresh = term();
+        set_default_shape(&mut fresh, default);
+        let startup = cursor_style(&mut fresh);
+        assert_eq!(startup, (default, false));
+        for before in ["\x1b[1 q", "\x1b[2 q", "\x1b[5 q", "\x1b[4 q"] {
+            let mut t = term();
+            set_default_shape(&mut t, default);
+            events(&mut t, before.as_bytes());
+            events(&mut t, b"\x1b[0 q");
+            assert_eq!(cursor_style(&mut t), startup, "{default:?} {before:?}");
+            events(&mut t, before.as_bytes());
+            events(&mut t, b"\x1bc");
+            assert_eq!(cursor_style(&mut t), startup, "RIS {default:?} {before:?}");
+        }
+    }
 }
 
 #[test]
