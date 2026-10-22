@@ -16,6 +16,8 @@ final class Runtime {
     private(set) var app: kelp_app_t?
     let context = HostContext()
     private(set) var windows: [TerminalWindowController] = []
+    /// 设置窗口（⌘, 的 OPEN_SETTINGS_WINDOW），第一次打开时建。
+    private(set) lazy var settings = SettingsWindowController(runtime: self)
     /// QUIT、REPLY_TERMINATE 时调。测试换成记录调用的闭包：真的 terminate 会把 xctest 进程退掉。
     var terminate: @MainActor () -> Void = { NSApp.terminate(nil) }
     var replyToTerminate: @MainActor (Bool) -> Void = {
@@ -98,6 +100,7 @@ final class Runtime {
 
     /// 释放全部窗口和 app。之后不会再有回调（后台线程上可能还有一个 clipboard_read_png，它不碰 app）。
     func shutdown() {
+        settings.shutdown()
         for window in windows {
             window.detach()
         }
@@ -126,7 +129,7 @@ final class Runtime {
     /// key window 是终端窗口以外的窗口（设置窗口、About）。终端窗口上挂的 sheet 不算，没有 key
     /// window（app 不在前台时点菜单栏）也不算（kelp.h 的 kelp_app_command）。
     func keyWindowIsElsewhere() -> Bool {
-        Self.isElsewhere(NSApp.keyWindow, terminals: windows.map(\.window))
+        Self.isElsewhere(MenuKeys.keyWindow(), terminals: windows.map(\.window))
     }
 
     static func isElsewhere(_ key: NSWindow?, terminals: [NSWindow]) -> Bool {
@@ -159,8 +162,9 @@ final class Runtime {
             NSApp.requestUserAttention(.informationalRequest)
         case KELP_EFFECT_OPEN_TEXT_EDITOR:
             openInTextEditor(effect.data.string)
+        case KELP_EFFECT_OPEN_SETTINGS_WINDOW:
+            settings.open()
         default:
-            // OPEN_SETTINGS_WINDOW 在后面的阶段接。
             return false
         }
         return true
@@ -237,7 +241,7 @@ extension Runtime: MenuCommands {
         let reply = kelp_app_command(app, id, isRepeat, keyWindowIsElsewhere())
         if kelp_command_e(rawValue: UInt32(reply)) == KELP_COMMAND_CLOSE_KEY_WINDOW {
             // ⌘W 关在前面的那个窗口（设置窗口、About）。
-            NSApp.keyWindow?.performClose(nil)
+            MenuKeys.keyWindow()?.performClose(nil)
         }
     }
 

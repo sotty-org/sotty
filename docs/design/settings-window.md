@@ -52,7 +52,7 @@ UI 文案用英文，大小写按 AGENTS.md（标题类 title-style，句子 sen
 
 **做法**（`crates/kelp-settings-ui`，只有 kelp-app 依赖它，`kelp` 命令不链接 Swift）：
 
-- build.rs 用 `xcrun swiftc` 把 `swift/Settings.swift` 编成静态库放进 OUT_DIR。不是 macOS 时什么都不编。不用第三方 Swift 包，也不用 swift-bridge 这类生成绑定的 crate。
+- build.rs 用 `xcrun swiftc` 把设置窗口的 Swift 代码编成静态库放进 OUT_DIR。第 5 阶段起窗口和界面在 `macos/KelpShell/` 下（`SettingsModel.swift`、`SettingsState.swift`、`SettingsPages.swift`、`SettingsImportPage.swift`），和 Swift 外壳共用一份源码，build.rs 直接编它们；crate 里只剩 `swift/Settings.swift` 的 C 入口和测试钩子。共用的文件不能 import CKelp（外壳的 C 模块）。外壳那边经 `kelp_config_*` 接 Rust（`SettingsWindowController.swift`，`docs/design/macos-shell.md` §3.6）。这个 crate 第 6 阶段删掉。不是 macOS 时什么都不编。不用第三方 Swift 包，也不用 swift-bridge 这类生成绑定的 crate。
   - 目标的最低系统取 `MACOSX_DEPLOYMENT_TARGET`，没设或低于 14.0 时用 14.0，低于时打一条 cargo warning。【实测】设成 12.0 时，原来跟着降会让 swiftc 报 `formStyle` 要 macOS 13，整个 kelp 编不过。
   - 重编的条件：源码、`DEVELOPER_DIR`、`SDKROOT`、`MACOSX_DEPLOYMENT_TARGET`、swiftc 本身、SDK 的 `SDKSettings.json`、`/var/db/xcode_select_link`（`xcode-select -s` 换的就是它）变了。
   - swiftc 超过 10 分钟就杀掉，打印完整的命令。
@@ -200,7 +200,7 @@ pub enum ApplyError {
 
 ### 4.1 实现
 
-- **分工**：页面的状态和文案在 kelp-appcore 的 `settings` 模块（`settings/import.rs` 的 `ImportPage`）：探测、预览、写入都经 kelp-import 的 `session`。它不依赖窗口，整窗的 `SettingsWindow` 把 Import 页的事件转给它，状态放在整窗 JSON 的 `import` 里；kelp-app 只负责打开窗口、把事件交给 `SettingsWindow`。SwiftUI（`kelp-settings-ui/swift/`，Import 页在 `ImportPage.swift`）只画 Rust 给的 JSON。
+- **分工**：页面的状态和文案在 kelp-appcore 的 `settings` 模块（`settings/import.rs` 的 `ImportPage`）：探测、预览、写入都经 kelp-import 的 `session`。它不依赖窗口，整窗的 `SettingsWindow` 把 Import 页的事件转给它，状态放在整窗 JSON 的 `import` 里；kelp-app 只负责打开窗口、把事件交给 `SettingsWindow`。SwiftUI（`macos/KelpShell/Settings*.swift`，Import 页在 `SettingsImportPage.swift`）只画 Rust 给的 JSON。
 - **接口**：
   - Rust → Swift：整窗状态的 JSON，打开时交给 `kelp_settings_open`，之后每处理完一个事件调 `kelp_settings_update`；
   - Swift → Rust：`{"action":"select","index":n}`、`{"action":"choose_file","path":…}`、`{"action":"import"}`、`{"action":"open_settings_file"}`，经回调交给 `ImportPage::handle`；

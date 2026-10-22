@@ -82,6 +82,118 @@ fn decrqm() {
     assert_eq!(replies(&mut t, "\x1b[4$p"), "\x1b[4;2$y");
 }
 
+fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02X}")).collect()
+}
+
+/// XTGETTCAP：每个认识的名字单独一条应答，名字照请求的大写十六进制回；不认识的、格式错的跳过。
+#[test]
+fn xtgettcap() {
+    let mut t = term();
+    let q = |names: &[&str]| {
+        let names: Vec<_> = names.iter().map(|n| hex(n)).collect();
+        format!("\x1bP+q{}\x1b\\", names.join(";"))
+    };
+    let ok = |name: &str, value: &str| format!("\x1bP1+r{}={}\x1b\\", hex(name), hex(value));
+    assert_eq!(replies(&mut t, &q(&["TN"])), ok("TN", "xterm-256color"));
+    assert_eq!(
+        replies(&mut t, &q(&["Co", "WHO", "colors"])),
+        ok("Co", "256") + &ok("colors", "256")
+    );
+    // 布尔能力不带 `=`。
+    assert_eq!(
+        replies(&mut t, &q(&["Tc", "RGB"])),
+        format!("\x1bP1+r{}\x1b\\\x1bP1+r{}\x1b\\", hex("Tc"), hex("RGB"))
+    );
+    assert_eq!(
+        replies(&mut t, &q(&["Ms"])),
+        ok("Ms", "\\E]52;%p1%s;%p2%s\\007")
+    );
+    // 小写十六进制也认，回的是大写。
+    assert_eq!(
+        replies(&mut t, "\x1bP+q544e\x1b\\"),
+        ok("TN", "xterm-256color")
+    );
+    // 故意不答的，和格式错的。
+    for bad in ["kbs", "Se", "Ss", "Enmg", "tn"] {
+        assert_eq!(replies(&mut t, &q(&[bad])), "", "{bad}");
+    }
+    for bad in ["", "544", "54GE", ";", "5;4E"] {
+        assert_eq!(
+            replies(&mut t, &format!("\x1bP+q{bad}\x1b\\")),
+            "",
+            "{bad:?}"
+        );
+    }
+    // 名单里的每一项都答。
+    for (name, _) in super::tcap::CAPS {
+        assert!(
+            replies(&mut t, &q(&[name])).starts_with(&format!("\x1bP1+r{}", hex(name))),
+            "{name}"
+        );
+    }
+    // 参数超过上限的整条丢掉（parser 标了 ignore）。
+    assert_eq!(
+        replies(
+            &mut t,
+            &format!("\x1bP{}+q{}\x1b\\", "1;".repeat(40), hex("TN"))
+        ),
+        ""
+    );
+    // 被 CAN 打断也照样答（和 libghostty 一样，unhook 就应答）。
+    assert_eq!(
+        replies(&mut t, &format!("\x1bP+q{}\x18", hex("TN"))),
+        ok("TN", "xterm-256color")
+    );
+}
+
+/// 超过 1 MiB 的 XTGETTCAP 整条丢掉，正好 1 MiB 的照常答。
+#[test]
+fn xtgettcap_over_the_limit_is_dropped() {
+    let mut t = term();
+    let long = format!("\x1bP+q{}{}\x1b\\", hex("TN"), ";".repeat((1 << 20) - 3));
+    assert_eq!(replies(&mut t, &long), "");
+    let just = format!("\x1bP+q{}{}\x1b\\", hex("TN"), ";".repeat((1 << 20) - 4));
+    assert_eq!(
+        replies(&mut t, &just),
+        format!("\x1bP1+r{}={}\x1b\\", hex("TN"), hex("xterm-256color"))
+    );
+}
+
+/// DECRQSS。SGR 的写法由 kelp-vt-difftest 对照 libghostty；这里核对其余几项和不认识的。
+#[test]
+fn decrqss() {
+    let mut t = term();
+    let q = |s: &str| format!("\x1bP$q{s}\x1b\\");
+    let ok = |s: &str| format!("\x1bP1$r{s}\x1b\\");
+    assert_eq!(replies(&mut t, &q("m")), ok("0m"));
+    assert_eq!(
+        replies(&mut t, &format!("\x1b[1;4:3;38;5;200m{}", q("m"))),
+        ok("0;1;4:3;38:5:200m")
+    );
+    assert_eq!(replies(&mut t, &q("r")), ok("1;5r"));
+    assert_eq!(replies(&mut t, &format!("\x1b[2;4r{}", q("r"))), ok("2;4r"));
+    assert_eq!(replies(&mut t, &q("s")), "\x1bP0$r\x1b\\");
+    assert_eq!(
+        replies(&mut t, &format!("\x1b[?69h{}", q("s"))),
+        ok("1;20s")
+    );
+    assert_eq!(replies(&mut t, &q(" q")), ok("2 q"));
+    set_default_shape(&mut t, CursorShape::Bar);
+    assert_eq!(replies(&mut t, &q(" q")), ok("6 q"));
+    assert_eq!(replies(&mut t, &format!("\x1b[3 q{}", q(" q"))), ok("3 q"));
+    for bad in ["", "x", "q", "mm"] {
+        assert_eq!(replies(&mut t, &q(bad)), "\x1bP0$r\x1b\\", "{bad:?}");
+    }
+    // 超过两个字节的整条不答。
+    assert_eq!(replies(&mut t, &q("foo")), "");
+    // 别的 DCS（sixel、tmux 透传）不答，也不影响后面。
+    assert_eq!(
+        replies(&mut t, "\x1bPqsixel\x1b\\\x1bP1000p\x1b\\\x1b[5n"),
+        "\x1b[0n"
+    );
+}
+
 /// DEC 2027 默认开；DECSTR 不复位它（libghostty 也一样，DECSTR 只复位 softReset 里列出的那些），
 /// RIS 回到默认的开。
 #[test]
@@ -3777,18 +3889,40 @@ fn default_cursor_shape_applies_until_program_sets_one() {
     assert_eq!(cursor_style(&mut t), (Underline, true));
     assert_eq!(set_default_shape(&mut t, Block), []);
     assert_eq!(cursor_style(&mut t), (Underline, true));
-    // DECSCUSR 0 回到默认形状（闪烁照旧是开），之后默认值的变化又会生效。
+    // DECSCUSR 0 回到默认形状、不闪，之后默认值的变化又会生效。
     events(&mut t, b"\x1b[0 q");
-    assert_eq!(cursor_style(&mut t), (Block, true));
+    assert_eq!(cursor_style(&mut t), (Block, false));
     assert_eq!(
         set_default_shape(&mut t, Underline),
         [TermEvent::CursorShapeChanged]
     );
-    assert_eq!(cursor_style(&mut t), (Underline, true));
+    assert_eq!(cursor_style(&mut t), (Underline, false));
     // 程序设成和默认一样的形状也算设过。
     events(&mut t, b"\x1b[4 q");
     set_default_shape(&mut t, Bar);
     assert_eq!(cursor_style(&mut t), (Underline, false));
+}
+
+/// DECSCUSR 0 之后和刚启动、RIS 之后一样：默认形状，不闪。两种默认形状都看，之前闪和不闪都看。
+#[test]
+fn decscusr_0_returns_to_the_startup_cursor() {
+    use CursorShape::{Bar, Block};
+    for default in [Block, Bar] {
+        let mut fresh = term();
+        set_default_shape(&mut fresh, default);
+        let startup = cursor_style(&mut fresh);
+        assert_eq!(startup, (default, false));
+        for before in ["\x1b[1 q", "\x1b[2 q", "\x1b[5 q", "\x1b[4 q"] {
+            let mut t = term();
+            set_default_shape(&mut t, default);
+            events(&mut t, before.as_bytes());
+            events(&mut t, b"\x1b[0 q");
+            assert_eq!(cursor_style(&mut t), startup, "{default:?} {before:?}");
+            events(&mut t, before.as_bytes());
+            events(&mut t, b"\x1bc");
+            assert_eq!(cursor_style(&mut t), startup, "RIS {default:?} {before:?}");
+        }
+    }
 }
 
 #[test]
