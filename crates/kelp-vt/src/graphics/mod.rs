@@ -431,11 +431,13 @@ impl Graphics {
     /// 还没进 `pending` 的传输（`cmd` 的，一条命令发完的，或者分块传输的第一块）收到一段文本。和进行中的
     /// 传输合起来不能超过总上限，否则几个并发传输各自攒到上限就是好几倍的内存。放不下时挤掉进行中的传输
     /// （原来新传输开始时也是这样挤）：先挤它收完要替换掉的同一张图的旧传输，再从最老的挤起。挤完还放不下
-    /// 就作废，收完报 EFBIG（一张图本身超过总上限，原来也是 EFBIG）。自己就已经超过总上限时不挤，直接作废：
-    /// 怎么挤都放不下，挤掉的白白丢了。
+    /// 就作废，收完报 EFBIG（一张图本身超过总上限，原来也是 EFBIG）。自己解出来的就已经超过总上限时不挤，
+    /// 直接作废：怎么挤都放不下，挤掉的白白丢了。这里只看解出来的数据，不看还没解压的字节：解压停在中途时
+    /// 两者加起来可能超过上限，挤掉别的以后照样解得完（`o=z` 解出来的受上限约束，走不到这一支）。
     fn feed_new(&mut self, cmd: &Command, payload: &mut Payload, text: &[u8]) {
         let mut fits = payload.push(text, self.room(None));
-        while !fits && !self.pending.is_empty() && payload.held() <= self.policy.max_total_bytes {
+        while !fits && !self.pending.is_empty() && payload.decoded() <= self.policy.max_total_bytes
+        {
             let i = self.replaced_by(cmd).unwrap_or(0);
             self.pending.remove(i);
             fits = payload.resume(self.room(None));

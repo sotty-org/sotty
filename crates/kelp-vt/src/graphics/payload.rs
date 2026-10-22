@@ -135,9 +135,15 @@ impl Payload {
         self.received += n;
     }
 
-    /// 占着多少内存：解出来的数据，以及压缩时还没解压的字节。
+    /// 占着多少内存：解出来的数据，以及压缩时还没解压的字节（`raw_at` 之前已经解压过的不算，它们和
+    /// 剩下的一起放掉）。
     pub(super) fn held(&self) -> usize {
-        self.data.len() + self.raw.len()
+        self.data.len() + self.raw.len() - self.raw_at
+    }
+
+    /// 解出来的数据有多长。
+    pub(super) fn decoded(&self) -> usize {
+        self.data.len()
     }
 
     /// base64 里有非法字符。
@@ -244,7 +250,7 @@ mod tests {
         let mut p = Payload::new(true, true, Some(data.len()), 1 << 20);
         assert!(!p.push(&text, 1));
         assert!(p.raw.len() > p.raw_at, "停在中途，还有没解压的");
-        assert_eq!(p.held(), p.data.len() + p.raw.len());
+        assert_eq!(p.held(), p.data.len() + p.raw.len() - p.raw_at);
         assert!(p.resume(1 << 20));
         assert_eq!(p.held(), data.len());
         assert_eq!(p.finish().as_deref(), Ok(&data[..]));
