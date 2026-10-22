@@ -481,6 +481,9 @@ pub struct Session {
     /// 侧栏状态写到哪里（`state_file`），窗口建好时读一次（`attach_window`）。单元测试里是
     /// None，要用的测试自己给一个临时目录，不碰真实的 HOME。
     state_path: Option<PathBuf>,
+    /// 配置文件。用户主题在它旁边的 `themes` 目录。默认是 [`config::default_path`]（单元测试里是
+    /// None），Swift 外壳的进程内测试换成临时目录（[`Session::set_config_path`]）。
+    config_path: Option<PathBuf>,
     /// 指针现在是拖动用的箭头（在侧栏分隔条或分屏的分隔线上，或者正在拖它们），是哪一种。
     grip_cursor: Option<CursorShape>,
     /// 正在拖分屏的分隔线。
@@ -578,12 +581,15 @@ impl CommandState for Session {
 
 impl Session {
     /// `core_factory` 为 `None` 时只开窗口和 tab，不启动 shell（还没有可用的内核后端）。
-    /// `version` 是 app 的版本号（前端给，appcore 自己的版本号不一定是 app 的）。
+    /// `paths` 是 shell integration 脚本和命令行工具的位置：Swift 外壳用 [`Paths::from_host`]，
+    /// winit 前端用 [`Paths::infer`]。`version` 是 app 的版本号（前端给，appcore 自己的版本号不一定
+    /// 是 app 的）。
     pub fn new(
         waker: Arc<dyn Waker>,
         host: Box<dyn Host>,
         core_factory: Option<CoreFactory>,
         loaded: config::Loaded,
+        paths: Paths,
         version: &'static str,
     ) -> Self {
         let main_queue = MainQueue::new(waker);
@@ -604,6 +610,12 @@ impl Session {
                 None
             } else {
                 state_file::default_path()
+            },
+            // 单元测试里没有：测试出错（或者变异核对）时也碰不到用户真实的配置目录。
+            config_path: if cfg!(test) {
+                None
+            } else {
+                config::default_path()
             },
             grip_cursor: None,
             split_drag: None,
@@ -636,7 +648,7 @@ impl Session {
             view_text: Rc::default(),
             #[cfg(unix)]
             bin_dir: None,
-            paths: Paths::infer(),
+            paths,
             prober: None,
             agent_wake_at: None,
             pixel_scroll: Default::default(),
@@ -1292,7 +1304,10 @@ impl Session {
     /// （[`Session::set_system_appearance`]），窗口外观交还给系统；固定一个主题时让窗口（红绿灯、
     /// 原生控件）跟着主题的明暗走。窗口外观排给 `win`。
     fn select_theme(&mut self, win: WindowId) -> themes::Resolved {
-        let user_dir = config::default_path().and_then(|p| p.parent().map(|d| d.join("themes")));
+        let user_dir = self
+            .config_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("themes")));
         let follow = matches!(self.config.theme, ThemeSpec::System { .. });
         let resolved = themes::resolve(
             &self.config.theme,
@@ -1628,7 +1643,7 @@ impl Session {
     /// 由热重载接手。打不开时弹提示，不只写日志：`open` 在后台失败时经
     /// [`MainMsg::SettingsFailed`] 回到主线程再弹。
     pub fn open_settings_file(&mut self) {
-        let Some(path) = config::default_path() else {
+        let Some(path) = self.config_path.clone() else {
             warn!("no config path: neither XDG_CONFIG_HOME nor HOME is set");
             self.settings_failed("Neither XDG_CONFIG_HOME nor HOME is set.");
             return;
@@ -1651,7 +1666,7 @@ impl Session {
     /// 用上（`apply_config` 重新划分窗口，侧栏的宽度和折叠照 `self.sidebar`）。
     fn move_tabs(&mut self, placement: TabPlacement) {
         use crate::tab_position::SaveError;
-        let Some(path) = config::default_path() else {
+        let Some(path) = self.config_path.clone() else {
             warn!("no config path: neither XDG_CONFIG_HOME nor HOME is set");
             self.move_tabs_failed("Neither XDG_CONFIG_HOME nor HOME is set.");
             return;
@@ -1695,7 +1710,7 @@ impl Session {
 
     /// 按当前配置（重新）开始监视配置文件和主题文件。要盯的路径没变时什么也不做。
     fn watch_config(&mut self) {
-        let Some(path) = config::default_path() else {
+        let Some(path) = self.config_path.clone() else {
             return;
         };
         let theme_files: Vec<PathBuf> = match &self.config.theme {
@@ -1725,7 +1740,7 @@ impl Session {
     /// 重读配置，只重建变了的部分（kelp-shell.md §9.2）。文件整份不可用时保留旧配置。
     /// `manual` 是菜单的 Reload Configuration：有问题时总要提示一次，让用户知道重载做了。
     fn reload_config(&mut self, manual: bool) {
-        let Some(path) = config::default_path() else {
+        let Some(path) = self.config_path.clone() else {
             return;
         };
         // 每条问题自己说了那一项怎么处理的（默认值还是旧值），只有整份没用上时才另加一句。
@@ -4354,7 +4369,8 @@ impl Session {
     ///
     /// # Safety
     ///
-    /// `target` 里的窗口和视图要一直有效，直到 Session 被 drop（渲染器的 surface 指着它们）。
+    /// `target` 里的窗口和视图要一直有效，直到 Session 被 drop 或者 [`Session::detach_window`]
+    /// 返回（渲染器的 surface 指着它们）。
     pub unsafe fn attach_window(
         &mut self,
         id: WindowId,
@@ -4515,6 +4531,26 @@ impl Session {
             warn!("could not remove pasted images: {err}");
         }
         self.panes.clear();
+    }
+
+    /// 前端要关掉这个窗口（Swift 外壳的 `kelp_window_free`）：当场放掉渲染器（surface 指着前端的
+    /// 视图）和窗口上的状态，返回后前端可以释放视图。之后对这个窗口的调用都忽略。tab 和 pane
+    /// 不动：第 1 阶段只有一个窗口，接着就是退出。
+    pub fn detach_window(&mut self, win: WindowId) {
+        if self.is_window(win) {
+            self.window = None;
+        }
+    }
+
+    /// 配置文件换到 `path`（读、重载、监视、Settings 打开的都是它，用户主题在旁边的 `themes`）。
+    /// 建窗口之前调；`loaded` 由前端从同一个文件读好交给 [`Session::new`]。
+    pub fn set_config_path(&mut self, path: PathBuf) {
+        self.config_path = Some(path);
+    }
+
+    /// 侧栏状态文件换到 `path`，None 是不读不写。建窗口之前调（窗口建好时读一次）。
+    pub fn set_state_path(&mut self, path: Option<PathBuf>) {
+        self.state_path = path;
     }
 
     fn is_window(&self, win: WindowId) -> bool {
@@ -7275,6 +7311,7 @@ mod tests {
                 config: Config::default(),
                 problems: Vec::new(),
             },
+            Paths::infer(),
             "0.0.0",
         )
     }
@@ -7687,6 +7724,71 @@ mod tests {
         assert_eq!(left.pasted(), Vec::<String>::new());
     }
 
+    /// `kelp_window_free` 要同步放掉渲染器：之后前端就释放视图了。layer 的引用计数回到 attach
+    /// 之前，说明 surface 已经放掉；之后对这个窗口的调用都不做事。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_detached_window_lets_go_of_its_surface() {
+        let retains = |layer: &objc2_quartz_core::CAMetalLayer| -> usize {
+            // SAFETY: retainCount 是 NSObject 的方法，只读。
+            unsafe { objc2::msg_send![layer, retainCount] }
+        };
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let layer = objc2_quartz_core::CAMetalLayer::new();
+        let before = retains(&layer);
+        let ptr = &*layer as *const objc2_quartz_core::CAMetalLayer as *mut std::ffi::c_void;
+        // SAFETY: layer 活到测试结束，比渲染器久。
+        unsafe {
+            app.attach_window(
+                WIN,
+                SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
+                (800, 500),
+                2.0,
+            )
+        }
+        .unwrap();
+        assert!(
+            retains(&layer) > before,
+            "the renderer should hold the layer"
+        );
+        drain(&mut app, |_| {});
+
+        app.detach_window(WIN);
+        assert_eq!(retains(&layer), before);
+        assert!(app.window.is_none());
+        app.resize_view(WIN, (400.0, 250.0), 1.0);
+        app.focus_changed(WIN, false);
+        app.pointer_moved(WIN, (10.0, 10.0));
+        app.frame(WIN);
+        app.detach_window(WIN);
+        let mut frames = Vec::new();
+        app.take_frames_wanted(&mut frames);
+        assert!(frames.is_empty(), "{frames:?}");
+        let mut effects = Vec::new();
+        drain(&mut app, |effect| effects.push(format!("{effect:?}")));
+        assert!(effects.is_empty(), "{effects:?}");
+    }
+
+    /// 宿主给的配置文件（Swift 外壳的 `config_dir`）：Settings 打开的、写模板的都是它。
+    #[test]
+    fn the_settings_file_is_the_one_the_host_gave() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kelp/config.toml");
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.set_config_path(path.clone());
+        app.open_settings_file();
+        assert!(path.is_file(), "no template at {}", path.display());
+        let mut opened = Vec::new();
+        drain(&mut app, |effect| {
+            if let Effect::App(AppEffect::OpenTextEditor(p)) = effect {
+                opened.push(p);
+            }
+        });
+        assert_eq!(opened, [path]);
+    }
+
     /// 不带 display handle 的绘制目标：当场拒绝，说明该怎么改（不建渲染器，也不碰 view）。
     #[test]
     fn a_surface_target_without_a_display_handle_is_refused() {
@@ -7753,6 +7855,7 @@ mod tests {
                 config,
                 problems: Vec::new(),
             },
+            Paths::infer(),
             "0.0.0",
         );
         let grid = GridSize {
@@ -9346,6 +9449,7 @@ mod tests {
                     config,
                     problems: Vec::new(),
                 },
+                Paths::infer(),
                 "0.0.0",
             )
         };

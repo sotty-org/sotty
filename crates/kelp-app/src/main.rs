@@ -46,6 +46,7 @@ fn main() -> anyhow::Result<()> {
         Box::new(app::WinitHost::default()),
         core_factory(),
         loaded,
+        kelp_appcore::paths::Paths::infer(),
         env!("CARGO_PKG_VERSION"),
     );
     let mut app = app::App::new(session);
