@@ -11,9 +11,11 @@ kelp-core = { path = "../kelp-core" }
 log = "0.4.34"
 parking_lot = "0.12.5"
 polling = "3.11.0"
+# alacritty 后端的 measure_text：和 alacritty_terminal 用同一个版本，宽度一致。
+unicode-width = { version = "0.2.2", optional = true }
 
 [features]
-alacritty = ["dep:alacritty_terminal"]
+alacritty = ["dep:alacritty_terminal", "dep:unicode-width"]
 # 记录 PTY 线程每次持有内核锁的时长、CPU 时间和字节数（见 src/lock_stats.rs），基准程序用。
 # 默认不开：不开时计时代码完全不编译。
 lock-stats = []

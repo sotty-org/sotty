@@ -19,6 +19,8 @@ final class Recorder: TerminalInput {
     var log: [String] = []
     var imeRect: NSRect?
     var began = 0
+    var hasSelection = false
+    var selection: String?
     /// 为 true 时 keyBegan 也记进 log（只有看先后的测试要）。
     var logsBegan = false
 
@@ -31,6 +33,7 @@ final class Recorder: TerminalInput {
         log.append(text.map { "preedit \($0) \(selected.location),\(selected.length)" } ?? "preedit clear")
     }
     func imeCommit(_ text: String) { log.append("commit \(text)") }
+    func selectionText() -> String? { selection }
     /// 拖放，一次一行："files x,y 路径|路径" 或 "text x,y 文字"。
     var drops: [String] = []
     /// Rust 粘了没有。
@@ -158,6 +161,28 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertEqual(recorder.buttons.first?.clicks, 2)
         XCTAssertEqual(recorder.buttons.first?.point, CGPoint(x: 10, y: view.bounds.height - 20))
         XCTAssertEqual(recorder.moves, [CGPoint(x: 30, y: view.bounds.height - 40)])
+    }
+
+    // MARK: Services
+
+    /// 有选区、只发送字符串时 view 才接 Services；文字写进服务给的 pasteboard（这里是私有的）。
+    func testServicesGetTheSelection() {
+        func takes(_ send: NSPasteboard.PasteboardType?, _ back: NSPasteboard.PasteboardType?) -> Bool {
+            (view.validRequestor(forSendType: send, returnType: back) as? TerminalView) === view
+        }
+        XCTAssertFalse(takes(.string, nil), "no selection")
+        recorder.hasSelection = true
+        XCTAssertTrue(takes(.string, nil))
+        XCTAssertFalse(takes(.string, .string), "nothing comes back into a terminal")
+        XCTAssertFalse(takes(.png, nil))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        // 只选中了空白：有选区，没有文字。
+        XCTAssertFalse(view.writeSelection(to: board, types: [.string]))
+        recorder.selection = "ls -la"
+        XCTAssertFalse(view.writeSelection(to: board, types: [.png]))
+        XCTAssertTrue(view.writeSelection(to: board, types: [.string]))
+        XCTAssertEqual(board.string(forType: .string), "ls -la")
     }
 
     // MARK: 拖放

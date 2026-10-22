@@ -181,6 +181,15 @@ pub struct HitInfo {
     pub zone: Option<SemanticZone>,
 }
 
+/// [`TerminalCore::measure_text`] 切出来的一个簇：上屏以后占网格的一格（宽字符两格）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextCluster {
+    /// 簇在文字里结束的字节偏移（不含），下一个簇从这里开始。
+    pub end: usize,
+    /// 上屏以后占几列：0、1、2。只有第一个簇可能是 0（见 `measure_text`）。
+    pub width: u8,
+}
+
 /// 终端内核。实现方是 kelp-vt，联调期还有 kelp-term 里的 alacritty 后端。
 ///
 /// 内核本身不带锁，由宿主（kelp-term）放在公平锁里。约定：
@@ -214,6 +223,20 @@ pub trait TerminalCore: Send {
     fn encode_text(&self, text: &str, out: &mut Vec<u8>) -> bool;
     fn encode_mouse(&self, event: &MouseEvent, out: &mut Vec<u8>) -> bool;
     fn encode_focus(&self, focused: bool, out: &mut Vec<u8>) -> bool;
+    /// 把输入法的预编辑文字切成簇、算出每个簇的宽度，和这段文字交给 `advance` 以后网格的写法一致：
+    /// 按当前的模式（2027 开时按 UAX #29 切簇，关时逐码点），宽度表和网格是同一套。先清空 `out`；
+    /// `text` 非空时最后一个簇的 `end == text.len()`，为空时 `out` 也为空。
+    ///
+    /// - 不占格子的码点（接不上前一个簇的零宽码点、控制字符）并进前一个簇；出现在开头时自成一个宽 0
+    ///   的簇。所以只有第一个簇可能宽 0。
+    /// - 控制字符一律当作不写字、不动光标。带 Tab、BS、ESC 这类的文字和网格对不上（`"a\tb"` 这里算 2 列，
+    ///   网格是 9 列；`"\x1b[31mx"` 算 5 列，网格是 1 列）。输入法的预编辑里没有这类字符。
+    /// - `text` 当作单独的一段算，不和光标左边已有的格子连成簇（例如左边是单个 RI、预编辑以 RI 开头，
+    ///   上屏后两个会配成一对）。
+    /// - 和位置有关的不算：宽字符落在最后一列时折到下一行、DEC 特殊字符集的映射（不改宽度）。
+    ///
+    /// 要在内核锁里调。app 在预编辑变化时调一次，不是每帧。
+    fn measure_text(&self, text: &str, out: &mut Vec<TextCluster>);
     /// 开了 bracketed paste 时加上包裹，并过滤掉文本里的结束标记。
     fn encode_paste(&self, text: &str, out: &mut Vec<u8>);
 
