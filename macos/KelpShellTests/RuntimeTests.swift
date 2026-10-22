@@ -1,0 +1,107 @@
+// 链接真的 libkelp_ffi.a：建 app 和窗口，按键和改尺寸走到 Rust 里。配置和状态文件都在临时目录，
+// 不调 kelp_app_start（不开 tab、不建命令行目录和 socket）。窗口只建不显示。
+
+import AppKit
+import CKelp
+import XCTest
+
+@testable import KelpShell
+
+@MainActor
+final class RuntimeTests: XCTestCase {
+    var dir: URL!
+
+    override func setUp() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kelp-runtime-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    func testTheLibraryMatchesTheHeader() {
+        XCTAssertEqual(kelp_abi_version(), UInt32(KELP_ABI_VERSION))
+    }
+
+    /// 建 app 和一个窗口（只建不显示）。用完要调 runtime.shutdown()。
+    func open() throws -> (Runtime, TerminalWindowController) {
+        let argv = HostPaths.argvJSON(
+            bundle: Bundle(for: Self.self),
+            configDir: dir.appendingPathComponent("config"),
+            stateDir: dir.appendingPathComponent("state"))
+        let runtime = try XCTUnwrap(Runtime(argvJSON: argv))
+        runtime.pushSystemState()
+        let controller = runtime.openWindow(contentSize: NSSize(width: 480, height: 320))
+        if controller == nil {
+            runtime.shutdown()
+        }
+        return (runtime, try XCTUnwrap(controller))
+    }
+
+    func testAWindowTakesKeysAndResizes() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        XCTAssertNotNil(controller.handle)
+        XCTAssertFalse(controller.window.isVisible)
+        // kelp_window_new 返回前已经派发了背景色：窗口背景不再是系统默认的。
+        XCTAssertNotEqual(controller.window.backgroundColor, NSColor.windowBackgroundColor)
+
+        controller.pushGeometry()
+        controller.window.setContentSize(NSSize(width: 520, height: 360))
+        let a = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: controller.window.windowNumber, context: nil, characters: "a",
+            charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0)!
+        controller.window.sendEvent(a)
+        runtime.tick()
+        XCTAssertEqual(runtime.windows.count, 1)
+        // 没开 tab，没有任务在跑：当场放行，不问。
+        XCTAssertEqual(runtime.shouldTerminate(), .terminateNow)
+    }
+
+    /// 没有任务在跑时关窗：Rust 不问，直接发 QUIT。terminate 不在效果派发途中调（那之后
+    /// applicationWillTerminate 要释放 app），而是在下一轮 run loop 调一次。
+    func testClosingAnIdleWindowQuitsOnTheNextTurnOnce() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        var quits = 0
+        runtime.terminate = { quits += 1 }
+        controller.pushGeometry()
+
+        XCTAssertFalse(controller.windowShouldClose(controller.window), "Rust decides")
+        XCTAssertEqual(quits, 0, "not inside the effect dispatch")
+        let deadline = Date(timeIntervalSinceNow: 2)
+        while quits == 0 && Date() < deadline {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        }
+        XCTAssertEqual(quits, 1)
+        _ = CFRunLoopRunInMode(.defaultMode, 0.2, false)
+        XCTAssertEqual(quits, 1, "only once")
+        XCTAssertTrue(controller.window.delegate === controller, "the window stays open")
+    }
+
+    /// REPLY_TERMINATE 的答复也在下一轮做（ok 时 AppKit 接着调 applicationWillTerminate），而且
+    /// 要在 modalPanel mode 里跑得到：返回 later 以后 AppKit 在这个 mode 里等答复。
+    func testTheTerminateReplyComesOnTheNextTurn() throws {
+        let (runtime, _) = try open()
+        defer { runtime.shutdown() }
+        var replies: [Bool] = []
+        runtime.replyToTerminate = { replies.append($0) }
+        for ok in [true, false] {
+            var effect = kelp_effect_s()
+            effect.tag = UInt32(KELP_EFFECT_REPLY_TERMINATE.rawValue)
+            effect.data.ok = ok
+            XCTAssertTrue(runtime.handle(appEffect: effect))
+        }
+        XCTAssertEqual(replies, [], "not inside the effect dispatch")
+        let modalPanel = CFRunLoopMode(RunLoop.Mode.modalPanel.rawValue as CFString)
+        let deadline = Date(timeIntervalSinceNow: 2)
+        while replies.count < 2 && Date() < deadline {
+            _ = CFRunLoopRunInMode(modalPanel, 0.05, false)
+        }
+        XCTAssertEqual(replies, [true, false])
+    }
+}

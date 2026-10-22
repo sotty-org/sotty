@@ -265,8 +265,8 @@ impl PageList {
         pin: Option<usize>,
     ) -> bool {
         let rows = self.rows as usize;
-        let wrapped_before =
-            self.continuations(self.first_stable() + self.history() as u64, cursor.row);
+        let old_top = self.first_stable() + self.history() as u64;
+        let wrapped_before = self.continuations(old_top, cursor.row);
         let hidden = self.hidden();
         let mut out = PageList {
             pages: VecDeque::new(),
@@ -282,6 +282,8 @@ impl PageList {
             pruned: self.pruned + hidden as u64,
             next_serial: self.next_serial,
             remap: Vec::new(),
+            kept_out: 0,
+            count_from_active_top: self.count_from_active_top,
         };
         out.append_blank_row();
         let mut w = Writer {
@@ -302,25 +304,39 @@ impl PageList {
         let mut next = 0;
         let mut stable = self.pruned;
         let mut skip = hidden;
+        // 原来活动区的第一行写到了输出的哪一行：欠着空行或者 pending wrap 时，它从下一行开始。
+        let mut screen_top = None;
         // 逐页取出源页，写完就释放；输出在写的过程中就按上限修剪（`prune_written`）。所以 resize 期间
         // 额外分配的是不超过上限加几页的输出，约 1 倍上限；加上还没释放的源页（原来的 scrollback，也约
         // 1 倍上限），总峰值约 2 倍上限加几页。
         for src in std::mem::take(&mut self.pages) {
-            for row in &src.rows {
-                if skip > 0 {
-                    skip -= 1;
-                } else {
-                    while next < order.len() && pts[order[next]].t.row < stable {
-                        next += 1;
-                    }
-                    let mut end = next;
-                    while end < order.len() && pts[order[end]].t.row == stable {
-                        end += 1;
-                    }
-                    w.row(&src, row, &mut pts, &order[next..end]);
-                    next = end;
+            // 原来活动区的第一行在这一页里时，页在它前面切开，写到它时记下位置。不在每一行上比较：
+            // 热循环里多一次比较，100k 行的 resize 慢 5–10%。
+            let len = src.rows.len();
+            let at = old_top
+                .checked_sub(stable)
+                .filter(|&k| k < len as u64)
+                .map_or(len, |k| k as usize);
+            for (half, rows) in [&src.rows[..at], &src.rows[at..]].into_iter().enumerate() {
+                if half == 1 && !rows.is_empty() && skip == 0 {
+                    screen_top = Some(w.stable() + u64::from(w.new_rows > 0 || w.pending_wrap));
                 }
-                stable += 1;
+                for row in rows {
+                    if skip > 0 {
+                        skip -= 1;
+                    } else {
+                        while next < order.len() && pts[order[next]].t.row < stable {
+                            next += 1;
+                        }
+                        let mut end = next;
+                        while end < order.len() && pts[order[end]].t.row == stable {
+                            end += 1;
+                        }
+                        w.row(&src, row, &mut pts, &order[next..end]);
+                        next = end;
+                    }
+                    stable += 1;
+                }
             }
         }
         let mut out = w.out;
@@ -332,16 +348,32 @@ impl PageList {
         });
         // 光标在活动区里时，按光标下方原来的行数补行，减去光标前面多出来的续行（这些续行已经把内容
         // 往下推了），免得把 scrollback 拉下来（`clear` 之后缩列是典型场景）。
+        //
+        // 续行只数原来那一屏的：末尾的空行还没补，活动区这时往上盖住了 scrollback 末尾的行，它们的续行
+        // 不是光标前面多出来的。libghostty 从活动区顶行数起，于是少补了行、把历史拉进了屏幕（差异清单
+        // reflow-keeps-history-out）。
         if pts[0].moved {
             let total = out.total_rows + blank;
             let top = out.pruned + (total - rows) as u64;
             let row = pts[0].t.row;
             if row >= top {
                 let current = rows - 1 - (row - top) as usize;
-                let wrapped_now = out.continuations(top, row);
-                blank += remaining
-                    .saturating_sub(wrapped_now.saturating_sub(wrapped_before))
-                    .saturating_sub(current);
+                let need = |wrapped_now: usize| {
+                    remaining
+                        .saturating_sub(wrapped_now.saturating_sub(wrapped_before))
+                        .saturating_sub(current)
+                };
+                let from = screen_top.map_or(top, |t| t.max(top));
+                let (n, ghostty) = (
+                    need(out.continuations(from, row)),
+                    need(out.continuations(top, row)),
+                );
+                out.kept_out = n.saturating_sub(ghostty);
+                blank += if self.count_from_active_top {
+                    ghostty
+                } else {
+                    n
+                };
             }
         }
         for _ in 0..blank {

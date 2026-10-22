@@ -1,0 +1,6 @@
+// Kelp.app：只有 @main 入口，其余代码都在 KelpShell.framework 里（§4.2：测试不启动 app）。
+
+PRODUCT_NAME = Kelp
+PRODUCT_BUNDLE_IDENTIFIER = com.hjdmlabs.kelp$(KELP_BUNDLE_ID_SUFFIX)
+INFOPLIST_FILE = App/Info.plist
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/../Frameworks

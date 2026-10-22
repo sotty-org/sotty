@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use crate::dialog::Sheets;
 use crate::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
-use crate::host::{AppEffect, CursorShape, EffectQueue, Host, WindowEffect};
+use crate::host::{AppEffect, CursorShape, EffectQueue, Host, Unlocked, WindowEffect};
 use crate::input::{HeldKeys, KeyInput, closes_exited_pane};
 use crate::main_queue::{MainQueue, MainSender, Waker};
 use crate::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
@@ -424,7 +424,7 @@ pub struct Session {
     /// 发给前端的效果，前端在每次调用返回后派发（[`Session::effects`]）。
     effects: EffectQueue,
     /// 同步调用（剪贴板读写）。winit 前端是 kelp-app 的 `WinitHost`，测试换成假的。
-    host: Box<dyn Host>,
+    host: Unlocked,
     /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
     config: Config,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
@@ -598,7 +598,7 @@ impl Session {
             main_queue,
             main_batch: Vec::new(),
             effects: EffectQueue::default(),
-            host,
+            host: Unlocked(host),
             core_factory,
             font_size: loaded.config.font.size,
             sidebar: SidebarState::new(loaded.config.window.sidebar_width, false),
@@ -4286,7 +4286,11 @@ impl Session {
             }
             #[cfg(target_os = "macos")]
             MainMsg::DialogResult { id, answer } => {
-                let Some(w) = &mut self.window else { return };
+                // 窗口已经放掉了（detach 时挂着的确认已经按取消回答过）：迟到的回报丢掉。
+                let Some(w) = &mut self.window else {
+                    warn!("dialog {id} answered after its window went away; dropped");
+                    return;
+                };
                 let (answered, effects) = w.sheets.resolve(id, answer);
                 self.effects.push_sheets(w.id, effects);
                 if let Some((pending, answer)) = answered {
@@ -4294,12 +4298,13 @@ impl Session {
                 }
             }
             #[cfg(target_os = "macos")]
-            MainMsg::SheetEnded(id) => {
-                if let Some(w) = &mut self.window {
+            MainMsg::SheetEnded(id) => match &mut self.window {
+                Some(w) => {
                     let effects = w.sheets.ended(id);
                     self.effects.push_sheets(w.id, effects);
                 }
-            }
+                None => warn!("sheet {id} ended after its window went away; dropped"),
+            },
             #[cfg(not(target_os = "macos"))]
             MainMsg::DialogResult { .. } | MainMsg::SheetEnded(_) => {}
             MainMsg::InlineEditEnded { id, text } => self.inline_edit_ended(id, text),
@@ -4539,10 +4544,22 @@ impl Session {
     /// 视图）和窗口上的状态，返回后前端可以释放视图。之后对这个窗口的调用都忽略。tab 和 pane
     /// 不动：第 1 阶段只有一个窗口，接着就是退出。
     pub fn detach_window(&mut self, win: WindowId) {
-        if self.is_window(win) {
-            self.window = None;
-            // 开着的右键菜单是这个窗口的，之后选中的项不再执行。
-            self.context_target = None;
+        if !self.is_window(win) {
+            return;
+        }
+        // 挂着的确认没有窗口可显示了，按取消回答（和被换下、被撤掉的确认一样）。系统发起的
+        // 退出因此答复不退：不答复的话 AppKit 一直等 applicationShouldTerminate 的 LATER。
+        #[cfg(target_os = "macos")]
+        let pending = self
+            .window
+            .as_mut()
+            .and_then(|w| w.sheets.withdraw(|_| true).0);
+        self.window = None;
+        // 开着的右键菜单是这个窗口的，之后选中的项不再执行。
+        self.context_target = None;
+        #[cfg(target_os = "macos")]
+        if let Some(pending) = pending {
+            self.answered(pending, Answer::Cancel);
         }
     }
 
@@ -7736,6 +7753,45 @@ mod tests {
         });
         assert_eq!(right.pasted(), ["ls\nrm x\n"]);
         assert_eq!(left.pasted(), Vec::<String>::new());
+    }
+
+    /// 系统发起的退出在等确认时窗口被释放：当场答复不退，不让 AppKit 一直等着；之后迟到的
+    /// 回答什么也不做。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn detaching_answers_a_waiting_system_quit() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let busy = open_fake_tab(&mut h.app, "set -m; sleep 30; true", None);
+        wait_until("sleep holds the foreground", || {
+            h.app
+                .panes
+                .get(busy.pane)
+                .and_then(Pane::running_process)
+                .as_deref()
+                == Some("sleep")
+        });
+        drain(&mut h.app, |_| {});
+        h.app.main_message(MainMsg::TerminateRequested);
+        let asked = confirms(&mut h.app);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+
+        let replies = |app: &mut Session| {
+            let mut out = Vec::new();
+            drain(app, |effect| {
+                if let Effect::App(AppEffect::ReplyTerminate(ok)) = effect {
+                    out.push(ok);
+                }
+            });
+            out
+        };
+        h.app.detach_window(WIN);
+        assert_eq!(replies(&mut h.app), [false]);
+        h.app.main_message(MainMsg::DialogResult {
+            id: asked[0].0,
+            answer: Answer::Confirm,
+        });
+        assert_eq!(replies(&mut h.app), Vec::<bool>::new());
     }
 
     /// `kelp_window_free` 要同步放掉渲染器：之后前端就释放视图了。layer 的引用计数回到 attach

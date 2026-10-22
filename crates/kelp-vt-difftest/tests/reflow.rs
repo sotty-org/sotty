@@ -13,7 +13,7 @@
 use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
 use kelp_vt_difftest::ghostty::{Ghostty, Pin, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
-use kelp_vt_difftest::{Compare, Reference, diff, diff_view};
+use kelp_vt_difftest::{Compare, Reference, diff, diff_kept_out, diff_view};
 
 const PIECES: &[&str] = &[
     "a",
@@ -145,6 +145,15 @@ fn compare(k: &mut Kelp, g: &mut Ghostty, none: bool) -> Option<String> {
     None
 }
 
+/// kelp 按光标补行时多补了 `n` 行（差异清单 reflow-keeps-history-out）：主屏照
+/// [`diff_kept_out`] 比，在 alt screen 上时主屏看不见，照常比 alt screen。
+fn kept_out_matches(k: &mut Kelp, g: &mut Ghostty, n: usize, none: bool) -> Option<String> {
+    if k.dump().alt_screen || g.dump().alt_screen {
+        return compare(k, g, none);
+    }
+    diff_kept_out(k, g, n, none)
+}
+
 /// 随机滚动视口（有 scrollback 时），不滚动时是 None。
 fn scroll(rng: &mut Rng, rows: u16) -> Option<ViewportScroll> {
     let n = 1 + rng.below(2 * rows as usize + 3) as i32;
@@ -204,24 +213,33 @@ fn next_size(rng: &mut Rng, width: u16, widest: u16, fixed: bool) -> (u16, u16) 
 fn random(seed: u64, extra: Extra) {
     let mut rng = Rng(seed);
     let mut failures = Vec::new();
-    let mut kept = 0;
+    let (mut kept, mut ed3_hits, mut kept_out, mut would_keep) = (0, 0, 0, 0);
     // 最后 1000 例主屏没有 scrollback（上限 0）：排在后面，前 3000 例的随机序列不变。
     for i in 0..4000 {
         let none = i >= 3000;
         let (cols, rows) = (2 + rng.below(30) as u16, 1 + rng.below(10) as u16);
         let first = input(&mut rng);
-        let (mut k, mut g) = if none {
-            (
-                Kelp::new(cols, rows, 0),
-                Ghostty::new(cols, rows, Scrollback::Bytes(0)),
-            )
-        } else {
-            (
-                Kelp::new(cols, rows, 1 << 20),
-                Ghostty::new(cols, rows, Scrollback::Lines(10_000)),
-            )
+        let kelp = || {
+            let mut k = Kelp::new(cols, rows, if none { 0 } else { 1 << 20 });
+            // ED 3 之后紧跟着的 ED 2 照 libghostty 走提示符启发式（差异清单 ed2-after-ed3）。只放过这
+            // 一条规则，开关打开时 kelp 走的是改之前的代码，其余部分照常比。
+            k.terminal().set_ed2_after_ed3_pushes(true);
+            k
         };
-        k.feed(first.as_bytes());
+        let mut g = if none {
+            Ghostty::new(cols, rows, Scrollback::Bytes(0))
+        } else {
+            Ghostty::new(cols, rows, Scrollback::Lines(10_000))
+        };
+        // 按光标补行时 kelp 多补行（差异清单 reflow-keeps-history-out）：`k` 照 libghostty 数续行，整段
+        // 比到底；`own` 照 kelp 自己的数法，和 `k` 收一样的输入和操作，多补了行的那次 resize 按
+        // `diff_kept_out` 比，之后两边的屏幕错开了，不再用它。没多补行时两个实例完全一样。
+        let mut k = kelp();
+        k.terminal().set_reflow_counts_from_active_top(true);
+        let mut own = Some(kelp());
+        for t in std::iter::once(&mut k).chain(own.as_mut()) {
+            t.feed(first.as_bytes());
+        }
         g.feed(first.as_bytes());
         let sb = if none { " 无 scrollback" } else { "" };
         let mut log = format!("{cols}x{rows}{sb} {first:?}");
@@ -253,7 +271,9 @@ fn random(seed: u64, extra: Extra) {
             if extra != Extra::None
                 && let Some(s) = scroll(&mut rng, r)
             {
-                k.scroll_viewport(s);
+                for t in std::iter::once(&mut k).chain(own.as_mut()) {
+                    t.scroll_viewport(s);
+                }
                 g.scroll_viewport(s);
                 log.push_str(&format!(" 滚动 {s:?}"));
                 bad = compare(&mut k, &mut g, none);
@@ -278,8 +298,10 @@ fn random(seed: u64, extra: Extra) {
                     SelectionKind::Block,
                 ][rng.below(3)];
                 let at = |(row, col)| ViewPoint { row, col };
-                k.select(SelectOp::Start { point: at(a), kind });
-                k.select(SelectOp::Update { point: at(b) });
+                for t in std::iter::once(&mut k).chain(own.as_mut()) {
+                    t.select(SelectOp::Start { point: at(a), kind });
+                    t.select(SelectOp::Update { point: at(b) });
+                }
                 sel = Some((
                     g.track(top + a.0 as usize, a.1),
                     g.track(top + b.0 as usize, b.1),
@@ -299,7 +321,9 @@ fn random(seed: u64, extra: Extra) {
                 let cols_changed = c != width;
                 let resized = (c, r) != (width, g.dump().rows);
                 (width, widest) = (c, widest.max(c));
-                k.resize(c, r);
+                for t in std::iter::once(&mut k).chain(own.as_mut()) {
+                    t.resize(c, r);
+                }
                 g.resize(c, r);
                 log.push_str(&format!(" → {c}x{r}"));
                 // 提示符下面压着命令输出时 kelp 不清提示符，libghostty 清（差异清单
@@ -307,8 +331,27 @@ fn random(seed: u64, extra: Extra) {
                 // 两边都不清。
                 let keeps = resized && k.terminal().prompt_redraw_keeps_output();
                 if keeps {
-                    k.terminal().clear_prompt_ignoring_output();
                     kept += 1;
+                }
+                for t in std::iter::once(&mut k).chain(own.as_mut()) {
+                    if resized && t.terminal().prompt_redraw_keeps_output() {
+                        t.terminal().clear_prompt_ignoring_output();
+                    }
+                }
+                if k.terminal().reflow_kept_out() > 0 {
+                    would_keep += 1;
+                }
+                // `own` 多补了行：只差这几行，其余逐格比完就不再用它。
+                if let Some(t) = own.as_mut() {
+                    let n_out = t.terminal().reflow_kept_out();
+                    if n_out > 0 {
+                        kept_out += 1;
+                        bad = kept_out_matches(t, &mut g, n_out, none);
+                        own = None;
+                        if bad.is_some() {
+                            break;
+                        }
+                    }
                 }
                 // Block 选区改列数时 kelp 清掉（差异清单 block-selection-cleared-on-cols），这次 resize
                 // 时两端照样是跟踪点。libghostty 那边这时放掉跟踪点，之后的 resize 两边都没有它们。
@@ -329,11 +372,15 @@ fn random(seed: u64, extra: Extra) {
             }
             // 选区不跨过后面的输入：kelp 在滚动区里滚动时会挪或清选区，libghostty 的跟踪点没有这一套。
             if sel.take().is_some() {
-                k.select(SelectOp::Clear);
+                for t in std::iter::once(&mut k).chain(own.as_mut()) {
+                    t.select(SelectOp::Clear);
+                }
             }
             if bad.is_none() {
                 let more = input(&mut rng);
-                k.feed(more.as_bytes());
+                for t in std::iter::once(&mut k).chain(own.as_mut()) {
+                    t.feed(more.as_bytes());
+                }
                 g.feed(more.as_bytes());
                 awm = autowrap(awm, &more);
                 alt_used |= ALT_ON.iter().any(|on| more.contains(on));
@@ -343,6 +390,7 @@ fn random(seed: u64, extra: Extra) {
                 bad = compare(&mut k, &mut g, none);
             }
         }
+        ed3_hits += k.terminal().ed2_after_ed3_hits();
         if let Some(d) = bad {
             failures.push(format!("{log}\n  {d}"));
             if failures.len() >= 8 {
@@ -353,6 +401,15 @@ fn random(seed: u64, extra: Extra) {
     // 随机输入里 OSC 133 的标记常常只发一半。kelp 补清以后照常比，不跳过比较；次数是给规则变宽留的
     // 警戒线（现在每个测试 4000 例里 226–255 次）。
     assert!(kept < 300, "{kept} 次 resize 因为提示符下面压着输出没清");
+    // 随机输入要碰得到这条规则，开关才算测过（现在每个测试 4000 例里 70–87 次）。
+    println!("ED 3 之后紧跟着提示符下的 ED 2：{ed3_hits} 次");
+    assert!(ed3_hits > 0);
+    // 次数是给规则变宽留的警戒线（现在每个测试 4000 例里 194–319 例多补了行，照 kelp 的数法会多补行
+    // 的 resize 207–376 次）。
+    println!(
+        "按光标补行时 kelp 多补了行：{kept_out} 例，照 kelp 的数法会多补行的 resize {would_keep} 次"
+    );
+    assert!(kept_out > 0 && kept_out < 500, "{kept_out} 例多补了行");
     assert!(
         failures.is_empty(),
         "和 libghostty 不一致：\n{}",

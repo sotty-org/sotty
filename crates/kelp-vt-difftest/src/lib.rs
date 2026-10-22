@@ -324,6 +324,84 @@ pub fn diff_view(k: &mut kelp::Kelp, g: &mut ghostty::Ghostty, cmp: Compare) -> 
     out
 }
 
+/// kelp 按光标补行时比 libghostty 多补了 `n` 行（差异清单 reflow-keeps-history-out），主屏上除了多补的
+/// 行两边应当一样，返回对不上的第一处。多补的行留在活动区底部时是 `d` 行空行（变宽时补行按旧的行数算，
+/// 接着减少行数会先删掉底部的空行，所以 `d` 可以小于 `n`）：libghostty 活动区最上面 `d` 行在 kelp 里接在
+/// scrollback 末尾，kelp 活动区是 libghostty 的往上挪 `d` 行，光标的行号小 `d`。`none`：没有
+/// scrollback，那 `d` 行直接删掉。
+///
+/// 两边从头数起的行一样，只是 kelp 末尾多 `d` 行空行。所以 libghostty 的视口不在底部时两边顶行相同；
+/// 在底部时 libghostty 的顶行是活动区第 0 行，这一行在 kelp 里可能是多出来的 scrollback：视口跟着内容
+/// 走时 kelp 停在这一行或者它下面，跟着底部走时停在底部，kelp 的顶行要在这一行和 kelp 的底部之间。
+#[cfg(feature = "ghostty")]
+pub fn diff_kept_out(
+    k: &mut kelp::Kelp,
+    g: &mut ghostty::Ghostty,
+    n: usize,
+    none: bool,
+) -> Option<String> {
+    let (kd, gd) = (k.dump(), g.dump());
+    let rows = gd.rows as usize;
+    let (kc, gc) = (kd.cursor, gd.cursor);
+    let d = gc.row as usize;
+    let Some(d) = d.checked_sub(kc.row as usize).filter(|&d| d <= n) else {
+        return Some(format!("多补 {n} 行，光标：kelp {kc:?}，libghostty {gc:?}"));
+    };
+    if (kc.col, kc.pending_wrap) != (gc.col, gc.pending_wrap) {
+        return Some(format!("多补 {n} 行，光标：kelp {kc:?}，libghostty {gc:?}"));
+    }
+    // kelp 的 dump 是视口，活动区单独取。
+    let (kh, ka) = (k.history_lines(), k.active_lines());
+    let gh = if none { Vec::new() } else { g.history_lines() };
+    let mut want = gh.clone();
+    if !none {
+        want.extend_from_slice(&gd.lines[..d]);
+    }
+    if kh.len() != want.len() {
+        return Some(format!(
+            "多补 {n} 行（屏上 {d} 行）：kelp scrollback {} 行，应当是 {} 行",
+            kh.len(),
+            want.len()
+        ));
+    }
+    if let Some(e) = diff_lines_of(k, &kh, g, &want, Compare::default()).first() {
+        return Some(format!("多补 {n} 行（屏上 {d} 行），scrollback：{e}"));
+    }
+    if let Some(e) =
+        diff_lines_of(k, &ka[..rows - d], g, &gd.lines[d..], Compare::default()).first()
+    {
+        return Some(format!("多补 {n} 行（屏上 {d} 行），活动区：{e}"));
+    }
+    if let Some(y) = (rows - d..rows).find(|&y| !ka[y].text().is_empty()) {
+        return Some(format!("多补 {n} 行（屏上 {d} 行），第 {y} 行应当是空行"));
+    }
+    for y in 0..(rows - d) as u16 {
+        let gy = y + d as u16;
+        if (k.prompt_row(y), k.wrap_continuation(y)) != (g.prompt_row(gy), g.wrap_continuation(gy))
+        {
+            return Some(format!(
+                "多补 {n} 行（屏上 {d} 行），第 {y} 行的提示符或续行标记不同"
+            ));
+        }
+    }
+    // 没有 scrollback 时 libghostty 的滚动条 offset 和 history 行数不总是对得上（看不见的行），kelp
+    // 这边 scrollback 是空的，视口只能在底部。
+    let (kt, gt) = (k.viewport_top(), g.viewport_top());
+    let want = if none {
+        0..=0
+    } else if gt >= gh.len() {
+        gh.len()..=kh.len()
+    } else {
+        gt..=gt
+    };
+    if !want.contains(&kt) {
+        return Some(format!(
+            "多补 {n} 行（屏上 {d} 行）：视口顶行 kelp {kt}，应当在 {want:?} 里（libghostty {gt}）"
+        ));
+    }
+    None
+}
+
 /// 比较两份已经取好的 `dump`（`a`、`b` 各自的），样式只比两边都支持的属性。已经有 dump 时用它，省得
 /// [`diff`] 再取一遍。
 pub fn diff_dumps_of(

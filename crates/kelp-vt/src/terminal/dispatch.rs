@@ -538,6 +538,7 @@ impl State {
         self.viewport = super::Viewport::Active;
         self.prompt_redraw = super::PromptRedraw::All;
         self.preceding = None;
+        self.scrollback_erased = false;
         self.modify_other_keys = 0;
         self.keypad_app = false;
         self.mouse_format = super::mouse::Format::X10;

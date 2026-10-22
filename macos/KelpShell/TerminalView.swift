@@ -1,0 +1,132 @@
+// 终端的 NSView：把键盘、鼠标、滚动和尺寸变化交给 TerminalInput（实际是 kelp-ffi 的窗口）。
+// 第 1 阶段是默认的 layer-backed NSView：不重写 makeBackingLayer，也不自己设 layer，wgpu 在它的
+// layer 上插一个 CAMetalLayer 子 layer（docs/design/macos-shell.md §3.5）。
+
+import AppKit
+
+/// view 收到的输入。坐标都是点，原点在 view 左上角，y 向下（kelp.h 的约定）。
+@MainActor
+protocol TerminalInput: AnyObject {
+    func key(_ key: KeyFields)
+    func mouseButton(press: Bool, button: UInt8, mods: UInt32, at point: CGPoint, clickCount: UInt8)
+    func mouseMove(at point: CGPoint, mods: UInt32)
+    func mouseExit()
+    func scroll(
+        at point: CGPoint, dx: Double, dy: Double, precise: Bool, phase: UInt8,
+        momentumPhase: UInt8, mods: UInt32)
+    /// view 的尺寸（点）或 scale 变了。
+    func resize(size: CGSize, scale: CGFloat)
+}
+
+final class TerminalView: NSView {
+    weak var input: TerminalInput?
+    private var tracking: NSTrackingArea?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("TerminalView is not loaded from a nib")
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+    // 标题栏那一条画的是 tab 栏：按住拖动由 Rust 判断是拖 tab 还是拖窗口（TITLEBAR_PRESS），
+    // 系统不要直接移动窗口。
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// 现在的 backingScaleFactor。还没放进窗口时用主屏的。
+    var scale: CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+    }
+
+    // MARK: 尺寸
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        input?.resize(size: newSize, scale: scale)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        input?.resize(size: bounds.size, scale: scale)
+    }
+
+    // MARK: 键盘
+
+    override func keyDown(with event: NSEvent) { sendKey(event) }
+    override func keyUp(with event: NSEvent) { sendKey(event) }
+    override func flagsChanged(with event: NSEvent) { sendKey(event) }
+
+    private func sendKey(_ event: NSEvent) {
+        if let fields = KeyTranslation.fields(for: event) {
+            input?.key(fields)
+        }
+    }
+
+    // MARK: 鼠标
+
+    override func mouseDown(with event: NSEvent) { button(event, press: true) }
+    override func mouseUp(with event: NSEvent) { button(event, press: false) }
+    override func rightMouseDown(with event: NSEvent) { button(event, press: true) }
+    override func rightMouseUp(with event: NSEvent) { button(event, press: false) }
+    override func otherMouseDown(with event: NSEvent) { button(event, press: true) }
+    override func otherMouseUp(with event: NSEvent) { button(event, press: false) }
+
+    override func mouseMoved(with event: NSEvent) { move(event) }
+    override func mouseDragged(with event: NSEvent) { move(event) }
+    override func rightMouseDragged(with event: NSEvent) { move(event) }
+    override func otherMouseDragged(with event: NSEvent) { move(event) }
+
+    override func mouseExited(with event: NSEvent) {
+        input?.mouseExit()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        input?.scroll(
+            at: point(of: event),
+            dx: event.scrollingDeltaX,
+            dy: event.scrollingDeltaY,
+            precise: event.hasPreciseScrollingDeltas,
+            phase: UInt8(truncatingIfNeeded: event.phase.rawValue),
+            momentumPhase: UInt8(truncatingIfNeeded: event.momentumPhase.rawValue),
+            mods: KeyTranslation.mods(event.modifierFlags))
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking {
+            removeTrackingArea(tracking)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    private func button(_ event: NSEvent, press: Bool) {
+        // buttonNumber：0 左、1 右、2 中、3 后退、4 前进。更大的 Rust 忽略。
+        let button = UInt8(clamping: max(event.buttonNumber, 0))
+        input?.mouseButton(
+            press: press,
+            button: button,
+            mods: KeyTranslation.mods(event.modifierFlags),
+            at: point(of: event),
+            clickCount: press ? UInt8(clamping: max(event.clickCount, 0)) : 0)
+    }
+
+    private func move(_ event: NSEvent) {
+        input?.mouseMove(at: point(of: event), mods: KeyTranslation.mods(event.modifierFlags))
+    }
+
+    /// 事件的位置，换成原点在左上角。view 不翻转（isFlipped 为 false），以免影响 wgpu 插的子 layer。
+    func point(of event: NSEvent) -> CGPoint {
+        let p = convert(event.locationInWindow, from: nil)
+        return CGPoint(x: p.x, y: bounds.height - p.y)
+    }
+}

@@ -44,6 +44,11 @@ pub(crate) struct PageList {
     next_serial: u64,
     /// `Page::copy_rows_from` 的样式 id 查数组，换页时重用。
     remap: Vec<u16>,
+    /// 上一次 resize 里，按光标补行时 kelp 的数法比 libghostty 的多补的行数（差异清单
+    /// reflow-keeps-history-out），差分测试用。
+    pub(crate) kept_out: usize,
+    /// 差分测试用：按光标补行时照 libghostty 从活动区顶行数续行。resize 之前由 `Terminal` 设好。
+    pub(crate) count_from_active_top: bool,
 }
 
 /// 页离开末尾、成为历史时调用：空着的行太多就缩到实际行数，见 [`SPARSE`]。缩了返回 true。
@@ -90,6 +95,8 @@ impl PageList {
             pruned: 0,
             next_serial: 1,
             remap: Vec::new(),
+            kept_out: 0,
+            count_from_active_top: false,
         };
         let mut page = list.alloc_page();
         for _ in 0..rows {
@@ -410,6 +417,7 @@ impl PageList {
         pin: Option<usize>,
     ) -> (i32, bool) {
         let cursor_row = self.active_y(cursor).unwrap_or(0);
+        self.kept_out = 0;
         if cols == self.cols || !reflow {
             let keep = self.keep_row(cursor, others);
             if cols == self.cols
@@ -607,6 +615,8 @@ impl PageList {
             pruned: self.pruned + hidden as u64,
             next_serial: self.next_serial,
             remap: Vec::new(),
+            kept_out: 0,
+            count_from_active_top: self.count_from_active_top,
         };
         let mut page = next.alloc_page();
         let blank_rows = rows as usize - active_len.min(rows as usize);

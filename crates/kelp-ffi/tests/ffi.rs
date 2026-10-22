@@ -672,7 +672,7 @@ esac
         let mut titles = vec![json["title"].clone()];
         let mut shown = notice;
         let (quit, json) = loop {
-            unsafe { kelp_sheet_ended(win, shown) };
+            unsafe { kelp_sheet_ended(app, shown) };
             let (id, json) = wait_dialog(app);
             if json["kind"] != "notice" {
                 break (id, json);
@@ -711,8 +711,8 @@ esac
 
         // 取消关 tab：什么也不发生。之后 Swift 的完成回调晚到的那次（过期的 id）也没有副作用。
         unsafe {
-            kelp_dialog_result(win, close, ANSWER_CANCEL);
-            kelp_dialog_result(win, quit, ANSWER_CANCEL);
+            kelp_dialog_result(app, close, ANSWER_CANCEL);
+            kelp_dialog_result(app, quit, ANSWER_CANCEL);
             kelp_app_tick(app, null_mut());
         }
         let seen = take_seen();
@@ -724,10 +724,10 @@ esac
 
         // 关窗：问。在 SHOW_DIALOG 的效果回调里当场确认（挂不上时就这样回报），下一次 tick
         // 收到 QUIT。之后的 applicationShouldTerminate: 不再问。
-        let handle = win as usize;
+        let handle = app as usize;
         set_hook(move |seen| {
             if let Some((id, _)) = &seen.dialog {
-                unsafe { kelp_dialog_result(handle as *mut Window, *id, ANSWER_CONFIRM) };
+                unsafe { kelp_dialog_result(handle as *mut App, *id, ANSWER_CONFIRM) };
             }
         });
         unsafe { kelp_window_close_requested(win) };
@@ -743,6 +743,29 @@ esac
             kelp_window_free(win);
             kelp_app_free(app);
         }
+        drop(layer);
+
+        // Dock 的 Quit 在等确认时窗口被释放：kelp_window_free 里当场答复不退。之后 sheet 的
+        // 完成回调晚到（传 app，窗口已经没了）：Rust 丢掉，不 panic，也不退出。
+        env.set_mode("busy");
+        let (app, win, layer) = started(env, &env.args, 0x57);
+        assert_eq!(unsafe { kelp_app_should_terminate(app) }, TERMINATE_LATER);
+        let (quit, json) = wait_dialog(app);
+        assert_eq!(json, quit_dialog());
+        take_seen();
+        unsafe { kelp_window_free(win) };
+        let seen = take_seen();
+        let replies: Vec<_> = seen.iter().filter_map(|s| s.ok).collect();
+        assert_eq!(replies, [false], "{seen:?}");
+        unsafe {
+            kelp_dialog_result(app, quit, ANSWER_CONFIRM);
+            kelp_sheet_ended(app, quit + 1);
+            kelp_app_tick(app, null_mut());
+        }
+        let seen = take_seen();
+        assert!(seen.iter().all(|s| s.ok.is_none()), "{seen:?}");
+        assert!(seen.iter().all(|s| s.tag != EFFECT_QUIT), "{seen:?}");
+        unsafe { kelp_app_free(app) };
         drop(layer);
     }
 
@@ -793,6 +816,64 @@ esac
         let line = std::ffi::CString::new(line).unwrap();
         unsafe { kelp_window_ime_commit(win, line.as_ptr()) };
         tick_until(app, "the committed line to run", || marker.exists());
+
+        // 组字到一半切 tab：IME_CANCEL 之后输入法的预编辑和提交都丢掉，到恢复点再收。预编辑收下
+        // 时 Session 请求重画，这次调用就有 REQUEST_FRAME；丢掉时什么也不发。
+        let press = |keycode: u16, text: &std::ffi::CStr, mods: u32| {
+            for action in [ACTION_PRESS, ACTION_RELEASE] {
+                let key = KelpKey {
+                    action,
+                    mods,
+                    consumed_mods: 0,
+                    keycode,
+                    text: text.as_ptr(),
+                    unshifted_codepoint: 0,
+                    composing: false,
+                };
+                unsafe { kelp_window_key(win, &key) };
+            }
+        };
+        let preedit_drawn = || {
+            take_seen();
+            unsafe { kelp_window_ime_preedit(win, ni.as_ptr(), 2, 0) };
+            take_seen()
+                .iter()
+                .any(|s| s.tag == EFFECT_REQUEST_FRAME && s.win_ud == 0x57)
+        };
+        let cancel_by = |switch: &dyn Fn()| {
+            assert!(preedit_drawn(), "composing before the switch");
+            take_seen();
+            switch();
+            let seen = take_seen();
+            assert!(seen.iter().any(|s| s.tag == EFFECT_IME_CANCEL), "{seen:?}");
+            assert!(!preedit_drawn(), "a preedit after the cancel is dropped");
+        };
+
+        // ⌘T 开新 tab。之后的提交也丢掉：恢复后提交的一行跑完时，丢掉的那行没有跑。
+        cancel_by(&|| press(17, c"t", MOD_SUPER));
+        let dropped = env.root.join("dropped");
+        let line = std::ffi::CString::new(format!(": > '{}'\n", dropped.display())).unwrap();
+        unsafe { kelp_window_ime_commit(win, line.as_ptr()) };
+        unsafe { kelp_window_key_began(win) };
+        assert!(preedit_drawn(), "key_began reopens");
+        let kept = env.root.join("kept");
+        let line = std::ffi::CString::new(format!(": > '{}'\n", kept.display())).unwrap();
+        unsafe { kelp_window_ime_commit(win, line.as_ptr()) };
+        tick_until(app, "the line after key_began to run", || kept.exists());
+        assert!(!dropped.exists(), "the commit after the cancel was dropped");
+
+        // ⌘{ 切回去，鼠标按下恢复；⌘} 再切，窗口拿到焦点恢复。
+        cancel_by(&|| press(33, c"{", MOD_SUPER | MOD_SHIFT));
+        unsafe {
+            kelp_window_mouse_button(win, MOUSE_PRESS, 0, 0, 200.0, 300.0, 1);
+            kelp_window_mouse_button(win, MOUSE_RELEASE, 0, 0, 200.0, 300.0, 1);
+        }
+        assert!(preedit_drawn(), "a mouse press reopens");
+        cancel_by(&|| press(30, c"}", MOD_SUPER | MOD_SHIFT));
+        unsafe { kelp_window_set_focus(win, false) };
+        assert!(!preedit_drawn(), "losing focus does not reopen");
+        unsafe { kelp_window_set_focus(win, true) };
+        assert!(preedit_drawn(), "gaining focus reopens");
 
         unsafe {
             kelp_window_free(win);

@@ -1,0 +1,112 @@
+// TerminalView 把 NSEvent 交给 TerminalInput。窗口只建不显示，activationPolicy 是 prohibited；事件在
+// 进程内合成，经 NSWindow.sendEvent 交给自己的窗口，不发给系统（AGENTS.md）。
+
+import AppKit
+import CKelp
+import XCTest
+
+@testable import KelpShell
+
+@MainActor
+final class Recorder: TerminalInput {
+    var keys: [KeyFields] = []
+    var buttons: [(press: Bool, button: UInt8, point: CGPoint, clicks: UInt8)] = []
+    var moves: [CGPoint] = []
+    var resizes: [(size: CGSize, scale: CGFloat)] = []
+
+    func key(_ key: KeyFields) { keys.append(key) }
+    func mouseButton(press: Bool, button: UInt8, mods: UInt32, at point: CGPoint, clickCount: UInt8) {
+        buttons.append((press, button, point, clickCount))
+    }
+    func mouseMove(at point: CGPoint, mods: UInt32) { moves.append(point) }
+    func mouseExit() {}
+    func scroll(
+        at point: CGPoint, dx: Double, dy: Double, precise: Bool, phase: UInt8,
+        momentumPhase: UInt8, mods: UInt32
+    ) {}
+    func resize(size: CGSize, scale: CGFloat) { resizes.append((size, scale)) }
+}
+
+@MainActor
+final class TerminalViewTests: XCTestCase {
+    var window: NSWindow!
+    var view: TerminalView!
+    var recorder: Recorder!
+
+    override func setUp() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered,
+            defer: false)
+        window.isReleasedWhenClosed = false
+        view = TerminalView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        window.contentView = view
+        XCTAssertTrue(window.makeFirstResponder(view))
+        recorder = Recorder()
+        view.input = recorder
+        XCTAssertFalse(window.isVisible)
+    }
+
+    override func tearDown() async throws {
+        view.input = nil
+        window.close()
+        XCTAssertFalse(window.isVisible, "the tests never show a window")
+    }
+
+    func key(_ type: NSEvent.EventType, _ code: UInt16, _ chars: String, flags: NSEvent.ModifierFlags = [])
+        -> NSEvent
+    {
+        NSEvent.keyEvent(
+            with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: chars,
+            charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!
+    }
+
+    func testKeysReachTheInput() {
+        window.sendEvent(key(.keyDown, 0, "a"))
+        window.sendEvent(key(.keyUp, 0, "a"))
+        window.sendEvent(key(.keyDown, 0x24, "\r"))
+        XCTAssertEqual(recorder.keys.map(\.keycode), [0, 0, 0x24])
+        XCTAssertEqual(
+            recorder.keys.map(\.action),
+            [KELP_ACTION_PRESS, KELP_ACTION_RELEASE, KELP_ACTION_PRESS].map { UInt8($0.rawValue) })
+        XCTAssertEqual(recorder.keys.map(\.text), ["a", "a", "\r"])
+    }
+
+    func testModifierKeysReachTheInput() {
+        let shift = NSEvent.ModifierFlags(
+            rawValue: NSEvent.ModifierFlags.shift.rawValue | KeyTranslation.leftShift)
+        window.sendEvent(key(.flagsChanged, 0x38, "", flags: shift))
+        window.sendEvent(key(.flagsChanged, 0x38, ""))
+        XCTAssertEqual(
+            recorder.keys.map(\.action),
+            [KELP_ACTION_PRESS, KELP_ACTION_RELEASE].map { UInt8($0.rawValue) })
+        XCTAssertEqual(recorder.keys.first?.mods, UInt32(KELP_MOD_SHIFT))
+    }
+
+    func testResizingReportsPointsAndScale() {
+        window.setContentSize(NSSize(width: 640, height: 480))
+        let last = recorder.resizes.last
+        XCTAssertEqual(last?.size, CGSize(width: 640, height: 480))
+        XCTAssertEqual(last?.scale, window.backingScaleFactor)
+    }
+
+    func testMousePositionsAreTopLeftPoints() {
+        let down = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: NSPoint(x: 10, y: 20), modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+            clickCount: 2, pressure: 1)!
+        view.mouseDown(with: down)
+        let drag = NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: NSPoint(x: 30, y: 40), modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+            clickCount: 1, pressure: 1)!
+        view.mouseDragged(with: drag)
+        XCTAssertEqual(recorder.buttons.first?.press, true)
+        XCTAssertEqual(recorder.buttons.first?.button, 0)
+        XCTAssertEqual(recorder.buttons.first?.clicks, 2)
+        XCTAssertEqual(recorder.buttons.first?.point, CGPoint(x: 10, y: view.bounds.height - 20))
+        XCTAssertEqual(recorder.moves, [CGPoint(x: 30, y: view.bounds.height - 40)])
+    }
+}
