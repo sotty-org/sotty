@@ -2104,15 +2104,10 @@ mod tests {
         });
     }
 
-    /// 同上，往回滚进 scrollback：端点在起点前面。只在 kelp-vt 上跑：alacritty 后端的起点固定
-    /// `Side::Left`、端点固定 `Side::Right`（kelp-term `alacritty/mod.rs` 的 `select`），往回拖时
-    /// 两头的格子都不算进选区，是后端原有的问题，和滚动无关（记在 backlog）。
+    /// 同上，往回滚进 scrollback：端点在起点前面，两头的格子都算进选区。
     #[test]
     fn a_drag_selection_follows_the_wheel_into_scrollback() {
         on_each_backend(|name, make| {
-            if name == "alacritty" {
-                return;
-            }
             // 视口顶行原来是 line k，往回滚 3 行以后是 line k-3：选区从 line k-3 的第 5 列（数字）
             // 到 line k 的第 0 列。
             let text = drag_and_wheel(name, make, 0, 3);

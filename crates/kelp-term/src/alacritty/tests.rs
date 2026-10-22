@@ -292,6 +292,36 @@ fn selection_in_viewport_coordinates() {
     assert!(s.selection.is_none());
 }
 
+/// 往回拖（端点在起点前面）时两头的格子也都算进选区，包括拖过起点再回来，和矩形选区。
+#[test]
+fn a_backward_drag_includes_both_end_cells() {
+    let p = |row, col| ViewPoint { row, col };
+    let mut t = term(20, 3);
+    feed(&mut t, "hello world\r\nabcde fghij");
+    t.select(SelectOp::Start {
+        point: p(0, 4),
+        kind: SelectionKind::Char,
+    });
+    t.select(SelectOp::Update { point: p(0, 0) });
+    assert_eq!(t.selection_text().as_deref(), Some("hello"));
+
+    t.select(SelectOp::Start {
+        point: p(0, 6),
+        kind: SelectionKind::Char,
+    });
+    t.select(SelectOp::Update { point: p(0, 10) });
+    assert_eq!(t.selection_text().as_deref(), Some("world"));
+    t.select(SelectOp::Update { point: p(0, 0) });
+    assert_eq!(t.selection_text().as_deref(), Some("hello w"));
+
+    t.select(SelectOp::Start {
+        point: p(1, 3),
+        kind: SelectionKind::Block,
+    });
+    t.select(SelectOp::Update { point: p(0, 1) });
+    assert_eq!(t.selection_text().as_deref(), Some("ell\nbcd"));
+}
+
 fn key(logical: Key, mods: Modifiers, text: Option<&str>) -> KeyEvent {
     let unmodified = match logical {
         Key::Char(c) => Key::Char(c.to_ascii_lowercase()),
