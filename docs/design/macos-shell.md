@@ -320,6 +320,10 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - 【事实】Cocoa 的 common modes 默认包含 default、modal、event tracking 三种（《Threading Programming Guide》Run Loops 一章）。
     - 所以 wakeup 的 source 和 tick 的定时器要注册在 common modes 上，头文件里写了。
   - `kelp_window_close_requested`：转给 `Session::close_requested`。
+  - Swift 侧（`macos/KelpShell/Dialog.swift`、`Runtime.swift`）：
+    - 挂不上就当场回报（确认框按取消）：窗口不在屏幕上也没有最小化、已经挂着别的 sheet、JSON 不对。窗口释放以后收起的 sheet 不再回报。
+    - `QUIT`、`REPLY_TERMINATE` 和帧请求都用 `CFRunLoopPerformBlock` 投到 common modes 的下一轮：不在派发途中释放 app，返回 LATER 以后 modalPanel mode 里也能跑。
+    - 【实测】`DialogTests`、`TickDriverTests` 覆盖按钮和快捷键、结果映射、当场回报、modalPanel 下的下一轮；变异 4 处都被抓到。sheet 挂上以后的交互没法在不开窗口的测试里做，留给手动验收。
 - 之后：输入法、菜单命令、文本查询。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
@@ -918,6 +922,26 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 | ⌘,：写模板后用文本编辑器打开 | `app.rs:1070-1095` | 第 1–4 阶段照旧；第 5 阶段换成 Settings 窗口 | 3/5 |
 | Services 和无障碍 | 【事实】现在没有接上（`extend_view` 没有调用点） | Swift view | 3（新增） |
 | 非 macOS 平台降级（confirm 直接放行、没有右键菜单等） | `app.rs:3529`、`:1487` | winit 前端保持不变 | — |
+
+### 5.2 第 1 阶段的手动验收（Swift 外壳，交给用户）
+
+自动测试不开窗口，下面这些只能手动看。用 `scripts/macos-dev.sh release --run` 启动（debug 也行，慢一些）；登录 shell 是 zsh。
+
+- 启动：窗口在屏幕中间，tab 栏在透明标题栏这一条里，红绿灯不压住 tab。
+- 打字和输出：`ls`、`seq 1000`；`sleep 10` 时 ⌃C 能中断；方向键翻历史。（中文输入是第 2 阶段的事，这里不验。）
+- 滚动：触控板滚动和惯性；`seq 1000` 之后往回翻。
+- 选区复制：拖选一段，⌘C，在别的 app 里粘贴，内容一致。
+- 改尺寸：拖窗口边缘和角，内容不拉伸、不抖、不落后；绿灯进出全屏后 tab 栏位置对。有外接屏时在 Retina 和外接屏之间拖动，字不糊。
+- 标题栏：拖 tab 栏空白处能移动窗口；双击空白处按系统设置缩放（或最小化）。
+- shell integration：`print -r -- $KELP_SHELL_INTEGRATION $KELP_BIN_DIR` 两个都有值；`kelp --help` 能跑。
+- 外观：主题跟随系统时，切换系统的浅色和深色，Kelp 跟着变。
+- 退出和关窗（第二组）：
+  - 空闲时 ⌘Q：直接退出，不问。
+  - 跑 `while :; do date; sleep 1; done`，按 ⌘Q：窗口上挂出确认 sheet（不是屏幕中间的对话框）；sheet 开着时 `date` 的输出照常刷新（modalPanel mode 下 tick 在跑）；Esc 取消、回车不确认；点 Cancel 后照常运行，再 ⌘Q 点 Quit 后退出。
+  - 同样有任务在跑时点红色关闭按钮：先问；Cancel 后窗口还在。
+  - 有任务在跑时切到别的 app，从 Dock 右键 Quit：Kelp 来到前台再问；Quit 退出，Cancel 照常运行。
+  - 最后一个 tab 里 `exit`：app 退出。
+- 提示：配置文件里写一个不认识的键并保存，窗口上挂出提示 sheet，只有 OK。
 
 ## 6. 风险和要先做的小验证
 

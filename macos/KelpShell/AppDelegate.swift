@@ -32,9 +32,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         runtime.start()
     }
 
-    /// 第 1 阶段不问"有进程在跑"，直接退出。确认等 kelp-ffi 的第二组（should_terminate）。
+    /// ⌘Q、Dock 的 Quit、注销都走这里。有任务在跑时 Rust 返回 later，弹确认框后再答复。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        .terminateNow
+        runtime?.shouldTerminate() ?? .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {

@@ -63,6 +63,13 @@ final class TickDriverTests: XCTestCase {
         XCTAssertEqual(ticks, 1)
     }
 
+    /// QUIT、REPLY_TERMINATE 和帧请求都推到下一轮：答复 later 时 AppKit 在 modalPanel mode 里等。
+    func testNextTurnRunsInAModalPanel() {
+        Runtime.nextTurn { [unowned self] in ticks += 1 }
+        runUntilTicked(Self.modalPanel)
+        XCTAssertEqual(ticks, 1)
+    }
+
     func testNoTickAfterInvalidate() {
         driver.schedule(after: 0)
         driver.signal()

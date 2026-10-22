@@ -104,7 +104,13 @@ final class Runtime {
         switch kelp_effect_tag_e(rawValue: effect.tag) {
         case KELP_EFFECT_QUIT:
             // 不在派发途中退出：applicationWillTerminate 里的 kelp_app_free 不能在派发循环里调。
-            DispatchQueue.main.async { NSApp.terminate(nil) }
+            // 这时 kelp_app_should_terminate 返回 NOW，不会再问。
+            Self.nextTurn { NSApp.terminate(nil) }
+        case KELP_EFFECT_REPLY_TERMINATE:
+            // 答复 applicationShouldTerminate 返回的 later。ok 时 AppKit 接着调
+            // applicationWillTerminate，同样不能在派发途中。
+            let ok = effect.data.ok
+            Self.nextTurn { NSApp.reply(toApplicationShouldTerminate: ok) }
         case KELP_EFFECT_ACTIVATE:
             NSApp.activate()
         case KELP_EFFECT_DOCK_BADGE:
@@ -116,10 +122,31 @@ final class Runtime {
         case KELP_EFFECT_OPEN_TEXT_EDITOR:
             openInTextEditor(effect.data.string)
         default:
-            // REPLY_TERMINATE、OPEN_SETTINGS_WINDOW 在后面的阶段接。
+            // OPEN_SETTINGS_WINDOW 在后面的阶段接。
             return false
         }
         return true
+    }
+
+    /// 在主 run loop 的下一轮做，任何 common mode 下都会跑：applicationShouldTerminate 返回 later
+    /// 以后 AppKit 在 modalPanel mode 里等答复（§3.2）。
+    nonisolated static func nextTurn(_ body: @escaping @MainActor () -> Void) {
+        let runLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
+            MainActor.assumeIsolated(body)
+        }
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    /// applicationShouldTerminate 的答复（kelp_app_should_terminate）。LATER 之后 Rust 用
+    /// REPLY_TERMINATE 答复。
+    func shouldTerminate() -> NSApplication.TerminateReply {
+        guard let app else { return .terminateNow }
+        switch kelp_terminate_e(rawValue: UInt32(kelp_app_should_terminate(app))) {
+        case KELP_TERMINATE_CANCEL: return .terminateCancel
+        case KELP_TERMINATE_LATER: return .terminateLater
+        default: return .terminateNow
+        }
     }
 
     /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。

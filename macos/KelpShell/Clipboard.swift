@@ -111,6 +111,12 @@ enum Clipboard {
         return String(decoding: UnsafeBufferPointer(start: ptr, count: s.len), as: UTF8.self)
     }
 
+    /// 拷出字节（借来的 kelp_string_s，不释放）。
+    static func data(_ s: kelp_string_s) -> Data {
+        guard let ptr = s.ptr, s.len > 0 else { return Data() }
+        return Data(bytes: ptr, count: s.len)
+    }
+
     static func free(_ s: kelp_string_s) {
         Foundation.free(UnsafeMutableRawPointer(mutating: s.ptr))
     }

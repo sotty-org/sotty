@@ -50,5 +50,7 @@ final class RuntimeTests: XCTestCase {
         controller.window.sendEvent(a)
         runtime.tick()
         XCTAssertEqual(runtime.windows.count, 1)
+        // 没开 tab，没有任务在跑：当场放行，不问。
+        XCTAssertEqual(runtime.shouldTerminate(), .terminateNow)
     }
 }

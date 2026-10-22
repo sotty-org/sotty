@@ -12,6 +12,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     private var framePending = false
     /// 最近一次 SET_IME_RECT，第 2 阶段 firstRectForCharacterRange 用它回答。
     private(set) var imeRect: NSRect?
+    private var dialogs: DialogPresenter!
 
     /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
     init(contentSize: NSSize) {
@@ -34,6 +35,15 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         window.makeFirstResponder(view)
         window.delegate = self
         view.input = self
+        dialogs = DialogPresenter(window: window) { [weak self] id, outcome in
+            // 窗口释放以后收起的 sheet 不再回报。
+            guard let handle = self?.handle else { return }
+            switch outcome {
+            case .confirmed: kelp_dialog_result(handle, id, UInt8(KELP_ANSWER_CONFIRM))
+            case .cancelled: kelp_dialog_result(handle, id, UInt8(KELP_ANSWER_CANCEL))
+            case .ended: kelp_sheet_ended(handle, id)
+            }
+        }
     }
 
     func attach(_ handle: kelp_window_t) {
@@ -46,6 +56,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             self.handle = nil
             kelp_window_free(handle)
         }
+        dialogs.dismissAll()
         view.input = nil
         window.delegate = nil
         window.close()
@@ -132,10 +143,10 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     func windowDidEnterFullScreen(_ notification: Notification) { pushGeometry() }
     func windowDidExitFullScreen(_ notification: Notification) { pushGeometry() }
 
-    /// 第 1 阶段只有一个窗口，关窗就是退出。有进程在跑时先问，等 kelp-ffi 的第二组
-    /// （close_requested、SHOW_DIALOG）。
+    /// 关不关由 Rust 决定：有任务在跑时先问，确认后发 QUIT（第 1 阶段只有一个窗口，关窗就是退出）。
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        NSApp.terminate(nil)
+        guard let handle else { return true }
+        kelp_window_close_requested(handle)
         return false
     }
 
@@ -169,8 +180,13 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             imeRect = NSRect(x: r.x, y: r.y, width: r.w, height: r.h)
         case KELP_EFFECT_TITLEBAR_PRESS:
             titlebarPress()
+        case KELP_EFFECT_SHOW_DIALOG:
+            let dialog = data.dialog
+            dialogs.show(id: dialog.id, json: Clipboard.data(dialog.json))
+        case KELP_EFFECT_DISMISS_DIALOG:
+            dialogs.dismiss(id: data.id)
         default:
-            // SET_BACKDROP（第 4a 阶段）、IME_CANCEL（第 2 阶段）、预留的效果。
+            // SET_BACKDROP（第 4a 阶段）、IME_CANCEL（第 2 阶段）。
             return false
         }
         return true
@@ -180,13 +196,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     private func requestFrame() {
         guard !framePending else { return }
         framePending = true
-        RunLoop.main.perform(inModes: [.common]) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.framePending = false
-                if let handle = self.handle {
-                    _ = kelp_window_frame(handle, 0)
-                }
+        Runtime.nextTurn { [weak self] in
+            guard let self else { return }
+            self.framePending = false
+            if let handle = self.handle {
+                _ = kelp_window_frame(handle, 0)
             }
         }
     }
