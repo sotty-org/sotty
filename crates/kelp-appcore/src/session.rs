@@ -4338,6 +4338,16 @@ impl Session {
         );
     }
 
+    /// 取走一个窗口"要画一帧"的标志，和 [`Session::take_frames_wanted`] 是同一个。Swift 外壳的
+    /// display link 画完一帧时用（`kelp_window_frame` 的返回值，macos-shell.md §3.5）：画这一帧
+    /// 时又要了下一帧（侧栏逐帧滑动、失败帧马上重试），就在下一个 vsync 接着画，不再发
+    /// `REQUEST_FRAME`。自己有节拍的（spinner、闪烁、退避后的重试）走 [`Session::tick`] 的定时。
+    pub fn take_frame_wanted(&self, win: WindowId) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|w| w.id == win && w.frame_wanted.take())
+    }
+
     /// 窗口视图的 Services 和无障碍读的文字。前端把它交给自己的视图（view-ext）。
     pub fn view_text(&self) -> Rc<ViewText> {
         self.view_text.clone()
@@ -9542,6 +9552,16 @@ mod tests {
             frame_wanted(&h.app),
             "asks for the next frame while sliding"
         );
+        // display link 那条路：画完一帧时取走的是同一个标志，取走以后不再列进 take_frames_wanted。
+        let id = h.app.window.as_ref().unwrap().id;
+        h.app.render();
+        assert!(
+            !h.app.take_frame_wanted(WindowId(id.0 + 1)),
+            "another window"
+        );
+        assert!(h.app.take_frame_wanted(id), "the next vsync draws again");
+        assert!(!frame_wanted(&h.app), "taken, no REQUEST_FRAME");
+        assert!(!h.app.take_frame_wanted(id));
 
         // 中途再按：从当前位置往回走，不跳到收起的那一端再出发。
         let now = Instant::now();

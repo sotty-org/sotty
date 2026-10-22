@@ -358,6 +358,7 @@ esac
         an_nsview_is_a_surface(&env);
         a_new_tab_gets_the_paths_from_the_host(&env);
         quitting_asks_only_while_something_runs(&env);
+        the_display_link_draws_on_while_the_sidebar_slides(&env);
 
         assert_not_fell_through();
         // 配置和状态都在 argv_json 给的目录里，假 HOME 下面没有建出 XDG 的目录。
@@ -623,6 +624,63 @@ esac
             "confirm": "Quit",
             "cancel": "Cancel",
         })
+    }
+
+    /// display link 那条路（§3.5）：侧栏滑动时 kelp_window_frame 返回 true，下一个 vsync 接着画，
+    /// 不另发 REQUEST_FRAME；滑完返回 false，display link 停下。
+    fn the_display_link_draws_on_while_the_sidebar_slides(env: &Env) {
+        env.set_mode("idle");
+        let config = env.root.join("config-left-tabs");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("config.toml"),
+            "[window]\ntab_position = \"left\"\n",
+        )
+        .unwrap();
+        let (app, win, layer) = started(env, &args(&env.root, &config), 0x57);
+        // 先画到不再要帧：字形还在 worker 里时也会返回 true，和动画要的分不开。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while unsafe { kelp_window_frame(win, 0.0) } {
+            assert!(Instant::now() < deadline, "frames never settled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!unsafe { kelp_window_frame(win, 0.0) }, "idle");
+        take_seen();
+
+        // ⌃⌘S 收起侧栏：要一帧（REQUEST_FRAME），画了这一帧以后动画自己要下一帧。
+        let s = c"s";
+        let toggle = KelpKey {
+            action: ACTION_PRESS,
+            mods: MOD_CTRL | MOD_SUPER,
+            consumed_mods: 0,
+            keycode: 1,
+            text: s.as_ptr(),
+            unshifted_codepoint: 's'.into(),
+            composing: false,
+        };
+        assert!(unsafe { kelp_window_key(win, &toggle) });
+        let frames = |seen: &[Seen]| {
+            seen.iter()
+                .filter(|s| s.tag == EFFECT_REQUEST_FRAME && s.win_ud == 0x57)
+                .count()
+        };
+        assert_eq!(frames(&take_seen()), 1);
+        let t0 = Instant::now();
+        let mut vsyncs = 0;
+        while unsafe { kelp_window_frame(win, 0.0) } {
+            vsyncs += 1;
+            let seen = take_seen();
+            assert_eq!(frames(&seen), 0, "returned true and asked again: {seen:?}");
+            assert!(t0.elapsed() < Duration::from_secs(5), "never stopped");
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        // 滑一次 200 ms，按 8 ms 一帧至少十几帧；只要求不止一帧，免得机器慢时不稳。
+        assert!(vsyncs > 1, "{vsyncs}");
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
     }
 
     /// 关窗、⌘Q、Dock 的 Quit（`docs/design/macos-shell.md` §3.3）：没有任务在跑时当场退；有

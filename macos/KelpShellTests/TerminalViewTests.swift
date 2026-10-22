@@ -3,6 +3,7 @@
 
 import AppKit
 import CKelp
+import QuartzCore
 import XCTest
 
 @testable import KelpShell
@@ -13,6 +14,7 @@ final class Recorder: TerminalInput {
     var buttons: [(press: Bool, button: UInt8, point: CGPoint, clicks: UInt8)] = []
     var moves: [CGPoint] = []
     var resizes: [(size: CGSize, scale: CGFloat)] = []
+    var onResize: () -> Void = {}
 
     func key(_ key: KeyFields) { keys.append(key) }
     func mouseButton(press: Bool, button: UInt8, mods: UInt32, at point: CGPoint, clickCount: UInt8) {
@@ -24,7 +26,10 @@ final class Recorder: TerminalInput {
         at point: CGPoint, dx: Double, dy: Double, precise: Bool, phase: UInt8,
         momentumPhase: UInt8, mods: UInt32
     ) {}
-    func resize(size: CGSize, scale: CGFloat) { resizes.append((size, scale)) }
+    func resize(size: CGSize, scale: CGFloat) {
+        resizes.append((size, scale))
+        onResize()
+    }
 }
 
 @MainActor
@@ -90,6 +95,21 @@ final class TerminalViewTests: XCTestCase {
         let last = recorder.resizes.last
         XCTAssertEqual(last?.size, CGSize(width: 640, height: 480))
         XCTAssertEqual(last?.scale, window.backingScaleFactor)
+    }
+
+    /// wgpu 直接画进 backing layer（KELP_SURFACE_CA_METAL_LAYER）。它的 scale 跟着窗口，在推给 Rust
+    /// 之前设好。
+    func testTheBackingLayerIsAMetalLayerAtTheWindowScale() {
+        XCTAssertTrue(view.layer is CAMetalLayer)
+        XCTAssertTrue(view.metalLayer === view.layer)
+        XCTAssertEqual(view.metalLayer.contentsScale, window.backingScaleFactor)
+        view.metalLayer.contentsScale = 0.5
+        var seen: CGFloat?
+        let layer = view.metalLayer
+        recorder.onResize = { seen = layer.contentsScale }
+        view.viewDidChangeBackingProperties()
+        XCTAssertEqual(view.metalLayer.contentsScale, window.backingScaleFactor)
+        XCTAssertEqual(seen, window.backingScaleFactor, "set before Rust is told")
     }
 
     func testMousePositionsAreTopLeftPoints() {

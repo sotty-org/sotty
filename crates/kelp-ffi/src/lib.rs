@@ -401,11 +401,15 @@ pub unsafe extern "C" fn kelp_window_userdata(win: *mut Window) -> *mut c_void {
 pub unsafe extern "C" fn kelp_window_frame(win: *mut Window, _target_ts: f64) -> bool {
     entry("kelp_window_frame", false, || {
         // SAFETY: 调用方保证。
-        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_frame") } {
-            a.call_window(id, (), |s, _| s.frame(id));
-        }
-        // 第 1 阶段：要画会再发 REQUEST_FRAME（§3.5，返回值的语义到接 display link 时再定）。
-        false
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_frame") }) else {
+            return false;
+        };
+        // 标志要在闭包里、settle 之前取走：settle 的 flush 最后会把还留着的标志合成 REQUEST_FRAME
+        // （§3.5）。之后派发效果时嵌套的调用又要帧的话，照样会发，Swift 当成"确保在跑"。
+        a.call_window(id, false, |s, _| {
+            s.frame(id);
+            s.take_frame_wanted(id)
+        })
     })
 }
 

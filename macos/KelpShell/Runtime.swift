@@ -61,8 +61,8 @@ final class Runtime {
         let controller = TerminalWindowController(contentSize: contentSize)
         let view = controller.view
         var config = kelp_window_config_s(
-            surface_kind: UInt32(KELP_SURFACE_NSVIEW.rawValue),
-            surface: Unmanaged.passUnretained(view).toOpaque(),
+            surface_kind: UInt32(KELP_SURFACE_CA_METAL_LAYER.rawValue),
+            surface: Unmanaged.passUnretained(view.metalLayer).toOpaque(),
             width: view.bounds.width,
             height: view.bounds.height,
             scale: view.scale)
