@@ -7,6 +7,7 @@ import AppKit
 public enum KelpMain {
     public static func run() -> Never {
         MainActor.assumeIsolated {
+            registerDefaults()
             let app = NSApplication.shared
             let delegate = AppDelegate()
             app.delegate = delegate
@@ -19,6 +20,12 @@ public enum KelpMain {
             }
         }
         exit(0)
+    }
+
+    /// 长按字母时不弹重音字符的选择框，照常连发（终端里要的是连发）。register 只在这个进程的
+    /// 内存里，不写用户的偏好设置；用户自己设了的照用户的。
+    static func registerDefaults() {
+        UserDefaults.standard.register(defaults: ["ApplePressAndHoldEnabled": false])
     }
 }
 

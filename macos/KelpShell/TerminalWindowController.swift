@@ -19,8 +19,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         guard let handle = self.handle else { return false }
         return kelp_window_frame(handle, ts)
     }
-    /// 最近一次 SET_IME_RECT，第 2 阶段 firstRectForCharacterRange 用它回答。
+    /// 最近一次 SET_IME_RECT，firstRectForCharacterRange 用它回答。
     private(set) var imeRect: NSRect?
+    private var keyUpMonitor: Any?
     private var dialogs: DialogPresenter!
 
     /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
@@ -44,6 +45,12 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         window.makeFirstResponder(view)
         window.delegate = self
         view.input = self
+        // 按着 ⌘ 时 AppKit 不把 keyUp 交给 view：在 NSApp.sendEvent 这一层取下来，补给 view，
+        // 免得 Rust 以为键一直按着（kitty 键盘协议会上报松开）。
+        keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            let taken = MainActor.assumeIsolated { self?.takeCommandKeyUp(event) ?? false }
+            return taken ? nil : event
+        }
         dialogs = DialogPresenter(window: window) { [weak self] id, outcome in
             // 窗口释放以后收起的 sheet 不再回报。
             guard let handle = self?.handle else { return }
@@ -80,6 +87,10 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             kelp_window_free(handle)
         }
         dialogs.dismissAll()
+        if let keyUpMonitor {
+            NSEvent.removeMonitor(keyUpMonitor)
+            self.keyUpMonitor = nil
+        }
         view.input = nil
         window.delegate = nil
         window.close()
@@ -102,7 +113,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
                 keycode: key.keycode,
                 text: text,
                 unshifted_codepoint: key.unshiftedCodepoint,
-                composing: false)
+                composing: key.composing)
             _ = kelp_window_key(handle, &key)
         }
         if let text = key.text {
@@ -136,6 +147,33 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         guard let handle else { return }
         let flags = precise ? UInt8(KELP_SCROLL_PRECISE) : 0
         kelp_window_scroll(handle, point.x, point.y, dx, dy, flags, phase, momentumPhase, mods)
+    }
+
+    /// 文字里有 NUL 时 withCString 会在那里截断（C 字符串），输入法的文字里不会有，不另外处理。
+    func imePreedit(_ text: String?, selected: NSRange) {
+        guard let handle else { return }
+        let location = UInt64(clamping: selected.location)
+        let length = UInt64(clamping: selected.length)
+        if let text {
+            text.withCString { kelp_window_ime_preedit(handle, $0, location, length) }
+        } else {
+            kelp_window_ime_preedit(handle, nil, 0, 0)
+        }
+    }
+
+    func imeCommit(_ text: String) {
+        guard let handle else { return }
+        text.withCString { kelp_window_ime_commit(handle, $0) }
+    }
+
+    /// 本地 keyUp 监视器：这个窗口的 view 是第一响应者、按着 ⌘ 时，自己交给 view，返回 true
+    /// （事件吞掉）；不按着 ⌘ 的返回 false，照常走。
+    func takeCommandKeyUp(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.contains(.command), event.window === window,
+            window.firstResponder === view
+        else { return false }
+        view.keyUp(with: event)
+        return true
     }
 
     /// 先推标题栏几何再推尺寸（kelp.h：set_titlebar 在 resize 之前）。resize 里 Rust 已经画好这一帧，
@@ -210,8 +248,10 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             dialogs.show(id: dialog.id, json: Clipboard.data(dialog.json))
         case KELP_EFFECT_DISMISS_DIALOG:
             dialogs.dismiss(id: data.id)
+        case KELP_EFFECT_IME_CANCEL:
+            view.cancelComposition()
         default:
-            // SET_BACKDROP（第 4a 阶段）、IME_CANCEL（第 2 阶段）。
+            // SET_BACKDROP（第 4a 阶段）。
             return false
         }
         return true

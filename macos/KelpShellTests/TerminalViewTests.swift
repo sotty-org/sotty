@@ -15,8 +15,19 @@ final class Recorder: TerminalInput {
     var moves: [CGPoint] = []
     var resizes: [(size: CGSize, scale: CGFloat)] = []
     var onResize: () -> Void = {}
+    /// 按键、预编辑、提交按顺序记成一行行文字（TextInputTests 用）。
+    var log: [String] = []
+    var imeRect: NSRect?
 
-    func key(_ key: KeyFields) { keys.append(key) }
+    func key(_ key: KeyFields) {
+        keys.append(key)
+        let text = key.text ?? String(format: "#%02X", key.keycode)
+        log.append("key \(text)" + (key.composing ? " composing" : ""))
+    }
+    func imePreedit(_ text: String?, selected: NSRange) {
+        log.append(text.map { "preedit \($0) \(selected.location),\(selected.length)" } ?? "preedit clear")
+    }
+    func imeCommit(_ text: String) { log.append("commit \(text)") }
     func mouseButton(press: Bool, button: UInt8, mods: UInt32, at point: CGPoint, clickCount: UInt8) {
         buttons.append((press, button, point, clickCount))
     }
