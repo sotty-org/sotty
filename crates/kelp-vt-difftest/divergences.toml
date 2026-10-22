@@ -382,11 +382,11 @@ found_by = "viewport.rs block_selection_cleared_when_cols_change；reflow.rs ran
 
 [[divergence]]
 id = "reflow-keeps-history-out"
-sequence = '光标下面有空行时改列数，scrollback 末尾的行折行后有续行。例：40 条命令之后在提示符下 \e[H\e[2J，80x24 缩到 40 列'
+sequence = '光标不在最后一行时改列数。变窄：scrollback 末尾的行折行后有续行，例如 40 条命令之后在提示符下 \e[H\e[2J，80x24 缩到 40 列；行列同时变时一样，例如 80x24 改成 40x30 或 40x20；只改行数时 clear 之后光标在顶上，两边都不从 scrollback 拉行。变宽：光标上面原来那一屏的内容接回、变短，例如 clear 之后输出一行 52 字符的行，80x24 缩到 40 列再变宽回 80 列'
 ghostty = "光标下方补行（PageList.zig:1548-1580）从光标往上数到活动区顶行的续行，减掉多出来的再补空行。数的时候末尾的空行还没补，活动区往上盖住了 scrollback 末尾的行，它们的续行也算了进去，补少了，历史被拉进屏幕：一次缩到 40 列漏进 8 行；逐列拖到 40 列整屏都是历史；再拖回 80 列，屏幕上是 clear 之前的 23 行"
 alacritty = ""
 kelp = "own"
-reason = "libghostty 这段代码的注释说的就是要防 clear 之后缩列把 scrollback 拉下来，kelp 做到它的本意：续行只从原来那一屏的第一行数起（reflow 时记下它写到了输出的哪一行；欠着空行或者 pending wrap 时是下一行，从上一行中间接着写的续行是共用的那一行），和新活动区顶行取靠下的那个。历史不进屏幕时和 libghostty 一样。用户手动验证 kelp-vt-reflow.md §8.1 第 4 条时发现。随机差分里 kelp 多补了行时（Terminal::reflow_kept_out），按多补的行数换算以后（diff_kept_out）逐格比 scrollback、活动区、光标、提示符和续行标记，再看视口顶行，这一例就停，选区不比；每个测试 4000 例里 205–330 次。回归测试是 kelp.rs 的 clear_then_narrow_keeps_history_off_screen 和 reflow_counts_wraps_from_the_old_screen_top；viewport.rs 原来有 7 个用例碰上这条规则，原样输入移到 viewport_when_reflow_keeps_history_out，原来的用例换成不碰它的输入"
+reason = "libghostty 这段代码的注释说的就是要防 clear 之后缩列把 scrollback 拉下来，kelp 做到它的本意。变宽时光标不在最后一行，活动区顶行不高于原来那一屏的第一行，光标跟着内容上移，底部补空行；libghostty 补行时续行变少的差饱和成 0（PL:1572-1574），光标留在原来的行号，从 scrollback 补，clear 之后缩窄再变宽漏回历史。这是唯一的行为变化：光标不在最后一行、上面的内容又因为变宽变短时，kelp 不拉回历史，底部多出空行。光标在最后一行时照 libghostty 补，和只改行数时（变高只有光标在最后一行才拉回）一致。变窄：续行只从原来那一屏的第一行数起（reflow 时记下它写到了输出的哪一行；欠着空行或者 pending wrap 时是下一行，从上一行中间接着写的续行是共用的那一行），和新活动区顶行取靠下的那个。历史不进屏幕时和 libghostty 一样。用户手动验证 kelp-vt-reflow.md §8.1 第 4 条时发现。随机差分开两个 kelp：一个打开 Terminal::set_reflow_counts_from_active_top，照 libghostty 数续行，整段比到底（包括选区）；另一个照 kelp 的数法，多补了行时（Terminal::reflow_kept_out）按多补的行数换算以后（diff_kept_out）逐格比 scrollback、活动区、光标、提示符和续行标记，再看视口顶行，之后不再用它。每个测试 4000 例里 310–459 例多补了行。回归测试是 kelp.rs 的 clear_then_narrow_keeps_history_off_screen、reflow_counts_wraps_from_the_old_screen_top、clear_then_narrow_and_widen_restores_the_screen 和 widen_keeps_the_old_screen_top_unless_cursor_on_last_row；viewport.rs 原来有 7 个用例碰上这条规则，原样输入移到 viewport_when_reflow_keeps_history_out，原来的用例换成不碰它的输入"
 status = "decided"
 found_by = "用户手动验证；kelp.rs clear_then_narrow_keeps_history_off_screen；viewport.rs viewport_when_reflow_keeps_history_out"
 

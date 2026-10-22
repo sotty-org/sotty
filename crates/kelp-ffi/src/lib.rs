@@ -7,6 +7,7 @@
 pub mod abi;
 mod app;
 mod host;
+mod ime;
 pub mod keys;
 
 use std::ffi::{CStr, c_char, c_void};
@@ -91,6 +92,25 @@ unsafe fn window_ref<'a>(win: *mut Window, name: &str) -> Option<(&'a App, Windo
     };
     // SAFETY: 窗口都在 App 释放之前释放（kelp_app_free 检查）。
     Some((unsafe { &*w.app }, w.id))
+}
+
+/// Swift 给的以 \0 结尾的 UTF-8。NULL 是 None；不是 UTF-8 时 warn（不带内容），也是 None。
+///
+/// # Safety
+///
+/// `text` 是 NULL 或者以 \0 结尾、调用期间有效的字符串。
+unsafe fn c_text<'a>(text: *const c_char, name: &str) -> Option<&'a str> {
+    if text.is_null() {
+        return None;
+    }
+    // SAFETY: 调用方保证。
+    match unsafe { CStr::from_ptr(text) }.to_str() {
+        Ok(t) => Some(t),
+        Err(_) => {
+            warn!("{name}: the text is not UTF-8; ignored");
+            None
+        }
+    }
 }
 
 fn finite(values: &[f64]) -> bool {
@@ -551,18 +571,8 @@ pub unsafe extern "C" fn kelp_window_key(win: *mut Window, key: *const KelpKey) 
             warn!("kelp_window_key: the key is NULL");
             return false;
         };
-        let text = if key.text.is_null() {
-            None
-        } else {
-            // SAFETY: 调用方保证以 \0 结尾。
-            match unsafe { CStr::from_ptr(key.text) }.to_str() {
-                Ok(t) => Some(t),
-                Err(_) => {
-                    warn!("kelp_window_key: the text is not UTF-8; ignored");
-                    None
-                }
-            }
-        };
+        // SAFETY: 调用方保证。
+        let text = unsafe { c_text(key.text, "kelp_window_key") };
         let parts = keys::Parts {
             action: key.action,
             mods: key.mods,
@@ -584,6 +594,48 @@ pub unsafe extern "C" fn kelp_window_key(win: *mut Window, key: *const KelpKey) 
             }
             true
         })
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]；`text` 是 NULL 或者以 \0 结尾的字符串（调用期间有效）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_ime_preedit(
+    win: *mut Window,
+    text: *const c_char,
+    sel_location: u64,
+    sel_length: u64,
+) {
+    entry("kelp_window_ime_preedit", (), || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_ime_preedit") }) else {
+            return;
+        };
+        // SAFETY: 调用方保证。
+        let text = unsafe { c_text(text, "kelp_window_ime_preedit") };
+        let preedit = ime::preedit(text, sel_location, sel_length);
+        a.call_window(id, (), |s, _| s.preedit(id, preedit));
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_ime_preedit`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_ime_commit(win: *mut Window, text: *const c_char) {
+    entry("kelp_window_ime_commit", (), || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_ime_commit") }) else {
+            return;
+        };
+        // SAFETY: 调用方保证。
+        let Some(text) = (unsafe { c_text(text, "kelp_window_ime_commit") }) else {
+            return;
+        };
+        if !text.is_empty() {
+            a.call_window(id, (), |s, _| s.commit_text(id, text));
+        }
     })
 }
 
@@ -751,6 +803,8 @@ mod tests {
             kelp_window_set_focus: fn(*mut Window, bool) -> ();
             kelp_window_set_occluded: fn(*mut Window, bool) -> ();
             kelp_window_key: fn(*mut Window, *const KelpKey) -> bool;
+            kelp_window_ime_preedit: fn(*mut Window, *const c_char, u64, u64) -> ();
+            kelp_window_ime_commit: fn(*mut Window, *const c_char) -> ();
             kelp_window_mouse_button: fn(*mut Window, u8, u8, u32, f64, f64, u8) -> ();
             kelp_window_mouse_move: fn(*mut Window, f64, f64, u32) -> ();
             kelp_window_mouse_exit: fn(*mut Window) -> ();

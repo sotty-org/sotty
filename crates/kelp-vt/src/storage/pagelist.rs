@@ -44,9 +44,11 @@ pub(crate) struct PageList {
     next_serial: u64,
     /// `Page::copy_rows_from` 的样式 id 查数组，换页时重用。
     remap: Vec<u16>,
-    /// 上一次 resize 里，按光标补行时比 libghostty 多补的行数（差异清单 reflow-keeps-history-out），
-    /// 差分测试用。
+    /// 上一次 resize 里，按光标补行时 kelp 的数法比 libghostty 的多补的行数（差异清单
+    /// reflow-keeps-history-out），差分测试用。
     pub(crate) kept_out: usize,
+    /// 差分测试用：按光标补行时照 libghostty 从活动区顶行数续行。resize 之前由 `Terminal` 设好。
+    pub(crate) count_from_active_top: bool,
 }
 
 /// 页离开末尾、成为历史时调用：空着的行太多就缩到实际行数，见 [`SPARSE`]。缩了返回 true。
@@ -94,6 +96,7 @@ impl PageList {
             next_serial: 1,
             remap: Vec::new(),
             kept_out: 0,
+            count_from_active_top: false,
         };
         let mut page = list.alloc_page();
         for _ in 0..rows {
@@ -613,6 +616,7 @@ impl PageList {
             next_serial: self.next_serial,
             remap: Vec::new(),
             kept_out: 0,
+            count_from_active_top: self.count_from_active_top,
         };
         let mut page = next.alloc_page();
         let blank_rows = rows as usize - active_len.min(rows as usize);
@@ -1011,6 +1015,41 @@ mod tests {
         l.resize(to, rows, true, &mut cursor, &mut [], None);
         let want: Vec<String> = (n - rows as usize..n).map(|i| format!("{i}")).collect();
         assert_eq!(active(&l), want);
+        l.check();
+    }
+
+    /// 原来活动区的第一行正好是一页的第一行（刚换页）：reflow 在这一页开头记下它写到了哪里，变窄时
+    /// scrollback 末尾折出来的续行不算，历史不进屏幕（差异清单 reflow-keeps-history-out）。活动区总在
+    /// 最后一页里，所以它是一页最后一行只在 1 行的屏上出现，那时光标在最后一行，不按光标补行。
+    #[test]
+    fn reflow_finds_old_screen_top_at_page_start() {
+        let (rows, cols, to) = (4u16, 3000u16, 1500u16);
+        let long = "a".repeat(2000);
+        // 写 n 行长行，再写 x 和三行空行，找刚换完页、活动区从最后一页第一行开始的 n。
+        let build = |n: usize| {
+            let mut l = PageList::new(cols, rows, usize::MAX);
+            for _ in 0..n {
+                write_line(&mut l, rows as usize - 1, &long);
+                l.push_row();
+            }
+            write_line(&mut l, rows as usize - 1, "x");
+            for _ in 0..3 {
+                l.push_row();
+            }
+            l
+        };
+        let mut l = (1..100)
+            .map(build)
+            .find(|l| l.pages.len() > 1 && l.active_base() == 0)
+            .expect("换页之后活动区从最后一页第一行开始");
+        assert_eq!(active(&l), ["x", "", "", ""]);
+        let mut cursor = Tracked {
+            row: l.first_stable() + l.history() as u64,
+            col: 1,
+        };
+        l.resize(to, rows, true, &mut cursor, &mut [], None);
+        assert_eq!(active(&l), ["x", "", "", ""]);
+        assert!(l.kept_out > 0);
         l.check();
     }
 

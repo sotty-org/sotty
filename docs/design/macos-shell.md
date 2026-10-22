@@ -327,7 +327,13 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - `TITLEBAR_PRESS` 的拖动和双击缩放也放到下一轮：`performDrag` 可能要等拖完才返回，在派发里调的话拖动期间效果都排在后面，期间跑到的 `QUIT` 块会在派发途中释放 app。
     - `QUIT`、`REPLY_TERMINATE` 和帧请求都用 `CFRunLoopPerformBlock` 投到 common modes 的下一轮：不在派发途中释放 app，返回 LATER 以后 modalPanel mode 里也能跑。
     - 【实测】`DialogTests`、`TickDriverTests` 覆盖按钮和快捷键、结果映射、当场回报、modalPanel 下的下一轮；变异 4 处都被抓到。ac9 复查后补了：两处 `CFRunLoopWakeUp` 各有一个"长超时睡着、别的线程唤醒"的用例；`REPLY_TERMINATE` 的答复可注入，测 true 和 false 都在下一轮、modalPanel mode 里调；挂、等、拒的判断；变异 bar54 共 4 处，各自都有测试失败。`Runtime` 的 deinit 断言调过 `shutdown`。`RuntimeTests` 用真库测没有任务时关窗：`Runtime.terminate` 换成记录调用的闭包（真的 terminate 会退掉 xctest 进程），断言派发途中不调、下一轮调一次、之后不再调；改成派发途中直接调、或者忽略 QUIT，测试都失败。sheet 挂上以后的交互没法在不开窗口的测试里做，留给手动验收。
-- 之后：输入法、菜单命令、文本查询。
+- 【已做】第三组：输入法（ABI 版本 3；kelp-f6 同意，2026-10-22）。
+  - 只做 `kelp_window_ime_preedit(win, text, sel_location, sel_length)` 和 `kelp_window_ime_commit(win, text)`。`key_is_binding` 放到菜单那组。
+  - 不加草案里的 `kelp_window_ime_rect` 查询：Swift 记下最近一次 `SET_IME_RECT`，在 firstRect 里用。这个矩形有预编辑时是插入点所在的格子，没有时是光标格子，每帧画完后才算。所以 setMarkedText 之后马上来的 firstRect 拿到的是上一帧的位置：第一次输入时是光标格子，也就是预编辑开始的地方。
+  - selectedRange 原样传 UTF-16 的值，由 Rust 换成字节偏移：越界的截到末尾，NSNotFound 时插入点在末尾，落在代理对中间的往前取整。replacementRange 不传，因为终端里没有可以替换的已提交文本。
+  - commit 的文字原样写给 pane：换行就是回车，不加 bracketed paste。【事实】Ghostty 也是这样：`insertText` 把提交的文字当作按键发出（SurfaceView_AppKit.swift:2120-2123，Ghostty 765ea37a），编码器在 legacy 和 kitty 模式下都直接写 UTF-8（key_encode.zig:549、197-200）。kelp-vt 的 `encode_text` 也是原样写，所以没有差异要登记。
+  - IME_CANCEL：Rust 已经清掉了预编辑。约定 Swift 在 discardMarkedText 期间忽略输入法同步回调的 setMarkedText 和 insertText，对应 winit 前端的 `ime_suppressed`。
+- 之后：菜单命令（含 `key_is_binding`）、文本查询。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
 
