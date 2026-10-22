@@ -309,24 +309,33 @@ impl PageList {
         // 额外分配的是不超过上限加几页的输出，约 1 倍上限；加上还没释放的源页（原来的 scrollback，也约
         // 1 倍上限），总峰值约 2 倍上限加几页。
         for src in std::mem::take(&mut self.pages) {
-            for row in &src.rows {
-                if skip > 0 {
-                    skip -= 1;
-                } else {
-                    while next < order.len() && pts[order[next]].t.row < stable {
-                        next += 1;
-                    }
-                    let mut end = next;
-                    while end < order.len() && pts[order[end]].t.row == stable {
-                        end += 1;
-                    }
-                    if stable == old_top {
-                        screen_top = Some(w.stable() + u64::from(w.new_rows > 0 || w.pending_wrap));
-                    }
-                    w.row(&src, row, &mut pts, &order[next..end]);
-                    next = end;
+            // 原来活动区的第一行在这一页里时，页在它前面切开，写到它时记下位置。不在每一行上比较：
+            // 热循环里多一次比较，100k 行的 resize 慢 5–10%。
+            let len = src.rows.len();
+            let at = old_top
+                .checked_sub(stable)
+                .filter(|&k| k < len as u64)
+                .map_or(len, |k| k as usize);
+            for (half, rows) in [&src.rows[..at], &src.rows[at..]].into_iter().enumerate() {
+                if half == 1 && !rows.is_empty() && skip == 0 {
+                    screen_top = Some(w.stable() + u64::from(w.new_rows > 0 || w.pending_wrap));
                 }
-                stable += 1;
+                for row in rows {
+                    if skip > 0 {
+                        skip -= 1;
+                    } else {
+                        while next < order.len() && pts[order[next]].t.row < stable {
+                            next += 1;
+                        }
+                        let mut end = next;
+                        while end < order.len() && pts[order[end]].t.row == stable {
+                            end += 1;
+                        }
+                        w.row(&src, row, &mut pts, &order[next..end]);
+                        next = end;
+                    }
+                    stable += 1;
+                }
             }
         }
         let mut out = w.out;
