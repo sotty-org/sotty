@@ -84,6 +84,10 @@ fn hand_written_cases_match_libghostty() {
             "\x1b[2;1Hb\x1b[2;4r\x1b[?6h\x1b[1;1;1;1;1;1*y\x1b[1;1*y\x1b[1;1;9;9;9;9*y",
         ),
         c("origin-off", "\x1b[2;1Hb\x1b[2;4r\x1b[1;1;1;1;1;1*y"),
+        c(
+            "origin-left-margin",
+            "\x1b[2;3Hbc\x1b[2;4r\x1b[?69h\x1b[3;5s\x1b[?6h\x1b[1;1;1;1;1;1*y\x1b[1;1*y\x1b[1;1;9;9;9;9*y",
+        ),
         c("leading-space", " a\r\n b\x1b[1#y\x1b[1*y"),
         c("blank-rows", "\r\n\r\n  x\x1b[*y\x1b[1#y\x1b[*y"),
         c(
@@ -177,7 +181,7 @@ fn random_screen(rng: &mut Rng) -> String {
         s.push_str("\x1b[?2027h");
     }
     for _ in 0..rng.below(60) {
-        let piece = match rng.below(16) {
+        let piece = match rng.below(17) {
             0..=4 => rng
                 .pick(&[
                     "a",
@@ -255,8 +259,22 @@ fn random_screen(rng: &mut Rng) -> String {
                 1 + rng.below(ROWS as u64)
             ),
             12 => rng
-                .pick(&["\x1b[?6h", "\x1b[?6l", "\x1b[?7l", "\x1b[?7h"])
+                .pick(&[
+                    "\x1b[?6h",
+                    "\x1b[?6l",
+                    "\x1b[?7l",
+                    "\x1b[?7h",
+                    "\x1b[?69h",
+                    "\x1b[?69l",
+                ])
                 .to_string(),
+            // DECSLRM。边距至少 3 列宽：2 列宽的边距里写宽字符两边不同（差异清单
+            // wide-wrap-past-right-margin）。
+            15 => {
+                let left = 1 + rng.below(COLS as u64 - 2);
+                let right = left + 2 + rng.below(COLS as u64 - left - 1);
+                format!("\x1b[{left};{right}s")
+            }
             13 => rng.pick(&["\x1b(0", "\x1b(B", "lqk"]).to_string(),
             14 => rng.pick(&["\x1b[2b", "\x1b#8"]).to_string(),
             _ => rng

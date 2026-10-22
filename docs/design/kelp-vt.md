@@ -156,7 +156,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 ### 3.5 滚动
 
 - 主屏、全屏滚动区、光标在底部时，换行**不搬移任何内存**：在 PageList 尾部追加一行（当前页满了就从 pool 取一页），活动区窗口下移一行，`total_rows += 1`。超出字节上限时修剪最老的页。
-- 有部分滚动区（DECSTBM 或 DECSLRM）时，只在活动区内搬移行，而且不进入 scrollback。这和 xterm 一致，【待验证】要和 libghostty 比对。
+- 有部分滚动区时，只在活动区内搬，而且不进 scrollback：只有 DECSTBM 时整行转动（换行元数据），有左右边距（DECSLRM）时只搬边距之间的格子，行本身不动。【事实】和 libghostty 一致（DECSTBM 由 M1 起的差分覆盖，左右边距见附：DECSLRM 结果）。
 - alt screen 没有 scrollback，固定只有一页。
 
 ### 3.6 Reflow 和 resize
@@ -281,7 +281,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | C0 | BEL、BS、HT、LF/VT/FF、CR、SO/SI（G0/G1，DEC 特殊图形字符集） |
 | ESC | DECSC/DECRC、IND、NEL、RI、HTS、RIS、DECKPAM/DECKPNM、字符集指定、DECALN |
 | CSI 光标 | CUU/CUD/CUF/CUB/CNL/CPL/CHA/CUP/HVP/VPA/VPR/HPA/HPR、CHT/CBT、TBC |
-| CSI 编辑 | ED/EL、ICH/DCH/ECH/IL/DL、SU/SD、REP、DECSTBM；P1：DECSLRM 加 DECLRMM（69）、DECSCA/DECSED/DECSEL（选择性擦除）；P2：DECCOLM |
+| CSI 编辑 | ED/EL、ICH/DCH/ECH/IL/DL、SU/SD、REP、DECSTBM；DECSLRM 加 DECLRMM（69，已实现，暂不宣告，见附：DECSLRM 结果）；P1：DECSCA/DECSED/DECSEL（选择性擦除）；P2：DECCOLM |
 | SGR | 0–9、21–29、30–37/90–97、40–47/100–107、38/48（`;` 和 `:` 两种写法）、4:0–5（下划线样式）、58/59（下划线颜色）、53/55 |
 | 状态 | DECSTR、DECSCUSR（光标形状）、DSR 5/6、DECXCPR |
 | 模式 | IRM（4）、LNM（20）、DECCKM（1）、DECOM（6）、DECAWM（7）、DECTCEM（25）、1047/1048/1049 alt screen、66 DECNKM；P1：DECSCNM（5）、12（光标闪烁）、1007（alt scroll）、1036/1039 |
@@ -593,7 +593,7 @@ cargo-fuzz（libFuzzer）的目标：
 | 7 | `KeyEvent` 的字段（物理键、释放事件、IME） | 【事实】接口 crate 已定：`kelp-core/src/input.rs` 的 `KeyEvent` | 已完成 |
 | 8 | 往 experiments/vt-bench 里加 kelp-vt 引擎 | 【事实】已加：`experiments/vt-bench/Cargo.toml` 依赖 kelp-vt 和 kelp-core | 已完成 |
 | 9 | 大屏幕上 scrollback 只用了大约一半的字节预算 | 【已做】方案 (a)：换页时如果拷的行数不超过原来搬的 1.2 倍，就把最后一页留着，历史行拷进一个大小正好的页；resize 留下的稀疏页原地缩。【事实】400×120、10 MiB 下（单元测试，短行）留下的行从 1682 到 3230，要求是至少 2700。【事实】写入：走新路径的尺寸（400×120、250×111）e_scroll、a_ascii、b_sgr 都变快；其余尺寸相对 fa7d9a43 在 −1.1% 到 +4.2% 之间，变慢的几项【推断】是噪声；b598f298 把原路径也改成整段拷，相对 835455ca 在 −0.6% 到 +13.8% 之间。数字和试过没用的做法见 `kelp-vt-reflow.md` §6.5。【事实】200×50 这类宽而矮的屏幕不走新路径（拷的行数是原来的 5 倍），有效率仍然约 84%，彻底解决靠第 12 项 | 已完成 |
-| 10 | 【已知问题】kitty 图片在局部滚动区（DECSTBM）里不跟着内容调整 | 【事实】libghostty 在有边距的 index、SU/SD 前后调用 `scrollMarginsBegin` 调整摆放（Terminal.zig kittyScrollMarginsBegin）；kelp 的摆放按行的稳定编号记，局部滚动区原地转动时不动，从第 1 行开始、推进 scrollback 时，锚在滚动区下面的图片会显示到上面一行。【事实】复查员在 1ff0ed5d 上实测：滚动区下面状态栏那一行上的 kitty 摆放，LF 一次以后显示到了上面一行 | 和 reflow 的 R-26（kitty placeholder 跟着折行）一起排 |
+| 10 | 【已知问题】kitty 图片在局部滚动区（DECSTBM、左右边距）里不跟着内容调整 | 【事实】libghostty 在有边距的 index、SU/SD 前后调用 `scrollMarginsBegin` 调整摆放（Terminal.zig kittyScrollMarginsBegin）；kelp 的摆放按行的稳定编号记，局部滚动区原地转动时不动，从第 1 行开始、推进 scrollback 时，锚在滚动区下面的图片会显示到上面一行。【事实】复查员在 1ff0ed5d 上实测：滚动区下面状态栏那一行上的 kitty 摆放，LF 一次以后显示到了上面一行。左右边距同样如此：【未核对，读 ghostty 代码】libghostty 的 scrollMarginsBegin（graphics_storage.zig:459 起）会看列，整个落在左右边距之内的摆放在 SU、IND、SD 时跟着内容移动；kelp 不动（ops.rs `shift_cols`） | 和 reflow 的 R-26（kitty placeholder 跟着折行）一起排 |
 | 11 | reflow 的已知差异和没覆盖到的（方案文档 §4.4、§4.5、§5） | 【事实】已知差异：libghostty 修剪掉视口 pin 所在的页时，可能把视口改成 `.top`，kelp 保持 `Pin`。【推断】只在很极端的 resize 序列里才看得出来。【已核对】kelp 的 LF 区域滚动挪视口 pin 时有一处和 libghostty 不同：滚动区的顶行正好是 libghostty 某一页的第一行、视口 pin 在这一行上时，libghostty 不挪 pin，只把列改成 0（Scr:1403，`p.y == 0`）；kelp 不知道 libghostty 的页怎么分，只在整个屏幕的第一行上这样做，别处照样往上挪一行。【推断】要 resize 之后视口停在回看位置、程序又在 DECSTBM 区域里滚动，并且碰上页边界才看得出来。【已做，2026-10-22】按词选的选区原先只在本行内扩展，被 reflow 折到两行时比 libghostty 短；现在和 libghostty 一样沿软换行扩展、选的时候定下两端，difftest `tests/words.rs` 比较扩展以后的两端（有意不同的见差异清单 `word-select-*`）。【事实】R-26（kitty placeholder 跟着折行）没写，差分框架里没有 kitty 图片的比较 | M3 收尾时一起看 |
 | 12 | 【长期】scrollback 有效率接近 100%（第 9 项没解决的部分） | 两个方向，都改动大：(e) 像 libghostty 那样让活动区可以跨两页，换页时一行都不用搬，但所有"活动区在最后一页"的假设都要改（`row_index`、`active_base`、`tail_mut` 的调用方）；(f) 历史页按每行的实际长度（`Row.len`）紧凑存，普通输出的行比屏幕窄得多，能多装好几倍，但 scrollback 里的行有时会被原地改写（例如清提示符），复杂度高 | 长期，未排期 |
 | 13 | 【已知问题】`measure_text` 碰到 C0 控制字符时不清 `tail` | 【已核对，读 `terminal/measure.rs`】控制字符只并进最后一个簇，`tail` 还是控制字符前那个码点的断字上下文。所以 `"a\n\u{301}"` 里的 U+0301 会越过 `\n` 接到 `a` 的簇上（GB9 不断开，宽度按 `Join::Keep` 不变），三个码点算成一个宽 1 的簇。【推断】只影响预编辑里簇的边界，总宽度不变；预编辑里出现换行加组合字符的情况很少 | 和预编辑的下一次改动一起修 |
@@ -746,7 +746,7 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
 - 按位置删（`d=c/p/q/x/y/z`）是二维查询，扫当前屏幕的紧凑数组：字段分开存，判断是向量化的比较循环。按行、按格删（`c/p/q/y`）先用两个有序索引判断：所有摆放都在这一行之上结束、或者都在这一行之下开始，就不扫（常见的"在别处删"）。【限制】摆放分布在这一行两边、只是没有覆盖它时，仍然要扫，代价和摆放数成正比，上限下每块 64 KiB 约 3–10 ms。
 - 实测（release，机器负载约 20）：上限下每种情形每块 64 KiB 的占锁，ED 2 ≤ 3.4 ms，ED 3 ≤ 1.2 ms，按 id / 范围删 ≤ 1.7 ms，同一张图带不同 `p=` 反复摆放约 1 ms，按位置删 3–9.4 ms（`d=c` 最慢）。回归测试是 `graphics_commands_at_the_caps_stay_fast`：同一块输入和没有图片的终端比耗时之比（上限 30 倍，实测 debug ≤ 5.6、release ≤ 3.5；原先是几百到上千倍），不用绝对阈值，机器负载高时不误报；没有索引的 `d=x/z` 只设秒级上限。
 
-**还没做的（P1，按计划之后补）**：OSC 99、DECSLRM。
+**还没做的（P1，按计划之后补）**：OSC 99。DECSLRM 已做，见附：DECSLRM 结果。
 
 **大图边收边解**（M3）：原先最后一块到了才把整段 base64 一起解码、zlib 解压，持锁时一次处理几百 MiB。现在：
 - 每收到一段 base64 就解码（`base64::Decoder`，没凑满一组的位留到下一段），`o=z` 时接着用 miniz_oxide 的流式 `inflate` 解压（`graphics/payload.rs`），最后一块到了只剩收尾。
@@ -776,3 +776,28 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
   - 【推断】不压缩的 PNG 按倍数增长，`Vec` 的容量最多是长度的两倍，多出来的部分没写过，只占虚拟内存，不占物理页。没有做 `shrink_to_fit`：缩小时分配器可能再拷一遍。
   - 修完内存上限以后重跑（负载 7–13，三到五次）：最后一块一条 APC 26–40 ms、分块 7.6–17 ms、分块加 zlib 5.6–17 ms，和上表同一量级。【已查明，2026-10-22】原因是 `base64::Decoder::feed` 每段多 `reserve` 几个字节：按宽高精确预留的缓冲在最后一段被撑破，`Vec` 翻倍到 512 MiB，持锁时搬家拷贝。去掉以后（b6e70d08，负载 7–8，三次）最后一块是 66–286 µs（分块加 zlib 有一次 4.2 ms）。
   - 不压缩的 PNG（f=100）事先不知道大小，缓冲按倍数增长，长到几十、上百 MiB 时有一次大的拷贝。8192² 大小的 PNG 一条 APC 跑五次，中间块最慢 0.4–37 ms；同样负载下预先分配、不会重新分配的 f=32 中间块也出现过 79 ms。看不出和负载的抖动有区别，先不处理。
+
+## 附：DECSLRM 结果（2026-10-22，分支 `dev/kelp-vt-decslrm`）
+
+**功能**【事实】：DECLRMM（?69）和 DECSLRM（`CSI Pl ; Pr s`）照 libghostty 实现。受边距影响的有：打印和自动折行（折到左边距；在右边距上折行的行不标软换行）、CR、IND、RI、NEL、LF、HT、CBT、CUF、CUP、HPA、HPR、VPA、VPR、DECOM、CPR、IL、DL、ICH、DCH、SU、SD、DECRQSS `s`。DECSTR、RIS、DECALN、`?69l` 和 resize 把边距复位成整行。边距不是整行时，滚动只搬边距之间的格子（`Page::move_cells`，grapheme 和超链接跟着格子走），不进 scrollback；快照不整份重建、不报 scroll（`damage.full` 为 false，`scroll_up` 为 0），只把滚动区里的行标脏（单元测试 `margin_scroll_marks_region_rows`）。
+
+**暂不宣告**：DECRQM ?69 仍报 0，DA1 不带 21，XTGETTCAP 不答 Enmg、Dsmg、Clmg、Cmg。等差分跑稳以后，在一个单独的提交里一起打开（差异清单 decslrm）。
+
+**和 libghostty 比对**【事实，`kelp-vt-difftest/tests/margins.rs`，12×6 的屏幕】：
+- 约 80 个手写用例，每个在 2027 开、关下各跑一遍，kelp 整块喂一遍、按 3 字节分块再喂一遍。比的是屏幕、光标、scrollback、每一格的超链接和应答，全部一致。
+- 随机用例：从片段里拼输入，片段包括设边距、打印（ASCII、宽字符、grapheme、超链接）、光标移动、滚动、插入删除、DECOM、DECSTR 等。种子固定，默认 3000 例，用 `KELP_MARGINS_N` 调数量。交审前 release 跑了 1,000,000 例，全部一致（33 s）。
+- 有意不同或者随机用例里避开的，记在差异清单：csi-0-s、origin-relative-moves、wide-wrap-past-right-margin、cbt-pending-wrap、decslrm-selection。其中 origin-relative-moves 照的是 xterm（cursor.c 的 CursorSet、CursorCol），单元测试是 `origin_relative_moves_follow_xterm`。
+- 变异检查：23 处改动全部被测试抓到。
+
+**性能**（改动前后交替跑，release，M5）：
+- 指令数【事实】：`/usr/bin/time -l` 的 instructions retired，每个负载各跑 5 次取中位数，相对改动前：
+  - e_scroll +2.3%（短行加 CR LF，每行多约 17 条指令）；
+  - c_cjk +1.6%；
+  - f_sgr16 +1.2%；
+  - a_ascii +0.5%；
+  - b_sgr +0.4%；
+  - d_tui +0.3%。
+  - 改动前的二进制，5 次之间相差不到 0.5%。
+- 热路径的处理：没有左右边距时，CR 不看光标和 DECOM；打印用已经取到的光标列算边界；LF 和滚动只看一个缓存的 `lr_margins` 标记。这三处让 e_scroll 从 +3.4% 降到 +2.3%。剩下的部分没有定位到某一处。把 `shift_cols` 标成 cold 没有效果，已经去掉。
+- 吞吐和延迟：vt-bench、snapshot_bench、frame_bench 自检都看不出超出噪声的差别。这些是在第一版上量的，最终版只量了指令数：重跑那次机器负载太高，结果作废。
+- orchestrator 定了接受（2026-10-22）：边距是整行时，多出来的只有一个缓存的标记。以后优化 e_scroll，从指令数 +2.3% 这个数开始。

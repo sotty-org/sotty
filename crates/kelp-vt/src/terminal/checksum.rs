@@ -64,7 +64,8 @@ struct Request {
 type Rect = (u16, u16, u16, u16);
 
 impl Request {
-    /// 夹到屏幕内的矩形；`origin` 是 DECOM 打开时坐标的起点 (行, 列)，和 xterm 一样。矩形是空的时返回
+    /// 夹到屏幕内的矩形；`origin` 是 DECOM 打开时坐标的起点 (行, 列)：滚动区的上边和左边距，和 xterm 的
+    /// `limitedParseRow`、`limitedParseCol` 一样。矩形是空的时返回
     /// None。
     fn rect(self, rows: u16, cols: u16, origin: (u16, u16)) -> Option<Rect> {
         let limit = |v: u16, default: u16, margin: u16, max: u16| {
@@ -212,7 +213,7 @@ impl State {
             right: p(5),
         };
         let origin = if self.modes.get(crate::modes::Mode::Origin) {
-            (self.top, 0)
+            (self.top, self.left)
         } else {
             (0, 0)
         };
@@ -386,6 +387,17 @@ mod tests {
         let mut t = term();
         feed(&mut t, "\x1b[2;1Hb\x1b[2;4r\x1b[?6h");
         assert_eq!(sum(&mut t, POSITIVE, "1;1;1;1"), b'b' as u16);
+        feed(&mut t, "\x1b[?6l");
+        assert_eq!(sum(&mut t, POSITIVE, "1;1;1;1"), 0);
+    }
+
+    #[test]
+    fn origin_mode_offsets_by_the_left_margin() {
+        let mut t = term();
+        feed(&mut t, "\x1b[2;3Hb\x1b[2;4r\x1b[?69h\x1b[3;5s\x1b[?6h");
+        assert_eq!(sum(&mut t, POSITIVE, "1;1;1;1"), b'b' as u16);
+        // 矩形夹在屏幕里，不夹在边距里。
+        assert_eq!(sum(&mut t, POSITIVE, "1;0;1;9"), b'b' as u16);
         feed(&mut t, "\x1b[?6l");
         assert_eq!(sum(&mut t, POSITIVE, "1;1;1;1"), 0);
     }

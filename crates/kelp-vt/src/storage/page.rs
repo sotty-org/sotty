@@ -429,6 +429,51 @@ impl Page {
         }
     }
 
+    /// 左右边距之间的行搬移用：第 `src` 行 `[from, to)` 的格子搬到第 `dst` 行的同样几列，旁表数据跟着
+    /// 搬。同一页，样式 id 不用换算。第 `dst` 行这几格原来的内容丢掉，第 `src` 行这几格搬完是空白
+    /// （libghostty 的 `Page.moveCells`）。
+    pub(crate) fn move_cells(&mut self, src: usize, dst: usize, from: usize, to: usize) {
+        debug_assert!(src != dst && from < to && to <= self.cols as usize);
+        let (s, d) = (self.rows[src], self.rows[dst]);
+        let (so, doff) = (s.off as usize, d.off as usize);
+        // 旁表只在 `len` 以内（`Row` 的约定）。
+        if d.flags.intersects(RowFlags::SIDE) {
+            for col in from..to.min(d.len()) {
+                self.side.remove(d.off + col as u32, self.cells[doff + col]);
+            }
+        }
+        self.cells.copy_within(so + from..so + to, doff + from);
+        if s.flags.intersects(RowFlags::SIDE) {
+            for col in from..to.min(s.len()) {
+                let cell = self.cells[so + col];
+                if cell.tag() == ContentTag::Grapheme
+                    && let Some(e) = self.side.graphemes.remove(&(s.off + col as u32))
+                {
+                    self.side.graphemes.insert(d.off + col as u32, e);
+                    self.rows[dst].flags.insert(RowFlags::GRAPHEME);
+                }
+                if cell.has_link()
+                    && let Some(id) = self.side.links.remove(&(s.off + col as u32))
+                {
+                    self.side.links.insert(d.off + col as u32, id);
+                    self.rows[dst].flags.insert(RowFlags::LINK);
+                }
+            }
+        }
+        if s.flags.contains(RowFlags::PLACEHOLDER) {
+            self.rows[dst].flags.insert(RowFlags::PLACEHOLDER);
+        }
+        // `len` 是上界：`src` 的不用缩，`dst` 的推到搬过来的最后一个非空格子之后。
+        if let Some(p) = self.cells[doff + from..doff + to]
+            .iter()
+            .rposition(|c| !c.is_blank())
+            && from + p + 1 > d.len()
+        {
+            self.rows[dst].len = (from + p + 1) as u16;
+        }
+        self.cells[so + from..so + to].fill(Cell::BLANK);
+    }
+
     /// reflow 用：在第 `i` 行的 `col` 写一格。这一格原来必须是空的、没有旁表数据（新行从左往右写）。
     #[inline]
     pub(crate) fn put(&mut self, i: usize, col: usize, cell: Cell) {
@@ -795,12 +840,14 @@ impl RowMut<'_> {
         true
     }
 
-    /// 给 `col`（已经写好字符）挂上超链接。
+    /// 给 `col`（已经写好字符）挂上超链接。行的 len 推到这一格：默认样式的空格子（例如右边距上的
+    /// 占位格）`set` 时不推 len，不推的话清行时漏掉它，链接留在旁表里。
     #[inline]
     pub(crate) fn set_link(&mut self, col: usize, id: u32) {
         self.cells[col].set_link_bit(true);
         self.side.links.insert(self.off + col as u32, id);
         self.row.flags.insert(RowFlags::LINK);
+        self.extend_len(col + 1);
     }
 
     /// `col` 上首码点之后的其余码点。

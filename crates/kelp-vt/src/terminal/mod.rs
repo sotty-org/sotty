@@ -46,6 +46,12 @@ pub(crate) struct State {
     /// 滚动区，两端都包含。
     top: u16,
     bottom: u16,
+    /// 左右边距（DECSLRM），两端都包含。没设时是整行。只经 `set_lr` 改。
+    left: u16,
+    right: u16,
+    /// 左右边距不是整行。LF、CR、打印这些热路径只看它，不比 `left`、`right`、`cols`（e_scroll
+    /// 每行少几条指令）。
+    lr_margins: bool,
     tabs: Vec<bool>,
     replies: Vec<u8>,
     events: Vec<TermEvent>,
@@ -398,6 +404,9 @@ impl Terminal {
                 modes: ModeSet::default(),
                 top: 0,
                 bottom: rows - 1,
+                left: 0,
+                right: cols - 1,
+                lr_margins: false,
                 tabs: default_tabs(cols),
                 replies: Vec::new(),
                 events: Vec::new(),
@@ -800,6 +809,7 @@ impl TerminalCore for Terminal {
         st.rows = rows;
         st.top = 0;
         st.bottom = rows - 1;
+        st.set_lr(0, cols - 1);
         st.clear_prompt_for_redraw();
         st.relocate_line_ends();
         // 列数变了，tab stop 重置成每 8 列一个，程序设过的都丢掉；只改行数时不动（libghostty 的
