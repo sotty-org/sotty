@@ -6,6 +6,7 @@ pub mod glyph;
 mod gpu;
 mod grid;
 mod image;
+mod opacity;
 #[cfg(target_os = "macos")]
 mod renderer;
 mod sprite;
@@ -19,8 +20,8 @@ pub use glyph::{GlyphConfig, Waker};
 pub use gpu::{GpuContext, GpuErrorPolicy};
 pub use grid::{PaneStats, PaneView, Preedit};
 pub use image::{ImageConfig, ImageStats};
+pub use opacity::quantize_opacity;
 #[cfg(target_os = "macos")]
 pub use renderer::{
     DEFAULT_PADDING, Frame, FrameOutcome, PlatformFonts, RenderConfig, Renderer, SkipReason,
-    quantize_opacity,
 };
