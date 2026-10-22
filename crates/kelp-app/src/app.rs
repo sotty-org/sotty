@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[cfg(target_os = "macos")]
+use kelp_appcore::chrome::ChromeMode;
 use kelp_appcore::dialog::{Answer, SheetSpec};
 use kelp_appcore::host::{
     AppEffect, CursorShape, Effect, EffectQueue, Host, PngReader, WindowEffect,
@@ -404,6 +405,7 @@ impl App {
                 target,
                 (size.width, size.height),
                 window.scale_factor(),
+                ChromeMode::Drawn,
             )?;
         }
         self.window = Some(FrontWindow {
@@ -449,8 +451,8 @@ impl App {
         Ok(())
     }
 
-    /// 终端窗口的 NSView：比较指针（[`kelp_platform::key_window_is_elsewhere`]），以及查它所在窗口
-    /// 是不是全屏（[`kelp_platform::in_native_fullscreen`]）。
+    /// 终端窗口的 NSView，给 kelp_platform 里要视图的函数用（比较指针、读当前事件的连击次数、
+    /// 菜单、退出时的清理）。
     #[cfg(target_os = "macos")]
     fn ns_view(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
         let handle = self.window.as_ref()?.window.window_handle().ok()?;
@@ -486,22 +488,18 @@ impl App {
         }
     }
 
-    /// 透明背景要不要暂时退回不透明（原生全屏、"减少透明度"），能不能用玻璃侧栏（系统有
-    /// `NSGlassEffectView`、没开"减少透明度"），推给 Session。每轮推一次，只读窗口的 styleMask 和
-    /// 缓存：进出全屏都有 Resized，"减少透明度"变了有 `display_options` 叫醒。
+    /// 把"减少透明度"和系统有没有玻璃推给 Session，透明不透明由它定（全屏走 `set_titlebar` 的
+    /// `fullscreen`，和 Swift 外壳同一套规则）。每轮推一次，只读缓存："减少透明度"变了有
+    /// `display_options` 叫醒。
     #[cfg(target_os = "macos")]
     fn sync_force_opaque(&mut self) {
-        if let (Some(id), Some(view)) = (self.window.as_ref().map(|w| w.id), self.ns_view()) {
-            let reduce = self
-                .display_options
-                .as_ref()
-                .is_some_and(|o| o.reduce_transparency());
-            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-            let opaque = reduce || unsafe { kelp_platform::in_native_fullscreen(view) };
-            self.session.set_force_opaque(id, opaque);
-            self.session
-                .set_glass_available(id, !reduce && kelp_platform::glass_available());
-        }
+        let reduce = self
+            .display_options
+            .as_ref()
+            .is_some_and(|o| o.reduce_transparency());
+        self.session.set_reduce_transparency(reduce);
+        self.session
+            .set_glass_supported(kelp_platform::glass_available());
     }
 
     /// 把菜单回调要用的状态抄过去（见 [`MenuState`]）。
@@ -737,6 +735,11 @@ impl App {
                 let _ = w.window.drag_window();
             }
             WindowEffect::PopupMenu { items, at, facts } => {
+                // 不带位置的只有原生 tab 栏（ChromeMode::Native）发，这里是 Drawn。
+                let Some(at) = at else {
+                    debug!("popup menu without a position dropped");
+                    return;
+                };
                 #[cfg(target_os = "macos")]
                 if let Some(view) = ns_view {
                     let main_tx = self.session.main_tx();
@@ -805,6 +808,10 @@ impl App {
                 #[cfg(not(target_os = "macos"))]
                 let _ = (id, keep);
             }
+            // 原生 tab 栏的效果，Drawn 时 Session 不发。
+            WindowEffect::TabsChanged { .. }
+            | WindowEffect::TabLayoutChanged(_)
+            | WindowEffect::BeginTabRename(_) => {}
         }
     }
 
@@ -1110,9 +1117,11 @@ fn ime_step(suppressed: &mut bool, ime: Ime) -> ImeStep {
         }
     }
     match ime {
-        Ime::Preedit(text, cursor) => {
-            ImeStep::Preedit((!text.is_empty()).then_some(Preedit { text, cursor }))
-        }
+        Ime::Preedit(text, cursor) => ImeStep::Preedit((!text.is_empty()).then_some(Preedit {
+            text,
+            cursor,
+            clusters: Vec::new(),
+        })),
         Ime::Commit(text) => ImeStep::Commit(text),
         Ime::Disabled => ImeStep::Preedit(None),
         Ime::Enabled => ImeStep::Ignore,
@@ -1197,6 +1206,7 @@ mod tests {
             ImeStep::Preedit(Some(Preedit {
                 text: "。".into(),
                 cursor: Some((3, 3)),
+                clusters: Vec::new(),
             })),
             ImeStep::Preedit(None),
             ImeStep::Commit("。".into()),

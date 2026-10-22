@@ -744,4 +744,25 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
 
 **还没做的（P1，按计划之后补）**：DCS（XTGETTCAP、DECRQSS）、OSC 99、DECSLRM。
 
-**还没做的（M3）**：大图在持锁时解码。最后一块到了才一起 base64 解码、zlib 解压，8192² 的图最坏一块要 460–490 ms（M2 复查）。改成在 `continue_chunk` 里逐块解码 base64，zlib 改成流式解压。
+**大图边收边解**（M3）：原先最后一块到了才把整段 base64 一起解码、zlib 解压，持锁时一次处理几百 MiB。现在：
+- 每收到一段 base64 就解码（`base64::Decoder`，没凑满一组的位留到下一段），`o=z` 时接着用 miniz_oxide 的流式 `inflate` 解压（`graphics/payload.rs`），最后一块到了只剩收尾。
+- 一条 APC 发完的长 payload 也一样：控制数据收全以后，每攒够 64 KiB 就交给图片仓库（`dispatch.rs` 的 `Apc`），不再把整条攒起来。
+- 结果和错误跟原来一次解完相同。`incremental_image_decoding_matches_one_shot` 拿原来的做法当参照，随机生成格式、尺寸、zlib（正常、截断、改坏、超过声明的大小）、带空白和 `=` 的 base64，一条 APC 或随机分块，再随机切开喂，比应答和存下的数据。其中 400 例把总上限调到几 KB 到 150 KB，走到 APC 上限和 EFBIG。
+- 一条 APC 超过 `max_apc_bytes` 时照旧整条静默丢掉。分块传输的中间一块超长时，前面收到的那部分已经解进去了、退不回来，所以整个传输作废（原来是这一块丢掉、传输还在），测试见 `oversized_streamed_apc_is_dropped`。
+- 解出来的数据占着内存，总上限按它算（A3 复查）：进行中的传输占的（`Payload::held`，解出来的字节）合起来不超过 `max_total_bytes`，正在收的新传输也算在内，峰值是一倍上限，加上最多一个 64 KiB 的解压缓冲。原先只算 base64 文本，`o=z` 时几 KB 的压缩数据就能让每个没收完的传输各占一份上限（ac7 实测 RSS 从 66 MiB 涨到 386 MiB）。
+  - 新传输放不下时先挤掉最老的进行中传输，挤完还放不下就作废，收完报 EFBIG；后续块放不下时这个传输当场报 EFBIG 并作废，不挤别的（先开始的先收完）。
+  - 测试：`in_flight_zlib_transfers_share_the_byte_limit`（中途多占也不超过 64 KiB，靠测试专用的 `OVERSHOOT` 计数，不看墙钟）、`in_flight_limit_drops_the_growing_transfer_and_new_ones_evict`、`chunked_transfer_limits_are_inclusive`（两种上限都是"等于时收下"）、`invalid_base64_after_the_limit_is_still_reported`。
+- 实测【事实】（`examples/image_bench.rs`：8192² RGBA，按 64 KiB 一块交给终端；release，机器负载约 7，改前改后各跑两次）：
+
+  | 传法 | 最坏一块，改前 | 最坏一块，改后 | 总计，改前 | 总计，改后 |
+  |---|---:|---:|---:|---:|
+  | 一条 APC | 1.81–1.98 s | 22–29 ms | 2.43–2.61 s | 1.13–1.21 s |
+  | 分块（每块 4096 字节 base64） | 1.55–1.95 s | 5.2–7.6 ms | 2.29–2.67 s | 1.18–1.23 s |
+  | 分块 + zlib | 2.17 s | 16–46 ms | 2.84–2.85 s | 1.70–1.84 s |
+
+  - 每块的 p50 从约 115–130 µs 升到约 200–325 µs：解码的工作分摊到了每一块上。
+  - M2 复查记的最坏一块是 460–490 ms，比这里改前的数字小。当时的探针源码已经不在了，差在哪里没有核对。
+  - 上表"改后"的最后一块剩下的主要是一次拷贝：解出来的 `Vec<u8>`（256 MiB）拷进 `ImageData.data: Arc<[u8]>`，插桩实测 6.7–110 ms，抖动大。kelp-vt 里不用 unsafe，这次拷贝省不掉，所以把 kelp-core 的 `ImageData.data` 改成了 `Arc<Vec<u8>>`，解出来的 `Vec` 直接包进去。改完重跑三次（负载 6–9）：最后一块一条 APC 0.11–1.2 ms、分块 0.08–1.2 ms、分块加 zlib 0.19–0.31 ms、不压缩的 PNG 0.09–0.11 ms；这时最慢的块都在中间，是负载造成的抖动（最多约 18 ms）。
+  - 【推断】不压缩的 PNG 按倍数增长，`Vec` 的容量最多是长度的两倍，多出来的部分没写过，只占虚拟内存，不占物理页。没有做 `shrink_to_fit`：缩小时分配器可能再拷一遍。
+  - 修完内存上限以后重跑（负载 7–13，三到五次）：最后一块一条 APC 26–40 ms、分块 7.6–17 ms、分块加 zlib 5.6–17 ms，和上表同一量级。
+  - 不压缩的 PNG（f=100）事先不知道大小，缓冲按倍数增长，长到几十、上百 MiB 时有一次大的拷贝。8192² 大小的 PNG 一条 APC 跑五次，中间块最慢 0.4–37 ms；同样负载下预先分配、不会重新分配的 f=32 中间块也出现过 79 ms。看不出和负载的抖动有区别，先不处理。

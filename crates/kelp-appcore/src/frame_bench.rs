@@ -60,7 +60,7 @@ impl Bench {
         Some(Bench::new(file, now))
     }
 
-    fn new(file: String, now: Instant) -> Bench {
+    pub(crate) fn new(file: String, now: Instant) -> Bench {
         Bench {
             file,
             phase: Phase::Settle,
@@ -130,19 +130,20 @@ fn letter(n: u32) -> KeyInput {
     char_key(['a', 's', 'd', 'f'][n as usize % 4])
 }
 
+/// 字符键要带上 `text`：内核的旧式编码发的是 text，没有 text 的字符键什么也不发。
 fn char_key(c: char) -> KeyInput {
-    key(Key::Char(c), Modifiers::empty())
+    key(Key::Char(c), Modifiers::empty(), Some(c.to_string()))
 }
 
 fn ctrl(c: char) -> KeyInput {
-    key(Key::Char(c), Modifiers::CTRL)
+    key(Key::Char(c), Modifiers::CTRL, None)
 }
 
 fn named(k: NamedKey) -> KeyInput {
-    key(Key::Named(k), Modifiers::empty())
+    key(Key::Named(k), Modifiers::empty(), None)
 }
 
-fn key(logical: Key, mods: Modifiers) -> KeyInput {
+fn key(logical: Key, mods: Modifiers, text: Option<String>) -> KeyInput {
     KeyInput {
         event: KeyEvent {
             logical,
@@ -151,7 +152,7 @@ fn key(logical: Key, mods: Modifiers) -> KeyInput {
             location: KeyLocation::Standard,
             state: KeyState::Press,
             mods,
-            text: None,
+            text,
         },
         mods,
         physical: PhysicalKeyId(0),
@@ -191,6 +192,57 @@ mod tests {
             }
         }
         (marks, keys, typed, now)
+    }
+
+    /// 每一步的按键经内核编码以后，shell 收到的正是想打的字：字母、整条 cat 命令、Ctrl-U、Ctrl-C。
+    #[test]
+    fn the_keys_reach_the_shell_as_typed() {
+        use kelp_core::{ClipboardPolicy, GridSize, Identity, Palette, TermConfig, TerminalCore};
+        let term = kelp_vt::Terminal::new(TermConfig {
+            size: GridSize {
+                cols: 80,
+                rows: 24,
+                cell_width_px: 8,
+                cell_height_px: 16,
+            },
+            scrollback_bytes: 0,
+            palette: Palette::xterm(),
+            identity: Identity {
+                name: "Kelp".into(),
+                version: "0".into(),
+            },
+            clipboard: ClipboardPolicy::default(),
+            sync_timeout: Duration::from_millis(150),
+        });
+        let t0 = Instant::now();
+        let mut bench = Bench::new("/tmp/it's".into(), t0);
+        let mut now = t0;
+        let mut steps: Vec<(Option<&str>, Vec<u8>)> = Vec::new();
+        while let Some(at) = bench.wake() {
+            now = now.max(at);
+            if let Step::Run(mark, keys) = bench.step(now).expect("due") {
+                let mut bytes = Vec::new();
+                for k in &keys {
+                    let before = bytes.len();
+                    assert!(term.encode_key(&k.event, &mut bytes), "{:?}", k.event);
+                    assert!(bytes.len() > before, "{:?} sends nothing", k.event);
+                }
+                steps.push((mark, bytes));
+            }
+        }
+        let typed: Vec<u8> = steps
+            .iter()
+            .filter(|(mark, _)| mark.is_none())
+            .take(TYPED as usize)
+            .flat_map(|(_, b)| b.clone())
+            .collect();
+        assert_eq!(typed, "asdf".repeat(15).as_bytes());
+        let step = |name| &steps.iter().find(|(m, _)| *m == Some(name)).unwrap().1;
+        assert_eq!(
+            step("cat").as_slice(),
+            b"\x15while :; do cat '/tmp/it'\\''s'; done\r"
+        );
+        assert_eq!(step("cat_end").as_slice(), b"\x03");
     }
 
     #[test]

@@ -16,10 +16,13 @@ pub mod strings;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
 
+use kelp_appcore::chrome::ChromeMode;
 use kelp_appcore::mouse::ScrollDelta;
+use kelp_appcore::session::Session;
+use kelp_appcore::tabs::TabId;
 use kelp_appcore::window::{Rect, SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
 use kelp_core::Appearance;
-use log::{error, warn};
+use log::{debug, error, warn};
 
 use crate::abi::{KelpHost, KelpKey, KelpString, KelpTitlebar, KelpWindowConfig};
 pub use crate::app::{App, Window};
@@ -328,6 +331,19 @@ pub unsafe extern "C" fn kelp_app_set_reduce_motion(app: *mut App, reduce: bool)
 
 /// # Safety
 ///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_set_reduce_transparency(app: *mut App, reduce: bool) {
+    entry("kelp_app_set_reduce_transparency", (), || {
+        // SAFETY: 调用方保证。
+        if let Some(a) = unsafe { app_ref(app, "kelp_app_set_reduce_transparency") } {
+            a.call((), |s| s.set_reduce_transparency(reduce));
+        }
+    })
+}
+
+/// # Safety
+///
 /// `app` 同 [`kelp_app_free`]；`cfg` 指着一个 `kelp_window_config_s`，里面的视图或 layer 活到
 /// [`kelp_window_free`] 返回。
 #[unsafe(no_mangle)]
@@ -353,8 +369,16 @@ pub unsafe extern "C" fn kelp_window_new(
         let Some(target) = surface_target(cfg) else {
             return std::ptr::null_mut();
         };
+        let mode = match cfg.chrome {
+            abi::CHROME_DRAWN => ChromeMode::Drawn,
+            abi::CHROME_NATIVE => ChromeMode::Native,
+            other => {
+                error!("kelp_window_new: unknown chrome mode {other}");
+                return std::ptr::null_mut();
+            }
+        };
         // SAFETY: 调用方保证视图或 layer 活到 kelp_window_free（那里 detach）。
-        match unsafe { a.attach_window(target, (cfg.width, cfg.height), cfg.scale, win_ud) } {
+        match unsafe { a.attach_window(target, (cfg.width, cfg.height), cfg.scale, mode, win_ud) } {
             Some(id) => Box::into_raw(Box::new(Window {
                 app,
                 id,
@@ -729,6 +753,140 @@ pub unsafe extern "C" fn kelp_window_mouse_move(win: *mut Window, x: f64, y: f64
     })
 }
 
+/// 原生 tab 栏的调用（`kelp_tab_*`、`kelp_window_sidebar_changed`）共用：找到窗口，交给 Session。
+///
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+unsafe fn with_tabs(win: *mut Window, name: &'static str, f: impl FnOnce(&mut Session, WindowId)) {
+    entry(name, (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, id)) = unsafe { window_ref(win, name) } {
+            a.call_window(id, (), |s, _| f(s, id));
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_tab_select(win: *mut Window, id: u64) {
+    // SAFETY: 调用方保证。
+    unsafe {
+        with_tabs(win, "kelp_tab_select", |s, w| {
+            s.tab_select(w, TabId::from_raw(id))
+        })
+    }
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_tab_close(win: *mut Window, id: u64) {
+    // SAFETY: 调用方保证。
+    unsafe {
+        with_tabs(win, "kelp_tab_close", |s, w| {
+            s.tab_close(w, TabId::from_raw(id))
+        })
+    }
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_tab_new(win: *mut Window) {
+    // SAFETY: 调用方保证。
+    unsafe { with_tabs(win, "kelp_tab_new", |s, w| s.tab_new(w)) }
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_tab_move(win: *mut Window, id: u64, to: usize) {
+    // SAFETY: 调用方保证。
+    unsafe {
+        with_tabs(win, "kelp_tab_move", |s, w| {
+            s.tab_move(w, TabId::from_raw(id), to)
+        })
+    }
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]；`title`、`prefill` 是以 \0 结尾的字符串（调用期间有效）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_tab_rename(
+    win: *mut Window,
+    id: u64,
+    title: *const c_char,
+    prefill: *const c_char,
+) {
+    // SAFETY: 调用方保证。
+    let texts = unsafe {
+        (
+            c_text(title, "kelp_tab_rename"),
+            c_text(prefill, "kelp_tab_rename"),
+        )
+    };
+    let (Some(title), Some(prefill)) = texts else {
+        debug!("kelp_tab_rename: NULL or non-UTF-8 text; ignored");
+        return;
+    };
+    // SAFETY: 调用方保证。
+    unsafe {
+        with_tabs(win, "kelp_tab_rename", |s, w| {
+            s.tab_renamed(w, TabId::from_raw(id), title, prefill)
+        })
+    }
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_tab_context_menu(win: *mut Window, id: u64) {
+    // SAFETY: 调用方保证。
+    unsafe {
+        with_tabs(win, "kelp_tab_context_menu", |s, w| {
+            s.tab_context_menu_native(w, TabId::from_raw(id))
+        })
+    }
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_tab_bar_context_menu(win: *mut Window) {
+    // SAFETY: 调用方保证。
+    unsafe {
+        with_tabs(win, "kelp_tab_bar_context_menu", |s, w| {
+            s.tab_bar_context_menu_native(w)
+        })
+    }
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_sidebar_changed(
+    win: *mut Window,
+    width: f32,
+    collapsed: bool,
+) {
+    // SAFETY: 调用方保证。
+    unsafe {
+        with_tabs(win, "kelp_window_sidebar_changed", |s, w| {
+            s.sidebar_changed(w, width, collapsed)
+        })
+    }
+}
+
 /// # Safety
 ///
 /// 同 [`kelp_window_free`]；`paths` 是 NULL 或者 `count` 个 NULL 或以 \0 结尾的字符串（调用期间
@@ -1028,6 +1186,7 @@ mod tests {
             kelp_app_set_active: fn(*mut App, bool) -> ();
             kelp_app_set_double_click_interval: fn(*mut App, f64) -> ();
             kelp_app_set_reduce_motion: fn(*mut App, bool) -> ();
+            kelp_app_set_reduce_transparency: fn(*mut App, bool) -> ();
             kelp_window_new: fn(*mut App, *const KelpWindowConfig, *mut c_void) -> *mut Window;
             kelp_window_free: fn(*mut Window) -> ();
             kelp_window_userdata: fn(*mut Window) -> *mut c_void;
@@ -1048,6 +1207,14 @@ mod tests {
             kelp_window_mouse_exit: fn(*mut Window) -> ();
             kelp_window_drop_files: fn(*mut Window, f64, f64, *const *const c_char, usize) -> bool;
             kelp_window_drop_text: fn(*mut Window, f64, f64, *const c_char) -> bool;
+            kelp_tab_select: fn(*mut Window, u64) -> ();
+            kelp_tab_close: fn(*mut Window, u64) -> ();
+            kelp_tab_new: fn(*mut Window) -> ();
+            kelp_tab_move: fn(*mut Window, u64, usize) -> ();
+            kelp_tab_rename: fn(*mut Window, u64, *const c_char, *const c_char) -> ();
+            kelp_tab_context_menu: fn(*mut Window, u64) -> ();
+            kelp_tab_bar_context_menu: fn(*mut Window) -> ();
+            kelp_window_sidebar_changed: fn(*mut Window, f32, bool) -> ();
             kelp_window_scroll: fn(*mut Window, f64, f64, f64, f64, u8, u8, u8, u32) -> ();
             kelp_string_free: fn(KelpString) -> ();
             kelp_app_menu_spec: fn(*mut App) -> KelpString;

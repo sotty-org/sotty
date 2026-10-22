@@ -728,7 +728,7 @@ mod tests {
             format: ImageFormat::Rgba,
             width: 4,
             height: 4,
-            data: Arc::from([255u8; 64].as_slice()),
+            data: Arc::new(vec![255u8; 64]),
         })
     }
 

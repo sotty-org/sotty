@@ -373,12 +373,48 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - `role` 为 window 的菜单：前面加 Minimize（⌘M）、Zoom、分隔线，后面加分隔线、Bring All to Front，设成 `NSApp.windowsMenu`。
     - 主菜单是 NSMenu 的子类，重写 `performKeyEquivalent:`，交给 super 之前先暂时清掉这几类项的 key equivalent，super 返回后装回：和按键只差 Shift 的项（AppKit 不比 Shift，⌘⇧↩ 会连 ⌘↩ 一起拿走）；没在编辑文字时的 Undo、Redo（否则变灰的 Undo 会吃掉终端的 ⌘Z）；正在编辑文字时只带 ⌘ 的方向键项（⌘↑ 等留给输入框）。
     - 正在编辑文字（first responder 是 NSText）时，只带 ⌘ 的 C、V、X、A 项改发 `copy:`、`paste:`、`cut:`、`selectAll:` 给响应链，不调 `kelp_app_command`，validate 也直接返回 true。
+    - Swift 侧判断"正在编辑文字"时（`MenuKeys.editingResponder`），只有当前事件是 keyDown 才看它的窗口，其他情况看 key window。用鼠标点菜单时，当前事件是菜单跟踪的鼠标事件，它的窗口不是正在编辑的那个；按它找的话，Edit > Paste 会粘进终端（afb 复查）。
     - Undo、Redo 从输入框沿响应链找 `undo:`、`redo:`（输入框自己不实现，直接发会抛 unrecognized selector），能不能用看它的 undoManager。
 - 【已做】afb 复查第四组的建议（ABI 不变；kelp-f6 定，2026-10-22）：
   - ⌘Q 走 `kelp_app_command` 的端到端测试（ffi.rs 的 `quit_from_the_menu_asks_once`）：自动重复不执行，按下时先问，确认以后发 `QUIT`、不发 `REPLY_TERMINATE`，之后 `kelp_app_should_terminate` 返回 NOW。
   - 释放函数拿错：host.rs 的"clipboard_read_* 交回了 Rust 的字符串"补了 debug 构建的单元测试。头文件写明 release 构建不查：两边底层现在都是 malloc/free，不会崩，但仍是未定义行为。
   - 头文件的文本查询：`has_selection` 也锁活动 pane 的内核；`selection_text` 在 Select All 加满回滚时拿锁几毫秒（afb 实测 2.4–3.6 ms，机器负载 7.5–8.7）；`visible_text` 的耗时改成两次测量的范围。
   - 窗口没了以后晚到的右键菜单选择、就地编辑结果记 debug，和 sheet 晚到的回报一样。
+- 【已做】第四组的 Swift 侧（`macos/KelpShell/MenuBar.swift`、`ContextMenu.swift`、`InlineField.swift`，接线在 `AppDelegate`、`Runtime`、`TerminalWindowController`、`TerminalView`；2026-10-22）：
+  - 启动：`applicationWillFinishLaunching` 里建 app，取 `kelp_app_menu_spec` 建主菜单，`registerServicesMenuSendTypes([.string], [])`。这一步失败的原因先记下，到 `applicationDidFinishLaunching` 再弹提示退出：启动完成前不弹模态。第 1 阶段只有 Quit 的 `MainMenu` 删掉了。
+  - 菜单项：`Runtime` 实现 `MenuCommands`，分别调 `kelp_app_command` 和 `kelp_app_validate_command`。
+    - `key_window_elsewhere`：有 key window，并且它（是 sheet 的话看它挂在哪个窗口上）不是终端窗口。
+    - 返回 `CLOSE_KEY_WINDOW` 时对 key window 调 `performClose:`。
+    - 随状态变的标题当场拷下来，和现在显示的不同时才 `setTitle`。
+    - repeat 取 `NSApp.currentEvent` 的 `isARepeat`，只在它是 keyDown 时取：鼠标点菜单时当前事件不是按键，调 `isARepeat` 会抛异常。
+  - 右键菜单：`POPUP_MENU` 的 JSON 先拷下来，用 `Runtime.nextTurn`（`CFRunLoopPerformBlock`，common modes）放到下一轮弹出。菜单关掉以后，按 `mouseLocationOutsideOfEventStream` 补一次 `kelp_window_mouse_move`。
+  - 就地改名：
+    - `BEGIN_INLINE_EDIT` 当场拷下结构和文字，用 `InlineField` 叠一个输入框。字体是系统 UI 字体，字号和字重用 Rust 给的。
+    - 上一个输入框还在时先移走它，按取消回报一次（和 winit 前端一样）。
+    - `END_INLINE_EDIT` 只认当前的 id：keep 为 true 时照常提交并回报，为 false 时移走、不回报。
+    - `kelp_window_free` 时还在编辑的输入框直接移走，不回报。
+  - Services：`TerminalView.validRequestor` 只在发送字符串、并且有选区时接；`writeSelection` 把文字写进服务给的 pasteboard（不是通用剪贴板）。服务返回的文字不收，因为终端里没有可以替换的已提交文本。无障碍（`visible_text`）这次没接。
+  - 【实测】在 47a55d0b 上 macos-test 104 passed, 0 failed。
+    - 覆盖面：
+      - `MenuBarTests`：快捷键匹配，用例照 `tests/macos_menu.rs`。
+      - `ContextMenuTests`：项、能不能用、选中的回报、位置换算。
+      - `InlineFieldTests`：输入框本身；另有一个用例经窗口控制器按效果开始和结束编辑，覆盖 id 对不上、上一个还在、keep 为 false、Return、Esc、关窗。还有一个用例让鼠标事件成为当前事件，它的窗口里没有输入框，key window 换成正在编辑的窗口：Paste 分给输入框，不交给 Rust。
+      - `RuntimeTests` 用真库测：spec 解得开、建得出菜单；validate 拷得出 "Enter Full Screen"；不认识的 id 不能用；Quit 走 `kelp_app_command`，自动重复不执行，下一次 tick 以后调 terminate。
+      - `TerminalViewTests` 测 Services，用私有 pasteboard。
+    - 变异 bar58 共 12 处，各自都有测试失败：`isElsewhere` 取反、没有 key window 时算 elsewhere、repeat 不传、标题不拷、上一个输入框不回报、END 不看 id、keep 为 false 也提交、关窗时不移走输入框、结束后不清槽、Services 不看 returnType、不看选区、`writeSelection` 不看 types。
+  - 【实测】进程内探针（不显示的窗口，不是 key window）：⌘.、⌃↩、⌃/、⌘Esc、⌘K、⌃Tab 交给 `window.performKeyEquivalent` 都返回 false，`window.sendEvent` 以后 TerminalView 都收到了 keyDown，没有变成 `cancelOperation:` 吞掉。其中 ⌘K 能到 TerminalView，只是因为探针绕过了主菜单：真实 app 里它是菜单上的 Clear to Start（`commands.rs:365-371`），由菜单接住，不交给终端（afb 复查）。【限制】`NSApp.sendEvent` 在真的 key window 上会不会另做处理，进程内测不到，放进 §5.2。
+  - 【限制】没有自动测试覆盖的：
+    - 弹出右键菜单：`popUp` 会真的显示菜单。
+    - sheet 是 key window 时的 `key_window_elsewhere`，以及 `CLOSE_KEY_WINDOW`：都要 key window。
+    - 菜单在 `applicationWillFinishLaunching` 里建：要启动 app。
+    - 这些都放进 §5.2。
+  - 【待验证】`validRequestor` 被问得有多频繁。`has_selection` 已经改成不拿内核锁（下一条），问得再多也不卡主线程。
+- 【已做】`kelp_window_has_selection` 不再拿内核锁（ABI 不变；kelp-f6 定，2026-10-22）：
+  - 原因【实测，afb】：复查菜单的 Swift 侧时，大量输出下这个调用 p99 2.1 ms、最长 4.0 ms，在主线程上（Services 的 `validRequestor` 会调）。
+  - 改成读活动 pane 上一帧画出来的快照里的 `selection`（`ViewText::has_selection`），和 `visible_text` 一样。和内核的 `has_selection` 不一致的地方：最多落后一帧，窗口没在画时停在最后一帧；选区整个滚出视口时是 false（快照里的选区截在视口里），Services 不亮（kelp-f6 接受，kelp-core 不加字段）。
+  - 菜单校验 Copy 的 `Session::has_selection` 不改，仍然读内核：⌘C 要先过菜单校验，读快照的话选完再滚走，⌘C 会没反应。
+  - 耗时【实测】：pane.rs 的 ignored 测试 `has_selection_latency_under_output`，release；子进程 `exec yes`，主线程每 8 ms 取一次快照，中间问 2 万次。2026-10-22，Apple M5，loadavg 9.5–14。改前 3 次：p99 94–117 µs，p999 0.19–0.33 ms，最长 0.76–1.6 ms（更早单独跑的一次 p99 257 µs、最长 50 ms）。改后 3 次：p99 84–125 ns，最长 9–12 µs。p50 是 0–41 ns，在计时器的分辨率附近。
+  - 测试：`view_text_reads_the_drawn_snapshot_and_the_core_selection` 加了：取快照前后、清掉选区、再全选各落后一帧；另一个线程拿着内核锁 2 s 时 500 ms 内返回。ffi.rs 里 Select All 之后先画一帧再问。
 - 【已做】拖放（ABI 版本 6；kelp-f6、kelp-e2 同意，2026-10-22）：
   - `kelp_window_drop_files(win, x, y, paths, count)` 和 `kelp_window_drop_text(win, x, y, text)`。有文件 URL 只交文件，没有时交第一项文字，由 Swift 判断。
   - 文件：和 winit 前端一样粘贴转义后的路径（`paste::escape_paths`）。文字：和粘贴一样，bracketed paste、有风险先确认。
@@ -387,6 +423,21 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - 两个函数返回 bool：粘了（有风险、挂上了确认也算）返回 true；被拒、确认开着、pane 已退出返回 false。Swift 的 `performDragOperation` 照它返回。
   - `$'…'` 的转义只保证 POSIX 类 shell（bash、zsh、ksh）。
   - 第一版不收只有图片数据的拖放和 file promise。【推断】file promise 以后可以由 Swift 先接到临时目录，再走 `drop_files`；纯图片数据可以复用 ⌘V 存图片那条路。
+- 【已做】"减少透明度"（ABI 版本 8；kelp-f6、kelp-e2 同意，2026-10-22）：
+  - `kelp_app_set_reduce_transparency(app, reduce)`，和 `kelp_app_set_reduce_motion` 一样在 app 上，可以每轮推，没变时什么也不做。【待做】Swift 在 `Runtime.pushSystemState` 和 `accessibilityDisplayOptionsDidChange` 里推，kelp-e2 在 4a-1b 里加；加之前 Swift 外壳下这个开关不起作用。
+  - 规则搬进 appcore 的 `Session::sync_opacity`，winit 和 Swift 用同一套：开了"减少透明度"或窗口在原生全屏里（`set_titlebar` 的 `fullscreen`）时透明背景退回不透明；系统有玻璃、没开"减少透明度"时能用玻璃侧栏。winit 前端只推两个事实（`set_reduce_transparency`、`set_glass_supported`），不再自己算。【事实】和 winit 原来的规则等价：它每轮推标题栏，`fullscreen` 读的也是 styleMask 的 FullScreen 位。
+  - Native 下 `fullscreen` 由 Swift 在 `windowWillEnterFullScreen` 里填（kelp-e2），所以进全屏动画一开始就退回不透明。
+  - 测试：appcore 的 `opacity_follows_reduce_transparency_and_fullscreen`（建窗口之前推的值也生效、两个条件都撤掉才恢复、别的窗口的标题栏不算）；ffi.rs 的 `reduce_transparency_turns_the_background_opaque`（配置 0.8，经 C ABI 开关，窗口背景的不透明度在 1 和 0.8 之间切，没变时不发）。
+  - Swift 侧（`macos/KelpShell/Drop.swift`，2026-10-22）：
+    - `TerminalView` 注册 `.fileURL`、`.URL` 和 `.string`。`draggingEntered`、`draggingUpdated` 只看类型，不读内容，也不问 Rust：有文件 URL，或者有文字或 URL 并且不是 file promise 时返回 `.copy`，否则返回 `[]`。窗口开着 sheet（确认、提示）时返回 `[]`，Rust 这时也不收（ac9 复查）。别的拒收（pane 已退出、路径不合要求）要等松开才知道，指针照样带 + 号，松开后弹回。
+    - `performDragOperation` 才读内容：有文件 URL 就只交文件，否则交第一项文字，没有文字时交 URL 的 `absoluteString`（只带 URL 的拖动，ac9 复查）。空文字不交；只有图片数据的不交；file promise 连带它的文字也不交，因为那段文字多半是文件名，粘进去不是用户想要的。坐标换成原点在左上角，只有它返回 Rust 的结果。
+    - 路径用 `withUnsafeFileSystemRepresentation` 取，各拷一份 C 字符串，调完释放。
+    - 【实测】APFS 不允许不是 UTF-8 的文件名（`touch` 报 Illegal byte sequence）。用这样的字节构造 `URL` 时，`URL(fileURLWithFileSystemRepresentation:)` 当场把它换成 U+FFFD，交给 Rust 的就不是原来的路径了。【限制】【待验证】非 APFS 的卷（SMB、NFS）上如果真有这样的文件，拖进来粘的路径是错的；Finder 给的 URL 是不是也这样，没有验证。
+    - 【实测】macos-test 110 passed, 0 failed（ac9 复查后的跟进，2026-10-22）。
+      - `TerminalViewTests` 用私有 pasteboard 和一个只实现了 pasteboard、位置两样的 `NSDraggingInfo`，覆盖这些情况：文字、Finder 文件（同时带文字）、浏览器链接（URL 加文字）、只带 URL、只有图片、file promise 带文字、空文字、空 pasteboard、Rust 返回 false、开着 sheet（窗口子类指定 `attachedSheet`，不真的挂 sheet）。
+      - `RuntimeTests` 把路径数组和文字交给真库：超过 1024 个、太长的都交得过去，没有 pane 时返回 false。这只能说明指针和 C 字符串的生命周期没问题，看不出交了什么，所以另有一个用例把 `kelp_window_drop_files` 换成读回数组的闭包（`TerminalWindowController.dropFilesC`），核对 handle、坐标、个数、顺序和每个路径的字节（含空格、换行、中文）。开着 tab 时 Rust 粘什么、超过上限时拒收，由 kelp-ffi 的 `drops_paste_escaped_paths_and_text` 验证：Swift 测试里开 tab 要起 login zsh，得在进程级改 HOME、SHELL、ZDOTDIR，不在 xctest 里做。
+      - 变异 bar59 共 11 处，跟进时的 bar61 共 6 处（count 改成 0、少交最后一个路径、不看 sheet、不注册 `.URL`、`accepts` 不认 `.URL`、`read` 不读 URL），各自都有测试失败。
+    - 【限制】真的拖动（系统的拖动会话、指针上的 + 号、拖到后台窗口）进程内做不了，放进 §5.2。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
 
@@ -456,7 +507,7 @@ Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.
 - (d) 按键写 PTY 不是效果，留在 Session 内部，按键的热路径不经过队列。
 - (e) 为什么不需要同步通知：Session 要的窗口几何（尺寸、缩放、标题栏度量）和全屏状态由前端推送进来，不用在借用期间去问；输入法的 `firstRectForCharacterRange` 由 Swift 用最近一次 `SET_IME_RECT` 缓存的值回答，不回调 Rust。所以通知晚到"这次调用返回之后"没有可见的差别，统一排队即可。
   - 例外，原则是"**Session 自己之后还会读回来的外部状态，写入必须同步**"：现在只有剪贴板写（复制选区、OSC 52、右键 Copy Link），是 Host 的同步方法 `clipboard_write`，不是效果。排进队列的话，同一批消息里先 ⌘C（或程序发 OSC 52）再 ⌘V，粘贴读到的是复制之前的内容（afb 复查 7.2 时发现）。剪贴板写不转 run loop、不回调 Session，符合 (c)。
-- 派发效果和执行同步调用时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。【已做】kelp-term 的 `sync::FairMutex` 拿锁时给本线程计数（`sync::held_here`），两处断言它是 0：appcore 里 Session 手里的 Host 包了一层 `host::Unlocked`，每次调 Host 前断言；kelp-ffi 派发效果前断言（`host::assert_no_kernel_lock`）。两边各有拿着锁调用时 panic 的测试。
+- 派发效果和执行同步调用时**不得持有内核锁**（终端内核的 mutex），debug 构建断言。【已做】kelp-term 的 `sync::FairMutex` 拿锁时给本线程计数（`sync::held_here`），两处断言它是 0：appcore 里 Session 手里的 Host 包了一层 `host::Unlocked`，每次调 Host 前断言；kelp-ffi 派发效果前、每个 `kelp_*` 的 `entry` 里（Swift 调进来时）都断言（`host::assert_no_kernel_lock`）。两边各有拿着锁调用时 panic 的测试；`entry` 那一处要在主线程上调，panic 又出不了 `extern "C"`，所以 ffi.rs 的 `entry_rejects_a_held_terminal_lock` 起一个子进程，断言它拿着锁调 `kelp_window_has_selection` 时 abort，stderr 里有断言的消息（只在 debug 构建跑）。
 - 【已做】kelp-ffi：Session 放在 `RefCell` 里，同步回调期间调回 `kelp_*` 借不到，debug 构建 panic；派发中被调回时不嵌套派发；`tests/ffi.rs` 在主线程上经 C ABI 覆盖重入、在效果回调里释放窗口、wakeup 合并。
 
 **异步 confirm**（第 0 阶段就改，winit 前端也走同一套）：
@@ -651,18 +702,19 @@ Swift 调进 Rust 的其他入口：
 - `kelp_app_should_terminate(app) -> NOW | CANCEL | LATER`。
 - `kelp_config_*`：给 Settings 用，沿用 kelp-f6 已定的接口（Swift 经 Rust 回调读写配置，走现有的 reload 路径）。
 
-#### 第 4a 阶段：原生 tab 栏和侧栏的 ABI（kelp-99 起草，kelp-f6、kelp-e2 已对齐，2026-10-22；还没实现）
+#### 第 4a 阶段：原生 tab 栏和侧栏的 ABI（kelp-99 起草，kelp-f6、kelp-e2 已对齐，2026-10-22；Rust 侧已做，ABI 版本 7，以 `kelp.h` 为准）
 
 前提【事实】：§5 的 4a 接口约定（窗口效果、按 TabId、Rust 给右键菜单内容、chrome 模式在建窗口时定）；tab 状态的显示按 kelp-app.md §6.4（kelp-ac 的 dev/kelp-tab-status，加了 `DoneSeen`，tooltip 由 `TabStatus::tooltip(bypass)` 给出）。
 
 **1. chrome 模式**
 
-- `kelp_window_config_s` 末尾加 `uint32_t chrome`：`KELP_CHROME_DRAWN = 0`（第 4a 阶段之前的 Swift 版和测试用，行为不变）、`KELP_CHROME_NATIVE = 1`。结构体变成 48 字节，ABI 版本加 1。
+- `kelp_window_config_s` 末尾加 `uint32_t chrome`：`KELP_CHROME_DRAWN = 0`（第 4a 阶段之前的 Swift 版和测试用，行为不变）、`KELP_CHROME_NATIVE = 1`。结构体变成 48 字节，ABI 版本 7（拖放占了 6）。不认识的值 `kelp_window_new` 返回 NULL。
 - Native 时 Rust：
   - 不生成 tab 栏、侧栏的 UiList，不做它们的命中测试和 hover、tooltip；
   - Metal view 只是终端区，铺满 view，不留 tab 栏和侧栏的位置；
   - 不画 spinner，也不为 spinner 的 8 fps 定时请求帧（spinner 由 Swift 用 `NSProgressIndicator` 或 Core Animation 转）；
-  - 不发 `TITLEBAR_PRESS`。Swift 不调 `kelp_window_set_titlebar`：Metal view 放在原生标题栏、toolbar 下面，不被盖住（liquid-glass.md：玻璃不盖在 Metal 上）。调了 Rust 忽略，记 debug。
+  - 不发 `TITLEBAR_PRESS`。Metal view 放在原生标题栏、toolbar 下面，不被盖住（liquid-glass.md：玻璃不盖在 Metal 上），所以标题栏几何用不上。`kelp_window_set_titlebar` 仍要在显示窗口后和进出全屏时调：第一次调用还要定下网格、提示启动时的配置问题，调用顺序也有断言（写 Rust 侧时发现，kelp-e2 同意）；菜单的 Enter/Exit Full Screen 按 `fullscreen` 显示（变异核对时发现，原来写的"只调一次、传全 0"会让全屏时菜单仍显示 Enter Full Screen）。height 和红绿灯传 0，传了 Rust 也不用，记 debug。
+  - `SET_MIN_SIZE` 只算终端区（这个 view），不含侧栏和 toolbar（`chrome::native_min_size`）。Swift 给终端区的 view 加最小宽高的约束，侧栏用 `NSSplitViewItem.minimumThickness`，由 AppKit 合出窗口的最小尺寸（kelp-e2 的做法，【推断】做的时候实测）。
   - `SET_BACKDROP` 的 `has_glass` 恒为 false（侧栏不在 Metal 里，不用挖洞），`blur` 照旧。
 - Native 时配置项 `window.sidebar_glass`：true 用系统 sidebar（26+ 是玻璃，14/15 是 `NSVisualEffectView`），false 用主题背景色的纯色（kelp-f6 定）。这个值放进下面的 `TAB_LAYOUT_CHANGED`。
 
@@ -687,9 +739,9 @@ Swift 调进 Rust 的其他入口：
 - `tooltip`：状态图标上的 tooltip，status 为 null 时也是 null。可能两行（第二行 "Permissions bypassed"）。文案在 Rust 里，Swift 不拼。VoiceOver：label 用 title，value 用 tooltip。
 - `exited`：所有 pane 的子进程都退出了，标题用淡色。
 - 快照的规则：标题取焦点 pane 的，状态汇总所有 pane（现在的 `tab_bar_model`）。
-- 什么时候算：kelp-ffi 每次派发效果前调 `Session::sync_tabs(win)`，和上次发出去的逐项比（比的时候不分配），不同才发。所以每个 `kelp_*` 调用最多发一次。
+- 什么时候算：kelp-ffi 每次派发效果前调 `Session::sync_native_chrome`（草案里叫 `sync_tabs(win)`），和上次发出去的逐项比，不同才发。比的时候不克隆标题，但 `tab_shown` 每个 tab 会收集一次 pane 的状态（一个小 Vec，和自绘 tab 栏每帧的 `TabBarKey` 一样）。所以每个 `kelp_*` 调用最多发一次。
   - 不按"每轮 tick 最多一次"：`kelp_tab_select` 之后要马上发出新的 active，等到下一次 tick 原生 tab 栏会慢一拍。频率的上限一样由"没变不发"挡住。
-  - 【推断】每次调用比一遍的代价是 tab 数 × 一次字符串比较，微秒级；做完在 Kelp 里量一次打字时的耗时。
+  - 每次调用比一遍的代价见第 4 节的【实测】：每个 tab 约 70 ns。
 - Swift 收到后整份替换自己的模型；hover、拖动中、就地编辑中这些状态都在 Swift 那边，不在快照里。
 
 `kelp_tab_layout_s`：
@@ -746,11 +798,19 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
 - `POPUP_MENU` 加一个字段（kelp-e2 提议）：`kelp_popup_menu_s` 末尾加 `uint8_t anchor`，size 32 → 40（union 仍是 40，`kelp_effect_s` 仍是 48）。`KELP_MENU_ANCHOR_VIEW = 0`：照旧在 Metal view 的 (x, y) 弹（终端区的右键、Drawn 模式的 tab 栏）；`KELP_MENU_ANCHOR_SAVED = 1`：在 Swift 调 `kelp_tab_context_menu`／`kelp_tab_bar_context_menu` 前记下的位置弹，x、y 无意义。原因：tab 在顶部时 tab 栏在标题栏或 toolbar 里，全屏时 toolbar 挪进系统另建的窗口，点换不到 Metal view 的坐标上【推断，kelp-e2】。
 - status 为 working 时 Swift 转 spinner；开了 Reduce Motion 时 Swift 换成静态图标，Rust 不管。
 
-**4. Rust 侧要做的（kelp-99）**
+**4. Rust 侧**（【已做】kelp-99，dev/kelp-4a-tabs）
 
-- appcore：`ChromeMode`、`Session::attach_window` 带上它；Native 时跳过 tab 栏和侧栏的布局、绘制、命中测试、spinner 定时；`sync_tabs` 和去重；`WindowEffect::{TabsChanged, TabLayoutChanged, BeginTabRename}`；上面几个调用对应的 Session 方法（复用 `close_tab_asking`、`TabList::move_tab`、`renamed`/`rename_tab`、`pop_up_context_menu`、`set_sidebar`/`save_sidebar`）。
-- kelp-ffi：结构体、效果、函数、头文件和布局测试；ffi.rs 里每个调用一个用例。
-- appcore 测试：快照没变不发、改标题和状态各发一次、选中后同一次调用里发出新的 active、Native 下 spinner 不请求帧、关掉的 id 什么都不做、改名的 prefill 规则、侧栏回报夹范围并存盘（状态文件指到临时目录）。
+- appcore：
+  - `chrome::ChromeMode`，`Session::attach_window` 带上它（winit 前端传 `Drawn`）。`Native` 时布局用 `chrome::native_layout`（网格铺满 view），不建 tab 栏的 UiList（`tab_ui` 一直是空的，渲染器也就不为 spinner 定时要帧），不做 tab 栏的命中测试和平移，菜单的 Hide Sidebar 不做 Rust 这边的动画；
+  - `Session::sync_native_chrome`：kelp-ffi 每次派发前调。先比一个便宜的 key（`Session::tab_key`：tab 编号、焦点 pane、标题版本、状态，和自绘 tab 栏的 `TabBarKey` 共用），不克隆标题、不拿 pane 的锁，变了才构建 `TabsChanged`；布局和上次发的比，变了发 `TabLayoutChanged`；
+  - Swift 的调用对应 `tab_select`、`tab_close`（`close_tab_asking`）、`tab_new`、`tab_move`（`TabList::move_tab`）、`tab_renamed`（`renamed` 的 prefill 规则）、`tab_context_menu_native`、`tab_bar_context_menu_native`（`PopupMenu.at` 为 None）、`sidebar_changed`（夹范围、存状态文件，把上报的值记成已发，所以没夹过时不回声）；
+  - 状态的 tooltip 用 `TabStatus::tooltip(bypass)`，和自绘 tab 栏一样。
+- kelp-ffi：结构体、常量、三个效果、八个函数，头文件和布局、常量、签名的核对测试。
+- 测试【实测】：appcore 的 `native_*` 6 个（网格铺满、不画 tab 栏、最小尺寸只算网格、标题栏几何不算数、全屏状态照记；建窗口时发布局和空列表、没变不发、改名和选中和挪动各发一次、选中在同一次调用里发出、不在列表里的 id 和别的窗口什么都不做、Drawn 不发；agent 状态变了发、带上状态和 tooltip，没变不再发；prefill 规则；菜单的 Rename Tab 走 `BeginTabRename`、右键菜单不带位置；侧栏回报夹范围、存盘、不回声、Hide Sidebar 不做动画）；kelp-ffi 的 `native_tab_effects_have_c_forms`（JSON、布局、改名、anchor）和端到端的 `native_tabs_through_the_c_abi`（不认识的 chrome 值返回 NULL，八个调用都走一遍）。
+- 【已做】afb 复查 4a 的两条建议（2026-10-22，dev/kelp-4a-drawn-guard，ABI 不变）：
+  - Drawn 的窗口调 `kelp_tab_*`、`kelp_window_sidebar_changed` 时什么也不做，记 debug（`Session::native_call`）。之前 Drawn 下误调 `sidebar_changed` 会改侧栏并写进状态文件。测试 `drawn_chrome_ignores_native_tab_calls`。
+  - 原生 × 关在跑任务的 tab 要先问：`native_close_asks_about_a_busy_tab`。之前把 `tab_close` 改成直接关，appcore 和 ffi 的测试都抓不到。
+- 【实测】`sync_native_chrome` 没变时（打字时的情况）的耗时：临时的 ignored 单元测试，release 构建，每个 tab 一个 pane、都在 Working，连调 2 万次取平均，跑 5 轮。2026-10-22，Apple M5，loadavg 约 7.8：1 个 tab 中位数 166 ns（最小 71），10 个 676 ns，50 个 3.8 µs。大约每个 tab 70 ns，和 tab 数成正比。【推断】打一个键 Swift 调几次 `kelp_*`，50 个 tab 时每键十几 µs，相对 8.3 ms 的帧预算可以不管；以后要省，先去掉 `tab_shown` 里的 Vec。测试没提交。量的是 fake core；【事实，读代码】`tab_status`、`bypass` 只读 pane 里记的 agent 状态，不拿内核锁，【推断】所以换成真实内核耗时也一样。
 
 **5. 对齐时定下的**（2026-10-22）：
 
@@ -882,11 +942,15 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - **资源放进 bundle**：一个 Run Script 阶段（"Copy Command Line Tool and Shell Integration"）把 `kelp` 拷成 `Contents/MacOS/kelp-cli`、把 zsh 脚本拷到 `Contents/Resources/shell-integration/zsh/`。
   - 【实测】Copy Files 阶段不能改名，所以 kelp-cli 也走 Run Script。
   - 【实测】脚本沙盒（`ENABLE_USER_SCRIPT_SANDBOXING=YES`）只让读写声明过的输入输出和 `TEMP_DIR`：`ditto` 覆盖已有文件报 "Operation not permitted"，所以先 `rm` 再 `cp`；`codesign` 要在文件旁边写临时文件，所以先在 `TEMP_DIR` 里签好再拷进包。
-  - zsh 脚本逐个文件声明、逐个拷，点文件不会漏。kelp-appcore 的 `the_xcode_project_copies_every_script` 检查 pbxproj 的拷贝列表和输入输出声明跟 `shell-integration/zsh` 目录一致。
+  - zsh 脚本逐个文件声明、逐个拷，点文件不会漏。列表由生成器扫描 `shell-integration/zsh` 得到（见下一条）；kelp-appcore 的 `the_xcode_project_copies_every_script` 检查 pbxproj 的拷贝列表和输入输出声明跟这个目录一致。
   - 路径由宿主经 `kelp_app_new` 显式交给 appcore（§3.9），不再靠 `bin_dir.rs` 和 `shell_integration.rs` 按 `Contents/MacOS` 推断；winit 前端照旧推断。
   - Debug 构建也要拷：Xcode 编出来的程序在 `Kelp.app/Contents/MacOS` 里，`shell_integration` 只认 Resources 下的脚本，不回退到 crate 目录；漏拷不报错，只写一条 warn，新 tab 没有 shell integration。
   - 宿主给的路径不合格时只 warn、不回退（§3.9），所以 Xcode 的拷贝阶段漏了，Swift 进程内测试会先发现。
-- **工程文件格式**【推断】：pbxproj 不好 review、容易冲突。可选做法是用 XcodeGen（MIT）从 yaml 生成工程。它是构建期工具，要按规则问 orchestrator。v1 先手写一个最小工程，改动集中在 kelp-e2 一人手里。
+- **工程文件由脚本生成**（kelp-f6 定，2026-10-22）：`macos/Kelp.xcodeproj/project.pbxproj` 不手改，由 `scripts/gen-xcodeproj.py` 生成（只用 Python 标准库，不用 XcodeGen）。
+  - 加、删、改名 Swift 文件以后跑 `scripts/gen-xcodeproj.py`，把生成的 pbxproj 一起提交。合并时 pbxproj 冲突了，先随便取一边，合完再跑一次。
+  - 文件列表都是扫描目录、按名字排序得到的：`macos/KelpShell/*.swift` 进 KelpShell.framework，`macos/KelpShellTests/*.swift` 进测试 target，`macos/Config/*.xcconfig`，`shell-integration/zsh/*`。目录下只放平的文件，生成器不扫子目录（`KelpShell/CKelp` 是固定写进去的）。加 target、加构建阶段要改生成器本身。
+  - 对象 ID 由名字的 md5 算出，同一个文件在哪个分支生成 ID 都一样，两个分支各加一个文件，合并后重新生成就行。
+  - `macos-dev.sh`（`macos-test.sh` 也经过它）构建前先跑 `scripts/gen-xcodeproj.py --check`：pbxproj 和生成结果不一致就失败，并提示重新生成。原因是加了 Swift 文件、没重新生成时，xcodebuild 不报错，只是不编那个文件。
 - **workspace 根目录照常能跑**：`cargo build`、`cargo test`、`cargo clippy` 不涉及 Swift。
   - `kelp-ffi` 的 `crate-type = ["staticlib", "rlib"]`，rlib 供 Rust 测试用；
   - 第 5 阶段删掉 `kelp-settings-ui` 后，cargo 构建不再需要 swiftc。
@@ -979,6 +1043,147 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - 分工和顺序：kelp-99 那份（快照和去重、两个效果、tab 操作和反方向回调的 ABI、chrome 模式、appcore 测试）【推断】约 1 周，包含在 4a 的 2–2.5 周里，ABI 先定好就可以和 kelp-e2 的 Swift 部分并行。4a 开工前由 kelp-99 先把 ABI 草案写进 §3.6，排在分屏第 3 阶段之后（orchestrator 定）。
 - 4b 依赖 4a：每个窗口都用 4a 的 tab 栏。
 
+#### 第 4b 阶段：多窗口的模型（kelp-99 起草，kelp-f6 定，2026-10-22；还没写代码）
+
+现状【事实，main d256f808】：
+- Session 只有一个窗口：`window: Option<WindowState>`。非测试代码里 `self.window` 出现约 110 次，分在约 85 个函数里。
+- 前端两边都写死了一个窗口：
+  - kelp-ffi `App::attach_window` 遇到第二个窗口返回 NULL（"only one window is supported for now"）；
+  - winit 前端的 `App.window` 是 `Option`，WindowId 写死成 1。
+- kelp-ffi 的 `App.windows` 已经是列表，Swift 的 `Runtime.windows` 也是数组。
+- Session 的入口方法已经带 `WindowId`（§3.1），4b 不改它们的签名。
+
+**1. Session 按 WindowId 拆状态的范围**
+
+`window: Option<WindowState>` 改成 `windows: Vec<WindowState>`，按 id 线性找。【推断】窗口数一般是个位数，不用 HashMap。
+
+搬进 WindowState 的（现在在 Session 上，其实属于一个窗口）：
+- tab 列表 `tabs`：每个窗口一条 `TabList`，各自有活动 tab。
+- 侧栏：`sidebar`、`sidebar_drag`、`sidebar_collapsing`、`sidebar_anim`、`sidebar_toggled_at`。
+- 指针和手势：
+  - `pointer`、`pressed_close`、`tab_presses`、`tab_drag`；
+  - `grip_cursor`、`split_drag`、`divider_presses`、`focus_click`；
+  - `pixel_scroll`、`mouse`、`clicks`、`autoscroll_at`、`scrollbar`、`scroll_seen`。
+- 闪烁：`blink`、`blink_wake_at`、`text_blinking`。它们跟着窗口焦点走。
+- `view_text`：一个窗口的 view 一份。
+
+留在 Session（全局）的：
+- 队列、效果、Host；
+- 配置和重载、主题、内核工厂；
+- 修饰键、系统外观、`app_active`、Reduce Motion、双击间隔；
+- 路径、状态文件路径、IPC、bin_dir、token、prober；
+- 粘贴图片、统计；
+- Dock（`attention`、`dock_badge`）：计算时改成看所有窗口，而不只是"窗口焦点 + 活动 tab"。
+- `panes`：PaneId 已经是全局计数器，树按 TabId 存。
+
+要改的规则：
+- **TabId 改成全局唯一**。现在每个 `TabList` 有自己的 `next_id`，第二个窗口会从 0 开始撞号。改成由 Session 分配，`TabList` 只管顺序和活动 tab。这样 `panes` 按 TabId 存的树可以留在全局，以后把 tab 拖到别的窗口也不用换号（不在 4b 里做）。
+- 反查：
+  - pane → tab 用现有的 `Panes::tab_of`；
+  - tab → 窗口扫一遍各窗口的 `TabList`（【推断】个位数窗口、几十个 tab，比一遍很便宜）；
+  - 不另存索引，免得两份数据不一致。
+- `held_keys` 仍按 PaneId 存在全局。窗口失焦时，只给这个窗口里的 pane 补发松开。
+- `context_target` 留在全局（一次只有一个右键菜单），里面记上 WindowId。菜单结果回来时（`MainMsg::ContextCommand` 不带窗口）照它找窗口。
+- `inline_edit_id` 留在全局计数，结束时按 id 找窗口；sheet 的 id 本来就是进程级的（dialog.rs 的 `NEXT_ID`）。
+- 按窗口算的地方：
+  - `apply_pending_grid` 现在用唯一窗口的 grid 去 resize 所有 tab，改成每个窗口只 resize 自己的 tab；
+  - 新 tab 的配色（`new_core` 读窗口渲染器的配色）用它所在窗口的。
+- 遍历所有窗口的地方：
+  - 主题、字体、配置重载（`apply_theme`、`apply_config`、`apply_font_*`、`sync_background_opacity`）；
+  - `take_frames_wanted`（已经输出 `Vec<WindowId>`）。
+- PTY 的 Wakeup：pane 是它所在窗口的活动 tab 里的才重画那个窗口。现在只看唯一的活动 tab。
+- ⌘= 和 ⌘-（`font_size`）照旧改整个 app（kelp-f6 定）。
+
+做法：先做一步行为不变的重构，`Option` → `Vec`，`self.window` 的用处改成按 id 取，入口方法用自己的 `win`；单窗口的测试全部照过。之后再放开第二个窗口。
+
+**2. 新建窗口：`NEW_WINDOW`**
+
+- 加 `Action::NewWindow`，菜单 File 里的 New Window，⌘N。【事实】现在 ⌘N 没绑定，会交给焦点 pane 编码。
+- Rust 执行时发 app 效果 `NEW_WINDOW = 29`，ABI 版本加 1。
+  - Swift 收到后建 NSWindow 和 view，调 `kelp_window_new`（chrome 按配置填），显示，`set_titlebar`。
+  - Rust 在这个窗口第一次 `set_titlebar`（定下网格时）发现它没有 tab，就开一个 tab。第一个窗口仍由 `kelp_app_start` 开 tab，两条路不重复。
+- 新窗口第一个 tab 的工作目录：和 New Tab 用同一套规则，从 key window 的焦点 pane 取。没有 key window 时用 home。
+- `kelp_window_new` 不再拒绝第二个窗口。窗口大小沿用 Swift 的默认值；状态文件里没有窗口尺寸，4b 不加。
+- `CLOSE_WINDOW = 25` 已经预留，4b 开始用：Rust 判定一个窗口要关时发它。Swift 收到后关窗，再调 `kelp_window_free`。
+
+**3. 每个窗口的 tab 和焦点**
+
+- 每个窗口有自己的 tab 列表、活动 tab、侧栏状态。4a 的 `TABS_CHANGED`、`TAB_LAYOUT_CHANGED` 本来就是窗口效果，ABI 不变，`sync_native_chrome` 改成对每个窗口各比各的。
+- 焦点 pane 按 tab 存（`Panes` 的树），不用改。
+- **key window**：Session 记 `key_window: Option<WindowId>`，由现有的 `kelp_window_focus_changed(win, true)` 设；失焦时如果是它就清掉。只用在 Rust 自己要找"当前窗口"的地方（IPC、New Window 的工作目录），菜单和命令不用它（第 4 节）。
+- 侧栏的宽度和折叠状态：运行时每个窗口各自独立。状态文件仍是一份，记最后一次改动；新窗口按状态文件里的值开（kelp-f6 同意）。【推断】按窗口分开存要给窗口编号、还要处理窗口关掉以后的残留，4b 不值得。
+- 关最后一个 tab：现在发 `Quit`。改成"关这个窗口"（发 `CLOSE_WINDOW`）；如果它是最后一个窗口，见第 5 节。
+
+**4. 菜单命令带上窗口**（kelp-f6 定）
+
+- 【事实】现在的 `kelp_app_command` 和 `kelp_app_validate_command` 只带 app，`MainMsg::Command` 也不带窗口。
+- 加两个函数，ABI 版本加 1：
+
+```c
+uint8_t kelp_window_command(kelp_window_t win, uint32_t id, bool repeat);
+bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s *title);
+```
+
+  - 规则和 app 版一样（只发消息、下一次 tick 执行、`*title` 是借用的），只是不带 `key_window_elsewhere`：调用方就是那个窗口。
+  - Swift 的终端窗口在 responder chain 上接住菜单命令，调 `kelp_window_*`。
+  - responder chain 上没有终端窗口时（Settings 或 About 是 key、没有窗口、Dock 菜单），由 app delegate 调 `kelp_app_*`。
+- 命令表给每个命令标上范围：
+  - app 的：New Window、Settings…、Reload Configuration、Quit；
+  - 其余都是窗口的。
+- `kelp_app_*` 遇到窗口的命令照现在 `key_window_elsewhere` 的规则：不执行，校验返回 false，Close 返回 `CLOSE_KEY_WINDOW`。
+- `kelp_window_*` 遇到 app 的命令照常执行。这样 Swift 的窗口可以把所有命令都转过来，不用自己分。
+- `MainMsg::Command` 带上 `Option<WindowId>`。`CommandState` 改成对一个窗口求值：tab 数、活动 pane 的选区、侧栏、全屏都读那个窗口的。
+- 理由（kelp-f6）：
+  - responder chain 本来就知道命令是哪个窗口的；
+  - 从 Dock 菜单、Window 菜单发来的命令，以及 Settings 或 sheet 是 key 的时候，key window 都可能对不上；
+  - 切窗口瞬间 key window 为空是时序问题，测试很难稳定复现。
+- 右键菜单的命令不变：`context_target` 里记着窗口。
+
+**5. 退出和关窗口时按窗口确认**
+
+- 关窗口（点红灯，`kelp_window_close_requested`）：`close_requested(win)` 不再走退出。要不要加 Close Window 菜单项（⌘⇧W）由 kelp-e2 和菜单表一起定。
+  - 这个窗口里有任务在跑的 tab 时，在这个窗口上挂 sheet，标题 "Close window?"，正文说几个 tab 在跑。新加 `Pending::CloseWindow`，文案照 `closing.rs` 的写法。
+  - 没有任务在跑，或者确认了，就关掉这个窗口的所有 tab，发 `CLOSE_WINDOW`。
+- ⌘Q 和系统发起的退出：`busy_tab_count` 改成数所有窗口，一个确认挂在 key window 上。没有 key window 时挂在第一个窗口上（系统发起的退出本来就先发 Activate）。`kelp_app_should_terminate` 的规则不变。
+- `Pending` 不用加窗口：它存在挂着它的那个窗口的 `Sheets` 里，回报带的 sheet id 是进程级唯一的，按 id 找得到窗口。`CloseTab(TabId)` 在 TabId 全局唯一以后也不会认错。
+- 释放：一个窗口 `kelp_window_free`（`detach_window`）时，关掉这个窗口的 tab 和 pane（挂断子进程），挂着的确认按取消回答。现在的注释写的是"tab 和 pane 不动：第 1 阶段只有一个窗口"，要改。
+- 关掉最后一个窗口：4b 保持现在的行为，退出（kelp-f6 定）。也就不用处理"没有窗口时的 Dock 点击"（`applicationShouldHandleReopen`）。
+  - 【待定，以后】要不要改成关完不退出，或者做成配置项。【推断，没核实】Terminal.app、iTerm2、Ghostty 在 macOS 上默认都是关完不退出。
+
+**6. winit 前端要不要跟着支持多窗口**
+
+- 4b 不做（kelp-f6 同意）。winit 前端仍是一个窗口（WindowId 1），Session 支持多个窗口，它只用一个。
+- New Window 在 winit 前端禁用：Session 建的时候前端说明能不能开新窗口，菜单校验时用。效果到了也不处理，记 debug。
+- 理由：
+  - 第 6 阶段以后 macOS 不再用 winit 前端；
+  - 【推断】Win/Linux 的前端用什么还没定；
+  - winit 的多窗口要改它自己的事件分发和菜单，约 2–3 天【推断】，等 Win/Linux 前端定了再做。
+
+**7. 其他要跟着改的**
+
+- IPC 的 `session.list`：每个 tab 加上窗口编号；`active` 改成"是它所在窗口的活动 tab，并且那个窗口是 key window"。【推断】agent 的上报按 `KELP_PANE_ID` 找 pane，本身和窗口无关，不用改；已读、重画的判断改成看 pane 所在窗口。
+- Dock 角标和跳动：看所有窗口的 tab。
+- `kelp_window_new` 的 config 预留了"要恢复的 tab 列表"，4b 不做。
+
+**8. 分步和测试**
+
+1. 重构，行为不变（交审合进 main 以后再做第 2 步；等 4a 的 Swift 侧合进去再动 session.rs，免得冲突，kelp-f6 定）：`Option<WindowState>` → `Vec`；第 1 节的字段搬进 WindowState；TabId 全局分配。全部现有测试照过。【推断】约 3 天，改动大部分是机械的，`self.window` 的约 110 处一处处改。
+2. 放开第二个窗口：
+   - `kelp_window_new` 不再拒绝；`NEW_WINDOW` 效果和 `Action::NewWindow`；`kelp_window_command`、`kelp_window_validate_command` 和命令的范围；`key_window`；
+   - 关窗口和关最后一个 tab 发 `CLOSE_WINDOW`；退出数所有窗口。
+   - ABI 版本加 1。【推断】约 2 天。
+3. 测试：
+   - appcore 开两个离屏窗口：
+     - 各自的 tab 和活动 tab 互不影响；TabId 不撞号；
+     - 菜单校验和命令跟着调用的窗口走；`kelp_app_*` 不执行窗口的命令；
+     - 关有任务的窗口只问这个窗口的 tab，退出时数所有窗口；
+     - 一个窗口改侧栏不影响另一个；
+     - 配置重载和主题改到两个窗口；
+     - Wakeup 只重画 pane 所在的窗口。
+   - kelp-ffi：ffi.rs 端到端开两个窗口、关一个。
+   - Swift：kelp-e2 写进程内测试。
+4. kelp-e2 的 Swift 部分：处理 `NEW_WINDOW` 和 `CLOSE_WINDOW`，管多个 window controller，Window 菜单。ABI 定了就能并行。
+
 **第 0 阶段的 7 步**（kelp-99 定，每步单独合进 main）：
 
 1. 建空的 `kelp-appcore` crate，同时加上依赖检查（不含 winit、objc2-app-kit）。
@@ -1048,6 +1253,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - kelp-core 的 `TerminalCore` 加 `measure_text`，按当前 2027 状态返回每簇的结束字节和宽度；
   - kelp-vt 把 `extend_cluster` 里算宽度的部分抽成纯函数，`print` 和 `measure_text` 共用；alacritty 后端按它自己的逐字符宽度实现；
   - appcore 收到预编辑时调一次，结果随预编辑交给 kelp-render；kelp-render 的 `compose()` 用给定的簇，去掉 unicode-width 依赖。
+  - 【已做】2026-10-22，dev/kelp-preedit-clusters：kelp-render 那段 kelp-b1 做（`Preedit::clusters`，没量过时 debug 下断言）；appcore 在 `Session::ime_preedit` 里持内核锁量一次，组字途中 2027 变了不重算。测试 `preedit_clusters_come_from_the_core` 用真的 kelp-vt，量出的簇进了 view，画一帧走到 compose。
 - 【推断】约 2.5 人天：kelp-vt 1 天（kelp-7e），kelp-core 0.5 小时，appcore 0.5 天（kelp-99），kelp-render 0.5 天（kelp-b1）。
 
 【推断】合计约 12–16 人周，其中第 4 阶段（4a 加 4b）占的比例最大；4a 是原生 tab 栏和侧栏，约 2–2.5 周，4b 多窗口约 1–1.5 周。kelp-7e（vt）基本不受影响，只有第 2 阶段要配合：预编辑的宽度改由内核给出（`measure_text`，见上），约 1 天。
@@ -1105,6 +1311,18 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - 标题栏：拖 tab 栏空白处能移动窗口；双击空白处按系统设置缩放（或最小化）。
 - shell integration：`print -r -- $KELP_SHELL_INTEGRATION $KELP_BIN_DIR` 两个都有值；`kelp --help` 能跑。
 - 外观：主题跟随系统时，切换系统的浅色和深色，Kelp 跟着变。
+- 减少透明度（ABI 8）：配置里写 `[window]` `background_opacity = 0.8`。系统设置 → 辅助功能 → 显示 → 打开"减少透明度"：背景马上变成不透明，关掉后恢复半透明。绿灯进全屏：全屏里不透明，退出后恢复。全屏动画期间看背景是透明还是不透明，记下看不看得出差别（【推断】Native 下进全屏动画一开始就切成不透明，Drawn 下要等标题栏报 `fullscreen`）。
+- 拖放（ABI 6）：
+  - 从 Finder 拖一个文件到提示符上松开：粘进完整路径，不自动回车。再拖几个文件，其中一个文件名带空格：路径之间用空格分开，文件名里的空格前有反斜杠。
+  - 分屏以后拖到不是焦点的那个 pane 上：粘进松手处的 pane，焦点留在原来的 pane。
+  - 从浏览器的地址栏或页面上拖一个链接进来：粘进链接的地址。【待验证】如果某个浏览器拖链接时只带 URL、不带文字，指针不会带 + 号，记下是哪个浏览器。
+  - 从别的 app（备忘录、浏览器）拖一段文字进来：文字粘进去。拖多行文字、并且没开 bracketed paste 时（比如在 `cat` 里），先挂确认 sheet。
+  - 拖到 Kelp 上方时指针带 + 号；从 Mail 拖附件、从照片拖照片时不带，松开后什么也不粘。从浏览器拖一张图片：记下粘进了什么（【推断】浏览器通常同时带图片地址的文字，会粘进地址）。
+  - 落在 tab 栏上，或者另一个 tab 的标签上：粘进当前 tab 的焦点 pane，不切 tab。
+  - 文件名带换行的文件（在终端里用 `touch $'/tmp/a\nb'` 建）：粘进来的是 `$'…'` 形式，前面加 `ls ` 回车能找到这个文件。
+  - 有确认 sheet 开着时（比如先拖一段多行文字进 `cat`，不回答）再拖文件进来：指针不带 + 号，松开后弹回，什么都不粘。
+  - Kelp 在后台时从 Finder 拖文件进去：照样粘进去。记下 Kelp 有没有跳到前台（【推断】不会：Swift 和 Rust 都不激活 app）。
+  - 就地改 tab 名字时拖一段文字到输入框上：文字进输入框，不进终端。
 - 退出和关窗（第二组）：
   - 空闲时 ⌘Q：直接退出，不问。
   - 跑 `while :; do date; sleep 1; done`，按 ⌘Q：窗口上挂出确认 sheet（不是屏幕中间的对话框）；sheet 开着时 `date` 的输出照常刷新（modalPanel mode 下 tick 在跑）；Esc 取消、回车不确认；点 Cancel 后照常运行，再 ⌘Q 点 Quit 后退出。
@@ -1135,6 +1353,26 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - 听写（系统设置里打开了的话）：组字时切 tab 以后先不打字，直接按 fn 听写，说的话出现在新 tab 里。再把听写快捷键改成"按两下 Control"做一次：【推断】第一次听写的文字会被丢，记下实际结果。
   - 长按字母：在提示符后按住 `a` 两秒，连续打出一串 `a`，不弹重音字符的选择框。
   - ⌘ 组合键松开：`printf '\e[>3u'; cat -v` 打开 kitty 键盘协议（报告按下和松开），按一下 ⌘J，应该看到两段序列，第二段带 `:3`（松开）；⌃C 结束后跑 `printf '\e[<u'` 恢复。⌘J 没有被 Kelp 占用（【事实】`commands.rs` 的命令表里没有 ⌘J）。
+- 菜单（第四组）：
+  - 菜单栏有 Kelp、Shell、Edit、View、Window，快捷键显示在项的右边。About Kelp 弹出关于面板；Hide Kelp（⌘H）、Hide Others（⌥⌘H）、Show All 正常；Window 菜单末尾有窗口列表。
+  - View 菜单里只有一个 Enter Full Screen：AppKit 没有再自动加一个（kelp.h 里记的待验证项）。进入全屏以后，这一项的标题变成 Exit Full Screen。侧栏那一项的标题同样在 Hide Sidebar 和 Show Sidebar 之间跟着变。
+  - 菜单上标了快捷键的项各按一次，执行的都是那一项。找一对只差 Shift 的（菜单里看），两个各按一次，不互相抢。
+  - 没有选区时 Edit 菜单的 Copy 是灰的。
+  - 有任务在跑时按住 ⌘Q 不放：只挂出一个确认 sheet。
+  - 打开 About Kelp，让它在前面，按 ⌘W：关掉的是关于面板，终端窗口还在。关于面板在前面时按 ⌘T：不开新 tab。
+  - 打开 Kelp → Services：没有选区时，接受文字的服务不出现或者是灰的。选中一段文字以后再打开，用一个接受文字的服务（比如 New Note With Selection 之类，装了哪个用哪个），收到的文字和选区一致。
+  - ⌘.、⌃↩、⌃/ 交给终端，不被吞掉：`printf '\e[>3u'; cat -v` 打开 kitty 键盘协议，三个键各按一次，每个都能看到序列；⌃C 结束后跑 `printf '\e[<u'` 恢复。
+- 右键菜单（第四组）：
+  - 在 tab 上右键、在网格上右键（有选区和没有选区各一次）、Ctrl+点击：都弹出菜单，左上角在指针处，能不能用的状态对。选 Copy 以后可以粘贴。
+  - 一边跑 `while :; do date; sleep 0.2; done`，一边打开右键菜单停在那里：输出照常刷新。
+  - 指针放在链接上打开右键菜单，再按 Esc 关掉：链接的下划线和指针形状马上恢复，不用先动一下鼠标。
+- 就地改名（第四组）：
+  - 双击 tab 标题：出现输入框，文字全选，位置和 tab 标题对齐。
+  - 结束方式：Return 提交，Tab 提交，Esc 取消，点终端区域提交，用快捷键切 tab 也提交。
+  - 编辑时 ⌘A、⌘C、⌘V、⌘Z 作用在输入框里，⌘← 和 ⌘→ 在输入框里移动光标，不执行 Kelp 的命令。
+  - 编辑时用鼠标点 Edit > Paste：粘进输入框，不粘进终端。打几个字以后用鼠标点 Edit > Undo：撤销的是输入框里的输入。
+  - 用拼音在输入框里打中文：候选窗贴在输入框旁边，选词以后文字进输入框，不进终端。
+  - 编辑时让这个 tab 自己结束（另开终端 `pkill -f "sleep 600"`）：输入框消失，app 照常可用。
 
 ## 6. 风险和要先做的小验证
 
@@ -1161,7 +1399,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 
 1. **crate 名**：`kelp-appcore`、`kelp-ffi`，照 §2.2 的提案。
 2. **头文件**：手写 `include/kelp.h`，加布局断言和枚举比对测试（§3.8）。不用 cbindgen 和 uniffi。
-3. **Xcode 工程**：先不用 XcodeGen，手写一个最小的 pbxproj，只由 kelp-e2 改。合并冲突真成问题时再评估。
+3. **Xcode 工程**：先不用 XcodeGen，手写一个最小的 pbxproj，只由 kelp-e2 改。合并冲突真成问题时再评估。2026-10-22 改为由 `scripts/gen-xcodeproj.py` 生成，谁加文件谁生成（§4.1）。
 4. **负责人**：
    - 第 0 阶段：kelp-99 主导，kelp-e2 配合；
    - 第 1 阶段：kelp-e2 负责 Swift 和工程，kelp-99 负责 kelp-ffi，kelp-b1 负责 Renderer 接受 `SurfaceTargetUnsafe` 和 resize 时同步画帧；

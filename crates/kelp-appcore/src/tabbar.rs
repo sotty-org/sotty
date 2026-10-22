@@ -521,14 +521,15 @@ pub fn tooltip_at(
         .and_then(|(_, &tip)| tip)
 }
 
-/// agent 把状态放进标题开头，tab 上已经有状态图标了，去掉它们：盲文 spinner（U+2800–U+28FF）、
-/// 空闲时的 ✳；Claude Code 2.1.304 起工作时是 ◐/◑（每 960 ms 换一次，调查员静态读 2.1.308
-/// 打包的 JS 得到，没有运行验证）。
 /// 标题最多保留这么多个字符，再长 tab 和窗口标题都放不下。
 pub const MAX_TITLE_CHARS: usize = 256;
 
 /// 用 [`crate::sanitize::clean`] 去掉看不见的字符（它们能让标题倒着显示、伪装成别的内容），
 /// 再去掉 agent 放在开头的状态字形，最多保留 [`MAX_TITLE_CHARS`] 个字符。
+///
+/// agent 把状态放进标题开头，tab 上已经有状态图标了，去掉它们：盲文 spinner（U+2800–U+28FF）、
+/// 空闲时的 ✳；Claude Code 2.1.304 起工作时是 ◐/◑（每 960 ms 换一次，调查员静态读 2.1.308
+/// 打包的 JS 得到，没有运行验证）。
 pub fn display_title(raw: &str) -> String {
     let clean = crate::sanitize::clean(raw, usize::MAX);
     clean

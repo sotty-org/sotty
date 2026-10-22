@@ -23,9 +23,22 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     private(set) var imeRect: NSRect?
     private var keyUpMonitor: Any?
     private var dialogs: DialogPresenter!
+    private weak var runtime: Runtime?
+    /// 正在就地改名的输入框和它的编号（BEGIN_INLINE_EDIT）。结束时的回调也清它。
+    private var inlineEdit: (id: UInt64, field: InlineField)?
+    /// 就地编辑结束了：提交时带文字，取消时 nil（kelp_inline_edit_ended）。测试换成记录的闭包。
+    lazy var inlineEditEnded: @MainActor (UInt64, String?) -> Void = { [weak runtime] id, text in
+        guard let app = runtime?.app else { return }
+        // 文字里有 NUL 时 withCString 会在那里截断；tab 名字里不会有，不另外处理。
+        if let text {
+            text.withCString { kelp_inline_edit_ended(app, id, $0) }
+        } else {
+            kelp_inline_edit_ended(app, id, nil)
+        }
+    }
 
     /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
-    /// runtime 给对话框回报用。
+    /// runtime 给对话框、右键菜单和就地编辑回报用。
     init(contentSize: NSSize, runtime: Runtime?) {
         // 透明标题栏、内容铺满：标题栏这一条显示 Rust 画的 tab 栏；标题文字隐藏，但标题照样设，
         // Window 菜单和 Mission Control 要用（和 winit 前端一样，kelp-shell.md §2）。
@@ -36,6 +49,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             defer: false)
         view = TerminalView(frame: NSRect(origin: .zero, size: contentSize))
         super.init()
+        self.runtime = runtime
         window.title = "Kelp"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
@@ -89,6 +103,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             kelp_window_free(handle)
         }
         dialogs.dismissAll()
+        // Rust 那边窗口已经没了，不回报。
+        inlineEdit?.field.abandon()
+        inlineEdit = nil
         if let keyUpMonitor {
             NSEvent.removeMonitor(keyUpMonitor)
             self.keyUpMonitor = nil
@@ -171,6 +188,39 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     func keyBegan() {
         guard let handle else { return }
         kelp_window_key_began(handle)
+    }
+
+    var hasSelection: Bool {
+        guard let handle else { return false }
+        return kelp_window_has_selection(handle)
+    }
+
+    func selectionText() -> String? {
+        guard let handle else { return nil }
+        let text = kelp_window_selection_text(handle)
+        defer { kelp_string_free(text) }
+        return text.ptr == nil ? nil : Clipboard.string(text)
+    }
+
+    func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool {
+        guard let handle else { return false }
+        // 文件系统表示只在闭包里有效：各拷一份 C 字符串，调完释放。路径里不会有 NUL。
+        let copies = urls.map { $0.withUnsafeFileSystemRepresentation { $0.flatMap { strdup($0) } } }
+        defer { copies.forEach { free($0) } }
+        let paths = copies.map { UnsafePointer($0) }
+        return paths.withUnsafeBufferPointer {
+            Self.dropFilesC(handle, point.x, point.y, $0.baseAddress, $0.count)
+        }
+    }
+
+    /// kelp_window_drop_files。测试换成读回路径数组的闭包：真库没开 tab 时一律拒收，看不出交了什么。
+    static var dropFilesC: (kelp_window_t, Double, Double, UnsafePointer<UnsafePointer<CChar>?>?, Int) -> Bool =
+        kelp_window_drop_files
+
+    /// 文字里有 NUL 时 withCString 会在那里截断（C 字符串），拖进来的文字里几乎不会有，不另外处理。
+    func dropText(_ text: String, at point: CGPoint) -> Bool {
+        guard let handle else { return false }
+        return text.withCString { kelp_window_drop_text(handle, point.x, point.y, $0) }
     }
 
     /// 本地 keyUp 监视器：这个窗口的 view 是第一响应者、按着 ⌘ 时，自己交给 view，返回 true
@@ -257,11 +307,76 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             dialogs.dismiss(id: data.id)
         case KELP_EFFECT_IME_CANCEL:
             view.cancelComposition()
+        case KELP_EFFECT_POPUP_MENU:
+            let popup = data.popup_menu
+            popUpMenu(json: Clipboard.data(popup.json), x: popup.x, y: popup.y)
+        case KELP_EFFECT_BEGIN_INLINE_EDIT:
+            // 指向的结构和里面的 text 只在这次回调期间有效：先拷下来。
+            if let edit = data.inline_edit { beginInlineEdit(edit.pointee) }
+        case KELP_EFFECT_END_INLINE_EDIT:
+            endInlineEdit(id: data.inline_edit_end.id, keep: data.inline_edit_end.keep)
         default:
             // SET_BACKDROP（第 4a 阶段）。
             return false
         }
         return true
+    }
+
+    // MARK: 右键菜单和就地改名
+
+    /// 不在派发里弹：popUp 会转嵌套的 run loop，期间 tick 产生的效果（包括 REQUEST_FRAME）要等它
+    /// 返回才派发，终端停止刷新（kelp.h 的 POPUP_MENU）。
+    private func popUpMenu(json: Data, x: Double, y: Double) {
+        Runtime.nextTurn { [weak self] in
+            guard let self, self.handle != nil,
+                let menu = ContextMenu(
+                    json: json,
+                    onSelect: { [weak runtime = self.runtime] id in
+                        if let app = runtime?.app { kelp_app_context_command(app, id) }
+                    })
+            else { return }
+            menu.popUp(in: self.view, x: x, y: y)
+            // 菜单跟踪期间 view 收不到移动：按指针现在的位置补一次，链接下划线和指针形状才会更新。
+            let p = self.view.convert(self.window.mouseLocationOutsideOfEventStream, from: nil)
+            self.mouseMove(
+                at: CGPoint(x: p.x, y: self.view.bounds.height - p.y),
+                mods: KeyTranslation.mods(NSEvent.modifierFlags))
+        }
+    }
+
+    private func beginInlineEdit(_ edit: kelp_inline_edit_s) {
+        let id = edit.id
+        // 上一个应该已经结束了（Session 先提交再开始）；万一还在，移走输入框、按取消回报一次，免得
+        // Rust 一直等它的结果、那个 tab 的标题一直不画（和 winit 前端一样）。
+        if let stale = inlineEdit {
+            inlineEdit = nil
+            stale.field.abandon()
+            inlineEditEnded(stale.id, nil)
+        }
+        let r = edit.rect
+        let font = NSFont.systemFont(
+            ofSize: CGFloat(edit.font_size), weight: NSFont.Weight(CGFloat(edit.font_weight)))
+        // 挂不上（view 不在窗口里）时 begin 当场回调取消，也就是在这次效果回调里回报。
+        let field = InlineField.begin(
+            in: view, rect: NSRect(x: r.x, y: r.y, width: r.w, height: r.h), font: font,
+            text: Clipboard.string(edit.text)
+        ) { [weak self] outcome in
+            guard let self else { return }
+            if self.inlineEdit?.id == id { self.inlineEdit = nil }
+            switch outcome {
+            case let .commit(text): self.inlineEditEnded(id, text)
+            case .cancel: self.inlineEditEnded(id, nil)
+            }
+        }
+        if let field { inlineEdit = (id, field) }
+    }
+
+    /// keep：照常提交（回调照常回报）；否则移走输入框、不回报（tab 被关了）。id 对不上或者已经
+    /// 结束了什么也不做。
+    private func endInlineEdit(id: UInt64, keep: Bool) {
+        guard let edit = inlineEdit, edit.id == id else { return }
+        inlineEdit = nil
+        if keep { edit.field.commit() } else { edit.field.abandon() }
     }
 
     /// 有 display link 时在下一个 vsync 画；没有时同一轮 run loop 里的请求合成一次，在下一轮画。

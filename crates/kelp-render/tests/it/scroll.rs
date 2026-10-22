@@ -147,10 +147,7 @@ fn scroll_down_and_preedit_follow_content() {
     let mut snap = base();
     snap.cursor.point = ViewPoint { row: 4, col: 8 };
     let mut pane = PaneView::default();
-    let preedit = Preedit {
-        text: "zhong".into(),
-        cursor: Some((5, 5)),
-    };
+    let preedit = crate::preedit("zhong", Some((5, 5)));
     pane.set_preedit(Some(preedit.clone()));
     draw(&mut r, &mut pane, &mut snap);
     // 反向滚动（内容下移 2 行，顶部露出 2 行），光标留在原处

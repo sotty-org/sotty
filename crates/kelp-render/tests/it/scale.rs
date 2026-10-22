@@ -12,7 +12,7 @@ use kelp_core::{
 };
 use kelp_render::ui::{Icon, Rect, RectStyle, Rgba, TextLayout, TextStyle, UiFont, UiList, Weight};
 use kelp_render::{
-    FontConfig, FrameOutcome, GlyphConfig, GpuContext, PaneView, Preedit, RenderConfig, Renderer,
+    FontConfig, FrameOutcome, GlyphConfig, GpuContext, PaneView, RenderConfig, Renderer,
 };
 
 /// 窗口的逻辑尺寸
@@ -163,10 +163,7 @@ impl Scene {
     fn new(selection: bool, preedit: bool) -> Scene {
         let mut pane = PaneView::default();
         if preedit {
-            pane.set_preedit(Some(Preedit {
-                text: "拼音".into(),
-                cursor: None,
-            }));
+            pane.set_preedit(Some(crate::preedit("拼音", None)));
         }
         Scene { pane, selection }
     }

@@ -11,13 +11,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kelp_appcore::chrome::{self, ChromeMode, TabPlacement};
 use kelp_appcore::commands::{self, Elsewhere};
 use kelp_appcore::dialog::{Answer, SheetSpec};
-use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, WindowEffect};
+use kelp_appcore::host::{
+    AppEffect, CursorShape, Effect, EffectQueue, NativeTab, TabLayout, WindowEffect,
+};
 use kelp_appcore::main_queue::{MainSender, Waker};
 use kelp_appcore::paths::Paths;
 use kelp_appcore::session::{MainMsg, Session};
 use kelp_appcore::spec::CommandId;
+use kelp_appcore::tabbar::TabStatus;
+use kelp_appcore::tabs::TabId;
 use kelp_appcore::view_text::ViewText;
 use kelp_appcore::window::WindowId;
 use kelp_appcore::{config, sanitize, setup};
@@ -327,6 +332,7 @@ impl App {
         target: kelp_appcore::window::SurfaceTargetUnsafe,
         size_pt: (f64, f64),
         scale: f64,
+        mode: ChromeMode,
         ud: *mut c_void,
     ) -> Option<WindowId> {
         if !self.appearance_given.get() {
@@ -347,7 +353,7 @@ impl App {
         );
         // SAFETY: 调用方保证 target 活到 detach_window。
         let attached = self.with_session(None, |s| {
-            Some(unsafe { s.attach_window(id, target, px, scale) })
+            Some(unsafe { s.attach_window(id, target, px, scale, mode) })
         })?;
         if let Err(err) = attached {
             error!("kelp_window_new: {err:#}");
@@ -491,6 +497,8 @@ impl App {
         let mut frames = self.frames.take();
         loop {
             let taken = self.with_session(false, |s| {
+                // 原生 tab 栏：每次派发前比一次，变了才发（macos-shell.md §3.6 第 4a 阶段）。
+                s.sync_native_chrome();
                 EffectQueue::drain(s, |s| s.effects(), |_, effect| batch.push(effect));
                 if batch.is_empty() {
                     s.take_frames_wanted(&mut frames);
@@ -671,6 +679,46 @@ fn sheet_json(sheet: &SheetSpec) -> String {
     .to_string()
 }
 
+/// TABS_CHANGED 的 JSON（`include/kelp.h`）。标题原样给，可能带路径、主机名，只在这次回调里用。
+fn tabs_json(tabs: &[NativeTab], active: Option<TabId>) -> String {
+    let status = |s: TabStatus| match s {
+        TabStatus::Working => "working",
+        TabStatus::Blocked(_) => "blocked",
+        TabStatus::Done => "done",
+        TabStatus::DoneSeen => "done_seen",
+        TabStatus::Error => "error",
+    };
+    let tabs: Vec<_> = tabs
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "id": t.id.get(),
+                "title": t.title,
+                "status": t.status.map(status),
+                "tooltip": t.tooltip,
+                "exited": t.exited,
+            })
+        })
+        .collect();
+    serde_json::json!({ "active": active.map(TabId::get), "tabs": tabs }).to_string()
+}
+
+/// TAB_LAYOUT_CHANGED 的数据。
+fn tab_layout(l: &TabLayout) -> abi::KelpTabLayout {
+    abi::KelpTabLayout {
+        position: match l.placement {
+            TabPlacement::Top => abi::TAB_POSITION_TOP,
+            TabPlacement::Left => abi::TAB_POSITION_LEFT,
+            TabPlacement::Right => abi::TAB_POSITION_RIGHT,
+        },
+        collapsed: l.collapsed,
+        sidebar_glass: l.sidebar_glass,
+        width: l.width,
+        min_width: chrome::MIN_SIDEBAR,
+        max_width: chrome::MAX_SIDEBAR,
+    }
+}
+
 /// 效果的数据借用的东西：JSON，和 BEGIN_INLINE_EDIT 的指针指着的结构。派发时放在栈上，活到
 /// 回调结束。
 struct Scratch {
@@ -768,10 +816,16 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
         }
         WindowEffect::PopupMenu { items, at, facts } => {
             scratch.json = menu::popup_json(items, *facts);
+            let (x, y) = at.unwrap_or_default();
             d.popup_menu = abi::KelpPopupMenu {
-                x: at.0,
-                y: at.1,
+                x,
+                y,
                 json: KelpString::borrow(scratch.json.as_bytes()),
+                anchor: if at.is_some() {
+                    abi::MENU_ANCHOR_VIEW
+                } else {
+                    abi::MENU_ANCHOR_SAVED
+                },
             };
             abi::EFFECT_POPUP_MENU
         }
@@ -798,6 +852,19 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
                 keep: *keep,
             };
             abi::EFFECT_END_INLINE_EDIT
+        }
+        WindowEffect::TabsChanged { tabs, active } => {
+            scratch.json = tabs_json(tabs, *active);
+            d.string = KelpString::borrow(scratch.json.as_bytes());
+            abi::EFFECT_TABS_CHANGED
+        }
+        WindowEffect::TabLayoutChanged(l) => {
+            d.tab_layout = tab_layout(l);
+            abi::EFFECT_TAB_LAYOUT_CHANGED
+        }
+        WindowEffect::BeginTabRename(tab) => {
+            d.id = tab.get();
+            abi::EFFECT_BEGIN_TAB_RENAME
         }
     };
     (tag, d)
@@ -1010,6 +1077,104 @@ mod tests {
         assert!(unsafe { d.string }.ptr.is_null());
     }
 
+    /// 原生 tab 栏的三个效果：tab 列表是 JSON，布局带上侧栏宽度的范围，改名带 tab 的编号；
+    /// 不带位置的右键菜单是 SAVED。
+    #[test]
+    fn native_tab_effects_have_c_forms() {
+        use kelp_appcore::context_menu::{self, Facts};
+
+        let mut scratch = Scratch::default();
+        let tabs = WindowEffect::TabsChanged {
+            tabs: vec![
+                NativeTab {
+                    id: TabId::from_raw(3),
+                    title: "zsh".into(),
+                    status: None,
+                    tooltip: None,
+                    exited: true,
+                },
+                NativeTab {
+                    id: TabId::from_raw(u64::MAX),
+                    title: "claude".into(),
+                    status: Some(TabStatus::Blocked(None)),
+                    tooltip: Some("Waiting for you"),
+                    exited: false,
+                },
+                NativeTab {
+                    id: TabId::from_raw(7),
+                    title: String::new(),
+                    status: Some(TabStatus::DoneSeen),
+                    tooltip: Some("Done"),
+                    exited: false,
+                },
+            ],
+            active: Some(TabId::from_raw(u64::MAX)),
+        };
+        let (tag, d) = window_effect(&tabs, &mut scratch);
+        assert_eq!(tag, abi::EFFECT_TABS_CHANGED);
+        // SAFETY: TABS_CHANGED 填的是 string，借自 scratch。
+        let json = unsafe { std::slice::from_raw_parts(d.string.ptr, d.string.len) };
+        let json: serde_json::Value = serde_json::from_slice(json).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "active": u64::MAX,
+                "tabs": [
+                    {"id": 3, "title": "zsh", "status": null, "tooltip": null, "exited": true},
+                    {"id": u64::MAX, "title": "claude", "status": "blocked",
+                     "tooltip": "Waiting for you", "exited": false},
+                    {"id": 7, "title": "", "status": "done_seen", "tooltip": "Done",
+                     "exited": false},
+                ],
+            })
+        );
+        let empty = WindowEffect::TabsChanged {
+            tabs: Vec::new(),
+            active: None,
+        };
+        let (_, d) = window_effect(&empty, &mut scratch);
+        let json = unsafe { std::slice::from_raw_parts(d.string.ptr, d.string.len) };
+        assert_eq!(json, br#"{"active":null,"tabs":[]}"#);
+
+        let layout = WindowEffect::TabLayoutChanged(TabLayout {
+            placement: TabPlacement::Right,
+            collapsed: true,
+            sidebar_glass: false,
+            width: 250.0,
+        });
+        let (tag, d) = window_effect(&layout, &mut scratch);
+        assert_eq!(tag, abi::EFFECT_TAB_LAYOUT_CHANGED);
+        // SAFETY: TAB_LAYOUT_CHANGED 填的是 tab_layout。
+        assert_eq!(
+            unsafe { d.tab_layout },
+            abi::KelpTabLayout {
+                position: abi::TAB_POSITION_RIGHT,
+                collapsed: true,
+                sidebar_glass: false,
+                width: 250.0,
+                min_width: chrome::MIN_SIDEBAR,
+                max_width: chrome::MAX_SIDEBAR,
+            }
+        );
+
+        let (tag, d) = window_effect(
+            &WindowEffect::BeginTabRename(TabId::from_raw(9)),
+            &mut scratch,
+        );
+        assert_eq!(tag, abi::EFFECT_BEGIN_TAB_RENAME);
+        // SAFETY: BEGIN_TAB_RENAME 填的是 id。
+        assert_eq!(unsafe { d.id }, 9);
+
+        let saved = WindowEffect::PopupMenu {
+            items: context_menu::bar_menu(TabPlacement::Top),
+            at: None,
+            facts: Facts::default(),
+        };
+        let (_, d) = window_effect(&saved, &mut scratch);
+        // SAFETY: POPUP_MENU 填的是 popup_menu。
+        assert_eq!(unsafe { d.popup_menu }.anchor, abi::MENU_ANCHOR_SAVED);
+    }
+
     /// 右键菜单：位置原样（逻辑 pt），项是 JSON；就地改名：指针指着 scratch 里的结构，文字借自
     /// 效果；结束只带 id 和 keep。
     #[test]
@@ -1019,14 +1184,14 @@ mod tests {
         let mut scratch = Scratch::default();
         let popup = WindowEffect::PopupMenu {
             items: context_menu::grid_menu(false),
-            at: (12.5, 40.0),
+            at: Some((12.5, 40.0)),
             facts: Facts::default(),
         };
         let (tag, d) = window_effect(&popup, &mut scratch);
         assert_eq!(tag, abi::EFFECT_POPUP_MENU);
         // SAFETY: POPUP_MENU 填的是 popup_menu，json 借自 scratch。
         let p = unsafe { d.popup_menu };
-        assert_eq!((p.x, p.y), (12.5, 40.0));
+        assert_eq!((p.x, p.y, p.anchor), (12.5, 40.0, abi::MENU_ANCHOR_VIEW));
         let bytes = unsafe { std::slice::from_raw_parts(p.json.ptr, p.json.len) };
         let items: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(items[0]["title"], "Copy", "{items}");

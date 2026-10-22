@@ -65,7 +65,8 @@ final class Runtime {
             surface: Unmanaged.passUnretained(view.metalLayer).toOpaque(),
             width: view.bounds.width,
             height: view.bounds.height,
-            scale: view.scale)
+            scale: view.scale,
+            chrome: UInt32(KELP_CHROME_DRAWN.rawValue))
         // 先放进列表：kelp_window_new 里就会派发带这个 win_ud 的效果。
         windows.append(controller)
         guard
@@ -107,6 +108,28 @@ final class Runtime {
 
     private func invalidate() {
         context.driver?.invalidate()
+    }
+
+    // MARK: 菜单
+
+    /// 菜单栏的 JSON（kelp_app_menu_spec）。解不开时返回 nil。
+    func menuSpec() -> MenuBarSpec? {
+        guard let app else { return nil }
+        let json = kelp_app_menu_spec(app)
+        defer { kelp_string_free(json) }
+        return MenuBarSpec(json: Clipboard.data(json))
+    }
+
+    /// key window 是终端窗口以外的窗口（设置窗口、About）。终端窗口上挂的 sheet 不算，没有 key
+    /// window（app 不在前台时点菜单栏）也不算（kelp.h 的 kelp_app_command）。
+    func keyWindowIsElsewhere() -> Bool {
+        Self.isElsewhere(NSApp.keyWindow, terminals: windows.map(\.window))
+    }
+
+    static func isElsewhere(_ key: NSWindow?, terminals: [NSWindow]) -> Bool {
+        guard let key else { return false }
+        let owner = key.sheetParent ?? key
+        return !terminals.contains { $0 === owner }
     }
 
     // MARK: app 效果
@@ -203,6 +226,25 @@ final class Runtime {
         clipboard_read_png: { _, refused in Clipboard.readPNG(.general, refused: refused) },
         free_string: { _, s in Clipboard.free(s) },
         clipboard_write: { _, text in Clipboard.write(.general, text: text) })
+}
+
+extension Runtime: MenuCommands {
+    func perform(_ id: UInt32, isRepeat: Bool) {
+        guard let app else { return }
+        let reply = kelp_app_command(app, id, isRepeat, keyWindowIsElsewhere())
+        if kelp_command_e(rawValue: UInt32(reply)) == KELP_COMMAND_CLOSE_KEY_WINDOW {
+            // ⌘W 关在前面的那个窗口（设置窗口、About）。
+            NSApp.keyWindow?.performClose(nil)
+        }
+    }
+
+    func validate(_ id: UInt32) -> (enabled: Bool, title: String?) {
+        guard let app else { return (false, nil) }
+        var title = kelp_string_s(ptr: nil, len: 0)
+        let enabled = kelp_app_validate_command(app, id, keyWindowIsElsewhere(), &title)
+        // 借用的，只到下一次调 kelp_* 之前有效：当场拷下来，不 kelp_string_free。
+        return (enabled, title.ptr == nil ? nil : Clipboard.string(title))
+    }
 }
 
 extension NSAppearance {

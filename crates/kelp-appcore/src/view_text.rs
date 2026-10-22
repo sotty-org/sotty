@@ -1,8 +1,9 @@
 //! 给窗口视图的扩展（Services、无障碍）提供文字：活动 pane
-//! 最近一次画出来的可见文本，和内核里的选区。
+//! 最近一次画出来的可见文本和有没有选区，以及内核里的选区文字。
 //!
-//! 可见文本读的是 pane 自己的那份快照（[`Pane::shared_snapshot`]），不另外向内核取：内核按
-//! 快照的 `source` 做增量，换一份快照去取，渲染端那份下一帧就得整份重写。
+//! 可见文本和有没有选区读的是 pane 自己的那份快照（[`Pane::shared_snapshot`]），不另外向内核取：
+//! 内核按快照的 `source` 做增量，换一份快照去取，渲染端那份下一帧就得整份重写；也不用在主线程上
+//! 等内核锁。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -38,14 +39,19 @@ impl ViewText {
         core.lock().selection_text().filter(|text| !text.is_empty())
     }
 
-    /// 有没有选区，不拼选区文本（AppKit 判断 Services 能不能用时可能频繁地问）。只选中了空白
-    /// 时这里是 true、[`selection`](Self::selection) 是 None：Services 菜单亮着，选了也没有
-    /// 文字可发。为了便宜，接受这一点不一致。
+    /// 有没有选区：最近一次画出来的快照里有没有（[`RenderSnapshot::selection`]），不拿内核锁。
+    /// AppKit 判断 Services 能不能用（`validRequestor`）时在主线程上频繁地问，子进程大量输出时
+    /// 等内核锁会卡住主线程。为了便宜，接受和内核的 `has_selection` 有这些不一致：
+    /// - 落后一帧：选中、清掉以后要等下一帧画出来才变；窗口没在画时停在最后画的那一帧。
+    /// - 选区整个滚出了视口时是 false（快照里的选区截在视口里）：Services 菜单不亮，Copy 照常。
+    /// - 只选中了空白时是 true、[`selection`](Self::selection) 是 None：Services 菜单亮着，
+    ///   选了也没有文字可发。
     pub fn has_selection(&self) -> bool {
         let active = self.active.borrow();
+        // 正在画时问不到，同 visible。
         active
             .as_ref()
-            .is_some_and(|(_, core)| core.lock().has_selection())
+            .is_some_and(|(snap, _)| snap.try_borrow().is_ok_and(|snap| snap.selection.is_some()))
     }
 }
 

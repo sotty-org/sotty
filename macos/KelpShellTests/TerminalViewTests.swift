@@ -19,6 +19,8 @@ final class Recorder: TerminalInput {
     var log: [String] = []
     var imeRect: NSRect?
     var began = 0
+    var hasSelection = false
+    var selection: String?
     /// 为 true 时 keyBegan 也记进 log（只有看先后的测试要）。
     var logsBegan = false
 
@@ -31,6 +33,19 @@ final class Recorder: TerminalInput {
         log.append(text.map { "preedit \($0) \(selected.location),\(selected.length)" } ?? "preedit clear")
     }
     func imeCommit(_ text: String) { log.append("commit \(text)") }
+    func selectionText() -> String? { selection }
+    /// 拖放，一次一行："files x,y 路径|路径" 或 "text x,y 文字"。
+    var drops: [String] = []
+    /// Rust 粘了没有。
+    var dropTaken = true
+    func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool {
+        drops.append("files \(Int(point.x)),\(Int(point.y)) " + urls.map(\.path).joined(separator: "|"))
+        return dropTaken
+    }
+    func dropText(_ text: String, at point: CGPoint) -> Bool {
+        drops.append("text \(Int(point.x)),\(Int(point.y)) \(text)")
+        return dropTaken
+    }
     func keyBegan() {
         began += 1
         if logsBegan { log.append("began") }
@@ -146,5 +161,157 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertEqual(recorder.buttons.first?.clicks, 2)
         XCTAssertEqual(recorder.buttons.first?.point, CGPoint(x: 10, y: view.bounds.height - 20))
         XCTAssertEqual(recorder.moves, [CGPoint(x: 30, y: view.bounds.height - 40)])
+    }
+
+    // MARK: Services
+
+    /// 有选区、只发送字符串时 view 才接 Services；文字写进服务给的 pasteboard（这里是私有的）。
+    func testServicesGetTheSelection() {
+        func takes(_ send: NSPasteboard.PasteboardType?, _ back: NSPasteboard.PasteboardType?) -> Bool {
+            (view.validRequestor(forSendType: send, returnType: back) as? TerminalView) === view
+        }
+        XCTAssertFalse(takes(.string, nil), "no selection")
+        recorder.hasSelection = true
+        XCTAssertTrue(takes(.string, nil))
+        XCTAssertFalse(takes(.string, .string), "nothing comes back into a terminal")
+        XCTAssertFalse(takes(.png, nil))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        // 只选中了空白：有选区，没有文字。
+        XCTAssertFalse(view.writeSelection(to: board, types: [.string]))
+        recorder.selection = "ls -la"
+        XCTAssertFalse(view.writeSelection(to: board, types: [.png]))
+        XCTAssertTrue(view.writeSelection(to: board, types: [.string]))
+        XCTAssertEqual(board.string(forType: .string), "ls -la")
+    }
+
+    // MARK: 拖放
+
+    /// 只实现用得到的两样：pasteboard 和位置（窗口坐标）。
+    final class Drag: NSObject, NSDraggingInfo {
+        let draggingPasteboard: NSPasteboard
+        let draggingLocation: NSPoint
+        @MainActor init(_ board: NSPasteboard, at location: NSPoint) {
+            draggingPasteboard = board
+            draggingLocation = location
+        }
+        var draggingDestinationWindow: NSWindow? { nil }
+        var draggingSourceOperationMask: NSDragOperation { .every }
+        var draggedImageLocation: NSPoint { .zero }
+        var draggedImage: NSImage? { nil }
+        var draggingSource: Any? { nil }
+        var draggingSequenceNumber: Int { 1 }
+        func slideDraggedImage(to screenPoint: NSPoint) {}
+        var draggingFormation: NSDraggingFormation = .default
+        var animatesToDestination = false
+        var numberOfValidItemsForDrop = 1
+        func enumerateDraggingItems(
+            options enumOpts: NSDraggingItemEnumerationOptions = [], for view: NSView?,
+            classes classArray: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:],
+            using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
+        ) {}
+        var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+        func resetSpringLoading() {}
+    }
+
+    /// 有文件 URL 只交文件；没有时交第一项文字；只有图片、file promise、空的都不收。位置换成原点
+    /// 在左上角。pasteboard 是私有的，不碰通用剪贴板。
+    func testDropsFilesOrText() {
+        XCTAssertEqual(Set(view.registeredDraggedTypes), [.fileURL, .URL, .string])
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let drag = Drag(board, at: NSPoint(x: 30, y: 260))
+        func offer(_ fill: () -> Void) -> (entered: NSDragOperation, updated: NSDragOperation, taken: Bool) {
+            board.clearContents()
+            fill()
+            return (view.draggingEntered(drag), view.draggingUpdated(drag), view.performDragOperation(drag))
+        }
+
+        let text = offer { board.setString("echo hi", forType: .string) }
+        XCTAssertEqual(text.entered, .copy)
+        XCTAssertEqual(text.updated, .copy)
+        XCTAssertTrue(text.taken)
+        // Finder 拖文件：文件 URL 和文字都有，只交文件，一次交完。
+        let files = offer {
+            board.writeObjects([
+                URL(fileURLWithPath: "/tmp/a b") as NSURL, URL(fileURLWithPath: "/etc/hosts") as NSURL,
+            ])
+            board.addTypes([.string], owner: nil)
+            board.setString("a b", forType: .string)
+        }
+        XCTAssertEqual(files.entered, .copy)
+        XCTAssertTrue(files.taken)
+        XCTAssertEqual(recorder.drops, ["text 30,40 echo hi", "files 30,40 /tmp/a b|/etc/hosts"])
+
+        // 浏览器拖链接：URL 和文字都有，URL 不是文件，当文字交。
+        recorder.drops = []
+        let link = offer {
+            let item = NSPasteboardItem()
+            item.setString("https://example.com/a", forType: .URL)
+            item.setString("https://example.com/a", forType: .string)
+            board.writeObjects([item])
+        }
+        XCTAssertEqual(link.entered, .copy)
+        XCTAssertTrue(link.taken)
+        XCTAssertEqual(recorder.drops, ["text 30,40 https://example.com/a"])
+        // 只带 URL、不带文字：交 URL 的文字。
+        recorder.drops = []
+        let bare = offer {
+            let item = NSPasteboardItem()
+            item.setString("https://example.com/b", forType: .URL)
+            board.writeObjects([item])
+        }
+        XCTAssertEqual(bare.entered, .copy)
+        XCTAssertTrue(bare.taken)
+        XCTAssertEqual(recorder.drops, ["text 30,40 https://example.com/b"])
+
+        recorder.drops = []
+        let image = offer { board.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png) }
+        XCTAssertEqual(image.entered, [])
+        XCTAssertEqual(image.updated, [])
+        XCTAssertFalse(image.taken)
+        let promise = NSPasteboard.PasteboardType(NSFilePromiseReceiver.readableDraggedTypes[0])
+        let promised = offer {
+            board.declareTypes([promise, .string], owner: nil)
+            board.setData(Data(), forType: promise)
+            board.setString("Invoice.pdf", forType: .string)
+        }
+        XCTAssertEqual(promised.entered, [])
+        XCTAssertFalse(promised.taken)
+        XCTAssertFalse(offer { board.setString("", forType: .string) }.taken, "empty text")
+        XCTAssertFalse(offer {}.taken, "nothing")
+        XCTAssertEqual(recorder.drops, [])
+
+        // Rust 没粘（确认框开着、pane 已经退出）：照它的结果返回 false。
+        recorder.dropTaken = false
+        XCTAssertFalse(offer { board.setString("echo hi", forType: .string) }.taken)
+        XCTAssertFalse(offer { board.writeObjects([URL(fileURLWithPath: "/tmp") as NSURL]) }.taken)
+        XCTAssertEqual(recorder.drops.count, 2)
+    }
+
+    /// attachedSheet 由测试指定：真的挂 sheet 会显示窗口。
+    final class SheetWindow: NSWindow {
+        var shownSheet: NSWindow?
+        override var attachedSheet: NSWindow? { shownSheet }
+    }
+
+    /// 开着 sheet（确认、提示）时 Rust 不收：拖到上面指针不带 + 号。
+    func testNoDropWhileASheetIsOpen() {
+        let sheetWindow = SheetWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled],
+            backing: .buffered, defer: false)
+        sheetWindow.isReleasedWhenClosed = false
+        defer { sheetWindow.close() }
+        sheetWindow.contentView = view
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.setString("echo hi", forType: .string)
+        let drag = Drag(board, at: NSPoint(x: 30, y: 260))
+        XCTAssertEqual(view.draggingEntered(drag), .copy)
+        sheetWindow.shownSheet = NSWindow()
+        XCTAssertEqual(view.draggingEntered(drag), [])
+        XCTAssertEqual(view.draggingUpdated(drag), [])
+        XCTAssertFalse(sheetWindow.isVisible)
     }
 }

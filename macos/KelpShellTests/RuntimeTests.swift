@@ -159,4 +159,100 @@ final class RuntimeTests: XCTestCase {
         XCTAssertTrue(controller.takeCommandKeyUp(keyUp(.command)))
         XCTAssertFalse(controller.takeCommandKeyUp(keyUp([])), "passed on")
     }
+
+    // MARK: 菜单
+
+    /// 菜单栏的 JSON 来自真库：Swift 解得开、建得出来。⌘Q 走命令：Rust 在下一次 tick 执行，没有
+    /// 任务时直接发 QUIT，terminate 在之后的一轮调；按住 ⌘Q 的自动重复不执行。
+    func testTheMenuBarComesFromTheLibrary() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        controller.pushGeometry()
+        let spec = try XCTUnwrap(runtime.menuSpec())
+        let menu = MenuBar.make(spec, commands: runtime)
+        let appMenu = try XCTUnwrap(menu.items.first?.submenu)
+        XCTAssertEqual(appMenu.items.last?.title, "Quit \(spec.appName)")
+        XCTAssertEqual(appMenu.items.last?.tag, Int(spec.quit.id))
+        XCTAssertTrue(spec.menus.contains { $0.role == .window })
+        // 每一项都问得出来，随状态变的标题拷得出来；不认识的编号不能用、没有标题。
+        var titles: [String] = []
+        for case let .command(id, _, _, _) in spec.appItems + spec.menus.flatMap(\.items) {
+            if let title = runtime.validate(id).title { titles.append(title) }
+        }
+        XCTAssertTrue(titles.contains("Enter Full Screen"), "\(titles)")
+        XCTAssertFalse(runtime.validate(.max).enabled)
+        XCTAssertNil(runtime.validate(.max).title)
+
+        var quits = 0
+        runtime.terminate = { quits += 1 }
+        func spin(_ seconds: TimeInterval) {
+            let deadline = Date(timeIntervalSinceNow: seconds)
+            while quits == 0 && Date() < deadline {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+            }
+        }
+        runtime.perform(spec.quit.id, isRepeat: true)
+        runtime.tick()
+        spin(0.3)
+        XCTAssertEqual(quits, 0, "auto-repeat")
+        runtime.perform(spec.quit.id, isRepeat: false)
+        XCTAssertEqual(quits, 0, "runs on the next tick")
+        runtime.tick()
+        spin(2)
+        XCTAssertEqual(quits, 1)
+    }
+
+    /// 在前面的是终端窗口以外的窗口时，菜单命令告诉 Rust。没有 key window 不算。
+    func testOnlyOtherWindowsAreElsewhere() {
+        let terminal = NSWindow()
+        let other = NSWindow()
+        XCTAssertFalse(Runtime.isElsewhere(nil, terminals: [terminal]))
+        XCTAssertFalse(Runtime.isElsewhere(terminal, terminals: [terminal]))
+        XCTAssertTrue(Runtime.isElsewhere(other, terminals: [terminal]))
+    }
+
+    // MARK: 拖放
+
+    /// 路径数组和文字交给真库，Rust 当场拷走。没开 tab（没有 pane），Rust 什么都不粘、返回 false；
+    /// 这里看的是 C 数组和字符串的生命周期对不对（debug 构建的 Rust 读坏指针会崩），以及超过上限、
+    /// 太长的路径照样交得过去。
+    func testDropsReachTheLibrary() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        let at = CGPoint(x: 10, y: 10)
+        XCTAssertFalse(controller.dropFiles([URL(fileURLWithPath: "/tmp/a b"), URL(fileURLWithPath: "/tmp/a\nb")], at: at))
+        XCTAssertFalse(controller.dropFiles((0..<1100).map { URL(fileURLWithPath: "/tmp/\($0)") }, at: at))
+        XCTAssertFalse(controller.dropFiles([URL(fileURLWithPath: "/" + String(repeating: "x", count: 1100))], at: at))
+        XCTAssertFalse(controller.dropFiles([], at: .zero))
+        XCTAssertFalse(controller.dropText("echo dropped\n", at: at))
+        runtime.tick()
+        XCTAssertEqual(runtime.windows.count, 1)
+    }
+
+    /// 交给 Rust 的路径数组：个数、顺序、每个路径的字节（空格、换行、中文原样交，超过上限的也照交，
+    /// 由 Rust 拒收）。换掉 C 函数读回数组，Rust 那边由 kelp-ffi 的测试开 tab 验证。
+    func testDropsHandTheLibraryEveryPath() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        let original = TerminalWindowController.dropFilesC
+        defer { TerminalWindowController.dropFilesC = original }
+        var calls: [(win: kelp_window_t, at: CGPoint, paths: [[UInt8]])] = []
+        TerminalWindowController.dropFilesC = { win, x, y, paths, count in
+            let bytes = (0..<count).map { i -> [UInt8] in
+                guard let p = paths?[i] else { return [] }
+                return UnsafeRawBufferPointer(start: p, count: strlen(p)).map { $0 }
+            }
+            calls.append((win, CGPoint(x: x, y: y), bytes))
+            return true
+        }
+        let paths = ["/tmp/a b", "/tmp/a\nb", "/tmp/测试"]
+        XCTAssertTrue(controller.dropFiles(paths.map { URL(fileURLWithPath: $0) }, at: CGPoint(x: 10, y: 20)))
+        XCTAssertTrue(controller.dropFiles((0..<1100).map { URL(fileURLWithPath: "/tmp/\($0)") }, at: .zero))
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.first?.win, controller.handle)
+        XCTAssertEqual(calls.first?.at, CGPoint(x: 10, y: 20))
+        XCTAssertEqual(calls.first?.paths, paths.map { Array($0.utf8) })
+        XCTAssertEqual(calls.last?.paths.count, 1100)
+        XCTAssertEqual(calls.last?.paths.last, Array("/tmp/1099".utf8))
+    }
 }
