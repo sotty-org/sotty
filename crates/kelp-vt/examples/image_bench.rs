@@ -1,6 +1,7 @@
 //! kitty graphics 大图传输的持锁时间：8192×8192 RGBA（256 MiB，base64 以后 341 MiB），按 64 KiB 一块
 //! 交给终端（PTY 线程每次持锁最多处理 64 KiB），量每一块要多久。三种传法：一条 APC 发完；按协议分块，
-//! 每块 4096 字节 base64；分块并且 zlib 压缩（o=z）。
+//! 每块 4096 字节 base64；分块并且 zlib 压缩（o=z）。另有一张同样大小、不压缩的 PNG（f=100），事先不知道
+//! 大小，缓冲按倍数增长。
 //!
 //!   cargo run --release -p kelp-vt --example image_bench
 
@@ -88,12 +89,16 @@ fn run(name: &str, input: &[u8]) {
     let blocks = times.len();
     times.sort();
     let pct = |p: f64| times[((blocks as f64 - 1.0) * p) as usize].0;
-    let (worst, at) = times[blocks - 1];
+    // 最慢的三块：最后一块是收尾，中间的尖峰（比如缓冲翻倍时的拷贝）看第二、三块。
+    let worst: Vec<String> = (times.iter().rev().take(3))
+        .map(|(d, i)| format!("{d:.2?}（第 {i} 块）"))
+        .collect();
     println!(
-        "{name:<16} {:>4} MiB  {blocks:>5} 块  总计 {total:>9.2?}  p50 {:>9.2?}  p99 {:>9.2?}  最坏 {worst:>9.2?}（第 {at} 块）  应答 {:?}",
+        "{name:<16} {:>4} MiB  {blocks:>5} 块  总计 {total:>9.2?}  p50 {:>9.2?}  p99 {:>9.2?}  最慢 {}  应答 {:?}",
         input.len() >> 20,
         pct(0.5),
         pct(0.99),
+        worst.join("、"),
         String::from_utf8_lossy(&reply),
     );
 }
@@ -111,6 +116,14 @@ fn main() {
     let b64 = base64(&raw);
     run("一条 APC", &stream(&control, &b64, false));
     run("分块", &stream(&control, &b64, true));
+    // PNG 只看文件头里的宽高，后面的内容不解。
+    let mut png = raw.clone();
+    png[..24].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x20\0\0\0\x20\0");
+    run(
+        "PNG，一条 APC",
+        &stream("a=t,f=100,i=1", &base64(&png), false),
+    );
+    drop(png);
     let z = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1);
     drop(raw);
     run(
