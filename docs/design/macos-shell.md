@@ -270,7 +270,8 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 
 | 调用 | 在 appcore 里变成 | Swift 外壳里由谁做 |
 |---|---|---|
-| `confirm`（runModal）、`confirm_sheet`、`text_sheet`、`notice` | 排队效果 `SHOW_DIALOG` 加 `kelp_dialog_result`（§3.3） | NSAlert sheet |
+| `confirm`（runModal）、`confirm_sheet`、`notice` | 排队效果 `SHOW_DIALOG` 加 `kelp_dialog_result`（§3.3） | NSAlert sheet |
+| `inline_text_field`（就地改名，替换了原来改名用的 `text_sheet`） | 效果 `WindowEffect::BeginInlineEdit`、`EndInlineEdit`，结果经 `MainMsg::InlineEditEnded` 回来 | 叠在终端 view 上的 NSTextField |
 | `pop_up_menu` | 排队效果 `POPUP_MENU` | NSMenu |
 | `MenuBar::install` | `menu_spec()` 加 `command_enabled(id)` | 按 spec 建 NSMenu |
 | `handle_terminate_requests`、`reply_to_terminate` | `should_terminate()` 加排队效果 `REPLY_TERMINATE` | `applicationShouldTerminate` |

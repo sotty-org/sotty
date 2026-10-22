@@ -9239,7 +9239,8 @@ mod tests {
     }
 
     /// 侧栏还在滑时（[`SidebarAnim`]）tab 画在半路，输入框只能按最终位置摆，下一帧就因为
-    /// 标题挪了位置被提交：不开始。滑完就能改，之后照常画帧也不提交。
+    /// 标题挪了位置被提交：不开始。滑完就能改，之后照常画帧也不提交。拖分隔条到了待收起时
+    /// 也一样。
     #[test]
     #[cfg(target_os = "macos")]
     fn renaming_waits_for_the_sidebar_to_stop_sliding() {
@@ -9263,10 +9264,20 @@ mod tests {
 
         let done = Instant::now() + crate::sidebar_anim::DURATION;
         assert!(h.app.sliding_chrome(done).is_none());
-        begin(&mut h.app, tab);
+        let id = begin(&mut h.app, tab);
         h.app.render();
         assert_eq!(edits(&mut h.app), []);
         assert_eq!(h.app.renaming_tab(), Some(tab));
+        h.app
+            .main_message(MainMsg::InlineEditEnded { id, text: None });
+
+        // 拖分隔条到了待收起：侧栏的边缘往里退了一截，tab 也不在最终的位置上。
+        h.app.sidebar_collapsing = Some(10.0);
+        h.app.begin_rename(tab);
+        assert_eq!(edits(&mut h.app), []);
+        assert_eq!(h.app.renaming_tab(), None);
+        h.app.sidebar_collapsing = None;
+        begin(&mut h.app, tab);
     }
 
     /// 双击 tab 标题：在标题上叠输入框，预填标题、字号和字重和画出来的一样（活动 tab 是
