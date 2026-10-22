@@ -15,7 +15,7 @@
  *   kelp_inline_edit_ended，以及 kelp_string_free。
  * - 句柄：只往队列里发消息的函数传 app（kelp_app_t）和 id，作用在某个窗口上的同步调用才传
  *   window（kelp_window_t）。这样窗口释放以后迟到的回报（sheet 的完成回调等）不会用到已经
- *   释放的窗口句柄；id 对应的窗口已经不在时 Rust 记 warn 后丢掉。
+ *   释放的窗口句柄；id 对应的窗口已经不在时 Rust 丢掉，记 debug（这是预期的路径）。
  * - 传进来的指针（字符串、结构体）只在这次调用期间有效，Rust 要用会自己拷贝。效果里的指针只在
  *   这次 effect 回调期间有效。
  * - 枚举值和结构体只追加、不重排。改了 ABI 就加 KELP_ABI_VERSION。
@@ -49,9 +49,13 @@ typedef struct kelp_window_s *kelp_window_t; /* 一个窗口（NSView + surface�
  *   没有内容一律返回 {NULL, 0}；
  * - kelp_* 返回的（kelp_app_menu_spec、kelp_window_selection_text、kelp_window_visible_text）：
  *   Rust 分配，Swift 用完一定要调 kelp_string_free，不能用 free() 或 host.free_string。反过来，
- *   clipboard_read_* 返回给 Rust 的（Swift 分配）也不能交给 kelp_string_free。debug 构建里
- *   kelp_string_free 只认 Rust 自己分配、还没释放的指针，拿错了当场 panic；Swift 那边拿 Rust 的
- *   字符串去 free() 的错 Rust 查不到。
+ *   clipboard_read_* 返回给 Rust 的（Swift 分配）也不能交给 kelp_string_free。
+ * - 拿错释放函数：debug 构建查两种，kelp_string_free 收到的不是 Rust 分配、还没释放的（Swift
+ *   分配的、释放过的、len 改过的），以及 clipboard_read_* 交回了 Rust 的字符串；查到时 panic，
+ *   在 extern "C" 里变成进程中止（先打印原因）。Swift 拿 Rust 的字符串去 free() 的错 Rust 查
+ *   不到。release 构建都不查：现在两边底层都是 malloc/free（Rust 用 std 的 System 分配器，
+ *   没有设 global_allocator），拿错了也不会崩，但仍然是未定义行为，换了分配器、或者释放两次
+ *   就会出问题。
  */
 /* kelp_string_s: size 16, align 8; ptr 0, len 8 */
 typedef struct {
@@ -481,8 +485,8 @@ void kelp_window_close_requested(kelp_window_t win);
 /* 确认框收起了，answer 是 KELP_ANSWER_*（不认识的值按取消）。sheet 的完成回调里调，挂不上时
  * 在 SHOW_DIALOG 的效果回调里调。只往队列里发消息，不碰内部状态，所以任何回调里都可以调；
  * Rust 在下一次 tick 处理，接着可能发下一个 SHOW_DIALOG。窗口释放以后也可以调：
- * kelp_window_free 时挂着的确认 Rust 已经按取消回答了（系统发起的退出答复不退），迟到的回报
- * Rust 记 warn 后丢掉。 */
+ * kelp_window_free 先处理队列里已经到的回报，之后还挂着的确认按取消回答（系统发起的退出答复
+ * 不退），再迟到的回报 Rust 丢掉，记 debug。 */
 void kelp_dialog_result(kelp_app_t app, uint64_t id, uint8_t answer);
 /* 提示收起了。和 kelp_dialog_result 一样只发消息，窗口释放以后也可以调。用它回报确认框是
  * Swift 的错，debug 构建在下一次 tick 时 panic。 */
@@ -604,8 +608,8 @@ void kelp_window_scroll(kelp_window_t win, double x, double y, double dx, double
 
 /* 释放 Rust 分配的字符串（kelp_app_menu_spec、kelp_window_selection_text、
  * kelp_window_visible_text 的返回值），原样传回 ptr 和 len。{NULL, 0} 什么也不做。任意线程，
- * 任何回调里都可以调。debug 构建里传进来的不是 Rust 分配、还没释放的（Swift 分配的、释放过
- * 的、len 改过的）当场 panic。 */
+ * 任何回调里都可以调。拿错了的后果见上面"字符串"一节：debug 构建当场中止，release 构建
+ * 不查。 */
 void kelp_string_free(kelp_string_s s);
 
 /*
@@ -682,7 +686,7 @@ void kelp_app_context_command(kelp_app_t app, uint32_t id);
 
 /* 就地编辑结束了（BEGIN_INLINE_EDIT 的 id）：提交时 text 是输入框里的 UTF-8（可以是空串），
  * 取消时是 NULL。每次编辑报一次。只往队列里发消息，任何回调里都可以调，窗口释放以后也可以
- * （Rust 记 warn 后丢掉）；挂不上输入框时就在 BEGIN_INLINE_EDIT 的效果回调里按取消报。text
+ * （Rust 丢掉，记 debug）；挂不上输入框时就在 BEGIN_INLINE_EDIT 的效果回调里按取消报。text
  * 不是 UTF-8 时按取消。 */
 void kelp_inline_edit_ended(kelp_app_t app, uint64_t id, const char *text);
 
@@ -691,16 +695,19 @@ void kelp_inline_edit_ended(kelp_app_t app, uint64_t id, const char *text);
 /*
  * Services 和无障碍用，查的是活动 pane。返回的字符串 Rust 分配，用完调 kelp_string_free；
  * 没有时是 {NULL, 0}。效果回调里可以调，同步回调里不行。
- * - has_selection：便宜，不拼文字（validRequestor 会频繁地问）。只选中了空白时是 true，
+ * - has_selection：不拼文字（validRequestor 会频繁地问），但要锁一下活动 pane 的内核：没人
+ *   争抢时很快，PTY 线程正拿着锁（大量输出）时主线程要等它放。只选中了空白时是 true，
  *   selection_text 却是 {NULL, 0}。
- * - selection_text：选区的文字（writeSelectionToPasteboard）。
+ * - selection_text：选区的文字（writeSelectionToPasteboard）。拿着活动 pane 的内核锁拼选区
+ *   文字（和 ⌘C 是同一条路径），选区越大拿锁越久。【实测，release 构建，2026-10-22，机器负载
+ *   7.5–8.7】选中整个视口：200x50 约 0.1 ms，1000x300 约 0.9 ms；Select All 加满回滚
+ *   （默认 10 MiB）：200x50 约 2.4 ms（1.1 MB），1000x300 带组合字符约 3.6 ms（1.5 MB）。
  * - visible_text：屏幕上看得到的文字，行之间是 \n，行尾的空格去掉（accessibilityValue）。读的是
  *   上一帧画出来的快照，不拿终端内核的锁，所以不挡 PTY 线程。正在画这一帧时是 {NULL, 0}
- *   （AppKit 不会在画的时候问，只是兜底）。耗时【实测，release 构建，取 20 次里最快的，
- *   2026-10-22】：200x50 约 12 µs；1000x300 约 236 µs（300 KB），每 10 格一个组合字符时约
- *   304 µs（360 KB）。主线程上调，频繁问时 Swift 自己限频。
- * - selection_text 不一样：它拿着活动 pane 的内核锁拼选区文字（和 ⌘C 是同一条路径），选区越大
- *   拿锁越久。
+ *   （AppKit 不会在画的时候问，只是兜底）。耗时【实测，release 构建，2026-10-22，两次测量，
+ *   低的是取 20 次里最快的，高的是在机器负载 7.5–8.7 时量的】：200x50 约 12–35 µs；1000x300
+ *   约 0.24–0.51 ms（300 KB），每 10 格一个组合字符时约 0.30–0.44 ms（360 KB）。主线程上调，
+ *   频繁问时 Swift 自己限频。
  * 选区可能有密码之类，Swift 不要写进日志。
  */
 bool kelp_window_has_selection(kelp_window_t win);

@@ -367,6 +367,7 @@ esac
         the_display_link_draws_on_while_the_sidebar_slides(&env);
         ime_text_reaches_the_shell(&env);
         menus_and_text_queries(&env);
+        quit_from_the_menu_asks_once(&env);
 
         assert_not_fell_through();
         // 配置和状态都在 argv_json 给的目录里，假 HOME 下面没有建出 XDG 的目录。
@@ -949,6 +950,51 @@ esac
         unsafe { kelp_window_set_focus(win, true) };
         assert!(preedit_drawn(), "gaining focus reopens");
 
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+    }
+
+    /// 菜单的 Quit（⌘Q）走 kelp_app_command：按住时的自动重复不执行（key window 在不在终端都
+    /// 一样）；按下时有任务在跑先问，确认以后发 QUIT，不发 REPLY_TERMINATE（不是系统问的）；
+    /// 之后 applicationShouldTerminate: 不再问。
+    fn quit_from_the_menu_asks_once(env: &Env) {
+        env.set_mode("busy");
+        let (app, win, layer) = started(env, &env.args, 0x5A);
+        let spec: serde_json::Value =
+            serde_json::from_str(&take_string(unsafe { kelp_app_menu_spec(app) }).unwrap())
+                .unwrap();
+        let quit = spec["quit"]["id"].as_u64().unwrap() as u32;
+        let asked = |seen: &[Seen]| {
+            seen.iter().any(|s| {
+                matches!(
+                    s.tag,
+                    EFFECT_SHOW_DIALOG | EFFECT_QUIT | EFFECT_REPLY_TERMINATE
+                )
+            })
+        };
+
+        take_seen();
+        unsafe {
+            assert_eq!(kelp_app_command(app, quit, true, false), COMMAND_DONE);
+            assert_eq!(kelp_app_command(app, quit, true, true), COMMAND_DONE);
+        }
+        for _ in 0..5 {
+            unsafe { kelp_app_tick(app, null_mut()) };
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let seen = take_seen();
+        assert!(!asked(&seen), "an auto-repeated Quit ran: {seen:?}");
+
+        unsafe { kelp_app_command(app, quit, false, false) };
+        let (id, json) = wait_dialog(app);
+        assert_eq!(json, quit_dialog());
+        unsafe { kelp_dialog_result(app, id, ANSWER_CONFIRM) };
+        let seen = wait_for(app, EFFECT_QUIT);
+        assert!(seen.iter().all(|s| s.ok.is_none()), "{seen:?}");
+        assert_eq!(unsafe { kelp_app_should_terminate(app) }, TERMINATE_NOW);
         unsafe {
             kelp_window_free(win);
             kelp_app_free(app);

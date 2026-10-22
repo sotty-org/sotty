@@ -3894,7 +3894,7 @@ impl Session {
     fn context_command(&mut self, id: crate::spec::CommandId) {
         // 窗口放掉时目标一起清掉（菜单开着时窗口被关），迟到的选择落到这里丢掉。
         let Some(target) = self.context_target.take() else {
-            warn!("context menu item {id} chosen with no menu open; dropped");
+            debug!("context menu item {id} chosen with no menu open; dropped");
             return;
         };
         let Some(item) = context_menu::item(id) else {
@@ -4054,7 +4054,7 @@ impl Session {
     fn inline_edit_ended(&mut self, id: u64, text: Option<String>) {
         // 窗口已经放掉了：迟到的结果丢掉（不打原文）。
         let Some(w) = &mut self.window else {
-            warn!("inline edit {id} ended after its window went away; dropped");
+            debug!("inline edit {id} ended after its window went away; dropped");
             return;
         };
         let Some(i) = w.renames.iter().position(|r| r.id == id) else {

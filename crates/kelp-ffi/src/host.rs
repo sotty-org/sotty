@@ -221,3 +221,57 @@ impl PngRead {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    thread_local! {
+        static FREED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// 当作 Swift 的 free_string：收回 [`swift`] 泄漏出去的 Box，记次数。
+    unsafe extern "C" fn free_swift(_: *mut c_void, s: KelpString) {
+        FREED.set(FREED.get() + 1);
+        let raw = std::ptr::slice_from_raw_parts_mut(s.ptr.cast_mut(), s.len);
+        // SAFETY: 只收到 swift() 交出去的，每个收一次。
+        drop(unsafe { Box::from_raw(raw) });
+    }
+
+    /// 当作 Swift 分配的字符串。
+    fn swift(bytes: &[u8]) -> KelpString {
+        let raw = Box::into_raw(bytes.to_vec().into_boxed_slice());
+        KelpString {
+            ptr: raw.cast::<u8>(),
+            len: raw.len(),
+        }
+    }
+
+    #[test]
+    fn swift_strings_are_copied_then_freed_once() {
+        assert_eq!(
+            take(free_swift, std::ptr::null_mut(), swift(b"abc")),
+            Some(b"abc".to_vec())
+        );
+        assert_eq!(FREED.get(), 1);
+        // 长度 0 也要释放；{NULL, 0} 不调。
+        assert_eq!(take(free_swift, std::ptr::null_mut(), swift(b"")), None);
+        assert_eq!(
+            take(free_swift, std::ptr::null_mut(), KelpString::NULL),
+            None
+        );
+        assert_eq!(FREED.get(), 2);
+    }
+
+    /// clipboard_read_* 把 Rust 交出去的字符串交回来：debug 构建当场发现，不交给 free_string。
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "returned a string that Rust allocated")]
+    fn a_rust_string_from_a_clipboard_read_is_misuse() {
+        let ours = crate::strings::give(b"abc".to_vec());
+        let _ = take(free_swift, std::ptr::null_mut(), ours);
+        assert_eq!(FREED.get(), 0, "freed with the wrong function");
+    }
+}
