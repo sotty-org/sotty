@@ -372,11 +372,6 @@ impl Pane {
         }
     }
 
-    /// 上次画出来的快照里有没有选区（Shift+点击扩展选区时用，不用为它锁内核）。
-    pub fn has_selection(&self) -> bool {
-        self.snapshot.borrow().selection.is_some()
-    }
-
     pub fn paste(&self, text: &str) {
         self.encode(|core, out| {
             core.encode_paste(text, out);
@@ -1231,7 +1226,7 @@ mod tests {
         }
     }
 
-    /// 手势经 Pane 交给内核：拖动是 Clear → Start → Update，双击直接 Start(Word)；开了鼠标
+    /// 手势经 Pane 交给内核：拖动是 Arm → Update，双击直接 Start(Word)；开了鼠标
     /// 上报时按下、拖动、松开都按坐标、像素、修饰键发给程序，不碰选区。
     #[test]
     fn mouse_gestures_reach_the_core_as_selections_or_reports() {

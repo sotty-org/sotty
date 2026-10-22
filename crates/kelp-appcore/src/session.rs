@@ -3213,8 +3213,12 @@ impl Session {
         let Some(pane) = self.active_pane() else {
             return;
         };
-        let modes = pane.core().lock().modes();
-        let has_selection = pane.has_selection();
+        // 有没有选区现问内核，不看上一帧的快照：单击的 Arm 清掉了旧选区、下一帧还没画出来时，
+        // 快照里还留着它，这时 Shift+点击会发 Update，让还没生效的起点生效。
+        let (modes, has_selection) = {
+            let core = pane.core().lock();
+            (core.modes(), core.has_selection())
+        };
         let mods = self.mods;
         // 右键（Ctrl+左键）不进 Pointer：不清选区，菜单里的 Copy 才有东西可复制。
         if crate::mouse::context_click(button, &modes, mods) == Some(crate::mouse::RightClick::Menu)
@@ -8423,6 +8427,51 @@ mod tests {
         }
     }
 
+    /// Shift+点击扩不扩选区，现问内核，不看上一帧的快照：单击用 Arm 清掉了旧选区、下一帧还没
+    /// 画出来时又 Shift+点击，要重新 Arm，不能发 Update 让还没生效的起点生效。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn shift_click_asks_the_core_whether_there_is_a_selection() {
+        use crate::fake_core::Call;
+        use kelp_core::SelectOp;
+
+        let clip = clipboard();
+        let app = session(&clip, Arc::new(NoWake));
+        let mut h = offscreen_at(app, (800, 500), 1.0);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let grid = h.app.window.as_ref().unwrap().chrome.grid;
+        let (x, y) = (grid.x + 20.0, grid.y + grid.h / 2.0);
+        // 上一帧画的时候有选区。
+        *fake.selection.lock().unwrap() = Some("picked".into());
+        *fake.span.lock().unwrap() = Some(kelp_core::SelectionSpan {
+            start: kelp_core::ViewPoint { col: 0, row: 0 },
+            end: kelp_core::ViewPoint { col: 4, row: 0 },
+            rectangular: false,
+        });
+        h.app.render();
+        // 单击把它清掉了（假内核不管 Arm，这里手动清），快照还是上一帧的。
+        clicks_at(&mut h.app, (x, y), Some(1));
+        *fake.selection.lock().unwrap() = None;
+        fake.calls.lock().unwrap().clear();
+        h.app.set_modifiers(kelp_core::Modifiers::SHIFT);
+        clicks_at(&mut h.app, (x + 40.0, y), Some(1));
+        let calls = pointer_calls(&fake);
+        assert!(
+            matches!(calls.as_slice(), [Call::Select(SelectOp::Arm { .. })]),
+            "{calls:?}"
+        );
+
+        // 内核里有选区：照常扩展。
+        *fake.selection.lock().unwrap() = Some("picked".into());
+        fake.calls.lock().unwrap().clear();
+        clicks_at(&mut h.app, (x + 80.0, y), Some(1));
+        let calls = pointer_calls(&fake);
+        assert!(
+            matches!(calls.as_slice(), [Call::Select(SelectOp::Update { .. })]),
+            "{calls:?}"
+        );
+    }
+
     /// 左键在 `at`（逻辑 pt，测试窗口的 scale 是 1）按下再松开。前端不给连击次数（winit）。
     #[cfg(target_os = "macos")]
     fn click_at(app: &mut Session, at: (f32, f32)) {
@@ -8474,19 +8523,10 @@ mod tests {
             assert_eq!(writes(&clip), i64::from(count), "clicks={count}");
         }
 
-        // Shift 点击扩展已有的选区。扩不扩看快照里有没有选区，先画一帧把它放进快照。
-        *fake.span.lock().unwrap() = Some(kelp_core::SelectionSpan {
-            start: kelp_core::ViewPoint { col: 0, row: 0 },
-            end: kelp_core::ViewPoint { col: 4, row: 0 },
-            rectangular: false,
-        });
-        h.app.render();
+        // Shift 点击扩展已有的选区（假内核有选区文字，就算有选区）。
         h.app.set_modifiers(kelp_core::Modifiers::SHIFT);
         clicks_at(&mut h.app, (x + 40.0, y), Some(1));
         assert_eq!(writes(&clip), 4);
-        // 后面按住 Shift 拖的那一步要走拖选，不走扩展。
-        *fake.span.lock().unwrap() = None;
-        h.app.render();
 
         // 松开时没有选区（文字为空）：不碰剪贴板。
         *fake.selection.lock().unwrap() = None;

@@ -84,6 +84,9 @@ pub struct AlacrittyTerminal {
     damaged: Vec<usize>,
     /// `term.selection` 是 `SelectOp::Arm` 记下的、还没生效的起点：不画、不复制。起点放在
     /// alacritty 的选区里，滚动、resize 时由它跟着内容挪（挪不了时它自己清掉）。
+    ///
+    /// alacritty 的 `clear_line`（EL）会丢掉和光标行相交的选区，Arm 的起点也跟着丢：在提示符
+    /// 那一行按下、shell 接着重画这一行时，再拖就选不上了。只影响这个对照后端。
     armed: bool,
 }
 
@@ -578,6 +581,7 @@ impl TerminalCore for AlacrittyTerminal {
             return ClearOutcome::Ignored;
         }
         self.term.selection = None;
+        self.armed = false;
         self.term.clear_screen(ClearMode::Saved);
         ClearOutcome::Cleared
     }
