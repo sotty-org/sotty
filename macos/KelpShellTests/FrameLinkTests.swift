@@ -1,6 +1,7 @@
 // FrameLink 的启停：要帧时跑，frame 返回 false 就停，frame 里又要了帧时不停。真的 vsync 用屏幕的
 // display link（NSScreen.displayLink），不开窗口；run loop 按 mode 跑，确认 live resize
-// （eventTracking）和 sheet（modalPanel）期间照样出帧。
+// （eventTracking）和 sheet（modalPanel）期间照样出帧。显示器睡眠、屏幕锁定时 display link 不给帧，
+// 要真 vsync 的测试这时跳过。
 
 import AppKit
 import XCTest
@@ -12,6 +13,7 @@ final class FrameLinkTests: XCTestCase {
     var frames: [CFTimeInterval] = []
     var answer: () -> Bool = { false }
     var link: FrameLink!
+    var display: CGDirectDisplayID = 0
 
     static let eventTracking = CFRunLoopMode(RunLoop.Mode.eventTracking.rawValue as CFString)
     static let modalPanel = CFRunLoopMode(RunLoop.Mode.modalPanel.rawValue as CFString)
@@ -24,6 +26,8 @@ final class FrameLinkTests: XCTestCase {
         }
         frames = []
         answer = { false }
+        display = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
+            .uint32Value ?? CGMainDisplayID()
         link = FrameLink(makeLink: { screen.displayLink(target: $0, selector: $1) }) {
             [unowned self] ts in
             frames.append(ts)
@@ -34,6 +38,45 @@ final class FrameLinkTests: XCTestCase {
     override func tearDown() async throws {
         link?.invalidate()
         link = nil
+    }
+
+    /// 现在没有 vsync 的原因，有 vsync 时是 nil。`session` 是 CGSessionCopyCurrentDictionary 的结果。
+    /// 【实测】显示器睡眠（CGDisplayIsAsleep 为 1）时 display link 一帧也不给。锁屏和切到别的用户时
+    /// 显示器可能还亮着，但没有画面要上屏，【推断】也不给帧，一起跳过。
+    nonisolated static func noVsyncReason(displayAsleep: Bool, session: NSDictionary?) -> String? {
+        if displayAsleep {
+            return "the display is asleep, so the display link gives no frames"
+        }
+        if session?["CGSSessionScreenIsLocked"] as? Bool == true {
+            return "the screen is locked, so the display link gives no frames"
+        }
+        if session?[kCGSessionOnConsoleKey] as? Bool == false {
+            return "this session is not on the console, so the display link gives no frames"
+        }
+        return nil
+    }
+
+    /// 要真 vsync 的测试先调：没有 vsync 时 XCTSkip，有的时候照常断言。
+    func requireVsync() throws {
+        let session = CGSessionCopyCurrentDictionary() as NSDictionary?
+        if let reason = Self.noVsyncReason(
+            displayAsleep: CGDisplayIsAsleep(display) != 0, session: session)
+        {
+            throw XCTSkip(reason)
+        }
+    }
+
+    func testNoVsyncReasons() {
+        XCTAssertNil(Self.noVsyncReason(displayAsleep: false, session: nil))
+        XCTAssertNil(
+            Self.noVsyncReason(
+                displayAsleep: false,
+                session: ["CGSSessionScreenIsLocked": false, kCGSessionOnConsoleKey: true]))
+        XCTAssertNotNil(Self.noVsyncReason(displayAsleep: true, session: nil))
+        XCTAssertNotNil(
+            Self.noVsyncReason(displayAsleep: false, session: ["CGSSessionScreenIsLocked": true]))
+        XCTAssertNotNil(
+            Self.noVsyncReason(displayAsleep: false, session: [kCGSessionOnConsoleKey: false]))
     }
 
     /// 在 mode 下跑主 run loop，直到画了 count 帧或者超时。
@@ -50,7 +93,8 @@ final class FrameLinkTests: XCTestCase {
         XCTAssertEqual(frames.count, 0)
     }
 
-    func testOneRequestDrawsOneFrameThenPauses() {
+    func testOneRequestDrawsOneFrameThenPauses() throws {
+        try requireVsync()
         link.resume()
         XCTAssertTrue(link.isRunning)
         run(.defaultMode, until: 1)
@@ -61,7 +105,8 @@ final class FrameLinkTests: XCTestCase {
         XCTAssertEqual(frames.count, 1)
     }
 
-    func testDrawsEveryVsyncWhileFrameWantsMore() {
+    func testDrawsEveryVsyncWhileFrameWantsMore() throws {
+        try requireVsync()
         answer = { [unowned self] in frames.count < 3 }
         link.resume()
         run(.defaultMode, until: 3)
@@ -72,7 +117,8 @@ final class FrameLinkTests: XCTestCase {
         XCTAssertEqual(Set(frames).count, 3)
     }
 
-    func testFramesComeWhileTrackingAndInAModalPanel() {
+    func testFramesComeWhileTrackingAndInAModalPanel() throws {
+        try requireVsync()
         for (i, mode) in [Self.eventTracking, Self.modalPanel].enumerated() {
             link.resume()
             run(mode, until: i + 1)
@@ -81,7 +127,8 @@ final class FrameLinkTests: XCTestCase {
     }
 
     /// frame 里 Rust 派发了 REQUEST_FRAME（resume），再返回 false：下一个 vsync 照样要画。
-    func testARequestDuringTheFrameIsKept() {
+    func testARequestDuringTheFrameIsKept() throws {
+        try requireVsync()
         answer = { [unowned self] in
             if frames.count == 1 { link.resume() }
             return false
