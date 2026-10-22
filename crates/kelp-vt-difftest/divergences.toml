@@ -346,6 +346,6 @@ sequence = '选中第 2–3 行，之后 \e[1;1H\e[L（同样有 DL、SD、SU，
 ghostty = "IL、DL、SD 和不推进 scrollback 的 SU 只交换行，选区的两个 pin 留在原来的屏幕位置上，不清（Terminal.zig insertLines / deleteLines），选区框住的变成挪进来的别的内容。局部滚动区里到底部的 LF 把区内的 pin 跟着内容上移，顶行上的挪到滚动区上面那一行（Screen.zig cursorScrollRegionUp）。选区只有一头在动的那一段里、或者动的那一段夹在选区中间时也保留"
 alacritty = "未比较"
 kelp = "own"
-reason = "kelp 的选区是用户选中的那段文字，内容挪了就跟着挪（kelp-render.md 的锚点约定）；端点被挪出那一段，或者选区只有一部分在那一段里（一头在 scrollback、另一头在活动区也算），选中的文字已经不连续或者被删掉，就清掉，复制不出错的内容。整屏滚动和从第 1 行开始的局部滚动推进 scrollback 时，两边一样。M2 审查问题 6 定的（selection.rs rotate_selection，tests.rs selection_wide_edges_and_region_scrolls）"
+reason = "kelp 的选区是用户选中的那段文字，内容挪了就跟着挪（kelp-render.md 的锚点约定）；端点被挪出那一段，或者选区只有一部分在那一段里（一头在 scrollback、另一头在活动区也算），选中的文字已经不连续或者被删掉，就清掉，复制不出错的内容。整屏滚动和从第 1 行开始的局部滚动推进 scrollback 时，两边一样。M2 审查问题 6 定的（selection.rs rotate_selection，tests.rs selection_wide_edges_and_region_scrolls）。已知代价：用户从 scrollback 往下选到活动区时，底部有状态栏的 TUI 如果在局部滚动区里用 IL / DL 重画，选区会被清掉（【推断】，未核对哪些 TUI 这样重画）。复制出错的内容比选区消失更糟，保持跨边就清；用户真碰到了再考虑改选区的存储方式（orchestrator 定）"
 status = "decided"
 found_by = "backlog（IL、DL 清掉 scrollback 里的选区）；viewport.rs region_scroll_selection_differs_from_libghostty"

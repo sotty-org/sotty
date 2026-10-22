@@ -255,7 +255,17 @@ impl Sheets {
     }
 
     /// 请求一个提示。同一种还在排队时换成新的内容。
+    ///
+    /// Kelp 的 notice 标题约定用完整的句子，sentence-style，带句号（"Kelp couldn't paste the
+    /// image."）。这比 AGENTS.md 严：AGENTS.md 也允许短语标题用 title-style、不加标点，但 notice
+    /// 不用这种写法，下面的 debug_assert 会拦住。确认框（[`Sheets::confirm`]）不受
+    /// 这条约束。
     pub fn notice(&mut self, spec: NoticeSpec) -> Vec<Effect> {
+        debug_assert!(
+            spec.title.ends_with('.'),
+            "a notice title is a sentence: {:?}",
+            spec.title
+        );
         let queued = self.waiting.iter_mut().find_map(|(_, sheet)| match sheet {
             SheetSpec::Notice(n) if n.kind == spec.kind => Some(n),
             _ => None,
@@ -361,7 +371,7 @@ mod tests {
     fn notice(kind: NoticeKind, body: &str) -> NoticeSpec {
         NoticeSpec {
             kind,
-            title: "Note".to_owned(),
+            title: "Kelp noted something.".to_owned(),
             body: body.to_owned(),
         }
     }

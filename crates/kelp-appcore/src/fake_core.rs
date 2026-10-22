@@ -32,9 +32,9 @@ pub struct FakeCore {
     pub modes: Arc<Mutex<Modes>>,
     /// `clear_to_start` 返回什么；None 时是 Ignored。
     pub clear: Arc<Mutex<Option<ClearOutcome>>>,
-    /// 选区的文字（`selection_text` 返回它），测试里设。
+    /// 选区的文字（`selection_text` 返回它，`has_selection` 也看它），测试里设。
     pub selection: Arc<Mutex<Option<String>>>,
-    /// 快照里的选区（`snapshot` 写进去，`Pane::has_selection` 看它），测试里设。
+    /// 快照里的选区（`snapshot` 写进去，画的时候用），测试里设。
     pub span: Arc<Mutex<Option<SelectionSpan>>>,
     /// 程序用 OSC 11 改过的默认背景色，测试里设；None 时快照的调色板不动。
     pub bg: Arc<Mutex<Option<Rgb>>>,

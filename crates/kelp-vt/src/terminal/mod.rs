@@ -488,7 +488,7 @@ impl Terminal {
     }
 
     /// 选区的两端（anchor, head），不排序、不扩展，行号是整个屏幕里的行号。端点所在的行被修剪掉时
-    /// 夹到 (0, 0)，选区作废时返回 None。差分测试用。
+    /// 夹到 (0, 0)，选区作废时返回 None。`Arm` 记下、还没生效的起点也返回（两端相同）。差分测试用。
     #[doc(hidden)]
     pub fn selection_ends(&self) -> Option<((usize, u16), (usize, u16))> {
         self.st.selection_ends()

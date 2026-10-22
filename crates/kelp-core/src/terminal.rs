@@ -145,6 +145,16 @@ pub enum SelectOp {
         point: ViewPoint,
         kind: SelectionKind,
     },
+    /// 记下起点，但选区先不生效：单击拖选按下时用，指针移出按下的格子以前不算选中。旧选区照
+    /// `Start` 的规矩清掉；起点和 `Start` 的一样跟着内容走（输出、滚动、reflow），所以按下以后
+    /// 内容动了，起点仍在按下时指着的那个字上。没生效期间快照里没有选区，`selection_text` 是
+    /// None，`has_selection` 是 false。之后的第一个 `Update` 让它生效，从此和 `Start` 之后一样。
+    /// 跟不住时（比如 Block 选区遇到列数变化）起点直接丢掉，后面的 `Update` 什么也不做。
+    /// `Start` 和 `Clear` 也会丢掉没生效的起点。
+    Arm {
+        point: ViewPoint,
+        kind: SelectionKind,
+    },
     Update {
         point: ViewPoint,
     },

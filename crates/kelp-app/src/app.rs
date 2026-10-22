@@ -444,6 +444,20 @@ impl App {
         }
     }
 
+    /// 这次鼠标按下的连击次数。winit 的 `MouseInput` 不带它，macOS 上读当前事件的
+    /// `NSEvent.clickCount`，和 Swift 外壳一样交给 Session。读不到（别的平台、当前事件不是这次
+    /// 按下）时是 None，Session 按格子自己数。
+    fn click_count(&self) -> Option<u8> {
+        #[cfg(target_os = "macos")]
+        {
+            let view = self.ns_view()?;
+            // SAFETY: ns_view 来自活着的窗口，winit 在主线程上分发事件。
+            unsafe { kelp_platform::current_click_count(view) }
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
     /// 透明背景要不要暂时退回不透明（原生全屏、"减少透明度"），能不能用玻璃侧栏（系统有
     /// `NSGlassEffectView`、没开"减少透明度"），推给 Session。每轮推一次，只读窗口的 styleMask 和
     /// 缓存：进出全屏都有 Resized，"减少透明度"变了有 `display_options` 叫醒。
@@ -869,13 +883,12 @@ impl App {
             WindowEvent::MouseWheel { delta, .. } => self
                 .session
                 .scroll_wheel(id, crate::mouse_input::scroll_delta(delta)),
-            // winit 不给连击次数（最后的 None）：Session 按格子自己数。
-            WindowEvent::MouseInput { state, button, .. } => self.session.mouse_button(
-                id,
-                core_button(button),
-                state == ElementState::Pressed,
-                None,
-            ),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                let clicks = if pressed { self.click_count() } else { None };
+                self.session
+                    .mouse_button(id, core_button(button), pressed, clicks);
+            }
             WindowEvent::Resized(size) => {
                 // 进出全屏也会来一次 Resized，红绿灯的让位跟着重读。
                 self.push_titlebar();

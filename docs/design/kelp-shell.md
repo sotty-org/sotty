@@ -251,7 +251,7 @@
   - 光标：指针在分隔条上、或者正在拖时是左右箭头（`CursorShape::ColResize`，kelp-f6 让一起加上 `RowResize` 给以后分屏的横线用），离开后回到链接的手形或默认箭头。
   - 拖动中只管拖：不更新悬停，不查链接，指针离开分隔条也继续拖。松开、或者拖到一半失焦，就停在当时的宽度。
   - 状态文件的路径在 `Session::new` 里定（单元测试里是 None，要用的测试自己给临时目录，不碰真实的 HOME），窗口建好时（`attach_window`）读一次。
-  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。前端报了连击次数而且是单击时照常交给标题栏（点完开关马上拖窗口）。【限制】winit 前端不报连击次数，所以 winit 版在这个间隔里仍会吞掉单击；到 4a 标题栏和 tab 栏换成原生视图，Swift 直接拿到 clickCount，这个问题随之解决（kelp-f6 2026-10-21 定，记进 backlog）。
+  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。前端报了连击次数而且是单击时照常交给标题栏（点完开关马上拖窗口）。原先 winit 前端不报连击次数，这个间隔里拖动区上的单击也被吞掉（不只是开关原来的位置）。【已做】macOS 上 winit 前端在 `MouseInput` 时读 `NSApp.currentEvent` 的 `clickCount`（`kelp_platform::current_click_count`），和 Swift 外壳一样交给 Session；当前事件不是这个窗口的鼠标按下时读不到，回退 None，Session 按格子自己数。别的平台仍是 None。【实测】（`kelp-platform/tests/macos_click_count.rs`，进程内合成 NSEvent，不显示窗口）winit 0.30.13 在 `mouseDown:` 里同步分发 `MouseInput`，这时 `currentEvent` 就是从 NSApp 队列取出的这次按下；不从队列取、直接交给视图时读到 None。不显示的窗口经 `NSApp sendEvent:` 或窗口的 `sendEvent:` 都收不到合成的鼠标事件，所以测试跳过路由、把取出的事件直接交给视图的 `mouseDown:`，路由这一步【未验证】。【事实，读 winit 源码】winit 正在处理别的事件时（重入）会把这次推迟到之后分发，这时当前事件已经换了；Kelp 的事件处理里不开嵌套事件循环，【推断】碰不到。这同时修了另外两处：在没有焦点的 pane 上双击选词（第一下只切焦点，原先 winit 版的第二下被当成单击），以及两下之间跨过格子边界的双击。手动验证见 §7 第 25 项。
 - **状态文件**（kelp-f6 2026-10-21 定的方案，`state_file.rs`）：
   - 路径是 `$XDG_STATE_HOME/kelp/state.toml`，没设时是 `~/.local/state/kelp/state.toml`；`XDG_STATE_HOME` 不是绝对路径时按规范忽略。macOS 也一样，和配置走 XDG 一致。
   - 内容是第一行说明，加上 `[sidebar]` 下的 `width`（整数 pt）和 `collapsed`。
@@ -479,7 +479,7 @@ pub unsafe fn inline_text_field(ns_view, rect: Rect, font: InlineFieldFont, init
    - View 菜单里有 "Enter Full Screen"，按 ⌃⌘F 进入原生全屏，再按一次退出；全屏时这一项是 "Exit Full Screen"。用绿色按钮进的全屏，菜单也是 "Exit Full Screen"，⌃⌘F 也能退出。看 View 菜单里有没有系统自己加的另一个 "Enter Full Screen"，有的话两项重复，告诉我。【待验证】
    - 用空的配置目录启动，不碰真实配置：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -p kelp-app`。按 ⌘,：默认文本编辑器打开一份新文件，每项都注释掉；去掉 `[font]` 和 `size = 13` 前面的 `# `，改成 16 保存，字号马上变大。
    - 文件已经存在时按 ⌘,：打开的是原来的文件，内容不变。
-   - 打不开时要看得到：`d=$(mktemp -d); mkdir -p $d/kelp; ln -s $d/gone.toml $d/kelp/config.toml; XDG_CONFIG_HOME=$d cargo run -p kelp-app`，按 ⌘,：弹出 "Could not open the settings file"，说明里写着是指向不存在文件的符号链接，`$d` 里没有多出 `gone.toml`。把链接换成目录（`rm $d/kelp/config.toml; mkdir $d/kelp/config.toml`）再按 ⌘,：提示 "it is not a regular file"。
+   - 打不开时要看得到：`d=$(mktemp -d); mkdir -p $d/kelp; ln -s $d/gone.toml $d/kelp/config.toml; XDG_CONFIG_HOME=$d cargo run -p kelp-app`，按 ⌘,：弹出 "Kelp couldn't open the settings file."，说明里写着是指向不存在文件的符号链接，`$d` 里没有多出 `gone.toml`。把链接换成目录（`rm $d/kelp/config.toml; mkdir $d/kelp/config.toml`）再按 ⌘,：提示 "it is not a regular file"。
 17. 双击间隔：系统设置 → 鼠标（或触控板）里把"连按速度"调到最慢，重启 Kelp，在一个单词上慢慢点两下，应该选中整个单词；调回默认后，同样慢的两下只是单击。
 18. 打包好的 app（§11）：跑 `scripts/package-macos.sh`，在 Finder 里双击 `target/release/bundle/Kelp.app`。
    - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是白底上绿色的像素 K；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；
@@ -578,6 +578,12 @@ pub unsafe fn inline_text_field(ns_view, rect: Rect, font: InlineFieldFont, init
    - 用拼音输入法在输入框里打字，按回车选词：只是把字上屏，不提交；再按一次回车才提交；
    - 在输入框里打几个字后按 ⌘Z：撤销；⇧⌘Z：重做；Edit 菜单里 Undo、Redo 这时可用。改完 A 按回车、马上双击 B 开始改：Undo 是灰的，⌘Z 撤销不回 A 里打的字（进程内测试已覆盖，这里在真实窗口上再看一次）。不在改名时 Edit 菜单里两项是灰的，在终端里按 ⌘Z 不被菜单吃掉，和加这两项之前一样交给终端；
    - 【推断】未验证：设置窗口（SwiftUI）里的输入框按 ⌘Z、⇧⌘Z 能撤销、重做（Undo、Redo 只看 key 窗口的 first responder 是不是 NSText）。
+25. winit 前端的连击次数（§4.2 侧栏开关那一条）。用 `cargo run -p kelp-app`：
+   - 左侧布局下点侧栏开关，马上按住标题栏空白处拖：窗口跟着走（原先这一下被吞掉）；双击开关：只开关一次，窗口不缩放；
+   - ⌘D 分屏，焦点在右边，在左边 pane 的一个词上双击：焦点切到左边，这个词被选中；
+   - 在一个词上双击，两下之间手往旁边挪一点（不超过半个字宽，但跨过格子边界）：仍然选中词；
+   - 双击标题栏空白处：按系统设置缩放（或最小化、不动作），和改之前一样；
+   - 点侧栏开关或 tab，马上在网格上点一下；点分屏的分隔条，马上在紧挨着它的网格上点一下：都不当成双击选词。【未验证】AppKit 的 clickCount 跨区域会不会接着数；Session 拿到前端给的次数就照用，不看上一下点在哪里，所以接着数的话这里会选词（Swift 外壳也一样）。
 
 ## 8. 主题系统
 
@@ -1066,7 +1072,7 @@ pub enum Place {
   - 只改这一个键（kelp-import 的 `edit::merge`）：键已经有了就只换值，保留注释和行尾注释；模板里注释掉的 `# tab_position = …` 就填那一行，`# [window]` 一起解开；都没有就加进 `[window]`，没有这一节就新建。
   - 写用 `write::replace`（临时文件、barrier、rename）。配置文件是符号链接时写到它指向的真实文件，链接不动。配置文件不存在时先写出模板（`create_template`）再填。值已经是这个时不写。
   - 配置文件有语法错误时不写，照手动重载报一次配置的问题。
-  - 从读文件到写之间用户在编辑器里存了文件（写之前再读一次，字节变了）：不写，弹 "Could not move the tabs"，"config.toml changed while saving; try again."。【事实】这不是原子的，只是把空档缩到一次读文件那么短。别的写不了的情况弹同一个标题，说明是 kelp-import 给的那句话。
+  - 从读文件到写之间用户在编辑器里存了文件（写之前再读一次，字节变了）：不写，弹 "Kelp couldn't move the tabs."，"config.toml changed while saving; try again."。【事实】这不是原子的，只是把空档缩到一次读文件那么短。别的写不了的情况弹同一个标题，说明是 kelp-import 给的那句话。
 - **终端菜单**：在网格上右键（或 Ctrl+点击）。程序开着鼠标上报时右键交给程序，按住 Shift 才弹菜单（`mouse::context_click`）。
   - 指针下有链接时，最前面是 Open Link、Copy Link 和一条分隔线；
   - Copy（没有选区时变灰）、Paste、Select All。

@@ -372,11 +372,6 @@ impl Pane {
         }
     }
 
-    /// 上次画出来的快照里有没有选区（Shift+点击扩展选区时用，不用为它锁内核）。
-    pub fn has_selection(&self) -> bool {
-        self.snapshot.borrow().selection.is_some()
-    }
-
     pub fn paste(&self, text: &str) {
         self.encode(|core, out| {
             core.encode_paste(text, out);
@@ -416,6 +411,11 @@ impl Pane {
         core.snapshot(&mut self.snapshot.borrow_mut());
         self.modes = core.modes();
         self.snapshot.borrow()
+    }
+
+    /// 现在的网格尺寸（最近一次交给内核和 PTY 的）。
+    pub fn size(&self) -> GridSize {
+        self.size
     }
 
     /// 上次取的快照，不碰内核。
@@ -1226,7 +1226,7 @@ mod tests {
         }
     }
 
-    /// 手势经 Pane 交给内核：拖动是 Clear → Start → Update，双击直接 Start(Word)；开了鼠标
+    /// 手势经 Pane 交给内核：拖动是 Arm → Update，双击直接 Start(Word)；开了鼠标
     /// 上报时按下、拖动、松开都按坐标、像素、修饰键发给程序，不碰选区。
     #[test]
     fn mouse_gestures_reach_the_core_as_selections_or_reports() {
@@ -1252,8 +1252,7 @@ mod tests {
         assert_eq!(
             take(&run),
             [
-                Call::Select(SelectOp::Clear),
-                Call::Select(SelectOp::Start {
+                Call::Select(SelectOp::Arm {
                     point: p(0, 2),
                     kind: SelectionKind::Char
                 }),

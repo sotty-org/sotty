@@ -176,12 +176,10 @@ enum Gesture {
     /// 都要补一条 Release；拖动时报最后按下的那个。
     Report(Vec<MouseButton>),
     /// 拖选区。`started` 为假时还只是按下：单击不动不该留下一个字符宽的选区，挪到别的格子
-    /// 才真正开始。
-    Select {
-        anchor: ViewPoint,
-        kind: SelectionKind,
-        started: bool,
-    },
+    /// 才真正开始。起点在按下时用 `SelectOp::Arm` 交给内核，由内核跟着内容记（按下以后来了
+    /// 输出、滚了视口、reflow 了，起点还在按下的那个字上）；`anchor` 只用来判断指针离开了
+    /// 按下的格子没有。
+    Select { anchor: ViewPoint, started: bool },
 }
 
 /// 鼠标在网格上的状态：当前手势、上次上报的格子。
@@ -196,7 +194,7 @@ pub struct Pointer {
 
 impl Pointer {
     /// 按下。`has_selection`：现在有没有选区（Shift+点击要扩展它）。`clicks` 是前端数的连击
-    /// 次数（Swift 外壳用 `NSEvent.clickCount`，winit 前端用 kelp-app 的 `mouse_input::Clicks`），
+    /// 次数（前端给的 `NSEvent.clickCount`，或者 Session 用 [`Clicks`] 自己数的），
     /// 按 1、2、3 循环解读：第四下当单击，0 也当单击。
     ///
     /// 上报手势里还有键按着、这次按下却不再上报（程序关掉了鼠标上报，或者按着 Shift）时，
@@ -249,7 +247,6 @@ impl Pointer {
         if clicks == 1 && mods.contains(Modifiers::SHIFT) && has_selection {
             self.gesture = Some(Gesture::Select {
                 anchor: at,
-                kind: SelectionKind::Char,
                 started: true,
             });
             return vec![Out::Select(SelectOp::Update { point: at })];
@@ -263,17 +260,15 @@ impl Pointer {
         if kind == SelectionKind::Word || kind == SelectionKind::Line {
             self.gesture = Some(Gesture::Select {
                 anchor: at,
-                kind,
                 started: true,
             });
             return vec![Out::Select(SelectOp::Start { point: at, kind })];
         }
         self.gesture = Some(Gesture::Select {
             anchor: at,
-            kind,
             started: false,
         });
-        vec![Out::Select(SelectOp::Clear)]
+        vec![Out::Select(SelectOp::Arm { point: at, kind })]
     }
 
     /// 移动到 `at`（已经贴到网格里）。`modes` 用来判断没按键时要不要上报移动（1003）。
@@ -284,23 +279,13 @@ impl Pointer {
                 let button = held.last().copied();
                 self.report_move(at, button)
             }
-            Some(Gesture::Select {
-                anchor,
-                kind,
-                started,
-            }) => {
+            Some(Gesture::Select { anchor, started }) => {
+                // 还没离开按下的格子：不算拖。离开以后第一个 Update 让 Arm 记下的起点生效。
                 if !*started {
                     if at == *anchor {
                         return Vec::new();
                     }
                     *started = true;
-                    return vec![
-                        Out::Select(SelectOp::Start {
-                            point: *anchor,
-                            kind: *kind,
-                        }),
-                        Out::Select(SelectOp::Update { point: at }),
-                    ];
                 }
                 vec![Out::Select(SelectOp::Update { point: at })]
             }
@@ -455,29 +440,32 @@ mod tests {
         Out::Select(op)
     }
 
+    fn arm(row: u16, col: u16, kind: SelectionKind) -> Out {
+        Out::Select(SelectOp::Arm {
+            point: p(row, col),
+            kind,
+        })
+    }
+
     #[test]
     fn drag_selects_characters_but_a_plain_click_leaves_nothing() {
         let mut ptr = Pointer::default();
         let modes = Modes::default();
         let none = Modifiers::empty();
-        // 单击不动：只清掉旧选区。
+        // 单击不动：只记下起点（内核清掉旧选区，新的还不生效）。
         assert_eq!(
             ptr.press(MouseButton::Left, p(1, 2), none, &modes, true, 1),
-            [select(SelectOp::Clear)]
+            [arm(1, 2, SelectionKind::Char)]
         );
         assert!(ptr.moved(p(1, 2), &modes).is_empty());
         assert!(ptr.release(MouseButton::Left).is_empty());
-        // 按下后拖：挪到别的格子才开始，从按下的格子开始。
+        // 按下后拖：挪到别的格子才开始。起点是按下时 Arm 交给内核的那个，这里不再发 Start
+        // （视口坐标在按下以后可能已经指着别的内容了）。
         ptr.press(MouseButton::Left, p(1, 2), none, &modes, false, 1);
+        assert!(!ptr.selecting());
         assert_eq!(
             ptr.moved(p(1, 6), &modes),
-            [
-                select(SelectOp::Start {
-                    point: p(1, 2),
-                    kind: SelectionKind::Char
-                }),
-                select(SelectOp::Update { point: p(1, 6) })
-            ]
+            [select(SelectOp::Update { point: p(1, 6) })]
         );
         assert!(ptr.selecting());
         assert_eq!(
@@ -499,7 +487,7 @@ mod tests {
             ptr.release(MouseButton::Left);
             out
         };
-        assert_eq!(click(p(0, 4), 1), [select(SelectOp::Clear)]);
+        assert_eq!(click(p(0, 4), 1), [arm(0, 4, SelectionKind::Char)]);
         assert_eq!(
             click(p(0, 4), 2),
             [select(SelectOp::Start {
@@ -515,7 +503,7 @@ mod tests {
             })]
         );
         // 第四下回到单击，第五下又是双击（NSEvent.clickCount 会一直往上数）。
-        assert_eq!(click(p(0, 4), 4), [select(SelectOp::Clear)]);
+        assert_eq!(click(p(0, 4), 4), [arm(0, 4, SelectionKind::Char)]);
         assert_eq!(
             click(p(0, 4), 5),
             [select(SelectOp::Start {
@@ -523,7 +511,7 @@ mod tests {
                 kind: SelectionKind::Word
             })]
         );
-        assert_eq!(click(p(0, 4), 0), [select(SelectOp::Clear)]);
+        assert_eq!(click(p(0, 4), 0), [arm(0, 4, SelectionKind::Char)]);
     }
 
     #[test]
@@ -552,16 +540,16 @@ mod tests {
                 false,
                 1
             ),
-            [select(SelectOp::Clear)]
+            [arm(4, 9, SelectionKind::Char)]
         );
         ptr.release(MouseButton::Left);
-        ptr.press(MouseButton::Left, p(1, 1), Modifiers::ALT, &modes, false, 1);
         assert_eq!(
-            ptr.moved(p(3, 5), &modes)[0],
-            select(SelectOp::Start {
-                point: p(1, 1),
-                kind: SelectionKind::Block
-            })
+            ptr.press(MouseButton::Left, p(1, 1), Modifiers::ALT, &modes, false, 1),
+            [arm(1, 1, SelectionKind::Block)]
+        );
+        assert_eq!(
+            ptr.moved(p(3, 5), &modes),
+            [select(SelectOp::Update { point: p(3, 5) })]
         );
     }
 
@@ -620,7 +608,7 @@ mod tests {
                 false,
                 1
             ),
-            [select(SelectOp::Clear)]
+            [arm(2, 2, SelectionKind::Char)]
         );
         ptr.release(MouseButton::Left);
         // 没开上报时右键什么都不做。
@@ -727,7 +715,7 @@ mod tests {
             ),
             [
                 Out::Report(MouseEventKind::Release(MouseButton::Right)),
-                select(SelectOp::Clear)
+                arm(1, 2, SelectionKind::Char)
             ]
         );
         assert!(ptr.release(MouseButton::Right).is_empty());

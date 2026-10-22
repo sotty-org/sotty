@@ -8,6 +8,8 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::rc::Rc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -151,6 +153,91 @@ impl Drop for SavedImage {
         if let Some(path) = self.0.take() {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+/// 交给读图线程的一次读图（[`Session::send_image_job`]）。
+#[cfg(unix)]
+struct ImageJob {
+    id: u64,
+    read: crate::host::PngReader,
+    saver: paste::Saver,
+}
+
+#[cfg(unix)]
+impl ImageJob {
+    /// 读出来（只有 TIFF 时转成 PNG）、存成文件。`alive` 是假的（Session 已经释放或者
+    /// `shutdown` 了）时返回 None：还没开始的不读，读完的不存（`PasteStore` 可能已经清理过，
+    /// 存的话会把目录建回来）。
+    ///
+    /// 中途 panic 了也给一个结果：读图线程后面还排着别的 ⌘V，这一次也不该一直挂在
+    /// [`Session::image_pastes`] 里。`catch_unwind` 只接得住 Rust 的 panic：`saver.save` 写到
+    /// 一半 panic 时留下没登记的半截文件，等下次启动的 `sweep_dead` 删；读图回调里的 ObjC 异常、
+    /// Swift 那边的崩溃接不住。
+    fn run(self, alive: &AtomicBool) -> Option<ImageRead> {
+        let wanted = || alive.load(Ordering::Acquire);
+        if !wanted() {
+            return None;
+        }
+        let ImageJob { id, read, saver } = self;
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || match read() {
+                Ok(None) => Some(ImageOutcome::Nothing),
+                Err(err) => Some(ImageOutcome::Unusable(err)),
+                Ok(Some(_)) if !wanted() => None,
+                Ok(Some(png)) => Some(match saver.save(&png) {
+                    Ok(path) => ImageOutcome::Saved(SavedImage(Some(path))),
+                    Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+                        ImageOutcome::Unusable(paste::PngError::TooLarge {
+                            bytes: png.len() as u64,
+                        })
+                    }
+                    Err(err) => ImageOutcome::Failed(err),
+                }),
+            }))
+            .unwrap_or_else(|_| {
+                Some(ImageOutcome::Failed(std::io::Error::other(
+                    "Kelp couldn't read the image from the clipboard.",
+                )))
+            })?;
+        Some(ImageRead { id, outcome })
+    }
+}
+
+/// 读图线程（[`Session::send_image_job`]）。析构时（Session 释放、[`Session::shutdown`]）
+/// 告诉线程不要再读：排着的任务丢掉，正在读的读完不存。
+#[cfg(unix)]
+struct ImageWorker {
+    tx: mpsc::Sender<ImageJob>,
+    alive: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+impl ImageWorker {
+    fn start(main_tx: MainSender<MainMsg>) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<ImageJob>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let wanted = alive.clone();
+        std::thread::Builder::new()
+            .name("kelp-paste-image".into())
+            .spawn(move || {
+                // 发送端没了、排着的也取完了才退出；不要了的任务 run 直接丢掉，不白读剪贴板、
+                // 不白转 TIFF。
+                for job in rx {
+                    if let Some(read) = job.run(&wanted) {
+                        // 送不到（Session 已经没了）时消息丢掉，存好的文件由 SavedImage 删掉。
+                        main_tx.send(MainMsg::ImageRead(read));
+                    }
+                }
+            })?;
+        Ok(ImageWorker { tx, alive })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ImageWorker {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
     }
 }
 
@@ -443,6 +530,9 @@ pub struct Session {
     image_pastes: Vec<ImagePaste>,
     #[cfg(unix)]
     next_image_paste: u64,
+    /// 读图线程，第一次只有图片的 ⌘V 时才起（[`Session::send_image_job`]）。
+    #[cfg(unix)]
+    image_worker: Option<ImageWorker>,
 }
 
 impl CommandState for Session {
@@ -552,6 +642,8 @@ impl Session {
             image_pastes: Vec::new(),
             #[cfg(unix)]
             next_image_paste: 0,
+            #[cfg(unix)]
+            image_worker: None,
         }
     }
 
@@ -1566,7 +1658,7 @@ impl Session {
     fn move_tabs_failed(&mut self, detail: &str) {
         self.notice(
             NoticeKind::TabPositionFailed,
-            "Could not move the tabs",
+            "Kelp couldn't move the tabs.",
             detail,
         );
     }
@@ -1574,7 +1666,7 @@ impl Session {
     pub fn settings_failed(&mut self, detail: &str) {
         self.notice(
             NoticeKind::SettingsFailed,
-            "Could not open the settings file",
+            "Kelp couldn't open the settings file.",
             detail,
         );
     }
@@ -1953,7 +2045,7 @@ impl Session {
         self.active_pane().is_some_and(|pane| pane.exited.is_none())
     }
 
-    /// 剪贴板里只有图片：在后台线程上读出来（只有 TIFF 时转成 PNG）、存成临时文件，存好了
+    /// 剪贴板里只有图片：在读图线程上读出来（只有 TIFF 时转成 PNG）、存成临时文件，存好了
     /// 回到主线程把路径粘贴进现在这个 pane（[`Session::image_read`]）。主线程不等：大图转换要
     /// 好几秒（`docs/research/paste-image.md` §12）。
     ///
@@ -1978,36 +2070,67 @@ impl Session {
         }
         let id = self.next_image_paste;
         self.next_image_paste += 1;
-        let read = self.host.clipboard_png_reader();
-        let saver = self.paste_store.saver();
-        let main_tx = self.main_tx.clone();
-        let spawned = std::thread::Builder::new()
-            .name("kelp-paste-image".into())
-            .spawn(move || {
-                let outcome = match read() {
-                    Ok(None) => ImageOutcome::Nothing,
-                    Err(err) => ImageOutcome::Unusable(err),
-                    Ok(Some(png)) => match saver.save(&png) {
-                        Ok(path) => ImageOutcome::Saved(SavedImage(Some(path))),
-                        Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
-                            ImageOutcome::Unusable(paste::PngError::TooLarge {
-                                bytes: png.len() as u64,
-                            })
-                        }
-                        Err(err) => ImageOutcome::Failed(err),
-                    },
-                };
-                // 送不到（Session 已经没了）时消息丢掉，存好的文件由 SavedImage 删掉。
-                main_tx.send(MainMsg::ImageRead(ImageRead { id, outcome }));
-            });
-        match spawned {
-            Ok(_) => self.image_pastes.push(ImagePaste {
+        let job = ImageJob {
+            id,
+            read: self.host.clipboard_png_reader(),
+            saver: self.paste_store.saver(),
+        };
+        match self.send_image_job(job) {
+            Ok(()) => self.image_pastes.push(ImagePaste {
                 id,
                 change_count,
                 panes: vec![pane],
             }),
             Err(err) => warn!("could not start reading the clipboard image: {err}"),
         }
+    }
+
+    /// 交给读图线程，还没有就起一个。只有一个线程：连按 ⌘V 粘贴几张不同的图，不会一次起好几个
+    /// 线程、同时转好几张大图（一张 8000² 的 TIFF 峰值约 1.75 GB），结果也按按下的顺序回来。
+    ///
+    /// 线程意外退出了（发不进去）：排在它那里的读图跟着丢了，它们的记录永远等不到结果，之后
+    /// 同一份剪贴板的 ⌘V 都会合并进去、再也粘不出来。所以清掉这些记录、提示一次，起新线程重发
+    /// 这一次。
+    #[cfg(unix)]
+    fn send_image_job(&mut self, job: ImageJob) -> std::io::Result<()> {
+        let job = match &self.image_worker {
+            Some(worker) => match worker.tx.send(job) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(job)) => {
+                    self.image_worker = None;
+                    self.image_reader_lost();
+                    job
+                }
+            },
+            None => job,
+        };
+        let worker = ImageWorker::start(self.main_tx.clone())?;
+        worker
+            .tx
+            .send(job)
+            .map_err(|_| std::io::Error::other("the image reader has stopped"))?;
+        self.image_worker = Some(worker);
+        Ok(())
+    }
+
+    /// 读图线程意外没了（[`Session::send_image_job`]）：排在它那里的读图作废，提示一次。
+    /// 它已经读完、结果还在主线程队列里没处理的也一起作废（结果到了找不到记录，存好的文件由
+    /// `SavedImage` 删掉）。
+    #[cfg(unix)]
+    fn image_reader_lost(&mut self) {
+        let lost = std::mem::take(&mut self.image_pastes);
+        if lost.is_empty() {
+            return;
+        }
+        warn!(
+            "the image reader stopped, {} image pastes are lost",
+            lost.len()
+        );
+        self.notice(
+            NoticeKind::PasteFailed,
+            "Kelp couldn't paste the image.",
+            "Kelp stopped reading the image. Paste it again.",
+        );
     }
 
     /// 后台读完图片（[`Session::read_image_later`]）。粘贴进按过 ⌘V 的每个 pane，切到别的 tab
@@ -2056,7 +2179,7 @@ impl Session {
                 warn!("could not save the pasted image: {err}");
                 self.notice(
                     NoticeKind::PasteFailed,
-                    "Could not paste the image",
+                    "Kelp couldn't paste the image.",
                     &err.to_string(),
                 );
             }
@@ -2086,7 +2209,7 @@ impl Session {
         };
         self.notice(
             NoticeKind::PasteFailed,
-            "Image is too large to paste",
+            "The image is too large to paste.",
             &body,
         );
     }
@@ -3084,8 +3207,8 @@ impl Session {
                     }
                 }
                 // 刚点过侧栏开关、还在双击间隔里：是双击的第二下，开关已经挪走了，什么也不做。
-                // 前端给了连击次数而且是单击（比如点完开关马上拖窗口），照常交给标题栏。winit
-                // 前端不给（None），只能按间隔判断。
+                // 前端给了连击次数而且是单击（比如点完开关马上拖窗口），照常交给标题栏。没给
+                // （None，别的平台）只能按间隔判断。
                 None if self
                     .sidebar_toggled_at
                     .take()
@@ -3261,8 +3384,12 @@ impl Session {
         let Some(pane) = self.active_pane() else {
             return;
         };
-        let modes = pane.core().lock().modes();
-        let has_selection = pane.has_selection();
+        // 有没有选区现问内核，不看上一帧的快照：单击的 Arm 清掉了旧选区、下一帧还没画出来时，
+        // 快照里还留着它，这时 Shift+点击会发 Update，让还没生效的起点生效。
+        let (modes, has_selection) = {
+            let core = pane.core().lock();
+            (core.modes(), core.has_selection())
+        };
         let mods = self.mods;
         // 右键（Ctrl+左键）不进 Pointer：不清选区，菜单里的 Copy 才有东西可复制。
         if crate::mouse::context_click(button, &modes, mods) == Some(crate::mouse::RightClick::Menu)
@@ -3271,7 +3398,7 @@ impl Session {
             return;
         }
         // 左键都算进连击，和 NSEvent.clickCount 一样，不管这一下是发给程序还是选区。前端给了
-        // 次数（Swift 外壳的 clickCount）就用它，折成 1、2、3 循环；没给（winit）就按格子自己数。
+        // 次数（macOS 上的 NSEvent.clickCount）就用它，折成 1、2、3 循环；没给就按格子自己数。
         let clicks = match (button, click_count) {
             (kelp_core::MouseButton::Left, Some(n)) => crate::mouse::wrap_click_count(n),
             (kelp_core::MouseButton::Left, None) => {
@@ -3302,7 +3429,9 @@ impl Session {
         // 先 CursorLeft 再松开时没有指针位置：报在最后按下或移动到的格子上。
         let at = match self.pointer.and_then(|pos| self.grid_point(pos)) {
             Some((point, pixel, _, _)) => Some((point, pixel)),
-            None => self.last_mouse_cell(),
+            None => self
+                .active_pane_id()
+                .and_then(|id| self.last_mouse_cell(id)),
         };
         if let Some((point, pixel)) = at {
             self.apply_mouse(&outs, point, pixel);
@@ -3409,9 +3538,15 @@ impl Session {
         hover
     }
 
-    /// `mouse::Pointer` 记下的最后一个格子，和它左上角相对网格的物理像素。
-    fn last_mouse_cell(&self) -> Option<(ViewPoint, (u32, u32))> {
-        let point = self.mouse.last_point()?;
+    /// `mouse::Pointer` 记下的最后一个格子，和它左上角相对网格的物理像素。格子夹到 `pane`
+    /// 现在的网格里：记下以后网格可能变小了（改字号、拖分隔线），不能报出网格以外的格子。
+    fn last_mouse_cell(&self, pane: PaneId) -> Option<(ViewPoint, (u32, u32))> {
+        let last = self.mouse.last_point()?;
+        let size = self.panes.get(pane)?.size();
+        let point = ViewPoint {
+            row: last.row.min(size.rows.saturating_sub(1)),
+            col: last.col.min(size.cols.saturating_sub(1)),
+        };
         let m = self.window.as_ref()?.renderer.cell_metrics();
         let pixel = (
             u32::from(point.col) * u32::from(m.cell_w),
@@ -3431,11 +3566,12 @@ impl Session {
         if outs.is_empty() {
             return;
         }
-        let Some((point, pixel)) = self.last_mouse_cell() else {
+        let Some((id, (point, pixel))) = pane.and_then(|id| Some((id, self.last_mouse_cell(id)?)))
+        else {
             return;
         };
         let mods = self.mods;
-        if let Some(pane) = pane.and_then(|id| self.panes.get(id)) {
+        if let Some(pane) = self.panes.get(id) {
             pane.apply_mouse(&outs, point, pixel, mods);
         }
     }
@@ -4304,6 +4440,11 @@ impl Session {
         {
             self.bin_dir = None;
         }
+        // 先让读图线程停下：清理之后它不会再存图，把目录建回来。
+        #[cfg(unix)]
+        {
+            self.image_worker = None;
+        }
         #[cfg(unix)]
         if let Err(err) = self.paste_store.cleanup() {
             warn!("could not remove pasted images: {err}");
@@ -4607,8 +4748,9 @@ impl Session {
     }
 
     /// 鼠标按键。`button` 为 None 是内核不认识的键（只用来打断 tab 上的双击）。`click_count` 是
-    /// 网格上左键按下的连击次数（Swift 外壳给 `NSEvent.clickCount`）；None 时 Session 按格子和
-    /// [`Session::set_double_click_interval`] 自己数（winit 前端）。tab 上的双击总是自己数。
+    /// 按下的连击次数（macOS 上两个前端都给 `NSEvent.clickCount`）；None 时（别的平台，或者
+    /// 读不到）Session 按格子和 [`Session::set_double_click_interval`] 自己数。tab 上的双击总是
+    /// 自己数。
     pub fn mouse_button(
         &mut self,
         win: WindowId,
@@ -5131,7 +5273,7 @@ fn config_problem_detail(problems: &[String], closing: Option<&str>) -> String {
 const STARTUP_CLOSING: &str = "Kelp started with defaults where a setting could not be used.";
 const KEPT_PREVIOUS: &str = "Kelp kept the previous settings.";
 
-const SETTINGS_NOT_APPLIED: &str = "Some settings could not be applied";
+const SETTINGS_NOT_APPLIED: &str = "Kelp couldn't apply some settings.";
 
 const MAX_SHOWN_PROBLEMS: usize = 8;
 const NERD_FONT_MISSING: &str =
@@ -6889,6 +7031,10 @@ mod tests {
         png_error: Option<paste::PngError>,
         /// 设了的话，后台读图要等它打开才返回（模拟转换很慢）。
         png_gate: Option<Gate>,
+        /// 设了的话，后台读图时 panic。
+        png_panic: bool,
+        /// 后台真的开始读了几次（任务交出去以后，读图线程调到它才算）。
+        png_started: Arc<std::sync::atomic::AtomicUsize>,
         reads: Vec<Option<String>>,
         png_reads: usize,
     }
@@ -6953,10 +7099,14 @@ mod tests {
                 None => Ok(clip.png.clone()),
             };
             let gate = clip.png_gate.clone();
+            let panic = clip.png_panic;
+            let started = clip.png_started.clone();
             Box::new(move || {
+                started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let Some(gate) = gate {
                     gate.wait();
                 }
+                assert!(!panic, "the fake reader panics");
                 result
             })
         }
@@ -8199,7 +8349,7 @@ mod tests {
         assert_eq!(
             notices(&mut h.app),
             [(
-                "Image is too large to paste".to_owned(),
+                "The image is too large to paste.".to_owned(),
                 "The image is about 105 MB. Images up to 67 MB can be pasted.".to_owned()
             )]
         );
@@ -8220,6 +8370,28 @@ mod tests {
         notices
     }
 
+    /// 每种提示的标题都是完整的句子（`Sheets::notice` 里的 debug_assert 查）：这里把每个标题都
+    /// 弹一次。贴图失败的两种由上下的贴图测试弹。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn notice_titles_are_sentences() {
+        let clip = clipboard_with(|_| {});
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.move_tabs_failed("detail");
+        h.app.settings_failed("detail");
+        h.app
+            .notice(NoticeKind::Config, SETTINGS_NOT_APPLIED, "detail");
+        h.app.image_unusable(paste::PngError::TooLargeToConvert);
+        let app = &mut h.app;
+        Session::announce_gpu_loss(app.window.as_mut().unwrap(), &mut app.effects, "test");
+        let titles: Vec<String> = notices(&mut h.app).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(
+            titles,
+            ["Kelp couldn't move the tabs."],
+            "the rest wait in line"
+        );
+    }
+
     /// 读出来的 PNG 超过上限（读的时候没报，比如平台估算偏小）：存图前拦下，一样提示。
     #[test]
     #[cfg(target_os = "macos")]
@@ -8235,7 +8407,7 @@ mod tests {
         assert_eq!(
             notices(&mut h.app),
             [(
-                "Image is too large to paste".to_owned(),
+                "The image is too large to paste.".to_owned(),
                 "The image is about 68 MB. Images up to 67 MB can be pasted.".to_owned()
             )]
         );
@@ -8259,9 +8431,180 @@ mod tests {
         finish_image_pastes(&mut h.app);
         let shown = notices(&mut h.app);
         assert_eq!(shown.len(), 1, "{shown:?}");
-        assert_eq!(shown[0].0, "Could not paste the image");
+        assert_eq!(shown[0].0, "Kelp couldn't paste the image.");
         assert!(!shown[0].1.is_empty());
         assert_eq!(fake.pasted(), Vec::<String>::new());
+    }
+
+    /// 读图时 panic 了：提示，这次不粘贴。读图线程还在，下一次 ⌘V 照常粘贴。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_read_that_panics_is_reported_and_the_next_paste_still_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG one".to_vec());
+            c.png_panic = true;
+        });
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        finish_image_pastes(&mut h.app);
+        assert_eq!(
+            notices(&mut h.app),
+            [(
+                "Kelp couldn't paste the image.".to_owned(),
+                "Kelp couldn't read the image from the clipboard.".to_owned()
+            )]
+        );
+        assert_eq!(fake.pasted(), Vec::<String>::new());
+        {
+            let mut c = clip.borrow_mut();
+            c.change_count += 1;
+            c.png = Some(b"\x89PNG two".to_vec());
+            c.png_panic = false;
+        }
+        h.app.perform(Action::Paste);
+        finish_image_pastes(&mut h.app);
+        let pasted = fake.pasted();
+        assert_eq!(pasted.len(), 1, "{pasted:?}");
+    }
+
+    /// 读图线程意外没了（发不进去）：排在它那里的读图作废，提示一次，记录清掉（不然之后都在
+    /// 等它），起新线程读这一次。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_lost_image_reader_is_replaced_and_its_pastes_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG one".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        // 线程没了：换成一个收不到的发送端（原来的线程收到"不要了"，读完第一张也不存）。
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        h.app.image_worker = Some(ImageWorker {
+            tx,
+            alive: Arc::new(AtomicBool::new(true)),
+        });
+        {
+            let mut c = clip.borrow_mut();
+            c.change_count += 1;
+            c.png = Some(b"\x89PNG two".to_vec());
+            c.png_gate = None;
+        }
+        h.app.perform(Action::Paste);
+        assert_eq!(
+            notices(&mut h.app),
+            [(
+                "Kelp couldn't paste the image.".to_owned(),
+                "Kelp stopped reading the image. Paste it again.".to_owned()
+            )]
+        );
+        gate.open();
+        finish_image_pastes(&mut h.app);
+        let dir = tmp
+            .path()
+            .join(format!("Kelp/paste/{}", std::process::id()));
+        let saved: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert_eq!(std::fs::read(&saved[0]).unwrap(), b"\x89PNG two");
+        assert_eq!(fake.pasted(), [paste::escape_paths(&saved)]);
+    }
+
+    /// 退出（`shutdown`）以后读图线程不再干活：排着的不读，正在读的读完不存，不会把清理掉的
+    /// 目录建回来。
+    #[test]
+    #[cfg(unix)]
+    fn image_reads_stop_after_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG one".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let started = clip.borrow().png_started.clone();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        {
+            let mut c = clip.borrow_mut();
+            c.change_count += 1;
+            c.png = Some(b"\x89PNG two".to_vec());
+            c.png_gate = None;
+        }
+        app.perform(Action::Paste);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while started.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the first read never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.shutdown();
+        gate.open();
+        // 给读图线程一点时间：没停下的话第二张会读，第一张会存。
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !tmp.path().join("Kelp").exists(),
+            "nothing written after shutdown"
+        );
+    }
+
+    /// 剪贴板换了图再按 ⌘V：只有一个读图线程，后一张等前一张读完才读，按按下的顺序粘贴。
+    #[test]
+    #[cfg(unix)]
+    fn different_images_are_read_one_at_a_time_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG one".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        {
+            let mut c = clip.borrow_mut();
+            c.change_count += 1;
+            c.png = Some(b"\x89PNG two".to_vec());
+            c.png_gate = None;
+        }
+        app.perform(Action::Paste);
+        // 第二张不用等 gate，但读图线程卡在第一张上。
+        let until = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < until {
+            app.process_main_queue();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.image_pastes.len(), 2, "the second waits for the first");
+        assert_eq!(fake.pasted(), Vec::<String>::new());
+        gate.open();
+        finish_image_pastes(&mut app);
+        let dir = tmp
+            .path()
+            .join(format!("Kelp/paste/{}", std::process::id()));
+        let path_of = |png: &[u8]| {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| std::fs::read(p).unwrap() == png)
+                .unwrap()
+        };
+        let one = paste::escape_paths(&[path_of(b"\x89PNG one")]);
+        let two = paste::escape_paths(&[path_of(b"\x89PNG two")]);
+        assert_eq!(fake.pasted(), [one, two]);
     }
 
     /// 有风险的粘贴在等确认时，⌘V（菜单照样会来）和拖放都不读剪贴板、不粘贴：
@@ -8368,7 +8711,7 @@ mod tests {
         assert_eq!(
             notices(&mut h.app),
             [(
-                "Image is too large to paste".to_owned(),
+                "The image is too large to paste.".to_owned(),
                 "The image is too large to convert for pasting. Save it as a file and drag the \
                  file into the window instead."
                     .to_owned()
@@ -9086,7 +9429,53 @@ mod tests {
         }
     }
 
-    /// 左键在 `at`（逻辑 pt，测试窗口的 scale 是 1）按下再松开。前端不给连击次数（winit）。
+    /// Shift+点击扩不扩选区，现问内核，不看上一帧的快照：单击用 Arm 清掉了旧选区、下一帧还没
+    /// 画出来时又 Shift+点击，要重新 Arm，不能发 Update 让还没生效的起点生效。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn shift_click_asks_the_core_whether_there_is_a_selection() {
+        use crate::fake_core::Call;
+        use kelp_core::SelectOp;
+
+        let clip = clipboard();
+        let app = session(&clip, Arc::new(NoWake));
+        let mut h = offscreen_at(app, (800, 500), 1.0);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let grid = h.app.window.as_ref().unwrap().chrome.grid;
+        let (x, y) = (grid.x + 20.0, grid.y + grid.h / 2.0);
+        // 上一帧画的时候有选区。
+        *fake.selection.lock().unwrap() = Some("picked".into());
+        *fake.span.lock().unwrap() = Some(kelp_core::SelectionSpan {
+            start: kelp_core::ViewPoint { col: 0, row: 0 },
+            end: kelp_core::ViewPoint { col: 4, row: 0 },
+            rectangular: false,
+        });
+        h.app.render();
+        // 单击把它清掉了（假内核不管 Arm，这里手动清），快照还是上一帧的。
+        clicks_at(&mut h.app, (x, y), Some(1));
+        *fake.selection.lock().unwrap() = None;
+        fake.calls.lock().unwrap().clear();
+        h.app.set_modifiers(kelp_core::Modifiers::SHIFT);
+        clicks_at(&mut h.app, (x + 40.0, y), Some(1));
+        let calls = pointer_calls(&fake);
+        assert!(
+            matches!(calls.as_slice(), [Call::Select(SelectOp::Arm { .. })]),
+            "{calls:?}"
+        );
+
+        // 内核里有选区：照常扩展。
+        *fake.selection.lock().unwrap() = Some("picked".into());
+        fake.calls.lock().unwrap().clear();
+        clicks_at(&mut h.app, (x + 80.0, y), Some(1));
+        let calls = pointer_calls(&fake);
+        assert!(
+            matches!(calls.as_slice(), [Call::Select(SelectOp::Update { .. })]),
+            "{calls:?}"
+        );
+    }
+
+    /// 左键在 `at`（逻辑 pt，测试窗口的 scale 是 1）按下再松开。前端不给连击次数（别的平台，
+    /// 或者 macOS 上读不到时）。
     #[cfg(target_os = "macos")]
     fn click_at(app: &mut Session, at: (f32, f32)) {
         clicks_at(app, at, None);
@@ -9137,19 +9526,10 @@ mod tests {
             assert_eq!(writes(&clip), i64::from(count), "clicks={count}");
         }
 
-        // Shift 点击扩展已有的选区。扩不扩看快照里有没有选区，先画一帧把它放进快照。
-        *fake.span.lock().unwrap() = Some(kelp_core::SelectionSpan {
-            start: kelp_core::ViewPoint { col: 0, row: 0 },
-            end: kelp_core::ViewPoint { col: 4, row: 0 },
-            rectangular: false,
-        });
-        h.app.render();
+        // Shift 点击扩展已有的选区（假内核有选区文字，就算有选区）。
         h.app.set_modifiers(kelp_core::Modifiers::SHIFT);
         clicks_at(&mut h.app, (x + 40.0, y), Some(1));
         assert_eq!(writes(&clip), 4);
-        // 后面按住 Shift 拖的那一步要走拖选，不走扩展。
-        *fake.span.lock().unwrap() = None;
-        h.app.render();
 
         // 松开时没有选区（文字为空）：不碰剪贴板。
         *fake.selection.lock().unwrap() = None;
@@ -9226,9 +9606,16 @@ mod tests {
         assert_eq!(pointer_calls(&left), [], "the focus click goes nowhere");
         assert_eq!(pointer_calls(&right), []);
         click_at(&mut h.app, at);
-        assert_eq!(
-            pointer_calls(&left),
-            [Call::Select(kelp_core::SelectOp::Clear)]
+        let calls = pointer_calls(&left);
+        assert!(
+            matches!(
+                calls[..],
+                [Call::Select(kelp_core::SelectOp::Arm {
+                    kind: kelp_core::SelectionKind::Char,
+                    ..
+                })]
+            ),
+            "{calls:?}"
         );
     }
 
@@ -9484,6 +9871,49 @@ mod tests {
         assert!(!even(&h.app), "a right click on the divider in between");
     }
 
+    /// 按着键时网格变小了，然后手势被打断（失焦）：补发的 Release 报在现在的网格里，不报出
+    /// 网格以外的格子。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_release_after_the_grid_shrank_stays_on_the_grid() {
+        use crate::fake_core::Call;
+        use kelp_core::MouseButton::Left;
+        let clip = clipboard_with(|_| {});
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        fake.modes.lock().unwrap().mouse = kelp_core::MouseTracking::Click;
+        let g = h.app.pane_geom(fake.pane).unwrap();
+        let corner = (
+            f64::from(g.origin.0) + f64::from(g.grid.cols) * f64::from(g.cell.0) - 1.0,
+            f64::from(g.origin.1) + f64::from(g.grid.rows) * f64::from(g.cell.1) - 1.0,
+        );
+        h.app.pointer_moved(WIN, corner);
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app.resized(WIN, (400, 250));
+        let size = h.app.panes.get(fake.pane).unwrap().size();
+        assert!(
+            size.rows < g.grid.rows && size.cols < g.grid.cols,
+            "{size:?}"
+        );
+        h.app.focus_changed(WIN, false);
+        let released: Vec<_> = pointer_calls(&fake)
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::Mouse(e) if e.kind == kelp_core::MouseEventKind::Release(Left) => {
+                    Some(e.point)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            released,
+            [ViewPoint {
+                row: size.rows - 1,
+                col: size.cols - 1
+            }]
+        );
+    }
+
     /// 只切焦点的那一下要是没等到松开（mouseUp 被系统吃掉），下一次点击照常：按下和松开都交给
     /// 程序。中间窗口失焦一次也一样。
     #[test]
@@ -9569,7 +9999,7 @@ mod tests {
         let points: Vec<_> = pointer_calls(&left)
             .into_iter()
             .filter_map(|c| match c {
-                Call::Select(SelectOp::Start { point, .. } | SelectOp::Update { point }) => {
+                Call::Select(SelectOp::Arm { point, .. } | SelectOp::Update { point }) => {
                     Some((point.row, point.col))
                 }
                 _ => None,
