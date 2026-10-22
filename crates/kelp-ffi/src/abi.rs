@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -311,6 +311,7 @@ pub(crate) mod tests {
         usize => "size_t",
         *const u8 => "const uint8_t *",
         *const c_char => "const char *",
+        *const *const c_char => "const char *const *",
         *mut c_void => "void *",
         *mut f64 => "double *",
         KelpString => "kelp_string_s",
