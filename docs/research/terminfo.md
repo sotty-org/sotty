@@ -10,7 +10,7 @@ kelp-99，2026-10-22。kelp-f6 提的问题。只做了调查，没改代码。
 
 - 换成自己的 TERM，ssh 到没有这个条目的机器就会出错。要补救，就得包一层 ssh（装 terminfo，或者把 TERM 降回去）、处理 sudo 清环境变量，还要维护这些包装。Ghostty 和 kitty 都在做这件事（§4），工作量不小。
 - `xterm-256color` 缺的那些能力，主流程序大多不只靠 terminfo 判断：`COLORTERM`、发查询序列（DA、XTVERSION、`CSI ? u`、DECRQM），或者干脆按 xterm 的写法直接发（§3）。【推断】改用自己的条目，大部分人看不出差别。
-- 目前 kelp-vt 没有实现 DCS（§2.3），XTGETTCAP 用不了。也就是说，就算带了自己的条目，程序也没法在运行时跨 ssh 问到它。
+- kelp-vt 已经实现了 XTGETTCAP（§2.3，2026-10-22 补）：程序可以在运行时跨 ssh 问到 Kelp 支持的扩展能力（`Tc`/`RGB`、`Smulx`、`Setulc`、`Sync` 等），不需要远端装条目。
 
 ## 1. 现在报的是什么
 
@@ -55,13 +55,26 @@ kelp-99，2026-10-22。kelp-f6 提的问题。只做了调查，没改代码。
 
 【推断】这个不一致所有在 macOS 上用 xterm-256color 的终端都有，平时看不出来：shell 和大多数程序按 termios 的 `erase`（`stty` 默认是 `^?`）处理退格，不读 `kbs`。只有按 terminfo 解析按键的程序可能把 0x7f 认错。【未验证】没找到具体出问题的程序。Linux 发行版的 xterm-256color 是不是 `^?`，这次没查。
 
-### 2.3 kelp-vt 没有 DCS
+### 2.3 XTGETTCAP
 
-【事实】`crates/kelp-vt/src/terminal` 里没有实现 `Perform::hook`、`put`、`unhook`，parser 用的是默认的空实现。所以 DCS 整个被丢掉，包括：
-- XTGETTCAP（`DCS + q 名字 ST`，让程序在运行时问终端某个 terminfo 能力），
-- DECRQSS。
+2026-10-22 补（kelp-7e，原来这一节写的是"kelp-vt 没有 DCS"）。
 
-【推断】支持 XTGETTCAP 的程序（Neovim、kakoune 等）遇到 Kelp 时会退回 terminfo 或别的探测方式。【未验证】这些程序具体问哪些能力、问不到时怎么退回，这次没测。
+【事实】kelp-vt 实现了 XTGETTCAP（`DCS + q 名字 ST`）和 DECRQSS（`DCS $ q`）。能力表在 `crates/kelp-vt/src/terminal/tcap.rs`，值是手写的，没有拷贝 terminfo 数据库。
+- 每个认识的名字单独回一条 `DCS 1 + r 名字 = 值 ST`，名字和值都是十六进制；布尔能力不带 `= 值`。不认识的名字不回，和 libghostty 一样。
+- 回答的名字：
+  - xterm-256color 里也有的，值和它一样：`TN`（`xterm-256color`，和 TERM 一致）、`Co` / `colors`（256）、`Ms`、`indn`、`hpa`。
+  - xterm-256color 里没有的，按 kelp-vt 的实际行为写：`RGB`、`Tc`（布尔）、`setrgbf` / `setrgbb`（`38:2::r:g:b` 写法）、`Smulx`、`Setulc`、`Sync`。
+- 故意不回答的：
+  - `Ss` / `Se`：xterm-256color 里 `Se` 是 `CSI 2 SP q`，而 kelp-vt 的 `CSI 0 SP q` 是回到默认形状，两边对不上。
+  - `kbs`：见 §2.2。terminfo 写的是 `^H`，kelp-vt 实际发 `^?`，回哪个都会和另一边矛盾。
+  - `Enmg` 一组：DECSLRM 没实现。
+
+【未复核】哪些程序会发 XTGETTCAP、查什么。这一段是子 agent 读各项目源码得出的，我没有逐个核对：
+- Neovim 只在 `COLORTERM` 为空时，一次查 `Tc;RGB;setrgbf;setrgbb`；DA1 里没有 52 时查 `Ms`。没收到回答会等 1 s 超时。
+- notcurses 查 `TN;RGB;hpa`，fish 查 `indn`。
+- Vim 只在 DA2 的版本号 ≥141 时才发。kelp-vt 回的是 10，所以 Vim 不会发，它要查的按键名（`kbs` 等）也就不会被问到。
+- 没找到查 `Smulx`、`Setulc`、`Sync` 的程序。回答这几个是为了跨 ssh 时有用（§5）。
+- tmux、Kakoune、Helix、crossterm 不发 XTGETTCAP。
 
 ## 3. 程序不读 terminfo 也能知道的东西
 
@@ -116,7 +129,7 @@ kelp-99，2026-10-22。kelp-f6 提的问题。只做了调查，没改代码。
   - 一个 `term` 配置项（默认 `xterm-256color`）；
   - 写 ssh 的说明：手动 `infocmp -x | ssh tic -x -`，或者 `SetEnv TERM=xterm-256color`；
   - 自动包装 ssh（像 Ghostty 的 `+ssh`）以后另议，涉及 shell integration 和 kelp-cli。
-- 同时考虑实现 XTGETTCAP（要 kelp-vt 实现 DCS，归 kelp-7e）。有了它，程序跨 ssh 也能问到 Kelp 的能力，不受远端 terminfo 的影响。【推断】长远看，这比带条目更能解决 ssh 的问题。
+- XTGETTCAP 已经实现（§2.3）。程序跨 ssh 也能问到 Kelp 的能力，不受远端 terminfo 的影响。【推断】长远看，这比带条目更能解决 ssh 的问题。要做 `xterm-kelp` 时，`TN` 的值和能力表要跟着改。
 
 ## 6. 没做的
 

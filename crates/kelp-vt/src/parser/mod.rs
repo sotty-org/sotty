@@ -354,11 +354,10 @@ impl Parser {
                 self.state = State::Escape
             },
             0x7F => (),
-            0x9C => {
-                performer.unhook();
-                self.state = State::Ground
-            },
-            _ => (),
+            // Kelp: high bytes are payload, 0x9C included (P-7). Upstream ended the
+            // string on 0x9C and dropped the rest, which cut UTF-8 in the body ("Ü" is
+            // 0xC3 0x9C). The string ends on ESC (the start of ST), CAN or SUB, like APC.
+            0x80..=0xFF => performer.put(byte),
         }
     }
 
@@ -1336,13 +1335,14 @@ mod tests {
 
     #[test]
     fn dcs_reset() {
-        const INPUT: &[u8] = b"\x1b[3;1\x1bP1$tx\x9c";
+        // Kelp: ended with 0x9C, which is payload now (P-7).
+        const INPUT: &[u8] = b"\x1b[3;1\x1bP1$tx\x1b\\";
         let mut dispatcher = Dispatcher::default();
         let mut parser = Parser::new();
 
         parser.advance(&mut dispatcher, INPUT);
 
-        assert_eq!(dispatcher.dispatched.len(), 3);
+        assert_eq!(dispatcher.dispatched.len(), 4);
         match &dispatcher.dispatched[0] {
             Sequence::DcsHook(params, intermediates, ignore, _) => {
                 assert_eq!(intermediates, b"$");
@@ -1357,13 +1357,14 @@ mod tests {
 
     #[test]
     fn parse_dcs() {
-        const INPUT: &[u8] = b"\x1bP0;1|17/ab\x9c";
+        // Kelp: ended with 0x9C, which is payload now (P-7).
+        const INPUT: &[u8] = b"\x1bP0;1|17/ab\x1b\\";
         let mut dispatcher = Dispatcher::default();
         let mut parser = Parser::new();
 
         parser.advance(&mut dispatcher, INPUT);
 
-        assert_eq!(dispatcher.dispatched.len(), 7);
+        assert_eq!(dispatcher.dispatched.len(), 8);
         match &dispatcher.dispatched[0] {
             Sequence::DcsHook(params, _, _, c) => {
                 assert_eq!(params, &[[0], [1]]);
@@ -1375,6 +1376,19 @@ mod tests {
             assert_eq!(dispatcher.dispatched[1 + i], Sequence::DcsPut(*byte));
         }
         assert_eq!(dispatcher.dispatched[6], Sequence::DcsUnhook);
+    }
+
+    // Kelp: P-7.
+    #[test]
+    fn dcs_high_bytes_are_payload() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, b"\x1bP+q\xc3\x9c\x80\xff\x7f\x9b\x1b\\");
+
+        let mut expected: Vec<_> = [0xc3, 0x9c, 0x80, 0xff, 0x9b].map(Sequence::DcsPut).into();
+        expected.push(Sequence::DcsUnhook);
+        assert_eq!(dispatcher.dispatched[1..7], expected[..]);
     }
 
     #[test]
