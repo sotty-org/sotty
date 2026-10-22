@@ -1033,7 +1033,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - 分工和顺序：kelp-99 那份（快照和去重、两个效果、tab 操作和反方向回调的 ABI、chrome 模式、appcore 测试）【推断】约 1 周，包含在 4a 的 2–2.5 周里，ABI 先定好就可以和 kelp-e2 的 Swift 部分并行。4a 开工前由 kelp-99 先把 ABI 草案写进 §3.6，排在分屏第 3 阶段之后（orchestrator 定）。
 - 4b 依赖 4a：每个窗口都用 4a 的 tab 栏。
 
-#### 第 4b 阶段：多窗口的模型（草案，kelp-99，2026-10-22，待 kelp-f6 定；还没写代码）
+#### 第 4b 阶段：多窗口的模型（kelp-99 起草，kelp-f6 定，2026-10-22；还没写代码）
 
 现状【事实，main d256f808】：
 - Session 只有一个窗口：`window: Option<WindowState>`。非测试代码里 `self.window` 出现约 110 次，分在约 85 个函数里。
@@ -1082,7 +1082,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - 主题、字体、配置重载（`apply_theme`、`apply_config`、`apply_font_*`、`sync_background_opacity`）；
   - `take_frames_wanted`（已经输出 `Vec<WindowId>`）。
 - PTY 的 Wakeup：pane 是它所在窗口的活动 tab 里的才重画那个窗口。现在只看唯一的活动 tab。
-- 【待定，kelp-f6】⌘= 和 ⌘-（`font_size`）改整个 app 还是只改当前窗口。我建议 4b 保持现状，改整个 app：这是产品行为的变化，可以以后单独做。
+- ⌘= 和 ⌘-（`font_size`）照旧改整个 app（kelp-f6 定）。
 
 做法：先做一步行为不变的重构，`Option` → `Vec`，`self.window` 的用处改成按 id 取，入口方法用自己的 `win`；单窗口的测试全部照过。之后再放开第二个窗口。
 
@@ -1100,19 +1100,34 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 
 - 每个窗口有自己的 tab 列表、活动 tab、侧栏状态。4a 的 `TABS_CHANGED`、`TAB_LAYOUT_CHANGED` 本来就是窗口效果，ABI 不变，`sync_native_chrome` 改成对每个窗口各比各的。
 - 焦点 pane 按 tab 存（`Panes` 的树），不用改。
-- **key window**：Session 记 `key_window: Option<WindowId>`，由现有的 `kelp_window_focus_changed(win, true)` 设；失焦时如果是它就清掉。不加新的 ABI。
-- 侧栏的宽度和折叠状态：运行时每个窗口各自独立。状态文件仍是一份，记最后一次改动；新窗口按状态文件里的值开。【推断】按窗口分开存要给窗口编号、还要处理窗口关掉以后的残留，4b 不值得。
+- **key window**：Session 记 `key_window: Option<WindowId>`，由现有的 `kelp_window_focus_changed(win, true)` 设；失焦时如果是它就清掉。只用在 Rust 自己要找"当前窗口"的地方（IPC、New Window 的工作目录），菜单和命令不用它（第 4 节）。
+- 侧栏的宽度和折叠状态：运行时每个窗口各自独立。状态文件仍是一份，记最后一次改动；新窗口按状态文件里的值开（kelp-f6 同意）。【推断】按窗口分开存要给窗口编号、还要处理窗口关掉以后的残留，4b 不值得。
 - 关最后一个 tab：现在发 `Quit`。改成"关这个窗口"（发 `CLOSE_WINDOW`）；如果它是最后一个窗口，见第 5 节。
 
-**4. 菜单状态按 key window 算**
+**4. 菜单命令带上窗口**（kelp-f6 定）
 
-- 【事实】`kelp_app_command` 和 `kelp_app_validate_command` 只带 app，`MainMsg::Command` 也不带窗口。
-- 我的提议：不改 ABI，命令和校验都对着 `key_window`。`CommandState` 的五个方法改成读 key window：
-  - tab 数、活动 pane 的选区、侧栏、全屏读 key window 的；
-  - `tabs_on_side` 读配置，不变。
-- 没有 key window，或者 key window 不是终端窗口（Settings、About；Swift 已经传 `key_window_elsewhere`）时，只对窗口的命令照现在的规则禁用。
-- 【推断】风险：菜单校验和 `focus_changed` 的先后。AppKit 先发 `windowDidBecomeKey`，再在打开菜单或按快捷键时校验，所以 key_window 已经是新的。切窗口的一瞬间两个窗口都没焦点时，`key_window` 是 None，这时快捷键按"不是终端窗口"处理。这一点要在 Swift 的进程内测试里验证。
-- 另一种做法是加 `kelp_window_command(win, …)` 和 `kelp_window_validate_command(win, …)`，让 Swift 直接给出窗口。更直接，但要改 ABI，Swift 也得自己找 key window。只有上面的做法验证不过时才用它。
+- 【事实】现在的 `kelp_app_command` 和 `kelp_app_validate_command` 只带 app，`MainMsg::Command` 也不带窗口。
+- 加两个函数，ABI 版本加 1：
+
+```c
+uint8_t kelp_window_command(kelp_window_t win, uint32_t id, bool repeat);
+bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s *title);
+```
+
+  - 规则和 app 版一样（只发消息、下一次 tick 执行、`*title` 是借用的），只是不带 `key_window_elsewhere`：调用方就是那个窗口。
+  - Swift 的终端窗口在 responder chain 上接住菜单命令，调 `kelp_window_*`。
+  - responder chain 上没有终端窗口时（Settings 或 About 是 key、没有窗口、Dock 菜单），由 app delegate 调 `kelp_app_*`。
+- 命令表给每个命令标上范围：
+  - app 的：New Window、Settings…、Reload Configuration、Quit；
+  - 其余都是窗口的。
+- `kelp_app_*` 遇到窗口的命令照现在 `key_window_elsewhere` 的规则：不执行，校验返回 false，Close 返回 `CLOSE_KEY_WINDOW`。
+- `kelp_window_*` 遇到 app 的命令照常执行。这样 Swift 的窗口可以把所有命令都转过来，不用自己分。
+- `MainMsg::Command` 带上 `Option<WindowId>`。`CommandState` 改成对一个窗口求值：tab 数、活动 pane 的选区、侧栏、全屏都读那个窗口的。
+- 理由（kelp-f6）：
+  - responder chain 本来就知道命令是哪个窗口的；
+  - 从 Dock 菜单、Window 菜单发来的命令，以及 Settings 或 sheet 是 key 的时候，key window 都可能对不上；
+  - 切窗口瞬间 key window 为空是时序问题，测试很难稳定复现。
+- 右键菜单的命令不变：`context_target` 里记着窗口。
 
 **5. 退出和关窗口时按窗口确认**
 
@@ -1122,13 +1137,12 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - ⌘Q 和系统发起的退出：`busy_tab_count` 改成数所有窗口，一个确认挂在 key window 上。没有 key window 时挂在第一个窗口上（系统发起的退出本来就先发 Activate）。`kelp_app_should_terminate` 的规则不变。
 - `Pending` 不用加窗口：它存在挂着它的那个窗口的 `Sheets` 里，回报带的 sheet id 是进程级唯一的，按 id 找得到窗口。`CloseTab(TabId)` 在 TabId 全局唯一以后也不会认错。
 - 释放：一个窗口 `kelp_window_free`（`detach_window`）时，关掉这个窗口的 tab 和 pane（挂断子进程），挂着的确认按取消回答。现在的注释写的是"tab 和 pane 不动：第 1 阶段只有一个窗口"，要改。
-- 【待定，kelp-f6 或用户】关掉最后一个窗口时退不退出。
-  - 现在的行为是退出。【推断，没核实】macOS 上很多 app（包括 Terminal.app）关掉最后一个窗口后 app 还留着，从 Dock 点一下再开新窗口。
-  - 我建议 4b 先保持"最后一个窗口关了就退出"，行为不变，也不用处理"没有窗口时的 Dock 点击"（`applicationShouldHandleReopen`）。以后要改，单独做。
+- 关掉最后一个窗口：4b 保持现在的行为，退出（kelp-f6 定）。也就不用处理"没有窗口时的 Dock 点击"（`applicationShouldHandleReopen`）。
+  - 【待定，以后】要不要改成关完不退出，或者做成配置项。【推断，没核实】Terminal.app、iTerm2、Ghostty 在 macOS 上默认都是关完不退出。
 
 **6. winit 前端要不要跟着支持多窗口**
 
-- 我的提议：4b 不做。winit 前端仍是一个窗口（WindowId 1），Session 支持多个窗口，它只用一个。
+- 4b 不做（kelp-f6 同意）。winit 前端仍是一个窗口（WindowId 1），Session 支持多个窗口，它只用一个。
 - New Window 在 winit 前端禁用：Session 建的时候前端说明能不能开新窗口，菜单校验时用。效果到了也不处理，记 debug。
 - 理由：
   - 第 6 阶段以后 macOS 不再用 winit 前端；
@@ -1143,15 +1157,15 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 
 **8. 分步和测试**
 
-1. 重构，行为不变：`Option<WindowState>` → `Vec`；第 1 节的字段搬进 WindowState；TabId 全局分配。全部现有测试照过。【推断】约 3 天，改动大部分是机械的，`self.window` 的约 110 处一处处改。
+1. 重构，行为不变（交审合进 main 以后再做第 2 步；等 4a 的 Swift 侧合进去再动 session.rs，免得冲突，kelp-f6 定）：`Option<WindowState>` → `Vec`；第 1 节的字段搬进 WindowState；TabId 全局分配。全部现有测试照过。【推断】约 3 天，改动大部分是机械的，`self.window` 的约 110 处一处处改。
 2. 放开第二个窗口：
-   - `kelp_window_new` 不再拒绝；`NEW_WINDOW` 效果和 `Action::NewWindow`；`key_window`；
+   - `kelp_window_new` 不再拒绝；`NEW_WINDOW` 效果和 `Action::NewWindow`；`kelp_window_command`、`kelp_window_validate_command` 和命令的范围；`key_window`；
    - 关窗口和关最后一个 tab 发 `CLOSE_WINDOW`；退出数所有窗口。
    - ABI 版本加 1。【推断】约 2 天。
 3. 测试：
    - appcore 开两个离屏窗口：
      - 各自的 tab 和活动 tab 互不影响；TabId 不撞号；
-     - 菜单校验和命令跟着 key window 走；
+     - 菜单校验和命令跟着调用的窗口走；`kelp_app_*` 不执行窗口的命令；
      - 关有任务的窗口只问这个窗口的 tab，退出时数所有窗口；
      - 一个窗口改侧栏不影响另一个；
      - 配置重载和主题改到两个窗口；
