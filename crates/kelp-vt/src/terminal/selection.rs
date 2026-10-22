@@ -146,10 +146,23 @@ impl State {
             }
             SelectOp::Update { point } => {
                 let p = self.point(point);
-                if let Some(sel) = &mut self.selection {
-                    sel.head = p;
-                    sel.armed = false;
+                let Some(sel) = &mut self.selection else {
+                    return;
+                };
+                // 没生效的起点所在的行被修剪掉、或被 ED 3 清掉了：跟不住，丢掉。稳定编号只增不减，
+                // 所以生效以前起点在最早一行之前，就是这一行没了。已生效的选区照 libghostty 夹到
+                // 最早一行（`selection_bounds`）。
+                let pages = if sel.alt {
+                    &self.alt.pages
+                } else {
+                    &self.primary.pages
+                };
+                if sel.armed && sel.anchor.0 < pages.first_stable() {
+                    self.selection = None;
+                    return;
                 }
+                sel.head = p;
+                sel.armed = false;
             }
             SelectOp::Clear => self.selection = None,
         }

@@ -2980,3 +2980,41 @@ fn select_point_past_last_row_is_clamped() {
     assert_eq!(span.end, p(2, 0));
     assert_eq!(t.selection_text().as_deref(), Some("c\nd\ne"));
 }
+
+/// 没生效的起点所在的行被修剪掉、或被 ED 3 清掉时跟不住：之后的 `Update` 什么也不做（已生效的选区
+/// 这时夹到最早一行，见 `selection.rs` 的 `selection_bounds`）。
+#[test]
+fn armed_anchor_dropped_when_its_row_is_gone() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let p = |row, col| ViewPoint { row, col };
+    let lines: String = (0..3100).map(|i| format!("\r\nx{i}")).collect();
+    for kind in [
+        SelectionKind::Char,
+        SelectionKind::Line,
+        SelectionKind::Word,
+    ] {
+        let mut t = Terminal::new(TermConfig {
+            scrollback_bytes: 1,
+            ..config()
+        });
+        t.advance(b"START\r\nb\r\nc", Instant::now());
+        t.select(SelectOp::Arm {
+            point: p(0, 0),
+            kind,
+        });
+        t.advance(lines.as_bytes(), Instant::now());
+        t.select(SelectOp::Update { point: p(4, 1) });
+        assert!(!t.has_selection(), "修剪，{kind:?}");
+        assert_eq!(t.selection_text(), None, "修剪，{kind:?}");
+    }
+    let mut t = term();
+    t.advance(b"START\r\nb\r\nc\r\nd\r\ne", Instant::now());
+    t.select(SelectOp::Arm {
+        point: p(0, 0),
+        kind: SelectionKind::Char,
+    });
+    t.advance(b"\r\nf\r\ng\r\nh\r\n\x1b[3J", Instant::now());
+    t.select(SelectOp::Update { point: p(4, 1) });
+    assert!(!t.has_selection(), "ED 3");
+    assert_eq!(snap(&mut t).selection, None, "ED 3");
+}
