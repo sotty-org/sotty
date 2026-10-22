@@ -154,9 +154,10 @@ impl Page {
         self.rows.len() >= self.cap as usize
     }
 
-    /// 清空，准备复用。代价和页里实际写过的格子数成正比。
+    /// 清空，准备复用。代价和页里实际写过的格子数成正比。行数组留着容量：拿走的话复用的页每加一行
+    /// 都可能扩容，scrollback 满了以后每换一页要分配九次。
     pub(crate) fn reset(&mut self, serial: u64) {
-        for row in std::mem::take(&mut self.rows) {
+        for row in self.rows.drain(..) {
             let off = row.off as usize;
             self.cells[off..off + row.len()].fill(Cell::BLANK);
             self.free.push(row.off);
@@ -372,10 +373,12 @@ impl Page {
 
     /// 把 `src` 的这些行按顺序拷进本页（本页必须是空的），换页时用。格子整段拷，再把样式 id 查数组
     /// 换算成本页的：某个 id 第一次出现时才把样式登记进本页，不像 `copy_row_from` 那样逐格判断、逐段查
-    /// 哈希表（400×120 的 b_sgr 下逐段登记比原来的换页慢 3%）。
-    pub(crate) fn copy_rows_from(&mut self, src: &Page, rows: &[Row]) {
+    /// 哈希表（400×120 的 b_sgr 下逐段登记比原来的换页慢 3%）。`remap` 是调用方留着的查数组，每次换页
+    /// 重用，不再分配。
+    pub(crate) fn copy_rows_from(&mut self, src: &Page, rows: &[Row], remap: &mut Vec<u16>) {
         debug_assert!(self.rows.is_empty());
-        let mut remap = vec![u16::MAX; src.styles.len() + 1];
+        remap.clear();
+        remap.resize(src.styles.len() + 1, u16::MAX);
         remap[0] = 0;
         for src_row in rows {
             let i = self.push_blank_row();
@@ -1036,7 +1039,7 @@ mod tests {
         a.row_mut(1).set(0, Cell::new('z', Wide::Narrow, red));
         a.row_mut(2).set(0, Cell::new('w', Wide::Narrow, green));
         let mut b = Page::new(4, 2, 2);
-        b.copy_rows_from(&a, &a.rows[..2]);
+        b.copy_rows_from(&a, &a.rows[..2], &mut Vec::new());
         b.check();
         assert_eq!(b.styles.len(), 2, "第 3 行的 green 不跟过来");
         let style = |p: &Page, i: usize, col: usize| p.styles.get(p.cells(&p.rows[i])[col].style());
@@ -1058,7 +1061,7 @@ mod tests {
         }
         assert_eq!(a.styles.len(), 300);
         let mut b = Page::new(300, 1, 2);
-        b.copy_rows_from(&a, &a.rows[..1]);
+        b.copy_rows_from(&a, &a.rows[..1], &mut Vec::new());
         b.check();
         assert_eq!(b.styles.len(), 300);
         for col in 0..300 {

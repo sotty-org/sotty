@@ -3,7 +3,11 @@
 //! 规则依据 kitty 的协议文档和 xterm 的 ctlseqs；行为以 libghostty 的编码器为准，
 //! 由 kelp-vt-difftest 的按键矩阵逐项比对（`tests/keys.rs`）。
 
+use std::io::Write as _;
+
 use kelp_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers, NamedKey};
+
+// 数字都用 `write!` 直接写进调用方的缓冲：写进 Vec<u8> 不会失败，也不经过临时字符串（每次按键不分配）。
 
 /// 编码要看的模式。
 #[derive(Clone, Copy, Debug, Default)]
@@ -281,7 +285,6 @@ fn encode_kitty(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
         }
     };
 
-    let mut s = String::from("\x1b[");
     let event_type = match ev.state {
         KeyState::Press => 1,
         KeyState::Repeat => 2,
@@ -293,19 +296,15 @@ fn encode_kitty(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
     let letter_final = final_byte != b'u' && final_byte != b'~';
     let report_event = events && (event_type != 1 || letter_final);
 
-    // 第一段：键码（功能键沿用传统写法时，号码为 1 且没有修饰键就省略）。
-    let mut key_field = String::new();
-    if final_byte == b'u' || code != 1 {
-        key_field.push_str(&code.to_string());
-    }
+    let (mut shifted, mut base) = (None, None);
     if final_byte == b'u' && flags & REPORT_ALTERNATES != 0 && func.is_none() {
         // 和 libghostty 一致：Shift 按着且产生了文本时报 shifted key（等于键码时省略）；
         // 有修饰键、又没有 shifted key 时才报 base layout key（等于键码时省略）。
-        let shifted = match text.and_then(|t| t.chars().next()) {
+        shifted = match text.and_then(|t| t.chars().next()) {
             Some(c) if mods.contains(Modifiers::SHIFT) && c as u32 != code => Some(c as u32),
             _ => None,
         };
-        let base = match ev.base_layout {
+        base = match ev.base_layout {
             Some(b)
                 if shifted.is_none() && text.is_none() && !mods.is_empty() && b as u32 != code =>
             {
@@ -313,53 +312,53 @@ fn encode_kitty(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
             }
             _ => None,
         };
-        if shifted.is_some() || base.is_some() {
-            key_field.push(':');
-            if let Some(sh) = shifted {
-                key_field.push_str(&sh.to_string());
-            }
-            if let Some(b) = base {
-                key_field.push(':');
-                key_field.push_str(&b.to_string());
-            }
-        }
     }
     let text_field = if all
         && flags & REPORT_TEXT != 0
         && ev.state != KeyState::Release
         && !mods.intersects(Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER)
     {
-        text.map(|t| {
-            t.chars()
-                .map(|c| (c as u32).to_string())
-                .collect::<Vec<_>>()
-                .join(":")
-        })
+        text
     } else {
         None
     };
-
     let need_mods = mod_value != 1 || report_event || text_field.is_some();
-    if need_mods && key_field.is_empty() {
-        key_field.push('1');
+
+    out.extend_from_slice(b"\x1b[");
+    // 第一段：键码（功能键沿用传统写法时，号码为 1 且没有修饰键就省略；后面还有段时写 1）。
+    if final_byte == b'u' || code != 1 {
+        let _ = write!(out, "{code}");
+    } else if need_mods {
+        out.push(b'1');
     }
-    s.push_str(&key_field);
+    if shifted.is_some() || base.is_some() {
+        out.push(b':');
+        if let Some(sh) = shifted {
+            let _ = write!(out, "{sh}");
+        }
+        if let Some(b) = base {
+            let _ = write!(out, ":{b}");
+        }
+    }
     if need_mods {
-        s.push(';');
+        out.push(b';');
         if mod_value != 1 || report_event {
-            s.push_str(&mod_value.to_string());
+            let _ = write!(out, "{mod_value}");
         }
         if report_event {
-            s.push(':');
-            s.push_str(&event_type.to_string());
+            let _ = write!(out, ":{event_type}");
         }
         if let Some(t) = text_field {
-            s.push(';');
-            s.push_str(&t);
+            out.push(b';');
+            for (i, c) in t.chars().enumerate() {
+                if i > 0 {
+                    out.push(b':');
+                }
+                let _ = write!(out, "{}", c as u32);
+            }
         }
     }
-    s.push(final_byte as char);
-    out.extend_from_slice(s.as_bytes());
+    out.push(final_byte);
     true
 }
 
@@ -374,7 +373,7 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
 
     let csi_final = |out: &mut Vec<u8>, ss3_ok: bool, c: u8| {
         if has_mods {
-            out.extend_from_slice(format!("\x1b[1;{m}").as_bytes());
+            let _ = write!(out, "\x1b[1;{m}");
             out.push(c);
         } else if ss3_ok {
             out.extend_from_slice(b"\x1bO");
@@ -386,9 +385,9 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
     };
     let tilde = |out: &mut Vec<u8>, n: u32| {
         if has_mods {
-            out.extend_from_slice(format!("\x1b[{n};{m}~").as_bytes());
+            let _ = write!(out, "\x1b[{n};{m}~");
         } else {
-            out.extend_from_slice(format!("\x1b[{n}~").as_bytes());
+            let _ = write!(out, "\x1b[{n}~");
         }
     };
 
@@ -410,7 +409,7 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
             && has_mods
             && (mok2 || (mods != Modifiers::ALT && !(k == Tab && mods == Modifiers::SHIFT)))
         {
-            out.extend_from_slice(format!("\x1b[27;{m};{code}~").as_bytes());
+            let _ = write!(out, "\x1b[27;{m};{code}~");
             return true;
         }
         // 小键盘的回车：应用模式下发 SS3 M（带修饰键时是 SS3 m M，xterm 的老写法）；
@@ -510,7 +509,7 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
     if ev.location == KeyLocation::Numpad
         && let Some(c) = base
     {
-        out.extend_from_slice(c.to_string().as_bytes());
+        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
         return true;
     }
 
@@ -521,7 +520,7 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
         && (mods.intersects(Modifiers::CTRL | Modifiers::ALT) || shifted_letter)
         && let Some(c) = ev.logical_char().or(base)
     {
-        out.extend_from_slice(format!("\x1b[27;{m};{}~", c as u32).as_bytes());
+        let _ = write!(out, "\x1b[27;{m};{}~", c as u32);
         return true;
     }
 
@@ -550,7 +549,7 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
             } else {
                 mods
             });
-            out.extend_from_slice(format!("\x1b[{};{m}u", produced as u32).as_bytes());
+            let _ = write!(out, "\x1b[{};{m}u", produced as u32);
             return true;
         }
     }
@@ -570,7 +569,7 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
 fn ss3(out: &mut Vec<u8>, mods: Modifiers, final_byte: u8) {
     out.extend_from_slice(b"\x1bO");
     if !mods.is_empty() {
-        out.extend_from_slice(xterm_mods(mods).to_string().as_bytes());
+        let _ = write!(out, "{}", xterm_mods(mods));
     }
     out.push(final_byte);
 }

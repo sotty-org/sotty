@@ -281,6 +281,7 @@ impl PageList {
             // 上限为 0 时还没删掉的行（`hidden`）不搬，直接算修剪掉。
             pruned: self.pruned + hidden as u64,
             next_serial: self.next_serial,
+            remap: Vec::new(),
         };
         out.append_blank_row();
         let mut w = Writer {
