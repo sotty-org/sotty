@@ -26,16 +26,24 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(kelp_abi_version(), UInt32(KELP_ABI_VERSION))
     }
 
-    func testAWindowTakesKeysAndResizes() throws {
+    /// 建 app 和一个窗口（只建不显示）。用完要调 runtime.shutdown()。
+    func open() throws -> (Runtime, TerminalWindowController) {
         let argv = HostPaths.argvJSON(
             bundle: Bundle(for: Self.self),
             configDir: dir.appendingPathComponent("config"),
             stateDir: dir.appendingPathComponent("state"))
         let runtime = try XCTUnwrap(Runtime(argvJSON: argv))
-        defer { runtime.shutdown() }
         runtime.pushSystemState()
-        let controller = try XCTUnwrap(
-            runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        let controller = runtime.openWindow(contentSize: NSSize(width: 480, height: 320))
+        if controller == nil {
+            runtime.shutdown()
+        }
+        return (runtime, try XCTUnwrap(controller))
+    }
+
+    func testAWindowTakesKeysAndResizes() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
         XCTAssertNotNil(controller.handle)
         XCTAssertFalse(controller.window.isVisible)
         // kelp_window_new 返回前已经派发了背景色：窗口背景不再是系统默认的。
@@ -52,5 +60,26 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(runtime.windows.count, 1)
         // 没开 tab，没有任务在跑：当场放行，不问。
         XCTAssertEqual(runtime.shouldTerminate(), .terminateNow)
+    }
+
+    /// 没有任务在跑时关窗：Rust 不问，直接发 QUIT。terminate 不在效果派发途中调（那之后
+    /// applicationWillTerminate 要释放 app），而是在下一轮 run loop 调一次。
+    func testClosingAnIdleWindowQuitsOnTheNextTurnOnce() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        var quits = 0
+        runtime.terminate = { quits += 1 }
+        controller.pushGeometry()
+
+        XCTAssertFalse(controller.windowShouldClose(controller.window), "Rust decides")
+        XCTAssertEqual(quits, 0, "not inside the effect dispatch")
+        let deadline = Date(timeIntervalSinceNow: 2)
+        while quits == 0 && Date() < deadline {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        }
+        XCTAssertEqual(quits, 1)
+        _ = CFRunLoopRunInMode(.defaultMode, 0.2, false)
+        XCTAssertEqual(quits, 1, "only once")
+        XCTAssertTrue(controller.window.delegate === controller, "the window stays open")
     }
 }

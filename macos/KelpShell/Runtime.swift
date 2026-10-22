@@ -16,6 +16,8 @@ final class Runtime {
     private(set) var app: kelp_app_t?
     let context = HostContext()
     private(set) var windows: [TerminalWindowController] = []
+    /// QUIT 时调。测试换成记录调用的闭包：真的 terminate 会把 xctest 进程退掉。
+    var terminate: @MainActor () -> Void = { NSApp.terminate(nil) }
 
     /// 建 app。kelp_app_new 失败时返回 nil（原因 Rust 写进日志）。ABI 版本由调用方先比过。
     init?(argvJSON: String) {
@@ -105,7 +107,7 @@ final class Runtime {
         case KELP_EFFECT_QUIT:
             // 不在派发途中退出：applicationWillTerminate 里的 kelp_app_free 不能在派发循环里调。
             // 这时 kelp_app_should_terminate 返回 NOW，不会再问。
-            Self.nextTurn { NSApp.terminate(nil) }
+            Self.nextTurn(terminate)
         case KELP_EFFECT_REPLY_TERMINATE:
             // 答复 applicationShouldTerminate 返回的 later。ok 时 AppKit 接着调
             // applicationWillTerminate，同样不能在派发途中。

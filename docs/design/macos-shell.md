@@ -323,7 +323,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - Swift 侧（`macos/KelpShell/Dialog.swift`、`Runtime.swift`）：
     - 挂不上就当场回报（确认框按取消）：窗口不在屏幕上也没有最小化、已经挂着别的 sheet、JSON 不对。窗口释放以后收起的 sheet 不再回报。
     - `QUIT`、`REPLY_TERMINATE` 和帧请求都用 `CFRunLoopPerformBlock` 投到 common modes 的下一轮：不在派发途中释放 app，返回 LATER 以后 modalPanel mode 里也能跑。
-    - 【实测】`DialogTests`、`TickDriverTests` 覆盖按钮和快捷键、结果映射、当场回报、modalPanel 下的下一轮；变异 4 处都被抓到。sheet 挂上以后的交互没法在不开窗口的测试里做，留给手动验收。
+    - 【实测】`DialogTests`、`TickDriverTests` 覆盖按钮和快捷键、结果映射、当场回报、modalPanel 下的下一轮；变异 4 处都被抓到。`RuntimeTests` 用真库测没有任务时关窗：`Runtime.terminate` 换成记录调用的闭包（真的 terminate 会退掉 xctest 进程），断言派发途中不调、下一轮调一次、之后不再调；改成派发途中直接调、或者忽略 QUIT，测试都失败。sheet 挂上以后的交互没法在不开窗口的测试里做，留给手动验收。
 - 之后：输入法、菜单命令、文本查询。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
