@@ -869,7 +869,16 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - 【实测】`item.isBordered = false`：没有 `NSToolbarPlatterView` 和 `NSGlassEffectView`，自定义 view 直接放在 toolbar 的 `NSGlassContainerView` 里。头文件说 `bordered` 只管没有自定义 view 的 item，这里对自定义 view 也起作用。【待验证】macOS 26.x 上是不是也这样；画出来是什么样子要用户看（只看了 view 层级，没看像素）。
   - 【实测】titlebar accessory（`layoutAttribute = .bottom`）：放在 `NSTitlebarAccessoryContainerView` 里，没有玻璃。
   - SDK 里 macOS 26 新加的 toolbar 接口只有 `style`（plain、prominent）、`backgroundTintColor`、`badge`，没有关掉共用玻璃背景的开关。
-  - 结论（【推断】，待 kelp-f6 定）：tab 条留在 toolbar 里，item 设 `isBordered = false`，不用退到 titlebar accessory。
+  - 结论（kelp-f6 定，2026-10-22，可以推翻）：tab 条留在 toolbar 里，item 设 `isBordered = false`，不退到 titlebar accessory。因为靠的是没写进文档的行为，`testTheTabStripIsNotInAGlassCapsule` 守着：tab 条往上找的祖先里有 `NSToolbarView`，没有 `NSGlassEffectView`、`NSToolbarPlatterView`。
+- 4a-3 第一部分：toolbar 的骨架（`macos/KelpShell/Toolbar.swift`）。tab 条里的 tab 等 kelp-ac 的 `TabsModel.swift`、`TabStatusIcon.swift` 进 main 后再放。
+  - Native 时窗口有 toolbar，样式默认 `unifiedCompact`（kelp-f6 定：标题栏高 40，`unified` 是 52，给终端多留 12 pt）。启动参数 `-KelpToolbarUnified YES` 换成 `unified`，给用户对比用。Drawn 没有 toolbar。
+  - item 跟着 `TAB_LAYOUT_CHANGED` 的位置换（`ChromeController.apply` 里，侧栏那一项放进 split view 以后）：
+    - 顶部：tab 条、New Tab；
+    - 左：系统的 toggleSidebar、`sidebarTrackingSeparator`、弹性空白、New Tab；
+    - 右：弹性空白、New Tab、`inspectorTrackingSeparator`、系统的 toggleInspector。
+  - New Tab 在每个位置都有（侧栏里不放，和 kelp-ac 定的），点了调 `kelp_tab_new`。
+  - tab 条只给宽度的下限（≥ 120）。【实测】这样 toolbar 把它当成能伸缩的 item，填满红绿灯和 New Tab 之间（800 pt 的窗口里是 x 96–728）；给了想要的宽度（低优先级的 `== 10000`）时，整个被挤进溢出菜单。
+  - 每个窗口的 toolbar 用不同的 identifier。【实测】identifier 一样时 AppKit 会互相同步，另一个窗口插 item 时这里也跟着插，再插就抛 `NSInternalInconsistencyException`（从 Rust 的效果回调里抛出时进程 abort）。不让用户自定义、不存配置，所以 identifier 不用固定。
 
 ### 3.7 字符串、内存、错误
 
@@ -1428,6 +1437,8 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 菜单的 Hide Sidebar 和 Show Sidebar：侧栏有动画地收起和展开。打开系统设置里的"减弱动态效果"再试一次：记下有没有动画。
   - 把侧栏拖到某个宽度，Hide Sidebar 再 Show Sidebar，然后退出再打开 Kelp：宽度还是拖的那个。把窗口缩窄到侧栏被挤小，再放大、Hide 再 Show、退出再打开：宽度是挤小之前的。
   - 全屏以后把字号放到最大（⌘+ 按到底）：Console 里 Kelp 没有 unsatisfiable constraints 的日志。
+  - toolbar（4a-3）：tab 在顶部时，标题栏这一条是 tab 条的位置（还没有 tab），右端是 New Tab 的 +。tab 条不在玻璃胶囊里。侧栏在左时，左上角是系统的侧栏按钮，跟着侧栏的右边缘走；在右时，侧栏按钮在右上角。点 + 开新 tab。
+  - 再用 `open Kelp.app --args -KelpNativeChrome YES -KelpToolbarUnified YES` 打开，看 `unified` 的样子（标题栏高 52，默认是 40）。觉得默认的挤，就告诉 kelp-f6 换成 `unified`。
   - 新开窗口后在第一个 tab 里跑 `stty size`，再把窗口拖大一点又拖回原样，再跑一次：两次的行数一样。
   - 放到右边：侧栏在右边、铺满窗口高度，终端上面那条是终端背景色。
   - 把窗口缩到最小：终端区不小于 Drawn 模式下的最小尺寸，侧栏不小于最窄的宽度。

@@ -50,6 +50,12 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         kelp_window_sidebar_changed(handle, Float(width), collapsed)
     }
 
+    /// toolbar 上的 New Tab（Native）：kelp_tab_new。测试换成计数的闭包。
+    lazy var newTab: @MainActor () -> Void = { [unowned self] in
+        guard let handle = self.handle else { return }
+        kelp_tab_new(handle)
+    }
+
     /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
     /// runtime 给对话框、右键菜单和就地编辑回报用。
     init(contentSize: NSSize, runtime: Runtime?, chrome: WindowChrome = .drawn) {
@@ -78,7 +84,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case .native:
             let controller = ChromeController(container: container, size: contentSize)
             controller.sidebarChanged = { [unowned self] in self.sidebarChanged($0, $1) }
+            controller.toolbar.newTab = { [unowned self] in self.newTab() }
             chromeController = controller
+            // 先装 toolbar 再定内容尺寸：toolbar 让标题栏变高，内容尺寸照样是 contentSize。
+            window.toolbar = controller.toolbar.toolbar
+            window.toolbarStyle = ChromeToolbar.style
             window.contentViewController = controller
             window.setContentSize(contentSize)
         }

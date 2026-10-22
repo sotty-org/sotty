@@ -368,6 +368,8 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(controller.chrome, .native)
         let chrome = try XCTUnwrap(controller.chromeController)
         let layout = try XCTUnwrap(chrome.layout, "TAB_LAYOUT_CHANGED before kelp_window_new returned")
+        XCTAssertEqual(chrome.toolbar.position, layout.position)
+        XCTAssertFalse(controller.window.toolbar?.items.isEmpty ?? true, "the toolbar has its items")
         XCTAssertGreaterThan(layout.maxWidth, layout.minWidth)
         controller.pushGeometry()
         controller.sidebarChanged(layout.width, true)

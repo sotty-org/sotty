@@ -69,6 +69,8 @@ struct TabLayout: Equatable {
 final class ChromeController: NSSplitViewController {
     let terminal: TerminalView
     private let terminalItem: NSSplitViewItem
+    /// 窗口的 toolbar（Toolbar.swift），item 跟着位置换。由 TerminalWindowController 装到窗口上。
+    let toolbar = ChromeToolbar()
     /// 终端上面、标题栏下面那一条（右侧栏和左侧栏时都有）。
     let titlebarStrip = TitlebarStrip()
     /// 主题背景色，带终端的不透明度（SET_BACKGROUND）。条和纯色侧栏用它。
@@ -157,6 +159,8 @@ final class ChromeController: NSSplitViewController {
                     addSplitViewItem(sidebarItem)
                 }
             }
+            // 侧栏那一项在 split view 里以后再换：separator 要跟着它的分隔条。
+            toolbar.setPosition(new.position)
         }
         guard let sidebarItem else { return }
         // 宽度由 split view 按 minimumThickness、maximumThickness 夹，不另外夹。
