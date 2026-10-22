@@ -297,11 +297,12 @@
                 "value": false
               },
               {
+                "disabled": true,
                 "key": "window.sidebar_glass",
                 "kind": "toggle",
-                "min_macos": 26,
-                "note": "Applies when tabs are on the side. Needs macOS 26 or later.",
+                "note": "Takes effect when tabs are on the side. Needs macOS 26 or later.",
                 "problem": null,
+                "requires_class": "NSGlassEffectView",
                 "title": "Liquid Glass Sidebar",
                 "value": true
               }
@@ -894,9 +895,9 @@
               {
                 "key": "window.sidebar_glass",
                 "kind": "toggle",
-                "min_macos": 26,
-                "note": "Applies when tabs are on the side. Needs macOS 26 or later.",
+                "note": "Takes effect when tabs are on the side. Needs macOS 26 or later.",
                 "problem": null,
+                "requires_class": "NSGlassEffectView",
                 "title": "Liquid Glass Sidebar",
                 "value": true
               }
@@ -1471,11 +1472,12 @@
                 "value": false
               },
               {
+                "disabled": true,
                 "key": "window.sidebar_glass",
                 "kind": "toggle",
-                "min_macos": 26,
-                "note": "Applies when tabs are on the side. Needs macOS 26 or later.",
+                "note": "Takes effect when tabs are on the side. Needs macOS 26 or later.",
                 "problem": null,
+                "requires_class": "NSGlassEffectView",
                 "title": "Liquid Glass Sidebar",
                 "value": true
               }
@@ -2050,11 +2052,12 @@
                 "value": false
               },
               {
+                "disabled": true,
                 "key": "window.sidebar_glass",
                 "kind": "toggle",
-                "min_macos": 26,
-                "note": "Applies when tabs are on the side. Needs macOS 26 or later.",
+                "note": "Takes effect when tabs are on the side. Needs macOS 26 or later.",
                 "problem": null,
+                "requires_class": "NSGlassEffectView",
                 "title": "Liquid Glass Sidebar",
                 "value": true
               }

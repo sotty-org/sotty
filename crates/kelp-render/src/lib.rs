@@ -22,4 +22,5 @@ pub use image::{ImageConfig, ImageStats};
 #[cfg(target_os = "macos")]
 pub use renderer::{
     DEFAULT_PADDING, Frame, FrameOutcome, PlatformFonts, RenderConfig, Renderer, SkipReason,
+    quantize_opacity,
 };

@@ -88,6 +88,8 @@ define_class!(
 );
 
 /// 这台机器有没有 `NSGlassEffectView`（macOS 26 起）。没有时玻璃侧栏退回纯色。前端每轮问，只查一次。
+/// 设置窗口按同一个类名灰掉 "Liquid Glass Sidebar"（kelp-appcore `settings.rs` 的
+/// `requires_class`），改名时一起改。
 pub fn glass_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| AnyClass::get(c"NSGlassEffectView").is_some())
