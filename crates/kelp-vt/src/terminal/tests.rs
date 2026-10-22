@@ -791,6 +791,42 @@ fn shift_enter_for_claude_and_codex() {
     }
 }
 
+#[test]
+fn ctrl_letters_on_a_russian_layout() {
+    use kelp_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers};
+    // 俄语布局的 С（U+0441）在 US 的 C 键上。
+    let key = |mods: Modifiers| {
+        let c = if mods.contains(Modifiers::SHIFT) {
+            'С'
+        } else {
+            'с'
+        };
+        KeyEvent {
+            logical: Key::Char(c),
+            unmodified: Key::Char('с'),
+            base_layout: Some('c'),
+            location: KeyLocation::Standard,
+            state: KeyState::Press,
+            mods,
+            text: Some(c.to_string()),
+        }
+    };
+    let enc = |t: &Terminal, mods| {
+        let mut out = Vec::new();
+        t.encode_key(&key(mods), &mut out);
+        String::from_utf8(out).unwrap()
+    };
+    let mut t = term();
+    // 传统模式：Ctrl+С 是 ^C，Alt 照常加 ESC 前缀；带 Shift 时没有对应的控制字节，用 CSI u。
+    assert_eq!(enc(&t, Modifiers::CTRL), "\x03");
+    assert_eq!(enc(&t, Modifiers::CTRL | Modifiers::ALT), "\x1b\x03");
+    assert_eq!(enc(&t, Modifiers::CTRL | Modifiers::SHIFT), "\x1b[1057;5u");
+    assert_eq!(enc(&t, Modifiers::empty()), "с");
+    // kitty：键码是布局里的字符。
+    t.advance(b"\x1b[>1u", Instant::now());
+    assert_eq!(enc(&t, Modifiers::CTRL), "\x1b[1089;5u");
+}
+
 fn select(
     t: &mut Terminal,
     a: (u16, u16),

@@ -525,6 +525,18 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
     }
 
     if ctrl && let Some(c) = base {
+        // 非拉丁布局（俄语等）的字母键：只按着 Ctrl（Alt 另加 ESC 前缀）时，按物理键在 US 布局下
+        // 的字母算控制字节，Ctrl+С 才是 ^C（和 libghostty 一致）。
+        let c = match ev.base_layout {
+            Some(us)
+                if !c.is_ascii()
+                    && us.is_ascii_alphabetic()
+                    && mods - Modifiers::ALT == Modifiers::CTRL =>
+            {
+                us
+            }
+            _ => c,
+        };
         // Ctrl+Shift+? 是 DEL（libghostty 和 xterm 都这样）。
         let produced = ev.logical_char().unwrap_or(c);
         if produced == '?' {

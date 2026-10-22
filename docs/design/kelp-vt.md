@@ -696,6 +696,8 @@ M2 的退出条件（§7）：录制会话回放和 libghostty 一致；Claude C
 | 粘贴 | 12 个样例 × 两种模式，外加 `paste_is_safe` | 全部一致 |
 | 屏幕状态 | 手写 28 个用例、resize 15 个用例、vt-bench 6 个负载、3 段真实录制共 3157 个检查点 | 除了 3 个改列数的 resize 用例（M3 做 reflow），全部一致 |
 
+**非拉丁布局的 Ctrl 组合**（2026-10-22）：传统模式下，字母键产生的字符不是 ASCII、并且只按着 Ctrl（可以加 Alt）时，按物理键在 US 布局下的字母算控制字节，所以俄语布局的 Ctrl+С 发 ^C，和 libghostty 一致。之前发的是 `CSI 1089;5u`，shell 不认。【事实，读 winit 0.30.13 源码，未运行】macOS 上 `key_without_modifiers` 用当前键盘布局、不带修饰键查字符（`platform_impl/macos/event.rs:29`、`:47`），按着 Ctrl 时 `logical_key` 取 `charactersIgnoringModifiers`（`:135`–`:142`），所以俄语布局下两者都是 'с'；kelp-app 的 `base_layout` 由物理键换算（`crates/kelp-app/src/keymap.rs` 的 `us_layout_char`），是 'c'。【待验证，手动】系统设置里加上俄语输入法，切到俄语，在 Kelp 的 bash 里运行 `sleep 100`，按 Ctrl+С，应当马上中断，回到提示符。
+
 **OSC 7501 实测**（`tests/program_status_file.rs`，用本地录制）：Claude Code 15 条报文（其中 3 条 state=clear）、两段 Codex 录制各 8 条（各 1 条 clear），逐条进入 `program_status()`，顺序一致，msg 全部解码成功，退出时清空。
 
 **M1 审查问题的处理**：
