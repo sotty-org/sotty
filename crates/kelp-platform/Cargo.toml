@@ -28,6 +28,11 @@ objc2 = { version = "0.6.5", features = ["exception"] }
 tempfile = "3.23.0"
 winit = "0.30.13"
 
+# 测试里改合成鼠标事件的 buttonNumber（tests/macos_click_count.rs）：只建 CGEvent 对象再换回
+# NSEvent，不 post 到系统。
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-graphics = "0.3.2"
+
 # AppKit 的菜单只能在主线程上用，标准测试框架在工作线程上跑测试，所以自己写 main。
 [[test]]
 name = "macos_menu"

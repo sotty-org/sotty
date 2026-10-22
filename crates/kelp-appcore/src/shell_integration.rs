@@ -4,9 +4,6 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-
-use log::warn;
 
 /// 新 tab 的子进程要加的环境变量；不注入时为空。
 ///
@@ -38,30 +35,16 @@ pub fn env(
         .collect()
 }
 
-/// 脚本目录，第一次调用时找一次。找不到时写一条 warn，之后都不注入。
-pub fn zsh_dir() -> Option<&'static Path> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
-        let dir = find_zsh_dir(exe.as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")));
-        if dir.is_none() {
-            warn!("zsh shell integration scripts not found; new tabs start without them");
-        }
-        dir
-    })
-    .as_deref()
-}
-
 /// 可执行文件在 `*.app/Contents/MacOS/` 里时用 `Contents/Resources/shell-integration/zsh`，
-/// 否则用编译时 crate 目录下的（`cargo run`、测试）。目录里要有 `.zshrc` 才算。
-fn find_zsh_dir(exe: Option<&Path>, manifest_dir: &Path) -> Option<PathBuf> {
+/// 否则用 `fallback`（编译时的 crate 目录，`cargo run`、测试；打包构建没有）下的。目录里要有 `.zshrc` 才算。
+pub(crate) fn find_zsh_dir(exe: Option<&Path>, fallback: Option<&Path>) -> Option<PathBuf> {
     let bundle = exe
         .and_then(Path::parent)
         .filter(|dir| dir.ends_with("Contents/MacOS"))
         .and_then(Path::parent);
     let dir = match bundle {
         Some(contents) => contents.join("Resources/shell-integration/zsh"),
-        None => manifest_dir.join("shell-integration/zsh"),
+        None => fallback?.join("shell-integration/zsh"),
     };
     dir.join(".zshrc").is_file().then_some(dir)
 }
@@ -144,28 +127,35 @@ mod tests {
         let exe = app.join("MacOS/Kelp");
         let other_exe = root.path().join("target/debug/kelp");
 
-        assert_eq!(find_zsh_dir(Some(&exe), &manifest), None);
+        assert_eq!(find_zsh_dir(Some(&exe), Some(&manifest)), None);
         make(&manifest.join("shell-integration/zsh"));
         // 在 .app 里只认 Resources 下的
-        assert_eq!(find_zsh_dir(Some(&exe), &manifest), None);
+        assert_eq!(find_zsh_dir(Some(&exe), Some(&manifest)), None);
         make(&app.join("Resources/shell-integration/zsh"));
         assert_eq!(
-            find_zsh_dir(Some(&exe), &manifest),
+            find_zsh_dir(Some(&exe), Some(&manifest)),
             Some(app.join("Resources/shell-integration/zsh"))
         );
         assert_eq!(
-            find_zsh_dir(Some(&other_exe), &manifest),
+            find_zsh_dir(Some(&other_exe), Some(&manifest)),
             Some(manifest.join("shell-integration/zsh"))
         );
         assert_eq!(
-            find_zsh_dir(None, &manifest),
+            find_zsh_dir(None, Some(&manifest)),
             Some(manifest.join("shell-integration/zsh"))
+        );
+        // 打包构建没有回退：不在 .app 里就没有，在 .app 里照旧。
+        assert_eq!(find_zsh_dir(Some(&other_exe), None), None);
+        assert_eq!(find_zsh_dir(None, None), None);
+        assert_eq!(
+            find_zsh_dir(Some(&exe), None),
+            Some(app.join("Resources/shell-integration/zsh"))
         );
     }
 
     #[test]
     fn the_crate_ships_the_scripts() {
-        let dir = find_zsh_dir(None, Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let dir = find_zsh_dir(None, Some(Path::new(env!("CARGO_MANIFEST_DIR")))).unwrap();
         for file in [
             ".zshenv",
             ".zprofile",
@@ -281,7 +271,8 @@ mod tests {
                 args: &[&str],
                 lines: &[&str],
             ) -> Vec<u8> {
-                let dir = super::super::find_zsh_dir(None, Path::new(env!("CARGO_MANIFEST_DIR")));
+                let dir =
+                    super::super::find_zsh_dir(None, Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
                 let injected = super::super::env(
                     true,
                     Path::new(ZSH),

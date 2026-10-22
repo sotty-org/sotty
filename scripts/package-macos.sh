@@ -67,6 +67,13 @@ set_by=$(rustflags_set_by | sort -u)
 flags=
 remap() { flags="$flags${flags:+$(printf '\037')}--remap-path-prefix=$1=$2"; }
 remap "$PWD/" ""
+# 标准库：装了 rust-src 组件时，rustc 把内联进来的标准库代码的源码路径从 /rustc/<哈希>/ 换回本机的
+# <sysroot>/lib/rustlib/src/rust/（【实测】rustc 1.98.1，一个用 BTreeMap 的小程序，不 remap 时
+# 3 条，remap 后 0 条）。换回原来的写法。
+sysroot=$(rustc --print sysroot)
+rustc_hash=$(rustc -vV | sed -n 's/^commit-hash: //p')
+[ -n "$rustc_hash" ] || { echo "rustc -vV did not report a commit hash" >&2; exit 1; }
+remap "$sysroot/lib/rustlib/src/rust/" "/rustc/$rustc_hash/"
 remap "$cargo_home/registry/src/" /cargo/registry/src/
 for index in "$cargo_home"/registry/src/*/; do
     [ -d "$index" ] && remap "$index" /cargo/registry/src/index/
@@ -76,7 +83,8 @@ remap "$cargo_home/git/checkouts/" /cargo/git/checkouts/
 # cargo 不把 MACOSX_DEPLOYMENT_TARGET 算进是否重编的判断，上次按别的值编过时不会重新链接。
 # 最低版本由最后的链接决定，所以只清掉这两个 crate，依赖不用重编（rustflags 变了 cargo 自己会重编）。
 cargo clean --release -p kelp-app -p kelp-cli
-MACOSX_DEPLOYMENT_TARGET=$min_macos CARGO_ENCODED_RUSTFLAGS=$flags \
+# KELP_PACKAGED：kelp-appcore 不把开发时找 shell integration 脚本的 crate 目录编进去（paths.rs）。
+MACOSX_DEPLOYMENT_TARGET=$min_macos CARGO_ENCODED_RUSTFLAGS=$flags KELP_PACKAGED=1 \
     cargo build --release -p kelp-app -p kelp-cli
 version=$(cargo pkgid -p kelp-app | sed 's/.*[#@]//')
 
@@ -108,15 +116,10 @@ done
 
 # 包里不能有本机的绝对路径（$HOME、工作区、CARGO_HOME）。strings 把相邻的字符串连成一行，所以按子串
 # 找，报错时从路径开头打印一段。
-# 放行一处，第 1 阶段删掉：shell_integration 开发时找脚本的回退路径是 env!("CARGO_MANIFEST_DIR")
-# 的字面量 <工作区>/crates/kelp-appcore，remap 改不了它；第 1 阶段这条回退只在 debug 构建里编译
-# （docs/design/macos-shell.md §3.9）。后面接着的字符一直到下一个 / 之前都是名字里能有的字符时
-# 不放行，所以 crates/kelp-appcore/src/…、crates/kelp-appcore-extra/… 这类照样算。
 for bin in Kelp kelp-cli; do
     leaks=$(strings -a "$app/Contents/MacOS/$bin" |
         HOME_DIR=$HOME WORKSPACE=$PWD CARGO_HOME_DIR=$cargo_home perl -ne '
         chomp;
-        s{\Q$ENV{WORKSPACE}\E/crates/kelp-appcore(?![\w.-]*/)}{}g;
         for my $dir ($ENV{HOME_DIR}, $ENV{WORKSPACE}, $ENV{CARGO_HOME_DIR}) {
             my $at = index($_, $dir);
             if ($at >= 0) { print substr($_, $at, 160), "\n"; last }

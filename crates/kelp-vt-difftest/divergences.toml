@@ -102,11 +102,11 @@ found_by = "kelp.rs / replay_file.rs（codex-2.kelprec）；references.rs grow_r
 
 [[divergence]]
 id = "legacy-ctrl-xterm"
-sequence = '传统键盘模式下按 Ctrl+[、Ctrl+Shift+[、Ctrl+Alt+[、Ctrl+Shift+字母'
-ghostty = "Ctrl+[ 发 CSI 91;5u，Ctrl+Shift+A 发 CSI 97;6u（xterm 表里没有的组合一律用 CSI u）"
+sequence = '传统键盘模式下按 Ctrl+[、Ctrl+I、Ctrl+M（各自加 Shift 或 Alt），以及 Ctrl+Shift+字母'
+ghostty = "Ctrl+[ 发 CSI 91;5u，Ctrl+I 发 CSI 105;5u，Ctrl+M 发 CSI 109;5u（按 fixterms 有意不发 ESC、Tab、CR），Ctrl+Shift+A 发 CSI 97;6u（xterm 表里没有的组合一律用 CSI u）"
 alacritty = ""
 kelp = "own"
-reason = "跟 xterm：Ctrl+[ 发 ESC，Ctrl+Shift+字母和 Ctrl+字母一样发控制字节。vim、emacs 和 shell 的用户依赖 Ctrl+[ = ESC；传统模式下的程序大多不认 CSI u，收到会当成乱码插进命令行。xterm 表里也没有的组合（Ctrl+;、Ctrl+Shift+1）kelp 和 libghostty 一样用 CSI u。等 kelp-app 接上真实的 winit 事件后再确认"
+reason = "跟 xterm：Ctrl+[ 发 ESC，Ctrl+I 发 Tab，Ctrl+M 发 CR，Ctrl+Shift+字母和 Ctrl+字母一样发控制字节。vim、emacs 和 shell 的用户依赖 Ctrl+[ = ESC，shell 里 Ctrl+M 当回车、Ctrl+I 当 Tab 也是习惯用法；传统模式下的程序大多不认 CSI u，收到会当成乱码插进命令行。xterm 表里也没有的组合（Ctrl+;、Ctrl+Shift+1）kelp 和 libghostty 一样用 CSI u。等 kelp-app 接上真实的 winit 事件后再确认"
 status = "open"
 found_by = "keys.rs key_matrix_matches_ghostty"
 
@@ -117,6 +117,66 @@ ghostty = "发 CSI 27;2;32~、CSI 27;2;123~（但 Shift+1、Shift+/、Shift+; �
 alacritty = ""
 kelp = "own"
 reason = "kelp 的规则是 Shift 只对字母用 27 写法，其余 Shift 组合照常发字符。libghostty 对哪些标点用 27 写法的规则没找到规律，不硬抄；modifyOtherKeys 2 主要是 tmux 的 extended-keys 在用，影响面很小"
+status = "open"
+found_by = "keys.rs key_matrix_matches_ghostty"
+
+[[divergence]]
+id = "legacy-alt-shift-nonascii"
+sequence = '传统键盘模式下按 Alt+Shift 加非 ASCII 字符的键：俄语 Ф、Ъ，希腊语 Α，德语 Ü'
+ghostty = "发 ESC 加不按 Shift 的字符（\\eф）。只在文本不止一个字节、Option 当 Alt 用时这样；文本是单字节时保留 Shift（Alt+Shift+A 发 \\eA）"
+alacritty = ""
+kelp = "own"
+reason = "kelp 一律发 ESC 加产生的文本（\\eФ），和 ASCII 字母的 Alt+Shift 一致。libghostty 按文本字节数分两种写法，非 ASCII 时丢掉了 Shift，程序收到的和 Alt 不加 Shift 一样"
+status = "open"
+found_by = "keys.rs key_matrix_matches_ghostty"
+
+[[divergence]]
+id = "legacy-ctrl-layout-nonletter"
+sequence = '传统键盘模式下，非 US 布局里不是字母的键加 Ctrl：俄语 Ctrl+ъ（物理键 ]），法语 AZERTY Ctrl+é（物理键 2），以及加 Alt 或 Shift'
+ghostty = "文本不是单字节时，只按 Ctrl 就按物理键在 US 布局下的字符查 Ctrl 表，不限字母（key_encode.zig ctrlSeq）：Ctrl+ъ 发 0x1d，Ctrl+é 发 NUL。ac7 复查时还列了：Mac 俄语 Ctrl+ё（物理 \\）0x1c，法语 § → 0x1e、è → 0x1f、ç → 字面 9、à → 字面 0，捷克 Ctrl+š → ESC、á → DEL（这几个我没复核）。法语 Ctrl+Shift+2（文本 \"2\"）发 NUL"
+alacritty = ""
+kelp = "own"
+reason = "kelp 只对字母键按物理键换算（俄语 Ctrl+С 发 ^C 的那条规则），其余照常：Ctrl+ъ、Ctrl+é 发 CSI u，法语 Ctrl+Shift+2 发文本 2。字母键是用户的习惯（Ctrl+C、Ctrl+D）；标点和数字键按 US 位置换出 ESC、DEL、字面数字，用户按的不是那个键，难以预料。矩阵里是 ru-] 和 fr-2"
+status = "decided"
+found_by = "keys.rs key_matrix_matches_ghostty（ac7 复查 bcd2878f 时提出）"
+
+[[divergence]]
+id = "legacy-ctrl-super"
+sequence = '传统键盘模式和 modifyOtherKeys 2 下按 Ctrl+Super（⌘⌃）加字符键'
+ghostty = "什么都不发（macOS 上 Command 组合不编码文本，Super 不产生文本时整条不发）"
+alacritty = ""
+kelp = "own"
+reason = "kelp 不看 Super，照 Ctrl 编码：Ctrl+Super+A 发 ^A，非 ASCII 字符发 CSI code;13u，modifyOtherKeys 2 下发 CSI 27;13;code~。【推断】⌘ 组合在 Kelp 里多半先被菜单和快捷键截走，到内核的很少。要不要改成和 libghostty 一样不发，还没定。矩阵里 mod_sets 的 CW，只放过 libghostty 不发的组合"
+status = "open"
+found_by = "keys.rs key_matrix_matches_ghostty（ac7 复查 bcd2878f 时提出）"
+
+[[divergence]]
+id = "legacy-ctrl-shift-no-text"
+sequence = '传统键盘模式下按 Ctrl+Shift 加非 ASCII 字符的键，宿主不给文本（俄语 Ctrl+Shift+Ф，text 为空）'
+ghostty = "什么都不发：没有 UTF-8 文本时只走 Alt 前缀那条路，不按 Alt 就没有输出。有文本时发 CSI 1060;5u"
+alacritty = ""
+kelp = "own"
+reason = "kelp 不看有没有文本，都发 CSI 1060;5u，和有文本时一样，程序收到的不因宿主给不给文本而变。探针实测（ac7 复查时提出）"
+status = "decided"
+found_by = "ac7 复查 bcd2878f；探针实测"
+
+[[divergence]]
+id = "kitty-control-text-shifted"
+sequence = 'kitty 键盘协议 flags 5（含 report alternates），宿主给的文本是控制字符：Ctrl+Shift+A，text 为 \\x01'
+ghostty = "把文本的第一个码点当 shifted key 报：CSI 97:1;6u"
+alacritty = ""
+kelp = "own"
+reason = "kelp 先滤掉含控制字符的文本，当作没有文本：CSI 97;6u。shifted key 是 Shift 产生的字符，控制字符不是。探针实测。【未核对】winit 在 macOS 上 Ctrl 组合给不给控制字符的文本。【事实】Ghostty app 遇到单个控制字符时改传去掉 Ctrl 之后的字符（macos/Sources/Ghostty/NSEvent+Extension.swift 的 ghosttyCharacters），所以它自己碰不到这种情况"
+status = "decided"
+found_by = "ac7 复查 bcd2878f；探针实测"
+
+[[divergence]]
+id = "legacy-multi-char-text"
+sequence = '传统键盘模式和 modifyOtherKeys 2 下，一次按键产生多个字符的文本，再加修饰键。例：德语布局（QWERTZ，z 在 US 的 Y 键上）死键 ^ 之后按 z，文本是 "^z"'
+ghostty = "文本不止一个字符时不用 CSI 27 和 CSI u：Ctrl 按物理键的 US 字母发控制字节（Ctrl+z 发 ^Y），Alt 发 ESC 加不按 Shift 的字符（\\ez），Ctrl+Shift 和 modifyOtherKeys 2 下的 Shift 直接发文本（^Z 两个字符）"
+alacritty = ""
+kelp = "own"
+reason = "kelp 不看文本有几个字符：Ctrl 按布局里的字母发控制字节（^Z），Alt 发 ESC 加整段文本（\\e^z），Ctrl+Shift 按 legacy-ctrl-xterm 发 ^Z，modifyOtherKeys 2 下发 CSI 27;m;code~。传统模式 30 个、modifyOtherKeys 2 下 12 个组合不一致。【推断】实际少见：Option 当 Alt 用时 macOS 不出死键，死键状态下再按 Ctrl 或 Alt 也少见。矩阵里这类键只比 kitty 模式（kitty 各模式一致）"
 status = "open"
 found_by = "keys.rs key_matrix_matches_ghostty"
 

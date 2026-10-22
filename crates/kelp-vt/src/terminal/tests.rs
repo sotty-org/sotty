@@ -791,6 +791,44 @@ fn shift_enter_for_claude_and_codex() {
     }
 }
 
+#[test]
+fn ctrl_letters_on_a_russian_layout() {
+    use kelp_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers};
+    // 俄语布局的 С（U+0441）在 US 的 C 键上。
+    let key = |mods: Modifiers| {
+        let c = if mods.contains(Modifiers::SHIFT) {
+            'С'
+        } else {
+            'с'
+        };
+        KeyEvent {
+            logical: Key::Char(c),
+            unmodified: Key::Char('с'),
+            base_layout: Some('c'),
+            location: KeyLocation::Standard,
+            state: KeyState::Press,
+            mods,
+            text: Some(c.to_string()),
+        }
+    };
+    let enc = |t: &Terminal, mods| {
+        let mut out = Vec::new();
+        t.encode_key(&key(mods), &mut out);
+        String::from_utf8(out).unwrap()
+    };
+    let mut t = term();
+    // 传统模式：Ctrl+С 是 ^C，Alt 照常加 ESC 前缀；带 Shift 时没有对应的控制字节，用 CSI u。
+    assert_eq!(enc(&t, Modifiers::CTRL), "\x03");
+    assert_eq!(enc(&t, Modifiers::CTRL | Modifiers::ALT), "\x1b\x03");
+    assert_eq!(enc(&t, Modifiers::CTRL | Modifiers::SHIFT), "\x1b[1057;5u");
+    assert_eq!(enc(&t, Modifiers::empty()), "с");
+    // kitty：键码是布局里的字符，flag 4 另报物理键的 US 字母。
+    t.advance(b"\x1b[>1u", Instant::now());
+    assert_eq!(enc(&t, Modifiers::CTRL), "\x1b[1089;5u");
+    t.advance(b"\x1b[<u\x1b[>5u", Instant::now());
+    assert_eq!(enc(&t, Modifiers::CTRL), "\x1b[1089::99;5u");
+}
+
 fn select(
     t: &mut Terminal,
     a: (u16, u16),
@@ -1680,20 +1718,22 @@ fn graphics_commands_at_the_caps_stay_fast() {
         "d=R",
         fixed("\x1b_Ga=d,d=R,x=9000,y=9999,q=2\x1b\\"),
     );
-    // 按列、按 z 删没有索引，每条都扫一遍紧凑数组（release 下 8192 个摆放每块约 3–4 ms）。只防住
-    // 原来那种秒级的退化：debug 下 10 s，release 下 1 s。
-    let limit = Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 1 });
+    // 按列、按 z 删没有索引，每条都扫一遍紧凑数组（release 下 8192 个摆放每块约 3–4 ms）。和空终端的
+    // 耗时比值本来就有 debug 50–120、release 11–13 倍，比值判据分不清它和要防的退化，所以数扫过的项数：
+    // 每条命令至多扫两遍（先数一遍，有命中才收集）。原来按墙钟判（debug 下 10 s），负载高时偶尔失败。
+    let placements = t.st.graphics.placement_count() as u64;
     for (what, cmd) in [
         ("d=x", "\x1b_Ga=d,d=x,x=9,q=2\x1b\\"),
         ("d=z", "\x1b_Ga=d,d=z,z=5,q=2\x1b\\"),
     ] {
-        let (b, _) = chunk(|_| cmd.to_string());
-        let start = Instant::now();
+        let (b, n) = chunk(|_| cmd.to_string());
+        let scanned = || crate::graphics::DENSE_SCANNED.with(|c| c.get());
+        let before = scanned();
         t.advance(&b, Instant::now());
+        let per_cmd = (scanned() - before) / n as u64;
         assert!(
-            start.elapsed() < limit,
-            "{what} 一块占锁 {:?}",
-            start.elapsed()
+            (placements..=2 * placements).contains(&per_cmd),
+            "{what}：每条命令扫了 {per_cmd} 项，摆放 {placements} 个"
         );
     }
     assert_eq!(t.st.graphics.placement_count(), 8192);
@@ -1904,30 +1944,44 @@ fn many_tiny_images_stay_fast() {
         batch += &one;
     }
     let per_batch = batch.matches("\x1b_G").count();
-    let limit = Duration::from_millis(if cfg!(debug_assertions) { 300 } else { 30 });
-    let mut sent = 0;
-    let mut times = Vec::new();
-    while sent < 100_000 {
+    let feed = |t: &mut Terminal| {
         let start = Instant::now();
         t.advance(batch.as_bytes(), Instant::now());
-        times.push(start.elapsed());
+        start.elapsed()
+    };
+    let mut sent = 0;
+    while sent < 100_000 {
+        feed(&mut t);
         sent += per_batch;
     }
-    // 用中位数：并行跑测试时偶尔有一批被调度拖慢。看两件事：后面的批（图片已经很多）不超过上限，
-    // 也不比开头的批慢很多（原先是 O(n²)：开头几 ms，后面上秒）。
-    let median = |v: &[Duration]| {
-        let mut v = v.to_vec();
+    // 另一个终端刚到图片数上限，代表开头的批。
+    let mut early_t = term();
+    while early_t.st.graphics.image_count() < 4096 {
+        feed(&mut early_t);
+    }
+    // 三个终端轮流各喂一批，取中位数：负载高时三边一起变慢，比值基本不变（原来先后量开头和最后的批，
+    // 再加一个绝对上限，负载高时偶尔失败）。看两件事：发了 10 万张以后不比刚到上限时慢很多（原先是
+    // O(n²)：开头几 ms，后面上秒）；到了上限也不比空终端慢很多，上限 30 同 `assert_chunks_cheap`。
+    let (mut late, mut early, mut empty) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..10 {
+        late.push(feed(&mut t));
+        early.push(feed(&mut early_t));
+        empty.push(feed(&mut term()));
+        sent += per_batch;
+    }
+    let median = |mut v: Vec<Duration>| {
         v.sort();
         v[v.len() / 2]
     };
-    let (early, late) = (median(&times[1..11]), median(&times[times.len() - 10..]));
-    assert!(
-        late < limit,
-        "发了 {sent} 张，最后 10 批的中位数占锁 {late:?}"
-    );
+    let (late, early, empty) = (median(late), median(early), median(empty));
     assert!(
         late < early * 4 + Duration::from_millis(2),
-        "占锁随图片数增长：开头 {early:?}，最后 {late:?}"
+        "占锁随图片数增长：刚到上限时 {early:?}，发了 {sent} 张以后 {late:?}"
+    );
+    let ratio = late.as_secs_f64() / empty.as_secs_f64().max(1e-6);
+    assert!(
+        ratio < 30.0,
+        "上限下 {late:?}，空终端 {empty:?}，慢了 {ratio:.1} 倍"
     );
     assert!(t.st.graphics.image_count() <= 4096);
     assert!(t.st.graphics.placement_count() <= 8192);

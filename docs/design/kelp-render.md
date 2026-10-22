@@ -275,6 +275,21 @@ enum Slot {
 
 ## 5. 网格绘制
 
+**网格在矩形里的位置**（2026-10-22，用户报"下面的空间留太大了"）：
+
+- 每个 pane 的矩形先扣掉四周的留白（`DEFAULT_PADDING` 6 pt），能放下几行几列由 `grid_size_for` 定。放下整行整列以后剩下的空白（不到一格）上下、左右平分，奇数的那 1 px 给底边和右边。
+  - 以前网格贴左上角，余量全在底边和右边。底边空白最多是 6 pt 加上将近一行，一眼看得出不对称。
+- 第一个格子的左上角只在一处算：`Renderer::grid_origin_for(rect)`。`Frame::pane` 画网格、光标、选区、图片、IME 候选窗的位置都从这里来；session 把指针换算成格子（选区、上报鼠标、自动滚动的上下边、URL 悬停）用的 `PaneGeom` 也调它，不另算。滚动条按 pane 的矩形算，不受影响。
+- 默认就这样，没有设置项。别的终端里 ghostty 的 `window-padding-balance`、alacritty 的 `window.dynamic_padding` 是同一个做法，它们默认都是关的：
+  - ghostty：【事实，读源码 `experiments/.tools/ghostty` 765ea37a，`src/config/Config.zig:2048`】`window-padding-balance` 的默认值是 `.false`。
+  - alacritty：【事实，读 crates.io 上 alacritty 0.17.0 的源码 `src/config/window.rs`】`dynamic_padding` 是 `bool`，`Default` 里取 `Default::default()`，也就是 false。
+- 1.5 倍、矩形的边落在半个像素上时，`grid_origin_for` 和画出来的第一个格子也对得上（`tests/it/splits.rs` 的 `the_grid_origin_matches_the_drawing_at_one_and_a_half`）。这时左右的余量可能差 −1 到 +2 px，是取整造成的【推断，a5b 复查时的估算，没量过】，不处理。
+- 分屏时每个 pane 在自己的矩形里各自居中，分隔线两边的留白可能差几个像素。
+- 代价：拖动改窗口大小时，窗口每变 2 px 内容挪 1 px，多放下一行或一列时再往回跳半格。以前只有底边和右边在变。拖动期间先贴顶、松手再居中的办法这次没做。
+- 没用 `contentResizeIncrements`（Terminal.app 那样按格子改窗口大小）：全屏、窗口平铺时窗口大小由系统定，分屏时只能对齐一个 pane，拖侧栏宽度也会让横向对不齐。【推断】它只能补充居中，代替不了。
+- 【实测】测试 `splits::the_grid_is_centered_where_grid_origin_for_says`：余量左右 7 px、上下 5 px 时，实心块光标正好从 `grid_origin_for` 报的位置开始画（左 3 px、上 2 px）。session 的 `split_hit_tests_at_scale_two_beside_a_sidebar` 断言 `PaneGeom` 的原点和渲染器给的一样，而且这个尺寸下确实有余量。4 个变异都被抓到：画的时候仍贴左上角、余量不平分、奇数的 1 px 给顶边、session 自己按左上角算。
+- 手动验收见 §8.2 C。
+
 ### 5.1 实例布局
 
 ```rust
@@ -1072,6 +1087,11 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release
 6. 通过标准：%CPU 基本是 0.0，IDLEW 几乎不增加，HUD 不刷新。
 
 **C. 拖动改尺寸（§7.2 待验证项）**
+
+网格居中以后（§5 开头）加两项：
+
+- 拖动改大小时看内容跳动的幅度：内容会跟着窗口慢慢挪，多一行或一列时往回跳半格，看能不能接受。
+- 上方布局：tab 栏和第一行之间多出最多半行的空隙，看着协不协调。侧栏在左时网格顶上的空隙也看一下。
 
 【用户手动，2026-10-22】还没做，包括抖动的确认。用户说之后实际使用时再测。
 

@@ -9,6 +9,13 @@ use kelp_core::ImageData;
 use super::{Geometry, Placement};
 use crate::storage::FxHashMap;
 
+#[cfg(test)]
+thread_local! {
+    /// 按位置删除扫过的紧凑数组项数（本线程）。测试用它判断有没有多扫，不靠墙钟：负载高时按墙钟
+    /// 判断的测试会误报。
+    pub(crate) static DENSE_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct Stored {
     pub(super) kitty_id: u32,
     pub(super) number: u32,
@@ -266,6 +273,8 @@ impl Dense {
 
     /// 满足条件的槽位。先数一遍（向量化），一个都没有就不再走第二遍。
     fn matching(&self, hit: Hit) -> Vec<u32> {
+        #[cfg(test)]
+        DENSE_SCANNED.with(|n| n.set(n.get() + self.len() as u64));
         let rows = |r: u64| {
             self.anchor
                 .iter()
@@ -280,6 +289,8 @@ impl Dense {
         };
         let zs = |z: i32| self.z.iter().map(move |&v| v == z);
         let collect = |m: &mut dyn Iterator<Item = bool>| -> Vec<u32> {
+            #[cfg(test)]
+            DENSE_SCANNED.with(|n| n.set(n.get() + self.len() as u64));
             m.zip(&self.slot)
                 .filter(|(m, _)| *m)
                 .map(|(_, &s)| s)

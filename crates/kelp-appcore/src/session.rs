@@ -43,6 +43,7 @@ use crate::pane_tree::{
 };
 use crate::panes::Panes;
 use crate::paste::{self, PasteSource};
+use crate::paths::Paths;
 use crate::probe;
 use crate::reload;
 use crate::setup::{CoreFactory, render_config, term_config};
@@ -526,6 +527,8 @@ pub struct Session {
     /// 放命令行工具软链接的目录（`KELP_BIN_DIR`）；找不到工具或建不了时为 None。
     #[cfg(unix)]
     bin_dir: Option<bin_dir::BinDir>,
+    /// shell integration 脚本和命令行工具在哪（`paths`）。
+    paths: Paths,
     tokens: Tokens,
     /// 运行时的字号（pt），Cmd+=/- 调的是它；Reset Font Size 回到 `config.font.size`。
     font_size: f32,
@@ -633,6 +636,7 @@ impl Session {
             view_text: Rc::default(),
             #[cfg(unix)]
             bin_dir: None,
+            paths: Paths::infer(),
             prober: None,
             agent_wake_at: None,
             pixel_scroll: Default::default(),
@@ -803,7 +807,7 @@ impl Session {
         env.extend(shell_integration::env(
             self.config.shell.integration,
             &kelp_term::pty::default_shell(),
-            shell_integration::zsh_dir(),
+            self.paths.zsh_dir.as_deref(),
             std::env::var_os("ZDOTDIR").as_deref(),
         ));
         let options = SpawnOptions {
@@ -4461,7 +4465,7 @@ impl Session {
         });
         #[cfg(unix)]
         if steps.bin_dir {
-            self.bin_dir = bin_dir::setup();
+            self.bin_dir = bin_dir::setup(self.paths.cli.as_deref());
         }
         #[cfg(unix)]
         if steps.sweep_pastes {
@@ -4911,6 +4915,24 @@ impl Session {
     }
 
     /// scale factor 变了。前端在这之前推好标题栏几何；随后还会来一次 [`Session::resized`]。
+    /// Swift 外壳改尺寸和 scale 的入口（`kelp_window_resize`，macos-shell.md §3.5）：尺寸是点，按
+    /// scale 换成像素，取整和 winit 一样四舍五入（dpi 的 `LogicalSize::to_physical`）。scale 变了先换
+    /// scale，再走 [`Session::resized`]，当场画好这一帧，前端之后不用再调 [`Session::frame`]。
+    pub fn resize_view(&mut self, win: WindowId, size_pt: (f64, f64), scale: f64) {
+        if !self.is_window(win) {
+            return;
+        }
+        if self.window.as_ref().is_some_and(|w| w.scale != scale) {
+            self.scale_changed(win, scale);
+            // 换 scale 请求的那一帧由 resized 当场画掉。被遮挡时 resized 不画，换 scale 也不会请求
+            if let Some(w) = &self.window {
+                w.frame_wanted.set(false);
+            }
+        }
+        let px = |pt: f64| (pt * scale).round() as u32;
+        self.resized(win, (px(size_pt.0), px(size_pt.1)));
+    }
+
     pub fn scale_changed(&mut self, win: WindowId, scale_factor: f64) {
         if !self.is_window(win) {
             return;
@@ -5715,7 +5737,7 @@ impl PaneGeom {
         PaneGeom {
             id,
             rect,
-            origin: grid_origin_px(rect, w.scale),
+            origin: w.renderer.grid_origin_for(rect),
             cell: (m.cell_w, m.cell_h),
             grid: w.renderer.grid_size_for(rect),
         }
@@ -5901,16 +5923,6 @@ fn tab_scroll(w: &WindowState, count: usize, active: usize) -> f32 {
     } else {
         tabbar::reveal(&w.chrome, count, active, w.tab_scroll)
     }
-}
-
-/// 第一个格子左上角在窗口里的物理像素坐标：网格区域的原点加上留白，算法和渲染器的
-/// `Frame::pane` 一致（逻辑坐标乘 scale 后四舍五入，再加四舍五入过的留白）。
-fn grid_origin_px(grid: Rect, scale_factor: f64) -> (u32, u32) {
-    let s = scale_factor as f32;
-    let pad = (kelp_render::DEFAULT_PADDING as f64 * scale_factor).round() as u32;
-    let x = (grid.x * s).round().max(0.0) as u32;
-    let y = (grid.y * s).round().max(0.0) as u32;
-    (x + pad, y + pad)
 }
 
 /// 窗口内的物理像素坐标 → 视口里的格子。`origin` 是第一个格子的左上角。落在留白、
@@ -6188,9 +6200,8 @@ mod tests {
             min_grid_width: 0.0,
         });
         assert_eq!((chrome.grid.y, chrome.grid.h), (32.0, 568.0));
-        // 2x 屏：tab 栏 32 逻辑像素 = 64 物理像素，再加 6 逻辑像素的留白。
-        let origin = grid_origin_px(chrome.grid, 2.0);
-        assert_eq!(origin, (12, 64 + 12));
+        // 2x 屏：tab 栏 32 逻辑像素 = 64 物理像素，再加 6 逻辑像素的留白（没有余量时）。
+        let origin = (12, 64 + 12);
         // tab 栏里的点不落在任何格子上。
         assert_eq!(cell_at((100.0, 40.0), origin, (16, 32), GRID), None);
     }
@@ -10336,6 +10347,58 @@ mod tests {
         assert!(!even(&h.app), "a right click on the divider in between");
     }
 
+    /// Swift 外壳的改尺寸（[`Session::resize_view`]）：点按 scale 四舍五入成像素，当场画好这一帧，
+    /// present 走 CA 事务，不再请求下一帧（前端也不再调 frame，一次改尺寸只画一帧）。scale 变了
+    /// 一样只画一帧。尺寸、scale 都没变时不重新 configure surface。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn resize_view_draws_one_frame_at_the_rounded_size() {
+        let clip = clipboard();
+        let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 2.0);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        // 返回 drawableSize、这次有没有画（tab 栏在画帧时才建）、画完要不要下一帧
+        let resize = |h: &mut Offscreen, pt: (f64, f64), scale: f64| {
+            h.app.take_frames_wanted(&mut Vec::new());
+            h.app.window.as_mut().unwrap().tab_bar = None;
+            h.app.resize_view(WIN, pt, scale);
+            let d = h._layer.drawableSize();
+            let drawn = h.app.window.as_ref().unwrap().tab_bar.is_some();
+            let mut wanted = Vec::new();
+            h.app.take_frames_wanted(&mut wanted);
+            ((d.width, d.height), drawn, wanted)
+        };
+        let configures = |h: &Offscreen| {
+            h.app
+                .window
+                .as_ref()
+                .unwrap()
+                .renderer
+                .surface_configure_count()
+        };
+
+        let before = h.app.panes.get(fake.pane).unwrap().size();
+        assert_eq!(
+            resize(&mut h, (400.25, 300.75), 2.0),
+            ((801.0, 602.0), true, vec![]),
+            "800.5、601.5 四舍五入"
+        );
+        assert!(h._layer.presentsWithTransaction(), "和改尺寸同一个事务");
+        let after = h.app.panes.get(fake.pane).unwrap().size();
+        assert!(after.cols < before.cols && after.rows < before.rows);
+
+        let n = configures(&h);
+        assert_eq!(resize(&mut h, (400.25, 300.75), 2.0).0, (801.0, 602.0));
+        assert_eq!(configures(&h), n, "没变时不重新 configure");
+
+        assert_eq!(
+            resize(&mut h, (500.0, 300.0), 1.5),
+            ((750.0, 450.0), true, vec![]),
+            "换 scale 也只画一帧"
+        );
+        assert_eq!(h.app.window.as_ref().unwrap().scale, 1.5);
+    }
+
     /// 按着键时网格变小了，然后手势被打断（失焦）：补发的 Release 报在现在的网格里，不报出
     /// 网格以外的格子。
     #[test]
@@ -10434,6 +10497,17 @@ mod tests {
         let layout = h.app.active_layout();
         let l = layout.rect_of(left.pane).unwrap();
         assert!(l.x > 0.0, "the sidebar pushes the grid right: {l:?}");
+        // 指针换算格子用的原点就是渲染器画网格的原点：余量在 pane 里居中，不是左上角加留白
+        let renderer = &h.app.window.as_ref().unwrap().renderer;
+        let origin = h.app.pane_geom(left.pane).unwrap().origin;
+        assert_eq!(origin, renderer.grid_origin_for(l));
+        let pad = (kelp_render::DEFAULT_PADDING * 2.0).round();
+        let corner = ((l.x * 2.0).round() + pad, (l.y * 2.0).round() + pad);
+        assert_ne!(
+            origin,
+            (corner.0 as u32, corner.1 as u32),
+            "this size leaves spare room"
+        );
 
         drain(&mut h.app, |_| {});
         h.app
@@ -10452,10 +10526,11 @@ mod tests {
         assert_eq!(h.app.panes.focused_id(left.tab), Some(left.pane));
 
         // 第 1 行第 2 列按下，拖到第 5 列
-        let m = h.app.window.as_ref().unwrap().renderer.cell_metrics();
-        let pad = (f64::from(kelp_render::DEFAULT_PADDING) * 2.0).round();
-        let x0 = (f64::from(l.x) * 2.0).round() + pad;
-        let y = (f64::from(l.y) * 2.0).round() + pad + f64::from(m.cell_h) * 1.5;
+        let renderer = &h.app.window.as_ref().unwrap().renderer;
+        let m = renderer.cell_metrics();
+        let (x0, y0) = renderer.grid_origin_for(l);
+        let x0 = f64::from(x0);
+        let y = f64::from(y0) + f64::from(m.cell_h) * 1.5;
         let col = |c: f64| x0 + f64::from(m.cell_w) * (c + 0.5);
         h.app.pointer_moved(WIN, (col(2.0), y));
         h.app.mouse_button(WIN, Some(Left), true, None);
@@ -10802,6 +10877,72 @@ mod tests {
         assert_eq!(ends(&mut h.app), [Edit::End(id, true)]);
         h.app
             .main_message(MainMsg::InlineEditEnded { id, text: None });
+    }
+
+    /// 端到端（真 kelp-vt、真 PTY）：Claude Code 风格的标题，先 `Claude Code`，过一会儿换成
+    /// 会话主题，主题那一条是单独的一块输出，之后不再有输出（录制 claude-2.kelprec 里就是这样，
+    /// 2.1.304 的 OSC 0 以 BEL 结尾，前后不在同步更新块里）。tab 上显示的要是主题。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_agent_title_set_after_the_last_output_reaches_the_tab() {
+        let clip = clipboard();
+        let (tx, wakes) = mpsc::channel();
+        let mut h = offscreen(session(&clip, Arc::new(ChanWake(tx))));
+        let script = r"printf '\033]0;Claude Code\007'; sleep 0.2; printf 'hi\r\n'; sleep 0.2; printf '\033]0;\342\234\263 Respond to greeting | henrylo\007'; exec sleep 30";
+        let tab = open_vt_tab(&mut h.app, script);
+        let want = "Respond to greeting | henrylo";
+        let label = |app: &Session| {
+            let model = app.tab_bar_model();
+            let i = app.tabs.iter().position(|id| id == tab).unwrap();
+            model.tabs[i].title.clone()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while label(&h.app) != want {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if wakes.recv_timeout(left).is_err() {
+                panic!("the tab stayed at {:?}, saw {seen:?}", label(&h.app));
+            }
+            h.app.process_main_queue();
+            let now = label(&h.app);
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+        }
+    }
+
+    /// 开一个 tab 并切过去，内核是真的 kelp-vt，子进程是 `/bin/sh -c script`（不读用户的 rc、
+    /// 不写 shell 历史）。
+    #[cfg(unix)]
+    fn open_vt_tab(app: &mut Session, script: &str) -> TabId {
+        let tab = app.tabs.open();
+        let grid = GridSize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        };
+        let config = crate::setup::term_config(
+            grid,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let gate = WakeupGate::default();
+        let pane_id = app.panes.alloc();
+        let listener = ProxyListener {
+            pane: pane_id,
+            main_tx: app.main_tx.clone(),
+            gate: gate.clone(),
+        };
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let pane = Pane::spawn(core, grid, options, gate, listener).unwrap();
+        app.panes.add_tab(tab, pane_id, pane);
+        tab
     }
 
     /// 程序把同样的标题又发了一遍（shell 每次出提示符都发）：窗口标题不重设。变了照常设。
