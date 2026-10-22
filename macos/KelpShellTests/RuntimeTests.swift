@@ -108,8 +108,20 @@ final class RuntimeTests: XCTestCase {
         controller.pushGeometry()
         var request = kelp_effect_s()
         request.tag = KELP_EFFECT_REQUEST_FRAME.rawValue
+        // kelp_window_frame 返回 true（侧栏还在滑）时接着在下一轮画，返回 false 就停。
+        var frames = 0
+        controller.drawFrame = { _ in
+            frames += 1
+            return frames < 3
+        }
         XCTAssertTrue(controller.handle(effect: request))
-        _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        let deadline = Date(timeIntervalSinceNow: 2)
+        while frames < 3 && Date() < deadline {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+        }
+        XCTAssertEqual(frames, 3)
+        _ = CFRunLoopRunInMode(.defaultMode, 0.1, false)
+        XCTAssertEqual(frames, 3, "stops when no more frames are wanted")
     }
 
     /// REPLY_TERMINATE 的答复也在下一轮做（ok 时 AppKit 接着调 applicationWillTerminate），而且

@@ -95,7 +95,9 @@ impl Bench {
             Phase::Typing(_) => {
                 self.enter(Phase::Cat, now, CAT_TYPE_EVERY);
                 let mut keys = vec![ctrl('u')];
-                let command = format!("while :; do cat '{}'; done", self.file);
+                // 单引号括起来，路径里的单引号写成 '\''。
+                let quoted = self.file.replace('\'', r"'\''");
+                let command = format!("while :; do cat '{quoted}'; done");
                 keys.extend(command.chars().map(char_key));
                 keys.push(named(NamedKey::Enter));
                 Step::Run(Some("cat"), keys)
@@ -161,30 +163,46 @@ fn key(logical: Key, mods: Modifiers) -> KeyInput {
 mod tests {
     use super::*;
 
-    fn marks_and_keys(bench: &mut Bench, mut now: Instant) -> (Vec<&'static str>, usize, Instant) {
+    /// 走完整个时间表：mark、按键总数、cat 那一步打出的字符、结束的时刻。
+    fn marks_and_keys(
+        bench: &mut Bench,
+        mut now: Instant,
+    ) -> (Vec<&'static str>, usize, String, Instant) {
         let mut marks = Vec::new();
         let mut keys = 0;
+        let mut typed = String::new();
         while let Some(at) = bench.wake() {
             now = now.max(at);
             match bench.step(now).expect("due") {
                 Step::Run(mark, k) => {
+                    if mark == Some("cat") {
+                        typed = k
+                            .iter()
+                            .filter_map(|k| match k.event.logical {
+                                Key::Char(c) if k.mods.is_empty() => Some(c),
+                                _ => None,
+                            })
+                            .collect();
+                    }
                     marks.extend(mark);
                     keys += k.len();
                 }
                 Step::Quit => marks.push("quit"),
             }
         }
-        (marks, keys, now)
+        (marks, keys, typed, now)
     }
 
     #[test]
     fn the_script_runs_its_phases_in_order_then_quits() {
         let t0 = Instant::now();
-        let mut bench = Bench::new("/tmp/f".into(), t0);
+        let mut bench = Bench::new("/tmp/it's".into(), t0);
         assert_eq!(bench.step(t0), None, "not due yet");
-        let (marks, keys, end) = marks_and_keys(&mut bench, t0);
+        let (marks, keys, typed, end) = marks_and_keys(&mut bench, t0);
         assert_eq!(marks, ["idle", "typing", "cat", "cat_end", "quit"]);
-        let command = "while :; do cat '/tmp/f'; done".len();
+        // 路径里的单引号按 shell 的写法转义。
+        assert_eq!(typed, r"while :; do cat '/tmp/it'\''s'; done");
+        let command = typed.len();
         // 60 个字母，Ctrl-U、命令和回车，cat 期间约 120 个键，Ctrl-C。
         let during_cat = keys - TYPED as usize - 1 - command - 1 - 1;
         assert!((115..=121).contains(&during_cat), "{during_cat}");

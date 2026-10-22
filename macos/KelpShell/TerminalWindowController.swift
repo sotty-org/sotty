@@ -14,6 +14,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// 要等测量（`defaults write <bundle id> KelpDisplayLink -bool NO` 或启动参数
     /// `-KelpDisplayLink NO` 关掉）。
     private var frameLink: FrameLink?
+    /// 画一帧（kelp_window_frame），返回下一帧还要不要画。两条路都经过它；测试换成计数的闭包。
+    lazy var drawFrame: (CFTimeInterval) -> Bool = { [unowned self] ts in
+        guard let handle = self.handle else { return false }
+        return kelp_window_frame(handle, ts)
+    }
     /// 最近一次 SET_IME_RECT，第 2 阶段 firstRectForCharacterRange 用它回答。
     private(set) var imeRect: NSRect?
     private var dialogs: DialogPresenter!
@@ -54,8 +59,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         self.handle = handle
         if Self.usesDisplayLink {
             frameLink = FrameLink(view: view) { [weak self] ts in
-                guard let handle = self?.handle else { return false }
-                return kelp_window_frame(handle, ts)
+                self?.drawFrame(ts) ?? false
             }
         }
     }
@@ -224,8 +228,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         Runtime.nextTurn { [weak self] in
             guard let self else { return }
             self.framePending = false
-            if let handle = self.handle {
-                _ = kelp_window_frame(handle, 0)
+            // 返回 true 时 Rust 不另发 REQUEST_FRAME（标志已经取走），这里自己排下一轮。
+            if self.drawFrame(0) {
+                self.requestFrame()
             }
         }
     }

@@ -637,7 +637,7 @@ esac
             "[window]\ntab_position = \"left\"\n",
         )
         .unwrap();
-        let (app, win, layer) = started(env, &args(&env.root, &config), 0x57);
+        let (app, win, layer) = started(env, &args(&env.root, &config), 0x59);
         // 先画到不再要帧：字形还在 worker 里时也会返回 true，和动画要的分不开。
         let deadline = Instant::now() + Duration::from_secs(10);
         while unsafe { kelp_window_frame(win, 0.0) } {
@@ -661,7 +661,7 @@ esac
         assert!(unsafe { kelp_window_key(win, &toggle) });
         let frames = |seen: &[Seen]| {
             seen.iter()
-                .filter(|s| s.tag == EFFECT_REQUEST_FRAME && s.win_ud == 0x57)
+                .filter(|s| s.tag == EFFECT_REQUEST_FRAME && s.win_ud == 0x59)
                 .count()
         };
         assert_eq!(frames(&take_seen()), 1);
