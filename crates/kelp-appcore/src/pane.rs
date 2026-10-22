@@ -1469,16 +1469,19 @@ mod tests {
         let core = FakeCore::default();
         let output = core.output.clone();
         // 不读用户的 rc：rc 在第一次输出之后可能还在跑命令（p10k instant prompt、自动启动
-        // tmux），会让判断出错。HISTFILE=/dev/null：测试敲的命令不进任何历史文件。login 带
-        // -p，环境变量会保留，所以仍然走 login 包装那条路径。
+        // tmux），会让判断出错。login 会把 HOME 改回用户的真实目录，所以隔离只靠 ZDOTDIR：login
+        // 带 -p，环境变量会保留，仍然走 login 包装那条路径。
+        // 历史：环境里给的 HISTFILE 会被 /etc/zshrc 改成 `${ZDOTDIR:-$HOME}/.zsh_history`（也在
+        // 这个临时目录下）；这里的 rc 在它之后读，unset 掉，测试敲的命令不进任何历史文件。
         let zdotdir = tempfile::tempdir().unwrap();
         // 读的是这里的 rc（只打印一个标记），说明没读用户的。
-        std::fs::write(zdotdir.path().join(".zshrc"), "print kelp-zdotdir-rc\n").unwrap();
+        std::fs::write(
+            zdotdir.path().join(".zshrc"),
+            "unset HISTFILE\nprint kelp-zdotdir-rc\n",
+        )
+        .unwrap();
         let options = SpawnOptions {
-            env: vec![
-                ("ZDOTDIR".to_owned(), zdotdir.path().display().to_string()),
-                ("HISTFILE".to_owned(), "/dev/null".to_owned()),
-            ],
+            env: vec![("ZDOTDIR".to_owned(), zdotdir.path().display().to_string())],
             ..SpawnOptions::default()
         };
         let pane = Pane::spawn(Box::new(core), SIZE, options, gate, listener).unwrap();
