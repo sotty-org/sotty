@@ -80,6 +80,20 @@ fn cases() -> Vec<(&'static str, String)> {
         ),
         f("print_emoji_vs16_mid", "\x1b[1;3H012\u{2764}\u{fe0f}x"),
         f("print_rep", "\x1b[1;3Ha\x1b[10b"),
+        // 右边距上放不下的宽字符留下一个默认样式的占位格，带着当时的超链接；清行以后链接也要清掉
+        //（复查员在 5902afac 上发现，占位格不推行的 len）。
+        c(
+            "link_on_margin_spacer_el",
+            "\x1b[?69h\x1b[;4s\x1b]8;;http://b\x1b\\中e中\x1b]8;;\x1b\\\x1b[1;1H\x1b[2K",
+        ),
+        c(
+            "link_on_margin_spacer_ed",
+            "\x1b[?69h\x1b[;4s\x1b]8;;http://b\x1b\\中e中\x1b]8;;\x1b\\\x1b[2J",
+        ),
+        c(
+            "link_on_margin_spacer_el_after_69l",
+            "\x1b[?69h\x1b[;4s\x1b]8;;http://b\x1b\\中e中\x1b]8;;\x1b\\\x1b[?69l\x1b[1;1H\x1b[K",
+        ),
         f(
             "print_link",
             "\x1b[1;3H\x1b]8;;http://a\x1b\\0123456789\x1b]8;;\x1b\\",

@@ -840,12 +840,14 @@ impl RowMut<'_> {
         true
     }
 
-    /// 给 `col`（已经写好字符）挂上超链接。
+    /// 给 `col`（已经写好字符）挂上超链接。行的 len 推到这一格：默认样式的空格子（例如右边距上的
+    /// 占位格）`set` 时不推 len，不推的话清行时漏掉它，链接留在旁表里。
     #[inline]
     pub(crate) fn set_link(&mut self, col: usize, id: u32) {
         self.cells[col].set_link_bit(true);
         self.side.links.insert(self.off + col as u32, id);
         self.row.flags.insert(RowFlags::LINK);
+        self.extend_len(col + 1);
     }
 
     /// `col` 上首码点之后的其余码点。
