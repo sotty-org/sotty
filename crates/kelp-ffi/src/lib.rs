@@ -30,6 +30,9 @@ fn entry<R>(name: &'static str, fallback: R, f: impl FnOnce() -> R) -> R {
         error!("{name} called off the main thread; ignored");
         return fallback;
     }
+    // Swift 调进来时（包括在效果回调里调 kelp_dialog_result）Rust 不该拿着内核的锁：那说明
+    // 有一处拿着锁调了 Swift。
+    host::assert_no_kernel_lock(name);
     if cfg!(debug_assertions) {
         return f();
     }

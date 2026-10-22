@@ -1177,6 +1177,7 @@ dependencies = [
  "kelp-appcore",
  "kelp-core",
  "kelp-render",
+ "kelp-term",
  "kelp-vt",
  "libc",
  "log",

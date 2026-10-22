@@ -22,7 +22,7 @@ use kelp_core::Appearance;
 use log::{debug, error, warn};
 
 use crate::abi::{self, EffectData, KelpEffect, KelpRect, KelpString};
-use crate::host::{FfiHost, FfiWaker, HostFns};
+use crate::host::{FfiHost, FfiWaker, HostFns, assert_no_kernel_lock};
 
 /// `argv_json` 里认的键（`include/kelp.h` 的 `kelp_app_new`）。
 #[derive(Debug, Default, PartialEq)]
@@ -471,6 +471,7 @@ impl App {
     /// 交给 Swift。`data` 里的指针借自 `what`（或者是空的），回调期间有效。
     fn send(&self, win_ud: *mut c_void, tag: u32, data: EffectData, what: impl std::fmt::Debug) {
         let effect = KelpEffect { tag, data };
+        assert_no_kernel_lock("calling the host's effect");
         // SAFETY: 主线程；不借着 Session（Swift 可以调回 kelp_*）；effect 活到回调结束。
         let handled = unsafe { (self.host.effect)(self.host.ud, win_ud, &effect) };
         if !handled {
@@ -682,8 +683,7 @@ mod tests {
     unsafe extern "C" fn free(_: *mut c_void, _: KelpString) {}
     unsafe extern "C" fn write(_: *mut c_void, _: KelpString) {}
 
-    /// 不碰用户配置的 App：配置和状态都在 `dir` 里。
-    fn test_app(dir: &std::path::Path) -> App {
+    fn test_fns() -> HostFns {
         let host = KelpHost {
             wakeup: Some(wakeup),
             effect: Some(effect),
@@ -694,12 +694,17 @@ mod tests {
             free_string: Some(free),
             clipboard_write: Some(write),
         };
+        HostFns::new(&host, std::ptr::null_mut()).unwrap()
+    }
+
+    /// 不碰用户配置的 App：配置和状态都在 `dir` 里。
+    fn test_app(dir: &std::path::Path) -> App {
         let args = Args {
             config_dir: Some(dir.to_owned()),
             state_dir: Some(dir.to_owned()),
             ..Args::default()
         };
-        App::new(HostFns::new(&host, std::ptr::null_mut()).unwrap(), &args)
+        App::new(test_fns(), &args)
     }
 
     /// 同步回调（剪贴板）在借着 Session 时调用，Swift 在里面调回 kelp_* 就借不到：debug 构建
@@ -753,6 +758,31 @@ mod tests {
         let app = test_app(dir.path());
         assert!(app.note_started());
         assert!(!app.note_started());
+    }
+
+    /// 拿着终端内核的锁调 Swift：debug 构建当场 panic。
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "calling the host's effect while holding a terminal lock")]
+    fn effects_are_not_sent_under_a_terminal_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        app.with_session((), |s| s.effects().push_app(AppEffect::RequestAttention));
+        let core = kelp_term::sync::FairMutex::new(());
+        let _locked = core.lock();
+        app.flush();
+    }
+
+    /// 同步回调（剪贴板）也一样。
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "clipboard_write while holding a terminal lock")]
+    fn synchronous_callbacks_are_not_made_under_a_terminal_lock() {
+        use kelp_appcore::host::Host;
+
+        let core = kelp_term::sync::FairMutex::new(());
+        let _locked = core.lock();
+        FfiHost(test_fns()).clipboard_write("x".into());
     }
 
     /// 派发中被调回时不嵌套派发，效果留给外层（这里没有外层，留在队列里）。
