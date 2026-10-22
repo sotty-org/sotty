@@ -1175,15 +1175,15 @@ pub unsafe extern "C" fn kelp_inline_edit_ended(app: *mut App, id: u64, text: *c
     })
 }
 
-/// 窗口所在 App 的文字来源。
+/// 窗口的文字来源。
 ///
 /// # Safety
 ///
 /// 同 [`kelp_window_free`]。
 unsafe fn view_text(win: *mut Window, name: &str) -> Option<std::rc::Rc<ViewText>> {
     // SAFETY: 调用方保证。
-    let (a, _) = unsafe { window_ref(win, name) }?;
-    a.view_text()
+    let (a, id) = unsafe { window_ref(win, name) }?;
+    a.view_text(id)
 }
 
 /// # Safety

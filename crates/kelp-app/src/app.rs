@@ -361,23 +361,6 @@ impl App {
                     self.session.note_problem(problem);
                 }
             }
-            // 视图换成 kelp-platform 的子类：Services、无障碍（§3.6）和输入法的修补（§3.7）都靠它。
-            // 要在开始收键盘事件之前。
-            if let Ok(handle) = window.window_handle()
-                && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-                // SAFETY: ns_view 来自活着的窗口，在主线程上调用；退出前在 exiting 里 forget_view。
-                && let Err(err) = unsafe {
-                    let content = crate::view_content::Content(self.session.view_text());
-                    kelp_platform::extend_view(handle.ns_view, Rc::new(content))
-                }
-            {
-                let problem =
-                    format!("Services, accessibility and input method fixes are off: {err}");
-                warn!("{problem}");
-                if cfg!(debug_assertions) {
-                    self.session.note_problem(problem);
-                }
-            }
             // Dock 的 Quit、关机、注销也要先问（kelp-shell.md §7）。放在这里是为了和上面一样，
             // 失败时赶得上下面的启动提示。
             let main_tx = self.session.main_tx();
@@ -407,6 +390,24 @@ impl App {
                 window.scale_factor(),
                 ChromeMode::Drawn,
             )?;
+        }
+        // 视图换成 kelp-platform 的子类：Services、无障碍（§3.6）和输入法的修补（§3.7）都靠它。
+        // 要在开始收键盘事件之前；文字来源是窗口的，attach_window 之后才有。
+        #[cfg(target_os = "macos")]
+        if let Some(text) = self.session.view_text(id)
+            && let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用；退出前在 exiting 里 forget_view。
+            && let Err(err) = unsafe {
+                let content = crate::view_content::Content(text);
+                kelp_platform::extend_view(handle.ns_view, Rc::new(content))
+            }
+        {
+            let problem = format!("Services, accessibility and input method fixes are off: {err}");
+            warn!("{problem}");
+            if cfg!(debug_assertions) {
+                self.session.note_problem(problem);
+            }
         }
         self.window = Some(FrontWindow {
             id,

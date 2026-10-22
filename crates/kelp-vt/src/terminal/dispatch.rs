@@ -9,6 +9,9 @@ use crate::charset::Charset;
 use crate::modes::{Mode, ModeSet};
 use crate::parser::{Params, Perform};
 
+/// DA1 的应答：VT220、ANSI 颜色、剪贴板。
+const DA1: &[u8] = b"\x1b[?62;22;52c";
+
 /// 第 `i` 个参数（只看第一级），缺省或为 0 时取 `default`。
 fn param(params: &Params, i: usize, default: u16) -> u16 {
     match params.iter().nth(i).and_then(|p| p.first().copied()) {
@@ -18,7 +21,7 @@ fn param(params: &Params, i: usize, default: u16) -> u16 {
 }
 
 /// 第 `i` 个参数，0 保留为 0（ED、EL、TBC、DSR 这类 0 有意义的）。
-fn param0(params: &Params, i: usize) -> u16 {
+pub(super) fn param0(params: &Params, i: usize) -> u16 {
     params
         .iter()
         .nth(i)
@@ -66,6 +69,8 @@ impl Perform for State {
             ([], b'N') => self.screen_mut().charsets.single_shift = Some(2),
             ([], b'O') => self.screen_mut().charsets.single_shift = Some(3),
             ([], b'c') => self.full_reset(),
+            // DECID：DA1 的旧写法，xterm 和 libghostty 都按 DA1 答。
+            ([], b'Z') => self.reply(DA1),
             ([], b'=') => self.keypad_app = true,
             ([], b'>') => self.keypad_app = false,
             ([i @ (b'(' | b')' | b'*' | b'+')], f) => {
@@ -121,7 +126,7 @@ impl Perform for State {
             ([], 'X') => self.erase_chars(p1()),
             ([], 'Z') => self.back_tab(p1()),
             ([], 'b') => self.repeat(p1()),
-            ([], 'c') if param0(params, 0) == 0 => self.reply(b"\x1b[?62;22;52c"),
+            ([], 'c') if param0(params, 0) == 0 => self.reply(DA1),
             ([b'>'], 'c') if param0(params, 0) == 0 => self.reply(b"\x1b[>1;10;0c"),
             ([], 'd') => self.goto_row(p1() - 1),
             ([], 'g') => match param0(params, 0) {
@@ -181,6 +186,8 @@ impl Perform for State {
                 op => self.window_op(op),
             },
             ([], 'u') => self.restore_cursor(),
+            ([b'*'], 'y') => self.report_checksum(params),
+            ([b'#'], 'y') => self.select_checksum(params),
             _ => {}
         }
     }
@@ -665,6 +672,7 @@ impl State {
         screen.saved = None;
         self.cursor_shape = None;
         self.cursor_blink = false;
+        self.checksum = Default::default();
         // xterm 的软重置也恢复 256 色调色板（libghostty 同样），OSC 10/11/12 的颜色不动。
         if self.palette.indexed != self.default_palette.indexed {
             self.palette.indexed = self.default_palette.indexed;
@@ -706,6 +714,7 @@ impl State {
         self.graphics.reset();
         self.apc = None;
         self.selection = None;
+        self.checksum = Default::default();
         self.full_damage = true;
     }
 

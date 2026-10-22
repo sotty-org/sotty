@@ -1096,7 +1096,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - 分工和顺序：kelp-99 那份（快照和去重、两个效果、tab 操作和反方向回调的 ABI、chrome 模式、appcore 测试）【推断】约 1 周，包含在 4a 的 2–2.5 周里，ABI 先定好就可以和 kelp-e2 的 Swift 部分并行。4a 开工前由 kelp-99 先把 ABI 草案写进 §3.6，排在分屏第 3 阶段之后（orchestrator 定）。
 - 4b 依赖 4a：每个窗口都用 4a 的 tab 栏。
 
-#### 第 4b 阶段：多窗口的模型（kelp-99 起草，kelp-f6 定，2026-10-22；还没写代码）
+#### 第 4b 阶段：多窗口的模型（kelp-99 起草，kelp-f6 定，2026-10-22；第 1 步在 dev/kelp-4b-vec）
 
 现状【事实，main d256f808】：
 - Session 只有一个窗口：`window: Option<WindowState>`。非测试代码里 `self.window` 出现约 110 次，分在约 85 个函数里。
@@ -1148,6 +1148,19 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - ⌘= 和 ⌘-（`font_size`）照旧改整个 app（kelp-f6 定）。
 
 做法：先做一步行为不变的重构，`Option` → `Vec`，`self.window` 的用处改成按 id 取，入口方法用自己的 `win`；单窗口的测试全部照过。之后再放开第二个窗口。
+
+【已做，第 1 步】分两层：
+- `WindowState` 是窗口自己的模型，就是上面列的 tab、侧栏、指针和手势、闪烁、`view_text`；
+- 里面的 `view: Option<View>` 是接上的视图，即原来的 `WindowState`：渲染器、布局、sheet、画帧用的缓存。
+- 生产代码里 `view` 总是 Some（`attach_window` 建）。没有视图的窗口只能用 cfg(test) 的 `headless_window` 建，不开窗口也能测 tab 和 pane。生产代码取视图只走 `Windows::view`、`view_mut`，None 时按"没有这个窗口"返回，不 unwrap。
+- 还不带窗口的入口先落在第一个窗口上：菜单命令、菜单校验、`active_core`、退出确认、提示、`start` 开第一个 tab、帧测量。窗口失焦时 `held_keys` 仍然全部松开。这几处代码里注明第 2 步改。
+- `detach_window` 把窗口连同它的 tab 列表一起去掉，pane 留到 `shutdown`（现在接着就是退出）。
+- 没有测试（第 1 步的变异核对漏掉，kelp-f6 定第 2 步碰到时再补）：
+  - PTY 的 Wakeup 落在窗口的活动 tab 时重启光标闪烁（`w.blink.activity`），去掉它测试照过；
+  - `tick` 里拖选区自动滚动的到点判断（`autoscroll_at` 和 `now` 比），改成反向比较测试照过。
+  - 窗口失焦时清掉拖到一半的 tab（`tab_drag`），去掉测试照过（a5b 复查）；
+  - `timers()` 算进各窗口的 `blink_wake_at`，漏掉测试照过（a5b 复查）。
+- 第 2 步允许单独关一个窗口以后，`busy_tab_count` 要重新看：现在只数还在窗口里的 tab，窗口 detach 以后它的 tab 不算进退出确认（a5b 复查）。现在没有影响：Swift 只在 applicationWillTerminate 里释放窗口。
 
 **2. 新建窗口：`NEW_WINDOW`**
 

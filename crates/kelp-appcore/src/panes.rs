@@ -173,11 +173,11 @@ impl<P> Panes<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tabs::TabList;
+    use crate::tabs::TabIds;
 
     fn two_tabs() -> (TabId, TabId) {
-        let mut tabs = TabList::default();
-        (tabs.open(), tabs.open())
+        let mut tabs = TabIds::default();
+        (tabs.alloc(), tabs.alloc())
     }
 
     #[test]

@@ -13,7 +13,7 @@ fn term() -> Terminal {
     Terminal::new(config())
 }
 
-fn config() -> TermConfig {
+pub(super) fn config() -> TermConfig {
     TermConfig {
         size: GridSize {
             cols: 20,
@@ -43,6 +43,8 @@ fn replies(t: &mut Terminal, input: &str) -> String {
 fn device_attributes_and_version() {
     let mut t = term();
     assert_eq!(replies(&mut t, "\x1b[c"), "\x1b[?62;22;52c");
+    // DECID 和 DA1 一样答。
+    assert_eq!(replies(&mut t, "\x1bZ"), "\x1b[?62;22;52c");
     assert_eq!(replies(&mut t, "\x1b[>c"), "\x1b[>1;10;0c");
     assert_eq!(replies(&mut t, "\x1b[>q"), "\x1bP>|Kelp 0.1.0\x1b\\");
 }

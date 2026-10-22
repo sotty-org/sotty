@@ -246,6 +246,21 @@ impl Ghostty {
         }
     }
 
+    /// 应答 DECRQCRA（默认不应答，关着时 XTCHECKSUM 也忽略）。
+    pub fn set_checksum_reports(&mut self, on: bool) {
+        // SAFETY: 输入类型是 bool*。
+        unsafe {
+            check(
+                ghostty_terminal_set(
+                    self.t,
+                    GHOSTTY_TERMINAL_OPT_XT_CHECKSUM_REPORT,
+                    &on as *const bool as *const c_void,
+                ),
+                "ghostty_terminal_set",
+            )
+        }
+    }
+
     fn kitty(&self) -> GhosttyKittyGraphics {
         // SAFETY: 输出类型是 GhosttyKittyGraphics*。
         unsafe { self.get::<GhosttyKittyGraphics>(GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS) }
