@@ -1408,11 +1408,14 @@ impl Session {
         self.redraw();
     }
 
-    /// 把侧栏状态写进状态文件。写不了只记日志：下次启动回到配置的宽度。
+    /// 把侧栏状态写进状态文件。写不了只记日志：下次启动回到配置的宽度。目录别人能改时
+    /// state_file 自己记过一次，这里不再记。
     fn save_sidebar(&self) {
         let Some(path) = &self.state_path else { return };
         let state = state_file::State::new(self.sidebar, self.config.window.sidebar_width);
-        if let Err(err) = state_file::save(path, &state) {
+        if let Err(err) = state_file::save(path, &state)
+            && !state_file::is_untrusted(&err)
+        {
             warn!("could not write {}: {err}", path.display());
         }
     }
