@@ -33,7 +33,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 9
+#define KELP_ABI_VERSION 10
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
