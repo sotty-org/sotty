@@ -10804,6 +10804,73 @@ mod tests {
             .main_message(MainMsg::InlineEditEnded { id, text: None });
     }
 
+    /// 端到端（真 kelp-vt、真 PTY）：Claude Code 风格的标题，先 `Claude Code`，过一会儿换成
+    /// 会话主题，主题那一条是单独的一块输出，之后不再有输出（录制 claude-2.kelprec 里就是这样，
+    /// 2.1.304 的 OSC 0 以 BEL 结尾，前后不在同步更新块里）。tab 上显示的要是主题。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_agent_title_set_after_the_last_output_reaches_the_tab() {
+        let clip = clipboard();
+        let (tx, wakes) = mpsc::channel();
+        let mut h = offscreen(session(&clip, Arc::new(ChanWake(tx))));
+        let script = r"printf '\033]0;Claude Code\007'; sleep 0.2; printf 'hi\r\n'; sleep 0.2; printf '\033]0;\342\234\263 Respond to greeting | henrylo\007'; exec sleep 30";
+        let tab = open_vt_tab(&mut h.app, script);
+        let want = "Respond to greeting | henrylo";
+        let label = |app: &Session| {
+            let model = app.tab_bar_model();
+            let i = app.tabs.iter().position(|id| id == tab).unwrap();
+            model.tabs[i].title.clone()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while label(&h.app) != want {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if wakes.recv_timeout(left).is_err() {
+                panic!("the tab stayed at {:?}, saw {seen:?}", label(&h.app));
+            }
+            h.app.process_main_queue();
+            let now = label(&h.app);
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+        }
+        assert!(seen.contains(&"Claude Code".to_owned()), "{seen:?}");
+    }
+
+    /// 开一个 tab 并切过去，内核是真的 kelp-vt，子进程是 `/bin/sh -c script`（不读用户的 rc、
+    /// 不写 shell 历史）。
+    #[cfg(unix)]
+    fn open_vt_tab(app: &mut Session, script: &str) -> TabId {
+        let tab = app.tabs.open();
+        let grid = GridSize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        };
+        let config = crate::setup::term_config(
+            grid,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let gate = WakeupGate::default();
+        let pane_id = app.panes.alloc();
+        let listener = ProxyListener {
+            pane: pane_id,
+            main_tx: app.main_tx.clone(),
+            gate: gate.clone(),
+        };
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let pane = Pane::spawn(core, grid, options, gate, listener).unwrap();
+        app.panes.add_tab(tab, pane_id, pane);
+        tab
+    }
+
     /// 程序把同样的标题又发了一遍（shell 每次出提示符都发）：窗口标题不重设。变了照常设。
     #[test]
     #[cfg(target_os = "macos")]
