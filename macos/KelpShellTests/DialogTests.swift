@@ -85,6 +85,21 @@ final class DialogTests: XCTestCase {
         XCTAssertEqual(reports.map(\.1), [.cancelled])
     }
 
+    /// 挂着的是自己刚收起的 sheet 时等它离开，不当场答成取消（DISMISS 后紧接着来的确认）；
+    /// 挂着别人的 sheet、或者窗口不在屏幕上时当场回报。
+    func testPlacement() {
+        typealias P = DialogPresenter
+        let ours = NSWindow()
+        let other = NSWindow()
+        XCTAssertEqual(P.placement(onScreen: true, attached: nil, ours: ours), .attach)
+        XCTAssertEqual(P.placement(onScreen: true, attached: nil, ours: nil), .attach)
+        XCTAssertEqual(P.placement(onScreen: true, attached: ours, ours: ours), .wait)
+        XCTAssertEqual(P.placement(onScreen: true, attached: other, ours: ours), .refuse)
+        XCTAssertEqual(P.placement(onScreen: true, attached: other, ours: nil), .refuse)
+        XCTAssertEqual(P.placement(onScreen: false, attached: nil, ours: nil), .refuse)
+        XCTAssertEqual(P.placement(onScreen: false, attached: ours, ours: ours), .refuse)
+    }
+
     func testDismissingNothingReportsNothing() {
         presenter.dismiss(id: 1)
         presenter.dismissAll()

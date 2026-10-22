@@ -26,22 +26,48 @@ struct DialogSpec: Decodable, Equatable {
 }
 
 @MainActor
-final class DialogPresenter {
+final class DialogPresenter: NSObject {
     /// 收起时回报给 Rust 的结果：确认框是 confirmed 或 cancelled，提示是 ended。
     enum Outcome: Equatable {
         case confirmed, cancelled, ended
     }
 
+    /// 新来的 dialog 怎么办。
+    enum Placement: Equatable {
+        /// 挂上。
+        case attach
+        /// 挂着的是自己刚收起的 sheet（DISMISS 之后，或者用户刚点了按钮），收起动画还没完：
+        /// 等它真的离开窗口再挂，免得把紧接着来的确认（比如粘贴确认换成退出确认）当场答成取消。
+        case wait
+        /// 挂不上，当场回报。
+        case refuse
+    }
+
     private let window: NSWindow
     private let report: (UInt64, Outcome) -> Void
     private var current: (id: UInt64, alert: NSAlert)?
+    /// 最近一次挂上的 sheet，收起以后到真的离开窗口之前，靠它认出是自己的。强引用：NSAlert
+    /// 在完成回调之后可能先被释放，它的窗口还在收起。
+    private var lastSheet: NSWindow?
+    /// 等 lastSheet 离开窗口再挂的那个。
+    private var pending: (id: UInt64, spec: DialogSpec)?
 
     init(window: NSWindow, report: @escaping (UInt64, Outcome) -> Void) {
         self.window = window
         self.report = report
+        super.init()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(sheetDidEnd), name: NSWindow.didEndSheetNotification,
+            object: window)
     }
 
-    /// 挂一个 sheet。挂不上（窗口不在屏幕上、已经挂着别的 sheet、JSON 不对）时当场回报：确认框
+    static func placement(onScreen: Bool, attached: NSWindow?, ours: NSWindow?) -> Placement {
+        guard onScreen else { return .refuse }
+        guard let attached else { return .attach }
+        return attached === ours ? .wait : .refuse
+    }
+
+    /// 挂一个 sheet。挂不上（窗口不在屏幕上、挂着别人的 sheet、JSON 不对）时当场回报：确认框
     /// 当作取消。
     func show(id: UInt64, json: Data) {
         guard let spec = DialogSpec(json: json) else {
@@ -50,12 +76,30 @@ final class DialogPresenter {
             report(id, .cancelled)
             return
         }
-        guard window.isVisible || window.isMiniaturized, window.attachedSheet == nil else {
-            report(id, spec.kind == .confirm ? .cancelled : .ended)
-            return
+        // Rust 一个窗口同时只发一个；万一还有在等的，它已经过时了。
+        if let old = pending {
+            pending = nil
+            report(old.id, old.spec.kind == .confirm ? .cancelled : .ended)
         }
+        place(id: id, spec: spec)
+    }
+
+    private func place(id: UInt64, spec: DialogSpec) {
+        let onScreen = window.isVisible || window.isMiniaturized
+        switch Self.placement(onScreen: onScreen, attached: window.attachedSheet, ours: lastSheet) {
+        case .attach:
+            attach(id: id, spec: spec)
+        case .wait:
+            pending = (id, spec)
+        case .refuse:
+            report(id, spec.kind == .confirm ? .cancelled : .ended)
+        }
+    }
+
+    private func attach(id: UInt64, spec: DialogSpec) {
         let alert = Self.alert(for: spec)
         current = (id, alert)
+        lastSheet = alert.window
         alert.beginSheetModal(for: window) { [weak self] response in
             MainActor.assumeIsolated {
                 self?.ended(id: id, kind: spec.kind, response: response)
@@ -63,9 +107,25 @@ final class DialogPresenter {
         }
     }
 
+    /// 窗口上的 sheet 收完了：有在等的就挂上。完成回调和这个通知谁先谁后、那时 attachedSheet
+    /// 清没清都不依赖：两处都试一次，place 自己看窗口上还挂着什么。
+    @objc private func sheetDidEnd(_ notification: Notification) {
+        retryPending()
+    }
+
+    private func retryPending() {
+        guard let (id, spec) = pending else { return }
+        pending = nil
+        place(id: id, spec: spec)
+    }
+
     /// 从程序这边收起（DISMISS_DIALOG）。Rust 已经当它取消了；完成回调照常回报一次，id 已经过期，
-    /// Rust 不理。用户刚好点了按钮、sheet 已经收起时什么也不做。
+    /// Rust 不理。还在等着没挂上的，直接丢掉。用户刚好点了按钮、sheet 已经收起时什么也不做。
     func dismiss(id: UInt64) {
+        if pending?.id == id {
+            pending = nil
+            return
+        }
         guard let current, current.id == id else { return }
         let sheet = current.alert.window
         if window.attachedSheet === sheet {
@@ -73,8 +133,9 @@ final class DialogPresenter {
         }
     }
 
-    /// 窗口要释放了：收起还挂着的 sheet。完成回调里的回报由调用方挡掉（那时已经没有窗口句柄）。
+    /// 窗口要释放了：收起还挂着的 sheet，丢掉在等的。回报由调用方挡掉（那时已经没有窗口句柄）。
     func dismissAll() {
+        pending = nil
         if let current {
             dismiss(id: current.id)
         }
@@ -85,6 +146,9 @@ final class DialogPresenter {
             current = nil
         }
         report(id, Self.outcome(kind: kind, response: response))
+        // 收起动画结束时还有 didEndSheet 通知；这里先试一次，那时 attachedSheet 已经清了的话
+        // 就不用等通知。
+        Runtime.nextTurn { [weak self] in self?.retryPending() }
     }
 
     static func outcome(kind: DialogSpec.Kind, response: NSApplication.ModalResponse)

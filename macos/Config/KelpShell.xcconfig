@@ -8,4 +8,5 @@ DEFINES_MODULE = YES
 SKIP_INSTALL = YES
 DYLIB_INSTALL_NAME_BASE = @rpath
 LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/../Frameworks @loader_path/Frameworks
-OTHER_LDFLAGS = $(inherited) $(KELP_RUST_LIB_DIR)/libkelp_ffi.a $(KELP_RUST_NATIVE_LIBS)
+// 路径加引号：仓库或 target 目录带空格时，不加引号会在空格处拆成两个参数。
+OTHER_LDFLAGS = $(inherited) "$(KELP_RUST_LIB_DIR)/libkelp_ffi.a" $(KELP_RUST_NATIVE_LIBS)

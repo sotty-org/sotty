@@ -235,6 +235,10 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
 
     /// 在 Rust 画的标题栏的拖动区按下了。这时还在 mouseDown 的处理里（kelp_window_mouse_button 的
     /// 派发），NSApp.currentEvent 就是这次按下：双击按系统设置缩放或最小化，否则开始拖窗口。
+    ///
+    /// 拖动和缩放都放到下一轮、派发之外做：performDrag 可能要跑完整个拖动的 tracking loop 才返回，
+    /// 在派发里调的话，拖动期间 Rust 的效果都排在这次派发后面，内容停住；这期间跑到的 QUIT 块
+    /// 也会在派发途中释放 app。下一轮在 mouseDown 处理完之后、取下一个事件之前，鼠标还按着。
     private func titlebarPress() {
         guard !window.styleMask.contains(.fullScreen),
             let event = NSApp.currentEvent,
@@ -242,6 +246,10 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             event.window === window,
             !event.modifierFlags.contains(.control)
         else { return }
+        Runtime.nextTurn { [weak self] in self?.titlebarAction(for: event) }
+    }
+
+    private func titlebarAction(for event: NSEvent) {
         if event.clickCount == 2 {
             switch Self.doubleClickAction() {
             case "Minimize": window.miniaturize(nil)

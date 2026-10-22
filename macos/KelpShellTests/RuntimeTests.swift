@@ -82,4 +82,26 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(quits, 1, "only once")
         XCTAssertTrue(controller.window.delegate === controller, "the window stays open")
     }
+
+    /// REPLY_TERMINATE 的答复也在下一轮做（ok 时 AppKit 接着调 applicationWillTerminate），而且
+    /// 要在 modalPanel mode 里跑得到：返回 later 以后 AppKit 在这个 mode 里等答复。
+    func testTheTerminateReplyComesOnTheNextTurn() throws {
+        let (runtime, _) = try open()
+        defer { runtime.shutdown() }
+        var replies: [Bool] = []
+        runtime.replyToTerminate = { replies.append($0) }
+        for ok in [true, false] {
+            var effect = kelp_effect_s()
+            effect.tag = UInt32(KELP_EFFECT_REPLY_TERMINATE.rawValue)
+            effect.data.ok = ok
+            XCTAssertTrue(runtime.handle(appEffect: effect))
+        }
+        XCTAssertEqual(replies, [], "not inside the effect dispatch")
+        let modalPanel = CFRunLoopMode(RunLoop.Mode.modalPanel.rawValue as CFString)
+        let deadline = Date(timeIntervalSinceNow: 2)
+        while replies.count < 2 && Date() < deadline {
+            _ = CFRunLoopRunInMode(modalPanel, 0.05, false)
+        }
+        XCTAssertEqual(replies, [true, false])
+    }
 }

@@ -70,6 +70,39 @@ final class TickDriverTests: XCTestCase {
         XCTAssertEqual(ticks, 1)
     }
 
+    /// run loop 睡着（长超时）时，别的线程 signal 要把它叫醒：只 signal 不 CFRunLoopWakeUp 的话，
+    /// 要睡到超时才 tick。中途被别的 source 叫醒就接着睡，看总共用了多久。
+    func testSignalFromAnotherThreadWakesASleepingLoop() {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { [driver] in driver!.signal() }
+        XCTAssertLessThan(sleepUntilTicked(Self.modalPanel), 1)
+        XCTAssertEqual(ticks, 1)
+    }
+
+    func testNextTurnFromAnotherThreadWakesASleepingLoop() {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { [unowned self] in
+            Runtime.nextTurn { [unowned self] in ticks += 1 }
+        }
+        XCTAssertLessThan(sleepUntilTicked(Self.modalPanel), 1)
+        XCTAssertEqual(ticks, 1)
+    }
+
+    /// 每次都以 2 秒超时跑 run loop，直到 tick 过；返回用了多少秒。tick 时停下 run loop：
+    /// perform block 不算 source，CFRunLoopRunInMode 不会因为它返回。
+    func sleepUntilTicked(_ mode: CFRunLoopMode) -> TimeInterval {
+        let start = Date()
+        let stop = CFRunLoopObserverCreateWithHandler(
+            nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 0
+        ) { [unowned self] _, _ in
+            if ticks > 0 { CFRunLoopStop(CFRunLoopGetMain()) }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), stop, mode)
+        defer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), stop, mode) }
+        while ticks == 0 && Date().timeIntervalSince(start) < 3 {
+            _ = CFRunLoopRunInMode(mode, 2, false)
+        }
+        return Date().timeIntervalSince(start)
+    }
+
     func testNoTickAfterInvalidate() {
         driver.schedule(after: 0)
         driver.signal()

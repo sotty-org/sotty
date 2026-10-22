@@ -16,8 +16,17 @@ final class Runtime {
     private(set) var app: kelp_app_t?
     let context = HostContext()
     private(set) var windows: [TerminalWindowController] = []
-    /// QUIT 时调。测试换成记录调用的闭包：真的 terminate 会把 xctest 进程退掉。
+    /// QUIT、REPLY_TERMINATE 时调。测试换成记录调用的闭包：真的 terminate 会把 xctest 进程退掉。
     var terminate: @MainActor () -> Void = { NSApp.terminate(nil) }
+    var replyToTerminate: @MainActor (Bool) -> Void = {
+        NSApp.reply(toApplicationShouldTerminate: $0)
+    }
+
+    /// 忘了 shutdown 就释放的话，Rust 的后台线程之后调 wakeup 会碰到已经释放的 HostContext。
+    deinit {
+        let freed = app == nil
+        assert(freed, "Runtime released without shutdown()")
+    }
 
     /// 建 app。kelp_app_new 失败时返回 nil（原因 Rust 写进日志）。ABI 版本由调用方先比过。
     init?(argvJSON: String) {
@@ -112,7 +121,8 @@ final class Runtime {
             // 答复 applicationShouldTerminate 返回的 later。ok 时 AppKit 接着调
             // applicationWillTerminate，同样不能在派发途中。
             let ok = effect.data.ok
-            Self.nextTurn { NSApp.reply(toApplicationShouldTerminate: ok) }
+            let reply = replyToTerminate
+            Self.nextTurn { reply(ok) }
         case KELP_EFFECT_ACTIVATE:
             NSApp.activate()
         case KELP_EFFECT_DOCK_BADGE:

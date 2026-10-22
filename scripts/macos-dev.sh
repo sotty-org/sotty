@@ -100,7 +100,19 @@ xcode=(
 )
 case $action in
     build) "${xcode[@]}" build ;;
-    test) "${xcode[@]}" test ;;
+    test)
+        # -quiet 只打印失败，结束时从 result bundle 里取个数打印出来。
+        results="$target/xcode/TestResults.xcresult"
+        rm -rf "$results"
+        status=0
+        "${xcode[@]}" -resultBundlePath "$results" test || status=$?
+        summary="$target/xcode/test-summary.json"
+        if xcrun xcresulttool get test-results summary --path "$results" >"$summary" 2>/dev/null; then
+            count() { plutil -extract "$1" raw -o - "$summary"; }
+            echo "$(count passedTests) passed, $(count failedTests) failed, $(count skippedTests) skipped"
+        fi
+        exit "$status"
+        ;;
     run)
         "${xcode[@]}" build
         exec "$target/xcode/$config/Kelp.app/Contents/MacOS/Kelp"
