@@ -481,6 +481,16 @@ status = "decided"
 found_by = "A1（tests/dcs.rs）"
 
 [[divergence]]
+id = "xtgettcap-duplicate-names"
+sequence = '\eP+q<Setulc 的十六进制>;<同一个>;...\e\\（1 MiB 的请求塞满同一个名字）'
+ghostty = "每个名字都答一条，重复的也答"
+alacritty = "不支持 DCS"
+kelp = "own"
+reason = "同一条请求里每个名字只答一次，一条请求的应答最多是整张表各一条（不到 1.4 KB）。按 libghostty 的做法，1 MiB 的请求能换来约 11.8 MB 的应答（ac7 实测放大 11 倍）；cat 一个这样的文件，应答就堆在 Kelp 的内存里（kelp-term 的写队列没有上限）。程序不会重复问同一个名字，正常使用看不出差别（terminal/tests.rs xtgettcap_answers_each_name_once_per_request）"
+status = "decided"
+found_by = "ac7 复查 A1"
+
+[[divergence]]
 id = "cursor-blink-default"
 sequence = '\e[2 q\e[0 q（以及 RIS、DECSTR）'
 ghostty = "有默认闪烁这个输入（default_cursor_blink，嵌入方配置，默认 false）。DECSCUSR 0、RIS、DECSTR 都回到配置的默认形状和默认闪烁"

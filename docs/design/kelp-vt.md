@@ -70,7 +70,7 @@ kelp-vt-difftest（测试 crate，不进产品）
 | P-1 批量打印 | `Perform::print_str(&str)`，默认实现逐 char 调 `print`。Ground 快路径把一整段不含控制字符的文本交给 kelp-vt | 让内核可以对 ASCII 段做"整段写入当前行"的快路径（§3.4） |
 | P-2 APC | 新增 `apc_start/apc_put/apc_end` 回调，替代直接丢弃 | 为 kitty graphics（P2）预留；P2 之前收到的 APC 直接丢弃 |
 | P-3 OSC 上限 | std 下 `osc_raw` 也加上可配置上限（`Parser::set_osc_limit`，默认 1 MiB；内核按 `ClipboardPolicy::max_bytes` 换算 OSC 52 需要的长度后设置，不再给 OSC 52 单独开口子），超限后丢弃整条 OSC。实现时顺带修了上游丢掉第 16 个 `;` 之后内容的问题 | 防止内存 DoS；与 OSC 7501 规范"长度超限整条丢弃"的语义一致 |
-| P-7 DCS 高字节 | DCS 正文里的 0x80–0xFF 全部交给 `put`，0x9C 也不再当 ST；DCS 只在 ESC、CAN、SUB 处结束，和 APC 一样。上游把 0x9C 当 ST、把其余高字节丢掉 | 正文里的 UTF-8 不被截断（"Ü" 是 0xC3 0x9C），和 libghostty 的 `parse_table.zig` 一致 |
+| P-7 DCS 高字节 | DCS 正文里的 0x80–0xFF 全部交给 `put`，0x9C 也不再当 ST；DCS 只在 ESC、CAN、SUB 处结束，和 APC 一样。上游把 0x9C 当 ST、把其余高字节丢掉 | 正文里的 UTF-8 不被截断（"Ü" 是 0xC3 0x9C），和 libghostty 的 `parse_table.zig` 一致。代价：用 8 位 ST 结束的 DCS 不再结束，后面的正文一直被吞到下一个 ESC，libghostty 也这样（`parse_table.zig` 259 行） |
 
 P-4 到 P-6 见 `crates/kelp-vt/src/parser/README.md`。
 

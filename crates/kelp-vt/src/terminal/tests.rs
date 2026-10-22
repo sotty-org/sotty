@@ -160,6 +160,208 @@ fn xtgettcap_over_the_limit_is_dropped() {
     );
 }
 
+/// 同一条请求里重复的名字只答一次：1 MiB 的请求塞满同一个名字，应答还是一条；整张表各问两遍，
+/// 应答和各问一遍一样，不超过 1.4 KB。
+#[test]
+fn xtgettcap_answers_each_name_once_per_request() {
+    let mut t = term();
+    let one = replies(&mut t, &format!("\x1bP+q{}\x1b\\", hex("Setulc")));
+    let name = format!("{};", hex("Setulc"));
+    let many = name.repeat(((1 << 20) - 1) / name.len());
+    assert_eq!(replies(&mut t, &format!("\x1bP+q{many}\x1b\\")), one);
+
+    let names: Vec<_> = super::tcap::CAPS.iter().map(|(n, _)| hex(n)).collect();
+    let all = replies(&mut t, &format!("\x1bP+q{}\x1b\\", names.join(";")));
+    let twice = format!("{0};{0}", names.join(";"));
+    assert_eq!(replies(&mut t, &format!("\x1bP+q{twice}\x1b\\")), all);
+    assert!(all.len() < 1400, "{}", all.len());
+    // 下一条请求重新算。
+    assert_eq!(
+        replies(&mut t, &format!("\x1bP+q{}\x1b\\", hex("Setulc"))),
+        one
+    );
+}
+
+/// `tparm` 的参数。
+#[derive(Clone)]
+enum Param {
+    Int(i64),
+    Str(&'static str),
+}
+
+/// 只实现能力表里用到的 tparm：`%p` `%d` `%s` `%{n}` `%i` 算术、`%? %t %e %;`。转义只认 `\E`
+/// 和三位八进制。
+fn tparm(src: &str, params: &[Param]) -> Vec<u8> {
+    use Param::{Int, Str};
+    let mut b = Vec::new();
+    let s = src.as_bytes();
+    let mut i = 0;
+    while i < s.len() {
+        match (s[i], s.get(i + 1)) {
+            (b'\\', Some(b'E')) => {
+                b.push(0x1b);
+                i += 2;
+            }
+            (b'\\', Some(b'0'..=b'7')) => {
+                b.push(u8::from_str_radix(&src[i + 1..i + 4], 8).unwrap());
+                i += 4;
+            }
+            (c, _) => {
+                b.push(c);
+                i += 1;
+            }
+        }
+    }
+    // 跳到同一层的 `%e`（`to_else`）或 `%;`。
+    let skip = |mut i: usize, to_else: bool| {
+        let mut depth = 0;
+        while i + 1 < b.len() {
+            if b[i] != b'%' {
+                i += 1;
+                continue;
+            }
+            i += 2;
+            match b[i - 1] {
+                b'?' => depth += 1,
+                b';' if depth == 0 => return i,
+                b';' => depth -= 1,
+                b'e' if depth == 0 && to_else => return i,
+                _ => {}
+            }
+        }
+        i
+    };
+    let mut params = params.to_vec();
+    let mut stack = Vec::new();
+    let int = |p: Option<Param>| match p {
+        Some(Int(v)) => v,
+        _ => panic!("要整数"),
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let c = b[i + 1];
+        i += 2;
+        match c {
+            b'p' => {
+                stack.push(params[(b[i] - b'1') as usize].clone());
+                i += 1;
+            }
+            b'd' => out.extend(int(stack.pop()).to_string().bytes()),
+            b's' => match stack.pop() {
+                Some(Str(s)) => out.extend(s.bytes()),
+                _ => panic!("要字符串"),
+            },
+            b'{' => {
+                let end = i + b[i..].iter().position(|&x| x == b'}').unwrap();
+                let n = std::str::from_utf8(&b[i..end]).unwrap().parse().unwrap();
+                stack.push(Int(n));
+                i = end + 1;
+            }
+            b'/' | b'&' | b'-' | b'+' => {
+                let (y, x) = (int(stack.pop()), int(stack.pop()));
+                stack.push(Int(match c {
+                    b'/' => x / y,
+                    b'&' => x & y,
+                    b'-' => x - y,
+                    _ => x + y,
+                }));
+            }
+            b'i' => {
+                for p in params.iter_mut().take(2) {
+                    if let Int(v) = p {
+                        *v += 1;
+                    }
+                }
+            }
+            b'?' | b';' => {}
+            b't' if int(stack.pop()) == 0 => i = skip(i, true),
+            b't' => {}
+            b'e' => i = skip(i, false),
+            _ => panic!("不支持 %{}", c as char),
+        }
+    }
+    out
+}
+
+/// 能力表的值展开以后喂回 kelp-vt，效果和能力的含义一致；应答解回来和表一致。
+#[test]
+fn xtgettcap_values_work_when_fed_back() {
+    use Param::{Int, Str};
+    use kelp_core::{ClipboardKind, ColorKind};
+    let unhex = |h: &str| -> String {
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap() as char)
+            .collect()
+    };
+    let mut t = term();
+    for (name, value) in super::tcap::CAPS {
+        let r = replies(&mut t, &format!("\x1bP+q{}\x1b\\", hex(name)));
+        let body = r
+            .strip_prefix("\x1bP1+r")
+            .unwrap()
+            .strip_suffix("\x1b\\")
+            .unwrap();
+        let (k, v) = match body.split_once('=') {
+            Some((k, v)) => (k, Some(unhex(v))),
+            None => (body, None),
+        };
+        assert_eq!(unhex(k), *name);
+        assert_eq!(v.as_deref(), *value, "{name}");
+    }
+    let cap = |name: &str| {
+        let (_, v) = super::tcap::CAPS.iter().find(|(n, _)| *n == name).unwrap();
+        v.unwrap()
+    };
+    let feed = |t: &mut Terminal, b: &[u8]| t.advance(b, Instant::now());
+
+    feed(&mut t, &tparm(cap("setrgbf"), &[Int(10), Int(20), Int(30)]));
+    feed(&mut t, &tparm(cap("setrgbb"), &[Int(1), Int(2), Int(255)]));
+    let pen = &t.st.screen().cursor.pen;
+    assert!(matches!(pen.fg.kind(), ColorKind::Rgb(c) if (c.r, c.g, c.b) == (10, 20, 30)));
+    assert!(matches!(pen.bg.kind(), ColorKind::Rgb(c) if (c.r, c.g, c.b) == (1, 2, 255)));
+
+    for n in 0..=5 {
+        feed(&mut t, b"\x1b[0m");
+        feed(&mut t, &tparm(cap("Smulx"), &[Int(n)]));
+        assert_eq!(t.st.screen().cursor.pen.flags.underline() as i64, n);
+    }
+
+    feed(&mut t, &tparm(cap("Setulc"), &[Int(0x0a141e)]));
+    let ul = t.st.screen().cursor.pen.underline_color.kind();
+    assert!(matches!(ul, ColorKind::Rgb(c) if (c.r, c.g, c.b) == (10, 20, 30)));
+
+    feed(&mut t, &tparm(cap("Sync"), &[Int(1)]));
+    assert_eq!(replies(&mut t, "\x1b[?2026$p"), "\x1b[?2026;1$y");
+    feed(&mut t, &tparm(cap("Sync"), &[Int(2)]));
+    assert_eq!(replies(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
+
+    // hpa 的参数从 0 数。
+    feed(&mut t, b"\x1b[3;1H");
+    feed(&mut t, &tparm(cap("hpa"), &[Int(4)]));
+    assert_eq!(replies(&mut t, "\x1b[6n"), "\x1b[3;5R");
+
+    let mut t = term();
+    feed(&mut t, b"A\r\nB\r\nC");
+    feed(&mut t, &tparm(cap("indn"), &[Int(2)]));
+    assert_eq!(row0_texts(&mut t), ["C"]);
+
+    let s = tparm(cap("Ms"), &[Str("c"), Str("aGk=")]);
+    assert_eq!(
+        events(&mut term(), &s),
+        [TermEvent::ClipboardStore {
+            kind: ClipboardKind::Clipboard,
+            data: b"hi".to_vec(),
+        }]
+    );
+}
+
 /// DECRQSS。SGR 的写法由 kelp-vt-difftest 对照 libghostty；这里核对其余几项和不认识的。
 #[test]
 fn decrqss() {
