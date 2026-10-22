@@ -153,7 +153,7 @@
   - Swift 外壳把 bundle 的 Resources 目录交进来（`Paths::from_host`），用它下面的 `shell-integration/zsh`，不合格不回退；
   - winit 前端按可执行文件的位置推断（`Paths::infer`）：
     1. 可执行文件在 `*.app/Contents/MacOS/` 里时，用 `../Resources/shell-integration/zsh`。`scripts/package-macos.sh` 负责把目录拷进 `Contents/Resources/`；
-    2. 否则，debug 构建用编译时的 `env!("CARGO_MANIFEST_DIR")/shell-integration/zsh`（`cargo run`、测试）；release 构建没有这条回退，二进制里不带本机路径；
+    2. 否则用编译时的 `env!("CARGO_MANIFEST_DIR")/shell-integration/zsh`（`cargo run`，包括 `--release`，以及测试）；打包构建（`package-macos.sh` 设 `KELP_PACKAGED=1`）没有这条回退，二进制里不带本机路径；
   - 都找不到就不注入，写一条 warn 日志，不弹提示。
   - 【备选】把脚本用 `include_str!` 编进二进制，启动时写到 `~/Library/Caches/Kelp/shell-integration/<内容哈希>/`。好处是开发版二进制挪了位置也能用，坏处是每台机器多一份缓存文件。我倾向上面的做法，和 Ghostty 的 resources 目录一样。
 - **和 spawn 的接口**（kelp-aa 的 `pane.rs`、`open_tab_in`）：

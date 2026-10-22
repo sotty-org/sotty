@@ -83,7 +83,8 @@ remap "$cargo_home/git/checkouts/" /cargo/git/checkouts/
 # cargo 不把 MACOSX_DEPLOYMENT_TARGET 算进是否重编的判断，上次按别的值编过时不会重新链接。
 # 最低版本由最后的链接决定，所以只清掉这两个 crate，依赖不用重编（rustflags 变了 cargo 自己会重编）。
 cargo clean --release -p kelp-app -p kelp-cli
-MACOSX_DEPLOYMENT_TARGET=$min_macos CARGO_ENCODED_RUSTFLAGS=$flags \
+# KELP_PACKAGED：kelp-appcore 不把开发时找 shell integration 脚本的 crate 目录编进去（paths.rs）。
+MACOSX_DEPLOYMENT_TARGET=$min_macos CARGO_ENCODED_RUSTFLAGS=$flags KELP_PACKAGED=1 \
     cargo build --release -p kelp-app -p kelp-cli
 version=$(cargo pkgid -p kelp-app | sed 's/.*[#@]//')
 

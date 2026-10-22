@@ -36,8 +36,7 @@ pub fn env(
 }
 
 /// 可执行文件在 `*.app/Contents/MacOS/` 里时用 `Contents/Resources/shell-integration/zsh`，
-/// 否则用 `fallback`（debug 构建是编译时的 crate 目录，`cargo run`、测试；release 构建没有）
-/// 下的。目录里要有 `.zshrc` 才算。
+/// 否则用 `fallback`（编译时的 crate 目录，`cargo run`、测试；打包构建没有）下的。目录里要有 `.zshrc` 才算。
 pub(crate) fn find_zsh_dir(exe: Option<&Path>, fallback: Option<&Path>) -> Option<PathBuf> {
     let bundle = exe
         .and_then(Path::parent)
@@ -145,7 +144,7 @@ mod tests {
             find_zsh_dir(None, Some(&manifest)),
             Some(manifest.join("shell-integration/zsh"))
         );
-        // release 构建没有回退：不在 .app 里就没有，在 .app 里照旧。
+        // 打包构建没有回退：不在 .app 里就没有，在 .app 里照旧。
         assert_eq!(find_zsh_dir(Some(&other_exe), None), None);
         assert_eq!(find_zsh_dir(None, None), None);
         assert_eq!(

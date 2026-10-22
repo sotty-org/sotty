@@ -18,12 +18,13 @@ pub struct Paths {
     pub cli: Option<PathBuf>,
 }
 
-/// 开发时找脚本的回退目录：编译时的 crate 目录。只在 debug 构建里编进去，release 二进制里不带
-/// 本机路径（`package-macos.sh` 的 strings 检查）。
-#[cfg(debug_assertions)]
-const CRATE_DIR: Option<&str> = Some(env!("CARGO_MANIFEST_DIR"));
-#[cfg(not(debug_assertions))]
-const CRATE_DIR: Option<&str> = None;
+/// 不在 .app 里时找脚本的回退目录：编译时的 crate 目录（`cargo run`，包括日常用的
+/// `cargo run -p kelp-app --release`，以及测试）。打包构建（`package-macos.sh` 设
+/// `KELP_PACKAGED=1`）里没有：路径字面量不进二进制，strings 检查不用放行。
+const CRATE_DIR: Option<&str> = match option_env!("KELP_PACKAGED") {
+    None => Some(env!("CARGO_MANIFEST_DIR")),
+    Some(_) => None,
+};
 
 impl Paths {
     /// 宿主给的路径：`resources_dir` 是 bundle 的 Resources 目录，脚本在它下面的
@@ -78,15 +79,15 @@ impl Paths {
     }
 
     /// 按本进程可执行文件的位置推断：在 `*.app/Contents/MacOS/` 里时脚本只认
-    /// `Contents/Resources/shell-integration/zsh`；不在 .app 里时，debug 构建用编译时 crate 目录下的，
-    /// release 构建没有。命令行工具在可执行文件同目录下找 `kelp-cli`，再找 `kelp`。
+    /// `Contents/Resources/shell-integration/zsh`；不在 .app 里时，用编译时 crate 目录下的，
+    /// 打包构建没有这条回退。命令行工具在可执行文件同目录下找 `kelp-cli`，再找 `kelp`。
     pub fn infer() -> Paths {
         let exe = std::env::current_exe().and_then(std::fs::canonicalize);
         let zsh_dir =
             crate::shell_integration::find_zsh_dir(exe.as_deref().ok(), CRATE_DIR.map(Path::new));
         if zsh_dir.is_none() {
             let why = if CRATE_DIR.is_none() {
-                " (release builds look for them only inside the app bundle)"
+                " (packaged builds look for them only inside the app bundle)"
             } else {
                 ""
             };
@@ -186,9 +187,10 @@ mod tests {
         );
     }
 
-    /// `cargo test` 是 debug 构建，不在 .app 里：脚本回退到 crate 目录下的。
+    /// 测试不在 .app 里：脚本回退到 crate 目录下的。`cargo test --release` 也一样，日常用的
+    /// release 构建不能丢掉 shell integration。
     #[test]
-    fn infer_falls_back_to_the_crate_in_debug_builds() {
+    fn infer_falls_back_to_the_crate_unless_packaged() {
         let got = Paths::infer().zsh_dir.unwrap();
         assert_eq!(
             got,
