@@ -397,6 +397,7 @@ esac
         quit_from_the_menu_asks_once(&env);
         drops_paste_escaped_paths_and_text(&env);
         native_tabs_through_the_c_abi(&env);
+        settings_through_the_c_abi(&env);
 
         assert_not_fell_through();
         // 配置和状态都在 argv_json 给的目录里，假 HOME 下面没有建出 XDG 的目录。
@@ -404,6 +405,88 @@ esac
         assert!(!home.join(".config").exists(), "wrote under ~/.config");
         assert!(!home.join(".local").exists(), "wrote under ~/.local");
         println!("ffi: ok");
+    }
+
+    /// 取回 kelp_config_* 返回的 JSON 并释放。{NULL, 0} 是 None。
+    fn config_json(s: KelpString) -> Option<serde_json::Value> {
+        if s.ptr.is_null() {
+            assert_eq!(s.len, 0);
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(s.ptr, s.len) }.to_vec();
+        unsafe { kelp_string_free(s) };
+        Some(serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn config_event(app: *mut App, event: &[u8]) -> Option<serde_json::Value> {
+        let event = CString::new(event).unwrap();
+        config_json(unsafe { kelp_config_event(app, event.as_ptr()) })
+    }
+
+    /// 设置窗口（kelp_config_*）：改设置写进 argv_json 给的配置目录；"Open Settings File" 在
+    /// 调用返回前派发 OPEN_TEXT_EDITOR；open 之前、close 之后、认不出的事件都返回 {NULL, 0}。
+    fn settings_through_the_c_abi(env: &Env) {
+        let config = env.root.join("config-settings");
+        let args = CString::new(
+            serde_json::json!({
+                "config_dir": config,
+                "state_dir": env.root.join("state-settings"),
+                "paths": {
+                    "resources_dir": env.root.join("res"),
+                    "cli_path": env.root.join("bin/kelp-cli"),
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let app = new_app_with(&args);
+        let file = config.join("config.toml");
+        let set = br#"{"action":"set","key":"font.size","value":15}"#;
+        assert_eq!(config_event(app, set), None, "an event before open");
+        assert!(!file.exists());
+
+        let opened = config_json(unsafe { kelp_config_open(app) }).unwrap();
+        assert!(opened["pages"].as_array().is_some_and(|p| !p.is_empty()));
+        assert_eq!(opened["problem"], serde_json::Value::Null);
+
+        let after = config_event(app, set).unwrap();
+        assert_ne!(after, opened);
+        assert_eq!(after["notice"], serde_json::Value::Null);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("size = 15"), "{text}");
+        assert_eq!(
+            config_event(app, br#"{"action":"refresh"}"#),
+            Some(after),
+            "refresh reads the file back"
+        );
+
+        assert_eq!(config_event(app, br#"{"action":"no_such_action"}"#), None);
+        assert_eq!(config_event(app, b"not json"), None);
+        assert_eq!(config_event(app, b"{\"action\":\"\xff\"}"), None);
+        assert_eq!(
+            config_json(unsafe { kelp_config_event(app, std::ptr::null()) }),
+            None
+        );
+
+        take_seen();
+        assert_eq!(
+            config_event(app, br#"{"action":"open_settings_file"}"#),
+            None
+        );
+        let tags: Vec<u32> = take_seen().iter().map(|s| s.tag).collect();
+        assert_eq!(tags, [EFFECT_OPEN_TEXT_EDITOR]);
+
+        unsafe { kelp_config_close(app) };
+        assert_eq!(config_event(app, set), None, "an event after close");
+        // 再打开是新的一次，读的是文件里的值。
+        let reopened = config_json(unsafe { kelp_config_open(app) }).unwrap();
+        assert_eq!(
+            reopened["pages"],
+            config_event(app, br#"{"action":"refresh"}"#).unwrap()["pages"]
+        );
+        unsafe { kelp_config_close(app) };
+        unsafe { kelp_app_free(app) };
+        take_seen();
     }
 
     /// 原生 tab 栏（KELP_CHROME_NATIVE）：建窗口时先发布局和空列表；之后每个 kelp_tab_* 调用

@@ -77,6 +77,12 @@ impl SettingsWindow {
         }
     }
 
+    /// 导入来源按这个进程的环境（HOME、XDG_CONFIG_HOME）找，给不想依赖 kelp-import 的前端用
+    /// （kelp-ffi）。`path` 同 [`SettingsWindow::new`]。
+    pub fn current(path: Option<PathBuf>) -> SettingsWindow {
+        SettingsWindow::new(Env::current(), path)
+    }
+
     /// 处理界面发来的事件（JSON）。`now` 给 Import 的备份起名。
     pub fn handle(&mut self, json: &str, now: SystemTime) -> Effect {
         let event: Value = serde_json::from_str(json).unwrap_or_default();

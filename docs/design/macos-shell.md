@@ -694,7 +694,11 @@ Swift 调进 Rust 的其他入口：
 - `kelp_app_menu_spec(app) -> kelp_string_s`：菜单的 JSON，第 3 阶段用。
 - `kelp_dialog_result`。
 - `kelp_app_should_terminate(app) -> NOW | CANCEL | LATER`。
-- `kelp_config_*`：给 Settings 用，沿用 kelp-f6 已定的接口（Swift 经 Rust 回调读写配置，走现有的 reload 路径）。
+- `kelp_config_open(app)`、`kelp_config_event(app, json)`、`kelp_config_close(app)`：第 5 阶段的 Settings（kelp-ac 起草，kelp-f6、kelp-99 已对齐，2026-10-22；ABI 版本 8，以 `kelp.h` 为准）。
+  - 和 winit 前端用同一个 `SettingsWindow`（kelp-appcore 的 settings 模块）：open 返回整窗状态的 JSON，界面的操作编成 JSON 事件交给 event，要刷新时返回新的状态，否则 `{NULL, 0}`。
+  - 改设置写进 `kelp_app_new` 给的配置文件，由现有的热重载生效。"Open Settings File" 由 Rust 处理，效果在 event 返回前派发。
+  - 状态挂在 app 上：设置窗口一个进程一个，和 4b 的多窗口不冲突。
+  - 窗口开着时配置被别处改了，Rust 不主动推，窗口回到前面时 Swift 发 `refresh` 重新取，和 winit 版一样（kelp-f6 定）。要实时同步时再加效果。
 
 #### 第 4a 阶段：原生 tab 栏和侧栏的 ABI（kelp-99 起草，kelp-f6、kelp-e2 已对齐，2026-10-22；Rust 侧已做，ABI 版本 7，以 `kelp.h` 为准）
 
