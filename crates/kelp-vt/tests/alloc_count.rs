@@ -6,8 +6,8 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use kelp_core::{
-    GridSize, Identity, Key, KeyEvent, KeyLocation, KeyState, Modifiers, NamedKey, Palette,
-    TermConfig, TerminalCore,
+    GridSize, Identity, Key, KeyEvent, KeyLocation, KeyState, Modifiers, MouseButton, MouseEvent,
+    MouseEventKind, NamedKey, Palette, TermConfig, TerminalCore, ViewPoint,
 };
 use kelp_vt::Terminal;
 
@@ -204,6 +204,52 @@ fn key_encoding_does_not_allocate() {
         assert!(!out.is_empty(), "{mode:?} {ev:?} 没有编码");
         if n != 0 {
             bad.push(format!("{mode:?} {:?} {:?}：{n} 次", ev.logical, ev.mods));
+        }
+    }
+    assert!(bad.is_empty(), "编码时分配了：\n{}", bad.join("\n"));
+}
+
+/// 鼠标上报只往调用方给的缓冲里写，不另外分配。指针移动时每个事件都要编码一次（1003 下没按键
+/// 也报），原来每次先建一个事件列表、SGR 和 URXVT 还先 `format!` 成字符串。
+#[test]
+fn mouse_encoding_does_not_allocate() {
+    use MouseEventKind::*;
+    let ev = |kind, mods| MouseEvent {
+        kind,
+        point: ViewPoint { row: 5, col: 7 },
+        pixel: (63, 90),
+        mods,
+    };
+    let (none, ctrl) = (Modifiers::empty(), Modifiers::CTRL);
+    let left = MouseButton::Left;
+    // （模式，事件）：模式是先喂给终端的序列。
+    let cases = [
+        ("\x1b[?1003h\x1b[?1006h", ev(Move { button: None }, none)),
+        (
+            "\x1b[?1002h\x1b[?1006h",
+            ev(Move { button: Some(left) }, ctrl),
+        ),
+        ("\x1b[?1000h\x1b[?1006h", ev(Press(left), none)),
+        ("\x1b[?1000h\x1b[?1006h", ev(Release(left), none)),
+        ("\x1b[?1000h\x1b[?1006h", ev(Wheel { x: 0, y: 3 }, none)),
+        ("\x1b[?1003h\x1b[?1016h", ev(Move { button: None }, none)),
+        ("\x1b[?1003h\x1b[?1015h", ev(Move { button: None }, none)),
+        ("\x1b[?1003h\x1b[?1005h", ev(Move { button: None }, none)),
+        ("\x1b[?1003h", ev(Move { button: None }, none)),
+        ("\x1b[?9h", ev(Press(left), none)),
+    ];
+    let mut out = Vec::with_capacity(64);
+    let mut bad = Vec::new();
+    for (mode, ev) in &cases {
+        let mut t = terminal(80, 24, 0);
+        t.advance(mode.as_bytes(), Instant::now());
+        out.clear();
+        let n = count(|| {
+            t.encode_mouse(ev, &mut out);
+        });
+        assert!(!out.is_empty(), "{mode:?} {ev:?} 没有编码");
+        if n != 0 {
+            bad.push(format!("{mode:?} {:?} {:?}：{n} 次", ev.kind, ev.mods));
         }
     }
     assert!(bad.is_empty(), "编码时分配了：\n{}", bad.join("\n"));
