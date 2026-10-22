@@ -300,7 +300,15 @@ mod macos {
         );
         assert_eq!(
             names,
-            ["idle", "typing", "cat", "cat_end", "quit", "exit"],
+            [
+                "idle",
+                "idle_steady",
+                "typing",
+                "cat",
+                "cat_end",
+                "quit",
+                "exit"
+            ],
             "marks"
         );
         let at = |name| marks.iter().find(|(n, _)| *n == name).unwrap().1;
