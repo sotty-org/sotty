@@ -363,8 +363,9 @@ void *kelp_window_userdata(kelp_window_t win);
  * run loop）。target_ts 是 CADisplayLink.targetTimestamp（秒，CACurrentMediaTime 的时基），
  * 没有 display link 时传 0；现在只用于测量。
  * 返回 true：下一个 vsync 还要画（侧栏逐帧滑动、失败帧马上重试），display link 接着跑
- * （关掉 display link 时排到下一轮 run loop），这时 Rust 不另发 REQUEST_FRAME。返回 false：暂停 display link。自己有节拍的动画（tab 上的
- * spinner、光标闪烁）和退避后的重试按 kelp_app_tick 给的时间定时，到点再发 REQUEST_FRAME。
+ * （关掉 display link 时排到下一轮 run loop），这时 Rust 不另发 REQUEST_FRAME。
+ * 返回 false：暂停 display link。自己有节拍的动画（tab 上的 spinner、光标闪烁）和退避后的
+ * 重试按 kelp_app_tick 给的时间定时，到点再发 REQUEST_FRAME。
  */
 bool kelp_window_frame(kelp_window_t win, double target_ts);
 
