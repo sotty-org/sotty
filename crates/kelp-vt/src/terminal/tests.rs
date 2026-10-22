@@ -475,6 +475,9 @@ fn title_events(t: &mut Terminal, input: &str) -> Vec<TermEvent> {
 
 /// 像 Neovim 那样：shell 还没设过标题时入栈，设标题，退出时出栈。回到"没设过"：标题清空（app
 /// 退回后备的名字），不是留着 nvim 的标题。
+///
+/// 栈里"没设过"存成 None。现在把它改成存空串测不出来（等价变异）：kelp-vt 的空标题就是没设过，
+/// app 收到空标题也退回后备的名字。类型上分开，是为了以后区分空标题和没设过时不用改栈。
 #[test]
 fn title_pop_returns_to_never_set() {
     use TermEvent::{IconTitle, Title};
