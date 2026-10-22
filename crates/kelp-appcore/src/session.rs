@@ -3071,8 +3071,8 @@ impl Session {
                     }
                 }
                 // 刚点过侧栏开关、还在双击间隔里：是双击的第二下，开关已经挪走了，什么也不做。
-                // 前端给了连击次数而且是单击（比如点完开关马上拖窗口），照常交给标题栏。winit
-                // 前端不给（None），只能按间隔判断。
+                // 前端给了连击次数而且是单击（比如点完开关马上拖窗口），照常交给标题栏。没给
+                // （None，别的平台）只能按间隔判断。
                 None if self
                     .sidebar_toggled_at
                     .take()
@@ -3258,7 +3258,7 @@ impl Session {
             return;
         }
         // 左键都算进连击，和 NSEvent.clickCount 一样，不管这一下是发给程序还是选区。前端给了
-        // 次数（Swift 外壳的 clickCount）就用它，折成 1、2、3 循环；没给（winit）就按格子自己数。
+        // 次数（macOS 上的 NSEvent.clickCount）就用它，折成 1、2、3 循环；没给就按格子自己数。
         let clicks = match (button, click_count) {
             (kelp_core::MouseButton::Left, Some(n)) => crate::mouse::wrap_click_count(n),
             (kelp_core::MouseButton::Left, None) => {
@@ -4502,8 +4502,9 @@ impl Session {
     }
 
     /// 鼠标按键。`button` 为 None 是内核不认识的键（只用来打断 tab 上的双击）。`click_count` 是
-    /// 网格上左键按下的连击次数（Swift 外壳给 `NSEvent.clickCount`）；None 时 Session 按格子和
-    /// [`Session::set_double_click_interval`] 自己数（winit 前端）。tab 上的双击总是自己数。
+    /// 按下的连击次数（macOS 上两个前端都给 `NSEvent.clickCount`）；None 时（别的平台，或者
+    /// 读不到）Session 按格子和 [`Session::set_double_click_interval`] 自己数。tab 上的双击总是
+    /// 自己数。
     pub fn mouse_button(
         &mut self,
         win: WindowId,
@@ -8577,7 +8578,8 @@ mod tests {
         }
     }
 
-    /// 左键在 `at`（逻辑 pt，测试窗口的 scale 是 1）按下再松开。前端不给连击次数（winit）。
+    /// 左键在 `at`（逻辑 pt，测试窗口的 scale 是 1）按下再松开。前端不给连击次数（别的平台，
+    /// 或者 macOS 上读不到时）。
     #[cfg(target_os = "macos")]
     fn click_at(app: &mut Session, at: (f32, f32)) {
         clicks_at(app, at, None);

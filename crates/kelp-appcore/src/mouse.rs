@@ -196,7 +196,7 @@ pub struct Pointer {
 
 impl Pointer {
     /// 按下。`has_selection`：现在有没有选区（Shift+点击要扩展它）。`clicks` 是前端数的连击
-    /// 次数（Swift 外壳用 `NSEvent.clickCount`，winit 前端用 kelp-app 的 `mouse_input::Clicks`），
+    /// 次数（前端给的 `NSEvent.clickCount`，或者 Session 用 [`Clicks`] 自己数的），
     /// 按 1、2、3 循环解读：第四下当单击，0 也当单击。
     ///
     /// 上报手势里还有键按着、这次按下却不再上报（程序关掉了鼠标上报，或者按着 Shift）时，
