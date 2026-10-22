@@ -572,6 +572,7 @@ pub unsafe fn inline_text_field(ns_view, rect: Rect, font: InlineFieldFont, init
    - 正在改名时按 ⌘Tab 切到别的 app：提交，回来时输入框已经不在了；
    - 正在改名时拖窗口边缘 resize、切 tab（⌘⇧]）、在左侧布局拖侧栏的竖线、按 ⌃⌘S 收起侧栏、⌘T 新开 tab：都先提交，输入框不会停在错的位置；
    - 正在改 A 时双击 B：A 提交，B 开始改；
+   - 左侧布局下按 ⌃⌘S 收起再展开，侧栏还在滑的时候双击一个 tab：不开始改名；滑完再双击，能改；
    - 先在另一个 tab 里跑 `sleep 5; exit`，马上回来双击当前 tab 开始改名：5 秒后那个 tab 的 shell 退出（显示 Process Exited），不影响正在改的；关掉正在改的 tab 本身（右键 Close Tab）：输入框消失，没有改名；
    - 改名时按 ⌘↑、⌘↓：光标移到开头、结尾，不提交，终端不滚动；按 ⌥⌘ 方向键、⌃⌘ 方向键、⌃Tab：输入框里没有这些键的用处，照常执行命令（切 pane、调 pane 大小、切 tab），改名先提交；
    - 用拼音输入法在输入框里打字，按回车选词：只是把字上屏，不提交；再按一次回车才提交；
@@ -1076,7 +1077,7 @@ pub enum Place {
   - 做法：Session 发 `WindowEffect::BeginInlineEdit`（编号、标题的矩形、字号和粗细、预填文字），kelp-app 用 `kelp_platform::inline_text_field` 在 winit 的 view 上叠一个原生 NSTextField，输入法、选区、复制粘贴都是系统的。改名期间 tab 栏不画这个 tab 的标题（`TabBarModel::renaming`），其余照常画。
   - 结束和 Finder 一样：Return、Tab 提交，Esc 取消，点了别处（输入框失去焦点）提交。AppKit 不会结束编辑的情况由 Session 发 `EndInlineEdit { keep: true }` 提交：执行任何命令、在窗口里按下鼠标、窗口失焦、切 tab、标题的矩形变了（resize、侧栏、tab 增减）。tab 被关掉时发 `keep: false`，输入框移走、不回报。
   - 结果经主线程队列回来（`MainMsg::InlineEditEnded`），按编号认领；认领不到的（已经丢掉的那次）不算。正在改一个时开始另一个，先提交前一个；Session 用列表记，前一个的结果晚到也认得。
-  - 标题只露出一部分（侧栏或横排滚走了一截）时，先把 tab 滚到完整露出来再开始，和切换 tab 时露出活动 tab 是同一个算法（`tabbar::reveal`，kelp-f6 2026-10-22 定）。侧栏收起、或者矮得放不下一行时不开始。主菜单里没有 Rename Tab 命令，只有双击和右键菜单，这两处 tab 都至少露出一部分，所以不用"先展开侧栏"。
+  - 标题只露出一部分（侧栏或横排滚走了一截）时，先把 tab 滚到完整露出来再开始，和切换 tab 时露出活动 tab 是同一个算法（`tabbar::reveal`，kelp-f6 2026-10-22 定）。侧栏收起、或者矮得放不下一行时不开始。侧栏还在滑（§4.3）、或者拖分隔条到了待收起时也不开始：tab 这时画在半路，输入框只能按最终的位置摆，下一帧又会因为标题挪了位置被提交（合并侧栏动画时发现，`renaming_waits_for_the_sidebar_to_stop_sliding`）。主菜单里没有 Rename Tab 命令，只有双击和右键菜单，这两处 tab 都至少露出一部分，所以不用"先展开侧栏"。
   - 【限制】右键改名一个只露出一部分的后台 tab 时要先滚动：输入框立刻出现在滚动后的位置，tab 栏要等下一帧才画成滚动后的样子，所以输入框可能比标题早一帧到位（ac9 复查时读代码推断，未实测）。要对齐得等新布局画完那一帧再发 `BeginInlineEdit`，那样就多一种"登记了还没发出去"的状态，提交、关 tab、GPU 丢失、窗口被遮挡几条路都要各自处理，否则记录挂着、标题一直不画。只差一帧，先不做。双击总在看得见的标题上，不经过这里。
   - kelp-app 开始新的输入框时，如果上一个还在（正常情况下 Session 先提交了，不会发生），丢掉它并给它的编号补发一次取消（`InlineEditEnded { text: None }`），免得 Session 一直等、那个 tab 的标题一直不画。
   - 别的平台还没有原生输入框：kelp-app 当场回报取消。

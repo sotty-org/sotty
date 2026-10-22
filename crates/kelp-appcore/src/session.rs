@@ -3709,9 +3709,14 @@ impl Session {
     /// 执行命令（[`Session::perform`]）、切 tab、窗口失焦、标题挪了位置（窗口 resize、侧栏、
     /// tab 增减），都由这边提交（[`Session::commit_renames`]）；tab 被关掉时直接丢掉。正在改
     /// 别的 tab 时先提交那一个。标题只露出一部分（滚出了视野）时先把 tab 滚到完整露出来，
-    /// 和切换 tab 时一样；还是看不全（侧栏收起了、矮得放不下一行）就不开始。
+    /// 和切换 tab 时一样；还是看不全（侧栏收起了、矮得放不下一行）就不开始。侧栏还在滑、或者
+    /// 拖到了待收起时 tab 不画在最终的位置上（[`Session::sliding_chrome`]），输入框对不上，下一帧
+    /// 也会因为标题挪了位置被提交，也不开始。
     fn begin_rename(&mut self, tab: TabId) {
         self.commit_renames();
+        if self.sliding_chrome(Instant::now()).is_some() {
+            return;
+        }
         let Some(prefill) = self.panes.focused(tab).map(|p| p.title.clone()) else {
             return;
         };
@@ -9231,6 +9236,37 @@ mod tests {
         h.app.begin_rename(tab);
         assert_eq!(edits(&mut h.app), []);
         assert_eq!(h.app.renaming_tab(), None);
+    }
+
+    /// 侧栏还在滑时（[`SidebarAnim`]）tab 画在半路，输入框只能按最终位置摆，下一帧就因为
+    /// 标题挪了位置被提交：不开始。滑完就能改，之后照常画帧也不提交。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn renaming_waits_for_the_sidebar_to_stop_sliding() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None).tab;
+        h.app.set_reduce_motion(true);
+        h.app.perform(Action::ToggleSidebar);
+        h.app.render();
+        edits(&mut h.app);
+
+        // 展开（收起时 tab 不露出来，本来就不开始）。
+        h.app.set_reduce_motion(false);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(h.app.sidebar_anim.is_some());
+        h.app.begin_rename(tab);
+        assert_eq!(edits(&mut h.app), []);
+        assert_eq!(h.app.renaming_tab(), None);
+
+        let done = Instant::now() + crate::sidebar_anim::DURATION;
+        assert!(h.app.sliding_chrome(done).is_none());
+        begin(&mut h.app, tab);
+        h.app.render();
+        assert_eq!(edits(&mut h.app), []);
+        assert_eq!(h.app.renaming_tab(), Some(tab));
     }
 
     /// 双击 tab 标题：在标题上叠输入框，预填标题、字号和字重和画出来的一样（活动 tab 是
