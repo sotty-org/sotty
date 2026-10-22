@@ -41,6 +41,52 @@ mod macos {
         info.ri_phys_footprint
     }
 
+    /// 系统的 macOS 主版本号（`kern.osproductversion`，比如 "26.1" 取 26）。
+    fn macos_major() -> i64 {
+        let mut buf = [0u8; 32];
+        let mut len = buf.len();
+        // SAFETY: 名字是 NUL 结尾的常量，缓冲区和长度对得上，sysctlbyname 只写 `len` 个字节。
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.osproductversion".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+        let text = std::str::from_utf8(&buf[..len])
+            .unwrap()
+            .trim_end_matches('\0');
+        text.split('.').next().unwrap().parse().unwrap()
+    }
+
+    /// 按 Pages.swift 的 `isDisabled` 的规则，这份状态里该灰掉的行（`页/节/项`）。
+    fn disabled_rows(view: &Value) -> Vec<String> {
+        let mut rows = Vec::new();
+        for page in view["pages"].as_array().unwrap() {
+            for section in page["sections"].as_array().unwrap() {
+                for item in section["items"].as_array().unwrap() {
+                    let off = (!view["problem"].is_null() && !item["key"].is_null())
+                        || item["disabled"] == true
+                        || item["min_macos"]
+                            .as_i64()
+                            .is_some_and(|m| m > macos_major());
+                    if off {
+                        rows.push(format!(
+                            "{}/{}/{}",
+                            page["id"].as_str().unwrap(),
+                            section["title"].as_str().unwrap(),
+                            item["title"].as_str().unwrap()
+                        ));
+                    }
+                }
+            }
+        }
+        rows
+    }
+
     /// kelp-appcore 的 `settings::fixture` 生成的整窗状态：全是默认值；侧栏、文件里不能用的值、
     /// 用户的主题、被拒绝的修改；语法错误；没有配置路径。
     const VIEWS: &str = include_str!("fixtures/settings-views.json");
@@ -156,6 +202,15 @@ mod macos {
         assert!(width >= 700.0 && height >= 480.0, "{width}x{height}");
         assert_swift_sees(&before);
         assert_eq!(ui()["page"], "general");
+        // 全是默认值：背景不透明，模糊不起作用。
+        assert!(
+            ui()["disabled"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("appearance/Window/Blur Background")),
+            "{}",
+            ui()["disabled"]
+        );
         let start = Instant::now();
         lay_out_every_page();
         eprintln!("every page laid out: {:?}", start.elapsed());
@@ -268,6 +323,7 @@ mod macos {
                 let view = with_import(view, import);
                 kelp_settings_ui::update(&view.to_string());
                 assert_swift_sees(&view);
+                assert_eq!(ui()["disabled"], serde_json::json!(disabled_rows(&view)));
             }
             lay_out_every_page();
         }

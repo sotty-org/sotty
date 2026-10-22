@@ -896,7 +896,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   5. `background_opacity = 0.8`，在浅色桌面上分别看 `background_blur` 开和关。这时玻璃不加余量，重复 2、3，看抖不抖。
   6. 打开系统设置里的"减少透明度"：侧栏马上变成实底。关掉后回到玻璃。
   7. 进出原生全屏，看侧栏和网格。
-  8. 改配置文件里的 `sidebar_glass`：不用重启就生效。Settings 里的 "Liquid Glass Sidebar" 开关在 kelp-ac 的 appearance-window 分支上，要等它合进 main 才能这样试。
+  8. 改配置文件里的 `sidebar_glass`：不用重启就生效。Settings 里 Appearance 页 Window 一节的 "Liquid Glass Sidebar" 开关也一样。
   9. 把 tab 放到上面：和改动前一样。
   10. 玻璃开着、模糊也开着（`background_opacity` 小于 1）时，按住 tab 拖动：tab 重排，窗口不动。标题栏空白处照样能拖窗口。
   11. 玻璃开着时双击 tab 改名，浅色、深色主题各一次，不透明度 1 和小于 1 各一次。看两点：

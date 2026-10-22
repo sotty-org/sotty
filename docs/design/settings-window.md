@@ -232,3 +232,7 @@ pub enum ApplyError {
      - vim 不配 `t_SI`/`t_EI` 就不发 DECSCUSR（【实测】`vim --clean` 从启动到退出一次也没发），所以要带 vimrc 跑：`vim -u NONE -c 'let &t_SI="\e[6 q"' -c 'let &t_EI="\e[0 q"'`。按 `i` 进插入模式，光标变竖线；按 Esc，回到设置的形状；`:q` 退出后仍是设置的形状；
      - 设成 Bar，跑 `nvim` 再 `:q` 退出，看光标回不回竖线。不回的话，多半是 nvim 按 terminfo 的 `Se=\E[2 q` 复位，这个 pane 就以程序为准了（kelp-shell.md §9.1），把结果告诉 orchestrator；
      - Appearance 页 Cursor Style 下面的说明是 "Programs such as editors can still change it."（控制序列只写在配置模板的注释里）。
+  10. Window 一节（dev/kelp-appearance-window）：
+     - 默认（不透明）时 "Blur Background" 是灰的；把 "Background Opacity" 拖到 0.8，松手后 config.toml 写进 `background_opacity = 0.8`，终端背景变半透明，"Blur Background" 变成可点；打开它，桌面在背景后面变模糊；拖回 1，它又灰掉；
+     - "Liquid Glass Sidebar"：macOS 26 及以上可点，以下是灰的；tab 放到左边或右边时，侧栏是玻璃；关掉它，config.toml 的 `[window]` 节写进 `sidebar_glass = false`（和 `background_opacity`、`background_blur` 在同一节，不多出 `[sidebar]` 节），侧栏马上变回纯色；
+     - 打开系统设置里的"减少透明度"：开关不灰，侧栏和背景变成不透明；关掉后恢复。
