@@ -830,7 +830,9 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - 4a-2 侧栏的 tab 列表；
   - 4a-3 顶部 tab 条；
   - 4a-4 拖动排序、改名、右键菜单；
-  - 4a-5 改成默认 Native、手动清单。
+  - 4a-5 改成默认 Native、手动清单；
+  - 4a-6 把 pane 拖进侧栏或顶部 tab 条，变成独立的 tab（用户定，2026-10-22，排在 4a-4 之后；计划草稿见本节末尾，【待定】）。
+- Mac first（用户定，2026-10-22）：新的 tab 管理 UI 只做原生；winit 前端和 Drawn 只修 bug，不加功能，也不为跨平台留抽象。原来为 Windows、Linux 写的步骤暂缓，不再维护。
 - 4a-1（`macos/KelpShell/NativeChrome.swift`）：
   - Native 时窗口的 `contentViewController` 是 `ChromeController`（`NSSplitViewController`），TerminalView 在终端那一栏里，顶边约束到 safe area（标题栏下面）。左侧栏是 `NSSplitViewItem(sidebarWithViewController:)`，插在终端前面；右侧栏是 `inspectorWithViewController:`（macOS 14 起有），铺满窗口高度，终端上面那条是终端背景色（right-sidebar-titlebar.md 的 A2）；顶部没有侧栏那一项。
   - `TAB_LAYOUT_CHANGED`：位置变了时重建侧栏那一项；min、max 设成 `minimumThickness`、`maximumThickness`；宽度先夹到范围里，再用 `setPosition` 定；折叠用 `isCollapsed`，窗口显示以后、并且位置没换时用 animator。`sidebar_glass` 为 false 时，侧栏的内容 view 用窗口背景色画满，盖住系统材质。按它设好以后不回报。
@@ -879,6 +881,19 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - New Tab 在每个位置都有（侧栏里不放，和 kelp-ac 定的），点了调 `kelp_tab_new`。
   - tab 条只给宽度的下限（≥ 120）。【实测】这样 toolbar 把它当成能伸缩的 item，填满红绿灯和 New Tab 之间（800 pt 的窗口里是 x 96–728）；给了想要的宽度（低优先级的 `== 10000`）时，整个被挤进溢出菜单。
   - 每个窗口的 toolbar 用不同的 identifier。【实测】identifier 一样时 AppKit 会互相同步，另一个窗口插 item 时这里也跟着插，再插就抛 `NSInternalInconsistencyException`（从 Rust 的效果回调里抛出时进程 abort）。不让用户自定义、不存配置，所以 identifier 不用固定。
+- 4a-6 计划草稿【待定】：把 pane 拆出来变成 tab。
+  - 分工：Rust 侧由 kelp-d9 在 4b-vec 之后做，加一个调用，大致是 `kelp_pane_move_to_tab(win, pane, index)`，ABI 版本号谁先合谁拿。Swift 侧归 kelp-e2。
+  - 第一步，不拖：菜单命令 "Move Pane to New Tab"，pane 的右键菜单里也放一项。这两处都是 Rust 的菜单 spec 和右键菜单内容（`POPUP_MENU`），Swift 不用改。tab 只有一个 pane 时这一项灰掉。
+  - 第二步，拖动的起点。在终端区按下拖动本来是选文字，所以要另一个起点。别人的做法（只读了文档和发布说明，没看代码）：
+    - Ghostty 1.3（macOS）：鼠标移到 split 顶部附近时出现抓手，拖它能把 split 挪到别的位置、拖进新 tab 或拖出窗口。1.3.1 改成鼠标靠近时才出现，在原生全屏、没有 split 时不出现。PR 讨论里有用户要求能把抓手藏起来，维护者说目前做不到。【事实】PR #10090 的说明读了原文（那个 PR 只做了挪到别的 split 位置，拖进 tab、拖出窗口说是之后做）；1.3.0、1.3.1 发布说明的内容来自搜索结果的摘要，原页面没打开（ghostty.org 被拦）。
+    - iTerm2：官方文档只写了拖 tab（拖到别的窗口，或拖出 tab 栏开新窗口），没写拖 pane。第三方博客（2011）说按住 ⌘⌥⇧ 拖 pane 能拖到 tab 栏或拖出窗口，评论里说不一定好用。【事实，来源见下；iTerm2 现在的行为没核对】
+    - Terminal.app：Apple 的文档只有分屏（⌘D）和关分屏（⇧⌘D），没找到拖动 pane 的说明。
+  - 建议（【推断】）：抓手，只在 tab 有两个以上 pane 时出现，在 pane 顶边的中间，鼠标靠近那条边时才显示（照 Ghostty 1.3.1 的教训），光标换成张开的手。不用修饰键拖：看不出来，而且 ⌥ 拖在 Kelp 里已经是矩形选择（【事实】kelp-appcore `mouse.rs` 的 `shift_click_extends_and_option_drag_selects_a_block`）。
+    - 抓手由 Rust 画在 Metal 里、由 Rust 做命中测试：pane 的位置只有 Rust 知道，Swift 不用另外维护一份布局。在抓手上按下时，Rust 在这次 `kelp_mouse_*` 调用里发一个新效果 `BEGIN_PANE_DRAG`（带 pane id 和 pane 的矩形），Swift 当场用这次 mouseDown 的事件调 `beginDraggingSession`。
+    - 要 kelp-d9 一起定的 ABI：`BEGIN_PANE_DRAG` 效果、`kelp_pane_move_to_tab`、菜单命令。
+  - 第三步，接收：侧栏的列表（NSTableView 的拖放，只收插在两行之间，不收落在某一行上）和顶部 tab 条，接 Kelp 自定义的 pasteboard 类型（内容是窗口和 pane id），松手时调 `kelp_pane_move_to_tab`。别的窗口的 pane 先不收；拖到窗口外面松手就取消，pane 滑回原处。等 4b 做完，再支持拖到别的窗口、拖出窗口开新窗口。
+  - 只在 Native 下做，Drawn 不做（Mac first）。
+  - 来源：[Ghostty 1.3.0 发布说明](https://ghostty.org/docs/install/release-notes/1-3-0)、[1.3.1 发布说明](https://ghostty.org/docs/install/release-notes/1-3-1)、[Ghostty PR #10090](https://github.com/ghostty-org/ghostty/pull/10090)、[iTerm2 General Usage](https://iterm2.com/documentation-general-usage.html)、[iTerm2 issue #4714](https://gitlab.com/gnachman/iterm2/-/issues/4714)、[2011 年的博客](https://marc-abramowitz.com/archives/2011/12/19/iterm2-how-to-unsplit-a-pane-back-to-a-tab-or-window/)、[Apple Terminal 快捷键](https://support.apple.com/guide/terminal/trmlshtcts)。
 
 ### 3.7 字符串、内存、错误
 
