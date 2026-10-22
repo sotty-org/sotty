@@ -95,7 +95,7 @@
   - Kelp 正常退出时删掉自己的子目录；
   - 启动时删掉进程已经不在的子目录（崩溃留下的）；
   - 不按时间删：用户可能刚把路径粘贴进 shell，正要 `cp`。【推断】Claude Code 在粘贴处理里就读文件（§2），不依赖文件长期存在。
-- 大小上限：64 MiB。超过就不粘贴，给一条提示（"Image is too large to paste"）。【推断】Retina 全屏截图的 PNG 一般在几 MB 到十几 MB。
+- 大小上限：64 MiB。超过就不粘贴，给一条提示（"The image is too large to paste."）。【推断】Retina 全屏截图的 PNG 一般在几 MB 到十几 MB。
 
 ## 7. 剪贴板同时有文本和图片
 
@@ -173,7 +173,7 @@
   - 路径里有"空格 + 盘符"（比如目录名里有 ` C:\`）。
   - Ghostty 用的是同一种转义，有一样的问题。shell 里都是对的，只影响 Claude Code 认图片。
 - fish 不支持 `$'…'`：路径里有控制字符时，粘贴出去的文本在 fish 里会报解析错误，不会执行，算安全失败。【待验证】见 §11 第 8 步。
-- 【已解决】接线的第一版里超过 64 MiB 的图片没有提示（平台层当作没有内容）。现在平台层返回 `PngError::TooLarge`，Session 提示 "Image is too large to paste"，和 §6 一致；Swift 侧的 C 接口照这个返回（`macos-shell.md` §3.6）。
+- 【已解决】接线的第一版里超过 64 MiB 的图片没有提示（平台层当作没有内容）。现在平台层返回 `PngError::TooLarge`，Session 提示 "The image is too large to paste."，和 §6 一致；Swift 侧的 C 接口照这个返回（`macos-shell.md` §3.6）。
 - 【已解决】存图和 TIFF 转 PNG 原来都在主线程上同步做（`PasteStore::save_png`、kelp-platform 的 `clipboard_read_png`）。安静窗口里量了，TIFF 转换远超 100 ms，现在两样一起在后台线程上做（dev/kelp-paste-async，做法见下）。同一份剪贴板第二次 ⌘V 不再读图、不再转换（`PasteStore::saved_for`）。
   - 【实测】Apple M5，macOS 27.0.1，2026-10-21，release 构建。开跑前 loadavg 约 3.5 / 8.4 / 10.3。用的是两个 ignored 测试：kelp-appcore `bench_save_png_at_the_limit`、kelp-platform `bench_tiff_to_png_near_the_limit`，跑法写在测试的注释里。
   - 存图：写 64 MiB 的随机字节，5 次耗时 11.5–20.7 ms。
@@ -188,7 +188,7 @@
 
   - 耗时主要看图好不好压缩，不只看像素数。同样是 3024×1964，§5 的合成截图（浅色底加文字）是 41–68 ms，噪声是 380 ms。原先按像素线性外推的 0.5–0.8 s 偏低。
   - 原先推断"两级噪声"转出来能在 64 MiB 以内，实测不对：转出 68.8 MB，也报 TooLarge。
-  - 最坏的情况：难压缩的大图让主线程卡 4 s，最后只是提示 "Image is too large to paste"。转出来多大要转完才知道。
+  - 最坏的情况：难压缩的大图让主线程卡 4 s，最后只是提示 "The image is too large to paste."。转出来多大要转完才知道。
   - 【已做】做法（kelp-f6 定，可推翻）：
     - Session 在主线程上看完类型、选中图片以后，向宿主要一个读图的任务（`Host::clipboard_png_reader`），交给读图线程跑，接着在同一个线程里存文件（`PasteStore::saver`），做完发 `MainMsg::ImageRead` 回主线程。读图线程只有一个，第一次只有图片的 ⌘V 时才起。Session 释放或者 `shutdown` 时告诉它不要了：排着的任务不读，正在读的读完不存，然后线程退出。C 接口的线程约定见 `macos-shell.md` §3.6。
     - 结果按 pane id 送回发起粘贴的那个 pane：tab 切走了照样粘贴进原来的 pane；送到时 pane 已经关了或者子进程退出了就不粘贴、不提示，不另做取消。存好的文件照样登记，退出时删掉。
@@ -198,7 +198,7 @@
     - 像素上限不降。
     - 【待做】等待超过约 300 ms 时的"正在处理"提示，第一版不做。【推断】常见的截图转换在 380 ms 以内（上面 3024×1964 的噪声图是 380 ms，真截图比噪声好压缩），4 s 只在 8000² 难压缩的图上出现。
     - 【已知】`shutdown` 先让读图线程停下再清理。只剩一个窄的空档：读完时检查过"还要"、刚开始存，这时清理了，那张图会在清理之后写出来，留在 `<pid>` 目录里，下次启动由 `sweep_dead` 删掉。存到一半 panic 留下的半截文件也一样由 `sweep_dead` 删（`catch_unwind` 接得住 Rust 的 panic，接不住读图回调里的 ObjC 异常和 Swift 的崩溃）。Session 已经释放、进程还在时，结果送不回主线程，或者送到了没处理就丢掉了：存好的文件在消息丢掉时删掉（`SavedImage` 的析构），不留下没人登记的截图。
-    - 【已做】线程数有上限：原先每份不同的剪贴板内容按一次 ⌘V 就起一个线程，两张大图同时转换时内存跟着翻倍（一张 8000² 的峰值约 1.75 GB，见上面的表）。现在几次不同的 ⌘V 排队，一张读完、存好再读下一张，结果按按下的顺序粘贴（`different_images_are_read_one_at_a_time_in_order`）。代价是一张慢的大图会拖住后面的图。读图中途 panic 时提示 "Could not paste the image"，线程接着处理后面的（`a_read_that_panics_is_reported_and_the_next_paste_still_works`）。线程意外没了（发不进去）时，排在它那里的读图作废、提示一次，起新线程读这一次（`a_lost_image_reader_is_replaced_and_its_pastes_reported`）；不清掉的话，之后同一份剪贴板的 ⌘V 都会合并进等不到结果的记录里。
+    - 【已做】线程数有上限：原先每份不同的剪贴板内容按一次 ⌘V 就起一个线程，两张大图同时转换时内存跟着翻倍（一张 8000² 的峰值约 1.75 GB，见上面的表）。现在几次不同的 ⌘V 排队，一张读完、存好再读下一张，结果按按下的顺序粘贴（`different_images_are_read_one_at_a_time_in_order`）。代价是一张慢的大图会拖住后面的图。读图中途 panic 时提示 "Kelp couldn't paste the image."，线程接着处理后面的（`a_read_that_panics_is_reported_and_the_next_paste_still_works`）。线程意外没了（发不进去）时，排在它那里的读图作废、提示一次，起新线程读这一次（`a_lost_image_reader_is_replaced_and_its_pastes_reported`）；不清掉的话，之后同一份剪贴板的 ⌘V 都会合并进等不到结果的记录里。
 
 ## 来源
 

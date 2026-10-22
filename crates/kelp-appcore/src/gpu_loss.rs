@@ -8,7 +8,7 @@
 //! 唤醒；所有碰 GPU 的绘制都在 `App::paint` 里，只有过了这一关才调用它。
 
 /// 提示的标题和正文。wgpu 给的原因只写日志，不给用户看。
-pub const TITLE: &str = "The GPU stopped responding";
+pub const TITLE: &str = "The GPU stopped responding.";
 pub const BODY: &str = "Restart Kelp to continue.";
 
 /// [`GpuLoss::gate`] 的结果。
