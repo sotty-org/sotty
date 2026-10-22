@@ -2867,3 +2867,95 @@ fn soft_and_full_reset_return_to_default_cursor_shape() {
         assert_eq!(cursor_style(&mut t), (Underline, false), "{reset:?}");
     }
 }
+
+/// `SelectOp::Arm` 记下的起点跟着内容走：按下以后来了输出、滚了视口、reflow，第一个 `Update` 选的
+/// 仍是按下时指着的字。
+#[test]
+fn armed_anchor_follows_content() {
+    use kelp_core::{SelectOp, SelectionKind, ViewportScroll};
+    let p = |row, col| ViewPoint { row, col };
+    let arm = |t: &mut Terminal, row, col| {
+        t.select(SelectOp::Arm {
+            point: p(row, col),
+            kind: SelectionKind::Char,
+        })
+    };
+    // 输出两行：dd 从第 3 行上移到第 1 行。
+    let mut t = term();
+    t.advance(b"aa\r\nbb\r\ncc\r\ndd\r\nee", Instant::now());
+    arm(&mut t, 3, 0);
+    t.advance(b"\r\nff\r\ngg", Instant::now());
+    t.select(SelectOp::Update { point: p(1, 1) });
+    assert_eq!(t.selection_text().as_deref(), Some("dd"), "输出");
+    // 往回滚两行：l5 从视口第 0 行下移到第 2 行。
+    let mut t = term();
+    let lines: String = (0..10).map(|i| format!("l{i}\r\n")).collect();
+    t.advance(lines.trim_end().as_bytes(), Instant::now());
+    arm(&mut t, 0, 0);
+    t.scroll_viewport(ViewportScroll::Lines(2));
+    t.select(SelectOp::Update { point: p(2, 1) });
+    assert_eq!(t.selection_text().as_deref(), Some("l5"), "滚动");
+    // 20 → 10 列：第 14 列的 e 折到第 1 行第 4 列。
+    let mut t = term();
+    t.advance(b"0123456789abcdef", Instant::now());
+    arm(&mut t, 0, 14);
+    t.resize(GridSize {
+        cols: 10,
+        ..config().size
+    });
+    t.select(SelectOp::Update { point: p(1, 5) });
+    assert_eq!(t.selection_text().as_deref(), Some("ef"), "reflow");
+}
+
+/// 只 `Arm` 不 `Update`：不画、不能复制。`Clear` 和 `Start` 丢掉没生效的起点；Block 起点遇到列数
+/// 变化丢掉，只改行数时留着。
+#[test]
+fn armed_anchor_is_not_a_selection_until_update() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let p = |row, col| ViewPoint { row, col };
+    let armed = |kind| {
+        let mut t = term();
+        t.advance(b"aa\r\nbb\r\ncc", Instant::now());
+        t.select(SelectOp::Arm {
+            point: p(0, 0),
+            kind,
+        });
+        t
+    };
+    let mut t = armed(SelectionKind::Char);
+    assert_eq!(snap(&mut t).selection, None);
+    assert_eq!(t.selection_text(), None);
+    assert!(!t.has_selection());
+    t.select(SelectOp::Update { point: p(1, 1) });
+    assert!(snap(&mut t).selection.is_some());
+    assert_eq!(t.selection_text().as_deref(), Some("aa\nbb"));
+    assert!(t.has_selection());
+
+    let mut t = armed(SelectionKind::Char);
+    t.select(SelectOp::Clear);
+    t.select(SelectOp::Update { point: p(1, 1) });
+    assert!(!t.has_selection(), "Clear 之后");
+
+    let mut t = armed(SelectionKind::Char);
+    t.select(SelectOp::Start {
+        point: p(2, 0),
+        kind: SelectionKind::Char,
+    });
+    t.select(SelectOp::Update { point: p(2, 1) });
+    assert_eq!(t.selection_text().as_deref(), Some("cc"), "Start 换掉起点");
+
+    let mut t = armed(SelectionKind::Block);
+    t.resize(GridSize {
+        rows: 6,
+        ..config().size
+    });
+    t.select(SelectOp::Update { point: p(1, 1) });
+    assert_eq!(t.selection_text().as_deref(), Some("aa\nbb"), "只改行数");
+    let mut t = armed(SelectionKind::Block);
+    t.resize(GridSize {
+        cols: 15,
+        ..config().size
+    });
+    t.select(SelectOp::Update { point: p(1, 1) });
+    assert!(!t.has_selection(), "Block 遇到列数变化");
+}
