@@ -72,6 +72,12 @@ pub(crate) struct State {
     scrollback_bytes: usize,
     /// REP 重复的字符。
     preceding: Option<char>,
+    /// 主屏收到 ED 3 之后还没写过字。这时的 ED 2 不走提示符启发式（差异清单 ed2-after-ed3）。
+    scrollback_erased: bool,
+    /// 差分测试用：照 libghostty，ED 3 之后的 ED 2 照样走提示符启发式。
+    ed2_after_ed3_pushes: bool,
+    /// 差分测试用：ED 2 因为紧跟着 ED 3 而改变了结果（不推或者照 libghostty 推）的次数。
+    ed2_after_ed3_hits: u32,
     links: links::Links,
     status: status::StatusStore,
     /// 收到过 OSC 7501：之后忽略 OSC 9;4 进度（规范要求 7501 优先）。
@@ -397,6 +403,9 @@ impl Terminal {
                 viewport: Viewport::Active,
                 scrollback_bytes: config.scrollback_bytes,
                 preceding: None,
+                scrollback_erased: false,
+                ed2_after_ed3_pushes: false,
+                ed2_after_ed3_hits: 0,
                 links: Default::default(),
                 status: Default::default(),
                 status_seen: false,
@@ -479,6 +488,19 @@ impl Terminal {
         } else {
             PromptRedraw::Off
         };
+    }
+
+    /// ED 3 之后紧跟着的 ED 2 照 libghostty 走提示符启发式（差异清单 ed2-after-ed3）。随机差分打开它，
+    /// 其余部分照常比；[`Terminal::ed2_after_ed3_hits`] 记这条规则起作用的次数。
+    #[doc(hidden)]
+    pub fn set_ed2_after_ed3_pushes(&mut self, on: bool) {
+        self.st.ed2_after_ed3_pushes = on;
+    }
+
+    /// ED 2 因为紧跟着 ED 3 而和缺省规则走法不同的次数（不论 [`Terminal::set_ed2_after_ed3_pushes`]）。
+    #[doc(hidden)]
+    pub fn ed2_after_ed3_hits(&self) -> u32 {
+        self.st.ed2_after_ed3_hits
     }
 
     /// 视口顶行在整个屏幕（scrollback 加活动区）里的行号，和 libghostty 滚动条的 offset 一样。

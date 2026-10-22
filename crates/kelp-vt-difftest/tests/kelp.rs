@@ -370,3 +370,89 @@ fn zero_count_is_one() {
         );
     }
 }
+
+/// zsh 集成下的一段会话：40 条命令，每条一行输出（80 列放得下，40 列要折行），然后在提示符下运行
+/// `clear`，`clear` 发出 `after`，最后是新的提示符。
+fn clear_session(after: &[u8]) -> Vec<u8> {
+    let mut s = String::new();
+    for i in 0..40 {
+        s.push_str(&format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07echo {i}\r\n\x1b]133;C\x07line {i} of old output, long enough to wrap\r\n\x1b]133;D;0\x07"
+        ));
+    }
+    s.push_str("\x1b]133;A\x07$ \x1b]133;B\x07clear\r\n\x1b]133;C\x07");
+    let mut s = s.into_bytes();
+    s.extend_from_slice(after);
+    s.extend_from_slice(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    s
+}
+
+fn texts(d: &kelp_vt_difftest::Dump) -> Vec<String> {
+    let mut v: Vec<String> = d.lines.iter().map(|l| l.text()).collect();
+    while v.last().is_some_and(|l| l.is_empty()) {
+        v.pop();
+    }
+    v
+}
+
+/// macOS 的 `clear`（ESC[3J ESC[H ESC[2J）：ED 3 之后没写过字，ED 2 不把屏幕推进 scrollback，清完
+/// scrollback 是空的（差异清单 ed2-after-ed3，libghostty 推进去 23 行）。中间只有光标移动也算紧挨着；
+/// 写过字、或者不带 ED 3 的老式 clear，照旧走提示符启发式，和 libghostty 一致。
+#[test]
+fn clear_after_ed3_keeps_scrollback_empty() {
+    let only_prompt = vec!["$".to_owned()];
+    for after in [
+        &b"\x1b[3J\x1b[H\x1b[2J"[..],
+        b"\x1b[3J\x1b[5;9H\x1b[H\x1b[2J",
+    ] {
+        let name = String::from_utf8_lossy(after);
+        let (mut k, mut g) = (
+            Kelp::new(80, 24, 1 << 20),
+            Ghostty::new(80, 24, Scrollback::Lines(1000)),
+        );
+        let s = clear_session(after);
+        k.feed(&s);
+        g.feed(&s);
+        let (kd, gd) = (k.dump(), g.dump());
+        assert_eq!(
+            (kd.history, texts(&kd)),
+            (0, only_prompt.clone()),
+            "{name:?}"
+        );
+        assert_eq!(
+            (gd.history, texts(&gd)),
+            (23, only_prompt.clone()),
+            "{name:?}"
+        );
+        assert_eq!(k.terminal().ed2_after_ed3_hits(), 1, "{name:?}");
+        // 随机差分用的开关：打开时和 libghostty 一样推进去。
+        let mut k = Kelp::new(80, 24, 1 << 20);
+        k.terminal().set_ed2_after_ed3_pushes(true);
+        k.feed(&s);
+        let d = diff_with_history(&mut k, &mut g, Compare::default());
+        assert!(d.is_empty(), "{name:?}：{}", d[0]);
+    }
+    // 写过字（在 `clear` 那一行末尾写 y；或者写一个非法字节，打出 U+FFFD，这一行还是提示符）；
+    // 不带 ED 3。
+    for after in [
+        &b"\x1b[3J\x1b[A\x1b[20Gy\x1b[H\x1b[2J"[..],
+        b"\x1b[3J\x1b[A\x1b[20G\xff\x1b[H\x1b[2J",
+        b"\x1b[H\x1b[2J",
+    ] {
+        let name = String::from_utf8_lossy(after);
+        let (mut k, mut g) = (
+            Kelp::new(80, 24, 1 << 20),
+            Ghostty::new(80, 24, Scrollback::Lines(1000)),
+        );
+        let s = clear_session(after);
+        k.feed(&s);
+        g.feed(&s);
+        assert!(
+            g.dump().history > 0,
+            "{name:?}：libghostty 推进了 scrollback"
+        );
+        assert_eq!(k.terminal().ed2_after_ed3_hits(), 0, "{name:?}");
+        let d = diff_with_history(&mut k, &mut g, Compare::default());
+        assert!(d.is_empty(), "{name:?}：{}", d[0]);
+    }
+}

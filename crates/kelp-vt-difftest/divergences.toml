@@ -21,6 +21,16 @@ status = "decided"
 found_by = "references.rs report_alacritty_vs_ghostty / erase_bce"
 
 [[divergence]]
+id = "ed2-after-ed3"
+sequence = '提示符下运行 macOS 的 clear（TERM=xterm-256color 时发 \e[3J\e[H\e[2J），shell 集成发了 OSC 133'
+ghostty = "ED 3 清空 scrollback 之后，ED 2 照样走 ed2-scrollback 的提示符启发式（运行 clear 的那一行是提示符），把整屏推进刚清空的 scrollback。40 条命令之后 clear（80x24）实测 scrollback 留下 23 行，往上翻、或者缩窄窗口时能看到 clear 之前的那一屏"
+alacritty = ""
+kelp = "own"
+reason = "程序刚要求清掉 scrollback，再把屏幕推进去违背本意，理由同 clear-to-start-at-prompt。口径：主屏收到 ED 3 之后、ED 2 之前没写过字（打印字符、REP、非法字节打出的 U+FFFD 都算写字；光标移动、换行、改样式、OSC 等不算），ED 2 就不走启发式，直接清屏。不带 ED 3 的老式 clear（\e[H\e[2J，【推断，未核对】zsh 的 ^L 发的也是它）照旧走启发式，和 libghostty 一致。用户手动验证 kelp-vt-reflow.md §8.1 第 4 条时发现。随机差分用 set_ed2_after_ed3_pushes 照 libghostty 的规则跑，并数这条规则碰到的次数（每个测试 4000 例里 70–87 次），其余部分照常比；回归测试是 kelp.rs 的 clear_after_ed3_keeps_scrollback_empty"
+status = "decided"
+found_by = "用户手动验证；kelp.rs clear_after_ed3_keeps_scrollback_empty"
+
+[[divergence]]
 id = "clear-to-start-at-prompt"
 sequence = '光标在 OSC 133 提示符或输入区时按 ⌘K（宿主调用 clear_to_start，不是控制序列）'
 ghostty = "Termio.clearScreen 先清 scrollback，再调 eraseDisplay(.complete)【事实，读代码】。在 libghostty 上用 ED 3 + ED 2 实测（20x6，提示符在最后一行，单行和两行提示符各一次）【事实】：屏幕最后一个非空行是提示符，触发 ed2-scrollback 的启发式，整屏 6 行推进刚清空的 scrollback；光标跟着内容移出屏幕，停在左上角 (0,0)。源码在那里留了 TODO（先把当前行标成 command 的那段被注释掉了），【推断】不是有意的"

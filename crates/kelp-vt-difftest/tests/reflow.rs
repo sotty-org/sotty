@@ -204,7 +204,7 @@ fn next_size(rng: &mut Rng, width: u16, widest: u16, fixed: bool) -> (u16, u16) 
 fn random(seed: u64, extra: Extra) {
     let mut rng = Rng(seed);
     let mut failures = Vec::new();
-    let mut kept = 0;
+    let (mut kept, mut ed3_hits) = (0, 0);
     // 最后 1000 例主屏没有 scrollback（上限 0）：排在后面，前 3000 例的随机序列不变。
     for i in 0..4000 {
         let none = i >= 3000;
@@ -221,6 +221,9 @@ fn random(seed: u64, extra: Extra) {
                 Ghostty::new(cols, rows, Scrollback::Lines(10_000)),
             )
         };
+        // ED 3 之后紧跟着的 ED 2 照 libghostty 走提示符启发式（差异清单 ed2-after-ed3）。只放过这一条
+        // 规则，开关打开时 kelp 走的是改之前的代码，其余部分照常比。
+        k.terminal().set_ed2_after_ed3_pushes(true);
         k.feed(first.as_bytes());
         g.feed(first.as_bytes());
         let sb = if none { " 无 scrollback" } else { "" };
@@ -343,6 +346,7 @@ fn random(seed: u64, extra: Extra) {
                 bad = compare(&mut k, &mut g, none);
             }
         }
+        ed3_hits += k.terminal().ed2_after_ed3_hits();
         if let Some(d) = bad {
             failures.push(format!("{log}\n  {d}"));
             if failures.len() >= 8 {
@@ -353,6 +357,9 @@ fn random(seed: u64, extra: Extra) {
     // 随机输入里 OSC 133 的标记常常只发一半。kelp 补清以后照常比，不跳过比较；次数是给规则变宽留的
     // 警戒线（现在每个测试 4000 例里 226–255 次）。
     assert!(kept < 300, "{kept} 次 resize 因为提示符下面压着输出没清");
+    // 随机输入要碰得到这条规则，开关才算测过（现在每个测试 4000 例里 70–87 次）。
+    println!("ED 3 之后紧跟着提示符下的 ED 2：{ed3_hits} 次");
+    assert!(ed3_hits > 0);
     assert!(
         failures.is_empty(),
         "和 libghostty 不一致：\n{}",
