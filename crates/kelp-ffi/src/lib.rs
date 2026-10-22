@@ -217,7 +217,11 @@ pub unsafe extern "C" fn kelp_app_start(app: *mut App) {
             }
             warn!("kelp_app_start before kelp_window_new and kelp_window_set_titlebar");
         }
-        a.call((), |s| s.start(false));
+        a.call((), |s| {
+            #[cfg(feature = "frame-stats")]
+            s.record_frame_stats("swift");
+            s.start(false);
+        });
     })
 }
 
@@ -421,11 +425,17 @@ pub unsafe extern "C" fn kelp_window_userdata(win: *mut Window) -> *mut c_void {
 pub unsafe extern "C" fn kelp_window_frame(win: *mut Window, _target_ts: f64) -> bool {
     entry("kelp_window_frame", false, || {
         // SAFETY: 调用方保证。
-        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_frame") } {
-            a.call_window(id, (), |s, _| s.frame(id));
-        }
-        // 第 1 阶段：要画会再发 REQUEST_FRAME（§3.5，返回值的语义到接 display link 时再定）。
-        false
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_frame") }) else {
+            return false;
+        };
+        // 标志要在闭包里、settle 之前取走：settle 的 flush 最后会把还留着的标志合成 REQUEST_FRAME
+        // （§3.5）。之后派发效果时嵌套的调用又要帧的话，照样会发，Swift 当成"确保在跑"。
+        a.call_window(id, false, |s, _| {
+            #[cfg(feature = "frame-stats")]
+            s.frame_stats_vsync(_target_ts);
+            s.frame(id);
+            s.take_frame_wanted(id)
+        })
     })
 }
 
@@ -495,12 +505,12 @@ pub unsafe extern "C" fn kelp_window_close_requested(win: *mut Window) {
 
 /// # Safety
 ///
-/// 同 [`kelp_window_free`]。可以在任何回调里调。
+/// 同 [`kelp_app_free`]。可以在任何回调里调，窗口释放以后也可以。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_dialog_result(win: *mut Window, id: u64, answer: u8) {
+pub unsafe extern "C" fn kelp_dialog_result(app: *mut App, id: u64, answer: u8) {
     entry("kelp_dialog_result", (), || {
         // SAFETY: 调用方保证。
-        if let Some((a, _)) = unsafe { window_ref(win, "kelp_dialog_result") } {
+        if let Some(a) = unsafe { app_ref(app, "kelp_dialog_result") } {
             a.dialog_result(id, answer);
         }
     })
@@ -508,12 +518,12 @@ pub unsafe extern "C" fn kelp_dialog_result(win: *mut Window, id: u64, answer: u
 
 /// # Safety
 ///
-/// 同 [`kelp_window_free`]。可以在任何回调里调。
+/// 同 [`kelp_dialog_result`]。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_sheet_ended(win: *mut Window, id: u64) {
+pub unsafe extern "C" fn kelp_sheet_ended(app: *mut App, id: u64) {
     entry("kelp_sheet_ended", (), || {
         // SAFETY: 调用方保证。
-        if let Some((a, _)) = unsafe { window_ref(win, "kelp_sheet_ended") } {
+        if let Some(a) = unsafe { app_ref(app, "kelp_sheet_ended") } {
             a.sheet_ended(id);
         }
     })
@@ -527,6 +537,9 @@ pub unsafe extern "C" fn kelp_window_set_focus(win: *mut Window, focused: bool) 
     entry("kelp_window_set_focus", (), || {
         // SAFETY: 调用方保证。
         if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_set_focus") } {
+            if focused {
+                a.reopen_ime(id);
+            }
             a.call_window(id, (), |s, _| s.focus_changed(id, focused));
         }
     })
@@ -602,10 +615,26 @@ pub unsafe extern "C" fn kelp_window_ime_preedit(
         let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_ime_preedit") }) else {
             return;
         };
+        if !a.ime_open(id) {
+            return;
+        }
         // SAFETY: 调用方保证。
         let text = unsafe { c_text(text, "kelp_window_ime_preedit") };
         let preedit = ime::preedit(text, sel_location, sel_length);
         a.call_window(id, (), |s, _| s.preedit(id, preedit));
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_key_began(win: *mut Window) {
+    entry("kelp_window_key_began", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_key_began") } {
+            a.reopen_ime(id);
+        }
     })
 }
 
@@ -619,6 +648,9 @@ pub unsafe extern "C" fn kelp_window_ime_commit(win: *mut Window, text: *const c
         let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_ime_commit") }) else {
             return;
         };
+        if !a.ime_open(id) {
+            return;
+        }
         // SAFETY: 调用方保证。
         let Some(text) = (unsafe { c_text(text, "kelp_window_ime_commit") }) else {
             return;
@@ -661,6 +693,9 @@ pub unsafe extern "C" fn kelp_window_mouse_button(
             _ => None,
         };
         let clicks = (pressed && click_count > 0).then_some(click_count);
+        if pressed {
+            a.reopen_ime(id);
+        }
         a.call_window(id, (), |s, w| {
             s.set_modifiers(keys::modifiers(mods));
             // 按下的位置要是最新的（winit 先发 CursorMoved 再发 MouseInput）。
@@ -788,13 +823,14 @@ mod tests {
             kelp_window_resize: fn(*mut Window, f64, f64, f64) -> ();
             kelp_window_set_titlebar: fn(*mut Window, *const KelpTitlebar) -> ();
             kelp_window_close_requested: fn(*mut Window) -> ();
-            kelp_dialog_result: fn(*mut Window, u64, u8) -> ();
-            kelp_sheet_ended: fn(*mut Window, u64) -> ();
+            kelp_dialog_result: fn(*mut App, u64, u8) -> ();
+            kelp_sheet_ended: fn(*mut App, u64) -> ();
             kelp_window_set_focus: fn(*mut Window, bool) -> ();
             kelp_window_set_occluded: fn(*mut Window, bool) -> ();
             kelp_window_key: fn(*mut Window, *const KelpKey) -> bool;
             kelp_window_ime_preedit: fn(*mut Window, *const c_char, u64, u64) -> ();
             kelp_window_ime_commit: fn(*mut Window, *const c_char) -> ();
+            kelp_window_key_began: fn(*mut Window) -> ();
             kelp_window_mouse_button: fn(*mut Window, u8, u8, u32, f64, f64, u8) -> ();
             kelp_window_mouse_move: fn(*mut Window, f64, f64, u32) -> ();
             kelp_window_mouse_exit: fn(*mut Window) -> ();

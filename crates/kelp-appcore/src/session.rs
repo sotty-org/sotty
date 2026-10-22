@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use crate::dialog::Sheets;
 use crate::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
-use crate::host::{AppEffect, CursorShape, EffectQueue, Host, WindowEffect};
+use crate::host::{AppEffect, CursorShape, EffectQueue, Host, Unlocked, WindowEffect};
 use crate::input::{HeldKeys, KeyInput, closes_exited_pane};
 use crate::main_queue::{MainQueue, MainSender, Waker};
 use crate::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
@@ -424,7 +424,7 @@ pub struct Session {
     /// 发给前端的效果，前端在每次调用返回后派发（[`Session::effects`]）。
     effects: EffectQueue,
     /// 同步调用（剪贴板读写）。winit 前端是 kelp-app 的 `WinitHost`，测试换成假的。
-    host: Box<dyn Host>,
+    host: Unlocked,
     /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
     config: Config,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
@@ -540,6 +540,11 @@ pub struct Session {
     attention: crate::attention::Attention<PaneId>,
     #[cfg(target_os = "macos")]
     dock_badge: Option<String>,
+    /// 帧的统计（[`crate::frame_stats`]），和按时间表合成按键的一次性测量。
+    #[cfg(feature = "frame-stats")]
+    stats: crate::frame_stats::FrameStats,
+    #[cfg(feature = "frame-stats")]
+    bench: Option<crate::frame_bench::Bench>,
     /// 读图线程，第一次只有图片的 ⌘V 时才起（[`Session::send_image_job`]）。声明在
     /// `paste_store` 前面：字段按声明顺序析构，不经过 `shutdown` 直接释放 Session 时也和
     /// `shutdown` 一样，先让线程停下，再清理临时目录。
@@ -598,7 +603,7 @@ impl Session {
             main_queue,
             main_batch: Vec::new(),
             effects: EffectQueue::default(),
-            host,
+            host: Unlocked(host),
             core_factory,
             font_size: loaded.config.font.size,
             sidebar: SidebarState::new(loaded.config.window.sidebar_width, false),
@@ -666,6 +671,10 @@ impl Session {
             attention: Default::default(),
             #[cfg(target_os = "macos")]
             dock_badge: None,
+            #[cfg(feature = "frame-stats")]
+            stats: crate::frame_stats::FrameStats::new(),
+            #[cfg(feature = "frame-stats")]
+            bench: None,
             #[cfg(unix)]
             paste_store: paste::PasteStore::new(),
             #[cfg(unix)]
@@ -1232,6 +1241,10 @@ impl Session {
             self.reload_debounce.due(),
             self.scrollbar.hide_at(),
             self.blink_wake_at,
+            #[cfg(feature = "frame-stats")]
+            self.bench
+                .as_ref()
+                .and_then(crate::frame_bench::Bench::wake),
         ]
         .into_iter()
         .flatten()
@@ -2565,6 +2578,8 @@ impl Session {
 
     /// 按 `w.chrome` 画一帧。
     fn paint_frame(&mut self) {
+        #[cfg(feature = "frame-stats")]
+        let started = Instant::now();
         debug_assert!(
             !self.window.as_ref().is_some_and(|w| w.gpu.lost()),
             "paint after the GPU device was lost"
@@ -2709,6 +2724,9 @@ impl Session {
         }
         frame.ui(&mut w.tab_ui);
         let outcome = frame.present();
+        #[cfg(feature = "frame-stats")]
+        self.stats
+            .frame(started, matches!(outcome, FrameOutcome::Presented(_)));
         if let FrameOutcome::Skipped(reason) = outcome {
             debug!("frame skipped: {reason:?}");
         }
@@ -4248,6 +4266,8 @@ impl Session {
                     .is_some_and(|tree| tree.contains(id))
                 {
                     self.blink.activity(Instant::now());
+                    #[cfg(feature = "frame-stats")]
+                    self.stats.output(Instant::now());
                     self.redraw();
                 }
             }
@@ -4283,7 +4303,11 @@ impl Session {
             }
             #[cfg(target_os = "macos")]
             MainMsg::DialogResult { id, answer } => {
-                let Some(w) = &mut self.window else { return };
+                // 窗口已经放掉了（detach 时挂着的确认已经按取消回答过）：迟到的回报丢掉。
+                let Some(w) = &mut self.window else {
+                    debug!("dialog {id} answered after its window went away; dropped");
+                    return;
+                };
                 let (answered, effects) = w.sheets.resolve(id, answer);
                 self.effects.push_sheets(w.id, effects);
                 if let Some((pending, answer)) = answered {
@@ -4291,12 +4315,13 @@ impl Session {
                 }
             }
             #[cfg(target_os = "macos")]
-            MainMsg::SheetEnded(id) => {
-                if let Some(w) = &mut self.window {
+            MainMsg::SheetEnded(id) => match &mut self.window {
+                Some(w) => {
                     let effects = w.sheets.ended(id);
                     self.effects.push_sheets(w.id, effects);
                 }
-            }
+                None => debug!("sheet {id} ended after its window went away; dropped"),
+            },
             #[cfg(not(target_os = "macos"))]
             MainMsg::DialogResult { .. } | MainMsg::SheetEnded(_) => {}
             MainMsg::InlineEditEnded { id, text } => self.inline_edit_ended(id, text),
@@ -4341,6 +4366,16 @@ impl Session {
                 .filter(|w| w.frame_wanted.take())
                 .map(|w| w.id),
         );
+    }
+
+    /// 取走一个窗口"要画一帧"的标志，和 [`Session::take_frames_wanted`] 是同一个。Swift 外壳的
+    /// display link 画完一帧时用（`kelp_window_frame` 的返回值，macos-shell.md §3.5）：画这一帧
+    /// 时又要了下一帧（侧栏逐帧滑动、失败帧马上重试），就在下一个 vsync 接着画，不再发
+    /// `REQUEST_FRAME`。自己有节拍的（spinner、闪烁、退避后的重试）走 [`Session::tick`] 的定时。
+    pub fn take_frame_wanted(&self, win: WindowId) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|w| w.id == win && w.frame_wanted.take())
     }
 
     /// 窗口视图的 Services 和无障碍读的文字。前端把它交给自己的视图（view-ext）。
@@ -4530,14 +4565,68 @@ impl Session {
             warn!("could not remove pasted images: {err}");
         }
         self.panes.clear();
+        #[cfg(feature = "frame-stats")]
+        self.stats.flush();
+    }
+
+    /// 开始记帧的统计（[`crate::frame_stats`]），写到 state 目录下。`frontend` 是 `winit` 或
+    /// `swift`。设了 `KELP_FRAME_BENCH` 时还按 [`crate::frame_bench`] 的时间表跑一遍测量，然后退出。
+    /// 在 [`Session::set_state_path`] 之后、[`Session::start`] 之前调。
+    #[cfg(feature = "frame-stats")]
+    pub fn record_frame_stats(&mut self, frontend: &'static str) {
+        self.stats.open(self.state_path.as_deref(), frontend);
+        self.bench = crate::frame_bench::Bench::from_env(Instant::now());
+    }
+
+    /// display link 给的这一帧的目标显示时间（秒，`CACurrentMediaTime` 的时基），在
+    /// [`Session::frame`] 之前调。
+    #[cfg(feature = "frame-stats")]
+    pub fn frame_stats_vsync(&mut self, target_ts: f64) {
+        self.stats.vsync(target_ts);
+    }
+
+    /// 测量的时间表到点了：记 mark、合成按键，最后退出。
+    #[cfg(feature = "frame-stats")]
+    fn run_bench(&mut self, now: Instant) {
+        use crate::frame_bench::Step;
+        let Some(step) = self.bench.as_mut().and_then(|b| b.step(now)) else {
+            return;
+        };
+        match step {
+            Step::Run(mark, keys) => {
+                if let Some(mark) = mark {
+                    self.stats.mark(mark);
+                }
+                for key in keys {
+                    self.stats.key(now);
+                    self.handle_key(key);
+                }
+            }
+            Step::Quit => {
+                self.stats.mark("quit");
+                self.perform(Action::Quit);
+            }
+        }
     }
 
     /// 前端要关掉这个窗口（Swift 外壳的 `kelp_window_free`）：当场放掉渲染器（surface 指着前端的
     /// 视图）和窗口上的状态，返回后前端可以释放视图。之后对这个窗口的调用都忽略。tab 和 pane
     /// 不动：第 1 阶段只有一个窗口，接着就是退出。
     pub fn detach_window(&mut self, win: WindowId) {
-        if self.is_window(win) {
-            self.window = None;
+        if !self.is_window(win) {
+            return;
+        }
+        // 挂着的确认没有窗口可显示了，按取消回答（和被换下、被撤掉的确认一样）。系统发起的
+        // 退出因此答复不退：不答复的话 AppKit 一直等 applicationShouldTerminate 的 LATER。
+        #[cfg(target_os = "macos")]
+        let pending = self
+            .window
+            .as_mut()
+            .and_then(|w| w.sheets.withdraw(|_| true).0);
+        self.window = None;
+        #[cfg(target_os = "macos")]
+        if let Some(pending) = pending {
+            self.answered(pending, Answer::Cancel);
         }
     }
 
@@ -4809,6 +4898,9 @@ impl Session {
                 }
             }
         }
+        #[cfg(feature = "frame-stats")]
+        self.stats
+            .mark(if focused { "focused" } else { "unfocused" });
         if let Some(w) = &mut self.window {
             w.focused = focused;
             // 失焦时渲染器画空心光标。
@@ -4827,6 +4919,9 @@ impl Session {
         if !self.is_window(win) {
             return;
         }
+        #[cfg(feature = "frame-stats")]
+        self.stats
+            .mark(if occluded { "occluded" } else { "visible" });
         if let Some(w) = &mut self.window {
             w.occluded = occluded;
             // 遮挡期间渲染器的 next_wakeup 返回 None，动画不会让事件循环空转。
@@ -4841,6 +4936,10 @@ impl Session {
     /// 一次按键（中立类型，前端翻译好）。
     pub fn key(&mut self, win: WindowId, input: KeyInput) {
         if self.is_window(win) {
+            #[cfg(feature = "frame-stats")]
+            if input.event.state == KeyState::Press && !input.modifier_only {
+                self.stats.key(Instant::now());
+            }
             self.handle_key(input);
         }
     }
@@ -5027,6 +5126,11 @@ impl Session {
     /// 每轮事件处理完调一次：处理到点的定时事情，同步 tab 栏、tooltip、Dock 等，返回下次要
     /// 醒来的时间（None 是只等事件）。
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
+        #[cfg(feature = "frame-stats")]
+        {
+            self.stats.tick();
+            self.run_bench(now);
+        }
         self.paste_dropped();
         // agent 的定时事情（融合窗口结束、补探测）不受窗口遮挡影响，单独排。
         if self.agent_wake_at.is_some_and(|t| t <= now) {
@@ -7774,6 +7878,45 @@ mod tests {
         assert_eq!(left.pasted(), Vec::<String>::new());
     }
 
+    /// 系统发起的退出在等确认时窗口被释放：当场答复不退，不让 AppKit 一直等着；之后迟到的
+    /// 回答什么也不做。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn detaching_answers_a_waiting_system_quit() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let busy = open_fake_tab(&mut h.app, "set -m; sleep 30; true", None);
+        wait_until("sleep holds the foreground", || {
+            h.app
+                .panes
+                .get(busy.pane)
+                .and_then(Pane::running_process)
+                .as_deref()
+                == Some("sleep")
+        });
+        drain(&mut h.app, |_| {});
+        h.app.main_message(MainMsg::TerminateRequested);
+        let asked = confirms(&mut h.app);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+
+        let replies = |app: &mut Session| {
+            let mut out = Vec::new();
+            drain(app, |effect| {
+                if let Effect::App(AppEffect::ReplyTerminate(ok)) = effect {
+                    out.push(ok);
+                }
+            });
+            out
+        };
+        h.app.detach_window(WIN);
+        assert_eq!(replies(&mut h.app), [false]);
+        h.app.main_message(MainMsg::DialogResult {
+            id: asked[0].0,
+            answer: Answer::Confirm,
+        });
+        assert_eq!(replies(&mut h.app), Vec::<bool>::new());
+    }
+
     /// `kelp_window_free` 要同步放掉渲染器：之后前端就释放视图了。layer 的引用计数回到 attach
     /// 之前，说明 surface 已经放掉；之后对这个窗口的调用都不做事。
     #[test]
@@ -9588,6 +9731,16 @@ mod tests {
             frame_wanted(&h.app),
             "asks for the next frame while sliding"
         );
+        // display link 那条路：画完一帧时取走的是同一个标志，取走以后不再列进 take_frames_wanted。
+        let id = h.app.window.as_ref().unwrap().id;
+        h.app.render();
+        assert!(
+            !h.app.take_frame_wanted(WindowId(id.0 + 1)),
+            "another window"
+        );
+        assert!(h.app.take_frame_wanted(id), "the next vsync draws again");
+        assert!(!frame_wanted(&h.app), "taken, no REQUEST_FRAME");
+        assert!(!h.app.take_frame_wanted(id));
 
         // 中途再按：从当前位置往回走，不跳到收起的那一端再出发。
         let now = Instant::now();
@@ -9618,6 +9771,37 @@ mod tests {
         assert_eq!(pane_x(&h.app), 0.0);
         assert!(!frame_wanted(&h.app));
         assert_eq!(resizes(), before + 3);
+    }
+
+    /// frame-stats 的钩子：画的帧、按键到它之后有输出再上屏的那一帧都记下，shutdown 时落盘。
+    #[test]
+    #[cfg(all(feature = "frame-stats", target_os = "macos"))]
+    fn frame_stats_record_frames_and_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.state_path = Some(dir.path().join("state.toml"));
+        app.record_frame_stats("winit");
+        let mut h = offscreen(app);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let id = h.app.window.as_ref().unwrap().id;
+        h.app.render();
+        h.app.key(id, plain_key('a'));
+        h.app.main_message(MainMsg::Wakeup(fake.pane));
+        h.app.render();
+        h.app.shutdown();
+        let file = std::fs::read_dir(dir.path().join("frame-stats"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let text = std::fs::read_to_string(file).unwrap();
+        let count = |ev: &str| text.matches(&format!(r#""ev":"{ev}""#)).count();
+        assert_eq!(count("start"), 1, "{text}");
+        assert!(count("frame") >= 2, "{text}");
+        assert_eq!(count("key"), 1, "{text}");
+        assert!(text.contains(r#""frontend":"winit""#), "{text}");
     }
 
     /// 滑动中途网格的位置：左侧布局的 x、y 都在两端之间走（y 不在第一帧就跳到终点）；右侧

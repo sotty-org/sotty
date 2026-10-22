@@ -1,4 +1,6 @@
 mod app;
+#[cfg(all(feature = "frame-stats", target_os = "macos"))]
+mod frame_bench;
 #[cfg(all(feature = "keylat", target_os = "macos"))]
 mod keylat;
 mod keymap;
@@ -24,6 +26,11 @@ fn main() -> anyhow::Result<()> {
             keylat::check_env();
             // 不抢焦点：不激活、不出现在 Dock 里。
             builder.with_activation_policy(winit::platform::macos::ActivationPolicy::Prohibited);
+            builder.with_activate_ignoring_other_apps(false);
+        }
+        #[cfg(feature = "frame-stats")]
+        if frame_bench::on() {
+            builder.with_activation_policy(winit::platform::macos::ActivationPolicy::Accessory);
             builder.with_activate_ignoring_other_apps(false);
         }
     }

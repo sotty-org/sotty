@@ -434,6 +434,15 @@ impl App {
         // keylat 量按键延迟时窗口不显示，免得抢焦点（src/keylat.rs）。
         #[cfg(not(all(feature = "keylat", target_os = "macos")))]
         if let Some(w) = &self.window {
+            #[cfg(all(feature = "frame-stats", target_os = "macos"))]
+            if crate::frame_bench::on() {
+                if let Some(view) = self.ns_view() {
+                    crate::frame_bench::show(view);
+                }
+            } else {
+                w.window.set_visible(true);
+            }
+            #[cfg(not(all(feature = "frame-stats", target_os = "macos")))]
             w.window.set_visible(true);
         }
         self.push_titlebar();
@@ -854,6 +863,8 @@ impl App {
             );
             self.sync_menu_state();
         }
+        #[cfg(feature = "frame-stats")]
+        self.session.record_frame_stats("winit");
         // keylat 用 process::exit 结束，走不到 `exiting` 的清理，所以不建命令行目录和 socket。
         self.session
             .start(cfg!(all(feature = "keylat", target_os = "macos")));

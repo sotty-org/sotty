@@ -1,8 +1,10 @@
 // 终端的 NSView：把键盘、鼠标、滚动和尺寸变化交给 TerminalInput（实际是 kelp-ffi 的窗口）。
-// 第 1 阶段是默认的 layer-backed NSView：不重写 makeBackingLayer，也不自己设 layer，wgpu 在它的
-// layer 上插一个 CAMetalLayer 子 layer（docs/design/macos-shell.md §3.5）。
+// backing layer 是 CAMetalLayer（makeBackingLayer），wgpu 直接在它上面画（KELP_SURFACE_CA_METAL_LAYER，
+// docs/design/macos-shell.md §3.5）。contentsScale 由这里设；drawableSize、contentsGravity、改尺寸
+// 期间的 presentsWithTransaction 由 Rust 在 kelp_window_resize 里设（kelp-render gpu/layer.rs）。
 
 import AppKit
+import QuartzCore
 
 /// view 收到的输入。坐标都是点，原点在 view 左上角，y 向下（kelp.h 的约定）。
 @MainActor
@@ -16,15 +18,56 @@ protocol TerminalInput: AnyObject {
         momentumPhase: UInt8, mods: UInt32)
     /// view 的尺寸（点）或 scale 变了。
     func resize(size: CGSize, scale: CGFloat)
+    /// 输入法的预编辑。nil 表示清掉；selected 是 setMarkedText 给的 selectedRange（UTF-16），原样传。
+    func imePreedit(_ text: String?, selected: NSRange)
+    /// 输入法提交的文字（组字结束、不在 keyDown 里的 insertText）。
+    func imeCommit(_ text: String)
+    /// 最近一次 SET_IME_RECT：点，原点在 view 左上角。
+    var imeRect: NSRect? { get }
+    /// 一次按键开始了（keyDown 在交给输入法之前；flagsChanged 只在 fn 按下时）：Rust 在 IME_CANCEL
+    /// 之后丢掉输入法的文字，到这里才停。
+    func keyBegan()
 }
 
 final class TerminalView: NSView {
     weak var input: TerminalInput?
     private var tracking: NSTrackingArea?
 
+    // 输入法的状态（TextInput.swift）。
+    /// 现在的 marked text，空串表示没有在组字。
+    var markedText = ""
+    /// 最近一次 setMarkedText 给的 selectedRange。
+    var markedSelection = NSRange(location: 0, length: 0)
+    /// 在 keyDown 的 interpretKeyEvents 里时不是 nil：这期间 insertText 的文字先攒在这里。
+    var keyTextAccumulator: [String]?
+    /// IME_CANCEL 期间（discardMarkedText 里）为 true：输入法同步回调的是被取消的组字，忽略。
+    var imeSuppressed = false
+    /// keyDown 里把事件交给输入法。测试换成模拟输入法的闭包。
+    lazy var interpret: (NSEvent) -> Void = { [unowned self] in interpretKeyEvents([$0]) }
+    /// 取消组字时调。测试换成模拟输入法同步回调的闭包。
+    lazy var discardMarkedText: () -> Void = { [unowned self] in
+        inputContext?.discardMarkedText()
+    }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
+        // 内容全由 Metal 画，AppKit 不用重画 layer；新尺寸的帧画出来之前旧帧贴左上角，不拉伸
+        // （和 Rust 设的 contentsGravity 一致）。
+        layerContentsRedrawPolicy = .never
+        layerContentsPlacement = .topLeft
+        // 放进窗口之前就设一次，第一帧不会是 1x。
+        metalLayer.contentsScale = scale
+    }
+
+    override func makeBackingLayer() -> CALayer {
+        CAMetalLayer()
+    }
+
+    /// wgpu 画进去的 layer。活到 view 释放，kelp_window_free 在那之前。
+    var metalLayer: CAMetalLayer {
+        // wantsLayer 之后 AppKit 用 makeBackingLayer 建的就是它。
+        layer as! CAMetalLayer
     }
 
     @available(*, unavailable)
@@ -52,16 +95,23 @@ final class TerminalView: NSView {
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        // 先设 layer 的 scale，Rust 按新 scale 配 drawableSize、当场画一帧。
+        metalLayer.contentsScale = scale
         input?.resize(size: bounds.size, scale: scale)
     }
 
     // MARK: 键盘
 
-    override func keyDown(with event: NSEvent) { sendKey(event) }
+    override func keyDown(with event: NSEvent) { keyDownWithInputMethod(event) }
     override func keyUp(with event: NSEvent) { sendKey(event) }
-    override func flagsChanged(with event: NSEvent) { sendKey(event) }
+    override func flagsChanged(with event: NSEvent) {
+        if KeyTranslation.isFunctionKeyPress(event) {
+            input?.keyBegan()
+        }
+        sendKey(event)
+    }
 
-    private func sendKey(_ event: NSEvent) {
+    func sendKey(_ event: NSEvent) {
         if let fields = KeyTranslation.fields(for: event) {
             input?.key(fields)
         }
@@ -124,7 +174,8 @@ final class TerminalView: NSView {
         input?.mouseMove(at: point(of: event), mods: KeyTranslation.mods(event.modifierFlags))
     }
 
-    /// 事件的位置，换成原点在左上角。view 不翻转（isFlipped 为 false），以免影响 wgpu 插的子 layer。
+    /// 事件的位置，换成原点在左上角。view 不翻转（isFlipped 为 false）：标题栏几何
+    /// （TerminalWindowController.titlebarMetrics）和这里的换算都按不翻转写。
     func point(of event: NSEvent) -> CGPoint {
         let p = convert(event.locationInWindow, from: nil)
         return CGPoint(x: p.x, y: bounds.height - p.y)
