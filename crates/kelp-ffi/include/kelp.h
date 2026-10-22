@@ -33,7 +33,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 9
+#define KELP_ABI_VERSION 10
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -47,9 +47,10 @@ typedef struct kelp_window_s *kelp_window_t; /* 一个窗口（NSView + surface�
  * - 效果里的、clipboard_write 收到的：借用，只在这次回调期间有效；
  * - host 的 clipboard_read_* 返回的：Swift 用 malloc 分配，Rust 用完调 host.free_string；
  *   没有内容一律返回 {NULL, 0}；
- * - kelp_* 返回的（kelp_app_menu_spec、kelp_window_selection_text、kelp_window_visible_text）：
- *   Rust 分配，Swift 用完一定要调 kelp_string_free，不能用 free() 或 host.free_string。反过来，
- *   clipboard_read_* 返回给 Rust 的（Swift 分配）也不能交给 kelp_string_free。
+ * - kelp_* 返回的（kelp_app_menu_spec、kelp_window_selection_text、kelp_window_visible_text、
+ *   kelp_config_open、kelp_config_event）：Rust 分配，Swift 用完一定要调 kelp_string_free，不能
+ *   用 free() 或 host.free_string。反过来，clipboard_read_* 返回给 Rust 的（Swift 分配）也不能
+ *   交给 kelp_string_free。
  * - 拿错释放函数：debug 构建查两种，kelp_string_free 收到的不是 Rust 分配、还没释放的（Swift
  *   分配的、释放过的、len 改过的），以及 clipboard_read_* 交回了 Rust 的字符串；查到时 panic，
  *   在 extern "C" 里变成进程中止（先打印原因）。Swift 拿 Rust 的字符串去 free() 的错 Rust 查
@@ -749,9 +750,9 @@ void kelp_window_scroll(kelp_window_t win, double x, double y, double dx, double
 /* ---- 菜单和命令 ---------------------------------------------------------------------- */
 
 /* 释放 Rust 分配的字符串（kelp_app_menu_spec、kelp_window_selection_text、
- * kelp_window_visible_text 的返回值），原样传回 ptr 和 len。{NULL, 0} 什么也不做。任意线程，
- * 任何回调里都可以调。拿错了的后果见上面"字符串"一节：debug 构建当场中止，release 构建
- * 不查。 */
+ * kelp_window_visible_text、kelp_config_open、kelp_config_event 的返回值），原样传回 ptr 和
+ * len。{NULL, 0} 什么也不做。任意线程，任何回调里都可以调。拿错了的后果见上面"字符串"一节：
+ * debug 构建当场中止，release 构建不查。 */
 void kelp_string_free(kelp_string_s s);
 
 /*
@@ -856,6 +857,35 @@ void kelp_inline_edit_ended(kelp_app_t app, uint64_t id, const char *text);
 bool kelp_window_has_selection(kelp_window_t win);
 kelp_string_s kelp_window_selection_text(kelp_window_t win);
 kelp_string_s kelp_window_visible_text(kelp_window_t win);
+
+/* ---- 设置窗口 -------------------------------------------------------------------------- */
+
+/*
+ * 设置窗口（docs/design/settings-window.md）。窗口和界面是 Swift 的，显示什么、改设置都由 Rust
+ * 决定：整窗的状态是一段 JSON（kelp-appcore settings 模块的 SettingsWindow::view），界面上的
+ * 操作编成 JSON 事件交给 kelp_config_event。改了设置 Rust 写进配置文件（kelp_app_new 给的
+ * 那个），由现有的热重载生效。设置窗口一个进程一个，所以挂在 app 上。
+ *
+ * 都在主线程上调，不能在同步回调（clipboard_*）里调，效果回调里可以。在同步回调里调，现在只有
+ * "Open Settings File" 会被查出来（同其他 kelp_*：debug 构建中止，release 构建记日志、不做），
+ * 别的调用不碰 Session，查不出来，也不要依赖。返回的字符串是 UTF-8，用完调 kelp_string_free；
+ * "没有"是 {NULL, 0}，Swift 用 ptr 是不是 NULL 判断。
+ *
+ * 窗口开着时配置文件被别处改了，Rust 不主动推：窗口回到前面（didBecomeKey）时 Swift 发
+ * {"action": "refresh"}，拿到新的状态。
+ */
+/* 打开（或者再次打开）设置窗口时调：重新读配置、探测导入来源，建这一次的状态，之前的丢掉。返回
+ * 整窗的状态；HOME 和 XDG_CONFIG_HOME 都没设时照样返回，原因写在里面的 problem。 */
+kelp_string_s kelp_config_open(kelp_app_t app);
+/* 界面发来的事件，以 \0 结尾的 JSON，只在调用期间有效。要刷新时返回新的整窗状态，否则
+ * {NULL, 0}。"Open Settings File" 由 Rust 处理，效果（OPEN_TEXT_EDITOR，打不开时 SHOW_DIALOG）
+ * 在这次调用返回前派发，这时返回 {NULL, 0}；在效果回调里调时，效果排在当前回调之后派发。
+ * 没有 kelp_config_open 过、json 是 NULL 或不是 UTF-8、认不出的事件，都返回 {NULL, 0}，记
+ * debug（不记原文：里面可能有路径）。 */
+kelp_string_s kelp_config_event(kelp_app_t app, const char *json);
+/* 设置窗口关了：丢掉状态。之后的 kelp_config_event 返回 {NULL, 0}，再打开先调
+ * kelp_config_open。 */
+void kelp_config_close(kelp_app_t app);
 
 #ifdef __cplusplus
 }

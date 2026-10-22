@@ -225,7 +225,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - 第 6 阶段之后，macOS 部分（AppKit 补丁）随 winit 的 macOS 路径一起删掉；
   - spec 类型提前挪进 `kelp-appcore`；
   - `open_in_text_editor` 是纯 Rust，也挪过去。
-- **kelp-settings-ui**（spike，41dbd28b、a8dc7cb4）：orchestrator 决定先合进 main，过渡期由 winit 前端用它开 Settings 和 Import。第 5 阶段把它的 Swift 代码并进 macOS 工程，这个 crate 随后删掉：在 B 下由 Swift 拥有窗口，不再需要 Rust 去开 Swift 窗口。过渡期它只链进 kelp-app，不能和 `libkelp_ffi.a` 一起链进 Swift app（§6 第 5 项）。
+- **kelp-settings-ui**（spike，41dbd28b、a8dc7cb4）：orchestrator 决定先合进 main，过渡期由 winit 前端用它开 Settings 和 Import。第 5 阶段把它的 Swift 代码并进 macOS 工程（已做：源码在 `macos/KelpShell/Settings*.swift`，这个 crate 的 build.rs 直接编那几个共用文件，过渡期只有一份源码），这个 crate 第 6 阶段随 winit 前端一起删掉（orchestrator 定）：在 B 下由 Swift 拥有窗口，不再需要 Rust 去开 Swift 窗口。过渡期它只链进 kelp-app，不能和 `libkelp_ffi.a` 一起链进 Swift app（§6 第 5 项）。
 - **依赖检查**：`kelp-appcore` 和 `kelp-ffi` 的依赖图里不能出现 `winit` 和 `objc2-app-kit`。用 `cargo metadata` 写成测试或检查脚本，第 0 阶段第 1 步就加上。
 
 ### 2.3 kelp-app 现有文件的归属
@@ -700,7 +700,11 @@ Swift 调进 Rust 的其他入口：
 - `kelp_app_menu_spec(app) -> kelp_string_s`：菜单的 JSON，第 3 阶段用。
 - `kelp_dialog_result`。
 - `kelp_app_should_terminate(app) -> NOW | CANCEL | LATER`。
-- `kelp_config_*`：给 Settings 用，沿用 kelp-f6 已定的接口（Swift 经 Rust 回调读写配置，走现有的 reload 路径）。
+- `kelp_config_open(app)`、`kelp_config_event(app, json)`、`kelp_config_close(app)`：第 5 阶段的 Settings（kelp-ac 起草，kelp-f6、kelp-99 已对齐，2026-10-22；ABI 版本 10，以 `kelp.h` 为准）。
+  - 和 winit 前端用同一个 `SettingsWindow`（kelp-appcore 的 settings 模块）：open 返回整窗状态的 JSON，界面的操作编成 JSON 事件交给 event，要刷新时返回新的状态，否则 `{NULL, 0}`。
+  - 改设置写进 `kelp_app_new` 给的配置文件，由现有的热重载生效。"Open Settings File" 由 Rust 处理，效果在 event 返回前派发。
+  - 状态挂在 app 上：设置窗口一个进程一个，和 4b 的多窗口不冲突。
+  - 窗口开着时配置被别处改了，Rust 不主动推，窗口回到前面时 Swift 发 `refresh` 重新取，和 winit 版一样（kelp-f6 定）。要实时同步时再加效果。
 
 #### 第 4a 阶段：原生 tab 栏和侧栏的 ABI（kelp-99 起草，kelp-f6、kelp-e2 已对齐，2026-10-22；Rust 侧已做，ABI 版本 7，以 `kelp.h` 为准）
 
@@ -1051,7 +1055,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 | **3 菜单、提示框、Dock、退出** | 按 `kelp_app_menu_spec` 建 NSMenu，加 validate；右键菜单；sheet 形式的确认、提示、改名；Dock 角标和跳动；`applicationShouldTerminate`；tooltip、光标形状；Services 和最低限度的无障碍；剪贴板改用 NSPasteboard；拖放 | §5.1 清单里第 3 阶段的各项全部可用；进程内测试覆盖菜单快捷键匹配（照 `tests/macos_menu.rs`） | kelp-e2 | 1.5–2 周 |
 | **4a tab 栏、侧栏、标题栏原生化（玻璃）** | 原生 tab 栏和侧栏（§1.4），`TABS_CHANGED` 和 tab 操作的 ABI（选中、新建、关闭、改名、拖动排序、右键菜单）；tab 位置和 `sidebar_width` 随配置推给 Swift；原生标题栏（删掉标题栏几何推送和拖动补丁）；全屏；macOS 26+ 用系统组件得到 Liquid Glass，14/15 退回 `NSVisualEffectView` 或纯色（`docs/research/liquid-glass.md`）；Session 在 Swift 前端不再生成 tab 栏的 UiList | tab 状态图标（图标、位置、tooltip 和已读的勾照 kelp-app.md §6.4）、拖动排序、改名、溢出、左右侧栏都和现在一致；VoiceOver 能读 tab；改尺寸时原生 tab 栏和 Metal 内容对齐（§6 第 9 项）；安静窗口测量玻璃侧栏放在 Metal 层旁边相对纯色的代价（liquid-glass.md §5 的 B 对 A） | kelp-e2（Swift），kelp-99（`TABS_CHANGED` 和 tab 的 ABI） | 2–2.5 周 |
 | **4b 多窗口** | Rust 侧支持多个窗口（现在只有一个窗口，`app.rs:2804`；Session API 已经按 `WindowId`，§3.1）；`NEW_WINDOW` 效果；每个窗口一套 4a 的 tab 栏和侧栏 | 新建、关闭多个窗口；每个窗口的 tab、焦点、菜单状态各自正确；退出时按窗口确认 | kelp-99（多窗口模型），kelp-e2（Swift） | 1–1.5 周 |
-| **5 Settings** | 把 kelp-settings-ui 的 Swift 代码并进工程，接 `kelp_config_*`；删掉 kelp-settings-ui crate | ⌘, 打开 Settings；修改后走 reload 路径生效；cargo 构建不再需要 swiftc | kelp-e2 | 0.5–1 周（不含 Settings 页面本身的功能） |
+| **5 Settings** | 把 kelp-settings-ui 的 Swift 代码并进工程，接 `kelp_config_*`（§3.6）；kelp-settings-ui crate 留给 winit 前端，第 6 阶段再删 | ⌘, 打开 Settings；修改后走 reload 路径生效；第 6 阶段删掉 crate 后 cargo 构建不再需要 swiftc | kelp-e2 | 0.5–1 周（不含 Settings 页面本身的功能） |
 | **6 切换默认入口** | §5.1 清单全部通过；`package-macos.sh` 改成 Swift 顶层；删掉 kelp-platform 的 AppKit 部分和 kelp-app 的 macOS 补丁；文档和 AGENTS.md 的日常命令改掉 | 打包产物签名校验通过；用户用 Swift 版日常使用一周没有回退；Win/Linux 前端在 macOS 上仍能编译、能跑 | orchestrator 统筹，kelp-e2 负责打包 | 1 周 |
 
 **4a 和第 1–3 阶段的依赖**（kelp-b1 整理，kelp-99 已确认并补充）：
@@ -1416,6 +1420,14 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 编辑时用鼠标点 Edit > Paste：粘进输入框，不粘进终端。打几个字以后用鼠标点 Edit > Undo：撤销的是输入框里的输入。
   - 用拼音在输入框里打中文：候选窗贴在输入框旁边，选词以后文字进输入框，不进终端。
   - 编辑时让这个 tab 自己结束（另开终端 `pkill -f "sleep 600"`）：输入框消失，app 照常可用。
+- 设置窗口（第 5 阶段）：
+  - ⌘,：Settings 窗口打开，在最前面，是 key window。
+  - 改 Font 一节的 Size：终端里的字跟着变。
+  - 窗口开着时在编辑器里改 config.toml 并保存，再点回设置窗口：显示的是文件里的新值。
+  - ⌘W 关掉设置窗口，再按 ⌘,：重新打开，显示的是文件里当前的值。
+  - 在 Size 里输入一个新值，不按回车直接 ⌘W，再按 ⌘,：新值保存了。【推断】关窗前先 `makeFirstResponder(nil)`，SwiftUI 的输入框失去焦点时提交；SettingsTests 用的是模拟的响应者，不是真的 SwiftUI 输入框。
+  - Open Settings File：用文本编辑器打开 config.toml。
+  - Import 页的 Choose File：选文件的面板以 sheet 的形式挂在设置窗口上，不是单独的窗口。
 
 ## 6. 风险和要先做的小验证
 

@@ -1,0 +1,153 @@
+// 设置窗口（docs/design/settings-window.md、docs/research/settings-pages.md）的模型和窗口。Swift
+// 外壳（SettingsWindowController.swift）和 kelp-settings-ui（winit 前端，第 6 阶段随 crate 删掉）
+// 共用这个文件和 SettingsState、SettingsPages、SettingsImportPage，所以这几个文件不能 import CKelp：
+// 和 Rust 怎么通信由各自的入口决定。
+//
+// 这里只负责画：显示什么由 Rust 决定（kelp-appcore 的 settings 模块），整窗的状态编成 JSON 交过来
+// （update(json:)）；改设置、按按钮之类的操作编成 JSON 事件交给入口给的 send，Rust 处理完再给新的
+// 状态。给用户看的文案都在 Rust 一侧写好，这里不拼字符串。只有侧栏选了哪一页、搜索框里的字是
+// Swift 自己的状态。
+
+import AppKit
+import SwiftUI
+
+/// 搜索结果的一行：一页，或者某页里的一个设置项。
+struct SearchResult: Identifiable, Equatable {
+    /// 设置项是 [`rowID`]，整页是页的 id。
+    var id: String
+    var page: String
+    var pageTitle: String
+    var title: String
+}
+
+/// 表单里一行的 id，搜索结果跳过去时用。
+func rowID(_ page: Page, _ section: PageSection, _ item: Item) -> String {
+    "\(page.id)/\(section.title)/\(item.title)"
+}
+
+final class SettingsModel: ObservableObject {
+    @Published var state = WindowState()
+    /// 侧栏选中的页。
+    @Published var page: String? = "general"
+    @Published var query = ""
+    /// 从搜索结果跳过去的那一行，高亮一会儿。
+    @Published var highlight: String?
+    /// 把一个事件（JSON 文本）交给 Rust。
+    private var sendEvent: (String) -> Void
+
+    init(json: String, send: @escaping (String) -> Void) {
+        sendEvent = send
+        update(json: json)
+    }
+
+    /// 每次打开都用新的状态和 send：窗口关了只是隐藏，再打开时 Rust 会重新读配置、重新探测。
+    func update(json: String, send: @escaping (String) -> Void) {
+        sendEvent = send
+        update(json: json)
+    }
+
+    func update(json: String) {
+        let next = WindowState.decode(json)
+        if next != state {
+            state = next
+        }
+    }
+
+    /// 改一项。`value` 是 Bool、Double、String、[String] 或 [String: String]。
+    func set(_ key: String, _ value: Any) {
+        send(["action": "set", "key": key, "value": value])
+        // Rust 拒绝时状态不变，控件也要回到原值：强制重画一次。
+        objectWillChange.send()
+    }
+
+    /// 窗口回到前面时：配置文件可能在编辑器里改过。
+    func refresh() {
+        send(["action": "refresh"])
+    }
+
+    func select(_ index: Int) {
+        send(["action": "select", "index": index])
+    }
+
+    func chooseFile(_ path: String) {
+        send(["action": "choose_file", "path": path])
+    }
+
+    func importNow() {
+        send(["action": "import"])
+    }
+
+    /// "Open Settings File" 按钮。
+    func openSettingsFile() {
+        send(["action": "open_settings_file"])
+    }
+
+    func reveal() {
+        guard let path = state.import.status?.reveal else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    /// 搜索框里的字出现在页名、设置项的名字、说明或值（快捷键、说明文字）里的。
+    var results: [SearchResult] {
+        let query = query.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return [] }
+        let matches = { (text: String?) in text?.localizedCaseInsensitiveContains(query) ?? false }
+        var results: [SearchResult] = []
+        for page in state.pages {
+            if matches(page.title) {
+                results.append(SearchResult(id: page.id, page: page.id, pageTitle: page.title, title: page.title))
+            }
+            for section in page.sections {
+                for item in section.items
+                where matches(item.title) || matches(item.note) || matches(item.value?.string) {
+                    results.append(SearchResult(
+                        id: rowID(page, section, item), page: page.id, pageTitle: page.title, title: item.title))
+                }
+            }
+        }
+        return results
+    }
+
+    /// 点了搜索结果：换到那一页，滚到那一行并高亮。
+    func jump(_ result: SearchResult) {
+        page = result.page
+        guard result.id != result.page else { return }
+        highlight = result.id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            if self?.highlight == result.id { self?.highlight = nil }
+        }
+    }
+
+    private func send(_ event: [String: Any]) {
+        guard
+            let data = try? JSONSerialization.data(withJSONObject: event, options: [.sortedKeys]),
+            let text = String(data: data, encoding: .utf8)
+        else { return }
+        sendEvent(text)
+    }
+}
+
+/// 建设置窗口（不显示）。关掉只是隐藏（isReleasedWhenClosed 为 false），入口留着它，下次打开再用。
+/// 窗口回到前面（didBecomeKey）时要发 refresh：配置文件可能在编辑器里改过。这个观察者由入口
+/// 自己加，SettingsModel 不是 Sendable，不能被通知的闭包捕获。
+@MainActor
+func makeSettingsWindow(model: SettingsModel) -> NSWindow {
+    let holder = WeakWindow()
+    let controller = NSHostingController(rootView: SettingsView(model: model, window: { holder.window }))
+    let window = NSWindow(contentViewController: controller)
+    holder.window = window
+    window.title = "Settings"
+    // 侧栏一直通到窗口顶上，红绿灯落在侧栏里，和系统设置一样。
+    window.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
+    window.isReleasedWhenClosed = false
+    window.center()
+    return window
+}
+
+/// SettingsView 要找自己的窗口（"Choose File…" 的面板挂在上面），窗口又持有 SettingsView：
+/// 弱引用断开这个环。
+private final class WeakWindow {
+    weak var window: NSWindow?
+}
