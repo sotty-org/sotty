@@ -283,6 +283,7 @@ impl PageList {
             next_serial: self.next_serial,
             remap: Vec::new(),
             kept_out: 0,
+            count_from_active_top: self.count_from_active_top,
         };
         out.append_blank_row();
         let mut w = Writer {
@@ -363,9 +364,16 @@ impl PageList {
                         .saturating_sub(current)
                 };
                 let from = screen_top.map_or(top, |t| t.max(top));
-                let n = need(out.continuations(from, row));
-                out.kept_out = n.saturating_sub(need(out.continuations(top, row)));
-                blank += n;
+                let (n, ghostty) = (
+                    need(out.continuations(from, row)),
+                    need(out.continuations(top, row)),
+                );
+                out.kept_out = n.saturating_sub(ghostty);
+                blank += if self.count_from_active_top {
+                    ghostty
+                } else {
+                    n
+                };
             }
         }
         for _ in 0..blank {
