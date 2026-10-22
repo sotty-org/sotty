@@ -253,17 +253,22 @@ impl SettingsWindow {
                     page.number("window.background_opacity", "Background Opacity", c.window.background_opacity, OPACITY, None),
                     {
                         let mut blur = page.toggle("window.background_blur", "Blur Background", c.window.background_blur, Some("Takes effect when the background is translucent."));
-                        // 不透明时模糊不起作用（全屏、减少透明度这些运行时的情况不管）。
-                        if c.window.background_opacity >= 1.0 {
+                        // 不透明时模糊不起作用。照渲染器量化以后判断，0.999 画出来就是不透明（全屏、
+                        // 减少透明度这些运行时的情况不管）。
+                        if kelp_render::quantize_opacity(c.window.background_opacity) >= 1.0 {
                             blur["disabled"] = json!(true);
                         }
                         blur
                     },
                     {
-                        let mut glass = page.toggle("window.sidebar_glass", "Liquid Glass Sidebar", c.window.sidebar_glass, Some("Applies when tabs are on the side. Needs macOS 26 or later."));
-                        // 系统版本由 Swift 判断。打开"减少透明度"时不灰：kelp 自动退回纯色，
-                        // 关掉以后又恢复，用户的设置不用动。
-                        glass["min_macos"] = json!(26);
+                        let mut glass = page.toggle("window.sidebar_glass", "Liquid Glass Sidebar", c.window.sidebar_glass, Some("Takes effect when tabs are on the side. Needs macOS 26 or later."));
+                        // tab 在上面时没有侧栏。系统有没有玻璃由 Swift 按类名判断，和运行时
+                        // （kelp-platform 的 `glass_available`）同一个依据。打开"减少透明度"时不灰：
+                        // kelp 自动退回纯色，关掉以后又恢复，用户的设置不用动。
+                        if c.window.tab_position == crate::chrome::TabPlacement::Top {
+                            glass["disabled"] = json!(true);
+                        }
+                        glass["requires_class"] = json!("NSGlassEffectView");
                         glass
                     },
                 ]),
@@ -1126,14 +1131,16 @@ mod tests {
         );
     }
 
-    /// 不透明时 Blur Background 灰掉；Liquid Glass Sidebar 交给 Swift 按系统版本判断。
+    /// 不透明时 Blur Background 灰掉；Liquid Glass Sidebar 在 tab 放上面时灰掉，系统有没有玻璃交给
+    /// Swift 按类名判断。
     #[test]
-    fn blur_is_disabled_while_the_background_is_opaque() {
+    fn controls_that_would_do_nothing_are_disabled() {
         let home = Home::new(None);
         let view = home.window().view();
         assert_eq!(item(&view, "window.background_blur")["disabled"], true);
-        assert_eq!(item(&view, "window.sidebar_glass")["min_macos"], 26);
-        assert_eq!(item(&view, "window.sidebar_glass")["disabled"], Value::Null);
+        let glass = item(&view, "window.sidebar_glass");
+        assert_eq!(glass["requires_class"], "NSGlassEffectView");
+        assert_eq!(glass["disabled"], true);
         let opacity = item(&view, "window.background_opacity");
         assert_eq!(
             (
@@ -1144,11 +1151,32 @@ mod tests {
             ),
             (&json!(0.0), &json!(1.0), &json!(0.05), &json!("slider"))
         );
-        let home = Home::new(Some("[window]\nbackground_opacity = 0.8\n"));
-        let view = home.window().view();
+        // 和渲染器一样量化到 1/255：0.998 是 254/255，透明；0.999 画出来是 255，不透明。
+        for (opacity, disabled) in [
+            (0.8, Value::Null),
+            (0.998, Value::Null),
+            (0.999, json!(true)),
+        ] {
+            let home = Home::new(Some(&format!("[window]\nbackground_opacity = {opacity}\n")));
+            let view = home.window().view();
+            assert_eq!(
+                item(&view, "window.background_blur")["disabled"],
+                disabled,
+                "{opacity}"
+            );
+        }
+        // tab 放到侧边，玻璃开关马上可点；放回上面又灰掉。
+        let home = Home::new(None);
+        let mut window = home.window();
+        set(&mut window, "window.tab_position", json!("left"));
         assert_eq!(
-            item(&view, "window.background_blur")["disabled"],
+            item(&window.view(), "window.sidebar_glass")["disabled"],
             Value::Null
+        );
+        set(&mut window, "window.tab_position", json!("top"));
+        assert_eq!(
+            item(&window.view(), "window.sidebar_glass")["disabled"],
+            true
         );
     }
 

@@ -759,6 +759,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 - **光标形状谁说了算**（kelp-f6 2026-10-22 定，以后可以改）：程序发了 `\e[1 q` 或 `\e[2 q`（方块）以后，这个 pane 就以程序为准，`[cursor] style` 改了也不跟着变，直到程序发 `\e[0 q`、DECSTR 或 RIS。这和 xterm 一致：1 和 2 是程序明确要的方块，不当成复位。【事实】xterm-256color 的 terminfo 里 `Se=\E[2 q`，按 Se 复位光标的程序退出时会把 pane 留在"程序设过方块"的状态；本机没有 nvim、tmux，它们退出时发什么【待验证】。用户在 vimrc 或 zsh 里用 `\e[2 q` 恢复方块也会这样，建议改成 `\e[0 q`。用 Kelp 自己的 terminfo（Se 写成 `\E[0 q`）要解决 ssh 到远程时没有这份 terminfo 的问题，记进 backlog。
 - `cell_height` 用倍数，和 WezTerm 的 `line_height` 一样。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15；Ghostty 的整数（px）写法没法无损换算，列进"未映射"。度量由 kelp-31 实现，单位已告知他。
 - 字符串值都照 `MAX_NAME_CHARS` 限长（a63d413）。
+- 开发分支上用过的 `[sidebar] glass` 已经移到 `[window] sidebar_glass`（kelp-render.md §7.7）。没有发布过，所以不迁移：旧键按未知键处理（problems 里有一条 `unknown key`，玻璃照默认开着，config.rs 的测试钉着），设置窗口不另外提示（kelp-f6 2026-10-22 定）。改成新键就行。
 - **类型错误只影响所在的那一节**。现在 `RawConfig` 整体反序列化，任何一处类型错都会让整份配置回到默认值。键多了以后，`tab_position = 1` 这样的错就会把字体也重置掉。所以改成按节反序列化：哪一节类型错，就只有那一节用默认值，其他节照常生效，并报一条问题。这一处改动在 kelp-aa 的 `config.rs` 上，动手前先告诉他。
 - `KNOWN` 要能表示顶层的单值键（`theme`）。`[colors]` 只检查到节这一层，下面的键由 `ThemeOverrides::from_table` 检查。
 

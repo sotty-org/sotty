@@ -20,4 +20,6 @@ pub use gpu::{GpuContext, GpuErrorPolicy};
 pub use grid::{PaneStats, PaneView, Preedit};
 pub use image::{ImageConfig, ImageStats};
 #[cfg(target_os = "macos")]
-pub use renderer::{Frame, FrameOutcome, PlatformFonts, RenderConfig, Renderer, SkipReason};
+pub use renderer::{
+    Frame, FrameOutcome, PlatformFonts, RenderConfig, Renderer, SkipReason, quantize_opacity,
+};

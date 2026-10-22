@@ -119,7 +119,7 @@ fn alpha_mode_for(
 }
 
 /// 默认背景实际画出来的 alpha：surface 是 Opaque 时是 1，离屏（`None`）和非 Opaque 时是配置的值
-/// （已经由 [`sanitize_opacity`] 量化过）
+/// （已经由 [`quantize_opacity`] 量化过）
 fn effective_alpha(mode: Option<wgpu::CompositeAlphaMode>, opacity: f32) -> f32 {
     if mode == Some(wgpu::CompositeAlphaMode::Opaque) {
         1.0
@@ -130,8 +130,9 @@ fn effective_alpha(mode: Option<wgpu::CompositeAlphaMode>, opacity: f32) -> f32 
 
 /// 夹到 0–1 并量化到 1/255，不是数时当 1。渲染器只存量化后的值，surface 用不用 Opaque、清屏色、
 /// 底色矩形（8 位顶点颜色）都按它判断，不会出现 0.999 时 surface 透明、背景却按 1 画的不一致。
-/// 配置解析已经检查过范围，这里只防直接调 API 的调用方。
-fn sanitize_opacity(opacity: f32) -> f32 {
+/// 配置解析已经检查过范围，这里只防直接调 API 的调用方。设置窗口判断"背景是不是透明"也用它，
+/// 和渲染器的口径一致。
+pub fn quantize_opacity(opacity: f32) -> f32 {
     if opacity.is_nan() {
         1.0
     } else {
@@ -349,7 +350,7 @@ impl Renderer {
         mut cfg: RenderConfig,
         waker: Waker,
     ) -> anyhow::Result<Renderer> {
-        cfg.background_opacity = sanitize_opacity(cfg.background_opacity);
+        cfg.background_opacity = quantize_opacity(cfg.background_opacity);
         let caps = surface.get_capabilities(&ctx.adapter);
         // 非 sRGB 格式：在 sRGB 空间混合，观感接近 macOS 原生终端（render-proto 的结论）
         let format = caps
@@ -390,7 +391,7 @@ impl Renderer {
         mut cfg: RenderConfig,
         waker: Waker,
     ) -> anyhow::Result<Renderer> {
-        cfg.background_opacity = sanitize_opacity(cfg.background_opacity);
+        cfg.background_opacity = quantize_opacity(cfg.background_opacity);
         let format = wgpu::TextureFormat::Bgra8Unorm;
         let texture = Self::offscreen_texture(&ctx.device, format, size);
         Self::build(
@@ -685,7 +686,7 @@ impl Renderer {
     /// `transparent_alpha_mode` 选的模式。宿主窗口那边也要跟着切换（macOS 上是 `NSWindow.opaque` 和
     /// 背景色），否则看不出透明。
     pub fn set_background_opacity(&mut self, opacity: f32) {
-        let opacity = sanitize_opacity(opacity);
+        let opacity = quantize_opacity(opacity);
         if opacity == self.cfg.background_opacity {
             return;
         }
@@ -1649,17 +1650,17 @@ mod tests {
         assert_eq!(effective_alpha(Some(M::PostMultiplied), 0.5), 0.5);
         assert_eq!(effective_alpha(None, 0.3), 0.3);
         // 量化到 1/255，和底色矩形的 8 位 alpha 一致；比 254.5/255 大的都算 1，surface 也就是 Opaque
-        assert_eq!(sanitize_opacity(0.5), 128.0 / 255.0);
-        assert_eq!(sanitize_opacity(0.3), 77.0 / 255.0);
-        assert_eq!(sanitize_opacity(0.999), 1.0);
+        assert_eq!(quantize_opacity(0.5), 128.0 / 255.0);
+        assert_eq!(quantize_opacity(0.3), 77.0 / 255.0);
+        assert_eq!(quantize_opacity(0.999), 1.0);
         assert_eq!(
-            alpha_mode_for(sanitize_opacity(0.999), false, &metal),
+            alpha_mode_for(quantize_opacity(0.999), false, &metal),
             M::Opaque
         );
-        assert_eq!(sanitize_opacity(0.998), 254.0 / 255.0);
-        assert_eq!(sanitize_opacity(f32::NAN), 1.0);
-        assert_eq!(sanitize_opacity(-1.0), 0.0);
-        assert_eq!(sanitize_opacity(2.0), 1.0);
+        assert_eq!(quantize_opacity(0.998), 254.0 / 255.0);
+        assert_eq!(quantize_opacity(f32::NAN), 1.0);
+        assert_eq!(quantize_opacity(-1.0), 0.0);
+        assert_eq!(quantize_opacity(2.0), 1.0);
     }
 
     /// 底色的替换管线在不透明度小于 1 时就建好（构造时或切换时），画帧时不现场编译；1 时不建

@@ -84,13 +84,13 @@ struct Sidebar: View {
 }
 
 /// 配置文件读不了时，能改的项（带 `key` 的）灰掉。快捷键、说明、"Open Settings File" 和配置文件
-/// 的内容无关，不灰。另外 Rust 标了 `disabled` 的、系统低于 `min_macos` 的也灰掉。
+/// 的内容无关，不灰。另外 Rust 标了 `disabled` 的、系统里没有 `requires_class` 这个类的也灰掉：
+/// 按类名查而不按版本号，和运行时判断能不能用玻璃的依据一样。
 func isDisabled(_ item: Item, in state: WindowState) -> Bool {
     if state.problem != nil && item.key != nil { return true }
     if item.disabled == true { return true }
-    if let major = item.minMacos {
-        let needed = OperatingSystemVersion(majorVersion: major, minorVersion: 0, patchVersion: 0)
-        return !ProcessInfo.processInfo.isOperatingSystemAtLeast(needed)
+    if let name = item.requiresClass {
+        return NSClassFromString(name) == nil
     }
     return false
 }

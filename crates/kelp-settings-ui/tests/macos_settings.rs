@@ -41,25 +41,10 @@ mod macos {
         info.ri_phys_footprint
     }
 
-    /// 系统的 macOS 主版本号（`kern.osproductversion`，比如 "26.1" 取 26）。
-    fn macos_major() -> i64 {
-        let mut buf = [0u8; 32];
-        let mut len = buf.len();
-        // SAFETY: 名字是 NUL 结尾的常量，缓冲区和长度对得上，sysctlbyname 只写 `len` 个字节。
-        let rc = unsafe {
-            libc::sysctlbyname(
-                c"kern.osproductversion".as_ptr(),
-                buf.as_mut_ptr().cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        assert_eq!(rc, 0);
-        let text = std::str::from_utf8(&buf[..len])
-            .unwrap()
-            .trim_end_matches('\0');
-        text.split('.').next().unwrap().parse().unwrap()
+    /// 进程里有没有这个 Objective-C 类。kelp-platform 判断能不能用玻璃也是这样查的。
+    fn has_class(name: &str) -> bool {
+        let name = std::ffi::CString::new(name).unwrap();
+        objc2::runtime::AnyClass::get(&name).is_some()
     }
 
     /// 按 Pages.swift 的 `isDisabled` 的规则，这份状态里该灰掉的行（`页/节/项`）。
@@ -70,9 +55,9 @@ mod macos {
                 for item in section["items"].as_array().unwrap() {
                     let off = (!view["problem"].is_null() && !item["key"].is_null())
                         || item["disabled"] == true
-                        || item["min_macos"]
-                            .as_i64()
-                            .is_some_and(|m| m > macos_major());
+                        || item["requires_class"]
+                            .as_str()
+                            .is_some_and(|name| !has_class(name));
                     if off {
                         rows.push(format!(
                             "{}/{}/{}",
@@ -326,6 +311,26 @@ mod macos {
                 assert_eq!(ui()["disabled"], serde_json::json!(disabled_rows(&view)));
             }
             lay_out_every_page();
+        }
+
+        // 按类名灰掉的两支：有这个类时可点，没有时灰掉。不依赖这台机器有没有 NSGlassEffectView。
+        for (class, off) in [("NSObject", false), ("KelpNoSuchClass", true)] {
+            let mut view = with_import(&views[0], &imports[0]);
+            let glass = view["pages"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .flat_map(|p| p["sections"].as_array_mut().unwrap())
+                .flat_map(|s| s["items"].as_array_mut().unwrap())
+                .find(|i| i["key"] == "window.sidebar_glass")
+                .unwrap();
+            glass["requires_class"] = class.into();
+            glass["disabled"] = Value::Null;
+            kelp_settings_ui::update(&view.to_string());
+            let rows = disabled_rows(&view);
+            let row = "appearance/Window/Liquid Glass Sidebar".to_owned();
+            assert_eq!(rows.contains(&row), off, "{class}: {rows:?}");
+            assert_eq!(ui()["disabled"], serde_json::json!(rows), "{class}");
         }
 
         // 认不出的 JSON 不崩，当成空窗口（原因写进系统日志）。
