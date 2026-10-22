@@ -18,6 +18,10 @@
 
 #[cfg(target_os = "macos")]
 fn main() {
+    // entry_rejects_a_held_terminal_lock 起的子进程：只做这一件事。
+    if std::env::var_os(macos::LOCK_PROBE).is_some() {
+        macos::call_while_holding_a_terminal_lock();
+    }
     macos::run();
 }
 
@@ -397,6 +401,7 @@ esac
         quit_from_the_menu_asks_once(&env);
         drops_paste_escaped_paths_and_text(&env);
         native_tabs_through_the_c_abi(&env);
+        entry_rejects_a_held_terminal_lock();
 
         assert_not_fell_through();
         // 配置和状态都在 argv_json 给的目录里，假 HOME 下面没有建出 XDG 的目录。
@@ -404,6 +409,39 @@ esac
         assert!(!home.join(".config").exists(), "wrote under ~/.config");
         assert!(!home.join(".local").exists(), "wrote under ~/.local");
         println!("ffi: ok");
+    }
+
+    /// 设了它的子进程只跑 [`call_while_holding_a_terminal_lock`]。
+    pub const LOCK_PROBE: &str = "KELP_FFI_TEST_LOCK_PROBE";
+
+    /// 子进程：拿着一把终端内核的锁调进 kelp_*。debug 构建里 entry 断言失败，panic 出不了
+    /// `extern "C"`，进程 abort；没断言的话调用返回，进程以 0 退出。
+    pub fn call_while_holding_a_terminal_lock() -> ! {
+        let lock = kelp_term::sync::FairMutex::new(());
+        let _held = lock.lock();
+        // SAFETY: NULL 窗口是允许的（记 debug、返回 false）。
+        unsafe { kelp_window_has_selection(null_mut()) };
+        std::process::exit(0);
+    }
+
+    /// 拿着内核锁调进来（说明有一处拿着锁调了 Swift，Swift 又调回来）时，debug 构建里 entry
+    /// 当场报出来。entry 要在主线程上调，panic 又出不了 `extern "C"`，所以放在子进程里看它怎么死。
+    /// 子进程 abort，macOS 每次会在 ~/Library/Logs/DiagnosticReports 留一份 `ffi-*.ips`（实测，
+    /// 2026-10-22）。只在 debug 构建跑。
+    fn entry_rejects_a_held_terminal_lock() {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(LOCK_PROBE, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "the probe returned: {stderr}");
+        assert!(
+            stderr.contains("kelp_window_has_selection while holding a terminal lock"),
+            "{stderr}"
+        );
     }
 
     /// 原生 tab 栏（KELP_CHROME_NATIVE）：建窗口时先发布局和空列表；之后每个 kelp_tab_* 调用
