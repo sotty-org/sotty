@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 
-use super::{POOL_MAX, PageList, Tracked, page_cap};
+use super::{PageList, Tracked, page_cap, retire};
 use crate::graphics::placeholder::PLACEHOLDER;
 use crate::storage::{Cell, Page, Row, RowFlags, Wide};
 
@@ -394,9 +394,7 @@ impl PageList {
             self.accounted.pop_front();
             self.total_rows -= page.rows.len();
             self.pruned += page.rows.len() as u64;
-            if self.pool.len() < POOL_MAX {
-                self.pool.push(page);
-            }
+            self.recycle(page);
         }
     }
 
@@ -446,6 +444,7 @@ impl PageList {
                 self.accounted.pop_back();
             } else {
                 self.pages[first].truncate(start);
+                retire(&mut self.pages[first]);
             }
             self.pages.push_back(page);
             self.accounted.push_back(0);
