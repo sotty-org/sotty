@@ -381,7 +381,7 @@ fn icon_row(scale: f64) -> (usize, usize, Vec<u8>, Vec<[usize; 4]>) {
         Icon::Chevron,
         Icon::Dot,
         Icon::Warning,
-        Icon::Unlocked,
+        Icon::Check,
     ];
     icons_drawn(scale, &ICONS)
 }
@@ -468,61 +468,11 @@ fn golden(name: &str, w: usize, h: usize, img: &[u8]) {
     assert_eq!(bad, 0, "{name} 有 {bad} 个像素和参考图不同");
 }
 
+/// tab 栏用的图标在 1x 和 2x 下都和参考图一致。
 #[test]
-fn unlocked_icon_is_open_and_crisp_at_1x_and_2x() {
+fn icons_match_the_golden_images_at_1x_and_2x() {
     for (scale, name) in [(1.0, "icons_1x.png"), (2.0, "icons_2x.png")] {
-        let (w, _, img, rects) = icon_row(scale);
-        let theme = RenderConfig::default().theme.ui;
-        let at = |x: usize, y: usize| {
-            let i = (y * w + x) * 4;
-            Rgba::new(img[i], img[i + 1], img[i + 2], 255)
-        };
-        let [x0, y0, iw, ih] = *rects.last().unwrap();
-        let inked = |x: usize, y: usize| at(x, y) != theme.tab_bar_bg;
-        // 和其他图标一样占满 12 pt 的高度，不画出框
-        let rows: Vec<usize> = (y0 - 2..y0 + ih + 2)
-            .filter(|&y| (x0 - 2..x0 + iw + 2).any(|x| inked(x, y)))
-            .collect();
-        assert_eq!(
-            (rows[0], *rows.last().unwrap()),
-            (y0, y0 + ih - 1),
-            "{scale}x 锁的高度没有对齐图标框"
-        );
-        // 锁扣的两条腿：左右两半里，上半部分墨迹最多的一列
-        let leg = |xs: std::ops::Range<usize>| {
-            xs.max_by_key(|&x| (y0..y0 + ih / 2).filter(|&y| inked(x, y)).count())
-                .unwrap()
-        };
-        let (left, right) = (leg(x0..x0 + iw / 2), leg(x0 + iw / 2..x0 + iw));
-        let column = |x: usize| -> Vec<bool> { (y0..y0 + ih).map(|y| inked(x, y)).collect() };
-        // 左腿一直连到锁体
-        let l = column(left);
-        let (first, last) = (
-            l.iter().position(|&v| v).unwrap(),
-            l.iter().rposition(|&v| v).unwrap(),
-        );
-        assert!(
-            l[first..=last].iter().all(|&v| v),
-            "{scale}x 左腿和锁体断开了"
-        );
-        // 右腿和锁体之间至少留 2 pt 的缝，表示锁是开的
-        let r = column(right);
-        let first = r.iter().position(|&v| v).unwrap();
-        let last = r.iter().rposition(|&v| v).unwrap();
-        let gap = r[first..=last].iter().filter(|&&v| !v).count();
-        assert!(
-            gap >= 2 * scale as usize,
-            "{scale}x 右腿下面的缝只有 {gap} 像素"
-        );
-        // 竖线有满覆盖的像素（没有被抗锯齿糊成两列半透明）
-        assert!(
-            (y0..y0 + ih).any(|y| at(left, y)
-                == Rgba {
-                    a: 255,
-                    ..theme.text_dim
-                }),
-            "{scale}x 左腿没有满覆盖的像素"
-        );
+        let (w, _, img, _) = icon_row(scale);
         save_sized(name, w, &img);
         golden(name, w, img.len() / 4 / w, &img);
     }

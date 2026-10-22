@@ -141,7 +141,7 @@ fn ui(r: &Renderer) -> UiList {
     };
     ui.icon(
         Rect::new(8.0, 8.0, 12.0, 12.0),
-        Icon::Unlocked,
+        Icon::Warning,
         Rgba::rgb(150, 150, 160),
     );
     // 图标紧跟在量出来的文字后面：测量用的 scale 不对时，位置就不对

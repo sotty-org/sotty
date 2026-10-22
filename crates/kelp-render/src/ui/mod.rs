@@ -100,8 +100,6 @@ pub enum Icon {
     Dot,
     /// 三角加叹号，error 状态用，不只靠颜色区分
     Warning,
-    /// 打开锁扣的挂锁：agent 带着跳过权限确认的参数在运行（bypass）
-    Unlocked,
     /// 勾：已经看过的 done
     Check,
     /// 3/4 圆弧，相位由渲染器按时钟推进（8 fps），应当放在 `UiList::animated()` 里

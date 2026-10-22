@@ -28,7 +28,6 @@ const COLOR: u16 = 2;
 const DOT: u16 = 3;
 const SPINNER: u16 = 4;
 const WARNING: u16 = 5;
-const UNLOCKED: u16 = 6;
 const CLOSE: u16 = 7;
 const PLUS: u16 = 8;
 const CHEVRON: u16 = 9;
@@ -185,7 +184,6 @@ pub(crate) fn build<B: FontBackend>(
                     Icon::Chevron => CHEVRON,
                     Icon::Dot => DOT,
                     Icon::Warning => WARNING,
-                    Icon::Unlocked => UNLOCKED,
                     Icon::Check => CHECK,
                     Icon::Spinner => SPINNER,
                 };
