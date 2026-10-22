@@ -394,8 +394,11 @@ impl State {
     }
 
     /// XTWINOPS 22/23：标题入栈、出栈（Neovim 设标题前入栈、退出时出栈）。照 xterm 的写法：
-    /// 第二个参数 0 是窗口标题和 icon 标题，2 只是窗口标题；1（只有 icon 标题）和第三个参数
-    /// （指定栈的位置）不支持，忽略。libghostty 和 WezTerm 都没实现（差异清单 title-stack）。
+    /// 第二个参数 0 是窗口标题和 icon 标题，2 只是窗口标题；入栈存哪些看入栈的参数，出栈恢复哪些
+    /// 看出栈自己的参数（`23;2` 只恢复窗口标题），没存的不动。1（只有 icon 标题）和第三个参数
+    /// （指定栈的位置）不支持，忽略：Vim 用 `22;1`、`23;1` 存取 icon 标题，所以 Vim 退出时 icon
+    /// 标题不恢复（kelp-appcore 不显示 icon 标题，用户看不出来）。libghostty 和 WezTerm 都没实现
+    /// （差异清单 title-stack）。
     ///
     /// 栈最多 [`TITLE_STACK_MAX`] 层，满了丢最老的；空的时候出栈什么都不做。存的是"设没设过"
     /// （没设过存 None），出栈回到没设过时标题清空，app 照 OSC 2 清空标题时那样退回后备的名字。
@@ -419,7 +422,7 @@ impl State {
         let Some(saved) = self.title_stack.pop() else {
             return;
         };
-        if let Some(icon) = saved.icon {
+        if let (0, Some(icon)) = (which, saved.icon) {
             let icon = icon.unwrap_or_default();
             if icon != self.icon_title {
                 self.icon_title = icon.clone();
