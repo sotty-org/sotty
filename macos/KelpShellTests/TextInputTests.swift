@@ -162,6 +162,26 @@ final class TextInputTests: XCTestCase {
             }, ["preedit clear"])
     }
 
+    /// 韩文在音节交界处：一个键里先提交「한」，再开始组「ㄱ」。Rust 的 commit 会先清预编辑，所以
+    /// 提交以后要再报一次新的（ac9 复查）。
+    func testACommitFollowedByANewCompositionKeepsThePreedit() {
+        view.setMarkedText("한", selectedRange: NSRange(location: 1, length: 0), replacementRange: Self.none)
+        let got = step {
+            press(event(15, "r")) {
+                $0.insertText("한", replacementRange: Self.none)
+                $0.setMarkedText(
+                    "ㄱ", selectedRange: NSRange(location: 1, length: 0), replacementRange: Self.none)
+            }
+        }
+        XCTAssertEqual(got, ["preedit clear", "preedit ㄱ 1,0", "commit 한", "preedit ㄱ 1,0"])
+        XCTAssertTrue(view.hasMarkedText())
+    }
+
+    /// keyDown 里 insertText("")：当作没插入，按键照常交出，不交 text 为空的键（ac9 复查）。
+    func testAnEmptyInsertLeavesTheKeysText() {
+        XCTAssertEqual(step { press(event(0, "a")) { $0.insertText("", replacementRange: Self.none) } }, ["key a"])
+    }
+
     func testPunctuationWithoutCompositionIsTheKeysText() {
         // 拼音下的逗号：输入法直接插入全角逗号，交给 Rust 的是这个键，text 是插入的字。
         let got = step { press(event(43, ",")) { $0.insertText("，", replacementRange: Self.none) } }

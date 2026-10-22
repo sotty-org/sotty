@@ -24,6 +24,13 @@ extension TerminalView: NSTextInputClient {
             for text in accumulated where !KeyTranslation.isControl(text) {
                 input?.imeCommit(text)
             }
+            // 同一个键里提交以后又开始了新的组字（韩文在音节交界处先 insertText("한") 再
+            // setMarkedText("ㄱ")）：Rust 的 commit 会先清掉预编辑，新的要再报一次，否则屏幕上看不到
+            // ㄱ，Rust 也以为没在组字，切 tab 时不发 IME_CANCEL。清掉再重设都在这次 keyDown 里，
+            // Rust 只是请求重画、下一帧才画，不会闪。
+            if !markedText.isEmpty {
+                input?.imePreedit(markedText, selected: markedSelection)
+            }
             if Self.replaysAfterCommit(event) {
                 input?.key(fields)
             }
@@ -60,7 +67,9 @@ extension TerminalView: NSTextInputClient {
     }
 
     /// IME_CANCEL：Rust 已经清掉了预编辑。让输入法丢掉组字；这期间它同步回调的 setMarkedText、
-    /// insertText 属于被取消的组字，交给 Rust 会落进切换后的 tab，所以都忽略。
+    /// insertText 属于被取消的组字，交给 Rust 会落进切换后的 tab，所以都忽略。只挡得住同步回调：
+    /// 输入法在 discardMarkedText 返回以后才异步提交的，要靠 Rust 那一层（IME_CANCEL 之后丢掉
+    /// 输入法的文字，直到下一次 kelp_window_key_began），那一层等 key_began 接上以后才有。
     func cancelComposition() {
         imeSuppressed = true
         discardMarkedText()
@@ -80,7 +89,8 @@ extension TerminalView: NSTextInputClient {
         // 提交就结束了组字。
         clearMarkedText()
         if keyTextAccumulator != nil {
-            keyTextAccumulator?.append(text)
+            // 空串当作没插入：按键照常交出，不交一个 text 为空的键。
+            if !text.isEmpty { keyTextAccumulator?.append(text) }
             return
         }
         // 不在 keyDown 里：字符检视器、听写、鼠标点候选词。控制字符不是文字。

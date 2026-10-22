@@ -126,6 +126,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         kelp_window_scroll(handle, point.x, point.y, dx, dy, flags, phase, momentumPhase, mods)
     }
 
+    /// 文字里有 NUL 时 withCString 会在那里截断（C 字符串），输入法的文字里不会有，不另外处理。
     func imePreedit(_ text: String?, selected: NSRange) {
         guard let handle else { return }
         let location = UInt64(clamping: selected.location)

@@ -335,10 +335,10 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - IME_CANCEL：Rust 已经清掉了预编辑。约定 Swift 在 discardMarkedText 期间忽略输入法同步回调的 setMarkedText 和 insertText，对应 winit 前端的 `ime_suppressed`。
   - Swift 侧（`macos/KelpShell/TextInput.swift`，流程的结构参照 Ghostty 765ea37a 的 SurfaceView_AppKit.swift，只借鉴做法）：
     - keyDown 先交给 `interpretKeyEvents`，期间输入法的 `insertText` 先攒起来，返回后按输入法做了什么决定交什么：
-      - 按键前在组字、这次又攒到文字（拼音的空格、日文的回车提交）：攒到的文字逐个 `kelp_window_ime_commit`，键本身不交。只有 ↓ → ↑ 和带修饰键的 ← 再交一次按键，韩文输入法按方向键时先提交再移动；不带修饰键的 ← 不交，Ghostty 记录 AppKit 已经处理了。
+      - 按键前在组字、这次又攒到文字（拼音的空格、日文的回车提交）：攒到的文字逐个 `kelp_window_ime_commit`，键本身不交。提交以后还在组字（韩文在音节交界处先提交 한、再开始组 ㄱ）时，再报一次预编辑：Rust 的 commit 会先清掉预编辑（ac9 复查）。【事实】清掉再重设都在这次 keyDown 里，`ime_commit` 和 `ime_preedit` 只设 `frame_wanted`（session.rs 的 `redraw`），下一帧才画，不会闪。只有 ↓ → ↑ 和带修饰键的 ← 再交一次按键，韩文输入法按方向键时先提交再移动；不带修饰键的 ← 不交，Ghostty 记录 AppKit 已经处理了。
       - 没在组字、攒到文字：作为这个键的 `text` 交给 `kelp_window_key`，比如拼音下的全角逗号、dead key 的结果。攒到的是控制字符（⌃C）时，`text` 照按键的规则给。
       - 组字中、或者这次按键刚结束组字（退格删掉最后一个预编辑字符）：`composing` 设成 true。组字中按下的控制字符（⌃H 这类）属于输入法，不交。
-    - keyDown 以外的 `insertText`（字符检视器、听写、鼠标点候选词）都当作提交，控制字符丢掉。提交先清掉预编辑。
+    - keyDown 以外的 `insertText`（字符检视器、听写、鼠标点候选词）都当作提交，控制字符丢掉。提交先清掉预编辑。keyDown 里的 `insertText("")` 当作没插入。
     - 只按着左 Option 时它当 Alt，交给输入法的事件去掉 Option；修饰键不变时一定交原来的事件，Ghostty 记录说换成新建的事件韩文输入会坏。
     - `firstRect` 用最近一次 `SET_IME_RECT`：y 翻转、换成屏幕坐标；range 长度为 0（听写的指示器）时宽度给 0。
     - 按着 ⌘ 时 AppKit 不把 keyUp 交给 view：窗口控制器装一个本地 keyUp 监视器，本窗口的 view 是第一响应者时交给它并吞掉事件。
@@ -977,6 +977,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - 鼠标点候选词：打 `zhong`，用鼠标点第三个候选，打出来的是那个词；接着按 `a`，`a` 正常出现，没有被吞掉。
   - 日文（罗马字输入）：打 `nihon`，空格变换，回车确定：出现"日本"，命令没有被执行（回车只用来确定）；再按一次回车才执行。
   - 韩文（2-Set）：打 `gks`（한），按一次 ←：한 被提交，光标只左移一格。再打 `gks`，按 ↑：한 被提交，历史只往上翻一条。
+  - 韩文连打：打 `gksrmf`（한글），每到音节交界（按 `r` 时 한 被提交、开始组 ㄱ）新字母马上显示在预编辑里，不用等下一个键。再打 `gksr`，在 ㄱ 还在组的时候切 tab：ㄱ 没有带进新 tab，原来的 tab 里只有 한。
   - 字符检视器：⌃⌘空格，双击一个 emoji，插入到提示符后。
   - 听写（系统设置里打开了的话）：说一句话，文字出现在提示符后。
   - dead key：用 U.S. International – PC 键盘，按 `'` 再按 `e`，出现 é。只装了 U.S. 的话改用右 Option：右⌥E 再按 E。配置把右 Option 也当 Alt 时跳过这一步。
