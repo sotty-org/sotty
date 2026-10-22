@@ -146,6 +146,18 @@ func makeSettingsWindow(model: SettingsModel) -> NSWindow {
     return window
 }
 
+/// 显示设置窗口，带到前面。第一次显示时位置和大小按 "Settings" 存进 user defaults，下次启动
+/// 回到原处；存下的位置不在任何屏幕上（外接屏拔掉了）时 AppKit 读回时会拉回屏幕上（【实测】
+/// 2026-10-22，两块屏，存在已经不在的屏上的位置读回后落在现有的屏上）。只建不显示的窗口（测试）
+/// 不走这里，不往测试进程的 defaults 里写。
+@MainActor
+func showSettingsWindow(_ window: NSWindow) {
+    if window.frameAutosaveName.isEmpty {
+        window.setFrameAutosaveName("Settings")
+    }
+    window.makeKeyAndOrderFront(nil)
+}
+
 /// SettingsView 要找自己的窗口（"Choose File…" 的面板挂在上面），窗口又持有 SettingsView：
 /// 弱引用断开这个环。
 private final class WeakWindow {

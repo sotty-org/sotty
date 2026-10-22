@@ -53,6 +53,7 @@ final class SettingsTests: XCTestCase {
     }
 
     var configFile: URL { dir.appendingPathComponent("config/config.toml") }
+    var home: URL { dir.appendingPathComponent("home") }
 
     /// 建 app，不建终端窗口、不 start。用完要调 runtime.shutdown()。
     func runtime() throws -> Runtime {
@@ -130,6 +131,68 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(settings.isOpen)
         XCTAssertTrue(settings.window === window)
         XCTAssertEqual(value(model, "font.size"), .number(14))
+        XCTAssertFalse(window.isVisible)
+    }
+
+    /// 每次打开都重新探测导入来源：关着时装上的 Ghostty，再打开时出现。refresh 只重读配置，
+    /// 不重新探测。
+    func testReopeningProbesTheImportSourcesAgain() throws {
+        let runtime = try runtime()
+        defer { runtime.shutdown() }
+        let settings = runtime.settings
+        settings.open()
+        let model = try XCTUnwrap(settings.model)
+        let found = { model.state.import.sources.filter(\.enabled).map(\.name) }
+        XCTAssertEqual(found(), ["Otty"])
+
+        let ghostty = home.appendingPathComponent(".config/ghostty")
+        try FileManager.default.createDirectory(at: ghostty, withIntermediateDirectories: true)
+        FileManager.default.createFile(
+            atPath: ghostty.appendingPathComponent("config").path, contents: Data())
+        model.refresh()
+        XCTAssertEqual(found(), ["Otty"])
+
+        settings.window?.close()
+        settings.open()
+        XCTAssertEqual(found(), ["Otty", "Ghostty"])
+    }
+
+    /// 设置窗口在前面（key window 不是终端窗口）时：作用在终端上的命令灰掉，Settings… 和 Quit
+    /// 照常，⌘W 关掉的是设置窗口。窗口不真的成为 key window：换掉 MenuKeys.keyWindow。
+    func testMenuCommandsWhileSettingsIsKey() throws {
+        let runtime = try runtime()
+        defer { runtime.shutdown() }
+        let settings = runtime.settings
+        settings.open()
+        let window = try XCTUnwrap(settings.window)
+        let spec = try XCTUnwrap(runtime.menuSpec())
+        var ids: [String: UInt32] = [:]
+        for case let .command(id, title, _, _) in spec.appItems + spec.menus.flatMap(\.items) {
+            ids[title] = id
+        }
+        let terminal = ["New Tab", "Clear to Start", "Increase Font Size"]
+        let app = ["Settings…": ids["Settings…"], "Quit": spec.quit.id]
+        let close = try XCTUnwrap(ids["Close"])
+
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        // 对照：没有 key window 时 New Tab 和 Increase Font Size 是能用的，下面变灰是因为设置窗口。
+        MenuKeys.keyWindow = { nil }
+        XCTAssertFalse(runtime.keyWindowIsElsewhere())
+        XCTAssertTrue(runtime.validate(try XCTUnwrap(ids["New Tab"])).enabled)
+        XCTAssertTrue(runtime.validate(try XCTUnwrap(ids["Increase Font Size"])).enabled)
+
+        MenuKeys.keyWindow = { window }
+        XCTAssertTrue(runtime.keyWindowIsElsewhere())
+        for title in terminal {
+            XCTAssertFalse(runtime.validate(try XCTUnwrap(ids[title], title)).enabled, title)
+        }
+        for (title, id) in app {
+            XCTAssertTrue(runtime.validate(try XCTUnwrap(id, title)).enabled, title)
+        }
+        XCTAssertTrue(runtime.validate(close).enabled)
+        runtime.perform(close, isRepeat: false)
+        XCTAssertFalse(settings.isOpen, "⌘W did not close the Settings window")
         XCTAssertFalse(window.isVisible)
     }
 

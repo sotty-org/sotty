@@ -127,7 +127,7 @@ final class Runtime {
     /// key window 是终端窗口以外的窗口（设置窗口、About）。终端窗口上挂的 sheet 不算，没有 key
     /// window（app 不在前台时点菜单栏）也不算（kelp.h 的 kelp_app_command）。
     func keyWindowIsElsewhere() -> Bool {
-        Self.isElsewhere(NSApp.keyWindow, terminals: windows.map(\.window))
+        Self.isElsewhere(MenuKeys.keyWindow(), terminals: windows.map(\.window))
     }
 
     static func isElsewhere(_ key: NSWindow?, terminals: [NSWindow]) -> Bool {
@@ -239,7 +239,7 @@ extension Runtime: MenuCommands {
         let reply = kelp_app_command(app, id, isRepeat, keyWindowIsElsewhere())
         if kelp_command_e(rawValue: UInt32(reply)) == KELP_COMMAND_CLOSE_KEY_WINDOW {
             // ⌘W 关在前面的那个窗口（设置窗口、About）。
-            NSApp.keyWindow?.performClose(nil)
+            MenuKeys.keyWindow()?.performClose(nil)
         }
     }
 
