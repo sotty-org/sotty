@@ -135,6 +135,8 @@ fn keys() -> Vec<TestKey> {
     vec![
         c('a', 'A', "a"),
         c('z', 'Z', "z"),
+        c('i', 'I', "i"),
+        c('m', 'M', "m"),
         c('1', '!', "1"),
         c(' ', ' ', "space"),
         c('[', '{', "["),
@@ -146,6 +148,11 @@ fn keys() -> Vec<TestKey> {
         // 德语 ü/Ü 在 US 的 [ 键上；ß 在 - 键上，Shift 出 ASCII 的 ?。
         intl('ü', 'Ü', '[', "de-["),
         intl('ß', '?', '-', "de--"),
+        // 俄语 ъ 在 US 的 ] 键上；法语 AZERTY 的 2 键不按 Shift 出 é。
+        intl('ъ', 'Ъ', ']', "ru-]"),
+        intl('é', '2', '2', "fr-2"),
+        // Dvorak 的 j 在 US 的 C 键上：产生的是 ASCII，Ctrl+J 不能按物理键变成 ^C。
+        intl('j', 'J', 'c', "dv-c"),
         // 德语布局（QWERTZ，z 在 US 的 Y 键上）：死键 ^ 之后按 z，macOS 一次给出两个字符的文本。
         TestKey {
             text: Some(("^z", "^Z")),
@@ -201,6 +208,7 @@ fn mod_sets() -> Vec<(&'static str, Modifiers)> {
         ("CS", M::CTRL | M::SHIFT),
         ("CA", M::CTRL | M::ALT),
         ("AS", M::ALT | M::SHIFT),
+        ("CW", M::CTRL | M::SUPER),
     ]
 }
 
@@ -273,16 +281,21 @@ fn key_matrix_matches_ghostty() {
         }
     }
     // 有意和 libghostty 不同的组合，理由见 divergences.toml（legacy-ctrl-xterm、mok2-shift-punct、
-    // legacy-alt-shift-nonascii）。
+    // legacy-alt-shift-nonascii、legacy-ctrl-layout-nonletter、legacy-ctrl-super）。
     let allowed = |m: &str| {
         let f: Vec<&str> = m.split_whitespace().collect();
         let legacy = matches!(f[0], "legacy" | "decckm" | "deckpam");
         (legacy
             && matches!(
                 (f[1], f[2]),
-                ("a" | "z", "CS") | ("[", "C" | "CS" | "CA") | ("ru-a" | "el-a" | "de-[", "AS")
+                ("a" | "z" | "dv-c", "CS")
+                    | ("[" | "i" | "m", "C" | "CS" | "CA")
+                    | ("ru-a" | "el-a" | "de-[" | "ru-]", "AS")
+                    | ("ru-]" | "fr-2", "C" | "CS" | "CA")
             ))
             || (f[0] == "mok2" && matches!((f[1], f[2]), ("space" | "[", "S")))
+            // Ctrl+Super 只放过 libghostty 什么都不发的。
+            || ((legacy || f[0] == "mok2") && f[2] == "CW" && m.ends_with("ghostty \"\""))
     };
     let (allowed_list, mismatches): (Vec<_>, Vec<_>) =
         mismatches.into_iter().partition(|m| allowed(m));
