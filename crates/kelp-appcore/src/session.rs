@@ -12109,6 +12109,36 @@ mod tests {
         assert_eq!(native_fx(&mut drawn.app), [], "drawn chrome sends nothing");
     }
 
+    /// Native：agent 的状态变了也发，带上状态和 tooltip；没变不再发。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_tabs_follow_the_agent_status() {
+        let mut h = native_window(TabPlacement::Top);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        native_fx(&mut h.app);
+        let statuses = |app: &mut Session| {
+            app.sync_native_chrome();
+            let mut got = Vec::new();
+            drain(app, |effect| {
+                if let Effect::Window(WIN, WindowEffect::TabsChanged { tabs, .. }) = effect {
+                    got.push(tabs.into_iter().map(|t| (t.status, t.tooltip)).collect::<Vec<_>>());
+                }
+            });
+            got
+        };
+        report(&mut h.app, fake.pane, kelp_agents::AgentState::Working);
+        assert_eq!(
+            statuses(&mut h.app),
+            [vec![(Some(TabStatus::Working), Some("Working"))]]
+        );
+        assert_eq!(statuses(&mut h.app), Vec::<Vec<_>>::new());
+        report(&mut h.app, fake.pane, kelp_agents::AgentState::Error(None));
+        assert_eq!(
+            statuses(&mut h.app),
+            [vec![(Some(TabStatus::Error), Some("Error"))]]
+        );
+    }
+
     /// Native：原样提交、原来没起过名字时不算起名字；空的清掉起的名字。
     #[test]
     #[cfg(target_os = "macos")]
