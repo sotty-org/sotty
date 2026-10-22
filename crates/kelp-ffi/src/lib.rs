@@ -29,6 +29,10 @@ pub use crate::app::{App, Window};
 use crate::host::HostFns;
 use kelp_appcore::view_text::ViewText;
 
+/// 大块直接向系统要页，释放了马上还（见 kelp-alloc）。Swift 外壳链接的静态库里也是它。
+#[global_allocator]
+static ALLOC: kelp_alloc::BigAlloc = kelp_alloc::BigAlloc;
+
 /// 每个 `extern "C"` 函数的外壳。
 fn entry<R>(name: &'static str, fallback: R, f: impl FnOnce() -> R) -> R {
     if !is_main_thread() {

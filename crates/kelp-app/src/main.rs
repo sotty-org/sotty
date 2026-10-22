@@ -12,6 +12,10 @@ use kelp_appcore::{config, sanitize, setup};
 
 use winit::event_loop::EventLoop;
 
+/// 大块直接向系统要页，释放了马上还（见 kelp-alloc）。
+#[global_allocator]
+static ALLOC: kelp_alloc::BigAlloc = kelp_alloc::BigAlloc;
+
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
