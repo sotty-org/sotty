@@ -1064,8 +1064,8 @@ impl Graphics {
     }
 
     #[cfg(test)]
-    pub(crate) fn image_bytes(&self, kitty_id: u32) -> Option<Arc<[u8]>> {
-        self.images.get(kitty_id).map(|s| s.data.data.clone())
+    pub(crate) fn image_bytes(&self, kitty_id: u32) -> Option<&[u8]> {
+        self.images.get(kitty_id).map(|s| &s.data.data[..])
     }
 
     #[cfg(test)]

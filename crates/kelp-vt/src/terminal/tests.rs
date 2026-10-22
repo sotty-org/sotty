@@ -2221,7 +2221,7 @@ fn chunked_transfer_limits_are_inclusive() {
         };
         assert_eq!(r, want, "补 {pad} 个空白");
         let stored = t.st.graphics.image_bytes(1);
-        assert_eq!(stored.as_deref(), (pad == 8).then_some(&png[..]));
+        assert_eq!(stored, (pad == 8).then_some(&png[..]));
     }
 }
 
@@ -2570,7 +2570,7 @@ fn incremental_image_decoding_matches_one_shot() {
             Err(e) => e,
         };
         assert_eq!(out, format!("\x1b_Gi={id};{msg}\x1b\\"), "{what}");
-        assert_eq!(stored.as_deref(), want.as_deref().ok(), "{what}");
+        assert_eq!(stored, want.as_deref().ok(), "{what}");
         ok += usize::from(want.is_ok());
         efbig += usize::from(msg.starts_with("EFBIG"));
     }

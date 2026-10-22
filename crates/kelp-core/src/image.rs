@@ -32,7 +32,9 @@ pub struct ImageData {
     pub format: ImageFormat,
     pub width: u32,
     pub height: u32,
-    pub data: Arc<[u8]>,
+    /// 用 `Vec` 而不是 `[u8]`：内核边收边解出来的就是 `Vec`，包进 `Arc` 不用再拷一遍（8192² 的图有
+    /// 256 MiB，拷贝要几十毫秒，而且是在持锁时）。
+    pub data: Arc<Vec<u8>>,
 }
 
 /// 图片和文字的上下关系，由 kitty 的 z 值换算而来。

@@ -87,6 +87,8 @@ fn run(name: &str, input: &[u8]) {
     let mut reply = Vec::new();
     t.take_replies(&mut reply);
     let blocks = times.len();
+    // 最后一块是收尾：图片在这一块存进去。
+    let last = times[blocks - 1].0;
     times.sort();
     let pct = |p: f64| times[((blocks as f64 - 1.0) * p) as usize].0;
     // 最慢的三块：最后一块是收尾，中间的尖峰（比如缓冲翻倍时的拷贝）看第二、三块。
@@ -94,7 +96,7 @@ fn run(name: &str, input: &[u8]) {
         .map(|(d, i)| format!("{d:.2?}（第 {i} 块）"))
         .collect();
     println!(
-        "{name:<16} {:>4} MiB  {blocks:>5} 块  总计 {total:>9.2?}  p50 {:>9.2?}  p99 {:>9.2?}  最慢 {}  应答 {:?}",
+        "{name:<16} {:>4} MiB  {blocks:>5} 块  总计 {total:>9.2?}  p50 {:>9.2?}  p99 {:>9.2?}  最后一块 {last:>8.2?}  最慢 {}  应答 {:?}",
         input.len() >> 20,
         pct(0.5),
         pct(0.99),
