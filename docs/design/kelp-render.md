@@ -309,10 +309,14 @@ enum Slot {
     - 拖动期间每次改尺寸，session 都定一个 `RESIZE_SYNC`（300 ms）之后的唤醒；到点还在拖就接着定。所以松手以后就算没有别的事件，最迟 300 ms 也会醒来，读到拖动结束，重新居中。
     - 【推断】松手以后 winit 多半马上就有一轮 `about_to_wait`，那时就会居中，300 ms 只是保底。没在真实窗口里看过。
     - 读 `inLiveResize` 的另一个好处：进出全屏、缩放按钮这些不是拖动的改尺寸照旧直接居中，不会先贴左上角、再跳回来。
-  - 没管的情况：拖分屏的分隔线、拖侧栏改宽度时 pane 的宽度也在连续变，一样有锯齿，这次没处理。原生侧栏（第 4a 阶段）由 kelp-e2 在 `ChromeSplitView` 拖动的前后调 `kelp_window_live_resize`。
+  - 拖分屏的分隔线、拖 Rust 画的侧栏分隔条时 pane 的尺寸也在连续变，同样处理（kelp-f6 2026-10-22 定，不改 ABI）：session 内部判断 `split_drag`、`sidebar_drag`，和 `live_resize` 合起来决定居不居中（`Session::sync_centering`）。
+    - `render()` 每帧先同步一次，所以拖动的第一帧就贴左上角。
+    - 松手、关 tab、失焦都会结束拖动，下一轮 `tick` 发现变回居中，要一帧。
+    - 原生侧栏（第 4a 阶段）由 kelp-e2 在 `ChromeSplitView` 拖动的前后调 `kelp_window_live_resize`。
   - 测试：
     - kelp-render `splits::the_grid_hugs_the_top_left_while_centering_is_off`：关掉居中时，第一个格子贴着留白画；打开后同一个 `PaneView` 回到居中的位置。
     - kelp-appcore `the_grid_hugs_the_top_left_while_the_window_edge_is_dragged`：拖动期间原点贴左上角，`PaneGeom` 和渲染器一致；定时和续定；松手居中并要一帧；状态没变时不要帧；不是拖动的改尺寸居中、不定时。
+    - kelp-appcore `the_grid_hugs_the_top_left_while_a_divider_is_dragged`：拖分隔线、拖侧栏分隔条期间都贴左上角；松手、失焦以后 tick 重新居中并要一帧。【实测】4 个变异都被抓到：判断里漏掉分隔线、漏掉侧栏分隔条、tick 不要帧、`render()` 不先同步。
     - kelp-platform `macos_live_resize`：读的是 `inLiveResize`；不在主线程时返回 false。
     - kelp-ffi `live_resize_holds_the_grid_until_the_drag_ends`：开始时不要帧，结束时要一帧，状态没变时什么也不发，NULL 窗口不崩。
     - Swift：`TerminalViewTests.testLiveResizeStartAndEndReachRust`、`RuntimeTests.testTheEndOfALiveResizeAsksForAFrame`。

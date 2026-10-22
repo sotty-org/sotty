@@ -352,6 +352,8 @@ struct WindowState {
     live_resize: bool,
     /// 拖动期间下一次回来看拖动结束了没有（winit 没有结束的事件，见 `set_live_resize`）。
     live_resize_check: Option<Instant>,
+    /// 渲染器现在居不居中网格（[`Session::sync_centering`]）。
+    center_grid: bool,
     /// 渲染器正在用的 scale factor。物理像素和逻辑 pt 的换算都用它，不用
     /// `window.scale_factor()`：`set_scale_factor` 失败时渲染器还停在旧值，两边要一致。
     scale: f64,
@@ -2585,6 +2587,8 @@ impl Session {
     }
 
     fn render(&mut self) {
+        // 拖动的第一帧就贴左上角，松手后的第一帧就居中（这一帧本来就要画，不用另要）。
+        self.sync_centering();
         // RedrawRequested 比 about_to_wait 先到。先应用新网格再取快照，这一帧就是新尺寸，
         // 不用等子进程下一次输出（前台跑着 sleep、tail -f 时它可能一直不输出）。
         self.apply_pending_grid();
@@ -4783,6 +4787,7 @@ impl Session {
             resized_at: Instant::now(),
             live_resize: false,
             live_resize_check: None,
+            center_grid: true,
             scale,
             focused: true,
             occluded: false,
@@ -5008,7 +5013,8 @@ impl Session {
     }
 
     /// 用户在不在拖窗口边缘改尺寸（kelp-render.md §5）。拖动期间网格贴着 pane 的左上角，不然居中
-    /// 会让内容跟着拖动锯齿状地挪；结束时重新居中，要一帧。没变时什么也不做。
+    /// 会让内容跟着拖动锯齿状地挪；结束时重新居中（[`Session::sync_centering`]），要一帧。没变时
+    /// 什么也不做。
     ///
     /// Swift 外壳在 viewWillStartLiveResize 和 viewDidEndLiveResize 里调（`kelp_window_live_resize`）。
     /// winit 没有这两个事件：前端在 Resized 里和每轮推一次 `NSView.inLiveResize`，拖动期间
@@ -5022,11 +5028,30 @@ impl Session {
             return;
         };
         w.live_resize = active;
-        w.renderer.set_center_grid(!active);
         if !active {
             w.live_resize_check = None;
+        }
+        if self.sync_centering() {
             self.redraw();
         }
+    }
+
+    /// 网格居不居中（kelp-render.md §5）：拖窗口边缘、分屏的分隔线、侧栏的分隔条期间，pane 的
+    /// 尺寸在连续变，居中会让内容锯齿状地挪，这时贴左上角；都松手了再居中。拖动的开始和结束散在
+    /// 好几处（按下、松手、关 tab、失焦……），所以不在每处切换，而是在 tick、画帧之前和
+    /// `set_live_resize` 里看一次。返回 true 表示刚回到居中，调用方要一帧（画帧时不用）。
+    fn sync_centering(&mut self) -> bool {
+        let dragging = self.split_drag.is_some() || self.sidebar_drag.is_some();
+        let Some(w) = self.window.as_mut() else {
+            return false;
+        };
+        let center = !(w.live_resize || dragging);
+        if w.center_grid == center {
+            return false;
+        }
+        w.center_grid = center;
+        w.renderer.set_center_grid(center);
+        center
     }
 
     /// 能不能用玻璃侧栏（kelp-render.md §7.7）：系统有 `NSGlassEffectView`、没开"减少透明度"。
@@ -5493,6 +5518,10 @@ impl Session {
         }
         if self.autoscroll_at.is_some_and(|t| t <= now) {
             self.autoscroll(now);
+        }
+        // 分隔线、分隔条松手（或者被关 tab、失焦打断）以后回到居中。
+        if self.sync_centering() {
+            self.redraw();
         }
         // 拖窗口边缘期间定时回来：前端在 tick 之前已经推过这一轮的拖动状态，松手了的话
         // `set_live_resize` 已经清掉定时；还在拖（停在那里不动）就接着定时。
@@ -11542,6 +11571,78 @@ mod tests {
         h.app.resized(WIN, (2030, 1222));
         assert!(!origin(&h.app));
         assert_eq!(check(&h.app), None);
+    }
+
+    /// 拖分屏的分隔线、侧栏的分隔条期间 pane 的尺寸也在连续变：同样贴左上角，松手（或者被失焦
+    /// 打断）以后下一轮 tick 重新居中，要一帧。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_grid_hugs_the_top_left_while_a_divider_is_dragged() {
+        use kelp_core::MouseButton::Left;
+        // 第一个格子是不是贴着 pane 的左上角（加留白）。指针换算用的原点和渲染器的一致。
+        let hugs = |app: &Session, pane: PaneId| {
+            let rect = app.active_layout().rect_of(pane).unwrap();
+            let pad = kelp_render::DEFAULT_PADDING.round() as u32;
+            let corner = (rect.x.round() as u32 + pad, rect.y.round() as u32 + pad);
+            let at = app.pane_geom(pane).unwrap().origin;
+            assert_eq!(
+                at,
+                app.window.as_ref().unwrap().renderer.grid_origin_for(rect)
+            );
+            at == corner
+        };
+        let wanted = |app: &Session| {
+            let mut v = Vec::new();
+            app.take_frames_wanted(&mut v);
+            !v.is_empty()
+        };
+
+        let (mut h, left, _right) = split_window();
+        let divider = h.app.active_layout().dividers[0];
+        let at = center(divider.rect);
+        assert!(
+            !hugs(&h.app, left.pane),
+            "this size leaves spare room, centered"
+        );
+        h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app
+            .pointer_moved(WIN, (f64::from(at.0 + 37.0), f64::from(at.1)));
+        h.app.render();
+        assert!(h.app.split_drag.is_some());
+        assert!(hugs(&h.app, left.pane), "top left while the divider moves");
+        h.app.mouse_button(WIN, Some(Left), false, None);
+        wanted(&h.app);
+        h.app.tick(Instant::now());
+        assert!(h.app.window.as_ref().unwrap().center_grid);
+        assert!(wanted(&h.app), "redraws centered");
+
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let g = {
+            let w = h.app.window.as_ref().unwrap();
+            tab_layout(w, h.app.tabs.len(), h.app.tabs.active_index()).grip
+        };
+        let at = (f64::from(g.x + g.w / 2.0), f64::from(g.y + g.h / 2.0));
+        h.app.pointer_moved(WIN, at);
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app.pointer_moved(WIN, (at.0 + 23.0, at.1));
+        h.app.render();
+        assert!(h.app.sidebar_drag.is_some());
+        assert!(
+            hugs(&h.app, tab.pane),
+            "top left while the sidebar grip moves"
+        );
+        // 拖到一半失焦：拖动结束，同样回到居中。
+        h.app.focus_changed(WIN, false);
+        assert!(h.app.sidebar_drag.is_none());
+        wanted(&h.app);
+        h.app.tick(Instant::now());
+        assert!(h.app.window.as_ref().unwrap().center_grid);
+        assert!(wanted(&h.app), "redraws centered");
     }
 
     /// scale 2、tab 在左边的侧栏里：网格不从窗口左上角开始，物理像素和逻辑 pt 要换算对。
