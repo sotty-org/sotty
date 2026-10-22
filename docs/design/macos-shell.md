@@ -461,10 +461,12 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
   - 返回 false 时 Swift 暂停 display link。
   - 也就是说，是否需要画帧由 Rust 决定，什么时候画由 Swift 的 display link 决定。
   - 【待实现，1b】`Session::frame(win)` 现在不返回值（winit 前端按 `Session::tick` 给的时间定时画动画，用不上）。返回值"还要不要下一帧"的语义（动画、失败帧的重试和退避怎么折进去）到 1b 接 display link 时再定，第 7.5 步没有做。
-- **resize**：
-  - Swift 在 `setFrameSize:` 或 `layout` 里调 `kelp_window_resize`，再在同一个调用栈里调 `kelp_window_frame`；
-  - 这样新帧和窗口尺寸变化落在同一个 CA 事务里，和现在 `Resized` 的处理一样；
+- **resize**（2026-10-22 kelp-b1 和 kelp-99 对齐）：
+  - Swift 的 TerminalView 在 `setFrameSize:` 里先调 super，再调 `kelp_window_resize(win, bounds 宽, bounds 高, backingScaleFactor)`；也可以照 winit 用 frame-changed 通知（【事实】winit 0.30 在 `NSViewFrameDidChangeNotification` 的 `frameDidChange:` 里发 `Resized`），两种都在同一个调用栈里。scale 变了（`viewDidChangeBackingProperties`）也调它。
+  - kelp-ffi 只转给 `Session::resize_view`：按 scale 把点换成像素，取整和 winit 一样四舍五入；scale 变了先换 scale；再走 `Session::resized`，**当场画好这一帧**。所以之后**不要再调** `kelp_window_frame`，否则每一步 live resize 画两帧，present 走事务时每帧都要等。换 scale 时也只画一帧（`session::tests::resize_view_draws_one_frame_at_the_rounded_size`）。
+  - 这样新帧和窗口尺寸变化落在同一个 CA 事务里，和现在 winit 下 `Resized` 的处理一样；
   - `presentsWithTransaction` 的切换逻辑留在 kelp-render 里不变。
+  - 【待验证，手动】Swift 窗口拖边缘时内容不落后、不抖：在第 1 阶段的手动验收里（§5 表格"改尺寸不拉伸不抖"）。
 - **wgpu 怎么拿到 layer**：
   - 【事实】wgpu 30 有两个入口：
     - `SurfaceTargetUnsafe::CoreAnimationLayer(ptr)` 直接用调用方给的 CAMetalLayer（wgpu-hal `metal/surface.rs:46-49`）；
@@ -744,7 +746,7 @@ scripts/macos-dev.sh [debug|release] [--run]
 | 阶段 | 内容 | 验收 | 负责人建议 | 工作量 |
 |---|---|---|---|---|
 | **0 把核心从 winit 拆出来** | 按下面的 7 步顺序做 | 行为不变，只有 confirm 从模态框变成 sheet 是预期变化（用户手动走一遍 §5.1 的清单）；全部测试通过；依赖检查：`kelp-appcore` 的依赖图里没有 winit 和 objc2-app-kit（写成测试）；clippy 干净 | kelp-99（app），kelp-e2 配合 kelp-platform 调用点 | 2–3 周 |
-| **1 Swift 外壳最小可用** | `kelp-ffi`（句柄、tick、wakeup、frame、resize、scale、focus、occlusion、ASCII 按键、鼠标、滚动、效果派发）；`include/kelp.h`；`macos/` 工程（AppDelegate、一个窗口、TerminalView 用默认的 layer-backed NSView，传 NSView 给 wgpu，§3.5）；`scripts/macos-dev.sh`；选择入口靠脚本，cargo 默认仍是 winit | 一个窗口一个 tab 能打字、滚动、选区复制、改尺寸、切换 Retina 和外接屏、退出；`kelp_abi_version` 校验；Swift 单元测试在进程内合成 NSEvent 走通按键和 resize；§6 第 1 项剩下的手动部分并进这里：用户运行 Swift 版，窗口正常显示、改尺寸不拉伸不抖、在 Retina 和外接屏之间拖动后字不糊 | kelp-e2（Swift 和工程），kelp-99（kelp-ffi），kelp-b1（Renderer 接 `SurfaceTargetUnsafe` 已完成；resize 时同步画帧） | 2 周 |
+| **1 Swift 外壳最小可用** | `kelp-ffi`（句柄、tick、wakeup、frame、resize、scale、focus、occlusion、ASCII 按键、鼠标、滚动、效果派发）；`include/kelp.h`；`macos/` 工程（AppDelegate、一个窗口、TerminalView 用默认的 layer-backed NSView，传 NSView 给 wgpu，§3.5）；`scripts/macos-dev.sh`；选择入口靠脚本，cargo 默认仍是 winit | 一个窗口一个 tab 能打字、滚动、选区复制、改尺寸、切换 Retina 和外接屏、退出；`kelp_abi_version` 校验；Swift 单元测试在进程内合成 NSEvent 走通按键和 resize；§6 第 1 项剩下的手动部分并进这里：用户运行 Swift 版，窗口正常显示、改尺寸不拉伸不抖、在 Retina 和外接屏之间拖动后字不糊 | kelp-e2（Swift 和工程），kelp-99（kelp-ffi），kelp-b1（Renderer 接 `SurfaceTargetUnsafe` 已完成；resize 时同步画帧：`Session::resize_view`，§3.5） | 2 周 |
 | 1b display link（可以和 2、3 并行） | `NSView.displayLink` 驱动 `kelp_window_frame`；按需启停；view 改成 CAMetalLayer backing layer | 安静窗口测量：持续输出时打字的 handler 到 present 的时间、帧节拍、空闲时 0 帧；用户手动看 ProMotion | 我 | 1 周 |
 | **2 输入法** | 完整的 NSTextInputClient（preedit、commit、`firstRect`、`selectedRange`、`attributedSubstring`）；keyDown 流程和 Ghostty 记下的坑；`performKeyEquivalent` 配合 `key_is_binding`；左右 Option；dead key；带上 ime-fix 的经验（见下）；预编辑的宽度改由内核给出（见下） | 进程内测试：kelp-platform `macos_ime` 的 7 个场景改写成 Swift 进程内测试，另加控制字符；kelp-vt 的随机测试断言 `measure_text` 和喂进 Terminal 读光标列的结果一致，2027 开、关各一套；下面不一致清单里的每一项，预编辑的宽度和插入点都和上屏后相同；用户手动：拼音（含标点和鼠标点候选词）、日文、韩文、字符检视器、听写、dead key（`app-shell-architecture.md` §1.4 的清单）；【待验证】macOS 输入法组字时会不会给出带肤色的 emoji 或单个 RI（例如日文输入法的 emoji 候选） | kelp-e2，kelp-99、kelp-7e、kelp-b1 配合 | 1–1.5 周 |
 | **3 菜单、提示框、Dock、退出** | 按 `kelp_app_menu_spec` 建 NSMenu，加 validate；右键菜单；sheet 形式的确认、提示、改名；Dock 角标和跳动；`applicationShouldTerminate`；tooltip、光标形状；Services 和最低限度的无障碍；剪贴板改用 NSPasteboard；拖放 | §5.1 清单里第 3 阶段的各项全部可用；进程内测试覆盖菜单快捷键匹配（照 `tests/macos_menu.rs`） | kelp-e2 | 1.5–2 周 |
