@@ -22,8 +22,9 @@ pub use menu::MenuBar;
 pub use terminate::{handle_terminate_requests, reply_to_terminate, terminate_pending};
 pub use view::{ViewContent, discard_marked_text, extend_view, forget_view, set_tooltip};
 pub use window::{
-    close_key_window, double_click_action, double_click_interval, keep_window_still_on_drag,
-    key_window_is_elsewhere, reduce_motion, set_window_background, titlebar_metrics,
+    DisplayOptionsObserver, close_key_window, double_click_action, double_click_interval,
+    in_native_fullscreen, keep_window_still_on_drag, key_window_is_elsewhere,
+    observe_display_options, reduce_motion, set_window_background, titlebar_metrics,
     titlebar_mouse_down,
 };
 

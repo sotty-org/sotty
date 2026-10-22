@@ -33,7 +33,7 @@ cols = ["windowserver_cpu_pct", "self_cpu_pct", "interval_p99_ms", "frames", "gp
 print("电源:", ", ".join(sorted({r["power_source"] for r in runs})))
 print("config state   " + "  ".join(f"{c:>26}" for c in cols))
 for state in ["idle", "spinner", "full"]:
-    for config in "ABCDE":
+    for config in "ABCDET":
         rs = groups.get((config, state))
         if not rs:
             continue
