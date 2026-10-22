@@ -18,10 +18,18 @@ target=$(cargo metadata --format-version 1 --no-deps |
 winit=$target/release/kelp-app
 swift=$target/xcode/Release/Kelp.app/Contents/MacOS/Kelp
 
+# 临时目录（run 才建）。提前退出时和锁一起清掉。
+tmp=
 take_lock() {
     until mkdir "$lock" 2>/dev/null; do sleep 5; done
-    trap 'rmdir "$lock"' EXIT
+    trap 'rmdir "$lock"; [ -z "$tmp" ] || rm -rf "$tmp"' EXIT
     trap 'exit 1' INT TERM
+}
+
+# 直接用二进制路径启动的 Kelp.app 可能往真实的 ~/Library 写自己 bundle 域的东西：跑完列出新出现的
+# Kelp 相关条目（只列文件名）。
+library_kelp() {
+    ls ~/Library/Preferences ~/Library/"Saved Application State" 2>/dev/null | grep -i kelp || true
 }
 
 case ${1-} in
@@ -41,6 +49,7 @@ run)
         echo "waiting for loadavg < 4: $(sysctl -n vm.loadavg)"
         sleep 10
     done
+    library_kelp >"$out/library-before.txt"
     tmp=$(mktemp -d)
     mkdir -p "$tmp"/{home,zdot,config,tmp}
     printf 'unset HISTFILE\nPS1="%%# "\n' >"$tmp/zdot/.zshrc"
@@ -84,6 +93,10 @@ run)
     run_one swift-link "$swift"
     run_one swift-runloop "$swift" -KelpDisplayLink NO
     rm -rf "$tmp"
+    tmp=
+    library_kelp >"$out/library-after.txt"
+    echo "new Kelp entries under ~/Library:"
+    comm -13 "$out/library-before.txt" "$out/library-after.txt"
     python3 -I "$here/summarize.py" "$out"/*.jsonl | tee "$out/summary.md"
     ;;
 *)
