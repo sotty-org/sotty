@@ -890,6 +890,75 @@ fn selection_text_and_kinds() {
 }
 
 #[test]
+fn word_selection_crosses_soft_wraps() {
+    use kelp_core::SelectionKind::Word;
+    let url = "https://example.com/a/very/long/path?q=1";
+    let mut t = term();
+    // 20 列：URL 从第 0 行折到第 2 行。
+    t.advance(format!("see {url} ok").as_bytes(), Instant::now());
+    for at in [(0, 6), (1, 5), (2, 1)] {
+        assert_eq!(select(&mut t, at, at, Word).as_deref(), Some(url), "{at:?}");
+    }
+    assert_eq!(select(&mut t, (0, 1), (0, 1), Word).as_deref(), Some("see"));
+    assert_eq!(select(&mut t, (2, 6), (2, 6), Word).as_deref(), Some("ok"));
+    let all = format!("see {url} ok");
+    assert_eq!(
+        select(&mut t, (2, 6), (1, 3), Word).as_deref(),
+        Some(&all[4..]),
+        "往回拖"
+    );
+    assert_eq!(
+        select(&mut t, (0, 1), (2, 6), Word).as_deref(),
+        Some(&all[..])
+    );
+
+    // 第 10 个宽字符放不下，第 0 行行尾留下 SpacerHead：它算下一行开头那个字，词照样接过去。
+    let mut t = term();
+    let cjk = "x中文中文中文中文中文中";
+    t.advance(format!("{cjk} y").as_bytes(), Instant::now());
+    for at in [(0, 0), (0, 19), (1, 0)] {
+        assert_eq!(select(&mut t, at, at, Word).as_deref(), Some(cjk), "{at:?}");
+    }
+
+    // 硬换行不接。
+    let mut t = term();
+    t.advance(b"abcdefghijklmnopqrst\r\nuvw", Instant::now());
+    assert_eq!(select(&mut t, (1, 0), (1, 0), Word).as_deref(), Some("uvw"));
+}
+
+/// 很长的折行上选词，往前最多扫 `WORD_MAX_CELLS` 格那么多行。
+#[test]
+fn word_selection_stops_after_max_cells() {
+    use super::selection::WORD_MAX_CELLS;
+    let mut t = term();
+    let max_rows = WORD_MAX_CELLS / 20;
+    let word: String = (0..(max_rows + 50) * 20)
+        .map(|i| (b'a' + (i % 26) as u8) as char)
+        .collect();
+    t.advance(format!("{word}\r\n$ ").as_bytes(), Instant::now());
+    // 视口第 3 行是词的最后一行。
+    let text = select(&mut t, (3, 5), (3, 5), kelp_core::SelectionKind::Word).unwrap();
+    assert_eq!(text.len(), (max_rows + 1) * 20);
+    assert!(word.ends_with(&text));
+}
+
+/// 点在空白上选中的是一段空白（差异清单 word-select-blank），没写过的格子也算；复制时行尾的空白去掉，
+/// 不会带出一串空格。
+#[test]
+fn blank_word_selection_copies_no_trailing_blanks() {
+    use kelp_core::SelectionKind::Word;
+    let mut t = term();
+    t.advance(b"a\tb   \r\nc", Instant::now());
+    assert_eq!(select(&mut t, (0, 3), (0, 3), Word).as_deref(), Some(""));
+    assert_eq!(select(&mut t, (0, 15), (0, 15), Word).as_deref(), Some(""));
+    assert_eq!(
+        select(&mut t, (0, 3), (1, 0), Word).as_deref(),
+        Some("       b\nc"),
+        "从 tab 留下的空白拖到下一行：b 前面没写过的格子按空格复制（和按字选一样），行尾的去掉"
+    );
+}
+
+#[test]
 fn selection_follows_content_and_expires() {
     use kelp_core::{SelectOp, SelectionKind, ViewPoint};
     let mut t = term();
@@ -913,6 +982,40 @@ fn selection_follows_content_and_expires() {
     });
     t.advance(b"\x1b[?1049h", Instant::now());
     assert_eq!(t.selection_text(), None, "切屏后作废");
+}
+
+/// 选词的两端选的时候就定下，和 anchor、head 一样跟着局部滚动走；被挤出滚动区时作废。
+#[test]
+fn word_selection_follows_scroll_region() {
+    use kelp_core::{SelectionKind, SelectionSpan, ViewPoint};
+    let url = "https://example.com/a/very/long/path?q=1";
+    let mut t = term();
+    // 20 列：URL 占第 1、2 行。
+    t.advance(format!("x\r\n{url}").as_bytes(), Instant::now());
+    assert_eq!(
+        select(&mut t, (1, 3), (1, 3), SelectionKind::Word).as_deref(),
+        Some(url)
+    );
+    // 滚动区是第 1–4 行，在第 1 行插一行、两行：URL 下移。只看两端：IL 之后这几行的软换行标记都没了
+    // （libghostty 也是，difftest 看过），复制出来的文字中间会多一个换行，和这里无关。
+    let span = |t: &mut Terminal| {
+        let mut snap = RenderSnapshot::default();
+        t.snapshot(&mut snap);
+        snap.selection
+    };
+    let rows = |a, b| {
+        Some(SelectionSpan {
+            start: ViewPoint { row: a, col: 0 },
+            end: ViewPoint { row: b, col: 19 },
+            rectangular: false,
+        })
+    };
+    t.advance(b"\x1b[2;5r\x1b[2;1H\x1b[L", Instant::now());
+    assert_eq!(span(&mut t), rows(2, 3));
+    t.advance(b"\x1b[L", Instant::now());
+    assert_eq!(span(&mut t), rows(3, 4));
+    t.advance(b"\x1b[L", Instant::now());
+    assert_eq!(span(&mut t), None, "最后一行挤出滚动区");
 }
 
 #[test]
@@ -3107,4 +3210,203 @@ fn armed_anchor_follows_region_scrolls() {
     assert_eq!(after(2, "\x1b[3;1H\x1b[M", (3, 1)), None, "DL");
     // IL 把最后一行的 e 推出屏幕：丢掉。
     assert_eq!(after(4, "\x1b[1;1H\x1b[L", (3, 1)), None, "IL 推出底部");
+}
+
+// ---------------------------------------------------------------- measure_text
+
+/// 宽 1000 列的终端，`measure_text` 的文字不会写到行尾。
+fn wide_term() -> Terminal {
+    let mut c = config();
+    c.size.cols = 1000;
+    Terminal::new(c)
+}
+
+/// 在第 0 行行首写 `text`（第 0 列不和左边连成簇），返回光标走了几列。
+fn grid_columns(t: &mut Terminal, text: &str) -> usize {
+    t.advance(b"\r\x1b[2K", Instant::now());
+    t.advance(text.as_bytes(), Instant::now());
+    let c = t.st.screen().cursor;
+    c.x as usize + usize::from(c.pending_wrap)
+}
+
+/// `measure_text` 和"喂进终端读光标列"一致：在每个簇的结尾比一次列数，再比格子数，以及每格以哪个码点
+/// 开头（簇切得对）。2027 开、关各一套。码点从容易出错的一批里挑，四分之一从整个码点空间随机取。
+#[test]
+fn measure_text_matches_the_grid() {
+    const POOL: &[char] = &[
+        'a',
+        '1',
+        '#',
+        '\u{e9}',
+        '\u{a0}',
+        '\u{ad}',
+        '\u{301}',
+        '\u{308}',
+        '\u{200d}',
+        '\u{200c}',
+        '\u{200b}',
+        '\u{fe0e}',
+        '\u{fe0f}',
+        '\u{20e3}',
+        '\u{2764}',
+        '\u{26a0}',
+        '\u{231a}',
+        '\u{1f44d}',
+        '\u{1f3fd}',
+        '\u{1f468}',
+        '\u{1f469}',
+        '\u{1f467}',
+        '\u{1f4bb}',
+        '\u{1f3f3}',
+        '\u{1f308}',
+        '\u{1f1e8}',
+        '\u{1f1f3}',
+        '中',
+        '文',
+        'あ',
+        '。',
+        '！',
+        '\u{1100}',
+        '\u{1161}',
+        '\u{11a8}',
+        '한',
+        '\u{115f}',
+        '\u{e01}',
+        '\u{e33}',
+        '\u{e34}',
+        '\u{915}',
+        '\u{93f}',
+        '\u{94d}',
+        '\u{937}',
+        '\u{2e3a}',
+        '\u{18cd6}',
+        '\u{17a4}',
+        '\u{17d8}',
+        '\u{600}',
+    ];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rng = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut t = wide_term();
+    let mut out = Vec::new();
+    for clusters in [true, false] {
+        let mode: &[u8] = if clusters {
+            b"\x1b[?2027h"
+        } else {
+            b"\x1b[?2027l"
+        };
+        t.advance(mode, Instant::now());
+        for _ in 0..3000 {
+            let n = 1 + rng(8);
+            let text: String = (0..n)
+                .map(|_| {
+                    loop {
+                        if rng(4) != 0 {
+                            break POOL[rng(POOL.len() as u64) as usize];
+                        }
+                        match char::from_u32(0xa0 + rng(0x10_ff60) as u32) {
+                            Some(c) if !c.is_control() && c != ' ' => break c,
+                            _ => {}
+                        }
+                    }
+                })
+                .collect();
+            t.measure_text(&text, &mut out);
+            let what = format!(
+                "2027 {}：{text:?} → {out:?}",
+                if clusters { "开" } else { "关" }
+            );
+            let (mut start, mut cols) = (0, 0);
+            for (k, c) in out.iter().enumerate() {
+                assert!(c.end > start && text.is_char_boundary(c.end), "{what}");
+                assert!(c.width <= 2 && (c.width > 0 || k == 0), "{what}");
+                cols += c.width as usize;
+                assert_eq!(grid_columns(&mut t, &text[..c.end]), cols, "{what}");
+                start = c.end;
+            }
+            assert_eq!(start, text.len(), "{what}");
+            grid_columns(&mut t, &text);
+            let cells = row0_texts(&mut t);
+            let firsts: Vec<_> = out
+                .iter()
+                .scan(0, |s, c| Some((std::mem::replace(s, c.end), c)))
+                .filter(|(_, c)| c.width > 0)
+                .map(|(s, _)| text[s..].chars().next())
+                .collect();
+            let cell_firsts: Vec<_> = cells.iter().map(|s| s.chars().next()).collect();
+            assert_eq!(firsts, cell_firsts, "{what}");
+        }
+    }
+}
+
+/// `docs/research/preedit-width.md` 不一致表里的每一行，以及常见的输入法文字：总宽和网格一致，也和
+/// 表里记的网格宽度一致。2027 开时每个 emoji 序列是一个簇。
+#[test]
+fn measure_text_rows_from_the_preedit_research() {
+    // （文字，2027 开时的列数，关时的列数，开时的簇数）
+    let rows: &[(&str, usize, usize, usize)] = &[
+        ("nihao", 5, 5, 5),
+        ("你好。", 6, 6, 3),
+        ("かな", 4, 4, 2),
+        ("한글", 4, 4, 2),
+        ("\u{1112}\u{1161}\u{11ab}", 2, 2, 1),
+        ("e\u{301}", 1, 1, 1),
+        // VS16 跟在没有 emoji 变体序列的码点后面：丢掉，不变宽。
+        ("a\u{fe0f}", 1, 1, 1),
+        ("\u{2764}\u{fe0f}", 2, 1, 1),
+        ("\u{26a0}\u{fe0f}", 2, 1, 1),
+        ("\u{2714}\u{fe0f}", 2, 1, 1),
+        ("\u{2733}\u{fe0f}", 2, 1, 1),
+        ("1\u{fe0f}\u{20e3}", 2, 1, 1),
+        ("#\u{fe0f}\u{20e3}", 2, 1, 1),
+        ("\u{231a}\u{fe0e}", 1, 2, 1),
+        ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2, 6, 1),
+        ("\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}", 2, 3, 1),
+        ("\u{1f1e8}\u{1f1f3}", 2, 4, 1),
+        ("\u{1f44d}\u{1f3fd}", 2, 4, 1),
+        ("\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}", 2, 6, 1),
+        ("\u{1f1e8}", 2, 2, 1),
+        ("中\u{200d}文", 4, 4, 2),
+        ("\u{2e3a}", 2, 2, 1),
+    ];
+    let mut t = wide_term();
+    let mut out = Vec::new();
+    for &(text, on, off, n) in rows {
+        t.advance(b"\x1b[?2027h", Instant::now());
+        t.measure_text(text, &mut out);
+        let total = |out: &[kelp_core::TextCluster]| out.iter().map(|c| c.width as usize).sum();
+        assert_eq!((total(&out), out.len()), (on, n), "2027 开：{text:?}");
+        assert_eq!(grid_columns(&mut t, text), on, "2027 开，网格：{text:?}");
+        t.advance(b"\x1b[?2027l", Instant::now());
+        t.measure_text(text, &mut out);
+        assert_eq!(total(&out), off, "2027 关：{text:?}");
+        assert_eq!(grid_columns(&mut t, text), off, "2027 关，网格：{text:?}");
+    }
+}
+
+/// 不占格子的码点并进前一个簇，在开头时自成宽 0 的簇；空文字没有簇；`out` 先清空。
+#[test]
+fn measure_text_zero_width_and_controls() {
+    use kelp_core::TextCluster as C;
+    let c = |end, width| C { end, width };
+    let t = wide_term();
+    let mut out = vec![c(9, 9)];
+    t.measure_text("", &mut out);
+    assert_eq!(out, []);
+    t.measure_text("\u{301}a", &mut out);
+    assert_eq!(out, [c(2, 0), c(3, 1)]);
+    t.measure_text("\u{301}\x07\u{200b}", &mut out);
+    assert_eq!(out, [c(6, 0)]);
+    t.measure_text("a\x07\u{85}b", &mut out);
+    assert_eq!(out, [c(4, 1), c(5, 1)]);
+    // 2027 开：接不上的零宽码点（ZWSP）网格丢掉，后面的组合符仍接在 a 上。
+    t.measure_text("a\u{200b}\u{301}", &mut out);
+    assert_eq!(out, [c(6, 1)]);
+    // VS16 跟在没有 emoji 变体序列的码点后面：丢掉，不变宽。
+    t.measure_text("中\u{fe0f}", &mut out);
+    assert_eq!(out, [c(6, 2)]);
 }

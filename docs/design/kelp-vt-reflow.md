@@ -188,7 +188,7 @@ kelp 的做法（已实现）：
 - 选区的 `anchor`、`head` 作为跟踪点交给 `PageList::resize`，已修剪的端点先夹到最早一行的行首。只交给选区所在的屏（`sel.alt`）。reflow 后写回；不 reflow 时把列夹到 `cols - 1`。
 - 矩形选区（`SelectionKind::Block`）在列数变了时清掉，只改行数时保留（§7 决定 4）。libghostty 保留矩形选区的两个 pin，所以登记差异 `block-selection-cleared-on-cols`。
 - 切屏时清掉切进去的那个屏的选区，和 libghostty 一样（`switch_screen`）。kelp 只有一个选区，`sel.alt` 记它属于哪个屏；在另一个屏上时不画也不复制。以前回到原来的屏时选区原样出现，在 alt screen 上 resize 过还会挪了位置再出现（ac7 复查发现）。宿主不自己清选区，有没有选区都问内核。
-- 选词、选行的选区照样只记两个端点，扩展在读的时候做（现在就是这样），不用改。【推断】libghostty 的 `selectWord`、`selectLine` 在建选区时就把两端定在词或行的边上，之后跟着 reflow 走；kelp 每次读的时候按新的折行重新扩展。选行时两边都是整个逻辑行。选词时，一个词被 reflow 折到两行，kelp 只在本行内扩展，会比 libghostty 短。差分没覆盖这一条：difftest 设的是两端不扩展的选区，比的是原始端点。
+- 选行的选区只记两个端点，扩展在读的时候做，选行时两边都是整个逻辑行。【推断】libghostty 的 `selectWord`、`selectLine` 在建选区时就把两端定在词或行的边上，之后跟着 reflow 走。选词（2026-10-22 起）：和 libghostty 一样，选的时候沿着软换行扩展、定下词的两端，之后两端和 anchor、head 一样跟着 reflow、滚动走（`Selection.word`）。原先每次读的时候在本行内扩展，一个词被 reflow 折到两行时比 libghostty 短。【事实】difftest `tests/words.rs` 比较扩展以后的两端：点在词上时两边相同，resize 之后也相同；点在分隔符、空白上时有意不同（差异清单 `word-select-*`）。
 - 拖选到一半时 resize：下一次 `SelectOp::Update` 用新的视口坐标，`anchor` 已经换算过，不用特殊处理。
 - 用户看得到的变化：拖窗口时选区不再消失，复制得到的是同样的文字（换行的位置按新的折行）。kelp-f6 通知 kelp-99。
 

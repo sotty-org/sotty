@@ -1290,6 +1290,7 @@ dependencies = [
  "polling",
  "rustix-openpty",
  "signal-hook",
+ "unicode-width",
  "windows-sys 0.59.0",
 ]
 

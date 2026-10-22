@@ -247,7 +247,7 @@ pub struct Divider {
     - ⌘W 关 pane：tab 里还有别的 pane 时，pane 在跑就问 "Close pane?"（`Pending::ClosePane`）；只剩一个 pane 时走关 tab 的确认。pane 关掉时撤掉针对它的确认（`Sheets::pane_closed`）。
     - 粘贴的确认记住发起时的 pane（`Pending::Paste` 带 `pane`），确认期间焦点换到别的 pane 也粘到原来那个；切走 tab 照旧作废。
     - 改名作用于 tab：tab 里每个 pane 都设上这个名字，分屏出来的新 pane 也跟着设，所以焦点换到哪个 pane 都显示它。
-    - tab 栏：标题用焦点 pane 的；状态图标取所有 pane 里最要紧的（Blocked > 没看过的 Done > Error > Working，`TabStatus::summary`，kelp-f6 定：Error 看过了也不会消失，没看过的 Done 才是新消息，否则一个旧的 Error 会一直盖住它）；所有 pane 都退出了才算退出；有一个 pane 在绕过权限确认就标出来。
+    - tab 栏：标题用焦点 pane 的；状态图标取所有 pane 里最要紧的（Blocked > 没看过的 Done > Error > Working > 看过的 Done，`TabStatus::summary`，kelp-f6 定：Error 看过了也不会消失，没看过的 Done 才是新消息，否则一个旧的 Error 会一直盖住它）；所有 pane 都退出了才算退出；bypass 只看显示出来的那个状态所属的 pane：那个 pane 在绕过权限确认，状态图标的 tooltip 才加一行 bypass，免得 "Waiting for permission" 后面跟着别的 pane 的 "Permissions bypassed"（kelp-f6 2026-10-22 定；没有状态图标时看不出来）。
     - Dock：角标按 tab 数、按 pane 判断：tab 里有一个用户看不到的 pane 是 Blocked 或没看过的 Done 就算这个 tab，不看汇总出来的那一个状态（`attention::badge_count`）。"跳一下"按 pane 记（`Attention<PaneId>`），同一个 tab 里另一个 pane 新变成 Blocked 也算新的一次。
     - "用户看得到"在角标、跳一下和已读里是同一个定义（`session::shown`）：窗口有焦点、活动 tab 里画出来的 pane，放大时只有放大的那个，藏起来的算没在看。布局变了（还原放大、关 pane）也会把新露出来的 pane 的 Done 算已读，不只是切焦点的时候。
     - 子进程退出的 pane 里按普通键只关这个 pane（`closes_exited_pane`），兄弟 pane 照常跑；最后一个 pane 时连 tab 一起关。

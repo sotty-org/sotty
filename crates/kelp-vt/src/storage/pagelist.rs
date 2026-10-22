@@ -395,6 +395,28 @@ impl PageList {
             })
     }
 
+    /// 按从新到老的顺序，从第 `start` 行开始往回迭代到第 0 行；没有第 `start` 行时什么也不出。
+    pub(crate) fn rows_back_from(&self, start: usize) -> impl Iterator<Item = (&Page, &Row)> {
+        let mut skip = start + self.hidden();
+        let mut last = 0;
+        while last < self.pages.len() && skip >= self.pages[last].rows.len() {
+            skip -= self.pages[last].rows.len();
+            last += 1;
+        }
+        let end = if last < self.pages.len() { last + 1 } else { 0 };
+        self.pages
+            .range(..end)
+            .rev()
+            .enumerate()
+            .flat_map(move |(i, p)| {
+                p.rows[..if i == 0 { skip + 1 } else { p.rows.len() }]
+                    .iter()
+                    .rev()
+                    .map(move |r| (p, r))
+            })
+            .take(start + 1)
+    }
+
     /// 改尺寸。列数变了、并且 `reflow` 时（主屏、DECAWM 开）按新列数重新折行（见 `reflow.rs`）；
     /// 否则列多了补空、少了截断（alt screen、DECAWM 关）。活动区按底部对齐。
     ///
@@ -820,6 +842,34 @@ mod tests {
         assert_eq!(l.history(), 0);
         assert_eq!(l.first_stable(), 5001);
         assert_eq!(active(&l), ["4999", ""]);
+    }
+
+    /// 往回迭代和往前迭代出的行相同、顺序相反，跨页、有没修剪的隐藏行时都一样。
+    #[test]
+    fn rows_back_from_reverses_rows_from() {
+        // 列数大，一页只放几十行。
+        for max in [usize::MAX, 0] {
+            let mut l = PageList::new(3000, 3, max);
+            for i in 0..300 {
+                write_line(&mut l, 2, &format!("{i}"));
+                l.push_row();
+            }
+            let all: Vec<*const Row> = l.rows_from(0).map(|(_, r)| r as *const Row).collect();
+            assert!(
+                max == 0 || l.pages.len() > 2,
+                "要跨页：{} 页",
+                l.pages.len()
+            );
+            for start in 0..all.len() {
+                let back: Vec<*const Row> = l
+                    .rows_back_from(start)
+                    .map(|(_, r)| r as *const Row)
+                    .collect();
+                let want: Vec<*const Row> = all[..=start].iter().rev().copied().collect();
+                assert_eq!(back, want, "max {max} start {start}");
+            }
+            assert_eq!(l.rows_back_from(all.len()).count(), 0);
+        }
     }
 
     /// 只改行数：原地改和整个重建的结果一样（行内容、scrollback 行数、稳定编号、光标偏移）。

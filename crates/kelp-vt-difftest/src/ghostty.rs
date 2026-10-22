@@ -597,37 +597,52 @@ impl Ghostty {
         Pin(r)
     }
 
+    /// 整个屏幕里 (`row`, `col`) 那一格的 grid ref，在下一次修改终端之前有效。
+    fn grid_ref(&self, (row, col): (usize, u16)) -> GhosttyGridRef {
+        let point = GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_SCREEN,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate {
+                    x: col,
+                    y: row as u32,
+                },
+            },
+        };
+        let mut r = GhosttyGridRef {
+            size: size_of::<GhosttyGridRef>(),
+            node: ptr::null_mut(),
+            x: 0,
+            y: 0,
+        };
+        // SAFETY: 句柄有效，输出指针可写。
+        unsafe {
+            check(
+                ghostty_terminal_grid_ref(self.t, point, &mut r),
+                "ghostty_terminal_grid_ref",
+            )
+        };
+        r
+    }
+
+    /// grid ref 在整个屏幕里的 (行, 列)。`r` 必须是这个终端上次修改以后取的。
+    fn screen_point(&self, r: &GhosttyGridRef) -> (usize, u16) {
+        let mut c = GhosttyPointCoordinate { x: 0, y: 0 };
+        // SAFETY: 调用方保证 grid ref 有效；输出指针可写。
+        unsafe {
+            check(
+                ghostty_terminal_point_from_grid_ref(self.t, r, GHOSTTY_POINT_TAG_SCREEN, &mut c),
+                "ghostty_terminal_point_from_grid_ref",
+            )
+        };
+        (c.y as usize, c.x)
+    }
+
     /// 把活动屏的选区设成整个屏幕里 `a` 到 `b`（行, 列），`rectangle` 是矩形选区。
     pub fn select(&mut self, a: (usize, u16), b: (usize, u16), rectangle: bool) {
-        let gref = |(row, col): (usize, u16)| {
-            let point = GhosttyPoint {
-                tag: GHOSTTY_POINT_TAG_SCREEN,
-                value: GhosttyPointValue {
-                    coordinate: GhosttyPointCoordinate {
-                        x: col,
-                        y: row as u32,
-                    },
-                },
-            };
-            let mut r = GhosttyGridRef {
-                size: size_of::<GhosttyGridRef>(),
-                node: ptr::null_mut(),
-                x: 0,
-                y: 0,
-            };
-            // SAFETY: 句柄有效，输出指针可写。
-            unsafe {
-                check(
-                    ghostty_terminal_grid_ref(self.t, point, &mut r),
-                    "ghostty_terminal_grid_ref",
-                )
-            };
-            r
-        };
         let sel = GhosttySelection {
             size: size_of::<GhosttySelection>(),
-            start: gref(a),
-            end: gref(b),
+            start: self.grid_ref(a),
+            end: self.grid_ref(b),
             rectangle,
         };
         // SAFETY: SELECTION 的输入类型是 GhosttySelection*；grid ref 是刚取的，期间没有修改终端。
@@ -641,6 +656,47 @@ impl Ghostty {
                 "ghostty_terminal_set",
             )
         };
+    }
+
+    /// libghostty 在整个屏幕里 `at`（行, 列）上选词得到的两端 (start, end)，不设成当前选区；那一格没有
+    /// 可选的内容（没写过的空格子）时返回 None。`boundaries` 是分词的边界字符，None 用 libghostty 的
+    /// 缺省值。
+    pub fn select_word(
+        &self,
+        at: (usize, u16),
+        boundaries: Option<&[u32]>,
+    ) -> Option<((usize, u16), (usize, u16))> {
+        let b = boundaries.unwrap_or(&[]);
+        let opts = GhosttyTerminalSelectWordOptions {
+            size: size_of::<GhosttyTerminalSelectWordOptions>(),
+            ref_: self.grid_ref(at),
+            boundary_codepoints: if b.is_empty() {
+                ptr::null()
+            } else {
+                b.as_ptr()
+            },
+            boundary_codepoints_len: b.len(),
+        };
+        let empty = GhosttyGridRef {
+            size: size_of::<GhosttyGridRef>(),
+            node: ptr::null_mut(),
+            x: 0,
+            y: 0,
+        };
+        let mut sel = GhosttySelection {
+            size: size_of::<GhosttySelection>(),
+            start: empty,
+            end: empty,
+            rectangle: false,
+        };
+        // SAFETY: grid ref 是刚取的，期间没有修改终端；边界字符的指针和长度来自同一个切片，调用期间
+        // 有效；输出的 grid ref 立刻换算成坐标。
+        let rc = unsafe { ghostty_terminal_select_word(self.t, &opts, &mut sel) };
+        if rc == GHOSTTY_NO_VALUE {
+            return None;
+        }
+        check(rc, "ghostty_terminal_select_word");
+        Some((self.screen_point(&sel.start), self.screen_point(&sel.end)))
     }
 
     /// 活动区 (`x`, `y`) 那一格的超链接，没有时返回 None。
@@ -701,31 +757,18 @@ impl Ghostty {
         };
         // SAFETY: SELECTION 的输出类型是 GhosttySelection；拿到的 grid ref 在下一次修改终端之前有效，
         // 这里立刻换算成坐标。
-        unsafe {
-            let rc = ghostty_terminal_get(
+        let rc = unsafe {
+            ghostty_terminal_get(
                 self.t,
                 GHOSTTY_TERMINAL_DATA_SELECTION,
                 &mut sel as *mut GhosttySelection as *mut c_void,
-            );
-            if rc == GHOSTTY_NO_VALUE {
-                return None;
-            }
-            check(rc, "ghostty_terminal_get");
-            let point = |r: &GhosttyGridRef| {
-                let mut c = GhosttyPointCoordinate { x: 0, y: 0 };
-                check(
-                    ghostty_terminal_point_from_grid_ref(
-                        self.t,
-                        r,
-                        GHOSTTY_POINT_TAG_SCREEN,
-                        &mut c,
-                    ),
-                    "ghostty_terminal_point_from_grid_ref",
-                );
-                (c.y as usize, c.x)
-            };
-            Some((point(&sel.start), point(&sel.end)))
+            )
+        };
+        if rc == GHOSTTY_NO_VALUE {
+            return None;
         }
+        check(rc, "ghostty_terminal_get");
+        Some((self.screen_point(&sel.start), self.screen_point(&sel.end)))
     }
 
     fn cell(&self, x: u16, y: u16) -> (Cell, bool) {

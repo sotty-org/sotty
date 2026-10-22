@@ -196,7 +196,6 @@ fn shift(layout: &Layout, rects: &TabRects, by: f32) -> TabRects {
         tab: m(rects.tab),
         icon: m(rects.icon),
         title: m(rects.title),
-        badge: m(rects.badge),
         close: m(rects.close),
     }
 }
