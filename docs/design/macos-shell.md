@@ -831,16 +831,19 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - Native 时窗口的 `contentViewController` 是 `ChromeController`（`NSSplitViewController`），TerminalView 在终端那一栏里，顶边约束到 safe area（标题栏下面）。左侧栏是 `NSSplitViewItem(sidebarWithViewController:)`，插在终端前面；右侧栏是 `inspectorWithViewController:`（macOS 14 起有），铺满窗口高度，终端上面那条是终端背景色（right-sidebar-titlebar.md 的 A2）；顶部没有侧栏那一项。
   - `TAB_LAYOUT_CHANGED`：位置变了时重建侧栏那一项；min、max 设成 `minimumThickness`、`maximumThickness`；宽度先夹到范围里，再用 `setPosition` 定；折叠用 `isCollapsed`，窗口显示以后、并且位置没换时用 animator。`sidebar_glass` 为 false 时，侧栏的内容 view 用窗口背景色画满，盖住系统材质。按它设好以后不回报。
   - 回报（`kelp_window_sidebar_changed`）只有三种情况：
-    - 拖分隔条：`NSSplitView.mouseDown` 跟踪到松手才返回，返回后报一次，拖动途中不报；
+    - 拖分隔条：`NSSplitView.mouseDown` 跟踪到松手才返回，返回后和按下时比，侧栏的宽度或折叠变了才报一次，拖动途中不报。点在分隔条以外（侧栏里没人接的点击沿响应链也会交到 split view）、只点不拖都不报（ac9 复查发现原来一律报）；
     - `toggleSidebar:`（左）；
     - `toggleInspector:`（右）。
-    - 报的宽度是展开时的实际宽度（被 min、max 夹过的），折叠着时也一样。
+    - 报的宽度是展开时的实际宽度（被 min、max 夹过的），折叠着时也一样。这个宽度只在按布局设好、用户拖完分隔条时记；折叠动画途中、窗口变窄挤小侧栏、程序挪分隔条都不记（ac9 复查发现原来每次 resize 都记）。拖到折叠时报的是拖之前展开的宽度。
     - 【推断】toggle 的折叠有动画。动画还没结束时又收到要求展开的 `TAB_LAYOUT_CHANGED`，`setPosition` 不生效，宽度停在原来的值。只有回报的宽度被 Rust 夹过、Rust 回发布局时才会碰上，第一版不处理。
-  - `SET_MIN_SIZE` 变成终端 view 的最小宽高约束，窗口的 `contentMinSize` 不设。【实测】AppKit 按约束把窗口夹到侧栏的 `minimumThickness` 加终端的最小宽度，高度加上标题栏；thin 的分隔条不占宽度（`dividerThickness` 却报 1）。
+  - `SET_MIN_SIZE` 变成终端 view 的最小宽高约束，窗口的 `contentMinSize` 不设。约束的优先级是 999，不用 required：【推断】全屏时窗口尺寸固定，字号很大时满足不了，required 会报 unsatisfiable（ac9 提出）。999 仍高于拖窗口边缘的 510，照样挡住用户把窗口拖小。【实测】AppKit 按约束把窗口夹到侧栏的 `minimumThickness` 加终端的最小宽度，高度加上标题栏；thin 的分隔条不占宽度（`dividerThickness` 却报 1）。
+  - `kelp_window_new` 按 view 的尺寸定网格。ac9 提出布局之前 view 可能还包括标题栏的高度。【实测】`ChromeController` 建好、窗口 `setContentSize` 以后终端已经布局好、顶在标题栏下面，不用另调 `layoutIfNeeded`（加了这一调用的变异没有测试失败；去掉以后两条断言照样通过）。`testTheTerminalSitsBelowTheTitlebar` 守着这一点。
   - 标题栏：Native 时第一次 resize 之前推一次 `set_titlebar`（几何为 0，只填 fullscreen），之后只在显示后（`pushGeometry`）和进出全屏时推；Drawn 照旧每次 resize 之前推。
   - `TABS_CHANGED`、`BEGIN_TAB_RENAME` 先接住、不处理，等 4a-2 和 4a-4。
   - 【实测】macos-test 118 passed（基于 main 77998e26）。
-    - `NativeChromeTests` 7 个用例：终端顶到标题栏下面；三种位置；宽度夹到范围；折叠和玻璃；toggle 回报；拖分隔条松手时回报；最小尺寸；Drawn 不变。拖分隔条用进程内的事件：先把拖动和松开投递给 NSApp，再把按下交给 split view。
+    - `NativeChromeTests` 7 个用例：终端顶到标题栏下面；三种位置；宽度夹到范围；折叠和玻璃；toggle 回报；拖分隔条松手时回报；最小尺寸；Drawn 不变。拖分隔条用进程内的事件：先把拖动和松开投递给 NSApp，再把按下交给 split view。setUp 先清空 NSApp 的事件队列，免得别的测试漏下的事件混进来。
+    - ac9 复查后加了 2 个：侧栏没变的按下不报（侧栏中间、沿响应链、只点分隔条）；程序挪过分隔条以后 toggle 报的是按布局设的宽度。拖分隔条的用例加了拖到折叠。
+    - 【实测】ac9 复查后 120 个用例（116 passed，4 个 FrameLink 用例因为屏幕锁着跳过）。变异 bar64 共 5 处，各自都有测试失败：每次按下都报、按下时不记状态、拖完不记宽度、拖到折叠记成 0、每次 resize 都记宽度。
     - `RuntimeTests` 用真库建一个 Native 窗口：`kelp_window_new` 返回前已经收到布局。
     - 变异 bar62 共 14 处，各自都有测试失败：左侧栏加在最后、apply 也回报、拖动不报、两种 toggle 不报、报当前宽度（折叠后是 0）、报想设的宽度（没夹过的）、不折叠、不管玻璃、终端顶到窗口顶边、右侧栏多减分隔条、最小尺寸设在窗口上、不处理布局、不设宽度。
 
@@ -1408,6 +1411,9 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 在配置里把 tab 放到左边，或者用 Drawn 模式下 tab 栏的右键菜单 Move Tabs to Left：侧栏出现在左边，铺满窗口高度，红绿灯在侧栏上；宽度和 Drawn 模式下的一样。
   - 拖侧栏的分隔条，松手后退出再打开 Kelp：宽度保持。拖到最窄以下：侧栏折叠；退出再打开：还是折叠的。
   - 菜单的 Hide Sidebar 和 Show Sidebar：侧栏有动画地收起和展开。打开系统设置里的"减弱动态效果"再试一次：记下有没有动画。
+  - 把侧栏拖到某个宽度，Hide Sidebar 再 Show Sidebar，然后退出再打开 Kelp：宽度还是拖的那个。把窗口缩窄到侧栏被挤小，再放大、Hide 再 Show、退出再打开：宽度是挤小之前的。
+  - 全屏以后把字号放到最大（⌘+ 按到底）：Console 里 Kelp 没有 unsatisfiable constraints 的日志。
+  - 新开窗口后在第一个 tab 里跑 `stty size`，再把窗口拖大一点又拖回原样，再跑一次：两次的行数一样。
   - 放到右边：侧栏在右边、铺满窗口高度，终端上面那条是终端背景色。
   - 把窗口缩到最小：终端区不小于 Drawn 模式下的最小尺寸，侧栏不小于最窄的宽度。
   - 配置里 `window.sidebar_glass = false`：侧栏是主题背景色的纯色。默认（true）时，macOS 26 上是玻璃，14、15 上是系统侧栏的半透明材质。
