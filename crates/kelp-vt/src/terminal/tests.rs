@@ -60,6 +60,31 @@ fn cursor_position_report() {
     assert_eq!(replies(&mut t, "\x1b[5n"), "\x1b[0n");
 }
 
+/// DECOM 下 HPA、HPR、VPA、VPR 的行列号相对边距，移列不动行、移行不动列（xterm 的 CursorSet 加
+/// CursorRow、CursorCol；libghostty 不一样，差异清单 origin-relative-moves）。CPR 也相对边距。
+#[test]
+fn origin_relative_moves_follow_xterm() {
+    let mut t = term();
+    replies(&mut t, "\x1b[2;4r\x1b[?69h\x1b[5;15s\x1b[?6h");
+    for (input, cpr) in [
+        ("\x1b[4G", "\x1b[1;4R"),
+        ("\x1b[2a", "\x1b[1;6R"),
+        ("\x1b[2d", "\x1b[2;6R"),
+        ("\x1b[e", "\x1b[3;6R"),
+        ("\x1b[9e", "\x1b[3;6R"),
+        ("\x1b[30`", "\x1b[3;11R"),
+        ("\x1b[d", "\x1b[1;11R"),
+    ] {
+        assert_eq!(
+            replies(&mut t, &format!("{input}\x1b[6n")),
+            cpr,
+            "{input:?}"
+        );
+    }
+    let c = t.st.screen().cursor;
+    assert_eq!((c.x, c.y), (14, 1), "绝对位置");
+}
+
 #[test]
 fn decrqm() {
     let mut t = term();
@@ -1501,6 +1526,42 @@ fn word_selection_follows_scroll_region() {
     assert_eq!(span(&mut t), rows(3, 4));
     t.advance(b"\x1b[L", Instant::now());
     assert_eq!(span(&mut t), None, "最后一行挤出滚动区");
+}
+
+/// 有左右边距时滚动、IL、DL 只搬边距之间的格子：选区有格子在被搬的那块里就清掉，没有的留着
+/// （差异清单 decslrm-selection）。
+#[test]
+fn selection_is_dropped_when_margins_move_its_cells() {
+    use kelp_core::SelectionKind::{self, *};
+    // 选区的两端、选法、搬动的操作、搬完选区还在不在。
+    type Case = ((u16, u16), (u16, u16), SelectionKind, &'static str, bool);
+    let cases: [Case; 9] = [
+        ((1, 0), (3, 4), Block, "\x1b[L", true),
+        ((1, 15), (3, 19), Block, "\x1b[L", true),
+        ((0, 0), (0, 19), Block, "\x1b[L", true),
+        ((1, 4), (2, 5), Block, "\x1b[L", false),
+        ((1, 16), (2, 2), Char, "\x1b[L", true),
+        ((1, 16), (3, 2), Char, "\x1b[L", false),
+        ((4, 0), (4, 0), Line, "\x1b[M", false),
+        ((3, 14), (3, 14), Block, "\x1b[S", false),
+        ((0, 5), (0, 14), Block, "\x1b[S", true),
+    ];
+    for (a, b, kind, op, kept) in cases {
+        let mut t = term();
+        let text = ["ABCDEFGHIJKLMNOPQRST"; 5].join("\r\n");
+        t.advance(text.as_bytes(), Instant::now());
+        assert!(select(&mut t, a, b, kind).is_some());
+        // 边距是第 5–14 列，光标在第 1 行第 6 列；SU 搬第 1–4 行（滚动区从第 1 行开始）。
+        t.advance(
+            format!("\x1b[2;5r\x1b[?69h\x1b[6;15s\x1b[2;7H{op}").as_bytes(),
+            Instant::now(),
+        );
+        assert_eq!(
+            t.selection_text().is_some(),
+            kept,
+            "{a:?}-{b:?} {kind:?} {op:?}"
+        );
+    }
 }
 
 /// 选词、选行的两端选的时候就定下：之后旁边的格子被改写、行接上了软换行，选区不变大。resize 以后选词的

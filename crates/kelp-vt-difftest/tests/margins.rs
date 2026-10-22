@@ -1,0 +1,564 @@
+//! 左右边距（DECLRMM ?69、DECSLRM `CSI Pl;Pr s`）：kelp-vt 对照 libghostty。手写用例覆盖每个受边距
+//! 影响的操作，随机用例从一组片段里拼输入（设边距、打印、光标、滚动、插入删除、DECOM、DECSTR……），
+//! 每例结束时比屏幕、光标和 scrollback。种子固定，失败可以复现。
+//!
+//! alacritty 不支持左右边距，这里只比 libghostty。
+
+#![cfg(feature = "ghostty")]
+
+use kelp_core::TerminalCore;
+use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
+use kelp_vt_difftest::kelp::Kelp;
+use kelp_vt_difftest::{Compare, Reference, diff_with_history, feed_chunked};
+
+const COLS: u16 = 12;
+const ROWS: u16 = 6;
+
+/// 开着 ?69、边距设在第 3–8 列（从 1 开始）。
+const ON: &str = "\x1b[?69h\x1b[3;8s";
+
+/// 一屏带编号的内容，搬动以后看得出是哪一格。
+const FILL: &str = "\x1b[Habcdefghijkl\r\nmnopqrstuvwx\r\nABCDEFGHIJKL\r\nMNOPQRSTUVWX\r\n012345678901\r\n!@#$%^&*()-=";
+
+fn cases() -> Vec<(&'static str, String)> {
+    let c = |name, s: &str| (name, s.to_owned());
+    let f = |name, s: &str| (name, format!("{FILL}{ON}{s}"));
+    vec![
+        // 设置。
+        c("slrm_needs_69", "abc\x1b[3;8sX"),
+        c("slrm_sets_and_homes", "\x1b[3;4Habc\x1b[?69h\x1b[3;8sX"),
+        c("slrm_one_param", "\x1b[?69h\x1b[5sX\x1b[1;1H\x1b[20CY"),
+        c("slrm_zero_right", "\x1b[?69h\x1b[3;0s\x1b[20CX"),
+        c(
+            "slrm_invalid_ignored",
+            "\x1b[?69h\x1b[3;8s\x1b[5;5sX\x1b[8;3sY",
+        ),
+        c("slrm_right_past_cols", "\x1b[?69h\x1b[3;99s\x1b[20CX"),
+        c(
+            "csi_s_saves_without_69",
+            "\x1b[2;3Hab\x1b[s\x1b[5;6H\x1b[uX",
+        ),
+        c(
+            "csi_s_with_69_resets_margins",
+            "\x1b[?69h\x1b[3;8s\x1b[s\x1b[20CX",
+        ),
+        c(
+            "csi_s_params_without_69",
+            "\x1b[2;3H\x1b[3;8s\x1b[5;6H\x1b[uX",
+        ),
+        c(
+            "69_off_resets",
+            "\x1b[?69h\x1b[3;8s\x1b[?69l\x1b[1;1H\x1b[20CX",
+        ),
+        c(
+            "decstr_resets",
+            "\x1b[?69h\x1b[3;8s\x1b[!p\x1b[?69h\x1b[1;1H\x1b[20CX",
+        ),
+        c(
+            "ris_resets",
+            "\x1b[?69h\x1b[3;8s\x1bc\x1b[?69h\x1b[1;1H\x1b[20CX",
+        ),
+        c(
+            "decaln_resets",
+            "\x1b[?69h\x1b[3;8s\x1b#8\x1b[1;1H\x1b[20CX",
+        ),
+        // 打印和折行。
+        f("print_wraps_at_right", "\x1b[1;3H0123456789"),
+        f("print_from_left_of_margin", "\x1b[2;1H0123456789"),
+        f("print_from_right_of_margin", "\x1b[3;10Habcdef"),
+        f("print_nowrap_at_right", "\x1b[?7l\x1b[1;3H0123456789"),
+        f("print_wide_at_right", "\x1b[1;3H01234中文"),
+        f("print_wide_fits", "\x1b[1;3H0123中文"),
+        f("print_wide_nowrap", "\x1b[?7l\x1b[1;3H01234中"),
+        f("print_wide_right_of_margin", "\x1b[1;11H中文字"),
+        f("print_cjk_run", "\x1b[1;3H中文字符中文字符"),
+        f("print_scrolls_region", "\x1b[6;3Habcdefghijklmnop"),
+        f("print_insert_mode", "\x1b[4h\x1b[2;4Hxy\x1b[4l"),
+        f(
+            "print_emoji_vs16_at_right",
+            "\x1b[1;3H01234\u{2764}\u{fe0f}",
+        ),
+        f("print_emoji_vs16_mid", "\x1b[1;3H012\u{2764}\u{fe0f}x"),
+        f("print_rep", "\x1b[1;3Ha\x1b[10b"),
+        f(
+            "print_link",
+            "\x1b[1;3H\x1b]8;;http://a\x1b\\0123456789\x1b]8;;\x1b\\",
+        ),
+        f("print_bg", "\x1b[44m\x1b[1;3H0123456789"),
+        // 光标。
+        f("cr_inside", "\x1b[2;5H\rX"),
+        f("cr_left_of_margin", "\x1b[2;2H\rX"),
+        f("cr_right_of_margin", "\x1b[2;11H\rX"),
+        f("cr_origin", "\x1b[?6h\x1b[2;1H\rX"),
+        f("cuf_stops_at_right", "\x1b[2;4H\x1b[20CX"),
+        f("cuf_right_of_margin", "\x1b[2;10H\x1b[20CX"),
+        f("cub_ignores_left", "\x1b[2;6H\x1b[20DX"),
+        f("cup_origin", "\x1b[?6h\x1b[2;2HX\x1b[1;20HY\x1b[H"),
+        f("hpa_origin", "\x1b[?6h\x1b[3GX\x1b[20GY"),
+        f("hpr", "\x1b[2;4H\x1b[20aX"),
+        f("vpr", "\x1b[2;4H\x1b[20eX"),
+        f("cpr_origin", "\x1b[?6h\x1b[2;3H\x1b[6n"),
+        f("tab_stops_at_right", "\x1b[1;3H\t\t\tX"),
+        f("tab_right_of_margin", "\x1b[1;10H\tX"),
+        f("cbt_stops_at_zero", "\x1b[1;10H\x1b[3ZX"),
+        f("cbt_origin", "\x1b[?6h\x1b[1;5H\x1b[3ZX"),
+        // 滚动。
+        f("lf_at_bottom", "\x1b[6;4H\nX"),
+        f("lf_at_bottom_outside", "\x1b[6;10H\nX"),
+        f("ind_with_top_margin", "\x1b[2;5r\x1b[5;4H\x1bDX"),
+        f("ri_at_top", "\x1b[1;4H\x1bMX"),
+        f("ri_at_top_outside", "\x1b[1;1H\x1bMX"),
+        f("su", "\x1b[2S"),
+        f("sd", "\x1b[2T"),
+        f("su_whole_region", "\x1b[9S"),
+        f("su_with_bg", "\x1b[41m\x1b[S"),
+        f("nel_at_bottom", "\x1b[6;4H\x1bEX"),
+        // 插入删除行。
+        f("il", "\x1b[2;5H\x1b[LX"),
+        f("il_many", "\x1b[2;5H\x1b[9L"),
+        f("il_outside", "\x1b[2;10H\x1b[LX"),
+        f("dl", "\x1b[2;5H\x1b[2MX"),
+        f("dl_outside", "\x1b[2;1H\x1b[MX"),
+        f("il_in_region", "\x1b[2;4r\x1b[3;5H\x1b[L"),
+        // 插入删除字符。
+        f("ich", "\x1b[2;4H\x1b[2@"),
+        f("ich_many", "\x1b[2;4H\x1b[20@"),
+        f("ich_outside", "\x1b[2;10H\x1b[2@"),
+        f("dch", "\x1b[2;4H\x1b[2P"),
+        f("dch_many", "\x1b[2;4H\x1b[20P"),
+        f("dch_outside", "\x1b[2;1H\x1b[2P"),
+        f("ech_ignores_margins", "\x1b[2;4H\x1b[20X"),
+        f("el_ignores_margins", "\x1b[2;4H\x1b[K"),
+        // 宽字符压在边距上。
+        (
+            "wide_on_left_margin_scrolls",
+            format!("\x1b[H\x1b[2J\x1b[2;2H中文字符\x1b[3;2H中文字符{ON}\x1b[2S"),
+        ),
+        (
+            "wide_on_right_margin_scrolls",
+            format!("\x1b[H\x1b[2J\x1b[2;1H1中文字符\x1b[3;1H1中文字符{ON}\x1b[T"),
+        ),
+        (
+            "wide_on_right_margin_ich",
+            format!("\x1b[H\x1b[2J\x1b[2;1H1中文字符{ON}\x1b[2;4H\x1b[@"),
+        ),
+        (
+            "wide_on_right_margin_dch",
+            format!("\x1b[H\x1b[2J\x1b[2;1H1中文字符{ON}\x1b[2;4H\x1b[P"),
+        ),
+        (
+            "wide_on_left_margin_dch",
+            format!("\x1b[H\x1b[2J\x1b[2;1H1中文字符{ON}\x1b[2;3H\x1b[P"),
+        ),
+        (
+            "spacer_head_left_margin_low",
+            format!("\x1b[H\x1b[2J0123456789a中b{ON}\x1b[1;2s\x1b[S"),
+        ),
+        c(
+            "spacer_head_left_margin_high",
+            "\x1b[H\x1b[2J0123456789a中b\x1b[?69h\x1b[4;8s\x1b[S",
+        ),
+        (
+            "grapheme_moves",
+            format!("\x1b[H\x1b[2J\x1b[2;3He\u{301}x\u{1f468}\u{200d}\u{1f469}{ON}\x1b[2;3H\x1b[M"),
+        ),
+        (
+            "link_moves",
+            format!("\x1b[H\x1b[2J\x1b[2;3H\x1b]8;;http://a\x1b\\abc\x1b]8;;\x1b\\{ON}\x1b[S"),
+        ),
+        (
+            "wrapped_row_keeps_wrap",
+            format!("\x1b[H\x1b[2J0123456789abcdef{ON}\x1b[S"),
+        ),
+        // DECRQSS 报当前的边距。
+        f(
+            "decrqss_reports_margins",
+            "\x1bP$qs\x1b\\\x1b[2;11s\x1bP$qs\x1b\\",
+        ),
+        // 最后一行是提示符时 ED 2 先把屏幕推进 scrollback（差异清单 ed2-scrollback）：推的时候按整行
+        // 推，推完边距还在。
+        f(
+            "ed2_prompt_push_ignores_margins",
+            "\x1b[6;1H\x1b]133;A\x07$ \x1b[2J\x1b[4;4HXYZ\x1bP$qs\x1b\\",
+        ),
+        // 有 scrollback 的主屏：边距不是整行时不进 scrollback。
+        f("lf_no_scrollback_with_margins", "\x1b[6;4H\n\n\nX"),
+        // alt screen 上也一样。
+        (
+            "alt_screen",
+            format!("\x1b[?1049h{FILL}{ON}\x1b[6;4H\n\nX\x1b[2;4H\x1b[L"),
+        ),
+    ]
+}
+
+fn pair(scrollback: bool) -> (Kelp, Ghostty) {
+    (
+        Kelp::new(COLS, ROWS, if scrollback { 1 << 20 } else { 0 }),
+        Ghostty::new(
+            COLS,
+            ROWS,
+            if scrollback {
+                Scrollback::Lines(1000)
+            } else {
+                Scrollback::Bytes(0)
+            },
+        ),
+    )
+}
+
+/// 屏幕、光标、scrollback 之外，每一格的超链接（搬动时跟着格子走）和应答（CPR、DECRQSS）也要一样。
+fn compare(k: &mut Kelp, g: &mut Ghostty) -> Vec<String> {
+    let mut d: Vec<String> = diff_with_history(k, g, Compare::default())
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+    let dump = g.dump();
+    for y in 0..dump.rows {
+        for x in 0..dump.cols {
+            let (a, b) = (k.hyperlink(x, y), g.hyperlink(x, y));
+            if a != b {
+                d.push(format!("({x}, {y}) 的超链接：kelp {a:?}，libghostty {b:?}"));
+            }
+        }
+    }
+    let mut a = Vec::new();
+    k.terminal().take_replies(&mut a);
+    let b = g.take_replies();
+    if a != b {
+        d.push(format!(
+            "应答：kelp {:?}，libghostty {:?}",
+            String::from_utf8_lossy(&a),
+            String::from_utf8_lossy(&b)
+        ));
+    }
+    d
+}
+
+/// 每个用例在 DEC 2027 开、关下各跑一遍，kelp 整块喂一遍、按 3 字节切块再喂一遍。
+#[test]
+fn margin_cases_match_ghostty() {
+    let mut failures = String::new();
+    for (mode, prefix) in [("2027 开", ""), ("2027 关", "\x1b[?2027l")] {
+        for (name, bytes) in cases() {
+            let bytes = [prefix.as_bytes(), bytes.as_bytes()].concat();
+            for (feed, chunk) in [("整块", bytes.len().max(1)), ("3 字节", 3)] {
+                let (mut k, mut g) = pair(true);
+                feed_chunked(&mut k, &bytes, chunk);
+                g.feed(&bytes);
+                let d = compare(&mut k, &mut g);
+                if d.is_empty() {
+                    continue;
+                }
+                failures.push_str(&format!("== {name}（{mode}，{feed}）\n"));
+                for x in d.iter().take(6) {
+                    failures.push_str(&format!("  {x}\n"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "kelp ≠ ghostty：\n{failures}");
+}
+
+/// 随机片段。`MARGIN` 换成一组随机的 DECSLRM 参数（见 `margin`）。
+const PIECES: &[&str] = &[
+    // 边距。
+    "\x1b[?69h",
+    "\x1b[?69h",
+    "\x1b[?69l",
+    "MARGIN",
+    "MARGIN",
+    "MARGIN",
+    "\x1b[s",
+    "\x1b[u",
+    "\x1b[2;4r",
+    "\x1b[r",
+    "\x1b[!p",
+    // 文字。
+    "a",
+    "hello",
+    "0123456789",
+    "abcdefghijklmnopqrstuvwxyz",
+    " ",
+    "中",
+    "中文字符",
+    "\x1b[31m",
+    "\x1b[44m",
+    "\x1b[m",
+    "\x1b]8;;http://a\x1b\\link\x1b]8;;\x1b\\",
+    "\x1b[3b",
+    // 光标。CBT 之前先用 CUF 清掉 pending wrap（差异清单 cbt-pending-wrap）。
+    "\r\n",
+    "\r",
+    "\n",
+    "\x1bD",
+    "\x1bM",
+    "\x1bE",
+    "\t",
+    "\x1b[C\x1b[Z",
+    "\x1b[2I",
+    "\x1b[3;5H",
+    "\x1b[H",
+    "\x1b[6;10H",
+    "\x1b[2C",
+    "\x1b[9C",
+    "\x1b[3D",
+    "\x1b[A",
+    "\x1b[B",
+    "\x1b[E",
+    "\x1b[F",
+    "\x1b7",
+    "\x1b8",
+    "\x08",
+    // 编辑。
+    "\x1b[L",
+    "\x1b[2L",
+    "\x1b[M",
+    "\x1b[3M",
+    "\x1b[@",
+    "\x1b[3@",
+    "\x1b[P",
+    "\x1b[2P",
+    "\x1b[X",
+    "\x1b[S",
+    "\x1b[2S",
+    "\x1b[T",
+    "\x1b[2T",
+    "\x1b[K",
+    "\x1b[1K",
+    "\x1b[J",
+    "\x1b[2J",
+    // 模式。
+    "\x1b[?7h",
+    "\x1b[4h",
+    "\x1b[4l",
+    "\x1b[?1049h",
+    "\x1b[?1049l",
+];
+
+/// 带零宽码点的片段，DECAWM 关的例子里不用：写满最后一列以后零宽码点挂在哪一格，kelp 和 libghostty
+/// 本来就不一样（差异清单 zero-width-at-edge-nowrap）。
+const ZERO_WIDTH: &[&str] = &["e\u{301}", "\u{2764}\u{fe0f}", "\u{1f468}\u{200d}\u{1f469}"];
+
+/// HPA、HPR、VPR，DECOM 开过的例子里不用：libghostty 把行列号加到绝对位置上（差异清单
+/// origin-relative-moves）。
+const COLUMN_MOVES: &[&str] = &["\x1b[4G", "\x1b[11G", "\x1b[2d", "\x1b[3a", "\x1b[2e"];
+
+/// 一组 DECSLRM 参数：有一个、两个、缺省的，也有无效的。不生成宽 2 列的边距：从右边距右边折行的宽字符
+/// 在 libghostty 里光标停在哪要看走的是哪条打印路径（差异清单 wide-wrap-past-right-margin）。
+fn margin(rng: &mut Rng, cols: u16) -> String {
+    loop {
+        let (mut l, mut r) = (rng.below(cols as usize + 2), rng.below(cols as usize + 2));
+        let s = match rng.below(4) {
+            // `CSI 0 s` 在 ?69 关着时 kelp 当成保存光标（差异清单 csi-0-s），只有一个参数时不生成 0。
+            0 => {
+                (l, r) = (l.max(1), 0);
+                format!("\x1b[{l}s")
+            }
+            1 => {
+                l = 0;
+                format!("\x1b[;{r}s")
+            }
+            _ => format!("\x1b[{l};{r}s"),
+        };
+        let left = l.max(1);
+        let right = if r == 0 {
+            cols as usize
+        } else {
+            r.min(cols as usize)
+        };
+        if right != left + 1 {
+            return s;
+        }
+    }
+}
+
+/// xorshift64*：不需要外部依赖，种子固定。
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// 随机用例的个数，默认 3000。`KELP_MARGINS_N` 可以改（跑长一点的时候用）。
+fn count() -> usize {
+    std::env::var("KELP_MARGINS_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000)
+}
+
+/// 随机的一例：尺寸、切块大小和输入（一段段的，方便缩小）。每例先开 ?69、设一组随机边距，再拼 1–60
+/// 段。一半的例子主屏没有 scrollback。
+struct Case {
+    cols: u16,
+    rows: u16,
+    scrollback: bool,
+    chunk: usize,
+    pieces: Vec<String>,
+}
+
+fn cases_random(n: usize) -> impl Iterator<Item = Case> {
+    let mut rng = Rng(0x51_7e);
+    (0..n).map(move |i| {
+        // 至少 3 列：2×1 的屏幕上 REP 会碰到上限（差异清单 rep-cap）。
+        let (cols, rows) = (3 + rng.below(15) as u16, 1 + rng.below(8) as u16);
+        // 每例要么 DECAWM 关、不写零宽码点，要么相反；要么开 DECOM、不用 HPA 这一组，要么相反。
+        let (nowrap, origin) = (rng.below(3) == 0, rng.below(2) == 0);
+        let mut pool: Vec<&str> = PIECES.to_vec();
+        pool.extend(if nowrap {
+            &["\x1b[?7l"][..]
+        } else {
+            ZERO_WIDTH
+        });
+        pool.extend(if origin {
+            &["\x1b[?6h", "\x1b[?6l"][..]
+        } else {
+            COLUMN_MOVES
+        });
+        let mut pieces = vec!["\x1b[?69h".to_owned(), margin(&mut rng, cols)];
+        if rng.below(4) == 0 {
+            pieces.insert(0, "\x1b[?2027l".into());
+        }
+        for _ in 0..1 + rng.below(60) {
+            let p = pool[rng.below(pool.len())];
+            pieces.push(if p == "MARGIN" {
+                margin(&mut rng, cols)
+            } else {
+                p.to_owned()
+            });
+        }
+        let len: usize = pieces.iter().map(String::len).sum();
+        let chunk = if rng.below(2) == 0 {
+            len
+        } else {
+            1 + rng.below(7)
+        };
+        Case {
+            cols,
+            rows,
+            scrollback: i % 2 == 0,
+            chunk,
+            pieces,
+        }
+    })
+}
+
+/// 跑一例，返回差异。
+fn run(c: &Case, pieces: &[String]) -> Vec<String> {
+    let input = pieces.concat();
+    let mut k = Kelp::new(c.cols, c.rows, if c.scrollback { 1 << 20 } else { 0 });
+    let mut g = Ghostty::new(
+        c.cols,
+        c.rows,
+        if c.scrollback {
+            Scrollback::Lines(1000)
+        } else {
+            Scrollback::Bytes(0)
+        },
+    );
+    feed_chunked(&mut k, input.as_bytes(), c.chunk.min(input.len().max(1)));
+    g.feed(input.as_bytes());
+    compare(&mut k, &mut g)
+}
+
+#[test]
+fn random_margins_match_ghostty() {
+    let mut failures = Vec::new();
+    let n = count();
+    for (i, c) in cases_random(n).enumerate() {
+        if let Some(first) = run(&c, &c.pieces).first() {
+            failures.push(format!(
+                "#{i} {}x{} 切块 {} {:?}\n  {first}",
+                c.cols,
+                c.rows,
+                c.chunk,
+                c.pieces.concat()
+            ));
+            if failures.len() >= 10 {
+                break;
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{n} 例里 kelp ≠ ghostty：\n{}",
+        failures.join("\n")
+    );
+}
+
+/// 排查用：`KELP_MARGINS_CASE=<编号>` 指定的随机例子，一段段删到不能再删、两边仍然不一样为止，打印
+/// 最后的输入和差异。
+#[test]
+#[ignore]
+fn shrink_random_margin_case() {
+    let Some(i) = std::env::var("KELP_MARGINS_CASE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        return;
+    };
+    let c = cases_random(i + 1).last().unwrap();
+    let mut pieces = c.pieces.clone();
+    assert!(!run(&c, &pieces).is_empty(), "#{i} 两边一样");
+    loop {
+        let before = pieces.len();
+        let mut j = 0;
+        while j < pieces.len() {
+            let mut fewer = pieces.clone();
+            fewer.remove(j);
+            if run(&c, &fewer).is_empty() {
+                j += 1;
+            } else {
+                pieces = fewer;
+            }
+        }
+        if pieces.len() == before {
+            break;
+        }
+    }
+    let d = run(&c, &pieces);
+    panic!(
+        "#{i} {}x{} 切块 {} scrollback {} {:?}\n{}",
+        c.cols,
+        c.rows,
+        c.chunk,
+        c.scrollback,
+        pieces.concat(),
+        d.join("\n")
+    );
+}
+
+/// 排查用：`KELP_MARGINS_PROBE=列x行:输入`（输入里的 `\e` 换成 ESC），打印两边的屏幕和光标。
+#[test]
+#[ignore]
+fn probe_margin_input() {
+    let Ok(v) = std::env::var("KELP_MARGINS_PROBE") else {
+        return;
+    };
+    let (size, input) = v.split_once(':').unwrap();
+    let (c, r) = size.split_once('x').unwrap();
+    let (cols, rows) = (c.parse().unwrap(), r.parse().unwrap());
+    let input = input.replace("\\e", "\x1b");
+    let mut k = Kelp::new(cols, rows, 1 << 20);
+    let mut g = Ghostty::new(cols, rows, Scrollback::Lines(1000));
+    k.feed(input.as_bytes());
+    g.feed(input.as_bytes());
+    let (a, b) = (k.dump(), g.dump());
+    panic!(
+        "kelp {:?}\n{}\nlibghostty {:?}\n{}\n{}",
+        a.cursor,
+        a.text(),
+        b.cursor,
+        b.text(),
+        compare(&mut k, &mut g).join("\n")
+    );
+}

@@ -33,6 +33,41 @@ impl State {
         Cell::bg(self.screen().cursor.pen.bg)
     }
 
+    /// 左右边距是整行（没有用 DECSLRM 设过，或者已经重置）。
+    #[inline]
+    pub(crate) fn full_width(&self) -> bool {
+        debug_assert_eq!(
+            self.lr_margins,
+            self.left > 0 || self.right < self.cols - 1,
+            "lr_margins 没跟着边距改"
+        );
+        !self.lr_margins
+    }
+
+    /// 设左右边距（两端都包含），`lr_margins` 跟着改。
+    pub(crate) fn set_lr(&mut self, left: u16, right: u16) {
+        self.left = left;
+        self.right = right;
+        self.lr_margins = left > 0 || right < self.cols - 1;
+    }
+
+    /// 打印时这一行写到哪一列为止（不含）：光标在右边距或它左边时是右边距，在右边距右边时是屏幕
+    /// 右边（libghostty print 的 `right_limit`）。没有左右边距时就是列数。
+    #[inline]
+    fn right_limit(&self) -> usize {
+        self.limit_at(self.screen().cursor.x as usize)
+    }
+
+    /// 光标在第 `x` 列时的 `right_limit`（已经取了光标位置的地方用它，不再取一次屏幕）。
+    #[inline]
+    fn limit_at(&self, x: usize) -> usize {
+        if x > self.right as usize {
+            self.cols_usize()
+        } else {
+            self.right as usize + 1
+        }
+    }
+
     // ---------------------------------------------------------------- 打印
 
     /// 一段不含控制字符的文本。纯 ASCII 走快路径：整段写进当前行。
@@ -77,12 +112,14 @@ impl State {
                     self.screen_mut().cursor.pending_wrap = false;
                 }
             }
-            let blank = self.blank();
+            let (blank, right) = (self.blank(), self.right as usize);
+            let full = self.full_width();
             let screen = self.screen_mut();
             let tmpl = screen.template();
             let link = screen.cursor.link;
             let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
-            let n = bytes.len().min(cols - x);
+            let limit = if full || x > right { cols } else { right + 1 };
+            let n = bytes.len().min(limit - x);
             let mut r = screen.row_mut(y);
             // 第 0、1 列要写的格子里，只要有一格拆掉了从上一行折下来的宽字符就算（写窄字不会改动
             // 另一格的宽窄，所以都按写入前的格子判断）。
@@ -113,8 +150,8 @@ impl State {
             }
             self.preceding = Some(bytes[n - 1] as char);
             let screen = self.screen_mut();
-            if x + n >= cols {
-                screen.cursor.x = (cols - 1) as u16;
+            if x + n >= limit {
+                screen.cursor.x = (limit - 1) as u16;
                 screen.cursor.pending_wrap = true;
             } else {
                 screen.cursor.x = (x + n) as u16;
@@ -141,8 +178,9 @@ impl State {
         let mut tail = None;
         // 前一格是可打印 ASCII 时，多数字符不用找格子就知道接不上（见 `single_breaks_ascii`）。
         // 只对这一段的第一个字符成立。2027 关时用不到，先看 `clusters`，不去读光标。
-        let mut after_ascii =
-            clusters && after_ascii && (autowrap || (self.screen().cursor.x as usize) < cols - 1);
+        let mut after_ascii = clusters
+            && after_ascii
+            && (autowrap || (self.screen().cursor.x as usize) < self.right_limit() - 1);
         while let Some(first) = next {
             let pf = unicode::props(first);
             let ascii_before = std::mem::take(&mut after_ascii);
@@ -164,7 +202,8 @@ impl State {
             } else {
                 pf.width() as usize
             };
-            if w == 0 || (w == 2 && self.screen().cursor.x as usize == cols - 1) {
+            let cx = self.screen().cursor.x as usize;
+            if w == 0 || (w == 2 && cx == self.limit_at(cx) - 1) {
                 self.put_char(first);
                 next = chars.next();
                 continue;
@@ -181,12 +220,13 @@ impl State {
                     self.screen_mut().cursor.pending_wrap = false;
                 }
             }
-            let blank = self.blank();
+            let (blank, right) = (self.blank(), self.right as usize);
             let screen = self.screen_mut();
             let tmpl = screen.template();
             let link = screen.cursor.link;
             let y = screen.cursor.y;
             let mut x = screen.cursor.x as usize;
+            let limit = if x > right { cols } else { right + 1 };
             let mut pending = false;
             let (mut c, mut w, mut pc) = (first, w, pf);
             let mut r = screen.row_mut(y);
@@ -197,8 +237,8 @@ impl State {
                 }
                 write_char(&mut r, x, c, w, tmpl, blank, link);
                 x += w;
-                if x >= cols {
-                    x = cols - 1;
+                if x >= limit {
+                    x = limit - 1;
                     pending = true;
                     break chars.next();
                 }
@@ -212,11 +252,11 @@ impl State {
                         };
                         // DECAWM 关、停在最后一列而那一格有字时，下一个码点的前一格是那一格，不是刚写的
                         // 字（见 `extend_cluster`），交给它判断。
-                        let edge = x == cols - 1
+                        let edge = x == limit - 1
                             && clusters
                             && !autowrap
                             && r.cells[x].codepoint().is_some();
-                        if nw == 0 || joins || (nw == 2 && x == cols - 1) || edge {
+                        if nw == 0 || joins || (nw == 2 && x == limit - 1) || edge {
                             break Some(n);
                         }
                         (c, w, pc) = (n, nw, pn);
@@ -274,17 +314,18 @@ impl State {
                 self.insert_chars(width as u16);
             }
         }
-        if width == 2 && self.screen().cursor.x as usize == cols - 1 {
-            // 最后一列放不下宽字符。
+        let limit = self.right_limit();
+        if width == 2 && self.screen().cursor.x as usize == limit - 1 {
+            // 最后一列（或右边距）放不下宽字符。
             if !autowrap || cols < 2 {
                 return;
             }
             let (y, blank) = (self.screen().cursor.y, self.blank());
             let mut r = self.screen_mut().row_mut(y);
-            // 2 列时最后一列就是第 1 列，盖掉的可能是从上一行折下来的宽字符。
-            let unwrapped = y > 0 && cols <= 2 && breaks_wrapped_wide(&r, cols - 1, 1);
-            clear_wide_at(&mut r, cols - 1, blank);
-            self.put_spacer_head(y, cols - 1);
+            // 边界在第 1 列时（2 列的屏幕），盖掉的可能是从上一行折下来的宽字符。
+            let unwrapped = y > 0 && limit <= 2 && breaks_wrapped_wide(&r, limit - 1, 1);
+            clear_wide_at(&mut r, limit - 1, blank);
+            self.put_spacer_head(y, limit - 1);
             if unwrapped {
                 self.clear_spacer_head_above(y);
             }
@@ -301,9 +342,11 @@ impl State {
         if unwrapped {
             self.clear_spacer_head_above(y);
         }
+        // 折了行的话光标到了左边距，边界要重新算。
+        let limit = self.right_limit();
         let screen = self.screen_mut();
-        if x + width >= cols {
-            screen.cursor.x = (cols - 1) as u16;
+        if x + width >= limit {
+            screen.cursor.x = (limit - 1) as u16;
             screen.cursor.pending_wrap = true;
         } else {
             screen.cursor.x = (x + width) as u16;
@@ -328,6 +371,8 @@ impl State {
         tail: &mut Option<ClusterTail>,
     ) -> bool {
         let cols = self.cols_usize();
+        // libghostty 在这里按光标算一次，cluster 折到下一行以后也用它。
+        let limit = self.right_limit();
         let autowrap = self.modes.get(Mode::Autowrap);
         let screen = self.screen_mut();
         let (x, y, pending) = (
@@ -339,7 +384,7 @@ impl State {
         // 前一格：折行待定时就是光标所在的格子。DECAWM 关闭时没有待定折行，最后一列有字就算前一格。
         let mut left = if autowrap {
             usize::from(!pending)
-        } else if x != cols - 1 {
+        } else if x != limit - 1 {
             1
         } else {
             usize::from(r.cells[x].codepoint().is_none())
@@ -398,8 +443,9 @@ impl State {
         // 多数情况（接 ZWJ、肤色修饰符、宽字符后面的 VS16）在开头取的这一行上改完。cluster 由窄变宽时
         // 右半格要用当前样式的模板，`template` 可能往页里登记样式，只能放开这一行、取完模板再取一次。
         let (row, col, stored) = match wide {
-            Some(true) if !is_wide && px == cols - 1 => {
-                // 最后一列放不下：本格换成 spacer head，cluster 搬到下一行行首。
+            Some(true) if !is_wide && px == limit - 1 => {
+                // 最后一列（或右边距）放不下：本格换成 spacer head（右边距上是空格），cluster 搬到
+                // 下一行行首（左边距）。
                 if !autowrap {
                     *tail = Some(before);
                     return true;
@@ -410,19 +456,19 @@ impl State {
                 let blank = self.blank();
                 let screen = self.screen_mut();
                 let (tmpl, link) = (screen.template(), screen.cursor.link);
-                let row = screen.cursor.y;
+                let (row, col) = (screen.cursor.y, screen.cursor.x as usize);
                 let mut r = screen.row_mut(row);
-                let unwrapped = row > 0 && breaks_wrapped_wide(&r, 0, 2);
-                write_char(&mut r, 0, base, 2, tmpl, blank, link);
+                let unwrapped = row > 0 && col <= 1 && breaks_wrapped_wide(&r, col, 2);
+                write_char(&mut r, col, base, 2, tmpl, blank, link);
                 for cp in extra.chars() {
-                    r.append_grapheme(0, cp);
+                    r.append_grapheme(col, cp);
                 }
-                let stored = r.append_grapheme(0, c);
+                let stored = r.append_grapheme(col, c);
                 if unwrapped {
                     self.clear_spacer_head_above(row);
                 }
-                self.after_widened(0);
-                (row, 0, stored)
+                self.after_widened(col, limit);
+                (row, col, stored)
             }
             Some(true) if !is_wide => {
                 let blank = Cell::bg(screen.cursor.pen.bg);
@@ -441,7 +487,7 @@ impl State {
                 if unwrapped {
                     self.clear_spacer_head_above(y);
                 }
-                self.after_widened(px);
+                self.after_widened(px, limit);
                 (y, px, stored)
             }
             Some(false) if is_wide => {
@@ -451,7 +497,7 @@ impl State {
                 }
                 let stored = r.append_grapheme(px, c);
                 screen.cursor.pending_wrap = false;
-                screen.cursor.x = (px + 1).min(cols - 1) as u16;
+                screen.cursor.x = (px + 1).min(limit - 1) as u16;
                 (y, px, stored)
             }
             _ => (y, px, r.append_grapheme(px, c)),
@@ -469,12 +515,12 @@ impl State {
         true
     }
 
-    /// 第 `x` 格的 cluster 刚变成 2 格：光标移到它的右半格之后，右半格在最后一列时折行待定。
-    fn after_widened(&mut self, x: usize) {
-        let cols = self.cols_usize();
+    /// 第 `x` 格的 cluster 刚变成 2 格：光标移到它的右半格之后，右半格在这一行的边界（`limit` 之前
+    /// 那一列，见 `right_limit`）上时折行待定。
+    fn after_widened(&mut self, x: usize, limit: usize) {
         let cursor = &mut self.screen_mut().cursor;
-        if x + 1 >= cols - 1 {
-            cursor.x = (cols - 1) as u16;
+        if x + 1 >= limit - 1 {
+            cursor.x = (limit - 1) as u16;
             cursor.pending_wrap = true;
         } else {
             cursor.x = (x + 2) as u16;
@@ -527,34 +573,46 @@ impl State {
         r.append_grapheme(col, c);
     }
 
-    /// 自动折行：本行标成软换行，光标到下一行行首。
+    /// 自动折行：光标到下一行的左边距。写到屏幕最右一列才把本行标成软换行；在右边距上折行的不算，
+    /// 那一行后面还有边距外的内容（libghostty 的 printWrap）。
     fn wrap(&mut self) {
-        let y = self.screen().cursor.y;
-        self.screen_mut()
-            .row_mut(y)
-            .row
-            .flags
-            .insert(RowFlags::WRAPPED);
+        let cursor = self.screen().cursor;
+        let mark = cursor.x == self.cols - 1;
+        if mark {
+            self.screen_mut()
+                .row_mut(cursor.y)
+                .row
+                .flags
+                .insert(RowFlags::WRAPPED);
+        }
         // 软折行不是行尾：133;I 的输入区折到下一行还是输入（libghostty 的 printWrap 同样在 index
         // 前后保存、恢复语义区）。
-        let cursor = self.screen().cursor;
         self.index();
+        let left = self.left;
         let screen = self.screen_mut();
-        screen.cursor.x = 0;
+        screen.cursor.x = left;
         screen.cursor.pending_wrap = false;
         screen.cursor.semantic = cursor.semantic;
         screen.cursor.input_ends_at_eol = cursor.input_ends_at_eol;
-        let y = screen.cursor.y;
-        screen.row_mut(y).row.flags.insert(RowFlags::WRAP_CONT);
+        if mark {
+            let y = screen.cursor.y;
+            screen.row_mut(y).row.flags.insert(RowFlags::WRAP_CONT);
+        }
     }
 
     /// 宽字符在最后一列放不下、要折到下一行时，这一格写成 spacer head。和普通格子一样带当前样式、
     /// 语义区和超链接（libghostty 用 `writeCell(0, .spacer_head)` 写），所以背景色延续到行尾。
+    /// 在右边距上放不下时写成同样的空格，不是 spacer head：那一行没有软换行。
     fn put_spacer_head(&mut self, y: u16, x: usize) {
+        let wide = if x == self.cols_usize() - 1 {
+            Wide::SpacerHead
+        } else {
+            Wide::Narrow
+        };
         let screen = self.screen_mut();
         let (tmpl, link) = (screen.template(), screen.cursor.link);
         let mut r = screen.row_mut(y);
-        r.set(x, tmpl.with_char('\0', Wide::SpacerHead));
+        r.set(x, tmpl.with_char('\0', wide));
         if let Some(id) = link {
             r.set_link(x, id);
         }
@@ -604,37 +662,61 @@ impl State {
         c.pending_wrap = false;
     }
 
+    /// CUF：右移，光标在右边距或它左边时停在右边距，否则停在屏幕右边。
     pub(crate) fn cursor_right(&mut self, n: u16) {
-        let cols = self.cols;
+        let (cols, right) = (self.cols, self.right);
         let c = &mut self.screen_mut().cursor;
-        c.x = c.x.saturating_add(n.max(1)).min(cols - 1);
+        let limit = if c.x <= right { right } else { cols - 1 };
+        c.x = c.x.saturating_add(n.max(1)).min(limit);
         c.pending_wrap = false;
     }
 
-    /// 绝对定位（从 0 开始）。DECOM 打开时行号相对滚动区。
+    /// 绝对定位（从 0 开始）。DECOM 打开时行号相对滚动区、列号相对左右边距。
     pub(crate) fn goto(&mut self, x: u16, y: u16) {
-        let (cols, rows) = (self.cols, self.rows);
+        let rows = self.rows;
         let (y, max_y) = if self.modes.get(Mode::Origin) {
             (y.saturating_add(self.top), self.bottom)
         } else {
             (y, rows - 1)
         };
+        let x = self.origin_col(x);
         let c = &mut self.screen_mut().cursor;
-        c.x = x.min(cols - 1);
+        c.x = x;
         c.y = y.min(max_y);
         c.pending_wrap = false;
     }
 
     pub(crate) fn goto_col(&mut self, x: u16) {
-        let cols = self.cols;
+        let x = self.origin_col(x);
         let c = &mut self.screen_mut().cursor;
-        c.x = x.min(cols - 1);
+        c.x = x;
         c.pending_wrap = false;
     }
 
+    /// 定位到的列：DECOM 打开时相对左边距、不超过右边距，否则不超过屏幕右边（libghostty 的
+    /// setCursorPos）。
+    fn origin_col(&self, x: u16) -> u16 {
+        if self.modes.get(Mode::Origin) {
+            x.saturating_add(self.left).min(self.right)
+        } else {
+            x.min(self.cols - 1)
+        }
+    }
+
+    /// VPA、VPR：列不动。DECOM 打开时传给 `goto` 的是相对左边距的列号（xterm 的 CursorSet 加
+    /// CursorCol）；libghostty 传的是绝对列号，有左边距时光标会右移（差异清单 origin-relative-moves）。
     pub(crate) fn goto_row(&mut self, y: u16) {
+        self.goto(self.col_for_report(), y);
+    }
+
+    /// 当前列号，DECOM 打开时相对左边距（给 HPR、DSR 用）。
+    pub(crate) fn col_for_report(&self) -> u16 {
         let x = self.screen().cursor.x;
-        self.goto(x, y);
+        if self.modes.get(Mode::Origin) {
+            x.saturating_sub(self.left)
+        } else {
+            x
+        }
     }
 
     /// 当前行号，DECOM 打开时相对滚动区（给 VPR、DSR 用）。
@@ -647,9 +729,17 @@ impl State {
         }
     }
 
+    /// CR：回到左边距。光标在左边距左边、又没开 DECOM 时回到第 0 列（libghostty 的 carriageReturn）。
     pub(crate) fn carriage_return(&mut self) {
+        let left = self.left;
+        // 没有左边距时（常见情况）不用看光标和 DECOM。
+        let x = if left > 0 && self.screen().cursor.x < left && !self.modes.get(Mode::Origin) {
+            0
+        } else {
+            left
+        };
         let c = &mut self.screen_mut().cursor;
-        c.x = 0;
+        c.x = x;
         c.pending_wrap = false;
     }
 
@@ -668,12 +758,15 @@ impl State {
         }
     }
 
-    /// IND：下移一行，到滚动区底部时滚动。
+    /// IND：下移一行，到滚动区底部时滚动。光标在左右边距外面时在底部停住，不滚动。
     pub(crate) fn index(&mut self) {
-        let (y, bottom, rows) = (self.screen().cursor.y, self.bottom, self.rows);
+        let (x, y) = (self.screen().cursor.x, self.screen().cursor.y);
+        let (bottom, rows) = (self.bottom, self.rows);
         self.screen_mut().cursor.pending_wrap = false;
         if y == bottom {
-            self.scroll_up(1, true);
+            if self.full_width() || (self.left..=self.right).contains(&x) {
+                self.scroll_up(1, true);
+            }
         } else if y < rows - 1 {
             self.screen_mut().cursor.y += 1;
         }
@@ -694,30 +787,50 @@ impl State {
         }
     }
 
-    /// RI：上移一行，到滚动区顶部时往下滚。
+    /// RI：上移一行，到滚动区顶部时往下滚。光标在左右边距外面时在顶部停住，不滚动。往下滚的时候光标
+    /// 没动，pending wrap 留着（libghostty 的 scrollDown 保存、恢复它），否则清掉。
     pub(crate) fn reverse_index(&mut self) {
-        let (y, top) = (self.screen().cursor.y, self.top);
-        self.screen_mut().cursor.pending_wrap = false;
-        if y == top {
+        let (x, y) = (self.screen().cursor.x, self.screen().cursor.y);
+        let top = self.top;
+        if y == top && (self.left..=self.right).contains(&x) {
             self.scroll_down(1);
-        } else if y > 0 {
+            return;
+        }
+        self.screen_mut().cursor.pending_wrap = false;
+        if y != top && y > 0 {
             self.screen_mut().cursor.y -= 1;
         }
     }
 
+    /// HT：到下一个 tab stop，最远到右边距；已经在右边距或它右边时不动（libghostty 的
+    /// horizontalTab）。
     pub(crate) fn tab(&mut self, n: u16) {
-        let cols = self.cols_usize();
+        let right = self.right as usize;
         for _ in 0..n.max(1) {
             let x = self.screen().cursor.x as usize;
-            let next = (x + 1..cols).find(|&i| self.tabs[i]).unwrap_or(cols - 1);
+            if x >= right {
+                break;
+            }
+            let next = (x + 1..right).find(|&i| self.tabs[i]).unwrap_or(right);
             self.screen_mut().cursor.x = next as u16;
         }
     }
 
+    /// CBT：到上一个 tab stop，最远到第 0 列，DECOM 打开时到左边距（libghostty 的
+    /// horizontalTabBack）。
     pub(crate) fn back_tab(&mut self, n: u16) {
+        let lim = if self.modes.get(Mode::Origin) {
+            self.left as usize
+        } else {
+            0
+        };
         for _ in 0..n.max(1) {
             let x = self.screen().cursor.x as usize;
-            let prev = (0..x).rev().find(|&i| self.tabs[i]).unwrap_or(0);
+            let prev = if x > lim {
+                (lim..x).rev().find(|&i| self.tabs[i]).unwrap_or(lim)
+            } else {
+                x
+            };
             let c = &mut self.screen_mut().cursor;
             c.x = prev as u16;
             c.pending_wrap = false;
@@ -732,6 +845,8 @@ impl State {
     /// （底部有固定状态栏的程序），滚动区下面的行原地不动，空行补在滚动区底部。没有 scrollback 时
     /// （alt screen，或上限是 0）只有整屏走这条路，其他情况原地转动滚动区。这些都跟 libghostty 的
     /// index / scrollUp（cursorScrollAbove）。
+    ///
+    /// 有左右边距时只搬边距之间的格子，不进 scrollback（见 `shift_cols`）。
     pub(crate) fn scroll_up(&mut self, n: u16, keep_wrap: bool) {
         let (top, bottom, rows) = (self.top, self.bottom, self.rows);
         let n = n.min(bottom - top + 1);
@@ -739,6 +854,10 @@ impl State {
             return;
         }
         let blank = self.blank();
+        if !self.full_width() {
+            self.shift_cols(top, bottom, n as i32, blank);
+            return;
+        }
         let full = bottom == rows - 1;
         if top == 0 && (full || self.screen().pages.keeps_history()) {
             for _ in 0..n {
@@ -769,7 +888,65 @@ impl State {
             return;
         }
         let blank = self.blank();
-        self.rotate_rows(top, bottom, -(n as i32), blank, false);
+        self.shift_rows(top, bottom, -(n as i32), blank);
+    }
+
+    /// 滚动区里 `[top, bottom]` 的内容上移 `n` 行（n < 0 为下移），空出来的用 `blank` 补。没有左右
+    /// 边距时整行搬（`rotate_rows`），有的话只搬边距之间的格子（`shift_cols`）。
+    fn shift_rows(&mut self, top: u16, bottom: u16, n: i32, blank: Cell) {
+        if self.full_width() {
+            self.rotate_rows(top, bottom, n, blank, false);
+        } else {
+            self.shift_cols(top, bottom, n, blank);
+        }
+    }
+
+    /// 有左右边距时的 `rotate_rows`：`[top, bottom]` 这几行只有 `[left, right]` 这几列的格子上移 `n`
+    /// 行（n < 0 为下移），空出来的格子用 `blank` 补。行本身不动，软换行、提示符这些行的标记都留着
+    /// （libghostty insertLines / deleteLines 的 left_right 分支）。
+    ///
+    /// 搬之前每一行先照 libghostty 的 rowWillBeShifted 处理边界：被左边距或右边距切成两半的宽字符，
+    /// 两半都改成空的窄格（样式留着）；右边距在最后一列、或者左边距在第 0、1 列时，行尾的 spacer head
+    /// 改成窄格（它对应的宽字符会被搬走或者清掉）。
+    ///
+    /// 选区碰到被搬的格子就清掉（差异清单 decslrm-selection）。kitty 图片不跟着动：摆放按行记，
+    /// 行没有动（kelp-vt.md §9 第 10 项，局部滚动区里本来就不调整）。
+    fn shift_cols(&mut self, top: u16, bottom: u16, n: i32, blank: Cell) {
+        let (cols, left, right) = (self.cols_usize(), self.left as usize, self.right as usize);
+        let (stable_top, stable_bottom) = (self.active_stable(top), self.active_stable(bottom));
+        self.clip_selection(stable_top, stable_bottom, self.left, self.right);
+        let screen = self.screen_mut();
+        let (a, b) = (screen.row_index(top), screen.row_index(bottom) + 1);
+        let tail = screen.pages.tail_mut();
+        for i in a..b {
+            let mut r = tail.row_mut(i);
+            if (right == cols - 1 || left < 2) && r.cells[cols - 1].wide() == Wide::SpacerHead {
+                r.cells[cols - 1].set_wide(Wide::Narrow);
+            }
+            if r.cells[left].wide() == Wide::SpacerTail {
+                empty_half(&mut r, left - 1);
+                empty_half(&mut r, left);
+            }
+            if r.cells[right].wide() == Wide::Wide {
+                empty_half(&mut r, right);
+                empty_half(&mut r, right + 1);
+            }
+            r.row.flags.insert(RowFlags::DIRTY);
+        }
+        let k = (n.unsigned_abs() as usize).min(b - a);
+        if n > 0 {
+            for i in a..b - k {
+                tail.move_cells(i + k, i, left, right + 1);
+            }
+        } else {
+            for i in (a + k..b).rev() {
+                tail.move_cells(i - k, i, left, right + 1);
+            }
+        }
+        let cleared = if n > 0 { b - k..b } else { a..a + k };
+        for i in cleared {
+            tail.row_mut(i).fill(left, right + 1, blank);
+        }
     }
 
     /// `[top, bottom]` 里的行上移 `n` 行（n < 0 为下移），空出来的行清空。只换行元数据。
@@ -838,28 +1015,39 @@ impl State {
         self.scroll_down(n.max(1));
     }
 
-    /// IL：在光标行插入 `n` 个空行（只在滚动区内），光标回到行首。
+    /// IL：在光标行插入 `n` 个空行（只在滚动区和左右边距内），光标回到左边距。
     pub(crate) fn insert_lines(&mut self, n: u16) {
-        let (y, top, bottom) = (self.screen().cursor.y, self.top, self.bottom);
-        if y < top || y > bottom {
-            return;
+        if let Some((y, n)) = self.lines_at_cursor(n) {
+            let blank = self.blank();
+            self.shift_rows(y, self.bottom, -n, blank);
+            self.cursor_to_left_margin();
         }
-        let n = n.max(1).min(bottom - y + 1);
-        let blank = self.blank();
-        self.rotate_rows(y, bottom, -(n as i32), blank, false);
-        self.carriage_return();
     }
 
-    /// DL：删除光标行起的 `n` 行，下面的行上移。
+    /// DL：删除光标行起的 `n` 行，下面的行上移（只在滚动区和左右边距内），光标回到左边距。
     pub(crate) fn delete_lines(&mut self, n: u16) {
-        let (y, top, bottom) = (self.screen().cursor.y, self.top, self.bottom);
-        if y < top || y > bottom {
-            return;
+        if let Some((y, n)) = self.lines_at_cursor(n) {
+            let blank = self.blank();
+            self.shift_rows(y, self.bottom, n, blank);
+            self.cursor_to_left_margin();
         }
-        let n = n.max(1).min(bottom - y + 1);
-        let blank = self.blank();
-        self.rotate_rows(y, bottom, n as i32, blank, false);
-        self.carriage_return();
+    }
+
+    /// IL、DL 动哪几行：光标行和要动的行数（不超过光标到滚动区底部）。光标在滚动区或左右边距外面时
+    /// 什么都不做，返回 None。
+    fn lines_at_cursor(&self, n: u16) -> Option<(u16, i32)> {
+        let c = self.screen().cursor;
+        if c.y < self.top || c.y > self.bottom || c.x < self.left || c.x > self.right {
+            return None;
+        }
+        Some((c.y, n.max(1).min(self.bottom - c.y + 1) as i32))
+    }
+
+    fn cursor_to_left_margin(&mut self) {
+        let left = self.left;
+        let c = &mut self.screen_mut().cursor;
+        c.x = left;
+        c.pending_wrap = false;
     }
 
     // ---------------------------------------------------------------- 擦除和插入
@@ -930,13 +1118,13 @@ impl State {
                 if let Some(last) = push
                     && (!self.scrollback_erased || self.ed2_after_ed3_pushes)
                 {
-                    let (top, bottom) = (self.top, self.bottom);
+                    let (top, bottom, left, right) = (self.top, self.bottom, self.left, self.right);
                     let c = self.screen().cursor;
-                    self.top = 0;
-                    self.bottom = rows - 1;
+                    (self.top, self.bottom) = (0, rows - 1);
+                    self.set_lr(0, self.cols - 1);
                     self.scroll_up(last + 1, true);
-                    self.top = top;
-                    self.bottom = bottom;
+                    (self.top, self.bottom) = (top, bottom);
+                    self.set_lr(left, right);
                     // 光标跟着内容一起上移；移出屏幕顶部的话停在左上角。
                     let cursor = &mut self.screen_mut().cursor;
                     match c.y.checked_sub(last + 1) {
@@ -1108,40 +1296,60 @@ impl State {
         }
     }
 
-    /// ICH：在光标处插入 `n` 个空格，右边的内容右移（移出行尾的丢掉）。
+    /// ICH：在光标处插入 `n` 个空格，右边到右边距的内容右移（移出右边距的丢掉）。光标在左右边距外面
+    /// 时不动（libghostty 的 insertBlanks）。
     pub(crate) fn insert_chars(&mut self, n: u16) {
-        let cols = self.cols_usize();
+        let (cols, left, right) = (self.cols_usize(), self.left, self.right);
+        let end = right as usize + 1;
         let blank = self.blank();
         let screen = self.screen_mut();
-        let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
+        let (x, y) = (screen.cursor.x, screen.cursor.y);
         screen.cursor.pending_wrap = false;
+        if x < left || x > right {
+            return;
+        }
+        let x = x as usize;
         let mut r = screen.row_mut(y);
         // 光标在宽字符的右半格上才拆开它；在首格上时整个字符往右挪（libghostty 的 insertBlanks）。
         split_wide_at(&mut r, x, blank);
-        r.shift_right(x, cols, n.max(1) as usize, blank);
-        repair_wide(&mut r, cols - 1, cols, blank);
+        // 右边距上的宽字符，右半格在边距外面，挪动或者清掉都会落单，先整个清掉。
+        if end < cols && r.cells[end - 1].wide() == Wide::Wide {
+            r.set(end - 1, blank);
+            r.set(end, blank);
+        }
+        r.shift_right(x, end, n.max(1) as usize, blank);
+        repair_wide(&mut r, end - 1, end, blank);
     }
 
     /// DCH。删除区间的两条边界和行尾照 libghostty 的 `splitCellBoundary` 处理：只拆开会被切成
     /// 两半的宽字符（边界落在它的后半格上）。原先边界上的宽字符首格也会被清掉，`a中\r\e[P` 删掉
     /// `a` 之后 `中` 跟着没了（复查发现，readline、zsh 在中文前面删字符都会碰到）。
+    ///
+    /// 有左右边距时只动光标到右边距这一段。光标在边距外面时什么都不做，pending wrap 也留着
+    /// （libghostty 的 deleteChars 在清它之前就返回了；ICH 不一样，先清）。
     pub(crate) fn delete_chars(&mut self, n: u16) {
-        let cols = self.cols_usize();
+        let (cols, left, right) = (self.cols_usize(), self.left, self.right);
+        let end = right as usize + 1;
         let blank = self.blank();
         let screen = self.screen_mut();
-        let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
+        let (x, y) = (screen.cursor.x, screen.cursor.y);
+        if x < left || x > right {
+            return;
+        }
         screen.cursor.pending_wrap = false;
-        let n = (n.max(1) as usize).min(cols - x);
+        let x = x as usize;
+        let n = (n.max(1) as usize).min(end - x);
         self.split_wrapped_wide(x, y, blank);
         let screen = self.screen_mut();
         let mut r = screen.row_mut(y);
         split_wide_at(&mut r, x, blank);
         split_wide_at(&mut r, x + n, blank);
+        split_wide_at(&mut r, end, blank);
         // 软换行的行尾留着 spacer head 时也清掉，不然它会被挪到行中间。
         if r.row.flags.contains(RowFlags::WRAPPED) && r.cells[cols - 1].wide() == Wide::SpacerHead {
             r.set(cols - 1, blank);
         }
-        r.shift_left(x, cols, n, blank);
+        r.shift_left(x, end, n, blank);
         // 这一行不再接到下一行（libghostty 的 deleteChars 也总是去掉软换行）。
         self.reset_wrap(y);
     }
@@ -1166,11 +1374,12 @@ impl State {
         self.put_str(&buf);
     }
 
-    /// DECALN：整屏填 E，光标回原点，滚动区复位。
+    /// DECALN：整屏填 E，光标回原点，滚动区和左右边距复位。
     pub(crate) fn screen_alignment(&mut self) {
         let (cols, rows) = (self.cols_usize(), self.rows);
         self.top = 0;
         self.bottom = rows - 1;
+        self.set_lr(0, self.cols - 1);
         let screen = self.screen_mut();
         for y in 0..rows {
             let mut r = screen.row_mut(y);
@@ -1237,6 +1446,14 @@ fn write_char(
             r.set_link(x, id);
         }
     }
+}
+
+/// 左右边距把宽字符切成两半时，第 `x` 格（其中一半）改成空的窄格，样式留着（libghostty
+/// rowWillBeShifted 只清码点和宽窄标记）。超链接也去掉：空格子上的链接点不到。
+fn empty_half(r: &mut RowMut<'_>, x: usize) {
+    let mut cell = r.cells[x].with_char('\0', Wide::Narrow);
+    cell.set_link_bit(false);
+    r.set(x, cell);
 }
 
 /// 第 `x` 格是宽字符的后半格时，`x` 左边的边界会把它切成两半：整个清掉（带当前背景色）。

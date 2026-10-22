@@ -3,7 +3,7 @@
 //! 和 libghostty 一样。
 //!
 //! 故意不答的：`Ss`/`Se`（xterm-256color 的 `Se` 是 `CSI 2 SP q`，kelp-vt 的 `CSI 0 SP q` 是回到默认
-//! 形状）；`kbs`（xterm-256color 写 `^H`，kelp-vt 实际发 0x7f）；`Enmg` 一组（DECSLRM 没实现）。
+//! 形状）；`kbs`（xterm-256color 写 `^H`，kelp-vt 实际发 0x7f）；`Enmg` 一组（左右边距先不宣告，差异清单 decslrm）。
 
 use std::fmt::Write;
 

@@ -37,7 +37,7 @@ fn cases() -> Vec<(&'static str, String)> {
         c("decstbm-default", "\x1bP$qr\x1b\\"),
         c("decstbm-set", "\x1b[3;7r\x1bP$qr\x1b\\"),
         c("decstbm-reset", "\x1b[3;7r\x1b[r\x1bP$qr\x1b\\"),
-        // 左右边距：DECLRMM 关着时不认，开着时报整行（kelp 没有实现 DECSLRM）。
+        // 左右边距：DECLRMM 关着时不认，开着时报当前的边距（设过边距的在 tests/margins.rs）。
         c("decslrm-off", "\x1bP$qs\x1b\\"),
         c(
             "decslrm-on",

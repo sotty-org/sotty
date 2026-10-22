@@ -539,3 +539,63 @@ kelp = "own"
 reason = "照 xterm 实现标题栈：Neovim 设标题前入栈、退出时出栈，不实现的话 tab 标题会一直停在 Neovim 设的值上。最多 10 层，满了丢最老的；第二个参数支持 0 和 2：入栈存哪些看入栈的参数，出栈恢复哪些看出栈自己的参数（23;2 只恢复窗口标题），没存的不动；1 和第三个参数忽略，所以 Vim（用 22;1、23;1 存取 icon 标题）退出时 icon 标题不恢复，kelp-appcore 不显示 icon 标题，用户看不出来。xterm 出栈时这一层缺的标题会往下一层找（misc.c xtermPopTitle 的 TryHigher），Kelp 没做，缺的就不动；栈里存设没设过，出栈回到没设过时标题清空，app 退回后备的名字；恢复的和当前一样时不推事件；栈空时出栈什么都不做；RIS 清空栈。WezTerm 也没实现。libghostty 不实现，所以没有差分测试，单元测试见 terminal/tests.rs 的 title_*"
 status = "decided"
 found_by = "orchestrator 定的下一项（2026-10-22）"
+
+[[divergence]]
+id = "decslrm"
+sequence = '\e[?69$p（DECRQM ?69）'
+ghostty = "左右边距实现了，DECRQM ?69 照开关报 1 或 2"
+alacritty = "不支持左右边距，DECRQM ?69 报 0"
+kelp = "own"
+reason = "kelp-vt 照 libghostty 实现了 DECLRMM 和 DECSLRM（tests/margins.rs：约 80 个手写用例，加上随机用例，种子固定，默认 3000 例，KELP_MARGINS_N 可调），但暂时不对外宣告：DECRQM ?69 仍报 0，DA1 不带 21，XTGETTCAP 不答 Enmg、Dsmg、Clmg、Cmg。等差分跑稳以后，在一个单独的提交里一起打开（orchestrator 2026-10-22 定）。程序发 ?69h 照样生效"
+status = "open"
+found_by = "DECSLRM 实现（tests/margins.rs）"
+
+[[divergence]]
+id = "csi-0-s"
+sequence = '\e[0s（?69 关着）'
+ghostty = "stream.zig 按参数个数分：没有参数的 CSI s 是 ambiguous，?69 关着时保存光标；有一个参数的走 setLeftAndRightMargin，?69 关着时什么都不做。xterm 也一样（charproc.c CASE_ANSI_SC 的 only_default：参数缺省才保存光标）"
+alacritty = "CSI s 不看参数，都是保存光标"
+kelp = "own"
+reason = "kelp-vt 的解析器把缺省的参数记成 0，分不出 CSI s 和 CSI 0 s，两个都当成保存光标。程序保存光标时不写参数，DECSLRM 的左边距写 0 也没有意义，正常使用碰不到。?69 开着时两边一样（都当成整行的边距）。随机差分只有一个参数时不生成 0"
+status = "decided"
+found_by = "tests/margins.rs 随机用例"
+
+[[divergence]]
+id = "origin-relative-moves"
+sequence = '\e[2;4r\e[?69h\e[5;15s\e[?6h\e[4G（DECOM 下的 HPA；HPR、VPA、VPR 同理）'
+ghostty = "termio/stream_handler.zig 把 HPA、HPR 的行、VPA、VPR 的列用绝对位置（cursor.y + 1、cursor.x + 1）传给 setCursorPos，setCursorPos 在 DECOM 下再加上滚动区的上边、左边距：HPA 让光标往下移 top 行，VPA 让光标往右移 left 列"
+alacritty = "不支持左右边距；HPA、VPA 在 DECOM 下只改要改的那一维"
+kelp = "own"
+reason = "照 xterm：CursorSet 在 DECOM 下加边距，传进去的另一维是 CursorRow、CursorCol（相对边距的行列号），所以移列不动行、移行不动列（xterm cursor.c CursorSet、CursorCol、CursorRow，charproc.c CASE_HPA、CASE_HPR、CASE_VPA、CASE_VPR，xterm-snapshots 的 cursor.c 1.101）。libghostty 的做法会让 DECOM 下的单维移动同时动另一维，看不出是有意的。随机差分在 DECOM 开过的例子里不生成 HPA、HPR、VPA、VPR；单元测试 terminal/tests.rs origin_relative_moves_follow_xterm"
+status = "decided"
+found_by = "tests/margins.rs 随机用例"
+
+[[divergence]]
+id = "wide-wrap-past-right-margin"
+sequence = '\e[?69h\e[3;4s\e[1;10H 宽字符（光标在右边距右边、写到最后一列，折行到 2 列宽的边距里）'
+ghostty = "两条打印路径不一样：print()（Terminal.zig:1279）在折行之前算 right_limit，光标在右边距右边时是屏幕宽度，折行到左边距以后仍用这个值，宽字符写满 2 列宽的边距后光标越过右边距；printSliceFast（Terminal.zig:967）折行以后重新算，光标停在右边距上、等着折行。走哪条看输入是怎么分块的"
+alacritty = "不支持左右边距"
+kelp = "own"
+reason = "kelp-vt 只有一种做法：折行以后重新算边界（同 printSliceFast），结果不随分块变化。随机差分不生成 2 列宽的边距"
+status = "decided"
+found_by = "tests/margins.rs 随机用例"
+
+[[divergence]]
+id = "cbt-pending-wrap"
+sequence = '写满一行（pending wrap）以后 \e[Z'
+ghostty = "horizontalTabBack 只往左移光标，不清 pending wrap（Terminal.zig:2310）；光标在左边界上时什么都不做"
+alacritty = "CBT 清掉 pending wrap"
+kelp = "own"
+reason = "kelp-vt 的 CBT 和其他光标移动一样清掉 pending wrap，之后的字符写在移到的位置，不先折行。这和有没有左右边距无关，DECSLRM 的随机差分碰到了；随机差分在 CBT 前先发 CUF 清掉 pending wrap"
+status = "decided"
+found_by = "tests/margins.rs 随机用例"
+
+[[divergence]]
+id = "decslrm-selection"
+sequence = '选中边距里的文字以后，有左右边距时滚动、IL、DL'
+ghostty = "insertLines、deleteLines 的 left_right 分支只搬格子，不碰选区，选区留在原来的坐标上，选中的变成搬过来的内容"
+alacritty = "不支持左右边距"
+kelp = "own"
+reason = "选区和被搬的格子有交集时清掉（ops.rs shift_cols 调 clip_selection），免得选中的已经不是用户选的那些字。整行宽的滚动区仍然让选区跟着行走。差分测试不比选区"
+status = "decided"
+found_by = "DECSLRM 实现"

@@ -308,6 +308,43 @@ impl State {
         }
     }
 
+    /// 活动区里稳定编号 `[top, bottom]` 这几行的 `[left, right]` 列被上下搬动了（左右边距之间的滚动、
+    /// IL、DL）：选区里有这一块里的格子就作废。行没有动，内容只在这几列里挪，选区跟不过去。
+    pub(crate) fn clip_selection(&mut self, top: u64, bottom: u64, left: u16, right: u16) {
+        let Some(sel) = self.selection else {
+            return;
+        };
+        if sel.alt != self.alt_active {
+            return;
+        }
+        let cols = self.cols;
+        let hit = match self.selection_bounds() {
+            Some((start, end, block)) => {
+                if end.0 < top || start.0 > bottom {
+                    false
+                } else if block {
+                    start.1 <= right && end.1 >= left
+                } else {
+                    // 按字选：首行从起点到行尾，末行从行首到终点，中间的行是整行。
+                    (start.0.max(top)..=end.0.min(bottom)).any(|row| {
+                        let lo = if row == start.0 { start.1 } else { 0 };
+                        let hi = if row == end.0 { end.1 } else { cols - 1 };
+                        lo <= right && hi >= left
+                    })
+                }
+            }
+            // 还没生效的起点（`Arm`）只有一格。
+            None => {
+                sel.armed
+                    && (top..=bottom).contains(&sel.anchor.0)
+                    && (left..=right).contains(&sel.anchor.1)
+            }
+        };
+        if hit {
+            self.selection = None;
+        }
+    }
+
     /// 选词、选行时 `a`、`b` 两点扩展好的两端，按字、按块选时返回 None。
     fn ends(&self, kind: SelectionKind, a: Point, b: Point) -> Option<(Point, Point)> {
         match kind {

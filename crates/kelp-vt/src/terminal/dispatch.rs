@@ -55,9 +55,11 @@ impl Perform for State {
             ([], b'7') => self.save_cursor(),
             ([], b'8') => self.restore_cursor(),
             ([], b'D') => self.index(),
+            // 先 index 再回车（libghostty 的 next_line）：光标在左右边距外面时 index 不滚动，回车以后就在
+            // 边距里了。
             ([], b'E') => {
-                self.carriage_return();
                 self.index();
+                self.carriage_return();
             }
             ([], b'H') => self.set_tab_stop(),
             ([], b'M') => self.reverse_index(),
@@ -83,8 +85,12 @@ impl Perform for State {
         match (intermediates, action) {
             ([], '@') => self.insert_chars(p1()),
             ([], 'A') => self.cursor_up(p1()),
-            ([], 'B') | ([], 'e') => self.cursor_down(p1()),
-            ([], 'C') | ([], 'a') => self.cursor_right(p1()),
+            ([], 'B') => self.cursor_down(p1()),
+            ([], 'C') => self.cursor_right(p1()),
+            // HPR、VPR 是相对的 HPA、VPA，不受滚动区和左右边距限制（xterm 的 CursorSet，libghostty 的
+            // setCursorPos）；CUF、CUD 受限制。
+            ([], 'a') => self.goto_col(self.col_for_report().saturating_add(p1())),
+            ([], 'e') => self.goto_row(self.row_for_report().saturating_add(p1())),
             ([], 'D') => self.cursor_left(p1()),
             ([], 'E') => {
                 self.cursor_down(p1());
@@ -162,7 +168,14 @@ impl Perform for State {
                 }
             }
             ([b'>'], 'n') if param0(params, 0) == 4 => self.modify_other_keys = 0,
-            ([], 's') => self.save_cursor(),
+            // 开着 DECLRMM 时是 DECSLRM，关着时没有参数的是保存光标、有参数的忽略（libghostty 的
+            // stream.zig 按参数个数分）。解析器分不出 `CSI s` 和 `CSI 0 s`，两个都算没有参数（差异清单
+            // csi-0-s）。
+            ([], 's') => match (params.len(), param0(params, 0)) {
+                (0 | 1, 0) if !self.modes.get(Mode::LeftRightMargins) => self.save_cursor(),
+                (0..=2, _) => self.set_lr_margins(param0(params, 0), param0(params, 1)),
+                _ => {}
+            },
             ([], 't') => match param0(params, 0) {
                 op @ (22 | 23) => self.title_stack_op(op == 22, params),
                 op => self.window_op(op),
@@ -342,6 +355,25 @@ impl State {
         self.goto(0, 0);
     }
 
+    /// DECSLRM，参数从 1 开始，0 表示缺省（libghostty 的 setLeftAndRightMargin）。DECLRMM 关着时
+    /// 忽略。
+    fn set_lr_margins(&mut self, left: u16, right: u16) {
+        if !self.modes.get(Mode::LeftRightMargins) {
+            return;
+        }
+        let left = left.max(1);
+        let right = if right == 0 {
+            self.cols
+        } else {
+            right.min(self.cols)
+        };
+        if left >= right {
+            return;
+        }
+        self.set_lr(left - 1, right - 1);
+        self.goto(0, 0);
+    }
+
     pub(crate) fn save_cursor(&mut self) {
         let origin = self.modes.get(Mode::Origin);
         let screen = self.screen_mut();
@@ -456,7 +488,7 @@ impl State {
         match (n, dec) {
             (5, false) => self.reply(b"\x1b[0n"),
             (6, _) => {
-                let (x, y) = (self.screen().cursor.x + 1, self.row_for_report() + 1);
+                let (x, y) = (self.col_for_report() + 1, self.row_for_report() + 1);
                 let reply = if dec {
                     format!("\x1b[?{y};{x}R")
                 } else {
@@ -472,7 +504,8 @@ impl State {
     fn report_mode(&mut self, n: u16, dec: bool) {
         let mode = if dec { Mode::dec(n) } else { Mode::ansi(n) };
         let state = match mode {
-            // 只记录、行为还没实现的模式报"不认识"，免得程序以为功能可用（M1 审查 11）。
+            // 只记录、行为还没实现的模式报"不认识"，免得程序以为功能可用（M1 审查 11）。左右边距实现了，
+            // 但差分跑稳之前先不宣告（差异清单 decslrm）。
             None | Some(Mode::Columns132 | Mode::LeftRightMargins | Mode::InBandResize) => 0,
             Some(Mode::AltScreen | Mode::AltScreenSave | Mode::AltScreenLegacy) => {
                 if self.alt_active { 1 } else { 2 }
@@ -528,6 +561,7 @@ impl State {
                 self.goto(0, 0);
                 return;
             }
+            Mode::LeftRightMargins if !on => self.set_lr(0, self.cols - 1),
             Mode::ReverseVideo => self.full_damage = true,
             Mode::SyncOutput => self.sync_since = on.then_some(self.now),
             Mode::MouseUtf8 | Mode::MouseSgr | Mode::MouseUrxvt | Mode::MouseSgrPixels => {
@@ -623,6 +657,7 @@ impl State {
         }
         self.top = 0;
         self.bottom = self.rows - 1;
+        self.set_lr(0, self.cols - 1);
         let screen = self.screen_mut();
         screen.cursor.pen = Default::default();
         screen.pen_changed();
@@ -646,6 +681,7 @@ impl State {
         self.modes = ModeSet::default();
         self.top = 0;
         self.bottom = rows - 1;
+        self.set_lr(0, cols - 1);
         self.tabs = super::default_tabs(cols);
         self.palette = self.default_palette.clone();
         self.title.clear();
