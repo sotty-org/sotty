@@ -986,6 +986,8 @@ impl Session {
         if outcome != kelp_core::ClearOutcome::Ignored {
             // 清屏发生在主线程，PTY 线程不会因此唤醒，自己请求重画。
             self.redraw();
+            // 视口变了也有意不调 `follow_scroll`：内核清到开头时连选区一起清掉，拖选途中再发
+            // Update 也不起作用。
         }
         Some(outcome)
     }
@@ -3688,8 +3690,9 @@ impl Session {
 
     /// 活动 pane 的视口滚了（滚轮、翻页，打字、输入法提交、粘贴滚回底部）：正在拖的选区端点
     /// 跟到指针现在所在的格子（见 `Pointer::scrolled`），指针在网格外时贴到边上，和
-    /// `grid_move` 一样。只按下还没拖时不动。视口其实没动（已经在底部）时也照发：端点本来就在
-    /// 这个格子上，内核里什么也没变。
+    /// `grid_move` 一样。只按下还没拖时不动。视口其实没动（已经在底部）时也照发，等于指针在
+    /// 原地又动了一下：一般端点本来就在这个格子上，选区不变；PTY 输出把内容往上推过时，端点
+    /// 跳到指针底下现在的内容上，和再移动一次指针一样。
     fn follow_scroll(&mut self) {
         if !self.mouse.selecting() {
             return;
@@ -9979,6 +9982,80 @@ mod tests {
         let left = open_fake_tab(&mut h.app, "exec sleep 30", None);
         let right = split_fake(&mut h.app, left.tab, "exec sleep 30");
         (h, left, right)
+    }
+
+    /// 拖选途中滚轮滚在别的 pane 上：滚那个 pane，选区所在的焦点 pane 没动，选区也不跟。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_wheel_over_another_pane_mid_drag_leaves_the_selection() {
+        use crate::fake_core::Call;
+        let (mut h, left, right) = split_window();
+        *left.viewport.lock().unwrap() = kelp_core::Viewport {
+            display_offset: 50,
+            history: 100,
+        };
+        h.app.render();
+        let layout = h.app.active_layout();
+        let (l, r) = (
+            layout.rect_of(left.pane).unwrap(),
+            layout.rect_of(right.pane).unwrap(),
+        );
+        let to = |app: &mut Session, (x, y): (f32, f32)| {
+            app.pointer_moved(WIN, (f64::from(x), f64::from(y)));
+        };
+        to(&mut h.app, center(r));
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+        to(&mut h.app, (r.x + r.w / 2.0 + 40.0, r.y + r.h / 2.0));
+        to(&mut h.app, center(l));
+        for fake in [&left, &right] {
+            fake.calls.lock().unwrap().clear();
+        }
+        h.app
+            .scroll_wheel(WIN, crate::mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 });
+        let calls = left.calls.lock().unwrap().clone();
+        assert!(
+            matches!(
+                calls[..],
+                [Call::Scroll(kelp_core::ViewportScroll::Lines(_))]
+            ),
+            "{calls:?}"
+        );
+        assert_eq!(pointer_calls(&right), []);
+    }
+
+    /// 拖选途中粘贴进别的 pane（确认过的粘贴回到发起的 pane、后台读完的图片）：滚回底部的是
+    /// 那个 pane，焦点 pane 的选区不跟。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_paste_into_another_pane_mid_drag_leaves_the_selection() {
+        use crate::fake_core::Call;
+        let (mut h, left, right) = split_window();
+        let r = h.app.active_layout().rect_of(right.pane).unwrap();
+        h.app.pointer_moved(
+            WIN,
+            (f64::from(r.x + r.w / 2.0), f64::from(r.y + r.h / 2.0)),
+        );
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+        h.app.pointer_moved(
+            WIN,
+            (
+                f64::from(r.x + r.w / 2.0 + 40.0),
+                f64::from(r.y + r.h / 2.0),
+            ),
+        );
+        assert!(h.app.mouse.selecting());
+        right.calls.lock().unwrap().clear();
+        h.app.send_paste(left.pane, "x");
+        assert_eq!(left.pasted(), ["x"]);
+        assert!(
+            left.calls
+                .lock()
+                .unwrap()
+                .contains(&Call::Scroll(kelp_core::ViewportScroll::Bottom))
+        );
+        assert_eq!(pointer_calls(&right), []);
     }
 
     /// 点没有焦点的 pane：只把焦点切过去，这一下不交给程序、不开始选区（和 Ghostty 一样），
