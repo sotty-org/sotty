@@ -22,7 +22,11 @@ const SIZE: PtySize = PtySize {
 };
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 记下所有输出；看到 `PING` 就应答一行 `pong`，模拟内核应答能力查询。
+/// 看到 `BIGQ` 时应答的字节数：两批加起来超过 [`io::MAX_PENDING_REPLIES`]。
+const BIG_REPLY: usize = io::MAX_PENDING_REPLIES * 2 / 3;
+
+/// 记下所有输出；看到 `PING` 就应答一行 `pong`，模拟内核应答能力查询；看到 `BIGQ` 应答
+/// [`BIG_REPLY`] 个 `x`。
 #[derive(Default)]
 struct Recorder {
     output: Vec<u8>,
@@ -36,6 +40,9 @@ impl PtyHandler for Recorder {
         self.output.extend_from_slice(bytes);
         if bytes.windows(4).any(|w| w == b"PING") {
             self.replies.extend_from_slice(b"pong\n");
+        }
+        if bytes.windows(4).any(|w| w == b"BIGQ") {
+            self.replies.resize(self.replies.len() + BIG_REPLY, b'x');
         }
         self.damaged = true;
     }
@@ -220,6 +227,20 @@ fn writes_input_from_main_thread() {
 fn handler_replies_are_written_back_to_pty() {
     let (_, output) = spawn_sh(r#"printf PING; read -r x; printf "got:%s" "$x""#, &[]).wait_exit();
     assert!(output.contains("got:pong"), "output: {output:?}");
+}
+
+/// 应答写出去以后不再算在积压里：三批大应答一批一批读完，加起来超过上限也一批都不丢。
+#[test]
+fn written_replies_no_longer_count_against_the_cap() {
+    let script = format!(
+        "stty raw -echo; for i in 1 2 3; do printf BIGQ; head -c {BIG_REPLY} >/dev/null; \
+         printf got$i; done; stty sane"
+    );
+    let (_, output) = spawn_sh(&script, &[]).wait_exit();
+    assert!(
+        output.contains("BIGQgot1BIGQgot2BIGQgot3"),
+        "output: {output:?}"
+    );
 }
 
 #[test]
