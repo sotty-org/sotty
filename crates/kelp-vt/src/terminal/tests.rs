@@ -105,6 +105,12 @@ fn decrqm() {
         replies(&mut t, "\x1b[?1049h\x1b[?1049$p\x1b[?1049l"),
         "\x1b[?1049;1$y"
     );
+    // 左右边距照开关报。
+    assert_eq!(replies(&mut t, "\x1b[?69$p"), "\x1b[?69;2$y");
+    assert_eq!(
+        replies(&mut t, "\x1b[?69h\x1b[?69$p\x1b[?69l"),
+        "\x1b[?69;1$y"
+    );
     assert_eq!(replies(&mut t, "\x1b[?9999$p"), "\x1b[?9999;0$y");
     assert_eq!(replies(&mut t, "\x1b[4$p"), "\x1b[4;2$y");
 }
@@ -141,8 +147,13 @@ fn xtgettcap() {
         replies(&mut t, "\x1bP+q544e\x1b\\"),
         ok("TN", "xterm-256color")
     );
+    assert_eq!(replies(&mut t, &q(&["Enmg"])), ok("Enmg", "\\E[?69h"));
+    assert_eq!(
+        replies(&mut t, &q(&["Cmg"])),
+        ok("Cmg", "\\E[%i%p1%d;%p2%ds")
+    );
     // 故意不答的，和格式错的。
-    for bad in ["kbs", "Se", "Ss", "Enmg", "tn"] {
+    for bad in ["kbs", "Se", "Ss", "tn"] {
         assert_eq!(replies(&mut t, &q(&[bad])), "", "{bad}");
     }
     for bad in ["", "544", "54GE", ";", "5;4E"] {

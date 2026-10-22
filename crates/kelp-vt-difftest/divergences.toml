@@ -541,16 +541,6 @@ status = "decided"
 found_by = "orchestrator 定的下一项（2026-10-22）"
 
 [[divergence]]
-id = "decslrm"
-sequence = '\e[?69$p（DECRQM ?69）'
-ghostty = "左右边距实现了，DECRQM ?69 照开关报 1 或 2"
-alacritty = "不支持左右边距，DECRQM ?69 报 0"
-kelp = "own"
-reason = "kelp-vt 照 libghostty 实现了 DECLRMM 和 DECSLRM（tests/margins.rs：约 80 个手写用例，加上随机用例，种子固定，默认 3000 例，KELP_MARGINS_N 可调），但暂时不对外宣告：DECRQM ?69 仍报 0，DA1 不带 21，XTGETTCAP 不答 Enmg、Dsmg、Clmg、Cmg。等差分跑稳以后，在一个单独的提交里一起打开（orchestrator 2026-10-22 定）。程序发 ?69h 照样生效"
-status = "open"
-found_by = "DECSLRM 实现（tests/margins.rs）"
-
-[[divergence]]
 id = "csi-0-s"
 sequence = '\e[0s（?69 关着）'
 ghostty = "stream.zig 按参数个数分：没有参数的 CSI s 是 ambiguous，?69 关着时保存光标；有一个参数的走 setLeftAndRightMargin，?69 关着时什么都不做。xterm 也一样（charproc.c CASE_ANSI_SC 的 only_default：参数缺省才保存光标）"
