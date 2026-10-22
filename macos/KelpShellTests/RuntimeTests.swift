@@ -162,6 +162,21 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(frames, 1)
     }
 
+    /// 保底：view 的结束事件没到时，窗口的 windowDidEndLiveResize 也告诉 Rust 拖完了。
+    func testTheWindowsEndOfALiveResizeReachesRust() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        let original = TerminalWindowController.liveResizeC
+        defer { TerminalWindowController.liveResizeC = original }
+        var calls: [(win: kelp_window_t, active: Bool)] = []
+        TerminalWindowController.liveResizeC = { calls.append(($0, $1)) }
+        controller.windowDidEndLiveResize(
+            Notification(name: NSWindow.didEndLiveResizeNotification, object: controller.window))
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.win, controller.handle)
+        XCTAssertEqual(calls.first?.active, false)
+    }
+
     /// 空闲的 tab 不出帧，主线程也几乎不占 CPU：display link 和下一轮 run loop 两种画法各跑一遍，
     /// tab 里是真的 zsh。窗口不显示，display link 不会真的回调，所以比不出两种画法在屏幕上的差别；
     /// 抓的是"没事也在转"：tick 的定时器停不下来、下一轮画帧停不下来。

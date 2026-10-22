@@ -308,7 +308,10 @@ enum Slot {
   - winit：没有拖动开始和结束的事件，kelp-app 在 Resized 里和每轮 `about_to_wait` 读 `NSView.inLiveResize`（kelp-platform `in_live_resize`），推给 `set_live_resize`。
     - 拖动期间每次改尺寸，session 都定一个 `RESIZE_SYNC`（300 ms）之后的唤醒；到点还在拖就接着定。所以松手以后就算没有别的事件，最迟 300 ms 也会醒来，读到拖动结束，重新居中。
     - 【推断】松手以后 winit 多半马上就有一轮 `about_to_wait`，那时就会居中，300 ms 只是保底。没在真实窗口里看过。
-    - 读 `inLiveResize` 的另一个好处：进出全屏、缩放按钮这些不是拖动的改尺寸照旧直接居中，不会先贴左上角、再跳回来。
+    - 读 `inLiveResize` 的另一个好处：进出全屏、缩放按钮这些不是拖动的改尺寸照旧直接居中，不会先贴左上角、再跳回来。【待验证】按代码是这样（这些改尺寸不经过 live resize），真实窗口里没看过，见 §8.2 C。
+    - 拖动开始时（`set_live_resize(true)`）也定一个唤醒：按住边缘一直没动就松手时，之后一次改尺寸都没有，靠它读到拖动结束。
+  - Swift 保底：`TerminalWindowController.windowDidEndLiveResize` 也调 `kelp_window_live_resize(false)`，view 的结束事件没到（比如拖动中 view 换了位置）时网格照样回到居中。不在 tick 之前读 `view.inLiveResize`：第 4a 阶段拖原生侧栏时也调 `kelp_window_live_resize(true)`，那时 `inLiveResize` 是 false，会把它冲掉。
+  - 已知的小偏差：拖动开始时指针换算（`PaneGeom`）当场换成左上角的原点，屏幕上还是上一帧居中的画面，下一帧才跟上。这一帧之内点击、选择会偏最多半格。拖动中用户在拖边缘，不会同时点终端，所以没处理。
   - 拖分屏的分隔线、拖 Rust 画的侧栏分隔条时 pane 的尺寸也在连续变，同样处理（kelp-f6 2026-10-22 定，不改 ABI）：session 内部判断 `split_drag`、`sidebar_drag`，和 `live_resize` 合起来决定居不居中（`Session::sync_centering`）。
     - `render()` 每帧先同步一次，所以拖动的第一帧就贴左上角。
     - 松手、关 tab、失焦都会结束拖动，下一轮 `tick` 发现变回居中，要一帧。
@@ -319,8 +322,8 @@ enum Slot {
     - kelp-appcore `the_grid_hugs_the_top_left_while_a_divider_is_dragged`：拖分隔线、拖侧栏分隔条期间都贴左上角；松手、失焦以后 tick 重新居中并要一帧。【实测】4 个变异都被抓到：判断里漏掉分隔线、漏掉侧栏分隔条、tick 不要帧、`render()` 不先同步。
     - kelp-platform `macos_live_resize`：读的是 `inLiveResize`；不在主线程时返回 false。
     - kelp-ffi `live_resize_holds_the_grid_until_the_drag_ends`：开始时不要帧，结束时要一帧，状态没变时什么也不发，NULL 窗口不崩。
-    - Swift：`TerminalViewTests.testLiveResizeStartAndEndReachRust`、`RuntimeTests.testTheEndOfALiveResizeAsksForAFrame`。
-    - 【实测】7 个变异都被抓到：渲染器总是居中、松手不要帧、到点不续定、改尺寸不定时、定时不进 `timers()`、平台层读错属性、Swift controller 不调 C 函数。kelp-app 里推 `inLiveResize` 那两处没有自动测试（要真的 winit 窗口），交给手动验收。
+    - Swift：`TerminalViewTests.testLiveResizeStartAndEndReachRust`、`RuntimeTests.testTheEndOfALiveResizeAsksForAFrame`、`RuntimeTests.testTheWindowsEndOfALiveResizeReachesRust`（窗口的 `windowDidEndLiveResize` 保底）。
+    - 【实测】7 个变异都被抓到：渲染器总是居中、松手不要帧、到点不续定、改尺寸不定时、定时不进 `timers()`、平台层读错属性、Swift controller 不调 C 函数。后来加的两处也各有一个变异被抓到：拖动开始时不定唤醒、Swift 的 `windowDidEndLiveResize` 不调 C 函数。kelp-app 里推 `inLiveResize` 那两处没有自动测试（要真的 winit 窗口），交给手动验收。
 - 没用 `contentResizeIncrements`（Terminal.app 那样按格子改窗口大小）：全屏、窗口平铺时窗口大小由系统定，分屏时只能对齐一个 pane，拖侧栏宽度也会让横向对不齐。【推断】它只能补充居中，代替不了。
 - 【实测】测试 `splits::the_grid_is_centered_where_grid_origin_for_says`：余量左右 7 px、上下 5 px 时，实心块光标正好从 `grid_origin_for` 报的位置开始画（左 3 px、上 2 px）。session 的 `split_hit_tests_at_scale_two_beside_a_sidebar` 断言 `PaneGeom` 的原点和渲染器给的一样，而且这个尺寸下确实有余量。4 个变异都被抓到：画的时候仍贴左上角、余量不平分、奇数的 1 px 给顶边、session 自己按左上角算。
 - 手动验收见 §8.2 C。
@@ -1126,7 +1129,8 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release
 
 网格居中以后（§5 开头）加两项：
 
-- 拖动改大小时网格贴左上角（§5“拖窗口边缘期间贴左上角”）：拖动的第一帧跳到左上角，之后内容不动，松手再跳回居中，每次最多半格。看两次跳动能不能接受，松手后是不是马上居中（winit 版最迟 300 ms）。进出全屏、缩放按钮改尺寸时直接居中，不先贴左上角。
+- 拖动改大小时网格贴左上角（§5“拖窗口边缘期间贴左上角”）：拖动的第一帧跳到左上角，之后内容不动，松手再跳回居中，每次最多半格。看两次跳动能不能接受，松手后是不是马上居中（winit 版最迟 300 ms）。拖分屏的分隔线、拖侧栏的分隔条也一样。
+- 不是拖动的改尺寸，网格不先贴左上角再跳回来，直接居中：用绿灯进出全屏、双击标题栏缩放、按住 Option 点绿灯、程序改窗口大小（比如拖到屏幕边缘平铺、用"窗口"菜单里的平铺和居中）。
 - 上方布局：tab 栏和第一行之间多出最多半行的空隙，看着协不协调。侧栏在左时网格顶上的空隙也看一下。
 
 【用户手动，2026-10-22】还没做，包括抖动的确认。用户说之后实际使用时再测。

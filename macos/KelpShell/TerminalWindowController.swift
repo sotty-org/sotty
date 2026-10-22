@@ -192,8 +192,12 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
 
     func liveResize(_ active: Bool) {
         guard let handle else { return }
-        kelp_window_live_resize(handle, active)
+        Self.liveResizeC(handle, active)
     }
+
+    /// kelp_window_live_resize。测试换成记录调用的闭包：Rust 那边没有可读回的状态，帧数又会混进
+    /// 别的帧。
+    static var liveResizeC: (kelp_window_t, Bool) -> Void = kelp_window_live_resize
 
     var hasSelection: Bool {
         guard let handle else { return false }
@@ -264,6 +268,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             kelp_window_set_occluded(handle, !window.occlusionState.contains(.visible))
         }
     }
+
+    /// 保底：view 的 viewDidEndLiveResize 没到（比如拖动中 view 换了位置）时也告诉 Rust 拖完了，
+    /// 网格回到居中。已经告诉过时 Rust 什么也不做。不在 tick 之前读 view.inLiveResize：第 4a 阶段
+    /// 拖侧栏分隔条时也调 liveResize(true)，那时 inLiveResize 是 false，会把它冲掉。
+    func windowDidEndLiveResize(_ notification: Notification) { liveResize(false) }
 
     func windowDidEnterFullScreen(_ notification: Notification) { pushGeometry() }
     func windowDidExitFullScreen(_ notification: Notification) { pushGeometry() }

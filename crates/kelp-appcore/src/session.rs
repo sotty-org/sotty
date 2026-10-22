@@ -5061,9 +5061,8 @@ impl Session {
             return;
         };
         w.live_resize = active;
-        if !active {
-            w.live_resize_check = None;
-        }
+        // 按住边缘还没动时也定一个：之后一次改尺寸都没有，松手也能读到（winit 没有结束事件）。
+        w.live_resize_check = active.then(|| Instant::now() + kelp_render::RESIZE_SYNC);
         if self.sync_centering() {
             self.redraw();
         }
@@ -11603,8 +11602,8 @@ mod tests {
     }
 
     /// 拖窗口边缘期间网格贴左上角（指针换算格子用同一个原点），松手重新居中并要一帧。拖动期间
-    /// 每次改尺寸都定一个 RESIZE_SYNC 之后的唤醒；到点还在拖就接着定，松手以后不再定。不是拖动的
-    /// 改尺寸照旧居中，也不定时。
+    /// 拖动开始和每次改尺寸都定一个 RESIZE_SYNC 之后的唤醒；到点还在拖就接着定，松手以后不再定。
+    /// 不是拖动的改尺寸照旧居中，也不定时。
     #[test]
     #[cfg(target_os = "macos")]
     fn the_grid_hugs_the_top_left_while_the_window_edge_is_dragged() {
@@ -11635,6 +11634,9 @@ mod tests {
         assert!(!origin(&h.app), "this size leaves spare room, centered");
 
         h.app.set_live_resize(WIN, true);
+        // 按住了还没动：也要回来看，不然一直不动就松手时 winit 读不到结束。
+        let held = check(&h.app).expect("comes back before any resize");
+        assert!(h.app.timers().is_some_and(|t| t <= held));
         h.app.resized(WIN, (2010, 1214));
         assert!(origin(&h.app), "top left while dragging");
         let at = check(&h.app).expect("comes back to see if the drag ended");
