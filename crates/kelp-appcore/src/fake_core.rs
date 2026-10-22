@@ -93,6 +93,15 @@ impl TerminalCore for FakeCore {
         true
     }
 
+    /// 逐码点、每个宽 1。要真实宽度的测试用 kelp-vt 的 `Terminal`。
+    fn measure_text(&self, text: &str, out: &mut Vec<kelp_core::TextCluster>) {
+        out.clear();
+        out.extend(text.char_indices().map(|(i, c)| kelp_core::TextCluster {
+            end: i + c.len_utf8(),
+            width: 1,
+        }));
+    }
+
     /// 开了鼠标上报时记下事件、算作发出去了。
     fn encode_mouse(&self, event: &MouseEvent, _out: &mut Vec<u8>) -> bool {
         if self.modes.lock().unwrap().mouse == kelp_core::MouseTracking::Off {

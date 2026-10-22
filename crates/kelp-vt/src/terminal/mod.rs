@@ -5,6 +5,7 @@
 mod dispatch;
 mod keys;
 mod links;
+mod measure;
 mod mouse;
 mod ops;
 mod osc;
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 use kelp_core::{
     ClearOutcome, ClipboardKind, CursorShape, GridSize, HitInfo, Identity, KeyEvent, Modes,
     MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, SelectOp, SelectionKind,
-    TermConfig, TermEvent, TerminalCore, ViewPoint, ViewportScroll,
+    TermConfig, TermEvent, TerminalCore, TextCluster, ViewPoint, ViewportScroll,
 };
 
 use crate::modes::{Mode, ModeSet};
@@ -783,6 +784,10 @@ impl TerminalCore for Terminal {
     fn encode_text(&self, text: &str, out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(text.as_bytes());
         !text.is_empty()
+    }
+
+    fn measure_text(&self, text: &str, out: &mut Vec<TextCluster>) {
+        measure::measure(text, self.st.modes.get(Mode::GraphemeCluster), out);
     }
 
     fn encode_mouse(&self, event: &MouseEvent, out: &mut Vec<u8>) -> bool {

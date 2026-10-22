@@ -440,6 +440,22 @@ impl TerminalCore for AlacrittyTerminal {
         !text.is_empty()
     }
 
+    /// alacritty 逐码点算宽度（`Term::input`）：没有宽度的控制字符丢掉，零宽的挂到前一格。
+    fn measure_text(&self, text: &str, out: &mut Vec<kelp_core::TextCluster>) {
+        use unicode_width::UnicodeWidthChar;
+        out.clear();
+        for (i, c) in text.char_indices() {
+            let end = i + c.len_utf8();
+            match (c.width().unwrap_or(0), out.last_mut()) {
+                (0, Some(last)) => last.end = end,
+                (w, _) => out.push(kelp_core::TextCluster {
+                    end,
+                    width: w as u8,
+                }),
+            }
+        }
+    }
+
     fn encode_mouse(&self, event: &MouseEvent, out: &mut Vec<u8>) -> bool {
         encode::mouse(*self.term.mode(), event, out)
     }
