@@ -259,6 +259,10 @@
   - 拖动松手、切换折叠时各写一次，值没变就不写。目录不存在就建（0700），先写同目录的临时文件（`.state.toml.<pid>.tmp`，0600）再 rename，不 fsync（断电丢了只是回到配置的宽度）。【实测】本机 release 构建、负载 7–8 时写 2000 次：中位数约 0.11 ms，p99 约 0.23 ms，最慢约 0.7 ms，在主线程同步写可以。
   - 读不了、解析不了、值不对，都回退到配置的值，只记 debug 日志，不报配置问题。写失败只记 warn。
   - 符号链接：临时文件的位置上已经有东西（上次崩溃留下的，或者指向别处的链接）就先删掉，再用 `create_new` 加 O_NOFOLLOW 新建，不顺着链接写到别的文件里（`create_new` 挡住删和建之间新放的硬链接和符号链接；O_NOFOLLOW 在有 `create_new` 时是多余的，留着作双保险。这两处只在那段竞争窗口里起作用，测试造不出来，变异检查也就抓不到：去掉 O_NOFOLLOW 是等价变异，去掉 `create_new` 不是）；状态文件本身是链接时，rename 换掉的是链接。读用 O_NONBLOCK 打开、看句柄的类型：FIFO 不会挂住启动，也不读。
+  - 权限和属主（kelp-f6 2026-10-22 定，`check_dir`）：读和写之前，从 `/` 沿着给出的路径逐级 lstat。上级的属主要是自己或 root，组和其他人不能写，带 sticky 位的公共目录（`/tmp`）例外；状态目录本身只能是自己的，组和其他人不能写，sticky 也不行。途中的软链接本身的属主要是自己或 root，再对它指向的那一串同样逐级查（相对路径按链接所在的目录算），最多跟 40 次。不先 canonicalize：链接放在别人能写的目录里时，canonicalize 以后查的是链接指向的真实路径，全能过，对方却随时能换掉链接。读到的文件再对句柄查一次属主。
+    - 不过就不读（用配置的值）也不写，每个进程只记一次 warn，不弹提示框：ssh 对 `~/.ssh/config` 严格（"must have strict permissions"）是因为它能执行命令，状态文件丢了只是回到配置的宽度。组可写的家目录也算不安全，和 sshd 的 StrictModes 一样。
+    - 已经存在的目录不改权限，照 XDG Base Directory 0.8："If the destination directory exists already the permissions should not be changed"。粘贴图片的临时目录（`paste.rs`）在 `$TMPDIR` 里、整棵是 Kelp 自己的，所以会收紧，两处不同。
+    - 【限制】测试拿不到 root，造不出属主是别人的目录、链接和文件：这几条判断在纯函数（`trusted_ancestor`、`trusted_leaf`、`trusted_link`）上测，`check_dir` 里调用链接属主、文件属主那两处的变异抓不到；查 `/` 本身那一步在真实系统上总能过，也抓不到。
 - **过渡用的接口**（第 2 批并掉，免得现在改 app.rs）：
   - `chrome::layout_sidebar(input, collapsed)`：第 2 批把折叠状态并进 `ChromeInput`，这个函数并进 `layout`。现在 app 用的 `layout` 给出的 `Chrome::sidebar` 是 None，画法和命中都和以前一样，只是侧栏头部的 "+" 换成了 28×24 的按钮。
   - `tabbar::SidebarHit`、`sidebar_hit`：app.rs 对 `Hit` 是穷举 match，第 2 批并进 `Hit`。

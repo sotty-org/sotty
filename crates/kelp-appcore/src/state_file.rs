@@ -8,12 +8,15 @@
 //!
 //! 读不了、解析不了、值不对，都回退到配置，只记 debug 日志，不报配置问题：这不是用户写的文件。
 //! 写失败只记 warn，由调用方处理。
+//!
+//! 状态目录（和它的每一级上级）别人能改时不读也不写（[`check_dir`]），每个进程只记一次 warn。
 
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use log::debug;
+use log::{debug, warn};
 
 use crate::chrome::SidebarState;
 
@@ -62,11 +65,16 @@ fn path_from(
     Some(base.join("kelp/state.toml"))
 }
 
-/// 读 `path`。不存在、不是普通文件、太大、读不了，都当作空的。
+/// 读 `path`。不存在、不是普通文件、太大、读不了，都当作空的。目录或文件别人能改时也当作空的，
+/// 记一次 warn（[`check_dir`]）。
 pub fn load(path: &Path) -> State {
     match read(path) {
         Ok(Some(text)) => parse(&text),
         Ok(None) => State::default(),
+        Err(err) if is_untrusted(&err) => {
+            warn_untrusted(&err);
+            State::default()
+        }
         Err(err) => {
             debug!("ignoring state file {}: {err}", path.display());
             State::default()
@@ -75,15 +83,31 @@ pub fn load(path: &Path) -> State {
 }
 
 fn read(path: &Path) -> io::Result<Option<String>> {
+    let not_found = |err: io::Error| match err.kind() {
+        io::ErrorKind::NotFound => Ok(None),
+        _ => Err(err),
+    };
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("state file has no parent directory"))?;
+    if let Err(err) = check_dir(dir) {
+        return not_found(err);
+    }
     let mut file = match open_for_reading(path) {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
+        Err(err) => return not_found(err),
     };
     // 看打开的这个句柄，不再按路径查一次：查完到打开之间文件可能被换掉。
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::other("not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != euid() {
+            return Err(untrusted(path, "is owned by another user"));
+        }
     }
     if meta.len() > MAX_BYTES {
         return Err(io::Error::other("file is too large"));
@@ -154,11 +178,20 @@ pub fn render(state: &State) -> String {
 
 /// 写 `path`：目录不存在就建（0700），写进同目录的临时文件（0600）再 rename，读的人要么看到
 /// 旧的，要么看到完整的新的。不 fsync：断电丢了这一次也只是回到配置的宽度。
+///
+/// 目录别人能改时不写，返回的错误 [`is_untrusted`] 为真，warn 已经在这里记过（每个进程一次），
+/// 调用方不用再记。
 pub fn save(path: &Path, state: &State) -> io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("state file has no parent directory"))?;
     create_dir(dir)?;
+    if let Err(err) = check_dir(dir) {
+        if is_untrusted(&err) {
+            warn_untrusted(&err);
+        }
+        return Err(err);
+    }
     let tmp = temp_path(path, std::process::id())?;
     // 上次崩溃留下的、或者别人放的（可能是指向别处的符号链接）先删掉，再新建：不顺着链接写穿。
     match fs::remove_file(&tmp) {
@@ -204,8 +237,8 @@ fn temp_path(path: &Path, pid: u32) -> io::Result<PathBuf> {
 /// 防的是删和建之间又被放了一个链接：`create_new`（O_CREAT | O_EXCL）挡住硬链接和符号链接，
 /// 去掉它就会打开别人的文件写进去。O_NOFOLLOW 在有 O_EXCL 时是多余的（POSIX：O_EXCL 遇到
 /// 符号链接一律失败），留着作双保险。两者都只在那段竞争窗口里起作用，测试造不出来。
-/// 它们只管路径的最后一段：中间的目录换成了链接挡不住。这要靠目录本身别人改不了：Kelp 建的
-/// 目录是 0700；已经存在的目录不查权限和属主，状态目录在用户自己的家目录下。
+/// 它们只管路径的最后一段：中间的目录换成了链接挡不住。这要靠目录本身别人改不了，由
+/// [`check_dir`] 保证。
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -216,6 +249,163 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let mut file = options.open(path)?;
     file.write_all(bytes)
+}
+
+/// 别人能改状态目录（或它的上级、途中的软链接）、或者状态文件不是自己的。
+#[derive(Debug)]
+struct Untrusted {
+    path: PathBuf,
+    why: &'static str,
+}
+
+impl std::fmt::Display for Untrusted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.path.display(), self.why)
+    }
+}
+
+impl std::error::Error for Untrusted {}
+
+#[cfg(unix)]
+fn untrusted(path: &Path, why: &'static str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        Untrusted {
+            path: path.to_owned(),
+            why,
+        },
+    )
+}
+
+/// 错误是不是因为别人能改状态目录或文件（[`check_dir`]）。
+pub fn is_untrusted(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<Untrusted>())
+}
+
+/// 每个进程只记一次：每次切换侧栏都会写，同样的问题不用一直报。
+fn warn_untrusted(err: &io::Error) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        warn!("not using the state file: {err}");
+    }
+}
+
+#[cfg(unix)]
+fn euid() -> u32 {
+    // SAFETY: geteuid 没有前置条件，总是成功。
+    unsafe { libc::geteuid() }
+}
+
+/// 一个路径里最多跟几次软链接，多了当作循环（和 Linux 的 MAXSYMLINKS 一样是 40）。
+#[cfg(unix)]
+const MAX_LINKS: u32 = 40;
+
+#[cfg(unix)]
+const STICKY: u32 = 0o1000;
+#[cfg(unix)]
+const WRITABLE_BY_OTHERS: u32 = 0o022;
+
+/// 状态目录的上级：属主是自己或 root，组和其他人不能写；带 sticky 位的公共目录（`/tmp`）可以，
+/// 别人在里面改不了不属于他的条目。
+#[cfg(unix)]
+fn trusted_ancestor(uid: u32, mode: u32, me: u32) -> bool {
+    (uid == me || uid == 0) && (mode & WRITABLE_BY_OTHERS == 0 || mode & STICKY != 0)
+}
+
+/// 状态目录本身：只能是自己的，组和其他人不能写，sticky 也不行。
+#[cfg(unix)]
+fn trusted_leaf(uid: u32, mode: u32, me: u32) -> bool {
+    uid == me && mode & WRITABLE_BY_OTHERS == 0
+}
+
+/// 途中的软链接：属主是自己或 root。它所在的目录已经查过了；sticky 目录里别人能放自己的链接。
+#[cfg(unix)]
+fn trusted_link(uid: u32, me: u32) -> bool {
+    uid == me || uid == 0
+}
+
+/// 状态目录 `dir` 只有自己（和 root）能改：沿着给出的路径从 `/` 逐级 lstat，每一级上级都要
+/// [`trusted_ancestor`]，最后一级 [`trusted_leaf`]。遇到软链接时链接本身要 [`trusted_link`]，
+/// 再对它指向的那一串同样逐级查（相对路径按链接所在的目录算）。
+///
+/// 不先 canonicalize：那样查的是链接指向的真实路径，链接本身放在别人能写的目录里时（比如
+/// `/shared` 是 0777，`/shared/link` 指向用户自己的目录）全都能过，对方却随时能换掉链接
+/// （kelp-f6 2026-10-22 定）。用户自己在家目录里建的链接（dotfile 工具）照样能过。
+///
+/// 所有上级都可信以后，别人没法在查完和打开之间换掉路径上的任何一段（root 除外）。参照
+/// ssh 对 `~/.ssh/config` 和 sshd 的 StrictModes：组可写的家目录也不放过。已经存在的目录
+/// 不改权限（XDG Base Directory："If the destination directory exists already the
+/// permissions should not be changed"）。
+#[cfg(unix)]
+fn check_dir(dir: &Path) -> io::Result<()> {
+    use std::ffi::OsString;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    if !dir.is_absolute() {
+        return Err(untrusted(dir, "is not an absolute path"));
+    }
+    let me = euid();
+    let trust = |path: &Path, meta: &fs::Metadata, ok: fn(u32, u32, u32) -> bool| {
+        if !meta.is_dir() {
+            return Err(io::Error::other(format!(
+                "{} is not a directory",
+                path.display()
+            )));
+        }
+        if !ok(meta.uid(), meta.mode(), me) {
+            return Err(untrusted(path, "can be changed by other users"));
+        }
+        Ok(())
+    };
+    // `real` 里没有软链接、每一级都查过，所以里面的 `..` 由系统解析就是真实的上级，不用另外处理。
+    let mut real = PathBuf::from("/");
+    trust(&real, &fs::symlink_metadata(&real)?, trusted_ancestor)?;
+    // 还没走的路径段，栈顶是下一段。
+    let mut pending: Vec<OsString> = Vec::new();
+    let push = |pending: &mut Vec<OsString>, path: &Path| {
+        let names = path.components().filter_map(|c| match c {
+            Component::Normal(name) => Some(name.to_owned()),
+            Component::ParentDir => Some(OsString::from("..")),
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+        });
+        let at = pending.len();
+        pending.extend(names);
+        pending[at..].reverse();
+    };
+    push(&mut pending, dir);
+    let mut links = 0;
+    while let Some(name) = pending.pop() {
+        let next = real.join(&name);
+        let meta = fs::symlink_metadata(&next)?;
+        if meta.file_type().is_symlink() {
+            links += 1;
+            if links > MAX_LINKS {
+                return Err(io::Error::other(format!(
+                    "{} has too many symbolic links",
+                    dir.display()
+                )));
+            }
+            if !trusted_link(meta.uid(), me) {
+                return Err(untrusted(&next, "is a symbolic link owned by another user"));
+            }
+            let target = fs::read_link(&next)?;
+            if target.is_absolute() {
+                real = PathBuf::from("/");
+            }
+            push(&mut pending, &target);
+            continue;
+        }
+        trust(&next, &meta, trusted_ancestor)?;
+        real = next;
+    }
+    // 最后一级要求更严；路径以 `..` 结尾时它也是上面查过的某一级，这里再按最后一级查。
+    trust(&real, &fs::symlink_metadata(&real)?, trusted_leaf)
+}
+
+#[cfg(not(unix))]
+fn check_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// 启动时的侧栏：状态文件里有宽度、并且写它时配置的宽度和现在的一样，就用文件里的；否则（没有
@@ -443,6 +633,129 @@ mod tests {
         writer.write_all(b"[sidebar]\nwidth = 300\n").unwrap();
         drop(writer);
         assert_eq!(load(&fifo), State::default());
+    }
+
+    /// 每一级的判断：上级可以是 root 的、可以是带 sticky 位的公共目录；最后一级只能是自己的；
+    /// 组可写的也不行（ssh 的 StrictModes 也这样）。软链接的属主是自己或 root。
+    #[cfg(unix)]
+    #[test]
+    fn who_may_change_each_level() {
+        let me = 501;
+        for (uid, mode, ancestor, leaf) in [
+            (me, 0o700, true, true),
+            (me, 0o755, true, true),
+            (me, 0o750, true, true),
+            (0, 0o755, true, false),
+            (0, 0o1777, true, false),
+            (me, 0o1777, true, false),
+            (me, 0o770, false, false),
+            (me, 0o702, false, false),
+            (me, 0o777, false, false),
+            (0, 0o775, false, false),
+            (502, 0o700, false, false),
+            (502, 0o1777, false, false),
+        ] {
+            assert_eq!(trusted_ancestor(uid, mode, me), ancestor, "{uid} {mode:o}");
+            assert_eq!(trusted_leaf(uid, mode, me), leaf, "{uid} {mode:o}");
+        }
+        assert!(trusted_link(me, me));
+        assert!(trusted_link(0, me));
+        assert!(!trusted_link(502, me));
+    }
+
+    /// 真实目录上逐级查：状态目录或上级别人能写时不读不写，返回的错误认得出来；带 sticky 位的
+    /// 上级可以。测试拿不到 root，造不出属主是别人的目录和链接，那些在
+    /// [`who_may_change_each_level`] 里测。
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_directories_are_neither_read_nor_written() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let chmod = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode));
+        let state = State::new(SidebarState::new(300.0, true), 220.0);
+
+        let path = root.path().join("home/kelp/state.toml");
+        save(&path, &state).unwrap();
+        let kelp = path.parent().unwrap();
+        for mode in [0o770, 0o702, 0o1777] {
+            chmod(kelp, mode).unwrap();
+            assert_eq!(load(&path), State::default(), "{mode:o}");
+            let err = save(&path, &state).unwrap_err();
+            assert!(is_untrusted(&err), "{mode:o} {err}");
+        }
+        chmod(kelp, 0o700).unwrap();
+        assert_eq!(load(&path), state);
+
+        // 上级别人能写（不带 sticky）：不写，目录里什么也不留
+        let shared = root.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        chmod(&shared, 0o777).unwrap();
+        let path = shared.join("kelp/state.toml");
+        let err = save(&path, &state).unwrap_err();
+        assert!(is_untrusted(&err), "{err}");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 0);
+        // 带 sticky 位（像 /tmp）：可以
+        chmod(&shared, 0o1777).unwrap();
+        save(&path, &state).unwrap();
+        assert_eq!(load(&path), state);
+        // 相对路径（HOME 不是绝对路径）不知道相对谁，不用
+        let err = check_dir(Path::new("relative/kelp")).unwrap_err();
+        assert!(is_untrusted(&err), "{err}");
+        // 别的错误（不是权限）不算
+        let missing = root.path().join("none/kelp/state.toml");
+        assert_eq!(load(&missing), State::default());
+        assert!(check_dir(missing.parent().unwrap()).is_err_and(|e| !is_untrusted(&e)));
+    }
+
+    /// 软链接：用户自己的链接（dotfile 工具，相对路径也行）照样能过；链接放在别人能写的目录
+    /// 里、或者指向别人能写的目录，都不行；循环的链接报错，不挂住。
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_checked_where_they_live_and_where_they_point() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        let chmod = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode));
+        let state = State::new(SidebarState::new(300.0, false), 220.0);
+
+        // ~/.local -> ../dotfiles/local（相对路径，按链接所在的目录算）
+        fs::create_dir_all(r.join("home")).unwrap();
+        fs::create_dir_all(r.join("dotfiles/local/state")).unwrap();
+        symlink("../dotfiles/local", r.join("home/.local")).unwrap();
+        let path = r.join("home/.local/state/kelp/state.toml");
+        save(&path, &state).unwrap();
+        assert_eq!(load(&path), state);
+        assert!(r.join("dotfiles/local/state/kelp/state.toml").is_file());
+
+        // 链接指向的那一串里有别人能写的目录
+        chmod(&r.join("dotfiles"), 0o777).unwrap();
+        let err = save(&path, &state).unwrap_err();
+        assert!(is_untrusted(&err), "{err}");
+        assert_eq!(load(&path), State::default());
+        chmod(&r.join("dotfiles"), 0o700).unwrap();
+
+        // 链接本身放在别人能写（不带 sticky）的目录里，指向的是用户自己的目录：canonicalize
+        // 以后全能过，逐级走就不行
+        let shared = r.join("shared");
+        fs::create_dir(&shared).unwrap();
+        symlink(r.join("dotfiles/local"), shared.join("link")).unwrap();
+        chmod(&shared, 0o777).unwrap();
+        let err = check_dir(&shared.join("link/state/kelp")).unwrap_err();
+        assert!(is_untrusted(&err), "{err}");
+
+        // 最后一级本身是链接：查的是它指向的目录
+        symlink(r.join("dotfiles/local/state/kelp"), r.join("home/kelp")).unwrap();
+        check_dir(&r.join("home/kelp")).unwrap();
+        chmod(&r.join("dotfiles/local/state/kelp"), 0o770).unwrap();
+        assert!(check_dir(&r.join("home/kelp")).is_err_and(|e| is_untrusted(&e)));
+
+        // 循环
+        symlink("b", r.join("home/a")).unwrap();
+        symlink("a", r.join("home/b")).unwrap();
+        let err = check_dir(&r.join("home/a")).unwrap_err();
+        assert!(!is_untrusted(&err), "{err}");
     }
 
     #[test]
