@@ -373,12 +373,42 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - `role` 为 window 的菜单：前面加 Minimize（⌘M）、Zoom、分隔线，后面加分隔线、Bring All to Front，设成 `NSApp.windowsMenu`。
     - 主菜单是 NSMenu 的子类，重写 `performKeyEquivalent:`，交给 super 之前先暂时清掉这几类项的 key equivalent，super 返回后装回：和按键只差 Shift 的项（AppKit 不比 Shift，⌘⇧↩ 会连 ⌘↩ 一起拿走）；没在编辑文字时的 Undo、Redo（否则变灰的 Undo 会吃掉终端的 ⌘Z）；正在编辑文字时只带 ⌘ 的方向键项（⌘↑ 等留给输入框）。
     - 正在编辑文字（first responder 是 NSText）时，只带 ⌘ 的 C、V、X、A 项改发 `copy:`、`paste:`、`cut:`、`selectAll:` 给响应链，不调 `kelp_app_command`，validate 也直接返回 true。
+    - Swift 侧判断"正在编辑文字"时（`MenuKeys.editingResponder`），只有当前事件是 keyDown 才看它的窗口，其他情况看 key window。用鼠标点菜单时，当前事件是菜单跟踪的鼠标事件，它的窗口不是正在编辑的那个；按它找的话，Edit > Paste 会粘进终端（afb 复查）。
     - Undo、Redo 从输入框沿响应链找 `undo:`、`redo:`（输入框自己不实现，直接发会抛 unrecognized selector），能不能用看它的 undoManager。
 - 【已做】afb 复查第四组的建议（ABI 不变；kelp-f6 定，2026-10-22）：
   - ⌘Q 走 `kelp_app_command` 的端到端测试（ffi.rs 的 `quit_from_the_menu_asks_once`）：自动重复不执行，按下时先问，确认以后发 `QUIT`、不发 `REPLY_TERMINATE`，之后 `kelp_app_should_terminate` 返回 NOW。
   - 释放函数拿错：host.rs 的"clipboard_read_* 交回了 Rust 的字符串"补了 debug 构建的单元测试。头文件写明 release 构建不查：两边底层现在都是 malloc/free，不会崩，但仍是未定义行为。
   - 头文件的文本查询：`has_selection` 也锁活动 pane 的内核；`selection_text` 在 Select All 加满回滚时拿锁几毫秒（afb 实测 2.4–3.6 ms，机器负载 7.5–8.7）；`visible_text` 的耗时改成两次测量的范围。
   - 窗口没了以后晚到的右键菜单选择、就地编辑结果记 debug，和 sheet 晚到的回报一样。
+- 【已做】第四组的 Swift 侧（`macos/KelpShell/MenuBar.swift`、`ContextMenu.swift`、`InlineField.swift`，接线在 `AppDelegate`、`Runtime`、`TerminalWindowController`、`TerminalView`；2026-10-22）：
+  - 启动：`applicationWillFinishLaunching` 里建 app，取 `kelp_app_menu_spec` 建主菜单，`registerServicesMenuSendTypes([.string], [])`。这一步失败的原因先记下，到 `applicationDidFinishLaunching` 再弹提示退出：启动完成前不弹模态。第 1 阶段只有 Quit 的 `MainMenu` 删掉了。
+  - 菜单项：`Runtime` 实现 `MenuCommands`，分别调 `kelp_app_command` 和 `kelp_app_validate_command`。
+    - `key_window_elsewhere`：有 key window，并且它（是 sheet 的话看它挂在哪个窗口上）不是终端窗口。
+    - 返回 `CLOSE_KEY_WINDOW` 时对 key window 调 `performClose:`。
+    - 随状态变的标题当场拷下来，和现在显示的不同时才 `setTitle`。
+    - repeat 取 `NSApp.currentEvent` 的 `isARepeat`，只在它是 keyDown 时取：鼠标点菜单时当前事件不是按键，调 `isARepeat` 会抛异常。
+  - 右键菜单：`POPUP_MENU` 的 JSON 先拷下来，用 `Runtime.nextTurn`（`CFRunLoopPerformBlock`，common modes）放到下一轮弹出。菜单关掉以后，按 `mouseLocationOutsideOfEventStream` 补一次 `kelp_window_mouse_move`。
+  - 就地改名：
+    - `BEGIN_INLINE_EDIT` 当场拷下结构和文字，用 `InlineField` 叠一个输入框。字体是系统 UI 字体，字号和字重用 Rust 给的。
+    - 上一个输入框还在时先移走它，按取消回报一次（和 winit 前端一样）。
+    - `END_INLINE_EDIT` 只认当前的 id：keep 为 true 时照常提交并回报，为 false 时移走、不回报。
+    - `kelp_window_free` 时还在编辑的输入框直接移走，不回报。
+  - Services：`TerminalView.validRequestor` 只在发送字符串、并且有选区时接；`writeSelection` 把文字写进服务给的 pasteboard（不是通用剪贴板）。服务返回的文字不收，因为终端里没有可以替换的已提交文本。无障碍（`visible_text`）这次没接。
+  - 【实测】在 47a55d0b 上 macos-test 104 passed, 0 failed。
+    - 覆盖面：
+      - `MenuBarTests`：快捷键匹配，用例照 `tests/macos_menu.rs`。
+      - `ContextMenuTests`：项、能不能用、选中的回报、位置换算。
+      - `InlineFieldTests`：输入框本身；另有一个用例经窗口控制器按效果开始和结束编辑，覆盖 id 对不上、上一个还在、keep 为 false、Return、Esc、关窗。还有一个用例让鼠标事件成为当前事件，它的窗口里没有输入框，key window 换成正在编辑的窗口：Paste 分给输入框，不交给 Rust。
+      - `RuntimeTests` 用真库测：spec 解得开、建得出菜单；validate 拷得出 "Enter Full Screen"；不认识的 id 不能用；Quit 走 `kelp_app_command`，自动重复不执行，下一次 tick 以后调 terminate。
+      - `TerminalViewTests` 测 Services，用私有 pasteboard。
+    - 变异 bar58 共 12 处，各自都有测试失败：`isElsewhere` 取反、没有 key window 时算 elsewhere、repeat 不传、标题不拷、上一个输入框不回报、END 不看 id、keep 为 false 也提交、关窗时不移走输入框、结束后不清槽、Services 不看 returnType、不看选区、`writeSelection` 不看 types。
+  - 【实测】进程内探针（不显示的窗口，不是 key window）：⌘.、⌃↩、⌃/、⌘Esc、⌘K、⌃Tab 交给 `window.performKeyEquivalent` 都返回 false，`window.sendEvent` 以后 TerminalView 都收到了 keyDown，没有变成 `cancelOperation:` 吞掉。其中 ⌘K 能到 TerminalView，只是因为探针绕过了主菜单：真实 app 里它是菜单上的 Clear to Start（`commands.rs:365-371`），由菜单接住，不交给终端（afb 复查）。【限制】`NSApp.sendEvent` 在真的 key window 上会不会另做处理，进程内测不到，放进 §5.2。
+  - 【限制】没有自动测试覆盖的：
+    - 弹出右键菜单：`popUp` 会真的显示菜单。
+    - sheet 是 key window 时的 `key_window_elsewhere`，以及 `CLOSE_KEY_WINDOW`：都要 key window。
+    - 菜单在 `applicationWillFinishLaunching` 里建：要启动 app。
+    - 这些都放进 §5.2。
+  - 【待验证】`validRequestor` 被问得有多频繁。`has_selection` 要锁活动 pane 的内核，问得多的话按事件缓存结果。
 - 【已做】拖放（ABI 版本 6；kelp-f6、kelp-e2 同意，2026-10-22）：
   - `kelp_window_drop_files(win, x, y, paths, count)` 和 `kelp_window_drop_text(win, x, y, text)`。有文件 URL 只交文件，没有时交第一项文字，由 Swift 判断。
   - 文件：和 winit 前端一样粘贴转义后的路径（`paste::escape_paths`）。文字：和粘贴一样，bracketed paste、有风险先确认。
@@ -1135,6 +1165,26 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - 听写（系统设置里打开了的话）：组字时切 tab 以后先不打字，直接按 fn 听写，说的话出现在新 tab 里。再把听写快捷键改成"按两下 Control"做一次：【推断】第一次听写的文字会被丢，记下实际结果。
   - 长按字母：在提示符后按住 `a` 两秒，连续打出一串 `a`，不弹重音字符的选择框。
   - ⌘ 组合键松开：`printf '\e[>3u'; cat -v` 打开 kitty 键盘协议（报告按下和松开），按一下 ⌘J，应该看到两段序列，第二段带 `:3`（松开）；⌃C 结束后跑 `printf '\e[<u'` 恢复。⌘J 没有被 Kelp 占用（【事实】`commands.rs` 的命令表里没有 ⌘J）。
+- 菜单（第四组）：
+  - 菜单栏有 Kelp、Shell、Edit、View、Window，快捷键显示在项的右边。About Kelp 弹出关于面板；Hide Kelp（⌘H）、Hide Others（⌥⌘H）、Show All 正常；Window 菜单末尾有窗口列表。
+  - View 菜单里只有一个 Enter Full Screen：AppKit 没有再自动加一个（kelp.h 里记的待验证项）。进入全屏以后，这一项的标题变成 Exit Full Screen。侧栏那一项的标题同样在 Hide Sidebar 和 Show Sidebar 之间跟着变。
+  - 菜单上标了快捷键的项各按一次，执行的都是那一项。找一对只差 Shift 的（菜单里看），两个各按一次，不互相抢。
+  - 没有选区时 Edit 菜单的 Copy 是灰的。
+  - 有任务在跑时按住 ⌘Q 不放：只挂出一个确认 sheet。
+  - 打开 About Kelp，让它在前面，按 ⌘W：关掉的是关于面板，终端窗口还在。关于面板在前面时按 ⌘T：不开新 tab。
+  - 打开 Kelp → Services：没有选区时，接受文字的服务不出现或者是灰的。选中一段文字以后再打开，用一个接受文字的服务（比如 New Note With Selection 之类，装了哪个用哪个），收到的文字和选区一致。
+  - ⌘.、⌃↩、⌃/ 交给终端，不被吞掉：`printf '\e[>3u'; cat -v` 打开 kitty 键盘协议，三个键各按一次，每个都能看到序列；⌃C 结束后跑 `printf '\e[<u'` 恢复。
+- 右键菜单（第四组）：
+  - 在 tab 上右键、在网格上右键（有选区和没有选区各一次）、Ctrl+点击：都弹出菜单，左上角在指针处，能不能用的状态对。选 Copy 以后可以粘贴。
+  - 一边跑 `while :; do date; sleep 0.2; done`，一边打开右键菜单停在那里：输出照常刷新。
+  - 指针放在链接上打开右键菜单，再按 Esc 关掉：链接的下划线和指针形状马上恢复，不用先动一下鼠标。
+- 就地改名（第四组）：
+  - 双击 tab 标题：出现输入框，文字全选，位置和 tab 标题对齐。
+  - 结束方式：Return 提交，Tab 提交，Esc 取消，点终端区域提交，用快捷键切 tab 也提交。
+  - 编辑时 ⌘A、⌘C、⌘V、⌘Z 作用在输入框里，⌘← 和 ⌘→ 在输入框里移动光标，不执行 Kelp 的命令。
+  - 编辑时用鼠标点 Edit > Paste：粘进输入框，不粘进终端。打几个字以后用鼠标点 Edit > Undo：撤销的是输入框里的输入。
+  - 用拼音在输入框里打中文：候选窗贴在输入框旁边，选词以后文字进输入框，不进终端。
+  - 编辑时让这个 tab 自己结束（另开终端 `pkill -f "sleep 600"`）：输入框消失，app 照常可用。
 
 ## 6. 风险和要先做的小验证
 

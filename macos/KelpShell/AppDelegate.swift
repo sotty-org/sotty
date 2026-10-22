@@ -1,5 +1,6 @@
 // 启动和退出的顺序（kelp.h 开头和 kelp_window_new 的注释）：
-// abi_version → app_new → 系统状态 → window_new（窗口隐藏）→ 显示 → 标题栏几何和尺寸 → app_start。
+// abi_version → app_new → 菜单（applicationWillFinishLaunching）→ 系统状态 → window_new（窗口隐藏）
+// → 显示 → 标题栏几何和尺寸 → app_start。
 // 退出时先 kelp_window_free 全部窗口，再 kelp_app_free。
 
 import AppKit
@@ -10,19 +11,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var runtime: Runtime?
     private var observers: [NSObjectProtocol] = []
     private var appearanceObservation: NSKeyValueObservation?
+    /// 启动前几步失败的原因，等启动完成再提示（这时还不弹模态的提示框）。
+    private var launchFailure: String?
 
     /// 设了 KELP_FRAME_BENCH：Rust（frame-stats feature）按时间表合成按键测帧，然后退出。窗口要
     /// 显示（被遮挡就不画），但不激活、不 makeKey，不抢用户正在用的应用的焦点。
     static let frameBench = ProcessInfo.processInfo.environment["KELP_FRAME_BENCH"] != nil
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    /// 建 app 和主菜单。菜单要在启动完成前设好，Services 和窗口列表才由 AppKit 接上（kelp.h 的
+    /// kelp_app_menu_spec）。
+    func applicationWillFinishLaunching(_ notification: Notification) {
         guard kelp_abi_version() == UInt32(KELP_ABI_VERSION) else {
-            fail("The app and its core library come from different builds.")
+            launchFailure = "The app and its core library come from different builds."
+            return
         }
         guard let runtime = Runtime(argvJSON: HostPaths.argvJSON(bundle: .main)) else {
-            fail("See the log for details.")
+            launchFailure = "See the log for details."
+            return
         }
         self.runtime = runtime
+        guard let spec = runtime.menuSpec() else {
+            launchFailure = "The core library gave a menu bar Kelp can't read."
+            return
+        }
+        NSApp.mainMenu = MenuBar.make(spec, commands: runtime)
+        // 有选区时 Services 里的项可以用（TerminalView.validRequestor）。
+        NSApp.registerServicesMenuSendTypes([.string], returnTypes: [])
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if let launchFailure { fail(launchFailure) }
+        guard let runtime else { return }
         runtime.pushSystemState()
         guard let controller = runtime.openWindow(contentSize: NSSize(width: 1000, height: 640))
         else {
@@ -40,7 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         runtime.start()
     }
 
-    /// ⌘Q、Dock 的 Quit、注销都走这里。有任务在跑时 Rust 返回 later，弹确认框后再答复。
+    /// Dock 的 Quit、注销、关机走这里。有任务在跑时 Rust 返回 later，弹确认框后再答复。⌘Q 是菜单
+    /// 命令，Rust 问过以后发 QUIT，那时这里返回 now。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         runtime?.shouldTerminate() ?? .terminateNow
     }

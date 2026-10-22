@@ -159,4 +159,55 @@ final class RuntimeTests: XCTestCase {
         XCTAssertTrue(controller.takeCommandKeyUp(keyUp(.command)))
         XCTAssertFalse(controller.takeCommandKeyUp(keyUp([])), "passed on")
     }
+
+    // MARK: 菜单
+
+    /// 菜单栏的 JSON 来自真库：Swift 解得开、建得出来。⌘Q 走命令：Rust 在下一次 tick 执行，没有
+    /// 任务时直接发 QUIT，terminate 在之后的一轮调；按住 ⌘Q 的自动重复不执行。
+    func testTheMenuBarComesFromTheLibrary() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        controller.pushGeometry()
+        let spec = try XCTUnwrap(runtime.menuSpec())
+        let menu = MenuBar.make(spec, commands: runtime)
+        let appMenu = try XCTUnwrap(menu.items.first?.submenu)
+        XCTAssertEqual(appMenu.items.last?.title, "Quit \(spec.appName)")
+        XCTAssertEqual(appMenu.items.last?.tag, Int(spec.quit.id))
+        XCTAssertTrue(spec.menus.contains { $0.role == .window })
+        // 每一项都问得出来，随状态变的标题拷得出来；不认识的编号不能用、没有标题。
+        var titles: [String] = []
+        for case let .command(id, _, _, _) in spec.appItems + spec.menus.flatMap(\.items) {
+            if let title = runtime.validate(id).title { titles.append(title) }
+        }
+        XCTAssertTrue(titles.contains("Enter Full Screen"), "\(titles)")
+        XCTAssertFalse(runtime.validate(.max).enabled)
+        XCTAssertNil(runtime.validate(.max).title)
+
+        var quits = 0
+        runtime.terminate = { quits += 1 }
+        func spin(_ seconds: TimeInterval) {
+            let deadline = Date(timeIntervalSinceNow: seconds)
+            while quits == 0 && Date() < deadline {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+            }
+        }
+        runtime.perform(spec.quit.id, isRepeat: true)
+        runtime.tick()
+        spin(0.3)
+        XCTAssertEqual(quits, 0, "auto-repeat")
+        runtime.perform(spec.quit.id, isRepeat: false)
+        XCTAssertEqual(quits, 0, "runs on the next tick")
+        runtime.tick()
+        spin(2)
+        XCTAssertEqual(quits, 1)
+    }
+
+    /// 在前面的是终端窗口以外的窗口时，菜单命令告诉 Rust。没有 key window 不算。
+    func testOnlyOtherWindowsAreElsewhere() {
+        let terminal = NSWindow()
+        let other = NSWindow()
+        XCTAssertFalse(Runtime.isElsewhere(nil, terminals: [terminal]))
+        XCTAssertFalse(Runtime.isElsewhere(terminal, terminals: [terminal]))
+        XCTAssertTrue(Runtime.isElsewhere(other, terminals: [terminal]))
+    }
 }
