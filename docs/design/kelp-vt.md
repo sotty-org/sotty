@@ -606,7 +606,7 @@ cargo-fuzz（libFuzzer）的目标：
 | crate | `crates/kelp-vt`（解析器、Unicode 表）、`crates/kelp-vt-difftest`（差分框架），都是 `publish = false` |
 | vte fork | 导入一个 commit，P-1/P-2/P-3 各一个 commit，按 MIT 使用，改动处标 `Kelp:`。上游 31 个测试加新增 9 个，全部通过 |
 | 解析器微基准 | 见下表。【事实】实测，但机器 load average 8–17（其他会话在编译），误差约 ±15% |
-| Unicode | `tools/gen_unicode.py` 从 UCD 18.0 生成 56 KB 两级表（宽度、GCB、ExtPict、InCB、emoji 变体）。单个码点的宽度按 uucode 的公式算，和 libghostty（2027 关）逐码点一致，difftest `tests/widths.rs` 比较 U+00A0 以上的全部码点。grapheme 断字器通过官方 GraphemeBreakTest 全部 853 条。【事实】UCD 18 的 GB9c 不再要求 Linker 前面有 Consonant |
+| Unicode | `tools/gen_unicode.py` 从 UCD 18.0 生成 56 KB 两级表（宽度、GCB、ExtPict、InCB、emoji 变体）。单个码点的宽度按 uucode 的公式算，和 libghostty（2027 关）逐码点一致，difftest `tests/widths.rs` 比较 U+00A0 以上的全部码点。grapheme 断字器和 libghostty 一样把 Control、CR、LF 当 Other（uucode 的 grapheme_break_no_control，不用 GB3–GB5）：C0、C1 不进打印路径，剩下的是 U+00AD、U+200B 这类格式字符，组合字符要接在上面。官方 GraphemeBreakTest 853 条里跳过含这三类的 223 条，其余 630 条全过。【事实】UCD 18 的 GB9c 不再要求 Linker 前面有 Consonant |
 | 差分框架 | alacritty 和 libghostty 两个参照，归一化 dump 逐格比较（文本、宽字符、样式、软换行、光标含 pending wrap、alt screen、scrollback 行数）；支持按块回放 `.kelprec` |
 | 参照互比 | vt-bench 6 个负载：alacritty 和 libghostty **逐格完全一致**（比 vt-bench 原来只比文本更严格）。手写 19 个用例里 17 个一致，两处分歧和一处合成录制里的 reflow 分歧写进了 `divergences.toml` |
 
