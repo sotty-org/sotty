@@ -215,6 +215,42 @@ final class TextInputTests: XCTestCase {
 
     // MARK: IME_CANCEL
 
+    /// IME_CANCEL 之后 Rust 丢掉输入法的文字，直到 kelp_window_key_began。keyDown 要在交给输入法
+    /// 之前报，这次按键里的预编辑、提交才不会被丢；fn 按下也报（听写从它开始），别的修饰键不报
+    /// （⌘} 切 tab 后松开 ⌘ 就会解除屏蔽）。
+    func testEachKeyBeginsBeforeTheInputMethodSeesIt() {
+        recorder.logsBegan = true
+        let n = step {
+            press(event(45, "n")) {
+                $0.setMarkedText(
+                    "n", selectedRange: NSRange(location: 1, length: 0), replacementRange: Self.none)
+            }
+        }
+        XCTAssertEqual(n, ["began", "preedit n 1,0", "key n composing"])
+        // 拼音下的标点：只有提交，没有别的输入。
+        view.unmarkText()
+        let comma = step { press(event(43, ",")) { $0.insertText("，", replacementRange: Self.none) } }
+        XCTAssertEqual(comma, ["began", "key ，"])
+        func flags(_ code: UInt16, _ flags: NSEvent.ModifierFlags) -> NSEvent {
+            NSEvent.keyEvent(
+                with: .flagsChanged, location: .zero, modifierFlags: flags, timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: "",
+                charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+        }
+        XCTAssertEqual(step { window.sendEvent(flags(0x3F, .function)) }.first, "began", "fn down")
+        for (code, mods, name) in [
+            (UInt16(0x3F), NSEvent.ModifierFlags(), "fn up"), (0x37, .command, "⌘ down"),
+            (0x37, [], "⌘ up"), (0x3B, .control, "⌃ down"),
+            (0x37, [.function, .command], "⌘ down with fn held"),
+        ] {
+            recorder.began = 0
+            window.sendEvent(flags(code, mods))
+            XCTAssertEqual(recorder.began, 0, name)
+        }
+        // 不在 keyDown 里的提交（字符检视器）不算按键。
+        XCTAssertEqual(step { view.insertText("😀", replacementRange: Self.none) }, ["commit 😀"])
+    }
+
     func testCancellingIgnoresWhatTheInputMethodSendsMeanwhile() {
         view.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0), replacementRange: Self.none)
         view.discardMarkedText = { [unowned view] in

@@ -58,7 +58,7 @@ final class Runtime {
     /// 建窗口和它的渲染器，窗口还隐藏着。kelp_window_new 返回前已经派发了外观和背景色。
     func openWindow(contentSize: NSSize) -> TerminalWindowController? {
         guard let app else { return nil }
-        let controller = TerminalWindowController(contentSize: contentSize)
+        let controller = TerminalWindowController(contentSize: contentSize, runtime: self)
         let view = controller.view
         var config = kelp_window_config_s(
             surface_kind: UInt32(KELP_SURFACE_NSVIEW.rawValue),

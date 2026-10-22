@@ -16,7 +16,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     private var dialogs: DialogPresenter!
 
     /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
-    init(contentSize: NSSize) {
+    /// runtime 给对话框回报用。
+    init(contentSize: NSSize, runtime: Runtime?) {
         // 透明标题栏、内容铺满：标题栏这一条显示 Rust 画的 tab 栏；标题文字隐藏，但标题照样设，
         // Window 菜单和 Mission Control 要用（和 winit 前端一样，kelp-shell.md §2）。
         window = NSWindow(
@@ -42,13 +43,14 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             let taken = MainActor.assumeIsolated { self?.takeCommandKeyUp(event) ?? false }
             return taken ? nil : event
         }
-        dialogs = DialogPresenter(window: window) { [weak self] id, outcome in
-            // 窗口释放以后收起的 sheet 不再回报。
-            guard let handle = self?.handle else { return }
+        dialogs = DialogPresenter(window: window) { [weak runtime] id, outcome in
+            // 回报给 app，不经过窗口：窗口释放以后收起的 sheet 照样报，Rust 发现 id 对应的窗口
+            // 已经没了就丢掉。app 释放以后不再报。
+            guard let app = runtime?.app else { return }
             switch outcome {
-            case .confirmed: kelp_dialog_result(handle, id, UInt8(KELP_ANSWER_CONFIRM))
-            case .cancelled: kelp_dialog_result(handle, id, UInt8(KELP_ANSWER_CANCEL))
-            case .ended: kelp_sheet_ended(handle, id)
+            case .confirmed: kelp_dialog_result(app, id, UInt8(KELP_ANSWER_CONFIRM))
+            case .cancelled: kelp_dialog_result(app, id, UInt8(KELP_ANSWER_CANCEL))
+            case .ended: kelp_sheet_ended(app, id)
             }
         }
     }
@@ -141,6 +143,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     func imeCommit(_ text: String) {
         guard let handle else { return }
         text.withCString { kelp_window_ime_commit(handle, $0) }
+    }
+
+    func keyBegan() {
+        guard let handle else { return }
+        kelp_window_key_began(handle)
     }
 
     /// 本地 keyUp 监视器：这个窗口的 view 是第一响应者、按着 ⌘ 时，自己交给 view，返回 true

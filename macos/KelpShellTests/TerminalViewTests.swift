@@ -16,6 +16,9 @@ final class Recorder: TerminalInput {
     /// 按键、预编辑、提交按顺序记成一行行文字（TextInputTests 用）。
     var log: [String] = []
     var imeRect: NSRect?
+    var began = 0
+    /// 为 true 时 keyBegan 也记进 log（只有看先后的测试要）。
+    var logsBegan = false
 
     func key(_ key: KeyFields) {
         keys.append(key)
@@ -26,6 +29,10 @@ final class Recorder: TerminalInput {
         log.append(text.map { "preedit \($0) \(selected.location),\(selected.length)" } ?? "preedit clear")
     }
     func imeCommit(_ text: String) { log.append("commit \(text)") }
+    func keyBegan() {
+        began += 1
+        if logsBegan { log.append("began") }
+    }
     func mouseButton(press: Bool, button: UInt8, mods: UInt32, at point: CGPoint, clickCount: UInt8) {
         buttons.append((press, button, point, clickCount))
     }

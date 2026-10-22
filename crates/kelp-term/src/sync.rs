@@ -2,8 +2,11 @@
 // Copyright Alacritty contributors. Licensed under the Apache License, Version 2.0;
 // see pty/LICENSE-APACHE. Modified for Kelp; changes are marked "Kelp:".
 
+// Kelp: 模块文档换成了中文。上游是 "Synchronization types. Most importantly, a fair mutex is
+// included."
 //! 公平锁：PTY 线程和主线程共享内核时用（设计草案 §1.2）。
 
+// Kelp: 下面三个给计数的 Guard 用。
 use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
 
@@ -30,6 +33,7 @@ pub struct Guard<'a, T> {
     inner: MutexGuard<'a, T>,
 }
 
+// Kelp: Guard 的一部分。
 impl<'a, T> Guard<'a, T> {
     fn new(inner: MutexGuard<'a, T>) -> Self {
         if cfg!(debug_assertions) {
@@ -39,6 +43,7 @@ impl<'a, T> Guard<'a, T> {
     }
 }
 
+// Kelp: Guard 的一部分。
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         if cfg!(debug_assertions) {
@@ -47,6 +52,7 @@ impl<T> Drop for Guard<'_, T> {
     }
 }
 
+// Kelp: Guard 的一部分。
 impl<T> Deref for Guard<'_, T> {
     type Target = T;
 
@@ -55,6 +61,7 @@ impl<T> Deref for Guard<'_, T> {
     }
 }
 
+// Kelp: Guard 的一部分。
 impl<T> DerefMut for Guard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.inner

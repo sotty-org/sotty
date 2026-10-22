@@ -153,6 +153,45 @@ pub trait Host {
     fn clipboard_write(&mut self, text: String);
 }
 
+/// Session 手里的 [`Host`]：每次调用前断言这个线程没拿着终端内核的锁（debug 构建）。Swift 外壳在
+/// 同步回调里拿着锁的话会卡住 PTY 线程，所以放在 Session 调 Host 的地方，appcore 自己的测试
+/// （用的是假 Host）也能查到。
+pub(crate) struct Unlocked(pub(crate) Box<dyn Host>);
+
+impl Unlocked {
+    fn host(&mut self, what: &str) -> &mut dyn Host {
+        debug_assert_eq!(
+            kelp_term::sync::held_here(),
+            0,
+            "Host::{what} called while holding a terminal lock"
+        );
+        &mut *self.0
+    }
+}
+
+impl Host for Unlocked {
+    fn clipboard_snapshot(&mut self) -> ClipboardSnapshot {
+        self.host("clipboard_snapshot").clipboard_snapshot()
+    }
+
+    fn clipboard_read_text(&mut self) -> Option<String> {
+        self.host("clipboard_read_text").clipboard_read_text()
+    }
+
+    fn clipboard_read_file_urls(&mut self) -> Vec<PathBuf> {
+        self.host("clipboard_read_file_urls")
+            .clipboard_read_file_urls()
+    }
+
+    fn clipboard_png_reader(&mut self) -> PngReader {
+        self.host("clipboard_png_reader").clipboard_png_reader()
+    }
+
+    fn clipboard_write(&mut self, text: String) {
+        self.host("clipboard_write").clipboard_write(text);
+    }
+}
+
 impl std::fmt::Debug for WindowEffect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -408,5 +447,47 @@ mod tests {
             |f| &mut f.effects,
             |f, _| EffectQueue::drain(f, |f| &mut f.effects, |_, _| {}),
         );
+    }
+
+    struct Quiet;
+
+    impl Host for Quiet {
+        fn clipboard_snapshot(&mut self) -> ClipboardSnapshot {
+            ClipboardSnapshot {
+                change_count: None,
+                kinds: crate::paste::ClipboardKinds::empty(),
+            }
+        }
+        fn clipboard_read_text(&mut self) -> Option<String> {
+            None
+        }
+        fn clipboard_read_file_urls(&mut self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn clipboard_png_reader(&mut self) -> PngReader {
+            Box::new(|| Ok(None))
+        }
+        fn clipboard_write(&mut self, _: String) {}
+    }
+
+    /// 放了锁就能调。
+    #[test]
+    fn the_host_can_be_called_without_a_terminal_lock() {
+        let mut host = Unlocked(Box::new(Quiet));
+        let core = kelp_term::sync::FairMutex::new(());
+        drop(core.lock());
+        host.clipboard_write("x".into());
+        assert_eq!(host.clipboard_read_text(), None);
+    }
+
+    /// 拿着终端内核的锁调 Host：debug 构建当场 panic。
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "Host::clipboard_write called while holding a terminal lock")]
+    fn calling_the_host_under_a_terminal_lock_panics() {
+        let mut host = Unlocked(Box::new(Quiet));
+        let core = kelp_term::sync::FairMutex::new(());
+        let _held = core.lock();
+        host.clipboard_write("x".into());
     }
 }

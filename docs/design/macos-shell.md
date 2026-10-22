@@ -314,15 +314,27 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 - `kelp_app_free` 不能在效果回调里调；`QUIT` 收到后投到下一轮 run loop 再释放。
 - 【已做】第二组（手动验收之前，ABI 版本 2；kelp-f6 同意，2026-10-22）：
   - `SHOW_DIALOG` 的数据是 `kelp_dialog_s{id, json}`。JSON 有两种：确认框 `{"kind":"confirm","title","body","confirm","cancel"}`，提示 `{"kind":"notice","title","body"}`。
-  - sheet 收起时回报：确认框调 `kelp_dialog_result(win, id, answer)`，提示调 `kelp_sheet_ended(win, id)`。这两个函数只往主线程队列发消息，任何回调里都能调，包括挂不上 sheet 时在 `SHOW_DIALOG` 的效果回调里当场回报。
+  - sheet 收起时回报：确认框调 `kelp_dialog_result(app, id, answer)`，提示调 `kelp_sheet_ended(app, id)`（ABI 3 起传 app，见下一条）。这两个函数只往主线程队列发消息，任何回调里都能调，包括挂不上 sheet 时在 `SHOW_DIALOG` 的效果回调里当场回报。
   - `DISMISS_DIALOG` 的数据是 `data.id`。kelp-ffi 发出它以后，替 Swift 报一次取消，和 winit 前端的做法一样。
   - `kelp_app_should_terminate`：问过了（发过 `QUIT`）或者没有任务在跑时，返回 NOW；否则返回 LATER，确认框和 `REPLY_TERMINATE` 都在调用返回之后的 tick 里发。
     - 【事实】Apple 文档：返回 LATER 后，AppKit 在 `NSModalPanelRunLoopMode` 里跑 run loop（`NSApplication.TerminateReply.terminateLater` 页）。
     - 【事实】Cocoa 的 common modes 默认包含 default、modal、event tracking 三种（《Threading Programming Guide》Run Loops 一章）。
     - 所以 wakeup 的 source 和 tick 的定时器要注册在 common modes 上，头文件里写了。
   - `kelp_window_close_requested`：转给 `Session::close_requested`。
+- 【已做】afb 复查第二轮的建议（ABI 版本 3；kelp-f6 同意，2026-10-22）：
+  - 只往队列发消息的函数传 app 和 id，作用在某个窗口上的同步调用才传 window：`kelp_dialog_result(app, id, answer)`、`kelp_sheet_ended(app, id)`。窗口释放以后 sheet 的完成回调晚到时，不会用到已经释放的窗口句柄；id 对应的窗口已经不在时 Session 丢掉，记 debug：这是预期的路径（afb 复查 IME 那组时指出 warn 太吵）。
+  - `kelp_window_free` 时窗口上挂着的确认按取消回答（`Session::detach_window`），等着答复的系统退出在返回前收到 `REPLY_TERMINATE(false)`。以前确认连同窗口一起丢掉，AppKit 会一直等 LATER 的答复。kelp-ffi 的 `App::detach_window` 先处理一次主线程队列：用户刚点了确认、`kelp_dialog_result` 还在队列里时按用户的回答，不当成取消（afb 复查 IME 那组时指出）。
+  - 持锁断言下放到 appcore：Session 手里的 Host 包一层 `host::Unlocked`，每次调用前断言这个线程没拿着终端内核的锁，appcore 自己的测试也能查到。kelp-ffi 里的断言保留。
+- 【已做】afb 复查 IME 那组的建议（ABI 版本 4；kelp-f6 同意，2026-10-22）：
+  - kelp-ffi 派发 `IME_CANCEL` 之前关上这个窗口的 `kelp_window_ime_preedit` 和 `kelp_window_ime_commit`，之后来的都丢掉，到恢复点再开。恢复点：新增的 `kelp_window_key_began(win)`（Swift 在 keyDown 的 interpretKeyEvents 之前调；flagsChanged 只在 fn 按下时调，给听写用）、`kelp_window_set_focus(true)`、鼠标按下。恢复时丢过的话记一条 debug，只记次数。
+  - 恢复点放在 keyDown 开头，不用"下一次 `kelp_window_key`"：Swift 先 interpretKeyEvents 再调 `kelp_window_key`，新组字的第一下 setMarkedText 会被丢；输入法在 keyDown 里直接插入标点时 Swift 只调 commit、不调 `kelp_window_key`，屏蔽就一直不解除。
+  - flagsChanged 起初每次都算恢复点，afb 复查时指出：IME_CANCEL 多半来自 ⌘T、⌘{、⌘}，松开 ⌘ 就解除的话 Rust 这层只挡住一百毫秒左右，按 Shift 让输入法上屏的残留字母还会进新 tab。改成只有 fn 按下（keyCode 0x3F 且带 `.function`）才算，由 Swift 判断，ABI 不变（kelp-f6 定，kelp-e2 提的写法）。
+  - 代价【推断，没测】：不经过恢复点的插入在取消后第一次会被丢：字符检视器；听写快捷键改成按两下 Control 或 Command 时的听写。漏调 `key_began` 的后果是输入法的输入一直被丢，直到拿到焦点或鼠标按下。都写在头文件 `IME_CANCEL` 的注释里。kelp-e2 在手动清单里加两步：第三方输入法组字到一半按 ⌘} 切 tab；切 tab 后直接用字符检视器。
+  - Swift 侧（`TextInput.swift`、`TerminalView.swift`、`KeyTranslation.isFunctionKeyPress`）：`keyDownWithInputMethod` 在取到按键字段之后、`interpretKeyEvents` 之前调 `kelp_window_key_began`；`flagsChanged` 只在 fn 按下时调。
+    - 【实测】`testEachKeyBeginsBeforeTheInputMethodSeesIt`：keyDown 里的顺序是 began、预编辑、按键；只有提交的标点也先 began；fn 按下记一次；松开 fn、按下和松开 ⌘、按下 ⌃、按着 fn 时按 ⌘ 都不记；keyDown 以外的提交不记。变异 bar57 共 6 处，各自都让这个测试失败：keyDown 不调、调在 `interpretKeyEvents` 之后、flagsChanged 不调、任何 flagsChanged 都调、松开 fn 也调、按着 fn 时别的修饰键也调。【限制】窗口控制器里转给 `kelp_window_key_began` 的那行没有测试覆盖，原因同第三组。
+  - 头文件里 Ghostty kitty 编码的引用补上 `key_encode.zig:225-232`（文字里有控制字符或开着 report_all 时走的分支，同样原样写出）。
   - Swift 侧（`macos/KelpShell/Dialog.swift`、`Runtime.swift`）：
-    - 挂不上就当场回报（确认框按取消）：窗口不在屏幕上也没有最小化、挂着别人的 sheet、JSON 不对。窗口释放以后收起的 sheet 不再回报。
+    - 挂不上就当场回报（确认框按取消）：窗口不在屏幕上也没有最小化、挂着别人的 sheet、JSON 不对。回报传 app 句柄，不传窗口：窗口释放以后收起的 sheet 照样回报，Rust 发现 id 对应的窗口已经没了就丢掉；app 释放以后不再回报。
     - 挂着的是自己刚收起的 sheet（DISMISS 之后、或者用户刚点了按钮，收起动画还没完）时，新来的先记下，等完成回调或 `didEndSheet` 通知时再挂（ac9 复查：否则挂着粘贴确认时按 ⌘Q，退出确认会被当场答成不退）。
     - `TITLEBAR_PRESS` 的拖动和双击缩放也放到下一轮：`performDrag` 可能要等拖完才返回，在派发里调的话拖动期间效果都排在后面，期间跑到的 `QUIT` 块会在派发途中释放 app。
     - `QUIT`、`REPLY_TERMINATE` 和帧请求都用 `CFRunLoopPerformBlock` 投到 common modes 的下一轮：不在派发途中释放 app，返回 LATER 以后 modalPanel mode 里也能跑。
@@ -332,7 +344,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - 不加草案里的 `kelp_window_ime_rect` 查询：Swift 记下最近一次 `SET_IME_RECT`，在 firstRect 里用。这个矩形有预编辑时是插入点所在的格子，没有时是光标格子，每帧画完后才算。所以 setMarkedText 之后马上来的 firstRect 拿到的是上一帧的位置：第一次输入时是光标格子，也就是预编辑开始的地方。
   - selectedRange 原样传 UTF-16 的值，由 Rust 换成字节偏移：越界的截到末尾，NSNotFound 时插入点在末尾，落在代理对中间的往前取整。replacementRange 不传，因为终端里没有可以替换的已提交文本。
   - commit 的文字原样写给 pane：换行就是回车，不加 bracketed paste。【事实】Ghostty 也是这样：`insertText` 把提交的文字当作按键发出（SurfaceView_AppKit.swift:2120-2123，Ghostty 765ea37a），编码器在 legacy 和 kitty 模式下都直接写 UTF-8（key_encode.zig:549、197-200）。kelp-vt 的 `encode_text` 也是原样写，所以没有差异要登记。
-  - IME_CANCEL：Rust 已经清掉了预编辑。约定 Swift 在 discardMarkedText 期间忽略输入法同步回调的 setMarkedText 和 insertText，对应 winit 前端的 `ime_suppressed`。
+  - IME_CANCEL：Rust 已经清掉了预编辑。约定 Swift 在 discardMarkedText 期间忽略输入法同步回调的 setMarkedText 和 insertText。这比 winit 前端的 `ime_suppressed` 窄（winit 一直挡到 Ime::Disabled），第三方输入法在 discard 之后异步调 insertText 就挡不住，所以 ABI 4 在 Rust 侧另加了一层（见下面 afb 复查第二轮那一条）。
   - Swift 侧（`macos/KelpShell/TextInput.swift`，流程的结构参照 Ghostty 765ea37a 的 SurfaceView_AppKit.swift，只借鉴做法）：
     - keyDown 先交给 `interpretKeyEvents`，期间输入法的 `insertText` 先攒起来，返回后按输入法做了什么决定交什么：
       - 按键前在组字、这次又攒到文字（拼音的空格、日文的回车提交）：攒到的文字逐个 `kelp_window_ime_commit`，键本身不交。提交以后还在组字（韩文在音节交界处先提交 한、再开始组 ㄱ）时，再报一次预编辑：Rust 的 commit 会先清掉预编辑（ac9 复查）。【事实】清掉再重设都在这次 keyDown 里，`ime_commit` 和 `ime_preedit` 只设 `frame_wanted`（session.rs 的 `redraw`），下一帧才画，不会闪。只有 ↓ → ↑ 和带修饰键的 ← 再交一次按键，韩文输入法按方向键时先提交再移动；不带修饰键的 ← 不交，Ghostty 记录 AppKit 已经处理了。
@@ -428,7 +440,7 @@ Rust 调 Swift（`trait Host`，C 侧是 `kelp_host_s` 里的函数指针，§3.
 - 结果回来时重新校验前提（比如要关的 tab 还在不在），不成立就当取消。tab 关掉时，针对它的确认（关它、往里粘贴、给它改名）收起，按取消处理；切走 tab 时撤掉粘贴确认。
 - 退出确认也走这条路：`applicationShouldTerminate` 返回 `.terminateLater`，Rust 用排队效果 `REPLY_TERMINATE{ok}` 回复。
 - 只是告知的提示（配置问题、缺字体、GPU 丢失、Settings 打不开、移动 tab 失败）和确认框排同一个队：一个窗口一次只挂一个 sheet，前端收起时回报，Rust 再发下一个，不依赖 AppKit 怎么排 sheet。同一种提示还在排队时用新的内容换掉旧的；正在显示的不动。
-- 回报的约定：确认框只经 `kelp_dialog_result(win, id, …)` 回报，提示只经 `kelp_sheet_ended(win, id)` 回报；用 `kelp_sheet_ended` 回报确认框是前端的错，debug 构建断言。sheet 的 id 在整个进程里递增，多窗口时 (窗口, id) 也不会撞号。
+- 回报的约定：确认框只经 `kelp_dialog_result(app, id, …)` 回报，提示只经 `kelp_sheet_ended(app, id)` 回报；用 `kelp_sheet_ended` 回报确认框是前端的错，debug 构建断言。sheet 的 id 在整个进程里递增，多窗口时 (窗口, id) 也不会撞号。
 - 确认在问时（正在显示或者在排队）不接受新的粘贴，记一条 debug：sheet 是 key window，菜单不会拦 Paste，不拦的话有风险的粘贴会换掉正在问的确认（换掉系统的退出就等于答复不退），没风险的会直接写进 sheet 后面的程序。改名输入框里的 ⌘V 走输入框自己的 `paste:`，不受影响。
 - 日志和 Debug 里不打粘贴原文、链接全文和改名的标题：粘贴、标题只给字节数，链接只给 scheme 和长度（`sanitize::uri_for_log`）。
 - 状态机在 appcore 的 `dialog`（`Sheets`），winit 前端已经接上（第 0 阶段第 6 步）。
@@ -983,7 +995,8 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - dead key：用 U.S. International – PC 键盘，按 `'` 再按 `e`，出现 é。只装了 U.S. 的话改用右 Option：右⌥E 再按 E。配置把右 Option 也当 Alt 时跳过这一步。
   - 组字时切 tab（IME_CANCEL）：开两个 tab，在一个里用拼音打 `nihao`，不选候选，按切 tab 的快捷键。候选窗消失，两个 tab 里都没有出现"你好"或 `nihao`；回到原来的 tab 打字一切正常。粘贴也做一次：组字中按 ⌘V，组字被取消，只粘贴剪贴板的内容。这一步用来确认真实输入法在 `discardMarkedText` 期间有没有回调：有回调但被忽略时，结果和上面一样；如果某个 tab 里出现了被取消的文字，记下是哪个输入法。
   - 第三方输入法（搜狗、微信输入法，装了哪个用哪个）组字到一半时按 ⌘} 切 tab：被取消的文字不会落进新 tab，也不会留在原来的 tab。第三方输入法可能在 `discardMarkedText` 之后异步提交，这一步看的就是这种情况。
-  - 组字时切 tab 以后先不打字，直接用字符检视器插入一个 emoji：记下 emoji 有没有出现。【推断】Rust 要等到下一次按键（`kelp_window_key_began`）、窗口重新拿到焦点或者鼠标按下，才停止丢弃输入法的提交，所以这一次插入可能被丢掉。这是已知的代价，比被取消的字落进别的 tab 轻；`key_began` 接上以后才有这个行为。
+  - 组字时切 tab 以后先不打字，直接用字符检视器插入一个 emoji：记下 emoji 有没有出现。【推断】Rust 要等到下一次按键（`kelp_window_key_began`）、窗口重新拿到焦点或者鼠标按下，才停止丢弃输入法的提交，所以这一次插入可能被丢掉。这是已知的代价，比被取消的字落进别的 tab 轻。
+  - 听写（系统设置里打开了的话）：组字时切 tab 以后先不打字，直接按 fn 听写，说的话出现在新 tab 里。再把听写快捷键改成"按两下 Control"做一次：【推断】第一次听写的文字会被丢，记下实际结果。
   - 长按字母：在提示符后按住 `a` 两秒，连续打出一串 `a`，不弹重音字符的选择框。
   - ⌘ 组合键松开：`printf '\e[>3u'; cat -v` 打开 kitty 键盘协议（报告按下和松开），按一下 ⌘J，应该看到两段序列，第二段带 `:3`（松开）；⌃C 结束后跑 `printf '\e[<u'` 恢复。【待验证】⌘J 没有被 Kelp 占用。
 

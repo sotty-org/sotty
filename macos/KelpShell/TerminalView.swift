@@ -22,6 +22,9 @@ protocol TerminalInput: AnyObject {
     func imeCommit(_ text: String)
     /// 最近一次 SET_IME_RECT：点，原点在 view 左上角。
     var imeRect: NSRect? { get }
+    /// 一次按键开始了（keyDown 在交给输入法之前；flagsChanged 只在 fn 按下时）：Rust 在 IME_CANCEL
+    /// 之后丢掉输入法的文字，到这里才停。
+    func keyBegan()
 }
 
 final class TerminalView: NSView {
@@ -81,7 +84,12 @@ final class TerminalView: NSView {
 
     override func keyDown(with event: NSEvent) { keyDownWithInputMethod(event) }
     override func keyUp(with event: NSEvent) { sendKey(event) }
-    override func flagsChanged(with event: NSEvent) { sendKey(event) }
+    override func flagsChanged(with event: NSEvent) {
+        if KeyTranslation.isFunctionKeyPress(event) {
+            input?.keyBegan()
+        }
+        sendKey(event)
+    }
 
     func sendKey(_ event: NSEvent) {
         if let fields = KeyTranslation.fields(for: event) {

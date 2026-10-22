@@ -12,6 +12,9 @@
  * - 同步回调（clipboard_*）在 Rust 借用内部状态期间调用：里面不能调回 kelp_*，也不能转
  *   run loop。debug 构建检测到就 panic。kelp_dialog_result 和 kelp_sheet_ended 例外：它们只往
  *   队列里发消息，任何回调里都可以调。
+ * - 句柄：只往队列里发消息的函数传 app（kelp_app_t）和 id，作用在某个窗口上的同步调用才传
+ *   window（kelp_window_t）。这样窗口释放以后迟到的回报（sheet 的完成回调等）不会用到已经
+ *   释放的窗口句柄；id 对应的窗口已经不在时 Rust 记 warn 后丢掉。
  * - 传进来的指针（字符串、结构体）只在这次调用期间有效，Rust 要用会自己拷贝。效果里的指针只在
  *   这次 effect 回调期间有效。
  * - 枚举值和结构体只追加、不重排。改了 ABI 就加 KELP_ABI_VERSION。
@@ -29,7 +32,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 3
+#define KELP_ABI_VERSION 4
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -111,9 +114,25 @@ typedef enum {
     KELP_EFFECT_SET_IME_RECT = 16,
     /* 窗口：取消组字（切走 tab、关掉 pane 时）。Rust 已经清掉了预编辑，Swift 调
      * inputContext.discardMarkedText、清掉自己存的 marked text，不用再调
-     * kelp_window_ime_preedit。约定：discardMarkedText 期间输入法同步回调的 setMarkedText 和
-     * insertText 都忽略（用一个标志包住这次调用）：那是被取消的组字，交给 Rust 会落进切换后
-     * 的 tab。 */
+     * kelp_window_ime_preedit。之后输入法再给的预编辑和提交是被取消的那次组字的，交给 Rust
+     * 会落进切换后的 tab，两层挡住：
+     * - Swift：discardMarkedText 期间输入法同步回调的 setMarkedText 和 insertText 都忽略（用一个
+     *   标志包住这次调用）。
+     * - Rust：派发这个效果之前就关上这个窗口的 kelp_window_ime_preedit 和
+     *   kelp_window_ime_commit，丢掉（第三方输入法可能在 discard 之后异步再调 insertText），
+     *   到下面的恢复点再开：kelp_window_key_began（keyDown；flagsChanged 只在 fn 按下时）、
+     *   kelp_window_set_focus(true)、kelp_window_mouse_button 的按下。恢复时丢过的话记一条
+     *   debug，只记次数。别的修饰键不算恢复点：IME_CANCEL 多半来自 ⌘T、⌘{、⌘}，松开 ⌘ 就
+     *   解除的话只挡得住按着 ⌘ 的那一会儿；按 Shift 让输入法上屏的残留字母也是被取消的那次
+     *   组字的，同样要挡。新的组字总是从 keyDown 开始。
+     * 代价：不经过这些恢复点的插入，在取消之后的第一次会被丢掉。【推断，没测】
+     * - 字符检视器：面板不会成为 key window，点 emoji 也不让 view 收到鼠标按下，所以"组字时
+     *   切 tab、接着不打字直接用字符检视器"会丢这一次。
+     * - 听写的快捷键改成"按两下 Control"或"按两下 Command"时不经过 fn，"组字时切 tab、接着
+     *   不打字直接这样听写"的第一次提交同样会丢。
+     * Swift 漏调 kelp_window_key_began 的话，取消组字以后输入法的输入一直被丢，直到窗口重新拿
+     * 到焦点或者鼠标按下。
+     * winit 前端的 ime_suppressed 不一样：它从取消一直挡到 winit 发 Ime::Disabled。 */
     KELP_EFFECT_IME_CANCEL = 17,
     /* 窗口：view 上的 tooltip。data.string，ptr 为 NULL 时去掉。只在变化时发。 */
     KELP_EFFECT_SET_TOOLTIP = 18,
@@ -350,7 +369,9 @@ typedef struct {
 kelp_window_t kelp_window_new(kelp_app_t app, const kelp_window_config_s *cfg, void *win_ud);
 /* 同步释放渲染器。返回后不会再有带这个 win_ud 的回调，view 可以释放了。在
  * windowWillClose 里调。效果回调里可以调；同步回调里不行（渲染器放不掉）：debug 构建 panic，
- * release 构建 abort。 */
+ * release 构建 abort。先处理队列里已经到的消息：用户刚点了确认、kelp_dialog_result 还在队列
+ * 里时，按用户的回答。之后窗口上还挂着的确认按取消回答：等着答复的系统退出在返回前收到
+ * REPLY_TERMINATE（在效果回调里调时，由外层这次派发接着发）。 */
 void kelp_window_free(kelp_window_t win);
 void *kelp_window_userdata(kelp_window_t win);
 
@@ -390,11 +411,13 @@ void kelp_window_close_requested(kelp_window_t win);
 
 /* 确认框收起了，answer 是 KELP_ANSWER_*（不认识的值按取消）。sheet 的完成回调里调，挂不上时
  * 在 SHOW_DIALOG 的效果回调里调。只往队列里发消息，不碰内部状态，所以任何回调里都可以调；
- * Rust 在下一次 tick 处理，接着可能发下一个 SHOW_DIALOG。 */
-void kelp_dialog_result(kelp_window_t win, uint64_t id, uint8_t answer);
-/* 提示收起了。和 kelp_dialog_result 一样只发消息。用它回报确认框是 Swift 的错，debug 构建在
- * 下一次 tick 时 panic。 */
-void kelp_sheet_ended(kelp_window_t win, uint64_t id);
+ * Rust 在下一次 tick 处理，接着可能发下一个 SHOW_DIALOG。窗口释放以后也可以调：
+ * kelp_window_free 时挂着的确认 Rust 已经按取消回答了（系统发起的退出答复不退），迟到的回报
+ * Rust 记 warn 后丢掉。 */
+void kelp_dialog_result(kelp_app_t app, uint64_t id, uint8_t answer);
+/* 提示收起了。和 kelp_dialog_result 一样只发消息，窗口释放以后也可以调。用它回报确认框是
+ * Swift 的错，debug 构建在下一次 tick 时 panic。 */
+void kelp_sheet_ended(kelp_app_t app, uint64_t id);
 
 /* 窗口是不是 key window（windowDidBecomeKey / DidResignKey）。 */
 void kelp_window_set_focus(kelp_window_t win, bool focused);
@@ -462,13 +485,24 @@ void kelp_window_ime_preedit(kelp_window_t win, const char *text, uint64_t sel_l
  * 符号面板、听写）。keyDown 里不组字时的 insertText 走 kelp_window_key 的 text，不调这里。
  * Rust 先清掉预编辑，把视口滚到底，再把文字的字节原样写给活动 pane：不当作按键，不走快捷键，
  * 也不按粘贴处理（不加 bracketed paste）。所以文字里的换行就是回车，shell 会执行这一行；
- * Ghostty 也是原样发（src/input/key_encode.zig 的 legacy、kitty 都直接写 UTF-8）。
+ * Ghostty 也是原样发（765ea37a 的 src/input/key_encode.zig：legacy 和 kitty 都直接写
+ * UTF-8，197-200、549；文字里有控制字符或者开着 report_all 时 kitty 走的是 225-232，没有对应
+ * 键的纯文字事件同样原样写出）。
  * NULL、空串、不是 UTF-8 时什么也不做。
  *
  * 这两个函数和别的输入一样：可以在效果回调里调（效果排在队尾，不嵌套派发），不能在同步回调
  * （clipboard_*）里调。
  */
 void kelp_window_ime_commit(kelp_window_t win, const char *text);
+
+/*
+ * 一次按键开始了。keyDown 里在 KeyTranslation 之后、interpretKeyEvents 之前调，
+ * KeyTranslation 给不出字段、直接 return 的按键不调。flagsChanged 只在 fn 按下时调（keyCode
+ * 为 0x3F，即 kVK_Function，地球键也是它；并且 modifierFlags 含 .function）：听写从这里开始。
+ * 别的修饰键的按下和松开、松开 fn 都不调。现在只用来结束 IME_CANCEL 之后的屏蔽（见
+ * IME_CANCEL），不交给终端。
+ */
+void kelp_window_key_began(kelp_window_t win);
 
 typedef enum {
     KELP_MOUSE_RELEASE = 0,

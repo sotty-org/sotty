@@ -95,6 +95,11 @@ struct WindowEntry {
     scale: f64,
     /// 上次交给 Session 的指针位置（像素），丢掉不到 1 像素的移动用。
     pointer: Option<(f64, f64)>,
+    /// IME_CANCEL 之后关上，到恢复点（[`App::reopen_ime`]）再开：这期间输入法的预编辑和提交
+    /// 是被取消的那次组字的，交给 Session 会落进切换后的 tab（`include/kelp.h` 的 IME_CANCEL）。
+    ime_closed: bool,
+    /// 关着期间丢掉的预编辑和提交的次数，恢复时记一条 debug（只记次数）。
+    ime_dropped: u32,
 }
 
 pub struct App {
@@ -244,6 +249,38 @@ impl App {
         out
     }
 
+    fn close_ime(&self, id: WindowId) {
+        if let Some(w) = self.windows.borrow_mut().iter_mut().find(|w| w.id == id) {
+            w.ime_closed = true;
+        }
+    }
+
+    /// 输入法的预编辑、提交能不能交给 Session。IME_CANCEL 之后、恢复点之前不能，记一次丢弃。
+    pub fn ime_open(&self, id: WindowId) -> bool {
+        let mut windows = self.windows.borrow_mut();
+        let Some(w) = windows.iter_mut().find(|w| w.id == id) else {
+            return true;
+        };
+        if w.ime_closed {
+            w.ime_dropped += 1;
+        }
+        !w.ime_closed
+    }
+
+    /// 恢复点：key_began（keyDown、flagsChanged 开头）、窗口拿到焦点、鼠标按下。
+    pub fn reopen_ime(&self, id: WindowId) {
+        if let Some(w) = self.windows.borrow_mut().iter_mut().find(|w| w.id == id) {
+            if w.ime_dropped > 0 {
+                debug!(
+                    "dropped {} input method updates after a cancel",
+                    w.ime_dropped
+                );
+            }
+            w.ime_closed = false;
+            w.ime_dropped = 0;
+        }
+    }
+
     pub fn is_dispatching(&self) -> bool {
         self.dispatching.get()
     }
@@ -319,15 +356,24 @@ impl App {
             ud,
             scale,
             pointer: None,
+            ime_closed: false,
+            ime_dropped: 0,
         });
         self.flush();
         Some(id)
     }
 
-    /// 同步放掉窗口的渲染器（`kelp_window_free`）。之后给它的效果丢掉。
+    /// 同步放掉窗口的渲染器（`kelp_window_free`）。之后给它的效果丢掉。窗口上挂着的确认
+    /// Session 按取消回答，系统发起的退出因此有一个 REPLY_TERMINATE，当场派发。
     pub fn detach_window(&self, id: WindowId) {
-        self.with_session((), |s| s.detach_window(id));
+        // 先处理已经到的消息：用户刚点了确认、kelp_dialog_result 还在队列里时，按用户的回答，
+        // 不被 detach 当成取消。
+        self.with_session((), |s| {
+            s.process_main_queue();
+            s.detach_window(id);
+        });
         self.windows.borrow_mut().retain(|w| w.id != id);
+        self.settle();
     }
 
     /// 后台线程的消息、到点的定时事情、每轮的同步（`kelp_app_tick`）。返回距下次醒来的时间。
@@ -437,8 +483,11 @@ impl App {
     }
 
     fn emit(&self, effect: &Effect) {
-        if let Effect::App(AppEffect::Quit) = effect {
-            self.quitting.set(true);
+        match effect {
+            Effect::App(AppEffect::Quit) => self.quitting.set(true),
+            // 先关上再交给 Swift：discardMarkedText 期间输入法同步回调进来的也挡住。
+            Effect::Window(id, WindowEffect::ImeCancel) => self.close_ime(*id),
+            _ => {}
         }
         self.deliver(effect);
         // dialog::Effect::Dismiss 的约定：收起以后自己回报一次取消，不等 Swift 的完成回调，回调
@@ -729,6 +778,8 @@ mod tests {
             ud: std::ptr::null_mut(),
             scale: 2.0,
             pointer: None,
+            ime_closed: false,
+            ime_dropped: 0,
         });
         NESTED.set(Some((&raw const app, id)));
         app.call_window(id, (), |s, _| {
