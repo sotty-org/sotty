@@ -89,7 +89,8 @@ unsafe impl GlobalAlloc for BigAlloc {
                 match new_len {
                     Some(n) if Some(n) == old_len => ptr,
                     Some(n) if Some(n) < old_len => {
-                        // 缩小：原地还掉尾部的页。
+                        // 缩小：原地还掉尾部的页。尾部交给了后台线程、还没还掉时又变大，`extend` 接
+                        // 不上（尾部还映射着），一定会搬家：结果正确，只是多一次拷贝。
                         // SAFETY: `[ptr + n, ptr + old_len)` 是这块映射的尾部，按页对齐，调用方不再用它。
                         unsafe { reclaim::release(ptr.add(n), layout.size() - n) };
                         ptr
@@ -418,6 +419,13 @@ mod tests {
         }
     }
 
+    /// 这些测试一个一个跑。好几个测试要看某个地址还映射着没有（`mapped_at`），并行时别的测试可能刚好把
+    /// 刚还掉的地址映射走，结果时对时错（加了 `a_missed_extend_returns_what_it_mapped` 以后，15 轮里错了 6 轮）。
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn layout(size: usize, align: usize) -> Layout {
         Layout::from_size_align(size, align).unwrap()
     }
@@ -446,6 +454,7 @@ mod tests {
 
     #[test]
     fn alloc_and_dealloc_on_both_sides_of_the_line() {
+        let _serial = serial();
         for size in SIZES {
             let l = layout(size, 8);
             // SAFETY: 大小非零；用完按同一个 layout 释放。
@@ -465,6 +474,7 @@ mod tests {
 
     #[test]
     fn alloc_zeroed_is_zero_on_both_sides() {
+        let _serial = serial();
         for size in SIZES {
             let l = layout(size, 8);
             // SAFETY: 同上。
@@ -480,6 +490,7 @@ mod tests {
     /// 所有大小两两组合 realloc：内容保留到较短的那个长度，之后的块在它新大小该在的那一边，释放正常。
     #[test]
     fn realloc_keeps_contents_across_the_line_both_ways() {
+        let _serial = serial();
         let sizes = [
             1,
             4096,
@@ -514,6 +525,7 @@ mod tests {
     /// 页内缩小、变大都原地；缩到少几页时原地还掉尾部。
     #[test]
     fn big_realloc_within_the_pages_stays_in_place() {
+        let _serial = serial();
         let page = pages::size();
         let l = layout(3 * BIG, 8);
         // SAFETY: 同上。
@@ -538,6 +550,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn extend_never_maps_over_existing_pages() {
+        let _serial = serial();
         let p = pages::map(BIG);
         assert!(!p.is_null());
         if !pages::extend(p, BIG, 2 * BIG) {
@@ -555,11 +568,70 @@ mod tests {
         }
     }
 
+    /// 要接的那段只有一部分被占（原块后面空一页，再后面是别人的映射）：同样不接，别人的映射不动。
+    #[cfg(unix)]
+    #[test]
+    fn extend_never_maps_over_a_partial_overlap() {
+        let _serial = serial();
+        let page = pages::size();
+        let p = pages::map(BIG + 2 * page);
+        assert!(!p.is_null());
+        // SAFETY: `[p, p + BIG + 2 * page)` 是刚映射的。还掉中间一页，最后一页当作"别人的映射"。
+        unsafe {
+            pages::unmap(p.add(BIG), page);
+            let other = p.add(BIG + page);
+            fill(other, page, 9);
+            assert!(!pages::extend(p, BIG, BIG + 2 * page), "后半段被占了");
+            check(other, page, 9);
+            assert!(mapped_at(p, BIG), "原块还在");
+            pages::unmap(p, BIG);
+            pages::unmap(other, page);
+        }
+    }
+
+    /// 提示地址没拿到时，`extend` 把拿到的那段还回去：反复失败，进程的虚拟内存不跟着涨。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_missed_extend_returns_what_it_mapped() {
+        let _serial = serial();
+        fn virtual_size() -> u64 {
+            // SAFETY: proc_taskinfo 只有整数字段，全零是合法的值。
+            let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+            // SAFETY: `info` 是 `size` 字节的可写缓冲区。
+            let r = unsafe {
+                libc::proc_pidinfo(
+                    std::process::id() as i32,
+                    libc::PROC_PIDTASKINFO,
+                    0,
+                    (&raw mut info).cast(),
+                    size,
+                )
+            };
+            assert_eq!(r, size);
+            info.pti_virtual_size
+        }
+        const GROW: usize = 64 << 20;
+        let p = pages::map(2 * BIG);
+        assert!(!p.is_null());
+        let before = virtual_size();
+        for _ in 0..64 {
+            // 后面紧挨着就是 `p` 自己的后一半，提示地址拿不到。
+            assert!(!pages::extend(p, BIG, BIG + GROW));
+        }
+        let grew = virtual_size().saturating_sub(before);
+        // 不还的话涨 4 GiB；别的测试线程同时分配的远小于这个。
+        assert!(grew < 1 << 30, "虚拟内存涨了 {} MiB", grew >> 20);
+        // SAFETY: `p` 是映射的 2 * BIG 字节。
+        unsafe { pages::unmap(p, 2 * BIG) };
+    }
+
     /// 大块后面的地址空着时，`realloc` 变大原地接上，不搬。先映射两倍再还掉后一半，腾出紧挨着的空位；
     /// 别的测试线程可能在这之间占走它，所以试几次，有一次原地就算过。
     #[cfg(unix)]
     #[test]
     fn big_realloc_grows_in_place_when_the_pages_after_are_free() {
+        let _serial = serial();
         let mut in_place = false;
         for _ in 0..16 {
             let p = pages::map(2 * BIG);
@@ -591,6 +663,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn big_frees_go_to_the_ring_when_the_reclaimer_runs() {
+        let _serial = serial();
         static RING: reclaim::Ring = reclaim::Ring::new();
         let mut out = [(0, 0); 64];
         for (len, running, deferred) in [
@@ -621,6 +694,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dealloc_hands_big_blocks_to_the_reclaimer() {
+        let _serial = serial();
         use std::sync::atomic::Ordering;
         let l = layout(RECLAIM_AT, 8);
         reclaim::RUNNING.store(true, Ordering::Release);
@@ -641,6 +715,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_full_ring_unmaps_on_the_spot() {
+        let _serial = serial();
         static RING: reclaim::Ring = reclaim::Ring::new();
         let page = pages::size();
         let mut held = Vec::new();
@@ -659,22 +734,28 @@ mod tests {
         assert_eq!(RING.take(&mut out), 1, "取完就空了");
     }
 
-    /// 后台线程取出来就还掉。
+    /// 后台线程取出来就还掉；还完睡下以后，再放进来的也会把它叫醒（`push` 不唤醒的话，第二块永远没人还）。
     #[cfg(unix)]
     #[test]
     fn the_reclaimer_unmaps_what_it_takes() {
+        let _serial = serial();
         static RING: reclaim::Ring = reclaim::Ring::new();
         std::thread::spawn(|| reclaim::serve(&RING));
-        let p = pages::map(RECLAIM_AT);
-        // SAFETY: 同上。
-        unsafe { reclaim::defer(&RING, true, p, RECLAIM_AT) };
-        let t = std::time::Instant::now();
-        while mapped_at(p, RECLAIM_AT) {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(10),
-                "后台线程没还"
-            );
-            std::thread::yield_now();
+        for round in 0..2 {
+            let p = pages::map(RECLAIM_AT);
+            // SAFETY: 同上。
+            unsafe { reclaim::defer(&RING, true, p, RECLAIM_AT) };
+            let t = std::time::Instant::now();
+            while mapped_at(p, RECLAIM_AT) {
+                assert!(
+                    t.elapsed() < std::time::Duration::from_secs(10),
+                    "第 {round} 块后台线程没还"
+                );
+                std::thread::yield_now();
+            }
+            // 等后台线程回到 `take` 里睡下。睡没睡下看不到，等一会儿；没睡下时这个测试只是测不到丢唤醒，
+            // 不会误报。
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
 
@@ -682,6 +763,7 @@ mod tests {
     /// System 那边。
     #[test]
     fn alignment_beyond_a_page_goes_to_the_system() {
+        let _serial = serial();
         let page = pages::size();
         for (align, ours) in [(page, true), (2 * page, false)] {
             let l = layout(BIG, align);
@@ -710,6 +792,7 @@ mod tests {
     /// 不 panic。
     #[test]
     fn zero_and_huge_sizes() {
+        let _serial = serial();
         assert!(!is_big(layout(0, 1)));
         assert!(!is_big(layout(0, 4096)));
         assert_eq!(
