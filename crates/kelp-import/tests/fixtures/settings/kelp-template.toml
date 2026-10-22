@@ -32,6 +32,9 @@
 # Blink the cursor.
 # blink = true
 
+# Cursor shape: block, bar or underline. Programs can still change it until they send \e[0 q.
+# style = "block"
+
 # [window]
 
 # Where tabs go: top, left or right.

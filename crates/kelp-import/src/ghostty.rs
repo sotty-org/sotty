@@ -69,7 +69,6 @@ const KNOWN_SKIPPED: &[(&str, &str)] = &[
     ),
     ("window-padding-x", "Kelp has no window padding setting"),
     ("window-padding-y", "Kelp has no window padding setting"),
-    ("cursor-style", "Kelp has no cursor shape setting"),
 ];
 
 /// 读 `config-file` 引用的文件。`roots` 是已经读好的默认文件（或者用户指定的那一个），按读的
@@ -353,6 +352,15 @@ pub fn convert(files: &[GhosttyFile], find_theme: &mut dyn FnMut(&str) -> Lookup
                 report.mapped(src, "text.bold_is_bright");
             }
             "bold-color" => report.skipped(src, "Kelp has no bold color setting"),
+            // 取值见 Ghostty 1.3.1 的 man 页：block、bar、underline、block_hollow。
+            "cursor-style" => match l.value.as_str() {
+                v @ ("block" | "bar" | "underline") => {
+                    set_other(&mut settings, "cursor", "style", format!("\"{v}\""));
+                    report.mapped(src, "cursor.style");
+                }
+                "block_hollow" => report.skipped(src, "Kelp has no hollow cursor style"),
+                _ => report.skipped(src, "should be block, bar, underline or block_hollow"),
+            },
             // 【事实】1.3.1 的 man 页：取值 false/true/clipboard，true "prefer to copy to the
             // selection clipboard, otherwise … the system clipboard"，clipboard 两边都写。765ea37a
             // （1.3.2-dev，Config.zig 的 `copy-on-select`、`compatCopyOnSelect`）改成
@@ -804,6 +812,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cursor_style_values() {
+        for (value, want) in [
+            ("block", Some("\"block\"")),
+            ("bar", Some("\"bar\"")),
+            ("underline", Some("\"underline\"")),
+            ("block_hollow", None),
+            ("beam", None),
+        ] {
+            let text = format!("cursor-style = {value}\n");
+            let import = convert(&[file("/c/config", &text)], &mut |_| Lookup::NotFound);
+            let config = import.config_text(&[], crate::Origin::Command);
+            let report = import.report.to_string();
+            match want {
+                Some(want) => {
+                    let config = config.unwrap();
+                    assert!(
+                        config.contains(&format!("[cursor]\nstyle = {want}\n")),
+                        "{value}: {config}"
+                    );
+                }
+                None => {
+                    assert!(config.is_none_or(|c| !c.contains("style")), "{value}");
+                    assert!(report.contains("Not Imported"), "{value}: {report}");
+                }
+            }
+        }
+        let import = convert(
+            &[file("/c/config", "cursor-style = block_hollow\n")],
+            &mut |_| Lookup::NotFound,
+        );
+        assert!(import.report.to_string().contains("no hollow cursor style"));
     }
 
     #[test]

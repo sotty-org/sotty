@@ -168,7 +168,7 @@ pub struct Changes {
     pub cell_height: bool,
     pub theme: bool,
     pub text: bool,
-    /// `[cursor]`（光标闪烁）。
+    /// `[cursor]`（光标闪烁和形状）。
     pub cursor: bool,
     pub window: bool,
 }

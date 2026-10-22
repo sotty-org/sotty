@@ -724,11 +724,13 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | `[text] minimum_contrast` | 浮点数，1–21 | 1.1 | 换成默认值 |
 | `[text] bold_is_bright` | 布尔 | false | 换成默认值 |
 | `[cursor] blink` | 布尔 | true | 换成默认值（重载时保留旧值） |
+| `[cursor] style` | `"block"` / `"bar"` / `"underline"`；程序用 DECSCUSR 1–6 设过的优先，DECSCUSR 0、DECSTR、RIS 回到这个值（见下） | `"block"` | 换成默认值（重载时保留旧值） |
 | `[selection] copy_on_select` | 布尔，松开鼠标时把选区复制进系统剪贴板（和 ⌘C 一样）；拖的途中不复制；拖到一半窗口失焦时手势结束（`focus_changed`），这次不复制，选区留在屏幕上 | false | 换成默认值 |
 | `[window] tab_position` | `"top"` / `"left"` / `"right"` | `"top"` | 换成默认值 |
 | `[window] sidebar_width` | 数字，160–400（pt） | 220 | 超出范围时夹到范围内，并报问题 |
 | `[font] cell_height` | 浮点倍数，0.8–2.0，乘在字体的自然行高上 | 1.0 | 换成默认值 |
 
+- **光标形状谁说了算**（kelp-f6 2026-10-22 定，以后可以改）：程序发了 `\e[1 q` 或 `\e[2 q`（方块）以后，这个 pane 就以程序为准，`[cursor] style` 改了也不跟着变，直到程序发 `\e[0 q`、DECSTR 或 RIS。这和 xterm 一致：1 和 2 是程序明确要的方块，不当成复位。【事实】xterm-256color 的 terminfo 里 `Se=\E[2 q`，按 Se 复位光标的程序退出时会把 pane 留在"程序设过方块"的状态；本机没有 nvim、tmux，它们退出时发什么【待验证】。用户在 vimrc 或 zsh 里用 `\e[2 q` 恢复方块也会这样，建议改成 `\e[0 q`。用 Kelp 自己的 terminfo（Se 写成 `\E[0 q`）要解决 ssh 到远程时没有这份 terminfo 的问题，记进 backlog。
 - `cell_height` 用倍数，和 WezTerm 的 `line_height` 一样。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15；Ghostty 的整数（px）写法没法无损换算，列进"未映射"。度量由 kelp-31 实现，单位已告知他。
 - 字符串值都照 `MAX_NAME_CHARS` 限长（a63d413）。
 - **类型错误只影响所在的那一节**。现在 `RawConfig` 整体反序列化，任何一处类型错都会让整份配置回到默认值。键多了以后，`tab_position = 1` 这样的错就会把字体也重置掉。所以改成按节反序列化：哪一节类型错，就只有那一节用默认值，其他节照常生效，并报一条问题。这一处改动在 kelp-aa 的 `config.rs` 上，动手前先告诉他。
@@ -757,7 +759,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   | `cell_height` | 和字体族一起走 `renderer.set_font`（只改行高时也是），重算网格；换不上时改回渲染器在用的值 |
   | 主题（选择、覆盖项、主题文件的内容） | **每次重载都重新选**，和当前的 `Theme` 不同时调 `apply_theme`（§8.4），相同时什么也不做 |
   | `minimum_contrast`、`bold_is_bright` | `renderer.set_minimum_contrast`、`set_bold_is_bright`，重画一帧 |
-  | `[cursor] blink` | `Changes::cursor` 为真。光标闪烁的接线归 kelp-aa，现在只记一条 debug 日志 |
+  | `[cursor] blink`、`style` | `Changes::cursor` 为真（整个 `[cursor]` 节比较）。`blink`：`Blink::set_enabled`。`style`：对每个 tab 的每个 pane 调 `set_default_cursor_shape`，程序用 DECSCUSR 设过形状的由内核保留；新 pane 在内核建好、子进程起来之前就设（`Session::new_core`） |
   | `tab_position`、`sidebar_width` | `relayout` |
   | 都没变 | 什么也不做 |
 
@@ -833,9 +835,10 @@ kelp import itermcolors PATH [--write]
   - `minimum-contrast`（1–21）→ `[text] minimum_contrast`，算"近似"：Kelp 只调命名色，不动真彩色；
   - `bold-is-bright = true/false` 和 `bold-color = bright`（1.2 起的写法）→ `[text] bold_is_bright`；`bold-color` 是颜色时不导入；
   - `cursor-style-blink = true/false` → `[cursor] blink`；
+  - `cursor-style` 的 `block`、`bar`、`underline` → `[cursor] style`；`block_hollow` 不导入（Kelp 没有空心光标）。取值以 Ghostty 1.3.1 的 man 页为准。【事实】同一页还写着：Ghostty 的 shell integration 在提示符处总是把光标设成 bar，不管 `cursor-style` 配的是什么（可以用 `shell-integration-features = no-cursor` 关掉）。所以 Ghostty 用户导入以后，提示符处的光标可能从竖线变成方块，这不是导入出了问题；
   - `copy-on-select` → `[selection] copy_on_select`：`clipboard`、`both` → true，`none`、`false`、`primary` → false；`true` 不导入。【事实】Ghostty 1.3.1（本机 Ghostty.app 的 man 页）的取值是 false/true/clipboard，原话："`true` will prefer to copy to the selection clipboard, otherwise it will copy to the system clipboard"，"`clipboard` will always copy text to the selection clipboard as well as the system clipboard"，"The default value is true on Linux and macOS"。dfccdb2d（2026-05-07）之后的 main（765ea37a 标 1.3.2-dev）改成 none/primary/clipboard/both，`true`、`false` 兼容成 clipboard、none，macOS 上 primary 不起作用、both 只写系统剪贴板。macOS 上的 selection clipboard 是一块私有的 pasteboard `com.mitchellh.ghostty.selection`，出处是 765ea37a 的 `NSPasteboard+Extension.swift:32`；本地没有 v1.3.1 的 tag，没核对 1.3.1 的源码。【推断】1.3.1 在 macOS 上也有 selection clipboard，所以 `true` 写的是那块私有 pasteboard，不写系统剪贴板，和新版的意思相反，不猜；其余取值在两个版本里对系统剪贴板的效果一致；
   - `cursor-color`、`cursor-text`、`selection-*` 写成 `cell-foreground`、`cell-background` 时不导入；X11 颜色名、`rgb:` 写法不导入（要带 X11 颜色表，需要时再说）；
-  - 值为空表示 Ghostty 的默认值，不导入；其他键（`keybind`、`background-opacity`、`window-padding-*`、`cursor-style`、`font-style*`……）列进报告。
+  - 值为空表示 Ghostty 的默认值，不导入；其他键（`keybind`、`background-opacity`、`window-padding-*`、`font-style*`……）列进报告。
 - stderr 先列出读了哪些文件（`Read ~/.config/ghostty/config`……），再是报告。
 
 **`.itermcolors` 的映射**（kelp-f1 2026-10-20：引入 plist 之前先看依赖；色彩空间的转换矩阵写明出处，转不了的标 Approximate）

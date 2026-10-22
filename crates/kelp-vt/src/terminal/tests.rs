@@ -3,7 +3,8 @@
 use std::time::{Duration, Instant};
 
 use kelp_core::{
-    GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEvent, TerminalCore, ViewPoint,
+    CursorShape, GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEvent, TerminalCore,
+    ViewPoint,
 };
 
 use super::Terminal;
@@ -2802,5 +2803,67 @@ fn pruned_selection_start_clamped_through_resize() {
         });
         let first = t.st.screen().pages.first_stable();
         assert_eq!(t.st.selection.unwrap().anchor, (first, 0), "{cols}x{rows}");
+    }
+}
+
+/// 快照里的光标形状和闪烁。
+fn cursor_style(t: &mut Terminal) -> (CursorShape, bool) {
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    (snap.cursor.shape, snap.cursor.blinking)
+}
+
+/// 改默认形状，返回推出来的事件（去掉 Damage）。
+fn set_default_shape(t: &mut Terminal, shape: CursorShape) -> Vec<TermEvent> {
+    t.set_default_cursor_shape(shape);
+    let mut ev = Vec::new();
+    t.drain_events(&mut ev);
+    ev.retain(|e| !matches!(e, TermEvent::Damage));
+    ev
+}
+
+#[test]
+fn default_cursor_shape_applies_until_program_sets_one() {
+    use CursorShape::{Bar, Block, Underline};
+    let mut t = term();
+    assert_eq!(cursor_style(&mut t), (Block, false));
+    // 程序没设过：立刻生效，推一次 CursorShapeChanged；一样的值不推。
+    assert_eq!(
+        set_default_shape(&mut t, Bar),
+        [TermEvent::CursorShapeChanged]
+    );
+    assert_eq!(cursor_style(&mut t), (Bar, false));
+    assert_eq!(set_default_shape(&mut t, Bar), []);
+    // 程序设了就以程序为准，之后改默认值不影响，也不推事件。
+    assert_eq!(events(&mut t, b"\x1b[3 q"), [TermEvent::CursorShapeChanged]);
+    assert_eq!(cursor_style(&mut t), (Underline, true));
+    assert_eq!(set_default_shape(&mut t, Block), []);
+    assert_eq!(cursor_style(&mut t), (Underline, true));
+    // DECSCUSR 0 回到默认形状（闪烁照旧是开），之后默认值的变化又会生效。
+    events(&mut t, b"\x1b[0 q");
+    assert_eq!(cursor_style(&mut t), (Block, true));
+    assert_eq!(
+        set_default_shape(&mut t, Underline),
+        [TermEvent::CursorShapeChanged]
+    );
+    assert_eq!(cursor_style(&mut t), (Underline, true));
+    // 程序设成和默认一样的形状也算设过。
+    events(&mut t, b"\x1b[4 q");
+    set_default_shape(&mut t, Bar);
+    assert_eq!(cursor_style(&mut t), (Underline, false));
+}
+
+#[test]
+fn soft_and_full_reset_return_to_default_cursor_shape() {
+    use CursorShape::{Bar, Underline};
+    for reset in [&b"\x1b[!p"[..], b"\x1bc"] {
+        let mut t = term();
+        set_default_shape(&mut t, Bar);
+        events(&mut t, b"\x1b[3 q");
+        events(&mut t, reset);
+        assert_eq!(cursor_style(&mut t), (Bar, false), "{reset:?}");
+        // 复位以后默认值的变化照常生效。
+        set_default_shape(&mut t, Underline);
+        assert_eq!(cursor_style(&mut t), (Underline, false), "{reset:?}");
     }
 }

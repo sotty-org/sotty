@@ -7,7 +7,7 @@ use crate::event::{ClipboardKind, ProgramStatus, TermEvent};
 use crate::grid::HyperlinkId;
 use crate::image::ImagePolicy;
 use crate::input::{KeyEvent, MouseEvent};
-use crate::snapshot::{RenderSnapshot, ViewPoint};
+use crate::snapshot::{CursorShape, RenderSnapshot, ViewPoint};
 
 /// 给每个终端实例分配一个进程内唯一的 id，写进 `RenderSnapshot::source`。
 pub fn new_terminal_id() -> u64 {
@@ -229,6 +229,10 @@ pub trait TerminalCore: Send {
     fn set_palette(&mut self, palette: &Palette);
     /// 设置图片功能的限制。不支持图片的后端（比如联调用的 alacritty）可以不实现。
     fn set_image_policy(&mut self, _policy: ImagePolicy) {}
+    /// 设置默认的光标形状（用户配置），初始是 `Block`。程序用 DECSCUSR 1–6 设过形状的以程序为准；
+    /// DECSCUSR 0、DECSTR、RIS 回到默认形状。程序没设过时立刻生效（热重载），推一次
+    /// `TermEvent::CursorShapeChanged`。闪烁不归它管。
+    fn set_default_cursor_shape(&mut self, shape: CursorShape);
     /// ⌘K：清掉选区和 scrollback，再按光标的位置清屏，规则见 [`ClearOutcome`]。不是 alt screen 时，
     /// 下一次 `snapshot` 报 `damage.full`。
     fn clear_to_start(&mut self) -> ClearOutcome;

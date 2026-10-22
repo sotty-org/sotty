@@ -218,7 +218,15 @@ impl SettingsWindow {
             "title": "Appearance",
             "sections": [
                 section("Theme", vec![self.theme_item(page)]),
-                section("Cursor", vec![page.toggle("cursor.blink", "Blink Cursor", c.cursor.blink, None)]),
+                section("Cursor", vec![
+                    page.choice(
+                        "cursor.style",
+                        "Cursor Style",
+                        config::cursor_style_name(c.cursor.style),
+                        Some("Programs such as editors can still change it."),
+                    ),
+                    page.toggle("cursor.blink", "Blink Cursor", c.cursor.blink, None),
+                ]),
                 section("Font", vec![
                     page.item("font", "font.family", "Font", json!(c.font.family), None),
                     page.number(
@@ -451,6 +459,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("text.minimum_contrast", Kind::Number),
     ("text.bold_is_bright", Kind::Bool),
     ("cursor.blink", Kind::Bool),
+    ("cursor.style", Kind::Choice),
     ("window.tab_position", Kind::Choice),
     ("shell.integration", Kind::Bool),
     ("selection.copy_on_select", Kind::Bool),
@@ -760,6 +769,7 @@ mod tests {
             titles(&view, 1),
             [
                 "Theme",
+                "Cursor Style",
                 "Blink Cursor",
                 "Font",
                 "Size",
@@ -774,6 +784,16 @@ mod tests {
         assert_eq!(
             tabs["options"][1],
             json!({ "value": "left", "title": "Left" })
+        );
+        let cursor = item(&view, "cursor.style");
+        assert_eq!(cursor["value"], "block");
+        assert_eq!(
+            cursor["options"],
+            json!([
+                { "value": "block", "title": "Block" },
+                { "value": "bar", "title": "Bar" },
+                { "value": "underline", "title": "Underline" },
+            ])
         );
         let size = item(&view, "font.size");
         assert_eq!(
@@ -852,6 +872,7 @@ mod tests {
             ("text.minimum_contrast", json!(4.5)),
             ("text.bold_is_bright", json!(true)),
             ("window.tab_position", json!("left")),
+            ("cursor.style", json!("bar")),
             ("shell.integration", json!(false)),
             ("selection.copy_on_select", json!(true)),
             ("theme", json!("Nord")),
@@ -900,6 +921,7 @@ mod tests {
             ("font.fallback", json!(["x".repeat(300)])),
             ("font.fallback", json!(vec!["Menlo"; 17])),
             ("window.tab_position", json!("bottom")),
+            ("cursor.style", json!("beam")),
             ("theme", json!("No Such Theme")),
             ("theme", json!({ "light": "Nord" })),
             ("window.sidebar_width", json!(200)),
