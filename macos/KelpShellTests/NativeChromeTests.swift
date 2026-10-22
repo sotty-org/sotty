@@ -29,6 +29,9 @@ final class NativeChromeTests: XCTestCase {
     override func tearDown() async throws {
         controller.detach()
         XCTAssertFalse(controller.window.isVisible, "the tests never show a window")
+        // XCTest 留着每个测试实例直到整套跑完：放掉窗口，免得它在后面的测试里还占主线程。
+        controller = nil
+        chrome = nil
     }
 
     /// 经窗口控制器派发 TAB_LAYOUT_CHANGED，和 Rust 发来的一样。
