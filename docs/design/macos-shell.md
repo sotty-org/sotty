@@ -333,6 +333,18 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - selectedRange 原样传 UTF-16 的值，由 Rust 换成字节偏移：越界的截到末尾，NSNotFound 时插入点在末尾，落在代理对中间的往前取整。replacementRange 不传，因为终端里没有可以替换的已提交文本。
   - commit 的文字原样写给 pane：换行就是回车，不加 bracketed paste。【事实】Ghostty 也是这样：`insertText` 把提交的文字当作按键发出（SurfaceView_AppKit.swift:2120-2123，Ghostty 765ea37a），编码器在 legacy 和 kitty 模式下都直接写 UTF-8（key_encode.zig:549、197-200）。kelp-vt 的 `encode_text` 也是原样写，所以没有差异要登记。
   - IME_CANCEL：Rust 已经清掉了预编辑。约定 Swift 在 discardMarkedText 期间忽略输入法同步回调的 setMarkedText 和 insertText，对应 winit 前端的 `ime_suppressed`。
+  - Swift 侧（`macos/KelpShell/TextInput.swift`，流程的结构参照 Ghostty 765ea37a 的 SurfaceView_AppKit.swift，只借鉴做法）：
+    - keyDown 先交给 `interpretKeyEvents`，期间输入法的 `insertText` 先攒起来，返回后按输入法做了什么决定交什么：
+      - 按键前在组字、这次又攒到文字（拼音的空格、日文的回车提交）：攒到的文字逐个 `kelp_window_ime_commit`，键本身不交。提交以后还在组字（韩文在音节交界处先提交 한、再开始组 ㄱ）时，再报一次预编辑：Rust 的 commit 会先清掉预编辑（ac9 复查）。【事实】清掉再重设都在这次 keyDown 里，`ime_commit` 和 `ime_preedit` 只设 `frame_wanted`（session.rs 的 `redraw`），下一帧才画，不会闪。只有 ↓ → ↑ 和带修饰键的 ← 再交一次按键，韩文输入法按方向键时先提交再移动；不带修饰键的 ← 不交，Ghostty 记录 AppKit 已经处理了。
+      - 没在组字、攒到文字：作为这个键的 `text` 交给 `kelp_window_key`，比如拼音下的全角逗号、dead key 的结果。攒到的是控制字符（⌃C）时，`text` 照按键的规则给。
+      - 组字中、或者这次按键刚结束组字（退格删掉最后一个预编辑字符）：`composing` 设成 true。组字中按下的控制字符（⌃H 这类）属于输入法，不交。
+    - keyDown 以外的 `insertText`（字符检视器、听写、鼠标点候选词）都当作提交，控制字符丢掉。提交先清掉预编辑。keyDown 里的 `insertText("")` 当作没插入。
+    - 只按着左 Option 时它当 Alt，交给输入法的事件去掉 Option；修饰键不变时一定交原来的事件，Ghostty 记录说换成新建的事件韩文输入会坏。
+    - `firstRect` 用最近一次 `SET_IME_RECT`：y 翻转、换成屏幕坐标；range 长度为 0（听写的指示器）时宽度给 0。
+    - 按着 ⌘ 时 AppKit 不把 keyUp 交给 view：窗口控制器装一个本地 keyUp 监视器，本窗口的 view 是第一响应者时交给它并吞掉事件。
+    - 长按字母照常连发，不弹重音字符的选择框：`ApplePressAndHoldEnabled` 用 `UserDefaults.register` 设成 false，只在进程内存里，用户自己设了的照用户的。
+    - 【实测】输入上下文不活动时，`discardMarkedText` 不同步回调 `setMarkedText` 和 `insertText`，0.3 秒内也没有回调（进程内的探针）。【限制】真实输入法在活动时会不会回调，进程内测不到，放进 §5.2 的手动步骤。【事实】Ghostty 765ea37a 从不调 `discardMarkedText`。
+    - 【实测】`TextInputTests` 把 `macos_ime` 的场景改写成 Swift，另加拼音组字和提交、退格结束组字、组字中的控制字符、标点、⌃C、方向键重放、取消组字、`firstRect`、长按的默认值。真的输入法进程内走不到（它只和活动 app 的 key window 打交道），所以 keyDown 里的输入法换成模拟的闭包，按真实输入法的方式回调。变异 bar55 共 15 处，各自都有测试失败：两处 `imeSuppressed` 的判断、↓→↑ 重放、带修饰键的 ← 重放、组字中的控制字符（按下的和输入法攒下的）、keyDown 外的控制字符、`composing` 不设、"刚结束组字"不算组字、取消后不清本地预编辑、`firstRect` 不翻转、宽度不归零、左 Option 不去掉、keyUp 监视器不看 ⌘、长按的默认值。【限制】窗口控制器里把这些转给 C 函数的几行（`imePreedit`、`imeCommit`、`kelp_key_s` 的 `composing`、`IME_CANCEL` 的分派）没有测试覆盖：不调 `kelp_app_start` 就没有 pane，Rust 那边看不到结果。
 - 之后：菜单命令（含 `key_is_binding`）、文本查询。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
@@ -938,7 +950,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 自动测试不开窗口，下面这些只能手动看。用 `scripts/macos-dev.sh release --run` 启动（debug 也行，慢一些）；登录 shell 是 zsh。
 
 - 启动：窗口在屏幕中间，tab 栏在透明标题栏这一条里，红绿灯不压住 tab。
-- 打字和输出：`ls`、`seq 1000`；`sleep 10` 时 ⌃C 能中断；方向键翻历史。（中文输入是第 2 阶段的事，这里不验。）
+- 打字和输出：`ls`、`seq 1000`；`sleep 10` 时 ⌃C 能中断；方向键翻历史。（输入法见下面"输入法（第三组）"。）
 - 滚动：触控板滚动和惯性；`seq 1000` 之后往回翻。
 - 选区复制：拖选一段，⌘C，在别的 app 里粘贴，内容一致。
 - 改尺寸：拖窗口边缘和角，内容不拉伸、不抖、不落后；绿灯进出全屏后 tab 栏位置对。有外接屏时在 Retina 和外接屏之间拖动，字不糊。
@@ -958,6 +970,22 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - 挂着确认时点红色关闭按钮：不会再叠一个确认，也不会卡住。
   - 窗口最小化到 Dock 时来一个提示（比如在配置文件里写一个不认识的键并保存），还原窗口后能看到提示，点 OK 收起。
 - 提示：配置文件里写一个不认识的键并保存，窗口上挂出提示 sheet，只有 OK。
+- 输入法（第三组）。没装的输入法跳过，并注明跳过了哪些：
+  - 候选窗位置：启动后第一次切到拼音，打 `ni`，候选窗贴在光标格子下面，不在屏幕左下角或者窗口外。`seq 30` 让光标移到别处后再打一次，候选窗跟着光标走。
+  - 拼音：打 `nihao`，按空格选第一个候选，提示符后出现"你好"，空格本身没有多打进去。打 `n` 再按退格：预编辑消失，提示符前面的字没有被删。
+  - 拼音标点：拼音状态下按 `,` 和 `.`，打出来的是"，"和"。"。
+  - 鼠标点候选词：打 `zhong`，用鼠标点第三个候选，打出来的是那个词；接着按 `a`，`a` 正常出现，没有被吞掉。
+  - 日文（罗马字输入）：打 `nihon`，空格变换，回车确定：出现"日本"，命令没有被执行（回车只用来确定）；再按一次回车才执行。
+  - 韩文（2-Set）：打 `gks`（한），按一次 ←：한 被提交，光标只左移一格。再打 `gks`，按 ↑：한 被提交，历史只往上翻一条。
+  - 韩文连打：打 `gksrmf`（한글），每到音节交界（按 `r` 时 한 被提交、开始组 ㄱ）新字母马上显示在预编辑里，不用等下一个键。再打 `gksr`，在 ㄱ 还在组的时候切 tab：ㄱ 没有带进新 tab，原来的 tab 里只有 한。
+  - 字符检视器：⌃⌘空格，双击一个 emoji，插入到提示符后。
+  - 听写（系统设置里打开了的话）：说一句话，文字出现在提示符后。
+  - dead key：用 U.S. International – PC 键盘，按 `'` 再按 `e`，出现 é。只装了 U.S. 的话改用右 Option：右⌥E 再按 E。配置把右 Option 也当 Alt 时跳过这一步。
+  - 组字时切 tab（IME_CANCEL）：开两个 tab，在一个里用拼音打 `nihao`，不选候选，按切 tab 的快捷键。候选窗消失，两个 tab 里都没有出现"你好"或 `nihao`；回到原来的 tab 打字一切正常。粘贴也做一次：组字中按 ⌘V，组字被取消，只粘贴剪贴板的内容。这一步用来确认真实输入法在 `discardMarkedText` 期间有没有回调：有回调但被忽略时，结果和上面一样；如果某个 tab 里出现了被取消的文字，记下是哪个输入法。
+  - 第三方输入法（搜狗、微信输入法，装了哪个用哪个）组字到一半时按 ⌘} 切 tab：被取消的文字不会落进新 tab，也不会留在原来的 tab。第三方输入法可能在 `discardMarkedText` 之后异步提交，这一步看的就是这种情况。
+  - 组字时切 tab 以后先不打字，直接用字符检视器插入一个 emoji：记下 emoji 有没有出现。【推断】Rust 要等到下一次按键（`kelp_window_key_began`）、窗口重新拿到焦点或者鼠标按下，才停止丢弃输入法的提交，所以这一次插入可能被丢掉。这是已知的代价，比被取消的字落进别的 tab 轻；`key_began` 接上以后才有这个行为。
+  - 长按字母：在提示符后按住 `a` 两秒，连续打出一串 `a`，不弹重音字符的选择框。
+  - ⌘ 组合键松开：`printf '\e[>3u'; cat -v` 打开 kitty 键盘协议（报告按下和松开），按一下 ⌘J，应该看到两段序列，第二段带 `:3`（松开）；⌃C 结束后跑 `printf '\e[<u'` 恢复。【待验证】⌘J 没有被 Kelp 占用。
 
 ## 6. 风险和要先做的小验证
 
