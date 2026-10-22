@@ -11,7 +11,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// view 的父 view，模糊垫在它里面（SET_BACKDROP）。Drawn 时是窗口的 contentView。
     let container: TerminalContainer
     let chrome: WindowChrome
-    /// Native 时窗口的内容（终端一栏和侧栏）。Drawn 时 nil，view 直接是窗口的 contentView。
+    /// Native 时窗口的内容（终端一栏和侧栏）。Drawn 时 nil，container 是窗口的 contentView。
     private(set) var chromeController: ChromeController?
     private(set) var handle: kelp_window_t?
     /// Native 时推过标题栏（kelp_window_set_titlebar）没有。第一次在第一次 resize 之前推。
@@ -314,6 +314,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
 
     func windowDidEnterFullScreen(_ notification: Notification) { pushGeometry() }
     func windowDidExitFullScreen(_ notification: Notification) { pushGeometry() }
+
+    /// 失败时不会再有 DidEnter、DidExit：按 styleMask 重推，否则 Native 在 WillEnter 报的全屏一直留着
+    /// （背景一直不透明，菜单一直是 Exit Full Screen）。
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { pushGeometry() }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { pushGeometry() }
 
     /// 关不关由 Rust 决定：有任务在跑时先问，确认后发 QUIT（第 1 阶段只有一个窗口，关窗就是退出）。
     func windowShouldClose(_ sender: NSWindow) -> Bool {

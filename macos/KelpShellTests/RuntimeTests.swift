@@ -232,7 +232,7 @@ final class RuntimeTests: XCTestCase {
     }
 
     /// 透明背景加模糊：Native 在进全屏的动画一开始（windowWillEnterFullScreen）就报全屏，Rust 退回
-    /// 不透明、撤掉模糊；Drawn 要等进去以后。
+    /// 不透明、撤掉模糊；Drawn 要等进去以后。进出全屏失败时按 styleMask 重推。
     func testANativeWindowTurnsOpaqueAsFullScreenBegins() throws {
         let config = dir.appendingPathComponent("config")
         try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
@@ -271,6 +271,20 @@ final class RuntimeTests: XCTestCase {
                 XCTAssertFalse(controller.window.isOpaque, "drawn waits for DidEnter")
                 XCTAssertTrue(controller.container.isBlurred)
             }
+
+            // 进出全屏失败：按 styleMask（这里不在全屏）重推，恢复透明。
+            controller.windowDidFailToEnterFullScreen(controller.window)
+            frames()
+            XCTAssertFalse(controller.window.isOpaque)
+            XCTAssertTrue(controller.container.isBlurred)
+            controller.windowWillEnterFullScreen(
+                Notification(name: NSWindow.willEnterFullScreenNotification, object: controller.window))
+            frames()
+            XCTAssertEqual(controller.window.isOpaque, chrome == .native)
+            controller.windowDidFailToExitFullScreen(controller.window)
+            frames()
+            XCTAssertFalse(controller.window.isOpaque)
+            XCTAssertTrue(controller.container.isBlurred)
         }
     }
 
