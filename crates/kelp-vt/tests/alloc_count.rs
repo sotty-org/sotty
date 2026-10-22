@@ -5,7 +5,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use kelp_core::{GridSize, Identity, Palette, TermConfig, TerminalCore};
+use kelp_core::{
+    GridSize, Identity, Key, KeyEvent, KeyLocation, KeyState, Modifiers, NamedKey, Palette,
+    TermConfig, TerminalCore,
+};
 use kelp_vt::Terminal;
 
 struct Counting;
@@ -148,4 +151,60 @@ fn full_scrollback_does_not_allocate() {
             );
         }
     }
+}
+
+fn key(logical: Key, mods: Modifiers, location: KeyLocation, text: Option<&str>) -> KeyEvent {
+    KeyEvent {
+        logical,
+        unmodified: logical,
+        base_layout: match logical {
+            Key::Char(c) => Some(c),
+            _ => None,
+        },
+        location,
+        state: KeyState::Press,
+        mods,
+        text: text.map(str::to_owned),
+    }
+}
+
+/// 按键编码只往调用方给的缓冲里写，不另外分配：传统编码的 tilde 键、带修饰键的方向键、
+/// modifyOtherKeys 和 kitty CSI u 原来都先 `format!` 成字符串再拷进去。
+#[test]
+fn key_encoding_does_not_allocate() {
+    use KeyLocation::{Numpad, Standard};
+    use NamedKey::*;
+    let (none, shift, ctrl) = (Modifiers::empty(), Modifiers::SHIFT, Modifiers::CTRL);
+    let named = |k, m| key(Key::Named(k), m, Standard, None);
+    // （模式，按键）：模式是先喂给终端的序列。
+    let cases = [
+        ("", named(ArrowUp, ctrl)),
+        ("", named(PageUp, none)),
+        ("", named(Delete, shift)),
+        ("", named(F(5), none)),
+        ("", named(Enter, shift)),
+        ("", key(Key::Char(';'), ctrl, Standard, Some(";"))),
+        ("", key(Key::Char('5'), none, Numpad, Some("5"))),
+        ("\x1b=", key(Key::Char('5'), shift, Numpad, Some("5"))),
+        ("\x1b[>4;2m", key(Key::Char('a'), ctrl, Standard, Some("a"))),
+        ("\x1b[>1u", key(Key::Char('a'), ctrl, Standard, Some("a"))),
+        ("\x1b[>1u", named(F(5), shift)),
+        ("\x1b[>31u", key(Key::Char('a'), none, Standard, Some("a"))),
+        ("\x1b[>31u", named(ArrowUp, shift)),
+    ];
+    let mut out = Vec::with_capacity(64);
+    let mut bad = Vec::new();
+    for (mode, ev) in &cases {
+        let mut t = terminal(80, 24, 0);
+        t.advance(mode.as_bytes(), Instant::now());
+        out.clear();
+        let n = count(|| {
+            t.encode_key(ev, &mut out);
+        });
+        assert!(!out.is_empty(), "{mode:?} {ev:?} 没有编码");
+        if n != 0 {
+            bad.push(format!("{mode:?} {:?} {:?}：{n} 次", ev.logical, ev.mods));
+        }
+    }
+    assert!(bad.is_empty(), "编码时分配了：\n{}", bad.join("\n"));
 }
