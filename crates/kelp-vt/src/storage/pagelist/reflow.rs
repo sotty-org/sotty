@@ -121,8 +121,8 @@ impl Writer {
         n
     }
 
-    /// 写一个源行。`here`：在这一行上的跟踪点（`pts` 的下标，升序）。`first`：整个屏幕的第一行。
-    fn row(&mut self, src: &Page, row: &Row, pts: &mut [Point], here: &[usize], first: bool) {
+    /// 写一个源行。`here`：在这一行上的跟踪点（`pts` 的下标，升序）。
+    fn row(&mut self, src: &Page, row: &Row, pts: &mut [Point], here: &[usize]) {
         let cols = self.out.cols as usize;
         let cells = src.cells(row);
         let wrapped = row.flags.contains(RowFlags::WRAPPED);
@@ -160,12 +160,6 @@ impl Writer {
         // 光标前面的空白也要写：它们在下一次打字之前。
         if here.first() == Some(&0) {
             len = len.max(pts[0].t.col as usize + 1);
-        }
-        // 第一行至少写一格，即使它是空的续行（上面的行被 ED3 删了、或者修剪掉了）也单独占一行：
-        // libghostty 的视口 pin 一直在跟踪，没滚动过视口时停在第一行的第 0 列（被删的行上的 pin 挪到
-        // 剩下的第一行开头，PageList eraseRows / erasePage），这一行就算有跟踪点。
-        if first {
-            len = len.max(1);
         }
         if len == 0 {
             // 空的续行属于上一行，不另起一行。
@@ -259,13 +253,17 @@ fn map_style(memo: &mut Option<(StyleKey, u16)>, src: &Page, page: &mut Page, si
 impl PageList {
     /// 改列数并 reflow，行数不变。`cursor` 是光标，其他跟踪点在 `others` 里，返回时都换算成新布局的位置
     /// （见 [`Tracked`]）。`remaining` 是 resize 前光标下方的行数，用来补行。
+    ///
+    /// `pin` 是 `others` 里视口 pin 的下标。返回它在 reflow 写完、按光标补行之前是不是落在了活动区：
+    /// libghostty 在这时就切回底部（PL:1523-1532），之后补的行把它推回 scrollback 也不再 pin 回去。
     pub(super) fn reflow_cols(
         &mut self,
         cols: u16,
         cursor: &mut Tracked,
         others: &mut [Tracked],
         remaining: usize,
-    ) {
+        pin: Option<usize>,
+    ) -> bool {
         let rows = self.rows as usize;
         let wrapped_before =
             self.continuations(self.first_stable() + self.history() as u64, cursor.row);
@@ -302,7 +300,6 @@ impl PageList {
         order.sort_by_key(|&k| (pts[k].t.row, k));
         let mut next = 0;
         let mut stable = self.pruned;
-        let first = self.pruned + hidden as u64;
         let mut skip = hidden;
         // 逐页取出源页，写完就释放；输出在写的过程中就按上限修剪（`prune_written`）。所以 resize 期间
         // 额外分配的是不超过上限加几页的输出，约 1 倍上限；加上还没释放的源页（原来的 scrollback，也约
@@ -319,7 +316,7 @@ impl PageList {
                     while end < order.len() && pts[order[end]].t.row == stable {
                         end += 1;
                     }
-                    w.row(&src, row, &mut pts, &order[next..end], stable == first);
+                    w.row(&src, row, &mut pts, &order[next..end]);
                     next = end;
                 }
                 stable += 1;
@@ -329,6 +326,9 @@ impl PageList {
 
         // 行数不够屏幕时在底部补空行（libghostty 的 `grow()`）。
         let mut blank = rows.saturating_sub(out.total_rows);
+        let pin_active = pin.is_some_and(|i| {
+            pts[1 + i].t.row >= out.pruned + (out.total_rows + blank - rows) as u64
+        });
         // 光标在活动区里时，按光标下方原来的行数补行，减去光标前面多出来的续行（这些续行已经把内容
         // 往下推了），免得把 scrollback 拉下来（`clear` 之后缩列是典型场景）。
         if pts[0].moved {
@@ -354,6 +354,7 @@ impl PageList {
         for (t, p) in others.iter_mut().zip(&pts[1..]) {
             *t = p.t;
         }
+        pin_active
     }
 
     /// 在末尾追加一个空行，不管活动区是否在最后一页（reflow 写完后由 `gather_active` 收拾）。

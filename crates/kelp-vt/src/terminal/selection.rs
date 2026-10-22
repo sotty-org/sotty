@@ -4,7 +4,7 @@
 use kelp_core::{SelectOp, SelectionKind, SelectionSpan, ViewPoint};
 
 use super::{State, Terminal};
-use crate::storage::{Page, Row, RowFlags, Wide};
+use crate::storage::{Page, PageList, Row, RowFlags, Wide};
 
 /// 选区端点：(行的稳定编号, 列)。
 type Point = (u64, u16);
@@ -13,13 +13,58 @@ type Point = (u64, u16);
 pub(crate) struct Selection {
     pub(super) anchor: Point,
     pub(super) head: Point,
-    kind: SelectionKind,
-    /// 建立选区时是不是在 alt screen：切屏后选区作废。
-    alt: bool,
+    pub(super) kind: SelectionKind,
+    /// 选区属于哪个屏。在另一个屏上时不画也不复制，切回它的屏时清掉（`switch_screen`）。
+    pub(super) alt: bool,
 }
 
 /// 选词时当作分隔符的字符（另外空白也是）。
 const WORD_SEPARATORS: &str = " \t\"'`()[]{}<>|,;│";
+
+/// 第 `i` 行（整个屏幕里的行号）的提示符标记，没有这一行时返回 None。提示符行和续行互斥（写标记时
+/// 先清掉另一个）。
+fn mark(pages: &PageList, i: usize) -> Option<Mark> {
+    pages.row(i).map(|(_, r)| {
+        if r.flags.contains(RowFlags::PROMPT) {
+            Mark::Prompt
+        } else if r.flags.contains(RowFlags::PROMPT_CONT) {
+            Mark::Cont
+        } else {
+            Mark::None
+        }
+    })
+}
+
+/// 从第 `from` 行（含）往上找到的第一个提示符的开头，libghostty `PromptIterator.nextLeftUp` 的第一个
+/// 结果：碰到提示符行就是它；碰到续行，往上找到提示符的开头，或者没有标记的行下面那一行。
+pub(super) fn prompt_start(pages: &PageList, from: usize) -> Option<usize> {
+    for i in (0..=from).rev() {
+        match mark(pages, i)? {
+            Mark::None => {}
+            Mark::Prompt => return Some(i),
+            Mark::Cont => {
+                for end in (1..=i).rev() {
+                    match mark(pages, end - 1)? {
+                        Mark::None => return Some(end),
+                        Mark::Prompt => return Some(end - 1),
+                        Mark::Cont => {}
+                    }
+                }
+                // 上面没有行了（scrollback 修剪过）：就用这一行。
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// 行上的 OSC 133 提示符标记。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    None,
+    Prompt,
+    Cont,
+}
 
 #[derive(PartialEq, Eq)]
 enum Class {
@@ -37,30 +82,35 @@ fn class(c: Option<char>) -> Class {
 }
 
 impl State {
-    /// 上一个（`dir = -1`）或下一个（`dir = 1`）OSC 133 提示符行放到视口顶上时的 `viewport_offset`。
-    pub(crate) fn prompt_offset(&self, dir: i32) -> Option<usize> {
+    /// 上一个（`dir = -1`）或下一个（`dir = 1`）OSC 133 提示符的第一行，行号是整个屏幕里的行号；找不到
+    /// 时返回 None。规则照 libghostty 的 `scrollPrompt` 和 `PromptIterator`（PL:3510-3560、6239-6386）：
+    /// 续行（`PROMPT_CONT`）也算提示符，往上碰到续行时往上找到提示符的开头，或者没有标记的行下面那一行；
+    /// 往下时如果视口顶行在提示符上，先跳过它的续行。
+    pub(crate) fn prompt_row(&self, dir: i32) -> Option<usize> {
         let pages = &self.screen().pages;
-        let history = pages.history();
-        let top = history - self.viewport_offset.min(history);
-        let is_prompt = |i: usize| {
-            pages
-                .row(i)
-                .is_some_and(|(_, r)| r.flags.contains(RowFlags::PROMPT))
-        };
-        let found = if dir < 0 {
-            (0..top).rev().find(|&i| is_prompt(i))
-        } else {
-            (top + 1..=history).find(|&i| is_prompt(i))
-        };
-        // 往下找不到时回到底部。
-        found.map(|i| history - i).or((dir > 0).then_some(0))
+        let top = pages.history() - self.viewport_offset();
+        let mark = |i| mark(pages, i);
+        if dir < 0 {
+            return prompt_start(pages, top.checked_sub(1)?);
+        }
+        let mut start = top + 1;
+        // 跳到最后一行就停：最后一行是续行时它就是找到的提示符（libghostty 的 `down(1) orelse break`）。
+        if mark(top)? != Mark::None {
+            while mark(start) == Some(Mark::Cont) && mark(start + 1).is_some() {
+                start += 1;
+            }
+        }
+        (start..)
+            .map_while(|i| Some((i, mark(i)?)))
+            .find(|&(_, m)| m != Mark::None)
+            .map(|(i, _)| i)
     }
 
     /// 视口第 `row` 行的稳定编号。
     fn stable_row(&self, row: u16) -> u64 {
         let pages = &self.screen().pages;
         let history = pages.history();
-        let top = history - self.viewport_offset.min(history);
+        let top = history - self.viewport_offset();
         pages.first_stable() + (top + row as usize) as u64
     }
 
@@ -89,6 +139,20 @@ impl State {
             }
             SelectOp::Clear => self.selection = None,
         }
+    }
+
+    /// 见 [`Terminal::selection_ends`]。
+    pub(super) fn selection_ends(&self) -> Option<((usize, u16), (usize, u16))> {
+        let sel = self.selection?;
+        if sel.alt != self.alt_active {
+            return None;
+        }
+        let first = self.screen().pages.first_stable();
+        let at = |p: Point| match p.0.checked_sub(first) {
+            Some(row) => (row as usize, p.1),
+            None => (0, 0),
+        };
+        Some((at(sel.anchor), at(sel.head)))
     }
 
     /// 选区的两端（已排序、已按选词 / 选行扩展），选区作废时返回 None。

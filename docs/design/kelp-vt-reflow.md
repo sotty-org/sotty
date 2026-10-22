@@ -1,8 +1,8 @@
 # kelp-vt：改列数的 reflow
 
-> 状态：第 1–4 步已实现（§8），第 5 步起未做。对应设计文档 §3.6、里程碑 M3。
+> 状态：第 1–7 步已完成（§8），第 8 步的手动验证等用户做。对应设计文档 §3.6、里程碑 M3。
 > 标注沿用设计文档：【事实】已读源码或实测；【推断】设计判断；【待验证】要用测试或测量确认。
-> §1 的 libghostty 规则由子 agent 读源码整理：【已核对】是我对照过源码的；【子 agent 报，未逐条核对】是还没有逐条对照的，实现到哪一条就核对哪一条，核对后改成【已核对】。同一条里引用的测试编号（T:16472 等）都还没核对。
+> §1 的 libghostty 规则由子 agent 读源码整理，第 7 步时已经逐条对照过源码，都标【已核对】。引用的测试编号只核对了 T:16472、T:16493 两个。
 > libghostty 源码 @765ea37a（MIT），路径都相对 `experiments/.tools/ghostty/src/terminal/`：PL = `PageList.zig`，Scr = `Screen.zig`，T = `Terminal.zig`。只借鉴规则，不打算移植代码；如果实现时要逐段照搬，按 AGENTS.md 加文件头和 `Kelp:` 注释。
 
 ## 0. 结论
@@ -18,8 +18,8 @@
 
 - 【已核对】只有主屏、并且 DECAWM 开着才 reflow（`.reflow = modes.get(.wraparound)`，T:4142；alt screen 一律不 reflow，T:4157）。DECAWM 关时主屏改列也只截断（测试 T:16472）。
 - 【已核对】列数不变时只改行数，不可能 reflow。变宽：先改列（reflow）再改行；变窄：先按旧列数改行，再改列（PL:1304-1324）。注释的理由是"先 unwrap 再 grow"。
-- 【子 agent 报，未逐条核对】resize 一开始就结束同步输出（T:4116）。kelp 已经这样做。
-- 【子 agent 报，未逐条核对】0 尺寸在改任何状态前就拒绝（T:4087）。kelp 的 `clamp_size` 把列数夹到 ≥ 2，所以 1 列的情况不会出现（libghostty 在 1 列时把宽字符换成空格，PL:2189-2209）。
+- 【已核对】resize 一开始就结束同步输出（T:4116），尺寸没变、只改像素尺寸时也结束，然后才在 4119 提前返回。kelp 原来在尺寸没变时先返回，不结束同步输出，第 7 步之后改成一样。
+- 【已核对】0 尺寸在改任何状态前就拒绝（T:4087）。kelp 的 `clamp_size` 把列数夹到 ≥ 2，所以 1 列的情况不会出现（libghostty 在 1 列时把宽字符换成空格，PL:2189-2209）。
 
 ### 1.2 一行的有效长度
 
@@ -28,12 +28,12 @@
 - 【已核对】空行如果带 prompt 标记，长度按 1 算，这样它一定会被写出来（PL:1676）。
 - 【已核对】行上有跟踪点时，长度至少延伸到跟踪点的列 + 1。光标也一样，所以光标前面的空白会跟着 reflow（PL:1711-1721）。
 - 【已核对】视口 pin（PageList 初始化时就在跟踪，PL:669-704）没滚动过视口时停在整个屏幕第一行的第 0 列，被删的行上的 pin 挪到剩下的第一行开头（eraseRows、erasePage）。所以第一行长度至少是 1，即使它是空的续行也单独占一行。kelp 在 reflow 里照这个效果处理第一行。
-- 【已核对】kelp 只模仿了视口从没滚动过的情形。滚动视口时 libghostty 把 pin 挪到视口顶行的第 0 列（PL:3325、3374、3392、3430-3454）；回到底部只把 `viewport` 改回 `.active`，pin 留在原处（PL:3314）。所以用户滚动过之后，pin 所在的那一行在 reflow 时长度至少是 1，是空行就不再延迟或丢掉。【推断】是空的续行时，这一格接在上一行后面写，不单独占一行（只有第一行前面没有内容，才从行首开始）；没有用 difftest 验证。kelp 现在不跟踪这个 pin，第一行以外不做这种处理，第 6 步改（§4.5）。
+- 【已核对】第 6 步之前 kelp 只模仿了视口从没滚动过的情形，现在照搬了视口 pin（§4.5）。滚动视口时 libghostty 把 pin 挪到视口顶行（PL:3325、3374、3392、3430-3454，列见 §4.5）；回到底部只把 `viewport` 改回 `.active`，pin 留在原处（PL:3314）。所以用户滚动过之后，pin 所在的那一行在 reflow 时长度至少是 1，是空行就不再延迟或丢掉。【事实】是空的续行时，这一格接在上一行后面写；上一行正好写满新的一行时，就多出一个只有空格的续行（`tests/viewport.rs` 的 `empty_continuation_pinned`：25 个 a、第二行擦空，滚到这一行再回到底部，变成 10 列后 libghostty 的 scrollback 比 kelp 多一行）。第 6 步之后同一用例一致。
 
 ### 1.3 接回、重折和空行
 
 - 【已核对】目标位置在源行之间是连续的。源行带 wrap 时，下一行接着写在同一个目标位置后面，这就是"接回"。目标行写满时，把它标成 wrap，换到新行，新行标成续行，并复制行元数据（PL:1756-1761, 1851-1854）。
-- 【子 agent 报，未逐条核对】硬换行的长行变窄时折成软换行，不截断（T:16493：`0123` 从 4 列变成 2 列，结果是 `01` / `23`）。
+- 【已核对】硬换行的长行变窄时折成软换行，不截断（T:16493：`0123` 从 4 列变成 2 列，结果是 `01` / `23`）。
 - 【已核对】空行延迟写出：长度为 0 的行只计数，等后面遇到非空行才补写（PL:1723-1731）。所以末尾的空行不会写出来，之后靠 `grow()` 补到屏幕行数。这是"变窄时光标下方的空行不把内容推高"的主要机制。
 - 【已核对】空的续行直接丢掉，不计数（PL:1729）。"续行"看的是行自己的 `wrap_continuation` 标记，不是上一行的 wrap：
   - 折行时给新行标上（T:1828 printWrap）；ED 清行时整行元数据重置；IL、DL（SU、SD、RI 走它们）把挪动的行的 wrap 和续行都清掉，行尾的 spacer head 改成窄格（T:3075、3243，rowWillBeShifted T:2906）；
@@ -48,7 +48,7 @@
 
 ### 1.5 旁表数据和行标记
 
-- 【子 agent 报，未逐条核对】grapheme、超链接、样式都按格子迁移到目标页。样式有"源页 + 源 id"的单项缓存（PL:2233-2516）。kitty 的 Unicode placeholder 行标记跟着格子走（PL:2237-2242）。
+- 【已核对】grapheme、超链接、样式都按格子迁移到目标页（`reflowRow` 的逐格路径：grapheme PL:2261，超链接 PL:2317）。样式有"源页 + 源 id"的单项缓存（`style_cache`，PL:2063、2454）。kitty 的 Unicode placeholder 行标记跟着格子走（PL:2237-2242）。
 - 【已核对】行的 prompt 标记（只有 semantic_prompt，copyRowMetadata）在每个目标行开头和每次折行后都会复制，所以折出来的续行也带同样的标记（PL:1752, 1759, 2787-2789）。格子上的语义区随格子一起复制。
 
 ### 1.6 光标和其他跟踪点
@@ -60,7 +60,7 @@
   - 先记下光标下方原来有几行，以及光标所在逻辑行前面有几个续行；
   - reflow 后按续行数的变化补空行，让光标在屏幕上的行号不变；
   - 典型场景：`clear` 之后光标在空屏幕顶上，这时缩列不该把 scrollback 拉下来（Scr:8783、PL:18370）。
-- 【子 agent 报，未逐条核对】选区、视口顶行、搜索高亮都是跟踪点，规则和上面相同。视口顶行落进活动区时，切回"跟随底部"（PL:1329-1334, 1527-1532）。
+- 【已核对】选区和视口顶行都是跟踪点，规则和上面相同（§4.4、§4.5）。视口顶行落进活动区时，切回"跟随底部"（PL:1329-1334, 1527-1532）。搜索高亮也是跟踪点，这一条没核对，kelp 没有搜索。
 
 ### 1.7 行数变化
 
@@ -74,28 +74,28 @@
 
 ### 1.8 resize 顺带改的状态
 
-- 【子 agent 报，未逐条核对】DECSTBM、DECSLRM 重置为全屏（T:4234-4239）。kelp 已经重置上下边距；DECSLRM 还没实现。
-- 【已核对】只要列数变了，tab stop 全部重建成每 8 列一个，自定义的丢掉；只改行数时保留（T:4123-4132）。**kelp 现在保留原有的 tab stop，只给新增的列补默认值**，和 libghostty 不同，见 §7 决定 3。
-- 【子 agent 报，未逐条核对】resize 后，如果光标在提示符或输入区（语义区不是 output），清掉提示符和输入行，交给 shell 收到 SIGWINCH 后重画（`clearPromptForRedraw`，Scr:2194, 2287-2345）。默认从提示符开头清到底；shell 可以用 OSC 133 的 `redraw=0` 关掉。**kelp 没有这一步**，见 §7 决定 1。
+- 【已核对】DECSTBM、DECSLRM 重置为全屏（T:4234-4239）。kelp 已经重置上下边距；DECSLRM 还没实现。
+- 【已核对】只要列数变了，tab stop 全部重建成每 8 列一个，自定义的丢掉；只改行数时保留（T:4123-4132）。kelp 以前保留原有的 tab stop、只给新增的列补默认值；第 6 步起照 libghostty 重置（§7 决定 3，用例 `cols_change_resets_tabs`、`narrow_widen_resets_tabs`）。
+- 【已核对】resize 后，如果主屏光标所在的语义区不是 output（在提示符或输入区里），清掉提示符和输入行，交给 shell 收到 SIGWINCH 后重画（`clearPromptForRedraw`，Scr:2194、2287-2345）。`redraw=1`（缺省）从提示符开头（PromptIterator 往上找，含光标行）清到最后一行，找不到开头就不清；`redraw=last` 只清光标那一行；`redraw=0` 不清。只把格子清成空格，不删行，行标记不动。`redraw=` 由 133;A 和 133;N 设置，值认不出时不改（T:2145、2169-2186，semantic_prompt.zig:208-214）。Terminal 缺省 `.true`（T:110），C API 改成 `.false`（c/terminal.zig:1044）。kelp 第 6 步照做，缺省清，和 C API 的差别登记为 `prompt-redraw-default-on`（§7 决定 1）。【已核对】libghostty 清之前不看要清的行里有什么，标记只丢一半时会把上一条命令的输出清掉；kelp 这时不清，登记为 `prompt-redraw-keeps-output`（§7 决定 1）。
 - 【已核对】scrollback 上限：resize 结束时只按行数上限修剪（PL:1287, 1339），字节上限要等以后 `grow()` 需要新页时才检查。所以 reflow 后字节数可能暂时超过上限。kelp 按字节上限，打算 reflow 完马上修剪（§3.5）。
 
 ### 1.9 性能做法
 
-- 【子 agent 报，未逐条核对】没有"整页都没有软换行就直接拷贝"的快路径。每次改列都把整个 scrollback 逐行重写一遍，复杂度 O(总格子数)。
-- 【子 agent 报，未逐条核对】行内有批量快路径：同样式、没有旁表数据的连续格子用 SIMD 掩码找出来，整段 memcpy（`bulkRunLength` / `copyRun`，PL:1763-1782, 1886-2129）。有跟踪点的行走慢路径。
+- 【已核对】没有"整页都没有软换行就直接拷贝"的快路径。每次改列都把整个 scrollback 逐行交给 `reflowRow` 重写一遍（PL:1478-1500），复杂度 O(总格子数)。
+- 【已核对】行内有批量快路径：同样式、没有旁表数据的连续格子，按位掩码比较原始格子找出来（`BulkRunMask`），整段拷贝（`bulkRunLength` / `copyRun`，PL:1763-1782、1951、2045）。有跟踪点的行走慢路径（PL:1769-1771）。
 - 【已核对】termio 把 resize 消息按 25 ms 合并（`src/termio/Thread.zig:30`）。
 - 【已核对】TODO：可见页以外的 reflow 推迟做（PL:1266），目前还没做。
 
-## 2. kelp 现状（第 4 步之后）
+## 2. kelp 现状（第 7 步之后）
 
-- 【事实】`Terminal::resize`（`terminal/mod.rs`）：主屏在 DECAWM 开时 reflow，alt screen 和 DECAWM 关时截断。光标、保存的光标、图片锚点作为跟踪点交给 `PageList::resize` 换算；光标落到活动区外放到 (0,0)，再按 pending wrap 的规则处理。视口还是回到底部、选区还是清掉（第 6 步改）。
+- 【事实】`Terminal::resize`（`terminal/mod.rs`）：主屏在 DECAWM 开时 reflow，alt screen 和 DECAWM 关时截断。光标、保存的光标、图片锚点作为跟踪点交给 `PageList::resize` 换算；光标落到活动区外放到 (0,0)，再按 pending wrap 的规则处理。第 6 步起视口和选区都跟着内容走（§4.5、§4.4），矩形选区在列数变了时清掉。
 - 【事实】`PageList::resize`（`storage/pagelist.rs`）：只改行数时原地改最后一页（第 2 步）；改列数并 reflow 时走 `pagelist/reflow.rs` 的写入器（逐页取出源页，写完就释放）；截断时重建，列少了清掉被切开的宽字符，列多了把原来最后一列的 spacer head 改成窄格、去掉软换行和续行标记（`resize-noreflow-grow-clears-wrap`）。最后 `prune()`。
 - 【事实】行标记新增 `WRAP_CONT`（续行），规则照 §1.3。写入、IL/DL/SU/SD/RI、ECH/DCH/EL 都按 libghostty 维护它。
 - 【事实】第 4 步顺带修的老问题（和 reflow 无关，随机差分发现）：1049 在已经处于目标屏时也保存、恢复光标，进 alt 时先清屏再拷光标（T:4917-4963）；ED2 的提示符判断跟 libghostty（semantic_prompt 不是 none 的最后一行）；spacer head 和清掉的半个宽字符用当前背景色；ECH 和 DCH 处理折行宽字符的 spacer head（splitCellBoundary）；换行进提示符续行时整个替换提示符标记。
 - 【事实】差分：`RESIZE_CASES`（含 R 用例）全部和 libghostty 一致；`reflow.rs` 的随机差分 9 个种子各 3000 例全部一致，比较屏幕、光标、每行的提示符和续行标记、scrollback 的每一格。
 - 【事实】基准（`kelp-appcore` 的 `bench_resize_ten_full_tabs`，2026-10-21，负载约 11，只能当量级看）：
   - 10 个 tab，每个约 9700 行 × 120 列（10 MiB 上限写满），每次 resize 每个 tab 0.67–0.89 ms，10 个 tab 共 6.7–9.2 ms；
-  - 这是"所有行拷一遍"的成本，只改行数也一样（现在只改行数也会重建整个 PageList）；
+  - 这是"所有行拷一遍"的成本。测的时候只改行数也会重建整个 PageList，第 2 步之后不再重建，这组数字没有重测；
   - alacritty 后端同一个测试的数字不能直接比：它的 scrollback 只有 3640 行，拖动那几步也没有行需要折。
 
 ## 3. 数据结构和算法
@@ -180,35 +180,40 @@ libghostty 的做法：
 - 【已核对】Screen 的选区必须是 tracked selection（Screen.zig:58），两端是 PageList 的跟踪 pin，reflow 时和别的 pin 用同一套规则：在空白区夹到目标行行末，并把那一行的长度延伸到 pin 的列 + 1（§1.2、§1.6）。
 - 【已核对】不 reflow 时（alt screen、DECAWM 关），列数变少就把 pin 的列夹到最后一列（PL:2837-2839）。
 - 【已核对】pin 所在的行被修剪掉时，pin 挪到新的第一行开头（§1.2）。kelp 的 `selection_bounds` 已经这样夹。
+- 【已核对】每个屏各有一个选区。`switchScreen` 清掉切进去的那个屏的选区（Terminal.zig:4870），已经在目标屏上时什么都不做（4828）。所以主屏的选区在 alt screen 期间还在，照样跟着主屏 resize，回到主屏时清掉。
 
-kelp 的做法：
-- 选区的 `anchor`、`head` 作为跟踪点交给 `PageList::resize`。只交给选区所在的屏（`sel.alt`）。reflow 后写回；不 reflow 时把列夹到 `cols - 1`。
+kelp 的做法（已实现）：
+- 选区的 `anchor`、`head` 作为跟踪点交给 `PageList::resize`，已修剪的端点先夹到最早一行的行首。只交给选区所在的屏（`sel.alt`）。reflow 后写回；不 reflow 时把列夹到 `cols - 1`。
 - 矩形选区（`SelectionKind::Block`）在列数变了时清掉，只改行数时保留（§7 决定 4）。libghostty 保留矩形选区的两个 pin，所以登记差异 `block-selection-cleared-on-cols`。
-- 选词、选行的选区照样只记两个端点，扩展在读的时候做（现在就是这样），不用改。
+- 切屏时清掉切进去的那个屏的选区，和 libghostty 一样（`switch_screen`）。kelp 只有一个选区，`sel.alt` 记它属于哪个屏；在另一个屏上时不画也不复制。以前回到原来的屏时选区原样出现，在 alt screen 上 resize 过还会挪了位置再出现（ac7 复查发现）。宿主不自己清选区，有没有选区都问内核。
+- 选词、选行的选区照样只记两个端点，扩展在读的时候做（现在就是这样），不用改。【推断】libghostty 的 `selectWord`、`selectLine` 在建选区时就把两端定在词或行的边上，之后跟着 reflow 走；kelp 每次读的时候按新的折行重新扩展。选行时两边都是整个逻辑行。选词时，一个词被 reflow 折到两行，kelp 只在本行内扩展，会比 libghostty 短。差分没覆盖这一条：difftest 设的是两端不扩展的选区，比的是原始端点。
 - 拖选到一半时 resize：下一次 `SelectOp::Update` 用新的视口坐标，`anchor` 已经换算过，不用特殊处理。
 - 用户看得到的变化：拖窗口时选区不再消失，复制得到的是同样的文字（换行的位置按新的折行）。kelp-f6 通知 kelp-99。
+
+- 【已核对】跟踪点还会影响改行数：变矮时从底部往上去掉没有文字的行，碰到任何跟踪点所在的行就停（PL:3222-3230，`trimTrailingBlankRows`），选区端点和视口 pin 都算。kelp 的 `keep_row` 已经看所有交进去的跟踪点，所以选区端点和视口 pin 都要交进去。Block 选区在改列数时也要先交进去参加 resize，之后再清掉，不然去掉的行数和 libghostty 不一样（【事实】alt screen 上写 `ab\r\ncd`、在第 8 行放一个跟踪点，19×9 变 19×3：没有跟踪点时剩下 `ab`、`cd`、空行；有跟踪点时三行全空，`ab`、`cd` 被推出去了。随机差分里的 Block 选区就是这样对不上的）。
 
 ### 4.5 视口（第 6 步）
 
 libghostty 的做法：
 - 【已核对】视口有三种状态：`.active`（跟随底部）、`.top`、`.pin`（PL:690）。视口 pin 从 PageList 建立起就一直在跟踪（PL:668-704）。
 - 【已核对】只有进入或停在 `.pin` 时才挪动 pin（PL:3325、3374、3392、3432、3453）。滚到顶（`.top`）或者回到底部（`.active`）只改状态，pin 留在原处（PL:3314-3315、3331-3340、3440-3462）。
-- 【已核对】resize 后 pin 落进活动区，就切回 `.active`（PL:1329-1334、1527-1532、2947-2949）。
-- 所以视口 pin 同时决定了两件事：回看时视口顶行跟着内容走；pin 所在的行在 reflow 时长度至少是 1（§1.2）。kelp 现在"第一行至少写一格"的特例，其实就是从没滚动过时的 pin。
+- 【已核对】resize 后 pin 落进活动区，就切回 `.active`（PL:1329-1334、1527-1532、2947-2949）。查三次：resize 结束时；reflow 写完、补行之前（1527）；改行数时从 scrollback 拉回行之后（2947）。中途切回的，之后补行、reflow 又把 pin 推回 scrollback，也不再 pin 回去。所以变宽同时变矮、变窄同时变高时，只查最后的位置会漏掉（随机差分 `random_reflow_scrolled` 发现的）。
+- 【已核对】每个屏有自己的 PageList 和视口，`switchScreen` 不动视口（Terminal.zig:4826-4886）；`scrollViewport` 只滚当前屏（Terminal.zig:2821-2829），所以在 alt screen 上滚动、ED 3 只动 alt screen 的视口（ED 3 这条是推断，差分用例 `through_alt_screen` 和它一致）。回到主屏时视口还在原处。
+- 【已核对】跳提示符（`scrollPrompt`，PL:3510-3560；`PromptIterator`，PL:6239-6386）：续行也算提示符。往上从视口顶行的上一行找，碰到续行就往上找提示符的开头，或者没有标记的行下面那一行；往下从视口顶行的下一行找，视口顶行在提示符上时先跳过它的续行。找到的行在活动区就回到底部，找不到就不动。
+- 所以视口 pin 同时决定了两件事：回看时视口顶行跟着内容走；pin 所在的行在 reflow 时长度至少是 1（§1.2）。kelp 以前"第一行至少写一格"的特例，其实就是从没滚动过时的 pin。
 
-kelp 的做法：
-- 每个屏加一个 `viewport_pin: Tracked`（稳定编号 + 列），初始值是第一行第 0 列。规则照 libghostty：
-  - `scroll_viewport` 停在中间位置时（不在顶、也不在底），pin 的行设成视口顶行。列在跳到某一行时设成 0；按行滚动时【待验证】libghostty 的 upOverflow、downOverflow 是不是只挪行、不改列，实现前核对；
+kelp 的做法（已实现）：
+- `Screen` 加 `viewport_pin: Tracked`（稳定编号 + 列），初始值是第一行第 0 列，RIS 重建屏幕时复位。只有主屏的 pin 会动；alt screen 没有 scrollback，视口总在底部。规则照 libghostty：
+  - `scroll_viewport` 停在中间位置时（不在顶、也不在底），pin 的行设成视口顶行。【已核对】列：从 `.top`、`.active` 按行滚动时，从视口左上角（第 0 列）挪（PL:3470-3503）；已经在 `.pin` 时直接挪 pin，upOverflow、downOverflow 只改行、保留列，跨页时夹到最后一列（PL:7519-7590）；跳到提示符时用提示符的位置（PL:3554-3561）。所以列只在 resize 换算以后才可能不是 0；
   - `Top`、`Bottom`、滚回底部时 pin 不动；
   - pin 所在的行被修剪掉时，用的时候夹到第一行第 0 列（和选区端点一样）。
-- resize 时把 `viewport_pin` 当作普通跟踪点交进去，去掉 reflow 里 `first` 的特例。pin 所在的行就按"其他跟踪点"的规则延伸长度，第一行的效果不变，滚动过之后的效果也和 libghostty 一致。
-- `viewport_offset` 的换算：
-  - resize 前 `offset == 0`：之后还是 0；
-  - `offset == history`（在顶）：之后等于新的 history；
-  - 其余情况：用 pin 的新行号换算出 offset，pin 落进活动区就设成 0。
-  - kelp 不单独记 `.top` 状态。【推断】除了顶行被修剪的时候，`offset == history` 和 libghostty 的 `.top` 等价。
-- alt screen 没有 scrollback，offset 一直是 0；主屏的 pin 在切到 alt 期间照样跟着主屏 resize。
-- 用户看得到的变化：回看时拖窗口，看的位置不再跳回底部。
+- resize 时主屏把 `viewport_pin` 当作普通跟踪点交进去，reflow 里 `first` 的特例去掉了。pin 所在的行按"其他跟踪点"的规则延伸长度，变矮时它所在的空行也不去掉（§4.4 末尾）；不 reflow 时列夹到最后一列。`.pin` 时 pin 落进活动区就回到底部：`PageList::resize` 在 libghostty 查的两个中间位置也查，结果和最后的位置一起返回。
+- 跳提示符照上面 libghostty 的规则（`State::prompt_row`）。以前只看提示符行、不看续行，往下找不到时回到底部。
+- 视口状态照搬三种（`Viewport::{Active, Top, Pin}`），`viewport_offset` 不再存，由状态算出来：`Active` 是 0，`Top` 是 history，`Pin` 是 history 减 pin 的行号。新输出、修剪、resize 都不用再改 offset：以前写入时把 offset 加上滚出去的行数，现在 pin 用的是稳定编号，自然停在原来的内容上。在顶时 scrollback 变长也一直在顶，和 libghostty 的 `.top` 一样（以前 offset 只在大于 0 时才跟着加，history 为 0 时按"到顶"就停不住）。
+- 【已核对】LF 到滚动区底部、在原地转动滚动区时（整行宽、不进 scrollback 的那条路），libghostty 把区内的跟踪点跟着内容上移一行，顶行上的挪到滚动区上面那一行，是页里第一行的只把列归零（`cursorScrollRegionUp`，Scr:1397-1403；跨页的慢路径 PL:5404-5414 相同）。IL、DL、SU、SD 只交换行，跟踪点留在原位（T:3093-3101）。kelp 在 `rotate_rows` 里照做，只挪视口 pin；"页里第一行"按整个屏幕的第一行算（差别见 kelp-vt.md §9 第 11 项）。以前 pin 不动，回到底部后留在活动区里的 pin 和 libghostty 停在不同的行上，之后 reflow 时 scrollback 差一行（随机差分 `random_reflow_selection` 发现，用例 `pin_moves_with_region_scroll`）。选区不走这条，用 kelp 自己的 `rotate_selection`。
+- 切屏不动主屏的视口；在 alt screen 上滚动、ED 3 也不动它。主屏上的 ED 3 和 RIS 回到底部（`Active`）。主屏的 pin 在切到 alt 期间照样跟着主屏 resize。
+- 已知差异，暂不改（ac7 复查提出）：【已核对】libghostty 修剪掉 pin 所在的页时，如果视口行号的缓存还在，就把状态改成 `.top`；缓存失效时保持 `.pin`，pin 挪到新的第一页左上角（PL:4064-4090）。kelp 一直保持 `Pin`，用的时候把 pin 夹到第一行。【推断】两边看到的都是最顶上，只在后面的 resize 把所有行都拉进活动区时才分开：`.top` 之后来了新输出还停在顶上，kelp 的 pin 落进活动区，回到底部、跟随输出。要修剪掉 pin 所在的页，又要把 scrollback 全部拉回活动区，只有很极端的 resize 序列才会碰到。
+- 用户看得到的变化：回看时拖窗口，看的位置不再跳回底部；回看时进入全屏程序（vim 之类）再退出，回到原来看的位置，不再回到底部。要不要在按键、输出时回到底部由宿主决定。
 
 ### 4.6 第 6 步的差分和提交
 
@@ -216,17 +221,19 @@ kelp 的做法：
   - 滚动视口：`ghostty_terminal_scroll_viewport`；
   - 读视口位置：`GHOSTTY_TERMINAL_DATA_SCROLLBAR` 的 offset，等于视口顶行在整个屏幕里的行号；
   - 跟踪点：`ghostty_terminal_grid_ref_track` 和 `ghostty_tracked_grid_ref_point`（SCREEN 坐标），和选区 pin 是同一套机制，用来比较选区两端。
+  - 选区：`GHOSTTY_TERMINAL_OPT_SELECTION` 设、`GHOSTTY_TERMINAL_DATA_SELECTION` 读，再用 `ghostty_terminal_point_from_grid_ref` 换成 SCREEN 坐标。`tests/viewport.rs` 用 libghostty 真正的选区，所以切屏清选区这一条也比到了；随机差分还用跟踪点。
 - kelp 封装要给 difftest 加读选区端点、视口顶行的入口，和现在的 `prompt_row` 一样只给测试用，不改 kelp-core 的接口。
 - 用例：
   - R-29：回看时变窄、变宽，视口顶行落进活动区回到底部，在顶时 resize；
   - 滚动过再回到底部之后 resize：验证 §1.2 那条推断；
   - 选区端点在内容里、在空白区、跨折行，Block 选区改列和只改行；
-  - 随机差分加两种片段：滚动视口，以及在随机位置放两个跟踪点当选区。
+  - 随机差分加两种片段：滚动视口，以及在随机位置放两个跟踪点当选区。放了选区的那一轮连着 resize 1 到 3 次，每次都比两端；Block 选区改列时 kelp 清掉，libghostty 那边同时放掉跟踪点，否则后面的 resize 里两边的跟踪点不一样，去掉的空行数也不一样。选区不跨过后面的输入：kelp 在滚动区里滚动时会挪或清选区（`selection.rs` 的 `rotate_selection`），跟踪点没有这一套；
+  - 固定用例（ac7 复查补的，`viewport.rs` 的 `selection_fixed_cases`）：切屏来回、alt screen 上 resize 再回来、alt screen 上的选区不影响主屏变矮、DECAWM 关时列夹到最后一列、Block 选区改列时先参加 resize。已修剪的端点先夹到最早一行再参加 resize，这一条画出来看不出区别，由 kelp-vt 单元测试 `pruned_selection_start_clamped_through_resize` 直接查。
 - 提交顺序：
   1. difftest 封装和用例，先记下 kelp 现在的差别（不提交失败的测试，失败的先 ignore 并写明原因）；
   2. 视口 pin 和视口跟着内容走，去掉 `first` 特例；
   3. 选区跟着内容走，Block 选区改列时清掉，登记差异。
-- 待你定：
+- 已定（kelp-f6，第 6 步按这两条做了）：
   - 要不要照搬"回到底部后 pin 留在原处"。我建议照搬：机制和视口跟着内容走是同一个，代价是每个屏多一个跟踪点。差分能逐格一致，随机差分也不用排除滚动过的情形。不照搬的话，要保留 `first` 特例，再登记一条差异。
   - Block 选区按决定 4 改列时清掉，登记成差异。如果改成跟 libghostty 保留两个 pin，代码更少，但 reflow 之后的矩形会选到乱的区域。
 
@@ -271,7 +278,7 @@ kelp 的做法：
 **scrollback 和视口**
 - R-27 scrollback 跨页的软换行（PL:16328、16545）。
 - R-28 变窄时尾部空行吸收折出来的行，中间的空行保留（PL:18218、18261）。
-- R-29 回看时 resize，视口跟着内容（PL:19448、Scr:8012）。**还没写**，和第 6 步的视口一起做。kelp 的差分框架要能读 libghostty 的视口位置，【待验证】C API 有没有暴露。
+- R-29 回看时 resize，视口跟着内容（PL:19448、Scr:8012）。【事实】C API 有 `GHOSTTY_TERMINAL_DATA_SCROLLBAR`，用例在 `tests/viewport.rs`，随机差分在 `tests/reflow.rs`（滚动视口、放选区）。第 6 步之后都不再 ignore。
 - R-30 同时改行数和列数，光标在底部 / 在顶部（PL:15873、15904）。
 
 **随机差分**（像 `clusters.rs` 那样）
@@ -331,6 +338,29 @@ kelp 的列变化现在只截断，不 reflow，所以下面 kelp 的列变化�
   - (b) 只改计费口径，内存还是浪费着（不倾向）；
   - 允许活动区跨页（改动大）。
 
+### 6.2.1 第 5 步之后的绝对值（2026-10-21，约定的安静窗口里测，但机器负载不低）
+
+【事实】同一个基准、同样的参数（400×120、10 MiB 写满、每种变化来回 15 次），main 79f1e2bc（已含 reflow 第 1–5 步），release，单独的 worktree 和 target 目录。在 orchestrator 约的安静窗口里先后跑两遍，不是并行：每遍开始前先记下时间、loadavg、电源和 CPU 前几位的进程，再跑基准。一遍约 1 秒，所以两遍的开始时间只差 1 秒（20:55:30、20:55:31）；两次快照的 loadavg 一模一样（【推断】macOS 的 loadavg 约 5 秒才更新一次）。原始输出在本机 scratchpad 的 `resize-bench-quiet-{1,2}.txt`（没有提交）。
+- 接着电源。窗口里其他开发会话的 build、test、bench 都停了，但机器并不安静，这组数字不算真正安静条件下的结果：开跑时 loadavg 9.07 / 13.68 / 12.14，CPU 前几位是 WindowServer（46–48%）、WeChat（20–25%），还有 Spotlight（第 1 遍 mdworker_shared 三个各 17%）。mixed 和 worst 两遍差不到 3%；common 第 1 遍有几项偏慢，最多是第 2 遍的 1.7 倍（列数减半 400→200：0.286 对 0.164）。
+- 下表是两遍的中位数范围，两个方向合在一起；单位 ms。
+
+| 内容 | 变化 | kelp | libghostty | kelp / libghostty | 按每行 |
+|---|---|---:|---:|---:|---:|
+| common | 拖动 400↔399 | 0.14–0.23 | 0.52–0.54 | 0.27–0.43 | 0.41–0.65 |
+| common | 列数减半 400↔200 | 0.14–0.29 | 0.38–0.55 | 0.31–0.52 | 0.47–0.77 |
+| common | 行列同时改 | 0.14–0.22 | 0.52–0.53 | 0.27–0.40 | 0.40–0.60 |
+| mixed | 拖动 400↔399 | 0.37–0.41 | 0.55–0.63 | 0.59–0.74 | 0.91–1.15 |
+| mixed | 列数减半 400↔200 | 0.37–0.40 | 0.43–0.46 | 0.86–0.88 | 1.33–1.36 |
+| mixed | 行列同时改 | 0.37–0.41 | 0.55–0.64 | 0.59–0.74 | 0.91–1.15 |
+| worst | 拖动 400↔399 | 0.87–0.91 | 2.18–2.31 | 0.39–0.40 | 0.61–0.62 |
+| worst | 列数减半 400↔200 | 0.89–0.93 | 1.27–1.32 | 0.67–0.73 | 1.05–1.14 |
+| worst | 行列同时改 | 0.86–0.96 | 2.19–2.31 | 0.39–0.42 | 0.61–0.66 |
+
+- kelp 所有项的最大值不超过 0.993 ms（worst 的行列同时改）。只改行数两边都在 0.002 ms 以内。
+- 【事实】目标（常见内容 ≤ 2 ms、最坏 ≤ 3 ms）达到了，余量很大。按每行算还比 libghostty 慢的：列数减半两个方向，mixed 1.33–1.36、worst 1.05–1.14；mixed 拖动变窄（400×120→399×120）1.14–1.15；mixed 行列同时改变窄（400×120→399×119）1.13–1.15。绝对值上 kelp 每项都比 libghostty 快，因为 kelp 的 scrollback 行数只有它的 63–65%（上面"顺带发现"那一条）。
+- 【推断】scrollback 装满预算以后（§9 第 9 项修好），按每行的比值就是绝对值的比值。
+- 【推断】mixed 的列数减半要不要复用源页缓冲区，按这组数字看不急：0.40 ms 离目标很远。等 §9 第 9 项修完、行数和 libghostty 一样多时再量一次，再定。
+
 ### 6.3 测量计划（先测再写代码）
 
 1. 【已做，见 §6.2】在 kelp-vt-difftest 里加 `examples/resize_bench.rs`（difftest 才能链接 libghostty）：
@@ -356,7 +386,9 @@ kelp 的列变化现在只截断，不 reflow，所以下面 kelp 的列变化�
 
 1. **resize 后清掉提示符和输入行，交给 shell 重画**，跟 libghostty 一致，支持 OSC 133 的 `redraw=0`。
    - p10k 下 133 标记现在可能丢（kelp-e2 在修）。丢了的时候按"没有集成"处理，不清任何行，不能清错行。这一条要有测试。
-   - 【事实】kelp 现在只集成了 zsh（`crates/kelp-appcore/shell-integration/zsh/.zshrc` 第 73 行），发的是不带参数的 `133;A`，按 libghostty 的规则就是"会重画"。【待验证】zsh 的 zle 收到 SIGWINCH 会重画提示符，在 Kelp 里手动确认。
+   - 【事实】kelp 现在只集成了 zsh（`crates/kelp-appcore/shell-integration/zsh/.zshrc` 第 73 行），发的是不带参数的 `133;A`，按 libghostty 的规则就是"会重画"。【待验证】zsh 的 zle 收到 SIGWINCH 会重画提示符，在 Kelp 里手动确认，步骤见 §8 第 8 步。
+   - 【事实】第 6 步已实现（`State::clear_prompt_for_redraw`），缺省清，RIS 回到缺省。标记全丢了时光标的语义区是 output（或往上找不到提示符开头），不清：用例 `prompt_redraw_marks_lost`、`prompt_redraw_in_output`。其余用例 `prompt_redraw_all`、`_last`、`_off`、`_unmarked_input_rows`、`_unknown_keeps`、`_reset_by_ris`、`_into_scrollback`、`_while_on_alt`，随机差分的片段加了三种 `redraw=`。
+   - 【事实】上一条只管标记全丢。只丢一半时（133;D 之后只发了 B 没发 A；提示符那一行被 DL 删掉，重写时没带 A），光标在输入区里，往上找到的是上一条命令的提示符，按 libghostty 的规则会把中间那条命令的输出一起清掉（ac7 第 35 轮复查发现）。kelp 改成：要清的行里压着命令输出就不清，代价是这时旧提示符可能没重画干净。压着输出指：开头那一行下面的行里有 output 语义的文字；或者开头那一行里，第一个提示符或输入格之前、或者输入文字之后有输出文字（ac7 第 36 轮：133;C 没换行就输出，之后只发 B；redraw=last 时输出没换行就发 B；输出没换行就发 133;P）。开头那一行的其余位置不查：133;A 写在原有输出上时，还没输入的话残留的文字照清（用例 `prompt_redraw_over_stale_output`）；输入了以后残留的文字在输入后面，kelp 不清、libghostty 清，不丢东西，只是提示符没重画干净（ac7 第 37 轮）。提示符之后没输入就开始输出（133;C 不换行）、之后只发 B 的，格子上和残留的文字分不出来，两边都清（用例 `prompt_redraw_output_after_empty_input`）。和 libghostty 不同，登记为 `prompt-redraw-keeps-output`。用例 `prompt_redraw_keeps_output_when_marks_half_lost`（difftest 的 tests/kelp.rs，6 种情况，同时断言 libghostty 把那些文字清掉了）；随机差分遇到这种情形，kelp 先照 libghostty 补清（`clear_prompt_ignoring_output`），再照常比较、接着跑这一例（三个随机测试各 4000 例里遇到 226–255 次；尺寸没变时两边都不清，不算），测试要求少于 300 次。
 2. **scrollback 字节上限在 reflow 之后立刻修剪**，登记成和 libghostty 的差异，理由是内存有界。
 3. **tab stop 在列数变化时重置成每 8 列一个**，跟 libghostty 一致。
 4. **普通选区跟着内容走，矩形选区在改列时清掉；回看时视口也跟着内容走**（§4.4、§4.5），和选区用同一套跟踪点。这是用户看得到的变化，kelp-f6 通知 kelp-99 和用户。
@@ -377,4 +409,4 @@ kelp 的列变化现在只截断，不 reflow，所以下面 kelp 的列变化�
 5. 快路径和按段拷贝：差分结果不变，基准达标。
 6. §7 定下来的几项（提示符重画、tab stop、选区和视口），每项一个提交。选区和视口用第 3 步的跟踪点。
 7. 更新设计文档 §3.6、§9 和 divergences.toml。
-8. 手动验证步骤交给用户：拖侧栏、分屏、回看时拖窗口、`clear` 之后缩窗口、Claude Code 和 Codex 运行时拖窗口。不自动开窗口，不注入事件。
+8. 手动验证步骤交给用户：拖侧栏、分屏、回看时拖窗口、`clear` 之后缩窗口、Claude Code 和 Codex 运行时拖窗口；zsh 提示符下（输入框里敲一半命令）拖窄再拖宽，提示符不重复、不留下按旧宽度折行的残片，敲了一半的命令还在。不自动开窗口，不注入事件。

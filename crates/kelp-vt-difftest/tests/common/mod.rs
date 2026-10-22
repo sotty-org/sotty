@@ -354,6 +354,122 @@ pub const RESIZE_CASES: &[ResizeCase] = &[
         &[(20, 8)],
         b"\tX",
     ),
+    // 列数变了，tab stop 重置成每 8 列一个：第 4 列设的 tab stop 没了，第一个 tab 跳到第 8 列。
+    (
+        "cols_change_resets_tabs",
+        b"\x1b[3g\x1b[5G\x1bH\r",
+        &[(30, 6)],
+        b"\tX",
+    ),
+    (
+        "narrow_widen_resets_tabs",
+        b"\x1b[3g\x1b[5G\x1bH\r",
+        &[(10, 6), (20, 6)],
+        b"\tX",
+    ),
+    // resize 时清掉提示符交给 shell 重画（§7 决定 1，libghostty 的 clearPromptForRedraw）。difftest 的
+    // kelp 和 libghostty-vt 一样缺省不清，下面用 redraw= 打开。
+    // 两行的提示符（第二行是续行）加输入：从提示符的开头清到最后一行。
+    (
+        "prompt_redraw_all",
+        b"out\r\n\x1b]133;A;redraw=1\x07$ dir\r\n> \x1b]133;B\x07echo hi",
+        &[(12, 6)],
+        b"x",
+    ),
+    // bash：只清光标那一行。光标挪回第一行，下面那一行留着。
+    (
+        "prompt_redraw_last",
+        b"out\r\n\x1b]133;A;redraw=last\x07$ dir\r\n> \x1b]133;B\x07echo hi\x1b[A",
+        &[(12, 6)],
+        b"x",
+    ),
+    (
+        "prompt_redraw_off",
+        b"out\r\n\x1b]133;A;redraw=0\x07$ \x1b]133;B\x07echo hi",
+        &[(12, 6)],
+        b"x",
+    ),
+    // redraw= 的值认不出时保持原来的值（semantic_prompt.zig:208-214），这里还是 1，照清。
+    (
+        "prompt_redraw_unknown_keeps",
+        b"out\r\n\x1b]133;A;redraw=1\x07$ \x1b]133;A;redraw=2\x07$ \x1b]133;B\x07echo hi",
+        &[(12, 6)],
+        b"x",
+    ),
+    // 133;A 写在一行原有的输出上（光标挪回那一行的第 0 列），还没输入：提示符后面残留的输出文字不算
+    // "压着输出"，照清（差异清单 prompt-redraw-keeps-output 只查提示符之前和输入之后）。输入了以后
+    // kelp 不清，见 kelp.rs 的 prompt_redraw_keeps_output_when_marks_half_lost。
+    (
+        "prompt_redraw_over_stale_output",
+        b"abcdefghij\r\n\x1b[A\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07",
+        &[(12, 6)],
+        b"x",
+    ),
+    // 提示符之后没输入就开始输出（133;C 不换行），之后只发 B：格子上和上一例残留的文字分不出来，两边
+    // 都清。
+    (
+        "prompt_redraw_output_after_empty_input",
+        b"\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07\x1b]133;C\x07OUT1\x1b]133;D;0\x07\r\n\x1b]133;B\x07ech",
+        &[(12, 6)],
+        b"x",
+    ),
+    // 光标在命令输出里：不清。
+    (
+        "prompt_redraw_in_output",
+        b"\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07a b c",
+        &[(12, 6)],
+        b"x",
+    ),
+    // 标记丢了（p10k 从第二个提示符起不发 A、B，只剩 C、D）：D 之后光标在输出里，按没有集成处理，
+    // 上一个提示符和下面的输出都不清。
+    (
+        "prompt_redraw_marks_lost",
+        b"\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07a b\r\n\x1b]133;D;0\x07$ next",
+        &[(12, 6)],
+        b"x",
+    ),
+    // 输入区跨了几行、续行没有标记（Nu）：光标不在输出里，往上找到提示符的开头再清。
+    (
+        "prompt_redraw_unmarked_input_rows",
+        b"\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07one\r\ntwo\r\nthree",
+        &[(12, 6)],
+        b"x",
+    ),
+    // RIS 把 redraw=0 复位成缺省的"清"（libghostty 的 fullReset 重建 flags）。
+    (
+        "prompt_redraw_reset_by_ris",
+        b"\x1b]133;A;redraw=0\x07$ \x1bc\x1b]133;A\x07$ echo hi",
+        &[(12, 6)],
+        b"x",
+    ),
+    // 提示符很长，变窄后开头推进了 scrollback：scrollback 里的那几行也清。
+    (
+        "prompt_redraw_into_scrollback",
+        b"1\r\n2\r\n3\r\n4\r\n5\r\n\x1b]133;A;redraw=1\x07$ 0123456789abcdefghijklmnopqrstuvwxyz",
+        &[(5, 6)],
+        b"x",
+    ),
+    // 在 alt screen 上 resize：主屏照样清（光标在主屏的提示符上），回到主屏后比较。
+    (
+        "prompt_redraw_while_on_alt",
+        b"\x1b]133;A;redraw=1\x07$ vim\x1b[?1049hfull screen",
+        &[(12, 6)],
+        b"\x1b[?1049lx",
+    ),
+    // Ghostty e6db5b63（2026-10-04）：不 reflow 时变窄，切开的宽字符的首格留在新的最后一列，之后把首格
+    // 和下一格配对的操作（ICH、EL 1、IL 时的行移位）越界。首格要和切掉的列一起清掉。
+    (
+        "ghostty_10_04_cut_wide_head",
+        "\x1b[?7laaaaaaaaaaaaaaaaaa一".as_bytes(),
+        &[(19, 6)],
+        b"\x1b[1;19H\x1b[@x\x1b[1;19H\x1b[1K\x1b[Ly",
+    ),
+    (
+        "ghostty_10_04_cut_wide_head_print",
+        "\x1b[?7laaaaaaaaaaaaaaaaaa一".as_bytes(),
+        &[(19, 6)],
+        "\x1b[1;19H中\x1b[1;18H中".as_bytes(),
+    ),
     ("narrow_cols_no_wrap", b"short\r\nline", &[(10, 6)], b"x"),
     (
         "narrow_cols_long_line",

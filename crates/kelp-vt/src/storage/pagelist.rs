@@ -282,6 +282,30 @@ impl PageList {
         self.pages.iter().for_each(&mut f);
     }
 
+    /// 第 `rows` 范围里的行（0 是最老的 scrollback 行），按从老到新的顺序各调一次 `f`。
+    pub(crate) fn for_rows_mut(
+        &mut self,
+        rows: std::ops::Range<usize>,
+        mut f: impl FnMut(RowMut<'_>),
+    ) {
+        let (mut skip, mut n) = (rows.start + self.hidden(), rows.len());
+        for page in &mut self.pages {
+            let len = page.rows.len();
+            if skip >= len {
+                skip -= len;
+                continue;
+            }
+            for i in skip..len.min(skip + n) {
+                f(page.row_mut(i));
+            }
+            n -= len.min(skip + n) - skip;
+            skip = 0;
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
     /// 按从老到新的顺序，从第 `start` 行（0 是最老的 scrollback 行）开始迭代。
     pub(crate) fn rows_from(&self, start: usize) -> impl Iterator<Item = (&Page, &Row)> {
         let mut skip = start + self.hidden();
@@ -308,7 +332,10 @@ impl PageList {
     /// 补空行。顺序跟 libghostty：reflow 时变宽先改列再改行，变窄先改行再改列。
     ///
     /// `cursor` 和 `others` 里的位置换算到新布局（见 [`Tracked`]）。返回改行数时光标行号的偏移
-    /// （reflow 时只含改行数那部分，调用方应该用 `cursor`）。
+    /// （reflow 时只含改行数那部分，调用方应该用 `cursor`），以及视口 pin（`others[pin]`）在 resize
+    /// 中途有没有落进活动区。libghostty 除了 resize 结束时，还在 reflow 写完之后、改行数拉回 scrollback
+    /// 之后各查一次，落进去就切回底部（PL:1523-1532、2943-2949）；只查最后的位置，变宽同时变矮、变窄
+    /// 同时变高时会漏掉。
     pub(crate) fn resize(
         &mut self,
         cols: u16,
@@ -316,24 +343,25 @@ impl PageList {
         reflow: bool,
         cursor: &mut Tracked,
         others: &mut [Tracked],
-    ) -> i32 {
+        pin: Option<usize>,
+    ) -> (i32, bool) {
         let cursor_row = self.active_y(cursor).unwrap_or(0);
         if cols == self.cols || !reflow {
             let keep = self.keep_row(cursor, others);
             if cols == self.cols
                 && let Some(shift) = self.resize_rows_in_place(rows, cursor_row, keep)
             {
-                return shift;
+                return (shift, false);
             }
-            return self.rebuild(cols, rows, cursor_row, keep);
+            return (self.rebuild(cols, rows, cursor_row, keep), false);
         }
         // 判断要不要从 scrollback 拉回行用 resize 前的光标行号，补行也按它算（libghostty 相同：它把
         // resize 前的光标坐标一路传下去）。
         if cols > self.cols {
             let remaining = (self.rows as usize).saturating_sub(cursor_row as usize + 1);
-            self.reflow_cols(cols, cursor, others, remaining);
+            let pin_active = self.reflow_cols(cols, cursor, others, remaining, pin);
             let keep = self.keep_row(cursor, others);
-            self.resize_rows(rows, cursor_row, keep)
+            (self.resize_rows(rows, cursor_row, keep), pin_active)
         } else {
             // 没有 scrollback 时 libghostty 滚动就删行，只有 resize 里改行数推出顶部的行留到 reflow
             // 之后才删（Screen.zig resize 的 eraseHistory）：这些行要和活动区一起 reflow，接回从它们
@@ -347,13 +375,15 @@ impl PageList {
             }
             let keep = self.keep_row(cursor, others);
             let shift = self.resize_rows(rows, cursor_row, keep);
+            // 拉回了 scrollback 才查（libghostty 只在这条路上查）。
+            let pulled = shift > 0 && pin.is_some_and(|i| self.active_y(&others[i]).is_some());
             let remaining = (rows as usize).saturating_sub(cursor_row as usize + 1);
-            self.reflow_cols(cols, cursor, others, remaining);
+            let pin_active = self.reflow_cols(cols, cursor, others, remaining, pin);
             if none {
                 self.max_history_bytes = 0;
                 self.prune();
             }
-            shift
+            (shift, pulled || pin_active)
         }
     }
 
@@ -601,7 +631,7 @@ mod tests {
             row: l.first_stable() + l.history() as u64 + y as u64,
             col: 0,
         };
-        l.resize(cols, rows, false, &mut cursor, &mut [])
+        l.resize(cols, rows, false, &mut cursor, &mut [], None).0
     }
 
     fn line(page: &Page, row: &Row) -> String {
@@ -858,8 +888,8 @@ mod tests {
                 200 + rng(300) as u16
             };
             let first = a.pruned;
-            a.resize(to, rows, true, &mut ca, &mut oa);
-            b.resize(to, rows, true, &mut cb, &mut ob);
+            a.resize(to, rows, true, &mut ca, &mut oa, None);
+            b.resize(to, rows, true, &mut cb, &mut ob, None);
             pruned_early += usize::from(a.pruned > first);
             b.max_history_bytes = limit;
             b.prune();
@@ -889,7 +919,7 @@ mod tests {
             row: l.first_stable() + l.history() as u64 + rows as u64 - 1,
             col: 0,
         };
-        l.resize(to, rows, true, &mut cursor, &mut []);
+        l.resize(to, rows, true, &mut cursor, &mut [], None);
         let want: Vec<String> = (n - rows as usize..n).map(|i| format!("{i}")).collect();
         assert_eq!(active(&l), want);
         l.check();
