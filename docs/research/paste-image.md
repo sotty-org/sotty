@@ -198,7 +198,7 @@
     - 像素上限不降。
     - 【待做】等待超过约 300 ms 时的"正在处理"提示，第一版不做。【推断】常见的截图转换在 380 ms 以内（上面 3024×1964 的噪声图是 380 ms，真截图比噪声好压缩），4 s 只在 8000² 难压缩的图上出现。
     - 【已知】`shutdown` 先让读图线程停下再清理。只剩一个窄的空档：读完时检查过"还要"、刚开始存，这时清理了，那张图会在清理之后写出来，留在 `<pid>` 目录里，下次启动由 `sweep_dead` 删掉。存到一半 panic 留下的半截文件也一样由 `sweep_dead` 删（`catch_unwind` 接得住 Rust 的 panic，接不住读图回调里的 ObjC 异常和 Swift 的崩溃）。Session 已经释放、进程还在时，结果送不回主线程，或者送到了没处理就丢掉了：存好的文件在消息丢掉时删掉（`SavedImage` 的析构），不留下没人登记的截图。
-    - 【已做】线程数有上限：原先每份不同的剪贴板内容按一次 ⌘V 就起一个线程，两张大图同时转换时内存跟着翻倍（一张 8000² 的峰值约 1.75 GB，见上面的表）。现在几次不同的 ⌘V 排队，一张读完、存好再读下一张，结果按按下的顺序粘贴（`different_images_are_read_one_at_a_time_in_order`）。代价是一张慢的大图会拖住后面的图。读图中途 panic 时提示 "Kelp couldn't paste the image."，线程接着处理后面的（`a_read_that_panics_is_reported_and_the_next_paste_still_works`）。线程意外没了（发不进去）时，排在它那里的读图作废、提示一次，起新线程读这一次（`a_lost_image_reader_is_replaced_and_its_pastes_reported`）；不清掉的话，之后同一份剪贴板的 ⌘V 都会合并进等不到结果的记录里。
+    - 【已做】线程数有上限：原先每份不同的剪贴板内容按一次 ⌘V 就起一个线程，两张大图同时转换时内存跟着翻倍（一张 8000² 的峰值约 1.75 GB，见上面的表）。现在几次不同的 ⌘V 排队，一张读完、存好再读下一张，结果按按下的顺序粘贴（`different_images_are_read_one_at_a_time_in_order`）。代价是一张慢的大图会拖住后面的图。读图中途 panic 时提示 "Kelp couldn't paste the image."，线程接着处理后面的（`a_read_that_panics_is_reported_and_the_next_paste_still_works`）。线程意外没了（发不进去）时，排在它那里的读图作废，起新线程读这一次（`a_lost_image_reader_is_replaced_and_its_pastes_reported`）；不清掉的话，之后同一份剪贴板的 ⌘V 都会合并进等不到结果的记录里。作废的都是更早的剪贴板内容，这一次照常贴出来，所以提示 "Kelp couldn't paste an earlier image."，说明要重新复制那张图；等着它的 pane 都不在了就不提示。Session 直接释放（不经过 `shutdown`）时，字段的析构顺序也是先停线程、再清理。
 
 ## 来源
 
