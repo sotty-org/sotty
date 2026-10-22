@@ -148,6 +148,43 @@ impl Drop for SavedImage {
     }
 }
 
+/// 交给读图线程的一次读图（[`Session::send_image_job`]）。
+#[cfg(unix)]
+struct ImageJob {
+    id: u64,
+    read: crate::host::PngReader,
+    saver: paste::Saver,
+}
+
+#[cfg(unix)]
+impl ImageJob {
+    /// 读出来（只有 TIFF 时转成 PNG）、存成文件。中途 panic 了也给一个结果：读图线程后面还
+    /// 排着别的 ⌘V，这一次也不该一直挂在 [`Session::image_pastes`] 里。
+    fn run(self) -> ImageRead {
+        let ImageJob { id, read, saver } = self;
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || match read() {
+                Ok(None) => ImageOutcome::Nothing,
+                Err(err) => ImageOutcome::Unusable(err),
+                Ok(Some(png)) => match saver.save(&png) {
+                    Ok(path) => ImageOutcome::Saved(SavedImage(Some(path))),
+                    Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+                        ImageOutcome::Unusable(paste::PngError::TooLarge {
+                            bytes: png.len() as u64,
+                        })
+                    }
+                    Err(err) => ImageOutcome::Failed(err),
+                },
+            }))
+            .unwrap_or_else(|_| {
+                ImageOutcome::Failed(std::io::Error::other(
+                    "Kelp couldn't read the image from the clipboard.",
+                ))
+            });
+        ImageRead { id, outcome }
+    }
+}
+
 /// 正在后台读的一次图片（[`Session::read_image_later`]）。
 #[cfg(unix)]
 struct ImagePaste {
@@ -426,6 +463,9 @@ pub struct Session {
     image_pastes: Vec<ImagePaste>,
     #[cfg(unix)]
     next_image_paste: u64,
+    /// 读图线程，第一次只有图片的 ⌘V 时才起（[`Session::send_image_job`]）。
+    #[cfg(unix)]
+    image_worker: Option<std::sync::mpsc::Sender<ImageJob>>,
 }
 
 impl CommandState for Session {
@@ -534,6 +574,8 @@ impl Session {
             image_pastes: Vec::new(),
             #[cfg(unix)]
             next_image_paste: 0,
+            #[cfg(unix)]
+            image_worker: None,
         }
     }
 
@@ -1930,7 +1972,7 @@ impl Session {
         self.active_pane().is_some_and(|pane| pane.exited.is_none())
     }
 
-    /// 剪贴板里只有图片：在后台线程上读出来（只有 TIFF 时转成 PNG）、存成临时文件，存好了
+    /// 剪贴板里只有图片：在读图线程上读出来（只有 TIFF 时转成 PNG）、存成临时文件，存好了
     /// 回到主线程把路径粘贴进现在这个 pane（[`Session::image_read`]）。主线程不等：大图转换要
     /// 好几秒（`docs/research/paste-image.md` §12）。
     ///
@@ -1955,36 +1997,48 @@ impl Session {
         }
         let id = self.next_image_paste;
         self.next_image_paste += 1;
-        let read = self.host.clipboard_png_reader();
-        let saver = self.paste_store.saver();
-        let main_tx = self.main_tx.clone();
-        let spawned = std::thread::Builder::new()
-            .name("kelp-paste-image".into())
-            .spawn(move || {
-                let outcome = match read() {
-                    Ok(None) => ImageOutcome::Nothing,
-                    Err(err) => ImageOutcome::Unusable(err),
-                    Ok(Some(png)) => match saver.save(&png) {
-                        Ok(path) => ImageOutcome::Saved(SavedImage(Some(path))),
-                        Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
-                            ImageOutcome::Unusable(paste::PngError::TooLarge {
-                                bytes: png.len() as u64,
-                            })
-                        }
-                        Err(err) => ImageOutcome::Failed(err),
-                    },
-                };
-                // 送不到（Session 已经没了）时消息丢掉，存好的文件由 SavedImage 删掉。
-                main_tx.send(MainMsg::ImageRead(ImageRead { id, outcome }));
-            });
-        match spawned {
-            Ok(_) => self.image_pastes.push(ImagePaste {
+        let job = ImageJob {
+            id,
+            read: self.host.clipboard_png_reader(),
+            saver: self.paste_store.saver(),
+        };
+        match self.send_image_job(job) {
+            Ok(()) => self.image_pastes.push(ImagePaste {
                 id,
                 change_count,
                 panes: vec![pane],
             }),
             Err(err) => warn!("could not start reading the clipboard image: {err}"),
         }
+    }
+
+    /// 交给读图线程，还没有就起一个。只有一个线程：连按 ⌘V 粘贴几张不同的图，不会一次起好几个
+    /// 线程、同时转好几张大图（一张 8000² 的 TIFF 峰值约 1.75 GB），结果也按按下的顺序回来。
+    /// 线程意外退出了（发不进去）这次就算失败，下次再起一个。
+    #[cfg(unix)]
+    fn send_image_job(&mut self, job: ImageJob) -> std::io::Result<()> {
+        let worker = match self.image_worker.take() {
+            Some(worker) => worker,
+            None => {
+                let (tx, rx) = std::sync::mpsc::channel::<ImageJob>();
+                let main_tx = self.main_tx.clone();
+                std::thread::Builder::new()
+                    .name("kelp-paste-image".into())
+                    .spawn(move || {
+                        // Session 释放了（发送端没了）就退出。
+                        for job in rx {
+                            // 送不到（Session 已经没了）时消息丢掉，存好的文件由 SavedImage 删掉。
+                            main_tx.send(MainMsg::ImageRead(job.run()));
+                        }
+                    })?;
+                tx
+            }
+        };
+        worker
+            .send(job)
+            .map_err(|_| std::io::Error::other("the image reader has stopped"))?;
+        self.image_worker = Some(worker);
+        Ok(())
     }
 
     /// 后台读完图片（[`Session::read_image_later`]）。粘贴进按过 ⌘V 的每个 pane，切到别的 tab
@@ -6568,6 +6622,8 @@ mod tests {
         png_error: Option<paste::PngError>,
         /// 设了的话，后台读图要等它打开才返回（模拟转换很慢）。
         png_gate: Option<Gate>,
+        /// 设了的话，后台读图时 panic。
+        png_panic: bool,
         reads: Vec<Option<String>>,
         png_reads: usize,
     }
@@ -6632,10 +6688,12 @@ mod tests {
                 None => Ok(clip.png.clone()),
             };
             let gate = clip.png_gate.clone();
+            let panic = clip.png_panic;
             Box::new(move || {
                 if let Some(gate) = gate {
                     gate.wait();
                 }
+                assert!(!panic, "the fake reader panics");
                 result
             })
         }
@@ -7590,6 +7648,87 @@ mod tests {
         assert_eq!(shown[0].0, "Could not paste the image");
         assert!(!shown[0].1.is_empty());
         assert_eq!(fake.pasted(), Vec::<String>::new());
+    }
+
+    /// 读图时 panic 了：提示，这次不粘贴。读图线程还在，下一次 ⌘V 照常粘贴。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_read_that_panics_is_reported_and_the_next_paste_still_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG one".to_vec());
+            c.png_panic = true;
+        });
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        finish_image_pastes(&mut h.app);
+        assert_eq!(
+            notices(&mut h.app),
+            [(
+                "Could not paste the image".to_owned(),
+                "Kelp couldn't read the image from the clipboard.".to_owned()
+            )]
+        );
+        assert_eq!(fake.pasted(), Vec::<String>::new());
+        {
+            let mut c = clip.borrow_mut();
+            c.change_count += 1;
+            c.png = Some(b"\x89PNG two".to_vec());
+            c.png_panic = false;
+        }
+        h.app.perform(Action::Paste);
+        finish_image_pastes(&mut h.app);
+        let pasted = fake.pasted();
+        assert_eq!(pasted.len(), 1, "{pasted:?}");
+    }
+
+    /// 剪贴板换了图再按 ⌘V：只有一个读图线程，后一张等前一张读完才读，按按下的顺序粘贴。
+    #[test]
+    #[cfg(unix)]
+    fn different_images_are_read_one_at_a_time_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG one".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        {
+            let mut c = clip.borrow_mut();
+            c.change_count += 1;
+            c.png = Some(b"\x89PNG two".to_vec());
+            c.png_gate = None;
+        }
+        app.perform(Action::Paste);
+        // 第二张不用等 gate，但读图线程卡在第一张上。
+        let until = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < until {
+            app.process_main_queue();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.image_pastes.len(), 2, "the second waits for the first");
+        assert_eq!(fake.pasted(), Vec::<String>::new());
+        gate.open();
+        finish_image_pastes(&mut app);
+        let dir = tmp
+            .path()
+            .join(format!("Kelp/paste/{}", std::process::id()));
+        let path_of = |png: &[u8]| {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| std::fs::read(p).unwrap() == png)
+                .unwrap()
+        };
+        let one = paste::escape_paths(&[path_of(b"\x89PNG one")]);
+        let two = paste::escape_paths(&[path_of(b"\x89PNG two")]);
+        assert_eq!(fake.pasted(), [one, two]);
     }
 
     /// 有风险的粘贴在等确认时，⌘V（菜单照样会来）和拖放都不读剪贴板、不粘贴：
