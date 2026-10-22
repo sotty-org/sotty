@@ -223,6 +223,30 @@ fn scroll_is_reported_in_damage() {
     assert_eq!(col0, "  abc");
 }
 
+/// 第 1 行行首是从第 0 行折下来的宽字符，盖住它（写字、DCH、ECH）时第 0 行行尾的 spacer head 要清掉。
+/// 第 0 行行尾不是 spacer head（宽字符正好在行首开始）时不动它，快照也不重写第 0 行。
+#[test]
+fn breaking_a_wrapped_wide_char_dirties_the_row_above_only_when_changed() {
+    let dirty = |head: bool, op: &[u8]| {
+        let mut t = term();
+        // 20 列：19 个 a 时"中"放不下，第 0 行行尾留 spacer head；20 个 a 时没有。
+        let a = "a".repeat(if head { 19 } else { 20 });
+        t.advance(format!("{a}中").as_bytes(), Instant::now());
+        let mut snap = RenderSnapshot::default();
+        t.snapshot(&mut snap);
+        snap.damage.clear();
+        t.advance(b"\x1b[2;1H", Instant::now());
+        t.advance(op, Instant::now());
+        t.snapshot(&mut snap);
+        snap.damage.rows.iter().collect::<Vec<_>>()
+    };
+    for op in [&b"x"[..], b"\x1b[P", b"\x1b[X"] {
+        let name = String::from_utf8_lossy(op);
+        assert_eq!(dirty(false, op), [1], "{name:?}，上一行没有 spacer head");
+        assert_eq!(dirty(true, op), [0, 1], "{name:?}，上一行有 spacer head");
+    }
+}
+
 /// 滚动区从第 1 行开始、不到最后一行时也报 scroll：整个活动区上移了，变了的只有滚动区底部的新行和
 /// 滚动区下面转回原位的行。两次 LF 不吸收，合并成 scroll 2，第一次的新行跟着上移到第 1 行。
 #[test]
