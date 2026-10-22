@@ -101,6 +101,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if let handle = runtime?.app {
                         kelp_app_set_reduce_motion(
                             handle, NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+                        kelp_app_set_reduce_transparency(
+                            handle, NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
                     }
                 }
             })

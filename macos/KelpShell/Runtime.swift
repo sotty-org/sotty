@@ -52,6 +52,8 @@ final class Runtime {
         kelp_app_set_system_appearance(app, NSApp.effectiveAppearance.isDark)
         kelp_app_set_double_click_interval(app, NSEvent.doubleClickInterval)
         kelp_app_set_reduce_motion(app, NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        kelp_app_set_reduce_transparency(
+            app, NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
         kelp_app_set_active(app, NSApp.isActive)
     }
 

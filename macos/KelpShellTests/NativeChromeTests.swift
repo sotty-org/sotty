@@ -110,6 +110,74 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertEqual(reported, [])
     }
 
+    func backdrop(_ controller: TerminalWindowController, blur: Bool) {
+        var effect = kelp_effect_s()
+        effect.tag = KELP_EFFECT_SET_BACKDROP.rawValue
+        effect.data.backdrop = kelp_backdrop_s(
+            blur: blur, has_glass: false, glass: kelp_rect_s(x: 0, y: 0, w: 0, h: 0))
+        XCTAssertTrue(controller.handle(effect: effect))
+    }
+
+    /// 模糊垫在终端下面，铺满终端那一栏（包括终端上面那一条）；不接点击；关掉时藏起来。Drawn 也一样。
+    func testTheBackdropBlursBelowTheTerminal() throws {
+        let drawn = TerminalWindowController(
+            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .drawn)
+        defer { drawn.detach() }
+        for c in [controller!, drawn] {
+            let container = c.container
+            XCTAssertFalse(container.isBlurred)
+            backdrop(c, blur: true)
+            XCTAssertTrue(container.isBlurred)
+            c.window.setContentSize(NSSize(width: 700, height: 350))
+            c.window.layoutIfNeeded()
+            let blur = try XCTUnwrap(container.subviews.first as? BackdropBlur, "below everything")
+            XCTAssertEqual(blur.frame, container.bounds)
+            XCTAssertEqual(blur.blendingMode, .behindWindow)
+            XCTAssertNil(blur.hitTest(NSPoint(x: 10, y: 10)))
+            XCTAssertFalse(blur.mouseDownCanMoveWindow)
+            XCTAssertFalse(container.mouseDownCanMoveWindow)
+            backdrop(c, blur: false)
+            XCTAssertFalse(container.isBlurred)
+            XCTAssertTrue(blur.isHidden)
+            backdrop(c, blur: true)
+            XCTAssertEqual(container.subviews.filter { $0 is BackdropBlur }.count, 1, "built once")
+        }
+        XCTAssertTrue(chrome.splitViewItems[0].viewController.view === controller.container)
+    }
+
+    /// SET_BACKGROUND：终端上面那一条和纯色侧栏画主题背景色，带终端的不透明度；之后新建的侧栏也是。
+    func testTheBackgroundPaintsTheStripAndASolidSidebar() {
+        var effect = kelp_effect_s()
+        effect.tag = KELP_EFFECT_SET_BACKGROUND.rawValue
+        effect.data.background = kelp_background_s(r: 0x20, g: 0x40, b: 0x60, opacity: 0.8)
+        XCTAssertTrue(controller.handle(effect: effect))
+        let expected = NSColor(
+            srgbRed: CGFloat(0x20) / 255, green: CGFloat(0x40) / 255, blue: CGFloat(0x60) / 255,
+            alpha: 0.8)
+        let strip = chrome.titlebarStrip
+        XCTAssertEqual(strip.color, expected)
+        XCTAssertTrue(strip.mouseDownCanMoveWindow, "the system drags and zooms from it")
+        controller.window.layoutIfNeeded()
+        let frame = strip.convert(strip.bounds, to: nil)
+        let terminal = controller.view.convert(controller.view.bounds, to: nil)
+        XCTAssertGreaterThan(frame.height, 0)
+        XCTAssertEqual(frame.minY, terminal.maxY, accuracy: 0.5, "right above the terminal")
+        XCTAssertEqual(frame.maxY, controller.window.contentView!.bounds.height, accuracy: 0.5)
+
+        layout(KELP_TAB_POSITION_LEFT, glass: false)
+        var sidebar = chrome.sidebarItem?.viewController.view as? SidebarBackground
+        XCTAssertEqual(sidebar?.color, expected)
+        XCTAssertEqual(sidebar?.isOpaque, false, "the material shows through at 0.8")
+
+        effect.data.background = kelp_background_s(r: 0x20, g: 0x40, b: 0x60, opacity: 1)
+        XCTAssertTrue(controller.handle(effect: effect))
+        XCTAssertEqual(sidebar?.color.alphaComponent, 1)
+        XCTAssertEqual(sidebar?.isOpaque, true)
+        layout(KELP_TAB_POSITION_RIGHT, glass: false)
+        sidebar = chrome.sidebarItem?.viewController.view as? SidebarBackground
+        XCTAssertEqual(sidebar?.color, strip.color, "a new sidebar gets the current color")
+    }
+
     /// toolbar 的 toggleSidebar（左）和 toggleInspector（右）是用户的改动：回报展开时的宽度。
     func testTogglingTheSidebarIsReported() {
         layout(KELP_TAB_POSITION_LEFT)
@@ -165,13 +233,19 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertGreaterThan(content.height, 150, "plus the titlebar above the terminal")
     }
 
-    /// Drawn 时没有 split view，SET_MIN_SIZE 照旧设窗口的 contentMinSize。
+    /// Drawn 时没有 split view：内容是终端的父 view，终端铺满；SET_MIN_SIZE 照旧设窗口的
+    /// contentMinSize。
     func testDrawnKeepsTheViewAsTheContent() {
         let drawn = TerminalWindowController(
             contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .drawn)
         defer { drawn.detach() }
         XCTAssertNil(drawn.chromeController)
-        XCTAssertTrue(drawn.window.contentView === drawn.view)
+        XCTAssertTrue(drawn.window.contentView === drawn.container)
+        XCTAssertTrue(drawn.view.superview === drawn.container)
+        drawn.window.setContentSize(NSSize(width: 640, height: 300))
+        XCTAssertEqual(drawn.view.frame, drawn.container.bounds)
+        XCTAssertEqual(drawn.view.frame.size, NSSize(width: 640, height: 300))
+        XCTAssertTrue(drawn.window.firstResponder === drawn.view)
         var effect = kelp_effect_s()
         effect.tag = KELP_EFFECT_SET_MIN_SIZE.rawValue
         effect.data.size = kelp_size_s(w: 300, h: 150)
