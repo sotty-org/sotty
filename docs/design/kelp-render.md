@@ -790,7 +790,11 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     - 这样不论玻璃比 Metal 快还是慢一帧，洞下面都有玻璃。
     - 代价：只是玻璃的面积大一点，它下面是静止的窗口背景。
   - 不透明度小于 1 时终端是半透明的，多出来的玻璃会透出来，所以这时不伸，靠手动验收看抖不抖。
-  - 不行再考虑 `presentsWithTransaction`。
+  - a5b 复查指出余量不一定够（2026-10-22）：
+    - 【推断】present 平时不走事务（只有改尺寸后 300 ms 内打开 `presentsWithTransaction`），frame latency 是 2，玻璃可能比画面早 1–2 帧或者晚 1 帧。60 Hz 下差 2 帧时会露出约 68 pt 窗口底色。
+    - 不透明度小于 1 时没有余量，差 1 帧就露出一条没模糊的桌面。拖分隔条超过 6000 pt/s 时，一帧的位移也会超过 100 pt。
+    - 所以侧栏滑动、拖动（包括拖到待收起）而且玻璃开着时，渲染器打开 `presentsWithTransaction`：Metal 帧和同一轮里发出的玻璃 frame 在同一个 CA 事务里上屏。这和改尺寸时用的是同一个开关（`Renderer::set_present_with_transaction`），两边都不要了才切回异步。
+    - 余量照旧留着，作为同步没起作用时的保底。
 - **前端每轮推给 Session**：
   - `set_force_opaque`：原生全屏或"减少透明度"，见 §7.6；
   - `set_glass_available`：`kelp_platform::glass_available()`（运行时查类，只查一次）并且没开"减少透明度"。
@@ -801,6 +805,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     - 洞外和不挖洞时逐像素一样；
     - 不 `see_through` 时挖洞没有效果。
   - `surface_layer.rs`：真的 CAMetalLayer 上，`see_through` 时不透明度是 1 也非 opaque，关掉后回到 opaque。
+  - `surface_layer.rs` 的 `the_host_can_ask_for_presents_in_the_transaction`：宿主要求同步 present 下一帧生效；和改尺寸的同步期共用开关，两边都不要了才切回异步。
   - kelp-platform `tests/macos_backdrop.rs`：view 放在不显示的窗口里（AppKit 要到 CA 事务提交时，才把子 view 的 layer 挂到父 layer 上）。检查这些：
     - 容器 layer 和 Metal 层是兄弟，zPosition 是 −1；
     - hitTest 落到 WinitView；
@@ -814,15 +819,36 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     - 拖到待收起时 frame 跟着侧栏往外退；
     - 背景透明时不加余量；
     - 设置热重载并要一帧；收起、展开、"减少透明度"、上方布局都回到实底和 opaque 的 layer；
-    - 只在变化时发。
+    - 只在变化时发；
+    - opaque 和非 opaque 之间切换时隔一帧实底，并要下一帧；关到一半又打开时直接挖洞；
+    - 拖到待收起时 present 走事务，停下来以后不走；
+    - 画帧之外改状态时只要求重画，不同步。
+  - kelp-appcore `glass_off_draws_exactly_like_no_glass`：把 aadff291 时那次一次性的 A/B 换成留在仓库里的测试（a5b 复查要求）。
+    - 场景：左、右、上三种布局，不透明度 1 和 0.5，各画四帧：平时、窗口失焦、拖到待收起 50 pt、收起。两个 tab，活动的那个分屏，失焦的 pane 有选区，另一个 pane 用 OSC 11 换了背景。
+    - 断言：玻璃关掉、或者打开但前端说不能用时，和两样都没有时逐字节一样。不透明度 1 时整帧没有透明像素。
+    - 对照：玻璃打开时左右布局不一样。
+    - 比的是同一份代码里的两种设置，不是和 main 比：和 main 的比较见下面的检查结果。
   - kelp-appcore `the_glass_sidebar_is_cut_out_of_the_frame`：把渲染器换成离屏的读回像素。侧栏里没画东西的地方 alpha 是 0，网格是 255；关掉后侧栏回到 255。
   - kelp-appcore `the_glass_reaches_toward_the_grid_only_when_opaque`：余量的方向（左侧布局往右、右侧布局往左），透明时和上方布局不伸。
+  - 配置：`glass_and_blur_settings`。
 - **session 接线**（dev/kelp-sidebar-anim 合进 main 以后做）：
-  - `Session::sync_backdrop` 在每帧开头调一次。这时 `w.chrome` 是这一帧画的布局（`paint` 换进来的），侧栏可能滑到一半，x 可能是负的。
+  - `Session::sync_backdrop` 只在每帧开头调。这时 `w.chrome` 是这一帧画的布局（`paint` 换进来的），侧栏可能滑到一半，x 可能是负的。
+    - `set_glass_available`、不透明度变化、设置重载这些画帧之外的入口只要求重画。
+    - 原因（a5b 复查）：画帧之外 `w.chrome` 是终点的布局，动画中途触发时会多关一次再开一次。
   - 玻璃侧栏的条件：`[window] sidebar_glass` 开着、前端说能用（`set_glass_available`）、竖排侧栏（上方布局没有侧栏）、侧栏宽度大于 0（折叠时是 0）。满足时渲染器打开 `see_through`。
   - 渲染器的 `see_through()` 报告它真的透得出去（surface 不是 Opaque），这时才记下 `w.glass`。之后画帧在画 tab 栏之前 `clear_rect(tab_strip)`，侧栏底色 `tab_bar_bg` 的 alpha 置 0，失焦时也一样。侧栏的 tab、按钮、分隔线照常画在洞上。
   - 【推断】平台不支持透明、surface 退回 Opaque 时，挖洞只会挖出黑色，所以 `clear_rect` 改成看 surface 实际的 alpha mode。macOS 的 Metal 总是支持 PostMultiplied，这条退路在 macOS 上测不到。
   - 条件不满足时 `see_through` 关掉，surface 回到 Opaque。所以侧栏收起以后和不开玻璃一样，不多一层混合。
+  - opaque 和非 opaque 之间切换时隔一帧实底（a5b 复查）：
+    - 【推断】`CAMetalLayer.opaque` 随 CA 事务生效，可能比 Metal 帧晚一步。屏上那一帧的侧栏是 (0, 0, 0, 0)，被当成不透明合成就是一帧黑。会触发的操作：打开"减少透明度"、热重载关掉玻璃、换到上方布局、收起侧栏。
+    - 打开时：这一帧先切非 opaque、发玻璃的 frame，侧栏还画实底；下一帧再挖洞。
+    - 关掉时：这一帧先画实底，玻璃留着；下一帧再切回 opaque、撤掉玻璃。
+    - 两种情况都会自己再要一帧。
+  - 【实测】切 `see_through` 时 surface 要重新 configure，wgpu-core 在里面等 GPU 空闲（a5b 指出）。
+    - 量法：debug 构建；离屏的 CAMetalLayer（不挂在窗口上），2560×1600 像素；刚 present 完一帧就切；开、关各 30 次；跑了 3 轮。
+    - 第一次打开：12.7–21.9 ms。这次还要建替换管线，§7.6 量过建管线是 6.3–8.5 ms。
+    - 之后每次：中位数 1.8–4.2 ms，p90 5.7–8.2 ms，最大 7.5–12.6 ms。
+    - 【推断】120 Hz 下一帧只有 8.3 ms，展开动画的第一帧可能掉一帧。release 下多少待测。要省的话可以在设置打开时预先建好替换管线，现在没做。
   - 余量 `GLASS_MARGIN` 定为 100 pt：滑动是三次 ease-out，起点的速度是平均的 3 倍；侧栏最宽 400 pt，一次滑完 200 ms；60 Hz 时一帧最多移 3 × 400 ÷ 12 = 100 pt。拖分隔条跟着指针走，一般比这慢。
 - **检查结果**（dev/kelp-glass-sidebar 的 aadff291，只跑了单个 crate）：
   - 【实测】`cargo fmt --check` 和 render、appcore、platform、app 四个 crate 的 clippy `-D warnings` 都干净。kelp-render、kelp-appcore、kelp-platform 的测试全过。全量 workspace 检查等 orchestrator 排。
@@ -842,6 +868,12 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     - 不看前端能不能用；
     - `clear_rect` 不看 alpha mode；
     - `see_through()` 用 `||`。
+- **检查结果**（a5b、ac9 复查之后那一轮，只跑了单个 crate）：
+  - 【实测】a5b 补跑过更大的 A/B（三种布局 × 平时、失焦、拖到待收起 50 pt、松开，共 12 帧；分屏，失焦的 pane 有选区；OSC 11；不透明度 1 和 0.5）：玻璃关掉时和 main 逐字节一样。这个结论是 a5b 报的，我没有重跑。
+  - 【实测】这一轮的变异：
+    - session 7 个都被抓到：第一帧就挖洞、关掉时不画实底那一帧、切换时不要下一帧、不在动也走事务、从不走事务、关掉那一帧就撤玻璃、在画帧之外同步。
+    - 渲染器 1 个被抓到：不看宿主的同步请求。
+    - 另一个"`resize` 里不记 `present_sync`"抓不到。查下来下一帧会自己补上，这行是多余的，已经删掉。
 - **手动验收**（窗口相关，交给用户。用 macOS 26，竖排 tab 放左边，默认设置）：
   1. 侧栏是玻璃。在浅色、深色主题下各看一次，和 `[window] sidebar_glass = false` 对比。窗口失焦后再看一次。
   2. 用 ⌃⌘S 和侧栏开关反复展开、收起。看滑动途中侧栏靠网格的那条边，有没有闪出一条窗口背景色。
@@ -861,10 +893,14 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
       - 玻璃边缘跟着侧栏往外退，不露缝。背景透明时玻璃不伸余量，这种情况要特别看一下。
       - 松手后侧栏收起，滑走的过程中玻璃跟着走。
   13. 改名进行中，打开或关掉 `[window] sidebar_glass`：输入框不消失、位置不变，改名不会被提交。
+  14. 看玻璃和画面对不对齐。不透明度 1 和 0.8 各看一次，0.8 时没有余量，最容易看出来。
+      - 慢动作看展开、收起（可以用 Quartz Debug 或录屏逐帧看），侧栏的边和玻璃的边在每一帧都重合；
+      - 拖分隔条时，快拖和慢拖各一次，边上不露出窗口底色或者没模糊的桌面；
+      - 打开、关掉"减少透明度"，热重载开关玻璃，换到上方布局，各看一次：侧栏不闪黑。
 - **还没做**：
   - 以上手动验收。
   - 玻璃对耗电的影响：等 glass-bench 的耗电那一轮。
-  - 配置：`glass_and_blur_settings`。
+  - 切 `see_through` 在 release 构建下的耗时（下面只量了 debug）。
 
 ## 8. 第一版验收指标
 
