@@ -262,8 +262,9 @@ impl SettingsWindow {
                     },
                     {
                         let mut glass = page.toggle("window.sidebar_glass", "Liquid Glass Sidebar", c.window.sidebar_glass, Some("Takes effect when tabs are on the side. Needs macOS 26 or later."));
-                        // tab 在上面时没有侧栏。系统有没有玻璃由 Swift 按类名判断，和运行时
-                        // （kelp-platform 的 `glass_available`）同一个依据。打开"减少透明度"时不灰：
+                        // tab 在上面时没有侧栏。系统有没有玻璃由 Swift 按类名判断，类名和运行时
+                        // 查的一样（kelp-platform `macos/backdrop.rs` 的 `glass_available`；kelp-appcore
+                        // 不依赖 kelp-platform，两处各写一遍，改名时一起改）。打开"减少透明度"时不灰：
                         // kelp 自动退回纯色，关掉以后又恢复，用户的设置不用动。
                         if c.window.tab_position == crate::chrome::TabPlacement::Top {
                             glass["disabled"] = json!(true);

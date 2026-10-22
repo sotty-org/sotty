@@ -233,6 +233,6 @@ pub enum ApplyError {
      - 设成 Bar，跑 `nvim` 再 `:q` 退出，看光标回不回竖线。不回的话，多半是 nvim 按 terminfo 的 `Se=\E[2 q` 复位，这个 pane 就以程序为准了（kelp-shell.md §9.1），把结果告诉 orchestrator；
      - Appearance 页 Cursor Style 下面的说明是 "Programs such as editors can still change it."（控制序列只写在配置模板的注释里）。
   10. Window 一节（dev/kelp-appearance-window、dev/kelp-appearance-followups）：
-     - 默认（不透明）时 "Blur Background" 是灰的；把 "Background Opacity" 拖到 0.8，松手后 config.toml 写进 `background_opacity = 0.8`，终端背景变半透明，"Blur Background" 变成可点；打开它，桌面在背景后面变模糊；拖回 1，它又灰掉；在 config.toml 里写 `background_opacity = 0.999` 保存，它也是灰的（画出来就是不透明），0.998 时可点；
-     - "Liquid Glass Sidebar"：tab 在上面时是灰的，右键 tab 栏选 Move Tabs to the Left 后马上可点，移回上面又灰掉；macOS 26 以下的系统上一直是灰的（没有 `NSGlassEffectView`）；tab 放到左边或右边时，侧栏是玻璃；关掉它，config.toml 的 `[window]` 节写进 `sidebar_glass = false`（和 `background_opacity`、`background_blur` 在同一节，不多出 `[sidebar]` 节），侧栏马上变回纯色；
+     - 默认（不透明）时 "Blur Background" 是灰的；把 "Background Opacity" 拖到 0.8，松手后 config.toml 写进 `background_opacity = 0.8`，终端背景变半透明，"Blur Background" 变成可点；打开它，桌面在背景后面变模糊；拖回 1，它又灰掉；在编辑器里把 config.toml 改成 `background_opacity = 0.999` 保存，切回设置窗口后它也是灰的（画出来就是不透明），改成 0.998 再切回来就可点；
+     - "Liquid Glass Sidebar"：tab 在上面时是灰的；在主窗口右键 tab 栏选 Move Tabs to the Left（或在配置文件里改 `tab_position` 热重载），切回设置窗口后可点，移回上面再切回来又灰掉。设置窗口不是 key window 时收不到新状态，变成 key window 时 Swift 发 `refresh` 才重算；macOS 26 以下的系统上一直是灰的（没有 `NSGlassEffectView`）；tab 放到左边或右边时，侧栏是玻璃；关掉它，config.toml 的 `[window]` 节写进 `sidebar_glass = false`（和 `background_opacity`、`background_blur` 在同一节，不多出 `[sidebar]` 节），侧栏马上变回纯色；
      - 打开系统设置里的"减少透明度"：开关不灰，侧栏和背景变成不透明；关掉后恢复。

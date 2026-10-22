@@ -303,12 +303,16 @@ mod macos {
         assert_eq!(events.borrow().len(), 1);
 
         // 其余几份状态，每一页都排一次。
-        for view in views {
-            for import in imports {
+        for (i, view) in views.iter().enumerate() {
+            for (j, import) in imports.iter().enumerate() {
                 let view = with_import(view, import);
                 kelp_settings_ui::update(&view.to_string());
                 assert_swift_sees(&view);
-                assert_eq!(ui()["disabled"], serde_json::json!(disabled_rows(&view)));
+                assert_eq!(
+                    ui()["disabled"],
+                    serde_json::json!(disabled_rows(&view)),
+                    "view {i} import {j}"
+                );
             }
             lay_out_every_page();
         }
