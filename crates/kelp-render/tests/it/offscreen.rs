@@ -343,8 +343,11 @@ fn ime_area_follows_grid_rect_offset() {
     f.present();
     let area = s.renderer.ime_cursor_area(&s.pane);
     let cw = s.m.cell_w as f32 / 2.0;
-    assert_eq!(area.x, 10.0 + PAD + 3.0 * cw, "插入点在 'abx' 之后");
-    assert_eq!(area.y, 30.0 + PAD);
+    // 网格在 rect 里居中，原点是留白加上平分的余量
+    let (x0, y0) = s.renderer.grid_origin_for(rect);
+    assert!(x0 as f32 / 2.0 >= 10.0 + PAD && y0 as f32 / 2.0 >= 30.0 + PAD);
+    assert_eq!(area.x, x0 as f32 / 2.0 + 3.0 * cw, "插入点在 'abx' 之后");
+    assert_eq!(area.y, y0 as f32 / 2.0);
 }
 
 #[test]

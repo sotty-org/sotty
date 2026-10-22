@@ -5715,7 +5715,7 @@ impl PaneGeom {
         PaneGeom {
             id,
             rect,
-            origin: grid_origin_px(rect, w.scale),
+            origin: w.renderer.grid_origin_for(rect),
             cell: (m.cell_w, m.cell_h),
             grid: w.renderer.grid_size_for(rect),
         }
@@ -5901,16 +5901,6 @@ fn tab_scroll(w: &WindowState, count: usize, active: usize) -> f32 {
     } else {
         tabbar::reveal(&w.chrome, count, active, w.tab_scroll)
     }
-}
-
-/// 第一个格子左上角在窗口里的物理像素坐标：网格区域的原点加上留白，算法和渲染器的
-/// `Frame::pane` 一致（逻辑坐标乘 scale 后四舍五入，再加四舍五入过的留白）。
-fn grid_origin_px(grid: Rect, scale_factor: f64) -> (u32, u32) {
-    let s = scale_factor as f32;
-    let pad = (kelp_render::DEFAULT_PADDING as f64 * scale_factor).round() as u32;
-    let x = (grid.x * s).round().max(0.0) as u32;
-    let y = (grid.y * s).round().max(0.0) as u32;
-    (x + pad, y + pad)
 }
 
 /// 窗口内的物理像素坐标 → 视口里的格子。`origin` 是第一个格子的左上角。落在留白、
@@ -6188,9 +6178,8 @@ mod tests {
             min_grid_width: 0.0,
         });
         assert_eq!((chrome.grid.y, chrome.grid.h), (32.0, 568.0));
-        // 2x 屏：tab 栏 32 逻辑像素 = 64 物理像素，再加 6 逻辑像素的留白。
-        let origin = grid_origin_px(chrome.grid, 2.0);
-        assert_eq!(origin, (12, 64 + 12));
+        // 2x 屏：tab 栏 32 逻辑像素 = 64 物理像素，再加 6 逻辑像素的留白（没有余量时）。
+        let origin = (12, 64 + 12);
         // tab 栏里的点不落在任何格子上。
         assert_eq!(cell_at((100.0, 40.0), origin, (16, 32), GRID), None);
     }
@@ -10434,6 +10423,17 @@ mod tests {
         let layout = h.app.active_layout();
         let l = layout.rect_of(left.pane).unwrap();
         assert!(l.x > 0.0, "the sidebar pushes the grid right: {l:?}");
+        // 指针换算格子用的原点就是渲染器画网格的原点：余量在 pane 里居中，不是左上角加留白
+        let renderer = &h.app.window.as_ref().unwrap().renderer;
+        let origin = h.app.pane_geom(left.pane).unwrap().origin;
+        assert_eq!(origin, renderer.grid_origin_for(l));
+        let pad = (kelp_render::DEFAULT_PADDING * 2.0).round();
+        let corner = ((l.x * 2.0).round() + pad, (l.y * 2.0).round() + pad);
+        assert_ne!(
+            origin,
+            (corner.0 as u32, corner.1 as u32),
+            "this size leaves spare room"
+        );
 
         drain(&mut h.app, |_| {});
         h.app
@@ -10452,10 +10452,11 @@ mod tests {
         assert_eq!(h.app.panes.focused_id(left.tab), Some(left.pane));
 
         // 第 1 行第 2 列按下，拖到第 5 列
-        let m = h.app.window.as_ref().unwrap().renderer.cell_metrics();
-        let pad = (f64::from(kelp_render::DEFAULT_PADDING) * 2.0).round();
-        let x0 = (f64::from(l.x) * 2.0).round() + pad;
-        let y = (f64::from(l.y) * 2.0).round() + pad + f64::from(m.cell_h) * 1.5;
+        let renderer = &h.app.window.as_ref().unwrap().renderer;
+        let m = renderer.cell_metrics();
+        let (x0, y0) = renderer.grid_origin_for(l);
+        let x0 = f64::from(x0);
+        let y = f64::from(y0) + f64::from(m.cell_h) * 1.5;
         let col = |c: f64| x0 + f64::from(m.cell_w) * (c + 0.5);
         h.app.pointer_moved(WIN, (col(2.0), y));
         h.app.mouse_button(WIN, Some(Left), true, None);
