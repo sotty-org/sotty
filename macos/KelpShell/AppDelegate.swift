@@ -11,6 +11,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var observers: [NSObjectProtocol] = []
     private var appearanceObservation: NSKeyValueObservation?
 
+    /// 设了 KELP_FRAME_BENCH：Rust（frame-stats feature）按时间表合成按键测帧，然后退出。窗口要
+    /// 显示（被遮挡就不画），但不激活、不 makeKey，不抢用户正在用的应用的焦点。
+    static let frameBench = ProcessInfo.processInfo.environment["KELP_FRAME_BENCH"] != nil
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard kelp_abi_version() == UInt32(KELP_ABI_VERSION) else {
             fail("The app and its core library come from different builds.")
@@ -26,8 +30,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         observeSystem(runtime)
         controller.window.center()
-        controller.window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        if Self.frameBench {
+            controller.window.orderFrontRegardless()
+        } else {
+            controller.window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+        }
         controller.pushGeometry()
         runtime.start()
     }

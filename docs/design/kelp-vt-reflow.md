@@ -173,6 +173,7 @@ struct Tracked { row: u64 /* 行的稳定编号 */, col: u16 }
 - 照 libghostty 的 `preserved_cursor` 实现：光标下方原来有几行、光标所在逻辑行前面续行数的变化，这两个数决定在底部补几行空行，让光标在屏幕上的行号尽量不变。
 - 典型场景是 `clear` 之后缩列（Scr:8783、PL:18370）。这条规则最容易和 libghostty 对不上，单独做用例 R-16、R-17。
 - 【事实】2026-10-22 起和 libghostty 不同（差异清单 `reflow-keeps-history-out`，§8.1 第 4 条）：续行只从原来那一屏的第一行数起，不从活动区顶行数起。libghostty 数的时候活动区盖住了 scrollback 末尾的行，把它们的续行也算进去，少补了行，历史进了屏幕。
+- 【事实】变宽也一样（同一条差异）：光标不在最后一行时，活动区顶行不高于原来那一屏的第一行，光标跟着内容上移，底部补空行。libghostty 补行时续行变少的差饱和成 0（PL:1572-1574），光标留在原来的行号，空出来的行从 scrollback 补，`clear` 之后缩窄再变宽会漏回历史。光标在最后一行时照 libghostty 从 scrollback 补，和只改行数的规则（§1.7）一致。
 
 ### 4.4 选区（第 6 步）
 
@@ -438,7 +439,7 @@ kelp 的列变化现在只截断，不 reflow，所以下面 kelp 的列变化�
 
 1. **resize 后清掉提示符和输入行，交给 shell 重画**，跟 libghostty 一致，支持 OSC 133 的 `redraw=0`。
    - p10k 下 133 标记现在可能丢（kelp-e2 在修）。丢了的时候按"没有集成"处理，不清任何行，不能清错行。这一条要有测试。
-   - 【事实】kelp 现在只集成了 zsh（`crates/kelp-appcore/shell-integration/zsh/.zshrc` 第 73 行），发的是不带参数的 `133;A`，按 libghostty 的规则就是"会重画"。【待验证】zsh 的 zle 收到 SIGWINCH 会重画提示符，在 Kelp 里手动确认，步骤见 §8 第 8 步。
+   - 【事实】kelp 现在只集成了 zsh（`crates/kelp-appcore/shell-integration/zsh/.zshrc` 第 73 行），发的是不带参数的 `133;A`，按 libghostty 的规则就是"会重画"。zsh 的 zle 收到 SIGWINCH 会重画提示符：【事实】用户 2026-10-22 在 Kelp 里手动验证符合（§8.1 第 7 条）。
    - 【事实】第 6 步已实现（`State::clear_prompt_for_redraw`），缺省清，RIS 回到缺省。标记全丢了时光标的语义区是 output（或往上找不到提示符开头），不清：用例 `prompt_redraw_marks_lost`、`prompt_redraw_in_output`。其余用例 `prompt_redraw_all`、`_last`、`_off`、`_unmarked_input_rows`、`_unknown_keeps`、`_reset_by_ris`、`_into_scrollback`、`_while_on_alt`，随机差分的片段加了三种 `redraw=`。
    - 【事实】上一条只管标记全丢。只丢一半时（133;D 之后只发了 B 没发 A；提示符那一行被 DL 删掉，重写时没带 A），光标在输入区里，往上找到的是上一条命令的提示符，按 libghostty 的规则会把中间那条命令的输出一起清掉（ac7 第 35 轮复查发现）。kelp 改成：要清的行里压着命令输出就不清，代价是这时旧提示符可能没重画干净。压着输出指：开头那一行下面的行里有 output 语义的文字；或者开头那一行里，第一个提示符或输入格之前、或者输入文字之后有输出文字（ac7 第 36 轮：133;C 没换行就输出，之后只发 B；redraw=last 时输出没换行就发 B；输出没换行就发 133;P）。开头那一行的其余位置不查：133;A 写在原有输出上时，还没输入的话残留的文字照清（用例 `prompt_redraw_over_stale_output`）；输入了以后残留的文字在输入后面，kelp 不清、libghostty 清，不丢东西，只是提示符没重画干净（ac7 第 37 轮）。提示符之后没输入就开始输出（133;C 不换行）、之后只发 B 的，格子上和残留的文字分不出来，两边都清（用例 `prompt_redraw_output_after_empty_input`）。和 libghostty 不同，登记为 `prompt-redraw-keeps-output`。用例 `prompt_redraw_keeps_output_when_marks_half_lost`（difftest 的 tests/kelp.rs，6 种情况，同时断言 libghostty 把那些文字清掉了）；随机差分遇到这种情形，kelp 先照 libghostty 补清（`clear_prompt_ignoring_output`），再照常比较、接着跑这一例（三个随机测试各 4000 例里遇到 226–255 次；尺寸没变时两边都不清，不算），测试要求少于 300 次。
 2. **scrollback 字节上限在 reflow 之后立刻修剪**，登记成和 libghostty 的差异，理由是内存有界。
@@ -483,5 +484,10 @@ kelp 的列变化现在只截断，不 reflow，所以下面 kelp 的列变化�
 - 【事实】macOS 自带的 `/usr/bin/clear` 在 `TERM=xterm-256color`（Kelp 设的值，`kelp-appcore/src/pane.rs`）下输出 `CSI 3J CSI H CSI 2J`。
 - 【事实】Kelp 的 zsh 集成在命令前发 133;C。`clear` 那一行是提示符，所以 ED 2 的提示符启发式（差异清单 `ed2-scrollback`）把整屏推进 scrollback；而 ED 3 刚把 scrollback 清空，结果 scrollback 里只剩 `clear` 之前那一屏。不 resize 往上翻也能看到这一屏。没有 133 标记时 scrollback 是空的，缩窄不会漏。
 - 【事实】缩窄时会把 scrollback 拉进屏幕，原因是光标下方补行（§4.3，PL:1548-1580）：reflow 不写末尾的空行，写完后光标在最后一行，活动区暂时是 scrollback 末尾的那些行；接着从光标往上数到活动区顶上的续行，减掉这个数再补空行。数到的续行属于折行后的历史行，不是光标所在的那一屏，所以补得少了，历史行留在屏幕上。80×24 一次缩到 40 列漏进 8 行；逐列拖到 40 列，每一步都会漏一些，最后整屏都是历史；再拖回 80 列，`clear` 之前的 23 行全部回到屏幕上。历史行短、缩窄后不折行时不漏；只改行数时也不漏。
-- 【事实】只发 `CSI H CSI 2J`、不带 3J 时也一样会漏，漏进屏幕的是更早的历史。【推断，未核对】zsh 的 ^L 发的就是这两个。
+- 【事实】只发 `CSI H CSI 2J`、不带 3J 时也一样会漏，漏进屏幕的是更早的历史。【事实】本机 terminfo 里 `xterm-256color` 的 `clear` 是 `\E[H\E[2J`，没有 `E3`（`infocmp -1 xterm-256color`，zsh 5.9）。【推断】zsh 的 ^L（zle 的 `clear-screen`）用的就是这个 capability，所以发的是这两个，没读 zsh 源码确认。
 - 修复（2026-10-22，分支 `dev/kelp-vt-clear-narrow`）：两处都改，都和 libghostty 不同。ED 3 之后紧跟着的 ED 2 不推屏幕（差异清单 `ed2-after-ed3`）；补行只数原来那一屏的续行（`reflow-keeps-history-out`）。上面的几种操作在 difftest 里复现，屏幕上都只剩提示符。【待验证，手动】用户按第 4 条重做一遍。
+
+### 8.2 待做的手动检查（不催，等用户实际使用时看）
+
+1. `clear` 之后输出几行，其中一行比半个窗口宽；把窗口拖窄到一半，再拖回原来的宽度。拖的过程中和拖完，屏幕上都只有 `clear` 之后的内容，回到原样。
+2. 普通输出把屏幕写满以后，让光标停在屏幕中间（例如 `printf 'x\n\n\n\n\033[4A'`），屏幕上方有折行的长行；把窗口拖宽。上方的长行接回成一行，光标跟着上移，底部多出空行，不从 scrollback 补行。光标在最后一行时（平常的提示符）拖宽，scrollback 的行照常补回屏幕顶上。

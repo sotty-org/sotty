@@ -11,6 +11,8 @@ struct KeyFields: Equatable {
     var keycode: UInt16
     var text: String?
     var unshiftedCodepoint: UInt32
+    /// 处于组字中或这次按键刚结束组字（kelp.h：为 true 时按下不交给终端）。
+    var composing = false
 }
 
 enum KeyTranslation {
@@ -111,6 +113,37 @@ enum KeyTranslation {
         case 0x3F: return flags.contains(.function)
         default: return nil
         }
+    }
+
+    /// 交给 interpretKeyEvents 的事件。只按着左 Option 时它当 Alt，去掉 Option，输入法和按键
+    /// 绑定看到的是不带 Option 的键（否则打出 å 这类字符）。修饰键不变时一定复用原来的事件：
+    /// 换成新建的事件，韩文输入会坏（Ghostty SurfaceView_AppKit.swift 的注释，765ea37a）。
+    static func translationEvent(for event: NSEvent) -> NSEvent {
+        let flags = event.modifierFlags
+        guard flags.contains(.option), flags.rawValue & rightOption == 0 else { return event }
+        let stripped = flags.subtracting(.option)
+        return NSEvent.keyEvent(
+            with: event.type, location: event.locationInWindow, modifierFlags: stripped,
+            timestamp: event.timestamp, windowNumber: event.windowNumber, context: nil,
+            characters: event.characters(byApplyingModifiers: stripped) ?? "",
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers ?? "",
+            isARepeat: event.isARepeat, keyCode: event.keyCode) ?? event
+    }
+
+    /// fn（地球键）按下了。听写默认从它开始，不经过 keyDown，所以它也算一次按键开始。别的修饰键不算：
+    /// 切 tab 的 ⌘} 松开 ⌘ 时也有 flagsChanged，算的话 IME_CANCEL 之后 Rust 那层屏蔽马上就解除了
+    /// （afb 复查）。代价【推断】：听写的快捷键改成按两下 Control 或 Command 时不经过 fn，取消组字后
+    /// 紧接着这样听写，第一次的提交会被 Rust 丢掉。
+    static func isFunctionKeyPress(_ event: NSEvent) -> Bool {
+        event.type == .flagsChanged && event.keyCode == 0x3F && event.modifierFlags.contains(.function)
+    }
+
+    /// 单个 C0 控制字符。组字期间输入法攒下的、或者按键自己的（⌃H 这类），属于输入法，不交给
+    /// 终端（Ghostty 也这样做）。
+    static func isControl(_ text: String?) -> Bool {
+        guard let text, text.unicodeScalars.count == 1, let scalar = text.unicodeScalars.first
+        else { return false }
+        return scalar.value < 0x20
     }
 
     static func isPrivateUse(_ scalar: Unicode.Scalar) -> Bool {

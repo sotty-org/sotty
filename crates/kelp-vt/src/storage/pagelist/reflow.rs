@@ -352,6 +352,10 @@ impl PageList {
         // 续行只数原来那一屏的：末尾的空行还没补，活动区这时往上盖住了 scrollback 末尾的行，它们的续行
         // 不是光标前面多出来的。libghostty 从活动区顶行数起，于是少补了行、把历史拉进了屏幕（差异清单
         // reflow-keeps-history-out）。
+        //
+        // 光标不在最后一行时，活动区顶行也不高于原来那一屏的第一行：变宽时上面的内容变短，libghostty
+        // 让光标留在原来的行号，空出来的行从 scrollback 补；kelp 让光标跟着内容上移，在底部补空行。
+        // 顶行比它高时光标离它不到一屏，挪过去光标还在活动区里。
         if pts[0].moved {
             let total = out.total_rows + blank;
             let top = out.pruned + (total - rows) as u64;
@@ -364,10 +368,13 @@ impl PageList {
                         .saturating_sub(current)
                 };
                 let from = screen_top.map_or(top, |t| t.max(top));
-                let (n, ghostty) = (
-                    need(out.continuations(from, row)),
-                    need(out.continuations(top, row)),
-                );
+                let mut n = need(out.continuations(from, row));
+                if remaining > 0
+                    && let Some(t) = screen_top
+                {
+                    n += t.saturating_sub(top + n as u64) as usize;
+                }
+                let ghostty = need(out.continuations(top, row));
                 out.kept_out = n.saturating_sub(ghostty);
                 blank += if self.count_from_active_top {
                     ghostty
