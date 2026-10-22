@@ -6810,6 +6810,8 @@ fn launch_link(uri: &str) {
 mod tests {
     use super::*;
 
+    mod frame_wake;
+
     const GRID: GridSize = GridSize {
         cols: 80,
         rows: 24,
