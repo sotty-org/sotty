@@ -466,6 +466,92 @@ fn claude_probe_sequence() {
     assert!(snap.images.is_empty());
 }
 
+/// XTWINOPS 22/23 只关心标题事件。
+fn title_events(t: &mut Terminal, input: &str) -> Vec<TermEvent> {
+    let mut ev = events(t, input.as_bytes());
+    ev.retain(|e| matches!(e, TermEvent::Title(_) | TermEvent::IconTitle(_)));
+    ev
+}
+
+/// 像 Neovim 那样：shell 还没设过标题时入栈，设标题，退出时出栈。回到"没设过"：标题清空（app
+/// 退回后备的名字），不是留着 nvim 的标题。
+#[test]
+fn title_pop_returns_to_never_set() {
+    use TermEvent::{IconTitle, Title};
+    let mut t = term();
+    assert_eq!(title_events(&mut t, "\x1b[22;0;0t"), []);
+    assert_eq!(
+        title_events(&mut t, "\x1b]2;nvim\x07"),
+        [Title("nvim".into())]
+    );
+    assert_eq!(title_events(&mut t, "\x1b[23;0;0t"), [Title(String::new())]);
+    assert_eq!(t.title(), "");
+    // OSC 0 设了两种标题，入栈两种都存，出栈两种都恢复。
+    title_events(&mut t, "\x1b]0;zsh\x07");
+    title_events(&mut t, "\x1b[22;0t\x1b]0;vim\x07");
+    assert_eq!(
+        title_events(&mut t, "\x1b[23;0t"),
+        [IconTitle("zsh".into()), Title("zsh".into())]
+    );
+    assert_eq!(t.title(), "zsh");
+}
+
+/// 恢复的和当前一样时不推事件；栈空的时候出栈什么都不做。
+#[test]
+fn title_pop_is_quiet_when_nothing_changes() {
+    let mut t = term();
+    title_events(&mut t, "\x1b]2;zsh\x07");
+    assert_eq!(title_events(&mut t, "\x1b[22;2t\x1b[23;2t"), []);
+    assert_eq!(title_events(&mut t, "\x1b[23;0t\x1b[23;2t"), []);
+    assert_eq!(t.title(), "zsh");
+}
+
+/// 栈最多 10 层，满了丢最老的；RIS 清空栈。
+#[test]
+fn title_stack_keeps_the_newest_ten() {
+    let mut t = term();
+    for n in 0..12 {
+        title_events(&mut t, &format!("\x1b]2;t{n}\x07\x1b[22;2t"));
+    }
+    for n in (2..12).rev() {
+        title_events(&mut t, "\x1b]2;other\x07");
+        assert_eq!(
+            title_events(&mut t, "\x1b[23;2t"),
+            [TermEvent::Title(format!("t{n}"))]
+        );
+    }
+    title_events(&mut t, "\x1b]2;other\x07");
+    assert_eq!(title_events(&mut t, "\x1b[23;2t"), [], "只留了 10 层");
+
+    title_events(&mut t, "\x1b[22;2t\x1bc\x1b]2;after\x07");
+    assert_eq!(title_events(&mut t, "\x1b[23;2t"), [], "RIS 清空了栈");
+    assert_eq!(t.title(), "after");
+}
+
+/// 只入栈窗口标题（2）时出栈不动 icon 标题；1（只有 icon 标题）、指定栈位置的第三个参数、多余的
+/// 参数都忽略；只写 22 当作 22;0。
+#[test]
+fn title_stack_parameters() {
+    use TermEvent::{IconTitle, Title};
+    let mut t = term();
+    title_events(&mut t, "\x1b]0;a\x07\x1b[22;2t\x1b]0;b\x07");
+    assert_eq!(title_events(&mut t, "\x1b[23;2t"), [Title("a".into())]);
+    assert_eq!(t.st.icon_title, "b");
+
+    for ignored in ["\x1b[22;1t", "\x1b[22;0;3t", "\x1b[22;0;0;0t"] {
+        let mut t = term();
+        title_events(&mut t, &format!("\x1b]0;a\x07{ignored}\x1b]0;b\x07"));
+        assert_eq!(title_events(&mut t, "\x1b[23;0t"), [], "{ignored:?}");
+    }
+
+    let mut t = term();
+    title_events(&mut t, "\x1b]0;a\x07\x1b[22t\x1b]0;b\x07");
+    assert_eq!(
+        title_events(&mut t, "\x1b[23t"),
+        [IconTitle("a".into()), Title("a".into())]
+    );
+}
+
 #[test]
 fn title_and_bell_events() {
     let mut t = term();

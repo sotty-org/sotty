@@ -529,3 +529,13 @@ kelp = "own"
 reason = "kelp 边收边解，前面的块已经解进去了、退不回来，所以整个传输作废，后面的块当成新的传输（没有宽高，回 EINVAL: dimensions required）。这样不会存下缺了一块、内容错了却回 OK 的图（tests/apc_limit.rs an_oversized_chunk_voids_the_transfer_in_kelp_only；kelp 这边的单元测试是 oversized_streamed_apc_is_dropped）"
 status = "decided"
 found_by = "orchestrator 要求核对（tests/apc_limit.rs）"
+
+[[divergence]]
+id = "title-stack"
+sequence = '\e[22;0t\e]2;nvim\a\e[23;0t'
+ghostty = "解析 CSI 22/23 t，但没实现（termio/stream_handler.zig 归在 Unimplemented），标题停在 nvim"
+alacritty = "未比较"
+kelp = "own"
+reason = "照 xterm 实现标题栈：Neovim 设标题前入栈、退出时出栈，不实现的话 tab 标题会一直停在 Neovim 设的值上。最多 10 层，满了丢最老的；第二个参数支持 0 和 2，1 和第三个参数忽略；栈里存设没设过，出栈回到没设过时标题清空，app 退回后备的名字；恢复的和当前一样时不推事件；栈空时出栈什么都不做；RIS 清空栈。WezTerm 也没实现。libghostty 不实现，所以没有差分测试，单元测试见 terminal/tests.rs 的 title_*"
+status = "decided"
+found_by = "orchestrator 定的下一项（2026-10-22）"

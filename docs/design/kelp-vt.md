@@ -303,7 +303,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | OSC | 优先级 | 要点 |
 |---|---|---|
 | **7501**（含 `;?` 应答） | P0 | 按规范 rev 0.4 实现，细节见 agent-cli-integration §6.1：最多 256 条记录，LRU 淘汰；收到 OSC 133;A 或进程退出时丢弃 working/blocked，保留 done/error；RIS 清空，DECSTR 不清；超长或 base64 非法时整条丢弃；msg/title 解码后含控制字符则拒收，并去掉 bidi 字符。**应答 `OSC 7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth`，终止符与查询一致**；紧跟在后面的 DA1 照常应答。状态存在内核里的 `ProgramStatusStore`，变化时产生事件 |
-| 0/1/2 标题 | P0 | 区分 icon title 和 window title；P1：XTWINOPS 22/23 push/pop 标题 |
+| 0/1/2 标题 | P0 | 区分 icon title 和 window title。XTWINOPS 22/23（标题入栈、出栈）已实现，照 xterm；libghostty 没实现（差异清单 title-stack） |
 | 7（cwd） | P0 | 解析 `file://host/path`，做百分号解码，产生事件 |
 | 8 超链接 | P0 | `id=` 参数加 URI；全局 `HyperlinkTable` 带引用计数；cell 只存一个位，真值放在页内映射里；URI 长度上限 8 KiB |
 
