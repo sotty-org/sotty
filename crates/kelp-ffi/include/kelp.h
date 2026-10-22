@@ -54,7 +54,10 @@ typedef struct kelp_window_s *kelp_window_t; /* 一个窗口（NSView + surface�
  *   分配的、释放过的、len 改过的），以及 clipboard_read_* 交回了 Rust 的字符串；查到时 panic，
  *   在 extern "C" 里变成进程中止（先打印原因）。Swift 拿 Rust 的字符串去 free() 的错 Rust 查
  *   不到。release 构建都不查。拿错了是未定义行为：Rust 的全局分配器（kelp-alloc）把 2 MiB 以上
- *   的块直接 mmap，交给 free() 会崩；小块底层仍是 malloc，拿错了不一定当场崩。
+ *   的块直接 mmap，交给 free() 会崩；小块底层仍是 malloc，拿错了不一定当场崩。反方向更隐蔽：把
+ *   malloc 分配的 2 MiB 以上的块交给 kelp_string_free（release 构建），kelp-alloc 会把它当成
+ *   自己的映射 munmap 掉，悄悄拆掉 malloc 的页，进程不崩，之后 malloc 再用到那些页时才出错
+ *   【实测，ac7 复查 kelp-alloc 时；"之后才出错"是推断】。
  */
 /* kelp_string_s: size 16, align 8; ptr 0, len 8 */
 typedef struct {
