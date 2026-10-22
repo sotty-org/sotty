@@ -310,6 +310,7 @@ enum Slot {
     - 【推断】松手以后 winit 多半马上就有一轮 `about_to_wait`，那时就会居中，300 ms 只是保底。没在真实窗口里看过。
     - 读 `inLiveResize` 的另一个好处：进出全屏、缩放按钮这些不是拖动的改尺寸照旧直接居中，不会先贴左上角、再跳回来。【待验证】按代码是这样（这些改尺寸不经过 live resize），真实窗口里没看过，见 §8.2 C。
     - 拖动开始时（`set_live_resize(true)`）也定一个唤醒：按住边缘一直没动就松手时，之后一次改尺寸都没有，靠它读到拖动结束。
+    - 这些唤醒本身不画。起初每次醒来都多画一帧（【实测】Swift 测试里按住不动约 300 ms 后出一帧），原因是 `timer_fired` 不管变没变一律重画，已经去掉，见 macos-shell.md §3.5"空闲时不要帧"。
   - Swift 保底：`TerminalWindowController.windowDidEndLiveResize` 也调 `kelp_window_live_resize(false)`，view 的结束事件没到（比如拖动中 view 换了位置）时网格照样回到居中。不在 tick 之前读 `view.inLiveResize`：第 4a 阶段拖原生侧栏时也调 `kelp_window_live_resize(true)`，那时 `inLiveResize` 是 false，会把它冲掉。
   - 已知的小偏差：拖动开始时指针换算（`PaneGeom`）当场换成左上角的原点，屏幕上还是上一帧居中的画面，下一帧才跟上。这一帧之内点击、选择会偏最多半格。拖动中用户在拖边缘，不会同时点终端，所以没处理。
   - 拖分屏的分隔线、拖 Rust 画的侧栏分隔条时 pane 的尺寸也在连续变，同样处理（kelp-f6 2026-10-22 定，不改 ABI）：session 内部判断 `split_drag`、`sidebar_drag`，和 `live_resize` 合起来决定居不居中（`Session::sync_centering`）。
@@ -1117,13 +1118,16 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release
 **B. 空闲（第 5 项：渲染 0 帧，CPU 约 0）**
 1. 停止输出后，确认 tab 栏上没有转圈图标（没有 agent 在运行）。
 2. 把鼠标移出 Kelp 窗口，不再碰它，等 15 秒。【事实】光标默认闪烁（`[cursor] blink`），10 秒内没有键盘输入也没有 PTY 输出就停在常亮、不再定时唤醒（kelp-app `blink.rs` 的 `IDLE_STOP`），要等它停下再测。
-3. 在系统终端里运行（采 11 次，每秒一次）：
-   `top -l 11 -s 1 -pid $(pgrep -x kelp-app) -stats pid,cpu,idlew`
+3. 在系统终端里，在仓库根目录下同时运行这两条（都是每秒采一次，采 10 秒）：
+   - `top -l 11 -s 1 -pid $(pgrep -x kelp-app) -stats pid,cpu,idlew`
+   - `python3 -I experiments/frame-bench/wakeups.py $(pgrep -x kelp-app) 1 10`
 4. 记录：
-   - 第 2–11 次采样的 %CPU；
-   - IDLEW 从第 2 次到第 11 次增加了多少。这一列是累计的空闲唤醒次数，增加量就是这 10 秒内被唤醒的次数。
+   - top 第 2–11 次采样的 %CPU；
+   - wakeups.py 最后一行的中断唤醒/秒（interrupt）和空闲唤醒/秒（idle）；
+   - top 的 IDLEW 从第 2 次到第 11 次增加了多少（累计值，增加量就是这 10 秒内的空闲唤醒次数）。
 5. 同时看 HUD：如果 10 秒内帧间隔曲线和数字完全不动，说明没有提交新帧。
-6. 通过标准：%CPU 基本是 0.0，IDLEW 几乎不增加，HUD 不刷新。
+6. 通过标准：%CPU 基本是 0.0，HUD 不刷新，中断唤醒每秒不超过 1 次（【推断】空闲时只剩不定时的唤醒，还没有实测的基线，第一次的结果记下来作为基线）。
+   - 空闲唤醒（IDLEW）只当旁证，不作判据：它只在 CPU 本来闲着、被这个进程叫醒时才算，随系统负载变动。【实测】同一个每 1 ms 睡醒一次的进程，系统负载 5–10 时每 2 秒的空闲唤醒在 9 到 196 次之间，差了 20 倍；中断唤醒稳定在 1579–1604 次。
 
 **C. 拖动改尺寸（§7.2 待验证项）**
 
@@ -1168,7 +1172,7 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release
    - 自己 KVO 监听这个 layer 的 contentsScale，一变就先把 gravity 切回 resize，下次 configure 之后再恢复 topLeft；
    - 每次 present 前检查 drawableSize 和 bounds × contentsScale 是否对得上，对不上时用 resize gravity。
 
-回报格式：A 的 FPS 和尖峰次数；B 的 %CPU 和 IDLEW 增加量（直接贴 top 的输出）；C 看到的现象（没有就写"无"），第 5 项写方向和帧数。另外附上机型和 macOS 版本。
+回报格式：A 的 FPS 和尖峰次数；B 的 %CPU、中断唤醒/秒和 IDLEW 增加量（直接贴 top 和 wakeups.py 的输出）；C 看到的现象（没有就写"无"），第 5 项写方向和帧数。另外附上机型和 macOS 版本。
 
 ## 9. 风险与后续
 

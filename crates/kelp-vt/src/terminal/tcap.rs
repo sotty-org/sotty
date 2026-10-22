@@ -29,11 +29,21 @@ pub(super) const CAPS: &[(&str, Option<&str>)] = &[
     ("hpa", Some("\\E[%i%p1%dG")),
 ];
 
+// `reply` 用一个 u32 记答过哪些。
+const _: () = assert!(CAPS.len() <= 32);
+
 /// 十六进制大写的能力名 `key` 的应答（`DCS 1 + r 名字 = 值 ST`，名字和值都是十六进制），不认识的、
-/// 不是合法十六进制的返回 None。
-pub(super) fn reply(key: &[u8]) -> Option<String> {
+/// 不是合法十六进制的返回 None。`answered` 记着同一条请求里答过哪些（按 `CAPS` 的下标），答过的
+/// 不再答：一条请求的应答最多是整张表各一条（约 1.3 KB），不会被重复的名字放大（libghostty 每个
+/// 都答，差异清单 xtgettcap-duplicate-names）。
+pub(super) fn reply(key: &[u8], answered: &mut u32) -> Option<String> {
     let name = unhex(key)?;
-    let (_, value) = CAPS.iter().find(|(n, _)| n.as_bytes() == name)?;
+    let i = CAPS.iter().position(|(n, _)| n.as_bytes() == name)?;
+    if *answered & 1 << i != 0 {
+        return None;
+    }
+    *answered |= 1 << i;
+    let (_, value) = CAPS[i];
     let key = std::str::from_utf8(key).ok()?;
     let mut s = format!("\x1bP1+r{key}");
     if let Some(value) = value {

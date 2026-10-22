@@ -1,5 +1,5 @@
 //! grapheme cluster 的随机对照：kelp-vt 对照 libghostty，DEC 2027 开、关各一遍。从容易出错的码点
-//! （ZWJ 序列、肤色修饰符、VS15/VS16、国旗、keycap、韩文字母、天城文、Prepend……）里随机拼序列，
+//! （ZWJ 序列、肤色修饰符、VS15/VS16、国旗、keycap、韩文字母、天城文、Prepend、格式字符……）里随机拼序列，
 //! 写进很窄的终端，让 cluster 经常落在行尾、跨行、碰上 DECAWM 关闭。种子固定，失败可以复现。
 
 #![cfg(feature = "ghostty")]
@@ -45,6 +45,18 @@ const PIECES: &[&str] = &[
     "\u{e0067}", // tag
     "\u{e007f}", // cancel tag
     "\u{e33}",   // Thai sara am，SpacingMark
+    // GCB 为 Control 的格式字符：断字时当 Other（和 libghostty 一样），组合字符接在上面。
+    "\u{ad}",    // 软连字符，占 1 格
+    "\u{fff9}",  // interlinear annotation anchor，占 1 格
+    "\u{13430}", // 埃及象形文字格式控制，占 1 格
+    "\u{200b}",  // 零宽空格
+    "\u{200e}",  // LRM
+    "\u{200f}",  // RLM
+    "\u{2028}",  // 行分隔符
+    "\u{2029}",  // 段分隔符
+    "\u{2060}",  // word joiner
+    "\u{feff}",  // BOM
+    "\u{e0001}", // language tag
     "\r\n",
     "\x1b[5G",
     "\x1b[7G",

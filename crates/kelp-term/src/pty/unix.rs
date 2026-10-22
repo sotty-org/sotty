@@ -392,15 +392,32 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
 /// Kelp: 挂断之后等子进程自己退出的时间，过了就记一条 warn 再接着等。
 const HANGUP_GRACE: Duration = Duration::from_secs(1);
 
-// Kelp: drop 会先发 SIGHUP、关掉 master，再阻塞 `wait()` 到子进程退出。子进程忽略 SIGHUP、
-// 又不读写 tty 时会一直卡住，所以 `Pty` 只能在 PTY 线程里 drop，绝不能在主线程（见
+/// Kelp: 关掉 master 以后过了这么久子进程还在，就对进程组再发一次 SIGHUP，见 `Drop for Pty`。
+const HANGUP_RESEND: Duration = Duration::from_millis(100);
+
+// Kelp: drop 会先对子进程的进程组发 SIGHUP、关掉 master，再阻塞 `wait()` 到子进程退出。子进程
+// 忽略 SIGHUP、又不读写 tty 时会一直卡住，所以 `Pty` 只能在 PTY 线程里 drop，绝不能在主线程（见
 // `crate::io` 和设计草案 §4.5）。
+//
+// 关 master 之后补发一次：macOS 上子进程是 login，它 fork 出 `zsh -fc exec …` 再等它退出。master
+// 关掉的时候 zsh 要是刚 fork 出来、还没打开 tty，就收不到挂断的 SIGHUP，之后打开 tty 又一直阻塞
+// （从端还有人开着、master 已经关了），login 跟着一直等。关 master 之前发的那次可能早于 zsh
+// 出生。实测（macOS 27.0.1，kelp-d9 2026-10-22，spawn 之后 0–60 ms 内 drop，各 62 次）：只在关之前
+// 发，给 login 时 24 次、给进程组时 22 次留下 login 和 zsh；过 `HANGUP_RESEND` 再发一次，0 次。
+// 补发只给 login 也是 0 次（【推断】login 把 SIGHUP 转给了 zsh），这里仍发给进程组（setsid 之后
+// 组号就是子进程的 pid），不靠 login 的这个行为；组里的进程本来也会收到挂断的 SIGHUP。
 impl Drop for Pty {
     fn drop(&mut self) {
-        // Make sure the PTY is terminated properly.
-        unsafe {
-            libc::kill(self.child.id() as i32, libc::SIGHUP);
-        }
+        // Kelp: 已经收过尸的子进程不再发信号：pid 可能已经给了别的进程。
+        let pgid = self.child.id() as i32;
+        let reaped = !matches!(self.child.try_wait(), Ok(None));
+        let hang_up = || {
+            if !reaped {
+                // SAFETY: killpg 没有内存方面的前置条件。
+                unsafe { libc::killpg(pgid, libc::SIGHUP) };
+            }
+        };
+        hang_up();
 
         // Clear signal-hook handler.
         unregister_signal(self.sig_id);
@@ -412,10 +429,17 @@ impl Drop for Pty {
         // SAFETY: 这之后不再用 `self.file`，`ManuallyDrop` 也不会再 drop 一次。
         unsafe { ManuallyDrop::drop(&mut self.file) };
 
-        let deadline = Instant::now() + HANGUP_GRACE;
-        while Instant::now() < deadline {
+        let closed = Instant::now();
+        let mut resent = false;
+        while closed.elapsed() < HANGUP_GRACE {
             match self.child.try_wait() {
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) => {
+                    if !resent && closed.elapsed() >= HANGUP_RESEND {
+                        resent = true;
+                        hang_up();
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                },
                 _ => return,
             }
         }

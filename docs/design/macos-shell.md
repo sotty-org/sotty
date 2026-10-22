@@ -599,6 +599,12 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
   - Swift 恢复 display link（第 1 阶段则是下一轮 run loop），在回调里调 `kelp_window_frame`；
   - 返回 false 时 Swift 暂停 display link。
   - 也就是说，是否需要画帧由 Rust 决定，什么时候画由 Swift 的 display link 决定。
+  - **空闲时不要帧**（kelp-b1 2026-10-22）：定时醒来（`Session::timer_fired`、`tick`）只在画面真的变了时要帧。以前有三处不管变没变都要一帧，空闲的 tab 在 shell 出提示符约 1 秒后还会多画 1–2 帧：
+    - `timer_fired` 一律重画：最早只有动画一种定时时留下的。现在动画和失败帧的重试由 `tick` 的 `Wake::Now` 要帧，闪烁、滚动条、agent 各自在 `tick` 里判断，`timer_fired` 只管到点的重试。拖窗口边缘按住不动时每 300 ms 醒一次（kelp-render.md §5），以前每次都多画一帧。
+    - 进程探测的结果（`MainMsg::AgentProbe`）：有输出就探测，每秒最多一次，结果多半和上次一样。现在比较前后画出来的 agent 部分（`Pane::agent_view`：状态、tab 图标、bypass 标记，不比 `since`），没变就不重画。
+    - `agent_timers`（补探测、补算后备标题、融合窗口到点）：比较醒来时刻之前一刻和现在画出来的 agent 部分，变了才重画。补算的标题变了由 `title_changed` 自己重画。
+    - 测试：kelp-appcore `agent_wakeups_draw_only_when_the_tab_changes`（5 个变异都被抓到）；Swift `RuntimeTests.testAnIdleTabCostsNothingInEitherFramePath`（等屏幕上出现提示符以后空闲 3 秒 0 帧）和 `testTheEndOfALiveResizeAsksForAFrame`（拖动中按住 0.5 秒 0 帧）。【实测】把 `timer_fired` 的一律重画加回去，这两个 Swift 测试都失败。
+    - 【推断】winit 前端里，动画的那一帧以前在 `new_events` 里就请求，现在要等同一轮的 `about_to_wait` 里 `tick` 返回 `Wake::Now` 才请求。都在同一轮事件循环里，应该看不出差别，没有实测。
   - 【待实现，1b】`Session::frame(win)` 现在不返回值（winit 前端按 `Session::tick` 给的时间定时画动画，用不上）。返回值"还要不要下一帧"的语义（动画、失败帧的重试和退避怎么折进去）到 1b 接 display link 时再定，第 7.5 步没有做。
 - **resize**（2026-10-22 kelp-b1 和 kelp-99 对齐）：
   - Swift 的 TerminalView 在 `setFrameSize:` 里先调 super，再调 `kelp_window_resize(win, bounds 宽, bounds 高, backingScaleFactor)`；也可以照 winit 用 frame-changed 通知（【事实】winit 0.30 在 `NSViewFrameDidChangeNotification` 的 `frameDidChange:` 里发 `Resized`），两种都在同一个调用栈里。scale 变了（`viewDidChangeBackingProperties`）也调它。

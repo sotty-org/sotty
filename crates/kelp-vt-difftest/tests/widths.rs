@@ -20,41 +20,83 @@ fn shape(l: &Line) -> Vec<(String, Wide)> {
         .collect()
 }
 
+/// 从 U+00A0 起的全部码点：再往前是 ASCII 和 C1 控制字符；代理区不是字符。
+fn all() -> Vec<char> {
+    (0xa0..=0x10ffff).filter_map(char::from_u32).collect()
+}
+
 #[test]
 fn every_codepoint_has_the_same_width_as_libghostty() {
-    check("\x1b[?2027l");
+    assert_none(check("\x1b[?2027l", &all(), ""));
 }
 
 #[test]
 fn every_codepoint_clusters_like_libghostty() {
-    check("\x1b[?2027h");
+    assert_none(check("\x1b[?2027h", &all(), ""));
 }
 
-fn check(mode: &str) {
+/// GCB 为 Control 又能进打印路径的码点（U+00AD、U+200B、U+2028、U+FEFF……），后面跟组合字符、ZWJ、
+/// SpacingMark、肤色修饰符、VS16，前面放 Prepend。libghostty 断字不看 Control（uucode 的
+/// grapheme_break_no_control 把它当 Other），组合字符接在它上面。
+#[test]
+fn control_codepoints_cluster_like_libghostty() {
+    let controls: Vec<char> = all()
+        .into_iter()
+        .filter(|&c| kelp_vt::unicode::props(c).gcb() == kelp_vt::unicode::Gcb::Control)
+        .collect();
+    assert!(controls.len() > 3000, "{} 个", controls.len());
+    let mut bad = Vec::new();
+    for mode in ["\x1b[?2027h", "\x1b[?2027l"] {
+        for after in [
+            "\u{301}",
+            "\u{200d}",
+            "\u{903}",
+            "\u{1f3fb}",
+            "\u{fe0f}",
+            "\u{ad}",
+        ] {
+            bad.extend(check(mode, &controls, after));
+        }
+        // Prepend 后面接 Control。
+        let prepend: Vec<String> = controls.iter().map(|c| format!("\u{600}{c}")).collect();
+        bad.extend(check_strs(mode, &prepend));
+    }
+    assert_none(bad);
+}
+
+fn assert_none(bad: Vec<String>) {
+    assert!(bad.is_empty(), "{} 个不同：\n{}", bad.len(), bad.join(""));
+}
+
+fn check(mode: &str, cps: &[char], after: &str) -> Vec<String> {
+    let lines: Vec<String> = cps.iter().map(|c| format!("{c}{after}")).collect();
+    check_strs(mode, &lines)
+}
+
+/// 每个 `items` 写成一行 `a<item>b`，比较前几格，返回不同的。
+fn check_strs(mode: &str, items: &[String]) -> Vec<String> {
     let mut kelp = Kelp::new(COLS, ROWS, 0);
     let mut ghostty = Ghostty::new(COLS, ROWS, Scrollback::Lines(0));
     kelp.feed(mode.as_bytes());
     ghostty.feed(mode.as_bytes());
-    // 从 U+00A0 起：再往前是 ASCII 和 C1 控制字符；代理区不是字符。
-    let cps: Vec<char> = (0xa0..=0x10ffff).filter_map(char::from_u32).collect();
     let mut bad = Vec::new();
-    for batch in cps.chunks(ROWS as usize) {
+    for batch in items.chunks(ROWS as usize) {
         let mut s = String::from("\x1b[H\x1b[2J");
-        for (i, c) in batch.iter().enumerate() {
+        for (i, item) in batch.iter().enumerate() {
             if i > 0 {
                 s.push_str("\r\n");
             }
             s.push('a');
-            s.push(*c);
+            s.push_str(item);
             s.push('b');
         }
         kelp.feed(s.as_bytes());
         ghostty.feed(s.as_bytes());
         let (dk, dg) = (kelp.dump(), ghostty.dump());
-        for (i, c) in batch.iter().enumerate() {
+        for (i, item) in batch.iter().enumerate() {
             let (k, g) = (shape(&dk.lines[i]), shape(&dg.lines[i]));
             if k != g {
-                bad.push((*c, k, g));
+                bad.push((item, k, g));
             }
         }
         // 字宽一致时，整屏的格子、光标也要一致。两边都没有 scrollback（上限 0），不用比。
@@ -64,18 +106,16 @@ fn check(mode: &str) {
             panic!("{mode:?}：{d}");
         }
     }
-    let report: String = bad
-        .iter()
-        .map(|(c, k, g)| {
+    bad.iter()
+        .map(|(item, k, g)| {
+            let cps: Vec<String> = item
+                .chars()
+                .map(|c| format!("U+{:04X}", c as u32))
+                .collect();
             format!(
-                "U+{:04X}\n    kelp    {k:?}\n    ghostty {g:?}\n",
-                *c as u32
+                "{mode:?} {}\n    kelp    {k:?}\n    ghostty {g:?}\n",
+                cps.join(" ")
             )
         })
-        .collect();
-    assert!(
-        bad.is_empty(),
-        "{mode:?}：{} 个码点不同：\n{report}",
-        bad.len()
-    );
+        .collect()
 }

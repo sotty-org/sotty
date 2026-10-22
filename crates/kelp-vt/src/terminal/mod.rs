@@ -52,6 +52,8 @@ pub(crate) struct State {
     default_palette: Palette,
     title: String,
     icon_title: String,
+    /// XTWINOPS 22/23 的标题栈，见 `title_stack_op`。
+    title_stack: Vec<dispatch::SavedTitle>,
     cwd: Option<String>,
     /// 和 `cwd` 同一条 OSC 7 里的主机名，见 `TerminalCore::cwd_host`。
     cwd_host: Option<String>,
@@ -396,6 +398,7 @@ impl Terminal {
                 default_palette: config.palette,
                 title: String::new(),
                 icon_title: String::new(),
+                title_stack: Vec::new(),
                 cwd: None,
                 cwd_host: None,
                 identity: config.identity,

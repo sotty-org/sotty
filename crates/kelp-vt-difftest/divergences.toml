@@ -481,6 +481,16 @@ status = "decided"
 found_by = "A1（tests/dcs.rs）"
 
 [[divergence]]
+id = "xtgettcap-duplicate-names"
+sequence = '\eP+q<Setulc 的十六进制>;<同一个>;...\e\\（1 MiB 的请求塞满同一个名字）'
+ghostty = "每个名字都答一条，重复的也答"
+alacritty = "不支持 DCS"
+kelp = "own"
+reason = "同一条请求里每个名字只答一次，一条请求的应答最多是整张表各一条（不到 1.4 KB）。按 libghostty 的做法，1 MiB 的请求能换来约 11.8 MB 的应答（ac7 实测放大 11 倍）；这里只挡一条请求里的重复；很多条请求各问一次（ac7 实测 58254 条 DCS + q Setulc ST，1 MiB 换来 8.5 MB 应答）由 kelp-term 的待写应答上限挡（io.rs MAX_PENDING_REPLIES，1 MiB，超出的整批丢掉）。程序不会重复问同一个名字，正常使用看不出差别（terminal/tests.rs xtgettcap_answers_each_name_once_per_request）"
+status = "decided"
+found_by = "ac7 复查 A1"
+
+[[divergence]]
 id = "cursor-blink-default"
 sequence = '\e[2 q\e[0 q（以及 RIS、DECSTR）'
 ghostty = "有默认闪烁这个输入（default_cursor_blink，嵌入方配置，默认 false）。DECSCUSR 0、RIS、DECSTR 都回到配置的默认形状和默认闪烁"
@@ -499,3 +509,33 @@ kelp = "own"
 reason = "kelp-vt 的模式 12 只记录（DECRQM 能查到），闪烁只由 DECSCUSR 决定。没有程序因此出问题的报告，以后需要再改"
 status = "decided"
 found_by = "A1（读 libghostty Terminal.zig 的 setCursorStyle 时发现）"
+
+[[divergence]]
+id = "apc-limit-size"
+sequence = '一条 70 MiB 的 \e_Ga=t,...;<base64>\e\\（默认图片总上限）'
+ghostty = "每条 kitty APC 的正文最多 65 MiB（apc.zig 的 defaultMaxBytes，C API 改不了），超过的整条静默丢掉"
+alacritty = "不支持 kitty graphics"
+kelp = "own"
+reason = "kelp 的单条上限按图片总上限换算（Graphics::max_apc_bytes，总上限 4/3 倍再加 4 KiB，默认约 427 MiB），超过的同样整条静默丢掉。边收边解，单条 APC 再长，也只占解出来的那份内存。所以单条上限不需要另外收紧，一条 APC 发完的 8192² RGBA 也收得下。两边都超的时候行为一致（tests/apc_limit.rs）"
+status = "decided"
+found_by = "orchestrator 要求核对（tests/apc_limit.rs kelp_takes_longer_apcs_by_default）"
+
+[[divergence]]
+id = "apc-oversized-chunk"
+sequence = '分块传输 m=1 的中间一块超过单条上限，后面接着 m=0'
+ghostty = "只丢超长的这一块，传输接着收；剩下的数据刚好够时存下一张缺了一块的图并回 OK，否则回 EINVAL: invalid data"
+alacritty = "不支持 kitty graphics"
+kelp = "own"
+reason = "kelp 边收边解，前面的块已经解进去了、退不回来，所以整个传输作废，后面的块当成新的传输（没有宽高，回 EINVAL: dimensions required）。这样不会存下缺了一块、内容错了却回 OK 的图（tests/apc_limit.rs an_oversized_chunk_voids_the_transfer_in_kelp_only；kelp 这边的单元测试是 oversized_streamed_apc_is_dropped）"
+status = "decided"
+found_by = "orchestrator 要求核对（tests/apc_limit.rs）"
+
+[[divergence]]
+id = "title-stack"
+sequence = '\e[22;0t\e]2;nvim\a\e[23;0t'
+ghostty = "解析 CSI 22/23 t，但没实现（termio/stream_handler.zig 归在 Unimplemented），标题停在 nvim"
+alacritty = "未比较"
+kelp = "own"
+reason = "照 xterm 实现标题栈：Neovim 设标题前入栈、退出时出栈，不实现的话 tab 标题会一直停在 Neovim 设的值上。最多 10 层，满了丢最老的；第二个参数支持 0 和 2：入栈存哪些看入栈的参数，出栈恢复哪些看出栈自己的参数（23;2 只恢复窗口标题），没存的不动；1 和第三个参数忽略，所以 Vim（用 22;1、23;1 存取 icon 标题）退出时 icon 标题不恢复，kelp-appcore 不显示 icon 标题，用户看不出来。xterm 出栈时这一层缺的标题会往下一层找（misc.c xtermPopTitle 的 TryHigher），Kelp 没做，缺的就不动；栈里存设没设过，出栈回到没设过时标题清空，app 退回后备的名字；恢复的和当前一样时不推事件；栈空时出栈什么都不做；RIS 清空栈。WezTerm 也没实现。libghostty 不实现，所以没有差分测试，单元测试见 terminal/tests.rs 的 title_*"
+status = "decided"
+found_by = "orchestrator 定的下一项（2026-10-22）"

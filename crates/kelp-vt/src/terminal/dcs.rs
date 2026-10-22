@@ -52,14 +52,16 @@ impl Dcs {
 }
 
 impl State {
-    /// `ST`（或者 CAN、ESC 之类打断）：应答收到的查询。
+    /// `ST` 结束，或者被 CAN、SUB、ESC 打断：都应答收到的查询。被打断也应答是有意和 libghostty 一致
+    /// （它在 unhook 时一样处理）；xterm 怎么做【未核对】。
     pub(super) fn finish_dcs(&mut self, dcs: Dcs) {
         match dcs {
             Dcs::Ignore => {}
             Dcs::GetTcap(mut data) => {
                 data.make_ascii_uppercase();
+                let mut answered = 0;
                 for key in data.split(|&b| b == b';') {
-                    if let Some(reply) = super::tcap::reply(key) {
+                    if let Some(reply) = super::tcap::reply(key, &mut answered) {
                         self.reply(reply.as_bytes());
                     }
                 }

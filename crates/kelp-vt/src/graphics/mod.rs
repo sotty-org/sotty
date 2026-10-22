@@ -1058,7 +1058,7 @@ impl Graphics {
         out
     }
 
-    /// 进行中的传输占着的内存（解出来的数据）和总上限。
+    /// 进行中的传输计入总上限的字节数（`Payload::held` 的口径）和总上限。
     #[cfg(test)]
     pub(crate) fn in_flight_bytes(&self) -> (usize, usize) {
         let held = self.pending.iter().map(|p| p.payload.held()).sum();

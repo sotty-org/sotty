@@ -25,6 +25,8 @@
 		84BB038D3B0D80FC86FDB5D9 /* SettingsPages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5ADF5CB802B8C60D1470C60D /* SettingsPages.swift */; };
 		1E920064A2390F8AE53AA510 /* SettingsState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59A9445E7F8422DF448D6492 /* SettingsState.swift */; };
 		CAF808E949F9139189344BAA /* SettingsWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9846C8D5D2280D020096DBC6 /* SettingsWindowController.swift */; };
+		13AB5908E0F4B0F93E1BDC1C /* TabStatusIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AFD9BE5A21E00009768E637 /* TabStatusIcon.swift */; };
+		C2B481E99EE0DF6F28B65D20 /* TabsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B5CFE0A03B94D49268A1866 /* TabsModel.swift */; };
 		C1F9F8AEA3112E837C965C5B /* TerminalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D841FE0447B998549CA13769 /* TerminalView.swift */; };
 		CD0272072353A20D7B4ADF4C /* TerminalWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC6E5B0D2057204C8DD24502 /* TerminalWindowController.swift */; };
 		E5AD48784544DDEB1911C1C4 /* TextInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 866D0F840382EF9D52EEF68D /* TextInput.swift */; };
@@ -41,6 +43,8 @@
 		62BE1CE76B2127CDE0DEADA1 /* NativeChromeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2414C3D55A9B518E2FC10559 /* NativeChromeTests.swift */; };
 		F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */; };
 		2863BD57752114DB62278ADF /* SettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */; };
+		4962EDED689FA606D955DCB6 /* TabStatusIconTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E67C2430CE0AF0AD68D0A91F /* TabStatusIconTests.swift */; };
+		BC0F059DDB4AE0E6A300AEDC /* TabsModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06A29E3C6A56E79A16CCD4EF /* TabsModelTests.swift */; };
 		BEE543798E97D1EEC7735334 /* TerminalViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */; };
 		27ED08B170A2EC7C50D1C5B5 /* TextInputTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E482EAC390ECF5E5A10BFD18 /* TextInputTests.swift */; };
 		62B1770072580C06994171F0 /* TickDriverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DADB2EC483AA8F9DD5F70F81 /* TickDriverTests.swift */; };
@@ -108,6 +112,8 @@
 		5ADF5CB802B8C60D1470C60D /* SettingsPages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsPages.swift; sourceTree = "<group>"; };
 		59A9445E7F8422DF448D6492 /* SettingsState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsState.swift; sourceTree = "<group>"; };
 		9846C8D5D2280D020096DBC6 /* SettingsWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsWindowController.swift; sourceTree = "<group>"; };
+		3AFD9BE5A21E00009768E637 /* TabStatusIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabStatusIcon.swift; sourceTree = "<group>"; };
+		6B5CFE0A03B94D49268A1866 /* TabsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabsModel.swift; sourceTree = "<group>"; };
 		D841FE0447B998549CA13769 /* TerminalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalView.swift; sourceTree = "<group>"; };
 		EC6E5B0D2057204C8DD24502 /* TerminalWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalWindowController.swift; sourceTree = "<group>"; };
 		866D0F840382EF9D52EEF68D /* TextInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextInput.swift; sourceTree = "<group>"; };
@@ -124,6 +130,8 @@
 		2414C3D55A9B518E2FC10559 /* NativeChromeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeChromeTests.swift; sourceTree = "<group>"; };
 		5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeTests.swift; sourceTree = "<group>"; };
 		90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsTests.swift; sourceTree = "<group>"; };
+		E67C2430CE0AF0AD68D0A91F /* TabStatusIconTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabStatusIconTests.swift; sourceTree = "<group>"; };
+		06A29E3C6A56E79A16CCD4EF /* TabsModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabsModelTests.swift; sourceTree = "<group>"; };
 		53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalViewTests.swift; sourceTree = "<group>"; };
 		E482EAC390ECF5E5A10BFD18 /* TextInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextInputTests.swift; sourceTree = "<group>"; };
 		DADB2EC483AA8F9DD5F70F81 /* TickDriverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TickDriverTests.swift; sourceTree = "<group>"; };
@@ -213,6 +221,8 @@
 				5ADF5CB802B8C60D1470C60D /* SettingsPages.swift */,
 				59A9445E7F8422DF448D6492 /* SettingsState.swift */,
 				9846C8D5D2280D020096DBC6 /* SettingsWindowController.swift */,
+				3AFD9BE5A21E00009768E637 /* TabStatusIcon.swift */,
+				6B5CFE0A03B94D49268A1866 /* TabsModel.swift */,
 				D841FE0447B998549CA13769 /* TerminalView.swift */,
 				EC6E5B0D2057204C8DD24502 /* TerminalWindowController.swift */,
 				866D0F840382EF9D52EEF68D /* TextInput.swift */,
@@ -246,6 +256,8 @@
 				2414C3D55A9B518E2FC10559 /* NativeChromeTests.swift */,
 				5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */,
 				90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */,
+				E67C2430CE0AF0AD68D0A91F /* TabStatusIconTests.swift */,
+				06A29E3C6A56E79A16CCD4EF /* TabsModelTests.swift */,
 				53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */,
 				E482EAC390ECF5E5A10BFD18 /* TextInputTests.swift */,
 				DADB2EC483AA8F9DD5F70F81 /* TickDriverTests.swift */,
@@ -448,6 +460,8 @@
 				84BB038D3B0D80FC86FDB5D9 /* SettingsPages.swift in Sources */,
 				1E920064A2390F8AE53AA510 /* SettingsState.swift in Sources */,
 				CAF808E949F9139189344BAA /* SettingsWindowController.swift in Sources */,
+				13AB5908E0F4B0F93E1BDC1C /* TabStatusIcon.swift in Sources */,
+				C2B481E99EE0DF6F28B65D20 /* TabsModel.swift in Sources */,
 				C1F9F8AEA3112E837C965C5B /* TerminalView.swift in Sources */,
 				CD0272072353A20D7B4ADF4C /* TerminalWindowController.swift in Sources */,
 				E5AD48784544DDEB1911C1C4 /* TextInput.swift in Sources */,
@@ -471,6 +485,8 @@
 				62BE1CE76B2127CDE0DEADA1 /* NativeChromeTests.swift in Sources */,
 				F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */,
 				2863BD57752114DB62278ADF /* SettingsTests.swift in Sources */,
+				4962EDED689FA606D955DCB6 /* TabStatusIconTests.swift in Sources */,
+				BC0F059DDB4AE0E6A300AEDC /* TabsModelTests.swift in Sources */,
 				BEE543798E97D1EEC7735334 /* TerminalViewTests.swift in Sources */,
 				27ED08B170A2EC7C50D1C5B5 /* TextInputTests.swift in Sources */,
 				62B1770072580C06994171F0 /* TickDriverTests.swift in Sources */,

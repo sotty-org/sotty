@@ -1069,7 +1069,8 @@ impl ApplicationHandler<()> for App {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.session.timer_fired();
         }
-        // 定时到点的重画当场发出，不等这一轮的 about_to_wait。
+        // 到点的失败帧重试当场发出这一帧，不等这一轮的 about_to_wait。别的定时（动画、闪烁、
+        // 滚动条、agent）由 about_to_wait 里的 tick 决定要不要画。
         self.flush(event_loop);
     }
 
