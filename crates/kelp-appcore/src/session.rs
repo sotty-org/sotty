@@ -5122,11 +5122,15 @@ impl Session {
         let config = &self.config.window;
         let sidebar = self.sidebar;
         let Some(w) = &mut self.window else { return };
-        // 原生标题栏不盖在 view 上：前端只调一次，告诉我们窗口显示出来了，几何按 0 算。
+        // 原生标题栏不盖在 view 上，几何按 0 算；全屏状态照记，菜单的 Enter/Exit Full Screen 用它。
         if w.chrome_mode == ChromeMode::Native {
-            if metrics != TitlebarMetrics::default() {
-                debug!("titlebar metrics ignored with native chrome");
+            if metrics.height != 0.0 || metrics.buttons.is_some() {
+                debug!("titlebar geometry ignored with native chrome");
             }
+            w.titlebar = TitlebarMetrics {
+                fullscreen: metrics.fullscreen,
+                ..TitlebarMetrics::default()
+            };
         } else {
             w.titlebar = metrics;
         }
@@ -12020,6 +12024,17 @@ mod tests {
                 ..TitlebarMetrics::default()
             },
         );
+        assert!(!h.app.is_full_screen());
+        // 几何不用，全屏状态照记（菜单标题按它显示）。
+        h.app.set_titlebar(
+            WIN,
+            TitlebarMetrics {
+                height: 28.0,
+                fullscreen: true,
+                ..TitlebarMetrics::default()
+            },
+        );
+        assert!(h.app.is_full_screen());
         open_fake_tab(&mut h.app, "exec sleep 30", None);
         h.app.render();
         let w = h.app.window.as_ref().unwrap();
@@ -12121,7 +12136,11 @@ mod tests {
             let mut got = Vec::new();
             drain(app, |effect| {
                 if let Effect::Window(WIN, WindowEffect::TabsChanged { tabs, .. }) = effect {
-                    got.push(tabs.into_iter().map(|t| (t.status, t.tooltip)).collect::<Vec<_>>());
+                    got.push(
+                        tabs.into_iter()
+                            .map(|t| (t.status, t.tooltip))
+                            .collect::<Vec<_>>(),
+                    );
                 }
             });
             got

@@ -539,8 +539,9 @@ typedef struct {
 } kelp_titlebar_s;
 
 /* 窗口显示后至少调一次（定下网格），之后尺寸、全屏状态变化时调（在 kelp_window_resize
- * 之前）。KELP_CHROME_NATIVE 时只在显示后调一次，传全 0（告诉 Rust 窗口显示出来了，定下网格、
- * 提示启动时的配置问题）；之后不用再调，进出全屏也不调。传来的几何 Rust 不用，按 0 算。 */
+ * 之前）。KELP_CHROME_NATIVE 时只在显示后和进出全屏时调：height、has_buttons、buttons 传 0
+ * （Rust 不用，按 0 算），fullscreen 照实填（菜单的 Enter/Exit Full Screen 按它显示）。第一次
+ * 调用告诉 Rust 窗口显示出来了，定下网格、提示启动时的配置问题。 */
 void kelp_window_set_titlebar(kelp_window_t win, const kelp_titlebar_s *titlebar);
 /* 用户要关窗口（windowShouldClose: 里调，然后返回 NO）。Rust 决定：有任务在跑时先问，
  * 确认后发 QUIT（第 1 阶段只有一个窗口，关窗就是退出）。 */
