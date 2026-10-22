@@ -469,3 +469,23 @@ kelp = "own"
 reason = "kelp 往上、往下各最多扫 64Ki 行（selection.rs LINE_MAX_ROWS），两端在三击、拖动时算一次，之后跟着内容走，快照不再扩展（和 word-select-max-cells 同一个办法）。【事实】release 构建，折成 5000 行的长行上：三击 p50 2.3–3.5 µs；带选区的快照和没有选区时一样，80x24 约 5.2 µs、400x120 约 131 µs，原来每帧都重新扩展，是 23 µs 和 184–187 µs（examples/word_select_bench.rs，三次）。超过上限的行只选中点击处上下各 64Ki 行（tests.rs line_selection_stops_after_max_rows）"
 status = "decided"
 found_by = "orchestrator 要求（A6 复查）"
+
+[[divergence]]
+id = "apc-limit-size"
+sequence = '一条 70 MiB 的 \e_Ga=t,...;<base64>\e\\（默认图片总上限）'
+ghostty = "每条 kitty APC 的正文最多 65 MiB（apc.zig 的 defaultMaxBytes，C API 改不了），超过的整条静默丢掉"
+alacritty = "不支持 kitty graphics"
+kelp = "own"
+reason = "kelp 的单条上限按图片总上限换算（Graphics::max_apc_bytes，总上限 4/3 倍再加 4 KiB，默认约 427 MiB），超过的同样整条静默丢掉。边收边解，单条 APC 再长，也只占解出来的那份内存。所以单条上限不需要另外收紧，一条 APC 发完的 8192² RGBA 也收得下。两边都超的时候行为一致（tests/apc_limit.rs）"
+status = "decided"
+found_by = "orchestrator 要求核对（tests/apc_limit.rs kelp_takes_longer_apcs_by_default）"
+
+[[divergence]]
+id = "apc-oversized-chunk"
+sequence = '分块传输 m=1 的中间一块超过单条上限，后面接着 m=0'
+ghostty = "只丢超长的这一块，传输接着收；剩下的数据刚好够时存下一张缺了一块的图并回 OK，否则回 EINVAL: invalid data"
+alacritty = "不支持 kitty graphics"
+kelp = "own"
+reason = "kelp 边收边解，前面的块已经解进去了、退不回来，所以整个传输作废，后面的块当成新的传输（没有宽高，回 EINVAL: dimensions required）。这样不会存下缺了一块、内容错了却回 OK 的图（tests/apc_limit.rs an_oversized_chunk_voids_the_transfer_in_kelp_only；kelp 这边的单元测试是 oversized_streamed_apc_is_dropped）"
+status = "decided"
+found_by = "orchestrator 要求核对（tests/apc_limit.rs）"
