@@ -340,6 +340,17 @@ impl Pointer {
         matches!(self.gesture, Some(Gesture::Select { started: true, .. }))
     }
 
+    /// 拖选途中视口滚了（滚轮、翻页、打字或粘贴滚回底部）：指针没动，底下换成了别的行，选区的
+    /// 端点跟到指针现在所在的格子 `at`（已经贴到网格里）。只按下还没拖时不发：触控板的惯性
+    /// 滚动会把一次普通的单击变成选区。
+    pub fn scrolled(&mut self, at: ViewPoint) -> Vec<Out> {
+        if !self.selecting() {
+            return Vec::new();
+        }
+        self.last_point = Some(at);
+        vec![Out::Select(SelectOp::Update { point: at })]
+    }
+
     /// 自动滚动之后，选区的端点跟到视口边缘的那一行（列不变）。
     pub fn edge_update(&self, rows: u16, lines: i32) -> Option<Out> {
         let at = self.last_point?;
@@ -475,6 +486,43 @@ mod tests {
         assert!(ptr.release(MouseButton::Left).is_empty());
         assert!(!ptr.selecting());
         assert!(ptr.moved(p(3, 0), &modes).is_empty(), "no button held");
+    }
+
+    /// 拖选途中视口滚了：端点跟到指针所在的格子。只按下还没拖（惯性滚动常在这时到）、上报给
+    /// 程序、没有手势时都不动选区。
+    #[test]
+    fn scrolling_mid_drag_moves_the_head_to_the_pointer() {
+        let mut ptr = Pointer::default();
+        let modes = Modes::default();
+        let none = Modifiers::empty();
+        assert!(ptr.scrolled(p(0, 0)).is_empty(), "no gesture");
+
+        ptr.press(MouseButton::Left, p(1, 2), none, &modes, false, 1);
+        assert!(ptr.scrolled(p(1, 2)).is_empty(), "armed but not dragging");
+        assert!(!ptr.selecting());
+        ptr.moved(p(1, 6), &modes);
+        assert_eq!(
+            ptr.scrolled(p(1, 6)),
+            [select(SelectOp::Update { point: p(1, 6) })]
+        );
+        assert_eq!(ptr.last_point(), Some(p(1, 6)));
+        ptr.release(MouseButton::Left);
+        assert!(ptr.scrolled(p(1, 6)).is_empty(), "released");
+
+        // 双击选词一按下就算在拖。
+        ptr.press(MouseButton::Left, p(0, 4), none, &modes, false, 2);
+        assert_eq!(
+            ptr.scrolled(p(0, 4)),
+            [select(SelectOp::Update { point: p(0, 4) })]
+        );
+        ptr.release(MouseButton::Left);
+
+        let reporting = Modes {
+            mouse: MouseTracking::Click,
+            ..Modes::default()
+        };
+        ptr.press(MouseButton::Left, p(0, 0), none, &reporting, false, 1);
+        assert!(ptr.scrolled(p(0, 0)).is_empty(), "reported to the program");
     }
 
     #[test]
