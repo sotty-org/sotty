@@ -522,7 +522,9 @@ impl Terminal {
     }
 
     /// DECRQCRA 默认的算法，取值和 XTCHECKSUM（`CSI Ps # y`）一样，默认 0（DEC 的算法）。相当于 xterm 的
-    /// `checksumExtension` 资源：马上生效，RIS 和 DECSTR 也恢复成它。esctest 要求设成 23。
+    /// `checksumExtension` 资源：马上生效，RIS 和 DECSTR 也恢复成它。
+    ///
+    /// 和 [`Terminal::set_checksum_reports`] 一样只给一致性测试用，产品里不调。esctest 要求设成 23。
     pub fn set_checksum_default(&mut self, bits: u16) {
         self.st.checksum_default = checksum::Flags::from_bits(bits);
         self.st.checksum = self.st.checksum_default;
