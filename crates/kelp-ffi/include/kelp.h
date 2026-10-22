@@ -10,7 +10,8 @@
  * - 效果（host.effect）在 kelp_* 调用末尾派发，这时可以同步调回 kelp_*。调回产生的效果排在
  *   队尾，由同一次派发接着取完，不会嵌套派发。
  * - 同步回调（clipboard_*）在 Rust 借用内部状态期间调用：里面不能调回 kelp_*，也不能转
- *   run loop。debug 构建检测到就 panic。
+ *   run loop。debug 构建检测到就 panic。kelp_dialog_result 和 kelp_sheet_ended 例外：它们只往
+ *   队列里发消息，任何回调里都可以调。
  * - 传进来的指针（字符串、结构体）只在这次调用期间有效，Rust 要用会自己拷贝。效果里的指针只在
  *   这次 effect 回调期间有效。
  * - 枚举值和结构体只追加、不重排。改了 ABI 就加 KELP_ABI_VERSION。
@@ -28,7 +29,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 1
+#define KELP_ABI_VERSION 2
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -69,13 +70,15 @@ typedef enum {
     /* 窗口：内容脏了，下一轮 run loop（之后是 display link）调 kelp_window_frame。
      * 一轮里请求多少次都只发一次。 */
     KELP_EFFECT_REQUEST_FRAME = 1,
-    /* app：退出。Swift 先 kelp_window_free 全部窗口，再 kelp_app_free，然后结束进程。
-     * 不要在回调里同步做（kelp_app_free 不能在派发中调），投到下一轮 run loop。
+    /* app：退出（已经问过了）。Swift 在下一轮 run loop 调 NSApp.terminate（kelp_app_free 不能在
+     * 派发中调）：kelp_app_should_terminate 这时返回 NOW，不会再问一次；
+     * applicationWillTerminate 里先 kelp_window_free 全部窗口，再 kelp_app_free。
      * 第 1 阶段只有一个窗口，最后一个 tab 退出时发的是它，不是 CLOSE_WINDOW。 */
     KELP_EFFECT_QUIT = 2,
     /* app：把 app 带到前面（系统发起的退出要确认时）。 */
     KELP_EFFECT_ACTIVATE = 3,
-    /* app：答复 applicationShouldTerminate 返回过的 later。data.ok。 */
+    /* app：答复 kelp_app_should_terminate 返回过的 LATER。data.ok（bool）：true 退出，false 不退。
+     * Swift 照着调 NSApp.reply(toApplicationShouldTerminate: ok)。 */
     KELP_EFFECT_REPLY_TERMINATE = 4,
     /* app：Dock 角标。data.string，ptr 为 NULL 时去掉角标。 */
     KELP_EFFECT_DOCK_BADGE = 5,
@@ -110,8 +113,13 @@ typedef enum {
      * （performWindowDragWithEvent: 或按系统设置缩放）。 */
     KELP_EFFECT_TITLEBAR_PRESS = 19,
     KELP_EFFECT_POPUP_MENU = 20,       /* 预留 */
-    KELP_EFFECT_SHOW_DIALOG = 21,      /* 预留 */
-    KELP_EFFECT_DISMISS_DIALOG = 22,   /* 预留 */
+    /* 窗口：挂一个 sheet。data.dialog：id 和 JSON（见 kelp_dialog_s）。一个窗口同时只发一个，
+     * 收起时一定要回报一次：确认框调 kelp_dialog_result，提示调 kelp_sheet_ended。挂不上
+     * （窗口不在了）也当场回报（确认框按取消），就在这次效果回调里调。 */
+    KELP_EFFECT_SHOW_DIALOG = 21,
+    /* 窗口：收起正在显示的这个确认框。data.id。Rust 已经当它按取消收起了，Swift 只管
+     * endSheet；之后完成回调里照常调 kelp_dialog_result 也没关系（id 已经过期）。 */
+    KELP_EFFECT_DISMISS_DIALOG = 22,
     KELP_EFFECT_BEGIN_INLINE_EDIT = 23, /* 预留 */
     KELP_EFFECT_END_INLINE_EDIT = 24,  /* 预留 */
     KELP_EFFECT_CLOSE_WINDOW = 25,     /* 预留，多窗口（4b）时用 */
@@ -151,6 +159,22 @@ typedef struct {
     kelp_rect_s glass;
 } kelp_backdrop_s;
 
+/*
+ * SHOW_DIALOG 的数据。json 是 UTF-8 的 JSON 对象，两种：
+ *   确认框 {"kind": "confirm", "title": "…", "body": "…", "confirm": "Quit", "cancel": "Cancel"}
+ *   提示   {"kind": "notice", "title": "…", "body": "…"}
+ * 做成 NSAlert 的 sheet，样式 warning（和现在的 winit 前端一样）：
+ *   确认框先加取消按钮（最右边），它的 keyEquivalent 设成 Esc；再加确认按钮，keyEquivalent
+ *   设成空串（回车不确认）。按了确认是 KELP_ANSWER_CONFIRM，其余都是取消。
+ *   提示只有一个 "OK" 按钮。
+ * 正文可能有链接全文、粘贴内容的摘要，Swift 不要写进日志。
+ */
+/* kelp_dialog_s: size 24, align 8; id 0, json 8 */
+typedef struct {
+    uint64_t id;
+    kelp_string_s json;
+} kelp_dialog_s;
+
 /* kelp_effect_s: size 48, align 8; tag 0, data 8 */
 typedef struct {
     uint32_t tag; /* kelp_effect_tag_e */
@@ -163,6 +187,8 @@ typedef struct {
         uint8_t cursor;     /* kelp_cursor_e */
         kelp_rect_s rect;
         bool ok;
+        kelp_dialog_s dialog;
+        uint64_t id;
     } data;
 } kelp_effect_s;
 
@@ -249,9 +275,31 @@ void kelp_app_start(kelp_app_t app);
  * about_to_wait（这一轮事件处理完再 tick）。处理后台线程发来的消息、到点的定时事情。
  * 返回 true 时 *delay_s 是下次要醒来的时间（距现在的秒数，>= 0），Swift 用一个
  * CFRunLoopTimer 定时，到点再调 kelp_app_tick；返回 false 时只等 wakeup。
- * tick 和定时器都注册在 common modes。
+ * wakeup 的 run loop source 和这个定时器（之后还有 display link）都注册在 common modes（AppKit
+ * 里含 default、modal panel、event tracking）。kelp_app_should_terminate 返回 LATER 以后 AppKit
+ * 在 NSModalPanelRunLoopMode 里跑 run loop，拖窗口改大小时在 NSEventTrackingRunLoopMode：只挂
+ * default mode 的话这期间不 tick，确认框和 REPLY_TERMINATE 都发不出来，app 卡住。
  */
 bool kelp_app_tick(kelp_app_t app, double *delay_s);
+
+typedef enum {
+    KELP_TERMINATE_NOW = 0,
+    KELP_TERMINATE_CANCEL = 1,
+    KELP_TERMINATE_LATER = 2,
+} kelp_terminate_e;
+
+/*
+ * applicationShouldTerminate: 里调，返回值照着回 NSApplicationTerminateReply。⌘Q（菜单的
+ * Quit 调 NSApp.terminate）、Dock 的 Quit、注销都走这里。
+ * - 已经发过 QUIT（问过了）：NOW。
+ * - 没有任务在跑：NOW。当场看每个 pane 的前台进程组（每个两次系统调用，不拿终端内核的锁）。
+ * - 否则 LATER：Rust 在下一次 tick 里弹确认框（SHOW_DIALOG），之后用 REPLY_TERMINATE 效果答复，
+ *   Swift 照着调 reply(toApplicationShouldTerminate: ok)；ok 时随后 applicationWillTerminate
+ *   里释放窗口和 app。这两个效果都在这次调用返回之后、在 tick 里才来，tick 要能在
+ *   NSModalPanelRunLoopMode 里跑（见 kelp_app_tick）。弹框前任务已经结束时直接答复 ok。
+ * NOW 时 Rust 不发 QUIT，Swift 照常在 applicationWillTerminate 里释放。CANCEL 现在不返回。
+ */
+uint8_t kelp_app_should_terminate(kelp_app_t app);
 
 /* 系统的明暗（NSApp.effectiveAppearance）。第一次要在 kelp_window_new 之前调：窗口建好时
  * 按它选主题（顺序错了 debug 构建 panic）。之后变化时调。 */
@@ -321,6 +369,21 @@ typedef struct {
 /* 窗口显示后至少调一次（定下网格），之后尺寸、全屏状态变化时调（在 kelp_window_resize
  * 之前）。 */
 void kelp_window_set_titlebar(kelp_window_t win, const kelp_titlebar_s *titlebar);
+/* 用户要关窗口（windowShouldClose: 里调，然后返回 NO）。Rust 决定：有任务在跑时先问，
+ * 确认后发 QUIT（第 1 阶段只有一个窗口，关窗就是退出）。 */
+void kelp_window_close_requested(kelp_window_t win);
+
+#define KELP_ANSWER_CANCEL 0
+#define KELP_ANSWER_CONFIRM 1
+
+/* 确认框收起了，answer 是 KELP_ANSWER_*（不认识的值按取消）。sheet 的完成回调里调，挂不上时
+ * 在 SHOW_DIALOG 的效果回调里调。只往队列里发消息，不碰内部状态，所以任何回调里都可以调；
+ * Rust 在下一次 tick 处理，接着可能发下一个 SHOW_DIALOG。 */
+void kelp_dialog_result(kelp_window_t win, uint64_t id, uint8_t answer);
+/* 提示收起了。和 kelp_dialog_result 一样只发消息。用它回报确认框是 Swift 的错，debug 构建在
+ * 下一次 tick 时 panic。 */
+void kelp_sheet_ended(kelp_window_t win, uint64_t id);
+
 /* 窗口是不是 key window（windowDidBecomeKey / DidResignKey）。 */
 void kelp_window_set_focus(kelp_window_t win, bool focused);
 /* 窗口被完全挡住（occlusionState 不含 visible）。 */

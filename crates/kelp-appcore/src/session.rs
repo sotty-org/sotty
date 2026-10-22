@@ -4087,13 +4087,7 @@ impl Session {
     /// 退出（⌘Q、关窗口；`reply_terminate` 时是 Dock 的 Quit、注销、关机）：有 tab 里还有
     /// 任务在跑就先问。系统发起的要答复系统；那时 app 可能在后台，[`Sheets`] 会先把它带到前面。
     fn quit_asking(&mut self, reply_terminate: bool) {
-        // 文案说的是 tab：数有任务在跑的 tab，不数 pane。
-        let busy = self
-            .tabs
-            .iter()
-            .filter(|&id| self.panes.of_tab(id).any(Pane::is_running))
-            .count();
-        match crate::closing::quit_prompt(busy) {
+        match crate::closing::quit_prompt(self.busy_tab_count()) {
             Some((title, body)) => self.ask(
                 Pending::Quit { reply_terminate },
                 confirm_spec(title, body, "Quit"),
@@ -4768,6 +4762,16 @@ impl Session {
             kind: ReportKind::Startup,
         };
         self.report_problems(report, missing_fonts);
+    }
+
+    /// 有任务在跑的 tab 有几个（退出前要不要问）。文案说的是 tab：数 tab，不数 pane。每个 pane
+    /// 读一次前台进程组和组长的父进程，不拿终端内核的锁：Swift 外壳在
+    /// applicationShouldTerminate: 里当场调。
+    pub fn busy_tab_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|&id| self.panes.of_tab(id).any(Pane::is_running))
+            .count()
     }
 
     /// 关窗口。v1 只有一个窗口：关窗口就是退出。

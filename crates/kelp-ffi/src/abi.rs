@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -61,6 +61,14 @@ pub struct KelpBackdrop {
     pub glass: KelpRect,
 }
 
+/// `kelp_dialog_s`：SHOW_DIALOG 的数据。`json` 借自派发时的缓冲区。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpDialog {
+    pub id: u64,
+    pub json: KelpString,
+}
+
 /// `kelp_effect_s` 的 `data`。读哪一项看 `tag`。
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -73,6 +81,8 @@ pub union EffectData {
     pub cursor: u8,
     pub rect: KelpRect,
     pub ok: bool,
+    pub dialog: KelpDialog,
+    pub id: u64,
 }
 
 impl EffectData {
@@ -115,6 +125,13 @@ pub const EFFECT_DISMISS_DIALOG: u32 = 22;
 pub const EFFECT_BEGIN_INLINE_EDIT: u32 = 23;
 pub const EFFECT_END_INLINE_EDIT: u32 = 24;
 pub const EFFECT_CLOSE_WINDOW: u32 = 25;
+
+pub const TERMINATE_NOW: u8 = 0;
+pub const TERMINATE_CANCEL: u8 = 1;
+pub const TERMINATE_LATER: u8 = 2;
+
+pub const ANSWER_CANCEL: u8 = 0;
+pub const ANSWER_CONFIRM: u8 = 1;
 
 pub const APPEARANCE_SYSTEM: u8 = 0;
 pub const APPEARANCE_LIGHT: u8 = 1;
@@ -257,6 +274,7 @@ mod tests {
             layout!("kelp_size_s", KelpSize, [w, h]),
             layout!("kelp_background_s", KelpBackground, [r, g, b, opacity]),
             layout!("kelp_backdrop_s", KelpBackdrop, [blur, has_glass, glass]),
+            layout!("kelp_dialog_s", KelpDialog, [id, json]),
             layout!("kelp_effect_s", KelpEffect, [tag, data]),
             layout!(
                 "kelp_clipboard_snapshot_s",
@@ -338,6 +356,11 @@ mod tests {
             c("KELP_EFFECT_BEGIN_INLINE_EDIT", EFFECT_BEGIN_INLINE_EDIT),
             c("KELP_EFFECT_END_INLINE_EDIT", EFFECT_END_INLINE_EDIT),
             c("KELP_EFFECT_CLOSE_WINDOW", EFFECT_CLOSE_WINDOW),
+            b("KELP_TERMINATE_NOW", TERMINATE_NOW),
+            b("KELP_TERMINATE_CANCEL", TERMINATE_CANCEL),
+            b("KELP_TERMINATE_LATER", TERMINATE_LATER),
+            b("KELP_ANSWER_CANCEL", ANSWER_CANCEL),
+            b("KELP_ANSWER_CONFIRM", ANSWER_CONFIRM),
             b("KELP_APPEARANCE_SYSTEM", APPEARANCE_SYSTEM),
             b("KELP_APPEARANCE_LIGHT", APPEARANCE_LIGHT),
             b("KELP_APPEARANCE_DARK", APPEARANCE_DARK),
