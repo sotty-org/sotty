@@ -24,6 +24,8 @@ use crate::storage::FxHashMap;
 pub(crate) use command::Command;
 use payload::Payload;
 #[cfg(test)]
+pub(crate) use payload::{INFLATE_STEP, OVERSHOOT};
+#[cfg(test)]
 pub(crate) use store::DENSE_SCANNED;
 use store::{Hit, Images, Placements, Stored};
 
@@ -311,7 +313,7 @@ impl Graphics {
                     return self.start_chunk(cmd);
                 }
                 let mut payload = self.payload_for(&cmd);
-                payload.push(&cmd.payload);
+                self.feed_new(&mut payload, &cmd.payload);
                 self.finish_transmission(cmd, payload, ctx)
             }
             b'p' => self.display(&cmd, ctx),
@@ -366,7 +368,7 @@ impl Graphics {
             {
                 p.payload.skip(text.len());
             }
-            Stream::New(p) => p.payload.push(text),
+            Stream::New(p) => self.feed_new(&mut p.payload, text),
             Stream::Continue { over: true, .. } => {}
             Stream::Continue { chunk, over } => {
                 if let Some(i) = self.pending_for(chunk) {
@@ -416,9 +418,29 @@ impl Graphics {
         })
     }
 
-    /// 所有进行中的分块传输已经收了多少 base64 文本。
-    fn in_flight(&self) -> usize {
-        self.pending.iter().map(|p| p.payload.received).sum()
+    /// 一个传输解出来的数据最多能长到多大：总上限减去其他进行中的传输占的（`except` 是它自己在
+    /// `pending` 里的位置）。
+    fn room(&self, except: Option<usize>) -> usize {
+        let others: usize = (self.pending.iter().enumerate())
+            .filter(|&(j, _)| Some(j) != except)
+            .map(|(_, p)| p.payload.held())
+            .sum();
+        self.policy.max_total_bytes.saturating_sub(others)
+    }
+
+    /// 还没进 `pending` 的传输（一条命令发完的，或者分块传输的第一块）收到一段文本。和进行中的传输
+    /// 合起来不能超过总上限，否则几个并发传输各自攒到上限就是好几倍的内存。放不下时先挤掉最老的进行中
+    /// 传输（原来新传输开始时也是这样挤），挤完还放不下就作废，收完报 EFBIG（一张图本身超过总上限，原来
+    /// 也是 EFBIG）。
+    fn feed_new(&mut self, payload: &mut Payload, text: &[u8]) {
+        let mut fits = payload.push(text, self.room(None));
+        while !fits && !self.pending.is_empty() {
+            self.pending.remove(0);
+            fits = payload.resume(self.room(None));
+        }
+        if !fits {
+            payload.exceed();
+        }
     }
 
     /// 这条命令要传的数据的解码器。RGB、RGBA 按宽高算出大小（`load` 里同样的校验通过时），用来预留空间
@@ -446,15 +468,14 @@ impl Graphics {
 
     fn start_chunk(&mut self, cmd: Command) -> Outcome {
         let mut payload = self.payload_for(&cmd);
-        payload.push(&cmd.payload);
+        self.feed_new(&mut payload, &cmd.payload);
         self.start_pending(Pending { cmd, payload })
     }
 
     /// 分块传输的第一块收完了：记进进行中的传输。
     fn start_pending(&mut self, p: Pending) -> Outcome {
         let cmd = &p.cmd;
-        let size = p.payload.received;
-        if size > self.max_payload_text() {
+        if p.payload.received > self.max_payload_text() || p.payload.over() {
             return Outcome {
                 reply: reply(cmd, cmd.image_id, "EFBIG: image too large"),
                 ..Default::default()
@@ -470,10 +491,7 @@ impl Graphics {
         if self.pending.len() >= MAX_PENDING {
             self.pending.remove(0);
         }
-        // 进行中的传输合起来也不能超过总上限，否则几个并发传输各自攒到上限就是好几倍的内存。
-        while !self.pending.is_empty() && self.in_flight() + size > self.max_payload_text() {
-            self.pending.remove(0);
-        }
+        // 和进行中的传输合起来不超过总上限：收的时候 `feed_new` 已经挤过了。
         self.pending.push(p);
         Outcome::default()
     }
@@ -488,13 +506,15 @@ impl Graphics {
         self.end_chunk(i, chunk, over, ctx)
     }
 
-    /// 分块传输的后续块里的一段文本交给第 `i` 个进行中的传输。合起来超过总上限时不收，返回 false。
+    /// 分块传输的后续块里的一段文本交给第 `i` 个进行中的传输。这个传输的文本超过上限，或者解出来的数据和
+    /// 其他进行中的传输合起来超过总上限时，返回 false，这个传输作废（不挤别的：先开始的先收完）。
     fn feed_pending(&mut self, i: usize, text: &[u8]) -> bool {
-        if self.in_flight() + text.len() > self.max_payload_text() {
+        if self.pending[i].payload.received + text.len() > self.max_payload_text() {
             return false;
         }
-        self.pending[i].payload.push(text);
-        true
+        let room = self.room(Some(i));
+        // 放不下时多占的不超过这一段解出来的，这一块结束时整个传输就删掉了（`end_chunk`）。
+        self.pending[i].payload.push(text, room)
     }
 
     /// 分块传输的一个后续块收完了。`over`：这一块让进行中的传输合起来超过了总上限。
@@ -1031,9 +1051,11 @@ impl Graphics {
         out
     }
 
+    /// 进行中的传输占着的内存（解出来的数据）和总上限。
     #[cfg(test)]
-    pub(crate) fn in_flight_text(&self) -> (usize, usize) {
-        (self.in_flight(), self.max_payload_text())
+    pub(crate) fn in_flight_bytes(&self) -> (usize, usize) {
+        let held = self.pending.iter().map(|p| p.payload.held()).sum();
+        (held, self.policy.max_total_bytes)
     }
 
     #[cfg(test)]
