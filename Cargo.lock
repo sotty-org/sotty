@@ -1170,6 +1170,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kelp-ffi"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "kelp-appcore",
+ "kelp-core",
+ "kelp-render",
+ "kelp-vt",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-quartz-core 0.3.2",
+ "raw-window-handle",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "kelp-import"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,39 @@
+[package]
+name = "kelp-ffi"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Swift 外壳链 staticlib（libkelp_ffi.a）；rlib 给本 crate 的集成测试用。
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+env_logger = "0.11.11"
+kelp-appcore = { path = "../kelp-appcore" }
+kelp-core = { path = "../kelp-core" }
+# 效果里的矩形是 kelp-render 的 ui::Rect。
+kelp-render = { path = "../kelp-render" }
+kelp-vt = { path = "../kelp-vt" }
+libc = "0.2"
+log = "0.4.34"
+# Swift 给的 NSView 拼成 wgpu 的绘制目标。版本和 wgpu 30 用的一致，不引入新的 crate。
+raw-window-handle = "0.6.2"
+serde_json = "1.0.154"
+
+[dev-dependencies]
+tempfile = "3.23.0"
+
+# tests/ffi.rs 把不挂在窗口上的 CAMetalLayer、NSView 交给 kelp_window_new（不开窗口）。版本和
+# kelp-render 一致。
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSResponder", "NSView", "objc2-core-foundation"] }
+objc2-core-foundation = "0.3.2"
+objc2-quartz-core = "0.3.2"
+
+# 除 kelp_abi_version 外都要在主线程调，默认的测试 harness 在子线程上跑。
+[[test]]
+name = "ffi"
+harness = false

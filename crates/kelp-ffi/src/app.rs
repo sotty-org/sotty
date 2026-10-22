@@ -1,0 +1,667 @@
+//! `kelp_app_t` 和 `kelp_window_t` 背后的对象：持有 Session，派发它排出来的效果。
+//!
+//! Session 放在 `RefCell` 里。每个 `kelp_*` 借一次、调完放掉，再派发效果（[`App::flush`]），
+//! 这时 Swift 可以同步调回 `kelp_*`：调回产生的效果追加到队尾，由外层这一次派发接着取完，
+//! 不嵌套派发（§3.3 (a)）。同步回调（剪贴板）在借用期间调用，Swift 在里面调回时借不到
+//! （[`App::with_session`]）。
+
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, WindowEffect};
+use kelp_appcore::main_queue::Waker;
+use kelp_appcore::paths::Paths;
+use kelp_appcore::session::Session;
+use kelp_appcore::window::WindowId;
+use kelp_appcore::{config, sanitize, setup};
+use kelp_core::Appearance;
+use log::{debug, error, warn};
+
+use crate::abi::{self, EffectData, KelpEffect, KelpRect, KelpString};
+use crate::host::{FfiHost, FfiWaker, HostFns};
+
+/// `argv_json` 里认的键（`include/kelp.h` 的 `kelp_app_new`）。
+#[derive(Debug, Default, PartialEq)]
+pub struct Args {
+    /// 配置文件和用户主题所在的目录（`<config_dir>/config.toml`）。没有时走 XDG 默认路径。
+    pub config_dir: Option<PathBuf>,
+    /// 侧栏状态文件所在的目录（`<state_dir>/state.toml`）。没有时走 XDG 默认路径。
+    pub state_dir: Option<PathBuf>,
+    /// `"paths": {"resources_dir", "cli_path"}`（§3.9）：bundle 的 Resources 目录和命令行工具。
+    pub resources_dir: Option<PathBuf>,
+    pub cli_path: Option<PathBuf>,
+}
+
+impl Args {
+    /// 解析不了、不是对象、值不是字符串时 warn，当作没给。不认识的键忽略（以后的版本可能多给）。
+    pub fn parse(json: Option<&str>) -> Args {
+        let Some(json) = json else {
+            return Args::default();
+        };
+        let value: serde_json::Value = match serde_json::from_str(json) {
+            Ok(v) => v,
+            Err(err) => {
+                warn!("argv_json is not JSON ({err}); ignored");
+                return Args::default();
+            }
+        };
+        let Some(obj) = value.as_object() else {
+            warn!("argv_json is not a JSON object; ignored");
+            return Args::default();
+        };
+        let path = |obj: &serde_json::Map<String, serde_json::Value>, key: &str| match obj.get(key)
+        {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(PathBuf::from(s)),
+            Some(_) => {
+                warn!("argv_json: `{key}` is not a string; ignored");
+                None
+            }
+        };
+        let paths = match obj.get("paths") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Object(paths)) => Some(paths),
+            Some(_) => {
+                warn!("argv_json: `paths` is not an object; ignored");
+                None
+            }
+        };
+        Args {
+            config_dir: path(obj, "config_dir"),
+            state_dir: path(obj, "state_dir"),
+            resources_dir: paths.and_then(|p| path(p, "resources_dir")),
+            cli_path: paths.and_then(|p| path(p, "cli_path")),
+        }
+    }
+}
+
+/// 一个窗口在 App 这边的记录。可变的状态放这里，不放在 [`Window`] 上：Swift 可能在效果回调里
+/// 释放窗口，派发循环不能再碰 [`Window`]。
+struct WindowEntry {
+    id: WindowId,
+    ud: *mut c_void,
+    scale: f64,
+    /// 上次交给 Session 的指针位置（像素），丢掉不到 1 像素的移动用。
+    pointer: Option<(f64, f64)>,
+}
+
+pub struct App {
+    session: RefCell<Session>,
+    host: HostFns,
+    waker: Arc<FfiWaker>,
+    windows: RefCell<Vec<WindowEntry>>,
+    next_window: Cell<u64>,
+    dispatching: Cell<bool>,
+    /// 派发时从 Session 的队列取出来的一批，和 `frames` 一样复用，稳态不分配。
+    batch: RefCell<Vec<Effect>>,
+    frames: RefCell<Vec<WindowId>>,
+    /// Session::tick 上次给的醒来时间：到了要先调 timer_fired。
+    deadline: Cell<Option<Instant>>,
+    /// 调用顺序的检查（debug 构建断言，`include/kelp.h` 开头的顺序）。
+    appearance_given: Cell<bool>,
+    titlebar_given: Cell<bool>,
+}
+
+/// `kelp_window_t`。只记着它属于哪个 App、编号和 `win_ud`。
+pub struct Window {
+    pub app: *const App,
+    pub id: WindowId,
+    pub ud: *mut c_void,
+}
+
+impl App {
+    pub fn new(fns: HostFns, args: &Args) -> App {
+        let config_path = args
+            .config_dir
+            .as_ref()
+            .map(|dir| dir.join("config.toml"))
+            .or_else(config::default_path);
+        // 配置有问题时不失败：用默认值启动，问题记日志（键名来自文件，清理后再记）。
+        let loaded = config_path.as_deref().map_or_else(
+            || config::Loaded {
+                config: config::Config::default(),
+                problems: Vec::new(),
+            },
+            config::load,
+        );
+        for problem in &loaded.problems {
+            warn!("config: {}", sanitize::clean(problem, 300));
+        }
+        let waker = Arc::new(FfiWaker::new(&fns));
+        let mut session = Session::new(
+            waker.clone(),
+            Box::new(FfiHost(fns)),
+            core_factory(),
+            loaded,
+            Paths::from_host(args.resources_dir.as_deref(), args.cli_path.as_deref()),
+            env!("CARGO_PKG_VERSION"),
+        );
+        if let Some(path) = config_path {
+            session.set_config_path(path);
+        }
+        if let Some(dir) = &args.state_dir {
+            session.set_state_path(Some(dir.join("state.toml")));
+        }
+        App {
+            session: RefCell::new(session),
+            host: fns,
+            waker,
+            windows: RefCell::default(),
+            next_window: Cell::new(1),
+            dispatching: Cell::new(false),
+            batch: RefCell::default(),
+            frames: RefCell::default(),
+            deadline: Cell::new(None),
+            appearance_given: Cell::new(false),
+            titlebar_given: Cell::new(false),
+        }
+    }
+
+    /// 借 Session 调 `f`。借不到说明是在同步回调（剪贴板）里调回了 `kelp_*`：debug 构建 panic，
+    /// release 构建记日志，返回 `fallback`。
+    pub fn with_session<R>(&self, fallback: R, f: impl FnOnce(&mut Session) -> R) -> R {
+        match self.session.try_borrow_mut() {
+            Ok(mut s) => f(&mut s),
+            Err(_) => {
+                if cfg!(debug_assertions) {
+                    panic!("kelp_* called back from a synchronous host callback");
+                }
+                error!("kelp_* called back from a synchronous host callback; ignored");
+                fallback
+            }
+        }
+    }
+
+    /// 调 Session，派发效果，再请求一次 tick（这一轮事件处理完再跑，相当于 winit 的
+    /// about_to_wait）。
+    pub fn call<R>(&self, fallback: R, f: impl FnOnce(&mut Session) -> R) -> R {
+        let out = self.with_session(fallback, f);
+        self.flush();
+        self.waker.wake();
+        out
+    }
+
+    /// 在窗口上调 Session，窗口的记录（scale、指针）一起给。窗口不在了时什么也不做。
+    pub fn call_window<R>(
+        &self,
+        id: WindowId,
+        fallback: R,
+        f: impl FnOnce(&mut Session, &mut WindowEntryView) -> R,
+    ) -> R {
+        let mut view = {
+            let windows = self.windows.borrow();
+            let Some(w) = windows.iter().find(|w| w.id == id) else {
+                debug!("no window {id:?}");
+                return fallback;
+            };
+            WindowEntryView {
+                id,
+                scale: w.scale,
+                pointer: w.pointer,
+            }
+        };
+        let out = self.call(fallback, |s| f(s, &mut view));
+        if let Some(w) = self.windows.borrow_mut().iter_mut().find(|w| w.id == id) {
+            w.scale = view.scale;
+            w.pointer = view.pointer;
+        }
+        out
+    }
+
+    pub fn is_dispatching(&self) -> bool {
+        self.dispatching.get()
+    }
+
+    pub fn window_count(&self) -> usize {
+        self.windows.borrow().len()
+    }
+
+    pub fn note_appearance(&self) {
+        self.appearance_given.set(true);
+    }
+
+    pub fn note_titlebar(&self) {
+        self.titlebar_given.set(true);
+    }
+
+    /// `kelp_app_start` 之前要有窗口，并且推过标题栏几何（`attach_window` 的调用顺序）。
+    pub fn ready_to_start(&self) -> bool {
+        self.window_count() > 0 && self.titlebar_given.get()
+    }
+
+    /// 建窗口的渲染器（`kelp_window_new`）。
+    ///
+    /// # Safety
+    ///
+    /// `target` 里的视图或 layer 要活到 [`App::detach_window`] 返回。
+    pub unsafe fn attach_window(
+        &self,
+        target: kelp_appcore::window::SurfaceTargetUnsafe,
+        size_pt: (f64, f64),
+        scale: f64,
+        ud: *mut c_void,
+    ) -> Option<WindowId> {
+        if !self.appearance_given.get() {
+            if cfg!(debug_assertions) {
+                panic!("kelp_window_new before kelp_app_set_system_appearance");
+            }
+            warn!("kelp_window_new before kelp_app_set_system_appearance");
+        }
+        if self.window_count() > 0 {
+            error!("kelp_window_new: only one window is supported for now");
+            return None;
+        }
+        let id = WindowId(self.next_window.get());
+        // 和 winit 一样四舍五入（dpi 的 LogicalSize::to_physical）。
+        let px = (
+            (size_pt.0 * scale).round() as u32,
+            (size_pt.1 * scale).round() as u32,
+        );
+        // SAFETY: 调用方保证 target 活到 detach_window。
+        let attached = self.with_session(None, |s| {
+            Some(unsafe { s.attach_window(id, target, px, scale) })
+        })?;
+        if let Err(err) = attached {
+            error!("kelp_window_new: {err:#}");
+            return None;
+        }
+        self.next_window.set(id.0 + 1);
+        // 先登记再派发：外观和背景色的效果要带上这个窗口的 win_ud。
+        self.windows.borrow_mut().push(WindowEntry {
+            id,
+            ud,
+            scale,
+            pointer: None,
+        });
+        self.flush();
+        Some(id)
+    }
+
+    /// 同步放掉窗口的渲染器（`kelp_window_free`）。之后给它的效果丢掉。
+    pub fn detach_window(&self, id: WindowId) {
+        self.with_session((), |s| s.detach_window(id));
+        self.windows.borrow_mut().retain(|w| w.id != id);
+    }
+
+    /// 后台线程的消息、到点的定时事情、每轮的同步（`kelp_app_tick`）。返回距下次醒来的时间。
+    pub fn tick(&self) -> Option<Duration> {
+        self.waker.consume();
+        let now = Instant::now();
+        let due = self.deadline.get().is_some_and(|t| t <= now);
+        let next = self.with_session(None, |s| {
+            s.process_main_queue();
+            if due {
+                s.timer_fired();
+            }
+            s.tick(now)
+        });
+        self.deadline.set(next);
+        self.flush();
+        next.map(|t| t.saturating_duration_since(now))
+    }
+
+    /// `kelp_app_free` 之前：停掉后台的东西，之后不再叫醒 Swift。
+    pub fn shutdown(&self) {
+        self.waker.close();
+        self.with_session((), Session::shutdown);
+    }
+
+    /// 派发到队列为空，最后给要画帧的窗口各发一个 REQUEST_FRAME（§3.6）。派发中被调回时
+    /// 什么也不做：效果留在队列里，外层接着取。
+    fn flush(&self) {
+        if self.dispatching.replace(true) {
+            return;
+        }
+        let mut batch = self.batch.take();
+        let mut frames = self.frames.take();
+        loop {
+            let taken = self.with_session(false, |s| {
+                EffectQueue::drain(s, |s| s.effects(), |_, effect| batch.push(effect));
+                if batch.is_empty() {
+                    s.take_frames_wanted(&mut frames);
+                }
+                true
+            });
+            if !taken {
+                break;
+            }
+            if !batch.is_empty() {
+                for effect in batch.drain(..) {
+                    self.emit(&effect);
+                }
+            } else if !frames.is_empty() {
+                for win in frames.drain(..) {
+                    self.emit_frame(win);
+                }
+            } else {
+                break;
+            }
+        }
+        batch.clear();
+        frames.clear();
+        self.batch.replace(batch);
+        self.frames.replace(frames);
+        self.dispatching.set(false);
+    }
+
+    fn window_ud(&self, id: WindowId) -> Option<*mut c_void> {
+        self.windows
+            .borrow()
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.ud)
+    }
+
+    fn emit_frame(&self, id: WindowId) {
+        match self.window_ud(id) {
+            Some(ud) => self.send(ud, abi::EFFECT_REQUEST_FRAME, EffectData::zeroed(), "frame"),
+            None => debug!("no window {id:?} to redraw"),
+        }
+    }
+
+    fn emit(&self, effect: &Effect) {
+        let (ud, (tag, data)) = match effect {
+            Effect::App(e) => (std::ptr::null_mut(), app_effect(e)),
+            Effect::Window(id, e) => {
+                let Some(converted) = window_effect(e) else {
+                    debug!("dropping {effect:?}: not in the C ABI yet");
+                    return;
+                };
+                let Some(ud) = self.window_ud(*id) else {
+                    debug!("no window {id:?} for {effect:?}");
+                    return;
+                };
+                (ud, converted)
+            }
+        };
+        self.send(ud, tag, data, effect);
+    }
+
+    /// 交给 Swift。`data` 里的指针借自 `what`（或者是空的），回调期间有效。
+    fn send(&self, win_ud: *mut c_void, tag: u32, data: EffectData, what: impl std::fmt::Debug) {
+        let effect = KelpEffect { tag, data };
+        // SAFETY: 主线程；不借着 Session（Swift 可以调回 kelp_*）；effect 活到回调结束。
+        let handled = unsafe { (self.host.effect)(self.host.ud, win_ud, &effect) };
+        if !handled {
+            debug!("the host did not handle {what:?}");
+        }
+    }
+}
+
+/// [`App::call_window`] 交给闭包的窗口记录。
+pub struct WindowEntryView {
+    pub id: WindowId,
+    pub scale: f64,
+    pub pointer: Option<(f64, f64)>,
+}
+
+impl WindowEntryView {
+    /// 把点换成像素交给 Session。`drop_small`：比上次动不到 1 像素时不交（§3.4，照 Ghostty）。
+    pub fn move_pointer(&mut self, s: &mut Session, pt: (f64, f64), drop_small: bool) {
+        let px = (pt.0 * self.scale, pt.1 * self.scale);
+        if let Some(last) = self.pointer
+            && ((px.0 - last.0).abs() < 1.0 && (px.1 - last.1).abs() < 1.0)
+            && (drop_small || px == last)
+        {
+            return;
+        }
+        self.pointer = Some(px);
+        s.pointer_moved(self.id, px);
+    }
+}
+
+fn core_factory() -> Option<setup::CoreFactory> {
+    Some(Box::new(|config| {
+        Box::new(kelp_vt::Terminal::new(config.clone()))
+    }))
+}
+
+fn string(bytes: Option<&[u8]>) -> EffectData {
+    let mut d = EffectData::zeroed();
+    d.string = bytes.map_or(KelpString::NULL, KelpString::borrow);
+    d
+}
+
+fn rect(r: &kelp_render::ui::Rect) -> KelpRect {
+    KelpRect {
+        x: r.x.into(),
+        y: r.y.into(),
+        w: r.w.into(),
+        h: r.h.into(),
+    }
+}
+
+fn app_effect(e: &AppEffect) -> (u32, EffectData) {
+    let none = EffectData::zeroed;
+    match e {
+        AppEffect::DockBadge(label) => (
+            abi::EFFECT_DOCK_BADGE,
+            string(label.as_deref().map(str::as_bytes)),
+        ),
+        AppEffect::RequestAttention => (abi::EFFECT_REQUEST_ATTENTION, none()),
+        AppEffect::Activate => (abi::EFFECT_ACTIVATE, none()),
+        AppEffect::OpenTextEditor(path) => (
+            abi::EFFECT_OPEN_TEXT_EDITOR,
+            string(Some(path.as_os_str().as_encoded_bytes())),
+        ),
+        AppEffect::OpenSettingsWindow => (abi::EFFECT_OPEN_SETTINGS_WINDOW, none()),
+        AppEffect::ReplyTerminate(ok) => {
+            let mut d = none();
+            d.ok = *ok;
+            (abi::EFFECT_REPLY_TERMINATE, d)
+        }
+        AppEffect::Quit => (abi::EFFECT_QUIT, none()),
+    }
+}
+
+/// 还没有 C 表示的（菜单、sheet、就地改名）给 None。
+fn window_effect(e: &WindowEffect) -> Option<(u32, EffectData)> {
+    let mut d = EffectData::zeroed();
+    let tag = match e {
+        WindowEffect::SetTitle(title) => {
+            d = string(Some(title.as_bytes()));
+            abi::EFFECT_SET_TITLE
+        }
+        WindowEffect::ToggleFullscreen => abi::EFFECT_TOGGLE_FULLSCREEN,
+        WindowEffect::SetMinSize(w, h) => {
+            d.size = abi::KelpSize {
+                w: (*w).into(),
+                h: (*h).into(),
+            };
+            abi::EFFECT_SET_MIN_SIZE
+        }
+        WindowEffect::SetAppearance(a) => {
+            d.appearance = match a {
+                None => abi::APPEARANCE_SYSTEM,
+                Some(Appearance::Light) => abi::APPEARANCE_LIGHT,
+                Some(Appearance::Dark) => abi::APPEARANCE_DARK,
+            };
+            abi::EFFECT_SET_APPEARANCE
+        }
+        WindowEffect::SetBackground { rgb, opacity } => {
+            d.background = abi::KelpBackground {
+                r: rgb[0],
+                g: rgb[1],
+                b: rgb[2],
+                opacity: *opacity,
+            };
+            abi::EFFECT_SET_BACKGROUND
+        }
+        WindowEffect::SetBackdrop { blur, glass } => {
+            d.backdrop = abi::KelpBackdrop {
+                blur: *blur,
+                has_glass: glass.is_some(),
+                glass: glass.as_ref().map(rect).unwrap_or_default(),
+            };
+            abi::EFFECT_SET_BACKDROP
+        }
+        WindowEffect::SetCursor(shape) => {
+            d.cursor = match shape {
+                CursorShape::Default => abi::CURSOR_DEFAULT,
+                CursorShape::Pointer => abi::CURSOR_POINTER,
+                CursorShape::ColResize => abi::CURSOR_COL_RESIZE,
+                CursorShape::RowResize => abi::CURSOR_ROW_RESIZE,
+            };
+            abi::EFFECT_SET_CURSOR
+        }
+        WindowEffect::SetImeRect(r) => {
+            d.rect = rect(r);
+            abi::EFFECT_SET_IME_RECT
+        }
+        WindowEffect::ImeCancel => abi::EFFECT_IME_CANCEL,
+        WindowEffect::SetTooltip(text) => {
+            d = string(text.map(str::as_bytes));
+            abi::EFFECT_SET_TOOLTIP
+        }
+        WindowEffect::TitlebarPress => abi::EFFECT_TITLEBAR_PRESS,
+        WindowEffect::PopupMenu { .. }
+        | WindowEffect::ShowSheet { .. }
+        | WindowEffect::DismissSheet(_)
+        | WindowEffect::BeginInlineEdit { .. }
+        | WindowEffect::EndInlineEdit { .. } => return None,
+    };
+    Some((tag, d))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::{KelpClipboardSnapshot, KelpHost, KelpPngRefused};
+
+    unsafe extern "C" fn wakeup(_: *mut c_void) {}
+    unsafe extern "C" fn effect(_: *mut c_void, _: *mut c_void, _: *const KelpEffect) -> bool {
+        true
+    }
+    unsafe extern "C" fn snapshot(_: *mut c_void) -> KelpClipboardSnapshot {
+        KelpClipboardSnapshot::default()
+    }
+    unsafe extern "C" fn read(_: *mut c_void) -> KelpString {
+        KelpString::NULL
+    }
+    unsafe extern "C" fn read_png(_: *mut c_void, _: *mut KelpPngRefused) -> KelpString {
+        KelpString::NULL
+    }
+    unsafe extern "C" fn free(_: *mut c_void, _: KelpString) {}
+    unsafe extern "C" fn write(_: *mut c_void, _: KelpString) {}
+
+    /// 不碰用户配置的 App：配置和状态都在 `dir` 里。
+    fn test_app(dir: &std::path::Path) -> App {
+        let host = KelpHost {
+            wakeup: Some(wakeup),
+            effect: Some(effect),
+            clipboard_snapshot: Some(snapshot),
+            clipboard_read_text: Some(read),
+            clipboard_read_file_urls: Some(read),
+            clipboard_read_png: Some(read_png),
+            free_string: Some(free),
+            clipboard_write: Some(write),
+        };
+        let args = Args {
+            config_dir: Some(dir.to_owned()),
+            state_dir: Some(dir.to_owned()),
+            ..Args::default()
+        };
+        App::new(HostFns::new(&host, std::ptr::null_mut()).unwrap(), &args)
+    }
+
+    /// 同步回调（剪贴板）在借着 Session 时调用，Swift 在里面调回 kelp_* 就借不到：debug 构建
+    /// 当场 panic（§3.3 (c)）。
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "called back from a synchronous host callback")]
+    fn calling_back_from_a_synchronous_callback_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        app.with_session((), |_| app.with_session((), |_| ()));
+    }
+
+    /// 派发中被调回时不嵌套派发，效果留给外层（这里没有外层，留在队列里）。
+    #[test]
+    fn a_flush_inside_a_dispatch_leaves_the_effects_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        app.dispatching.set(true);
+        app.call((), |s| s.effects().push_app(AppEffect::RequestAttention));
+        assert!(!app.with_session(true, |s| s.effects().is_empty()));
+        app.dispatching.set(false);
+        app.flush();
+        assert!(app.with_session(false, |s| s.effects().is_empty()));
+    }
+
+    #[test]
+    fn args_take_the_directories_and_ignore_the_rest() {
+        assert_eq!(Args::parse(None), Args::default());
+        assert_eq!(
+            Args::parse(Some(
+                r#"{"config_dir": "/tmp/c", "state_dir": null, "future": 1}"#
+            )),
+            Args {
+                config_dir: Some(PathBuf::from("/tmp/c")),
+                ..Args::default()
+            }
+        );
+        assert_eq!(
+            Args::parse(Some(
+                r#"{"paths": {"resources_dir": "/r", "cli_path": null}, "state_dir": "/s"}"#
+            )),
+            Args {
+                state_dir: Some(PathBuf::from("/s")),
+                resources_dir: Some(PathBuf::from("/r")),
+                ..Args::default()
+            }
+        );
+        assert_eq!(Args::parse(Some(r#"{"paths": "/r"}"#)), Args::default());
+        assert_eq!(Args::parse(Some("not json")), Args::default());
+        assert_eq!(Args::parse(Some("[1]")), Args::default());
+        assert_eq!(Args::parse(Some(r#"{"config_dir": 3}"#)), Args::default());
+    }
+
+    #[test]
+    fn titles_are_borrowed_bytes() {
+        let effect = WindowEffect::SetTitle("vim ~/a".into());
+        let (tag, d) = window_effect(&effect).unwrap();
+        assert_eq!(tag, abi::EFFECT_SET_TITLE);
+        // SAFETY: SET_TITLE 填的是 string。
+        let s = unsafe { d.string };
+        // SAFETY: 借自 effect，还活着。
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(s.ptr, s.len) },
+            b"vim ~/a"
+        );
+    }
+
+    #[test]
+    fn a_missing_tooltip_or_badge_is_a_null_string() {
+        let (_, d) = window_effect(&WindowEffect::SetTooltip(None)).unwrap();
+        // SAFETY: SET_TOOLTIP 填的是 string。
+        assert!(unsafe { d.string }.ptr.is_null());
+        let (tag, d) = app_effect(&AppEffect::DockBadge(None));
+        assert_eq!(tag, abi::EFFECT_DOCK_BADGE);
+        // SAFETY: DOCK_BADGE 填的是 string。
+        assert!(unsafe { d.string }.ptr.is_null());
+    }
+
+    #[test]
+    fn effects_without_a_c_form_are_dropped() {
+        assert!(window_effect(&WindowEffect::DismissSheet(3)).is_none());
+        assert!(window_effect(&WindowEffect::EndInlineEdit { id: 1, keep: true }).is_none());
+    }
+
+    #[test]
+    fn appearance_and_backdrop_values() {
+        let (_, d) = window_effect(&WindowEffect::SetAppearance(Some(Appearance::Dark))).unwrap();
+        // SAFETY: SET_APPEARANCE 填的是 appearance。
+        assert_eq!(unsafe { d.appearance }, abi::APPEARANCE_DARK);
+        let (_, d) = window_effect(&WindowEffect::SetBackdrop {
+            blur: true,
+            glass: None,
+        })
+        .unwrap();
+        // SAFETY: SET_BACKDROP 填的是 backdrop。
+        let b = unsafe { d.backdrop };
+        assert!(b.blur && !b.has_glass);
+    }
+}
