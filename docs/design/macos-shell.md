@@ -936,11 +936,15 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - **资源放进 bundle**：一个 Run Script 阶段（"Copy Command Line Tool and Shell Integration"）把 `kelp` 拷成 `Contents/MacOS/kelp-cli`、把 zsh 脚本拷到 `Contents/Resources/shell-integration/zsh/`。
   - 【实测】Copy Files 阶段不能改名，所以 kelp-cli 也走 Run Script。
   - 【实测】脚本沙盒（`ENABLE_USER_SCRIPT_SANDBOXING=YES`）只让读写声明过的输入输出和 `TEMP_DIR`：`ditto` 覆盖已有文件报 "Operation not permitted"，所以先 `rm` 再 `cp`；`codesign` 要在文件旁边写临时文件，所以先在 `TEMP_DIR` 里签好再拷进包。
-  - zsh 脚本逐个文件声明、逐个拷，点文件不会漏。kelp-appcore 的 `the_xcode_project_copies_every_script` 检查 pbxproj 的拷贝列表和输入输出声明跟 `shell-integration/zsh` 目录一致。
+  - zsh 脚本逐个文件声明、逐个拷，点文件不会漏。列表由生成器扫描 `shell-integration/zsh` 得到（见下一条）；kelp-appcore 的 `the_xcode_project_copies_every_script` 检查 pbxproj 的拷贝列表和输入输出声明跟这个目录一致。
   - 路径由宿主经 `kelp_app_new` 显式交给 appcore（§3.9），不再靠 `bin_dir.rs` 和 `shell_integration.rs` 按 `Contents/MacOS` 推断；winit 前端照旧推断。
   - Debug 构建也要拷：Xcode 编出来的程序在 `Kelp.app/Contents/MacOS` 里，`shell_integration` 只认 Resources 下的脚本，不回退到 crate 目录；漏拷不报错，只写一条 warn，新 tab 没有 shell integration。
   - 宿主给的路径不合格时只 warn、不回退（§3.9），所以 Xcode 的拷贝阶段漏了，Swift 进程内测试会先发现。
-- **工程文件格式**【推断】：pbxproj 不好 review、容易冲突。可选做法是用 XcodeGen（MIT）从 yaml 生成工程。它是构建期工具，要按规则问 orchestrator。v1 先手写一个最小工程，改动集中在 kelp-e2 一人手里。
+- **工程文件由脚本生成**（kelp-f6 定，2026-10-22）：`macos/Kelp.xcodeproj/project.pbxproj` 不手改，由 `scripts/gen-xcodeproj.py` 生成（只用 Python 标准库，不用 XcodeGen）。
+  - 加、删、改名 Swift 文件以后跑 `scripts/gen-xcodeproj.py`，把生成的 pbxproj 一起提交。合并时 pbxproj 冲突了，先随便取一边，合完再跑一次。
+  - 文件列表都是扫描目录、按名字排序得到的：`macos/KelpShell/*.swift` 进 KelpShell.framework，`macos/KelpShellTests/*.swift` 进测试 target，`macos/Config/*.xcconfig`，`shell-integration/zsh/*`。目录下只放平的文件，生成器不扫子目录（`KelpShell/CKelp` 是固定写进去的）。加 target、加构建阶段要改生成器本身。
+  - 对象 ID 由名字的 md5 算出，同一个文件在哪个分支生成 ID 都一样，两个分支各加一个文件，合并后重新生成就行。
+  - `macos-dev.sh`（`macos-test.sh` 也经过它）构建前先跑 `scripts/gen-xcodeproj.py --check`：pbxproj 和生成结果不一致就失败，并提示重新生成。原因是加了 Swift 文件、没重新生成时，xcodebuild 不报错，只是不编那个文件。
 - **workspace 根目录照常能跑**：`cargo build`、`cargo test`、`cargo clippy` 不涉及 Swift。
   - `kelp-ffi` 的 `crate-type = ["staticlib", "rlib"]`，rlib 供 Rust 测试用；
   - 第 5 阶段删掉 `kelp-settings-ui` 后，cargo 构建不再需要 swiftc。
@@ -1244,7 +1248,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 
 1. **crate 名**：`kelp-appcore`、`kelp-ffi`，照 §2.2 的提案。
 2. **头文件**：手写 `include/kelp.h`，加布局断言和枚举比对测试（§3.8）。不用 cbindgen 和 uniffi。
-3. **Xcode 工程**：先不用 XcodeGen，手写一个最小的 pbxproj，只由 kelp-e2 改。合并冲突真成问题时再评估。
+3. **Xcode 工程**：先不用 XcodeGen，手写一个最小的 pbxproj，只由 kelp-e2 改。合并冲突真成问题时再评估。2026-10-22 改为由 `scripts/gen-xcodeproj.py` 生成，谁加文件谁生成（§4.1）。
 4. **负责人**：
    - 第 0 阶段：kelp-99 主导，kelp-e2 配合；
    - 第 1 阶段：kelp-e2 负责 Swift 和工程，kelp-99 负责 kelp-ffi，kelp-b1 负责 Renderer 接受 `SurfaceTargetUnsafe` 和 resize 时同步画帧；
