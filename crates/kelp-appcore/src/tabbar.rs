@@ -71,7 +71,8 @@ pub enum TabStatus {
     Blocked(Option<BlockedReason>),
     /// 完成了但用户还没看：醒目的圆点。
     Done,
-    /// 完成了，用户看过了：淡色的勾，到下一轮开始或者状态被清掉为止。
+    /// 完成了，用户看过了：淡色的勾，到下一轮开始、状态被清掉（Idle、OSC 的 Cleared）或者
+    /// agent 结束为止（`Pane::tab_status`）。
     DoneSeen,
     Error,
 }
@@ -1146,7 +1147,20 @@ mod tests {
     #[test]
     fn rects_inside_a_tab_do_not_overlap() {
         let narrow = layout(30, 900.0, 0).tabs;
-        for t in layout(3, 700.0, 0).tabs.into_iter().chain(narrow) {
+        // 侧栏挤到最窄（窗口窄时先缩侧栏，chrome.rs）。
+        let squeezed = vertical(
+            Rect::new(0.0, 0.0, crate::chrome::SQUEEZED_SIDEBAR, 600.0),
+            0.0,
+            3,
+            0,
+        )
+        .tabs;
+        for t in layout(3, 700.0, 0)
+            .tabs
+            .into_iter()
+            .chain(narrow)
+            .chain(squeezed)
+        {
             assert!(t.title.x >= t.tab.x);
             // 有状态图标时标题让出位置，图标在 × 左边。
             let shrunk = t.title_for(true);
@@ -1556,6 +1570,8 @@ mod tests {
                 item("codex", Some(TabStatus::Working)),
                 item("done", Some(TabStatus::Done)),
                 item("seen", Some(TabStatus::DoneSeen)),
+                // 长标题加状态：标题要截在图标左边，不能画到图标那里去。
+                item(&"W".repeat(40), Some(TabStatus::Error)),
             ],
             active: 0,
             hovered: Some(Hit::Close(0)),
@@ -1624,6 +1640,11 @@ mod tests {
                 .flat_map(|dy| (0..(r.w as u32 * 2)).map(move |dx| (dx, dy)))
                 .any(|(dx, dy)| at(r.x + dx as f32 / scale, r.y + dy as f32 / scale) == c)
         };
+        // 标题截到图标左边 GAP 处：图标和标题之间那一条里没有字。
+        let t = l.tabs[6];
+        let between = Rect::new(t.icon.x - GAP, t.icon.y, GAP, t.icon.h);
+        assert_eq!(inked(between), 0, "the title runs into the status icon");
+        assert!(inked(t.title_for(true)) > 10, "long title not drawn");
         assert!(
             !tinted(l.tabs[5].icon, colors.status_done),
             "seen check uses the done color"

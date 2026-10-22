@@ -2385,7 +2385,7 @@ impl Session {
                 // shell 重新显示提示符：前台的 agent 结束了。
                 TermEvent::PromptStart => {
                     if let Some(pane) = self.panes.get_mut(id) {
-                        pane.agent.on_prompt_start();
+                        pane.agent_prompt_start(Instant::now());
                         pane.last_probe = None;
                     }
                     self.pane_agent_changed(id);
@@ -2805,23 +2805,27 @@ impl Session {
     }
 
     /// tab 上除了标题以外显示的东西，分屏时汇总 tab 里所有的 pane：状态取最要紧的
-    /// （[`TabStatus::summary`]），所有 pane 都退出了才算退出，有一个 pane 在绕过权限确认就标出来。
+    /// （[`TabStatus::summary`]），所有 pane 都退出了才算退出。bypass 只看显示出来的那个状态
+    /// 所属的 pane：别的 pane 在绕过权限确认，不能让 "Waiting for permission" 后面跟一行
+    /// "Permissions bypassed"。
     fn tab_shown(&self, tab: TabId, now: Instant) -> TabShown {
-        let mut shown = TabShown {
-            status: None,
-            exited: false,
-            bypass: false,
-        };
-        let mut any = false;
-        let mut all_exited = true;
-        for pane in self.panes.of_tab(tab) {
-            any = true;
-            shown.status = TabStatus::summary([shown.status, pane.tab_status(now)]);
-            all_exited &= pane.exited.is_some();
-            shown.bypass |= pane.bypass() && pane.exited.is_none();
+        let panes: Vec<_> = self
+            .panes
+            .of_tab(tab)
+            .map(|p| {
+                (
+                    p.tab_status(now),
+                    p.bypass() && p.exited.is_none(),
+                    p.exited.is_some(),
+                )
+            })
+            .collect();
+        let status = TabStatus::summary(panes.iter().map(|p| p.0));
+        TabShown {
+            status,
+            exited: !panes.is_empty() && panes.iter().all(|p| p.2),
+            bypass: status.is_some() && panes.iter().any(|p| p.0 == status && p.1),
         }
-        shown.exited = any && all_exited;
-        shown
     }
 
     /// tab 栏要显示的内容。标题用焦点 pane 里缓存的 OSC 0/2 标题（已经去掉了 agent 的状态字形）。
@@ -4276,7 +4280,7 @@ impl Session {
                 if let Some(pane) = self.panes.get_mut(id) {
                     info!("pane {} exited: {status:?}", pane.pane_id);
                     pane.exited = Some(status);
-                    pane.agent.on_child_exit();
+                    pane.agent_child_exit(Instant::now());
                 }
                 self.redraw();
             }
@@ -7745,6 +7749,41 @@ mod tests {
         assert_eq!(tip(&mut h.app), Some("Working\nPermissions bypassed"));
         report(&mut h.app, tab.pane, AgentState::Idle);
         assert_eq!(tip(&mut h.app), None);
+    }
+
+    /// 分屏：bypass 跟着显示出来的那个状态走。一个 pane 等权限、另一个 pane 带着 bypass 在
+    /// 干活，tab 上是"等权限"，不能再加一行 bypass。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_split_tab_takes_bypass_from_the_pane_it_shows() {
+        use kelp_agents::process::DetectedAgent;
+        use kelp_agents::{AgentState, BlockedReason};
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let asking = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let bold = split_fake(&mut h.app, asking.tab, "exec sleep 30");
+        let detected = DetectedAgent {
+            kind: kelp_agents::AgentKind::Claude,
+            pid: 10,
+            version: None,
+            bypass: true,
+        };
+        h.app.panes.get_mut(bold.pane).unwrap().agent.on_detected(
+            Some(detected),
+            None,
+            Instant::now(),
+        );
+        report(&mut h.app, bold.pane, AgentState::Working);
+        let permission = Some(BlockedReason::Permission);
+        report(&mut h.app, asking.pane, AgentState::Blocked(permission));
+        let shown = h.app.tab_shown(asking.tab, Instant::now());
+        assert_eq!(shown.status, Some(TabStatus::Blocked(permission)));
+        assert!(!shown.bypass, "bypass belongs to the other pane");
+        // 等权限的那个 pane 回到 idle：显示的是带 bypass 的那个 pane 在干活。
+        report(&mut h.app, asking.pane, AgentState::Idle);
+        let shown = h.app.tab_shown(asking.tab, Instant::now());
+        assert_eq!(shown.status, Some(TabStatus::Working));
+        assert!(shown.bypass);
     }
 
     /// 放大时藏起来的 pane 算没在看：它的 Done 不算已读，进角标。还原放大（焦点没变）露出它

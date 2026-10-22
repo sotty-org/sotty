@@ -606,7 +606,7 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
 - 内核必须应答 `OSC 7501;?`，这条路径在 PTY 线程内完成（§1.4），app 不用管。
 - **显示**（遵守 AGENTS.md：No sparkles，朴素图标，英文，大小写按 AGENTS.md；用户 2026-10-22 定）：
   - 位置：状态图标在 tab 右边、关闭按钮左边（原来 bypass 挂锁的位置），位置固定，关闭按钮出现、消失时不跳。标题从左边内边距直接开始，左边不留图标位。有图标时标题截到图标左边；没有图标（Idle）时标题可以占到图标原来的位置，一直到关闭按钮左边。横排和竖排（侧栏）一样（`tabbar.rs` 的 `tab_rects`）。
-  - tooltip 只在图标本身上；点到图标是选中 tab，不是关闭。文案是 sentence-style 的短语，不加句号。agent 带着绕过权限确认的参数时，tooltip 另起一行 "Permissions bypassed"；不再单独画 bypass 的图标，Idle 时 bypass 看不出来。
+  - tooltip 只在图标本身上；点到图标是选中 tab，不是关闭。文案是 sentence-style 的短语，不加句号。agent 带着绕过权限确认的参数时，tooltip 另起一行 "Permissions bypassed"（分屏时只看显示出来的那个状态所属的 pane，splits.md）；不再单独画 bypass 的图标，Idle 时 bypass 看不出来。
   - 就地改名的输入框一直给图标留着位置，图标出现、消失时输入框不挪，改名不会被提交。
 
   | 状态 | tab 上的标记 | tooltip 文案 |
@@ -617,7 +617,7 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
   | blocked(auth) | 实心圆点，用强调色 | "Waiting for sign-in" |
   | blocked（没有原因，比如 Codex） | 实心圆点，用强调色 | "Waiting for you" |
   | done 且未读 | 实心圆点，用中性色 | "Done" |
-  | done 已读 | 淡色的勾（`Icon::Check`，text_dim），到下一轮开始或者状态被清掉为止 | "Done" |
+  | done 已读 | 淡色的勾（`Icon::Check`，text_dim），到下一轮开始、状态被清掉（Idle、OSC 7501 的 Cleared）或者 agent 结束为止；⌘K 清屏不影响（kelp-agents.md §5） | "Done" |
   | error | 叹号三角 | "Error"（原生 tooltip 走 `SetTooltip(&'static str)`，暂不带原因） |
   | idle | 不显示 | — |
   | 带进度（没做） | tab 底部一条进度线 | — |
@@ -627,7 +627,7 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
 - **标题**：如果 OSC 0/2 标题以 Braille spinner（U+2800–U+28FF）、`✳` 或者 `◐`/`◑` 开头，显示时去掉这个字形，因为 tab 上已经有状态标记了。【推断】Claude Code 2.1.304 起工作时标题前缀是 ◐/◑（每 960 ms 换一次），空闲时是 ✳；依据是调查员静态读 2.1.308 打包的 JS，没有运行验证。
 - **手动验证**（dev/kelp-tab-status，画出来的样子和原生 tooltip 只能人眼看，用户平时用的时候看）：
   1. 开一个 tab 跑 `claude`，发一条消息让它干活：spinner 在 tab 右边、× 左边，标题从左边内边距开始。悬停在 spinner 上出 tooltip "Working"，悬停在标题和 × 上没有。点 spinner 是选中这个 tab，不会关掉它。
-  2. 让它干活时切到别的 tab，等它做完：那个 tab 上是醒目的圆点，Dock 角标加 1。切回去（窗口有焦点）：圆点换成淡色的勾，角标减 1；浅色、深色主题下勾都看得清。再发一条消息：勾换成 spinner。
+  2. 让它干活时切到别的 tab，等它做完：那个 tab 上是醒目的圆点，Dock 角标加 1。切回去（窗口有焦点）：圆点换成淡色的勾，角标减 1；浅色、深色主题下勾都看得清。再发一条消息：勾换成 spinner。等它做完、看过（勾）以后退出 `claude`：回到 shell 提示符时勾消失。再开一次，让它做完时切走，然后退出：回来时还是醒目的圆点，看过以后什么都不显示。按 ⌘K 清屏不影响图标。
   3. 用 `claude --dangerously-skip-permissions` 启动并让它干活：tooltip 有两行，第二行是 "Permissions bypassed"。它空闲（Idle）时 tab 上没有图标，悬停也没有 tooltip。
   4. 让它请求权限：tooltip 是 "Waiting for permission"。
   5. 普通 shell 的 tab（没有状态），把标题改得很长：省略号一直排到 × 左边，图标的位置被标题用上。
