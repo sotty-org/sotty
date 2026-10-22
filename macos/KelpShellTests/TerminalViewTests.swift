@@ -31,6 +31,18 @@ final class Recorder: TerminalInput {
         log.append(text.map { "preedit \($0) \(selected.location),\(selected.length)" } ?? "preedit clear")
     }
     func imeCommit(_ text: String) { log.append("commit \(text)") }
+    /// 拖放，一次一行："files x,y 路径|路径" 或 "text x,y 文字"。
+    var drops: [String] = []
+    /// Rust 粘了没有。
+    var dropTaken = true
+    func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool {
+        drops.append("files \(Int(point.x)),\(Int(point.y)) " + urls.map(\.path).joined(separator: "|"))
+        return dropTaken
+    }
+    func dropText(_ text: String, at point: CGPoint) -> Bool {
+        drops.append("text \(Int(point.x)),\(Int(point.y)) \(text)")
+        return dropTaken
+    }
     func keyBegan() {
         began += 1
         if logsBegan { log.append("began") }
@@ -146,5 +158,99 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertEqual(recorder.buttons.first?.clicks, 2)
         XCTAssertEqual(recorder.buttons.first?.point, CGPoint(x: 10, y: view.bounds.height - 20))
         XCTAssertEqual(recorder.moves, [CGPoint(x: 30, y: view.bounds.height - 40)])
+    }
+
+    // MARK: 拖放
+
+    /// 只实现用得到的两样：pasteboard 和位置（窗口坐标）。
+    final class Drag: NSObject, NSDraggingInfo {
+        let draggingPasteboard: NSPasteboard
+        let draggingLocation: NSPoint
+        @MainActor init(_ board: NSPasteboard, at location: NSPoint) {
+            draggingPasteboard = board
+            draggingLocation = location
+        }
+        var draggingDestinationWindow: NSWindow? { nil }
+        var draggingSourceOperationMask: NSDragOperation { .every }
+        var draggedImageLocation: NSPoint { .zero }
+        var draggedImage: NSImage? { nil }
+        var draggingSource: Any? { nil }
+        var draggingSequenceNumber: Int { 1 }
+        func slideDraggedImage(to screenPoint: NSPoint) {}
+        var draggingFormation: NSDraggingFormation = .default
+        var animatesToDestination = false
+        var numberOfValidItemsForDrop = 1
+        func enumerateDraggingItems(
+            options enumOpts: NSDraggingItemEnumerationOptions = [], for view: NSView?,
+            classes classArray: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:],
+            using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
+        ) {}
+        var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+        func resetSpringLoading() {}
+    }
+
+    /// 有文件 URL 只交文件；没有时交第一项文字；只有图片、file promise、空的都不收。位置换成原点
+    /// 在左上角。pasteboard 是私有的，不碰通用剪贴板。
+    func testDropsFilesOrText() {
+        XCTAssertEqual(Set(view.registeredDraggedTypes), [.fileURL, .string])
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let drag = Drag(board, at: NSPoint(x: 30, y: 260))
+        func offer(_ fill: () -> Void) -> (entered: NSDragOperation, updated: NSDragOperation, taken: Bool) {
+            board.clearContents()
+            fill()
+            return (view.draggingEntered(drag), view.draggingUpdated(drag), view.performDragOperation(drag))
+        }
+
+        let text = offer { board.setString("echo hi", forType: .string) }
+        XCTAssertEqual(text.entered, .copy)
+        XCTAssertEqual(text.updated, .copy)
+        XCTAssertTrue(text.taken)
+        // Finder 拖文件：文件 URL 和文字都有，只交文件，一次交完。
+        let files = offer {
+            board.writeObjects([
+                URL(fileURLWithPath: "/tmp/a b") as NSURL, URL(fileURLWithPath: "/etc/hosts") as NSURL,
+            ])
+            board.addTypes([.string], owner: nil)
+            board.setString("a b", forType: .string)
+        }
+        XCTAssertEqual(files.entered, .copy)
+        XCTAssertTrue(files.taken)
+        XCTAssertEqual(recorder.drops, ["text 30,40 echo hi", "files 30,40 /tmp/a b|/etc/hosts"])
+
+        // 浏览器拖链接：URL 和文字都有，URL 不是文件，当文字交。
+        recorder.drops = []
+        let link = offer {
+            let item = NSPasteboardItem()
+            item.setString("https://example.com/a", forType: .URL)
+            item.setString("https://example.com/a", forType: .string)
+            board.writeObjects([item])
+        }
+        XCTAssertEqual(link.entered, .copy)
+        XCTAssertTrue(link.taken)
+        XCTAssertEqual(recorder.drops, ["text 30,40 https://example.com/a"])
+
+        recorder.drops = []
+        let image = offer { board.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png) }
+        XCTAssertEqual(image.entered, [])
+        XCTAssertEqual(image.updated, [])
+        XCTAssertFalse(image.taken)
+        let promise = NSPasteboard.PasteboardType(NSFilePromiseReceiver.readableDraggedTypes[0])
+        let promised = offer {
+            board.declareTypes([promise, .string], owner: nil)
+            board.setData(Data(), forType: promise)
+            board.setString("Invoice.pdf", forType: .string)
+        }
+        XCTAssertEqual(promised.entered, [])
+        XCTAssertFalse(promised.taken)
+        XCTAssertFalse(offer { board.setString("", forType: .string) }.taken, "empty text")
+        XCTAssertFalse(offer {}.taken, "nothing")
+        XCTAssertEqual(recorder.drops, [])
+
+        // Rust 没粘（确认框开着、pane 已经退出）：照它的结果返回 false。
+        recorder.dropTaken = false
+        XCTAssertFalse(offer { board.setString("echo hi", forType: .string) }.taken)
+        XCTAssertFalse(offer { board.writeObjects([URL(fileURLWithPath: "/tmp") as NSURL]) }.taken)
+        XCTAssertEqual(recorder.drops.count, 2)
     }
 }
