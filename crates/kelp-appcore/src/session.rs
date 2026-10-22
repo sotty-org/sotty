@@ -632,8 +632,8 @@ impl Windows {
             .map(|w| w.id)
     }
 
-    /// 第一个窗口。只给确实没有窗口可依的地方用：start 开第一个 tab、没有 key window 时的
-    /// 退出确认、winit 前端的菜单快照、帧测量。
+    /// 第一个窗口。只给确实没有窗口可依的地方用：start 开第一个 tab、winit 前端的菜单快照、
+    /// 帧测量。
     fn first_id(&self) -> Option<WindowId> {
         self.0.first().map(|w| w.id)
     }
@@ -1908,14 +1908,22 @@ impl Session {
         }
         let previous = self.active_tab(win);
         match action {
-            // 上面已经交给 perform_app。
             Action::NewWindow
             | Action::Quit
             | Action::IncreaseFontSize
             | Action::DecreaseFontSize
             | Action::ResetFontSize
             | Action::ReloadConfiguration
-            | Action::OpenSettings => {}
+            | Action::OpenSettings => {
+                // 走到这里是 is_app 和这份名单对不上。只是分派错了，照样执行；panic 会把正在
+                // 用的终端一起崩掉（winit 版）。
+                debug_assert!(
+                    false,
+                    "{action:?} is an app command; is_app should send it to perform_app"
+                );
+                warn!("{action:?} reached perform; running it as an app command");
+                self.perform_app(Some(win), action);
+            }
             Action::NewTab => self.open_tab(win),
             Action::Close => {
                 if let Some(id) = self.active_pane_id(win) {
@@ -5174,11 +5182,13 @@ impl Session {
     /// 退出（⌘Q、关窗口；`reply_terminate` 时是 Dock 的 Quit、注销、关机）：有 tab 里还有
     /// 任务在跑就先问。系统发起的要答复系统；那时 app 可能在后台，[`Sheets`] 会先把它带到前面。
     fn quit_asking(&mut self, reply_terminate: bool) {
-        // 挂在 key window 上；没有时（系统发起的退出、app 在后台）挂在第一个窗口上。
+        // 挂在 key window 上；没有时（系统发起的退出、app 在后台）挂在第一个窗口上。正在关的
+        // 窗口不挂（close_window 把它上面的退出确认挪过来时就是这样）。
+        let open = |win: WindowId| self.windows.get(win).is_some_and(|w| !w.closing);
         let on = self
             .key_window
-            .filter(|&win| self.windows.get(win).is_some())
-            .or_else(|| self.windows.first_id());
+            .filter(|&win| open(win))
+            .or_else(|| self.windows.iter().find(|w| !w.closing).map(|w| w.id));
         match crate::closing::quit_prompt(self.busy_tab_count()) {
             Some((title, body)) => self.ask(
                 on,
@@ -6298,6 +6308,10 @@ impl Session {
     /// 关掉 `win`：它的 tab 和 pane 全部关掉（drop 时 PTY 线程挂断子进程，主线程不等），窗口上
     /// 还挂着的确认按取消回答。还有别的窗口时发 [`WindowEffect::Close`]，前端关窗再
     /// [`Session::detach_window`]；这是最后一个窗口时退出，不再问（关窗口时问过了）。
+    ///
+    /// 例外是退出确认：它是整个 app 的，不属于这个窗口。按取消回答的话，系统发起的退出会被
+    /// 答复不退（注销、关机被 Kelp 拦下）。所以还有别的窗口时在那里重新问（这个窗口的 tab
+    /// 已经关了，不再算进去）；没有别的窗口时这次关窗本来就是退出，按确认回答。
     fn close_window(&mut self, win: WindowId) {
         let Some(ws) = self.windows.get_mut(win) else {
             return;
@@ -6310,12 +6324,15 @@ impl Session {
         for tab in tabs {
             self.close_tab(tab);
         }
+        let mut quit = None;
         #[cfg(target_os = "macos")]
         if let Some(w) = self.windows.view_mut(win) {
             let (pending, effects) = w.sheets.withdraw(|_| true);
             self.effects.push_sheets(w.id, effects);
-            if let Some(pending) = pending {
-                self.answered(pending, Answer::Cancel);
+            match pending {
+                Some(Pending::Quit { reply_terminate }) => quit = Some(reply_terminate),
+                Some(pending) => self.answered(pending, Answer::Cancel),
+                None => {}
             }
         }
         if self.context_target.as_ref().is_some_and(|(w, _)| *w == win) {
@@ -6324,13 +6341,12 @@ impl Session {
         if self.windows.others_open(win) {
             info!("closing {win:?}");
             self.effects.push_window(win, WindowEffect::Close);
+            if let Some(reply_terminate) = quit {
+                self.quit_asking(reply_terminate);
+            }
         } else {
-            self.answered(
-                Pending::Quit {
-                    reply_terminate: false,
-                },
-                Answer::Confirm,
-            );
+            let reply_terminate = quit.unwrap_or(false);
+            self.answered(Pending::Quit { reply_terminate }, Answer::Confirm);
         }
     }
 
@@ -14784,5 +14800,205 @@ mod tests {
         let at = Instant::now() + Duration::from_millis(250);
         ws_mut(&mut app).blink_wake_at = Some(at);
         assert_eq!(app.timers(), Some(at));
+    }
+
+    // ---- 第 2 步复查（afb）的后续 ----
+
+    /// 从窗口来的 app 命令（`commands::is_app`）每一个都真的执行了，不会在 perform 里被吞掉。
+    /// 名单里加了新命令，这里要跟着加一条检查。
+    #[test]
+    fn every_app_command_runs_from_a_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[font]\nsize = 20.0\n").unwrap();
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.headless_window(WIN);
+        app.set_config_path(config);
+        app.set_can_open_windows(true);
+        let apps = commands::COMMANDS
+            .iter()
+            .map(|c| c.action)
+            .filter(|&a| commands::is_app(a));
+        for action in apps {
+            app.config.font.size = 13.0;
+            app.font_size = 13.0;
+            app.perform(WIN, action);
+            let seen = effects(&mut app);
+            match action {
+                Action::NewWindow => assert_eq!(seen, ["App(NewWindow(1))"]),
+                Action::Quit => assert_eq!(seen, ["App(Quit)"]),
+                Action::OpenSettings => assert_eq!(seen, ["App(OpenSettingsWindow)"]),
+                Action::IncreaseFontSize => assert!(app.font_size > 13.0),
+                Action::DecreaseFontSize => assert!(app.font_size < 13.0),
+                Action::ResetFontSize => {
+                    app.font_size = 15.0;
+                    app.perform(WIN, action);
+                    assert_eq!(app.font_size, 13.0);
+                }
+                Action::ReloadConfiguration => assert_eq!(app.config.font.size, 20.0),
+                other => panic!("add a check for {other:?}"),
+            }
+        }
+    }
+
+    /// 派发到现在为止的效果，收下各窗口弹出的提示（窗口、id、标题）。
+    #[cfg(target_os = "macos")]
+    fn notices_anywhere(app: &mut Session) -> Vec<(WindowId, u64, String)> {
+        let mut notices = Vec::new();
+        drain(app, |effect| {
+            if let Effect::Window(win, WindowEffect::ShowSheet { id, sheet }) = effect
+                && let crate::dialog::SheetSpec::Notice(notice) = sheet
+            {
+                notices.push((win, id, notice.title));
+            }
+        });
+        notices
+    }
+
+    /// 没有窗口时出的提示（这里是 Reload 读到坏的配置）先存着，下一个窗口第一次定下网格时
+    /// 挂上去。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_notice_without_a_window_waits_for_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[font\n").unwrap();
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.set_config_path(config);
+        app.main_message(MainMsg::Command(
+            None,
+            command_id(Action::ReloadConfiguration),
+            false,
+        ));
+        assert_eq!(app.held_notices.len(), 1);
+        let mut h = offscreen(app);
+        assert_eq!(
+            notices_anywhere(&mut h.app),
+            [],
+            "not shown before the window is"
+        );
+        h.app.set_titlebar(WIN, TitlebarMetrics::default());
+        let shown = notices_anywhere(&mut h.app);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].0, WIN);
+        assert!(h.app.held_notices.is_empty());
+    }
+
+    /// 处理主线程队列、收下提示，直到收到一条或者过了 `max`。
+    #[cfg(target_os = "macos")]
+    fn notices_within(app: &mut Session, max: Duration) -> Vec<(WindowId, u64, String)> {
+        let deadline = Instant::now() + max;
+        loop {
+            app.process_main_queue();
+            let shown = notices_anywhere(app);
+            if !shown.is_empty() || Instant::now() >= deadline {
+                return shown;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 启动时的配置问题只在第一个窗口上提示一次，之后开的窗口不再提示。装不上的字体每个窗口
+    /// 都装不上，最容易重复提示，所以配置里写一个不存在的字体（字体提示在线程里算，要等）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn startup_problems_are_shown_once() {
+        let mut config = Config::default();
+        config.font.family = "Kelp No Such Font".into();
+        let app = Session::new(
+            Arc::new(NoWake),
+            Box::new(FakeHost(Rc::default())),
+            None,
+            config::Loaded {
+                config,
+                problems: vec!["line 3: unknown key `colour`".into()],
+            },
+            Paths::infer(),
+            "0.0.0",
+        );
+        let mut h = offscreen(app);
+        let started = Instant::now();
+        h.app.set_titlebar(WIN, TitlebarMetrics::default());
+        let first = notices_within(&mut h.app, Duration::from_secs(5));
+        let took = started.elapsed();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].0, WIN);
+        // 关掉它：不然重复的提示会排在它后面，不弹出来。
+        h.app.main_message(MainMsg::DialogResult {
+            id: first[0].1,
+            answer: Answer::Confirm,
+        });
+        h.attach(WIN2, 0, ChromeMode::Drawn);
+        let again = notices_within(&mut h.app, (took * 3).max(Duration::from_secs(1)));
+        assert_eq!(again, []);
+    }
+
+    /// 系统发起的退出正问着（挂在窗口 A 上，在跑的任务在窗口 B），A 被关掉：退出确认不按
+    /// 取消回答（那样会拒绝注销、关机），改到 B 上重新问。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn closing_a_window_moves_the_quit_prompt_elsewhere() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.attach(WIN2, 0, ChromeMode::Drawn);
+        let idle = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let busy = open_fake_tab_in(&mut h.app, WIN2, "set -m; sleep 30; true", None);
+        wait_until("sleep holds the foreground", || {
+            h.app.panes.get(busy.pane).is_some_and(Pane::is_running)
+        });
+        h.app.focus_changed(WIN, true);
+        drain(&mut h.app, |_| {});
+        h.app.main_message(MainMsg::TerminateRequested);
+        assert_eq!(confirms_in(&mut h.app, WIN).len(), 1);
+
+        h.app.close_tab(idle.tab);
+        let mut asked = Vec::new();
+        let mut seen = Vec::new();
+        drain(&mut h.app, |effect| {
+            if let Effect::Window(win, WindowEffect::ShowSheet { id, sheet }) = &effect
+                && let crate::dialog::SheetSpec::Dialog(dialog) = sheet
+            {
+                asked.push((*win, *id, dialog.title.clone()));
+            }
+            seen.push(format!("{effect:?}"));
+        });
+        assert!(
+            !seen.iter().any(|e| e.contains("ReplyTerminate")),
+            "{seen:?}"
+        );
+        assert!(
+            seen.contains(&format!("Window({WIN:?}, Close)")),
+            "{seen:?}"
+        );
+        assert_eq!(asked.len(), 1, "{seen:?}");
+        assert_eq!((asked[0].0, asked[0].2.as_str()), (WIN2, "Quit Kelp?"));
+        h.app.main_message(MainMsg::DialogResult {
+            id: asked[0].1,
+            answer: Answer::Confirm,
+        });
+        assert_eq!(effects(&mut h.app), ["App(ReplyTerminate(true))"]);
+    }
+
+    /// 系统发起的退出正问着，最后一个窗口被关掉：这次关窗本来就是退出，答复退出。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn closing_the_last_window_under_a_quit_prompt_lets_the_system_quit() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let busy = open_fake_tab(&mut h.app, "set -m; sleep 30; true", None);
+        wait_until("sleep holds the foreground", || {
+            h.app.panes.get(busy.pane).is_some_and(Pane::is_running)
+        });
+        drain(&mut h.app, |_| {});
+        h.app.main_message(MainMsg::TerminateRequested);
+        assert_eq!(confirms(&mut h.app).len(), 1);
+        h.app.close_window(WIN);
+        let seen: Vec<_> = effects(&mut h.app)
+            .into_iter()
+            .filter(|e| e.starts_with("App("))
+            .collect();
+        assert_eq!(seen, ["App(ReplyTerminate(true))"]);
     }
 }

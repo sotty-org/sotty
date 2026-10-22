@@ -873,7 +873,7 @@ impl App {
                     if let Some(action) = commands::action(id)
                         && view.is_some_and(kelp_platform::key_window_is_elsewhere)
                     {
-                        match commands::elsewhere(action) {
+                        match elsewhere(action) {
                             commands::Elsewhere::Run => {}
                             commands::Elsewhere::CloseKeyWindow => {
                                 if commands::runs_on(action, repeat) {
@@ -890,7 +890,7 @@ impl App {
                     let state = state.clone();
                     move |id| {
                         let elsewhere = view.is_some_and(kelp_platform::key_window_is_elsewhere);
-                        commands::menu_item_enabled(id, &*state, elsewhere)
+                        menu_item_enabled(id, &*state, elsewhere)
                     }
                 },
                 move |id| commands::menu_item_title(id, &*state),
@@ -1209,6 +1209,34 @@ fn titlebar_of(_window: &Window) -> TitlebarMetrics {
     TitlebarMetrics::default()
 }
 
+/// 别的窗口（设置窗口）在前面时，菜单命令怎么处理。按 [`commands::elsewhere`]，只有 New Tab
+/// 不同：Swift 前端在没有终端窗口时用它开新窗口、有窗口时由 `CanOpenTab` 变灰；winit 前端只有
+/// 一个窗口，也开不了新窗口，照常执行就会在后面的终端窗口里开 tab，所以不执行、变灰。
+#[cfg(target_os = "macos")]
+fn elsewhere(action: commands::Action) -> commands::Elsewhere {
+    match action {
+        commands::Action::NewTab => commands::Elsewhere::Ignore,
+        action => commands::elsewhere(action),
+    }
+}
+
+/// [`commands::menu_item_enabled`]，按 [`elsewhere`] 的规则。
+#[cfg(target_os = "macos")]
+fn menu_item_enabled(
+    id: kelp_appcore::spec::CommandId,
+    state: &dyn CommandState,
+    key_window_elsewhere: bool,
+) -> bool {
+    match commands::action(id) {
+        Some(action)
+            if key_window_elsewhere && elsewhere(action) == commands::Elsewhere::Ignore =>
+        {
+            false
+        }
+        _ => commands::menu_item_enabled(id, state, key_window_elsewhere),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,5 +1299,41 @@ mod tests {
         assert_eq!(steps[..5], [const { ImeStep::Ignore }; 5]);
         assert_eq!(steps[5], ImeStep::Commit("x".into()));
         assert!(!suppressed);
+    }
+
+    /// 设置窗口在前面时 ⌘T 不在后面的终端窗口里开 tab，菜单项变灰；终端窗口在前面时照常。
+    /// 别的命令和 Swift 前端一样。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn new_tab_waits_for_the_terminal_window() {
+        let id = |action| {
+            commands::COMMANDS
+                .iter()
+                .position(|c| c.action == action)
+                .unwrap() as kelp_appcore::spec::CommandId
+        };
+        let state = MenuState::default();
+        let new_tab = id(commands::Action::NewTab);
+        assert_eq!(
+            elsewhere(commands::Action::NewTab),
+            commands::Elsewhere::Ignore
+        );
+        assert!(!menu_item_enabled(new_tab, &state, true));
+        assert!(menu_item_enabled(new_tab, &state, false));
+        for command in commands::COMMANDS {
+            if command.action != commands::Action::NewTab {
+                let i = id(command.action);
+                assert_eq!(
+                    elsewhere(command.action),
+                    commands::elsewhere(command.action)
+                );
+                assert_eq!(
+                    menu_item_enabled(i, &state, true),
+                    commands::menu_item_enabled(i, &state, true),
+                    "{:?}",
+                    command.action
+                );
+            }
+        }
     }
 }

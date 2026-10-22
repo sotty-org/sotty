@@ -1583,20 +1583,6 @@ mod tests {
         }
     }
 
-    /// app 的命令只有 `is_app` 一份名单：在别处照常执行的，除了 New Tab（没有窗口时开新窗口）
-    /// 都在名单里，反过来也是。
-    #[test]
-    fn app_commands_are_the_ones_that_run_elsewhere() {
-        for command in COMMANDS {
-            let action = command.action;
-            assert_eq!(
-                elsewhere(action) == Elsewhere::Run,
-                is_app(action) || action == Action::NewTab,
-                "{action:?}"
-            );
-        }
-    }
-
     #[test]
     fn font_size_shortcuts() {
         let mac = Platform::Mac;

@@ -520,7 +520,8 @@ typedef struct {
  * 第一帧就是对的颜色。之后显示窗口，调 kelp_window_set_titlebar；第一个窗口再调 kelp_app_start。
  * kelp_app_start 之后建的窗口在第一次 kelp_window_set_titlebar 时按 seed 开 tab（seed 是 0、
  * 不认识或者已经过期时开一个工作目录在 home 的 tab）。
- * 失败返回 NULL，原因写日志；返回 NULL 的每一条路都丢掉 cfg->seed，Swift 关掉那个 NSWindow。
+ * 失败返回 NULL，原因写日志，Swift 关掉那个 NSWindow。返回 NULL 时丢掉 cfg->seed；release 构建里
+ * panic 被接住、或者在同步回调里调用时丢不掉，最迟 10 s 后过期丢掉。
  * 不能在效果回调里调（见 NEW_WINDOW）。
  */
 kelp_window_t kelp_window_new(kelp_app_t app, const kelp_window_config_s *cfg, void *win_ud);
