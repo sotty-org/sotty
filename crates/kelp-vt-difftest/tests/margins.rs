@@ -26,6 +26,10 @@ fn cases() -> Vec<(&'static str, String)> {
     vec![
         // 设置。
         c("slrm_needs_69", "abc\x1b[3;8sX"),
+        c(
+            "decrqm_69",
+            "\x1b[?69$p\x1b[?69h\x1b[?69$p\x1b[?69l\x1b[?69$p",
+        ),
         c("slrm_sets_and_homes", "\x1b[3;4Habc\x1b[?69h\x1b[3;8sX"),
         c("slrm_one_param", "\x1b[?69h\x1b[5sX\x1b[1;1H\x1b[20CY"),
         c("slrm_zero_right", "\x1b[?69h\x1b[3;0s\x1b[20CX"),

@@ -281,7 +281,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | C0 | BEL、BS、HT、LF/VT/FF、CR、SO/SI（G0/G1，DEC 特殊图形字符集） |
 | ESC | DECSC/DECRC、IND、NEL、RI、HTS、RIS、DECKPAM/DECKPNM、字符集指定、DECALN |
 | CSI 光标 | CUU/CUD/CUF/CUB/CNL/CPL/CHA/CUP/HVP/VPA/VPR/HPA/HPR、CHT/CBT、TBC |
-| CSI 编辑 | ED/EL、ICH/DCH/ECH/IL/DL、SU/SD、REP、DECSTBM；DECSLRM 加 DECLRMM（69，已实现，暂不宣告，见附：DECSLRM 结果）；P1：DECSCA/DECSED/DECSEL（选择性擦除）；P2：DECCOLM |
+| CSI 编辑 | ED/EL、ICH/DCH/ECH/IL/DL、SU/SD、REP、DECSTBM；DECSLRM 加 DECLRMM（69，见附：DECSLRM 结果）；P1：DECSCA/DECSED/DECSEL（选择性擦除）；P2：DECCOLM |
 | SGR | 0–9、21–29、30–37/90–97、40–47/100–107、38/48（`;` 和 `:` 两种写法）、4:0–5（下划线样式）、58/59（下划线颜色）、53/55 |
 | 状态 | DECSTR、DECSCUSR（光标形状）、DSR 5/6、DECXCPR |
 | 模式 | IRM（4）、LNM（20）、DECCKM（1）、DECOM（6）、DECAWM（7）、DECTCEM（25）、1047/1048/1049 alt screen、66 DECNKM；P1：DECSCNM（5）、12（光标闪烁）、1007（alt scroll）、1036/1039 |
@@ -781,7 +781,7 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
 
 **功能**【事实】：DECLRMM（?69）和 DECSLRM（`CSI Pl ; Pr s`）照 libghostty 实现。受边距影响的有：打印和自动折行（折到左边距；在右边距上折行的行不标软换行）、CR、IND、RI、NEL、LF、HT、CBT、CUF、CUP、HPA、HPR、VPA、VPR、DECOM、CPR、IL、DL、ICH、DCH、SU、SD、DECRQSS `s`。DECSTR、RIS、DECALN、`?69l` 和 resize 把边距复位成整行。边距不是整行时，滚动只搬边距之间的格子（`Page::move_cells`，grapheme 和超链接跟着格子走），不进 scrollback；快照不整份重建、不报 scroll（`damage.full` 为 false，`scroll_up` 为 0），只把滚动区里的行标脏（单元测试 `margin_scroll_marks_region_rows`）。
 
-**暂不宣告**：DECRQM ?69 仍报 0，DA1 不带 21，XTGETTCAP 不答 Enmg、Dsmg、Clmg、Cmg。等差分跑稳以后，在一个单独的提交里一起打开（差异清单 decslrm）。
+**宣告**：DECRQM ?69 照开关报 1 或 2（和 libghostty 一样），XTGETTCAP 答 Enmg、Dsmg、Clmg、Cmg。【已核对，读源码】neovim 启动时发 DECRQM ?69，应答是 1 或 2 时，竖直分屏里的滚动改用 DECSTBM 加 DECSLRM（TERM 为 xterm 族时用内置的 smglr）；vim 不查 ?69，竖直滚动区 t_CV 默认不设，不受影响。
 
 **和 libghostty 比对**【事实，`kelp-vt-difftest/tests/margins.rs`，12×6 的屏幕】：
 - 约 80 个手写用例，每个在 2027 开、关下各跑一遍，kelp 整块喂一遍、按 3 字节分块再喂一遍。比的是屏幕、光标、scrollback、每一格的超链接和应答，全部一致。

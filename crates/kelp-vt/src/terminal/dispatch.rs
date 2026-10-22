@@ -511,9 +511,8 @@ impl State {
     fn report_mode(&mut self, n: u16, dec: bool) {
         let mode = if dec { Mode::dec(n) } else { Mode::ansi(n) };
         let state = match mode {
-            // 只记录、行为还没实现的模式报"不认识"，免得程序以为功能可用（M1 审查 11）。左右边距实现了，
-            // 但差分跑稳之前先不宣告（差异清单 decslrm）。
-            None | Some(Mode::Columns132 | Mode::LeftRightMargins | Mode::InBandResize) => 0,
+            // 只记录、行为还没实现的模式报"不认识"，免得程序以为功能可用（M1 审查 11）。
+            None | Some(Mode::Columns132 | Mode::InBandResize) => 0,
             Some(Mode::AltScreen | Mode::AltScreenSave | Mode::AltScreenLegacy) => {
                 if self.alt_active { 1 } else { 2 }
             }
