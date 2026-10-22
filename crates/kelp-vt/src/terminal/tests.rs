@@ -2311,6 +2311,143 @@ fn in_flight_limit_drops_the_growing_transfer_and_new_ones_evict() {
     );
 }
 
+/// 上限 3000 字节时开始一个分块传输（第一块就是整张 `len` 字节的 PNG）。
+fn start_png(t: &mut Terminal, i: u32, len: usize) {
+    let r = replies(
+        t,
+        &format!("\x1b_Ga=t,f=100,i={i},m=1;{}\x1b\\", b64(&png_of_len(len))),
+    );
+    assert_eq!(r, "", "开始第 {i} 个");
+}
+
+/// 第 `i` 个分块传输收尾的应答：还在时是 OK，被挤掉了就当成没有宽高的新传输。
+fn finish_png(t: &mut Terminal, i: u32) -> String {
+    match replies(t, &format!("\x1b_Gi={i},m=0;\x1b\\")) {
+        r if r == format!("\x1b_Gi={i};OK\x1b\\") => "OK".into(),
+        r if r == format!("\x1b_Gi={i};EINVAL: dimensions required\x1b\\") => "挤掉了".into(),
+        r => r,
+    }
+}
+
+fn small_image_limit() -> Terminal {
+    let mut t = term();
+    t.set_image_policy(kelp_core::ImagePolicy {
+        max_total_bytes: 3000,
+        ..kelp_core::ImagePolicy::default()
+    });
+    t
+}
+
+/// 新传输放不下时从最老的挤起，挤到放得下为止。
+#[test]
+fn new_transfers_evict_the_oldest_until_they_fit() {
+    let mut t = small_image_limit();
+    start_png(&mut t, 1, 1000);
+    start_png(&mut t, 2, 1000);
+    start_png(&mut t, 3, 500);
+    // 合起来 4500：挤掉第 1 个还有 3500，再挤掉第 2 个。
+    start_png(&mut t, 4, 2000);
+    assert_eq!(t.st.graphics.in_flight_bytes().0, 2500);
+    let left: Vec<_> = (1..=4).map(|i| finish_png(&mut t, i)).collect();
+    assert_eq!(left, ["挤掉了", "挤掉了", "OK", "OK"]);
+}
+
+/// 同一张图重新开始分块传输：旧的那个收完本来就要被替换，放不下时先挤它，不挤别的。
+#[test]
+fn restarting_a_transfer_evicts_its_old_one_first() {
+    let mut t = small_image_limit();
+    start_png(&mut t, 1, 1800);
+    start_png(&mut t, 2, 900);
+    // 合起来 3750：挤掉旧的第 2 个就放得下（2850），第 1 个留着。
+    start_png(&mut t, 2, 1050);
+    assert_eq!(t.st.graphics.in_flight_bytes().0, 2850);
+    assert_eq!(finish_png(&mut t, 1), "OK");
+    assert_eq!(finish_png(&mut t, 2), "OK");
+    assert_eq!(t.st.graphics.image_bytes(2).map(|d| d.len()), Some(1050));
+}
+
+/// 新传输自己就超过总上限时，挤掉别的也放不下：直接报 EFBIG，进行中的传输不动。一条命令发完的和分块
+/// 传输的第一块一样。
+#[test]
+fn a_transfer_over_the_limit_by_itself_evicts_nothing() {
+    for more in [false, true] {
+        let mut t = small_image_limit();
+        start_png(&mut t, 1, 1000);
+        let m = if more { ",m=1" } else { "" };
+        let r = replies(
+            &mut t,
+            &format!("\x1b_Ga=t,f=100,i=2{m};{}\x1b\\", b64(&png_of_len(3001))),
+        );
+        assert_eq!(r, "\x1b_Gi=2;EFBIG: image too large\x1b\\", "m={more}");
+        assert_eq!(finish_png(&mut t, 1), "OK", "m={more}");
+    }
+}
+
+/// `o=z` 的新传输解压停在一块中途时，解出来的加上这一块还留着的压缩输入会超过总上限，但解出来的正好放得
+/// 下：挤掉别的以后照样解完，不报 EFBIG（A3 复审，ac7 的探针）。长 APC 每 64 KiB 文本交一次（48 KiB 压缩
+/// 输入），别的传输比这小时才碰得到，所以取 ac7 报错的那一段大小。数据压到一半左右，一块解不完一步。
+#[test]
+fn a_zlib_transfer_stopped_midway_evicts_and_fits() {
+    // 512×512 RGBA 正好 1 MiB，每个字节只有 16 种值。
+    let mut x = 1u32;
+    let rgba: Vec<u8> = (0..1u32 << 20)
+        .map(|_| {
+            x = x.wrapping_mul(1103515245).wrapping_add(12345);
+            (x >> 16) as u8 & 15
+        })
+        .collect();
+    let z = b64(&miniz_oxide::deflate::compress_to_vec_zlib(&rgba, 6));
+    for other in [34 << 10, 40 << 10, 46 << 10] {
+        let mut t = term();
+        t.set_image_policy(kelp_core::ImagePolicy {
+            max_total_bytes: 1 << 20,
+            ..kelp_core::ImagePolicy::default()
+        });
+        start_png(&mut t, 1, other);
+        assert_eq!(
+            replies(
+                &mut t,
+                &format!("\x1b_Ga=t,f=32,s=512,v=512,o=z,i=2;{z}\x1b\\")
+            ),
+            "\x1b_Gi=2;OK\x1b\\",
+            "别的传输 {other} 字节"
+        );
+        assert_eq!(t.st.graphics.image_bytes(2), Some(&rgba[..]));
+        assert_eq!(finish_png(&mut t, 1), "挤掉了");
+    }
+}
+
+/// 不带编号的分块传输开始时，`pending_for` 会指向最后一个进行中的传输，但它不是要替换的旧传输：照常从
+/// 最老的挤起。
+#[test]
+fn a_new_transfer_without_an_id_evicts_the_oldest() {
+    let mut t = small_image_limit();
+    start_png(&mut t, 1, 1000);
+    start_png(&mut t, 2, 1000);
+    let r = replies(
+        &mut t,
+        &format!("\x1b_Ga=t,f=100,m=1;{}\x1b\\", b64(&png_of_len(1500))),
+    );
+    assert_eq!(r, "");
+    assert_eq!(finish_png(&mut t, 1), "挤掉了");
+    assert_eq!(finish_png(&mut t, 2), "OK");
+}
+
+/// 一条命令发完的同一张图（m=0）不会替换进行中的旧传输，所以也不先挤它，照常从最老的挤起。
+#[test]
+fn a_whole_transfer_does_not_evict_its_chunked_namesake_first() {
+    let mut t = small_image_limit();
+    start_png(&mut t, 1, 1800);
+    start_png(&mut t, 2, 900);
+    let r = replies(
+        &mut t,
+        &format!("\x1b_Ga=t,f=100,i=2;{}\x1b\\", b64(&png_of_len(1050))),
+    );
+    assert_eq!(r, "\x1b_Gi=2;OK\x1b\\");
+    assert_eq!(finish_png(&mut t, 1), "挤掉了");
+    assert_eq!(finish_png(&mut t, 2), "OK");
+}
+
 /// 一条 APC 超过 `max_apc_bytes` 时整条静默丢掉，已经开始边收边解的也一样，之后的命令照常。分块传输的
 /// 中间一块超长时，前面收到的那部分已经解进去、退不回来，整个传输作废。
 #[test]
