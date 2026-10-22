@@ -1,0 +1,223 @@
+// Native chrome 的窗口结构（NativeChrome.swift）：split view 按 TAB_LAYOUT_CHANGED 摆侧栏，用户改了
+// 侧栏才回报，最小尺寸只管终端区。窗口只建不显示，没有 Rust 的窗口（效果直接交给窗口控制器）；
+// 拖分隔条的事件在进程内合成，投递给自己的 NSApp（AGENTS.md）。
+
+import AppKit
+import CKelp
+import XCTest
+
+@testable import KelpShell
+
+@MainActor
+final class NativeChromeTests: XCTestCase {
+    var controller: TerminalWindowController!
+    var chrome: ChromeController!
+    var reported: [String] = []
+
+    override func setUp() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        // 拖分隔条的测试从 NSApp 的事件队列取事件：别的测试漏下的先清掉。
+        while NSApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) != nil {}
+        controller = TerminalWindowController(
+            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .native)
+        chrome = try XCTUnwrap(controller.chromeController)
+        controller.sidebarChanged = { [unowned self] width, collapsed in
+            reported.append("\(Int(width)) \(collapsed ? "collapsed" : "expanded")")
+        }
+    }
+
+    override func tearDown() async throws {
+        controller.detach()
+        XCTAssertFalse(controller.window.isVisible, "the tests never show a window")
+    }
+
+    /// 经窗口控制器派发 TAB_LAYOUT_CHANGED，和 Rust 发来的一样。
+    func layout(_ position: kelp_tab_position_e, collapsed: Bool = false, glass: Bool = true, width: Float = 220) {
+        var effect = kelp_effect_s()
+        effect.tag = KELP_EFFECT_TAB_LAYOUT_CHANGED.rawValue
+        effect.data.tab_layout = kelp_tab_layout_s(
+            position: UInt8(position.rawValue), collapsed: collapsed, sidebar_glass: glass, width: width,
+            min_width: 140, max_width: 400)
+        XCTAssertTrue(controller.handle(effect: effect))
+        controller.window.layoutIfNeeded()
+    }
+
+    /// 每一栏的 behavior，失败信息里看得出是哪一种。
+    var behaviors: [String] {
+        chrome.splitViewItems.map {
+            switch $0.behavior {
+            case .sidebar: "sidebar"
+            case .inspector: "inspector"
+            case .default: "default"
+            default: "\($0.behavior.rawValue)"
+            }
+        }
+    }
+
+    /// 终端一栏在 split view 里，顶到标题栏下面；view 还是第一响应者。
+    func testTheTerminalSitsBelowTheTitlebar() {
+        let window = controller.window
+        XCTAssertTrue(window.contentViewController === chrome)
+        XCTAssertTrue(controller.view.window === window)
+        XCTAssertTrue(window.firstResponder === controller.view)
+        XCTAssertEqual(behaviors, ["default"])
+        // kelp_window_new 读的是这时的尺寸：建好就已经布局过。
+        XCTAssertEqual(
+            controller.view.frame.maxY, chrome.view.convert(window.contentLayoutRect, from: nil).maxY,
+            accuracy: 0.5, "laid out before kelp_window_new")
+        XCTAssertLessThan(controller.view.frame.height, 400, "the titlebar is not part of the grid")
+        window.layoutIfNeeded()
+        let frame = controller.view.convert(controller.view.bounds, to: nil)
+        let layout = window.contentLayoutRect
+        XCTAssertEqual(frame.maxY, layout.maxY, accuracy: 0.5, "top edge at the titlebar")
+        XCTAssertEqual(frame.minY, 0, accuracy: 0.5)
+        XCTAssertEqual(frame.width, 800, accuracy: 0.5)
+    }
+
+    /// 左边是 sidebar、右边是 inspector、顶部没有侧栏；宽度夹到范围里；换位置时 view 不换。
+    func testLayoutsPlaceTheSidebar() {
+        layout(KELP_TAB_POSITION_LEFT)
+        XCTAssertEqual(behaviors, ["sidebar", "default"])
+        XCTAssertEqual(chrome.sidebarWidth, 220, accuracy: 0.5)
+        XCTAssertEqual(chrome.sidebarItem?.minimumThickness, 140)
+        XCTAssertEqual(chrome.sidebarItem?.maximumThickness, 400)
+
+        layout(KELP_TAB_POSITION_RIGHT, width: 300)
+        XCTAssertEqual(behaviors, ["default", "inspector"])
+        XCTAssertEqual(chrome.sidebarWidth, 300, accuracy: 0.5)
+        layout(KELP_TAB_POSITION_RIGHT, width: 1000)
+        XCTAssertEqual(chrome.sidebarWidth, 400, accuracy: 0.5, "clamped to max_width")
+        let sidebar = chrome.sidebarItem!.viewController.view.convert(
+            chrome.sidebarItem!.viewController.view.bounds, to: nil)
+        XCTAssertEqual(sidebar.maxX, 800, accuracy: 0.5)
+
+        layout(KELP_TAB_POSITION_TOP)
+        XCTAssertEqual(behaviors, ["default"])
+        XCTAssertEqual(chrome.sidebarWidth, 0)
+        XCTAssertTrue(controller.view.window === controller.window)
+        XCTAssertTrue(controller.window.firstResponder === controller.view)
+        // 不认识的位置当顶部。
+        layout(kelp_tab_position_e(rawValue: 9))
+        XCTAssertEqual(behaviors, ["default"])
+        XCTAssertEqual(reported, [], "applying a layout is not reported back")
+    }
+
+    /// 折叠、展开照 TAB_LAYOUT_CHANGED；展开回到给的宽度。sidebar_glass 为 false 时用纯色盖住。
+    func testCollapseAndGlassFollowTheLayout() {
+        layout(KELP_TAB_POSITION_LEFT, collapsed: true)
+        XCTAssertEqual(chrome.sidebarItem?.isCollapsed, true)
+        XCTAssertEqual(chrome.sidebarWidth, 0)
+        layout(KELP_TAB_POSITION_LEFT, collapsed: false, width: 260)
+        XCTAssertEqual(chrome.sidebarItem?.isCollapsed, false)
+        XCTAssertEqual(chrome.sidebarWidth, 260, accuracy: 0.5)
+        let background = chrome.sidebarItem?.viewController.view as? SidebarBackground
+        XCTAssertEqual(background?.solid, false)
+        layout(KELP_TAB_POSITION_LEFT, glass: false, width: 260)
+        XCTAssertEqual(background?.solid, true)
+        XCTAssertEqual(reported, [])
+    }
+
+    /// toolbar 的 toggleSidebar（左）和 toggleInspector（右）是用户的改动：回报展开时的宽度。
+    func testTogglingTheSidebarIsReported() {
+        layout(KELP_TAB_POSITION_LEFT)
+        chrome.toggleSidebar(nil)
+        XCTAssertEqual(chrome.sidebarItem?.isCollapsed, true)
+        chrome.toggleSidebar(nil)
+        XCTAssertEqual(reported, ["220 collapsed", "220 expanded"])
+
+        // 右边，宽度超过 max_width：回报的是夹过以后的。toggle 的折叠有动画，所以每次换布局以后
+        // 只 toggle 一次。
+        reported = []
+        layout(KELP_TAB_POSITION_RIGHT, width: 1000)
+        chrome.toggleInspector(nil)
+        XCTAssertEqual(reported, ["400 collapsed"])
+    }
+
+    /// 拖分隔条：途中不报，松手时报一次新的宽度。分隔条的跟踪循环从 NSApp 取事件，拖动和松开
+    /// 先投递进去，再把按下交给 split view。
+    /// split view 坐标里 x 处的鼠标事件。
+    func mouse(_ type: NSEvent.EventType, _ x: CGFloat) -> NSEvent {
+        let split = chrome.splitView
+        return NSEvent.mouseEvent(
+            with: type, location: split.convert(NSPoint(x: x, y: 200), to: nil), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: controller.window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+
+    /// 先把拖动和松开投递给 NSApp，再把按下交给 view：按下的跟踪循环从 NSApp 取后面的事件。
+    func press(_ view: NSView, at x: CGFloat, dragTo xs: [CGFloat]) {
+        for to in xs { NSApp.postEvent(mouse(.leftMouseDragged, to), atStart: false) }
+        NSApp.postEvent(mouse(.leftMouseUp, xs.last ?? x), atStart: false)
+        view.mouseDown(with: mouse(.leftMouseDown, x))
+        // 没有跟踪循环取走的（点在分隔条以外）清掉。
+        while NSApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) != nil {}
+    }
+
+    func testDraggingTheDividerIsReportedOnRelease() {
+        layout(KELP_TAB_POSITION_LEFT)
+        let x = chrome.sidebarWidth + chrome.splitView.dividerThickness / 2
+        press(chrome.splitView, at: x, dragTo: [x + 30, x + 60])
+        XCTAssertEqual(chrome.sidebarWidth, 280, accuracy: 0.5)
+        XCTAssertEqual(reported, ["280 expanded"])
+        // 拖到最窄以下折叠：报拖之前展开的宽度。
+        press(chrome.splitView, at: 280, dragTo: [200, 100, 20])
+        XCTAssertEqual(chrome.sidebarItem?.isCollapsed, true)
+        XCTAssertEqual(reported, ["280 expanded", "280 collapsed"])
+    }
+
+    /// 侧栏没变就不报：点在侧栏中间（直接交给 split view，或者沿响应链从侧栏的 view 交过去）、
+    /// 点了分隔条不拖。
+    func testPressesThatChangeNothingAreNotReported() {
+        layout(KELP_TAB_POSITION_RIGHT, width: 1000)
+        let sidebar = chrome.sidebarItem!.viewController.view
+        let middle = 800 - chrome.sidebarWidth / 2
+        press(chrome.splitView, at: middle, dragTo: [middle - 40])
+        press(sidebar, at: middle, dragTo: [middle - 40])
+        let divider = 800 - chrome.sidebarWidth
+        press(chrome.splitView, at: divider, dragTo: [])
+        XCTAssertEqual(chrome.sidebarWidth, 400, accuracy: 0.5)
+        XCTAssertEqual(reported, [])
+    }
+
+    /// 不是用户改的宽度不记：程序挪了分隔条以后 toggle，报的还是按布局设的宽度。
+    func testOnlyTheUsersWidthIsRemembered() {
+        layout(KELP_TAB_POSITION_LEFT, width: 300)
+        chrome.splitView.setPosition(150, ofDividerAt: 0)
+        XCTAssertEqual(chrome.sidebarWidth, 150, accuracy: 0.5)
+        chrome.toggleSidebar(nil)
+        XCTAssertEqual(reported, ["300 collapsed"])
+    }
+
+    /// Native 时 SET_MIN_SIZE 只管终端区：窗口的最小尺寸由约束合出来，加上侧栏的最小宽度和标题栏。
+    func testMinSizeIsTheTerminals() {
+        layout(KELP_TAB_POSITION_LEFT)
+        var effect = kelp_effect_s()
+        effect.tag = KELP_EFFECT_SET_MIN_SIZE.rawValue
+        effect.data.size = kelp_size_s(w: 300, h: 150)
+        XCTAssertTrue(controller.handle(effect: effect))
+        let window = controller.window
+        XCTAssertEqual(window.contentMinSize, .zero)
+        window.setContentSize(NSSize(width: 200, height: 100))
+        window.layoutIfNeeded()
+        let content = window.contentRect(forFrameRect: window.frame).size
+        // 分隔条不占宽度（thin），两栏加起来就是内容宽度。
+        XCTAssertEqual(content.width, 140 + 300, accuracy: 0.5)
+        XCTAssertEqual(controller.view.bounds.width, 300, accuracy: 0.5)
+        XCTAssertEqual(controller.view.bounds.height, 150, accuracy: 0.5)
+        XCTAssertGreaterThan(content.height, 150, "plus the titlebar above the terminal")
+    }
+
+    /// Drawn 时没有 split view，SET_MIN_SIZE 照旧设窗口的 contentMinSize。
+    func testDrawnKeepsTheViewAsTheContent() {
+        let drawn = TerminalWindowController(
+            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .drawn)
+        defer { drawn.detach() }
+        XCTAssertNil(drawn.chromeController)
+        XCTAssertTrue(drawn.window.contentView === drawn.view)
+        var effect = kelp_effect_s()
+        effect.tag = KELP_EFFECT_SET_MIN_SIZE.rawValue
+        effect.data.size = kelp_size_s(w: 300, h: 150)
+        XCTAssertTrue(drawn.handle(effect: effect))
+        XCTAssertEqual(drawn.window.contentMinSize, NSSize(width: 300, height: 150))
+    }
+}
