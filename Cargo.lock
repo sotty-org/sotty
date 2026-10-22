@@ -1103,6 +1103,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kelp-alloc"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "kelp-app"
 version = "0.1.0"
 dependencies = [
@@ -1110,6 +1117,7 @@ dependencies = [
  "arboard",
  "env_logger",
  "kelp-agents",
+ "kelp-alloc",
  "kelp-appcore",
  "kelp-core",
  "kelp-import",
@@ -1174,6 +1182,7 @@ name = "kelp-ffi"
 version = "0.1.0"
 dependencies = [
  "env_logger",
+ "kelp-alloc",
  "kelp-appcore",
  "kelp-core",
  "kelp-render",

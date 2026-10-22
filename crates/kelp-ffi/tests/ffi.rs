@@ -405,10 +405,12 @@ esac
         quitting_asks_only_while_something_runs(&env);
         the_display_link_draws_on_while_the_sidebar_slides(&env);
         ime_text_reaches_the_shell(&env);
+        live_resize_holds_the_grid_until_the_drag_ends(&env);
         menus_and_text_queries(&env);
         quit_from_the_menu_asks_once(&env);
         drops_paste_escaped_paths_and_text(&env);
         native_tabs_through_the_c_abi(&env);
+        settings_through_the_c_abi(&env);
         reduce_transparency_turns_the_background_opaque(&env);
         entry_rejects_a_held_terminal_lock();
 
@@ -418,6 +420,125 @@ esac
         assert!(!home.join(".config").exists(), "wrote under ~/.config");
         assert!(!home.join(".local").exists(), "wrote under ~/.local");
         println!("ffi: ok");
+    }
+
+    /// 取回 kelp_config_* 返回的 JSON 并释放。{NULL, 0} 是 None。
+    fn config_json(s: KelpString) -> Option<serde_json::Value> {
+        if s.ptr.is_null() {
+            assert_eq!(s.len, 0);
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(s.ptr, s.len) }.to_vec();
+        unsafe { kelp_string_free(s) };
+        Some(serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn config_event(app: *mut App, event: &[u8]) -> Option<serde_json::Value> {
+        let event = CString::new(event).unwrap();
+        config_json(unsafe { kelp_config_event(app, event.as_ptr()) })
+    }
+
+    /// 设置窗口（kelp_config_*）：改设置写进 argv_json 给的配置目录；"Open Settings File" 在
+    /// 调用返回前派发 OPEN_TEXT_EDITOR；open 之前、close 之后、认不出的事件都返回 {NULL, 0}。
+    fn settings_through_the_c_abi(env: &Env) {
+        let config = env.root.join("config-settings");
+        let args = CString::new(
+            serde_json::json!({
+                "config_dir": config,
+                "state_dir": env.root.join("state-settings"),
+                "paths": {
+                    "resources_dir": env.root.join("res"),
+                    "cli_path": env.root.join("bin/kelp-cli"),
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let app = new_app_with(&args);
+        let file = config.join("config.toml");
+        let set = br#"{"action":"set","key":"font.size","value":15}"#;
+        assert_eq!(config_event(app, set), None, "an event before open");
+        assert!(!file.exists());
+
+        let opened = config_json(unsafe { kelp_config_open(app) }).unwrap();
+        assert!(opened["pages"].as_array().is_some_and(|p| !p.is_empty()));
+        assert_eq!(opened["problem"], serde_json::Value::Null);
+
+        let after = config_event(app, set).unwrap();
+        assert_ne!(after, opened);
+        assert_eq!(after["notice"], serde_json::Value::Null);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("size = 15"), "{text}");
+        assert_eq!(
+            config_event(app, br#"{"action":"refresh"}"#),
+            Some(after),
+            "refresh reads the file back"
+        );
+
+        assert_eq!(config_event(app, br#"{"action":"no_such_action"}"#), None);
+        assert_eq!(config_event(app, b"not json"), None);
+        assert_eq!(config_event(app, b"{\"action\":\"\xff\"}"), None);
+        assert_eq!(
+            config_json(unsafe { kelp_config_event(app, std::ptr::null()) }),
+            None
+        );
+
+        // OPEN_TEXT_EDITOR 的效果回调里调回 kelp_config_*：派发时设置的状态已经放开了。只调一次，
+        // 不然回调里的 open_settings_file 又派发 OPEN_TEXT_EDITOR，一直递归下去。
+        take_seen();
+        let nested = std::rc::Rc::new(RefCell::new(None));
+        let out = nested.clone();
+        let mut once = true;
+        set_hook(move |seen| {
+            if seen.tag == EFFECT_OPEN_TEXT_EDITOR && std::mem::take(&mut once) {
+                let refreshed = config_event(app, br#"{"action":"refresh"}"#);
+                let reopened = config_json(unsafe { kelp_config_open(app) });
+                *out.borrow_mut() = Some((refreshed, reopened));
+            }
+        });
+        assert_eq!(
+            config_event(app, br#"{"action":"open_settings_file"}"#),
+            None
+        );
+        clear_hook();
+        let tags: Vec<u32> = take_seen().iter().map(|s| s.tag).collect();
+        assert_eq!(tags, [EFFECT_OPEN_TEXT_EDITOR]);
+        let (refreshed, reopened) = nested.take().expect("the hook ran");
+        assert!(refreshed.is_some(), "refresh from the effect callback");
+        assert!(
+            reopened.is_some(),
+            "kelp_config_open from the effect callback"
+        );
+
+        // 开着时再 kelp_config_open 换成新的一次：备份过的标记清零，下一次写又备份。
+        let backup = config.join(kelp_appcore::settings::BACKUP_NAME);
+        assert!(!backup.exists(), "the first write had no file to back up");
+        config_event(app, br#"{"action":"set","key":"font.size","value":16}"#).unwrap();
+        config_event(app, br#"{"action":"set","key":"font.size","value":17}"#).unwrap();
+        let backed = std::fs::read_to_string(&backup).unwrap();
+        assert!(
+            backed.contains("size = 15"),
+            "only the first write backs up: {backed}"
+        );
+        config_json(unsafe { kelp_config_open(app) }).unwrap();
+        config_event(app, br#"{"action":"set","key":"font.size","value":18}"#).unwrap();
+        let backed = std::fs::read_to_string(&backup).unwrap();
+        assert!(
+            backed.contains("size = 17"),
+            "open again backs up again: {backed}"
+        );
+
+        unsafe { kelp_config_close(app) };
+        assert_eq!(config_event(app, set), None, "an event after close");
+        // 再打开是新的一次，读的是文件里的值。
+        let reopened = config_json(unsafe { kelp_config_open(app) }).unwrap();
+        assert_eq!(
+            reopened["pages"],
+            config_event(app, br#"{"action":"refresh"}"#).unwrap()["pages"]
+        );
+        unsafe { kelp_config_close(app) };
+        unsafe { kelp_app_free(app) };
+        take_seen();
     }
 
     /// 设了它的子进程只跑 [`call_while_holding_a_terminal_lock`]。
@@ -1089,6 +1210,40 @@ esac
         let replies: Vec<_> = seen.iter().filter_map(|s| s.ok).collect();
         assert_eq!(replies, [true], "{seen:?}");
         unsafe { kelp_app_free(app) };
+        drop(layer);
+    }
+
+    /// 拖窗口边缘：开始时不要帧（下一次 kelp_window_resize 当场画），结束时要一帧，网格回到居中的
+    /// 位置。状态没变时什么也不发；NULL 窗口什么也不做。
+    fn live_resize_holds_the_grid_until_the_drag_ends(env: &Env) {
+        let app = new_app_with(&env.args);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let layer = CAMetalLayer::new();
+        let win = layer_window(app, &layer, 0x5a);
+        titlebar(win);
+        let frames = || {
+            take_seen()
+                .iter()
+                .filter(|s| s.tag == EFFECT_REQUEST_FRAME && s.win_ud == 0x5a)
+                .count()
+        };
+        unsafe {
+            kelp_window_resize(win, 400.0, 250.0, 2.0);
+            frames();
+            kelp_window_live_resize(win, true);
+            assert_eq!(frames(), 0, "the next resize draws");
+            kelp_window_resize(win, 411.0, 263.0, 2.0);
+            frames();
+            kelp_window_live_resize(win, true);
+            assert_eq!(frames(), 0, "unchanged");
+            kelp_window_live_resize(win, false);
+            assert_eq!(frames(), 1, "redraws centered");
+            kelp_window_live_resize(win, false);
+            assert_eq!(frames(), 0, "unchanged");
+            kelp_window_live_resize(null_mut(), true);
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
         drop(layer);
     }
 

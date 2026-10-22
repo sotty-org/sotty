@@ -221,16 +221,6 @@ status = "decided"
 found_by = "M1 审查"
 
 [[divergence]]
-id = "selection-fully-pruned-reexpands"
-sequence = '双击（Word）或三击（Line）选中一段，之后输出把选区两头所在的行都从 scrollback 修剪掉'
-ghostty = "【推断，复查员读代码】选区只存两个已经扩展好的 pin，被淘汰页上的 pin 挪到新第一页的左上角，两头都挪过去以后只剩 (0,0) 一格"
-alacritty = "未比较"
-kelp = "own"
-reason = "kelp 存的是原始端点，每次按种类重新扩展：两头都夹到最早一行行首以后，Word 选区变成那一行开头的词，Line 选区变成第一个逻辑行（连同软换行接下去的行）。只有一头被修剪时，夹过去的那头再扩展还是行首，和 libghostty 一致。整个选区都被修剪掉时两边的结果都没什么用，不为它改存储方式（orchestrator 定，用户可推翻）"
-status = "decided"
-found_by = "dev/kelp-vt-selection 复查（读代码）"
-
-[[divergence]]
 id = "color-spec-formats"
 sequence = '\e]11;DarkSlateGray\a'
 ghostty = "颜色写法支持 X11 颜色名（rgb.txt，约 750 个）和 rgbi:（0–1 的小数）"
@@ -466,6 +456,86 @@ sequence = '在折成几千行的长词（压缩过的 JSON 之类）中间双�
 ghostty = "selectWord 沿着软换行一直扩到词的两头，没有上限"
 alacritty = "未比较"
 kelp = "own"
-reason = "kelp 往前、往后各最多扫 64Ki 格那么多行（至少一整屏，selection.rs WORD_MAX_CELLS），限住双击和拖动时持锁的时间：【事实】release 构建，5000 行的长词上双击 p50 约 110 µs、p99 低于 300 µs（examples/word_select_bench.rs，80x24 和 400x120）。普通 URL、路径远小于这个上限，和 libghostty 一样整个选中（words.rs word_bounds_match_libghostty）"
+reason = "kelp 往前、往后各最多扫 64Ki 格那么多行（至少一整屏，selection.rs WORD_MAX_CELLS），限住双击和拖动时持锁的时间：【事实】release 构建，5000 行的长词上双击 p50 约 110 µs、p99 约 150–330 µs，看负载（examples/word_select_bench.rs，80x24 和 400x120）。普通 URL、路径远小于这个上限，和 libghostty 一样整个选中（words.rs word_bounds_match_libghostty）"
 status = "decided"
 found_by = "orchestrator 要求（A6）"
+
+[[divergence]]
+id = "line-select-max-rows"
+sequence = '在折成几万行的长行中间三击'
+ghostty = "selectLine 沿着软换行一直扩到逻辑行的两头，没有上限"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp 往上、往下各最多扫 64Ki 行（selection.rs LINE_MAX_ROWS），两端在三击、拖动时算一次，之后跟着内容走，快照不再扩展（和 word-select-max-cells 同一个办法）。【事实】release 构建，折成 5000 行的长行上：三击 p50 2.3–3.5 µs；带选区的快照和没有选区时一样，80x24 约 5.2 µs、400x120 约 131 µs，原来每帧都重新扩展，是 23 µs 和 184–187 µs（examples/word_select_bench.rs，三次）。超过上限的行只选中点击处上下各 64Ki 行（tests.rs line_selection_stops_after_max_rows）"
+status = "decided"
+found_by = "orchestrator 要求（A6 复查）"
+
+[[divergence]]
+id = "xtgettcap-caps"
+sequence = '\eP+q544E\e\\（查 TN），以及别的能力名'
+ghostty = "按 xterm-ghostty 的条目回答（terminfo/Source.zig 的 xtgettcapMap），TN 回嵌入方配置的名字，没配置时不回"
+alacritty = "不支持 DCS"
+kelp = "own"
+reason = "Kelp 的 TERM 是 xterm-256color：TN 回 xterm-256color，其余只回有程序会查的名字和 kelp-vt 真正支持的扩展能力，值见 terminal/tcap.rs，理由见 docs/research/terminfo.md §2.3。两边一致的部分：每个名字单独一条应答，不认识的名字、格式错的请求都不回（tests/dcs.rs xtgettcap_unknown_names_are_skipped）"
+status = "decided"
+found_by = "A1（tests/dcs.rs）"
+
+[[divergence]]
+id = "xtgettcap-duplicate-names"
+sequence = '\eP+q<Setulc 的十六进制>;<同一个>;...\e\\（1 MiB 的请求塞满同一个名字）'
+ghostty = "每个名字都答一条，重复的也答"
+alacritty = "不支持 DCS"
+kelp = "own"
+reason = "同一条请求里每个名字只答一次，一条请求的应答最多是整张表各一条（不到 1.4 KB）。按 libghostty 的做法，1 MiB 的请求能换来约 11.8 MB 的应答（ac7 实测放大 11 倍）；这里只挡一条请求里的重复；很多条请求各问一次（ac7 实测 58254 条 DCS + q Setulc ST，1 MiB 换来 8.5 MB 应答）由 kelp-term 的待写应答上限挡（io.rs MAX_PENDING_REPLIES，1 MiB，超出的整批丢掉）。程序不会重复问同一个名字，正常使用看不出差别（terminal/tests.rs xtgettcap_answers_each_name_once_per_request）"
+status = "decided"
+found_by = "ac7 复查 A1"
+
+[[divergence]]
+id = "cursor-blink-default"
+sequence = '\e[2 q\e[0 q（以及 RIS、DECSTR）'
+ghostty = "有默认闪烁这个输入（default_cursor_blink，嵌入方配置，默认 false）。DECSCUSR 0、RIS、DECSTR 都回到配置的默认形状和默认闪烁"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp-vt 没有默认闪烁这个输入：启动时、RIS、DECSTR、DECSCUSR 0 之后都是配置的默认形状加不闪，和 libghostty 在默认配置下的行为一样（tests/dcs.rs decscusr-0）。[cursor] blink 是 kelp-appcore 里的总开关，关掉时程序要求闪也不闪，不是默认闪烁。启动时就闪会改变用户看到的默认行为，没做（orchestrator 2026-10-22 定）"
+status = "decided"
+found_by = "A1（tests/dcs.rs decscusr-0）"
+
+[[divergence]]
+id = "cursor-blink-mode-12"
+sequence = '\e[?12h、\e[?12l，之后 \eP$q q\e\\'
+ghostty = "?12h/l 打开、关掉光标闪烁，DECRQSS 的 ' q' 跟着变"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp-vt 的模式 12 只记录（DECRQM 能查到），闪烁只由 DECSCUSR 决定。没有程序因此出问题的报告，以后需要再改"
+status = "decided"
+found_by = "A1（读 libghostty Terminal.zig 的 setCursorStyle 时发现）"
+
+[[divergence]]
+id = "apc-limit-size"
+sequence = '一条 70 MiB 的 \e_Ga=t,...;<base64>\e\\（默认图片总上限）'
+ghostty = "每条 kitty APC 的正文最多 65 MiB（apc.zig 的 defaultMaxBytes，C API 改不了），超过的整条静默丢掉"
+alacritty = "不支持 kitty graphics"
+kelp = "own"
+reason = "kelp 的单条上限按图片总上限换算（Graphics::max_apc_bytes，总上限 4/3 倍再加 4 KiB，默认约 427 MiB），超过的同样整条静默丢掉。边收边解，单条 APC 再长，也只占解出来的那份内存。所以单条上限不需要另外收紧，一条 APC 发完的 8192² RGBA 也收得下。两边都超的时候行为一致（tests/apc_limit.rs）"
+status = "decided"
+found_by = "orchestrator 要求核对（tests/apc_limit.rs kelp_takes_longer_apcs_by_default）"
+
+[[divergence]]
+id = "apc-oversized-chunk"
+sequence = '分块传输 m=1 的中间一块超过单条上限，后面接着 m=0'
+ghostty = "只丢超长的这一块，传输接着收；剩下的数据刚好够时存下一张缺了一块的图并回 OK，否则回 EINVAL: invalid data"
+alacritty = "不支持 kitty graphics"
+kelp = "own"
+reason = "kelp 边收边解，前面的块已经解进去了、退不回来，所以整个传输作废，后面的块当成新的传输（没有宽高，回 EINVAL: dimensions required）。这样不会存下缺了一块、内容错了却回 OK 的图（tests/apc_limit.rs an_oversized_chunk_voids_the_transfer_in_kelp_only；kelp 这边的单元测试是 oversized_streamed_apc_is_dropped）"
+status = "decided"
+found_by = "orchestrator 要求核对（tests/apc_limit.rs）"
+
+[[divergence]]
+id = "title-stack"
+sequence = '\e[22;0t\e]2;nvim\a\e[23;0t'
+ghostty = "解析 CSI 22/23 t，但没实现（termio/stream_handler.zig 归在 Unimplemented），标题停在 nvim"
+alacritty = "未比较"
+kelp = "own"
+reason = "照 xterm 实现标题栈：Neovim 设标题前入栈、退出时出栈，不实现的话 tab 标题会一直停在 Neovim 设的值上。最多 10 层，满了丢最老的；第二个参数支持 0 和 2：入栈存哪些看入栈的参数，出栈恢复哪些看出栈自己的参数（23;2 只恢复窗口标题），没存的不动；1 和第三个参数忽略，所以 Vim（用 22;1、23;1 存取 icon 标题）退出时 icon 标题不恢复，kelp-appcore 不显示 icon 标题，用户看不出来。xterm 出栈时这一层缺的标题会往下一层找（misc.c xtermPopTitle 的 TryHigher），Kelp 没做，缺的就不动；栈里存设没设过，出栈回到没设过时标题清空，app 退回后备的名字；恢复的和当前一样时不推事件；栈空时出栈什么都不做；RIS 清空栈。WezTerm 也没实现。libghostty 不实现，所以没有差分测试，单元测试见 terminal/tests.rs 的 title_*"
+status = "decided"
+found_by = "orchestrator 定的下一项（2026-10-22）"

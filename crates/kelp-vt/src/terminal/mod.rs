@@ -2,6 +2,7 @@
 //!
 //! 解析器和状态分开放：`Parser::advance(&mut State, bytes)`，`State` 实现 `Perform`。
 
+mod dcs;
 mod dispatch;
 mod keys;
 mod links;
@@ -13,6 +14,7 @@ mod screen;
 mod selection;
 mod snapshot;
 mod status;
+mod tcap;
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +52,8 @@ pub(crate) struct State {
     default_palette: Palette,
     title: String,
     icon_title: String,
+    /// XTWINOPS 22/23 的标题栈，见 `title_stack_op`。
+    title_stack: Vec<dispatch::SavedTitle>,
     cwd: Option<String>,
     /// 和 `cwd` 同一条 OSC 7 里的主机名，见 `TerminalCore::cwd_host`。
     cwd_host: Option<String>,
@@ -104,6 +108,8 @@ pub(crate) struct State {
     /// 正在收的 APC（kitty graphics 的 `G...`）；超过上限后不再收，结束时整条丢弃。
     apc: Option<dispatch::Apc>,
     apc_overflow: bool,
+    /// 正在收的 DCS（XTGETTCAP、DECRQSS）。
+    dcs: Option<dcs::Dcs>,
 }
 
 /// OSC 133;A 的 `redraw=`：resize 之后 shell 会不会重画提示符（libghostty 的 `shell_redraws_prompt`，
@@ -392,6 +398,7 @@ impl Terminal {
                 default_palette: config.palette,
                 title: String::new(),
                 icon_title: String::new(),
+                title_stack: Vec::new(),
                 cwd: None,
                 cwd_host: None,
                 identity: config.identity,
@@ -423,6 +430,7 @@ impl Terminal {
                 graphics: Default::default(),
                 apc: None,
                 apc_overflow: false,
+                dcs: None,
             },
         }
     }
@@ -679,10 +687,11 @@ impl TerminalCore for Terminal {
             if let Some(s) = sel {
                 let first = screen.pages.first_stable();
                 let clamp = |p: (u64, u16)| if p.0 < first { (first, 0) } else { p };
-                let word = s.word.map(|(a, b)| [a, b]);
+                // 选行的两端 resize 以后重算（`relocate_line_ends`），不跟踪。
+                let word = s.ends.filter(|_| s.kind == SelectionKind::Word);
                 for (row, col) in [s.anchor, s.head]
                     .into_iter()
-                    .chain(word.into_iter().flatten())
+                    .chain(word.map(|(a, b)| [a, b]).into_iter().flatten())
                 {
                     let (row, col) = clamp((row, col));
                     tracked.push(Tracked { row, col });
@@ -712,8 +721,8 @@ impl TerminalCore for Terminal {
                 let end = |t: Tracked| (t.row, t.col.min(cols - 1));
                 sel.anchor = end(tracked[sel_at]);
                 sel.head = end(tracked[sel_at + 1]);
-                if sel.word.is_some() {
-                    sel.word = Some((end(tracked[sel_at + 2]), end(tracked[sel_at + 3])));
+                if s.kind == SelectionKind::Word && sel.ends.is_some() {
+                    sel.ends = Some((end(tracked[sel_at + 2]), end(tracked[sel_at + 3])));
                 }
                 // Block 选区在列数变了时清掉：reflow 之后矩形框住的是另一块内容
                 // （差异清单 block-selection-cleared-on-cols）。
@@ -764,6 +773,7 @@ impl TerminalCore for Terminal {
         st.top = 0;
         st.bottom = rows - 1;
         st.clear_prompt_for_redraw();
+        st.relocate_line_ends();
         // 列数变了，tab stop 重置成每 8 列一个，程序设过的都丢掉；只改行数时不动（libghostty 的
         // Terminal.resize 相同，§7 决定 3）。
         if st.tabs.len() != cols as usize {

@@ -20,6 +20,7 @@ use kelp_appcore::host::{
 use kelp_appcore::main_queue::{MainSender, Waker};
 use kelp_appcore::paths::Paths;
 use kelp_appcore::session::{MainMsg, Session};
+use kelp_appcore::settings::{self, SettingsWindow};
 use kelp_appcore::spec::CommandId;
 use kelp_appcore::tabbar::TabStatus;
 use kelp_appcore::tabs::TabId;
@@ -131,6 +132,10 @@ pub struct App {
     appearance_given: Cell<bool>,
     started: Cell<bool>,
     titlebar_given: Cell<bool>,
+    /// 配置文件，和 Session 的是同一个（kelp_app_new 给的目录，或者默认位置）。
+    config_path: Option<PathBuf>,
+    /// 开着的设置窗口（kelp_config_open 到 kelp_config_close 之间）。
+    settings: RefCell<Option<SettingsWindow>>,
 }
 
 /// `kelp_window_t`。只记着它属于哪个 App、编号和 `win_ud`。
@@ -174,8 +179,8 @@ impl App {
             Paths::from_host(args.resources_dir.as_deref(), args.cli_path.as_deref()),
             env!("CARGO_PKG_VERSION"),
         );
-        if let Some(path) = config_path {
-            session.set_config_path(path);
+        if let Some(path) = &config_path {
+            session.set_config_path(path.clone());
         }
         match &args.state_dir {
             Some(dir) => session.set_state_path(Some(dir.join("state.toml"))),
@@ -197,7 +202,46 @@ impl App {
             appearance_given: Cell::new(false),
             started: Cell::new(false),
             titlebar_given: Cell::new(false),
+            config_path,
+            settings: RefCell::default(),
         }
+    }
+
+    /// `kelp_config_open`：重新读配置、探测导入来源，旧的状态丢掉。返回整窗状态的 JSON。
+    pub fn config_open(&self) -> String {
+        let window = SettingsWindow::current(self.config_path.clone());
+        let view = window.view().to_string();
+        *self.settings.borrow_mut() = Some(window);
+        view
+    }
+
+    /// `kelp_config_event`：要刷新时返回新的整窗状态。"Open Settings File" 交给 Session，效果在
+    /// 返回前派发。事件的原文不进日志：里面可能有路径。
+    pub fn config_event(&self, json: &str) -> Option<String> {
+        let effect = {
+            let mut settings = self.settings.borrow_mut();
+            let Some(window) = settings.as_mut() else {
+                debug!("kelp_config_event before kelp_config_open; ignored");
+                return None;
+            };
+            match window.handle(json, std::time::SystemTime::now()) {
+                settings::Effect::Update => return Some(window.view().to_string()),
+                effect => effect,
+            }
+        };
+        match effect {
+            settings::Effect::OpenSettingsFile => {
+                self.call((), Session::open_settings_file);
+            }
+            settings::Effect::Ignore => debug!("kelp_config_event: unknown event; ignored"),
+            settings::Effect::Update => {}
+        }
+        None
+    }
+
+    /// `kelp_config_close`：窗口关了。
+    pub fn config_close(&self) {
+        self.settings.borrow_mut().take();
     }
 
     /// 借 Session 调 `f`。借不到说明是在同步回调（剪贴板）里调回了 `kelp_*`：debug 构建 panic，

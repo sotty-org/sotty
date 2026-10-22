@@ -135,9 +135,16 @@ impl Payload {
         self.received += n;
     }
 
-    /// 占着多少内存：解出来的数据，以及压缩时还没解压的字节。
+    /// 计入总上限的字节数：解出来的数据，加上压缩时还没解压的字节。这是上限的口径，不是实际占的
+    /// 内存：`raw_at` 之前已经解压过的字节还留在 `raw` 里（和剩下的一起放掉），`Vec` 多出来的容量也
+    /// 不算。
     pub(super) fn held(&self) -> usize {
-        self.data.len() + self.raw.len()
+        self.data.len() + self.raw.len() - self.raw_at
+    }
+
+    /// 解出来的数据有多长。
+    pub(super) fn decoded(&self) -> usize {
+        self.data.len()
     }
 
     /// base64 里有非法字符。
@@ -217,5 +224,50 @@ impl Payload {
             }
         }
         Ok(self.data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `o=z` 的 200 KiB 不压缩的数据（zlib 的 stored 块）。解压一步只用掉约 64 KiB 输入。
+    fn stored_zlib() -> (Vec<u8>, Vec<u8>) {
+        let mut x = 1u32;
+        let data: Vec<u8> = (0..200 << 10)
+            .map(|_| {
+                x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                (x >> 16) as u8
+            })
+            .collect();
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&data, 0);
+        (data, base64::encode(&z).into_bytes())
+    }
+
+    /// 放不下停下来时，还没解压的字节也占着内存，算进 `held`；腾出地方以后接着解完。
+    #[test]
+    fn held_counts_bytes_not_yet_inflated() {
+        let (data, text) = stored_zlib();
+        let mut p = Payload::new(true, true, Some(data.len()), 1 << 20);
+        assert!(!p.push(&text, 1));
+        assert!(p.raw.len() > p.raw_at, "停在中途，还有没解压的");
+        assert_eq!(p.held(), p.data.len() + p.raw.len() - p.raw_at);
+        assert!(p.resume(1 << 20));
+        assert_eq!(p.held(), data.len());
+        assert_eq!(p.finish().as_deref(), Ok(&data[..]));
+    }
+
+    /// 作废时放掉占着的内存，收尾报 EFBIG。
+    #[test]
+    fn exceed_releases_held_bytes() {
+        let (data, text) = stored_zlib();
+        let mut p = Payload::new(true, true, Some(data.len()), 1 << 20);
+        assert!(!p.push(&text, 1));
+        p.exceed();
+        assert_eq!(p.held(), 0);
+        assert_eq!(p.data.capacity() + p.raw.capacity() + p.step.capacity(), 0);
+        assert!(p.push(&text, 1), "作废以后只检查 base64");
+        assert_eq!(p.held(), 0);
+        assert_eq!(p.finish(), Err("EFBIG: image too large"));
     }
 }

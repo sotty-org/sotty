@@ -82,6 +82,320 @@ fn decrqm() {
     assert_eq!(replies(&mut t, "\x1b[4$p"), "\x1b[4;2$y");
 }
 
+fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02X}")).collect()
+}
+
+/// XTGETTCAP：每个认识的名字单独一条应答，名字照请求的大写十六进制回；不认识的、格式错的跳过。
+#[test]
+fn xtgettcap() {
+    let mut t = term();
+    let q = |names: &[&str]| {
+        let names: Vec<_> = names.iter().map(|n| hex(n)).collect();
+        format!("\x1bP+q{}\x1b\\", names.join(";"))
+    };
+    let ok = |name: &str, value: &str| format!("\x1bP1+r{}={}\x1b\\", hex(name), hex(value));
+    assert_eq!(replies(&mut t, &q(&["TN"])), ok("TN", "xterm-256color"));
+    assert_eq!(
+        replies(&mut t, &q(&["Co", "WHO", "colors"])),
+        ok("Co", "256") + &ok("colors", "256")
+    );
+    // 布尔能力不带 `=`。
+    assert_eq!(
+        replies(&mut t, &q(&["Tc", "RGB"])),
+        format!("\x1bP1+r{}\x1b\\\x1bP1+r{}\x1b\\", hex("Tc"), hex("RGB"))
+    );
+    assert_eq!(
+        replies(&mut t, &q(&["Ms"])),
+        ok("Ms", "\\E]52;%p1%s;%p2%s\\007")
+    );
+    // 小写十六进制也认，回的是大写。
+    assert_eq!(
+        replies(&mut t, "\x1bP+q544e\x1b\\"),
+        ok("TN", "xterm-256color")
+    );
+    // 故意不答的，和格式错的。
+    for bad in ["kbs", "Se", "Ss", "Enmg", "tn"] {
+        assert_eq!(replies(&mut t, &q(&[bad])), "", "{bad}");
+    }
+    for bad in ["", "544", "54GE", ";", "5;4E"] {
+        assert_eq!(
+            replies(&mut t, &format!("\x1bP+q{bad}\x1b\\")),
+            "",
+            "{bad:?}"
+        );
+    }
+    // 名单里的每一项都答。
+    for (name, _) in super::tcap::CAPS {
+        assert!(
+            replies(&mut t, &q(&[name])).starts_with(&format!("\x1bP1+r{}", hex(name))),
+            "{name}"
+        );
+    }
+    // 参数超过上限的整条丢掉（parser 标了 ignore）。
+    assert_eq!(
+        replies(
+            &mut t,
+            &format!("\x1bP{}+q{}\x1b\\", "1;".repeat(40), hex("TN"))
+        ),
+        ""
+    );
+    // 被 CAN 打断也照样答（和 libghostty 一样，unhook 就应答）。
+    assert_eq!(
+        replies(&mut t, &format!("\x1bP+q{}\x18", hex("TN"))),
+        ok("TN", "xterm-256color")
+    );
+}
+
+/// 超过 1 MiB 的 XTGETTCAP 整条丢掉，正好 1 MiB 的照常答。
+#[test]
+fn xtgettcap_over_the_limit_is_dropped() {
+    let mut t = term();
+    let long = format!("\x1bP+q{}{}\x1b\\", hex("TN"), ";".repeat((1 << 20) - 3));
+    assert_eq!(replies(&mut t, &long), "");
+    let just = format!("\x1bP+q{}{}\x1b\\", hex("TN"), ";".repeat((1 << 20) - 4));
+    assert_eq!(
+        replies(&mut t, &just),
+        format!("\x1bP1+r{}={}\x1b\\", hex("TN"), hex("xterm-256color"))
+    );
+}
+
+/// 同一条请求里重复的名字只答一次：1 MiB 的请求塞满同一个名字，应答还是一条；整张表各问两遍，
+/// 应答和各问一遍一样，不超过 1.4 KB。
+#[test]
+fn xtgettcap_answers_each_name_once_per_request() {
+    let mut t = term();
+    let one = replies(&mut t, &format!("\x1bP+q{}\x1b\\", hex("Setulc")));
+    let name = format!("{};", hex("Setulc"));
+    let many = name.repeat(((1 << 20) - 1) / name.len());
+    assert_eq!(replies(&mut t, &format!("\x1bP+q{many}\x1b\\")), one);
+
+    let names: Vec<_> = super::tcap::CAPS.iter().map(|(n, _)| hex(n)).collect();
+    let all = replies(&mut t, &format!("\x1bP+q{}\x1b\\", names.join(";")));
+    let twice = format!("{0};{0}", names.join(";"));
+    assert_eq!(replies(&mut t, &format!("\x1bP+q{twice}\x1b\\")), all);
+    assert!(all.len() < 1400, "{}", all.len());
+    // 下一条请求重新算。
+    assert_eq!(
+        replies(&mut t, &format!("\x1bP+q{}\x1b\\", hex("Setulc"))),
+        one
+    );
+}
+
+/// `tparm` 的参数。
+#[derive(Clone)]
+enum Param {
+    Int(i64),
+    Str(&'static str),
+}
+
+/// 只实现能力表里用到的 tparm：`%p` `%d` `%s` `%{n}` `%i` 算术、`%? %t %e %;`。转义只认 `\E`
+/// 和三位八进制。
+fn tparm(src: &str, params: &[Param]) -> Vec<u8> {
+    use Param::{Int, Str};
+    let mut b = Vec::new();
+    let s = src.as_bytes();
+    let mut i = 0;
+    while i < s.len() {
+        match (s[i], s.get(i + 1)) {
+            (b'\\', Some(b'E')) => {
+                b.push(0x1b);
+                i += 2;
+            }
+            (b'\\', Some(b'0'..=b'7')) => {
+                b.push(u8::from_str_radix(&src[i + 1..i + 4], 8).unwrap());
+                i += 4;
+            }
+            (c, _) => {
+                b.push(c);
+                i += 1;
+            }
+        }
+    }
+    // 跳到同一层的 `%e`（`to_else`）或 `%;`。
+    let skip = |mut i: usize, to_else: bool| {
+        let mut depth = 0;
+        while i + 1 < b.len() {
+            if b[i] != b'%' {
+                i += 1;
+                continue;
+            }
+            i += 2;
+            match b[i - 1] {
+                b'?' => depth += 1,
+                b';' if depth == 0 => return i,
+                b';' => depth -= 1,
+                b'e' if depth == 0 && to_else => return i,
+                _ => {}
+            }
+        }
+        i
+    };
+    let mut params = params.to_vec();
+    let mut stack = Vec::new();
+    let int = |p: Option<Param>| match p {
+        Some(Int(v)) => v,
+        _ => panic!("要整数"),
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let c = b[i + 1];
+        i += 2;
+        match c {
+            b'p' => {
+                stack.push(params[(b[i] - b'1') as usize].clone());
+                i += 1;
+            }
+            b'd' => out.extend(int(stack.pop()).to_string().bytes()),
+            b's' => match stack.pop() {
+                Some(Str(s)) => out.extend(s.bytes()),
+                _ => panic!("要字符串"),
+            },
+            b'{' => {
+                let end = i + b[i..].iter().position(|&x| x == b'}').unwrap();
+                let n = std::str::from_utf8(&b[i..end]).unwrap().parse().unwrap();
+                stack.push(Int(n));
+                i = end + 1;
+            }
+            b'/' | b'&' | b'-' | b'+' => {
+                let (y, x) = (int(stack.pop()), int(stack.pop()));
+                stack.push(Int(match c {
+                    b'/' => x / y,
+                    b'&' => x & y,
+                    b'-' => x - y,
+                    _ => x + y,
+                }));
+            }
+            b'i' => {
+                for p in params.iter_mut().take(2) {
+                    if let Int(v) = p {
+                        *v += 1;
+                    }
+                }
+            }
+            b'?' | b';' => {}
+            b't' if int(stack.pop()) == 0 => i = skip(i, true),
+            b't' => {}
+            b'e' => i = skip(i, false),
+            _ => panic!("不支持 %{}", c as char),
+        }
+    }
+    out
+}
+
+/// 能力表的值展开以后喂回 kelp-vt，效果和能力的含义一致；应答解回来和表一致。
+#[test]
+fn xtgettcap_values_work_when_fed_back() {
+    use Param::{Int, Str};
+    use kelp_core::{ClipboardKind, ColorKind};
+    let unhex = |h: &str| -> String {
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap() as char)
+            .collect()
+    };
+    let mut t = term();
+    for (name, value) in super::tcap::CAPS {
+        let r = replies(&mut t, &format!("\x1bP+q{}\x1b\\", hex(name)));
+        let body = r
+            .strip_prefix("\x1bP1+r")
+            .unwrap()
+            .strip_suffix("\x1b\\")
+            .unwrap();
+        let (k, v) = match body.split_once('=') {
+            Some((k, v)) => (k, Some(unhex(v))),
+            None => (body, None),
+        };
+        assert_eq!(unhex(k), *name);
+        assert_eq!(v.as_deref(), *value, "{name}");
+    }
+    let cap = |name: &str| {
+        let (_, v) = super::tcap::CAPS.iter().find(|(n, _)| *n == name).unwrap();
+        v.unwrap()
+    };
+    let feed = |t: &mut Terminal, b: &[u8]| t.advance(b, Instant::now());
+
+    feed(&mut t, &tparm(cap("setrgbf"), &[Int(10), Int(20), Int(30)]));
+    feed(&mut t, &tparm(cap("setrgbb"), &[Int(1), Int(2), Int(255)]));
+    let pen = &t.st.screen().cursor.pen;
+    assert!(matches!(pen.fg.kind(), ColorKind::Rgb(c) if (c.r, c.g, c.b) == (10, 20, 30)));
+    assert!(matches!(pen.bg.kind(), ColorKind::Rgb(c) if (c.r, c.g, c.b) == (1, 2, 255)));
+
+    for n in 0..=5 {
+        feed(&mut t, b"\x1b[0m");
+        feed(&mut t, &tparm(cap("Smulx"), &[Int(n)]));
+        assert_eq!(t.st.screen().cursor.pen.flags.underline() as i64, n);
+    }
+
+    feed(&mut t, &tparm(cap("Setulc"), &[Int(0x0a141e)]));
+    let ul = t.st.screen().cursor.pen.underline_color.kind();
+    assert!(matches!(ul, ColorKind::Rgb(c) if (c.r, c.g, c.b) == (10, 20, 30)));
+
+    feed(&mut t, &tparm(cap("Sync"), &[Int(1)]));
+    assert_eq!(replies(&mut t, "\x1b[?2026$p"), "\x1b[?2026;1$y");
+    feed(&mut t, &tparm(cap("Sync"), &[Int(2)]));
+    assert_eq!(replies(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
+
+    // hpa 的参数从 0 数。
+    feed(&mut t, b"\x1b[3;1H");
+    feed(&mut t, &tparm(cap("hpa"), &[Int(4)]));
+    assert_eq!(replies(&mut t, "\x1b[6n"), "\x1b[3;5R");
+
+    let mut t = term();
+    feed(&mut t, b"A\r\nB\r\nC");
+    feed(&mut t, &tparm(cap("indn"), &[Int(2)]));
+    assert_eq!(row0_texts(&mut t), ["C"]);
+
+    let s = tparm(cap("Ms"), &[Str("c"), Str("aGk=")]);
+    assert_eq!(
+        events(&mut term(), &s),
+        [TermEvent::ClipboardStore {
+            kind: ClipboardKind::Clipboard,
+            data: b"hi".to_vec(),
+        }]
+    );
+}
+
+/// DECRQSS。SGR 的写法由 kelp-vt-difftest 对照 libghostty；这里核对其余几项和不认识的。
+#[test]
+fn decrqss() {
+    let mut t = term();
+    let q = |s: &str| format!("\x1bP$q{s}\x1b\\");
+    let ok = |s: &str| format!("\x1bP1$r{s}\x1b\\");
+    assert_eq!(replies(&mut t, &q("m")), ok("0m"));
+    assert_eq!(
+        replies(&mut t, &format!("\x1b[1;4:3;38;5;200m{}", q("m"))),
+        ok("0;1;4:3;38:5:200m")
+    );
+    assert_eq!(replies(&mut t, &q("r")), ok("1;5r"));
+    assert_eq!(replies(&mut t, &format!("\x1b[2;4r{}", q("r"))), ok("2;4r"));
+    assert_eq!(replies(&mut t, &q("s")), "\x1bP0$r\x1b\\");
+    assert_eq!(
+        replies(&mut t, &format!("\x1b[?69h{}", q("s"))),
+        ok("1;20s")
+    );
+    assert_eq!(replies(&mut t, &q(" q")), ok("2 q"));
+    set_default_shape(&mut t, CursorShape::Bar);
+    assert_eq!(replies(&mut t, &q(" q")), ok("6 q"));
+    assert_eq!(replies(&mut t, &format!("\x1b[3 q{}", q(" q"))), ok("3 q"));
+    for bad in ["", "x", "q", "mm"] {
+        assert_eq!(replies(&mut t, &q(bad)), "\x1bP0$r\x1b\\", "{bad:?}");
+    }
+    // 超过两个字节的整条不答。
+    assert_eq!(replies(&mut t, &q("foo")), "");
+    // 别的 DCS（sixel、tmux 透传）不答，也不影响后面。
+    assert_eq!(
+        replies(&mut t, "\x1bPqsixel\x1b\\\x1bP1000p\x1b\\\x1b[5n"),
+        "\x1b[0n"
+    );
+}
+
 /// DEC 2027 默认开；DECSTR 不复位它（libghostty 也一样，DECSTR 只复位 softReset 里列出的那些），
 /// RIS 回到默认的开。
 #[test]
@@ -150,6 +464,103 @@ fn claude_probe_sequence() {
     let mut snap = RenderSnapshot::default();
     t.snapshot(&mut snap);
     assert!(snap.images.is_empty());
+}
+
+/// XTWINOPS 22/23 只关心标题事件。
+fn title_events(t: &mut Terminal, input: &str) -> Vec<TermEvent> {
+    let mut ev = events(t, input.as_bytes());
+    ev.retain(|e| matches!(e, TermEvent::Title(_) | TermEvent::IconTitle(_)));
+    ev
+}
+
+/// 像 Neovim 那样：shell 还没设过标题时入栈，设标题，退出时出栈。回到"没设过"：标题清空（app
+/// 退回后备的名字），不是留着 nvim 的标题。
+///
+/// 栈里"没设过"存成 None。现在把它改成存空串测不出来（等价变异）：kelp-vt 的空标题就是没设过，
+/// app 收到空标题也退回后备的名字。类型上分开，是为了以后区分空标题和没设过时不用改栈。
+#[test]
+fn title_pop_returns_to_never_set() {
+    use TermEvent::{IconTitle, Title};
+    let mut t = term();
+    assert_eq!(title_events(&mut t, "\x1b[22;0;0t"), []);
+    assert_eq!(
+        title_events(&mut t, "\x1b]2;nvim\x07"),
+        [Title("nvim".into())]
+    );
+    assert_eq!(title_events(&mut t, "\x1b[23;0;0t"), [Title(String::new())]);
+    assert_eq!(t.title(), "");
+    // OSC 0 设了两种标题，入栈两种都存，出栈两种都恢复。
+    title_events(&mut t, "\x1b]0;zsh\x07");
+    title_events(&mut t, "\x1b[22;0t\x1b]0;vim\x07");
+    assert_eq!(
+        title_events(&mut t, "\x1b[23;0t"),
+        [IconTitle("zsh".into()), Title("zsh".into())]
+    );
+    assert_eq!(t.title(), "zsh");
+}
+
+/// 恢复的和当前一样时不推事件；栈空的时候出栈什么都不做。
+#[test]
+fn title_pop_is_quiet_when_nothing_changes() {
+    let mut t = term();
+    title_events(&mut t, "\x1b]2;zsh\x07");
+    assert_eq!(title_events(&mut t, "\x1b[22;2t\x1b[23;2t"), []);
+    assert_eq!(title_events(&mut t, "\x1b[23;0t\x1b[23;2t"), []);
+    assert_eq!(t.title(), "zsh");
+}
+
+/// 栈最多 10 层，满了丢最老的；RIS 清空栈。
+#[test]
+fn title_stack_keeps_the_newest_ten() {
+    let mut t = term();
+    for n in 0..12 {
+        title_events(&mut t, &format!("\x1b]2;t{n}\x07\x1b[22;2t"));
+    }
+    for n in (2..12).rev() {
+        title_events(&mut t, "\x1b]2;other\x07");
+        assert_eq!(
+            title_events(&mut t, "\x1b[23;2t"),
+            [TermEvent::Title(format!("t{n}"))]
+        );
+    }
+    title_events(&mut t, "\x1b]2;other\x07");
+    assert_eq!(title_events(&mut t, "\x1b[23;2t"), [], "只留了 10 层");
+
+    title_events(&mut t, "\x1b[22;2t\x1bc\x1b]2;after\x07");
+    assert_eq!(title_events(&mut t, "\x1b[23;2t"), [], "RIS 清空了栈");
+    assert_eq!(t.title(), "after");
+}
+
+/// 只入栈窗口标题（22;2）时出栈不动 icon 标题；出栈恢复哪些看出栈自己的参数（23;2 只恢复窗口
+/// 标题）；1（只有 icon 标题）、指定栈位置的第三个参数、多余的参数都忽略；只写 22 当作 22;0。
+#[test]
+fn title_stack_parameters() {
+    use TermEvent::{IconTitle, Title};
+    for pop in ["\x1b[23;2t", "\x1b[23;0t"] {
+        let mut t = term();
+        title_events(&mut t, "\x1b]0;a\x07\x1b[22;2t\x1b]0;b\x07");
+        assert_eq!(title_events(&mut t, pop), [Title("a".into())], "{pop:?}");
+        assert_eq!(t.st.icon_title, "b");
+    }
+
+    let mut t = term();
+    title_events(&mut t, "\x1b]0;a\x07\x1b[22;0t\x1b]0;b\x07");
+    assert_eq!(title_events(&mut t, "\x1b[23;2t"), [Title("a".into())]);
+    assert_eq!(t.st.icon_title, "b", "23;2 不恢复 icon 标题");
+    assert_eq!(title_events(&mut t, "\x1b[23;0t"), [], "这一层已经出栈了");
+
+    for ignored in ["\x1b[22;1t", "\x1b[22;0;3t", "\x1b[22;0;0;0t"] {
+        let mut t = term();
+        title_events(&mut t, &format!("\x1b]0;a\x07{ignored}\x1b]0;b\x07"));
+        assert_eq!(title_events(&mut t, "\x1b[23;0t"), [], "{ignored:?}");
+    }
+
+    let mut t = term();
+    title_events(&mut t, "\x1b]0;a\x07\x1b[22t\x1b]0;b\x07");
+    assert_eq!(
+        title_events(&mut t, "\x1b[23t"),
+        [IconTitle("a".into()), Title("a".into())]
+    );
 }
 
 #[test]
@@ -966,6 +1377,56 @@ fn word_selection_stops_after_max_cells() {
     assert!(word.ends_with(&text));
 }
 
+/// 往后也最多扫 `WORD_MAX_CELLS` 格那么多行；屏幕很宽、这些格子不到一屏时，至少扫一整屏。
+#[test]
+fn word_selection_scans_forward_and_at_least_a_screen() {
+    use super::selection::WORD_MAX_CELLS;
+    use kelp_core::{SelectionKind::Word, ViewportScroll};
+    let letters =
+        |n: usize| -> String { (0..n).map(|i| (b'a' + (i % 26) as u8) as char).collect() };
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 100 << 20,
+        ..config()
+    });
+    let max_rows = WORD_MAX_CELLS / 20;
+    let word = letters((max_rows + 50) * 20);
+    t.advance(format!("{word}\r\n$ ").as_bytes(), Instant::now());
+    // 视口第 0 行是词的第一行。
+    t.scroll_viewport(ViewportScroll::Top);
+    let text = select(&mut t, (0, 5), (0, 5), Word).unwrap();
+    assert_eq!(text.len(), (max_rows + 1) * 20);
+    assert!(word.starts_with(&text));
+
+    // 1000x100：64Ki 格只有 65 行，不到一屏。
+    let (cols, rows) = (1000, 100);
+    assert!(WORD_MAX_CELLS / cols < rows);
+    let mut t = Terminal::new(TermConfig {
+        size: GridSize {
+            cols: cols as u16,
+            rows: rows as u16,
+            ..config().size
+        },
+        ..config()
+    });
+    let word = letters((rows + 50) * cols);
+    t.advance(format!("{word}\r\n$ ").as_bytes(), Instant::now());
+    // 视口倒数第 2 行是词的最后一行。
+    let at = (rows as u16 - 2, 5);
+    let text = select(&mut t, at, at, Word).unwrap();
+    assert_eq!(text.len(), (rows + 1) * cols);
+    assert!(word.ends_with(&text));
+}
+
+/// 同一个分隔符连在一起算一个词，不同的分隔符不连。
+#[test]
+fn word_selection_joins_runs_of_one_separator() {
+    use kelp_core::SelectionKind::Word;
+    let mut t = term();
+    t.advance(b"a ((( b ,,;", Instant::now());
+    assert_eq!(select(&mut t, (0, 3), (0, 3), Word).as_deref(), Some("((("));
+    assert_eq!(select(&mut t, (0, 8), (0, 8), Word).as_deref(), Some(",,"));
+}
+
 /// 点在空白上选中的是一段空白（差异清单 word-select-blank），没写过的格子也算；复制时行尾的空白去掉，
 /// 不会带出一串空格。
 #[test]
@@ -1040,6 +1501,86 @@ fn word_selection_follows_scroll_region() {
     assert_eq!(span(&mut t), rows(3, 4));
     t.advance(b"\x1b[L", Instant::now());
     assert_eq!(span(&mut t), None, "最后一行挤出滚动区");
+}
+
+/// 选词、选行的两端选的时候就定下：之后旁边的格子被改写、行接上了软换行，选区不变大。resize 以后选词的
+/// 两端照样跟着内容走，选行按新的折行重算。
+#[test]
+fn selection_ends_are_fixed_when_selected() {
+    use kelp_core::SelectionKind::{Line, Word};
+    let resize = |t: &mut Terminal, cols| {
+        t.resize(GridSize {
+            cols,
+            ..config().size
+        })
+    };
+    let mut t = term();
+    t.advance(b"0123456789 abc def", Instant::now());
+    assert_eq!(
+        select(&mut t, (0, 12), (0, 12), Word).as_deref(),
+        Some("abc")
+    );
+    // 后面的空格改成 x：重新扩展的话是 "abcxdef"。
+    t.advance(b"\x1b[1;15Hx", Instant::now());
+    assert_eq!(t.selection_text().as_deref(), Some("abc"));
+    // 10 列：abc 折到第 1 行的第 1–3 列，两端跟着走，也不重新扩展。
+    resize(&mut t, 10);
+    assert_eq!(t.selection_text().as_deref(), Some("abc"));
+
+    let mut t = term();
+    t.advance(b"one\r\ntwo", Instant::now());
+    assert_eq!(select(&mut t, (0, 1), (0, 1), Line).as_deref(), Some("one"));
+    // 第 0 行接上软换行：在最后一列写两个字，第二个折到第 1 行。
+    t.advance(b"\x1b[1;20Hxy", Instant::now());
+    assert_eq!(t.selection_text(), Some(format!("one{}x", " ".repeat(16))));
+
+    // 30 个字的逻辑行，20 列时折成两行。
+    let line = "a".repeat(30);
+    let mut t = term();
+    t.advance(format!("{line}\r\nnext").as_bytes(), Instant::now());
+    assert_eq!(select(&mut t, (1, 1), (1, 1), Line), Some(line.clone()));
+    for cols in [10, 40, 7] {
+        resize(&mut t, cols);
+        assert_eq!(t.selection_text(), Some(line.clone()), "{cols} 列");
+    }
+}
+
+/// 选行沿着软换行往上、往下各最多扫 `LINE_MAX_ROWS` 行。
+#[test]
+fn line_selection_stops_after_max_rows() {
+    use super::selection::LINE_MAX_ROWS;
+    use kelp_core::{SelectionKind::Line, ViewportScroll};
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 100 << 20,
+        ..config()
+    });
+    let line: String = (0..(LINE_MAX_ROWS + 50) * 20)
+        .map(|i| (b'a' + (i % 26) as u8) as char)
+        .collect();
+    t.advance(format!("{line}\r\n$ ").as_bytes(), Instant::now());
+    // 视口第 3 行是逻辑行的最后一行。
+    let text = select(&mut t, (3, 5), (3, 5), Line).unwrap();
+    assert_eq!(text.len(), (LINE_MAX_ROWS + 1) * 20);
+    assert!(line.ends_with(&text));
+    t.scroll_viewport(ViewportScroll::Top);
+    let text = select(&mut t, (0, 5), (0, 5), Line).unwrap();
+    assert_eq!(text.len(), (LINE_MAX_ROWS + 1) * 20);
+    assert!(line.starts_with(&text));
+}
+
+/// 选区在另一个屏上时，`Update` 发来的是这个屏的点，不动选区。
+#[test]
+fn update_ignores_a_selection_on_the_other_screen() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let mut t = term();
+    t.advance(b"abc def", Instant::now());
+    select(&mut t, (0, 0), (0, 1), SelectionKind::Word);
+    let before = t.st.selection;
+    t.advance(b"\x1b[?1049hxyz", Instant::now());
+    t.select(SelectOp::Update {
+        point: ViewPoint { row: 2, col: 2 },
+    });
+    assert_eq!(t.st.selection, before);
 }
 
 #[test]
@@ -2311,6 +2852,143 @@ fn in_flight_limit_drops_the_growing_transfer_and_new_ones_evict() {
     );
 }
 
+/// 上限 3000 字节时开始一个分块传输（第一块就是整张 `len` 字节的 PNG）。
+fn start_png(t: &mut Terminal, i: u32, len: usize) {
+    let r = replies(
+        t,
+        &format!("\x1b_Ga=t,f=100,i={i},m=1;{}\x1b\\", b64(&png_of_len(len))),
+    );
+    assert_eq!(r, "", "开始第 {i} 个");
+}
+
+/// 第 `i` 个分块传输收尾的应答：还在时是 OK，被挤掉了就当成没有宽高的新传输。
+fn finish_png(t: &mut Terminal, i: u32) -> String {
+    match replies(t, &format!("\x1b_Gi={i},m=0;\x1b\\")) {
+        r if r == format!("\x1b_Gi={i};OK\x1b\\") => "OK".into(),
+        r if r == format!("\x1b_Gi={i};EINVAL: dimensions required\x1b\\") => "挤掉了".into(),
+        r => r,
+    }
+}
+
+fn small_image_limit() -> Terminal {
+    let mut t = term();
+    t.set_image_policy(kelp_core::ImagePolicy {
+        max_total_bytes: 3000,
+        ..kelp_core::ImagePolicy::default()
+    });
+    t
+}
+
+/// 新传输放不下时从最老的挤起，挤到放得下为止。
+#[test]
+fn new_transfers_evict_the_oldest_until_they_fit() {
+    let mut t = small_image_limit();
+    start_png(&mut t, 1, 1000);
+    start_png(&mut t, 2, 1000);
+    start_png(&mut t, 3, 500);
+    // 合起来 4500：挤掉第 1 个还有 3500，再挤掉第 2 个。
+    start_png(&mut t, 4, 2000);
+    assert_eq!(t.st.graphics.in_flight_bytes().0, 2500);
+    let left: Vec<_> = (1..=4).map(|i| finish_png(&mut t, i)).collect();
+    assert_eq!(left, ["挤掉了", "挤掉了", "OK", "OK"]);
+}
+
+/// 同一张图重新开始分块传输：旧的那个收完本来就要被替换，放不下时先挤它，不挤别的。
+#[test]
+fn restarting_a_transfer_evicts_its_old_one_first() {
+    let mut t = small_image_limit();
+    start_png(&mut t, 1, 1800);
+    start_png(&mut t, 2, 900);
+    // 合起来 3750：挤掉旧的第 2 个就放得下（2850），第 1 个留着。
+    start_png(&mut t, 2, 1050);
+    assert_eq!(t.st.graphics.in_flight_bytes().0, 2850);
+    assert_eq!(finish_png(&mut t, 1), "OK");
+    assert_eq!(finish_png(&mut t, 2), "OK");
+    assert_eq!(t.st.graphics.image_bytes(2).map(|d| d.len()), Some(1050));
+}
+
+/// 新传输自己就超过总上限时，挤掉别的也放不下：直接报 EFBIG，进行中的传输不动。一条命令发完的和分块
+/// 传输的第一块一样。
+#[test]
+fn a_transfer_over_the_limit_by_itself_evicts_nothing() {
+    for more in [false, true] {
+        let mut t = small_image_limit();
+        start_png(&mut t, 1, 1000);
+        let m = if more { ",m=1" } else { "" };
+        let r = replies(
+            &mut t,
+            &format!("\x1b_Ga=t,f=100,i=2{m};{}\x1b\\", b64(&png_of_len(3001))),
+        );
+        assert_eq!(r, "\x1b_Gi=2;EFBIG: image too large\x1b\\", "m={more}");
+        assert_eq!(finish_png(&mut t, 1), "OK", "m={more}");
+    }
+}
+
+/// `o=z` 的新传输解压停在一块中途时，解出来的加上这一块还留着的压缩输入会超过总上限，但解出来的正好放得
+/// 下：挤掉别的以后照样解完，不报 EFBIG（A3 复审，ac7 的探针）。长 APC 每 64 KiB 文本交一次（48 KiB 压缩
+/// 输入），别的传输比这小时才碰得到，所以取 ac7 报错的那一段大小。数据压到一半左右，一块解不完一步。
+#[test]
+fn a_zlib_transfer_stopped_midway_evicts_and_fits() {
+    // 512×512 RGBA 正好 1 MiB，每个字节只有 16 种值。
+    let mut x = 1u32;
+    let rgba: Vec<u8> = (0..1u32 << 20)
+        .map(|_| {
+            x = x.wrapping_mul(1103515245).wrapping_add(12345);
+            (x >> 16) as u8 & 15
+        })
+        .collect();
+    let z = b64(&miniz_oxide::deflate::compress_to_vec_zlib(&rgba, 6));
+    for other in [34 << 10, 40 << 10, 46 << 10] {
+        let mut t = term();
+        t.set_image_policy(kelp_core::ImagePolicy {
+            max_total_bytes: 1 << 20,
+            ..kelp_core::ImagePolicy::default()
+        });
+        start_png(&mut t, 1, other);
+        assert_eq!(
+            replies(
+                &mut t,
+                &format!("\x1b_Ga=t,f=32,s=512,v=512,o=z,i=2;{z}\x1b\\")
+            ),
+            "\x1b_Gi=2;OK\x1b\\",
+            "别的传输 {other} 字节"
+        );
+        assert_eq!(t.st.graphics.image_bytes(2), Some(&rgba[..]));
+        assert_eq!(finish_png(&mut t, 1), "挤掉了");
+    }
+}
+
+/// 不带编号的分块传输开始时，`pending_for` 会指向最后一个进行中的传输，但它不是要替换的旧传输：照常从
+/// 最老的挤起。
+#[test]
+fn a_new_transfer_without_an_id_evicts_the_oldest() {
+    let mut t = small_image_limit();
+    start_png(&mut t, 1, 1000);
+    start_png(&mut t, 2, 1000);
+    let r = replies(
+        &mut t,
+        &format!("\x1b_Ga=t,f=100,m=1;{}\x1b\\", b64(&png_of_len(1500))),
+    );
+    assert_eq!(r, "");
+    assert_eq!(finish_png(&mut t, 1), "挤掉了");
+    assert_eq!(finish_png(&mut t, 2), "OK");
+}
+
+/// 一条命令发完的同一张图（m=0）不会替换进行中的旧传输，所以也不先挤它，照常从最老的挤起。
+#[test]
+fn a_whole_transfer_does_not_evict_its_chunked_namesake_first() {
+    let mut t = small_image_limit();
+    start_png(&mut t, 1, 1800);
+    start_png(&mut t, 2, 900);
+    let r = replies(
+        &mut t,
+        &format!("\x1b_Ga=t,f=100,i=2;{}\x1b\\", b64(&png_of_len(1050))),
+    );
+    assert_eq!(r, "\x1b_Gi=2;OK\x1b\\");
+    assert_eq!(finish_png(&mut t, 1), "挤掉了");
+    assert_eq!(finish_png(&mut t, 2), "OK");
+}
+
 /// 一条 APC 超过 `max_apc_bytes` 时整条静默丢掉，已经开始边收边解的也一样，之后的命令照常。分块传输的
 /// 中间一块超长时，前面收到的那部分已经解进去、退不回来，整个传输作废。
 #[test]
@@ -2701,6 +3379,35 @@ fn selection_survives_pruning_of_its_start() {
     assert!(t.has_selection());
     let first_char = first_row(&t).chars().next().map(String::from);
     assert_eq!(t.selection_text(), first_char, "剩下最早一行行首那一格");
+}
+
+/// 选词、选行的两端选的时候就定下，整个选区都被 scrollback 修剪掉以后两端都夹到最早一行的行首，只剩
+/// 那一格，和 libghostty 一样（不再按最早一行重新扩展）。
+#[test]
+fn selection_pruned_away_keeps_one_cell() {
+    use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
+    for kind in [SelectionKind::Word, SelectionKind::Line] {
+        let mut t = Terminal::new(TermConfig {
+            scrollback_bytes: 2 << 20,
+            ..config()
+        });
+        t.advance("old\r\n".repeat(20_000).as_bytes(), Instant::now());
+        t.scroll_viewport(ViewportScroll::Top);
+        t.select(SelectOp::Start {
+            point: ViewPoint { row: 0, col: 1 },
+            kind,
+        });
+        let row = t.st.selection.unwrap().anchor.0;
+        while t.st.screen().pages.first_stable() <= row {
+            t.advance("xyz\r\n".repeat(1000).as_bytes(), Instant::now());
+        }
+        // 最早一行可能还是 old，也可能是 xyz，看修剪到哪里。
+        let first = t.st.screen().pages.first_stable();
+        let (page, r) = t.st.row_at(first).unwrap();
+        let oldest = page.cells(r)[0].codepoint().map(String::from);
+        assert!(oldest.is_some());
+        assert_eq!(t.selection_text(), oldest, "{kind:?}");
+    }
 }
 
 /// has_selection 不拼字符串，但每个阶段都要和 selection_text().is_some() 一致。
@@ -3481,18 +4188,40 @@ fn default_cursor_shape_applies_until_program_sets_one() {
     assert_eq!(cursor_style(&mut t), (Underline, true));
     assert_eq!(set_default_shape(&mut t, Block), []);
     assert_eq!(cursor_style(&mut t), (Underline, true));
-    // DECSCUSR 0 回到默认形状（闪烁照旧是开），之后默认值的变化又会生效。
+    // DECSCUSR 0 回到默认形状、不闪，之后默认值的变化又会生效。
     events(&mut t, b"\x1b[0 q");
-    assert_eq!(cursor_style(&mut t), (Block, true));
+    assert_eq!(cursor_style(&mut t), (Block, false));
     assert_eq!(
         set_default_shape(&mut t, Underline),
         [TermEvent::CursorShapeChanged]
     );
-    assert_eq!(cursor_style(&mut t), (Underline, true));
+    assert_eq!(cursor_style(&mut t), (Underline, false));
     // 程序设成和默认一样的形状也算设过。
     events(&mut t, b"\x1b[4 q");
     set_default_shape(&mut t, Bar);
     assert_eq!(cursor_style(&mut t), (Underline, false));
+}
+
+/// DECSCUSR 0 之后和刚启动、RIS 之后一样：默认形状，不闪。两种默认形状都看，之前闪和不闪都看。
+#[test]
+fn decscusr_0_returns_to_the_startup_cursor() {
+    use CursorShape::{Bar, Block};
+    for default in [Block, Bar] {
+        let mut fresh = term();
+        set_default_shape(&mut fresh, default);
+        let startup = cursor_style(&mut fresh);
+        assert_eq!(startup, (default, false));
+        for before in ["\x1b[1 q", "\x1b[2 q", "\x1b[5 q", "\x1b[4 q"] {
+            let mut t = term();
+            set_default_shape(&mut t, default);
+            events(&mut t, before.as_bytes());
+            events(&mut t, b"\x1b[0 q");
+            assert_eq!(cursor_style(&mut t), startup, "{default:?} {before:?}");
+            events(&mut t, before.as_bytes());
+            events(&mut t, b"\x1bc");
+            assert_eq!(cursor_style(&mut t), startup, "RIS {default:?} {before:?}");
+        }
+    }
 }
 
 #[test]

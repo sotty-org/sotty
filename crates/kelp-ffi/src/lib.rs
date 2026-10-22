@@ -29,6 +29,10 @@ pub use crate::app::{App, Window};
 use crate::host::HostFns;
 use kelp_appcore::view_text::ViewText;
 
+/// 大块直接向系统要页，释放了马上还（见 kelp-alloc）。Swift 外壳链接的静态库里也是它。
+#[global_allocator]
+static ALLOC: kelp_alloc::BigAlloc = kelp_alloc::BigAlloc;
+
 /// 每个 `extern "C"` 函数的外壳。
 fn entry<R>(name: &'static str, fallback: R, f: impl FnOnce() -> R) -> R {
     if !is_main_thread() {
@@ -146,6 +150,9 @@ pub unsafe extern "C" fn kelp_app_new(
 ) -> *mut App {
     entry("kelp_app_new", std::ptr::null_mut(), || {
         init_logger();
+        if let Err(e) = kelp_alloc::start_reclaimer() {
+            warn!("alloc: no background unmapping, big frees unmap in place: {e}");
+        }
         // SAFETY: 调用方保证。
         let Some(host) = (unsafe { host.as_ref() }) else {
             error!("kelp_app_new: the host is NULL");
@@ -485,6 +492,19 @@ pub unsafe extern "C" fn kelp_window_resize(win: *mut Window, w_pt: f64, h_pt: f
             w.scale = scale;
             s.resize_view(id, (w_pt, h_pt), scale);
         });
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_live_resize(win: *mut Window, active: bool) {
+    entry("kelp_window_live_resize", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_live_resize") } {
+            a.call_window(id, (), |s, _| s.set_live_resize(id, active));
+        }
     })
 }
 
@@ -1036,6 +1056,53 @@ pub unsafe extern "C" fn kelp_app_menu_spec(app: *mut App) -> KelpString {
 
 /// # Safety
 ///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_config_open(app: *mut App) -> KelpString {
+    entry("kelp_config_open", KelpString::NULL, || {
+        // SAFETY: 调用方保证。
+        match unsafe { app_ref(app, "kelp_config_open") } {
+            Some(a) => strings::give(a.config_open().into_bytes()),
+            None => KelpString::NULL,
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]；`json` 是 NULL，或者以 \0 结尾、调用期间有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_config_event(app: *mut App, json: *const c_char) -> KelpString {
+    entry("kelp_config_event", KelpString::NULL, || {
+        // SAFETY: 调用方保证。
+        let Some(a) = (unsafe { app_ref(app, "kelp_config_event") }) else {
+            return KelpString::NULL;
+        };
+        // SAFETY: 调用方保证。
+        let Some(json) = (unsafe { c_text(json, "kelp_config_event") }) else {
+            debug!("kelp_config_event: NULL or non-UTF-8 event; ignored");
+            return KelpString::NULL;
+        };
+        a.config_event(json)
+            .map_or(KelpString::NULL, |view| strings::give(view.into_bytes()))
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_config_close(app: *mut App) {
+    entry("kelp_config_close", (), || {
+        // SAFETY: 调用方保证。
+        if let Some(a) = unsafe { app_ref(app, "kelp_config_close") } {
+            a.config_close();
+        }
+    })
+}
+
+/// # Safety
+///
 /// 同 [`kelp_app_free`]。可以在任何回调里调。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kelp_app_command(
@@ -1192,6 +1259,7 @@ mod tests {
             kelp_window_userdata: fn(*mut Window) -> *mut c_void;
             kelp_window_frame: fn(*mut Window, f64) -> bool;
             kelp_window_resize: fn(*mut Window, f64, f64, f64) -> ();
+            kelp_window_live_resize: fn(*mut Window, bool) -> ();
             kelp_window_set_titlebar: fn(*mut Window, *const KelpTitlebar) -> ();
             kelp_window_close_requested: fn(*mut Window) -> ();
             kelp_dialog_result: fn(*mut App, u64, u8) -> ();
@@ -1225,6 +1293,9 @@ mod tests {
             kelp_window_has_selection: fn(*mut Window) -> bool;
             kelp_window_selection_text: fn(*mut Window) -> KelpString;
             kelp_window_visible_text: fn(*mut Window) -> KelpString;
+            kelp_config_open: fn(*mut App) -> KelpString;
+            kelp_config_event: fn(*mut App, *const c_char) -> KelpString;
+            kelp_config_close: fn(*mut App) -> ();
         }
     }
 

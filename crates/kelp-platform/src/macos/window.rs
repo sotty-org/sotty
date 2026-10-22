@@ -308,21 +308,19 @@ pub unsafe fn set_window_background(ns_view: NonNull<c_void>, rgb: [u8; 3], opac
     window.setBackgroundColor(Some(&color));
 }
 
-/// `ns_view` 所在窗口在不在原生全屏里（styleMask 里有 FullScreen）。透明背景在全屏时退回不透明
-/// （kelp-render.md §7.6）：全屏 Space 里窗口后面没有桌面，透明只会让画面变暗，Ghostty 也这样做。
-/// 不在主线程、view 不在窗口里时是 false。
+/// 用户是不是正在拖窗口边缘改尺寸（`NSView.inLiveResize`）。winit 没有 live resize 开始和结束的
+/// 事件，app 每轮读它：拖动期间网格不居中（kelp-render.md §5）。进出全屏、缩放按钮改尺寸时是
+/// false。不在主线程时是 false。
 ///
 /// # Safety
 ///
 /// `ns_view` 必须指向一个活着的 NSView。
-pub unsafe fn in_native_fullscreen(ns_view: NonNull<c_void>) -> bool {
+pub unsafe fn in_live_resize(ns_view: NonNull<c_void>) -> bool {
     if MainThreadMarker::new().is_none() {
         return false;
     }
     // SAFETY: 调用方保证。
-    let view = unsafe { view_ref(ns_view) };
-    view.window()
-        .is_some_and(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen))
+    unsafe { view_ref(ns_view) }.inLiveResize()
 }
 
 /// Kelp 用到的辅助功能显示选项（系统设置 → 辅助功能 → 显示）。

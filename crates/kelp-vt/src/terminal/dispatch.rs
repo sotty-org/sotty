@@ -163,7 +163,10 @@ impl Perform for State {
             }
             ([b'>'], 'n') if param0(params, 0) == 4 => self.modify_other_keys = 0,
             ([], 's') => self.save_cursor(),
-            ([], 't') => self.window_op(param0(params, 0)),
+            ([], 't') => match param0(params, 0) {
+                op @ (22 | 23) => self.title_stack_op(op == 22, params),
+                op => self.window_op(op),
+            },
             ([], 'u') => self.restore_cursor(),
             _ => {}
         }
@@ -171,6 +174,22 @@ impl Perform for State {
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         self.osc(params, bell_terminated);
+    }
+
+    fn hook(&mut self, _params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        self.dcs = Some(super::dcs::Dcs::hook(intermediates, ignore, action));
+    }
+
+    fn put(&mut self, byte: u8) {
+        if let Some(dcs) = &mut self.dcs {
+            dcs.put(byte);
+        }
+    }
+
+    fn unhook(&mut self) {
+        if let Some(dcs) = self.dcs.take() {
+            self.finish_dcs(dcs);
+        }
     }
 
     fn apc_start(&mut self) {
@@ -357,9 +376,10 @@ impl State {
     }
 
     fn set_cursor_style(&mut self, n: u16) {
-        // 0 回到默认形状（用户配置），闪烁照旧。
+        // 0 回到启动时的样子：默认形状（用户配置），不闪，和 RIS、DECSTR 一样。libghostty 回到配置的
+        // 默认闪烁（默认不闪）；kelp-vt 没有这个输入（差异清单 cursor-blink-default）。
         let (shape, blink) = match n {
-            0 => (None, true),
+            0 => (None, false),
             1 => (Some(CursorShape::Block), true),
             2 => (Some(CursorShape::Block), false),
             3 => (Some(CursorShape::Underline), true),
@@ -371,6 +391,49 @@ impl State {
         self.cursor_shape = shape;
         self.cursor_blink = blink;
         self.events.push(TermEvent::CursorShapeChanged);
+    }
+
+    /// XTWINOPS 22/23：标题入栈、出栈（Neovim 设标题前入栈、退出时出栈）。照 xterm 的写法：
+    /// 第二个参数 0 是窗口标题和 icon 标题，2 只是窗口标题；入栈存哪些看入栈的参数，出栈恢复哪些
+    /// 看出栈自己的参数（`23;2` 只恢复窗口标题），没存的不动。1（只有 icon 标题）和第三个参数
+    /// （指定栈的位置）不支持，忽略：Vim 用 `22;1`、`23;1` 存取 icon 标题，所以 Vim 退出时 icon
+    /// 标题不恢复（kelp-appcore 不显示 icon 标题，用户看不出来）。libghostty 和 WezTerm 都没实现
+    /// （差异清单 title-stack）。
+    ///
+    /// 栈最多 [`TITLE_STACK_MAX`] 层，满了丢最老的；空的时候出栈什么都不做。存的是"设没设过"
+    /// （没设过存 None），出栈回到没设过时标题清空，app 照 OSC 2 清空标题时那样退回后备的名字。
+    /// 恢复的和当前一样时不推事件。
+    fn title_stack_op(&mut self, push: bool, params: &Params) {
+        let which = param0(params, 1);
+        if params.len() > 3 || !matches!(which, 0 | 2) || param0(params, 2) != 0 {
+            return;
+        }
+        if push {
+            if self.title_stack.len() == TITLE_STACK_MAX {
+                self.title_stack.remove(0);
+            }
+            let set = |t: &String| (!t.is_empty()).then(|| t.clone());
+            self.title_stack.push(SavedTitle {
+                title: set(&self.title),
+                icon: (which == 0).then(|| set(&self.icon_title)),
+            });
+            return;
+        }
+        let Some(saved) = self.title_stack.pop() else {
+            return;
+        };
+        if let (0, Some(icon)) = (which, saved.icon) {
+            let icon = icon.unwrap_or_default();
+            if icon != self.icon_title {
+                self.icon_title = icon.clone();
+                self.events.push(TermEvent::IconTitle(icon));
+            }
+        }
+        let title = saved.title.unwrap_or_default();
+        if title != self.title {
+            self.title = title.clone();
+            self.events.push(TermEvent::Title(title));
+        }
     }
 
     /// XTWINOPS：只应答尺寸查询（Claude Code 每次 resize 后会查 CSI 16 t）。
@@ -587,6 +650,7 @@ impl State {
         self.palette = self.default_palette.clone();
         self.title.clear();
         self.icon_title.clear();
+        self.title_stack.clear();
         self.cursor_shape = None;
         self.cursor_blink = false;
         self.sync_since = None;
@@ -709,4 +773,14 @@ fn extended_color<'a>(
 
 fn rgb(r: u16, g: u16, b: u16) -> Color {
     Color::rgb(Rgb::new(r as u8, g as u8, b as u8))
+}
+
+/// 标题栈最多几层（和 xterm 一样）。
+const TITLE_STACK_MAX: usize = 10;
+
+/// 入栈时的标题。None 是程序没设过。
+pub(super) struct SavedTitle {
+    title: Option<String>,
+    /// 只入栈窗口标题（`CSI 22 ; 2 t`）时是 None，出栈时 icon 标题不动。
+    icon: Option<Option<String>>,
 }

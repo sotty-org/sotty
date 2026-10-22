@@ -16,7 +16,8 @@
 //! - 线程结束时 `Pty` 在本线程 drop，不通过 `JoinHandle` 交还给调用方；drop 之前先放掉内核
 //!   和 listener（子进程不理挂断时 drop 可能一直不返回）；
 //! - feature `lock-stats` 下记录每次持有内核锁的时长、CPU 时间和字节数（见 `lock_stats`），
-//!   不开时这部分代码不编译。
+//!   不开时这部分代码不编译；
+//! - 待写的应答有字节上限（[`MAX_PENDING_REPLIES`]）。
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -29,7 +30,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use kelp_core::{TermEvent, TerminalCore};
-use log::error;
+use log::{debug, error};
 use polling::{Event as PollingEvent, Events, PollMode, Poller};
 
 use crate::pty::{self, EventedPty, OnResize, PtySize};
@@ -40,6 +41,37 @@ pub(crate) const READ_BUFFER_SIZE: usize = 0x10_0000;
 
 /// 每次持锁最多解析的字节数，之后放锁让主线程有机会取快照。
 const MAX_LOCKED_READ: usize = u16::MAX as usize;
+
+/// Kelp: 排着队、还没写进 PTY 的应答最多这么多字节，再来的整批丢掉。
+///
+/// 子进程不读输入（比如 `cat` 一个文件，文件里全是查询）时应答写不出去，队列一直长：1 MiB 的
+/// `DCS + q Setulc ST` 能换来 8.5 MB 应答（复查实测）。积压是 0 时一批可以超过这个数，最多
+/// [`MAX_REPLY_BATCH`]，留给一次性的大应答（OSC 52 读剪贴板）。
+///
+/// 实际的数字：
+/// - 一批是一次持锁解析出来的应答。输入最多是 `MAX_LOCKED_READ - 1 + READ_BUFFER_SIZE`，约
+///   1.06 MiB（`pty_read` 的循环：解析满 `MAX_LOCKED_READ` 才停，最后一次 read 可以读满整个缓冲）。
+///   主线程的 [`PtyMsg::FlushReplies`] 另算一批。
+/// - 最坏的放大约 13.2 倍，是 DECRQSS `m` 一条接一条（复查实测），所以一批最多约 14 MiB，
+///   超过 [`MAX_REPLY_BATCH`] 的整批丢掉。
+/// - 积压是 0 时最多收一批 4 MiB，不是 0 时总数不超过 1 MiB。所以每个 pane 的积压（含正在写的
+///   那块）最多 4 MiB。
+///
+/// 正常程序的应答很小：tmux、Neovim 启动时查 DA、XTVERSION、XTGETTCAP、DECRQM、OSC 10/11，
+/// 加起来不到几 KiB；就算查满 256 色的 OSC 4 也只有约 8 KiB【推断，按每条应答约 30 字节算】。
+/// 1 MiB 比这多两个数量级。
+///
+/// Ghostty 的做法不同【事实，读 Ghostty 源码 termio/mailbox.zig、termio/Exec.zig】：应答经过一个
+/// 64 条的队列交给写线程，队列满了解析线程等着，写线程那边排着的写请求没有上限；libghostty-vt
+/// 只把应答交给嵌入方的回调。kelp 的 PTY 线程既解析又写，不能等，所以丢。
+pub const MAX_PENDING_REPLIES: usize = 1 << 20;
+
+/// Kelp: 积压是 0 时一批应答最多这么多字节，再大的整批丢掉（见 [`MAX_PENDING_REPLIES`]）。
+///
+/// 要放得下一整条 OSC 52 读剪贴板的应答：kelp-appcore 用默认的 `ClipboardPolicy`，`max_bytes`
+/// 是 1 MiB，base64 以后约 1.33 MiB（测试 `a_full_clipboard_reply_fits_in_a_batch`）。这个上限
+/// 取 4 MiB 和它中较大的那个，现在就是 4 MiB。剪贴板上限改成可配置的话，这里要跟着改。
+pub const MAX_REPLY_BATCH: usize = 4 << 20;
 
 /// PTY 线程用到的内核方法，是 [`TerminalCore`] 的子集。
 ///
@@ -337,13 +369,13 @@ where
     fn drain_recv_channel(&mut self, state: &mut State) -> bool {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                PtyMsg::Input(input) => state.write_list.push_back(input),
+                PtyMsg::Input(input) => state.write_list.push_back(Queued::input(input)),
                 PtyMsg::Resize(size) => self.pty.on_resize(size),
                 PtyMsg::FlushReplies => {
                     let mut replies = Vec::new();
                     self.handler.lock().take_replies(&mut replies);
                     if !replies.is_empty() {
-                        state.write_list.push_back(Cow::Owned(replies));
+                        state.queue_reply(replies);
                     }
                 }
                 PtyMsg::Shutdown => return false,
@@ -430,7 +462,7 @@ where
             damaged,
         } = state.collected.hand_over();
         if let Some(replies) = replies {
-            state.write_list.push_back(Cow::Owned(replies));
+            state.queue_reply(replies);
         }
         if let Some(events) = events {
             self.listener.events(events);
@@ -453,6 +485,7 @@ where
                     Ok(n) => {
                         current.advance(n);
                         if current.finished() {
+                            state.written(&current);
                             state.goto_next();
                             break 'write_one;
                         }
@@ -515,15 +548,35 @@ fn collect<H: PtyHandler>(handler: &mut H, now: Instant, out: &mut Collected) ->
     next
 }
 
+/// Kelp: 写队列里的一块，记下它是不是应答（应答计入 [`MAX_PENDING_REPLIES`]）。
+struct Queued {
+    bytes: Cow<'static, [u8]>,
+    reply: bool,
+}
+
+impl Queued {
+    fn input(bytes: Cow<'static, [u8]>) -> Queued {
+        Queued {
+            bytes,
+            reply: false,
+        }
+    }
+}
+
 /// 记录一块待写数据写到了哪里。
 struct Writing {
     source: Cow<'static, [u8]>,
     written: usize,
+    reply: bool,
 }
 
 impl Writing {
-    fn new(source: Cow<'static, [u8]>) -> Writing {
-        Writing { source, written: 0 }
+    fn new(queued: Queued) -> Writing {
+        Writing {
+            source: queued.bytes,
+            written: 0,
+            reply: queued.reply,
+        }
     }
 
     fn advance(&mut self, n: usize) {
@@ -541,8 +594,12 @@ impl Writing {
 
 #[derive(Default)]
 struct State {
-    write_list: VecDeque<Cow<'static, [u8]>>,
+    write_list: VecDeque<Queued>,
     writing: Option<Writing>,
+    /// Kelp: 写队列里（含正在写的那块）应答的字节数，写完一块才减掉。
+    pending_replies: usize,
+    /// Kelp: 这一轮丢了多少字节应答。不是 0 时正在丢，收下一批时记日志并清零。
+    dropped: usize,
     /// Kelp: 内核 `tick` 返回的下次需要调用的时间，在持锁时更新。
     next_tick: Option<Instant>,
     /// Kelp: 每批从内核取出的东西，复用（见 [`Collected`]）。
@@ -558,6 +615,46 @@ impl State {
 
     fn goto_next(&mut self) {
         self.writing = self.write_list.pop_front().map(Writing::new);
+    }
+
+    /// Kelp: 一块写完了。
+    fn written(&mut self, done: &Writing) {
+        if done.reply {
+            self.pending_replies -= done.source.len();
+        }
+    }
+
+    /// Kelp: 一批应答排进写队列。积压加上这一批超过上限时整批丢掉（不会把一条应答切成两半）：积压
+    /// 是 0 时上限是 [`MAX_REPLY_BATCH`]，否则是 [`MAX_PENDING_REPLIES`]。开始丢和重新收下时各记
+    /// 一条日志。
+    fn queue_reply(&mut self, bytes: Vec<u8>) {
+        let limit = if self.pending_replies == 0 {
+            MAX_REPLY_BATCH
+        } else {
+            MAX_PENDING_REPLIES
+        };
+        if self.pending_replies + bytes.len() > limit {
+            if self.dropped == 0 {
+                debug!(
+                    "dropping terminal replies: {} bytes are still waiting to be written",
+                    self.pending_replies
+                );
+            }
+            self.dropped += bytes.len();
+            return;
+        }
+        if self.dropped > 0 {
+            debug!(
+                "taking terminal replies again: dropped {} bytes",
+                self.dropped
+            );
+            self.dropped = 0;
+        }
+        self.pending_replies += bytes.len();
+        self.write_list.push_back(Queued {
+            bytes: Cow::Owned(bytes),
+            reply: true,
+        });
     }
 
     fn take_current(&mut self) -> Option<Writing> {
@@ -609,5 +706,112 @@ mod tests {
         let out = c.hand_over();
         assert!(!out.damaged);
         assert!(matches!(out.events.as_deref(), Some([TermEvent::Bell])));
+    }
+
+    /// XTGETTCAP 的一条应答（复查时用来放大的那种请求）。
+    const REPLY: &[u8] =
+        b"\x1bP1+r536574756c63=5c455b3538323a323a25703125647825703225647825703325646d\x1b\\";
+
+    /// 一块一块写完（模拟 PTY 可写）。
+    fn write_all(s: &mut State) {
+        s.ensure_next();
+        while let Some(w) = s.take_current() {
+            s.written(&w);
+            s.goto_next();
+        }
+    }
+
+    fn queued(s: &State) -> usize {
+        s.write_list.iter().map(|q| q.bytes.len()).sum()
+    }
+
+    /// 子进程不读输入、应答写不出去：大量小应答排队，积压停在上限以内，多出来的整批丢掉。
+    #[test]
+    fn replies_stop_queueing_at_the_cap() {
+        let mut s = State::default();
+        for _ in 0..100_000 {
+            s.queue_reply(REPLY.to_vec());
+        }
+        assert_eq!(queued(&s), s.pending_replies);
+        assert!(s.pending_replies <= MAX_PENDING_REPLIES);
+        assert!(s.pending_replies > MAX_PENDING_REPLIES - REPLY.len());
+        assert!(
+            s.write_list
+                .iter()
+                .all(|q| q.reply && q.bytes[..] == *REPLY)
+        );
+        assert!(s.dropped > 0);
+
+        // 正好到上限的照收，多一个字节就丢。
+        let mut s = State::default();
+        s.queue_reply(REPLY.to_vec());
+        s.queue_reply(vec![b'x'; MAX_PENDING_REPLIES - REPLY.len()]);
+        assert_eq!(s.pending_replies, MAX_PENDING_REPLIES);
+        assert_eq!(s.dropped, 0);
+        s.queue_reply(vec![b'x']);
+        assert_eq!(s.pending_replies, MAX_PENDING_REPLIES);
+        assert_eq!(s.dropped, 1);
+    }
+
+    /// 写出去以后接着收，也不再算在丢；输入不计入积压，不会被丢。
+    #[test]
+    fn replies_are_taken_again_once_written() {
+        let mut s = State::default();
+        for _ in 0..100_000 {
+            s.queue_reply(REPLY.to_vec());
+        }
+        s.write_list
+            .push_back(Queued::input(Cow::Borrowed(b"typed")));
+        assert_eq!(queued(&s), s.pending_replies + 5);
+        write_all(&mut s);
+        assert_eq!(s.pending_replies, 0);
+        s.queue_reply(REPLY.to_vec());
+        assert_eq!(s.dropped, 0);
+        assert_eq!(s.pending_replies, REPLY.len());
+        assert_eq!(queued(&s), REPLY.len());
+    }
+
+    /// 正在写的那块写完之前还算在积压里。
+    #[test]
+    fn the_reply_being_written_still_counts() {
+        let mut s = State::default();
+        s.queue_reply(REPLY.to_vec());
+        s.ensure_next();
+        assert_eq!(s.pending_replies, REPLY.len());
+        assert!(s.write_list.is_empty() && s.writing.is_some());
+        write_all(&mut s);
+        assert_eq!(s.pending_replies, 0);
+    }
+
+    /// 队列空着时一批最多收 [`MAX_REPLY_BATCH`]（OSC 52 读剪贴板这种一次性的大应答）；之后再来的
+    /// 丢掉，直到写出去。
+    #[test]
+    fn a_large_reply_is_taken_when_nothing_is_waiting() {
+        let mut s = State::default();
+        s.queue_reply(vec![b'x'; MAX_REPLY_BATCH]);
+        assert_eq!(s.pending_replies, MAX_REPLY_BATCH);
+        s.queue_reply(REPLY.to_vec());
+        assert_eq!(queued(&s), MAX_REPLY_BATCH);
+        assert_eq!(s.dropped, REPLY.len());
+    }
+
+    /// 积压是 0 时，超过 [`MAX_REPLY_BATCH`] 的一批也丢；丢了多少记着，重新收下时清零。
+    #[test]
+    fn a_batch_over_the_batch_cap_is_dropped() {
+        let mut s = State::default();
+        s.queue_reply(vec![b'x'; MAX_REPLY_BATCH + 1]);
+        assert_eq!((s.pending_replies, s.dropped), (0, MAX_REPLY_BATCH + 1));
+        assert!(s.write_list.is_empty());
+        s.queue_reply(REPLY.to_vec());
+        assert_eq!((s.pending_replies, s.dropped), (REPLY.len(), 0));
+    }
+
+    /// 默认的剪贴板上限下，一整条 OSC 52 读剪贴板的应答放得进一批。
+    #[test]
+    fn a_full_clipboard_reply_fits_in_a_batch() {
+        let max = kelp_core::ClipboardPolicy::default().max_bytes;
+        // `ESC ] 52 ; c ;`、base64、`ESC \`。
+        let reply = 7 + max.div_ceil(3) * 4 + 2;
+        assert!(reply <= MAX_REPLY_BATCH, "{reply}");
     }
 }

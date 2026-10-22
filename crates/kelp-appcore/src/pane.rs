@@ -492,6 +492,30 @@ impl Pane {
             .min()
     }
 
+    /// `now` 时画出来的 agent 部分：状态（tooltip 的文字也从它来）、tab 上的图标、绕过权限的
+    /// 标记。session 比较前后两次，没变就不重画。不比状态的 `since`：进程探测每次都刷新它，
+    /// 画出来的只有 done 看没看过跟它有关，那一点已经在 tab 图标里。
+    pub fn agent_view(&self, now: std::time::Instant) -> AgentView {
+        // 逐个字段解构：Status 加了字段时编译器会提醒，要想一想它画不画出来。
+        let status = self.agent.status(now).map(|s| {
+            let kelp_agents::Status {
+                agent,
+                state,
+                since: _,
+                detail,
+                bypass: _,
+                session_id,
+                name,
+            } = s;
+            (agent, state, detail, session_id, name)
+        });
+        AgentView {
+            status,
+            icon: self.tab_status(now),
+            bypass: self.bypass(),
+        }
+    }
+
     /// tab 上的状态图标。idle 不显示；done 被看过以后换成淡色的勾（DoneSeen），到下一轮开始、
     /// 状态被清掉（Idle、OSC 的 Cleared）或者 agent 结束为止。没看过的 done 在 agent 结束后
     /// 照规则 4 留着，看过以后什么都不显示。只用状态本身、不显示文字，所以直接读 `agent`，
@@ -982,6 +1006,24 @@ fn shell_pid(
 pub fn text_blinking<'a>(drawn: impl IntoIterator<Item = &'a Pane>) -> bool {
     drawn.into_iter().any(|pane| pane.view.has_blinking_text())
 }
+
+/// [`Pane::agent_view`]：画出来的 agent 部分，只用来比较前后。
+#[derive(Debug, PartialEq)]
+pub struct AgentView {
+    status: Option<ShownStatus>,
+    icon: Option<crate::tabbar::TabStatus>,
+    bypass: bool,
+}
+
+/// [`kelp_agents::Status`] 去掉 `since` 和 `bypass`（bypass 在 [`AgentView`] 里另算）：agent、
+/// 状态、detail、session id、name。
+type ShownStatus = (
+    Option<kelp_agents::AgentKind>,
+    kelp_agents::AgentState,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 #[cfg(test)]
 mod tests {

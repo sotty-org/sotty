@@ -59,6 +59,11 @@ harness = false
 name = "macos_ime"
 harness = false
 
+# 拖窗口边缘改尺寸的状态（in_live_resize）。AppKit 要在主线程上用，同样自己写 main。
+[[test]]
+name = "macos_live_resize"
+harness = false
+
 # 就地编辑的输入框。合成的按键和点击直接交给不显示的窗口；AppKit 要在主线程上用，同样自己写 main。
 [[test]]
 name = "macos_inline_field"

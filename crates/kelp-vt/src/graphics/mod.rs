@@ -313,7 +313,7 @@ impl Graphics {
                     return self.start_chunk(cmd);
                 }
                 let mut payload = self.payload_for(&cmd);
-                self.feed_new(&mut payload, &cmd.payload);
+                self.feed_new(&cmd, &mut payload, &cmd.payload);
                 self.finish_transmission(cmd, payload, ctx)
             }
             b'p' => self.display(&cmd, ctx),
@@ -368,7 +368,7 @@ impl Graphics {
             {
                 p.payload.skip(text.len());
             }
-            Stream::New(p) => self.feed_new(&mut p.payload, text),
+            Stream::New(p) => self.feed_new(&p.cmd, &mut p.payload, text),
             Stream::Continue { over: true, .. } => {}
             Stream::Continue { chunk, over } => {
                 if let Some(i) = self.pending_for(chunk) {
@@ -428,19 +428,29 @@ impl Graphics {
         self.policy.max_total_bytes.saturating_sub(others)
     }
 
-    /// 还没进 `pending` 的传输（一条命令发完的，或者分块传输的第一块）收到一段文本。和进行中的传输
-    /// 合起来不能超过总上限，否则几个并发传输各自攒到上限就是好几倍的内存。放不下时先挤掉最老的进行中
-    /// 传输（原来新传输开始时也是这样挤），挤完还放不下就作废，收完报 EFBIG（一张图本身超过总上限，原来
-    /// 也是 EFBIG）。
-    fn feed_new(&mut self, payload: &mut Payload, text: &[u8]) {
+    /// 还没进 `pending` 的传输（`cmd` 的，一条命令发完的，或者分块传输的第一块）收到一段文本。和进行中的
+    /// 传输合起来不能超过总上限，否则几个并发传输各自攒到上限就是好几倍的内存。放不下时挤掉进行中的传输
+    /// （原来新传输开始时也是这样挤）：先挤它收完要替换掉的同一张图的旧传输，再从最老的挤起。挤完还放不下
+    /// 就作废，收完报 EFBIG（一张图本身超过总上限，原来也是 EFBIG）。自己解出来的就已经超过总上限时不挤，
+    /// 直接作废：怎么挤都放不下，挤掉的白白丢了。这里只看解出来的数据，不看还没解压的字节：解压停在中途时
+    /// 两者加起来可能超过上限，挤掉别的以后照样解得完（`o=z` 解出来的受上限约束，走不到这一支）。
+    fn feed_new(&mut self, cmd: &Command, payload: &mut Payload, text: &[u8]) {
         let mut fits = payload.push(text, self.room(None));
-        while !fits && !self.pending.is_empty() {
-            self.pending.remove(0);
+        while !fits && !self.pending.is_empty() && payload.decoded() <= self.policy.max_total_bytes
+        {
+            let i = self.replaced_by(cmd).unwrap_or(0);
+            self.pending.remove(i);
             fits = payload.resume(self.room(None));
         }
         if !fits {
             payload.exceed();
         }
+    }
+
+    /// 分块传输的第一块 `cmd` 收完时要替换掉的、同一张图的旧传输（`start_pending`）。
+    fn replaced_by(&self, cmd: &Command) -> Option<usize> {
+        let image = cmd.image_id != 0 || cmd.image_number != 0;
+        self.pending_for(cmd).filter(|_| cmd.more && image)
     }
 
     /// 这条命令要传的数据的解码器。RGB、RGBA 按宽高算出大小（`load` 里同样的校验通过时），用来预留空间
@@ -468,7 +478,7 @@ impl Graphics {
 
     fn start_chunk(&mut self, cmd: Command) -> Outcome {
         let mut payload = self.payload_for(&cmd);
-        self.feed_new(&mut payload, &cmd.payload);
+        self.feed_new(&cmd, &mut payload, &cmd.payload);
         self.start_pending(Pending { cmd, payload })
     }
 
@@ -482,10 +492,7 @@ impl Graphics {
             };
         }
         // 同一张图重新开始传输：丢掉旧的半截。
-        if let Some(i) = self
-            .pending_for(cmd)
-            .filter(|_| cmd.image_id != 0 || cmd.image_number != 0)
-        {
+        if let Some(i) = self.replaced_by(cmd) {
             self.pending.remove(i);
         }
         if self.pending.len() >= MAX_PENDING {
@@ -1051,7 +1058,7 @@ impl Graphics {
         out
     }
 
-    /// 进行中的传输占着的内存（解出来的数据）和总上限。
+    /// 进行中的传输计入总上限的字节数（`Payload::held` 的口径）和总上限。
     #[cfg(test)]
     pub(crate) fn in_flight_bytes(&self) -> (usize, usize) {
         let held = self.pending.iter().map(|p| p.payload.held()).sum();

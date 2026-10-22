@@ -70,6 +70,9 @@ kelp-vt-difftest（测试 crate，不进产品）
 | P-1 批量打印 | `Perform::print_str(&str)`，默认实现逐 char 调 `print`。Ground 快路径把一整段不含控制字符的文本交给 kelp-vt | 让内核可以对 ASCII 段做"整段写入当前行"的快路径（§3.4） |
 | P-2 APC | 新增 `apc_start/apc_put/apc_end` 回调，替代直接丢弃 | 为 kitty graphics（P2）预留；P2 之前收到的 APC 直接丢弃 |
 | P-3 OSC 上限 | std 下 `osc_raw` 也加上可配置上限（`Parser::set_osc_limit`，默认 1 MiB；内核按 `ClipboardPolicy::max_bytes` 换算 OSC 52 需要的长度后设置，不再给 OSC 52 单独开口子），超限后丢弃整条 OSC。实现时顺带修了上游丢掉第 16 个 `;` 之后内容的问题 | 防止内存 DoS；与 OSC 7501 规范"长度超限整条丢弃"的语义一致 |
+| P-7 DCS 高字节 | DCS 正文里的 0x80–0xFF 全部交给 `put`，0x9C 也不再当 ST；DCS 只在 ESC、CAN、SUB 处结束，和 APC 一样。上游把 0x9C 当 ST、把其余高字节丢掉 | 正文里的 UTF-8 不被截断（"Ü" 是 0xC3 0x9C），和 libghostty 的 `parse_table.zig` 一致。代价：用 8 位 ST 结束的 DCS 不再结束，后面的正文一直被吞到下一个 ESC，libghostty 也这样（`parse_table.zig` 259 行） |
+
+P-4 到 P-6 见 `crates/kelp-vt/src/parser/README.md`。
 
 OSC 8 的 URI 里可能含 `;`：dispatch 时把第 3 个及之后的参数用 `;` 拼回去（alacritty 也是这么做的）。OSC 7501 的字段用 `:` 分隔，不受 16 参数上限影响。
 
@@ -300,7 +303,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | OSC | 优先级 | 要点 |
 |---|---|---|
 | **7501**（含 `;?` 应答） | P0 | 按规范 rev 0.4 实现，细节见 agent-cli-integration §6.1：最多 256 条记录，LRU 淘汰；收到 OSC 133;A 或进程退出时丢弃 working/blocked，保留 done/error；RIS 清空，DECSTR 不清；超长或 base64 非法时整条丢弃；msg/title 解码后含控制字符则拒收，并去掉 bidi 字符。**应答 `OSC 7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth`，终止符与查询一致**；紧跟在后面的 DA1 照常应答。状态存在内核里的 `ProgramStatusStore`，变化时产生事件 |
-| 0/1/2 标题 | P0 | 区分 icon title 和 window title；P1：XTWINOPS 22/23 push/pop 标题 |
+| 0/1/2 标题 | P0 | 区分 icon title 和 window title。XTWINOPS 22/23（标题入栈、出栈）已实现，照 xterm：第二个参数支持 0 和 2，出栈恢复哪些看出栈自己的参数；1（只有 icon 标题）不支持，Vim 用 22;1、23;1 存取 icon 标题，所以 Vim 退出时 icon 标题不恢复，kelp-appcore 不显示 icon 标题，用户看不出来。libghostty 没实现（差异清单 title-stack） |
 | 7（cwd） | P0 | 解析 `file://host/path`，做百分号解码，产生事件 |
 | 8 超链接 | P0 | `id=` 参数加 URI；全局 `HyperlinkTable` 带引用计数；cell 只存一个位，真值放在页内映射里；URI 长度上限 8 KiB |
 
@@ -332,7 +335,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | OSC 10/11/12 | P0 | `rgb:rrrr/gggg/bbbb`，终止符与查询一致 |
 | DSR、DECXCPR | P0 | |
 | XTWINOPS 14/16/18（像素和格子尺寸） | P1 | 需要 app 提供 cell 的像素尺寸（`resize` 会带上） |
-| XTGETTCAP（`DCS + q`）、DECRQSS（`DCS $ q`：`m`、`r`、` q`、`s`） | P1 | neovim 等程序会查 `Tc`/`RGB` |
+| XTGETTCAP（`DCS + q`）、DECRQSS（`DCS $ q`：`m`、`r`、` q`、`s`） | P1 | 已实现（`terminal/dcs.rs`、`tcap.rs`）。XTGETTCAP 的名单和理由见 `docs/research/terminfo.md` §2.3，不认识的名字不回。DECRQSS 和 libghostty 逐字一致（`kelp-vt-difftest/tests/dcs.rs`，其中随机 SGR 500 例）；不认识的设置回 `DCS 0 $ r ST`，超过两个字节的不回 |
 | DECRQCRA（矩形校验和） | P1，测试用 | **esctest 靠它读回屏幕内容**。【事实】Ghostty 实现了（`xt_checksum.zig`）。产品构建里默认关闭 |
 
 所有应答都放在 `reply/` 模块里，每条都有单元测试（agent-cli-integration §6.11 的要求）。
@@ -742,16 +745,22 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
 - 按位置删（`d=c/p/q/x/y/z`）是二维查询，扫当前屏幕的紧凑数组：字段分开存，判断是向量化的比较循环。按行、按格删（`c/p/q/y`）先用两个有序索引判断：所有摆放都在这一行之上结束、或者都在这一行之下开始，就不扫（常见的"在别处删"）。【限制】摆放分布在这一行两边、只是没有覆盖它时，仍然要扫，代价和摆放数成正比，上限下每块 64 KiB 约 3–10 ms。
 - 实测（release，机器负载约 20）：上限下每种情形每块 64 KiB 的占锁，ED 2 ≤ 3.4 ms，ED 3 ≤ 1.2 ms，按 id / 范围删 ≤ 1.7 ms，同一张图带不同 `p=` 反复摆放约 1 ms，按位置删 3–9.4 ms（`d=c` 最慢）。回归测试是 `graphics_commands_at_the_caps_stay_fast`：同一块输入和没有图片的终端比耗时之比（上限 30 倍，实测 debug ≤ 5.6、release ≤ 3.5；原先是几百到上千倍），不用绝对阈值，机器负载高时不误报；没有索引的 `d=x/z` 只设秒级上限。
 
-**还没做的（P1，按计划之后补）**：DCS（XTGETTCAP、DECRQSS）、OSC 99、DECSLRM。
+**还没做的（P1，按计划之后补）**：OSC 99、DECSLRM。
 
 **大图边收边解**（M3）：原先最后一块到了才把整段 base64 一起解码、zlib 解压，持锁时一次处理几百 MiB。现在：
 - 每收到一段 base64 就解码（`base64::Decoder`，没凑满一组的位留到下一段），`o=z` 时接着用 miniz_oxide 的流式 `inflate` 解压（`graphics/payload.rs`），最后一块到了只剩收尾。
 - 一条 APC 发完的长 payload 也一样：控制数据收全以后，每攒够 64 KiB 就交给图片仓库（`dispatch.rs` 的 `Apc`），不再把整条攒起来。
 - 结果和错误跟原来一次解完相同。`incremental_image_decoding_matches_one_shot` 拿原来的做法当参照，随机生成格式、尺寸、zlib（正常、截断、改坏、超过声明的大小）、带空白和 `=` 的 base64，一条 APC 或随机分块，再随机切开喂，比应答和存下的数据。其中 400 例把总上限调到几 KB 到 150 KB，走到 APC 上限和 EFBIG。
 - 一条 APC 超过 `max_apc_bytes` 时照旧整条静默丢掉。分块传输的中间一块超长时，前面收到的那部分已经解进去了、退不回来，所以整个传输作废（原来是这一块丢掉、传输还在），测试见 `oversized_streamed_apc_is_dropped`。
+- 和 libghostty 对照（2026-10-22，源码 @765ea37a，`kelp-vt-difftest/tests/apc_limit.rs`）：
+  - 【事实】libghostty 也是整条静默丢掉，不回错误，`q=` 不影响。超过上限时，`apc.zig` 的 `feed` 把状态改成 `.ignore`，`end` 返回 null，命令不执行。两边都超的时候，应答和仓库都一致。
+  - 【事实】上限的算法不同。libghostty 每条 APC 的上限是固定的 65 MiB（`Protocol.defaultMaxBytes(.kitty)`），只数 `;` 之后的正文，等于上限的照收。嵌入方能改这个值，但 C API 没有这个选项。kelp 按图片总上限换算，默认约 427 MiB。所以 65 MiB 到 427 MiB 之间的单条 APC，libghostty 丢掉，kelp 照常处理（差异清单 apc-limit-size）。
+  - 【事实】分块传输中间一块超长时，libghostty 只丢这一块，传输接着收。剩下的数据刚好够的话，它存下一张缺了一块的图、回 OK；不够或多了，回 `EINVAL: invalid data`。kelp 整个传输作废，后面的块当成新的传输，回 `EINVAL: dimensions required`（差异清单 apc-oversized-chunk）。
+  - 【推断】这两处都不影响常见程序。kitty 的 icat 和各种图片库都按 4096 字节分块发，碰不到任何一边的上限。
 - 解出来的数据占着内存，总上限按它算（A3 复查）：进行中的传输占的（`Payload::held`，解出来的字节）合起来不超过 `max_total_bytes`，正在收的新传输也算在内，峰值是一倍上限，加上最多一个 64 KiB 的解压缓冲。原先只算 base64 文本，`o=z` 时几 KB 的压缩数据就能让每个没收完的传输各占一份上限（ac7 实测 RSS 从 66 MiB 涨到 386 MiB）。
-  - 新传输放不下时先挤掉最老的进行中传输，挤完还放不下就作废，收完报 EFBIG；后续块放不下时这个传输当场报 EFBIG 并作废，不挤别的（先开始的先收完）。
-  - 测试：`in_flight_zlib_transfers_share_the_byte_limit`（中途多占也不超过 64 KiB，靠测试专用的 `OVERSHOOT` 计数，不看墙钟）、`in_flight_limit_drops_the_growing_transfer_and_new_ones_evict`、`chunked_transfer_limits_are_inclusive`（两种上限都是"等于时收下"）、`invalid_base64_after_the_limit_is_still_reported`。
+  - 新传输放不下时挤掉进行中的传输，挤到放得下为止：先挤同一张图的旧传输（分块传输的第一块收完时本来就要替换掉它），再从最老的挤起。挤完还放不下就作废，收完报 EFBIG。新传输自己解出来的就已经超过总上限时不挤，直接作废（A3 复审）。这里只看解出来的字节：`o=z` 解压停在中途时，加上还留着的压缩输入会超过上限，但挤掉别的以后照样解得完（A3 跟进复审，ac7 的探针在上限 1 MiB 时 165 组里有 24 组误报 EFBIG）。后续块放不下时这个传输当场报 EFBIG 并作废，不挤别的（先开始的先收完）。
+  - 已知限制：一条 APC 边收边解时，挤掉别的传输以后，这条 APC 仍可能因为超过 `max_apc_bytes` 被整条丢掉，结果两个都没了（ac7 的探针：上限 100K，一条 120K 的 PNG）。挤的时候还不知道这条 APC 有多长，挡不住。同一张图重新开始分块传输时也一样：先挤掉了它的旧传输，这条 APC 再被丢掉，旧的那半截也没了（原来要等新的第一块收完、`start_pending` 时才删旧的）。
+  - 测试：`in_flight_zlib_transfers_share_the_byte_limit`（中途多占也不超过 64 KiB，靠测试专用的 `OVERSHOOT` 计数，不看墙钟）、`in_flight_limit_drops_the_growing_transfer_and_new_ones_evict`、`chunked_transfer_limits_are_inclusive`（两种上限都是"等于时收下"）、`invalid_base64_after_the_limit_is_still_reported`；挤的顺序和次数见 `new_transfers_evict_the_oldest_until_they_fit`、`restarting_a_transfer_evicts_its_old_one_first`、`a_transfer_over_the_limit_by_itself_evicts_nothing`、`a_zlib_transfer_stopped_midway_evicts_and_fits`、`a_new_transfer_without_an_id_evicts_the_oldest`、`a_whole_transfer_does_not_evict_its_chunked_namesake_first`，`Payload` 的 `held` 和 `exceed` 见 `payload.rs` 的单元测试。
 - 实测【事实】（`examples/image_bench.rs`：8192² RGBA，按 64 KiB 一块交给终端；release，机器负载约 7，改前改后各跑两次）：
 
   | 传法 | 最坏一块，改前 | 最坏一块，改后 | 总计，改前 | 总计，改后 |
@@ -764,5 +773,5 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
   - M2 复查记的最坏一块是 460–490 ms，比这里改前的数字小。当时的探针源码已经不在了，差在哪里没有核对。
   - 上表"改后"的最后一块剩下的主要是一次拷贝：解出来的 `Vec<u8>`（256 MiB）拷进 `ImageData.data: Arc<[u8]>`，插桩实测 6.7–110 ms，抖动大。kelp-vt 里不用 unsafe，这次拷贝省不掉，所以把 kelp-core 的 `ImageData.data` 改成了 `Arc<Vec<u8>>`，解出来的 `Vec` 直接包进去。改完重跑三次（负载 6–9）：最后一块一条 APC 0.11–1.2 ms、分块 0.08–1.2 ms、分块加 zlib 0.19–0.31 ms、不压缩的 PNG 0.09–0.11 ms；这时最慢的块都在中间，是负载造成的抖动（最多约 18 ms）。
   - 【推断】不压缩的 PNG 按倍数增长，`Vec` 的容量最多是长度的两倍，多出来的部分没写过，只占虚拟内存，不占物理页。没有做 `shrink_to_fit`：缩小时分配器可能再拷一遍。
-  - 修完内存上限以后重跑（负载 7–13，三到五次）：最后一块一条 APC 26–40 ms、分块 7.6–17 ms、分块加 zlib 5.6–17 ms，和上表同一量级。
+  - 修完内存上限以后重跑（负载 7–13，三到五次）：最后一块一条 APC 26–40 ms、分块 7.6–17 ms、分块加 zlib 5.6–17 ms，和上表同一量级。【已查明，2026-10-22】原因是 `base64::Decoder::feed` 每段多 `reserve` 几个字节：按宽高精确预留的缓冲在最后一段被撑破，`Vec` 翻倍到 512 MiB，持锁时搬家拷贝。去掉以后（b6e70d08，负载 7–8，三次）最后一块是 66–286 µs（分块加 zlib 有一次 4.2 ms）。
   - 不压缩的 PNG（f=100）事先不知道大小，缓冲按倍数增长，长到几十、上百 MiB 时有一次大的拷贝。8192² 大小的 PNG 一条 APC 跑五次，中间块最慢 0.4–37 ms；同样负载下预先分配、不会重新分配的 f=32 中间块也出现过 79 ms。看不出和负载的抖动有区别，先不处理。

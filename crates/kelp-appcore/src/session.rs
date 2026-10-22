@@ -350,6 +350,12 @@ struct View {
     /// 滑出造成的标题栏变化（`chrome::settled_input`）。
     chrome_input: ChromeInput,
     resized_at: Instant,
+    /// 用户正在拖窗口边缘改尺寸（[`Session::set_live_resize`]）：这期间网格不居中。
+    live_resize: bool,
+    /// 拖动期间下一次回来看拖动结束了没有（winit 没有结束的事件，见 `set_live_resize`）。
+    live_resize_check: Option<Instant>,
+    /// 渲染器现在居不居中网格（[`Session::sync_centering`]）。
+    center_grid: bool,
     /// 渲染器正在用的 scale factor。物理像素和逻辑 pt 的换算都用它，不用
     /// `window.scale_factor()`：`set_scale_factor` 失败时渲染器还停在旧值，两边要一致。
     scale: f64,
@@ -1512,10 +1518,14 @@ impl Session {
     /// 除了渲染以外要按时醒来的事：agent 的定时（融合窗口、补探测）、拖选区的自动滚动和
     /// 配置重载的去抖。
     fn timers(&self) -> Option<Instant> {
-        let windows = self
-            .windows
-            .iter()
-            .flat_map(|w| [w.autoscroll_at, w.scrollbar.hide_at(), w.blink_wake_at]);
+        let windows = self.windows.iter().flat_map(|w| {
+            [
+                w.autoscroll_at,
+                w.scrollbar.hide_at(),
+                w.blink_wake_at,
+                w.view.as_ref().and_then(|v| v.live_resize_check),
+            ]
+        });
         [
             self.agent_wake_at,
             self.reload_debounce.due(),
@@ -1530,14 +1540,23 @@ impl Session {
         .min()
     }
 
-    fn agent_timers(&mut self, now: Instant) {
-        let due: Vec<PaneId> = self
+    /// `due` 是这次醒来定的时刻（[`Session::tick`] 的 `agent_wake_at`），不晚于 `now`。
+    fn agent_timers(&mut self, due: Instant, now: Instant) {
+        // 融合窗口在 `due` 结束时 tab 图标会变；只是补探测（结果之后经消息回来）、补算标题
+        // （变了自己重画）时画面不变。比较 `due` 之前一刻和现在画出来的样子，变了才重画。
+        let just_before = due.checked_sub(Duration::from_nanos(1)).unwrap_or(due);
+        let before: Vec<_> = self
+            .panes
+            .iter()
+            .map(|(id, p)| (id, p.agent_view(just_before)))
+            .collect();
+        let probes: Vec<PaneId> = self
             .panes
             .iter()
             .filter(|(_, p)| p.probe_pending && probe::due(p.last_probe, now))
             .map(|(id, _)| id)
             .collect();
-        for id in due {
+        for id in probes {
             self.maybe_probe(id);
         }
         let retitled: Vec<PaneId> = self
@@ -1551,7 +1570,19 @@ impl Session {
         for win in self.windows.ids() {
             self.mark_active_seen(win);
         }
-        self.redraw_all();
+        // 画出来的样子变了的 pane，重画它所在的窗口。
+        let changed: Vec<WindowId> = before
+            .into_iter()
+            .filter(|(id, view)| {
+                self.panes
+                    .get(*id)
+                    .is_some_and(|p| p.agent_view(now) != *view)
+            })
+            .filter_map(|(id, _)| self.windows.of_tab(self.panes.tab_of(id)?))
+            .collect();
+        for win in changed {
+            self.redraw(win);
+        }
     }
 
     fn handle_agent_report(&mut self, report: kelp_ipc::AgentReport) {
@@ -2928,6 +2959,8 @@ impl Session {
     }
 
     fn render(&mut self, win: WindowId) {
+        // 拖动的第一帧就贴左上角，松手后的第一帧就居中（这一帧本来就要画，不用另要）。
+        self.sync_centering(win);
         // RedrawRequested 比 about_to_wait 先到。先应用新网格再取快照，这一帧就是新尺寸，
         // 不用等子进程下一次输出（前台跑着 sleep、tail -f 时它可能一直不输出）。
         self.apply_pending_grid(win);
@@ -5179,8 +5212,13 @@ impl Session {
             MainMsg::AgentEvent(event) => self.handle_agent_event(event),
             MainMsg::AgentProbe((id, detected, session)) => {
                 if let Some(pane) = self.panes.get_mut(id) {
-                    pane.agent.on_detected(detected, session, Instant::now());
-                    self.pane_agent_changed(id);
+                    // 有输出就探测（每秒最多一次），结果多半和上次一样：画出来的没变就不重画。
+                    let now = Instant::now();
+                    let before = pane.agent_view(now);
+                    pane.agent.on_detected(detected, session, now);
+                    if pane.agent_view(now) != before {
+                        self.pane_agent_changed(id);
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
@@ -5355,6 +5393,9 @@ impl Session {
             titlebar,
             laid_out: false,
             resized_at: Instant::now(),
+            live_resize: false,
+            live_resize_check: None,
+            center_grid: true,
             scale,
             focused: true,
             occluded: false,
@@ -5484,12 +5525,29 @@ impl Session {
     /// 测量的时间表到点了：记 mark、合成按键，最后退出。
     #[cfg(feature = "frame-stats")]
     fn run_bench(&mut self, now: Instant) {
-        use crate::frame_bench::Step;
+        use crate::frame_bench::{Look, Step};
         // 测量在第一个窗口上做；没有窗口时时间表不往前走。
         let Some(win) = self.windows.first_id() else {
             return;
         };
-        let Some(step) = self.bench.as_mut().and_then(|b| b.step(now)) else {
+        let Some(mut bench) = self.bench.take() else {
+            return;
+        };
+        let step = bench.step(now, || Look {
+            busy: self.active_pane(win).is_some_and(Pane::is_running),
+            last_line: self
+                .windows
+                .get(win)
+                .map(|w| w.view_text.visible())
+                .unwrap_or_default()
+                .lines()
+                .rev()
+                .find(|l| !l.is_empty())
+                .unwrap_or_default()
+                .to_owned(),
+        });
+        self.bench = Some(bench);
+        let Some(step) = step else {
             return;
         };
         match step {
@@ -5627,6 +5685,54 @@ impl Session {
             w.force_opaque = on;
             self.sync_background_opacity(win);
         }
+    }
+
+    /// 用户在不在拖窗口边缘改尺寸（kelp-render.md §5）。拖动期间网格贴着 pane 的左上角，不然居中
+    /// 会让内容跟着拖动锯齿状地挪；结束时重新居中（[`Session::sync_centering`]），要一帧。没变时
+    /// 什么也不做。
+    ///
+    /// Swift 外壳在 viewWillStartLiveResize 和 viewDidEndLiveResize 里调（`kelp_window_live_resize`）。
+    /// winit 没有这两个事件：前端在 Resized 里和每轮推一次 `NSView.inLiveResize`，拖动期间
+    /// [`Session::tick`] 每隔 [`kelp_render::RESIZE_SYNC`] 醒一次，松手以后没有别的事件也能读到
+    /// 拖动结束。进出全屏、缩放按钮这些不是拖动的改尺寸照旧居中。
+    pub fn set_live_resize(&mut self, win: WindowId, active: bool) {
+        if !self.is_window(win) {
+            return;
+        }
+        let Some(w) = self
+            .windows
+            .view_mut(win)
+            .filter(|w| w.live_resize != active)
+        else {
+            return;
+        };
+        w.live_resize = active;
+        // 按住边缘还没动时也定一个：之后一次改尺寸都没有，松手也能读到（winit 没有结束事件）。
+        w.live_resize_check = active.then(|| Instant::now() + kelp_render::RESIZE_SYNC);
+        if self.sync_centering(win) {
+            self.redraw(win);
+        }
+    }
+
+    /// 网格居不居中（kelp-render.md §5）：拖窗口边缘、分屏的分隔线、侧栏的分隔条期间，pane 的
+    /// 尺寸在连续变，居中会让内容锯齿状地挪，这时贴左上角；都松手了再居中。拖动的开始和结束散在
+    /// 好几处（按下、松手、关 tab、失焦……），所以不在每处切换，而是在 tick、画帧之前和
+    /// `set_live_resize` 里看一次。返回 true 表示刚回到居中，调用方要一帧（画帧时不用）。
+    fn sync_centering(&mut self, win: WindowId) -> bool {
+        let Some(ws) = self.windows.get_mut(win) else {
+            return false;
+        };
+        let dragging = ws.split_drag.is_some() || ws.sidebar_drag.is_some();
+        let Some(w) = ws.view.as_mut() else {
+            return false;
+        };
+        let center = !(w.live_resize || dragging);
+        if w.center_grid == center {
+            return false;
+        }
+        w.center_grid = center;
+        w.renderer.set_center_grid(center);
+        center
     }
 
     /// 能不能用玻璃侧栏（kelp-render.md §7.7），由 [`Session::sync_opacity`] 算。没变时什么也不做。
@@ -6017,6 +6123,9 @@ impl Session {
         }
         if let Some(w) = self.windows.view_mut(win) {
             w.renderer.resize(size);
+            if w.live_resize {
+                w.live_resize_check = Some(Instant::now() + kelp_render::RESIZE_SYNC);
+            }
         }
         self.relayout(win);
         if let Some(w) = self.windows.view_mut(win) {
@@ -6099,9 +6208,10 @@ impl Session {
     }
 
     /// 定时的醒来到点了（前端按 [`Session::tick`] 给的时间定时）：失败帧的重试到点就重画。
+    /// 别的定时（动画、闪烁、滚动条、agent……）由紧接着的 `tick` 各自决定要不要画，这里不
+    /// 一律重画：不然空闲时补一次探测也多画一帧。
     pub fn timer_fired(&mut self) {
         self.redraw_if_due();
-        self.redraw_all();
     }
 
     /// 每轮事件处理完调一次：处理到点的定时事情，同步 tab 栏、tooltip、Dock 等，返回下次要
@@ -6114,8 +6224,8 @@ impl Session {
         }
         self.paste_dropped();
         // agent 的定时事情（融合窗口结束、补探测）不受窗口遮挡影响，单独排。
-        if self.agent_wake_at.is_some_and(|t| t <= now) {
-            self.agent_timers(now);
+        if let Some(due) = self.agent_wake_at.filter(|&t| t <= now) {
+            self.agent_timers(due, now);
         }
         let wins = self.windows.ids();
         for &win in &wins {
@@ -6169,9 +6279,20 @@ impl Session {
         {
             self.autoscroll(win, now);
         }
+        // 分隔线、分隔条松手（或者被关 tab、失焦打断）以后回到居中。
+        if self.sync_centering(win) {
+            self.redraw(win);
+        }
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };
+        // 拖窗口边缘期间定时回来：前端在 tick 之前已经推过这一轮的拖动状态，松手了的话
+        // `set_live_resize` 已经清掉定时；还在拖（停在那里不动）就接着定时。
+        if let Some(w) = ws.view.as_mut()
+            && w.live_resize_check.is_some_and(|t| t <= now)
+        {
+            w.live_resize_check = w.live_resize.then(|| now + kelp_render::RESIZE_SYNC);
+        }
         // 滚动停下一秒：藏起滚动条（重画一次，之后不再定时）。光标或闪烁的字亮灭到了切换的
         // 时刻：重画（只改光标那一格、有闪烁字的那几行）。
         let expired = ws.scrollbar.expire(now);
@@ -7362,6 +7483,8 @@ fn launch_link(uri: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod frame_wake;
 
     const GRID: GridSize = GridSize {
         cols: 80,
@@ -8942,6 +9065,99 @@ mod tests {
         let shown = h.app.tab_shown(asking.tab, Instant::now());
         assert_eq!(shown.status, Some(TabStatus::Working));
         assert!(shown.bypass);
+    }
+
+    /// agent 相关的醒来和探测结果只在 tab 上画出来的东西变了时才要帧：空闲的 shell 有输出就会
+    /// 补一次探测，以前每次都多画一帧。融合窗口到点、探测发现了 agent 时照样要帧。前端的定时
+    /// 到点本身也不再一律要帧。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn agent_wakeups_draw_only_when_the_tab_changes() {
+        use kelp_agents::AgentState;
+        use kelp_agents::osc::OscOutcome;
+        use kelp_agents::process::DetectedAgent;
+        use kelp_agents::sessions_file::ClaudeSession;
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render(WIN);
+        let wanted = |app: &Session| {
+            let mut v = Vec::new();
+            app.take_frames_wanted(&mut v);
+            !v.is_empty()
+        };
+        wanted(&h.app);
+
+        // 前端的定时到点，没有要重试的帧：不要帧。
+        h.app.timer_fired();
+        assert!(!wanted(&h.app), "a timer alone");
+
+        // 探测：不是 agent，和之前一样。
+        h.app
+            .main_message(MainMsg::AgentProbe((tab.pane, None, None)));
+        assert!(!wanted(&h.app), "nothing detected, nothing changed");
+        let probe = |state| {
+            let detected = DetectedAgent {
+                kind: kelp_agents::AgentKind::Claude,
+                pid: 10,
+                version: None,
+                bypass: false,
+            };
+            let session = ClaudeSession {
+                session_id: None,
+                name: None,
+                cwd: None,
+                state: Some(state),
+            };
+            MainMsg::AgentProbe((tab.pane, Some(detected), Some(session)))
+        };
+        h.app.main_message(probe(AgentState::Working));
+        assert!(wanted(&h.app), "found a working agent");
+        h.app.main_message(probe(AgentState::Working));
+        assert!(!wanted(&h.app), "the same again");
+
+        // 补被推迟的探测时醒来：结果之后经消息回来，现在画面不变。（`maybe_probe` 按真实时间
+        // 判断，这里的时间是拨快的，它会再推迟一次；画面照样不变。）
+        let t0 = Instant::now();
+        {
+            let pane = h.app.panes.get_mut(tab.pane).unwrap();
+            pane.probe_pending = true;
+            pane.last_probe = Some(t0);
+        }
+        h.app.tick(t0);
+        wanted(&h.app);
+        let at = t0 + probe::MIN_INTERVAL;
+        assert_eq!(h.app.agent_wake_at, Some(at));
+        h.app.tick(at);
+        assert!(!wanted(&h.app), "a deferred probe");
+        h.app.panes.get_mut(tab.pane).unwrap().probe_pending = false;
+
+        // 融合窗口：hook 说 working，紧跟着 OSC 说 idle。窗口结束时 tab 图标变，要一帧。
+        let t1 = at + Duration::from_millis(10);
+        {
+            let agent = &mut h.app.panes.get_mut(tab.pane).unwrap().agent;
+            agent.on_report(Some(AgentState::Working), None, t1);
+            let idle = OscOutcome {
+                state: Some(AgentState::Idle),
+                agent: None,
+                detail: None,
+            };
+            agent.on_osc(idle, t1 + Duration::from_millis(100));
+        }
+        let t2 = t1 + Duration::from_millis(200);
+        h.app.tick(t2);
+        wanted(&h.app);
+        let pane = h.app.panes.get(tab.pane).unwrap();
+        let flip = pane
+            .agent
+            .next_change(t2)
+            .expect("the OSC takes over later");
+        assert_eq!(h.app.agent_wake_at, Some(flip));
+        h.app.tick(flip);
+        assert!(
+            wanted(&h.app),
+            "the conflict window ended, the icon changes"
+        );
     }
 
     /// 放大时藏起来的 pane 算没在看：它的 Done 不算已读，进角标。还原放大（焦点没变）露出它
@@ -11322,9 +11538,14 @@ mod tests {
         let mut h = offscreen(app);
         let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
         let t0 = Instant::now() - Duration::from_secs(100);
-        h.app.bench = Some(crate::frame_bench::Bench::new("/tmp/f".into(), t0));
-        // idle、typing、60 个字母，然后是 cat 那一步。
-        for _ in 0..63 {
+        h.app.bench = Some(crate::frame_bench::Bench::new(
+            "/tmp/f".into(),
+            crate::frame_bench::FULL,
+            t0,
+        ));
+        // idle、typing、60 个字母，然后是 cat 那一步。这个 pane 不出提示符、不回显，等提示符和
+        // 等回显都等到上限（时间是拨过去的，不用真等）。
+        while !h.app.bench.as_ref().unwrap().started_cat() {
             let at = h.app.bench.as_ref().unwrap().wake().unwrap();
             h.app.run_bench(at);
         }
@@ -11352,7 +11573,7 @@ mod tests {
                 .count()
         };
         // Ctrl-U、命令、回车在 cat 段；60 个字母在打字段。
-        let command = "while :; do cat '/tmp/f'; done".len();
+        let command = "while :; do cat '/tmp/f' || break; done".len();
         assert_eq!((keys(false), keys(true)), (60, command + 2), "{lines:?}");
     }
 
@@ -12386,6 +12607,144 @@ mod tests {
         assert_eq!(kinds(&left).len(), 4, "{:?}", kinds(&left));
     }
 
+    /// 拖窗口边缘期间网格贴左上角（指针换算格子用同一个原点），松手重新居中并要一帧。拖动期间
+    /// 拖动开始和每次改尺寸都定一个 RESIZE_SYNC 之后的唤醒；到点还在拖就接着定，松手以后不再定。
+    /// 不是拖动的改尺寸照旧居中，也不定时。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_grid_hugs_the_top_left_while_the_window_edge_is_dragged() {
+        let clip = clipboard();
+        let app = session(&clip, Arc::new(NoWake));
+        let mut h = offscreen_at(app, (2000, 1200), 2.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let pad = (kelp_render::DEFAULT_PADDING * 2.0).round() as u32;
+        let origin = |app: &Session| {
+            let rect = app.active_layout(WIN).rect_of(tab.pane).unwrap();
+            let corner = (
+                (rect.x * 2.0).round() as u32 + pad,
+                (rect.y * 2.0).round() as u32 + pad,
+            );
+            let at = app.pane_geom(WIN, tab.pane).unwrap().origin;
+            assert_eq!(
+                at,
+                app.windows
+                    .view(WIN)
+                    .unwrap()
+                    .renderer
+                    .grid_origin_for(rect)
+            );
+            at == corner
+        };
+        let check = |app: &Session| app.windows.view(WIN).unwrap().live_resize_check;
+        let wanted = |app: &Session| {
+            let mut v = Vec::new();
+            app.take_frames_wanted(&mut v);
+            !v.is_empty()
+        };
+        assert!(!origin(&h.app), "this size leaves spare room, centered");
+
+        h.app.set_live_resize(WIN, true);
+        // 按住了还没动：也要回来看，不然一直不动就松手时 winit 读不到结束。
+        let held = check(&h.app).expect("comes back before any resize");
+        assert!(h.app.timers().is_some_and(|t| t <= held));
+        h.app.resized(WIN, (2010, 1214));
+        assert!(origin(&h.app), "top left while dragging");
+        let at = check(&h.app).expect("comes back to see if the drag ended");
+        assert!(h.app.timers().is_some_and(|t| t <= at));
+        // 停在那里不动：到点还在拖，接着定时。
+        h.app.tick(at);
+        assert!(check(&h.app).is_some_and(|t| t > at));
+        wanted(&h.app);
+
+        h.app.set_live_resize(WIN, false);
+        assert!(!origin(&h.app), "centered again");
+        assert!(wanted(&h.app), "redraws at the new place");
+        assert_eq!(check(&h.app), None);
+        h.app.set_live_resize(WIN, false);
+        assert!(!wanted(&h.app), "nothing changed");
+
+        // 不是拖动的改尺寸（全屏、缩放按钮）：居中，不定时。
+        h.app.resized(WIN, (2030, 1222));
+        assert!(!origin(&h.app));
+        assert_eq!(check(&h.app), None);
+    }
+
+    /// 拖分屏的分隔线、侧栏的分隔条期间 pane 的尺寸也在连续变：同样贴左上角，松手（或者被失焦
+    /// 打断）以后下一轮 tick 重新居中，要一帧。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_grid_hugs_the_top_left_while_a_divider_is_dragged() {
+        use kelp_core::MouseButton::Left;
+        // 第一个格子是不是贴着 pane 的左上角（加留白）。指针换算用的原点和渲染器的一致。
+        let hugs = |app: &Session, pane: PaneId| {
+            let rect = app.active_layout(WIN).rect_of(pane).unwrap();
+            let pad = kelp_render::DEFAULT_PADDING.round() as u32;
+            let corner = (rect.x.round() as u32 + pad, rect.y.round() as u32 + pad);
+            let at = app.pane_geom(WIN, pane).unwrap().origin;
+            assert_eq!(
+                at,
+                app.windows
+                    .view(WIN)
+                    .unwrap()
+                    .renderer
+                    .grid_origin_for(rect)
+            );
+            at == corner
+        };
+        let wanted = |app: &Session| {
+            let mut v = Vec::new();
+            app.take_frames_wanted(&mut v);
+            !v.is_empty()
+        };
+
+        let (mut h, left, _right) = split_window();
+        let divider = h.app.active_layout(WIN).dividers[0];
+        let at = center(divider.rect);
+        assert!(
+            !hugs(&h.app, left.pane),
+            "this size leaves spare room, centered"
+        );
+        h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app
+            .pointer_moved(WIN, (f64::from(at.0 + 37.0), f64::from(at.1)));
+        h.app.render(WIN);
+        assert!(ws(&h.app).split_drag.is_some());
+        assert!(hugs(&h.app, left.pane), "top left while the divider moves");
+        h.app.mouse_button(WIN, Some(Left), false, None);
+        wanted(&h.app);
+        h.app.tick(Instant::now());
+        assert!(h.app.windows.view(WIN).unwrap().center_grid);
+        assert!(wanted(&h.app), "redraws centered");
+
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let g = {
+            let w = h.app.windows.view(WIN).unwrap();
+            ws(&h.app).tab_layout(w).grip
+        };
+        let at = (f64::from(g.x + g.w / 2.0), f64::from(g.y + g.h / 2.0));
+        h.app.pointer_moved(WIN, at);
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app.pointer_moved(WIN, (at.0 + 23.0, at.1));
+        h.app.render(WIN);
+        assert!(ws(&h.app).sidebar_drag.is_some());
+        assert!(
+            hugs(&h.app, tab.pane),
+            "top left while the sidebar grip moves"
+        );
+        // 拖到一半失焦：拖动结束，同样回到居中。
+        h.app.focus_changed(WIN, false);
+        assert!(ws(&h.app).sidebar_drag.is_none());
+        wanted(&h.app);
+        h.app.tick(Instant::now());
+        assert!(h.app.windows.view(WIN).unwrap().center_grid);
+        assert!(wanted(&h.app), "redraws centered");
+    }
+
     /// scale 2、tab 在左边的侧栏里：网格不从窗口左上角开始，物理像素和逻辑 pt 要换算对。
     #[test]
     #[cfg(target_os = "macos")]
@@ -12957,6 +13316,27 @@ mod tests {
         assert_eq!(set_title(&mut h.app, "vim"), ["vim"]);
         assert_eq!(set_title(&mut h.app, "vim"), Vec::<String>::new());
         assert_eq!(set_title(&mut h.app, "top"), ["top"]);
+    }
+
+    /// 标题出栈回到"程序没设过"（kelp-vt 推一个空标题，见 `title_pop_returns_to_never_set`）：
+    /// tab 退回后备的名字，不是空标题，也不留着出栈前的标题。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_title_popped_back_to_unset_falls_back() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let fallback = h.app.panes.get(tab.pane).unwrap().title.clone();
+        assert!(!fallback.is_empty());
+        for t in ["nvim", ""] {
+            h.app.main_message(MainMsg::CoreEvents(
+                tab.pane,
+                vec![TermEvent::Title(t.into())],
+            ));
+        }
+        let title = &h.app.panes.get(tab.pane).unwrap().title;
+        assert!(!title.is_empty());
+        assert_ne!(title, "nvim");
     }
 
     /// 编辑期间程序改了标题（OSC 2）：标题位置不变，不打断编辑；原样提交预填的标题不算起名字，

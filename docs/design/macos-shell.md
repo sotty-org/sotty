@@ -225,7 +225,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - 第 6 阶段之后，macOS 部分（AppKit 补丁）随 winit 的 macOS 路径一起删掉；
   - spec 类型提前挪进 `kelp-appcore`；
   - `open_in_text_editor` 是纯 Rust，也挪过去。
-- **kelp-settings-ui**（spike，41dbd28b、a8dc7cb4）：orchestrator 决定先合进 main，过渡期由 winit 前端用它开 Settings 和 Import。第 5 阶段把它的 Swift 代码并进 macOS 工程，这个 crate 随后删掉：在 B 下由 Swift 拥有窗口，不再需要 Rust 去开 Swift 窗口。过渡期它只链进 kelp-app，不能和 `libkelp_ffi.a` 一起链进 Swift app（§6 第 5 项）。
+- **kelp-settings-ui**（spike，41dbd28b、a8dc7cb4）：orchestrator 决定先合进 main，过渡期由 winit 前端用它开 Settings 和 Import。第 5 阶段把它的 Swift 代码并进 macOS 工程（已做：源码在 `macos/KelpShell/Settings*.swift`，这个 crate 的 build.rs 直接编那几个共用文件，过渡期只有一份源码），这个 crate 第 6 阶段随 winit 前端一起删掉（orchestrator 定）：在 B 下由 Swift 拥有窗口，不再需要 Rust 去开 Swift 窗口。过渡期它只链进 kelp-app，不能和 `libkelp_ffi.a` 一起链进 Swift app（§6 第 5 项）。
 - **依赖检查**：`kelp-appcore` 和 `kelp-ffi` 的依赖图里不能出现 `winit` 和 `objc2-app-kit`。用 `cargo metadata` 写成测试或检查脚本，第 0 阶段第 1 步就加上。
 
 ### 2.3 kelp-app 现有文件的归属
@@ -424,7 +424,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - `$'…'` 的转义只保证 POSIX 类 shell（bash、zsh、ksh）。
   - 第一版不收只有图片数据的拖放和 file promise。【推断】file promise 以后可以由 Swift 先接到临时目录，再走 `drop_files`；纯图片数据可以复用 ⌘V 存图片那条路。
 - 【已做】"减少透明度"（ABI 版本 8；kelp-f6、kelp-e2 同意，2026-10-22）：
-  - `kelp_app_set_reduce_transparency(app, reduce)`，和 `kelp_app_set_reduce_motion` 一样在 app 上，可以每轮推，没变时什么也不做。【待做】Swift 在 `Runtime.pushSystemState` 和 `accessibilityDisplayOptionsDidChange` 里推，kelp-e2 在 4a-1b 里加；加之前 Swift 外壳下这个开关不起作用。
+  - `kelp_app_set_reduce_transparency(app, reduce)`，和 `kelp_app_set_reduce_motion` 一样在 app 上，可以每轮推，没变时什么也不做。Swift 在 `Runtime.pushSystemState`（建窗口之前）和 `accessibilityDisplayOptionsDidChange` 里推（4a-1b）。
   - 规则搬进 appcore 的 `Session::sync_opacity`，winit 和 Swift 用同一套：开了"减少透明度"或窗口在原生全屏里（`set_titlebar` 的 `fullscreen`）时透明背景退回不透明；系统有玻璃、没开"减少透明度"时能用玻璃侧栏。winit 前端只推两个事实（`set_reduce_transparency`、`set_glass_supported`），不再自己算。【事实】和 winit 原来的规则等价：它每轮推标题栏，`fullscreen` 读的也是 styleMask 的 FullScreen 位。
   - Native 下 `fullscreen` 由 Swift 在 `windowWillEnterFullScreen` 里填（kelp-e2），所以进全屏动画一开始就退回不透明。
   - 测试：appcore 的 `opacity_follows_reduce_transparency_and_fullscreen`（建窗口之前推的值也生效、两个条件都撤掉才恢复、别的窗口的标题栏不算）；ffi.rs 的 `reduce_transparency_turns_the_background_opaque`（配置 0.8，经 C ABI 开关，窗口背景的不透明度在 1 和 0.8 之间切，没变时不发）。
@@ -599,6 +599,12 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
   - Swift 恢复 display link（第 1 阶段则是下一轮 run loop），在回调里调 `kelp_window_frame`；
   - 返回 false 时 Swift 暂停 display link。
   - 也就是说，是否需要画帧由 Rust 决定，什么时候画由 Swift 的 display link 决定。
+  - **空闲时不要帧**（kelp-b1 2026-10-22）：定时醒来（`Session::timer_fired`、`tick`）只在画面真的变了时要帧。以前有三处不管变没变都要一帧，空闲的 tab 在 shell 出提示符约 1 秒后还会多画 1–2 帧：
+    - `timer_fired` 一律重画：最早只有动画一种定时时留下的。现在动画和失败帧的重试由 `tick` 的 `Wake::Now` 要帧，闪烁、滚动条、agent 各自在 `tick` 里判断，`timer_fired` 只管到点的重试。拖窗口边缘按住不动时每 300 ms 醒一次（kelp-render.md §5），以前每次都多画一帧。
+    - 进程探测的结果（`MainMsg::AgentProbe`）：有输出就探测，每秒最多一次，结果多半和上次一样。现在比较前后画出来的 agent 部分（`Pane::agent_view`：状态、tab 图标、bypass 标记，不比 `since`），没变就不重画。
+    - `agent_timers`（补探测、补算后备标题、融合窗口到点）：比较醒来时刻之前一刻和现在画出来的 agent 部分，变了才重画。补算的标题变了由 `title_changed` 自己重画。
+    - 测试：kelp-appcore `agent_wakeups_draw_only_when_the_tab_changes`（5 个变异都被抓到）；Swift `RuntimeTests.testAnIdleTabCostsNothingInEitherFramePath`（等屏幕上出现提示符以后空闲 3 秒 0 帧）和 `testTheEndOfALiveResizeAsksForAFrame`（拖动中按住 0.5 秒 0 帧）。【实测】把 `timer_fired` 的一律重画加回去，这两个 Swift 测试都失败。
+    - 【推断】winit 前端里，动画的那一帧以前在 `new_events` 里就请求，现在要等同一轮的 `about_to_wait` 里 `tick` 返回 `Wake::Now` 才请求。都在同一轮事件循环里，应该看不出差别，没有实测。
   - 【待实现，1b】`Session::frame(win)` 现在不返回值（winit 前端按 `Session::tick` 给的时间定时画动画，用不上）。返回值"还要不要下一帧"的语义（动画、失败帧的重试和退避怎么折进去）到 1b 接 display link 时再定，第 7.5 步没有做。
 - **resize**（2026-10-22 kelp-b1 和 kelp-99 对齐）：
   - Swift 的 TerminalView 在 `setFrameSize:` 里先调 super，再调 `kelp_window_resize(win, bounds 宽, bounds 高, backingScaleFactor)`；也可以照 winit 用 frame-changed 通知（【事实】winit 0.30 在 `NSViewFrameDidChangeNotification` 的 `frameDidChange:` 里发 `Resized`），两种都在同一个调用栈里。scale 变了（`viewDidChangeBackingProperties`）也调它。
@@ -700,7 +706,11 @@ Swift 调进 Rust 的其他入口：
 - `kelp_app_menu_spec(app) -> kelp_string_s`：菜单的 JSON，第 3 阶段用。
 - `kelp_dialog_result`。
 - `kelp_app_should_terminate(app) -> NOW | CANCEL | LATER`。
-- `kelp_config_*`：给 Settings 用，沿用 kelp-f6 已定的接口（Swift 经 Rust 回调读写配置，走现有的 reload 路径）。
+- `kelp_config_open(app)`、`kelp_config_event(app, json)`、`kelp_config_close(app)`：第 5 阶段的 Settings（kelp-ac 起草，kelp-f6、kelp-99 已对齐，2026-10-22；ABI 版本 10，以 `kelp.h` 为准）。
+  - 和 winit 前端用同一个 `SettingsWindow`（kelp-appcore 的 settings 模块）：open 返回整窗状态的 JSON，界面的操作编成 JSON 事件交给 event，要刷新时返回新的状态，否则 `{NULL, 0}`。
+  - 改设置写进 `kelp_app_new` 给的配置文件，由现有的热重载生效。"Open Settings File" 由 Rust 处理，效果在 event 返回前派发。
+  - 状态挂在 app 上：设置窗口一个进程一个，和 4b 的多窗口不冲突。
+  - 窗口开着时配置被别处改了，Rust 不主动推，窗口回到前面时 Swift 发 `refresh` 重新取，和 winit 版一样（kelp-f6 定）。要实时同步时再加效果。
 
 #### 第 4a 阶段：原生 tab 栏和侧栏的 ABI（kelp-99 起草，kelp-f6、kelp-e2 已对齐，2026-10-22；Rust 侧已做，ABI 版本 7，以 `kelp.h` 为准）
 
@@ -816,6 +826,49 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
 
 - kelp-f6：`TABS_CHANGED` 每次派发前比一次、没变不发（原来写的是每轮 tick 一次）；侧栏宽度和折叠以 Rust 的状态文件为准（关掉 §1.4 的待定）；Native 下 `sidebar_glass` 的解释照第 1 节。
 - kelp-e2：整份替换够用，Swift 按 id 对比，拖动中被拖的 tab 留在 Swift 的位置、其余照快照；右键菜单用 anchor 标志，不换算坐标；侧栏只在松手时回报，系统自动折叠不回报。
+
+**6. Swift 侧**（kelp-e2，dev/kelp-4a-swift。kelp-f6 定，2026-10-22：AppKit，不用 SwiftUI；顶部 tab 条先放 toolbar，26 上如果系统给它套了胶囊背景又关不掉，退到 titlebar accessory，实测结果写回这里；分 5 批合进 main）
+
+- 开关：开发期间 app 默认还是 Drawn。`WindowChrome.preferred` 读 `UserDefaults` 的 `KelpNativeChrome`，启动参数 `-KelpNativeChrome YES` 或 `defaults write` 打开 Native，建窗口时读一次。第 4a-5 批改成默认 Native，到时候决定开关是删掉，还是留成隐藏的调试项。
+- 分批：
+  - 4a-1 窗口结构（【已做】）；
+  - 4a-1b 处理 `SET_BACKDROP`，以及"减少透明度"（`kelp_app_set_reduce_transparency`，kelp-99）（【已做】）；
+  - 4a-2 侧栏的 tab 列表；
+  - 4a-3 顶部 tab 条；
+  - 4a-4 拖动排序、改名、右键菜单；
+  - 4a-5 改成默认 Native、手动清单。
+- 4a-1（`macos/KelpShell/NativeChrome.swift`）：
+  - Native 时窗口的 `contentViewController` 是 `ChromeController`（`NSSplitViewController`），TerminalView 在终端那一栏里，顶边约束到 safe area（标题栏下面）。左侧栏是 `NSSplitViewItem(sidebarWithViewController:)`，插在终端前面；右侧栏是 `inspectorWithViewController:`（macOS 14 起有），铺满窗口高度，终端上面那条是终端背景色（right-sidebar-titlebar.md 的 A2）；顶部没有侧栏那一项。
+  - `TAB_LAYOUT_CHANGED`：位置变了时重建侧栏那一项；min、max 设成 `minimumThickness`、`maximumThickness`；宽度先夹到范围里，再用 `setPosition` 定；折叠用 `isCollapsed`，窗口显示以后、并且位置没换时用 animator。`sidebar_glass` 为 false 时，侧栏的内容 view 用窗口背景色画满，盖住系统材质。按它设好以后不回报。
+  - 回报（`kelp_window_sidebar_changed`）只有三种情况：
+    - 拖分隔条：`NSSplitView.mouseDown` 跟踪到松手才返回，返回后和按下时比，侧栏的宽度或折叠变了才报一次，拖动途中不报。点在分隔条以外（侧栏里没人接的点击沿响应链也会交到 split view）、只点不拖都不报（ac9 复查发现原来一律报）；
+    - `toggleSidebar:`（左）；
+    - `toggleInspector:`（右）。
+    - 报的宽度是展开时的实际宽度（被 min、max 夹过的），折叠着时也一样。这个宽度只在按布局设好、用户拖完分隔条时记；折叠动画途中、窗口变窄挤小侧栏、程序挪分隔条都不记（ac9 复查发现原来每次 resize 都记）。拖到折叠时报的是拖之前展开的宽度。
+    - 【推断】toggle 的折叠有动画。动画还没结束时又收到要求展开的 `TAB_LAYOUT_CHANGED`，`setPosition` 不生效，宽度停在原来的值。只有回报的宽度被 Rust 夹过、Rust 回发布局时才会碰上，第一版不处理。
+  - `SET_MIN_SIZE` 变成终端 view 的最小宽高约束，窗口的 `contentMinSize` 不设。约束的优先级是 999，不用 required：【推断】全屏时窗口尺寸固定，字号很大时满足不了，required 会报 unsatisfiable（ac9 提出）。999 仍高于拖窗口边缘的 510，照样挡住用户把窗口拖小。【实测】AppKit 按约束把窗口夹到侧栏的 `minimumThickness` 加终端的最小宽度，高度加上标题栏；thin 的分隔条不占宽度（`dividerThickness` 却报 1）。
+  - `kelp_window_new` 按 view 的尺寸定网格。ac9 提出布局之前 view 可能还包括标题栏的高度。【实测】`ChromeController` 建好、窗口 `setContentSize` 以后终端已经布局好、顶在标题栏下面，不用另调 `layoutIfNeeded`（加了这一调用的变异没有测试失败；去掉以后两条断言照样通过）。`testTheTerminalSitsBelowTheTitlebar` 守着这一点。
+  - 标题栏：Native 时第一次 resize 之前推一次 `set_titlebar`（几何为 0，只填 fullscreen），之后只在显示后（`pushGeometry`）和进出全屏时推；Drawn 照旧每次 resize 之前推。
+  - `TABS_CHANGED`、`BEGIN_TAB_RENAME` 先接住、不处理，等 4a-2 和 4a-4。
+  - 【实测】macos-test 118 passed（基于 main 77998e26）。
+    - `NativeChromeTests` 7 个用例：终端顶到标题栏下面；三种位置；宽度夹到范围；折叠和玻璃；toggle 回报；拖分隔条松手时回报；最小尺寸；Drawn 不变。拖分隔条用进程内的事件：先把拖动和松开投递给 NSApp，再把按下交给 split view。setUp 先清空 NSApp 的事件队列，免得别的测试漏下的事件混进来。
+    - ac9 复查后加了 2 个：侧栏没变的按下不报（侧栏中间、沿响应链、只点分隔条）；程序挪过分隔条以后 toggle 报的是按布局设的宽度。拖分隔条的用例加了拖到折叠。
+    - 【实测】ac9 复查后 120 个用例（116 passed，4 个 FrameLink 用例因为屏幕锁着跳过）。变异 bar64 共 5 处，各自都有测试失败：每次按下都报、按下时不记状态、拖完不记宽度、拖到折叠记成 0、每次 resize 都记宽度。
+    - `RuntimeTests` 用真库建一个 Native 窗口：`kelp_window_new` 返回前已经收到布局。
+    - 变异 bar62 共 14 处，各自都有测试失败：左侧栏加在最后、apply 也回报、拖动不报、两种 toggle 不报、报当前宽度（折叠后是 0）、报想设的宽度（没夹过的）、不折叠、不管玻璃、终端顶到窗口顶边、右侧栏多减分隔条、最小尺寸设在窗口上、不处理布局、不设宽度。
+
+- 4a-1b（`macos/KelpShell/Backdrop.swift`）：
+  - `SET_BACKDROP` 的模糊：TerminalView 的 backing layer 就是 `CAMetalLayer`，子 view 只能盖在 Metal 上面，所以模糊放在它的父 view `TerminalContainer` 里、排在最下面。Drawn 时 `TerminalContainer` 是窗口的 contentView，终端铺满；Native 时它是终端那一栏，模糊铺满这一栏，包括终端上面那一条。模糊的参数和 kelp-platform 的 `Backdrop` 一样（under-window 材质、behind-window），第一次要用时才建，不接点击，`mouseDownCanMoveWindow` 返回 NO。
+  - 玻璃侧栏（`has_glass`）不做。【事实】Swift 外壳不推 `set_glass_supported`，Rust 发的 `has_glass` 恒为 false；Native 下侧栏是系统的 sidebar。
+  - Native 下终端上面那一条（`TitlebarStrip`）和 `sidebar_glass = false` 时的纯色侧栏不在 Metal 里，按 `SET_BACKGROUND` 画主题背景色，alpha 是终端的不透明度。原来用的是窗口背景色，透明时它几乎全透明（`setBackground`），那一条会露出没有颜色的桌面。纯色侧栏不透明度小于 1 时，下面系统 sidebar 的材质会透出来一些。那一条的 `mouseDownCanMoveWindow` 返回 YES，拖动和双击照旧交给系统。
+  - "减少透明度"：见上面的"减少透明度（ABI 版本 8）"一条。
+  - 全屏：Native 在 `windowWillEnterFullScreen` 里推 `set_titlebar`，`fullscreen` 填 true，进全屏的动画一开始就退回不透明；退出照旧在 `DidExit` 之后推，所以退出时要等动画结束才恢复透明。和进入不对称是有意的：【推断】退出动画期间窗口还在全屏 Space 里，后面没有桌面，提前变透明只会让画面变暗。进出全屏失败时（`windowDidFailToEnterFullScreen`、`windowDidFailToExitFullScreen`）按 styleMask 重推一次，否则 WillEnter 报的全屏会一直留着（ac9 复查发现）。Drawn 照旧在 `DidEnter` 之后推，因为标题栏几何要等进了全屏才对。【待验证】动画期间看不看得出两者的差别，等用户实际用的时候再看（§5.2 的"减少透明度（ABI 8）"一条）。
+  - kelp-platform 的 `in_native_fullscreen` 删掉了：规则搬进 appcore 以后没有调用方。
+  - 【实测】合进 ac9 复查后的 4a-1 以后 123 passed。
+    - `NativeChromeTests` 加了 2 个：模糊在终端下面、铺满终端那一栏、改尺寸后跟着变、不接点击、不能拖窗口、只建一次，Drawn 也一样；终端上面那一条和纯色侧栏的颜色带终端的不透明度，新建的侧栏也是，那一条正好在终端上面、能拖窗口。
+    - `RuntimeTests` 加了 1 个，用真库和临时配置（不透明度 0.8、模糊开）：Native 在 `windowWillEnterFullScreen` 之后退回不透明、撤掉模糊；Drawn 不变。
+    - 变异 bar63 共 19 处，各自都有测试失败：不处理 `SET_BACKDROP`、模糊盖在终端上、模糊关不掉、每次重建、模糊接点击、模糊或父 view 能拖窗口、模糊不跟着改尺寸、within-window、那一条不能拖、那一条或侧栏不上色、新侧栏不上色、那一条铺满整栏、半透明的侧栏报 opaque、颜色不带不透明度、不处理 WillEnter、Drawn 也在 WillEnter 报、Drawn 的终端不铺满。
+    - 推"减少透明度"的两处读的是系统的真实设置，自动测试测不到，留给 §5.2 的手动步骤。
 
 ### 3.7 字符串、内存、错误
 
@@ -1021,7 +1074,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 | **3 菜单、提示框、Dock、退出** | 按 `kelp_app_menu_spec` 建 NSMenu，加 validate；右键菜单；sheet 形式的确认、提示、改名；Dock 角标和跳动；`applicationShouldTerminate`；tooltip、光标形状；Services 和最低限度的无障碍；剪贴板改用 NSPasteboard；拖放 | §5.1 清单里第 3 阶段的各项全部可用；进程内测试覆盖菜单快捷键匹配（照 `tests/macos_menu.rs`） | kelp-e2 | 1.5–2 周 |
 | **4a tab 栏、侧栏、标题栏原生化（玻璃）** | 原生 tab 栏和侧栏（§1.4），`TABS_CHANGED` 和 tab 操作的 ABI（选中、新建、关闭、改名、拖动排序、右键菜单）；tab 位置和 `sidebar_width` 随配置推给 Swift；原生标题栏（删掉标题栏几何推送和拖动补丁）；全屏；macOS 26+ 用系统组件得到 Liquid Glass，14/15 退回 `NSVisualEffectView` 或纯色（`docs/research/liquid-glass.md`）；Session 在 Swift 前端不再生成 tab 栏的 UiList | tab 状态图标（图标、位置、tooltip 和已读的勾照 kelp-app.md §6.4）、拖动排序、改名、溢出、左右侧栏都和现在一致；VoiceOver 能读 tab；改尺寸时原生 tab 栏和 Metal 内容对齐（§6 第 9 项）；安静窗口测量玻璃侧栏放在 Metal 层旁边相对纯色的代价（liquid-glass.md §5 的 B 对 A） | kelp-e2（Swift），kelp-99（`TABS_CHANGED` 和 tab 的 ABI） | 2–2.5 周 |
 | **4b 多窗口** | Rust 侧支持多个窗口（现在只有一个窗口，`app.rs:2804`；Session API 已经按 `WindowId`，§3.1）；`NEW_WINDOW` 效果；每个窗口一套 4a 的 tab 栏和侧栏 | 新建、关闭多个窗口；每个窗口的 tab、焦点、菜单状态各自正确；退出时按窗口确认 | kelp-99（多窗口模型），kelp-e2（Swift） | 1–1.5 周 |
-| **5 Settings** | 把 kelp-settings-ui 的 Swift 代码并进工程，接 `kelp_config_*`；删掉 kelp-settings-ui crate | ⌘, 打开 Settings；修改后走 reload 路径生效；cargo 构建不再需要 swiftc | kelp-e2 | 0.5–1 周（不含 Settings 页面本身的功能） |
+| **5 Settings** | 把 kelp-settings-ui 的 Swift 代码并进工程，接 `kelp_config_*`（§3.6）；kelp-settings-ui crate 留给 winit 前端，第 6 阶段再删 | ⌘, 打开 Settings；修改后走 reload 路径生效；第 6 阶段删掉 crate 后 cargo 构建不再需要 swiftc | kelp-e2 | 0.5–1 周（不含 Settings 页面本身的功能） |
 | **6 切换默认入口** | §5.1 清单全部通过；`package-macos.sh` 改成 Swift 顶层；删掉 kelp-platform 的 AppKit 部分和 kelp-app 的 macOS 补丁；文档和 AGENTS.md 的日常命令改掉 | 打包产物签名校验通过；用户用 Swift 版日常使用一周没有回退；Win/Linux 前端在 macOS 上仍能编译、能跑 | orchestrator 统筹，kelp-e2 负责打包 | 1 周 |
 
 **4a 和第 1–3 阶段的依赖**（kelp-b1 整理，kelp-99 已确认并补充）：
@@ -1325,7 +1378,8 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - 拖放（ABI 6）：
   - 从 Finder 拖一个文件到提示符上松开：粘进完整路径，不自动回车。再拖几个文件，其中一个文件名带空格：路径之间用空格分开，文件名里的空格前有反斜杠。
   - 分屏以后拖到不是焦点的那个 pane 上：粘进松手处的 pane，焦点留在原来的 pane。
-  - 从浏览器的地址栏或页面上拖一个链接进来：粘进链接的地址。【待验证】如果某个浏览器拖链接时只带 URL、不带文字，指针不会带 + 号，记下是哪个浏览器。
+  - 从浏览器的地址栏或页面上拖一个链接进来：指针带 + 号，粘进去的是文字。记下各个浏览器粘进来的是地址还是链接的标题：带文字时交的是文字，只带 URL 时交 URL 的 `absoluteString`（ac9 复查）。
+  - 拖一个中文路径或中文域名的链接（只带 URL 的那种）：`absoluteString` 是编码过的，粘进来的是 `%E4…` 或 punycode（`xn--…`）的形式，不是原来的中文。【限制】第一版不解码。
   - 从别的 app（备忘录、浏览器）拖一段文字进来：文字粘进去。拖多行文字、并且没开 bracketed paste 时（比如在 `cat` 里），先挂确认 sheet。
   - 拖到 Kelp 上方时指针带 + 号；从 Mail 拖附件、从照片拖照片时不带，松开后什么也不粘。从浏览器拖一张图片：记下粘进了什么（【推断】浏览器通常同时带图片地址的文字，会粘进地址）。
   - 落在 tab 栏上，或者另一个 tab 的标签上：粘进当前 tab 的焦点 pane，不切 tab。
@@ -1376,6 +1430,21 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 在 tab 上右键、在网格上右键（有选区和没有选区各一次）、Ctrl+点击：都弹出菜单，左上角在指针处，能不能用的状态对。选 Copy 以后可以粘贴。
   - 一边跑 `while :; do date; sleep 0.2; done`，一边打开右键菜单停在那里：输出照常刷新。
   - 指针放在链接上打开右键菜单，再按 Esc 关掉：链接的下划线和指针形状马上恢复，不用先动一下鼠标。
+- 原生侧栏的窗口结构（第 4a 阶段 4a-1，还没有 tab 列表）。用启动参数 `-KelpNativeChrome YES` 打开（例如 `open Kelp.app --args -KelpNativeChrome YES`）：
+  - tab 在顶部（默认）：终端顶到标题栏下面，标题栏那一条是空的，拖它能移动窗口，双击按系统设置缩放。
+  - 在配置里把 tab 放到左边，或者用 Drawn 模式下 tab 栏的右键菜单 Move Tabs to Left：侧栏出现在左边，铺满窗口高度，红绿灯在侧栏上；宽度和 Drawn 模式下的一样。
+  - 拖侧栏的分隔条，松手后退出再打开 Kelp：宽度保持。拖到最窄以下：侧栏折叠；退出再打开：还是折叠的。
+  - 菜单的 Hide Sidebar 和 Show Sidebar：侧栏有动画地收起和展开。打开系统设置里的"减弱动态效果"再试一次：记下有没有动画。
+  - 把侧栏拖到某个宽度，Hide Sidebar 再 Show Sidebar，然后退出再打开 Kelp：宽度还是拖的那个。把窗口缩窄到侧栏被挤小，再放大、Hide 再 Show、退出再打开：宽度是挤小之前的。
+  - 全屏以后把字号放到最大（⌘+ 按到底）：Console 里 Kelp 没有 unsatisfiable constraints 的日志。
+  - 新开窗口后在第一个 tab 里跑 `stty size`，再把窗口拖大一点又拖回原样，再跑一次：两次的行数一样。
+  - 放到右边：侧栏在右边、铺满窗口高度，终端上面那条是终端背景色。
+  - 把窗口缩到最小：终端区不小于 Drawn 模式下的最小尺寸，侧栏不小于最窄的宽度。
+  - 配置里 `window.sidebar_glass = false`：侧栏是主题背景色的纯色。默认（true）时，macOS 26 上是玻璃，14、15 上是系统侧栏的半透明材质。
+  - Drawn 模式（不加 `-KelpNativeChrome YES`）下侧栏没有玻璃，`sidebar_glass` 开着也是纯色：Swift 外壳不报系统支持玻璃，Rust 发的 `has_glass` 恒为 false。这不是 bug；要看 Drawn 的玻璃侧栏用 winit 前端。
+  - 全屏、退出全屏：菜单里 Enter Full Screen 和 Exit Full Screen 的标题跟着变。
+  - 配置里 `window.background_opacity = 0.8`、`window.background_blur = true`：终端区和终端上面那一条一样透明、一样模糊，看不出接缝；拖那一条能移动窗口，双击按系统设置缩放。
+  - 同样的配置下做一遍上面"减少透明度（ABI 8）"那一条，Native 和 Drawn 各一次。
 - 就地改名（第四组）：
   - 双击 tab 标题：出现输入框，文字全选，位置和 tab 标题对齐。
   - 结束方式：Return 提交，Tab 提交，Esc 取消，点终端区域提交，用快捷键切 tab 也提交。
@@ -1383,6 +1452,16 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 编辑时用鼠标点 Edit > Paste：粘进输入框，不粘进终端。打几个字以后用鼠标点 Edit > Undo：撤销的是输入框里的输入。
   - 用拼音在输入框里打中文：候选窗贴在输入框旁边，选词以后文字进输入框，不进终端。
   - 编辑时让这个 tab 自己结束（另开终端 `pkill -f "sleep 600"`）：输入框消失，app 照常可用。
+- 设置窗口（第 5 阶段）：
+  - ⌘,：Settings 窗口打开，在最前面，是 key window。
+  - 改 Font 一节的 Size：终端里的字跟着变。
+  - 窗口开着时在编辑器里改 config.toml 并保存，再点回设置窗口：显示的是文件里的新值。
+  - ⌘W 关掉设置窗口，再按 ⌘,：重新打开，显示的是文件里当前的值。
+  - 在 Size 里输入一个新值，不按回车直接 ⌘W，再按 ⌘,：新值保存了。【推断】关窗前先 `makeFirstResponder(nil)`，SwiftUI 的输入框失去焦点时提交；SettingsTests 用的是模拟的响应者，不是真的 SwiftUI 输入框。
+  - Open Settings File：用文本编辑器打开 config.toml。
+  - Import 页的 Choose File：选文件的面板以 sheet 的形式挂在设置窗口上，不是单独的窗口。
+  - 设置窗口在前面时（开着一个终端 tab）：⌘W 关掉的是设置窗口，终端的 tab 还在；菜单里 New Tab、Clear to Start、Increase Font Size 是灰的，按 ⌘T、⌘K、⌘+ 没反应；⌘, 和 ⌘Q 照常。SettingsTests 里换掉 key window 测过 validate 和 ⌘W，这里看真的 key window 和真的按键。
+  - 位置和大小：把设置窗口拖到别处、改大小，退出 Kelp 再打开，按 ⌘,：回到上次的位置和大小。有外接屏的话，把窗口放在外接屏上，退出 Kelp，拔掉外接屏，再打开：窗口出现在现有的屏上（【实测】存下的位置在已经不在的屏上时，AppKit 读回时会拉回屏幕上，用的是不显示的窗口）。
 
 ## 6. 风险和要先做的小验证
 
