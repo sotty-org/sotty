@@ -221,7 +221,9 @@ typedef struct {
  * clipboard_write 56 */
 typedef struct {
     /* 任意线程。叫醒主线程，之后在主线程调 kelp_app_tick。Rust 会合并：上一次还没被
-     * kelp_app_tick 消费时不再调。kelp_app_free 返回后不会再调。 */
+     * kelp_app_tick 消费时不再调。kelp_app_free 返回后不会再调。
+     * 只做通知（CFRunLoopSourceSignal 加 CFRunLoopWakeUp），不能阻塞、不能等主线程：Rust 拿着
+     * 一把锁调它，kelp_app_free 在主线程上等这把锁。 */
     void (*wakeup)(void *app_ud);
     /* 主线程。返回是否处理了（第 1 阶段 Rust 只记日志）。可以调回 kelp_*。 */
     bool (*effect)(void *app_ud, void *win_ud, const kelp_effect_s *effect);
@@ -257,8 +259,8 @@ uint32_t kelp_abi_version(void);
  * host 在调用期间拷走，app_ud 原样传回给每个回调。失败返回 NULL，原因写日志。
  */
 kelp_app_t kelp_app_new(const kelp_host_s *host, void *app_ud, const char *argv_json);
-/* 先 kelp_window_free 全部窗口，否则 abort。不能在效果回调里调（派发还在用 app）：debug
- * 构建 panic，release 构建记日志、不释放。返回后不会再有回调，后台线程可能还在调
+/* 先 kelp_window_free 全部窗口，否则 abort。不能在效果回调和同步回调里调（派发还在用 app）：
+ * debug 构建 panic，release 构建 abort。返回后不会再有回调，后台线程可能还在调
  * clipboard_read_png 或 free_string（§3.6）。 */
 void kelp_app_free(kelp_app_t app);
 
@@ -266,7 +268,8 @@ void kelp_app_free(kelp_app_t app);
  * 调用顺序：kelp_app_new → kelp_app_set_system_appearance（以及另外三个 set）→
  * kelp_window_new（返回前派发外观和背景色）→ 显示窗口 → kelp_window_set_titlebar →
  * kelp_app_start。kelp_app_start 只调一次：开始监视配置、探测进程，建命令行工具目录和
- * socket，开第一个 tab。在窗口和标题栏几何之前调时 debug 构建 panic。
+ * socket，开第一个 tab。在窗口和标题栏几何之前调、或者调第二次时 debug 构建 panic（release
+ * 构建第二次忽略）。
  */
 void kelp_app_start(kelp_app_t app);
 
@@ -338,7 +341,8 @@ typedef struct {
  */
 kelp_window_t kelp_window_new(kelp_app_t app, const kelp_window_config_s *cfg, void *win_ud);
 /* 同步释放渲染器。返回后不会再有带这个 win_ud 的回调，view 可以释放了。在
- * windowWillClose 里调。 */
+ * windowWillClose 里调。效果回调里可以调；同步回调里不行（渲染器放不掉）：debug 构建 panic，
+ * release 构建 abort。 */
 void kelp_window_free(kelp_window_t win);
 void *kelp_window_userdata(kelp_window_t win);
 

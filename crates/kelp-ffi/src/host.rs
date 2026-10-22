@@ -16,6 +16,17 @@ use crate::abi::{
     SnapshotFn, WakeupFn, WriteFn,
 };
 
+/// 调 Swift 之前、Swift 调进来时：这个线程不能拿着终端内核的锁（§3.3）。Swift 在回调里
+/// 可能转 run loop 或者调回 `kelp_*`，拿着锁就会卡住 PTY 线程，或者在同一把锁上自己等自己。
+/// 只在 debug 构建里检查。
+pub fn assert_no_kernel_lock(at: &str) {
+    debug_assert_eq!(
+        kelp_term::sync::held_here(),
+        0,
+        "{at} while holding a terminal lock"
+    );
+}
+
 /// 检查过都不是 NULL 的回调，加上 `app_ud`。
 #[derive(Clone, Copy)]
 pub struct HostFns {
@@ -117,6 +128,7 @@ pub struct FfiHost(pub HostFns);
 
 impl Host for FfiHost {
     fn clipboard_snapshot(&mut self) -> ClipboardSnapshot {
+        assert_no_kernel_lock("clipboard_snapshot");
         // SAFETY: 主线程，app_ud 有效。
         let s = unsafe { (self.0.snapshot)(self.0.ud) };
         ClipboardSnapshot {
@@ -126,6 +138,7 @@ impl Host for FfiHost {
     }
 
     fn clipboard_read_text(&mut self) -> Option<String> {
+        assert_no_kernel_lock("clipboard_read_text");
         // SAFETY: 同上。
         let s = unsafe { (self.0.read_text)(self.0.ud) };
         let bytes = take(self.0.free_string, self.0.ud, s)?;
@@ -135,6 +148,7 @@ impl Host for FfiHost {
     }
 
     fn clipboard_read_file_urls(&mut self) -> Vec<PathBuf> {
+        assert_no_kernel_lock("clipboard_read_file_urls");
         // SAFETY: 同上。
         let s = unsafe { (self.0.read_file_urls)(self.0.ud) };
         let Some(bytes) = take(self.0.free_string, self.0.ud, s) else {
@@ -157,6 +171,7 @@ impl Host for FfiHost {
     }
 
     fn clipboard_write(&mut self, text: String) {
+        assert_no_kernel_lock("clipboard_write");
         // SAFETY: 主线程，text 活到调用结束。
         unsafe { (self.0.write)(self.0.ud, KelpString::borrow(text.as_bytes())) };
     }

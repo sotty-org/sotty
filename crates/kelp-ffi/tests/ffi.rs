@@ -3,9 +3,18 @@
 //! 除 `kelp_abi_version` 外都要在主线程调，所以不用默认的测试 harness（它在子线程上跑），
 //! `main` 里按顺序跑各项。不开窗口：绘制目标是不挂在窗口上的 CAMetalLayer 和 NSView。
 //!
-//! 进程开始时把 HOME、TMPDIR、SHELL 都换到临时目录（只有这个测试进程受影响），argv_json 再把
-//! 配置和状态目录指到临时目录：不读用户的配置和 rc，不写用户的状态文件、shell 历史和
-//! `$TMPDIR/Kelp`。最后检查假 HOME 下面没有建出 XDG 的配置和状态目录。
+//! 隔离：
+//! - Kelp 自己：进程开始时把 HOME、TMPDIR 换到临时目录（只有这个测试进程受影响），argv_json
+//!   再把配置和状态目录指到临时目录。不读用户的配置，不写用户的状态文件和 `$TMPDIR/Kelp`。
+//!   最后检查假 HOME 下面没有建出 XDG 的配置和状态目录。
+//! - tab 里的 zsh：macOS 上默认 shell 经 `/usr/bin/login -flp` 启动，login 会把 HOME 改回
+//!   passwd 里的真实目录（[`a_new_tab_gets_the_paths_from_the_host`] 断言了这一点）。所以不读
+//!   用户的 rc、不写用户的历史，靠的不是 HOME，而是 ZDOTDIR：
+//!   - Kelp 把 ZDOTDIR 指到 argv_json 给的资源目录，那里放的是假 `.zshrc`；
+//!   - 假 `.zshrc` 记下 HISTFILE（/etc/zshrc 设成 `${ZDOTDIR:-$HOME}/.zsh_history`），测试断言它
+//!     在临时目录下，然后 unset，这个 zsh 不存历史；
+//!   - 进程的 ZDOTDIR 也指到临时目录里的一份兜底 rc：Kelp 的 ZDOTDIR 要是丢了，zsh 读到的是它
+//!     而不是 `~/.zshrc`，它写一个标记就退出，测试当场失败。
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -172,6 +181,20 @@ mod macos {
             self.root.join("ready")
         }
 
+        /// 最近一个 tab 的假 `.zshrc` 看到的 HISTFILE，断言它在临时目录下。
+        fn assert_history_is_ours(&self) {
+            let path = self.root.join("histfile");
+            let histfile = std::fs::read_to_string(&path).unwrap();
+            let histfile = histfile.trim_end();
+            let zsh = self.root.join("res/shell-integration/zsh/.zsh_history");
+            assert_eq!(
+                Path::new(histfile),
+                zsh,
+                "HISTFILE is not under the fake ZDOTDIR"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+
         /// 下一个 tab 的假 `.zshrc` 做什么：`env` 写出环境后退出，`idle` 停在提示符，`busy`
         /// 在前台跑一个任务。写好 `ready` 时已经是这个状态。
         fn set_mode(&self, mode: &str) {
@@ -191,15 +214,26 @@ mod macos {
             std::fs::create_dir_all(dir).unwrap();
         }
         let out = root.join("tab-env.txt");
-        // busy：sh 在自己的进程组里、拿到终端以后才写 ready，然后换成 sleep。
+        // 先记下 HISTFILE 再 unset。busy：sh 在自己的进程组里、拿到终端以后才写 ready，然后换成
+        // sleep。
         std::fs::write(
             zsh.join(".zshrc"),
-            r#"case "$(cat "$KELP_FFI_TEST_MODE" 2>/dev/null)" in
+            r#"print -r -- "$HISTFILE" > "$KELP_FFI_TEST_HISTFILE"
+unset HISTFILE
+case "$(cat "$KELP_FFI_TEST_MODE" 2>/dev/null)" in
 idle) : > "$KELP_FFI_TEST_READY" ;;
 busy) set -m; /bin/sh -c ': > "$1"; exec sleep 30' sh "$KELP_FFI_TEST_READY" ;;
 *) env > "$KELP_FFI_TEST_OUT.part" && mv "$KELP_FFI_TEST_OUT.part" "$KELP_FFI_TEST_OUT"; exit ;;
 esac
 "#,
+        )
+        .unwrap();
+        // 兜底：Kelp 的 ZDOTDIR 丢了时 zsh 读这里（见文件开头）。
+        let fallback = root.join("fallback-zdotdir");
+        std::fs::create_dir_all(&fallback).unwrap();
+        std::fs::write(
+            fallback.join(".zshrc"),
+            "unset HISTFILE\n: > \"$KELP_FFI_TEST_FELL_THROUGH\"\nexit\n",
         )
         .unwrap();
         std::fs::write(&cli, "#!/bin/sh\n").unwrap();
@@ -211,7 +245,9 @@ esac
             std::env::set_var("KELP_FFI_TEST_OUT", &out);
             std::env::set_var("KELP_FFI_TEST_MODE", root.join("mode"));
             std::env::set_var("KELP_FFI_TEST_READY", root.join("ready"));
-            std::env::remove_var("ZDOTDIR");
+            std::env::set_var("KELP_FFI_TEST_HISTFILE", root.join("histfile"));
+            std::env::set_var("KELP_FFI_TEST_FELL_THROUGH", root.join("fell-through"));
+            std::env::set_var("ZDOTDIR", &fallback);
             std::env::remove_var("XDG_CONFIG_HOME");
             std::env::remove_var("XDG_STATE_HOME");
         }
@@ -244,10 +280,20 @@ esac
         app
     }
 
+    /// tab 里的 zsh 读的是兜底 rc，不是 Kelp 给的假 rc（见文件开头）。
+    fn assert_not_fell_through() {
+        let marker = std::env::var_os("KELP_FFI_TEST_FELL_THROUGH").unwrap();
+        assert!(
+            !Path::new(&marker).exists(),
+            "the tab's zsh lost Kelp's ZDOTDIR and read the fallback rc"
+        );
+    }
+
     /// 调 tick 直到 `done`，最多 20 秒。
     fn tick_until(app: *mut App, what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !done() {
+            assert_not_fell_through();
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             unsafe { kelp_app_tick(app, null_mut()) };
             std::thread::sleep(Duration::from_millis(20));
@@ -313,6 +359,7 @@ esac
         a_new_tab_gets_the_paths_from_the_host(&env);
         quitting_asks_only_while_something_runs(&env);
 
+        assert_not_fell_through();
         // 配置和状态都在 argv_json 给的目录里，假 HOME 下面没有建出 XDG 的目录。
         let home = env.home();
         assert!(!home.join(".config").exists(), "wrote under ~/.config");
@@ -479,17 +526,8 @@ esac
         titlebar(win);
         unsafe { kelp_app_start(app) };
 
-        let deadline = Instant::now() + Duration::from_secs(20);
         let out = env.env_out();
-        while !out.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "the tab never wrote its environment"
-            );
-            let mut delay = 0.0;
-            unsafe { kelp_app_tick(app, &mut delay) };
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        tick_until(app, "the tab's environment", || out.exists());
         let text = std::fs::read_to_string(&out).unwrap();
         let var = |name: &str| {
             text.lines()
@@ -498,6 +536,10 @@ esac
         };
         let zsh = env.root.join("res/shell-integration/zsh");
         assert_eq!(var("ZDOTDIR").as_deref(), zsh.to_str(), "{text}");
+        // login 把 HOME 改回了真实目录：tab 的隔离只能靠 ZDOTDIR（见文件开头）。这里变了的话
+        // 要一起改文件开头的说明。
+        assert_eq!(var("HOME"), passwd_home(), "{text}");
+        env.assert_history_is_ours();
         let bin = var("KELP_BIN_DIR").unwrap_or_else(|| panic!("no KELP_BIN_DIR: {text}"));
         let tmp = std::fs::canonicalize(env.root.join("tmp")).unwrap();
         let bin = std::fs::canonicalize(&bin).unwrap();
@@ -544,6 +586,17 @@ esac
         drop(layer);
     }
 
+    /// passwd 里当前用户的 home（login 给 shell 的 HOME）。
+    fn passwd_home() -> Option<String> {
+        // SAFETY: 单线程调用；返回的指针在下一次 getpw* 之前有效，这里当场拷走。
+        let pw = unsafe { libc::getpwuid(libc::getuid()) };
+        if pw.is_null() {
+            return None;
+        }
+        let dir = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) };
+        Some(dir.to_string_lossy().into_owned())
+    }
+
     /// 一个开着 tab 的窗口，等 tab 的 shell 写好 `ready`。
     fn started(
         env: &Env,
@@ -558,6 +611,7 @@ esac
         unsafe { kelp_app_start(app) };
         let ready = env.ready();
         tick_until(app, "the shell", || ready.exists());
+        env.assert_history_is_ours();
         (app, win, layer)
     }
 
