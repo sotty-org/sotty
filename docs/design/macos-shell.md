@@ -854,7 +854,11 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - "减少透明度"：见上面的"减少透明度（ABI 版本 8）"一条。
   - 全屏：Native 在 `windowWillEnterFullScreen` 里推 `set_titlebar`，`fullscreen` 填 true，进全屏的动画一开始就退回不透明；退出照旧在 `DidExit` 之后推。Drawn 照旧在 `DidEnter` 之后推，因为标题栏几何要等进了全屏才对。【待验证】动画期间看不看得出两者的差别，等用户实际用的时候再看（§5.2 的"减少透明度（ABI 8）"一条）。
   - kelp-platform 的 `in_native_fullscreen` 删掉了：规则搬进 appcore 以后没有调用方。
-  - 【实测】见下面"测试"。
+  - 【实测】合进 ac9 复查后的 4a-1 以后 123 passed。
+    - `NativeChromeTests` 加了 2 个：模糊在终端下面、铺满终端那一栏、改尺寸后跟着变、不接点击、不能拖窗口、只建一次，Drawn 也一样；终端上面那一条和纯色侧栏的颜色带终端的不透明度，新建的侧栏也是，那一条正好在终端上面、能拖窗口。
+    - `RuntimeTests` 加了 1 个，用真库和临时配置（不透明度 0.8、模糊开）：Native 在 `windowWillEnterFullScreen` 之后退回不透明、撤掉模糊；Drawn 不变。
+    - 变异 bar63 共 19 处，各自都有测试失败：不处理 `SET_BACKDROP`、模糊盖在终端上、模糊关不掉、每次重建、模糊接点击、模糊或父 view 能拖窗口、模糊不跟着改尺寸、within-window、那一条不能拖、那一条或侧栏不上色、新侧栏不上色、那一条铺满整栏、半透明的侧栏报 opaque、颜色不带不透明度、不处理 WillEnter、Drawn 也在 WillEnter 报、Drawn 的终端不铺满。
+    - 推"减少透明度"的两处读的是系统的真实设置，自动测试测不到，留给 §5.2 的手动步骤。
 
 ### 3.7 字符串、内存、错误
 
