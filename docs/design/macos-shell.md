@@ -884,9 +884,21 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 顶部：tab 条、New Tab；
     - 左：系统的 toggleSidebar、`sidebarTrackingSeparator`、弹性空白、New Tab；
     - 右：弹性空白、New Tab、`inspectorTrackingSeparator`、系统的 toggleInspector。
-  - New Tab 在每个位置都有（侧栏里不放，和 kelp-ac 定的），点了调 `kelp_tab_new`。
+  - New Tab 在每个位置都有（侧栏里不放，和 kelp-ac 定的），点了走 `TabActions.new`（`kelp_tab_new`）。
   - tab 条只给宽度的下限（≥ 120）。【实测】这样 toolbar 把它当成能伸缩的 item，填满红绿灯和 New Tab 之间（800 pt 的窗口里是 x 96–728）；给了想要的宽度（低优先级的 `== 10000`）时，整个被挤进溢出菜单。
   - 每个窗口的 toolbar 用不同的 identifier。【实测】identifier 一样时 AppKit 会互相同步，另一个窗口插 item 时这里也跟着插，再插就抛 `NSInternalInconsistencyException`（从 Rust 的效果回调里抛出时进程 abort）。不让用户自定义、不存配置，所以 identifier 不用固定。
+- 4a-3 第二部分：tab 条里的 tab（`macos/KelpShell/TabStrip.swift`，用 kelp-ac 的 `TabsModel.swift`、`TabStatusIcon.swift`）。
+  - 接线：`TABS_CHANGED` 在 TWC 里解成 `TabSnapshot`，交给 `ChromeController.showTabs`，再转给 tab 条（侧栏那一行归 kelp-ac）。TWC 的 `tabActions` 和 `ChromeController.tabActions` 的写法和 kelp-ac 的分支逐字一样，两边合并时不冲突；New Tab 也改走 `TabActions.new`。
+  - 整份替换，按 id 复用格子：悬停、spinner 跨快照不断。格子等宽铺满；每格不到 100 pt 时按 100 pt 排，横向滚动。活动 tab 换了时滚进视野，tab 条变窄时也是。滚轮（不是触控板）的上下滚换成横向滚。
+  - 一格：× 在左边（悬停和活动时显示，照 kelp-ac 侧栏的规则），状态图标加标题居中，左右留的一样宽。Idle 时没有图标，标题用那块地方。标题颜色：活动 tab 最显眼，退出了的最淡。
+  - 鼠标：按下就选 tab（窗口不在前面时也是）；中键在这一格里松开才关；× 关 tab，有任务在跑时 Rust 先确认。格子不能拖窗口，tab 条空的地方能拖。
+  - 不当第一响应者：格子和 × 都不拿键盘，点了以后键盘还在终端里（和 kelp-ac 的侧栏一样）。
+  - VoiceOver：tab 条是 tab group，每格是 tab button（`AXRadioButton` 加 `AXTabButton`），label 是标题，value 是状态的 tooltip，选中的是活动 tab；按一下选 tab，"Close Tab" 是自定义动作（× 只在悬停时显示，VoiceOver 走这里）。【待验证】value 放 tooltip 以后 VoiceOver 还读不读选中状态，见 §5.2。
+  - 拖动排序、改名、右键菜单在 4a-4。
+  - 【实测】macos-test 150 passed（基于 main b0e1242f；跳过 5 个，显示器休眠：FrameLink 4 个、idle 1 个）。
+    - `TabStripTests` 9 个用例：格子跟着快照（顺序、复用、移走、等宽、标题颜色）；Idle 没有图标、标题居中；按下选、× 和中键关；中键在别处松开不关；× 悬停和活动时显示；放不下时滚动、活动 tab 滚进视野（换 tab、变窄）；滚轮横滚、到头停住；不抢键盘、不能拖窗口；VoiceOver。
+    - `NativeChromeTests` 加了 1 个：经 TWC 派发的 `TABS_CHANGED` 到 tab 条，坏 JSON 留着旧的，点击走窗口控制器的 `tabActions`，键盘还在终端。`RuntimeTests` 加了 1 个，用真库和真 zsh：第一个 tab、New Tab、点 tab、点 × 都经 `TABS_CHANGED` 回到 tab 条，同一个 tab 的格子一直是同一个。
+    - 变异 bar68 共 28 处，各自都有测试失败：不复用格子、没了的不移走、Idle 显示图标、Idle 不让出图标的地方、标题不居中、按下不选、任何键都关、在别处松开也关、× 一直显示、× 不管悬停、没有最小宽度、换 tab 不滚、变窄不滚、没有滚轮横滚、滚过头、格子拿键盘、× 拿键盘、格子能拖窗口、没有 VoiceOver 的 value、没有选中、没有 Close Tab 动作、退出了不变淡、快照不给 tab 条、actions 不给 tab 条、actions 不给 toolbar、New Tab 不调、TWC 不转快照、不处理 TABS_CHANGED。
 - 4a-6 计划（kelp-f6 同意了下面四步，2026-10-22；ABI 草案【待定】，等 kelp-d9 对齐）：把 pane 拆出来变成 tab。
   - 分工：Rust 侧由 kelp-d9 在 4b-vec 之后做，加一个调用，大致是 `kelp_pane_move_to_tab(win, pane, index)`，ABI 版本号谁先合谁拿。Swift 侧归 kelp-e2。
   - 第一步，不拖：菜单命令 "Move Pane to New Tab"，pane 的右键菜单里也放一项。这两处都是 Rust 的菜单 spec 和右键菜单内容（`POPUP_MENU`），Swift 不用改。tab 只有一个 pane 时这一项灰掉。
@@ -1494,7 +1506,9 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 菜单的 Hide Sidebar 和 Show Sidebar：侧栏有动画地收起和展开。打开系统设置里的"减弱动态效果"再试一次：记下有没有动画。
   - 把侧栏拖到某个宽度，Hide Sidebar 再 Show Sidebar，然后退出再打开 Kelp：宽度还是拖的那个。把窗口缩窄到侧栏被挤小，再放大、Hide 再 Show、退出再打开：宽度是挤小之前的。
   - 全屏以后把字号放到最大（⌘+ 按到底）：Console 里 Kelp 没有 unsatisfiable constraints 的日志。
-  - toolbar（4a-3）：tab 在顶部时，标题栏这一条是 tab 条的位置（还没有 tab），右端是 New Tab 的 +。tab 条不在玻璃胶囊里。侧栏在左时，左上角是系统的侧栏按钮，跟着侧栏的右边缘走；在右时，侧栏按钮在右上角。点 + 开新 tab。
+  - toolbar（4a-3）：tab 在顶部时，标题栏这一条是 tab 条，右端是 New Tab 的 +。tab 条不在玻璃胶囊里。侧栏在左时，左上角是系统的侧栏按钮，跟着侧栏的右边缘走；在右时，侧栏按钮在右上角。点 + 开新 tab。
+  - tab 条（4a-3）：开 3 个 tab，三格等宽铺满；点一格切过去，键盘还在终端里（直接能打字）；悬停时左边出现 ×，点 × 关掉；中键点一格关掉。在一个 tab 里跑 `claude`，格子里出现状态图标，悬停图标看到 tooltip；Idle 时标题居中、没有空出来的图标位置。开 15 个以上 tab：格子不再变窄、能横着滚，用鼠标滚轮上下滚也是横着走；切到最后一个 tab 时它滚进视野。窗口不在前面时点一格：窗口到前面，同时切到那个 tab。
+  - VoiceOver（⌘F5）：移到 tab 条上，读出 "Tabs"、每格的标题和状态；活动 tab 读出已选中。动作菜单（VO-⌘-空格）里有 "Close Tab"。
   - 再用 `open Kelp.app --args -KelpNativeChrome YES -KelpToolbarUnified YES` 打开，看 `unified` 的样子（标题栏高 52，默认是 40）。觉得默认的挤，就告诉 kelp-f6 换成 `unified`。
   - 新开窗口后在第一个 tab 里跑 `stty size`，再把窗口拖大一点又拖回原样，再跑一次：两次的行数一样。
   - 放到右边：侧栏在右边、铺满窗口高度，终端上面那条是终端背景色。

@@ -181,7 +181,7 @@ final class NativeChromeTests: XCTestCase {
     /// 哪个位置都有 New Tab，点了调 kelp_tab_new。
     func testNewTabIsInEveryPosition() throws {
         var taps = 0
-        controller.newTab = { taps += 1 }
+        controller.tabActions.new = { taps += 1 }
         for position in [KELP_TAB_POSITION_TOP, KELP_TAB_POSITION_LEFT, KELP_TAB_POSITION_RIGHT] {
             layout(position)
             let item = try XCTUnwrap(chrome.toolbar.toolbar.items.first { $0.itemIdentifier == .newTab })
@@ -190,6 +190,51 @@ final class NativeChromeTests: XCTestCase {
             NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item)
         }
         XCTAssertEqual(taps, 3)
+    }
+
+    /// 经窗口控制器派发 TABS_CHANGED，JSON 和 Rust 发的一样。
+    @discardableResult
+    func tabsChanged(_ json: String) -> Bool {
+        var effect = kelp_effect_s()
+        effect.tag = KELP_EFFECT_TABS_CHANGED.rawValue
+        let bytes = Array(json.utf8)
+        return bytes.withUnsafeBufferPointer {
+            effect.data.string = kelp_string_s(ptr: $0.baseAddress, len: $0.count)
+            return controller.handle(effect: effect)
+        }
+    }
+
+    /// TABS_CHANGED 到了顶部的 tab 条；坏的 JSON 留着旧的。点 tab、点 × 走窗口控制器的 tabActions，
+    /// 键盘还在终端里。
+    func testTabsReachTheTopStrip() throws {
+        var calls: [String] = []
+        controller.tabActions = TabActions(
+            select: { calls.append("select \($0)") }, close: { calls.append("close \($0)") },
+            new: { calls.append("new") })
+        layout(KELP_TAB_POSITION_TOP)
+        XCTAssertTrue(
+            tabsChanged(
+                #"{"active":7,"tabs":[{"id":4,"title":"zsh","exited":false},"#
+                    + #"{"id":7,"title":"claude","status":"blocked","tooltip":"Waiting","exited":false}]}"#))
+        controller.window.layoutIfNeeded()
+        let strip = chrome.toolbar.tabStrip
+        XCTAssertEqual(strip.cells.map(\.title.stringValue), ["zsh", "claude"])
+        XCTAssertEqual(strip.cells.map(\.active), [false, true])
+        XCTAssertEqual(strip.cells[1].icon.status, .blocked)
+        XCTAssertEqual(chrome.tabs.active, 7)
+        XCTAssertTrue(tabsChanged("not json"))
+        XCTAssertEqual(strip.cells.count, 2, "keeps the old list")
+        controller.window.makeFirstResponder(controller.view)
+        let press = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: controller.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+            pressure: 1)!
+        strip.cells[0].mouseDown(with: press)
+        strip.cells[1].closeButton.performClick(nil)
+        let item = try XCTUnwrap(chrome.toolbar.toolbar.items.first { $0.itemIdentifier == .newTab })
+        NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item)
+        XCTAssertEqual(calls, ["select 4", "close 7", "new"])
+        XCTAssertTrue(controller.window.firstResponder === controller.view)
     }
 
     func backdrop(_ controller: TerminalWindowController, blur: Bool) {

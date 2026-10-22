@@ -18,8 +18,10 @@ final class ChromeToolbar: NSObject, NSToolbarDelegate {
     let toolbar = NSToolbar(identifier: "KelpWindow-\(UUID().uuidString)")
     /// 顶部的 tab 条。tab 在顶部时放进 toolbar。
     let tabStrip = TabStrip()
-    /// 点了 New Tab（kelp_tab_new）。
-    var newTab: () -> Void = {}
+    /// New Tab 和 tab 条上的操作（kelp_tab_*）。
+    var actions = TabActions() {
+        didSet { tabStrip.actions = actions }
+    }
     private(set) var position: TabLayout.Position?
 
     /// 默认 unifiedCompact。`-KelpToolbarUnified YES` 或 `defaults write` 换成 unified，用户对比两种
@@ -93,22 +95,6 @@ final class ChromeToolbar: NSObject, NSToolbarDelegate {
     }
 
     @objc private func newTabClicked(_ sender: Any?) {
-        newTab()
+        actions.new()
     }
-}
-
-/// 顶部的 tab 条，tab 在后面几批放进来。只给宽度的下限、不给想要的宽度：toolbar 就把它当成能
-/// 伸缩的 item，填满红绿灯和 New Tab 之间（【实测】给了想要的宽度时整个被挤进溢出菜单）。
-final class TabStrip: NSView {
-    init() {
-        super.init(frame: NSRect(x: 0, y: 0, width: 120, height: 28))
-        translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
-            heightAnchor.constraint(equalToConstant: 28),
-        ])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("not used") }
 }
