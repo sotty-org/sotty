@@ -207,6 +207,19 @@ pub unsafe extern "C" fn kelp_app_tick(app: *mut App, delay_s: *mut f64) -> bool
 ///
 /// 同 [`kelp_app_free`]。
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_should_terminate(app: *mut App) -> u8 {
+    // 出错时放行：拦着不让退比多问一次更糟（注销、关机会被卡住）。
+    entry("kelp_app_should_terminate", abi::TERMINATE_NOW, || {
+        // SAFETY: 调用方保证。
+        unsafe { app_ref(app, "kelp_app_should_terminate") }
+            .map_or(abi::TERMINATE_NOW, App::should_terminate)
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kelp_app_set_system_appearance(app: *mut App, dark: bool) {
     entry("kelp_app_set_system_appearance", (), || {
         // SAFETY: 调用方保证。
@@ -428,6 +441,45 @@ pub unsafe extern "C" fn kelp_window_set_titlebar(win: *mut Window, titlebar: *c
 ///
 /// 同 [`kelp_window_free`]。
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_close_requested(win: *mut Window) {
+    entry("kelp_window_close_requested", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_close_requested") } {
+            a.call_window(id, (), |s, _| s.close_requested(id));
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。可以在任何回调里调。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_dialog_result(win: *mut Window, id: u64, answer: u8) {
+    entry("kelp_dialog_result", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, _)) = unsafe { window_ref(win, "kelp_dialog_result") } {
+            a.dialog_result(id, answer);
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。可以在任何回调里调。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_sheet_ended(win: *mut Window, id: u64) {
+    entry("kelp_sheet_ended", (), || {
+        // SAFETY: 调用方保证。
+        if let Some((a, _)) = unsafe { window_ref(win, "kelp_sheet_ended") } {
+            a.sheet_ended(id);
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kelp_window_set_focus(win: *mut Window, focused: bool) {
     entry("kelp_window_set_focus", (), || {
         // SAFETY: 调用方保证。
@@ -637,6 +689,10 @@ mod tests {
             ("kelp_app_start", super::kelp_app_start as *const ()),
             ("kelp_app_tick", super::kelp_app_tick as *const ()),
             (
+                "kelp_app_should_terminate",
+                super::kelp_app_should_terminate as *const (),
+            ),
+            (
                 "kelp_app_set_system_appearance",
                 super::kelp_app_set_system_appearance as *const (),
             ),
@@ -664,6 +720,12 @@ mod tests {
                 "kelp_window_set_titlebar",
                 super::kelp_window_set_titlebar as *const (),
             ),
+            (
+                "kelp_window_close_requested",
+                super::kelp_window_close_requested as *const (),
+            ),
+            ("kelp_dialog_result", super::kelp_dialog_result as *const ()),
+            ("kelp_sheet_ended", super::kelp_sheet_ended as *const ()),
             (
                 "kelp_window_set_focus",
                 super::kelp_window_set_focus as *const (),

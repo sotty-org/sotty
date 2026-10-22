@@ -311,7 +311,16 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
 - 按键的 text 规则照 winit 0.30.13：没按 Ctrl、⌘ 时是 `characters`，按着时是 `charactersIgnoringModifiers`；右 Option 规则用 `consumed_mods` 的 ALT 表达。
 - argv_json 另认 `config_dir`、`state_dir`（进程内测试用临时目录）。
 - `kelp_app_free` 不能在效果回调里调；`QUIT` 收到后投到下一轮 run loop 再释放。
-- 第二组（手动验收之前）：`SHOW_DIALOG` 和 sheet 回报、`kelp_app_should_terminate`、`kelp_window_close_requested`；之后是输入法、菜单命令、文本查询。
+- 【已做】第二组（手动验收之前，ABI 版本 2；kelp-f6 同意，2026-10-22）：
+  - `SHOW_DIALOG` 的数据是 `kelp_dialog_s{id, json}`。JSON 有两种：确认框 `{"kind":"confirm","title","body","confirm","cancel"}`，提示 `{"kind":"notice","title","body"}`。
+  - sheet 收起时回报：确认框调 `kelp_dialog_result(win, id, answer)`，提示调 `kelp_sheet_ended(win, id)`。这两个函数只往主线程队列发消息，任何回调里都能调，包括挂不上 sheet 时在 `SHOW_DIALOG` 的效果回调里当场回报。
+  - `DISMISS_DIALOG` 的数据是 `data.id`。kelp-ffi 发出它以后，替 Swift 报一次取消，和 winit 前端的做法一样。
+  - `kelp_app_should_terminate`：问过了（发过 `QUIT`）或者没有任务在跑时，返回 NOW；否则返回 LATER，确认框和 `REPLY_TERMINATE` 都在调用返回之后的 tick 里发。
+    - 【事实】Apple 文档：返回 LATER 后，AppKit 在 `NSModalPanelRunLoopMode` 里跑 run loop（`NSApplication.TerminateReply.terminateLater` 页）。
+    - 【事实】Cocoa 的 common modes 默认包含 default、modal、event tracking 三种（《Threading Programming Guide》Run Loops 一章）。
+    - 所以 wakeup 的 source 和 tick 的定时器要注册在 common modes 上，头文件里写了。
+  - `kelp_window_close_requested`：转给 `Session::close_requested`。
+- 之后：输入法、菜单命令、文本查询。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
 

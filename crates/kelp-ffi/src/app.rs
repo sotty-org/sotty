@@ -11,10 +11,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kelp_appcore::dialog::{Answer, SheetSpec};
 use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, WindowEffect};
-use kelp_appcore::main_queue::Waker;
+use kelp_appcore::main_queue::{MainSender, Waker};
 use kelp_appcore::paths::Paths;
-use kelp_appcore::session::Session;
+use kelp_appcore::session::{MainMsg, Session};
 use kelp_appcore::window::WindowId;
 use kelp_appcore::{config, sanitize, setup};
 use kelp_core::Appearance;
@@ -90,6 +91,8 @@ struct WindowEntry {
 
 pub struct App {
     session: RefCell<Session>,
+    /// Session 的消息队列。sheet 的回报经它发，不借 Session：效果回调和同步回调里都能调。
+    main_tx: MainSender<MainMsg>,
     host: HostFns,
     waker: Arc<FfiWaker>,
     windows: RefCell<Vec<WindowEntry>>,
@@ -100,6 +103,8 @@ pub struct App {
     frames: RefCell<Vec<WindowId>>,
     /// Session::tick 上次给的醒来时间：到了要先调 timer_fired。
     deadline: Cell<Option<Instant>>,
+    /// 发过 QUIT：已经问过了，之后的 applicationShouldTerminate: 直接放行。
+    quitting: Cell<bool>,
     /// 调用顺序的检查（debug 构建断言，`include/kelp.h` 开头的顺序）。
     appearance_given: Cell<bool>,
     titlebar_given: Cell<bool>,
@@ -146,6 +151,7 @@ impl App {
             session.set_state_path(Some(dir.join("state.toml")));
         }
         App {
+            main_tx: session.main_tx(),
             session: RefCell::new(session),
             host: fns,
             waker,
@@ -155,6 +161,7 @@ impl App {
             batch: RefCell::default(),
             frames: RefCell::default(),
             deadline: Cell::new(None),
+            quitting: Cell::new(false),
             appearance_given: Cell::new(false),
             titlebar_given: Cell::new(false),
         }
@@ -303,6 +310,34 @@ impl App {
         next.map(|t| t.saturating_duration_since(now))
     }
 
+    /// applicationShouldTerminate:（`kelp_app_should_terminate`）。问过了、或者没有任务在跑时
+    /// 当场放行；否则交给下一次 tick 去问，确认框和答复都在这次调用返回之后才发。
+    pub fn should_terminate(&self) -> u8 {
+        if self.quitting.get() || self.with_session(1, |s| s.busy_tab_count()) == 0 {
+            return abi::TERMINATE_NOW;
+        }
+        self.main_tx.send(MainMsg::TerminateRequested);
+        abi::TERMINATE_LATER
+    }
+
+    /// 确认框收起了（`kelp_dialog_result`）。只发消息，任何回调里都可以调。
+    pub fn dialog_result(&self, id: u64, answer: u8) {
+        let answer = match answer {
+            abi::ANSWER_CONFIRM => Answer::Confirm,
+            abi::ANSWER_CANCEL => Answer::Cancel,
+            other => {
+                warn!("kelp_dialog_result: unknown answer {other}; taken as cancel");
+                Answer::Cancel
+            }
+        };
+        self.main_tx.send(MainMsg::DialogResult { id, answer });
+    }
+
+    /// 提示收起了（`kelp_sheet_ended`）。同上，只发消息。
+    pub fn sheet_ended(&self, id: u64) {
+        self.main_tx.send(MainMsg::SheetEnded(id));
+    }
+
     /// `kelp_app_free` 之前：停掉后台的东西，之后不再叫醒 Swift。
     pub fn shutdown(&self) {
         self.waker.close();
@@ -363,10 +398,24 @@ impl App {
     }
 
     fn emit(&self, effect: &Effect) {
+        if let Effect::App(AppEffect::Quit) = effect {
+            self.quitting.set(true);
+        }
+        self.deliver(effect);
+        // dialog::Effect::Dismiss 的约定：收起以后自己回报一次取消，不等 Swift 的完成回调，回调
+        // 万一不来队列也不会卡住。回调来了就是重复的那条，id 已经过期，什么也不做。
+        if let Effect::Window(_, WindowEffect::DismissSheet(id)) = effect {
+            self.dialog_result(*id, abi::ANSWER_CANCEL);
+        }
+    }
+
+    fn deliver(&self, effect: &Effect) {
+        // SHOW_DIALOG 的 JSON 借自这里，活到回调结束。
+        let mut json = String::new();
         let (ud, (tag, data)) = match effect {
             Effect::App(e) => (std::ptr::null_mut(), app_effect(e)),
             Effect::Window(id, e) => {
-                let Some(converted) = window_effect(e) else {
+                let Some(converted) = window_effect(e, &mut json) else {
                     debug!("dropping {effect:?}: not in the C ABI yet");
                     return;
                 };
@@ -457,8 +506,27 @@ fn app_effect(e: &AppEffect) -> (u32, EffectData) {
     }
 }
 
-/// 还没有 C 表示的（菜单、sheet、就地改名）给 None。
-fn window_effect(e: &WindowEffect) -> Option<(u32, EffectData)> {
+/// sheet 交给 Swift 的 JSON（`include/kelp.h` 的 `kelp_dialog_s`）。
+fn sheet_json(sheet: &SheetSpec) -> String {
+    match sheet {
+        SheetSpec::Dialog(d) => serde_json::json!({
+            "kind": "confirm",
+            "title": d.title,
+            "body": d.body,
+            "confirm": d.confirm_label,
+            "cancel": d.cancel_label,
+        }),
+        SheetSpec::Notice(n) => serde_json::json!({
+            "kind": "notice",
+            "title": n.title,
+            "body": n.body,
+        }),
+    }
+    .to_string()
+}
+
+/// 还没有 C 表示的（菜单、就地改名）给 None。SHOW_DIALOG 的 JSON 写进 `json`，数据借用它。
+fn window_effect(e: &WindowEffect, json: &mut String) -> Option<(u32, EffectData)> {
     let mut d = EffectData::zeroed();
     let tag = match e {
         WindowEffect::SetTitle(title) => {
@@ -517,9 +585,19 @@ fn window_effect(e: &WindowEffect) -> Option<(u32, EffectData)> {
             abi::EFFECT_SET_TOOLTIP
         }
         WindowEffect::TitlebarPress => abi::EFFECT_TITLEBAR_PRESS,
+        WindowEffect::ShowSheet { id, sheet } => {
+            *json = sheet_json(sheet);
+            d.dialog = abi::KelpDialog {
+                id: *id,
+                json: KelpString::borrow(json.as_bytes()),
+            };
+            abi::EFFECT_SHOW_DIALOG
+        }
+        WindowEffect::DismissSheet(id) => {
+            d.id = *id;
+            abi::EFFECT_DISMISS_DIALOG
+        }
         WindowEffect::PopupMenu { .. }
-        | WindowEffect::ShowSheet { .. }
-        | WindowEffect::DismissSheet(_)
         | WindowEffect::BeginInlineEdit { .. }
         | WindowEffect::EndInlineEdit { .. } => return None,
     };
@@ -622,7 +700,7 @@ mod tests {
     #[test]
     fn titles_are_borrowed_bytes() {
         let effect = WindowEffect::SetTitle("vim ~/a".into());
-        let (tag, d) = window_effect(&effect).unwrap();
+        let (tag, d) = window_effect(&effect, &mut String::new()).unwrap();
         assert_eq!(tag, abi::EFFECT_SET_TITLE);
         // SAFETY: SET_TITLE 填的是 string。
         let s = unsafe { d.string };
@@ -635,7 +713,7 @@ mod tests {
 
     #[test]
     fn a_missing_tooltip_or_badge_is_a_null_string() {
-        let (_, d) = window_effect(&WindowEffect::SetTooltip(None)).unwrap();
+        let (_, d) = window_effect(&WindowEffect::SetTooltip(None), &mut String::new()).unwrap();
         // SAFETY: SET_TOOLTIP 填的是 string。
         assert!(unsafe { d.string }.ptr.is_null());
         let (tag, d) = app_effect(&AppEffect::DockBadge(None));
@@ -646,19 +724,101 @@ mod tests {
 
     #[test]
     fn effects_without_a_c_form_are_dropped() {
-        assert!(window_effect(&WindowEffect::DismissSheet(3)).is_none());
-        assert!(window_effect(&WindowEffect::EndInlineEdit { id: 1, keep: true }).is_none());
+        assert!(
+            window_effect(
+                &WindowEffect::EndInlineEdit { id: 1, keep: true },
+                &mut String::new()
+            )
+            .is_none()
+        );
+    }
+
+    /// 确认框和提示按头文件的 JSON 交出去，id 跟着；收起只带 id。
+    #[test]
+    fn sheets_are_json_with_their_id() {
+        use kelp_appcore::dialog::{DialogSpec, NoticeKind, NoticeSpec};
+
+        let json_of = |effect: &WindowEffect| {
+            let mut buf = String::new();
+            let (tag, d) = window_effect(effect, &mut buf).unwrap();
+            assert_eq!(tag, abi::EFFECT_SHOW_DIALOG);
+            // SAFETY: SHOW_DIALOG 填的是 dialog，json 借自 buf。
+            let dialog = unsafe { d.dialog };
+            let bytes = unsafe { std::slice::from_raw_parts(dialog.json.ptr, dialog.json.len) };
+            let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            (dialog.id, value)
+        };
+        let confirm = WindowEffect::ShowSheet {
+            id: 7,
+            sheet: SheetSpec::Dialog(DialogSpec {
+                title: "Quit Kelp?".into(),
+                body: "1 tab has a running process.".into(),
+                confirm_label: "Quit".into(),
+                cancel_label: "Cancel".into(),
+            }),
+        };
+        assert_eq!(
+            json_of(&confirm),
+            (
+                7,
+                serde_json::json!({
+                    "kind": "confirm",
+                    "title": "Quit Kelp?",
+                    "body": "1 tab has a running process.",
+                    "confirm": "Quit",
+                    "cancel": "Cancel",
+                })
+            )
+        );
+        let notice = WindowEffect::ShowSheet {
+            id: 8,
+            sheet: SheetSpec::Notice(NoticeSpec {
+                kind: NoticeKind::Config,
+                title: "Kelp couldn't apply some settings.".into(),
+                body: "unknown key".into(),
+            }),
+        };
+        assert_eq!(
+            json_of(&notice),
+            (
+                8,
+                serde_json::json!({
+                    "kind": "notice",
+                    "title": "Kelp couldn't apply some settings.",
+                    "body": "unknown key",
+                })
+            )
+        );
+        let (tag, d) = window_effect(&WindowEffect::DismissSheet(9), &mut String::new()).unwrap();
+        assert_eq!(tag, abi::EFFECT_DISMISS_DIALOG);
+        // SAFETY: DISMISS_DIALOG 填的是 id。
+        assert_eq!(unsafe { d.id }, 9);
+    }
+
+    /// 没有 tab 时没有任务在跑，当场放行。
+    #[test]
+    fn nothing_running_terminates_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        assert_eq!(app.should_terminate(), abi::TERMINATE_NOW);
     }
 
     #[test]
     fn appearance_and_backdrop_values() {
-        let (_, d) = window_effect(&WindowEffect::SetAppearance(Some(Appearance::Dark))).unwrap();
+        let (_, d) = window_effect(
+            &WindowEffect::SetAppearance(Some(Appearance::Dark)),
+            &mut String::new(),
+        )
+        .unwrap();
         // SAFETY: SET_APPEARANCE 填的是 appearance。
         assert_eq!(unsafe { d.appearance }, abi::APPEARANCE_DARK);
-        let (_, d) = window_effect(&WindowEffect::SetBackdrop {
-            blur: true,
-            glass: None,
-        })
+        let (_, d) = window_effect(
+            &WindowEffect::SetBackdrop {
+                blur: true,
+                glass: None,
+            },
+            &mut String::new(),
+        )
         .unwrap();
         // SAFETY: SET_BACKDROP 填的是 backdrop。
         let b = unsafe { d.backdrop };
