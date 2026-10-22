@@ -59,6 +59,11 @@ harness = false
 name = "macos_inline_field"
 harness = false
 
+# Metal 层下面的背景容器（模糊、玻璃侧栏）。不开窗口，只查 view 和 layer 的结构；AppKit 要在主线程上用。
+[[test]]
+name = "macos_backdrop"
+harness = false
+
 # winit 前端读 NSEvent.clickCount。合成的鼠标事件经本进程 NSApp 的队列交给不显示的窗口；AppKit
 # 要在主线程上用，同样自己写 main。
 [[test]]

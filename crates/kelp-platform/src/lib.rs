@@ -22,12 +22,12 @@ mod macos;
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    DisplayOptionsObserver, InlineEdit, InlineField, InlineFieldFont, MenuBar, Sheet, ViewContent,
-    app_is_active, bring_to_front, close_key_window, confirm_sheet, current_click_count,
-    disable_automatic_window_tabbing, discard_marked_text, dock_badge, double_click_action,
-    double_click_interval, extend_view, forget_view, handle_terminate_requests,
-    in_native_fullscreen, inline_text_field, keep_window_still_on_drag, key_window_is_elsewhere,
-    notice, observe_display_options, open_in_text_editor, pop_up_menu, reply_to_terminate,
-    request_attention, set_dock_badge, set_tooltip, set_window_background, terminate_pending,
-    titlebar_metrics, titlebar_mouse_down,
+    Backdrop, DisplayOptionsObserver, InlineEdit, InlineField, InlineFieldFont, MenuBar, Sheet,
+    ViewContent, app_is_active, bring_to_front, close_key_window, confirm_sheet,
+    current_click_count, disable_automatic_window_tabbing, discard_marked_text, dock_badge,
+    double_click_action, double_click_interval, extend_view, forget_view, glass_available,
+    handle_terminate_requests, in_native_fullscreen, inline_text_field, keep_window_still_on_drag,
+    key_window_is_elsewhere, notice, observe_display_options, open_in_text_editor, pop_up_menu,
+    reply_to_terminate, request_attention, set_dock_badge, set_tooltip, set_window_background,
+    terminate_pending, titlebar_metrics, titlebar_mouse_down,
 };
