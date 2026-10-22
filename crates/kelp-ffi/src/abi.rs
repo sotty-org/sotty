@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -69,6 +69,34 @@ pub struct KelpDialog {
     pub json: KelpString,
 }
 
+/// `kelp_popup_menu_s`：POPUP_MENU 的数据。`json` 借自派发时的缓冲区。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpPopupMenu {
+    pub x: f64,
+    pub y: f64,
+    pub json: KelpString,
+}
+
+/// `kelp_inline_edit_s`：BEGIN_INLINE_EDIT 的数据，效果里放的是指向它的指针。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpInlineEdit {
+    pub id: u64,
+    pub rect: KelpRect,
+    pub font_size: f32,
+    pub font_weight: f32,
+    pub text: KelpString,
+}
+
+/// `kelp_inline_edit_end_s`：END_INLINE_EDIT 的数据。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KelpInlineEditEnd {
+    pub id: u64,
+    pub keep: bool,
+}
+
 /// `kelp_effect_s` 的 `data`。读哪一项看 `tag`。
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -83,6 +111,9 @@ pub union EffectData {
     pub ok: bool,
     pub dialog: KelpDialog,
     pub id: u64,
+    pub popup_menu: KelpPopupMenu,
+    pub inline_edit: *const KelpInlineEdit,
+    pub inline_edit_end: KelpInlineEditEnd,
 }
 
 impl EffectData {
@@ -132,6 +163,9 @@ pub const TERMINATE_LATER: u8 = 2;
 
 pub const ANSWER_CANCEL: u8 = 0;
 pub const ANSWER_CONFIRM: u8 = 1;
+
+pub const COMMAND_DONE: u8 = 0;
+pub const COMMAND_CLOSE_KEY_WINDOW: u8 = 1;
 
 pub const APPEARANCE_SYSTEM: u8 = 0;
 pub const APPEARANCE_LIGHT: u8 = 1;
@@ -285,6 +319,11 @@ pub(crate) mod tests {
         KelpBackground => "kelp_background_s",
         KelpBackdrop => "kelp_backdrop_s",
         KelpDialog => "kelp_dialog_s",
+        KelpPopupMenu => "kelp_popup_menu_s",
+        KelpInlineEdit => "kelp_inline_edit_s",
+        KelpInlineEditEnd => "kelp_inline_edit_end_s",
+        *const KelpInlineEdit => "const kelp_inline_edit_s *",
+        *mut KelpString => "kelp_string_s *",
         KelpClipboardSnapshot => "kelp_clipboard_snapshot_s",
         *const KelpHost => "const kelp_host_s *",
         *const KelpEffect => "const kelp_effect_s *",
@@ -362,6 +401,23 @@ pub(crate) mod tests {
                 [blur: bool, has_glass: bool, glass: KelpRect]
             ),
             layout!("kelp_dialog_s", KelpDialog, [id: u64, json: KelpString]),
+            layout!(
+                "kelp_popup_menu_s",
+                KelpPopupMenu,
+                [x: f64, y: f64, json: KelpString]
+            ),
+            layout!(
+                "kelp_inline_edit_s",
+                KelpInlineEdit,
+                [
+                    id: u64,
+                    rect: KelpRect,
+                    font_size: f32,
+                    font_weight: f32,
+                    text: KelpString,
+                ]
+            ),
+            layout!("kelp_inline_edit_end_s", KelpInlineEditEnd, [id: u64, keep: bool]),
             layout!("kelp_effect_s", KelpEffect, [tag: u32, data: EffectData]),
             layout!(
                 "kelp_clipboard_snapshot_s",
@@ -429,6 +485,9 @@ pub(crate) mod tests {
             ok: bool,
             dialog: KelpDialog,
             id: u64,
+            popup_menu: KelpPopupMenu,
+            inline_edit: *const KelpInlineEdit,
+            inline_edit_end: KelpInlineEditEnd,
         ]
     }
 
@@ -509,6 +568,8 @@ pub(crate) mod tests {
             b("KELP_TERMINATE_LATER", TERMINATE_LATER),
             b("KELP_ANSWER_CANCEL", ANSWER_CANCEL),
             b("KELP_ANSWER_CONFIRM", ANSWER_CONFIRM),
+            b("KELP_COMMAND_DONE", COMMAND_DONE),
+            b("KELP_COMMAND_CLOSE_KEY_WINDOW", COMMAND_CLOSE_KEY_WINDOW),
             b("KELP_APPEARANCE_SYSTEM", APPEARANCE_SYSTEM),
             b("KELP_APPEARANCE_LIGHT", APPEARANCE_LIGHT),
             b("KELP_APPEARANCE_DARK", APPEARANCE_DARK),

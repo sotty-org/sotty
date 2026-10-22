@@ -11,18 +11,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kelp_appcore::commands::{self, Elsewhere};
 use kelp_appcore::dialog::{Answer, SheetSpec};
 use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, WindowEffect};
 use kelp_appcore::main_queue::{MainSender, Waker};
 use kelp_appcore::paths::Paths;
 use kelp_appcore::session::{MainMsg, Session};
+use kelp_appcore::spec::CommandId;
+use kelp_appcore::view_text::ViewText;
 use kelp_appcore::window::WindowId;
 use kelp_appcore::{config, sanitize, setup};
 use kelp_core::Appearance;
 use log::{debug, error, warn};
 
-use crate::abi::{self, EffectData, KelpEffect, KelpRect, KelpString};
+use crate::abi::{self, EffectData, KelpEffect, KelpInlineEdit, KelpRect, KelpString};
 use crate::host::{FfiHost, FfiWaker, HostFns, assert_no_kernel_lock};
+use crate::menu;
 
 /// `argv_json` 里认的键（`include/kelp.h` 的 `kelp_app_new`）。
 #[derive(Debug, Default, PartialEq)]
@@ -375,6 +379,53 @@ impl App {
         self.main_tx.send(MainMsg::SheetEnded(id));
     }
 
+    /// 菜单栏的命令（`kelp_app_command`）。key window 不是终端窗口时按命令决定（和 winit 前端
+    /// 一样，`commands::elsewhere`），其余只发消息，任何回调里都可以调。
+    pub fn command(&self, id: CommandId, repeat: bool, key_window_elsewhere: bool) -> u8 {
+        if key_window_elsewhere && let Some(action) = commands::action(id) {
+            match commands::elsewhere(action) {
+                Elsewhere::Run => {}
+                Elsewhere::CloseKeyWindow if commands::runs_on(action, repeat) => {
+                    return abi::COMMAND_CLOSE_KEY_WINDOW;
+                }
+                Elsewhere::CloseKeyWindow | Elsewhere::Ignore => return abi::COMMAND_DONE,
+            }
+        }
+        self.main_tx.send(MainMsg::Command(id, repeat));
+        abi::COMMAND_DONE
+    }
+
+    /// validateMenuItem（`kelp_app_validate_command`）：能不能用，和随状态变的标题。要借
+    /// Session，同步回调里不能调。
+    pub fn validate_command(
+        &self,
+        id: CommandId,
+        key_window_elsewhere: bool,
+    ) -> (bool, Option<&'static str>) {
+        self.with_session((false, None), |s| {
+            (
+                commands::menu_item_enabled(id, &*s, key_window_elsewhere),
+                commands::menu_item_title(id, &*s),
+            )
+        })
+    }
+
+    /// 右键菜单的项被选中（`kelp_app_context_command`）。只发消息。
+    pub fn context_command(&self, id: CommandId) {
+        self.main_tx.send(MainMsg::ContextCommand(id));
+    }
+
+    /// 就地改名结束了（`kelp_inline_edit_ended`）。只发消息。
+    pub fn inline_edit_ended(&self, id: u64, text: Option<String>) {
+        self.main_tx.send(MainMsg::InlineEditEnded { id, text });
+    }
+
+    /// 活动 pane 的文字（Services、无障碍）。借一下 Session 拿到来源就放掉，读快照、锁内核都在
+    /// 借用之外。
+    pub fn view_text(&self) -> Option<std::rc::Rc<ViewText>> {
+        self.with_session(None, |s| Some(s.view_text()))
+    }
+
     /// `kelp_app_free` 之前：停掉后台的东西，之后不再叫醒 Swift。
     pub fn shutdown(&self) {
         self.waker.close();
@@ -449,15 +500,12 @@ impl App {
     }
 
     fn deliver(&self, effect: &Effect) {
-        // SHOW_DIALOG 的 JSON 借自这里，活到回调结束。
-        let mut json = String::new();
+        // SHOW_DIALOG、POPUP_MENU 的 JSON 和 BEGIN_INLINE_EDIT 指着的结构借自这里，活到回调结束。
+        let mut scratch = Scratch::default();
         let (ud, (tag, data)) = match effect {
             Effect::App(e) => (std::ptr::null_mut(), app_effect(e)),
             Effect::Window(id, e) => {
-                let Some(converted) = window_effect(e, &mut json) else {
-                    debug!("dropping {effect:?}: not in the C ABI yet");
-                    return;
-                };
+                let converted = window_effect(e, &mut scratch);
                 let Some(ud) = self.window_ud(*id) else {
                     debug!("no window {id:?} for {effect:?}");
                     return;
@@ -574,8 +622,31 @@ fn sheet_json(sheet: &SheetSpec) -> String {
     .to_string()
 }
 
-/// 还没有 C 表示的（菜单、就地改名）给 None。SHOW_DIALOG 的 JSON 写进 `json`，数据借用它。
-fn window_effect(e: &WindowEffect, json: &mut String) -> Option<(u32, EffectData)> {
+/// 效果的数据借用的东西：JSON，和 BEGIN_INLINE_EDIT 的指针指着的结构。派发时放在栈上，活到
+/// 回调结束。
+struct Scratch {
+    json: String,
+    inline_edit: KelpInlineEdit,
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Scratch {
+            json: String::new(),
+            inline_edit: KelpInlineEdit {
+                id: 0,
+                rect: KelpRect::default(),
+                font_size: 0.0,
+                font_weight: 0.0,
+                text: KelpString::NULL,
+            },
+        }
+    }
+}
+
+/// 窗口效果的 C 形式。JSON 写进 `scratch.json`，就地改名的结构写进 `scratch.inline_edit`，
+/// 数据借用它们（和效果自己的字符串）。
+fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
     let mut d = EffectData::zeroed();
     let tag = match e {
         WindowEffect::SetTitle(title) => {
@@ -635,10 +706,10 @@ fn window_effect(e: &WindowEffect, json: &mut String) -> Option<(u32, EffectData
         }
         WindowEffect::TitlebarPress => abi::EFFECT_TITLEBAR_PRESS,
         WindowEffect::ShowSheet { id, sheet } => {
-            *json = sheet_json(sheet);
+            scratch.json = sheet_json(sheet);
             d.dialog = abi::KelpDialog {
                 id: *id,
-                json: KelpString::borrow(json.as_bytes()),
+                json: KelpString::borrow(scratch.json.as_bytes()),
             };
             abi::EFFECT_SHOW_DIALOG
         }
@@ -646,11 +717,41 @@ fn window_effect(e: &WindowEffect, json: &mut String) -> Option<(u32, EffectData
             d.id = *id;
             abi::EFFECT_DISMISS_DIALOG
         }
-        WindowEffect::PopupMenu { .. }
-        | WindowEffect::BeginInlineEdit { .. }
-        | WindowEffect::EndInlineEdit { .. } => return None,
+        WindowEffect::PopupMenu { items, at, facts } => {
+            scratch.json = menu::popup_json(items, *facts);
+            d.popup_menu = abi::KelpPopupMenu {
+                x: at.0,
+                y: at.1,
+                json: KelpString::borrow(scratch.json.as_bytes()),
+            };
+            abi::EFFECT_POPUP_MENU
+        }
+        WindowEffect::BeginInlineEdit {
+            id,
+            rect: r,
+            font_size,
+            font_weight,
+            text,
+        } => {
+            scratch.inline_edit = KelpInlineEdit {
+                id: *id,
+                rect: rect(r),
+                font_size: *font_size,
+                font_weight: *font_weight,
+                text: KelpString::borrow(text.as_bytes()),
+            };
+            d.inline_edit = &scratch.inline_edit;
+            abi::EFFECT_BEGIN_INLINE_EDIT
+        }
+        WindowEffect::EndInlineEdit { id, keep } => {
+            d.inline_edit_end = abi::KelpInlineEditEnd {
+                id: *id,
+                keep: *keep,
+            };
+            abi::EFFECT_END_INLINE_EDIT
+        }
     };
-    Some((tag, d))
+    (tag, d)
 }
 
 #[cfg(test)]
@@ -836,7 +937,7 @@ mod tests {
     #[test]
     fn titles_are_borrowed_bytes() {
         let effect = WindowEffect::SetTitle("vim ~/a".into());
-        let (tag, d) = window_effect(&effect, &mut String::new()).unwrap();
+        let (tag, d) = window_effect(&effect, &mut Scratch::default());
         assert_eq!(tag, abi::EFFECT_SET_TITLE);
         // SAFETY: SET_TITLE 填的是 string。
         let s = unsafe { d.string };
@@ -849,7 +950,7 @@ mod tests {
 
     #[test]
     fn a_missing_tooltip_or_badge_is_a_null_string() {
-        let (_, d) = window_effect(&WindowEffect::SetTooltip(None), &mut String::new()).unwrap();
+        let (_, d) = window_effect(&WindowEffect::SetTooltip(None), &mut Scratch::default());
         // SAFETY: SET_TOOLTIP 填的是 string。
         assert!(unsafe { d.string }.ptr.is_null());
         let (tag, d) = app_effect(&AppEffect::DockBadge(None));
@@ -858,14 +959,69 @@ mod tests {
         assert!(unsafe { d.string }.ptr.is_null());
     }
 
+    /// 右键菜单：位置原样（逻辑 pt），项是 JSON；就地改名：指针指着 scratch 里的结构，文字借自
+    /// 效果；结束只带 id 和 keep。
     #[test]
-    fn effects_without_a_c_form_are_dropped() {
-        assert!(
-            window_effect(
-                &WindowEffect::EndInlineEdit { id: 1, keep: true },
-                &mut String::new()
-            )
-            .is_none()
+    fn menus_and_inline_edits_have_c_forms() {
+        use kelp_appcore::context_menu::{self, Facts};
+
+        let mut scratch = Scratch::default();
+        let popup = WindowEffect::PopupMenu {
+            items: context_menu::grid_menu(false),
+            at: (12.5, 40.0),
+            facts: Facts::default(),
+        };
+        let (tag, d) = window_effect(&popup, &mut scratch);
+        assert_eq!(tag, abi::EFFECT_POPUP_MENU);
+        // SAFETY: POPUP_MENU 填的是 popup_menu，json 借自 scratch。
+        let p = unsafe { d.popup_menu };
+        assert_eq!((p.x, p.y), (12.5, 40.0));
+        let bytes = unsafe { std::slice::from_raw_parts(p.json.ptr, p.json.len) };
+        let items: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(items[0]["title"], "Copy", "{items}");
+        assert_eq!(items[0]["enabled"], false, "{items}");
+
+        let begin = WindowEffect::BeginInlineEdit {
+            id: 5,
+            rect: kelp_render::ui::Rect {
+                x: 10.0,
+                y: 4.0,
+                w: 120.0,
+                h: 18.0,
+            },
+            font_size: 13.0,
+            font_weight: 0.23,
+            text: "zsh".into(),
+        };
+        let mut scratch = Scratch::default();
+        let (tag, d) = window_effect(&begin, &mut scratch);
+        assert_eq!(tag, abi::EFFECT_BEGIN_INLINE_EDIT);
+        // SAFETY: BEGIN_INLINE_EDIT 填的是 inline_edit，指着 scratch。
+        let e = unsafe { &*d.inline_edit };
+        assert_eq!((e.id, e.font_size, e.font_weight), (5, 13.0, 0.23));
+        assert_eq!(
+            e.rect,
+            KelpRect {
+                x: 10.0,
+                y: 4.0,
+                w: 120.0,
+                h: 18.0
+            }
+        );
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(e.text.ptr, e.text.len) },
+            b"zsh"
+        );
+
+        let (tag, d) = window_effect(
+            &WindowEffect::EndInlineEdit { id: 5, keep: true },
+            &mut Scratch::default(),
+        );
+        assert_eq!(tag, abi::EFFECT_END_INLINE_EDIT);
+        // SAFETY: END_INLINE_EDIT 填的是 inline_edit_end。
+        assert_eq!(
+            unsafe { d.inline_edit_end },
+            abi::KelpInlineEditEnd { id: 5, keep: true }
         );
     }
 
@@ -875,8 +1031,8 @@ mod tests {
         use kelp_appcore::dialog::{DialogSpec, NoticeKind, NoticeSpec};
 
         let json_of = |effect: &WindowEffect| {
-            let mut buf = String::new();
-            let (tag, d) = window_effect(effect, &mut buf).unwrap();
+            let mut buf = Scratch::default();
+            let (tag, d) = window_effect(effect, &mut buf);
             assert_eq!(tag, abi::EFFECT_SHOW_DIALOG);
             // SAFETY: SHOW_DIALOG 填的是 dialog，json 借自 buf。
             let dialog = unsafe { d.dialog };
@@ -925,7 +1081,7 @@ mod tests {
                 })
             )
         );
-        let (tag, d) = window_effect(&WindowEffect::DismissSheet(9), &mut String::new()).unwrap();
+        let (tag, d) = window_effect(&WindowEffect::DismissSheet(9), &mut Scratch::default());
         assert_eq!(tag, abi::EFFECT_DISMISS_DIALOG);
         // SAFETY: DISMISS_DIALOG 填的是 id。
         assert_eq!(unsafe { d.id }, 9);
@@ -943,9 +1099,8 @@ mod tests {
     fn appearance_and_backdrop_values() {
         let (_, d) = window_effect(
             &WindowEffect::SetAppearance(Some(Appearance::Dark)),
-            &mut String::new(),
-        )
-        .unwrap();
+            &mut Scratch::default(),
+        );
         // SAFETY: SET_APPEARANCE 填的是 appearance。
         assert_eq!(unsafe { d.appearance }, abi::APPEARANCE_DARK);
         let (_, d) = window_effect(
@@ -953,9 +1108,8 @@ mod tests {
                 blur: true,
                 glass: None,
             },
-            &mut String::new(),
-        )
-        .unwrap();
+            &mut Scratch::default(),
+        );
         // SAFETY: SET_BACKDROP 填的是 backdrop。
         let b = unsafe { d.backdrop };
         assert!(b.blur && !b.has_glass);

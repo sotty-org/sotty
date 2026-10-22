@@ -65,6 +65,10 @@ fn take(free: FreeStringFn, ud: *mut c_void, s: KelpString) -> Option<Vec<u8>> {
     if s.ptr.is_null() {
         return None;
     }
+    // Rust 自己交出去的字符串要用 kelp_string_free 收回，交给 free_string 是拿错了释放函数。
+    if crate::strings::is_ours(s) {
+        crate::misuse("a clipboard_read_* callback returned a string that Rust allocated");
+    }
     // SAFETY: Swift 保证 ptr 指着 len 个字节，直到 free_string。
     let bytes = unsafe { std::slice::from_raw_parts(s.ptr, s.len) }.to_vec();
     // SAFETY: 每个非 NULL 的字符串正好释放一次。

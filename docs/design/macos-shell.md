@@ -326,12 +326,12 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - selectedRange 原样传 UTF-16 的值，由 Rust 换成字节偏移：越界的截到末尾，NSNotFound 时插入点在末尾，落在代理对中间的往前取整。replacementRange 不传，因为终端里没有可以替换的已提交文本。
   - commit 的文字原样写给 pane：换行就是回车，不加 bracketed paste。【事实】Ghostty 也是这样：`insertText` 把提交的文字当作按键发出（SurfaceView_AppKit.swift:2120-2123，Ghostty 765ea37a），编码器在 legacy 和 kitty 模式下都直接写 UTF-8（key_encode.zig:549、197-200）。kelp-vt 的 `encode_text` 也是原样写，所以没有差异要登记。
   - IME_CANCEL：Rust 已经清掉了预编辑。约定 Swift 在 discardMarkedText 期间忽略输入法同步回调的 setMarkedText 和 insertText，对应 winit 前端的 `ime_suppressed`。
-- 【草案】第四组：菜单、右键菜单、就地改名、文本查询（ABI 版本 4；待 kelp-f6、kelp-e2 确认）。
+- 【已做】第四组：菜单、右键菜单、就地改名、文本查询（ABI 版本 5，排在 review2 的 4 之后；kelp-f6 同意，2026-10-22）。
   - `kelp_app_menu_spec(app)` 返回菜单栏的 JSON，Rust 分配，用完调新增的 `kelp_string_free`。只放带 ⌘ 的快捷键，Rust 先滤掉不带 ⌘ 的（Shift+PageUp 由 `kelp_window_key` 匹配）。
   - 菜单项选中调 `kelp_app_command(app, id, repeat, key_window_elsewhere)`，`validateMenuItem` 里调 `kelp_app_validate_command(app, id, key_window_elsewhere, &title)`，标题和能不能用一次问完。"在前面的是别的窗口"由 Swift 判断、作为参数传进来，Rust 按 `commands::elsewhere` 决定执行、关掉 key window 还是不执行（和 winit 前端一样）。`kelp_app_command` 只往队列发 `MainMsg::Command`，任何回调里都能调。
   - ⌘Q 改走 `kelp_app_command`，不再直接调 `NSApp.terminate`：和别的菜单项一条路，按住 ⌘Q 的自动重复由 Rust 滤掉，问过以后发 `QUIT`，这时 `kelp_app_should_terminate` 返回 NOW。Dock 的 Quit、注销照旧走 `kelp_app_should_terminate`。第二组的头文件注释一起改了。
-  - 右键菜单：`POPUP_MENU` 的数据是 `kelp_popup_menu_s{x, y, json}`，每项带 `enabled`（弹出时按 `context_menu::enabled` 算好），Swift 不再回调。选中调 `kelp_window_context_command(win, id)`，只发消息。Swift 不能在效果回调里同步弹出：popUp 转嵌套 run loop，期间的效果要等它返回才派发，终端停止刷新。
-  - 就地改名：`BEGIN_INLINE_EDIT` 的数据是指向 `kelp_inline_edit_s{id, rect, font_size, font_weight, text}` 的指针（64 字节，按值放进 union 会把 `kelp_effect_s` 从 48 撑到 72），`END_INLINE_EDIT` 是 `{id, keep}`。结束时 `kelp_inline_edit_ended(win, id, text 或 NULL)`，只发消息。
+  - 右键菜单：`POPUP_MENU` 的数据是 `kelp_popup_menu_s{x, y, json}`，每项带 `enabled`（弹出时按 `context_menu::enabled` 算好），Swift 不再回调。选中调 `kelp_app_context_command(app, id)`，只发消息，窗口释放以后也可以调：`Session::detach_window` 清掉弹菜单时记下的目标，之后才到的选择记 warn 后丢掉。Swift 不能在效果回调里同步弹出：popUp 转嵌套 run loop，期间的效果要等它返回才派发，终端停止刷新。
+  - 就地改名：`BEGIN_INLINE_EDIT` 的数据是指向 `kelp_inline_edit_s{id, rect, font_size, font_weight, text}` 的指针（64 字节，按值放进 union 会把 `kelp_effect_s` 从 48 撑到 72），`END_INLINE_EDIT` 是 `{id, keep}`。结束时 `kelp_inline_edit_ended(app, id, text 或 NULL)`，只发消息；窗口已经释放时 Session 记 warn 后丢掉，text 不是 UTF-8 时按取消。这两个函数传 app，按第二组的通则：只发消息的传 app。
   - 文本查询：`kelp_window_has_selection`、`kelp_window_selection_text`、`kelp_window_visible_text`，对应 appcore 的 `ViewText`，给 Services 和无障碍用。草案里的 `selected_range`、`text_in_range` 不做：第三组的 NSTextInputClient 不需要它们（Swift 自己记 marked text）。
   - 不加 `key_is_binding`：
     - 【事实】macOS 命令表里带 ⌘ 的快捷键都在菜单上（Quit 经 `quit` 字段）；不带 ⌘ 的只有 Shift+PageUp、Shift+PageDown，到 keyDown 由 `Session::key` 匹配（`commands.rs`）。

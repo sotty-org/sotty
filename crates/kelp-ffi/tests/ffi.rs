@@ -51,6 +51,7 @@ mod macos {
         dialog: Option<(u64, serde_json::Value)>,
         id: Option<u64>,
         ok: Option<bool>,
+        popup: Option<serde_json::Value>,
         depth: usize,
     }
 
@@ -101,6 +102,11 @@ mod macos {
             } else {
                 None
             },
+            popup: (e.tag == EFFECT_POPUP_MENU).then(|| {
+                let m = unsafe { e.data.popup_menu };
+                let json = unsafe { std::slice::from_raw_parts(m.json.ptr, m.json.len) };
+                serde_json::from_slice(json).unwrap()
+            }),
             depth,
         };
         SEEN.with_borrow_mut(|s| s.push(seen.clone()));
@@ -359,6 +365,7 @@ esac
         a_new_tab_gets_the_paths_from_the_host(&env);
         quitting_asks_only_while_something_runs(&env);
         ime_text_reaches_the_shell(&env);
+        menus_and_text_queries(&env);
 
         assert_not_fell_through();
         // 配置和状态都在 argv_json 给的目录里，假 HOME 下面没有建出 XDG 的目录。
@@ -791,6 +798,162 @@ esac
             kelp_window_free(win);
             kelp_app_free(app);
         }
+        drop(layer);
+    }
+
+    /// Rust 分配的字符串 → String，然后交还（kelp_string_free）。{NULL, 0} 是 None。
+    fn take_string(s: KelpString) -> Option<String> {
+        if s.ptr.is_null() {
+            return None;
+        }
+        let text = unsafe { std::slice::from_raw_parts(s.ptr, s.len) };
+        let text = String::from_utf8(text.to_vec()).unwrap();
+        unsafe { kelp_string_free(s) };
+        Some(text)
+    }
+
+    /// 菜单 JSON 里所有命令项（菜单栏的 menus 和 app_items，右键菜单的数组）。
+    fn commands(items: &serde_json::Value) -> Vec<(u32, String)> {
+        let mut out = Vec::new();
+        let mut walk = |items: &serde_json::Value| {
+            for i in items.as_array().unwrap() {
+                if i["kind"] == "command" {
+                    let id = i["id"].as_u64().unwrap() as u32;
+                    out.push((id, i["title"].as_str().unwrap().to_owned()));
+                }
+            }
+        };
+        if items.is_array() {
+            walk(items);
+        } else {
+            walk(&items["app_items"]);
+            for m in items["menus"].as_array().unwrap() {
+                walk(&m["items"]);
+            }
+        }
+        out
+    }
+
+    fn id_of(items: &[(u32, String)], title: &str) -> u32 {
+        items
+            .iter()
+            .find(|(_, t)| t == title)
+            .unwrap_or_else(|| panic!("no {title}: {items:?}"))
+            .0
+    }
+
+    /// 第四组：菜单栏的 JSON 和命令、右键菜单、Services 和无障碍的文本查询，以及窗口释放之后
+    /// 才到的右键菜单选择和就地编辑结果（`include/kelp.h` 的"菜单和命令""文本查询"）。
+    fn menus_and_text_queries(env: &Env) {
+        env.set_mode("idle");
+        let (app, win, layer) = started(env, &env.args, 0x58);
+
+        let spec: serde_json::Value =
+            serde_json::from_str(&take_string(unsafe { kelp_app_menu_spec(app) }).unwrap())
+                .unwrap();
+        assert_eq!(spec["app_name"], "Kelp", "{spec}");
+        assert!(spec["quit"]["id"].is_u64(), "{spec}");
+        let bar = commands(&spec);
+        let select_all = id_of(&bar, "Select All");
+        let close = id_of(&bar, "Close");
+        unsafe { kelp_string_free(KelpString::NULL) };
+
+        // validate：随状态变的标题是借用的，当场拷走；不认识的 id 是 false 和 {NULL, 0}。
+        let mut changing = Vec::new();
+        for (id, _) in &bar {
+            let mut title = KelpString::NULL;
+            unsafe { kelp_app_validate_command(app, *id, false, &mut title) };
+            if !title.ptr.is_null() {
+                let t = unsafe { std::slice::from_raw_parts(title.ptr, title.len) };
+                changing.push(String::from_utf8(t.to_vec()).unwrap());
+            }
+        }
+        assert!(
+            changing.iter().any(|t| t.ends_with(" Sidebar")),
+            "{changing:?}"
+        );
+        let mut title = KelpString {
+            ptr: c"x".as_ptr().cast(),
+            len: 1,
+        };
+        assert!(!unsafe { kelp_app_validate_command(app, 0xFFFF, false, &mut title) });
+        assert!(title.ptr.is_null() && title.len == 0);
+        assert!(unsafe { kelp_app_validate_command(app, select_all, false, std::ptr::null_mut()) });
+
+        // key window 是设置窗口：Close 交给 Swift 关那个窗口，Select All 不执行。
+        unsafe {
+            assert_eq!(
+                kelp_app_command(app, close, false, true),
+                COMMAND_CLOSE_KEY_WINDOW
+            );
+            assert!(!kelp_app_validate_command(
+                app,
+                select_all,
+                true,
+                std::ptr::null_mut()
+            ));
+        }
+
+        // 屏幕上的文字是上一帧画的，所以每轮 tick 之后画一帧。
+        let line = c"echo kelp-$((40+2))\n";
+        unsafe { kelp_window_ime_commit(win, line.as_ptr()) };
+        let mut visible = String::new();
+        tick_until(app, "the output on screen", || {
+            unsafe { kelp_window_frame(win, 0.0) };
+            visible = take_string(unsafe { kelp_window_visible_text(win) }).unwrap_or_default();
+            visible.lines().any(|l| l == "kelp-42")
+        });
+        assert!(!visible.lines().any(|l| l.ends_with(' ')), "{visible:?}");
+        unsafe {
+            assert!(!kelp_window_has_selection(win));
+            assert!(take_string(kelp_window_selection_text(win)).is_none());
+            assert_eq!(
+                kelp_app_command(app, select_all, false, false),
+                COMMAND_DONE
+            );
+        }
+        tick_until(app, "Select All", || unsafe {
+            kelp_window_has_selection(win)
+        });
+        let selected = take_string(unsafe { kelp_window_selection_text(win) }).unwrap();
+        assert!(selected.lines().any(|l| l == "kelp-42"), "{selected:?}");
+
+        // 在网格上右键：弹菜单，选 Copy，下一次 tick 写剪贴板。
+        let right_click = || {
+            take_seen();
+            unsafe {
+                kelp_window_mouse_button(win, MOUSE_PRESS, 1, 0, 600.0, 300.0, 1);
+                kelp_window_mouse_button(win, MOUSE_RELEASE, 1, 0, 600.0, 300.0, 0);
+            }
+            let seen = wait_for(app, EFFECT_POPUP_MENU);
+            let menu = seen.iter().find_map(|s| s.popup.clone()).unwrap();
+            id_of(&commands(&menu), "Copy")
+        };
+        let copy = right_click();
+        WRITTEN.with_borrow_mut(Vec::clear);
+        unsafe { kelp_app_context_command(app, copy) };
+        tick_until(app, "Copy from the context menu", || {
+            WRITTEN.with_borrow(|w| !w.is_empty())
+        });
+        assert!(
+            WRITTEN.with_borrow(|w| w[0].lines().any(|l| l == "kelp-42")),
+            "{:?}",
+            WRITTEN.with_borrow(Clone::clone)
+        );
+
+        // 菜单开着时窗口被关：之后才到的选择和就地编辑结果都丢掉，不碰剪贴板。
+        let copy = right_click();
+        WRITTEN.with_borrow_mut(Vec::clear);
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_context_command(app, copy);
+            kelp_inline_edit_ended(app, 1, c"work".as_ptr());
+            kelp_inline_edit_ended(app, 2, std::ptr::null());
+            kelp_inline_edit_ended(app, 3, c"\xff".as_ptr());
+            kelp_app_tick(app, null_mut());
+        }
+        assert!(WRITTEN.with_borrow(Vec::is_empty));
+        unsafe { kelp_app_free(app) };
         drop(layer);
     }
 }

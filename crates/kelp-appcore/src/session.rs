@@ -3874,8 +3874,12 @@ impl Session {
 
     /// 右键菜单的项被选中。被点的 tab 已经关掉了（菜单开着时程序退出）就什么也不做。
     fn context_command(&mut self, id: crate::spec::CommandId) {
-        let (Some(item), Some(target)) = (context_menu::item(id), self.context_target.take())
-        else {
+        // 窗口放掉时目标一起清掉（菜单开着时窗口被关），迟到的选择落到这里丢掉。
+        let Some(target) = self.context_target.take() else {
+            warn!("context menu item {id} chosen with no menu open; dropped");
+            return;
+        };
+        let Some(item) = context_menu::item(id) else {
             return;
         };
         debug!("context menu {item:?}");
@@ -4030,7 +4034,11 @@ impl Session {
 
     /// 就地改名结束了：提交就改名，取消什么也不做。编号对不上的（tab 关掉时丢掉的那次）不算。
     fn inline_edit_ended(&mut self, id: u64, text: Option<String>) {
-        let Some(w) = &mut self.window else { return };
+        // 窗口已经放掉了：迟到的结果丢掉（不打原文）。
+        let Some(w) = &mut self.window else {
+            warn!("inline edit {id} ended after its window went away; dropped");
+            return;
+        };
         let Some(i) = w.renames.iter().position(|r| r.id == id) else {
             debug!("inline edit {id} ended after it was dropped");
             return;
@@ -4533,6 +4541,8 @@ impl Session {
     pub fn detach_window(&mut self, win: WindowId) {
         if self.is_window(win) {
             self.window = None;
+            // 开着的右键菜单是这个窗口的，之后选中的项不再执行。
+            self.context_target = None;
         }
     }
 
@@ -8631,6 +8641,37 @@ mod tests {
             clip.borrow().reads,
             [Some("https://example.com/a".to_owned())]
         );
+    }
+
+    /// 右键菜单和就地改名开着时窗口被关（kelp_window_free）：之后才到的选择和改名结果都丢掉。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_late_menu_choice_or_rename_after_detach_is_dropped() {
+        let clip = clipboard();
+        let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (800, 500), 1.0);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        edits(&mut h.app);
+        h.app.begin_rename(fake.tab);
+        let id = match edits(&mut h.app).as_slice() {
+            [Edit::Begin(id, ..)] => *id,
+            other => panic!("{other:?}"),
+        };
+        let title = h.app.panes.get(fake.pane).unwrap().title.clone();
+        h.app.context_target = Some(ContextTarget::Grid {
+            tab: fake.tab,
+            link: Some("https://example.com/a".into()),
+        });
+
+        h.app.detach_window(WIN);
+        h.app
+            .main_message(MainMsg::ContextCommand(context_menu::id(Item::CopyLink)));
+        h.app.main_message(MainMsg::InlineEditEnded {
+            id,
+            text: Some("work".into()),
+        });
+        assert_eq!(clip.borrow().text.as_deref(), Some("old"));
+        assert_eq!(h.app.panes.get(fake.pane).unwrap().title, title);
     }
 
     fn clipboard_with(
