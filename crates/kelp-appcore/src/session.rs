@@ -1635,7 +1635,7 @@ impl Session {
     fn move_tabs_failed(&mut self, detail: &str) {
         self.notice(
             NoticeKind::TabPositionFailed,
-            "Could not move the tabs",
+            "Kelp couldn't move the tabs.",
             detail,
         );
     }
@@ -1643,7 +1643,7 @@ impl Session {
     pub fn settings_failed(&mut self, detail: &str) {
         self.notice(
             NoticeKind::SettingsFailed,
-            "Could not open the settings file",
+            "Kelp couldn't open the settings file.",
             detail,
         );
     }
@@ -2105,7 +2105,7 @@ impl Session {
         );
         self.notice(
             NoticeKind::PasteFailed,
-            "Could not paste the image",
+            "Kelp couldn't paste the image.",
             "Kelp stopped reading the image. Paste it again.",
         );
     }
@@ -2156,7 +2156,7 @@ impl Session {
                 warn!("could not save the pasted image: {err}");
                 self.notice(
                     NoticeKind::PasteFailed,
-                    "Could not paste the image",
+                    "Kelp couldn't paste the image.",
                     &err.to_string(),
                 );
             }
@@ -2186,7 +2186,7 @@ impl Session {
         };
         self.notice(
             NoticeKind::PasteFailed,
-            "Image is too large to paste",
+            "The image is too large to paste.",
             &body,
         );
     }
@@ -5011,7 +5011,7 @@ fn config_problem_detail(problems: &[String], closing: Option<&str>) -> String {
 const STARTUP_CLOSING: &str = "Kelp started with defaults where a setting could not be used.";
 const KEPT_PREVIOUS: &str = "Kelp kept the previous settings.";
 
-const SETTINGS_NOT_APPLIED: &str = "Some settings could not be applied";
+const SETTINGS_NOT_APPLIED: &str = "Kelp couldn't apply some settings.";
 
 const MAX_SHOWN_PROBLEMS: usize = 8;
 const NERD_FONT_MISSING: &str =
@@ -7663,7 +7663,7 @@ mod tests {
         assert_eq!(
             notices(&mut h.app),
             [(
-                "Image is too large to paste".to_owned(),
+                "The image is too large to paste.".to_owned(),
                 "The image is about 105 MB. Images up to 67 MB can be pasted.".to_owned()
             )]
         );
@@ -7684,6 +7684,28 @@ mod tests {
         notices
     }
 
+    /// 每种提示的标题都是完整的句子（`Sheets::notice` 里的 debug_assert 查）：这里把每个标题都
+    /// 弹一次。贴图失败的两种由上下的贴图测试弹。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn notice_titles_are_sentences() {
+        let clip = clipboard_with(|_| {});
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.move_tabs_failed("detail");
+        h.app.settings_failed("detail");
+        h.app
+            .notice(NoticeKind::Config, SETTINGS_NOT_APPLIED, "detail");
+        h.app.image_unusable(paste::PngError::TooLargeToConvert);
+        let app = &mut h.app;
+        Session::announce_gpu_loss(app.window.as_mut().unwrap(), &mut app.effects, "test");
+        let titles: Vec<String> = notices(&mut h.app).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(
+            titles,
+            ["Kelp couldn't move the tabs."],
+            "the rest wait in line"
+        );
+    }
+
     /// 读出来的 PNG 超过上限（读的时候没报，比如平台估算偏小）：存图前拦下，一样提示。
     #[test]
     #[cfg(target_os = "macos")]
@@ -7699,7 +7721,7 @@ mod tests {
         assert_eq!(
             notices(&mut h.app),
             [(
-                "Image is too large to paste".to_owned(),
+                "The image is too large to paste.".to_owned(),
                 "The image is about 68 MB. Images up to 67 MB can be pasted.".to_owned()
             )]
         );
@@ -7723,7 +7745,7 @@ mod tests {
         finish_image_pastes(&mut h.app);
         let shown = notices(&mut h.app);
         assert_eq!(shown.len(), 1, "{shown:?}");
-        assert_eq!(shown[0].0, "Could not paste the image");
+        assert_eq!(shown[0].0, "Kelp couldn't paste the image.");
         assert!(!shown[0].1.is_empty());
         assert_eq!(fake.pasted(), Vec::<String>::new());
     }
@@ -7746,7 +7768,7 @@ mod tests {
         assert_eq!(
             notices(&mut h.app),
             [(
-                "Could not paste the image".to_owned(),
+                "Kelp couldn't paste the image.".to_owned(),
                 "Kelp couldn't read the image from the clipboard.".to_owned()
             )]
         );
@@ -7796,7 +7818,7 @@ mod tests {
         assert_eq!(
             notices(&mut h.app),
             [(
-                "Could not paste the image".to_owned(),
+                "Kelp couldn't paste the image.".to_owned(),
                 "Kelp stopped reading the image. Paste it again.".to_owned()
             )]
         );
@@ -8003,7 +8025,7 @@ mod tests {
         assert_eq!(
             notices(&mut h.app),
             [(
-                "Image is too large to paste".to_owned(),
+                "The image is too large to paste.".to_owned(),
                 "The image is too large to convert for pasting. Save it as a file and drag the \
                  file into the window instead."
                     .to_owned()

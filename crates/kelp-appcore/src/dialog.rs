@@ -287,7 +287,15 @@ impl Sheets {
     }
 
     /// 请求一个提示。同一种还在排队时换成新的内容。
+    ///
+    /// 提示的标题都写成完整的句子，带句号（AGENTS.md：alert 标题是完整句子时用 sentence-style
+    /// 加句末标点）。
     pub fn notice(&mut self, spec: NoticeSpec) -> Vec<Effect> {
+        debug_assert!(
+            spec.title.ends_with('.'),
+            "a notice title is a sentence: {:?}",
+            spec.title
+        );
         let queued = self.waiting.iter_mut().find_map(|(_, sheet)| match sheet {
             SheetSpec::Notice(n) if n.kind == spec.kind => Some(n),
             _ => None,
@@ -394,7 +402,7 @@ mod tests {
     fn notice(kind: NoticeKind, body: &str) -> NoticeSpec {
         NoticeSpec {
             kind,
-            title: "Note".to_owned(),
+            title: "Kelp noted something.".to_owned(),
             body: body.to_owned(),
         }
     }

@@ -479,7 +479,7 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - View 菜单里有 "Enter Full Screen"，按 ⌃⌘F 进入原生全屏，再按一次退出；全屏时这一项是 "Exit Full Screen"。用绿色按钮进的全屏，菜单也是 "Exit Full Screen"，⌃⌘F 也能退出。看 View 菜单里有没有系统自己加的另一个 "Enter Full Screen"，有的话两项重复，告诉我。【待验证】
    - 用空的配置目录启动，不碰真实配置：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -p kelp-app`。按 ⌘,：默认文本编辑器打开一份新文件，每项都注释掉；去掉 `[font]` 和 `size = 13` 前面的 `# `，改成 16 保存，字号马上变大。
    - 文件已经存在时按 ⌘,：打开的是原来的文件，内容不变。
-   - 打不开时要看得到：`d=$(mktemp -d); mkdir -p $d/kelp; ln -s $d/gone.toml $d/kelp/config.toml; XDG_CONFIG_HOME=$d cargo run -p kelp-app`，按 ⌘,：弹出 "Could not open the settings file"，说明里写着是指向不存在文件的符号链接，`$d` 里没有多出 `gone.toml`。把链接换成目录（`rm $d/kelp/config.toml; mkdir $d/kelp/config.toml`）再按 ⌘,：提示 "it is not a regular file"。
+   - 打不开时要看得到：`d=$(mktemp -d); mkdir -p $d/kelp; ln -s $d/gone.toml $d/kelp/config.toml; XDG_CONFIG_HOME=$d cargo run -p kelp-app`，按 ⌘,：弹出 "Kelp couldn't open the settings file."，说明里写着是指向不存在文件的符号链接，`$d` 里没有多出 `gone.toml`。把链接换成目录（`rm $d/kelp/config.toml; mkdir $d/kelp/config.toml`）再按 ⌘,：提示 "it is not a regular file"。
 17. 双击间隔：系统设置 → 鼠标（或触控板）里把"连按速度"调到最慢，重启 Kelp，在一个单词上慢慢点两下，应该选中整个单词；调回默认后，同样慢的两下只是单击。
 18. 打包好的 app（§11）：跑 `scripts/package-macos.sh`，在 Finder 里双击 `target/release/bundle/Kelp.app`。
    - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是白底上绿色的像素 K；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；
@@ -1053,7 +1053,7 @@ pub enum Place {
   - 只改这一个键（kelp-import 的 `edit::merge`）：键已经有了就只换值，保留注释和行尾注释；模板里注释掉的 `# tab_position = …` 就填那一行，`# [window]` 一起解开；都没有就加进 `[window]`，没有这一节就新建。
   - 写用 `write::replace`（临时文件、barrier、rename）。配置文件是符号链接时写到它指向的真实文件，链接不动。配置文件不存在时先写出模板（`create_template`）再填。值已经是这个时不写。
   - 配置文件有语法错误时不写，照手动重载报一次配置的问题。
-  - 从读文件到写之间用户在编辑器里存了文件（写之前再读一次，字节变了）：不写，弹 "Could not move the tabs"，"config.toml changed while saving; try again."。【事实】这不是原子的，只是把空档缩到一次读文件那么短。别的写不了的情况弹同一个标题，说明是 kelp-import 给的那句话。
+  - 从读文件到写之间用户在编辑器里存了文件（写之前再读一次，字节变了）：不写，弹 "Kelp couldn't move the tabs."，"config.toml changed while saving; try again."。【事实】这不是原子的，只是把空档缩到一次读文件那么短。别的写不了的情况弹同一个标题，说明是 kelp-import 给的那句话。
 - **终端菜单**：在网格上右键（或 Ctrl+点击）。程序开着鼠标上报时右键交给程序，按住 Shift 才弹菜单（`mouse::context_click`）。
   - 指针下有链接时，最前面是 Open Link、Copy Link 和一条分隔线；
   - Copy（没有选区时变灰）、Paste、Select All。
