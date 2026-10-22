@@ -648,6 +648,21 @@ fn sync_output_holds_snapshot_until_esu_or_timeout() {
 }
 
 #[test]
+fn margin_scroll_marks_region_rows() {
+    // 左右边距不是整行时，滚动只搬边距之间的格子：不报 scroll、不整份重建，只标滚动区里的行。
+    let mut t = term();
+    let mut snap = RenderSnapshot::default();
+    t.advance(b"\x1b[2;4r\x1b[?69h\x1b[3;8s", Instant::now());
+    t.snapshot(&mut snap);
+    snap.damage.clear();
+    t.advance(b"\x1b[S", Instant::now());
+    t.snapshot(&mut snap);
+    assert!(!snap.damage.full);
+    assert_eq!(snap.damage.scroll_up, 0);
+    assert_eq!(snap.damage.rows.iter().collect::<Vec<_>>(), [1, 2, 3]);
+}
+
+#[test]
 fn scroll_is_reported_in_damage() {
     let mut t = term();
     let mut snap = RenderSnapshot::default();

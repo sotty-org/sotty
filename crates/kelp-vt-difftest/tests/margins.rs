@@ -273,6 +273,34 @@ fn margin_cases_match_ghostty() {
     assert!(failures.is_empty(), "kelp ≠ ghostty：\n{failures}");
 }
 
+/// 要特定屏幕尺寸的手写用例：(名字, 列, 行, 输入)。
+#[test]
+fn sized_margin_cases_match_ghostty() {
+    let cases: &[(&str, u16, u16, &str)] = &[
+        // 最后一列是上一行折行留下的 spacer head，左边距在第 2 列：SU 搬动以后它不再接着下一行。
+        (
+            "su_left_margin_2_spacer_head",
+            6,
+            3,
+            "abcde中\x1b[?69h\x1b[2;5s\x1b[S",
+        ),
+    ];
+    let mut failures = String::new();
+    for &(name, cols, rows, input) in cases {
+        let c = Case {
+            cols,
+            rows,
+            scrollback: true,
+            chunk: input.len(),
+            pieces: vec![input.to_owned()],
+        };
+        if let Some(first) = run(&c, &c.pieces).first() {
+            failures.push_str(&format!("== {name}\n  {first}\n"));
+        }
+    }
+    assert!(failures.is_empty(), "kelp ≠ ghostty：\n{failures}");
+}
+
 /// 随机片段。`MARGIN` 换成一组随机的 DECSLRM 参数（见 `margin`）。
 const PIECES: &[&str] = &[
     // 边距。
