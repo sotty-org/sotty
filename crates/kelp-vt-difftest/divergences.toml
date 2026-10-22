@@ -111,6 +111,26 @@ status = "open"
 found_by = "keys.rs key_matrix_matches_ghostty"
 
 [[divergence]]
+id = "legacy-alt-shift-nonascii"
+sequence = '传统键盘模式下按 Alt+Shift 加非 ASCII 字符的键：俄语 Ф、希腊语 Α、德语 Ü'
+ghostty = "发 ESC 加不按 Shift 的字符（\\eф）。只在文本不止一个字节、Option 当 Alt 用时这样；文本是单字节时保留 Shift（Alt+Shift+A 发 \\eA）"
+alacritty = ""
+kelp = "own"
+reason = "kelp 一律发 ESC 加产生的文本（\\eФ），和 ASCII 字母的 Alt+Shift 一致。libghostty 按文本字节数分两种写法，非 ASCII 时丢掉了 Shift，程序收到的和 Alt 不加 Shift 一样"
+status = "open"
+found_by = "keys.rs key_matrix_matches_ghostty"
+
+[[divergence]]
+id = "legacy-multi-char-text"
+sequence = '传统键盘模式和 modifyOtherKeys 2 下，一次按键产生多个字符的文本，再加修饰键。例：德语布局（QWERTZ，z 在 US 的 Y 键上）死键 ^ 之后按 z，文本是 "^z"'
+ghostty = "文本不止一个字符时不用 CSI 27 和 CSI u：Ctrl 按物理键的 US 字母发控制字节（Ctrl+z 发 ^Y），Alt 发 ESC 加不按 Shift 的字符（\\ez），Ctrl+Shift 和 modifyOtherKeys 2 下的 Shift 直接发文本（^Z 两个字符）"
+alacritty = ""
+kelp = "own"
+reason = "kelp 不看文本有几个字符：Ctrl 按布局里的字母发控制字节（^Z），Alt 发 ESC 加整段文本（\\e^z），Ctrl+Shift 按 legacy-ctrl-xterm 发 ^Z，modifyOtherKeys 2 下发 CSI 27;m;code~。传统模式 30 个、modifyOtherKeys 2 下 12 个组合不一致。【推断】实际少见：Option 当 Alt 用时 macOS 不出死键，死键状态下再按 Ctrl 或 Alt 也少见。矩阵里这类键只比 kitty 模式（kitty 各模式一致）"
+status = "open"
+found_by = "keys.rs key_matrix_matches_ghostty"
+
+[[divergence]]
 id = "c1-controls"
 sequence = 'a\xc2\x85b（UTF-8 编码的 NEL）、a\x85b（裸 8 位 C1）'
 ghostty = "UTF-8 编码的 C1 忽略；裸 8 位 C1 字节当非法 UTF-8，打印 U+FFFD"

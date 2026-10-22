@@ -822,9 +822,11 @@ fn ctrl_letters_on_a_russian_layout() {
     assert_eq!(enc(&t, Modifiers::CTRL | Modifiers::ALT), "\x1b\x03");
     assert_eq!(enc(&t, Modifiers::CTRL | Modifiers::SHIFT), "\x1b[1057;5u");
     assert_eq!(enc(&t, Modifiers::empty()), "с");
-    // kitty：键码是布局里的字符。
+    // kitty：键码是布局里的字符，flag 4 另报物理键的 US 字母。
     t.advance(b"\x1b[>1u", Instant::now());
     assert_eq!(enc(&t, Modifiers::CTRL), "\x1b[1089;5u");
+    t.advance(b"\x1b[<u\x1b[>5u", Instant::now());
+    assert_eq!(enc(&t, Modifiers::CTRL), "\x1b[1089::99;5u");
 }
 
 fn select(

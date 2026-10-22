@@ -691,10 +691,12 @@ M2 的退出条件（§7）：录制会话回放和 libghostty 一致；Claude C
 
 | 项 | 规模 | 结果 |
 |---|---|---|
-| 按键编码 | 25 个键 × 8 组修饰键 × 按下/重复/松开 × 10 种模式，共 6000 个组合 | kitty 各模式全部一致；有意不同的 34 个（传统模式下的 Ctrl 表、modifyOtherKeys 的 Shift+标点）写进差异清单，测试里列为允许 |
+| 按键编码 | 30 个键（含俄语、希腊语、德语布局的键）× 8 组修饰键 × 按下/重复/松开（带文字、不带文字两轮）× 10 种模式，共 9472 个组合（2026-10-22 扩充） | kitty 各模式全部一致；有意不同的 52 个（传统模式下的 Ctrl 表、modifyOtherKeys 的 Shift+标点、Alt+Shift 加非 ASCII 字符）写进差异清单，测试里列为允许。文本不止一个字符的键（死键）只比 kitty 模式，传统模式下的 42 个不同写进差异清单 `legacy-multi-char-text` |
 | 鼠标编码 | 4 种跟踪 × 5 种格式 × 13 种事件 × 5 组修饰键 × 3 个位置，共 3900 个组合 | 全部一致 |
 | 粘贴 | 12 个样例 × 两种模式，外加 `paste_is_safe` | 全部一致 |
 | 屏幕状态 | 手写 28 个用例、resize 15 个用例、vt-bench 6 个负载、3 段真实录制共 3157 个检查点 | 除了 3 个改列数的 resize 用例（M3 做 reflow），全部一致 |
+
+**kitty flag 4 下松开不报 shifted key**：kelp 只在 `KeyEvent.text` 有值时报 shifted key，松开事件宿主不传文字，所以不报。【事实】winit 0.30.13 在 macOS 上松开事件的 text 是 None（`platform_impl/macos/event.rs:154`）；Ghostty app 的 keyUp 也不传文字（`macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift:1272`）；kitty 规范只要求按着 Shift 时报 shifted key，没有提松开事件。【未核对】kitty 本身松开时报不报。按 Ghostty app 的做法定为不报。base layout key 的规则现在和 libghostty 一致：有文本时，文本只有一个字符、并且不等于 base 时才报；没有文本时，base 不等于键码就报（2026-10-22 起，之前只在有修饰键、没有文本时才报）。
 
 **非拉丁布局的 Ctrl 组合**（2026-10-22）：传统模式下，字母键产生的字符不是 ASCII、并且只按着 Ctrl（可以加 Alt）时，按物理键在 US 布局下的字母算控制字节，所以俄语布局的 Ctrl+С 发 ^C，和 libghostty 一致。之前发的是 `CSI 1089;5u`，shell 不认。【事实，读 winit 0.30.13 源码，未运行】macOS 上 `key_without_modifiers` 用当前键盘布局、不带修饰键查字符（`platform_impl/macos/event.rs:29`、`:47`），按着 Ctrl 时 `logical_key` 取 `charactersIgnoringModifiers`（`:135`–`:142`），所以俄语布局下两者都是 'с'；kelp-app 的 `base_layout` 由物理键换算（`crates/kelp-app/src/keymap.rs` 的 `us_layout_char`），是 'c'。【待验证，手动】系统设置里加上俄语输入法，切到俄语，在 Kelp 的 bash 里运行 `sleep 100`，按 Ctrl+С，应当马上中断，回到提示符。
 

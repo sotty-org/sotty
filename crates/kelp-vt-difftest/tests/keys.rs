@@ -1,5 +1,5 @@
 //! 按键编码矩阵：kelp-vt 的 `encode_key` 对照 libghostty 的键盘编码器。
-//! 键 × 修饰键 × 按下/重复/松开 × 模式（传统、DECCKM、DECKPAM、kitty 各种 flags、modifyOtherKeys 2）。
+//! 键（含非 US 布局）× 修饰键 × 按下/重复/松开（有无文字）× 模式（传统、DECCKM、DECKPAM、kitty 各种 flags、modifyOtherKeys 2）。
 
 #![cfg(feature = "ghostty")]
 
@@ -83,13 +83,54 @@ fn modes() -> Vec<Mode> {
     ]
 }
 
-/// (名字, 不按 Shift 时的键, 按 Shift 时的键, 小键盘)
-fn keys() -> Vec<(&'static str, Key, Key, KeyLocation)> {
+/// 一个物理键。`base` 是 US 布局下的字符（kitty 的 base layout key）；`text` 不为空时代替
+/// 按 `logical` 生成的文本（不按 Shift、按 Shift 各一份）。
+struct TestKey {
+    name: &'static str,
+    plain: Key,
+    shifted: Key,
+    location: KeyLocation,
+    base: Option<char>,
+    text: Option<(&'static str, &'static str)>,
+}
+
+fn keys() -> Vec<TestKey> {
     use NamedKey::*;
-    let c =
-        |a: char, b: char, n: &'static str| (n, Key::Char(a), Key::Char(b), KeyLocation::Standard);
-    let n = |k: NamedKey, name: &'static str| {
-        (name, Key::Named(k), Key::Named(k), KeyLocation::Standard)
+    let k = |name, plain, shifted, location, base| TestKey {
+        name,
+        plain,
+        shifted,
+        location,
+        base,
+        text: None,
+    };
+    let c = |a: char, b: char, n| {
+        k(
+            n,
+            Key::Char(a),
+            Key::Char(b),
+            KeyLocation::Standard,
+            Some(a),
+        )
+    };
+    // 非 US 布局：字符和物理键在 US 布局下的字符不同。
+    let intl = |a: char, b: char, us: char, n| {
+        k(
+            n,
+            Key::Char(a),
+            Key::Char(b),
+            KeyLocation::Standard,
+            Some(us),
+        )
+    };
+    let n = |key: NamedKey, name| {
+        k(
+            name,
+            Key::Named(key),
+            Key::Named(key),
+            KeyLocation::Standard,
+            None,
+        )
     };
     vec![
         c('a', 'A', "a"),
@@ -99,6 +140,17 @@ fn keys() -> Vec<(&'static str, Key, Key, KeyLocation)> {
         c('[', '{', "["),
         c('/', '?', "/"),
         c(';', ':', ";"),
+        // 俄语 ф/Ф 在 US 的 A 键上；希腊语 α/Α 同理。
+        intl('ф', 'Ф', 'a', "ru-a"),
+        intl('α', 'Α', 'a', "el-a"),
+        // 德语 ü/Ü 在 US 的 [ 键上；ß 在 - 键上，Shift 出 ASCII 的 ?。
+        intl('ü', 'Ü', '[', "de-["),
+        intl('ß', '?', '-', "de--"),
+        // 德语布局（QWERTZ，z 在 US 的 Y 键上）：死键 ^ 之后按 z，macOS 一次给出两个字符的文本。
+        TestKey {
+            text: Some(("^z", "^Z")),
+            ..intl('z', 'Z', 'y', "de-dead-z")
+        },
         n(Enter, "enter"),
         n(Tab, "tab"),
         n(Backspace, "backspace"),
@@ -114,18 +166,26 @@ fn keys() -> Vec<(&'static str, Key, Key, KeyLocation)> {
         n(F(3), "f3"),
         n(F(5), "f5"),
         n(F(12), "f12"),
-        ("kp5", Key::Char('5'), Key::Char('5'), KeyLocation::Numpad),
-        (
+        k(
+            "kp5",
+            Key::Char('5'),
+            Key::Char('5'),
+            KeyLocation::Numpad,
+            Some('5'),
+        ),
+        k(
             "kpenter",
             Key::Named(Enter),
             Key::Named(Enter),
             KeyLocation::Numpad,
+            None,
         ),
-        (
+        k(
             "shiftkey",
             Key::Named(Shift),
             Key::Named(Shift),
             KeyLocation::Left,
+            None,
         ),
     ]
 }
@@ -144,28 +204,22 @@ fn mod_sets() -> Vec<(&'static str, Modifiers)> {
     ]
 }
 
-fn event(key: &(&str, Key, Key, KeyLocation), mods: Modifiers, state: KeyState) -> KeyEvent {
-    let (_, plain, shifted, location) = key;
-    let logical = if mods.contains(Modifiers::SHIFT) {
-        *shifted
-    } else {
-        *plain
-    };
-    let base = match plain {
-        Key::Char(c) => Some(*c),
-        _ => None,
-    };
+fn event(key: &TestKey, mods: Modifiers, state: KeyState) -> KeyEvent {
+    let shift = mods.contains(Modifiers::SHIFT);
+    let logical = if shift { key.shifted } else { key.plain };
     // 文本按 Ghostty macOS 版的做法给：去掉 Ctrl / Option 的影响之后的字符（Ctrl+A 给 "a"，
     // Shift 照常生效）。Super 组合键不产生文本。
-    let text = match logical {
-        Key::Char(c) if !mods.contains(Modifiers::SUPER) => Some(c.to_string()),
+    let text = match (logical, key.text) {
+        (_, _) if mods.contains(Modifiers::SUPER) => None,
+        (_, Some((plain, shifted))) => Some(if shift { shifted } else { plain }.to_string()),
+        (Key::Char(c), None) => Some(c.to_string()),
         _ => None,
     };
     KeyEvent {
         logical,
-        unmodified: *plain,
-        base_layout: base,
-        location: *location,
+        unmodified: key.plain,
+        base_layout: key.base,
+        location: key.location,
         state,
         mods,
         text,
@@ -180,9 +234,23 @@ fn key_matrix_matches_ghostty() {
         let mut k = Kelp::new(20, 5, 1 << 20);
         k.terminal().advance(mode.setup.as_bytes(), Instant::now());
         for key in keys() {
+            // 文本不止一个字符的键只比 kitty 模式；传统模式下的不同见差异清单 legacy-multi-char-text。
+            if key.text.is_some() && mode.opts.kitty_flags == 0 {
+                continue;
+            }
             for (mname, mods) in mod_sets() {
-                for state in [KeyState::Press, KeyState::Repeat, KeyState::Release] {
-                    let ev = event(&key, mods, state);
+                // 松开分两轮：带文字（和按下一样），不带文字。真实宿主是后一种：winit 在 macOS 上松开
+                // 时 text 总是 None（platform_impl/macos/event.rs），Ghostty app 松开时也不传文字。
+                for (state, label) in [
+                    (KeyState::Press, "Press"),
+                    (KeyState::Repeat, "Repeat"),
+                    (KeyState::Release, "Release"),
+                    (KeyState::Release, "Release-"),
+                ] {
+                    let mut ev = event(&key, mods, state);
+                    if label == "Release-" {
+                        ev.text = None;
+                    }
                     let Some(expected) = encode_key(&ev, mode.opts) else {
                         continue;
                     };
@@ -193,9 +261,9 @@ fn key_matrix_matches_ghostty() {
                         mismatches.push(format!(
                             "{:<8} {:<10} {:<3} {:<7} kelp {:<22} ghostty {:?}",
                             mode.name,
-                            key.0,
+                            key.name,
                             mname,
-                            format!("{state:?}"),
+                            label,
                             format!("{:?}", String::from_utf8_lossy(&got)),
                             String::from_utf8_lossy(&expected)
                         ));
@@ -204,11 +272,16 @@ fn key_matrix_matches_ghostty() {
             }
         }
     }
-    // 有意和 libghostty 不同的组合，理由见 divergences.toml（legacy-ctrl-xterm、mok2-shift-punct）。
+    // 有意和 libghostty 不同的组合，理由见 divergences.toml（legacy-ctrl-xterm、mok2-shift-punct、
+    // legacy-alt-shift-nonascii）。
     let allowed = |m: &str| {
         let f: Vec<&str> = m.split_whitespace().collect();
         let legacy = matches!(f[0], "legacy" | "decckm" | "deckpam");
-        (legacy && matches!((f[1], f[2]), ("a" | "z", "CS") | ("[", "C" | "CS" | "CA")))
+        (legacy
+            && matches!(
+                (f[1], f[2]),
+                ("a" | "z", "CS") | ("[", "C" | "CS" | "CA") | ("ru-a" | "el-a" | "de-[", "AS")
+            ))
             || (f[0] == "mok2" && matches!((f[1], f[2]), ("space" | "[", "S")))
     };
     let (allowed_list, mismatches): (Vec<_>, Vec<_>) =
