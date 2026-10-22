@@ -527,7 +527,7 @@ pub enum FrameOutcome {
 - 修法（`gpu/layer.rs`）：
   - 建 surface 后把 layer 的 `contentsGravity` 设成 `kCAGravityTopLeft`：新帧出来之前旧帧贴左上角显示，不拉伸；窗口变大时右边、下边可能短暂露出一条窗口底色。
   - `Renderer::resize` 之后 300 ms 内打开 `presentsWithTransaction`：wgpu 每次取 drawable 都会读这个标志，打开时等命令缓冲被调度后在当前线程同步 present，新帧和窗口尺寸变化落在同一个事务里。停止改尺寸 300 ms 后的下一帧切回异步，平时不在主线程上等。
-  - 同步 present 只有在 app 收到 `Resized` 时当场画一帧才完全生效（Ghostty 的 display 回调就是这样）；app 现在要等到 about_to_wait 才画，这一步归 kelp-app。
+  - 同步 present 只有在 app 收到 `Resized` 时当场画一帧才完全生效（Ghostty 的 display 回调就是这样）。【事实】`Session::resized` 现在就在 `Resized` 事件里当场画一帧（`render`），不等 about_to_wait；窗口被遮挡时只让内核 reflow，不画。
   - 自动测试只能检查 layer 的设置（不开窗口，直接建一个 CAMetalLayer）；效果要用户在真实窗口里拖动确认，步骤见 §8.2 C。
 - ScaleFactorChanged：重算度量（字号像素 = pt × scale）→ 清空图集和缓存 → 同步预热 ASCII（见 §4）→ 返回新的 (cols, rows)。
 - GPU 错误和设备丢失（`gpu/mod.rs`）：
@@ -1059,7 +1059,7 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release
 | CoreText 线程安全和 objc2 绑定覆盖 | §3.4 | 已验证（§3.6 C）：可以共享，绑定没标 Send/Sync，用 newtype 包一层。objc2-core-text 0.3.2 已覆盖需要的 API |
 | alpha-only 上下文里的 font smoothing | 影响和原生终端观感是否一致 | 已验证（§3.6 B）：生效。`font_thicken` 默认关 |
 | CoreText 冷字形成本 | 每字 35–40 µs，是 swash 的 2–4 倍 | 异步 worker + 同步预算；验收目标已调整 |
-| macOS 拖动改尺寸抖动 | §7.2 | 已改（contentsGravity topLeft、改尺寸后 300 ms 内同步上屏），效果等用户按 §8.2 C 手动确认 |
+| macOS 拖动改尺寸抖动 | §7.2 | 已改（8ea7c9fb：contentsGravity topLeft、改尺寸后 300 ms 内同步上屏；`Session::resized` 在 `Resized` 里当场画一帧）。用户按 §8.2 C 的手动确认还没做 |
 | 连字 | 和"一格一字形"冲突 | 第一版不做；以后做行级 run shaping 加 run 级缓存 |
 | 内嵌块 | AI native 内容 | kitty graphics 已经单独成层（§5.9），每帧按快照重算；内嵌块以后照这个做，要不要和网格共享 damage 到时再定 |
 | 输入延迟 | 按键到上屏 | 对比基准已经装好：Ghostty 在 `/Applications/Ghostty.app`（brew），Alacritty 在 `~/.cargo/bin/alacritty`（源码编译，brew 包被禁用）。第一版做完后用同一方法测三者 |
