@@ -1018,6 +1018,41 @@ mod tests {
         l.check();
     }
 
+    /// 原来活动区的第一行正好是一页的第一行（刚换页）：reflow 在这一页开头记下它写到了哪里，变窄时
+    /// scrollback 末尾折出来的续行不算，历史不进屏幕（差异清单 reflow-keeps-history-out）。活动区总在
+    /// 最后一页里，所以它是一页最后一行只在 1 行的屏上出现，那时光标在最后一行，不按光标补行。
+    #[test]
+    fn reflow_finds_old_screen_top_at_page_start() {
+        let (rows, cols, to) = (4u16, 3000u16, 1500u16);
+        let long = "a".repeat(2000);
+        // 写 n 行长行，再写 x 和三行空行，找刚换完页、活动区从最后一页第一行开始的 n。
+        let build = |n: usize| {
+            let mut l = PageList::new(cols, rows, usize::MAX);
+            for _ in 0..n {
+                write_line(&mut l, rows as usize - 1, &long);
+                l.push_row();
+            }
+            write_line(&mut l, rows as usize - 1, "x");
+            for _ in 0..3 {
+                l.push_row();
+            }
+            l
+        };
+        let mut l = (1..100)
+            .map(build)
+            .find(|l| l.pages.len() > 1 && l.active_base() == 0)
+            .expect("换页之后活动区从最后一页第一行开始");
+        assert_eq!(active(&l), ["x", "", "", ""]);
+        let mut cursor = Tracked {
+            row: l.first_stable() + l.history() as u64,
+            col: 1,
+        };
+        l.resize(to, rows, true, &mut cursor, &mut [], None);
+        assert_eq!(active(&l), ["x", "", "", ""]);
+        assert!(l.kept_out > 0);
+        l.check();
+    }
+
     /// 大屏幕上 scrollback 用满字节上限（kelp-vt.md §9 第 9 项）：400×120、10 MiB 至少装 2700 行。
     /// 页不缩时只有约 1700–1800 行。计费就是实际分配的格子：离开末尾的页没有空槽位。
     #[test]
