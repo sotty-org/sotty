@@ -12,6 +12,7 @@ use kelp_vt::unicode::{BreakState, Gcb, is_break, props};
 fn unicode_grapheme_break_test() {
     let data = include_str!("data/GraphemeBreakTest.txt");
     let mut cases = 0;
+    let mut skipped = 0;
     let mut failures = Vec::new();
     for line in data.lines() {
         let line = line.split('#').next().unwrap().trim();
@@ -27,6 +28,17 @@ fn unicode_grapheme_break_test() {
                 "×" => breaks.push(false),
                 hex => chars.push(char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap()),
             }
+        }
+        // 含 Control、CR、LF 的用例跳过（18.0.0 版 853 条里有 223 条）：kelp-vt 和 libghostty 一样
+        // 把它们当 Other（uucode 的 grapheme_break_no_control），不用 GB3–GB5。C0、C1 不进打印路径，
+        // 剩下的是 U+00AD 这类格式字符，组合字符要接在上面（见 grapheme.rs 的 decide）。libghostty
+        // 自己的测试同样跳过（src/unicode/grapheme.zig 第 216 行）。
+        if chars
+            .iter()
+            .any(|&c| matches!(props(c).gcb(), Gcb::Control | Gcb::CR | Gcb::LF))
+        {
+            skipped += 1;
+            continue;
         }
         // 去掉首尾（序列开头和结尾总是断开）。
         //
@@ -57,7 +69,8 @@ fn unicode_grapheme_break_test() {
             ));
         }
     }
-    assert!(cases > 800, "只读到 {cases} 条用例"); // 18.0.0 版共 853 条
+    // 18.0.0 版共 853 条：比 630 条，跳过 223 条。
+    assert_eq!((cases, skipped), (630, 223), "用例数");
     assert!(
         failures.is_empty(),
         "{} / {cases} 条失败：\n{}",
