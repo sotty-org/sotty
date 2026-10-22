@@ -966,6 +966,56 @@ fn word_selection_stops_after_max_cells() {
     assert!(word.ends_with(&text));
 }
 
+/// 往后也最多扫 `WORD_MAX_CELLS` 格那么多行；屏幕很宽、这些格子不到一屏时，至少扫一整屏。
+#[test]
+fn word_selection_scans_forward_and_at_least_a_screen() {
+    use super::selection::WORD_MAX_CELLS;
+    use kelp_core::{SelectionKind::Word, ViewportScroll};
+    let letters =
+        |n: usize| -> String { (0..n).map(|i| (b'a' + (i % 26) as u8) as char).collect() };
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 100 << 20,
+        ..config()
+    });
+    let max_rows = WORD_MAX_CELLS / 20;
+    let word = letters((max_rows + 50) * 20);
+    t.advance(format!("{word}\r\n$ ").as_bytes(), Instant::now());
+    // 视口第 0 行是词的第一行。
+    t.scroll_viewport(ViewportScroll::Top);
+    let text = select(&mut t, (0, 5), (0, 5), Word).unwrap();
+    assert_eq!(text.len(), (max_rows + 1) * 20);
+    assert!(word.starts_with(&text));
+
+    // 1000x100：64Ki 格只有 65 行，不到一屏。
+    let (cols, rows) = (1000, 100);
+    assert!(WORD_MAX_CELLS / cols < rows);
+    let mut t = Terminal::new(TermConfig {
+        size: GridSize {
+            cols: cols as u16,
+            rows: rows as u16,
+            ..config().size
+        },
+        ..config()
+    });
+    let word = letters((rows + 50) * cols);
+    t.advance(format!("{word}\r\n$ ").as_bytes(), Instant::now());
+    // 视口倒数第 2 行是词的最后一行。
+    let at = (rows as u16 - 2, 5);
+    let text = select(&mut t, at, at, Word).unwrap();
+    assert_eq!(text.len(), (rows + 1) * cols);
+    assert!(word.ends_with(&text));
+}
+
+/// 同一个分隔符连在一起算一个词，不同的分隔符不连。
+#[test]
+fn word_selection_joins_runs_of_one_separator() {
+    use kelp_core::SelectionKind::Word;
+    let mut t = term();
+    t.advance(b"a ((( b ,,;", Instant::now());
+    assert_eq!(select(&mut t, (0, 3), (0, 3), Word).as_deref(), Some("((("));
+    assert_eq!(select(&mut t, (0, 8), (0, 8), Word).as_deref(), Some(",,"));
+}
+
 /// 点在空白上选中的是一段空白（差异清单 word-select-blank），没写过的格子也算；复制时行尾的空白去掉，
 /// 不会带出一串空格。
 #[test]
@@ -1040,6 +1090,86 @@ fn word_selection_follows_scroll_region() {
     assert_eq!(span(&mut t), rows(3, 4));
     t.advance(b"\x1b[L", Instant::now());
     assert_eq!(span(&mut t), None, "最后一行挤出滚动区");
+}
+
+/// 选词、选行的两端选的时候就定下：之后旁边的格子被改写、行接上了软换行，选区不变大。resize 以后选词的
+/// 两端照样跟着内容走，选行按新的折行重算。
+#[test]
+fn selection_ends_are_fixed_when_selected() {
+    use kelp_core::SelectionKind::{Line, Word};
+    let resize = |t: &mut Terminal, cols| {
+        t.resize(GridSize {
+            cols,
+            ..config().size
+        })
+    };
+    let mut t = term();
+    t.advance(b"0123456789 abc def", Instant::now());
+    assert_eq!(
+        select(&mut t, (0, 12), (0, 12), Word).as_deref(),
+        Some("abc")
+    );
+    // 后面的空格改成 x：重新扩展的话是 "abcxdef"。
+    t.advance(b"\x1b[1;15Hx", Instant::now());
+    assert_eq!(t.selection_text().as_deref(), Some("abc"));
+    // 10 列：abc 折到第 1 行的第 1–3 列，两端跟着走，也不重新扩展。
+    resize(&mut t, 10);
+    assert_eq!(t.selection_text().as_deref(), Some("abc"));
+
+    let mut t = term();
+    t.advance(b"one\r\ntwo", Instant::now());
+    assert_eq!(select(&mut t, (0, 1), (0, 1), Line).as_deref(), Some("one"));
+    // 第 0 行接上软换行：在最后一列写两个字，第二个折到第 1 行。
+    t.advance(b"\x1b[1;20Hxy", Instant::now());
+    assert_eq!(t.selection_text(), Some(format!("one{}x", " ".repeat(16))));
+
+    // 30 个字的逻辑行，20 列时折成两行。
+    let line = "a".repeat(30);
+    let mut t = term();
+    t.advance(format!("{line}\r\nnext").as_bytes(), Instant::now());
+    assert_eq!(select(&mut t, (1, 1), (1, 1), Line), Some(line.clone()));
+    for cols in [10, 40, 7] {
+        resize(&mut t, cols);
+        assert_eq!(t.selection_text(), Some(line.clone()), "{cols} 列");
+    }
+}
+
+/// 选行沿着软换行往上、往下各最多扫 `LINE_MAX_ROWS` 行。
+#[test]
+fn line_selection_stops_after_max_rows() {
+    use super::selection::LINE_MAX_ROWS;
+    use kelp_core::{SelectionKind::Line, ViewportScroll};
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 100 << 20,
+        ..config()
+    });
+    let line: String = (0..(LINE_MAX_ROWS + 50) * 20)
+        .map(|i| (b'a' + (i % 26) as u8) as char)
+        .collect();
+    t.advance(format!("{line}\r\n$ ").as_bytes(), Instant::now());
+    // 视口第 3 行是逻辑行的最后一行。
+    let text = select(&mut t, (3, 5), (3, 5), Line).unwrap();
+    assert_eq!(text.len(), (LINE_MAX_ROWS + 1) * 20);
+    assert!(line.ends_with(&text));
+    t.scroll_viewport(ViewportScroll::Top);
+    let text = select(&mut t, (0, 5), (0, 5), Line).unwrap();
+    assert_eq!(text.len(), (LINE_MAX_ROWS + 1) * 20);
+    assert!(line.starts_with(&text));
+}
+
+/// 选区在另一个屏上时，`Update` 发来的是这个屏的点，不动选区。
+#[test]
+fn update_ignores_a_selection_on_the_other_screen() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let mut t = term();
+    t.advance(b"abc def", Instant::now());
+    select(&mut t, (0, 0), (0, 1), SelectionKind::Word);
+    let before = t.st.selection;
+    t.advance(b"\x1b[?1049hxyz", Instant::now());
+    t.select(SelectOp::Update {
+        point: ViewPoint { row: 2, col: 2 },
+    });
+    assert_eq!(t.st.selection, before);
 }
 
 #[test]
@@ -2311,6 +2441,143 @@ fn in_flight_limit_drops_the_growing_transfer_and_new_ones_evict() {
     );
 }
 
+/// 上限 3000 字节时开始一个分块传输（第一块就是整张 `len` 字节的 PNG）。
+fn start_png(t: &mut Terminal, i: u32, len: usize) {
+    let r = replies(
+        t,
+        &format!("\x1b_Ga=t,f=100,i={i},m=1;{}\x1b\\", b64(&png_of_len(len))),
+    );
+    assert_eq!(r, "", "开始第 {i} 个");
+}
+
+/// 第 `i` 个分块传输收尾的应答：还在时是 OK，被挤掉了就当成没有宽高的新传输。
+fn finish_png(t: &mut Terminal, i: u32) -> String {
+    match replies(t, &format!("\x1b_Gi={i},m=0;\x1b\\")) {
+        r if r == format!("\x1b_Gi={i};OK\x1b\\") => "OK".into(),
+        r if r == format!("\x1b_Gi={i};EINVAL: dimensions required\x1b\\") => "挤掉了".into(),
+        r => r,
+    }
+}
+
+fn small_image_limit() -> Terminal {
+    let mut t = term();
+    t.set_image_policy(kelp_core::ImagePolicy {
+        max_total_bytes: 3000,
+        ..kelp_core::ImagePolicy::default()
+    });
+    t
+}
+
+/// 新传输放不下时从最老的挤起，挤到放得下为止。
+#[test]
+fn new_transfers_evict_the_oldest_until_they_fit() {
+    let mut t = small_image_limit();
+    start_png(&mut t, 1, 1000);
+    start_png(&mut t, 2, 1000);
+    start_png(&mut t, 3, 500);
+    // 合起来 4500：挤掉第 1 个还有 3500，再挤掉第 2 个。
+    start_png(&mut t, 4, 2000);
+    assert_eq!(t.st.graphics.in_flight_bytes().0, 2500);
+    let left: Vec<_> = (1..=4).map(|i| finish_png(&mut t, i)).collect();
+    assert_eq!(left, ["挤掉了", "挤掉了", "OK", "OK"]);
+}
+
+/// 同一张图重新开始分块传输：旧的那个收完本来就要被替换，放不下时先挤它，不挤别的。
+#[test]
+fn restarting_a_transfer_evicts_its_old_one_first() {
+    let mut t = small_image_limit();
+    start_png(&mut t, 1, 1800);
+    start_png(&mut t, 2, 900);
+    // 合起来 3750：挤掉旧的第 2 个就放得下（2850），第 1 个留着。
+    start_png(&mut t, 2, 1050);
+    assert_eq!(t.st.graphics.in_flight_bytes().0, 2850);
+    assert_eq!(finish_png(&mut t, 1), "OK");
+    assert_eq!(finish_png(&mut t, 2), "OK");
+    assert_eq!(t.st.graphics.image_bytes(2).map(|d| d.len()), Some(1050));
+}
+
+/// 新传输自己就超过总上限时，挤掉别的也放不下：直接报 EFBIG，进行中的传输不动。一条命令发完的和分块
+/// 传输的第一块一样。
+#[test]
+fn a_transfer_over_the_limit_by_itself_evicts_nothing() {
+    for more in [false, true] {
+        let mut t = small_image_limit();
+        start_png(&mut t, 1, 1000);
+        let m = if more { ",m=1" } else { "" };
+        let r = replies(
+            &mut t,
+            &format!("\x1b_Ga=t,f=100,i=2{m};{}\x1b\\", b64(&png_of_len(3001))),
+        );
+        assert_eq!(r, "\x1b_Gi=2;EFBIG: image too large\x1b\\", "m={more}");
+        assert_eq!(finish_png(&mut t, 1), "OK", "m={more}");
+    }
+}
+
+/// `o=z` 的新传输解压停在一块中途时，解出来的加上这一块还留着的压缩输入会超过总上限，但解出来的正好放得
+/// 下：挤掉别的以后照样解完，不报 EFBIG（A3 复审，ac7 的探针）。长 APC 每 64 KiB 文本交一次（48 KiB 压缩
+/// 输入），别的传输比这小时才碰得到，所以取 ac7 报错的那一段大小。数据压到一半左右，一块解不完一步。
+#[test]
+fn a_zlib_transfer_stopped_midway_evicts_and_fits() {
+    // 512×512 RGBA 正好 1 MiB，每个字节只有 16 种值。
+    let mut x = 1u32;
+    let rgba: Vec<u8> = (0..1u32 << 20)
+        .map(|_| {
+            x = x.wrapping_mul(1103515245).wrapping_add(12345);
+            (x >> 16) as u8 & 15
+        })
+        .collect();
+    let z = b64(&miniz_oxide::deflate::compress_to_vec_zlib(&rgba, 6));
+    for other in [34 << 10, 40 << 10, 46 << 10] {
+        let mut t = term();
+        t.set_image_policy(kelp_core::ImagePolicy {
+            max_total_bytes: 1 << 20,
+            ..kelp_core::ImagePolicy::default()
+        });
+        start_png(&mut t, 1, other);
+        assert_eq!(
+            replies(
+                &mut t,
+                &format!("\x1b_Ga=t,f=32,s=512,v=512,o=z,i=2;{z}\x1b\\")
+            ),
+            "\x1b_Gi=2;OK\x1b\\",
+            "别的传输 {other} 字节"
+        );
+        assert_eq!(t.st.graphics.image_bytes(2), Some(&rgba[..]));
+        assert_eq!(finish_png(&mut t, 1), "挤掉了");
+    }
+}
+
+/// 不带编号的分块传输开始时，`pending_for` 会指向最后一个进行中的传输，但它不是要替换的旧传输：照常从
+/// 最老的挤起。
+#[test]
+fn a_new_transfer_without_an_id_evicts_the_oldest() {
+    let mut t = small_image_limit();
+    start_png(&mut t, 1, 1000);
+    start_png(&mut t, 2, 1000);
+    let r = replies(
+        &mut t,
+        &format!("\x1b_Ga=t,f=100,m=1;{}\x1b\\", b64(&png_of_len(1500))),
+    );
+    assert_eq!(r, "");
+    assert_eq!(finish_png(&mut t, 1), "挤掉了");
+    assert_eq!(finish_png(&mut t, 2), "OK");
+}
+
+/// 一条命令发完的同一张图（m=0）不会替换进行中的旧传输，所以也不先挤它，照常从最老的挤起。
+#[test]
+fn a_whole_transfer_does_not_evict_its_chunked_namesake_first() {
+    let mut t = small_image_limit();
+    start_png(&mut t, 1, 1800);
+    start_png(&mut t, 2, 900);
+    let r = replies(
+        &mut t,
+        &format!("\x1b_Ga=t,f=100,i=2;{}\x1b\\", b64(&png_of_len(1050))),
+    );
+    assert_eq!(r, "\x1b_Gi=2;OK\x1b\\");
+    assert_eq!(finish_png(&mut t, 1), "挤掉了");
+    assert_eq!(finish_png(&mut t, 2), "OK");
+}
+
 /// 一条 APC 超过 `max_apc_bytes` 时整条静默丢掉，已经开始边收边解的也一样，之后的命令照常。分块传输的
 /// 中间一块超长时，前面收到的那部分已经解进去、退不回来，整个传输作废。
 #[test]
@@ -2701,6 +2968,35 @@ fn selection_survives_pruning_of_its_start() {
     assert!(t.has_selection());
     let first_char = first_row(&t).chars().next().map(String::from);
     assert_eq!(t.selection_text(), first_char, "剩下最早一行行首那一格");
+}
+
+/// 选词、选行的两端选的时候就定下，整个选区都被 scrollback 修剪掉以后两端都夹到最早一行的行首，只剩
+/// 那一格，和 libghostty 一样（不再按最早一行重新扩展）。
+#[test]
+fn selection_pruned_away_keeps_one_cell() {
+    use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
+    for kind in [SelectionKind::Word, SelectionKind::Line] {
+        let mut t = Terminal::new(TermConfig {
+            scrollback_bytes: 2 << 20,
+            ..config()
+        });
+        t.advance("old\r\n".repeat(20_000).as_bytes(), Instant::now());
+        t.scroll_viewport(ViewportScroll::Top);
+        t.select(SelectOp::Start {
+            point: ViewPoint { row: 0, col: 1 },
+            kind,
+        });
+        let row = t.st.selection.unwrap().anchor.0;
+        while t.st.screen().pages.first_stable() <= row {
+            t.advance("xyz\r\n".repeat(1000).as_bytes(), Instant::now());
+        }
+        // 最早一行可能还是 old，也可能是 xyz，看修剪到哪里。
+        let first = t.st.screen().pages.first_stable();
+        let (page, r) = t.st.row_at(first).unwrap();
+        let oldest = page.cells(r)[0].codepoint().map(String::from);
+        assert!(oldest.is_some());
+        assert_eq!(t.selection_text(), oldest, "{kind:?}");
+    }
 }
 
 /// has_selection 不拼字符串，但每个阶段都要和 selection_text().is_some() 一致。

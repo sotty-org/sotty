@@ -423,6 +423,11 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - 两个函数返回 bool：粘了（有风险、挂上了确认也算）返回 true；被拒、确认开着、pane 已退出返回 false。Swift 的 `performDragOperation` 照它返回。
   - `$'…'` 的转义只保证 POSIX 类 shell（bash、zsh、ksh）。
   - 第一版不收只有图片数据的拖放和 file promise。【推断】file promise 以后可以由 Swift 先接到临时目录，再走 `drop_files`；纯图片数据可以复用 ⌘V 存图片那条路。
+- 【已做】"减少透明度"（ABI 版本 8；kelp-f6、kelp-e2 同意，2026-10-22）：
+  - `kelp_app_set_reduce_transparency(app, reduce)`，和 `kelp_app_set_reduce_motion` 一样在 app 上，可以每轮推，没变时什么也不做。【待做】Swift 在 `Runtime.pushSystemState` 和 `accessibilityDisplayOptionsDidChange` 里推，kelp-e2 在 4a-1b 里加；加之前 Swift 外壳下这个开关不起作用。
+  - 规则搬进 appcore 的 `Session::sync_opacity`，winit 和 Swift 用同一套：开了"减少透明度"或窗口在原生全屏里（`set_titlebar` 的 `fullscreen`）时透明背景退回不透明；系统有玻璃、没开"减少透明度"时能用玻璃侧栏。winit 前端只推两个事实（`set_reduce_transparency`、`set_glass_supported`），不再自己算。【事实】和 winit 原来的规则等价：它每轮推标题栏，`fullscreen` 读的也是 styleMask 的 FullScreen 位。
+  - Native 下 `fullscreen` 由 Swift 在 `windowWillEnterFullScreen` 里填（kelp-e2），所以进全屏动画一开始就退回不透明。
+  - 测试：appcore 的 `opacity_follows_reduce_transparency_and_fullscreen`（建窗口之前推的值也生效、两个条件都撤掉才恢复、别的窗口的标题栏不算）；ffi.rs 的 `reduce_transparency_turns_the_background_opaque`（配置 0.8，经 C ABI 开关，窗口背景的不透明度在 1 和 0.8 之间切，没变时不发）。
   - Swift 侧（`macos/KelpShell/Drop.swift`，2026-10-22）：
     - `TerminalView` 注册 `.fileURL`、`.URL` 和 `.string`。`draggingEntered`、`draggingUpdated` 只看类型，不读内容，也不问 Rust：有文件 URL，或者有文字或 URL 并且不是 file promise 时返回 `.copy`，否则返回 `[]`。窗口开着 sheet（确认、提示）时返回 `[]`，Rust 这时也不收（ac9 复查）。别的拒收（pane 已退出、路径不合要求）要等松开才知道，指针照样带 + 号，松开后弹回。
     - `performDragOperation` 才读内容：有文件 URL 就只交文件，否则交第一项文字，没有文字时交 URL 的 `absoluteString`（只带 URL 的拖动，ac9 复查）。空文字不交；只有图片数据的不交；file promise 连带它的文字也不交，因为那段文字多半是文件名，粘进去不是用户想要的。坐标换成原点在左上角，只有它返回 Rust 的结果。
@@ -1306,6 +1311,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - 标题栏：拖 tab 栏空白处能移动窗口；双击空白处按系统设置缩放（或最小化）。
 - shell integration：`print -r -- $KELP_SHELL_INTEGRATION $KELP_BIN_DIR` 两个都有值；`kelp --help` 能跑。
 - 外观：主题跟随系统时，切换系统的浅色和深色，Kelp 跟着变。
+- 减少透明度（ABI 8）：配置里写 `[window]` `background_opacity = 0.8`。系统设置 → 辅助功能 → 显示 → 打开"减少透明度"：背景马上变成不透明，关掉后恢复半透明。绿灯进全屏：全屏里不透明，退出后恢复。全屏动画期间看背景是透明还是不透明，记下看不看得出差别（【推断】Native 下进全屏动画一开始就切成不透明，Drawn 下要等标题栏报 `fullscreen`）。
 - 拖放（ABI 6）：
   - 从 Finder 拖一个文件到提示符上松开：粘进完整路径，不自动回车。再拖几个文件，其中一个文件名带空格：路径之间用空格分开，文件名里的空格前有反斜杠。
   - 分屏以后拖到不是焦点的那个 pane 上：粘进松手处的 pane，焦点留在原来的 pane。

@@ -19,6 +19,7 @@ use crate::glyph::{GlyphConfig, Glyphs, Waker};
 use crate::gpu::GpuContext;
 use crate::grid::{BuildCtx, CellColors, CellInstance, GridDraw, PaneStats, PaneView};
 use crate::image::{self, ImageConfig, ImageInstance, ImageStats, Images};
+use crate::opacity::quantize_opacity;
 use crate::theme::Theme;
 use crate::ui::draw::{self as ui_draw, SPINNER_FPS, UiBuffer, UiCache, UiInstance};
 use crate::ui::{Rect, TextLayout, TextMeasurer, TextMetrics, TextStyle, UiList};
@@ -129,18 +130,6 @@ fn effective_alpha(mode: Option<wgpu::CompositeAlphaMode>, opacity: f32) -> f32 
         1.0
     } else {
         opacity
-    }
-}
-
-/// 夹到 0–1 并量化到 1/255，不是数时当 1。渲染器只存量化后的值，surface 用不用 Opaque、清屏色、
-/// 底色矩形（8 位顶点颜色）都按它判断，不会出现 0.999 时 surface 透明、背景却按 1 画的不一致。
-/// 配置解析已经检查过范围，这里只防直接调 API 的调用方。设置窗口判断"背景是不是透明"也用它，
-/// 和渲染器的口径一致。
-pub fn quantize_opacity(opacity: f32) -> f32 {
-    if opacity.is_nan() {
-        1.0
-    } else {
-        (opacity.clamp(0.0, 1.0) * 255.0).round() / 255.0
     }
 }
 
@@ -1688,18 +1677,11 @@ mod tests {
         assert_eq!(effective_alpha(Some(M::Opaque), 0.5), 1.0);
         assert_eq!(effective_alpha(Some(M::PostMultiplied), 0.5), 0.5);
         assert_eq!(effective_alpha(None, 0.3), 0.3);
-        // 量化到 1/255，和底色矩形的 8 位 alpha 一致；比 254.5/255 大的都算 1，surface 也就是 Opaque
-        assert_eq!(quantize_opacity(0.5), 128.0 / 255.0);
-        assert_eq!(quantize_opacity(0.3), 77.0 / 255.0);
-        assert_eq!(quantize_opacity(0.999), 1.0);
+        // 比 254.5/255 大的都量化成 1，surface 也就是 Opaque
         assert_eq!(
             alpha_mode_for(quantize_opacity(0.999), false, &metal),
             M::Opaque
         );
-        assert_eq!(quantize_opacity(0.998), 254.0 / 255.0);
-        assert_eq!(quantize_opacity(f32::NAN), 1.0);
-        assert_eq!(quantize_opacity(-1.0), 0.0);
-        assert_eq!(quantize_opacity(2.0), 1.0);
     }
 
     /// 底色的替换管线在不透明度小于 1 时就建好（构造时或切换时），画帧时不现场编译；1 时不建

@@ -26,6 +26,9 @@ serde_json = "1.0.154"
 
 [dev-dependencies]
 tempfile = "3.23.0"
+# tests/frame_bench.rs 用持锁统计数 cat 段 PTY 线程解析的字节。dev-dependency 的 feature 只在
+# 构建测试时打开，libkelp_ffi.a 不受影响。
+kelp-term = { path = "../kelp-term", features = ["lock-stats"] }
 
 # tests/ffi.rs 把不挂在窗口上的 CAMetalLayer、NSView 交给 kelp_window_new（不开窗口）。版本和
 # kelp-render 一致。
@@ -43,3 +46,9 @@ frame-stats = ["kelp-appcore/frame-stats"]
 [[test]]
 name = "ffi"
 harness = false
+
+# 开窗口测量之前的无窗口自检（experiments/frame-bench/run.sh）。
+[[test]]
+name = "frame_bench"
+harness = false
+required-features = ["frame-stats"]

@@ -403,9 +403,9 @@ struct WindowState {
     frame_wanted: Cell<bool>,
     /// 这一轮拖进来的文件（[`Session::file_dropped`]），tick 时一起粘贴。
     dropped: Vec<PathBuf>,
-    /// 透明背景暂时退回不透明：原生全屏，或者系统开了"减少透明度"（[`Session::set_force_opaque`]）。
+    /// 透明背景暂时退回不透明：原生全屏，或者系统开了"减少透明度"（[`Session::sync_opacity`]）。
     force_opaque: bool,
-    /// 能用玻璃侧栏：系统有 `NSGlassEffectView`，没开"减少透明度"（[`Session::set_glass_available`]）。
+    /// 能用玻璃侧栏：系统有 `NSGlassEffectView`，没开"减少透明度"（[`Session::sync_opacity`]）。
     glass_available: bool,
     /// 上次发出去的 [`WindowEffect::SetBackdrop`]，没发过时是默认的 (false, None)。
     backdrop: (bool, Option<Rect>),
@@ -492,6 +492,10 @@ pub struct Session {
     sidebar_anim: Option<SidebarAnim>,
     /// 系统设置的"减弱动态效果"（前端推送，[`Session::set_reduce_motion`]）：开着时侧栏直接到位。
     reduce_motion: bool,
+    /// 系统设置的"减少透明度"（前端推送，[`Session::set_reduce_transparency`]）。
+    reduce_transparency: bool,
+    /// 系统有没有玻璃（`NSGlassEffectView`，前端推送，[`Session::set_glass_supported`]）。
+    glass_supported: bool,
     /// 侧栏状态写到哪里（`state_file`），窗口建好时读一次（`attach_window`）。单元测试里是
     /// None，要用的测试自己给一个临时目录，不碰真实的 HOME。
     state_path: Option<PathBuf>,
@@ -628,6 +632,8 @@ impl Session {
             sidebar_collapsing: None,
             sidebar_anim: None,
             reduce_motion: false,
+            reduce_transparency: false,
+            glass_supported: false,
             state_path: if cfg!(test) {
                 None
             } else {
@@ -4819,7 +4825,8 @@ impl Session {
             opaque_hold: OpaqueHold::Off,
             sent_background,
         });
-        // 原生 tab 栏和外观、背景色一起在显示窗口之前设好。
+        // 透明不透明、原生 tab 栏和外观、背景色一起在显示窗口之前设好。
+        self.sync_opacity();
         self.sync_native_chrome();
         Ok(())
     }
@@ -4983,6 +4990,32 @@ impl Session {
         self.reduce_motion = reduce;
     }
 
+    /// 系统设置的"减少透明度"（辅助功能 → 显示）。开着时透明背景退回不透明，也不用玻璃侧栏
+    /// （[`Session::sync_opacity`]）。前端可以每轮推，没变时什么也不做。
+    pub fn set_reduce_transparency(&mut self, reduce: bool) {
+        self.reduce_transparency = reduce;
+        self.sync_opacity();
+    }
+
+    /// 系统有没有玻璃（`NSGlassEffectView`，macOS 26+），自绘侧栏的玻璃要用。Swift 外壳不推：
+    /// Native 下玻璃侧栏是它自己的。
+    pub fn set_glass_supported(&mut self, supported: bool) {
+        self.glass_supported = supported;
+        self.sync_opacity();
+    }
+
+    /// 窗口要不要退回不透明、能不能用玻璃侧栏，由前端报的事实算，winit 和 Swift 用同一套规则：
+    /// 系统开了"减少透明度"或者窗口在原生全屏里（`set_titlebar` 的 `fullscreen`）时不透明；
+    /// 系统有玻璃、没开"减少透明度"时能用玻璃。
+    fn sync_opacity(&mut self) {
+        let Some(w) = &self.window else { return };
+        let win = w.id;
+        let opaque = self.reduce_transparency || w.titlebar.fullscreen;
+        let glass = self.glass_supported && !self.reduce_transparency;
+        self.set_force_opaque(win, opaque);
+        self.set_glass_available(win, glass);
+    }
+
     /// 修饰键变了。
     pub fn set_modifiers(&mut self, mods: kelp_core::Modifiers) {
         self.mods = mods;
@@ -5000,9 +5033,9 @@ impl Session {
         self.app_active = active;
     }
 
-    /// 透明背景要不要暂时退回不透明（kelp-render.md §7.6）：窗口在原生全屏里，或者系统开了
-    /// "减少透明度"。前端每轮推，没变时什么也不做；变了就切换渲染器和窗口背景并重画。
-    pub fn set_force_opaque(&mut self, win: WindowId, on: bool) {
+    /// 透明背景要不要暂时退回不透明（kelp-render.md §7.6），由 [`Session::sync_opacity`] 算。没变时
+    /// 什么也不做；变了就切换渲染器和窗口背景并重画。
+    fn set_force_opaque(&mut self, win: WindowId, on: bool) {
         let Some(w) = self.window.as_mut().filter(|w| w.id == win) else {
             return;
         };
@@ -5054,9 +5087,8 @@ impl Session {
         center
     }
 
-    /// 能不能用玻璃侧栏（kelp-render.md §7.7）：系统有 `NSGlassEffectView`、没开"减少透明度"。
-    /// 前端每轮推，没变时什么也不做。
-    pub fn set_glass_available(&mut self, win: WindowId, on: bool) {
+    /// 能不能用玻璃侧栏（kelp-render.md §7.7），由 [`Session::sync_opacity`] 算。没变时什么也不做。
+    fn set_glass_available(&mut self, win: WindowId, on: bool) {
         let Some(w) = self.window.as_mut().filter(|w| w.id == win) else {
             return;
         };
@@ -5199,6 +5231,12 @@ impl Session {
         if !self.is_window(win) {
             return;
         }
+        self.apply_titlebar(metrics);
+        // 进出全屏：透明背景跟着切换。
+        self.sync_opacity();
+    }
+
+    fn apply_titlebar(&mut self, metrics: TitlebarMetrics) {
         let config = &self.config.window;
         let sidebar = self.sidebar;
         let Some(w) = &mut self.window else { return };
@@ -8766,6 +8804,48 @@ mod tests {
         });
     }
 
+    /// 退回不透明和玻璃侧栏由前端报的事实算（[`Session::sync_opacity`]）："减少透明度"或原生全屏
+    /// 时不透明，两个都撤掉才恢复；系统有玻璃、没开"减少透明度"时能用玻璃。窗口建好之前推的
+    /// 值在建窗口时生效。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn opacity_follows_reduce_transparency_and_fullscreen() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.set_reduce_transparency(true);
+        app.set_glass_supported(true);
+        let mut h = offscreen(app);
+        let state = |h: &Offscreen| {
+            let w = h.app.window.as_ref().unwrap();
+            (w.force_opaque, w.glass_available)
+        };
+        let fullscreen = |h: &mut Offscreen, win: WindowId, on: bool| {
+            h.app.set_titlebar(
+                win,
+                TitlebarMetrics {
+                    fullscreen: on,
+                    ..TitlebarMetrics::default()
+                },
+            );
+        };
+        assert_eq!(state(&h), (true, false), "pushed before the window");
+        h.app.set_reduce_transparency(false);
+        assert_eq!(state(&h), (false, true));
+        fullscreen(&mut h, WIN, true);
+        assert_eq!(state(&h), (true, true));
+        h.app.set_reduce_transparency(true);
+        assert_eq!(state(&h), (true, false));
+        fullscreen(&mut h, WIN, false);
+        assert_eq!(state(&h), (true, false), "still reduced");
+        h.app.set_reduce_transparency(false);
+        assert_eq!(state(&h), (false, true));
+        h.app.set_glass_supported(false);
+        assert_eq!(state(&h), (false, false));
+        // 别的窗口的标题栏不算
+        fullscreen(&mut h, WindowId(99), true);
+        assert_eq!(state(&h), (false, false));
+    }
+
     /// 背景从透明回到不透明（kelp-render.md §7.6）：layer 和窗口先保持非 opaque，按不透明画一帧，
     /// 下一帧再切成 opaque、发窗口背景、撤掉模糊。layer 的 opaque 随 CA 事务生效，屏上那一帧还是
     /// 预乘过的半透明背景时就被当成不透明合成，会暗一帧（【推断】，a5b 复查提出）。配置改回 1、进
@@ -10469,7 +10549,11 @@ mod tests {
         let mut h = offscreen(app);
         let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
         let t0 = Instant::now() - Duration::from_secs(100);
-        h.app.bench = Some(crate::frame_bench::Bench::new("/tmp/f".into(), t0));
+        h.app.bench = Some(crate::frame_bench::Bench::new(
+            "/tmp/f".into(),
+            crate::frame_bench::FULL,
+            t0,
+        ));
         // idle、typing、60 个字母，然后是 cat 那一步。
         for _ in 0..63 {
             let at = h.app.bench.as_ref().unwrap().wake().unwrap();
