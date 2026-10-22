@@ -917,7 +917,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - 在 keyDown 之外提交以后要复位组字状态；不能用 `unmarkText` 或 `discardMarkedText`，它们会让输入法丢弃组字。
 - 左 Option 当 Alt 时，交给 `interpretKeyEvents` 的事件先去掉 Option；判断"插入的文字是不是按键本身的字符"时，去掉前和去掉后的两种字符都要比较。
 
-**第 2 阶段：预编辑的宽度改由内核给出**（评估全文见 `docs/research/preedit-width.md`；orchestrator 原则上批准，具体签名到第 2 阶段再定）
+**第 2 阶段：预编辑的宽度改由内核给出**（评估全文见 `docs/research/preedit-width.md`；签名 2026-10-22 定下，见 §7 第 13 项）
 
 - 现状【事实】，预编辑和网格的宽度规则有三处不同：
   - 切簇：kelp-render 的 `clusters()` 自己切，不是 UAX #29，也不看 Emoji_Modifier；
@@ -1088,5 +1088,5 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
     - 依赖检查同时排除 winit 和 objc2-app-kit（§2.2）；
     - 第 0 阶段按 7 步做（§5）。
 12. **spike 先合进 main**，过渡期由 winit 前端用它开 Settings 和 Import，第 5 阶段并进 Swift 工程后删掉（§2.2）。
-13. **预编辑宽度**：第 2 阶段由内核给出（`TerminalCore::measure_text`，按当前 2027 状态返回每簇的结束字节和宽度），不单独修 kelp-render 的 `clusters()`。接口原则上批准，签名到第 2 阶段再定（§5、`docs/research/preedit-width.md`）。
+13. **预编辑宽度**：第 2 阶段由内核给出（`TerminalCore::measure_text`，按当前 2027 状态返回每簇的结束字节和宽度），不单独修 kelp-render 的 `clusters()`。签名（2026-10-22 定）：`fn measure_text(&self, text: &str, out: &mut Vec<TextCluster>)`，`TextCluster { end: usize, width: u8 }` 是簇的结束字节偏移和列数；要在内核锁里调，app 在预编辑变化时调一次；插入点落在簇中间时 kelp-render 按簇的终点画（§5、`docs/research/preedit-width.md`）。
 14. **资源路径由宿主显式传入**（§3.9）：appcore 的 `Paths`，经 `argv_json` 传，不加 C 结构体，不用全局 `set_dir`；宿主给的路径不合格时 warn、不回退；`CARGO_MANIFEST_DIR` 回退不进打包构建（`KELP_PACKAGED`）。分工：kelp-e2 做 appcore、Swift 和 Xcode 部分，kelp-99 做 kelp-ffi 和 Session 部分。
