@@ -1102,6 +1102,9 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - 生产代码里 `view` 总是 Some（`attach_window` 建）。没有视图的窗口只能用 cfg(test) 的 `headless_window` 建，不开窗口也能测 tab 和 pane。生产代码取视图只走 `Windows::view`、`view_mut`，None 时按"没有这个窗口"返回，不 unwrap。
 - 还不带窗口的入口先落在第一个窗口上：菜单命令、菜单校验、`active_core`、退出确认、提示、`start` 开第一个 tab、帧测量。窗口失焦时 `held_keys` 仍然全部松开。这几处代码里注明第 2 步改。
 - `detach_window` 把窗口连同它的 tab 列表一起去掉，pane 留到 `shutdown`（现在接着就是退出）。
+- 没有测试（第 1 步的变异核对漏掉，kelp-f6 定第 2 步碰到时再补）：
+  - PTY 的 Wakeup 落在窗口的活动 tab 时重启光标闪烁（`w.blink.activity`），去掉它测试照过；
+  - `tick` 里拖选区自动滚动的到点判断（`autoscroll_at` 和 `now` 比），改成反向比较测试照过。
 
 **2. 新建窗口：`NEW_WINDOW`**
 
