@@ -106,6 +106,11 @@ impl Kelp {
         self.term.selection_ends()
     }
 
+    /// 选区排好序、按选词 / 选行扩展以后的两端 (start, end)，行号是整个屏幕里的行号。
+    pub fn selection_bounds(&self) -> Option<((usize, u16), (usize, u16))> {
+        self.term.selection_bounds()
+    }
+
     /// 活动区第 `y` 行是不是续行（从上一行软换行接下来）。
     pub fn wrap_continuation(&self, y: u16) -> bool {
         self.term.row_wrap_continuation(y)

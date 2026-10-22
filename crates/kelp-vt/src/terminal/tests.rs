@@ -890,6 +890,75 @@ fn selection_text_and_kinds() {
 }
 
 #[test]
+fn word_selection_crosses_soft_wraps() {
+    use kelp_core::SelectionKind::Word;
+    let url = "https://example.com/a/very/long/path?q=1";
+    let mut t = term();
+    // 20 列：URL 从第 0 行折到第 2 行。
+    t.advance(format!("see {url} ok").as_bytes(), Instant::now());
+    for at in [(0, 6), (1, 5), (2, 1)] {
+        assert_eq!(select(&mut t, at, at, Word).as_deref(), Some(url), "{at:?}");
+    }
+    assert_eq!(select(&mut t, (0, 1), (0, 1), Word).as_deref(), Some("see"));
+    assert_eq!(select(&mut t, (2, 6), (2, 6), Word).as_deref(), Some("ok"));
+    let all = format!("see {url} ok");
+    assert_eq!(
+        select(&mut t, (2, 6), (1, 3), Word).as_deref(),
+        Some(&all[4..]),
+        "往回拖"
+    );
+    assert_eq!(
+        select(&mut t, (0, 1), (2, 6), Word).as_deref(),
+        Some(&all[..])
+    );
+
+    // 第 10 个宽字符放不下，第 0 行行尾留下 SpacerHead：它算下一行开头那个字，词照样接过去。
+    let mut t = term();
+    let cjk = "x中文中文中文中文中文中";
+    t.advance(format!("{cjk} y").as_bytes(), Instant::now());
+    for at in [(0, 0), (0, 19), (1, 0)] {
+        assert_eq!(select(&mut t, at, at, Word).as_deref(), Some(cjk), "{at:?}");
+    }
+
+    // 硬换行不接。
+    let mut t = term();
+    t.advance(b"abcdefghijklmnopqrst\r\nuvw", Instant::now());
+    assert_eq!(select(&mut t, (1, 0), (1, 0), Word).as_deref(), Some("uvw"));
+}
+
+/// 很长的折行上选词，往前最多扫 `WORD_MAX_CELLS` 格那么多行。
+#[test]
+fn word_selection_stops_after_max_cells() {
+    use super::selection::WORD_MAX_CELLS;
+    let mut t = term();
+    let max_rows = WORD_MAX_CELLS / 20;
+    let word: String = (0..(max_rows + 50) * 20)
+        .map(|i| (b'a' + (i % 26) as u8) as char)
+        .collect();
+    t.advance(format!("{word}\r\n$ ").as_bytes(), Instant::now());
+    // 视口第 3 行是词的最后一行。
+    let text = select(&mut t, (3, 5), (3, 5), kelp_core::SelectionKind::Word).unwrap();
+    assert_eq!(text.len(), (max_rows + 1) * 20);
+    assert!(word.ends_with(&text));
+}
+
+/// 点在空白上选中的是一段空白（差异清单 word-select-blank），没写过的格子也算；复制时行尾的空白去掉，
+/// 不会带出一串空格。
+#[test]
+fn blank_word_selection_copies_no_trailing_blanks() {
+    use kelp_core::SelectionKind::Word;
+    let mut t = term();
+    t.advance(b"a\tb   \r\nc", Instant::now());
+    assert_eq!(select(&mut t, (0, 3), (0, 3), Word).as_deref(), Some(""));
+    assert_eq!(select(&mut t, (0, 15), (0, 15), Word).as_deref(), Some(""));
+    assert_eq!(
+        select(&mut t, (0, 3), (1, 0), Word).as_deref(),
+        Some("       b\nc"),
+        "从 tab 留下的空白拖到下一行：b 前面没写过的格子按空格复制（和按字选一样），行尾的去掉"
+    );
+}
+
+#[test]
 fn selection_follows_content_and_expires() {
     use kelp_core::{SelectOp, SelectionKind, ViewPoint};
     let mut t = term();
@@ -913,6 +982,40 @@ fn selection_follows_content_and_expires() {
     });
     t.advance(b"\x1b[?1049h", Instant::now());
     assert_eq!(t.selection_text(), None, "切屏后作废");
+}
+
+/// 选词的两端选的时候就定下，和 anchor、head 一样跟着局部滚动走；被挤出滚动区时作废。
+#[test]
+fn word_selection_follows_scroll_region() {
+    use kelp_core::{SelectionKind, SelectionSpan, ViewPoint};
+    let url = "https://example.com/a/very/long/path?q=1";
+    let mut t = term();
+    // 20 列：URL 占第 1、2 行。
+    t.advance(format!("x\r\n{url}").as_bytes(), Instant::now());
+    assert_eq!(
+        select(&mut t, (1, 3), (1, 3), SelectionKind::Word).as_deref(),
+        Some(url)
+    );
+    // 滚动区是第 1–4 行，在第 1 行插一行、两行：URL 下移。只看两端：IL 之后这几行的软换行标记都没了
+    // （libghostty 也是，difftest 看过），复制出来的文字中间会多一个换行，和这里无关。
+    let span = |t: &mut Terminal| {
+        let mut snap = RenderSnapshot::default();
+        t.snapshot(&mut snap);
+        snap.selection
+    };
+    let rows = |a, b| {
+        Some(SelectionSpan {
+            start: ViewPoint { row: a, col: 0 },
+            end: ViewPoint { row: b, col: 19 },
+            rectangular: false,
+        })
+    };
+    t.advance(b"\x1b[2;5r\x1b[2;1H\x1b[L", Instant::now());
+    assert_eq!(span(&mut t), rows(2, 3));
+    t.advance(b"\x1b[L", Instant::now());
+    assert_eq!(span(&mut t), rows(3, 4));
+    t.advance(b"\x1b[L", Instant::now());
+    assert_eq!(span(&mut t), None, "最后一行挤出滚动区");
 }
 
 #[test]

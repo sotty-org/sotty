@@ -429,3 +429,43 @@ kelp = "own"
 reason = "kelp 的选区是用户选中的那段文字，内容挪了就跟着挪（kelp-render.md 的锚点约定）；端点被挪出那一段，或者选区只有一部分在那一段里（一头在 scrollback、另一头在活动区也算），选中的文字已经不连续或者被删掉，就清掉，复制不出错的内容。整屏滚动和从第 1 行开始的局部滚动推进 scrollback 时，两边一样。M2 审查问题 6 定的（selection.rs rotate_selection，tests.rs selection_wide_edges_and_region_scrolls）。已知代价：用户从 scrollback 往下选到活动区时，底部有状态栏的 TUI 如果在局部滚动区里用 IL / DL 重画，选区会被清掉（【推断】，未核对哪些 TUI 这样重画）。复制出错的内容比选区消失更糟，保持跨边就清；用户真碰到了再考虑改选区的存储方式（orchestrator 定）"
 status = "decided"
 found_by = "backlog（IL、DL 清掉 scrollback 里的选区）；viewport.rs region_scroll_selection_differs_from_libghostty"
+
+[[divergence]]
+id = "word-select-separators"
+sequence = '双击 https://example.com/a?b=1 或 $HOME 里的字母'
+ghostty = "选词的边界字符缺省是 Tab、空格和 \"'│`|:;,()[]{}<>$（Config.zig selection-word-chars），所以选 URL 停在 : 前面，选 $HOME 不带 $"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp 的分隔符是空白和 Tab \"'`()[]{}<>|,;│（selection.rs class），比 libghostty 少 : 和 $：双击 URL、带 $ 的变量和 host:port 时选中整个，对复制 URL 更方便（orchestrator 2026-10-22 定）。words.rs 比较时把 kelp 的分隔符传给 ghostty_terminal_select_word，排除这一条"
+status = "decided"
+found_by = "words.rs measure_word_bounds"
+
+[[divergence]]
+id = "word-select-grouping"
+sequence = '双击 a"|b 里的 "'
+ghostty = "所有边界字符（包括空格）算同一类，连在一起的一起选中：点 \" 选中 \"|"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp 只把相同的分隔符连在一起，空白单独一类：点 \" 只选中 \"（orchestrator 2026-10-22 定，不改）。words.rs word_bounds_match_libghostty 点在分隔符上时只要求 kelp 的范围在 libghostty 的里面"
+status = "decided"
+found_by = "words.rs measure_word_bounds"
+
+[[divergence]]
+id = "word-select-blank"
+sequence = '双击 a\tb 中 Tab 跳过的格子，或者行尾没写过的格子'
+ghostty = "没写过的格子选不出词（selectWord 返回 null），双击没反应；写过的空格和别的边界字符连在一起选，碰到没写过的格子就停"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp 选中连续的一段空白，写过的空格和没写过的格子都算，和 Terminal.app 一类的习惯一致（orchestrator 2026-10-22 定）。复制时行尾的空白照常去掉，不会带出一串空格；中间没写过的格子按空格复制，和按字选一样（tests.rs blank_word_selection_copies_no_trailing_blanks）。words.rs 点在空白上时不比"
+status = "decided"
+found_by = "words.rs measure_word_bounds"
+
+[[divergence]]
+id = "word-select-max-cells"
+sequence = '在折成几千行的长词（压缩过的 JSON 之类）中间双击'
+ghostty = "selectWord 沿着软换行一直扩到词的两头，没有上限"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp 往前、往后各最多扫 64Ki 格那么多行（至少一整屏，selection.rs WORD_MAX_CELLS），限住双击和拖动时持锁的时间：【事实】release 构建，5000 行的长词上双击 p50 约 110 µs、p99 低于 300 µs（examples/word_select_bench.rs，80x24 和 400x120）。普通 URL、路径远小于这个上限，和 libghostty 一样整个选中（words.rs word_bounds_match_libghostty）"
+status = "decided"
+found_by = "orchestrator 要求（A6）"
