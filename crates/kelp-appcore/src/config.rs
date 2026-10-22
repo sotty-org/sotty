@@ -648,9 +648,13 @@ fn parse_full(
             );
         } else if !(min..=max).contains(&opacity) {
             let clamped = opacity.clamp(min, max);
-            p.problems.push(format!(
-                "window.unfocused_split_opacity {opacity} is outside {min}–{max}; using {clamped}"
-            ));
+            p.note(
+                "window",
+                "unfocused_split_opacity",
+                format!(
+                    "window.unfocused_split_opacity {opacity} is outside {min}–{max}; using {clamped}"
+                ),
+            );
             config.window.unfocused_split_opacity = clamped;
         } else {
             config.window.unfocused_split_opacity = opacity;
@@ -665,9 +669,11 @@ fn parse_full(
             );
         } else if !(0.0..=1.0).contains(&opacity) {
             let clamped = opacity.clamp(0.0, 1.0);
-            p.problems.push(format!(
-                "window.background_opacity {opacity} is outside 0–1; using {clamped}"
-            ));
+            p.note(
+                "window",
+                "background_opacity",
+                format!("window.background_opacity {opacity} is outside 0–1; using {clamped}"),
+            );
             config.window.background_opacity = clamped;
         } else {
             config.window.background_opacity = opacity;
@@ -1729,6 +1735,28 @@ mod tests {
             parse("[font]\nsize = nan\ncell_height = inf\n[window]\nsidebar_width = nan\n");
         assert_eq!(loaded.config, Config::default());
         assert_eq!(loaded.problems.len(), 3, "{:?}", loaded.problems);
+    }
+
+    /// 超出范围的值，问题挂在这一项上（设置窗口显示在这一行下面），不沾别的项。
+    #[test]
+    fn an_out_of_range_value_is_a_problem_of_its_own_key() {
+        for (key, value) in [
+            ("font.size", "900"),
+            ("font.cell_height", "3"),
+            ("text.minimum_contrast", "0.5"),
+            ("window.sidebar_width", "1000"),
+            ("window.unfocused_split_opacity", "0"),
+            ("window.background_opacity", "1.5"),
+            ("window.background_opacity", "-1"),
+        ] {
+            let (section, field) = key.split_once('.').unwrap();
+            let text = format!("[{section}]\n{field} = {value}\n");
+            let checked = parse_checked(&text).unwrap();
+            let keys: Vec<&str> = checked.problems.iter().map(|p| p.key.as_str()).collect();
+            assert_eq!(keys, [key], "{text}");
+            assert!(checked.problems[0].text.starts_with(key), "{text}");
+            assert_eq!(parse(&text).problems.len(), 1, "{text}");
+        }
     }
 
     #[test]
