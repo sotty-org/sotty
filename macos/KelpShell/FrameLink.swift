@@ -38,10 +38,6 @@ final class FrameLink {
         self.link = link
     }
 
-    convenience init(view: NSView, frame: @escaping (CFTimeInterval) -> Bool) {
-        self.init(makeLink: { view.displayLink(target: $0, selector: $1) }, frame: frame)
-    }
-
     var isRunning: Bool { link.map { !$0.isPaused } ?? false }
 
     /// 下一个 vsync 画一帧（REQUEST_FRAME）。已经在跑时什么也不多做。

@@ -11,9 +11,18 @@
 //! 第一次开窗口测量时合成的字母没有 text，一个都没到 shell，cat 的命令也没打出去，打字和 cat
 //! 两段什么都没量到；这个自检就是为了在用掉用户的授权之前发现这类问题。
 //!
-//! 隔离和 `tests/ffi.rs` 一样：HOME、TMPDIR 换到临时目录，配置和状态目录由 argv_json 指过去，
-//! zsh 读的是资源目录里的假 `.zshrc`（不读用户的 rc、不存历史）；ZDOTDIR 兜底指到一份写标记
-//! 就退出的 rc。只在主线程上调 kelp_*，所以不用默认的测试 harness。
+//! 隔离和 `tests/ffi.rs` 一样：
+//! - Kelp 自己：HOME、TMPDIR 换到临时目录，配置和状态目录由 argv_json 指过去。
+//! - tab 里的 zsh：macOS 上默认 shell 经 `/usr/bin/login -flp` 启动，login 会把 HOME 改回
+//!   passwd 里的真实目录。所以不读用户的 rc、不写用户的历史，靠的不是 HOME，而是 ZDOTDIR：
+//!   - Kelp 把 ZDOTDIR 指到 argv_json 给的资源目录，那里放的是假 `.zshrc`；
+//!   - 假 `.zshrc` 记下 HISTFILE（/etc/zshrc 设成 `${ZDOTDIR:-$HOME}/.zsh_history`），测试断言它
+//!     在临时目录下，然后 unset，这个 zsh 不存历史；
+//!   - 进程的 ZDOTDIR 也指到临时目录里的一份兜底 rc：Kelp 的 ZDOTDIR 要是丢了，zsh 读到的是它
+//!     而不是 `~/.zshrc`，它写一个标记就退出，测试当场失败。
+//!
+//! 只在主线程上调 kelp_*，所以不用默认的测试 harness。中途 panic 时先释放 app（关掉 tab 里的
+//! shell）再接着 panic，不在进程退出时才丢下 PTY。
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -28,6 +37,7 @@ mod macos {
     use std::cell::RefCell;
     use std::ffi::{CString, c_void};
     use std::io::Write;
+    use std::panic::AssertUnwindSafe;
     use std::path::Path;
     use std::ptr::null_mut;
     use std::time::{Duration, Instant};
@@ -36,10 +46,11 @@ mod macos {
     use kelp_ffi::*;
     use objc2_quartz_core::CAMetalLayer;
 
-    /// 打字段至少这么多比例的键要等到回显。
+    /// 打字段至少这么多比例的键要等到回显。这一条几乎拦不住什么：键没到 shell 时，提示符之类
+    /// 别的输出也会把键标成"有输出"（实测字符键不带 text 时 20 个里有 17 个），照样过 90%。
     const ECHOED: f64 = 0.9;
-    /// 回显的 p90 不能超过这个（毫秒）。键没到 shell 时别的输出也会把键标成"有输出"，但时间是
-    /// 散的，最长到 1 秒；真的回显在十几毫秒。
+    /// 回显的 p90 不能超过这个（毫秒）。真正抓住"键没到 shell"的是这一条，不要放宽：那时被标成
+    /// "有输出"的键时间是散的，最长到 1 秒；真的回显在十几毫秒。
     const ECHO_P90_MS: f64 = 100.0;
     /// cat 段 PTY 线程至少要解析这么多字节（只有回显和提示符时是几 KB）。
     const CAT_BYTES: usize = 1 << 20;
@@ -120,7 +131,23 @@ mod macos {
         kelp_term::lock_stats::take();
         unsafe { kelp_app_start(app) };
 
-        // 像 Swift 外壳那样跑：每轮 tick，要帧时画一帧（按 120 Hz 的间隔），直到 Quit。
+        let drove = std::panic::catch_unwind(AssertUnwindSafe(|| drive(app, win, root)));
+        let (holds, _) = kelp_term::lock_stats::take();
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+        if let Err(panic) = drove {
+            std::panic::resume_unwind(panic);
+        }
+        assert_not_fell_through(root);
+        assert_history_is_ours(root);
+        check(&state, holds.iter().map(|h| h.bytes).sum());
+    }
+
+    /// 像 Swift 外壳那样跑：每轮 tick，要帧时画一帧（按 120 Hz 的间隔），直到 Quit。
+    fn drive(app: *mut App, win: *mut Window, root: &Path) {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut want_frame = false;
         loop {
@@ -141,14 +168,6 @@ mod macos {
             }
             std::thread::sleep(Duration::from_millis(8));
         }
-        let (holds, _) = kelp_term::lock_stats::take();
-        unsafe {
-            kelp_window_free(win);
-            kelp_app_free(app);
-        }
-        drop(layer);
-        assert_not_fell_through(root);
-        check(&state, holds.iter().map(|h| h.bytes).sum());
     }
 
     /// 假 HOME、TMPDIR、ZDOTDIR 兜底、假 `.zshrc`、要 cat 的文件；返回 argv_json。进程级的环境
@@ -161,7 +180,15 @@ mod macos {
         for dir in [&home, &tmp, &zsh, &cli.parent().unwrap().to_owned()] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(zsh.join(".zshrc"), "unset HISTFILE\nPS1='%# '\n").unwrap();
+        // 先记下 HISTFILE 再 unset（见文件开头）。
+        std::fs::write(
+            zsh.join(".zshrc"),
+            format!(
+                "print -r -- \"$HISTFILE\" > '{}'\nunset HISTFILE\nPS1='%# '\n",
+                root.join("histfile").display()
+            ),
+        )
+        .unwrap();
         let fallback = root.join("fallback-zdotdir");
         std::fs::create_dir_all(&fallback).unwrap();
         std::fs::write(
@@ -207,6 +234,17 @@ mod macos {
         assert!(
             !root.join("fell-through").exists(),
             "the tab's zsh lost Kelp's ZDOTDIR and read the fallback rc"
+        );
+    }
+
+    /// tab 里的 zsh 本来要写的历史文件在临时目录下（login 把 HOME 改回了真实目录，见文件开头）。
+    fn assert_history_is_ours(root: &Path) {
+        let histfile = std::fs::read_to_string(root.join("histfile"))
+            .expect("the fake .zshrc wrote down HISTFILE");
+        assert_eq!(
+            Path::new(histfile.trim_end()),
+            root.join("res/shell-integration/zsh/.zsh_history"),
+            "HISTFILE is not under the fake ZDOTDIR"
         );
     }
 

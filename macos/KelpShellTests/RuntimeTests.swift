@@ -1,6 +1,6 @@
 // 链接真的 libkelp_ffi.a：建 app 和窗口，按键和改尺寸走到 Rust 里。配置和状态文件都在临时目录，
 // 除了空闲测试都不调 kelp_app_start（不开 tab、不建命令行目录和 socket）；空闲测试开一个真的 zsh，
-// 环境和 rc 都换到临时目录（isolateShell）。窗口只建不显示。
+// rc 和历史文件都换到临时目录（isolateShell）。窗口只建不显示。
 
 import AppKit
 import CKelp
@@ -152,8 +152,9 @@ final class RuntimeTests: XCTestCase {
         _ = CFRunLoopRunInMode(.defaultMode, 0.2, false)
         frames = 0
         controller.liveResize(true)
-        _ = CFRunLoopRunInMode(.defaultMode, 0.1, false)
-        XCTAssertEqual(frames, 0, "the next resize draws")
+        // 比 RESIZE_SYNC（300 ms）长：拖动中按住不动时 Rust 定时回来看一眼，不画。
+        _ = CFRunLoopRunInMode(.defaultMode, 0.5, false)
+        XCTAssertEqual(frames, 0, "held still, nothing to draw")
         controller.liveResize(false)
         let deadline = Date(timeIntervalSinceNow: 2)
         while frames == 0 && Date() < deadline {
@@ -177,15 +178,24 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(calls.first?.active, false)
     }
 
-    /// 空闲的 tab 不出帧，主线程也几乎不占 CPU：display link 和下一轮 run loop 两种画法各跑一遍，
-    /// tab 里是真的 zsh。窗口不显示，display link 不会真的回调，所以比不出两种画法在屏幕上的差别；
-    /// 抓的是"没事也在转"：tick 的定时器停不下来、下一轮画帧停不下来。
+    /// 空闲的 tab 不出帧，主线程也几乎不占 CPU：下一轮 run loop 和 display link 两种画法各跑一遍，
+    /// tab 里是真的 zsh。窗口不显示，view 的 display link 不回调，所以换成 NSScreen 的：有真的
+    /// vsync，没事也要帧就会真的画出来。抓的是"没事也在转"：tick 的定时器停不下来、下一轮画帧或
+    /// display link 停不下来。没有 vsync（显示器睡眠、锁屏）时 display link 那一遍跳过。
     func testAnIdleTabCostsNothingInEitherFramePath() throws {
-        let saved = TerminalWindowController.usesDisplayLink
-        defer { TerminalWindowController.usesDisplayLink = saved }
+        let screen = NSScreen.main
+        let saved = (TerminalWindowController.usesDisplayLink, TerminalWindowController.makeDisplayLink)
+        defer {
+            (TerminalWindowController.usesDisplayLink, TerminalWindowController.makeDisplayLink) = saved
+        }
+        TerminalWindowController.makeDisplayLink = { view, target, selector in
+            screen?.displayLink(target: target, selector: selector)
+                ?? view.displayLink(target: target, selector: selector)
+        }
         let restore = try isolateShell()
         defer { restore() }
-        for link in [true, false] {
+        for link in [false, true] {
+            if link { try requireVsync(on: screen) }
             TerminalWindowController.usesDisplayLink = link
             let (runtime, controller) = try open()
             defer { runtime.shutdown() }
@@ -198,19 +208,19 @@ final class RuntimeTests: XCTestCase {
                 return draw($0)
             }
             runtime.start()
-            // 等 shell 起来、提示符画完：连续 1 秒不画帧、主线程几乎不占 CPU（负载高时 zsh 起得慢，
-            // 固定等几秒不够）。最多等 15 秒。
-            let settleBy = Date(timeIntervalSinceNow: 15)
-            var quiet = 0
-            while quiet < 4 && Date() < settleBy {
-                let (n, ms) = (frames, threadCPU())
-                _ = CFRunLoopRunInMode(.defaultMode, 0.25, false)
-                quiet = frames == n && threadCPU() - ms < 0.5 ? quiet + 1 : 0
+            // 等提示符画到屏幕上（负载高时 zsh 起得慢，固定等几秒不够），最多 15 秒；再跑半秒，
+            // 让提示符之后可能紧跟着的帧画完。
+            let promptBy = Date(timeIntervalSinceNow: 15)
+            while lastVisibleLine(controller) != Self.prompt && Date() < promptBy {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
             }
-            XCTAssertEqual(quiet, 4, "display link \(link): never settled")
+            XCTAssertEqual(
+                lastVisibleLine(controller), Self.prompt, "display link \(link): no prompt on screen")
+            _ = CFRunLoopRunInMode(.defaultMode, 0.5, false)
             let fellThrough = dir.appendingPathComponent("fell-through").path
             XCTAssertFalse(
                 FileManager.default.fileExists(atPath: fellThrough), "zsh read the fallback rc")
+            try assertHistoryIsOurs()
 
             frames = 0
             let cpu = threadCPU()
@@ -223,7 +233,49 @@ final class RuntimeTests: XCTestCase {
             XCTAssertEqual(frames, 0, "display link \(link): frames while idle")
             // 实测 0.03–0.24 ms；tick 每 10 ms 醒一次时约 18 ms。
             XCTAssertLessThan(ms, 3, "display link \(link): main thread CPU while idle")
+
+            // 上面的 0 帧要有意义：要一帧时真的画得出来，画完又停下。
+            frames = 0
+            var request = kelp_effect_s()
+            request.tag = KELP_EFFECT_REQUEST_FRAME.rawValue
+            XCTAssertTrue(controller.handle(effect: request))
+            let drawnBy = Date(timeIntervalSinceNow: 2)
+            while frames == 0 && Date() < drawnBy {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+            }
+            XCTAssertGreaterThan(frames, 0, "display link \(link): a requested frame was not drawn")
+            _ = CFRunLoopRunInMode(.defaultMode, 0.1, false)
+            let drawn = frames
+            _ = CFRunLoopRunInMode(.defaultMode, 0.3, false)
+            XCTAssertEqual(frames, drawn, "display link \(link): kept drawing after the request")
         }
+    }
+
+    /// 屏幕没有 vsync 时 XCTSkip（原因见 FrameLinkTests.noVsyncReason）。
+    func requireVsync(on screen: NSScreen?) throws {
+        guard let screen else { throw XCTSkip("no screen to drive a display link") }
+        let display = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
+            .uint32Value ?? CGMainDisplayID()
+        if let reason = FrameLinkTests.noVsyncReason(
+            displayAsleep: CGDisplayIsAsleep(display) != 0,
+            session: CGSessionCopyCurrentDictionary() as NSDictionary?)
+        {
+            throw XCTSkip(reason)
+        }
+    }
+
+    /// 假 .zshrc 的提示符（行尾的空格在屏幕文字里去掉了）。不用 "%"：zsh 画提示符之前先输出一个
+    /// "%" 标记（PROMPT_SP），看到它时提示符还没出来。
+    static let prompt = "kelp-idle>"
+
+    /// 上一帧画出来的屏幕上最后一行非空的文字（行尾空格已去掉）。不写日志。
+    func lastVisibleLine(_ controller: TerminalWindowController) -> String? {
+        guard let win = controller.handle else { return nil }
+        let s = kelp_window_visible_text(win)
+        defer { kelp_string_free(s) }
+        guard let ptr = s.ptr, s.len > 0 else { return nil }
+        let text = String(decoding: UnsafeBufferPointer(start: ptr, count: s.len), as: UTF8.self)
+        return text.split(separator: "\n").last.map(String.init)
     }
 
     /// 这个线程用掉的 CPU 时间，毫秒。
@@ -231,9 +283,15 @@ final class RuntimeTests: XCTestCase {
         Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1e6
     }
 
-    /// kelp_app_start 开的 tab 跑真的 zsh：HOME、TMPDIR 换到临时目录，zsh 读资源目录里的假 .zshrc
-    /// （不读用户的 rc、不存历史，光标不闪）；ZDOTDIR 兜底指到一份写标记就退出的 rc。返回恢复环境
-    /// 变量的闭包。open() 之后用这里的资源目录。
+    /// kelp_app_start 开的 tab 跑真的 zsh。返回恢复环境变量的闭包。open() 之后用这里的资源目录。
+    /// - Kelp 自己：HOME、TMPDIR 换到临时目录，配置和状态目录由 open() 指过去。
+    /// - tab 里的 zsh：macOS 上默认 shell 经 /usr/bin/login -flp 启动，login 会把 HOME 改回 passwd
+    ///   里的真实目录。所以不读用户的 rc、不写用户的历史，靠的不是 HOME，而是 ZDOTDIR：
+    ///   - Kelp 把 ZDOTDIR 指到资源目录，那里放的是假 .zshrc（光标不闪）；
+    ///   - 假 .zshrc 记下 HISTFILE（/etc/zshrc 设成 ${ZDOTDIR:-$HOME}/.zsh_history），测试断言它在
+    ///     临时目录下（assertHistoryIsOurs），然后 unset，这个 zsh 不存历史；
+    ///   - 进程的 ZDOTDIR 也指到临时目录里的一份兜底 rc：Kelp 的 ZDOTDIR 要是丢了，zsh 读到的是它
+    ///     而不是 ~/.zshrc，它写一个标记就退出，测试当场失败。
     func isolateShell() throws -> () -> Void {
         let fm = FileManager.default
         let zsh = dir.appendingPathComponent("res/shell-integration/zsh")
@@ -244,7 +302,8 @@ final class RuntimeTests: XCTestCase {
         for d in [zsh, fallback, config, home, tmp] {
             try fm.createDirectory(at: d, withIntermediateDirectories: true)
         }
-        try "unset HISTFILE\nPS1='%# '\n".write(
+        let histfile = dir.appendingPathComponent("histfile").path
+        try "print -r -- \"$HISTFILE\" > '\(histfile)'\nunset HISTFILE\nPS1='\(Self.prompt) '\n".write(
             to: zsh.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
         let marker = dir.appendingPathComponent("fell-through").path
         try "unset HISTFILE\n: > '\(marker)'\nexit\n".write(
@@ -266,6 +325,18 @@ final class RuntimeTests: XCTestCase {
                 if let v { setenv(k, v, 1) } else { unsetenv(k) }
             }
         }
+    }
+
+    /// 最近一个 tab 的假 .zshrc 看到的 HISTFILE 在临时目录下（见 isolateShell），读完删掉。
+    func assertHistoryIsOurs() throws {
+        let url = dir.appendingPathComponent("histfile")
+        let seen = try String(contentsOf: url, encoding: .utf8)
+            .trimmingCharacters(in: .newlines)
+        let ours = dir.appendingPathComponent("res/shell-integration/zsh/.zsh_history")
+        XCTAssertEqual(
+            URL(fileURLWithPath: seen).resolvingSymlinksInPath().path,
+            ours.resolvingSymlinksInPath().path, "HISTFILE is not under the fake ZDOTDIR")
+        try FileManager.default.removeItem(at: url)
     }
 
     /// REPLY_TERMINATE 的答复也在下一轮做（ok 时 AppKit 接着调 applicationWillTerminate），而且
