@@ -11477,6 +11477,57 @@ mod tests {
         }
     }
 
+    /// Claude Code 工作时的标题：字形 ◐/◑ 交替，空闲时换回 ✳，OSC 0 有时夹在 DEC 2026 同步输出
+    /// 里，前后穿插着普通输出（字节序列来自静态阅读 2.1.308 的打包 JS）。tab 和窗口标题都只显示
+    /// 去掉字形以后的标题，字形一换不再重设窗口标题。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_busy_agent_title_inside_synchronized_output_reaches_the_tab() {
+        let clip = clipboard();
+        let (tx, wakes) = mpsc::channel();
+        let mut h = offscreen(session(&clip, Arc::new(ChanWake(tx))));
+        let script = concat!(
+            r"printf '\033]0;\342\234\263 Claude Code\007'; sleep 0.2; ",
+            r"printf '\033[?2026h\033[2K\r> fix the tab title\033[?2026l'; sleep 0.2; ",
+            r"printf '\033[?2026h\033]0;\342\227\220 Kelp tab title\007\r\nworking\033[?2026l'; sleep 0.2; ",
+            r"printf '\033]0;\342\227\221 Kelp tab title\007'; sleep 0.2; ",
+            r"printf 'done\r\n\033]0;\342\234\263 Kelp tab title\007'; exec sleep 30",
+        );
+        let tab = open_vt_tab(&mut h.app, script);
+        let want = "Kelp tab title";
+        let label = |app: &Session| {
+            let model = app.tab_bar_model();
+            let i = app.tabs.iter().position(|id| id == tab).unwrap();
+            model.tabs[i].title.clone()
+        };
+        let raw = |app: &Session| {
+            app.panes
+                .focused(tab)
+                .map(|p| p.core().lock().title().to_owned())
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut windows = Vec::new();
+        // 内核收到最后的 ✳ 以后再处理一轮，它带来的事件才都处理过。
+        loop {
+            let last = raw(&h.app).as_deref() == Some("\u{2733} Kelp tab title");
+            h.app.process_main_queue();
+            drain(&mut h.app, |effect| {
+                if let Effect::Window(WIN, WindowEffect::SetTitle(t)) = effect {
+                    windows.push(t);
+                }
+            });
+            if last {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if wakes.recv_timeout(left).is_err() {
+                panic!("the core title stayed at {:?}", raw(&h.app));
+            }
+        }
+        assert_eq!(label(&h.app), want);
+        assert_eq!(windows, ["Claude Code", want]);
+    }
+
     /// 开一个 tab 并切过去，内核是真的 kelp-vt，子进程是 `/bin/sh -c script`（不读用户的 rc、
     /// 不写 shell 历史）。
     #[cfg(unix)]
