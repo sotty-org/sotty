@@ -251,7 +251,7 @@
   - 光标：指针在分隔条上、或者正在拖时是左右箭头（`CursorShape::ColResize`，kelp-f6 让一起加上 `RowResize` 给以后分屏的横线用），离开后回到链接的手形或默认箭头。
   - 拖动中只管拖：不更新悬停，不查链接，指针离开分隔条也继续拖。松开、或者拖到一半失焦，就停在当时的宽度。
   - 状态文件的路径在 `Session::new` 里定（单元测试里是 None，要用的测试自己给临时目录，不碰真实的 HOME），窗口建好时（`attach_window`）读一次。
-  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。前端报了连击次数而且是单击时照常交给标题栏（点完开关马上拖窗口）。【限制】winit 前端不报连击次数，所以 winit 版在这个间隔里仍会吞掉单击；到 4a 标题栏和 tab 栏换成原生视图，Swift 直接拿到 clickCount，这个问题随之解决（kelp-f6 2026-10-21 定，记进 backlog）。
+  - 开关点了就换位置，双击开关时第二下落在拖动区上。点过开关以后一个双击间隔里，拖动区上的按下什么也不做，不发 `TitlebarPress`，免得平台层按 clickCount 2 缩放窗口（复查 2026-10-21 时发现）。前端报了连击次数而且是单击时照常交给标题栏（点完开关马上拖窗口）。原先 winit 前端不报连击次数，这个间隔里拖动区上的单击也被吞掉（不只是开关原来的位置）。【已做】macOS 上 winit 前端在 `MouseInput` 时读 `NSApp.currentEvent` 的 `clickCount`（`kelp_platform::current_click_count`），和 Swift 外壳一样交给 Session；当前事件不是这个窗口的鼠标按下时读不到，回退 None，Session 按格子自己数。别的平台仍是 None。【实测】（`kelp-platform/tests/macos_click_count.rs`，进程内合成 NSEvent，不显示窗口）winit 0.30.13 在 `mouseDown:` 里同步分发 `MouseInput`，这时 `currentEvent` 就是从 NSApp 队列取出的这次按下；不从队列取、直接交给视图时读到 None。不显示的窗口经 `NSApp sendEvent:` 或窗口的 `sendEvent:` 都收不到合成的鼠标事件，所以测试跳过路由、把取出的事件直接交给视图的 `mouseDown:`，路由这一步【未验证】。【事实，读 winit 源码】winit 正在处理别的事件时（重入）会把这次推迟到之后分发，这时当前事件已经换了；Kelp 的事件处理里不开嵌套事件循环，【推断】碰不到。这同时修了另外两处：在没有焦点的 pane 上双击选词（第一下只切焦点，原先 winit 版的第二下被当成单击），以及两下之间跨过格子边界的双击。手动验证见 §7 第 25 项。
 - **状态文件**（kelp-f6 2026-10-21 定的方案，`state_file.rs`）：
   - 路径是 `$XDG_STATE_HOME/kelp/state.toml`，没设时是 `~/.local/state/kelp/state.toml`；`XDG_STATE_HOME` 不是绝对路径时按规范忽略。macOS 也一样，和配置走 XDG 一致。
   - 内容是第一行说明，加上 `[sidebar]` 下的 `width`（整数 pt）和 `collapsed`。
@@ -578,6 +578,12 @@ pub unsafe fn inline_text_field(ns_view, rect: Rect, font: InlineFieldFont, init
    - 用拼音输入法在输入框里打字，按回车选词：只是把字上屏，不提交；再按一次回车才提交；
    - 在输入框里打几个字后按 ⌘Z：撤销；⇧⌘Z：重做；Edit 菜单里 Undo、Redo 这时可用。改完 A 按回车、马上双击 B 开始改：Undo 是灰的，⌘Z 撤销不回 A 里打的字（进程内测试已覆盖，这里在真实窗口上再看一次）。不在改名时 Edit 菜单里两项是灰的，在终端里按 ⌘Z 不被菜单吃掉，和加这两项之前一样交给终端；
    - 【推断】未验证：设置窗口（SwiftUI）里的输入框按 ⌘Z、⇧⌘Z 能撤销、重做（Undo、Redo 只看 key 窗口的 first responder 是不是 NSText）。
+25. winit 前端的连击次数（§4.2 侧栏开关那一条）。用 `cargo run -p kelp-app`：
+   - 左侧布局下点侧栏开关，马上按住标题栏空白处拖：窗口跟着走（原先这一下被吞掉）；双击开关：只开关一次，窗口不缩放；
+   - ⌘D 分屏，焦点在右边，在左边 pane 的一个词上双击：焦点切到左边，这个词被选中；
+   - 在一个词上双击，两下之间手往旁边挪一点（不超过半个字宽，但跨过格子边界）：仍然选中词；
+   - 双击标题栏空白处：按系统设置缩放（或最小化、不动作），和改之前一样；
+   - 点侧栏开关或 tab，马上在网格上点一下；点分屏的分隔条，马上在紧挨着它的网格上点一下：都不当成双击选词。【未验证】AppKit 的 clickCount 跨区域会不会接着数；Session 拿到前端给的次数就照用，不看上一下点在哪里，所以接着数的话这里会选词（Swift 外壳也一样）。
 
 ## 8. 主题系统
 

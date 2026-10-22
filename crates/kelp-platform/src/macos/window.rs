@@ -148,6 +148,33 @@ pub unsafe fn titlebar_mouse_down(ns_view: NonNull<c_void>) {
     }
 }
 
+/// 这次鼠标按下的连击次数（`NSEvent.clickCount`），给 winit 前端用：winit 的 `MouseInput` 不带
+/// 它。winit 0.30.13 在 `mouseDown:` 里同步分发 `MouseInput`，这时 `NSApp.currentEvent` 就是
+/// 这次按下（`tests/macos_click_count.rs`）。
+///
+/// 当前事件不是 `ns_view` 所在窗口的鼠标按下时返回 None，调用方自己数：没有当前事件、事件不是从
+/// NSApp 的队列取出来的（直接调视图的 `mouseDown:`）、或者 winit 正在处理别的事件，把这次推迟到
+/// 之后再分发（这时当前事件已经换了，如果换成的恰好也是这个窗口的按下，读到的是它的次数）。
+///
+/// # Safety
+///
+/// `ns_view` 必须指向一个活着的 NSView。
+pub unsafe fn current_click_count(ns_view: NonNull<c_void>) -> Option<u8> {
+    let mtm = MainThreadMarker::new()?;
+    // SAFETY: 调用方保证。
+    let view = unsafe { view_ref(ns_view) };
+    let window = view.window()?;
+    let event = NSApplication::sharedApplication(mtm).currentEvent()?;
+    let down = matches!(
+        event.r#type(),
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+    );
+    if !down || event.window(mtm).as_deref() != Some(&*window) {
+        return None;
+    }
+    Some(event.clickCount().clamp(1, u8::MAX.into()) as u8)
+}
+
 /// 让窗口不再被"按住内容视图拖动"移走：给视图的类加上返回 NO 的 `mouseDownCanMoveWindow`。
 ///
 /// 透明标题栏加铺满内容时，标题栏区域里按下的视图如果 `mouseDownCanMoveWindow` 为 YES，按住
