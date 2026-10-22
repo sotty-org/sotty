@@ -690,7 +690,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - 系统开了"减少透明度"（辅助功能 → 显示）。
   - 实现：kelp-app 每轮 `about_to_wait` 读两样东西，结果交给 `Session::set_force_opaque`，没变时什么也不做：
     - 窗口的 styleMask 里有没有全屏（kelp-platform `in_native_fullscreen`）；
-    - "减少透明度"的缓存（`DisplayOptionsObserver::reduce_transparency`）。
+    - "减少透明度"的缓存（`DisplayOptionsObserver::reduce_transparency`）。同一个观察者也缓存"减弱动态效果"，给侧栏动画用（kelp-shell.md §4.3）。
   - 每轮不问系统。"减少透明度"在建观察者时读一次 `NSWorkspace.accessibilityDisplayShouldReduceTransparency`，之后只在 `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`（main queue）里更新。改这个设置时 Kelp 多半不在前台，通知同时负责叫醒事件循环。进出全屏时都有 Resized，事件循环会醒。
   - 退回期间改配置不切换；恢复以后用最新的配置。
 - **混合：帧缓冲存预乘 alpha**。

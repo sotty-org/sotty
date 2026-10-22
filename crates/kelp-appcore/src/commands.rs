@@ -7,7 +7,9 @@
 use kelp_core::{Key, Modifiers, NamedKey};
 
 use crate::pane_tree::{Direction, SplitDir};
-use crate::spec::{CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec};
+use crate::spec::{
+    CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec, TextAction,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -607,7 +609,6 @@ pub static COMMANDS: &[Command] = &[
             &[],
         ),
     ),
-    // ⌘⇧↩ 不装到菜单上（见 key_equivalent），走键盘路径。
     when(
         When::HasTab,
         cmd(
@@ -885,6 +886,10 @@ pub fn menu_bar() -> MenuBarSpec {
         .into_iter()
         .map(|(slot, title, role)| {
             let mut items = Vec::new();
+            if slot == M::Edit {
+                items.extend(text_edit_items());
+                items.push(MenuItemSpec::Separator);
+            }
             for (id, command) in COMMANDS
                 .iter()
                 .enumerate()
@@ -932,13 +937,26 @@ pub fn menu_bar() -> MenuBarSpec {
     }
 }
 
+/// Edit 菜单开头的 Undo、Redo：只给正在编辑的输入框（就地改名）用，不在命令表里。
+fn text_edit_items() -> [MenuItemSpec; 2] {
+    let item = |title: &str, action, key: &str, shift| MenuItemSpec::TextEdit {
+        title: title.to_owned(),
+        action,
+        shortcut: Some(KeyEquivalent {
+            key: key.to_owned(),
+            command: true,
+            shift,
+            option: false,
+            control: false,
+        }),
+    };
+    [
+        item("Undo", TextAction::Undo, "z", false),
+        item("Redo", TextAction::Redo, "Z", true),
+    ]
+}
+
 fn key_equivalent(chord: &Chord) -> Option<KeyEquivalent> {
-    // AppKit 按字符匹配 key equivalent，事件少了 Shift 也算命中（合成 NSEvent 实测："{" 加
-    // Shift 的项，不带 Shift 的 "{" 也触发）。Shift 改变不了的键装上去的话，不带 Shift 的
-    // 那个组合也被菜单吃掉：⌘⇧↩ 会连 ⌘↩ 一起拿走。这种不显示在菜单上，留给键盘路径。
-    if chord.key == ChordKey::Named(NamedKey::Enter) && chord.mods.contains(Modifiers::SHIFT) {
-        return None;
-    }
     let key = match chord.key {
         ChordKey::Char(c) => c.to_owned(),
         // AppKit 的功能键码位（NSPageUpFunctionKey 等）。
@@ -1047,7 +1065,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            edit,
+            edit[3..],
             [
                 Some(Action::Copy),
                 Some(Action::Paste),
@@ -1131,6 +1149,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 菜单栏上（包括应用菜单和 Edit 里的 Undo、Redo）没有两项用同一个快捷键。
+    #[test]
+    fn no_two_menu_items_share_a_key_equivalent() {
+        let spec = menu_bar();
+        let keys: Vec<_> = spec
+            .menus
+            .iter()
+            .flat_map(|m| &m.items)
+            .chain(&spec.app_items)
+            .filter_map(|item| match item {
+                MenuItemSpec::Command { shortcut, .. }
+                | MenuItemSpec::TextEdit { shortcut, .. } => shortcut.as_ref(),
+                MenuItemSpec::Separator => None,
+            })
+            .chain(spec.quit.1.as_ref())
+            .collect();
+        for (i, a) in keys.iter().enumerate() {
+            assert!(!keys[i + 1..].contains(a), "{a:?} is used twice");
+        }
+    }
+
+    /// Edit 菜单开头是 Undo（⌘Z）、Redo（⇧⌘Z），然后一条分隔线。
+    #[test]
+    fn edit_menu_starts_with_undo_and_redo() {
+        let spec = menu_bar();
+        let edit = &spec.menus[1].items;
+        let head: Vec<_> = edit[..2]
+            .iter()
+            .map(|item| match item {
+                MenuItemSpec::TextEdit {
+                    action,
+                    shortcut: Some(k),
+                    ..
+                } => (*action, k.key.as_str(), k.command, k.shift),
+                other => panic!("unexpected Edit menu item: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            head,
+            [
+                (TextAction::Undo, "z", true, false),
+                (TextAction::Redo, "Z", true, true),
+            ]
+        );
+        assert_eq!(edit[2], MenuItemSpec::Separator);
     }
 
     #[test]
@@ -1553,8 +1618,19 @@ mod tests {
             (down.key.as_str(), down.command, down.shift),
             ("D", true, true)
         );
-        // ⌘⇧↩ 不装到菜单上，免得 ⌘↩ 也被菜单吃掉
-        assert_eq!(mac_shortcut(Action::ZoomPane), None);
+        // ⌘⇧↩ 也装到菜单上。AppKit 不比 Shift，⌘↩ 不被它吃掉靠 kelp-platform 的
+        // KelpMainMenu 严格比较（tests/macos_menu.rs）。
+        let zoom = mac_shortcut(Action::ZoomPane).unwrap();
+        assert_eq!(
+            (
+                zoom.key.as_str(),
+                zoom.command,
+                zoom.shift,
+                zoom.option,
+                zoom.control
+            ),
+            ("\r", true, true, false, false)
+        );
     }
 
     /// ⌃⌘S，在 View 菜单里紧跟 Toggle Full Screen；按住不重复（不然会一直开开关关）。
@@ -1681,6 +1757,11 @@ mod tests {
                 title,
                 shortcut: Some(k),
                 ..
+            }
+            | MenuItemSpec::TextEdit {
+                title,
+                shortcut: Some(k),
+                ..
             } = item
             {
                 assert!(
@@ -1706,6 +1787,11 @@ mod tests {
                 if let Some(title) = menu_item_title(id, &look) {
                     assert_eq!(crate::test_util::title_style(title), Ok(()));
                 }
+            }
+        }
+        for item in menu_bar().menus.iter().flat_map(|m| &m.items) {
+            if let MenuItemSpec::TextEdit { title, .. } = item {
+                assert_eq!(crate::test_util::title_style(title), Ok(()));
             }
         }
     }

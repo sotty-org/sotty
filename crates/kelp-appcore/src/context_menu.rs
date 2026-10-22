@@ -62,7 +62,7 @@ fn title(item: Item, vertical: bool) -> &'static str {
     match item {
         Item::NewTab => "New Tab",
         Item::DuplicateTab => "Duplicate Tab",
-        Item::RenameTab => "Rename Tab…",
+        Item::RenameTab => "Rename Tab",
         Item::CloseTab => "Close Tab",
         Item::CloseOtherTabs => "Close Other Tabs",
         Item::CloseTabsAfter if vertical => "Close Tabs Below",
@@ -214,7 +214,7 @@ mod tests {
             [
                 "New Tab",
                 "Duplicate Tab",
-                "Rename Tab…",
+                "Rename Tab",
                 "-",
                 "Close Tab",
                 "Close Other Tabs",

@@ -27,7 +27,7 @@ pub use macos::{
     disable_automatic_window_tabbing, discard_marked_text, dock_badge, double_click_action,
     double_click_interval, extend_view, forget_view, glass_available, handle_terminate_requests,
     in_native_fullscreen, inline_text_field, keep_window_still_on_drag, key_window_is_elsewhere,
-    notice, observe_display_options, open_in_text_editor, pop_up_menu, reduce_motion,
-    reply_to_terminate, request_attention, set_dock_badge, set_tooltip, set_window_background,
-    terminate_pending, text_sheet, titlebar_metrics, titlebar_mouse_down,
+    notice, observe_display_options, open_in_text_editor, pop_up_menu, reply_to_terminate,
+    request_attention, set_dock_badge, set_tooltip, set_window_background, terminate_pending,
+    titlebar_metrics, titlebar_mouse_down,
 };
