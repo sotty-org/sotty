@@ -146,8 +146,8 @@ sequence = '传统键盘模式和 modifyOtherKeys 2 下按 Ctrl+Super（⌘⌃�
 ghostty = "什么都不发（macOS 上 Command 组合不编码文本，Super 不产生文本时整条不发）"
 alacritty = ""
 kelp = "own"
-reason = "kelp 不看 Super，照 Ctrl 编码：Ctrl+Super+A 发 ^A，非 ASCII 字符发 CSI code;13u，modifyOtherKeys 2 下发 CSI 27;13;code~。【推断】⌘ 组合在 Kelp 里多半先被菜单和快捷键截走，到内核的很少。要不要改成和 libghostty 一样不发，还没定。矩阵里 mod_sets 的 CW，只放过 libghostty 不发的组合"
-status = "open"
+reason = "kelp 不看 Super，照 Ctrl 编码：Ctrl+Super+A 发 ^A，非 ASCII 字符发 CSI code;13u，modifyOtherKeys 2 下发 CSI 27;13;code~。保留这个行为：【推断】⌘ 组合在 Kelp 里多半先被菜单和快捷键截走，到内核的很少；到达终端的少数情况下照 Ctrl 发，不比什么都不发差：CSI 形式的输出带着完整的修饰键（13 是 Ctrl+Super），^A 这类 C0 只剩 Ctrl（2026-10-22 orchestrator 定）。矩阵里 mod_sets 的 CW，只放过 libghostty 不发的组合"
+status = "decided"
 found_by = "keys.rs key_matrix_matches_ghostty（ac7 复查 bcd2878f 时提出）"
 
 [[divergence]]
