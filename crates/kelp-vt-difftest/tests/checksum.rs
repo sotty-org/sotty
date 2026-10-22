@@ -180,8 +180,6 @@ fn random_screen(rng: &mut Rng) -> String {
         let piece = match rng.below(16) {
             0..=4 => rng
                 .pick(&[
-                    // 不生成 U+00AD：后面跟组合字符时两边的 cluster 不同（差异清单
-                    // soft-hyphen-cluster）。
                     "a",
                     "Z",
                     " ",
@@ -196,6 +194,15 @@ fn random_screen(rng: &mut Rng) -> String {
                     "\u{1f600}",
                     "\u{ffff}",
                     "\u{10000}",
+                    // GCB 为 Control 的码点（有的占 1 格，有的宽 0）：后面的组合字符照样接上，
+                    // 和 libghostty 一样当 Other。
+                    "\u{ad}",
+                    "\u{fff9}",
+                    "\u{13430}",
+                    "\u{200b}",
+                    "\u{2060}",
+                    "\u{feff}",
+                    "\u{e0001}",
                     "abc def",
                     "\t",
                 ])
