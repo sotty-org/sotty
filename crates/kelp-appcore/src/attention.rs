@@ -126,7 +126,7 @@ impl<K: Copy + Eq + Hash> Attention<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tabs::TabList;
+    use crate::tabs::TabIds;
 
     struct World {
         ids: Vec<TabId>,
@@ -139,8 +139,8 @@ mod tests {
 
     impl World {
         fn new(n: usize) -> World {
-            let mut tabs = TabList::default();
-            let ids = (0..n).map(|_| tabs.open()).collect();
+            let mut tabs = TabIds::default();
+            let ids = (0..n).map(|_| tabs.alloc()).collect();
             World {
                 ids,
                 status: vec![None; n],

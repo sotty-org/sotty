@@ -357,7 +357,7 @@ impl Sheets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tabs::TabList;
+    use crate::tabs::TabIds;
 
     fn spec(title: &str) -> DialogSpec {
         DialogSpec {
@@ -391,8 +391,8 @@ mod tests {
     }
 
     fn two_tabs() -> (TabId, TabId) {
-        let mut tabs = TabList::default();
-        (tabs.open(), tabs.open())
+        let mut tabs = TabIds::default();
+        (tabs.alloc(), tabs.alloc())
     }
 
     #[test]

@@ -472,10 +472,10 @@ impl App {
         self.main_tx.send(MainMsg::InlineEditEnded { id, text });
     }
 
-    /// 活动 pane 的文字（Services、无障碍）。借一下 Session 拿到来源就放掉，读快照、锁内核都在
-    /// 借用之外。
-    pub fn view_text(&self) -> Option<std::rc::Rc<ViewText>> {
-        self.with_session(None, |s| Some(s.view_text()))
+    /// `win` 的活动 pane 的文字（Services、无障碍）。借一下 Session 拿到来源就放掉，读快照、锁内核
+    /// 都在借用之外。
+    pub fn view_text(&self, win: WindowId) -> Option<std::rc::Rc<ViewText>> {
+        self.with_session(None, |s| s.view_text(win))
     }
 
     /// `kelp_app_free` 之前：停掉后台的东西，之后不再叫醒 Swift。
