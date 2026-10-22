@@ -1915,7 +1915,14 @@ impl Session {
             | Action::ResetFontSize
             | Action::ReloadConfiguration
             | Action::OpenSettings => {
-                unreachable!("{action:?} is an app command; is_app sent it to perform_app")
+                // 走到这里是 is_app 和这份名单对不上。只是分派错了，照样执行；panic 会把正在
+                // 用的终端一起崩掉（winit 版）。
+                debug_assert!(
+                    false,
+                    "{action:?} is an app command; is_app should send it to perform_app"
+                );
+                warn!("{action:?} reached perform; running it as an app command");
+                self.perform_app(Some(win), action);
             }
             Action::NewTab => self.open_tab(win),
             Action::Close => {
