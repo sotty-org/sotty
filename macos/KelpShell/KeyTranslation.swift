@@ -130,6 +130,14 @@ enum KeyTranslation {
             isARepeat: event.isARepeat, keyCode: event.keyCode) ?? event
     }
 
+    /// fn（地球键）按下了。听写默认从它开始，不经过 keyDown，所以它也算一次按键开始。别的修饰键不算：
+    /// 切 tab 的 ⌘} 松开 ⌘ 时也有 flagsChanged，算的话 IME_CANCEL 之后 Rust 那层屏蔽马上就解除了
+    /// （afb 复查）。代价【推断】：听写的快捷键改成按两下 Control 或 Command 时不经过 fn，取消组字后
+    /// 紧接着这样听写，第一次的提交会被 Rust 丢掉。
+    static func isFunctionKeyPress(_ event: NSEvent) -> Bool {
+        event.type == .flagsChanged && event.keyCode == 0x3F && event.modifierFlags.contains(.function)
+    }
+
     /// 单个 C0 控制字符。组字期间输入法攒下的、或者按键自己的（⌃H 这类），属于输入法，不交给
     /// 终端（Ghostty 也这样做）。
     static func isControl(_ text: String?) -> Bool {

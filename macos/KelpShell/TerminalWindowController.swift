@@ -145,6 +145,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         text.withCString { kelp_window_ime_commit(handle, $0) }
     }
 
+    func keyBegan() {
+        guard let handle else { return }
+        kelp_window_key_began(handle)
+    }
+
     /// 本地 keyUp 监视器：这个窗口的 view 是第一响应者、按着 ⌘ 时，自己交给 view，返回 true
     /// （事件吞掉）；不按着 ⌘ 的返回 false，照常走。
     func takeCommandKeyUp(_ event: NSEvent) -> Bool {

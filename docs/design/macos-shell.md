@@ -330,6 +330,8 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - 恢复点放在 keyDown 开头，不用"下一次 `kelp_window_key`"：Swift 先 interpretKeyEvents 再调 `kelp_window_key`，新组字的第一下 setMarkedText 会被丢；输入法在 keyDown 里直接插入标点时 Swift 只调 commit、不调 `kelp_window_key`，屏蔽就一直不解除。
   - flagsChanged 起初每次都算恢复点，afb 复查时指出：IME_CANCEL 多半来自 ⌘T、⌘{、⌘}，松开 ⌘ 就解除的话 Rust 这层只挡住一百毫秒左右，按 Shift 让输入法上屏的残留字母还会进新 tab。改成只有 fn 按下（keyCode 0x3F 且带 `.function`）才算，由 Swift 判断，ABI 不变（kelp-f6 定，kelp-e2 提的写法）。
   - 代价【推断，没测】：不经过恢复点的插入在取消后第一次会被丢：字符检视器；听写快捷键改成按两下 Control 或 Command 时的听写。漏调 `key_began` 的后果是输入法的输入一直被丢，直到拿到焦点或鼠标按下。都写在头文件 `IME_CANCEL` 的注释里。kelp-e2 在手动清单里加两步：第三方输入法组字到一半按 ⌘} 切 tab；切 tab 后直接用字符检视器。
+  - Swift 侧（`TextInput.swift`、`TerminalView.swift`、`KeyTranslation.isFunctionKeyPress`）：`keyDownWithInputMethod` 在取到按键字段之后、`interpretKeyEvents` 之前调 `kelp_window_key_began`；`flagsChanged` 只在 fn 按下时调。
+    - 【实测】`testEachKeyBeginsBeforeTheInputMethodSeesIt`：keyDown 里的顺序是 began、预编辑、按键；只有提交的标点也先 began；fn 按下记一次；松开 fn、按下和松开 ⌘、按下 ⌃、按着 fn 时按 ⌘ 都不记；keyDown 以外的提交不记。变异 bar57 共 6 处，各自都让这个测试失败：keyDown 不调、调在 `interpretKeyEvents` 之后、flagsChanged 不调、任何 flagsChanged 都调、松开 fn 也调、按着 fn 时别的修饰键也调。【限制】窗口控制器里转给 `kelp_window_key_began` 的那行没有测试覆盖，原因同第三组。
   - 头文件里 Ghostty kitty 编码的引用补上 `key_encode.zig:225-232`（文字里有控制字符或开着 report_all 时走的分支，同样原样写出）。
   - Swift 侧（`macos/KelpShell/Dialog.swift`、`Runtime.swift`）：
     - 挂不上就当场回报（确认框按取消）：窗口不在屏幕上也没有最小化、挂着别人的 sheet、JSON 不对。回报传 app 句柄，不传窗口：窗口释放以后收起的 sheet 照样回报，Rust 发现 id 对应的窗口已经没了就丢掉；app 释放以后不再回报。
@@ -993,7 +995,8 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - dead key：用 U.S. International – PC 键盘，按 `'` 再按 `e`，出现 é。只装了 U.S. 的话改用右 Option：右⌥E 再按 E。配置把右 Option 也当 Alt 时跳过这一步。
   - 组字时切 tab（IME_CANCEL）：开两个 tab，在一个里用拼音打 `nihao`，不选候选，按切 tab 的快捷键。候选窗消失，两个 tab 里都没有出现"你好"或 `nihao`；回到原来的 tab 打字一切正常。粘贴也做一次：组字中按 ⌘V，组字被取消，只粘贴剪贴板的内容。这一步用来确认真实输入法在 `discardMarkedText` 期间有没有回调：有回调但被忽略时，结果和上面一样；如果某个 tab 里出现了被取消的文字，记下是哪个输入法。
   - 第三方输入法（搜狗、微信输入法，装了哪个用哪个）组字到一半时按 ⌘} 切 tab：被取消的文字不会落进新 tab，也不会留在原来的 tab。第三方输入法可能在 `discardMarkedText` 之后异步提交，这一步看的就是这种情况。
-  - 组字时切 tab 以后先不打字，直接用字符检视器插入一个 emoji：记下 emoji 有没有出现。【推断】Rust 要等到下一次按键（`kelp_window_key_began`）、窗口重新拿到焦点或者鼠标按下，才停止丢弃输入法的提交，所以这一次插入可能被丢掉。这是已知的代价，比被取消的字落进别的 tab 轻；`key_began` 接上以后才有这个行为。
+  - 组字时切 tab 以后先不打字，直接用字符检视器插入一个 emoji：记下 emoji 有没有出现。【推断】Rust 要等到下一次按键（`kelp_window_key_began`）、窗口重新拿到焦点或者鼠标按下，才停止丢弃输入法的提交，所以这一次插入可能被丢掉。这是已知的代价，比被取消的字落进别的 tab 轻。
+  - 听写（系统设置里打开了的话）：组字时切 tab 以后先不打字，直接按 fn 听写，说的话出现在新 tab 里。再把听写快捷键改成"按两下 Control"做一次：【推断】第一次听写的文字会被丢，记下实际结果。
   - 长按字母：在提示符后按住 `a` 两秒，连续打出一串 `a`，不弹重音字符的选择框。
   - ⌘ 组合键松开：`printf '\e[>3u'; cat -v` 打开 kitty 键盘协议（报告按下和松开），按一下 ⌘J，应该看到两段序列，第二段带 `:3`（松开）；⌃C 结束后跑 `printf '\e[<u'` 恢复。【待验证】⌘J 没有被 Kelp 占用。
 

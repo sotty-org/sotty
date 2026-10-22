@@ -10,6 +10,9 @@ extension TerminalView: NSTextInputClient {
     /// 一次 keyDown：先让输入法看，再按它做了什么决定交给 Rust 的是按键、提交，还是什么也不交。
     func keyDownWithInputMethod(_ event: NSEvent) {
         guard var fields = KeyTranslation.fields(for: event) else { return }
+        // 先告诉 Rust 一次按键开始了，再交给输入法：IME_CANCEL 之后 Rust 丢掉输入法的文字直到这里，
+        // 这次按键里的预编辑和提交（标点直接插入时只有提交）都在后面。
+        input?.keyBegan()
         let markedBefore = !markedText.isEmpty
         keyTextAccumulator = []
         interpret(KeyTranslation.translationEvent(for: event))
@@ -68,8 +71,8 @@ extension TerminalView: NSTextInputClient {
 
     /// IME_CANCEL：Rust 已经清掉了预编辑。让输入法丢掉组字；这期间它同步回调的 setMarkedText、
     /// insertText 属于被取消的组字，交给 Rust 会落进切换后的 tab，所以都忽略。只挡得住同步回调：
-    /// 输入法在 discardMarkedText 返回以后才异步提交的，要靠 Rust 那一层（IME_CANCEL 之后丢掉
-    /// 输入法的文字，直到下一次 kelp_window_key_began），那一层等 key_began 接上以后才有。
+    /// 输入法在 discardMarkedText 返回以后才异步提交的，靠 Rust 那一层：IME_CANCEL 之后丢掉
+    /// 输入法的文字，直到下一次 keyBegan（kelp_window_key_began）、鼠标按下或者窗口拿到焦点。
     func cancelComposition() {
         imeSuppressed = true
         discardMarkedText()
