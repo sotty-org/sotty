@@ -693,6 +693,16 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     - "减少透明度"的缓存（`DisplayOptionsObserver::reduce_transparency`）。同一个观察者也缓存"减弱动态效果"，给侧栏动画用（kelp-shell.md §4.3）。
   - 每轮不问系统。"减少透明度"在建观察者时读一次 `NSWorkspace.accessibilityDisplayShouldReduceTransparency`，之后只在 `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`（main queue）里更新。改这个设置时 Kelp 多半不在前台，通知同时负责叫醒事件循环。进出全屏时都有 Resized，事件循环会醒。
   - 退回期间改配置不切换；恢复以后用最新的配置。
+- **从透明回到不透明晚一帧切**（a5b 复查提出，2026-10-22）：
+  - 【推断】屏上那一帧的默认背景是预乘过的半透明色。layer 的 opaque 随 CA 事务生效，可能比新的一帧先到，这时那一帧被当成不透明合成，暗一帧。窗口的 opaque 也一样。配置改回 1、进原生全屏、打开"减少透明度"都会这样。
+  - 做法和玻璃侧栏的开关一样（§7.7），隔一帧：
+    - 改的当下：渲染器的不透明度改成 1，但用 `see_through` 撑住 surface 的非 Opaque 模式；不发窗口背景，模糊留着；要一帧。
+    - 第一帧按不透明画（alpha 是 1），layer 和窗口还是非 opaque，再要一帧。
+    - 第二帧开头切：surface 回到 Opaque，发窗口背景（opacity 1），撤掉模糊。
+  - 反过来变透明时，屏上那一帧本来就不透明，被当成非 opaque 合成也一样，所以当场切。
+  - 【实测】离屏测试 `going_opaque_draws_one_opaque_frame_before_the_layer_turns_opaque`（真的 CAMetalLayer）：改动前，改回 1 的当下 layer 就是 opaque、窗口背景已经发出，测试失败。会不会真的暗一帧，取决于合成器，离屏看不到，交给手动看。
+  - 【实测】6 个变异都被抓到：当场切、不要下一帧、切的那一帧不发窗口背景、模糊不留、`see_through` 不看这个状态、第一帧就切。
+  - 手动验收：`background_opacity` 在 0.5 和 1 之间来回改（存配置文件），以及进出原生全屏、开关"减少透明度"，看切回不透明的那一下有没有一帧变暗。
 - **混合：帧缓冲存预乘 alpha**。
   - 所有管线都用 `PREMULTIPLIED_ALPHA_BLENDING`，清屏色写成 (bg × a, a)。文字按覆盖率 c 画上去以后，像素是 (fg·c + bg·a·(1−c), c + a·(1−c))。合成器按预乘公式叠到桌面 D 上，得到 fg·c + (1−c)·(bg·a + D·(1−a))，正好是"文字画在半透明背景上"，边缘不发黑也不发白。
   - 【推断，依据是 Core Animation 按预乘 alpha 合成 layer 内容】wgpu 的 "PostMultiplied" 在 Metal 上实际按预乘合成，和我们写进去的数据对得上。别的平台的 PostMultiplied 可能真是直通 alpha，所以只在 macOS 上接受它。
