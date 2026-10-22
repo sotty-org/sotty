@@ -1,0 +1,15 @@
+[package]
+name = "esctest-runner"
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+# 独立项目，不在根 workspace 里（根 workspace 排除了 experiments/）。
+[workspace]
+
+[dependencies]
+kelp-vt = { path = "../../crates/kelp-vt" }
+kelp-core = { path = "../../crates/kelp-core" }
+libc = "0.2"
+alacritty_terminal = { version = "0.26.0", default-features = false }

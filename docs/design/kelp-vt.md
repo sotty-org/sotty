@@ -336,7 +336,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | DSR、DECXCPR | P0 | |
 | XTWINOPS 14/16/18（像素和格子尺寸） | P1 | 需要 app 提供 cell 的像素尺寸（`resize` 会带上） |
 | XTGETTCAP（`DCS + q`）、DECRQSS（`DCS $ q`：`m`、`r`、` q`、`s`） | P1 | 已实现（`terminal/dcs.rs`、`tcap.rs`）。XTGETTCAP 的名单和理由见 `docs/research/terminfo.md` §2.3，不认识的名字不回。DECRQSS 和 libghostty 逐字一致（`kelp-vt-difftest/tests/dcs.rs`，其中随机 SGR 500 例）；不认识的设置回 `DCS 0 $ r ST`，超过两个字节的不回 |
-| DECRQCRA（矩形校验和）、XTCHECKSUM（`CSI Ps # y`） | P1，测试用 | 已实现（`terminal/checksum.rs`，移植自 Ghostty 的 `xt_checksum.zig`，MIT）。**esctest 靠它读回屏幕内容**。默认不应答，`Terminal::set_checksum_reports(true)` 打开：程序能一格一格地算校验和，把屏幕上别的程序的输出读回去。关着时 XTCHECKSUM 也忽略；RIS、DECSTR 把算法恢复成 DEC 的。和 libghostty 逐字一致（`kelp-vt-difftest/tests/checksum.rs`：手写用例、common 的屏幕各试 32 种算法、随机屏幕 2000 例）。没有 DECSCA，受保护属性（+0x04）不加 |
+| DECRQCRA（矩形校验和）、XTCHECKSUM（`CSI Ps # y`） | P1，测试用 | 已实现（`terminal/checksum.rs`，移植自 Ghostty 的 `xt_checksum.zig`，MIT）。**esctest 靠它读回屏幕内容**。默认不应答，`Terminal::set_checksum_reports(true)` 打开：程序能一格一格地算校验和，把屏幕上别的程序的输出读回去。关着时 XTCHECKSUM 也忽略；RIS、DECSTR 把算法恢复成 `Terminal::set_checksum_default` 设的值（相当于 xterm 的 `checksumExtension` 资源，默认 0，即 DEC 的算法；esctest 运行器设成 23）。和 libghostty 逐字一致（`kelp-vt-difftest/tests/checksum.rs`：手写用例、common 的屏幕各试 32 种算法、随机屏幕 2000 例）。没有 DECSCA，受保护属性（+0x04）不加 |
 
 所有应答都放在 `reply/` 模块里，每条都有单元测试（agent-cli-integration §6.11 的要求）。
 
@@ -510,7 +510,7 @@ pub enum TermEvent {
 |---|---|
 | vt-bench | 6 个合成负载（`gen.rs`，固定种子） |
 | 录制会话 | PTY 录制器由 orchestrator 负责（handoff §6），要能应答 `OSC 7501;?`。至少录 Claude Code、Codex、vim、less、htop、tmux、git log、`cargo build`、`ls --color`，各录 2 段以上，覆盖 resize |
-| esctest2 | 需要一个 headless 运行器：`kelp-vt-headless` 在 PTY 里跑命令，把输出喂给 kelp-vt 并应答查询（包括 DECRQCRA）。alacritty 也接上同一个运行器，得到通过率基线 |
+| esctest2（GPL-2.0，只当外部程序运行） | `experiments/esctest-runner`：在 PTY 里跑 esctest，输出喂给 kelp-vt 或 alacritty_terminal，应答写回；每个测试单独一个 esctest 和一个新内核，免得前一个测试没读走的应答把后面的带坏。用法和设置见它的 README。【事实】2026-10-22，esctest2 2798f12、567 个测试：kelp 通过 281，alacritty 通过 117；alacritty 通过而 kelp 没通过的只有 DECID（ESC Z）。kelp 失败的 245 个里，70 个用到 DECSLRM，29 个是没实现的矩形操作和 DECIC/DECDC |
 | vttest | 用脚本模拟按键走完各个菜单，每一屏导出截图（文本加属性的 HTML），人工检查后存为 golden |
 | fuzz 找到的最小化用例 | 全部转成回归测试 |
 
@@ -596,6 +596,7 @@ cargo-fuzz（libFuzzer）的目标：
 | 10 | 【已知问题】kitty 图片在局部滚动区（DECSTBM）里不跟着内容调整 | 【事实】libghostty 在有边距的 index、SU/SD 前后调用 `scrollMarginsBegin` 调整摆放（Terminal.zig kittyScrollMarginsBegin）；kelp 的摆放按行的稳定编号记，局部滚动区原地转动时不动，从第 1 行开始、推进 scrollback 时，锚在滚动区下面的图片会显示到上面一行。【事实】复查员在 1ff0ed5d 上实测：滚动区下面状态栏那一行上的 kitty 摆放，LF 一次以后显示到了上面一行 | 和 reflow 的 R-26（kitty placeholder 跟着折行）一起排 |
 | 11 | reflow 的已知差异和没覆盖到的（方案文档 §4.4、§4.5、§5） | 【事实】已知差异：libghostty 修剪掉视口 pin 所在的页时，可能把视口改成 `.top`，kelp 保持 `Pin`。【推断】只在很极端的 resize 序列里才看得出来。【已核对】kelp 的 LF 区域滚动挪视口 pin 时有一处和 libghostty 不同：滚动区的顶行正好是 libghostty 某一页的第一行、视口 pin 在这一行上时，libghostty 不挪 pin，只把列改成 0（Scr:1403，`p.y == 0`）；kelp 不知道 libghostty 的页怎么分，只在整个屏幕的第一行上这样做，别处照样往上挪一行。【推断】要 resize 之后视口停在回看位置、程序又在 DECSTBM 区域里滚动，并且碰上页边界才看得出来。【已做，2026-10-22】按词选的选区原先只在本行内扩展，被 reflow 折到两行时比 libghostty 短；现在和 libghostty 一样沿软换行扩展、选的时候定下两端，difftest `tests/words.rs` 比较扩展以后的两端（有意不同的见差异清单 `word-select-*`）。【事实】R-26（kitty placeholder 跟着折行）没写，差分框架里没有 kitty 图片的比较 | M3 收尾时一起看 |
 | 12 | 【长期】scrollback 有效率接近 100%（第 9 项没解决的部分） | 两个方向，都改动大：(e) 像 libghostty 那样让活动区可以跨两页，换页时一行都不用搬，但所有"活动区在最后一页"的假设都要改（`row_index`、`active_base`、`tail_mut` 的调用方）；(f) 历史页按每行的实际长度（`Row.len`）紧凑存，普通输出的行比屏幕窄得多，能多装好几倍，但 scrollback 里的行有时会被原地改写（例如清提示符），复杂度高 | 长期，未排期 |
+| 13 | 【已知问题】`measure_text` 碰到 C0 控制字符时不清 `tail` | 【已核对，读 `terminal/measure.rs`】控制字符只并进最后一个簇，`tail` 还是控制字符前那个码点的断字上下文。所以 `"a\n\u{301}"` 里的 U+0301 会越过 `\n` 接到 `a` 的簇上（GB9 不断开，宽度按 `Join::Keep` 不变），三个码点算成一个宽 1 的簇。【推断】只影响预编辑里簇的边界，总宽度不变；预编辑里出现换行加组合字符的情况很少 | 和预编辑的下一次改动一起修 |
 
 ---
 
