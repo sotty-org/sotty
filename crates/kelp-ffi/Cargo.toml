@@ -11,6 +11,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 env_logger = "0.11.11"
+kelp-alloc = { path = "../kelp-alloc" }
 kelp-appcore = { path = "../kelp-appcore" }
 kelp-core = { path = "../kelp-core" }
 # 效果里的矩形是 kelp-render 的 ui::Rect。
