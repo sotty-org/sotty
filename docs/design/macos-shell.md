@@ -946,6 +946,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - 有任务在跑时切到别的 app，从 Dock 右键 Quit：Kelp 来到前台再问；Quit 退出，Cancel 照常运行。
   - 最后一个 tab 里 `exit`：app 退出。
   - 一边跑 `while :; do date; sleep 0.2; done`，一边做下面的事，输出都照常刷新：拖 tab 栏空白处移动窗口；打开菜单停在那里；拖窗口边缘改大小。
+  - 快速单击 tab 栏空白处几次：窗口不会粘在鼠标上跟着走。【推断，kelp-f6】拖动放到了下一轮（§3 第二组的 Swift 侧），快速单击时，下一轮执行时 mouseUp 可能已经进了队列，performDrag 拿到的是过时的 mouseDown。推断这只会让这次拖动不发生，没有别的后果，这一步顺带确认。
   - 挂着粘贴确认（粘贴多行文字）时按 ⌘Q：粘贴确认收起，换成退出确认，不会被直接答成不退。
   - 挂着关 tab 的确认时，让这个 tab 自己结束（另开终端 `pkill -f "sleep 600"`）：sheet 跟着收起，app 照常可用。
   - 挂着确认时点红色关闭按钮：不会再叠一个确认，也不会卡住。
