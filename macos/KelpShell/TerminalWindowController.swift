@@ -202,6 +202,23 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         return text.ptr == nil ? nil : Clipboard.string(text)
     }
 
+    func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool {
+        guard let handle else { return false }
+        // 文件系统表示只在闭包里有效：各拷一份 C 字符串，调完释放。路径里不会有 NUL。
+        let copies = urls.map { $0.withUnsafeFileSystemRepresentation { $0.flatMap { strdup($0) } } }
+        defer { copies.forEach { free($0) } }
+        let paths = copies.map { UnsafePointer($0) }
+        return paths.withUnsafeBufferPointer {
+            kelp_window_drop_files(handle, point.x, point.y, $0.baseAddress, $0.count)
+        }
+    }
+
+    /// 文字里有 NUL 时 withCString 会在那里截断（C 字符串），拖进来的文字里几乎不会有，不另外处理。
+    func dropText(_ text: String, at point: CGPoint) -> Bool {
+        guard let handle else { return false }
+        return text.withCString { kelp_window_drop_text(handle, point.x, point.y, $0) }
+    }
+
     /// 本地 keyUp 监视器：这个窗口的 view 是第一响应者、按着 ⌘ 时，自己交给 view，返回 true
     /// （事件吞掉）；不按着 ⌘ 的返回 false，照常走。
     func takeCommandKeyUp(_ event: NSEvent) -> Bool {

@@ -31,6 +31,9 @@ protocol TerminalInput: AnyObject {
     var hasSelection: Bool { get }
     /// 选区的文字，没有时 nil。可能有密码之类，不要写进日志。
     func selectionText() -> String?
+    /// 拖放（Drop.swift）：文件或文字在 point 松开。返回粘了没有（挂上了确认也算）。
+    func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool
+    func dropText(_ text: String, at point: CGPoint) -> Bool
 }
 
 final class TerminalView: NSView {
@@ -56,6 +59,7 @@ final class TerminalView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
+        registerForDraggedTypes(DropContent.types)
         // 内容全由 Metal 画，AppKit 不用重画 layer；新尺寸的帧画出来之前旧帧贴左上角，不拉伸
         // （和 Rust 设的 contentsGravity 一致）。
         layerContentsRedrawPolicy = .never
@@ -195,8 +199,12 @@ final class TerminalView: NSView {
     /// 事件的位置，换成原点在左上角。view 不翻转（isFlipped 为 false）：标题栏几何
     /// （TerminalWindowController.titlebarMetrics）和这里的换算都按不翻转写。
     func point(of event: NSEvent) -> CGPoint {
-        let p = convert(event.locationInWindow, from: nil)
-        return CGPoint(x: p.x, y: bounds.height - p.y)
+        topLeft(convert(event.locationInWindow, from: nil))
+    }
+
+    /// view 坐标换成原点在左上角、y 向下。
+    func topLeft(_ p: NSPoint) -> CGPoint {
+        CGPoint(x: p.x, y: bounds.height - p.y)
     }
 }
 

@@ -210,4 +210,24 @@ final class RuntimeTests: XCTestCase {
         XCTAssertFalse(Runtime.isElsewhere(terminal, terminals: [terminal]))
         XCTAssertTrue(Runtime.isElsewhere(other, terminals: [terminal]))
     }
+
+    // MARK: 拖放
+
+    /// 路径数组和文字交给真库，Rust 当场拷走。没开 tab（没有 pane），Rust 什么都不粘、返回 false；
+    /// 这里看的是 C 数组和字符串的生命周期对不对（debug 构建的 Rust 读坏指针会崩），以及超过上限、
+    /// 太长、不是 UTF-8 的路径照样交得过去。
+    func testDropsReachTheLibrary() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        let at = CGPoint(x: 10, y: 10)
+        let latin1: [CChar] = [0x2F, 0x74, 0x6D, 0x70, 0x2F, -0x19, 0]  // "/tmp/" 加 0xE7
+        let odd = URL(fileURLWithFileSystemRepresentation: latin1, isDirectory: false, relativeTo: nil)
+        XCTAssertFalse(controller.dropFiles([URL(fileURLWithPath: "/tmp/a b"), odd], at: at))
+        XCTAssertFalse(controller.dropFiles((0..<1100).map { URL(fileURLWithPath: "/tmp/\($0)") }, at: at))
+        XCTAssertFalse(controller.dropFiles([URL(fileURLWithPath: "/" + String(repeating: "x", count: 1100))], at: at))
+        XCTAssertFalse(controller.dropFiles([], at: .zero))
+        XCTAssertFalse(controller.dropText("echo dropped\n", at: at))
+        runtime.tick()
+        XCTAssertEqual(runtime.windows.count, 1)
+    }
 }

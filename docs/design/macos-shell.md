@@ -423,6 +423,15 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - 两个函数返回 bool：粘了（有风险、挂上了确认也算）返回 true；被拒、确认开着、pane 已退出返回 false。Swift 的 `performDragOperation` 照它返回。
   - `$'…'` 的转义只保证 POSIX 类 shell（bash、zsh、ksh）。
   - 第一版不收只有图片数据的拖放和 file promise。【推断】file promise 以后可以由 Swift 先接到临时目录，再走 `drop_files`；纯图片数据可以复用 ⌘V 存图片那条路。
+  - Swift 侧（`macos/KelpShell/Drop.swift`，2026-10-22）：
+    - `TerminalView` 注册 `.fileURL` 和 `.string`。`draggingEntered`、`draggingUpdated` 只看类型，不读内容：有文件 URL，或者有文字并且不是 file promise 时返回 `.copy`，否则返回 `[]`。
+    - `performDragOperation` 才读内容：有文件 URL 就只交文件，否则交第一项文字。空文字不交；只有图片数据的不交；file promise 连带它的文字也不交，因为那段文字多半是文件名，粘进去不是用户想要的。坐标换成原点在左上角，返回 Rust 的结果。
+    - 路径用 `withUnsafeFileSystemRepresentation` 取，各拷一份 C 字符串，调完释放。
+    - 【实测】macos-test 71 passed, 0 failed。
+      - `TerminalViewTests` 用私有 pasteboard 和一个只实现了 pasteboard、位置两样的 `NSDraggingInfo`，覆盖这些情况：文字、Finder 文件（同时带文字）、浏览器链接（URL 加文字）、只有图片、file promise 带文字、空文字、空 pasteboard、Rust 返回 false。
+      - `RuntimeTests` 把路径数组和文字交给真库：超过 1024 个、太长、不是 UTF-8 的都交得过去，没有 pane 时返回 false。
+      - 变异 bar59 共 11 处，各自都有测试失败。
+    - 【限制】真的拖动（系统的拖动会话、指针上的 + 号、拖到后台窗口）进程内做不了，放进 §5.2。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
 
@@ -1148,6 +1157,14 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - 标题栏：拖 tab 栏空白处能移动窗口；双击空白处按系统设置缩放（或最小化）。
 - shell integration：`print -r -- $KELP_SHELL_INTEGRATION $KELP_BIN_DIR` 两个都有值；`kelp --help` 能跑。
 - 外观：主题跟随系统时，切换系统的浅色和深色，Kelp 跟着变。
+- 拖放（ABI 6）：
+  - 从 Finder 拖一个文件到提示符上松开：粘进完整路径，不自动回车。再拖几个文件，其中一个文件名带空格：路径之间用空格分开，文件名里的空格前有反斜杠。
+  - 分屏以后拖到不是焦点的那个 pane 上：粘进松手处的 pane，焦点留在原来的 pane。
+  - 从浏览器的地址栏或页面上拖一个链接进来：粘进链接的地址。【待验证】如果某个浏览器拖链接时只带 URL、不带文字，指针不会带 + 号，记下是哪个浏览器。
+  - 从别的 app（备忘录、浏览器）拖一段文字进来：文字粘进去。拖多行文字、并且没开 bracketed paste 时（比如在 `cat` 里），先挂确认 sheet。
+  - 拖到 Kelp 上方时指针带 + 号；从 Mail 拖附件、从照片拖照片时不带，松开后什么也不粘。从浏览器拖一张图片：记下粘进了什么（【推断】浏览器通常同时带图片地址的文字，会粘进地址）。
+  - Kelp 在后台时从 Finder 拖文件进去：照样粘进去。记下 Kelp 有没有跳到前台（【推断】不会：Swift 和 Rust 都不激活 app）。
+  - 就地改 tab 名字时拖一段文字到输入框上：文字进输入框，不进终端。
 - 退出和关窗（第二组）：
   - 空闲时 ⌘Q：直接退出，不问。
   - 跑 `while :; do date; sleep 1; done`，按 ⌘Q：窗口上挂出确认 sheet（不是屏幕中间的对话框）；sheet 开着时 `date` 的输出照常刷新（modalPanel mode 下 tick 在跑）；Esc 取消、回车不确认；点 Cancel 后照常运行，再 ⌘Q 点 Quit 后退出。
