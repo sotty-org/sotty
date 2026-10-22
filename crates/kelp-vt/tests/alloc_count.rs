@@ -237,6 +237,9 @@ fn mouse_encoding_does_not_allocate() {
         ("\x1b[?1003h\x1b[?1005h", ev(Move { button: None }, none)),
         ("\x1b[?1003h", ev(Move { button: None }, none)),
         ("\x1b[?9h", ev(Press(left), none)),
+        ("\x1b[?1000h\x1b[?1006h", ev(Wheel { x: -2, y: 0 }, none)),
+        // X10 跟踪不报松开：在编码之前返回，也不分配。
+        ("\x1b[?9h", ev(Release(left), none)),
     ];
     let mut out = Vec::with_capacity(64);
     let mut bad = Vec::new();
@@ -247,7 +250,8 @@ fn mouse_encoding_does_not_allocate() {
         let n = count(|| {
             t.encode_mouse(ev, &mut out);
         });
-        assert!(!out.is_empty(), "{mode:?} {ev:?} 没有编码");
+        let x10_release = *mode == "\x1b[?9h" && matches!(ev.kind, Release(_));
+        assert_eq!(out.is_empty(), x10_release, "{mode:?} {ev:?}：{out:?}");
         if n != 0 {
             bad.push(format!("{mode:?} {:?} {:?}：{n} 次", ev.kind, ev.mods));
         }

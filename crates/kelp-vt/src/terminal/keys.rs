@@ -297,21 +297,29 @@ fn encode_kitty(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
     let report_event = events && (event_type != 1 || letter_final);
 
     let (mut shifted, mut base) = (None, None);
-    if final_byte == b'u' && flags & REPORT_ALTERNATES != 0 && func.is_none() {
-        // 和 libghostty 一致：Shift 按着且产生了文本时报 shifted key（等于键码时省略）；
-        // 有修饰键、又没有 shifted key 时才报 base layout key（等于键码时省略）。
-        shifted = match text.and_then(|t| t.chars().next()) {
-            Some(c) if mods.contains(Modifiers::SHIFT) && c as u32 != code => Some(c as u32),
-            _ => None,
-        };
-        base = match ev.base_layout {
-            Some(b)
-                if shifted.is_none() && text.is_none() && !mods.is_empty() && b as u32 != code =>
-            {
-                Some(b as u32)
+    if final_byte == b'u'
+        && flags & REPORT_ALTERNATES != 0
+        && func.is_none()
+        && code >= 0x20
+        && code != 0x7f
+    {
+        // 和 libghostty 的行为一致：base layout key 等于键码时省略。有文本时，Shift 按着、
+        // 首字符又不等于键码就报 shifted key；文本只有一个字符、并且不等于 base 时才报 base。
+        // 没有文本（例如松开）时只看 base。
+        let b = ev.base_layout.map(|b| b as u32).filter(|&b| b != code);
+        match text {
+            Some(t) => {
+                let mut chars = t.chars().map(|c| c as u32);
+                let first = chars.next();
+                if mods.contains(Modifiers::SHIFT) && first != Some(code) {
+                    shifted = first;
+                }
+                if chars.next().is_none() && first != b {
+                    base = b;
+                }
             }
-            _ => None,
-        };
+            None => base = b,
+        }
     }
     let text_field = if all
         && flags & REPORT_TEXT != 0
@@ -525,6 +533,18 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
     }
 
     if ctrl && let Some(c) = base {
+        // 非拉丁布局（俄语等）的字母键：只按着 Ctrl（Alt 另加 ESC 前缀）时，按物理键在 US 布局下
+        // 的字母算控制字节，Ctrl+С 才是 ^C（和 libghostty 一致）。
+        let c = match ev.base_layout {
+            Some(us)
+                if !c.is_ascii()
+                    && us.is_ascii_alphabetic()
+                    && mods - Modifiers::ALT == Modifiers::CTRL =>
+            {
+                us
+            }
+            _ => c,
+        };
         // Ctrl+Shift+? 是 DEL（libghostty 和 xterm 都这样）。
         let produced = ev.logical_char().unwrap_or(c);
         if produced == '?' {
