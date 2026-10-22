@@ -11,10 +11,11 @@
  *   队尾，由同一次派发接着取完，不会嵌套派发。
  * - 同步回调（clipboard_*）在 Rust 借用内部状态期间调用：里面不能调回 kelp_*，也不能转
  *   run loop。debug 构建检测到就 panic。只往队列里发消息的几个例外，任何回调里都可以调：
- *   kelp_dialog_result、kelp_sheet_ended、kelp_app_command、kelp_app_context_command、
- *   kelp_inline_edit_ended，以及 kelp_string_free。
+ *   kelp_dialog_result、kelp_sheet_ended、kelp_app_command、kelp_window_command、
+ *   kelp_app_context_command、kelp_inline_edit_ended，以及 kelp_string_free。
  * - 句柄：只往队列里发消息的函数传 app（kelp_app_t）和 id，作用在某个窗口上的同步调用才传
- *   window（kelp_window_t）。这样窗口释放以后迟到的回报（sheet 的完成回调等）不会用到已经
+ *   window（kelp_window_t）。例外是 kelp_window_command：菜单命令是在窗口还活着时同步发出的，
+ *   它只取窗口的 id 放进消息。这样窗口释放以后迟到的回报（sheet 的完成回调等）不会用到已经
  *   释放的窗口句柄；id 对应的窗口已经不在时 Rust 丢掉，记 debug（这是预期的路径）。
  * - 传进来的指针（字符串、结构体）只在这次调用期间有效，Rust 要用会自己拷贝。效果里的指针只在
  *   这次 effect 回调期间有效。
@@ -33,7 +34,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 10
+#define KELP_ABI_VERSION 11
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -90,7 +91,7 @@ typedef enum {
     /* app：退出（已经问过了）。Swift 在下一轮 run loop 调 NSApp.terminate（kelp_app_free 不能在
      * 派发中调）：kelp_app_should_terminate 这时返回 NOW，不会再问一次；
      * applicationWillTerminate 里先 kelp_window_free 全部窗口，再 kelp_app_free。
-     * 第 1 阶段只有一个窗口，最后一个 tab 退出时发的是它，不是 CLOSE_WINDOW。 */
+     * 只剩一个窗口时，关掉它（最后一个 tab 退出、红灯）发的是它，不是 CLOSE_WINDOW。 */
     KELP_EFFECT_QUIT = 2,
     /* app：把 app 带到前面（系统发起的退出要确认时）。 */
     KELP_EFFECT_ACTIVATE = 3,
@@ -180,7 +181,10 @@ typedef enum {
      * 窗口失焦、切 tab、tab 栏的布局变了、执行了命令、在 view 上按下鼠标。Swift 只处理
      * Return、Tab、Esc 和输入框失去 first responder，不要自己监听 resignKey，免得两边都提交。 */
     KELP_EFFECT_END_INLINE_EDIT = 24,
-    KELP_EFFECT_CLOSE_WINDOW = 25,     /* 预留，多窗口（4b）时用 */
+    /* 窗口：关掉这个窗口（已经问过了，tab 和 pane 已经关了）。还有别的窗口时才发，最后一个
+     * 窗口发 QUIT。Swift 在效果回调里先 kelp_window_free，再 close()（windowShouldClose: 不会
+     * 再来）。 */
+    KELP_EFFECT_CLOSE_WINDOW = 25,
     /* 下面三个只在 KELP_CHROME_NATIVE 时发（原生 tab 栏和侧栏，macos-shell.md §3.6 第 4a 阶段）。
      * 窗口：tab 列表。data.string：UTF-8 的 JSON，只在这次回调期间有效：
      *   {"active": 5 或 null,
@@ -203,6 +207,12 @@ typedef enum {
      * 预填 TABS_CHANGED 里它的标题。双击 tab 改名由 Swift 自己开始，不经过这里。结束见
      * kelp_tab_rename。 */
     KELP_EFFECT_BEGIN_TAB_RENAME = 28,
+    /* app：开一个新窗口（菜单的 New Window，没有窗口时的 New Tab）。data.id 是 seed，建窗口时
+     * 原样放进 kelp_window_config_s.seed：Rust 按它决定新窗口里先放什么。不能在这个效果回调里
+     * 调 kelp_window_new（派发中被调回时 flush 直接返回，外观效果要等返回以后才发）：排到下一轮
+     * run loop 再建。29 原来留给 4a-6 的 BEGIN_PANE_DRAG，它还没合进来，先给了 NEW_WINDOW
+     * （kelp-f6 定），BEGIN_PANE_DRAG 用下一个空号。 */
+    KELP_EFFECT_NEW_WINDOW = 29,
 } kelp_effect_tag_e;
 
 typedef enum {
@@ -445,7 +455,7 @@ typedef enum {
 
 /*
  * applicationShouldTerminate: 里调，返回值照着回 NSApplicationTerminateReply。Dock 的 Quit、
- * 注销、关机走这里。⌘Q 不走这里：菜单的 Quit 和别的菜单项一样调 kelp_app_command，Rust 问过
+ * 注销、关机走这里。⌘Q 不走这里：菜单的 Quit 和别的菜单项一样调 kelp_window_command（或 kelp_app_command），Rust 问过
  * 以后发 QUIT，Swift 再调 NSApp.terminate，这时这里返回 NOW。
  * - 已经发过 QUIT（问过了）：NOW。
  * - 没有任务在跑：NOW。当场看每个 pane 的前台进程组（每个两次系统调用，不拿终端内核的锁）。
@@ -493,8 +503,8 @@ typedef enum {
                              * BEGIN_TAB_RENAME，收 kelp_tab_*、kelp_window_sidebar_changed */
 } kelp_chrome_e;
 
-/* kelp_window_config_s: size 48, align 8; surface_kind 0, surface 8, width 16, height 24,
- * scale 32, chrome 40 */
+/* kelp_window_config_s: size 56, align 8; surface_kind 0, surface 8, width 16, height 24,
+ * scale 32, chrome 40, seed 48 */
 typedef struct {
     uint32_t surface_kind; /* kelp_surface_kind_e */
     void *surface;         /* NSView* 或 CAMetalLayer*，要活到 kelp_window_free 返回 */
@@ -502,12 +512,16 @@ typedef struct {
     double height;
     double scale;          /* backingScaleFactor */
     uint32_t chrome;       /* kelp_chrome_e；不认识的值 kelp_window_new 返回 NULL */
+    uint64_t seed;         /* NEW_WINDOW 的 data.id；Swift 自己开的窗口（启动时的第一个）传 0 */
 } kelp_window_config_s;
 
 /*
  * 建窗口的渲染器。窗口这时还隐藏着：返回前已经派发了外观和背景色的效果，设好再显示，
- * 第一帧就是对的颜色。之后显示窗口，调 kelp_window_set_titlebar，再调 kelp_app_start。
- * 失败返回 NULL，原因写日志。第 1 阶段只支持一个窗口，第二个返回 NULL。
+ * 第一帧就是对的颜色。之后显示窗口，调 kelp_window_set_titlebar；第一个窗口再调 kelp_app_start。
+ * kelp_app_start 之后建的窗口在第一次 kelp_window_set_titlebar 时按 seed 开 tab（seed 是 0、
+ * 不认识或者已经过期时开一个工作目录在 home 的 tab）。
+ * 失败返回 NULL，原因写日志；返回 NULL 的每一条路都丢掉 cfg->seed，Swift 关掉那个 NSWindow。
+ * 不能在效果回调里调（见 NEW_WINDOW）。
  */
 kelp_window_t kelp_window_new(kelp_app_t app, const kelp_window_config_s *cfg, void *win_ud);
 /* 同步释放渲染器。返回后不会再有带这个 win_ud 的回调，view 可以释放了。在
@@ -557,8 +571,9 @@ typedef struct {
  * （Rust 不用，按 0 算），fullscreen 照实填（菜单的 Enter/Exit Full Screen 按它显示）。第一次
  * 调用告诉 Rust 窗口显示出来了，定下网格、提示启动时的配置问题。 */
 void kelp_window_set_titlebar(kelp_window_t win, const kelp_titlebar_s *titlebar);
-/* 用户要关窗口（windowShouldClose: 里调，然后返回 NO）。Rust 决定：有任务在跑时先问，
- * 确认后发 QUIT（第 1 阶段只有一个窗口，关窗就是退出）。 */
+/* 用户要关窗口（windowShouldClose: 里调，然后返回 NO）。Rust 决定：这个窗口里有任务在跑时
+ * 在它上面挂确认（"Close window?"），确认后关掉它的 tab，发 CLOSE_WINDOW；是最后一个窗口时
+ * 发 QUIT，不再问一次。 */
 void kelp_window_close_requested(kelp_window_t win);
 
 #define KELP_ANSWER_CANCEL 0
@@ -782,7 +797,7 @@ void kelp_string_free(kelp_string_s s);
  *   Zoom（performZoom:），后面的 Bring All to Front（arrangeInFront:），以及 AppKit 维护的窗口
  *   列表（设成 NSApp.windowsMenu）。以后 JSON 里出现了这些项，也照普通的 command 项处理。
  * Enter Full Screen 不是系统项：它是 Kelp 的命令（View 菜单，⌃⌘F，标题随状态变），在 JSON 里，
- *   走 kelp_app_command，Rust 发 TOGGLE_FULLSCREEN。【未验证】AppKit 会不会在 View 菜单里再自动
+ *   走 kelp_window_command，Rust 发 TOGGLE_FULLSCREEN。【未验证】AppKit 会不会在 View 菜单里再自动
  *   加一个 Enter Full Screen（kelp-shell.md 手动清单里的待验证项）；重复的话 Swift 在
  *   NSApplication 启动前把 UserDefaults 的 NSFullScreenMenuItemEverywhere 设成 false。
  *
@@ -801,19 +816,22 @@ typedef enum {
 } kelp_command_e;
 
 /*
- * 菜单栏的命令项被选中（点击或者快捷键）。id 是 JSON 里的 id；repeat 是按住快捷键产生的自动
- * 重复（NSApp.currentEvent 是 keyDown 且 isARepeat）。
- * key_window_elsewhere：key window 是终端窗口以外的窗口（设置窗口、About）。终端窗口上挂的
- * sheet 不算；没有 key window（app 不在前台时点菜单栏）也不算。这时 Rust 按命令决定：
- * Settings…、Reload Configuration、Quit 照常执行；Close 返回 CLOSE_KEY_WINDOW（⌘W 关在前面的
- * 那个窗口）；其余不执行。
+ * 菜单栏的命令项被选中（点击或者快捷键），responder chain 上没有终端窗口的时候（Settings 或
+ * About 是 key、没有窗口、Dock 菜单）。终端窗口接住的命令走 kelp_window_command。
+ * id 是 JSON 里的 id；repeat 是按住快捷键产生的自动重复（NSApp.currentEvent 是 keyDown 且
+ * isARepeat）。
+ * 命令分 app 的（New Window、Settings…、Reload Configuration、Quit、字号的三项）和窗口的
+ * （其余）。这里 app 的命令照常执行；窗口的命令一律按"在别处"处理：Close 返回
+ * CLOSE_KEY_WINDOW（⌘W 关在前面的那个窗口），其余不执行。没有窗口时 New Tab 开一个新窗口
+ * （NEW_WINDOW）。key_window_elsewhere 不再使用（ABI 11 起），传什么都一样。
  * 只往队列里发消息，任何回调里都可以调；命令在下一次 tick 执行，执行前 Rust 按自己的状态
  * 再查一次能不能用、自动重复要不要执行。
  */
 uint8_t kelp_app_command(kelp_app_t app, uint32_t id, bool repeat, bool key_window_elsewhere);
 
 /*
- * validateMenuItem: 里调，返回这一项能不能用。key_window_elsewhere 同上。*title 写入随状态变
+ * validateMenuItem: 里调，返回这一项能不能用，规则同 kelp_app_command（窗口的命令除了
+ * Close 和没有窗口时的 New Tab 都是 false）。key_window_elsewhere 不再使用。*title 写入随状态变
  * 的标题（Hide Sidebar / Show Sidebar、Enter Full Screen / Exit Full Screen），{NULL, 0} 表示
  * 用 JSON 里的标题；和现在显示的不同时 Swift 才 setTitle:。*title 是借用的：只在这次调用返回
  * 后、下一次调用任何 kelp_* 之前有效（不是整个 run loop 周期），Swift 当场拷成 String，不要
@@ -822,6 +840,13 @@ uint8_t kelp_app_command(kelp_app_t app, uint32_t id, bool repeat, bool key_wind
  */
 bool kelp_app_validate_command(kelp_app_t app, uint32_t id, bool key_window_elsewhere,
                                kelp_string_s *title);
+
+/* 终端窗口在 responder chain 上接住的菜单命令。规则同 kelp_app_command，只是命令作用在这个
+ * 窗口上（tab 数、活动 pane 的选区、侧栏、全屏都读它的）；app 的命令照常执行，所以窗口可以把
+ * 所有命令都转过来，不用自己分。不会返回 CLOSE_KEY_WINDOW。窗口在命令执行前关了，Rust 丢掉。 */
+uint8_t kelp_window_command(kelp_window_t win, uint32_t id, bool repeat);
+/* 终端窗口的 validateMenuItem:。规则同 kelp_app_validate_command，按这个窗口求值。 */
+bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s *title);
 
 /* 右键菜单（POPUP_MENU）的项被选中。只往队列里发消息，任何回调里都可以调，窗口释放以后也
  * 可以。作用在弹菜单时点的 tab 或网格上；那个 tab 已经关了、窗口已经不在了时 Rust 丢掉。 */

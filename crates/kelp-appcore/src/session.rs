@@ -5,6 +5,7 @@
 //! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 [`MainQueue`] 把唤醒和内核事件送回来。
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::rc::Rc;
@@ -68,9 +69,9 @@ pub enum MainMsg {
     /// 一批内核事件（不含 Damage），PTY 线程放锁后发出。
     CoreEvents(PaneId, Vec<TermEvent>),
     ChildExit(PaneId, Option<ExitStatus>),
-    /// 原生菜单项被选中，编号是命令表下标。
-    /// 第二个字段表示是不是按住快捷键产生的自动重复。
-    Command(crate::spec::CommandId, bool),
+    /// 原生菜单项被选中：哪个窗口接住的（None 是 app 接住的，只做和窗口无关的命令），
+    /// 编号是命令表下标，最后是不是按住快捷键产生的自动重复。
+    Command(Option<WindowId>, crate::spec::CommandId, bool),
     /// 渲染器的字形 worker 光栅化完了，再画一帧。
     RenderWake,
     /// 校验过 token 的 hook 原始事件（IPC 线程发来）。
@@ -481,6 +482,12 @@ struct WindowState {
     text_blinking: bool,
     /// 窗口视图的 Services 和无障碍读的文字（活动 pane），见 view_text。
     view_text: Rc<ViewText>,
+    /// 按下已经交给内核、还没松开的键，以及收到按下的 pane。窗口失焦时补发松开。
+    held_keys: HeldKeys,
+    /// 新窗口一开始放什么（[`Seed`]），第一次定下网格时用掉。
+    seed: Option<Seed>,
+    /// 正在关这个窗口（[`Session::close_window`]）：关掉最后一个 tab 时不再关一次窗口。
+    closing: bool,
     view: Option<View>,
 }
 
@@ -513,6 +520,9 @@ impl WindowState {
             blink_wake_at: None,
             text_blinking: false,
             view_text: Rc::default(),
+            held_keys: HeldKeys::default(),
+            seed: None,
+            closing: false,
             view,
         }
     }
@@ -622,8 +632,8 @@ impl Windows {
             .map(|w| w.id)
     }
 
-    /// 第一个窗口。只给还不带窗口的入口用（菜单命令、退出确认、提示），第 4b 阶段第 2 步
-    /// 换成调用方给的窗口。
+    /// 第一个窗口。只给确实没有窗口可依的地方用：start 开第一个 tab、没有 key window 时的
+    /// 退出确认、winit 前端的菜单快照、帧测量。
     fn first_id(&self) -> Option<WindowId> {
         self.0.first().map(|w| w.id)
     }
@@ -636,7 +646,27 @@ impl Windows {
     fn push(&mut self, window: WindowState) {
         self.0.push(window);
     }
+
+    /// 除了 `win` 还有没有不在关的窗口（关掉 `win` 以后 app 还要不要留着）。
+    fn others_open(&self, win: WindowId) -> bool {
+        self.0.iter().any(|w| w.id != win && !w.closing)
+    }
 }
+
+/// 新窗口一开始放什么（macos-shell.md 第 4b 阶段第 9 节）。New Window 时登记，前端建窗口时
+/// 按 seed id 交回来。
+#[derive(Debug, PartialEq)]
+enum Seed {
+    /// 开一个 tab，工作目录是这个；None 时用主目录。
+    Cwd(Option<PathBuf>),
+    /// 把这个 tab 挪过来，不另开 tab。用掉之前 tab 一直在原来的窗口里。
+    Tab(TabId),
+}
+
+/// 同时等着建窗口的 seed 最多几个；超过 [`SEED_TTL`] 没用掉的丢掉。前端建窗口一直失败时，
+/// 表不会一直涨。
+const MAX_SEEDS: usize = 8;
+const SEED_TTL: Duration = Duration::from_secs(10);
 
 /// 背景从透明回到不透明时，layer 和窗口晚一帧切成 opaque（[`Session::sync_background_opacity`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -685,8 +715,20 @@ pub struct Session {
     system_appearance: Appearance,
     /// app 在前台（前端推送，[`Session::set_app_active`]），Dock 图标跳不跳看它。
     app_active: bool,
-    /// 按下已经交给内核、还没松开的键，以及收到按下的 tab。
-    held_keys: HeldKeys,
+    /// 前端能不能开新窗口（Swift 外壳能，winit 前端不能），New Window 的菜单项看它。
+    can_open_windows: bool,
+    /// 等着前端建窗口的 seed，按 [`AppEffect::NewWindow`] 带出去的 id 取。
+    window_seeds: HashMap<u64, (Seed, Instant)>,
+    next_seed: u64,
+    /// [`Session::start`] 跑过了：之后建的窗口在第一次定下网格时自己开 tab。
+    started: bool,
+    /// 启动时的配置问题提示过了（第一个窗口定下网格时）。
+    startup_reported: bool,
+    /// key window（[`Session::focus_changed`]）：退出确认挂在它上面。
+    key_window: Option<WindowId>,
+    /// 没有窗口时要给的提示，下一个窗口显示出来时挂上（[`Session::notice`]）。
+    #[cfg(target_os = "macos")]
+    held_notices: Vec<NoticeSpec>,
     /// 上一次就地改名的编号（[`WindowEffect::BeginInlineEdit`] 的 `id`）。
     inline_edit_id: u64,
     /// 最近一次弹出的右键菜单是在哪个窗口、哪里点的。菜单关掉之后才发出选中的项，那时用它。
@@ -787,29 +829,17 @@ impl CommandState for WindowCommands<'_> {
             .and_then(|win| self.session.windows.view(win))
             .is_some_and(|v| v.titlebar.fullscreen)
     }
-}
 
-/// 菜单校验（kelp-ffi 的 `kelp_app_validate_command`、kelp-app 的菜单）按第一个窗口求值。
-/// 第 4b 阶段第 2 步改成按调用方给的窗口（`kelp_window_validate_command`）。
-impl CommandState for Session {
-    fn tab_count(&self) -> usize {
-        self.first_window_commands().tab_count()
+    fn can_open_windows(&self) -> bool {
+        self.session.can_open_windows
     }
 
-    fn has_selection(&self) -> bool {
-        self.first_window_commands().has_selection()
+    fn has_window(&self) -> bool {
+        self.win.is_some()
     }
 
-    fn tabs_on_side(&self) -> bool {
-        self.first_window_commands().tabs_on_side()
-    }
-
-    fn sidebar_shown(&self) -> bool {
-        self.first_window_commands().sidebar_shown()
-    }
-
-    fn is_full_screen(&self) -> bool {
-        self.first_window_commands().is_full_screen()
+    fn can_open_tab(&self) -> bool {
+        self.win.is_some() || self.session.opens_window_for_new_tab()
     }
 }
 
@@ -862,7 +892,14 @@ impl Session {
             mods: kelp_core::Modifiers::empty(),
             system_appearance: Appearance::Dark,
             app_active: true,
-            held_keys: HeldKeys::default(),
+            can_open_windows: false,
+            window_seeds: HashMap::new(),
+            next_seed: 1,
+            started: false,
+            startup_reported: false,
+            key_window: None,
+            #[cfg(target_os = "macos")]
+            held_notices: Vec::new(),
             inline_edit_id: 0,
             context_target: None,
             clipboard_policy: ClipboardPolicy::default(),
@@ -894,12 +931,31 @@ impl Session {
         }
     }
 
-    /// 菜单校验按第一个窗口求值（[`impl CommandState for Session`](Session)）。
-    fn first_window_commands(&self) -> WindowCommands<'_> {
-        WindowCommands {
-            session: self,
-            win: self.windows.first_id(),
-        }
+    /// 菜单项能不能用、随状态变的标题（`kelp_window_validate_command` 带窗口，
+    /// `kelp_app_validate_command` 不带）。按 `win` 的状态求值；`elsewhere` 见
+    /// [`commands::Elsewhere`]。
+    pub fn menu_item(
+        &self,
+        win: Option<WindowId>,
+        id: crate::spec::CommandId,
+        elsewhere: bool,
+    ) -> (bool, Option<&'static str>) {
+        let state = self.command_state(win);
+        (
+            commands::menu_item_enabled(id, &state, elsewhere),
+            commands::menu_item_title(id, &state),
+        )
+    }
+
+    /// 对 `win` 求值的菜单状态（`None` 或者窗口已经不在：没有窗口）。
+    pub fn command_state(&self, win: Option<WindowId>) -> impl CommandState + '_ {
+        let win = win.filter(|&win| self.windows.get(win).is_some());
+        WindowCommands { session: self, win }
+    }
+
+    /// 不带窗口的 New Tab 开新窗口：一个终端窗口都没有（都在关也算），前端又能开。
+    fn opens_window_for_new_tab(&self) -> bool {
+        self.can_open_windows && self.windows.iter().all(|w| w.closing)
     }
 
     /// `win` 的活动 tab。
@@ -1001,11 +1057,12 @@ impl Session {
             match self.spawn_pane(win, pane_id, grid, cwd) {
                 Some(pane) => self.panes.add_tab(id, pane_id, pane),
                 None => {
-                    if let Some(ws) = self.windows.get_mut(win) {
+                    let emptied = self.windows.get_mut(win).is_some_and(|ws| {
                         ws.tabs.close(id);
-                        if ws.tabs.is_empty() {
-                            self.effects.push_app(AppEffect::Quit);
-                        }
+                        ws.tabs.is_empty()
+                    });
+                    if emptied {
+                        self.window_emptied(win);
                     }
                     return;
                 }
@@ -1345,14 +1402,94 @@ impl Session {
             self.tokens.remove(&pane.pane_id);
         }
         info!("closed {id:?}, {left} tabs");
-        // 关掉最后一个 tab 就关窗口；现在只有一个窗口，所以直接退出（第 4b 阶段第 2 步改成
-        // 关这个窗口）。
         if left == 0 {
-            self.effects.push_app(AppEffect::Quit);
+            self.window_emptied(win);
         } else if previous != Some(id) {
             self.redraw(win);
         } else {
             self.tab_switched(win, None);
+        }
+    }
+
+    /// 把 `tab` 挪到 `dst` 的第 `index` 格：插在第 index 个 tab 前面，超出时放到最后，成为
+    /// 活动 tab（macos-shell.md 第 4b 阶段第 9 节）。pane 和树按全局的 TabId、PaneId 存，只换
+    /// TabList，PTY 不重启。原来的窗口里跟它有关的状态（组字、手势、改名、确认、拖动）清掉；
+    /// 原来的窗口空了就关掉，这时什么也没关，不用问。
+    fn move_tab(&mut self, tab: TabId, dst: WindowId, index: usize) {
+        let Some(src) = self.windows.of_tab(tab) else {
+            debug!("{tab:?} is not in any window; not moved");
+            return;
+        };
+        if self.windows.view(dst).is_none() {
+            debug!("{dst:?} has no view; {tab:?} not moved");
+            return;
+        }
+        if src == dst {
+            // 插在哪一格换成"挪完在哪"：往后挪时自己空出来的那一格不算。不走 tab_move：
+            // 那是原生 tab 栏的入口，Drawn 时不算数。
+            let Some(ws) = self.windows.get_mut(src) else {
+                return;
+            };
+            let Some(from) = ws.tabs.iter().position(|t| t == tab) else {
+                return;
+            };
+            let to = if index > from { index - 1 } else { index };
+            if ws.tabs.move_tab(from, to.min(ws.tabs.len() - 1)) {
+                self.redraw(src);
+            }
+            return;
+        }
+        self.cancel_composition(tab);
+        let was_active = self.active_tab(src) == Some(tab);
+        if was_active {
+            self.end_mouse_gesture(src, None);
+        }
+        self.discard_renames(src, tab);
+        #[cfg(target_os = "macos")]
+        if let Some(w) = self.windows.view_mut(src) {
+            let (dropped, effects) = w.sheets.tab_closed(tab);
+            self.effects.push_sheets(w.id, effects);
+            if let Some(pending) = dropped {
+                debug!("dropped {pending:?}: its tab moved to {dst:?}");
+            }
+        }
+        if self.context_target.as_ref().is_some_and(|(w, target)| {
+            *w == src
+                && matches!(target, ContextTarget::Tab(t) | ContextTarget::Grid { tab: t, .. } if *t == tab)
+        }) {
+            self.context_target = None;
+        }
+        let Some(ws) = self.windows.get_mut(src) else {
+            return;
+        };
+        if ws.pressed_close == Some(tab) {
+            ws.pressed_close = None;
+        }
+        if ws.tab_drag.as_ref().is_some_and(|(_, t)| *t == tab) {
+            ws.tab_drag = None;
+        }
+        ws.tab_presses.interrupt();
+        if was_active {
+            ws.split_drag = None;
+            ws.scroll_seen = None;
+        }
+        ws.tabs.close(tab);
+        let left = ws.tabs.len();
+        let Some(ws) = self.windows.get_mut(dst) else {
+            return;
+        };
+        let previous = ws.tabs.active();
+        ws.tabs.insert(index, tab);
+        info!("moved {tab:?} from {src:?} to {dst:?}");
+        // 下一帧按 dst 的网格 resize 它的 pane。
+        self.panes_relaid(dst);
+        self.tab_switched(dst, previous);
+        if left == 0 {
+            self.window_emptied(src);
+        } else if was_active {
+            self.tab_switched(src, Some(tab));
+        } else {
+            self.redraw(src);
         }
     }
 
@@ -1764,8 +1901,21 @@ impl Session {
         // 命令（菜单、快捷键）来了，就地改名先提交：编辑时的复制粘贴不经过这里（菜单直接发给
         // 输入框）。
         self.commit_renames(win);
+        // 和窗口无关的命令，名单只有 `commands::is_app` 一份。
+        if commands::is_app(action) {
+            self.perform_app(Some(win), action);
+            return;
+        }
         let previous = self.active_tab(win);
         match action {
+            // 上面已经交给 perform_app。
+            Action::NewWindow
+            | Action::Quit
+            | Action::IncreaseFontSize
+            | Action::DecreaseFontSize
+            | Action::ResetFontSize
+            | Action::ReloadConfiguration
+            | Action::OpenSettings => {}
             Action::NewTab => self.open_tab(win),
             Action::Close => {
                 if let Some(id) = self.active_pane_id(win) {
@@ -1798,12 +1948,6 @@ impl Session {
             Action::SelectLastTab => self.switch_tab(win, TabList::select_last),
             Action::NextTab => self.switch_tab(win, |tabs| tabs.cycle(1)),
             Action::PrevTab => self.switch_tab(win, |tabs| tabs.cycle(-1)),
-            Action::Quit
-            | Action::IncreaseFontSize
-            | Action::DecreaseFontSize
-            | Action::ResetFontSize
-            | Action::ReloadConfiguration
-            | Action::OpenSettings => self.perform_app(action),
             Action::Copy => self.copy_selection(win),
             Action::Paste => {
                 // 菜单先于输入法拿到 Cmd+V。不先丢掉组字的话，粘贴的内容会插在组字前面
@@ -1840,16 +1984,28 @@ impl Session {
         }
     }
 
-    /// 和窗口无关的命令：退出、字号（整个 app 一个）、重载配置、打开 Settings。没有窗口时菜单
-    /// 命令也走这里（[`MainMsg::Command`]），要窗口的命令那时记一条 debug 丢掉。
-    fn perform_app(&mut self, action: Action) {
+    /// 和窗口无关的命令：新窗口、退出、字号（整个 app 一个）、重载配置、打开 Settings。不带
+    /// 窗口的菜单命令也走这里（[`MainMsg::Command`]），要窗口的命令那时记一条 debug 丢掉。
+    /// `from` 是发命令的窗口，New Window 从它取工作目录。
+    fn perform_app(&mut self, from: Option<WindowId>, action: Action) {
         match action {
+            Action::NewWindow => {
+                let source = from.and_then(|win| self.active_pane(win));
+                let cwd = new_tab_cwd(
+                    source.and_then(Pane::working_dir),
+                    std::env::var_os("HOME").map(std::path::PathBuf::from),
+                );
+                self.request_window(Seed::Cwd(cwd));
+            }
             Action::Quit => self.quit_asking(false),
             Action::IncreaseFontSize => self.set_font_size(self.font_size + FONT_SIZE_STEP),
             Action::DecreaseFontSize => self.set_font_size(self.font_size - FONT_SIZE_STEP),
             Action::ResetFontSize => self.set_font_size(self.config.font.size),
             Action::ReloadConfiguration => self.reload_config(true),
             Action::OpenSettings => self.effects.push_app(AppEffect::OpenSettingsWindow),
+            Action::NewTab if from.is_none() && self.opens_window_for_new_tab() => {
+                self.request_window(Seed::Cwd(None));
+            }
             other => debug!("{} needs a window; dropped", commands::id(other)),
         }
     }
@@ -2167,7 +2323,7 @@ impl Session {
     fn report_problems(&mut self, report: ProblemReport, missing_fonts: Vec<String>) {
         let begun = self.notices.begin(report.kind);
         let generation = begun.generation;
-        // 取第一个窗口的：各窗口用同一份字体配置（第 4b 阶段第 2 步再看要不要按窗口）。
+        // 取第一个窗口的：各窗口用同一份字体配置，装不上的字体也一样，不用按窗口分。
         let missing_fonts = begun.missing_fonts(missing_fonts, || {
             self.windows
                 .views()
@@ -2877,7 +3033,11 @@ impl Session {
         // 松开：只有按下交给过内核的键才把松开交给它，并且交给当时收到按下的 pane。
         // 被快捷键或原生菜单吃掉的按下从没交给内核，它们的松开也就不会发出去（review #7）。
         if input.event.state == KeyState::Release {
-            let Some((held, mods)) = self.held_keys.release(input.physical) else {
+            let Some((held, mods)) = self
+                .windows
+                .get_mut(win)
+                .and_then(|w| w.held_keys.release(input.physical))
+            else {
                 return;
             };
             if let Some(pane) = self.panes.get(held)
@@ -2932,7 +3092,9 @@ impl Session {
             }
             return;
         }
-        self.held_keys.press(input.physical, pane_id, &input.event);
+        if let Some(ws) = self.windows.get_mut(win) {
+            ws.held_keys.press(input.physical, pane_id, &input.event);
+        }
         let wrote = pane.key(&input.event);
         if wrote {
             // 内核不为主线程的调用发 Damage，滚回底部后要自己请求重画。
@@ -5011,11 +5173,15 @@ impl Session {
 
     /// 退出（⌘Q、关窗口；`reply_terminate` 时是 Dock 的 Quit、注销、关机）：有 tab 里还有
     /// 任务在跑就先问。系统发起的要答复系统；那时 app 可能在后台，[`Sheets`] 会先把它带到前面。
-    /// 确认挂在第一个窗口上（第 4b 阶段第 2 步再定挂在哪）。
     fn quit_asking(&mut self, reply_terminate: bool) {
+        // 挂在 key window 上；没有时（系统发起的退出、app 在后台）挂在第一个窗口上。
+        let on = self
+            .key_window
+            .filter(|&win| self.windows.get(win).is_some())
+            .or_else(|| self.windows.first_id());
         match crate::closing::quit_prompt(self.busy_tab_count()) {
             Some((title, body)) => self.ask(
-                self.windows.first_id(),
+                on,
                 Pending::Quit { reply_terminate },
                 confirm_spec(title, body, "Quit"),
             ),
@@ -5064,6 +5230,11 @@ impl Session {
                     self.close_existing(ids);
                 }
             }
+            Pending::CloseWindow(win) => {
+                if yes {
+                    self.close_window(win);
+                }
+            }
             Pending::Quit { reply_terminate } => {
                 if reply_terminate {
                     // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
@@ -5090,8 +5261,9 @@ impl Session {
         }
     }
 
-    /// 告诉用户一件事（不用回答）。同一种还在排队时换成新的内容。挂在第一个窗口上（第 4b 阶段
-    /// 第 2 步再定挂在哪）。别的平台还没有原生 sheet，只记日志。
+    /// 告诉用户一件事（不用回答）。同一种还在排队时换成新的内容。挂在 key window 上，没有时
+    /// 挂在第一个不在关的窗口上；一个都没有（Settings 在前面时重载出错）时先存着，等下一个
+    /// 窗口出来再挂（[`Session::show_held_notices`]）。别的平台还没有原生 sheet，只记日志。
     fn notice(&mut self, kind: NoticeKind, title: &str, body: &str) {
         let spec = NoticeSpec {
             kind,
@@ -5099,11 +5271,32 @@ impl Session {
             body: body.to_owned(),
         };
         #[cfg(target_os = "macos")]
-        if let Some(w) = self.windows.views_mut().next() {
-            self.effects.push_sheets(w.id, w.sheets.notice(spec));
+        {
+            let on = self
+                .key_window
+                .filter(|&win| self.windows.get(win).is_some_and(|w| !w.closing))
+                .or_else(|| self.windows.iter().find(|w| !w.closing).map(|w| w.id));
+            match on.and_then(|win| self.windows.view_mut(win)) {
+                Some(w) => self.effects.push_sheets(w.id, w.sheets.notice(spec)),
+                None => {
+                    warn!("no window to show {kind:?}; held until one opens");
+                    self.held_notices.retain(|held| held.kind != kind);
+                    self.held_notices.push(spec);
+                }
+            }
         }
         #[cfg(not(target_os = "macos"))]
         info!("{}: {}", spec.title, spec.body);
+    }
+
+    /// 没有窗口时存下的提示，挂到刚显示出来的 `win` 上。
+    #[cfg(target_os = "macos")]
+    fn show_held_notices(&mut self, win: WindowId) {
+        for spec in std::mem::take(&mut self.held_notices) {
+            if let Some(w) = self.windows.view_mut(win) {
+                self.effects.push_sheets(w.id, w.sheets.notice(spec));
+            }
+        }
     }
 
     /// 失败帧的定时重试到点了就清掉它并请求一帧。
@@ -5202,17 +5395,23 @@ impl Session {
                     self.redraw(win);
                 }
             }
-            MainMsg::Command(id, repeat) => {
-                // 菜单命令还不带窗口，落在第一个窗口上（第 4b 阶段第 2 步改成带窗口）。没有窗口
-                // 时（例如还没开窗口就按 ⌘,）只做和窗口无关的命令。
-                let win = self.windows.first_id();
+            MainMsg::Command(win, id, repeat) => {
+                // 带窗口的是那个窗口接住的菜单命令（kelp_window_command）。不带窗口的
+                // （kelp_app_command：Settings、About 在前面，或者没有窗口）只做和窗口无关的命令。
+                // 窗口在消息排队期间关掉了就丢掉：不能落到别的窗口上。
+                if let Some(win) = win
+                    && self.windows.get(win).is_none()
+                {
+                    debug!("menu command {id} for a closed window; dropped");
+                    return;
+                }
                 // 菜单的快捷键在自动重复时也会触发，和键盘路径用同一条规则过滤。菜单项变灰
                 // 时 AppKit 不会回调，这里再按 Session 自己的状态查一次：菜单的快照可能晚一轮。
                 let state = WindowCommands { session: self, win };
                 if let Dispatch::Run(action) = commands::dispatch_menu(id, repeat, &state) {
                     match win {
                         Some(win) => self.perform(win, action),
-                        None => self.perform_app(action),
+                        None => self.perform_app(None, action),
                     }
                 }
             }
@@ -5324,8 +5523,8 @@ impl Session {
         self.config_problems.push(problem);
     }
 
-    /// 菜单的快照用：活动 tab 的内核（查有没有选区）。按第一个窗口（第 4b 阶段第 2 步改成
-    /// 调用方给的窗口）。
+    /// winit 前端的菜单快照用：活动 tab 的内核（查有没有选区）。winit 只有一个窗口，取第一个；
+    /// Swift 外壳按窗口问（[`Session::menu_item`]），不用它。
     pub fn active_core(&self) -> Option<SharedCore> {
         let win = self.windows.first_id()?;
         self.active_pane(win).map(|p| p.core().clone())
@@ -5350,7 +5549,10 @@ impl Session {
         size: (u32, u32),
         scale: f64,
         mode: ChromeMode,
+        seed: u64,
     ) -> anyhow::Result<()> {
+        // 先取走：下面失败了 seed 也跟着丢掉，不留在表里。
+        let seed = self.take_seed(seed);
         // wgpu 也会拒绝，但报的是 "No `DisplayHandle` is available"，看不出该改哪里。
         anyhow::ensure!(
             !crate::window::lacks_display_handle(&target),
@@ -5379,6 +5581,7 @@ impl Session {
         let sent_background = background_of(&renderer);
         self.effects.push_window(id, window_background(&renderer));
         let mut ws = WindowState::new(id, &self.config, None);
+        ws.seed = seed;
         // 侧栏的宽度和折叠状态：状态文件里有就用它，没有用配置的宽度。
         if let Some(path) = &self.state_path {
             ws.sidebar = state_file::initial_sidebar(
@@ -5478,11 +5681,12 @@ impl Session {
         if self.core_factory.is_none() {
             warn!("no terminal backend available, tabs will not run a shell");
         }
-        // 第一个 tab 开在第一个窗口里（第 4b 阶段第 2 步再定）。
+        // 第一个 tab 开在第一个窗口里；之后建的窗口自己开（`fill_new_window`）。
         match self.windows.first_id() {
             Some(win) => self.open_tab(win),
             None => warn!("started with no window, no tab opened"),
         }
+        self.started = true;
     }
 
     /// 删掉崩溃的实例留下的粘贴图片（可能是敏感的截图）。
@@ -5596,7 +5800,20 @@ impl Session {
             .windows
             .view_mut(win)
             .and_then(|w| w.sheets.withdraw(|_| true).0);
+        // 兜底：正常流程里 close_window 已经关好了 tab。前端自己释放了窗口时（退出时
+        // applicationWillTerminate 逐个释放），剩下的 tab 和 pane 在这里关掉，不留到 shutdown，
+        // 退出确认也就不会漏数它们。
+        if let Some(ws) = self.windows.get_mut(win) {
+            ws.closing = true;
+            let tabs: Vec<TabId> = ws.tabs.iter().collect();
+            for tab in tabs {
+                self.close_tab(tab);
+            }
+        }
         self.windows.remove(win);
+        if self.key_window == Some(win) {
+            self.key_window = None;
+        }
         // 开着的右键菜单是这个窗口的，之后选中的项不再执行。
         if self.context_target.as_ref().is_some_and(|(w, _)| *w == win) {
             self.context_target = None;
@@ -5938,13 +6155,107 @@ impl Session {
             "window created, scale factor {}, grid {}x{}",
             w.scale, grid.cols, grid.rows
         );
-        let missing_fonts = w.renderer.missing_fonts().to_vec();
-        let report = ProblemReport {
-            problems: std::mem::take(&mut self.config_problems),
-            closing: Some(STARTUP_CLOSING),
-            kind: ReportKind::Startup,
+        // 启动时的配置问题只在第一个窗口上提示一次。
+        if !std::mem::replace(&mut self.startup_reported, true) {
+            let missing_fonts = w.renderer.missing_fonts().to_vec();
+            let report = ProblemReport {
+                problems: std::mem::take(&mut self.config_problems),
+                closing: Some(STARTUP_CLOSING),
+                kind: ReportKind::Startup,
+            };
+            self.report_problems(report, missing_fonts);
+        }
+        #[cfg(target_os = "macos")]
+        self.show_held_notices(win);
+        // 第一个窗口的 tab 由 start 开；之后建的窗口在这里按 seed 开。
+        if self.started {
+            self.fill_new_window(win);
+        }
+    }
+
+    /// 新窗口第一次定下网格、还没有 tab：按 seed 开一个 tab，或者把 seed 里的 tab 挪过来。
+    /// 没有 seed（前端自己开的窗口、seed 已经过期）或者那个 tab 已经关了时，开一个工作目录
+    /// 在主目录的 tab。
+    fn fill_new_window(&mut self, win: WindowId) {
+        let Some(ws) = self.windows.get_mut(win) else {
+            return;
         };
-        self.report_problems(report, missing_fonts);
+        if !ws.tabs.is_empty() {
+            return;
+        }
+        match ws.seed.take() {
+            Some(Seed::Tab(tab)) if self.windows.of_tab(tab).is_some() => {
+                self.move_tab(tab, win, 0);
+            }
+            Some(Seed::Cwd(cwd)) => self.open_tab_in(win, None, cwd),
+            Some(Seed::Tab(_)) | None => self.open_tab_in(win, None, None),
+        }
+    }
+
+    /// 登记一个 seed，发 [`AppEffect::NewWindow`] 让前端建窗口。前端开不了新窗口（winit）、
+    /// 或者已经有 [`MAX_SEEDS`] 个在等时不开，记一条日志。
+    fn request_window(&mut self, seed: Seed) {
+        if !self.can_open_windows {
+            debug!("New Window ignored: this frontend has one window");
+            return;
+        }
+        let now = Instant::now();
+        let before = self.window_seeds.len();
+        self.window_seeds
+            .retain(|_, (_, at)| now.duration_since(*at) < SEED_TTL);
+        if self.window_seeds.len() < before {
+            warn!(
+                "{} new windows were never opened; dropped",
+                before - self.window_seeds.len()
+            );
+        }
+        if self.window_seeds.len() >= MAX_SEEDS {
+            warn!("{MAX_SEEDS} new windows are still opening; New Window ignored");
+            return;
+        }
+        let id = self.next_seed;
+        self.next_seed += 1;
+        self.window_seeds.insert(id, (seed, now));
+        self.effects.push_app(AppEffect::NewWindow(id));
+    }
+
+    /// 前端建窗口时交回的 seed（0 是没有）。取走，过期的不算。
+    fn take_seed(&mut self, id: u64) -> Option<Seed> {
+        if id == 0 {
+            return None;
+        }
+        match self.window_seeds.remove(&id) {
+            Some((seed, at)) if at.elapsed() < SEED_TTL => Some(seed),
+            Some(_) => {
+                warn!("window seed {id} expired before its window opened");
+                None
+            }
+            None => {
+                debug!("unknown window seed {id}");
+                None
+            }
+        }
+    }
+
+    /// 前端没能建出窗口（`kelp_window_new` 在交给 [`Session::attach_window`] 之前就失败了）：
+    /// 丢掉它的 seed。
+    pub fn drop_seed(&mut self, id: u64) {
+        self.window_seeds.remove(&id);
+    }
+
+    /// 把 `tab` 拖出窗口、开一个新窗口放它（4a-6 的跨窗口拖放）：登记 seed，新窗口出来时把
+    /// tab 挪过去，不另开 tab。用掉之前 tab 留在原来的窗口里。
+    pub fn move_tab_to_new_window(&mut self, tab: TabId) {
+        if self.windows.of_tab(tab).is_none() {
+            debug!("{tab:?} is not in any window; no window opened");
+            return;
+        }
+        self.request_window(Seed::Tab(tab));
+    }
+
+    /// 前端能不能开新窗口（Swift 外壳能）。默认不能：New Window 的菜单项是灰的。
+    pub fn set_can_open_windows(&mut self, yes: bool) {
+        self.can_open_windows = yes;
     }
 
     /// 有任务在跑的 tab 有几个（退出前要不要问）。文案说的是 tab：数 tab，不数 pane。每个 pane
@@ -5958,16 +6269,87 @@ impl Session {
             .count()
     }
 
-    /// 关窗口。v1 只有一个窗口：关窗口就是退出。
+    /// `win` 里有任务在跑的 tab 有几个（关这个窗口前要不要问），同 [`Session::busy_tab_count`]。
+    pub fn busy_tab_count_in(&self, win: WindowId) -> usize {
+        self.windows.get(win).map_or(0, |w| {
+            w.tabs
+                .iter()
+                .filter(|&id| self.panes.of_tab(id).any(Pane::is_running))
+                .count()
+        })
+    }
+
+    /// 用户要关窗口（红灯）。窗口里有任务在跑的 tab 时先在这个窗口上问，见
+    /// [`Session::close_window`]。
     pub fn close_requested(&mut self, win: WindowId) {
-        if self.is_window(win) {
-            self.quit_asking(false);
+        if !self.is_window(win) {
+            return;
+        }
+        match crate::closing::close_window_prompt(self.busy_tab_count_in(win)) {
+            Some((title, body)) => self.ask(
+                Some(win),
+                Pending::CloseWindow(win),
+                confirm_spec(title, body, "Close"),
+            ),
+            None => self.close_window(win),
+        }
+    }
+
+    /// 关掉 `win`：它的 tab 和 pane 全部关掉（drop 时 PTY 线程挂断子进程，主线程不等），窗口上
+    /// 还挂着的确认按取消回答。还有别的窗口时发 [`WindowEffect::Close`]，前端关窗再
+    /// [`Session::detach_window`]；这是最后一个窗口时退出，不再问（关窗口时问过了）。
+    fn close_window(&mut self, win: WindowId) {
+        let Some(ws) = self.windows.get_mut(win) else {
+            return;
+        };
+        if ws.closing {
+            return;
+        }
+        ws.closing = true;
+        let tabs: Vec<TabId> = ws.tabs.iter().collect();
+        for tab in tabs {
+            self.close_tab(tab);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(w) = self.windows.view_mut(win) {
+            let (pending, effects) = w.sheets.withdraw(|_| true);
+            self.effects.push_sheets(w.id, effects);
+            if let Some(pending) = pending {
+                self.answered(pending, Answer::Cancel);
+            }
+        }
+        if self.context_target.as_ref().is_some_and(|(w, _)| *w == win) {
+            self.context_target = None;
+        }
+        if self.windows.others_open(win) {
+            info!("closing {win:?}");
+            self.effects.push_window(win, WindowEffect::Close);
+        } else {
+            self.answered(
+                Pending::Quit {
+                    reply_terminate: false,
+                },
+                Answer::Confirm,
+            );
+        }
+    }
+
+    /// `win` 的 tab 都没了（关掉最后一个 tab、第一个 tab 没开出来）：关这个窗口，最后一个窗口
+    /// 时退出。正在关窗口时什么也不做。
+    fn window_emptied(&mut self, win: WindowId) {
+        if self.windows.get(win).is_some_and(|w| !w.closing) {
+            self.close_window(win);
         }
     }
 
     pub fn focus_changed(&mut self, win: WindowId, focused: bool) {
         if !self.is_window(win) {
             return;
+        }
+        if focused {
+            self.key_window = Some(win);
+        } else if self.key_window == Some(win) {
+            self.key_window = None;
         }
         // 失焦时常亮；回到焦点重新开始闪，先亮。
         if let Some(ws) = self.windows.get_mut(win) {
@@ -5984,8 +6366,12 @@ impl Session {
                 ws.tab_drag = None;
             }
             self.end_sidebar_drag(win, false);
-            // 按着的键记在 Session 上，所有窗口一起松开（第 4b 阶段第 2 步改成按窗口）。
-            for (held, release) in self.held_keys.release_all() {
+            let held = self
+                .windows
+                .get_mut(win)
+                .map(|w| w.held_keys.release_all())
+                .unwrap_or_default();
+            for (held, release) in held {
                 if let Some(pane) = self.panes.get(held)
                     && pane.exited.is_none()
                 {
@@ -8654,11 +9040,22 @@ mod tests {
     /// 内核是 [`FakeCore`](crate::fake_core::FakeCore)。
     #[cfg(unix)]
     fn open_fake_tab(app: &mut Session, script: &str, cwd: Option<PathBuf>) -> FakeTab {
-        if app.windows.get(WIN).is_none() {
-            app.headless_window(WIN);
+        open_fake_tab_in(app, WIN, script, cwd)
+    }
+
+    /// 同 [`open_fake_tab`]，开在 `win` 里。
+    #[cfg(unix)]
+    fn open_fake_tab_in(
+        app: &mut Session,
+        win: WindowId,
+        script: &str,
+        cwd: Option<PathBuf>,
+    ) -> FakeTab {
+        if app.windows.get(win).is_none() {
+            app.headless_window(win);
         }
         let tab = app.tab_ids.alloc();
-        ws_mut(app).tabs.open(tab);
+        app.windows.get_mut(win).unwrap().tabs.open(tab);
         let (pane, fake) = spawn_fake(app, tab, script, cwd);
         app.panes.add_tab(tab, fake.pane, pane);
         fake
@@ -8745,11 +9142,18 @@ mod tests {
     /// 派发到现在为止的效果，收下这个窗口弹出的确认（id、标题、正文）。
     #[cfg(target_os = "macos")]
     fn confirms(app: &mut Session) -> Vec<(u64, String, String)> {
+        confirms_in(app, WIN)
+    }
+
+    /// 同 [`confirms`]，收下 `win` 上的；别的窗口上弹出的确认让测试失败。
+    #[cfg(target_os = "macos")]
+    fn confirms_in(app: &mut Session, win: WindowId) -> Vec<(u64, String, String)> {
         let mut confirms = Vec::new();
         drain(app, |effect| {
-            if let Effect::Window(WIN, WindowEffect::ShowSheet { id, sheet }) = effect
+            if let Effect::Window(on, WindowEffect::ShowSheet { id, sheet }) = effect
                 && let crate::dialog::SheetSpec::Dialog(dialog) = sheet
             {
+                assert_eq!(on, win, "{} asked on another window", dialog.title);
                 confirms.push((id, dialog.title, dialog.body));
             }
         });
@@ -9366,6 +9770,7 @@ mod tests {
                 (800, 500),
                 2.0,
                 ChromeMode::Drawn,
+                0,
             )
         }
         .unwrap();
@@ -9410,7 +9815,8 @@ mod tests {
         assert_eq!(opened, [path]);
     }
 
-    /// 还没有窗口时的菜单命令：⌘, 照样打开 Settings；要窗口的命令（New Tab）丢掉，不开 tab。
+    /// 还没有窗口时的菜单命令：app 的命令（Settings、字号、Reload、Quit）照样执行；要窗口的
+    /// 命令丢掉，New Tab 不开 tab（前端能开窗口时开一个新窗口）。
     #[test]
     fn app_commands_run_without_a_window() {
         let menu_id = |action| {
@@ -9418,14 +9824,41 @@ mod tests {
                 .find(|&id| commands::action(id) == Some(action))
                 .unwrap()
         };
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[font]\nsize = 20.0\n").unwrap();
         let clip = clipboard();
         let mut app = session(&clip, Arc::new(NoWake));
-        app.main_message(MainMsg::Command(menu_id(Action::NewTab), false));
-        app.main_message(MainMsg::Command(menu_id(Action::OpenSettings), false));
+        app.set_config_path(config);
+        let size = app.font_size;
+        let send = |app: &mut Session, action| {
+            app.main_message(MainMsg::Command(None, menu_id(action), false));
+        };
+        send(&mut app, Action::NewTab);
+        send(&mut app, Action::Split(SplitDir::Right));
+        send(&mut app, Action::OpenSettings);
         let mut effects = Vec::new();
         drain(&mut app, |effect| effects.push(format!("{effect:?}")));
         assert_eq!(effects, ["App(OpenSettingsWindow)"]);
         assert_eq!(app.panes.values().count(), 0);
+
+        send(&mut app, Action::IncreaseFontSize);
+        assert!(app.font_size > size);
+        send(&mut app, Action::ResetFontSize);
+        assert_eq!(app.font_size, size);
+        send(&mut app, Action::ReloadConfiguration);
+        assert_eq!(app.config.font.size, 20.0);
+
+        app.set_can_open_windows(true);
+        send(&mut app, Action::NewTab);
+        send(&mut app, Action::Quit);
+        let mut effects = Vec::new();
+        drain(&mut app, |effect| {
+            if let Effect::App(e) = effect {
+                effects.push(format!("{e:?}"));
+            }
+        });
+        assert_eq!(effects, ["NewWindow(1)", "Quit"]);
     }
 
     /// 不带 display handle 的绘制目标：当场拒绝，说明该怎么改（不建渲染器，也不碰 view）。
@@ -9441,7 +9874,7 @@ mod tests {
             )),
         };
         // SAFETY: 检查在建 surface 之前，view 指针不会被用到。
-        let err = unsafe { app.attach_window(WIN, target, (800, 500), 2.0, ChromeMode::Drawn) }
+        let err = unsafe { app.attach_window(WIN, target, (800, 500), 2.0, ChromeMode::Drawn, 0) }
             .unwrap_err();
         assert!(err.to_string().contains("display handle"), "{err}");
         assert!(app.windows.get(WIN).is_none());
@@ -10238,6 +10671,37 @@ mod tests {
     struct Offscreen {
         app: Session,
         _layer: objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>,
+        /// [`Offscreen::attach`] 接上的别的窗口的 layer。
+        more: Vec<objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Offscreen {
+        /// 再接一个 800×500 的离屏窗口 `win`，带上 `seed`，然后定下网格（前端显示窗口后第一次
+        /// set_titlebar）。
+        fn attach(&mut self, win: WindowId, seed: u64, mode: ChromeMode) {
+            let layer = objc2_quartz_core::CAMetalLayer::new();
+            let ptr = &*layer as *const objc2_quartz_core::CAMetalLayer as *mut std::ffi::c_void;
+            // SAFETY: layer 放进 more，比 Session 晚 drop。
+            unsafe {
+                self.app.attach_window(
+                    win,
+                    SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
+                    (800, 500),
+                    2.0,
+                    mode,
+                    seed,
+                )
+            }
+            .unwrap();
+            self.more.push(layer);
+            self.app.set_titlebar(win, TitlebarMetrics::default());
+        }
+
+        /// `win` 的 tab，按顺序。
+        fn tabs(&self, win: WindowId) -> Vec<TabId> {
+            self.app.windows.get(win).unwrap().tabs.iter().collect()
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -10265,10 +10729,15 @@ mod tests {
                 size,
                 scale,
                 mode,
+                0,
             )
         }
         .unwrap();
-        Offscreen { app, _layer: layer }
+        Offscreen {
+            app,
+            _layer: layer,
+            more: Vec::new(),
+        }
     }
 
     /// 派发到现在为止的效果，交给 `apply`。
@@ -10343,7 +10812,6 @@ mod tests {
             [Edit::Begin(id, ..)] => *id,
             other => panic!("{other:?}"),
         };
-        let title = h.app.panes.get(fake.pane).unwrap().title.clone();
         h.app.context_target = Some((
             WIN,
             ContextTarget::Grid {
@@ -10372,7 +10840,9 @@ mod tests {
             text: Some("work".into()),
         });
         assert_eq!(clip.borrow().text.as_deref(), Some("old"));
-        assert_eq!(h.app.panes.get(fake.pane).unwrap().title, title);
+        // detach 兜底关掉了窗口的 tab，迟到的改名找不到 pane，也不会建出来。
+        assert!(h.app.panes.get(fake.pane).is_none());
+        assert!(!h.app.panes.values().any(|p| p.title == "work"));
     }
 
     fn clipboard_with(
@@ -11276,10 +11746,10 @@ mod tests {
         let mut app = session(TabPlacement::Left);
         app.headless_window(WIN);
         app.state_path = Some(path.clone());
-        assert!(app.sidebar_shown());
+        assert!(app.command_state(Some(WIN)).sidebar_shown());
         app.perform(WIN, Action::ToggleSidebar);
         assert_eq!(ws(&app).sidebar, SidebarState::new(300.0, true));
-        assert!(!app.sidebar_shown());
+        assert!(!app.command_state(Some(WIN)).sidebar_shown());
         assert_eq!(
             state_file::load(&path),
             state_file::State::new(SidebarState::new(300.0, true), 300.0)
@@ -11423,6 +11893,7 @@ mod tests {
                 (800, 500),
                 2.0,
                 ChromeMode::Drawn,
+                0,
             )
         }
         .unwrap_err();
@@ -11864,7 +12335,7 @@ mod tests {
     fn full_screen_follows_the_pushed_titlebar() {
         let clip = clipboard();
         let app = session(&clip, Arc::new(NoWake));
-        assert!(!app.is_full_screen());
+        assert!(!app.command_state(Some(WIN)).is_full_screen());
         let mut h = offscreen(app);
         for fullscreen in [true, false] {
             h.app.set_titlebar(
@@ -11874,7 +12345,7 @@ mod tests {
                     ..TitlebarMetrics::default()
                 },
             );
-            assert_eq!(h.app.is_full_screen(), fullscreen);
+            assert_eq!(h.app.command_state(Some(WIN)).is_full_screen(), fullscreen);
         }
     }
 
@@ -13617,7 +14088,7 @@ mod tests {
                 ..TitlebarMetrics::default()
             },
         );
-        assert!(!h.app.is_full_screen());
+        assert!(!h.app.command_state(Some(WIN)).is_full_screen());
         // 几何不用，全屏状态照记（菜单标题按它显示）。
         h.app.set_titlebar(
             WIN,
@@ -13627,7 +14098,7 @@ mod tests {
                 ..TitlebarMetrics::default()
             },
         );
-        assert!(h.app.is_full_screen());
+        assert!(h.app.command_state(Some(WIN)).is_full_screen());
         open_fake_tab(&mut h.app, "exec sleep 30", None);
         h.app.render(WIN);
         let w = h.app.windows.view(WIN).unwrap();
@@ -13840,5 +14311,478 @@ mod tests {
 
         h.app.sidebar_changed(WindowId(99), 200.0, false);
         assert_eq!(ws(&h.app).sidebar.width, chrome::MAX_SIDEBAR);
+    }
+
+    // ---- 多窗口（macos-shell.md 第 4b 阶段第 9 节） ----
+
+    const WIN2: WindowId = WindowId(8);
+    const WIN3: WindowId = WindowId(9);
+
+    /// 菜单命令的 id。
+    fn command_id(action: Action) -> crate::spec::CommandId {
+        (0..)
+            .find(|&id| commands::action(id) == Some(action))
+            .unwrap()
+    }
+
+    /// 派发到现在为止的效果，按 Debug 记下来。
+    fn effects(app: &mut Session) -> Vec<String> {
+        let mut seen = Vec::new();
+        drain(app, |effect| seen.push(format!("{effect:?}")));
+        seen
+    }
+
+    /// New Window：seed 记下发命令的窗口焦点 pane 的工作目录，没有窗口时是 None（主目录）；
+    /// 前端开不了新窗口时什么也不发。
+    #[test]
+    #[cfg(unix)]
+    fn new_window_seeds_the_cwd_of_the_window_it_came_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let fake = open_fake_tab(&mut app, "exec sleep 30", Some(dir.clone()));
+        wait_until("the shell is in the directory", || {
+            app.panes.get(fake.pane).and_then(Pane::working_dir) == Some(dir.clone())
+        });
+        drain(&mut app, |_| {});
+
+        app.perform(WIN, Action::NewWindow);
+        assert_eq!(
+            effects(&mut app),
+            Vec::<String>::new(),
+            "winit has one window"
+        );
+        assert!(app.window_seeds.is_empty());
+
+        app.set_can_open_windows(true);
+        app.perform(WIN, Action::NewWindow);
+        app.main_message(MainMsg::Command(None, command_id(Action::NewWindow), false));
+        assert_eq!(
+            effects(&mut app),
+            ["App(NewWindow(1))", "App(NewWindow(2))"]
+        );
+        assert_eq!(app.window_seeds[&1].0, Seed::Cwd(Some(dir)));
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        assert_eq!(app.window_seeds[&2].0, Seed::Cwd(home));
+    }
+
+    /// 前端建好窗口、第一次定下网格时按 seed 开 tab，seed 用掉；seed 是 0 或者不认识时也开一个。
+    /// start 之前建的窗口（第一个）不在这里开。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_new_window_opens_a_tab_from_its_seed() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.set_titlebar(WIN, TitlebarMetrics::default());
+        assert_eq!(h.tabs(WIN), [], "the first tab is start's");
+        h.app.set_can_open_windows(true);
+        h.app.started = true;
+        h.app.request_window(Seed::Cwd(None));
+        h.attach(WIN2, 1, ChromeMode::Drawn);
+        assert!(h.app.window_seeds.is_empty(), "taken");
+        assert_eq!(h.tabs(WIN2).len(), 1);
+        h.attach(WIN3, 0, ChromeMode::Drawn);
+        assert_eq!(h.tabs(WIN3).len(), 1);
+        h.attach(WindowId(10), 99, ChromeMode::Drawn);
+        assert_eq!(h.tabs(WindowId(10)).len(), 1);
+        // 之后的 set_titlebar（尺寸、全屏）不再开。
+        h.app.set_titlebar(WIN2, TitlebarMetrics::default());
+        assert_eq!(h.tabs(WIN2).len(), 1);
+    }
+
+    /// 建窗口失败：attach 失败或者前端在 attach 之前就失败了（drop_seed），seed 都丢掉。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_window_that_fails_to_open_drops_its_seed() {
+        use wgpu::rwh::{AppKitWindowHandle, RawWindowHandle};
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.set_can_open_windows(true);
+        app.request_window(Seed::Cwd(None));
+        app.request_window(Seed::Cwd(None));
+        let target = SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: None,
+            raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(
+                std::ptr::NonNull::dangling(),
+            )),
+        };
+        // SAFETY: 检查在建 surface 之前，view 指针不会被用到。
+        let attached =
+            unsafe { app.attach_window(WIN2, target, (800, 500), 2.0, ChromeMode::Drawn, 1) };
+        assert!(attached.is_err());
+        assert!(!app.window_seeds.contains_key(&1));
+        app.drop_seed(2);
+        app.drop_seed(77);
+        assert!(app.window_seeds.is_empty());
+    }
+
+    /// 同时等着的 seed 最多 [`MAX_SEEDS`] 个；过了 [`SEED_TTL`] 的在下次登记时丢掉，取的时候也不算。
+    #[test]
+    fn window_seeds_are_capped_and_expire() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.set_can_open_windows(true);
+        for _ in 0..MAX_SEEDS + 1 {
+            app.request_window(Seed::Cwd(None));
+        }
+        assert_eq!(app.window_seeds.len(), MAX_SEEDS);
+        assert_eq!(effects(&mut app).len(), MAX_SEEDS);
+
+        let old = Instant::now()
+            .checked_sub(SEED_TTL + Duration::from_secs(1))
+            .unwrap();
+        for id in [1, 2] {
+            app.window_seeds.get_mut(&id).unwrap().1 = old;
+        }
+        app.request_window(Seed::Cwd(None));
+        assert_eq!(app.window_seeds.len(), MAX_SEEDS - 1);
+        assert!(!app.window_seeds.contains_key(&1));
+        assert_eq!(
+            effects(&mut app),
+            [format!("App(NewWindow({}))", MAX_SEEDS + 1)]
+        );
+
+        app.window_seeds.get_mut(&3).unwrap().1 = old;
+        assert_eq!(app.take_seed(3), None, "expired");
+        assert_eq!(app.take_seed(4), Some(Seed::Cwd(None)));
+    }
+
+    /// `Seed::Tab`：新窗口把那个 tab 挪过来（pane 和进程不变），不另开；那个 tab 在新窗口出来
+    /// 之前一直在原来的窗口里，已经关了时开一个新 tab。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_tab_seed_moves_the_tab_into_the_new_window() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.set_can_open_windows(true);
+        h.app.started = true;
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let pid = h.app.panes.get(b.pane).unwrap().child_pid();
+        drain(&mut h.app, |_| {});
+
+        h.app.move_tab_to_new_window(b.tab);
+        assert_eq!(effects(&mut h.app), ["App(NewWindow(1))"]);
+        assert_eq!(h.tabs(WIN), [a.tab, b.tab], "stays until the window opens");
+        h.attach(WIN2, 1, ChromeMode::Drawn);
+        assert_eq!(h.tabs(WIN2), [b.tab]);
+        assert_eq!(h.tabs(WIN), [a.tab]);
+        assert_eq!(h.app.panes.focused_id(b.tab), Some(b.pane));
+        assert_eq!(h.app.panes.get(b.pane).unwrap().child_pid(), pid);
+
+        // 挪之前 tab 关了：开一个新的。
+        h.app.move_tab_to_new_window(a.tab);
+        let c = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.close_tab(a.tab);
+        h.attach(WIN3, 2, ChromeMode::Drawn);
+        let opened = h.tabs(WIN3);
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0] != a.tab && opened[0] != c.tab, "{opened:?}");
+        assert_eq!(h.tabs(WIN), [c.tab]);
+    }
+
+    /// 关窗口（红灯）只数这个窗口里在跑任务的 tab，确认挂在这个窗口上；取消了什么都不关，
+    /// 确认了关掉它的 tab、发 Close，别的窗口不动。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn closing_a_window_asks_about_its_own_tabs_only() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.attach(WIN2, 0, ChromeMode::Drawn);
+        let mine = open_fake_tab_in(&mut h.app, WIN2, "set -m; sleep 30; true", None);
+        let idle = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+        let others: Vec<_> = (0..2)
+            .map(|_| open_fake_tab(&mut h.app, "set -m; sleep 30; true", None))
+            .collect();
+        wait_until("every sleep holds the foreground", || {
+            [mine.pane, others[0].pane, others[1].pane]
+                .iter()
+                .all(|&p| h.app.panes.get(p).is_some_and(Pane::is_running))
+        });
+        assert_eq!(h.app.busy_tab_count_in(WIN2), 1);
+        drain(&mut h.app, |_| {});
+
+        h.app.close_requested(WIN2);
+        let asked = confirms_in(&mut h.app, WIN2);
+        let expected = crate::closing::close_window_prompt(1).unwrap();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(
+            (asked[0].1.as_str(), &asked[0].2),
+            (expected.0, &expected.1)
+        );
+        h.app.main_message(MainMsg::DialogResult {
+            id: asked[0].0,
+            answer: Answer::Cancel,
+        });
+        assert_eq!(h.tabs(WIN2), [mine.tab, idle.tab]);
+        assert!(!effects(&mut h.app).iter().any(|e| e.contains("Close")));
+
+        h.app.close_requested(WIN2);
+        let asked = confirms_in(&mut h.app, WIN2);
+        h.app.main_message(MainMsg::DialogResult {
+            id: asked[0].0,
+            answer: Answer::Confirm,
+        });
+        assert_eq!(h.tabs(WIN2), []);
+        assert!(h.app.panes.get(mine.pane).is_none() && h.app.panes.get(idle.pane).is_none());
+        let seen = effects(&mut h.app);
+        assert!(
+            seen.contains(&format!("Window({WIN2:?}, Close)")),
+            "{seen:?}"
+        );
+        assert!(!seen.iter().any(|e| e.contains("Quit")), "{seen:?}");
+        assert_eq!(h.tabs(WIN).len(), 2);
+        // 前端关窗口时 detach。
+        h.app.detach_window(WIN2);
+        assert_eq!(h.app.busy_tab_count(), 2);
+    }
+
+    /// 关最后一个窗口（没有任务在跑）：直接退出，不发 Close。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn closing_the_last_window_quits() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.close_requested(WIN);
+        let seen = effects(&mut h.app);
+        assert!(seen.contains(&"App(Quit)".to_owned()), "{seen:?}");
+        assert!(!seen.iter().any(|e| e.contains("Close")), "{seen:?}");
+        assert!(h.app.panes.get(tab.pane).is_none());
+    }
+
+    /// 关掉一个窗口的最后一个 tab：还有别的窗口时只关这个窗口，不问；只剩它时退出。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn closing_the_last_tab_closes_only_its_window() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.attach(WIN2, 0, ChromeMode::Drawn);
+        let first = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let second = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+
+        h.app.close_tab(second.tab);
+        let seen = effects(&mut h.app);
+        assert!(
+            seen.contains(&format!("Window({WIN2:?}, Close)")),
+            "{seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|e| e.contains("Quit") || e.contains("ShowSheet"))
+        );
+        h.app.detach_window(WIN2);
+
+        h.app.close_tab(first.tab);
+        let seen = effects(&mut h.app);
+        assert!(seen.contains(&"App(Quit)".to_owned()), "{seen:?}");
+        assert!(!seen.iter().any(|e| e.contains("Close")), "{seen:?}");
+    }
+
+    /// 前端没经过 close_window 就释放了窗口（退出时逐个释放）：detach 关掉它剩下的 tab 和
+    /// pane，不发 Close 也不退出。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn detaching_a_window_closes_its_tabs() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.attach(WIN2, 0, ChromeMode::Drawn);
+        let kept = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let gone = open_fake_tab_in(&mut h.app, WIN2, "set -m; sleep 30; true", None);
+        wait_until("sleep holds the foreground", || {
+            h.app.panes.get(gone.pane).is_some_and(Pane::is_running)
+        });
+        drain(&mut h.app, |_| {});
+        h.app.detach_window(WIN2);
+        assert!(h.app.panes.get(gone.pane).is_none());
+        assert!(h.app.panes.get(kept.pane).is_some());
+        assert_eq!(h.app.busy_tab_count(), 0);
+        let seen = effects(&mut h.app);
+        assert!(
+            !seen
+                .iter()
+                .any(|e| e.contains("Close") || e.contains("Quit")),
+            "{seen:?}"
+        );
+    }
+
+    /// ⌘Q：数所有窗口的 tab，确认挂在 key window 上（不是发命令的窗口）；没有 key window 时
+    /// 挂在第一个窗口上。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn quitting_asks_on_the_key_window() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.attach(WIN2, 0, ChromeMode::Drawn);
+        let a = open_fake_tab(&mut h.app, "set -m; sleep 30; true", None);
+        let b = open_fake_tab_in(&mut h.app, WIN2, "set -m; sleep 30; true", None);
+        wait_until("both sleeps hold the foreground", || {
+            [a.pane, b.pane]
+                .iter()
+                .all(|&p| h.app.panes.get(p).is_some_and(Pane::is_running))
+        });
+        h.app.focus_changed(WIN, true);
+        h.app.focus_changed(WIN, false);
+        h.app.focus_changed(WIN2, true);
+        drain(&mut h.app, |_| {});
+
+        h.app.perform(WIN, Action::Quit);
+        let asked = confirms_in(&mut h.app, WIN2);
+        let expected = crate::closing::quit_prompt(2).unwrap();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(
+            (asked[0].1.as_str(), &asked[0].2),
+            (expected.0, &expected.1)
+        );
+        h.app.main_message(MainMsg::DialogResult {
+            id: asked[0].0,
+            answer: Answer::Cancel,
+        });
+
+        h.app.focus_changed(WIN2, false);
+        h.app
+            .main_message(MainMsg::Command(None, command_id(Action::Quit), false));
+        assert_eq!(confirms_in(&mut h.app, WIN).len(), 1);
+    }
+
+    /// 同一个窗口里 move_tab 的 index 是"插在哪一格"：往后挪时自己空出来的那格不算。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn moving_a_tab_within_its_window_inserts_before_the_slot() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let [a, b, c] =
+            std::array::from_fn(|_| open_fake_tab(&mut h.app, "exec sleep 30", None).tab);
+        h.app.move_tab(a, WIN, 2);
+        assert_eq!(h.tabs(WIN), [b, a, c]);
+        h.app.move_tab(c, WIN, 0);
+        assert_eq!(h.tabs(WIN), [c, b, a]);
+        h.app.move_tab(c, WIN, 3);
+        assert_eq!(h.tabs(WIN), [b, a, c]);
+    }
+
+    /// 跨窗口 move_tab：pane 和进程不变，在目标窗口成为活动 tab；源窗口里跟它有关的状态清掉，
+    /// 两个窗口都发 TABS_CHANGED；源窗口空了就关掉，不问。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn moving_a_tab_to_another_window() {
+        let mut h = native_window(TabPlacement::Top);
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let c = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+        let pid = h.app.panes.get(b.pane).unwrap().child_pid();
+        h.app.sync_native_chrome();
+        drain(&mut h.app, |_| {});
+        ws_mut(&mut h.app).pressed_close = Some(b.tab);
+        h.app.context_target = Some((WIN, ContextTarget::Tab(b.tab)));
+
+        h.app.move_tab(b.tab, WIN2, 0);
+        assert_eq!(h.tabs(WIN2), [b.tab, c.tab]);
+        assert_eq!(h.app.windows.get(WIN2).unwrap().tabs.active(), Some(b.tab));
+        assert_eq!(h.tabs(WIN), [a.tab]);
+        assert_eq!(ws(&h.app).tabs.active(), Some(a.tab));
+        assert_eq!(h.app.panes.focused_id(b.tab), Some(b.pane));
+        assert_eq!(h.app.panes.get(b.pane).unwrap().child_pid(), pid);
+        assert_eq!(ws(&h.app).pressed_close, None);
+        assert!(h.app.context_target.is_none());
+        h.app.sync_native_chrome();
+        let mut changed = Vec::new();
+        drain(&mut h.app, |effect| {
+            if let Effect::Window(win, WindowEffect::TabsChanged { .. }) = effect {
+                changed.push(win);
+            }
+        });
+        changed.sort_by_key(|w| w.0);
+        assert_eq!(changed, [WIN, WIN2]);
+
+        h.app.move_tab(a.tab, WIN2, 9);
+        assert_eq!(h.tabs(WIN2), [b.tab, c.tab, a.tab]);
+        let seen = effects(&mut h.app);
+        assert!(
+            seen.contains(&format!("Window({WIN:?}, Close)")),
+            "{seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|e| e.contains("ShowSheet") || e.contains("Quit"))
+        );
+        assert!(h.app.panes.get(a.pane).is_some(), "nothing closed");
+    }
+
+    // ---- 第 1 步变异核对漏掉的四处（macos-shell.md 第 4b 阶段第 1 节） ----
+
+    /// PTY 输出落在窗口的活动 tab：光标重新开始闪；后台 tab 的输出不算。
+    #[test]
+    #[cfg(unix)]
+    fn output_in_the_active_tab_restarts_the_blink() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let background = open_fake_tab(&mut app, "exec sleep 30", None);
+        let active = open_fake_tab(&mut app, "exec sleep 30", None);
+        assert_eq!(ws(&app).tabs.active(), Some(active.tab));
+        // 很久没有输入：已经停在常亮，不再定时。
+        let idle = |app: &mut Session| {
+            let old = Instant::now()
+                .checked_sub(crate::blink::IDLE_STOP + Duration::from_secs(1))
+                .unwrap();
+            ws_mut(app).blink = crate::blink::Blink::new(true, old);
+        };
+        let blinking = |app: &Session| ws(app).blink.next_change(true, Instant::now()).is_some();
+        idle(&mut app);
+        app.main_message(MainMsg::Wakeup(background.pane));
+        assert!(!blinking(&app), "a background tab's output");
+        app.main_message(MainMsg::Wakeup(active.pane));
+        assert!(blinking(&app));
+    }
+
+    /// 拖选区的自动滚动到点才推进：没到点时定时不动，到点了才跑（这里没在拖，跑完就清掉）。
+    #[test]
+    fn autoscroll_runs_only_when_due() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.headless_window(WIN);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        ws_mut(&mut app).autoscroll_at = Some(later);
+        app.window_timers(WIN, now);
+        assert_eq!(ws(&app).autoscroll_at, Some(later), "not due yet");
+        ws_mut(&mut app).autoscroll_at = Some(now);
+        app.window_timers(WIN, now);
+        assert_eq!(ws(&app).autoscroll_at, None, "ran");
+    }
+
+    /// 窗口失焦时拖到一半的 tab 回到原位：松开收不到，不能一直挂着。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn losing_focus_drops_a_tab_drag() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let first = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let layout = {
+            let w = ws(&h.app);
+            w.tab_layout(w.view.as_ref().unwrap())
+        };
+        ws_mut(&mut h.app).tab_drag = Some((TabDrag::press(&layout, 0, 10.0, 10.0), first.tab));
+        h.app.focus_changed(WIN, false);
+        assert!(ws(&h.app).tab_drag.is_none());
+    }
+
+    /// 光标闪烁的下一次切换算进 Session 要醒来的时间。
+    #[test]
+    fn the_blink_wakes_the_session() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.headless_window(WIN);
+        assert_eq!(app.timers(), None);
+        let at = Instant::now() + Duration::from_millis(250);
+        ws_mut(&mut app).blink_wake_at = Some(at);
+        assert_eq!(app.timers(), Some(at));
     }
 }

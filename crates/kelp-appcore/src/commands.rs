@@ -13,6 +13,8 @@ use crate::spec::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    /// ⌘N：开一个新窗口，第一个 tab 的工作目录取自发命令的窗口。
+    NewWindow,
     NewTab,
     /// ⌘W：关焦点 pane，tab 只剩这一个 pane 时关 tab（splits.md §1）。
     Close,
@@ -106,6 +108,12 @@ pub enum When {
     TabExists(usize),
     /// tab 在左边或右边的侧栏里（上方布局没有侧栏可折叠）。
     TabsOnSide,
+    /// 前端能开新窗口（Swift 外壳能，winit 前端不能）。
+    CanOpenWindows,
+    /// 命令落在一个窗口上（菜单命令是窗口接住的）。
+    HasWindow,
+    /// New Tab：在窗口里开 tab；一个终端窗口都没有时开新窗口（[`CommandState::can_open_tab`]）。
+    CanOpenTab,
 }
 
 /// 判断启用条件要用的状态。选区要锁内核才知道，所以做成按需查询。
@@ -118,6 +126,12 @@ pub trait CommandState {
     fn sidebar_shown(&self) -> bool;
     /// 窗口在原生全屏里。
     fn is_full_screen(&self) -> bool;
+    /// 前端能开新窗口。
+    fn can_open_windows(&self) -> bool;
+    /// 命令落在一个窗口上。
+    fn has_window(&self) -> bool;
+    /// New Tab 有地方开：命令落在窗口上，或者一个终端窗口都没有、前端能开新窗口。
+    fn can_open_tab(&self) -> bool;
 }
 
 impl When {
@@ -128,7 +142,10 @@ impl When {
             When::HasTab => state.tab_count() > 0,
             When::MultipleTabs => state.tab_count() > 1,
             When::TabExists(i) => i < state.tab_count(),
-            When::TabsOnSide => state.tabs_on_side(),
+            When::TabsOnSide => state.has_window() && state.tabs_on_side(),
+            When::CanOpenWindows => state.can_open_windows(),
+            When::HasWindow => state.has_window(),
+            When::CanOpenTab => state.can_open_tab(),
         }
     }
 }
@@ -240,13 +257,27 @@ pub static COMMANDS: &[Command] = &[
         &[ch("<", CMD_SHIFT), ch(",", CMD_SHIFT)],
         &[ch("<", CTRL_SHIFT), ch(",", CTRL_SHIFT)],
     ),
-    cmd(
-        A::NewTab,
-        "new_tab",
-        "New Tab",
-        Some(M::Shell),
-        &[ch("t", CMD)],
-        &[ch("t", CTRL_SHIFT)],
+    when(
+        When::CanOpenWindows,
+        cmd(
+            A::NewWindow,
+            "new_window",
+            "New Window",
+            Some(M::Shell),
+            &[ch("n", CMD)],
+            &[ch("n", CTRL_SHIFT)],
+        ),
+    ),
+    when(
+        When::CanOpenTab,
+        cmd(
+            A::NewTab,
+            "new_tab",
+            "New Tab",
+            Some(M::Shell),
+            &[ch("t", CMD)],
+            &[ch("t", CTRL_SHIFT)],
+        ),
     ),
     // 分屏（splits.md §2）。split left、up 只放菜单。其他平台的键做 Windows/Linux 时再定。
     // 菜单项不按放不放得下禁用（§1），放不下时什么都不做。
@@ -443,13 +474,16 @@ pub static COMMANDS: &[Command] = &[
     ),
     // 系统的原生全屏（winit 的 Borderless 在 macOS 上就是 toggleFullScreen:）。Ctrl+Cmd+F 是
     // macOS 的惯例；其他平台以后再定。
-    after_separator(cmd(
-        A::ToggleFullScreen,
-        "toggle_full_screen",
-        "Toggle Full Screen",
-        Some(M::View),
-        &[ch("f", CMD.union(CTRL))],
-        &[],
+    after_separator(when(
+        When::HasWindow,
+        cmd(
+            A::ToggleFullScreen,
+            "toggle_full_screen",
+            "Toggle Full Screen",
+            Some(M::View),
+            &[ch("f", CMD.union(CTRL))],
+            &[],
+        ),
     )),
     // 侧栏的开关按钮做同一件事（tooltip 里写着这个快捷键）。tab 在上方时变灰，按键照样吃掉
     // （kelp-f6 2026-10-21 定：和其他命令一致；Ctrl+Cmd 组合交给终端也发不出什么）。
@@ -765,10 +799,26 @@ pub enum Elsewhere {
 
 pub fn elsewhere(action: Action) -> Elsewhere {
     match action {
-        Action::OpenSettings | Action::ReloadConfiguration | Action::Quit => Elsewhere::Run,
+        // New Tab：一个终端窗口都没有时开新窗口，有窗口时变灰（`When::CanOpenTab`）。
+        action if is_app(action) || action == Action::NewTab => Elsewhere::Run,
         Action::Close => Elsewhere::CloseKeyWindow,
         _ => Elsewhere::Ignore,
     }
+}
+
+/// 和窗口无关的命令：作用在整个 app 上（字号也是整个 app 一个）。key window 不是终端窗口、
+/// 或者没有窗口时照常执行；Session 也按这份名单把它们交给 `perform_app`。只有这一份。
+pub fn is_app(action: Action) -> bool {
+    matches!(
+        action,
+        Action::NewWindow
+            | Action::OpenSettings
+            | Action::ReloadConfiguration
+            | Action::Quit
+            | Action::IncreaseFontSize
+            | Action::DecreaseFontSize
+            | Action::ResetFontSize
+    )
 }
 
 /// 菜单项现在是否可用（AppKit 的 validateMenuItem 问的就是这个）。`key_window_elsewhere`：
@@ -1238,18 +1288,22 @@ mod tests {
                 (Some(Action::ReloadConfiguration), "<", true),
             ]
         );
-        let new_tab = &spec.menus[0].items[0];
-        let MenuItemSpec::Command {
-            shortcut: Some(key),
-            ..
-        } = new_tab
-        else {
-            panic!("New Tab has no shortcut: {new_tab:?}");
-        };
-        assert_eq!(
-            (key.key.as_str(), key.command, key.shift),
-            ("t", true, false)
-        );
+        for (i, title, letter) in [(0, "New Window", "n"), (1, "New Tab", "t")] {
+            let item = &spec.menus[0].items[i];
+            let MenuItemSpec::Command {
+                title: got,
+                shortcut: Some(key),
+                ..
+            } = item
+            else {
+                panic!("{title} has no shortcut: {item:?}");
+            };
+            assert_eq!(got, title);
+            assert_eq!(
+                (key.key.as_str(), key.command, key.shift),
+                (letter, true, false)
+            );
+        }
     }
 
     #[test]
@@ -1295,6 +1349,15 @@ mod tests {
         fn is_full_screen(&self) -> bool {
             false
         }
+        fn can_open_windows(&self) -> bool {
+            false
+        }
+        fn has_window(&self) -> bool {
+            true
+        }
+        fn can_open_tab(&self) -> bool {
+            true
+        }
     }
 
     /// tab 在不在侧栏里。
@@ -1315,6 +1378,15 @@ mod tests {
         }
         fn is_full_screen(&self) -> bool {
             false
+        }
+        fn can_open_windows(&self) -> bool {
+            false
+        }
+        fn has_window(&self) -> bool {
+            true
+        }
+        fn can_open_tab(&self) -> bool {
+            true
         }
     }
 
@@ -1339,6 +1411,15 @@ mod tests {
         }
         fn is_full_screen(&self) -> bool {
             self.full_screen
+        }
+        fn can_open_windows(&self) -> bool {
+            false
+        }
+        fn has_window(&self) -> bool {
+            true
+        }
+        fn can_open_tab(&self) -> bool {
+            true
         }
     }
 
@@ -1471,22 +1552,26 @@ mod tests {
             Action::OpenSettings,
             Action::ReloadConfiguration,
             Action::Quit,
+            Action::IncreaseFontSize,
+            Action::DecreaseFontSize,
+            Action::ResetFontSize,
         ] {
             assert_eq!(elsewhere(action), Elsewhere::Run);
             assert!(menu_item_enabled(id(action), &state, true));
         }
+        // 这两项照常执行，能不能用看状态：State 开不了窗口（winit），开得了 tab。
+        assert_eq!(elsewhere(Action::NewWindow), Elsewhere::Run);
+        assert!(!menu_item_enabled(id(Action::NewWindow), &state, true));
+        assert_eq!(elsewhere(Action::NewTab), Elsewhere::Run);
+        assert!(menu_item_enabled(id(Action::NewTab), &state, true));
         assert_eq!(elsewhere(Action::Close), Elsewhere::CloseKeyWindow);
         assert!(menu_item_enabled(id(Action::Close), &state, true));
         for action in [
-            Action::NewTab,
             Action::CloseTab,
             Action::Split(SplitDir::Right),
             Action::NextPane,
             Action::ZoomPane,
             Action::ClearToStart,
-            Action::IncreaseFontSize,
-            Action::DecreaseFontSize,
-            Action::ResetFontSize,
             Action::Copy,
             Action::Paste,
             Action::ToggleFullScreen,
@@ -1495,6 +1580,20 @@ mod tests {
             assert_eq!(elsewhere(action), Elsewhere::Ignore, "{action:?}");
             assert!(menu_item_enabled(id(action), &state, false), "{action:?}");
             assert!(!menu_item_enabled(id(action), &state, true), "{action:?}");
+        }
+    }
+
+    /// app 的命令只有 `is_app` 一份名单：在别处照常执行的，除了 New Tab（没有窗口时开新窗口）
+    /// 都在名单里，反过来也是。
+    #[test]
+    fn app_commands_are_the_ones_that_run_elsewhere() {
+        for command in COMMANDS {
+            let action = command.action;
+            assert_eq!(
+                elsewhere(action) == Elsewhere::Run,
+                is_app(action) || action == Action::NewTab,
+                "{action:?}"
+            );
         }
     }
 
