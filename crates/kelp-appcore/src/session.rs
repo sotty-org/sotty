@@ -1978,10 +1978,11 @@ impl Session {
         }
     }
 
-    fn scroll(&self, scroll: ViewportScroll) {
+    fn scroll(&mut self, scroll: ViewportScroll) {
         if let Some(pane) = self.active_pane() {
             pane.core().lock().scroll_viewport(scroll);
             self.redraw();
+            self.follow_scroll();
         }
     }
 
@@ -2315,6 +2316,9 @@ impl Session {
             pane.paste(text);
             self.blink.activity(Instant::now());
             self.redraw();
+            if self.active_pane_id() == Some(id) {
+                self.follow_scroll();
+            }
         }
     }
 
@@ -2439,6 +2443,7 @@ impl Session {
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
             self.blink.activity(Instant::now());
             self.redraw();
+            self.follow_scroll();
         }
     }
 
@@ -2450,6 +2455,7 @@ impl Session {
             pane.commit_text(text);
             self.blink.activity(Instant::now());
             self.redraw();
+            self.follow_scroll();
         }
     }
 
@@ -3090,6 +3096,10 @@ impl Session {
             .is_some_and(|pane| pane.wheel(lines, point, pixel, mods))
         {
             self.redraw();
+            // 拖选时指针在别的 pane 上，滚的是那个 pane，选区所在的活动 pane 没动。
+            if self.active_pane_id() == Some(g.id) {
+                self.follow_scroll();
+            }
         }
     }
 
@@ -3674,6 +3684,21 @@ impl Session {
             self.apply_mouse(&[out], point, pixel);
         }
         self.autoscroll_at = Some(now + crate::mouse::AUTOSCROLL_EVERY);
+    }
+
+    /// 活动 pane 的视口滚了（滚轮、翻页，打字、输入法提交、粘贴滚回底部）：正在拖的选区端点
+    /// 跟到指针现在所在的格子（见 `Pointer::scrolled`），指针在网格外时贴到边上，和
+    /// `grid_move` 一样。只按下还没拖时不动。视口其实没动（已经在底部）时也照发：端点本来就在
+    /// 这个格子上，内核里什么也没变。
+    fn follow_scroll(&mut self) {
+        if !self.mouse.selecting() {
+            return;
+        }
+        let Some((point, pixel, _, _)) = self.pointer.and_then(|pos| self.grid_point(pos)) else {
+            return;
+        };
+        let outs = self.mouse.scrolled(point);
+        self.apply_mouse(&outs, point, pixel);
     }
 
     /// 把鼠标手势的结果交给活动 pane：选区操作给内核，上报事件按当前修饰键编码给程序。
@@ -7253,6 +7278,8 @@ mod tests {
         span: Arc<std::sync::Mutex<Option<kelp_core::SelectionSpan>>>,
         /// OSC 11 改过的默认背景色，画下一帧时进快照。
         bg: Arc<std::sync::Mutex<Option<kelp_core::Rgb>>>,
+        /// 视口，画下一帧时进快照。
+        viewport: Arc<std::sync::Mutex<kelp_core::Viewport>>,
     }
 
     #[cfg(unix)]
@@ -7316,6 +7343,7 @@ mod tests {
         let modes = core.modes.clone();
         let span = core.span.clone();
         let bg = core.bg.clone();
+        let viewport = core.viewport.clone();
         let gate = WakeupGate::default();
         let pane_id = app.panes.alloc();
         let listener = ProxyListener {
@@ -7343,6 +7371,7 @@ mod tests {
             modes,
             span,
             bg,
+            viewport,
         };
         (pane, fake)
     }
@@ -9707,6 +9736,129 @@ mod tests {
         assert!(
             matches!(calls.as_slice(), [Call::Select(SelectOp::Update { .. })]),
             "{calls:?}"
+        );
+    }
+
+    /// 拖选途中滚视口：滚轮、翻页，打字、输入法提交、粘贴滚回底部以后，内核先收到滚动，再收到
+    /// 一条 Update，端点落在指针所在的格子（指针没动，底下换成了别的行）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn scrolling_mid_drag_moves_the_selection_head_to_the_pointer() {
+        use crate::fake_core::Call;
+        use kelp_core::{SelectOp, ViewportScroll};
+
+        let clip = clipboard();
+        let app = session(&clip, Arc::new(NoWake));
+        let mut h = offscreen_at(app, (800, 500), 1.0);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        // 视口在 scrollback 中间，滚轮往哪边都能滚。
+        *fake.viewport.lock().unwrap() = kelp_core::Viewport {
+            display_offset: 50,
+            history: 100,
+        };
+        h.app.render();
+        let grid = h.app.window.as_ref().unwrap().chrome.grid;
+        let (x, y) = (f64::from(grid.x) + 20.0, f64::from(grid.y + grid.h / 2.0));
+        h.app.pointer_moved(WIN, (x, y));
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+        h.app.pointer_moved(WIN, (x + 40.0, y));
+        let head = match pointer_calls(&fake).last() {
+            Some(Call::Select(SelectOp::Update { point })) => *point,
+            other => panic!("{other:?}"),
+        };
+        let scroll_calls = |fake: &FakeTab| -> Vec<Call> {
+            std::mem::take(&mut *fake.calls.lock().unwrap())
+                .into_iter()
+                .filter(|c| matches!(c, Call::Scroll(_) | Call::Select(_)))
+                .collect()
+        };
+        scroll_calls(&fake);
+        let update = Call::Select(SelectOp::Update { point: head });
+
+        h.app
+            .scroll_wheel(WIN, crate::mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 });
+        let calls = scroll_calls(&fake);
+        assert!(
+            matches!(&calls[..], [Call::Scroll(ViewportScroll::Lines(_)), u] if *u == update),
+            "{calls:?}"
+        );
+
+        h.app.perform(Action::ScrollPageUp);
+        assert_eq!(
+            scroll_calls(&fake),
+            [Call::Scroll(ViewportScroll::Pages(1)), update.clone()]
+        );
+
+        let mut a = plain_key('a');
+        a.event.text = Some("a".into());
+        h.app.key(WIN, a);
+        assert_eq!(
+            scroll_calls(&fake),
+            [Call::Scroll(ViewportScroll::Bottom), update.clone()]
+        );
+
+        // 输入法提交、粘贴（剪贴板里是 "old"）也滚回底部。
+        h.app.commit_text(WIN, "x");
+        assert_eq!(
+            scroll_calls(&fake),
+            [Call::Scroll(ViewportScroll::Bottom), update.clone()]
+        );
+        h.app.perform(Action::Paste);
+        assert_eq!(
+            scroll_calls(&fake),
+            [Call::Scroll(ViewportScroll::Bottom), update]
+        );
+
+        // 松开以后再滚，选区不动。
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+        h.app.perform(Action::ScrollPageUp);
+        assert_eq!(
+            scroll_calls(&fake),
+            [Call::Scroll(ViewportScroll::Pages(1))]
+        );
+    }
+
+    /// 只按下还没拖时滚视口，不发 Update：触控板的惯性滚动常在点击时还没停，不能把一次单击
+    /// 变成选区。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn scrolling_before_the_drag_starts_leaves_the_click_alone() {
+        use crate::fake_core::Call;
+        use kelp_core::SelectOp;
+
+        let clip = clipboard();
+        let app = session(&clip, Arc::new(NoWake));
+        let mut h = offscreen_at(app, (800, 500), 1.0);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        *fake.viewport.lock().unwrap() = kelp_core::Viewport {
+            display_offset: 50,
+            history: 100,
+        };
+        h.app.render();
+        let grid = h.app.window.as_ref().unwrap().chrome.grid;
+        let at = (f64::from(grid.x) + 20.0, f64::from(grid.y + grid.h / 2.0));
+        h.app.pointer_moved(WIN, at);
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+        h.app
+            .scroll_wheel(WIN, crate::mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 });
+        h.app.perform(Action::ScrollPageUp);
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+        let calls = pointer_calls(&fake);
+        assert!(
+            matches!(calls[..], [Call::Select(SelectOp::Arm { .. })]),
+            "{calls:?}"
+        );
+        assert!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, Call::Scroll(kelp_core::ViewportScroll::Lines(_)))),
+            "the wheel still scrolls"
         );
     }
 

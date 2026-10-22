@@ -7,7 +7,7 @@ use std::time::Instant;
 use kelp_core::{
     ClearOutcome, ClipboardKind, CursorShape, GridSize, HitInfo, KeyEvent, Modes, MouseEvent,
     Palette, ProgramStatus, RenderSnapshot, Rgb, SelectOp, SelectionSpan, TermEvent, TerminalCore,
-    ViewPoint, ViewportScroll,
+    ViewPoint, Viewport, ViewportScroll,
 };
 
 /// app 对内核的一次调用（只记测试关心的几种）。
@@ -38,6 +38,8 @@ pub struct FakeCore {
     pub span: Arc<Mutex<Option<SelectionSpan>>>,
     /// 程序用 OSC 11 改过的默认背景色，测试里设；None 时快照的调色板不动。
     pub bg: Arc<Mutex<Option<Rgb>>>,
+    /// 快照里的视口（滚轮看它判断还能不能滚），测试里设。`scroll_viewport` 不改它。
+    pub viewport: Arc<Mutex<Viewport>>,
     events: Vec<TermEvent>,
     /// 等 PTY 线程取走的应答。`set_palette` 放一行 `palette-set`，代替真内核的 997 通知。
     replies: Vec<u8>,
@@ -69,6 +71,7 @@ impl TerminalCore for FakeCore {
 
     fn snapshot(&mut self, snap: &mut RenderSnapshot) {
         snap.selection = *self.span.lock().unwrap();
+        snap.viewport = *self.viewport.lock().unwrap();
         if let Some(bg) = *self.bg.lock().unwrap() {
             snap.palette.bg = bg;
         }

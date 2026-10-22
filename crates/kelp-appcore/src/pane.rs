@@ -2077,6 +2077,76 @@ mod tests {
         assert_eq!(g.thumb.y, g.track.y);
     }
 
+    /// 端到端：拖选途中滚轮往回滚 3 行，指针没动，选区延伸到滚出来的行（`Pointer::scrolled`
+    /// 的 Update 按滚动以后的视口算）；起点还在按下的那行。
+    #[test]
+    fn a_drag_selection_follows_the_wheel_into_scrollback() {
+        on_each_backend(|name, make| {
+            a_drag_selection_follows_the_wheel_into_scrollback_on(name, make)
+        });
+    }
+
+    fn a_drag_selection_follows_the_wheel_into_scrollback_on(name: &str, make: MakeCore) {
+        use kelp_core::{Modifiers, MouseButton, ViewPoint};
+
+        use crate::mouse::Pointer;
+
+        let config = crate::setup::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let script = "i=0; while [ $i -lt 100 ]; do echo line $i; i=$((i+1)); done";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let mut pane = Pane::spawn(make(&config), SIZE, options, gate, listener).unwrap();
+        wait_exit(&notes);
+        pane.refresh_snapshot();
+
+        let p = |row, col| ViewPoint { row, col };
+        let none = Modifiers::empty();
+        let modes = Default::default();
+        let mut ptr = Pointer::default();
+        let outs = ptr.press(MouseButton::Left, p(0, 0), none, &modes, false, 1);
+        pane.apply_mouse(&outs, p(0, 0), (0, 0), none);
+        let outs = ptr.moved(p(0, 5), &modes);
+        pane.apply_mouse(&outs, p(0, 5), (0, 0), none);
+        assert!(pane.wheel(3, p(0, 5), (0, 0), none), "{name}");
+        let outs = ptr.scrolled(p(0, 5));
+        assert!(pane.apply_mouse(&outs, p(0, 5), (0, 0), none), "{name}");
+        ptr.release(MouseButton::Left);
+
+        // 视口顶行原来是 line k，往回滚 3 行以后是 line k-3：选区从 line k-3 的第 5 列（数字）
+        // 到 line k 的第 0 列。
+        let text = pane.core().lock().selection_text();
+        let text = text.unwrap_or_else(|| panic!("{name}: no selection"));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{name}: {text:?}");
+        let first: u32 = lines[0]
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}: {text:?}"));
+        assert_eq!(
+            lines[1..],
+            [
+                format!("line {}", first + 1).as_str(),
+                &format!("line {}", first + 2),
+                "l"
+            ],
+            "{name}"
+        );
+    }
+
     /// 全选拿到屏幕加全部 scrollback，视口回到原来的位置。
     #[test]
     fn select_all_covers_the_scrollback_and_keeps_the_viewport() {
