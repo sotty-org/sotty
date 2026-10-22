@@ -75,7 +75,7 @@ pub(crate) struct State {
     /// 回到主屏时视口还在原处（libghostty 每个屏各有自己的视口，switchScreen 不动它）。
     viewport: Viewport,
     scrollback_bytes: usize,
-    /// REP 重复的字符。
+    /// REP 重复的字符，字符集转换之前的。
     preceding: Option<char>,
     /// 主屏收到 ED 3 之后还没写过字。这时的 ED 2 不走提示符启发式（差异清单 ed2-after-ed3）。
     scrollback_erased: bool,

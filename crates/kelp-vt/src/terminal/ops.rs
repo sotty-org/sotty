@@ -241,6 +241,9 @@ impl State {
             return;
         }
         self.scrollback_erased = false;
+        // REP 重复的是收到的字符，按那时的字符集重新转换（xterm 的 lastchar、libghostty 的
+        // previous_char 都是转换之前的）。
+        let raw = c;
         let c = self.screen_mut().charsets.take().map(c);
         let clusters = self.modes.get(Mode::GraphemeCluster);
         if clusters
@@ -258,7 +261,7 @@ impl State {
             }
             return;
         }
-        self.preceding = Some(c);
+        self.preceding = Some(raw);
         let cols = self.cols_usize();
         let autowrap = self.modes.get(Mode::Autowrap);
         if self.screen().cursor.pending_wrap {

@@ -238,6 +238,12 @@ pub const CASES: &[(&str, &[u8])] = &[
     // E 用这个样式是照 libghostty，xterm 填的 E 是默认色。DECRQCRA 的差分测试发现。
     ("decaln_resets_pen", b"\x1b[1;4;7;31;42;58;5;3m\x1b#8x"),
     ("decaln_resets_origin", b"\x1b[2;4r\x1b[?6h\x1b#8\x1b[3;2Hx"),
+    // REP 重复收到的字符，按当前的字符集重新转换。DECRQCRA 的差分测试发现。
+    (
+        "rep_after_charset_change",
+        b"\x1b(0a\x1b(B\x1b[2b\x1b(0\x1b[b",
+    ),
+    ("rep_single_shift", b"\x1b*0\x1bNq\x1b[2b"),
 ];
 
 /// 带 resize 的用例：(名字, 先喂的字节, 依次改成的尺寸, 之后再喂的字节)。
