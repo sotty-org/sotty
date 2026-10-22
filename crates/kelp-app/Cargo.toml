@@ -11,6 +11,7 @@ env_logger = "0.11.11"
 kelp-agents = { path = "../kelp-agents" }
 kelp-appcore = { path = "../kelp-appcore" }
 kelp-core = { path = "../kelp-core" }
+kelp-alloc = { path = "../kelp-alloc" }
 kelp-import = { path = "../kelp-import", features = ["session"] }
 kelp-ipc = { path = "../kelp-ipc" }
 kelp-platform = { path = "../kelp-platform" }
