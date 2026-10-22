@@ -52,6 +52,9 @@ mod macos {
         id: Option<u64>,
         ok: Option<bool>,
         popup: Option<serde_json::Value>,
+        anchor: Option<u8>,
+        tabs: Option<serde_json::Value>,
+        tab_layout: Option<KelpTabLayout>,
         depth: usize,
     }
 
@@ -92,7 +95,7 @@ mod macos {
             rgb,
             dialog,
             // 只在 tag 对得上时读 union：别的效果的字节当 bool 读是 UB。
-            id: if e.tag == EFFECT_DISMISS_DIALOG {
+            id: if e.tag == EFFECT_DISMISS_DIALOG || e.tag == EFFECT_BEGIN_TAB_RENAME {
                 Some(unsafe { e.data.id })
             } else {
                 None
@@ -107,6 +110,20 @@ mod macos {
                 let json = unsafe { std::slice::from_raw_parts(m.json.ptr, m.json.len) };
                 serde_json::from_slice(json).unwrap()
             }),
+            anchor: if e.tag == EFFECT_POPUP_MENU {
+                Some(unsafe { e.data.popup_menu }.anchor)
+            } else {
+                None
+            },
+            tabs: (e.tag == EFFECT_TABS_CHANGED).then(|| {
+                let s = unsafe { e.data.string };
+                serde_json::from_slice(unsafe { std::slice::from_raw_parts(s.ptr, s.len) }).unwrap()
+            }),
+            tab_layout: if e.tag == EFFECT_TAB_LAYOUT_CHANGED {
+                Some(unsafe { e.data.tab_layout })
+            } else {
+                None
+            },
             depth,
         };
         SEEN.with_borrow_mut(|s| s.push(seen.clone()));
@@ -325,12 +342,22 @@ esac
     }
 
     fn layer_window(app: *mut App, layer: &CAMetalLayer, ud: usize) -> *mut Window {
+        layer_window_with(app, layer, ud, CHROME_DRAWN)
+    }
+
+    fn layer_window_with(
+        app: *mut App,
+        layer: &CAMetalLayer,
+        ud: usize,
+        chrome: u32,
+    ) -> *mut Window {
         let cfg = KelpWindowConfig {
             surface_kind: SURFACE_CA_METAL_LAYER,
             surface: layer as *const CAMetalLayer as *mut c_void,
             width: 800.0,
             height: 500.0,
             scale: 2.0,
+            chrome,
         };
         let win = unsafe { kelp_window_new(app, &cfg, ud as *mut c_void) };
         assert!(!win.is_null());
@@ -369,6 +396,7 @@ esac
         menus_and_text_queries(&env);
         quit_from_the_menu_asks_once(&env);
         drops_paste_escaped_paths_and_text(&env);
+        native_tabs_through_the_c_abi(&env);
 
         assert_not_fell_through();
         // 配置和状态都在 argv_json 给的目录里，假 HOME 下面没有建出 XDG 的目录。
@@ -376,6 +404,140 @@ esac
         assert!(!home.join(".config").exists(), "wrote under ~/.config");
         assert!(!home.join(".local").exists(), "wrote under ~/.local");
         println!("ffi: ok");
+    }
+
+    /// 原生 tab 栏（KELP_CHROME_NATIVE）：建窗口时先发布局和空列表；之后每个 kelp_tab_* 调用
+    /// 返回前就发出新的 TABS_CHANGED。侧栏的回报夹到范围里，夹过的发回去。
+    fn native_tabs_through_the_c_abi(env: &Env) {
+        env.set_mode("idle");
+        let config = env.root.join("config-native");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("config.toml"),
+            "[window]\ntab_position = \"left\"\nsidebar_width = 300\n",
+        )
+        .unwrap();
+        let args = CString::new(
+            serde_json::json!({
+                "config_dir": config,
+                "state_dir": env.root.join("state-native"),
+                "paths": {
+                    "resources_dir": env.root.join("res"),
+                    "cli_path": env.root.join("bin/kelp-cli"),
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let app = new_app_with(&args);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let layer = CAMetalLayer::new();
+        take_seen();
+        let bad = KelpWindowConfig {
+            surface_kind: SURFACE_CA_METAL_LAYER,
+            surface: &*layer as *const CAMetalLayer as *mut c_void,
+            width: 800.0,
+            height: 500.0,
+            scale: 2.0,
+            chrome: 7,
+        };
+        assert!(unsafe { kelp_window_new(app, &bad, null_mut()) }.is_null());
+        let win = layer_window_with(app, &layer, 0x5C, CHROME_NATIVE);
+        let tabs_of = |seen: &[Seen]| -> Vec<serde_json::Value> {
+            seen.iter().filter_map(|s| s.tabs.clone()).collect()
+        };
+        let layouts = |seen: &[Seen]| -> Vec<KelpTabLayout> {
+            seen.iter().filter_map(|s| s.tab_layout).collect()
+        };
+        let seen = take_seen();
+        assert_eq!(
+            layouts(&seen),
+            [KelpTabLayout {
+                position: TAB_POSITION_LEFT,
+                collapsed: false,
+                sidebar_glass: layouts(&seen)[0].sidebar_glass,
+                width: 300.0,
+                min_width: 160.0,
+                max_width: 400.0,
+            }]
+        );
+        assert_eq!(
+            tabs_of(&seen),
+            [serde_json::json!({"active": null, "tabs": []})]
+        );
+        assert!(seen.iter().all(|s| s.win_ud == 0x5C));
+
+        unsafe { kelp_window_set_titlebar(win, &KelpTitlebar::default()) };
+        unsafe { kelp_app_start(app) };
+        let ready = env.ready();
+        tick_until(app, "the shell", || ready.exists());
+        let first = tabs_of(&take_seen()).pop().expect("the first tab was sent");
+        let a = first["tabs"][0]["id"].as_u64().unwrap();
+        assert_eq!(first["active"], a);
+        let prefill = first["tabs"][0]["title"].as_str().unwrap().to_owned();
+
+        env.set_mode("idle");
+        unsafe { kelp_tab_new(win) };
+        let now = tabs_of(&take_seen()).pop().expect("sent in the same call");
+        let b = now["tabs"][1]["id"].as_u64().unwrap();
+        assert_eq!(now["active"], b);
+        tick_until(app, "the second shell", || ready.exists());
+        take_seen();
+
+        let ids = |v: &serde_json::Value| -> Vec<u64> {
+            v["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_u64().unwrap())
+                .collect()
+        };
+        unsafe { kelp_tab_select(win, a) };
+        let now = tabs_of(&take_seen()).pop().expect("sent in the same call");
+        assert_eq!(now["active"], a);
+        unsafe { kelp_tab_move(win, a, 5) };
+        assert_eq!(ids(&tabs_of(&take_seen()).pop().unwrap()), [b, a]);
+        let title = CString::new(prefill).unwrap();
+        unsafe { kelp_tab_rename(win, a, c"logs".as_ptr(), title.as_ptr()) };
+        assert_eq!(
+            tabs_of(&take_seen()).pop().unwrap()["tabs"][1]["title"],
+            "logs"
+        );
+        // 不在列表里的 id、NULL 的文字：什么也不做。
+        unsafe {
+            kelp_tab_select(win, 999);
+            kelp_tab_rename(win, a, std::ptr::null(), title.as_ptr());
+        }
+        assert_eq!(tabs_of(&take_seen()), Vec::<serde_json::Value>::new());
+
+        unsafe { kelp_tab_context_menu(win, a) };
+        let seen = take_seen();
+        let menu = seen.iter().find(|s| s.tag == EFFECT_POPUP_MENU).unwrap();
+        assert_eq!(menu.anchor, Some(MENU_ANCHOR_SAVED));
+        let rename = id_of(&commands(menu.popup.as_ref().unwrap()), "Rename Tab");
+        unsafe { kelp_app_context_command(app, rename) };
+        let seen = wait_for(app, EFFECT_BEGIN_TAB_RENAME);
+        let begin = seen
+            .iter()
+            .find(|s| s.tag == EFFECT_BEGIN_TAB_RENAME)
+            .unwrap();
+        assert_eq!(begin.id, Some(a));
+
+        unsafe { kelp_tab_close(win, b) };
+        assert_eq!(ids(&tabs_of(&take_seen()).pop().unwrap()), [a]);
+
+        unsafe { kelp_window_sidebar_changed(win, 250.0, false) };
+        assert_eq!(layouts(&take_seen()), [], "no echo");
+        unsafe { kelp_window_sidebar_changed(win, 1000.0, true) };
+        let back = layouts(&take_seen());
+        assert_eq!(back.len(), 1);
+        assert_eq!((back[0].width, back[0].collapsed), (400.0, true));
+
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
     }
 
     fn version_and_bad_hosts(env: &Env) {
@@ -507,6 +669,7 @@ esac
             width: 320.0,
             height: 200.0,
             scale: 2.0,
+            chrome: CHROME_DRAWN,
         };
         let win = unsafe { kelp_window_new(app, &cfg, 0x53 as *mut c_void) };
         assert!(!win.is_null());

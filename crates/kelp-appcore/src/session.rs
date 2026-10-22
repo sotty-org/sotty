@@ -31,11 +31,14 @@ use kelp_render::{FontConfig, FrameOutcome, GpuContext, Preedit, Renderer, SkipR
 
 #[cfg(unix)]
 use crate::bin_dir;
-use crate::chrome::{self, Chrome, ChromeInput, SidebarDrag, SidebarState, TabPlacement};
+use crate::chrome::{
+    self, Chrome, ChromeInput, ChromeMode, SidebarDrag, SidebarState, TabPlacement,
+};
 use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config, SplitFill, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
 use crate::frame::{Wake, window_wake};
+use crate::host::{NativeTab, TabLayout};
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
 use crate::pane_tree::{
@@ -334,6 +337,11 @@ struct WindowState {
     renderer: Renderer,
     /// 渲染器按窗口尺寸和字体度量算出的网格，所有 pane 共用。
     grid: GridState,
+    /// tab 栏、侧栏、标题栏是 Session 画还是前端用原生控件画。
+    chrome_mode: ChromeMode,
+    /// 上次发给原生 tab 栏的内容和布局（Native，[`Session::sync_native_chrome`]）。
+    sent_tabs: Option<NativeTabsKey>,
+    sent_tab_layout: Option<TabLayout>,
     /// 窗口里各区域的位置（tab 栏、网格、拖动区），窗口尺寸、全屏、scale 变化时重算。
     chrome: Chrome,
     /// 算出 `chrome` 的输入，和上次 `Resized`（或 scale 变化）的时间：全屏时据此忽略菜单栏
@@ -1532,7 +1540,12 @@ impl Session {
         } else {
             self.sidebar_drag = None;
             let next = self.sidebar.toggled();
-            self.sidebar_anim = (!self.reduce_motion && self.window.is_some()).then(|| {
+            // 原生侧栏（Native）由前端自己做动画。
+            let drawn = self
+                .window
+                .as_ref()
+                .is_some_and(|w| w.chrome_mode == ChromeMode::Drawn);
+            self.sidebar_anim = (!self.reduce_motion && drawn).then(|| {
                 SidebarAnim::toward(self.sidebar_anim.as_ref(), !next.collapsed, Instant::now())
             });
             self.set_sidebar(next);
@@ -2649,12 +2662,17 @@ impl Session {
         self.sync_backdrop();
         // 先比一个便宜的 key（tab、标题版本、退出状态、活动 tab、悬停、宽度），没变就不构建
         // 模型、不克隆标题，也不碰任何 pane 的锁。
-        let key = self.tab_bar_key();
-        if self
+        // 原生 tab 栏（Native）时 tab_ui 一直是空的：不画 tab 栏，spinner 也就不定时要帧。
+        let drawn = self
             .window
             .as_ref()
-            .is_some_and(|w| w.tab_bar.as_ref() != Some(&key))
-        {
+            .is_some_and(|w| w.chrome_mode == ChromeMode::Drawn);
+        let key = drawn.then(|| self.tab_bar_key()).filter(|key| {
+            self.window
+                .as_ref()
+                .is_some_and(|w| w.tab_bar.as_ref() != Some(key))
+        });
+        if let Some(key) = key {
             let model = self.tab_bar_model();
             let layout = self.arranged_tab_layout(self.window.as_ref().expect("checked above"));
             // 正在改名的标题挪了位置（窗口 resize、侧栏、tab 增减、滚动）：输入框不跟着挪，按
@@ -2823,21 +2841,7 @@ impl Session {
     fn tab_bar_key(&self) -> TabBarKey {
         let now = Instant::now();
         TabBarKey {
-            tabs: self
-                .tabs
-                .iter()
-                .map(|id| {
-                    let pane = self.panes.focused(id);
-                    let shown = self.tab_shown(id, now);
-                    (
-                        id,
-                        // 焦点换了 pane 时标题换了，title_generation 却可能碰巧相同。
-                        self.panes.focused_id(id),
-                        pane.map_or(0, |p| p.title_generation),
-                        shown,
-                    )
-                })
-                .collect(),
+            tabs: self.tabs.iter().map(|id| self.tab_key(id, now)).collect(),
             active: self.tabs.active_index(),
             hovered: self.window.as_ref().and_then(|w| w.tab_hover),
             bar: self.window.as_ref().map(|w| {
@@ -2862,6 +2866,184 @@ impl Session {
                 || Theme::dark().ui,
                 |w| chrome_colors(&w.renderer.theme().ui, w.focused, w.glass.is_some()),
             ),
+        }
+    }
+
+    /// 一个 tab 显示的东西的版本：标题看焦点 pane 的 `title_generation`，不克隆标题。
+    fn tab_key(&self, id: TabId, now: Instant) -> TabKey {
+        (
+            id,
+            // 焦点换了 pane 时标题换了，title_generation 却可能碰巧相同。
+            self.panes.focused_id(id),
+            self.panes.focused(id).map_or(0, |p| p.title_generation),
+            self.tab_shown(id, now),
+        )
+    }
+
+    /// 原生 tab 栏（Native）：布局或 tab 列表和上次发出的不同就发出去。kelp-ffi 每次派发效果前调，
+    /// 所以每次调用最多发一次，Swift 调完 `kelp_tab_select` 当场就收到新的活动 tab。比的时候只比
+    /// 编号和版本（[`Session::tab_key`]），不克隆标题；`tab_shown` 每个 tab 收集一次 pane 的状态。
+    /// Drawn 时什么也不做。
+    pub fn sync_native_chrome(&mut self) {
+        let Some(w) = self
+            .window
+            .as_ref()
+            .filter(|w| w.chrome_mode == ChromeMode::Native)
+        else {
+            return;
+        };
+        let win = w.id;
+        let layout = self.native_tab_layout();
+        let layout_changed = w.sent_tab_layout != Some(layout);
+        let now = Instant::now();
+        let tabs_unchanged = w.sent_tabs.as_ref().is_some_and(|sent| {
+            sent.active == self.tabs.active()
+                && sent.tabs.len() == self.tabs.len()
+                && self
+                    .tabs
+                    .iter()
+                    .zip(&sent.tabs)
+                    .all(|(id, key)| *key == self.tab_key(id, now))
+        });
+        if layout_changed {
+            self.effects
+                .push_window(win, WindowEffect::TabLayoutChanged(layout));
+        }
+        let sent = (!tabs_unchanged).then(|| {
+            let key = NativeTabsKey {
+                tabs: self.tabs.iter().map(|id| self.tab_key(id, now)).collect(),
+                active: self.tabs.active(),
+            };
+            let tabs = self
+                .tabs
+                .iter()
+                .map(|id| {
+                    let shown = self.tab_shown(id, now);
+                    NativeTab {
+                        id,
+                        title: self.panes.focused(id).map_or_else(
+                            || crate::pane::DEFAULT_TITLE.to_owned(),
+                            |p| p.title.clone(),
+                        ),
+                        status: shown.status,
+                        tooltip: shown.status.map(|s| s.tooltip(shown.bypass)),
+                        exited: shown.exited,
+                    }
+                })
+                .collect();
+            self.effects.push_window(
+                win,
+                WindowEffect::TabsChanged {
+                    tabs,
+                    active: key.active,
+                },
+            );
+            key
+        });
+        let w = self.window.as_mut().expect("checked above");
+        w.sent_tab_layout = Some(layout);
+        if let Some(key) = sent {
+            w.sent_tabs = Some(key);
+        }
+    }
+
+    /// 原生 tab 栏现在该有的位置和侧栏。
+    fn native_tab_layout(&self) -> TabLayout {
+        TabLayout {
+            placement: self.config.window.tab_position,
+            collapsed: self.sidebar.collapsed,
+            sidebar_glass: self.config.window.sidebar_glass,
+            width: self.sidebar.width,
+        }
+    }
+
+    /// 原生 tab 栏传回来的 tab 现在在第几个。窗口不对、tab 已经关了（快照之后）时是 None，记 debug。
+    fn native_tab_index(&self, win: WindowId, tab: TabId, what: &str) -> Option<usize> {
+        if !self.is_window(win) {
+            return None;
+        }
+        let i = self.tabs.iter().position(|t| t == tab);
+        if i.is_none() {
+            debug!("{what}: tab {} is gone", tab.get());
+        }
+        i
+    }
+
+    /// 原生 tab 栏上点了一个 tab（`kelp_tab_select`）。
+    pub fn tab_select(&mut self, win: WindowId, tab: TabId) {
+        let Some(i) = self.native_tab_index(win, tab, "select") else {
+            return;
+        };
+        let previous = self.tabs.active();
+        self.tabs.select_index(i);
+        self.tab_switched(previous);
+    }
+
+    /// 原生 tab 栏上点了 ×（`kelp_tab_close`）：和 ⌘W 一样，有任务在跑时先问。
+    pub fn tab_close(&mut self, win: WindowId, tab: TabId) {
+        if self.native_tab_index(win, tab, "close").is_some() {
+            self.close_tab_asking(tab);
+        }
+    }
+
+    /// 原生 tab 栏上的 +（`kelp_tab_new`），同菜单的 New Tab。
+    pub fn tab_new(&mut self, win: WindowId) {
+        if self.is_window(win) {
+            self.open_tab();
+        }
+    }
+
+    /// 原生 tab 栏上拖动排序松手（`kelp_tab_move`）：挪完 `tab` 在第 `to` 个，超出范围时夹到最后。
+    pub fn tab_move(&mut self, win: WindowId, tab: TabId, to: usize) {
+        let Some(from) = self.native_tab_index(win, tab, "move") else {
+            return;
+        };
+        let to = to.min(self.tabs.len() - 1);
+        if self.tabs.move_tab(from, to) {
+            self.redraw();
+        }
+    }
+
+    /// 原生 tab 栏上就地改名提交（`kelp_tab_rename`）。`prefill` 是开始编辑时预填的标题：原样提交、
+    /// 原来又没起过名字时不算起名字；`title` 是空的或只有空白时清掉起的名字。
+    pub fn tab_renamed(&mut self, win: WindowId, tab: TabId, title: &str, prefill: &str) {
+        if self.native_tab_index(win, tab, "rename").is_some() {
+            self.renamed(tab, title, prefill);
+        }
+    }
+
+    /// 原生 tab 栏上右键一个 tab（`kelp_tab_context_menu`）：在前端记下的位置弹 tab 菜单。
+    pub fn tab_context_menu_native(&mut self, win: WindowId, tab: TabId) {
+        if self.native_tab_index(win, tab, "context menu").is_some() {
+            self.open_tab_menu(tab, None);
+        }
+    }
+
+    /// 原生 tab 栏的空白处右键（`kelp_tab_bar_context_menu`）。
+    pub fn tab_bar_context_menu_native(&mut self, win: WindowId) {
+        if self.is_window(win) {
+            self.open_bar_menu(None);
+        }
+    }
+
+    /// 用户在原生侧栏上改了宽度或折叠状态（`kelp_window_sidebar_changed`）：夹到范围里，存进状态
+    /// 文件。前端已经是这个样子，不用再发 `TabLayoutChanged`；夹过范围的话下次同步时发回去。
+    pub fn sidebar_changed(&mut self, win: WindowId, width: f32, collapsed: bool) {
+        if !self.is_window(win) {
+            return;
+        }
+        let next = SidebarState::new(width, collapsed);
+        let reported = TabLayout {
+            width,
+            collapsed,
+            ..self.native_tab_layout()
+        };
+        if let Some(w) = &mut self.window {
+            w.sent_tab_layout = Some(reported);
+        }
+        if next != self.sidebar {
+            self.set_sidebar(next);
+            self.save_sidebar();
         }
     }
 
@@ -3087,7 +3269,10 @@ impl Session {
 
     /// 物理像素坐标落在 tab 栏的哪里。
     fn tab_bar_hit(&self, pos: (f64, f64)) -> Option<Hit> {
-        let w = self.window.as_ref()?;
+        let w = self
+            .window
+            .as_ref()
+            .filter(|w| w.chrome_mode == ChromeMode::Drawn)?;
         let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
         let (x, y) = Self::logical(w, pos);
         tabbar::hit(&layout, x, y)
@@ -3103,7 +3288,7 @@ impl Session {
                 &self.config.window,
                 self.sidebar,
             );
-            w.chrome = chrome::layout(&w.chrome_input);
+            w.chrome = layout_chrome(w.chrome_mode, &w.chrome_input);
             w.resized_at = Instant::now();
             w.tab_bar = None;
             if w.chrome.sidebar.is_none() {
@@ -3142,7 +3327,7 @@ impl Session {
             self.effects
                 .push_window(w.id, WindowEffect::SetMinSize(min_size.0, min_size.1));
         }
-        let chrome = chrome::layout(&input);
+        let chrome = layout_chrome(w.chrome_mode, &input);
         if chrome == w.chrome {
             return;
         }
@@ -3219,6 +3404,9 @@ impl Session {
     fn sync_tab_scroll(&mut self) {
         let (count, active) = (self.tabs.len(), self.tabs.active_index());
         let Some(w) = &mut self.window else { return };
+        if w.chrome_mode == ChromeMode::Native {
+            return;
+        }
         if !revealed(w, count, active) {
             w.tab_scroll = tab_scroll(w, count, active);
             w.tab_revealed = Some((active, count, w.chrome.clone()));
@@ -3888,6 +4076,11 @@ impl Session {
         let Some(tab) = self.tabs.get(i) else {
             return false;
         };
+        self.open_tab_menu(tab, Some(pos))
+    }
+
+    /// 弹 `tab` 的菜单，`pos` 见 [`Session::pop_up_context_menu`]。
+    fn open_tab_menu(&mut self, tab: TabId, pos: Option<(f64, f64)>) -> bool {
         let facts = Facts {
             has_selection: false,
             others: self.tabs.len() > 1,
@@ -3906,6 +4099,11 @@ impl Session {
         if !in_strip {
             return false;
         }
+        self.open_bar_menu(Some(pos))
+    }
+
+    /// 弹 tab 栏空白处的菜单，`pos` 见 [`Session::pop_up_context_menu`]。
+    fn open_bar_menu(&mut self, pos: Option<(f64, f64)>) -> bool {
         let items = context_menu::bar_menu(self.tab_placement());
         self.pop_up_context_menu(ContextTarget::TabBar, &items, Facts::default(), pos)
     }
@@ -3926,22 +4124,22 @@ impl Session {
             has_selection,
             ..Facts::default()
         };
-        self.pop_up_context_menu(ContextTarget::Grid { tab, link }, &items, facts, pos)
+        self.pop_up_context_menu(ContextTarget::Grid { tab, link }, &items, facts, Some(pos))
     }
 
     /// 在指针处弹右键菜单（前端派发 [`WindowEffect::PopupMenu`] 时推到这一轮事件处理之后再弹，
-    /// 不在这里转嵌套的 run loop、也不持有内核锁）。返回 false 表示这个平台还没有右键菜单，
-    /// 这次按下照常处理。
+    /// 不在这里转嵌套的 run loop、也不持有内核锁）。`pos` 是物理像素；None 时在前端自己记下的
+    /// 位置弹（原生 tab 栏）。返回 false 表示这个平台还没有右键菜单，这次按下照常处理。
     fn pop_up_context_menu(
         &mut self,
         target: ContextTarget,
         items: &[crate::spec::MenuItemSpec],
         facts: Facts,
-        pos: (f64, f64),
+        pos: Option<(f64, f64)>,
     ) -> bool {
         #[cfg(target_os = "macos")]
         if let Some(w) = &self.window {
-            let at = (pos.0 / w.scale, pos.1 / w.scale);
+            let at = pos.map(|pos| (pos.0 / w.scale, pos.1 / w.scale));
             self.effects.push_window(
                 w.id,
                 WindowEffect::PopupMenu {
@@ -4033,6 +4231,18 @@ impl Session {
     /// 拖到了待收起时 tab 不画在最终的位置上（[`Session::sliding_chrome`]），输入框对不上，下一帧
     /// 也会因为标题挪了位置被提交，也不开始。
     fn begin_rename(&mut self, tab: TabId) {
+        // 原生 tab 栏（Native）：前端在自己的 tab 上编辑，结果经 `tab_renamed` 回来。
+        if let Some(w) = self
+            .window
+            .as_ref()
+            .filter(|w| w.chrome_mode == ChromeMode::Native)
+        {
+            if self.tabs.iter().any(|t| t == tab) {
+                self.effects
+                    .push_window(w.id, WindowEffect::BeginTabRename(tab));
+            }
+            return;
+        }
         self.commit_renames();
         if self.sliding_chrome(Instant::now()).is_some() {
             return;
@@ -4484,6 +4694,7 @@ impl Session {
         target: SurfaceTargetUnsafe,
         size: (u32, u32),
         scale: f64,
+        mode: ChromeMode,
     ) -> anyhow::Result<()> {
         // wgpu 也会拒绝，但报的是 "No `DisplayHandle` is available"，看不出该改哪里。
         anyhow::ensure!(
@@ -4526,7 +4737,7 @@ impl Session {
             &self.config.window,
             self.sidebar,
         );
-        let chrome = chrome::layout(&chrome_input);
+        let chrome = layout_chrome(mode, &chrome_input);
         let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
@@ -4537,6 +4748,9 @@ impl Session {
             id,
             renderer,
             grid: GridState::new(grid, chrome.grid),
+            chrome_mode: mode,
+            sent_tabs: None,
+            sent_tab_layout: None,
             chrome,
             chrome_input,
             titlebar,
@@ -4573,6 +4787,8 @@ impl Session {
             opaque_hold: OpaqueHold::Off,
             sent_background,
         });
+        // 原生 tab 栏和外观、背景色一起在显示窗口之前设好。
+        self.sync_native_chrome();
         Ok(())
     }
 
@@ -4911,13 +5127,24 @@ impl Session {
         let config = &self.config.window;
         let sidebar = self.sidebar;
         let Some(w) = &mut self.window else { return };
-        w.titlebar = metrics;
+        // 原生标题栏不盖在 view 上，几何按 0 算；全屏状态照记，菜单的 Enter/Exit Full Screen 用它。
+        if w.chrome_mode == ChromeMode::Native {
+            if metrics.height != 0.0 || metrics.buttons.is_some() {
+                debug!("titlebar geometry ignored with native chrome");
+            }
+            w.titlebar = TitlebarMetrics {
+                fullscreen: metrics.fullscreen,
+                ..TitlebarMetrics::default()
+            };
+        } else {
+            w.titlebar = metrics;
+        }
         if w.laid_out {
             return;
         }
         w.laid_out = true;
         w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, config, sidebar);
-        w.chrome = chrome::layout(&w.chrome_input);
+        w.chrome = layout_chrome(w.chrome_mode, &w.chrome_input);
         // 走 update：前端先调了 start 的话，已经开出来的 pane 也会在下一次 tick 改到这个网格。
         let grid = w.sync_grid();
         info!(
@@ -5864,10 +6091,20 @@ impl FrameRetry {
     }
 }
 
+/// 一个 tab 显示的东西的版本（[`Session::tab_key`]）：编号、焦点 pane、标题版本、状态。
+type TabKey = (TabId, Option<PaneId>, u64, TabShown);
+
+/// 上次发给原生 tab 栏的内容（[`Session::sync_native_chrome`]）。
+#[derive(Debug, PartialEq)]
+struct NativeTabsKey {
+    tabs: Vec<TabKey>,
+    active: Option<TabId>,
+}
+
 /// tab 栏上次构建时的输入，变了才重建。
 #[derive(Debug, PartialEq)]
 struct TabBarKey {
-    tabs: Vec<(TabId, Option<PaneId>, u64, TabShown)>,
+    tabs: Vec<TabKey>,
     active: usize,
     hovered: Option<Hit>,
     /// tab 栏的矩形和给红绿灯让出的起点。
@@ -6129,10 +6366,19 @@ fn min_window_size(w: &WindowState) -> (f32, f32) {
     let scale = w.scale as f32;
     let cell_h = f32::from(w.renderer.cell_metrics().cell_h) / scale;
     let padding = kelp_render::DEFAULT_PADDING;
-    chrome::min_size(
-        &w.chrome_input,
-        chrome::MIN_GRID_ROWS * cell_h + 2.0 * padding,
-    )
+    let grid_h = chrome::MIN_GRID_ROWS * cell_h + 2.0 * padding;
+    match w.chrome_mode {
+        ChromeMode::Drawn => chrome::min_size(&w.chrome_input, grid_h),
+        ChromeMode::Native => chrome::native_min_size(&w.chrome_input, grid_h),
+    }
+}
+
+/// 按 `mode` 排窗口里的各区域：Native 时网格铺满 view。
+fn layout_chrome(mode: ChromeMode, input: &ChromeInput) -> Chrome {
+    match mode {
+        ChromeMode::Drawn => chrome::layout(input),
+        ChromeMode::Native => chrome::native_layout(input),
+    }
 }
 
 fn tab_layout(w: &WindowState, count: usize, active: usize) -> tabbar::Layout {
@@ -8081,6 +8327,7 @@ mod tests {
                 SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
                 (800, 500),
                 2.0,
+                ChromeMode::Drawn,
             )
         }
         .unwrap();
@@ -8138,7 +8385,8 @@ mod tests {
             )),
         };
         // SAFETY: 检查在建 surface 之前，view 指针不会被用到。
-        let err = unsafe { app.attach_window(WIN, target, (800, 500), 2.0) }.unwrap_err();
+        let err = unsafe { app.attach_window(WIN, target, (800, 500), 2.0, ChromeMode::Drawn) }
+            .unwrap_err();
         assert!(err.to_string().contains("display handle"), "{err}");
         assert!(app.window.is_none());
     }
@@ -8894,6 +9142,12 @@ mod tests {
     /// 同 [`offscreen`]，指定窗口的物理像素尺寸和 scale。
     #[cfg(target_os = "macos")]
     fn offscreen_at(app: Session, size: (u32, u32), scale: f64) -> Offscreen {
+        offscreen_with(app, size, scale, ChromeMode::Drawn)
+    }
+
+    /// 同 [`offscreen_at`]，指定 tab 栏由谁画。
+    #[cfg(target_os = "macos")]
+    fn offscreen_with(app: Session, size: (u32, u32), scale: f64, mode: ChromeMode) -> Offscreen {
         let mut app = app;
         let layer = objc2_quartz_core::CAMetalLayer::new();
         let ptr = &*layer as *const objc2_quartz_core::CAMetalLayer as *mut std::ffi::c_void;
@@ -8904,6 +9158,7 @@ mod tests {
                 SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
                 size,
                 scale,
+                mode,
             )
         }
         .unwrap();
@@ -11741,5 +11996,291 @@ mod tests {
             state_file::load(&path).sidebar_width,
             Some(dragged.width.round())
         );
+    }
+
+    /// 原生 tab 栏（Native）的窗口：scale 1，1000×600，配置的 tab 位置是 `placement`。
+    #[cfg(target_os = "macos")]
+    fn native_window(placement: TabPlacement) -> Offscreen {
+        let mut config = Config::default();
+        config.window.tab_position = placement;
+        config.window.sidebar_width = 300.0;
+        let app = Session::new(
+            Arc::new(NoWake),
+            Box::new(FakeHost(Rc::default())),
+            None,
+            config::Loaded {
+                config,
+                problems: Vec::new(),
+            },
+            Paths::infer(),
+            "0.0.0",
+        );
+        offscreen_with(app, (1000, 600), 1.0, ChromeMode::Native)
+    }
+
+    /// 发给原生 tab 栏的效果。
+    #[cfg(target_os = "macos")]
+    #[derive(Debug, PartialEq)]
+    enum NativeFx {
+        Tabs(Vec<(TabId, String)>, Option<TabId>),
+        Layout(TabLayout),
+        Rename(TabId),
+        Menu(Option<(f64, f64)>),
+    }
+
+    /// 像 kelp-ffi 那样先同步再派发，收下原生 tab 栏的效果。
+    #[cfg(target_os = "macos")]
+    fn native_fx(app: &mut Session) -> Vec<NativeFx> {
+        app.sync_native_chrome();
+        let mut out = Vec::new();
+        drain(app, |effect| match effect {
+            Effect::Window(WIN, WindowEffect::TabsChanged { tabs, active }) => out.push(
+                NativeFx::Tabs(tabs.into_iter().map(|t| (t.id, t.title)).collect(), active),
+            ),
+            Effect::Window(WIN, WindowEffect::TabLayoutChanged(layout)) => {
+                out.push(NativeFx::Layout(layout))
+            }
+            Effect::Window(WIN, WindowEffect::BeginTabRename(tab)) => {
+                out.push(NativeFx::Rename(tab))
+            }
+            Effect::Window(WIN, WindowEffect::PopupMenu { at, .. }) => out.push(NativeFx::Menu(at)),
+            _ => {}
+        });
+        out
+    }
+
+    /// Native：网格铺满 view，不画 tab 栏（没有 spinner 要的帧），标题栏几何不算数，
+    /// 最小尺寸只算网格。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_chrome_gives_the_whole_view_to_the_grid() {
+        let mut h = native_window(TabPlacement::Left);
+        h.app.set_titlebar(
+            WIN,
+            TitlebarMetrics {
+                height: 40.0,
+                ..TitlebarMetrics::default()
+            },
+        );
+        assert!(!h.app.is_full_screen());
+        // 几何不用，全屏状态照记（菜单标题按它显示）。
+        h.app.set_titlebar(
+            WIN,
+            TitlebarMetrics {
+                height: 28.0,
+                fullscreen: true,
+                ..TitlebarMetrics::default()
+            },
+        );
+        assert!(h.app.is_full_screen());
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        let w = h.app.window.as_ref().unwrap();
+        assert_eq!(w.chrome.grid, Rect::new(0.0, 0.0, 1000.0, 600.0));
+        assert!(w.chrome.sidebar.is_none() && w.chrome.drag.is_empty());
+        assert!(w.tab_ui.is_empty(), "no tab bar drawn");
+        assert_eq!(w.tab_bar, None);
+        assert!(h.app.tab_bar_hit((10.0, 10.0)).is_none());
+        let (min_w, min_h) = min_window_size(w);
+        assert!(min_w > 0.0 && min_h > 0.0);
+        assert_eq!(
+            min_w, w.chrome_input.min_grid_width,
+            "no sidebar in the minimum"
+        );
+        assert_eq!(
+            chrome::min_size(&w.chrome_input, min_h).0,
+            min_w + chrome::SQUEEZED_SIDEBAR,
+            "drawn chrome would add the squeezed sidebar"
+        );
+    }
+
+    /// Native：建窗口时发一次布局和空的 tab 列表；之后变了才发，每次同步最多一次；Drawn 不发。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_tabs_are_sent_once_per_change() {
+        let mut h = native_window(TabPlacement::Left);
+        let layout = TabLayout {
+            placement: TabPlacement::Left,
+            collapsed: false,
+            sidebar_glass: Config::default().window.sidebar_glass,
+            width: 300.0,
+        };
+        assert_eq!(
+            native_fx(&mut h.app),
+            [NativeFx::Layout(layout), NativeFx::Tabs(Vec::new(), None)]
+        );
+        assert_eq!(native_fx(&mut h.app), [], "nothing changed");
+
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None).tab;
+        let title = |app: &Session, tab| app.panes.focused(tab).unwrap().title.clone();
+        let ta = title(&h.app, a);
+        assert_eq!(
+            native_fx(&mut h.app),
+            [NativeFx::Tabs(vec![(a, ta.clone())], Some(a))]
+        );
+        assert_eq!(native_fx(&mut h.app), []);
+
+        h.app.tab_renamed(WIN, a, "build", &ta);
+        assert_eq!(
+            native_fx(&mut h.app),
+            [NativeFx::Tabs(vec![(a, "build".into())], Some(a))]
+        );
+
+        let b = open_fake_tab(&mut h.app, "exec sleep 30", None).tab;
+        h.app.tabs.select_index(1);
+        let tb = title(&h.app, b);
+        native_fx(&mut h.app);
+        h.app.tab_select(WIN, a);
+        assert_eq!(
+            native_fx(&mut h.app),
+            [NativeFx::Tabs(
+                vec![(a, "build".into()), (b, tb.clone())],
+                Some(a)
+            )],
+            "a select shows up in the same call"
+        );
+        h.app.tab_move(WIN, b, 99);
+        assert_eq!(native_fx(&mut h.app), [], "already last");
+        h.app.tab_move(WIN, b, 0);
+        assert_eq!(
+            native_fx(&mut h.app),
+            [NativeFx::Tabs(vec![(b, tb), (a, "build".into())], Some(a))]
+        );
+
+        // 快照之后关掉的 tab、别的窗口：什么都不做。
+        let gone = TabId::from_raw(999);
+        h.app.tab_select(WIN, gone);
+        h.app.tab_move(WIN, gone, 0);
+        h.app.tab_renamed(WIN, gone, "x", "");
+        h.app.tab_close(WIN, gone);
+        h.app.tab_context_menu_native(WIN, gone);
+        h.app.tab_select(WindowId(99), b);
+        assert_eq!(native_fx(&mut h.app), []);
+
+        let mut drawn = offscreen(session(&clipboard(), Arc::new(NoWake)));
+        open_fake_tab(&mut drawn.app, "exec sleep 30", None);
+        assert_eq!(native_fx(&mut drawn.app), [], "drawn chrome sends nothing");
+    }
+
+    /// Native：agent 的状态变了也发，带上状态和 tooltip；没变不再发。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_tabs_follow_the_agent_status() {
+        let mut h = native_window(TabPlacement::Top);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        native_fx(&mut h.app);
+        let statuses = |app: &mut Session| {
+            app.sync_native_chrome();
+            let mut got = Vec::new();
+            drain(app, |effect| {
+                if let Effect::Window(WIN, WindowEffect::TabsChanged { tabs, .. }) = effect {
+                    got.push(
+                        tabs.into_iter()
+                            .map(|t| (t.status, t.tooltip))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            });
+            got
+        };
+        report(&mut h.app, fake.pane, kelp_agents::AgentState::Working);
+        assert_eq!(
+            statuses(&mut h.app),
+            [vec![(Some(TabStatus::Working), Some("Working"))]]
+        );
+        assert_eq!(statuses(&mut h.app), Vec::<Vec<_>>::new());
+        report(&mut h.app, fake.pane, kelp_agents::AgentState::Error(None));
+        assert_eq!(
+            statuses(&mut h.app),
+            [vec![(Some(TabStatus::Error), Some("Error"))]]
+        );
+    }
+
+    /// Native：原样提交、原来没起过名字时不算起名字；空的清掉起的名字。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_rename_follows_the_prefill_rule() {
+        let mut h = native_window(TabPlacement::Top);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None).tab;
+        let custom = |app: &Session| {
+            app.panes
+                .focused(a)
+                .unwrap()
+                .custom_title()
+                .map(str::to_owned)
+        };
+        let prefill = h.app.panes.focused(a).unwrap().title.clone();
+        h.app.tab_renamed(WIN, a, &prefill, &prefill);
+        assert_eq!(
+            custom(&h.app),
+            None,
+            "unchanged text keeps the program title"
+        );
+        h.app.tab_renamed(WIN, a, "logs", &prefill);
+        assert_eq!(custom(&h.app).as_deref(), Some("logs"));
+        h.app.tab_renamed(WIN, a, "  ", "logs");
+        assert_eq!(custom(&h.app), None, "blank clears the name");
+    }
+
+    /// Native：菜单的 Rename Tab 让前端在 tab 上编辑，不叠输入框；tab 的右键菜单在前端记下的
+    /// 位置弹，选了照常执行。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_rename_and_tab_menu_go_through_the_front_end() {
+        let mut h = native_window(TabPlacement::Top);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None).tab;
+        let b = open_fake_tab(&mut h.app, "exec sleep 30", None).tab;
+        native_fx(&mut h.app);
+        h.app.begin_rename(a);
+        assert_eq!(native_fx(&mut h.app), [NativeFx::Rename(a)]);
+        assert!(h.app.window.as_ref().unwrap().renames.is_empty());
+
+        h.app.tab_context_menu_native(WIN, b);
+        assert_eq!(native_fx(&mut h.app), [NativeFx::Menu(None)]);
+        assert!(matches!(h.app.context_target, Some(ContextTarget::Tab(t)) if t == b));
+        h.app.tab_bar_context_menu_native(WIN);
+        assert_eq!(native_fx(&mut h.app), [NativeFx::Menu(None)]);
+        assert!(matches!(h.app.context_target, Some(ContextTarget::TabBar)));
+    }
+
+    /// Native：侧栏的回报夹到范围里存进状态文件，不回声；夹过的下次同步时发回去。菜单的
+    /// Hide Sidebar 不做 Rust 这边的动画，发新布局。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_sidebar_reports_are_saved_without_an_echo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kelp/state.toml");
+        let mut h = native_window(TabPlacement::Left);
+        h.app.state_path = Some(path.clone());
+        let layout = |width, collapsed| TabLayout {
+            placement: TabPlacement::Left,
+            collapsed,
+            sidebar_glass: Config::default().window.sidebar_glass,
+            width,
+        };
+        native_fx(&mut h.app);
+
+        h.app.sidebar_changed(WIN, 250.0, false);
+        assert_eq!(h.app.sidebar, SidebarState::new(250.0, false));
+        assert_eq!(state_file::load(&path).sidebar_width, Some(250.0));
+        assert_eq!(native_fx(&mut h.app), [], "no echo");
+
+        h.app.sidebar_changed(WIN, 1000.0, false);
+        assert_eq!(h.app.sidebar.width, chrome::MAX_SIDEBAR);
+        assert_eq!(
+            native_fx(&mut h.app),
+            [NativeFx::Layout(layout(chrome::MAX_SIDEBAR, false))]
+        );
+
+        h.app.perform(Action::ToggleSidebar);
+        assert!(h.app.sidebar_anim.is_none(), "the front end animates");
+        assert!(state_file::load(&path).sidebar_collapsed);
+        assert_eq!(
+            native_fx(&mut h.app),
+            [NativeFx::Layout(layout(chrome::MAX_SIDEBAR, true))]
+        );
+
+        h.app.sidebar_changed(WindowId(99), 200.0, false);
+        assert_eq!(h.app.sidebar.width, chrome::MAX_SIDEBAR);
     }
 }

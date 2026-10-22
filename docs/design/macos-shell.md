@@ -681,18 +681,19 @@ Swift 调进 Rust 的其他入口：
 - `kelp_app_should_terminate(app) -> NOW | CANCEL | LATER`。
 - `kelp_config_*`：给 Settings 用，沿用 kelp-f6 已定的接口（Swift 经 Rust 回调读写配置，走现有的 reload 路径）。
 
-#### 第 4a 阶段：原生 tab 栏和侧栏的 ABI（kelp-99 起草，kelp-f6、kelp-e2 已对齐，2026-10-22；还没实现）
+#### 第 4a 阶段：原生 tab 栏和侧栏的 ABI（kelp-99 起草，kelp-f6、kelp-e2 已对齐，2026-10-22；Rust 侧已做，ABI 版本 7，以 `kelp.h` 为准）
 
 前提【事实】：§5 的 4a 接口约定（窗口效果、按 TabId、Rust 给右键菜单内容、chrome 模式在建窗口时定）；tab 状态的显示按 kelp-app.md §6.4（kelp-ac 的 dev/kelp-tab-status，加了 `DoneSeen`，tooltip 由 `TabStatus::tooltip(bypass)` 给出）。
 
 **1. chrome 模式**
 
-- `kelp_window_config_s` 末尾加 `uint32_t chrome`：`KELP_CHROME_DRAWN = 0`（第 4a 阶段之前的 Swift 版和测试用，行为不变）、`KELP_CHROME_NATIVE = 1`。结构体变成 48 字节，ABI 版本加 1。
+- `kelp_window_config_s` 末尾加 `uint32_t chrome`：`KELP_CHROME_DRAWN = 0`（第 4a 阶段之前的 Swift 版和测试用，行为不变）、`KELP_CHROME_NATIVE = 1`。结构体变成 48 字节，ABI 版本 7（拖放占了 6）。不认识的值 `kelp_window_new` 返回 NULL。
 - Native 时 Rust：
   - 不生成 tab 栏、侧栏的 UiList，不做它们的命中测试和 hover、tooltip；
   - Metal view 只是终端区，铺满 view，不留 tab 栏和侧栏的位置；
   - 不画 spinner，也不为 spinner 的 8 fps 定时请求帧（spinner 由 Swift 用 `NSProgressIndicator` 或 Core Animation 转）；
-  - 不发 `TITLEBAR_PRESS`。Swift 不调 `kelp_window_set_titlebar`：Metal view 放在原生标题栏、toolbar 下面，不被盖住（liquid-glass.md：玻璃不盖在 Metal 上）。调了 Rust 忽略，记 debug。
+  - 不发 `TITLEBAR_PRESS`。Metal view 放在原生标题栏、toolbar 下面，不被盖住（liquid-glass.md：玻璃不盖在 Metal 上），所以标题栏几何用不上。`kelp_window_set_titlebar` 仍要在显示窗口后和进出全屏时调：第一次调用还要定下网格、提示启动时的配置问题，调用顺序也有断言（写 Rust 侧时发现，kelp-e2 同意）；菜单的 Enter/Exit Full Screen 按 `fullscreen` 显示（变异核对时发现，原来写的"只调一次、传全 0"会让全屏时菜单仍显示 Enter Full Screen）。height 和红绿灯传 0，传了 Rust 也不用，记 debug。
+  - `SET_MIN_SIZE` 只算终端区（这个 view），不含侧栏和 toolbar（`chrome::native_min_size`）。Swift 给终端区的 view 加最小宽高的约束，侧栏用 `NSSplitViewItem.minimumThickness`，由 AppKit 合出窗口的最小尺寸（kelp-e2 的做法，【推断】做的时候实测）。
   - `SET_BACKDROP` 的 `has_glass` 恒为 false（侧栏不在 Metal 里，不用挖洞），`blur` 照旧。
 - Native 时配置项 `window.sidebar_glass`：true 用系统 sidebar（26+ 是玻璃，14/15 是 `NSVisualEffectView`），false 用主题背景色的纯色（kelp-f6 定）。这个值放进下面的 `TAB_LAYOUT_CHANGED`。
 
@@ -717,9 +718,9 @@ Swift 调进 Rust 的其他入口：
 - `tooltip`：状态图标上的 tooltip，status 为 null 时也是 null。可能两行（第二行 "Permissions bypassed"）。文案在 Rust 里，Swift 不拼。VoiceOver：label 用 title，value 用 tooltip。
 - `exited`：所有 pane 的子进程都退出了，标题用淡色。
 - 快照的规则：标题取焦点 pane 的，状态汇总所有 pane（现在的 `tab_bar_model`）。
-- 什么时候算：kelp-ffi 每次派发效果前调 `Session::sync_tabs(win)`，和上次发出去的逐项比（比的时候不分配），不同才发。所以每个 `kelp_*` 调用最多发一次。
+- 什么时候算：kelp-ffi 每次派发效果前调 `Session::sync_native_chrome`（草案里叫 `sync_tabs(win)`），和上次发出去的逐项比，不同才发。比的时候不克隆标题，但 `tab_shown` 每个 tab 会收集一次 pane 的状态（一个小 Vec，和自绘 tab 栏每帧的 `TabBarKey` 一样）。所以每个 `kelp_*` 调用最多发一次。
   - 不按"每轮 tick 最多一次"：`kelp_tab_select` 之后要马上发出新的 active，等到下一次 tick 原生 tab 栏会慢一拍。频率的上限一样由"没变不发"挡住。
-  - 【推断】每次调用比一遍的代价是 tab 数 × 一次字符串比较，微秒级；做完在 Kelp 里量一次打字时的耗时。
+  - 每次调用比一遍的代价见第 4 节的【实测】：每个 tab 约 70 ns。
 - Swift 收到后整份替换自己的模型；hover、拖动中、就地编辑中这些状态都在 Swift 那边，不在快照里。
 
 `kelp_tab_layout_s`：
@@ -776,11 +777,16 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
 - `POPUP_MENU` 加一个字段（kelp-e2 提议）：`kelp_popup_menu_s` 末尾加 `uint8_t anchor`，size 32 → 40（union 仍是 40，`kelp_effect_s` 仍是 48）。`KELP_MENU_ANCHOR_VIEW = 0`：照旧在 Metal view 的 (x, y) 弹（终端区的右键、Drawn 模式的 tab 栏）；`KELP_MENU_ANCHOR_SAVED = 1`：在 Swift 调 `kelp_tab_context_menu`／`kelp_tab_bar_context_menu` 前记下的位置弹，x、y 无意义。原因：tab 在顶部时 tab 栏在标题栏或 toolbar 里，全屏时 toolbar 挪进系统另建的窗口，点换不到 Metal view 的坐标上【推断，kelp-e2】。
 - status 为 working 时 Swift 转 spinner；开了 Reduce Motion 时 Swift 换成静态图标，Rust 不管。
 
-**4. Rust 侧要做的（kelp-99）**
+**4. Rust 侧**（【已做】kelp-99，dev/kelp-4a-tabs）
 
-- appcore：`ChromeMode`、`Session::attach_window` 带上它；Native 时跳过 tab 栏和侧栏的布局、绘制、命中测试、spinner 定时；`sync_tabs` 和去重；`WindowEffect::{TabsChanged, TabLayoutChanged, BeginTabRename}`；上面几个调用对应的 Session 方法（复用 `close_tab_asking`、`TabList::move_tab`、`renamed`/`rename_tab`、`pop_up_context_menu`、`set_sidebar`/`save_sidebar`）。
-- kelp-ffi：结构体、效果、函数、头文件和布局测试；ffi.rs 里每个调用一个用例。
-- appcore 测试：快照没变不发、改标题和状态各发一次、选中后同一次调用里发出新的 active、Native 下 spinner 不请求帧、关掉的 id 什么都不做、改名的 prefill 规则、侧栏回报夹范围并存盘（状态文件指到临时目录）。
+- appcore：
+  - `chrome::ChromeMode`，`Session::attach_window` 带上它（winit 前端传 `Drawn`）。`Native` 时布局用 `chrome::native_layout`（网格铺满 view），不建 tab 栏的 UiList（`tab_ui` 一直是空的，渲染器也就不为 spinner 定时要帧），不做 tab 栏的命中测试和平移，菜单的 Hide Sidebar 不做 Rust 这边的动画；
+  - `Session::sync_native_chrome`：kelp-ffi 每次派发前调。先比一个便宜的 key（`Session::tab_key`：tab 编号、焦点 pane、标题版本、状态，和自绘 tab 栏的 `TabBarKey` 共用），不克隆标题、不拿 pane 的锁，变了才构建 `TabsChanged`；布局和上次发的比，变了发 `TabLayoutChanged`；
+  - Swift 的调用对应 `tab_select`、`tab_close`（`close_tab_asking`）、`tab_new`、`tab_move`（`TabList::move_tab`）、`tab_renamed`（`renamed` 的 prefill 规则）、`tab_context_menu_native`、`tab_bar_context_menu_native`（`PopupMenu.at` 为 None）、`sidebar_changed`（夹范围、存状态文件，把上报的值记成已发，所以没夹过时不回声）；
+  - 状态的 tooltip 用 `TabStatus::tooltip(bypass)`，和自绘 tab 栏一样。
+- kelp-ffi：结构体、常量、三个效果、八个函数，头文件和布局、常量、签名的核对测试。
+- 测试【实测】：appcore 的 `native_*` 6 个（网格铺满、不画 tab 栏、最小尺寸只算网格、标题栏几何不算数、全屏状态照记；建窗口时发布局和空列表、没变不发、改名和选中和挪动各发一次、选中在同一次调用里发出、不在列表里的 id 和别的窗口什么都不做、Drawn 不发；agent 状态变了发、带上状态和 tooltip，没变不再发；prefill 规则；菜单的 Rename Tab 走 `BeginTabRename`、右键菜单不带位置；侧栏回报夹范围、存盘、不回声、Hide Sidebar 不做动画）；kelp-ffi 的 `native_tab_effects_have_c_forms`（JSON、布局、改名、anchor）和端到端的 `native_tabs_through_the_c_abi`（不认识的 chrome 值返回 NULL，八个调用都走一遍）。
+- 【实测】`sync_native_chrome` 没变时（打字时的情况）的耗时：临时的 ignored 单元测试，release 构建，每个 tab 一个 pane、都在 Working，连调 2 万次取平均，跑 5 轮。2026-10-22，Apple M5，loadavg 约 7.8：1 个 tab 中位数 166 ns（最小 71），10 个 676 ns，50 个 3.8 µs。大约每个 tab 70 ns，和 tab 数成正比。【推断】打一个键 Swift 调几次 `kelp_*`，50 个 tab 时每键十几 µs，相对 8.3 ms 的帧预算可以不管；以后要省，先去掉 `tab_shown` 里的 Vec。测试没提交。量的是 fake core；【事实，读代码】`tab_status`、`bypass` 只读 pane 里记的 agent 状态，不拿内核锁，【推断】所以换成真实内核耗时也一样。
 
 **5. 对齐时定下的**（2026-10-22）：
 

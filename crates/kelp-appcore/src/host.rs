@@ -9,10 +9,13 @@ use std::path::PathBuf;
 use kelp_core::Appearance;
 use kelp_render::ui::Rect;
 
+use crate::chrome::TabPlacement;
 use crate::context_menu::Facts;
 use crate::dialog::{self, SheetSpec};
 use crate::paste::{ClipboardSnapshot, PngError};
 use crate::spec::MenuItemSpec;
+use crate::tabbar::TabStatus;
+use crate::tabs::TabId;
 use crate::window::WindowId;
 
 /// 指针形状。
@@ -90,10 +93,11 @@ pub enum WindowEffect {
     /// 在标题栏的拖动区按下：单击拖动窗口，双击按系统设置缩放。前端要在这次按下的事件处理
     /// 里同步做（AppKit 的当前事件就是这次按下）。
     TitlebarPress,
-    /// 在 `at`（逻辑 pt，view 左上角原点）弹右键菜单，选中的项经主线程队列回来。
+    /// 在 `at`（逻辑 pt，view 左上角原点）弹右键菜单，选中的项经主线程队列回来。`at` 为 None：
+    /// 在前端右键时自己记下的位置弹（原生 tab 栏，[`crate::chrome::ChromeMode::Native`]）。
     PopupMenu {
         items: Vec<MenuItemSpec>,
-        at: (f64, f64),
+        at: Option<(f64, f64)>,
         facts: Facts,
     },
     /// 挂上这个 sheet，收起时一定要回报一次（[`dialog::Effect::Show`] 的约定）。
@@ -120,6 +124,55 @@ pub enum WindowEffect {
         id: u64,
         keep: bool,
     },
+    /// 原生 tab 栏的内容（[`crate::chrome::ChromeMode::Native`]）：整份 tab 列表和活动 tab，
+    /// 没有 tab 时 `active` 是 None。和上次发出的不同才发。
+    TabsChanged {
+        tabs: Vec<NativeTab>,
+        active: Option<TabId>,
+    },
+    /// 原生 tab 栏的位置和侧栏的状态（Native）。建窗口时发一次，之后变了才发。
+    TabLayoutChanged(TabLayout),
+    /// 在这个 tab 上开始就地改名（Native；菜单的 Rename Tab）。结果经
+    /// [`crate::session::Session::tab_renamed`] 回来。
+    BeginTabRename(TabId),
+}
+
+/// 原生 tab 栏上的一个 tab（[`WindowEffect::TabsChanged`]）。
+#[derive(Clone, PartialEq)]
+pub struct NativeTab {
+    pub id: TabId,
+    /// 显示的标题，已经去掉了 agent 的状态字形。
+    pub title: String,
+    /// None 时不显示状态图标。
+    pub status: Option<TabStatus>,
+    /// 状态图标上的 tooltip，`status` 为 None 时也是 None。
+    pub tooltip: Option<&'static str>,
+    /// 所有 pane 的子进程都退出了。
+    pub exited: bool,
+}
+
+// 标题可能带路径、主机名：只给字节数。
+impl std::fmt::Debug for NativeTab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeTab")
+            .field("id", &self.id)
+            .field("title", &format_args!("<{} bytes>", self.title.len()))
+            .field("status", &self.status)
+            .field("exited", &self.exited)
+            .finish()
+    }
+}
+
+/// 原生 tab 栏的位置和侧栏（[`WindowEffect::TabLayoutChanged`]）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabLayout {
+    pub placement: TabPlacement,
+    /// 侧栏折叠着；上方布局时没有意义。
+    pub collapsed: bool,
+    /// 配置的 `window.sidebar_glass`：true 用系统 sidebar 的材质，false 用主题背景色。
+    pub sidebar_glass: bool,
+    /// 侧栏宽度，逻辑 pt，已经夹到 [`crate::chrome::MIN_SIDEBAR`]–[`crate::chrome::MAX_SIDEBAR`]。
+    pub width: f32,
 }
 
 /// [`Host::clipboard_png_reader`] 给的任务，在后台线程上跑。
@@ -246,6 +299,15 @@ impl std::fmt::Debug for WindowEffect {
                 .field("id", id)
                 .field("keep", keep)
                 .finish(),
+            Self::TabsChanged { tabs, active } => f
+                .debug_struct("TabsChanged")
+                .field("tabs", tabs)
+                .field("active", active)
+                .finish(),
+            Self::TabLayoutChanged(layout) => {
+                f.debug_tuple("TabLayoutChanged").field(layout).finish()
+            }
+            Self::BeginTabRename(tab) => f.debug_tuple("BeginTabRename").field(tab).finish(),
         }
     }
 }

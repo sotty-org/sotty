@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 7;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -76,6 +76,21 @@ pub struct KelpPopupMenu {
     pub x: f64,
     pub y: f64,
     pub json: KelpString,
+    /// `MENU_ANCHOR_*`。
+    pub anchor: u8,
+}
+
+/// `kelp_tab_layout_s`：TAB_LAYOUT_CHANGED 的数据。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KelpTabLayout {
+    /// `TAB_POSITION_*`。
+    pub position: u8,
+    pub collapsed: bool,
+    pub sidebar_glass: bool,
+    pub width: f32,
+    pub min_width: f32,
+    pub max_width: f32,
 }
 
 /// `kelp_inline_edit_s`：BEGIN_INLINE_EDIT 的数据，效果里放的是指向它的指针。
@@ -114,6 +129,7 @@ pub union EffectData {
     pub popup_menu: KelpPopupMenu,
     pub inline_edit: *const KelpInlineEdit,
     pub inline_edit_end: KelpInlineEditEnd,
+    pub tab_layout: KelpTabLayout,
 }
 
 impl EffectData {
@@ -156,6 +172,19 @@ pub const EFFECT_DISMISS_DIALOG: u32 = 22;
 pub const EFFECT_BEGIN_INLINE_EDIT: u32 = 23;
 pub const EFFECT_END_INLINE_EDIT: u32 = 24;
 pub const EFFECT_CLOSE_WINDOW: u32 = 25;
+pub const EFFECT_TABS_CHANGED: u32 = 26;
+pub const EFFECT_TAB_LAYOUT_CHANGED: u32 = 27;
+pub const EFFECT_BEGIN_TAB_RENAME: u32 = 28;
+
+pub const MENU_ANCHOR_VIEW: u8 = 0;
+pub const MENU_ANCHOR_SAVED: u8 = 1;
+
+pub const TAB_POSITION_TOP: u8 = 0;
+pub const TAB_POSITION_LEFT: u8 = 1;
+pub const TAB_POSITION_RIGHT: u8 = 2;
+
+pub const CHROME_DRAWN: u32 = 0;
+pub const CHROME_NATIVE: u32 = 1;
 
 pub const TERMINATE_NOW: u8 = 0;
 pub const TERMINATE_CANCEL: u8 = 1;
@@ -237,6 +266,8 @@ pub struct KelpWindowConfig {
     pub width: f64,
     pub height: f64,
     pub scale: f64,
+    /// `CHROME_*`。
+    pub chrome: u32,
 }
 
 #[repr(C)]
@@ -323,6 +354,7 @@ pub(crate) mod tests {
         KelpPopupMenu => "kelp_popup_menu_s",
         KelpInlineEdit => "kelp_inline_edit_s",
         KelpInlineEditEnd => "kelp_inline_edit_end_s",
+        KelpTabLayout => "kelp_tab_layout_s",
         *const KelpInlineEdit => "const kelp_inline_edit_s *",
         *mut KelpString => "kelp_string_s *",
         KelpClipboardSnapshot => "kelp_clipboard_snapshot_s",
@@ -405,7 +437,19 @@ pub(crate) mod tests {
             layout!(
                 "kelp_popup_menu_s",
                 KelpPopupMenu,
-                [x: f64, y: f64, json: KelpString]
+                [x: f64, y: f64, json: KelpString, anchor: u8]
+            ),
+            layout!(
+                "kelp_tab_layout_s",
+                KelpTabLayout,
+                [
+                    position: u8,
+                    collapsed: bool,
+                    sidebar_glass: bool,
+                    width: f32,
+                    min_width: f32,
+                    max_width: f32,
+                ]
             ),
             layout!(
                 "kelp_inline_edit_s",
@@ -443,7 +487,14 @@ pub(crate) mod tests {
             layout!(
                 "kelp_window_config_s",
                 KelpWindowConfig,
-                [surface_kind: u32, surface: *mut c_void, width: f64, height: f64, scale: f64]
+                [
+                    surface_kind: u32,
+                    surface: *mut c_void,
+                    width: f64,
+                    height: f64,
+                    scale: f64,
+                    chrome: u32,
+                ]
             ),
             layout!(
                 "kelp_titlebar_s",
@@ -489,6 +540,7 @@ pub(crate) mod tests {
             popup_menu: KelpPopupMenu,
             inline_edit: *const KelpInlineEdit,
             inline_edit_end: KelpInlineEditEnd,
+            tab_layout: KelpTabLayout,
         ]
     }
 
@@ -564,6 +616,16 @@ pub(crate) mod tests {
             c("KELP_EFFECT_BEGIN_INLINE_EDIT", EFFECT_BEGIN_INLINE_EDIT),
             c("KELP_EFFECT_END_INLINE_EDIT", EFFECT_END_INLINE_EDIT),
             c("KELP_EFFECT_CLOSE_WINDOW", EFFECT_CLOSE_WINDOW),
+            c("KELP_EFFECT_TABS_CHANGED", EFFECT_TABS_CHANGED),
+            c("KELP_EFFECT_TAB_LAYOUT_CHANGED", EFFECT_TAB_LAYOUT_CHANGED),
+            c("KELP_EFFECT_BEGIN_TAB_RENAME", EFFECT_BEGIN_TAB_RENAME),
+            b("KELP_MENU_ANCHOR_VIEW", MENU_ANCHOR_VIEW),
+            b("KELP_MENU_ANCHOR_SAVED", MENU_ANCHOR_SAVED),
+            b("KELP_TAB_POSITION_TOP", TAB_POSITION_TOP),
+            b("KELP_TAB_POSITION_LEFT", TAB_POSITION_LEFT),
+            b("KELP_TAB_POSITION_RIGHT", TAB_POSITION_RIGHT),
+            c("KELP_CHROME_DRAWN", CHROME_DRAWN),
+            c("KELP_CHROME_NATIVE", CHROME_NATIVE),
             b("KELP_TERMINATE_NOW", TERMINATE_NOW),
             b("KELP_TERMINATE_CANCEL", TERMINATE_CANCEL),
             b("KELP_TERMINATE_LATER", TERMINATE_LATER),

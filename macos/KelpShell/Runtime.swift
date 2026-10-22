@@ -65,7 +65,8 @@ final class Runtime {
             surface: Unmanaged.passUnretained(view.metalLayer).toOpaque(),
             width: view.bounds.width,
             height: view.bounds.height,
-            scale: view.scale)
+            scale: view.scale,
+            chrome: UInt32(KELP_CHROME_DRAWN.rawValue))
         // 先放进列表：kelp_window_new 里就会派发带这个 win_ud 的效果。
         windows.append(controller)
         guard

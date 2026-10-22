@@ -5,6 +5,18 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TabId(u64);
 
+impl TabId {
+    /// 交给前端的编号（原生 tab 栏，C ABI 的 `uint64_t`）。
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// 前端传回来的编号。不保证还在列表里：Session 按它找 tab，找不到就不做。
+    pub const fn from_raw(raw: u64) -> Self {
+        TabId(raw)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct TabList {
     order: Vec<TabId>,

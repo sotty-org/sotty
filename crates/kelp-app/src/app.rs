@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[cfg(target_os = "macos")]
+use kelp_appcore::chrome::ChromeMode;
 use kelp_appcore::dialog::{Answer, SheetSpec};
 use kelp_appcore::host::{
     AppEffect, CursorShape, Effect, EffectQueue, Host, PngReader, WindowEffect,
@@ -404,6 +405,7 @@ impl App {
                 target,
                 (size.width, size.height),
                 window.scale_factor(),
+                ChromeMode::Drawn,
             )?;
         }
         self.window = Some(FrontWindow {
@@ -737,6 +739,11 @@ impl App {
                 let _ = w.window.drag_window();
             }
             WindowEffect::PopupMenu { items, at, facts } => {
+                // 不带位置的只有原生 tab 栏（ChromeMode::Native）发，这里是 Drawn。
+                let Some(at) = at else {
+                    debug!("popup menu without a position dropped");
+                    return;
+                };
                 #[cfg(target_os = "macos")]
                 if let Some(view) = ns_view {
                     let main_tx = self.session.main_tx();
@@ -805,6 +812,10 @@ impl App {
                 #[cfg(not(target_os = "macos"))]
                 let _ = (id, keep);
             }
+            // 原生 tab 栏的效果，Drawn 时 Session 不发。
+            WindowEffect::TabsChanged { .. }
+            | WindowEffect::TabLayoutChanged(_)
+            | WindowEffect::BeginTabRename(_) => {}
         }
     }
 
