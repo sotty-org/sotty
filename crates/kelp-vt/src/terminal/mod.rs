@@ -102,7 +102,7 @@ pub(crate) struct State {
     /// kitty graphics：图片仓库和摆放（两个屏幕共用一个仓库，摆放各自标明屏幕）。
     graphics: crate::graphics::Graphics,
     /// 正在收的 APC（kitty graphics 的 `G...`）；超过上限后不再收，结束时整条丢弃。
-    apc: Option<Vec<u8>>,
+    apc: Option<dispatch::Apc>,
     apc_overflow: bool,
 }
 

@@ -2109,7 +2109,7 @@ fn in_flight_chunks_share_the_byte_limit() {
             &mut t,
             &format!("\x1b_Ga=t,f=32,s=25,v=30,i={i},m=1,q=2;{text}\x1b\\"),
         );
-        let (in_flight, limit) = t.st.graphics.in_flight_text();
+        let (in_flight, limit) = t.st.graphics.in_flight_bytes();
         assert!(in_flight <= limit, "{in_flight} > {limit}");
     }
     // 还在的那个传输继续收、收完能用。
@@ -2117,6 +2117,467 @@ fn in_flight_chunks_share_the_byte_limit() {
     let r = replies(&mut t, &format!("\x1b_Gi=4,m=0;{rest}\x1b\\"));
     assert_eq!(r, "", "q=2");
     assert_eq!(t.st.graphics.image_count(), 1);
+}
+
+/// 回归（A3 复查）：o=z 的分块传输边收边解，没收完的传输占着的是解压后的数据。几个传输合起来也不能超过
+/// 总上限（原先只算 base64 文本，几 KB 的压缩数据就能让每个传输各占一份上限）。
+#[test]
+fn in_flight_zlib_transfers_share_the_byte_limit() {
+    use kelp_core::ImagePolicy;
+    let mut t = term();
+    let max = 1 << 20;
+    t.set_image_policy(ImagePolicy {
+        max_total_bytes: max,
+        ..ImagePolicy::default()
+    });
+    // 512×512 RGBA 正好是上限，全 0，压缩以后约 1 KB。
+    let z = b64(&miniz_oxide::deflate::compress_to_vec_zlib(
+        &vec![0; max],
+        6,
+    ));
+    crate::graphics::OVERSHOOT.with(|o| o.set(0));
+    for i in 1..=6 {
+        let r = replies(
+            &mut t,
+            &format!("\x1b_Ga=t,f=32,s=512,v=512,o=z,i={i},m=1;{z}\x1b\\"),
+        );
+        assert_eq!(r, "");
+        let (held, limit) = t.st.graphics.in_flight_bytes();
+        assert!(held <= limit, "第 {i} 个：{held} > {limit}");
+    }
+    // 中途也不多占：放不下时解完一个输出缓冲就停下，挤掉别的传输再接着解。
+    let over = crate::graphics::OVERSHOOT.with(|o| o.get());
+    assert!(over <= crate::graphics::INFLATE_STEP, "多占了 {over}");
+    // 最后开始的那个还在，收完能用。
+    let r = replies(&mut t, "\x1b_Gi=6,m=0;\x1b\\");
+    assert_eq!(r, "\x1b_Gi=6;OK\x1b\\");
+    assert_eq!(t.st.graphics.image_bytes(6).map(|d| d.len()), Some(max));
+}
+
+/// 一张 1×1 的 PNG 头，后面补 0 到 `len` 字节（f=100 不看后面的内容）。
+fn png_of_len(len: usize) -> Vec<u8> {
+    let mut png = vec![
+        0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 13,
+    ];
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+    png.resize(len, 0);
+    png
+}
+
+/// 分块传输解出来的累计正好等于总上限时收下，多一个字节时那一块报 EFBIG；文本累计（算上空白）正好等于
+/// 文本上限时收下，多一个字节时报 EFBIG。第一块走一条 APC 边收边解时也一样。
+#[test]
+fn chunked_transfer_limits_are_inclusive() {
+    use kelp_core::ImagePolicy;
+    let policy = |max| ImagePolicy {
+        max_total_bytes: max,
+        ..ImagePolicy::default()
+    };
+    // 后续块（`feed_pending`）：解出来的累计。
+    for (len, want) in [(3000, "OK"), (3001, "EFBIG: image too large")] {
+        let mut t = term();
+        t.set_image_policy(policy(3000));
+        let png = png_of_len(len);
+        let (a, b) = png.split_at(1500);
+        replies(&mut t, &format!("\x1b_Ga=t,f=100,i=1,m=1;{}\x1b\\", b64(a)));
+        let r = replies(&mut t, &format!("\x1b_Gi=1,m=0;{}\x1b\\", b64(b)));
+        assert_eq!(r, format!("\x1b_Gi=1;{want}\x1b\\"), "{len} 字节");
+    }
+    // 第一块（`start_chunk`）解出来就超过总上限：当场报 EFBIG，不等收完。
+    for (len, want) in [(3000, ""), (3001, "\x1b_Gi=1;EFBIG: image too large\x1b\\")] {
+        let mut t = term();
+        t.set_image_policy(policy(3000));
+        let text = b64(&png_of_len(len));
+        let r = replies(&mut t, &format!("\x1b_Ga=t,f=100,i=1,m=1;{text}\x1b\\"));
+        assert_eq!(r, want, "第一块 {len} 字节");
+    }
+    // 后续块：文本累计（3000 字节的 base64 是 4000 个字符，文本上限 4008）。
+    for (pad, want) in [(8, "OK"), (9, "EFBIG: image too large")] {
+        let mut t = term();
+        t.set_image_policy(policy(3000));
+        let text = b64(&png_of_len(3000));
+        let (a, b) = text.split_at(2000);
+        replies(&mut t, &format!("\x1b_Ga=t,f=100,i=1,m=1;{a}\x1b\\"));
+        let b = format!("{b}{}", " ".repeat(pad));
+        let r = replies(&mut t, &format!("\x1b_Gi=1,m=0;{b}\x1b\\"));
+        assert_eq!(r, format!("\x1b_Gi=1;{want}\x1b\\"), "补 {pad} 个空白");
+    }
+    // 第一块是一条超过 64 KiB 的 APC（`Stream::New` 的文本上限）：96 KiB 的 base64 是 131072 个字符，
+    // 文本上限 131080。
+    let max = 96 << 10;
+    let png = png_of_len(max);
+    for (pad, want) in [(8, "OK"), (9, "EFBIG: image too large")] {
+        let mut t = term();
+        t.set_image_policy(policy(max));
+        let text = format!("{}{}", b64(&png), " ".repeat(pad));
+        let mut r = replies(&mut t, &format!("\x1b_Ga=t,f=100,i=1,m=1;{text}\x1b\\"));
+        r += &replies(&mut t, "\x1b_Gi=1,m=0;\x1b\\");
+        let want = if want == "OK" {
+            "\x1b_Gi=1;OK\x1b\\".to_string()
+        } else {
+            // 第一块报 EFBIG，最后那块当成新的、没有宽高的传输。
+            format!("\x1b_Gi=1;{want}\x1b\\\x1b_Gi=1;EINVAL: dimensions required\x1b\\")
+        };
+        assert_eq!(r, want, "补 {pad} 个空白");
+        let stored = t.st.graphics.image_bytes(1);
+        assert_eq!(stored.as_deref(), (pad == 8).then_some(&png[..]));
+    }
+}
+
+/// 解出来的超过总上限、数据已经丢掉以后，后面的 base64 照样检查：有非法字符时报的是 base64 非法，和整段
+/// 一次解码时的先后一样。一条 APC 边收边解，每 64 KiB 交一次：控制数据加 `;` 15 字节，前两段交出
+/// 131057 个字符（解出 98292 字节，超过 98000 的上限），非法字符在最后一段里。
+#[test]
+fn invalid_base64_after_the_limit_is_still_reported() {
+    use kelp_core::ImagePolicy;
+    for (tail, want) in [
+        ("", "EFBIG: image too large"),
+        ("!", "EINVAL: invalid data"),
+    ] {
+        let mut t = term();
+        t.set_image_policy(ImagePolicy {
+            max_total_bytes: 98_000,
+            ..ImagePolicy::default()
+        });
+        let text = format!("{}{tail}AAA", "A".repeat(131_057));
+        let r = replies(&mut t, &format!("\x1b_Ga=t,f=100,i=1;{text}\x1b\\"));
+        assert_eq!(r, format!("\x1b_Gi=1;{want}\x1b\\"), "{tail:?}");
+    }
+}
+
+/// 进行中的传输合起来超过总上限：后续块（一条超过 64 KiB、边收边解的 APC）让它超过的那个传输当场报
+/// EFBIG 并作废，不挤别的；新开始的传输放不下时挤掉最老的。
+#[test]
+fn in_flight_limit_drops_the_growing_transfer_and_new_ones_evict() {
+    use kelp_core::ImagePolicy;
+    let mut t = term();
+    t.set_image_policy(ImagePolicy {
+        max_total_bytes: 100 << 10,
+        ..ImagePolicy::default()
+    });
+    let start = |t: &mut Terminal, i: u32, n: usize| {
+        let r = replies(
+            t,
+            &format!("\x1b_Ga=t,f=100,i={i},m=1;{}\x1b\\", b64(&png_of_len(n))),
+        );
+        assert_eq!(r, "", "开始第 {i} 个");
+    };
+    start(&mut t, 1, 40 << 10);
+    start(&mut t, 2, 30 << 10);
+    assert_eq!(t.st.graphics.in_flight_bytes().0, 70 << 10);
+    // 第 1 个再收 60 KiB：和第 2 个合起来超过 100 KiB。
+    let more = b64(&[0; 60 << 10]);
+    assert_eq!(
+        replies(&mut t, &format!("\x1b_Gi=1,m=1;{more}\x1b\\")),
+        "\x1b_Gi=1;EFBIG: image too large\x1b\\"
+    );
+    assert_eq!(t.st.graphics.in_flight_bytes().0, 30 << 10, "只剩第 2 个");
+    // 新开始的 80 KiB 放不下：挤掉第 2 个。
+    start(&mut t, 3, 80 << 10);
+    assert_eq!(t.st.graphics.in_flight_bytes().0, 80 << 10);
+    assert_eq!(
+        replies(&mut t, "\x1b_Gi=2,m=0;\x1b\\"),
+        "\x1b_Gi=2;EINVAL: dimensions required\x1b\\",
+        "第 2 个被挤掉了"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b_Gi=3,m=0;\x1b\\"),
+        "\x1b_Gi=3;OK\x1b\\"
+    );
+}
+
+/// 一条 APC 超过 `max_apc_bytes` 时整条静默丢掉，已经开始边收边解的也一样，之后的命令照常。分块传输的
+/// 中间一块超长时，前面收到的那部分已经解进去、退不回来，整个传输作废。
+#[test]
+fn oversized_streamed_apc_is_dropped() {
+    use kelp_core::ImagePolicy;
+    let mut t = term();
+    t.set_image_policy(ImagePolicy {
+        max_total_bytes: 100 << 10,
+        ..ImagePolicy::default()
+    });
+    let long = b64(&[0; 150 << 10]);
+    assert_eq!(
+        replies(
+            &mut t,
+            &format!("\x1b_Ga=t,f=32,s=160,v=240,i=1;{long}\x1b\\")
+        ),
+        ""
+    );
+    assert_eq!(t.st.graphics.image_count(), 0);
+    assert_eq!(
+        replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=2", &[0; 4])),
+        "\x1b_Gi=2;OK\x1b\\"
+    );
+
+    let first = b64(&[0; 3 << 10]);
+    let r = replies(
+        &mut t,
+        &format!("\x1b_Ga=t,f=32,s=32,v=32,i=3,m=1;{first}\x1b\\"),
+    );
+    assert_eq!(r, "");
+    assert_eq!(replies(&mut t, &format!("\x1b_Gi=3,m=1;{long}\x1b\\")), "");
+    assert_eq!(
+        replies(&mut t, &format!("\x1b_Gi=3,m=0;{first}\x1b\\")),
+        "\x1b_Gi=3;EINVAL: dimensions required\x1b\\",
+        "前面的传输作废：最后一块当成一条新的、没有宽高的传输"
+    );
+    assert_eq!(t.st.graphics.image_count(), 1);
+}
+
+/// 改成边收边解（`graphics/payload.rs`）之前 `load` 的做法：整段 base64 一次宽松解码，再
+/// `decompress_to_vec_zlib_with_limit`，然后同样的校验。当参照，返回数据或应答里的错误。`max` 是图片
+/// 总上限。
+fn one_shot_load(
+    medium: u8,
+    format: u32,
+    (w, h): (u32, u32),
+    zlib: bool,
+    text: &[u8],
+    max: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let policy = kelp_core::ImagePolicy::default();
+    if medium != b'd' {
+        return Err("EINVAL: unsupported medium");
+    }
+    let raw = crate::base64::lenient_reference(text).ok_or("EINVAL: invalid data")?;
+    let channels = match format {
+        24 => 3,
+        32 => 4,
+        100 => 0,
+        _ => return Err("EINVAL: unsupported format"),
+    };
+    let expected = if channels > 0 {
+        if w == 0 || h == 0 {
+            return Err("EINVAL: dimensions required");
+        }
+        if w > policy.max_dimension || h > policy.max_dimension {
+            return Err("EINVAL: dimensions too large");
+        }
+        Some(w as usize * h as usize * channels)
+    } else {
+        None
+    };
+    let bytes = if zlib {
+        let limit = expected.unwrap_or(max).min(max);
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw, limit)
+            .map_err(|_| "EINVAL: decompression failed")?
+    } else {
+        raw
+    };
+    if bytes.len() > max {
+        return Err("EFBIG: image too large");
+    }
+    match expected {
+        Some(n) if bytes.len() != n => Err("EINVAL: invalid data"),
+        Some(_) => Ok(bytes),
+        None => {
+            let (pw, ph) =
+                crate::graphics::Graphics::png_dimensions(&bytes).ok_or("EINVAL: invalid data")?;
+            if pw > policy.max_dimension || ph > policy.max_dimension {
+                return Err("EINVAL: dimensions too large");
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+/// 边收边解和原来整段一次解的结果相同：随机的格式、尺寸、zlib（正常、截断、改坏、解出来超过声明的
+/// 大小）、base64（夹着空白、`=`，偶尔有非法字符），一条 APC 发完或随机分块，再随机切开交给终端（有的
+/// payload 超过 64 KiB，走一条 APC 边收边解的路径）。比应答和存下的数据。
+///
+/// 后 400 例把总上限调小（几 KB 到 150 KB），走到上限的几条路：一条 APC 超过 `max_apc_bytes` 整条
+/// 静默丢掉；分块传输按原来 `start_chunk`、`continue_chunk` 的规则，文本累计超过上限、或者（不压缩时）
+/// 解出来的累计超过总上限的那一块报 EFBIG，之后的块当成新的传输。
+#[test]
+fn incremental_image_decoding_matches_one_shot() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rng = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n.max(1)
+    };
+    let (mut ok, mut streamed, mut dropped, mut efbig) = (0, 0, 0, 0);
+    for case in 0..1000 {
+        let small = case >= 600;
+        let max = if small {
+            [6_000, 20_000, 60_000, 150_000][rng(4) as usize]
+        } else {
+            kelp_core::ImagePolicy::default().max_total_bytes
+        };
+        // 和 `Graphics::max_apc_bytes`、`max_payload_text` 相同。
+        let max_apc = max * 4 / 3 + 4096;
+        let max_text = max.div_ceil(3) * 4 + 8;
+        let format = [24, 32, 32, 100, 77][rng(5) as usize];
+        let big = rng(if small { 2 } else { 5 }) == 0;
+        let side = |r: u64| {
+            if big {
+                120 + r as u32 % 60
+            } else {
+                r as u32 % 40
+            }
+        };
+        let (w, h) = match rng(20) {
+            0 => (0, side(rng(100))),
+            1 => (9000, 1),
+            _ => (1 + side(rng(100)), 1 + side(rng(100))),
+        };
+        let channels = if format == 24 { 3 } else { 4 };
+        let mut data: Vec<u8> = if format == 100 {
+            let mut png = vec![
+                0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 13,
+            ];
+            png.extend_from_slice(b"IHDR");
+            png.extend_from_slice(&w.to_be_bytes());
+            png.extend_from_slice(&h.to_be_bytes());
+            png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+            png
+        } else {
+            let n = w as usize * h as usize * channels;
+            let n = (n.min(200_000) as i64 + [0, 0, 0, -1, 1][rng(5) as usize]).max(0);
+            (0..n).map(|_| rng(4) as u8 * 60).collect()
+        };
+        let zlib = rng(3) == 0;
+        if zlib {
+            data = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+            match rng(8) {
+                0 if data.len() > 2 => {
+                    data.truncate(data.len() - 1 - rng(data.len() as u64 / 2) as usize)
+                }
+                1 if !data.is_empty() => {
+                    let i = rng(data.len() as u64) as usize;
+                    data[i] ^= 1 << rng(8);
+                }
+                _ => {}
+            }
+        }
+        let medium = if rng(30) == 0 { b'f' } else { b'd' };
+        let mut text = crate::base64::encode(&data).into_bytes();
+        for _ in 0..rng(4) {
+            let at = rng(text.len() as u64 + 1) as usize;
+            let c = match rng(20) {
+                0 => b'!',
+                1..=6 => b'=',
+                _ => b"\n \r\t"[rng(4) as usize],
+            };
+            text.insert(at, c);
+        }
+        let id = 1 + case;
+        let mut control = format!("a=t,f={format},s={w},v={h},i={id},t={}", medium as char);
+        if zlib {
+            control.push_str(",o=z");
+        }
+        let mut input = Vec::new();
+        // 原来的规则下，分块传输在哪一块报 EFBIG。
+        let mut efbig_at = None;
+        let single = rng(2) == 0;
+        if single {
+            input.extend_from_slice(format!("\x1b_G{control};").as_bytes());
+            input.extend_from_slice(&text);
+            input.extend_from_slice(b"\x1b\\");
+            streamed += usize::from(text.len() >= 64 << 10);
+        } else {
+            let mut rest = &text[..];
+            let mut first = true;
+            let mut sent = 0;
+            let mut decodes = medium == b'd' && !zlib;
+            loop {
+                let most = if big { 90_000 } else { 300 }.min(max_apc - 100);
+                let n = (1 + rng(most as u64) as usize).min(rest.len());
+                sent += n;
+                if efbig_at.is_none() && sent > max_text {
+                    efbig_at = Some(sent);
+                }
+                // 解出来的不会超过文本的 3/4：接近上限时才拿参照解一次。前缀里有非法字符时不再解。
+                if efbig_at.is_none() && decodes && sent * 3 / 4 > max {
+                    match crate::base64::lenient_reference(&text[..sent]) {
+                        Some(d) if d.len() > max => efbig_at = Some(sent),
+                        Some(_) => {}
+                        None => decodes = false,
+                    }
+                }
+                let (part, tail) = rest.split_at(n);
+                rest = tail;
+                let more = u8::from(!rest.is_empty());
+                let head = if first {
+                    format!("\x1b_G{control},m={more};")
+                } else {
+                    format!("\x1b_Gi={id},m={more};")
+                };
+                first = false;
+                input.extend_from_slice(head.as_bytes());
+                input.extend_from_slice(part);
+                input.extend_from_slice(b"\x1b\\");
+                streamed += usize::from(part.len() >= 64 << 10);
+                if rest.is_empty() {
+                    break;
+                }
+            }
+        }
+        let mut t = term();
+        if small {
+            t.set_image_policy(kelp_core::ImagePolicy {
+                max_total_bytes: max,
+                ..kelp_core::ImagePolicy::default()
+            });
+        }
+        let mut at = &input[..];
+        while !at.is_empty() {
+            let most = if rng(2) == 0 { 50 } else { 100_000 };
+            let n = (1 + rng(most) as usize).min(at.len());
+            t.advance(&at[..n], Instant::now());
+            at = &at[n..];
+        }
+        let mut out = Vec::new();
+        t.take_replies(&mut out);
+        let what = format!(
+            "第 {case} 例：上限 {max}，{control}，{} 字节 base64",
+            text.len()
+        );
+        let out = String::from_utf8_lossy(&out);
+        let stored = t.st.graphics.image_bytes(id as u32);
+        if single && 2 + control.len() + text.len() > max_apc {
+            assert_eq!(out, "", "{what}");
+            assert_eq!(stored, None, "{what}");
+            dropped += 1;
+            continue;
+        }
+        if efbig_at.is_some() {
+            // 之后的块当成新的传输：没有宽高，或者也超过上限，或者 base64 非法，都存不下来。
+            let head = format!("\x1b_Gi={id};EFBIG: image too large\x1b\\");
+            assert!(out.starts_with(&head), "{what}：{out:?}");
+            for r in out[head.len()..].split_terminator("\x1b\\") {
+                let msg = r.strip_prefix(&format!("\x1b_Gi={id};")).unwrap_or(r);
+                assert!(
+                    [
+                        "EINVAL: dimensions required",
+                        "EINVAL: invalid data",
+                        "EFBIG: image too large"
+                    ]
+                    .contains(&msg),
+                    "{what}：{out:?}"
+                );
+            }
+            assert_eq!(stored, None, "{what}");
+            efbig += 1;
+            continue;
+        }
+        let want = one_shot_load(medium, format, (w, h), zlib, &text, max);
+        let msg = match &want {
+            Ok(_) => "OK",
+            Err(e) => e,
+        };
+        assert_eq!(out, format!("\x1b_Gi={id};{msg}\x1b\\"), "{what}");
+        assert_eq!(stored.as_deref(), want.as_deref().ok(), "{what}");
+        ok += usize::from(want.is_ok());
+        efbig += usize::from(msg.starts_with("EFBIG"));
+    }
+    assert!(ok > 200, "成功的只有 {ok} 例");
+    assert!(streamed > 20, "边收边解的长 payload 只有 {streamed} 段");
+    assert!(dropped > 10, "超过 APC 上限的只有 {dropped} 例");
+    assert!(efbig > 40, "EFBIG 只有 {efbig} 例");
 }
 
 /// OSC 7 的主机名和路径一起更新：裸路径、空主机名时主机名清掉；被拒的 OSC 7 两个都不动。
