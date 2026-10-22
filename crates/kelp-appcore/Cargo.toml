@@ -41,5 +41,8 @@ objc2 = "0.6.5"
 objc2-quartz-core = "0.3.2"
 
 [features]
+# 帧的统计和一次性测量（src/frame_stats.rs、src/frame_bench.rs，macos-shell.md §1.2），默认关。
+# 关着时相关代码都不编译。
+frame-stats = []
 # pane 的端到端测试另外在 alacritty 内核上跑一遍作对照，只给测试用。
 alacritty = ["kelp-term/alacritty"]

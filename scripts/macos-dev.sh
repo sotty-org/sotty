@@ -47,7 +47,9 @@ trap 'rm -f "$log"' EXIT
 #    kelp-ffi 的依赖带进 kelp-cli。
 libs_file="$target/xcode/native-static-libs-$profile.txt"
 build_ffi() {
-    cargo rustc ${cargo_flags[@]+"${cargo_flags[@]}"} -p kelp-ffi --lib -- --print native-static-libs \
+    # KELP_FFI_FEATURES：给 kelp-ffi 打开的 feature，例如 frame-stats（帧的统计）。
+    cargo rustc ${cargo_flags[@]+"${cargo_flags[@]}"} -p kelp-ffi --lib \
+        ${KELP_FFI_FEATURES:+--features "$KELP_FFI_FEATURES"} -- --print native-static-libs \
         2>"$log" || { cat "$log" >&2; exit 1; }
     grep -v -e 'native-static-libs' -e '^note: link against' -e '^$' "$log" >&2 || true
     sed -n 's/^note: native-static-libs: //p' "$log" | tail -1

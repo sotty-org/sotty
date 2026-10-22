@@ -35,6 +35,10 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 objc2-core-foundation = "0.3.2"
 objc2-quartz-core = "0.3.2"
 
+[features]
+# 帧的统计（kelp-appcore 的 frame-stats），默认关。`KELP_FFI_FEATURES=frame-stats scripts/macos-dev.sh`。
+frame-stats = ["kelp-appcore/frame-stats"]
+
 # 除 kelp_abi_version 外都要在主线程调，默认的测试 harness 在子线程上跑。
 [[test]]
 name = "ffi"

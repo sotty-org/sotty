@@ -10,7 +10,8 @@ public enum KelpMain {
             let app = NSApplication.shared
             let delegate = AppDelegate()
             app.delegate = delegate
-            app.setActivationPolicy(.regular)
+            // 一次性的帧测量（kelp-appcore frame_bench）：窗口显示但不抢焦点。
+            app.setActivationPolicy(AppDelegate.frameBench ? .accessory : .regular)
             app.mainMenu = MainMenu.make()
             // delegate 是 weak 引用，run() 返回前一直留着它。
             withExtendedLifetime(delegate) {

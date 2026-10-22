@@ -197,7 +197,11 @@ pub unsafe extern "C" fn kelp_app_start(app: *mut App) {
             }
             warn!("kelp_app_start before kelp_window_new and kelp_window_set_titlebar");
         }
-        a.call((), |s| s.start(false));
+        a.call((), |s| {
+            #[cfg(feature = "frame-stats")]
+            s.record_frame_stats("swift");
+            s.start(false);
+        });
     })
 }
 
@@ -407,6 +411,8 @@ pub unsafe extern "C" fn kelp_window_frame(win: *mut Window, _target_ts: f64) ->
         // 标志要在闭包里、settle 之前取走：settle 的 flush 最后会把还留着的标志合成 REQUEST_FRAME
         // （§3.5）。之后派发效果时嵌套的调用又要帧的话，照样会发，Swift 当成"确保在跑"。
         a.call_window(id, false, |s, _| {
+            #[cfg(feature = "frame-stats")]
+            s.frame_stats_vsync(_target_ts);
             s.frame(id);
             s.take_frame_wanted(id)
         })
