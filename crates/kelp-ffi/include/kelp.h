@@ -120,12 +120,16 @@ typedef enum {
      *   标志包住这次调用）。
      * - Rust：派发这个效果之前就关上这个窗口的 kelp_window_ime_preedit 和
      *   kelp_window_ime_commit，丢掉（第三方输入法可能在 discard 之后异步再调 insertText），
-     *   到下面的恢复点再开：kelp_window_key_began（keyDown、flagsChanged 开头）、
+     *   到下面的恢复点再开：kelp_window_key_began（keyDown；flagsChanged 只在 fn 按下时）、
      *   kelp_window_set_focus(true)、kelp_window_mouse_button 的按下。恢复时丢过的话记一条
-     *   debug，只记次数。
-     * 代价：不经过这些恢复点的插入，在取消之后的第一次会被丢掉。【推断，没测】字符检视器的
-     * 面板不会成为 key window，点 emoji 也不让 view 收到鼠标按下，所以"组字时切 tab、接着不
-     * 打字直接用字符检视器"会丢这一次；松开修饰键（flagsChanged）以后才到的异步提交则不再挡。
+     *   debug，只记次数。别的修饰键不算恢复点：IME_CANCEL 多半来自 ⌘T、⌘{、⌘}，松开 ⌘ 就
+     *   解除的话只挡得住按着 ⌘ 的那一会儿；按 Shift 让输入法上屏的残留字母也是被取消的那次
+     *   组字的，同样要挡。新的组字总是从 keyDown 开始。
+     * 代价：不经过这些恢复点的插入，在取消之后的第一次会被丢掉。【推断，没测】
+     * - 字符检视器：面板不会成为 key window，点 emoji 也不让 view 收到鼠标按下，所以"组字时
+     *   切 tab、接着不打字直接用字符检视器"会丢这一次。
+     * - 听写的快捷键改成"按两下 Control"或"按两下 Command"时不经过 fn，"组字时切 tab、接着
+     *   不打字直接这样听写"的第一次提交同样会丢。
      * Swift 漏调 kelp_window_key_began 的话，取消组字以后输入法的输入一直被丢，直到窗口重新拿
      * 到焦点或者鼠标按下。
      * winit 前端的 ime_suppressed 不一样：它从取消一直挡到 winit 发 Ime::Disabled。 */
@@ -365,8 +369,9 @@ typedef struct {
 kelp_window_t kelp_window_new(kelp_app_t app, const kelp_window_config_s *cfg, void *win_ud);
 /* 同步释放渲染器。返回后不会再有带这个 win_ud 的回调，view 可以释放了。在
  * windowWillClose 里调。效果回调里可以调；同步回调里不行（渲染器放不掉）：debug 构建 panic，
- * release 构建 abort。窗口上挂着的确认按取消回答：等着答复的系统退出在返回前收到
- * REPLY_TERMINATE(ok = false)（在效果回调里调时，由外层这次派发接着发）。 */
+ * release 构建 abort。先处理队列里已经到的消息：用户刚点了确认、kelp_dialog_result 还在队列
+ * 里时，按用户的回答。之后窗口上还挂着的确认按取消回答：等着答复的系统退出在返回前收到
+ * REPLY_TERMINATE（在效果回调里调时，由外层这次派发接着发）。 */
 void kelp_window_free(kelp_window_t win);
 void *kelp_window_userdata(kelp_window_t win);
 
@@ -491,9 +496,11 @@ void kelp_window_ime_preedit(kelp_window_t win, const char *text, uint64_t sel_l
 void kelp_window_ime_commit(kelp_window_t win, const char *text);
 
 /*
- * 一次按键开始了：keyDown（KeyTranslation 之后、interpretKeyEvents 之前）和 flagsChanged 的
- * 开头调，KeyTranslation 给不出字段、直接 return 的按键不调。现在只用来结束 IME_CANCEL 之后的
- * 屏蔽（见 IME_CANCEL），不交给终端。
+ * 一次按键开始了。keyDown 里在 KeyTranslation 之后、interpretKeyEvents 之前调，
+ * KeyTranslation 给不出字段、直接 return 的按键不调。flagsChanged 只在 fn 按下时调（keyCode
+ * 为 0x3F，即 kVK_Function，地球键也是它；并且 modifierFlags 含 .function）：听写从这里开始。
+ * 别的修饰键的按下和松开、松开 fn 都不调。现在只用来结束 IME_CANCEL 之后的屏蔽（见
+ * IME_CANCEL），不交给终端。
  */
 void kelp_window_key_began(kelp_window_t win);
 

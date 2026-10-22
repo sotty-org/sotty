@@ -366,7 +366,12 @@ impl App {
     /// 同步放掉窗口的渲染器（`kelp_window_free`）。之后给它的效果丢掉。窗口上挂着的确认
     /// Session 按取消回答，系统发起的退出因此有一个 REPLY_TERMINATE，当场派发。
     pub fn detach_window(&self, id: WindowId) {
-        self.with_session((), |s| s.detach_window(id));
+        // 先处理已经到的消息：用户刚点了确认、kelp_dialog_result 还在队列里时，按用户的回答，
+        // 不被 detach 当成取消。
+        self.with_session((), |s| {
+            s.process_main_queue();
+            s.detach_window(id);
+        });
         self.windows.borrow_mut().retain(|w| w.id != id);
         self.settle();
     }

@@ -4280,7 +4280,7 @@ impl Session {
             MainMsg::DialogResult { id, answer } => {
                 // 窗口已经放掉了（detach 时挂着的确认已经按取消回答过）：迟到的回报丢掉。
                 let Some(w) = &mut self.window else {
-                    warn!("dialog {id} answered after its window went away; dropped");
+                    debug!("dialog {id} answered after its window went away; dropped");
                     return;
                 };
                 let (answered, effects) = w.sheets.resolve(id, answer);
@@ -4295,7 +4295,7 @@ impl Session {
                     let effects = w.sheets.ended(id);
                     self.effects.push_sheets(w.id, effects);
                 }
-                None => warn!("sheet {id} ended after its window went away; dropped"),
+                None => debug!("sheet {id} ended after its window went away; dropped"),
             },
             #[cfg(not(target_os = "macos"))]
             MainMsg::DialogResult { .. } | MainMsg::SheetEnded(_) => {}

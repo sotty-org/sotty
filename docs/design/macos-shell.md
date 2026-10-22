@@ -322,13 +322,14 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - 所以 wakeup 的 source 和 tick 的定时器要注册在 common modes 上，头文件里写了。
   - `kelp_window_close_requested`：转给 `Session::close_requested`。
 - 【已做】afb 复查第二轮的建议（ABI 版本 3；kelp-f6 同意，2026-10-22）：
-  - 只往队列发消息的函数传 app 和 id，作用在某个窗口上的同步调用才传 window：`kelp_dialog_result(app, id, answer)`、`kelp_sheet_ended(app, id)`。窗口释放以后 sheet 的完成回调晚到时，不会用到已经释放的窗口句柄；id 对应的窗口已经不在时 Session 记 warn 后丢掉。
-  - `kelp_window_free` 时窗口上挂着的确认按取消回答（`Session::detach_window`），等着答复的系统退出在返回前收到 `REPLY_TERMINATE(false)`。以前确认连同窗口一起丢掉，AppKit 会一直等 LATER 的答复。
+  - 只往队列发消息的函数传 app 和 id，作用在某个窗口上的同步调用才传 window：`kelp_dialog_result(app, id, answer)`、`kelp_sheet_ended(app, id)`。窗口释放以后 sheet 的完成回调晚到时，不会用到已经释放的窗口句柄；id 对应的窗口已经不在时 Session 丢掉，记 debug：这是预期的路径（afb 复查 IME 那组时指出 warn 太吵）。
+  - `kelp_window_free` 时窗口上挂着的确认按取消回答（`Session::detach_window`），等着答复的系统退出在返回前收到 `REPLY_TERMINATE(false)`。以前确认连同窗口一起丢掉，AppKit 会一直等 LATER 的答复。kelp-ffi 的 `App::detach_window` 先处理一次主线程队列：用户刚点了确认、`kelp_dialog_result` 还在队列里时按用户的回答，不当成取消（afb 复查 IME 那组时指出）。
   - 持锁断言下放到 appcore：Session 手里的 Host 包一层 `host::Unlocked`，每次调用前断言这个线程没拿着终端内核的锁，appcore 自己的测试也能查到。kelp-ffi 里的断言保留。
 - 【已做】afb 复查 IME 那组的建议（ABI 版本 4；kelp-f6 同意，2026-10-22）：
-  - kelp-ffi 派发 `IME_CANCEL` 之前关上这个窗口的 `kelp_window_ime_preedit` 和 `kelp_window_ime_commit`，之后来的都丢掉，到恢复点再开。恢复点：新增的 `kelp_window_key_began(win)`（Swift 在 keyDown 的 interpretKeyEvents 之前、flagsChanged 的开头调）、`kelp_window_set_focus(true)`、鼠标按下。恢复时丢过的话记一条 debug，只记次数。
+  - kelp-ffi 派发 `IME_CANCEL` 之前关上这个窗口的 `kelp_window_ime_preedit` 和 `kelp_window_ime_commit`，之后来的都丢掉，到恢复点再开。恢复点：新增的 `kelp_window_key_began(win)`（Swift 在 keyDown 的 interpretKeyEvents 之前调；flagsChanged 只在 fn 按下时调，给听写用）、`kelp_window_set_focus(true)`、鼠标按下。恢复时丢过的话记一条 debug，只记次数。
   - 恢复点放在 keyDown 开头，不用"下一次 `kelp_window_key`"：Swift 先 interpretKeyEvents 再调 `kelp_window_key`，新组字的第一下 setMarkedText 会被丢；输入法在 keyDown 里直接插入标点时 Swift 只调 commit、不调 `kelp_window_key`，屏蔽就一直不解除。
-  - 代价【推断，没测】：不经过恢复点的插入在取消后第一次会被丢（字符检视器）；松开修饰键以后才到的异步提交不再挡。漏调 `key_began` 的后果是输入法的输入一直被丢，直到拿到焦点或鼠标按下。都写在头文件 `IME_CANCEL` 的注释里。kelp-e2 在手动清单里加两步：第三方输入法组字到一半按 ⌘} 切 tab；切 tab 后直接用字符检视器。
+  - flagsChanged 起初每次都算恢复点，afb 复查时指出：IME_CANCEL 多半来自 ⌘T、⌘{、⌘}，松开 ⌘ 就解除的话 Rust 这层只挡住一百毫秒左右，按 Shift 让输入法上屏的残留字母还会进新 tab。改成只有 fn 按下（keyCode 0x3F 且带 `.function`）才算，由 Swift 判断，ABI 不变（kelp-f6 定，kelp-e2 提的写法）。
+  - 代价【推断，没测】：不经过恢复点的插入在取消后第一次会被丢：字符检视器；听写快捷键改成按两下 Control 或 Command 时的听写。漏调 `key_began` 的后果是输入法的输入一直被丢，直到拿到焦点或鼠标按下。都写在头文件 `IME_CANCEL` 的注释里。kelp-e2 在手动清单里加两步：第三方输入法组字到一半按 ⌘} 切 tab；切 tab 后直接用字符检视器。
   - 头文件里 Ghostty kitty 编码的引用补上 `key_encode.zig:225-232`（文字里有控制字符或开着 report_all 时走的分支，同样原样写出）。
   - Swift 侧（`macos/KelpShell/Dialog.swift`、`Runtime.swift`）：
     - 挂不上就当场回报（确认框按取消）：窗口不在屏幕上也没有最小化、挂着别人的 sheet、JSON 不对。回报传 app 句柄，不传窗口：窗口释放以后收起的 sheet 照样回报，Rust 发现 id 对应的窗口已经没了就丢掉；app 释放以后不再回报。
