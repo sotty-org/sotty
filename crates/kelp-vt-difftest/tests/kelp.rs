@@ -609,3 +609,106 @@ fn reflow_counts_wraps_from_the_old_screen_top() {
         );
     }
 }
+
+/// `clear` 之后输出几行，有一行在 40 列时折行，缩到 40 列再变宽回 80 列：变宽时上面的内容变短，光标
+/// 跟着上移，不从 scrollback 补（差异清单 reflow-keeps-history-out）。屏幕回到 resize 之前的样子。
+/// libghostty 让光标留在原来的行号，从 scrollback 补；逐列拖回时整屏都是历史。
+#[test]
+fn clear_then_narrow_and_widen_restores_the_screen() {
+    let output = "out1\r\nout2 long long long long long long long long long\r\nout3\r\n";
+    let there_and_back: Vec<(u16, u16)> = vec![(40, 24), (80, 24)];
+    let drag: Vec<(u16, u16)> = (40..80).rev().chain(41..=80).map(|c| (c, 24)).collect();
+    for clear in [&b"\x1b[3J\x1b[H\x1b[2J"[..], b"\x1b[H\x1b[2J"] {
+        for (name, sizes) in [("缩窄再变宽", &there_and_back), ("拖到 40 再拖回", &drag)]
+        {
+            let what = format!("{:?} {name}", String::from_utf8_lossy(clear));
+            let mut after = clear.to_vec();
+            after.extend_from_slice(output.as_bytes());
+            let mut k = Kelp::new(80, 24, 1 << 20);
+            k.feed(&clear_session(&after));
+            let d = k.dump();
+            let before = (texts(&d), d.cursor.row, d.cursor.col);
+            for &(c, r) in sizes.iter() {
+                k.resize(c, r);
+            }
+            let d = k.dump();
+            assert_eq!((texts(&d), d.cursor.row, d.cursor.col), before, "{what}");
+        }
+    }
+}
+
+/// 变宽时光标不在最后一行：活动区顶行不高于原来那一屏的第一行，光标跟着内容上移，底部多出空行，
+/// 不从 scrollback 补（libghostty 补 1 行 line 16）。光标在倒数第二行是边界。光标在最后一行时和
+/// libghostty 一样从 scrollback 补。屏幕第一行是 scrollback 里某行的续行时，变宽后它和上一行合成一行，
+/// 顶行是合成的那一行：按续行数的差把光标上移会把这一行挤进 scrollback。
+#[test]
+fn widen_keeps_the_old_screen_top_unless_cursor_on_last_row() {
+    let out: String = (0..20)
+        .map(|i| {
+            format!(
+                "line {i:02} {}\r\n",
+                "w".repeat(if i % 2 == 0 { 20 } else { 3 })
+            )
+        })
+        .collect();
+    let (l15, l16, l17) = ("line 15 www", "line 16 wwwwwwwwwwwwwwwwwwww", "line 17 www");
+    let (l18, l19) = ("line 18 wwwwwwwwwwwwwwwwwwww", "line 19 www");
+    // (名字, 输入, (列, 行, 变宽到), kelp 的屏幕, kelp 的光标, libghostty 的第一行)
+    let cases = [
+        (
+            "最后一行",
+            out.clone() + "$ ",
+            (20, 6, 40),
+            &[l15, l16, l17, l18, l19, "$"][..],
+            (5, 2),
+            l15,
+        ),
+        (
+            "倒数第二行",
+            out.clone() + "$ \r\n\x1b[A\x1b[2C",
+            (20, 6, 40),
+            &[l17, l18, l19, "$"][..],
+            (3, 2),
+            l16,
+        ),
+        (
+            "中间",
+            out.clone() + "$ \r\n\r\n\r\n\x1b[3A\x1b[2C",
+            (20, 8, 40),
+            &[l17, l18, l19, "$"][..],
+            (3, 2),
+            l16,
+        ),
+    ];
+    for (name, input, (cols, rows, to), want, cursor, ghostty_top) in cases {
+        let mut k = Kelp::new(cols, rows, 1 << 20);
+        let mut g = Ghostty::new(cols, rows, Scrollback::Lines(1000));
+        k.feed(input.as_bytes());
+        g.feed(input.as_bytes());
+        k.resize(to, rows);
+        g.resize(to, rows);
+        let d = k.dump();
+        assert_eq!(
+            (texts(&d), (d.cursor.row, d.cursor.col)),
+            (want.iter().map(|s| s.to_string()).collect(), cursor),
+            "{name}"
+        );
+        let gd = g.dump();
+        assert_eq!(
+            texts(&gd).first().map(String::as_str),
+            Some(ghostty_top),
+            "{name}"
+        );
+    }
+    let mut k = Kelp::new(10, 4, 1 << 20);
+    let mut s = "0123456789abcdefghij\r\n".repeat(6);
+    s.push_str("MMMMMMMMMMNNNNN\r\n\r\n\r\n\x1b[1;6H");
+    k.feed(s.as_bytes());
+    assert_eq!(texts(&k.dump()), ["NNNNN"]);
+    k.resize(20, 4);
+    let d = k.dump();
+    assert_eq!(
+        (texts(&d), d.cursor.row, d.cursor.col),
+        (vec!["MMMMMMMMMMNNNNN".to_owned()], 0, 15)
+    );
+}
