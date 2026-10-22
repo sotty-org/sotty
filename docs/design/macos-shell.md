@@ -322,7 +322,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - 所以 wakeup 的 source 和 tick 的定时器要注册在 common modes 上，头文件里写了。
   - `kelp_window_close_requested`：转给 `Session::close_requested`。
   - Swift 侧（`macos/KelpShell/Dialog.swift`、`Runtime.swift`）：
-    - 挂不上就当场回报（确认框按取消）：窗口不在屏幕上也没有最小化、挂着别人的 sheet、JSON 不对。窗口释放以后收起的 sheet 不再回报。
+    - 挂不上就当场回报（确认框按取消）：窗口不在屏幕上也没有最小化、挂着别人的 sheet、JSON 不对。回报传 app 句柄，不传窗口：窗口释放以后收起的 sheet 照样回报，Rust 发现 id 对应的窗口已经没了就丢掉；app 释放以后不再回报。
     - 挂着的是自己刚收起的 sheet（DISMISS 之后、或者用户刚点了按钮，收起动画还没完）时，新来的先记下，等完成回调或 `didEndSheet` 通知时再挂（ac9 复查：否则挂着粘贴确认时按 ⌘Q，退出确认会被当场答成不退）。
     - `TITLEBAR_PRESS` 的拖动和双击缩放也放到下一轮：`performDrag` 可能要等拖完才返回，在派发里调的话拖动期间效果都排在后面，期间跑到的 `QUIT` 块会在派发途中释放 app。
     - `QUIT`、`REPLY_TERMINATE` 和帧请求都用 `CFRunLoopPerformBlock` 投到 common modes 的下一轮：不在派发途中释放 app，返回 LATER 以后 modalPanel mode 里也能跑。
