@@ -255,9 +255,12 @@ where
             // Kelp: 按 `tick` 给的时间判断定时器到期。主线程的 `notify()` 也会让 poll
             // 返回空事件，不能拿"没有事件"当作超时。
             if state.next_tick.is_some_and(|d| Instant::now() >= d) {
-                let mut out = Collected::default();
-                state.next_tick = collect(&mut *self.handler.lock(), Instant::now(), &mut out);
-                self.dispatch(&mut state, out);
+                state.next_tick = collect(
+                    &mut *self.handler.lock(),
+                    Instant::now(),
+                    &mut state.collected,
+                );
+                self.dispatch(&mut state);
             }
 
             if !self.drain_recv_channel(&mut state) {
@@ -271,13 +274,12 @@ where
                             if self.drain_on_exit {
                                 let _ = self.pty_read(&mut state, &mut buf);
                             }
-                            let mut out = Collected::default();
                             {
                                 let mut handler = self.handler.lock();
                                 handler.on_child_exit();
-                                collect(&mut *handler, Instant::now(), &mut out);
+                                collect(&mut *handler, Instant::now(), &mut state.collected);
                             }
-                            self.dispatch(&mut state, out);
+                            self.dispatch(&mut state);
                             self.listener.child_exit(status);
                             break 'event_loop;
                         }
@@ -353,7 +355,6 @@ where
     fn pty_read(&mut self, state: &mut State, buf: &mut [u8]) -> io::Result<()> {
         let mut unprocessed = 0;
         let mut processed = 0;
-        let mut out = Collected::default();
 
         {
             // Kelp: feature `lock-stats` 下记录这次持锁（见 lock_stats）。guard 必须在
@@ -413,27 +414,25 @@ where
             }
 
             if let Some(handler) = &mut handler {
-                state.next_tick = collect(&mut **handler, Instant::now(), &mut out);
+                state.next_tick = collect(&mut **handler, Instant::now(), &mut state.collected);
             }
         }
 
-        self.dispatch(state, out);
+        self.dispatch(state);
         Ok(())
     }
 
     /// 放锁之后调用：应答排进写队列，`Damage` 合并成一次 `wakeup`，其余事件交给 listener。
-    fn dispatch(&mut self, state: &mut State, out: Collected) {
-        let Collected {
+    fn dispatch(&mut self, state: &mut State) {
+        let Handover {
             replies,
-            mut events,
-        } = out;
-        if !replies.is_empty() {
+            events,
+            damaged,
+        } = state.collected.hand_over();
+        if let Some(replies) = replies {
             state.write_list.push_back(Cow::Owned(replies));
         }
-        let before = events.len();
-        events.retain(|e| !matches!(e, TermEvent::Damage));
-        let damaged = events.len() != before;
-        if !events.is_empty() {
+        if let Some(events) = events {
             self.listener.events(events);
         }
         if damaged {
@@ -474,10 +473,38 @@ where
 }
 
 /// 持锁时从内核取出、放锁后再处理的东西。
+///
+/// Kelp: 放在 [`State`] 里一直用下去，不每批新建：纯输出的批次只有 `Damage`，事件 Vec 留着
+/// 接着用，这一批就不分配（[`Collected::hand_over`]）。
 #[derive(Default)]
 struct Collected {
     replies: Vec<u8>,
     events: Vec<TermEvent>,
+}
+
+/// [`Collected::hand_over`] 交出来的东西。
+struct Handover {
+    replies: Option<Vec<u8>>,
+    events: Option<Vec<TermEvent>>,
+    /// 这一批有过 `Damage`（合并成一次 `wakeup`）。
+    damaged: bool,
+}
+
+impl Collected {
+    /// 取出要交出去的应答和事件，`Damage` 去掉、合并成 `damaged`。有东西要交时整个 Vec 交出去
+    /// （之后由接收方释放），没有时留在这里，容量下一批接着用。交完以后两个 Vec 都是空的。
+    fn hand_over(&mut self) -> Handover {
+        let replies = (!self.replies.is_empty()).then(|| std::mem::take(&mut self.replies));
+        let before = self.events.len();
+        self.events.retain(|e| !matches!(e, TermEvent::Damage));
+        let damaged = self.events.len() != before;
+        let events = (!self.events.is_empty()).then(|| std::mem::take(&mut self.events));
+        Handover {
+            replies,
+            events,
+            damaged,
+        }
+    }
 }
 
 /// 持锁时调用：先处理到期的定时器（可能产生事件），再取走应答和事件。返回下次 tick 的时间。
@@ -518,6 +545,8 @@ struct State {
     writing: Option<Writing>,
     /// Kelp: 内核 `tick` 返回的下次需要调用的时间，在持锁时更新。
     next_tick: Option<Instant>,
+    /// Kelp: 每批从内核取出的东西，复用（见 [`Collected`]）。
+    collected: Collected,
 }
 
 impl State {
@@ -541,5 +570,44 @@ impl State {
 
     fn set_current(&mut self, new: Option<Writing>) {
         self.writing = new;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 只有 `Damage` 的一批：事件 Vec 留着下一批用（不重新分配），只报 `damaged`。
+    #[test]
+    fn a_damage_only_batch_keeps_its_buffer() {
+        let mut c = Collected::default();
+        c.events.extend([TermEvent::Damage, TermEvent::Damage]);
+        let buffer = c.events.as_ptr();
+        let capacity = c.events.capacity();
+        let out = c.hand_over();
+        assert!(out.damaged);
+        assert!(out.events.is_none() && out.replies.is_none());
+        assert!(c.events.is_empty());
+        assert_eq!(c.events.as_ptr(), buffer);
+        assert_eq!(c.events.capacity(), capacity);
+    }
+
+    /// 有别的事件和应答：交出去，`Damage` 不在里面；留下的是空的。
+    #[test]
+    fn other_events_and_replies_are_handed_over() {
+        let mut c = Collected::default();
+        c.events
+            .extend([TermEvent::Damage, TermEvent::Bell, TermEvent::Damage]);
+        c.replies.extend_from_slice(b"\x1b[?1;2c");
+        let out = c.hand_over();
+        assert!(out.damaged);
+        assert!(matches!(out.events.as_deref(), Some([TermEvent::Bell])));
+        assert_eq!(out.replies.as_deref(), Some(&b"\x1b[?1;2c"[..]));
+        assert!(c.events.is_empty() && c.replies.is_empty());
+
+        c.events.push(TermEvent::Bell);
+        let out = c.hand_over();
+        assert!(!out.damaged);
+        assert!(matches!(out.events.as_deref(), Some([TermEvent::Bell])));
     }
 }
