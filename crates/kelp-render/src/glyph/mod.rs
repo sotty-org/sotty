@@ -317,7 +317,10 @@ impl<B: FontBackend> Glyphs<B> {
 
     fn set_slot(&mut self, key: GlyphKey, slot: Slot) {
         match Self::ascii_index(key) {
-            // 快表随槽一起作废。目前 Ready 的槽只在淘汰之后才会被改写（那时快表已经整体失效），这里是兜底
+            // 快表随槽一起作废。不变量：Ready 的槽只在淘汰之后才会被改写，那时 atlas_epoch 已经变了，
+            // 快表整体失效，所以这句和 `remove_slot` 里那句目前只是兜底，现有测试测不到。以后加了不经过
+            // 淘汰就改写或删掉 ASCII 槽的路径（例如不新建 Glyphs、直接清空缓存），这两句就是必需的，
+            // 要补测试
             Some(i) => (self.ascii[i], self.fast[i]) = (Some(slot), None),
             None => {
                 self.map.insert(key, slot);

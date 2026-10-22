@@ -5,7 +5,7 @@
 //!   render-bench cold --kind cjk|emoji|sym [--cols 200 --rows 50 --font-size 12 --offscreen 2800x1400]
 //!   render-bench startup
 //!   render-bench lock [--cols 200 --rows 50 --offscreen 2800x1400] [--mb 64]
-//!   render-bench fonts [--family Menlo] [--fallback 'PingFang SC,Foo'] [--font-size 12]
+//!   render-bench fonts [--family Menlo] [--fallback 'PingFang SC,Foo'] [--font-size 12] [--language zh-Hans]
 //!
 //! `--panes`：分屏。2 是左右各一半，4 是 2x2；每个 pane 的网格按它的矩形算（`grid_size_for`），
 //! 这时不看 `--cols`、`--rows`。full、scroll 每帧所有 pane 都变（几个 pane 同时刷屏）；line 只改第一个
@@ -14,7 +14,8 @@
 //! `--opacity`：默认背景的不透明度（`RenderConfig::background_opacity`）。离屏只量得到渲染器这边的开销，
 //! 窗口合成（WindowServer）多出来的开销要开真实窗口量，见 kelp-render.md §7.6。
 //!
-//! `fonts`：字体初始化（`CoreTextFonts::new`）的耗时，进程里第一次和紧接着的第二次。
+//! `fonts`：字体初始化（`CoreTextFonts::new`）的耗时，进程里第一次和紧接着的第二次。`--language` 是回退字体
+//! 按哪种语言挑（默认 zh-Hans），给空字符串表示不指定。
 //!
 //! `lock`：真实的 PTY 线程（kelp-term）+ kelp-vt 内核，子进程 `cat` 一个带颜色的大文件；主线程按
 //! 120 Hz 拿内核锁、取快照、离屏画一帧，记录拿锁的等待时间（§9 内核锁争用）。同一次运行里先跑一轮
@@ -45,6 +46,7 @@ struct Args {
     mb: usize,
     family: String,
     fallback: Vec<String>,
+    language: Option<String>,
     panes: usize,
     opacity: f32,
 }
@@ -62,6 +64,7 @@ fn args() -> Args {
         mb: 64,
         family: "Menlo".into(),
         fallback: Vec::new(),
+        language: Some("zh-Hans".into()),
         panes: 1,
         opacity: 1.0,
     };
@@ -80,8 +83,15 @@ fn args() -> Args {
             "--opacity" => a.opacity = v().parse().unwrap(),
             "--mb" => a.mb = v().parse().unwrap(),
             "--family" => a.family = v(),
-            // 逗号分隔
-            "--fallback" => a.fallback = v().split(',').map(String::from).collect(),
+            // 逗号分隔，空的项去掉（`--fallback ''` 是不要回退字体）
+            "--fallback" => {
+                a.fallback = v()
+                    .split(',')
+                    .filter(|f| !f.is_empty())
+                    .map(String::from)
+                    .collect()
+            }
+            "--language" => a.language = Some(v()).filter(|l| !l.is_empty()),
             "--offscreen" => {
                 let s = v();
                 let (w, h) = s.split_once('x').expect("--offscreen WxH");
@@ -408,19 +418,23 @@ fn fonts(a: &Args) {
         family: a.family.clone(),
         size_pt: a.font_pt,
         fallback: a.fallback.clone(),
-        language: Some("zh-Hans".into()),
+        language: a.language.clone(),
         ..Default::default()
     };
     let t = Instant::now();
     let fonts = kelp_render::PlatformFonts::new(&cfg, 2.0).unwrap();
     let cold = t.elapsed();
+    // 和冷的一样留到计时之后再 drop，计时里不含释放 CoreText 对象
     let t = Instant::now();
-    kelp_render::PlatformFonts::new(&cfg, 2.0).unwrap();
+    let _warm = kelp_render::PlatformFonts::new(&cfg, 2.0).unwrap();
     let warm = t.elapsed();
     println!(
-        "JSON {{\"cmd\":\"fonts\",\"family\":{:?},\"fallback\":{:?},\"missing\":{:?},\"cold_ms\":{:.2},\"warm_ms\":{:.2}}}",
+        "JSON {{\"cmd\":\"fonts\",\"family\":{:?},\"fallback\":{:?},\"language\":{},\"missing\":{:?},\"cold_ms\":{:.2},\"warm_ms\":{:.2}}}",
         a.family,
         a.fallback,
+        a.language
+            .as_deref()
+            .map_or("null".into(), |l| format!("{l:?}")),
         fonts.missing(),
         ms(cold),
         ms(warm)
