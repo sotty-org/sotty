@@ -4911,6 +4911,24 @@ impl Session {
     }
 
     /// scale factor 变了。前端在这之前推好标题栏几何；随后还会来一次 [`Session::resized`]。
+    /// Swift 外壳改尺寸和 scale 的入口（`kelp_window_resize`，macos-shell.md §3.5）：尺寸是点，按
+    /// scale 换成像素，取整和 winit 一样四舍五入（dpi 的 `LogicalSize::to_physical`）。scale 变了先换
+    /// scale，再走 [`Session::resized`]，当场画好这一帧，前端之后不用再调 [`Session::frame`]。
+    pub fn resize_view(&mut self, win: WindowId, size_pt: (f64, f64), scale: f64) {
+        if !self.is_window(win) {
+            return;
+        }
+        if self.window.as_ref().is_some_and(|w| w.scale != scale) {
+            self.scale_changed(win, scale);
+            // 换 scale 请求的那一帧由 resized 当场画掉。被遮挡时 resized 不画，换 scale 也不会请求
+            if let Some(w) = &self.window {
+                w.frame_wanted.set(false);
+            }
+        }
+        let px = |pt: f64| (pt * scale).round() as u32;
+        self.resized(win, (px(size_pt.0), px(size_pt.1)));
+    }
+
     pub fn scale_changed(&mut self, win: WindowId, scale_factor: f64) {
         if !self.is_window(win) {
             return;
@@ -10323,6 +10341,58 @@ mod tests {
         let d = divider(&h.app);
         click(&mut h.app, d, None);
         assert!(!even(&h.app), "a right click on the divider in between");
+    }
+
+    /// Swift 外壳的改尺寸（[`Session::resize_view`]）：点按 scale 四舍五入成像素，当场画好这一帧，
+    /// present 走 CA 事务，不再请求下一帧（前端也不再调 frame，一次改尺寸只画一帧）。scale 变了
+    /// 一样只画一帧。尺寸、scale 都没变时不重新 configure surface。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn resize_view_draws_one_frame_at_the_rounded_size() {
+        let clip = clipboard();
+        let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 2.0);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        // 返回 drawableSize、这次有没有画（tab 栏在画帧时才建）、画完要不要下一帧
+        let resize = |h: &mut Offscreen, pt: (f64, f64), scale: f64| {
+            h.app.take_frames_wanted(&mut Vec::new());
+            h.app.window.as_mut().unwrap().tab_bar = None;
+            h.app.resize_view(WIN, pt, scale);
+            let d = h._layer.drawableSize();
+            let drawn = h.app.window.as_ref().unwrap().tab_bar.is_some();
+            let mut wanted = Vec::new();
+            h.app.take_frames_wanted(&mut wanted);
+            ((d.width, d.height), drawn, wanted)
+        };
+        let configures = |h: &Offscreen| {
+            h.app
+                .window
+                .as_ref()
+                .unwrap()
+                .renderer
+                .surface_configure_count()
+        };
+
+        let before = h.app.panes.get(fake.pane).unwrap().size();
+        assert_eq!(
+            resize(&mut h, (400.25, 300.75), 2.0),
+            ((801.0, 602.0), true, vec![]),
+            "800.5、601.5 四舍五入"
+        );
+        assert!(h._layer.presentsWithTransaction(), "和改尺寸同一个事务");
+        let after = h.app.panes.get(fake.pane).unwrap().size();
+        assert!(after.cols < before.cols && after.rows < before.rows);
+
+        let n = configures(&h);
+        assert_eq!(resize(&mut h, (400.25, 300.75), 2.0).0, (801.0, 602.0));
+        assert_eq!(configures(&h), n, "没变时不重新 configure");
+
+        assert_eq!(
+            resize(&mut h, (500.0, 300.0), 1.5),
+            ((750.0, 450.0), true, vec![]),
+            "换 scale 也只画一帧"
+        );
+        assert_eq!(h.app.window.as_ref().unwrap().scale, 1.5);
     }
 
     /// 按着键时网格变小了，然后手势被打断（失焦）：补发的 Release 报在现在的网格里，不报出
