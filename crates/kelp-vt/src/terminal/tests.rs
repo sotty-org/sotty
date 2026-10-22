@@ -2959,3 +2959,24 @@ fn armed_anchor_is_not_a_selection_until_update() {
     t.select(SelectOp::Update { point: p(1, 1) });
     assert!(!t.has_selection(), "Block 遇到列数变化");
 }
+
+/// 宿主在 resize 之前算的点行号可能出界（5 行变 3 行后发来第 4 行）：夹到最后一行，快照和复制一致。
+#[test]
+fn select_point_past_last_row_is_clamped() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let p = |row, col| ViewPoint { row, col };
+    let mut t = term();
+    t.advance(b"a\r\nb\r\nc\r\nd\r\ne", Instant::now());
+    t.resize(GridSize {
+        rows: 3,
+        ..config().size
+    });
+    t.select(SelectOp::Start {
+        point: p(0, 0),
+        kind: SelectionKind::Char,
+    });
+    t.select(SelectOp::Update { point: p(4, 0) });
+    let span = snap(&mut t).selection.expect("快照里有选区");
+    assert_eq!(span.end, p(2, 0));
+    assert_eq!(t.selection_text().as_deref(), Some("c\nd\ne"));
+}

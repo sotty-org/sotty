@@ -109,9 +109,13 @@ impl State {
             .map(|(i, _)| i)
     }
 
-    /// 视口里的一点换成选区端点，列夹到屏幕里。
+    /// 视口里的一点换成选区端点，行和列都夹到屏幕里：resize 前后宿主发来的点可能出界，出界的行
+    /// 号在快照里画得出选区，`selection_text` 却取不到那一行。
     fn point(&self, p: ViewPoint) -> Point {
-        (self.stable_row(p.row), p.col.min(self.cols - 1))
+        (
+            self.stable_row(p.row.min(self.rows - 1)),
+            p.col.min(self.cols - 1),
+        )
     }
 
     /// 视口第 `row` 行的稳定编号。
