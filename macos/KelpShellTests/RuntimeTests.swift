@@ -377,9 +377,13 @@ final class RuntimeTests: XCTestCase {
 
     // MARK: 菜单
 
-    /// 菜单栏的 JSON 来自真库：Swift 解得开、建得出来。⌘Q 走命令：Rust 在下一次 tick 执行，没有
-    /// 任务时直接发 QUIT，terminate 在之后的一轮调；按住 ⌘Q 的自动重复不执行。
+    /// 菜单栏的 JSON 来自真库：Swift 解得开、建得出来。终端窗口是 key 时命令走这个窗口
+    /// （kelp_window_*），没有 key window 时走 app：窗口的命令灰掉，app 的照常。⌘Q 走命令：Rust 在
+    /// 下一次 tick 执行，没有任务时直接发 QUIT，terminate 在之后的一轮调；按住 ⌘Q 的自动重复不执行。
+    /// 窗口不真的成为 key window：换掉 MenuKeys.keyWindow。
     func testTheMenuBarComesFromTheLibrary() throws {
+        let restore = try isolateShell()
+        defer { restore() }
         let (runtime, controller) = try open()
         defer { runtime.shutdown() }
         controller.pushGeometry()
@@ -389,14 +393,49 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(appMenu.items.last?.title, "Quit \(spec.appName)")
         XCTAssertEqual(appMenu.items.last?.tag, Int(spec.quit.id))
         XCTAssertTrue(spec.menus.contains { $0.role == .window })
-        // 每一项都问得出来，随状态变的标题拷得出来；不认识的编号不能用、没有标题。
+        var ids: [String: UInt32] = [:]
+        for case let .command(id, title, _, _) in spec.appItems + spec.menus.flatMap(\.items) {
+            ids[title] = id
+        }
+        let newTab = try XCTUnwrap(ids["New Tab"])
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+
+        // app：有终端窗口但它不是 key，窗口的命令灰掉，app 的照常。
+        MenuKeys.keyWindow = { nil }
+        XCTAssertNil(runtime.keyTerminal())
+        XCTAssertFalse(runtime.validate(newTab).enabled)
+        XCTAssertTrue(runtime.validate(spec.quit.id).enabled)
+
+        // 窗口：每一项都问得出来，随状态变的标题拷得出来；不认识的编号不能用、没有标题。
+        MenuKeys.keyWindow = { controller.window }
+        XCTAssertTrue(runtime.keyTerminal() === controller)
+        XCTAssertTrue(runtime.validate(newTab).enabled)
         var titles: [String] = []
-        for case let .command(id, _, _, _) in spec.appItems + spec.menus.flatMap(\.items) {
+        for id in ids.values {
             if let title = runtime.validate(id).title { titles.append(title) }
         }
         XCTAssertTrue(titles.contains("Enter Full Screen"), "\(titles)")
         XCTAssertFalse(runtime.validate(.max).enabled)
         XCTAssertNil(runtime.validate(.max).title)
+
+        // 选中的命令也作用在这个窗口上：New Tab 开出第二个 tab，Show Previous Tab 才能用。
+        let previous = try XCTUnwrap(ids["Show Previous Tab"])
+        let split = try XCTUnwrap(ids["Split Right"])
+        func settle(until done: () -> Bool) {
+            let deadline = Date(timeIntervalSinceNow: 10)
+            while !done() && Date() < deadline {
+                runtime.tick()
+                _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+            }
+        }
+        runtime.start()
+        settle { runtime.validate(split).enabled }
+        XCTAssertTrue(runtime.validate(split).enabled, "the first tab")
+        XCTAssertFalse(runtime.validate(previous).enabled, "one tab")
+        runtime.perform(newTab, isRepeat: false)
+        settle { runtime.validate(previous).enabled }
+        XCTAssertTrue(runtime.validate(previous).enabled, "New Tab went to the window")
 
         var quits = 0
         runtime.terminate = { quits += 1 }
@@ -417,13 +456,14 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(quits, 1)
     }
 
-    /// 在前面的是终端窗口以外的窗口时，菜单命令告诉 Rust。没有 key window 不算。
-    func testOnlyOtherWindowsAreElsewhere() {
-        let terminal = NSWindow()
+    /// 菜单命令作用的终端窗口是 key window；别的窗口是 key、没有 key window 时没有（命令走 app）。
+    func testMenuCommandsGoToTheKeyTerminal() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
         let other = NSWindow()
-        XCTAssertFalse(Runtime.isElsewhere(nil, terminals: [terminal]))
-        XCTAssertFalse(Runtime.isElsewhere(terminal, terminals: [terminal]))
-        XCTAssertTrue(Runtime.isElsewhere(other, terminals: [terminal]))
+        XCTAssertTrue(Runtime.terminal(for: controller.window, in: runtime.windows) === controller)
+        XCTAssertNil(Runtime.terminal(for: other, in: runtime.windows))
+        XCTAssertNil(Runtime.terminal(for: nil, in: runtime.windows))
     }
 
     // MARK: Native chrome

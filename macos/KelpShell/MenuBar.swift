@@ -10,7 +10,8 @@
 
 import AppKit
 
-/// 菜单项被选中、能不能用，由 Runtime 回答（kelp_app_command、kelp_app_validate_command）。
+/// 菜单项被选中、能不能用，由 Runtime 回答：终端窗口是 key 时 kelp_window_command、
+/// kelp_window_validate_command，其余 kelp_app_command、kelp_app_validate_command。
 @MainActor
 protocol MenuCommands: AnyObject {
     func perform(_ id: UInt32, isRepeat: Bool)

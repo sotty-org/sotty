@@ -1394,6 +1394,14 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 
 【推断】合计约 12–16 人周，其中第 4 阶段（4a 加 4b）占的比例最大；4a 是原生 tab 栏和侧栏，约 2–2.5 周，4b 多窗口约 1–1.5 周。kelp-7e（vt）基本不受影响，只有第 2 阶段要配合：预编辑的宽度改由内核给出（`measure_text`，见上），约 1 天。
 
+**10. 第 2 步的 Swift 侧，最小的一批**（kelp-e2，dev/kelp-4b-swift，和 dev/kelp-4b-windows 一起合；kelp-f6 定）
+
+- `kelp_window_config_s.seed` 先一律传 0：`NEW_WINDOW` 还没接。
+- 菜单命令分流：key window（终端窗口上挂的 sheet 算它的，看 `sheetParent`）是终端窗口时调 `kelp_window_command`、`kelp_window_validate_command`；别的窗口是 key（Settings、About），或者没有 key window 时调 `kelp_app_*`。没有 key window 时不退回第一个窗口，照第 4 节走 app：【推断】app 不在前台时点菜单栏会先激活，key window 跟着回来，实际碰不到。窗口已经 detach（关窗途中）时不发命令。
+- `NEW_WINDOW`、`CLOSE_WINDOW` 先不处理：回调返回 false，Rust 记 debug（"the host did not handle"）。所以 New Window（⌘N）现在选了没反应。
+- 测试：`RuntimeTests` 两条路各覆盖一次（没有 key window 时 New Tab 灰掉、Quit 能用；终端窗口是 key 时 New Tab 能用、标题随状态变，New Tab 开出第二个 tab 以后 Show Previous Tab 才能用）；`SettingsTests` 改成 ABI 11 的规则（设置窗口在前面时字号是 app 的命令，没有终端窗口时 New Tab 开新窗口）。
+- 【实测】变异 bar69 共 4 处，各自都有测试失败：选中的命令总走 app、校验总走 app、没有 key window 时退回第一个窗口、别的窗口当成终端窗口。看 `sheetParent` 那一步没有测试：在测试里挂 sheet 要把窗口显示出来。
+
 ### 5.1 现有功能对照清单（迁完不能丢）
 
 依据 main 9a450ce4 的 kelp-app 和 kelp-platform 逐项列出。"阶段"指它在 Swift 外壳里最晚哪个阶段可用。
