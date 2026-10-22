@@ -684,10 +684,11 @@ impl TerminalCore for Terminal {
             if let Some(s) = sel {
                 let first = screen.pages.first_stable();
                 let clamp = |p: (u64, u16)| if p.0 < first { (first, 0) } else { p };
-                let word = s.word.map(|(a, b)| [a, b]);
+                // 选行的两端 resize 以后重算（`relocate_line_ends`），不跟踪。
+                let word = s.ends.filter(|_| s.kind == SelectionKind::Word);
                 for (row, col) in [s.anchor, s.head]
                     .into_iter()
-                    .chain(word.into_iter().flatten())
+                    .chain(word.map(|(a, b)| [a, b]).into_iter().flatten())
                 {
                     let (row, col) = clamp((row, col));
                     tracked.push(Tracked { row, col });
@@ -717,8 +718,8 @@ impl TerminalCore for Terminal {
                 let end = |t: Tracked| (t.row, t.col.min(cols - 1));
                 sel.anchor = end(tracked[sel_at]);
                 sel.head = end(tracked[sel_at + 1]);
-                if sel.word.is_some() {
-                    sel.word = Some((end(tracked[sel_at + 2]), end(tracked[sel_at + 3])));
+                if s.kind == SelectionKind::Word && sel.ends.is_some() {
+                    sel.ends = Some((end(tracked[sel_at + 2]), end(tracked[sel_at + 3])));
                 }
                 // Block 选区在列数变了时清掉：reflow 之后矩形框住的是另一块内容
                 // （差异清单 block-selection-cleared-on-cols）。
@@ -769,6 +770,7 @@ impl TerminalCore for Terminal {
         st.top = 0;
         st.bottom = rows - 1;
         st.clear_prompt_for_redraw();
+        st.relocate_line_ends();
         // 列数变了，tab stop 重置成每 8 列一个，程序设过的都丢掉；只改行数时不动（libghostty 的
         // Terminal.resize 相同，§7 决定 3）。
         if st.tabs.len() != cols as usize {

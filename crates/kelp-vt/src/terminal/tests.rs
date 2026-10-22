@@ -1078,6 +1078,56 @@ fn word_selection_stops_after_max_cells() {
     assert!(word.ends_with(&text));
 }
 
+/// 往后也最多扫 `WORD_MAX_CELLS` 格那么多行；屏幕很宽、这些格子不到一屏时，至少扫一整屏。
+#[test]
+fn word_selection_scans_forward_and_at_least_a_screen() {
+    use super::selection::WORD_MAX_CELLS;
+    use kelp_core::{SelectionKind::Word, ViewportScroll};
+    let letters =
+        |n: usize| -> String { (0..n).map(|i| (b'a' + (i % 26) as u8) as char).collect() };
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 100 << 20,
+        ..config()
+    });
+    let max_rows = WORD_MAX_CELLS / 20;
+    let word = letters((max_rows + 50) * 20);
+    t.advance(format!("{word}\r\n$ ").as_bytes(), Instant::now());
+    // 视口第 0 行是词的第一行。
+    t.scroll_viewport(ViewportScroll::Top);
+    let text = select(&mut t, (0, 5), (0, 5), Word).unwrap();
+    assert_eq!(text.len(), (max_rows + 1) * 20);
+    assert!(word.starts_with(&text));
+
+    // 1000x100：64Ki 格只有 65 行，不到一屏。
+    let (cols, rows) = (1000, 100);
+    assert!(WORD_MAX_CELLS / cols < rows);
+    let mut t = Terminal::new(TermConfig {
+        size: GridSize {
+            cols: cols as u16,
+            rows: rows as u16,
+            ..config().size
+        },
+        ..config()
+    });
+    let word = letters((rows + 50) * cols);
+    t.advance(format!("{word}\r\n$ ").as_bytes(), Instant::now());
+    // 视口倒数第 2 行是词的最后一行。
+    let at = (rows as u16 - 2, 5);
+    let text = select(&mut t, at, at, Word).unwrap();
+    assert_eq!(text.len(), (rows + 1) * cols);
+    assert!(word.ends_with(&text));
+}
+
+/// 同一个分隔符连在一起算一个词，不同的分隔符不连。
+#[test]
+fn word_selection_joins_runs_of_one_separator() {
+    use kelp_core::SelectionKind::Word;
+    let mut t = term();
+    t.advance(b"a ((( b ,,;", Instant::now());
+    assert_eq!(select(&mut t, (0, 3), (0, 3), Word).as_deref(), Some("((("));
+    assert_eq!(select(&mut t, (0, 8), (0, 8), Word).as_deref(), Some(",,"));
+}
+
 /// 点在空白上选中的是一段空白（差异清单 word-select-blank），没写过的格子也算；复制时行尾的空白去掉，
 /// 不会带出一串空格。
 #[test]
@@ -1152,6 +1202,86 @@ fn word_selection_follows_scroll_region() {
     assert_eq!(span(&mut t), rows(3, 4));
     t.advance(b"\x1b[L", Instant::now());
     assert_eq!(span(&mut t), None, "最后一行挤出滚动区");
+}
+
+/// 选词、选行的两端选的时候就定下：之后旁边的格子被改写、行接上了软换行，选区不变大。resize 以后选词的
+/// 两端照样跟着内容走，选行按新的折行重算。
+#[test]
+fn selection_ends_are_fixed_when_selected() {
+    use kelp_core::SelectionKind::{Line, Word};
+    let resize = |t: &mut Terminal, cols| {
+        t.resize(GridSize {
+            cols,
+            ..config().size
+        })
+    };
+    let mut t = term();
+    t.advance(b"0123456789 abc def", Instant::now());
+    assert_eq!(
+        select(&mut t, (0, 12), (0, 12), Word).as_deref(),
+        Some("abc")
+    );
+    // 后面的空格改成 x：重新扩展的话是 "abcxdef"。
+    t.advance(b"\x1b[1;15Hx", Instant::now());
+    assert_eq!(t.selection_text().as_deref(), Some("abc"));
+    // 10 列：abc 折到第 1 行的第 1–3 列，两端跟着走，也不重新扩展。
+    resize(&mut t, 10);
+    assert_eq!(t.selection_text().as_deref(), Some("abc"));
+
+    let mut t = term();
+    t.advance(b"one\r\ntwo", Instant::now());
+    assert_eq!(select(&mut t, (0, 1), (0, 1), Line).as_deref(), Some("one"));
+    // 第 0 行接上软换行：在最后一列写两个字，第二个折到第 1 行。
+    t.advance(b"\x1b[1;20Hxy", Instant::now());
+    assert_eq!(t.selection_text(), Some(format!("one{}x", " ".repeat(16))));
+
+    // 30 个字的逻辑行，20 列时折成两行。
+    let line = "a".repeat(30);
+    let mut t = term();
+    t.advance(format!("{line}\r\nnext").as_bytes(), Instant::now());
+    assert_eq!(select(&mut t, (1, 1), (1, 1), Line), Some(line.clone()));
+    for cols in [10, 40, 7] {
+        resize(&mut t, cols);
+        assert_eq!(t.selection_text(), Some(line.clone()), "{cols} 列");
+    }
+}
+
+/// 选行沿着软换行往上、往下各最多扫 `LINE_MAX_ROWS` 行。
+#[test]
+fn line_selection_stops_after_max_rows() {
+    use super::selection::LINE_MAX_ROWS;
+    use kelp_core::{SelectionKind::Line, ViewportScroll};
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 100 << 20,
+        ..config()
+    });
+    let line: String = (0..(LINE_MAX_ROWS + 50) * 20)
+        .map(|i| (b'a' + (i % 26) as u8) as char)
+        .collect();
+    t.advance(format!("{line}\r\n$ ").as_bytes(), Instant::now());
+    // 视口第 3 行是逻辑行的最后一行。
+    let text = select(&mut t, (3, 5), (3, 5), Line).unwrap();
+    assert_eq!(text.len(), (LINE_MAX_ROWS + 1) * 20);
+    assert!(line.ends_with(&text));
+    t.scroll_viewport(ViewportScroll::Top);
+    let text = select(&mut t, (0, 5), (0, 5), Line).unwrap();
+    assert_eq!(text.len(), (LINE_MAX_ROWS + 1) * 20);
+    assert!(line.starts_with(&text));
+}
+
+/// 选区在另一个屏上时，`Update` 发来的是这个屏的点，不动选区。
+#[test]
+fn update_ignores_a_selection_on_the_other_screen() {
+    use kelp_core::{SelectOp, SelectionKind};
+    let mut t = term();
+    t.advance(b"abc def", Instant::now());
+    select(&mut t, (0, 0), (0, 1), SelectionKind::Word);
+    let before = t.st.selection;
+    t.advance(b"\x1b[?1049hxyz", Instant::now());
+    t.select(SelectOp::Update {
+        point: ViewPoint { row: 2, col: 2 },
+    });
+    assert_eq!(t.st.selection, before);
 }
 
 #[test]
@@ -2950,6 +3080,35 @@ fn selection_survives_pruning_of_its_start() {
     assert!(t.has_selection());
     let first_char = first_row(&t).chars().next().map(String::from);
     assert_eq!(t.selection_text(), first_char, "剩下最早一行行首那一格");
+}
+
+/// 选词、选行的两端选的时候就定下，整个选区都被 scrollback 修剪掉以后两端都夹到最早一行的行首，只剩
+/// 那一格，和 libghostty 一样（不再按最早一行重新扩展）。
+#[test]
+fn selection_pruned_away_keeps_one_cell() {
+    use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
+    for kind in [SelectionKind::Word, SelectionKind::Line] {
+        let mut t = Terminal::new(TermConfig {
+            scrollback_bytes: 2 << 20,
+            ..config()
+        });
+        t.advance("old\r\n".repeat(20_000).as_bytes(), Instant::now());
+        t.scroll_viewport(ViewportScroll::Top);
+        t.select(SelectOp::Start {
+            point: ViewPoint { row: 0, col: 1 },
+            kind,
+        });
+        let row = t.st.selection.unwrap().anchor.0;
+        while t.st.screen().pages.first_stable() <= row {
+            t.advance("xyz\r\n".repeat(1000).as_bytes(), Instant::now());
+        }
+        // 最早一行可能还是 old，也可能是 xyz，看修剪到哪里。
+        let first = t.st.screen().pages.first_stable();
+        let (page, r) = t.st.row_at(first).unwrap();
+        let oldest = page.cells(r)[0].codepoint().map(String::from);
+        assert!(oldest.is_some());
+        assert_eq!(t.selection_text(), oldest, "{kind:?}");
+    }
 }
 
 /// has_selection 不拼字符串，但每个阶段都要和 selection_text().is_some() 一致。

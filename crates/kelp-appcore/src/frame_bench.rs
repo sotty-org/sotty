@@ -10,6 +10,9 @@
 //!
 //! 每段开始时记一条 `mark`（`idle`、`typing`、`cat`、`cat_end`、`quit`），汇总按它们切段。
 //!
+//! 另设 `KELP_FRAME_BENCH_QUICK` 时用短得多的时间表（几秒跑完），给开窗口测量之前的无窗口自检
+//! 用（kelp-ffi 的 `tests/frame_bench.rs`）。
+//!
 //! [`Session::key`]: crate::session::Session::key
 
 use std::time::{Duration, Instant};
@@ -18,13 +21,39 @@ use kelp_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers, NamedKey};
 
 use crate::input::{KeyInput, PhysicalKeyId};
 
-const SETTLE: Duration = Duration::from_secs(3);
-const IDLE: Duration = Duration::from_secs(20);
-const TYPED: u32 = 60;
-const TYPE_EVERY: Duration = Duration::from_millis(150);
-const CAT: Duration = Duration::from_secs(12);
-const CAT_TYPE_EVERY: Duration = Duration::from_millis(100);
-const DRAIN: Duration = Duration::from_millis(1500);
+/// 时间表。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timings {
+    settle: Duration,
+    idle: Duration,
+    typed: u32,
+    type_every: Duration,
+    cat: Duration,
+    cat_type_every: Duration,
+    drain: Duration,
+}
+
+/// 开窗口测量用的，约 46 秒。
+pub(crate) const FULL: Timings = Timings {
+    settle: Duration::from_secs(3),
+    idle: Duration::from_secs(20),
+    typed: 60,
+    type_every: Duration::from_millis(150),
+    cat: Duration::from_secs(12),
+    cat_type_every: Duration::from_millis(100),
+    drain: Duration::from_millis(1500),
+};
+
+/// 自检用的，约 7 秒：每一段都走到，数据够判断按键到了 shell、cat 真有输出。
+pub(crate) const QUICK: Timings = Timings {
+    settle: Duration::from_secs(2),
+    idle: Duration::from_secs(1),
+    typed: 20,
+    type_every: Duration::from_millis(50),
+    cat: Duration::from_secs(2),
+    cat_type_every: Duration::from_millis(100),
+    drain: Duration::from_secs(1),
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -46,6 +75,7 @@ pub(crate) enum Step {
 
 pub(crate) struct Bench {
     file: String,
+    t: Timings,
     phase: Phase,
     /// 这一段开始的时刻。
     since: Instant,
@@ -56,16 +86,18 @@ pub(crate) struct Bench {
 impl Bench {
     pub(crate) fn from_env(now: Instant) -> Option<Bench> {
         let file = std::env::var("KELP_FRAME_BENCH").ok()?;
-        log::info!("frame-bench: running the timed script, then quitting");
-        Some(Bench::new(file, now))
+        let quick = std::env::var_os("KELP_FRAME_BENCH_QUICK").is_some();
+        log::info!("frame-bench: running the timed script (quick: {quick}), then quitting");
+        Some(Bench::new(file, if quick { QUICK } else { FULL }, now))
     }
 
-    pub(crate) fn new(file: String, now: Instant) -> Bench {
+    pub(crate) fn new(file: String, t: Timings, now: Instant) -> Bench {
         Bench {
             file,
+            t,
             phase: Phase::Settle,
             since: now,
-            next: now + SETTLE,
+            next: now + t.settle,
         }
     }
 
@@ -80,20 +112,20 @@ impl Bench {
         }
         let step = match self.phase {
             Phase::Settle => {
-                self.enter(Phase::Idle, now, IDLE);
+                self.enter(Phase::Idle, now, self.t.idle);
                 Step::Run(Some("idle"), Vec::new())
             }
             Phase::Idle => {
-                self.enter(Phase::Typing(0), now, TYPE_EVERY);
+                self.enter(Phase::Typing(0), now, self.t.type_every);
                 Step::Run(Some("typing"), Vec::new())
             }
-            Phase::Typing(n) if n < TYPED => {
+            Phase::Typing(n) if n < self.t.typed => {
                 self.phase = Phase::Typing(n + 1);
-                self.next = now + TYPE_EVERY;
+                self.next = now + self.t.type_every;
                 Step::Run(None, vec![letter(n)])
             }
             Phase::Typing(_) => {
-                self.enter(Phase::Cat, now, CAT_TYPE_EVERY);
+                self.enter(Phase::Cat, now, self.t.cat_type_every);
                 let mut keys = vec![ctrl('u')];
                 // 单引号括起来，路径里的单引号写成 '\''。
                 let quoted = self.file.replace('\'', r"'\''");
@@ -102,12 +134,12 @@ impl Bench {
                 keys.push(named(NamedKey::Enter));
                 Step::Run(Some("cat"), keys)
             }
-            Phase::Cat if now.duration_since(self.since) < CAT => {
-                self.next = now + CAT_TYPE_EVERY;
+            Phase::Cat if now.duration_since(self.since) < self.t.cat => {
+                self.next = now + self.t.cat_type_every;
                 Step::Run(None, vec![char_key('a')])
             }
             Phase::Cat => {
-                self.enter(Phase::Drain, now, DRAIN);
+                self.enter(Phase::Drain, now, self.t.drain);
                 Step::Run(Some("cat_end"), vec![ctrl('c')])
             }
             Phase::Drain => {
@@ -215,7 +247,7 @@ mod tests {
             sync_timeout: Duration::from_millis(150),
         });
         let t0 = Instant::now();
-        let mut bench = Bench::new("/tmp/it's".into(), t0);
+        let mut bench = Bench::new("/tmp/it's".into(), FULL, t0);
         let mut now = t0;
         let mut steps: Vec<(Option<&str>, Vec<u8>)> = Vec::new();
         while let Some(at) = bench.wake() {
@@ -233,7 +265,7 @@ mod tests {
         let typed: Vec<u8> = steps
             .iter()
             .filter(|(mark, _)| mark.is_none())
-            .take(TYPED as usize)
+            .take(FULL.typed as usize)
             .flat_map(|(_, b)| b.clone())
             .collect();
         assert_eq!(typed, "asdf".repeat(15).as_bytes());
@@ -245,25 +277,27 @@ mod tests {
         assert_eq!(step("cat_end").as_slice(), b"\x03");
     }
 
+    /// 两份时间表都按顺序走完每一段再退出。完整的约 46 秒（字母 60 个、cat 期间约 120 个键），
+    /// 自检的约 7 秒（字母 20 个、cat 期间约 20 个键）。
     #[test]
     fn the_script_runs_its_phases_in_order_then_quits() {
-        let t0 = Instant::now();
-        let mut bench = Bench::new("/tmp/it's".into(), t0);
-        assert_eq!(bench.step(t0), None, "not due yet");
-        let (marks, keys, typed, end) = marks_and_keys(&mut bench, t0);
-        assert_eq!(marks, ["idle", "typing", "cat", "cat_end", "quit"]);
-        // 路径里的单引号按 shell 的写法转义。
-        assert_eq!(typed, r"while :; do cat '/tmp/it'\''s'; done");
-        let command = typed.len();
-        // 60 个字母，Ctrl-U、命令和回车，cat 期间约 120 个键，Ctrl-C。
-        let during_cat = keys - TYPED as usize - 1 - command - 1 - 1;
-        assert!((115..=121).contains(&during_cat), "{during_cat}");
-        let total = end.duration_since(t0);
-        assert!(
-            total > Duration::from_secs(45) && total < Duration::from_secs(47),
-            "{total:?}"
-        );
-        assert_eq!(bench.wake(), None);
-        assert_eq!(bench.step(end + Duration::from_secs(60)), None);
+        let cases = [(FULL, 115..=121, 45.0..47.0), (QUICK, 18..=21, 6.5..7.5)];
+        for (t, during, secs) in cases {
+            let t0 = Instant::now();
+            let mut bench = Bench::new("/tmp/it's".into(), t, t0);
+            assert_eq!(bench.step(t0), None, "not due yet");
+            let (marks, keys, typed, end) = marks_and_keys(&mut bench, t0);
+            assert_eq!(marks, ["idle", "typing", "cat", "cat_end", "quit"]);
+            // 路径里的单引号按 shell 的写法转义。
+            assert_eq!(typed, r"while :; do cat '/tmp/it'\''s'; done");
+            let command = typed.len();
+            // 字母，Ctrl-U、命令和回车，cat 期间的键，Ctrl-C。
+            let during_cat = keys - t.typed as usize - 1 - command - 1 - 1;
+            assert!(during.contains(&during_cat), "{t:?}: {during_cat}");
+            let total = end.duration_since(t0).as_secs_f64();
+            assert!(secs.contains(&total), "{t:?}: {total}");
+            assert_eq!(bench.wake(), None);
+            assert_eq!(bench.step(end + Duration::from_secs(60)), None);
+        }
     }
 }

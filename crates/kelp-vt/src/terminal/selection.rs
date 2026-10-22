@@ -19,15 +19,20 @@ pub(crate) struct Selection {
     /// `SelectOp::Arm` 记下、还没被 `Update` 生效的起点（`head` 和 `anchor` 相同）。照样跟着内容走，
     /// 但不画也不复制。
     pub(super) armed: bool,
-    /// 选词时扩展好的两端 (start, end)：`Start` / `Update` 时算一次，之后和 anchor、head 一样跟着内容走，
-    /// 和 libghostty 一样在选的时候定下词的两端。每一帧的快照不用再扩展一遍（很长的折行上要扫上千行）。
-    /// 不是选词、或者还没生效时是 None。
-    pub(super) word: Option<(Point, Point)>,
+    /// 选词、选行时扩展好的两端 (start, end)：`Start` / `Update` 时算一次，之后和 anchor、head 一样跟着
+    /// 内容走，和 libghostty 一样在选的时候定下两端。每一帧的快照不用再扩展一遍（很长的折行上要扫上千行）。
+    /// 选行的两端在 resize 以后按 anchor、head 重算（`relocate_line_ends`）。按字、按块选，或者还没生效时
+    /// 是 None。
+    pub(super) ends: Option<(Point, Point)>,
 }
 
 /// 选词时往前、往后各最多扫这么多格（至少一整屏），限住很长的折行（压缩过的 JSON 之类）上双击、拖动
 /// 的开销：扫一格约几 ns，见 `examples/word_select_bench.rs`。
 pub(super) const WORD_MAX_CELLS: usize = 64 * 1024;
+
+/// 选行时往上、往下各最多扫这么多行（比最大的屏幕还多），限住很长的折行上三击、拖动的开销：只看行的
+/// 软换行标记，见 `examples/word_select_bench.rs`。
+pub(super) const LINE_MAX_ROWS: usize = 64 * 1024;
 
 /// 第 `i` 行（整个屏幕里的行号）的提示符标记，没有这一行时返回 None。提示符行和续行互斥（写标记时
 /// 先清掉另一个）。
@@ -166,7 +171,7 @@ impl State {
                     kind,
                     alt: self.alt_active,
                     armed,
-                    word: (kind == SelectionKind::Word && !armed).then(|| self.word_ends(p, p)),
+                    ends: if armed { None } else { self.ends(kind, p, p) },
                 });
             }
             SelectOp::Update { point } => {
@@ -174,6 +179,10 @@ impl State {
                 let Some(sel) = &mut self.selection else {
                     return;
                 };
+                // 选区在另一个屏上：点是这个屏的，不动它（切回它的屏时清掉）。
+                if sel.alt != self.alt_active {
+                    return;
+                }
                 // 没生效的起点所在的行被修剪掉、或被 ED 3 清掉了：跟不住，丢掉。稳定编号只增不减，
                 // 所以生效以前起点在最早一行之前，就是这一行没了。已生效的选区照 libghostty 夹到
                 // 最早一行（`selection_bounds`）。
@@ -188,12 +197,10 @@ impl State {
                 }
                 sel.head = p;
                 sel.armed = false;
-                if sel.kind == SelectionKind::Word {
-                    let (anchor, head) = (sel.anchor, sel.head);
-                    let word = self.word_ends(anchor, head);
-                    if let Some(sel) = &mut self.selection {
-                        sel.word = Some(word);
-                    }
+                let (kind, anchor) = (sel.kind, sel.anchor);
+                let ends = self.ends(kind, anchor, p);
+                if let Some(sel) = &mut self.selection {
+                    sel.ends = ends;
                 }
             }
             SelectOp::Clear => self.selection = None,
@@ -244,29 +251,10 @@ impl State {
                 let (l, r) = (anchor.1.min(head.1), anchor.1.max(head.1));
                 return Some(((start.0, l), (end.0, r), true));
             }
-            SelectionKind::Line => {
-                // 软换行连着的几行算一个逻辑行。
-                while start.0 > first
-                    && self
-                        .row_at(start.0 - 1)
-                        .is_some_and(|(_, r)| r.flags.contains(RowFlags::WRAPPED))
-                {
-                    start.0 -= 1;
-                }
-                while self
-                    .row_at(end.0)
-                    .is_some_and(|(_, r)| r.flags.contains(RowFlags::WRAPPED))
-                {
-                    end.0 += 1;
-                }
-                start.1 = 0;
-                end.1 = self.cols - 1;
-            }
-            SelectionKind::Word => {
-                (start, end) = match sel.word {
-                    Some((s, e)) => (clamp(s), clamp(e)),
-                    None => self.word_ends(start, end),
-                };
+            SelectionKind::Word | SelectionKind::Line => {
+                let (s, e) = sel.ends.or_else(|| self.ends(sel.kind, start, end))?;
+                // 两端被修剪掉时夹到最早一行的行首，和 libghostty 一样：整个选区都被修剪掉时只剩左上角一格。
+                (start, end) = (clamp(s), clamp(e));
             }
         }
         // 端点落在宽字符的右半格上时，把整个字符包进来：起点挪到左半格，终点挪到右半格。
@@ -297,10 +285,10 @@ impl State {
             return;
         }
         let inside = |p: &Point| (top..=bottom).contains(&p.0);
-        let mut word = sel.word.map(|(s, e)| [s, e]);
+        let mut ends = sel.ends.map(|(s, e)| [s, e]);
         let mut points: Vec<&mut Point> = [&mut sel.anchor, &mut sel.head]
             .into_iter()
-            .chain(word.iter_mut().flatten())
+            .chain(ends.iter_mut().flatten())
             .collect();
         let lo = points.iter().map(|p| p.0).min().unwrap_or(0);
         let hi = points.iter().map(|p| p.0).max().unwrap_or(0);
@@ -311,13 +299,62 @@ impl State {
                 ok &= (top as i64..=bottom as i64).contains(&row);
                 p.0 = row.max(0) as u64;
             }
-            sel.word = word.map(|[s, e]| (s, e));
+            sel.ends = ends.map(|[s, e]| (s, e));
             if !ok {
                 self.selection = None;
             }
         } else if points.iter().any(|p| inside(p)) || (hi >= top && lo <= bottom) {
             self.selection = None;
         }
+    }
+
+    /// 选词、选行时 `a`、`b` 两点扩展好的两端，按字、按块选时返回 None。
+    fn ends(&self, kind: SelectionKind, a: Point, b: Point) -> Option<(Point, Point)> {
+        match kind {
+            SelectionKind::Word => Some(self.word_ends(a, b)),
+            SelectionKind::Line => Some(self.line_ends(a, b)),
+            SelectionKind::Char | SelectionKind::Block => None,
+        }
+    }
+
+    /// resize 以后重算选行的两端：reflow 以后逻辑行的最后一行不一定还是原来那行，记下的行尾跟不住。
+    /// 选词的两端是跟踪点，不重算。
+    pub(super) fn relocate_line_ends(&mut self) {
+        let Some(sel) = self.selection else {
+            return;
+        };
+        if sel.kind == SelectionKind::Line && sel.alt == self.alt_active && !sel.armed {
+            let ends = self.line_ends(sel.anchor, sel.head);
+            if let Some(sel) = &mut self.selection {
+                sel.ends = Some(ends);
+            }
+        }
+    }
+
+    /// 选行：`a`、`b` 两点所在的逻辑行（软换行连着的几行）连起来，从行首到行尾。往上、往下各最多扫
+    /// `LINE_MAX_ROWS` 行。端点所在的行被修剪掉时先夹到最早一行。
+    fn line_ends(&self, a: Point, b: Point) -> (Point, Point) {
+        let pages = &self.screen().pages;
+        let first = pages.first_stable();
+        let (a, b) = (a.0.max(first), b.0.max(first));
+        let (top, bottom) = (a.min(b), a.max(b));
+        let wrapped = |r: &(&Page, &Row)| r.1.flags.contains(RowFlags::WRAPPED);
+        // 上一行软换行到这一行就接着往上。
+        let up = pages
+            .rows_back_from((top - first) as usize)
+            .skip(1)
+            .take(LINE_MAX_ROWS)
+            .take_while(wrapped)
+            .count();
+        // 这一行软换行、并且有下一行就接着往下。
+        let i = (bottom - first) as usize;
+        let down = pages
+            .rows_from(i)
+            .zip(pages.rows_from(i + 1))
+            .take(LINE_MAX_ROWS)
+            .take_while(|(r, _)| wrapped(r))
+            .count();
+        ((top - up as u64, 0), (bottom + down as u64, self.cols - 1))
     }
 
     /// 选词：`a`、`b` 两点所在的词连起来的两端 (start, end)。端点所在的行被修剪掉时先夹到最早一行的行首。
