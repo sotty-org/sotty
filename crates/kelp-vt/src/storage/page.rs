@@ -23,7 +23,7 @@ impl RowFlags {
     /// 本行写过 kitty 的 Unicode placeholder（U+10EEEE），快照时才需要扫这一行。
     pub(crate) const PLACEHOLDER: RowFlags = RowFlags(1 << 5);
     /// 提示符的续行：光标在提示符或输入区里换行、折行到的行（libghostty 的 `prompt_continuation`）。
-    /// 只用来判断光标在不在提示符上，跳转提示符、快照不看它。
+    /// 判断光标在不在提示符上、跳转提示符时用，快照不看它。
     pub(crate) const PROMPT_CONT: RowFlags = RowFlags(1 << 6);
     /// 续行：从上一行软换行接下来的行（libghostty 的 `wrap_continuation`）。一般和上一行的 WRAPPED
     /// 成对出现，但清屏、IL/DL 这类操作只清本行的标记，上一行的 WRAPPED 还留着（libghostty 相同）。
@@ -178,6 +178,45 @@ impl Page {
             + self.side.bytes()
     }
 
+    /// 容量缩到现有的行数，多出来的格子还给分配器。resize 留下的历史页以后不会再加行，空着的行太多时
+    /// 用它缩（kelp-vt.md §9 第 9 项）。占着前 `行数 × cols` 格以外槽位的行先挪进前面空着的槽位，再缩
+    /// 格子数组。缩小时 realloc 原地完成，指针不变，中位数 250 ns（macOS arm64 实测，kelp-vt-reflow.md
+    /// §6.5）。缩完页是满的。
+    pub(crate) fn shrink_to_rows(&mut self) {
+        let cols = self.cols as usize;
+        let n = self.rows.len();
+        let limit = (n * cols) as u32;
+        let mut low: Vec<u32> = self.free.iter().copied().filter(|&o| o < limit).collect();
+        for i in 0..n {
+            let row = self.rows[i];
+            if row.off < limit {
+                continue;
+            }
+            // n 行占 n 个槽位：每有一行在界外，界内就有一个空槽位。
+            let to = low.pop().expect("界内有空槽位");
+            let (from, len) = (row.off as usize, row.len());
+            // 空槽位里都是空格子，只要搬前 len 格。
+            self.cells.copy_within(from..from + len, to as usize);
+            if row.flags.intersects(RowFlags::SIDE) {
+                for col in 0..len as u32 {
+                    if let Some(g) = self.side.graphemes.remove(&(row.off + col)) {
+                        self.side.graphemes.insert(to + col, g);
+                    }
+                    if let Some(id) = self.side.links.remove(&(row.off + col)) {
+                        self.side.links.insert(to + col, id);
+                    }
+                }
+            }
+            self.rows[i].off = to;
+        }
+        let mut cells = std::mem::take(&mut self.cells).into_vec();
+        cells.truncate(n * cols);
+        self.cells = cells.into_boxed_slice();
+        self.free = Vec::new();
+        self.rows.shrink_to_fit();
+        self.cap = n as u16;
+    }
+
     /// 在末尾追加一个空行，返回它的下标。调用方保证没满。
     pub(crate) fn push_blank_row(&mut self) -> usize {
         let off = self.free.pop().expect("page full");
@@ -196,6 +235,16 @@ impl Page {
             self.clear_cells(&row);
             self.free.push(row.off);
         }
+    }
+
+    /// 去掉前 `n` 行：格子清空，槽位放回空闲表。
+    pub(crate) fn remove_front(&mut self, n: usize) {
+        for i in 0..n {
+            let row = self.rows[i];
+            self.clear_cells(&row);
+            self.free.push(row.off);
+        }
+        self.rows.drain(..n);
     }
 
     fn clear_cells(&mut self, row: &Row) {
@@ -318,6 +367,62 @@ impl Page {
                     self.rows[i].flags.insert(RowFlags::LINK);
                 }
             }
+        }
+    }
+
+    /// 把 `src` 的这些行按顺序拷进本页（本页必须是空的），换页时用。格子整段拷，再把样式 id 查数组
+    /// 换算成本页的：某个 id 第一次出现时才把样式登记进本页，不像 `copy_row_from` 那样逐格判断、逐段查
+    /// 哈希表（400×120 的 b_sgr 下逐段登记比原来的换页慢 3%）。
+    pub(crate) fn copy_rows_from(&mut self, src: &Page, rows: &[Row]) {
+        debug_assert!(self.rows.is_empty());
+        let mut remap = vec![u16::MAX; src.styles.len() + 1];
+        remap[0] = 0;
+        for src_row in rows {
+            let i = self.push_blank_row();
+            let len = src_row.len().min(self.cols as usize);
+            let off = self.rows[i].off as usize;
+            {
+                let row = &mut self.rows[i];
+                row.flags = src_row.flags;
+                row.flags.remove(RowFlags::SIDE);
+                row.len = len as u16;
+            }
+            let cells = &mut self.cells[off..off + len];
+            cells.copy_from_slice(&src.cells(src_row)[..len]);
+            if src.styles.len() > 0 {
+                for cell in cells.iter_mut() {
+                    let id = &mut remap[cell.style() as usize];
+                    if *id == u16::MAX {
+                        *id = self.styles.adopt(src.styles.get(cell.style()));
+                    }
+                    cell.set_style(*id);
+                }
+            }
+            if src_row.flags.intersects(RowFlags::SIDE) {
+                for col in 0..len {
+                    let cell = self.cells[off + col];
+                    self.copy_side(src, src_row, i, col, cell);
+                }
+            }
+        }
+    }
+
+    /// `copy_rows_from` 用：拷一格的旁表数据（grapheme、超链接），和 `copy_row_from` 里的一样。
+    fn copy_side(&mut self, src: &Page, src_row: &Row, i: usize, col: usize, cell: Cell) {
+        let off = self.rows[i].off;
+        if cell.tag() == ContentTag::Grapheme
+            && let Some(extra) = src.grapheme_extra(src_row, col)
+        {
+            self.side
+                .graphemes
+                .insert(off + col as u32, Extra::from_str(extra));
+            self.rows[i].flags.insert(RowFlags::GRAPHEME);
+        }
+        if cell.has_link()
+            && let Some(id) = src.link(src_row, col)
+        {
+            self.side.links.insert(off + col as u32, id);
+            self.rows[i].flags.insert(RowFlags::LINK);
         }
     }
 
@@ -468,6 +573,7 @@ impl Page {
     /// 检查内部约定，测试和 fuzz 用。
     #[cfg(test)]
     pub(crate) fn check(&self) {
+        self.styles.check();
         let cols = self.cols as usize;
         let mut slots: Vec<u32> = self
             .rows
@@ -817,6 +923,35 @@ mod tests {
         p.check();
     }
 
+    /// 缩到实际行数时，占着界外槽位的行挪进界内的空槽位，格子、grapheme、超链接都跟着走。
+    #[test]
+    fn shrink_moves_rows_out_of_dropped_slots() {
+        let mut p = Page::new(6, 4, 1);
+        for _ in 0..4 {
+            p.push_blank_row();
+        }
+        {
+            let mut r = p.row_mut(3);
+            for (col, c) in "abcde".chars().enumerate() {
+                r.set(col, Cell::new(c, Wide::Narrow, 0));
+            }
+            r.append_grapheme(4, '\u{301}');
+            r.set_link(0, 7);
+        }
+        // 第 1 行和第 3 行交换槽位，再去掉后两行：留下的第 1 行占着最后一个槽位。
+        p.rows.swap(1, 3);
+        p.truncate(2);
+        p.check();
+        p.shrink_to_rows();
+        p.check();
+        assert_eq!(p.cap(), 2);
+        let row = p.rows[1];
+        let text: String = p.cells(&row).iter().filter_map(|c| c.codepoint()).collect();
+        assert_eq!(text, "abcde");
+        assert_eq!(p.grapheme_extra(&row, 4), Some("\u{301}"));
+        assert_eq!(p.link(&row, 0), Some(7));
+    }
+
     #[test]
     fn links_follow_shifts_and_copies() {
         let mut p = Page::new(6, 2, 1);
@@ -872,6 +1007,63 @@ mod tests {
         assert_eq!(b.styles.get(cell.style()), red);
         assert_eq!(b.grapheme_extra(&b.rows[0], 0), Some("\u{301}"));
         b.check();
+    }
+
+    /// 换页时把历史行拷进新页（`copy_rows_from`）：只带走这些行用到的样式，id 换算成新页的，旁表
+    /// 跟着走；样式比新页的初始容量多时扩容，不退回默认样式。
+    #[test]
+    fn copy_rows_keeps_only_used_styles() {
+        let fg = |n| Style {
+            fg: Color::indexed(n),
+            ..Style::default()
+        };
+        let mut a = Page::new(4, 3, 1);
+        let (red, green, blue) = (
+            a.intern_style(&fg(1)),
+            a.intern_style(&fg(2)),
+            a.intern_style(&fg(4)),
+        );
+        for _ in 0..3 {
+            a.push_blank_row();
+        }
+        {
+            let mut r = a.row_mut(0);
+            r.set(0, Cell::new('x', Wide::Narrow, blue));
+            r.set(1, Cell::new('y', Wide::Narrow, red));
+            r.append_grapheme(1, '\u{301}');
+            r.set_link(0, 7);
+        }
+        a.row_mut(1).set(0, Cell::new('z', Wide::Narrow, red));
+        a.row_mut(2).set(0, Cell::new('w', Wide::Narrow, green));
+        let mut b = Page::new(4, 2, 2);
+        b.copy_rows_from(&a, &a.rows[..2]);
+        b.check();
+        assert_eq!(b.styles.len(), 2, "第 3 行的 green 不跟过来");
+        let style = |p: &Page, i: usize, col: usize| p.styles.get(p.cells(&p.rows[i])[col].style());
+        assert_eq!(
+            [style(&b, 0, 0), style(&b, 0, 1), style(&b, 1, 0)],
+            [fg(4), fg(1), fg(1)]
+        );
+        assert_eq!(b.grapheme_extra(&b.rows[0], 1), Some("\u{301}"));
+        assert_eq!(b.link(&b.rows[0], 0), Some(7));
+
+        let mut a = Page::new(300, 1, 1);
+        let i = a.push_blank_row();
+        for col in 0..300 {
+            let id = a.intern_style(&Style {
+                fg: Color::rgb(kelp_core::Rgb::new(col as u8, (col >> 8) as u8, 0)),
+                ..Style::default()
+            });
+            a.row_mut(i).set(col, Cell::new('x', Wide::Narrow, id));
+        }
+        assert_eq!(a.styles.len(), 300);
+        let mut b = Page::new(300, 1, 2);
+        b.copy_rows_from(&a, &a.rows[..1]);
+        b.check();
+        assert_eq!(b.styles.len(), 300);
+        for col in 0..300 {
+            assert_eq!(style(&b, 0, col), style(&a, 0, col));
+        }
     }
 
     #[test]

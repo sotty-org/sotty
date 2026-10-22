@@ -10,6 +10,8 @@
 
 use std::path::{Path, PathBuf};
 
+use kelp_core::CursorShape;
+
 use crate::chrome::{self, TabPlacement};
 use crate::split_chrome;
 
@@ -77,6 +79,8 @@ pub struct Text {
 pub struct Cursor {
     /// 光标闪烁。程序用 DECSCUSR 或 mode 12 要求的样式怎么和它配合，由 app 的光标逻辑决定。
     pub blink: bool,
+    /// 光标的形状。程序用 DECSCUSR 设过的优先，DECSCUSR 0 回到这里的值。
+    pub style: CursorShape,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +106,9 @@ pub struct WindowConfig {
     pub unfocused_split_opacity: f32,
     /// 变暗往哪个颜色压。
     pub unfocused_split_fill: SplitFill,
+    /// 终端默认背景的不透明度，0–1，1 是不透明（kelp-render.md §7.6）。程序设了背景色的格子、
+    /// 文字、tab 栏和侧栏不受影响。
+    pub background_opacity: f32,
 }
 
 /// `window.unfocused_split_fill`。
@@ -134,12 +141,16 @@ impl Default for Config {
                 minimum_contrast: 1.1,
                 bold_is_bright: false,
             },
-            cursor: Cursor { blink: true },
+            cursor: Cursor {
+                blink: true,
+                style: CursorShape::Block,
+            },
             window: WindowConfig {
                 tab_position: TabPlacement::Top,
                 sidebar_width: chrome::DEFAULT_SIDEBAR,
                 unfocused_split_opacity: split_chrome::DEFAULT_UNFOCUSED_OPACITY,
                 unfocused_split_fill: SplitFill::Color(split_chrome::DEFAULT_UNFOCUSED_FILL),
+                background_opacity: 1.0,
             },
             shell: ShellConfig { integration: true },
             selection: SelectionConfig {
@@ -157,7 +168,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     ("theme", &["light", "dark"]),
     ("colors", &["terminal", "ui"]),
     ("text", &["minimum_contrast", "bold_is_bright"]),
-    ("cursor", &["blink"]),
+    ("cursor", &["blink", "style"]),
     (
         "window",
         &[
@@ -165,6 +176,7 @@ const KNOWN: &[(&str, &[&str])] = &[
             "sidebar_width",
             "unfocused_split_opacity",
             "unfocused_split_fill",
+            "background_opacity",
         ],
     ),
     ("shell", &["integration"]),
@@ -207,6 +219,10 @@ const LIMITS: &[(&str, Limits)] = &[
         },
     ),
     (
+        "cursor.style",
+        Limits::OneOf(&["block", "bar", "underline"]),
+    ),
+    (
         "window.tab_position",
         Limits::OneOf(&["top", "left", "right"]),
     ),
@@ -217,6 +233,14 @@ const LIMITS: &[(&str, Limits)] = &[
             min: chrome::MIN_SIDEBAR,
             max: chrome::MAX_SIDEBAR,
             step: 1.0,
+        },
+    ),
+    (
+        "window.background_opacity",
+        Limits::Number {
+            min: 0.0,
+            max: 1.0,
+            step: 0.05,
         },
     ),
     (
@@ -546,6 +570,21 @@ fn parse_full(
     if let Some(blink) = cursor.boolean("blink", p) {
         config.cursor.blink = blink;
     }
+    if let Some(style) = cursor.string("style", p) {
+        match style.as_str() {
+            "block" => config.cursor.style = CursorShape::Block,
+            "bar" => config.cursor.style = CursorShape::Bar,
+            "underline" => config.cursor.style = CursorShape::Underline,
+            _ => p.bad(
+                "cursor",
+                "style",
+                format!(
+                    "cursor.style should be block, bar or underline, not `{}`",
+                    key_name(&style)
+                ),
+            ),
+        }
+    }
 
     let window = Section::new(&table, "window", p);
     if let Some(position) = window.string("tab_position", p) {
@@ -605,6 +644,23 @@ fn parse_full(
             config.window.unfocused_split_opacity = clamped;
         } else {
             config.window.unfocused_split_opacity = opacity;
+        }
+    }
+    if let Some(opacity) = window.number("background_opacity", p) {
+        if !opacity.is_finite() {
+            p.bad(
+                "window",
+                "background_opacity",
+                "window.background_opacity is not a number".to_owned(),
+            );
+        } else if !(0.0..=1.0).contains(&opacity) {
+            let clamped = opacity.clamp(0.0, 1.0);
+            p.problems.push(format!(
+                "window.background_opacity {opacity} is outside 0–1; using {clamped}"
+            ));
+            config.window.background_opacity = clamped;
+        } else {
+            config.window.background_opacity = opacity;
         }
     }
     if let Some(fill) = window.string("unfocused_split_fill", p) {
@@ -683,6 +739,7 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
         ("text", "bold_is_bright") => c.text.bold_is_bright = p.text.bold_is_bright,
         ("cursor", "") => c.cursor = p.cursor.clone(),
         ("cursor", "blink") => c.cursor.blink = p.cursor.blink,
+        ("cursor", "style") => c.cursor.style = p.cursor.style,
         ("window", "") => c.window = p.window.clone(),
         ("window", "tab_position") => c.window.tab_position = p.window.tab_position,
         ("window", "sidebar_width") => c.window.sidebar_width = p.window.sidebar_width,
@@ -691,6 +748,9 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
         }
         ("window", "unfocused_split_fill") => {
             c.window.unfocused_split_fill = p.window.unfocused_split_fill
+        }
+        ("window", "background_opacity") => {
+            c.window.background_opacity = p.window.background_opacity
         }
         ("shell", "") => c.shell = p.shell.clone(),
         ("shell", "integration") => c.shell.integration = p.shell.integration,
@@ -952,6 +1012,11 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
     ),
     ("cursor", "blink", "Blink the cursor."),
     (
+        "cursor",
+        "style",
+        "Cursor shape: block, bar or underline. Programs can still change it until they send \\e[0 q.",
+    ),
+    (
         "window",
         "tab_position",
         "Where tabs go: top, left or right.",
@@ -970,6 +1035,11 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
         "window",
         "unfocused_split_fill",
         "Color that unfocused split panes are dimmed toward: \"#rrggbb\", or \"background\" for the theme's background.",
+    ),
+    (
+        "window",
+        "background_opacity",
+        "Opacity of the terminal background, from 0 to 1 (opaque). Text and colored cells stay opaque.",
     ),
     (
         "shell",
@@ -1035,12 +1105,14 @@ fn default_text(c: &Config, section: &str, key: &str) -> String {
         ("text", "minimum_contrast") => c.text.minimum_contrast.to_string(),
         ("text", "bold_is_bright") => c.text.bold_is_bright.to_string(),
         ("cursor", "blink") => c.cursor.blink.to_string(),
+        ("cursor", "style") => string(cursor_style_name(c.cursor.style)),
         ("window", "tab_position") => string(tab_position_name(c.window.tab_position)),
         ("window", "sidebar_width") => c.window.sidebar_width.to_string(),
         ("window", "unfocused_split_opacity") => c.window.unfocused_split_opacity.to_string(),
         ("window", "unfocused_split_fill") => {
             string(&split_fill_name(c.window.unfocused_split_fill))
         }
+        ("window", "background_opacity") => c.window.background_opacity.to_string(),
         ("shell", "integration") => c.shell.integration.to_string(),
         ("selection", "copy_on_select") => c.selection.copy_on_select.to_string(),
         _ => unreachable!("no template value for {section}.{key}"),
@@ -1069,6 +1141,15 @@ fn split_fill_name(fill: SplitFill) -> String {
     match fill {
         SplitFill::Background => "background".to_owned(),
         SplitFill::Color(c) => format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b),
+    }
+}
+
+/// `[cursor] style` 在配置文件里的写法。
+pub fn cursor_style_name(style: CursorShape) -> &'static str {
+    match style {
+        CursorShape::Block => "block",
+        CursorShape::Bar => "bar",
+        CursorShape::Underline => "underline",
     }
 }
 
@@ -1167,6 +1248,12 @@ mod tests {
             [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right].map(tab_position_name);
         let Some(Limits::OneOf(values)) = limits("window.tab_position") else {
             panic!("window.tab_position has no values");
+        };
+        assert_eq!(values, names);
+        let names =
+            [CursorShape::Block, CursorShape::Bar, CursorShape::Underline].map(cursor_style_name);
+        let Some(Limits::OneOf(values)) = limits("cursor.style") else {
+            panic!("cursor.style has no values");
         };
         assert_eq!(values, names);
         assert_eq!(limits("font.family"), None);
@@ -1479,6 +1566,42 @@ mod tests {
         assert_eq!(reloaded.config.window.unfocused_split_opacity, 0.4);
     }
 
+    /// 透明背景：默认 1（不透明）；超出 0–1 夹到边上并提示；不是数时用默认值，重载时保留旧值。
+    #[test]
+    fn background_opacity_setting() {
+        assert_eq!(Config::default().window.background_opacity, 1.0);
+        let read = |text: &str| {
+            let loaded = parse(&format!("[window]\nbackground_opacity = {text}\n"));
+            (loaded.config.window.background_opacity, loaded.problems)
+        };
+        for (text, want) in [("0.85", 0.85), ("0", 0.0), ("1", 1.0)] {
+            let (got, problems) = read(text);
+            assert_eq!(got, want, "{text}");
+            assert!(problems.is_empty(), "{text}: {problems:?}");
+        }
+        for (text, want) in [("-0.5", 0.0), ("1.5", 1.0)] {
+            let (got, problems) = read(text);
+            assert_eq!(got, want, "{text}");
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("background_opacity"), "{problems:?}");
+        }
+        for bad in ["nan", "inf", "\"half\""] {
+            let (got, problems) = read(bad);
+            assert_eq!(got, 1.0, "{bad}");
+            assert_eq!(problems.len(), 1, "{bad}: {problems:?}");
+        }
+
+        let mut previous = Config::default();
+        previous.window.background_opacity = 0.8;
+        let reloaded = parse_text(
+            "[window]\nbackground_opacity = \"clear\"\n",
+            &previous,
+            KEEP_PREVIOUS,
+        )
+        .unwrap();
+        assert_eq!(reloaded.config.window.background_opacity, 0.8);
+    }
+
     #[test]
     fn theme_can_follow_the_system() {
         let both = parse("theme = { light = \"Nord\", dark = \"Dracula\" }\n");
@@ -1643,6 +1766,38 @@ mod tests {
         assert!(!reloaded.config.cursor.blink, "a bad section keeps it too");
         // 不认识的键照常提示
         assert_eq!(parse("[cursor]\nblinking = true\n").problems.len(), 1);
+    }
+
+    #[test]
+    fn cursor_style_defaults_to_block_and_falls_back_when_wrong() {
+        assert_eq!(Config::default().cursor.style, CursorShape::Block);
+        for (text, want) in [
+            ("block", CursorShape::Block),
+            ("bar", CursorShape::Bar),
+            ("underline", CursorShape::Underline),
+        ] {
+            let loaded = parse(&format!("[cursor]\nstyle = \"{text}\"\n"));
+            assert_eq!(loaded.config.cursor.style, want, "{text}");
+            assert_eq!(loaded.problems, [] as [String; 0]);
+        }
+        // 不认识的值、写错类型：启动时用默认值，重载时保留旧值
+        for text in ["style = \"beam\"\n", "style = 1\n"] {
+            let bad = parse(&format!("[cursor]\n{text}"));
+            assert_eq!(bad.config.cursor.style, CursorShape::Block, "{text}");
+            assert_eq!(bad.problems.len(), 1, "{:?}", bad.problems);
+            assert!(
+                bad.problems[0].contains("cursor.style"),
+                "{:?}",
+                bad.problems
+            );
+            let mut old = Config::default();
+            old.cursor.style = CursorShape::Bar;
+            let reloaded = parse_text(&format!("[cursor]\n{text}"), &old, KEEP_PREVIOUS).unwrap();
+            assert_eq!(reloaded.config.cursor.style, CursorShape::Bar, "{text}");
+            // 只有这一项坏，同一节的 blink 照常读
+            let mixed = parse(&format!("[cursor]\nblink = false\n{text}"));
+            assert!(!mixed.config.cursor.blink, "{text}");
+        }
     }
 
     #[test]

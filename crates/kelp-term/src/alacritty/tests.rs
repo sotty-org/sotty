@@ -1,9 +1,9 @@
 use std::time::{Duration, Instant};
 
 use kelp_core::{
-    CellFlags, ClipboardPolicy, Color, ColorKind, GridSize, Identity, Key, KeyEvent, KeyLocation,
-    KeyState, Modifiers, NamedKey, Palette, RenderSnapshot, Rgb, Row, SelectOp, SelectionKind,
-    TermConfig, TermEvent, TerminalCore, UnderlineStyle, ViewPoint, ViewportScroll,
+    CellFlags, ClipboardPolicy, Color, ColorKind, CursorShape, GridSize, Identity, Key, KeyEvent,
+    KeyLocation, KeyState, Modifiers, NamedKey, Palette, RenderSnapshot, Rgb, Row, SelectOp,
+    SelectionKind, TermConfig, TermEvent, TerminalCore, UnderlineStyle, ViewPoint, ViewportScroll,
 };
 
 use super::AlacrittyTerminal;
@@ -498,4 +498,54 @@ fn clear_to_start_ignores_the_alt_screen() {
     let mut s = RenderSnapshot::default();
     t.snapshot(&mut s);
     assert_eq!(s.viewport.history, 2, "主屏的 scrollback 也没动");
+}
+
+fn cursor_shape(t: &mut AlacrittyTerminal) -> CursorShape {
+    let mut s = RenderSnapshot::default();
+    t.snapshot(&mut s);
+    s.cursor.shape
+}
+
+fn drained(t: &mut AlacrittyTerminal) -> Vec<TermEvent> {
+    let mut events = Vec::new();
+    t.drain_events(&mut events);
+    events.retain(|e| !matches!(e, TermEvent::Damage));
+    events
+}
+
+/// 和 kelp-vt 的 default_cursor_shape_applies_until_program_sets_one 同样的语义（闪烁不比：alacritty
+/// 的 DECSCUSR 0 用默认样式的闪烁）。
+#[test]
+fn default_cursor_shape() {
+    use CursorShape::{Bar, Block, Underline};
+    let mut t = term(10, 3);
+    feed(&mut t, "\x1b]2;title\x07");
+    drained(&mut t);
+    assert_eq!(cursor_shape(&mut t), Block);
+    // 立刻生效，只推 CursorShapeChanged，不重报标题。
+    t.set_default_cursor_shape(Bar);
+    assert_eq!(drained(&mut t), [TermEvent::CursorShapeChanged]);
+    assert_eq!(cursor_shape(&mut t), Bar);
+    // 程序设过就以程序为准。
+    feed(&mut t, "\x1b[3 q");
+    drained(&mut t);
+    t.set_default_cursor_shape(Block);
+    assert_eq!(drained(&mut t), []);
+    assert_eq!(cursor_shape(&mut t), Underline);
+    // DECSCUSR 0、RIS 回到默认。
+    feed(&mut t, "\x1b[0 q");
+    assert_eq!(cursor_shape(&mut t), Block);
+    feed(&mut t, "\x1b[5 q\x1bc");
+    assert_eq!(cursor_shape(&mut t), Block);
+    t.set_default_cursor_shape(Underline);
+    assert_eq!(cursor_shape(&mut t), Underline);
+}
+
+/// 和 kelp-vt 不同的地方（见 `set_default_cursor_shape` 的注释）：`?12h` 之后改默认形状不生效。
+#[test]
+fn default_cursor_shape_frozen_by_blink_mode() {
+    let mut t = term(10, 3);
+    feed(&mut t, "\x1b[?12h");
+    t.set_default_cursor_shape(CursorShape::Bar);
+    assert_eq!(cursor_shape(&mut t), CursorShape::Block);
 }

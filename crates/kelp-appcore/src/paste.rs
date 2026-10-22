@@ -248,7 +248,7 @@ pub enum PngError {
 }
 
 #[cfg(unix)]
-pub use store::PasteStore;
+pub use store::{PasteStore, Saver};
 
 #[cfg(unix)]
 mod store {
@@ -332,27 +332,34 @@ mod store {
         }
 
         /// 把 PNG 存成文件，返回路径。这份剪贴板内容存过（[`PasteStore::saved_for`]）就直接
-        /// 返回上次的。超过 [`MAX_IMAGE_BYTES`] 返回 `FileTooLarge`。
+        /// 返回上次的。超过 [`MAX_IMAGE_BYTES`] 返回 `FileTooLarge`。在调用的线程上写；
+        /// 粘贴走的是 [`PasteStore::saver`]，在后台线程上写。
         pub fn save_png(&mut self, change_count: Option<i64>, png: &[u8]) -> io::Result<PathBuf> {
-            if png.len() > MAX_IMAGE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::FileTooLarge,
-                    format!(
-                        "image is {} bytes, more than the {MAX_IMAGE_BYTES} byte limit",
-                        png.len()
-                    ),
-                ));
-            }
+            check_size(png)?;
             if let Some(path) = self.saved_for(change_count) {
                 return Ok(path);
             }
+            let path = self.saver().save(png)?;
+            self.saved(change_count, path.clone());
+            Ok(path)
+        }
+
+        /// 存图的另一半，交给后台线程（只有 TIFF 时读图要转 PNG，大图要好几秒，
+        /// `paste-image.md` §12）。存好的文件要交回 [`PasteStore::saved`] 登记，清理时才删得到。
+        pub fn saver(&mut self) -> Saver {
             // 建目录做到一半失败也算：可能已经建了 `<pid>`，清理时要试着删。
             self.made_dir = true;
-            self.ensure_dirs()?;
-            let path = self.create(png)?;
+            Saver {
+                root: self.root.clone(),
+                dir: self.dir.clone(),
+            }
+        }
+
+        /// 登记 [`Saver::save`] 存好的文件：清理时删它。`change_count` 是 None（平台没有版本号）
+        /// 时不复用。
+        pub fn saved(&mut self, change_count: Option<i64>, path: PathBuf) {
             self.last = change_count.map(|count| (count, path.clone()));
-            self.saved.push(path.clone());
-            Ok(path)
+            self.saved.push(path);
         }
 
         /// 删掉这个 store 存过的文件，目录空了再删目录。目录里有别的东西就留着目录。
@@ -392,6 +399,22 @@ mod store {
         /// 删掉已经不在的进程留下的 `<pid>` 目录（自己的不算），返回删了几个。启动时调一次。
         pub fn sweep_dead(&self) -> usize {
             sweep(&self.root, self.pid, crate::bin_dir::alive)
+        }
+    }
+
+    /// 在后台线程上存一张图（[`PasteStore::saver`]）。只建目录、写文件，不记账：结果交回
+    /// [`PasteStore::saved`]。
+    pub struct Saver {
+        root: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl Saver {
+        /// 把 PNG 存成新文件，返回路径。超过 [`MAX_IMAGE_BYTES`] 返回 `FileTooLarge`。
+        pub fn save(&self, png: &[u8]) -> io::Result<PathBuf> {
+            check_size(png)?;
+            self.ensure_dirs()?;
+            self.create(png)
         }
 
         /// 建 `<顶层>`、`paste`、`<pid>` 三级目录（0700）。已经在的要是当前用户的目录、不是
@@ -452,6 +475,19 @@ mod store {
             }
             Err(last_err.unwrap_or_else(|| io::Error::other("no free file name")))
         }
+    }
+
+    fn check_size(png: &[u8]) -> io::Result<()> {
+        if png.len() > MAX_IMAGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!(
+                    "image is {} bytes, more than the {MAX_IMAGE_BYTES} byte limit",
+                    png.len()
+                ),
+            ));
+        }
+        Ok(())
     }
 
     impl Drop for PasteStore {

@@ -66,8 +66,13 @@ pub enum WindowEffect {
     SetMinSize(f32, f32),
     /// 窗口外观（红绿灯、原生控件的明暗）：None 交还给系统，跟随系统明暗。
     SetAppearance(Option<Appearance>),
-    /// 窗口背景色（终端背景色）：live resize 时露出来的边缘不闪白。
-    SetBackground([u8; 3]),
+    /// 窗口背景：终端背景色，live resize 时露出来的边缘不闪白；`opacity` 是终端背景实际的不透明度
+    /// （`window.background_opacity`，渲染器不支持透明时是 1）。1 时窗口 opaque、背景色就是 `rgb`；
+    /// 小于 1 时窗口要设成非 opaque，背景几乎全透明，透明由渲染器画的内容决定。
+    SetBackground {
+        rgb: [u8; 3],
+        opacity: f32,
+    },
     SetCursor(CursorShape),
     /// 输入法候选窗对准的位置，逻辑 pt，相对 view 左上角。只在变化时发。
     SetImeRect(Rect),
@@ -110,14 +115,18 @@ pub enum WindowEffect {
     },
 }
 
+/// [`Host::clipboard_png_reader`] 给的任务，在后台线程上跑。
+pub type PngReader = Box<dyn FnOnce() -> Result<Option<Vec<u8>>, PngError> + Send>;
+
 /// 前端当场回答的调用。在 Session 被借用期间调用，所以实现里**不能回调 Session**
 /// （Swift 外壳是不能调回 `kelp_*`；kelp-ffi 在 debug 构建里检测到就 panic），也不能转 run loop。
 /// 只放两类：带返回值、必须当场回答的查询；Session 之后还会读回来的外部状态的写入（排进队列
 /// 的话，同一批里先写后读会读到旧内容）。其余通知一律走 [`Effect`]。
 ///
 /// 剪贴板先看类型（[`Host::clipboard_snapshot`]），再只读选中的那一种
-/// （[`crate::paste::choose_and_read`]，§3.6）。三个读都是"没有内容就是空"：剪贴板在两次调用
-/// 之间变了、文件 URL 不是本地文件、图片转换失败或太大，实现都当作没有，读失败由实现记日志。
+/// （[`crate::paste::choose_and_read`]，§3.6）。读都是"没有内容就是空"：剪贴板在两次调用
+/// 之间变了、文件 URL 不是本地文件、图片转换失败，实现都当作没有，读失败由实现记日志。
+/// 图片例外，不当场读，给一个后台跑的任务（[`Host::clipboard_png_reader`]）。
 pub trait Host {
     /// 剪贴板里有哪些类型，不读数据。
     fn clipboard_snapshot(&mut self) -> ClipboardSnapshot;
@@ -125,10 +134,14 @@ pub trait Host {
     fn clipboard_read_text(&mut self) -> Option<String>;
     /// 剪贴板里的本地文件（Finder 复制的），绝对路径。没有时是空的。
     fn clipboard_read_file_urls(&mut self) -> Vec<PathBuf>;
-    /// 剪贴板里的图片，PNG 字节（只有 TIFF 时实现先转好）。没有、转不了时是 `Ok(None)`；PNG 超过
+    /// 读剪贴板里图片的任务。Session 在后台线程上跑它：只有 TIFF 时要转 PNG，大图要好几秒
+    /// （`docs/research/paste-image.md` §12）。所以任务可能和主线程上的剪贴板调用同时进行，
+    /// 只能碰剪贴板本身，不能碰界面和 app 的状态。
+    ///
+    /// 任务返回 PNG 字节（只有 TIFF 时先转好）。没有、转不了时是 `Ok(None)`；PNG 超过
     /// [`crate::paste::MAX_IMAGE_BYTES`] 时不拷贝，返回 [`PngError::TooLarge`]；只有 TIFF、太大
     /// 不转时返回 [`PngError::TooLargeToConvert`]。两种 Session 都提示用户。
-    fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, PngError>;
+    fn clipboard_png_reader(&mut self) -> PngReader;
     /// 把文字写进剪贴板（复制选区、OSC 52）。写失败由实现记日志。
     fn clipboard_write(&mut self, text: String);
 }
@@ -140,7 +153,11 @@ impl std::fmt::Debug for WindowEffect {
             Self::ToggleFullscreen => f.write_str("ToggleFullscreen"),
             Self::SetMinSize(w, h) => f.debug_tuple("SetMinSize").field(w).field(h).finish(),
             Self::SetAppearance(a) => f.debug_tuple("SetAppearance").field(a).finish(),
-            Self::SetBackground(rgb) => f.debug_tuple("SetBackground").field(rgb).finish(),
+            Self::SetBackground { rgb, opacity } => f
+                .debug_struct("SetBackground")
+                .field("rgb", rgb)
+                .field("opacity", opacity)
+                .finish(),
             Self::SetCursor(shape) => f.debug_tuple("SetCursor").field(shape).finish(),
             Self::SetImeRect(rect) => f.debug_tuple("SetImeRect").field(rect).finish(),
             Self::ImeCancel => f.write_str("ImeCancel"),

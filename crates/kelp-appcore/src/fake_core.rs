@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kelp_core::{
-    ClearOutcome, ClipboardKind, GridSize, HitInfo, KeyEvent, Modes, MouseEvent, Palette,
-    ProgramStatus, RenderSnapshot, SelectOp, SelectionSpan, TermEvent, TerminalCore, ViewPoint,
-    ViewportScroll,
+    ClearOutcome, ClipboardKind, CursorShape, GridSize, HitInfo, KeyEvent, Modes, MouseEvent,
+    Palette, ProgramStatus, RenderSnapshot, SelectOp, SelectionSpan, TermEvent, TerminalCore,
+    ViewPoint, ViewportScroll,
 };
 
 /// app 对内核的一次调用（只记测试关心的几种）。
@@ -20,6 +20,8 @@ pub enum Call {
     Resize(GridSize),
     /// 粘贴进来的文字（`encode_paste`）。
     Paste(String),
+    /// `set_default_cursor_shape`
+    DefaultCursorShape(CursorShape),
 }
 
 #[derive(Default)]
@@ -124,6 +126,13 @@ impl TerminalCore for FakeCore {
 
     fn set_palette(&mut self, _palette: &Palette) {
         self.replies.extend_from_slice(b"palette-set\n");
+    }
+
+    fn set_default_cursor_shape(&mut self, shape: CursorShape) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::DefaultCursorShape(shape));
     }
 
     fn clear_to_start(&mut self) -> ClearOutcome {

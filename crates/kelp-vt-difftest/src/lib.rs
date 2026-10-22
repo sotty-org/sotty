@@ -235,6 +235,13 @@ pub enum Difference {
     },
     /// scrollback 里的差异，行号从最老的一行起。
     Scrollback(Box<Difference>),
+    /// 视口顶行在整个屏幕里的行号。
+    ViewportTop {
+        a: usize,
+        b: usize,
+    },
+    /// 视口里的差异，行号从视口顶行起。
+    Viewport(Box<Difference>),
 }
 
 impl fmt::Display for Difference {
@@ -250,6 +257,8 @@ impl fmt::Display for Difference {
                 write!(f, "({row}, {col}) 格子\n    {a:?}\n    {b:?}")
             }
             Difference::Scrollback(d) => write!(f, "scrollback {d}"),
+            Difference::ViewportTop { a, b } => write!(f, "视口顶行 {a} ≠ {b}"),
+            Difference::Viewport(d) => write!(f, "视口 {d}"),
         }
     }
 }
@@ -280,6 +289,52 @@ pub fn diff_with_history(
         );
     }
     out
+}
+
+/// kelp-vt 对 libghostty，视口滚动过也能比：视口顶行、视口里的行、活动区（kelp 的 `dump` 是视口，
+/// libghostty 的是活动区，这里把 kelp 的换成活动区）、scrollback 逐格。
+#[cfg(feature = "ghostty")]
+pub fn diff_view(k: &mut kelp::Kelp, g: &mut ghostty::Ghostty, cmp: Compare) -> Vec<Difference> {
+    let mut out = Vec::new();
+    let (a, b) = (k.viewport_top(), g.viewport_top());
+    if a != b {
+        out.push(Difference::ViewportTop { a, b });
+    }
+    let mask = k.style_mask() & g.style_mask();
+    let mut kd = k.dump();
+    out.extend(
+        diff_lines_of(k, &kd.lines, g, &g.viewport_lines(), cmp)
+            .into_iter()
+            .map(|d| Difference::Viewport(Box::new(d))),
+    );
+    kd.lines = k.active_lines();
+    out.extend(diff_dumps(
+        &kd.normalized(mask),
+        &g.dump().normalized(mask),
+        cmp,
+    ));
+    if cmp.history {
+        let (la, lb) = (k.history_lines(), g.history_lines());
+        out.extend(
+            diff_lines_of(k, &la, g, &lb, cmp)
+                .into_iter()
+                .map(|d| Difference::Scrollback(Box::new(d))),
+        );
+    }
+    out
+}
+
+/// 比较两份已经取好的 `dump`（`a`、`b` 各自的），样式只比两边都支持的属性。已经有 dump 时用它，省得
+/// [`diff`] 再取一遍。
+pub fn diff_dumps_of(
+    a: &dyn Reference,
+    da: &Dump,
+    b: &dyn Reference,
+    db: &Dump,
+    cmp: Compare,
+) -> Vec<Difference> {
+    let mask = a.style_mask() & b.style_mask();
+    diff_dumps(&da.normalized(mask), &db.normalized(mask), cmp)
 }
 
 pub fn diff_dumps(a: &Dump, b: &Dump, cmp: Compare) -> Vec<Difference> {

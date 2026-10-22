@@ -103,6 +103,114 @@ fn resize_without_scrollback_matches_ghostty() {
     assert!(failures.is_empty(), "kelp ≠ ghostty：\n{failures}");
 }
 
+/// Ghostty 65ff54c6（2026-10-13）：1 行的屏，LF 把光标所在的页修剪掉以后，光标还在用旧页上的样式和
+/// 超链接（libghostty 里是 use-after-free）。它的测试用行数上限 0：按页修剪，带超链接的粗体长行变宽后
+/// 一页装的行数比上限多，写满后整页被修剪。kelp 只有字节上限，上限 0 时滚出去的行马上删掉，和
+/// libghostty 的字节上限 0 一样，所以这里用字节上限：0，以及一个小上限（两边按页修剪的粒度不同，
+/// 只比活动区）。之后写的字要照样是粗体、带同一个超链接。
+#[test]
+fn ghostty_10_13_pruned_cursor_page_keeps_pen() {
+    for bytes in [0, 64 << 10] {
+        let mut k = Kelp::new(3, 1, bytes);
+        let mut g = Ghostty::new(3, 1, Scrollback::Bytes(bytes));
+        let input = format!("\x1b[1m\x1b]8;;http://example.com\x1b\\{}", "a".repeat(103));
+        k.feed(input.as_bytes());
+        g.feed(input.as_bytes());
+        k.resize(80, 1);
+        g.resize(80, 1);
+        // 足够把好几页写满、修剪掉。
+        let lf = "\n".repeat(50_000);
+        k.feed(lf.as_bytes());
+        g.feed(lf.as_bytes());
+        k.feed(b"b");
+        g.feed(b"b");
+        let opts = Compare {
+            history: bytes == 0,
+            ..Compare::default()
+        };
+        let d = diff_with_history(&mut k, &mut g, opts);
+        assert!(d.is_empty(), "上限 {bytes}：kelp ≠ ghostty：{}", d[0]);
+        let x = g.dump().cursor.col - 1;
+        let link = Some("http://example.com".to_string());
+        assert_eq!(g.hyperlink(x, 0), link, "上限 {bytes}：libghostty");
+        assert_eq!(k.hyperlink(x, 0), link, "上限 {bytes}：kelp");
+    }
+}
+
+/// OSC 133 的标记只丢了一半时 resize（差异清单 prompt-redraw-keeps-output）：要清的行里压着命令输出。
+/// libghostty 照清，把输出清掉；kelp 不清。前两例往上找到的提示符开头是上一条命令的，中间夹着它的输出
+/// （133;D 之后只发了 B；提示符那一行被 DL 删掉、重写时没带 A）。后三例输出在开头那一行上：133;C 没换行、
+/// 输出接在命令后面，之后只发 B；redraw=last、输出末尾没换行就发 B；输出末尾没换行就发 133;P。最后一例
+/// 不是输出：133;A 写在一行原有的输出上、用户已经输入，残留的文字在输入后面，kelp 也不清（不丢东西，
+/// 只是提示符没重画干净）；还没输入时照清，见 RESIZE_CASES 的 prompt_redraw_over_stale_output。
+#[test]
+fn prompt_redraw_keeps_output_when_marks_half_lost() {
+    const BASE: &str = "\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out1\r\nout2\r\n\x1b]133;D;0\x07";
+    // （名字，输入，kelp 留下的行，libghostty 清掉的文字）
+    let cases: [(&str, String, &[&str], &str); 6] = [
+        (
+            "只发 B",
+            format!("{BASE}\x1b]133;B\x07ech"),
+            &["$ ls", "out1", "out2", "ech"],
+            "out1",
+        ),
+        (
+            "DL 删掉提示符",
+            format!("{BASE}\x1b]133;A\x07$ \x1b]133;B\x07ech\r\x1b[M$ ech"),
+            &["$ ls", "out1", "out2", "$ ech"],
+            "out1",
+        ),
+        (
+            "输出接在命令后面",
+            "\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07ls\x1b]133;C\x07out1\x1b]133;D;0\x07\r\n\x1b]133;B\x07ech"
+                .into(),
+            &["$ lsout1", "ech"],
+            "out1",
+        ),
+        (
+            "redraw=last 输出没换行",
+            "\x1b]133;A;redraw=last\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out1\x1b]133;D;0\x07\x1b]133;B\x07ech"
+                .into(),
+            &["$ ls", "out1ech"],
+            "out1",
+        ),
+        (
+            "输出没换行就发 P",
+            "\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out1\x1b]133;D;0\x07\x1b]133;P\x07> \x1b]133;B\x07ech"
+                .into(),
+            &["$ ls", "out1> ech"],
+            "out1",
+        ),
+        (
+            "残留文字后面有输入",
+            "abcdefghij\r\n\x1b[A\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07x".into(),
+            &["$ xdefghij"],
+            "defghij",
+        ),
+    ];
+    for (name, input, want, gone) in cases {
+        let mut k = Kelp::new(20, 8, 1 << 20);
+        let mut g = Ghostty::new(20, 8, Scrollback::Lines(1000));
+        k.feed(input.as_bytes());
+        g.feed(input.as_bytes());
+        k.resize(30, 8);
+        g.resize(30, 8);
+        let lines = |d: kelp_vt_difftest::Dump| -> Vec<String> {
+            d.lines
+                .iter()
+                .map(|l| l.text().trim_end().to_owned())
+                .collect()
+        };
+        let (kl, gl) = (lines(k.dump()), lines(g.dump()));
+        assert!(k.terminal().prompt_redraw_keeps_output(), "{name}");
+        assert_eq!(kl[..want.len()], *want, "{name}：kelp");
+        assert!(
+            gl.iter().all(|l| !l.contains(gone)),
+            "{name}：libghostty {gl:?}"
+        );
+    }
+}
+
 /// R-27：scrollback 跨好几页时软换行的行改列数，再改回来。每次都逐格比较屏幕和 scrollback。
 #[test]
 fn resize_long_scrollback_matches_ghostty() {
@@ -160,6 +268,9 @@ fn resize_and_compare(input: &str, sizes: &[(u16, u16)]) {
 /// REP 超过一屏的格子数（差异清单 rep-cap）：kelp 少推几行进 scrollback，但屏幕、光标、pending wrap
 /// 和 scrollback 最后几行都要和 libghostty 一样。之后再写一个宽字符和一个窄字符，pending wrap 不对
 /// 的话会盖掉最后一列。
+///
+/// 只比 scrollback 末尾 rows + 2 行，因为两边推进 scrollback 的行数不同。要扩大用例（比如 REP 之前
+/// 先写别的内容）时，比较方法要改成"kelp 写 n 个和 libghostty 写 n' 个等价"，否则前缀会被当成差异。
 #[test]
 fn rep_over_the_cap_matches_ghostty() {
     let mut failures = String::new();

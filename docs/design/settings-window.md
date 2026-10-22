@@ -226,3 +226,9 @@ pub enum ApplyError {
      - 单击（不拖）不改剪贴板：先在别处复制一段字，回来单击一下网格，再去粘贴，还是原来那段；
      - 跑 `vim`（`:set mouse=a`）时普通拖动交给 vim，不改剪贴板；按住 Shift 拖出来的选区松开后会复制；
      - 关掉开关后拖选不改剪贴板，⌘C 照常复制。
+  9. 光标样式（dev/kelp-cursor-style-app）。进程内的测试只数到假内核收到的调用，画出来的样子要手动看：
+     - Appearance 页 Cursor 一节的 "Cursor Style" 改成 Bar，config.toml 多出 `[cursor] style = "bar"`；开着的每个 tab、每个分屏 pane 的光标马上变成竖线，新开的 tab 也是竖线；改成 Underline 同样；
+     - 在一个 pane 里跑 `printf '\e[2 q'`（程序要方块），再把设置改成 Underline：这个 pane 仍是方块，别的 pane 变下划线；在这个 pane 里跑 `printf '\e[0 q'` 后变成下划线；
+     - vim 不配 `t_SI`/`t_EI` 就不发 DECSCUSR（【实测】`vim --clean` 从启动到退出一次也没发），所以要带 vimrc 跑：`vim -u NONE -c 'let &t_SI="\e[6 q"' -c 'let &t_EI="\e[0 q"'`。按 `i` 进插入模式，光标变竖线；按 Esc，回到设置的形状；`:q` 退出后仍是设置的形状；
+     - 设成 Bar，跑 `nvim` 再 `:q` 退出，看光标回不回竖线。不回的话，多半是 nvim 按 terminfo 的 `Se=\E[2 q` 复位，这个 pane 就以程序为准了（kelp-shell.md §9.1），把结果告诉 orchestrator；
+     - Appearance 页 Cursor Style 下面的说明是 "Programs such as editors can still change it."（控制序列只写在配置模板的注释里）。

@@ -47,6 +47,7 @@ use crate::probe;
 use crate::reload;
 use crate::setup::{CoreFactory, render_config, term_config};
 use crate::shell_integration;
+use crate::sidebar_anim::SidebarAnim;
 use crate::split_chrome;
 use crate::state_file;
 use crate::status;
@@ -105,6 +106,62 @@ pub enum MainMsg {
     ConfigProblems(u64, ProblemReport),
     /// 设置窗口（SwiftUI）发回的事件，JSON。
     SettingsEvent(String),
+    /// ⌘V 的图片在后台读完、存好了（[`Session::read_image_later`]）。
+    #[cfg(unix)]
+    ImageRead(ImageRead),
+}
+
+/// 后台读剪贴板图片、存文件的结果。`id` 对应 [`Session::image_pastes`] 里的那一次读。
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct ImageRead {
+    id: u64,
+    outcome: ImageOutcome,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+enum ImageOutcome {
+    /// 剪贴板里已经没有图片了（看类型和读之间换了内容），或者转不了。
+    Nothing,
+    /// 有图片，但不能粘贴（太大）。
+    Unusable(paste::PngError),
+    Saved(SavedImage),
+    /// 存不了（目录不对、磁盘满了）。
+    Failed(std::io::Error),
+}
+
+/// 后台存好的图片文件，交给 [`paste::PasteStore::saved`] 登记以前归它管：消息没送到（Session
+/// 已经没了，进程还在），或者送到了但没处理就丢掉了，析构时删掉文件，不留下没人登记的截图。
+#[cfg(unix)]
+#[derive(Debug)]
+struct SavedImage(Option<PathBuf>);
+
+#[cfg(unix)]
+impl SavedImage {
+    /// 交出路径，之后由调用方负责（登记进 [`paste::PasteStore`]）。
+    fn take(mut self) -> PathBuf {
+        self.0.take().expect("taken once")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SavedImage {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 正在后台读的一次图片（[`Session::read_image_later`]）。
+#[cfg(unix)]
+struct ImagePaste {
+    id: u64,
+    /// 发起时剪贴板的版本号。
+    change_count: Option<i64>,
+    /// 等着粘贴的 pane，按按下 ⌘V 的顺序，每个只记一次。
+    panes: Vec<PaneId>,
 }
 
 /// 粘贴确认回来时要不要发出去：用户选了粘贴，而且它的 tab 还是活动 tab（确认之前切走或者
@@ -246,6 +303,8 @@ struct WindowState {
     frame_wanted: Cell<bool>,
     /// 这一轮拖进来的文件（[`Session::file_dropped`]），tick 时一起粘贴。
     dropped: Vec<PathBuf>,
+    /// 透明背景暂时退回不透明：原生全屏，或者系统开了"减少透明度"（[`Session::set_force_opaque`]）。
+    force_opaque: bool,
 }
 
 pub struct Session {
@@ -303,6 +362,14 @@ pub struct Session {
     sidebar: SidebarState,
     /// 正在拖侧栏的分隔条。
     sidebar_drag: Option<SidebarDrag>,
+    /// 拖分隔条拖过了收起的界线：待收起，松手就收起（[`SidebarDrag::overshoot`]）。值是画出来
+    /// 的边缘比真实宽度再往里退多少（逻辑 pt），只用来画，`sidebar` 停在最小宽度。
+    sidebar_collapsing: Option<f32>,
+    /// 侧栏正在滑进滑出（⌃⌘S、开关、菜单切换时）；没在动时为 None。`sidebar` 已经是终点的
+    /// 状态，只有画帧时用到它（[`Session::sliding_chrome`]）。
+    sidebar_anim: Option<SidebarAnim>,
+    /// 系统设置的"减弱动态效果"（前端推送，[`Session::set_reduce_motion`]）：开着时侧栏直接到位。
+    reduce_motion: bool,
     /// 侧栏状态写到哪里（`state_file`），窗口建好时读一次（`attach_window`）。单元测试里是
     /// None，要用的测试自己给一个临时目录，不碰真实的 HOME。
     state_path: Option<PathBuf>,
@@ -363,6 +430,11 @@ pub struct Session {
     /// ⌘V 只有图片时存的临时 PNG（[`paste::PasteStore`]），退出时删掉。
     #[cfg(unix)]
     paste_store: paste::PasteStore,
+    /// 正在后台读的图片。同一份剪贴板内容（change_count 相同）只读一次。
+    #[cfg(unix)]
+    image_pastes: Vec<ImagePaste>,
+    #[cfg(unix)]
+    next_image_paste: u64,
 }
 
 impl CommandState for Session {
@@ -410,6 +482,9 @@ impl Session {
             font_size: loaded.config.font.size,
             sidebar: SidebarState::new(loaded.config.window.sidebar_width, false),
             sidebar_drag: None,
+            sidebar_collapsing: None,
+            sidebar_anim: None,
+            reduce_motion: false,
             state_path: if cfg!(test) {
                 None
             } else {
@@ -465,6 +540,10 @@ impl Session {
             dock_badge: None,
             #[cfg(unix)]
             paste_store: paste::PasteStore::new(),
+            #[cfg(unix)]
+            image_pastes: Vec::new(),
+            #[cfg(unix)]
+            next_image_paste: 0,
         }
     }
 
@@ -561,6 +640,25 @@ impl Session {
         self.tab_switched(previous);
     }
 
+    /// 新 pane 的内核：颜色和渲染器当前的主题一致，光标形状用配置的。没有内核后端时 None。
+    fn new_core(&self, grid: GridSize) -> Option<Box<dyn kelp_core::TerminalCore>> {
+        let factory = self.core_factory.as_ref()?;
+        let palette = self
+            .window
+            .as_ref()
+            .map(|w| w.renderer.theme().palette())
+            .unwrap_or_else(|| Theme::dark().palette());
+        let mut core = factory(&term_config(
+            grid,
+            self.clipboard_policy,
+            palette,
+            self.version,
+        ));
+        // 在子进程起来之前设好，第一帧就是配置的形状。
+        core.set_default_cursor_shape(self.config.cursor.style);
+        Some(core)
+    }
+
     /// 起一个 pane 的 shell（新 tab、分屏），`id` 是给它分好的号。没有内核后端、或者 shell
     /// 起不来时是 None。
     fn spawn_pane(
@@ -569,19 +667,7 @@ impl Session {
         grid: GridSize,
         cwd: Option<std::path::PathBuf>,
     ) -> Option<Pane> {
-        let factory = self.core_factory.as_ref()?;
-        // 终端的颜色和渲染器当前的主题一致。
-        let palette = self
-            .window
-            .as_ref()
-            .map(|w| w.renderer.theme().palette())
-            .unwrap_or_else(|| Theme::dark().palette());
-        let core = factory(&term_config(
-            grid,
-            self.clipboard_policy,
-            palette,
-            self.version,
-        ));
+        let core = self.new_core(grid)?;
         let gate = WakeupGate::default();
         let listener = ProxyListener {
             pane: id,
@@ -1111,9 +1197,9 @@ impl Session {
             return;
         }
         let palette = theme.palette();
-        self.effects
-            .push_window(w.id, WindowEffect::SetBackground(background_rgb(&theme)));
         w.renderer.set_theme(theme);
+        self.effects
+            .push_window(w.id, window_background(&w.renderer));
         w.tab_bar = None;
         w.status = None;
         for pane in self.panes.values() {
@@ -1286,13 +1372,25 @@ impl Session {
 
     /// ⌃⌘S、侧栏开关：折叠或展开，宽度不动，记进状态文件。tab 在上方时什么也不做（菜单项
     /// 这时是灰的，`When::TabsOnSide`）。
+    ///
+    /// 侧栏滑进滑出（`sidebar_anim`），网格马上 resize 到最终尺寸，PTY 只收到一次；还在滑时
+    /// 再按一次，从当前位置往回滑。系统开了减弱动态效果时直接到位。
     fn toggle_sidebar(&mut self) {
         if self.config.window.tab_position == TabPlacement::Top {
             return;
         }
-        self.sidebar_drag = None;
-        self.set_sidebar(self.sidebar.toggled());
-        self.save_sidebar();
+        if self.sidebar_collapsing.is_some() {
+            // 待收起时按：等于松手，从画出来的位置收起，宽度回到按下时的值。
+            self.end_sidebar_drag(true);
+        } else {
+            self.sidebar_drag = None;
+            let next = self.sidebar.toggled();
+            self.sidebar_anim = (!self.reduce_motion && self.window.is_some()).then(|| {
+                SidebarAnim::toward(self.sidebar_anim.as_ref(), !next.collapsed, Instant::now())
+            });
+            self.set_sidebar(next);
+            self.save_sidebar();
+        }
         // 开关换了位置（侧栏头部和网格上方那一条之间），指针下面换了东西。
         if let Some(pos) = self.pointer {
             self.hover(pos);
@@ -1319,11 +1417,32 @@ impl Session {
         }
     }
 
-    /// 松开分隔条（或者拖到一半失焦）：保留现在的宽度，变了就记进状态文件。
-    fn end_sidebar_drag(&mut self) {
+    /// 松开分隔条（`release` 为 true），或者拖到一半失焦、手势被取消：保留现在的宽度，变了就
+    /// 记进状态文件。待收起时松开才收起：从松手时画的位置滑过去（减弱动态效果时直接到位），
+    /// 宽度回到按下时的值；取消的话不收起，停在最小宽度。
+    fn end_sidebar_drag(&mut self, release: bool) {
         let Some(drag) = self.sidebar_drag.take() else {
             return;
         };
+        if let Some(over) = self.sidebar_collapsing.take()
+            && release
+        {
+            let now = Instant::now();
+            self.sidebar_anim = self
+                .window
+                .as_ref()
+                .filter(|_| !self.reduce_motion)
+                .map(|w| {
+                    let width = w.chrome.tab_strip.w;
+                    let shown = if width > 0.0 {
+                        (width - over) / width
+                    } else {
+                        0.0
+                    };
+                    SidebarAnim::starting_at(shown, false, now)
+                });
+            self.set_sidebar(drag.collapsed());
+        }
         // 只按了一下没拖动：值没变，不写。
         if drag.start() != self.sidebar {
             self.save_sidebar();
@@ -1600,12 +1719,18 @@ impl Session {
                 .set_bold_is_bright(self.config.text.bold_is_bright);
             self.redraw();
         }
-        // 光标闪烁的接线归 kelp-aa（光标逻辑在他那边），这里只记下变化。
         if changes.cursor {
-            debug!("cursor.blink is now {}", self.config.cursor.blink);
+            debug!(
+                "cursor.blink is now {}, cursor.style {:?}",
+                self.config.cursor.blink, self.config.cursor.style
+            );
             // 关掉时马上常亮、不再定时；打开时从亮开始。
             self.blink
                 .set_enabled(self.config.cursor.blink, Instant::now());
+            // 已经开着的 pane 也换；程序用 DECSCUSR 设过形状的由内核保留程序的。
+            for pane in self.panes.values() {
+                pane.set_default_cursor_shape(self.config.cursor.style);
+            }
             self.redraw();
         }
         // 主题每次都重新选：配置里的名字没变，主题文件的内容也可能变了。没变时 apply_theme
@@ -1615,8 +1740,9 @@ impl Session {
             self.theme_problems = resolved.problems;
             self.apply_theme(resolved.theme);
         }
-        // 失焦变暗的设置每帧读，重画一帧就用上了。
+        // 失焦变暗的设置每帧读，重画一帧就用上了。背景不透明度要交给渲染器，窗口跟着切换 opaque。
         if changes.window {
+            self.sync_background_opacity();
             self.redraw();
         }
         // tab_position 变了、sidebar_width 改了侧栏宽度（`reload_config` 里）都要重新划分窗口。
@@ -1779,11 +1905,9 @@ impl Session {
                 if let Some(path) = store.saved_for(snapshot.change_count) {
                     return Some(Clip::Saved(path));
                 }
-                // 太大也算读到了：不再换别的来源（选到图片就说明没有文字和文件），提示用户。
-                match host.clipboard_read_png() {
-                    Ok(png) => png.map(Clip::Png),
-                    Err(err) => Some(Clip::Unusable(err)),
-                }
+                // 不在这里读：只有 TIFF 时要转 PNG，大图要好几秒，交给后台线程。图片是最后一个
+                // 来源，读不到也没有别的可换。
+                Some(Clip::Image)
             }
         });
         let text = match read {
@@ -1792,18 +1916,12 @@ impl Session {
                 debug!("pasting {} files", paths.len());
                 paste::escape_paths(&paths)
             }
-            Some((_, Clip::Png(png))) => {
-                match self.save_pasted_image(snapshot.change_count, &png) {
-                    Some(path) => paste::escape_paths(&[path]),
-                    None => return,
-                }
+            Some((_, Clip::Image)) => {
+                self.read_image_later(snapshot.change_count);
+                return;
             }
             #[cfg(unix)]
             Some((_, Clip::Saved(path))) => paste::escape_paths(&[path]),
-            Some((_, Clip::Unusable(err))) => {
-                self.image_unusable(err);
-                return;
-            }
             None => {
                 debug!("nothing to paste in {:?}", snapshot.kinds);
                 return;
@@ -1827,29 +1945,115 @@ impl Session {
         self.active_pane().is_some_and(|pane| pane.exited.is_none())
     }
 
-    /// 剪贴板里只有图片：存成临时文件（同一份剪贴板内容只存一次）。存不了时提示，返回 None。
+    /// 剪贴板里只有图片：在后台线程上读出来（只有 TIFF 时转成 PNG）、存成临时文件，存好了
+    /// 回到主线程把路径粘贴进现在这个 pane（[`Session::image_read`]）。主线程不等：大图转换要
+    /// 好几秒（`docs/research/paste-image.md` §12）。
+    ///
+    /// 同一份剪贴板内容（`change_count` 相同）已经在读，就不再读一次，把这个 pane 也挂上，
+    /// 读完一起粘贴；同一个 pane 连按两次只粘贴一次。
     #[cfg(unix)]
-    fn save_pasted_image(&mut self, change_count: Option<i64>, png: &[u8]) -> Option<PathBuf> {
-        match self.paste_store.save_png(change_count, png) {
+    fn read_image_later(&mut self, change_count: Option<i64>) {
+        let Some(pane) = self.active_pane_id() else {
+            return;
+        };
+        if change_count.is_some()
+            && let Some(reading) = self
+                .image_pastes
+                .iter_mut()
+                .find(|p| p.change_count == change_count)
+        {
+            debug!("already reading this clipboard image");
+            if !reading.panes.contains(&pane) {
+                reading.panes.push(pane);
+            }
+            return;
+        }
+        let id = self.next_image_paste;
+        self.next_image_paste += 1;
+        let read = self.host.clipboard_png_reader();
+        let saver = self.paste_store.saver();
+        let main_tx = self.main_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("kelp-paste-image".into())
+            .spawn(move || {
+                let outcome = match read() {
+                    Ok(None) => ImageOutcome::Nothing,
+                    Err(err) => ImageOutcome::Unusable(err),
+                    Ok(Some(png)) => match saver.save(&png) {
+                        Ok(path) => ImageOutcome::Saved(SavedImage(Some(path))),
+                        Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+                            ImageOutcome::Unusable(paste::PngError::TooLarge {
+                                bytes: png.len() as u64,
+                            })
+                        }
+                        Err(err) => ImageOutcome::Failed(err),
+                    },
+                };
+                // 送不到（Session 已经没了）时消息丢掉，存好的文件由 SavedImage 删掉。
+                main_tx.send(MainMsg::ImageRead(ImageRead { id, outcome }));
+            });
+        match spawned {
+            Ok(_) => self.image_pastes.push(ImagePaste {
+                id,
+                change_count,
+                panes: vec![pane],
+            }),
+            Err(err) => warn!("could not start reading the clipboard image: {err}"),
+        }
+    }
+
+    /// 后台读完图片（[`Session::read_image_later`]）。粘贴进按过 ⌘V 的每个 pane，切到别的 tab
+    /// 了也一样；已经关了、子进程退出了的 pane 跳过。太大或者存不了时提示一次，等着的 pane
+    /// 全都不在了就不提示。
+    ///
+    /// 存好的文件总要登记，退出时才删得到。按发起时的版本号记：读的时候剪贴板已经换了内容
+    /// 的话，读到的可能是新的图，记在旧版本号下面也不会被错用，版本号只增不减，旧的不会再来。
+    #[cfg(unix)]
+    fn image_read(&mut self, read: ImageRead) {
+        let ImageRead { id, outcome } = read;
+        let Some(i) = self.image_pastes.iter().position(|p| p.id == id) else {
+            return;
+        };
+        let ImagePaste {
+            change_count,
+            panes,
+            ..
+        } = self.image_pastes.remove(i);
+        let saved = match outcome {
+            ImageOutcome::Saved(file) => {
+                let path = file.take();
+                self.paste_store.saved(change_count, path.clone());
+                Ok(path)
+            }
+            other => Err(other),
+        };
+        let live: Vec<PaneId> = panes
+            .into_iter()
+            .filter(|&id| self.panes.get(id).is_some_and(|p| p.exited.is_none()))
+            .collect();
+        if live.is_empty() {
+            debug!("the panes that pasted the image are gone");
+            return;
+        }
+        match saved {
             Ok(path) => {
-                debug!("pasting an image of {} bytes as a file", png.len());
-                Some(path)
+                debug!("pasting an image as a file into {} panes", live.len());
+                let text = paste::escape_paths(&[path]);
+                for pane in live {
+                    self.paste_text_into(pane, text.clone());
+                }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
-                self.image_unusable(paste::PngError::TooLarge {
-                    bytes: png.len() as u64,
-                });
-                None
-            }
-            Err(err) => {
+            Err(ImageOutcome::Unusable(err)) => self.image_unusable(err),
+            Err(ImageOutcome::Failed(err)) => {
                 warn!("could not save the pasted image: {err}");
                 self.notice(
                     NoticeKind::PasteFailed,
                     "Could not paste the image",
                     &err.to_string(),
                 );
-                None
             }
+            Err(ImageOutcome::Nothing) => debug!("no image in the clipboard after all"),
+            Err(ImageOutcome::Saved(_)) => unreachable!("a saved image is taken above"),
         }
     }
 
@@ -1881,12 +2085,8 @@ impl Session {
 
     /// 别的平台还没有存图的地方（[`paste::PasteStore`] 只在 unix 上）：只有图片时不粘贴。
     #[cfg(not(unix))]
-    fn save_pasted_image(&mut self, _change_count: Option<i64>, png: &[u8]) -> Option<PathBuf> {
-        debug!(
-            "pasting images is not supported here, ignored {} bytes",
-            png.len()
-        );
-        None
+    fn read_image_later(&mut self, _change_count: Option<i64>) {
+        debug!("pasting images is not supported here");
     }
 
     /// 文件拖进了窗口，一个文件调一次。同一轮事件里拖进来的攒起来，
@@ -1918,10 +2118,14 @@ impl Session {
     /// 把文字粘贴进活动 tab。程序没开 bracketed paste、内容又可能被当成命令执行时（见
     /// `kelp_core::paste_risk`），先挂一个确认 sheet，用户选了 Paste 才发出去。
     fn paste_text(&mut self, text: String) {
-        let Some(tab) = self.tabs.active() else {
-            return;
-        };
-        let Some(pane_id) = self.panes.focused_id(tab) else {
+        if let Some(pane) = self.active_pane_id() {
+            self.paste_text_into(pane, text);
+        }
+    }
+
+    /// 粘贴进 `pane_id`（不一定是活动的 pane：后台读完的图片回到发起时的 pane）。
+    fn paste_text_into(&mut self, pane_id: PaneId, text: String) {
+        let Some(tab) = self.panes.tab_of(pane_id) else {
             return;
         };
         let Some(pane) = self.panes.get(pane_id) else {
@@ -2114,8 +2318,65 @@ impl Session {
         }
     }
 
-    /// 画一帧。只能经 `render` 调（过了 GPU 那一关之后）。
+    /// 画一帧。只能经 `render` 调（过了 GPU 那一关之后）。侧栏正在滑时，这一帧按滑到一半的
+    /// 布局画（换进 `w.chrome`，画完换回来，点击照旧按终点的布局算），再要下一帧：Fifo 的
+    /// present 按显示器的刷新放行，所以动画跟着刷新率走，不用自己定时。
     fn paint(&mut self) {
+        let Some(sliding) = self.sliding_chrome(Instant::now()) else {
+            self.paint_frame();
+            return;
+        };
+        let w = self.window.as_mut().expect("sliding needs a window");
+        let target = std::mem::replace(&mut w.chrome, sliding);
+        self.paint_frame();
+        if let Some(w) = &mut self.window {
+            w.chrome = target;
+        }
+        // 待收起时画面跟着指针，指针动了才要下一帧。
+        if self.sidebar_anim.is_some() {
+            self.redraw();
+        }
+    }
+
+    /// 侧栏这一帧要画的布局（[`chrome::sliding`]）：动画中途，或者拖分隔条到了待收起（边缘按
+    /// 阻尼往里退，宽度不变）。都不是、动画已经放完（顺手清掉）、或者换成了没有侧栏的上方布局时
+    /// 为 None，按 `w.chrome` 画。
+    fn sliding_chrome(&mut self, now: Instant) -> Option<Chrome> {
+        let w = self.window.as_ref()?;
+        let shown = match (self.sidebar_collapsing, self.sidebar_anim) {
+            (Some(over), _) => {
+                let width = w.chrome.tab_strip.w;
+                if w.chrome.sidebar.is_none_or(|s| s.collapsed) || width <= 0.0 {
+                    return None;
+                }
+                ((width - over) / width).max(0.0)
+            }
+            (None, Some(anim)) => {
+                if anim.finished(now) || w.chrome.sidebar.is_none() {
+                    self.sidebar_anim = None;
+                    return None;
+                }
+                anim.shown(now)
+            }
+            (None, None) => return None,
+        };
+        let side = |collapsed| {
+            chrome::layout(&ChromeInput {
+                sidebar_collapsed: collapsed,
+                ..w.chrome_input
+            })
+        };
+        Some(chrome::sliding(
+            &w.chrome,
+            &side(false),
+            &side(true),
+            shown,
+            w.scale as f32,
+        ))
+    }
+
+    /// 按 `w.chrome` 画一帧。
+    fn paint_frame(&mut self) {
         debug_assert!(
             !self.window.as_ref().is_some_and(|w| w.gpu.lost()),
             "paint after the GPU device was lost"
@@ -2205,7 +2466,6 @@ impl Session {
         }
         let now = Instant::now();
         let mut frame = w.renderer.begin_frame();
-        frame.ui(&mut w.tab_ui);
         let blink = &self.blink;
         let text_on = blink.text_on(now);
         for &(id, rect) in &w.split_layout.panes {
@@ -2252,6 +2512,9 @@ impl Session {
         // 画在网格之上。
         frame.ui(&mut w.scroll_ui);
         frame.ui(&mut w.status_ui);
+        // tab 栏和侧栏最后画：侧栏滑进滑出时盖在网格上（右侧布局时网格不动），平时它们和
+        // 网格不重叠。
+        frame.ui(&mut w.tab_ui);
         let outcome = frame.present();
         if let FrameOutcome::Skipped(reason) = outcome {
             debug!("frame skipped: {reason:?}");
@@ -2315,6 +2578,7 @@ impl Session {
             // 只有拖动时才算一次布局。
             resizing_sidebar: self.sidebar_drag.is_some(),
             renaming: self.renaming_tab(),
+            collapsing_sidebar: self.sidebar_collapsing.is_some(),
             drag: self
                 .dragged_tab()
                 .zip(self.window.as_ref())
@@ -2379,6 +2643,7 @@ impl Session {
             renaming: self
                 .renaming_tab()
                 .and_then(|tab| self.tabs.iter().position(|t| t == tab)),
+            collapsing_sidebar: self.sidebar_collapsing.is_some(),
         }
     }
 
@@ -2434,7 +2699,12 @@ impl Session {
             let (x, _) = Self::logical(w, pos);
             let input = &w.chrome_input;
             let next = drag.moved(input.width, x, chrome::sidebar_limit(input));
+            let collapsing = drag.overshoot(input.width, x);
             self.set_sidebar(next);
+            if collapsing != self.sidebar_collapsing {
+                self.sidebar_collapsing = collapsing;
+                self.redraw();
+            }
             return;
         }
         // 拖 tab 时只管拖：不更新悬停、不查链接。
@@ -2553,7 +2823,17 @@ impl Session {
             w.chrome = chrome::layout(&w.chrome_input);
             w.resized_at = Instant::now();
             w.tab_bar = None;
+            if w.chrome.sidebar.is_none() {
+                self.sidebar_went_away();
+            }
         }
+    }
+
+    /// 布局里没有侧栏了（tab 换到了上方）：侧栏的动画不要了，拖到一半的分隔条按取消处理
+    /// （不收起，留下拖到的宽度）。不等下一帧画的时候、或者松手时才发现。
+    fn sidebar_went_away(&mut self) {
+        self.sidebar_anim = None;
+        self.end_sidebar_drag(false);
     }
 
     /// 标题栏几何可能在没有 `Resized` 的时候变：进出全屏的动画结束、窗口刚显示出来。
@@ -2583,9 +2863,13 @@ impl Session {
         if chrome == w.chrome {
             return;
         }
+        let gone = chrome.sidebar.is_none();
         w.chrome = chrome;
         w.tab_bar = None;
         self.grid_changed();
+        if gone {
+            self.sidebar_went_away();
+        }
     }
 
     /// 在 tab 栏的拖动区（不在 tab、×、+ 上）按下左键：单击拖动窗口，双击按系统设置缩放或
@@ -2777,6 +3061,8 @@ impl Session {
                     self.sidebar_toggled_at = Some(Instant::now());
                 }
                 Some(Hit::Grip) => {
+                    // 侧栏还在滑（展开快结束时就按住了分隔条）：停在终点，拖动从那里开始。
+                    self.sidebar_anim = None;
                     if let Some(w) = &self.window {
                         let (x, _) = Self::logical(w, pos);
                         self.sidebar_drag =
@@ -3228,7 +3514,7 @@ impl Session {
     /// 鼠标松开：按下和松开落在同一个 × 上才关 tab。双击 × 时第二次按下落在的是下一个 tab
     /// 的 ×，松开时对不上，不会连关两个；按下后拖出去再松开也算取消。
     fn release_click(&mut self) {
-        self.end_sidebar_drag();
+        self.end_sidebar_drag(true);
         self.end_split_drag();
         self.end_tab_drag();
         // 记的是 TabId 不是下标：按下和松开之间 tab 列表可能变了（比如别的 tab 退出关掉了），
@@ -3795,6 +4081,8 @@ impl Session {
             }
             MainMsg::SettingsEvent(json) => self.settings_event(&json),
             MainMsg::TerminateRequested => self.quit_asking(true),
+            #[cfg(unix)]
+            MainMsg::ImageRead(read) => self.image_read(read),
         }
     }
 }
@@ -3882,10 +4170,7 @@ impl Session {
                 }),
             )
         }?;
-        self.effects.push_window(
-            id,
-            WindowEffect::SetBackground(background_rgb(renderer.theme())),
-        );
+        self.effects.push_window(id, window_background(&renderer));
         // 侧栏的宽度和折叠状态：状态文件里有就用它，没有用配置的宽度。
         if let Some(path) = &self.state_path {
             self.sidebar = state_file::initial_sidebar(
@@ -3907,6 +4192,7 @@ impl Session {
         let status_ui = UiList::new(renderer.text_measurer());
         let scroll_ui = UiList::new(renderer.text_measurer());
         let split_ui = UiList::new(renderer.text_measurer());
+        self.sidebar_anim = None;
         self.window = Some(WindowState {
             id,
             renderer,
@@ -3939,6 +4225,7 @@ impl Session {
             sheets: Sheets::default(),
             frame_wanted: Cell::new(false),
             dropped: Vec::new(),
+            force_opaque: false,
         });
         Ok(())
     }
@@ -3988,6 +4275,7 @@ impl Session {
     /// 进程要退出了（系统退出时进程直接结束，Session 不会被 drop）：删掉 IPC 的 socket 文件、
     /// 命令行工具的目录和粘贴存的图片，放掉 pane（挂断子进程）。
     pub fn shutdown(&mut self) {
+        self.sidebar_anim = None;
         self.view_text.show(None);
         self.ipc = None;
         #[cfg(unix)]
@@ -4014,6 +4302,11 @@ impl Session {
         self.double_click = interval;
     }
 
+    /// 系统设置的"减弱动态效果"（辅助功能 → 显示）。开着时侧栏展开、收起不放动画。
+    pub fn set_reduce_motion(&mut self, reduce: bool) {
+        self.reduce_motion = reduce;
+    }
+
     /// 修饰键变了。
     pub fn set_modifiers(&mut self, mods: kelp_core::Modifiers) {
         self.mods = mods;
@@ -4029,6 +4322,36 @@ impl Session {
 
     pub fn set_app_active(&mut self, active: bool) {
         self.app_active = active;
+    }
+
+    /// 透明背景要不要暂时退回不透明（kelp-render.md §7.6）：窗口在原生全屏里，或者系统开了
+    /// "减少透明度"。前端每轮推，没变时什么也不做；变了就切换渲染器和窗口背景并重画。
+    pub fn set_force_opaque(&mut self, win: WindowId, on: bool) {
+        let Some(w) = self.window.as_mut().filter(|w| w.id == win) else {
+            return;
+        };
+        if w.force_opaque != on {
+            w.force_opaque = on;
+            self.sync_background_opacity();
+        }
+    }
+
+    /// 把生效的背景不透明度（配置的值，暂时退回不透明时是 1）交给渲染器；变了就让窗口跟着切换
+    /// opaque，并重画一帧。
+    fn sync_background_opacity(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        let want = if w.force_opaque {
+            1.0
+        } else {
+            self.config.window.background_opacity
+        };
+        if w.renderer.background_opacity() == want {
+            return;
+        }
+        w.renderer.set_background_opacity(want);
+        self.effects
+            .push_window(w.id, window_background(&w.renderer));
+        self.redraw();
     }
 
     /// 标题栏几何。平时只记下来：窗口尺寸、scale 变化时的重排和每轮 [`Session::tick`] 里的
@@ -4084,7 +4407,7 @@ impl Session {
             // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
             self.end_mouse_gesture(self.active_pane_id());
             self.tab_drag = None;
-            self.end_sidebar_drag();
+            self.end_sidebar_drag(false);
             for (held, release) in self.held_keys.release_all() {
                 if let Some(pane) = self.panes.get(held)
                     && pane.exited.is_none()
@@ -4817,12 +5140,11 @@ fn new_tab_cwd(
 enum Clip {
     Text(String),
     Paths(Vec<PathBuf>),
-    Png(Vec<u8>),
+    /// 有图片，到后台去读（[`Session::read_image_later`]）。
+    Image,
     /// 这份剪贴板里的图片已经存过，是这个文件（[`paste::PasteStore::saved_for`]）。
     #[cfg(unix)]
     Saved(PathBuf),
-    /// 有图片，但不能粘贴（太大）。
-    Unusable(paste::PngError),
 }
 
 /// 右键菜单是在哪里弹的（菜单项要作用在它上面，不一定是活动 tab）。
@@ -4964,6 +5286,8 @@ struct TabBarKey {
     resizing_sidebar: bool,
     /// 正在就地改名的 tab（不画它的标题）。
     renaming: Option<TabId>,
+    /// 待收起（侧栏压暗、中间显示提示）。
+    collapsing_sidebar: bool,
     /// 拖动中的 tab 和它现在画在哪里（其他 tab 的位置由它推出来）。
     drag: Option<(usize, Option<Rect>)>,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
@@ -5152,10 +5476,14 @@ fn chrome_colors(ui: &UiColors, focused: bool) -> UiColors {
     colors
 }
 
-/// 窗口背景色用终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。
-fn background_rgb(theme: &Theme) -> [u8; 3] {
-    let bg = theme.terminal.bg;
-    [bg.r, bg.g, bg.b]
+/// 窗口背景色用终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。不透明度用渲染器
+/// 实际画出来的（kelp-render.md §7.6）。
+fn window_background(renderer: &Renderer) -> WindowEffect {
+    let bg = renderer.theme().terminal.bg;
+    WindowEffect::SetBackground {
+        rgb: [bg.r, bg.g, bg.b],
+        opacity: renderer.background_alpha(),
+    }
 }
 
 /// 上次露出活动 tab 之后，活动 tab、tab 数和布局都没变。
@@ -6396,8 +6724,28 @@ mod tests {
         png: Option<Vec<u8>>,
         /// 读剪贴板里的图片时报这个错。
         png_error: Option<paste::PngError>,
+        /// 设了的话，后台读图要等它打开才返回（模拟转换很慢）。
+        png_gate: Option<Gate>,
         reads: Vec<Option<String>>,
         png_reads: usize,
+    }
+
+    /// 后台线程等在这里，测试打开它才放行。
+    #[derive(Clone, Default)]
+    struct Gate(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+    impl Gate {
+        fn open(&self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut open = self.0.0.lock().unwrap();
+            while !*open {
+                open = self.0.1.wait(open).unwrap();
+            }
+        }
     }
 
     struct FakeHost(Rc<std::cell::RefCell<FakeClipboard>>);
@@ -6433,13 +6781,21 @@ mod tests {
             self.0.borrow().files.clone()
         }
 
-        fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, paste::PngError> {
+        /// 读的是拿任务这一刻剪贴板里的图片。
+        fn clipboard_png_reader(&mut self) -> crate::host::PngReader {
             let mut clip = self.0.borrow_mut();
             clip.png_reads += 1;
-            match clip.png_error {
+            let result = match clip.png_error {
                 Some(err) => Err(err),
                 None => Ok(clip.png.clone()),
-            }
+            };
+            let gate = clip.png_gate.clone();
+            Box::new(move || {
+                if let Some(gate) = gate {
+                    gate.wait();
+                }
+                result
+            })
         }
 
         fn clipboard_write(&mut self, text: String) {
@@ -6929,6 +7285,170 @@ mod tests {
         assert_eq!(wanted, [WIN]);
     }
 
+    /// `[cursor] style`：新 pane 的内核一建好就拿到配置的形状；热重载时每个 tab 的每个 pane
+    /// 都换。程序用 DECSCUSR 设过形状的由内核保留（kelp-vt 的
+    /// `default_cursor_shape_applies_until_program_sets_one`），这里不重复测。
+    ///
+    /// 测不到的一处：`spawn_pane` 是否经过 `new_core`。`spawn_pane` 会起用户的默认 shell，测试里
+    /// 不调；假 pane 走的是 `spawn_fake`。这一处靠 `spawn_pane` 里只有 `new_core` 一条建内核的路，
+    /// 以及手动清单（settings-window.md 第 9 条：新开的 tab 也是设置的形状）。
+    #[test]
+    #[cfg(unix)]
+    fn cursor_style_reaches_new_and_open_panes() {
+        use crate::fake_core::{Call, FakeCore};
+        use kelp_core::CursorShape;
+
+        let calls: Arc<std::sync::Mutex<Vec<Call>>> = Arc::default();
+        let shared = calls.clone();
+        let mut config = Config::default();
+        config.cursor.style = CursorShape::Bar;
+        let factory: crate::setup::CoreFactory = Box::new(move |_| {
+            let mut core = FakeCore::default();
+            core.calls = shared.clone();
+            Box::new(core)
+        });
+        let app = Session::new(
+            Arc::new(NoWake),
+            Box::new(FakeHost(Rc::default())),
+            Some(factory),
+            config::Loaded {
+                config,
+                problems: Vec::new(),
+            },
+            "0.0.0",
+        );
+        let grid = GridSize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        };
+        assert!(app.new_core(grid).is_some());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [Call::DefaultCursorShape(CursorShape::Bar)]
+        );
+
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        let first = open_fake_tab(&mut app, "exec sleep 30", None);
+        let second = split_fake(&mut app, first.tab, "exec sleep 30");
+        let other = open_fake_tab(&mut app, "exec sleep 30", None);
+        let shapes = |t: &FakeTab| -> Vec<CursorShape> {
+            t.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|c| match c {
+                    Call::DefaultCursorShape(s) => Some(*s),
+                    _ => None,
+                })
+                .collect()
+        };
+        app.config.cursor.style = CursorShape::Underline;
+        app.apply_config(&reload::Changes {
+            cursor: true,
+            ..Default::default()
+        });
+        for t in [&first, &second, &other] {
+            assert_eq!(shapes(t), [CursorShape::Underline]);
+        }
+        // 别的设置变了不碰光标。
+        app.apply_config(&reload::Changes {
+            text: true,
+            ..Default::default()
+        });
+        for t in [&first, &second, &other] {
+            assert_eq!(shapes(t).len(), 1);
+        }
+    }
+
+    /// 背景不透明度热重载：渲染器、layer 和窗口背景一起在 1 和小于 1 之间来回切，并重画一帧。
+    /// layer 是真的 CAMetalLayer（不挂在窗口上），opaque 由 wgpu 按 alpha mode 设。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn background_opacity_reloads_without_restart() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let bg = h.app.window.as_ref().unwrap().renderer.theme().terminal.bg;
+        // 渲染器把 alpha 量化到 1/255
+        let q = |a: f32| (a * 255.0).round() / 255.0;
+        let mut backgrounds = Vec::new();
+        drain(&mut h.app, |_| {});
+        assert!(h._layer.isOpaque(), "默认 1 时 layer 是 opaque");
+        for (opacity, opaque) in [(0.8, false), (1.0, true), (0.5, false)] {
+            h.app.config.window.background_opacity = opacity;
+            h.app.apply_config(&reload::Changes {
+                window: true,
+                ..Default::default()
+            });
+            assert_eq!(h._layer.isOpaque(), opaque, "{opacity}");
+            let renderer = &h.app.window.as_ref().unwrap().renderer;
+            assert_eq!(renderer.background_alpha(), q(opacity));
+            let mut wanted = Vec::new();
+            h.app.take_frames_wanted(&mut wanted);
+            assert_eq!(wanted, [WIN], "{opacity}");
+            drain(&mut h.app, |effect| {
+                if let Effect::Window(WIN, WindowEffect::SetBackground { rgb, opacity }) = effect {
+                    backgrounds.push((rgb, opacity));
+                }
+            });
+        }
+        let rgb = [bg.r, bg.g, bg.b];
+        assert_eq!(backgrounds, [(rgb, q(0.8)), (rgb, 1.0), (rgb, q(0.5))]);
+
+        // 原生全屏或"减少透明度"：退回不透明；期间改配置不切换；恢复后用最新的配置
+        let mut sent = Vec::new();
+        let mut step = |h: &mut Offscreen, force: Option<bool>, opacity: f32| {
+            if let Some(on) = force {
+                h.app.set_force_opaque(WIN, on);
+            } else {
+                h.app.config.window.background_opacity = opacity;
+                h.app.apply_config(&reload::Changes {
+                    window: true,
+                    ..Default::default()
+                });
+            }
+            drain(&mut h.app, |effect| {
+                if let Effect::Window(WIN, WindowEffect::SetBackground { opacity, .. }) = effect {
+                    sent.push(opacity);
+                }
+            });
+            (
+                h._layer.isOpaque(),
+                h.app.window.as_ref().unwrap().renderer.background_alpha(),
+            )
+        };
+        assert_eq!(step(&mut h, Some(true), 0.0), (true, 1.0));
+        assert_eq!(
+            step(&mut h, Some(true), 0.0),
+            (true, 1.0),
+            "没变时不重复切换"
+        );
+        assert_eq!(step(&mut h, None, 0.7), (true, 1.0), "退回期间改配置");
+        assert_eq!(step(&mut h, Some(false), 0.0), (false, q(0.7)));
+        assert_eq!(sent, [1.0, q(0.7)]);
+        // 别的窗口 id 不管
+        h.app.set_force_opaque(WindowId(99), true);
+        assert!(!h._layer.isOpaque());
+
+        // 只改了别的 [window] 设置：不再发窗口背景
+        h.app.config.window.unfocused_split_opacity = 0.4;
+        h.app.apply_config(&reload::Changes {
+            window: true,
+            ..Default::default()
+        });
+        drain(&mut h.app, |effect| {
+            assert!(
+                !matches!(
+                    effect,
+                    Effect::Window(_, WindowEffect::SetBackground { .. })
+                ),
+                "{effect:?}"
+            );
+        });
+    }
+
     /// 改名作用于 tab：tab 里每个 pane 都显示这个名字，焦点换到哪个 pane 都一样。
     #[test]
     #[cfg(unix)]
@@ -7124,6 +7644,7 @@ mod tests {
         app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
         let fake = open_fake_tab(&mut app, "exec sleep 30", None);
         app.perform(Action::Paste);
+        finish_image_pastes(&mut app);
         app.perform(Action::Paste);
         let dir = tmp
             .path()
@@ -7149,12 +7670,18 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn a_too_large_image_is_reported() {
-        let clip =
-            clipboard_with(|c| c.png_error = Some(paste::PngError::TooLarge { bytes: 100 << 20 }));
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png_error = Some(paste::PngError::TooLarge { bytes: 100 << 20 });
+            c.png_gate = Some(gate.clone());
+        });
         let mut h = offscreen(session(&clip, Arc::new(NoWake)));
         let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
         drain(&mut h.app, |_| {});
         h.app.perform(Action::Paste);
+        assert_eq!(notices(&mut h.app), [], "told once the read is done");
+        gate.open();
+        finish_image_pastes(&mut h.app);
         assert_eq!(
             notices(&mut h.app),
             [(
@@ -7190,6 +7717,7 @@ mod tests {
         let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
         drain(&mut h.app, |_| {});
         h.app.perform(Action::Paste);
+        finish_image_pastes(&mut h.app);
         assert_eq!(
             notices(&mut h.app),
             [(
@@ -7214,6 +7742,7 @@ mod tests {
         let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
         drain(&mut h.app, |_| {});
         h.app.perform(Action::Paste);
+        finish_image_pastes(&mut h.app);
         let shown = notices(&mut h.app);
         assert_eq!(shown.len(), 1, "{shown:?}");
         assert_eq!(shown[0].0, "Could not paste the image");
@@ -7321,6 +7850,7 @@ mod tests {
         let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
         drain(&mut h.app, |_| {});
         h.app.perform(Action::Paste);
+        finish_image_pastes(&mut h.app);
         assert_eq!(
             notices(&mut h.app),
             [(
@@ -7331,6 +7861,195 @@ mod tests {
             )]
         );
         assert_eq!(fake.pasted(), Vec::<String>::new());
+    }
+
+    /// 等后台的图片粘贴都回来，处理掉（代替事件循环）。
+    #[cfg(unix)]
+    fn finish_image_pastes(app: &mut Session) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.process_main_queue();
+            if app.image_pastes.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for the image");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 只有图片的 ⌘V 在后台读，主线程不等。读完粘贴进发起时的 pane，中间切到别的 tab 也一样。
+    #[test]
+    #[cfg(unix)]
+    fn an_image_is_read_in_the_background_and_goes_to_its_pane() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG fake".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let first = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        assert_eq!(first.pasted(), Vec::<String>::new(), "not waited for");
+        let second = open_fake_tab(&mut app, "exec sleep 30", None);
+        assert_eq!(app.active_pane_id(), Some(second.pane));
+        gate.open();
+        finish_image_pastes(&mut app);
+        let pasted = first.pasted();
+        assert_eq!(pasted.len(), 1, "{pasted:?}");
+        assert!(pasted[0].contains("kelp-paste-"), "{pasted:?}");
+        assert_eq!(second.pasted(), Vec::<String>::new());
+    }
+
+    /// 同一份剪贴板内容在读的时候再按 ⌘V：不再读一次，只粘贴一次。剪贴板换了内容就另读一次，
+    /// 两次各自粘贴。
+    #[test]
+    #[cfg(unix)]
+    fn a_paste_while_the_same_image_is_read_is_not_repeated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG one".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().png_reads, 1);
+        {
+            let mut c = clip.borrow_mut();
+            c.change_count += 1;
+            c.png = Some(b"\x89PNG two".to_vec());
+        }
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().png_reads, 2, "new content is read again");
+        gate.open();
+        finish_image_pastes(&mut app);
+        let pasted = fake.pasted();
+        assert_eq!(pasted.len(), 2, "{pasted:?}");
+        assert_ne!(pasted[0], pasted[1]);
+    }
+
+    /// 同一份图片在读的时候，别的 pane 也按了 ⌘V：只读一次，每个 pane 都收到。先按的 pane 在
+    /// 读完之前退出了，后按的照样收到。
+    #[test]
+    #[cfg(unix)]
+    fn every_pane_that_pastes_the_same_image_gets_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG fake".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let first = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        let second = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        let third = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().png_reads, 1);
+        app.main_message(MainMsg::ChildExit(first.pane, None));
+        gate.open();
+        finish_image_pastes(&mut app);
+        assert_eq!(first.pasted(), Vec::<String>::new());
+        let pasted = second.pasted();
+        assert_eq!(pasted.len(), 1, "{pasted:?}");
+        assert_eq!(third.pasted(), pasted);
+    }
+
+    /// 存好的图片没交给 PasteStore 登记（结果送不回主线程，或者消息没处理就丢了）：删掉文件。
+    /// 登记过的不删。
+    #[test]
+    #[cfg(unix)]
+    fn an_unclaimed_saved_image_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lost = tmp.path().join("lost.png");
+        let kept = tmp.path().join("kept.png");
+        std::fs::write(&lost, b"png").unwrap();
+        std::fs::write(&kept, b"png").unwrap();
+        drop(MainMsg::ImageRead(ImageRead {
+            id: 0,
+            outcome: ImageOutcome::Saved(SavedImage(Some(lost.clone()))),
+        }));
+        assert!(!lost.exists());
+        let claimed = SavedImage(Some(kept.clone())).take();
+        assert_eq!(claimed, kept);
+        assert!(kept.exists());
+    }
+
+    /// 读完的时候发起粘贴的 pane 已经退出：不粘贴。存好的文件照样登记，退出时删掉。
+    #[test]
+    #[cfg(unix)]
+    fn an_image_read_for_an_exited_pane_is_dropped_and_cleaned_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG fake".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        app.main_message(MainMsg::ChildExit(fake.pane, None));
+        gate.open();
+        finish_image_pastes(&mut app);
+        assert_eq!(fake.pasted(), Vec::<String>::new());
+        let dir = tmp
+            .path()
+            .join(format!("Kelp/paste/{}", std::process::id()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "saved");
+        app.shutdown();
+        assert!(!dir.exists(), "removed on quit");
+    }
+
+    /// 读完发现图片太大，但发起粘贴的 pane 已经退出：不提示（用户已经不在那里了）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_too_large_image_for_an_exited_pane_is_not_reported() {
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png_error = Some(paste::PngError::TooLargeToConvert);
+            c.png_gate = Some(gate.clone());
+        });
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.perform(Action::Paste);
+        h.app.main_message(MainMsg::ChildExit(fake.pane, None));
+        gate.open();
+        finish_image_pastes(&mut h.app);
+        assert_eq!(notices(&mut h.app), []);
+    }
+
+    /// 读的时候剪贴板换了内容（读到的可能是新的图）：照样粘贴。再按 ⌘V 是新的版本号，重新读，
+    /// 不会拿到按旧版本号记下的文件。
+    #[test]
+    #[cfg(unix)]
+    fn an_image_read_while_the_clipboard_changed_is_pasted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Gate::default();
+        let clip = clipboard_with(|c| {
+            c.png = Some(b"\x89PNG fake".to_vec());
+            c.png_gate = Some(gate.clone());
+        });
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.paste_store = paste::PasteStore::in_dir(tmp.path(), std::process::id());
+        let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+        app.perform(Action::Paste);
+        clip.borrow_mut().change_count += 1;
+        gate.open();
+        finish_image_pastes(&mut app);
+        assert_eq!(fake.pasted().len(), 1);
+        app.perform(Action::Paste);
+        assert_eq!(clip.borrow().png_reads, 2, "read again");
+        finish_image_pastes(&mut app);
+        assert_eq!(fake.pasted().len(), 2);
     }
 
     /// 有文字也有图（Numbers 复制单元格）：贴文字，图片根本不读。
@@ -7517,6 +8236,320 @@ mod tests {
         top.perform(Action::ToggleSidebar);
         assert_eq!(top.sidebar, SidebarState::new(300.0, false));
         assert!(!top_path.exists());
+    }
+
+    /// 侧栏滑进滑出：切换时网格马上 resize 到最终尺寸，PTY 只收到一次，动画中途只平移，每帧
+    /// 再要一帧；放完后按最终的布局画、不再要帧。还在滑时再按一次，从当前位置往回滑；系统开了
+    /// 减弱动态效果时直接到位。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_sidebar_slides_with_one_resize() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen(app);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        let resizes = || {
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| matches!(c, crate::fake_core::Call::Resize(_)))
+                .count()
+        };
+        let frame_wanted = |app: &Session| {
+            let mut wins = Vec::new();
+            app.take_frames_wanted(&mut wins);
+            !wins.is_empty()
+        };
+        let pane_x = |app: &Session| {
+            let w = app.window.as_ref().unwrap();
+            w.split_layout.rect_of(fake.pane).unwrap().x
+        };
+        // 先把字形画好：字形还在 worker 里时渲染器也会要下一帧，和动画要的分不开。
+        let settle = |app: &mut Session| {
+            for _ in 0..100 {
+                app.render();
+                if !frame_wanted(app) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("frames never settled");
+        };
+        settle(&mut h.app);
+        let before = resizes();
+        let open_x = pane_x(&h.app);
+        assert!(open_x > 100.0, "{open_x}");
+
+        // 收起：网格马上是最终尺寸（左侧布局收起后从 x 0 开始），画出来的还在侧栏右边。
+        h.app.perform(Action::ToggleSidebar);
+        // 切换本身要的那一帧先收掉，下面看的是画完这一帧以后动画自己要的。
+        assert!(frame_wanted(&h.app));
+        h.app.render();
+        assert_eq!(resizes(), before + 1);
+        assert!(h.app.sidebar_anim.is_some());
+        let w = h.app.window.as_ref().unwrap();
+        assert_eq!(w.chrome.grid.x, 0.0, "hit tests use the final layout");
+        let x = pane_x(&h.app);
+        assert!(x > 0.0 && x <= open_x, "{x}");
+        assert!(
+            frame_wanted(&h.app),
+            "asks for the next frame while sliding"
+        );
+
+        // 中途再按：从当前位置往回走，不跳到收起的那一端再出发。
+        let now = Instant::now();
+        let shown = h.app.sidebar_anim.unwrap().shown(now);
+        h.app.perform(Action::ToggleSidebar);
+        let back = h.app.sidebar_anim.unwrap();
+        assert!((back.shown(now) - shown).abs() < 0.05, "{shown}");
+        assert!(!back.finished(now));
+
+        // 放完：清掉动画，按最终的布局画，不再要帧；PTY 一共 resize 两次（两次切换各一次）。
+        let done = now + crate::sidebar_anim::DURATION;
+        assert!(h.app.sliding_chrome(done).is_none());
+        assert!(h.app.sidebar_anim.is_none());
+        // tick 里应用新网格时会要一帧，先收掉。
+        h.app.tick(Instant::now());
+        frame_wanted(&h.app);
+        h.app.render();
+        assert_eq!(pane_x(&h.app), open_x);
+        assert!(!frame_wanted(&h.app));
+        assert_eq!(resizes(), before + 2);
+
+        // 减弱动态效果：直接到位。
+        h.app.set_reduce_motion(true);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(h.app.sidebar_anim.is_none());
+        frame_wanted(&h.app);
+        h.app.render();
+        assert_eq!(pane_x(&h.app), 0.0);
+        assert!(!frame_wanted(&h.app));
+        assert_eq!(resizes(), before + 3);
+    }
+
+    /// 滑动中途网格的位置：左侧布局的 x、y 都在两端之间走（y 不在第一帧就跳到终点）；右侧
+    /// 布局网格的 x、y 都不动，侧栏盖在网格上滑。大小一直是终点的。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_grid_moves_smoothly_while_the_sidebar_slides() {
+        let between = |v: f32, a: f32, b: f32| a.min(b) < v && v < a.max(b);
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let clip = clipboard();
+            let mut app = session(&clip, Arc::new(NoWake));
+            app.config.window.tab_position = placement;
+            let mut h = offscreen_at(app, (1000, 600), 1.0);
+            open_fake_tab(&mut h.app, "exec sleep 30", None);
+            let grid = |app: &Session| app.window.as_ref().unwrap().chrome.grid;
+            for collapse in [true, false] {
+                let case = format!("{placement:?} collapse {collapse}");
+                let from = grid(&h.app);
+                let t0 = Instant::now();
+                h.app.perform(Action::ToggleSidebar);
+                assert_eq!(h.app.sidebar.collapsed, collapse, "{case}");
+                let to = grid(&h.app);
+                let half = crate::sidebar_anim::DURATION / 2;
+                let mid = h.app.sliding_chrome(t0 + half).expect(&case).grid;
+                assert_eq!((mid.w, mid.h), (to.w, to.h), "{case}");
+                if placement == TabPlacement::Left {
+                    assert_ne!(from.y, to.y, "{case}");
+                    assert!(between(mid.y, from.y, to.y), "{case}: {mid:?}");
+                    assert!(between(mid.x, from.x, to.x), "{case}: {mid:?}");
+                } else {
+                    assert_eq!((from.x, from.y), (to.x, to.y), "{case}");
+                    assert_eq!((mid.x, mid.y), (to.x, to.y), "{case}");
+                }
+                // 放完：清掉动画，下一次切换从头开始。
+                assert!(h.app.sliding_chrome(t0 + 4 * half).is_none(), "{case}");
+            }
+        }
+    }
+
+    /// 侧栏还在滑时按住终点布局的分隔条：动画停在终点，拖动从那里开始。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn pressing_the_grip_while_sliding_starts_a_drag() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+        // 先直接收起（减弱动态效果），再展开：展开的动画还在放。
+        h.app.set_reduce_motion(true);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(h.app.sidebar.collapsed);
+        h.app.set_reduce_motion(false);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(h.app.sidebar_anim.is_some());
+        let g = {
+            let w = h.app.window.as_ref().unwrap();
+            tab_layout(w, h.app.tabs.len(), h.app.tabs.active_index()).grip
+        };
+        assert!(g.w > 0.0);
+        let at = (f64::from(g.x + g.w / 2.0), f64::from(g.y + g.h / 2.0));
+        h.app.pointer_moved(WIN, at);
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+        assert!(h.app.sidebar_anim.is_none());
+        assert!(h.app.sidebar_drag.is_some());
+    }
+
+    /// 拖分隔条过了收起的界线：先是待收起（宽度停在最小值、网格不 resize、侧栏压暗），松手才
+    /// 收起，从松手时画的位置滑过去；拖回界线以内就取消。失焦按没收起处理，停在最小宽度；减弱
+    /// 动态效果时松手直接到位。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn dragging_past_the_threshold_collapses_on_release() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.toml");
+        app.state_path = Some(path.clone());
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        let resizes = || {
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| matches!(c, crate::fake_core::Call::Resize(_)))
+                .count()
+        };
+        let move_to = |app: &mut Session, x: f32| {
+            app.pointer_moved(WIN, (f64::from(x), 300.0));
+        };
+        let press = |app: &mut Session, pressed| {
+            app.mouse_button(WIN, Some(kelp_core::MouseButton::Left), pressed, None);
+        };
+        // 在分隔条上按下，拖到最窄（还没过界）。
+        let grab = |app: &mut Session| {
+            let g = {
+                let w = app.window.as_ref().unwrap();
+                tab_layout(w, app.tabs.len(), app.tabs.active_index()).grip
+            };
+            assert!(g.w > 0.0);
+            app.pointer_moved(
+                WIN,
+                (f64::from(g.x + g.w / 2.0), f64::from(g.y + g.h / 2.0)),
+            );
+            press(app, true);
+            move_to(app, 150.0);
+            assert_eq!(app.sidebar, SidebarState::new(chrome::MIN_SIDEBAR, false));
+            assert_eq!(app.sidebar_collapsing, None);
+            app.render();
+        };
+        let start = h.app.sidebar;
+        grab(&mut h.app);
+        let before = resizes();
+
+        // 过界：不收起、不 resize，处在待收起；画出来的边缘比最小宽度再往里退一点。宽度没变，
+        // 也要重画出提示。
+        let frame_wanted = |app: &Session| {
+            let mut wins = Vec::new();
+            app.take_frames_wanted(&mut wins);
+            !wins.is_empty()
+        };
+        frame_wanted(&h.app);
+        move_to(&mut h.app, 60.0);
+        assert!(frame_wanted(&h.app));
+        assert_eq!(h.app.sidebar, SidebarState::new(chrome::MIN_SIDEBAR, false));
+        let over = h.app.sidebar_collapsing.expect("collapsing");
+        assert!(over > 0.0, "{over}");
+        assert!(h.app.tab_bar_model().collapsing_sidebar);
+        h.app.render();
+        assert_eq!(resizes(), before);
+        let drawn = h.app.sliding_chrome(Instant::now()).expect("drawn sliding");
+        let edge = drawn.tab_strip.x + drawn.tab_strip.w;
+        assert!((edge - (chrome::MIN_SIDEBAR - over)).abs() <= 1.0, "{edge}");
+
+        // 拖回界线以内：取消，按真实的布局画。
+        move_to(&mut h.app, 150.0);
+        assert_eq!(h.app.sidebar_collapsing, None);
+        assert!(!h.app.tab_bar_model().collapsing_sidebar);
+        assert!(h.app.sliding_chrome(Instant::now()).is_none());
+
+        // 再过界后松手：收起（宽度回到按下时的），从松手时画的位置滑过去，PTY 只 resize 一次。
+        move_to(&mut h.app, 60.0);
+        let shown = (chrome::MIN_SIDEBAR - over) / chrome::MIN_SIDEBAR;
+        let now = Instant::now();
+        press(&mut h.app, false);
+        assert_eq!(h.app.sidebar, SidebarState::new(start.width, true));
+        assert_eq!(h.app.sidebar_collapsing, None);
+        let anim = h.app.sidebar_anim.expect("collapse animation");
+        assert!((anim.shown(now) - shown).abs() < 0.05, "{shown}");
+        assert!(state_file::load(&path).sidebar_collapsed);
+        assert_eq!(state_file::load(&path).sidebar_width, Some(start.width));
+        h.app.render();
+        assert_eq!(resizes(), before + 1);
+
+        // 拖到待收起时失焦：不收起，停在最小宽度。
+        h.app.set_reduce_motion(true);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(!h.app.sidebar.collapsed);
+        grab(&mut h.app);
+        move_to(&mut h.app, 60.0);
+        assert!(h.app.sidebar_collapsing.is_some());
+        h.app.focus_changed(WIN, false);
+        assert_eq!(h.app.sidebar, SidebarState::new(chrome::MIN_SIDEBAR, false));
+        assert_eq!(h.app.sidebar_collapsing, None);
+        assert!(h.app.sidebar_anim.is_none());
+        assert_eq!(
+            state_file::load(&path).sidebar_width,
+            Some(chrome::MIN_SIDEBAR)
+        );
+
+        // 减弱动态效果：松手直接收起，没有动画。
+        h.app.focus_changed(WIN, true);
+        grab(&mut h.app);
+        move_to(&mut h.app, 60.0);
+        press(&mut h.app, false);
+        assert!(h.app.sidebar.collapsed);
+        assert!(h.app.sidebar_anim.is_none());
+
+        // 待收起时按 ⌃⌘S：等于松手，收起，宽度回到按下时的值（不是拖到的最小宽度）；再展开
+        // 时不带着提示。
+        h.app.set_sidebar(SidebarState::new(300.0, false));
+        grab(&mut h.app);
+        move_to(&mut h.app, 60.0);
+        h.app.perform(Action::ToggleSidebar);
+        assert_eq!(h.app.sidebar, SidebarState::new(300.0, true));
+        assert_eq!(h.app.sidebar_collapsing, None);
+        assert_eq!(state_file::load(&path).sidebar_width, Some(300.0));
+        h.app.perform(Action::ToggleSidebar);
+        assert_eq!(h.app.sidebar, SidebarState::new(300.0, false));
+        assert!(!h.app.tab_bar_model().collapsing_sidebar);
+        assert!(h.app.sliding_chrome(Instant::now()).is_none());
+
+        // 拖到待收起时配置热重载把 tab 换到上方：按取消处理，松手也不收起。
+        grab(&mut h.app);
+        move_to(&mut h.app, 60.0);
+        h.app.config.window.tab_position = TabPlacement::Top;
+        h.app.relayout_if_changed();
+        assert_eq!(h.app.sidebar_collapsing, None);
+        assert!(h.app.sidebar_drag.is_none());
+        press(&mut h.app, false);
+        assert_eq!(h.app.sidebar, SidebarState::new(chrome::MIN_SIDEBAR, false));
+        assert!(!state_file::load(&path).sidebar_collapsed);
+    }
+
+    /// 换成上方布局：侧栏没了，动画马上清掉，不等下一帧。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn moving_the_tabs_to_the_top_drops_the_animation() {
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.config.window.tab_position = TabPlacement::Left;
+        let mut h = offscreen_at(app, (1000, 600), 1.0);
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.perform(Action::ToggleSidebar);
+        assert!(h.app.sidebar_anim.is_some());
+        h.app.config.window.tab_position = TabPlacement::Top;
+        h.app.relayout_if_changed();
+        assert!(h.app.sidebar_anim.is_none());
     }
 
     /// 菜单的 Enter/Exit Full Screen 照前端推来的标题栏几何回答；没有窗口时不算全屏。

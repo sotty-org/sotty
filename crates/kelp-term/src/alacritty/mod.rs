@@ -68,6 +68,8 @@ pub struct AlacrittyTerminal {
     /// 最近一次写入快照的序号，和 `RenderSnapshot::source` 对照
     seq: u64,
     term: Term<Listener>,
+    /// 交给 `term` 的配置，改默认光标形状时整份重新交进去（`Term::set_options`）。
+    config: Config,
     parser: Processor<StdSyncHandler>,
     listener: Listener,
     size: GridSize,
@@ -102,11 +104,16 @@ impl AlacrittyTerminal {
             ..Config::default()
         };
         let listener = Listener::default();
-        let term = Term::new(term_config, &Size::from(config.size), listener.clone());
+        let term = Term::new(
+            term_config.clone(),
+            &Size::from(config.size),
+            listener.clone(),
+        );
         AlacrittyTerminal {
             id: new_terminal_id(),
             seq: 0,
             term,
+            config: term_config,
             parser: Processor::new(),
             listener,
             size: config.size,
@@ -519,6 +526,32 @@ impl TerminalCore for AlacrittyTerminal {
 
     fn set_palette(&mut self, palette: &Palette) {
         self.base = palette.clone();
+    }
+
+    /// 和 kelp-vt 有一处不同：alacritty 处理 `?12h`、`?12l`（闪烁）时，会把当时的默认样式记成程序设的
+    /// 样式（`cursor_style.get_or_insert(default)`），之后改默认形状对这个 pane 不再生效，要等
+    /// DECSCUSR 0 或 RIS。联调用的后端，不绕开。
+    fn set_default_cursor_shape(&mut self, shape: CursorShape) {
+        let shape = match shape {
+            CursorShape::Block => ACursorShape::Block,
+            CursorShape::Underline => ACursorShape::Underline,
+            CursorShape::Bar => ACursorShape::Beam,
+        };
+        if self.config.default_cursor_style.shape == shape {
+            return;
+        }
+        let before = self.cursor().shape;
+        self.config.default_cursor_style.shape = shape;
+        self.term.set_options(self.config.clone());
+        // set_options 会排一个 Title 或 ResetTitle 事件（标题没变），丢掉；其他的留给下一次 pump。
+        let mut queued = Vec::new();
+        self.listener.take(&mut queued);
+        queued.retain(|e| !matches!(e, Event::Title(_) | Event::ResetTitle));
+        self.pending.extend(queued);
+        if self.cursor().shape != before {
+            self.events.push(TermEvent::CursorShapeChanged);
+            self.events.push(TermEvent::Damage);
+        }
     }
 
     /// 联调用的后端只清选区和 scrollback，不区分提示符、不删光标行以上的行。alt screen 上和
