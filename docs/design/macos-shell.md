@@ -326,7 +326,23 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - selectedRange 原样传 UTF-16 的值，由 Rust 换成字节偏移：越界的截到末尾，NSNotFound 时插入点在末尾，落在代理对中间的往前取整。replacementRange 不传，因为终端里没有可以替换的已提交文本。
   - commit 的文字原样写给 pane：换行就是回车，不加 bracketed paste。【事实】Ghostty 也是这样：`insertText` 把提交的文字当作按键发出（SurfaceView_AppKit.swift:2120-2123，Ghostty 765ea37a），编码器在 legacy 和 kitty 模式下都直接写 UTF-8（key_encode.zig:549、197-200）。kelp-vt 的 `encode_text` 也是原样写，所以没有差异要登记。
   - IME_CANCEL：Rust 已经清掉了预编辑。约定 Swift 在 discardMarkedText 期间忽略输入法同步回调的 setMarkedText 和 insertText，对应 winit 前端的 `ime_suppressed`。
-- 之后：菜单命令（含 `key_is_binding`）、文本查询。
+- 【草案】第四组：菜单、右键菜单、就地改名、文本查询（ABI 版本 4；待 kelp-f6、kelp-e2 确认）。
+  - `kelp_app_menu_spec(app)` 返回菜单栏的 JSON，Rust 分配，用完调新增的 `kelp_string_free`。只放带 ⌘ 的快捷键，Rust 先滤掉不带 ⌘ 的（Shift+PageUp 由 `kelp_window_key` 匹配）。
+  - 菜单项选中调 `kelp_app_command(app, id, repeat, key_window_elsewhere)`，`validateMenuItem` 里调 `kelp_app_validate_command(app, id, key_window_elsewhere, &title)`，标题和能不能用一次问完。"在前面的是别的窗口"由 Swift 判断、作为参数传进来，Rust 按 `commands::elsewhere` 决定执行、关掉 key window 还是不执行（和 winit 前端一样）。`kelp_app_command` 只往队列发 `MainMsg::Command`，任何回调里都能调。
+  - ⌘Q 改走 `kelp_app_command`，不再直接调 `NSApp.terminate`：和别的菜单项一条路，按住 ⌘Q 的自动重复由 Rust 滤掉，问过以后发 `QUIT`，这时 `kelp_app_should_terminate` 返回 NOW。Dock 的 Quit、注销照旧走 `kelp_app_should_terminate`。第二组的头文件注释一起改了。
+  - 右键菜单：`POPUP_MENU` 的数据是 `kelp_popup_menu_s{x, y, json}`，每项带 `enabled`（弹出时按 `context_menu::enabled` 算好），Swift 不再回调。选中调 `kelp_window_context_command(win, id)`，只发消息。Swift 不能在效果回调里同步弹出：popUp 转嵌套 run loop，期间的效果要等它返回才派发，终端停止刷新。
+  - 就地改名：`BEGIN_INLINE_EDIT` 的数据是指向 `kelp_inline_edit_s{id, rect, font_size, font_weight, text}` 的指针（64 字节，按值放进 union 会把 `kelp_effect_s` 从 48 撑到 72），`END_INLINE_EDIT` 是 `{id, keep}`。结束时 `kelp_inline_edit_ended(win, id, text 或 NULL)`，只发消息。
+  - 文本查询：`kelp_window_has_selection`、`kelp_window_selection_text`、`kelp_window_visible_text`，对应 appcore 的 `ViewText`，给 Services 和无障碍用。草案里的 `selected_range`、`text_in_range` 不做：第三组的 NSTextInputClient 不需要它们（Swift 自己记 marked text）。
+  - 不加 `key_is_binding`：
+    - 【事实】macOS 命令表里带 ⌘ 的快捷键都在菜单上（Quit 经 `quit` 字段）；不带 ⌘ 的只有 Shift+PageUp、Shift+PageDown，到 keyDown 由 `Session::key` 匹配（`commands.rs`）。
+    - 【事实】变灰的菜单项照样吃掉它的 key equivalent（kelp-platform `menu.rs` 的模块注释，回归测试在 `tests/macos_menu.rs`）。菜单没匹配上的 ⌘ 键落到 keyDown，由 `Session::key` 判断是交给终端还是吞掉。
+    - 【推断】Ghostty 要 `key_is_binding`，是因为它的快捷键可以绑到任意组合（包括不在菜单上的 ⌃ 组合），要抢在输入法和 AppKit 的 doCommand 前面。Kelp 的快捷键现在不能配置，没有这个需求，等可以配置时再加。
+  - Swift 建菜单照 kelp-platform 的 `macos/menu.rs`：
+    - 应用菜单：About（`orderFrontStandardAboutPanel:`）、分隔线、`app_items` 加分隔线（空就不加）、Services（`NSApp.servicesMenu`）、分隔线、Hide（⌘H）、Hide Others（⌥⌘H）、Show All、分隔线、Quit。
+    - `role` 为 window 的菜单：前面加 Minimize（⌘M）、Zoom、分隔线，后面加分隔线、Bring All to Front，设成 `NSApp.windowsMenu`。
+    - 主菜单是 NSMenu 的子类，重写 `performKeyEquivalent:`，交给 super 之前先暂时清掉这几类项的 key equivalent，super 返回后装回：和按键只差 Shift 的项（AppKit 不比 Shift，⌘⇧↩ 会连 ⌘↩ 一起拿走）；没在编辑文字时的 Undo、Redo（否则变灰的 Undo 会吃掉终端的 ⌘Z）；正在编辑文字时只带 ⌘ 的方向键项（⌘↑ 等留给输入框）。
+    - 正在编辑文字（first responder 是 NSText）时，只带 ⌘ 的 C、V、X、A 项改发 `copy:`、`paste:`、`cut:`、`selectAll:` 给响应链，不调 `kelp_app_command`，validate 也直接返回 true。
+    - Undo、Redo 从输入框沿响应链找 `undo:`、`redo:`（输入框自己不实现，直接发会抛 unrecognized selector），能不能用看它的 undoManager。
 
 参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Kelp 版本的骨架，函数名都带 `kelp_` 前缀。
 

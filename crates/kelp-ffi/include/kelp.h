@@ -10,8 +10,9 @@
  * - 效果（host.effect）在 kelp_* 调用末尾派发，这时可以同步调回 kelp_*。调回产生的效果排在
  *   队尾，由同一次派发接着取完，不会嵌套派发。
  * - 同步回调（clipboard_*）在 Rust 借用内部状态期间调用：里面不能调回 kelp_*，也不能转
- *   run loop。debug 构建检测到就 panic。kelp_dialog_result 和 kelp_sheet_ended 例外：它们只往
- *   队列里发消息，任何回调里都可以调。
+ *   run loop。debug 构建检测到就 panic。只往队列里发消息的几个例外，任何回调里都可以调：
+ *   kelp_dialog_result、kelp_sheet_ended、kelp_app_command、kelp_window_context_command、
+ *   kelp_inline_edit_ended，以及 kelp_string_free。
  * - 传进来的指针（字符串、结构体）只在这次调用期间有效，Rust 要用会自己拷贝。效果里的指针只在
  *   这次 effect 回调期间有效。
  * - 枚举值和结构体只追加、不重排。改了 ABI 就加 KELP_ABI_VERSION。
@@ -29,7 +30,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 3
+#define KELP_ABI_VERSION 4
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -43,7 +44,7 @@ typedef struct kelp_window_s *kelp_window_t; /* 一个窗口（NSView + surface�
  * - 效果里的、clipboard_write 收到的：借用，只在这次回调期间有效；
  * - host 的 clipboard_read_* 返回的：Swift 用 malloc 分配，Rust 用完调 host.free_string；
  *   没有内容一律返回 {NULL, 0}；
- * - kelp_* 返回的（以后的文本查询）：Rust 分配，Swift 用完调 kelp_string_free。
+ * - kelp_* 返回的（kelp_app_menu_spec、文本查询）：Rust 分配，Swift 用完调 kelp_string_free。
  */
 /* kelp_string_s: size 16, align 8; ptr 0, len 8 */
 typedef struct {
@@ -120,7 +121,11 @@ typedef enum {
     /* 窗口：在标题栏的拖动区按下了。要在这次 mouseDown 的处理里同步做
      * （performWindowDragWithEvent: 或按系统设置缩放）。 */
     KELP_EFFECT_TITLEBAR_PRESS = 19,
-    KELP_EFFECT_POPUP_MENU = 20,       /* 预留 */
+    /* 窗口：弹右键菜单。data.popup_menu：位置和项（见 kelp_popup_menu_s）。不要在效果回调里
+     * 同步弹：popUp 会转嵌套的 run loop，期间 tick 产生的效果（包括 REQUEST_FRAME）要等它返回
+     * 才派发，终端停止刷新。先拷下数据，在这次 kelp_* 调用返回后弹（RunLoop.main.perform 或
+     * DispatchQueue.main.async）。选中了调 kelp_window_context_command，没选不用回报。 */
+    KELP_EFFECT_POPUP_MENU = 20,
     /* 窗口：挂一个 sheet。data.dialog：id 和 JSON（见 kelp_dialog_s）。一个窗口同时只发一个，
      * 收起时一定要回报一次：确认框调 kelp_dialog_result，提示调 kelp_sheet_ended。挂不上
      * （窗口不在了）也当场回报（确认框按取消），就在这次效果回调里调。 */
@@ -128,8 +133,13 @@ typedef enum {
     /* 窗口：收起正在显示的这个确认框。data.id。Rust 已经当它按取消收起了，Swift 只管
      * endSheet；之后完成回调里照常调 kelp_dialog_result 也没关系（id 已经过期）。 */
     KELP_EFFECT_DISMISS_DIALOG = 22,
-    KELP_EFFECT_BEGIN_INLINE_EDIT = 23, /* 预留 */
-    KELP_EFFECT_END_INLINE_EDIT = 24,  /* 预留 */
+    /* 窗口：就地改 tab 的名字。data.inline_edit（指针，见 kelp_inline_edit_s）。结束时一定要
+     * 调一次 kelp_inline_edit_ended（END_INLINE_EDIT 的 keep 为 false 时除外）。 */
+    KELP_EFFECT_BEGIN_INLINE_EDIT = 23,
+    /* 窗口：结束就地编辑。data.inline_edit_end。keep：照常提交（结果照常经
+     * kelp_inline_edit_ended 回报）；否则直接去掉输入框，不回报（tab 被关了）。id 对不上或者
+     * 已经结束了就什么也不做。 */
+    KELP_EFFECT_END_INLINE_EDIT = 24,
     KELP_EFFECT_CLOSE_WINDOW = 25,     /* 预留，多窗口（4b）时用 */
 } kelp_effect_tag_e;
 
@@ -183,6 +193,42 @@ typedef struct {
     kelp_string_s json;
 } kelp_dialog_s;
 
+/*
+ * POPUP_MENU 的数据。x、y 是点，原点在 view 左上角（菜单的左上角放在这里）。json 是 UTF-8 的
+ * JSON 数组，每项是下面两种之一：
+ *   {"kind": "command", "id": 3, "title": "Copy", "shortcut": <shortcut> 或 null, "enabled": true}
+ *   {"kind": "separator"}
+ * shortcut 的格式见 kelp_app_menu_spec，只用来显示（菜单弹出期间按键由菜单跟踪处理）。
+ * 弹出时的状态已经算进 enabled 了：autoenablesItems 设成 false，不用再问 Rust。
+ */
+/* kelp_popup_menu_s: size 32, align 8; x 0, y 8, json 16 */
+typedef struct {
+    double x;
+    double y;
+    kelp_string_s json;
+} kelp_popup_menu_s;
+
+/*
+ * BEGIN_INLINE_EDIT 的数据：在 rect（tab 标题文字所在的矩形）上叠一个输入框，预填 text、
+ * 全选。字体是系统 UI 字体，font_size pt、NSFontWeight 为 font_weight，和 Rust 画的 tab 标题
+ * 一样。Return、Tab 提交，Esc 取消，点了别处（输入框失去 first responder）提交。text 可能
+ * 带路径、主机名，Swift 不要写进日志。行为照 kelp-platform 的 macos/inline_field.rs。
+ */
+/* kelp_inline_edit_s: size 64, align 8; id 0, rect 8, font_size 40, font_weight 44, text 48 */
+typedef struct {
+    uint64_t id;
+    kelp_rect_s rect;
+    float font_size;
+    float font_weight;
+    kelp_string_s text;
+} kelp_inline_edit_s;
+
+/* kelp_inline_edit_end_s: size 16, align 8; id 0, keep 8 */
+typedef struct {
+    uint64_t id;
+    bool keep;
+} kelp_inline_edit_end_s;
+
 /* kelp_effect_s: size 48, align 8; tag 0, data 8 */
 typedef struct {
     uint32_t tag; /* kelp_effect_tag_e */
@@ -197,6 +243,9 @@ typedef struct {
         bool ok;
         kelp_dialog_s dialog;
         uint64_t id;
+        kelp_popup_menu_s popup_menu;
+        const kelp_inline_edit_s *inline_edit; /* 只在这次回调期间有效 */
+        kelp_inline_edit_end_s inline_edit_end;
     } data;
 } kelp_effect_s;
 
@@ -300,8 +349,9 @@ typedef enum {
 } kelp_terminate_e;
 
 /*
- * applicationShouldTerminate: 里调，返回值照着回 NSApplicationTerminateReply。⌘Q（菜单的
- * Quit 调 NSApp.terminate）、Dock 的 Quit、注销都走这里。
+ * applicationShouldTerminate: 里调，返回值照着回 NSApplicationTerminateReply。Dock 的 Quit、
+ * 注销、关机走这里。⌘Q 不走这里：菜单的 Quit 和别的菜单项一样调 kelp_app_command，Rust 问过
+ * 以后发 QUIT，Swift 再调 NSApp.terminate，这时这里返回 NOW。
  * - 已经发过 QUIT（问过了）：NOW。
  * - 没有任务在跑：NOW。当场看每个 pane 的前台进程组（每个两次系统调用，不拿终端内核的锁）。
  * - 否则 LATER：Rust 在下一次 tick 里弹确认框（SHOW_DIALOG），之后用 REPLY_TERMINATE 效果答复，
@@ -496,6 +546,87 @@ void kelp_window_mouse_exit(kelp_window_t win);
  */
 void kelp_window_scroll(kelp_window_t win, double x, double y, double dx, double dy,
                         uint8_t flags, uint8_t phase, uint8_t momentum_phase, uint32_t mods);
+
+/* ---- 菜单和命令 ---------------------------------------------------------------------- */
+
+/* Rust 分配的字符串（kelp_app_menu_spec、文本查询）用完后释放。{NULL, 0} 什么也不做。
+ * 任意线程，任何回调里都可以调。 */
+void kelp_string_free(kelp_string_s s);
+
+/*
+ * 菜单栏的 JSON（UTF-8），用完调 kelp_string_free。kelp_app_new 之后、建菜单时（
+ * applicationWillFinishLaunching）调一次；内容现在不随配置变。
+ * {
+ *   "app_name": "Kelp",
+ *   "app_items": [<item>…],              应用菜单里 About 下面那组，空就不加这组和分隔线
+ *   "quit": {"id": 40, "shortcut": <shortcut> 或 null},   标题由 Swift 拼成 "Quit Kelp"
+ *   "menus": [{"title": "Shell", "role": "normal" 或 "window", "items": [<item>…]}, …]
+ * }
+ * <item>：
+ *   {"kind": "command", "id": 3, "title": "New Tab", "shortcut": <shortcut> 或 null}
+ *   {"kind": "separator"}
+ *   {"kind": "text_edit", "action": "undo" 或 "redo", "title": "Undo", "shortcut": <shortcut> 或 null}
+ *       发给正在编辑文字的输入框（就地改名），不走 kelp_app_command。
+ * <shortcut>：{"key": "T", "shift": true, "option": false, "control": false}。⌘ 总是带着：不带 ⌘
+ *   的快捷键（Shift+PageUp）不放进菜单，由 kelp_window_key 匹配。key 是一个字符，带 Shift 的
+ *   字母已经是大写、带 Shift 的符号已经是 Shift 之后的字符（"{"），原样设成 keyEquivalent，
+ *   不要转小写；方向键、翻页键是 AppKit 的功能键码位（U+F700 等）。
+ * 怎么建（应用菜单的系统项、Window 菜单、只差 Shift 的项严格匹配、编辑文字时的快捷键）见
+ * docs/design/macos-shell.md §3 第四组，照 kelp-platform 的 macos/menu.rs。
+ */
+kelp_string_s kelp_app_menu_spec(kelp_app_t app);
+
+typedef enum {
+    KELP_COMMAND_DONE = 0,             /* 交给 Rust 了，或者这次不执行 */
+    KELP_COMMAND_CLOSE_KEY_WINDOW = 1, /* Swift 关掉 key window（performClose:） */
+} kelp_command_e;
+
+/*
+ * 菜单栏的命令项被选中（点击或者快捷键）。id 是 JSON 里的 id；repeat 是按住快捷键产生的自动
+ * 重复（NSApp.currentEvent 是 keyDown 且 isARepeat）。
+ * key_window_elsewhere：key window 是终端窗口以外的窗口（设置窗口、About）。终端窗口上挂的
+ * sheet 不算；没有 key window（app 不在前台时点菜单栏）也不算。这时 Rust 按命令决定：
+ * Settings…、Reload Configuration、Quit 照常执行；Close 返回 CLOSE_KEY_WINDOW（⌘W 关在前面的
+ * 那个窗口）；其余不执行。
+ * 只往队列里发消息，任何回调里都可以调；命令在下一次 tick 执行，执行前 Rust 按自己的状态
+ * 再查一次能不能用、自动重复要不要执行。
+ */
+uint8_t kelp_app_command(kelp_app_t app, uint32_t id, bool repeat, bool key_window_elsewhere);
+
+/*
+ * validateMenuItem: 里调，返回这一项能不能用。key_window_elsewhere 同上。*title 写入随状态变
+ * 的标题（Hide Sidebar / Show Sidebar、Enter Full Screen / Exit Full Screen），{NULL, 0} 表示
+ * 用 JSON 里的标题；和现在显示的不同时 Swift 才 setTitle:。*title 是借用的，只在下一次调用
+ * kelp_* 之前有效，不要 kelp_string_free。不认识的 id 返回 false。
+ * 要查 Rust 的状态（会锁活动 pane 的内核看有没有选区）：效果回调里可以调，同步回调里不行。
+ */
+bool kelp_app_validate_command(kelp_app_t app, uint32_t id, bool key_window_elsewhere,
+                               kelp_string_s *title);
+
+/* 右键菜单（POPUP_MENU）的项被选中。只往队列里发消息，任何回调里都可以调。作用在弹菜单时点的
+ * tab 或网格上；那个 tab 已经关了时什么也不做。 */
+void kelp_window_context_command(kelp_window_t win, uint32_t id);
+
+/* 就地编辑结束了（BEGIN_INLINE_EDIT 的 id）：提交时 text 是输入框里的 UTF-8（可以是空串），
+ * 取消时是 NULL。每次编辑报一次。只往队列里发消息，任何回调里都可以调；挂不上输入框（窗口不
+ * 在了）时就在 BEGIN_INLINE_EDIT 的效果回调里按取消报。 */
+void kelp_inline_edit_ended(kelp_window_t win, uint64_t id, const char *text);
+
+/* ---- 文本查询 ------------------------------------------------------------------------ */
+
+/*
+ * Services 和无障碍用，查的是活动 pane。返回的字符串 Rust 分配，用完调 kelp_string_free；
+ * 没有时是 {NULL, 0}。效果回调里可以调，同步回调里不行。
+ * - has_selection：便宜，不拼文字（validRequestor 会频繁地问）。只选中了空白时是 true，
+ *   selection_text 却是 {NULL, 0}。
+ * - selection_text：选区的文字（writeSelectionToPasteboard）。
+ * - visible_text：屏幕上看得到的文字，行之间是 \n（accessibilityValue）。正在画这一帧时是
+ *   {NULL, 0}（AppKit 不会在画的时候问，只是兜底）。
+ * 选区可能有密码之类，Swift 不要写进日志。
+ */
+bool kelp_window_has_selection(kelp_window_t win);
+kelp_string_s kelp_window_selection_text(kelp_window_t win);
+kelp_string_s kelp_window_visible_text(kelp_window_t win);
 
 #ifdef __cplusplus
 }
