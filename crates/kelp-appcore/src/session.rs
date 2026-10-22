@@ -2550,9 +2550,13 @@ impl Session {
         }
     }
 
-    /// 换掉活动 pane 的预编辑；None 是清掉。
-    fn ime_preedit(&mut self, preedit: Option<Preedit>) {
+    /// 换掉活动 pane 的预编辑；None 是清掉。预编辑每变一次在内核锁里量一次簇（`measure_text`），
+    /// 渲染端照着排，和上屏以后的网格一致。组字途中模式（2027）或宽度表变了不重算，等下一次变化。
+    fn ime_preedit(&mut self, mut preedit: Option<Preedit>) {
         if let Some(pane) = self.tabs.active().and_then(|id| self.panes.focused_mut(id)) {
+            if let Some(p) = &mut preedit {
+                pane.core().lock().measure_text(&p.text, &mut p.clusters);
+            }
             pane.composing = preedit.is_some();
             pane.view.set_preedit(preedit);
             self.redraw();
@@ -7738,6 +7742,39 @@ mod tests {
         app.main_message(MainMsg::ChildExit(left.pane, None));
         app.handle_key(plain_key('a'));
         assert!(app.tabs.is_empty());
+    }
+
+    /// 输入法的预编辑：前端给的 clusters 是空的，Session 用内核（真的 kelp-vt）量过再交给渲染端，
+    /// 画一帧时照着排（kelp-render 在 debug 下断言 clusters 覆盖整段文字）；清掉后渲染端也没有了。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn preedit_clusters_come_from_the_core() {
+        use kelp_core::TextCluster;
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let tab = open_vt_tab(&mut h.app, "exec sleep 30");
+        let shown = |app: &Session| {
+            app.panes
+                .focused(tab)
+                .and_then(|p| p.view.preedit().cloned())
+        };
+        h.app.preedit(
+            WIN,
+            Some(Preedit {
+                text: "你a".into(),
+                cursor: Some((3, 3)),
+                clusters: Vec::new(),
+            }),
+        );
+        let cluster = |end, width| TextCluster { end, width };
+        assert_eq!(
+            shown(&h.app).map(|p| p.clusters),
+            Some(vec![cluster(3, 2), cluster(4, 1)])
+        );
+        h.app.render();
+        h.app.preedit(WIN, None);
+        assert_eq!(shown(&h.app), None);
+        h.app.render();
     }
 
     /// 给 pane 报一个 agent 状态（像 hook 那样），走状态变了以后的处理。
