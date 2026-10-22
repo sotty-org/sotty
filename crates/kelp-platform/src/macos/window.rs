@@ -231,6 +231,11 @@ pub fn double_click_interval() -> std::time::Duration {
     std::time::Duration::from_secs_f64(secs.clamp(0.1, 5.0))
 }
 
+/// 系统设置里的"减弱动态效果"（辅助功能 → 显示）。开着时界面上的动画直接到位。
+pub fn reduce_motion() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
 /// 设置窗口背景色（sRGB）。内容还没画出来时（比如 live resize 的边缘）露出的就是它，
 /// 设成主题的终端背景色，避免闪一下系统默认的白色或灰色。
 ///

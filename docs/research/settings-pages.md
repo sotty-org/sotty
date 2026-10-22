@@ -68,7 +68,7 @@ kelp-e2，2026-10-21。用户原话（kelp-f6 转述）："然后现在setting�
 - `[colors.terminal]`、`[colors.ui]` 的单色覆盖不放进 GUI：键很多（16 色调色板加 UI token），用户多半是改主题文件。【推断】
 - 失焦变暗的滑块不直接映射 opacity：标签是 "Dim"，往右拉却变亮会让人困惑。所以显示的是变暗程度 1 − opacity（0–85%，步长 5%），拉到 0 显示 "Off"，写回 1.0。（kelp-f6 的建议，最后由用户定）
 - Controls 页的分屏快捷键（splits.md §2）先标成"随分屏第 3 阶段加入"，标题是我起的占位（比如 "Select next split"），以 kelp-99 写进命令表的为准。有分屏以后 ⌘W 先关 pane，"Close tab" 这一行的标题也会变。
-- Controls 页只有快捷键。鼠标、指针相关的设置（复制选中、Option 当 Meta、点击链接要不要按 ⌘）现在没有 config 键，不放。
+- Controls 页只有快捷键。鼠标、指针相关的设置（复制选中、Option 当 Meta、点击链接要不要按 ⌘）现在没有 config 键，不放。（后来加了选中即复制，见 4.4。）
 
 **可能要新增的 config 键**（这一版都不做，列出来供以后排期，新增前和 kelp-f6 对齐）：
 
@@ -242,6 +242,7 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
   - 主题名按 `themes::normalize` 之后比（和解析配置找主题的口径一样）：文件里写 `dracula`、Import 写的文件名 `harbor-night`，界面上都显示、写回列表里的写法（`Dracula`、`Harbor Night`），下拉里不多出一项。Import 本身写进配置的仍是文件名，读出来是同一个主题，没有改。
   - 备份：每个 `SettingsWindow` 第一次真正写文件之前，把原文写进 `config.backup-settings.toml`，权限和 config.toml 一样。值没变、被拒绝、原来没有文件时都不备份。写法是同目录的临时文件加 rename（`kelp_import::write::overwrite`），备份名是符号链接时换掉链接本身：原来断掉的链接会让每次写设置都报 "File exists"，好的链接会顺着把它指向的文件覆盖掉（ac9 实测）。
   - Controls 页由 `commands::menu_bar()` 生成，按菜单分节，只列有快捷键的项。【待验证】`⇧⌘<` 这类带 Shift 的符号键，和菜单栏上 AppKit 的写法是否一样。
+  - Controls 页最前面是 Selection 一节，只有 "Copy on Select" 一个开关（`selection.copy_on_select`，dev/kelp-copy-on-select，kelp-f6 定的位置）。因为 Controls 页有了能改的项，Swift 灰掉的规则从"整页（Controls 除外）"改成"带 `key` 的项"：快捷键、说明和 "Open Settings File" 都不灰；语法错误时 "Open Settings File" 原来跟着灰掉，现在能按，用来打开文件去修。问题和提示（`problem`、`notice`）每页都显示，包括 Controls。
   - 事件 `{"action":"refresh"}`：窗口每次成为 key window 时 Swift 发一次，Rust 重新读文件推状态。在编辑器里改了配置，切回设置窗口就能看到。【推断】两个窗口并排、设置窗口不是 key 时不会跟着变；要做到这一点，得在热重载时推一次状态，那是 Session 的接线（归 kelp-99）。
 - Swift（第 4 步）：`swift/` 拆成 4 个文件。`State.swift` 是 Codable 的状态；`Settings.swift` 是 model、窗口和 C ABI；`Pages.swift` 是侧栏、搜索和三页表单；`ImportPage.swift` 是 Import 页。
   - 窗口用 `NavigationSplitView`：侧栏是 `List` 加 `.searchable(placement: .sidebar)`，每页一个 `Form { Section }.formStyle(.grouped)`。NSWindow 加了 `fullSizeContentView`、透明标题栏、不显示标题。
@@ -255,6 +256,7 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
   - 整窗 fixture `settings-views.json`（4 份）和 Import 页 fixture（5 份）两两组合交给 Swift，解码再编回 JSON，和原文比较。比较前去掉 null，数都换成 f64。每一份都把 4 页各排一次版。
   - 也检查：每个控件背后的方法发出的事件，包括 4 种 `set` 值和 `refresh`；搜索设置项名、快捷键、页名，没有结果的情况；跳转后的页和高亮；认不出的 JSON 当成空窗口。
   - 【实测，debug 构建】第一次建窗口加排版 157–245 ms，内存 +22 MB（只有 Import 页时是 65 ms、+11.9 MB）；4 页各排一次 337–393 ms；第二次打开加点一下 0.5–11 ms。【实测，非安静窗口，负载 15.8–19.4】Swift 按 release 的 `-O` 编（临时改 build.rs 保留测试入口，没有提交；Rust 一侧仍是 debug，这个测试里它只解析 JSON），进程内连跑 5 次：第一次建窗口加排版 146–373 ms（中位数 196 ms），内存 +22.0–22.6 MB；4 页各排一次 297–800 ms；第二次打开加点一下 7.7–15 ms。和 `-Onone` 差不多，【推断】时间主要花在 SwiftUI 和 AppKit 第一次建视图上，不在我们的 Swift 代码里。真正打包的 app 首次按 ⌘, 的耗时【待验证】，要在安静的机器上量。
+  - 【实测，2026-10-21，kelp-f6 排的不开窗口的测量窗口，基于 main 79f1e2bc】方法同上（Swift 用 `-O` 编，Rust 是 debug，窗口不可见），测试二进制起 10 次新进程，每次取第一次建窗口加排版的时间。10 次的中位数 155 ms，最大 371 ms。第 1 次就是最大的那次（只建窗口 321 ms）；第 2–10 次的中位数 155 ms，最大 285 ms。内存每次 +22.7–23.0 MB。1 分钟负载从 12.0 降到 10.8，接着电源。测的时候别的会话有 1–4 个 rustc 在跑（每个 97–197%），所以不算安静的机器。【推断】每次都是新进程，第 1 次慢，可能是因为系统缓存里还没有 SwiftUI、AppKit 的页面；这些缓存要 sudo purge 才能清掉，所以只有第 1 次接近真正的冷启动。
 - 【待验证】，都要用户手动看（`cargo run -p kelp-app`，⌘,）：
   1. 红绿灯落在侧栏里，侧栏通到窗口顶上；macOS 14–15 和 26+ 上都要看。
   2. 搜索 "contrast"，点结果：换到 Appearance，滚到 Minimum Contrast 那一行，淡淡地高亮一下。macOS 14 上 `Form` 里的 `scrollTo` 是否可靠。

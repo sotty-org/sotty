@@ -31,9 +31,7 @@ impl Terminal {
         self.seq += 1;
         snap.source = (self.id, self.seq);
 
-        // scrollback 被修剪到 offset 以下时，视口实际停在最顶上。
-        let offset = self.st.viewport_offset.min(self.history());
-        self.st.viewport_offset = offset;
+        let offset = self.st.viewport_offset();
         let full = fresh || self.st.full_damage || offset > 0;
         if full {
             snap.reset(cols, rows);
@@ -98,7 +96,7 @@ impl Terminal {
     pub(super) fn hit(&self, point: ViewPoint) -> HitInfo {
         let screen = self.st.screen();
         let history = screen.pages.history();
-        let offset = self.st.viewport_offset.min(history);
+        let offset = self.st.viewport_offset();
         let Some((page, row)) = screen
             .pages
             .rows_from(history - offset + point.row as usize)
@@ -131,12 +129,16 @@ impl Terminal {
 
     /// 不看 damage、不改任何状态，整份写一份快照。给测试和诊断用：增量快照必须和它一致。
     pub fn snapshot_full(&self, snap: &mut RenderSnapshot) {
+        self.snapshot_from(self.viewport_top(), snap);
+    }
+
+    /// 同 [`Terminal::snapshot_full`]，但行从整个屏幕（scrollback 加活动区）的第 `start` 行起，不管
+    /// 视口在哪。差分测试读 scrollback 用，读的时候不用滚动视口。
+    #[doc(hidden)]
+    pub fn snapshot_from(&self, start: usize, snap: &mut RenderSnapshot) {
         let (cols, rows) = (self.st.cols, self.st.rows);
         snap.reset(cols, rows);
         let screen = self.st.screen();
-        let history = screen.pages.history();
-        let offset = self.st.viewport_offset.min(history);
-        let start = history - offset;
         for (y, (page, row)) in screen
             .pages
             .rows_from(start)
@@ -156,7 +158,7 @@ impl Terminal {
         let screen = st.screen();
         let pages = &screen.pages;
         let history = pages.history();
-        let offset = st.viewport_offset.min(history);
+        let offset = st.viewport_offset();
         let top = pages.first_stable() + (history - offset) as u64;
         let mut out = Vec::new();
         // 锚点所在的行已经被修剪掉的不画。增量快照刚 prune 过，snapshot_full 没有，两边都靠
@@ -243,7 +245,7 @@ impl Terminal {
     }
 
     fn write_meta(&self, snap: &mut RenderSnapshot) {
-        let offset = self.st.viewport_offset.min(self.history());
+        let offset = self.st.viewport_offset();
         let st = &self.st;
         let c = st.screen().cursor;
         let visible_row = c.y as usize + offset;
@@ -258,7 +260,7 @@ impl Terminal {
                 row: visible_row.min(u16::MAX as usize) as u16,
                 col: c.x,
             },
-            shape: st.cursor_shape,
+            shape: st.cursor_shape.unwrap_or(st.default_cursor_shape),
             blinking: st.cursor_blink,
             visible: st.modes.get(Mode::CursorVisible) && visible_row < st.rows as usize,
             wide,

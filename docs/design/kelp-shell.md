@@ -234,7 +234,16 @@
 - **拖宽度**（`chrome::SidebarDrag`）：
   - 分隔条能按住的区域是那条 1 pt 的线加上侧栏那一边的 8 pt（`GRIP_WIDTH` = 9），和侧栏一样高，不伸进网格：右侧布局时网格靠侧栏的那一边是滚动条的热区（复查发现两者重叠，kelp-f6 2026-10-21 定改成只往侧栏那边伸）。它和靠它那个头部按钮的边上 3 pt 重叠，那里点到的是按钮。它归外壳：按下拖宽度，不开始选区（`Chrome::in_grip`、`in_chrome`）。
   - 按下时记住指针离线多远，拖动时边缘跟着指针走，不跳。宽度夹在 160 和"这个窗口里侧栏最宽能画多宽"（`chrome::sidebar_limit`）之间，窗口窄时不存比画得出来更宽的值。
-  - 拖到 120 pt（`COLLAPSE_BELOW`）以下就折叠，拖回来又展开，和 NSSplitView 一样；折叠后宽度保留按下时的值，展开时回到它（原型里回到的是 160，这里改成更有用的"拖之前的宽度"）。
+  - 拖到 120 pt（`COLLAPSE_BELOW`）以下是"待收起"，松手才折叠（2026-10-21 用户要的，原话"到一定窄的阈值的时候，可以给个收起的提示，这样用户就知道松手就会收起了，而不是现在直接过去就收起"；交互是 kelp-f6 定的）。以前是过界当场折叠、拖回来又展开，像 NSSplitView。折叠后宽度保留按下时的值，展开时回到它（原型里回到的是 160，这里改成更有用的"拖之前的宽度"）。
+  - 待收起时（`SidebarDrag::overshoot`、`Session::sidebar_collapsing`）：
+    - 真实的宽度停在 160 pt（`MIN_SIDEBAR`），网格不再 resize，PTY 一次都不多收；
+    - 画面上侧栏的边缘继续跟手，但只走指针过界那段距离的 0.3（`COLLAPSE_DAMPING`），用动画那套只平移的布局（`chrome::sliding`，§4.3）。所以左侧布局时网格的上边、开关和 "+" 也按同一个比例走一点，松手后的收起动画从这里接着走，不跳；
+    - 整条侧栏的内容（tab、开关、"+"、分隔线）变淡：颜色的不透明度乘 0.4，底色不变（`tabbar::faded`）。tab 列表正中画一个放大两倍的侧栏开关图标，用不变淡的 text 色（`tabbar::collapse_hint`）。不加文字，用户觉得不够明显再说。
+    - 不盖一层底色来压暗：玻璃侧栏（`[sidebar] glass`，kelp-b1 在做）的底色是透明的，盖一层就成了一块色块。实底时两种看起来一样，都是内容和底色按 0.4 混合（2026-10-22 和 kelp-b1 对过）。
+  - 待收起时松手：从松手时画的位置用 200 ms ease-out 收起（`SidebarAnim::starting_at`），开了减弱动态效果就直接到位。没松手拖回界线以内：提示消失，照常拖。
+  - 待收起时按 ⌃⌘S：等于松手，收起，宽度回到按下时的值（afb 复查发现以前存成了最小宽度）。
+  - 拖到一半配置热重载把 tab 换到上方：和失焦一样按取消处理（`Session::sidebar_went_away`）。
+  - 拖到一半失焦（手势被取消）：按没收起处理，停在最小宽度。状态文件里的宽度一直是真实的宽度，待收起时画出来的位置不写进去。
   - 拖动时网格列数跟着变。发给程序的 resize 合并发送：每次移动只重排、记下新网格（`GridState`），画下一帧之前统一 resize 一次（`apply_pending_grid`），和拖窗口大小一样。【限制】reflow（`docs/design/kelp-vt-reflow.md`）还没做，改列数时超出的部分直接截断。
 - **⌃⌘S 和 View 菜单**：命令 `toggle_sidebar`，在 View 菜单里紧跟全屏那一项。菜单标题随状态变：展开时是 "Hide Sidebar"，收起时是 "Show Sidebar"（像 Finder；全屏那一项同样是 "Enter Full Screen" / "Exit Full Screen"，§10.2）。和开关按钮一样只翻转折叠、宽度不动。tab 在上方时菜单项变灰（`When::TabsOnSide`），⌃⌘S 照样被吃掉，不交给终端（kelp-f6 2026-10-21 定：和其他命令一致，变灰的菜单项本来也会吃掉 key equivalent，§10.3）。
 - **接线**（第 2 批，`session.rs`）：
@@ -256,6 +265,36 @@
   - `tabbar::SidebarView`、`build_sidebar`：第 2 批把悬停和拖动状态并进 `TabBarModel`，函数并进 `build`。
 - 手动验证的步骤随第 2 批写进 §7。
 
+
+### 4.3 侧栏展开、收起的动画
+
+用户 2026-10-21 提的需求（原话"展开收起sider不够丝滑呀，能不能做个动画"），方案是 kelp-f6 定的。
+
+- **范围**：只有开关按钮、⌃⌘S、View 菜单这三种切换有动画（`Session::toggle_sidebar`）。拖分隔条照旧跟手；拖到 120 pt 以下是待收起，松手时从画出来的位置收起，也是这套动画（§4.2）。按住分隔条时如果侧栏还在滑，直接停在终点，从那里开始拖。
+- **节奏**（`sidebar_anim.rs`）：200 ms，三次 ease-out。动画只记"侧栏露出来多少"（0–1）。还在滑时再按一次，就从当前位置往回滑，不跳回端点；时长按剩下的距离折算，速度和完整的一次一样。
+- **只平移，不逐帧 resize**：
+  - 切换时 `sidebar` 马上变成终点的状态，网格当场 resize 到最终尺寸，PTY 只收到一次 SIGWINCH，动画中途不 reflow。
+  - 画帧时用 `chrome::sliding` 算这一帧的布局，暂时换进 `w.chrome`，画完再换回来；点击、悬停照旧按终点的布局算。
+  - 侧栏用展开时的布局，按露出的比例平移，平移量取整到物理像素。左侧布局时网格贴着侧栏的右边一起移，超出窗口的部分被裁掉。右侧布局时网格不动（它的原点本来就是 0），侧栏盖在网格上滑。
+  - 所以 tab 栏和侧栏改成每帧最后画；平时它们和网格不重叠，顺序没有影响。
+  - 网格的 y 也跟着同一条曲线走（kelp-f6 复查时定）：左侧布局折叠后网格上方多一条，收起时网格从顶边慢慢下移到那一条下面，展开时反过来；网格的大小仍是终点的，所以还是只平移。右侧布局两端的 y 一样，不动。
+  - 开关和 "+" 跟着侧栏平移，走到折叠时在网格上方那一条里的位置就停住（`SidebarChrome::parked`，`tabbar::layout_for`）：收起时被侧栏带到红绿灯右边（右侧布局是带到最右端）停下，展开时在那里等侧栏过来再一起走。所以它们不会当场出现或消失。选平移不选淡入淡出：只动位置，不用给 tab 栏加透明度。
+  - 换成上方布局、换窗口、退出时，`sidebar_anim` 当场清掉，不等下一帧画的时候才清。
+- **收起时点击按终点算**：收起的 200 ms 里，点击、悬停按终点（已收起）的布局算，点在还看得见的侧栏 tab 上会落进终端。这是有意的：动画很短，按画面算点击要让命中测试也跟着动画走，不值得。
+- **跟着显示器刷新走**：动画中途每画完一帧就再要一帧，不自己定时。surface 用 Fifo，present 按刷新率放行。窗口被遮挡时不画，回来时动画已经过点，直接画终点。
+- **减弱动态效果**：系统开了"减弱动态效果"时直接到位。前端每轮事件读一次 `NSWorkspace.accessibilityDisplayShouldReduceMotion`（`kelp_platform::reduce_motion`），推给 `Session::set_reduce_motion`。【实测】release 构建下，第一次读约 2 ms（建 NSWorkspace），之后每次约 8 ns。
+- **性能**【实测】：
+  - 条件：4K 离屏（3840×2160，2x），网格 211×68，每个 pane 都是真实的 kelp-vt 内核，铺满一屏带颜色的字。量的是 `render()` 这一帧在主线程上的 CPU 时间（`CLOCK_THREAD_CPUTIME_ID`），包括侧栏重建和网格实例整份重建，不含等 drawable 的时间。
+  - 离屏时墙钟每帧约 8.2 ms，被 drawable 的节奏卡住，静止帧也一样，所以改量 CPU 时间。
+  - 负载 8–14 下跑了三轮，取值范围：
+
+    | | 静止重画 p50 | 滑动中 p50 | 滑动中 p99 | 滑动中最慢 | 切换后第一帧（含 resize）p50 |
+    |---|---|---|---|---|---|
+    | 1 个 pane | 0.23–0.38 ms | 0.41–0.86 ms | 0.92–1.92 ms | 1.18–2.15 ms | 0.60–1.20 ms |
+    | 4 个 pane | 0.24–0.42 ms | 0.43–0.80 ms | 0.96–1.85 ms | 1.19–1.98 ms | 0.79–1.43 ms |
+
+  - p99 都在 2 ms 以内，只有第一轮单 pane 的最慢一帧是 2.15 ms。1 个和 4 个 pane 差不多，【推断】开销跟着格子总数走，不随 pane 数线性增加。
+  - 测量代码是临时加在 session.rs 测试里的，没有提交。
 ## 5. 配置项（定稿见 §9.1）
 
 接在 kelp-aa 的 `config.rs` 上，需要改 `KNOWN`、`RawConfig`、`Config` 三处：
@@ -494,7 +533,12 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - 快速双击侧栏开关（收起、展开两种状态各试一次）：侧栏只切换一次，窗口不缩放、不最小化（系统设置里双击标题栏设成缩放时最容易看出来）；
    - 按住竖线拖：侧栏边缘跟着指针走，按下时不跳；拖的过程中指针离开竖线、甚至拖到窗口外，照样跟着。宽度最窄 160 pt、最宽 400 pt；
    - 在终端里先跑 `trap 'echo WINCH $(tput cols)' WINCH; while :; do sleep 1; done` 再拖：打印出的列数跟着变，拖得快时也不会每个像素都打印一次（一帧最多一次）。【限制】reflow 还没做，变窄时右边超出的字会被截掉；
-   - 往外拖到侧栏不到 120 pt：侧栏收起；不松手拖回来又展开。收起后松手，再点开关展开：回到按下之前的宽度；
+   - 往外拖到侧栏不到 120 pt：侧栏不收起，停在最窄，边缘只跟着指针走一小段；整条侧栏的内容变淡（浅色主题下是变浅），中间出现侧栏开关的图标。看提示够不够明显，一眼能不能看出"松手就收起"；
+   - 玻璃侧栏做好以后（`[sidebar] glass`）：开着玻璃拖到待收起，浅色、深色主题各看一次；再把 opacity 调到 1 以下、背后放一张浅色桌面看一次。变淡的 tab 和中间的图标都要看得清，侧栏上不多出一块颜色；
+   - 这时在终端里跑着上面的 WINCH 打印：过界以后再怎么拖都不打印；
+   - 不松手拖回来：提示消失，照常调宽度。再拖过去松手：侧栏从画出来的位置滑走收起。再点开关展开：回到按下之前的宽度；
+   - 拖到待收起时按 ⌘Tab 切走：侧栏不收起，停在最窄；
+   - 拖到待收起时按 ⌃⌘S：侧栏收起。再按一次展开：回到按下之前的宽度，不是最窄；
    - 在竖线上只按一下不拖：什么也不变，网格里不出现选区；
    - 拖到一半按 Cmd+Tab 切走：侧栏停在当时的宽度，回来以后移动指针侧栏不再跟着走；
    - 拖到某个宽度、收起，然后退出 Kelp 再启动：侧栏是收起的；展开后是刚才的宽度。`cat` 状态文件：第一行是说明，`[sidebar]` 下有 `width`、`collapsed` 和 `config_width`。退出 Kelp，把 config.toml 的 `sidebar_width` 改成别的值再启动：侧栏是新配置的宽度，折叠状态照旧；
@@ -508,6 +552,19 @@ pub unsafe fn text_sheet(ns_view, message, detail, initial, confirm_label, cance
    - ⌘, 打开 Settings，⌘⇧, 重载配置（会提示），两个不串；
    - 分屏（命令表里有了以后）：⌘D 和 ⌘⇧D 各做各的，Caps Lock 开着时按 ⌘D 也不会变成 ⌘⇧D 的那个；
    - Zoom Pane 的 ⌘⇧↩ 挂进菜单以后：按 ⌘⇧↩ 放大 pane；只按 ⌘↩ 不放大，菜单栏标题不闪。
+23. 侧栏展开、收起的动画（§4.3）。左侧、右侧布局各试一遍：
+   - 点开关、按 ⌃⌘S、点 View 菜单里的那一项：侧栏滑进滑出，大约 0.2 秒，开头快、收尾慢，不闪、不跳；
+   - 左侧布局：网格贴着侧栏的右边一起移，中间不露缝；网格的上边也是慢慢移的（收起时下移、展开时上移一条），第一帧不跳；开关和 "+" 跟着侧栏走，停在红绿灯右边，不会突然出现或消失；
+   - 右侧布局：网格不动，侧栏盖在网格上滑，滑过的地方露出底下的字；开关和 "+" 跟着侧栏走，停在最右端；
+   - 右侧布局下，在终端里滚动让滚动条出现，马上切换：滚动条被侧栏盖住，不会画在侧栏上面；
+   - 分屏以后在右侧布局切换：pane 之间的分隔线和失焦 pane 变暗的那层都在侧栏下面，不会盖到侧栏上；
+   - 在终端里先跑 `trap 'echo WINCH $(tput cols)x$(tput lines)' WINCH; while :; do sleep 1; done`，再切换：每切换一次只打印一行；
+   - 快速连按两次 ⌃⌘S（第二次在侧栏还在滑的时候）：侧栏从半路折回去，不跳到一端再出发；
+   - 分屏成 2–4 个 pane 再切换：分隔线、失焦变暗跟着网格一起移；
+   - 拖分隔条：侧栏照旧跟着指针走，没有动画。拖到 120 pt 以下松手，侧栏从松手时的位置滑走，不跳；开着减弱动态效果时直接收起；
+   - 系统设置 → 辅助功能 → 显示 → 打开"减弱动态效果"，回到 Kelp 再切换：侧栏直接到位。关掉以后，又有动画了；
+   - 120 Hz 的屏幕（ProMotion）上看：动画和系统的动画一样顺；
+   - 上方布局（`tab_position = "top"`）：⌃⌘S 什么也不变。
 
 ## 8. 主题系统
 
@@ -667,10 +724,13 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | `[text] minimum_contrast` | 浮点数，1–21 | 1.1 | 换成默认值 |
 | `[text] bold_is_bright` | 布尔 | false | 换成默认值 |
 | `[cursor] blink` | 布尔 | true | 换成默认值（重载时保留旧值） |
+| `[cursor] style` | `"block"` / `"bar"` / `"underline"`；程序用 DECSCUSR 1–6 设过的优先，DECSCUSR 0、DECSTR、RIS 回到这个值（见下） | `"block"` | 换成默认值（重载时保留旧值） |
+| `[selection] copy_on_select` | 布尔，松开鼠标时把选区复制进系统剪贴板（和 ⌘C 一样）；拖的途中不复制；拖到一半窗口失焦时手势结束（`focus_changed`），这次不复制，选区留在屏幕上 | false | 换成默认值 |
 | `[window] tab_position` | `"top"` / `"left"` / `"right"` | `"top"` | 换成默认值 |
 | `[window] sidebar_width` | 数字，160–400（pt） | 220 | 超出范围时夹到范围内，并报问题 |
 | `[font] cell_height` | 浮点倍数，0.8–2.0，乘在字体的自然行高上 | 1.0 | 换成默认值 |
 
+- **光标形状谁说了算**（kelp-f6 2026-10-22 定，以后可以改）：程序发了 `\e[1 q` 或 `\e[2 q`（方块）以后，这个 pane 就以程序为准，`[cursor] style` 改了也不跟着变，直到程序发 `\e[0 q`、DECSTR 或 RIS。这和 xterm 一致：1 和 2 是程序明确要的方块，不当成复位。【事实】xterm-256color 的 terminfo 里 `Se=\E[2 q`，按 Se 复位光标的程序退出时会把 pane 留在"程序设过方块"的状态；本机没有 nvim、tmux，它们退出时发什么【待验证】。用户在 vimrc 或 zsh 里用 `\e[2 q` 恢复方块也会这样，建议改成 `\e[0 q`。用 Kelp 自己的 terminfo（Se 写成 `\E[0 q`）要解决 ssh 到远程时没有这份 terminfo 的问题，记进 backlog。
 - `cell_height` 用倍数，和 WezTerm 的 `line_height` 一样。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15；Ghostty 的整数（px）写法没法无损换算，列进"未映射"。度量由 kelp-31 实现，单位已告知他。
 - 字符串值都照 `MAX_NAME_CHARS` 限长（a63d413）。
 - **类型错误只影响所在的那一节**。现在 `RawConfig` 整体反序列化，任何一处类型错都会让整份配置回到默认值。键多了以后，`tab_position = 1` 这样的错就会把字体也重置掉。所以改成按节反序列化：哪一节类型错，就只有那一节用默认值，其他节照常生效，并报一条问题。这一处改动在 kelp-aa 的 `config.rs` 上，动手前先告诉他。
@@ -699,7 +759,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   | `cell_height` | 和字体族一起走 `renderer.set_font`（只改行高时也是），重算网格；换不上时改回渲染器在用的值 |
   | 主题（选择、覆盖项、主题文件的内容） | **每次重载都重新选**，和当前的 `Theme` 不同时调 `apply_theme`（§8.4），相同时什么也不做 |
   | `minimum_contrast`、`bold_is_bright` | `renderer.set_minimum_contrast`、`set_bold_is_bright`，重画一帧 |
-  | `[cursor] blink` | `Changes::cursor` 为真。光标闪烁的接线归 kelp-aa，现在只记一条 debug 日志 |
+  | `[cursor] blink`、`style` | `Changes::cursor` 为真（整个 `[cursor]` 节比较）。`blink`：`Blink::set_enabled`。`style`：对每个 tab 的每个 pane 调 `set_default_cursor_shape`，程序用 DECSCUSR 设过形状的由内核保留；新 pane 在内核建好、子进程起来之前就设（`Session::new_core`） |
   | `tab_position`、`sidebar_width` | `relayout` |
   | 都没变 | 什么也不做 |
 
@@ -775,8 +835,10 @@ kelp import itermcolors PATH [--write]
   - `minimum-contrast`（1–21）→ `[text] minimum_contrast`，算"近似"：Kelp 只调命名色，不动真彩色；
   - `bold-is-bright = true/false` 和 `bold-color = bright`（1.2 起的写法）→ `[text] bold_is_bright`；`bold-color` 是颜色时不导入；
   - `cursor-style-blink = true/false` → `[cursor] blink`；
+  - `cursor-style` 的 `block`、`bar`、`underline` → `[cursor] style`；`block_hollow` 不导入（Kelp 没有空心光标）。取值以 Ghostty 1.3.1 的 man 页为准。【事实】同一页还写着：Ghostty 的 shell integration 在提示符处总是把光标设成 bar，不管 `cursor-style` 配的是什么（可以用 `shell-integration-features = no-cursor` 关掉）。所以 Ghostty 用户导入以后，提示符处的光标可能从竖线变成方块，这不是导入出了问题；
+  - `copy-on-select` → `[selection] copy_on_select`：`clipboard`、`both` → true，`none`、`false`、`primary` → false；`true` 不导入。【事实】Ghostty 1.3.1（本机 Ghostty.app 的 man 页）的取值是 false/true/clipboard，原话："`true` will prefer to copy to the selection clipboard, otherwise it will copy to the system clipboard"，"`clipboard` will always copy text to the selection clipboard as well as the system clipboard"，"The default value is true on Linux and macOS"。dfccdb2d（2026-05-07）之后的 main（765ea37a 标 1.3.2-dev）改成 none/primary/clipboard/both，`true`、`false` 兼容成 clipboard、none，macOS 上 primary 不起作用、both 只写系统剪贴板。macOS 上的 selection clipboard 是一块私有的 pasteboard `com.mitchellh.ghostty.selection`，出处是 765ea37a 的 `NSPasteboard+Extension.swift:32`；本地没有 v1.3.1 的 tag，没核对 1.3.1 的源码。【推断】1.3.1 在 macOS 上也有 selection clipboard，所以 `true` 写的是那块私有 pasteboard，不写系统剪贴板，和新版的意思相反，不猜；其余取值在两个版本里对系统剪贴板的效果一致；
   - `cursor-color`、`cursor-text`、`selection-*` 写成 `cell-foreground`、`cell-background` 时不导入；X11 颜色名、`rgb:` 写法不导入（要带 X11 颜色表，需要时再说）；
-  - 值为空表示 Ghostty 的默认值，不导入；其他键（`keybind`、`background-opacity`、`window-padding-*`、`cursor-style`、`font-style*`……）列进报告。
+  - 值为空表示 Ghostty 的默认值，不导入；其他键（`keybind`、`background-opacity`、`window-padding-*`、`font-style*`……）列进报告。
 - stderr 先列出读了哪些文件（`Read ~/.config/ghostty/config`……），再是报告。
 
 **`.itermcolors` 的映射**（kelp-f1 2026-10-20：引入 plist 之前先看依赖；色彩空间的转换矩阵写明出处，转不了的标 Approximate）

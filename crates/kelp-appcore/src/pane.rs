@@ -243,6 +243,11 @@ impl Pane {
         self.send(PtyMsg::FlushReplies);
     }
 
+    /// 换默认的光标形状（`[cursor] style` 热重载）。程序用 DECSCUSR 设过的不变。
+    pub fn set_default_cursor_shape(&self, shape: kelp_core::CursorShape) {
+        self.core.lock().set_default_cursor_shape(shape);
+    }
+
     /// 按键交给内核编码，有输出就写进 PTY。返回内核是否产生了输出。
     pub fn key(&self, event: &KeyEvent) -> bool {
         self.encode(|core, out| core.encode_key(event, out))

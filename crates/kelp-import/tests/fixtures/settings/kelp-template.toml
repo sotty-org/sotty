@@ -32,6 +32,9 @@
 # Blink the cursor.
 # blink = true
 
+# Cursor shape: block, bar or underline. Programs can still change it until they send \e[0 q.
+# style = "block"
+
 # [window]
 
 # Where tabs go: top, left or right.
@@ -61,6 +64,11 @@
 
 # Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.
 # integration = true
+
+# [selection]
+
+# Selecting text with the mouse copies it to the clipboard.
+# copy_on_select = false
 
 # [colors.terminal] and [colors.ui] override single colors of the theme,
 # with the same keys as a theme file.

@@ -12,9 +12,11 @@ use std::time::Instant;
 
 #[cfg(target_os = "macos")]
 use kelp_appcore::dialog::{Answer, SheetSpec};
-use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, Host, WindowEffect};
+use kelp_appcore::host::{
+    AppEffect, CursorShape, Effect, EffectQueue, Host, PngReader, WindowEffect,
+};
 use kelp_appcore::main_queue::{MainSender, Waker};
-use kelp_appcore::paste::{ClipboardSnapshot, PngError};
+use kelp_appcore::paste::ClipboardSnapshot;
 use kelp_appcore::window::{TitlebarMetrics, WindowId, surface_target};
 use kelp_core::Appearance;
 use log::{debug, info, warn};
@@ -669,6 +671,9 @@ impl App {
         }
         self.session
             .set_double_click_interval(crate::mouse_input::multi_click());
+        #[cfg(target_os = "macos")]
+        self.session
+            .set_reduce_motion(kelp_platform::reduce_motion());
         if let Err(err) = self.create_window(event_loop) {
             log::error!("failed to create window: {err:#}");
             event_loop.exit();
@@ -816,8 +821,9 @@ impl Host for WinitHost {
         kelp_platform::clipboard_read_file_urls()
     }
 
-    fn clipboard_read_png(&mut self) -> Result<Option<Vec<u8>>, PngError> {
-        kelp_platform::clipboard_read_png()
+    fn clipboard_png_reader(&mut self) -> PngReader {
+        // kelp-platform 读剪贴板不要求主线程（macos/clipboard.rs 开头）。
+        Box::new(kelp_platform::clipboard_read_png)
     }
 
     fn clipboard_write(&mut self, text: String) {
@@ -865,6 +871,9 @@ impl ApplicationHandler<()> for App {
         self.sync_force_opaque();
         self.session
             .set_double_click_interval(crate::mouse_input::multi_click());
+        #[cfg(target_os = "macos")]
+        self.session
+            .set_reduce_motion(kelp_platform::reduce_motion());
         let wake = self.session.tick(Instant::now());
         #[cfg(target_os = "macos")]
         self.sync_menu_state();

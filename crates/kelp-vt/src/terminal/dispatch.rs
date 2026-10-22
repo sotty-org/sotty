@@ -302,13 +302,15 @@ impl State {
     }
 
     fn set_cursor_style(&mut self, n: u16) {
+        // 0 回到默认形状（用户配置），闪烁照旧。
         let (shape, blink) = match n {
-            0 | 1 => (CursorShape::Block, true),
-            2 => (CursorShape::Block, false),
-            3 => (CursorShape::Underline, true),
-            4 => (CursorShape::Underline, false),
-            5 => (CursorShape::Bar, true),
-            6 => (CursorShape::Bar, false),
+            0 => (None, true),
+            1 => (Some(CursorShape::Block), true),
+            2 => (Some(CursorShape::Block), false),
+            3 => (Some(CursorShape::Underline), true),
+            4 => (Some(CursorShape::Underline), false),
+            5 => (Some(CursorShape::Bar), true),
+            6 => (Some(CursorShape::Bar), false),
             _ => return,
         };
         self.cursor_shape = shape;
@@ -455,6 +457,11 @@ impl State {
             }
             return;
         }
+        // 每个屏各有一个选区，切过去时清掉那个屏的；离开的屏的选区留着，照样跟着 resize，等切回去再清
+        // （libghostty 的 switchScreen，Terminal.zig:4870）。
+        if self.selection.is_some_and(|s| s.alt == on) {
+            self.selection = None;
+        }
         if on {
             if mode == Mode::AltScreenSave {
                 self.save_cursor();
@@ -481,7 +488,6 @@ impl State {
                 self.primary.pen_changed();
             }
         }
-        self.viewport_offset = 0;
         self.full_damage = true;
     }
 
@@ -504,7 +510,7 @@ impl State {
         screen.pen_changed();
         screen.charsets = Default::default();
         screen.saved = None;
-        self.cursor_shape = CursorShape::Block;
+        self.cursor_shape = None;
         self.cursor_blink = false;
         // xterm 的软重置也恢复 256 色调色板（libghostty 同样），OSC 10/11/12 的颜色不动。
         if self.palette.indexed != self.default_palette.indexed {
@@ -526,10 +532,11 @@ impl State {
         self.palette = self.default_palette.clone();
         self.title.clear();
         self.icon_title.clear();
-        self.cursor_shape = CursorShape::Block;
+        self.cursor_shape = None;
         self.cursor_blink = false;
         self.sync_since = None;
-        self.viewport_offset = 0;
+        self.viewport = super::Viewport::Active;
+        self.prompt_redraw = super::PromptRedraw::All;
         self.preceding = None;
         self.modify_other_keys = 0;
         self.keypad_app = false;

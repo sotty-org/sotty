@@ -3,7 +3,8 @@
 use std::time::{Duration, Instant};
 
 use kelp_core::{
-    GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEvent, TerminalCore, ViewPoint,
+    CursorShape, GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEvent, TerminalCore,
+    ViewPoint,
 };
 
 use super::Terminal;
@@ -171,6 +172,17 @@ fn title_and_bell_events() {
         ]
     );
     assert_eq!(t.title(), "win");
+}
+
+/// resize 结束同步更新，格子数没变、只改像素尺寸时也结束（和 libghostty 一样）。
+#[test]
+fn resize_ends_sync_output_even_without_grid_change() {
+    let mut t = term();
+    let mut size = config().size;
+    t.advance(b"\x1b[?2026h", Instant::now());
+    size.cell_width_px += 1;
+    t.resize(size);
+    assert_eq!(replies(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
 }
 
 #[test]
@@ -2693,5 +2705,165 @@ mod wrap_and_wide_fixes {
         // 第二次进 alt screen：清屏用的是 alt screen 上次留下的样式（蓝底），之后才拷主屏的光标。
         let mut t = run(20, 3, "\x1b[?1049h\x1b[44m\x1b[?1049l\x1b[m\x1b[?1049h");
         assert_eq!(cell(&mut t, 0, 0).bg, BLUE);
+    }
+}
+
+/// 不 reflow 的 resize 把视口 pin 的列夹到最后一列（libghostty 相同，PL:2837-2839）。之后的 reflow
+/// 本来也会按源行宽度夹（reflow.rs 的 `Writer::row`），所以差分测试看不出来，这里直接查。
+#[test]
+fn viewport_pin_column_clamped_without_reflow() {
+    use kelp_core::ViewportScroll;
+    let mut t = term();
+    let size = |cols| GridSize {
+        cols,
+        rows: 5,
+        cell_width_px: 9,
+        cell_height_px: 18,
+    };
+    // 每行 30 个字，20 列时折成两行。
+    let text: String = (0..20)
+        .map(|i| format!("{i:02}{}\r\n", "x".repeat(28)))
+        .collect();
+    t.advance(text.as_bytes(), Instant::now());
+    // 视口顶行停在一个续行上，变宽后它并进上一行，pin 的列是 20。
+    t.scroll_viewport(ViewportScroll::Lines(3));
+    t.resize(size(40));
+    let pin = t.st.primary.viewport_pin();
+    assert_eq!(pin.col, 20);
+    // 关掉 DECAWM 再变窄：不 reflow，列夹到 9。
+    t.advance(b"\x1b[?7l", Instant::now());
+    t.resize(size(10));
+    let clamped = t.st.primary.viewport_pin();
+    assert_eq!((clamped.row, clamped.col), (pin.row, 9));
+}
+
+#[test]
+fn prompt_cleared_on_resize_by_default() {
+    let mut t = term();
+    let size = |cols| GridSize {
+        cols,
+        rows: 5,
+        cell_width_px: 9,
+        cell_height_px: 18,
+    };
+    let row = |t: &mut Terminal, y: usize| -> String {
+        let s = snap(t);
+        let text: String = s.rows[y].cells.iter().map(|c| c.ch).collect();
+        text.trim_end_matches([' ', '\0']).to_owned()
+    };
+    // Kelp 的 zsh 集成发不带参数的 133;A：没声明 redraw=，缺省按会重画处理，清掉提示符和输入。
+    t.advance(
+        b"out\r\n\x1b]133;A\x07$ \x1b]133;B\x07echo hi",
+        Instant::now(),
+    );
+    t.resize(size(40));
+    assert_eq!(row(&mut t, 0), "out");
+    assert_eq!(row(&mut t, 1), "");
+    // 光标回到命令输出里，再 resize 就不清。
+    t.advance(b"\x1b]133;C\x07\r\nresult", Instant::now());
+    t.resize(size(30));
+    assert_eq!(row(&mut t, 2), "result");
+}
+
+/// 起点所在的行已经修剪掉的选区参加 resize：起点先夹到最早一行的行首再换算，resize 之后还在最早
+/// 一行的行首（和画选区时的夹法一样）。
+#[test]
+fn pruned_selection_start_clamped_through_resize() {
+    use kelp_core::ViewportScroll;
+    use kelp_core::{SelectOp, SelectionKind, ViewPoint};
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 2 << 20,
+        ..config()
+    });
+    t.advance("old\r\n".repeat(20_000).as_bytes(), Instant::now());
+    t.scroll_viewport(ViewportScroll::Top);
+    t.select(SelectOp::Start {
+        point: ViewPoint { row: 0, col: 2 },
+        kind: SelectionKind::Char,
+    });
+    t.scroll_viewport(ViewportScroll::Bottom);
+    t.select(SelectOp::Update {
+        point: ViewPoint { row: 4, col: 3 },
+    });
+    let anchor = t.st.selection.unwrap().anchor.0;
+    let mut n = 0;
+    while t.st.screen().pages.first_stable() <= anchor {
+        t.advance(format!("\r\nnew{n}").as_bytes(), Instant::now());
+        n += 1;
+        assert!(n < 10_000);
+    }
+    // 只改行数（不 reflow）和变窄（reflow）。变宽时每行占的字节多，reflow 之后又会修剪，起点再次落在
+    // 修剪掉的行上，这里不比。
+    for (cols, rows) in [(20, 8), (12, 8)] {
+        t.resize(GridSize {
+            cols,
+            rows,
+            cell_width_px: 9,
+            cell_height_px: 18,
+        });
+        let first = t.st.screen().pages.first_stable();
+        assert_eq!(t.st.selection.unwrap().anchor, (first, 0), "{cols}x{rows}");
+    }
+}
+
+/// 快照里的光标形状和闪烁。
+fn cursor_style(t: &mut Terminal) -> (CursorShape, bool) {
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    (snap.cursor.shape, snap.cursor.blinking)
+}
+
+/// 改默认形状，返回推出来的事件（去掉 Damage）。
+fn set_default_shape(t: &mut Terminal, shape: CursorShape) -> Vec<TermEvent> {
+    t.set_default_cursor_shape(shape);
+    let mut ev = Vec::new();
+    t.drain_events(&mut ev);
+    ev.retain(|e| !matches!(e, TermEvent::Damage));
+    ev
+}
+
+#[test]
+fn default_cursor_shape_applies_until_program_sets_one() {
+    use CursorShape::{Bar, Block, Underline};
+    let mut t = term();
+    assert_eq!(cursor_style(&mut t), (Block, false));
+    // 程序没设过：立刻生效，推一次 CursorShapeChanged；一样的值不推。
+    assert_eq!(
+        set_default_shape(&mut t, Bar),
+        [TermEvent::CursorShapeChanged]
+    );
+    assert_eq!(cursor_style(&mut t), (Bar, false));
+    assert_eq!(set_default_shape(&mut t, Bar), []);
+    // 程序设了就以程序为准，之后改默认值不影响，也不推事件。
+    assert_eq!(events(&mut t, b"\x1b[3 q"), [TermEvent::CursorShapeChanged]);
+    assert_eq!(cursor_style(&mut t), (Underline, true));
+    assert_eq!(set_default_shape(&mut t, Block), []);
+    assert_eq!(cursor_style(&mut t), (Underline, true));
+    // DECSCUSR 0 回到默认形状（闪烁照旧是开），之后默认值的变化又会生效。
+    events(&mut t, b"\x1b[0 q");
+    assert_eq!(cursor_style(&mut t), (Block, true));
+    assert_eq!(
+        set_default_shape(&mut t, Underline),
+        [TermEvent::CursorShapeChanged]
+    );
+    assert_eq!(cursor_style(&mut t), (Underline, true));
+    // 程序设成和默认一样的形状也算设过。
+    events(&mut t, b"\x1b[4 q");
+    set_default_shape(&mut t, Bar);
+    assert_eq!(cursor_style(&mut t), (Underline, false));
+}
+
+#[test]
+fn soft_and_full_reset_return_to_default_cursor_shape() {
+    use CursorShape::{Bar, Underline};
+    for reset in [&b"\x1b[!p"[..], b"\x1bc"] {
+        let mut t = term();
+        set_default_shape(&mut t, Bar);
+        events(&mut t, b"\x1b[3 q");
+        events(&mut t, reset);
+        assert_eq!(cursor_style(&mut t), (Bar, false), "{reset:?}");
+        // 复位以后默认值的变化照常生效。
+        set_default_shape(&mut t, Underline);
+        assert_eq!(cursor_style(&mut t), (Underline, false), "{reset:?}");
     }
 }

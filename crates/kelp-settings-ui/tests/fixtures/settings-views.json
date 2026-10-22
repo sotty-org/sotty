@@ -159,6 +159,28 @@
           {
             "items": [
               {
+                "key": "cursor.style",
+                "kind": "choice",
+                "note": "Programs such as editors can still change it.",
+                "options": [
+                  {
+                    "title": "Block",
+                    "value": "block"
+                  },
+                  {
+                    "title": "Bar",
+                    "value": "bar"
+                  },
+                  {
+                    "title": "Underline",
+                    "value": "underline"
+                  }
+                ],
+                "problem": null,
+                "title": "Cursor Style",
+                "value": "block"
+              },
+              {
                 "key": "cursor.blink",
                 "kind": "toggle",
                 "note": null,
@@ -255,6 +277,19 @@
       {
         "id": "controls",
         "sections": [
+          {
+            "items": [
+              {
+                "key": "selection.copy_on_select",
+                "kind": "toggle",
+                "note": "Selecting text with the mouse copies it to the clipboard.",
+                "problem": null,
+                "title": "Copy on Select",
+                "value": false
+              }
+            ],
+            "title": "Selection"
+          },
           {
             "items": [
               {
@@ -677,6 +712,28 @@
           {
             "items": [
               {
+                "key": "cursor.style",
+                "kind": "choice",
+                "note": "Programs such as editors can still change it.",
+                "options": [
+                  {
+                    "title": "Block",
+                    "value": "block"
+                  },
+                  {
+                    "title": "Bar",
+                    "value": "bar"
+                  },
+                  {
+                    "title": "Underline",
+                    "value": "underline"
+                  }
+                ],
+                "problem": null,
+                "title": "Cursor Style",
+                "value": "block"
+              },
+              {
                 "key": "cursor.blink",
                 "kind": "toggle",
                 "note": null,
@@ -773,6 +830,19 @@
       {
         "id": "controls",
         "sections": [
+          {
+            "items": [
+              {
+                "key": "selection.copy_on_select",
+                "kind": "toggle",
+                "note": "Selecting text with the mouse copies it to the clipboard.",
+                "problem": null,
+                "title": "Copy on Select",
+                "value": false
+              }
+            ],
+            "title": "Selection"
+          },
           {
             "items": [
               {
@@ -1179,6 +1249,28 @@
           {
             "items": [
               {
+                "key": "cursor.style",
+                "kind": "choice",
+                "note": "Programs such as editors can still change it.",
+                "options": [
+                  {
+                    "title": "Block",
+                    "value": "block"
+                  },
+                  {
+                    "title": "Bar",
+                    "value": "bar"
+                  },
+                  {
+                    "title": "Underline",
+                    "value": "underline"
+                  }
+                ],
+                "problem": null,
+                "title": "Cursor Style",
+                "value": "block"
+              },
+              {
                 "key": "cursor.blink",
                 "kind": "toggle",
                 "note": null,
@@ -1275,6 +1367,19 @@
       {
         "id": "controls",
         "sections": [
+          {
+            "items": [
+              {
+                "key": "selection.copy_on_select",
+                "kind": "toggle",
+                "note": "Selecting text with the mouse copies it to the clipboard.",
+                "problem": null,
+                "title": "Copy on Select",
+                "value": false
+              }
+            ],
+            "title": "Selection"
+          },
           {
             "items": [
               {
@@ -1681,6 +1786,28 @@
           {
             "items": [
               {
+                "key": "cursor.style",
+                "kind": "choice",
+                "note": "Programs such as editors can still change it.",
+                "options": [
+                  {
+                    "title": "Block",
+                    "value": "block"
+                  },
+                  {
+                    "title": "Bar",
+                    "value": "bar"
+                  },
+                  {
+                    "title": "Underline",
+                    "value": "underline"
+                  }
+                ],
+                "problem": null,
+                "title": "Cursor Style",
+                "value": "block"
+              },
+              {
                 "key": "cursor.blink",
                 "kind": "toggle",
                 "note": null,
@@ -1777,6 +1904,19 @@
       {
         "id": "controls",
         "sections": [
+          {
+            "items": [
+              {
+                "key": "selection.copy_on_select",
+                "kind": "toggle",
+                "note": "Selecting text with the mouse copies it to the clipboard.",
+                "problem": null,
+                "title": "Copy on Select",
+                "value": false
+              }
+            ],
+            "title": "Selection"
+          },
           {
             "items": [
               {

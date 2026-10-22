@@ -138,7 +138,7 @@ impl SettingsWindow {
             "pages": [
                 self.general(&page),
                 self.appearance(&page),
-                controls(),
+                controls(&page),
                 // Import 页的内容在 `import` 里，这里只给侧栏的名字。
                 { "id": "import", "title": "Import", "sections": [] },
             ],
@@ -218,7 +218,15 @@ impl SettingsWindow {
             "title": "Appearance",
             "sections": [
                 section("Theme", vec![self.theme_item(page)]),
-                section("Cursor", vec![page.toggle("cursor.blink", "Blink Cursor", c.cursor.blink, None)]),
+                section("Cursor", vec![
+                    page.choice(
+                        "cursor.style",
+                        "Cursor Style",
+                        config::cursor_style_name(c.cursor.style),
+                        Some("Programs such as editors can still change it."),
+                    ),
+                    page.toggle("cursor.blink", "Blink Cursor", c.cursor.blink, None),
+                ]),
                 section("Font", vec![
                     page.item("font", "font.family", "Font", json!(c.font.family), None),
                     page.number(
@@ -451,8 +459,10 @@ const KEYS: &[(&str, Kind)] = &[
     ("text.minimum_contrast", Kind::Number),
     ("text.bold_is_bright", Kind::Bool),
     ("cursor.blink", Kind::Bool),
+    ("cursor.style", Kind::Choice),
     ("window.tab_position", Kind::Choice),
     ("shell.integration", Kind::Bool),
+    ("selection.copy_on_select", Kind::Bool),
 ];
 
 /// `key = value` 转成要合并的 TOML 片段，比如 `[font]\nsize = 14\n`。不能写时是 None。
@@ -596,9 +606,9 @@ fn theme_view(entry: &ThemeEntry) -> Value {
     })
 }
 
-/// Controls 页：菜单栏上的命令和快捷键，按菜单分节，只列有快捷键的。v1 的快捷键写死，这一页
-/// 只读。
-fn controls() -> Value {
+/// Controls 页：最上面是鼠标选区的设置，下面是菜单栏上的命令和快捷键，按菜单分节，只列有快捷键
+/// 的。v1 的快捷键写死，只读。
+fn controls(page: &Page) -> Value {
     let bar = commands::menu_bar();
     let rows = |items: &[MenuItemSpec]| -> Vec<Value> {
         items
@@ -617,7 +627,18 @@ fn controls() -> Value {
     if let (_, Some(quit)) = &bar.quit {
         app.push(shortcut_item(&format!("Quit {}", bar.app_name), quit));
     }
-    let mut sections = vec![section(&bar.app_name, app)];
+    let mut sections = vec![
+        section(
+            "Selection",
+            vec![page.toggle(
+                "selection.copy_on_select",
+                "Copy on Select",
+                page.config.selection.copy_on_select,
+                Some("Selecting text with the mouse copies it to the clipboard."),
+            )],
+        ),
+        section(&bar.app_name, app),
+    ];
     sections.extend(bar.menus.iter().map(|m| section(&m.title, rows(&m.items))));
     json!({ "id": "controls", "title": "Controls", "sections": sections })
 }
@@ -748,6 +769,7 @@ mod tests {
             titles(&view, 1),
             [
                 "Theme",
+                "Cursor Style",
                 "Blink Cursor",
                 "Font",
                 "Size",
@@ -762,6 +784,16 @@ mod tests {
         assert_eq!(
             tabs["options"][1],
             json!({ "value": "left", "title": "Left" })
+        );
+        let cursor = item(&view, "cursor.style");
+        assert_eq!(cursor["value"], "block");
+        assert_eq!(
+            cursor["options"],
+            json!([
+                { "value": "block", "title": "Block" },
+                { "value": "bar", "title": "Bar" },
+                { "value": "underline", "title": "Underline" },
+            ])
         );
         let size = item(&view, "font.size");
         assert_eq!(
@@ -840,7 +872,9 @@ mod tests {
             ("text.minimum_contrast", json!(4.5)),
             ("text.bold_is_bright", json!(true)),
             ("window.tab_position", json!("left")),
+            ("cursor.style", json!("bar")),
             ("shell.integration", json!(false)),
+            ("selection.copy_on_select", json!(true)),
             ("theme", json!("Nord")),
         ] {
             set(&mut window, key, value.clone());
@@ -887,6 +921,7 @@ mod tests {
             ("font.fallback", json!(["x".repeat(300)])),
             ("font.fallback", json!(vec!["Menlo"; 17])),
             ("window.tab_position", json!("bottom")),
+            ("cursor.style", json!("beam")),
             ("theme", json!("No Such Theme")),
             ("theme", json!({ "light": "Nord" })),
             ("window.sidebar_width", json!(200)),
@@ -1266,7 +1301,14 @@ mod tests {
             .iter()
             .map(|s| s["title"].as_str().unwrap())
             .collect();
-        assert_eq!(sections, ["Kelp", "Shell", "Edit", "View", "Window"]);
+        assert_eq!(
+            sections,
+            ["Selection", "Kelp", "Shell", "Edit", "View", "Window"]
+        );
+        let copy = item(&view, "selection.copy_on_select");
+        assert_eq!(copy["kind"], "toggle");
+        assert_eq!(copy["title"], "Copy on Select");
+        assert_eq!(copy["value"], false);
     }
 
     #[test]
@@ -1297,6 +1339,7 @@ mod tests {
             .unwrap()
             .iter()
             .flat_map(|s| s["items"].as_array().unwrap())
+            .filter(|i| i["kind"] == "shortcut")
             .collect();
         assert!(items.len() > 30, "{items:?}");
         for item in items {
