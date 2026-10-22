@@ -87,6 +87,7 @@ enum PtyMsg {
 ```
 
 - 内核产生的应答（DA、DECRQM、`OSC 7501;?`、颜色查询等）在 PTY 线程的锁内产生，**由 PTY 线程直接写回 PTY**，不经过主线程。这样能力探测的往返延迟最小。Claude Code 启动时会先探测再决定是否发 OSC 7501，所以这条路径要快。
+- 待写的应答有上限（kelp-term `io.rs` 的 `MAX_PENDING_REPLIES`，1 MiB）：子进程不读输入时，cat 一个塞满查询的文件能让应答比输入大好几倍（ac7 实测 XTGETTCAP 8.1 倍、DA1 4.7 倍）。积压超过上限时，新来的应答整批丢掉；积压是 0 时一批多大都收，OSC 52 读剪贴板这种一次性的大应答不受影响，所以积压最多是上限加一批。按键、粘贴这些输入不算在里面。【推断】正常程序的应答只有几 KiB。
 - 主线程发的 `Input` 要先唤醒 poller。alacritty 的 `EventLoopSender` 就是 `channel.send` 加 `poller.notify()`。【事实】`event_loop.rs` L384–L400。
 
 ### 1.5 内核发给 app 的事件

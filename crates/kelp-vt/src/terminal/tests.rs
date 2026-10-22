@@ -531,15 +531,23 @@ fn title_stack_keeps_the_newest_ten() {
     assert_eq!(t.title(), "after");
 }
 
-/// 只入栈窗口标题（2）时出栈不动 icon 标题；1（只有 icon 标题）、指定栈位置的第三个参数、多余的
-/// 参数都忽略；只写 22 当作 22;0。
+/// 只入栈窗口标题（22;2）时出栈不动 icon 标题；出栈恢复哪些看出栈自己的参数（23;2 只恢复窗口
+/// 标题）；1（只有 icon 标题）、指定栈位置的第三个参数、多余的参数都忽略；只写 22 当作 22;0。
 #[test]
 fn title_stack_parameters() {
     use TermEvent::{IconTitle, Title};
+    for pop in ["\x1b[23;2t", "\x1b[23;0t"] {
+        let mut t = term();
+        title_events(&mut t, "\x1b]0;a\x07\x1b[22;2t\x1b]0;b\x07");
+        assert_eq!(title_events(&mut t, pop), [Title("a".into())], "{pop:?}");
+        assert_eq!(t.st.icon_title, "b");
+    }
+
     let mut t = term();
-    title_events(&mut t, "\x1b]0;a\x07\x1b[22;2t\x1b]0;b\x07");
+    title_events(&mut t, "\x1b]0;a\x07\x1b[22;0t\x1b]0;b\x07");
     assert_eq!(title_events(&mut t, "\x1b[23;2t"), [Title("a".into())]);
-    assert_eq!(t.st.icon_title, "b");
+    assert_eq!(t.st.icon_title, "b", "23;2 不恢复 icon 标题");
+    assert_eq!(title_events(&mut t, "\x1b[23;0t"), [], "这一层已经出栈了");
 
     for ignored in ["\x1b[22;1t", "\x1b[22;0;3t", "\x1b[22;0;0;0t"] {
         let mut t = term();
