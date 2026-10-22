@@ -1435,6 +1435,17 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 全屏、退出全屏：菜单里 Enter Full Screen 和 Exit Full Screen 的标题跟着变。
   - 配置里 `window.background_opacity = 0.8`、`window.background_blur = true`：终端区和终端上面那一条一样透明、一样模糊，看不出接缝；拖那一条能移动窗口，双击按系统设置缩放。
   - 同样的配置下做一遍上面"减少透明度（ABI 8）"那一条，Native 和 Drawn 各一次。
+- 原生侧栏的 tab 列表（第 4a 阶段 4a-2）。同样用 `-KelpNativeChrome YES`，tab 放到左边：
+  - 侧栏里一行一个 tab，标题和 Drawn 模式的一样，活动 tab 是选中行。⌘T、⌘W、⌃Tab 以后侧栏跟着变。
+  - 点另一行：切到那个 tab；接着直接打字，字进终端（侧栏不抢键盘）。先切到别的 app，再点 Kelp 侧栏里的另一行：第一下就切 tab，和 Drawn 模式下点 tab 一样。
+  - × 只在指针悬停的那一行和活动 tab 上显示，点了关掉那个 tab；在一行上按中键也关掉它，不切 tab。
+  - 在一个 tab 里跑 Claude Code：干活时那一行是转圈的 spinner，停下等你时是强调色的圆点，做完是灰色的圆点，切过去看过以后是淡色的勾，出错是红色三角。指针停在图标上显示 tooltip，停在标题上不显示。
+  - 打开系统设置里的"减弱动态效果"：spinner 换成静态的虚线圆，关掉后又转起来。
+  - 标题很长时截断：有图标的那一行截到图标左边，没有图标的那一行一直到 × 左边；图标和 × 的位置不跟着动。
+  - 某个 tab 的 shell 退出后（没关 tab 的话）标题变淡。
+  - VoiceOver：读一行时读的是标题，再读状态（tooltip 的文字）；× 读作 "Close Tab"。
+  - 侧栏放到右边：上面这些照样成立。放回顶部再回到左边：列表还在，选中的还是活动 tab。
+  - 一个 tab 在干活（spinner 在转）时，把侧栏收起，或者把窗口最小化、用别的窗口挡住：在活动监视器里看 Kelp 的 CPU，和收起前比。【待验证】AppKit 会不会在看不见时自己停掉 spinner；自动测试只量过不显示的窗口，那里转不转都一样（2 秒约 0.04 ms）。
 - 就地改名（第四组）：
   - 双击 tab 标题：出现输入框，文字全选，位置和 tab 标题对齐。
   - 结束方式：Return 提交，Tab 提交，Esc 取消，点终端区域提交，用快捷键切 tab 也提交。

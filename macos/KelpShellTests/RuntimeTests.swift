@@ -446,6 +446,43 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(runtime.windows.count, 1)
     }
 
+    /// Native 的侧栏接上真的 Rust：开窗口后侧栏列出那一个 tab；新建、选中、关闭经 kelp_tab_* 回到
+    /// Rust，Rust 在调用返回前发回新的 TABS_CHANGED，侧栏跟着变。
+    func testTheNativeSidebarListsTheLibrarysTabs() throws {
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        WindowChrome.preferred = .native
+        let restore = try isolateShell()
+        defer { restore() }
+        try "[cursor]\nblink = false\n[window]\ntab_position = \"left\"\n".write(
+            to: dir.appendingPathComponent("config/config.toml"), atomically: true, encoding: .utf8)
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        controller.pushGeometry()
+        // 第一个 tab 是 kelp_app_start 开的。
+        runtime.start()
+        let sidebar = try XCTUnwrap(controller.chromeController?.sidebarTabs, "tabs on the left")
+        let first = try XCTUnwrap(sidebar.snapshot.tabs.first)
+        XCTAssertEqual(sidebar.snapshot.tabs.count, 1)
+        XCTAssertEqual(sidebar.snapshot.active, first.id)
+        XCTAssertEqual(sidebar.table.numberOfRows, 1)
+
+        controller.tabActions.new()
+        XCTAssertEqual(sidebar.snapshot.tabs.count, 2)
+        let second = sidebar.snapshot.tabs[1]
+        XCTAssertEqual(sidebar.snapshot.active, second.id)
+        XCTAssertEqual(sidebar.table.selectedRow, 1)
+
+        // 和用户点了第一行一样。
+        sidebar.table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        XCTAssertEqual(sidebar.snapshot.active, first.id)
+
+        controller.tabActions.close(second.id)
+        XCTAssertEqual(sidebar.snapshot.tabs.map(\.id), [first.id])
+        XCTAssertEqual(sidebar.table.numberOfRows, 1)
+    }
+
     /// 透明背景加模糊：Native 在进全屏的动画一开始（windowWillEnterFullScreen）就报全屏，Rust 退回
     /// 不透明、撤掉模糊；Drawn 要等进去以后。进出全屏失败时按 styleMask 重推。
     func testANativeWindowTurnsOpaqueAsFullScreenBegins() throws {

@@ -1,0 +1,242 @@
+// 侧栏里的 tab 列表（第 4a-2 批，docs/design/macos-shell.md §3.6 第 4a 阶段）：按 TABS_CHANGED 的快照
+// 整份替换，点 tab 选中，× 和中键关闭。拖动排序、改名、右键菜单是 4a-4；+ 在 toolbar 里（4a-3）。
+// 拖放的接收以后不止收 tab：4a-6 还要收拖进来的 pane（kelp-e2），注册拖动类型时别写死成只有 tab 的。
+// 一行的排法照 kelp-app.md §6.4：标题从左边开始，状态图标在 × 左边、位置固定。
+
+import AppKit
+
+/// 侧栏那一栏的内容。view 是 SidebarBackground（玻璃或纯色，ChromeController 设），列表铺在上面。
+@MainActor
+final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
+    let table = SidebarTable()
+    private let background: SidebarBackground
+    private(set) var snapshot = TabSnapshot.empty
+    var actions = TabActions()
+    /// 正在按快照设选中行：这时的 selectionDidChange 不是用户选的，不调 select。
+    private var applying = false
+
+    init(background: SidebarBackground) {
+        self.background = background
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func loadView() {
+        let column = NSTableColumn(identifier: SidebarTabCell.identifier)
+        column.resizingMask = .autoresizingMask
+        table.addTableColumn(column)
+        table.headerView = nil
+        table.style = .sourceList
+        table.rowHeight = 28
+        table.allowsEmptySelection = true
+        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        table.dataSource = self
+        table.delegate = self
+        table.middleClicked = { [weak self] row in self?.close(row: row) }
+        table.setAccessibilityLabel("Tabs")
+
+        let scroll = NSScrollView()
+        scroll.documentView = table
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: background.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: background.bottomAnchor),
+        ])
+        view = background
+    }
+
+    /// TABS_CHANGED：整份替换。id 和顺序都没变时只重载变了的行，working 的 spinner 不会每次重来。
+    func show(_ new: TabSnapshot) {
+        loadViewIfNeeded()
+        let old = snapshot
+        snapshot = new
+        applying = true
+        defer { applying = false }
+        if old.tabs.map(\.id) == new.tabs.map(\.id) {
+            let changed = IndexSet(new.tabs.indices.filter { new.tabs[$0] != old.tabs[$0] })
+            if !changed.isEmpty {
+                table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0))
+            }
+        } else {
+            table.reloadData()
+        }
+        let active = new.active.flatMap { id in new.tabs.firstIndex { $0.id == id } }
+        let rows = active.map { IndexSet(integer: $0) } ?? IndexSet()
+        if table.selectedRowIndexes != rows {
+            table.selectRowIndexes(rows, byExtendingSelection: false)
+        }
+        for row in 0..<table.numberOfRows {
+            (table.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarTabCell)?
+                .isActive = row == active
+        }
+        if let active { table.scrollRowToVisible(active) }
+    }
+
+    private func close(row: Int) {
+        guard snapshot.tabs.indices.contains(row) else { return }
+        actions.close(snapshot.tabs[row].id)
+    }
+
+    // MARK: NSTableViewDataSource, NSTableViewDelegate
+
+    func numberOfRows(in tableView: NSTableView) -> Int { snapshot.tabs.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let cell =
+            tableView.makeView(withIdentifier: SidebarTabCell.identifier, owner: nil) as? SidebarTabCell
+            ?? SidebarTabCell()
+        let tab = snapshot.tabs[row]
+        cell.tab = tab
+        cell.isActive = tab.id == snapshot.active
+        cell.closeClicked = { [weak self] id in self?.actions.close(id) }
+        return cell
+    }
+
+    /// 点了一行：交给 Rust，Rust 回发的快照里 active 就是它。
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !applying else { return }
+        let row = table.selectedRow
+        guard snapshot.tabs.indices.contains(row) else { return }
+        actions.select(snapshot.tabs[row].id)
+    }
+}
+
+/// 侧栏的表格：中键点一行关闭那个 tab。和 Drawn 模式的 tab 栏（在 TerminalView 里）一样：不当第一
+/// 响应者，点一行切 tab 以后键盘还在终端里；窗口不在前面时第一下就切。
+final class SidebarTable: NSTableView {
+    var middleClicked: (Int) -> Void = { _ in }
+
+    override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard event.buttonNumber == 2 else { return super.otherMouseDown(with: event) }
+        let row = row(at: convert(event.locationInWindow, from: nil))
+        if row >= 0 { middleClicked(row) }
+    }
+}
+
+/// 侧栏的一行：标题、状态图标、×。× 只在悬停和选中时显示，位置不变，图标也不跟着挪。
+@MainActor
+final class SidebarTabCell: NSTableCellView {
+    static let identifier = NSUserInterfaceItemIdentifier("SidebarTab")
+
+    let title = NSTextField(labelWithString: "")
+    let icon = TabStatusIcon()
+    let close = NSButton()
+    var closeClicked: (UInt64) -> Void = { _ in }
+
+    var tab: TabItem? {
+        didSet { update() }
+    }
+
+    /// 活动 tab：× 一直显示。
+    var isActive = false {
+        didSet { updateClose() }
+    }
+
+    private(set) var hovered = false {
+        didSet { updateClose() }
+    }
+
+    /// 标题的右边：有图标时到图标左边，没有时到 × 左边。
+    private var titleToIcon: NSLayoutConstraint!
+    private var titleToClose: NSLayoutConstraint!
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 200, height: 28))
+        identifier = Self.identifier
+        title.lineBreakMode = .byTruncatingTail
+        title.cell?.truncatesLastVisibleLine = true
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // VoiceOver 读整行（label 是标题，value 是 tooltip），不再单独读标题。
+        title.setAccessibilityElement(false)
+        textField = title
+
+        close.bezelStyle = .accessoryBarAction
+        close.isBordered = false
+        close.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
+        close.imagePosition = .imageOnly
+        close.contentTintColor = .secondaryLabelColor
+        close.setAccessibilityLabel("Close Tab")
+        close.target = self
+        close.action = #selector(closePressed)
+
+        for view in [title, icon, close] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+        titleToIcon = title.trailingAnchor.constraint(lessThanOrEqualTo: icon.leadingAnchor, constant: -4)
+        titleToClose = title.trailingAnchor.constraint(
+            lessThanOrEqualTo: close.leadingAnchor, constant: -4)
+        NSLayoutConstraint.activate([
+            title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            title.centerYAnchor.constraint(equalTo: centerYAnchor),
+            close.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            close.centerYAnchor.constraint(equalTo: centerYAnchor),
+            close.widthAnchor.constraint(equalToConstant: 16),
+            close.heightAnchor.constraint(equalToConstant: 16),
+            icon.trailingAnchor.constraint(equalTo: close.leadingAnchor, constant: -4),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: TabStatusIcon.side),
+            icon.heightAnchor.constraint(equalToConstant: TabStatusIcon.side),
+            titleToClose,
+        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        update()
+        updateClose()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private func update() {
+        title.stringValue = tab?.title ?? ""
+        title.textColor = tab?.exited == true ? .tertiaryLabelColor : .labelColor
+        icon.status = tab?.status
+        icon.tooltip = tab?.tooltip
+        icon.isHidden = tab?.status == nil
+        // 有图标时标题截到图标左边；没有时可以用图标的位置，一直到 × 左边。
+        titleToIcon.isActive = !icon.isHidden
+        titleToClose.isActive = icon.isHidden
+        setAccessibilityLabel(tab?.title)
+        setAccessibilityValue(tab?.tooltip)
+    }
+
+    private func updateClose() {
+        close.isHidden = !(isActive || hovered)
+    }
+
+    @objc private func closePressed() {
+        if let tab { closeClicked(tab.id) }
+    }
+
+    // MARK: 悬停
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas where area.owner === self { removeTrackingArea(area) }
+        addTrackingArea(
+            NSTrackingArea(
+                rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+                owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        hovered = false
+    }
+}

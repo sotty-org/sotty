@@ -77,6 +77,12 @@ final class ChromeController: NSSplitViewController {
     private(set) var layout: TabLayout?
     /// 用户改了侧栏（拖完分隔条、拖到边上折叠或展开、toggleSidebar）：宽度（点）和折叠。
     var sidebarChanged: (CGFloat, Bool) -> Void = { _, _ in }
+    /// 最后一份 TABS_CHANGED。位置变了重建侧栏时交给新的那一栏。
+    private(set) var tabs = TabSnapshot.empty
+    /// 侧栏（以后还有顶部 tab 条）上的 tab 操作。
+    var tabActions = TabActions() {
+        didSet { sidebarTabs?.actions = tabActions }
+    }
     private var minWidth: NSLayoutConstraint!
     private var minHeight: NSLayoutConstraint!
     /// 侧栏展开时的宽度。折叠以后回报它，不报折叠后的 0。只在按布局设好、用户拖完分隔条时更新：
@@ -180,6 +186,17 @@ final class ChromeController: NSSplitViewController {
         }
     }
 
+    /// TABS_CHANGED：转给现在的侧栏。tab 在顶部时先存着（4a-3 的 tab 条再接）。
+    func showTabs(_ snapshot: TabSnapshot) {
+        tabs = snapshot
+        sidebarTabs?.show(snapshot)
+    }
+
+    /// 侧栏里的 tab 列表。tab 在顶部时 nil。
+    var sidebarTabs: SidebarTabsController? {
+        sidebarItem?.viewController as? SidebarTabsController
+    }
+
     /// 侧栏现在的宽度（点）。折叠时是 0。
     var sidebarWidth: CGFloat {
         guard let sidebarItem, !sidebarItem.isCollapsed else { return 0 }
@@ -187,10 +204,12 @@ final class ChromeController: NSSplitViewController {
     }
 
     private func makeSidebarItem(_ position: TabLayout.Position) -> NSSplitViewItem? {
-        let content = NSViewController()
+        guard position != .top else { return nil }
         let background = SidebarBackground()
         background.color = self.background
-        content.view = background
+        let content = SidebarTabsController(background: background)
+        content.actions = tabActions
+        content.show(tabs)
         let item: NSSplitViewItem
         switch position {
         case .top:
