@@ -25,8 +25,8 @@ struct Split {
 
 /// 左右两个 pane，每个 8x3 格，右边多出几个物理像素（除不尽格宽的边缘）。两个 pane 之间空出
 /// `gap` 个物理像素（相当于分隔线的位置）
-fn split(gap: u32) -> Split {
-    let cfg = RenderConfig {
+fn config() -> RenderConfig {
+    RenderConfig {
         font: FontConfig {
             family: "Menlo".into(),
             size_pt: 12.0,
@@ -41,12 +41,15 @@ fn split(gap: u32) -> Split {
             ..Default::default()
         },
         ..Default::default()
-    };
+    }
+}
+
+fn split(gap: u32) -> Split {
     let mut r = Renderer::new_offscreen(
         GpuContext::new().unwrap(),
         (1, 1),
         SCALE as f64,
-        cfg,
+        config(),
         Arc::new(|| {}),
     )
     .unwrap();
@@ -284,5 +287,47 @@ fn the_grid_is_centered_where_grid_origin_for_says() {
     assert!(lit((x0, y0)) && lit((x0 + cw - 1, y0 + ch - 1)));
     for p in [(x0 - 1, y0), (x0, y0 - 1), (x0 + cw, y0), (x0, y0 + ch)] {
         assert!(!lit(p), "{p:?}");
+    }
+}
+
+/// 1.5 倍、矩形的边落在半个像素上时（窗口宽度除不尽、侧栏拖到小数位置），第一个格子也正好画在
+/// `grid_origin_for` 报的位置。左右的余量差 1 到 2 px 是取整造成的，不检查（a5b 复查）
+#[test]
+fn the_grid_origin_matches_the_drawing_at_one_and_a_half() {
+    let scale = 1.5_f32;
+    let mut r = Renderer::new_offscreen(
+        GpuContext::new().unwrap(),
+        (900, 300),
+        f64::from(scale),
+        config(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let m = r.cell_metrics();
+    let (cw, ch) = (m.cell_w as usize, m.cell_h as usize);
+    for (x, y, w, h) in [
+        (0.0, 0.0, 300.0, 120.0),
+        (10.9, 3.5, 287.4, 101.7),
+        (201.25, 0.7, 197.9, 133.3),
+        (55.75, 20.25, 333.3, 77.7),
+    ] {
+        let rect = Rect::new(x, y, w, h);
+        let (x0, y0) = r.grid_origin_for(rect);
+        let (x0, y0) = (x0 as usize, y0 as usize);
+        let mut snap = snapshot(DARK);
+        snap.rows[0].cells[0] = Cell::BLANK;
+        snap.cursor.point = ViewPoint { row: 0, col: 0 };
+        let mut pane = PaneView::default();
+        let mut f = r.begin_frame();
+        f.pane(&mut pane, &mut snap, rect);
+        assert!(matches!(f.present(), FrameOutcome::Presented(_)));
+        let (pw, _, px) = r.read_offscreen().unwrap();
+        // 实心块光标填满第一个格子
+        let lit = |(px_x, px_y): (usize, usize)| px[(px_y * pw as usize + px_x) * 4 + 1] > 200;
+        let case = format!("{rect:?} origin {:?}", (x0, y0));
+        assert!(lit((x0, y0)) && lit((x0 + cw - 1, y0 + ch - 1)), "{case}");
+        for p in [(x0 - 1, y0), (x0, y0 - 1), (x0 + cw, y0), (x0, y0 + ch)] {
+            assert!(!lit(p), "{case} {p:?}");
+        }
     }
 }
