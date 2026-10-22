@@ -336,7 +336,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | DSR、DECXCPR | P0 | |
 | XTWINOPS 14/16/18（像素和格子尺寸） | P1 | 需要 app 提供 cell 的像素尺寸（`resize` 会带上） |
 | XTGETTCAP（`DCS + q`）、DECRQSS（`DCS $ q`：`m`、`r`、` q`、`s`） | P1 | 已实现（`terminal/dcs.rs`、`tcap.rs`）。XTGETTCAP 的名单和理由见 `docs/research/terminfo.md` §2.3，不认识的名字不回。DECRQSS 和 libghostty 逐字一致（`kelp-vt-difftest/tests/dcs.rs`，其中随机 SGR 500 例）；不认识的设置回 `DCS 0 $ r ST`，超过两个字节的不回 |
-| DECRQCRA（矩形校验和） | P1，测试用 | **esctest 靠它读回屏幕内容**。【事实】Ghostty 实现了（`xt_checksum.zig`）。产品构建里默认关闭 |
+| DECRQCRA（矩形校验和）、XTCHECKSUM（`CSI Ps # y`） | P1，测试用 | 已实现（`terminal/checksum.rs`，移植自 Ghostty 的 `xt_checksum.zig`，MIT）。**esctest 靠它读回屏幕内容**。默认不应答，`Terminal::set_checksum_reports(true)` 打开：程序能一格一格地算校验和，把屏幕上别的程序的输出读回去。关着时 XTCHECKSUM 也忽略；RIS、DECSTR 把算法恢复成 DEC 的。和 libghostty 逐字一致（`kelp-vt-difftest/tests/checksum.rs`：手写用例、common 的屏幕各试 32 种算法、随机屏幕 2000 例）。没有 DECSCA，受保护属性（+0x04）不加 |
 
 所有应答都放在 `reply/` 模块里，每条都有单元测试（agent-cli-integration §6.11 的要求）。
 

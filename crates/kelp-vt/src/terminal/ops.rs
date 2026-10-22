@@ -241,6 +241,10 @@ impl State {
             return;
         }
         self.scrollback_erased = false;
+        // REP 重复的是收到的字符，按那时的字符集重新转换（xterm 的 lastchar、libghostty 的
+        // previous_char 都是转换之前的）。挂着 SS2/SS3 时 REP 会用掉这次切换，这一点只和 libghostty
+        // 一致：xterm 的 REP 直接用 GL，不碰单次切换（charproc.c CASE_REP）。
+        let raw = c;
         let c = self.screen_mut().charsets.take().map(c);
         let clusters = self.modes.get(Mode::GraphemeCluster);
         if clusters
@@ -258,7 +262,7 @@ impl State {
             }
             return;
         }
-        self.preceding = Some(c);
+        self.preceding = Some(raw);
         let cols = self.cols_usize();
         let autowrap = self.modes.get(Mode::Autowrap);
         if self.screen().cursor.pending_wrap {
@@ -1166,17 +1170,28 @@ impl State {
         self.put_str(&buf);
     }
 
-    /// DECALN：整屏填 E，光标回原点，滚动区复位。
+    /// DECALN：整屏填 E，光标回原点，滚动区复位，关掉 DECOM。SGR 属性清掉、前景和背景色留着（xterm 的
+    /// resetRendition 和 libghostty 的 decaln 一样）。E 用这个样式，照 libghostty；xterm 填的 E 是默认色、
+    /// 不带属性（`ScrnFillRectangle` 的 keepColors 是 False）。
     pub(crate) fn screen_alignment(&mut self) {
         let (cols, rows) = (self.cols_usize(), self.rows);
         self.top = 0;
         self.bottom = rows - 1;
+        self.modes.set(Mode::Origin, false);
         let screen = self.screen_mut();
+        let pen = screen.cursor.pen;
+        screen.cursor.pen = crate::storage::Style {
+            fg: pen.fg,
+            bg: pen.bg,
+            ..Default::default()
+        };
+        screen.pen_changed();
+        let e = Cell::new('E', Wide::Narrow, screen.pen_id());
         for y in 0..rows {
             let mut r = screen.row_mut(y);
             r.fill(0, cols, Cell::BLANK);
             for x in 0..cols {
-                r.set(x, Cell::new('E', Wide::Narrow, 0));
+                r.set(x, e);
             }
             r.row.flags.remove(RowFlags::WRAPPED);
         }

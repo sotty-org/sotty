@@ -18,7 +18,7 @@ fn param(params: &Params, i: usize, default: u16) -> u16 {
 }
 
 /// 第 `i` 个参数，0 保留为 0（ED、EL、TBC、DSR 这类 0 有意义的）。
-fn param0(params: &Params, i: usize) -> u16 {
+pub(super) fn param0(params: &Params, i: usize) -> u16 {
     params
         .iter()
         .nth(i)
@@ -168,6 +168,8 @@ impl Perform for State {
                 op => self.window_op(op),
             },
             ([], 'u') => self.restore_cursor(),
+            ([b'*'], 'y') => self.report_checksum(params),
+            ([b'#'], 'y') => self.select_checksum(params),
             _ => {}
         }
     }
@@ -630,6 +632,7 @@ impl State {
         screen.saved = None;
         self.cursor_shape = None;
         self.cursor_blink = false;
+        self.checksum = Default::default();
         // xterm 的软重置也恢复 256 色调色板（libghostty 同样），OSC 10/11/12 的颜色不动。
         if self.palette.indexed != self.default_palette.indexed {
             self.palette.indexed = self.default_palette.indexed;
@@ -670,6 +673,7 @@ impl State {
         self.graphics.reset();
         self.apc = None;
         self.selection = None;
+        self.checksum = Default::default();
         self.full_damage = true;
     }
 

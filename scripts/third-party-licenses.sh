@@ -42,6 +42,7 @@ Rosé Pine for Ghostty (commit d8b4ec0, Rosé Pine themes)|kelp-render|crates/ke
 Solarized (commit 62f656a, Solarized themes)|kelp-render|crates/kelp-render/themes/LICENSE-solarized
 Ghostty kitty placeholder diacritics table (commit 765ea37)|kelp-vt|crates/kelp-vt/LICENSE-GHOSTTY
 Ghostty character width rule (commit 765ea37, src/build/uucode_config.zig WidthComponent)|kelp-vt|crates/kelp-vt/LICENSE-GHOSTTY
+Ghostty rectangle checksum (commit 765ea37, src/terminal/xt_checksum.zig)|kelp-vt|crates/kelp-vt/LICENSE-GHOSTTY
 uucode 0.2.0 (commit 9d55524, character width rule)|kelp-vt|crates/kelp-vt/LICENSE-uucode
 uucode 0.2.0 (commit 9d55524, grapheme break test cases)|kelp-vt|crates/kelp-vt/LICENSE-uucode
 VS Code shell integration scripts (commit 74481a3, zsh)|kelp-appcore|crates/kelp-appcore/shell-integration/zsh/LICENSE-vscode.txt

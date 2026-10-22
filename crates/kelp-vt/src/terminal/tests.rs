@@ -13,7 +13,7 @@ fn term() -> Terminal {
     Terminal::new(config())
 }
 
-fn config() -> TermConfig {
+pub(super) fn config() -> TermConfig {
     TermConfig {
         size: GridSize {
             cols: 20,
