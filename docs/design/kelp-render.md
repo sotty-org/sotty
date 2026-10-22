@@ -702,6 +702,10 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - 反过来变透明时，屏上那一帧本来就不透明，被当成非 opaque 合成也一样，所以当场切。
   - 【实测】离屏测试 `going_opaque_draws_one_opaque_frame_before_the_layer_turns_opaque`（真的 CAMetalLayer）：改动前，改回 1 的当下 layer 就是 opaque、窗口背景已经发出，测试失败。会不会真的暗一帧，取决于合成器，离屏看不到，交给手动看。
   - 【实测】6 个变异都被抓到：当场切、不要下一帧、切的那一帧不发窗口背景、模糊不留、`see_through` 不看这个状态、第一帧就切。
+  - a5b 复查补的两处（2026-10-22）：
+    - 改的当下 surface 一次也不 configure（每次 configure 都要重设 layer）。不透明度改成 1 之前先打开 `see_through`，否则会先切到 Opaque、再切回来，多两次 configure，画面结果不变。测试用渲染器的 configure 计数（`surface_configure_count`）守住。
+    - 窗口背景和上次发的一样时不重发（`send_background`）。例如 0.5 → 1 → 0.5：1 还在等下一帧、没有发出去，回到 0.5 时窗口本来就是 0.5。
+  - 【实测】这两处的 4 个变异都被抓到：去掉先开 `see_through`、总是发、发了不记、alpha mode 切换时不计数。
   - 手动验收：`background_opacity` 在 0.5 和 1 之间来回改（存配置文件），以及进出原生全屏、开关"减少透明度"，看切回不透明的那一下有没有一帧变暗。
 - **混合：帧缓冲存预乘 alpha**。
   - 所有管线都用 `PREMULTIPLIED_ALPHA_BLENDING`，清屏色写成 (bg × a, a)。文字按覆盖率 c 画上去以后，像素是 (fg·c + bg·a·(1−c), c + a·(1−c))。合成器按预乘公式叠到桌面 D 上，得到 fg·c + (1−c)·(bg·a + D·(1−a))，正好是"文字画在半透明背景上"，边缘不发黑也不发白。

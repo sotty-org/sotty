@@ -402,6 +402,8 @@ struct WindowState {
     see_through: bool,
     /// 背景刚从透明回到不透明，layer 和窗口还没切（[`Session::sync_background_opacity`]）。
     opaque_hold: OpaqueHold,
+    /// 上次发给窗口的背景（[`WindowEffect::SetBackground`]），一样的不重发。
+    sent_background: ([u8; 3], f32),
 }
 
 /// 背景从透明回到不透明时，layer 和窗口晚一帧切成 opaque（[`Session::sync_background_opacity`]）。
@@ -1312,8 +1314,7 @@ impl Session {
         }
         let palette = theme.palette();
         w.renderer.set_theme(theme);
-        self.effects
-            .push_window(w.id, window_background(&w.renderer));
+        send_background(&mut self.effects, w);
         w.tab_bar = None;
         w.status = None;
         for pane in self.panes.values() {
@@ -4351,6 +4352,7 @@ impl Session {
                 }),
             )
         }?;
+        let sent_background = background_of(&renderer);
         self.effects.push_window(id, window_background(&renderer));
         // 侧栏的宽度和折叠状态：状态文件里有就用它，没有用配置的宽度。
         if let Some(path) = &self.state_path {
@@ -4412,6 +4414,7 @@ impl Session {
             glass: None,
             see_through: false,
             opaque_hold: OpaqueHold::Off,
+            sent_background,
         });
         Ok(())
     }
@@ -4568,8 +4571,7 @@ impl Session {
                 w.opaque_hold = OpaqueHold::Pending;
             } else {
                 w.opaque_hold = OpaqueHold::Off;
-                self.effects
-                    .push_window(w.id, window_background(&w.renderer));
+                send_background(&mut self.effects, w);
             }
         }
         w.renderer
@@ -4607,8 +4609,7 @@ impl Session {
             }
             OpaqueHold::Drawn => {
                 w.opaque_hold = OpaqueHold::Off;
-                self.effects
-                    .push_window(w.id, window_background(&w.renderer));
+                send_background(&mut self.effects, w);
             }
         }
         let strip = w.chrome.tab_strip;
@@ -5820,12 +5821,25 @@ fn glass_frame(strip: Rect, placement: TabPlacement, opaque: bool) -> Rect {
 
 /// 窗口背景色用终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。不透明度用渲染器
 /// 实际画出来的（kelp-render.md §7.6）。
-fn window_background(renderer: &Renderer) -> WindowEffect {
-    let bg = renderer.theme().terminal.bg;
-    WindowEffect::SetBackground {
-        rgb: [bg.r, bg.g, bg.b],
-        opacity: renderer.background_alpha(),
+/// 窗口背景和上次发的不同时才发。一帧之内 0.5 → 1 → 0.5 时 1 还没发出去（等着晚一帧切），
+/// 回到 0.5 不用再发一次。
+fn send_background(effects: &mut EffectQueue, w: &mut WindowState) {
+    let now = background_of(&w.renderer);
+    if now != w.sent_background {
+        w.sent_background = now;
+        effects.push_window(w.id, window_background(&w.renderer));
     }
+}
+
+fn window_background(renderer: &Renderer) -> WindowEffect {
+    let (rgb, opacity) = background_of(renderer);
+    WindowEffect::SetBackground { rgb, opacity }
+}
+
+/// 窗口背景的颜色和不透明度。
+fn background_of(renderer: &Renderer) -> ([u8; 3], f32) {
+    let bg = renderer.theme().terminal.bg;
+    ([bg.r, bg.g, bg.b], renderer.background_alpha())
 }
 
 /// 上次露出活动 tab 之后，活动 tab、tab 数和布局都没变。
@@ -7906,18 +7920,29 @@ mod tests {
             h.app.render();
             look(h)
         };
+        // surface 的 configure 次数：每次都要等 GPU，改的当下不该来回切 alpha mode
+        let configures = |h: &Offscreen| {
+            h.app
+                .window
+                .as_ref()
+                .unwrap()
+                .renderer
+                .surface_configure_count()
+        };
         h.app.config.window.background_blur = true;
         set_opacity(&mut h, 0.5);
         frame(&mut h);
         assert!(!h._layer.isOpaque());
 
         for how in ["config", "force opaque"] {
+            let before = configures(&h);
             match how {
                 "config" => set_opacity(&mut h, 1.0),
                 _ => h.app.set_force_opaque(WIN, true),
             }
             // 改的当下什么都不切，只要一帧
             assert_eq!(look(&mut h), (vec![], vec![], false, 1.0, true), "{how}");
+            assert_eq!(configures(&h), before, "{how}");
             // 第一帧按不透明画，layer 和窗口还是非 opaque，模糊留着，再要一帧
             assert_eq!(frame(&mut h), (vec![], vec![], false, 1.0, true), "{how}");
             // 第二帧才切
@@ -7926,6 +7951,7 @@ mod tests {
                 (vec![1.0], vec![false], true, 1.0, false),
                 "{how}"
             );
+            assert_eq!(configures(&h), before + 1, "{how}");
             // 变透明：当场切
             match how {
                 "config" => set_opacity(&mut h, 0.5),
@@ -7943,13 +7969,21 @@ mod tests {
             );
         }
 
-        // 切到一半又改回透明：直接回去，不切 opaque
-        set_opacity(&mut h, 1.0);
-        frame(&mut h);
-        set_opacity(&mut h, 0.5);
-        assert!(!look(&mut h).2);
-        for _ in 0..2 {
-            assert!(!frame(&mut h).2);
+        // 切到一半又改回透明：直接回去，不切 opaque。窗口一直是 0.5，不重发背景
+        for frames_between in [0, 1] {
+            set_opacity(&mut h, 1.0);
+            for _ in 0..frames_between {
+                frame(&mut h);
+            }
+            set_opacity(&mut h, 0.5);
+            let (backgrounds, _, opaque, ..) = look(&mut h);
+            assert!(!opaque, "{frames_between}");
+            assert_eq!(backgrounds, Vec::<f32>::new(), "{frames_between}");
+            for _ in 0..2 {
+                let (backgrounds, _, opaque, ..) = frame(&mut h);
+                assert!(!opaque, "{frames_between}");
+                assert_eq!(backgrounds, Vec::<f32>::new(), "{frames_between}");
+            }
         }
     }
 
