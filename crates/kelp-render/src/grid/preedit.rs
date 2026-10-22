@@ -1,6 +1,7 @@
 //! IME 预编辑：在光标位置用预编辑文本覆盖网格（只在渲染端替换，不写回内核）。设计见 §5.8。
 
 use kelp_core::{Cell, CellExtra, CellFlags, Row, TextCluster, UnderlineStyle};
+use unicode_script::{Script, UnicodeScript};
 
 /// 与 winit `Ime::Preedit(text, cursor)` 对应。`cursor` 是 text 里的字节区间：
 /// 起止相同表示插入点，不同表示输入法选中的分句（画粗下划线），插入点取区间末尾。
@@ -27,31 +28,10 @@ pub(crate) struct Placed {
     pub caret_col: u16,
 }
 
-/// `p.clusters` 换成字节区间。开头宽 0 的簇（组合符打头）按 1 格排，不然没有地方画。
-///
-/// `clusters` 要覆盖整段文字（end 严格递增、落在字符边界上、最后一个是 `text.len()`）。不满足
-/// 时是调用方没量，debug 下报错；release 退回每个字符一格。
-fn clusters(p: &Preedit) -> Vec<Cluster> {
-    let covers = covers(p);
-    // 只打字节数和簇数，不打文字：预编辑是用户正在打的内容，可能是密码。
-    debug_assert!(
-        covers,
-        "preedit clusters don't cover the text: {} bytes, {} clusters",
-        p.text.len(),
-        p.clusters.len()
-    );
-    if !covers {
-        return p
-            .text
-            .char_indices()
-            .map(|(i, c)| Cluster {
-                text: i..i + c.len_utf8(),
-                width: 1,
-            })
-            .collect();
-    }
+/// 量出来的簇换成字节区间。开头宽 0 的簇（组合符打头）按 1 格排，不然没有地方画。
+fn clusters(measured: &[TextCluster]) -> Vec<Cluster> {
     let mut start = 0;
-    p.clusters
+    measured
         .iter()
         .map(|c| {
             let text = start..c.end;
@@ -64,6 +44,25 @@ fn clusters(p: &Preedit) -> Vec<Cluster> {
         .collect()
 }
 
+/// 调用方没量时的退路（release；debug 下先报错）：继承前一个字的文字体系的码点（组合符、ZWJ、
+/// 变体选择符）并进前一个簇，在开头时自成一个宽 0 的簇；其余每个字符一簇、一格。不知道宽度表，
+/// 宽字符也只给一格。
+fn unmeasured(text: &str) -> Vec<TextCluster> {
+    let mut out: Vec<TextCluster> = Vec::new();
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        match out.last_mut() {
+            Some(last) if c.script() == Script::Inherited => last.end = end,
+            _ => out.push(TextCluster {
+                end,
+                width: u8::from(c.script() != Script::Inherited),
+            }),
+        }
+    }
+    out
+}
+
+/// `clusters` 要覆盖整段文字：end 严格递增、落在字符边界上、最后一个是 `text.len()`。
 fn covers(p: &Preedit) -> bool {
     let mut start = 0;
     p.clusters.iter().all(|c| {
@@ -76,8 +75,25 @@ fn covers(p: &Preedit) -> bool {
 /// 把预编辑文本写进 `row`（`row` 已经是光标所在行的拷贝），返回起始列和插入点列。
 /// 超出行尾时整体左移；比整行还宽时丢掉开头，保证插入点可见。
 pub(crate) fn compose(row: &mut Row, p: &Preedit, cursor_col: u16) -> Placed {
+    let covers = covers(p);
+    // 只打字节数和簇数，不打文字：预编辑是用户正在打的内容，可能是密码。
+    debug_assert!(
+        covers,
+        "preedit clusters don't cover the text: {} bytes, {} clusters",
+        p.text.len(),
+        p.clusters.len()
+    );
+    if covers {
+        place(row, p, &p.clusters, cursor_col)
+    } else {
+        place(row, p, &unmeasured(&p.text), cursor_col)
+    }
+}
+
+/// 按 `measured` 的簇排 `p`。
+fn place(row: &mut Row, p: &Preedit, measured: &[TextCluster], cursor_col: u16) -> Placed {
     let cols = row.cells.len() as u16;
-    let mut cl = clusters(p);
+    let mut cl = clusters(measured);
     let caret_byte = p.cursor.map(|(_, end)| end).unwrap_or(p.text.len());
     let selected = p.cursor.filter(|(a, b)| a != b).map(|(a, b)| a..b);
     let width = |cl: &[Cluster]| cl.iter().map(|c| c.width).sum::<u16>();
@@ -361,6 +377,33 @@ mod tests {
         assert!(!covers(&p("ab", &[2, 1])), "goes back");
         assert!(!covers(&p("中", &[1, 3])), "inside a character");
         assert!(!covers(&p("ab", &[1, 3])), "past the end");
+    }
+
+    /// 没量时的退路：组合符、ZWJ、变体选择符并进前一个簇，打头时自成宽 0 的簇；其余每字一格。
+    #[test]
+    fn the_unmeasured_fallback_keeps_marks_with_their_base() {
+        let c = |end, width| TextCluster { end, width };
+        assert_eq!(
+            unmeasured("\u{301}e\u{301}中\u{2764}\u{fe0f}x"),
+            [c(2, 0), c(5, 1), c(8, 1), c(14, 1), c(15, 1)]
+        );
+        assert_eq!(unmeasured(""), []);
+    }
+
+    /// 退路的簇和量过的一样排：打头宽 0 的簇占一格，插入点在簇中间时算到终点。
+    #[test]
+    fn the_fallback_is_laid_out_like_measured_clusters() {
+        let p = Preedit {
+            text: "\u{301}e\u{301}x".into(),
+            cursor: Some((3, 3)),
+            clusters: Vec::new(),
+        };
+        let mut r = row(10);
+        let placed = place(&mut r, &p, &unmeasured(&p.text), 0);
+        assert_eq!(r.cells[0].ch, '\u{301}');
+        assert_eq!(r.grapheme(&r.cells[1]), Some("e\u{301}"));
+        assert_eq!(r.cells[2].ch, 'x');
+        assert_eq!(placed.caret_col, 2);
     }
 
     /// 没量过是调用方的错，debug 下报出来；报错里没有预编辑的文字。
