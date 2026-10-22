@@ -67,6 +67,13 @@ set_by=$(rustflags_set_by | sort -u)
 flags=
 remap() { flags="$flags${flags:+$(printf '\037')}--remap-path-prefix=$1=$2"; }
 remap "$PWD/" ""
+# 标准库：装了 rust-src 组件时，rustc 把内联进来的标准库代码的源码路径从 /rustc/<哈希>/ 换回本机的
+# <sysroot>/lib/rustlib/src/rust/（【实测】rustc 1.98.1，一个用 BTreeMap 的小程序，不 remap 时
+# 3 条，remap 后 0 条）。换回原来的写法。
+sysroot=$(rustc --print sysroot)
+rustc_hash=$(rustc -vV | sed -n 's/^commit-hash: //p')
+[ -n "$rustc_hash" ] || { echo "rustc -vV did not report a commit hash" >&2; exit 1; }
+remap "$sysroot/lib/rustlib/src/rust/" "/rustc/$rustc_hash/"
 remap "$cargo_home/registry/src/" /cargo/registry/src/
 for index in "$cargo_home"/registry/src/*/; do
     [ -d "$index" ] && remap "$index" /cargo/registry/src/index/
