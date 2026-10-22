@@ -288,8 +288,10 @@ impl Sheets {
 
     /// 请求一个提示。同一种还在排队时换成新的内容。
     ///
-    /// 提示的标题都写成完整的句子，带句号（AGENTS.md：alert 标题是完整句子时用 sentence-style
-    /// 加句末标点）。
+    /// Kelp 的 notice 标题约定用完整的句子，sentence-style，带句号（"Kelp couldn't paste the
+    /// image."）。这比 AGENTS.md 严：AGENTS.md 也允许短语标题用 title-style、不加标点，但 notice
+    /// 不用这种写法，下面的 debug_assert 会拦住。确认框（[`Sheets::confirm`]）不受
+    /// 这条约束。
     pub fn notice(&mut self, spec: NoticeSpec) -> Vec<Effect> {
         debug_assert!(
             spec.title.ends_with('.'),
