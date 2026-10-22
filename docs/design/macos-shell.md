@@ -424,7 +424,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
   - `$'…'` 的转义只保证 POSIX 类 shell（bash、zsh、ksh）。
   - 第一版不收只有图片数据的拖放和 file promise。【推断】file promise 以后可以由 Swift 先接到临时目录，再走 `drop_files`；纯图片数据可以复用 ⌘V 存图片那条路。
 - 【已做】"减少透明度"（ABI 版本 8；kelp-f6、kelp-e2 同意，2026-10-22）：
-  - `kelp_app_set_reduce_transparency(app, reduce)`，和 `kelp_app_set_reduce_motion` 一样在 app 上，可以每轮推，没变时什么也不做。【待做】Swift 在 `Runtime.pushSystemState` 和 `accessibilityDisplayOptionsDidChange` 里推，kelp-e2 在 4a-1b 里加；加之前 Swift 外壳下这个开关不起作用。
+  - `kelp_app_set_reduce_transparency(app, reduce)`，和 `kelp_app_set_reduce_motion` 一样在 app 上，可以每轮推，没变时什么也不做。Swift 在 `Runtime.pushSystemState`（建窗口之前）和 `accessibilityDisplayOptionsDidChange` 里推（4a-1b）。
   - 规则搬进 appcore 的 `Session::sync_opacity`，winit 和 Swift 用同一套：开了"减少透明度"或窗口在原生全屏里（`set_titlebar` 的 `fullscreen`）时透明背景退回不透明；系统有玻璃、没开"减少透明度"时能用玻璃侧栏。winit 前端只推两个事实（`set_reduce_transparency`、`set_glass_supported`），不再自己算。【事实】和 winit 原来的规则等价：它每轮推标题栏，`fullscreen` 读的也是 styleMask 的 FullScreen 位。
   - Native 下 `fullscreen` 由 Swift 在 `windowWillEnterFullScreen` 里填（kelp-e2），所以进全屏动画一开始就退回不透明。
   - 测试：appcore 的 `opacity_follows_reduce_transparency_and_fullscreen`（建窗口之前推的值也生效、两个条件都撤掉才恢复、别的窗口的标题栏不算）；ffi.rs 的 `reduce_transparency_turns_the_background_opaque`（配置 0.8，经 C ABI 开关，窗口背景的不透明度在 1 和 0.8 之间切，没变时不发）。
@@ -826,7 +826,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
 - 开关：开发期间 app 默认还是 Drawn。`WindowChrome.preferred` 读 `UserDefaults` 的 `KelpNativeChrome`，启动参数 `-KelpNativeChrome YES` 或 `defaults write` 打开 Native，建窗口时读一次。第 4a-5 批改成默认 Native，到时候决定开关是删掉，还是留成隐藏的调试项。
 - 分批：
   - 4a-1 窗口结构（【已做】）；
-  - 4a-1b 处理 `SET_BACKDROP`，以及"减少透明度"（`kelp_app_set_reduce_transparency`，kelp-99）；
+  - 4a-1b 处理 `SET_BACKDROP`，以及"减少透明度"（`kelp_app_set_reduce_transparency`，kelp-99）（【已做】）；
   - 4a-2 侧栏的 tab 列表；
   - 4a-3 顶部 tab 条；
   - 4a-4 拖动排序、改名、右键菜单；
@@ -850,6 +850,19 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 【实测】ac9 复查后 120 个用例（116 passed，4 个 FrameLink 用例因为屏幕锁着跳过）。变异 bar64 共 5 处，各自都有测试失败：每次按下都报、按下时不记状态、拖完不记宽度、拖到折叠记成 0、每次 resize 都记宽度。
     - `RuntimeTests` 用真库建一个 Native 窗口：`kelp_window_new` 返回前已经收到布局。
     - 变异 bar62 共 14 处，各自都有测试失败：左侧栏加在最后、apply 也回报、拖动不报、两种 toggle 不报、报当前宽度（折叠后是 0）、报想设的宽度（没夹过的）、不折叠、不管玻璃、终端顶到窗口顶边、右侧栏多减分隔条、最小尺寸设在窗口上、不处理布局、不设宽度。
+
+- 4a-1b（`macos/KelpShell/Backdrop.swift`）：
+  - `SET_BACKDROP` 的模糊：TerminalView 的 backing layer 就是 `CAMetalLayer`，子 view 只能盖在 Metal 上面，所以模糊放在它的父 view `TerminalContainer` 里、排在最下面。Drawn 时 `TerminalContainer` 是窗口的 contentView，终端铺满；Native 时它是终端那一栏，模糊铺满这一栏，包括终端上面那一条。模糊的参数和 kelp-platform 的 `Backdrop` 一样（under-window 材质、behind-window），第一次要用时才建，不接点击，`mouseDownCanMoveWindow` 返回 NO。
+  - 玻璃侧栏（`has_glass`）不做。【事实】Swift 外壳不推 `set_glass_supported`，Rust 发的 `has_glass` 恒为 false；Native 下侧栏是系统的 sidebar。
+  - Native 下终端上面那一条（`TitlebarStrip`）和 `sidebar_glass = false` 时的纯色侧栏不在 Metal 里，按 `SET_BACKGROUND` 画主题背景色，alpha 是终端的不透明度。原来用的是窗口背景色，透明时它几乎全透明（`setBackground`），那一条会露出没有颜色的桌面。纯色侧栏不透明度小于 1 时，下面系统 sidebar 的材质会透出来一些。那一条的 `mouseDownCanMoveWindow` 返回 YES，拖动和双击照旧交给系统。
+  - "减少透明度"：见上面的"减少透明度（ABI 版本 8）"一条。
+  - 全屏：Native 在 `windowWillEnterFullScreen` 里推 `set_titlebar`，`fullscreen` 填 true，进全屏的动画一开始就退回不透明；退出照旧在 `DidExit` 之后推，所以退出时要等动画结束才恢复透明。和进入不对称是有意的：【推断】退出动画期间窗口还在全屏 Space 里，后面没有桌面，提前变透明只会让画面变暗。进出全屏失败时（`windowDidFailToEnterFullScreen`、`windowDidFailToExitFullScreen`）按 styleMask 重推一次，否则 WillEnter 报的全屏会一直留着（ac9 复查发现）。Drawn 照旧在 `DidEnter` 之后推，因为标题栏几何要等进了全屏才对。【待验证】动画期间看不看得出两者的差别，等用户实际用的时候再看（§5.2 的"减少透明度（ABI 8）"一条）。
+  - kelp-platform 的 `in_native_fullscreen` 删掉了：规则搬进 appcore 以后没有调用方。
+  - 【实测】合进 ac9 复查后的 4a-1 以后 123 passed。
+    - `NativeChromeTests` 加了 2 个：模糊在终端下面、铺满终端那一栏、改尺寸后跟着变、不接点击、不能拖窗口、只建一次，Drawn 也一样；终端上面那一条和纯色侧栏的颜色带终端的不透明度，新建的侧栏也是，那一条正好在终端上面、能拖窗口。
+    - `RuntimeTests` 加了 1 个，用真库和临时配置（不透明度 0.8、模糊开）：Native 在 `windowWillEnterFullScreen` 之后退回不透明、撤掉模糊；Drawn 不变。
+    - 变异 bar63 共 19 处，各自都有测试失败：不处理 `SET_BACKDROP`、模糊盖在终端上、模糊关不掉、每次重建、模糊接点击、模糊或父 view 能拖窗口、模糊不跟着改尺寸、within-window、那一条不能拖、那一条或侧栏不上色、新侧栏不上色、那一条铺满整栏、半透明的侧栏报 opaque、颜色不带不透明度、不处理 WillEnter、Drawn 也在 WillEnter 报、Drawn 的终端不铺满。
+    - 推"减少透明度"的两处读的是系统的真实设置，自动测试测不到，留给 §5.2 的手动步骤。
 
 ### 3.7 字符串、内存、错误
 
@@ -1412,7 +1425,10 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 放到右边：侧栏在右边、铺满窗口高度，终端上面那条是终端背景色。
   - 把窗口缩到最小：终端区不小于 Drawn 模式下的最小尺寸，侧栏不小于最窄的宽度。
   - 配置里 `window.sidebar_glass = false`：侧栏是主题背景色的纯色。默认（true）时，macOS 26 上是玻璃，14、15 上是系统侧栏的半透明材质。
+  - Drawn 模式（不加 `-KelpNativeChrome YES`）下侧栏没有玻璃，`sidebar_glass` 开着也是纯色：Swift 外壳不报系统支持玻璃，Rust 发的 `has_glass` 恒为 false。这不是 bug；要看 Drawn 的玻璃侧栏用 winit 前端。
   - 全屏、退出全屏：菜单里 Enter Full Screen 和 Exit Full Screen 的标题跟着变。
+  - 配置里 `window.background_opacity = 0.8`、`window.background_blur = true`：终端区和终端上面那一条一样透明、一样模糊，看不出接缝；拖那一条能移动窗口，双击按系统设置缩放。
+  - 同样的配置下做一遍上面"减少透明度（ABI 8）"那一条，Native 和 Drawn 各一次。
 - 就地改名（第四组）：
   - 双击 tab 标题：出现输入框，文字全选，位置和 tab 标题对齐。
   - 结束方式：Return 提交，Tab 提交，Esc 取消，点终端区域提交，用快捷键切 tab 也提交。

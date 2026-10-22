@@ -8,8 +8,10 @@ import CKelp
 final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput {
     let window: NSWindow
     let view: TerminalView
+    /// view 的父 view，模糊垫在它里面（SET_BACKDROP）。Drawn 时是窗口的 contentView。
+    let container: TerminalContainer
     let chrome: WindowChrome
-    /// Native 时窗口的内容（终端一栏和侧栏）。Drawn 时 nil，view 直接是窗口的 contentView。
+    /// Native 时窗口的内容（终端一栏和侧栏）。Drawn 时 nil，container 是窗口的 contentView。
     private(set) var chromeController: ChromeController?
     private(set) var handle: kelp_window_t?
     /// Native 时推过标题栏（kelp_window_set_titlebar）没有。第一次在第一次 resize 之前推。
@@ -61,6 +63,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             backing: .buffered,
             defer: false)
         view = TerminalView(frame: NSRect(origin: .zero, size: contentSize))
+        container = TerminalContainer(terminal: view, frame: view.frame)
         super.init()
         self.runtime = runtime
         window.title = "Kelp"
@@ -70,9 +73,10 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         window.isReleasedWhenClosed = false
         switch chrome {
         case .drawn:
-            window.contentView = view
+            view.autoresizingMask = [.width, .height]
+            window.contentView = container
         case .native:
-            let controller = ChromeController(terminal: view, size: contentSize)
+            let controller = ChromeController(container: container, size: contentSize)
             controller.sidebarChanged = { [unowned self] in self.sidebarChanged($0, $1) }
             chromeController = controller
             window.contentViewController = controller
@@ -139,17 +143,17 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
 
     /// 标题栏几何和 view 的尺寸都推给 Rust。窗口显示以后、全屏切换以后调。
     func pushGeometry() {
-        if chrome == .native { pushNativeTitlebar() }
+        if chrome == .native { pushNativeTitlebar(fullscreen: window.styleMask.contains(.fullScreen)) }
         resize(size: view.bounds.size, scale: view.scale)
     }
 
     /// Native：标题栏不盖在 view 上，几何传 0，只报全屏（菜单的 Enter/Exit Full Screen 按它显示）。
     /// 第一次调用定下网格，所以第一次 resize 之前也要推（kelp.h 的 kelp_window_set_titlebar）。
-    private func pushNativeTitlebar() {
+    private func pushNativeTitlebar(fullscreen: Bool) {
         guard let handle else { return }
         nativeTitlebarPushed = true
         var titlebar = kelp_titlebar_s(
-            height: 0, has_buttons: false, fullscreen: window.styleMask.contains(.fullScreen),
+            height: 0, has_buttons: false, fullscreen: fullscreen,
             buttons: kelp_rect_s(x: 0, y: 0, w: 0, h: 0))
         kelp_window_set_titlebar(handle, &titlebar)
     }
@@ -288,7 +292,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             var titlebar = titlebarMetrics()
             kelp_window_set_titlebar(handle, &titlebar)
         case .native:
-            if !nativeTitlebarPushed { pushNativeTitlebar() }
+            if !nativeTitlebarPushed {
+                pushNativeTitlebar(fullscreen: window.styleMask.contains(.fullScreen))
+            }
         }
         kelp_window_resize(handle, size.width, size.height, scale)
     }
@@ -309,6 +315,12 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         }
     }
 
+    /// Native：动画一开始就报全屏，透明背景在动画期间已经退回不透明（Rust 的 sync_opacity）。
+    /// Drawn 照旧在进去以后报：标题栏几何要等全屏以后才对。
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        if chrome == .native { pushNativeTitlebar(fullscreen: true) }
+    }
+
     /// 保底：view 的 viewDidEndLiveResize 没到（比如拖动中 view 换了位置）时也告诉 Rust 拖完了，
     /// 网格回到居中。已经告诉过时 Rust 什么也不做。不在 tick 之前读 view.inLiveResize：第 4a 阶段
     /// 拖侧栏分隔条时也调 liveResize(true)，那时 inLiveResize 是 false，会把它冲掉。
@@ -316,6 +328,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
 
     func windowDidEnterFullScreen(_ notification: Notification) { pushGeometry() }
     func windowDidExitFullScreen(_ notification: Notification) { pushGeometry() }
+
+    /// 失败时不会再有 DidEnter、DidExit：按 styleMask 重推，否则 Native 在 WillEnter 报的全屏一直留着
+    /// （背景一直不透明，菜单一直是 Exit Full Screen）。
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { pushGeometry() }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { pushGeometry() }
 
     /// 关不关由 Rust 决定：有任务在跑时先问，确认后发 QUIT（第 1 阶段只有一个窗口，关窗就是退出）。
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -351,6 +368,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             }
         case KELP_EFFECT_SET_BACKGROUND:
             setBackground(data.background)
+        case KELP_EFFECT_SET_BACKDROP:
+            // has_glass 恒为 false（Backdrop.swift 开头）。
+            container.setBlur(data.backdrop.blur)
         case KELP_EFFECT_SET_CURSOR:
             cursor(data.cursor).set()
         case KELP_EFFECT_SET_TOOLTIP:
@@ -382,7 +402,6 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             // tab 列表和就地改名在第 4a 阶段后面几批接上。
             break
         default:
-            // SET_BACKDROP（第 4a 阶段）。
             return false
         }
         return true
@@ -480,6 +499,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             window.invalidateShadow()
         }
         window.backgroundColor = color
+        // Native 时终端上面那条和纯色侧栏不在 Metal 里，按终端的不透明度画。
+        chromeController?.setBackground(
+            NSColor(
+                srgbRed: CGFloat(bg.r) / 255, green: CGFloat(bg.g) / 255,
+                blue: CGFloat(bg.b) / 255, alpha: CGFloat(bg.opacity)))
     }
 
     private func cursor(_ raw: UInt8) -> NSCursor {

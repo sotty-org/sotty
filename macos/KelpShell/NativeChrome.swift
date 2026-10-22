@@ -69,6 +69,10 @@ struct TabLayout: Equatable {
 final class ChromeController: NSSplitViewController {
     let terminal: TerminalView
     private let terminalItem: NSSplitViewItem
+    /// 终端上面、标题栏下面那一条（右侧栏和左侧栏时都有）。
+    let titlebarStrip = TitlebarStrip()
+    /// 主题背景色，带终端的不透明度（SET_BACKGROUND）。条和纯色侧栏用它。
+    private var background: NSColor = .clear
     private(set) var sidebarItem: NSSplitViewItem?
     private(set) var layout: TabLayout?
     /// 用户改了侧栏（拖完分隔条、拖到边上折叠或展开、toggleSidebar）：宽度（点）和折叠。
@@ -81,10 +85,11 @@ final class ChromeController: NSSplitViewController {
     /// 按下分隔条时侧栏的宽度和折叠，松手时比较。
     private var dragStart: (width: CGFloat, collapsed: Bool)?
 
-    init(terminal: TerminalView, size: NSSize) {
-        self.terminal = terminal
+    init(container: TerminalContainer, size: NSSize) {
+        terminal = container.terminal
         let pane = NSViewController()
-        pane.view = NSView(frame: NSRect(origin: .zero, size: size))
+        container.frame = NSRect(origin: .zero, size: size)
+        pane.view = container
         terminalItem = NSSplitViewItem(viewController: pane)
         super.init(nibName: nil, bundle: nil)
         let split = ChromeSplitView()
@@ -96,7 +101,8 @@ final class ChromeController: NSSplitViewController {
         // 终端顶到标题栏下面（safe area）：右侧栏时上面那条是终端背景色，拖动和双击交给系统
         // （right-sidebar-titlebar.md 的 A2）；左侧栏时侧栏铺满窗口高度，红绿灯在侧栏上。
         terminal.translatesAutoresizingMaskIntoConstraints = false
-        pane.view.addSubview(terminal)
+        titlebarStrip.translatesAutoresizingMaskIntoConstraints = false
+        pane.view.addSubview(titlebarStrip, positioned: .below, relativeTo: terminal)
         minWidth = terminal.widthAnchor.constraint(greaterThanOrEqualToConstant: 0)
         minHeight = terminal.heightAnchor.constraint(greaterThanOrEqualToConstant: 0)
         // 不用 required：全屏时窗口尺寸固定，字号很大时满足不了，AppKit 会报 unsatisfiable。999 仍然
@@ -108,6 +114,10 @@ final class ChromeController: NSSplitViewController {
             terminal.trailingAnchor.constraint(equalTo: pane.view.trailingAnchor),
             terminal.topAnchor.constraint(equalTo: pane.view.safeAreaLayoutGuide.topAnchor),
             terminal.bottomAnchor.constraint(equalTo: pane.view.bottomAnchor),
+            titlebarStrip.leadingAnchor.constraint(equalTo: pane.view.leadingAnchor),
+            titlebarStrip.trailingAnchor.constraint(equalTo: pane.view.trailingAnchor),
+            titlebarStrip.topAnchor.constraint(equalTo: pane.view.topAnchor),
+            titlebarStrip.bottomAnchor.constraint(equalTo: terminal.topAnchor),
             minWidth, minHeight,
         ])
         addSplitViewItem(terminalItem)
@@ -122,6 +132,13 @@ final class ChromeController: NSSplitViewController {
     func setTerminalMinSize(_ size: NSSize) {
         minWidth.constant = size.width
         minHeight.constant = size.height
+    }
+
+    /// SET_BACKGROUND：主题背景色，alpha 是终端的不透明度。
+    func setBackground(_ color: NSColor) {
+        background = color
+        titlebarStrip.color = color
+        (sidebarItem?.viewController.view as? SidebarBackground)?.color = color
     }
 
     /// TAB_LAYOUT_CHANGED。位置变了重建侧栏那一项。按它设好以后不回报。animate 为 false 时
@@ -171,7 +188,9 @@ final class ChromeController: NSSplitViewController {
 
     private func makeSidebarItem(_ position: TabLayout.Position) -> NSSplitViewItem? {
         let content = NSViewController()
-        content.view = SidebarBackground()
+        let background = SidebarBackground()
+        background.color = self.background
+        content.view = background
         let item: NSSplitViewItem
         switch position {
         case .top:
@@ -202,7 +221,7 @@ final class ChromeController: NSSplitViewController {
     }
 
     /// sidebar_glass：true 用系统 sidebar 的材质（26+ 是玻璃，14/15 是 NSVisualEffectView），false 用
-    /// 窗口背景色（主题背景色，SET_BACKGROUND）的纯色盖住。
+    /// 主题背景色（SET_BACKGROUND，带终端的不透明度）盖住。
     private func setSidebarBackground(_ glass: Bool) {
         (sidebarItem?.viewController.view as? SidebarBackground)?.solid = !glass
     }
@@ -253,16 +272,35 @@ final class ChromeSplitView: NSSplitView {
     }
 }
 
-/// 侧栏的内容 view。solid 时用窗口背景色画满，盖住系统 sidebar 的材质。
+/// 侧栏的内容 view。solid 时用主题背景色画满，盖住系统 sidebar 的材质。不透明度小于 1 时下面的材质
+/// 透出来一些。
 final class SidebarBackground: NSView {
     var solid = false {
         didSet { needsDisplay = true }
     }
+    var color: NSColor = .clear {
+        didSet { needsDisplay = true }
+    }
 
-    override var isOpaque: Bool { solid }
+    override var isOpaque: Bool { solid && color.alphaComponent >= 1 }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard solid, let color = window?.backgroundColor else { return }
+        guard solid else { return }
+        color.setFill()
+        dirtyRect.fill()
+    }
+}
+
+/// 终端上面那一条，画终端的背景色（right-sidebar-titlebar.md 的 A2）。拖动和双击交给系统：
+/// mouseDownCanMoveWindow 为 YES。
+final class TitlebarStrip: NSView {
+    var color: NSColor = .clear {
+        didSet { needsDisplay = true }
+    }
+
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
         color.setFill()
         dirtyRect.fill()
     }

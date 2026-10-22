@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		FC3E64FAB78A51A8A53070BD /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD608FCF61F42F17B2F30650 /* AppDelegate.swift */; };
+		0A3E5F7DABD89AEF6D6583E2 /* Backdrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F8A213CAD2C13B853C73663 /* Backdrop.swift */; };
 		D166FC0E48A6E304992C5C49 /* Clipboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B12FB4990FC7A7C7F9B5EB79 /* Clipboard.swift */; };
 		4C2B66F2C0A6F80E305C7CDD /* ContextMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F229F365C526125AADAB2B8 /* ContextMenu.swift */; };
 		4031A17807584AE675E1217B /* Dialog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 598363FE18771D2C3BD9860E /* Dialog.swift */; };
@@ -89,6 +90,7 @@
 
 /* Begin PBXFileReference section */
 		CD608FCF61F42F17B2F30650 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		9F8A213CAD2C13B853C73663 /* Backdrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Backdrop.swift; sourceTree = "<group>"; };
 		B12FB4990FC7A7C7F9B5EB79 /* Clipboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Clipboard.swift; sourceTree = "<group>"; };
 		6F229F365C526125AADAB2B8 /* ContextMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContextMenu.swift; sourceTree = "<group>"; };
 		598363FE18771D2C3BD9860E /* Dialog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dialog.swift; sourceTree = "<group>"; };
@@ -192,6 +194,7 @@
 			isa = PBXGroup;
 			children = (
 				CD608FCF61F42F17B2F30650 /* AppDelegate.swift */,
+				9F8A213CAD2C13B853C73663 /* Backdrop.swift */,
 				B12FB4990FC7A7C7F9B5EB79 /* Clipboard.swift */,
 				6F229F365C526125AADAB2B8 /* ContextMenu.swift */,
 				598363FE18771D2C3BD9860E /* Dialog.swift */,
@@ -425,6 +428,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				FC3E64FAB78A51A8A53070BD /* AppDelegate.swift in Sources */,
+				0A3E5F7DABD89AEF6D6583E2 /* Backdrop.swift in Sources */,
 				D166FC0E48A6E304992C5C49 /* Clipboard.swift in Sources */,
 				4C2B66F2C0A6F80E305C7CDD /* ContextMenu.swift in Sources */,
 				4031A17807584AE675E1217B /* Dialog.swift in Sources */,

@@ -375,6 +375,63 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(runtime.windows.count, 1)
     }
 
+    /// 透明背景加模糊：Native 在进全屏的动画一开始（windowWillEnterFullScreen）就报全屏，Rust 退回
+    /// 不透明、撤掉模糊；Drawn 要等进去以后。进出全屏失败时按 styleMask 重推。
+    func testANativeWindowTurnsOpaqueAsFullScreenBegins() throws {
+        let config = dir.appendingPathComponent("config")
+        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
+        try "[window]\nbackground_opacity = 0.8\nbackground_blur = true\n"
+            .write(to: config.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        for chrome in [WindowChrome.native, .drawn] {
+            WindowChrome.preferred = chrome
+            let (runtime, controller) = try open()
+            defer { runtime.shutdown() }
+            // 退回不透明分两帧切（kelp-render.md §7.6），多画几帧。
+            let frames = {
+                for _ in 0..<3 {
+                    _ = controller.drawFrame(0)
+                    runtime.tick()
+                }
+            }
+            controller.pushGeometry()
+            frames()
+            XCTAssertFalse(controller.window.isOpaque)
+            XCTAssertTrue(controller.container.isBlurred)
+            if let strip = controller.chromeController?.titlebarStrip {
+                XCTAssertEqual(strip.color.alphaComponent, 0.8, accuracy: 0.01)
+            }
+
+            controller.windowWillEnterFullScreen(
+                Notification(name: NSWindow.willEnterFullScreenNotification, object: controller.window))
+            frames()
+            switch chrome {
+            case .native:
+                XCTAssertTrue(controller.window.isOpaque)
+                XCTAssertFalse(controller.container.isBlurred)
+                XCTAssertEqual(controller.chromeController?.titlebarStrip.color.alphaComponent, 1)
+            case .drawn:
+                XCTAssertFalse(controller.window.isOpaque, "drawn waits for DidEnter")
+                XCTAssertTrue(controller.container.isBlurred)
+            }
+
+            // 进出全屏失败：按 styleMask（这里不在全屏）重推，恢复透明。
+            controller.windowDidFailToEnterFullScreen(controller.window)
+            frames()
+            XCTAssertFalse(controller.window.isOpaque)
+            XCTAssertTrue(controller.container.isBlurred)
+            controller.windowWillEnterFullScreen(
+                Notification(name: NSWindow.willEnterFullScreenNotification, object: controller.window))
+            frames()
+            XCTAssertEqual(controller.window.isOpaque, chrome == .native)
+            controller.windowDidFailToExitFullScreen(controller.window)
+            frames()
+            XCTAssertFalse(controller.window.isOpaque)
+            XCTAssertTrue(controller.container.isBlurred)
+        }
+    }
+
     // MARK: 拖放
 
     /// 路径数组和文字交给真库，Rust 当场拷走。没开 tab（没有 pane），Rust 什么都不粘、返回 false；
