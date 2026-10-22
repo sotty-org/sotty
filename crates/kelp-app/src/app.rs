@@ -238,8 +238,9 @@ pub struct App {
     modifiers: Modifiers,
     /// 刚取消了一次组字，正在丢弃它残留的 IME 事件（见 [`ime_step`]）。
     ime_suppressed: bool,
-    /// 最近一次 `CursorMoved` 的位置（物理像素）。winit 在每次 `MouseInput` 按下之前都先发一次，
-    /// 位置就是这次按下的；读连击次数时用它核对当前事件就是这次按下（见 [`App::click_count`]）。
+    /// 最近一次 `CursorMoved` 的位置（物理像素）。按在视图上时，winit 在 `MouseInput` 按下之前
+    /// 都会先发一次，位置就是这次按下的；读连击次数时用它核对当前事件就是这次按下（见
+    /// [`App::click_count`]）。
     #[cfg(target_os = "macos")]
     cursor: Option<(f64, f64)>,
     /// 要画帧的窗口（[`Session::take_frames_wanted`]），每轮复用。
