@@ -3,9 +3,9 @@
 //! `MouseInput`，这时的当前事件就是这次按下。这里确认这一点，也确认事件不是从 NSApp 的队列取出
 //! 来的时候返回 None。
 //!
-//! 合成的鼠标事件放进本进程 NSApp 的队列，取出来（成为 currentEvent）再交给窗口的
-//! `sendEvent:`，不经过系统事件队列，不会发到别的应用。窗口不显示，activationPolicy 是 Prohibited，不
-//! 激活。AppKit 要在主线程上用，所以自己写 main。
+//! 合成的鼠标事件放进本进程 NSApp 的队列，取出来（成为 currentEvent）再直接交给视图的
+//! `mouseDown:` 等（为什么跳过窗口的路由，见 `check` 里的注释），不经过系统事件队列，不会发到别的
+//! 应用。窗口不显示，activationPolicy 是 Prohibited，不激活。AppKit 要在主线程上用，所以自己写 main。
 
 #[cfg(target_os = "macos")]
 fn main() {
