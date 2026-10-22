@@ -45,13 +45,14 @@ mod macos {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_quartz_core::CAMetalLayer;
 
-    /// 收到的一个效果：种类、窗口的 ud、带的数据（背景色、sheet、收起的 id、答复）、派发的
-    /// 嵌套深度。
+    /// 收到的一个效果：种类、窗口的 ud、带的数据（背景色和不透明度、sheet、收起的 id、答复）、
+    /// 派发的嵌套深度。
     #[derive(Clone, Debug)]
     struct Seen {
         tag: u32,
         win_ud: usize,
         rgb: Option<[u8; 3]>,
+        opacity: Option<f32>,
         dialog: Option<(u64, serde_json::Value)>,
         id: Option<u64>,
         ok: Option<bool>,
@@ -88,6 +89,12 @@ mod macos {
             let b = unsafe { e.data.background };
             [b.r, b.g, b.b]
         });
+        // 只在 tag 对得上时读 union（同下面的 id）
+        let opacity = if e.tag == EFFECT_SET_BACKGROUND {
+            Some(unsafe { e.data.background }.opacity)
+        } else {
+            None
+        };
         let dialog = (e.tag == EFFECT_SHOW_DIALOG).then(|| {
             let d = unsafe { e.data.dialog };
             let json = unsafe { std::slice::from_raw_parts(d.json.ptr, d.json.len) };
@@ -97,6 +104,7 @@ mod macos {
             tag: e.tag,
             win_ud: win_ud as usize,
             rgb,
+            opacity,
             dialog,
             // 只在 tag 对得上时读 union：别的效果的字节当 bool 读是 UB。
             id: if e.tag == EFFECT_DISMISS_DIALOG || e.tag == EFFECT_BEGIN_TAB_RENAME {
@@ -401,6 +409,7 @@ esac
         quit_from_the_menu_asks_once(&env);
         drops_paste_escaped_paths_and_text(&env);
         native_tabs_through_the_c_abi(&env);
+        reduce_transparency_turns_the_background_opaque(&env);
         entry_rejects_a_held_terminal_lock();
 
         assert_not_fell_through();
@@ -571,6 +580,43 @@ esac
         assert_eq!(back.len(), 1);
         assert_eq!((back[0].width, back[0].collapsed), (400.0, true));
 
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+    }
+
+    /// 系统开了"减少透明度"：配置透明的背景退回不透明，关掉后恢复；没变时不再发背景。退回
+    /// 不透明晚一帧发（kelp-render.md §7.6），所以每步画两帧再看。
+    fn reduce_transparency_turns_the_background_opaque(env: &Env) {
+        let config = env.root.join("config-translucent");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("config.toml"),
+            "[window]\nbackground_opacity = 0.8\n",
+        )
+        .unwrap();
+        let app = new_app_with(&args(&env.root, &config));
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let layer = CAMetalLayer::new();
+        take_seen();
+        let win = layer_window(app, &layer, 0x5a);
+        let opacities = || {
+            for _ in 0..2 {
+                unsafe { kelp_window_frame(win, 0.0) };
+            }
+            let seen = take_seen();
+            seen.iter().filter_map(|s| s.opacity).collect::<Vec<_>>()
+        };
+        let q = |a: f32| (a * 255.0).round() / 255.0;
+        assert_eq!(opacities(), [q(0.8)]);
+        unsafe { kelp_app_set_reduce_transparency(app, true) };
+        assert_eq!(opacities(), [1.0]);
+        unsafe { kelp_app_set_reduce_transparency(app, true) };
+        assert_eq!(opacities(), [0.0; 0], "unchanged");
+        unsafe { kelp_app_set_reduce_transparency(app, false) };
+        assert_eq!(opacities(), [q(0.8)]);
         unsafe {
             kelp_window_free(win);
             kelp_app_free(app);

@@ -33,7 +33,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 7
+#define KELP_ABI_VERSION 8
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -463,6 +463,11 @@ void kelp_app_set_active(kelp_app_t app, bool active);
 void kelp_app_set_double_click_interval(kelp_app_t app, double seconds);
 /* 系统设置的"减弱动态效果"。 */
 void kelp_app_set_reduce_motion(kelp_app_t app, bool reduce);
+/* 系统设置的"减少透明度"（accessibilityDisplayShouldReduceTransparency）。第一次在 kelp_window_new
+ * 之前调（窗口的第一帧就对），之后 accessibilityDisplayOptionsDidChangeNotification 时调。开着时
+ * 所有窗口的透明背景退回不透明；窗口在原生全屏里（kelp_window_set_titlebar 的 fullscreen）时也
+ * 一样。画不画透明由 Rust 定。 */
+void kelp_app_set_reduce_transparency(kelp_app_t app, bool reduce);
 
 /* ---- 窗口 ---------------------------------------------------------------------------- */
 
