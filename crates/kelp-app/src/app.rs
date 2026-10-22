@@ -502,6 +502,18 @@ impl App {
             .set_glass_supported(kelp_platform::glass_available());
     }
 
+    /// 用户是不是正在拖窗口边缘改尺寸，推给 Session（拖动期间网格不居中，kelp-render.md §5）。
+    /// winit 没有拖动开始和结束的事件：Resized 里推一次，每轮再推一次；拖动期间 Session 定时
+    /// 叫醒事件循环，松手以后没有别的事件也会推到 false。
+    #[cfg(target_os = "macos")]
+    fn push_live_resize(&mut self) {
+        if let (Some(id), Some(view)) = (self.window.as_ref().map(|w| w.id), self.ns_view()) {
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
+            let live = unsafe { kelp_platform::in_live_resize(view) };
+            self.session.set_live_resize(id, live);
+        }
+    }
+
     /// 把菜单回调要用的状态抄过去（见 [`MenuState`]）。
     #[cfg(target_os = "macos")]
     fn sync_menu_state(&self) {
@@ -937,6 +949,9 @@ impl App {
             WindowEvent::Resized(size) => {
                 // 进出全屏也会来一次 Resized，红绿灯的让位跟着重读。
                 self.push_titlebar();
+                // 拖动的第一次 Resized 就要贴左上角：这一帧在 resized 里当场画。
+                #[cfg(target_os = "macos")]
+                self.push_live_resize();
                 self.session.resized(id, (size.width, size.height));
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -1032,6 +1047,8 @@ impl ApplicationHandler<()> for App {
         self.session.set_app_active(kelp_platform::app_is_active());
         #[cfg(target_os = "macos")]
         self.sync_force_opaque();
+        #[cfg(target_os = "macos")]
+        self.push_live_resize();
         self.session
             .set_double_click_interval(crate::mouse_input::multi_click());
         #[cfg(target_os = "macos")]

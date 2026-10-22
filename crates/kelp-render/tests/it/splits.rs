@@ -290,6 +290,39 @@ fn the_grid_is_centered_where_grid_origin_for_says() {
     }
 }
 
+/// 关掉居中（拖窗口边缘期间）：余量都留在右边和底边，第一个格子贴着留白画，`grid_origin_for`
+/// 也这么报。再打开回到居中，同一个 PaneView 不用别的触发就按新位置整屏重画
+#[test]
+fn the_grid_hugs_the_top_left_while_centering_is_off() {
+    let mut s = split(0);
+    let (cw, ch) = s.cell;
+    let pad = (PADDING * SCALE) as usize;
+    let (w, h) = (8 * cw + 2 * pad + 7, 3 * ch + 2 * pad + 5);
+    s.r.resize((w as u32, h as u32));
+    let rect = Rect::new(0.0, 0.0, w as f32 / SCALE, h as f32 / SCALE);
+    let mut snap = snapshot(DARK);
+    snap.rows[0].cells[0] = Cell::BLANK;
+    snap.cursor.point = ViewPoint { row: 0, col: 0 };
+    let mut pane = PaneView::default();
+    for (center, (x0, y0)) in [(false, (pad, pad)), (true, (pad + 3, pad + 2))] {
+        s.r.set_center_grid(center);
+        assert_eq!(
+            s.r.grid_origin_for(rect),
+            (x0 as u32, y0 as u32),
+            "{center}"
+        );
+        let mut f = s.r.begin_frame();
+        f.pane(&mut pane, &mut snap, rect);
+        assert!(matches!(f.present(), FrameOutcome::Presented(_)));
+        // 实心块光标填满第一个格子
+        let lit = |p| pixel(&s, p).g > 200;
+        assert!(lit((x0, y0)) && lit((x0 + cw - 1, y0 + ch - 1)), "{center}");
+        for p in [(x0 - 1, y0), (x0, y0 - 1), (x0 + cw, y0), (x0, y0 + ch)] {
+            assert!(!lit(p), "{center} {p:?}");
+        }
+    }
+}
+
 /// 1.5 倍、矩形的边落在半个像素上时（窗口宽度除不尽、侧栏拖到小数位置），第一个格子也正好画在
 /// `grid_origin_for` 报的位置。左右的余量差 1 到 2 px 是取整造成的，不检查（a5b 复查）
 #[test]

@@ -21,6 +21,10 @@ pub use gpu::{GpuContext, GpuErrorPolicy};
 pub use grid::{PaneStats, PaneView, Preedit};
 pub use image::{ImageConfig, ImageStats};
 pub use opacity::quantize_opacity;
+
+/// 改尺寸后保持同步 present 的时长（macOS 的 gpu/layer.rs）：拖动是一串连续的尺寸变化，停下来
+/// 以后再切回异步。app 拖窗口边缘期间也按它定时回来看拖动结束了没有（kelp-render.md §5）
+pub const RESIZE_SYNC: std::time::Duration = std::time::Duration::from_millis(300);
 #[cfg(target_os = "macos")]
 pub use renderer::{
     DEFAULT_PADDING, Frame, FrameOutcome, PlatformFonts, RenderConfig, Renderer, SkipReason,
