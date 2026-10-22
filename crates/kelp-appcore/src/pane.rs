@@ -2214,7 +2214,7 @@ mod tests {
             }
             let core = pane.core().lock();
             let text = core.selection_text();
-            // Copy 菜单用 has_selection 判断，要和真的复制出来的东西一致（kelp-vt 目前用默认实现）。
+            // Copy 菜单用 has_selection 判断，要和真的复制出来的东西一致（kelp-vt 自己实现了它，不拼文字）。
             assert_eq!(core.has_selection(), text.is_some());
             text
         };
