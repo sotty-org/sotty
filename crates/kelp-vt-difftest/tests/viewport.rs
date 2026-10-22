@@ -7,7 +7,7 @@
 use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
 use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
-use kelp_vt_difftest::{Compare, Reference, diff_view};
+use kelp_vt_difftest::{Compare, Reference, diff_kept_out, diff_view};
 
 const COLS: u16 = 20;
 const ROWS: u16 = 6;
@@ -42,6 +42,11 @@ fn content() -> String {
         .collect()
 }
 
+/// 12 行短行，变窄到 3 列也不折行。
+fn short_lines() -> String {
+    (0..12).map(|i| format!("s{i}\r\n")).collect()
+}
+
 /// 一个折成 12 行的提示符，第一行以下都是续行。
 fn long_prompt() -> String {
     format!("\x1b]133;A\x07{}", "p".repeat(COLS as usize * 12))
@@ -54,8 +59,10 @@ fn prompts() -> String {
         .collect()
 }
 
-/// 跑一组用例，返回和 libghostty 不一致的地方。
-fn run(name: &str, steps: &[Step]) -> Vec<String> {
+/// 跑一组用例，返回和 libghostty 不一致的地方。`kept_out`：最后一步 resize 时 kelp 按光标补行多补了行
+/// （差异清单 reflow-keeps-history-out），这一步照 `diff_kept_out` 比。其余用例碰上多补行算失败：两边的
+/// 屏幕错开了，后面的步骤比不了，用例测不到原来要测的东西。
+fn run(name: &str, steps: &[Step], kept_out: bool) -> Vec<String> {
     let mut k = Kelp::new(COLS, ROWS, 1 << 20);
     let mut g = Ghostty::new(COLS, ROWS, Scrollback::Lines(10_000));
     let mut block = false;
@@ -98,6 +105,16 @@ fn run(name: &str, steps: &[Step]) -> Vec<String> {
                 g.feed(s.as_bytes());
             }
         }
+        let n = k.terminal().reflow_kept_out();
+        if matches!(step, Resize(..)) && n > 0 {
+            let at = format!("[{name}] 第 {i} 步");
+            if !kept_out || i + 1 < steps.len() {
+                out.push(format!("{at}：kelp 多补了 {n} 行"));
+            } else if let Some(e) = diff_kept_out(&mut k, &mut g, n, false) {
+                out.push(format!("{at}：{e}"));
+            }
+            return out;
+        }
         for d in diff_view(&mut k, &mut g, Compare::default()).iter().take(3) {
             out.push(format!("[{name}] 第 {i} 步：{d}"));
         }
@@ -108,13 +125,20 @@ fn run(name: &str, steps: &[Step]) -> Vec<String> {
             ));
         }
     }
+    if kept_out {
+        out.push(format!("[{name}] kelp 没有多补行"));
+    }
     out
 }
 
 fn check(cases: &[(&str, Vec<Step>)]) {
+    check_with(cases, false);
+}
+
+fn check_with(cases: &[(&str, Vec<Step>)], kept_out: bool) {
     let failures: Vec<String> = cases
         .iter()
-        .flat_map(|(name, steps)| run(name, steps))
+        .flat_map(|(name, steps)| run(name, steps, kept_out))
         .collect();
     assert!(
         failures.is_empty(),
@@ -256,14 +280,24 @@ fn viewport_follows_content_through_resize() {
             vec![feed(content()), up(2), Resize(11, 9)],
         ),
         // 变窄、光标下面是空行：reflow 写完时不写光标下面的空行，pin 落进活动区；之后按光标补回空行，
-        // pin 又回到 scrollback。
+        // pin 又回到 scrollback（变异"pin_active 总是 false"和"补完行再判断"都抓到）。scrollback 末尾是
+        // 短行：活动区盖住的 scrollback 行折出续行时 kelp 多补行（reflow-keeps-history-out），见
+        // `viewport_when_reflow_keeps_history_out`。
         (
             "narrow_blank_below_cursor",
-            vec![feed(content() + "\x1b[2J\x1b[Hx"), up(3), Resize(13, 6)],
+            vec![
+                feed(content() + &short_lines() + "\x1b[2J\x1b[Hx"),
+                up(3),
+                Resize(13, 6),
+            ],
         ),
         (
             "narrow_erased_below_cursor",
-            vec![feed(content() + "\x1b[3;1H\x1b[J"), up(2), Resize(13, 6)],
+            vec![
+                feed(content() + &short_lines() + "\x1b[3;1H\x1b[J"),
+                up(2),
+                Resize(13, 6),
+            ],
         ),
         // resize 之后的滚动和新输出接着 pin 走。
         (
@@ -286,6 +320,37 @@ fn viewport_follows_content_through_resize() {
             ],
         ),
     ]);
+}
+
+/// 变窄时 libghostty 的活动区盖住 scrollback 末尾折出来的续行，kelp 按原来那一屏多补行，不把它们拉进
+/// 屏幕（差异清单 reflow-keeps-history-out）：除了多补的行两边一样。这些是改之前视口用例的原样输入。
+#[test]
+fn viewport_when_reflow_keeps_history_out() {
+    check_with(
+        &[
+            (
+                "narrow_blank_below_cursor",
+                vec![feed(content() + "\x1b[2J\x1b[Hx"), up(3), Resize(13, 6)],
+            ),
+            (
+                "narrow_erased_below_cursor",
+                vec![feed(content() + "\x1b[3;1H\x1b[J"), up(2), Resize(13, 6)],
+            ),
+            (
+                "narrow_and_grow_pin_in_history",
+                vec![
+                    Resize(15, 6),
+                    feed("uvwxyz0123456789 \x1b]133;A\x07 \x1b]133;A\x07$"),
+                    Resize(27, 1),
+                    feed(" e3456789abcdefgh0123456789"),
+                    Scroll(ViewportScroll::Pages(2)),
+                    Resize(16, 5),
+                    Resize(6, 10),
+                ],
+            ),
+        ],
+        true,
+    );
 }
 
 /// 滚动过再回到底部：libghostty 的视口 pin 留在原处，reflow 时那一行照"有跟踪点"处理（§1.2 的推断）。
@@ -399,7 +464,9 @@ fn selection_follows_content_through_resize() {
 /// scrollback 少一行（随机差分 random_reflow_selection 发现的）。
 #[test]
 fn pin_moves_with_region_scroll() {
-    // 到 Resize(6, 10) 为止，视口 pin 留在活动区第 1 行上。
+    // 到 Resize(6, 7) 为止，视口 pin 留在活动区第 1 行上：变窄时 pin 所在的空行留在 scrollback，变高时
+    // 拉回两行，它回到活动区。随机差分找到的是一次 Resize(6, 10)，同时变窄、变高时 kelp 多补行，不拉回
+    // 这两行（差异清单 reflow-keeps-history-out），所以分两步。
     let prefix = || {
         vec![
             Resize(15, 6),
@@ -408,7 +475,8 @@ fn pin_moves_with_region_scroll() {
             feed(" e3456789abcdefgh0123456789"),
             Scroll(ViewportScroll::Pages(2)),
             Resize(16, 5),
-            Resize(6, 10),
+            Resize(6, 5),
+            Resize(6, 7),
         ]
     };
     let then = |s: &str| {

@@ -503,6 +503,14 @@ impl Terminal {
         self.st.ed2_after_ed3_hits
     }
 
+    /// 上一次 resize 时主屏按光标补行比 libghostty 多补了几行（差异清单 reflow-keeps-history-out）。
+    /// 多补的行把活动区往下挪：libghostty 活动区最上面这么多行，在 kelp 里留在 scrollback 末尾，
+    /// 活动区底部多出同样多的空行。差分测试用。
+    #[doc(hidden)]
+    pub fn reflow_kept_out(&self) -> usize {
+        self.st.primary.pages.kept_out
+    }
+
     /// 视口顶行在整个屏幕（scrollback 加活动区）里的行号，和 libghostty 滚动条的 offset 一样。
     #[doc(hidden)]
     pub fn viewport_top(&self) -> usize {

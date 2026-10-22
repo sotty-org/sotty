@@ -321,6 +321,16 @@ status = "decided"
 found_by = "viewport.rs block_selection_cleared_when_cols_change；reflow.rs random_reflow_selection_matches_libghostty"
 
 [[divergence]]
+id = "reflow-keeps-history-out"
+sequence = '光标下面有空行时改列数，scrollback 末尾的行折行后有续行。例：40 条命令之后在提示符下 \e[H\e[2J，80x24 缩到 40 列'
+ghostty = "光标下方补行（PageList.zig:1548-1580）从光标往上数到活动区顶行的续行，减掉多出来的再补空行。数的时候末尾的空行还没补，活动区往上盖住了 scrollback 末尾的行，它们的续行也算了进去，补少了，历史被拉进屏幕：一次缩到 40 列漏进 8 行；逐列拖到 40 列整屏都是历史；再拖回 80 列，屏幕上是 clear 之前的 23 行"
+alacritty = ""
+kelp = "own"
+reason = "libghostty 这段代码的注释说的就是要防 clear 之后缩列把 scrollback 拉下来，kelp 做到它的本意：续行只从原来那一屏的第一行数起（reflow 时记下它写到了输出的哪一行；欠着空行或者 pending wrap 时是下一行，从上一行中间接着写的续行是共用的那一行），和新活动区顶行取靠下的那个。历史不进屏幕时和 libghostty 一样。用户手动验证 kelp-vt-reflow.md §8.1 第 4 条时发现。随机差分里 kelp 多补了行时（Terminal::reflow_kept_out），按多补的行数换算以后（diff_kept_out）逐格比 scrollback、活动区、光标、提示符和续行标记，再看视口顶行，这一例就停，选区不比；每个测试 4000 例里 205–330 次。回归测试是 kelp.rs 的 clear_then_narrow_keeps_history_off_screen 和 reflow_counts_wraps_from_the_old_screen_top；viewport.rs 原来有 7 个用例碰上这条规则，原样输入移到 viewport_when_reflow_keeps_history_out，原来的用例换成不碰它的输入"
+status = "decided"
+found_by = "用户手动验证；kelp.rs clear_then_narrow_keeps_history_off_screen；viewport.rs viewport_when_reflow_keeps_history_out"
+
+[[divergence]]
 id = "prompt-redraw-keeps-output"
 sequence = "OSC 133 的标记只丢一半，光标在输入区里，resize：133;D 之后只发 B 没发 A；提示符那一行被 DL 删掉、重写时没带 A；133;C 没换行、输出接在命令后面，之后只发 B；输出末尾没换行就发 B（redraw=last）或 133;P"
 ghostty = "clearPromptForRedraw 从往上找到的提示符开头清到最后一行（redraw=last 时只清光标那一行），不看行里是什么（Screen.zig:2287-2345），那条命令的输出一起清掉"
