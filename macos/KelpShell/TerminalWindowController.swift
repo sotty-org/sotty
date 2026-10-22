@@ -107,7 +107,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     func attach(_ handle: kelp_window_t) {
         self.handle = handle
         if Self.usesDisplayLink {
-            frameLink = FrameLink(view: view) { [weak self] ts in
+            let view = view
+            frameLink = FrameLink(makeLink: { Self.makeDisplayLink(view, $0, $1) }) {
+                [weak self] ts in
                 self?.drawFrame(ts) ?? false
             }
         }
@@ -116,6 +118,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// 建窗口时读一次。测试直接改它，不写 defaults。
     static var usesDisplayLink =
         UserDefaults.standard.object(forKey: "KelpDisplayLink") as? Bool ?? true
+
+    /// 建 display link：view 的（隐藏时系统不回调）。测试换成 NSScreen 的，窗口不显示也有 vsync。
+    static var makeDisplayLink: (NSView, Any, Selector) -> CADisplayLink = {
+        $0.displayLink(target: $1, selector: $2)
+    }
 
     /// display link 在跑（等下一个 vsync 画）；nil 是没用 display link。测试用。
     var frameLinkRunning: Bool? { frameLink?.isRunning }

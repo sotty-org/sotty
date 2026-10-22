@@ -1275,14 +1275,23 @@ impl Session {
         .min()
     }
 
-    fn agent_timers(&mut self, now: Instant) {
-        let due: Vec<PaneId> = self
+    /// `due` 是这次醒来定的时刻（[`Session::tick`] 的 `agent_wake_at`），不晚于 `now`。
+    fn agent_timers(&mut self, due: Instant, now: Instant) {
+        // 融合窗口在 `due` 结束时 tab 图标会变；只是补探测（结果之后经消息回来）、补算标题
+        // （变了自己重画）时画面不变。比较 `due` 之前一刻和现在画出来的样子，变了才重画。
+        let just_before = due.checked_sub(Duration::from_nanos(1)).unwrap_or(due);
+        let before: Vec<_> = self
+            .panes
+            .iter()
+            .map(|(id, p)| (id, p.agent_view(just_before)))
+            .collect();
+        let probes: Vec<PaneId> = self
             .panes
             .iter()
             .filter(|(_, p)| p.probe_pending && probe::due(p.last_probe, now))
             .map(|(id, _)| id)
             .collect();
-        for id in due {
+        for id in probes {
             self.maybe_probe(id);
         }
         let retitled: Vec<PaneId> = self
@@ -1294,7 +1303,13 @@ impl Session {
             self.pane_title_changed(id);
         }
         self.mark_active_seen();
-        self.redraw();
+        if before.into_iter().any(|(id, view)| {
+            self.panes
+                .get(id)
+                .is_some_and(|p| p.agent_view(now) != view)
+        }) {
+            self.redraw();
+        }
     }
 
     fn handle_agent_report(&mut self, report: kelp_ipc::AgentReport) {
@@ -4615,8 +4630,13 @@ impl Session {
             MainMsg::AgentEvent(event) => self.handle_agent_event(event),
             MainMsg::AgentProbe((id, detected, session)) => {
                 if let Some(pane) = self.panes.get_mut(id) {
-                    pane.agent.on_detected(detected, session, Instant::now());
-                    self.pane_agent_changed(id);
+                    // 有输出就探测（每秒最多一次），结果多半和上次一样：画出来的没变就不重画。
+                    let now = Instant::now();
+                    let before = pane.agent_view(now);
+                    pane.agent.on_detected(detected, session, now);
+                    if pane.agent_view(now) != before {
+                        self.pane_agent_changed(id);
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
@@ -4916,8 +4936,23 @@ impl Session {
     /// 测量的时间表到点了：记 mark、合成按键，最后退出。
     #[cfg(feature = "frame-stats")]
     fn run_bench(&mut self, now: Instant) {
-        use crate::frame_bench::Step;
-        let Some(step) = self.bench.as_mut().and_then(|b| b.step(now)) else {
+        use crate::frame_bench::{Look, Step};
+        let Some(mut bench) = self.bench.take() else {
+            return;
+        };
+        let step = bench.step(now, || Look {
+            busy: self.active_pane().is_some_and(Pane::is_running),
+            last_line: self
+                .view_text
+                .visible()
+                .lines()
+                .rev()
+                .find(|l| !l.is_empty())
+                .unwrap_or_default()
+                .to_owned(),
+        });
+        self.bench = Some(bench);
+        let Some(step) = step else {
             return;
         };
         match step {
@@ -5535,9 +5570,10 @@ impl Session {
     }
 
     /// 定时的醒来到点了（前端按 [`Session::tick`] 给的时间定时）：失败帧的重试到点就重画。
+    /// 别的定时（动画、闪烁、滚动条、agent……）由紧接着的 `tick` 各自决定要不要画，这里不
+    /// 一律重画：不然空闲时补一次探测也多画一帧。
     pub fn timer_fired(&mut self) {
         self.redraw_if_due();
-        self.redraw();
     }
 
     /// 每轮事件处理完调一次：处理到点的定时事情，同步 tab 栏、tooltip、Dock 等，返回下次要
@@ -5550,8 +5586,8 @@ impl Session {
         }
         self.paste_dropped();
         // agent 的定时事情（融合窗口结束、补探测）不受窗口遮挡影响，单独排。
-        if self.agent_wake_at.is_some_and(|t| t <= now) {
-            self.agent_timers(now);
+        if let Some(due) = self.agent_wake_at.filter(|&t| t <= now) {
+            self.agent_timers(due, now);
         }
         if self.autoscroll_at.is_some_and(|t| t <= now) {
             self.autoscroll(now);
@@ -8331,6 +8367,99 @@ mod tests {
         assert!(shown.bypass);
     }
 
+    /// agent 相关的醒来和探测结果只在 tab 上画出来的东西变了时才要帧：空闲的 shell 有输出就会
+    /// 补一次探测，以前每次都多画一帧。融合窗口到点、探测发现了 agent 时照样要帧。前端的定时
+    /// 到点本身也不再一律要帧。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn agent_wakeups_draw_only_when_the_tab_changes() {
+        use kelp_agents::AgentState;
+        use kelp_agents::osc::OscOutcome;
+        use kelp_agents::process::DetectedAgent;
+        use kelp_agents::sessions_file::ClaudeSession;
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        let wanted = |app: &Session| {
+            let mut v = Vec::new();
+            app.take_frames_wanted(&mut v);
+            !v.is_empty()
+        };
+        wanted(&h.app);
+
+        // 前端的定时到点，没有要重试的帧：不要帧。
+        h.app.timer_fired();
+        assert!(!wanted(&h.app), "a timer alone");
+
+        // 探测：不是 agent，和之前一样。
+        h.app
+            .main_message(MainMsg::AgentProbe((tab.pane, None, None)));
+        assert!(!wanted(&h.app), "nothing detected, nothing changed");
+        let probe = |state| {
+            let detected = DetectedAgent {
+                kind: kelp_agents::AgentKind::Claude,
+                pid: 10,
+                version: None,
+                bypass: false,
+            };
+            let session = ClaudeSession {
+                session_id: None,
+                name: None,
+                cwd: None,
+                state: Some(state),
+            };
+            MainMsg::AgentProbe((tab.pane, Some(detected), Some(session)))
+        };
+        h.app.main_message(probe(AgentState::Working));
+        assert!(wanted(&h.app), "found a working agent");
+        h.app.main_message(probe(AgentState::Working));
+        assert!(!wanted(&h.app), "the same again");
+
+        // 补被推迟的探测时醒来：结果之后经消息回来，现在画面不变。（`maybe_probe` 按真实时间
+        // 判断，这里的时间是拨快的，它会再推迟一次；画面照样不变。）
+        let t0 = Instant::now();
+        {
+            let pane = h.app.panes.get_mut(tab.pane).unwrap();
+            pane.probe_pending = true;
+            pane.last_probe = Some(t0);
+        }
+        h.app.tick(t0);
+        wanted(&h.app);
+        let at = t0 + probe::MIN_INTERVAL;
+        assert_eq!(h.app.agent_wake_at, Some(at));
+        h.app.tick(at);
+        assert!(!wanted(&h.app), "a deferred probe");
+        h.app.panes.get_mut(tab.pane).unwrap().probe_pending = false;
+
+        // 融合窗口：hook 说 working，紧跟着 OSC 说 idle。窗口结束时 tab 图标变，要一帧。
+        let t1 = at + Duration::from_millis(10);
+        {
+            let agent = &mut h.app.panes.get_mut(tab.pane).unwrap().agent;
+            agent.on_report(Some(AgentState::Working), None, t1);
+            let idle = OscOutcome {
+                state: Some(AgentState::Idle),
+                agent: None,
+                detail: None,
+            };
+            agent.on_osc(idle, t1 + Duration::from_millis(100));
+        }
+        let t2 = t1 + Duration::from_millis(200);
+        h.app.tick(t2);
+        wanted(&h.app);
+        let pane = h.app.panes.get(tab.pane).unwrap();
+        let flip = pane
+            .agent
+            .next_change(t2)
+            .expect("the OSC takes over later");
+        assert_eq!(h.app.agent_wake_at, Some(flip));
+        h.app.tick(flip);
+        assert!(
+            wanted(&h.app),
+            "the conflict window ended, the icon changes"
+        );
+    }
+
     /// 放大时藏起来的 pane 算没在看：它的 Done 不算已读，进角标。还原放大（焦点没变）露出它
     /// 以后就算看过了。
     #[test]
@@ -10553,8 +10682,9 @@ mod tests {
             crate::frame_bench::FULL,
             t0,
         ));
-        // idle、typing、60 个字母，然后是 cat 那一步。
-        for _ in 0..63 {
+        // idle、typing、60 个字母，然后是 cat 那一步。这个 pane 不出提示符、不回显，等提示符和
+        // 等回显都等到上限（时间是拨过去的，不用真等）。
+        while !h.app.bench.as_ref().unwrap().started_cat() {
             let at = h.app.bench.as_ref().unwrap().wake().unwrap();
             h.app.run_bench(at);
         }
@@ -10582,7 +10712,7 @@ mod tests {
                 .count()
         };
         // Ctrl-U、命令、回车在 cat 段；60 个字母在打字段。
-        let command = "while :; do cat '/tmp/f'; done".len();
+        let command = "while :; do cat '/tmp/f' || break; done".len();
         assert_eq!((keys(false), keys(true)), (60, command + 2), "{lines:?}");
     }
 
