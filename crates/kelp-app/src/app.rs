@@ -451,8 +451,8 @@ impl App {
         Ok(())
     }
 
-    /// 终端窗口的 NSView：比较指针（[`kelp_platform::key_window_is_elsewhere`]），以及查它所在窗口
-    /// 是不是全屏（[`kelp_platform::in_native_fullscreen`]）。
+    /// 终端窗口的 NSView，给 kelp_platform 里要视图的函数用（比较指针、读当前事件的连击次数、
+    /// 菜单、退出时的清理）。
     #[cfg(target_os = "macos")]
     fn ns_view(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
         let handle = self.window.as_ref()?.window.window_handle().ok()?;
@@ -488,22 +488,18 @@ impl App {
         }
     }
 
-    /// 透明背景要不要暂时退回不透明（原生全屏、"减少透明度"），能不能用玻璃侧栏（系统有
-    /// `NSGlassEffectView`、没开"减少透明度"），推给 Session。每轮推一次，只读窗口的 styleMask 和
-    /// 缓存：进出全屏都有 Resized，"减少透明度"变了有 `display_options` 叫醒。
+    /// 把"减少透明度"和系统有没有玻璃推给 Session，透明不透明由它定（全屏走 `set_titlebar` 的
+    /// `fullscreen`，和 Swift 外壳同一套规则）。每轮推一次，只读缓存："减少透明度"变了有
+    /// `display_options` 叫醒。
     #[cfg(target_os = "macos")]
     fn sync_force_opaque(&mut self) {
-        if let (Some(id), Some(view)) = (self.window.as_ref().map(|w| w.id), self.ns_view()) {
-            let reduce = self
-                .display_options
-                .as_ref()
-                .is_some_and(|o| o.reduce_transparency());
-            // SAFETY: ns_view 来自活着的窗口，在主线程上调用。
-            let opaque = reduce || unsafe { kelp_platform::in_native_fullscreen(view) };
-            self.session.set_force_opaque(id, opaque);
-            self.session
-                .set_glass_available(id, !reduce && kelp_platform::glass_available());
-        }
+        let reduce = self
+            .display_options
+            .as_ref()
+            .is_some_and(|o| o.reduce_transparency());
+        self.session.set_reduce_transparency(reduce);
+        self.session
+            .set_glass_supported(kelp_platform::glass_available());
     }
 
     /// 把菜单回调要用的状态抄过去（见 [`MenuState`]）。
