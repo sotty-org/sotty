@@ -651,3 +651,35 @@ fn default_cursor_shape_frozen_by_blink_mode() {
     t.set_default_cursor_shape(CursorShape::Bar);
     assert_eq!(cursor_shape(&mut t), CursorShape::Block);
 }
+
+/// `measure_text` 的总宽和喂进 alacritty 以后光标走的列数一致，簇首尾相接。
+#[test]
+fn measure_text_matches_the_cursor() {
+    let mut t = term(200, 2);
+    let mut out = Vec::new();
+    let mut s = RenderSnapshot::default();
+    for text in [
+        "nihao",
+        "你好。",
+        "e\u{301}",
+        "\u{301}a",
+        "\u{2764}\u{fe0f}",
+        "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+        "\u{1f1e8}\u{1f1f3}",
+        "\u{1f44d}\u{1f3fd}",
+        "中\u{200d}文",
+        "a\x07b",
+    ] {
+        t.measure_text(text, &mut out);
+        let mut start = 0;
+        for c in &out {
+            assert!(c.end > start && text.is_char_boundary(c.end), "{text:?}");
+            start = c.end;
+        }
+        assert_eq!(start, text.len(), "{text:?}");
+        feed(&mut t, &format!("\r\x1b[2K{text}"));
+        t.snapshot(&mut s);
+        let cols: usize = out.iter().map(|c| c.width as usize).sum();
+        assert_eq!(s.cursor.point.col as usize, cols, "{text:?} → {out:?}");
+    }
+}

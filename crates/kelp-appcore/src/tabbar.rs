@@ -13,6 +13,7 @@
 use kelp_render::theme::UiColors;
 
 use crate::chrome::{Chrome, TabPlacement};
+use kelp_agents::BlockedReason;
 use kelp_render::ui::{
     Border, Icon, Overflow, Rect, RectStyle, Rgba, TextLayout, TextStyle, UiFont, UiList, Weight,
 };
@@ -37,14 +38,14 @@ const COLLAPSE_DIM: f32 = 0.4;
 /// 待收起时侧栏中间的提示图标是开关图标的几倍大。
 const COLLAPSE_HINT_SCALE: f32 = 2.0;
 const MAX_TAB_WIDTH: f32 = 240.0;
-/// 再窄就放不下状态图标、标题和关闭按钮了；tab 太多时超出的部分被裁掉。
+/// 再窄就放不下标题、状态图标和关闭按钮了；tab 太多时超出的部分被裁掉。
 const MIN_TAB_WIDTH: f32 = 72.0;
 const TAB_INSET_Y: f32 = 4.0;
 const PAD_X: f32 = 10.0;
 const ICON: f32 = 12.0;
 const CLOSE: f32 = 16.0;
 const GAP: f32 = 6.0;
-/// bypass 标记和关闭按钮方框之间的距离。× 的悬停方框比图标大，用 `GAP` 会显得挤。
+/// 状态图标和关闭按钮方框之间的距离。× 的悬停方框比图标大，用 `GAP` 会显得挤。
 const BADGE_GAP: f32 = 8.0;
 /// tab 标题的字号（系统 UI 字体）。就地改名的输入框用同样的字号。
 pub const TITLE_PT: f32 = 12.0;
@@ -59,36 +60,58 @@ const SLOT_LINE: f32 = 1.0;
 const SLOT_DASH: f32 = 4.0;
 const SLOT_GAP: f32 = 3.0;
 
-/// agent 带着绕过权限确认的参数时，标题右边的标记。
-/// 开着锁扣的挂锁：权限确认关掉了。
-const BYPASS_ICON: Icon = Icon::Unlocked;
-/// 悬停在 bypass 标记上时的原生 tooltip。
-pub const BYPASS_TOOLTIP: &str = "Permissions Bypassed";
 pub const HIDE_SIDEBAR_TOOLTIP: &str = "Hide Sidebar (⌃⌘S)";
 pub const SHOW_SIDEBAR_TOOLTIP: &str = "Show Sidebar (⌃⌘S)";
 
-/// tab 上显示的 agent 状态（设计草案 §6.4）。idle 和已读的 done 不显示。
+/// tab 上显示的 agent 状态（`docs/design/kelp-app.md` §6.4）。idle 不显示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabStatus {
     Working,
-    /// 等权限、等输入、等登录；Codex 的 blocked 不带原因，也算这一种。
-    Blocked,
-    /// 完成了但用户还没看。
+    /// 等权限、等输入、等登录；Codex 的 blocked 不带原因，是 `None`。
+    Blocked(Option<BlockedReason>),
+    /// 完成了但用户还没看：醒目的圆点。
     Done,
+    /// 完成了，用户看过了：淡色的勾，到下一轮开始、状态被清掉（Idle、OSC 的 Cleared）或者
+    /// agent 结束为止（`Pane::tab_status`）。
+    DoneSeen,
     Error,
 }
 
 impl TabStatus {
     /// 分屏后 tab 上只显示一个状态，取 tab 里所有 pane 里最要紧的：等用户处理的 Blocked，
-    /// 然后是没看过的 Done、Error，最后是 Working。Done 排在 Error 前面：Error 看过了也不会
-    /// 消失，没看过的 Done 才是新消息，否则一个旧的 Error 会一直盖住它（kelp-f6 定）。
+    /// 然后是没看过的 Done、Error、Working，最后是看过的 Done。Done 排在 Error 前面：Error
+    /// 看过了也不会消失，没看过的 Done 才是新消息，否则一个旧的 Error 会一直盖住它（kelp-f6 定）。
     pub fn summary(statuses: impl IntoIterator<Item = Option<TabStatus>>) -> Option<TabStatus> {
         statuses.into_iter().flatten().max_by_key(|s| match s {
-            TabStatus::Working => 0,
-            TabStatus::Error => 1,
-            TabStatus::Done => 2,
-            TabStatus::Blocked => 3,
+            TabStatus::DoneSeen => 0,
+            TabStatus::Working => 1,
+            TabStatus::Error => 2,
+            TabStatus::Done => 3,
+            TabStatus::Blocked(_) => 4,
         })
+    }
+
+    /// 悬停在状态图标上时的原生 tooltip：sentence-style 的短语，不加句号。agent 带着绕过权限
+    /// 确认的参数时另起一行说明（`bypass`）。
+    pub fn tooltip(self, bypass: bool) -> &'static str {
+        macro_rules! text {
+            ($s:literal) => {
+                if bypass {
+                    concat!($s, "\nPermissions bypassed")
+                } else {
+                    $s
+                }
+            };
+        }
+        match self {
+            TabStatus::Working => text!("Working"),
+            TabStatus::Blocked(Some(BlockedReason::Permission)) => text!("Waiting for permission"),
+            TabStatus::Blocked(Some(BlockedReason::Question)) => text!("Waiting for input"),
+            TabStatus::Blocked(Some(BlockedReason::Auth)) => text!("Waiting for sign-in"),
+            TabStatus::Blocked(None) => text!("Waiting for you"),
+            TabStatus::Done | TabStatus::DoneSeen => text!("Done"),
+            TabStatus::Error => text!("Error"),
+        }
     }
 }
 
@@ -97,8 +120,16 @@ pub struct TabItem {
     pub title: String,
     pub status: Option<TabStatus>,
     pub exited: bool,
-    /// 前台的 agent 带着绕过权限确认的参数启动。
+    /// 前台的 agent 带着绕过权限确认的参数启动。不单独画，写在状态图标的 tooltip 里。
     pub bypass: bool,
+}
+
+impl TabItem {
+    /// 状态图标上的 tooltip。没有状态时不画图标，也就没有 tooltip（bypass 也看不出来，
+    /// 用户定）。进程退出后 agent 不在了，不说 bypass。
+    pub fn tooltip(&self) -> Option<&'static str> {
+        self.status.map(|s| s.tooltip(self.bypass && !self.exited))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,21 +169,22 @@ pub fn title_font_weight(active: bool) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TabRects {
     pub tab: Rect,
+    /// 状态图标，在关闭按钮左边；位置固定，关闭按钮出现、消失时不跳。
     pub icon: Rect,
-    /// 标题区，tab 有 bypass 标记时右边要让给它（见 [`TabRects::title_for`]）。
+    /// 没有状态图标时的标题区，一直到关闭按钮左边；有图标时右边要让给它（见
+    /// [`TabRects::title_for`]）。
     pub title: Rect,
-    /// bypass 标记，在关闭按钮左边；位置固定，关闭按钮出现、消失时不跳。
-    pub badge: Rect,
     pub close: Rect,
 }
 
 impl TabRects {
-    pub fn title_for(&self, bypass: bool) -> Rect {
-        if bypass {
+    /// 标题能用的区域：有状态图标时截到图标左边，没有时占到图标原来的位置。
+    pub fn title_for(&self, icon: bool) -> Rect {
+        if icon {
             Rect::new(
                 self.title.x,
                 self.title.y,
-                (self.badge.x - GAP - self.title.x).max(0.0),
+                (self.icon.x - GAP - self.title.x).max(0.0),
                 self.title.h,
             )
         } else {
@@ -406,25 +438,23 @@ pub fn layout_vertical(bar: Rect, header: f32, reserve: f32, count: usize, scrol
     }
 }
 
-/// 一个 tab 里各部分的位置：左边状态图标，右边关闭按钮，bypass 标记在关闭按钮左边，
-/// 中间是标题。横排和竖排一样。
+/// 一个 tab 里各部分的位置：标题从左边内边距开始，右边是关闭按钮，状态图标在关闭按钮
+/// 左边。横排和竖排一样。
 fn tab_rects(tab: Rect) -> TabRects {
     let mid = tab.y + tab.h / 2.0;
-    let icon = Rect::new(tab.x + PAD_X, mid - ICON / 2.0, ICON, ICON);
     let close = Rect::new(
         tab.x + tab.w - PAD_X - CLOSE,
         mid - CLOSE / 2.0,
         CLOSE,
         CLOSE,
     );
-    let title_x = icon.x + ICON + GAP;
+    let icon = Rect::new(close.x - BADGE_GAP - ICON, mid - ICON / 2.0, ICON, ICON);
+    let title_x = tab.x + PAD_X;
     let title = Rect::new(title_x, tab.y, (close.x - GAP - title_x).max(0.0), tab.h);
-    let badge = Rect::new(close.x - BADGE_GAP - ICON, mid - ICON / 2.0, ICON, ICON);
     TabRects {
         tab,
         icon,
         title,
-        badge,
         close,
     }
 }
@@ -465,11 +495,11 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
 }
 
 /// 指针（逻辑像素）下面要显示的 tooltip：侧栏开关上是它会做什么（展开时 Hide，折叠时
-/// Show）；有 bypass 标记的 tab 的标记图标上是 [`BYPASS_TOOLTIP`]，其他地方没有。
-/// `bypass[i]` 是第 i 个 tab 有没有标记。被加号盖住的部分不算。
+/// Show）；有状态图标的 tab，图标本身上是 [`TabItem::tooltip`]，其他地方没有。`tips[i]` 是
+/// 第 i 个 tab 的 [`TabItem::tooltip`]。被加号盖住的部分不算。
 pub fn tooltip_at(
     layout: &Layout,
-    bypass: &[bool],
+    tips: &[Option<&'static str>],
     pointer: Option<(f32, f32)>,
 ) -> Option<&'static str> {
     let (x, y) = pointer?;
@@ -486,12 +516,14 @@ pub fn tooltip_at(
     layout
         .tabs
         .iter()
-        .zip(bypass)
-        .any(|(rects, &on)| on && contains(rects.badge, x, y))
-        .then_some(BYPASS_TOOLTIP)
+        .zip(tips)
+        .find(|(rects, _)| contains(rects.icon, x, y))
+        .and_then(|(_, &tip)| tip)
 }
 
-/// agent 把状态放进标题里（工作中是盲文 spinner，空闲是 ✳），tab 上已经有状态图标了，去掉它们。
+/// agent 把状态放进标题开头，tab 上已经有状态图标了，去掉它们：盲文 spinner（U+2800–U+28FF）、
+/// 空闲时的 ✳；Claude Code 2.1.304 起工作时是 ◐/◑（每 960 ms 换一次，调查员静态读 2.1.308
+/// 打包的 JS 得到，没有运行验证）。
 /// 标题最多保留这么多个字符，再长 tab 和窗口标题都放不下。
 pub const MAX_TITLE_CHARS: usize = 256;
 
@@ -501,7 +533,9 @@ pub fn display_title(raw: &str) -> String {
     let clean = crate::sanitize::clean(raw, usize::MAX);
     clean
         .trim_start_matches(|c: char| {
-            ('\u{2800}'..='\u{28FF}').contains(&c) || c == '✳' || c.is_whitespace()
+            ('\u{2800}'..='\u{28FF}').contains(&c)
+                || matches!(c, '✳' | '◐' | '◑')
+                || c.is_whitespace()
         })
         .trim_end()
         .chars()
@@ -770,17 +804,13 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
                 ui.animated()
                     .icon(rects.icon, Icon::Spinner, colors.text_dim)
             }
-            Some(TabStatus::Blocked) => ui.icon(rects.icon, Icon::Dot, colors.status_blocked),
+            Some(TabStatus::Blocked(_)) => ui.icon(rects.icon, Icon::Dot, colors.status_blocked),
             Some(TabStatus::Done) => ui.icon(rects.icon, Icon::Dot, colors.status_done),
+            Some(TabStatus::DoneSeen) => ui.icon(rects.icon, Icon::Check, colors.text_dim),
             Some(TabStatus::Error) => ui.icon(rects.icon, Icon::Warning, colors.status_error),
             None => {}
         }
-        // 进程退出后 agent 也不在了，不画。
-        let bypass = item.bypass && !item.exited;
-        if bypass {
-            ui.icon(rects.badge, BYPASS_ICON, colors.text_dim);
-        }
-        let title_rect = rects.title_for(bypass);
+        let title_rect = rects.title_for(item.status.is_some());
 
         let style = TextStyle {
             font: UiFont::System,
@@ -806,7 +836,7 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             max_width: Some(title_rect.w),
             overflow: Overflow::Ellipsis,
         };
-        // 截断量得不准时也不会画到 bypass 标记、× 和相邻的 tab 上。
+        // 截断量得不准时也不会画到状态图标、× 和相邻的 tab 上。
         if model.renaming != Some(i) {
             ui.push_clip(title_rect);
             ui.text([title_rect.x, baseline], title, &style, layout);
@@ -964,10 +994,10 @@ mod tests {
         layout_vertical(bar, H, reserve, count, reveal(&chrome, count, active, 0.0))
     }
 
-    /// tooltip 是短语标签，不是句子：HIG 的 title-style（AGENTS.md）。
     #[test]
     fn a_split_tab_shows_its_most_urgent_status() {
         use TabStatus::*;
+        let blocked = Blocked(None);
         assert_eq!(TabStatus::summary([None, None]), None);
         assert_eq!(TabStatus::summary([Some(Working), None]), Some(Working));
         assert_eq!(TabStatus::summary([Some(Working), Some(Done)]), Some(Done));
@@ -977,14 +1007,67 @@ mod tests {
             Some(Error)
         );
         assert_eq!(
-            TabStatus::summary([Some(Done), Some(Blocked), Some(Error)]),
-            Some(Blocked)
+            TabStatus::summary([Some(Done), Some(blocked), Some(Error)]),
+            Some(blocked)
         );
+        // 看过的 Done 最不要紧：别的 pane 开始干活了，显示 Working。
+        assert_eq!(
+            TabStatus::summary([Some(DoneSeen), Some(Working)]),
+            Some(Working)
+        );
+        assert_eq!(TabStatus::summary([Some(DoneSeen), None]), Some(DoneSeen));
     }
 
+    /// tooltip 是说明，用 sentence-style（AGENTS.md）：只有第一个词首字母大写，短语不加句号，
+    /// 不用感叹号。bypass 时另起一行。
     #[test]
-    fn the_bypass_tooltip_is_title_style() {
-        assert_eq!(crate::test_util::title_style(BYPASS_TOOLTIP), Ok(()));
+    fn status_tooltips_are_sentence_style() {
+        use BlockedReason::*;
+        use TabStatus::*;
+        let all = [
+            (Working, "Working"),
+            (Blocked(Some(Permission)), "Waiting for permission"),
+            (Blocked(Some(Question)), "Waiting for input"),
+            (Blocked(Some(Auth)), "Waiting for sign-in"),
+            (Blocked(None), "Waiting for you"),
+            (Done, "Done"),
+            (DoneSeen, "Done"),
+            (Error, "Error"),
+        ];
+        for (status, text) in all {
+            assert_eq!(status.tooltip(false), text);
+            assert_eq!(
+                status.tooltip(true),
+                format!("{text}\nPermissions bypassed")
+            );
+            for line in status.tooltip(true).lines() {
+                let mut words = line.split(' ');
+                let first = words.next().unwrap();
+                assert!(first.starts_with(char::is_uppercase), "{line:?}");
+                assert!(
+                    words.all(|w| !w.starts_with(char::is_uppercase)),
+                    "{line:?}"
+                );
+                assert!(!line.ends_with(['.', '!']), "{line:?}");
+            }
+        }
+    }
+
+    /// 没有状态就没有 tooltip，bypass 也不说；进程退出后不说 bypass。
+    #[test]
+    fn a_tab_tooltip_needs_a_status() {
+        let item = |status, exited| TabItem {
+            title: "claude".into(),
+            status,
+            exited,
+            bypass: true,
+        };
+        assert_eq!(item(None, false).tooltip(), None);
+        assert_eq!(
+            item(Some(TabStatus::Working), false).tooltip(),
+            Some("Working\nPermissions bypassed")
+        );
+        assert_eq!(item(Some(TabStatus::Done), true).tooltip(), Some("Done"));
     }
 
     #[test]
@@ -1063,49 +1146,92 @@ mod tests {
 
     #[test]
     fn rects_inside_a_tab_do_not_overlap() {
-        for t in layout(3, 700.0, 0).tabs {
-            assert!(t.icon.x >= t.tab.x);
-            assert!(t.title.x >= t.icon.x + t.icon.w);
-            // 有 bypass 标记时标题让出位置，标记在 × 左边。
+        let narrow = layout(30, 900.0, 0).tabs;
+        // 侧栏挤到最窄（窗口窄时先缩侧栏，chrome.rs）。
+        let squeezed = vertical(
+            Rect::new(0.0, 0.0, crate::chrome::SQUEEZED_SIDEBAR, 600.0),
+            0.0,
+            3,
+            0,
+        )
+        .tabs;
+        for t in layout(3, 700.0, 0)
+            .tabs
+            .into_iter()
+            .chain(narrow)
+            .chain(squeezed)
+        {
+            assert!(t.title.x >= t.tab.x);
+            // 有状态图标时标题让出位置，图标在 × 左边。
             let shrunk = t.title_for(true);
-            assert!(shrunk.x + shrunk.w <= t.badge.x);
-            assert!(t.badge.x + t.badge.w <= t.close.x);
-            assert!(t.badge.x >= t.tab.x);
+            assert!(shrunk.w > 0.0, "{t:?}");
+            assert!(shrunk.x + shrunk.w <= t.icon.x);
+            assert!(t.icon.x + t.icon.w <= t.close.x);
             assert!(t.title.x + t.title.w <= t.close.x);
             assert!(t.close.x + t.close.w <= t.tab.x + t.tab.w);
         }
     }
 
-    /// tooltip 只在 bypass 标记的图标上出现；tab 关掉、切换（布局变了）之后按新的布局算，
-    /// 不残留。
+    /// 没有状态图标时，标题占到图标原来的位置，一直到 × 左边。
     #[test]
-    fn bypass_tooltip_only_over_the_badge() {
+    fn without_a_status_the_title_takes_the_icon_slot() {
+        for t in layout(3, 700.0, 0).tabs {
+            let free = t.title_for(false);
+            assert_eq!(free, t.title);
+            assert!(free.x + free.w > t.icon.x + t.icon.w, "{t:?}");
+            assert_eq!(free.x + free.w, t.close.x - GAP);
+        }
+    }
+
+    /// tooltip 只在状态图标本身上出现，并且只在有状态的 tab 上；tab 关掉、切换（布局变了）
+    /// 之后按新的布局算，不残留。
+    #[test]
+    fn status_tooltip_only_over_the_icon() {
         let l = layout(3, 900.0, 0);
-        let bypass = [false, true, false];
+        let tips = [None, Some("Working"), None];
         let center = |r: Rect| Some((r.x + r.w / 2.0, r.y + r.h / 2.0));
         assert_eq!(
-            tooltip_at(&l, &bypass, center(l.tabs[1].badge)),
-            Some(BYPASS_TOOLTIP)
+            tooltip_at(&l, &tips, center(l.tabs[1].icon)),
+            Some("Working")
         );
-        // 别的 tab 的同一位置、同一 tab 的标题和图标、指针不在窗口里：都没有。
-        assert_eq!(tooltip_at(&l, &bypass, center(l.tabs[0].badge)), None);
-        assert_eq!(tooltip_at(&l, &bypass, center(l.tabs[1].title)), None);
-        assert_eq!(tooltip_at(&l, &bypass, center(l.tabs[1].icon)), None);
-        assert_eq!(tooltip_at(&l, &bypass, None), None);
-        // 那个 tab 关掉了：剩下的两个都没有标记，同一个指针位置不再有 tooltip。
+        // 没状态的 tab 的同一位置、同一 tab 的标题和 ×、指针不在窗口里：都没有。
+        assert_eq!(tooltip_at(&l, &tips, center(l.tabs[0].icon)), None);
+        assert_eq!(tooltip_at(&l, &tips, center(l.tabs[1].title)), None);
+        assert_eq!(tooltip_at(&l, &tips, center(l.tabs[1].close)), None);
+        assert_eq!(tooltip_at(&l, &tips, None), None);
+        // 那个 tab 关掉了：剩下的两个都没有状态，同一个指针位置不再有 tooltip。
         let after_close = layout(2, 900.0, 0);
         assert_eq!(
-            tooltip_at(&after_close, &[false, false], center(l.tabs[1].badge)),
+            tooltip_at(&after_close, &[None, None], center(l.tabs[1].icon)),
             None
         );
         // tab 很多、切到最后一个，整排左移：按新位置算。
         let many = layout(30, 900.0, 0);
-        let mut flags = vec![false; 30];
-        flags[29] = true;
+        let mut tips = vec![None; 30];
+        tips[29] = Some("Done");
         let scrolled = layout(30, 900.0, 29);
-        let badge = center(scrolled.tabs[29].badge);
-        assert_eq!(tooltip_at(&scrolled, &flags, badge), Some(BYPASS_TOOLTIP));
-        assert_eq!(tooltip_at(&many, &flags, badge), None);
+        let icon = center(scrolled.tabs[29].icon);
+        assert_eq!(tooltip_at(&scrolled, &tips, icon), Some("Done"));
+        assert_eq!(tooltip_at(&many, &tips, icon), None);
+    }
+
+    /// 点到状态图标是选中 tab，不是关闭；竖排的侧栏也一样。
+    #[test]
+    fn clicking_the_status_icon_selects_the_tab() {
+        let center = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        for l in [
+            layout(3, 900.0, 0),
+            vertical(Rect::new(0.0, 0.0, 220.0, 600.0), 0.0, 3, 0),
+        ] {
+            for (i, t) in l.tabs.iter().enumerate() {
+                let (x, y) = center(t.icon);
+                assert_eq!(hit(&l, x, y), Some(Hit::Tab(i)), "{t:?}");
+                // 图标和 × 之间的缝也不算 ×。
+                assert_eq!(hit(&l, t.close.x - 1.0, y), Some(Hit::Tab(i)));
+                let (x, y) = center(t.close);
+                assert_eq!(hit(&l, x, y), Some(Hit::Close(i)));
+            }
+        }
     }
 
     /// 左边让给红绿灯（设计文档 §2.3）：tab 从 `start` 开始，那一段点下去是拖动区（None）；
@@ -1139,12 +1265,12 @@ mod tests {
             "first tabs are scrolled out"
         );
         assert_eq!(hit(&scrolled, start - 1.0, H / 2.0), None);
-        let mut flags = vec![false; n];
-        flags[0] = true;
-        let badge = scrolled.tabs[0].badge;
-        assert!(badge.x + badge.w < start);
+        let mut tips = vec![None; n];
+        tips[0] = Some("Working");
+        let icon = scrolled.tabs[0].icon;
+        assert!(icon.x + icon.w < start);
         assert_eq!(
-            tooltip_at(&scrolled, &flags, Some((badge.x + 1.0, badge.y + 1.0))),
+            tooltip_at(&scrolled, &tips, Some((icon.x + 1.0, icon.y + 1.0))),
             None
         );
     }
@@ -1431,14 +1557,21 @@ mod tests {
         };
         let model = TabBarModel {
             tabs: vec![
-                item("~/src/kelp", None),
+                // 标题短，碰不到图标的位置（没有状态时标题可以占过去）。
                 TabItem {
                     bypass: true,
-                    ..item("claude", Some(TabStatus::Blocked))
+                    ..item("~", None)
+                },
+                TabItem {
+                    bypass: true,
+                    ..item("claude", Some(TabStatus::Blocked(None)))
                 },
                 item("build", Some(TabStatus::Error)),
                 item("codex", Some(TabStatus::Working)),
                 item("done", Some(TabStatus::Done)),
+                item("seen", Some(TabStatus::DoneSeen)),
+                // 长标题加状态：标题要截在图标左边，不能画到图标那里去。
+                item(&"W".repeat(40), Some(TabStatus::Error)),
             ],
             active: 0,
             hovered: Some(Hit::Close(0)),
@@ -1482,20 +1615,40 @@ mod tests {
         let center = |r: Rect| at(r.x + r.w / 2.0, r.y + r.h / 2.0);
         assert_eq!(center(l.tabs[1].icon), colors.status_blocked);
         // 三角是空心的，中心可能正好是底色，所以数图标格子里有多少像素不是底色。
-        let inked = |r: Rect| {
+        let inked_on = |r: Rect, bg: Rgba| {
             let (x0, y0) = (r.x as u32, r.y as u32);
             (0..(r.h as u32 * 2))
                 .flat_map(|dy| (0..(r.w as u32 * 2)).map(move |dx| (dx, dy)))
                 .filter(|&(dx, dy)| {
-                    at(x0 as f32 + dx as f32 / scale, y0 as f32 + dy as f32 / scale)
-                        != colors.tab_bar_bg
+                    at(x0 as f32 + dx as f32 / scale, y0 as f32 + dy as f32 / scale) != bg
                 })
                 .count()
         };
+        let inked = |r: Rect| inked_on(r, colors.tab_bar_bg);
         assert!(inked(l.tabs[2].icon) > 10, "warning icon not drawn");
-        assert!(inked(l.tabs[1].badge) > 10, "bypass badge not drawn");
-        assert_eq!(inked(l.tabs[2].badge), 0, "no badge without bypass");
+        // 没有状态就不画图标，bypass 也不另画标记（第 0 个是活动 tab，底色是活动色）。
+        assert_eq!(
+            inked_on(l.tabs[0].icon, colors.tab_active_bg),
+            0,
+            "idle tab has no icon"
+        );
+        // 没看过的 Done 是醒目的圆点，看过的是淡色的勾，不是同一种颜色。
         assert_eq!(center(l.tabs[4].icon), colors.status_done);
+        assert!(inked(l.tabs[5].icon) > 10, "seen check not drawn");
+        let tinted = |r: Rect, c: Rgba| {
+            (0..(r.h as u32 * 2))
+                .flat_map(|dy| (0..(r.w as u32 * 2)).map(move |dx| (dx, dy)))
+                .any(|(dx, dy)| at(r.x + dx as f32 / scale, r.y + dy as f32 / scale) == c)
+        };
+        // 标题截到图标左边 GAP 处：图标和标题之间那一条里没有字。
+        let t = l.tabs[6];
+        let between = Rect::new(t.icon.x - GAP, t.icon.y, GAP, t.icon.h);
+        assert_eq!(inked(between), 0, "the title runs into the status icon");
+        assert!(inked(t.title_for(true)) > 10, "long title not drawn");
+        assert!(
+            !tinted(l.tabs[5].icon, colors.status_done),
+            "seen check uses the done color"
+        );
     }
 
     /// 落脚点的虚线框用 text_dim：每个自带主题在聚焦和失焦的 chrome 底色上都要看得清。
@@ -1856,6 +2009,11 @@ mod tests {
     fn agent_status_glyphs_are_stripped_from_titles() {
         assert_eq!(display_title("⠋ fix the parser"), "fix the parser");
         assert_eq!(display_title("✳ Claude Code"), "Claude Code");
+        // Claude Code 2.1.304 起工作时的两帧。
+        assert_eq!(display_title("◐ Fix the parser"), "Fix the parser");
+        assert_eq!(display_title("◑ Fix the parser"), "Fix the parser");
+        // 只去掉开头的，标题中间的照留。
+        assert_eq!(display_title("a ◐ b"), "a ◐ b");
         assert_eq!(display_title("~/src/kelp"), "~/src/kelp");
         assert_eq!(display_title("  "), "");
         // 控制字符、bidi 控制符去掉，长度有上限。
@@ -1867,14 +2025,21 @@ mod tests {
     }
 
     #[test]
-    fn close_button_mirrors_the_status_icon() {
-        let r = tab_rects(Rect::new(100.0, 0.0, 200.0, 32.0));
-        // × 的方框离 tab 右缘和状态图标离左缘一样远。
-        assert_eq!(
-            r.tab.x + r.tab.w - (r.close.x + r.close.w),
-            r.icon.x - r.tab.x
-        );
-        assert_eq!(r.close.x - (r.badge.x + r.badge.w), BADGE_GAP);
+    fn close_button_mirrors_the_title() {
+        for tab in [
+            Rect::new(100.0, 0.0, 200.0, 32.0),
+            Rect::new(SIDE_INSET, 40.0, 220.0, ROW_HEIGHT),
+        ] {
+            let r = tab_rects(tab);
+            // × 的方框离 tab 右缘和标题离左缘一样远，状态图标贴着 × 的左边。
+            assert_eq!(r.tab.x + r.tab.w - (r.close.x + r.close.w), PAD_X);
+            assert_eq!(r.title.x - r.tab.x, PAD_X);
+            assert_eq!(r.close.x - (r.icon.x + r.icon.w), BADGE_GAP);
+            // 图标和 × 竖直居中。
+            let mid = |r: Rect| r.y + r.h / 2.0;
+            assert_eq!(mid(r.icon), mid(r.tab));
+            assert_eq!(mid(r.close), mid(r.tab));
+        }
     }
 
     /// 侧栏展开或折叠的 chrome，窗口 `width`×640，网格至少 300 宽。

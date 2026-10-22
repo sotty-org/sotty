@@ -25,11 +25,11 @@ use crate::tabs::TabId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TabView<K = TabId> {
     pub tab: K,
-    /// tab 上显示的状态（Done 已读时是 None，见 `Pane::tab_status`）。
+    /// tab 上显示的状态（Done 已读时是 DoneSeen，见 `Pane::tab_status`）。
     pub status: Option<TabStatus>,
     /// 用户正看着它：活动 tab，并且窗口有焦点。
     pub visible: bool,
-    /// agent 此刻是 Done，读没读过都算（`status` 在已读时是 None，看不出来）。
+    /// agent 此刻是 Done，读没读过都算。
     pub agent_done: bool,
 }
 
@@ -40,7 +40,7 @@ pub fn badge_count<'a, K: 'a>(tabs: impl IntoIterator<Item = &'a [TabView<K>]>) 
     tabs.into_iter()
         .filter(|panes| {
             panes.iter().any(|p| {
-                !p.visible && matches!(p.status, Some(TabStatus::Blocked | TabStatus::Done))
+                !p.visible && matches!(p.status, Some(TabStatus::Blocked(_) | TabStatus::Done))
             })
         })
         .count()
@@ -95,7 +95,7 @@ impl<K: Copy + Eq + Hash> Attention<K> {
         let mut bounce = false;
         for t in tabs {
             let mark = self.tabs.entry(t.tab).or_default();
-            let blocked = t.status == Some(TabStatus::Blocked);
+            let blocked = matches!(t.status, Some(TabStatus::Blocked(_)));
             if blocked && !mark.blocked {
                 // 从 Done 过来的（idle_prompt）不跳，当作已经处理过。对所有 agent 都这样，
                 // 不只 Claude Code（kelp-f6 定的，用户可以推翻，见 kelp-shell.md §7 第 15 项）。
@@ -150,8 +150,10 @@ mod tests {
             }
         }
 
+        /// 带原因的 Blocked；角标那条测试用不带原因的，两种都算 Blocked。
         fn blocked(&mut self, i: usize) {
-            self.set(i, Some(TabStatus::Blocked));
+            let reason = Some(kelp_agents::BlockedReason::Permission);
+            self.set(i, Some(TabStatus::Blocked(reason)));
         }
 
         fn set(&mut self, i: usize, s: Option<TabStatus>) {
@@ -200,12 +202,17 @@ mod tests {
         };
         let error_and_done = [pane(TabStatus::Error), pane(TabStatus::Done)];
         let done_and_error = [pane(TabStatus::Done), pane(TabStatus::Error)];
-        let both_blocked = [pane(TabStatus::Blocked), pane(TabStatus::Blocked)];
+        let both_blocked = [
+            pane(TabStatus::Blocked(None)),
+            pane(TabStatus::Blocked(None)),
+        ];
         let error_and_working = [pane(TabStatus::Error), pane(TabStatus::Working)];
         assert_eq!(badge_count([&error_and_done[..]]), 1);
         assert_eq!(badge_count([&done_and_error[..]]), 1);
         assert_eq!(badge_count([&both_blocked[..]]), 1);
         assert_eq!(badge_count([&error_and_working[..]]), 0);
+        // 看过的 Done 不算。
+        assert_eq!(badge_count([&[pane(TabStatus::DoneSeen)][..]]), 0);
     }
 
     #[test]

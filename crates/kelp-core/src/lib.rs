@@ -32,5 +32,5 @@ pub use snapshot::{
 pub use terminal::{
     ClearOutcome, ClipboardPolicy, GridSize, HitInfo, Hyperlink, Identity, MAX_COLS, MAX_ROWS,
     Modes, MouseTracking, SelectOp, SelectionKind, SemanticZone, TermConfig, TerminalCore,
-    ViewportScroll, new_terminal_id,
+    TextCluster, ViewportScroll, new_terminal_id,
 };

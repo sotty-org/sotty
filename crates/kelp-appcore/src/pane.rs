@@ -90,6 +90,9 @@ pub struct Pane {
     pub agent: kelp_agents::PaneAgent,
     /// 用户看过的那次 done（按它开始的时间认）。同一次 done 看过之后不再算未读。
     done_seen: Option<std::time::Instant>,
+    /// agent 最近一次结束（shell 重新显示提示符，或者子进程退出）的时间。在这之前开始、
+    /// 已经看过的 done 不再显示勾：agent 走了，不会有下一轮把它换掉。
+    agent_ended: Option<std::time::Instant>,
     /// 上次请求进程探测的时间，用来限频。
     pub last_probe: Option<std::time::Instant>,
     /// 有一次探测因为限频被推迟了：间隔一到就补上，免得最后一段输出之后的状态变化收不到。
@@ -163,6 +166,7 @@ impl Pane {
             title_generation: 0,
             agent: kelp_agents::PaneAgent::default(),
             done_seen: None,
+            agent_ended: None,
             last_probe: None,
             probe_pending: false,
             composing: false,
@@ -488,20 +492,37 @@ impl Pane {
             .min()
     }
 
-    /// tab 上的状态图标。idle 不显示；done 被看过以后不再显示。只用状态本身、不显示文字，
-    /// 所以直接读 `agent`，不必每帧每个 tab 都清理一遍文字。
+    /// tab 上的状态图标。idle 不显示；done 被看过以后换成淡色的勾（DoneSeen），到下一轮开始、
+    /// 状态被清掉（Idle、OSC 的 Cleared）或者 agent 结束为止。没看过的 done 在 agent 结束后
+    /// 照规则 4 留着，看过以后什么都不显示。只用状态本身、不显示文字，所以直接读 `agent`，
+    /// 不必每帧每个 tab 都清理一遍文字。
     pub fn tab_status(&self, now: std::time::Instant) -> Option<crate::tabbar::TabStatus> {
         use crate::tabbar::TabStatus;
         use kelp_agents::AgentState;
         let status = self.agent.status(now)?;
         match status.state {
             AgentState::Working => Some(TabStatus::Working),
-            AgentState::Blocked(_) => Some(TabStatus::Blocked),
-            AgentState::Done if self.done_seen == Some(status.since) => None,
+            AgentState::Blocked(reason) => Some(TabStatus::Blocked(reason)),
+            AgentState::Done if self.done_seen == Some(status.since) => {
+                let ended = self.agent_ended.is_some_and(|t| t >= status.since);
+                (!ended).then_some(TabStatus::DoneSeen)
+            }
             AgentState::Done => Some(TabStatus::Done),
             AgentState::Error(_) => Some(TabStatus::Error),
             AgentState::Idle => None,
         }
+    }
+
+    /// shell 重新显示提示符：前台的 agent 结束了（kelp-agents 规则 4）。
+    pub fn agent_prompt_start(&mut self, now: std::time::Instant) {
+        self.agent.on_prompt_start();
+        self.agent_ended = Some(now);
+    }
+
+    /// pane 的子进程退出了，agent 也跟着没了。
+    pub fn agent_child_exit(&mut self, now: std::time::Instant) {
+        self.agent.on_child_exit();
+        self.agent_ended = Some(now);
     }
 
     /// 用户看到了这个 pane：当前这次 done 算已读。
@@ -2451,19 +2472,55 @@ mod tests {
         run.pane
             .agent
             .on_report(Some(AgentState::Blocked(None)), None, t0);
-        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Blocked));
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Blocked(None)));
+        // 原因带到 tab 上（tooltip 分三种）。
+        let permission = Some(kelp_agents::BlockedReason::Permission);
+        run.pane
+            .agent
+            .on_report(Some(AgentState::Blocked(permission)), None, t0);
+        assert_eq!(
+            run.pane.tab_status(now),
+            Some(TabStatus::Blocked(permission))
+        );
         run.pane.agent.on_report(Some(AgentState::Idle), None, t0);
         assert_eq!(run.pane.tab_status(now), None, "idle shows nothing");
 
         run.pane.agent.on_report(Some(AgentState::Done), None, t0);
         assert_eq!(run.pane.tab_status(now), Some(TabStatus::Done));
         run.pane.mark_seen(now);
-        assert_eq!(run.pane.tab_status(now), None, "seen");
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::DoneSeen), "seen");
         // 下一轮又做完了：新的一次 done 要重新提醒。
+        let t1 = t0 + Duration::from_secs(5);
+        run.pane.agent.on_report(Some(AgentState::Done), None, t1);
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Done));
+        // 看过的勾留到下一轮开始，或者状态被清掉。
+        run.pane.mark_seen(now);
+        let t2 = t1 + Duration::from_secs(5);
         run.pane
             .agent
-            .on_report(Some(AgentState::Done), None, t0 + Duration::from_secs(5));
-        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Done));
+            .on_report(Some(AgentState::Working), None, t2);
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Working));
+        run.pane.agent.on_report(Some(AgentState::Done), None, t2);
+        run.pane.mark_seen(now);
+        run.pane.agent.on_report(Some(AgentState::Idle), None, t2);
+        assert_eq!(run.pane.tab_status(now), None, "cleared");
+
+        // agent 结束（shell 重新显示提示符）：看过的勾不留；没看过的 done 照规则 4 留着，
+        // 之后看过了也不显示勾；agent 结束以后又来的 done 照常提醒。
+        let t3 = t2 + Duration::from_secs(5);
+        run.pane.agent.on_report(Some(AgentState::Done), None, t3);
+        run.pane.mark_seen(now);
+        run.pane.agent_prompt_start(t3 + Duration::from_secs(1));
+        assert_eq!(run.pane.tab_status(now), None, "seen done after exit");
+        let t4 = t3 + Duration::from_secs(5);
+        run.pane.agent.on_report(Some(AgentState::Done), None, t4);
+        run.pane.agent_child_exit(t4 + Duration::from_secs(1));
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Done), "rule 4");
+        run.pane.mark_seen(now);
+        assert_eq!(run.pane.tab_status(now), None, "seen after exit");
+        let t5 = t4 + Duration::from_secs(5);
+        run.pane.agent.on_report(Some(AgentState::Done), None, t5);
+        assert_eq!(run.pane.tab_status(now), Some(TabStatus::Done), "new done");
     }
 
     /// 审查要求：detail、name、session_id 在第一个显示它们的地方之前先清理。

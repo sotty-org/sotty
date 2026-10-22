@@ -2088,12 +2088,20 @@ impl Session {
     /// 免得有风险的粘贴换掉正在问的确认（换掉系统的退出就等于答复不退），或者没风险的
     /// 直接写进 sheet 后面的程序。改名输入框里的 ⌘V 走 text_editing_action，不经过这里。
     fn can_paste(&self) -> bool {
+        self.active_pane_id()
+            .is_some_and(|pane| self.can_paste_into(pane))
+    }
+
+    /// 能不能往 `pane` 里粘贴：窗口上没有开着的确认，pane 还没退出。
+    fn can_paste_into(&self, pane: PaneId) -> bool {
         #[cfg(target_os = "macos")]
         if self.window.as_ref().is_some_and(|w| w.sheets.asking()) {
             debug!("a confirm is open, ignoring paste");
             return false;
         }
-        self.active_pane().is_some_and(|pane| pane.exited.is_none())
+        self.panes
+            .get(pane)
+            .is_some_and(|pane| pane.exited.is_none())
     }
 
     /// 剪贴板里只有图片：在读图线程上读出来（只有 TIFF 时转成 PNG）、存成临时文件，存好了
@@ -2307,6 +2315,55 @@ impl Session {
         self.paste_text(paste::escape_paths(&paths));
     }
 
+    /// 文件拖到窗口上松开（Swift 外壳的 `kelp_window_drop_files`）：转义后的路径用空格分隔，
+    /// 当场粘贴进落点下面的 pane（[`Session::drop_target`]），不改焦点。返回粘了没有（挂上
+    /// 确认也算）。有一个不是绝对路径就整批不粘：少粘一个参数，后面接 rm、mv 时看不出来。
+    pub fn files_dropped_at(
+        &mut self,
+        win: WindowId,
+        pos: (f64, f64),
+        paths: Vec<PathBuf>,
+    ) -> bool {
+        if !self.is_window(win) || paths.is_empty() {
+            return false;
+        }
+        let relative = paths.iter().filter(|p| !p.is_absolute()).count();
+        if relative > 0 {
+            debug!(
+                "{relative} of {} dropped paths are relative; none pasted",
+                paths.len()
+            );
+            return false;
+        }
+        let Some(pane) = self.drop_target(pos) else {
+            return false;
+        };
+        debug!("pasting {} dropped files", paths.len());
+        self.paste_text_into(pane, paste::escape_paths(&paths));
+        true
+    }
+
+    /// 文字拖到窗口上松开（`kelp_window_drop_text`）：和粘贴一样，开着 bracketed paste 时包起来，
+    /// 有风险时先确认；落点和返回值同 [`Session::files_dropped_at`]。
+    pub fn text_dropped_at(&mut self, win: WindowId, pos: (f64, f64), text: String) -> bool {
+        if !self.is_window(win) || text.is_empty() {
+            return false;
+        }
+        let Some(pane) = self.drop_target(pos) else {
+            return false;
+        };
+        debug!("pasting {} dropped bytes", text.len());
+        self.paste_text_into(pane, text);
+        true
+    }
+
+    /// 拖放粘进哪个 pane：落点（物理像素）下面的；落在分隔线、tab 栏、网格外时是活动 pane。
+    /// 不能粘贴时是 None。
+    fn drop_target(&self, pos: (f64, f64)) -> Option<PaneId> {
+        let pane = self.pane_under(pos).or_else(|| self.active_pane_id())?;
+        self.can_paste_into(pane).then_some(pane)
+    }
+
     /// 把文字粘贴进活动 tab。程序没开 bracketed paste、内容又可能被当成命令执行时（见
     /// `kelp_core::paste_risk`），先挂一个确认 sheet，用户选了 Paste 才发出去。
     fn paste_text(&mut self, text: String) {
@@ -2385,7 +2442,7 @@ impl Session {
                 // shell 重新显示提示符：前台的 agent 结束了。
                 TermEvent::PromptStart => {
                     if let Some(pane) = self.panes.get_mut(id) {
-                        pane.agent.on_prompt_start();
+                        pane.agent_prompt_start(Instant::now());
                         pane.last_probe = None;
                     }
                     self.pane_agent_changed(id);
@@ -2805,23 +2862,27 @@ impl Session {
     }
 
     /// tab 上除了标题以外显示的东西，分屏时汇总 tab 里所有的 pane：状态取最要紧的
-    /// （[`TabStatus::summary`]），所有 pane 都退出了才算退出，有一个 pane 在绕过权限确认就标出来。
+    /// （[`TabStatus::summary`]），所有 pane 都退出了才算退出。bypass 只看显示出来的那个状态
+    /// 所属的 pane：别的 pane 在绕过权限确认，不能让 "Waiting for permission" 后面跟一行
+    /// "Permissions bypassed"。
     fn tab_shown(&self, tab: TabId, now: Instant) -> TabShown {
-        let mut shown = TabShown {
-            status: None,
-            exited: false,
-            bypass: false,
-        };
-        let mut any = false;
-        let mut all_exited = true;
-        for pane in self.panes.of_tab(tab) {
-            any = true;
-            shown.status = TabStatus::summary([shown.status, pane.tab_status(now)]);
-            all_exited &= pane.exited.is_some();
-            shown.bypass |= pane.bypass() && pane.exited.is_none();
+        let panes: Vec<_> = self
+            .panes
+            .of_tab(tab)
+            .map(|p| {
+                (
+                    p.tab_status(now),
+                    p.bypass() && p.exited.is_none(),
+                    p.exited.is_some(),
+                )
+            })
+            .collect();
+        let status = TabStatus::summary(panes.iter().map(|p| p.0));
+        TabShown {
+            status,
+            exited: !panes.is_empty() && panes.iter().all(|p| p.2),
+            bypass: status.is_some() && panes.iter().any(|p| p.0 == status && p.1),
         }
-        shown.exited = any && all_exited;
-        shown
     }
 
     /// tab 栏要显示的内容。标题用焦点 pane 里缓存的 OSC 0/2 标题（已经去掉了 agent 的状态字形）。
@@ -2965,7 +3026,7 @@ impl Session {
         );
     }
 
-    /// 按现在的指针位置、tab 布局和各 tab 的 bypass 标记设置原生 tooltip。每轮事件之后都调
+    /// 按现在的指针位置、tab 布局和各 tab 的状态设置原生 tooltip。每轮事件之后都调
     /// （见 `about_to_wait`），所以 tab 关闭、切换、布局变化、agent 退出之后不会残留。
     fn update_tooltip(&mut self) {
         let Some(w) = &self.window else { return };
@@ -2980,16 +3041,23 @@ impl Session {
             return;
         }
         let layout = tab_layout(w, self.tabs.len(), self.tabs.active_index());
-        let bypass: Vec<bool> = self
+        // 和 tab 栏画的同一份汇总（`tab_shown`），图标画出来是什么，tooltip 就说什么。
+        let now = Instant::now();
+        let tips: Vec<Option<&'static str>> = self
             .tabs
             .iter()
             .map(|id| {
-                self.panes
-                    .focused(id)
-                    .is_some_and(|p| p.exited.is_none() && p.bypass())
+                let shown = self.tab_shown(id, now);
+                TabItem {
+                    title: String::new(),
+                    status: shown.status,
+                    exited: shown.exited,
+                    bypass: shown.bypass,
+                }
+                .tooltip()
             })
             .collect();
-        let want = tabbar::tooltip_at(&layout, &bypass, pointer);
+        let want = tabbar::tooltip_at(&layout, &tips, pointer);
         if want == w.tooltip {
             return;
         }
@@ -4068,14 +4136,12 @@ impl Session {
         self.redraw();
     }
 
-    /// `tab` 的标题在 `layout` 里画在哪（有 bypass 标记时右边让给它）。tab 不在了时为 None。
+    /// 就地改名的输入框放在 `tab` 的标题区的哪里。tab 不在了时为 None。一直给状态图标留着
+    /// 位置：agent 的状态随时会变，图标出现、消失时输入框不挪，也就不会因为"标题挪了位置"
+    /// 被提交。
     fn title_rect(&self, layout: &tabbar::Layout, tab: TabId) -> Option<Rect> {
         let i = self.tabs.iter().position(|t| t == tab)?;
-        let bypass = {
-            let shown = self.tab_shown(tab, Instant::now());
-            shown.bypass && !shown.exited
-        };
-        layout.tabs.get(i).map(|t| t.title_for(bypass))
+        layout.tabs.get(i).map(|t| t.title_for(true))
     }
 
     fn renamed(&mut self, tab: TabId, name: &str, prefill: &str) {
@@ -4279,7 +4345,7 @@ impl Session {
                 if let Some(pane) = self.panes.get_mut(id) {
                     info!("pane {} exited: {status:?}", pane.pane_id);
                     pane.exited = Some(status);
-                    pane.agent.on_child_exit();
+                    pane.agent_child_exit(Instant::now());
                 }
                 self.redraw();
             }
@@ -7711,6 +7777,82 @@ mod tests {
         assert_eq!(badge(&mut app).as_deref(), Some("1"), "one tab, not two");
     }
 
+    /// 状态图标的 tooltip 按 tab 栏画的那份汇总：有状态时说状态，agent 绕过权限确认时加一行；
+    /// Idle 时没有图标，也就没有 tooltip，bypass 看不出来。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_status_icon_tooltip_mentions_bypass() {
+        use kelp_agents::AgentState;
+        use kelp_agents::process::DetectedAgent;
+        let clip = clipboard();
+        let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        // 不再 render、tick：那会跑进程探测，发现不是 agent，把状态清掉。
+        let detected = DetectedAgent {
+            kind: kelp_agents::AgentKind::Claude,
+            pid: 10,
+            version: None,
+            bypass: true,
+        };
+        h.app.panes.get_mut(tab.pane).unwrap().agent.on_detected(
+            Some(detected),
+            None,
+            Instant::now(),
+        );
+        report(&mut h.app, tab.pane, AgentState::Working);
+        let icon = {
+            let w = h.app.window.as_ref().unwrap();
+            tab_layout(w, h.app.tabs.len(), h.app.tabs.active_index()).tabs[0].icon
+        };
+        h.app.pointer = Some((
+            f64::from(icon.x + icon.w / 2.0),
+            f64::from(icon.y + icon.h / 2.0),
+        ));
+        let tip = |app: &mut Session| {
+            app.update_tooltip();
+            app.window.as_ref().unwrap().tooltip
+        };
+        assert_eq!(tip(&mut h.app), Some("Working\nPermissions bypassed"));
+        report(&mut h.app, tab.pane, AgentState::Idle);
+        assert_eq!(tip(&mut h.app), None);
+    }
+
+    /// 分屏：bypass 跟着显示出来的那个状态走。一个 pane 等权限、另一个 pane 带着 bypass 在
+    /// 干活，tab 上是"等权限"，不能再加一行 bypass。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_split_tab_takes_bypass_from_the_pane_it_shows() {
+        use kelp_agents::process::DetectedAgent;
+        use kelp_agents::{AgentState, BlockedReason};
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let asking = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let bold = split_fake(&mut h.app, asking.tab, "exec sleep 30");
+        let detected = DetectedAgent {
+            kind: kelp_agents::AgentKind::Claude,
+            pid: 10,
+            version: None,
+            bypass: true,
+        };
+        h.app.panes.get_mut(bold.pane).unwrap().agent.on_detected(
+            Some(detected),
+            None,
+            Instant::now(),
+        );
+        report(&mut h.app, bold.pane, AgentState::Working);
+        let permission = Some(BlockedReason::Permission);
+        report(&mut h.app, asking.pane, AgentState::Blocked(permission));
+        let shown = h.app.tab_shown(asking.tab, Instant::now());
+        assert_eq!(shown.status, Some(TabStatus::Blocked(permission)));
+        assert!(!shown.bypass, "bypass belongs to the other pane");
+        // 等权限的那个 pane 回到 idle：显示的是带 bypass 的那个 pane 在干活。
+        report(&mut h.app, asking.pane, AgentState::Idle);
+        let shown = h.app.tab_shown(asking.tab, Instant::now());
+        assert_eq!(shown.status, Some(TabStatus::Working));
+        assert!(shown.bypass);
+    }
+
     /// 放大时藏起来的 pane 算没在看：它的 Done 不算已读，进角标。还原放大（焦点没变）露出它
     /// 以后就算看过了。
     #[test]
@@ -7733,7 +7875,7 @@ mod tests {
         assert_eq!(badge(&mut h.app).as_deref(), Some("1"));
         h.app.perform(Action::ZoomPane);
         assert_eq!(h.app.panes.focused_id(hidden.tab), Some(zoomed.pane));
-        assert_eq!(status(&h.app), None);
+        assert_eq!(status(&h.app), Some(TabStatus::DoneSeen));
         assert_eq!(badge(&mut h.app), None);
     }
 
@@ -9570,6 +9712,71 @@ mod tests {
         assert_eq!(fake.pasted().len(), 1, "pasted once");
     }
 
+    /// Swift 的拖放（`kelp_window_drop_files`、`drop_text`）：落在哪个 pane 就当场粘进哪个，
+    /// 不改焦点；落在分隔线上时粘进焦点 pane。相对路径、空的、别的窗口的都不算。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn drops_go_to_the_pane_under_the_pointer() {
+        let (mut h, left, right) = split_window();
+        let l = h.app.active_layout().rect_of(left.pane).unwrap();
+        let r = h.app.active_layout().rect_of(right.pane).unwrap();
+        let (x, y) = center(l);
+        let at = (f64::from(x), f64::from(y));
+        assert!(!h.app.files_dropped_at(
+            WIN,
+            at,
+            vec!["/tmp/a b.png".into(), "rel.png".into(), "/tmp/c".into()],
+        ));
+        assert_eq!(
+            left.pasted(),
+            Vec::<String>::new(),
+            "a relative path drops the batch"
+        );
+        assert!(
+            h.app
+                .files_dropped_at(WIN, at, vec!["/tmp/a b.png".into(), "/tmp/c".into()])
+        );
+        assert_eq!(left.pasted(), ["/tmp/a\\ b.png /tmp/c"]);
+        assert_eq!(right.pasted(), Vec::<String>::new());
+        assert_eq!(
+            h.app.panes.focused_id(left.tab),
+            Some(right.pane),
+            "the focus stays"
+        );
+
+        let divider = (f64::from((l.x + l.w + r.x) / 2.0), at.1);
+        assert!(h.app.text_dropped_at(WIN, divider, "echo hi".into()));
+        assert_eq!(right.pasted(), ["echo hi"]);
+
+        assert!(
+            !h.app
+                .files_dropped_at(WindowId(99), at, vec!["/tmp/x".into()])
+        );
+        assert!(!h.app.files_dropped_at(WIN, at, vec!["x".into()]));
+        assert!(!h.app.files_dropped_at(WIN, at, Vec::new()));
+        assert!(!h.app.text_dropped_at(WIN, at, String::new()));
+        assert_eq!(left.pasted().len(), 1);
+    }
+
+    /// 拖进来的文字和粘贴一样：有风险时先确认；确认开着时再拖什么都不粘。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn dropped_text_is_guarded_like_a_paste() {
+        let (mut h, left, _right) = split_window();
+        let (x, y) = center(h.app.active_layout().rect_of(left.pane).unwrap());
+        let at = (f64::from(x), f64::from(y));
+        drain(&mut h.app, |_| {});
+        assert!(
+            h.app.text_dropped_at(WIN, at, "rm -rf ~/x\n".into()),
+            "asking counts"
+        );
+        assert!(h.app.window.as_ref().unwrap().sheets.asking(), "asks first");
+        assert_eq!(left.pasted(), Vec::<String>::new());
+        assert!(!h.app.files_dropped_at(WIN, at, vec!["/tmp/a".into()]));
+        assert!(!h.app.text_dropped_at(WIN, at, "ls".into()));
+        assert_eq!(left.pasted(), Vec::<String>::new());
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn frame_requests_name_their_window() {
@@ -11022,7 +11229,7 @@ mod tests {
         let first = |app: &Session| {
             let w = app.window.as_ref().unwrap();
             let l = tab_layout(w, app.tabs.len(), app.tabs.active_index());
-            (l.area, l.tabs[0].title)
+            (l.area, l.tabs[0].title_for(true))
         };
         let (area, title) = first(&h.app);
         assert!(!visible_in(area, title), "the first tab is scrolled away");
@@ -11108,7 +11315,7 @@ mod tests {
         h.app.render();
         let title = {
             let w = h.app.window.as_ref().unwrap();
-            tab_layout(w, h.app.tabs.len(), h.app.tabs.active_index()).tabs[0].title
+            tab_layout(w, h.app.tabs.len(), h.app.tabs.active_index()).tabs[0].title_for(true)
         };
         let at = (title.x + 4.0, title.y + title.h / 2.0);
         edits(&mut h.app);
@@ -11136,6 +11343,30 @@ mod tests {
         assert_eq!(pane.title, "work");
         assert_eq!(h.app.renaming_tab(), None);
         assert_eq!(h.app.tab_bar_model().renaming, None);
+    }
+
+    /// 改名时 agent 的状态变了，状态图标出现又消失：输入框不挪，不提交。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn renaming_survives_a_status_change() {
+        use kelp_agents::AgentState;
+        let clip = clipboard();
+        let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+        let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.render();
+        let id = begin(&mut h.app, tab.tab);
+        for state in [AgentState::Working, AgentState::Idle] {
+            report(&mut h.app, tab.pane, state);
+            h.app.tick(Instant::now());
+            h.app.render();
+            assert!(
+                !edits(&mut h.app).iter().any(|e| matches!(e, Edit::End(..))),
+                "rename ended"
+            );
+        }
+        assert_eq!(h.app.renaming_tab(), Some(tab.tab));
+        h.app
+            .main_message(MainMsg::InlineEditEnded { id, text: None });
     }
 
     /// 和 Finder 一样，点了别处、执行命令、切 tab、窗口失焦、标题挪了位置都提交；每次编辑只发
@@ -11213,8 +11444,10 @@ mod tests {
     }
 
     /// 端到端（真 kelp-vt、真 PTY）：Claude Code 风格的标题，先 `Claude Code`，过一会儿换成
-    /// 会话主题，主题那一条是单独的一块输出，之后不再有输出（录制 claude-2.kelprec 里就是这样，
-    /// 2.1.304 的 OSC 0 以 BEL 结尾，前后不在同步更新块里）。tab 上显示的要是主题。
+    /// 会话主题，主题那一条是单独的一块输出，之后不再有输出。tab 上显示的要是主题。标题字符串
+    /// 是照 Claude Code 的格式造的（✳ 前缀、主题、" | 用户名"），不是录制里的原样；"OSC 0 以
+    /// BEL 结尾、前后不在同步更新块里、之后没有输出"是看录制 claude-2.kelprec（2.1.304）时的
+    /// 观察，【待验证】没有逐字节核对。
     #[test]
     #[cfg(target_os = "macos")]
     fn an_agent_title_set_after_the_last_output_reaches_the_tab() {

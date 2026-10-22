@@ -4,6 +4,7 @@
 use kelp_core::ClearOutcome;
 
 use super::State;
+use super::measure::{Join, join_width};
 use crate::modes::Mode;
 use crate::storage::{Cell, ContentTag, RowFlags, RowMut, Semantic, Wide};
 use crate::unicode;
@@ -384,15 +385,14 @@ impl State {
             return false;
         }
         // 下面几处不接上 `c` 就返回的，格子没变，断字上下文还是接 `c` 之前的。
-        let wide = match c {
-            '\u{fe0e}' | '\u{fe0f}' if !before.last.has_emoji_variation() => {
+        let wide = match join_width(c, before.last, pc) {
+            Join::Ignore => {
                 *tail = Some(before);
                 return true;
             }
-            '\u{fe0f}' => Some(true),
-            '\u{fe0e}' => Some(false),
-            _ if !pc.zero_in_grapheme() => Some(true),
-            _ => None,
+            Join::Wide => Some(true),
+            Join::Narrow => Some(false),
+            Join::Keep => None,
         };
         let is_wide = r.cells[px].wide() == Wide::Wide;
         // 多数情况（接 ZWJ、肤色修饰符、宽字符后面的 VS16）在开头取的这一行上改完。cluster 由窄变宽时
@@ -1325,7 +1325,7 @@ fn breaks_wrapped_wide(r: &RowMut<'_>, x: usize, width: usize) -> bool {
 
 /// 一个字符占几格。Latin-1 一律 1 格（和 libghostty 一致）。
 #[inline]
-fn char_width(c: char) -> usize {
+pub(super) fn char_width(c: char) -> usize {
     if (c as u32) <= 0xff {
         1
     } else {
