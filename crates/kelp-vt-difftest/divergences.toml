@@ -21,6 +21,16 @@ status = "decided"
 found_by = "references.rs report_alacritty_vs_ghostty / erase_bce"
 
 [[divergence]]
+id = "ed2-after-ed3"
+sequence = '提示符下运行 macOS 的 clear（TERM=xterm-256color 时发 \e[3J\e[H\e[2J），shell 集成发了 OSC 133'
+ghostty = "ED 3 清空 scrollback 之后，ED 2 照样走 ed2-scrollback 的提示符启发式（运行 clear 的那一行是提示符），把整屏推进刚清空的 scrollback。40 条命令之后 clear（80x24）实测 scrollback 留下 23 行，往上翻、或者缩窄窗口时能看到 clear 之前的那一屏"
+alacritty = ""
+kelp = "own"
+reason = "程序刚要求清掉 scrollback，再把屏幕推进去违背本意，理由同 clear-to-start-at-prompt。口径：主屏收到 ED 3 之后、ED 2 之前没写过字（打印字符、REP、非法字节打出的 U+FFFD 都算写字；光标移动、换行、改样式、OSC 等不算），ED 2 就不走启发式，直接清屏。不带 ED 3 的老式 clear（\e[H\e[2J，【推断，未核对】zsh 的 ^L 发的也是它）照旧走启发式，和 libghostty 一致。用户手动验证 kelp-vt-reflow.md §8.1 第 4 条时发现。随机差分用 set_ed2_after_ed3_pushes 照 libghostty 的规则跑，并数这条规则碰到的次数（每个测试 4000 例里 70–87 次），其余部分照常比；回归测试是 kelp.rs 的 clear_after_ed3_keeps_scrollback_empty"
+status = "decided"
+found_by = "用户手动验证；kelp.rs clear_after_ed3_keeps_scrollback_empty"
+
+[[divergence]]
 id = "clear-to-start-at-prompt"
 sequence = '光标在 OSC 133 提示符或输入区时按 ⌘K（宿主调用 clear_to_start，不是控制序列）'
 ghostty = "Termio.clearScreen 先清 scrollback，再调 eraseDisplay(.complete)【事实，读代码】。在 libghostty 上用 ED 3 + ED 2 实测（20x6，提示符在最后一行，单行和两行提示符各一次）【事实】：屏幕最后一个非空行是提示符，触发 ed2-scrollback 的启发式，整屏 6 行推进刚清空的 scrollback；光标跟着内容移出屏幕，停在左上角 (0,0)。源码在那里留了 TODO（先把当前行标成 command 的那段被注释掉了），【推断】不是有意的"
@@ -136,8 +146,8 @@ sequence = '传统键盘模式和 modifyOtherKeys 2 下按 Ctrl+Super（⌘⌃�
 ghostty = "什么都不发（macOS 上 Command 组合不编码文本，Super 不产生文本时整条不发）"
 alacritty = ""
 kelp = "own"
-reason = "kelp 不看 Super，照 Ctrl 编码：Ctrl+Super+A 发 ^A，非 ASCII 字符发 CSI code;13u，modifyOtherKeys 2 下发 CSI 27;13;code~。【推断】⌘ 组合在 Kelp 里多半先被菜单和快捷键截走，到内核的很少。要不要改成和 libghostty 一样不发，还没定。矩阵里 mod_sets 的 CW，只放过 libghostty 不发的组合"
-status = "open"
+reason = "kelp 不看 Super，照 Ctrl 编码：Ctrl+Super+A 发 ^A，非 ASCII 字符发 CSI code;13u，modifyOtherKeys 2 下发 CSI 27;13;code~。保留这个行为：【推断】⌘ 组合在 Kelp 里多半先被菜单和快捷键截走，到内核的很少；到达终端的少数情况下照 Ctrl 发，不比什么都不发差：CSI 形式的输出带着完整的修饰键（13 是 Ctrl+Super），^A 这类 C0 只剩 Ctrl（2026-10-22 orchestrator 定）。矩阵里 mod_sets 的 CW，只放过 libghostty 不发的组合"
+status = "decided"
 found_by = "keys.rs key_matrix_matches_ghostty（ac7 复查 bcd2878f 时提出）"
 
 [[divergence]]
@@ -369,6 +379,16 @@ kelp = "own"
 reason = "reflow 之后的矩形不再对应用户选的那块文字，复制出来的内容没有意义，所以列数一变就清掉。只改行数时不 reflow，和 libghostty 一样保留。清掉之前两端照样作为跟踪点参加这次 resize，变矮时去掉的空行数和 libghostty 相同（kelp-vt-reflow.md §4.4）。之后的几次 resize 里 libghostty 的两个 pin 还在、kelp 已经没有选区，变矮时去掉的空行数可能不同，测试有意不比这部分（random_reflow_selection_matches_libghostty 清掉之后两边都不再放跟踪点）"
 status = "decided"
 found_by = "viewport.rs block_selection_cleared_when_cols_change；reflow.rs random_reflow_selection_matches_libghostty"
+
+[[divergence]]
+id = "reflow-keeps-history-out"
+sequence = '光标下面有空行时改列数，scrollback 末尾的行折行后有续行。例：40 条命令之后在提示符下 \e[H\e[2J，80x24 缩到 40 列'
+ghostty = "光标下方补行（PageList.zig:1548-1580）从光标往上数到活动区顶行的续行，减掉多出来的再补空行。数的时候末尾的空行还没补，活动区往上盖住了 scrollback 末尾的行，它们的续行也算了进去，补少了，历史被拉进屏幕：一次缩到 40 列漏进 8 行；逐列拖到 40 列整屏都是历史；再拖回 80 列，屏幕上是 clear 之前的 23 行"
+alacritty = ""
+kelp = "own"
+reason = "libghostty 这段代码的注释说的就是要防 clear 之后缩列把 scrollback 拉下来，kelp 做到它的本意：续行只从原来那一屏的第一行数起（reflow 时记下它写到了输出的哪一行；欠着空行或者 pending wrap 时是下一行，从上一行中间接着写的续行是共用的那一行），和新活动区顶行取靠下的那个。历史不进屏幕时和 libghostty 一样。用户手动验证 kelp-vt-reflow.md §8.1 第 4 条时发现。随机差分里 kelp 多补了行时（Terminal::reflow_kept_out），按多补的行数换算以后（diff_kept_out）逐格比 scrollback、活动区、光标、提示符和续行标记，再看视口顶行，这一例就停，选区不比；每个测试 4000 例里 205–330 次。回归测试是 kelp.rs 的 clear_then_narrow_keeps_history_off_screen 和 reflow_counts_wraps_from_the_old_screen_top；viewport.rs 原来有 7 个用例碰上这条规则，原样输入移到 viewport_when_reflow_keeps_history_out，原来的用例换成不碰它的输入"
+status = "decided"
+found_by = "用户手动验证；kelp.rs clear_then_narrow_keeps_history_off_screen；viewport.rs viewport_when_reflow_keeps_history_out"
 
 [[divergence]]
 id = "prompt-redraw-keeps-output"

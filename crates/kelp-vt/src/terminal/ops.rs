@@ -36,6 +36,7 @@ impl State {
 
     /// 一段不含控制字符的文本。纯 ASCII 走快路径：整段写进当前行。
     pub(crate) fn put_str(&mut self, s: &str) {
+        self.scrollback_erased = false;
         let fast = !self.modes.get(Mode::Insert) && self.screen().charsets.is_ascii();
         let bytes = s.as_bytes();
         let mut i = 0;
@@ -238,6 +239,7 @@ impl State {
         if c == '\x7f' {
             return;
         }
+        self.scrollback_erased = false;
         let c = self.screen_mut().charsets.take().map(c);
         let clusters = self.modes.get(Mode::GraphemeCluster);
         if clusters
@@ -913,9 +915,18 @@ impl State {
             Erase::All => {
                 // 主屏上最后一个有文字的行是 OSC 133 提示符（或它的续行）时，先把屏幕内容推进 scrollback
                 // 再清屏：在提示符下按 ^L 不丢输出（libghostty 的做法，见差异清单 ed2-scrollback）。
-                if !self.alt_active
-                    && self.ends_at_prompt()
-                    && let Some(last) = self.last_nonempty_row()
+                // ED 3 之后还没写过字（`clear` 发的 ESC[3J ESC[H ESC[2J）就不推：程序刚清掉
+                // scrollback，再推进去违背本意（差异清单 ed2-after-ed3）。
+                let push = if !self.alt_active && self.ends_at_prompt() {
+                    self.last_nonempty_row()
+                } else {
+                    None
+                };
+                if push.is_some() && self.scrollback_erased {
+                    self.ed2_after_ed3_hits += 1;
+                }
+                if let Some(last) = push
+                    && (!self.scrollback_erased || self.ed2_after_ed3_pushes)
                 {
                     let (top, bottom) = (self.top, self.bottom);
                     let c = self.screen().cursor;
@@ -943,6 +954,7 @@ impl State {
                 self.screen_mut().pages.clear_history();
                 if !alt {
                     self.viewport = super::Viewport::Active;
+                    self.scrollback_erased = true;
                 }
                 self.full_damage = true;
             }

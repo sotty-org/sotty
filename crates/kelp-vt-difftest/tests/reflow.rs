@@ -13,7 +13,7 @@
 use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
 use kelp_vt_difftest::ghostty::{Ghostty, Pin, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
-use kelp_vt_difftest::{Compare, Reference, diff, diff_view};
+use kelp_vt_difftest::{Compare, Reference, diff, diff_kept_out, diff_view};
 
 const PIECES: &[&str] = &[
     "a",
@@ -145,6 +145,15 @@ fn compare(k: &mut Kelp, g: &mut Ghostty, none: bool) -> Option<String> {
     None
 }
 
+/// kelp 按光标补行时多补了 `n` 行（差异清单 reflow-keeps-history-out）：主屏照
+/// [`diff_kept_out`] 比，在 alt screen 上时主屏看不见，照常比 alt screen。
+fn kept_out_matches(k: &mut Kelp, g: &mut Ghostty, n: usize, none: bool) -> Option<String> {
+    if k.dump().alt_screen || g.dump().alt_screen {
+        return compare(k, g, none);
+    }
+    diff_kept_out(k, g, n, none)
+}
+
 /// 随机滚动视口（有 scrollback 时），不滚动时是 None。
 fn scroll(rng: &mut Rng, rows: u16) -> Option<ViewportScroll> {
     let n = 1 + rng.below(2 * rows as usize + 3) as i32;
@@ -204,7 +213,7 @@ fn next_size(rng: &mut Rng, width: u16, widest: u16, fixed: bool) -> (u16, u16) 
 fn random(seed: u64, extra: Extra) {
     let mut rng = Rng(seed);
     let mut failures = Vec::new();
-    let mut kept = 0;
+    let (mut kept, mut ed3_hits, mut kept_out) = (0, 0, 0);
     // 最后 1000 例主屏没有 scrollback（上限 0）：排在后面，前 3000 例的随机序列不变。
     for i in 0..4000 {
         let none = i >= 3000;
@@ -221,6 +230,9 @@ fn random(seed: u64, extra: Extra) {
                 Ghostty::new(cols, rows, Scrollback::Lines(10_000)),
             )
         };
+        // ED 3 之后紧跟着的 ED 2 照 libghostty 走提示符启发式（差异清单 ed2-after-ed3）。只放过这一条
+        // 规则，开关打开时 kelp 走的是改之前的代码，其余部分照常比。
+        k.terminal().set_ed2_after_ed3_pushes(true);
         k.feed(first.as_bytes());
         g.feed(first.as_bytes());
         let sb = if none { " 无 scrollback" } else { "" };
@@ -230,8 +242,10 @@ fn random(seed: u64, extra: Extra) {
         let mut marked = first.contains("\x1b]133;");
         let mut since = first.clone();
         let mut bad = compare(&mut k, &mut g, none);
+        // kelp 多补了行（reflow-keeps-history-out）以后两边的屏幕错开了，这一例到此为止。
+        let mut diverged = false;
         for _ in 0..1 + rng.below(5) {
-            if bad.is_some() {
+            if bad.is_some() || diverged {
                 break;
             }
             let (c, r) = next_size(&mut rng, width, widest, alt_used || !awm);
@@ -310,6 +324,14 @@ fn random(seed: u64, extra: Extra) {
                     k.terminal().clear_prompt_ignoring_output();
                     kept += 1;
                 }
+                // 按光标补行时 kelp 多补了行：只差这几行，其余逐格比完，这一例就停。
+                let n_out = k.terminal().reflow_kept_out();
+                if n_out > 0 {
+                    kept_out += 1;
+                    bad = kept_out_matches(&mut k, &mut g, n_out, none);
+                    diverged = true;
+                    break;
+                }
                 // Block 选区改列数时 kelp 清掉（差异清单 block-selection-cleared-on-cols），这次 resize
                 // 时两端照样是跟踪点。libghostty 那边这时放掉跟踪点，之后的 resize 两边都没有它们。
                 if block && cols_changed {
@@ -331,7 +353,7 @@ fn random(seed: u64, extra: Extra) {
             if sel.take().is_some() {
                 k.select(SelectOp::Clear);
             }
-            if bad.is_none() {
+            if bad.is_none() && !diverged {
                 let more = input(&mut rng);
                 k.feed(more.as_bytes());
                 g.feed(more.as_bytes());
@@ -343,6 +365,7 @@ fn random(seed: u64, extra: Extra) {
                 bad = compare(&mut k, &mut g, none);
             }
         }
+        ed3_hits += k.terminal().ed2_after_ed3_hits();
         if let Some(d) = bad {
             failures.push(format!("{log}\n  {d}"));
             if failures.len() >= 8 {
@@ -353,6 +376,13 @@ fn random(seed: u64, extra: Extra) {
     // 随机输入里 OSC 133 的标记常常只发一半。kelp 补清以后照常比，不跳过比较；次数是给规则变宽留的
     // 警戒线（现在每个测试 4000 例里 226–255 次）。
     assert!(kept < 300, "{kept} 次 resize 因为提示符下面压着输出没清");
+    // 随机输入要碰得到这条规则，开关才算测过（现在每个测试 4000 例里 53–84 次）。
+    println!("ED 3 之后紧跟着提示符下的 ED 2：{ed3_hits} 次");
+    assert!(ed3_hits > 0);
+    // 多补了行的例子比完那一次 resize 就停，后面的输入不再比。次数是给规则变宽留的警戒线（现在每个
+    // 测试 4000 例里 205–330 次）。
+    println!("按光标补行时 kelp 多补了行：{kept_out} 次");
+    assert!(kept_out > 0 && kept_out < 500, "{kept_out} 次多补了行");
     assert!(
         failures.is_empty(),
         "和 libghostty 不一致：\n{}",

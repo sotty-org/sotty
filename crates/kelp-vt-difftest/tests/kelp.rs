@@ -370,3 +370,184 @@ fn zero_count_is_one() {
         );
     }
 }
+
+/// zsh 集成下的一段会话：40 条命令，每条一行输出（80 列放得下，40 列要折行），然后在提示符下运行
+/// `clear`，`clear` 发出 `after`，最后是新的提示符。
+fn clear_session(after: &[u8]) -> Vec<u8> {
+    let mut s = String::new();
+    for i in 0..40 {
+        s.push_str(&format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07echo {i}\r\n\x1b]133;C\x07line {i} of old output, long enough to wrap\r\n\x1b]133;D;0\x07"
+        ));
+    }
+    s.push_str("\x1b]133;A\x07$ \x1b]133;B\x07clear\r\n\x1b]133;C\x07");
+    let mut s = s.into_bytes();
+    s.extend_from_slice(after);
+    s.extend_from_slice(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    s
+}
+
+fn texts(d: &kelp_vt_difftest::Dump) -> Vec<String> {
+    let mut v: Vec<String> = d.lines.iter().map(|l| l.text()).collect();
+    while v.last().is_some_and(|l| l.is_empty()) {
+        v.pop();
+    }
+    v
+}
+
+/// macOS 的 `clear`（ESC[3J ESC[H ESC[2J）：ED 3 之后没写过字，ED 2 不把屏幕推进 scrollback，清完
+/// scrollback 是空的（差异清单 ed2-after-ed3，libghostty 推进去 23 行）。中间只有光标移动也算紧挨着；
+/// 写过字、或者不带 ED 3 的老式 clear，照旧走提示符启发式，和 libghostty 一致。
+#[test]
+fn clear_after_ed3_keeps_scrollback_empty() {
+    let only_prompt = vec!["$".to_owned()];
+    for after in [
+        &b"\x1b[3J\x1b[H\x1b[2J"[..],
+        b"\x1b[3J\x1b[5;9H\x1b[H\x1b[2J",
+    ] {
+        let name = String::from_utf8_lossy(after);
+        let (mut k, mut g) = (
+            Kelp::new(80, 24, 1 << 20),
+            Ghostty::new(80, 24, Scrollback::Lines(1000)),
+        );
+        let s = clear_session(after);
+        k.feed(&s);
+        g.feed(&s);
+        let (kd, gd) = (k.dump(), g.dump());
+        assert_eq!(
+            (kd.history, texts(&kd)),
+            (0, only_prompt.clone()),
+            "{name:?}"
+        );
+        assert_eq!(
+            (gd.history, texts(&gd)),
+            (23, only_prompt.clone()),
+            "{name:?}"
+        );
+        assert_eq!(k.terminal().ed2_after_ed3_hits(), 1, "{name:?}");
+        // 随机差分用的开关：打开时和 libghostty 一样推进去。
+        let mut k = Kelp::new(80, 24, 1 << 20);
+        k.terminal().set_ed2_after_ed3_pushes(true);
+        k.feed(&s);
+        let d = diff_with_history(&mut k, &mut g, Compare::default());
+        assert!(d.is_empty(), "{name:?}：{}", d[0]);
+    }
+    // 写过字（在 `clear` 那一行末尾写 y；或者写一个非法字节，打出 U+FFFD，这一行还是提示符）；
+    // 不带 ED 3。
+    for after in [
+        &b"\x1b[3J\x1b[A\x1b[20Gy\x1b[H\x1b[2J"[..],
+        b"\x1b[3J\x1b[A\x1b[20G\xff\x1b[H\x1b[2J",
+        b"\x1b[H\x1b[2J",
+    ] {
+        let name = String::from_utf8_lossy(after);
+        let (mut k, mut g) = (
+            Kelp::new(80, 24, 1 << 20),
+            Ghostty::new(80, 24, Scrollback::Lines(1000)),
+        );
+        let s = clear_session(after);
+        k.feed(&s);
+        g.feed(&s);
+        assert!(
+            g.dump().history > 0,
+            "{name:?}：libghostty 推进了 scrollback"
+        );
+        assert_eq!(k.terminal().ed2_after_ed3_hits(), 0, "{name:?}");
+        let d = diff_with_history(&mut k, &mut g, Compare::default());
+        assert!(d.is_empty(), "{name:?}：{}", d[0]);
+    }
+}
+
+/// `clear` 之后缩窄窗口，历史不进屏幕（差异清单 reflow-keeps-history-out）。一次缩到 40 列、逐列拖到
+/// 40 列、再拖回 80 列，屏幕上都只有提示符。不带 ED 3 的 clear 留着 scrollback：缩窄后它照样都在
+/// scrollback 里，libghostty 把它的末尾几行拉进了屏幕；拖回 80 列后和 clear 之后一样。
+#[test]
+fn clear_then_narrow_keeps_history_off_screen() {
+    let narrow: Vec<(u16, u16)> = vec![(40, 24)];
+    let drag: Vec<(u16, u16)> = (40..80).rev().map(|c| (c, 24)).collect();
+    let back: Vec<(u16, u16)> = drag
+        .iter()
+        .copied()
+        .chain((41..=80).map(|c| (c, 24)))
+        .collect();
+    let only_prompt = vec!["$".to_owned()];
+    let text = |lines: &[kelp_vt_difftest::Line]| -> Vec<String> {
+        lines.iter().map(|l| l.text()).collect()
+    };
+    for after in [&b"\x1b[3J\x1b[H\x1b[2J"[..], b"\x1b[H\x1b[2J"] {
+        for (name, sizes) in [("缩到 40", &narrow), ("拖到 40", &drag), ("拖回 80", &back)] {
+            let what = format!("{:?} {name}", String::from_utf8_lossy(after));
+            let (mut k, mut g) = (
+                Kelp::new(80, 24, 1 << 20),
+                Ghostty::new(80, 24, Scrollback::Lines(1000)),
+            );
+            let s = clear_session(after);
+            k.feed(&s);
+            g.feed(&s);
+            let before = text(&k.history_lines());
+            for &(c, r) in sizes.iter() {
+                k.resize(c, r);
+                g.resize(c, r);
+            }
+            let kd = k.dump();
+            assert_eq!(
+                (texts(&kd), kd.cursor.row),
+                (only_prompt.clone(), 0),
+                "{what}"
+            );
+            let kh = text(&k.history_lines());
+            if name == "拖回 80" || before.is_empty() {
+                assert_eq!(kh, before, "{what}");
+                continue;
+            }
+            // libghostty 屏幕上提示符以上的行，在 kelp 里接在 scrollback 末尾。带 ED 3 时两边的
+            // scrollback 本来就不同（ed2-after-ed3），不比。
+            let gd = g.dump();
+            assert!(gd.cursor.row > 0, "{what}：libghostty 把历史拉进了屏幕");
+            let mut want = text(&g.history_lines());
+            want.extend(text(&gd.lines[..gd.cursor.row as usize]));
+            assert_eq!(kh, want, "{what}");
+            assert!(k.terminal().reflow_kept_out() > 0, "{what}");
+        }
+    }
+}
+
+/// 按光标补行时从原来那一屏的第一行数起（reflow-keeps-history-out）。第一行接在欠着的空行后面时从下一行
+/// 算；第一行是从上一行中间接着写的续行时，从它和上一行共用的那一行算。
+#[test]
+fn reflow_counts_wraps_from_the_old_screen_top() {
+    // 没有 shell 集成，ESC[H ESC[2J 不推屏幕：scrollback 末尾是折出来的续行，不算。
+    let mut s = String::new();
+    for i in 0..40 {
+        s.push_str(&format!(
+            "$ echo {i}\r\nline {i} of old output, long enough to wrap\r\n"
+        ));
+    }
+    s.push_str("$ clear\r\n\x1b[H\x1b[2J$ ");
+    let mut k = Kelp::new(80, 24, 1 << 20);
+    k.feed(s.as_bytes());
+    k.resize(40, 24);
+    let d = k.dump();
+    assert_eq!((texts(&d), d.cursor.row), (vec!["$".to_owned()], 0));
+    // 屏幕顶行 NNNNN 是 MMMMMMMMMMNNNNN 的续行；缩到 7 列后它从 MMMNNNN 那一行的中间开始，这一行
+    // 留在屏幕上。
+    let mut s = "0123456789abcdefghij\r\n".repeat(6);
+    s.push_str("MMMMMMMMMMNNNNN\r\n\r\n\r\n\x1b[1;6H");
+    let mut k = Kelp::new(10, 4, 1 << 20);
+    k.feed(s.as_bytes());
+    assert_eq!(texts(&k.dump()), vec!["NNNNN".to_owned()]);
+    k.resize(7, 4);
+    let d = k.dump();
+    assert_eq!(
+        (texts(&d), d.cursor.row, d.cursor.col),
+        (vec!["MMMNNNN".to_owned(), "N".to_owned()], 1, 1)
+    );
+    // 缩到 5 列时 MMMMMMMMMM 正好写满两行（pending wrap），NNNNN 从新的一行开始。
+    let mut k = Kelp::new(10, 4, 1 << 20);
+    k.feed(s.as_bytes());
+    k.resize(5, 4);
+    let d = k.dump();
+    assert_eq!(
+        (texts(&d), d.cursor.row, d.cursor.col),
+        (vec!["NNNNN".to_owned()], 1, 0)
+    );
+}
