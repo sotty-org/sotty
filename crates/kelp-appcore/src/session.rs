@@ -27,9 +27,7 @@ use log::{debug, error, info, warn};
 use kelp_core::{Appearance, ViewPoint};
 use kelp_render::theme::{Theme, UiColors};
 use kelp_render::ui::{Rect, UiList};
-use kelp_render::{
-    FontConfig, FrameOutcome, GpuContext, Preedit, RenderConfig, Renderer, SkipReason,
-};
+use kelp_render::{FontConfig, FrameOutcome, GpuContext, Preedit, Renderer, SkipReason};
 
 #[cfg(unix)]
 use crate::bin_dir;
@@ -5696,7 +5694,7 @@ fn layout_params(w: &WindowState) -> LayoutParams {
 /// 按物理像素算，和 `Renderer::grid_size_for` 的取整一致：留白先四舍五入成整像素，所以
 /// 布局给到这么大时一定放得下这么多格。
 fn pane_min(cell: (u16, u16), scale: f64) -> (f32, f32) {
-    let pad = (f64::from(RenderConfig::default().padding) * scale).round();
+    let pad = (f64::from(kelp_render::DEFAULT_PADDING) * scale).round();
     let side =
         |count: u16, cell: u16| ((f64::from(count) * f64::from(cell) + 2.0 * pad) / scale) as f32;
     (side(MIN_PANE_COLUMNS, cell.0), side(MIN_PANE_ROWS, cell.1))
@@ -5717,7 +5715,7 @@ fn chrome_input(
         .map(|b| Rect::new(b.x as f32, b.y as f32, b.w as f32, b.h as f32));
     let window_rect = renderer.window_rect();
     let cell_w = f32::from(renderer.cell_metrics().cell_w) / scale as f32;
-    let padding = RenderConfig::default().padding;
+    let padding = kelp_render::DEFAULT_PADDING;
     ChromeInput {
         width: window_rect.w,
         height: window_rect.h,
@@ -5791,7 +5789,7 @@ fn revealed(w: &WindowState, count: usize, active: usize) -> bool {
 fn min_window_size(w: &WindowState) -> (f32, f32) {
     let scale = w.scale as f32;
     let cell_h = f32::from(w.renderer.cell_metrics().cell_h) / scale;
-    let padding = RenderConfig::default().padding;
+    let padding = kelp_render::DEFAULT_PADDING;
     chrome::min_size(
         &w.chrome_input,
         chrome::MIN_GRID_ROWS * cell_h + 2.0 * padding,
@@ -5816,7 +5814,7 @@ fn tab_scroll(w: &WindowState, count: usize, active: usize) -> f32 {
 /// `Frame::pane` 一致（逻辑坐标乘 scale 后四舍五入，再加四舍五入过的留白）。
 fn grid_origin_px(grid: Rect, scale_factor: f64) -> (u32, u32) {
     let s = scale_factor as f32;
-    let pad = (RenderConfig::default().padding as f64 * scale_factor).round() as u32;
+    let pad = (kelp_render::DEFAULT_PADDING as f64 * scale_factor).round() as u32;
     let x = (grid.x * s).round().max(0.0) as u32;
     let y = (grid.y * s).round().max(0.0) as u32;
     (x + pad, y + pad)
@@ -10041,7 +10039,7 @@ mod tests {
 
         // 第 1 行第 2 列按下，拖到第 5 列
         let m = h.app.window.as_ref().unwrap().renderer.cell_metrics();
-        let pad = (f64::from(RenderConfig::default().padding) * 2.0).round();
+        let pad = (f64::from(kelp_render::DEFAULT_PADDING) * 2.0).round();
         let x0 = (f64::from(l.x) * 2.0).round() + pad;
         let y = (f64::from(l.y) * 2.0).round() + pad + f64::from(m.cell_h) * 1.5;
         let col = |c: f64| x0 + f64::from(m.cell_w) * (c + 0.5);
