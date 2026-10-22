@@ -693,7 +693,8 @@ bool kelp_window_drop_text(kelp_window_t win, double x, double y, const char *te
  * 原生 tab 栏和侧栏（KELP_CHROME_NATIVE，macos-shell.md §3.6 第 4a 阶段）。都在主线程上调，
  * 不能在同步回调里调（效果回调里可以）。id 是 TABS_CHANGED 里的编号；id 已经不在列表里（快照
  * 之后 tab 关了）时什么也不做，记 debug。调用里改了的 tab 列表在这次调用返回前就发出新的
- * TABS_CHANGED。
+ * TABS_CHANGED。KELP_CHROME_DRAWN 的窗口调这些函数（含 kelp_window_sidebar_changed）时
+ * 什么也不做，记 debug：tab 栏和侧栏归 Rust 画，误调了也不改侧栏、不写状态文件。
  */
 /* 点了 tab：切过去。 */
 void kelp_tab_select(kelp_window_t win, uint64_t id);

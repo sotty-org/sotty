@@ -792,6 +792,9 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - 状态的 tooltip 用 `TabStatus::tooltip(bypass)`，和自绘 tab 栏一样。
 - kelp-ffi：结构体、常量、三个效果、八个函数，头文件和布局、常量、签名的核对测试。
 - 测试【实测】：appcore 的 `native_*` 6 个（网格铺满、不画 tab 栏、最小尺寸只算网格、标题栏几何不算数、全屏状态照记；建窗口时发布局和空列表、没变不发、改名和选中和挪动各发一次、选中在同一次调用里发出、不在列表里的 id 和别的窗口什么都不做、Drawn 不发；agent 状态变了发、带上状态和 tooltip，没变不再发；prefill 规则；菜单的 Rename Tab 走 `BeginTabRename`、右键菜单不带位置；侧栏回报夹范围、存盘、不回声、Hide Sidebar 不做动画）；kelp-ffi 的 `native_tab_effects_have_c_forms`（JSON、布局、改名、anchor）和端到端的 `native_tabs_through_the_c_abi`（不认识的 chrome 值返回 NULL，八个调用都走一遍）。
+- 【已做】afb 复查 4a 的两条建议（2026-10-22，dev/kelp-4a-drawn-guard，ABI 不变）：
+  - Drawn 的窗口调 `kelp_tab_*`、`kelp_window_sidebar_changed` 时什么也不做，记 debug（`Session::native_call`）。之前 Drawn 下误调 `sidebar_changed` 会改侧栏并写进状态文件。测试 `drawn_chrome_ignores_native_tab_calls`。
+  - 原生 × 关在跑任务的 tab 要先问：`native_close_asks_about_a_busy_tab`。之前把 `tab_close` 改成直接关，appcore 和 ffi 的测试都抓不到。
 - 【实测】`sync_native_chrome` 没变时（打字时的情况）的耗时：临时的 ignored 单元测试，release 构建，每个 tab 一个 pane、都在 Working，连调 2 万次取平均，跑 5 轮。2026-10-22，Apple M5，loadavg 约 7.8：1 个 tab 中位数 166 ns（最小 71），10 个 676 ns，50 个 3.8 µs。大约每个 tab 70 ns，和 tab 数成正比。【推断】打一个键 Swift 调几次 `kelp_*`，50 个 tab 时每键十几 µs，相对 8.3 ms 的帧预算可以不管；以后要省，先去掉 `tab_shown` 里的 Vec。测试没提交。量的是 fake core；【事实，读代码】`tab_status`、`bypass` 只读 pane 里记的 agent 状态，不拿内核锁，【推断】所以换成真实内核耗时也一样。
 
 **5. 对齐时定下的**（2026-10-22）：
