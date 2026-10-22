@@ -358,6 +358,7 @@ esac
         an_nsview_is_a_surface(&env);
         a_new_tab_gets_the_paths_from_the_host(&env);
         quitting_asks_only_while_something_runs(&env);
+        ime_text_reaches_the_shell(&env);
 
         assert_not_fell_through();
         // 配置和状态都在 argv_json 给的目录里，假 HOME 下面没有建出 XDG 的目录。
@@ -758,6 +759,61 @@ esac
         assert!(seen.iter().all(|s| s.ok.is_none()), "{seen:?}");
         assert!(seen.iter().all(|s| s.tag != EFFECT_QUIT), "{seen:?}");
         unsafe { kelp_app_free(app) };
+        drop(layer);
+    }
+
+    /// 输入法：预编辑只画在渲染端，不进 PTY；提交的文字原样写给 shell，里面的换行就是回车
+    /// （`include/kelp.h` 的 `kelp_window_ime_commit`）。效果回调里调 preedit 不嵌套派发。
+    fn ime_text_reaches_the_shell(env: &Env) {
+        env.set_mode("idle");
+        let (app, win, layer) = started(env, &env.args, 0x57);
+        let ni = c"ni";
+        let emoji = c"a😀b";
+        // 预编辑到了 Session：它请求重画，这次调用的派发里就有这个窗口的 REQUEST_FRAME。
+        take_seen();
+        unsafe { kelp_window_ime_preedit(win, ni.as_ptr(), 2, 0) };
+        let seen = take_seen();
+        assert!(
+            seen.iter()
+                .any(|s| s.tag == EFFECT_REQUEST_FRAME && s.win_ud == 0x57),
+            "{seen:?}"
+        );
+        unsafe {
+            kelp_window_ime_preedit(win, emoji.as_ptr(), 1, 2);
+            // NSNotFound
+            kelp_window_ime_preedit(win, ni.as_ptr(), i64::MAX as u64, 0);
+            kelp_window_ime_preedit(win, std::ptr::null(), 0, 0);
+            kelp_window_ime_commit(win, std::ptr::null());
+            kelp_window_ime_commit(win, c"".as_ptr());
+        }
+
+        // 效果回调里调 preedit：效果排在队尾，回调不嵌套。
+        take_seen();
+        let handle = win as usize;
+        let mut called = false;
+        set_hook(move |_| {
+            if !called {
+                called = true;
+                unsafe { kelp_window_ime_preedit(handle as *mut Window, ni.as_ptr(), 2, 0) };
+            }
+        });
+        unsafe { kelp_app_set_system_appearance(app, false) };
+        clear_hook();
+        let seen = take_seen();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|s| s.depth == 1), "nested: {seen:?}");
+
+        // 提交一行命令，末尾的换行让 shell 执行它。
+        let marker = env.root.join("committed");
+        let line = format!(": > '{}'\n", marker.display());
+        let line = std::ffi::CString::new(line).unwrap();
+        unsafe { kelp_window_ime_commit(win, line.as_ptr()) };
+        tick_until(app, "the committed line to run", || marker.exists());
+
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
         drop(layer);
     }
 }

@@ -106,9 +106,17 @@ typedef enum {
     KELP_EFFECT_SET_BACKDROP = 14,
     /* 窗口：指针形状。data.cursor（KELP_CURSOR_*）。 */
     KELP_EFFECT_SET_CURSOR = 15,
-    /* 窗口：输入法候选窗对准的矩形。data.rect。只在变化时发。 */
+    /* 窗口：输入法候选窗对准的矩形。data.rect，逻辑 pt，相对 view 左上角。只在变化时发。
+     * 有预编辑时是插入点所在的格子，没有时是终端光标所在的格子；每帧画完后才算。Swift 记下
+     * 最近一次，在 firstRectForCharacterRange 里换成屏幕坐标返回。所以 setMarkedText 之后
+     * 马上来的 firstRect 拿到的是上一帧的位置：第一次输入时是光标格子，也就是预编辑开始的
+     * 地方；下一帧才跟到插入点。 */
     KELP_EFFECT_SET_IME_RECT = 16,
-    /* 窗口：取消组字（discardMarkedText）。 */
+    /* 窗口：取消组字（切走 tab、关掉 pane 时）。Rust 已经清掉了预编辑，Swift 调
+     * inputContext.discardMarkedText、清掉自己存的 marked text，不用再调
+     * kelp_window_ime_preedit。约定：discardMarkedText 期间输入法同步回调的 setMarkedText 和
+     * insertText 都忽略（用一个标志包住这次调用）：那是被取消的组字，交给 Rust 会落进切换后
+     * 的 tab。 */
     KELP_EFFECT_IME_CANCEL = 17,
     /* 窗口：view 上的 tooltip。data.string，ptr 为 NULL 时去掉。只在变化时发。 */
     KELP_EFFECT_SET_TOOLTIP = 18,
@@ -443,6 +451,30 @@ typedef struct {
 
 /* 返回是否处理了。第 1 阶段窗口在就返回 true。 */
 bool kelp_window_key(kelp_window_t win, const kelp_key_s *key);
+
+/*
+ * 输入法的预编辑（setMarkedText:selectedRange:replacementRange:）。text 是 marked text 的
+ * UTF-8，NULL 或空串表示没有预编辑（清掉）；unmarkText 里调 (win, NULL, 0, 0)。
+ * sel_location、sel_length 原样传 selectedRange（UTF-16 单位），Rust 换成字节偏移：越界的
+ * 截到末尾（原生拼音会给越界的值），location 是 NSNotFound 时插入点在末尾，落在代理对中间的
+ * 往前取整。起止相同是插入点，不同是输入法选中的分句（画粗下划线，插入点在分句末尾）。
+ * replacementRange 不传：终端里没有可以让输入法替换的已提交文本。
+ * text 不是 UTF-8 时 warn，当作清掉。
+ */
+void kelp_window_ime_preedit(kelp_window_t win, const char *text, uint64_t sel_location,
+                             uint64_t sel_length);
+/*
+ * 输入法提交文字：组字结束时的 insertText:，以及不在 keyDown 里的 insertText:（表情符号与
+ * 符号面板、听写）。keyDown 里不组字时的 insertText 走 kelp_window_key 的 text，不调这里。
+ * Rust 先清掉预编辑，把视口滚到底，再把文字的字节原样写给活动 pane：不当作按键，不走快捷键，
+ * 也不按粘贴处理（不加 bracketed paste）。所以文字里的换行就是回车，shell 会执行这一行；
+ * Ghostty 也是原样发（src/input/key_encode.zig 的 legacy、kitty 都直接写 UTF-8）。
+ * NULL、空串、不是 UTF-8 时什么也不做。
+ *
+ * 这两个函数和别的输入一样：可以在效果回调里调（效果排在队尾，不嵌套派发），不能在同步回调
+ * （clipboard_*）里调。
+ */
+void kelp_window_ime_commit(kelp_window_t win, const char *text);
 
 typedef enum {
     KELP_MOUSE_RELEASE = 0,
