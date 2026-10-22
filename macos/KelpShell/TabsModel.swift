@@ -4,7 +4,7 @@
 import Foundation
 
 /// tab 上的状态图标（kelp-app.md §6.4）。nil 是 Idle，不显示图标。
-enum TabStatus: String, Equatable {
+enum TabStatus: String {
     case working, blocked, done
     case doneSeen = "done_seen"
     case error
