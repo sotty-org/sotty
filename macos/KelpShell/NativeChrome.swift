@@ -81,7 +81,7 @@ final class ChromeController: NSSplitViewController {
     var sidebarChanged: (CGFloat, Bool) -> Void = { _, _ in }
     /// 最后一份 TABS_CHANGED。位置变了重建侧栏时交给新的那一栏。
     private(set) var tabs = TabSnapshot.empty
-    /// 侧栏（以后还有顶部 tab 条）上的 tab 操作。
+    /// 顶部 tab 条上的 tab 操作。
     var tabActions = TabActions() {
         didSet { toolbar.actions = tabActions }
     }
@@ -190,7 +190,7 @@ final class ChromeController: NSSplitViewController {
         }
     }
 
-    /// TABS_CHANGED：转给现在的侧栏。tab 在顶部时先存着（4a-3 的 tab 条再接）。
+    /// TABS_CHANGED：存下来，转给顶部的 tab 条。
     func showTabs(_ snapshot: TabSnapshot) {
         tabs = snapshot
         toolbar.tabStrip.show(snapshot)

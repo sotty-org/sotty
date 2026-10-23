@@ -1,5 +1,5 @@
-// 顶部的 tab 条（TabStrip.swift）：格子跟着快照、Idle 没有图标、点击和中键、× 的显示、放不下时滚动、
-// VoiceOver。tab 条放在不显示的窗口里；鼠标事件在进程内合成，直接交给格子（AGENTS.md）。
+// 顶部的 tab 条（TabStrip.swift）：格子跟着快照、Idle 没有图标、点击和中键、拖格子拖窗口、× 的显示、
+// 放不下时滚动、VoiceOver。tab 条放在不显示的窗口里；鼠标事件在进程内合成，直接交给格子（AGENTS.md）。
 
 import AppKit
 import XCTest
@@ -51,10 +51,22 @@ final class TabStripTests: XCTestCase {
     }
 
     func press(_ cell: NSView) -> NSEvent {
+        mouse(.leftMouseDown, cell, x: 1)
+    }
+
+    /// cell 里 (x, 1) 处的左键事件。
+    func mouse(_ type: NSEvent.EventType, _ cell: NSView, x: CGFloat) -> NSEvent {
         NSEvent.mouseEvent(
-            with: .leftMouseDown, location: cell.convert(NSPoint(x: 1, y: 1), to: nil),
+            with: type, location: cell.convert(NSPoint(x: x, y: 1), to: nil),
             modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
             eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+
+    /// 滚轮往下滚 3 行（没有 precise deltas，是鼠标的滚轮）。
+    func wheel() throws -> NSEvent {
+        let cg = try XCTUnwrap(
+            CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -3, wheel2: 0, wheel3: 0))
+        return try XCTUnwrap(NSEvent(cgEvent: cg))
     }
 
     /// 在 cell 中间松开第 button 个键。NSEvent.mouseEvent 定不了键号，从 CGEvent 转；没有窗口的事件
@@ -139,6 +151,36 @@ final class TabStripTests: XCTestCase {
         XCTAssertEqual(calls, ["select 2", "close 1", "close 3"])
     }
 
+    /// 在格子上按下再拖过阈值：选了 tab，再拖窗口，交出的是按下时的事件，一次按下只拖一次；没拖过
+    /// 阈值、松开以后再拖都不算。一个 tab（占满整条，标题栏上没有别处可拖）和多个 tab 都是这样。
+    func testDraggingACellMovesTheWindow() {
+        var dragged: [NSEvent] = []
+        strip.dragWindow = { dragged.append($0) }
+        for count in [1, 3] {
+            dragged = []
+            calls = []
+            show(tabs(count), active: 1)
+            let cell = strip.cells[count - 1]
+            if count == 1 { XCTAssertEqual(cell.frame.width, strip.bounds.width) }
+            let down = mouse(.leftMouseDown, cell, x: 10)
+            cell.mouseDown(with: down)
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 13))
+            XCTAssertEqual(dragged.count, 0, "under the threshold")
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 15))
+            XCTAssertEqual(dragged.count, 1)
+            XCTAssertTrue(dragged.first === down)
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
+            XCTAssertEqual(dragged.count, 1, "once per press")
+            cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 30))
+            // 按下、松开，再来一个拖动事件：没按着，不拖。
+            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 10))
+            cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 10))
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
+            XCTAssertEqual(dragged.count, 1, "released")
+            XCTAssertEqual(calls, ["select \(count)", "select \(count)"])
+        }
+    }
+
     /// 中键在别的格子松开不算。
     func testAMiddleClickReleasedElsewhereDoesNotClose() throws {
         show(tabs(2), active: 1)
@@ -191,15 +233,51 @@ final class TabStripTests: XCTestCase {
         show(tabs(20), active: 1)
         let clip = strip.scrollView.contentView
         XCTAssertEqual(clip.bounds.minX, 0)
-        let cg = try XCTUnwrap(
-            CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -3, wheel2: 0, wheel3: 0))
-        let event = try XCTUnwrap(NSEvent(cgEvent: cg))
+        let event = try wheel()
         XCTAssertFalse(event.hasPreciseScrollingDeltas)
         strip.scrollView.scrollWheel(with: event)
         XCTAssertGreaterThan(clip.bounds.minX, 0)
         let max = strip.cells.last!.frame.maxX - clip.bounds.width
         for _ in 0..<100 { strip.scrollView.scrollWheel(with: event) }
         XCTAssertEqual(clip.bounds.minX, max, accuracy: 0.5, "stops at the end")
+    }
+
+    /// 手动滚开以后，只改了标题的快照（活动 tab 和它的位置都没变）不把视野拽回去。
+    func testARetitleKeepsAManualScroll() throws {
+        show(tabs(20), active: 1)
+        let clip = strip.scrollView.contentView
+        let event = try wheel()
+        for _ in 0..<100 { strip.scrollView.scrollWheel(with: event) }
+        let scrolled = clip.bounds.minX
+        XCTAssertGreaterThan(scrolled, 0)
+        var renamed = tabs(20)
+        renamed[4].title = "renamed"
+        show(renamed, active: 1)
+        XCTAssertEqual(clip.bounds.minX, scrolled, accuracy: 0.5)
+    }
+
+    /// 活动 tab 没换，但它前面的 tab 关了（位置变了）：还在视野里。
+    func testTheActiveTabStaysInViewWhenTabsBeforeItClose() throws {
+        show(tabs(20), active: 10)
+        let clip = strip.scrollView.contentView
+        clip.scroll(to: NSPoint(x: strip.cells[9].frame.minX, y: 0))
+        strip.scrollView.reflectScrolledClipView(clip)
+        XCTAssertTrue(clip.documentVisibleRect.contains(strip.cells[9].frame))
+        show(Array(tabs(20).dropFirst(3)), active: 10)
+        let cell = try XCTUnwrap(strip.cells.first { $0.id == 10 })
+        XCTAssertTrue(
+            clip.documentVisibleRect.contains(cell.frame), "\(clip.documentVisibleRect) \(cell.frame)")
+    }
+
+    /// 快照里 id 重复时多出来的格子，下一份快照里照样移走。
+    func testDuplicateIDsLeaveNoOrphans() throws {
+        show(
+            [TabItem(id: 1, title: "a"), TabItem(id: 1, title: "b"), TabItem(id: 2, title: "c")],
+            active: 1)
+        let content = try XCTUnwrap(strip.scrollView.documentView)
+        XCTAssertEqual(content.subviews.count, 3)
+        show([], active: nil)
+        XCTAssertEqual(content.subviews.count, 0)
     }
 
     /// 点 tab、点 × 都不抢键盘：键盘还在终端里。

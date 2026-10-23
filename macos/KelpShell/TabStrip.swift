@@ -1,6 +1,7 @@
 // 顶部的 tab 条（KELP_CHROME_NATIVE，tab 在顶部时放进 toolbar，docs/design/macos-shell.md §3.6 4a-3）：
 // 一格一个 tab，按 TABS_CHANGED 整份替换、按 id 复用格子。点击、×、中键经 TabActions 交给 Rust。
-// 不当第一响应者：点了 tab 以后键盘还在终端里。
+// 不当第一响应者：点了 tab 以后键盘还在终端里。在格子上按下再拖动是拖窗口：只有一个 tab 时格子占满
+// 整条，标题栏上没有别处可拖（4a-4 做拖动排序时改成多个 tab 时拖动是排序）。
 
 import AppKit
 
@@ -13,6 +14,8 @@ final class TabStrip: NSView {
     static let cellMinWidth: CGFloat = 100
 
     var actions = TabActions()
+    /// 在格子上按下再拖动时拖窗口，参数是那次按下的事件。测试换成记录调用：真的拖窗口要等真的松开。
+    var dragWindow: @MainActor (NSEvent) -> Void = { $0.window?.performDrag(with: $0) }
     /// 现在的格子，从左到右，和快照的顺序一样。
     private(set) var cells: [TabStripCell] = []
     private(set) var snapshot = TabSnapshot.empty
@@ -44,31 +47,41 @@ final class TabStrip: NSView {
 
     override func accessibilityChildren() -> [Any]? { cells }
 
-    /// TABS_CHANGED：整份替换。同一个 id 的格子留着（悬停、spinner 不断），活动 tab 换了时滚进视野。
+    /// 活动 tab 在快照里的位置。
+    private var activeIndex: Int?
+
+    /// TABS_CHANGED：整份替换。同一个 id 的格子留着（悬停、spinner 不断）。活动 tab 换了、或者它的
+    /// 位置变了（前面的 tab 关了）时滚进视野；只改了标题、状态时不动，用户手动滚开的视野留着。
     func show(_ new: TabSnapshot) {
-        let activeChanged = new.active != snapshot.active
+        let index = new.tabs.firstIndex { $0.id == new.active }
+        let activeMoved = new.active != snapshot.active || index != activeIndex
         snapshot = new
-        var old = Dictionary(cells.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        activeIndex = index
+        let previous = cells
+        var old = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         cells = new.tabs.map { tab in
             let cell = old.removeValue(forKey: tab.id) ?? makeCell(tab.id)
             cell.update(tab, active: tab.id == new.active)
             return cell
         }
-        for cell in old.values {
+        // 按引用找没复用的：快照里 id 重复时，同一个 id 的第二格不在 old 里。
+        let kept = Set(cells.map(ObjectIdentifier.init))
+        for cell in previous where !kept.contains(ObjectIdentifier(cell)) {
             cell.removeFromSuperview()
         }
         for cell in cells where cell.superview == nil {
             content.addSubview(cell)
         }
         needsLayout = true
-        if activeChanged { scrollActiveIntoView() }
+        if activeMoved { scrollActiveIntoView() }
     }
 
     private func makeCell(_ id: UInt64) -> TabStripCell {
         TabStripCell(
             id: id,
             select: { [weak self] in self?.actions.select($0) },
-            close: { [weak self] in self?.actions.close($0) })
+            close: { [weak self] in self?.actions.close($0) },
+            drag: { [weak self] in self?.dragWindow($0) })
     }
 
     /// 活动 tab 那一格完整地露出来。
@@ -134,6 +147,9 @@ final class TabStripCell: NSView {
     /// 左右各留的宽度：左边放 ×，右边空出同样宽，标题才是真的居中。
     static let inset: CGFloat = 6 + closeSide + 4
     static let iconGap: CGFloat = 4
+    /// 按下以后移动超过这么远（点）才拖窗口，点击时手抖不算。【推断】AppKit 没有公开的拖动阈值，
+    /// 取 4 点。
+    static let dragThreshold: CGFloat = 4
 
     let id: UInt64
     let icon = TabStatusIcon()
@@ -146,12 +162,19 @@ final class TabStripCell: NSView {
     }
     private let select: @MainActor (UInt64) -> Void
     private let close: @MainActor (UInt64) -> Void
+    private let drag: @MainActor (NSEvent) -> Void
     private var tracking: NSTrackingArea?
+    /// 这次按下的事件，拖窗口时交出去；拖过一次或者松开以后清掉。
+    private var pressed: NSEvent?
 
-    init(id: UInt64, select: @escaping @MainActor (UInt64) -> Void, close: @escaping @MainActor (UInt64) -> Void) {
+    init(
+        id: UInt64, select: @escaping @MainActor (UInt64) -> Void,
+        close: @escaping @MainActor (UInt64) -> Void, drag: @escaping @MainActor (NSEvent) -> Void
+    ) {
         self.id = id
         self.select = select
         self.close = close
+        self.drag = drag
         let image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Tab")?
             .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
         closeButton = NSButton(image: image ?? NSImage(), target: nil, action: nil)
@@ -238,8 +261,25 @@ final class TabStripCell: NSView {
     /// 窗口不在前面时点 tab 也直接切过去。
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    /// 按下就选 tab。双击不缩放窗口（留给以后的改名）。
     override func mouseDown(with event: NSEvent) {
+        pressed = event
         select(id)
+    }
+
+    /// 拖过阈值时拖窗口，交出按下时的事件：窗口从按下的那一点跟着指针走。
+    override func mouseDragged(with event: NSEvent) {
+        guard let pressed,
+            hypot(
+                event.locationInWindow.x - pressed.locationInWindow.x,
+                event.locationInWindow.y - pressed.locationInWindow.y) >= Self.dragThreshold
+        else { return }
+        self.pressed = nil
+        drag(pressed)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        pressed = nil
     }
 
     /// 中键关 tab，松开时在这一格里才算。
