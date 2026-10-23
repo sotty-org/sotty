@@ -4,7 +4,7 @@
 //!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line|scroll|static [--secs 4] [--panes 1|2|4] [--opacity 1] [--content random|sparse|ascii|cjk] [--probe all|bg|text] [--compact]
 //!   render-bench cold --kind cjk|emoji|sym [--cols 200 --rows 50 --font-size 12 --offscreen 2800x1400]
 //!   render-bench startup
-//!   render-bench lock [--cols 200 --rows 50 --offscreen 2800x1400] [--mb 64]
+//!   render-bench lock [--cols 200 --rows 50 --offscreen 2800x1400] [--mb 64] [--stall-ms 0 --stall-every 12] [--type-hz 0]
 //!   render-bench fonts [--family Menlo] [--fallback 'PingFang SC,Foo'] [--font-size 12] [--language zh-Hans]
 //!
 //! `--panes`：分屏。2 是左右各一半，4 是 2x2；每个 pane 的网格按它的矩形算（`grid_size_for`），
@@ -33,6 +33,13 @@
 //! 主线程不取快照的基线，比较两轮的吞吐量。带 `--features lock-stats` 编译时，再输出 PTY 线程每次
 //! 持锁的墙钟时长、CPU 时间和被挤下 CPU 的时间（kelp-term 的 `lock_stats`），两轮各一组（`base_hold_*`、
 //! `run_hold_*`）。
+//!
+//! `lock --stall-ms N`：出帧那一轮每 `--stall-every` 帧，主线程拿着锁多待 N 毫秒（模拟改窗口大小时
+//! 重排、长时间的主线程操作）。PTY 线程这段时间读不进内核，积压最多 1 MiB，放锁后分几次持锁、每次
+//! 最多 64 KB 解析掉（§9.2）。`--type-hz H`：两轮都每秒往 PTY 写 H 次 BEL，子进程里另一个 `cat` 把输入原样写回（终端
+//! 关掉回显和行缓冲），记下写出到内核报出 Bell 事件的时间，近似"持续输出时打字"的回显延迟（不含
+//! 画帧）。不用 tty 自己的回显：输出队列被 cat 灌满时，tty 的回显会丢（实测 34 个只回来 8–11 个），
+//! 进程写回的会排队等。
 //!
 //! 内容生成与原型相同：xorshift64* 同一个种子，ASCII 随机字符、随机 truecolor 前景、背景取 1/3 亮度、随机粗斜体。
 
@@ -63,6 +70,9 @@ struct Args {
     content: String,
     probe: String,
     compact: bool,
+    stall_ms: f64,
+    stall_every: usize,
+    type_hz: f64,
 }
 
 fn args() -> Args {
@@ -84,6 +94,9 @@ fn args() -> Args {
         content: "random".into(),
         probe: "all".into(),
         compact: false,
+        stall_ms: 0.0,
+        stall_every: 12,
+        type_hz: 0.0,
     };
     let mut it = std::env::args().skip(1);
     a.cmd = it.next().unwrap_or_else(|| "steady".into());
@@ -102,6 +115,9 @@ fn args() -> Args {
             "--probe" => a.probe = v(),
             "--compact" => a.compact = true,
             "--mb" => a.mb = v().parse().unwrap(),
+            "--stall-ms" => a.stall_ms = v().parse().unwrap(),
+            "--stall-every" => a.stall_every = v().parse::<usize>().unwrap().max(1),
+            "--type-hz" => a.type_hz = v().parse().unwrap(),
             "--family" => a.family = v(),
             // 逗号分隔，空的项去掉（`--fallback ''` 是不要回退字体）
             "--fallback" => {
@@ -642,11 +658,36 @@ fn write_log(path: &std::path::Path, mb: usize) {
     }
 }
 
-struct LockListener(Arc<std::sync::atomic::AtomicBool>);
+/// 子进程退出的标志，以及每次 Bell 事件到达的时刻（`--type-hz`）、`cat path` 结束的标志
+struct LockListener(
+    Arc<std::sync::atomic::AtomicBool>,
+    Bells,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+/// `--type-hz` 时 `cat path` 结束后子进程输出的标题，见 [`spawn_cat`]
+const END_TITLE: &str = "kelp-bench-end";
+
+type Bells = Arc<std::sync::Mutex<Vec<Instant>>>;
 
 impl kelp_term::io::PtyListener for LockListener {
     fn wakeup(&self) {}
-    fn events(&self, _: Vec<kelp_core::TermEvent>) {}
+    fn events(&self, events: Vec<kelp_core::TermEvent>) {
+        let now = Instant::now();
+        let n = events
+            .iter()
+            .filter(|e| matches!(e, kelp_core::TermEvent::Bell))
+            .count();
+        if n > 0 {
+            self.1.lock().unwrap().extend(std::iter::repeat_n(now, n));
+        }
+        if events
+            .iter()
+            .any(|e| matches!(e, kelp_core::TermEvent::Title(t) if t == END_TITLE))
+        {
+            self.2.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     fn child_exit(&self, _: Option<std::process::ExitStatus>) {
         self.0.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -654,11 +695,20 @@ impl kelp_term::io::PtyListener for LockListener {
 
 type Shared = Arc<kelp_term::sync::FairMutex<Box<dyn kelp_core::TerminalCore>>>;
 
-/// 起一个 kelp-vt 内核和 PTY 线程，子进程 `cat path`
-fn spawn_cat(
-    grid: kelp_core::GridSize,
-    path: &std::path::Path,
-) -> (Shared, Arc<std::sync::atomic::AtomicBool>) {
+/// 起一个 kelp-vt 内核和 PTY 线程，子进程 `cat path`。`typing` 时另起一个 `cat` 把输入原样写回
+/// （`stty -icanon -echo`），往 PTY 写的 BEL 回来时内核报 Bell 事件。`cat path` 结束后先输出
+/// 标题 [`END_TITLE`]，打字那边看到就停，再等 0.5 秒才停掉回显的 `cat`：马上停的话，最后发出的
+/// BEL 没人回显，算成丢了（2026-10-23 一次 35 个只回来 34 个）
+struct Cat {
+    core: Shared,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    bells: Bells,
+    /// 收到了 [`END_TITLE`]
+    ended: Arc<std::sync::atomic::AtomicBool>,
+    sender: kelp_term::io::PtySender,
+}
+
+fn spawn_cat(grid: kelp_core::GridSize, path: &std::path::Path, typing: bool) -> Cat {
     use kelp_term::pty;
     let config = kelp_core::TermConfig {
         size: grid,
@@ -674,10 +724,23 @@ fn spawn_cat(
     let core: Box<dyn kelp_core::TerminalCore> = Box::new(kelp_vt::Terminal::new(config));
     let shared: Shared = Arc::new(kelp_term::sync::FairMutex::new(core));
     let options = pty::Options {
-        shell: Some(pty::Shell::new(
-            "/bin/cat".into(),
-            vec![path.display().to_string()],
-        )),
+        shell: Some(if typing {
+            pty::Shell::new(
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    concat!(
+                        "stty -icanon -echo min 1 && exec 3<&0 && ",
+                        r#"{ /bin/cat <&3 & c=$!; /bin/cat "$0"; s=$?; "#,
+                        r#"printf '\033]2;kelp-bench-end\033\\'; sleep 0.5; kill $c; exit $s; }"#
+                    )
+                    .into(),
+                    path.display().to_string(),
+                ],
+            )
+        } else {
+            pty::Shell::new("/bin/cat".into(), vec![path.display().to_string()])
+        }),
         working_directory: None,
         drain_on_exit: true,
         env: Default::default(),
@@ -690,10 +753,86 @@ fn spawn_cat(
     };
     let p = pty::new(&options, size).expect("pty");
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (_sender, _thread) =
-        kelp_term::io::spawn(p, shared.clone(), LockListener(done.clone()), true)
-            .expect("pty 线程");
-    (shared, done)
+    let bells = Bells::default();
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (sender, _thread) = kelp_term::io::spawn(
+        p,
+        shared.clone(),
+        LockListener(done.clone(), bells.clone(), ended.clone()),
+        true,
+    )
+    .expect("pty 线程");
+    Cat {
+        core: shared,
+        done,
+        bells,
+        ended,
+        sender,
+    }
+}
+
+/// `--type-hz`：到点了就往 PTY 写一个 BEL，记下时刻。`cat path` 结束以后不再写
+struct Typist {
+    period: Option<Duration>,
+    next: Instant,
+    sent: Vec<Instant>,
+}
+
+impl Typist {
+    fn new(hz: f64) -> Typist {
+        Typist {
+            period: (hz > 0.0).then(|| Duration::from_secs_f64(1.0 / hz)),
+            next: Instant::now(),
+            sent: Vec::new(),
+        }
+    }
+
+    fn poll(&mut self, cat: &Cat) {
+        let Some(period) = self.period else { return };
+        if cat.ended.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= self.next {
+            self.next = now + period;
+            self.sent.push(now);
+            cat.sender
+                .send(kelp_term::io::PtyMsg::Input(std::borrow::Cow::Borrowed(
+                    b"\x07",
+                )))
+                .unwrap();
+        }
+    }
+
+    /// 第 i 次写出配第 i 个 Bell，返回接在 JSON 后面的字段（以逗号开头）。没开时返回空串。
+    /// 个数对不上（丢了或多了 Bell）时只报个数
+    fn json(&self, round: &str, cat: &Cat) -> String {
+        if self.period.is_none() {
+            return String::new();
+        }
+        let bells = cat.bells.lock().unwrap();
+        let mut f = format!(
+            ",\"{round}_typed\":{},\"{round}_bells\":{}",
+            self.sent.len(),
+            bells.len()
+        );
+        if bells.len() == self.sent.len() && !bells.is_empty() {
+            let mut echo: Vec<f64> = self
+                .sent
+                .iter()
+                .zip(bells.iter())
+                .map(|(s, b)| ms(b.saturating_duration_since(*s)))
+                .collect();
+            let max = echo.iter().cloned().fold(0.0, f64::max);
+            f += &format!(
+                ",\"{round}_echo_p50\":{:.3},\"{round}_echo_p99\":{:.3},\"{round}_echo_max\":{:.3}",
+                pct(&mut echo, 0.5),
+                pct(&mut echo, 0.99),
+                max
+            );
+        }
+        f
+    }
 }
 
 fn lock(a: &Args) {
@@ -712,32 +851,50 @@ fn lock(a: &Args) {
     grid.cols = a.cols;
     grid.rows = a.rows;
 
+    let typing = a.type_hz > 0.0;
+
     // 基线：主线程不碰内核，只等 cat 结束
     let _ = holds("base");
     let t = Instant::now();
-    let (_core, done) = spawn_cat(grid, &path);
-    while !done.load(Ordering::SeqCst) {
+    let cat = spawn_cat(grid, &path, typing);
+    let mut typist = Typist::new(a.type_hz);
+    while !cat.done.load(Ordering::SeqCst) {
+        typist.poll(&cat);
         std::thread::sleep(Duration::from_millis(2));
     }
     let base_secs = t.elapsed().as_secs_f64();
     let base_holds = holds("base");
+    let base_typing = typist.json("base", &cat);
 
-    // 正常出帧：120 Hz 拿锁、取快照、画一帧
-    let (core, done) = spawn_cat(grid, &path);
+    // 正常出帧：120 Hz 拿锁、取快照、画一帧；`--stall-ms` 时隔几帧多拿着锁待一会儿
+    let cat = spawn_cat(grid, &path, typing);
+    let mut typist = Typist::new(a.type_hz);
     let mut snap = RenderSnapshot::default();
     let mut pane = PaneView::default();
     let period = Duration::from_micros(8333);
     let (mut wait, mut snapshot, mut draw) = (Vec::new(), Vec::new(), Vec::new());
+    // 停顿之后那一帧的拿锁等待：积压一次解析完时，等的就是这一次持锁
+    let mut after_stall = Vec::new();
+    let stall = Duration::from_secs_f64(a.stall_ms / 1e3);
     let t = Instant::now();
-    while !done.load(Ordering::SeqCst) {
+    while !cat.done.load(Ordering::SeqCst) {
+        typist.poll(&cat);
         let tick = Instant::now();
+        let frame = wait.len();
         let t0 = Instant::now();
         {
-            let mut k = core.lock();
-            wait.push(ms(t0.elapsed()));
+            let mut k = cat.core.lock();
+            let w = ms(t0.elapsed());
+            wait.push(w);
+            if a.stall_ms > 0.0 && frame > 0 && (frame - 1) % a.stall_every == 0 {
+                after_stall.push(w);
+            }
             let t1 = Instant::now();
             k.snapshot(&mut snap);
             snapshot.push(ms(t1.elapsed()));
+            if a.stall_ms > 0.0 && frame % a.stall_every == 0 {
+                std::thread::sleep(stall);
+            }
         }
         let t2 = Instant::now();
         let _ = r.render(&mut pane, &mut snap);
@@ -749,11 +906,24 @@ fn lock(a: &Args) {
     }
     let run_secs = t.elapsed().as_secs_f64();
     let run_holds = holds("run");
+    let run_typing = typist.json("run", &cat);
     let frames = wait.len();
     let max = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max);
     let wait_max = max(&wait);
+    let stalls = if after_stall.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ",\"stall_ms\":{},\"stall_every\":{},\"after_stall_n\":{},\"after_stall_wait_p50\":{:.3},\"after_stall_wait_max\":{:.3}",
+            a.stall_ms,
+            a.stall_every,
+            after_stall.len(),
+            pct(&mut after_stall.clone(), 0.5),
+            max(&after_stall),
+        )
+    };
     println!(
-        "JSON {{\"cmd\":\"lock\",\"cols\":{},\"rows\":{},\"mb\":{:.1},\"frames\":{},\"lock_wait_p50\":{:.3},\"lock_wait_p99\":{:.3},\"lock_wait_max\":{:.3},\"snapshot_p50\":{:.3},\"snapshot_p99\":{:.3},\"draw_p50\":{:.3},\"draw_p99\":{:.3},\"base_mb_s\":{:.1},\"run_mb_s\":{:.1}{}{}}}",
+        "JSON {{\"cmd\":\"lock\",\"cols\":{},\"rows\":{},\"mb\":{:.1},\"frames\":{},\"lock_wait_p50\":{:.3},\"lock_wait_p99\":{:.3},\"lock_wait_max\":{:.3},\"snapshot_p50\":{:.3},\"snapshot_p99\":{:.3},\"draw_p50\":{:.3},\"draw_p99\":{:.3},\"base_mb_s\":{:.1},\"run_mb_s\":{:.1}{}{}{}{}{}}}",
         a.cols,
         a.rows,
         bytes / 1048576.0,
@@ -769,6 +939,9 @@ fn lock(a: &Args) {
         bytes / 1048576.0 / run_secs,
         base_holds,
         run_holds,
+        base_typing,
+        run_typing,
+        stalls,
     );
 }
 
@@ -783,7 +956,7 @@ fn holds(round: &str) -> String {
     eprintln!("{round}: {s}; dropped {dropped}");
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     format!(
-        ",\"{round}_hold_count\":{},\"{round}_hold_dropped\":{dropped},\"{round}_hold_wall_p50\":{:.3},\"{round}_hold_wall_p99\":{:.3},\"{round}_hold_wall_max\":{:.3},\"{round}_hold_cpu_p99\":{:.3},\"{round}_hold_cpu_max\":{:.3},\"{round}_hold_off_cpu_p99\":{:.3},\"{round}_hold_off_cpu_max\":{:.3},\"{round}_hold_bytes_p50\":{}",
+        ",\"{round}_hold_count\":{},\"{round}_hold_dropped\":{dropped},\"{round}_hold_wall_p50\":{:.3},\"{round}_hold_wall_p99\":{:.3},\"{round}_hold_wall_max\":{:.3},\"{round}_hold_cpu_p99\":{:.3},\"{round}_hold_cpu_max\":{:.3},\"{round}_hold_off_cpu_p99\":{:.3},\"{round}_hold_off_cpu_max\":{:.3},\"{round}_hold_bytes_p50\":{},\"{round}_hold_bytes_p99\":{},\"{round}_hold_bytes_max\":{}",
         s.count,
         ms(s.wall_p50),
         ms(s.wall_p99),
@@ -793,6 +966,8 @@ fn holds(round: &str) -> String {
         ms(s.off_cpu_p99),
         ms(s.off_cpu_max),
         s.bytes_p50,
+        s.bytes_p99,
+        s.bytes_max,
     )
 }
 
