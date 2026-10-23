@@ -263,7 +263,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 ### 3.8 Modes
 
-用一个 `ModeSet`（位图）同时保存当前值和默认值（DECSTR、RIS 时恢复），覆盖 ANSI 和 DEC 两套模式；DECRQM 直接查这个位图。DECSC/DECRC 和 1049 保存的光标状态包括：位置、样式、字符集、DECOM、DECAWM、pending wrap；OSC 133 的语义区和 OSC 8 的超链接不保存，DECRC 后保持当前的值（和 libghostty 一致）。kitty 键盘的 flags 栈**主屏和 alt screen 各一份**。
+用一个 `ModeSet`（位图）同时保存当前值和默认值（DECSTR、RIS 时恢复），覆盖 ANSI 和 DEC 两套模式；DECRQM 直接查这个位图。DECSTR 复位的模式和 libghostty 的 `softReset` 一致：DECTCEM、IRM、DECOM、DECAWM、反向折行 ?45/?1045、DECCKM、DECNKM、DECLRMM，外加 ?12（xterm、libghostty 在 DECSTR 之后都报重置）；KAM kelp 不支持。DECKPAM、DECKPNM（`ESC =`、`ESC >`）和 DECNKM（?66）是同一个状态，和 xterm、libghostty 一样。`kelp-vt-difftest/tests/decrqm.rs` 对每个模式比设置、重置、DECSTR、RIS 之后的 DECRQM 应答。DECSC/DECRC 和 1049 保存的光标状态包括：位置、样式、字符集、DECOM、DECAWM、pending wrap；OSC 133 的语义区和 OSC 8 的超链接不保存，DECRC 后保持当前的值（和 libghostty 一致）。kitty 键盘的 flags 栈**主屏和 alt screen 各一份**。
 
 ---
 

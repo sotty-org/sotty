@@ -513,12 +513,22 @@ found_by = "esctest（DECSLRM 之后的分诊）；单元测试 cub_and_bs_stop_
 [[divergence]]
 id = "decrqm-unimplemented-modes"
 sequence = '\e[2$p、\e[12$p、\e[?3$p、\e[?4$p、\e[?8$p、\e[?40$p、\e[?67$p、\e[?1035$p、\e[?1036$p、\e[?1039$p、\e[?2033$p、\e[?2048$p'
-ghostty = "这些模式在它的模式表里，按状态报 1 或 2（SRM 默认报 1）"
+ghostty = "这些模式在它的模式表里，按状态报 1 或 2（SRM、?1035、?1036 默认报 1）"
 alacritty = "未比较"
 kelp = "own"
-reason = "kelp-vt 的模式表里没有这些模式（KAM、SRM、DECSCLM、DECARM、?40、DECBKM、?1035、?1036、?1039、?2033），或者只记录、行为没实现（DECCOLM ?3、?2048），一律报 0（不认识），免得程序以为功能可用（M1 审查 11）。?1036（alt-sends-escape）kelp-vt 不看，Option 键发不发 ESC 由宿主的设置决定；等键盘编码真的读它了再照 libghostty 报。esctest 的 DECRQM 组因此有 5 个失败（KAM、SRM、DECCOLM、DECSCLM、DECBKM）"
+reason = "kelp-vt 的模式表里没有这些模式（KAM、SRM、DECSCLM、DECARM、?40、DECBKM、?1035、?1036、?1039、?2033），或者只记录、行为没实现（DECCOLM ?3、?2048），一律报 0（不认识），免得程序以为功能可用（M1 审查 11）。?1036（alt-sends-escape）kelp-vt 不看，Option 键发不发 ESC 由宿主的设置决定；等键盘编码真的读它了再照 libghostty 报。有几个模式 kelp 的行为是固定的（SRM 相当于一直开着，KAM、?4、?40、?67 相当于一直关着），本来可以报 3、4（永久设置、永久重置），这里也报 0：照“没实现就报不认识”的规矩，以后真的实现了再按状态报（kelp-f6 定）。esctest 的 DECRQM 组因此有 5 个失败（KAM、SRM、DECCOLM、DECSCLM、DECBKM）"
 status = "decided"
 found_by = "kelp-vt-difftest/tests/decrqm.rs"
+
+[[divergence]]
+id = "decrqm-alt-screen-numbers"
+sequence = '\e[?1049h\e[?47$p（47、1047、1049 任一个进 alt screen，查另外两个）'
+ghostty = "47、1047、1049 各有一位，只有进入时用的那个号报 1，另外两个报 2"
+alacritty = "未比较"
+kelp = "own"
+reason = "照 xterm：三个号都按当前在不在 alt screen 报（misc.c 的 do_dec_rqm，srm_ALTBUF、srm_OPT_ALTBUF、srm_OPT_ALTBUF_CURSOR 都看 screen->whichBuf）。程序用哪个号查都能知道现在是不是 alt screen，不用猜进入时用的是哪个号。查进入用的那个号时两边一样（tests/decrqm.rs 的 decrqm_alt_screen_numbers）"
+status = "decided"
+found_by = "ac7 的 DECRQM 探针（review54）"
 
 [[divergence]]
 id = "cursor-blink-mode-12"

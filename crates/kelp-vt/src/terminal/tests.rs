@@ -4853,3 +4853,21 @@ fn reverse_wrap() {
         "?1045 在滚动区上面的第 0 行"
     );
 }
+
+/// DECKPAM、DECKPNM（ESC =、ESC >）和 DECNKM（?66）是同一个状态：哪个打开的，按键编码都用应用模式，
+/// DECRQM ?66 都报 1；DECSTR、RIS 都复位它。
+#[test]
+fn keypad_application_is_one_state() {
+    let mut t = term();
+    assert!(!t.key_modes().keypad_app);
+    replies(&mut t, "\x1b[?66h");
+    assert!(t.key_modes().keypad_app, "?66h");
+    replies(&mut t, "\x1b>");
+    assert!(!t.key_modes().keypad_app, "ESC >");
+    assert_eq!(replies(&mut t, "\x1b=\x1b[?66$p"), "\x1b[?66;1$y", "ESC =");
+    assert!(t.key_modes().keypad_app);
+    replies(&mut t, "\x1b[!p");
+    assert!(!t.key_modes().keypad_app, "DECSTR");
+    replies(&mut t, "\x1b=\x1bc");
+    assert!(!t.key_modes().keypad_app, "RIS");
+}

@@ -103,8 +103,6 @@ pub(crate) struct State {
     clipboard_reads: Vec<(ClipboardKind, &'static [u8])>,
     /// xterm modifyOtherKeys 的级别（0、1、2）。
     modify_other_keys: u8,
-    /// DECKPAM（ESC =）：小键盘发应用模式序列。
-    keypad_app: bool,
     /// 鼠标上报的坐标格式：最后打开的那个生效。
     mouse_format: mouse::Format,
     /// 收到过 OSC 133，hit_test 才报告语义区。
@@ -439,7 +437,6 @@ impl Terminal {
                 clipboard: config.clipboard,
                 clipboard_reads: Vec::new(),
                 modify_other_keys: 0,
-                keypad_app: false,
                 mouse_format: mouse::Format::X10,
                 semantic_seen: false,
                 selection: None,
@@ -631,7 +628,7 @@ impl Terminal {
         keys::KeyModes {
             kitty: self.st.screen().kitty.flags,
             cursor_app: m.get(Mode::CursorKeys),
-            keypad_app: self.st.keypad_app,
+            keypad_app: m.get(Mode::KeypadNumeric),
             newline: m.get(Mode::Newline),
             modify_other_keys: self.st.modify_other_keys,
         }
