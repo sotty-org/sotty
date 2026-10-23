@@ -166,7 +166,7 @@ final class SidebarTabCell: NSTableCellView {
     var closeClicked: (UInt64) -> Void = { _ in }
 
     var tab: TabItem? {
-        didSet { update() }
+        didSet { update(sameTab: tab?.id == oldValue?.id) }
     }
 
     /// 活动 tab：× 一直显示。
@@ -188,7 +188,7 @@ final class SidebarTabCell: NSTableCellView {
         title.lineBreakMode = .byTruncatingTail
         title.cell?.truncatesLastVisibleLine = true
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        // VoiceOver 读整行（label 是标题，value 是 tooltip），不再单独读标题。
+        // VoiceOver 读整格（label 是标题加状态），不再单独读标题。
         title.setAccessibilityElement(false)
         textField = title
 
@@ -223,8 +223,17 @@ final class SidebarTabCell: NSTableCellView {
             icon.heightAnchor.constraint(equalToConstant: TabStatusIcon.side),
             titleToClose,
         ])
+        // 表格里的一格，不是按钮：选中和切 tab 靠表格的选中行（source list 的习惯），关 tab 是自定义
+        // 动作，和顶部 tab 条一样（docs/design/macos-accessibility.md §3）。
         setAccessibilityElement(true)
-        setAccessibilityRole(.button)
+        setAccessibilityRole(.cell)
+        setAccessibilityCustomActions([
+            NSAccessibilityCustomAction(name: "Close Tab") { [weak self] in
+                guard let self, let tab = self.tab else { return false }
+                self.closeClicked(tab.id)
+                return true
+            }
+        ])
         update()
         updateClose()
     }
@@ -232,7 +241,7 @@ final class SidebarTabCell: NSTableCellView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    private func update() {
+    private func update(sameTab: Bool = false) {
         title.stringValue = tab?.title ?? ""
         title.textColor = tab?.exited == true ? .tertiaryLabelColor : .labelColor
         icon.status = tab?.status
@@ -241,8 +250,7 @@ final class SidebarTabCell: NSTableCellView {
         // 有图标时标题截到图标左边；没有时可以用图标的位置，一直到 × 左边。
         titleToIcon.isActive = !icon.isHidden
         titleToClose.isActive = icon.isHidden
-        setAccessibilityLabel(tab?.title)
-        setAccessibilityValue(tab?.tooltip)
+        Accessibility.setLabel(tab?.accessibilityLabel, of: self, sameTab: sameTab)
     }
 
     private func updateClose() {

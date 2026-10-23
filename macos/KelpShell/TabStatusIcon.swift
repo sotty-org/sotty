@@ -4,8 +4,8 @@
 import AppKit
 
 /// 一个 tab 的状态图标：working 时转 spinner，开了 Reduce Motion 时换成静态图标；其余是 SF Symbol。
-/// tooltip 只挂在这里，不挂在整个 tab 上。自己不是辅助功能元素：VoiceOver 读的是 tab 那一行
-/// （label 是标题，value 是 tooltip）。
+/// tooltip 只挂在这里，不挂在整个 tab 上。自己不是辅助功能元素：VoiceOver 读的是 tab 那一格，
+/// label 是标题接上 tooltip（TabAccessibility.swift）。
 @MainActor
 final class TabStatusIcon: NSView {
     /// 图标的边长（点）。

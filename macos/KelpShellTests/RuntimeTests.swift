@@ -943,6 +943,37 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(sidebar.table.numberOfRows, 1)
     }
 
+    /// VoiceOver 读的屏幕文字来自真库：等提示符时一直经缓存读，缓存不作废就永远是第一次取的那份；
+    /// 画完一帧（drawFrame）、改完尺寸（resize 里 Rust 也画了一帧）都作废。不用 display link，显示器
+    /// 睡着也照样出帧。
+    func testVoiceOverReadsTheLibrarysScreen() throws {
+        let saved = TerminalWindowController.usesDisplayLink
+        defer { TerminalWindowController.usesDisplayLink = saved }
+        TerminalWindowController.usesDisplayLink = false
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        controller.pushGeometry()
+        runtime.start()
+        let view = controller.view
+        let by = Date(timeIntervalSinceNow: 15)
+        while !view.screenText.contains(Self.prompt) && Date() < by {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        }
+        XCTAssertTrue(view.screenText.contains(Self.prompt), "no prompt in the accessibility value")
+        XCTAssertEqual(view.accessibilityValue() as? String, view.screenText)
+        XCTAssertNil(view.accessibilitySelectedText())
+
+        view.accessibilityText = "stale"
+        _ = controller.drawFrame(0)
+        XCTAssertNil(view.accessibilityText, "a frame clears the cache")
+        view.accessibilityText = "stale"
+        controller.resize(size: NSSize(width: 400, height: 300), scale: view.scale)
+        XCTAssertNil(view.accessibilityText, "a resize draws a frame too")
+    }
+
     /// 顶部的 tab 条接上真库：开第一个 tab、New Tab、点 tab、点 × 都经 TABS_CHANGED 回到 tab 条。
     func testTheTopStripFollowsTheLibrary() throws {
         let preferred = WindowChrome.preferred

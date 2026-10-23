@@ -239,6 +239,25 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertTrue(controller.window.firstResponder === controller.view)
     }
 
+    /// TABS_CHANGED 也交给播报：状态变成 blocked 时 VoiceOver 读 "标题, tooltip"；窗口关掉时排着的取消。
+    func testTabsChangedReachesTheAnnouncer() {
+        let posts = Posts()
+        defer { posts.restore() }
+        layout(KELP_TAB_POSITION_TOP)
+        tabsChanged(#"{"active":7,"tabs":[{"id":7,"title":"claude","status":"working","tooltip":"Working","exited":false}]}"#)
+        tabsChanged(
+            #"{"active":7,"tabs":[{"id":7,"title":"claude","status":"blocked","tooltip":"Waiting for you","exited":false}]}"#)
+        XCTAssertEqual(
+            posts.announcements, ["\(NSAccessibilityPriorityLevel.high.rawValue) claude, Waiting for you"])
+        // 2 秒内又变了：排着等定时器。窗口关掉时定时器取消（tearDown 再 detach 一次也没事）。
+        var cancelled = 0
+        controller.announcer.schedule = { _, _ in { cancelled += 1 } }
+        tabsChanged(#"{"active":7,"tabs":[{"id":7,"title":"claude","status":"done","tooltip":"Done","exited":false}]}"#)
+        XCTAssertEqual(cancelled, 0)
+        controller.detach()
+        XCTAssertEqual(cancelled, 1, "detach cancels the queued announcement")
+    }
+
     func backdrop(_ controller: TerminalWindowController, blur: Bool) {
         var effect = kelp_effect_s()
         effect.tag = KELP_EFFECT_SET_BACKDROP.rawValue

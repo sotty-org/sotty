@@ -38,6 +38,7 @@ final class InlineField: NSObject, NSTextFieldDelegate {
         }
         let field = NSTextField(frame: .zero)
         field.stringValue = text
+        field.setAccessibilityLabel("Tab Name")
         field.font = font
         field.cell?.usesSingleLineMode = true
         field.cell?.isScrollable = true
