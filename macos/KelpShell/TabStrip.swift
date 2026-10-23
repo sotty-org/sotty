@@ -16,7 +16,11 @@ final class TabStrip: NSView {
 
     var actions = TabActions()
     /// 在格子上按下再拖动时拖窗口，参数是那次按下的事件。测试换成记录调用：真的拖窗口要等真的松开。
-    var dragWindow: @MainActor (NSEvent) -> Void = { $0.window?.performDrag(with: $0) }
+    /// 窗口不显示时不拖：用户只能拖显示着的窗口，测试忘了换掉时也不会进拖窗口的跟踪。
+    var dragWindow: @MainActor (NSEvent) -> Void = { event in
+        guard let window = event.window, window.isVisible else { return }
+        window.performDrag(with: event)
+    }
     /// 现在的格子，从左到右，和快照的顺序一样。
     private(set) var cells: [TabStripCell] = []
     private(set) var snapshot = TabSnapshot.empty

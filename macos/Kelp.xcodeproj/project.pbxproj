@@ -57,6 +57,7 @@
 		A24E033EFB91A9AE90D33FBD /* TabStripTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 515940C25849CE61B7098995 /* TabStripTests.swift */; };
 		BC0F059DDB4AE0E6A300AEDC /* TabsModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06A29E3C6A56E79A16CCD4EF /* TabsModelTests.swift */; };
 		BEE543798E97D1EEC7735334 /* TerminalViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */; };
+		CFC4B65FDC889D4B6C16CCE1 /* TestSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = A652BF9E76797CA28411658D /* TestSafety.swift */; };
 		27ED08B170A2EC7C50D1C5B5 /* TextInputTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E482EAC390ECF5E5A10BFD18 /* TextInputTests.swift */; };
 		62B1770072580C06994171F0 /* TickDriverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DADB2EC483AA8F9DD5F70F81 /* TickDriverTests.swift */; };
 		B3C8666145BD5D5035EA1997 /* Waiting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F808886A6651CE688F158FA /* Waiting.swift */; };
@@ -156,6 +157,7 @@
 		515940C25849CE61B7098995 /* TabStripTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabStripTests.swift; sourceTree = "<group>"; };
 		06A29E3C6A56E79A16CCD4EF /* TabsModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabsModelTests.swift; sourceTree = "<group>"; };
 		53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalViewTests.swift; sourceTree = "<group>"; };
+		A652BF9E76797CA28411658D /* TestSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestSafety.swift; sourceTree = "<group>"; };
 		E482EAC390ECF5E5A10BFD18 /* TextInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextInputTests.swift; sourceTree = "<group>"; };
 		DADB2EC483AA8F9DD5F70F81 /* TickDriverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TickDriverTests.swift; sourceTree = "<group>"; };
 		0F808886A6651CE688F158FA /* Waiting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Waiting.swift; sourceTree = "<group>"; };
@@ -294,6 +296,7 @@
 				515940C25849CE61B7098995 /* TabStripTests.swift */,
 				06A29E3C6A56E79A16CCD4EF /* TabsModelTests.swift */,
 				53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */,
+				A652BF9E76797CA28411658D /* TestSafety.swift */,
 				E482EAC390ECF5E5A10BFD18 /* TextInputTests.swift */,
 				DADB2EC483AA8F9DD5F70F81 /* TickDriverTests.swift */,
 				0F808886A6651CE688F158FA /* Waiting.swift */,
@@ -535,6 +538,7 @@
 				A24E033EFB91A9AE90D33FBD /* TabStripTests.swift in Sources */,
 				BC0F059DDB4AE0E6A300AEDC /* TabsModelTests.swift in Sources */,
 				BEE543798E97D1EEC7735334 /* TerminalViewTests.swift in Sources */,
+				CFC4B65FDC889D4B6C16CCE1 /* TestSafety.swift in Sources */,
 				27ED08B170A2EC7C50D1C5B5 /* TextInputTests.swift in Sources */,
 				62B1770072580C06994171F0 /* TickDriverTests.swift in Sources */,
 				B3C8666145BD5D5035EA1997 /* Waiting.swift in Sources */,

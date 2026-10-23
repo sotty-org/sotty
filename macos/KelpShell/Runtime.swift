@@ -26,6 +26,19 @@ final class Runtime {
     /// 把窗口带到前面、成为 key：NEW_WINDOW 开的窗口建好、摆好以后，pane 从别的窗口拖进来以后
     /// （焦点跟着 pane 走）。测试换成记录调用的闭包：自动测试不弹真窗口。
     var present: @MainActor (NSWindow) -> Void = { $0.makeKeyAndOrderFront(nil) }
+    /// ACTIVATE、REQUEST_ATTENTION、OPEN_TEXT_EDITOR：抢焦点、跳 Dock 图标、打开别的 app。测试换掉
+    /// （silenceForTests）。
+    var activate: @MainActor () -> Void = { NSApp.activate() }
+    var requestAttention: @MainActor () -> Void = { _ = NSApp.requestUserAttention(.informationalRequest) }
+    var openTextEditor: @MainActor (URL) -> Void = { url in
+        let workspace = NSWorkspace.shared
+        guard let editor = workspace.urlForApplication(toOpen: .plainText) else {
+            workspace.open(url)
+            return
+        }
+        workspace.open(
+            [url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+    }
     /// 正在拖 pane 或 tab 的窗口：拖动结束前留着它（PaneDrag.swift 的 beginPaneDrag、TabDrag.swift
     /// 的 tabDragBegan）。
     var dragSource: TerminalWindowController?
@@ -213,13 +226,13 @@ final class Runtime {
             let reply = replyToTerminate
             Self.nextTurn { reply(ok) }
         case KELP_EFFECT_ACTIVATE:
-            NSApp.activate()
+            activate()
         case KELP_EFFECT_DOCK_BADGE:
             let label = effect.data.string.ptr == nil ? nil : Clipboard.string(effect.data.string)
             NSApp.dockTile.badgeLabel = label
         case KELP_EFFECT_REQUEST_ATTENTION:
             // 只跳一次。app 在前台时系统什么也不做。
-            NSApp.requestUserAttention(.informationalRequest)
+            requestAttention()
         case KELP_EFFECT_OPEN_TEXT_EDITOR:
             openInTextEditor(effect.data.string)
         case KELP_EFFECT_OPEN_SETTINGS_WINDOW:
@@ -263,13 +276,7 @@ final class Runtime {
             URL(
                 fileURLWithFileSystemRepresentation: $0, isDirectory: false, relativeTo: nil)
         }
-        let workspace = NSWorkspace.shared
-        guard let editor = workspace.urlForApplication(toOpen: .plainText) else {
-            workspace.open(url)
-            return
-        }
-        workspace.open(
-            [url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+        openTextEditor(url)
     }
 
     // MARK: host 回调
@@ -292,12 +299,12 @@ final class Runtime {
                 return context.runtime?.handle(appEffect: effect.pointee) ?? false
             }
         },
-        clipboard_snapshot: { _ in Clipboard.snapshot(.general) },
-        clipboard_read_text: { _ in Clipboard.readText(.general) },
-        clipboard_read_file_urls: { _ in Clipboard.readFileURLs(.general) },
-        clipboard_read_png: { _, refused in Clipboard.readPNG(.general, refused: refused) },
+        clipboard_snapshot: { _ in Clipboard.snapshot(Clipboard.host) },
+        clipboard_read_text: { _ in Clipboard.readText(Clipboard.host) },
+        clipboard_read_file_urls: { _ in Clipboard.readFileURLs(Clipboard.host) },
+        clipboard_read_png: { _, refused in Clipboard.readPNG(Clipboard.host, refused: refused) },
         free_string: { _, s in Clipboard.free(s) },
-        clipboard_write: { _, text in Clipboard.write(.general, text: text) })
+        clipboard_write: { _, text in Clipboard.write(Clipboard.host, text: text) })
 }
 
 extension Runtime: MenuCommands {

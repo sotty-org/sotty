@@ -422,7 +422,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_SET_TITLE:
             window.title = Clipboard.string(data.string)
         case KELP_EFFECT_TOGGLE_FULLSCREEN:
-            window.toggleFullScreen(nil)
+            // 不显示的窗口不切（测试）：toggleFullScreen 会把它显示出来，再进全屏的 Space。
+            if window.isVisible { window.toggleFullScreen(nil) }
         case KELP_EFFECT_SET_MIN_SIZE:
             let size = NSSize(width: data.size.w, height: data.size.h)
             // Native 时只是终端区的：窗口的最小尺寸由 AppKit 按约束合出来（加上侧栏和标题栏）。
@@ -495,7 +496,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// 返回才派发，终端停止刷新（kelp.h 的 POPUP_MENU）。
     private func popUpMenu(json: Data, x: Double, y: Double) {
         Runtime.nextTurn { [weak self] in
-            guard let self, self.handle != nil,
+            // 不显示的窗口不弹（测试）：popUp 会进菜单跟踪，真的显示出来。
+            guard let self, self.handle != nil, self.window.isVisible,
                 let menu = ContextMenu(
                     json: json,
                     onSelect: { [weak runtime = self.runtime] id in
@@ -605,7 +607,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// 在派发里调的话，拖动期间 Rust 的效果都排在这次派发后面，内容停住；这期间跑到的 QUIT 块
     /// 也会在派发途中释放 app。下一轮在 mouseDown 处理完之后、取下一个事件之前，鼠标还按着。
     private func titlebarPress() {
-        guard !window.styleMask.contains(.fullScreen),
+        guard window.isVisible, !window.styleMask.contains(.fullScreen),
             let event = NSApp.currentEvent,
             event.type == .leftMouseDown,
             event.window === window,

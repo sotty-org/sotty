@@ -63,7 +63,7 @@ final class SettingsTests: XCTestCase {
             stateDir: dir.appendingPathComponent("state"))
         let runtime = try XCTUnwrap(Runtime(argvJSON: argv))
         runtime.pushSystemState()
-        runtime.settings.showsWindow = false
+        runtime.silenceForTests()
         return runtime
     }
 

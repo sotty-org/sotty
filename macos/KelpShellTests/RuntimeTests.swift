@@ -46,6 +46,7 @@ final class RuntimeTests: XCTestCase {
         }
         let runtime = try XCTUnwrap(Runtime(argvJSON: argv))
         runtime.pushSystemState()
+        runtime.silenceForTests()
         let controller = runtime.openWindow(contentSize: NSSize(width: 480, height: 320))
         if controller == nil {
             runtime.shutdown()
@@ -1015,6 +1016,38 @@ final class RuntimeTests: XCTestCase {
         controller.tabActions.close(second.id)
         XCTAssertEqual(sidebar.snapshot.tabs.map(\.id), [first.id])
         XCTAssertEqual(sidebar.table.numberOfRows, 1)
+    }
+
+    /// silence 以后经真库复制：写进测试的剪贴板，用户的 general 不变。
+    func testCopyingInATestLeavesTheUsersClipboardAlone() throws {
+        // 不用 display link：屏幕文字的缓存靠画帧作废，显示器睡着时 display link 不出帧。
+        let saved = TerminalWindowController.usesDisplayLink
+        defer { TerminalWindowController.usesDisplayLink = saved }
+        TerminalWindowController.usesDisplayLink = false
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { controller.window }
+        guard !(Clipboard.host === NSPasteboard.general) else {
+            return XCTFail("silenceForTests left the user's clipboard in place; not copying")
+        }
+        let general = NSPasteboard.general.changeCount
+        controller.pushGeometry()
+        runtime.start()
+        waitUntil("the prompt", controller.view.screenText, timeout: 15, tick: { runtime.tick() }) {
+            $0.contains(Self.prompt)
+        }
+        let before = Clipboard.host.changeCount
+        runtime.perform(try commandID(runtime, "Select All"), isRepeat: false)
+        runtime.perform(try commandID(runtime, "Copy"), isRepeat: false)
+        waitUntil("the copy", Clipboard.host.changeCount, timeout: 5, tick: { runtime.tick() }) { $0 != before }
+        XCTAssertTrue(
+            Clipboard.host.string(forType: .string)?.contains(Self.prompt) ?? false, "copied into the test's board")
+        XCTAssertEqual(NSPasteboard.general.changeCount, general, "the user's clipboard")
     }
 
     /// VoiceOver 读的屏幕文字来自真库：等提示符时一直经缓存读，缓存不作废就永远是第一次取的那份；
