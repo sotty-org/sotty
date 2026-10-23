@@ -4837,4 +4837,19 @@ fn reverse_wrap() {
         "\x1b[?45;2$y\x1b[?1045;2$y",
         "DECSTR 复位"
     );
+    // DECSTR 关掉 ?1045 以后，BS 在左边距停住，不退到上一行的右边距。
+    assert_eq!(
+        replies(
+            &mut t,
+            "\x1bc\x1b[?1045h\x1b[!p\x1b[?69h\x1b[3;8s\x1b[3;3H\x08\x1b[6n"
+        ),
+        "\x1b[3;3R",
+        "DECSTR 之后 BS 停在左边距"
+    );
+    // 滚动区顶行在第 0 行下面、光标在第 0 行时，?1045 退到第 0 列就停，不往上绕。
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?1045h\x1b[3;5r\x1b[1;6H\x1b[999D\x1b[6n"),
+        "\x1b[1;1R",
+        "?1045 在滚动区上面的第 0 行"
+    );
 }

@@ -113,6 +113,17 @@ fn cases() -> Vec<(&'static str, String)> {
         // 不开反向折行时 kelp 的 CUB 停在左边距、libghostty 不停（差异清单 cub-left-margin），开着 ?45 比：
         // 上一行没折行，两边都停在左边距。
         f("cub_stops_at_left_rw45", "\x1b[?45h\x1b[2;6H\x1b[20DX"),
+        // 不开反向折行、两边本来就一样的两种：光标在左边距左边（都走到第 1 列）；左边距是 0。
+        f("cub_left_of_margin", "\x1b[2;2H\x1b[20DX"),
+        f("bs_left_of_margin", "\x1b[2;2H\x08\x08X"),
+        (
+            "cub_left_margin_zero",
+            format!("{FILL}\x1b[?69h\x1b[1;8s\x1b[2;6H\x1b[20DX"),
+        ),
+        (
+            "bs_left_margin_zero",
+            format!("{FILL}\x1b[?69h\x1b[1;8s\x1b[2;3H\x08\x08\x08X"),
+        ),
         f("cup_origin", "\x1b[?6h\x1b[2;2HX\x1b[1;20HY\x1b[H"),
         f("hpa_origin", "\x1b[?6h\x1b[3GX\x1b[20GY"),
         f("hpr", "\x1b[2;4H\x1b[20aX"),
@@ -468,6 +479,14 @@ fn count() -> usize {
         .unwrap_or(3000)
 }
 
+/// 随机用例的种子，默认 0x517e。`KELP_MARGINS_SEED`（十进制）可以换。
+fn seed() -> u64 {
+    std::env::var("KELP_MARGINS_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x51_7e)
+}
+
 /// 随机的一例：尺寸、切块大小和输入（一段段的，方便缩小）。每例先开 ?69、设一组随机边距，再拼 1–60
 /// 段。一半的例子主屏没有 scrollback。
 struct Case {
@@ -479,7 +498,7 @@ struct Case {
 }
 
 fn cases_random(n: usize) -> impl Iterator<Item = Case> {
-    let mut rng = Rng(0x51_7e);
+    let mut rng = Rng(seed());
     (0..n).map(move |i| {
         // 至少 3 列：2×1 的屏幕上 REP 会碰到上限（差异清单 rep-cap）。
         let (cols, rows) = (3 + rng.below(15) as u16, 1 + rng.below(8) as u16);
@@ -498,12 +517,14 @@ fn cases_random(n: usize) -> impl Iterator<Item = Case> {
         });
         let mut pieces = vec!["\x1b[?69h".to_owned(), margin(&mut rng, cols)];
         // DECAWM 一直开着的例子，三分之二开反向折行，加上左移。
-        if !nowrap {
-            let reverse = ["", "\x1b[?45h", "\x1b[?1045h"][rng.below(3)];
-            if !reverse.is_empty() {
-                pieces.push(reverse.into());
-                pool.extend(LEFT_MOVES);
-            }
+        let reverse = if nowrap {
+            ""
+        } else {
+            ["", "\x1b[?45h", "\x1b[?1045h"][rng.below(3)]
+        };
+        if !reverse.is_empty() {
+            pieces.push(reverse.into());
+            pool.extend(LEFT_MOVES);
         }
         if rng.below(4) == 0 {
             pieces.insert(0, "\x1b[?2027l".into());
@@ -515,6 +536,10 @@ fn cases_random(n: usize) -> impl Iterator<Item = Case> {
             } else {
                 p.to_owned()
             });
+            // DECSTR 关掉反向折行：紧跟着再开，后面的左移才不落进 cub-left-margin。
+            if p == "\x1b[!p" && !reverse.is_empty() {
+                pieces.push(reverse.into());
+            }
         }
         let len: usize = pieces.iter().map(String::len).sum();
         let chunk = if rng.below(2) == 0 {
