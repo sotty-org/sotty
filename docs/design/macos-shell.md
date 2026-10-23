@@ -943,7 +943,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 侧栏（`SidebarTabsController`，dataSource 的两个方法写在 `PaneDrag.swift` 里）注册 `com.kelp.pane`，同样只收本进程开的拖动。只插在两行之间（`.above`，行号 0...n，和 tab 条的格子号一样），行号和 tab 条一样按落点算：中线在落点上面的行有几个（`dropIndex(at:)`）。NSTableView 提议的行和 `.on`、`.above` 都不用（对整张表提议 `.on` 时 row 是 -1，ac9 指出），validate 时按落点改成 `setDropRow(_:dropOperation: .above)`，插入线由 NSTableView 画在那里。松手时按落点再算一次，不用 acceptDrop 的 row：最后一次 validate 之后可能来了新快照（ac9 指出）。【实测】假拖动里 validate 之后列表重载，交给 acceptDrop 的 row 变成 0，用它会插到最前面。最后一行下面的空白、空列表都插在最后。松手调同一个 `TabActions.movePane`，后面和 tab 条一样。
     - 拖动期间 `Runtime.dragSource` 留着来源窗口的控制器，拖动结束时放掉：SDK 头文件没写拖动会话会不会留着来源（ac9 查的），而拖动途中窗口可能关掉。走得到的路径：拖动途中同一个 tab 里别的 pane 退出了，被拖的 pane 成了唯一的一个，松手时整个 tab 挪走，源窗口空了收到 `CLOSE_WINDOW`。窗口关了以后 handle 是 nil，拖动结束时不再报移动和离开。
     - 拖动结束时按落点上最上面的窗口补报（`NSWindow.windowNumber(at:belowWindowWithWindowNumber:)`）：是自己，在 view 里报移动、在外面报离开；是别的终端窗口，自己报离开，再让那个窗口按落点报一次（它的分隔线、抓手、链接上的光标当场就对，不用等用户动鼠标）；都不是，只报离开。两个窗口叠着、松在盖住它的窗口上时，自己报移动会让 Rust 按被盖住的抓手、分隔线改全局光标（ac9 指出的）。
-    - 限制：tab 多到放不下时，拖到 tab 条两端不会自动滚动，要先滚到想放的地方。和 4a-4 的拖动排序一起做。
+    - 拖到 tab 条两端时自动滚动【已做，G1】：`TabStrip.draggingUpdated` 里，指针离滚动区左右边不到 `autoscrollEdge`（24 pt）就往那边滚 `autoscrollStep`（8 pt），先算落点再滚。指针停着不动时 AppKit 也定时调 draggingUpdated（`wantsPeriodicDraggingUpdates` 默认是 true），所以停在边上会一直滚到头。两个值是随手取的，手感待用户验证。侧栏用的是 NSTableView 自己的放置（`validateDrop`、`acceptDrop`），【推断】AppKit 自带拖到上下沿时滚动，没有另做，待用户验证（§5.2）。
     - pasteboard 只放 `com.kelp.pane`（内容是 pane id），不顺带放 `.string`：【事实，kelp-d9】终端 view 注册了 `.fileURL` 和 `.string` 的拖放，带了 `.string` 落在终端上会把 pane id 当文字粘进去。
     - 拖动结束（`draggingSession(_:endedAt:operation:)`）时，指针在 view 里补一次 `kelp_window_mouse_move`，在 view 外补 `kelp_window_mouse_exit`：拖动期间 view 收不到移动，抓手、光标、链接下划线靠这一下更新（和 `POPUP_MENU` 关掉以后补 mouse_move 一样）。不补 mouseUp。
     - 拖动期间 Rust 照常画这个 pane，第一版不变暗。
@@ -1005,7 +1005,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 开始拖（`TabActions.tabDragBegan`）：`Runtime.dragSource`（原来的 `paneDragSource`）留着源窗口的控制器，到拖动结束为止；同时记下按下的点离窗口左上角多远。侧栏用的是 `willBeginAt` 给的点，【待验证】这个点是不是按下的位置，Apple 的文档没写清楚。
     - 拖动结束（`TabActions.tabDragEnded` → `TerminalWindowController.tabDragEnded`）：三个条件都满足才开新窗口：没放下（operation 是 none）；当前事件是 leftMouseUp；落点不在任何显示着的终端窗口的 frame 里。新窗口的 frame：大小照源窗口，摆成按下的那一点正好落在松手的地方，再收进落点所在那块屏幕的 visibleFrame（`fit`），在 `kelp_tab_move_to_new_window` 这次调用期间放在 `Runtime.newWindowFrame` 里。`NEW_WINDOW` 在调用里同步派发，取走这个 frame 带到下一轮；`openNewWindow(seed:frame:)` 照它摆，不错开，再照常 present。最后照 pane 那样按落点补报指针（`dragEnded(at:)`，原来的 `paneDragEnded`）。源窗口已经关了时 handle 是 nil，什么也不开。
     - 限制：
-      - 拖到 tab 条两端不会自动滚动，和 pane 一样。
+      - 拖到 tab 条两端会自动滚动（G1），和 pane 一样。
       - 松手到新窗口出来之间（几十毫秒）tab 还显示在原窗口里，按定稿不藏。
       - 只剩一个 tab 的窗口，从 tab 栏上拖不出它，所以没法靠拖 tab 把两个窗口合并。Rust 支持这样做，`RuntimeTests` 直接调 `moveTab` 测过。
     - 测试：
@@ -1773,6 +1773,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - 拖 tab（4a-6 续，ABI 13，Native）：
   - 一个窗口开三个 tab（顶部 tab 条）。把第一个 tab 拖到最后一个后面再松手：拖动时竖线跟着走，松手后顺序变了。被拖的 tab 按下时已经选中，松手后还是活动 tab，键盘在它里面。
   - 只剩一个 tab 时按住格子拖：拖的是窗口，和以前一样。
+  - 开到顶部 tab 条放不下（十几个 tab），拖一个 tab 停在 tab 条最右边：tab 条往右滚，竖线跟着走，停着不动也一直滚到头；再拖回最左边，往左滚。记下快慢合不合适（离边 24 pt 开始滚，每次 8 pt）。侧栏放不下时拖着 tab 停在列表上沿、下沿：记下列表会不会自己滚。
   - 开两个窗口，在 A 的一个 tab 里跑 `top`，把这个 tab 拖到 B 的 tab 条上：tab 插到 B 的那个位置，成为活动 tab；B 到前面、成为 key，直接能打字；`top` 一直在跑，没有重启；A 剩下的 tab 照常。
   - 把一个 tab 拖到所有窗口外面（桌面上）再松手：开出一个新窗口，按下的那一点（tab 上抓住的地方）落在松手的位置附近，大小和原窗口一样。新窗口成为 key，tab 在里面，程序没中断；原窗口少了这个 tab。
   - 拖到屏幕边上、一半在屏幕外的地方松手：新窗口整个在屏幕里。两块屏时拖到另一块屏上：新窗口开在那块屏上。
@@ -1914,7 +1915,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 
 | # | 缺口 | 负责 | 大小 | 说明 |
 |---|---|---|---|---|
-| G1 | Native 拖动 tab 排序（`kelp_tab_move`），包括 Esc 取消、拖到两端时自动滚动（§3.6 4a-6 那一节记的限制） | Swift（kelp-e2） | M–L | 4a-4。顶部 tab 条和侧栏各做一份。只有一个 tab 时拖动仍然拖窗口（§3.6 4a-3 那一节已定） |
+| G1 | Native 拖动 tab 排序（`kelp_tab_move`），包括 Esc 取消、拖到两端时自动滚动（§3.6 4a-6 那一节记的限制） | Swift（kelp-e2） | M–L | 4a-4。顶部 tab 条和侧栏各做一份。只有一个 tab 时拖动仍然拖窗口（§3.6 4a-3 那一节已定）。【已做】排序和 Esc 取消随 G4（ABI 13）一起有了：同一个窗口里松手也走 `kelp_tab_move_to_window`，不另调 `kelp_tab_move`；Esc 由 AppKit 的拖动会话取消、滑回。自动滚动在 dev/kelp-g1-tab-autoscroll |
 | G2 | Native 改名：处理 `BEGIN_TAB_RENAME`，双击 tab 进入就地编辑，结果交给 `kelp_tab_rename` | Swift（kelp-e2） | M | 4a-4。可以复用 `InlineField.swift`；VoiceOver 读 "Tab Name"（§5.2 已经写了） |
 | G3 | Native 的 tab 右键菜单（`kelp_tab_context_menu`），以及空白处的菜单（`kelp_tab_bar_context_menu`） | Swift（kelp-e2） | S–M | 4a-4。Rust 给内容，Swift 只要接 `rightMouseDown`、Ctrl+点击，交 tab id。没有它的话 Duplicate、Close Others 等在 Native 下都用不了 |
 | G4 | Native 把 tab 拖到别的窗口、拖成新窗口（ABI 13 的 Swift 侧） | Swift | M | 比 winit 多的功能，不算回退。【事实】`dev/kelp-abi13-swift` 上没有 main 以外的提交 |

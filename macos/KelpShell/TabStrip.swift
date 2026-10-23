@@ -13,6 +13,10 @@ import AppKit
 final class TabStrip: NSView {
     /// 格子的最小宽度（点）。
     static let cellMinWidth: CGFloat = 100
+    /// 拖动时离两端多近开始自动滚，每次更新滚多少（点）。随手取的值，没有公开的系统值可照；
+    /// 手感待用户验证（§5.2）。
+    static let autoscrollEdge: CGFloat = 24
+    static let autoscrollStep: CGFloat = 8
 
     var actions = TabActions()
     /// 在格子上按下再拖动时拖窗口，参数是那次按下的事件。测试换成记录调用：真的拖窗口要等真的松开。
@@ -146,7 +150,20 @@ extension TabStrip {
             return []
         }
         showDropIndicator(at: dropIndex(sender))
+        autoscroll(at: scrollView.convert(sender.draggingLocation, from: nil).x)
         return .move
+    }
+
+    /// 拖到两端时往那边滚：x 是滚动区的坐标，离左边或右边不到 autoscrollEdge 就滚一步。指针停着不动
+    /// 时 AppKit 也定时调 draggingUpdated（wantsPeriodicDraggingUpdates 默认是 true），所以停在边上
+    /// 会一直滚到头。先算落点再滚，落点在下一次更新时按滚过的位置算。
+    func autoscroll(at x: CGFloat) {
+        let width = scrollView.contentView.bounds.width
+        if x < Self.autoscrollEdge {
+            scrollView.scroll(byX: -Self.autoscrollStep)
+        } else if x > width - Self.autoscrollEdge {
+            scrollView.scroll(byX: Self.autoscrollStep)
+        }
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
@@ -190,15 +207,21 @@ final class TabStripDropIndicator: NSView {
 final class TabStripScrollView: NSScrollView {
     override func scrollWheel(with event: NSEvent) {
         guard !event.hasPreciseScrollingDeltas, event.scrollingDeltaX == 0, event.scrollingDeltaY != 0,
-            let document = documentView
+            documentView != nil
         else {
             super.scrollWheel(with: event)
             return
         }
         // 一格滚轮按一行算（和 NSScrollView 默认的 verticalLineScroll 一样）。
+        scroll(byX: -event.scrollingDeltaY * lineScroll)
+    }
+
+    /// 横着滚 dx 点，停在两头。
+    func scroll(byX dx: CGFloat) {
+        guard let document = documentView else { return }
         let maxX = max(0, document.frame.width - contentView.bounds.width)
         var origin = contentView.bounds.origin
-        origin.x = min(maxX, max(0, origin.x - event.scrollingDeltaY * lineScroll))
+        origin.x = min(maxX, max(0, origin.x + dx))
         contentView.scroll(to: origin)
         reflectScrolledClipView(contentView)
     }
