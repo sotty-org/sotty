@@ -165,11 +165,12 @@ run)
         fi
         wait "$pid" || echo "$name: exit status $?" | tee -a "$out/runs.txt"
         cp "$tmp/state-$name"/kelp/frame-stats/*.jsonl "$out/$name.jsonl"
-        # 跑的时候见过的子孙进程，还有活着的就是残留。
+        # 跑的时候见过的子孙进程，还有活着的就是残留。用 ps 查，不用 kill -0：login 是 root 的，
+        # kill -0 对它返回 EPERM，会被当成已经退出。
         sleep 1
         local left= p
         for p in $(printf '%s\n' $seen | sort -un); do
-            if kill -0 "$p" 2>/dev/null; then left="$left $p"; fi
+            if ps -p "$p" >/dev/null; then left="$left $p"; fi
         done
         if [ -n "$left" ]; then
             echo "$name: processes left behind:$left" | tee -a "$out/runs.txt"
