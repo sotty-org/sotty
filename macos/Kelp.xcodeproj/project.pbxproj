@@ -43,6 +43,7 @@
 		67362C4C56FDDB1EDA8FDA57 /* DialogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4104DB3784DA2097B6900730 /* DialogTests.swift */; };
 		6BCF88ACDAD3DA52CE7211E3 /* FrameLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CC1E7016A4A663ACDDB19F4 /* FrameLinkTests.swift */; };
 		BA4F0E9610ED518BF01569F3 /* InlineFieldTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 184DD359D9EDA3F93C2D8106 /* InlineFieldTests.swift */; };
+		497509E621A79677E8DDB2E2 /* KeyLatency.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1DFF1E6C4F342C856C119E5 /* KeyLatency.swift */; };
 		32B183DFF4DA6F4C224879B6 /* KeyTranslationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 468883915BBA8FCD3928492A /* KeyTranslationTests.swift */; };
 		75179EECF8C58F3F6B4A4372 /* MenuBarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E374D24044F5972C63DA5BE /* MenuBarTests.swift */; };
 		62BE1CE76B2127CDE0DEADA1 /* NativeChromeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2414C3D55A9B518E2FC10559 /* NativeChromeTests.swift */; };
@@ -140,6 +141,7 @@
 		4104DB3784DA2097B6900730 /* DialogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DialogTests.swift; sourceTree = "<group>"; };
 		3CC1E7016A4A663ACDDB19F4 /* FrameLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameLinkTests.swift; sourceTree = "<group>"; };
 		184DD359D9EDA3F93C2D8106 /* InlineFieldTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineFieldTests.swift; sourceTree = "<group>"; };
+		C1DFF1E6C4F342C856C119E5 /* KeyLatency.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyLatency.swift; sourceTree = "<group>"; };
 		468883915BBA8FCD3928492A /* KeyTranslationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTranslationTests.swift; sourceTree = "<group>"; };
 		4E374D24044F5972C63DA5BE /* MenuBarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarTests.swift; sourceTree = "<group>"; };
 		2414C3D55A9B518E2FC10559 /* NativeChromeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeChromeTests.swift; sourceTree = "<group>"; };
@@ -276,6 +278,7 @@
 				4104DB3784DA2097B6900730 /* DialogTests.swift */,
 				3CC1E7016A4A663ACDDB19F4 /* FrameLinkTests.swift */,
 				184DD359D9EDA3F93C2D8106 /* InlineFieldTests.swift */,
+				C1DFF1E6C4F342C856C119E5 /* KeyLatency.swift */,
 				468883915BBA8FCD3928492A /* KeyTranslationTests.swift */,
 				4E374D24044F5972C63DA5BE /* MenuBarTests.swift */,
 				2414C3D55A9B518E2FC10559 /* NativeChromeTests.swift */,
@@ -515,6 +518,7 @@
 				67362C4C56FDDB1EDA8FDA57 /* DialogTests.swift in Sources */,
 				6BCF88ACDAD3DA52CE7211E3 /* FrameLinkTests.swift in Sources */,
 				BA4F0E9610ED518BF01569F3 /* InlineFieldTests.swift in Sources */,
+				497509E621A79677E8DDB2E2 /* KeyLatency.swift in Sources */,
 				32B183DFF4DA6F4C224879B6 /* KeyTranslationTests.swift in Sources */,
 				75179EECF8C58F3F6B4A4372 /* MenuBarTests.swift in Sources */,
 				62BE1CE76B2127CDE0DEADA1 /* NativeChromeTests.swift in Sources */,
