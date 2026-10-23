@@ -26,6 +26,8 @@ pub enum Item {
     MoveTabsTop,
     MoveTabsLeft,
     MoveTabsRight,
+    /// 把 pane 拆成新 tab，同菜单栏的 Move Pane to New Tab。
+    MovePaneToNewTab,
 }
 
 /// 菜单项的编号就是这里的下标。
@@ -44,6 +46,7 @@ const ITEMS: &[Item] = &[
     Item::MoveTabsTop,
     Item::MoveTabsLeft,
     Item::MoveTabsRight,
+    Item::MovePaneToNewTab,
 ];
 
 pub fn item(id: CommandId) -> Option<Item> {
@@ -75,6 +78,7 @@ fn title(item: Item, vertical: bool) -> &'static str {
         Item::MoveTabsTop => "Move Tabs to the Top",
         Item::MoveTabsLeft => "Move Tabs to the Left",
         Item::MoveTabsRight => "Move Tabs to the Right",
+        Item::MovePaneToNewTab => "Move Pane to New Tab",
     }
 }
 
@@ -103,6 +107,7 @@ fn same_as(item: Item) -> Option<Action> {
         Item::Copy => Some(Action::Copy),
         Item::Paste => Some(Action::Paste),
         Item::SelectAll => Some(Action::SelectAll),
+        Item::MovePaneToNewTab => Some(Action::MovePaneToNewTab),
         _ => None,
     }
 }
@@ -151,6 +156,8 @@ pub fn grid_menu(link: bool) -> Vec<MenuItemSpec> {
             .into_iter()
             .map(|i| entry(i, false)),
     );
+    items.push(MenuItemSpec::Separator);
+    items.push(entry(Item::MovePaneToNewTab, false));
     items
 }
 
@@ -162,6 +169,8 @@ pub struct Facts {
     pub others: bool,
     /// 被点的 tab 右边（下面）还有 tab。
     pub after: bool,
+    /// 终端区域所在的 tab 有两个以上 pane。
+    pub splits: bool,
 }
 
 pub fn enabled(item: Item, facts: Facts) -> bool {
@@ -169,6 +178,7 @@ pub fn enabled(item: Item, facts: Facts) -> bool {
         Item::Copy => facts.has_selection,
         Item::CloseOtherTabs => facts.others,
         Item::CloseTabsAfter => facts.after,
+        Item::MovePaneToNewTab => facts.splits,
         _ => true,
     }
 }
@@ -264,10 +274,22 @@ mod tests {
 
     #[test]
     fn grid_menu_contents() {
-        assert_eq!(titles(&grid_menu(false)), ["Copy", "Paste", "Select All"]);
+        assert_eq!(
+            titles(&grid_menu(false)),
+            ["Copy", "Paste", "Select All", "-", "Move Pane to New Tab"]
+        );
         assert_eq!(
             titles(&grid_menu(true)),
-            ["Open Link", "Copy Link", "-", "Copy", "Paste", "Select All"]
+            [
+                "Open Link",
+                "Copy Link",
+                "-",
+                "Copy",
+                "Paste",
+                "Select All",
+                "-",
+                "Move Pane to New Tab"
+            ]
         );
     }
 
@@ -298,10 +320,12 @@ mod tests {
         assert!(!enabled(Item::CloseTabsAfter, none));
         assert!(enabled(Item::CloseTab, none));
         assert!(enabled(Item::Paste, none));
+        assert!(!enabled(Item::MovePaneToNewTab, none));
         let all = Facts {
             has_selection: true,
             others: true,
             after: true,
+            splits: true,
         };
         assert!(ITEMS.iter().all(|&i| enabled(i, all)));
     }
