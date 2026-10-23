@@ -858,9 +858,8 @@ final class RuntimeTests: XCTestCase {
         // 落点上最上面的窗口号（拖动结束时补报指针用）和它的进程号：0、nil 是桌面。
         var top = 0
         TerminalWindowController.windowNumberAt = { _ in top }
-        var owner: pid_t?
+        var owner = TerminalWindowController.TopWindow.nothing
         TerminalWindowController.topWindowOwner = { _ in owner }
-        let other: pid_t = 424_242
         var onScreen: [NSWindow] = []
         TerminalWindowController.isOnScreen = { window in onScreen.contains { $0 === window } }
         a.pushGeometry()
@@ -923,12 +922,12 @@ final class RuntimeTests: XCTestCase {
         current = up
         tearOff(t2, at: drop, dropped: true)
         onScreen = [a.window, b.window]
-        (top, owner) = (b.window.windowNumber, getpid())
+        (top, owner) = (b.window.windowNumber, .kelp)
         tearOff(t2, at: NSPoint(x: b.window.frame.midX, y: b.window.frame.midY), dropped: false)
         // 落在 a 里，最上面是本进程的别的窗口（比如拖动图像还没撤）：照样按 frame 算落在 Kelp 上。
-        (top, owner) = (999_999, getpid())
+        (top, owner) = (999_999, .kelp)
         tearOff(t2, at: drop, dropped: false)
-        (top, owner) = (0, nil)
+        (top, owner) = (0, .nothing)
         // t3 不在 a 里：Rust 不发 NEW_WINDOW，存下的 frame 照样清掉（不留给之后的 ⌘N）。
         tearOff(t3, at: drop, dropped: false)
         let quiet = Date(timeIntervalSinceNow: 0.5)
@@ -943,7 +942,7 @@ final class RuntimeTests: XCTestCase {
             in: screen.visibleFrame)
         XCTAssertGreaterThan(expected.maxY, drop.y + 20, "the frame had to be moved onto the screen")
         // 落在 a 里，可上面盖着别的 app 的窗口：算拖出。
-        (top, owner) = (424_242, other)
+        (top, owner) = (424_242, .otherApp)
         tearOff(t2, at: drop, dropped: false)
         waitUntil("the new window c", runtime.windows.count, tick: { runtime.tick() }) { $0 == 3 }
         let c = try XCTUnwrap(runtime.windows.last)
