@@ -944,6 +944,45 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(sidebar.table.numberOfRows, 1)
     }
 
+    /// silence 以后经真库复制：写进测试的剪贴板，用户的 general 不变。
+    func testCopyingInATestLeavesTheUsersClipboardAlone() throws {
+        // 不用 display link：屏幕文字的缓存靠画帧作废，显示器睡着时 display link 不出帧。
+        let saved = TerminalWindowController.usesDisplayLink
+        defer { TerminalWindowController.usesDisplayLink = saved }
+        TerminalWindowController.usesDisplayLink = false
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { controller.window }
+        guard !(Clipboard.host === NSPasteboard.general) else {
+            return XCTFail("silenceForTests left the user's clipboard in place; not copying")
+        }
+        let general = NSPasteboard.general.changeCount
+        controller.pushGeometry()
+        runtime.start()
+        let promptBy = Date(timeIntervalSinceNow: 15)
+        while !controller.view.screenText.contains(Self.prompt) && Date() < promptBy {
+            runtime.tick()
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        }
+        XCTAssertTrue(controller.view.screenText.contains(Self.prompt), "no prompt")
+        let before = Clipboard.host.changeCount
+        runtime.perform(try commandID(runtime, "Select All"), isRepeat: false)
+        runtime.perform(try commandID(runtime, "Copy"), isRepeat: false)
+        let copyBy = Date(timeIntervalSinceNow: 5)
+        while Clipboard.host.changeCount == before && Date() < copyBy {
+            runtime.tick()
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        }
+        XCTAssertTrue(
+            Clipboard.host.string(forType: .string)?.contains(Self.prompt) ?? false, "copied into the test's board")
+        XCTAssertEqual(NSPasteboard.general.changeCount, general, "the user's clipboard")
+    }
+
     /// VoiceOver 读的屏幕文字来自真库：等提示符时一直经缓存读，缓存不作废就永远是第一次取的那份；
     /// 画完一帧（drawFrame）、改完尺寸（resize 里 Rust 也画了一帧）都作废。不用 display link，显示器
     /// 睡着也照样出帧。

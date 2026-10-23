@@ -292,12 +292,12 @@ final class Runtime {
                 return context.runtime?.handle(appEffect: effect.pointee) ?? false
             }
         },
-        clipboard_snapshot: { _ in Clipboard.snapshot(.general) },
-        clipboard_read_text: { _ in Clipboard.readText(.general) },
-        clipboard_read_file_urls: { _ in Clipboard.readFileURLs(.general) },
-        clipboard_read_png: { _, refused in Clipboard.readPNG(.general, refused: refused) },
+        clipboard_snapshot: { _ in Clipboard.snapshot(Clipboard.host) },
+        clipboard_read_text: { _ in Clipboard.readText(Clipboard.host) },
+        clipboard_read_file_urls: { _ in Clipboard.readFileURLs(Clipboard.host) },
+        clipboard_read_png: { _, refused in Clipboard.readPNG(Clipboard.host, refused: refused) },
         free_string: { _, s in Clipboard.free(s) },
-        clipboard_write: { _, text in Clipboard.write(.general, text: text) })
+        clipboard_write: { _, text in Clipboard.write(Clipboard.host, text: text) })
 }
 
 extension Runtime: MenuCommands {

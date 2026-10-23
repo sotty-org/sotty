@@ -408,7 +408,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_SET_TITLE:
             window.title = Clipboard.string(data.string)
         case KELP_EFFECT_TOGGLE_FULLSCREEN:
-            window.toggleFullScreen(nil)
+            // 不显示的窗口不切（测试）：toggleFullScreen 会把它显示出来，再进全屏的 Space。
+            if window.isVisible { window.toggleFullScreen(nil) }
         case KELP_EFFECT_SET_MIN_SIZE:
             let size = NSSize(width: data.size.w, height: data.size.h)
             // Native 时只是终端区的：窗口的最小尺寸由 AppKit 按约束合出来（加上侧栏和标题栏）。

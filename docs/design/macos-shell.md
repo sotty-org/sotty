@@ -1166,7 +1166,10 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
     | 用文本编辑器打开文件（OPEN_TEXT_EDITOR） | `Runtime.openTextEditor` | `silenceForTests` 换掉 |
     | 设置窗口 `makeKeyAndOrderFront` | `SettingsWindowController.showsWindow` | `silenceForTests` 设成 false |
     | `NSApp.terminate`（QUIT） | `Runtime.terminate` | 不换：退出的是 xctest 自己，不碰用户；用到的用例换成记录的 |
+    | 切全屏 `toggleFullScreen`（TOGGLE_FULLSCREEN） | `TerminalWindowController.handle(effect:)` | 窗口不显示时不切（会把窗口显示出来、进全屏 Space）；不做变异，去掉就会真的切 |
+    | 用户的剪贴板（`NSPasteboard.general`，host 的剪贴板回调） | `Clipboard.host` | `silenceForTests` 换成整个测试 bundle 共用的一块唯一名字的剪贴板，bundle 跑完 `releaseGlobally`（`RuntimeTests.testCopyingInATestLeavesTheUsersClipboardAlone` 经真库复制，断言 general 的 changeCount 不变） |
     | `NSOpenPanel`（导入配色） | `SettingsImportPage.chooseFile` | SwiftUI 按钮，测试按不到；没有测试走到 |
+    | 在 Finder 里显示（`activateFileViewerSelecting`，导入配色以后的 Reveal） | `SettingsModel.reveal` | SwiftUI 按钮，测试按不到；没有测试走到 |
     | `runModal`、`makeKeyAndOrderFront`、`activate`（启动、ABI 不符） | `AppDelegate` | 测试 bundle 不建 AppDelegate（不设 TEST_HOST） |
     | 拖 split view 的分隔条（`NSSplitView.mouseDown` 的跟踪循环） | `NativeChromeTests` | 先把拖动和松开投递进本进程的事件队列，跟踪循环取到松开就返回 |
   - xctest 跑过 10 分钟（`KELP_XCTEST_LIMIT` 秒）就由 `scripts/xctest-watchdog.sh` sample 主线程（全文在 `$target/xcode/xctest-sample.txt`，主线程最深的 40 行打印出来）再停掉。只看这次 xcodebuild 自己起的 xctest。

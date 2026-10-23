@@ -8,14 +8,31 @@ import XCTest
 
 extension Runtime {
     /// 测试里建的 Runtime 都调：present、activate、requestAttention、openTextEditor 换成什么也不做，
-    /// 设置窗口不显示。要断言调用的用例在这之后再换成记录的。terminate 不换：退出的是 xctest 自己，
-    /// 不碰用户，用例也会当场失败。
+    /// 设置窗口不显示，host 的剪贴板回调改用测试自己的剪贴板。要断言调用的用例在这之后再换成记录的。
+    /// terminate 不换：退出的是 xctest 自己，不碰用户，用例也会当场失败。
     func silenceForTests() {
         present = { _ in }
         activate = {}
         requestAttention = {}
         openTextEditor = { _ in }
         settings.showsWindow = false
+        Clipboard.host = TestPasteboard.shared.board
+    }
+}
+
+/// 整个测试 bundle 共用一块唯一名字的剪贴板，代替用户的 general；bundle 跑完 releaseGlobally。
+final class TestPasteboard: NSObject, XCTestObservation {
+    static let shared = TestPasteboard()
+    let board = NSPasteboard.withUniqueName()
+
+    override init() {
+        super.init()
+        XCTestObservationCenter.shared.addTestObserver(self)
+    }
+
+    func testBundleDidFinish(_ testBundle: Bundle) {
+        Clipboard.host = .general
+        board.releaseGlobally()
     }
 }
 

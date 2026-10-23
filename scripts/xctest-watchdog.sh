@@ -19,11 +19,14 @@ while kill -0 "$parent" 2>/dev/null; do
             echo "xctest $pid ran for more than $limit s: sampling it into $out, then stopping it" >&2
             sample "$pid" 3 -file "$out" >/dev/null 2>&1 || true
             # 主线程那一段的最后 40 行：调用树最深的地方，卡在哪里一般就在这里。
-            awk '/com\.apple\.main-thread/ { on = 1; print; next } on && /^ +[0-9]+ Thread_/ { exit } on { print }' "$out" |
+            awk '/com\.apple\.main-thread/ { on = 1; print; next }
+                on && (/^ +[0-9]+ Thread_/ || /^ *$/ || /^Total number in stack/) { exit }
+                on { print }' "$out" |
                 sed -E 's/^[ +!:|]*//; s/ +\(in [^)]*\)//; s/ +\+ [0-9]+ +\[0x[0-9a-f,]+\].*$//' | tail -40 >&2
             kill "$pid" 2>/dev/null || true
             seen=
         fi
     fi
-    sleep 5
+    # 不占着 stdout、stderr：被 kill 时这次 sleep 还会多活最多 5 秒，`macos-test.sh | cat` 会等它。
+    sleep 5 </dev/null >/dev/null 2>&1
 done
