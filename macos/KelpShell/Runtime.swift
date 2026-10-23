@@ -41,8 +41,12 @@ final class Runtime {
     }
     /// agent 的系统通知（AgentNotifications.swift）。点通知走 openNotice。
     let notifications = AgentNotifications()
-    /// 正在拖 pane 的窗口：拖动结束前留着它（PaneDrag.swift 的 beginPaneDrag）。
-    var paneDragSource: TerminalWindowController?
+    /// 正在拖 pane 或 tab 的窗口：拖动结束前留着它（PaneDrag.swift 的 beginPaneDrag、TabDrag.swift
+    /// 的 tabDragBegan）。
+    var dragSource: TerminalWindowController?
+    /// 拖出窗口的 tab 开的新窗口摆在哪（屏幕坐标的 frame）：只在 kelp_tab_move_to_new_window 这次
+    /// 调用里设着（TabDrag.swift），NEW_WINDOW 在调用里同步派发，带着它到下一轮建窗口。
+    var newWindowFrame: NSRect?
     /// kelp_window_new。测试换成返回 NULL 的，走建窗口失败那条路。
     static var windowNew:
         (kelp_app_t, UnsafePointer<kelp_window_config_s>, UnsafeMutableRawPointer) -> kelp_window_t? = {
@@ -119,8 +123,8 @@ final class Runtime {
 
     /// NEW_WINDOW，在下一轮 run loop：照第一个窗口的顺序建（AppDelegate），错开摆在 key 终端窗口
     /// （没有时是最后一个）的右下方，显示，推标题栏几何和尺寸。Rust 在第一次 set_titlebar 时按
-    /// seed 开 tab，不再调 kelp_app_start。
-    func openNewWindow(seed: UInt64) {
+    /// seed 开 tab，不再调 kelp_app_start。拖出窗口的 tab 开的窗口带着 frame，摆在那里，不错开。
+    func openNewWindow(seed: UInt64, frame: NSRect? = nil) {
         // openWindow 里还有一层判断；这一层是提前返回，app 已经 shutdown 时不去算错开的来源。
         guard app != nil else { return }
         let from = (keyTerminal() ?? windows.last)?.window
@@ -129,7 +133,9 @@ final class Runtime {
             return
         }
         let window = controller.window
-        if let from {
+        if let frame {
+            window.setFrame(frame, display: false)
+        } else if let from {
             // 先放在 from 的左上角，再错开一格（第二次也把窗口挪回可见的屏幕里）。
             let next = window.cascadeTopLeft(from: NSPoint(x: from.frame.minX, y: from.frame.maxY))
             window.cascadeTopLeft(from: next)
@@ -167,7 +173,7 @@ final class Runtime {
     /// 释放全部窗口和 app。之后不会再有回调（后台线程上可能还有一个 clipboard_read_png，它不碰 app）。
     func shutdown() {
         settings.shutdown()
-        paneDragSource = nil
+        dragSource = nil
         for window in windows {
             window.detach()
         }
@@ -237,7 +243,8 @@ final class Runtime {
         case KELP_EFFECT_NEW_WINDOW:
             // 不在派发途中建：派发中调回 kelp_window_new 时外观效果要等它返回以后才发（kelp.h）。
             let seed = effect.data.id
-            Self.nextTurn { [weak self] in self?.openNewWindow(seed: seed) }
+            let frame = newWindowFrame
+            Self.nextTurn { [weak self] in self?.openNewWindow(seed: seed, frame: frame) }
         default:
             return false
         }

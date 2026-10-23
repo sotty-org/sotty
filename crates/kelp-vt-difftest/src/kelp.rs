@@ -20,6 +20,7 @@ pub struct Kelp {
 
 impl Kelp {
     pub fn new(cols: u16, rows: u16, scrollback_bytes: usize) -> Self {
+        crate::watchdog::register();
         let config = TermConfig {
             size: GridSize {
                 cols,

@@ -33,6 +33,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     private(set) var imeRect: NSRect?
     private var keyUpMonitor: Any?
     private var dialogs: DialogPresenter!
+    /// 拖 tab 时按下的那一点离窗口左上角多远（TabDrag.swift），拖出窗口时新窗口照它摆。
+    var tabGrab: NSSize?
     private(set) weak var runtime: Runtime?
     /// 正在就地改名的输入框和它的编号（BEGIN_INLINE_EDIT）。结束时的回调也清它。
     private var inlineEdit: (id: UInt64, field: InlineField)?
@@ -72,7 +74,16 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             kelp_pane_move_to_tab(handle, pane, index)
             // 从别的窗口拖来的：焦点跟着 pane 走。Rust 不改 key window（kelp-f6 定）。
             if from !== self.window { self.runtime?.present(self.window) }
-        })
+        },
+        moveTab: { [unowned self] tab, index in
+            guard let handle = self.handle else { return }
+            // 挪之前按快照看是不是从别的窗口拖来的：是的话焦点跟着 tab 走，和 pane 一样。
+            let here = self.chromeController?.tabs.tabs.contains { $0.id == tab } ?? false
+            kelp_tab_move_to_window(handle, tab, index)
+            if !here { self.runtime?.present(self.window) }
+        },
+        tabDragBegan: { [unowned self] in self.tabDragBegan(at: $0) },
+        tabDragEnded: { [unowned self] in self.tabDragEnded($0, at: $1, dropped: $2) })
 
     /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
     /// runtime 给对话框、右键菜单和就地编辑回报用。
@@ -107,7 +118,10 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
                 select: { [unowned self] in self.tabActions.select($0) },
                 close: { [unowned self] in self.tabActions.close($0) },
                 new: { [unowned self] in self.tabActions.new() },
-                movePane: { [unowned self] in self.tabActions.movePane($0, $1, $2) })
+                movePane: { [unowned self] in self.tabActions.movePane($0, $1, $2) },
+                moveTab: { [unowned self] in self.tabActions.moveTab($0, $1) },
+                tabDragBegan: { [unowned self] in self.tabActions.tabDragBegan($0) },
+                tabDragEnded: { [unowned self] in self.tabActions.tabDragEnded($0, $1, $2) })
             chromeController = controller
             // 先装 toolbar 再定内容尺寸：toolbar 让标题栏变高，内容尺寸照样是 contentSize。
             window.toolbar = controller.toolbar.toolbar

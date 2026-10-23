@@ -1,8 +1,8 @@
 // 顶部的 tab 条（KELP_CHROME_NATIVE，tab 在顶部时放进 toolbar，docs/design/macos-shell.md §3.6 4a-3）：
 // 一格一个 tab，按 TABS_CHANGED 整份替换、按 id 复用格子。点击、×、中键经 TabActions 交给 Rust。
-// 不当第一响应者：点了 tab 以后键盘还在终端里。在格子上按下再拖动是拖窗口：只有一个 tab 时格子占满
-// 整条，标题栏上没有别处可拖（4a-4 做拖动排序时改成多个 tab 时拖动是排序）。pane 拖到 tab 条上
-// 松手变成新 tab（4a-6，PaneDrag.swift），插入的位置画一条竖线。
+// 不当第一响应者：点了 tab 以后键盘还在终端里。在格子上按下再拖动：有多个 tab 时拖这个 tab（排序、
+// 拖进别的窗口、拖出窗口开新窗口，TabDrag.swift）；只有一个 tab 时拖窗口：格子占满整条，标题栏上
+// 没有别处可拖。pane 和 tab 拖到 tab 条上松手插在那里（4a-6，PaneDrag.swift），插入的位置画一条竖线。
 
 import AppKit
 
@@ -46,7 +46,7 @@ final class TabStrip: NSView {
         addSubview(scrollView)
         dropIndicator.isHidden = true
         content.addSubview(dropIndicator)
-        registerForDraggedTypes([PaneDrag.type])
+        registerForDraggedTypes([PaneDrag.type, TabDrag.type])
         setAccessibilityElement(true)
         setAccessibilityRole(.tabGroup)
         setAccessibilityLabel("Tabs")
@@ -91,7 +91,7 @@ final class TabStrip: NSView {
             id: id,
             select: { [weak self] in self?.actions.select($0) },
             close: { [weak self] in self?.actions.close($0) },
-            drag: { [weak self] in self?.dragWindow($0) })
+            drag: { [weak self] in self?.drag(id, from: $0) })
     }
 
     /// 活动 tab 那一格完整地露出来。
@@ -124,7 +124,7 @@ final class TabStrip: NSView {
     }
 }
 
-// MARK: pane 拖进来
+// MARK: pane、tab 拖进来
 
 extension TabStrip {
     /// 落点插到哪一格（按最后一份快照，0...n）：中线在落点左边的格子有几个。x 是 content 的坐标。
@@ -141,7 +141,7 @@ extension TabStrip {
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard PaneDrag.pane(in: sender) != nil else {
+        guard TabBarDrop(sender) != nil else {
             dropIndicator.isHidden = true
             return []
         }
@@ -155,8 +155,8 @@ extension TabStrip {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         dropIndicator.isHidden = true
-        guard let (pane, from) = PaneDrag.pane(in: sender) else { return false }
-        actions.movePane(pane, dropIndex(sender), from)
+        guard let drop = TabBarDrop(sender) else { return false }
+        drop.perform(actions, at: dropIndex(sender))
         return true
     }
 

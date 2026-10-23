@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kelp_appcore::attention::Notice;
 use kelp_appcore::chrome::{self, ChromeMode, TabPlacement};
 use kelp_appcore::commands::{self, Elsewhere};
 use kelp_appcore::dialog::{Answer, SheetSpec};
@@ -941,6 +942,17 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             d.id = tab.get();
             abi::EFFECT_BEGIN_TAB_RENAME
         }
+        WindowEffect::AgentNotify { tab, kind, title } => {
+            d.agent_notify = abi::KelpAgentNotify {
+                tab: tab.get(),
+                kind: match kind {
+                    Notice::Blocked => abi::AGENT_NOTIFY_BLOCKED,
+                    Notice::Done => abi::AGENT_NOTIFY_DONE,
+                },
+                title: KelpString::borrow(title.as_bytes()),
+            };
+            abi::EFFECT_AGENT_NOTIFY
+        }
     };
     (tag, d)
 }
@@ -954,12 +966,28 @@ mod tests {
     thread_local! {
         /// 收到效果时在这个窗口上嵌套调一次 call_window，把 scale 改成 3。
         static NESTED: Cell<Option<(*const App, WindowId)>> = const { Cell::new(None) };
+        /// 收到的 AGENT_NOTIFY。
+        static NOTICES: std::cell::RefCell<Vec<SeenNotice>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
+    /// win_ud、tab、kind、标题。
+    type SeenNotice = (usize, u64, u8, Vec<u8>);
 
-    unsafe extern "C" fn effect(_: *mut c_void, _: *mut c_void, _: *const KelpEffect) -> bool {
+    unsafe extern "C" fn effect(_: *mut c_void, win_ud: *mut c_void, e: *const KelpEffect) -> bool {
         if let Some((app, id)) = NESTED.take() {
             // SAFETY: 测试里 app 活过整个派发。
             unsafe { &*app }.call_window(id, (), |_, w| w.scale = 3.0);
+        }
+        // SAFETY: e 在这次回调期间有效；AGENT_NOTIFY 填的是 agent_notify，title 借自效果。
+        let e = unsafe { &*e };
+        if e.tag == abi::EFFECT_AGENT_NOTIFY {
+            let n = unsafe { e.data.agent_notify };
+            let title = if n.title.len == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(n.title.ptr, n.title.len) }.to_vec()
+            };
+            NOTICES.with_borrow_mut(|v| v.push((win_ud as usize, n.tab, n.kind, title)));
         }
         true
     }
@@ -1030,6 +1058,39 @@ mod tests {
         });
         assert!(NESTED.take().is_none(), "no effect was dispatched");
         assert_eq!(app.windows.borrow()[0].scale, 3.0);
+    }
+
+    /// AGENT_NOTIFY 经宿主的效果回调交出去：带着窗口的 win_ud、tab、kind 和标题。
+    #[test]
+    fn agent_notices_reach_the_host_with_their_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let id = WindowId(1);
+        app.windows.borrow_mut().push(WindowEntry {
+            id,
+            ud: 0x77 as *mut c_void,
+            scale: 2.0,
+            pointer: None,
+            ime_closed: false,
+            ime_dropped: 0,
+        });
+        NOTICES.take();
+        app.call_window(id, (), |s, _| {
+            let notice = |tab, kind, title: &str| WindowEffect::AgentNotify {
+                tab: TabId::from_raw(tab),
+                kind,
+                title: title.into(),
+            };
+            s.effects().push_window(id, notice(5, Notice::Done, "zsh"));
+            s.effects().push_window(id, notice(6, Notice::Blocked, ""));
+        });
+        assert_eq!(
+            NOTICES.take(),
+            [
+                (0x77, 5, abi::AGENT_NOTIFY_DONE, b"zsh".to_vec()),
+                (0x77, 6, abi::AGENT_NOTIFY_BLOCKED, Vec::new()),
+            ]
+        );
     }
 
     /// 派发中途 panic 之后标志复位：之后还能派发，kelp_app_free 也不会一直拒绝。
