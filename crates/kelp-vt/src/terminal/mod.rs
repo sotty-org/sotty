@@ -2,6 +2,7 @@
 //!
 //! 解析器和状态分开放：`Parser::advance(&mut State, bytes)`，`State` 实现 `Perform`。
 
+mod checksum;
 mod dcs;
 mod dispatch;
 mod keys;
@@ -45,6 +46,12 @@ pub(crate) struct State {
     /// 滚动区，两端都包含。
     top: u16,
     bottom: u16,
+    /// 左右边距（DECSLRM），两端都包含。没设时是整行。只经 `set_lr` 改。
+    left: u16,
+    right: u16,
+    /// 左右边距不是整行。LF、CR、打印这些热路径只看它，不比 `left`、`right`、`cols`（e_scroll
+    /// 每行少几条指令）。
+    lr_margins: bool,
     tabs: Vec<bool>,
     replies: Vec<u8>,
     events: Vec<TermEvent>,
@@ -75,7 +82,7 @@ pub(crate) struct State {
     /// 回到主屏时视口还在原处（libghostty 每个屏各有自己的视口，switchScreen 不动它）。
     viewport: Viewport,
     scrollback_bytes: usize,
-    /// REP 重复的字符。
+    /// REP 重复的字符，字符集转换之前的。
     preceding: Option<char>,
     /// 主屏收到 ED 3 之后还没写过字。这时的 ED 2 不走提示符启发式（差异清单 ed2-after-ed3）。
     scrollback_erased: bool,
@@ -110,6 +117,12 @@ pub(crate) struct State {
     apc_overflow: bool,
     /// 正在收的 DCS（XTGETTCAP、DECRQSS）。
     dcs: Option<dcs::Dcs>,
+    /// 应答 DECRQCRA，见 [`Terminal::set_checksum_reports`]。
+    checksum_reports: bool,
+    /// XTCHECKSUM 选的算法。
+    checksum: checksum::Flags,
+    /// RIS、DECSTR 恢复成的算法，见 [`Terminal::set_checksum_default`]。
+    checksum_default: checksum::Flags,
 }
 
 /// OSC 133;A 的 `redraw=`：resize 之后 shell 会不会重画提示符（libghostty 的 `shell_redraws_prompt`，
@@ -391,6 +404,9 @@ impl Terminal {
                 modes: ModeSet::default(),
                 top: 0,
                 bottom: rows - 1,
+                left: 0,
+                right: cols - 1,
+                lr_margins: false,
                 tabs: default_tabs(cols),
                 replies: Vec::new(),
                 events: Vec::new(),
@@ -431,6 +447,9 @@ impl Terminal {
                 apc: None,
                 apc_overflow: false,
                 dcs: None,
+                checksum_reports: false,
+                checksum: Default::default(),
+                checksum_default: Default::default(),
             },
         }
     }
@@ -500,6 +519,24 @@ impl Terminal {
         } else {
             PromptRedraw::Off
         };
+    }
+
+    /// 应答 DECRQCRA（矩形区域的校验和），默认不应答：程序可以一格一格地算校验和，把屏幕上的内容
+    /// （包括别的程序的输出）读回去。不应答时 XTCHECKSUM 也忽略。RIS 不改这一项。
+    ///
+    /// 只给一致性测试（esctest、差分测试）打开。一条请求只有几个字节，算的量却和矩形一样大：复查员实测
+    /// 200×50 的屏幕上 1 MiB 的请求要算 4.62 s，攒下 2.9 MB 应答。
+    pub fn set_checksum_reports(&mut self, on: bool) {
+        self.st.checksum_reports = on;
+    }
+
+    /// DECRQCRA 默认的算法，取值和 XTCHECKSUM（`CSI Ps # y`）一样，默认 0（DEC 的算法）。相当于 xterm 的
+    /// `checksumExtension` 资源：马上生效，RIS 和 DECSTR 也恢复成它。
+    ///
+    /// 和 [`Terminal::set_checksum_reports`] 一样只给一致性测试用，产品里不调。esctest 要求设成 23。
+    pub fn set_checksum_default(&mut self, bits: u16) {
+        self.st.checksum_default = checksum::Flags::from_bits(bits);
+        self.st.checksum = self.st.checksum_default;
     }
 
     /// ED 3 之后紧跟着的 ED 2 照 libghostty 走提示符启发式（差异清单 ed2-after-ed3）。随机差分打开它，
@@ -772,6 +809,7 @@ impl TerminalCore for Terminal {
         st.rows = rows;
         st.top = 0;
         st.bottom = rows - 1;
+        st.set_lr(0, cols - 1);
         st.clear_prompt_for_redraw();
         st.relocate_line_ends();
         // 列数变了，tab stop 重置成每 8 列一个，程序设过的都丢掉；只改行数时不动（libghostty 的

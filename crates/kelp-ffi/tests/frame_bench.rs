@@ -114,6 +114,7 @@ mod macos {
             height: 500.0,
             scale: 2.0,
             chrome: CHROME_DRAWN,
+            seed: 0,
         };
         let win = unsafe { kelp_window_new(app, &cfg, null_mut()) };
         assert!(!win.is_null());

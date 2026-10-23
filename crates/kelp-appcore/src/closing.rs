@@ -113,7 +113,12 @@ fn running_tabs(busy_tabs: usize) -> Option<String> {
     }
 }
 
-/// 退出（关窗口、Cmd+Q）的确认；没有在跑的 tab 时不用问。
+/// 关一个窗口的确认：`busy_tabs` 是这个窗口里有任务在跑的 tab；没有时不用问。
+pub fn close_window_prompt(busy_tabs: usize) -> Option<(&'static str, String)> {
+    Some(("Close window?", running_tabs(busy_tabs)?))
+}
+
+/// 退出（Cmd+Q、系统发起的退出）的确认；没有在跑的 tab 时不用问。
 pub fn quit_prompt(busy_tabs: usize) -> Option<(&'static str, String)> {
     Some(("Quit Kelp?", running_tabs(busy_tabs)?))
 }
@@ -236,6 +241,11 @@ mod tests {
         assert_eq!(
             quit_prompt(3),
             Some(("Quit Kelp?", "3 tabs have running processes.".to_owned()))
+        );
+        assert_eq!(close_window_prompt(0), None);
+        assert_eq!(
+            close_window_prompt(2),
+            Some(("Close window?", "2 tabs have running processes.".to_owned()))
         );
         assert_eq!(close_many_prompt(CloseMany::Others, 0), None);
         assert_eq!(

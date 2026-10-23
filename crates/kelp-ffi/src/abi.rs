@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -175,6 +175,7 @@ pub const EFFECT_CLOSE_WINDOW: u32 = 25;
 pub const EFFECT_TABS_CHANGED: u32 = 26;
 pub const EFFECT_TAB_LAYOUT_CHANGED: u32 = 27;
 pub const EFFECT_BEGIN_TAB_RENAME: u32 = 28;
+pub const EFFECT_NEW_WINDOW: u32 = 29;
 
 pub const MENU_ANCHOR_VIEW: u8 = 0;
 pub const MENU_ANCHOR_SAVED: u8 = 1;
@@ -268,6 +269,8 @@ pub struct KelpWindowConfig {
     pub scale: f64,
     /// `CHROME_*`。
     pub chrome: u32,
+    /// `NEW_WINDOW` 的 seed，Swift 自己开的窗口是 0。
+    pub seed: u64,
 }
 
 #[repr(C)]
@@ -494,6 +497,7 @@ pub(crate) mod tests {
                     height: f64,
                     scale: f64,
                     chrome: u32,
+                    seed: u64,
                 ]
             ),
             layout!(
@@ -619,6 +623,7 @@ pub(crate) mod tests {
             c("KELP_EFFECT_TABS_CHANGED", EFFECT_TABS_CHANGED),
             c("KELP_EFFECT_TAB_LAYOUT_CHANGED", EFFECT_TAB_LAYOUT_CHANGED),
             c("KELP_EFFECT_BEGIN_TAB_RENAME", EFFECT_BEGIN_TAB_RENAME),
+            c("KELP_EFFECT_NEW_WINDOW", EFFECT_NEW_WINDOW),
             b("KELP_MENU_ANCHOR_VIEW", MENU_ANCHOR_VIEW),
             b("KELP_MENU_ANCHOR_SAVED", MENU_ANCHOR_SAVED),
             b("KELP_TAB_POSITION_TOP", TAB_POSITION_TOP),

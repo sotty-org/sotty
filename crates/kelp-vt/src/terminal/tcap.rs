@@ -3,7 +3,7 @@
 //! 和 libghostty 一样。
 //!
 //! 故意不答的：`Ss`/`Se`（xterm-256color 的 `Se` 是 `CSI 2 SP q`，kelp-vt 的 `CSI 0 SP q` 是回到默认
-//! 形状）；`kbs`（xterm-256color 写 `^H`，kelp-vt 实际发 0x7f）；`Enmg` 一组（DECSLRM 没实现）。
+//! 形状）；`kbs`（xterm-256color 写 `^H`，kelp-vt 实际发 0x7f）。
 
 use std::fmt::Write;
 
@@ -27,6 +27,12 @@ pub(super) const CAPS: &[(&str, Option<&str>)] = &[
     ("Sync", Some("\\E[?2026%?%p1%{1}%-%tl%eh%;")),
     ("indn", Some("\\E[%p1%dS")),
     ("hpa", Some("\\E[%i%p1%dG")),
+    // 左右边距（DECLRMM、DECSLRM），照 xterm ctlseqs 写，和 Ghostty 的条目一样。neovim 不查这几个，
+    // 它看 DECRQM ?69。
+    ("Enmg", Some("\\E[?69h")),
+    ("Dsmg", Some("\\E[?69l")),
+    ("Clmg", Some("\\E[s")),
+    ("Cmg", Some("\\E[%i%p1%d;%p2%ds")),
 ];
 
 // `reply` 用一个 u32 记答过哪些。

@@ -116,6 +116,8 @@ fn cases() -> Vec<(&'static str, String)> {
         // libghostty 问嵌入方；这里让 libghostty 的回调报同一个明暗，比较格式和顺序。
         c("dsr-996", "\x1b[?996n"),
         c("dsr-996-then-da1", "\x1b[?996n\x1b[c\x1b]11;?\x07"),
+        // DECID（ESC Z）按 DA1 答。
+        c("decid-like-da1", "\x1b]11;?\x07\x1bZ\x1b[c"),
         c("dsr-996-ignores-osc-11", "\x1b]11;#ffffff\x07\x1b[?996n"),
         c("decrqm-2031-default", "\x1b[?2031$p"),
         c(

@@ -82,8 +82,9 @@ impl State {
         match request {
             b"m" => Some(self.sgr_report()),
             b"r" => Some(format!("{};{}r", self.top + 1, self.bottom + 1)),
-            // 左右边距没有实现（差异清单 decslrm），开着 DECLRMM 时边距总是整行。
-            b"s" if self.modes.get(Mode::LeftRightMargins) => Some(format!("1;{}s", self.cols)),
+            b"s" if self.modes.get(Mode::LeftRightMargins) => {
+                Some(format!("{};{}s", self.left + 1, self.right + 1))
+            }
             b" q" => {
                 let shape = self.cursor_shape.unwrap_or(self.default_cursor_shape);
                 let n = match shape {
