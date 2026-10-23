@@ -25,7 +25,7 @@ const FIND_BUDGET: usize = 1_000_000;
 const NON_ASCII_COST: usize = 6;
 const GRAPHEME_COST: usize = 30;
 
-/// 查询串最多这么多个字符（折过大小写以后，`'İ'` 折成 2 个），更长的什么都不匹配。往后多读的行数和
+/// 查询串最多这么多个码点（Unicode scalar，折过大小写以后数，`'İ'` 折成 2 个），更长的什么都不匹配。往后多读的行数和
 /// KMP 表都正比于它，限住它才能限住每次调用的工作量。
 const MAX_QUERY_CHARS: usize = 4096;
 
@@ -48,10 +48,10 @@ fn fold(c: char, fold: bool, mut f: impl FnMut(char)) {
 }
 
 impl Needle {
-    /// 空的、或者折过大小写以后超过 `MAX_QUERY_CHARS` 个字符的查询串返回 None。粘贴进来几 MB 的
-    /// 文字也只看长度、最多折 `MAX_QUERY_CHARS` 个字符，每次持锁的工作量不跟着它涨。
+    /// 空的、或者折过大小写以后超过 `MAX_QUERY_CHARS` 个码点的查询串返回 None。粘贴进来几 MB 的
+    /// 文字也只看长度、最多折 `MAX_QUERY_CHARS` 个码点，每次持锁的工作量不跟着它涨。
     fn new(q: &SearchQuery<'_>) -> Option<Needle> {
-        // 一个字符最多 4 个字节，字节数超过这么多，字符数一定超过上限；折大小写只会变多。
+        // 一个码点最多 4 个字节，字节数超过这么多，码点数一定超过上限；折大小写只会变多。
         if q.text.is_empty() || q.text.len() > 4 * MAX_QUERY_CHARS {
             return None;
         }
@@ -539,7 +539,7 @@ mod tests {
         assert!(find_all(&t, &long, false).is_empty());
     }
 
-    /// 查询串的上限按折过大小写以后的字符数算：`'İ'` 折成 `i` 加 U+0307 两个字符。
+    /// 查询串的上限按折过大小写以后的码点数算：`'İ'` 折成 `i` 加 U+0307 两个码点。
     #[test]
     fn query_limit_counts_folded_chars() {
         let max = super::MAX_QUERY_CHARS;
@@ -557,6 +557,24 @@ mod tests {
         assert_eq!(find_all(&t, &"İ".repeat(max / 2), false).len(), 2);
         assert_eq!(find_all(&t, &"İ".repeat(max / 2 + 1), true).len(), 1);
         assert!(find_all(&t, &"İ".repeat(max / 2 + 1), false).is_empty());
+    }
+
+    /// 4096 个 4 字节的码点正好 16384 字节，不能被字节数那一关误拒（复查员 ac7 的探针：`>` 改成 `>=`、
+    /// 4 倍改成 3 倍，原来只用 1、2 字节字符的测试都抓不到）。
+    #[test]
+    fn four_byte_chars_at_the_limit() {
+        let max = super::MAX_QUERY_CHARS;
+        let mut c = super::super::tests::config();
+        c.scrollback_bytes = 1 << 30;
+        let mut t = Terminal::new(c);
+        let ch = "\u{1d49c}";
+        assert_eq!(ch.len(), 4);
+        feed(&mut t, &ch.repeat(max + 1));
+        let q = ch.repeat(max);
+        assert_eq!(q.len(), 4 * max);
+        assert_eq!(find_all(&t, &q, true).len(), 2, "区分大小写");
+        assert_eq!(find_all(&t, &q, false).len(), 2, "不区分大小写");
+        assert!(find_all(&t, &ch.repeat(max + 1), true).is_empty());
     }
 
     /// 宽字符的行只出 `cols / 2` 个字符，往后多读和往回退的行数都要按它算（复查员 ac7 的探针）。

@@ -23,8 +23,9 @@ pub struct SearchMatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SearchQuery<'a> {
-    /// 字面量。kelp-vt 里超过 4096 个字符的什么都不匹配（限住每次调用的工作量）。字符数按折过大小写
-    /// 以后算：不区分大小写时 `'İ'` 折成 `i` 加 U+0307，算 2 个。查找栏提示"太长"时要按同一个口径数。
+    /// 字面量。kelp-vt 里超过 4096 个码点（Unicode scalar）的什么都不匹配（限住每次调用的工作量）。
+    /// 码点数按折过大小写以后算：不区分大小写时 `'İ'` 折成 `i` 加 U+0307，算 2 个。Swift 的
+    /// `String.count` 数的是字素簇，不能拿来数；查找栏提示"太长"要用 kelp-core 或 appcore 提供的判断。
     pub text: &'a str,
     /// 区分大小写。不区分时两边都按 `char::to_lowercase` 比较，不做 Unicode 归一化。
     pub case_sensitive: bool,
