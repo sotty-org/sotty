@@ -493,7 +493,7 @@ final class RuntimeTests: XCTestCase {
     }
 
     /// 菜单命令作用的终端窗口是 key window，终端窗口上挂的 sheet 算它的；别的窗口是 key、没有 key
-    /// window 时没有（命令走 app）。
+    /// window 时没有（命令走 app）。终端窗口已经 detach 时命令也走 app。
     func testMenuCommandsGoToTheKeyTerminal() throws {
         let (runtime, controller) = try open()
         defer { runtime.shutdown() }
@@ -518,6 +518,133 @@ final class RuntimeTests: XCTestCase {
         XCTAssertTrue(runtime.validate(id).enabled)
         MenuKeys.keyWindow = { other }
         XCTAssertFalse(runtime.validate(id).enabled)
+
+        // 关窗途中（已经 detach、还在列表里）：校验和命令都走 app，Quit 照样能用、能退出。
+        MenuKeys.keyWindow = { controller.window }
+        controller.detach()
+        XCTAssertTrue(runtime.validate(spec.quit.id).enabled)
+        var quits = 0
+        runtime.terminate = { quits += 1 }
+        runtime.perform(spec.quit.id, isRepeat: false)
+        runtime.tick()
+        let quitBy = Date(timeIntervalSinceNow: 2)
+        while quits == 0 && Date() < quitBy {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        }
+        XCTAssertEqual(quits, 1)
+    }
+
+    // MARK: 多窗口
+
+    /// 菜单项的编号，按标题找。
+    func commandID(_ runtime: Runtime, _ title: String) throws -> UInt32 {
+        let spec = try XCTUnwrap(runtime.menuSpec())
+        var found: UInt32?
+        for case let .command(id, name, _, _) in spec.appItems + spec.menus.flatMap(\.items)
+        where name == title {
+            found = id
+        }
+        return try XCTUnwrap(found, "no \(title) in the menu spec")
+    }
+
+    /// New Window：Rust 在 tick 里发 NEW_WINDOW，Swift 不在派发途中建，下一轮 run loop 才建；带着
+    /// seed 建，Rust 在第一次 set_titlebar 时开 tab。新窗口错开摆在 key 终端窗口的右下方，显示
+    /// （换掉了 present，不真的显示）以后推标题栏几何和尺寸。
+    func testNewWindowOpensACascadedWindowOnTheNextTurn() throws {
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        var presented: [NSWindow] = []
+        runtime.present = { presented.append($0) }
+        controller.window.setFrameTopLeftPoint(NSPoint(x: 200, y: 700))
+        controller.pushGeometry()
+        runtime.start()
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { controller.window }
+        let newWindow = try commandID(runtime, "New Window")
+        let split = try commandID(runtime, "Split Right")
+        XCTAssertTrue(runtime.validate(newWindow).enabled)
+
+        runtime.perform(newWindow, isRepeat: false)
+        runtime.tick()
+        XCTAssertEqual(runtime.windows.count, 1, "not during the dispatch")
+        let openBy = Date(timeIntervalSinceNow: 5)
+        while runtime.windows.count == 1 && Date() < openBy {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        }
+        XCTAssertEqual(runtime.windows.count, 2)
+        let second = try XCTUnwrap(runtime.windows.last)
+        XCTAssertNotNil(second.handle)
+        XCTAssertEqual(presented, [second.window])
+        XCTAssertFalse(second.window.isVisible)
+        XCTAssertEqual(second.window.contentRect(forFrameRect: second.window.frame).size,
+            Runtime.defaultContentSize)
+        XCTAssertGreaterThan(second.window.frame.minX, controller.window.frame.minX)
+        XCTAssertLessThan(second.window.frame.maxY, controller.window.frame.maxY)
+
+        // 新窗口里有 tab：它是 key 时 Split Right 能用。
+        MenuKeys.keyWindow = { second.window }
+        let tabBy = Date(timeIntervalSinceNow: 10)
+        while !runtime.validate(split).enabled && Date() < tabBy {
+            runtime.tick()
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        }
+        XCTAssertTrue(runtime.validate(split).enabled, "the seed opened a tab")
+    }
+
+    /// kelp_window_new 返回 NULL：那个还没显示的窗口关掉（detach），不进列表，不显示。
+    func testANewWindowTheLibraryRefusesIsClosed() throws {
+        let (runtime, _) = try open()
+        defer { runtime.shutdown() }
+        var presented: [NSWindow] = []
+        runtime.present = { presented.append($0) }
+        let windowNew = Runtime.windowNew
+        defer { Runtime.windowNew = windowNew }
+        var refused: TerminalWindowController?
+        Runtime.windowNew = { _, config, ud in
+            XCTAssertEqual(config.pointee.seed, 7)
+            refused = Unmanaged<TerminalWindowController>.fromOpaque(ud).takeUnretainedValue()
+            return nil
+        }
+        runtime.openNewWindow(seed: 7)
+        let window = try XCTUnwrap(refused)
+        XCTAssertEqual(runtime.windows.count, 1)
+        XCTAssertFalse(runtime.windows.contains { $0 === window })
+        XCTAssertNil(window.window.delegate, "detached")
+        XCTAssertEqual(presented, [])
+    }
+
+    /// 红灯：Rust 决定。没有任务在跑、还有别的窗口时直接发 CLOSE_WINDOW：Swift 先 free 再关，从
+    /// 列表里拿掉；它还是 key window 时菜单走 app，Quit 照样能用。最后一个窗口发的是 QUIT。
+    func testClosingOneOfTwoWindowsClosesOnlyIt() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        var quits = 0
+        runtime.terminate = { quits += 1 }
+        let second = try XCTUnwrap(runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        XCTAssertEqual(runtime.windows.count, 2)
+
+        XCTAssertFalse(second.windowShouldClose(second.window))
+        XCTAssertEqual(runtime.windows.count, 1)
+        XCTAssertTrue(runtime.windows.first === controller)
+        XCTAssertNil(second.handle)
+        XCTAssertNil(second.window.delegate)
+        XCTAssertNotNil(controller.handle)
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { second.window }
+        XCTAssertNil(runtime.keyTerminal())
+        XCTAssertTrue(runtime.validate(try XCTUnwrap(runtime.menuSpec()).quit.id).enabled)
+
+        XCTAssertFalse(controller.windowShouldClose(controller.window))
+        let quitBy = Date(timeIntervalSinceNow: 2)
+        while quits == 0 && Date() < quitBy {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        }
+        XCTAssertEqual(quits, 1, "the last window quits")
+        XCTAssertEqual(runtime.windows.count, 1)
     }
 
     // MARK: Native chrome
@@ -533,6 +660,8 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(controller.chrome, .native)
         let chrome = try XCTUnwrap(controller.chromeController)
         let layout = try XCTUnwrap(chrome.layout, "TAB_LAYOUT_CHANGED before kelp_window_new returned")
+        XCTAssertEqual(chrome.toolbar.position, layout.position)
+        XCTAssertFalse(controller.window.toolbar?.items.isEmpty ?? true, "the toolbar has its items")
         XCTAssertGreaterThan(layout.maxWidth, layout.minWidth)
         controller.pushGeometry()
         controller.sidebarChanged(layout.width, true)
@@ -575,6 +704,48 @@ final class RuntimeTests: XCTestCase {
         controller.tabActions.close(second.id)
         XCTAssertEqual(sidebar.snapshot.tabs.map(\.id), [first.id])
         XCTAssertEqual(sidebar.table.numberOfRows, 1)
+    }
+
+    /// 顶部的 tab 条接上真库：开第一个 tab、New Tab、点 tab、点 × 都经 TABS_CHANGED 回到 tab 条。
+    func testTheTopStripFollowsTheLibrary() throws {
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        WindowChrome.preferred = .native
+        let restore = try isolateShell()
+        defer { restore() }
+        let config = dir.appendingPathComponent("config/config.toml")
+        try (String(contentsOf: config, encoding: .utf8) + "[window]\ntab_position = \"top\"\n")
+            .write(to: config, atomically: true, encoding: .utf8)
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        let chrome = try XCTUnwrap(controller.chromeController)
+        XCTAssertEqual(chrome.layout?.position, .top)
+        let strip = chrome.toolbar.tabStrip
+        controller.pushGeometry()
+        runtime.start()
+        func wait(_ what: String, _ done: () -> Bool) {
+            let by = Date(timeIntervalSinceNow: 10)
+            while !done() && Date() < by {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+            }
+            XCTAssertTrue(done(), what)
+        }
+        wait("the first tab") { strip.cells.count == 1 }
+        let first = try XCTUnwrap(strip.cells.first)
+        XCTAssertTrue(first.active)
+        controller.tabActions.new()
+        wait("a second tab, active") { strip.cells.count == 2 && strip.cells[1].active }
+        XCTAssertTrue(strip.cells[0] === first)
+        let press = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: controller.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+            pressure: 1)!
+        first.mouseDown(with: press)
+        wait("the first tab active again") { first.active }
+        strip.cells[1].closeButton.performClick(nil)
+        wait("back to one tab") { strip.cells.count == 1 }
+        XCTAssertTrue(strip.cells[0] === first)
     }
 
     /// 透明背景加模糊：Native 在进全屏的动画一开始（windowWillEnterFullScreen）就报全屏，Rust 退回

@@ -99,6 +99,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
                 close: { [unowned self] in self.tabActions.close($0) },
                 new: { [unowned self] in self.tabActions.new() })
             chromeController = controller
+            // 先装 toolbar 再定内容尺寸：toolbar 让标题栏变高，内容尺寸照样是 contentSize。
+            window.toolbar = controller.toolbar.toolbar
+            window.toolbarStyle = ChromeToolbar.style
             window.contentViewController = controller
             window.setContentSize(contentSize)
         }
@@ -361,7 +364,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) { pushGeometry() }
     func windowDidFailToExitFullScreen(_ window: NSWindow) { pushGeometry() }
 
-    /// 关不关由 Rust 决定：有任务在跑时先问，确认后发 QUIT（第 1 阶段只有一个窗口，关窗就是退出）。
+    /// 关不关由 Rust 决定：有任务在跑时先问，确认后发 CLOSE_WINDOW；是最后一个窗口时发 QUIT。
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard let handle else { return true }
         kelp_window_close_requested(handle)
@@ -433,6 +436,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_BEGIN_TAB_RENAME:
             // 就地改名在第 4a-4 批接上。
             break
+        case KELP_EFFECT_CLOSE_WINDOW:
+            if let runtime { runtime.closeWindow(self) } else { detach() }
         default:
             return false
         }
