@@ -90,8 +90,10 @@ impl Perform for State {
             ([], b'c') => self.full_reset(),
             // DECID：DA1 的旧写法，xterm 和 libghostty 都按 DA1 答。
             ([], b'Z') => self.reply(DA1),
-            ([], b'=') => self.keypad_app = true,
-            ([], b'>') => self.keypad_app = false,
+            // DECKPAM、DECKPNM：和 DECNKM（?66）是同一个状态（xterm 的 MODE_DECKPAM，libghostty 的
+            // keypad_keys）。
+            ([], b'=') => self.modes.set(Mode::KeypadNumeric, true),
+            ([], b'>') => self.modes.set(Mode::KeypadNumeric, false),
             ([i @ (b'(' | b')' | b'*' | b'+')], f) => {
                 let slot = (i - b'(') as usize;
                 self.screen_mut().charsets.g[slot] = Charset::from_final(f);
@@ -575,6 +577,8 @@ impl State {
                 return;
             }
             Mode::SaveCursor => {
+                // 开关状态也记下来，DECRQM ?1048 照它报（和 libghostty 一样）。
+                self.modes.set(mode, on);
                 if on {
                     self.save_cursor()
                 } else {
@@ -678,6 +682,10 @@ impl State {
             Mode::Autowrap,
             Mode::CursorKeys,
             Mode::LeftRightMargins,
+            Mode::ReverseWrap,
+            Mode::ReverseWrapExt,
+            Mode::KeypadNumeric,
+            Mode::CursorBlink,
         ] {
             self.modes.set(m, defaults.get(m));
         }
@@ -722,7 +730,6 @@ impl State {
         self.preceding = None;
         self.scrollback_erased = false;
         self.modify_other_keys = 0;
-        self.keypad_app = false;
         self.mouse_format = super::mouse::Format::X10;
         self.links.clear();
         if let Some(change) = self.status.clear() {
