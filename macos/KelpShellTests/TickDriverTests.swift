@@ -25,12 +25,9 @@ final class TickDriverTests: XCTestCase {
         driver.invalidate()
     }
 
-    /// 在 mode 下跑主 run loop，直到 tick 过或者超时。
-    func runUntilTicked(_ mode: CFRunLoopMode, timeout: TimeInterval = 2) {
-        let deadline = Date(timeIntervalSinceNow: timeout)
-        while ticks == 0 && Date() < deadline {
-            _ = CFRunLoopRunInMode(mode, 0.05, true)
-        }
+    /// 在 mode 下跑主 run loop，直到 tick 过；2 秒还没有就失败。
+    func runUntilTicked(_ mode: CFRunLoopMode, line: UInt = #line) {
+        waitUntil("a tick in \(mode.rawValue)", ticks, timeout: 2, mode: mode, once: true, line: line) { $0 > 0 }
     }
 
     func testSignalTicksWhileTrackingAndInAModalPanel() {

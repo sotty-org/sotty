@@ -1,8 +1,9 @@
 // 顶部的 tab 条（KELP_CHROME_NATIVE，tab 在顶部时放进 toolbar，docs/design/macos-shell.md §3.6 4a-3）：
-// 一格一个 tab，按 TABS_CHANGED 整份替换、按 id 复用格子。点击、×、中键经 TabActions 交给 Rust。
-// 不当第一响应者：点了 tab 以后键盘还在终端里。在格子上按下再拖动是拖窗口：只有一个 tab 时格子占满
-// 整条，标题栏上没有别处可拖（4a-4 做拖动排序时改成多个 tab 时拖动是排序）。pane 拖到 tab 条上
-// 松手变成新 tab（4a-6，PaneDrag.swift），插入的位置画一条竖线。
+// 一格一个 tab，按 TABS_CHANGED 整份替换、按 id 复用格子。点击、×、中键、右键经 TabActions 交给
+// Rust，双击就地改名（TabRename.swift，4a-4）。不当第一响应者：点了 tab 以后键盘还在终端里。在格子
+// 上按下再拖动：有多个 tab 时拖这个 tab（排序、拖进别的窗口、拖出窗口开新窗口，TabDrag.swift）；只有
+// 一个 tab 时拖窗口：格子占满整条，标题栏上没有别处可拖。Ctrl+点击和双击改名的那一下不开始拖。pane
+// 和 tab 拖到 tab 条上松手插在那里（4a-6，PaneDrag.swift），插入的位置画一条竖线。
 
 import AppKit
 
@@ -28,6 +29,8 @@ final class TabStrip: NSView {
     private let content = TabStripContent()
     /// pane 拖过来时插入的位置。不拖时藏着。
     let dropIndicator = TabStripDropIndicator()
+    /// 就地改名。输入框叠在那一格上。
+    let rename = TabRename()
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 120, height: 28))
@@ -46,7 +49,10 @@ final class TabStrip: NSView {
         addSubview(scrollView)
         dropIndicator.isHidden = true
         content.addSubview(dropIndicator)
-        registerForDraggedTypes([PaneDrag.type])
+        content.menuRequested = { [weak self] view, point in self?.actions.barContextMenu(view, point) }
+        rename.commit = { [weak self] in self?.actions.rename($0, $1, $2) }
+        rename.ended = { [weak self] id in self?.cells.first { $0.id == id }?.renaming = false }
+        registerForDraggedTypes([PaneDrag.type, TabDrag.type])
         setAccessibilityElement(true)
         setAccessibilityRole(.tabGroup)
         setAccessibilityLabel("Tabs")
@@ -65,6 +71,7 @@ final class TabStrip: NSView {
     func show(_ new: TabSnapshot) {
         let index = new.tabs.firstIndex { $0.id == new.active }
         let activeMoved = new.active != snapshot.active || index != activeIndex
+        rename.follow(old: snapshot, new: new)
         snapshot = new
         activeIndex = index
         let previous = cells
@@ -91,7 +98,22 @@ final class TabStrip: NSView {
             id: id,
             select: { [weak self] in self?.actions.select($0) },
             close: { [weak self] in self?.actions.close($0) },
-            drag: { [weak self] in self?.dragWindow($0) })
+            drag: { [weak self] in self?.drag(id, from: $0) },
+            showMenu: { [weak self] in self?.actions.contextMenu($0, $1, $2) },
+            rename: { [weak self] in self?.beginRename($0) })
+    }
+
+    /// 在这个 tab 上开始就地改名（双击、BEGIN_TAB_RENAME），预填快照里的标题。tab 不在快照里、
+    /// 或者挂不上时什么也不做。
+    func beginRename(_ id: UInt64) {
+        guard let tab = snapshot.tabs.first(where: { $0.id == id }),
+            let cell = cells.first(where: { $0.id == id })
+        else { return }
+        layoutSubtreeIfNeeded()
+        cell.scrollToVisible(cell.bounds)
+        if rename.begin(tab, in: cell, rect: cell.titleRect, font: cell.title.font ?? .systemFont(ofSize: 0)) {
+            cell.renaming = true
+        }
     }
 
     /// 活动 tab 那一格完整地露出来。
@@ -121,10 +143,15 @@ final class TabStrip: NSView {
             laidOutWidth = bounds.width
             revealActive()
         }
+        // 格子宽度变了：输入框跟着标题的位置。
+        if let id = rename.id, let cell = cells.first(where: { $0.id == id }) {
+            cell.layoutSubtreeIfNeeded()
+            rename.move(to: cell.titleRect)
+        }
     }
 }
 
-// MARK: pane 拖进来
+// MARK: pane、tab 拖进来
 
 extension TabStrip {
     /// 落点插到哪一格（按最后一份快照，0...n）：中线在落点左边的格子有几个。x 是 content 的坐标。
@@ -141,7 +168,7 @@ extension TabStrip {
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard PaneDrag.pane(in: sender) != nil else {
+        guard TabBarDrop(sender) != nil else {
             dropIndicator.isHidden = true
             return []
         }
@@ -155,8 +182,8 @@ extension TabStrip {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         dropIndicator.isHidden = true
-        guard let (pane, from) = PaneDrag.pane(in: sender) else { return false }
-        actions.movePane(pane, dropIndex(sender), from)
+        guard let drop = TabBarDrop(sender) else { return false }
+        drop.perform(actions, at: dropIndex(sender))
         return true
     }
 
@@ -204,10 +231,23 @@ final class TabStripScrollView: NSScrollView {
     }
 }
 
-/// 格子的容器（滚动区的 document view）。原点在左上角；空的地方可以拖窗口。
+/// 格子的容器（滚动区的 document view）。原点在左上角；空的地方可以拖窗口，右键或 Ctrl+点击弹
+/// tab 栏的菜单（格子自己接住格子上的）。
 final class TabStripContent: NSView {
+    /// 右键的 view 和点（view 的坐标）。
+    var menuRequested: @MainActor (NSView, NSPoint) -> Void = { _, _ in }
+
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { true }
+
+    override func rightMouseDown(with event: NSEvent) {
+        menuRequested(self, convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard event.modifierFlags.contains(.control) else { return super.mouseDown(with: event) }
+        menuRequested(self, convert(event.locationInWindow, from: nil))
+    }
 }
 
 /// tab 条上的一格：× 在左边（悬停和活动时显示），状态图标加标题居中，Idle 时没有图标、标题用那块
@@ -234,18 +274,28 @@ final class TabStripCell: NSView {
     private let select: @MainActor (UInt64) -> Void
     private let close: @MainActor (UInt64) -> Void
     private let drag: @MainActor (NSEvent) -> Void
+    private let showMenu: @MainActor (UInt64, NSView, NSPoint) -> Void
+    private let rename: @MainActor (UInt64) -> Void
+    /// 正在就地改名：标题藏起来，输入框叠在它的位置上。
+    var renaming = false {
+        didSet { title.isHidden = renaming }
+    }
     private var tracking: NSTrackingArea?
     /// 这次按下的事件，拖窗口时交出去；拖过一次或者松开以后清掉。
     private var pressed: NSEvent?
 
     init(
         id: UInt64, select: @escaping @MainActor (UInt64) -> Void,
-        close: @escaping @MainActor (UInt64) -> Void, drag: @escaping @MainActor (NSEvent) -> Void
+        close: @escaping @MainActor (UInt64) -> Void, drag: @escaping @MainActor (NSEvent) -> Void,
+        showMenu: @escaping @MainActor (UInt64, NSView, NSPoint) -> Void = { _, _, _ in },
+        rename: @escaping @MainActor (UInt64) -> Void = { _ in }
     ) {
         self.id = id
         self.select = select
         self.close = close
         self.drag = drag
+        self.showMenu = showMenu
+        self.rename = rename
         let image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Tab")?
             .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
         closeButton = NSButton(image: image ?? NSImage(), target: nil, action: nil)
@@ -339,10 +389,34 @@ final class TabStripCell: NSView {
     /// 窗口不在前面时点 tab 也直接切过去。
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    /// 按下就选 tab。双击不缩放窗口（留给以后的改名）。
+    /// 改名时输入框放在哪里：× 和右边对称的空白之间，整格高（点，原点在左上角）。
+    var titleRect: NSRect {
+        NSRect(x: Self.inset, y: 0, width: max(0, bounds.width - 2 * Self.inset), height: bounds.height)
+    }
+
+    /// 按下就选 tab。双击改名，不缩放窗口；Ctrl+点击和右键一样弹菜单，不选 tab。
     override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            openMenu(event)
+            return
+        }
         pressed = event
         select(id)
+        if event.clickCount == 2 {
+            // 第二下按下就开始编辑，接着拖动不拖窗口。
+            pressed = nil
+            rename(id)
+        }
+    }
+
+    /// 右键：菜单作用在这个 tab 上，不切过去（和 Safari 一样）。
+    override func rightMouseDown(with event: NSEvent) {
+        openMenu(event)
+    }
+
+    private func openMenu(_ event: NSEvent) {
+        pressed = nil
+        showMenu(id, self, convert(event.locationInWindow, from: nil))
     }
 
     /// 拖过阈值时拖窗口，交出按下时的事件：窗口从按下的那一点跟着指针走。

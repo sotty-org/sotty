@@ -1257,6 +1257,50 @@ render-bench lock --mb 256 --cols 400 --rows 120 --font-size 10 --offscreen 4800
 - 出帧时吞吐量和基线在噪声范围内，主线程每秒 120 次取快照没有拖慢解析。
 - 结论：在 load 6–7 下，拿锁等待 p99 大多在 0.16 ms 以内，偶发的 5–10 ms 都来自调度（PTY 线程持锁时被挤下 CPU，或者主线程唤醒晚了），不是解析持锁太久。按 64 KB 分块的设计不需要改。
 
+#### 9.1.1 CPU 满载时（2026-10-22/23）
+
+问题：CPU 被占满时，主线程（user-interactive）会不会因为等 default QoS 的 PTY 线程而拿锁很久（优先级反转）。判定标准（orchestrator 定）：拿锁 p99 ≤ 1 ms、最长 ≤ 4 ms，吞吐不低于现状的 90%，主线程被挤下 CPU 不增加。
+
+bench 的选项（`render-bench lock`，带 `--features lock-stats`）：
+- `--load N` 另起 N 个 default QoS 的忙线程；
+- `--pty-qos initiated|interactive` 用 override 抬 PTY 线程。合进 C 以后 PTY 线程自己就是 user-initiated，`--pty-qos default` 的意思是"不另外抬"，下表的 A 组（PTY 线程是 default QoS）用现在的 bench 已经复现不了；
+- `--lease narrow` 打开 kelp-term 的实验开关，PTY 线程要拿数据锁时才占 lease；
+- `--role app|cli` 设进程的 task role。
+
+JSON 里有：
+- 主线程拿锁拆开的两段：等 lease、等数据锁；
+- 主线程晚醒和被挤下 CPU 的时长；
+- PTY 线程占 lease 的时长（`*_lease_*`）；
+- 三类线程实际的调度优先级（`main_pri`、`pty_pri`、`load_pri`）。
+
+- 【实测】从终端或 agent 起的进程，task role 是 unspecified：user-initiated、user-interactive 都被压在 default 的优先级 31 上，设置的调用照样返回成功。进程自己设成 `TASK_FOREGROUND_APPLICATION` 以后，default、user-initiated、user-interactive 分别是 31、37、47。前两轮没设 role，三类线程的优先级全一样，作废。`--role app` 是默认值。
+- 【实测】第 3 轮：load 5，512 MB，每组 5 次有效，每轮组的顺序随机。开跑前其他进程 < 4 核，跑的过程中超过 6 核就作废重跑。拿锁 p99 / 最长（ms），以及同一轮内的出帧吞吐比：
+
+| 组 | 优先级 主 / PTY / 忙 | 拿锁 p99 | 拿锁最长 | 吞吐比（同一轮内） |
+|---|---|---|---|---|
+| A0 不加负载 | 47 / 31 / — | 0.10–5.54 | 0.12–42.85 | — |
+| A 现状 | 47 / 31 / 31 | 0.38–10.12 | 0.45–12.44 | 1 |
+| B PTY interactive | 47 / 47 / 31 | 0.08–30.02 | 0.09–67.52 | 0.63–1.28 |
+| C PTY initiated | 47 / 37 / 31 | 0.09–1.09 | 0.16–30.02 | 0.89–1.18 |
+| E narrow lease | 47 / 31 / 31 | 0.31–3.27 | 0.83–10.01 | 0.86–1.09 |
+| A-cli 从终端起 | 31 / 31 / 31 | 0.48–60.05 | 0.52–70.07 | 1 |
+| E-cli | 31 / 31 / 31 | 0.47–9.07 | 0.53–17.04 | 0.99–1.34 |
+
+  - 没有一组 5 次都达标。不开忙线程的 A0 也有一次 42.85 ms。长等待几乎都在 10 ms 的整数倍附近。
+  - 没有长尾的轮次里，拿锁 p99：A 0.38–0.45 ms，B、C 0.08–0.11 ms；PTY 占 lease 的 p99：A 0.46 ms，B、C 0.14–0.15 ms。
+  - E 在 app role 下和 A 比没有稳定的差别（同一轮内 Δp99：−6.85 到 +1.93 ms）。在 cli 下，A-cli 坏的 3 轮里 E-cli 低 20–51 ms。
+- 【推断】app role 下长尾来自机器上别的负载（A0 也有），不是优先级反转；拿锁最长 ≤ 4 ms 这一条在这台机器上分不出各组。cli 下主线程和其他线程同优先级，主线程自己就晚醒 40–60 ms。
+- 【事实·源码】parking_lot 0.12.5 / parking_lot_core 0.9.12 在 macOS 上用每个线程自己的 `pthread_cond` 停车。内核不知道锁在谁手里，所以没有把等待者的优先级推给持锁线程。放锁默认不公平，离上次公平放锁 0–1 ms（随机）以后才直接交给被唤醒的线程。
+- 决定（orchestrator，2026-10-23）：
+  - 选 C：PTY 线程在 macOS 上起来就设 user-initiated（kelp-term `io.rs` 的 `set_pty_thread_qos`），比主线程低，不会和主线程抢。
+  - E 留在 `lock-stats` 的开关后面。
+  - 不换锁（os_unfair_lock）。
+  - Kelp 要不要自己设前台 role，等用户量完真实 Kelp 的 role 再定：从终端 `cargo run` 起的 Kelp 如果也是 31，C 在那里不生效。
+- 【实测】C 有没有让打字和 cat 变慢：release 的 kelp-ffi frame_bench 无窗口自检，A（不设）、C 各 5 次，顺序随机。
+  - 打字回显 p50：从终端起 A 10.2–12.6 ms、C 10.3–10.5 ms；前台 app role A 9.3–9.6 ms、C 9.4–9.5 ms。
+  - 固定时间窗里 cat 解析的量：从终端起 A 279–343 MB、C 306–350 MB；前台 app role A 240–352 MB、C 273–336 MB。cat 的噪声在 ±10% 上下，"没变慢"只能说到这个精度。
+  - 测量条件：frame_bench 是开着 `lock-stats` 编的（kelp-ffi 的 dev-dependency 打开了它），A、C 两边都带着持锁记录的开销；外部负载低于 4 核才开跑，所以这组数只说明不忙的时候没有变慢。满载时的好处来自第 3 轮，第 3 轮是用 override 抬的 PTY 线程，不是 `set_pty_thread_qos` 这条路径。
+
 ## 10. 不依赖接口、可以先动手的部分
 
 【已完成，留作记录】文件实际的位置以 §1 为准。按 orchestrator 的安排，接口 crate 定下来之前，先在 `dev/kelp-render` worktree 里做：

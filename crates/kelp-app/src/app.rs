@@ -844,6 +844,8 @@ impl App {
             | WindowEffect::TabLayoutChanged(_)
             | WindowEffect::BeginTabRename(_)
             | WindowEffect::BeginPaneDrag { .. } => {}
+            // winit 前端不发系统通知（只跳 Dock 图标）。
+            WindowEffect::AgentNotify { .. } => {}
             // 只有一个窗口时 Session 发 Quit，不发这个。
             WindowEffect::Close => debug!("close window ignored"),
         }

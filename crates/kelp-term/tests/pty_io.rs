@@ -316,6 +316,41 @@ fn foreground_probe_sees_child_process_group() {
     run.wait_exit();
 }
 
+/// macOS 上 PTY 线程是 user-initiated；起它的线程（这里是测试线程，app 里是主线程）的 QoS 不变。
+#[cfg(target_os = "macos")]
+#[test]
+fn the_pty_thread_runs_at_user_initiated() {
+    use std::os::unix::thread::JoinHandleExt;
+    // qos_class_t 没有实现 PartialEq，按数值比。
+    const INITIATED: u32 = libc::qos_class_t::QOS_CLASS_USER_INITIATED as u32;
+    fn qos(thread: libc::pthread_t) -> u32 {
+        let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+        let mut relative = 0;
+        // SAFETY: thread 是活着的线程，两个出参都有效。
+        let rc = unsafe { libc::pthread_get_qos_class_np(thread, &mut class, &mut relative) };
+        assert_eq!(rc, 0);
+        class as u32
+    }
+    // SAFETY: 取本线程的句柄。
+    let me = unsafe { libc::pthread_self() };
+    let before = qos(me);
+    assert_ne!(before, INITIATED);
+
+    let run = spawn_sh("sleep 30", &[]);
+    // 线程一起来就设，设之前读到的是 unspecified，等它设好。
+    let deadline = Instant::now() + TIMEOUT;
+    while qos(run.thread.as_pthread_t()) != INITIATED {
+        assert!(
+            Instant::now() < deadline,
+            "the PTY thread never became user-initiated"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(qos(me), before);
+    run.sender.send(PtyMsg::Shutdown).unwrap();
+    run.thread.join().expect("io thread panicked");
+}
+
 #[test]
 fn shutdown_hangs_up_child_and_joins() {
     let run = spawn_sh("sleep 30", &[]);
