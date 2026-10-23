@@ -1522,6 +1522,13 @@ impl Session {
         }
         ws.tabs.close(tab);
         let left = ws.tabs.len();
+        // pane 的 view 是原来窗口的 GPU 建的，见 [`Pane::moved_to_window`]。
+        let moved = self.panes.tree(tab).map(PaneTree::panes);
+        for id in moved.unwrap_or_default() {
+            if let Some(pane) = self.panes.get_mut(id) {
+                pane.moved_to_window();
+            }
+        }
         let Some(ws) = self.windows.get_mut(dst) else {
             return;
         };
@@ -1611,6 +1618,9 @@ impl Session {
             return;
         };
         moved.set_custom_title(None);
+        if src != dst {
+            moved.moved_to_window();
+        }
         // 同一个窗口里从活动 tab 拆出来时，原来的 tab 接着就退到后面：不给接过焦点的 pane 报
         // 获得焦点（Pane::focus 每次都报给程序，不看状态），切 tab 时也不报它失去焦点。
         let stays_in_front = src != dst || !was_active;
@@ -16247,6 +16257,42 @@ mod tests {
             "{seen:?}"
         );
         assert!(!seen.iter().any(|e| e.contains("Quit")), "{seen:?}");
+    }
+
+    /// 每个窗口有自己的 GPU device：tab、pane 挪到别的窗口以后，它们的 view 要在新窗口里重建，
+    /// 不然画新窗口时 wgpu 报 "Cannot get BufferId…" panic（复查员 ac7 发现）。两个窗口一样大，
+    /// 行列数不变，不会因为 resize 碰巧重建。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn panes_moved_to_another_window_draw_there() {
+        let clip = clipboard();
+        let app = session(&clip, Arc::new(NoWake));
+        // 和 attach 接的 WIN2 一样大
+        let mut h = offscreen_with(app, (800, 500), 2.0, ChromeMode::Native);
+        h.app.set_can_open_windows(true);
+        h.app.started = true;
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let c = split_fake(&mut h.app, b.tab, "exec sleep 30");
+        let draw_both = |h: &mut Offscreen| {
+            drain(&mut h.app, |_| {});
+            h.app.frame(WIN);
+            h.app.frame(WIN2);
+        };
+        draw_both(&mut h);
+
+        // 整个 tab（两个 pane）挪过去
+        h.app.tab_move_to_window(WIN2, b.tab, 0);
+        assert_eq!(h.app.windows.of_tab(b.tab), Some(WIN2));
+        draw_both(&mut h);
+
+        // 一个 pane 挪回来，成为新 tab
+        h.app.pane_move_to_tab(WIN, c.pane, 99);
+        let back = h.app.panes.tab_of(c.pane).unwrap();
+        assert_eq!(h.app.windows.of_tab(back), Some(WIN));
+        assert_eq!(h.app.windows.of_tab(a.tab), Some(WIN));
+        draw_both(&mut h);
     }
 
     /// 终端区的右键菜单：tab 有两个以上 pane 时 Move Pane to New Tab 可用，选了拆焦点 pane。
