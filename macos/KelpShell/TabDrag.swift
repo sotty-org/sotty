@@ -136,8 +136,20 @@ extension TerminalWindowController {
     /// 测试换掉：测试的窗口都不显示。
     static var isOnScreen: (NSWindow) -> Bool = { $0.isVisible }
 
-    /// 屏幕上这一点最上面的窗口是哪个进程的，没有窗口或拿不到时 nil（ownerOfTopWindow）。测试换掉。
-    static var topWindowOwner: (NSPoint) -> pid_t? = { ownerOfTopWindow(at: $0) }
+    /// 落点上最上面的窗口是谁的。
+    enum TopWindow: Equatable {
+        /// 本进程的（终端窗口、拖动图像或别的）。
+        case kelp
+        /// 别的 app 的。
+        case otherApp
+        /// 没有窗口（桌面）。
+        case nothing
+        /// 找不出来：往下找到了上限，或者窗口号兜圈。
+        case unknown
+    }
+
+    /// 屏幕上这一点最上面的窗口是谁的（ownerOfTopWindow）。测试换掉。
+    static var topWindowOwner: (NSPoint) -> TopWindow = { ownerOfTopWindow(at: $0) }
 
     /// 这一点上、below 号窗口下面最上面的窗口号（below 是 0 时从最上面找），没有时 0。按"在这一点按下
     /// 鼠标会点到哪个窗口"算（windowNumber(at:)，【推断】能点穿的浮层不算）。测试换掉。
@@ -159,29 +171,40 @@ extension TerminalWindowController {
         return (owner, layer)
     }
 
-    /// 这一点最上面的窗口是哪个进程的。别的进程的、层级不低于拖动层（kCGDraggingWindowLevel，
-    /// CGWindowLevel.h，500）的窗口跳过，往下找：拖动图像不管归哪个进程，都不当成盖在落点上的别的 app。
-    /// 本进程的拖动图像不跳：dropsOnKelp 对本进程的窗口照 frame 判断。最多找 8 层，防着窗口号兜圈。
-    static func ownerOfTopWindow(at point: NSPoint) -> pid_t? {
+    /// 这一点最上面的窗口是谁的。跳过、往下找的有两种：别的进程的、层级不低于拖动层
+    /// （kCGDraggingWindowLevel，CGWindowLevel.h，500）的窗口，这样拖动图像不管归哪个进程，都不当成
+    /// 盖在落点上的别的 app；查不到主人和层级的窗口，当它已经没了（比如拖动图像正在收起）。本进程的
+    /// 拖动图像不跳：dropsOnKelp 对本进程的窗口照 frame 判断。跳完下面没有窗口了，就是 nothing。最多看
+    /// maxDepth 层；到了上限或者窗口号兜圈是 unknown，dropsOnKelp 也照 frame 判断：判不出时宁可取消这次
+    /// 拖动（重拖一次就行），不误开新窗口（还得把 tab 拖回去）。
+    static func ownerOfTopWindow(at point: NSPoint) -> TopWindow {
         let dragging = CGWindowLevelForKey(.draggingWindow)
         var number = windowBelow(point, 0)
-        for _ in 0..<8 {
-            guard number > 0, let info = windowInfo(number) else { return nil }
-            guard info.owner != getpid(), info.layer >= dragging else { return info.owner }
+        for _ in 0..<maxDepth {
+            guard number > 0 else { return .nothing }
+            if let info = windowInfo(number) {
+                if info.owner == getpid() { return .kelp }
+                if info.layer < dragging { return .otherApp }
+            }
             let next = windowBelow(point, number)
-            guard next != number else { return nil }
+            guard next != number else { return .unknown }
             number = next
         }
-        return nil
+        return .unknown
     }
+
+    /// ownerOfTopWindow 最多看几层。
+    static let maxDepth = 8
 
     /// 松手的地方算不算落在 Kelp 上（算的话不开新窗口）。最上面的窗口是别的 app 的、或者没有窗口：
     /// 不算。是本进程的：不管是终端窗口、拖动图像（【待验证】松手时它还在不在落点上）还是别的窗口，
     /// 都按 frame 看落点在不在某个显示着的终端窗口里。这样不论拖动图像算不算最上面的窗口，松在自己的
     /// 终端区上都不开新窗口。
     static func dropsOnKelp(_ point: NSPoint, _ windows: [TerminalWindowController]) -> Bool {
-        guard topWindowOwner(point) == getpid() else { return false }
-        return windows.contains { isOnScreen($0.window) && $0.window.frame.contains(point) }
+        switch topWindowOwner(point) {
+        case .otherApp, .nothing: false
+        case .kelp, .unknown: windows.contains { isOnScreen($0.window) && $0.window.frame.contains(point) }
+        }
     }
 
     /// 这个窗口的 tab 条或侧栏开始拖 tab：拖动结束前 Runtime 留着这个控制器（tab 拖进别的窗口可能

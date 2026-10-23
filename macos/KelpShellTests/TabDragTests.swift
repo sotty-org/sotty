@@ -200,24 +200,27 @@ final class TabDragTests: XCTestCase {
         terminal.window.setFrameOrigin(NSPoint(x: 100, y: 100))
         let inside = NSPoint(x: terminal.window.frame.midX, y: terminal.window.frame.midY)
         let outside = NSPoint(x: terminal.window.frame.maxX + 50, y: inside.y)
-        var owner: pid_t?
+        var owner = TerminalWindowController.TopWindow.kelp
         var shown = true
         TerminalWindowController.topWindowOwner = { _ in owner }
         TerminalWindowController.isOnScreen = { _ in shown }
         func onKelp(_ point: NSPoint) -> Bool { TerminalWindowController.dropsOnKelp(point, [terminal]) }
-        owner = getpid()
         XCTAssertTrue(onKelp(inside), "our window on top, inside a terminal")
         XCTAssertFalse(onKelp(outside), "our window on top (the drag image), outside every terminal")
         shown = false
         XCTAssertFalse(onKelp(inside), "a terminal that is not shown")
         shown = true
-        owner = 424_242
+        owner = .unknown
+        XCTAssertTrue(onKelp(inside), "unknown falls back to the frame")
+        XCTAssertFalse(onKelp(outside))
+        owner = .otherApp
         XCTAssertFalse(onKelp(inside), "another app's window over the terminal")
-        owner = nil
+        owner = .nothing
         XCTAssertFalse(onKelp(inside), "no window")
     }
 
-    /// 最上面窗口的主人：别的进程在拖动层（500）以上的窗口跳过，往下找；本进程的不跳。
+    /// 最上面窗口的主人：别的进程在拖动层（500）以上的窗口、查不到的窗口跳过，往下找；本进程的不跳。
+    /// 跳完下面没有窗口是 nothing；看满 maxDepth 层或者兜圈是 unknown。
     func testTheTopWindowOwnerSkipsAnotherProcesssDragImage() {
         let saved = (TerminalWindowController.windowBelow, TerminalWindowController.windowInfo)
         defer { (TerminalWindowController.windowBelow, TerminalWindowController.windowInfo) = saved }
@@ -225,40 +228,52 @@ final class TabDragTests: XCTestCase {
         let other: pid_t = 424_242
         let dragging = CGWindowLevelForKey(.draggingWindow)
         XCTAssertEqual(dragging, 500)
-        // 从上到下的窗口：号码、主人、层级。
-        var stack: [(number: Int, owner: pid_t, layer: Int32)] = []
+        XCTAssertEqual(TerminalWindowController.maxDepth, 8)
+        // 从上到下的窗口：号码、主人（nil 是查不到）、层级。号码就是 1、2、3……
+        var stack: [(owner: pid_t?, layer: Int32)] = []
         var asked: [Int] = []
         TerminalWindowController.windowBelow = { _, below in
             asked.append(below)
-            guard below != 0 else { return stack.first?.number ?? 0 }
-            guard let i = stack.firstIndex(where: { $0.number == below }), i + 1 < stack.count else { return 0 }
-            return stack[i + 1].number
+            return below < stack.count ? below + 1 : 0
         }
         TerminalWindowController.windowInfo = { number in
-            stack.first { $0.number == number }.map { ($0.owner, $0.layer) }
+            guard (1...stack.count).contains(number), let owner = stack[number - 1].owner else { return nil }
+            return (owner, stack[number - 1].layer)
         }
-        func owner() -> pid_t? { TerminalWindowController.ownerOfTopWindow(at: .zero) }
-        XCTAssertNil(owner(), "no window")
-        stack = [(1, me, 0)]
-        XCTAssertEqual(owner(), me)
-        stack = [(1, other, 0), (2, me, 0)]
-        XCTAssertEqual(owner(), other, "another app's window")
-        stack = [(1, other, dragging), (2, me, 0)]
-        XCTAssertEqual(owner(), me, "another process's drag image over our terminal")
-        stack = [(1, other, dragging + 1), (2, other, 0), (3, me, 0)]
-        XCTAssertEqual(owner(), other, "a drag image over another app")
-        stack = [(1, other, dragging)]
-        XCTAssertNil(owner(), "a drag image over the desktop")
-        stack = [(1, me, dragging), (2, other, 0)]
+        func top() -> TerminalWindowController.TopWindow {
+            TerminalWindowController.ownerOfTopWindow(at: .zero)
+        }
+        XCTAssertEqual(top(), .nothing, "no window")
+        stack = [(me, 0)]
+        XCTAssertEqual(top(), .kelp)
+        stack = [(other, 0), (me, 0)]
+        XCTAssertEqual(top(), .otherApp, "another app's window")
+        stack = [(other, dragging), (me, 0)]
+        XCTAssertEqual(top(), .kelp, "another process's drag image over our terminal")
+        stack = [(other, dragging + 1), (other, 0), (me, 0)]
+        XCTAssertEqual(top(), .otherApp, "a drag image over another app")
+        stack = [(other, dragging)]
+        XCTAssertEqual(top(), .nothing, "a drag image over the desktop")
+        stack = [(me, dragging), (other, 0)]
         asked = []
-        XCTAssertEqual(owner(), me, "our own drag image is not skipped")
+        XCTAssertEqual(top(), .kelp, "our own drag image is not skipped")
         XCTAssertEqual(asked, [0])
-        stack = [(1, other, dragging - 1), (2, me, 0)]
-        XCTAssertEqual(owner(), other, "below the drag level")
+        stack = [(other, dragging - 1), (me, 0)]
+        XCTAssertEqual(top(), .otherApp, "below the drag level")
+        stack = [(nil, 0), (me, 0)]
+        XCTAssertEqual(top(), .kelp, "a window that went away")
+        stack = [(nil, 0)]
+        XCTAssertEqual(top(), .nothing, "only a window that went away")
+        stack = Array(repeating: (other, dragging), count: 7) + [(me, 0)]
+        XCTAssertEqual(top(), .kelp, "the eighth window")
+        stack = Array(repeating: (other, dragging), count: 9)
+        XCTAssertEqual(top(), .unknown, "nine drag images")
+        stack = Array(repeating: (other, dragging), count: 8) + [(me, 0)]
+        XCTAssertEqual(top(), .unknown, "past the depth")
         // 窗口号兜圈：下一层还是自己。
         TerminalWindowController.windowBelow = { _, _ in 1 }
-        stack = [(1, other, dragging)]
-        XCTAssertNil(owner(), "a loop")
+        stack = [(other, dragging)]
+        XCTAssertEqual(top(), .unknown, "a loop")
     }
 
     // MARK: 接 tab
