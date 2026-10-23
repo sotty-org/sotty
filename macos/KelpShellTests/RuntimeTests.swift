@@ -1133,6 +1133,89 @@ final class RuntimeTests: XCTestCase {
         XCTAssertTrue(strip.cells[0] === first)
     }
 
+    /// 原生 tab 栏的右键菜单和改名接上真库：右键 tab，Rust 发 anchor 为 SAVED 的 POPUP_MENU，下一轮
+    /// 弹在右键的格子和点上（popUp 换成记录，不真的弹）；选菜单里的 Rename Tab，Rust 发
+    /// BEGIN_TAB_RENAME，那一格进入编辑；提交以后 TABS_CHANGED 带回新标题。空白处的菜单同样弹在记下
+    /// 的位置。
+    func testTabMenusAndRenameReachTheLibrary() throws {
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        WindowChrome.preferred = .native
+        let restore = try isolateShell()
+        defer { restore() }
+        let config = dir.appendingPathComponent("config/config.toml")
+        try (String(contentsOf: config, encoding: .utf8) + "[window]\ntab_position = \"top\"\n")
+            .write(to: config, atomically: true, encoding: .utf8)
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        var popUps: [(menu: NSMenu, point: NSPoint, view: NSView)] = []
+        controller.popUp = { popUps.append(($0, $1, $2)) }
+        let strip = try XCTUnwrap(controller.chromeController).toolbar.tabStrip
+        controller.pushGeometry()
+        runtime.start()
+        waitUntil("the first tab", strip.cells.count) { $0 == 1 }
+        let cell = try XCTUnwrap(strip.cells.first)
+
+        controller.tabActions.contextMenu(cell.id, cell, NSPoint(x: 12, y: 3))
+        XCTAssertTrue(popUps.isEmpty, "not inside the dispatch")
+        XCTAssertNil(controller.menuAnchor, "kept only during the call")
+        waitUntil("the tab menu", popUps.count) { $0 == 1 }
+        let menu = try XCTUnwrap(popUps.first)
+        XCTAssertTrue(menu.view === cell)
+        XCTAssertEqual(menu.point, NSPoint(x: 12, y: 3))
+        let rename = try XCTUnwrap(menu.menu.items.firstIndex { $0.title == "Rename Tab" })
+        // 和用户选了这一项一样。
+        menu.menu.performActionForItem(at: rename)
+        waitUntil("editing the tab", strip.rename.id) { $0 == cell.id }
+        let field = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSTextField }.first { $0 !== cell.title })
+        // shell 起来以后标题会变（比如变成目录）：预填的是开始编辑时快照里的标题。
+        XCTAssertEqual(field.stringValue, strip.snapshot.tabs.first?.title)
+        XCTAssertTrue(cell.title.isHidden)
+        controller.window.sendEvent(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: controller.window.windowNumber, context: nil, characters: "x",
+                charactersIgnoringModifiers: "x", isARepeat: false, keyCode: 7)!)
+        strip.rename.commitNow()
+        waitUntil("the new title", cell.title.stringValue) { $0 == "x" }
+        XCTAssertFalse(cell.title.isHidden)
+        XCTAssertNil(field.superview)
+
+        controller.tabActions.barContextMenu(strip, NSPoint(x: 300, y: 4))
+        waitUntil("the tab bar menu", popUps.count) { $0 == 2 }
+        XCTAssertTrue(popUps[1].view === strip)
+        XCTAssertEqual(popUps[1].point, NSPoint(x: 300, y: 4))
+        XCTAssertFalse(popUps[1].menu.items.isEmpty)
+
+        // SAVED 却没有记下位置（不经 tabActions 调的）：不弹。等的就是什么都没发生，转满这段时间。
+        kelp_tab_context_menu(try XCTUnwrap(controller.handle), cell.id)
+        for _ in 0..<5 { _ = CFRunLoopRunInMode(.defaultMode, 0.05, false) }
+        XCTAssertEqual(popUps.count, 2)
+
+        // 终端区的右键（anchor 为 VIEW）：弹在终端 view 上按下的地方。
+        let view = controller.view
+        let inside = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+        for type in [NSEvent.EventType.rightMouseDown, .rightMouseUp] {
+            let made = try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: type, location: view.convert(inside, to: nil), modifierFlags: [],
+                    timestamp: 0, windowNumber: controller.window.windowNumber, context: nil,
+                    eventNumber: 0, clickCount: 1, pressure: 1))
+            // mouseEvent 给不了按键号（总是 0，算左键）：经 CGEvent 改成右键再转回来。只在进程里建，
+            // 不投递。
+            let cg = try XCTUnwrap(made.cgEvent)
+            cg.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+            let event = try XCTUnwrap(NSEvent(cgEvent: cg))
+            XCTAssertEqual(event.buttonNumber, 1)
+            if type == .rightMouseDown { view.rightMouseDown(with: event) } else { view.rightMouseUp(with: event) }
+        }
+        waitUntil("the terminal menu", popUps.count) { $0 == 3 }
+        XCTAssertTrue(popUps.last?.view === view)
+        XCTAssertEqual(popUps.last?.point.x ?? 0, inside.x, accuracy: 1)
+        XCTAssertEqual(popUps.last?.point.y ?? 0, inside.y, accuracy: 1)
+    }
+
     /// wgpu 画的就是 makeBackingLayer 建的那个 CAMetalLayer：不透明背景时它是 opaque（合成器可以跳过
     /// 混合），透明背景时不是。Rust 侧 surface_layer.rs 测了各种切换，这里只看 Swift 交过去的 layer。
     func testTheMetalLayerIsOpaqueOnlyWithAnOpaqueBackground() throws {

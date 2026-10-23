@@ -26,12 +26,7 @@ final class ContextMenu: NSMenu {
     @available(*, unavailable)
     required init(coder: NSCoder) { fatalError("not used") }
 
-    /// 在 view 上弹出，菜单的左上角放在 (x, y)：点，原点在 view 左上角。菜单关掉以后才返回。
-    func popUp(in view: NSView, x: CGFloat, y: CGFloat) {
-        popUp(positioning: nil, at: Self.location(in: view, x: x, y: y), in: view)
-    }
-
-    /// (x, y)（原点在 view 看得见的左上角）换成 view 的坐标。
+    /// (x, y)（原点在 view 看得见的左上角）换成 view 的坐标：菜单的左上角放在这里。
     static func location(in view: NSView, x: CGFloat, y: CGFloat) -> NSPoint {
         let b = view.bounds
         return NSPoint(x: b.minX + x, y: view.isFlipped ? b.minY + y : b.maxY - y)
