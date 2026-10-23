@@ -664,8 +664,9 @@ impl Windows {
 enum Seed {
     /// 开一个 tab，工作目录是这个；None 时用主目录。
     Cwd(Option<PathBuf>),
-    /// 把这个 tab 挪过来，不另开 tab。用掉之前 tab 一直在原来的窗口里。
-    Tab(TabId),
+    /// 把这个 tab 挪过来，不另开 tab。用掉之前 tab 一直在原来的窗口 `from` 里；新窗口出来时
+    /// 它已经不在 `from` 里（关了，或者被拖进了别的窗口）就不去抢，当作没有 seed。
+    Tab { tab: TabId, from: WindowId },
 }
 
 /// 同时等着建窗口的 seed 最多几个；超过 [`SEED_TTL`] 没用掉的丢掉。前端建窗口一直失败时，
@@ -1508,7 +1509,9 @@ impl Session {
         if left == 0 {
             self.window_emptied(src);
         } else if was_active {
-            self.tab_switched(src, Some(tab));
+            // 不把 tab 当作 previous 传：它的焦点上面按 dst 报过了，再报一次失去焦点是重复的
+            // （它的组字、手势在开头已经清掉）。
+            self.tab_switched(src, None);
         } else {
             self.redraw(src);
         }
@@ -3751,6 +3754,19 @@ impl Session {
         let to = to.min(w.tabs.len() - 1);
         if w.tabs.move_tab(from, to) {
             self.redraw(win);
+        }
+    }
+
+    /// tab 拖到原生 tab 栏或侧栏上松手（`kelp_tab_move_to_window`）：挪到 `win` 的第 `index`
+    /// 格，见 [`Session::move_tab`]。tab 可以在别的窗口里；同一个窗口里就是排序，活动 tab 不变。
+    /// `win` 正在关、不是 Native 或者 tab 不认识时什么也不做，记 debug。
+    pub fn tab_move_to_window(&mut self, win: WindowId, tab: TabId, index: usize) {
+        if self.closing(win) {
+            debug!("{tab:?} dropped on {win:?}, which is closing; not moved");
+            return;
+        }
+        if self.native_call(win, "move a tab") {
+            self.move_tab(tab, win, index);
         }
     }
 
@@ -6432,8 +6448,8 @@ impl Session {
     }
 
     /// 新窗口第一次定下网格、还没有 tab：按 seed 开一个 tab，或者把 seed 里的 tab 挪过来。
-    /// 没有 seed（前端自己开的窗口、seed 已经过期）或者那个 tab 已经关了时，开一个工作目录
-    /// 在主目录的 tab。
+    /// 没有 seed（前端自己开的窗口、seed 已经过期）、那个 tab 已经关了或者已经不在登记时的窗口
+    /// 里时，开一个工作目录在主目录的 tab。
     fn fill_new_window(&mut self, win: WindowId) {
         let Some(ws) = self.windows.get_mut(win) else {
             return;
@@ -6442,11 +6458,15 @@ impl Session {
             return;
         }
         match ws.seed.take() {
-            Some(Seed::Tab(tab)) if self.windows.of_tab(tab).is_some() => {
+            Some(Seed::Tab { tab, from }) if self.windows.of_tab(tab) == Some(from) => {
                 self.move_tab(tab, win, 0);
             }
             Some(Seed::Cwd(cwd)) => self.open_tab_in(win, None, cwd),
-            Some(Seed::Tab(_)) | None => self.open_tab_in(win, None, None),
+            Some(Seed::Tab { tab, .. }) => {
+                debug!("{tab:?} left its window before the new one opened; opening a new tab");
+                self.open_tab_in(win, None, None);
+            }
+            None => self.open_tab_in(win, None, None),
         }
     }
 
@@ -6501,14 +6521,32 @@ impl Session {
         self.window_seeds.remove(&id);
     }
 
-    /// 把 `tab` 拖出窗口、开一个新窗口放它（4a-6 的跨窗口拖放）：登记 seed，新窗口出来时把
-    /// tab 挪过去，不另开 tab。用掉之前 tab 留在原来的窗口里。
-    pub fn move_tab_to_new_window(&mut self, tab: TabId) {
-        if self.windows.of_tab(tab).is_none() {
-            debug!("{tab:?} is not in any window; no window opened");
+    /// `win` 的 tab 拖出窗口、松在所有窗口外面（`kelp_tab_move_to_new_window`）：登记 seed，
+    /// 发 NEW_WINDOW，新窗口第一次定下网格时把 tab 挪过去，不另开 tab。用掉之前 tab 留在 `win`
+    /// 里。什么也不做（记 debug）：`win` 不是 Native；tab 不在 `win` 里（正在关的窗口在
+    /// [`Session::close_window`] 里已经关掉了全部 tab，也算这一条）；它是 `win` 唯一的 tab（等于
+    /// 换个窗口，Swift 这时拖的是窗口）；同一个 tab 已经有一个还没建出来的新窗口在等（再登记的
+    /// 话第二个新窗口会把它从第一个里抢走）。
+    pub fn tab_move_to_new_window(&mut self, win: WindowId, tab: TabId) {
+        if self
+            .native_tab_index(win, tab, "move a tab to a new window")
+            .is_none()
+        {
             return;
         }
-        self.request_window(Seed::Tab(tab));
+        if self.windows.get(win).is_some_and(|w| w.tabs.len() <= 1) {
+            debug!("{tab:?} is the only tab in {win:?}; no window opened");
+            return;
+        }
+        let now = Instant::now();
+        if self.window_seeds.values().any(|(seed, at)| {
+            matches!(seed, Seed::Tab { tab: t, .. } if *t == tab)
+                && now.duration_since(*at) < SEED_TTL
+        }) {
+            debug!("{tab:?} already has a new window opening; no window opened");
+            return;
+        }
+        self.request_window(Seed::Tab { tab, from: win });
     }
 
     /// 前端能不能开新窗口（Swift 外壳能）。默认不能：New Window 的菜单项是灰的。
@@ -14725,8 +14763,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn a_tab_seed_moves_the_tab_into_the_new_window() {
-        let clip = clipboard();
-        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let mut h = native_window(TabPlacement::Top);
         h.app.set_can_open_windows(true);
         h.app.started = true;
         let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
@@ -14734,24 +14771,226 @@ mod tests {
         let pid = h.app.panes.get(b.pane).unwrap().child_pid();
         drain(&mut h.app, |_| {});
 
-        h.app.move_tab_to_new_window(b.tab);
+        h.app.tab_move_to_new_window(WIN, b.tab);
         assert_eq!(effects(&mut h.app), ["App(NewWindow(1))"]);
         assert_eq!(h.tabs(WIN), [a.tab, b.tab], "stays until the window opens");
-        h.attach(WIN2, 1, ChromeMode::Drawn);
+        h.attach(WIN2, 1, ChromeMode::Native);
         assert_eq!(h.tabs(WIN2), [b.tab]);
         assert_eq!(h.tabs(WIN), [a.tab]);
         assert_eq!(h.app.panes.focused_id(b.tab), Some(b.pane));
         assert_eq!(h.app.panes.get(b.pane).unwrap().child_pid(), pid);
 
         // 挪之前 tab 关了：开一个新的。
-        h.app.move_tab_to_new_window(a.tab);
         let c = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.tab_move_to_new_window(WIN, a.tab);
         h.app.close_tab(a.tab);
-        h.attach(WIN3, 2, ChromeMode::Drawn);
+        h.attach(WIN3, 2, ChromeMode::Native);
         let opened = h.tabs(WIN3);
         assert_eq!(opened.len(), 1);
         assert!(opened[0] != a.tab && opened[0] != c.tab, "{opened:?}");
         assert_eq!(h.tabs(WIN), [c.tab]);
+    }
+
+    /// 新窗口出来之前 tab 被拖进了第三个窗口：新窗口不去抢，开一个新 tab；第三个窗口不动。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_tab_seed_does_not_take_a_tab_that_moved_on() {
+        let mut h = native_window(TabPlacement::Top);
+        h.app.set_can_open_windows(true);
+        h.app.started = true;
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let other = h.tabs(WIN2);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+
+        h.app.tab_move_to_new_window(WIN, b.tab);
+        assert_eq!(effects(&mut h.app), ["App(NewWindow(1))"]);
+        h.app.tab_move_to_window(WIN2, b.tab, 0);
+        assert_eq!(h.tabs(WIN2)[0], b.tab);
+        h.attach(WIN3, 1, ChromeMode::Native);
+        let opened = h.tabs(WIN3);
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0] != b.tab, "{opened:?}");
+        assert_eq!(h.tabs(WIN2), [&[b.tab][..], &other].concat());
+        assert_eq!(h.tabs(WIN), [a.tab]);
+        // 回到原来的窗口也不算：登记之后离开过。
+        h.app.tab_move_to_window(WIN, b.tab, 9);
+        h.app.tab_move_to_new_window(WIN, b.tab);
+        h.app.tab_move_to_window(WIN2, b.tab, 0);
+        h.app.tab_move_to_window(WIN, b.tab, 9);
+        assert_eq!(h.tabs(WIN), [a.tab, b.tab]);
+        h.attach(WindowId(10), 2, ChromeMode::Native);
+        assert_eq!(
+            h.tabs(WindowId(10)),
+            [b.tab],
+            "it is back in the window it came from"
+        );
+    }
+
+    /// kelp_tab_move_to_new_window 什么也不做的情况：Drawn、正在关的窗口、tab 不在这个窗口里、
+    /// 唯一的 tab、同一个 tab 已经有新窗口在等。等着的 seed 用掉、丢掉或者过期以后可以再拖。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn dragging_a_tab_out_is_refused_when_it_should_be() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.app.set_can_open_windows(true);
+        h.app.started = true;
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let _b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.tab_move_to_new_window(WIN, a.tab);
+        assert_eq!(effects(&mut h.app), Vec::<String>::new(), "drawn chrome");
+
+        let mut h = native_window(TabPlacement::Top);
+        h.app.set_can_open_windows(true);
+        h.app.started = true;
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let lone = h.tabs(WIN2)[0];
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        h.app.tab_move_to_new_window(WIN2, a.tab);
+        h.app.tab_move_to_new_window(WIN, lone);
+        h.app.tab_move_to_new_window(WIN, TabId::from_raw(999));
+        h.app.tab_move_to_new_window(WIN2, lone);
+        assert_eq!(effects(&mut h.app), Vec::<String>::new());
+        assert!(h.app.window_seeds.is_empty());
+
+        h.app.tab_move_to_new_window(WIN, a.tab);
+        h.app.tab_move_to_new_window(WIN, a.tab);
+        assert_eq!(effects(&mut h.app), ["App(NewWindow(1))"], "one per tab");
+        h.app.tab_move_to_new_window(WIN, b.tab);
+        assert_eq!(effects(&mut h.app), ["App(NewWindow(2))"], "another tab");
+        h.app.drop_seed(1);
+        h.app.tab_move_to_new_window(WIN, a.tab);
+        assert_eq!(
+            effects(&mut h.app),
+            ["App(NewWindow(3))"],
+            "after drop_seed"
+        );
+        let old = Instant::now()
+            .checked_sub(SEED_TTL + Duration::from_secs(1))
+            .unwrap();
+        h.app.window_seeds.get_mut(&3).unwrap().1 = old;
+        h.app.tab_move_to_new_window(WIN, a.tab);
+        assert_eq!(
+            effects(&mut h.app),
+            ["App(NewWindow(4))"],
+            "after it expired"
+        );
+
+        // 正在关的窗口：tab 在 close_window 里已经全关了。
+        h.app.close_window(WIN2);
+        assert!(h.tabs(WIN2).is_empty());
+        drain(&mut h.app, |_| {});
+        h.app.tab_move_to_new_window(WIN2, lone);
+        assert_eq!(effects(&mut h.app), Vec::<String>::new(), "closing");
+    }
+
+    /// kelp_tab_move_to_window：index 按挪之前的快照算（同一个窗口里落在自己前后那一格就是不动），
+    /// 超出时放到最后；同一个窗口里排序时活动 tab 不变，挪进别的窗口时成为那里的活动 tab；源窗口
+    /// 挪空了收到 Close，不问。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn dropping_a_tab_on_a_tab_strip() {
+        let mut h = native_window(TabPlacement::Top);
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let x = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None).tab;
+        let [a, b, c] =
+            std::array::from_fn(|_| open_fake_tab(&mut h.app, "exec sleep 30", None).tab);
+        assert_eq!(ws(&h.app).tabs.active(), Some(c));
+        for (index, expected) in [(0, [a, b, c]), (1, [a, b, c]), (2, [b, a, c])] {
+            h.app.tab_move_to_window(WIN, a, 0);
+            h.app.tab_move_to_window(WIN, a, index);
+            assert_eq!(h.tabs(WIN), expected, "index {index}");
+        }
+        h.app.tab_move_to_window(WIN, a, 99);
+        assert_eq!(h.tabs(WIN), [b, c, a]);
+        assert_eq!(
+            ws(&h.app).tabs.active(),
+            Some(c),
+            "reordering keeps the active tab"
+        );
+
+        h.app.tab_move_to_window(WIN2, c, 1);
+        assert_eq!(h.tabs(WIN2), [x, c]);
+        assert_eq!(h.app.windows.get(WIN2).unwrap().tabs.active(), Some(c));
+        assert_eq!(h.tabs(WIN), [b, a]);
+        h.app.tab_move_to_window(WIN2, b, 99);
+        assert_eq!(h.tabs(WIN2), [x, c, b]);
+        drain(&mut h.app, |_| {});
+        h.app.tab_move_to_window(WIN2, a, 0);
+        assert_eq!(h.tabs(WIN2), [a, x, c, b]);
+        let seen = effects(&mut h.app);
+        assert!(
+            seen.contains(&format!("Window({WIN:?}, Close)")),
+            "{seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|e| e.contains("ShowSheet") || e.contains("Quit")),
+            "{seen:?}"
+        );
+    }
+
+    /// kelp_tab_move_to_window 什么也不做的情况：Drawn、目标窗口正在关、tab 不认识。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn dropping_a_tab_is_refused_when_it_should_be() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let [a, b] = std::array::from_fn(|_| open_fake_tab(&mut h.app, "exec sleep 30", None).tab);
+        h.app.tab_move_to_window(WIN, a, 2);
+        assert_eq!(h.tabs(WIN), [a, b], "drawn chrome");
+
+        let mut h = native_window(TabPlacement::Top);
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let [a, b] = std::array::from_fn(|_| open_fake_tab(&mut h.app, "exec sleep 30", None).tab);
+        h.app.tab_move_to_window(WIN, TabId::from_raw(999), 0);
+        assert_eq!(h.tabs(WIN), [a, b]);
+        h.app.close_window(WIN2);
+        h.app.tab_move_to_window(WIN2, a, 0);
+        assert_eq!(h.tabs(WIN), [a, b], "closing");
+        assert!(h.tabs(WIN2).is_empty());
+    }
+
+    /// tab 挪进没有焦点的窗口：它的 pane 报失去焦点，源窗口切到的 tab 报得到焦点；前端随后把
+    /// 目标窗口设成 key，两边各报一次。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_tab_moved_to_another_window_hands_focus_over() {
+        use crate::fake_core::Call;
+        let focus = |t: &FakeTab| -> Vec<bool> {
+            let calls = std::mem::take(&mut *t.calls.lock().unwrap());
+            calls
+                .into_iter()
+                .filter_map(|c| match c {
+                    Call::Focus(f) => Some(f),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut h = native_window(TabPlacement::Top);
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.focus_changed(WIN2, false);
+        h.app.focus_changed(WIN, true);
+        h.app.render(WIN);
+        drain(&mut h.app, |_| {});
+        let _ = (focus(&a), focus(&b));
+
+        h.app.tab_move_to_window(WIN2, b.tab, 0);
+        assert_eq!(focus(&a), [true]);
+        assert_eq!(focus(&b), [false]);
+
+        h.app.focus_changed(WIN, false);
+        h.app.focus_changed(WIN2, true);
+        assert_eq!(focus(&a), [false]);
+        assert_eq!(focus(&b), [true]);
     }
 
     /// 关窗口（红灯）只数这个窗口里在跑任务的 tab，确认挂在这个窗口上；取消了什么都不关，

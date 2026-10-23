@@ -944,23 +944,25 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - 已经有的（【读源码】4b 第 2 步，`session.rs`）：`Session::move_tab(tab, dst, index)` 跨窗口挪 tab，清掉源窗口里跟它有关的状态，源窗口空了走 `close_window`；`Seed::Tab(tab)` 和 `Session::move_tab_to_new_window(tab)` 登记 seed、发 `NEW_WINDOW`，新窗口第一次定下网格时（`fill_new_window`）把 tab 挪过去。缺的是 ABI、Native 和正在关的窗口的检查，以及下面两个漏洞。
   - ABI 13：
     ```c
-    /* 把 tab 挪到 win 的第 index 格。tab 可以在别的窗口里（TabId 全局唯一）。index 和
-     * kelp_pane_move_to_tab 一样：按 win 最后一份 TABS_CHANGED 算，0..=n，插在第 index 个 tab
-     * 前面，超出时放到最后；tab 本来就在 win 里时也按挪之前的快照算（落在自己前后那一格就是不动），
-     * Swift 不用分"排序"和"跨窗口"两种情况。挪过去的 tab 成为 win 的活动 tab，PTY 不重启。
-     * 源窗口被挪空时发 CLOSE_WINDOW（可能在这次调用里派发，带源窗口的 win_ud），不问：什么也没关。
-     * win 不是 Native、正在关（发了 CLOSE_WINDOW、还没 free），或者 tab 不认识时什么也不做，记 debug。 */
+    /* tab 拖到 tab 栏或侧栏上松手：把它挪到 win 的第 index 格。tab 可以在别的窗口里（tab 的编号
+     * 全局唯一）。index 和 kelp_pane_move_to_tab 一样：按 win 最后一份 TABS_CHANGED 算，0..=n，
+     * 插在第 index 个 tab 前面，超出时放到最后；tab 本来就在 win 里时也按挪之前的快照算（落在
+     * 自己前后那一格就是不动），Swift 不用分"排序"和"跨窗口"两种情况。从别的窗口挪过来的 tab
+     * 成为 win 的活动 tab；同一个窗口里排序时活动 tab 不变（要选中它，Swift 自己再调
+     * kelp_tab_select）。PTY 不重启。源窗口被挪空时发 CLOSE_WINDOW（可能在这次调用里派发，带
+     * 源窗口的 win_ud），不问：什么也没关。win 不是原生 tab 栏、正在关（发了 CLOSE_WINDOW、还没
+     * free），或者 tab 不认识时什么也不做，记 debug。 */
     void kelp_tab_move_to_window(kelp_window_t win, uint64_t tab, size_t index);
-
     /* tab 拖出窗口、松在所有窗口外面：开一个新窗口放它。win 是 tab 现在所在的窗口。在这次调用里
      * 发 NEW_WINDOW（data.id 是 seed），Swift 照常排到下一轮 run loop 建窗口、把 seed 传回。
      * tab 在新窗口第一次定下网格之前一直留在 win 里（照常显示、照常能用），那时挪过去，成为新窗口
-     * 唯一的 tab；win 空了发 CLOSE_WINDOW。什么也不做（不发 NEW_WINDOW，记 debug）：tab 不在 win
-     * 里；win 不是 Native 或者正在关；tab 是 win 唯一的 tab；这个 tab 已经有一个还没建出来的
-     * 新窗口在等。 */
+     * 唯一的 tab；win 空了发 CLOSE_WINDOW。这期间 tab 被关掉或者被挪出了 win，新窗口就开一个
+     * 工作目录在主目录的 tab。什么也不做（不发 NEW_WINDOW，记 debug）：tab 不在 win 里；win 不是
+     * 原生 tab 栏或者正在关；tab 是 win 唯一的 tab；这个 tab 已经有一个还没建出来的新窗口在等。 */
     void kelp_tab_move_to_new_window(kelp_window_t win, uint64_t tab);
     ```
     - 没有新效果、新结构；`KELP_ABI_VERSION` 改成 13（只加函数，旧的 Swift 照样能用，按规矩还是加版本号）。
+    - 和定稿时比，头文件（上面已同步）多写了两句：同一个窗口里排序时活动 tab 不变，Swift 要选中被拖的 tab 就自己再调 `kelp_tab_select`（kelp-e2 同意，2026-10-23）；tab 在新窗口出来之前被关掉或挪出 win，新窗口开主目录的 tab。
   - kelp-f6 问的四个问题：
     1. 用 seed 开新窗口时，tab 从哪个时刻属于新窗口（kelp-f6 接受）：新窗口第一次定下网格的那一刻（第一次 `kelp_window_set_titlebar` 之后布局定下来，`laid_out` 从 false 变成 true，`fill_new_window` 里 `move_tab(tab, new, 0)`）。在那之前 tab 一直在原来的窗口里，没有"不属于任何窗口"的中间状态：退出确认照样数它，原窗口照样能切到它、往里打字。【推断】从松手到新窗口出来是下一轮 run loop 加建窗口的时间，几十毫秒，期间 tab 还显示在原窗口的 tab 栏里；要不要在这段时间里把它藏起来由 Swift 定（Rust 不藏，kelp-f6 定）。
     2. 新窗口建失败时 tab 回到哪里：哪儿也不用回，它一直没离开原来的窗口。`kelp_window_new` 返回 NULL 时 Rust 丢掉 seed（已有的 `drop_seed`）；Swift 一直没建、seed 10 s 过期，也是丢掉 seed，tab 不动。新窗口建出来了但 tab 在这期间关了、或者已经被挪到别的窗口：开一个工作目录在 home 的 tab，不关这个新窗口（kelp-f6 定，2026-10-23：关掉要多一条"窗口刚建就关"的路，这种情况要在几十毫秒里发生，很少见）。

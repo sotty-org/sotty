@@ -875,6 +875,32 @@ pub unsafe extern "C" fn kelp_pane_move_to_tab(win: *mut Window, pane: u64, inde
 
 /// # Safety
 ///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_tab_move_to_window(win: *mut Window, tab: u64, index: usize) {
+    // SAFETY: 调用方保证。
+    unsafe {
+        with_tabs(win, "kelp_tab_move_to_window", |s, w| {
+            s.tab_move_to_window(w, TabId::from_raw(tab), index)
+        })
+    }
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_tab_move_to_new_window(win: *mut Window, tab: u64) {
+    // SAFETY: 调用方保证。
+    unsafe {
+        with_tabs(win, "kelp_tab_move_to_new_window", |s, w| {
+            s.tab_move_to_new_window(w, TabId::from_raw(tab))
+        })
+    }
+}
+
+/// # Safety
+///
 /// 同 [`kelp_window_free`]；`title`、`prefill` 是以 \0 结尾的字符串（调用期间有效）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kelp_tab_rename(
@@ -1363,6 +1389,8 @@ mod tests {
             kelp_tab_new: fn(*mut Window) -> ();
             kelp_tab_move: fn(*mut Window, u64, usize) -> ();
             kelp_pane_move_to_tab: fn(*mut Window, u64, usize) -> ();
+            kelp_tab_move_to_window: fn(*mut Window, u64, usize) -> ();
+            kelp_tab_move_to_new_window: fn(*mut Window, u64) -> ();
             kelp_tab_rename: fn(*mut Window, u64, *const c_char, *const c_char) -> ();
             kelp_tab_context_menu: fn(*mut Window, u64) -> ();
             kelp_tab_bar_context_menu: fn(*mut Window) -> ();

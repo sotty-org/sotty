@@ -34,7 +34,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 12
+#define KELP_ABI_VERSION 13
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -778,6 +778,22 @@ void kelp_tab_bar_context_menu(kelp_window_t win);
  * 别的窗口因此空了时，那个窗口收到 CLOSE_WINDOW（在这次调用的派发里）。pane 已经不在了
  * 时什么也不做，记 debug。 */
 void kelp_pane_move_to_tab(kelp_window_t win, uint64_t pane, size_t index);
+/* tab 拖到 tab 栏或侧栏上松手：把它挪到 win 的第 index 格。tab 可以在别的窗口里（tab 的编号
+ * 全局唯一）。index 和 kelp_pane_move_to_tab 一样：按 win 最后一份 TABS_CHANGED 算，0..=n，
+ * 插在第 index 个 tab 前面，超出时放到最后；tab 本来就在 win 里时也按挪之前的快照算（落在
+ * 自己前后那一格就是不动），Swift 不用分"排序"和"跨窗口"两种情况。从别的窗口挪过来的 tab
+ * 成为 win 的活动 tab；同一个窗口里排序时活动 tab 不变（要选中它，Swift 自己再调
+ * kelp_tab_select）。PTY 不重启。源窗口被挪空时发 CLOSE_WINDOW（可能在这次调用里派发，带
+ * 源窗口的 win_ud），不问：什么也没关。win 不是原生 tab 栏、正在关（发了 CLOSE_WINDOW、还没
+ * free），或者 tab 不认识时什么也不做，记 debug。 */
+void kelp_tab_move_to_window(kelp_window_t win, uint64_t tab, size_t index);
+/* tab 拖出窗口、松在所有窗口外面：开一个新窗口放它。win 是 tab 现在所在的窗口。在这次调用里
+ * 发 NEW_WINDOW（data.id 是 seed），Swift 照常排到下一轮 run loop 建窗口、把 seed 传回。
+ * tab 在新窗口第一次定下网格之前一直留在 win 里（照常显示、照常能用），那时挪过去，成为新窗口
+ * 唯一的 tab；win 空了发 CLOSE_WINDOW。这期间 tab 被关掉或者被挪出了 win，新窗口就开一个
+ * 工作目录在主目录的 tab。什么也不做（不发 NEW_WINDOW，记 debug）：tab 不在 win 里；win 不是
+ * 原生 tab 栏或者正在关；tab 是 win 唯一的 tab；这个 tab 已经有一个还没建出来的新窗口在等。 */
+void kelp_tab_move_to_new_window(kelp_window_t win, uint64_t tab);
 /* 用户改了侧栏：拖完分隔条（松手时调一次，拖动途中不调）、拖到边上折叠或展开、点了 toolbar
  * 上系统的 toggleSidebar。width 是点。Rust 夹到 min_width–max_width，存进状态文件；夹过的
  * 话发 TAB_LAYOUT_CHANGED 改回来。只报用户自己的改动：窗口变窄时系统自动折叠、压缩宽度，
