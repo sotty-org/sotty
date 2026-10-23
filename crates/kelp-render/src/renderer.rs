@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -174,7 +174,13 @@ enum Target {
     },
 }
 
+/// 发渲染器 id 用（见 `Renderer::id`）。从 1 开始，0 留给还没画过的 PaneView。
+static NEXT_RENDERER_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct Renderer {
+    /// 进程里唯一，不重用（不用地址：渲染器 drop 以后地址可能给下一个）。PaneView 记着上次是哪个
+    /// 渲染器画的它，换了就丢掉 GPU 数据（`PaneView::adopt`）。
+    id: u64,
     ctx: Arc<GpuContext>,
     target: Target,
     size: (u32, u32),
@@ -543,6 +549,7 @@ impl Renderer {
         let theme_bg = cfg.theme.terminal.bg;
         let belt = wgpu::util::StagingBelt::new(device.clone(), BELT_CHUNK);
         let mut r = Renderer {
+            id: NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed),
             ctx,
             target,
             size,
@@ -1158,6 +1165,8 @@ impl Frame<'_> {
             return PaneStats::default();
         }
         let r = &mut *self.r;
+        // pane 挪到了别的窗口（每个窗口一个渲染器）：缓冲是别的 device 建的，实例指着别的图集。
+        pane.adopt(r.id);
         let s = r.scale as f32;
         let (x0, y0) = ((rect.x * s).round(), (rect.y * s).round());
         let (x1, y1) = (

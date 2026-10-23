@@ -27,29 +27,7 @@ struct Scene {
 }
 
 fn scene() -> Scene {
-    let ctx = GpuContext::new().expect("GPU");
-    let cfg = RenderConfig {
-        font: FontConfig {
-            family: "Menlo".into(),
-            size_pt: 14.0,
-            fallback: Vec::new(),
-            cell_height: 1.0,
-            language: Some("zh-Hans".into()),
-            thicken: false,
-        },
-        padding: PAD,
-        ..Default::default()
-    };
-    // 先用 1x1 建出来拿度量，再按网格算尺寸
-    let mut renderer = Renderer::new_offscreen(ctx, (1, 1), 2.0, cfg, Arc::new(|| {})).unwrap();
-    let m = renderer.cell_metrics();
-    let pad = (PAD * 2.0) as u32;
-    let size = (
-        COLS as u32 * m.cell_w as u32 + 2 * pad,
-        ROWS as u32 * m.cell_h as u32 + 2 * pad,
-    );
-    let grid = renderer.resize(size);
-    assert_eq!((grid.cols, grid.rows), (COLS, ROWS));
+    let (renderer, m) = renderer();
     let term = AlacrittyTerminal::new(&TermConfig {
         size: GridSize {
             cols: COLS,
@@ -73,6 +51,34 @@ fn scene() -> Scene {
         renderer,
         m,
     }
+}
+
+/// 一个离屏渲染器，有自己的 GpuContext（和每个窗口一样），网格是 COLS × ROWS
+fn renderer() -> (Renderer, CellMetrics) {
+    let ctx = GpuContext::new().expect("GPU");
+    let cfg = RenderConfig {
+        font: FontConfig {
+            family: "Menlo".into(),
+            size_pt: 14.0,
+            fallback: Vec::new(),
+            cell_height: 1.0,
+            language: Some("zh-Hans".into()),
+            thicken: false,
+        },
+        padding: PAD,
+        ..Default::default()
+    };
+    // 先用 1x1 建出来拿度量，再按网格算尺寸
+    let mut renderer = Renderer::new_offscreen(ctx, (1, 1), 2.0, cfg, Arc::new(|| {})).unwrap();
+    let m = renderer.cell_metrics();
+    let pad = (PAD * 2.0) as u32;
+    let size = (
+        COLS as u32 * m.cell_w as u32 + 2 * pad,
+        ROWS as u32 * m.cell_h as u32 + 2 * pad,
+    );
+    let grid = renderer.resize(size);
+    assert_eq!((grid.cols, grid.rows), (COLS, ROWS));
+    (renderer, m)
 }
 
 impl Scene {
@@ -102,6 +108,15 @@ impl Scene {
         let pad = (PAD * 2.0) as u32;
         let x = pad + col as u32 * self.m.cell_w as u32 + self.m.cell_w as u32 / 2;
         let y = pad + row as u32 * self.m.cell_h as u32 + 2;
+        let i = ((y * w + x) * 4) as usize;
+        Rgb::new(px[i], px[i + 1], px[i + 2])
+    }
+
+    /// 第 0 行第 col 格下划线位置的像素
+    fn underline_px(&self, w: u32, px: &[u8], col: u16) -> Rgb {
+        let pad = (PAD * 2.0) as u32;
+        let x = pad + col as u32 * self.m.cell_w as u32 + self.m.cell_w as u32 / 2;
+        let y = pad + self.m.underline_pos as u32;
         let i = ((y * w + x) * 4) as usize;
         Rgb::new(px[i], px[i + 1], px[i + 2])
     }
@@ -228,16 +243,9 @@ fn hovered_hyperlink_is_underlined() {
     let mut s = scene();
     s.feed("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ plain\r\nnext line");
     let p = Palette::xterm();
-    let pad = (PAD * 2.0) as u32;
-    let underline_px = |s: &Scene, w: u32, px: &[u8], col: u16| {
-        let x = pad + col as u32 * s.m.cell_w as u32 + s.m.cell_w as u32 / 2;
-        let y = pad + s.m.underline_pos as u32;
-        let i = ((y * w + x) * 4) as usize;
-        Rgb::new(px[i], px[i + 1], px[i + 2])
-    };
     let (w, px) = s.frame();
     // 没悬停时不画下划线（"k" 的中线位置也没有墨迹）
-    assert_eq!(underline_px(&s, w, &px, 3), p.bg);
+    assert_eq!(s.underline_px(w, &px, 3), p.bg);
 
     let id = s
         .term
@@ -253,8 +261,8 @@ fn hovered_hyperlink_is_underlined() {
     };
     let (w, _, px) = s.renderer.read_offscreen().unwrap();
     save("hover.png", w, &px);
-    assert_eq!(underline_px(&s, w, &px, 3), p.fg, "悬停时链接要有下划线");
-    assert_eq!(underline_px(&s, w, &px, 6), p.bg, "链接外的格子不画");
+    assert_eq!(s.underline_px(w, &px, 3), p.fg, "悬停时链接要有下划线");
+    assert_eq!(s.underline_px(w, &px, 6), p.bg, "链接外的格子不画");
     assert!(
         stats.rows_rebuilt <= 2,
         "只重建链接所在的行和光标行: {stats:?}"
@@ -262,7 +270,40 @@ fn hovered_hyperlink_is_underlined() {
 
     s.pane.set_hovered_link(None);
     let (w, px) = s.frame();
-    assert_eq!(underline_px(&s, w, &px, 3), p.bg);
+    assert_eq!(s.underline_px(w, &px, 3), p.bg);
+}
+
+/// pane 挪进别的窗口（每个窗口一个渲染器、一个 device）以后由那个渲染器画：PaneView 自己发现
+/// 换了渲染器，整个重建。沿用旧缓冲的话 wgpu 会 panic（另一个 device 的资源）。悬停的链接是 app
+/// 只在变了时才设的，挪过去以后也要照样画出来。
+#[test]
+fn a_pane_drawn_by_another_renderer_is_rebuilt_there() {
+    let mut s = scene();
+    s.feed("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ plain");
+    let p = Palette::xterm();
+    let id = s
+        .term
+        .hit_test(ViewPoint { row: 0, col: 1 })
+        .hyperlink
+        .expect("超链接")
+        .id;
+    s.pane.set_hovered_link(Some(id));
+    let (w, px) = s.frame();
+    assert_eq!(s.underline_px(w, &px, 3), p.fg);
+
+    // 原来的窗口还开着，它的渲染器留着
+    let (other, m) = renderer();
+    assert_eq!(m, s.m);
+    let _old = std::mem::replace(&mut s.renderer, other);
+    let (w, px) = s.frame();
+    save("moved.png", w, &px);
+    assert!(s.ink(w, &px, 0, 0, p.bg) > 0, "新渲染器上要画出文字");
+    assert!(s.ink(w, &px, 0, 6, p.bg) > 0);
+    assert_eq!(
+        s.underline_px(w, &px, 3),
+        p.fg,
+        "悬停的链接在新渲染器上也要有下划线"
+    );
 }
 
 #[test]

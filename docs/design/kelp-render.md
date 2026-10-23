@@ -521,6 +521,8 @@ impl Renderer {
 }
 
 /// 每个 pane 一个：实例缓冲、脏行、上次画的光标、选区和悬停链接。切 tab 时换一个，分屏时每个 pane 一个。
+/// pane 挪到别的窗口（换了渲染器）时不用 app 管：PaneView 记着上次是哪个渲染器画的，换了就丢掉
+/// GPU 数据、整个重建，app 设的悬停链接和预编辑留着（`PaneView::adopt`）。
 impl PaneView {
     pub fn set_hovered_link(&mut self, link: Option<HyperlinkId>);  // id 来自 TerminalCore::hit_test
     /// 分屏时是不是活动 pane，默认是。实际有没有焦点 = Renderer::set_focused 且这里是 true（splits.md §3）
