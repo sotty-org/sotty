@@ -70,7 +70,7 @@ main:   user_event(Wakeup(tab)) → tab.wakeup_pending = false
                            → 叠加预编辑和 tab 栏 → renderer.render(&snap)（Fifo）
 ```
 
-- **合并唤醒**：每个 tab 一个 `AtomicBool`。PTY 线程连续读很多次也只发一个 `Wakeup`。主线程处理完把它清掉。
+- **合并唤醒**：每个 pane 一个原子状态（`WakeupGate`）。PTY 线程连续读很多次也只发一个 `Wakeup`。窗口要画这个 pane 时，主线程拿着它，等这个窗口下一帧开画（取快照之前）才清掉，期间的输出由那一帧一起画；不画的（后台 tab、窗口被遮挡）处理完马上清掉。遮挡、关窗口时清掉，要了帧 100 ms 还没画也清掉、再要一帧（display link 停了没有通知时的兜底）。拿着期间 pane 被挪到别的窗口时，清的时候如果又有输出，给现在显示它的窗口要一帧。只在处理 `Wakeup` 时就清的话，display link 那条路上持续输出时每秒唤醒上万次（macos-shell.md §1.2.1）。
 - 【事实】macOS 上 `RedrawRequested` 跟 display cycle 对齐（render-proto.md §窗口模式），所以 `request_redraw` 天然把帧率合并到刷新率。按需渲染不需要自己做节流。
 - **不可见不画**：非活动 tab 照常解析，但不取快照。窗口收到 `WindowEvent::Occluded(true)` 后停止 `request_redraw`；收到 `Occluded(false)` 时补画一帧。
 - **定时器**：光标闪烁、tab 栏 spinner、同步输出超时，都用 `ControlFlow::WaitUntil(最近的 deadline)`，不用 `Poll`。

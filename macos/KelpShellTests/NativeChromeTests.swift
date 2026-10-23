@@ -442,4 +442,85 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertTrue(drawn.handle(effect: effect))
         XCTAssertEqual(drawn.window.contentMinSize, NSSize(width: 300, height: 150))
     }
+
+    // MARK: 改名什么时候结束（4a-4）
+
+    func beginRename(_ id: UInt64) {
+        var effect = kelp_effect_s()
+        effect.tag = KELP_EFFECT_BEGIN_TAB_RENAME.rawValue
+        effect.data.id = id
+        XCTAssertTrue(controller.handle(effect: effect))
+    }
+
+    let twoTabs = #"{"active":4,"tabs":[{"id":4,"title":"zsh","exited":false},{"id":7,"title":"top","exited":false}]}"#
+
+    /// 窗口关了（detach）：两种位置的输入框都移走，不提交；不移走的话 InlineField 一直留着自己，
+    /// 连带格子和窗口。
+    func testClosingTheWindowEndsARename() throws {
+        var renames: [String] = []
+        controller.tabActions.rename = { id, text, _ in renames.append("\(id) \(text)") }
+        layout(KELP_TAB_POSITION_TOP)
+        XCTAssertTrue(tabsChanged(twoTabs))
+        controller.window.layoutIfNeeded()
+        let strip = chrome.toolbar.tabStrip
+        weak var weakField: InlineField?
+        var field: NSTextField?
+        try autoreleasepool {
+            beginRename(7)
+            XCTAssertEqual(strip.rename.id, 7)
+            weakField = strip.rename.editing?.field
+            field = try XCTUnwrap(weakField?.field)
+            controller.detach()
+        }
+        XCTAssertNil(strip.rename.id)
+        XCTAssertNil(field?.superview)
+        XCTAssertNil(weakField, "the field let go of itself")
+        XCTAssertEqual(renames, [])
+    }
+
+    /// 同上，侧栏里的。
+    func testClosingTheWindowEndsASidebarRename() throws {
+        var renames: [String] = []
+        controller.tabActions.rename = { id, text, _ in renames.append("\(id) \(text)") }
+        layout(KELP_TAB_POSITION_LEFT)
+        XCTAssertTrue(tabsChanged(twoTabs))
+        controller.window.layoutIfNeeded()
+        beginRename(7)
+        let sidebar = try XCTUnwrap(chrome.sidebarTabs)
+        XCTAssertEqual(sidebar.rename.id, 7)
+        let field = try XCTUnwrap(sidebar.rename.editing?.field.field)
+        controller.detach()
+        XCTAssertNil(sidebar.rename.id)
+        XCTAssertNil(field.superview)
+        XCTAssertEqual(renames, [])
+    }
+
+    /// 侧栏收起时不开始改名（输入框看不见，打的字会进到看不见的地方）；改名中收起侧栏：先提交。
+    func testACollapsedSidebarDoesNotRename() throws {
+        var renames: [String] = []
+        controller.tabActions.rename = { id, text, _ in renames.append("\(id) \(text)") }
+        layout(KELP_TAB_POSITION_LEFT, collapsed: true)
+        XCTAssertTrue(tabsChanged(twoTabs))
+        controller.window.layoutIfNeeded()
+        let sidebar = try XCTUnwrap(chrome.sidebarTabs)
+        beginRename(7)
+        XCTAssertNil(sidebar.rename.id)
+        XCTAssertFalse(controller.window.firstResponder is NSText, "no hidden field editor")
+
+        layout(KELP_TAB_POSITION_LEFT)
+        beginRename(7)
+        XCTAssertEqual(sidebar.rename.id, 7)
+        layout(KELP_TAB_POSITION_LEFT, collapsed: true)
+        XCTAssertNil(sidebar.rename.id)
+        XCTAssertEqual(renames, ["7 top"])
+
+        // 用户自己收起（toolbar 的按钮）：同样提交。
+        layout(KELP_TAB_POSITION_LEFT)
+        beginRename(4)
+        XCTAssertEqual(sidebar.rename.id, 4)
+        chrome.toggleSidebar(nil)
+        XCTAssertEqual(chrome.splitViewItems.first?.isCollapsed, true)
+        XCTAssertNil(sidebar.rename.id)
+        XCTAssertEqual(renames, ["7 top", "4 zsh"])
+    }
 }

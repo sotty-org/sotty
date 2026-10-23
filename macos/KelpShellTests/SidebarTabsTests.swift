@@ -187,6 +187,148 @@ final class SidebarTabsTests: XCTestCase {
         XCTAssertEqual(calls, ["close 5", "close 9"])
     }
 
+    /// 第 row 行中间（row 为 nil 时在最后一行下面的空白处）的鼠标事件。
+    func click(_ type: NSEvent.EventType, row: Int?, flags: NSEvent.ModifierFlags = []) -> NSEvent {
+        let table = sidebar.table
+        let rect = row.map { table.rect(ofRow: $0) } ?? table.rect(ofRow: table.numberOfRows - 1).offsetBy(dx: 0, dy: 100)
+        return NSEvent.mouseEvent(
+            with: type, location: table.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil),
+            modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+
+    /// 右键和 Ctrl+点击一行：kelp_tab_context_menu，带表格和按下的点，不改选中行；空白处是
+    /// kelp_tab_bar_context_menu。
+    func testRightClicksAskForMenus() throws {
+        var menus: [String] = []
+        let table = sidebar.table
+        sidebar.actions.contextMenu = { id, view, point in
+            menus.append("tab \(id)")
+            XCTAssertTrue(view === table)
+            XCTAssertEqual(table.row(at: point), 2)
+        }
+        sidebar.actions.barContextMenu = { view, point in
+            menus.append("bar")
+            XCTAssertTrue(view === table)
+            XCTAssertEqual(table.row(at: point), -1)
+        }
+        show(three)
+        table.rightMouseDown(with: click(.rightMouseDown, row: 2))
+        table.mouseDown(with: click(.leftMouseDown, row: 2, flags: .control))
+        table.rightMouseDown(with: click(.rightMouseDown, row: nil))
+        table.mouseDown(with: click(.leftMouseDown, row: nil, flags: .control))
+        XCTAssertEqual(menus, ["tab 9", "tab 9", "bar", "bar"])
+        XCTAssertEqual(table.selectedRow, 1)
+        XCTAssertEqual(calls, [])
+    }
+
+    func key(_ chars: String, _ code: UInt16) {
+        window.sendEvent(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: chars,
+                charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!)
+    }
+
+    /// 正在改名的输入框（叠在表格上）。
+    var field: NSTextField? { sidebar.table.subviews.compactMap { $0 as? NSTextField }.first }
+
+    /// 改名（双击一行、BEGIN_TAB_RENAME）：输入框叠在那一行的标题上，预填标题，标题藏起来；Return
+    /// 提交给 kelp_tab_rename，带预填的标题；Esc 不调。【实测】不显示的窗口里合成的按下不跑表格的
+    /// 跟踪循环（testSelectingARowKeepsTheKeyboardInTheTerminal），双击只看 doubleAction 接上了。
+    func testRenamingARow() throws {
+        var renames: [String] = []
+        sidebar.actions.rename = { renames.append("\($0) \($1) \($2)") }
+        show(three)
+        let table = sidebar.table
+        XCTAssertTrue(table.target === sidebar)
+        XCTAssertNotNil(table.doubleAction)
+
+        sidebar.beginRename(7)
+        let input = try XCTUnwrap(field)
+        XCTAssertEqual(input.stringValue, "claude")
+        XCTAssertEqual(input.accessibilityLabel(), "Tab Name")
+        let row = table.rect(ofRow: 1)
+        XCTAssertEqual(input.frame.midY, row.midY, accuracy: 1)
+        let claude = try XCTUnwrap(cell(1))
+        XCTAssertTrue(claude.title.isHidden)
+        XCTAssertFalse(try XCTUnwrap(cell(0)).title.isHidden)
+        // 输入框的左右在标题的左边和 × 的左边之间。
+        let title = claude.convert(claude.title.frame, to: table)
+        let close = claude.convert(claude.close.frame, to: table)
+        XCTAssertLessThan(input.frame.minX, title.minX)
+        XCTAssertLessThan(input.frame.maxX, close.maxX)
+
+        key("x", 7)
+        key("\r", 36)
+        XCTAssertEqual(renames, ["7 x claude"])
+        XCTAssertNil(field)
+        XCTAssertFalse(claude.title.isHidden)
+
+        sidebar.beginRename(5)
+        XCTAssertNotNil(field)
+        key("\u{1b}", 53)
+        XCTAssertEqual(renames, ["7 x claude"], "escape does not rename")
+        XCTAssertNil(field)
+        sidebar.beginRename(42)
+        XCTAssertNil(field)
+    }
+
+    /// 双击一行（doubleAction 带 clickedRow 调到 renameRow）：那一行开始改名；空白处（-1）和越界的
+    /// 行不开始。
+    func testDoubleClickingARowRenamesIt() {
+        show(three)
+        sidebar.renameRow(-1)
+        sidebar.renameRow(3)
+        XCTAssertNil(sidebar.rename.id)
+        sidebar.renameRow(2)
+        XCTAssertEqual(sidebar.rename.id, 9)
+        XCTAssertEqual(field?.stringValue, "old")
+    }
+
+    /// 侧栏变宽：输入框的右边跟着 × 走。
+    func testTheFieldFollowsTheSidebarWidth() throws {
+        show(three)
+        sidebar.beginRename(7)
+        let input = try XCTUnwrap(field)
+        let narrow = input.frame.maxX
+        window.setContentSize(NSSize(width: 360, height: 300))
+        window.layoutIfNeeded()
+        let claude = try XCTUnwrap(cell(1))
+        let close = claude.convert(claude.close.frame, to: sidebar.table)
+        XCTAssertEqual(input.frame.maxX - narrow, 140, accuracy: 1)
+        XCTAssertLessThan(input.frame.maxX, close.maxX)
+    }
+
+    /// 编辑中：那个 tab 没了就取消（不调）；活动 tab 换了就提交；行挪了输入框跟着走。
+    func testTheSnapshotEndsARename() throws {
+        var renames: [String] = []
+        sidebar.actions.rename = { renames.append("\($0) \($1) \($2)") }
+        show(three)
+        sidebar.beginRename(9)
+        var gone = three
+        gone.tabs.removeLast()
+        show(gone)
+        XCTAssertNil(field)
+        XCTAssertEqual(renames, [])
+        XCTAssertNil(sidebar.rename.id)
+
+        sidebar.beginRename(7)
+        let input = try XCTUnwrap(field)
+        var moved = three
+        moved.tabs.removeFirst()
+        show(moved)
+        XCTAssertTrue(input.superview === sidebar.table)
+        XCTAssertEqual(input.frame.midY, sidebar.table.rect(ofRow: 0).midY, accuracy: 1)
+        XCTAssertTrue(try XCTUnwrap(cell(0)).title.isHidden)
+        XCTAssertFalse(try XCTUnwrap(cell(1)).title.isHidden)
+        moved.active = 9
+        show(moved)
+        XCTAssertNil(field)
+        XCTAssertEqual(renames, ["7 claude claude"])
+        XCTAssertFalse(try XCTUnwrap(cell(0)).title.isHidden)
+    }
+
     /// 中键按下以后、松开之前列表变了：按 tab 算，不按行号。在第 2 行（id 3）按下，前面的 id 1 关掉了：
     /// 在原来的位置松开是 id 4 那一行，不关；移到 id 3 现在的那一行松开，关的是 id 3。
     func testMiddleClickAcrossASnapshotClosesThePressedTab() throws {

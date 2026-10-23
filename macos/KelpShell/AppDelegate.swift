@@ -30,6 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         self.runtime = runtime
+        // 点通知启动或激活时 delegate 要已经在了：在启动完成前设。
+        runtime.notifications.install()
         guard let spec = runtime.menuSpec() else {
             launchFailure = "The core library gave a menu bar Kelp can't read."
             return
@@ -77,7 +79,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        if let app = runtime?.app { kelp_app_set_active(app, true) }
+        guard let app = runtime?.app else { return }
+        kelp_app_set_active(app, true)
+        // 没找到双击间隔变化的通知：在系统设置里改完、切回来时重推（kelp.h："启动时和变化时调"）。
+        kelp_app_set_double_click_interval(app, NSEvent.doubleClickInterval)
     }
 
     func applicationDidResignActive(_ notification: Notification) {

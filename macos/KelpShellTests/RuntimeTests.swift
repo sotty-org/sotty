@@ -4,6 +4,7 @@
 
 import AppKit
 import CKelp
+import UserNotifications
 import XCTest
 
 @testable import KelpShell
@@ -864,9 +865,8 @@ final class RuntimeTests: XCTestCase {
         // 落点上最上面的窗口号（拖动结束时补报指针用）和它的进程号：0、nil 是桌面。
         var top = 0
         TerminalWindowController.windowNumberAt = { _ in top }
-        var owner: pid_t?
+        var owner = TerminalWindowController.TopWindow.nothing
         TerminalWindowController.topWindowOwner = { _ in owner }
-        let other: pid_t = 424_242
         var onScreen: [NSWindow] = []
         TerminalWindowController.isOnScreen = { window in onScreen.contains { $0 === window } }
         a.pushGeometry()
@@ -929,12 +929,12 @@ final class RuntimeTests: XCTestCase {
         current = up
         tearOff(t2, at: drop, dropped: true)
         onScreen = [a.window, b.window]
-        (top, owner) = (b.window.windowNumber, getpid())
+        (top, owner) = (b.window.windowNumber, .kelp)
         tearOff(t2, at: NSPoint(x: b.window.frame.midX, y: b.window.frame.midY), dropped: false)
         // 落在 a 里，最上面是本进程的别的窗口（比如拖动图像还没撤）：照样按 frame 算落在 Kelp 上。
-        (top, owner) = (999_999, getpid())
+        (top, owner) = (999_999, .kelp)
         tearOff(t2, at: drop, dropped: false)
-        (top, owner) = (0, nil)
+        (top, owner) = (0, .nothing)
         // t3 不在 a 里：Rust 不发 NEW_WINDOW，存下的 frame 照样清掉（不留给之后的 ⌘N）。
         tearOff(t3, at: drop, dropped: false)
         let quiet = Date(timeIntervalSinceNow: 0.5)
@@ -949,7 +949,7 @@ final class RuntimeTests: XCTestCase {
             in: screen.visibleFrame)
         XCTAssertGreaterThan(expected.maxY, drop.y + 20, "the frame had to be moved onto the screen")
         // 落在 a 里，可上面盖着别的 app 的窗口：算拖出。
-        (top, owner) = (424_242, other)
+        (top, owner) = (424_242, .otherApp)
         tearOff(t2, at: drop, dropped: false)
         waitUntil("the new window c", runtime.windows.count, tick: { runtime.tick() }) { $0 == 3 }
         let c = try XCTUnwrap(runtime.windows.last)
@@ -1131,6 +1131,214 @@ final class RuntimeTests: XCTestCase {
         strip.cells[1].closeButton.performClick(nil)
         wait("back to one tab") { strip.cells.count == 1 }
         XCTAssertTrue(strip.cells[0] === first)
+    }
+
+    /// AGENT_NOTIFY 效果：发一条通知，带 tab、kind 和 tab 标题。标题在回调里拷下来
+    /// （回调以后改掉原来的字节，通知不变）；kind 不认识的值当 blocked（kelp.h）。
+    func testAnAgentNotifyEffectPostsANotice() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        var added: [UNNotificationRequest] = []
+        runtime.notifications.authorization = { $0(.authorized) }
+        runtime.notifications.add = { added.append($0) }
+        func notify(tab: UInt64, kind: UInt8, title: String) {
+            var bytes = Array(title.utf8)
+            bytes.withUnsafeBufferPointer { buf in
+                var effect = kelp_effect_s()
+                effect.tag = KELP_EFFECT_AGENT_NOTIFY.rawValue
+                effect.data.agent_notify = kelp_agent_notify_s(
+                    tab: tab, kind: kind, title: kelp_string_s(ptr: buf.baseAddress, len: buf.count))
+                XCTAssertTrue(controller.handle(effect: effect))
+            }
+            for i in bytes.indices { bytes[i] = UInt8(ascii: "x") }
+        }
+        notify(tab: 7, kind: UInt8(KELP_AGENT_NOTIFY_BLOCKED.rawValue), title: "claude ~/src")
+        notify(tab: 8, kind: UInt8(KELP_AGENT_NOTIFY_DONE.rawValue), title: "codex")
+        notify(tab: 9, kind: 200, title: "")
+
+        XCTAssertEqual(added.map(\.identifier), ["agent-7", "agent-8", "agent-9"])
+        XCTAssertEqual(added.map(\.content.title), ["claude ~/src", "codex", "Kelp"])
+        XCTAssertEqual(
+            added.map(\.content.body),
+            ["The agent is waiting for you.", "The agent finished.", "The agent is waiting for you."])
+        XCTAssertEqual(added.compactMap { AgentNotice.target($0.content.userInfo) }, [7, 8, 9])
+    }
+
+    /// 通知跟着 tab 走（真库，Native：只有原生 tab 栏发 TABS_CHANGED）。点通知（openNotice）：Kelp 到
+    /// 前台，到各个窗口里找那个 tab 现在在哪，切过去，把那个窗口带到前面；tab 挪到别的窗口以后也找得到。
+    /// tab 挪窗口时不清它的通知；关了才清（下一轮；这里关的是窗口里最后一个 tab，Rust 只发
+    /// CLOSE_WINDOW），关了以后点只到前台。
+    func testNoticesFollowTheirTab() throws {
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        WindowChrome.preferred = .native
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        var calls: [String] = []
+        runtime.activate = { calls.append("activate") }
+        runtime.present = { window in
+            calls.append("present \(runtime.windows.firstIndex { $0.window === window } ?? -1)")
+        }
+        var removed: [[String]] = []
+        runtime.notifications.authorization = { $0(.authorized) }
+        runtime.notifications.removeDelivered = { removed.append($0) }
+        let chrome = try XCTUnwrap(controller.chromeController)
+        controller.pushGeometry()
+        runtime.start()
+        waitUntil("the first tab", chrome.tabs.tabs.count) { $0 == 1 }
+        let first = try XCTUnwrap(chrome.tabs.tabs.first).id
+        controller.tabActions.new()
+        waitUntil("a second tab, active", (chrome.tabs.tabs.count, chrome.tabs.active)) {
+            $0.0 == 2 && $0.1 != first
+        }
+        let second = try XCTUnwrap(chrome.tabs.active)
+
+        runtime.notifyAgent(tab: first, kind: .blocked, title: "first")
+        runtime.notifyAgent(tab: second, kind: .done, title: "second")
+        runtime.openNotice(tab: first)
+        waitUntil("the first tab active", chrome.tabs.active) { $0 == first }
+        XCTAssertEqual(calls, ["activate", "present 0"])
+
+        // 开第二个窗口，把第一个 tab 挪过去。
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { controller.window }
+        runtime.perform(try commandID(runtime, "New Window"), isRepeat: false)
+        runtime.tick()
+        waitUntil("the new window", runtime.windows.count, timeout: 5) { $0 == 2 }
+        let other = try XCTUnwrap(runtime.windows.last)
+        let otherChrome = try XCTUnwrap(other.chromeController)
+        other.pushGeometry()
+        waitUntil("a tab in the new window", otherChrome.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 1 }
+        other.tabActions.moveTab(first, 0)
+        waitUntil("the first tab moved", (chrome.tabs.tabs.map(\.id), otherChrome.tabs.tabs.map(\.id))) {
+            !$0.0.contains(first) && $0.1.contains(first)
+        }
+        // 清不清在下一轮才定：等的是什么都没发生，转满这段时间。
+        for _ in 0..<5 { _ = CFRunLoopRunInMode(.defaultMode, 0.05, false) }
+        XCTAssertEqual(removed, [], "a moved tab keeps its notice")
+
+        calls = []
+        runtime.openNotice(tab: first)
+        waitUntil("the moved tab active", otherChrome.tabs.active) { $0 == first }
+        XCTAssertEqual(calls, ["activate", "present 1"])
+
+        controller.tabActions.close(second)
+        waitUntil("the closed tab's notice cleared", removed) { $0 == [[AgentNotice.identifier(second)]] }
+        XCTAssertEqual(runtime.windows.count, 1, "closing the last tab closed its window")
+        calls = []
+        runtime.openNotice(tab: second)
+        XCTAssertEqual(calls, ["activate"], "a closed tab only brings Kelp forward")
+    }
+
+    /// Drawn 窗口不发 TABS_CHANGED，不知道它有哪些 tab：有 Drawn 窗口时不清通知，点通知只到前台。
+    func testDrawnWindowsKeepNotices() throws {
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        WindowChrome.preferred = .drawn
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        XCTAssertNil(controller.chromeController)
+        var calls: [String] = []
+        runtime.activate = { calls.append("activate") }
+        runtime.present = { _ in calls.append("present") }
+        var removed: [[String]] = []
+        runtime.notifications.authorization = { $0(.authorized) }
+        runtime.notifications.removeDelivered = { removed.append($0) }
+        runtime.notifyAgent(tab: 7, kind: .blocked, title: "claude")
+        runtime.agentTabsChanged()
+        // 清不清在下一轮才定：等的是什么都没发生，转满这段时间。
+        for _ in 0..<5 { _ = CFRunLoopRunInMode(.defaultMode, 0.05, false) }
+        XCTAssertEqual(removed, [])
+        XCTAssertEqual(runtime.notifications.posted, [7])
+        runtime.openNotice(tab: 7)
+        XCTAssertEqual(calls, ["activate"])
+    }
+
+    /// 原生 tab 栏的右键菜单和改名接上真库：右键 tab，Rust 发 anchor 为 SAVED 的 POPUP_MENU，下一轮
+    /// 弹在右键的格子和点上（popUp 换成记录，不真的弹）；选菜单里的 Rename Tab，Rust 发
+    /// BEGIN_TAB_RENAME，那一格进入编辑；提交以后 TABS_CHANGED 带回新标题。空白处的菜单同样弹在记下
+    /// 的位置。
+    func testTabMenusAndRenameReachTheLibrary() throws {
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        WindowChrome.preferred = .native
+        let restore = try isolateShell()
+        defer { restore() }
+        let config = dir.appendingPathComponent("config/config.toml")
+        try (String(contentsOf: config, encoding: .utf8) + "[window]\ntab_position = \"top\"\n")
+            .write(to: config, atomically: true, encoding: .utf8)
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        var popUps: [(menu: NSMenu, point: NSPoint, view: NSView)] = []
+        controller.popUp = { popUps.append(($0, $1, $2)) }
+        let strip = try XCTUnwrap(controller.chromeController).toolbar.tabStrip
+        controller.pushGeometry()
+        runtime.start()
+        waitUntil("the first tab", strip.cells.count) { $0 == 1 }
+        let cell = try XCTUnwrap(strip.cells.first)
+
+        controller.tabActions.contextMenu(cell.id, cell, NSPoint(x: 12, y: 3))
+        XCTAssertTrue(popUps.isEmpty, "not inside the dispatch")
+        XCTAssertNil(controller.menuAnchor, "kept only during the call")
+        waitUntil("the tab menu", popUps.count) { $0 == 1 }
+        let menu = try XCTUnwrap(popUps.first)
+        XCTAssertTrue(menu.view === cell)
+        XCTAssertEqual(menu.point, NSPoint(x: 12, y: 3))
+        let rename = try XCTUnwrap(menu.menu.items.firstIndex { $0.title == "Rename Tab" })
+        // 和用户选了这一项一样。
+        menu.menu.performActionForItem(at: rename)
+        waitUntil("editing the tab", strip.rename.id) { $0 == cell.id }
+        let field = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSTextField }.first { $0 !== cell.title })
+        // shell 起来以后标题会变（比如变成目录）：预填的是开始编辑时快照里的标题。
+        XCTAssertEqual(field.stringValue, strip.snapshot.tabs.first?.title)
+        XCTAssertTrue(cell.title.isHidden)
+        controller.window.sendEvent(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: controller.window.windowNumber, context: nil, characters: "x",
+                charactersIgnoringModifiers: "x", isARepeat: false, keyCode: 7)!)
+        strip.rename.commitNow()
+        waitUntil("the new title", cell.title.stringValue) { $0 == "x" }
+        XCTAssertFalse(cell.title.isHidden)
+        XCTAssertNil(field.superview)
+
+        controller.tabActions.barContextMenu(strip, NSPoint(x: 300, y: 4))
+        waitUntil("the tab bar menu", popUps.count) { $0 == 2 }
+        XCTAssertTrue(popUps[1].view === strip)
+        XCTAssertEqual(popUps[1].point, NSPoint(x: 300, y: 4))
+        XCTAssertFalse(popUps[1].menu.items.isEmpty)
+
+        // SAVED 却没有记下位置（不经 tabActions 调的）：不弹。等的就是什么都没发生，转满这段时间。
+        kelp_tab_context_menu(try XCTUnwrap(controller.handle), cell.id)
+        for _ in 0..<5 { _ = CFRunLoopRunInMode(.defaultMode, 0.05, false) }
+        XCTAssertEqual(popUps.count, 2)
+
+        // 终端区的右键（anchor 为 VIEW）：弹在终端 view 上按下的地方。
+        let view = controller.view
+        let inside = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+        for type in [NSEvent.EventType.rightMouseDown, .rightMouseUp] {
+            let made = try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: type, location: view.convert(inside, to: nil), modifierFlags: [],
+                    timestamp: 0, windowNumber: controller.window.windowNumber, context: nil,
+                    eventNumber: 0, clickCount: 1, pressure: 1))
+            // mouseEvent 给不了按键号（总是 0，算左键）：经 CGEvent 改成右键再转回来。只在进程里建，
+            // 不投递。
+            let cg = try XCTUnwrap(made.cgEvent)
+            cg.setIntegerValueField(.mouseEventButtonNumber, value: 1)
+            let event = try XCTUnwrap(NSEvent(cgEvent: cg))
+            XCTAssertEqual(event.buttonNumber, 1)
+            if type == .rightMouseDown { view.rightMouseDown(with: event) } else { view.rightMouseUp(with: event) }
+        }
+        waitUntil("the terminal menu", popUps.count) { $0 == 3 }
+        XCTAssertTrue(popUps.last?.view === view)
+        XCTAssertEqual(popUps.last?.point.x ?? 0, inside.x, accuracy: 1)
+        XCTAssertEqual(popUps.last?.point.y ?? 0, inside.y, accuracy: 1)
     }
 
     /// wgpu 画的就是 makeBackingLayer 建的那个 CAMetalLayer：不透明背景时它是 opaque（合成器可以跳过
