@@ -102,6 +102,7 @@ final class Runtime {
     /// （没有时是最后一个）的右下方，显示，推标题栏几何和尺寸。Rust 在第一次 set_titlebar 时按
     /// seed 开 tab，不再调 kelp_app_start。
     func openNewWindow(seed: UInt64) {
+        // openWindow 里还有一层判断；这一层是提前返回，app 已经 shutdown 时不去算错开的来源。
         guard app != nil else { return }
         let from = (keyTerminal() ?? windows.last)?.window
         guard let controller = openWindow(contentSize: Self.defaultContentSize, seed: seed) else {
