@@ -223,7 +223,8 @@ fn run(args: &Args) -> io::Result<()> {
     }
     let one = out.join("one.log");
     let mut all = fs::File::create(&log)?;
-    let (mut ran, mut killed) = (0, 0);
+    // ran：跑了几个；unfinished：其中没有结果的（被 kill 的、esctest 没写结果就退出的）。
+    let (mut ran, mut unfinished) = (0, 0);
     for name in &names {
         if Instant::now() >= deadline {
             writeln!(
@@ -247,8 +248,12 @@ fn run(args: &Args) -> io::Result<()> {
         if run.checksum {
             writeln!(all, "{MARK}sent DECRQCRA")?;
         }
-        if let Some(why) = run.killed {
-            killed += 1;
+        let why = run.killed.or_else(|| {
+            (!text.lines().any(|l| outcome_of(l).is_some()))
+                .then(|| "esctest exited without a result".to_string())
+        });
+        if let Some(why) = why {
+            unfinished += 1;
             writeln!(all, "{MARK}unfinished: {why}")?;
         }
     }
@@ -263,9 +268,9 @@ fn run(args: &Args) -> io::Result<()> {
     if ran < names.len() {
         return Err(past_deadline());
     }
-    if killed > 0 {
+    if unfinished > 0 {
         return Err(io::Error::other(format!(
-            "{killed} tests were killed; the reasons are in {}",
+            "{unfinished} tests did not finish; the reasons are in {}",
             log.display()
         )));
     }
@@ -544,6 +549,21 @@ impl Outcome {
     }
 }
 
+/// esctest 日志里写一个测试结果的那一行：通过、已知问题、跳过或失败。
+fn outcome_of(line: &str) -> Option<Outcome> {
+    if line == "Passed." {
+        Some(Outcome::Passed)
+    } else if line.starts_with("Fails as expected") {
+        Some(Outcome::KnownBug)
+    } else if line.starts_with("Skipped because") {
+        Some(Outcome::Skipped)
+    } else if line.starts_with("*** TEST ") && line.ends_with(" FAILED:") {
+        Some(Outcome::Failed)
+    } else {
+        None
+    }
+}
+
 /// 从日志里按顺序读出每个测试的结果，写成 TSV（测试名、结果、发没发 DECRQCRA），并打印各类的个数。
 /// 不知道发没发 DECRQCRA 的，第三列写 `-`：`one_process` 时日志是一个 esctest 写的，分不清是哪个测试
 /// 发的；被运行器停掉或者没跑的测试，没看到它全部的输出。`one_process` 时测试个数还要和 esctest 最后
@@ -576,18 +596,9 @@ fn summarize(log: &Path, out: &Path, one_process: bool) -> io::Result<()> {
             last.1 = Outcome::ShouldHaveFailed;
             continue;
         }
-        let outcome = if line == "Passed." {
-            Outcome::Passed
-        } else if line.starts_with("Fails as expected") {
-            Outcome::KnownBug
-        } else if line.starts_with("Skipped because") {
-            Outcome::Skipped
-        } else if line.starts_with("*** TEST ") && line.ends_with(" FAILED:") {
-            Outcome::Failed
-        } else {
-            continue;
-        };
-        if last.1 == Outcome::Unfinished {
+        if let Some(outcome) = outcome_of(line)
+            && last.1 == Outcome::Unfinished
+        {
             last.1 = outcome;
         }
     }
