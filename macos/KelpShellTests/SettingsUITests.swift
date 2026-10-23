@@ -74,6 +74,8 @@ final class SettingsUITests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        // 只能事后发现：窗口要是真的显示出来，这时已经显示过了（抢过焦点），这条挡不住，只让用例失败、
+        // 好找到是谁。不显示靠的是 makeSettingsWindow 只建不显示。
         XCTAssertTrue(NSApp.windows.allSatisfy { !$0.isVisible }, "a window became visible")
         window.close()
         window = nil
@@ -138,24 +140,39 @@ final class SettingsUITests: XCTestCase {
     // MARK: 灰掉的行
 
     /// 按 SettingsPages.swift 的 isDisabled 的规则，这份状态里该灰掉的行（`页/节/项`）。照 JSON 另算
-    /// 一遍，不调 isDisabled。
-    static func disabledRows(_ view: JSONValue) -> [String] {
-        let object = view.object ?? [:]
-        let problem = object["problem"].map { $0 != .null } ?? false
+    /// 一遍，不调 isDisabled。结构上的字段（pages、页的 id 和 sections、节的 title 和 items、项的 title）
+    /// 缺了就失败，不当成空的；problem 和项的 key、disabled、requires_class 本来就可以不写（Swift 侧
+    /// 都是可选的）。
+    static func disabledRows(_ view: JSONValue, file: StaticString = #filePath, line: UInt = #line) throws
+        -> [String]
+    {
+        func field(_ object: [String: JSONValue], _ name: String) throws -> JSONValue {
+            try XCTUnwrap(object[name], "missing \(name) in \(object.keys.sorted())", file: file, line: line)
+        }
+        func object(_ value: JSONValue) throws -> [String: JSONValue] {
+            try XCTUnwrap(value.object, "not an object: \(value)", file: file, line: line)
+        }
+        func array(_ object: [String: JSONValue], _ name: String) throws -> [JSONValue] {
+            try XCTUnwrap(field(object, name).array, "\(name) is not an array", file: file, line: line)
+        }
+        func string(_ object: [String: JSONValue], _ name: String) throws -> String {
+            try XCTUnwrap(field(object, name).string, "\(name) is not a string", file: file, line: line)
+        }
+        let view = try object(view)
+        let problem = view["problem"].map { $0 != .null } ?? false
         var rows: [String] = []
-        for page in object["pages"].flatMap(\.array) ?? [] {
-            let page = page.object ?? [:]
-            for section in page["sections"].flatMap(\.array) ?? [] {
-                let section = section.object ?? [:]
-                for item in section["items"].flatMap(\.array) ?? [] {
-                    let item = item.object ?? [:]
+        for page in try array(view, "pages") {
+            let page = try object(page)
+            for section in try array(page, "sections") {
+                let section = try object(section)
+                for item in try array(section, "items") {
+                    let item = try object(item)
                     let hasKey = item["key"].map { $0 != .null } ?? false
                     let off =
                         (problem && hasKey) || item["disabled"] == .bool(true)
                         || (item["requires_class"]?.string.map { NSClassFromString($0) == nil } ?? false)
                     if off {
-                        rows.append(
-                            "\(page["id"]?.string ?? "")/\(section["title"]?.string ?? "")/\(item["title"]?.string ?? "")")
+                        rows.append("\(try string(page, "id"))/\(try string(section, "title"))/\(try string(item, "title"))")
                     }
                 }
             }
@@ -291,29 +308,29 @@ final class SettingsUITests: XCTestCase {
     }
 
     /// 其余每一份状态：解码一致，灰掉的行和规则算的一样，每页都排得出来。
-    func testEveryFixture() {
+    func testEveryFixture() throws {
         for (i, view) in Self.views.enumerated() {
             for (j, page) in Self.imports.enumerated() {
                 let view = Self.withImport(view, page)
                 model.update(json: Self.text(view))
                 assertSwiftSees(view)
-                XCTAssertEqual(disabled, Self.disabledRows(view), "view \(i) import \(j)")
+                XCTAssertEqual(disabled, try Self.disabledRows(view), "view \(i) import \(j)")
             }
             layOutEveryPage()
         }
         // 有语法错误的那一份：带 key 的项都灰掉，确认规则真的灰掉了东西。
-        XCTAssertFalse(Self.disabledRows(Self.views[2]).isEmpty)
+        XCTAssertFalse(try Self.disabledRows(Self.views[2]).isEmpty)
     }
 
     /// 按类名灰掉：有这个类时可点，没有时灰掉。不依赖这台机器有没有 NSGlassEffectView。
-    func testRowsNeedingAClass() {
+    func testRowsNeedingAClass() throws {
         for (name, off) in [("NSObject", false), ("KelpNoSuchClass", true)] {
             let view = Self.withItem(before, key: "window.sidebar_glass") { item in
                 item["requires_class"] = .string(name)
                 item["disabled"] = .null
             }
             model.update(json: Self.text(view))
-            let rows = Self.disabledRows(view)
+            let rows = try Self.disabledRows(view)
             XCTAssertEqual(rows.contains("appearance/Window/Liquid Glass Sidebar"), off, "\(name): \(rows)")
             XCTAssertEqual(disabled, rows, name)
         }

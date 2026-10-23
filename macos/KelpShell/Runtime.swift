@@ -294,8 +294,8 @@ final class Runtime {
 
     /// 某个窗口的 tab 列表变了（TABS_CHANGED），或者窗口要关了（CLOSE_WINDOW：关掉窗口里最后一个
     /// tab 时只发它）：下一轮清掉已经关了的 tab 的通知。等到下一轮，是因为
-    /// tab 挪到别的窗口时，两个窗口的 TABS_CHANGED 一前一后，中间它哪个窗口都不在。拖出来开新窗口的
-    /// tab 要到再下一轮才进新窗口的列表，它的通知会被清掉（用户正在用 Kelp，通知本来也过时了）。
+    /// tab 挪到别的窗口时，两个窗口的 TABS_CHANGED 一前一后，中间它哪个窗口都不在。拖出来开新窗口
+    /// 时通知也留着（【实测】RuntimeTests.testNoticesFollowTheirTab：检查的时候它一直在某个窗口的列表里）。
     func agentTabsChanged() {
         guard !notifications.posted.isEmpty, !noticeCheckQueued else { return }
         noticeCheckQueued = true

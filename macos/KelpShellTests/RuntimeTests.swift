@@ -1210,8 +1210,8 @@ final class RuntimeTests: XCTestCase {
 
     /// 通知跟着 tab 走（真库）。点通知（openNotice）：Kelp 到
     /// 前台，到各个窗口里找那个 tab 现在在哪，切过去，把那个窗口带到前面；tab 挪到别的窗口以后也找得到。
-    /// tab 挪窗口时不清它的通知；关了才清（下一轮；这里关的是窗口里最后一个 tab，Rust 只发
-    /// CLOSE_WINDOW），关了以后点只到前台。
+    /// tab 挪到别的窗口、拖出来开新窗口都不清它的通知；关了才清（下一轮；这里关的是窗口里最后一个
+    /// tab，Rust 只发 CLOSE_WINDOW），关了以后点只到前台。
     func testNoticesFollowTheirTab() throws {
         let restore = try isolateShell()
         defer { restore() }
@@ -1226,7 +1226,7 @@ final class RuntimeTests: XCTestCase {
         var removed: [[String]] = []
         runtime.notifications.authorization = { $0(.authorized) }
         runtime.notifications.removeDelivered = { removed.append($0) }
-        let chrome = try XCTUnwrap(controller.chromeController)
+        let chrome = controller.chromeController
         controller.pushGeometry()
         runtime.start()
         waitUntil("the first tab", chrome.tabs.tabs.count) { $0 == 1 }
@@ -1251,7 +1251,7 @@ final class RuntimeTests: XCTestCase {
         runtime.tick()
         waitUntil("the new window", runtime.windows.count, timeout: 5) { $0 == 2 }
         let other = try XCTUnwrap(runtime.windows.last)
-        let otherChrome = try XCTUnwrap(other.chromeController)
+        let otherChrome = other.chromeController
         other.pushGeometry()
         waitUntil("a tab in the new window", otherChrome.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 1 }
         other.tabActions.moveTab(first, 0)
@@ -1267,9 +1267,45 @@ final class RuntimeTests: XCTestCase {
         waitUntil("the moved tab active", otherChrome.tabs.active) { $0 == first }
         XCTAssertEqual(calls, ["activate", "present 1"])
 
+        // 拖出来开新窗口：走拖 tab 结束的处理（tabDragEnded），和 testATabMovesBetweenWindowsAndOutToANewOne
+        // 一样换掉当前事件和落点上的窗口：松开鼠标、落在桌面上、没有显示着的终端窗口。新窗口下一轮才建。
+        // 【实测】通知照样留着：检查的时候 tab 一直在某个窗口的列表里。
+        let screen = try XCTUnwrap(NSScreen.screens.first, "needs a screen to place the new window")
+        let saved = (
+            TerminalWindowController.currentEvent, TerminalWindowController.windowNumberAt,
+            TerminalWindowController.isOnScreen, TerminalWindowController.topWindowOwner
+        )
+        defer {
+            (
+                TerminalWindowController.currentEvent, TerminalWindowController.windowNumberAt,
+                TerminalWindowController.isOnScreen, TerminalWindowController.topWindowOwner
+            ) = saved
+        }
+        let up = NSEvent.mouseEvent(
+            with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
+        TerminalWindowController.currentEvent = { up }
+        TerminalWindowController.windowNumberAt = { _ in 0 }
+        TerminalWindowController.isOnScreen = { _ in false }
+        TerminalWindowController.topWindowOwner = { _ in .nothing }
+        let drop = NSPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY)
+        other.tabDragBegan(at: NSPoint(x: other.window.frame.minX + 40, y: other.window.frame.maxY - 20))
+        other.tabDragEnded(first, at: drop, dropped: false)
+        waitUntil("the torn-off window", runtime.windows.count, timeout: 5) { $0 == 3 }
+        let torn = try XCTUnwrap(runtime.windows.last)
+        waitUntil("the tab in the torn-off window", torn.chromeController.tabs.tabs.map(\.id),
+            tick: { runtime.tick() }) { $0 == [first] }
+        // 等的是什么都没发生，转满这段时间。
+        let quiet = Date(timeIntervalSinceNow: 1)
+        while Date() < quiet { _ = CFRunLoopRunInMode(.defaultMode, 0.05, false) }
+        XCTAssertEqual(removed, [], "a torn-off tab keeps its notice")
+        calls = []
+        runtime.openNotice(tab: first)
+        XCTAssertEqual(calls, ["activate", "present 2"])
+
         controller.tabActions.close(second)
         waitUntil("the closed tab's notice cleared", removed) { $0 == [[AgentNotice.identifier(second)]] }
-        XCTAssertEqual(runtime.windows.count, 1, "closing the last tab closed its window")
+        XCTAssertFalse(runtime.windows.contains { $0 === controller }, "closing the last tab closed its window")
         calls = []
         runtime.openNotice(tab: second)
         XCTAssertEqual(calls, ["activate"], "a closed tab only brings Kelp forward")
