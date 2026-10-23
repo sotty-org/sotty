@@ -5,7 +5,8 @@ use kelp_core::ClearOutcome;
 
 use super::State;
 use super::measure::{Join, join_width};
-use crate::modes::Mode;
+use super::screen::Protection;
+use crate::modes::{Mode, ModeSet};
 use crate::storage::{Cell, ContentTag, RowFlags, RowMut, Semantic, Wide};
 use crate::unicode;
 
@@ -660,10 +661,90 @@ impl State {
         c.pending_wrap = false;
     }
 
+    /// CUB、BS：左移。光标在左边距或它右边时停在左边距，在左边距左边时停在第 0 列（xterm 的
+    /// `CursorBack`；libghostty 不看左边距，差异清单 cub-left-margin）。
+    ///
+    /// DECAWM 开着、又开了反向折行时，到了左边距接着退到上一行的右边距（和 libghostty 的
+    /// `cursorLeft` 一样）：
+    /// - ?45：只退进软换行接过来的上一行，到滚动区顶行为止。光标本来就在顶行或更上面、又在左边距时，
+    ///   直接去滚动区左上角；
+    /// - ?1045（优先）：不管上一行是不是软换行；退过滚动区顶行时绕到底行的右边距，到第 0 行为止。
+    ///
+    /// 两种反向折行下，pending wrap 的光标先抵掉一步。
+    #[inline]
     pub(crate) fn cursor_left(&mut self, n: u16) {
+        const REVERSE: u64 = ModeSet::mask(&[Mode::ReverseWrap, Mode::ReverseWrapExt]);
+        // 快路径（BS 的绝大多数情况）：没有左边距、两种反向折行都没开，直接左移。内联到 BS 里，
+        // 边距和反向折行放在单独的函数里，不让它们把这里撑大。
+        if self.left == 0 && !self.modes.any(REVERSE) {
+            let c = &mut self.screen_mut().cursor;
+            c.x = c.x.saturating_sub(n.max(1));
+            c.pending_wrap = false;
+            return;
+        }
+        self.cursor_left_slow(n);
+    }
+
+    #[inline(never)]
+    fn cursor_left_slow(&mut self, n: u16) {
+        let mut n = n.max(1);
+        let extended = self.modes.get(Mode::ReverseWrapExt);
+        let reverse =
+            self.modes.get(Mode::Autowrap) && (extended || self.modes.get(Mode::ReverseWrap));
+        let (top, bottom, right) = (self.top, self.bottom, self.right);
+        let x = self.screen().cursor.x;
+        let left = if x < self.left { 0 } else { self.left };
         let c = &mut self.screen_mut().cursor;
-        c.x = c.x.saturating_sub(n.max(1));
-        c.pending_wrap = false;
+        if !reverse {
+            c.x = x.saturating_sub(n).max(left);
+            c.pending_wrap = false;
+            return;
+        }
+        if c.pending_wrap {
+            c.pending_wrap = false;
+            n -= 1;
+            if n == 0 {
+                return;
+            }
+        }
+        if !extended && c.x == left && c.y <= top {
+            c.x = left;
+            c.y = top;
+            return;
+        }
+        loop {
+            let c = &mut self.screen_mut().cursor;
+            let step = (c.x - left).min(n);
+            c.x -= step;
+            n -= step;
+            if n == 0 {
+                break;
+            }
+            if c.y == top {
+                if !extended {
+                    break;
+                }
+                (c.x, c.y) = (right, bottom);
+                n -= 1;
+                continue;
+            }
+            if c.y == 0 {
+                break;
+            }
+            let y = c.y;
+            if !extended {
+                let wrapped = self
+                    .screen_mut()
+                    .row_above_mut(y)
+                    .is_some_and(|r| r.row.flags.contains(RowFlags::WRAPPED));
+                if !wrapped {
+                    break;
+                }
+            }
+            let c = &mut self.screen_mut().cursor;
+            (c.x, c.y) = (right, y - 1);
+            n -= 1;
+        }
     }
 
     /// CUF：右移，光标在右边距或它左边时停在右边距，否则停在屏幕右边。
@@ -749,9 +830,7 @@ impl State {
 
     /// BS：左移一格。处于 pending wrap 时也左移（光标此时在最后一列，和 libghostty、xterm 一致）。
     pub(crate) fn backspace(&mut self) {
-        let c = &mut self.screen_mut().cursor;
-        c.pending_wrap = false;
-        c.x = c.x.saturating_sub(1);
+        self.cursor_left(1);
     }
 
     /// LF / VT / FF：下移一行，到滚动区底部时滚动。LNM 打开时同时回车。
@@ -1056,7 +1135,17 @@ impl State {
 
     // ---------------------------------------------------------------- 擦除和插入
 
-    pub(crate) fn erase_line(&mut self, mode: Erase) {
+    /// EL；`selective` 是 DECSEL（`CSI ? K`）。按要不要跳过受保护的格子分成两份（const 泛型），
+    /// 不看保护的那份里没有保护的分支。
+    pub(crate) fn erase_line(&mut self, mode: Erase, selective: bool) {
+        if self.screen().erase_skips_protected(selective) {
+            self.erase_line_impl::<true>(mode);
+        } else {
+            self.erase_line_impl::<false>(mode);
+        }
+    }
+
+    fn erase_line_impl<const PROTECT: bool>(&mut self, mode: Erase) {
         let cols = self.cols_usize();
         let blank = self.blank();
         let screen = self.screen_mut();
@@ -1070,7 +1159,7 @@ impl State {
                 } else {
                     x
                 };
-                r.fill(from, cols, blank);
+                r.erase(from, cols, blank, PROTECT);
                 self.reset_wrap(y);
             }
             Erase::Above => {
@@ -1079,31 +1168,40 @@ impl State {
                 } else {
                     x + 1
                 };
-                r.fill(0, to.min(cols), blank);
+                r.erase(0, to.min(cols), blank, PROTECT);
             }
             Erase::All | Erase::Scrollback => {
-                r.fill(0, cols, blank);
+                r.erase(0, cols, blank, PROTECT);
                 self.reset_wrap(y);
             }
         }
     }
 
-    pub(crate) fn erase_display(&mut self, mode: Erase) {
+    /// ED；`selective` 是 DECSED（`CSI ? J`）。ED 3 不看保护。同 [`Self::erase_line`] 分成两份。
+    pub(crate) fn erase_display(&mut self, mode: Erase, selective: bool) {
+        if self.screen().erase_skips_protected(selective) {
+            self.erase_display_impl::<true>(mode);
+        } else {
+            self.erase_display_impl::<false>(mode);
+        }
+    }
+
+    fn erase_display_impl<const PROTECT: bool>(&mut self, mode: Erase) {
         let (cols, rows) = (self.cols_usize(), self.rows);
         let blank = self.blank();
         match mode {
             Erase::Below => {
-                self.erase_line(Erase::Below);
+                self.erase_line_impl::<PROTECT>(Erase::Below);
                 let y = self.screen().cursor.y;
                 for row in y + 1..rows {
-                    self.clear_screen_row(row, cols, blank);
+                    self.clear_screen_row(row, cols, blank, PROTECT);
                 }
             }
             Erase::Above => {
-                self.erase_line(Erase::Above);
+                self.erase_line_impl::<PROTECT>(Erase::Above);
                 let y = self.screen().cursor.y;
                 for row in 0..y {
-                    self.clear_screen_row(row, cols, blank);
+                    self.clear_screen_row(row, cols, blank, PROTECT);
                 }
             }
             Erase::All => {
@@ -1136,7 +1234,7 @@ impl State {
                         None => (cursor.x, cursor.y) = (0, 0),
                     }
                 }
-                self.clear_active(blank);
+                self.clear_active(blank, PROTECT);
             }
             Erase::Scrollback => {
                 let (alt, cell_px) = (self.alt_active, self.cell_px);
@@ -1155,11 +1253,11 @@ impl State {
         }
     }
 
-    /// 清空整个活动区，光标不动。
-    fn clear_active(&mut self, blank: Cell) {
+    /// 清空整个活动区，光标不动；`protect` 时受保护的格子留着。
+    fn clear_active(&mut self, blank: Cell, protect: bool) {
         let cols = self.cols_usize();
         for row in 0..self.rows {
-            self.clear_screen_row(row, cols, blank);
+            self.clear_screen_row(row, cols, blank, protect);
         }
         self.screen_mut().cursor.pending_wrap = false;
         // 清屏连同屏幕上的图片摆放一起清掉（推进 scrollback 的那部分保留），
@@ -1189,13 +1287,14 @@ impl State {
             return ClearOutcome::Ignored;
         }
         self.selection = None;
-        self.erase_display(Erase::Scrollback);
+        self.erase_display(Erase::Scrollback, false);
         let c = self.screen().cursor;
         if self.cursor_at_prompt() {
             // 不走 ED 2 的提示符启发式，那会把屏幕推进刚清空的 scrollback（差异清单
-            // clear-to-start-at-prompt）。
+            // clear-to-start-at-prompt）。保护照 ED 2 的规则（libghostty 这里调 eraseDisplay）。
             let blank = self.blank();
-            self.clear_active(blank);
+            let protect = self.screen().erase_skips_protected(false);
+            self.clear_active(blank, protect);
             return ClearOutcome::ClearedAtPrompt;
         }
         // 先删图再删行：光标行以上的行里锚着的摆放要连同图片一起删掉。反过来的话，删行时那些摆放
@@ -1211,7 +1310,7 @@ impl State {
             }
             screen.pen_changed();
             screen.cursor.y = 0;
-            self.erase_display(Erase::Scrollback);
+            self.erase_display(Erase::Scrollback, false);
         }
         self.full_damage = true;
         ClearOutcome::Cleared
@@ -1250,7 +1349,14 @@ impl State {
         })
     }
 
-    fn clear_screen_row(&mut self, y: u16, cols: usize, blank: Cell) {
+    fn clear_screen_row(&mut self, y: u16, cols: usize, blank: Cell, protect: bool) {
+        if protect {
+            // 只清没受保护的格子，行的属性（软换行、续行、提示符标记）都留着（libghostty 的 clearRows）。
+            self.screen_mut()
+                .row_mut(y)
+                .fill_unprotected(0, cols, blank);
+            return;
+        }
         let screen = self.screen_mut();
         let i = screen.row_index(y);
         let tail = screen.pages.tail_mut();
@@ -1267,17 +1373,24 @@ impl State {
         let screen = self.screen_mut();
         let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
         screen.cursor.pending_wrap = false;
+        // ECH 只在最近一次打开保护用的是 SPA 时跳过受保护的格子，没有 DECSEL 那样的变体。
+        let protect = screen.protection == Protection::Iso;
         self.split_wrapped_wide(x, y, blank);
         let mut r = self.screen_mut().row_mut(y);
         let mut from = x;
         let mut to = (x + n.max(1) as usize).min(cols);
         if r.cells[from].wide() == Wide::SpacerTail {
-            from -= 1;
+            if protect {
+                // 起点切开的宽字符整个清掉，受保护也一样（libghostty 先 splitCellBoundary，不看保护）。
+                r.fill(from - 1, from + 1, blank);
+            } else {
+                from -= 1;
+            }
         }
         if to < cols && r.cells[to].wide() == Wide::SpacerTail {
             to += 1;
         }
-        r.fill(from, to, blank);
+        r.erase(from, to, blank, protect);
         // 擦掉的格子不再接到下一行（libghostty 的 eraseChars 也调 cursorResetWrap）。
         self.reset_wrap(y);
     }
@@ -1464,7 +1577,8 @@ fn write_char(
 }
 
 /// 左右边距把宽字符切成两半时，第 `x` 格（其中一半）改成空的窄格，样式留着（libghostty
-/// rowWillBeShifted 只清码点和宽窄标记）。超链接也去掉：空格子上的链接点不到。
+/// rowWillBeShifted 只清码点和宽窄标记）。超链接也去掉：空格子上的链接点不到（libghostty 留着，差异
+/// 清单 `margin-split-wide-drops-link`）。
 fn empty_half(r: &mut RowMut<'_>, x: usize) {
     let mut cell = r.cells[x].with_char('\0', Wide::Narrow);
     cell.set_link_bit(false);

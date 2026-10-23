@@ -24,13 +24,16 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// 画一帧（kelp_window_frame），返回下一帧还要不要画。两条路都经过它；测试换成计数的闭包。
     lazy var drawFrame: (CFTimeInterval) -> Bool = { [unowned self] ts in
         guard let handle = self.handle else { return false }
+        defer { self.view.accessibilityText = nil }
         return kelp_window_frame(handle, ts)
     }
+    /// tab 状态变了时播报（TABS_CHANGED）。
+    let announcer = TabAnnouncer()
     /// 最近一次 SET_IME_RECT，firstRectForCharacterRange 用它回答。
     private(set) var imeRect: NSRect?
     private var keyUpMonitor: Any?
     private var dialogs: DialogPresenter!
-    private weak var runtime: Runtime?
+    private(set) weak var runtime: Runtime?
     /// 正在就地改名的输入框和它的编号（BEGIN_INLINE_EDIT）。结束时的回调也清它。
     private var inlineEdit: (id: UInt64, field: InlineField)?
     /// 就地编辑结束了：提交时带文字，取消时 nil（kelp_inline_edit_ended）。测试换成记录的闭包。
@@ -49,6 +52,27 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         guard let handle = self.handle else { return }
         kelp_window_sidebar_changed(handle, Float(width), collapsed)
     }
+
+    /// 原生 tab 栏上的操作（Native）：kelp_tab_*。测试换成记录的结构。
+    lazy var tabActions = TabActions(
+        select: { [unowned self] id in
+            guard let handle = self.handle else { return }
+            kelp_tab_select(handle, id)
+        },
+        close: { [unowned self] id in
+            guard let handle = self.handle else { return }
+            kelp_tab_close(handle, id)
+        },
+        new: { [unowned self] in
+            guard let handle = self.handle else { return }
+            kelp_tab_new(handle)
+        },
+        movePane: { [unowned self] pane, index, from in
+            guard let handle = self.handle else { return }
+            kelp_pane_move_to_tab(handle, pane, index)
+            // 从别的窗口拖来的：焦点跟着 pane 走。Rust 不改 key window（kelp-f6 定）。
+            if from !== self.window { self.runtime?.present(self.window) }
+        })
 
     /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
     /// runtime 给对话框、右键菜单和就地编辑回报用。
@@ -78,7 +102,16 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case .native:
             let controller = ChromeController(container: container, size: contentSize)
             controller.sidebarChanged = { [unowned self] in self.sidebarChanged($0, $1) }
+            // 调用时才取 tabActions：测试建好窗口以后再换。
+            controller.tabActions = TabActions(
+                select: { [unowned self] in self.tabActions.select($0) },
+                close: { [unowned self] in self.tabActions.close($0) },
+                new: { [unowned self] in self.tabActions.new() },
+                movePane: { [unowned self] in self.tabActions.movePane($0, $1, $2) })
             chromeController = controller
+            // 先装 toolbar 再定内容尺寸：toolbar 让标题栏变高，内容尺寸照样是 contentSize。
+            window.toolbar = controller.toolbar.toolbar
+            window.toolbarStyle = ChromeToolbar.style
             window.contentViewController = controller
             window.setContentSize(contentSize)
         }
@@ -116,8 +149,14 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     }
 
     /// 建窗口时读一次。测试直接改它，不写 defaults。
-    static var usesDisplayLink =
-        UserDefaults.standard.object(forKey: "KelpDisplayLink") as? Bool ?? true
+    static var usesDisplayLink = displayLinkSetting(UserDefaults.standard)
+
+    /// defaults 里的 KelpDisplayLink，没写时开。启动参数（`-KelpDisplayLink NO`）进来的是字符串，
+    /// `as? Bool` 转不过来、落到默认的开（2026-10-23 的测量因此作废），所以用 bool(forKey:)：
+    /// 它也认 "NO"、"0"、"false"。
+    static func displayLinkSetting(_ defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: "KelpDisplayLink") == nil || defaults.bool(forKey: "KelpDisplayLink")
+    }
 
     /// 建 display link：view 的（隐藏时系统不回调）。测试换成 NSScreen 的，窗口不显示也有 vsync。
     static var makeDisplayLink: (NSView, Any, Selector) -> CADisplayLink = {
@@ -136,6 +175,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             kelp_window_free(handle)
         }
         dialogs.dismissAll()
+        announcer.cancel()
         // Rust 那边窗口已经没了，不回报。
         inlineEdit?.field.abandon()
         inlineEdit = nil
@@ -256,6 +296,14 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         return text.ptr == nil ? nil : Clipboard.string(text)
     }
 
+    func visibleText() -> String {
+        guard let handle else { return "" }
+        // NULL（正在画，或者没有活动 pane，不是空屏）由 Clipboard.string 给成空串，见协议的注释。
+        let text = kelp_window_visible_text(handle)
+        defer { kelp_string_free(text) }
+        return Clipboard.string(text)
+    }
+
     func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool {
         guard let handle else { return false }
         // 文件系统表示只在闭包里有效：各拷一份 C 字符串，调完释放。路径里不会有 NUL。
@@ -304,6 +352,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             }
         }
         kelp_window_resize(handle, size.width, size.height, scale)
+        // 这里也画了一帧，不经过 drawFrame。
+        view.accessibilityText = nil
     }
 
     // MARK: NSWindowDelegate
@@ -329,8 +379,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     }
 
     /// 保底：view 的 viewDidEndLiveResize 没到（比如拖动中 view 换了位置）时也告诉 Rust 拖完了，
-    /// 网格回到居中。已经告诉过时 Rust 什么也不做。不在 tick 之前读 view.inLiveResize：第 4a 阶段
-    /// 拖侧栏分隔条时也调 liveResize(true)，那时 inLiveResize 是 false，会把它冲掉。
+    /// 网格回到居中。已经告诉过时 Rust 什么也不做。拖侧栏分隔条时 AppKit 也给 view 发 live resize
+    /// （【实测】进程内合成的拖动，macos-shell.md 4a-1），不经过这里。
     func windowDidEndLiveResize(_ notification: Notification) { liveResize(false) }
 
     func windowDidEnterFullScreen(_ notification: Notification) { pushGeometry() }
@@ -341,7 +391,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) { pushGeometry() }
     func windowDidFailToExitFullScreen(_ window: NSWindow) { pushGeometry() }
 
-    /// 关不关由 Rust 决定：有任务在跑时先问，确认后发 QUIT（第 1 阶段只有一个窗口，关窗就是退出）。
+    /// 关不关由 Rust 决定：有任务在跑时先问，确认后发 CLOSE_WINDOW；是最后一个窗口时发 QUIT。
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard let handle else { return true }
         kelp_window_close_requested(handle)
@@ -358,7 +408,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_SET_TITLE:
             window.title = Clipboard.string(data.string)
         case KELP_EFFECT_TOGGLE_FULLSCREEN:
-            window.toggleFullScreen(nil)
+            // 不显示的窗口不切（测试）：toggleFullScreen 会把它显示出来，再进全屏的 Space。
+            if window.isVisible { window.toggleFullScreen(nil) }
         case KELP_EFFECT_SET_MIN_SIZE:
             let size = NSSize(width: data.size.w, height: data.size.h)
             // Native 时只是终端区的：窗口的最小尺寸由 AppKit 按约束合出来（加上侧栏和标题栏）。
@@ -405,9 +456,20 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_TAB_LAYOUT_CHANGED:
             // 建窗口时（窗口还没显示）不做折叠动画。
             chromeController?.apply(TabLayout(data.tab_layout), animate: window.isVisible)
-        case KELP_EFFECT_TABS_CHANGED, KELP_EFFECT_BEGIN_TAB_RENAME:
-            // tab 列表和就地改名在第 4a 阶段后面几批接上。
+        case KELP_EFFECT_TABS_CHANGED:
+            // 只在回调期间有效：先拷出来。坏的 JSON 留着旧的列表。
+            if let snapshot = TabSnapshot(json: Clipboard.data(data.string)) {
+                announcer.show(snapshot)
+                chromeController?.showTabs(snapshot)
+            }
+        case KELP_EFFECT_BEGIN_TAB_RENAME:
+            // 就地改名在第 4a-4 批接上。
             break
+        case KELP_EFFECT_BEGIN_PANE_DRAG:
+            // 指向的结构和 title 只在这次回调期间有效：先拷下来。
+            if let drag = data.pane_drag { beginPaneDrag(PaneDrag(drag.pointee)) }
+        case KELP_EFFECT_CLOSE_WINDOW:
+            if let runtime { runtime.closeWindow(self) } else { detach() }
         default:
             return false
         }
@@ -420,7 +482,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// 返回才派发，终端停止刷新（kelp.h 的 POPUP_MENU）。
     private func popUpMenu(json: Data, x: Double, y: Double) {
         Runtime.nextTurn { [weak self] in
-            guard let self, self.handle != nil,
+            // 不显示的窗口不弹（测试）：popUp 会进菜单跟踪，真的显示出来。
+            guard let self, self.handle != nil, self.window.isVisible,
                 let menu = ContextMenu(
                     json: json,
                     onSelect: { [weak runtime = self.runtime] id in
@@ -518,6 +581,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_CURSOR_POINTER: return .pointingHand
         case KELP_CURSOR_COL_RESIZE: return .resizeLeftRight
         case KELP_CURSOR_ROW_RESIZE: return .resizeUpDown
+        case KELP_CURSOR_OPEN_HAND: return .openHand
         default: return .arrow
         }
     }
@@ -529,7 +593,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// 在派发里调的话，拖动期间 Rust 的效果都排在这次派发后面，内容停住；这期间跑到的 QUIT 块
     /// 也会在派发途中释放 app。下一轮在 mouseDown 处理完之后、取下一个事件之前，鼠标还按着。
     private func titlebarPress() {
-        guard !window.styleMask.contains(.fullScreen),
+        guard window.isVisible, !window.styleMask.contains(.fullScreen),
             let event = NSApp.currentEvent,
             event.type == .leftMouseDown,
             event.window === window,

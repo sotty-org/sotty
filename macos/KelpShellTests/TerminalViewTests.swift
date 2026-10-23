@@ -35,6 +35,13 @@ final class Recorder: TerminalInput {
     }
     func imeCommit(_ text: String) { log.append("commit \(text)") }
     func selectionText() -> String? { selection }
+    /// 屏幕文字，和被问了几次。
+    var visible = ""
+    var visibleAsked = 0
+    func visibleText() -> String {
+        visibleAsked += 1
+        return visible
+    }
     /// 拖放，一次一行："files x,y 路径|路径" 或 "text x,y 文字"。
     var drops: [String] = []
     /// Rust 粘了没有。
@@ -200,16 +207,18 @@ final class TerminalViewTests: XCTestCase {
     /// 只实现用得到的两样：pasteboard 和位置（窗口坐标）。
     final class Drag: NSObject, NSDraggingInfo {
         let draggingPasteboard: NSPasteboard
-        let draggingLocation: NSPoint
-        @MainActor init(_ board: NSPasteboard, at location: NSPoint) {
+        var draggingLocation: NSPoint
+        /// 拖动的来源：本进程开的拖动才有，别的进程的是 nil。
+        let draggingSource: Any?
+        @MainActor init(_ board: NSPasteboard, at location: NSPoint, source: Any? = nil) {
             draggingPasteboard = board
             draggingLocation = location
+            draggingSource = source
         }
         var draggingDestinationWindow: NSWindow? { nil }
         var draggingSourceOperationMask: NSDragOperation { .every }
         var draggedImageLocation: NSPoint { .zero }
         var draggedImage: NSImage? { nil }
-        var draggingSource: Any? { nil }
         var draggingSequenceNumber: Int { 1 }
         func slideDraggedImage(to screenPoint: NSPoint) {}
         var draggingFormation: NSDraggingFormation = .default
@@ -297,6 +306,47 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertFalse(offer { board.setString("echo hi", forType: .string) }.taken)
         XCTAssertFalse(offer { board.writeObjects([URL(fileURLWithPath: "/tmp") as NSURL]) }.taken)
         XCTAssertEqual(recorder.drops.count, 2)
+    }
+
+    /// VoiceOver：终端区是 text area，value 是屏幕文字。被问时才取，画完一帧（accessibilityText 清掉）
+    /// 之前不再问 Rust。
+    func testVoiceOverReadsTheScreen() {
+        XCTAssertTrue(view.isAccessibilityElement())
+        XCTAssertEqual(view.accessibilityRole(), .textArea)
+        XCTAssertEqual(view.accessibilityLabel(), "Terminal")
+        XCTAssertEqual(recorder.visibleAsked, 0, "nothing is fetched up front")
+        recorder.visible = "kelp>\n你好 ok"
+        XCTAssertEqual(view.accessibilityValue() as? String, "kelp>\n你好 ok")
+        XCTAssertEqual(view.accessibilityNumberOfCharacters(), 11)
+        XCTAssertEqual(view.accessibilityVisibleCharacterRange(), NSRange(location: 0, length: 11))
+        recorder.visible = "kelp> ls"
+        XCTAssertEqual(view.accessibilityValue() as? String, "kelp>\n你好 ok", "kept until a frame")
+        XCTAssertEqual(recorder.visibleAsked, 1)
+        view.accessibilityText = nil
+        XCTAssertEqual(view.accessibilityValue() as? String, "kelp> ls")
+        XCTAssertEqual(recorder.visibleAsked, 2)
+    }
+
+    /// 按范围取的文字从同一份缓存截（UTF-16 的范围），越界的部分截掉。
+    func testVoiceOverReadsARange() {
+        recorder.visible = "kelp>\n你好 ok"
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 6, length: 2)), "你好")
+        XCTAssertEqual(view.accessibilityAttributedString(for: NSRange(location: 0, length: 4))?.string, "kelp")
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 9, length: 10)), "ok")
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 11, length: 0)), "")
+        XCTAssertNil(view.accessibilityString(for: NSRange(location: 12, length: 1)))
+        XCTAssertEqual(recorder.visibleAsked, 1)
+    }
+
+    /// 选区的文字只在有选区时取（取要拿内核锁）。
+    func testVoiceOverReadsTheSelection() {
+        recorder.selection = "secret"
+        XCTAssertNil(view.accessibilitySelectedText(), "no selection")
+        recorder.hasSelection = true
+        XCTAssertEqual(view.accessibilitySelectedText(), "secret")
+        view.input = nil
+        XCTAssertNil(view.accessibilitySelectedText())
+        XCTAssertEqual(view.accessibilityValue() as? String, "")
     }
 
     /// attachedSheet 由测试指定：真的挂 sheet 会显示窗口。

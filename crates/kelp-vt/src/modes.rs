@@ -28,7 +28,6 @@ pub(crate) enum Mode {
     AltScroll,         // 1007
     MouseUrxvt,        // 1015
     MouseSgrPixels,    // 1016
-    AltSendsEscape,    // 1036
     AltScreen,         // 1047
     SaveCursor,        // 1048
     AltScreenSave,     // 1049
@@ -37,6 +36,8 @@ pub(crate) enum Mode {
     GraphemeCluster,   // 2027
     ColorSchemeReport, // 2031
     InBandResize,      // 2048
+    ReverseWrap,       // 45
+    ReverseWrapExt,    // 1045
 }
 
 const DEC: &[(u16, Mode)] = &[
@@ -48,6 +49,7 @@ const DEC: &[(u16, Mode)] = &[
     (9, Mode::MouseX10),
     (12, Mode::CursorBlink),
     (25, Mode::CursorVisible),
+    (45, Mode::ReverseWrap),
     (47, Mode::AltScreenLegacy),
     (66, Mode::KeypadNumeric),
     (69, Mode::LeftRightMargins),
@@ -60,7 +62,7 @@ const DEC: &[(u16, Mode)] = &[
     (1007, Mode::AltScroll),
     (1015, Mode::MouseUrxvt),
     (1016, Mode::MouseSgrPixels),
-    (1036, Mode::AltSendsEscape),
+    (1045, Mode::ReverseWrapExt),
     (1047, Mode::AltScreen),
     (1048, Mode::SaveCursor),
     (1049, Mode::AltScreenSave),
@@ -93,6 +95,9 @@ impl Default for ModeSet {
         m.set(Mode::CursorVisible, true);
         // 和 Ghostty app 的默认（grapheme-width-method = unicode）一致，见设计文档 §3.7。
         m.set(Mode::GraphemeCluster, true);
+        // 和 libghostty、alacritty 一样默认开：alt screen 里没开鼠标上报的程序（less、man）靠它把滚轮
+        // 转成方向键。DECSTR 不复位它（libghostty 的 softReset 也不复位）。
+        m.set(Mode::AltScroll, true);
         m
     }
 }
@@ -101,6 +106,21 @@ impl ModeSet {
     #[inline]
     pub(crate) fn get(self, m: Mode) -> bool {
         self.0 & 1 << m as u8 != 0
+    }
+
+    /// `mask`（[`ModeSet::mask`]）里的模式有没有开着的：一次比较查几个模式。
+    #[inline]
+    pub(crate) fn any(self, mask: u64) -> bool {
+        self.0 & mask != 0
+    }
+
+    pub(crate) const fn mask(modes: &[Mode]) -> u64 {
+        let (mut m, mut i) = (0, 0);
+        while i < modes.len() {
+            m |= 1 << modes[i] as u8;
+            i += 1;
+        }
+        m
     }
 
     #[inline]

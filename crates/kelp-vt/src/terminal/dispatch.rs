@@ -4,13 +4,32 @@ use kelp_core::{CellFlags, Color, CursorShape, Rgb, TermEvent, UnderlineStyle};
 
 use super::State;
 use super::ops::Erase;
-use super::screen::{Cursor, Saved};
+use super::screen::{Cursor, Protection, Saved};
 use crate::charset::Charset;
 use crate::modes::{Mode, ModeSet};
 use crate::parser::{Params, Perform};
 
 /// DA1 的应答：VT220、ANSI 颜色、剪贴板。
 const DA1: &[u8] = b"\x1b[?62;22;52c";
+
+/// DECRQM 报 4（永久重置）的模式，(序号, 是不是 DEC 模式)，和 libghostty 一样：ECMA-48 里 kelp 永远
+/// 不会实现的 GATM、SRTM、VEM、HEM、PUM、FEAM、FETM、MATM、TTM、SATM、TSM、EBM，和 DECECM（`?117`，
+/// kelp 擦除时一直用当前背景色）。
+const PERMANENTLY_RESET: [(u16, bool); 13] = [
+    (1, false),
+    (5, false),
+    (7, false),
+    (10, false),
+    (11, false),
+    (13, false),
+    (14, false),
+    (15, false),
+    (16, false),
+    (17, false),
+    (18, false),
+    (19, false),
+    (117, true),
+];
 
 /// 第 `i` 个参数（只看第一级），缺省或为 0 时取 `default`。
 fn param(params: &Params, i: usize, default: u16) -> u16 {
@@ -71,8 +90,13 @@ impl Perform for State {
             ([], b'c') => self.full_reset(),
             // DECID：DA1 的旧写法，xterm 和 libghostty 都按 DA1 答。
             ([], b'Z') => self.reply(DA1),
-            ([], b'=') => self.keypad_app = true,
-            ([], b'>') => self.keypad_app = false,
+            // DECKPAM、DECKPNM：和 DECNKM（?66）是同一个状态（xterm 的 MODE_DECKPAM，libghostty 的
+            // keypad_keys）。
+            // SPA、EPA：ISO 的字符保护（受保护的格子 ED、EL、ECH 也跳过）。
+            ([], b'V') => self.set_protection(Protection::Iso),
+            ([], b'W') => self.set_protection(Protection::Off),
+            ([], b'=') => self.modes.set(Mode::KeypadNumeric, true),
+            ([], b'>') => self.modes.set(Mode::KeypadNumeric, false),
             ([i @ (b'(' | b')' | b'*' | b'+')], f) => {
                 let slot = (i - b'(') as usize;
                 self.screen_mut().charsets.g[slot] = Charset::from_final(f);
@@ -108,14 +132,15 @@ impl Perform for State {
             ([], 'G') | ([], '`') => self.goto_col(p1() - 1),
             ([], 'H') | ([], 'f') => self.goto(param(params, 1, 1) - 1, p1() - 1),
             ([], 'I') => self.tab(p1()),
+            // `CSI ? J`、`CSI ? K` 是 DECSED、DECSEL：跳过受保护的格子。
             ([], 'J') | ([b'?'], 'J') => {
                 if let Some(e) = erase_kind(param0(params, 0)) {
-                    self.erase_display(e);
+                    self.erase_display(e, !intermediates.is_empty());
                 }
             }
             ([], 'K') | ([b'?'], 'K') => {
                 if let Some(e) = erase_kind(param0(params, 0)) {
-                    self.erase_line(e);
+                    self.erase_line(e, !intermediates.is_empty());
                 }
             }
             ([], 'L') => self.insert_lines(p1()),
@@ -141,6 +166,8 @@ impl Perform for State {
             ([], 'l') => self.set_ansi_modes(params, false),
             ([b'?'], 'h') => self.set_dec_modes(params, true),
             ([b'?'], 'l') => self.set_dec_modes(params, false),
+            ([b'?'], 's') => self.save_dec_modes(params),
+            ([b'?'], 'r') => self.restore_dec_modes(params),
             ([], 'm') => self.sgr(params),
             ([], 'n') => self.device_status(param0(params, 0), false),
             ([b'?'], 'n') => self.device_status(param0(params, 0), true),
@@ -148,6 +175,12 @@ impl Perform for State {
             ([b'$'], 'p') => self.report_mode(param0(params, 0), false),
             ([b'?', b'$'], 'p') => self.report_mode(param0(params, 0), true),
             ([b' '], 'q') => self.set_cursor_style(param0(params, 0)),
+            // DECSCA：1 打开 DEC 的字符保护，0、2 关掉；别的值、多个参数都不认（libghostty 同样）。
+            ([b'"'], 'q') if params.len() <= 1 => match param0(params, 0) {
+                0 | 2 => self.set_protection(Protection::Off),
+                1 => self.set_protection(Protection::Dec),
+                _ => {}
+            },
             ([b'>'], 'q') if param0(params, 0) == 0 => {
                 let reply = format!(
                     "\x1bP>|{} {}\x1b\\",
@@ -414,6 +447,16 @@ impl State {
         self.modes.set(Mode::Origin, saved.origin);
     }
 
+    /// DECSCA、SPA、EPA。关掉保护时 `protection` 不变：ED、EL、ECH 看的是最近一次打开时用的哪种
+    /// （libghostty 的 setProtectedMode）。
+    fn set_protection(&mut self, p: Protection) {
+        let screen = self.screen_mut();
+        screen.cursor.protected = p != Protection::Off;
+        if p != Protection::Off {
+            screen.protection = p;
+        }
+    }
+
     fn set_cursor_style(&mut self, n: u16) {
         // 0 回到启动时的样子：默认形状（用户配置），不闪，和 RIS、DECSTR 一样。libghostty 回到配置的
         // 默认闪烁（默认不闪）；kelp-vt 没有这个输入（差异清单 cursor-blink-default）。
@@ -511,6 +554,7 @@ impl State {
     fn report_mode(&mut self, n: u16, dec: bool) {
         let mode = if dec { Mode::dec(n) } else { Mode::ansi(n) };
         let state = match mode {
+            None if PERMANENTLY_RESET.contains(&(n, dec)) => 4,
             // 只记录、行为还没实现的模式报"不认识"，免得程序以为功能可用（M1 审查 11）。
             None | Some(Mode::Columns132 | Mode::InBandResize) => 0,
             Some(Mode::AltScreen | Mode::AltScreenSave | Mode::AltScreenLegacy) => {
@@ -548,6 +592,32 @@ impl State {
         }
     }
 
+    /// XTSAVE：逐个存下 DEC 模式的当前值，存的是 DECRQM 报的那个值（47、1047、1049 都看在不在 alt
+    /// screen）。不认识的模式忽略。每个模式只存一份，再存就覆盖。
+    fn save_dec_modes(&mut self, params: &Params) {
+        for p in params.iter() {
+            if let Some(m) = p.first().and_then(|&n| Mode::dec(n)) {
+                let on = match m {
+                    Mode::AltScreen | Mode::AltScreenSave | Mode::AltScreenLegacy => {
+                        self.alt_active
+                    }
+                    _ => self.modes.get(m),
+                };
+                self.saved_modes.set(m, on);
+            }
+        }
+    }
+
+    /// XTRESTORE：把存下的值当成一次 DECSET 或 DECRST 执行，副作用照常发生（切屏、1048 存取光标、
+    /// DECOM 回原点），值没变也一样（libghostty 的 restore_mode 调 setMode）。没存过的模式恢复成默认值。
+    fn restore_dec_modes(&mut self, params: &Params) {
+        for p in params.iter() {
+            if let Some(m) = p.first().and_then(|&n| Mode::dec(n)) {
+                self.set_dec_mode(m, self.saved_modes.get(m));
+            }
+        }
+    }
+
     fn set_dec_mode(&mut self, mode: Mode, on: bool) {
         match mode {
             Mode::AltScreenLegacy | Mode::AltScreen | Mode::AltScreenSave => {
@@ -555,6 +625,8 @@ impl State {
                 return;
             }
             Mode::SaveCursor => {
+                // 开关状态也记下来，DECRQM ?1048 照它报（和 libghostty 一样）。
+                self.modes.set(mode, on);
                 if on {
                     self.save_cursor()
                 } else {
@@ -608,7 +680,7 @@ impl State {
             if mode == Mode::AltScreenSave {
                 if on {
                     self.save_cursor();
-                    self.erase_display(Erase::All);
+                    self.erase_display(Erase::All, false);
                 } else {
                     self.restore_cursor();
                 }
@@ -628,14 +700,14 @@ impl State {
             // 1049 先清屏再拷光标：清屏用的是 alt screen 上次留下的样式，pending wrap 也跟着主屏的
             // 光标过来（libghostty 的顺序）。
             if mode == Mode::AltScreenSave {
-                self.erase_display(Erase::All);
+                self.erase_display(Erase::All, false);
             }
             self.alt.cursor = self.primary.cursor;
             self.alt.charsets = self.primary.charsets;
             self.alt.pen_changed();
         } else {
             if mode == Mode::AltScreen {
-                self.erase_display(Erase::All);
+                self.erase_display(Erase::All, false);
             }
             let cursor = self.alt.cursor;
             self.alt_active = false;
@@ -658,6 +730,10 @@ impl State {
             Mode::Autowrap,
             Mode::CursorKeys,
             Mode::LeftRightMargins,
+            Mode::ReverseWrap,
+            Mode::ReverseWrapExt,
+            Mode::KeypadNumeric,
+            Mode::CursorBlink,
         ] {
             self.modes.set(m, defaults.get(m));
         }
@@ -667,6 +743,10 @@ impl State {
         let screen = self.screen_mut();
         screen.cursor.pen = Default::default();
         screen.pen_changed();
+        // 保护也关掉，并且忘掉最近一次用的是哪种：之后的 ED、EL、ECH 不再跳过 SPA 保护的格子
+        // （xterm、libghostty 同样）。
+        screen.cursor.protected = false;
+        screen.protection = Protection::Off;
         screen.charsets = Default::default();
         screen.saved = None;
         self.cursor_shape = None;
@@ -686,6 +766,7 @@ impl State {
         self.alt = super::Screen::new(cols, rows, 0);
         self.alt_active = false;
         self.modes = ModeSet::default();
+        self.saved_modes = ModeSet::default();
         self.top = 0;
         self.bottom = rows - 1;
         self.set_lr(0, cols - 1);
@@ -702,7 +783,6 @@ impl State {
         self.preceding = None;
         self.scrollback_erased = false;
         self.modify_other_keys = 0;
-        self.keypad_app = false;
         self.mouse_format = super::mouse::Format::X10;
         self.links.clear();
         if let Some(change) = self.status.clear() {

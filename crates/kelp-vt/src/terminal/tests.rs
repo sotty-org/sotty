@@ -113,6 +113,34 @@ fn decrqm() {
     );
     assert_eq!(replies(&mut t, "\x1b[?9999$p"), "\x1b[?9999;0$y");
     assert_eq!(replies(&mut t, "\x1b[4$p"), "\x1b[4;2$y");
+    // 永远不实现的 ECMA-48 模式和 DECECM 报永久重置；同号的另一类模式不受影响。
+    assert_eq!(replies(&mut t, "\x1b[1$p"), "\x1b[1;4$y");
+    assert_eq!(replies(&mut t, "\x1b[19$p"), "\x1b[19;4$y");
+    assert_eq!(replies(&mut t, "\x1b[?117$p"), "\x1b[?117;4$y");
+    assert_eq!(replies(&mut t, "\x1b[?1$p"), "\x1b[?1;2$y");
+    assert_eq!(replies(&mut t, "\x1b[117$p"), "\x1b[117;0$y");
+    assert_eq!(replies(&mut t, "\x1b[9$p"), "\x1b[9;0$y");
+}
+
+/// 1007 默认开，和 libghostty 一样；DECSTR 不复位，RIS 复位。1036 不认识（宿主决定 Option 键发不发
+/// ESC，内核不看它）。
+#[test]
+fn alternate_scroll_defaults_on() {
+    let mut t = term();
+    assert!(t.modes().alternate_scroll);
+    assert_eq!(replies(&mut t, "\x1b[?1007$p"), "\x1b[?1007;1$y");
+    assert_eq!(
+        replies(&mut t, "\x1b[?1007l\x1b[!p\x1b[?1007$p"),
+        "\x1b[?1007;2$y",
+        "DECSTR 之后不变"
+    );
+    assert!(!t.modes().alternate_scroll);
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?1007$p"),
+        "\x1b[?1007;1$y",
+        "RIS"
+    );
+    assert_eq!(replies(&mut t, "\x1b[?1036h\x1b[?1036$p"), "\x1b[?1036;0$y");
 }
 
 fn hex(s: &str) -> String {
@@ -1988,6 +2016,36 @@ fn link_at_origin(t: &mut Terminal, uri: &str) -> Option<String> {
     t.hit_test(ViewPoint { row: 0, col: 0 })
         .hyperlink
         .map(|l| l.uri.to_string())
+}
+
+/// 回收超链接 id 时，光标上开着、还没写进格子的链接要留着（ac7 的变异 S4）。主屏光标开着 A 时用 1049
+/// 切到 alt screen，登记一批新链接触发回收；切回主屏时恢复光标不动链接（restore_cursor），主屏光标上
+/// 还是 A，再写的字也带着 A。47、1047 切回时拷的是 alt screen 的光标，碰不到这条路径。
+#[test]
+fn link_gc_keeps_the_link_open_on_the_other_screens_cursor() {
+    let mut t = link_term();
+    let mut b = String::from("\x1b]8;;http://a\x1b\\\x1b[?1049h");
+    for i in 0..5000 {
+        b.push_str(&format!("\x1b]8;;http://b/{i}\x1b\\"));
+    }
+    b.push_str("\x1b]8;;\x1b\\\x1b[?1049l\x1b[Hx");
+    t.advance(b.as_bytes(), Instant::now());
+    t.check_invariants(true);
+    let link = t.hit_test(ViewPoint { row: 0, col: 0 }).hyperlink;
+    assert_eq!(link.map(|l| l.uri.to_string()).as_deref(), Some("http://a"));
+}
+
+/// 同上，alt screen 那一侧：在 alt screen 里开着链接用 1049 退出，alt screen 的光标留着它；在主屏登记
+/// 一批新链接触发回收，它也要留着。用户看不到（再进 alt screen 时光标从主屏拷过去），但内部约定要成立。
+#[test]
+fn link_gc_keeps_the_link_open_on_the_alt_screens_cursor() {
+    let mut t = link_term();
+    let mut b = String::from("\x1b[?1049h\x1b]8;;http://alt\x1b\\\x1b[?1049l");
+    for i in 0..5000 {
+        b.push_str(&format!("\x1b]8;;http://p/{i}\x1b\\"));
+    }
+    t.advance(b.as_bytes(), Instant::now());
+    t.check_invariants(true);
 }
 
 /// 回归（M2 修复复查，审查方的 steady 探针）：表被 scrollback 里还在用的链接占满时，放弃最老的那一半
@@ -4732,4 +4790,309 @@ fn measure_text_zero_width_and_controls() {
     // VS16 跟在没有 emoji 变体序列的码点后面：丢掉，不变宽。
     t.measure_text("中\u{fe0f}", &mut out);
     assert_eq!(out, [c(6, 2)]);
+}
+
+/// CUB、BS 不开反向折行时停在左边距（xterm 的 CursorBack）；光标本来在左边距左边时可以走到第 1 列。
+/// libghostty 不看左边距（差异清单 cub-left-margin）。
+#[test]
+fn cub_and_bs_stop_at_the_left_margin() {
+    let mut t = term();
+    replies(&mut t, "\x1b[?69h\x1b[3;8s");
+    assert_eq!(replies(&mut t, "\x1b[1;5H\x1b[9D\x1b[6n"), "\x1b[1;3R");
+    assert_eq!(replies(&mut t, "\x1b[2;3H\x08\x1b[6n"), "\x1b[2;3R", "BS");
+    assert_eq!(
+        replies(&mut t, "\x1b[1;12H\x1b[20D\x1b[6n"),
+        "\x1b[1;3R",
+        "右边距右边"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b[1;2H\x1b[9D\x1b[6n"),
+        "\x1b[1;1R",
+        "左边距左边"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b[?69l\x1b[1;5H\x1b[9D\x1b[6n"),
+        "\x1b[1;1R",
+        "?69 关"
+    );
+}
+
+/// 反向折行（DECAWM 开着才算）：?45 只退进软换行接过来的上一行，?1045 不管软换行、在滚动区顶行绕到
+/// 底行。pending wrap 的光标先抵掉一步。和 libghostty 的对照在 kelp-vt-difftest 的 margins.rs。
+#[test]
+fn reverse_wrap() {
+    let mut t = term();
+    let a25 = "a".repeat(25);
+    assert_eq!(
+        replies(&mut t, &format!("\x1b[?45h{a25}\x1b[10D\x1b[6n")),
+        "\x1b[1;16R",
+        "?45 退进软换行的上一行"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?45hab\r\n\x08\x1b[6n"),
+        "\x1b[2;1R",
+        "?45 上一行没折行就停"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?1045hab\r\n\x08\x1b[6n"),
+        "\x1b[1;20R",
+        "?1045 不管软换行"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?1045h\x08\x1b[6n"),
+        "\x1b[5;20R",
+        "?1045 从顶行绕到底行"
+    );
+    assert_eq!(
+        replies(
+            &mut t,
+            &format!("\x1bc\x1b[?45h{a25}\x1b[?7l\x1b[2;1H\x08\x1b[6n")
+        ),
+        "\x1b[2;1R",
+        "DECAWM 关着不反向折行"
+    );
+    let a20 = "a".repeat(20);
+    assert_eq!(
+        replies(&mut t, &format!("\x1bc\x1b[?45h{a20}\x08\x1b[6n")),
+        "\x1b[1;20R",
+        "pending wrap 抵掉一步"
+    );
+    assert_eq!(
+        replies(&mut t, &format!("\x1bc{a20}\x08\x1b[6n")),
+        "\x1b[1;19R",
+        "不开反向折行时 pending wrap 只是清掉"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?45h\x1b[!p\x1b[?45$p\x1b[?1045$p"),
+        "\x1b[?45;2$y\x1b[?1045;2$y",
+        "DECSTR 复位"
+    );
+    // DECSTR 关掉 ?1045 以后，BS 在左边距停住，不退到上一行的右边距。
+    assert_eq!(
+        replies(
+            &mut t,
+            "\x1bc\x1b[?1045h\x1b[!p\x1b[?69h\x1b[3;8s\x1b[3;3H\x08\x1b[6n"
+        ),
+        "\x1b[3;3R",
+        "DECSTR 之后 BS 停在左边距"
+    );
+    // 滚动区顶行在第 0 行下面、光标在第 0 行时，?1045 退到第 0 列就停，不往上绕。
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?1045h\x1b[3;5r\x1b[1;6H\x1b[999D\x1b[6n"),
+        "\x1b[1;1R",
+        "?1045 在滚动区上面的第 0 行"
+    );
+}
+
+/// DECKPAM、DECKPNM（ESC =、ESC >）和 DECNKM（?66）是同一个状态：哪个打开的，按键编码都用应用模式，
+/// DECRQM ?66 都报 1；DECSTR、RIS 都复位它。
+#[test]
+fn keypad_application_is_one_state() {
+    let mut t = term();
+    assert!(!t.key_modes().keypad_app);
+    replies(&mut t, "\x1b[?66h");
+    assert!(t.key_modes().keypad_app, "?66h");
+    replies(&mut t, "\x1b>");
+    assert!(!t.key_modes().keypad_app, "ESC >");
+    assert_eq!(replies(&mut t, "\x1b=\x1b[?66$p"), "\x1b[?66;1$y", "ESC =");
+    assert!(t.key_modes().keypad_app);
+    replies(&mut t, "\x1b[!p");
+    assert!(!t.key_modes().keypad_app, "DECSTR");
+    replies(&mut t, "\x1b=\x1bc");
+    assert!(!t.key_modes().keypad_app, "RIS");
+}
+
+/// DECSTR 复位 ?12；?1048 记下开关，DECRQM 照它报。都和 libghostty 一样（kelp-vt-difftest 的
+/// decrqm.rs 也比，但那要开 ghostty feature）。
+#[test]
+fn decstr_resets_12_and_1048_reports_its_state() {
+    let mut t = term();
+    assert_eq!(
+        replies(&mut t, "\x1b[?12h\x1b[!p\x1b[?12$p"),
+        "\x1b[?12;2$y"
+    );
+    assert_eq!(replies(&mut t, "\x1b[?1048h\x1b[?1048$p"), "\x1b[?1048;1$y");
+    assert_eq!(replies(&mut t, "\x1b[?1048l\x1b[?1048$p"), "\x1b[?1048;2$y");
+}
+
+/// 活动区第 0 行的文字，没写过的格子算空格，去掉行尾空格。
+fn row0_line(t: &mut Terminal) -> String {
+    let s = snap(t);
+    let line: String = s.rows[0]
+        .cells
+        .iter()
+        .map(|c| if c.ch == '\0' { ' ' } else { c.ch })
+        .collect();
+    line.trim_end().to_owned()
+}
+
+/// 字符保护（DECSCA、SPA）：哪些擦除跳过受保护的格子，保护什么时候失效。屏幕内容由 difftest 对照
+/// libghostty，这里不开 ghostty feature 也能跑。
+#[test]
+fn character_protection() {
+    for (input, line, why) in [
+        (
+            "ab\x1b[1\"qcd\x1b[0\"qef\x1b[?2J",
+            "  cd",
+            "DECSED 跳过 DECSCA 保护的格子",
+        ),
+        ("ab\x1b[1\"qcd\x1b[0\"qef\x1b[2J", "", "ED 不看 DECSCA"),
+        ("\x1b[1\"qab\x1b[0\"qcdef\x1b[1;2H\x1b[?K", "ab", "DECSEL"),
+        (
+            "ab\x1b[1\"qcd\x1b[0\"qef\x1b[H\x1b[9X",
+            "",
+            "ECH 不看 DECSCA",
+        ),
+        ("ab\x1bVcd\x1bWef\x1b[2J", "  cd", "SPA 之后 ED 也跳过"),
+        (
+            "ab\x1bVcd\x1bWef\x1b[1;2H\x1b[K",
+            "a cd",
+            "SPA 之后 EL 也跳过",
+        ),
+        (
+            "ab\x1bVcd\x1bWef\x1b[H\x1b[9X",
+            "  cd",
+            "SPA 之后 ECH 也跳过",
+        ),
+        ("\x1bVab\x1bW\x1b[!p\x1b[2J", "", "DECSTR 关掉 SPA 的模式"),
+        ("\x1b[1\"q\x1b[!pab\x1b[?2J", "", "DECSTR 关掉 DECSCA"),
+        (
+            "\x1bVab\x1bW\x1b[1\"qcd\x1b[0\"q\x1b[2J",
+            "",
+            "DECSCA 把模式换回 DEC，ED 不再跳过",
+        ),
+        (
+            "\x1b[1\"q\x1b7\x1b[0\"q\x1b8ab\x1b[?2K",
+            "ab",
+            "DECSC 存保护属性",
+        ),
+        (
+            "\x1b[3\"qab\x1b[1;1\"qcd\x1b[?2J",
+            "",
+            "DECSCA 的参数无效时忽略",
+        ),
+        (
+            "\x1bV中\x1bW\x1b[1;2H\x1b[X",
+            "",
+            "ECH 从宽字符的右半格开始，受保护的宽字符也两格都清",
+        ),
+    ] {
+        let mut t = term();
+        replies(&mut t, input);
+        assert_eq!(row0_line(&mut t), line, "{why}: {input:?}");
+    }
+    let mut t = term();
+    replies(&mut t, "a\x1b[1\"qb\x1b[0\"qc\x1bVd\x1bWe");
+    assert_eq!(t.row_protected(0)[..5], [false, true, false, true, false]);
+    // DECSED 清光标下面的行时只清没受保护的格子，行的属性留着：第 1 行还是软换行，第 2 行还是续行
+    // （libghostty 的 clearRows）。光标所在的第 0 行走 EL，软换行照常去掉。
+    let mut t = term();
+    replies(
+        &mut t,
+        &format!("\x1b[1\"q\n{}\x1b[H\x1b[?J", "x".repeat(25)),
+    );
+    assert!(
+        snap(&mut t).rows[1]
+            .flags
+            .contains(kelp_core::RowFlags::WRAPPED)
+    );
+    let row = t.st.screen().row_index(2);
+    assert!(
+        t.st.screen().pages.tail().rows[row]
+            .flags
+            .contains(crate::storage::RowFlags::WRAP_CONT)
+    );
+}
+
+/// XTSAVE、XTRESTORE（`CSI ? Pm s`、`CSI ? Pm r`），照 libghostty（kelp-vt-difftest 的 decrqm.rs 对照）。
+#[test]
+fn xtsave_xtrestore() {
+    for (input, reply, why) in [
+        (
+            "\x1b[?7s\x1b[?7l\x1b[?7r\x1b[?7$p",
+            "\x1b[?7;1$y",
+            "恢复成存的开",
+        ),
+        (
+            "\x1b[?7l\x1b[?7s\x1b[?7h\x1b[?7r\x1b[?7$p",
+            "\x1b[?7;2$y",
+            "恢复成存的关",
+        ),
+        (
+            "\x1b[?25l\x1b[?25r\x1b[?25$p",
+            "\x1b[?25;1$y",
+            "没存过的恢复成默认值",
+        ),
+        (
+            "\x1b[?2027l\x1b[?2027r\x1b[?2027$p",
+            "\x1b[?2027;1$y",
+            "?2027 的默认值是开",
+        ),
+        (
+            "\x1b[?66h\x1b[?66s\x1b[!p\x1b[?66r\x1b[?66$p",
+            "\x1b[?66;1$y",
+            "DECSTR 不清存的值",
+        ),
+        (
+            "\x1b[?66h\x1b[?66s\x1bc\x1b[?66r\x1b[?66$p",
+            "\x1b[?66;2$y",
+            "RIS 清掉存的值",
+        ),
+        (
+            "\x1b[?7;4;25s\x1b[?7l\x1b[?25l\x1b[?8;7;25r\x1b[?25$p",
+            "\x1b[?25;1$y",
+            "多个参数，不认识的跳过",
+        ),
+        (
+            "\x1b[?1049h\x1b[?1049s\x1b[?1049l\x1b[?1049r\x1b[?1049$p",
+            "\x1b[?1049;1$y",
+            "恢复 1049 回到 alt screen",
+        ),
+        (
+            "\x1b[?1047h\x1b[?1049s\x1b[?1047l\x1b[?1049r\x1b[?1047$p",
+            "\x1b[?1047;1$y",
+            "47、1047、1049 存的是在不在 alt screen",
+        ),
+        (
+            "\x1b[3;5H\x1b7\x1b[?1048s\x1b[H\x1b[?1048r\x1b[6n",
+            "\x1b[3;5R",
+            "恢复没存过的 1048（关）就是恢复光标",
+        ),
+        (
+            "\x1b[2;4r\x1b[?6h\x1b[?6s\x1b[?6l\x1b[5;5H\x1b[?6r\x1b[6n",
+            "\x1b[1;1R",
+            "恢复 DECOM 也回原点",
+        ),
+    ] {
+        let mut t = term();
+        assert_eq!(replies(&mut t, input), reply, "{why}: {input:?}");
+    }
+}
+
+/// BS 的快路径（没有左边距、没开反向折行）也要清 pending wrap：写满一行再 BS，下一个字写在倒数第二列，
+/// 不折到下一行。以前只有 margins 的随机差分抓得到（ac7 的 F1）。
+#[test]
+fn backspace_clears_pending_wrap() {
+    let mut t = term();
+    let a20 = "a".repeat(20);
+    assert_eq!(replies(&mut t, &format!("{a20}\x08X\x1b[6n")), "\x1b[1;20R");
+    assert_eq!(row0_line(&mut t), format!("{}Xa", "a".repeat(18)));
+}
+
+/// 左右边距切开带超链接的宽字符：两半改成空的窄格，链接位和旁表里的项一起去掉（empty_half）。屏幕上
+/// 看不出链接位有没有清掉，只有内部约定检查（格子的链接位和旁表一一对应）查得出来。
+#[test]
+fn margin_split_wide_link_keeps_side_tables_consistent() {
+    let mut t = term();
+    replies(
+        &mut t,
+        "\x1b]8;;http://a\x1b\\中中中中\x1b]8;;\x1b\\\x1b[?69h\x1b[4;7s\x1b[1;4H\x1b[L",
+    );
+    t.check_invariants(true);
+    // 切开的两半成了空的窄格，链接也去掉（差异清单 margin-split-wide-drops-link）。
+    let link = |t: &Terminal, row, col| t.hit_test(ViewPoint { row, col }).hyperlink.is_some();
+    assert!(link(&t, 0, 0));
+    for (row, col) in [(0, 2), (0, 7), (1, 3), (1, 6)] {
+        assert!(!link(&t, row, col), "({row}, {col}) 还有链接");
+    }
 }

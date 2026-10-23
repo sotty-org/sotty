@@ -105,6 +105,8 @@ fn cell(c: &AlacCell) -> Cell {
         Underline::None
     };
     Cell {
+        // alacritty 没有字符保护。
+        protected: false,
         text,
         wide,
         style: Style {

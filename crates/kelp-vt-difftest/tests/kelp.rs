@@ -712,3 +712,44 @@ fn widen_keeps_the_old_screen_top_unless_cursor_on_last_row() {
         (vec!["MMMMMMMMMMNNNNN".to_owned()], 0, 15)
     );
 }
+
+/// 带超链接、行尾有 spacer head 的行来回 reflow（ac7 的探针 link_resize，抓到过变异"reflow 搬链接时
+/// 不加 LINK 行标志"）。每次 resize 后再写几个宽字符，屏幕、scrollback 和每格的超链接都要和 libghostty
+/// 一样；kelp 一侧每次比较都查内部约定。
+#[test]
+fn link_resize_matches_ghostty() {
+    let input = "\x1b]8;;http://a\x1b\\abcdefghi中xyz\x1b]8;;\x1b\\";
+    for scrollback in [false, true] {
+        let mut k = Kelp::new(10, 4, if scrollback { 1 << 20 } else { 0 });
+        let mut g = Ghostty::new(
+            10,
+            4,
+            if scrollback {
+                Scrollback::Lines(1000)
+            } else {
+                Scrollback::Bytes(0)
+            },
+        );
+        feed_chunked(&mut k, input.as_bytes(), 3);
+        g.feed(input.as_bytes());
+        for (c, r) in [(7, 4), (13, 4)] {
+            k.resize(c, r);
+            g.resize(c, r);
+            k.feed("中中q".as_bytes());
+            g.feed("中中q".as_bytes());
+            let mut d: Vec<String> = diff_with_history(&mut k, &mut g, Compare::default())
+                .iter()
+                .map(|x| x.to_string())
+                .collect();
+            for y in 0..r {
+                for x in 0..c {
+                    let (a, b) = (k.hyperlink(x, y), g.hyperlink(x, y));
+                    if a != b {
+                        d.push(format!("({x}, {y}) 的超链接：kelp {a:?}，libghostty {b:?}"));
+                    }
+                }
+            }
+            assert!(d.is_empty(), "{c}x{r}（scrollback {scrollback}）：{d:?}");
+        }
+    }
+}

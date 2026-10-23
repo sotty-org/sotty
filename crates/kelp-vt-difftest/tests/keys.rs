@@ -42,6 +42,21 @@ fn modes() -> Vec<Mode> {
                 ..Default::default()
             },
         },
+        // DECNKM（?66）和 DECKPAM 是同一个状态：kelp 照终端状态编码，libghostty 照 opts。
+        Mode {
+            name: "decnkm",
+            setup: "\x1b[?66h",
+            opts: KeyOptions {
+                keypad_app: true,
+                ..Default::default()
+            },
+        },
+        // DECSTR 复位小键盘应用模式。
+        Mode {
+            name: "decstr",
+            setup: "\x1b=\x1b[!p",
+            opts: KeyOptions::default(),
+        },
         Mode {
             name: "mok2",
             setup: "\x1b[>4;2m",
@@ -284,7 +299,7 @@ fn key_matrix_matches_ghostty() {
     // legacy-alt-shift-nonascii、legacy-ctrl-layout-nonletter、legacy-ctrl-super）。
     let allowed = |m: &str| {
         let f: Vec<&str> = m.split_whitespace().collect();
-        let legacy = matches!(f[0], "legacy" | "decckm" | "deckpam");
+        let legacy = matches!(f[0], "legacy" | "decckm" | "deckpam" | "decnkm" | "decstr");
         (legacy
             && matches!(
                 (f[1], f[2]),

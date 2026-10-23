@@ -20,6 +20,7 @@ pub struct Kelp {
 
 impl Kelp {
     pub fn new(cols: u16, rows: u16, scrollback_bytes: usize) -> Self {
+        crate::watchdog::register();
         let config = TermConfig {
             size: GridSize {
                 cols,
@@ -72,14 +73,26 @@ impl Kelp {
             let n = (history - out.len()).min(snap.rows.len());
             out.extend(snap.rows[..n].iter().map(line));
         }
+        self.mark_protected(&mut out, 0);
         out
+    }
+
+    /// 从整个屏幕第 `first` 行起的 `lines` 填上受保护标记。
+    fn mark_protected(&self, lines: &mut [Line], first: usize) {
+        for (k, l) in lines.iter_mut().enumerate() {
+            for (cell, p) in l.cells.iter_mut().zip(self.term.row_protected(first + k)) {
+                cell.protected = p;
+            }
+        }
     }
 
     /// 活动区的每一行，不管视口在哪（`dump` 的 `lines` 是视口）。
     pub fn active_lines(&self) -> Vec<Line> {
         let mut snap = RenderSnapshot::default();
         self.term.snapshot_from(self.term.history(), &mut snap);
-        snap.rows.iter().map(line).collect()
+        let mut lines: Vec<Line> = snap.rows.iter().map(line).collect();
+        self.mark_protected(&mut lines, self.term.history());
+        lines
     }
 
     pub fn scroll_viewport(&mut self, scroll: ViewportScroll) {
@@ -172,6 +185,8 @@ fn line(row: &kelp_core::Row) -> Line {
                 .extra(c)
                 .map_or(Color::Default, |e| color(e.underline_color));
             Cell {
+                // 快照里没有；`mark_protected` 再填。
+                protected: false,
                 text,
                 wide,
                 style: Style {
@@ -188,6 +203,14 @@ fn line(row: &kelp_core::Row) -> Line {
         cells,
         wrapped: row.flags.contains(RowFlags::WRAPPED),
     }
+}
+
+/// 内部约定检查（[`Terminal::check_invariants`]）要不要扫空闲槽位：默认不扫，设了
+/// `KELP_DIFFTEST_FREE_SLOTS`（任何值）就每次都扫。这一项要扫几乎整页（每页预分配约 6 万格），每次都扫
+/// 时整个 difftest（debug）从约 60 s 涨到约 140 s；页的单元测试本来就查它。
+fn free_slots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KELP_DIFFTEST_FREE_SLOTS").is_some())
 }
 
 impl Reference for Kelp {
@@ -210,9 +233,12 @@ impl Reference for Kelp {
             cell_width_px: 8,
             cell_height_px: 16,
         });
+        self.term.check_invariants(free_slots());
     }
 
     fn dump(&mut self) -> Dump {
+        // 看不见的错（旁表的孤儿项、丢了行标志）比屏幕内容查不出来，每次比较之前查一遍内部约定。
+        self.term.check_invariants(free_slots());
         // 屏幕状态从只读的整份快照取：DEC 2026 期间增量快照会停住，但终端状态照常前进。
         let mut fresh = RenderSnapshot::default();
         self.term.snapshot_full(&mut fresh);
@@ -224,6 +250,8 @@ impl Reference for Kelp {
         self.snap.damage.clear();
 
         let (x, y, pending_wrap) = self.term.cursor_state();
+        let mut lines: Vec<Line> = fresh.rows.iter().map(line).collect();
+        self.mark_protected(&mut lines, self.term.viewport_top());
         Dump {
             cols: fresh.cols,
             rows: fresh.rows_count,
@@ -235,7 +263,7 @@ impl Reference for Kelp {
             },
             alt_screen: self.term.is_alt_screen(),
             history: self.term.history(),
-            lines: fresh.rows.iter().map(line).collect(),
+            lines,
         }
     }
 }

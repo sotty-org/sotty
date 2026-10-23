@@ -177,6 +177,9 @@ impl GpuContext {
         log::info!("GPU: {} ({:?})", info.name, info.backend);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("kelp"),
+            // render-bench 的 GPU 计时要时间戳查询，设备不支持就不开（gpu_timing.rs）
+            #[cfg(feature = "gpu-timing")]
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
             ..Default::default()
         }))
         .context("request_device 失败")?;

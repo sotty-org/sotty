@@ -263,7 +263,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 ### 3.8 Modes
 
-用一个 `ModeSet`（位图）同时保存当前值和默认值（DECSTR、RIS 时恢复），覆盖 ANSI 和 DEC 两套模式；DECRQM 直接查这个位图。DECSC/DECRC 和 1049 保存的光标状态包括：位置、样式、字符集、DECOM、DECAWM、pending wrap；OSC 133 的语义区和 OSC 8 的超链接不保存，DECRC 后保持当前的值（和 libghostty 一致）。kitty 键盘的 flags 栈**主屏和 alt screen 各一份**。
+用一个 `ModeSet`（位图）同时保存当前值和默认值（DECSTR、RIS 时恢复），覆盖 ANSI 和 DEC 两套模式；DECRQM 直接查这个位图。DECSTR 复位的模式和 libghostty 的 `softReset` 一致：DECTCEM、IRM、DECOM、DECAWM、反向折行 ?45/?1045、DECCKM、DECNKM、DECLRMM，外加 ?12（xterm、libghostty 在 DECSTR 之后都报重置）；KAM kelp 不支持。DECKPAM、DECKPNM（`ESC =`、`ESC >`）和 DECNKM（?66）是同一个状态，和 xterm、libghostty 一样。`kelp-vt-difftest/tests/decrqm.rs` 对每个模式比设置、重置、DECSTR、RIS 之后的 DECRQM 应答。DECSC/DECRC 和 1049 保存的光标状态包括：位置、样式、字符集、DECOM、DECAWM、pending wrap；OSC 133 的语义区和 OSC 8 的超链接不保存，DECRC 后保持当前的值（和 libghostty 一致）。kitty 键盘的 flags 栈**主屏和 alt screen 各一份**。
 
 ---
 
@@ -281,10 +281,10 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | C0 | BEL、BS、HT、LF/VT/FF、CR、SO/SI（G0/G1，DEC 特殊图形字符集） |
 | ESC | DECSC/DECRC、IND、NEL、RI、HTS、RIS、DECKPAM/DECKPNM、字符集指定、DECALN |
 | CSI 光标 | CUU/CUD/CUF/CUB/CNL/CPL/CHA/CUP/HVP/VPA/VPR/HPA/HPR、CHT/CBT、TBC |
-| CSI 编辑 | ED/EL、ICH/DCH/ECH/IL/DL、SU/SD、REP、DECSTBM；DECSLRM 加 DECLRMM（69，见附：DECSLRM 结果）；P1：DECSCA/DECSED/DECSEL（选择性擦除）；P2：DECCOLM |
+| CSI 编辑 | ED/EL、ICH/DCH/ECH/IL/DL、SU/SD、REP、DECSTBM；DECSLRM 加 DECLRMM（69，见附：DECSLRM 结果）；字符保护和选择性擦除：DECSCA（`CSI Ps " q`）、SPA/EPA（`ESC V`、`ESC W`）、DECSED/DECSEL（`CSI ? J`、`CSI ? K`），照 libghostty：DECSED、DECSEL 总是跳过受保护的格子，ED、EL、ECH 只在最近一次打开保护用的是 SPA 时跳过；DECSTR 关掉保护并忘掉用的是哪种，RIS 清掉；DECSC 保存保护开关；alt screen 有自己的"最近一次"。跳过受保护格子时行的属性（软换行等）留着（libghostty 的 clearRows）。和 libghostty 逐格比受保护标记（`kelp-vt-difftest` 的 common 用例、reflow 和 margins 的随机用例）。**矩形区操作 DECFRA、DECERA、DECCRA、DECSERA 不做**：参照实现 libghostty 也没有（esctest 里这几组有 24 个失败），不是漏做；P2：DECCOLM |
 | SGR | 0–9、21–29、30–37/90–97、40–47/100–107、38/48（`;` 和 `:` 两种写法）、4:0–5（下划线样式）、58/59（下划线颜色）、53/55 |
 | 状态 | DECSTR、DECSCUSR（光标形状）、DSR 5/6、DECXCPR |
-| 模式 | IRM（4）、LNM（20）、DECCKM（1）、DECOM（6）、DECAWM（7）、DECTCEM（25）、1047/1048/1049 alt screen、66 DECNKM；P1：DECSCNM（5）、12（光标闪烁）、1007（alt scroll）、1036/1039 |
+| 模式 | IRM（4）、LNM（20）、DECCKM（1）、DECOM（6）、DECAWM（7）、DECTCEM（25）、1047/1048/1049 alt screen、66 DECNKM、45/1045 反向折行（照 libghostty 的 cursorLeft；DECAWM 开着才起作用，DECSTR 复位）；P1：DECSCNM（5）、12（光标闪烁）、1007（alt scroll，默认开，和 libghostty 一样）；1036、1039 没实现，DECRQM 报 0。XTSAVE/XTRESTORE（`CSI ? Pm s`、`CSI ? Pm r`）照 libghostty：每个 DEC 模式存一份，再存就覆盖；不认识的模式和 ANSI 模式（没有对应写法）忽略；恢复时当成一次 DECSET/DECRST 执行，副作用照常发生，值没变也一样（1049 照样存光标、清屏，恢复 1048 的关就是恢复光标，恢复 DECOM 回原点）；没存过的恢复成默认值，RIS 清掉存的值，DECSTR 不清。47、1047、1049 存的是在不在 alt screen（和 DECRQM 一样，照 xterm：三个号共用 DP_X_ALTBUF 一个槽，charproc.c savemodes）；恢复时的副作用仍照 libghostty 走 set_dec_mode（xterm 调 ToAlternate/FromAlternate(xw, False)，不存光标、不清屏）。恢复 ?2026 时 libghostty 值没变就不动（stream_terminal.zig 的 restore_mode 和 setMode），kelp 每次都重设 sync_since，同步输出的超时从头算；kelp 重复收到 ?2026h 时本来也是这样，DECRQM 看不出来。和 libghostty 的两处不同见 divergences.toml 的 xtrestore-unsaved-default、decrqm-alt-screen-numbers |
 
 ### 4.2 交互协议
 
@@ -329,14 +329,14 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | DA1 `CSI c` | P0 | `CSI ? 62 ; 22 ; 52 c`（VT220、ANSI 颜色、剪贴板）。DECID（`ESC Z`）是它的旧写法，答法一样，和 xterm、libghostty 相同。【事实】这和 Ghostty 的 `Primary` 编码格式相同，Ghostty 默认只报 `62;22` |
 | DA2 `CSI > c` | P0 | `CSI > 1 ; <版本号> ; 0 c` |
 | XTVERSION `CSI > q` | P0 | `DCS > \| Kelp <版本> ST` |
-| DECRQM `CSI ? n $ p` / `CSI n $ p` | P0 | 查 `ModeSet`：1 设置、2 重置、0 不认识；2026 和 2027 必须正确 |
+| DECRQM `CSI ? n $ p` / `CSI n $ p` | P0 | 查 `ModeSet`：1 设置、2 重置、0 不认识；2026 和 2027 必须正确。ECMA-48 里永远不实现的 12 个模式（GATM、SRTM、VEM、HEM、PUM、FEAM、FETM、MATM、TTM、SATM、TSM、EBM）和 DECECM（`?117`）报 4（永久重置），和 libghostty 一样。和 libghostty 不同的模式见 `kelp-vt-difftest/tests/decrqm.rs` 的 `KNOWN` |
 | kitty `CSI ? u` | P0 | `CSI ? <flags> u` |
 | OSC 7501;? | P0 | 见 §4.3 |
 | OSC 10/11/12 | P0 | `rgb:rrrr/gggg/bbbb`，终止符与查询一致 |
 | DSR、DECXCPR | P0 | |
 | XTWINOPS 14/16/18（像素和格子尺寸） | P1 | 需要 app 提供 cell 的像素尺寸（`resize` 会带上） |
 | XTGETTCAP（`DCS + q`）、DECRQSS（`DCS $ q`：`m`、`r`、` q`、`s`） | P1 | 已实现（`terminal/dcs.rs`、`tcap.rs`）。XTGETTCAP 的名单和理由见 `docs/research/terminfo.md` §2.3，不认识的名字不回。DECRQSS 和 libghostty 逐字一致（`kelp-vt-difftest/tests/dcs.rs`，其中随机 SGR 500 例）；不认识的设置回 `DCS 0 $ r ST`，超过两个字节的不回 |
-| DECRQCRA（矩形校验和）、XTCHECKSUM（`CSI Ps # y`） | P1，测试用 | 已实现（`terminal/checksum.rs`，移植自 Ghostty 的 `xt_checksum.zig`，MIT）。**esctest 靠它读回屏幕内容**。默认不应答，`Terminal::set_checksum_reports(true)` 打开：程序能一格一格地算校验和，把屏幕上别的程序的输出读回去。关着时 XTCHECKSUM 也忽略；RIS、DECSTR 把算法恢复成 `Terminal::set_checksum_default` 设的值（相当于 xterm 的 `checksumExtension` 资源，默认 0，即 DEC 的算法；esctest 运行器设成 23）。和 libghostty 逐字一致（`kelp-vt-difftest/tests/checksum.rs`：手写用例、common 的屏幕各试 32 种算法、随机屏幕 2000 例）。没有 DECSCA，受保护属性（+0x04）不加 |
+| DECRQCRA（矩形校验和）、XTCHECKSUM（`CSI Ps # y`） | P1，测试用 | 已实现（`terminal/checksum.rs`，移植自 Ghostty 的 `xt_checksum.zig`，MIT）。**esctest 靠它读回屏幕内容**。默认不应答，`Terminal::set_checksum_reports(true)` 打开：程序能一格一格地算校验和，把屏幕上别的程序的输出读回去。关着时 XTCHECKSUM 也忽略；RIS、DECSTR 把算法恢复成 `Terminal::set_checksum_default` 设的值（相当于 xterm 的 `checksumExtension` 资源，默认 0，即 DEC 的算法；esctest 运行器设成 23）。和 libghostty 逐字一致（`kelp-vt-difftest/tests/checksum.rs`：手写用例、common 的屏幕各试 32 种算法、随机屏幕 2000 例）。受保护的格子（DECSCA、SPA）加 0x04 |
 
 所有应答都放在 `reply/` 模块里，每条都有单元测试（agent-cli-integration §6.11 的要求）。
 
@@ -779,7 +779,7 @@ kelp-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两处
 
 ## 附：DECSLRM 结果（2026-10-22，分支 `dev/kelp-vt-decslrm`）
 
-**功能**【事实】：DECLRMM（?69）和 DECSLRM（`CSI Pl ; Pr s`）照 libghostty 实现。受边距影响的有：打印和自动折行（折到左边距；在右边距上折行的行不标软换行）、CR、IND、RI、NEL、LF、HT、CBT、CUF、CUP、HPA、HPR、VPA、VPR、DECOM、CPR、IL、DL、ICH、DCH、SU、SD、DECRQSS `s`。DECSTR、RIS、DECALN、`?69l` 和 resize 把边距复位成整行。边距不是整行时，滚动只搬边距之间的格子（`Page::move_cells`，grapheme 和超链接跟着格子走），不进 scrollback；快照不整份重建、不报 scroll（`damage.full` 为 false，`scroll_up` 为 0），只把滚动区里的行标脏（单元测试 `margin_scroll_marks_region_rows`）。
+**功能**【事实】：DECLRMM（?69）和 DECSLRM（`CSI Pl ; Pr s`）照 libghostty 实现。受边距影响的有：打印和自动折行（折到左边距；在右边距上折行的行不标软换行）、CR、IND、RI、NEL、LF、HT、CBT、CUF、CUB 和 BS（照 xterm 停在左边距，libghostty 不停，差异清单 cub-left-margin；后来补的）、CUP、HPA、HPR、VPA、VPR、DECOM、CPR、IL、DL、ICH、DCH、SU、SD、DECRQSS `s`。DECSTR、RIS、DECALN、`?69l` 和 resize 把边距复位成整行。边距不是整行时，滚动只搬边距之间的格子（`Page::move_cells`，grapheme 和超链接跟着格子走），不进 scrollback；快照不整份重建、不报 scroll（`damage.full` 为 false，`scroll_up` 为 0），只把滚动区里的行标脏（单元测试 `margin_scroll_marks_region_rows`）。
 
 **宣告**：DECRQM ?69 照开关报 1 或 2（和 libghostty 一样），XTGETTCAP 答 Enmg、Dsmg、Clmg、Cmg。【已核对，读源码】neovim 启动时发 DECRQM ?69，应答是 1 或 2 时，竖直分屏里的滚动改用 DECSTBM 加 DECSLRM（TERM 为 xterm 族时用内置的 smglr）；vim 不查 ?69，竖直滚动区 t_CV 默认不设，不受影响。
 

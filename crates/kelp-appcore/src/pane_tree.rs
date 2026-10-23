@@ -9,6 +9,18 @@ use kelp_render::ui::Rect;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PaneId(u64);
 
+impl PaneId {
+    /// 交给前端的编号（BEGIN_PANE_DRAG，C ABI 的 `uint64_t`）。
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// 前端传回来的编号。不保证还在：Session 按它找 pane，找不到就不做。
+    pub const fn from_raw(raw: u64) -> Self {
+        PaneId(raw)
+    }
+}
+
 /// 分配 [`PaneId`]：全局一份，pane 以后拖到别的 tab 时不用换号。
 #[derive(Debug, Default)]
 pub struct PaneIds {

@@ -23,6 +23,31 @@ final class Runtime {
     var replyToTerminate: @MainActor (Bool) -> Void = {
         NSApp.reply(toApplicationShouldTerminate: $0)
     }
+    /// 把窗口带到前面、成为 key：NEW_WINDOW 开的窗口建好、摆好以后，pane 从别的窗口拖进来以后
+    /// （焦点跟着 pane 走）。测试换成记录调用的闭包：自动测试不弹真窗口。
+    var present: @MainActor (NSWindow) -> Void = { $0.makeKeyAndOrderFront(nil) }
+    /// ACTIVATE、REQUEST_ATTENTION、OPEN_TEXT_EDITOR：抢焦点、跳 Dock 图标、打开别的 app。测试换掉
+    /// （silenceForTests）。
+    var activate: @MainActor () -> Void = { NSApp.activate() }
+    var requestAttention: @MainActor () -> Void = { _ = NSApp.requestUserAttention(.informationalRequest) }
+    var openTextEditor: @MainActor (URL) -> Void = { url in
+        let workspace = NSWorkspace.shared
+        guard let editor = workspace.urlForApplication(toOpen: .plainText) else {
+            workspace.open(url)
+            return
+        }
+        workspace.open(
+            [url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+    }
+    /// 正在拖 pane 的窗口：拖动结束前留着它（PaneDrag.swift 的 beginPaneDrag）。
+    var paneDragSource: TerminalWindowController?
+    /// kelp_window_new。测试换成返回 NULL 的，走建窗口失败那条路。
+    static var windowNew:
+        (kelp_app_t, UnsafePointer<kelp_window_config_s>, UnsafeMutableRawPointer) -> kelp_window_t? = {
+            kelp_window_new($0, $1, $2)
+        }
+    /// 窗口内容区的默认尺寸：启动时的第一个窗口和 NEW_WINDOW 开的窗口。
+    static let defaultContentSize = NSSize(width: 1000, height: 640)
 
     /// 忘了 shutdown 就释放的话，Rust 的后台线程之后调 wakeup 会碰到已经释放的 HostContext。
     deinit {
@@ -59,8 +84,10 @@ final class Runtime {
         kelp_app_set_active(app, NSApp.isActive)
     }
 
-    /// 建窗口和它的渲染器，窗口还隐藏着。kelp_window_new 返回前已经派发了外观和背景色。
-    func openWindow(contentSize: NSSize) -> TerminalWindowController? {
+    /// 建窗口和它的渲染器，窗口还隐藏着。kelp_window_new 返回前已经派发了外观和背景色。seed 是
+    /// NEW_WINDOW 带来的，Swift 自己开的窗口是 0。失败时关掉 NSWindow，返回 nil（原因 Rust 写进
+    /// 日志，seed 也由 Rust 丢掉）。
+    func openWindow(contentSize: NSSize, seed: UInt64 = 0) -> TerminalWindowController? {
         guard let app else { return nil }
         let controller = TerminalWindowController(
             contentSize: contentSize, runtime: self, chrome: WindowChrome.preferred)
@@ -72,19 +99,49 @@ final class Runtime {
             height: view.bounds.height,
             scale: view.scale,
             chrome: controller.chrome.cValue,
-            // NEW_WINDOW 开的窗口还没接（4b 第 2 步的 Swift 侧）：都是 Swift 自己开的。
-            seed: 0)
+            seed: seed)
         // 先放进列表：kelp_window_new 里就会派发带这个 win_ud 的效果。
         windows.append(controller)
         guard
-            let handle = kelp_window_new(
+            let handle = Self.windowNew(
                 app, &config, Unmanaged.passUnretained(controller).toOpaque())
         else {
             windows.removeAll { $0 === controller }
+            controller.detach()
             return nil
         }
         controller.attach(handle)
         return controller
+    }
+
+    /// NEW_WINDOW，在下一轮 run loop：照第一个窗口的顺序建（AppDelegate），错开摆在 key 终端窗口
+    /// （没有时是最后一个）的右下方，显示，推标题栏几何和尺寸。Rust 在第一次 set_titlebar 时按
+    /// seed 开 tab，不再调 kelp_app_start。
+    func openNewWindow(seed: UInt64) {
+        // openWindow 里还有一层判断；这一层是提前返回，app 已经 shutdown 时不去算错开的来源。
+        guard app != nil else { return }
+        let from = (keyTerminal() ?? windows.last)?.window
+        guard let controller = openWindow(contentSize: Self.defaultContentSize, seed: seed) else {
+            NSLog("Kelp: couldn't open a new window")
+            return
+        }
+        let window = controller.window
+        if let from {
+            // 先放在 from 的左上角，再错开一格（第二次也把窗口挪回可见的屏幕里）。
+            let next = window.cascadeTopLeft(from: NSPoint(x: from.frame.minX, y: from.frame.maxY))
+            window.cascadeTopLeft(from: next)
+        } else {
+            window.center()
+        }
+        present(window)
+        controller.pushGeometry()
+    }
+
+    /// CLOSE_WINDOW（已经问过了）：先 kelp_window_free 再关 NSWindow（detach），从列表里拿掉。
+    /// 可能在别的窗口的调用里派发，照样当场关（kelp.h）。
+    func closeWindow(_ controller: TerminalWindowController) {
+        controller.detach()
+        windows.removeAll { $0 === controller }
     }
 
     /// 第一个窗口显示出来、推过标题栏几何之后调一次：开第一个 tab 等。
@@ -93,8 +150,12 @@ final class Runtime {
         kelp_app_start(app)
     }
 
+    /// tick 跑过的次数。测试用来等 Rust 安静下来、数空闲时醒了几次。
+    private(set) var ticks = 0
+
     func tick() {
         guard let app else { return }
+        ticks += 1
         var delay = 0.0
         let again = kelp_app_tick(app, &delay)
         context.driver?.schedule(after: again ? delay : nil)
@@ -103,6 +164,7 @@ final class Runtime {
     /// 释放全部窗口和 app。之后不会再有回调（后台线程上可能还有一个 clipboard_read_png，它不碰 app）。
     func shutdown() {
         settings.shutdown()
+        paneDragSource = nil
         for window in windows {
             window.detach()
         }
@@ -158,17 +220,21 @@ final class Runtime {
             let reply = replyToTerminate
             Self.nextTurn { reply(ok) }
         case KELP_EFFECT_ACTIVATE:
-            NSApp.activate()
+            activate()
         case KELP_EFFECT_DOCK_BADGE:
             let label = effect.data.string.ptr == nil ? nil : Clipboard.string(effect.data.string)
             NSApp.dockTile.badgeLabel = label
         case KELP_EFFECT_REQUEST_ATTENTION:
             // 只跳一次。app 在前台时系统什么也不做。
-            NSApp.requestUserAttention(.informationalRequest)
+            requestAttention()
         case KELP_EFFECT_OPEN_TEXT_EDITOR:
             openInTextEditor(effect.data.string)
         case KELP_EFFECT_OPEN_SETTINGS_WINDOW:
             settings.open()
+        case KELP_EFFECT_NEW_WINDOW:
+            // 不在派发途中建：派发中调回 kelp_window_new 时外观效果要等它返回以后才发（kelp.h）。
+            let seed = effect.data.id
+            Self.nextTurn { [weak self] in self?.openNewWindow(seed: seed) }
         default:
             return false
         }
@@ -203,13 +269,7 @@ final class Runtime {
             URL(
                 fileURLWithFileSystemRepresentation: $0, isDirectory: false, relativeTo: nil)
         }
-        let workspace = NSWorkspace.shared
-        guard let editor = workspace.urlForApplication(toOpen: .plainText) else {
-            workspace.open(url)
-            return
-        }
-        workspace.open(
-            [url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+        openTextEditor(url)
     }
 
     // MARK: host 回调
@@ -232,20 +292,20 @@ final class Runtime {
                 return context.runtime?.handle(appEffect: effect.pointee) ?? false
             }
         },
-        clipboard_snapshot: { _ in Clipboard.snapshot(.general) },
-        clipboard_read_text: { _ in Clipboard.readText(.general) },
-        clipboard_read_file_urls: { _ in Clipboard.readFileURLs(.general) },
-        clipboard_read_png: { _, refused in Clipboard.readPNG(.general, refused: refused) },
+        clipboard_snapshot: { _ in Clipboard.snapshot(Clipboard.host) },
+        clipboard_read_text: { _ in Clipboard.readText(Clipboard.host) },
+        clipboard_read_file_urls: { _ in Clipboard.readFileURLs(Clipboard.host) },
+        clipboard_read_png: { _, refused in Clipboard.readPNG(Clipboard.host, refused: refused) },
         free_string: { _, s in Clipboard.free(s) },
-        clipboard_write: { _, text in Clipboard.write(.general, text: text) })
+        clipboard_write: { _, text in Clipboard.write(Clipboard.host, text: text) })
 }
 
 extension Runtime: MenuCommands {
     func perform(_ id: UInt32, isRepeat: Bool) {
         guard let app else { return }
-        if let terminal = keyTerminal() {
-            // 已经 detach 的窗口（关窗途中）不再发命令。
-            if let handle = terminal.handle { _ = kelp_window_command(handle, id, isRepeat) }
+        // 已经 detach 的窗口（关窗途中）当成不是终端窗口：命令走 app。
+        if let handle = keyTerminal()?.handle {
+            _ = kelp_window_command(handle, id, isRepeat)
             return
         }
         let reply = kelp_app_command(app, id, isRepeat, false)
@@ -259,8 +319,7 @@ extension Runtime: MenuCommands {
         guard let app else { return (false, nil) }
         var title = kelp_string_s(ptr: nil, len: 0)
         let enabled: Bool
-        if let terminal = keyTerminal() {
-            guard let handle = terminal.handle else { return (false, nil) }
+        if let handle = keyTerminal()?.handle {
             enabled = kelp_window_validate_command(handle, id, &title)
         } else {
             enabled = kelp_app_validate_command(app, id, false, &title)

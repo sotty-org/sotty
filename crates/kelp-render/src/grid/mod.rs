@@ -1153,6 +1153,59 @@ impl PaneView {
     }
 }
 
+#[cfg(feature = "gpu-timing")]
+impl PaneView {
+    /// 要画的背景段和文字段各有多少实例、其中多少是空槽（和 `draw_info` 画的一致）
+    pub fn slot_counts(&self) -> crate::gpu_timing::SlotCounts {
+        use crate::gpu_timing::is_empty;
+        let mut c = crate::gpu_timing::SlotCounts::default();
+        for (seg, range) in self.drawn_segments() {
+            let part = &self.instances[range];
+            let empty = part.iter().filter(|i| is_empty(i)).count();
+            if seg == BG {
+                (c.bg, c.bg_empty) = (part.len(), empty);
+            } else {
+                c.text += part.len();
+                c.text_empty += empty;
+            }
+        }
+        c
+    }
+
+    /// 背景段和文字段挤掉空槽后的实例，后面接浮层原样；返回实例和两段的长度
+    pub(crate) fn compacted(&self) -> (Vec<CellInstance>, u32, u32) {
+        let mut out = Vec::with_capacity(self.instances.len());
+        let (mut bg, mut text) = (0, 0);
+        for (seg, range) in self.drawn_segments() {
+            let before = out.len();
+            out.extend(
+                self.instances[range]
+                    .iter()
+                    .filter(|i| !crate::gpu_timing::is_empty(i)),
+            );
+            let added = (out.len() - before) as u32;
+            if seg == BG {
+                bg += added
+            } else {
+                text += added
+            }
+        }
+        out.extend_from_slice(&self.instances[SEGMENTS * self.n()..]);
+        (out, bg, text)
+    }
+
+    /// `draw_info` 会画的网格段（段号，实例区间）
+    fn drawn_segments(&self) -> Vec<(usize, std::ops::Range<usize>)> {
+        let n = self.n();
+        let any = |k: usize| self.deco_gpu.iter().any(|d| d[k]);
+        [(BG, true), (UNDER, any(0)), (FG, true), (OVER, any(1))]
+            .into_iter()
+            .filter(|&(_, drawn)| drawn)
+            .map(|(seg, _)| (seg, seg * n..(seg + 1) * n))
+            .collect()
+    }
+}
+
 /// 一个 pane 的网格怎么画，见 `PaneView::draw_info`
 pub(crate) struct GridDraw {
     pub buffer: wgpu::Buffer,

@@ -110,7 +110,20 @@ fn cases() -> Vec<(&'static str, String)> {
         f("cr_origin", "\x1b[?6h\x1b[2;1H\rX"),
         f("cuf_stops_at_right", "\x1b[2;4H\x1b[20CX"),
         f("cuf_right_of_margin", "\x1b[2;10H\x1b[20CX"),
-        f("cub_ignores_left", "\x1b[2;6H\x1b[20DX"),
+        // 不开反向折行时 kelp 的 CUB 停在左边距、libghostty 不停（差异清单 cub-left-margin），开着 ?45 比：
+        // 上一行没折行，两边都停在左边距。
+        f("cub_stops_at_left_rw45", "\x1b[?45h\x1b[2;6H\x1b[20DX"),
+        // 不开反向折行、两边本来就一样的两种：光标在左边距左边（都走到第 1 列）；左边距是 0。
+        f("cub_left_of_margin", "\x1b[2;2H\x1b[20DX"),
+        f("bs_left_of_margin", "\x1b[2;2H\x08\x08X"),
+        (
+            "cub_left_margin_zero",
+            format!("{FILL}\x1b[?69h\x1b[1;8s\x1b[2;6H\x1b[20DX"),
+        ),
+        (
+            "bs_left_margin_zero",
+            format!("{FILL}\x1b[?69h\x1b[1;8s\x1b[2;3H\x08\x08\x08X"),
+        ),
         f("cup_origin", "\x1b[?6h\x1b[2;2HX\x1b[1;20HY\x1b[H"),
         f("hpa_origin", "\x1b[?6h\x1b[3GX\x1b[20GY"),
         f("hpr", "\x1b[2;4H\x1b[20aX"),
@@ -206,6 +219,28 @@ fn cases() -> Vec<(&'static str, String)> {
             "alt_screen",
             format!("\x1b[?1049h{FILL}{ON}\x1b[6;4H\n\nX\x1b[2;4H\x1b[L"),
         ),
+        // 反向折行（?45、?1045）：CUB、BS 退到左边距以后接着退到上一行的右边距。不开反向折行时 kelp
+        // 停在左边距、libghostty 走到第 0 列（差异清单 cub-left-margin），这里不比。
+        f(
+            "rw45_into_wrapped",
+            "\x1b[?45h\x1b[1;3Habcdefghij\x08\x08\x08\x08\x08X",
+        ),
+        f("rw45_stops_unwrapped", "\x1b[?45h\x1b[3;3H\x1b[5D\x08X"),
+        f("rw45_pending_wrap", "\x1b[?45h\x1b[2;3Habcdef\x08X"),
+        f("rw45_above_top_margin", "\x1b[?45h\x1b[3;5r\x1b[1;3H\x08X"),
+        f("rw45_left_of_margin", "\x1b[?45h\x1b[2;2H\x1b[3DX"),
+        f("rw1045_top_to_bottom", "\x1b[?1045h\x1b[2;5r\x1b[2;3H\x08X"),
+        f("rw1045_many", "\x1b[?1045h\x1b[4;5H\x1b[30DX"),
+        f(
+            "rw1045_from_row_0",
+            "\x1b[?1045h\x1b[3;5r\x1b[1;3H\x1b[30DX",
+        ),
+        c("rw45_no_margins", "\x1b[?45habcdefghijklmnop\x1b[6DX"),
+        c("rw1045_no_margins", "\x1b[?1045hab\r\ncd\x1b[H\x08X"),
+        c(
+            "rw45_needs_decawm",
+            "\x1b[?45habcdefghijklmn\x1b[?7l\x1b[2;1H\x08X",
+        ),
     ]
 }
 
@@ -250,6 +285,25 @@ fn compare(k: &mut Kelp, g: &mut Ghostty) -> Vec<String> {
         ));
     }
     d
+}
+
+/// 左右边距切开带超链接的宽字符（ac7 的探针 link_wide_margin，抓到过变异"切开的半格留着链接位"）。
+/// 随机用例不生成超链接，碰不到这条路径。切开的四格 kelp 去掉链接、libghostty 留着（差异清单
+/// margin-split-wide-drops-link），其余的格子、屏幕和应答都要一样；kelp 一侧每次比较都查内部约定。
+#[test]
+fn link_split_by_margins_matches_ghostty() {
+    let input = "\x1b]8;;http://a\x1b\\中中中中\x1b]8;;\x1b\\\x1b[?69h\x1b[4;7s\x1b[1;4H\x1b[L";
+    for chunk in [input.len(), 3] {
+        let (mut k, mut g) = pair(true);
+        feed_chunked(&mut k, input.as_bytes(), chunk);
+        g.feed(input.as_bytes());
+        let mut d = compare(&mut k, &mut g);
+        let split = ["(2, 0)", "(7, 0)", "(3, 1)", "(6, 1)"]
+            .map(|at| format!("{at} 的超链接：kelp None，libghostty Some(\"http://a\")"));
+        assert!(split.iter().all(|x| d.contains(x)), "切块 {chunk}：{d:?}");
+        d.retain(|x| !split.contains(x));
+        assert!(d.is_empty(), "切块 {chunk}：{d:?}");
+    }
 }
 
 /// 每个用例在 DEC 2027 开、关下各跑一遍，kelp 整块喂一遍、按 3 字节切块再喂一遍。
@@ -347,14 +401,12 @@ const PIECES: &[&str] = &[
     "\x1b[6;10H",
     "\x1b[2C",
     "\x1b[9C",
-    "\x1b[3D",
     "\x1b[A",
     "\x1b[B",
     "\x1b[E",
     "\x1b[F",
     "\x1b7",
     "\x1b8",
-    "\x08",
     // 编辑。
     "\x1b[L",
     "\x1b[2L",
@@ -381,9 +433,37 @@ const PIECES: &[&str] = &[
     "\x1b[?1049l",
 ];
 
+/// 字符保护和选择性擦除。
+const PROTECT: &[&str] = &[
+    "\x1b[1\"q",
+    "\x1b[0\"q",
+    "\x1b[2\"q",
+    "\x1bV",
+    "\x1bW",
+    "\x1b[?J",
+    "\x1b[?1J",
+    "\x1b[?2J",
+    "\x1b[?K",
+    "\x1b[?1K",
+    "\x1b[?2K",
+];
+
+/// XTSAVE、XTRESTORE。不存、不恢复 ?45、?1045（恢复成关以后的左移会落进 cub-left-margin）和 ?2027
+/// （没存过就恢复，两边的默认值不一样，差异清单 xtrestore-unsaved-default）。
+const XTSAVE: &[&str] = &[
+    "\x1b[?6;7;69;1049s",
+    "\x1b[?6;7;69;1049r",
+    "\x1b[?69s",
+    "\x1b[?69r",
+];
+
 /// 带零宽码点的片段，DECAWM 关的例子里不用：写满最后一列以后零宽码点挂在哪一格，kelp 和 libghostty
 /// 本来就不一样（差异清单 zero-width-at-edge-nowrap）。
 const ZERO_WIDTH: &[&str] = &["e\u{301}", "\u{2764}\u{fe0f}", "\u{1f468}\u{200d}\u{1f469}"];
+
+/// 左移（CUB、BS），只在开了反向折行（?45 或 ?1045）的例子里用：不开时 kelp 照 xterm 停在左边距，
+/// libghostty 走到第 0 列（差异清单 cub-left-margin）；开了以后两边都看边距。
+const LEFT_MOVES: &[&str] = &["\x08", "\x1b[D", "\x1b[3D", "\x1b[20D"];
 
 /// HPA、HPR、VPR，DECOM 开过的例子里不用：libghostty 把行列号加到绝对位置上（差异清单
 /// origin-relative-moves）。
@@ -442,6 +522,14 @@ fn count() -> usize {
         .unwrap_or(3000)
 }
 
+/// 随机用例的种子，默认 0x517e。`KELP_MARGINS_SEED`（十进制）可以换。
+fn seed() -> u64 {
+    std::env::var("KELP_MARGINS_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x51_7e)
+}
+
 /// 随机的一例：尺寸、切块大小和输入（一段段的，方便缩小）。每例先开 ?69、设一组随机边距，再拼 1–60
 /// 段。一半的例子主屏没有 scrollback。
 struct Case {
@@ -453,13 +541,21 @@ struct Case {
 }
 
 fn cases_random(n: usize) -> impl Iterator<Item = Case> {
-    let mut rng = Rng(0x51_7e);
+    let mut rng = Rng(seed());
     (0..n).map(move |i| {
         // 至少 3 列：2×1 的屏幕上 REP 会碰到上限（差异清单 rep-cap）。
         let (cols, rows) = (3 + rng.below(15) as u16, 1 + rng.below(8) as u16);
         // 每例要么 DECAWM 关、不写零宽码点，要么相反；要么开 DECOM、不用 HPA 这一组，要么相反。
         let (nowrap, origin) = (rng.below(3) == 0, rng.below(2) == 0);
         let mut pool: Vec<&str> = PIECES.to_vec();
+        // 三分之一的例子混进字符保护和选择性擦除：受保护标记要跟着边距里的插入、删除、滚动走。
+        if i % 3 == 2 {
+            pool.extend(PROTECT);
+        }
+        // 另外三分之一混进 XTSAVE、XTRESTORE：恢复 ?69、?6 时边距和光标跟着变。
+        if i % 3 == 1 {
+            pool.extend(XTSAVE);
+        }
         pool.extend(if nowrap {
             &["\x1b[?7l"][..]
         } else {
@@ -471,6 +567,16 @@ fn cases_random(n: usize) -> impl Iterator<Item = Case> {
             COLUMN_MOVES
         });
         let mut pieces = vec!["\x1b[?69h".to_owned(), margin(&mut rng, cols)];
+        // DECAWM 一直开着的例子，三分之二开反向折行，加上左移。
+        let reverse = if nowrap {
+            ""
+        } else {
+            ["", "\x1b[?45h", "\x1b[?1045h"][rng.below(3)]
+        };
+        if !reverse.is_empty() {
+            pieces.push(reverse.into());
+            pool.extend(LEFT_MOVES);
+        }
         if rng.below(4) == 0 {
             pieces.insert(0, "\x1b[?2027l".into());
         }
@@ -481,6 +587,10 @@ fn cases_random(n: usize) -> impl Iterator<Item = Case> {
             } else {
                 p.to_owned()
             });
+            // DECSTR 关掉反向折行：紧跟着再开，后面的左移才不落进 cub-left-margin。
+            if p == "\x1b[!p" && !reverse.is_empty() {
+                pieces.push(reverse.into());
+            }
         }
         let len: usize = pieces.iter().map(String::len).sum();
         let chunk = if rng.below(2) == 0 {
@@ -519,8 +629,9 @@ fn run(c: &Case, pieces: &[String]) -> Vec<String> {
 #[test]
 fn random_margins_match_ghostty() {
     let mut failures = Vec::new();
-    let n = count();
+    let (n, seed) = (count(), seed());
     for (i, c) in cases_random(n).enumerate() {
+        kelp_vt_difftest::watchdog::case(seed, i);
         if let Some(first) = run(&c, &c.pieces).first() {
             failures.push(format!(
                 "#{i} {}x{} 切块 {} {:?}\n  {first}",

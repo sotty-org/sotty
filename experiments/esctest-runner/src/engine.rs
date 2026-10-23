@@ -8,10 +8,23 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Processor, Rgb as AlacRgb};
-use kelp_core::{GridSize, Identity, Palette, Rgb, TermConfig, TermEvent, TerminalCore};
+use kelp_core::{
+    Appearance, GridSize, Identity, Palette, Rgb, TermConfig, TermEvent, TerminalCore,
+};
 
 /// 格子的像素尺寸，应答 XTWINOPS 14/16 用。
 const CELL_PX: (u16, u16) = (10, 20);
+
+/// 两个内核都用的颜色：xterm 的 256 色，前景、背景也用 xterm 的默认值（黑字白底）。esctest 每个测试
+/// 开头把 OSC 10、11 设成 `#000`、`#ffffff`，认为 OSC 110、111 恢复出来的就是这两个，和 xterm 一样。
+fn palette() -> Palette {
+    Palette {
+        fg: Rgb::new(0x00, 0x00, 0x00),
+        bg: Rgb::new(0xff, 0xff, 0xff),
+        appearance: Appearance::Light,
+        ..Palette::xterm()
+    }
+}
 
 pub trait Engine {
     /// 喂进 PTY 读到的字节，把要写回 PTY 的应答追加到 `replies`。
@@ -41,7 +54,7 @@ impl Kelp {
                 cell_height_px: CELL_PX.1,
             },
             scrollback_bytes: 1 << 20,
-            palette: Palette::xterm(),
+            palette: palette(),
             identity: Identity {
                 name: "Kelp".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -88,7 +101,7 @@ impl Dimensions for Size {
 }
 
 /// 把 alacritty 交给宿主的应答收起来。宿主该答的（颜色、窗口尺寸）照 Alacritty app 的做法答：
-/// 颜色用和 kelp 一样的 xterm 调色板。剪贴板读取两边都不答。
+/// 颜色用和 kelp 一样的 [`palette`]。剪贴板读取两边都不答。
 struct Listener {
     replies: Rc<RefCell<Vec<u8>>>,
     window: WindowSize,
@@ -100,7 +113,7 @@ impl EventListener for Listener {
             Event::PtyWrite(s) => s,
             Event::TextAreaSizeRequest(f) => f(self.window),
             Event::ColorRequest(i, f) => {
-                let p = Palette::xterm();
+                let p = palette();
                 let c: Rgb = match i {
                     0..=255 => p.indexed[i],
                     256 => p.fg,

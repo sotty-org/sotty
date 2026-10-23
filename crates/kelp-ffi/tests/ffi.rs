@@ -60,6 +60,10 @@ mod macos {
         anchor: Option<u8>,
         tabs: Option<serde_json::Value>,
         tab_layout: Option<KelpTabLayout>,
+        /// BEGIN_PANE_DRAG：pane、矩形、标题。
+        pane_drag: Option<(u64, KelpRect, String)>,
+        /// SET_CURSOR：KELP_CURSOR_*。
+        cursor: Option<u8>,
         depth: usize,
     }
 
@@ -139,6 +143,16 @@ mod macos {
             }),
             tab_layout: if e.tag == EFFECT_TAB_LAYOUT_CHANGED {
                 Some(unsafe { e.data.tab_layout })
+            } else {
+                None
+            },
+            pane_drag: (e.tag == EFFECT_BEGIN_PANE_DRAG).then(|| {
+                let d = unsafe { &*e.data.pane_drag };
+                let title = unsafe { std::slice::from_raw_parts(d.title.ptr, d.title.len) };
+                (d.pane, d.rect, String::from_utf8(title.to_vec()).unwrap())
+            }),
+            cursor: if e.tag == EFFECT_SET_CURSOR {
+                Some(unsafe { e.data.cursor })
             } else {
                 None
             },
@@ -417,6 +431,8 @@ esac
         quit_from_the_menu_asks_once(&env);
         drops_paste_escaped_paths_and_text(&env);
         native_tabs_through_the_c_abi(&env);
+        panes_move_into_tabs_through_the_c_abi(&env);
+        tabs_move_between_windows_through_the_c_abi(&env);
         a_second_window_through_the_c_abi(&env);
         settings_through_the_c_abi(&env);
         reduce_transparency_turns_the_background_opaque(&env);
@@ -432,17 +448,25 @@ esac
 
     /// 这个测试进程直接起的 login 有几个（每个 tab 的 shell 一个）。
     fn our_logins() -> usize {
+        our_login_pids().len()
+    }
+
+    /// 同 [`our_logins`]，给出 pid。
+    fn our_login_pids() -> Vec<i32> {
         let out = std::process::Command::new("/bin/ps")
-            .args(["-axo", "ppid=,comm="])
+            .args(["-axo", "pid=,ppid=,comm="])
             .output()
             .unwrap();
         let me = std::process::id().to_string();
         String::from_utf8(out.stdout)
             .unwrap()
             .lines()
-            .filter_map(|l| l.trim().split_once(' '))
-            .filter(|(ppid, comm)| *ppid == me && comm.trim().ends_with("login"))
-            .count()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                let (pid, ppid, comm) = (f.next()?, f.next()?, f.next()?);
+                (ppid == me && comm.ends_with("login")).then(|| pid.parse().unwrap())
+            })
+            .collect()
     }
 
     /// 第 4b 阶段第 2 步：New Window 发 NEW_WINDOW，带着 seed 建的第二个窗口开一个 tab，工作
@@ -547,9 +571,23 @@ esac
 
         // 第一个窗口照常。
         assert!(unsafe { kelp_window_validate_command(win, close, null_mut()) });
+        let logins = our_login_pids();
+        assert_eq!(logins.len(), 1);
         unsafe {
             kelp_window_free(win);
             kelp_app_free(app);
+        }
+        // kelp_app_free 等 PTY 线程收完尸才返回（Session::shutdown）：第一个窗口那个 tab 的 login
+        // 已经退出并且收了尸，进程马上退出也不会留下它。紧接着查，不经过 ps（ps 本身要十几 ms，
+        // 不等也够 login 退出）。
+        for pid in logins {
+            // SAFETY: 信号 0 只做检查。
+            let r = unsafe { libc::kill(pid, 0) };
+            let err = std::io::Error::last_os_error().raw_os_error();
+            assert!(
+                r == -1 && err == Some(libc::ESRCH),
+                "kelp_app_free returned before login {pid} was reaped"
+            );
         }
         drop(layer);
     }
@@ -839,6 +877,250 @@ esac
             kelp_app_free(app);
         }
         drop(layer);
+    }
+
+    /// 4a-6：在 pane 的抓手上按下发 BEGIN_PANE_DRAG（带 pane 的编号、矩形、标题），
+    /// kelp_pane_move_to_tab 把 pane 拆成别的窗口里的 tab。A 的 pane 全挪走以后 A 空了：它的
+    /// CLOSE_WINDOW 在 kelp_pane_move_to_tab(B, …) 的派发里发出，回调里释放 A（kelp.h 允许），
+    /// 之后不再有带 A 的 ud 的效果。
+    fn panes_move_into_tabs_through_the_c_abi(env: &Env) {
+        const A: usize = 0x6A;
+        const B: usize = 0x6B;
+        env.set_mode("idle");
+        let app = new_app(env);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let (layer_a, layer_b) = (CAMetalLayer::new(), CAMetalLayer::new());
+        let win_a = layer_window_with(app, &layer_a, A, CHROME_NATIVE);
+        unsafe { kelp_window_set_titlebar(win_a, &KelpTitlebar::default()) };
+        unsafe { kelp_app_start(app) };
+        let ready = env.ready();
+        tick_until(app, "the shell", || ready.exists());
+        env.assert_history_is_ours();
+        let spec: serde_json::Value =
+            serde_json::from_str(&take_string(unsafe { kelp_app_menu_spec(app) }).unwrap())
+                .unwrap();
+        let split = id_of(&commands(&spec), "Split Right");
+        env.set_mode("idle");
+        assert_eq!(
+            unsafe { kelp_window_command(win_a, split, false) },
+            COMMAND_DONE
+        );
+        tick_until(app, "the split's shell", || ready.exists());
+        env.assert_history_is_ours();
+        env.set_mode("idle");
+        let win_b = layer_window_with(app, &layer_b, B, CHROME_NATIVE);
+        unsafe { kelp_window_set_titlebar(win_b, &KelpTitlebar::default()) };
+        tick_until(app, "the second window's shell", || ready.exists());
+        env.assert_history_is_ours();
+        take_seen();
+
+        // 800×500 pt 的 view 左右分开：两个抓手在各自顶边的中间。指针移上去先变成张开的手。
+        let grab = |x: f64| -> (u64, KelpRect, String) {
+            unsafe { kelp_window_mouse_move(win_a, x, 200.0, 0) };
+            take_seen();
+            unsafe { kelp_window_mouse_move(win_a, x, 2.0, 0) };
+            let seen = take_seen();
+            let cursors: Vec<_> = seen.iter().filter_map(|s| s.cursor).collect();
+            assert_eq!(cursors, [CURSOR_OPEN_HAND], "{seen:?}");
+            unsafe { kelp_window_mouse_button(win_a, MOUSE_PRESS, 0, 0, x, 2.0, 1) };
+            let seen = take_seen();
+            let drags: Vec<_> = seen.iter().filter_map(|s| s.pane_drag.clone()).collect();
+            assert_eq!(drags.len(), 1, "{seen:?}");
+            drags.into_iter().next().unwrap()
+        };
+        let (left, left_rect, _) = grab(200.0);
+        let (right, right_rect, title) = grab(600.0);
+        assert_ne!(left, right);
+        assert_eq!((left_rect.x, left_rect.y), (0.0, 0.0));
+        assert!(
+            right_rect.x > 390.0 && right_rect.w > 390.0,
+            "{right_rect:?}"
+        );
+        assert!(!title.is_empty());
+
+        let tabs_of = |ud: usize, seen: &[Seen]| -> Option<serde_json::Value> {
+            seen.iter()
+                .rev()
+                .filter(|s| s.win_ud == ud)
+                .find_map(|s| s.tabs.clone())
+        };
+        unsafe { kelp_pane_move_to_tab(win_b, right, 0) };
+        let seen = take_seen();
+        let b_tabs = tabs_of(B, &seen).expect("B's tabs changed in the same call");
+        assert_eq!(b_tabs["tabs"].as_array().unwrap().len(), 2);
+        assert_eq!(b_tabs["active"], b_tabs["tabs"][0]["id"]);
+        assert!(
+            !seen.iter().any(|s| s.tag == EFFECT_CLOSE_WINDOW),
+            "{seen:?}"
+        );
+
+        let freed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = freed.clone();
+        let handle = win_a as usize;
+        set_hook(move |seen| {
+            if seen.tag == EFFECT_CLOSE_WINDOW && seen.win_ud == A && !flag.get() {
+                flag.set(true);
+                unsafe { kelp_window_free(handle as *mut Window) };
+            }
+        });
+        unsafe { kelp_pane_move_to_tab(win_b, left, 99) };
+        clear_hook();
+        assert!(freed.get(), "A got CLOSE_WINDOW");
+        let seen = take_seen();
+        let closed = seen
+            .iter()
+            .position(|s| s.tag == EFFECT_CLOSE_WINDOW && s.win_ud == A)
+            .unwrap();
+        assert!(seen[closed + 1..].iter().all(|s| s.win_ud != A), "{seen:?}");
+        assert!(!seen.iter().any(|s| s.tag == EFFECT_QUIT), "{seen:?}");
+        let b_tabs = tabs_of(B, &seen).expect("B's tabs changed");
+        assert_eq!(b_tabs["tabs"].as_array().unwrap().len(), 3);
+
+        // 已经不在的 pane：什么也不做。
+        unsafe { kelp_pane_move_to_tab(win_b, 999_999, 0) };
+        assert_eq!(tabs_of(B, &take_seen()), None);
+
+        unsafe {
+            kelp_window_free(win_b);
+            kelp_app_free(app);
+        }
+        drop((layer_a, layer_b));
+    }
+
+    /// 4a-6 续（ABI 13）：kelp_tab_move_to_window 把 tab 挪进别的窗口；kelp_tab_move_to_new_window
+    /// 在这次调用里发 NEW_WINDOW，按 seed 建出来的窗口第一次定下网格时把 tab 挪过去，不另开
+    /// shell；窗口里唯一的 tab 拖不出去。源窗口挪空时收到 CLOSE_WINDOW，在回调里释放。
+    fn tabs_move_between_windows_through_the_c_abi(env: &Env) {
+        const A: usize = 0x7A;
+        const B: usize = 0x7B;
+        const C: usize = 0x7C;
+        let tabs_of = |ud: usize, seen: &[Seen]| -> Option<Vec<u64>> {
+            seen.iter()
+                .rev()
+                .filter(|s| s.win_ud == ud)
+                .find_map(|s| s.tabs.clone())
+                .map(|t| {
+                    t["tabs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|tab| tab["id"].as_u64().unwrap())
+                        .collect()
+                })
+        };
+        let ready = env.ready();
+
+        env.set_mode("idle");
+        let app = new_app(env);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let new_window = |layer: &CAMetalLayer, seed: u64, ud: usize| {
+            let cfg = KelpWindowConfig {
+                surface_kind: SURFACE_CA_METAL_LAYER,
+                surface: layer as *const CAMetalLayer as *mut c_void,
+                width: 800.0,
+                height: 500.0,
+                scale: 2.0,
+                chrome: CHROME_NATIVE,
+                seed,
+            };
+            let win = unsafe { kelp_window_new(app, &cfg, ud as *mut c_void) };
+            assert!(!win.is_null());
+            unsafe { kelp_window_set_titlebar(win, &KelpTitlebar::default()) };
+            win
+        };
+        let (layer_a, layer_b, layer_c) = (
+            CAMetalLayer::new(),
+            CAMetalLayer::new(),
+            CAMetalLayer::new(),
+        );
+        let win_a = new_window(&layer_a, 0, A);
+        unsafe { kelp_app_start(app) };
+        tick_until(app, "A's first shell", || ready.exists());
+        env.assert_history_is_ours();
+        env.set_mode("idle");
+        unsafe { kelp_tab_new(win_a) };
+        tick_until(app, "A's second shell", || ready.exists());
+        env.assert_history_is_ours();
+        env.set_mode("idle");
+        let win_b = new_window(&layer_b, 0, B);
+        tick_until(app, "B's shell", || ready.exists());
+        env.assert_history_is_ours();
+        unsafe { kelp_app_tick(app, std::ptr::null_mut()) };
+        let seen = take_seen();
+        let [a1, a2] = <[u64; 2]>::try_from(tabs_of(A, &seen).unwrap()).unwrap();
+        let [b1] = <[u64; 1]>::try_from(tabs_of(B, &seen).unwrap()).unwrap();
+        assert_eq!(our_logins(), 3);
+
+        // 挪进 B 的最前面：B 里成为活动 tab，A 还剩一个，不关。
+        unsafe { kelp_tab_move_to_window(win_b, a2, 0) };
+        let seen = take_seen();
+        assert_eq!(tabs_of(B, &seen), Some(vec![a2, b1]));
+        assert_eq!(tabs_of(A, &seen), Some(vec![a1]));
+        let active = seen
+            .iter()
+            .rev()
+            .filter(|s| s.win_ud == B)
+            .find_map(|s| s.tabs.clone())
+            .unwrap()["active"]
+            .as_u64();
+        assert_eq!(active, Some(a2));
+        assert!(
+            !seen.iter().any(|s| s.tag == EFFECT_CLOSE_WINDOW),
+            "{seen:?}"
+        );
+
+        // 拖出 B：这次调用里发 NEW_WINDOW；新窗口第一次定下网格时 tab 挪过去，不开新 shell。
+        unsafe { kelp_tab_move_to_new_window(win_b, a2) };
+        let seen = take_seen();
+        let asked: Vec<_> = seen.iter().filter(|s| s.tag == EFFECT_NEW_WINDOW).collect();
+        assert_eq!(asked.len(), 1, "{seen:?}");
+        let seed = asked[0].id.unwrap();
+        // 同一个 tab 再拖一次：已经有窗口在等，不再发。
+        unsafe { kelp_tab_move_to_new_window(win_b, a2) };
+        assert!(!take_seen().iter().any(|s| s.tag == EFFECT_NEW_WINDOW));
+        let win_c = new_window(&layer_c, seed, C);
+        unsafe { kelp_app_tick(app, std::ptr::null_mut()) };
+        let seen = take_seen();
+        assert_eq!(tabs_of(C, &seen), Some(vec![a2]));
+        assert_eq!(tabs_of(B, &seen), Some(vec![b1]));
+        assert_eq!(our_logins(), 3, "no new shell");
+
+        // B 只剩一个 tab：拖不出去。
+        unsafe { kelp_tab_move_to_new_window(win_b, b1) };
+        assert!(!take_seen().iter().any(|s| s.tag == EFFECT_NEW_WINDOW));
+
+        // A 唯一的 tab 挪进 C：A 收到 CLOSE_WINDOW，在回调里释放，之后没有带 A 的 ud 的效果。
+        let freed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = freed.clone();
+        let handle = win_a as usize;
+        set_hook(move |seen| {
+            if seen.tag == EFFECT_CLOSE_WINDOW && seen.win_ud == A && !flag.get() {
+                flag.set(true);
+                unsafe { kelp_window_free(handle as *mut Window) };
+            }
+        });
+        unsafe { kelp_tab_move_to_window(win_c, a1, 99) };
+        clear_hook();
+        assert!(freed.get(), "A got CLOSE_WINDOW");
+        let seen = take_seen();
+        let closed = seen
+            .iter()
+            .position(|s| s.tag == EFFECT_CLOSE_WINDOW && s.win_ud == A)
+            .unwrap();
+        assert!(seen[closed + 1..].iter().all(|s| s.win_ud != A), "{seen:?}");
+        assert!(!seen.iter().any(|s| s.tag == EFFECT_QUIT), "{seen:?}");
+        assert_eq!(tabs_of(C, &seen), Some(vec![a2, a1]));
+
+        // 不认识的 tab：什么也不做。
+        unsafe { kelp_tab_move_to_window(win_c, 999_999, 0) };
+        assert_eq!(tabs_of(C, &take_seen()), None);
+
+        unsafe {
+            kelp_window_free(win_b);
+            kelp_window_free(win_c);
+            kelp_app_free(app);
+        }
+        drop((layer_a, layer_b, layer_c));
     }
 
     /// 系统开了"减少透明度"：配置透明的背景退回不透明，关掉后恢复；没变时不再发背景。退回

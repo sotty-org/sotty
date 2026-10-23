@@ -822,6 +822,11 @@ impl Ghostty {
 
             let mut wide: GhosttyCellWide = 0;
             cell_get(GHOSTTY_CELL_DATA_WIDE, &mut wide as *mut _ as *mut c_void);
+            let mut protected = false;
+            cell_get(
+                GHOSTTY_CELL_DATA_PROTECTED,
+                &mut protected as *mut _ as *mut c_void,
+            );
             let mut tag: GhosttyCellContentTag = 0;
             cell_get(
                 GHOSTTY_CELL_DATA_CONTENT_TAG,
@@ -907,7 +912,15 @@ impl Ghostty {
                 GHOSTTY_CELL_WIDE_SPACER_HEAD => Wide::SpacerHead,
                 _ => Wide::Narrow,
             };
-            (Cell { text, wide, style }, wrap)
+            (
+                Cell {
+                    text,
+                    wide,
+                    style,
+                    protected,
+                },
+                wrap,
+            )
         }
     }
 }

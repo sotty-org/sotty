@@ -91,9 +91,31 @@ impl Rng {
     }
 }
 
-fn input(rng: &mut Rng) -> String {
+/// 字符保护和选择性擦除，`Extra::Protect` 的例子里混进去。
+const PROTECT: &[&str] = &[
+    "\x1b[1\"q",
+    "\x1b[1\"q",
+    "\x1b[0\"q",
+    "\x1b[2\"q",
+    "\x1bV",
+    "\x1bV",
+    "\x1bW",
+    "\x1b[?J",
+    "\x1b[?1J",
+    "\x1b[?2J",
+    "\x1b[?K",
+    "\x1b[?1K",
+    "\x1b[?2K",
+    "\x1b[!p",
+];
+
+fn input(rng: &mut Rng, protect: bool) -> String {
+    let n = PIECES.len() + if protect { PROTECT.len() } else { 0 };
     (0..1 + rng.below(40))
-        .map(|_| PIECES[rng.below(PIECES.len())])
+        .map(|_| {
+            let i = rng.below(n);
+            *PIECES.get(i).unwrap_or_else(|| &PROTECT[i - PIECES.len()])
+        })
         .collect()
 }
 
@@ -177,6 +199,9 @@ enum Extra {
     Scroll,
     /// 滚动视口，并在视口里随机放一个选区，resize 之后比较两端。
     ScrollAndSelect,
+    /// 滚动视口，输入里混进字符保护（DECSCA、SPA、EPA）和选择性擦除：受保护标记要跟着 reflow、滚动、
+    /// 插入删除、alt screen 切换走。
+    Protect,
 }
 
 #[test]
@@ -194,6 +219,11 @@ fn random_reflow_scrolled_matches_libghostty() {
 #[test]
 fn random_reflow_selection_matches_libghostty() {
     random(0x5e1e, Extra::ScrollAndSelect);
+}
+
+#[test]
+fn random_reflow_protected_matches_libghostty() {
+    random(0x9a0d, Extra::Protect);
 }
 
 /// 下一次 resize 的尺寸。`fixed`：有不 reflow 的屏（用过 alt screen 或 DECAWM 关）。这样的屏变宽、
@@ -216,9 +246,10 @@ fn random(seed: u64, extra: Extra) {
     let (mut kept, mut ed3_hits, mut kept_out, mut would_keep) = (0, 0, 0, 0);
     // 最后 1000 例主屏没有 scrollback（上限 0）：排在后面，前 3000 例的随机序列不变。
     for i in 0..4000 {
+        kelp_vt_difftest::watchdog::case(seed, i);
         let none = i >= 3000;
         let (cols, rows) = (2 + rng.below(30) as u16, 1 + rng.below(10) as u16);
-        let first = input(&mut rng);
+        let first = input(&mut rng, extra == Extra::Protect);
         let kelp = || {
             let mut k = Kelp::new(cols, rows, if none { 0 } else { 1 << 20 });
             // ED 3 之后紧跟着的 ED 2 照 libghostty 走提示符启发式（差异清单 ed2-after-ed3）。只放过这
@@ -256,7 +287,7 @@ fn random(seed: u64, extra: Extra) {
             // 没有 scrollback 时 libghostty 的 history 里还可能留着行（提示符下的 ED 2 推进去的），下一次
             // resize 时它们参加 reflow 再删掉，kelp 不留（差异清单 no-scrollback-ed2-prompt-rows）。在
             // alt screen 上时读不到主屏的 history：这一例里有过 OSC 133（标记可能早就在行上），上次 resize
-            // 以来又在主屏上有过 ED 2，就停。最后一次切进 alt screen 之后的输入都写在 alt screen 上，不算。
+            // 以来又在主屏上有过 ED 2 或 DECSED 2（走同一条提示符规则），就停。最后一次切进 alt screen 之后的输入都写在 alt screen 上，不算。
             let main = ALT_ON
                 .iter()
                 .filter_map(|on| since.rfind(on))
@@ -264,7 +295,9 @@ fn random(seed: u64, extra: Extra) {
                 .map_or(&since[..], |at| &since[..at]);
             if none
                 && (!g.history_lines().is_empty()
-                    || (g.dump().alt_screen && main.contains("\x1b[2J") && marked))
+                    || (g.dump().alt_screen
+                        && (main.contains("\x1b[2J") || main.contains("\x1b[?2J"))
+                        && marked))
             {
                 break;
             }
@@ -377,7 +410,7 @@ fn random(seed: u64, extra: Extra) {
                 }
             }
             if bad.is_none() {
-                let more = input(&mut rng);
+                let more = input(&mut rng, extra == Extra::Protect);
                 for t in std::iter::once(&mut k).chain(own.as_mut()) {
                     t.feed(more.as_bytes());
                 }

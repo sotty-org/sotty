@@ -1,7 +1,7 @@
 //! 离屏压测，口径与 render-proto 的 `bench --offscreen` 一致，方便两边交错跑、直接对比（§8）。
 //! 不开窗口。每次运行输出一行 JSON（前缀 `JSON `）。
 //!
-//!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line|scroll [--secs 4] [--panes 1|2|4] [--opacity 1]
+//!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line|scroll|static [--secs 4] [--panes 1|2|4] [--opacity 1] [--content random|sparse|ascii|cjk] [--probe all|bg|text] [--compact]
 //!   render-bench cold --kind cjk|emoji|sym [--cols 200 --rows 50 --font-size 12 --offscreen 2800x1400]
 //!   render-bench startup
 //!   render-bench lock [--cols 200 --rows 50 --offscreen 2800x1400] [--mb 64] [--load 0] [--pty-qos default|initiated|interactive] [--lease wide|narrow] [--role app|cli]
@@ -10,6 +10,17 @@
 //! `--panes`：分屏。2 是左右各一半，4 是 2x2；每个 pane 的网格按它的矩形算（`grid_size_for`），
 //! 这时不看 `--cols`、`--rows`。full、scroll 每帧所有 pane 都变（几个 pane 同时刷屏）；line 只改第一个
 //! pane 的一行（在一个 pane 里打字，别的不动）。
+//!
+//! `--content`：屏幕内容。random（默认）是随机 ASCII、随机前景和背景色，每格都有背景和字形；sparse 是
+//! 提示符加十来行输出，其余空白；ascii 是满屏 ASCII；cjk 是满屏汉字（每个占两格，后一格是 spacer）。
+//! 后三种都用默认前景、背景色，背景段全是空槽。`--mode static` 内容不变、每帧照画，等字形都画好
+//! （连续 10 帧没有占位）才开始计时，只看 GPU 的开销；full 每帧按 `--content` 重新生成整屏；scroll、
+//! line 只支持 random。
+//!
+//! 空槽的 GPU 开销（§8）：带 `--features gpu-timing` 编译时，整帧 pass 前后写 GPU 时间戳，JSON 里多出
+//! `gpu_pass_p50/p99`（GPU 上的时间，不是 CPU 等的墙钟）和要画的背景段、文字段实例数及其中的空槽数。
+//! `--probe bg|text` 只画背景段或文字段，`--compact` 把空槽挤掉再画（上限对照），见 kelp-render 的
+//! `gpu_timing`。
 //!
 //! `--opacity`：默认背景的不透明度（`RenderConfig::background_opacity`）。离屏只量得到渲染器这边的开销，
 //! 窗口合成（WindowServer）多出来的开销要开真实窗口量，见 kelp-render.md §7.6。
@@ -69,6 +80,9 @@ struct Args {
     pty_qos: String,
     lease: String,
     role: String,
+    content: String,
+    probe: String,
+    compact: bool,
 }
 
 fn args() -> Args {
@@ -91,6 +105,9 @@ fn args() -> Args {
         pty_qos: "default".into(),
         lease: "wide".into(),
         role: "app".into(),
+        content: "random".into(),
+        probe: "all".into(),
+        compact: false,
     };
     let mut it = std::env::args().skip(1);
     a.cmd = it.next().unwrap_or_else(|| "steady".into());
@@ -105,6 +122,9 @@ fn args() -> Args {
             "--kind" => a.kind = v(),
             "--panes" => a.panes = v().parse().unwrap(),
             "--opacity" => a.opacity = v().parse().unwrap(),
+            "--content" => a.content = v(),
+            "--probe" => a.probe = v(),
+            "--compact" => a.compact = true,
             "--mb" => a.mb = v().parse().unwrap(),
             "--load" => a.load = v().parse().unwrap(),
             "--pty-qos" => a.pty_qos = v(),
@@ -174,6 +194,73 @@ fn randomize_row(cells: &mut [Cell], rng: &mut Rng, pool: &[char]) {
     }
 }
 
+/// `--content` 生成一屏。random 和以前一样；其余三种用默认颜色，见模块文档
+fn fill_screen(snap: &mut RenderSnapshot, content: &str, rng: &mut Rng, pool: &[char]) {
+    let blank = |cells: &mut [Cell]| cells.fill(Cell::default());
+    let text = |ch: char| Cell {
+        ch,
+        ..Cell::default()
+    };
+    let cols = snap.cols as usize;
+    match content {
+        "random" => {
+            for row in &mut snap.rows {
+                randomize_row(&mut row.cells, rng, pool);
+            }
+        }
+        "ascii" => {
+            for row in &mut snap.rows {
+                for cell in &mut row.cells {
+                    *cell = text(pool[(rng.next() as usize >> 3) % pool.len()]);
+                }
+            }
+        }
+        "cjk" => {
+            for row in &mut snap.rows {
+                blank(&mut row.cells);
+                for pair in row.cells.as_chunks_mut::<2>().0 {
+                    // 常用区的前 500 个，图集放得下
+                    let ch = char::from_u32(0x4E00 + (rng.next() >> 3) as u32 % 500).unwrap();
+                    pair[0] = Cell {
+                        flags: CellFlags::WIDE,
+                        ..text(ch)
+                    };
+                    pair[1] = Cell {
+                        flags: CellFlags::WIDE_SPACER,
+                        ..text(' ')
+                    };
+                }
+            }
+        }
+        // 一般的提示符加几行输出：第 0 行提示符和命令，接着 10 行长短不一的输出（单词之间有空格），
+        // 再一行提示符，其余空白
+        "sparse" => {
+            for row in &mut snap.rows {
+                blank(&mut row.cells);
+            }
+            let put = |row: &mut [Cell], s: &str| {
+                for (cell, ch) in row.iter_mut().zip(s.chars()) {
+                    *cell = text(ch);
+                }
+            };
+            let prompt = "henry@mac ~/src/kelp % ";
+            put(&mut snap.rows[0].cells, &format!("{prompt}ls -la crates"));
+            for r in 1..=10 {
+                let len = (40 + rng.next() % 61) as usize;
+                let line: String = (0..len.min(cols))
+                    .map(|_| match rng.next() % 7 {
+                        0 => ' ',
+                        _ => pool[(rng.next() as usize >> 3) % pool.len()],
+                    })
+                    .collect();
+                put(&mut snap.rows[r].cells, &line);
+            }
+            put(&mut snap.rows[11].cells, prompt);
+        }
+        other => panic!("--content 只认 random、sparse、ascii、cjk，收到 {other}"),
+    }
+}
+
 fn renderer(a: &Args, ctx: Arc<GpuContext>) -> Renderer {
     let cfg = RenderConfig {
         font: FontConfig {
@@ -233,13 +320,59 @@ fn steady(a: &Args) {
             };
             let mut snap = RenderSnapshot::default();
             snap.reset(cols, rows);
-            for row in &mut snap.rows {
-                randomize_row(&mut row.cells, &mut rng, &pool);
-            }
+            fill_screen(&mut snap, &a.content, &mut rng, &pool);
             (snap, PaneView::default(), rect)
         })
         .collect();
     let (cols, rows) = (panes[0].0.cols, panes[0].0.rows_count);
+    assert!(
+        a.content == "random" || matches!(a.mode.as_str(), "full" | "static"),
+        "--mode scroll、line 只支持 --content random"
+    );
+    #[cfg(feature = "gpu-timing")]
+    {
+        use kelp_render::gpu_timing::{Probe, Segments};
+        let segments = match a.probe.as_str() {
+            "all" => Segments::All,
+            "bg" => Segments::Bg,
+            "text" => Segments::Text,
+            other => panic!("--probe 只认 all、bg、text，收到 {other}"),
+        };
+        let timestamps = r.set_gpu_probe(Probe {
+            segments,
+            compact: a.compact,
+        });
+        assert!(timestamps, "设备不支持时间戳查询，量不了 GPU 时间");
+    }
+    #[cfg(not(feature = "gpu-timing"))]
+    assert!(
+        a.probe == "all" && !a.compact,
+        "--probe、--compact 要带 --features gpu-timing 编译"
+    );
+    // static：先画到字形都就绪（连续 10 帧没有占位），再开始计时
+    if a.mode == "static" {
+        let (mut settled, t) = (0, Instant::now());
+        while settled < 10 {
+            assert!(t.elapsed() < Duration::from_secs(30), "字形 30 秒还没画好");
+            let mut f = r.begin_frame();
+            let mut pending = 0;
+            for (snap, pane, rect) in &mut panes {
+                pending += f.pane(pane, snap, *rect).pending_rows;
+            }
+            f.present();
+            ctx.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_secs(60)),
+                })
+                .ok();
+            #[cfg(feature = "gpu-timing")]
+            let _ = r.last_pass_gpu_ms();
+            settled = if pending == 0 { settled + 1 } else { 0 };
+        }
+    }
+    #[cfg(feature = "gpu-timing")]
+    let mut gpu_pass = Vec::new();
     let (mut frame, mut build, mut gpu, mut upload) = (Vec::new(), Vec::new(), Vec::new(), 0usize);
     let mut line = 0usize;
     let start = Instant::now();
@@ -268,10 +401,10 @@ fn steady(a: &Args) {
                         randomize_row(&mut snap.rows[rr].cells, &mut rng, &pool);
                         snap.damage.mark_row(rr);
                     }
-                    "line" => {}
+                    "line" | "static" => {}
                     _ => {
-                        for (rr, row) in snap.rows.iter_mut().enumerate() {
-                            randomize_row(&mut row.cells, &mut rng, &pool);
+                        fill_screen(snap, &a.content, &mut rng, &pool);
+                        for rr in 0..rows {
                             snap.damage.mark_row(rr);
                         }
                     }
@@ -294,17 +427,47 @@ fn steady(a: &Args) {
             })
             .ok();
         let gw = tg.elapsed();
+        #[cfg(feature = "gpu-timing")]
+        let pass = r.last_pass_gpu_ms();
         if n > WARMUP_FRAMES {
             build.push(ms(bt));
             gpu.push(ms(gw));
             upload += bytes;
+            #[cfg(feature = "gpu-timing")]
+            gpu_pass.extend(pass);
         }
         n += 1;
     }
     let frames = build.len().max(1);
     let fps = frame.len() as f64 / (frame.iter().sum::<f64>() / 1000.0).max(1e-9);
+    #[cfg(feature = "gpu-timing")]
+    let timing = {
+        let mut s = kelp_render::gpu_timing::SlotCounts::default();
+        for (_, pane, _) in &panes {
+            let c = pane.slot_counts();
+            s.bg += c.bg;
+            s.bg_empty += c.bg_empty;
+            s.text += c.text;
+            s.text_empty += c.text_empty;
+        }
+        format!(
+            ",\"gpu_pass_n\":{},\"gpu_pass_p50\":{:.4},\"gpu_pass_p99\":{:.4},\"bg_slots\":{},\"bg_empty\":{},\"text_slots\":{},\"text_empty\":{}",
+            gpu_pass.len(),
+            pct(&mut gpu_pass.clone(), 0.5),
+            pct(&mut gpu_pass, 0.99),
+            s.bg,
+            s.bg_empty,
+            s.text,
+            s.text_empty,
+        )
+    };
+    #[cfg(not(feature = "gpu-timing"))]
+    let timing = String::new();
     println!(
-        "JSON {{\"cmd\":\"steady\",\"mode\":\"{}\",\"panes\":{},\"opacity\":{},\"cols\":{},\"rows\":{},\"cell\":[{},{}],\"surface\":[{},{}],\"frames\":{},\"fps\":{:.1},\"frame_p50\":{:.3},\"frame_p99\":{:.3},\"build_upload_p50\":{:.4},\"build_upload_p99\":{:.4},\"gpu_wait_p50\":{:.3},\"upload_kb_per_frame\":{:.2}}}",
+        "JSON {{\"cmd\":\"steady\",\"content\":\"{}\",\"probe\":\"{}\",\"compact\":{},\"mode\":\"{}\",\"panes\":{},\"opacity\":{},\"cols\":{},\"rows\":{},\"cell\":[{},{}],\"surface\":[{},{}],\"frames\":{},\"fps\":{:.1},\"frame_p50\":{:.3},\"frame_p99\":{:.3},\"build_upload_p50\":{:.4},\"build_upload_p99\":{:.4},\"gpu_wait_p50\":{:.3},\"upload_kb_per_frame\":{:.2}{}}}",
+        a.content,
+        a.probe,
+        a.compact,
         a.mode,
         a.panes,
         a.opacity,
@@ -321,7 +484,8 @@ fn steady(a: &Args) {
         pct(&mut build.clone(), 0.5),
         pct(&mut build, 0.99),
         pct(&mut gpu, 0.5),
-        upload as f64 / frames as f64 / 1024.0
+        upload as f64 / frames as f64 / 1024.0,
+        timing,
     );
 }
 
