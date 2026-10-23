@@ -1,5 +1,5 @@
 //! winit 前端（设计草案 §1）：建窗口，把 winit 的事件翻译成 [`Session`] 的调用，再派发它排出来
-//! 的效果（[`Effect`]）。逻辑都在 `session.rs`；这里只留和 winit、AppKit 打交道的部分。
+//! 的效果（[`Effect`]）。逻辑都在 kelp-appcore 的 `session` 模块；这里只留和 winit、AppKit 打交道的部分。
 
 #[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
