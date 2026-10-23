@@ -111,7 +111,15 @@ case $action in
         results="$target/xcode/TestResults.xcresult"
         rm -rf "$results"
         status=0
-        "${xcode[@]}" -resultBundlePath "$results" test || status=$?
+        # xctest 跑过 KELP_XCTEST_LIMIT 秒（默认 10 分钟）就 sample 主线程再停掉（xctest-watchdog.sh）。
+        "${xcode[@]}" -resultBundlePath "$results" test &
+        tests=$!
+        scripts/xctest-watchdog.sh "$tests" "${KELP_XCTEST_LIMIT:-600}" "$target/xcode/xctest-sample.txt" &
+        watchdog=$!
+        # 后台的命令在非交互的 shell 里忽略 SIGINT：Ctrl-C 时自己停掉它们。
+        trap 'kill "$tests" "$watchdog" 2>/dev/null; exit 130' INT TERM
+        wait "$tests" || status=$?
+        kill "$watchdog" 2>/dev/null || true
         summary="$target/xcode/test-summary.json"
         if xcrun xcresulttool get test-results summary --path "$results" >"$summary" 2>/dev/null; then
             count() { plutil -extract "$1" raw -o - "$summary"; }
