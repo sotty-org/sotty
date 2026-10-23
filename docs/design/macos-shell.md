@@ -837,7 +837,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - 4a-3 顶部 tab 条；
   - 4a-4 拖动排序、改名、右键菜单；
   - 4a-5 改成默认 Native、手动清单；
-  - 4a-6 把 pane 拖进侧栏或顶部 tab 条，变成独立的 tab（用户定，2026-10-22，排在 4a-4 之后；见本节末尾。Rust 侧【已做】，ABI 12；Swift 侧【已做】，顶部 tab 条，侧栏等 kelp-ac 的侧栏进 main）。
+  - 4a-6 把 pane 拖进侧栏或顶部 tab 条，变成独立的 tab（用户定，2026-10-22，排在 4a-4 之后；见本节末尾。Rust 侧【已做】，ABI 12；Swift 侧顶部 tab 条【已做】，侧栏的接收【待做】）。
 - Mac first（用户定，2026-10-22）：新的 tab 管理 UI 只做原生；winit 前端和 Drawn 只修 bug，不加功能，也不为跨平台留抽象。原来为 Windows、Linux 写的步骤暂缓，不再维护。
 - 4a-1（`macos/KelpShell/NativeChrome.swift`）：
   - Native 时窗口的 `contentViewController` 是 `ChromeController`（`NSSplitViewController`），TerminalView 在终端那一栏里，顶边约束到 safe area（标题栏下面）。左侧栏是 `NSSplitViewItem(sidebarWithViewController:)`，插在终端前面；右侧栏是 `inspectorWithViewController:`（macOS 14 起有），铺满窗口高度，终端上面那条是终端背景色（right-sidebar-titlebar.md 的 A2）；顶部没有侧栏那一项。
@@ -847,6 +847,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - `toggleSidebar:`（左）；
     - `toggleInspector:`（右）。
     - 报的宽度是展开时的实际宽度（被 min、max 夹过的），折叠着时也一样。这个宽度只在按布局设好、用户拖完分隔条时记；折叠动画途中、窗口变窄挤小侧栏、程序挪分隔条都不记（ac9 复查发现原来每次 resize 都记）。拖到折叠时报的是拖之前展开的宽度。
+    - 拖分隔条途中终端区跟着变宽变窄，网格要像拖窗口边缘时一样贴着左上角、松手再居中（`kelp_window_live_resize`）。【实测】这不用另外接：进程内合成的拖动里，AppKit 给终端那一栏的 TerminalView 发了 `viewWillStartLiveResize` 和 `viewDidEndLiveResize`，view 照常转给 Rust（true、false 各一次），两次 resize 时 `inLiveResize` 都是 true（`NativeChromeTests.testDraggingTheDividerIsReportedOnRelease`）。所以原定在 ChromeController 上加的 `liveResize` 没加：加了 Rust 会收到两遍 true 和两遍 false，虽然重复的调用什么也不做。【限制】真的鼠标拖动是不是也这样，进程内测不到，放进 §5.2。
     - 【推断】toggle 的折叠有动画。动画还没结束时又收到要求展开的 `TAB_LAYOUT_CHANGED`，`setPosition` 不生效，宽度停在原来的值。只有回报的宽度被 Rust 夹过、Rust 回发布局时才会碰上，第一版不处理。
   - `SET_MIN_SIZE` 变成终端 view 的最小宽高约束，窗口的 `contentMinSize` 不设。约束的优先级是 999，不用 required：【推断】全屏时窗口尺寸固定，字号很大时满足不了，required 会报 unsatisfiable（ac9 提出）。999 仍高于拖窗口边缘的 510，照样挡住用户把窗口拖小。【实测】AppKit 按约束把窗口夹到侧栏的 `minimumThickness` 加终端的最小宽度，高度加上标题栏；thin 的分隔条不占宽度（`dividerThickness` 却报 1）。
   - `kelp_window_new` 按 view 的尺寸定网格。ac9 提出布局之前 view 可能还包括标题栏的高度。【实测】`ChromeController` 建好、窗口 `setContentSize` 以后终端已经布局好、顶在标题栏下面，不用另调 `layoutIfNeeded`（加了这一调用的变异没有测试失败；去掉以后两条断言照样通过）。`testTheTerminalSitsBelowTheTitlebar` 守着这一点。
@@ -939,7 +940,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 只在 app 里能放（`sourceOperationMaskFor`：app 里 `.move`，app 外不能放）。接收方只收本进程开的拖动：`draggingSource` 是终端窗口的控制器，别的进程的拖动来源是 nil。
     - 顶部 tab 条（`TabStrip`）注册 `com.kelp.pane`：落点插在中线在它左边的格子后面（0...n，按最后一份快照），插入的位置画一条 2 pt 的竖线（强调色），离开、松手时藏起来。松手调 `TabActions.movePane(pane, index, 来源窗口)`，TWC 调 `kelp_pane_move_to_tab`；来源是别的窗口时把这个窗口设成 key（`Runtime.present`，`makeKeyAndOrderFront`），焦点跟着 pane 走（kelp-f6 定，Rust 不改 key window）。同一个窗口里不用再设。
     - `KELP_CURSOR_OPEN_HAND` 换成 `NSCursor.openHand`。
-    - 侧栏的接收等 kelp-ac 的侧栏（dev/kelp-4a-sidebar）进 main 以后再接：NSTableView 只收插在两行之间（`.above`），同样调 `movePane`。
+    - 侧栏的接收【待做】（侧栏在 8aa56de0 进了 main，还没接 pane 的拖放）：NSTableView 只收插在两行之间（`.above`），同样调 `movePane`。
     - 拖动期间 `Runtime.paneDragSource` 留着来源窗口的控制器，拖动结束时放掉：SDK 头文件没写拖动会话会不会留着来源（ac9 查的），而拖动途中窗口可能关掉。走得到的路径：拖动途中同一个 tab 里别的 pane 退出了，被拖的 pane 成了唯一的一个，松手时整个 tab 挪走，源窗口空了收到 `CLOSE_WINDOW`。窗口关了以后 handle 是 nil，拖动结束时不再报移动和离开。
     - 拖动结束时按落点上最上面的窗口补报（`NSWindow.windowNumber(at:belowWindowWithWindowNumber:)`）：是自己，在 view 里报移动、在外面报离开；是别的终端窗口，自己报离开，再让那个窗口按落点报一次（它的分隔线、抓手、链接上的光标当场就对，不用等用户动鼠标）；都不是，只报离开。两个窗口叠着、松在盖住它的窗口上时，自己报移动会让 Rust 按被盖住的抓手、分隔线改全局光标（ac9 指出的）。
     - 限制：tab 多到放不下时，拖到 tab 条两端不会自动滚动，要先滚到想放的地方。和 4a-4 的拖动排序一起做。
@@ -952,6 +953,52 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
       - `RuntimeTests.testAPaneDraggedOntoATabStripBecomesATab`（真库、真 zsh、Native）：分屏以后指针移到 pane 顶边，光标是张开的手；按下时开拖动会话（换掉了 `beginDraggingSession` 和 `currentEvent`，不真的拖），pasteboard 里是 pane 编号，来源是这个窗口，图像在指针下面，拖动期间 Runtime 留着这个窗口、结束时放掉；当前事件不是这个窗口里的左键按下（别的窗口的、右键的）时不开；只在 app 里能放；拖动结束时在 view 里报移动（落在分隔线上，光标变成左右拖的），在 view 外报离开（光标回到箭头），在顶边上面 2 pt 也算外面（抓手的命中区伸出顶边 3 pt，报移动的话光标会停在张开的手上），被别的窗口盖住的地方也报离开，盖着的是另一个终端窗口时由那个窗口报移动（落在它的分隔线上，光标当场是左右拖的）；放到同一个窗口的 tab 条上变成第二个 tab，窗口不用再设成 key；放到另一个窗口，那个窗口设成 key；两个 pane 都挪走以后原来的窗口收到 `CLOSE_WINDOW` 关掉，之后拖动才结束也不出事。
     - 拖动图像先用 title 画一个圆角矩形，不截 Metal 的画面：【事实】Kelp 给 surface 配的 usage 只有 `RENDER_ATTACHMENT`（kelp-render `renderer.rs`），【推断】wgpu 这时把 `framebufferOnly` 设成 true，drawable 读不回来。要 pane 的画面，得让 Rust 另画一份离屏的，第一版不做。
   - 来源：[Ghostty 1.3.0 发布说明](https://ghostty.org/docs/install/release-notes/1-3-0)、[1.3.1 发布说明](https://ghostty.org/docs/install/release-notes/1-3-1)、[Ghostty PR #10090](https://github.com/ghostty-org/ghostty/pull/10090)、[iTerm2 General Usage](https://iterm2.com/documentation-general-usage.html)、[iTerm2 issue #4714](https://gitlab.com/gnachman/iterm2/-/issues/4714)、[2011 年的博客](https://marc-abramowitz.com/archives/2011/12/19/iterm2-how-to-unsplit-a-pane-back-to-a-tab-or-window/)、[Apple Terminal 快捷键](https://support.apple.com/guide/terminal/trmlshtcts)。
+- 4a-6 续：tab 挪到别的窗口、拖出窗口开新窗口（计划和 ABI 13，kelp-d9 起草，kelp-e2 对齐过，kelp-f6 定了（2026-10-23）。Rust 侧先合，Swift 侧后合）。
+  - 已经有的（【读源码】4b 第 2 步，`session.rs`）：`Session::move_tab(tab, dst, index)` 跨窗口挪 tab，清掉源窗口里跟它有关的状态，源窗口空了走 `close_window`；`Seed::Tab(tab)` 和 `Session::move_tab_to_new_window(tab)` 登记 seed、发 `NEW_WINDOW`，新窗口第一次定下网格时（`fill_new_window`）把 tab 挪过去。缺的是 ABI、Native 和正在关的窗口的检查，以及下面两个漏洞。
+  - ABI 13：
+    ```c
+    /* 把 tab 挪到 win 的第 index 格。tab 可以在别的窗口里（TabId 全局唯一）。index 和
+     * kelp_pane_move_to_tab 一样：按 win 最后一份 TABS_CHANGED 算，0..=n，插在第 index 个 tab
+     * 前面，超出时放到最后；tab 本来就在 win 里时也按挪之前的快照算（落在自己前后那一格就是不动），
+     * Swift 不用分"排序"和"跨窗口"两种情况。挪过去的 tab 成为 win 的活动 tab，PTY 不重启。
+     * 源窗口被挪空时发 CLOSE_WINDOW（可能在这次调用里派发，带源窗口的 win_ud），不问：什么也没关。
+     * win 不是 Native、正在关（发了 CLOSE_WINDOW、还没 free），或者 tab 不认识时什么也不做，记 debug。 */
+    void kelp_tab_move_to_window(kelp_window_t win, uint64_t tab, size_t index);
+
+    /* tab 拖出窗口、松在所有窗口外面：开一个新窗口放它。win 是 tab 现在所在的窗口。在这次调用里
+     * 发 NEW_WINDOW（data.id 是 seed），Swift 照常排到下一轮 run loop 建窗口、把 seed 传回。
+     * tab 在新窗口第一次定下网格之前一直留在 win 里（照常显示、照常能用），那时挪过去，成为新窗口
+     * 唯一的 tab；win 空了发 CLOSE_WINDOW。什么也不做（不发 NEW_WINDOW，记 debug）：tab 不在 win
+     * 里；win 不是 Native 或者正在关；tab 是 win 唯一的 tab；这个 tab 已经有一个还没建出来的
+     * 新窗口在等。 */
+    void kelp_tab_move_to_new_window(kelp_window_t win, uint64_t tab);
+    ```
+    - 没有新效果、新结构；`KELP_ABI_VERSION` 改成 13（只加函数，旧的 Swift 照样能用，按规矩还是加版本号）。
+  - kelp-f6 问的四个问题：
+    1. 用 seed 开新窗口时，tab 从哪个时刻属于新窗口（kelp-f6 接受）：新窗口第一次定下网格的那一刻（第一次 `kelp_window_set_titlebar` 之后布局定下来，`laid_out` 从 false 变成 true，`fill_new_window` 里 `move_tab(tab, new, 0)`）。在那之前 tab 一直在原来的窗口里，没有"不属于任何窗口"的中间状态：退出确认照样数它，原窗口照样能切到它、往里打字。【推断】从松手到新窗口出来是下一轮 run loop 加建窗口的时间，几十毫秒，期间 tab 还显示在原窗口的 tab 栏里；要不要在这段时间里把它藏起来由 Swift 定（Rust 不藏，kelp-f6 定）。
+    2. 新窗口建失败时 tab 回到哪里：哪儿也不用回，它一直没离开原来的窗口。`kelp_window_new` 返回 NULL 时 Rust 丢掉 seed（已有的 `drop_seed`）；Swift 一直没建、seed 10 s 过期，也是丢掉 seed，tab 不动。新窗口建出来了但 tab 在这期间关了、或者已经被挪到别的窗口：开一个工作目录在 home 的 tab，不关这个新窗口（kelp-f6 定，2026-10-23：关掉要多一条"窗口刚建就关"的路，这种情况要在几十毫秒里发生，很少见）。
+    3. 源窗口被拆空时：复用 `CLOSE_WINDOW`。`move_tab` 发现源窗口空了走 `window_emptied` → `close_window`：tab 都挪走了，不问，不算退出（还有目标窗口）。效果在目标窗口的调用里派发（`kelp_tab_move_to_window` 的这次调用，或者新窗口的 `kelp_window_set_titlebar`），带的是源窗口的 win_ud，ABI 12 已经写了这种情况 Swift 照样在回调里 free 再 close。
+    4. Drawn 下：两个调用都什么也不做，记 debug（和 `kelp_pane_move_to_tab` 一样，拖放只在原生 tab 栏和侧栏上有）。`Session::move_tab`、`move_tab_to_new_window` 本身不看模式，以后 winit 前端要做时再开放。
+  - 补两个漏洞（【读源码】现在的 `move_tab_to_new_window`）：
+    - 同一个 tab 在新窗口出来之前又被拖出去一次：会登记两个 seed，第二个新窗口把 tab 从第一个新窗口里抢走，第一个窗口空了又关掉。改成登记前看一下表里有没有还没过期的 `Seed::Tab(同一个 tab)`，有就什么也不做。
+    - 新窗口还没出来，tab 又被 `kelp_tab_move_to_window` 拖进了别的窗口（kelp-f6 提的）：现在的 `fill_new_window` 只看 tab 还在不在，会把它从那个窗口抢走。改成 `Seed::Tab` 同时记下登记时 tab 所在的窗口，新窗口出来时 tab 不在那个窗口里了，就当作找不到，开一个工作目录在 home 的 tab（和 tab 已经关了一样）。
+    - 窗口里只有这一个 tab 时拖出去：结果是开一个新窗口、关掉旧窗口，等于换了个窗口。Swift 侧这时拖 tab 本来就是拖窗口（4a-3），不会发起；Rust 再挡一道，什么也不做。挪到已有的窗口（`kelp_tab_move_to_window`）不受这条限制：把唯一的 tab 拖进别的窗口就是合并窗口，源窗口关掉。
+  - 焦点（【读源码】`move_tab` 走 `tab_switched`）：挪进目标窗口的 tab，它的焦点 pane 按目标窗口有没有焦点报；源窗口切到别的 tab 时照常报。新窗口建出来时 view 默认算有焦点（Swift 随后把它设成 key）。
+  - Swift 侧（kelp-e2 回的，2026-10-23）：
+    - pasteboard 用 `com.kelp.tab`（内容是 tab id），和 pane 分开，不带 `.string`；接收方只收本进程发起的拖动（draggingSource 是我们自己的 view 或控制器）。
+    - 侧栏列表和顶部 tab 条的 drop 一律调 `kelp_tab_move_to_window`，同一个窗口里的排序也走它：落点只有"插在第 index 个前面"一种换算。`kelp_tab_move`（"挪完在 to"）留给 winit 和 Drawn；【事实，kelp-e2 grep 过】Swift 现在没有调它。
+    - 判断拖出窗口：`draggingSession(_:endedAt:operation:)` 里 operation 是 none，`NSApp.currentEvent` 是 leftMouseUp（是 keyDown 就是按 Esc 取消：【事实，kelp-e2】Esc 取消时 operation 也是 none，落点是指针当时的位置），而且落点不在任何终端窗口的 frame 里（含标题栏）。落在 Kelp 窗口里、又不在放置目标上：算取消，滑回原处。落在别的 app 上：算拖出（source mask 在 app 外是 []，那边收不了），和 Safari、Chrome 一样开新窗口。currentEvent 这一条【待验证】，写进手动步骤实测。
+    - 新窗口的位置：调 `kelp_tab_move_to_new_window` 之前先存下落点，`NEW_WINDOW`（在这次调用里同步派发）按 seed 取走，下一轮建窗口时用：不错开，摆到 tab 条正好在指针下面，再收进屏幕里；大小照 ⌘N 用源窗口的。不改 ABI。
+    - 松手到新窗口出来之间 Swift 也不藏 tab：几十毫秒；藏了的话，建窗口失败或 seed 过期时还要再显示回来，多一条路。
+    - 新窗口由 `Runtime.openNewWindow` 照常 present（设成 key），焦点跟着 tab 走，和 ⌘N 一样。
+    - 源窗口在拖动中途关掉：tab 拖进别的窗口、源窗口拆空时，`CLOSE_WINDOW` 在 drop 的那次调用里派发，之后 AppKit 才把 endedAt 交给来源（源窗口的 tab 条）。Swift 那边 handle 是 nil 就跳过，pane 已经这样做了。Rust 不用改。
+    - 唯一的 tab：Swift 这时拖 tab 格子就是拖窗口（4a-3），侧栏只有一行时也不发起拖动；Rust 再挡一道。
+    - 拖动结束照 pane 那样补一次 `kelp_window_mouse_move` 或 `kelp_window_mouse_exit`。
+  - 测试计划：
+    - appcore：tab 在两个窗口之间挪，index 的各种落点；同一个窗口里等于排序；目标窗口正在关、Drawn、tab 不认识时不动；拖出窗口发 `NEW_WINDOW`，新窗口 attach 后 tab 过去、原窗口空了发 `CLOSE_WINDOW`；`drop_seed` 和过期后 tab 不动；同一个 tab 拖两次只开一个窗口；新窗口出来之前 tab 被拖进第三个窗口，新窗口开 home 的 tab、不抢；唯一的 tab 不开窗口；挪过去以后焦点上报各一次。
+    - kelp-ffi：经 C ABI 走一遍跨窗口挪 tab 和拖出开新窗口（窗口在 `NEW_WINDOW` 之后由测试自己 `kelp_window_new`，带回 seed），在 `CLOSE_WINDOW` 的回调里 free 源窗口，之后不再有带它的 ud 的效果。
+    - Swift（kelp-e2）：RuntimeTests 接真库走一遍（换掉 present，不弹窗口）：tab 拖进另一个窗口；拖出窗口按 seed 定位；Esc 取消不开窗口（currentEvent 换成合成的 keyDown）。
+    - 变异核对：Native 和正在关的检查、重复 seed 的检查、唯一 tab 的检查、index 换算。
 
 ### 3.7 字符串、内存、错误
 
@@ -1613,6 +1660,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - 原生侧栏的窗口结构（第 4a 阶段 4a-1 起）。用启动参数 `-KelpNativeChrome YES` 打开（例如 `open Kelp.app --args -KelpNativeChrome YES`）：
   - tab 在顶部（默认）：终端顶到标题栏下面，标题栏那一条是 tab 条（4a-3）。拖窗口和双击见下面 tab 条那几条。
   - 在配置里把 tab 放到左边，或者用 Drawn 模式下 tab 栏的右键菜单 Move Tabs to Left：侧栏出现在左边，铺满窗口高度，红绿灯在侧栏上；宽度和 Drawn 模式下的一样。
+  - 一边跑 `while :; do date; sleep 0.2; done`，一边慢慢拖侧栏的分隔条：拖动中网格贴着终端区的左上角，不左右晃；松手以后回到居中。
   - 拖侧栏的分隔条，松手后退出再打开 Kelp：宽度保持。拖到最窄以下：侧栏折叠；退出再打开：还是折叠的。
   - 菜单的 Hide Sidebar 和 Show Sidebar：侧栏有动画地收起和展开。打开系统设置里的"减弱动态效果"再试一次：记下有没有动画。
   - 把侧栏拖到某个宽度，Hide Sidebar 再 Show Sidebar，然后退出再打开 Kelp：宽度还是拖的那个。把窗口缩窄到侧栏被挤小，再放大、Hide 再 Show、退出再打开：宽度是挤小之前的。
@@ -1641,6 +1689,19 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 全屏、退出全屏：菜单里 Enter Full Screen 和 Exit Full Screen 的标题跟着变。
   - 配置里 `window.background_opacity = 0.8`、`window.background_blur = true`：终端区和终端上面那一条一样透明、一样模糊，看不出接缝；拖那一条能移动窗口，双击按系统设置缩放。
   - 同样的配置下做一遍上面"减少透明度（ABI 8）"那一条，Native 和 Drawn 各一次。
+- 原生侧栏的 tab 列表（第 4a 阶段 4a-2）。同样用 `-KelpNativeChrome YES`，tab 放到左边：
+  - 侧栏里一行一个 tab，标题和 Drawn 模式的一样，活动 tab 是选中行。⌘T、⌘W、⌃Tab 以后侧栏跟着变。
+  - 点另一行：切到那个 tab；接着直接打字，字进终端（侧栏不抢键盘）。先切到别的 app，再点 Kelp 侧栏里的另一行：第一下就切 tab，和 Drawn 模式下点 tab 一样。
+  - × 只在指针悬停的那一行和活动 tab 上显示，点了关掉那个 tab；指针停在 × 上显示 "Close Tab"。在一行上按中键、在同一行松开也关掉它，不切 tab；按下以后移到别的行再松开，不关。
+  - ⌘ 点已经选中的那一行：选中行还在活动 tab 上，不会变成没有选中。
+  - 开 30 个以上的 tab，让侧栏放不下：在其中一个 tab 里跑起 Claude Code，切到第一个 tab，再手动把列表滚到底：Claude Code 的状态变化时，列表不跳回第一个 tab。再切到列表下半部分的一个 tab，用 × 关掉它前面的几个 tab：列表跟着滚，它一直看得见。
+  - 在一个 tab 里跑 Claude Code：干活时那一行是转圈的 spinner，停下等你时是强调色的圆点，做完是灰色的圆点，切过去看过以后是淡色的勾，出错是红色三角。指针停在图标上显示 tooltip，停在标题上不显示。
+  - 打开系统设置里的"减弱动态效果"：spinner 换成静态的虚线圆，关掉后又转起来。
+  - 标题很长时截断：有图标的那一行截到图标左边，没有图标的那一行一直到 × 左边；图标和 × 的位置不跟着动。
+  - 某个 tab 的 shell 退出后（没关 tab 的话）标题变淡。
+  - VoiceOver：读一行时读的是标题，再读状态（tooltip 的文字）；× 读作 "Close Tab"。
+  - 侧栏放到右边：上面这些照样成立。放回顶部再回到左边：列表还在，选中的还是活动 tab。
+  - 一个 tab 在干活（spinner 在转）时，把侧栏收起，或者把窗口最小化、用别的窗口挡住：在活动监视器里看 Kelp 的 CPU，和收起前比。【待验证】AppKit 会不会在看不见时自己停掉 spinner；自动测试只量过不显示的窗口，那里转不转都一样（2 秒约 0.04 ms）。
 - 把 pane 拖成 tab（4a-6，Native）：
   - 一个 tab 里分两屏，指针移到右边 pane 顶边的中间：出现一个小胶囊，指针在上面时是张开的手；离顶边远了、或者放大（zoom）以后不出现。
   - 按住胶囊拖到顶部 tab 条上：指针下面跟着一块写着 pane 标题的图像，tab 条上插入的位置有一条竖线跟着走；在两个 tab 之间松手：pane 变成那里的新 tab，成为活动 tab，键盘在它里面；原来的 tab 剩下的 pane 铺满。
@@ -1664,6 +1725,14 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 在第二个窗口里跑 `sleep 600` 再点它的红灯：先问 "Close window?"，Close 以后只关这个窗口；Cancel 以后什么也不变。
   - 第二个窗口只有一个 tab 时在里面 ⌘W：关掉这个窗口，不问。只剩一个窗口时再 ⌘W：退出。
   - 关掉一个窗口以后马上看菜单栏：Quit、Settings… 能用，没有灰掉。
+  - Rust 侧的行为（kelp-d9 补，按 `session.rs` 写的预期）：
+    - 两个窗口里各跑一个 `sleep 600`，按 ⌘Q：问 "Quit Kelp?"，正文是 "2 tabs have running processes."，挂在 key window 上（数的是所有窗口）。Cancel 以后什么也不变。
+    - 退出确认挂着时它所在的窗口自己关了：第一个窗口只有一个 tab，在里面跑 `sleep 5; exit`；第二个窗口跑 `sleep 600`。回到第一个窗口按 ⌘Q，问的是 2 个 tab；不回答，等 5 秒第一个窗口关掉以后，确认重新出现在第二个窗口上，正文变成 "1 tab has a running process."。
+    - 焦点上报：在第一个窗口里跑 `printf '\e[?1004h'; cat -v`，点第二个窗口：第一个窗口里出现一次 `^[[O`；点回第一个窗口：出现一次 `^[[I`。Ctrl+C 退出 `cat`。
+    - 光标：切到第二个窗口以后，第一个窗口的光标不闪、一直亮着；切回来时先亮再接着闪。
+    - 菜单按 key window 算：第一个窗口 ⌘D 分屏，第二个窗口只有一个 pane。第二个窗口在前面时 Shell 菜单的 Move Pane to New Tab 是灰的；切到第一个窗口时能用。
+    - 字号是整个 app 的：在一个窗口里按 ⌘+，两个窗口的字一起变大；⌘0 一起恢复。
+    - 改 config.toml 的主题并保存，或者菜单的 Reload Configuration：两个窗口一起换。
 - 就地改名（第四组）：
   - 双击 tab 标题：出现输入框，文字全选，位置和 tab 标题对齐。
   - 结束方式：Return 提交，Tab 提交，Esc 取消，点终端区域提交，用快捷键切 tab 也提交。

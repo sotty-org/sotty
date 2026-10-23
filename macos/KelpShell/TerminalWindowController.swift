@@ -359,8 +359,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     }
 
     /// 保底：view 的 viewDidEndLiveResize 没到（比如拖动中 view 换了位置）时也告诉 Rust 拖完了，
-    /// 网格回到居中。已经告诉过时 Rust 什么也不做。不在 tick 之前读 view.inLiveResize：第 4a 阶段
-    /// 拖侧栏分隔条时也调 liveResize(true)，那时 inLiveResize 是 false，会把它冲掉。
+    /// 网格回到居中。已经告诉过时 Rust 什么也不做。拖侧栏分隔条时 AppKit 也给 view 发 live resize
+    /// （【实测】进程内合成的拖动，macos-shell.md 4a-1），不经过这里。
     func windowDidEndLiveResize(_ notification: Notification) { liveResize(false) }
 
     func windowDidEnterFullScreen(_ notification: Notification) { pushGeometry() }

@@ -4761,3 +4761,126 @@ fn measure_text_zero_width_and_controls() {
     t.measure_text("中\u{fe0f}", &mut out);
     assert_eq!(out, [c(6, 2)]);
 }
+
+/// CUB、BS 不开反向折行时停在左边距（xterm 的 CursorBack）；光标本来在左边距左边时可以走到第 1 列。
+/// libghostty 不看左边距（差异清单 cub-left-margin）。
+#[test]
+fn cub_and_bs_stop_at_the_left_margin() {
+    let mut t = term();
+    replies(&mut t, "\x1b[?69h\x1b[3;8s");
+    assert_eq!(replies(&mut t, "\x1b[1;5H\x1b[9D\x1b[6n"), "\x1b[1;3R");
+    assert_eq!(replies(&mut t, "\x1b[2;3H\x08\x1b[6n"), "\x1b[2;3R", "BS");
+    assert_eq!(
+        replies(&mut t, "\x1b[1;12H\x1b[20D\x1b[6n"),
+        "\x1b[1;3R",
+        "右边距右边"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b[1;2H\x1b[9D\x1b[6n"),
+        "\x1b[1;1R",
+        "左边距左边"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b[?69l\x1b[1;5H\x1b[9D\x1b[6n"),
+        "\x1b[1;1R",
+        "?69 关"
+    );
+}
+
+/// 反向折行（DECAWM 开着才算）：?45 只退进软换行接过来的上一行，?1045 不管软换行、在滚动区顶行绕到
+/// 底行。pending wrap 的光标先抵掉一步。和 libghostty 的对照在 kelp-vt-difftest 的 margins.rs。
+#[test]
+fn reverse_wrap() {
+    let mut t = term();
+    let a25 = "a".repeat(25);
+    assert_eq!(
+        replies(&mut t, &format!("\x1b[?45h{a25}\x1b[10D\x1b[6n")),
+        "\x1b[1;16R",
+        "?45 退进软换行的上一行"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?45hab\r\n\x08\x1b[6n"),
+        "\x1b[2;1R",
+        "?45 上一行没折行就停"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?1045hab\r\n\x08\x1b[6n"),
+        "\x1b[1;20R",
+        "?1045 不管软换行"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?1045h\x08\x1b[6n"),
+        "\x1b[5;20R",
+        "?1045 从顶行绕到底行"
+    );
+    assert_eq!(
+        replies(
+            &mut t,
+            &format!("\x1bc\x1b[?45h{a25}\x1b[?7l\x1b[2;1H\x08\x1b[6n")
+        ),
+        "\x1b[2;1R",
+        "DECAWM 关着不反向折行"
+    );
+    let a20 = "a".repeat(20);
+    assert_eq!(
+        replies(&mut t, &format!("\x1bc\x1b[?45h{a20}\x08\x1b[6n")),
+        "\x1b[1;20R",
+        "pending wrap 抵掉一步"
+    );
+    assert_eq!(
+        replies(&mut t, &format!("\x1bc{a20}\x08\x1b[6n")),
+        "\x1b[1;19R",
+        "不开反向折行时 pending wrap 只是清掉"
+    );
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?45h\x1b[!p\x1b[?45$p\x1b[?1045$p"),
+        "\x1b[?45;2$y\x1b[?1045;2$y",
+        "DECSTR 复位"
+    );
+    // DECSTR 关掉 ?1045 以后，BS 在左边距停住，不退到上一行的右边距。
+    assert_eq!(
+        replies(
+            &mut t,
+            "\x1bc\x1b[?1045h\x1b[!p\x1b[?69h\x1b[3;8s\x1b[3;3H\x08\x1b[6n"
+        ),
+        "\x1b[3;3R",
+        "DECSTR 之后 BS 停在左边距"
+    );
+    // 滚动区顶行在第 0 行下面、光标在第 0 行时，?1045 退到第 0 列就停，不往上绕。
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?1045h\x1b[3;5r\x1b[1;6H\x1b[999D\x1b[6n"),
+        "\x1b[1;1R",
+        "?1045 在滚动区上面的第 0 行"
+    );
+}
+
+/// DECKPAM、DECKPNM（ESC =、ESC >）和 DECNKM（?66）是同一个状态：哪个打开的，按键编码都用应用模式，
+/// DECRQM ?66 都报 1；DECSTR、RIS 都复位它。
+#[test]
+fn keypad_application_is_one_state() {
+    let mut t = term();
+    assert!(!t.key_modes().keypad_app);
+    replies(&mut t, "\x1b[?66h");
+    assert!(t.key_modes().keypad_app, "?66h");
+    replies(&mut t, "\x1b>");
+    assert!(!t.key_modes().keypad_app, "ESC >");
+    assert_eq!(replies(&mut t, "\x1b=\x1b[?66$p"), "\x1b[?66;1$y", "ESC =");
+    assert!(t.key_modes().keypad_app);
+    replies(&mut t, "\x1b[!p");
+    assert!(!t.key_modes().keypad_app, "DECSTR");
+    replies(&mut t, "\x1b=\x1bc");
+    assert!(!t.key_modes().keypad_app, "RIS");
+}
+
+/// DECSTR 复位 ?12；?1048 记下开关，DECRQM 照它报。都和 libghostty 一样（kelp-vt-difftest 的
+/// decrqm.rs 也比，但那要开 ghostty feature）。
+#[test]
+fn decstr_resets_12_and_1048_reports_its_state() {
+    let mut t = term();
+    assert_eq!(
+        replies(&mut t, "\x1b[?12h\x1b[!p\x1b[?12$p"),
+        "\x1b[?12;2$y"
+    );
+    assert_eq!(replies(&mut t, "\x1b[?1048h\x1b[?1048$p"), "\x1b[?1048;1$y");
+    assert_eq!(replies(&mut t, "\x1b[?1048l\x1b[?1048$p"), "\x1b[?1048;2$y");
+}
