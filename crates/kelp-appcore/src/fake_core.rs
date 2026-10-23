@@ -22,6 +22,8 @@ pub enum Call {
     Paste(String),
     /// `set_default_cursor_shape`
     DefaultCursorShape(CursorShape),
+    /// `encode_focus`：app 要给程序报焦点（程序没开 1004 时真内核什么也不编码）。
+    Focus(bool),
 }
 
 #[derive(Default)]
@@ -111,7 +113,8 @@ impl TerminalCore for FakeCore {
         true
     }
 
-    fn encode_focus(&self, _focused: bool, _out: &mut Vec<u8>) -> bool {
+    fn encode_focus(&self, focused: bool, _out: &mut Vec<u8>) -> bool {
+        self.calls.lock().unwrap().push(Call::Focus(focused));
         false
     }
 

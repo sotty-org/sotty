@@ -30,7 +30,9 @@ use kelp_appcore::{config, sanitize, setup};
 use kelp_core::Appearance;
 use log::{debug, error, warn};
 
-use crate::abi::{self, EffectData, KelpEffect, KelpInlineEdit, KelpRect, KelpString};
+use crate::abi::{
+    self, EffectData, KelpEffect, KelpInlineEdit, KelpPaneDrag, KelpRect, KelpString,
+};
 use crate::host::{FfiHost, FfiWaker, HostFns, assert_no_kernel_lock};
 use crate::menu;
 
@@ -776,6 +778,7 @@ fn tab_layout(l: &TabLayout) -> abi::KelpTabLayout {
 struct Scratch {
     json: String,
     inline_edit: KelpInlineEdit,
+    pane_drag: KelpPaneDrag,
 }
 
 impl Default for Scratch {
@@ -789,12 +792,17 @@ impl Default for Scratch {
                 font_weight: 0.0,
                 text: KelpString::NULL,
             },
+            pane_drag: KelpPaneDrag {
+                pane: 0,
+                rect: KelpRect::default(),
+                title: KelpString::NULL,
+            },
         }
     }
 }
 
-/// 窗口效果的 C 形式。JSON 写进 `scratch.json`，就地改名的结构写进 `scratch.inline_edit`，
-/// 数据借用它们（和效果自己的字符串）。
+/// 窗口效果的 C 形式。JSON 写进 `scratch.json`，就地改名、拖 pane 的结构写进
+/// `scratch.inline_edit`、`scratch.pane_drag`，数据借用它们（和效果自己的字符串）。
 fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
     let mut d = EffectData::zeroed();
     let tag = match e {
@@ -841,6 +849,7 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
                 CursorShape::Pointer => abi::CURSOR_POINTER,
                 CursorShape::ColResize => abi::CURSOR_COL_RESIZE,
                 CursorShape::RowResize => abi::CURSOR_ROW_RESIZE,
+                CursorShape::OpenHand => abi::CURSOR_OPEN_HAND,
             };
             abi::EFFECT_SET_CURSOR
         }
@@ -898,6 +907,19 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             };
             d.inline_edit = &scratch.inline_edit;
             abi::EFFECT_BEGIN_INLINE_EDIT
+        }
+        WindowEffect::BeginPaneDrag {
+            pane,
+            rect: r,
+            title,
+        } => {
+            scratch.pane_drag = KelpPaneDrag {
+                pane: pane.get(),
+                rect: rect(r),
+                title: KelpString::borrow(title.as_bytes()),
+            };
+            d.pane_drag = &scratch.pane_drag;
+            abi::EFFECT_BEGIN_PANE_DRAG
         }
         WindowEffect::EndInlineEdit { id, keep } => {
             d.inline_edit_end = abi::KelpInlineEditEnd {

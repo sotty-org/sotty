@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 11;
+pub const ABI_VERSION: u32 = 12;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -112,6 +112,15 @@ pub struct KelpInlineEditEnd {
     pub keep: bool,
 }
 
+/// `kelp_pane_drag_s`：BEGIN_PANE_DRAG 的数据，效果里放的是指向它的指针。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpPaneDrag {
+    pub pane: u64,
+    pub rect: KelpRect,
+    pub title: KelpString,
+}
+
 /// `kelp_effect_s` 的 `data`。读哪一项看 `tag`。
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -130,6 +139,7 @@ pub union EffectData {
     pub inline_edit: *const KelpInlineEdit,
     pub inline_edit_end: KelpInlineEditEnd,
     pub tab_layout: KelpTabLayout,
+    pub pane_drag: *const KelpPaneDrag,
 }
 
 impl EffectData {
@@ -176,6 +186,7 @@ pub const EFFECT_TABS_CHANGED: u32 = 26;
 pub const EFFECT_TAB_LAYOUT_CHANGED: u32 = 27;
 pub const EFFECT_BEGIN_TAB_RENAME: u32 = 28;
 pub const EFFECT_NEW_WINDOW: u32 = 29;
+pub const EFFECT_BEGIN_PANE_DRAG: u32 = 30;
 
 pub const MENU_ANCHOR_VIEW: u8 = 0;
 pub const MENU_ANCHOR_SAVED: u8 = 1;
@@ -205,6 +216,7 @@ pub const CURSOR_DEFAULT: u8 = 0;
 pub const CURSOR_POINTER: u8 = 1;
 pub const CURSOR_COL_RESIZE: u8 = 2;
 pub const CURSOR_ROW_RESIZE: u8 = 3;
+pub const CURSOR_OPEN_HAND: u8 = 4;
 
 pub const CLIPBOARD_FILE_URLS: u8 = 1;
 pub const CLIPBOARD_TEXT: u8 = 2;
@@ -359,6 +371,8 @@ pub(crate) mod tests {
         KelpInlineEditEnd => "kelp_inline_edit_end_s",
         KelpTabLayout => "kelp_tab_layout_s",
         *const KelpInlineEdit => "const kelp_inline_edit_s *",
+        KelpPaneDrag => "kelp_pane_drag_s",
+        *const KelpPaneDrag => "const kelp_pane_drag_s *",
         *mut KelpString => "kelp_string_s *",
         KelpClipboardSnapshot => "kelp_clipboard_snapshot_s",
         *const KelpHost => "const kelp_host_s *",
@@ -466,6 +480,11 @@ pub(crate) mod tests {
                 ]
             ),
             layout!("kelp_inline_edit_end_s", KelpInlineEditEnd, [id: u64, keep: bool]),
+            layout!(
+                "kelp_pane_drag_s",
+                KelpPaneDrag,
+                [pane: u64, rect: KelpRect, title: KelpString]
+            ),
             layout!("kelp_effect_s", KelpEffect, [tag: u32, data: EffectData]),
             layout!(
                 "kelp_clipboard_snapshot_s",
@@ -545,6 +564,7 @@ pub(crate) mod tests {
             inline_edit: *const KelpInlineEdit,
             inline_edit_end: KelpInlineEditEnd,
             tab_layout: KelpTabLayout,
+            pane_drag: *const KelpPaneDrag,
         ]
     }
 
@@ -624,6 +644,7 @@ pub(crate) mod tests {
             c("KELP_EFFECT_TAB_LAYOUT_CHANGED", EFFECT_TAB_LAYOUT_CHANGED),
             c("KELP_EFFECT_BEGIN_TAB_RENAME", EFFECT_BEGIN_TAB_RENAME),
             c("KELP_EFFECT_NEW_WINDOW", EFFECT_NEW_WINDOW),
+            c("KELP_EFFECT_BEGIN_PANE_DRAG", EFFECT_BEGIN_PANE_DRAG),
             b("KELP_MENU_ANCHOR_VIEW", MENU_ANCHOR_VIEW),
             b("KELP_MENU_ANCHOR_SAVED", MENU_ANCHOR_SAVED),
             b("KELP_TAB_POSITION_TOP", TAB_POSITION_TOP),
@@ -645,6 +666,7 @@ pub(crate) mod tests {
             b("KELP_CURSOR_POINTER", CURSOR_POINTER),
             b("KELP_CURSOR_COL_RESIZE", CURSOR_COL_RESIZE),
             b("KELP_CURSOR_ROW_RESIZE", CURSOR_ROW_RESIZE),
+            b("KELP_CURSOR_OPEN_HAND", CURSOR_OPEN_HAND),
             b("KELP_CLIPBOARD_FILE_URLS", CLIPBOARD_FILE_URLS),
             b("KELP_CLIPBOARD_TEXT", CLIPBOARD_TEXT),
             b("KELP_CLIPBOARD_PNG", CLIPBOARD_PNG),

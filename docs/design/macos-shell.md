@@ -837,7 +837,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - 4a-3 顶部 tab 条；
   - 4a-4 拖动排序、改名、右键菜单；
   - 4a-5 改成默认 Native、手动清单；
-  - 4a-6 把 pane 拖进侧栏或顶部 tab 条，变成独立的 tab（用户定，2026-10-22，排在 4a-4 之后；计划草稿见本节末尾，【待定】）。
+  - 4a-6 把 pane 拖进侧栏或顶部 tab 条，变成独立的 tab（用户定，2026-10-22，排在 4a-4 之后；见本节末尾。Rust 侧【已做】，ABI 12；Swift 侧【待做】）。
 - Mac first（用户定，2026-10-22）：新的 tab 管理 UI 只做原生；winit 前端和 Drawn 只修 bug，不加功能，也不为跨平台留抽象。原来为 Windows、Linux 写的步骤暂缓，不再维护。
 - 4a-1（`macos/KelpShell/NativeChrome.swift`）：
   - Native 时窗口的 `contentViewController` 是 `ChromeController`（`NSSplitViewController`），TerminalView 在终端那一栏里，顶边约束到 safe area（标题栏下面）。左侧栏是 `NSSplitViewItem(sidebarWithViewController:)`，插在终端前面；右侧栏是 `inspectorWithViewController:`（macOS 14 起有），铺满窗口高度，终端上面那条是终端背景色（right-sidebar-titlebar.md 的 A2）；顶部没有侧栏那一项。
@@ -902,54 +902,43 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - `TabStripTests` 9 个用例：格子跟着快照（顺序、复用、移走、等宽、标题颜色）；Idle 没有图标、标题居中；按下选、× 和中键关；中键在别处松开不关；× 悬停和活动时显示；放不下时滚动、活动 tab 滚进视野（换 tab、变窄）；滚轮横滚、到头停住；不抢键盘、不能拖窗口；VoiceOver。
     - `NativeChromeTests` 加了 1 个：经 TWC 派发的 `TABS_CHANGED` 到 tab 条，坏 JSON 留着旧的，点击走窗口控制器的 `tabActions`，键盘还在终端。`RuntimeTests` 加了 1 个，用真库和真 zsh：第一个 tab、New Tab、点 tab、点 × 都经 `TABS_CHANGED` 回到 tab 条，同一个 tab 的格子一直是同一个。
     - 变异 bar68 共 28 处，各自都有测试失败：不复用格子、没了的不移走、Idle 显示图标、Idle 不让出图标的地方、标题不居中、按下不选、任何键都关、在别处松开也关、× 一直显示、× 不管悬停、没有最小宽度、换 tab 不滚、变窄不滚、没有滚轮横滚、滚过头、格子拿键盘、× 拿键盘、格子能拖窗口、没有 VoiceOver 的 value、没有选中、没有 Close Tab 动作、退出了不变淡、快照不给 tab 条、actions 不给 tab 条、actions 不给 toolbar、New Tab 不调、TWC 不转快照、不处理 TABS_CHANGED。
-- 4a-6 计划（kelp-f6 同意了下面四步，2026-10-22；ABI 草案【待定】，等 kelp-d9 对齐）：把 pane 拆出来变成 tab。
-  - 分工：Rust 侧由 kelp-d9 在 4b-vec 之后做，加一个调用，大致是 `kelp_pane_move_to_tab(win, pane, index)`，ABI 版本号谁先合谁拿。Swift 侧归 kelp-e2。
-  - 第一步，不拖：菜单命令 "Move Pane to New Tab"，pane 的右键菜单里也放一项。这两处都是 Rust 的菜单 spec 和右键菜单内容（`POPUP_MENU`），Swift 不用改。tab 只有一个 pane 时这一项灰掉。
+- 4a-6：把 pane 拆出来变成 tab。Rust 侧【已做】（kelp-d9，ABI 12，dev/kelp-4a6-pane：6f47cbb3、6230cee4、8a950d06、ba4b1880，afb 复查）；Swift 侧归 kelp-e2，在 ④ 做。kelp-f6 同意了下面的步骤（2026-10-22）。
+  - 只在 Native 下做，Drawn 不做（Mac first）：Drawn 窗口不画抓手，`kelp_pane_move_to_tab` 什么也不做（记 debug）；菜单命令两种都能用。
+  - 第一步，不拖【已做】：菜单命令 Move Pane to New Tab（Shell 菜单，放在分屏命令后面，没有快捷键），终端区的右键菜单里也有一项（放在最后，前面隔一条菜单分隔线）。都是 Rust 的菜单 spec 和 `POPUP_MENU`，Swift 不用改。tab 有两个以上 pane 时才可用（`When::MultiplePanes`，放大时也算）。作用于焦点 pane，新 tab 插在当前 tab 后面。
   - 第二步，拖动的起点。在终端区按下拖动本来是选文字，所以要另一个起点。别人的做法（只读了文档和发布说明，没看代码）：
     - Ghostty 1.3（macOS）：鼠标移到 split 顶部附近时出现抓手，拖它能把 split 挪到别的位置、拖进新 tab 或拖出窗口。1.3.1 改成鼠标靠近时才出现，在原生全屏、没有 split 时不出现。PR 讨论里有用户要求能把抓手藏起来，维护者说目前做不到。【事实】PR #10090 的说明读了原文（那个 PR 只做了挪到别的 split 位置，拖进 tab、拖出窗口说是之后做）；1.3.0、1.3.1 发布说明的内容来自搜索结果的摘要，原页面没打开（ghostty.org 被拦）。
     - iTerm2：官方文档只写了拖 tab（拖到别的窗口，或拖出 tab 栏开新窗口），没写拖 pane。第三方博客（2011）说按住 ⌘⌥⇧ 拖 pane 能拖到 tab 栏或拖出窗口，评论里说不一定好用。【事实，来源见下；iTerm2 现在的行为没核对】
     - Terminal.app：Apple 的文档只有分屏（⌘D）和关分屏（⇧⌘D），没找到拖动 pane 的说明。
   - 建议（【推断】）：抓手，只在 tab 有两个以上 pane 时出现，在 pane 顶边的中间，鼠标靠近那条边时才显示（照 Ghostty 1.3.1 的教训），光标换成张开的手。不用修饰键拖：看不出来，而且 ⌥ 拖在 Kelp 里已经是矩形选择（【事实】kelp-appcore `mouse.rs` 的 `shift_click_extends_and_option_drag_selects_a_block`）。
     - 抓手由 Rust 画在 Metal 里、由 Rust 做命中测试：pane 的位置只有 Rust 知道，Swift 不用另外维护一份布局。在抓手上按下时，Rust 在这次 `kelp_mouse_*` 调用里发一个新效果 `BEGIN_PANE_DRAG`（带 pane id 和 pane 的矩形），Swift 当场用这次 mouseDown 的事件调 `beginDraggingSession`。
-    - 要 kelp-d9 一起定的 ABI：`BEGIN_PANE_DRAG` 效果、`kelp_pane_move_to_tab`、菜单命令。
-  - 第三步，接收：侧栏的列表（NSTableView 的拖放，只收插在两行之间，不收落在某一行上）和顶部 tab 条，接 Kelp 自定义的 pasteboard 类型（内容是窗口和 pane id），松手时调 `kelp_pane_move_to_tab`。别的窗口的 pane 先不收；拖到窗口外面松手就取消，pane 滑回原处。等 4b 做完，再支持拖到别的窗口、拖出窗口开新窗口。
-  - 只在 Native 下做，Drawn 不做（Mac first）。
-  - kelp-f6 补充：抓手不能挡住终端内容，只在鼠标靠近时显示，盖在 pane 的边距上，不压文字。尺寸由 kelp-e2 和 kelp-d9 定。
-  - ABI（kelp-e2 起草，kelp-d9 提意见，2026-10-22 两人对齐；等 kelp-f6 看。效果号和 ABI 版本号谁先合谁拿，29 和 kelp-d9 计划给 4b 的 NEW_WINDOW 撞了）：
-    ```c
-    /* 把 pane 从它的 tab 里拆出来，成为新 tab，新 tab 成为活动 tab，焦点在这个 pane 上；原来的 tab
-     * 的焦点照关 pane 的规则交给相邻的 pane。win 是目标窗口（PaneId 全局唯一，4b 跨窗口时签名
-     * 不变）；4b 之前 pane 不在这个窗口里时什么都不做，记 debug。index 是"插到哪一格"：按 Swift
-     * 最后收到的那份 TABS_CHANGED 算，0..=n，插在快照里第 index 个 tab 前面，超出时夹到最后
-     * （对应 NSTableView 两行之间的落点）。pane 是它的 tab 里唯一的 pane 时，Rust 自己换算成
-     * kelp_tab_move 的"挪完在 to"再挪，Swift 不分情况。 */
-    void kelp_pane_move_to_tab(kelp_window_t win, uint64_t pane, size_t index);
-
-    /* KELP_EFFECT_BEGIN_PANE_DRAG：在抓手上按下了。data.pane_drag 指向下面的结构，结构和里面的
-     * title 只在这次回调期间有效（和 inline_edit 一样用指针：结构 56 字节，放不进 40 字节的
-     * union）。只在 kelp_window_mouse_button 的按下里同步发出，Swift 当场用这次 mouseDown 调
-     * beginDraggingSession。Rust 照 titlebar_press 的规矩：按下时不记要等松开才清的状态，打断
-     * 连击计数，不开始选区、不报给程序，不切焦点。 */
-    /* kelp_pane_drag_s: size 56, align 8; pane 0, rect 8, title 40 */
-    typedef struct {
-        uint64_t pane;
-        kelp_rect_s rect;     /* 整个 pane（含 padding），pt，view 左上角为原点 */
-        kelp_string_s title;  /* pane 的标题（不一定是焦点 pane），拖动图像用 */
-    } kelp_pane_drag_s;
-    ```
-    - 菜单命令 Move Pane to New Tab（title-style，to 是短介词小写）：放进菜单 spec，和分屏的命令放在一起；pane 的右键菜单（`POPUP_MENU`）里也加。tab 有两个以上 pane 时才可用（新的 When 条件）。作用于焦点 pane，新 tab 插在当前 tab 后面（index = 当前位置 + 1）。【读源码，kelp-d9】`Panes::close` 把 pane 还给调用方、不杀 PTY，再 `add_tab` 就是移动，不用新的存储结构。
-    - 抓手（尺寸由 kelp-d9 按源码提出，kelp-e2 同意）：
-      - 【事实】pane 的 padding 是 6 pt（kelp-render `DEFAULT_PADDING`）；网格居中多出来的上边空隙在拖窗口改尺寸时没有（网格贴左上角），不能指望。分隔线的命中范围是线两边各 3 pt（`pane_tree.rs` 的 `DIVIDER_HIT`）。
-      - 画出来：横向的小胶囊 36×4 pt，pane 顶边往下 1 pt，水平居中，整个在 6 pt 的边距里，不压文字。
-      - 命中区：40 pt 宽，竖直方向从 pane 顶边往上 3 pt 到往下 6 pt。在这一小段里抓手比分隔线优先，40 pt 以外分隔线照常能拖。只在显示时能命中。
-      - 显示：tab 有两个以上 pane、指针在这个 pane 里、离顶边 24 pt 以内时显示，光标换成张开的手（`SET_CURSOR`）。按着键拖选区时不显示。只在 Native 下画。
-      - 【事实，kelp-e2】Native 下终端 view 的顶边约束在 safe area 上（toolbar 下面，`testTheTerminalSitsBelowTheTitlebar` 守着），最上面一排 pane 的顶边就是 view 的顶边，不在 toolbar 下面；Native 时 `set_titlebar` 的高度传 0。kelp-d9 实现时照样测一下 `in_chrome` 不会先拦走按下。
-    - Swift 侧：
-      - pasteboard 只放 `com.kelp.pane`（内容是 pane id），不顺带放 `.string`：【事实，kelp-d9】终端 view 注册了 `.fileURL` 和 `.string` 的拖放，带了 `.string` 落在终端上会把 pane id 当文字粘进去。
-      - 接收方只收同一个窗口发起的拖动（4b 之前）。
-      - 拖动结束（`draggingSession(_:endedAt:operation:)`）时，指针在 view 里补一次 `kelp_window_mouse_move`，在 view 外补 `kelp_window_mouse_exit`：拖动期间 view 收不到移动，抓手、光标、链接下划线靠这一下更新（和 `POPUP_MENU` 关掉以后补 mouse_move 一样）。不补 mouseUp。
-      - 拖动期间 Rust 照常画这个 pane，第一版不变暗。
-      - 拖动图像先用 title 画一个圆角矩形，不截 Metal 的画面：【事实】Kelp 给 surface 配的 usage 只有 `RENDER_ATTACHMENT`（kelp-render `renderer.rs`），【推断】wgpu 这时把 `framebufferOnly` 设成 true，drawable 读不回来。要 pane 的画面，得让 Rust 另画一份离屏的，第一版不做。
+  - 第三步，接收（Swift，【待做】）：侧栏的列表（NSTableView 的拖放，只收插在两行之间，不收落在某一行上）和顶部 tab 条接 `com.kelp.pane`，松手时调 `kelp_pane_move_to_tab`。拖到窗口外面松手就取消，pane 滑回原处。Rust 侧已经支持 pane 在别的窗口里；收别的窗口的 pane、drop 以后把目标窗口设成 key，在 kelp-e2 的 ④ 里做（kelp-f6 定，2026-10-23）。拖出窗口开新窗口、`kelp_tab_move_to_window` 以后做。
+  - ABI 12（kelp-e2 和 kelp-d9 对齐，原文以 kelp.h 为准）：
+    - `KELP_EFFECT_BEGIN_PANE_DRAG = 30`（29 已经给了 NEW_WINDOW）。`data.pane_drag` 是指针，指向 `kelp_pane_drag_s`（size 56，align 8；pane 0、rect 8、title 40）：pane id、整个 pane 的矩形（含 padding，pt，view 左上角为原点）、pane 的标题（拖动图像用）。结构和 title 只在这次回调期间有效。只在 `kelp_window_mouse_button` 的按下里同步发出，Swift 当场用这次 mouseDown 调 `beginDraggingSession`。
+    - `KELP_CURSOR_OPEN_HAND = 4`：指针在抓手的命中区里。
+    - `void kelp_pane_move_to_tab(kelp_window_t win, uint64_t pane, size_t index)`：
+      - 把 pane 拆出来，成为 `win` 里的新 tab：新 tab 成为活动 tab，焦点在这个 pane 上；原来的 tab 的焦点照关 pane 的规则交给相邻的 pane。PTY 不重启（`Panes::close` 把 pane 交回来，再 `add_tab`）。
+      - pane 可以在别的窗口里（PaneId 全局唯一）。源窗口被拆空时发 `CLOSE_WINDOW`，可能在这次调用里、带的是源窗口的 win_ud。
+      - index 是插到哪一格：按 Swift 最后收到的 `TABS_CHANGED` 快照算，0..=n，插在第 index 个 tab 前面，超出时放到最后。同一个窗口里也按挪之前的快照算，落在自己前面或后面那一格就是不动。
+      - pane 是它的 tab 里唯一的 pane 时，整个 tab 挪过去（`Session::move_tab`），Swift 不分情况。
+      - pane 编号是 0、不存在，或者 `win` 正在关（发了 `CLOSE_WINDOW`、还没 free）时什么也不做。
+  - Rust 侧的实现（kelp-appcore `session.rs` 的 `move_pane_to_tab`、`pane_handle.rs`）：
+    - 原来的 tab 照关 pane 的规矩清理：取消这个 pane 的组字；结束手势；撤掉针对它的确认（`sheets.pane_closed`）；它所在的 tab 正在拖分隔线时结束拖动；源窗口按剩下的 pane 重排。
+    - 焦点：同一个窗口里从活动 tab 拆出焦点 pane 时，原来的 tab 马上退到后面，接过焦点的 pane 不报获得焦点、再报失去焦点。挪到别的窗口时，拆走的 pane 在没有焦点的目标窗口里报一次失去焦点，留下的 pane 报一次获得焦点；前端把目标窗口设成 key 以后，两边再各报一次。
+    - tab 起的名字存在 tab 的每个 pane 上。拆出来的 pane 清掉这个名字，新 tab 用自动标题（两个 tab 同名容易认错）；整个 tab 挪过去时还是同一个 tab，名字留着（kelp-f6 定，2026-10-23）。
+    - 正在关的窗口（发了 `CLOSE_WINDOW`、前端还没 free）不再接命令：`perform`、开 tab、拖进来的 pane 都丢掉，菜单按没有窗口算（afb 复查后加的；Swift 在效果回调里当场 free，现在碰不到这个空档）。
+  - 抓手（尺寸由 kelp-d9 按源码提出，kelp-e2 同意；kelp-f6 的要求：不挡终端内容，只在鼠标靠近时显示，盖在 pane 的边距上）：
+    - 【事实】pane 的 padding 是 6 pt（kelp-render `DEFAULT_PADDING`）；网格居中多出来的上边空隙在拖窗口改尺寸时没有（网格贴左上角），不能指望。分隔线的命中范围是线两边各 3 pt（`pane_tree.rs` 的 `DIVIDER_HIT`）。
+    - 画出来：横向的小胶囊 36×4 pt，pane 顶边往下 1 pt，水平居中，整个在 6 pt 的边距里，不压文字。
+    - 命中区：40 pt 宽，竖直方向从 pane 顶边往上 3 pt 到往下 6 pt。在这一小段里抓手比分隔线优先，40 pt 以外分隔线照常能拖。只在显示时能命中。
+    - 显示：Native 下、看得到两个以上 pane（放大时只看得到一个，不显示）、指针在这个 pane 里、离顶边 24 pt 以内时显示，指针在命中区里时光标换成张开的手。按着鼠标（拖选区、拖分隔线、拖滚动条）时不显示。
+    - 按下时、以及每帧画之前，都按指针现在的位置重算：指针没动而布局变了（放大、关掉旁边的 pane、用键盘调分隔线、窗口变大小）时，不画、也按不到过期的抓手（afb 复查发现的）。
+    - 按下：发 `BEGIN_PANE_DRAG`，别的什么也不做（不开始选区、不报给程序、不切焦点），打断连击计数；不记要等松开才清的状态，mouseUp 被拖动会话吃掉没关系，照常交过来也没关系。Ctrl+点击是右键，不算。
+    - 【实测，kelp-d9】Native 下 `in_chrome` 不会先拦走按下：ffi 测试在 800×500 pt 的 view 里 y = 2 处按下，收到了 `BEGIN_PANE_DRAG`（`panes_move_into_tabs_through_the_c_abi`）。
+  - Swift 侧（【待做】，kelp-e2）：
+    - pasteboard 只放 `com.kelp.pane`（内容是 pane id），不顺带放 `.string`：【事实，kelp-d9】终端 view 注册了 `.fileURL` 和 `.string` 的拖放，带了 `.string` 落在终端上会把 pane id 当文字粘进去。
+    - 拖动结束（`draggingSession(_:endedAt:operation:)`）时，指针在 view 里补一次 `kelp_window_mouse_move`，在 view 外补 `kelp_window_mouse_exit`：拖动期间 view 收不到移动，抓手、光标、链接下划线靠这一下更新（和 `POPUP_MENU` 关掉以后补 mouse_move 一样）。不补 mouseUp。
+    - 拖动期间 Rust 照常画这个 pane，第一版不变暗。
+    - 拖动图像先用 title 画一个圆角矩形，不截 Metal 的画面：【事实】Kelp 给 surface 配的 usage 只有 `RENDER_ATTACHMENT`（kelp-render `renderer.rs`），【推断】wgpu 这时把 `framebufferOnly` 设成 true，drawable 读不回来。要 pane 的画面，得让 Rust 另画一份离屏的，第一版不做。
   - 来源：[Ghostty 1.3.0 发布说明](https://ghostty.org/docs/install/release-notes/1-3-0)、[1.3.1 发布说明](https://ghostty.org/docs/install/release-notes/1-3-1)、[Ghostty PR #10090](https://github.com/ghostty-org/ghostty/pull/10090)、[iTerm2 General Usage](https://iterm2.com/documentation-general-usage.html)、[iTerm2 issue #4714](https://gitlab.com/gnachman/iterm2/-/issues/4714)、[2011 年的博客](https://marc-abramowitz.com/archives/2011/12/19/iterm2-how-to-unsplit-a-pane-back-to-a-tab-or-window/)、[Apple Terminal 快捷键](https://support.apple.com/guide/terminal/trmlshtcts)。
 
 ### 3.7 字符串、内存、错误
@@ -1352,7 +1341,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
     - 从窗口来的命令：`Seed::Cwd(那个窗口焦点 pane 的工作目录)`，取法照 `new_tab_cwd`；
     - 没有窗口时：`Seed::Cwd(None)`。
   - 前端说明能不能开新窗口，菜单校验用：Swift 能，winit 不能，在 winit 下这一项灰掉。
-  - 效果号 29（`KELP_EFFECT_NEW_WINDOW`）：4a-6 的 `BEGIN_PANE_DRAG` 还没合，29 给了 NEW_WINDOW，`BEGIN_PANE_DRAG` 用下一个空号（kelp-f6 定）。和 `kelp_window_command`、`kelp_window_validate_command`、`kelp_window_config_s.seed` 放在同一个 ABI 版本里。
+  - 效果号 29（`KELP_EFFECT_NEW_WINDOW`）：4a-6 的 `BEGIN_PANE_DRAG` 当时还没合，29 给了 NEW_WINDOW，`BEGIN_PANE_DRAG` 用下一个空号（kelp-f6 定；后来是 30，ABI 12）。和 `kelp_window_command`、`kelp_window_validate_command`、`kelp_window_config_s.seed` 放在同一个 ABI 版本里。
 - **关单个窗口**
   - `close_requested(win)` 只数这个窗口里忙着的 tab（`busy_tab_count_in(win)`）：
     - 是 0 就直接 `close_window(win)`；
@@ -1380,7 +1369,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 源窗口空了：`close_window(src)`。这时什么都没关，不用确认。
   - 目标窗口：relayout，pane 按目标窗口的网格 resize；新来的 tab 成为活动 tab；两个窗口各自发 `TABS_CHANGED`。
   - 内嵌图片：【读源码】每帧的 `ImagePlacement` 都带着 `Arc<ImageData>`，目标窗口的 renderer 第一次画时自己解码，不用迁移纹理。【推断】移过去的第一帧图片可能空一下。
-  - ABI（`kelp_tab_move_to_window`、拖出窗口开新窗口）放到 4a-6 再加（kelp-f6 定）。`kelp_pane_move_to_tab` 按全局的 PaneId 找 pane，到时候放开跨窗口就行，签名不用改。
+  - ABI：`kelp_pane_move_to_tab` 在 ABI 12 里就支持 pane 在别的窗口里（按全局的 PaneId 找）。`kelp_tab_move_to_window`、拖出窗口开新窗口以后再做（kelp-f6 定，2026-10-23）。
 - **第 2 步新增的测试**（第 8 节的照做）：
   - seed：
     - 取到对的工作目录；
