@@ -1,17 +1,19 @@
 // agent 的系统通知（S3，docs/design/direction.md）：agent 变成 Blocked 或 Done、Kelp 在后台时，Rust
 // 发 AGENT_NOTIFY（规则在 appcore 的 attention.rs，Swift 不再判断），这里发一条 UNUserNotification。
 // - 第一次发之前请求权限；用户拒绝了就不再问，之后的通知直接丢掉。
-// - 通知里只放 tab 标题和一句固定的说明，不放终端内容：锁屏上也看得到。同一个 tab 的新通知替换旧的。
-// - 点通知：切到那个 tab，把窗口带到前面（Runtime.openNotice）。
+// - 通知里只放 tab 标题和一句固定的说明，不放终端内容：锁屏上也看得到。同一个 tab 的新通知替换旧的
+//   （identifier 只按 tab：tab 的编号整个 app 里唯一，挪到别的窗口也一样）。
+// - 点通知：到各个窗口里找那个 tab 现在在哪，切过去，把窗口带到前面（Runtime.openNotice）。
+// - 点开了、tab 关掉了：从通知中心清掉那一条（Runtime.clearClosedNotices）。
 // - Kelp 在前台时到的通知不显示：侧栏的状态图标已经看得到（kelp-f6 定的 app 级规则）。
-// 测试不碰 UNUserNotificationCenter：用到它的几步是可替换的闭包，默认实现在不是 .app 的进程里
-// （xctest）什么也不做。
+// 测试不碰 UNUserNotificationCenter：用到它的几步是可替换的闭包，默认实现在不是 .app 的进程里、
+// 以及加载了 XCTest 的进程里（xctest，挂在 app 里跑的测试也算）什么也不做。
 
 import AppKit
 import CKelp
 import UserNotifications
 
-/// 一条 agent 通知：哪个窗口（NSWindow.windowNumber）的哪个 tab、为什么、tab 标题。
+/// 一条 agent 通知：哪个 tab、为什么、tab 标题。
 struct AgentNotice: Equatable {
     enum Kind: Equatable {
         /// 等人处理（权限确认、提问）。
@@ -25,7 +27,6 @@ struct AgentNotice: Equatable {
         }
     }
 
-    var window: Int
     var tab: UInt64
     var kind: Kind
     var title: String
@@ -39,25 +40,27 @@ struct AgentNotice: Equatable {
     }
 
     /// 通知的 identifier：同一个 tab 的新通知替换还没看的旧通知。
-    var identifier: String { "agent-\(window)-\(tab)" }
+    var identifier: String { Self.identifier(tab) }
+
+    static func identifier(_ tab: UInt64) -> String { "agent-\(tab)" }
 
     /// 放进通知的 userInfo，点通知时取回来。
-    var userInfo: [AnyHashable: Any] { ["window": window, "tab": NSNumber(value: tab)] }
+    var userInfo: [AnyHashable: Any] { ["agentTab": NSNumber(value: tab)] }
 
-    /// 从 userInfo 取回窗口和 tab；不是我们发的（缺字段）时 nil。
-    static func target(_ userInfo: [AnyHashable: Any]) -> (window: Int, tab: UInt64)? {
-        guard let window = userInfo["window"] as? Int, let tab = userInfo["tab"] as? NSNumber else {
-            return nil
-        }
-        return (window, tab.uint64Value)
+    /// 从 userInfo 取回 tab；不是我们发的（缺字段）时 nil。
+    static func target(_ userInfo: [AnyHashable: Any]) -> UInt64? {
+        (userInfo["agentTab"] as? NSNumber)?.uint64Value
     }
 }
 
 @MainActor
 final class AgentNotifications: NSObject, UNUserNotificationCenterDelegate {
-    /// 进程是不是 .app：xctest 没有 app bundle，常见的报告是这时调 UNUserNotificationCenter.current()
-    /// 会抛异常（没在这里试，也不该试），默认实现都先看它。
-    static let inApp = Bundle.main.bundleURL.pathExtension == "app"
+    /// 进程是不是 .app，并且不是测试：xctest 没有 app bundle，常见的报告是这时调
+    /// UNUserNotificationCenter.current() 会抛异常（没在这里试，也不该试）；测试挂在 app 里跑
+    /// （TEST_HOST）时 bundle 是 .app，靠 XCTestCase 这个类在不在挡住，不然会真的弹权限询问。默认实现
+    /// 都先看它。
+    static let inApp =
+        Bundle.main.bundleURL.pathExtension == "app" && NSClassFromString("XCTestCase") == nil
 
     /// 现在的授权状态。回调在主线程上。
     var authorization: (@escaping @MainActor (UNAuthorizationStatus) -> Void) -> Void = { done in
@@ -79,8 +82,16 @@ final class AgentNotifications: NSObject, UNUserNotificationCenterDelegate {
         guard inApp else { return }
         UNUserNotificationCenter.current().add(request)
     }
-    /// 点了通知：窗口号、tab。Runtime 接上。
-    var open: @MainActor (Int, UInt64) -> Void = { _, _ in }
+    /// 从通知中心清掉已经送达的几条（按 identifier）。
+    var removeDelivered: @MainActor ([String]) -> Void = { identifiers in
+        guard inApp else { return }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+    /// 点了通知：tab。Runtime 接上。
+    var open: @MainActor (UInt64) -> Void = { _ in }
+
+    /// 发出去、还没清掉的通知是哪些 tab 的。
+    private(set) var posted: Set<UInt64> = []
 
     /// 成为通知中心的 delegate（点通知、前台时不显示要靠它）。只在 app 里调，越早越好。
     func install() {
@@ -114,12 +125,24 @@ final class AgentNotifications: NSObject, UNUserNotificationCenterDelegate {
         content.threadIdentifier = notice.identifier
         content.userInfo = notice.userInfo
         add(UNNotificationRequest(identifier: notice.identifier, content: content, trigger: nil))
+        posted.insert(notice.tab)
     }
 
-    /// 点了通知（不是关掉）：交给 open。target 是从 userInfo 取回的（AgentNotice.target）。
-    func respond(action: String, target: (window: Int, tab: UInt64)?) {
+    /// 清掉这几个 tab 的通知（没发过的跳过）。
+    func clear(_ tabs: some Sequence<UInt64>) {
+        let gone = posted.intersection(tabs)
+        guard !gone.isEmpty else { return }
+        posted.subtract(gone)
+        removeDelivered(gone.sorted().map(AgentNotice.identifier))
+    }
+
+    /// 点了通知（不是关掉）：清掉这一条，交给 open。target 是从 userInfo 取回的 tab
+    /// （AgentNotice.target）。不在 posted 里也清：可能是 Kelp 上次运行时发的。
+    func respond(action: String, target: UInt64?) {
         guard action == UNNotificationDefaultActionIdentifier, let target else { return }
-        open(target.window, target.tab)
+        posted.remove(target)
+        removeDelivered([AgentNotice.identifier(target)])
+        open(target)
     }
 
     // MARK: UNUserNotificationCenterDelegate

@@ -18,6 +18,7 @@ extension Runtime {
         notifications.authorization = { _ in }
         notifications.requestAuthorization = { _ in }
         notifications.add = { _ in }
+        notifications.removeDelivered = { _ in }
         settings.showsWindow = false
         Clipboard.host = TestPasteboard.shared.board
     }
@@ -98,5 +99,12 @@ final class TestSafetyTests: XCTestCase {
         controller.popUp(menu, .zero, controller.view)
         controller.popUp(menu, .zero, NSView())
         XCTAssertEqual(menu.popUps, 0)
+    }
+
+    /// 测试进程不算 .app：系统通知的默认实现（AgentNotifications）都先看 inApp，它是 false 时不碰
+    /// UNUserNotificationCenter（不弹权限询问、不发通知）。测试挂到 app 里跑（TEST_HOST）时 bundle 是
+    /// .app，靠 XCTestCase 那一条挡住。
+    func testTheTestProcessIsNotAnApp() {
+        XCTAssertFalse(AgentNotifications.inApp)
     }
 }

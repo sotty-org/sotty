@@ -67,7 +67,7 @@ final class Runtime {
             MainActor.assumeIsolated { self?.tick() }
         }
         context.runtime = self
-        notifications.open = { [weak self] in self?.openNotice(window: $0, tab: $1) }
+        notifications.open = { [weak self] in self?.openNotice(tab: $0) }
 
         var host = Self.host
         let app = argvJSON.withCString { argv in
@@ -275,20 +275,44 @@ final class Runtime {
     // MARK: agent 通知
 
     /// agent 等人或做完了（AGENT_NOTIFY，Rust 已经按 attention 规则判断过）：发系统通知。
-    func notifyAgent(in controller: TerminalWindowController, tab: UInt64, kind: AgentNotice.Kind, title: String) {
-        notifications.post(
-            AgentNotice(window: controller.window.windowNumber, tab: tab, kind: kind, title: title))
+    func notifyAgent(tab: UInt64, kind: AgentNotice.Kind, title: String) {
+        notifications.post(AgentNotice(tab: tab, kind: kind, title: title))
     }
 
-    /// 点了通知：Kelp 到前台，切到那个 tab，窗口带到前面。窗口已经关了时只到前台；tab 已经关了时
-    /// kelp_tab_select 什么也不做（kelp.h），窗口照样带到前面。
-    func openNotice(window number: Int, tab: UInt64) {
+    /// 点了通知：Kelp 到前台；到各个窗口的 tab 列表里找那个 tab 现在在哪（可能挪过窗口），切过去，
+    /// 把窗口带到前面。找不到（tab 关了，或者在 Drawn 窗口里：Drawn 不发 TABS_CHANGED，不知道它有
+    /// 哪些 tab）时只到前台。
+    func openNotice(tab: UInt64) {
         activate()
-        guard let controller = windows.first(where: { $0.window.windowNumber == number }),
-            let handle = controller.handle
-        else { return }
+        let holder = windows.first { controller in
+            controller.chromeController?.tabs.tabs.contains { $0.id == tab } == true
+        }
+        guard let controller = holder, let handle = controller.handle else { return }
         kelp_tab_select(handle, tab)
         present(controller.window)
+    }
+
+    /// 某个窗口的 tab 列表变了（TABS_CHANGED），或者窗口要关了（CLOSE_WINDOW：关掉窗口里最后一个
+    /// tab 时只发它）：下一轮清掉已经关了的 tab 的通知。等到下一轮，是因为
+    /// tab 挪到别的窗口时，两个窗口的 TABS_CHANGED 一前一后，中间它哪个窗口都不在。拖出来开新窗口的
+    /// tab 要到再下一轮才进新窗口的列表，它的通知会被清掉（用户正在用 Kelp，通知本来也过时了）。
+    func agentTabsChanged() {
+        guard !notifications.posted.isEmpty, !noticeCheckQueued else { return }
+        noticeCheckQueued = true
+        Self.nextTurn { [weak self] in self?.clearClosedNotices() }
+    }
+
+    private var noticeCheckQueued = false
+
+    /// 清掉不在任何窗口里的 tab 的通知。有 Drawn 窗口时不清：不知道它有哪些 tab。
+    private func clearClosedNotices() {
+        noticeCheckQueued = false
+        var open = Set<UInt64>()
+        for controller in windows {
+            guard let chrome = controller.chromeController else { return }
+            open.formUnion(chrome.tabs.tabs.map(\.id))
+        }
+        notifications.clear(notifications.posted.subtracting(open))
     }
 
     /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。

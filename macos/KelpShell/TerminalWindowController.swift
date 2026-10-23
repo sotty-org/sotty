@@ -512,6 +512,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             if let snapshot = TabSnapshot(json: Clipboard.data(data.string)) {
                 announcer.show(snapshot)
                 chromeController?.showTabs(snapshot)
+                runtime?.agentTabsChanged()
             }
         case KELP_EFFECT_BEGIN_TAB_RENAME:
             chromeController?.beginRename(data.id)
@@ -519,13 +520,13 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             // 指向的结构和 title 只在这次回调期间有效：先拷下来。
             if let drag = data.pane_drag { beginPaneDrag(PaneDrag(drag.pointee)) }
         case KELP_EFFECT_CLOSE_WINDOW:
+            runtime?.agentTabsChanged()
             if let runtime { runtime.closeWindow(self) } else { detach() }
         case KELP_EFFECT_AGENT_NOTIFY:
             // title 只在这次回调期间有效：先拷下来。可能带路径、主机名，不写日志。
             let notice = data.agent_notify
             runtime?.notifyAgent(
-                in: self, tab: notice.tab, kind: AgentNotice.Kind(notice.kind),
-                title: Clipboard.string(notice.title))
+                tab: notice.tab, kind: AgentNotice.Kind(notice.kind), title: Clipboard.string(notice.title))
         default:
             return false
         }

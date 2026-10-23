@@ -1249,7 +1249,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - **硬性规则：测试不能启动 app**。
   - Xcode 默认的单元测试 bundle 带 `TEST_HOST=Kelp.app`，`xcodebuild test` 会启动整个 app、开窗口、抢焦点，违反 AGENTS.md。
   - 所以 Swift 代码放进一个 framework 或静态库 target（例如 `KelpShell`），app target 只留 `@main` 入口；
-  - 测试 bundle 链接这个 framework，**不设** `TEST_HOST` 和 `BUNDLE_LOADER`，用 `@testable import KelpShell`。
+  - 测试 bundle 链接这个 framework，**不设** `TEST_HOST` 和 `BUNDLE_LOADER`，用 `@testable import KelpShell`。测试进程因此不是 .app，系统通知的默认实现（`AgentNotifications.inApp`）靠的就是这一层。
 - **怎么跑**：`scripts/macos-test.sh`，即 `scripts/macos-dev.sh debug --test`，最后打印通过、失败、跳过的个数（取自 `$target/xcode/TestResults.xcresult`）。【实测】链接真的 `libkelp_ffi.a`，40 个测试全部通过、0 跳过（2026-10-22）。
 - **不开窗口的约束**：
   - 窗口只建不显示，activationPolicy 设成 Prohibited；
@@ -1268,7 +1268,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
     | `requestUserAttention`（REQUEST_ATTENTION） | `Runtime.requestAttention` | `silenceForTests` 换掉 |
     | 用文本编辑器打开文件（OPEN_TEXT_EDITOR） | `Runtime.openTextEditor` | `silenceForTests` 换掉 |
     | 设置窗口 `makeKeyAndOrderFront` | `SettingsWindowController.showsWindow` | `silenceForTests` 设成 false |
-    | `UNUserNotificationCenter`（问权限、发 agent 通知、设 delegate） | `AgentNotifications` 的 `authorization`、`requestAuthorization`、`add`、`install` | 默认实现在不是 .app 的进程里（xctest）什么也不做；`silenceForTests` 再换掉一次；要断言的用例换成记录的 |
+    | `UNUserNotificationCenter`（问权限、发和清 agent 通知、设 delegate） | `AgentNotifications` 的 `authorization`、`requestAuthorization`、`add`、`removeDelivered`、`install` | 默认实现先看 `inApp`：不是 .app 的进程（xctest）、或者加载了 XCTest（挂在 app 里跑的测试）时什么也不做（`TestSafetyTests.testTheTestProcessIsNotAnApp`）；`silenceForTests` 再换掉一次；要断言的用例换成记录的 |
     | `NSApp.terminate`（QUIT） | `Runtime.terminate` | 不换：退出的是 xctest 自己，不碰用户；用到的用例换成记录的 |
     | 切全屏 `toggleFullScreen`（TOGGLE_FULLSCREEN） | `TerminalWindowController.handle(effect:)` | 窗口不显示时不切（会把窗口显示出来、进全屏 Space）；不做变异，去掉就会真的切 |
     | 用户的剪贴板（`NSPasteboard.general`，host 的剪贴板回调） | `Clipboard.host` | `silenceForTests` 换成整个测试 bundle 共用的一块唯一名字的剪贴板，bundle 跑完 `releaseGlobally`（`RuntimeTests.testCopyingInATestLeavesTheUsersClipboardAlone` 经真库复制，断言 general 的 changeCount 不变） |
@@ -1905,6 +1905,8 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 设置窗口在前面时（开着一个终端 tab）：⌘W 关掉的是设置窗口，终端的 tab 还在；菜单里 New Tab、Clear to Start、Increase Font Size 是灰的，按 ⌘T、⌘K、⌘+ 没反应；⌘, 和 ⌘Q 照常。SettingsTests 里换掉 key window 测过 validate 和 ⌘W，这里看真的 key window 和真的按键。
   - 位置和大小：把设置窗口拖到别处、改大小，退出 Kelp 再打开，按 ⌘,：回到上次的位置和大小。有外接屏的话，把窗口放在外接屏上，退出 Kelp，拔掉外接屏，再打开：窗口出现在现有的屏上（【实测】存下的位置在已经不在的屏上时，AppKit 读回时会拉回屏幕上，用的是不显示的窗口）。
 
+- agent 通知的隐私：通知标题是 tab 的标题，可能带路径和主机名，锁屏上看得到。要不要做成设置（例如锁屏上不显示标题）以后再说。
+
 ### 5.3 第 6 阶段的差距清单（kelp-9c，2026-10-23，main 60ad23d5）
 
 **怎么查的。** 对 §5.1 的每一行，读 Swift 外壳（`macos/`）、`kelp-ffi` 和 `kelp-appcore`，找 Swift 这一段的实现和测试。§5.1 没列的行为，对照 `kelp-app` 和 `kelp-platform` 的 macOS 部分逐条找（一个只读 subagent 先列出 winit 侧的行为，Swift 侧由我逐条核对）。
@@ -2021,7 +2023,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - Native 的 tab 条：Ctrl+点击 × 是弹菜单还是直接关掉 tab（× 是 NSButton，不经格子的 mouseDown）。
 - agent 通知（S3）的权限询问：第一次有 agent 在 Kelp 后台时变成 blocked 或 done，系统弹一次询问；选 Don't Allow 以后不再问、不再发；到系统设置里打开以后，下一次照常发。
 - agent 通知的样子：标题是 tab 标题，说明是 "The agent is waiting for you." 或 "The agent finished."；同一个 tab 的新通知替换旧的；Kelp 在前台时不显示。
-- 点 agent 通知：Kelp 到前台，切到那个 tab，窗口带到前面；窗口已经关了时只到前台。
+- 点 agent 通知：Kelp 到前台，切到那个 tab，窗口带到前面；tab 挪到别的窗口以后点，切到它现在的窗口；tab 已经关了时只到前台。点过的那条从通知中心消失；关掉 tab 以后，它的通知也消失。
 - 【待验证】ad hoc 签名的 Kelp.app 通知中心认不认（能不能弹询问、能不能显示）。
 
 ## 6. 风险和要先做的小验证

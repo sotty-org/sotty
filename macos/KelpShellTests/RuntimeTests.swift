@@ -1134,7 +1134,7 @@ final class RuntimeTests: XCTestCase {
         XCTAssertTrue(strip.cells[0] === first)
     }
 
-    /// AGENT_NOTIFY 效果：发一条通知，带这个窗口的窗口号、tab、kind 和 tab 标题。标题在回调里拷下来
+    /// AGENT_NOTIFY 效果：发一条通知，带 tab、kind 和 tab 标题。标题在回调里拷下来
     /// （回调以后改掉原来的字节，通知不变）；kind 不认识的值当 blocked（kelp.h）。
     func testAnAgentNotifyEffectPostsANotice() throws {
         let (runtime, controller) = try open()
@@ -1157,20 +1157,19 @@ final class RuntimeTests: XCTestCase {
         notify(tab: 8, kind: UInt8(KELP_AGENT_NOTIFY_DONE.rawValue), title: "codex")
         notify(tab: 9, kind: 200, title: "")
 
-        let number = controller.window.windowNumber
-        XCTAssertEqual(added.map(\.identifier), ["agent-\(number)-7", "agent-\(number)-8", "agent-\(number)-9"])
+        XCTAssertEqual(added.map(\.identifier), ["agent-7", "agent-8", "agent-9"])
         XCTAssertEqual(added.map(\.content.title), ["claude ~/src", "codex", "Kelp"])
         XCTAssertEqual(
             added.map(\.content.body),
             ["The agent is waiting for you.", "The agent finished.", "The agent is waiting for you."])
-        let targets = added.compactMap { AgentNotice.target($0.content.userInfo) }
-        XCTAssertEqual(targets.map(\.window), [number, number, number])
-        XCTAssertEqual(targets.map(\.tab), [7, 8, 9])
+        XCTAssertEqual(added.compactMap { AgentNotice.target($0.content.userInfo) }, [7, 8, 9])
     }
 
-    /// 点 agent 通知（openNotice）：Kelp 到前台，切到那个 tab，窗口带到前面。窗口号对不上（窗口关了）
-    /// 时只到前台。真库，Native（kelp_tab_select 只管原生 tab 栏）。
-    func testOpeningANoticeSelectsItsTab() throws {
+    /// 通知跟着 tab 走（真库，Native：只有原生 tab 栏发 TABS_CHANGED）。点通知（openNotice）：Kelp 到
+    /// 前台，到各个窗口里找那个 tab 现在在哪，切过去，把那个窗口带到前面；tab 挪到别的窗口以后也找得到。
+    /// tab 挪窗口时不清它的通知；关了才清（下一轮；这里关的是窗口里最后一个 tab，Rust 只发
+    /// CLOSE_WINDOW），关了以后点只到前台。
+    func testNoticesFollowTheirTab() throws {
         let preferred = WindowChrome.preferred
         defer { WindowChrome.preferred = preferred }
         WindowChrome.preferred = .native
@@ -1181,7 +1180,12 @@ final class RuntimeTests: XCTestCase {
         runtime.terminate = {}
         var calls: [String] = []
         runtime.activate = { calls.append("activate") }
-        runtime.present = { calls.append("present \($0 === controller.window)") }
+        runtime.present = { window in
+            calls.append("present \(runtime.windows.firstIndex { $0.window === window } ?? -1)")
+        }
+        var removed: [[String]] = []
+        runtime.notifications.authorization = { $0(.authorized) }
+        runtime.notifications.removeDelivered = { removed.append($0) }
         let chrome = try XCTUnwrap(controller.chromeController)
         controller.pushGeometry()
         runtime.start()
@@ -1191,15 +1195,67 @@ final class RuntimeTests: XCTestCase {
         waitUntil("a second tab, active", (chrome.tabs.tabs.count, chrome.tabs.active)) {
             $0.0 == 2 && $0.1 != first
         }
+        let second = try XCTUnwrap(chrome.tabs.active)
 
-        let number = controller.window.windowNumber
-        XCTAssertGreaterThan(number, 0)
-        runtime.openNotice(window: number, tab: first)
+        runtime.notifyAgent(tab: first, kind: .blocked, title: "first")
+        runtime.notifyAgent(tab: second, kind: .done, title: "second")
+        runtime.openNotice(tab: first)
         waitUntil("the first tab active", chrome.tabs.active) { $0 == first }
-        XCTAssertEqual(calls, ["activate", "present true"])
+        XCTAssertEqual(calls, ["activate", "present 0"])
+
+        // 开第二个窗口，把第一个 tab 挪过去。
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { controller.window }
+        runtime.perform(try commandID(runtime, "New Window"), isRepeat: false)
+        runtime.tick()
+        waitUntil("the new window", runtime.windows.count, timeout: 5) { $0 == 2 }
+        let other = try XCTUnwrap(runtime.windows.last)
+        let otherChrome = try XCTUnwrap(other.chromeController)
+        other.pushGeometry()
+        waitUntil("a tab in the new window", otherChrome.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 1 }
+        other.tabActions.moveTab(first, 0)
+        waitUntil("the first tab moved", (chrome.tabs.tabs.map(\.id), otherChrome.tabs.tabs.map(\.id))) {
+            !$0.0.contains(first) && $0.1.contains(first)
+        }
+        // 清不清在下一轮才定：等的是什么都没发生，转满这段时间。
+        for _ in 0..<5 { _ = CFRunLoopRunInMode(.defaultMode, 0.05, false) }
+        XCTAssertEqual(removed, [], "a moved tab keeps its notice")
 
         calls = []
-        runtime.openNotice(window: number + 1_000_000, tab: first)
+        runtime.openNotice(tab: first)
+        waitUntil("the moved tab active", otherChrome.tabs.active) { $0 == first }
+        XCTAssertEqual(calls, ["activate", "present 1"])
+
+        controller.tabActions.close(second)
+        waitUntil("the closed tab's notice cleared", removed) { $0 == [[AgentNotice.identifier(second)]] }
+        XCTAssertEqual(runtime.windows.count, 1, "closing the last tab closed its window")
+        calls = []
+        runtime.openNotice(tab: second)
+        XCTAssertEqual(calls, ["activate"], "a closed tab only brings Kelp forward")
+    }
+
+    /// Drawn 窗口不发 TABS_CHANGED，不知道它有哪些 tab：有 Drawn 窗口时不清通知，点通知只到前台。
+    func testDrawnWindowsKeepNotices() throws {
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        WindowChrome.preferred = .drawn
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        XCTAssertNil(controller.chromeController)
+        var calls: [String] = []
+        runtime.activate = { calls.append("activate") }
+        runtime.present = { _ in calls.append("present") }
+        var removed: [[String]] = []
+        runtime.notifications.authorization = { $0(.authorized) }
+        runtime.notifications.removeDelivered = { removed.append($0) }
+        runtime.notifyAgent(tab: 7, kind: .blocked, title: "claude")
+        runtime.agentTabsChanged()
+        // 清不清在下一轮才定：等的是什么都没发生，转满这段时间。
+        for _ in 0..<5 { _ = CFRunLoopRunInMode(.defaultMode, 0.05, false) }
+        XCTAssertEqual(removed, [])
+        XCTAssertEqual(runtime.notifications.posted, [7])
+        runtime.openNotice(tab: 7)
         XCTAssertEqual(calls, ["activate"])
     }
 

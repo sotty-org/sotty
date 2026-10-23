@@ -16,6 +16,7 @@ final class AgentNotificationsTests: XCTestCase {
     var grant = true
     var asked = 0
     var added: [UNNotificationRequest] = []
+    var removed: [[String]] = []
 
     override func setUp() async throws {
         notifications = AgentNotifications()
@@ -26,16 +27,21 @@ final class AgentNotificationsTests: XCTestCase {
             done(grant)
         }
         notifications.add = { [unowned self] in added.append($0) }
+        notifications.removeDelivered = { [unowned self] in removed.append($0) }
     }
 
-    let blocked = AgentNotice(window: 12, tab: 7, kind: .blocked, title: "claude")
+    let blocked = AgentNotice(tab: 7, kind: .blocked, title: "claude")
 
-    /// 测试进程不是 .app：默认实现不碰通知中心。
+    /// 测试进程不是 .app：默认实现不碰通知中心。inApp 是 true 时不往下走：默认实现会真的去问权限。
     func testTheDefaultsStayAwayFromTheCenterInTests() {
-        XCTAssertFalse(AgentNotifications.inApp)
+        guard !AgentNotifications.inApp else {
+            XCTFail("the test process counts as an app; the defaults would reach the notification center")
+            return
+        }
         let defaults = AgentNotifications()
         defaults.install()
         defaults.post(blocked)
+        defaults.respond(action: UNNotificationDefaultActionIdentifier, target: 7)
         _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
     }
 
@@ -44,9 +50,9 @@ final class AgentNotificationsTests: XCTestCase {
         notifications.post(blocked)
         XCTAssertEqual(asked, 1)
         XCTAssertEqual(added.count, 1)
-        notifications.post(AgentNotice(window: 12, tab: 8, kind: .done, title: "codex"))
+        notifications.post(AgentNotice(tab: 8, kind: .done, title: "codex"))
         XCTAssertEqual(asked, 1)
-        XCTAssertEqual(added.map(\.identifier), ["agent-12-7", "agent-12-8"])
+        XCTAssertEqual(added.map(\.identifier), ["agent-7", "agent-8"])
     }
 
     /// 拒绝了：这一条不发，之后的也不发、不再问。
@@ -68,33 +74,54 @@ final class AgentNotificationsTests: XCTestCase {
         XCTAssertEqual(added.count, 1)
     }
 
-    /// 内容：标题是 tab 标题（空的用 "Kelp"），说明是 sentence-style 的一句，带窗口和 tab 好点回去；
-    /// 同一个 tab 的 identifier 相同（新的替换旧的）。
+    /// 内容：标题是 tab 标题（空的用 "Kelp"），说明是 sentence-style 的一句，带 tab 好点回去；
+    /// 同一个 tab 的 identifier 相同（新的替换旧的），只看 tab。
     func testTheContent() throws {
         status = .authorized
         notifications.post(blocked)
-        notifications.post(AgentNotice(window: 12, tab: 7, kind: .done, title: ""))
+        notifications.post(AgentNotice(tab: 7, kind: .done, title: ""))
         let (first, second) = (added[0].content, added[1].content)
         XCTAssertEqual(first.title, "claude")
         XCTAssertEqual(first.body, "The agent is waiting for you.")
         XCTAssertEqual(second.title, "Kelp")
         XCTAssertEqual(second.body, "The agent finished.")
         XCTAssertEqual(added[0].identifier, added[1].identifier)
-        XCTAssertEqual(first.threadIdentifier, "agent-12-7")
+        XCTAssertEqual(first.threadIdentifier, "agent-7")
         XCTAssertNil(added[0].trigger, "delivered right away")
-        let target = try XCTUnwrap(AgentNotice.target(first.userInfo))
-        XCTAssertEqual(target.window, 12)
-        XCTAssertEqual(target.tab, 7)
+        XCTAssertEqual(AgentNotice.target(first.userInfo), 7)
         XCTAssertNil(AgentNotice.target(["tab": NSNumber(value: 7)]), "not ours")
     }
 
-    /// 点通知交给 open；关掉通知（dismiss）不算。
+    /// 点通知：清掉这一条，交给 open；关掉通知（dismiss）不算。不是这次运行发的（posted 里没有）也清。
     func testClickingOpensTheTab() {
-        var opened: [String] = []
-        notifications.open = { opened.append("\($0) \($1)") }
-        notifications.respond(action: UNNotificationDismissActionIdentifier, target: (12, 7))
+        status = .authorized
+        var opened: [UInt64] = []
+        notifications.open = { opened.append($0) }
+        notifications.post(blocked)
+        notifications.respond(action: UNNotificationDismissActionIdentifier, target: 7)
         notifications.respond(action: UNNotificationDefaultActionIdentifier, target: nil)
-        notifications.respond(action: UNNotificationDefaultActionIdentifier, target: (12, 7))
-        XCTAssertEqual(opened, ["12 7"])
+        XCTAssertEqual(opened, [])
+        XCTAssertEqual(removed, [])
+        notifications.respond(action: UNNotificationDefaultActionIdentifier, target: 7)
+        XCTAssertEqual(opened, [7])
+        XCTAssertEqual(removed, [["agent-7"]])
+        XCTAssertEqual(notifications.posted, [])
+        notifications.respond(action: UNNotificationDefaultActionIdentifier, target: 9)
+        XCTAssertEqual(opened, [7, 9])
+        XCTAssertEqual(removed, [["agent-7"], ["agent-9"]])
+    }
+
+    /// clear 只清发过、还没清的；一个都没有时不调。
+    func testClearingOnlyTouchesPostedNotices() {
+        status = .authorized
+        notifications.post(blocked)
+        notifications.post(AgentNotice(tab: 8, kind: .done, title: "codex"))
+        notifications.clear([3])
+        XCTAssertEqual(removed, [])
+        notifications.clear([8, 3, 7])
+        XCTAssertEqual(removed, [["agent-7", "agent-8"]])
+        XCTAssertEqual(notifications.posted, [])
+        notifications.clear([7])
+        XCTAssertEqual(removed.count, 1)
     }
 }

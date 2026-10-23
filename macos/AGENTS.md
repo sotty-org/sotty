@@ -11,6 +11,7 @@
   - TabStrip.swift 的按下；
   - 侧栏 table 的 `pasteboardWriterForRow`（NSTableView 只有拿到 writer 才会开拖动会话；这个保护随 kelp-e2 的 ABI 13 分支进 main）。
 - 测试里新建的 Runtime 都要调 `silenceForTests()`（TestSafety.swift）。
+- 测试 target 不设 TEST_HOST：测试不挂在 Kelp.app 里跑。系统通知这类缝的默认实现靠"进程不是 .app"挡住。
 - 不要对这些保护做变异测试：去掉保护就可能开出真的会话。
 - 在用户手势的路径上加新分支之前，先 grep 一遍现有测试会走到这条路径的哪些地方，再确认那里用的测试缝是不是已经换掉了。
 
