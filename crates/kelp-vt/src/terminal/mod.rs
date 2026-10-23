@@ -43,6 +43,9 @@ pub(crate) struct State {
     alt: Screen,
     alt_active: bool,
     modes: ModeSet,
+    /// XTSAVE（`CSI ? Pm s`）存下的 DEC 模式。初值是各模式的默认值，RIS 清回去，DECSTR 不动
+    /// （libghostty 的 ModeState.saved）。
+    saved_modes: ModeSet,
     /// 滚动区，两端都包含。
     top: u16,
     bottom: u16,
@@ -400,6 +403,7 @@ impl Terminal {
                 alt: Screen::new(cols, rows, 0),
                 alt_active: false,
                 modes: ModeSet::default(),
+                saved_modes: ModeSet::default(),
                 top: 0,
                 bottom: rows - 1,
                 left: 0,

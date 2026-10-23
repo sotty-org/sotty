@@ -307,6 +307,27 @@ pub const CASES: &[(&str, &[u8])] = &[
         "decsed_keeps_wrap",
         b"\x1b[1\"q0123456789abcdefghijKL\x1b[0\"q\x1b[?2J",
     ),
+    // XTSAVE、XTRESTORE：恢复照常执行副作用（切屏、1048 存取光标、DECOM 回原点），值没变也一样。
+    (
+        "xtrestore_enters_alt",
+        b"ab\x1b[?1049h\x1b[?1049s\x1b[?1049lcd\x1b[?1049rxy",
+    ),
+    (
+        "xtrestore_1049_already_alt",
+        b"ab\x1b[?1049h\x1b[?1049scd\x1b[?1049rxy",
+    ),
+    (
+        "xtrestore_1048_unsaved",
+        b"\x1b[3;5H\x1b7\x1b[?1048s\x1b[H\x1b[?1048rX",
+    ),
+    (
+        "xtrestore_origin",
+        b"\x1b[2;4r\x1b[?6h\x1b[?6s\x1b[?6l\x1b[5;5H\x1b[?6rX",
+    ),
+    (
+        "xtrestore_autowrap",
+        b"\x1b[?7l\x1b[?7s\x1b[?7h\x1b[?7r0123456789abcdefghijKL",
+    ),
 ];
 
 /// 带 resize 的用例：(名字, 先喂的字节, 依次改成的尺寸, 之后再喂的字节)。

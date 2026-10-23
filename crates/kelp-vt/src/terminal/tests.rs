@@ -4973,3 +4973,68 @@ fn character_protection() {
             .contains(crate::storage::RowFlags::WRAP_CONT)
     );
 }
+
+/// XTSAVE、XTRESTORE（`CSI ? Pm s`、`CSI ? Pm r`），照 libghostty（kelp-vt-difftest 的 decrqm.rs 对照）。
+#[test]
+fn xtsave_xtrestore() {
+    for (input, reply, why) in [
+        (
+            "\x1b[?7s\x1b[?7l\x1b[?7r\x1b[?7$p",
+            "\x1b[?7;1$y",
+            "恢复成存的开",
+        ),
+        (
+            "\x1b[?7l\x1b[?7s\x1b[?7h\x1b[?7r\x1b[?7$p",
+            "\x1b[?7;2$y",
+            "恢复成存的关",
+        ),
+        (
+            "\x1b[?25l\x1b[?25r\x1b[?25$p",
+            "\x1b[?25;1$y",
+            "没存过的恢复成默认值",
+        ),
+        (
+            "\x1b[?2027l\x1b[?2027r\x1b[?2027$p",
+            "\x1b[?2027;1$y",
+            "?2027 的默认值是开",
+        ),
+        (
+            "\x1b[?66h\x1b[?66s\x1b[!p\x1b[?66r\x1b[?66$p",
+            "\x1b[?66;1$y",
+            "DECSTR 不清存的值",
+        ),
+        (
+            "\x1b[?66h\x1b[?66s\x1bc\x1b[?66r\x1b[?66$p",
+            "\x1b[?66;2$y",
+            "RIS 清掉存的值",
+        ),
+        (
+            "\x1b[?7;4;25s\x1b[?7l\x1b[?25l\x1b[?8;7;25r\x1b[?25$p",
+            "\x1b[?25;1$y",
+            "多个参数，不认识的跳过",
+        ),
+        (
+            "\x1b[?1049h\x1b[?1049s\x1b[?1049l\x1b[?1049r\x1b[?1049$p",
+            "\x1b[?1049;1$y",
+            "恢复 1049 回到 alt screen",
+        ),
+        (
+            "\x1b[?1047h\x1b[?1049s\x1b[?1047l\x1b[?1049r\x1b[?1047$p",
+            "\x1b[?1047;1$y",
+            "47、1047、1049 存的是在不在 alt screen",
+        ),
+        (
+            "\x1b[3;5H\x1b7\x1b[?1048s\x1b[H\x1b[?1048r\x1b[6n",
+            "\x1b[3;5R",
+            "恢复没存过的 1048（关）就是恢复光标",
+        ),
+        (
+            "\x1b[2;4r\x1b[?6h\x1b[?6s\x1b[?6l\x1b[5;5H\x1b[?6r\x1b[6n",
+            "\x1b[1;1R",
+            "恢复 DECOM 也回原点",
+        ),
+    ] {
+        let mut t = term();
+        assert_eq!(replies(&mut t, input), reply, "{why}: {input:?}");
+    }
+}

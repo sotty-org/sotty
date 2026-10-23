@@ -429,6 +429,15 @@ const PROTECT: &[&str] = &[
     "\x1b[?2K",
 ];
 
+/// XTSAVE、XTRESTORE。不存、不恢复 ?45、?1045（恢复成关以后的左移会落进 cub-left-margin）和 ?2027
+/// （没存过就恢复，两边的默认值不一样，差异清单 xtrestore-unsaved-default）。
+const XTSAVE: &[&str] = &[
+    "\x1b[?6;7;69;1049s",
+    "\x1b[?6;7;69;1049r",
+    "\x1b[?69s",
+    "\x1b[?69r",
+];
+
 /// 带零宽码点的片段，DECAWM 关的例子里不用：写满最后一列以后零宽码点挂在哪一格，kelp 和 libghostty
 /// 本来就不一样（差异清单 zero-width-at-edge-nowrap）。
 const ZERO_WIDTH: &[&str] = &["e\u{301}", "\u{2764}\u{fe0f}", "\u{1f468}\u{200d}\u{1f469}"];
@@ -523,6 +532,10 @@ fn cases_random(n: usize) -> impl Iterator<Item = Case> {
         // 三分之一的例子混进字符保护和选择性擦除：受保护标记要跟着边距里的插入、删除、滚动走。
         if i % 3 == 2 {
             pool.extend(PROTECT);
+        }
+        // 另外三分之一混进 XTSAVE、XTRESTORE：恢复 ?69、?6 时边距和光标跟着变。
+        if i % 3 == 1 {
+            pool.extend(XTSAVE);
         }
         pool.extend(if nowrap {
             &["\x1b[?7l"][..]
