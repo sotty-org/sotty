@@ -786,18 +786,11 @@ final class RuntimeTests: XCTestCase {
         runtime.perform(split, isRepeat: false)
         MenuKeys.keyWindow = { a.window }
         let bDivider = CGPoint(x: b.view.bounds.midX, y: b.view.bounds.midY)
-        // 每次先报离开，不是协议要求：【实测】2026-10-23 的 main 上，同一个位置再报一次移动 Rust 不重算
-        // 光标，第一次移动要是赶在分屏布好之前，以后每次都是同一点，光标一直停在箭头上（settle 超时
-        // 不报错，只是白等 10 秒）。Swift 这边报的点没变过：这个循环是 0bcd3182 加的（把拖动结束时的
-        // 移动交给上面的终端窗口，第二轮复查要的），之后 main 上没改。【推断】快的时候是分屏赶在第一次
-        // 移动之前布好了。Rust 那边 kelp-d9 的 3d1f1dc7（dev/kelp-cursor-follows-layout）修了（Rust 测试
-        // the_divider_cursor_follows_the_layout_under_a_resting_pointer）；合进来以后先报离开这一步可以去掉。
-        let moved = {
-            b.mouseExit()
-            b.mouseMove(at: bDivider, mods: 0)
-            return NSCursor.current == NSCursor.resizeLeftRight
+        // 报一次移动就够：分屏在这次移动之后才布好时，Rust 每帧按停着的指针重算光标（3d1f1dc7）。
+        b.mouseMove(at: bDivider, mods: 0)
+        waitUntil("the resize cursor on b's divider", NSCursor.current, tick: { runtime.tick() }) {
+            $0 == NSCursor.resizeLeftRight
         }
-        waitUntil("the resize cursor on b's divider", moved(), tick: { runtime.tick() }) { $0 }
         b.mouseExit()
         _ = grab(size.width / 4)
         top = b.window.windowNumber
