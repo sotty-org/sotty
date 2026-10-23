@@ -34,7 +34,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 13
+#define KELP_ABI_VERSION 14
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -221,6 +221,15 @@ typedef enum {
      * beginDraggingSession，松手时调 kelp_pane_move_to_tab。Rust 这次按下不开始选区、不报给
      * 程序、不切焦点，打断连击计数，不记要等松开才清的状态（和在标题栏上按下一样）。 */
     KELP_EFFECT_BEGIN_PANE_DRAG = 30,
+    /* 窗口：agent 要用户处理（blocked）或者做完了（done），发一条系统通知。data.agent_notify
+     * （见 kelp_agent_notify_s）。什么时候发由 Rust 判断（appcore 的 attention.rs），Swift 不再判断：
+     * Kelp 在后台、这个 pane 用户没在看、新变成 blocked 或 done，并且这个 pane 上次发这一种通知
+     * 之后用户看过它（blocked 和 done 各记各的）。Kelp 在前台时变成的不补发；从 done 直接变成的
+     * blocked（idle_prompt）不发。同一批里一个 tab 最多一条（几个 pane 同时有时 blocked 优先）。
+     * blocked 和 REQUEST_ATTENTION 一一对应：同一批里接着就有 REQUEST_ATTENTION。done 只发这一个。
+     * 点通知：把 app 带到前面，调 kelp_tab_select(win, tab)。窗口已经 free 了就别调；tab 已经关了
+     * 的话 kelp_tab_select 什么也不做。分屏时只切 tab，不切焦点 pane。 */
+    KELP_EFFECT_AGENT_NOTIFY = 31,
 } kelp_effect_tag_e;
 
 typedef enum {
@@ -353,6 +362,20 @@ typedef struct {
     kelp_string_s title; /* pane 的标题（不一定是焦点 pane），拖动图像用；Swift 不要写进日志 */
 } kelp_pane_drag_s;
 
+typedef enum {
+    KELP_AGENT_NOTIFY_BLOCKED = 0, /* 在等用户：权限确认、提问 */
+    KELP_AGENT_NOTIFY_DONE = 1,    /* 这一轮做完了 */
+} kelp_agent_notify_kind_e;
+
+/* AGENT_NOTIFY 的数据。不带 agent 的提示文字（通知在锁屏上也看得到）。 */
+/* kelp_agent_notify_s: size 32, align 8; tab 0, kind 8, title 16 */
+typedef struct {
+    uint64_t tab;        /* tab 的编号，和 TABS_CHANGED 里的 id 是同一套 */
+    uint8_t kind;        /* kelp_agent_notify_kind_e；不认识的值当 blocked */
+    kelp_string_s title; /* tab 的标题，同 TABS_CHANGED 的 title（焦点 pane 的，已经去掉状态字形），
+                          * UTF-8，只在这次回调期间有效。可能带路径、主机名，不要写进日志 */
+} kelp_agent_notify_s;
+
 /* kelp_effect_s: size 48, align 8; tag 0, data 8 */
 typedef struct {
     uint32_t tag; /* kelp_effect_tag_e */
@@ -372,6 +395,7 @@ typedef struct {
         kelp_inline_edit_end_s inline_edit_end;
         kelp_tab_layout_s tab_layout;
         const kelp_pane_drag_s *pane_drag; /* 只在这次回调期间有效 */
+        kelp_agent_notify_s agent_notify;
     } data;
 } kelp_effect_s;
 

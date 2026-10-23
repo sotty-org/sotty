@@ -2656,15 +2656,17 @@ impl Session {
         }
     }
 
-    /// Dock 图标的角标和"跳一下"（规则见 `attention.rs`）。
+    /// Dock 图标的角标、"跳一下"和 agent 的系统通知（规则见 `attention.rs`）。
     #[cfg(target_os = "macos")]
     fn sync_attention(&mut self, now: Instant) {
-        use crate::attention::{TabView, badge_count, badge_label};
+        use crate::attention::{Notice, TabView, badge_count, badge_label};
         // 分屏时角标按 tab 数、按 pane 判断，跳不跳按 pane 记（attention.rs）。用户看得到的
         // pane 和 `mark_active_seen` 算已读的是同一批：有焦点的窗口的活动 tab 里画出来的
         // （[`shown`]），放大时藏起来的 pane 算没在看。所有窗口的 tab 都算。
         let mut tabs = Vec::new();
         let mut panes: Vec<TabView<PaneId>> = Vec::new();
+        // 和 `panes` 一一对应：pane 在哪个窗口的哪个 tab。
+        let mut owners = Vec::new();
         for w in self.windows.iter() {
             let focused = w.view.as_ref().is_some_and(|v| v.focused);
             let active = w.tabs.active();
@@ -2686,6 +2688,7 @@ impl Session {
                             .status(now)
                             .is_some_and(|s| s.state == kelp_agents::AgentState::Done),
                     });
+                    owners.push((w.id, tab));
                 }
                 tabs.push(start..panes.len());
             }
@@ -2695,7 +2698,28 @@ impl Session {
             self.effects.push_app(AppEffect::DockBadge(label.clone()));
             self.dock_badge = label;
         }
-        if self.attention.update(&panes, self.app_active) {
+        let notices = self.attention.update(&panes, self.app_active);
+        if notices.is_empty() {
+            return;
+        }
+        // 一个 tab 最多发一条通知：几个 pane 同时有时 Blocked 优先。
+        let mut notified: Vec<TabId> = Vec::new();
+        for kind in [Notice::Blocked, Notice::Done] {
+            for &(pane, n) in &notices {
+                let Some(i) = panes.iter().position(|p| p.tab == pane) else {
+                    continue;
+                };
+                let (win, tab) = owners[i];
+                if n != kind || notified.contains(&tab) {
+                    continue;
+                }
+                notified.push(tab);
+                let title = self.tab_title(tab);
+                self.effects
+                    .push_window(win, WindowEffect::AgentNotify { tab, kind, title });
+            }
+        }
+        if notices.iter().any(|&(_, n)| n == Notice::Blocked) {
             self.effects.push_app(AppEffect::RequestAttention);
         }
     }
@@ -3602,6 +3626,14 @@ impl Session {
         }
     }
 
+    /// tab 的标题：焦点 pane 的（已经去掉了 agent 的状态字形）。
+    fn tab_title(&self, id: TabId) -> String {
+        self.panes.focused(id).map_or_else(
+            || crate::pane::DEFAULT_TITLE.to_owned(),
+            |p| p.title.clone(),
+        )
+    }
+
     /// 一个 tab 显示的东西的版本：标题看焦点 pane 的 `title_generation`，不克隆标题。
     fn tab_key(&self, id: TabId, now: Instant) -> TabKey {
         (
@@ -3658,10 +3690,7 @@ impl Session {
                     let shown = self.tab_shown(id, now);
                     NativeTab {
                         id,
-                        title: self.panes.focused(id).map_or_else(
-                            || crate::pane::DEFAULT_TITLE.to_owned(),
-                            |p| p.title.clone(),
-                        ),
+                        title: self.tab_title(id),
                         status: shown.status,
                         tooltip: shown.status.map(|s| s.tooltip(shown.bypass)),
                         exited: shown.exited,
@@ -9757,6 +9786,45 @@ mod tests {
         assert_eq!(badge(&mut app).as_deref(), Some("1"));
         report(&mut app, done.pane, AgentState::Blocked(None));
         assert_eq!(badge(&mut app).as_deref(), Some("1"), "one tab, not two");
+    }
+
+    /// Kelp 在后台时 agent 做完了、要权限：发 AGENT_NOTIFY，带着 tab 和它的标题；Blocked 同时跳一下，
+    /// Done 不跳。分屏的 tab 里两个 pane 同时要权限，只发一条。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn agent_notices_name_the_tab_and_come_once_per_tab() {
+        use crate::attention::Notice;
+        use kelp_agents::AgentState;
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.set_app_active(false);
+        let one = open_fake_tab(&mut app, "exec sleep 30", None);
+        let two = open_fake_tab(&mut app, "exec sleep 30", None);
+        let other = split_fake(&mut app, two.tab, "exec sleep 30");
+        let notices = |app: &mut Session| {
+            app.sync_attention(Instant::now());
+            let mut out = Vec::new();
+            drain(app, |effect| match effect {
+                Effect::Window(WIN, WindowEffect::AgentNotify { tab, kind, title }) => {
+                    out.push(Some((tab, kind, title)))
+                }
+                Effect::App(AppEffect::RequestAttention) => out.push(None),
+                _ => {}
+            });
+            out
+        };
+        notices(&mut app);
+        report(&mut app, one.pane, AgentState::Done);
+        let title = app.tab_title(one.tab);
+        assert_eq!(notices(&mut app), [Some((one.tab, Notice::Done, title))]);
+        report(&mut app, two.pane, AgentState::Blocked(None));
+        report(&mut app, other.pane, AgentState::Blocked(None));
+        let title = app.tab_title(two.tab);
+        assert_eq!(
+            notices(&mut app),
+            [Some((two.tab, Notice::Blocked, title)), None]
+        );
+        assert_eq!(notices(&mut app), []);
     }
 
     /// 状态图标的 tooltip 按 tab 栏画的那份汇总：有状态时说状态，agent 绕过权限确认时加一行；
