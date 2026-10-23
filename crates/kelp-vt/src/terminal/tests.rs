@@ -5036,4 +5036,10 @@ fn margin_split_wide_link_keeps_side_tables_consistent() {
         "\x1b]8;;http://a\x1b\\中中中中\x1b]8;;\x1b\\\x1b[?69h\x1b[4;7s\x1b[1;4H\x1b[L",
     );
     t.check_invariants(true);
+    // 切开的两半成了空的窄格，链接也去掉（差异清单 margin-split-wide-drops-link）。
+    let link = |t: &Terminal, row, col| t.hit_test(ViewPoint { row, col }).hyperlink.is_some();
+    assert!(link(&t, 0, 0));
+    for (row, col) in [(0, 2), (0, 7), (1, 3)] {
+        assert!(!link(&t, row, col), "({row}, {col}) 还有链接");
+    }
 }

@@ -1562,7 +1562,8 @@ fn write_char(
 }
 
 /// 左右边距把宽字符切成两半时，第 `x` 格（其中一半）改成空的窄格，样式留着（libghostty
-/// rowWillBeShifted 只清码点和宽窄标记）。超链接也去掉：空格子上的链接点不到。
+/// rowWillBeShifted 只清码点和宽窄标记）。超链接也去掉：空格子上的链接点不到（libghostty 留着，差异
+/// 清单 `margin-split-wide-drops-link`）。
 fn empty_half(r: &mut RowMut<'_>, x: usize) {
     let mut cell = r.cells[x].with_char('\0', Wide::Narrow);
     cell.set_link_bit(false);

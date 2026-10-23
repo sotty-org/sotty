@@ -631,6 +631,16 @@ status = "decided"
 found_by = "DECSLRM 实现"
 
 [[divergence]]
+id = "margin-split-wide-drops-link"
+sequence = '\e]8;;http://a\e\\中中中中\e]8;;\e\\\e[?69h\e[4;7s\e[1;4H\e[L'
+ghostty = "左右边距把带超链接的宽字符切成两半时，rowWillBeShifted（Terminal.zig:2906）只把两半的码点清成 0、改成窄格，超链接留着。上面的序列之后，第 0 行第 2、7 列和第 1 行第 3 列是带 http://a 的空格子"
+alacritty = "不支持左右边距"
+kelp = "own"
+reason = "两半已经成了空的窄格，链接留着会让看不见的空白格也能点、会高亮，kelp 清掉（ops.rs empty_half）。样式照 libghostty 留着。6987a8f5（实现 DECSLRM）起就是这样。tests/margins.rs 的随机用例不生成超链接，碰不到；回归测试是 kelp-vt terminal/tests.rs 的 margin_split_wide_link_keeps_side_tables_consistent（kelp-f6 定）"
+status = "decided"
+found_by = "kelp-7e 写差分测试的内部约定检查时，变异 C3 没被差分测试抓到，追下去发现"
+
+[[divergence]]
 id = "dsr-998-visibility"
 sequence = '\e[?998n'
 ghostty = "答窗口可见性（device_status.zig 的 visibility，值来自 terminal.flags.visible，由宿主设）。和 ?2033（report_visibility）配套：开 ?2033 时也答一次"
