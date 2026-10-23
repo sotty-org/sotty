@@ -6,6 +6,10 @@
 //! 丢失以后绝不能再画：kelp-render 在设备丢失后上传新字形会 panic（发布构建也是）。所以 app
 //! 的每一帧都先过 [`GpuLoss::gate`]，这一关每次都直接看渲染器的状态，不依赖之前有没有收到
 //! 唤醒；所有碰 GPU 的绘制都在 `App::paint` 里，只有过了这一关才调用它。
+//!
+//! 以后要是加恢复（重建设备、接着画），新设备上的渲染器必须换一个 id（新建一个 `Renderer`），或者
+//! 清掉每个 PaneView 的缓冲：PaneView 只在渲染器 id 变了时丢掉 GPU 数据（kelp-render 的
+//! `PaneView::adopt`），同一个 id 换了设备，它会接着用旧设备的缓冲，wgpu 会 panic。
 
 /// 提示的标题和正文。wgpu 给的原因只写日志，不给用户看。
 pub const TITLE: &str = "The GPU stopped responding.";

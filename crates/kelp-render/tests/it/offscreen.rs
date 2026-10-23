@@ -306,6 +306,29 @@ fn a_pane_drawn_by_another_renderer_is_rebuilt_there() {
     );
 }
 
+/// 程序在同步输出（?2026h）时 pane 换了渲染器：快照照旧，新渲染器上要用它把实例建出来。只在同步
+/// 结束后才建的话，这期间一直是空白（afb 复查，agent 的 TUI 常用同步输出，拖 tab 时会碰上）。
+#[test]
+fn a_pane_moved_during_synchronized_output_is_drawn_there() {
+    let mut s = scene();
+    s.feed("hello sync");
+    let p = Palette::xterm();
+    let (w, px) = s.frame();
+    assert!(s.ink(w, &px, 0, 0, p.bg) > 0);
+
+    s.feed("\x1b[?2026h");
+    let (other, _) = renderer();
+    let _old = std::mem::replace(&mut s.renderer, other);
+    let (w, px) = s.frame();
+    // sync_timeout 是 150 ms，确认这一帧确实画在同步输出中
+    assert!(s.snap.sync_held, "测试太慢，同步输出已经超时结束");
+    assert!(
+        s.ink(w, &px, 0, 0, p.bg) > 0,
+        "同步输出中换了渲染器，文字要照样画出来"
+    );
+    assert!(s.ink(w, &px, 0, 6, p.bg) > 0);
+}
+
 #[test]
 fn preedit_overlays_cursor_row_and_reports_ime_area() {
     use kelp_render::ui::Rect;
