@@ -2018,6 +2018,23 @@ fn link_at_origin(t: &mut Terminal, uri: &str) -> Option<String> {
         .map(|l| l.uri.to_string())
 }
 
+/// 回收超链接 id 时，光标上开着、还没写进格子的链接要留着（ac7 的变异 S4）。主屏光标开着 A 时用 1049
+/// 切到 alt screen，登记一批新链接触发回收；切回主屏时恢复光标不动链接（restore_cursor），主屏光标上
+/// 还是 A，再写的字也带着 A。47、1047 切回时拷的是 alt screen 的光标，碰不到这条路径。
+#[test]
+fn link_gc_keeps_the_link_open_on_the_other_screens_cursor() {
+    let mut t = link_term();
+    let mut b = String::from("\x1b]8;;http://a\x1b\\\x1b[?1049h");
+    for i in 0..5000 {
+        b.push_str(&format!("\x1b]8;;http://b/{i}\x1b\\"));
+    }
+    b.push_str("\x1b]8;;\x1b\\\x1b[?1049l\x1b[Hx");
+    t.advance(b.as_bytes(), Instant::now());
+    t.check_invariants(true);
+    let link = t.hit_test(ViewPoint { row: 0, col: 0 }).hyperlink;
+    assert_eq!(link.map(|l| l.uri.to_string()).as_deref(), Some("http://a"));
+}
+
 /// 回归（M2 修复复查，审查方的 steady 探针）：表被 scrollback 里还在用的链接占满时，放弃最老的那一半
 /// 的可点性，屏幕上的新链接马上能点。
 #[test]
