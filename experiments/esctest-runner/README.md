@@ -49,10 +49,11 @@ cargo run --release -- --compare results/kelp results/alacritty
 - **每个测试单独一个 esctest**：先在一个 esctest 里把全部测试跑一遍，从它的日志里拿到测试名，再给每个测试单独起一个 esctest（`--include=^名字$`），每次都配一个新的内核和新的 PTY。原因是一个测试中途失败时，没读走的应答还留在 PTY 里，同一个 esctest 里后面的测试一读应答就错位，接连失败（alacritty 在一个 esctest 里跑时 567 个只过 42 个，大部分是这样连锁失败的）。`--one-process` 只跑第一轮，快，但会有连锁失败。
 - **颜色**：两个内核都用 xterm 的 256 色和 xterm 的默认前景、背景（黑字白底）。esctest 每个测试开头把 OSC 10、11 设成黑、白，认为 OSC 110、111 恢复出来的就是这两个。
 - **屏幕**：80×25。esctest 每个测试开头都用 XTWINOPS 8 设成这个尺寸，两个内核都不支持改尺寸，一开始就用 80×25。
-- **esctest 参数**：默认加 `--expected-terminal=xterm`、`--timeout=0.2`、`--xterm-checksum=334`。
+- **esctest 参数**：默认加 `--expected-terminal=xterm`、`--timeout=0.2`、`--xterm-checksum=334`、`--xterm-reverse-wrap=383`。
   - `--expected-terminal=xterm`：xterm 的已知问题按 esctest 的标注算 known-bug。标了 xterm 已知问题、但被测内核却通过的测试，esctest 记成失败（"Should have failed"），分诊时要单独看。
   - `--timeout=0.2`：内核当场应答，不需要等 esctest 默认的 1 s。不认识的查询会等满超时。
   - `--xterm-checksum=334`：esctest 默认按 xterm #279 以前的方式解读 DECRQCRA，空格子会被读成 0x10000。esctest 的 README 给 xterm 的设置是 `checksumExtension: 23` 配合这个参数，kelp 引擎照样设：`Terminal::set_checksum_default(23)`（不取负、不加属性、不省略空格、用完整码点，空格子按空格算）。
+  - `--xterm-reverse-wrap=383`：esctest 默认按 xterm 383 以前的反向折行测（?45 不管软换行、能绕到底行）。xterm 383 起 ?45 只退进软换行的行，原来的行为挪到 ?1045；kelp-vt 和 libghostty 都照新的做。
 - **alacritty 引擎**：用 alacritty_terminal 0.26（Apache-2.0，普通依赖）。宿主该答的照 Alacritty app 的做法答：PtyWrite 写回，窗口尺寸按 80×25、格子 10×20 像素答，颜色查询用和 kelp 一样的颜色答；剪贴板读取两边都不答。alacritty 没有 DECRQCRA，靠校验和读屏幕的测试都会超时失败。
 - **结果怎么认**：从 esctest 的日志里读。
   - esctest 报失败、traceback 是 "Should have failed" 的记成 should-have-failed：esctest 的已知问题清单里记着 xterm 这里会失败，被测内核却通过了。不算内核的错，分诊时单独看。

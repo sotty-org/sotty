@@ -35,7 +35,8 @@ const USAGE: &str = "usage: esctest-runner [--engine NAME] [--esctest DIR] [--ou
   --compare DIR DIR    compare two result directories, also on the tests that send no DECRQCRA
 
 Arguments after -- go to esctest.py. The runner always adds --logfile and --no-print-logs,
-and --expected-terminal=xterm, --timeout=0.2 and --xterm-checksum=334 unless given.";
+and --expected-terminal=xterm, --timeout=0.2, --xterm-checksum=334 and --xterm-reverse-wrap=383
+unless given.";
 
 /// 运行器自己写进 esctest.log 的行的开头，summarize 靠它认出来。
 const MARK: &str = "esctest-runner: ";
@@ -160,6 +161,10 @@ fn run(args: &Args) -> io::Result<()> {
     // 和 engine.rs 里 kelp 的校验和算法配套。
     if !given("--xterm-checksum") {
         esc_args.push("--xterm-checksum=334".into());
+    }
+    // 按 xterm 383 以后的反向折行测：?45 只退进软换行的行，?1045 才绕到底行，和 libghostty 一样。
+    if !given("--xterm-reverse-wrap") {
+        esc_args.push("--xterm-reverse-wrap=383".into());
     }
     esc_args.extend(args.extra.iter().cloned());
 
