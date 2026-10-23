@@ -546,8 +546,9 @@ typedef struct {
  * 不能在效果回调里调（见 NEW_WINDOW）。
  */
 kelp_window_t kelp_window_new(kelp_app_t app, const kelp_window_config_s *cfg, void *win_ud);
-/* 同步释放渲染器。返回后不会再有带这个 win_ud 的回调，view 可以释放了。在
- * windowWillClose 里调。效果回调里可以调；同步回调里不行（渲染器放不掉）：debug 构建 panic，
+/* 同步释放渲染器。返回后不会再有带这个 win_ud 的回调，view 可以释放了。Swift 在 close()
+ * 之前调：收到 CLOSE_WINDOW 时在效果回调里，退出时在 applicationWillTerminate 里对全部窗口。
+ * 效果回调里可以调；同步回调里不行（渲染器放不掉）：debug 构建 panic，
  * release 构建 abort。先处理队列里已经到的消息：用户刚点了确认、kelp_dialog_result 还在队列
  * 里时，按用户的回答。之后窗口上还挂着的确认按取消回答：等着答复的系统退出在返回前收到
  * REPLY_TERMINATE（在效果回调里调时，由外层这次派发接着发）。 */
