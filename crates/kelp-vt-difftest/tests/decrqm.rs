@@ -144,3 +144,67 @@ fn decrqm_after_changes_matches_libghostty() {
         failures.join("\n")
     );
 }
+
+/// XTSAVE、XTRESTORE（`CSI ? Pm s`、`CSI ? Pm r`）之后再查，应答要和 libghostty 一样：恢复成存的值；
+/// 没存过的恢复成默认值；RIS 清掉存的值，DECSTR 不清。
+#[test]
+fn xtsave_xtrestore_matches_libghostty() {
+    let mut failures = Vec::new();
+    for n in modes().filter(|&(n, d)| d && !known(n, d)).map(|(n, _)| n) {
+        let (set, reset) = (format!("\x1b[?{n}h"), format!("\x1b[?{n}l"));
+        let (save, restore) = (format!("\x1b[?{n}s"), format!("\x1b[?{n}r"));
+        for change in [
+            format!("{set}{save}{reset}{restore}"),
+            format!("{reset}{save}{set}{restore}"),
+            format!("{set}{restore}"),
+            format!("{reset}{restore}"),
+            format!("{set}{save}{reset}{save}{set}{restore}"),
+            format!("{set}{save}\x1b[!p{reset}{restore}"),
+            format!("{set}{save}\x1bc{reset}{restore}"),
+            format!("{set}{save}{reset}{restore}{reset}{restore}"),
+        ] {
+            let (k, g) = replies(&format!("{change}\x1b[?{n}$p"));
+            // 没存过（包括 RIS 之后）的 ?2027：kelp 恢复成默认的开，libghostty 恢复成编译时的默认值
+            // 关（ModeState.saved 初值是 ModePacked{}，宿主用 setDefault 设的默认值不进 saved；
+            // divergences.toml 的 xtrestore-unsaved-default）。
+            let unsaved = !change.contains(&save) || change.contains("\x1bc");
+            if n == 2027 && unsaved {
+                assert_eq!(k, "\x1b[?2027;1$y", "kelp {change:?}");
+                assert_eq!(g, "\x1b[?2027;2$y", "ghostty {change:?}");
+            } else if k != g {
+                failures.push(format!("{change:?}: kelp {k:?}, ghostty {g:?}"));
+            }
+        }
+    }
+    // 一条里存、恢复几个模式；不认识的模式（?4、?8）夹在中间也不影响别的。
+    for change in [
+        "\x1b[?7;25;66s\x1b[?7l\x1b[?25l\x1b[?66h\x1b[?7;25;66r",
+        "\x1b[?7;4;25s\x1b[?7l\x1b[?25l\x1b[?8;7;25r",
+        "\x1b[?7s\x1b[?7l\x1b[s\x1b[r\x1b[?7r",
+    ] {
+        for q in [7, 25, 66] {
+            let (k, g) = replies(&format!("{change}\x1b[?{q}$p"));
+            if k != g {
+                failures.push(format!("{change:?} ?{q}: kelp {k:?}, ghostty {g:?}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} 处和 libghostty 不同：\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// XTSAVE 存 47、1047、1049 时存的是在不在 alt screen（和 DECRQM 一样，xterm 三个号共用
+/// DP_X_ALTBUF 一个槽，存 whichBuf）。用同一个号存、恢复时和 libghostty 一样（上面的
+/// xtsave_xtrestore_matches_libghostty）；用 1047 进、存 1049、出来再恢复 1049，kelp 回到 alt
+/// screen，libghostty 存的是 1049 自己那一位（关），留在主屏（divergences.toml 的
+/// decrqm-alt-screen-numbers）。
+#[test]
+fn xtsave_alt_screen_numbers() {
+    let (k, g) = replies("\x1b[?1047h\x1b[?1049s\x1b[?1047l\x1b[?1049r\x1b[?1049$p");
+    assert_eq!(k, "\x1b[?1049;1$y");
+    assert_eq!(g, "\x1b[?1049;2$y");
+}

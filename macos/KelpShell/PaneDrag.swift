@@ -72,8 +72,17 @@ struct PaneDrag: Equatable {
 extension TerminalWindowController: NSDraggingSource {
     /// 这次按下的事件。测试换掉：进程内合成的事件不经过 NSApp，currentEvent 是 nil。
     static var currentEvent: () -> NSEvent? = { NSApp.currentEvent }
-    /// 开拖动会话，开了返回 true。测试换成记录调用：真的拖动要等真的鼠标松开。
+    /// 开拖动会话，开了返回 true。测试换成记录调用：真的拖动要等真的鼠标松开。view 不在显示着的窗口
+    /// 里时不开，见 openDraggingSession。
     static var beginDraggingSession: (NSView, [NSDraggingItem], NSEvent, NSDraggingSource) -> Bool = {
+        view, items, event, source in
+        guard view.window?.isVisible == true else { return false }
+        return openDraggingSession(view, items, event, source)
+    }
+    /// 真的开会话。用户只能在显示着的窗口里拖；测试的窗口都不显示，哪个用例忘了换掉
+    /// beginDraggingSession 也走不到这里（【实测】2026-10-23 走到过一次：xctest 停在 NSCoreDragManager
+    /// 里等真的鼠标松开，停了 3 个小时）。测试换成计数的，查不显示的窗口走不到这里。
+    static var openDraggingSession: (NSView, [NSDraggingItem], NSEvent, NSDraggingSource) -> Bool = {
         let session = $0.beginDraggingSession(with: $1, event: $2, source: $3)
         session.animatesToStartingPositionsOnCancelOrFail = true
         return true

@@ -166,6 +166,8 @@ impl Perform for State {
             ([], 'l') => self.set_ansi_modes(params, false),
             ([b'?'], 'h') => self.set_dec_modes(params, true),
             ([b'?'], 'l') => self.set_dec_modes(params, false),
+            ([b'?'], 's') => self.save_dec_modes(params),
+            ([b'?'], 'r') => self.restore_dec_modes(params),
             ([], 'm') => self.sgr(params),
             ([], 'n') => self.device_status(param0(params, 0), false),
             ([b'?'], 'n') => self.device_status(param0(params, 0), true),
@@ -590,6 +592,32 @@ impl State {
         }
     }
 
+    /// XTSAVE：逐个存下 DEC 模式的当前值，存的是 DECRQM 报的那个值（47、1047、1049 都看在不在 alt
+    /// screen）。不认识的模式忽略。每个模式只存一份，再存就覆盖。
+    fn save_dec_modes(&mut self, params: &Params) {
+        for p in params.iter() {
+            if let Some(m) = p.first().and_then(|&n| Mode::dec(n)) {
+                let on = match m {
+                    Mode::AltScreen | Mode::AltScreenSave | Mode::AltScreenLegacy => {
+                        self.alt_active
+                    }
+                    _ => self.modes.get(m),
+                };
+                self.saved_modes.set(m, on);
+            }
+        }
+    }
+
+    /// XTRESTORE：把存下的值当成一次 DECSET 或 DECRST 执行，副作用照常发生（切屏、1048 存取光标、
+    /// DECOM 回原点），值没变也一样（libghostty 的 restore_mode 调 setMode）。没存过的模式恢复成默认值。
+    fn restore_dec_modes(&mut self, params: &Params) {
+        for p in params.iter() {
+            if let Some(m) = p.first().and_then(|&n| Mode::dec(n)) {
+                self.set_dec_mode(m, self.saved_modes.get(m));
+            }
+        }
+    }
+
     fn set_dec_mode(&mut self, mode: Mode, on: bool) {
         match mode {
             Mode::AltScreenLegacy | Mode::AltScreen | Mode::AltScreenSave => {
@@ -738,6 +766,7 @@ impl State {
         self.alt = super::Screen::new(cols, rows, 0);
         self.alt_active = false;
         self.modes = ModeSet::default();
+        self.saved_modes = ModeSet::default();
         self.top = 0;
         self.bottom = rows - 1;
         self.set_lr(0, cols - 1);
